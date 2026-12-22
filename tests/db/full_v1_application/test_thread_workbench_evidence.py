@@ -8,10 +8,17 @@ read_transfer_attempt_evidence）——是否正確接上正式 HTTP 入口、�
 test_lease_operation_evidence.py 與 tests/db/full_v1_acceptance/test_transfer_attempt_http.py
 窮盡覆蓋，本檔不重複）。不修改這兩份既有檔案與 tests/db/full_v1_application/test_thread_http.py。
 
+本檔同時覆蓋 services/execution/engine.py 的 take_over_work()／return_work_to_ai() 新增
+expected_thread／expected_attempt／expected_epoch 參數（Codex 十九輪獨審 P0 finding 3）：
+用戶端原本查核／送出那次 claim／release 用的 Thread、handoff attempt 與結果 owner_epoch，
+必須在 Work 寫入鎖內與目前租約核對一致，不能只核對「目前 owner 剛好是誰」就放行續辦。
+
 與既有測試一樣，本機沙箱沒有 psycopg／PostgreSQL，無法在此執行；見
 tests/db/conftest.py 與 db/README.md「本機無法執行的部分」，由具 ENG02_ADMIN_DATABASE_URL
 的 hosted CI 執行。
 """
+import pytest
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
@@ -20,15 +27,21 @@ from db.repository import db, full_v1
 from services.application.http import Application, StaticSessionResolver
 from services.application.threads import ThreadRuntime
 from services.conversations.ownership import apply_thread_event
+from services.execution import engine
 from tests.db.full_v1_application.test_thread_http import login
 from tests.db.full_v1_execution.test_thread_lease import start
-from tests.db.full_v1_schema.test_thread import ref, uid
+from tests.db.full_v1_schema.test_thread import ref, stores, uid
 from tests.full_v1.application.test_http_entrypoint import call
 
 
 def _request_thread(conn, x, actor):
     """比照既有 test_lease_operation_evidence.py 的作法：建 AI_ACTIVE 租約並送出
-    REQUEST／QUEUE，回到 HUMAN_QUEUED 等待 claim。回傳 (thread_id, request_event)。"""
+    REQUEST／QUEUE，回到 HUMAN_QUEUED 等待 claim。回傳 (thread_id, request_event)。
+
+    start() 建立的租約從 owner_epoch=1、AI_ACTIVE 開始；REQUEST（expected_epoch=1）
+    依 services/conversations/ownership.py:77 的 `owner_epoch=event.expected_epoch+1`
+    推進到 2、HUMAN_REQUESTED，QUEUE（expected_epoch=2）再推進到 3、HUMAN_QUEUED——
+    呼叫端接著送出的 claim 必須使用 expected_epoch=3，不是 2。"""
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
         _, request = start(conn, x)
         apply_thread_event(conn, request)
@@ -47,6 +60,9 @@ def test_lease_evidence_http_verifies_own_claim_and_return(conn, stores, app_dat
     claim_id = uid()
     accepted, connected = ref(x, uid()), ref(x, uid())
     actor_ref = ref(x, actor)
+    # expected_epoch=3：_request_thread() 的 REQUEST／QUEUE 已把租約推進到 owner_epoch=3
+    # （見 _request_thread() 的說明），claim 送出時用的 expected_epoch 必須是這個值，
+    # verified_claim() 核對的 record["expected_epoch"] 也必須與這裡一致。
     proof = dict(thread=request.thread, attempt=request.attempt, actor=actor_ref, expected_epoch=3,
                  accepted=accepted, connected=connected, outcome="CLAIMED")
     runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK",
@@ -54,33 +70,33 @@ def test_lease_evidence_http_verifies_own_claim_and_return(conn, stores, app_dat
     app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
     path = f"/v1/threads/{thread}/"
 
-    status, result, _ = call(app, "POST", path + "claim", body={"expected_epoch": 2},
+    status, result, _ = call(app, "POST", path + "claim", body={"expected_epoch": 3},
                              headers={"HTTP_IDEMPOTENCY_KEY": claim_id})
-    assert status == 200 and result == {"state": "HUMAN_ACTIVE", "owner_epoch": 3}
+    assert status == 200 and result == {"state": "HUMAN_ACTIVE", "owner_epoch": 4}
 
     def evidence(event_id, kind, expected_epoch):
         return call(app, "POST", path + "lease-evidence", body={
             "event_id": event_id, "kind": kind, "attempt": request.attempt, "expected_epoch": expected_epoch})
 
-    status, result, _ = evidence(claim_id, "CLAIM", 2)
-    assert status == 200 and result == {"verified": True, "state": "HUMAN_ACTIVE", "resulting_epoch": 3}
+    status, result, _ = evidence(claim_id, "CLAIM", 3)
+    assert status == 200 and result == {"verified": True, "state": "HUMAN_ACTIVE", "resulting_epoch": 4}
 
     # 用別的（錯的）event_id 查核，不得被「目前狀態已經是 HUMAN_ACTIVE」誤判為本次操作生效。
-    status, result, _ = evidence(uid(), "CLAIM", 2)
+    status, result, _ = evidence(uid(), "CLAIM", 3)
     assert status == 200 and result == {"verified": False, "state": None, "resulting_epoch": None}
 
     # 連續以相同參數查核得到完全相同的結果（唯讀，不是每次都重新判定）。
-    assert evidence(claim_id, "CLAIM", 2)[1] == {"verified": True, "state": "HUMAN_ACTIVE", "resulting_epoch": 3}
+    assert evidence(claim_id, "CLAIM", 3)[1] == {"verified": True, "state": "HUMAN_ACTIVE", "resulting_epoch": 4}
 
     return_id = uid()
-    status, result, _ = call(app, "POST", path + "release", body={"expected_epoch": 3},
+    status, result, _ = call(app, "POST", path + "release", body={"expected_epoch": 4},
                              headers={"HTTP_IDEMPOTENCY_KEY": return_id})
-    assert status == 200 and result == {"state": "AI_RESUME_PENDING", "owner_epoch": 4}
+    assert status == 200 and result == {"state": "AI_RESUME_PENDING", "owner_epoch": 5}
 
-    status, result, _ = evidence(return_id, "RETURN", 3)
-    assert status == 200 and result == {"verified": True, "state": "AI_RESUME_PENDING", "resulting_epoch": 4}
+    status, result, _ = evidence(return_id, "RETURN", 4)
+    assert status == 200 and result == {"verified": True, "state": "AI_RESUME_PENDING", "resulting_epoch": 5}
     # 本人原始 CLAIM 證據在交還後仍保留，不因後續操作被覆蓋或失效。
-    status, result, _ = evidence(claim_id, "CLAIM", 2)
+    status, result, _ = evidence(claim_id, "CLAIM", 3)
     assert status == 200 and result["verified"] is True
 
 
@@ -124,15 +140,16 @@ def test_lease_evidence_concurrent_reads_serialize_with_a_write(conn, stores, ap
     claim_id = uid()
     accepted, connected = ref(x, uid()), ref(x, uid())
     actor_ref = ref(x, actor)
+    # expected_epoch=3：見 _request_thread() 的說明，REQUEST／QUEUE 已把租約推進到 3。
     proof = dict(thread=request.thread, attempt=request.attempt, actor=actor_ref, expected_epoch=3,
                  accepted=accepted, connected=connected, outcome="CLAIMED")
     runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK",
         claims=lambda *_: ("INBOX", accepted, connected, lambda source, key: proof if key == claim_id else None))
     app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
     path = f"/v1/threads/{thread}/"
-    status, result, _ = call(app, "POST", path + "claim", body={"expected_epoch": 2},
+    status, result, _ = call(app, "POST", path + "claim", body={"expected_epoch": 3},
                              headers={"HTTP_IDEMPOTENCY_KEY": claim_id})
-    assert status == 200 and result["owner_epoch"] == 3
+    assert status == 200 and result["owner_epoch"] == 4
 
     return_id = uid()
     start_gate = Barrier(5)
@@ -140,11 +157,11 @@ def test_lease_evidence_concurrent_reads_serialize_with_a_write(conn, stores, ap
     def read_claim_evidence(_):
         start_gate.wait(timeout=10)
         return call(app, "POST", path + "lease-evidence", body={
-            "event_id": claim_id, "kind": "CLAIM", "attempt": request.attempt, "expected_epoch": 2})[:2]
+            "event_id": claim_id, "kind": "CLAIM", "attempt": request.attempt, "expected_epoch": 3})[:2]
 
     def send_release():
         start_gate.wait(timeout=10)
-        return call(app, "POST", path + "release", body={"expected_epoch": 3},
+        return call(app, "POST", path + "release", body={"expected_epoch": 4},
                     headers={"HTTP_IDEMPOTENCY_KEY": return_id})[:2]
 
     with ThreadPoolExecutor(5) as workers:
@@ -153,14 +170,14 @@ def test_lease_evidence_concurrent_reads_serialize_with_a_write(conn, stores, ap
         release_result = release_future.result(timeout=10)
         read_results = [f.result(timeout=10) for f in read_futures]
 
-    assert release_result == (200, {"state": "AI_RESUME_PENDING", "owner_epoch": 4})
+    assert release_result == (200, {"state": "AI_RESUME_PENDING", "owner_epoch": 5})
     # 不論實際執行順序為何，claim 本身的既有證據不受並發 release 影響，四次並發查核結果一致。
-    expected_claim_evidence = (200, {"verified": True, "state": "HUMAN_ACTIVE", "resulting_epoch": 3})
+    expected_claim_evidence = (200, {"verified": True, "state": "HUMAN_ACTIVE", "resulting_epoch": 4})
     assert all(r == expected_claim_evidence for r in read_results)
 
     status, result, _ = call(app, "POST", path + "lease-evidence", body={
-        "event_id": return_id, "kind": "RETURN", "attempt": request.attempt, "expected_epoch": 3})
-    assert status == 200 and result == {"verified": True, "state": "AI_RESUME_PENDING", "resulting_epoch": 4}
+        "event_id": return_id, "kind": "RETURN", "attempt": request.attempt, "expected_epoch": 4})
+    assert status == 200 and result == {"verified": True, "state": "AI_RESUME_PENDING", "resulting_epoch": 5}
 
 
 def test_transfer_evidence_http_uses_attempt_id_not_remote_transfer_id(conn, stores, app_database_url):
@@ -217,8 +234,14 @@ def test_transfer_evidence_http_uses_attempt_id_not_remote_transfer_id(conn, sto
         return call(app, "POST", path + "transfer-evidence",
                     body={"case_id": x["case"], "session_id": sid, "attempt_id": attempt_id})
 
-    # 用遠端 transfer_id 誤當 attempt_id 查核：查無此筆，不得誤判成任何已知狀態。
+    # 用遠端 transfer_id 誤當 attempt_id 查核：connectors/voice_gateway/boundary.py:2354
+    # 的遠端編號是 "tr_" 前綴格式，不是 threads.dispatch() 要求的標準 UUID——HTTP 邊界
+    # 直接以格式不符擋下，不會走到「查無此筆」的資料庫查核。
     status, result, _ = transfer_evidence(remote)
+    assert status == 400 and result["code"] == "INVALID_REQUEST"
+
+    # 合法但未知的 UUID（格式通過，單純查無此筆）：不得誤判成任何已知狀態。
+    status, result, _ = transfer_evidence(uid())
     assert status == 200 and result == {"status": None, "connected": False, "connected_at": None}
 
     status, result, _ = transfer_evidence(local)
@@ -231,3 +254,74 @@ def test_transfer_evidence_http_uses_attempt_id_not_remote_transfer_id(conn, sto
     gateway.transfer_result(tenant, binding.provider_ref, remote, TransferState.CANCELLED)
     status, result, _ = transfer_evidence(local)
     assert status == 200 and result == {"status": "FAILED", "connected": False, "connected_at": None}
+
+
+def test_take_over_and_return_to_ai_require_matching_original_lease(conn, stores, app_database_url):
+    """engine.take_over_work()／return_work_to_ai() 的 expected_thread／expected_attempt／
+    expected_epoch：只核對「目前 owner 剛好是同一個 actor」不足以證明這是呼叫端原本那次
+    查核／送出所對應的轉移——同一個 actor 之後可能已經用別的 attempt 重新接手了同一個
+    Case。三者任一回報值與目前鎖到的租約不符，都必須拒絕（即使目前 owner 確實是同一個
+    actor），不得只靠「目前狀態看起來像誰」反推成功；全部一致才放行，且放行後的續辦
+    （同一個 actor 的合法操作）必須正常完成。"""
+    actor, x, _ = stores
+    tenant = x["store"]
+    thread, request = _request_thread(conn, x, actor)
+
+    claim_id = uid()
+    accepted, connected = ref(x, uid()), ref(x, uid())
+    actor_ref = ref(x, actor)
+    new_owner = dict(actor_kind="EMPLOYEE", actor_id=actor)
+    now = "2026-12-22T00:00:00+00:00"
+
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        # _request_thread() 已把租約推進到 owner_epoch=3、HUMAN_QUEUED（見其說明）；
+        # CLAIM（expected_epoch=3）推進到 4、HUMAN_ACTIVE。
+        claim_event = replace(request, kind="CLAIM", event_id=claim_id, expected_epoch=3, actor=actor_ref,
+                               source="INBOX", accepted_evidence=accepted, connected_evidence=connected)
+        proof = dict(thread=request.thread, attempt=request.attempt, actor=actor_ref, expected_epoch=3,
+                     accepted=accepted, connected=connected, outcome="CLAIMED")
+        assert apply_thread_event(conn, claim_event, read_evidence=lambda *_: proof)["state"] == "HUMAN_ACTIVE"
+
+        # 錯的 expected_epoch（目前租約是 4，不是 3）：即使目前 owner 剛好是同一個 actor，
+        # 也必須拒絕。
+        with pytest.raises(PermissionError):
+            engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+                new_owner=new_owner, reason="inbox", now=now,
+                expected_thread=request.thread, expected_attempt=request.attempt, expected_epoch=3)
+        # 錯的 expected_attempt（換一個不相干的 attempt）同樣必須拒絕。
+        with pytest.raises(PermissionError):
+            engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+                new_owner=new_owner, reason="inbox", now=now,
+                expected_thread=request.thread, expected_attempt=ref(x, uid()), expected_epoch=4)
+        # 錯的 expected_thread（換一個不相干的 Thread）同樣必須拒絕。
+        with pytest.raises(PermissionError):
+            engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+                new_owner=new_owner, reason="inbox", now=now,
+                expected_thread=ref(x, uid()), expected_attempt=request.attempt, expected_epoch=4)
+        # 省略 expected_lease（全部 None）維持既有呼叫端既有行為，不強制要求查核。
+        # 三者皆正確才放行——這是合法的同一個 actor 續辦，必須正常完成。
+        taken = engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
+            new_owner=new_owner, reason="inbox", now=now,
+            expected_thread=request.thread, expected_attempt=request.attempt, expected_epoch=4)
+        assert taken["owner_revision"] == 1
+
+        # RETURN（expected_epoch=4）推進到 5、AI_RESUME_PENDING；handoff_attempt 全程不變
+        # （REQUEST 設定後，CLAIM／RETURN 都不會改寫它，見 services/conversations/
+        # ownership.py 的 transition_lease()）。
+        return_event = replace(claim_event, kind="RETURN", event_id=uid(), expected_epoch=4, actor=actor_ref)
+        assert apply_thread_event(conn, return_event)["state"] == "AI_RESUME_PENDING"
+
+    ai_owner = dict(actor_kind="AI_AGENT", actor_id=uid())
+    # 錯的 expected_epoch（目前租約是 5，不是 3）：同一道理，交還重讀也必須拒絕。
+    with pytest.raises(PermissionError):
+        engine.return_work_to_ai(lambda: db.connect(app_database_url), tenant_id=tenant, case_id=x["case"],
+            work_id=x["work"], ai_owner=ai_owner, source_reader=lambda: {}, ai_proposal={}, now=now,
+            actor_id=actor, expected_thread=request.thread, expected_attempt=request.attempt, expected_epoch=3)
+
+    # 全部正確才放行——同一個 actor 的合法交還必須正常完成。source_reader 必須回報非空
+    # 內容（engine.py 的 `if not human_current: raise ValueError("source read required")`），
+    # 比照既有 tests/db/full_v1_execution/test_thread_lease.py 的既有慣例。
+    result = engine.return_work_to_ai(lambda: db.connect(app_database_url), tenant_id=tenant, case_id=x["case"],
+        work_id=x["work"], ai_owner=ai_owner, source_reader=lambda: {"price": 100}, ai_proposal={"price": 100},
+        now=now, actor_id=actor, expected_thread=request.thread, expected_attempt=request.attempt, expected_epoch=5)
+    assert result["owner_revision"] == 2

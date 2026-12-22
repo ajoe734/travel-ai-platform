@@ -288,6 +288,18 @@ export class Interaction {
     this.#pending.delete(JSON.stringify([...this.#session.identity, route.group, route.id]));
   }
 
+  // 讓沒有經過 Interaction 自己路由的外部唯讀查核呼叫（lease-evidence／transfer-evidence，
+  // 見 thread-workbench.mjs）在拿到 401／403（SESSION_INVALID／SCOPE_DENIED）時，能走同一套
+  // 既有的身分終止轉換（#fail() 的 EXPIRED／DENIED 分支，會清空 #session／#history／#pending
+  // 等所有受限資料），不必在呼叫端另外複製一份判斷邏輯，也不會在不同呼叫點漏掉某一種狀態。
+  // 回傳是否已經處理；其餘錯誤（逾時、5xx、網路）不屬於身分終止，回傳 false，由呼叫端自行
+  // 決定要不要維持查核中並允許重試——不是每個外部查核失敗都要終止整個登入。
+  invalidateOn(error) {
+    if (!this.#session || !sessionError(error)) return false;
+    this.#fail(error);
+    return true;
+  }
+
   async #load(route, focus) {
     const token = ++this.#serial;
     const { api, context } = this.#session;

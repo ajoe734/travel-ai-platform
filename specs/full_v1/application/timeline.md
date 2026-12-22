@@ -1118,3 +1118,122 @@ owner 續接可操作的 UI 範圍，不在缺少伺服器契約的情況下猜�
 > psycopg／PostgreSQL，`tests/db/full_v1_application/*.py` 全系列含既有檔案在本機均無法收集
 > 或執行，見 `tests/db/conftest.py`；新增測試交 hosted CI 執行）。未跑瀏覽器／裝置、PostgreSQL、
 > 真實語音 Gateway／供應商、hosted CI 或部署。
+
+> 修訂（第二十輪，Codex 獨審候選 `d7826b792112171a21900b8dc1160db22dff3795` 退修 5 項）：
+> 1. `clients/full_v1/thread-workbench.mjs` access_controls：`recheck`（`leaseEvidenceVerified()`）
+>    與 `check-transfer`（`transfer-evidence`）兩個唯讀查核入口先前直接 `api.command()` 並
+>    吞掉所有錯誤，401/403（`SESSION_INVALID`／`SCOPE_DENIED`）既不清除受限資料也不停止續辦。
+>    `clients/full_v1/interaction.mjs` 新增公開方法 `Interaction.invalidateOn(error)`：僅在
+>    `sessionError(error)`（既有判定：401/403 或 `SESSION_INVALID`／`SCOPE_DENIED`）時呼叫既有
+>    私有 `#fail()` 走同一套身分終止轉換（`EXPIRED`／`DENIED`，會清空 `#session`／`#history`／
+>    `#pending`），回傳是否已處理；非身分錯誤（逾時、5xx、網路、404 端點未部署）回傳 `false`，
+>    不中止既有流程。`recheck`／`check-transfer` 兩處改為：先核對查核期間身分或 Thread 是否已
+>    換過（晚到回應，不套用也不當作確定結果）；401/403 呼叫 `invalidateOn()` 並停止續辦；其餘
+>    暫時性失敗維持原查核中／原顯示，`check-transfer` 新增 `checkError` 旗標讓
+>    `renderTransferReceipt()` 顯示「上次查核暫時失敗，請重試」而不是悄悄無反應。新增 5 項回歸
+>    （403 終止 check-transfer、401 終止 recheck／lease-evidence、503 暫時性失敗顯示可重試提示，
+>    含既有換帳號／切換頁面晚到回應的既有 `sameIdentity()`／`transferReceiptKey()` 核對）。
+> 2. `clients/full_v1/thread-workbench.mjs` human_workflow：`transfer`／`check-transfer` 原本用
+>    `header.active_case?.id` 當 `transfer-evidence` 的 `case_id`；但
+>    `services/application/threads.py:201-213` 的轉接授權與
+>    `services.conversations.transfer_evidence.read_transfer_attempt_evidence` 核對的範圍都是
+>    這個 session 自己的 `case`（`services/conversations/timeline_projection.py` 的
+>    `session.case`），不是 Thread 當下的 `active_case`——沒有活動 Case 時原本整個不送查核，
+>    活動 Case 換成別的 Case 時原本送錯 `case_id`。改為從送出轉接當下選定的 session（`data.
+>    sessions[]`）讀取 `session.case.id`。新增 2 項回歸（`active_case=null`、`active_case` 換成
+>    別的 Case，驗證 `case_id` 仍是 session 自己的 `case-1`）。
+> 3. P0 human_workflow：既有 DOM 測試「release 逾時…lease-evidence 核對 verified:false」原本
+>    斷言第二次 recheck 仍會送出 `work.return-to-ai`（弱證據兩次一致觀察驅動），這正是
+>    Codex 本輪指出的缺陷——弱判定（`interaction.mjs` 的 `threadReconciliation()`／
+>    `confirmWeak()`）在 `ui.refresh()` 內部就可能把 `pending` 解除，發生在
+>    `thread-workbench.mjs` 主動呼叫 `lease-evidence` 之前或完全繞過它；兩次觀察一致只能證明
+>    「兩次觀察彼此一致」，不能排除「別次同一個 actor 的操作恰好造成一模一樣的轉移形狀」。
+>    修正：
+>    a. `thread-workbench.mjs` 的 `recheck` 分支改為先用「重整前」卡住的 `pending`（不依賴
+>       `ui.refresh()` 是否已經把它解除）嘗試 `lease-evidence`；明確拿到 `verified:false`
+>       （不是查核管道失敗、也不是沒機會查核）時，在 `pendingLeaseAttempt` 標記
+>       `unverified:true`。
+>    b. `maybeContinueWork()` 的 thread 分支新增守門：這個 Thread／已驗證登入若還有一筆
+>       `pendingLeaseAttempt.unverified===true`，`continuationApplied()`（弱證據）單獨不足以
+>       驅動對 Work 送出寫入，直接放棄這一輪，留在查核中；只有 `lease-evidence` 真的查核到
+>       `verified:true`（清空 `pendingLeaseAttempt`）或端點本身不可查核（`attempt` 是
+>       `null`／查核管道連不上，`unverified` 不會被設定）才維持既有純弱證據機制，不因為查無法
+>       連上這個查核管道就連帶鎖住所有沒有部署這個端點的既有部署。
+>    c. `services/execution/engine.py` 的 `take_over_work()`／`return_work_to_ai()` 新增可選
+>       參數 `expected_thread`／`expected_attempt`／`expected_epoch`：在既有
+>       `lock_case_leases()` 鎖內，與目前鎖到的租約核對——只核對「目前 owner 剛好是同一個
+>       actor」不足以證明這是呼叫端原本那次查核所對應的轉移，同一個 actor 之後可能已經用別的
+>       attempt 重新接手了同一個 Case；任一回報值不符即拒絕（`PermissionError("lease
+>       mismatch")`），省略（`None`）則維持既有呼叫端既有行為，不強制要求。
+>       `services/workbench/repository.py`／`services/workbench/service.py` 的
+>       `take_over()`／`return_to_ai()` 原樣轉送這三個參數。`services/application/http.py`
+>       新增 `_expected_lease(body, tenant_id)`：解析 `work.take-over`／`work.return-to-ai`
+>       body 內可選的 `expected_lease`（`{thread_id, attempt, owner_epoch}`），格式不符一律
+>       400 `INVALID_REQUEST`，省略整個欄位回傳全 `None`。`clients/full_v1/thread-workbench.mjs`
+>       的 `continueWork()` 在送出 `take-over`／`return-to-ai` 時一併回報
+>       `expected_lease: {thread_id: continuation.threadId, attempt: continuation.attempt,
+>       owner_epoch: continuation.fromEpoch + 1}`（`continuation.attempt` 在 `claim`／
+>       `release` 送出當下與 `pendingLeaseAttempt.attempt` 同時記下）。
+>    已更新既有 DOM 測試的斷言與標題（改為驗證 `returnToAiCalls` 維持 `0`、人工填寫的交還摘要
+>    不遺失，並新增同一個 actor 之後重新操作一次 release──不同的 `expected_epoch`、不同的
+>    Idempotency-Key──必須正常完成，不被第一筆未核實的攔阻永久鎖住）。新增
+>    `tests/db/full_v1_application/test_thread_workbench_evidence.py` 一項
+>    `test_take_over_and_return_to_ai_require_matching_original_lease`（正式
+>    `engine.take_over_work()`／`return_work_to_ai()`，PG；本機無 psycopg 無法執行，見驗證
+>    紀錄）：錯的 `expected_epoch`／`expected_attempt`／`expected_thread` 各自拒絕，全部正確
+>    才放行，放行後同一個 actor 的合法交還正常完成。
+>    殘留限制：一旦既有弱證據機制把 `ui.state.pending` 自己解除（READY、畫面看起來完全正常），
+>    `recheck` 分支就不會再嘗試 `lease-evidence`（沒有卡住的 `pending` 可查核），這個已被標記
+>    `unverified` 的續辦會持續停在人工資訊保留、不自動寫入的狀態，不會自動在背景被稍後才落地
+>    的 `lease-evidence` 結果喚醒——真人需要重新操作一次 claim／release（會得到全新的
+>    `pendingLeaseAttempt`，不受影響）。這是刻意的設計選擇（寧可要求真人重新操作，也不要在
+>    背景自動對 Work 送出一次未經確認的寫入），不是遺漏；已記於此供後續檢視。
+> 4. `tests/db/full_v1_application/test_thread_workbench_evidence.py` 靜態缺陷：
+>    a. 四個既有測試函式簽章帶 `stores` fixture 參數，但只 `import ref, uid`（不含 `stores`
+>       本身），`tests/db/conftest.py` 沒有這個 fixture——改為
+>       `from tests.db.full_v1_schema.test_thread import ref, stores, uid`。
+>    b. `_request_thread()` 的 REQUEST（`expected_epoch=1`）、QUEUE（`expected_epoch=2`）依
+>       `services/conversations/ownership.py:77` 的 `owner_epoch=event.expected_epoch+1`，
+>       從 `start()` 建立的 `owner_epoch=1` 推進到 `3`（`HUMAN_QUEUED`），不是先前以為的
+>       `2`——`claim` 送出與 `lease-evidence` 查核的 `expected_epoch`、以及後續 `release`／
+>       `RETURN` 查核的 `expected_epoch`，連同所有 `resulting_epoch`／`owner_epoch` 斷言全數
+>       同步調整（`claim` 用 `3`→結果 `4`；`release` 用 `4`→結果 `5`）。
+>    c. `connectors/voice_gateway/boundary.py:2354` 的 `transfer_id = f"tr_{uuid4().hex}"` 是
+>       `"tr_"` 前綴格式，不符合 `services/application/threads.py` `dispatch()` 要求的標準
+>       UUID；用這個遠端編號誤當 `attempt_id` 查核應該在 HTTP 邊界就被擋下（400
+>       `INVALID_REQUEST`），不是走到資料庫查核後回傳「查無此筆」。改為：遠端編號的探針斷言
+>       400；另外新增一個合法但未知的 UUID 探針斷言 200 空結果（格式通過、單純查無此筆）。
+> 5. timeline_projection／access_controls（`renderEvent`／`renderAudio` 正文與音訊缺口）：
+>    逐一重讀 `services/conversations/timeline_projection.py` 的 `_evaluate_audio_access()`
+>    確認 `access_status` 的窮盡列舉其實包含 `DENIED`（這位檢視者本身沒有播放權限或範圍不符，
+>    即撤權／層級不足）與 `UNAVAILABLE`（符合播放資格但這筆錄音沒有 `audio_ref` 可用）——
+>    `thread-workbench.mjs` 的 `AUDIO_FALLBACK` 先前漏了這兩種，一律落到 `UNKNOWN` 的通用
+>    「目前無法判定錄音存取狀態」，把「明確被拒絕」或「確定沒有檔案」誤呈現成「狀態不明」。
+>    補上這兩種明確訊息，新增 2 項回歸驗證各自顯示正確訊息、不落到 `UNKNOWN`。
+>    `events[].content_ref`／逐字稿文字／`playable=true` 時的實際可下載錄音這三項，逐一重讀
+>    `services/conversations/text.py`（`record_text_human_reply_event()` 只把
+>    `content_hash=sha256(text)` 寫進事件信封，從未持久化可讀回的 `text` 本身，`content_ref`
+>    純粹是參照 id）確認全系列程式碼搜尋（`grep -rn "segment" services/`、
+>    `grep -rn "TRANSCRIPT" services/`）找不到任何地方寫入可讀回的逐字稿文字或音訊下載
+>    URL——這不是「忘記接線」，是這個受管正文／逐字稿／音訊串流的持久化儲存層本身在目前
+>    程式碼庫中根本不存在，需要一個新的子系統（content retention store、音訊串流代理）才能
+>    提供可讀回的內容，遠超過新增一兩個讀取端點的規模，不是本卡 `write_scopes`（即使已擴大到
+>    `services/application/`）內能解的。重複請 Supervisor 協調：這部分明確移交需要新子系統
+>    設計的任務（例如併入 `VOICE-E2E-TRAVEL-01` 或另立任務），本卡／本次不再重送相同的
+>    「已知缺口」敘述。
+>
+> 驗證：`node --test tests/full_v1_interaction/*.test.mjs` 137 passed、0 failed（新增 7 項，
+> Node 24.22.3）；`node tests/prototype-regression.cjs` 18/18 exit 0；
+> `node tests/workbench_frontend_test.cjs` 11/11 exit 0；
+> `python3 -B -m pytest -p no:cacheprovider -q tests/full_v1_interaction
+> tests/full_v1/workbench/test_timeline_projection.py
+> --ignore=tests/full_v1_interaction/test_client.py` 876 passed、exit 0（Python 3.12.3，
+> `test_client.py` 缺 `psycopg` 同前幾輪，非本輪回歸）；
+> `python3 -B scripts/validate_repository.py` 1260 links、exit 0；
+> `python3 -m py_compile services/application/threads.py services/application/http.py
+> services/workbench/service.py services/workbench/repository.py services/execution/engine.py
+> tests/db/full_v1_application/test_thread_workbench_evidence.py` exit 0；`git diff --check`
+> exit 0。`tests/db/full_v1_application/test_thread_workbench_evidence.py` 新增的
+> `test_take_over_and_return_to_ai_require_matching_original_lease` 本機無 psycopg／
+> PostgreSQL 無法收集或執行（與既有四項同），交 hosted CI 執行。未跑瀏覽器／裝置、
+> PostgreSQL、真實語音 Gateway／供應商、hosted CI 或部署。

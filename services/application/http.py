@@ -259,6 +259,32 @@ class Application:
         return tuple(body[field] for field in fields)
 
     @staticmethod
+    def _expected_lease(body: Mapping[str, Any], tenant_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int | None]:
+        """FV1-INTERACTION-TIMELINE：work.take-over／work.return-to-ai 可選的
+        ``expected_lease``——呼叫端（例如工作台）回報自己原本查核／送出那次
+        claim／release 當時使用的 Thread、handoff attempt 與 owner_epoch，交
+        services.execution.engine 在鎖內核對目前租約是否仍是同一筆，不是只核對
+        「目前 owner 剛好是誰」。省略整個欄位時回傳全 None，維持既有呼叫端既有行為。
+        """
+        lease = body.get("expected_lease")
+        if lease is None:
+            return None, None, None
+        try:
+            if (not isinstance(lease, dict) or set(lease) != {"thread_id", "attempt", "owner_epoch"}
+                    or not isinstance(lease["thread_id"], str) or str(uuid.UUID(lease["thread_id"])) != lease["thread_id"]
+                    or type(lease["owner_epoch"]) is not int or lease["owner_epoch"] < 1):
+                raise InvalidApplicationRequest("expected_lease 格式不符")
+            attempt = lease["attempt"]
+            if attempt is not None:
+                if (not isinstance(attempt, dict) or set(attempt) != {"tenant_id", "id"}
+                        or attempt["tenant_id"] != tenant_id
+                        or not isinstance(attempt["id"], str) or str(uuid.UUID(attempt["id"])) != attempt["id"]):
+                    raise InvalidApplicationRequest("expected_lease.attempt 格式不符")
+        except (ValueError, TypeError) as exc:
+            raise InvalidApplicationRequest("expected_lease 格式不符") from exc
+        return {"tenant_id": tenant_id, "id": lease["thread_id"]}, attempt, lease["owner_epoch"]
+
+    @staticmethod
     def _timestamp(value: Any, field: str) -> str:
         if not isinstance(value, str):
             raise _HttpError(400, "INVALID_REQUEST", f"{field} 必須是 ISO-8601 時間")
@@ -376,12 +402,14 @@ class Application:
                 return 200, self._workbench.stop_work(context.tenant_id, work_id, reason=reason, now=self._clock())
             if action == "take-over":
                 case_id, reason = self._required(body, "case_id", "reason")
-                return 200, self._workbench.take_over(context.tenant_id, case_id=case_id, work_id=work_id, new_owner=dict(context.actor), reason=reason, now=self._clock(), at_takeover_snapshot=body.get("at_takeover_snapshot"))
+                expected_thread, expected_attempt, expected_epoch = self._expected_lease(body, context.tenant_id)
+                return 200, self._workbench.take_over(context.tenant_id, case_id=case_id, work_id=work_id, new_owner=dict(context.actor), reason=reason, now=self._clock(), at_takeover_snapshot=body.get("at_takeover_snapshot"), expected_thread=expected_thread, expected_attempt=expected_attempt, expected_epoch=expected_epoch)
             if action == "return-to-ai":
                 if self._source_reader is None or self._ai_owner is None:
                     raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝權威來源讀取器或 AI owner")
                 case_id, ai_proposal = self._required(body, "case_id", "ai_proposal")
-                return 200, self._workbench.return_to_ai(context.tenant_id, case_id=case_id, work_id=work_id, ai_owner=dict(self._ai_owner), source_reader=lambda: dict(self._source_reader(context, work_id)), ai_proposal=ai_proposal, now=self._clock())
+                expected_thread, expected_attempt, expected_epoch = self._expected_lease(body, context.tenant_id)
+                return 200, self._workbench.return_to_ai(context.tenant_id, case_id=case_id, work_id=work_id, ai_owner=dict(self._ai_owner), source_reader=lambda: dict(self._source_reader(context, work_id)), ai_proposal=ai_proposal, now=self._clock(), expected_thread=expected_thread, expected_attempt=expected_attempt, expected_epoch=expected_epoch)
         if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "decisions") and parts[4] == "submit":
             self._require(context, "workbench:write", subject=_MERCHANT)
             body, nonce = self._body(environ), environ.get("HTTP_X_APPROVAL_NONCE")

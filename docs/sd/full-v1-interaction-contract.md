@@ -692,6 +692,36 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      這次操作真正生效的證據」，故未額外改動 `engine.py`／`workbench/service.py`／`repository.py`
      的函式簽章，避免無依據地擴大 Work 通用操作（非僅限 Thread 續辦）的介面。
      完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第十九輪）」節。
+- **v2.20 修訂**（Codex 獨審候選 `d7826b7` 退修 5 項）：
+  1. `recheck`／`check-transfer` 兩個唯讀查核入口先前直接 `api.command()` 並吞掉所有錯誤，
+     401/403 既不清除受限資料也不停止續辦。`interaction.mjs` 新增公開方法
+     `invalidateOn(error)`：僅在既有 `sessionError()` 判定為真時呼叫既有私有 `#fail()` 走同一套
+     身分終止轉換，回傳是否已處理；非身分錯誤（逾時、5xx、404 端點未部署）不中止既有流程，
+     `check-transfer` 新增 `checkError` 旗標顯示「可重試」提示。
+  2. `transfer`／`check-transfer` 的 `case_id` 改為讀取送出轉接當下選定 session 自己的 `case`
+     （`data.sessions[].case.id`），不是 `header.active_case`——兩者可能是不同的 Case 或根本
+     沒有活動 Case，原本在這兩種情形下完全不送查核或送錯 `case_id`。
+  3. P0：既有弱證據機制（連續兩次一致觀察）可能在 `lease-evidence` 真正查核到結果之前，就先在
+     `ui.refresh()` 內部自行解除卡住的 `pending`——兩次觀察一致只證明「彼此一致」，不能排除
+     「別次同一個 actor 的操作恰好造成一模一樣的轉移形狀」。`thread-workbench.mjs` 的 `recheck`
+     改為先用重整前卡住的 `pending` 嘗試 `lease-evidence`，明確拿到 `verified:false` 時標記
+     `pendingLeaseAttempt.unverified=true`；`maybeContinueWork()` 新增守門，這個旗標存在時
+     弱證據單獨不足以驅動對 Work 送出寫入。`services/execution/engine.py` 的
+     `take_over_work()`／`return_work_to_ai()` 新增可選的 `expected_thread`／`expected_attempt`／
+     `expected_epoch`，在既有 `lock_case_leases()` 鎖內核對呼叫端原本查核時使用的租約是否仍是
+     目前這一筆，不只核對「目前 owner 剛好是誰」；`services/application/http.py` 的
+     `work.take-over`／`work.return-to-ai` 新增可選 body 欄位 `expected_lease` 轉送這三個值。
+  4. `tests/db/full_v1_application/test_thread_workbench_evidence.py`：補 `stores` fixture
+     匯入；`_request_thread()` 的 REQUEST／QUEUE 實際把租約推進到 `owner_epoch=3`（不是 2），
+     同步調整全部 `claim`／`release`／`lease-evidence` 的 `expected_epoch` 與斷言；
+     `connectors/voice_gateway/boundary.py` 的遠端 `transfer_id`（`"tr_"` 前綴）不符標準 UUID，
+     誤當 `attempt_id` 查核應在 HTTP 邊界就回 400，不是走到資料庫回「查無此筆」。
+  5. `AUDIO_FALLBACK` 補上 `DENIED`（撤權／層級不足）與 `UNAVAILABLE`（符合資格但沒有錄音檔案）
+     兩個先前落到 `UNKNOWN` 通用文字的 `access_status`。事件正文／逐字稿文字／可下載錄音三項
+     經重讀 `services/conversations/text.py`、`services/conversations/timeline_projection.py`
+     確認：這個受管內容的持久化儲存層在目前程式碼庫中根本不存在（不是忘記接線），需要一個新的
+     子系統才能提供，已請 Supervisor 協調移交需要新子系統設計的任務。
+     完整細節見 [時間線消費契約](../../specs/full_v1/application/timeline.md)「修訂（第二十輪）」節。
 
 ### human_workflow 與 AI 恢復邊界
 

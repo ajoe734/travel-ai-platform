@@ -34,12 +34,19 @@ import { Interaction } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// services/conversations/timeline_projection.py:_evaluate_audio_access 的 access_status
+// 窮盡列舉（PLAYABLE 另外在 audioLine() 處理，不落到這個備援表）：DENIED 是「這位檢視者
+// 本身沒有播放權限或範圍不符」（撤權／層級不足），UNAVAILABLE 是「符合播放資格但這筆錄音
+// 根本沒有 audio_ref 可用」——兩者都不是「無法判定」，先前漏了這兩種，一律落到 UNKNOWN
+// 的通用文字，會把「明確被拒絕」誤呈現成「狀態不明」。
 const AUDIO_FALLBACK = {
   CONSENT_REQUIRED: '需要先取得錄音同意才能播放。',
   NOT_RECORDED: '這段沒有錄音。',
   REDACTED: '錄音已依保留政策刪除。',
   EXPIRED: '錄音保存期限已過。',
   METADATA_ONLY: '僅保留錄音中繼資料，無法播放。',
+  DENIED: '目前身分或範圍沒有播放這段錄音的權限（已撤權或層級不足）。',
+  UNAVAILABLE: '這段沒有可播放的錄音檔案。',
   UNKNOWN: '目前無法判定錄音存取狀態。',
 };
 
@@ -132,18 +139,22 @@ function transferable(sessions) {
 // （provider 端遠端編號）只用來給真人對照顯示，不是查核用的鍵。
 function renderTransferReceipt(receipt) {
   if (!receipt) return '';
+  // checkError：上一次點擊「查核轉接結果」遇到暫時性失敗（逾時／5xx／網路，不是 401/403——
+  // 那會直接清空整筆 receipt，見 handle() 的 check-transfer 分支），不是查核後確定的結果，
+  // 維持原本顯示的同時明確提示可以重試，不冒充成功或失敗。
+  const retryHint = receipt.checkError ? '<p class="notice" role="alert">上次查核暫時失敗，請重試。</p>' : '';
   if (receipt.evidence) {
     const { status, connected } = receipt.evidence;
-    if (connected) return `<p class="muted">上次轉接結果：已查核接通（transfer_id ${esc(receipt.transfer_id)}）</p>`;
-    if (status === 'FAILED') return `<p class="muted">上次轉接結果：已查核未接通（失敗，transfer_id ${esc(receipt.transfer_id)}）</p>`;
-    if (status) return `<p class="muted">上次轉接結果：已查核尚未接通（${esc(status)}，transfer_id ${esc(receipt.transfer_id)}）
+    if (connected) return `${retryHint}<p class="muted">上次轉接結果：已查核接通（transfer_id ${esc(receipt.transfer_id)}）</p>`;
+    if (status === 'FAILED') return `${retryHint}<p class="muted">上次轉接結果：已查核未接通（失敗，transfer_id ${esc(receipt.transfer_id)}）</p>`;
+    if (status) return `${retryHint}<p class="muted">上次轉接結果：已查核尚未接通（${esc(status)}，transfer_id ${esc(receipt.transfer_id)}）
       <button data-act="check-transfer" id="check-transfer-btn">重新查核轉接結果</button></p>`;
   }
   const label = receipt.state === 'REQUESTED' ? `已送出轉接請求（transfer_id ${esc(receipt.transfer_id)}），尚未接通` :
     receipt.state === 'FAILED' ? '轉接失敗，渠道未能提出轉接' : esc(receipt.state);
   const action = receipt.state === 'REQUESTED'
     ? '<button data-act="check-transfer" id="check-transfer-btn">查核轉接結果</button>' : '';
-  return `<p class="muted">上次轉接結果：${label}</p>${action}`;
+  return `${retryHint}<p class="muted">上次轉接結果：${label}</p>${action}`;
 }
 
 // lastTransferReceipt 必須按「已驗證登入 × tenant × Thread」隔離，不能是整個 mount 共用的
@@ -602,8 +613,15 @@ export function mount(doc, fetchSession, domains) {
     if (!sameIdentity(continuation, ui.state.context)) { pendingWorkContinuation = undefined; return; }
     await ui.open({ group: 'work', id: continuation.workId });
     if (!sameIdentity(continuation, ui.state.context)) { pendingWorkContinuation = undefined; return; }
-    if (continuation.act === 'claim') await ui.submit(ui.state.token, 'take-over', { case_id: continuation.caseId, reason: continuation.reason });
-    else await ui.submit(ui.state.token, 'return-to-ai', { case_id: continuation.caseId, ai_proposal: continuation.proposal });
+    // expected_lease：回報這筆續辦原本查核／送出那次 claim／release 當時使用的 Thread、
+    // handoff attempt 與（送出後）結果 epoch，交 services/execution/engine.py 在 Work
+    // 寫入鎖內核對目前租約是否仍是同一筆——不是只核對「目前 owner 剛好是誰」。
+    const expected_lease = { thread_id: continuation.threadId, attempt: continuation.attempt ?? null,
+      owner_epoch: continuation.fromEpoch + 1 };
+    if (continuation.act === 'claim') await ui.submit(ui.state.token, 'take-over',
+      { case_id: continuation.caseId, reason: continuation.reason, expected_lease });
+    else await ui.submit(ui.state.token, 'return-to-ai',
+      { case_id: continuation.caseId, ai_proposal: continuation.proposal, expected_lease });
     if (ui.state.phase === 'RECEIVED' && sameIdentity(continuation, ui.state.context)) {
       pendingWorkContinuation = undefined;
       await openThread(continuation.threadId);
@@ -635,6 +653,20 @@ export function mount(doc, fetchSession, domains) {
     const continuation = pendingWorkContinuation;
     if (ui.state.route?.group === 'thread' && ui.state.route.id === continuation.threadId) {
       if (ui.state.phase !== 'READY' || ui.state.pending) return;
+      // lease-evidence（leaseEvidenceVerified()／recheck 分支）按原始 event_id／attempt／
+      // expected_epoch 查核持久化歷史，比 continuationApplied() 單純比對「轉移形狀連續兩次
+      // 一致」更可信——後者承認無法排除「別次同一個 actor 的操作恰好造成一模一樣的轉移
+      // 形狀」（見 interaction.mjs 既有說明）。只有這個 Thread／已驗證登入還有一筆明確被
+      // lease-evidence 查核為 verified:false 的 pendingLeaseAttempt（見 recheck 分支設定
+      // 的 unverified 旗標）時，才不讓 continuationApplied() 的弱證據單獨驅動這裡對 Work
+      // 送出真正的寫入；這是伺服器端已經用更可信的管道明確回報「否」，不是「這個查核管道
+      // 暫時連不上」。查核管道本身失敗、尚未部署、或 attempt 本身是 null（例如第一次從
+      // AI_ACTIVE claim，當下還沒有任何 handoff attempt 可核對）都不會設這個旗標，維持既有
+      // 純弱證據機制——不能因為查無法連上這個查核管道，就連帶鎖住所有沒有部署這個端點的
+      // 既有部署。
+      if (pendingLeaseAttempt && pendingLeaseAttempt.unverified &&
+          pendingLeaseAttempt.threadId === continuation.threadId &&
+          sameIdentity(pendingLeaseAttempt, ui.state.context)) return;
       if (!continuationApplied(continuation, ui.state.data?.header, ui.state.context)) { pendingWorkContinuation = undefined; return; }
       if (continuation.act === 'release') { await continueWork(continuation); return; }
       pendingWorkContinuation = { ...continuation, awaitingConfirmation: true,
@@ -678,28 +710,77 @@ export function mount(doc, fetchSession, domains) {
       return guarded(() => ui.open({ group, id: threadId }, focus));
     }
     if (act === 'back') return guarded(() => ui.back(id => !!doc.getElementById(id)));
+    // Codex 十九輪獨審重現（P0 human_workflow）：ui.refresh() 內部既有的弱證據查核
+    // （interaction.mjs 的 threadReconciliation／confirmWeak）在重整當下就可能把 pending
+    // 直接解除（兩次觀察一致就判定弱 RESOLVED），這個解除發生在 Interaction 自己的 #load()
+    // 內部，跟下面主動呼叫 lease-evidence 是完全獨立的兩條路徑；先前的寫法把 lease-evidence
+    // 查核放在 ui.refresh() 之後，若弱證據恰好在這次 refresh() 就先解除了 pending，lease-
+    // evidence 連呼叫的機會都沒有（`pending?.unknown` 已經是 false），直接落到
+    // maybeContinueWork() 對 Work 送出真正的寫入——即使 lease-evidence 這次／上次查核明確
+    // 回報 verified:false。弱證據機制本身承認「兩次觀察彼此一致」不能排除「別次同一個 actor
+    // 的操作恰好造成一模一樣的轉移形狀」（見 interaction.mjs 的既有說明），一旦有 lease-
+    // evidence 這種按原始 event_id／attempt 查核的更可信管道可用，就不能讓它被這個時序問題
+    // 完全繞過。改為：用「重整前」還卡著的那筆 pending（而不是重整後的結果）先嘗試查核，
+    // 查核結果底定之後才呼叫 ui.refresh()；pendingLeaseAttempt 只有在拿到明確的
+    // verified:true 時才清空——只要這個 Thread／動作的 pendingLeaseAttempt 還在（不論是
+    // verified:false、暫時性失敗、或根本沒機會查核），就不讓 maybeContinueWork() 對 Work
+    // 自動送出寫入，留在查核中等下一輪有確定結果，不得憑連續兩次相同觀察硬套。
     if (act === 'recheck') return guarded(async () => {
-      await ui.refresh();
-      // ui.refresh() 本身只能靠既有的弱證據查核（interaction.mjs 的 threadReconciliation／
-      // confirmWeak）被動解除 claim／release 的 CHECK_ORIGINAL。若還卡著，且這一筆卡住的
-      // 動作正是我們自己剛才記下 attempt 的那一筆（同一個 Thread、同一個已驗證登入），改用
-      // lease-evidence 主動核對一次：伺服器端逐筆核對 event_id／kind／attempt／
-      // expected_epoch 是否確實由本次連線 session 已授權的 actor 完成，不靠猜。查核失敗
-      // （渠道暫時不可用、尚未部署此端點等）一律維持目前查核中，交由既有流程繼續處理，不視為
-      // 「查核後確定未套用」。
       const pending = ui.state.pending;
-      if (ui.state.route?.group === 'thread' && pending?.unknown &&
-          pendingLeaseAttempt && pendingLeaseAttempt.threadId === ui.state.route.id &&
-          sameIdentity(pendingLeaseAttempt, ui.state.context)) {
-        let verified = false;
-        try { verified = await leaseEvidenceVerified(ui.state.route.id, ui.state.context, pending, pendingLeaseAttempt.attempt); }
-        catch { /* 查核失敗，維持查核中，下次 recheck 再試，不代表確定未套用。 */ }
-        if (verified) {
-          ui.forget({ group: 'thread', id: ui.state.route.id });
+      const attempt = pendingLeaseAttempt;
+      const threadId = ui.state.route?.id;
+      // 不檢查 pending?.unknown 本身：剛送出失敗、CHECK_ORIGINAL 這一刻的 state.pending
+      // 是 submit() catch 裡組出的那個尚未補上 unknown 旗標的物件（見 interaction.mjs
+      // submit() 的 `Object.assign(this.#state, { phase: 'CHECK_ORIGINAL', pending })`
+      // 用的是本地變數，不是存進 #pending map、補了 unknown:true 的那一份）；要等第一次
+      // ui.refresh() 之後 #load() 才會把 state.pending 換成 map 裡那份有 unknown 的物件。
+      // 在 'thread' route group 底下，只要 state.pending 存在就一定代表這筆 claim／release
+      // 還沒有確定結果（成功會變成 RECEIVED 並清空 pending，確定失敗也會被 #fail() 清空），
+      // 不需要另外比對這個瞬間是否剛好補上了 unknown 這個欄位。
+      // attempt.attempt（送出 claim／release 當下的 handoff_attempt）可能是 null——
+      // 例如從 AI_ACTIVE 第一次 claim，當下還沒有任何 handoff attempt 可核對；
+      // leaseEvidenceVerified() 這時會直接短路回傳 false，完全不會真的發出請求，
+      // 跟「發出請求、伺服器明確回報 verified:false」是兩回事，不能當成後者去攔阻
+      // maybeContinueWork()，否則會把「根本沒有管道可查核」誤判成「查核後確定未套用」。
+      const checking = ui.state.route?.group === 'thread' && pending &&
+        attempt && attempt.attempt && attempt.threadId === threadId && sameIdentity(attempt, ui.state.context);
+      let verified = false, failure, responded = false;
+      if (checking) {
+        try { verified = await leaseEvidenceVerified(threadId, ui.state.context, pending, attempt.attempt); responded = true; }
+        catch (error) { failure = error; }
+      }
+      // 查核期間身分或 Thread 已經換過（登出、撤權、換帳號、切換頁面……），這次結果不屬於
+      // 目前畫面，不套用、也不當作查核後確定的結果（晚到回應）。
+      const stillCurrent = checking && sameIdentity(attempt, ui.state.context) &&
+        ui.state.route?.group === 'thread' && ui.state.route.id === threadId;
+      let explicitlyUnverified = false;
+      if (stillCurrent) {
+        if (failure) {
+          if (ui.invalidateOn(failure)) return; // 401/403：清除受限資料並停止續辦。
+          // 其餘（逾時／5xx／網路，含端點尚未部署的 404）是這個查核管道本身暫時用不了，
+          // 不是「查核後確定未套用」——維持查核中，下次 recheck 可再試，也完全不影響既有
+          // 弱證據機制繼續運作（見下方 maybeContinueWork() 只在「明確拿到 verified:false」
+          // 時才攔阻，不是「這次沒查到結果」就攔阻）。
+        } else if (verified) {
+          ui.forget({ group: 'thread', id: threadId });
           pendingLeaseAttempt = undefined;
-          await ui.refresh();
+        } else if (responded) {
+          explicitlyUnverified = true;
+          // 記下「這一筆已經被 lease-evidence 明確查核為 verified:false」，跟「根本沒有
+          // 機會查核」（端點不可用、尚未部署、attempt 本身是 null）區分開——只有前者才讓
+          // maybeContinueWork() 攔阻弱證據機制的自動續辦（見該函式的說明），後者維持既有
+          // 純弱證據機制，不能因為查無法連上這個查核管道就連帶鎖住所有沒有部署這個端點的
+          // 既有部署。
+          pendingLeaseAttempt = { ...attempt, unverified: true };
         }
       }
+      await ui.refresh();
+      // lease-evidence 這次明確回報 verified:false（不是查核管道本身失敗、也不是沒機會
+      // 查核）時，即使 ui.refresh() 內部既有的弱證據機制自己把 pending 解除了，也不能讓它
+      // 驅動 maybeContinueWork() 對 Work 送出真正的寫入——見本段開頭的說明：弱證據的「兩次
+      // 觀察一致」無法排除「別次同一個 actor 的操作恰好造成一模一樣的轉移形狀」，一旦有更
+      // 可信的 lease-evidence 查核結果擺在眼前且是明確的「否」，就不能被這個時序問題繞過。
+      if (explicitlyUnverified) return;
       await maybeContinueWork();
     });
     // claim 側弱證據確定生效之後交由真人明確確認是不是本人（見 maybeContinueWork() 的說明），
@@ -754,7 +835,7 @@ export function mount(doc, fetchSession, domains) {
       const attempt = header?.ownership?.handoff_attempt;
       return guarded(async () => {
         pendingWorkContinuation = activeWork ? { threadId, act: 'claim', fromEpoch: expected_epoch, workId: activeWork.id,
-          caseId: activeCase.id, reason, tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
+          caseId: activeCase.id, reason, attempt, tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
         pendingLeaseAttempt = { threadId, attempt, tenantId: context?.tenant_id, subjectKind: context?.subject_kind };
         await ui.submit(ui.state.token, 'claim', { expected_epoch });
         if (ui.state.phase === 'RECEIVED') {
@@ -780,6 +861,7 @@ export function mount(doc, fetchSession, domains) {
         // 真正由這次 release 造成的轉移，owner 必然原封不動等於這個值。
         pendingWorkContinuation = activeWork ? { threadId, act: 'release', fromEpoch: expected_epoch, workId: activeWork.id,
           caseId: activeCase.id, proposal: { summary, unresolved }, priorOwnerId: header?.ownership?.owner?.id,
+          attempt: header?.ownership?.handoff_attempt,
           tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
         pendingLeaseAttempt = { threadId, attempt: header?.ownership?.handoff_attempt,
           tenantId: context?.tenant_id, subjectKind: context?.subject_kind };
@@ -802,7 +884,15 @@ export function mount(doc, fetchSession, domains) {
     if (act === 'transfer') {
       const threadId = ui.state.route.id;
       const session_id = field('transfer-session').value;
-      const case_id = ui.state.data?.header?.active_case?.id;
+      // transfer-evidence 核對的 case_id 範圍是這個 session 自己的 case（services/
+      // conversations/timeline_projection.py 的 session.case，services/application/
+      // threads.py:201-215 的轉接授權與 read_transfer_attempt_evidence 的查核範圍都是按
+      // session 本身核對，不是 Thread 當下的 active_case）；兩者可能是不同的 Case（例如
+      // 這個 Thread 同時有多個 Case，或目前沒有任何活動 Case），用 header.active_case 會
+      // 在沒有活動 Case 時整個不送查核、或在活動 Case 換成別的 Case 時送出錯的 case_id，
+      // 兩種都查不到這次轉接真正的證據。
+      const session = (ui.state.data?.sessions || []).find(s => s.session_id === session_id);
+      const case_id = session?.case?.id;
       return guarded(async () => {
         await ui.submit(ui.state.token, 'transfer', { session_id });
         // ui.state.phase === 'RECEIVED' 已確保這不是一個因為中途身分切換而被 Interaction
@@ -830,13 +920,22 @@ export function mount(doc, fetchSession, domains) {
       const receipt = transferReceipts.get(key);
       if (!receipt?.attempt_id || !receipt.caseId || !receipt.sessionId) return;
       return guarded(async () => {
+        let evidence, failure;
         try {
-          const evidence = await api.command(context, { group: 'thread', id: threadId }, { action: 'transfer-evidence',
+          evidence = await api.command(context, { group: 'thread', id: threadId }, { action: 'transfer-evidence',
             body: { case_id: receipt.caseId, session_id: receipt.sessionId, attempt_id: receipt.attempt_id } });
-          if (transferReceiptKey(ui.state.context, ui.state.route?.id) === key) {
-            transferReceipts.set(key, { ...receipt, evidence });
-          }
-        } catch { /* 查核失敗（例如渠道暫時不可用），維持目前顯示，真人可再次點擊重試。 */ }
+        } catch (error) { failure = error; }
+        // 查核期間身分或 Thread 已經換過（晚到回應），這次結果不屬於目前畫面，不套用。
+        if (transferReceiptKey(ui.state.context, ui.state.route?.id) !== key) return;
+        if (failure) {
+          // 401/403：清除受限資料並停止續辦（含這筆殘留的轉接收據，見 render() 身分終止時
+          // 清空 transferReceipts 的既有處理）。其餘（逾時／5xx／網路）暫時性失敗，標記
+          // checkError 供畫面顯示可重試提示，不冒充查核結果。
+          if (ui.invalidateOn(failure)) return;
+          transferReceipts.set(key, { ...receipt, checkError: true });
+          return;
+        }
+        transferReceipts.set(key, { ...receipt, evidence, checkError: undefined });
       });
     }
   }

@@ -1252,6 +1252,43 @@ test('access_controls：沒有可下載錄音、也沒有可讀文字替代內�
   assert.ok(!html.includes('僅有文字轉錄'), '沒有真的可讀文字內容時不能宣稱已有文字轉錄替代');
 });
 
+// Codex 十九輪獨審重現（access_controls）：DENIED（這位檢視者本身沒有播放權限或範圍不符，
+// 即撤權／層級不足）與 UNAVAILABLE（符合播放資格但這筆錄音沒有 audio_ref 可用）先前都落到
+// AUDIO_FALLBACK 的 UNKNOWN 通用文字（見 services/conversations/timeline_projection.py 的
+// _evaluate_audio_access access_status 窮盡列舉），把「明確被拒絕」或「確定沒有檔案」誤呈現
+// 成「狀態不明」。
+test('access_controls：DENIED（撤權／層級不足）顯示明確的拒絕原因，不是通用的「無法判定」', async () => {
+  const deniedVoice = { session_id: 's3', conversation_id: 'c3', channel_type: 'VOICE', account: { tenant_id: 'A', id: 'acct-1' },
+    provider_session_ref: 'ref-3', case: { tenant_id: 'A', id: 'case-1' }, consent: null,
+    raw_status: 'ACTIVE', connection_status: 'UNKNOWN', connected_confirmed: false,
+    connected_evidence_ref: null, provider_result_ref: null, connected_at: null,
+    audio: { playable: false, audio_ref: null, access_status: 'DENIED' } };
+  const fixture = timelineFixture({ sessions: [...timelineFixture().sessions, deniedVoice] });
+  const srv = server({ fixture });
+  const { x } = await openThread(srv);
+  x.click('view-audio');
+  await flush();
+  const html = x.e('threadApp').innerHTML;
+  assert.ok(html.includes('沒有播放這段錄音的權限'), 'DENIED 必須明確顯示權限不足／撤權，不是「無法判定」');
+  assert.ok(!html.includes('目前無法判定錄音存取狀態'), 'DENIED 不應落到 UNKNOWN 的通用文字');
+});
+
+test('access_controls：UNAVAILABLE（符合播放資格但沒有錄音檔案）顯示明確原因，不是通用的「無法判定」', async () => {
+  const unavailableVoice = { session_id: 's4', conversation_id: 'c4', channel_type: 'VOICE', account: { tenant_id: 'A', id: 'acct-1' },
+    provider_session_ref: 'ref-4', case: { tenant_id: 'A', id: 'case-1' }, consent: null,
+    raw_status: 'ACTIVE', connection_status: 'UNKNOWN', connected_confirmed: false,
+    connected_evidence_ref: null, provider_result_ref: null, connected_at: null,
+    audio: { playable: false, audio_ref: null, access_status: 'UNAVAILABLE' } };
+  const fixture = timelineFixture({ sessions: [...timelineFixture().sessions, unavailableVoice] });
+  const srv = server({ fixture });
+  const { x } = await openThread(srv);
+  x.click('view-audio');
+  await flush();
+  const html = x.e('threadApp').innerHTML;
+  assert.ok(html.includes('沒有可播放的錄音檔案'), 'UNAVAILABLE 必須明確顯示沒有錄音檔案，不是「無法判定」');
+  assert.ok(!html.includes('目前無法判定錄音存取狀態'), 'UNAVAILABLE 不應落到 UNKNOWN 的通用文字');
+});
+
 // --- Codex 五輪獨審重現案例（P0 access_controls：pendingWorkContinuation 跨租戶寫入） ---
 test('P0 access_controls：release 逾時卡住的 work 續辦記憶綁定已驗證登入的 tenant；切店後開到另一個租戶同 id 的 Thread，不得被誤判成原本的 release 查核確定生效，不得對它送出 work.return-to-ai（跨租戶寫入）', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
@@ -1795,14 +1832,20 @@ test('P0 human_workflow：claim 逾時後，伺服器端 lease-evidence 核對 v
   assert.equal(takeOverCalls, 1);
 });
 
-test('human_workflow：release 逾時後，伺服器端 lease-evidence 核對 verified:false（查核失敗或尚未部署），完全不影響既有弱證據查核流程，仍是連續兩次一致的觀察才解除', async () => {
+test('P0 human_workflow：release 逾時後，伺服器端 lease-evidence 連續核對 verified:false，即使既有弱證據機制（連續兩次一致觀察）自己判定弱 RESOLVED，也不得單憑這個判定對 Work 送出 return-to-ai；原鍵一旦真的查核到 verified:true 才放行續辦（Codex 十九輪獨審重現：弱判定在查核前清除 pending，不能憑相同狀態把別次同 actor 操作當本次成功）', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
   const srv = server({ fixture });
+  // 只有第一次 release 逾時（回應遺失）；同一個 actor 之後重新操作一次 release（不同的
+  // expected_epoch、不同的 Idempotency-Key）必須正常完成，不被第一筆未核實的攔阻永久鎖住。
+  let releaseAttempts = 0;
   srv.addRoute('/v1/threads/t1/release', () => {
+    releaseAttempts += 1;
+    const owner_epoch = srv.served.header.ownership.owner_epoch + 1;
     srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
-      state: 'AI_RESUME_PENDING', owner_epoch: srv.served.header.ownership.owner_epoch + 1, human_connected: false } } };
-    throw new TypeError('response lost');
+      state: 'AI_RESUME_PENDING', owner_epoch, human_connected: false } } };
+    if (releaseAttempts === 1) throw new TypeError('response lost');
+    return json({ state: 'AI_RESUME_PENDING', owner_epoch });
   });
   let leaseEvidenceCalls = 0;
   srv.addRoute('/v1/threads/t1/lease-evidence', () => {
@@ -1826,9 +1869,26 @@ test('human_workflow：release 逾時後，伺服器端 lease-evidence 核對 ve
   assert.equal(returnToAiCalls, 0, 'verified:false 不是「確定未套用」，必須維持查核，不得視為確定結果');
   assert.ok(m.ui.state.pending?.unknown, '第一次重整（不論 lease-evidence 查核結果為何）都還不足以靠既有弱證據機制解除');
 
+  // 第二次重整：既有弱證據機制（threadReconciliation／confirmWeak）連續觀察到兩次一致的
+  // 轉移形狀，會在 ui.refresh() 內部自己判定弱 RESOLVED（這是它既有的既知殘留風險，見
+  // interaction.mjs 的說明：無法排除「別次同一個 actor 的操作恰好造成一模一樣的轉移形
+  // 狀」）。lease-evidence 這次依然明確回報 verified:false——這代表伺服器端已經用更可信
+  // 的原始 event_id／attempt 核對過，不是「這個查核管道暫時用不了」。即使畫面因為弱證據
+  // 解除而恢復正常（READY、pending 清空），也不能讓它驅動一次真正對 Work 送出的
+  // work.return-to-ai 寫入。
   x.click('recheck');
   await flush();
-  assert.equal(returnToAiCalls, 1, '既有弱證據機制（連續兩次一致觀察）仍應正常運作，不受 lease-evidence 查核失敗影響');
+  assert.equal(returnToAiCalls, 0,
+    '原鍵（lease-evidence 已明確查核為 verified:false 的這一筆）未核實，即使弱證據機制自己判定弱 RESOLVED，也禁止自動對 Work 送出寫入');
+  assert.equal(x.e('return-summary').value, 'hello', '人工填寫的交還摘要仍須保留，不因弱判定清空而遺失');
+
+  // 同一個 actor 重新操作一次 release（不同的 expected_epoch、不同的 Idempotency-Key）：
+  // 這是一次全新、合法的操作，不得被第一筆未核實的攔阻永久鎖住——這次直接成功（不逾時），
+  // 走的是 submit() 的 RECEIVED 分支，不經過 lease-evidence，必須正常續辦 return-to-ai。
+  x.click('release');
+  await flush();
+  assert.equal(releaseAttempts, 2, '第二次操作必須真的送出 release（不同鍵），不是被攔阻而完全不送');
+  assert.equal(returnToAiCalls, 1, '合法的新一次 release 必須正常續辦 work.return-to-ai，不受第一筆未核實攔阻影響');
 });
 
 test('human_workflow：轉接送出後（REQUESTED），真人點擊查核轉接結果會呼叫 transfer-evidence（用 attempt_id，不是顯示用的 transfer_id）並更新畫面為實際查核到的接通狀態', async () => {
@@ -1854,4 +1914,108 @@ test('human_workflow：轉接送出後（REQUESTED），真人點擊查核轉接
     'transfer-evidence 必須用 attempt_id（本地值），不是回應裡顯示用的 transfer_id（provider 端遠端編號）');
   assert.ok(x.e('threadApp').innerHTML.includes('已查核接通'), '查核到真的接通時要改顯示查核結果，不是一直停在「尚未接通」');
   assert.equal(m.ui.state.phase, 'READY', '查核轉接結果只更新畫面，不影響 Interaction 本身的狀態機');
+});
+
+// Codex 十九輪獨審重現（human_workflow）：先前 case_id 取自 header.active_case，不是這個
+// session 自己的 case（services/application/threads.py:201-215 的轉接授權與
+// read_transfer_attempt_evidence 的查核範圍都是按 session 本身核對）。預設 fixture 的
+// active_case 剛好也是 case-1，掩蓋了這個問題；這裡改成 active_case=null，驗證查核仍會
+// 送出、且用的是 session 自己的 case，不是（根本不存在的）active_case。
+test('human_workflow：header.active_case=null 時，轉接查核仍會送出、且 case_id 取自這個 session 自己的 case（Codex 十九輪獨審重現：原本完全不送查核）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header, active_case: null, active_case_status: 'UNKNOWN' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/transfer', () => json({ state: 'REQUESTED', transfer_id: 'tr-remote-3', attempt_id: 'ta-local-3' }));
+  const evidenceCalls = [];
+  srv.addRoute('/v1/threads/t1/transfer-evidence', options => {
+    evidenceCalls.push(JSON.parse(options.body));
+    return json({ status: 'CONNECTED', connected: true, connected_at: '2026-12-22T00:00:00Z' });
+  });
+
+  const { x } = await openThread(srv);
+  x.e('transfer-session').value = 's1';
+  x.click('transfer');
+  await flush();
+  x.click('check-transfer');
+  await flush();
+  assert.equal(evidenceCalls.length, 1, '沒有活動 Case 不代表這個 session 自己沒有 case，查核仍應送出');
+  assert.deepEqual(evidenceCalls[0], { case_id: 'case-1', session_id: 's1', attempt_id: 'ta-local-3' },
+    'case_id 必須是這個 session 自己的 case（case-1），不是 header.active_case（這裡是 null）');
+});
+
+test('human_workflow：header.active_case 換成別的 Case 時，轉接查核的 case_id 仍是這個 session 自己的 case，不是換掉的 active_case（Codex 十九輪獨審重現：原本送錯 case_id）', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_case: { tenant_id: 'A', id: 'case-2' }, active_case_status: 'KNOWN' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/transfer', () => json({ state: 'REQUESTED', transfer_id: 'tr-remote-4', attempt_id: 'ta-local-4' }));
+  const evidenceCalls = [];
+  srv.addRoute('/v1/threads/t1/transfer-evidence', options => {
+    evidenceCalls.push(JSON.parse(options.body));
+    return json({ status: 'CONNECTED', connected: true, connected_at: '2026-12-22T00:00:00Z' });
+  });
+
+  const { x } = await openThread(srv);
+  x.e('transfer-session').value = 's1';
+  x.click('transfer');
+  await flush();
+  x.click('check-transfer');
+  await flush();
+  assert.equal(evidenceCalls.length, 1);
+  assert.deepEqual(evidenceCalls[0], { case_id: 'case-1', session_id: 's1', attempt_id: 'ta-local-4' },
+    'case_id 仍須是這個 session 自己的 case（case-1），不是 header.active_case（這裡是 case-2）');
+});
+
+// Codex 十九輪獨審重現（access_controls）：recheck／check-transfer 兩個唯讀查核入口先前直接
+// api.command() 並吞掉所有錯誤，401/403（SESSION_INVALID／SCOPE_DENIED）時既不清除受限資料
+// 也不停止續辦；check-transfer 甚至會讓畫面停在 READY、繼續顯示舊的轉接收據與旅客資料。
+test('P0 access_controls：轉接結果查核（check-transfer）遇到 403 SCOPE_DENIED 必須清除受限資料並回到登入提示，不得停在 READY 繼續顯示舊資料', async () => {
+  const srv = server();
+  srv.addRoute('/v1/threads/t1/transfer', () => json({ state: 'REQUESTED', transfer_id: 'tr-remote-5', attempt_id: 'ta-local-5' }));
+  srv.addRoute('/v1/threads/t1/transfer-evidence', () => json({ code: 'SCOPE_DENIED' }, 403));
+
+  const { x, m } = await openThread(srv);
+  x.e('transfer-session').value = 's1';
+  x.click('transfer');
+  await flush();
+  assert.ok(x.e('threadApp').innerHTML.includes('check-transfer-btn'));
+
+  x.click('check-transfer');
+  await flush();
+  assert.equal(m.ui.state.phase, 'DENIED', '403 SCOPE_DENIED 必須終止身分，不得停在 READY');
+  assert.ok(!x.e('threadApp').innerHTML.includes('traveler-1'), '撤權後不得繼續顯示受限的旅客資料');
+  assert.ok(!x.e('threadApp').innerHTML.includes('check-transfer-btn'), '撤權後不得繼續顯示查核按鈕讓真人誤以為還能操作');
+});
+
+test('P0 access_controls：claim 逾時查核（recheck 呼叫 lease-evidence）遇到 401 SESSION_INVALID 必須清除受限資料並要求重新登入，不得停在查核中讓真人以為還在等待', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/threads/t1/claim', () => { throw new TypeError('response lost'); });
+  srv.addRoute('/v1/threads/t1/lease-evidence', () => json({ code: 'SESSION_INVALID' }, 401));
+
+  const { x, m } = await openThread(srv);
+  x.e('take-over-reason').value = 'inbox';
+  x.click('claim');
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+
+  x.click('recheck');
+  await flush();
+  assert.equal(m.ui.state.phase, 'EXPIRED', '401 SESSION_INVALID 必須終止身分、要求重新登入，不得停在查核中');
+  assert.ok(!x.e('threadApp').innerHTML.includes('traveler-1'), '登入逾時後不得繼續顯示受限的旅客資料');
+});
+
+test('access_controls：轉接結果查核遇到暫時性失敗（逾時／5xx）維持目前顯示並標記可重試，不冒充查核結果、也不清除資料', async () => {
+  const srv = server();
+  srv.addRoute('/v1/threads/t1/transfer', () => json({ state: 'REQUESTED', transfer_id: 'tr-remote-6', attempt_id: 'ta-local-6' }));
+  srv.addRoute('/v1/threads/t1/transfer-evidence', () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503));
+
+  const { x, m } = await openThread(srv);
+  x.e('transfer-session').value = 's1';
+  x.click('transfer');
+  await flush();
+  x.click('check-transfer');
+  await flush();
+  assert.equal(m.ui.state.phase, 'READY', '暫時性失敗不是身分終止，不得登出或撤權');
+  assert.ok(x.e('threadApp').innerHTML.includes('上次查核暫時失敗，請重試'), '暫時性失敗須明確提示可重試，不是悄悄維持原樣');
+  assert.ok(x.e('threadApp').innerHTML.includes('check-transfer-btn'), '仍須保留可重試的查核入口');
 });

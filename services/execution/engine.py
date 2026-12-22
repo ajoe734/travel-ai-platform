@@ -541,8 +541,20 @@ def take_over_work(
     now: str,
     at_takeover_snapshot: dict[str, Any] | None = None,
     cancel_unsent: bool = True,
+    expected_thread: dict[str, Any] | None = None,
+    expected_attempt: dict[str, Any] | None = None,
+    expected_epoch: int | None = None,
 ) -> dict[str, Any]:
-    """原子接手：同一交易取得 REPLY 與 EXECUTION 控制權、增加 owner_revision，取消未送出任務並保留已送出查核。"""
+    """原子接手：同一交易取得 REPLY 與 EXECUTION 控制權、增加 owner_revision，取消未送出任務並保留已送出查核。
+
+    ``expected_thread``／``expected_attempt``／``expected_epoch``（FV1-INTERACTION-TIMELINE）：
+    呼叫端若回報自己原本查核／送出那次 claim 當時使用的 Thread、handoff attempt 與
+    owner_epoch，在這把鎖內與目前鎖到的租約核對——只核對「目前 owner 剛好是同一個
+    actor」不足以證明這是呼叫端原本那次查核所對應的轉移，同一個 actor 之後可能已經
+    用別的 attempt 重新接手了同一個 Case；三者任一回報值與目前租約不符即拒絕，不接受
+    以「目前狀態看起來像誰」反推成功。任一參數未提供（``None``）就不核對該項，維持
+    既有呼叫端（例如尚未補上這項查核的入口）既有行為。
+    """
     r = _repos()
     leases = r["work"].lock_case_leases(conn, tenant_id, case_id)
     if leases:
@@ -558,6 +570,10 @@ def take_over_work(
                 or lease["owner"]["id"] != new_owner.get("actor_id")
                 or conn.execute("SELECT current_setting('app.actor_id',true)").fetchone()[0] != new_owner["actor_id"]):
             raise PermissionError("verified claim required")
+        if (expected_thread is not None and lease["thread"] != expected_thread
+                or expected_attempt is not None and lease["handoff_attempt"] != expected_attempt
+                or expected_epoch is not None and lease["owner_epoch"] != expected_epoch):
+            raise PermissionError("lease mismatch")
         state = read_handoff_state(conn, tenant_id=tenant_id, case_id=case_id, for_update=True)
         event = HandoffEvent(tenant_id, case_id, lease["handoff_attempt"]["id"], "TAKEOVER", state.version)
         if apply_event(state, event).outcome != "APPLIED":
@@ -663,8 +679,17 @@ def return_work_to_ai(
     ai_proposal: dict[str, Any],
     now: str,
     actor_id: str | None = None,
+    expected_thread: dict[str, Any] | None = None,
+    expected_attempt: dict[str, Any] | None = None,
+    expected_epoch: int | None = None,
 ) -> dict[str, Any]:
-    """交還重讀：TX1 讀接手快照 -> 交易外重讀原來源 -> 純規則比對 -> TX2 更新歸屬並寫入交還事件。"""
+    """交還重讀：TX1 讀接手快照 -> 交易外重讀原來源 -> 純規則比對 -> TX2 更新歸屬並寫入交還事件。
+
+    ``expected_thread``／``expected_attempt``／``expected_epoch``：見 take_over_work() 的
+    同名參數說明，這裡核對的是呼叫端原本查核／送出那次 release 當時使用的 Thread、
+    handoff attempt 與 owner_epoch，必須與這把鎖目前鎖到的（AI_RESUME_PENDING）租約一致，
+    不接受以「目前 owner 剛好是同一個 actor」反推成功。
+    """
     r = _repos()
 
     def _open_tx(conn):
@@ -685,6 +710,10 @@ def return_work_to_ai(
                         or case["current_owner"] != {"actor_kind": "EMPLOYEE", "actor_id": actor_id}
                         or ai_owner.get("actor_kind") != "AI_AGENT"):
                     raise PermissionError("pending handoff required")
+                if (expected_thread is not None and pending["thread"] != expected_thread
+                        or expected_attempt is not None and pending["handoff_attempt"] != expected_attempt
+                        or expected_epoch is not None and pending["owner_epoch"] != expected_epoch):
+                    raise PermissionError("lease mismatch")
             takeover_rev = case["owner_revision"]
             taken_events = r["work"].list_work_events(
                 conn, tenant_id=tenant_id, work_id=work_id, event_type="work.taken_over"
