@@ -15,9 +15,12 @@
 以下反例直接呼叫 `scripts.full_v1_recovery` 正式演練（`run_rehearsal` 的 `step_verify_conversation`）
 沿用的 `_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 這兩個共用
 查核入口本身，以查核輸入（monkeypatch 置換底層 `_fetch_conversation_restore_facts` /
-`_fetch_conversation_replay_facts`）模擬還原資料各缺陷維度（缺列、錯誤關聯、重複事件、歷史換序、
-內容竄改、重播後事件缺列／換序、outbox 等量替換），斷言正式 `StartupError` 與對應原因，
-且正常資料仍保持通過；不停用任何資料庫觸發器，也不僅止於比較快照差異。
+`_fetch_conversation_replay_facts`）模擬還原或重播資料各缺陷維度（缺列、錯誤關聯、重複事件、
+歷史換序、內容竄改、room/session 實際綁定被改值、重播後事件缺列／換序／同 id 下內容或序號被
+竄改、outbox 等量替換），斷言正式 `StartupError` 與對應原因，且正常資料仍保持通過；不停用任何
+資料庫觸發器，也不僅止於比較快照差異。兩個查核入口共用同一組全欄位事實核對
+（`_require_conversation_identity_facts`），使重播後的核對深度與還原後相同，
+而非只比對事件與 outbox 的 id 集合。
 """
 from __future__ import annotations
 
@@ -197,7 +200,8 @@ def test_conversation_projection_full_column_integrity_and_conflict_rejection(re
 def _seeded_identity() -> dict[str, object]:
     """反例測試共用的合成還原身分，欄位形狀與 `_seed_conversation_inbound` 回傳值一致（同主線兩筆訊息）。"""
     return {
-        "thread_id": str(uuid4()), "session_id": str(uuid4()), "account_id": CONVERSATION_ACCOUNT_ID,
+        "thread_id": str(uuid4()), "conversation_id": str(uuid4()), "session_id": str(uuid4()),
+        "account_id": CONVERSATION_ACCOUNT_ID,
         "messages": [
             {
                 "event_id": str(uuid4()), "inbox_event_id": str(uuid4()),
@@ -223,7 +227,15 @@ def _baseline_restore_facts(seeded: dict[str, object]) -> dict[str, object]:
         for message in seeded["messages"]
     ]
     shared_identity_counts = {message["source_event_id"]: 1 for message in seeded["messages"]}
-    return {"event_rows": event_rows, "inbox_rows": inbox_rows, "shared_identity_counts": shared_identity_counts}
+    room = (seeded["thread_id"], seeded["account_id"], "WEB", seeded["conversation_id"])
+    session = (
+        seeded["thread_id"], seeded["conversation_id"], seeded["account_id"], "WEB",
+        seeded["session_id"], "ACTIVE",
+    )
+    return {
+        "event_rows": event_rows, "inbox_rows": inbox_rows, "shared_identity_counts": shared_identity_counts,
+        "room": room, "session": session,
+    }
 
 
 def test_conversation_restore_identity_passes_on_normal_restore_facts(monkeypatch):
@@ -319,10 +331,44 @@ def test_restored_tampered_conversation_content_fails_projection_verification(mo
         _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
 
 
+def test_restored_tampered_room_binding_fails_projection_verification(monkeypatch):
+    """反例／房間綁定竄改：還原後 `channel_conversation` 的 id 未變，但 `external_ref`
+    這個實際外部房間識別碼被改值，`_verify_conversation_restore_identity` 必須以
+    `StartupError` 攔下，證明只核對 id 不足以查出同 id 下綁定被改值。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_restore_facts(seeded)
+    facts["room"] = facts["room"][:-1] + ("tampered-external-ref",)
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="對話房間綁定"):
+        _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_tampered_session_binding_fails_projection_verification(monkeypatch):
+    """反例／連線綁定竄改：還原後 `channel_session` 的 id 未變，但 `provider_ref`
+    這個實際外部連線識別碼被改值，`_verify_conversation_restore_identity` 必須以
+    `StartupError` 攔下，證明只核對 id 不足以查出同 id 下綁定被改值。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_restore_facts(seeded)
+    facts["session"] = facts["session"][:-2] + ("tampered-provider-ref", "ACTIVE")
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_restore_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="對話連線綁定"):
+        _verify_conversation_restore_identity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
 def _baseline_replay_facts(seeded: dict[str, object]) -> dict[str, object]:
-    """`_fetch_conversation_replay_facts` 在正常重播下應回傳的查核事實基準值。"""
+    """`_fetch_conversation_replay_facts` 在正常重播下應回傳的查核事實基準值：
+    與還原查核共用同一組全欄位事實，額外附上 outbox 身分集合。
+    """
     event_ids = [message["event_id"] for message in seeded["messages"]]
-    return {"thread_event_ids": event_ids, "outbox_ids": set(event_ids)}
+    return {**_baseline_restore_facts(seeded), "outbox_ids": set(event_ids)}
 
 
 def test_conversation_replay_integrity_passes_on_normal_replay_facts(monkeypatch):
@@ -330,7 +376,7 @@ def test_conversation_replay_integrity_passes_on_normal_replay_facts(monkeypatch
     seeded = _seeded_identity()
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_replay_facts",
-        lambda conn, *, tenant_id, thread_id: _baseline_replay_facts(seeded),
+        lambda conn, *, tenant_id, seeded: _baseline_replay_facts(seeded),
     )
     facts = _verify_conversation_replay_integrity(
         object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a",
@@ -344,12 +390,12 @@ def test_restored_missing_replay_event_fails_projection_verification(monkeypatch
     """
     seeded = _seeded_identity()
     facts = _baseline_replay_facts(seeded)
-    facts["thread_event_ids"] = facts["thread_event_ids"][:1]
+    facts["event_rows"] = facts["event_rows"][:1]
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_replay_facts",
-        lambda conn, *, tenant_id, thread_id: facts,
+        lambda conn, *, tenant_id, seeded: facts,
     )
-    with pytest.raises(StartupError, match="新增、遺漏或換序"):
+    with pytest.raises(StartupError, match="對話主線事件筆數不符"):
         _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
 
 
@@ -360,12 +406,64 @@ def test_restored_reordered_replay_events_fails_projection_verification(monkeypa
     """
     seeded = _seeded_identity()
     facts = _baseline_replay_facts(seeded)
-    facts["thread_event_ids"] = list(reversed(facts["thread_event_ids"]))
+    facts["event_rows"] = list(reversed(facts["event_rows"]))
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_replay_facts",
-        lambda conn, *, tenant_id, thread_id: facts,
+        lambda conn, *, tenant_id, seeded: facts,
     )
-    with pytest.raises(StartupError, match="新增、遺漏或換序"):
+    with pytest.raises(StartupError, match="事件識別、序號或內容摘要不符"):
+        _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_replay_tampered_content_with_same_event_id_fails_projection_verification(monkeypatch):
+    """反例／重播後同 id 內容竄改：兩次重播後主線事件的 id、序號與筆數皆正常，但其中
+    一則的內容摘要（envelope 的 content_hash）與原收件不符。這是 Codex 退修指出的落漏：
+    舊版 `_fetch_conversation_replay_facts` 只取排序後的事件 id 清單，同 id 下內容被
+    改值不會被讀到，`_verify_conversation_replay_integrity` 必須以 `StartupError` 攔下。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_replay_facts(seeded)
+    first = facts["event_rows"][0]
+    facts["event_rows"] = [first[:-1] + ("f" * 64,), facts["event_rows"][1]]
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="事件識別、序號或內容摘要不符"):
+        _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_replay_tampered_channel_sequence_with_same_event_id_fails_projection_verification(monkeypatch):
+    """反例／重播後同 id 序號竄改：兩次重播後主線事件的 id、內容摘要與筆數皆正常，但其中
+    一則的 `channel_sequence`（對外顯示序號）被改成另一個值。舊版查核只取事件 id 清單，
+    同 id 下序號被改值不會被讀到，`_verify_conversation_replay_integrity` 必須以
+    `StartupError` 攔下。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_replay_facts(seeded)
+    first = facts["event_rows"][0]
+    facts["event_rows"] = [first[:6] + (99, first[7]), facts["event_rows"][1]]
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="事件識別、序號或內容摘要不符"):
+        _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
+
+
+def test_restored_replay_tampered_room_binding_with_same_id_fails_projection_verification(monkeypatch):
+    """反例／重播後同 id 房間綁定竄改：`channel_conversation` 的 id 未變，但 `external_ref`
+    被改值。這是 Codex 退修指出的落漏：舊版重播查核完全不讀 room/session 綁定，
+    `_verify_conversation_replay_integrity` 必須以 `StartupError` 攔下。
+    """
+    seeded = _seeded_identity()
+    facts = _baseline_replay_facts(seeded)
+    facts["room"] = facts["room"][:-1] + ("tampered-external-ref",)
+    monkeypatch.setattr(
+        full_v1_recovery, "_fetch_conversation_replay_facts",
+        lambda conn, *, tenant_id, seeded: facts,
+    )
+    with pytest.raises(StartupError, match="對話房間綁定"):
         _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
 
 
@@ -379,7 +477,7 @@ def test_restored_duplicate_reply_dispatch_fails_projection_verification(monkeyp
     facts["outbox_ids"] = facts["outbox_ids"] | {str(uuid4())}
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_replay_facts",
-        lambda conn, *, tenant_id, thread_id: facts,
+        lambda conn, *, tenant_id, seeded: facts,
     )
     with pytest.raises(StartupError, match="新增、遺漏或替換"):
         _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")
@@ -397,7 +495,7 @@ def test_restored_outbox_identity_substituted_fails_projection_verification(monk
     facts["outbox_ids"] = {kept, str(uuid4())}
     monkeypatch.setattr(
         full_v1_recovery, "_fetch_conversation_replay_facts",
-        lambda conn, *, tenant_id, thread_id: facts,
+        lambda conn, *, tenant_id, seeded: facts,
     )
     with pytest.raises(StartupError, match="新增、遺漏或替換"):
         _verify_conversation_replay_integrity(object(), tenant_id="tenant_a", seeded=seeded, label="tenant_a")

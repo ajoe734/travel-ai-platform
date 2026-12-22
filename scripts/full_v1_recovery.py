@@ -599,6 +599,24 @@ def _snapshot_tenant_db(app_params: dict[str, str], tenants: dict[str, str]) -> 
                             (tenant_id,),
                         ).fetchall()
                     ],
+                    # 僅計數不足以查出同一房間／連線 id 下 external_ref、provider_ref 等實際
+                    # 綁定欄位被改值；在此記下完整欄位，供租戶 B 不變條件逐欄位核對。
+                    "channel_conversation": [
+                        [str(r[0]), str(r[1]), str(r[2]), r[3], r[4]]
+                        for r in conn.execute(
+                            """SELECT id, thread_id, account_id, channel, external_ref
+                               FROM channel_conversation WHERE tenant_id = %s ORDER BY id""",
+                            (tenant_id,),
+                        ).fetchall()
+                    ],
+                    "channel_session": [
+                        [str(r[0]), str(r[1]), str(r[2]), str(r[3]), r[4], r[5], r[6]]
+                        for r in conn.execute(
+                            """SELECT id, thread_id, conversation_id, account_id, channel, provider_ref, status
+                               FROM channel_session WHERE tenant_id = %s ORDER BY id""",
+                            (tenant_id,),
+                        ).fetchall()
+                    ],
                     "conversation_event": [
                         [str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]), int(r[5]), int(r[6]),
                          str(r[7]) if r[7] else None, r[8], r[9]]
@@ -1211,10 +1229,15 @@ def _seed_conversation_inbound(conn: Any, *, tenant_id: str, label: str, now: st
         )
         require(result.receipt.outcome == "CREATED" and acks == ["CREATED"],
                 f"{label} 第{position}則對話收件應為 CREATED")
-        content_hash = conn.execute(
-            "SELECT envelope->>'content_hash' FROM conversation_event WHERE tenant_id = %s AND id = %s",
-            (tenant_id, event_id),
-        ).fetchone()[0]
+        # receive_verified_text_inbound 的 store_transaction 已提交並回到 IDLE：
+        # SET LOCAL 設定的 app.tenant_id 已失效，裸查會被 conversation_event 的
+        # store_scope（經 tenant 的 visible_store）判定不可見。以獨立的短交易
+        # 重新取得 tenant 範圍讀回，離開後再收下一則，使下一次 ingress 仍是 IDLE。
+        with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=REHEARSAL_ACTOR):
+            content_hash = conn.execute(
+                "SELECT envelope->>'content_hash' FROM conversation_event WHERE tenant_id = %s AND id = %s",
+                (tenant_id, event_id),
+            ).fetchone()[0]
         messages.append({
             "event_id": event_id, "inbox_event_id": result.receipt.inbox_event_id,
             "source_event_id": source_event_id, "text": text, "content_hash": content_hash,
@@ -1226,8 +1249,8 @@ def _seed_conversation_inbound(conn: Any, *, tenant_id: str, label: str, now: st
 
 
 def _fetch_conversation_restore_facts(conn: Any, *, tenant_id: str, seeded: dict[str, Any]) -> dict[str, Any]:
-    """還原後單一租戶對話收件投影逐筆（依 sequence 排序）的唯讀查核事實，
-    供 `_verify_conversation_restore_identity` 核對。"""
+    """還原後單一租戶對話收件投影逐筆（依 sequence 排序）、room/session 實際綁定的唯讀查核事實，
+    供 `_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 共用核對。"""
     event_rows = conn.execute(
         """SELECT id::text, thread_id::text, session_id::text, inbox_id::text, account_id::text,
                   sequence, channel_sequence, envelope->>'content_hash'
@@ -1249,37 +1272,74 @@ def _fetch_conversation_restore_facts(conn: Any, *, tenant_id: str, seeded: dict
         ).fetchone()[0]
         for message in seeded["messages"]
     }
+    # 外部房間／連線識別碼（external_ref、provider_ref）以 id 查詢既有的同一列；
+    # 由 id 不變但這兩個實際綁定欄位被改值的反例證明只核對 id 不足以攔下綁定竄改。
+    room = conn.execute(
+        """SELECT thread_id::text, account_id::text, channel, external_ref
+           FROM channel_conversation WHERE tenant_id = %s AND id = %s""",
+        (tenant_id, seeded["conversation_id"]),
+    ).fetchone()
+    session = conn.execute(
+        """SELECT thread_id::text, conversation_id::text, account_id::text, channel, provider_ref, status
+           FROM channel_session WHERE tenant_id = %s AND id = %s""",
+        (tenant_id, seeded["session_id"]),
+    ).fetchone()
     return {
         "event_rows": event_rows, "inbox_rows": inbox_rows, "shared_identity_counts": shared_identity_counts,
+        "room": room, "session": session,
     }
 
 
-def _verify_conversation_restore_identity(
-    conn: Any, *, tenant_id: str, seeded: dict[str, Any], label: str,
-) -> dict[str, Any]:
-    """核對單一租戶還原後對話收件逐筆（依 sequence 排序）完整身分、兩種序號、內容摘要與帳號關聯；
-    缺列、換序、重複或錯誤關聯皆觸發 StartupError。
+def _require_conversation_identity_facts(
+    facts: dict[str, Any], *, seeded: dict[str, Any], label: str,
+) -> None:
+    """核對一組對話收件查核事實（還原後或重播後皆可共用）的主線事件完整身分、兩種序號、
+    內容摘要、收件帳號關聯與 room/session 實際綁定；缺列、換序、重複、錯誤關聯或綁定被
+    改值（即使 id 不變）皆觸發 StartupError。
 
-    正式演練（`run_rehearsal` 的 `step_verify_conversation`）與反例測試共用同一入口；
-    反例測試以替身查核輸入置換 `_fetch_conversation_restore_facts`，證明每個缺陷維度都會被此函式攔下。
+    `_verify_conversation_restore_identity` 與 `_verify_conversation_replay_integrity` 共用同一入口，
+    使重播後也以與還原後相同的穩定鍵深度核對，而非只比對事件與 outbox 的 id 集合。
     """
-    facts = _fetch_conversation_restore_facts(conn, tenant_id=tenant_id, seeded=seeded)
     messages = seeded["messages"]
-    require(len(facts["event_rows"]) == len(messages), f"{label} 還原後對話主線事件筆數不符")
+    require(len(facts["event_rows"]) == len(messages), f"{label}對話主線事件筆數不符")
     for position, (message, row) in enumerate(zip(messages, facts["event_rows"]), start=1):
         expected = (
             message["event_id"], seeded["thread_id"], seeded["session_id"], message["inbox_event_id"],
             seeded["account_id"], position, position, message["content_hash"],
         )
-        require(row == expected, f"{label} 第{position}則對話收件事件識別、序號或內容摘要不符")
+        require(row == expected, f"{label}第{position}則對話收件事件識別、序號或內容摘要不符")
     inbox_by_id = {row[0]: row for row in facts["inbox_rows"]}
     for message in messages:
         row = inbox_by_id.get(message["inbox_event_id"])
         require(
             row == (message["inbox_event_id"], seeded["account_id"], "PROCESSED", message["source_event_id"]),
-            f"{label} 還原後收件帳號關聯或狀態不符",
+            f"{label}收件帳號關聯或狀態不符",
         )
-    for message in messages:
+    require(
+        facts["room"] == (seeded["thread_id"], seeded["account_id"], "WEB", seeded["conversation_id"]),
+        f"{label}對話房間綁定（主線、帳號或外部識別碼）不符",
+    )
+    require(
+        facts["session"] == (
+            seeded["thread_id"], seeded["conversation_id"], seeded["account_id"], "WEB",
+            seeded["session_id"], "ACTIVE",
+        ),
+        f"{label}對話連線綁定（主線、房間、帳號或外部識別碼）不符",
+    )
+
+
+def _verify_conversation_restore_identity(
+    conn: Any, *, tenant_id: str, seeded: dict[str, Any], label: str,
+) -> dict[str, Any]:
+    """核對單一租戶還原後對話收件逐筆（依 sequence 排序）完整身分、兩種序號、內容摘要、
+    帳號關聯與 room/session 實際綁定；缺列、換序、重複、錯誤關聯或綁定竄改皆觸發 StartupError。
+
+    正式演練（`run_rehearsal` 的 `step_verify_conversation`）與反例測試共用同一入口；
+    反例測試以替身查核輸入置換 `_fetch_conversation_restore_facts`，證明每個缺陷維度都會被此函式攔下。
+    """
+    facts = _fetch_conversation_restore_facts(conn, tenant_id=tenant_id, seeded=seeded)
+    _require_conversation_identity_facts(facts, seeded=seeded, label=f"{label} 還原後")
+    for message in seeded["messages"]:
         require(
             facts["shared_identity_counts"].get(message["source_event_id"]) == 1,
             f"{label} 不得查見其他租戶共用帳號與來源識別碼下的對話收件",
@@ -1287,38 +1347,33 @@ def _verify_conversation_restore_identity(
     return facts
 
 
-def _fetch_conversation_replay_facts(conn: Any, *, tenant_id: str, thread_id: str) -> dict[str, Any]:
-    """重播後單一租戶對話主線事件與回覆派送身分序列的唯讀查核事實，
-    供 `_verify_conversation_replay_integrity` 核對。"""
-    thread_event_ids = [
-        row[0] for row in conn.execute(
-            "SELECT id::text FROM conversation_event WHERE tenant_id = %s AND thread_id = %s ORDER BY sequence",
-            (tenant_id, thread_id),
-        ).fetchall()
-    ]
+def _fetch_conversation_replay_facts(conn: Any, *, tenant_id: str, seeded: dict[str, Any]) -> dict[str, Any]:
+    """重播後單一租戶對話主線事件、room/session 綁定、收件關聯與回覆派送身分序列的唯讀查核事實，
+    供 `_verify_conversation_replay_integrity` 核對。沿用與還原查核相同的全欄位事實入口，使同一
+    識別碼下的內容、序號或綁定被竄改，而不只是事件／outbox 的 id 集合被新增、遺漏或替換，也能被攔下。
+    """
+    identity_facts = _fetch_conversation_restore_facts(conn, tenant_id=tenant_id, seeded=seeded)
     outbox_ids = {
         row[0] for row in conn.execute(
             "SELECT id::text FROM outbox_event WHERE tenant_id = %s AND aggregate_id = %s",
-            (tenant_id, thread_id),
+            (tenant_id, seeded["thread_id"]),
         ).fetchall()
     }
-    return {"thread_event_ids": thread_event_ids, "outbox_ids": outbox_ids}
+    return {**identity_facts, "outbox_ids": outbox_ids}
 
 
 def _verify_conversation_replay_integrity(
     conn: Any, *, tenant_id: str, seeded: dict[str, Any], label: str,
 ) -> dict[str, Any]:
-    """核對兩次重播後對話主線事件與回覆派送的身分序列未被新增、遺漏、換序或等量替換；
-    任一差異即觸發 StartupError。
+    """核對兩次重播後對話主線事件完整身分、兩種序號、內容摘要、收件關聯、room/session 綁定
+    與回覆派送身分序列，未被新增、遺漏、換序、等量替換或同 id 下的內容竄改；任一差異即觸發
+    StartupError。
 
     正式演練與反例測試共用同一入口；反例測試以替身查核輸入置換 `_fetch_conversation_replay_facts`。
     """
-    facts = _fetch_conversation_replay_facts(conn, tenant_id=tenant_id, thread_id=seeded["thread_id"])
+    facts = _fetch_conversation_replay_facts(conn, tenant_id=tenant_id, seeded=seeded)
+    _require_conversation_identity_facts(facts, seeded=seeded, label=f"{label} 兩次重播後")
     expected_event_ids = [message["event_id"] for message in seeded["messages"]]
-    require(
-        facts["thread_event_ids"] == expected_event_ids,
-        f"{label} 兩次重播後對話主線事件被新增、遺漏或換序",
-    )
     require(
         facts["outbox_ids"] == set(expected_event_ids),
         f"{label} 兩次重播後對話回覆派送事件被新增、遺漏或替換",
