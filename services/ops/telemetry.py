@@ -11,7 +11,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 import logging
-import re
 from typing import Any
 from uuid import uuid4
 
@@ -30,7 +29,6 @@ from services.ops.reconciliation_metrics import ReconciliationMetrics, measure_r
 from services.ops.transfer_metrics import TransferMetrics, measure_transfer_metrics
 
 OTEL_ATTRIBUTE_PREFIX = "travel."
-_SPAN_NAME = re.compile(r"[a-z][a-z0-9_.-]*")
 _trace: ContextVar[tuple[str, str] | None] = ContextVar("ops_trace", default=None)
 _span_logger = logging.getLogger("services.ops.request_trace")
 
@@ -76,13 +74,12 @@ def request_span(name: str, *, trace_id: str):
     finally:
         _trace.reset(token)
         try:
-            if _SPAN_NAME.fullmatch(name):
-                _span_logger.info({
-                    "name": name, "trace_id": trace, "span_id": span, "status_code": status,
-                    "start_time_unix_nano": _to_unix_nano(started),
-                    "end_time_unix_nano": max(_to_unix_nano(started), _to_unix_nano(datetime.now(timezone.utc))),
-                    "attributes": _attributes(values),
-                })
+            _span_logger.info({
+                "name": name, "trace_id": trace, "span_id": span, "status_code": status,
+                "start_time_unix_nano": _to_unix_nano(started),
+                "end_time_unix_nano": max(_to_unix_nano(started), _to_unix_nano(datetime.now(timezone.utc))),
+                "attributes": _attributes(values),
+            })
         except Exception:
             # 觀測失敗不改變已完成的回應。
             pass
