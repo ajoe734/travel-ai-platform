@@ -467,10 +467,11 @@ def test_raw_receipt_preserves_other_gaps(tmp_path, suffix):
     report = run(path, 1)
     assert not report["structure_complete"]
     assert report["gaps"] == {
+        "release_matrix": ["UCV-AT-001.journey_mismatch", "UCV-AT-012.journey_mismatch"],
         "UCV-AT-001": ["travel_json_receipt_required"],
         "UCV-AT-012": ["missing_id"],
     }
-    assert len(report["structurally_valid"]) == 17
+    assert len(report["structurally_valid"]) == 16
 
 
 def test_missing_files_and_version(tmp_path):
