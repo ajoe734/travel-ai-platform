@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from voice_evidence_test import bundle, run, write
+from voice_evidence_test import KEYS, bundle, run, write
 
 
 @pytest.mark.parametrize("ref", ["v1", "ucv"])
@@ -106,6 +106,44 @@ def test_independently_passing_ucv_must_match_journey(tmp_path, field):
         rows[0][field] = "other"
     write(manifest, rows)
     assert "UCV-AT-001.journey_mismatch" in matrix_gaps(path)
+
+
+def share_travel_run(path, key, v1_id, *, reuse_case, reverse=False):
+    main = json.loads(path.read_text())
+    original = next(row for row in main if row["id"] == key)
+    source = json.loads((path.parent / original["receipt"]).read_text())
+    manifest = path.parent / "v1.json"
+    rows = json.loads(manifest.read_text())
+    claim = next(row for row in rows if row["id"] == v1_id)
+    receipt = path.parent / claim["receipt"]
+    data = json.loads(receipt.read_text())
+    for record in (claim, data):
+        record.update(run_id=original["run_id"], entry=original["entry"])
+        if reuse_case:
+            record["case"] = original["case"]
+    if reuse_case:
+        data["log"] = source["log"]
+    if reverse:
+        write(path, main[::-1])
+        rows.reverse()
+    write(manifest, rows)
+    write(receipt, data)
+
+
+@pytest.mark.parametrize("key", KEYS)
+@pytest.mark.parametrize("v1_id,reverse", [("V1-AT-001", False), ("V1-AT-059", True)])
+def test_release_rejects_reused_travel_case(tmp_path, key, v1_id, reverse):
+    path = bundle(tmp_path)
+    share_travel_run(path, key, v1_id, reuse_case=True, reverse=reverse)
+    assert f"{v1_id}.duplicate_case" in matrix_gaps(path)
+
+
+def test_distinct_cases_in_one_run_with_shared_ucv_rows(tmp_path):
+    path = bundle(tmp_path)
+    share_travel_run(path, "real_channels", "V1-AT-001", reuse_case=False, reverse=True)
+    report = run(path, 0)
+    assert report["structure_complete"]
+    assert report["structurally_valid"].count("UCV-AT-001") == 1
 
 
 def test_joint_audit_rejects_cross_matrix_case_reuse(tmp_path):
