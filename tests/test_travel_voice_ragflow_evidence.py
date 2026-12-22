@@ -164,6 +164,7 @@ def test_detached_metric_source(tmp_path, receipt, path):
     (LATENCY, "sample_count", 0), (LATENCY, "expected_count", 11),
     (LATENCY, "available", False), (LATENCY, "min_ms", -1),
     (LATENCY, "p95_ms", 10), (LATENCY, "p50_ms", True),
+    (LATENCY, "p95_ms", 230),
     (COST, "query_count", 0), (COST, "status", "partial"),
     (COST, "currency", "TWD"), (COST, "embedding_cost_usd", -1),
     (COST, "total_cost_usd", 0.0), (COST, "cost_per_1k_queries_usd", 1.0),

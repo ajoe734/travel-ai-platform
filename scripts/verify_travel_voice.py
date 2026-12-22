@@ -130,6 +130,7 @@ channels 渠道陣列），收據另填 assessment_id 及 snapshots（Retirement
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from dataclasses import fields
@@ -143,7 +144,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
-from scripts.ragflow_holdout import SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION
+from scripts.ragflow_holdout import SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION, percentile_linear
 from services.source_context.model import STATIC
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
 
@@ -1444,11 +1445,33 @@ def valid_quality(mrr, citation, count, source, hits):
 
 def valid_latency(metric, count, source):
     low, median, p95, high = values = [metric[k] for k in ("min_ms", "p50_ms", "p95_ms", "max_ms")]
-    return (all(map(nonnegative_number, values)) and low <= median <= p95 <= high
-            and (count != 1 or low == high)
+    if not (all(map(nonnegative_number, values)) and low <= median <= p95 <= high
             and exact_snapshot(metric, status="available", available=True, sample_count=count,
                                expected_count=count, min_ms=low, p50_ms=median, p95_ms=p95,
-                               max_ms=high, data_source=source))
+                               max_ms=high, data_source=source)):
+        return False
+    if count == 1:
+        return low == high
+    if count == 2:
+        return (median == percentile_linear((low, high), 0.50)
+                and p95 == percentile_linear((low, high), 0.95))
+
+    # p95 落在最後兩筆之間時，倒數第二筆至少是中位數。從 21 筆起，
+    # 最大值不再參與插值，僅憑摘要無法進一步縮小範圍。
+    position = 0.95 * (count - 1)
+    if position <= count - 2:
+        return True
+    weight = position - (count - 2)
+    lower = percentile_linear((median, high), weight)
+    if count == 3:
+        return p95 == lower
+    # 四筆時兩個中間值的平均為 median，較小者至少為 low。
+    # 反推上界及再次插值可能累積數個浮點捨入誤差。
+    upper = high
+    if count == 4:
+        penultimate = min(high, median + (median - low))
+        upper = percentile_linear((penultimate, high), weight)
+    return lower - 4 * math.ulp(lower) <= p95 <= upper + 4 * math.ulp(upper)
 
 
 def valid_cost(metric, source):
