@@ -319,6 +319,41 @@ def native_media(refs, binding, simulated):
     return rows
 
 
+def design_and_devices(refs, binding, simulated):
+    # 只組出申報格式，沒有設計成果或實機操作。
+    refs.update({name: str(uuid4()) for name in voice.REQUIRED_REFS["design_and_devices"]})
+    common = {k: binding[k] for k in voice.CHANNEL_BINDING}
+    baseline = voice.design.load_baseline()
+    version = dict(source_commit="e" * 40, spec_version=baseline.spec_version,
+                   sample_data_version="sample-1", produced_date="2026-12-20")
+
+    def items(names):
+        return [dict(id=name, status="covered", review_status="reviewed", deliverable_ids=["design-a"],
+                     states_covered=["normal", "exception"]) for name in names]
+
+    receipt = dict(
+        version, delivery_state="complete", synthetic=simulated,
+        tool=dict(name="synthetic-tool", version="1.0", version_available=True),
+        viewports=dict(desktop=dict(width=1440, height=900), narrow=dict(width=390, height=844),
+                       reflow_rules=["single column"]),
+        differences=["none"], changes_this_round=["first round"],
+        review=dict(status="reviewed", reviewer=str(uuid4()), reviewed_date="2026-12-21",
+                    actual_scope="all requirements", conclusion="accepted"),
+        deliverables=[dict(version, id="design-a", title="synthetic design", kind="external_link",
+                           url="https://example.invalid/design", access_conditions="project members",
+                           states=["normal", "exception"],
+                           requirements=[*baseline.ui_ids, *baseline.journey_ids])],
+        requirements=dict(ui=items(baseline.ui_ids), journeys=items(baseline.journey_ids)))
+    return dict(
+        design_review=dict(common, review_ref=refs["design_review"], journeys_ref=refs["journeys"],
+                           receipt=receipt),
+        device_operations=[
+            dict(common, operation=operation, evidence_ref=refs[operation], external_evidence=evidence,
+                 device_environment="simulation" if simulated else "device_test",
+                 device_source="fixture" if simulated else "physical device", result="passed")
+            for operation, evidence in voice.DEVICE_OPERATIONS.items()])
+
+
 def holdout_report(refs, run_id, simulated):
     # 僅在測試中模擬供應商申報格式，兩條路徑都使用正式離線計分器。
     annotations, observations = build_synthetic_holdout()
@@ -385,6 +420,8 @@ def bundle(directory, simulated=False):
             data["channel_operations"] = channel_operations(refs, binding)
         if key == "ragflow_measurements":
             data["holdout_report"] = holdout_report(refs, binding["run_id"], simulated)
+        if key == "design_and_devices":
+            data.update(design_and_devices(refs, binding, simulated))
         if key == "canary_recovery":
             rows[-1]["deployment_inventory"] = dict(
                 candidate_sha=SHA, tenant_id="tenant-a", environment=binding["environment"],

@@ -176,6 +176,20 @@ refs 的 quality、latency、cost、isolation 由 holdout_measurement_ref 依項
 整份摘錄計算，僅供核對內容一致性。成本按其獨立查詢量計算。observations_run_id 對應收據 run_id，標註集 ID
 須去識別。只收完整且通過的非空樣本。實測申報須人工標註與固定版引擎紀錄，
 模擬沿用合成報告的兩個 synthetic 來源及 null 觀測版本與摘要。
+design_and_devices 另填 design_review 與 device_operations 陣列。design_review 恰含 DESIGN_REVIEW_FIELDS，
+租戶、環境、run_id、候選 SHA 與 data_source 同外層收據，review_ref、journeys_ref 分別對
+refs.design_review、refs.journeys，receipt 為設計交付清單。清單的基準、欄位與規則沿用
+docs/ux/unified-conversation/validate_design_receipt.py，須逐項列齊 UI-01～23 與 J-01～16，各為
+covered 與 reviewed，整體為 complete 與 reviewed。source_commit 是設計所依規格的來源提交，不必等於
+候選 SHA，審查對象由 design_review 的 candidate_sha 綁定。reviewer 填 UUIDv4 去識別代碼，synthetic
+在模擬收據填 true，實測申報填 false。本機匯出檔以本儲存庫根目錄為準，外部連結不連線查核。
+device_operations 恰含 DEVICE_OPERATIONS 的五項各一筆：mobile（手機）、keyboard（鍵盤）、focus（焦點
+可見與返回）、zoom（縮放）、no_audio（無音訊）。每筆恰含 DEVICE_FIELDS，綁定同上，evidence_ref 對 refs
+的同名引用，result 沿用 full_v1_evidence 的 STATUSES，只有 passed 算達成。external_evidence 填
+DEVICE_OPERATIONS 所列代碼，取自 V1-AT-047、060 共用的 DEVICE_EVIDENCE，焦點以實體鍵盤操作取證。
+實測申報的 device_environment 與 device_source 沿用該兩項的 DEVICE_ENVIRONMENTS 與實機來源規則，
+模擬分別只收 simulation 與 fixture。refs 為各自獨立的 UUIDv4。此處不證明設計審查或實機操作已完成，
+也不代替 V1-AT-047、060 的逐列收據。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
 保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
 deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
@@ -188,6 +202,7 @@ channels 渠道陣列），收據另填 assessment_id 及 snapshots（Retirement
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import re
@@ -214,12 +229,25 @@ from services.ops.retirement import RetirementEvidence, assess_retirement_invent
 from specs.full_v1.shared.thread_scope import PROPOSAL_TOOL_BY_OPERATION
 
 
+def load_design_validator():
+    # 所在目錄名稱含連字號，不能以一般 import 載入。dataclass 需先登記於 sys.modules。
+    path = shared.ROOT / "docs/ux/unified-conversation/validate_design_receipt.py"
+    spec = importlib.util.spec_from_file_location("validate_design_receipt", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+design = load_design_validator()
+
+
 REQUIRED_REFS = {
     "operational_acceptance_sha": ("migration", "db", "api", "worker", "ui", "model", "ci"),
     "real_channels": ("authorization", "line", "web", "email", "pms", "notification", "payment"),
     "native_voice_media": ("gateway_sha", "travel_api", "webrtc", "phone", "handoff", "consent"),
     "ragflow_measurements": ("image_digest", "holdout", "quality", "latency", "cost", "isolation"),
-    "design_and_devices": ("design_review", "journeys", "mobile", "keyboard", "zoom", "no_audio"),
+    "design_and_devices": ("design_review", "journeys", "mobile", "keyboard", "focus", "zoom", "no_audio"),
     "release_matrix": ("features", "services", "v1", "ucv", "faults", "negative_results"),
     "canary_recovery": ("approval", "monitoring", "owner", "stop_writes", "reconciliation",
                         "rollback", "restore", "retirement_decision"),
@@ -2355,6 +2383,140 @@ def check_ragflow(receipt, refs, simulated):
     return issues
 
 
+DESIGN_REVIEW_FIELDS = {*CHANNEL_BINDING, "review_ref", "journeys_ref", "receipt"}
+DEVICE_OPERATIONS = {"mobile": "mobile_device", "keyboard": "physical_keyboard", "focus": "physical_keyboard",
+                     "zoom": "zoom", "no_audio": "no_audio"}
+DEVICE_FIELDS = {*CHANNEL_BINDING, "operation", "evidence_ref", "external_evidence", "device_environment",
+                 "device_source", "result"}
+
+
+def unknown_design_field(value, path=()):
+    """依設計清單契約的欄位表檢查各層物件，不接受未定義的來源聲明。"""
+    if isinstance(value, list):
+        return any(unknown_design_field(item, (*path, "*")) for item in value)
+    if not isinstance(value, dict):
+        return False
+    return (bool(value.keys() - design.KNOWN_CONTRACT_OBJECT_KEYS.get(path, frozenset()))
+            or any(unknown_design_field(item, (*path, key)) for key, item in value.items()))
+
+
+def check_design_items(receipt, baseline):
+    """逐項指出缺漏、未覆蓋或未審查的需求與旅程，重複編號只看第一筆。"""
+    issues = []
+    requirements = receipt.get("requirements") if isinstance(receipt, dict) else None
+    for section, expected in (("ui", baseline.ui_ids), ("journeys", baseline.journey_ids)):
+        items = requirements.get(section) if isinstance(requirements, dict) else None
+        records = {}
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and shared.present(item.get("id")):
+                records.setdefault(item["id"].strip(), item)
+        for name in expected:
+            if name not in records:
+                issues.append("missing_" + name)
+                continue
+            if records[name].get("status") != "covered":
+                issues.append("uncovered_" + name)
+            if records[name].get("review_status") != "reviewed":
+                issues.append("unreviewed_" + name)
+    return issues
+
+
+def check_design_receipt(receipt, simulated):
+    baseline = design.load_baseline()
+    issues = check_design_items(receipt, baseline)
+    if not isinstance(receipt, dict):
+        return ["invalid_design_receipt", *issues]
+    report = design.validate_receipt(receipt, baseline)
+    for error in report["errors"]:
+        code, name = error["code"], error.get("details", {}).get("requirement_id")
+        if code == "MISSING_REQUIREMENT_ID" and name:
+            continue  # 已由 check_design_items 逐項列出。
+        if code == "DUPLICATE_REQUIREMENT_ID":
+            issues.append("duplicate_" + name)
+        elif (code == "UNKNOWN_REQUIREMENT_ID" and re.fullmatch("(?:UI|J)-[0-9]{1,3}", name)
+              and name not in (*baseline.ui_ids, *baseline.journey_ids)):
+            issues.append("unknown_" + name)
+        else:
+            issues.append(f"design_receipt.{error['location']}.{code}")
+    if report["status"] != "VALID_COMPLETE":
+        issues.append("incomplete_design_delivery")
+    review = receipt.get("review")
+    if not isinstance(review, dict) or review.get("status") != "reviewed":
+        issues.append("unreviewed_design")
+    elif not knowledge_tokens({"reviewer": review.get("reviewer")}, "reviewer"):
+        issues.append("invalid_design_reviewer")
+    if receipt.get("synthetic") is not simulated:
+        issues.append("invalid_design_source")
+    if unknown_design_field(receipt):
+        issues.append("design_receipt.unexpected_field")
+    return list(dict.fromkeys(issues))
+
+
+def check_design_review(receipt, refs, simulated):
+    review = receipt.get("design_review")
+    if not isinstance(review, dict):
+        issues = ["missing_design_review" if review is None else "invalid_design_review"]
+        return issues + check_design_items(None, design.load_baseline())
+    issues = ["design_review.missing_" + field for field in sorted(DESIGN_REVIEW_FIELDS - review.keys())]
+    if review.keys() - DESIGN_REVIEW_FIELDS:
+        issues.append("design_review.unexpected_field")
+    expected = {field: receipt.get(field) for field in CHANNEL_BINDING}
+    expected.update(review_ref=refs.get("design_review"), journeys_ref=refs.get("journeys"))
+    issues.extend(f"design_review.{field}_mismatch" for field, value in expected.items()
+                  if field in review and review[field] != value)
+    return issues + check_design_receipt(review.get("receipt"), simulated)
+
+
+def check_device_operation(row, receipt, refs, simulated):
+    """核對單項操作的綁定、結果與裝置來源，實機規則同 V1-AT-047、060。"""
+    operation = row["operation"]
+    issues = [field + "_mismatch" for field in CHANNEL_BINDING if row[field] != receipt.get(field)]
+    if row["evidence_ref"] != refs.get(operation):
+        issues.append("evidence_ref_mismatch")
+    if row["external_evidence"] != DEVICE_OPERATIONS[operation]:
+        issues.append("invalid_external_evidence")
+    if row["device_environment"] not in (("simulation",) if simulated else shared.DEVICE_ENVIRONMENTS):
+        issues.append("invalid_device_environment")
+    if not (row["device_source"] == "fixture" if simulated
+            else shared.is_physical_device_source(row["device_source"])):
+        issues.append("invalid_device_source")
+    if row["result"] not in shared.STATUSES:
+        issues.append("invalid_result")
+    elif row["result"] != "passed":
+        issues.append("result_" + row["result"])
+    return issues
+
+
+def check_design_and_devices(receipt, refs, simulated):
+    issues = []
+    named = {name: refs[name] for name in REQUIRED_REFS["design_and_devices"] if name in refs}
+    if not knowledge_tokens(named, *named) or len(set(named.values())) != len(named):
+        issues.append("invalid_design_ref")
+    issues.extend(check_design_review(receipt, refs, simulated))
+    rows = receipt.get("device_operations", [])
+    if not isinstance(rows, list):
+        issues.append("invalid_device_operations")
+        rows = []
+    seen = set()
+    for index, row in enumerate(rows):
+        prefix = f"device_operations[{index}]."
+        operation = row.get("operation") if isinstance(row, dict) else None
+        if not isinstance(operation, str) or operation not in DEVICE_OPERATIONS:
+            issues.append(prefix + "invalid_operation")
+            continue
+        if operation in seen:
+            issues.append("duplicate_operation_" + operation)
+        seen.add(operation)
+        problems = ["missing_" + field for field in sorted(DEVICE_FIELDS - row.keys())]
+        if row.keys() - DEVICE_FIELDS:
+            problems.append("unexpected_field")
+        if not DEVICE_FIELDS - row.keys():
+            problems.extend(check_device_operation(row, receipt, refs, simulated))
+        issues.extend(prefix + problem for problem in problems)
+    issues.extend("missing_operation_" + operation for operation in DEVICE_OPERATIONS if operation not in seen)
+    return issues
+
+
 def check_travel(row, data, environment, tenant):
     key = row["id"]
     issues = []
@@ -2368,6 +2530,8 @@ def check_travel(row, data, environment, tenant):
         allowed.add("channel_operations")
     elif key == "ragflow_measurements":
         allowed.add("holdout_report")
+    elif key == "design_and_devices":
+        allowed.update(("design_review", "device_operations"))
     elif key == "canary_recovery":
         row_fields = ROW_FIELDS | {"deployment_inventory"}
         allowed.update(("retirement_decision", "assessment_id", "snapshots"))
@@ -2412,6 +2576,8 @@ def check_travel(row, data, environment, tenant):
         issues.extend(check_ragflow(data, refs, simulated))
     if key == "native_voice_media":
         issues.extend(check_native_media(data, refs, simulated))
+    if key == "design_and_devices":
+        issues.extend(check_design_and_devices(data, refs, simulated))
     if key.startswith("UCV-"):
         issues.extend(check_events(key, data, simulated))
     return issues
