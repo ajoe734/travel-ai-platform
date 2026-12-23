@@ -4544,6 +4544,186 @@ class ChairDecisionMalformedJsonTests(unittest.TestCase):
 
             logged = (root / "activity-log.jsonl").read_text(encoding="utf-8")
             self.assertIn("not valid JSON", logged)
+class ReviewDispatchSkipTests(unittest.TestCase):
+    """DEV-29 sat in review with nothing on record saying what held it.
+
+    Board, event queue and activity log are real files and every tick enters
+    through dispatch_ready_tasks; no worker process is ever started.
+    """
+
+    SHA = "57ff3b4cd707f1f25964d5c0e09cdd39829a71d6"
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = {
+            "paths": {
+                "status_file": str(self.root / "board.json"),
+                "event_queue": str(self.root / "events.jsonl"),
+                "activity_log": str(self.root / "activity.jsonl"),
+                "task_brief_dir": str(self.root / "briefs"),
+                "state_file": str(self.root / "state.json"),
+            },
+            "agents": {
+                name.lower(): {"id": name.lower(), "display_name": name, "provider": name.lower()}
+                for name in ("Claude", "Claude2")
+            },
+            "providers": {},
+            "ready_dispatcher": {"max_tasks_per_agent": 2},
+        }
+        self.card = {
+            "id": "DEV-29", "status": "review", "owner": "Claude", "reviewer": "Claude2",
+            "candidate_sha": self.SHA, "depends_on": [], "last_update": "2026-12-23T11:09:04Z",
+        }
+        self.tasks = [self.card]
+        self.state = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+
+    def tick(self, provider_report=None):
+        Path(self.config["paths"]["status_file"]).write_text(json.dumps({"tasks": self.tasks}))
+        self.state = json.loads(json.dumps(self.state))
+        supervisor.dispatch_ready_tasks(self.config, self.state, provider_report or {})
+        return self.state["ready_dispatcher"].get("review_skips", {}).get("DEV-29")
+
+    def logged(self, kind="review_dispatch_skipped"):
+        path = Path(self.config["paths"]["activity_log"])
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [entry for entry in map(json.loads, lines) if entry["type"] == kind]
+
+    def queued(self):
+        return supervisor.load_event_queue(self.config)
+
+    def worker(self, run_id="run-1", task_id="DEV-29", status="waiting_approval", **extra):
+        self.state["workers"][run_id] = {
+            "run_id": run_id, "agent_id": "claude2", "task_id": task_id, "status": status, **extra,
+        }
+
+    def cooldown(self):
+        self.worker("run-old", status="completed", terminal_outcome="progress",
+                    completed_at="2026-01-01T00:00:00Z", redispatch_after="2998-01-01T00:00:00Z")
+        self.worker("run-new", status="completed", terminal_outcome="progress",
+                    completed_at="2026-01-02T00:00:00Z", redispatch_after="2999-01-01T00:00:00Z")
+
+    def queue_event(self):
+        Path(self.config["paths"]["event_queue"]).write_text(json.dumps({
+            "event_id": "evt-1", "event_key": "k", "task_id": "DEV-29", "target_agent": "claude2",
+        }) + "\n")
+
+    def chair(self):
+        self.state["failure_streaks"] = {"DEV-29:reviewer": {
+            "agent": "Claude2", "awaiting_chair": True, "count": 2, "last_worker_run_id": "run-dead",
+        }}
+
+    def fill_lane(self):
+        self.worker("run-a", "OTHER-A", "running")
+        self.worker("run-b", "OTHER-B", "stalled")
+
+    def pause_lane(self):
+        self.state["provider_pauses"] = {"claude2": {
+            "lane_id": "claude2", "scope": "lane", "kind": "quota", "resume_at": 32503680000.0,
+        }}
+
+    def test_every_skip_is_readable_from_state_with_its_own_reason(self) -> None:
+        cases = {
+            "redispatch_cooldown": (self.cooldown, {
+                "run_id": "run-new", "worker_status": "completed", "expires_at": "2999-01-01T00:00:00Z"}),
+            "worker_occupied": (self.worker, {"occupants": [
+                {"run_id": "run-1", "worker_status": "waiting_approval", "task_id": "DEV-29"}]}),
+            "pending_event": (self.queue_event, {"pending_events": [
+                {"event_id": "evt-1", "status": "queued", "task_id": "DEV-29", "next_retry_at": None}]}),
+            "reviewer_ineligible": (lambda: self.card.update(eligible_agents=["Claude"]), {}),
+            "awaiting_chair": (self.chair, {"run_id": "run-dead", "failure_count": 2}),
+            "lane_full": (self.fill_lane, {"capacity": 2, "pending_events": [], "occupants": [
+                {"run_id": "run-a", "worker_status": "running", "task_id": "OTHER-A"},
+                {"run_id": "run-b", "worker_status": "stalled", "task_id": "OTHER-B"}]}),
+            "lane_paused": (self.pause_lane, {
+                "auth_ready": None, "model_cooldowns": {},
+                "pauses": [{"kind": "quota", "resume_at": 32503680000.0}]}),
+        }
+        for reason, (arrange, details) in cases.items():
+            with self.subTest(reason=reason):
+                self.setUp()
+                arrange()
+                before = self.queued()
+                skip = self.tick()
+                self.assertTrue(skip.pop("since"))
+                self.assertEqual(skip, {
+                    "task_id": "DEV-29", "reviewer": "Claude2", "candidate_sha": self.SHA,
+                    "reason": reason, **details,
+                })
+                for _ in range(3):
+                    self.tick()
+                self.assertEqual(self.queued(), before)
+                self.assertEqual([entry["reason"] for entry in self.logged()], [reason])
+
+    def test_a_card_held_by_its_own_worker_says_so_even_when_the_lane_is_full(self) -> None:
+        self.config["ready_dispatcher"]["max_tasks_per_agent"] = 1
+        self.worker()
+        self.assertEqual(self.tick()["reason"], "worker_occupied")
+
+    def test_paused_antigravity_lane_reports_both_model_cooldowns(self) -> None:
+        self.config["agents"]["claude2"]["adapter"] = "antigravity"
+        self.config["providers"]["claude2"] = {"antigravity": {"model_rotation": {
+            "enabled": True, "primary": "gemini", "fallback": "claude"}}}
+        rotation = self.root / "antigravity-rotation.json"
+        self.config["paths"]["antigravity_rotation"] = str(rotation)
+        rotation.write_text(json.dumps(
+            {"claude2": {"gemini_until": 32503680000, "claude_until": 32503680001}}))
+        skip = self.tick()
+        self.assertEqual(skip["reason"], "lane_paused")
+        self.assertEqual(skip["model_cooldowns"],
+                         {"gemini_until": 32503680000.0, "claude_until": 32503680001.0})
+
+    def test_repeats_are_silent_until_the_reason_or_candidate_changes(self) -> None:
+        self.worker()
+        first = self.tick()
+        settled = json.dumps(self.state)
+        self.assertEqual(self.tick(), first)
+        # An idle tick must leave the document untouched, or it is rewritten every tick.
+        self.assertEqual(json.dumps(self.state), settled)
+        self.state["workers"]["run-1"]["status"] = "stalled"
+        self.assertEqual(self.tick()["occupants"][0]["worker_status"], "stalled")
+        self.assertEqual(len(self.logged()), 1)
+
+        self.state["workers"].clear()
+        self.chair()
+        self.tick()
+        self.tick()
+        self.card["candidate_sha"] = "a" * 40
+        self.tick()
+        self.assertEqual([(e["reason"], e["candidate_sha"]) for e in self.logged()], [
+            ("worker_occupied", self.SHA), ("awaiting_chair", self.SHA), ("awaiting_chair", "a" * 40)])
+
+    def test_dispatch_clears_the_skip_and_happens_once(self) -> None:
+        self.worker()
+        self.tick()
+        self.state["workers"].clear()
+        self.assertIsNone(self.tick())
+        self.assertEqual([(e["task_id"], e["target_agent"], e["reason"]) for e in self.queued()],
+                         [("DEV-29", "claude2", "review_ready_dispatch")])
+        for _ in range(3):
+            self.assertEqual(self.tick()["reason"], "pending_event")
+        self.assertEqual(len(self.queued()), 1)
+        self.assertEqual(len(self.logged("wake_queued")), 1)
+
+    def test_leaving_review_clears_the_skip(self) -> None:
+        self.worker()
+        self.assertIsNotNone(self.tick())
+        self.card["status"] = "integrating"
+        self.assertIsNone(self.tick())
+        self.card["status"] = "review"
+        self.assertIsNotNone(self.tick())
+        self.tasks = []
+        self.assertIsNone(self.tick())
+
+    def test_a_card_no_lane_looked_at_is_still_accounted_for(self) -> None:
+        self.card["reviewer"] = "Codex9"
+        self.assertEqual(self.tick()["reason"], "reviewer_lane_missing")
+        self.card["reviewer"] = "Claude2"
+        self.config["ready_dispatcher"]["max_dispatches_per_tick"] = 1
+        self.tasks = [{**self.card, "id": "FIRST"}, self.card]
+        self.assertEqual(self.tick()["reason"], "tick_budget_exhausted")
+        self.assertEqual([e["task_id"] for e in self.queued()], ["FIRST"])
+
+
 class SupervisorTickContainmentTests(unittest.TestCase):
     """One bad tick must not stop the fleet, and a dead loop must not stay quiet.
 
