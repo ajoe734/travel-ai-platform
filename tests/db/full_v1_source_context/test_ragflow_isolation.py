@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import psycopg
@@ -3549,3 +3551,262 @@ def test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_
                 (a["store"], src3, rev3),
             ).fetchone()
         assert row3 == ("UNKNOWN", 1)
+
+
+# --- 還原舊備份後對帳已撤回文件，以及清除已被取代的舊版 ---
+
+
+class _FakeEngine:
+    """保存文件狀態的假引擎。查無檔名時比照 v1.1.0 回 ``code`` 102，而不是空清單。"""
+
+    def __init__(self, *docs: dict, before_send=lambda request: None):
+        self.docs = {doc["id"]: doc for doc in docs}
+        self.before_send = before_send
+        self.failures: dict[str, SyncHttpResponse | Exception] = {}
+        self.calls: list[str] = []
+
+    def send(self, request: SyncHttpRequest) -> SyncHttpResponse:
+        self.calls.append(request.method)
+        self.before_send(request)
+        failure = self.failures.get(request.method)
+        if isinstance(failure, Exception):
+            raise failure
+        if failure is not None:
+            return failure
+        if request.method == "GET":
+            name = parse_qs(urlsplit(request.url).query)["name"][0]
+            docs = [doc for doc in self.docs.values() if doc["name"] == name]
+            if docs:
+                return _sync_ok({"docs": docs})
+            return SyncHttpResponse(
+                200, json.dumps({"code": 102, "message": f"you don't own the document {name}"}).encode("utf-8"))
+        if request.method == "PATCH":
+            self.docs[request.url.rsplit("/", 1)[1]]["status"] = "0"
+            return _sync_ok({})
+        for doc_id in json.loads(request.body)["ids"]:
+            self.docs.pop(doc_id)
+        return _sync_ok({})
+
+
+def _register(session, store) -> SimpleNamespace:
+    suffix = uuid4().hex[:8]
+    env = SimpleNamespace(session=session, store=store, scope=session.switch(store["store"]), inst=f"inst-{suffix}",
+                          ds=f"ds-{suffix}", cred=f"projects/ci/secrets/{suffix}/versions/1")
+    with session.command(env.scope) as ctx:
+        ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=env.inst, dataset_id=env.ds, isolation_mode="DEDICATED_DATASET",
+            credential_ref=env.cred, base_url=f"http://ragflow-{suffix}.internal:9380",
+            embedding_model="BAAI/bge-m3@BAAI",
+        )
+    env.url = f"http://ragflow-{suffix}.internal:9380"
+    return env
+
+
+def _env_connector(env, transport) -> RagflowIngestionConnector:
+    return RagflowIngestionConnector(
+        _boundary(env.store["store"], env.inst, env.ds, env.cred, base_url=env.url), transport=transport)
+
+
+def _publish(env, content: bytes, *, source_id: str | None = None, expected_revision: int = 0) -> SimpleNamespace:
+    """以正式流程登記、核准、同步並索引一個版本，回傳識別與引擎端文件。"""
+    payload = DocumentPayload(
+        document_name="policy.txt", source_uri="gs://travel-ci/a/policy.txt",
+        source_hash=sha256(content).hexdigest(), mode="local", content_bytes=content,
+    )
+    scope_kw = dict(instance_id=env.inst, dataset_id=env.ds, channel="LINE", service_id="room-deluxe",
+                    language="zh-TW", purpose="POLICY", source_context_purpose="guest_terms",
+                    visibility="traveler_visible")
+    source_revision = f"rev-{expected_revision + 1}"
+    with env.session.command(env.scope) as ctx:
+        source_id, revision = _seed_source(
+            ctx, env.store, source_id=source_id, expected_revision=expected_revision, source_revision=source_revision)
+        approval_id, approved_at = _seed_sync_approval(
+            ctx, env.store, source_id=source_id, revision=revision, payload=payload, **scope_kw)
+    doc_id = f"doc-{uuid4().hex[:8]}"
+    ragflow_sync.sync_source_document(
+        env.session, env.scope, source_id=source_id, revision=revision, document_payload=payload,
+        approval_id=approval_id, approved_at=approved_at, effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+        ingestion_connector=_env_connector(
+            env, _FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})])),
+        **scope_kw,
+    )
+    remote = _remote_doc(env.store["store"], doc_id, env.ds, source_id, revision, payload, instance_id=env.inst,
+                         source_revision=source_revision)
+    indexed = ragflow_sync.reconcile_document_index(
+        env.session, env.scope, source_id=source_id, revision=revision,
+        ingestion_connector=_env_connector(env, _FakeSyncTransport([_sync_ok({"docs": [remote]})])),
+    )
+    assert indexed["index_state"] == "INDEXED"
+    return SimpleNamespace(source_id=source_id, revision=revision, doc_id=doc_id, remote=remote)
+
+
+def _env_search(env, *documents: SimpleNamespace):
+    """引擎回傳指定文件的片段時，正式查詢入口實際引用的結果。"""
+    chunks = [{"id": f"chunk-{doc.doc_id}", "content": "入住時間 15:00。", "document_id": doc.doc_id,
+               "document_keyword": doc.remote["name"], "dataset_id": env.ds, "similarity": 0.9} for doc in documents]
+    with env.session.command(env.scope) as ctx:
+        return ragflow_sync.knowledge_search(
+            ctx, channel="LINE", purpose="POLICY", visibility="traveler_visible", query="幾點入住",
+            config=_bound_cfg(env.inst, env.cred, env.url), transport=_FakeRetrievalTransport([_ret_ok(chunks)]),
+        )
+
+
+def _sync_row(env, doc):
+    with env.session.command(env.scope) as ctx:
+        return ctx.conn.execute(
+            """SELECT index_state, revoked_at IS NOT NULL, deleted_at IS NOT NULL, delete_receipt
+               FROM ragflow_document_sync WHERE tenant_id = %s AND source_id = %s AND revision = %s""",
+            (env.store["store"], doc.source_id, doc.revision),
+        ).fetchone()
+
+
+def _withdrawn_document(env) -> SimpleNamespace:
+    doc = _publish(env, b"policy withdrawn after backup")
+    result = ragflow_sync.withdraw_source_document(
+        env.session, env.scope, source_id=doc.source_id, revision=doc.revision, purpose="guest_terms",
+        reason="停止適用", ingestion_connector=_env_connector(env, _FakeEngine(dict(doc.remote))),
+    )
+    assert result["index_state"] == "DELETED"
+    return doc
+
+
+def _reconcile_deleted(env, doc, transport, *, session=None, scope=None) -> dict:
+    return ragflow_sync.reconcile_deleted_document(
+        session or env.session, scope or env.scope, source_id=doc.source_id, revision=doc.revision,
+        ingestion_connector=_env_connector(env, transport),
+    )
+
+
+def test_restored_document_is_cleared_after_partial_failure_and_audited(stores, conn, admin_database_url):
+    session, a, _, _ = stores
+    env = _register(session, a)
+    doc = _withdrawn_document(env)
+
+    def blocked(_request) -> None:
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+        assert _sync_row(env, doc)[1] is True
+        search = _env_search(env, doc)
+        assert (search.status, len(search.verified_citations)) == ("NO_ANSWER", 0)
+
+    engine = _FakeEngine(dict(doc.remote), before_send=blocked)
+
+    # 缺口重現：重試刪除不查引擎就回報已刪除。
+    missed = ragflow_sync.retry_pending_delete(
+        session, env.scope, source_id=doc.source_id, revision=doc.revision, ingestion_connector=_env_connector(env, engine))
+    assert missed["deleted"] is True and engine.calls == [] and list(engine.docs) == [doc.doc_id]
+
+    before = _sync_row(env, doc)
+    engine.failures["GET"] = TimeoutError()
+    unconfirmed = _reconcile_deleted(env, doc, engine)
+    assert (unconfirmed["engine_cleared"], unconfirmed["retryable"]) == (False, True)
+    assert _sync_row(env, doc) == before
+
+    engine.failures = {"DELETE": SyncHttpResponse(503, b"")}
+    failed = _reconcile_deleted(env, doc, engine)
+    assert (failed["index_state"], failed["engine_cleared"], failed["retryable"]) == ("WITHDRAW_PENDING", False, True)
+    assert _sync_row(env, doc)[:3] == ("WITHDRAW_PENDING", True, False)
+
+    engine.failures = {}
+    retried = ragflow_sync.retry_pending_delete(
+        session, env.scope, source_id=doc.source_id, revision=doc.revision, ingestion_connector=_env_connector(env, engine))
+    assert retried["deleted"] is True and engine.docs == {}
+    settled = _sync_row(env, doc)
+    assert settled[:3] == ("DELETED", True, True)
+
+    engine.calls.clear()
+    repeats = [_reconcile_deleted(env, doc, engine) for _ in range(2)]
+    assert repeats[0] == repeats[1]
+    assert (repeats[0]["engine_cleared"], repeats[0]["resurfaced"]) == (True, False)
+    assert engine.calls == ["GET", "GET"] and _sync_row(env, doc) == settled
+
+    # 一次完成：重現後停用並刪除。
+    restored = _FakeEngine(dict(doc.remote), before_send=blocked)
+    cleared = _reconcile_deleted(env, doc, restored)
+    assert (cleared["resurfaced"], cleared["engine_cleared"], cleared["index_state"]) == (True, True, "DELETED")
+    assert restored.calls == ["GET", "PATCH", "DELETE"] and restored.docs == {}
+
+    with psycopg.connect(admin_database_url) as admin:
+        audits = admin.execute(
+            """SELECT action, detail->>'reason' FROM scope_event
+               WHERE tenant_id = %s AND subject = %s AND action LIKE 'RAGFLOW_DOC_DELETED_RECONCILE%%'""",
+            (a["store"], doc.source_id),
+        ).fetchall()
+    reasons = sorted(reason for action, reason in audits if action == "RAGFLOW_DOC_DELETED_RECONCILE")
+    assert reasons == sorted(["RECONCILE_LIST_TIMEOUT", *["REMOTE_DOCUMENT_RESURFACED"] * 2, *["REMOTE_DOCUMENT_ABSENT"] * 2])
+    assert sum(action.endswith("_PREPARE") for action, _ in audits) == 5
+
+
+def test_deleted_reconcile_denies_other_tenant_and_non_manager(stores, app_database_url):
+    session, a, b, login = stores
+    env = _register(session, a)
+    doc = _withdrawn_document(env)
+    env_b = _register(session, b)
+    engine = _FakeEngine(dict(doc.remote))
+
+    # 其他租戶即使帶著自己合法的連接器，也看不到這筆紀錄；借用原租戶連接器同樣被拒。
+    scope_b = session.switch(b["store"])
+    for connector_env in (env_b, env):
+        with pytest.raises(PermissionError):
+            ragflow_sync.reconcile_deleted_document(
+                session, scope_b, source_id=doc.source_id, revision=doc.revision,
+                ingestion_connector=_env_connector(connector_env, engine))
+
+    env.scope = session.switch(a["store"])
+    actor = uuid4()
+    with session.command(env.scope) as ctx:
+        change_member(ctx, actor, login=login, role="OPERATOR")
+    with repo_db.connect(app_database_url) as conn2:
+        operator = StoreSession(conn2, organization_id=session.org, actor_id=actor)
+        with pytest.raises(PermissionError):
+            _reconcile_deleted(env, doc, engine, session=operator, scope=operator.switch(a["store"]))
+    assert engine.calls == []
+
+    # 引擎清單中屬於其他租戶或其他 dataset 的文件一律不刪除。
+    foreign_meta = {**doc.remote, "meta_fields": {**doc.remote["meta_fields"], "operation_key": "ragflow-sync:other"}}
+    for remote in (foreign_meta, {**doc.remote, "dataset_id": env_b.ds}):
+        foreign = _FakeEngine(remote)
+        result = _reconcile_deleted(env, doc, foreign)
+        assert (result["engine_cleared"], result["reason"]) == (False, "REMOTE_DOCUMENT_OWNERSHIP_MISMATCH")
+        assert foreign.calls == ["GET"] and len(foreign.docs) == 1
+    assert _sync_row(env, doc)[0] == "DELETED"
+
+
+def test_concurrent_deleted_reconcile_keeps_newer_result(stores, app_database_url):
+    session, a, _, _ = stores
+    env = _register(session, a)
+    doc = _withdrawn_document(env)
+    inner: dict = {}
+    with repo_db.connect(app_database_url) as conn2:
+        session2 = StoreSession(conn2, organization_id=session.org, actor_id=session.actor)
+        scope2 = session2.switch(a["store"])
+
+        def other_run_finishes(_request) -> None:
+            inner["result"] = _reconcile_deleted(env, doc, _FakeEngine(dict(doc.remote)), session=session2, scope=scope2)
+            inner["row"] = _sync_row(env, doc)
+
+        outer_engine = _FakeEngine(dict(doc.remote), before_send=other_run_finishes)
+        outer = _reconcile_deleted(env, doc, outer_engine)
+    assert inner["result"]["engine_cleared"] is True
+    assert (outer["reason"], outer["engine_cleared"], outer["retryable"]) == ("STALE_RECONCILE_RESULT_IGNORED", False, True)
+    assert outer_engine.calls == ["GET"]
+    assert _sync_row(env, doc) == inner["row"]
+
+
+def test_superseded_version_cleanup_keeps_current_version_searchable(stores):
+    session, a, _, _ = stores
+    env = _register(session, a)
+    old = _publish(env, b"check-in 15:00")
+    current = _publish(env, b"check-in 16:00", source_id=old.source_id, expected_revision=old.revision)
+    engine = _FakeEngine(dict(old.remote), dict(current.remote))
+
+    removed = ragflow_sync.withdraw_source_document(
+        session, env.scope, source_id=old.source_id, revision=old.revision, purpose="guest_terms",
+        reason="已由新版取代", ingestion_connector=_env_connector(env, engine), withdraw_governance=False,
+    )
+    assert removed["index_state"] == "DELETED"
+    assert list(engine.docs) == [current.doc_id]
+    assert _sync_row(env, current)[:2] == ("INDEXED", False)
+
+    found = _env_search(env, current)
+    assert found.status == "FOUND"
+    assert [item.revision for item in found.verified_citations] == [current.revision]

@@ -203,6 +203,78 @@ def test_verdict_fails_closed():
     assert live.verdict({})["result"] == "failed"
 
 
+def test_only_explicit_not_found_counts_as_absent():
+    assert live.confirmed_absent({"status": "FAILED", "reason": "you don't own the document [REDACTED]"})
+    for status, reason in (("SUCCEEDED", "OK"), ("UNKNOWN", "TIMEOUT"), ("FAILED", "HTTP_401"),
+                           ("FAILED", "you don't own the dataset x")):
+        assert not live.confirmed_absent({"status": status, "reason": reason})
+
+
+class RestoreTravel:
+    """只模擬還原演練讀取的外部狀態；判定邏輯仍由正式的 drill_restore 執行。"""
+
+    def __init__(self, travel, ghost, *, clears=True, gone=True):
+        self.documents, self.queries, self.ghost = travel.documents, travel.queries, ghost
+        self.clears, self.gone = clears, gone
+        self.reconciles = 0
+        self.in_engine = self.up = True
+
+    def remote_status(self, key, revision=1):
+        if key == self.ghost and not self.in_engine:
+            return {"status": "FAILED", "reason": "you don't own the document [REDACTED]", "ingestion_status": None}
+        return {"status": "SUCCEEDED", "reason": "OK", "ingestion_status": "COMPLETED"}
+
+    def withdraw(self, key):
+        self.in_engine = False
+        return {"index_state": "DELETED"}
+
+    def reconcile_deleted(self, key, revision=1):
+        self.reconciles += 1
+        resurfaced = self.in_engine
+        self.in_engine = resurfaced and not self.gone
+        return {"index_state": "DELETED" if self.clears else "WITHDRAW_PENDING", "resurfaced": resurfaced,
+                "engine_cleared": self.clears, "retryable": not self.clears, "reason": "OK"}
+
+
+@pytest.mark.parametrize("options,failed", [
+    ({}, set()),
+    ({"gone": False}, {"engine_document_gone", "repeated_reconcile_confirms_absent"}),
+    ({"clears": False}, {"reconcile_cleared_engine", "repeated_reconcile_confirms_absent"}),
+])
+def test_restore_drill_requires_official_reconcile_to_clear_engine(tmp_path, monkeypatch, corpus, options, failed):
+    measurement = live.Measurement(state(tmp_path))
+    ghost = corpus["drills"]["restore_withdrawn_after_backup"]
+    travel = measurement.travel = RestoreTravel(measurement.travel, ghost["document"], **options)
+
+    def run(*command, **_kwargs):
+        if "-cpf" in command:
+            live.Path(command[command.index("-cpf") + 1]).write_bytes(b"archive")
+        return "digest archive"
+
+    def engine(*command):
+        if command[0] == "down":
+            travel.up = False
+        elif command[0] == "up" and not travel.up:
+            travel.up = travel.in_engine = True
+
+    def query(query_id):
+        hits = [{"document": ghost["document"], "revision": 1}]
+        cited = query_id == ghost["query_id"] and ghost["document"] in measurement.revisions
+        return {"status": "FOUND" if travel.up else "UNKNOWN", "fallback_used": False, "hits": hits if cited else []}
+
+    monkeypatch.setattr(live, "run", run)
+    measurement.stack = SimpleNamespace(engine=engine, wait_engine=lambda: 0.0)
+    measurement.query = query
+    measurement._volume_path = lambda volume: str(tmp_path / volume)
+    measurement._volumes = lambda: []
+    measurement.isolation_after_restore = lambda: {"checked_queries": 1, "cross_tenant_hits": 0}
+
+    result = measurement.drill_restore()
+    assert {name for name, passed in result["checks"].items() if not passed} == failed
+    assert result["result"] == ("failed" if failed else "passed")
+    assert travel.reconciles == 2
+
+
 def test_failed_step_is_recorded_without_secret(tmp_path):
     measurement = live.Measurement(state(tmp_path))
     secret = measurement.state.secrets()["MYSQL_PASSWORD"]
