@@ -1,0 +1,37 @@
+{
+  "ragflow-server": {
+    "pinned_ref": "infiniflow/ragflow:v1.1.0@sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc",
+    "pulled_digest": "sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc",
+    "matched": true
+  },
+  "doc-engine-default": {
+    "pinned_ref": "opensearchproject/opensearch:3.9.0@sha256:3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076",
+    "pulled_digest": "sha256:3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076",
+    "matched": true
+  },
+  "metadata-db": {
+    "pinned_ref": "mysql:8.0.40@sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff",
+    "pulled_digest": "sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff",
+    "matched": true
+  },
+  "object-storage": {
+    "pinned_ref": "pgsty/silo:RELEASE.2026-08-06T00-00-00Z@sha256:29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac",
+    "pulled_digest": "sha256:29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac",
+    "matched": true
+  },
+  "cache-queue": {
+    "pinned_ref": "apache/kvrocks:2.16.0@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7",
+    "pulled_digest": "sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7",
+    "matched": true
+  },
+  "message-broker": {
+    "pinned_ref": "nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32",
+    "pulled_digest": "sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32",
+    "matched": true
+  },
+  "embedding-server": {
+    "pinned_ref": "ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4@sha256:2538ea1c9640d3763b15af668039d24172d063b42337b0c27796fc2be180c78d",
+    "pulled_digest": "sha256:2538ea1c9640d3763b15af668039d24172d063b42337b0c27796fc2be180c78d",
+    "matched": true
+  }
+}

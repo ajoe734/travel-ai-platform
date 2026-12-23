@@ -1,6 +1,7 @@
 """RAGFlow 實機量測工具的離線檢查。不啟動容器，也不代表實測結果。"""
 from base64 import b64decode
 from copy import deepcopy
+from hashlib import sha256
 import json
 import re
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from db.seeds import full_v1 as seed
 from scripts import ragflow_holdout as holdout
 from scripts import ragflow_live_measurement as live
 
+EVIDENCE = live.ROOT / "docs/verification/ragflow-live/run-51428143936"
 WORKFLOW = live.ROOT / ".github/workflows/ragflow-isolated-measurement.yml"
 
 
@@ -286,3 +288,32 @@ def test_resource_sampler_keeps_peaks():
     assert sampler.summary()["cpu_cores_peak"] == 2.0
     assert sampler.summary()["ram_gib_peak"] == 2.0
     assert sampler.summary()["containers"]["b"]["ram_gib_peak"] == 0.5
+
+
+# --- 已提交的實測證據 ---
+
+
+def evidence(name):
+    return live.load_json(EVIDENCE / name)
+
+
+def test_committed_reports_recompute_from_observations(annotations):
+    observed = evidence("observations.json")
+    report = holdout.evaluate_holdout(annotations, observed, ks=live.KS, require_pinned_engine=True)
+    assert report == evidence("holdout-report.json")
+    assert report["gate"]["live_acceptance_eligible"] is False
+
+    retrieval = live.score_retrieval_only(annotations, observed)
+    retrieval["ceiling"] = live.retrieval_ceiling(annotations, observed["engine"])
+    assert retrieval == evidence("retrieval-metrics.json")
+    assert live.threshold_measurements(retrieval, report) == evidence("threshold-measurements.json")["thresholds"]
+
+
+def test_committed_evidence_used_current_corpus_and_pinned_images():
+    summary = evidence("measurement.json")
+    assert summary["corpus_sha256"] == sha256(live.CORPUS_PATH.read_bytes()).hexdigest()
+    assert summary["annotations_sha256"] == sha256(live.ANNOTATIONS_PATH.read_bytes()).hexdigest()
+    images = evidence("images.json")
+    assert {role: row["pinned_ref"] for role, row in images.items() if role != "embedding-server"} == live.expected_images()
+    assert all(row["pinned_ref"].endswith(row["pulled_digest"]) for row in images.values())
+    assert evidence("teardown.json")["all_stopped"] is True

@@ -1,0 +1,19 @@
+{
+  "scored_pass": {
+    "count": 38,
+    "p50_ms": 212.82,
+    "p95_ms": 362.741,
+    "max_ms": 414.113,
+    "mean_ms": 223.99
+  },
+  "repeated_passes": 5,
+  "repeated": {
+    "count": 190,
+    "p50_ms": 165.632,
+    "p95_ms": 269.561,
+    "max_ms": 385.619,
+    "mean_ms": 174.601
+  },
+  "repeated_unknown": 0,
+  "concurrency": 1
+}

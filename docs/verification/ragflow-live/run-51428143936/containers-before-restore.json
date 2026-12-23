@@ -1,0 +1,50 @@
+{
+  "ragflow-live-ragflow-api-1": {
+    "status": "running",
+    "oom_killed": false,
+    "restarts": 0,
+    "memory_limit_gib": 5.0
+  },
+  "ragflow-live-kvrocks-1": {
+    "status": "running",
+    "oom_killed": false,
+    "restarts": 0,
+    "memory_limit_gib": 1.0
+  },
+  "ragflow-live-nats-1": {
+    "status": "running",
+    "oom_killed": false,
+    "restarts": 0,
+    "memory_limit_gib": 0.5
+  },
+  "ragflow-live-mysql-1": {
+    "status": "running",
+    "oom_killed": false,
+    "restarts": 0,
+    "memory_limit_gib": 2.0
+  },
+  "ragflow-live-object-store-1": {
+    "status": "running",
+    "oom_killed": false,
+    "restarts": 0,
+    "memory_limit_gib": 1.0
+  },
+  "ragflow-live-opensearch-1": {
+    "status": "running",
+    "oom_killed": false,
+    "restarts": 0,
+    "memory_limit_gib": 4.0
+  },
+  "ragflow-live-tei-1": {
+    "status": "running",
+    "oom_killed": false,
+    "restarts": 0,
+    "memory_limit_gib": 6.0
+  },
+  "ragflow-live-support-travel-postgres-1": {
+    "status": "running",
+    "oom_killed": false,
+    "restarts": 0,
+    "memory_limit_gib": 0.5
+  }
+}

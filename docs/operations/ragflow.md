@@ -33,7 +33,7 @@
   - 中繼資料 DB：Cloud SQL MySQL 8.0 HA（自動備份 + PITR，目標 RPO 5 分鐘 / RTO 30 分鐘）
   - 物件儲存：GCS regional bucket（Uniform bucket-level access、物件版本控制、可選 CMEK）
   - 快取／佇列：Kvrocks `2.16.0` StatefulSet + NATS `2.14.2` StatefulSet
-- **權威備份原則**：Travel PostgreSQL（`source_version`、`source_consent`、`ragflow_tenant_dataset`、`ragflow_document_sync`）與核准原始檔（GCS）為唯一權威來源；RAGFlow 索引屬可重建衍生資料。每日執行 OpenSearch 快照至 GCS；還原演練狀態目前為 `DESIGNED_NOT_EXECUTED`。
+- **權威備份原則**：Travel PostgreSQL（`source_version`、`source_consent`、`ragflow_tenant_dataset`、`ragflow_document_sync`）與核准原始檔（GCS）為唯一權威來源；RAGFlow 索引屬可重建衍生資料。每日執行 OpenSearch 快照至 GCS；此快照的還原演練仍為 `DESIGNED_NOT_EXECUTED`；已在隔離主機完成的是停機磁碟區備份還原，見第 6 節。
 
 ## 3. 憑證管理與輪替（不影響即時交易）
 
@@ -51,7 +51,7 @@
 
 - 單一隔離 VM 基線（開發／驗證環境估算）：Compute 4 vCPU / 16 GiB ≈ `$140`/月、100 GiB PD-SSD ≈ `$17`/月、GCS 50 GiB ≈ `$2`/月（另計 embedding/rerank API 變動費用）。
 - HA 生產叢集估算：不含模型 API 變動費用之基礎設施小計 ≈ `$1,310`/月（OpenSearch 3 節點為主體）。
-- **每千次查詢成本（`cost_per_1k_queries_usd`）**：目前為 `null`，須於 `VOICE-E2E-TRAVEL-01` 以真實工作負載搭配 `scripts/ragflow_holdout.py` 實測取得。
+- **每千次查詢成本（`cost_per_1k_queries_usd`）**：目前為 `null`，須於 `VOICE-E2E-TRAVEL-01` 以真實工作負載搭配 `scripts/ragflow_holdout.py` 實測取得（第 6 節的隔離量測沒有成本數據）。
 
 ## 5. 故障降級、撤回傳播與索引重建
 
@@ -63,3 +63,17 @@
   3. 從 GCS 讀回核准原檔，經 `sync_source_document` 重新上傳並附帶可信伺服器 `meta_fields`，待 `reconcile_document_index` 全部收斂為 `INDEXED`。
   4. 以人工標註 holdout 語料執行 `python3 scripts/ragflow_holdout.py evaluate ...`，確認跨租戶洩漏為 `0` 與品質／延遲指標達標後切換流量。
   5. 保留回滾視窗完成對帳後，再移除舊索引磁碟區。
+
+## 6. 隔離主機實測
+
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與四項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
+
+2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
+
+依該次實測，維運時須注意：
+
+- **連線路徑**：隔離設定只使用 `internal: true` 網路，實測無法從宿主的 `127.0.0.1:9380` 連入。部署前須先決定 Travel API 的連線路徑。
+- **金鑰格式**：`RAGFLOW_CONNECTOR_KEY` 必須是 base64 編碼的 32 bytes（`openssl rand -base64 32`），格式錯誤時 RAGFlow 不會啟動。
+- **還原後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但須比對 `ragflow_document_sync` 中的 `DELETED` 紀錄並從引擎刪除。
+- **更新後的舊版**：舊版文件不會自動從引擎刪除，須另行清理。
+- **無答案判斷**：檢索狀態 `FOUND` 只表示有片段達到相似度門檻，不表示問題有答案。

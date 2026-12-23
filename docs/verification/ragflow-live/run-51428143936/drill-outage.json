@@ -1,0 +1,172 @@
+{
+  "result": "passed",
+  "checks": {
+    "all_scenarios_checked": true,
+    "unknown_during_outage": true,
+    "no_fallback_and_no_content": true,
+    "only_official_retrieval_attempted": true,
+    "recovered_after_restart": true
+  },
+  "drill": "outage",
+  "checked_count": 6,
+  "observed": {
+    "status": "UNKNOWN",
+    "fallback_used": false
+  },
+  "rows": [
+    {
+      "scenario": "ragflow_api_stopped",
+      "query_id": "north-q01",
+      "status": "UNKNOWN",
+      "reason_code": "RAGFLOW_TIMEOUT",
+      "fallback_used": false,
+      "retryable": true,
+      "hits": 0,
+      "latency_ms": 5005.38,
+      "outbound": [
+        {
+          "method": "POST",
+          "path": "/api/v1/retrieval",
+          "bound_documents": 13,
+          "error": "RagflowTimeoutError",
+          "queried_tenants": [
+            "north"
+          ],
+          "raw_chunk_tenants": []
+        }
+      ],
+      "recovery_seconds": 3.028,
+      "recovered_status": "FOUND",
+      "recovered_target_hits": 1
+    },
+    {
+      "scenario": "ragflow_api_stopped",
+      "query_id": "south-q01",
+      "status": "UNKNOWN",
+      "reason_code": "RAGFLOW_TIMEOUT",
+      "fallback_used": false,
+      "retryable": true,
+      "hits": 0,
+      "latency_ms": 5005.363,
+      "outbound": [
+        {
+          "method": "POST",
+          "path": "/api/v1/retrieval",
+          "bound_documents": 13,
+          "error": "RagflowTimeoutError",
+          "queried_tenants": [
+            "south"
+          ],
+          "raw_chunk_tenants": []
+        }
+      ],
+      "recovery_seconds": 3.028,
+      "recovered_status": "FOUND",
+      "recovered_target_hits": 1
+    },
+    {
+      "scenario": "ragflow_api_unresponsive",
+      "query_id": "north-q01",
+      "status": "UNKNOWN",
+      "reason_code": "RAGFLOW_TIMEOUT",
+      "fallback_used": false,
+      "retryable": true,
+      "hits": 0,
+      "latency_ms": 5005.497,
+      "outbound": [
+        {
+          "method": "POST",
+          "path": "/api/v1/retrieval",
+          "bound_documents": 13,
+          "error": "RagflowTimeoutError",
+          "queried_tenants": [
+            "north"
+          ],
+          "raw_chunk_tenants": []
+        }
+      ],
+      "recovery_seconds": 0.004,
+      "recovered_status": "FOUND",
+      "recovered_target_hits": 1
+    },
+    {
+      "scenario": "ragflow_api_unresponsive",
+      "query_id": "south-q01",
+      "status": "UNKNOWN",
+      "reason_code": "RAGFLOW_TIMEOUT",
+      "fallback_used": false,
+      "retryable": true,
+      "hits": 0,
+      "latency_ms": 5005.477,
+      "outbound": [
+        {
+          "method": "POST",
+          "path": "/api/v1/retrieval",
+          "bound_documents": 13,
+          "error": "RagflowTimeoutError",
+          "queried_tenants": [
+            "south"
+          ],
+          "raw_chunk_tenants": []
+        }
+      ],
+      "recovery_seconds": 0.004,
+      "recovered_status": "FOUND",
+      "recovered_target_hits": 1
+    },
+    {
+      "scenario": "doc_engine_stopped",
+      "query_id": "north-q01",
+      "status": "UNKNOWN",
+      "reason_code": "RAGFLOW_API_ERROR",
+      "fallback_used": false,
+      "retryable": false,
+      "hits": 0,
+      "latency_ms": 112.514,
+      "outbound": [
+        {
+          "method": "POST",
+          "path": "/api/v1/retrieval",
+          "bound_documents": 13,
+          "http_status": 200,
+          "code": 102,
+          "raw_chunk_count": 0,
+          "queried_tenants": [
+            "north"
+          ],
+          "raw_chunk_tenants": []
+        }
+      ],
+      "recovery_seconds": 21.739,
+      "recovered_status": "FOUND",
+      "recovered_target_hits": 1
+    },
+    {
+      "scenario": "doc_engine_stopped",
+      "query_id": "south-q01",
+      "status": "UNKNOWN",
+      "reason_code": "RAGFLOW_API_ERROR",
+      "fallback_used": false,
+      "retryable": false,
+      "hits": 0,
+      "latency_ms": 106.249,
+      "outbound": [
+        {
+          "method": "POST",
+          "path": "/api/v1/retrieval",
+          "bound_documents": 13,
+          "http_status": 200,
+          "code": 102,
+          "raw_chunk_count": 0,
+          "queried_tenants": [
+            "south"
+          ],
+          "raw_chunk_tenants": []
+        }
+      ],
+      "recovery_seconds": 21.739,
+      "recovered_status": "FOUND",
+      "recovered_target_hits": 1
+    }
+  ]
+}

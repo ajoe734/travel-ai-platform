@@ -1,0 +1,25 @@
+{
+  "before_cleanup": {
+    "cpu_count": 4,
+    "disk_total_gib": 144.26,
+    "disk_free_gib": 84.72,
+    "memory_total_gib": 15.61,
+    "memory_available_gib": 14.67
+  },
+  "after_cleanup": {
+    "cpu_count": 4,
+    "disk_total_gib": 144.26,
+    "disk_free_gib": 110.49,
+    "memory_total_gib": 15.61,
+    "memory_available_gib": 14.73
+  },
+  "required_disk_free_gib": 30.0,
+  "required_memory_total_gib": 14.0,
+  "sufficient": true,
+  "limits": {
+    "RAGFLOW_MEM_LIMIT": "5g",
+    "DOC_ENGINE_MEM_LIMIT": "4g",
+    "EMBEDDING_MEM_LIMIT": "6g"
+  },
+  "limit_note": "前兩項為基礎 compose 既有的環境變數，由預設 8g、6g 調低以適應 16 GiB 主機。各上限不等於實際用量。"
+}

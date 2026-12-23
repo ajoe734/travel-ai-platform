@@ -1,0 +1,282 @@
+{
+  "result": "passed",
+  "checks": {
+    "volumes_destroyed": true,
+    "unavailable_while_destroyed": true,
+    "all_documents_restored": true,
+    "same_top_document_for_every_query": true,
+    "zero_cross_tenant_hits": true,
+    "withdrawn_after_backup_was_retrievable": true,
+    "withdrawn_after_backup_not_cited": true
+  },
+  "drill": "restore",
+  "checked_count": 38,
+  "observed": {
+    "expected_documents": 25,
+    "restored_documents": 25,
+    "cross_tenant_hits": 0
+  },
+  "method": "停機後以 tar 備份五個狀態磁碟區，刪除容器與磁碟區後還原。不是 OpenSearch 快照至 GCS，也未測時間點還原。",
+  "timings": {
+    "backup_seconds": 3.7,
+    "restore_seconds": 52.8
+  },
+  "archives": [
+    {
+      "volume": "mysql_data",
+      "bytes": 221634560,
+      "sha256": "8361f96d2574aca392eebf431d3bac279b86e05788d8fad36b70f88ce1c44b59"
+    },
+    {
+      "volume": "opensearch_data",
+      "bytes": 2570240,
+      "sha256": "6208c2caad07b818bd30be4a77d4b7f4dc92848819d1c42a1256dbb073550d98"
+    },
+    {
+      "volume": "object_store_data",
+      "bytes": 573440,
+      "sha256": "f020b21f767ecef9e426c42d6c42fa4b55a25985195b7d8364cb7ad7b458f4e1"
+    },
+    {
+      "volume": "kvrocks_data",
+      "bytes": 952320,
+      "sha256": "2050b71e5f6d5de491d1d80d39766514f9b90d7b2bd49b9b28a7ca828d460ceb"
+    },
+    {
+      "volume": "nats_data",
+      "bytes": 51200,
+      "sha256": "d2ab1726118aeaccacee56082338c54faf1df58a010b8ccd836f045d2d7b49a4"
+    }
+  ],
+  "documents": [
+    {
+      "document": "north/checkin",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/cancellation",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/parking",
+      "revision": 2,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/breakfast",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/hotspring",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/shuttle",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/extra-bed",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/hours-table",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 2
+    },
+    {
+      "document": "north/meeting-en",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/lost-en",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/hiking-en",
+      "revision": 2,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/smoking-notice",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "north/smoking-handbook",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/checkin",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/cancellation",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/parking",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/breakfast",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/pets",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/pool",
+      "revision": 2,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/ferry",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/fees-table",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 2
+    },
+    {
+      "document": "south/diving-en",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/group-en",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/quiet-notice",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    {
+      "document": "south/quiet-handbook",
+      "revision": 1,
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    }
+  ],
+  "queries_with_changed_ranking": [],
+  "withdrawn_after_backup": {
+    "document": "south/wifi-en",
+    "receipt": {
+      "index_state": "DELETED",
+      "revoked": true,
+      "deleted": true,
+      "retryable": false,
+      "reason": "OK"
+    },
+    "remote_after_withdrawal": {
+      "status": "FAILED",
+      "reason": "you don't own the document [REDACTED]",
+      "ingestion_status": null,
+      "chunk_count": null
+    },
+    "remote_after_restore": {
+      "status": "SUCCEEDED",
+      "reason": "OK",
+      "ingestion_status": "COMPLETED",
+      "chunk_count": 1
+    },
+    "platform_hits_after_restore": 0,
+    "cleanup_status": "DISABLED_AND_DELETED"
+  },
+  "isolation": {
+    "checked_queries": 34,
+    "cross_tenant_hits": 0
+  }
+}
