@@ -2470,7 +2470,8 @@ def check_holdout(receipt, refs, simulated):
         count = None
     if count is None or not exact_snapshot(
         {k: v for k, v in coverage.items() if k not in ("language", "document_type")},
-        total_annotations=count, total_observations=count, matched_queries=count, complete_queries=count, missing_observation_query_ids=[],
+        total_annotations=count, total_observations=count, matched_queries=count,
+        complete_queries=count, missing_observation_query_ids=[],
         unexpected_observation_query_ids=[], incomplete_observation_query_ids=[],
     ):
         issues.append("invalid_holdout_coverage")
