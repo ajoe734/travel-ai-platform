@@ -226,6 +226,15 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
    `ragflow_measurements` 須先由核准人決定門檻，再以 `--thresholds` 計分並摘錄報告。四項演練各留一筆獨立證據。計分也用工具 SHA 的 `scripts/ragflow_holdout.py`，候選提交內的舊版沒有輸出必要欄位。報告的引擎版本若與候選提交不同，會列為 `invalid_holdout_source`，須停止並查明。`pending_threshold_*` 與 `pending_adoption_review` 表示仍待人員決定，不得自行填值消除。欄位與通過條件見 [holdout 契約第 3.7 節](../../specs/full_v1/source_context/ragflow-holdout.md)。
 3. 以同一候選 SHA 重驗發布矩陣。`release_items` 逐列填實際層級，未執行、模擬或只到資料庫的項目照實填寫，工具會列為缺件。
 4. 前六項沒有缺件後，另取核准，再依第 2 節對單一租戶渠道放量，並依第 4 節演練停寫、核對、還原、回退與再啟用。結果填入 `rollout_steps`。工具不判定核准是否晚於前六項，由核准人核對前六項報告。
+   - `stop_writes` 的 `observed` 恰填下列兩欄，計數期間都從停寫生效起算，不含停寫前已受理的操作。缺少任一欄或計數不符都列為 `invalid_observed`，不接受空物件。停寫前已受理操作的原鍵查核結果填在 `reconciliation`。
+
+     | 欄位 | 內容 | 通過條件 |
+     | --- | --- | --- |
+     | `rejected_operations` | 停寫生效後實際送出並被拒的新操作數 | 正整數，須實際送出新操作來驗證 |
+     | `dispatched_operations` | 同一段時間仍送達供應商的新操作數 | 整數零 |
+
+   - 每次變更開關都用新的 `policy_version`。`approval`、`owner`、`stop_writes`、`rollback`、`reenable` 五步的版本須兩兩不同，沿用較早的版本會列為該步的 `reused_policy_version`。`monitoring` 沿用 `owner` 的版本，`reconciliation` 與 `restore` 沿用 `stop_writes` 的版本，不同則列為 `policy_version_mismatch`。版本須照登錄表的實際設定填寫，重複時應以新版本重做演練，不得只改收據。
+
    渠道為 `VOICE` 時，工具另從候選提交靜態讀取 `services/voice/gateway_store.py`，確認 `GatewayStore` 的 `turn` 與 `execution` 都直接或經 `_canary_open` 呼叫 `canary_open`。沒有呼叫、缺檔、讀不到或無法解析，都列為 `voice_gate_not_in_candidate`。其他渠道不做此檢查。
    - 出現此缺件時，停止該候選的語音放量，不得改填渠道或候選 SHA 來消除。固定候選 `867d35bb` 不含開關，屬於這種情形。改以其他渠道演練須重新核准並實際執行。若要放量語音，由原卡決定是否改用含開關的候選，改用後七項驗收都須以新候選重新收證。
    - 沒有此缺件，只表示候選含有開關呼叫，不證明停寫有效。仍須實測停寫後新提案不送出，並以原鍵查核未決操作。

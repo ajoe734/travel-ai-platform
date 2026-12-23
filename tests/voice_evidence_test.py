@@ -381,8 +381,9 @@ def rollout_steps(refs, binding):
     policies = dict(approval="v0", owner="v1", monitoring="v1", rollback="v3", reenable="v4")
     return [dict({k: binding[k] for k in voice.CHANNEL_BINDING}, channel="LINE", step=step, mode=mode,
                  policy_version=policies.get(step, "v2"), occurred_at=f"2026-12-22T0{hour}:00:00Z",
-                 approval_ref=refs["approval"], evidence_ref=refs[step], observed=dict(observed), result="passed")
-            for hour, (step, (mode, observed)) in enumerate(voice.ROLLOUT_STEPS.items())]
+                 approval_ref=refs["approval"], evidence_ref=refs[step],
+                 observed={**dict.fromkeys(counts, 1), **fixed}, result="passed")
+            for hour, (step, (mode, counts, fixed)) in enumerate(voice.ROLLOUT_STEPS.items())]
 
 
 # 只供測試比對，不是採用的門檻。
@@ -1070,8 +1071,8 @@ def test_section_rules_follow_product_contracts(tmp_path, monkeypatch):
     assert voice.candidate_baseline(candidate).migration == repr(discover_migrations()[-1])
     assert {name for name, group in voice.RELEASE_ITEMS.items() if group == "services"} == {"agency", *KINDS}
     assert set(voice.ROLLOUT_CHANNELS) == canary.CANARY_CHANNELS
-    assert {mode for mode, _ in voice.ROLLOUT_STEPS.values()} == canary.CANARY_MODES
-    observed = {step: values for step, (_, values) in voice.ROLLOUT_STEPS.items()}
+    assert {mode for mode, _, _ in voice.ROLLOUT_STEPS.values()} == canary.CANARY_MODES
+    observed = {step: fixed for step, (_, _, fixed) in voice.ROLLOUT_STEPS.items()}
     registry = canary.CanaryRegistry([canary.ChannelFlag(
         "tenant-a", "LINE", "SANDBOX", mode="ENABLED", policy_version="v1", **observed["owner"])])
     stopped = registry.stop_mutations("tenant-a", "LINE", policy_version="v2")
