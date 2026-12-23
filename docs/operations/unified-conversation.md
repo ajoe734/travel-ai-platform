@@ -180,3 +180,29 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 - 舊旅程、訂位、工作台與發布入口同樣不受本開關控制，依 [full-v1-recovery.md](./full-v1-recovery.md) 的既有方式停寫。
 - 登錄表的儲存、多副本同步與變更授權由部署端提供，本卡沒有管理介面。
 - 尚缺真實 LINE、Web Chat、Email 驗簽與回執，DRTS Voice Gateway、PBX、SIP、WebRTC 媒體與錄音授權，RAGFlow 實機，供應商、金流、OTA 帳號，正式環境 RPO／RTO，收集器接線，以及舊入口的現場零流量窗口。
+
+## 8. 合併後收證與缺件報告（`VOICE-E2E-TRAVEL-01`）
+
+候選固定為原卡的 merge SHA。[verify_travel_voice.py](../../scripts/verify_travel_voice.py) 只做離線核對，不撥號、不發訊，也不修改開關。欄位說明以 `--help` 為準。
+
+1. 簽出 merge SHA 的乾淨工作樹。以 `component_versions` 固定 migration、部署元件、模型、供應商、Gateway 與 RAGFlow 映像，版本不符就停止。
+2. 逐項取得測試租戶與帳號的書面授權，才可在隔離租戶實測渠道、語音、檢索、設計及實機操作。每列保存去識別收據。
+3. 以同一版本重驗發布矩陣。`release_items` 逐列填實際層級，未執行、模擬或只到資料庫的項目照實填寫，工具會列為缺件。
+4. 前六項沒有缺件後，另取核准，再依第 2 節對單一租戶渠道放量，並依第 4 節演練停寫、核對、還原、回退與再啟用。結果填入 `rollout_steps`。工具不判定核准是否晚於前六項，由核准人核對前六項報告。
+5. 執行下列命令。退出 1 時，`gaps` 逐鍵列出缺件，補齊後重跑，不得改寫結果來通過。
+
+```bash
+python3 scripts/verify_travel_voice.py "$MERGE_SHA" evidence/rows.json
+```
+
+即使退出 0，`external_acceptance` 仍為 `external_pending`。收據真偽由獨立審查核對原始來源後，才以 `record-acceptance` 逐鍵回填，正式發布由人員決定。
+
+| 驗收鍵 | 目前狀態 | 尚缺 |
+| --- | --- | --- |
+| `operational_acceptance_sha` | 待驗 | merge SHA 的部署紀錄，以及模型、供應商與執行環境版本 |
+| `real_channels` | 待驗 | LINE、Web、Email、PMS、通知、金流的測試帳號與授權，OTA 是否適用的決定 |
+| `native_voice_media` | 待驗 | DRTS Gateway 部署、測試門號或 SIP-PBX、WebRTC 撥測與錄音授權 |
+| `ragflow_measurements` | 待驗 | RAGFlow 實機與人工標註的多語多格式 holdout |
+| `design_and_devices` | 待驗 | Google 設計成果、審查紀錄與實機操作 |
+| `release_matrix` | 待驗 | 同版 60 列 V1、12 列 UCV、功能群、服務、故障與負向結果 |
+| `canary_recovery` | 待驗 | 前六項完成後的另行核准、遙測收集器與單一渠道演練 |

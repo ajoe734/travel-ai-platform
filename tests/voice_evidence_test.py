@@ -319,6 +319,68 @@ def native_media(refs, binding, simulated):
     return rows
 
 
+def design_and_devices(refs, binding, simulated):
+    # 只組出申報格式，沒有設計成果或實機操作。
+    refs.update({name: str(uuid4()) for name in voice.REQUIRED_REFS["design_and_devices"]})
+    common = {k: binding[k] for k in voice.CHANNEL_BINDING}
+    baseline = voice.design.load_baseline()
+    version = dict(source_commit="e" * 40, spec_version=baseline.spec_version,
+                   sample_data_version="sample-1", produced_date="2026-12-20")
+
+    def items(names):
+        return [dict(id=name, status="covered", review_status="reviewed", deliverable_ids=["design-a"],
+                     states_covered=["normal", "exception"]) for name in names]
+
+    receipt = dict(
+        version, delivery_state="complete", synthetic=simulated,
+        tool=dict(name="synthetic-tool", version="1.0", version_available=True),
+        viewports=dict(desktop=dict(width=1440, height=900), narrow=dict(width=390, height=844),
+                       reflow_rules=["single column"]),
+        differences=["none"], changes_this_round=["first round"],
+        review=dict(status="reviewed", reviewer=str(uuid4()), reviewed_date="2026-12-21",
+                    actual_scope="all requirements", conclusion="accepted"),
+        deliverables=[dict(version, id="design-a", title="synthetic design", kind="external_link",
+                           url="https://example.invalid/design", access_conditions="project members",
+                           states=["normal", "exception"],
+                           requirements=[*baseline.ui_ids, *baseline.journey_ids])],
+        requirements=dict(ui=items(baseline.ui_ids), journeys=items(baseline.journey_ids)))
+    return dict(
+        design_review=dict(common, review_ref=refs["design_review"], journeys_ref=refs["journeys"],
+                           receipt=receipt),
+        device_operations=[
+            dict(common, operation=operation, evidence_ref=refs[operation], external_evidence=evidence,
+                 device_environment="simulation" if simulated else "device_test",
+                 device_source="fixture" if simulated else "physical device", result="passed")
+            for operation, evidence in voice.DEVICE_OPERATIONS.items()])
+
+
+def component_versions(refs, binding):
+    refs.update({name: str(uuid4()) for name in voice.REQUIRED_REFS["operational_acceptance_sha"]})
+    versions = dict(migration=voice.latest_migration(), db=voice.latest_migration(), media="b" * 40,
+                    model="model-2026-11-01", provider="line-messaging-api-v2", runtime="python-3.12.3",
+                    ragflow=RAGFLOW_V1_1_0_PIN.image_digest)
+    return [dict({k: binding[k] for k in voice.CHANNEL_BINDING}, component=name, evidence_ref=refs[name],
+                 version=versions.get(name, SHA), result="passed")
+            for name in voice.REQUIRED_REFS["operational_acceptance_sha"]]
+
+
+def release_items(refs, binding):
+    refs.update({name: str(uuid4()) for name in voice.RELEASE_ITEMS.values()})
+    return [dict({k: binding[k] for k in voice.CHANNEL_BINDING}, item=item, layer=binding["environment"],
+                 evidence_ref=refs[group], receipt_ref=str(uuid4()), result="passed",
+                 checked_count=1, violation_count=0)
+            for item, group in voice.RELEASE_ITEMS.items()]
+
+
+def rollout_steps(refs, binding):
+    refs.update({name: str(uuid4()) for name in voice.REQUIRED_REFS["canary_recovery"]})
+    policies = dict(approval="v0", owner="v1", monitoring="v1", rollback="v3", reenable="v4")
+    return [dict({k: binding[k] for k in voice.CHANNEL_BINDING}, channel="LINE", step=step, mode=mode,
+                 policy_version=policies.get(step, "v2"), occurred_at=f"2026-12-22T0{hour}:00:00Z",
+                 approval_ref=refs["approval"], evidence_ref=refs[step], observed=dict(observed), result="passed")
+            for hour, (step, (mode, observed)) in enumerate(voice.ROLLOUT_STEPS.items())]
+
+
 def holdout_report(refs, run_id, simulated):
     # 僅在測試中模擬供應商申報格式，兩條路徑都使用正式離線計分器。
     annotations, observations = build_synthetic_holdout()
@@ -381,11 +443,17 @@ def bundle(directory, simulated=False):
         data = dict(**binding, refs=refs, log=f"{case} PASSED [100%]")
         if key == "release_matrix":
             refs.update(v1="v1.json", ucv="ucv.json")
+            data["release_items"] = release_items(refs, binding)
+        if key == "operational_acceptance_sha":
+            data["component_versions"] = component_versions(refs, binding)
         if key == "real_channels":
             data["channel_operations"] = channel_operations(refs, binding)
         if key == "ragflow_measurements":
             data["holdout_report"] = holdout_report(refs, binding["run_id"], simulated)
+        if key == "design_and_devices":
+            data.update(design_and_devices(refs, binding, simulated))
         if key == "canary_recovery":
+            data["rollout_steps"] = rollout_steps(refs, binding)
             rows[-1]["deployment_inventory"] = dict(
                 candidate_sha=SHA, tenant_id="tenant-a", environment=binding["environment"],
                 assessment_id="window-1", channels=["phone", "line"])
@@ -761,3 +829,196 @@ def test_missing_evidence_with_all_nineteen_rows_present(tmp_path):
     assert set(report["gaps"]) == set(KEYS)
     for issues in report["gaps"].values():
         assert any(item.startswith("missing_ref_") for item in issues)
+
+
+# 以下三份收據在修正前只核對引用非空。均為本機合成申報，不代表部署、發布或 canary 已執行。
+SECTIONS = {"operational_acceptance_sha": ("component_versions", "component"),
+            "release_matrix": ("release_items", "item"), "canary_recovery": ("rollout_steps", "step")}
+ROWS = [(key, name) for key, names in (
+    ("operational_acceptance_sha", voice.REQUIRED_REFS["operational_acceptance_sha"]),
+    ("release_matrix", voice.RELEASE_ITEMS), ("canary_recovery", voice.ROLLOUT_STEPS)) for name in names]
+
+
+def section_gaps(tmp_path, key, change):
+    """改寫一份收據後回傳其缺件，確認其他收據不受影響。change 收到收據與以名稱索引的各列。"""
+    path = bundle(tmp_path)
+    receipt = tmp_path / f"{key}.json"
+    data = json.loads(receipt.read_text())
+    field, name = SECTIONS[key]
+    change(data, {row[name]: row for row in data[field]})
+    write(receipt, data)
+    report = run(path, 1)
+    assert not report["structure_complete"]
+    assert set(report["gaps"]) == {key}
+    return report["gaps"][key]
+
+
+def position(key, name):
+    return f"{SECTIONS[key][0]}[{[row[1] for row in ROWS if row[0] == key].index(name)}]."
+
+
+@pytest.mark.parametrize("key", SECTIONS)
+def test_section_refs_alone_are_insufficient(tmp_path, key):
+    field, name = SECTIONS[key]
+
+    def change(data, rows):
+        del data[field]
+        data["refs"].update({ref: "arbitrary" for ref in data["refs"] if ref not in ("v1", "ucv")})
+
+    ref_issue = {"operational_acceptance_sha": "invalid_component_ref", "release_matrix": "invalid_release_ref",
+                 "canary_recovery": "invalid_canary_ref"}[key]
+    assert sorted(section_gaps(tmp_path, key, change)) == sorted(
+        [ref_issue, *(f"missing_{name}_{row}" for owner, row in ROWS if owner == key)])
+
+
+@pytest.mark.parametrize(("key", "name"), ROWS)
+def test_missing_section_row(tmp_path, key, name):
+    field, kind = SECTIONS[key]
+    assert section_gaps(tmp_path, key, lambda data, rows: data[field].remove(rows[name])) == [
+        f"missing_{kind}_{name}"]
+
+
+@pytest.mark.parametrize(("key", "name"), [
+    ("operational_acceptance_sha", "db"), ("release_matrix", "F07"), ("canary_recovery", "stop_writes")])
+@pytest.mark.parametrize(("field", "value", "issue"), [
+    ("candidate_sha", "c" * 40, "candidate_sha_mismatch"), ("tenant_id", "tenant-b", "tenant_id_mismatch"),
+    ("environment", "production", "environment_mismatch"), ("run_id", "run-2", "run_id_mismatch"),
+    ("data_source", "fixture", "data_source_mismatch"), ("evidence_ref", "arbitrary", "evidence_ref_mismatch"),
+    ("result", "failed", "result_failed"), ("result", "not_run", "result_not_run"),
+    ("result", "external_pending", "result_external_pending"), ("result", ["passed"], "invalid_result"),
+    ("waived", True, "unexpected_field"),
+])
+def test_section_row_claim(tmp_path, key, name, field, value, issue):
+    assert section_gaps(tmp_path, key, lambda data, rows: rows[name].update({field: value})) == [
+        position(key, name) + issue]
+
+
+@pytest.mark.parametrize("key", SECTIONS)
+def test_duplicate_unknown_and_malformed_section_row(tmp_path, key):
+    field, name = SECTIONS[key]
+    size = sum(owner == key for owner, _ in ROWS)
+    first = next(row for owner, row in ROWS if owner == key)
+
+    def change(data, rows):
+        data[field].extend([dict(rows[first]), dict(rows[first], **{name: "other"}), "row"])
+
+    actual = section_gaps(tmp_path, key, change)
+    assert {f"duplicate_{name}_{first}", f"{field}[{size + 1}].invalid_{name}",
+            f"{field}[{size + 2}].invalid_{name}"} <= set(actual)
+
+
+@pytest.mark.parametrize(("component", "version"), [
+    ("migration", "0001_initial"), ("db", "0016_voice_transport"), ("media", "main"),
+    ("ragflow", "sha256:" + "0" * 64), *((name, "c" * 40) for name in ("api", "worker", "ui", "ci", "channel_event",
+                                                                     "operation_receipt", "negative_result")),
+    ("api", SHA[:12]), ("model", "latest"), ("model", "model-2:latest"), ("provider", "stable"),
+    ("runtime", "python"), ("runtime", ""), ("model", None), ("model", 3),
+])
+def test_component_version(tmp_path, component, version):
+    key = "operational_acceptance_sha"
+    assert section_gaps(tmp_path, key, lambda data, rows: rows[component].update(version=version)) == [
+        position(key, component) + "invalid_version"]
+
+
+def test_media_component_matches_native_gateway(tmp_path):
+    key = "operational_acceptance_sha"
+    assert section_gaps(tmp_path, key, lambda data, rows: rows["media"].update(version="d" * 40)) == [
+        "media_gateway_mismatch"]
+
+
+@pytest.mark.parametrize(("item", "field", "value", "issue"), [
+    *(("F01", "layer", layer, "insufficient_layer_" + layer)
+      for layer in ("not_run", "simulation", "database", "production")),
+    ("ticket", "layer", "real", "invalid_layer"), ("UCV-11-12", "checked_count", 0, "invalid_checked_count"),
+    ("UCV-11-12", "checked_count", True, "invalid_checked_count"),
+    *((item, "violation_count", 1, "invalid_violation_count")
+      for item in ("single_case", "single_submission", "human_takeover", "tenant_isolation")),
+    ("tenant_isolation", "violation_count", None, "invalid_violation_count"),
+    ("tenant_isolation", "violation_count", False, "invalid_violation_count"),
+    ("agency", "receipt_ref", "arbitrary", "invalid_receipt_ref"),
+])
+def test_release_item(tmp_path, item, field, value, issue):
+    key = "release_matrix"
+    assert section_gaps(tmp_path, key, lambda data, rows: rows[item].update({field: value})) == [
+        position(key, item) + issue]
+
+
+def test_release_item_receipt_cannot_be_reused(tmp_path):
+    key = "release_matrix"
+    assert section_gaps(tmp_path, key, lambda data, rows: rows["F02"].update(
+        receipt_ref=rows["F01"]["receipt_ref"])) == [position(key, "F02") + "reused_ref"]
+
+
+@pytest.mark.parametrize(("step", "field", "value", "issue"), [
+    ("owner", "mode", "DISABLED", "invalid_mode"), ("stop_writes", "mode", "ENABLED", "invalid_mode"),
+    ("rollback", "mode", "STOPPED", "invalid_mode"), ("owner", "channel", "PHONE", "invalid_channel"),
+    ("reenable", "approval_ref", "arbitrary", "approval_ref_mismatch"),
+    ("owner", "policy_version", " v1", "invalid_policy_version"),
+    ("restore", "occurred_at", "2026-12-22", "invalid_occurred_at"),
+    ("owner", "observed", {"single_owner": False}, "invalid_observed"),
+    ("monitoring", "observed", {"stop_alerts": 1, "export_failures": 0}, "invalid_observed"),
+    ("monitoring", "observed", {"stop_alerts": 0}, "invalid_observed"),
+    *(("reconciliation", "observed", dict(dict(pending=0, unknown=0, in_flight=0), **{name: 1}), "invalid_observed")
+      for name in ("pending", "unknown", "in_flight")),
+    ("restore", "observed", {"replay_verified": True, "added_writes": 1}, "invalid_observed"),
+    ("rollback", "observed", {"schema_compatible": True, "external_committed": True}, "invalid_observed"),
+    ("rollback", "observed", {"schema_compatible": False, "external_committed": False}, "invalid_observed"),
+])
+def test_rollout_step(tmp_path, step, field, value, issue):
+    key = "canary_recovery"
+    assert section_gaps(tmp_path, key, lambda data, rows: rows[step].update({field: value})) == [
+        position(key, step) + issue]
+
+
+@pytest.mark.parametrize(("step", "field", "value", "issue"), [
+    ("owner", "occurred_at", "2026-12-21T23:59:59Z", "owner.reversed_time"),
+    ("rollback", "occurred_at", "2026-12-22T08:00:00Z", "reenable.reversed_time"),
+    ("monitoring", "policy_version", "v9", "monitoring.policy_version_mismatch"),
+    ("restore", "policy_version", "v9", "restore.policy_version_mismatch"),
+    ("reenable", "policy_version", "v1", "reenable.reused_policy_version"),
+    ("restore", "channel", "WEB", "mixed_rollout_channels"),
+])
+def test_rollout_relations(tmp_path, step, field, value, issue):
+    assert section_gaps(tmp_path, "canary_recovery", lambda data, rows: rows[step].update({field: value})) == [issue]
+
+
+@pytest.mark.parametrize(("key", "check"), [
+    ("operational_acceptance_sha", voice.check_operational), ("release_matrix", voice.check_release_items),
+    ("canary_recovery", voice.check_rollout)])
+def test_malformed_section_values_are_rejected_without_crashing(tmp_path, key, check):
+    bundle(tmp_path)
+    receipt = json.loads((tmp_path / f"{key}.json").read_text())
+    field = SECTIONS[key][0]
+    assert check(receipt, receipt["refs"]) == []
+    targets = [(receipt, field), *((receipt[field], index) for index in range(len(receipt[field]))),
+               *((row, name) for row in receipt[field] for name in row)]
+    for target, name in targets:
+        original = target[name]
+        for value in (None, True, 1.5, "", [], {}, ["x"], {"a": 1}, [[]]):
+            if value == original:
+                continue  # 沒有必要觀察的步驟，observed 原本就是空物件。
+            target[name] = value
+            assert check(receipt, receipt["refs"]), (name, value)
+        target[name] = original
+
+
+def test_section_rules_follow_product_contracts():
+    # 工具本身不需資料庫套件，對照正式模組時才需要。
+    pytest.importorskip("psycopg")
+    from db.migrate import discover_migrations
+    from services.application.offers import KINDS
+    from services.ops import canary
+
+    assert voice.latest_migration() == repr(discover_migrations()[-1])
+    assert {name for name, group in voice.RELEASE_ITEMS.items() if group == "services"} == {"agency", *KINDS}
+    assert set(voice.ROLLOUT_CHANNELS) == canary.CANARY_CHANNELS
+    assert {mode for mode, _ in voice.ROLLOUT_STEPS.values()} == canary.CANARY_MODES
+    observed = {step: values for step, (_, values) in voice.ROLLOUT_STEPS.items()}
+    registry = canary.CanaryRegistry([canary.ChannelFlag(
+        "tenant-a", "LINE", "SANDBOX", mode="ENABLED", policy_version="v1", **observed["owner"])])
+    stopped = registry.stop_mutations("tenant-a", "LINE", policy_version="v2")
+    assessment = canary.assess_rollback_readiness(
+        stopped.flag("tenant-a", "LINE"), unresolved=canary.UnresolvedOperations(**observed["reconciliation"]),
+        **observed["rollback"])
+    assert assessment.action == "ROLLBACK_READY"
+    assert stopped.rollback(assessment, policy_version="v3").flag("tenant-a", "LINE").mode == "DISABLED"
