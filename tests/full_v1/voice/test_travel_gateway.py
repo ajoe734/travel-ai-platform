@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,8 +13,9 @@ from connectors.voice_gateway.types import (
 )
 from services.conversations import agent
 from services.conversations.context import ScopedReceipt
+from services.ops.canary import CanaryRegistry, ChannelFlag
 from services.voice.gateway import NativeTurn, TravelGateway, VoiceRoute
-from services.voice.gateway_store import playback_reference, Segment
+from services.voice.gateway_store import GatewayStore, playback_reference, Segment
 from services.voice.thread_binding import TrustedVoiceBinding
 
 
@@ -263,3 +265,124 @@ def test_revocation_stops_capture_even_when_store_unavailable(native, monkeypatc
     assert not state.transcript_retention_allowed
     assert state.channel_proof is RecordingProofKind.POLICY_DISABLED
     assert state.live_voice_allowed
+
+
+CANCEL = "aftercare.cancel.propose"
+KEY = "aftercare:demo:1"
+
+
+class GatedStore(GatewayStore):
+    """正式的 turn、execution 與開關判定。只替換 PG 的回合核對與事件寫入。"""
+
+    validate = Projection.validate
+    record = Projection.record
+
+    def _turn(self, conn, route, item, generation, key, tool):
+        return Projection.turn(self, route, item, generation, key, tool)
+
+
+@pytest.fixture
+def gated(monkeypatch):
+    """正式 run_turn 與 Gateway。授權快照、領域交易及供應商為替身，送出前仍重讀 View。"""
+    state = SimpleNamespace(registry=CanaryRegistry(), environment="MOCK", channel="VOICE", calls=[], receipts=[],
+                            evaluations=0, stop_after=None)
+    route = Projection().route
+    b = route.binding
+
+    def ref(value):
+        return dict(tenant_id=b.tenant_id, id=value)
+
+    owner = dict(actor_kind="AI_AGENT", actor_id=uid())
+    binding = dict(tenant_id=b.tenant_id, environment="MOCK", owner_epoch=1, demand_revision=1, owner_revision=1,
+                   purpose="CANCEL", session=ref(route.session_id), subject=ref(route.subject_id),
+                   identity_grant=ref(route.identity_grant_id), case=ref(b.case_id), thread=ref(b.thread_id),
+                   conversation=ref(b.conversation_id), work=ref(uid()), resource=ref(uid()), owner=ref(owner["actor_id"]))
+    operation = dict(operation="aftercare.cancel", business_key=KEY, actor=owner, ownership=dict(owner=owner),
+                     task=ref(uid()))
+    proposal = dict(binding=binding, proposal=ref(uid()), output=dict(tool=CANCEL))
+
+    def receipt(status, key=KEY):
+        return ScopedReceipt(binding, dict(binding=binding, receipt=ref(uid()), business_key=key, status=status),
+                             proposal, operation)
+
+    class Conn:
+        def execute(self, sql, params=()):
+            if "FROM tenant" in sql:
+                return SimpleNamespace(fetchone=lambda: (b.tenant_id, state.environment))
+            assert "FROM channel_session" in sql and params == (b.tenant_id, b.thread_id, route.session_id)
+            return SimpleNamespace(fetchone=lambda: state.channel and (state.channel,))
+
+    class Remedy:
+        """TX1 的 guard 通過後才呼叫供應商，與 AgentAftercare 的順序相同。"""
+
+        def __init__(self, runtime, *, guard, **_):
+            self.guard = guard
+
+        def execute(self, conn, **_):
+            self.guard(conn, {})
+            state.calls.append(("submit", KEY))
+            if state.timeout:
+                raise TimeoutError
+            state.receipts.append(receipt("PENDING"))
+            self.receipt = state.receipts[-1].result
+
+        def reconcile(self, conn, **_):
+            state.calls.append(("lookup", KEY))
+            self.receipt = receipt("SUCCEEDED").result
+
+    def snapshot(conn, read):
+        view = read(conn)
+        return view, dict(receipts=[r.result["receipt"] for r in view.receipts],
+                          open_proposals=[p["proposal"] for p in view.proposals]), SimpleNamespace(link=None, now=None)
+
+    def canary():
+        state.evaluations += 1
+        if state.stop_after is not None and state.evaluations > state.stop_after:
+            return state.registry.stop_mutations(b.tenant_id, "VOICE", policy_version="v2")
+        return state.registry
+
+    monkeypatch.setattr(agent, "_snapshot", snapshot)
+    monkeypatch.setattr(agent, "AgentAftercare", Remedy)
+    monkeypatch.setattr(agent, "check_operation_snapshot", lambda *_, **__: None)
+    monkeypatch.setattr(agent.ownership, "commit_ai_tool",
+                        lambda conn, *, proposal, reload_authority, submit: reload_authority(conn, proposal["binding"]))
+
+    def read_tool(context, output):
+        state.calls.append(("read", output["tool"]))
+        return dict(binding=binding, tool=output["tool"], result={})
+
+    store = GatedStore(voice=None, transaction=lambda _: nullcontext(Conn()), segment=None, agent_options=lambda _: dict(
+        holder="test", aftercare=SimpleNamespace(conn=Conn()), read_tool=read_tool,
+        read=lambda _: agent.View(binding, [], [] if state.receipts else [proposal], list(state.receipts), operation)))
+    store.canary = canary
+    store.route, store.events, store.turn_id = route, [], uid()
+
+    def connect():
+        gw = TravelGateway(VoiceGatewayBoundary(), tenants=[b.tenant_id], resolve=lambda *_: route, store=store)
+        gw.connect(b.tenant_id, b.provider_ref, dict(connection_id="dev", channel="PJSIP/dev", format="ulaw",
+                                                    optimal_frame_size=160, ptime_ms=20))
+        gw.ingest(event(route, 1, "input_transcript"))
+        return gw
+
+    state.timeout = False
+    state.store, state.route, state.receipt, state.connect, state.gateway = store, route, receipt, connect, connect()
+    return state
+
+
+def flag(state, mode="ENABLED", *, tenant=None, channel="VOICE", environment="MOCK"):
+    return CanaryRegistry([ChannelFlag(tenant or state.route.binding.tenant_id, channel, environment, mode=mode,
+                                       single_owner=True)])
+
+
+def propose(state, seq, tool=CANCEL, key=KEY, **arguments):
+    return state.gateway.ingest(event(state.route, seq, "tool_proposal", tool_name=tool, arguments=arguments,
+                                      **({"business_operation_key": key} if key else {})))
+
+
+def test_stopped_voice_channel_never_dispatches_proposal(gated):
+    gated.registry = flag(gated, "STOPPED")
+    try:
+        propose(gated, 2)
+    except Exception as exc:
+        assert getattr(exc, "code", None) == "CAPABILITY_UNAVAILABLE"
+    assert gated.calls == []

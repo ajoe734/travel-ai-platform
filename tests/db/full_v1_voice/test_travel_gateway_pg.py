@@ -1,5 +1,6 @@
 """Hosted PG only. WebRTC handshake capabilities here are synthetic, never carrier evidence."""
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import psycopg
@@ -14,6 +15,7 @@ from connectors.voice_gateway.types import (
 )
 from db.repository import full_v1, voice_repository
 from db.seeds import full_v1 as seed
+from services.ops.canary import CanaryRegistry, ChannelFlag
 from services.voice.errors import VoiceStateConflict
 from services.voice.gateway import TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore, Segment
@@ -173,18 +175,20 @@ def test_revoke_retention_after_decision(call, initial, expected):
         assert session["recording_status"] == expected
 
 
-def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):
+def remedy_call(conn, stores, *, replies, canary=None):
+    """LINE 主線上的語音售後操作。來源、供應商與登入為合成，交易、授權與收據走正式 repository。"""
     from db.repository.full_v1.thread_scope import issue_grant
     from services.aftercare.service import operation_key
     from services.aftercare.thread_tools import RemedyRuntime
-    from services.conversations.agent import View, run_turn
+    from services.conversations.agent import View
     from services.conversations.context import read_tool_receipts
+    from services.conversations.text import load_text_thread_state
     from tests.db.full_v1_aftercare.test_thread_tools_pg import prepare
 
     actor, x, _ = stores
     source, selected, ownership, _ = prepare(conn, stores, "CANCEL")
     line = selected.binding
-    tenant = x["store"]
+    tenant, thread = x["store"], line["thread"]["id"]
     plan = source.approved["plan"]
     key = operation_key(plan["order"], "CANCEL", plan["source"])
 
@@ -192,7 +196,6 @@ def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):
         return full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor)
 
     with transaction():
-        thread = line["thread"]["id"]
         sid, account, conversation = room(conn, x, "VOICE", thread, [x["case"]])
         subject = source.subject["actor_id"]
         link = grant(conn, x, sid, conversation, subject)
@@ -216,31 +219,68 @@ def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):
                      task=ref(x, uid()), resource=binding["resource"], target_revision=plan["order"]["revision"],
                      demand_revision=1, operation="aftercare.cancel", business_key=key, request_hash=chosen.digest,
                      policy_version="v1", source=origin)
-    source.replies = ["PENDING"]
+    source.replies = replies
     runtime = RemedyRuntime(conn, actor, source, source, lambda *_: (chosen, ownership, True))
+
+    def read(c):
+        current = dict(binding, thread_revision=load_text_thread_state(c, thread_id=thread)["revision"])
+        rows = read_tool_receipts(c, current)
+        return View(current, [], [] if rows else [proposal], rows, operation)
+
     store = GatewayStore(
         voice=VoiceService(), transaction=transaction,
         segment=lambda *_: Segment("zh-TW", 1.0, "FINAL", business_key=key),
-        agent_options=lambda _: dict(holder="test", aftercare=runtime,
-                                     read=lambda c: View(binding, [], [proposal], read_tool_receipts(c, binding), operation)))
-    gateway = connected(store, route)
+        agent_options=lambda _: dict(holder="test", aftercare=runtime, read=read,
+                                     read_tool=lambda *_: pytest.fail("read reached")))
+    store.canary = canary
+
+    def propose(gateway, index):
+        return send(gateway, route, index, "tool_proposal", tool_name=tool, arguments={}, business_operation_key=key)
+
+    return SimpleNamespace(store=store, route=route, source=source, key=key, line=line, transaction=transaction,
+                           propose=propose, tenant=tenant, other=stores[2]["store"])
+
+
+def voice_flag(tenant, mode="ENABLED", channel="VOICE", environment="MOCK"):
+    return CanaryRegistry([ChannelFlag(tenant, channel, environment, mode=mode, single_owner=True)])
+
+
+def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):
+    from services.conversations.agent import View, run_turn
+    from services.conversations.context import read_tool_receipts
+
+    x = remedy_call(conn, stores, replies=["PENDING"])
+    route, sid = x.route, x.route.session_id
+    gateway = connected(x.store, route)
     send(gateway, route, 1, "input_transcript")
-    result = send(gateway, route, 2, "tool_proposal", tool_name=tool, arguments={}, business_operation_key=key)
+    result = x.propose(gateway, 2)
     assert result["result"]["outcome"] == "pending"
     send(gateway, route, 3, "disconnected")
-    text = dict(line, thread_revision=3)
+    text = dict(x.line, thread_revision=3)
 
     def read(c):
         return View(text, [], [], read_tool_receipts(c, text))
 
-    lookup = run_turn(transaction=transaction, read=read, model=lambda _: dict(tool="receipt.lookup"), holder="test")
+    lookup = run_turn(transaction=x.transaction, read=read, model=lambda _: dict(tool="receipt.lookup"), holder="test")
     assert lookup["receipt"]["id"] == result["result"]["data"]["receipt_id"]
-    assert lookup["binding"]["session"]["id"] == sid and lookup["business_key"] == key
-    assert source.calls == [("submit", key)]
-    with transaction():
+    assert lookup["binding"]["session"]["id"] == sid and lookup["business_key"] == x.key
+    assert x.source.calls == [("submit", x.key)]
+    with x.transaction():
         saved = conn.execute("""SELECT payload FROM outbox_event WHERE aggregate_type='VoiceGateway'
                                 AND aggregate_id=%s AND payload->>'kind'='tool_proposal'""", (sid,)).fetchone()[0]
         assert saved["receipt_id"] == lookup["receipt"]["id"] and saved["call_id"] == "call-2"
+
+
+def test_stopped_voice_channel_never_reaches_provider(conn, stores):
+    x = remedy_call(conn, stores, replies=["PENDING"])
+    x.store.canary = lambda: voice_flag(x.tenant, "STOPPED")
+    gateway = connected(x.store, x.route)
+    send(gateway, x.route, 1, "input_transcript")
+    try:
+        x.propose(gateway, 2)
+    except Exception as exc:
+        assert getattr(exc, "code", None) == "CAPABILITY_UNAVAILABLE"
+    assert x.source.calls == []
 
 
 def test_wait_correction_and_stale_generation(call):
