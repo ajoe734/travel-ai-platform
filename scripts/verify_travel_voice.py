@@ -164,18 +164,34 @@ FAILED_NO_AGENT，並保留後續聯絡。交還須沿用同來源該次接通�
 target_queue、notice_ref 為 travel: 加 UUIDv4 代碼，可重複使用。refs 除 gateway_sha 外，與新增識別碼
 均為各自獨立的 UUIDv4。僅會話、Thread、Case、Subject、授權及真人與 AI 代碼可在歸屬相同時重複。
 不收音訊、逐字稿、電話號碼、播放連結或核身碼。此處不證明真實語音已實測。
-ragflow_measurements 另填 holdout_report。holdout_ref、image_digest_ref 分別對應
+ragflow_measurements 另填 holdout_report、ragflow_drills 與 adoption_review。holdout_ref、image_digest_ref 分別對應
 refs.holdout、refs.image_digest，兩者為不同的證據識別碼。其餘欄位從
 scripts/ragflow_holdout.py 的 evaluate_holdout 報告原樣摘錄 schema_version、
-data_source、coverage、gate，以及 retrieval_metrics.mrr、完整 isolation_metrics。
+data_source、coverage、thresholds、gate，以及完整 isolation_metrics。
+retrieval_metrics 恰含 mrr、recall_at_k、precision_at_k、ndcg_at_k，三項截點須相同。
+coverage 的 language、document_type 為完整查詢的標註筆數，沿用計分器的 LANGUAGES 與
+DOCUMENT_TYPES，各至少兩種，且各自合計等於 complete_queries。
 answer_metrics 恰含 citation_correctness、abstention、conflict_detection，三類分母合計
 等於完整查詢數，拒答與衝突樣本均不可為零。telemetry_metrics 恰含 query_latency_ms、
 cost_per_1k_queries、index_update_lag_ms、resources，更新延遲須有樣本，資源三項均須有值。
-此處只核對摘錄前後一致，不判定各項比率、延遲或資源用量是否達標。
+thresholds 為計分時採用的門檻，逐項以摘錄的對應指標重算比對，未達者為 threshold_failed_*，
+摘錄沒有該截點者為 unverified_threshold_*。THRESHOLD_METRICS 所列十項各須有明確決定，
+缺者列為 pending_threshold_*，工具不代填數值。資源用量與 p50 沒有對應門檻，由採用審查判斷。
 refs 的 quality、latency、cost、isolation 由 holdout_measurement_ref 依項目名稱與
 整份摘錄計算，僅供核對內容一致性。成本按其獨立查詢量計算。observations_run_id 對應收據 run_id，標註集 ID
 須去識別。只收完整且通過的非空樣本。實測申報須人工標註與固定版引擎紀錄，
 模擬沿用合成報告的兩個 synthetic 來源及 null 觀測版本與摘要。
+ragflow_drills 恰含 RAGFLOW_DRILLS 四項各一筆：update（更新）、withdrawal（撤回）、outage（故障降級）、
+restore（備份復原）。每筆恰含 DRILL_FIELDS，綁定同外層收據，evidence_ref 對 refs 的同名引用，
+result 只有 passed 算達成，checked_count 為該次演練實際核對的查詢數。observed 依
+docs/operations/ragflow.md 第 2 節與第 5 節：update 填 previous_revision、current_revision、
+cited_revision 與 superseded_hits，版次沿用引用鍵的整數 revision，須引用較新的版本且舊版命中為零。withdrawal 填 withdrawn_hits，
+須為零。outage 填 status=UNKNOWN 與 fallback_used=false。restore 填 expected_documents、
+restored_documents 與 cross_tenant_hits，文件數須相符且跨租戶命中為零。
+adoption_review 恰含 ADOPTION_REVIEW_FIELDS，綁定同上，evidence_ref 對 refs.adoption_review，reviewer 填
+UUIDv4 去識別代碼。conclusion 只有審查者確實核准採用時才填 accepted，須完全相同。缺件、退回、
+附條件核准或其他文字一律列為 pending_adoption_review。四項演練與採用審查的 refs 均為各自獨立的 UUIDv4，
+不得與其他引用相同。此處不執行演練，也不代替採用決定。
 design_and_devices 另填 design_review 與 device_operations 陣列。design_review 恰含 DESIGN_REVIEW_FIELDS，
 租戶、環境、run_id、候選 SHA 與 data_source 同外層收據，review_ref、journeys_ref 分別對
 refs.design_review、refs.journeys，receipt 為設計交付清單。清單的基準、欄位與規則沿用
@@ -233,9 +249,14 @@ else:
 from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
 from connectors.types import AuthorizationState, Failed, Pending, SideEffectDisposition, Succeeded, Unknown
 from scripts.ragflow_holdout import (
+    DOCUMENT_TYPES,
+    LANGUAGES,
     RESOURCE_REQUIRED_FIELDS,
     SCHEMA_VERSION as HOLDOUT_SCHEMA_VERSION,
+    THRESHOLD_METRICS,
     percentile_linear,
+    threshold_checks,
+    validate_thresholds,
 )
 from services.source_context.model import STATIC
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
@@ -260,7 +281,8 @@ REQUIRED_REFS = {
                                    "media", "ragflow", "operation_receipt", "ci", "runtime", "negative_result"),
     "real_channels": ("authorization", "line", "web", "email", "pms", "notification", "payment"),
     "native_voice_media": ("gateway_sha", "travel_api", "webrtc", "phone", "handoff", "consent"),
-    "ragflow_measurements": ("image_digest", "holdout", "quality", "latency", "cost", "isolation"),
+    "ragflow_measurements": ("image_digest", "holdout", "quality", "latency", "cost", "isolation",
+                             "update", "withdrawal", "outage", "restore", "adoption_review"),
     "design_and_devices": ("design_review", "journeys", "mobile", "keyboard", "focus", "zoom", "no_audio"),
     "release_matrix": ("features", "services", "v1", "ucv", "faults", "negative_results"),
     "canary_recovery": ("approval", "monitoring", "owner", "stop_writes", "reconciliation",
@@ -2216,6 +2238,33 @@ def valid_quality(mrr, citation, count, source, hits):
     )
 
 
+def valid_rank_metrics(retrieval, source, retrieved):
+    """截點指標與 mrr 同次計分，樣本相同，且不得超過命中數所能達到的值。"""
+    mrr = retrieval["mrr"]
+    groups = [retrieval[k] for k in ("recall_at_k", "precision_at_k", "ndcg_at_k")]
+    recall = groups[0]
+    if (not recall or any(not isinstance(group, dict) or group.keys() != recall.keys() for group in groups)
+            or not all(re.fullmatch("[1-9][0-9]*", k) for k in recall)):
+        return False
+    slack = 1 + 1e-9  # 只容許多筆浮點相加的捨入誤差。
+    n, previous = mrr["denominator"], 0
+    for k in sorted(recall, key=int):
+        totals = [group[k]["numerator_sum"] for group in groups]
+        if not all(nonnegative_number(total) and total <= n * slack for total in totals) or not all(
+            exact_snapshot(group[k], numerator_sum=total, denominator=n, value=total / n,
+                           evaluated_query_ids=mrr["evaluated_query_ids"],
+                           excluded_no_answer_query_ids=mrr["excluded_no_answer_query_ids"],
+                           data_source=source) for group, total in zip(groups, totals)):
+            return False
+        # 三項同時為零或同時為正。截點內有命中的查詢，每筆至少貢獻 1/k 的 mrr。
+        if (len({total > 0 for total in totals}) != 1 or totals[0] < previous
+                or totals[1] * int(k) > retrieved * slack
+                or max(totals) > mrr["numerator_sum"] * int(k) * slack):
+            return False
+        previous = totals[0]
+    return True
+
+
 def valid_abstention_conflict(answer, count, excluded, source):
     """每筆查詢恰屬引用、拒答或衝突其中一類，誤判分母為其餘類別之和。"""
     cited = answer["citation_correctness"]["denominator"]
@@ -2328,13 +2377,14 @@ def valid_holdout_metrics(report, count, source):
         isolation = report["isolation_metrics"]
         return (
             type(count) is int and count > 0 and isinstance(source, dict)
-            and set(retrieval) == {"mrr"}
+            and set(retrieval) == {"mrr", "recall_at_k", "precision_at_k", "ndcg_at_k"}
             and set(answer) == {"citation_correctness", "abstention", "conflict_detection"}
             and set(telemetry) == {"query_latency_ms", "cost_per_1k_queries",
                                    "index_update_lag_ms", "resources"}
             and valid_isolation(isolation, count, source)
             and valid_quality(retrieval["mrr"], answer["citation_correctness"], count, source,
                               isolation["cross_tenant_hits"])
+            and valid_rank_metrics(retrieval, source, isolation["cross_tenant_hits"]["retrieval_total_hits"])
             and valid_abstention_conflict(
                 answer, count, retrieval["mrr"]["excluded_no_answer_query_ids"], source)
             and valid_latency(telemetry["query_latency_ms"], count, source)
@@ -2346,11 +2396,52 @@ def valid_holdout_metrics(report, count, source):
         return False
 
 
-def check_ragflow(receipt, refs, simulated):
+def check_holdout_distribution(coverage, count):
+    """語言與文件格式各至少兩種，筆數合計等於完整查詢數。"""
+    issues = []
+    for field, allowed in (("language", LANGUAGES), ("document_type", DOCUMENT_TYPES)):
+        if field not in coverage:
+            issues.append("missing_holdout_" + field)
+            continue
+        counts = coverage[field]
+        if (not isinstance(counts, dict) or counts.keys() - allowed
+                or any(type(v) is not int or v < 1 for v in counts.values())):
+            issues.append("invalid_holdout_" + field)
+            continue
+        if len(counts) < 2:
+            issues.append("insufficient_holdout_" + field)
+        if count is not None and sum(counts.values()) != count:
+            issues.append(f"holdout_{field}_count_mismatch")
+    return issues
+
+
+def check_holdout_thresholds(report, comparable):
+    """缺少的門檻列為待決。已提供的門檻以摘錄重算，指標本身無效時不比對。"""
+    pending = ["pending_threshold_" + key for key in THRESHOLD_METRICS]
+    if "thresholds" not in report:
+        return ["missing_holdout_thresholds", *pending]
+    thresholds = report["thresholds"]
+    try:
+        if not isinstance(thresholds, dict):
+            raise ValueError("thresholds must be an object")
+        validate_thresholds(thresholds)
+    except (ValueError, OverflowError):
+        return ["invalid_holdout_thresholds"]
+    # 截點門檻須至少指定一個截點，空物件等同未決定。
+    issues = [name for key, name in zip(THRESHOLD_METRICS, pending) if thresholds.get(key) in (None, {})]
+    for name, _, actual, bound in threshold_checks(thresholds, report) if comparable else ():
+        if actual is None:
+            issues.append("unverified_threshold_" + name)
+        elif actual < bound if name.startswith("min_") else actual > bound:
+            issues.append("threshold_failed_" + name)
+    return issues
+
+
+def check_holdout(receipt, refs, simulated):
     report = receipt.get("holdout_report")
-    if not isinstance(report, dict) or report.keys() != {
-        "holdout_ref", "image_digest_ref", "schema_version", "data_source", "coverage", "gate",
-        "retrieval_metrics", "answer_metrics", "telemetry_metrics", "isolation_metrics",
+    if not isinstance(report, dict) or report.keys() | {"thresholds"} != {
+        "holdout_ref", "image_digest_ref", "schema_version", "data_source", "coverage", "thresholds",
+        "gate", "retrieval_metrics", "answer_metrics", "telemetry_metrics", "isolation_metrics",
     } or report["schema_version"] != HOLDOUT_SCHEMA_VERSION:
         return ["invalid_holdout_report"]
 
@@ -2373,21 +2464,27 @@ def check_ragflow(receipt, refs, simulated):
     ):
         issues.append("invalid_holdout_source")
 
-    coverage = report["coverage"]
-    count = coverage.get("complete_queries") if isinstance(coverage, dict) else None
-    if type(count) is not int or count <= 0 or not exact_snapshot(
-        coverage, total_annotations=count, total_observations=count,
-        matched_queries=count, complete_queries=count, missing_observation_query_ids=[],
+    coverage = report["coverage"] if isinstance(report["coverage"], dict) else {}
+    count = coverage.get("complete_queries")
+    if type(count) is not int or count <= 0:
+        count = None
+    if count is None or not exact_snapshot(
+        {k: v for k, v in coverage.items() if k not in ("language", "document_type")},
+        total_annotations=count, total_observations=count, matched_queries=count,
+        complete_queries=count, missing_observation_query_ids=[],
         unexpected_observation_query_ids=[], incomplete_observation_query_ids=[],
     ):
         issues.append("invalid_holdout_coverage")
+    issues.extend(check_holdout_distribution(coverage, count))
     if not exact_snapshot(
         report["gate"], passed=True, status="pass", failure_reasons=[],
         synthetic_only=simulated, engine_pin_matched=not simulated,
         live_acceptance_eligible=not simulated,
     ):
         issues.append("invalid_holdout_gate")
-    if not valid_holdout_metrics(report, count, source):
+    comparable = valid_holdout_metrics(report, count, source)
+    issues.extend(check_holdout_thresholds(report, comparable))
+    if not comparable:
         issues.append("invalid_holdout_metrics")
     else:
         for name in HOLDOUT_MEASUREMENTS:
@@ -2395,6 +2492,70 @@ def check_ragflow(receipt, refs, simulated):
             if refs.get(name) != expected or expected in (report["holdout_ref"], report["image_digest_ref"]):
                 issues.append(f"invalid_holdout_{name}_ref")
     return issues
+
+
+# 各項演練須為正整數的觀察值與固定的必要結果，規則取自 docs/operations/ragflow.md 第 2 節與第 5 節。
+RAGFLOW_DRILLS = {
+    "update": (("previous_revision", "current_revision", "cited_revision"), {"superseded_hits": 0}),
+    "withdrawal": ((), {"withdrawn_hits": 0}),
+    "outage": ((), {"status": "UNKNOWN", "fallback_used": False}),
+    "restore": (("expected_documents", "restored_documents"), {"cross_tenant_hits": 0}),
+}
+DRILL_FIELDS = {*CHANNEL_BINDING, "drill", "evidence_ref", "checked_count", "observed", "result"}
+ADOPTION_REVIEW_FIELDS = {*CHANNEL_BINDING, "evidence_ref", "reviewer", "conclusion"}
+
+
+def positive_count(value):
+    return type(value) is int and value > 0
+
+
+def check_ragflow_drill(row, receipt, refs):
+    counts, fixed = RAGFLOW_DRILLS[row["drill"]]
+    observed = row["observed"]
+    issues = check_row_claim(row, receipt, refs.get(row["drill"]))
+    if not positive_count(row["checked_count"]):
+        issues.append("invalid_checked_count")
+    if (not knowledge_projection(observed, counts, **fixed)
+            or not all(positive_count(observed[k]) for k in counts)):
+        issues.append("invalid_observed")
+    elif row["drill"] == "update":
+        if observed["current_revision"] <= observed["previous_revision"]:
+            issues.append("revision_not_advanced")
+        if observed["cited_revision"] != observed["current_revision"]:
+            issues.append("cited_revision_mismatch")
+    elif row["drill"] == "restore" and observed["restored_documents"] != observed["expected_documents"]:
+        issues.append("document_count_mismatch")
+    return issues
+
+
+def check_adoption_review(receipt, refs):
+    """採用由審查者決定，缺件或未核准一律列為待決。"""
+    review = receipt.get("adoption_review")
+    if not isinstance(review, dict):
+        return ["pending_adoption_review"]
+    issues = ["missing_" + field for field in sorted(ADOPTION_REVIEW_FIELDS - review.keys())]
+    if review.keys() - ADOPTION_REVIEW_FIELDS:
+        issues.append("unexpected_field")
+    expected = {field: receipt.get(field) for field in CHANNEL_BINDING}
+    expected["evidence_ref"] = refs.get("adoption_review")
+    issues.extend(field + "_mismatch" for field, value in expected.items()
+                  if field in review and review[field] != value)
+    if "reviewer" in review and not knowledge_tokens(review, "reviewer"):
+        issues.append("invalid_reviewer")
+    if "conclusion" in review and review["conclusion"] != "accepted":
+        issues.append("unaccepted_conclusion")
+    return ["pending_adoption_review." + issue for issue in issues]
+
+
+def check_ragflow(receipt, refs, simulated):
+    names = (*RAGFLOW_DRILLS, "adoption_review")
+    values = list(refs.values())
+    issues = check_holdout(receipt, refs, simulated)
+    if not distinct_refs(refs, names) or any(values.count(refs[k]) > 1 for k in names if k in refs):
+        issues.append("invalid_drill_ref")
+    issues.extend(check_evidence_rows(receipt, "ragflow_drills", "drill", RAGFLOW_DRILLS, DRILL_FIELDS,
+                                      lambda row: check_ragflow_drill(row, receipt, refs)))
+    return issues + check_adoption_review(receipt, refs)
 
 
 DESIGN_REVIEW_FIELDS = {*CHANNEL_BINDING, "review_ref", "journeys_ref", "receipt"}
@@ -2701,7 +2862,7 @@ def check_travel(row, data, environment, tenant):
     elif key == "real_channels":
         allowed.add("channel_operations")
     elif key == "ragflow_measurements":
-        allowed.add("holdout_report")
+        allowed.update(("holdout_report", "ragflow_drills", "adoption_review"))
     elif key == "design_and_devices":
         allowed.update(("design_review", "device_operations"))
     elif key == "operational_acceptance_sha":

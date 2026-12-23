@@ -117,6 +117,30 @@ python3 scripts/ragflow_holdout.py evaluate \
 - `1`：輸入格式合法，但存在缺測／多餘／不完整觀測、任何遙測缺值（含未提供成本）、跨租戶洩漏，或違反 `--thresholds`（`status: "incomplete"` 或 `"fail"`）。
 - `2`：檔案無法讀取、JSON 無效／含非有限數值，或違反輸入驗證規則（空樣本、重複 `query_id`、信封 `tenant_id` 不符、負值延遲、`recorded_ragflow` 使用 `latest` 或缺 `sha256:` digest 等），輸出結構化 JSON 錯誤（`status: "invalid"`）。
 
+### 3.6 樣本分布與採用門檻
+
+- `coverage.language`、`coverage.document_type`：依標註計算完整查詢（檢索與回答皆有觀測）的筆數，只列出現過的值，各自合計等於 `complete_queries`。缺測、不完整與多餘的查詢不計入。
+- `thresholds`：原樣記錄本次驗證過的 `--thresholds`，未提供時為 `{}`。門檻未達或無法評估時仍照樣記錄，閘門則不通過。計分器不提供預設門檻，未提供門檻的 `pass` 只表示觀測與遙測齊全且無跨租戶洩漏，**不代表品質合格**。
+- 門檻與指標的對應只定義在 `THRESHOLD_METRICS`，收證工具沿用同一份對應重算。
+- 輸入檔的 `schema_version` 維持 `1.0`，指標算法不變。
+
+### 3.7 `ragflow_measurements` 收據
+
+[verify_travel_voice.py](../../../scripts/verify_travel_voice.py) 只收本版報告的摘錄，舊報告須重新計分，不能手動補欄位。
+
+| 內容 | 通過條件 | 不符時的 `gaps` |
+| --- | --- | --- |
+| 語言、文件格式 | 各至少兩種，沿用標註契約的值（`mixed`、`cross_channel` 各算一種），合計等於 `complete_queries` | `missing_holdout_*`、`invalid_holdout_*`、`insufficient_holdout_*`、`holdout_*_count_mismatch` |
+| 檢索指標 | 摘錄 `mrr` 與全部截點的 `recall_at_k`、`precision_at_k`、`ndcg_at_k`，前後一致 | `invalid_holdout_metrics` |
+| 門檻 | `THRESHOLD_METRICS` 十項各有明確決定，且以摘錄重算均達標 | 缺少為 `pending_threshold_*`，未達為 `threshold_failed_*`，摘錄沒有該截點為 `unverified_threshold_*` |
+| 更新 | 引用較新的 `current_revision`，`superseded_hits` 為 0 | `missing_drill_*`、`duplicate_drill_*`、`ragflow_drills[n].*` |
+| 撤回 | `withdrawn_hits` 為 0 | 同上 |
+| 故障降級 | `status` 為 `UNKNOWN`，`fallback_used` 為 `false` | 同上 |
+| 備份復原 | 復原文件數等於預期，`cross_tenant_hits` 為 0 | 同上 |
+| 採用審查 | 去識別審查者、`conclusion` 為 `accepted`、獨立證據引用 | `pending_adoption_review`、`pending_adoption_review.*` |
+
+不打算設限的指標也須由核准人明確填寫，例如下限填 `0`，不能省略。資源用量與 `p50` 沒有對應門檻，由採用審查判斷。演練規則取自 [RAGFlow 維運手冊](../../../docs/operations/ragflow.md)第 2 節與第 5 節。工具不執行演練、不填門檻，也不代替採用決定。
+
 ## 4. 內建可重現合成資料集
 
 `build_synthetic_holdout()`（或 `python3 scripts/ragflow_holdout.py export-synthetic --out-dir <dir>`）輸出 12 組以固定命名空間 UUIDv5 產生的合成案例：
@@ -140,6 +164,19 @@ python3 scripts/ragflow_holdout.py evaluate \
 | 7. 第二輪退修：一般回答 conflict 欄誤過、拒答兩欄缺測、吞吐溢位 | `scripts/ragflow_holdout.py`：`parse_observations`、一般回答的 `citation_correctness` 分支、throughput 衍生值；`test_ragflow_holdout.py`：`test_normal_answer_rejects_unverified_conflict_citations`、`test_cli_rejects_missing_both_citation_fields_and_nonfinite_throughput` | 舊候選 `3c0fd71a1626f41fefe993b0b4d7f02e57e0ff7e`：q01 保留正確 `citations` 但加上 q02 的重複 `conflict_citations`，門檻 1 仍 7/7 通過；所有拒答兩欄同時刪除仍可通過；`query_duration_seconds` 或 `ingestion_duration_seconds=1e-308` 在 JSON 輸出時才因 `Infinity` 崩潰。修正版：一般回答的衝突欄必須為空；兩欄同缺結構化 invalid，單欄仍可選；兩個吞吐衍生值均在輸出前拒絕非有限值。 | Python 3.12.3；正式 CLI `evaluate --ks 1` 的最小回歸由上述 unittest 子行程執行：三例均退出碼 `2` 並輸出 `gate.status=invalid` JSON；完整 unittest 與 repository validation 結果於本表下方更新。 | 未驗真實 RAGFlow、DB、hosted CI；合成測試不構成母卡引擎驗收。 |
 | 8. 第三輪退修：一般回答主引用未檢索仍誤過、nDCG relevance 溢位 | `scripts/ragflow_holdout.py`：`MAX_SAFE_RELEVANCE`、`parse_annotations`、一般回答 `citation_correctness` 分支；`test_ragflow_holdout.py`：`test_cli_rejects_ungrounded_primary_citation_and_unsafe_relevance`，既有 `test_rank_swap_changes_mrr_and_ndcg` 保留正常分級手算回歸 | 舊候選 `d6278cbaf8d9ea1f14e688e2f22092838644a49f`：q01 僅將 `retrieval.hits` 設為 `[]`，保留原主引用時仍為 7/7、門檻 1 pass；將 q01 標註的相關度設為 1024 時，`2**relevance` 在 DCG／IDCG 路徑拋 `OverflowError`，CLI 退出 1 且無 JSON。修正版：主欄未檢索引用使 citation correctness 為 6/7、`ungrounded_citation_count=1`、門檻退出 1/fail；相關度限制為 1–1023，連同「未命中、僅進 IDCG」情境在計分前以退出 2/invalid JSON 拒絕。 | Python 3.12.3；正式 CLI `evaluate --ks 1 --thresholds {min_citation_correctness: 1}` 最小回歸由上述 unittest 子行程執行：主引用未檢索為退出 1/fail，超界相關度為退出 2/invalid；完整 unittest 與 repository validation 結果於本表下方更新。 | 未驗真實 RAGFlow、DB、hosted CI；合成測試不構成母卡引擎驗收。 |
 | 9. 第四輪退修：多筆最大合法 relevance 的 nDCG 累加溢位 | `scripts/ragflow_holdout.py`：`_normalized_ndcg_gain`、`evaluate_holdout` 的 DCG／IDCG；`test_ragflow_holdout.py`：`test_cli_scores_multiple_maximum_relevance_gains_without_overflow` | 舊候選 `f413e2844a5a407c5266e62d78a97028cddb3c5c`：三筆 relevance `1023` 時，三筆全命中產生 `inf/inf`、JSON 輸出因 `NaN` 失敗；只命中首筆時 IDCG 為 `inf`，有限誤分為 `0.875` 並錯誤觸發門檻。修正版：以查詢內最高 relevance 共同正規化 DCG／IDCG gain；三筆全命中 `nDCG@3=1.0`，只命中首筆為 `1/(1+1/log2(3)+0.5)`，兩路均為 exit `0`、`pass` 且輸出嚴格 JSON。 | Python 3.12.3；正式 CLI `evaluate --ks 3 --thresholds {min_ndcg_at_k: {3: 0.9}}` 最小回歸由上述 unittest 子行程執行；完整 unittest 與 repository validation 結果於本表下方更新。 | 未驗真實 RAGFlow、DB、hosted CI；合成測試不構成母卡引擎驗收。 |
+
+### `VOICE-E2E-TRAVEL-01-DEV-27` 補核紀錄
+
+原卡為 `VOICE-E2E-TRAVEL-01`，接回 `ragflow_measurements` 收證。基準為 `3d4c308b02e0627e7fbd2f008a0cf27b59ea5bd9`。候選完整 SHA、命令、退出碼與測試筆數記於該卡 PR。所有測試均為合成資料，未啟動 RAGFlow，也未取得實測、門檻或採用決定。
+
+| 驗收項 | 修改位置 | 基準版 → 本版 | 測試 |
+| --- | --- | --- | --- |
+| 分布與門檻寫入報告 | `evaluate_holdout`、`threshold_checks` | 報告沒有這些欄位 → 依完整查詢計數並記錄門檻，其餘輸出不變 | `test_coverage_counts_only_complete_queries_by_kind`、`test_report_records_adopted_thresholds` |
+| 單一語言或格式、合計不符 | `check_holdout_distribution` | 單一語言或單一格式的標註集計分後，收證退出 0 → 只回報對應缺件 | `test_single_kind_scored_by_holdout`、`test_distribution_counts` |
+| 四項演練 | `RAGFLOW_DRILLS`、`check_ragflow_drill` | 沒有演練仍退出 0 → 缺漏、重複、錯版、引用不符與未通過均列缺件 | `test_missing_or_duplicate_drill`、`test_drill_claim`、`test_drill_observation` |
+| 門檻待決與重算 | `check_holdout_thresholds`、`valid_rank_metrics` | 沒有門檻仍退出 0 → 逐項待決或未達標 | `test_missing_threshold_is_pending`、`test_threshold_boundary`、`test_failed_rank_thresholds` |
+| 採用審查待決 | `check_adoption_review` | 沒有審查仍退出 0 → 待決 | `test_adoption_review_is_pending`、`test_adoption_review_fields` |
+| 正例不變 | `check_ragflow` | 結構齊備，`external_pending` → 相同 | `test_bound_report_keeps_external_pending`、`test_scored_reports_are_always_consistent` |
 
 ### 本機檢查總表
 
