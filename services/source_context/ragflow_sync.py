@@ -26,7 +26,7 @@
   綁定遠端檔名證據；缺失、停用或漂移時清除 8 欄 ``indexed_*`` provenance 並設為 ``LAGGING``，
   禁止引用。
 - 撤回時立即寫入 ``revoked_at`` 與 ``index_state='WITHDRAW_PENDING'`` 阻擋檢索，
-  再執行遠端停用與刪除；已成交條件（``order_terms``）與稽核證據（``historical_evidence``）
+  再執行遠端停用與刪除，並複查文件已消失才結案；已成交條件（``order_terms``）與稽核證據（``historical_evidence``）
   不受撤回影響。
 - 引擎還原舊備份後，``DELETED`` 紀錄對應的文件可能重新出現；一律以
   ``reconcile_deleted_document`` 查引擎清單並嚴格確認歸屬後，才轉回 ``WITHDRAW_PENDING`` 刪除。
@@ -41,10 +41,11 @@ from datetime import datetime, timezone
 import json
 from typing import Any
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from connectors.ragflow import (
     CAPABILITY_KNOWLEDGE_SEARCH,
+    DeletePropagationReceipt,
     DocumentPayload,
     IndexedDocumentVersion,
     NormalizedIngestionStatus,
@@ -3632,12 +3633,42 @@ def prepare_pending_delete_retry(
 _REMOTE_DOCUMENT_ID_NOT_FOUND = "DISABLE_FAILED:can't find this document"
 
 
+def _reports_document_absent(result: Any, identifier: str) -> bool:
+    """``v1.1.0`` 依檔名或識別查無文件時不回空清單，而是回 HTTP 200、``code`` 102 與此固定訊息。"""
+    return (
+        result.status == "FAILED"
+        and result.http_status == 200
+        and result.reason.casefold() == f"you don't own the document {identifier}".casefold()
+    )
+
+
+def _verify_remote_deleted(
+    receipt: DeletePropagationReceipt,
+    *,
+    dataset_id: str,
+    document_id: str,
+    ingestion_connector: RagflowIngestionConnector,
+) -> DeletePropagationReceipt:
+    """以識別複查文件已消失。``v1.1.0`` 逐筆刪除失敗時只記錄並略過，仍回 ``code`` 0，不能據此結案。"""
+    check = ingestion_connector.get_document_status(dataset_id, document_id)
+    if _reports_document_absent(check, document_id) or check.reason == "DOCUMENT_NOT_FOUND":
+        return receipt
+    return replace(
+        receipt,
+        status="DISABLED_DELETE_FAILED",
+        deleted=False,
+        reason="REMOTE_DOCUMENT_STILL_PRESENT" if check.status == "SUCCEEDED" else f"DELETE_UNCONFIRMED:{check.reason}",
+        receipt_ref=f"ragflow-del-pending:{uuid4().hex}",
+        retryable=True,
+    )
+
+
 def execute_source_document_delete_io(
     plan: WithdrawDispatchPlan,
     *,
     ingestion_connector: RagflowIngestionConnector,
 ) -> DeleteIoOutcome:
-    """Phase 2（無資料庫交易）：嚴格確認歸屬後停用並刪除；無確證則維持 ``WITHDRAW_PENDING``。"""
+    """Phase 2（無資料庫交易）：嚴格確認歸屬後停用並刪除，再複查文件已消失；無確證則維持 ``WITHDRAW_PENDING``。"""
     _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
     expected_url = _validate_base_url(plan.synced_base_url or plan.registered_boundary.base_url)
     _require_synced_endpoint_match(
@@ -3717,6 +3748,13 @@ def execute_source_document_delete_io(
         discovered = True
 
     receipt = ingestion_connector.disable_and_delete_documents(plan.dataset_id, [target_doc_id])
+    if receipt.deleted:
+        receipt = _verify_remote_deleted(
+            receipt,
+            dataset_id=plan.dataset_id,
+            document_id=target_doc_id,
+            ingestion_connector=ingestion_connector,
+        )
     if receipt.status == "DISABLED_AND_DELETED" and receipt.deleted:
         return DeleteIoOutcome(
             final_state="DELETED",
@@ -4029,15 +4067,6 @@ def prepare_deleted_document_reconcile(
     )
 
 
-def _list_reports_name_absent(list_res: Any, remote_document_name: str) -> bool:
-    """``v1.1.0`` 依檔名查無文件時不回空清單，而是回 HTTP 200、``code`` 102 與此固定訊息。"""
-    return (
-        list_res.status == "FAILED"
-        and list_res.http_status == 200
-        and list_res.reason.casefold() == f"you don't own the document {remote_document_name}".casefold()
-    )
-
-
 def execute_deleted_document_reconcile_io(
     plan: DeletedReconcilePlan,
     *,
@@ -4048,7 +4077,7 @@ def execute_deleted_document_reconcile_io(
     _require_boundary_match_plan(ingestion_connector, target.registered_boundary)
     list_res = ingestion_connector.list_documents(target.dataset_id, name=target.remote_document_name)
     absent = DeletedReconcileOutcome(False, True, False, "REMOTE_DOCUMENT_ABSENT")
-    if _list_reports_name_absent(list_res, target.remote_document_name):
+    if _reports_document_absent(list_res, target.remote_document_name):
         return absent
     if list_res.status != "SUCCEEDED":
         return DeletedReconcileOutcome(False, False, True, f"RECONCILE_LIST_{list_res.reason}")
