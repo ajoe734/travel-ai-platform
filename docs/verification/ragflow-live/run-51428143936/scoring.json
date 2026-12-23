@@ -1,0 +1,77 @@
+{
+  "result": "passed",
+  "checks": {
+    "every_query_observed": true,
+    "zero_leakage": true
+  },
+  "queries": 38,
+  "observed": 38,
+  "scorer_exit_code": 1,
+  "scorer_gate": "incomplete",
+  "thresholds": {
+    "min_recall_at_k": {
+      "measured": {
+        "1": 0.9411764705882353,
+        "3": 1.0,
+        "5": 1.0
+      },
+      "status": "MEASURED"
+    },
+    "min_precision_at_k": {
+      "measured": {
+        "1": 1.0,
+        "3": 0.37254901960784315,
+        "5": 0.223529411764706
+      },
+      "status": "MEASURED"
+    },
+    "min_ndcg_at_k": {
+      "measured": {
+        "1": 1.0,
+        "3": 1.0,
+        "5": 1.0
+      },
+      "status": "MEASURED"
+    },
+    "min_mrr": {
+      "measured": 1.0,
+      "status": "MEASURED"
+    },
+    "min_citation_correctness": {
+      "measured": null,
+      "status": "NOT_MEASURED"
+    },
+    "min_abstention_rate": {
+      "measured": null,
+      "status": "NOT_MEASURED"
+    },
+    "min_conflict_detection_rate": {
+      "measured": null,
+      "status": "NOT_MEASURED"
+    },
+    "max_p95_latency_ms": {
+      "measured": 362.74064999999996,
+      "status": "MEASURED"
+    },
+    "max_index_lag_p95_ms": {
+      "measured": 5579.919999999996,
+      "status": "MEASURED"
+    },
+    "max_cost_per_1k_queries_usd": {
+      "measured": null,
+      "status": "NOT_MEASURED"
+    }
+  },
+  "answerability": {
+    "no_answer_queries": 4,
+    "no_answer_queries_with_hits": 4,
+    "no_answer_top_similarity": [
+      0.2168,
+      0.2196,
+      0.2223,
+      0.3171
+    ],
+    "answerable_top_similarity_min": 0.2379,
+    "separable_by_similarity": false
+  }
+}

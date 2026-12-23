@@ -1,0 +1,94 @@
+{
+  "samples": 63,
+  "sample_errors": 0,
+  "interval_seconds": 3.0,
+  "cpu_cores_peak": 4.084,
+  "ram_gib_peak": 8.241,
+  "host_memory_available_gib_min": 6.42,
+  "disk_free_gib_min": 103.37,
+  "containers": {
+    "ragflow-live-kvrocks-1": {
+      "cpu_cores_peak": 0.036,
+      "ram_gib_peak": 0.024
+    },
+    "ragflow-live-mysql-1": {
+      "cpu_cores_peak": 0.325,
+      "ram_gib_peak": 0.397
+    },
+    "ragflow-live-nats-1": {
+      "cpu_cores_peak": 0.03,
+      "ram_gib_peak": 0.013
+    },
+    "ragflow-live-object-store-1": {
+      "cpu_cores_peak": 0.038,
+      "ram_gib_peak": 0.082
+    },
+    "ragflow-live-opensearch-1": {
+      "cpu_cores_peak": 2.533,
+      "ram_gib_peak": 2.83
+    },
+    "ragflow-live-ragflow-api-1": {
+      "cpu_cores_peak": 1.023,
+      "ram_gib_peak": 0.853
+    },
+    "ragflow-live-support-travel-postgres-1": {
+      "cpu_cores_peak": 0.248,
+      "ram_gib_peak": 0.087
+    },
+    "ragflow-live-tei-1": {
+      "cpu_cores_peak": 3.842,
+      "ram_gib_peak": 4.097
+    }
+  },
+  "disk_gib_used": 7.12,
+  "containers_at_end": {
+    "ragflow-live-ragflow-api-1": {
+      "status": "running",
+      "oom_killed": false,
+      "restarts": 8,
+      "memory_limit_gib": 5.0
+    },
+    "ragflow-live-kvrocks-1": {
+      "status": "running",
+      "oom_killed": false,
+      "restarts": 0,
+      "memory_limit_gib": 1.0
+    },
+    "ragflow-live-object-store-1": {
+      "status": "running",
+      "oom_killed": false,
+      "restarts": 0,
+      "memory_limit_gib": 1.0
+    },
+    "ragflow-live-tei-1": {
+      "status": "running",
+      "oom_killed": false,
+      "restarts": 0,
+      "memory_limit_gib": 6.0
+    },
+    "ragflow-live-mysql-1": {
+      "status": "running",
+      "oom_killed": false,
+      "restarts": 0,
+      "memory_limit_gib": 2.0
+    },
+    "ragflow-live-nats-1": {
+      "status": "running",
+      "oom_killed": false,
+      "restarts": 0,
+      "memory_limit_gib": 0.5
+    },
+    "ragflow-live-opensearch-1": {
+      "status": "running",
+      "oom_killed": false,
+      "restarts": 0,
+      "memory_limit_gib": 4.0
+    },
+    "ragflow-live-support-travel-postgres-1": {
+      "status": "running",
+      "oom_killed": false,
+      "restarts": 0,
+      "memory_limit_gib": 0.5
+    }
+  }
+}

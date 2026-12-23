@@ -1,0 +1,57 @@
+{
+  "note": "僅為實測值。建議值與理由見驗證文件，任何門檻均尚未核准。",
+  "thresholds": {
+    "min_recall_at_k": {
+      "measured": {
+        "1": 0.9411764705882353,
+        "3": 1.0,
+        "5": 1.0
+      },
+      "status": "MEASURED"
+    },
+    "min_precision_at_k": {
+      "measured": {
+        "1": 1.0,
+        "3": 0.37254901960784315,
+        "5": 0.223529411764706
+      },
+      "status": "MEASURED"
+    },
+    "min_ndcg_at_k": {
+      "measured": {
+        "1": 1.0,
+        "3": 1.0,
+        "5": 1.0
+      },
+      "status": "MEASURED"
+    },
+    "min_mrr": {
+      "measured": 1.0,
+      "status": "MEASURED"
+    },
+    "min_citation_correctness": {
+      "measured": null,
+      "status": "NOT_MEASURED"
+    },
+    "min_abstention_rate": {
+      "measured": null,
+      "status": "NOT_MEASURED"
+    },
+    "min_conflict_detection_rate": {
+      "measured": null,
+      "status": "NOT_MEASURED"
+    },
+    "max_p95_latency_ms": {
+      "measured": 362.74064999999996,
+      "status": "MEASURED"
+    },
+    "max_index_lag_p95_ms": {
+      "measured": 5579.919999999996,
+      "status": "MEASURED"
+    },
+    "max_cost_per_1k_queries_usd": {
+      "measured": null,
+      "status": "NOT_MEASURED"
+    }
+  }
+}

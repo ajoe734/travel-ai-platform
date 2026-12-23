@@ -1,0 +1,127 @@
+# RAGFlow v1.1.0 實機量測與四項演練
+
+- 任務：`VOICE-E2E-TRAVEL-01-DEV-31`（Owner `Claude2`、Reviewer `Claude`），原卡 `VOICE-E2E-TRAVEL-01` 的交付與驗收不變。
+- 參考執行：[run 51428143936](https://github.com/ajoe734/travel-ai-platform/actions/runs/51428143936)，SHA `06d68044c1b678b22324ab4b8082af00eef2701c`，2026-12-24。
+- 原始證據：[run-51428143936/](run-51428143936/measurement.json)。Actions 附件保留至 2027-03-23，SHA-256 `712ffbdf7eb9817ddfaf3c7db9a7a3675fb093ddc817535d32fafabcc5f5c7b2`。
+- 計分對照：[語料](../../../tests/fixtures/ragflow_live/corpus.json)、[標註](../../../tests/fixtures/ragflow_live/annotations.json)。
+
+## 結論
+
+固定摘要的 RAGFlow 已在 GitHub 免費主機實際啟動，經正式連接器完成匯入、索引與查詢。隔離與四項演練均通過。
+
+**這不代表可以採用。** 語料是 28 份短篇合成文件，檢索分數已達這份語料的理論上限，分不出設定好壞。回答品質與成本沒有量測，十項門檻也都未核准。計分器對本次的正式結論是 `incomplete`，`live_acceptance_eligible` 為 `false`。
+
+## 執行紀錄
+
+| Run | SHA | 結果 |
+| --- | --- | --- |
+| [51422877702](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422877702) | `9f82b13` | 失敗。量測工具產生的 `RAGFLOW_CONNECTOR_KEY` 不是 base64 的 32 bytes，RAGFlow 拒絕啟動，等待 600 秒後停止。沒有量測結果，容器全數移除 |
+| [51425646328](https://github.com/ajoe734/travel-ai-platform/actions/runs/51425646328) | `09e1d0f` | 全部步驟通過 |
+| [51428143936](https://github.com/ajoe734/travel-ai-platform/actions/runs/51428143936) | `06d6804` | 全部步驟通過，為參考執行。補記理論上限、無答案問句、查詢方命中數與容器狀態 |
+
+另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
+
+語料與標註在 `3e1dc34` 提交，早於第一次執行，之後沒有修改。
+
+## 量測條件
+
+| 項目 | 內容 |
+| --- | --- |
+| 主機 | `ubuntu-24.04`，4 vCPU、15.61 GiB 記憶體，清理後可用磁碟 110.49 GiB |
+| 引擎 | RAGFlow `v1.1.0`，摘要取自實際拉取的映像，與 `engine-pin.json` 相符。文件引擎為 OpenSearch |
+| 記憶體上限 | `RAGFLOW_MEM_LIMIT=5g`、`DOC_ENGINE_MEM_LIMIT=4g`（預設 8g、6g，為配合主機調低） |
+| Embedding | `BAAI/bge-m3`，MIT，修訂 `5617a9f61b028005a4858fdac845db406aefb181`，CPU 執行，逐檔核對 SHA-256。沒有付費 API |
+| 生成模型 | 沒有。查詢預設開啟的關鍵字擴充因此未生效，引擎日誌有對應警告 |
+| 語料 | 合成資料，非人工標註的正式語料。兩個租戶各 14 份，zh-TW 與 en，格式為 HTML（含表格）、DOCX、PDF |
+| 問句 | 38 題，含 4 題無答案與 2 題條款衝突。每題只查一次，首輪即計分 |
+| 查詢參數 | `knowledge_search` 的正式預設值，沒有調整 |
+
+相關性以文件為單位。引擎的 chunk id 含隨機文件識別碼，無法事先標註，所以同一文件的後續片段計為重複，仍佔用名次。
+
+計分器只計算同時有檢索與回答的問句，本次沒有回答，因此[正式報告](run-51428143936/holdout-report.json)的檢索指標為空值。檢索指標另以同一計分器填入固定的佔位回答取得，見 [retrieval-metrics.json](run-51428143936/retrieval-metrics.json)。佔位回答不影響檢索分數，其回答指標與閘門結論都已捨棄。
+
+## 十項門檻
+
+建議值供核准人討論，**都不是已核准的門檻**。人工標註語料完成後須重新量測。
+
+| 門檻 | 實測值 | 建議值 | 理由 |
+| --- | --- | --- | --- |
+| `min_recall_at_k` | @1 0.941、@3 1.000、@5 1.000 | @5 ≥ 0.90 | 實測等於理論上限，只能證明流程可用。先容許一成漏找，正式語料的干擾文件會更多 |
+| `min_precision_at_k` | @1 1.000、@3 0.373、@5 0.224 | @1 ≥ 0.80，不設 @3、@5 | 多數問句只有一份相關文件，@3、@5 的上限就是 0.373、0.224，設限沒有意義 |
+| `min_ndcg_at_k` | @1、@3、@5 皆 1.000 | @5 ≥ 0.85 | 與 recall@5 搭配檢查排序。實測達上限，無法支持更高的值 |
+| `min_mrr` | 1.000 | ≥ 0.85 | 語音通常只唸第一個答案，首筆正確最重要。實測達上限 |
+| `min_citation_correctness` | 未量測 | ≥ 0.95 | 沒有實測依據。引用錯誤會直接誤導旅客，應從嚴 |
+| `min_abstention_rate` | 未量測 | ≥ 0.95 | 沒有實測依據。4 題無答案問句全部仍取得片段，拒答須由回答層負責，見下方發現 1 |
+| `min_conflict_detection_rate` | 未量測 | ≥ 0.90 | 沒有實測依據。2 題衝突問句的兩份文件都排在前兩名，回答層有足夠資料可判斷，但樣本太少 |
+| `max_p95_latency_ms` | 362.7（前一次 437.8） | ≤ 1,000 | 兩次相差約兩成，取較高值再留約一倍餘裕。只含檢索，不含生成與語音，且為單一並行 |
+| `max_index_lag_p95_ms` | 5,579.9（前一次 5,395.0） | ≤ 60,000 | 單頁 PDF 約 6 至 8 秒，其他多為 2 至 4 秒。正式文件較長且會排隊，本次未測多頁與並行 |
+| `max_cost_per_1k_queries_usd` | 未量測 | 暫以 ≤ 15 討論 | 免費主機沒有可代表正式環境的費用。依 `gcp-topology.json` 的規劃假設每月 1,310 美元、並另行假設每月 10 萬次查詢，換算為 13.10 美元，不含模型費用。查詢量改變時須重算 |
+
+其他實測值：
+
+- 計分輪延遲 p50 212.8 ms、最大 414.1 ms。重複五輪共 190 次的 p95 為 269.6 ms，沒有 `UNKNOWN`。
+- 匯入 28 份共 72.7 秒，每秒 0.39 份。查詢每秒 3.55 次，單一並行。
+- 記憶體合計峰值 8.24 GiB，其中 embedding 4.10、OpenSearch 2.83、RAGFlow 0.85。CPU 峰值 4.08 核，等於用滿主機。磁碟使用 7.12 GiB。還原演練前與結束時各讀一次容器狀態，都沒有因記憶體不足被終止的紀錄。
+
+## 租戶隔離
+
+兩個租戶共用同一個 RAGFlow 實例與 API key，各用一個 dataset（`DEDICATED_DATASET`）。
+
+- 以對方租戶的 34 題可回答問句互查，取得對方文件 **0 筆**。未經平台過濾的引擎原始回應中，也沒有對方的片段。
+- 對照組：同樣 34 題在自己的租戶全部找到目標文件。
+- 互查時仍會回傳查詢方自己的文件，每題至少 8 筆，表示查詢確實有執行，不是因故障而沒有結果。
+- 呼叫端指定對方 dataset 時直接被拒，沒有送出請求。
+- 沒有測 `DEDICATED_INSTANCE`。
+
+證據：[isolation.json](run-51428143936/isolation.json)
+
+## 四項演練
+
+| 演練 | 結果 | 證據 |
+| --- | --- | --- |
+| 更新 | 3 份文件改版後都引用第 2 版的新內容，舊版命中 0。第 2 版核准後、上傳引擎前各查一次，也沒有引用舊版；索引進行中沒有取樣。延遲 1.4 至 2.2 秒 | [drill-update.json](run-51428143936/drill-update.json) |
+| 撤回 | 2 份文件撤回前可查到，撤回後命中 0，引擎端文件也已刪除 | [drill-withdrawal.json](run-51428143936/drill-withdrawal.json) |
+| 故障降級 | API 停止、API 無回應、文件引擎停止，三種情況各查 2 題，全部回傳 `UNKNOWN`、`fallback_used=false`、0 筆內容，且只呼叫正式檢索端點。恢復後都能再查到 | [drill-outage.json](run-51428143936/drill-outage.json) |
+| 備份還原 | 刪除全部容器與磁碟區後還原，25 份文件全數恢復，38 題的文件排序與備份前相同（不計備份後刻意撤回的 1 份），跨租戶命中 0。備份 3.7 秒，還原到可用 52.8 秒 | [drill-restore.json](run-51428143936/drill-restore.json) |
+
+備份方式是停機後以 tar 備份五個狀態磁碟區。**沒有測** OpenSearch 快照至 GCS、Cloud SQL 時間點還原，也沒有測 Travel PostgreSQL 的還原，不能當作正式環境的 RPO 或 RTO。
+
+## 發現與後續
+
+以下都在本卡可修改的檔案之外，交原卡 `VOICE-E2E-TRAVEL-01` 分派。
+
+1. **無答案的問句仍回傳 `FOUND`。** 4 題各取得 15 筆片段，最高相似度 0.317，高於部分可回答問句的 0.238，所以調整相似度門檻無法區分。回答層不能把 `FOUND` 當成有答案。
+2. **`docker-compose.isolated.yml` 對宿主發布的 `9380` 連不上。** 實測 `published_port_reachable=false`。該檔只使用 `internal: true` 網路，研判是 Docker 不對這類網路發布連接埠。量測改以固定容器位址連線。正式部署前須決定 Travel API 的連線路徑。
+3. **更新後，舊版文件仍留在引擎內。** 平台不會引用，但 `sync_source_document` 不會自動刪除。依程式可另以 `withdraw_source_document(..., withdraw_governance=False)` 清除，本次未驗證。
+4. **還原舊備份會讓備份後才撤回的文件重新出現在引擎內。** 平台仍不引用，命中 0。依程式 `retry_pending_delete` 會因紀錄已是 `DELETED` 而略過，本次改用連接器的 `disable_and_delete_documents` 清除成功。還原後須對帳引擎端的多餘文件。
+5. **引擎完全無回應時，每次查詢都等滿 5 秒。** 語音通話需要更短的逾時或熔斷。
+6. **文件引擎停止時標為 `retryable=false`**（`RAGFLOW_API_ERROR`），但服務恢復後可重查成功。呼叫端若依此欄位決定是否重試，會過早放棄。
+7. **`ragflow-api` 在還原演練重建容器後重啟 8 次，原因未查明。**
+   - 還原演練前讀數為 0（[containers-before-restore.json](run-51428143936/containers-before-restore.json)），結束時為 8（[resources.json](run-51428143936/resources.json) 的 `containers_at_end`）。演練以 `down -v` 刪除並重建容器，所以這 8 次都發生在重建後到結束之間。兩次讀取都沒有記憶體不足的紀錄。
+   - 還原前的 0 不是全程累計。故障演練曾手動停止再啟動該容器，而 Docker 手動啟動時會將計數歸零（依 [Moby v28.0.4 原始碼](https://github.com/moby/moby/blob/v28.0.4/daemon/start.go#L170-L173)，主機的 Docker 版本沒有記錄）。先前是否重啟過，無法從現有證據得知。
+   - 附件中的容器日誌摘錄只留最後 40 筆警告或錯誤，沒有涵蓋重啟當時。基礎設定的 `depends_on` 沒有包含 OpenSearch，只是可能原因，尚未驗證。
+
+## 驗收對照
+
+| 驗收項 | 結果與依據 | 限制 |
+| --- | --- | --- |
+| 只能手動觸發、映像相符、容器全部停止 | 觸發條件只有 `workflow_dispatch`，由離線測試固定。[images.json](run-51428143936/images.json) 七個映像全部相符，[teardown.json](run-51428143936/teardown.json) 沒有殘留容器或磁碟區 | 登記時曾有一次略過的 push run |
+| 實際啟動並經正式連接器匯入、索引、查詢 | [ingestion.json](run-51428143936/ingestion.json) 28 份全部 `INDEXED`，查詢經 `knowledge_search` | 註冊帳號與建立 API key 沒有對應的連接器，直接呼叫引擎 API |
+| 互查 0 筆且有對照組 | 34 題通過 | 只測共用實例模式 |
+| 四項演練各有獨立證據 | 四份檔案，結果均為 `passed` | 見各項說明 |
+| 計分由 `ragflow_holdout.py` 產生 | 離線測試以已提交的觀測資料重算，結果與已提交報告相同 | 檢索指標使用佔位回答 |
+| 不含密碼、金鑰或權杖 | 上傳前比對本次產生的 14 項秘密，命中 0（[secret-scan.json](run-51428143936/secret-scan.json)） | 掃描只比對這 14 項的原值，不含其他金鑰格式，也不含 Actions 執行日誌。執行日誌靠 GitHub 遮蔽這些值。API key 格式只用來遮蔽容器日誌摘錄與錯誤訊息，不是掃描項目 |
+| 十項門檻附實測、建議與理由 | 見上表，四項標示未量測 | 均未核准 |
+| 離線測試、既有 CI 與獨立審查 | 離線測試通過 | CI 與審查以候選 SHA 的結果為準 |
+
+第一次執行的失敗原因保留在執行紀錄。重現方式：在 Actions 手動執行 `RAGFlow isolated measurement`。工具拒絕在 GitHub 主機以外啟動容器。
+
+## 退修紀錄
+
+審查候選 `79f1ca6`（PR #480）後修正以下文字。量測、程式與已提交的證據都沒有變更，因此沒有重跑 hosted 量測。
+
+| 退修項 | 依據 | 修正 |
+| --- | --- | --- |
+| 發現 7 的重啟階段寫反 | 兩份容器狀態檔的 `restarts` 為 0 與 8，`drill_restore` 在兩次讀取之間重建容器 | 改為還原前讀數 0、重建後 8 次，並註明 0 不是全程累計 |
+| 秘密掃描範圍寫得過大 | `command_scan` 只把 `secret_values()` 交給 `find_secret_leaks`，API key 格式只出現在 `redact` | 改寫驗收對照的限制欄 |
+| 更新中的取樣點不明（建議項） | `ingest` 的 `before_sync` 在核准後、同步前執行一次 | 演練表註明取樣點，以及索引進行中沒有取樣 |

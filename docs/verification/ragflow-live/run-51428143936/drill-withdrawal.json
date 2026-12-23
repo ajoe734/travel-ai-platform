@@ -1,0 +1,68 @@
+{
+  "result": "passed",
+  "checks": {
+    "was_retrievable": true,
+    "zero_withdrawn_hits": true,
+    "search_still_available": true,
+    "remote_deleted": true
+  },
+  "drill": "withdrawal",
+  "checked_count": 2,
+  "observed": {
+    "withdrawn_hits": 0
+  },
+  "rows": [
+    {
+      "document": "north/pets",
+      "query_id": "north-q07",
+      "before_hits": 1,
+      "withdrawn_hits": 0,
+      "after_status": "FOUND",
+      "receipt": {
+        "index_state": "DELETED",
+        "revoked": true,
+        "deleted": true,
+        "retryable": false,
+        "reason": "OK"
+      },
+      "remote_before": {
+        "status": "SUCCEEDED",
+        "reason": "OK",
+        "ingestion_status": "COMPLETED",
+        "chunk_count": 1
+      },
+      "remote_after": {
+        "status": "FAILED",
+        "reason": "you don't own the document [REDACTED]",
+        "ingestion_status": null,
+        "chunk_count": null
+      }
+    },
+    {
+      "document": "south/luggage",
+      "query_id": "south-q09",
+      "before_hits": 1,
+      "withdrawn_hits": 0,
+      "after_status": "FOUND",
+      "receipt": {
+        "index_state": "DELETED",
+        "revoked": true,
+        "deleted": true,
+        "retryable": false,
+        "reason": "OK"
+      },
+      "remote_before": {
+        "status": "SUCCEEDED",
+        "reason": "OK",
+        "ingestion_status": "COMPLETED",
+        "chunk_count": 1
+      },
+      "remote_after": {
+        "status": "FAILED",
+        "reason": "you don't own the document [REDACTED]",
+        "ingestion_status": null,
+        "chunk_count": null
+      }
+    }
+  ]
+}

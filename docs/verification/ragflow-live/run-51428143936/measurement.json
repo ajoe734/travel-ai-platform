@@ -1,0 +1,94 @@
+{
+  "result": "passed",
+  "outcome": {
+    "ingestion": "passed",
+    "scoring": "passed",
+    "isolation": "passed",
+    "drill-update": "passed",
+    "drill-withdrawal": "passed",
+    "drill-outage": "passed",
+    "drill-restore": "passed"
+  },
+  "engine": {
+    "release": "v1.1.0",
+    "image_digest": "sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc"
+  },
+  "corpus_sha256": "ee8cd48da7c747ad8d62b326197477a9a7eefa071db945be7867f0d57b987c29",
+  "annotations_sha256": "11fc0ac2d089826e5793137425ec42169ef15d1d2dac8e1749349e02814e3f9d",
+  "corpus_source_kind": "synthetic",
+  "steps": [
+    {
+      "step": "bootstrap",
+      "started_at": "2026-12-23T20:18:15.567486+00:00",
+      "engine": {
+        "release": "v1.1.0",
+        "image_digest": "sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc"
+      },
+      "status": "completed",
+      "seconds": 1.0
+    },
+    {
+      "step": "ingestion",
+      "started_at": "2026-12-23T20:18:16.528158+00:00",
+      "status": "completed",
+      "seconds": 72.7
+    },
+    {
+      "step": "scoring",
+      "started_at": "2026-12-23T20:19:29.191107+00:00",
+      "result": "passed",
+      "failed_checks": [],
+      "status": "completed",
+      "seconds": 10.9
+    },
+    {
+      "step": "latency",
+      "started_at": "2026-12-23T20:19:40.112318+00:00",
+      "status": "completed",
+      "seconds": 43.3
+    },
+    {
+      "step": "isolation",
+      "started_at": "2026-12-23T20:20:23.434978+00:00",
+      "result": "passed",
+      "failed_checks": [],
+      "status": "completed",
+      "seconds": 7.4
+    },
+    {
+      "step": "drill-update",
+      "started_at": "2026-12-23T20:20:30.883419+00:00",
+      "result": "passed",
+      "failed_checks": [],
+      "status": "completed",
+      "seconds": 7.5
+    },
+    {
+      "step": "drill-withdrawal",
+      "started_at": "2026-12-23T20:20:38.431589+00:00",
+      "result": "passed",
+      "failed_checks": [],
+      "status": "completed",
+      "seconds": 2.2
+    },
+    {
+      "step": "drill-outage",
+      "started_at": "2026-12-23T20:20:40.591638+00:00",
+      "result": "passed",
+      "failed_checks": [],
+      "status": "completed",
+      "seconds": 49.5
+    },
+    {
+      "step": "drill-restore",
+      "started_at": "2026-12-23T20:21:30.082199+00:00",
+      "result": "passed",
+      "failed_checks": [],
+      "status": "completed",
+      "seconds": 159.1
+    }
+  ],
+  "run_url": "https://github.com/ajoe734/travel-ai-platform/actions/runs/51428143936",
+  "commit_sha": "06d68044c1b678b22324ab4b8082af00eef2701c",
+  "ref": "refs/heads/claude2/voice-e2e-travel-01-dev-31"
+}

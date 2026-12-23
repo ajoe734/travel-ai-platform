@@ -1,0 +1,51 @@
+{
+  "pull_seconds": 52.6,
+  "support_up_seconds": 5.8,
+  "engine_up_seconds": 21.2,
+  "engine_ready_seconds": 36.7,
+  "published_port_reachable": false,
+  "containers": [
+    {
+      "Service": "kvrocks",
+      "Image": "apache/kvrocks:2.16.0@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7",
+      "State": "running",
+      "Health": "healthy"
+    },
+    {
+      "Service": "mysql",
+      "Image": "mysql:8.0.40@sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff",
+      "State": "running",
+      "Health": "healthy"
+    },
+    {
+      "Service": "nats",
+      "Image": "nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32",
+      "State": "running",
+      "Health": "healthy"
+    },
+    {
+      "Service": "object-store",
+      "Image": "pgsty/silo:RELEASE.2026-08-06T00-00-00Z@sha256:29a498b24669cae1fed11c1a2fb2b3d73c68829a0a9c0b14e71b386671d38fac",
+      "State": "running",
+      "Health": "healthy"
+    },
+    {
+      "Service": "opensearch",
+      "Image": "opensearchproject/opensearch:3.9.0@sha256:3bf4fe26aeb9f7b03c0ebcb1302bb24e855ee6b89fd926d26a71a83ef6f7e076",
+      "State": "running",
+      "Health": "starting"
+    },
+    {
+      "Service": "ragflow-api",
+      "Image": "infiniflow/ragflow:v1.1.0@sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc",
+      "State": "running",
+      "Health": "starting"
+    },
+    {
+      "Service": "tei",
+      "Image": "ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4@sha256:2538ea1c9640d3763b15af668039d24172d063b42337b0c27796fc2be180c78d",
+      "State": "running",
+      "Health": ""
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "result": "passed",
+  "checks": {
+    "old_version_was_retrievable": true,
+    "current_revision_cited": true,
+    "zero_superseded_hits": true,
+    "zero_superseded_hits_during_update": true
+  },
+  "drill": "update",
+  "checked_count": 3,
+  "rows": [
+    {
+      "document": "north/parking",
+      "query_id": "north-q04",
+      "previous_revision": 1,
+      "current_revision": 2,
+      "cited_revision": 2,
+      "superseded_hits": 0,
+      "before_hits": 1,
+      "before_has_old_text": true,
+      "after_has_new_text": true,
+      "after_has_old_text": false,
+      "during_update": {
+        "status": "FOUND",
+        "reason_code": "OK",
+        "superseded_hits": 0
+      },
+      "index_lag_ms": 1937.1,
+      "index_state": "INDEXED",
+      "superseded_remote_document": {
+        "status": "SUCCEEDED",
+        "reason": "OK",
+        "ingestion_status": "COMPLETED",
+        "chunk_count": 1
+      }
+    },
+    {
+      "document": "north/hiking-en",
+      "query_id": "north-q14",
+      "previous_revision": 1,
+      "current_revision": 2,
+      "cited_revision": 2,
+      "superseded_hits": 0,
+      "before_hits": 1,
+      "before_has_old_text": true,
+      "after_has_new_text": true,
+      "after_has_old_text": false,
+      "during_update": {
+        "status": "FOUND",
+        "reason_code": "OK",
+        "superseded_hits": 0
+      },
+      "index_lag_ms": 2211.5,
+      "index_state": "INDEXED",
+      "superseded_remote_document": {
+        "status": "SUCCEEDED",
+        "reason": "OK",
+        "ingestion_status": "COMPLETED",
+        "chunk_count": 1
+      }
+    },
+    {
+      "document": "south/pool",
+      "query_id": "south-q07",
+      "previous_revision": 1,
+      "current_revision": 2,
+      "cited_revision": 2,
+      "superseded_hits": 0,
+      "before_hits": 1,
+      "before_has_old_text": true,
+      "after_has_new_text": true,
+      "after_has_old_text": false,
+      "during_update": {
+        "status": "FOUND",
+        "reason_code": "OK",
+        "superseded_hits": 0
+      },
+      "index_lag_ms": 1419.3,
+      "index_state": "INDEXED",
+      "superseded_remote_document": {
+        "status": "SUCCEEDED",
+        "reason": "OK",
+        "ingestion_status": "COMPLETED",
+        "chunk_count": 1
+      }
+    }
+  ]
+}

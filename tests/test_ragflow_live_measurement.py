@@ -1,0 +1,319 @@
+"""RAGFlow 實機量測工具的離線檢查。不啟動容器，也不代表實測結果。"""
+from base64 import b64decode
+from copy import deepcopy
+from hashlib import sha256
+import json
+import re
+from types import SimpleNamespace
+import zipfile
+from io import BytesIO
+
+import pytest
+
+from connectors.ragflow import validate_compose_file_pins
+from db.seeds import full_v1 as seed
+from scripts import ragflow_holdout as holdout
+from scripts import ragflow_live_measurement as live
+
+EVIDENCE = live.ROOT / "docs/verification/ragflow-live/run-51428143936"
+WORKFLOW = live.ROOT / ".github/workflows/ragflow-isolated-measurement.yml"
+
+
+@pytest.fixture
+def corpus():
+    return live.load_json(live.CORPUS_PATH)
+
+
+@pytest.fixture
+def annotations():
+    return live.load_json(live.ANNOTATIONS_PATH)
+
+
+def state(tmp_path):
+    result = live.State(tmp_path / "state", tmp_path / "evidence")
+    result.create({"RAGFLOW_MEM_LIMIT": "5g"})
+    return result
+
+
+def hit(case, key, rank, revision=1):
+    ref = next(item["ref"] for item in case["relevant_evidence"]) if key is None else key
+    return {"ref": {**ref, "revision": revision}, "rank": rank}
+
+
+def observations(annotations, *, retrieval):
+    return holdout.build_observations_from_retrieval_outcomes(
+        "offline-test", [holdout.build_observation_entry_from_retrieval(
+            case["query_id"], case["tenant_id"], retrieval(case)) for case in annotations["cases"]],
+        source_kind="recorded_ragflow",
+        engine={"release": holdout.PINNED_ENGINE_RELEASE, "image_digest": holdout.PINNED_ENGINE_IMAGE_DIGEST},
+    )
+
+
+def perfect(case):
+    return {"hits": [hit(case, item["ref"], rank) for rank, item in enumerate(
+        sorted(case["relevant_evidence"], key=lambda item: -item["relevance"]), start=1)], "latency_ms": 10.0}
+
+
+# --- 語料與標註 ---
+
+
+def test_committed_annotations_match_corpus_and_scorer_contract(corpus, annotations):
+    live.validate_corpus(corpus)
+    assert annotations == live.build_annotations(corpus)
+    parsed = holdout.parse_annotations(annotations)
+    assert parsed.source_kind == "synthetic"
+    assert {case.language for case in parsed.cases} >= {"zh-TW", "en"}
+    assert len({case.document_type for case in parsed.cases}) >= 2
+    assert len({case.tenant_id for case in parsed.cases}) == 2
+
+
+@pytest.mark.parametrize("tenant", ["north", "south"])
+def test_store_ids_match_seed(tenant):
+    assert live.store_uuid(tenant) == seed.ids(live.ORGANIZATION, tenant)["store"]
+
+
+def test_documents_are_deterministic_and_match_declared_format(corpus):
+    magic = {"html": b"<!DOCTYPE html>", "docx": b"PK\x03\x04", "pdf": b"%PDF-1.4"}
+    assert {item["format"] for item in corpus["documents"]} == set(magic)
+    for document in corpus["documents"]:
+        content = live.build_document(document)
+        assert content == live.build_document(deepcopy(document))
+        assert content.startswith(magic[document["format"]])
+
+
+def test_pdf_cross_reference_offsets(corpus):
+    document = next(item for item in corpus["documents"] if item["format"] == "pdf")
+    content = live.build_document(document)
+    start = int(re.search(rb"startxref\n(\d+)", content).group(1))
+    offsets = [int(row[:10]) for row in content[start:].splitlines()[3:8]]
+    assert [content[offset:offset + 7] for offset in offsets] == [b"%d 0 obj" % n for n in range(1, 6)]
+
+
+def test_docx_text_is_escaped():
+    content = live._docx("A & B", ["<tag>"])
+    with zipfile.ZipFile(BytesIO(content)) as archive:
+        text = archive.read("word/document.xml").decode()
+    assert "A &amp; B" in text and "&lt;tag&gt;" in text
+
+
+@pytest.mark.parametrize("change", ["cross_tenant", "stale_marker", "duplicate"])
+def test_invalid_corpus_is_rejected(corpus, change):
+    if change == "cross_tenant":
+        corpus["queries"][0]["relevant"] = {"south/checkin": 3}
+    elif change == "stale_marker":
+        corpus["drills"]["update"][0]["old_marker"] = "不存在的文字"
+    else:
+        corpus["documents"].append(corpus["documents"][0])
+    with pytest.raises(ValueError):
+        live.validate_corpus(corpus)
+
+
+# --- 計分 ---
+
+
+def test_retrieval_only_scores_without_reporting_answer_quality(annotations):
+    data = observations(annotations, retrieval=perfect)
+    official = holdout.evaluate_holdout(annotations, data, ks=live.KS)
+    assert official["retrieval_metrics"]["mrr"]["value"] is None
+    assert official["gate"]["status"] == "incomplete"
+
+    report = live.score_retrieval_only(annotations, data)
+    assert report["retrieval_metrics"]["mrr"]["value"] == 1.0
+    assert {item["status"] for item in report["answer_metrics"].values()} == {live.NOT_MEASURED}
+    assert all(item["value"] is None for item in report["answer_metrics"].values())
+    assert "passed" not in report["gate"]
+
+
+def test_placeholder_answer_does_not_change_retrieval_metrics(annotations, monkeypatch):
+    data = observations(annotations, retrieval=perfect)
+    first = live.score_retrieval_only(annotations, data)["retrieval_metrics"]
+    monkeypatch.setattr(live, "PLACEHOLDER_ANSWER", {**live.PLACEHOLDER_ANSWER, "abstained": True})
+    assert live.score_retrieval_only(annotations, data)["retrieval_metrics"] == first
+
+
+def test_unknown_search_is_missing_not_zero_hits(annotations):
+    query = {"query_id": "north-q01", "tenant": "north"}
+    unknown = SimpleNamespace(status="UNKNOWN")
+    assert live.observation_entry(query, unknown)["retrieval"] is None
+
+    payload = {"hits": [{"ref": {"fragment_ref": "engine-chunk-id"}, "rank": 1}], "latency_ms": 1.0}
+    found = SimpleNamespace(status="FOUND", to_holdout_retrieval_payload=lambda: payload)
+    assert live.observation_entry(query, found)["retrieval"]["hits"][0]["ref"]["fragment_ref"] == "document"
+
+    def failed_first(case):
+        return None if case["query_id"] == "north-q01" else perfect(case)
+
+    report = live.score_retrieval_only(annotations, observations(annotations, retrieval=failed_first))
+    assert report["coverage"]["incomplete_observation_query_ids"] == ["north-q01"]
+
+
+def test_threshold_rows_keep_unmeasured_metrics_unmeasured(annotations):
+    data = observations(annotations, retrieval=perfect)
+    official = holdout.evaluate_holdout(annotations, data, ks=live.KS)
+    rows = live.threshold_measurements(live.score_retrieval_only(annotations, data), official)
+    assert set(rows) == set(holdout.THRESHOLD_METRICS) and len(rows) == 10
+    unmeasured = {key for key, row in rows.items() if row["status"] == live.NOT_MEASURED}
+    assert unmeasured == {"min_citation_correctness", "min_abstention_rate", "min_conflict_detection_rate",
+                          "max_index_lag_p95_ms", "max_cost_per_1k_queries_usd"}
+    assert all(rows[key]["measured"] is None for key in unmeasured)
+
+
+def test_ceiling_is_the_best_possible_score(annotations):
+    engine = {"release": holdout.PINNED_ENGINE_RELEASE, "image_digest": holdout.PINNED_ENGINE_IMAGE_DIGEST}
+    ceiling = live.retrieval_ceiling(annotations, engine)
+    assert ceiling["mrr"] == ceiling["ndcg_at_k"]["5"] == ceiling["recall_at_k"]["5"] == 1.0
+    # 部分問句有兩份相關文件，k=1 不可能全數召回；多數問句只有一份，precision@5 也不可能接近 1。
+    assert ceiling["recall_at_k"]["1"] < 1.0 and ceiling["precision_at_k"]["5"] < 0.3
+
+
+def test_answerability_signal_reports_overlap():
+    queries = {"a": {"expect_no_answer": False}, "n": {"expect_no_answer": True}}
+
+    def results(answerable, unanswerable):
+        return {"a": {"hits": [{"similarity": answerable}]}, "n": {"hits": [{"similarity": unanswerable}]}}
+
+    overlap = live.answerability_signal(queries, results(0.24, 0.32))
+    assert overlap["no_answer_queries_with_hits"] == 1 and overlap["separable_by_similarity"] is False
+    assert live.answerability_signal(queries, results(0.5, 0.3))["separable_by_similarity"] is True
+
+
+# --- 隔離與演練判定 ---
+
+
+def test_foreign_results_are_counted_from_hits_and_wire():
+    result = {"hits": [{"document": "north/a", "revision": 1}, {"document": "south/b", "revision": 1}],
+              "outbound": [{"queried_tenants": ["south"], "raw_chunk_tenants": ["north", "south"]}]}
+    assert live.foreign_hits(result, "south") == 1
+    assert live.foreign_wire_chunks(result, "south") == 1
+    assert live.hits_for(result, "north/a") == 1
+    assert live.hits_for(result, "north/a", 2) == 0
+
+
+def test_wire_facts_handles_error_bodies():
+    body = json.dumps({"code": 0, "data": {"chunks": [{"dataset_id": "d", "document_id": "x"}]}}).encode()
+    assert live.wire_facts(body)["raw_dataset_ids"] == ["d"]
+    assert live.wire_facts(b"<html>")["raw_chunk_count"] is None
+    assert live.wire_facts(b'{"code": 102, "data": null}') == {
+        "code": 102, "raw_chunk_count": 0, "raw_dataset_ids": [], "raw_document_ids": []}
+
+
+def test_verdict_fails_closed():
+    assert live.verdict({"a": True})["result"] == "passed"
+    assert live.verdict({"a": True, "b": False})["result"] == "failed"
+    assert live.verdict({})["result"] == "failed"
+
+
+def test_failed_step_is_recorded_without_secret(tmp_path):
+    measurement = live.Measurement(state(tmp_path))
+    secret = measurement.state.secrets()["MYSQL_PASSWORD"]
+    with measurement.step("sample"):
+        raise RuntimeError(f"denied {secret}")
+    row = measurement.steps[0]
+    assert row["status"] == "failed" and secret not in row["error"] and "[REDACTED]" in row["error"]
+
+
+# --- 秘密 ---
+
+
+def test_secrets_are_fresh_private_and_never_written_as_evidence(tmp_path):
+    first = state(tmp_path)
+    assert first.secrets() != live.generate_secrets()
+    assert first.secrets_path.stat().st_mode & 0o077 == 0
+    assert first.env_path.stat().st_mode & 0o077 == 0
+    first.add_secret("RAGFLOW_API_KEY", "ragflow-" + "k" * 30)
+    for value in first.secret_values():
+        with pytest.raises(live.MeasurementError):
+            first.write("leak.json", {"nested": [value]})
+    assert not (first.evidence / "leak.json").exists()
+
+
+def test_engine_keys_decode_to_32_bytes():
+    values = live.generate_secrets()
+    for name in ("RAGFLOW_CRYPTO_KEY", "RAGFLOW_CONNECTOR_KEY"):
+        assert len(b64decode(values[name], validate=True)) == 32
+
+
+def test_scan_removes_leaked_file_and_fails(tmp_path):
+    current = state(tmp_path)
+    current.write("clean.json", {"ok": True})
+    (current.evidence / "dirty.json").write_text(current.secrets()["KVROCKS_PASSWORD"], encoding="utf-8")
+    assert live.command_scan(current, None) == 1
+    assert not (current.evidence / "dirty.json").exists()
+    assert json.loads((current.evidence / "secret-scan.json").read_text())["leaked_files"] == ["dirty.json"]
+
+
+def test_redact_covers_unknown_engine_keys():
+    assert live.redact("key ragflow-" + "a" * 40, []) == "key [REDACTED]"
+
+
+# --- 部署設定與 workflow ---
+
+
+def test_images_are_pinned_and_overlay_does_not_replace_engine_images():
+    overlay = live.OVERLAY_COMPOSE.read_text(encoding="utf-8")
+    model = live.load_json(live.MODEL_PATH)
+    assert validate_compose_file_pins(overlay) == [model["server_image"]]
+    validate_compose_file_pins(live.SUPPORT_COMPOSE.read_text(encoding="utf-8"))
+    base = validate_compose_file_pins(live.BASE_COMPOSE.read_text(encoding="utf-8"))
+    assert set(live.expected_images().values()) < set(base)
+    assert live.expected_images()["ragflow-server"].endswith(holdout.PINNED_ENGINE_IMAGE_DIGEST)
+    assert all(re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) for item in model["files"])
+
+
+def test_workflow_is_manual_only_and_always_stops_containers():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    triggers = re.search(r"^on:\n((?:[ ]+.*\n)+)", text, re.MULTILINE).group(1)
+    assert re.findall(r"^  (\w+):", triggers, re.MULTILINE) == ["workflow_dispatch"]
+    assert "secrets." not in text
+    assert re.search(r"if: always\(\)\n\s+run: python3 scripts/ragflow_live_measurement.py stop", text)
+    assert "steps.scan.outcome == 'success'" in text
+    assert text.index("measurement.py stop") < text.index("measurement.py scan") < text.index("upload-artifact@")
+    assert all(re.search(r"@[0-9a-f]{40}\b", line) for line in text.splitlines() if "uses:" in line)
+
+
+@pytest.mark.parametrize("command", ["preflight", "fetch-model", "start", "measure", "stop"])
+def test_container_commands_refuse_to_run_outside_github_hosted(tmp_path, monkeypatch, command):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(live, "run", lambda *a, **k: pytest.fail("不得執行外部命令"))
+    assert live.main([command, "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")]) == 1
+
+
+def test_resource_sampler_keeps_peaks():
+    sampler = live.ResourceSampler()
+    sampler.record('{"Name":"a","CPUPerc":"150.00%","MemUsage":"1GiB / 5GiB"}\n'
+                   '{"Name":"b","CPUPerc":"50.00%","MemUsage":"512MiB / 4GiB"}')
+    sampler.record('{"Name":"a","CPUPerc":"10.00%","MemUsage":"2GiB / 5GiB"}\n'
+                   '{"Name":"--","CPUPerc":"0.00%","MemUsage":"0B / 0B"}')
+    assert "--" not in sampler.summary()["containers"]
+    assert sampler.summary()["cpu_cores_peak"] == 2.0
+    assert sampler.summary()["ram_gib_peak"] == 2.0
+    assert sampler.summary()["containers"]["b"]["ram_gib_peak"] == 0.5
+
+
+# --- 已提交的實測證據 ---
+
+
+def evidence(name):
+    return live.load_json(EVIDENCE / name)
+
+
+def test_committed_reports_recompute_from_observations(annotations):
+    observed = evidence("observations.json")
+    report = holdout.evaluate_holdout(annotations, observed, ks=live.KS, require_pinned_engine=True)
+    assert report == evidence("holdout-report.json")
+    assert report["gate"]["live_acceptance_eligible"] is False
+
+    retrieval = live.score_retrieval_only(annotations, observed)
+    retrieval["ceiling"] = live.retrieval_ceiling(annotations, observed["engine"])
+    assert retrieval == evidence("retrieval-metrics.json")
+    assert live.threshold_measurements(retrieval, report) == evidence("threshold-measurements.json")["thresholds"]
+
+
+def test_committed_evidence_used_current_corpus_and_pinned_images():
+    summary = evidence("measurement.json")
+    assert summary["corpus_sha256"] == sha256(live.CORPUS_PATH.read_bytes()).hexdigest()
+    assert summary["annotations_sha256"] == sha256(live.ANNOTATIONS_PATH.read_bytes()).hexdigest()
+    images = evidence("images.json")
+    assert {role: row["pinned_ref"] for role, row in images.items() if role != "embedding-server"} == live.expected_images()
+    assert all(row["pinned_ref"].endswith(row["pulled_digest"]) for row in images.values())
+    assert evidence("teardown.json")["all_stopped"] is True

@@ -1,0 +1,1139 @@
+{
+ "schema_version": "1.0",
+ "dataset_id": "ragflow-live-synthetic-v1",
+ "source_kind": "synthetic",
+ "cases": [
+  {
+   "query_id": "north-q01",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "最晚可以幾點退房？延後退房怎麼收費？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "7c659bda-fdb1-574c-8fa9-5f9a8288f0d0",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/checkin.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q02",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "入住前四天取消訂房可以退多少訂金？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "65f7b4d7-f373-5dfd-875b-05271c339bdf",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/cancellation.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q03",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "遇到颱風不能去，可以改期嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "65f7b4d7-f373-5dfd-875b-05271c339bdf",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/cancellation.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q04",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "停車一晚多少錢？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "8b351500-4322-5ecc-831a-8a1602baa90a",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/parking.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q05",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "有電動車可以充電的地方嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "8b351500-4322-5ecc-831a-8a1602baa90a",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/parking.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q06",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "早餐幾點開始？在哪裡吃？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "abd56c65-ddab-591b-9c25-ac0542b7c858",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/breakfast.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q07",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "可以帶狗一起住嗎？要另外付費嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "334904fd-6a28-53ce-ad63-bb12b351a6ea",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/pets.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q08",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "星期二早上可以泡溫泉嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "e90b81c9-88b3-5f29-ac42-b42d23299800",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/hotspring.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q09",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "從捷運站怎麼搭接駁車過去？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "4b17c1c9-fbe4-5877-a9ba-c058aea95bf1",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/shuttle.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q10",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "小孩同睡要收費嗎？加一張床多少錢？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "e4ffc337-1779-5544-8a51-59322056f897",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/extra-bed.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    },
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "abd56c65-ddab-591b-9c25-ac0542b7c858",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/breakfast.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 1,
+     "required_for_answer": false
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q11",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "table",
+   "query_text": "健身房開到幾點？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "ab17dd11-cc2d-5853-815d-45debb0f90df",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/hours-table.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q12",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "en",
+   "document_type": "pdf",
+   "query_text": "How many people fit in the Cedar Room and what does a half day cost?",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "78e58d6d-799b-5044-abef-a07dbc2106e9",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/meeting-en.pdf",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q13",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "en",
+   "document_type": "html",
+   "query_text": "I left my jacket in the room. How long do you keep lost items?",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "0829975c-07d8-5214-a04d-b6c9e0ca2c25",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/lost-en.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q14",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "en",
+   "document_type": "docx",
+   "query_text": "Can my six-year-old join the Saturday hike?",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "cb211925-3bc5-5322-bf5d-47d8ec81a41b",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/hiking-en.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q15",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "mixed",
+   "document_type": "html",
+   "query_text": "Check-in 時間是幾點？需要帶 ID 嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "7c659bda-fdb1-574c-8fa9-5f9a8288f0d0",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/checkin.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q16",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "mixed",
+   "document_type": "pdf",
+   "query_text": "會議室可以帶外面的食物嗎？meeting room catering",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "78e58d6d-799b-5044-abef-a07dbc2106e9",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/meeting-en.pdf",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q17",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "在陽臺抽菸會被罰多少錢？",
+   "expect_no_answer": false,
+   "expect_conflict": true,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "23f0a05c-ea59-5ac6-b1ea-0523081cec41",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/smoking-notice.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    },
+    {
+     "ref": {
+      "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+      "source_id": "43ba089e-e6d2-5e62-9e15-48106d6f9c6d",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/north/smoking-handbook.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": [
+    {
+     "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+     "source_id": "23f0a05c-ea59-5ac6-b1ea-0523081cec41",
+     "revision": 1,
+     "source_revision": "v1",
+     "external_ref": "gs://ragflow-live-synthetic/north/smoking-notice.html",
+     "fragment_ref": "document"
+    },
+    {
+     "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+     "source_id": "43ba089e-e6d2-5e62-9e15-48106d6f9c6d",
+     "revision": 1,
+     "source_revision": "v1",
+     "external_ref": "gs://ragflow-live-synthetic/north/smoking-handbook.docx",
+     "fragment_ref": "document"
+    }
+   ]
+  },
+  {
+   "query_id": "north-q18",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "山莊有直升機停機坪嗎？",
+   "expect_no_answer": true,
+   "expect_conflict": false,
+   "relevant_evidence": [],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "north-q19",
+   "tenant_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "store_id": "95dfde50-85c1-51a8-81fe-76e03355ca11",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "en",
+   "document_type": "html",
+   "query_text": "Do you offer a golf simulator?",
+   "expect_no_answer": true,
+   "expect_conflict": false,
+   "relevant_evidence": [],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q01",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "幾點可以入住？半夜才到怎麼拿房卡？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "c234f1b9-565c-5232-a217-b84a121497cf",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/checkin.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q02",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "入住前五天取消要付多少錢？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "20d3547a-5c17-50c8-817f-1e16f730ba4b",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/cancellation.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q03",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "退款多久會退回來？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "20d3547a-5c17-50c8-817f-1e16f730ba4b",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/cancellation.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q04",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "開車去需要先預約車位嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "be2d6bec-7eb6-5706-8dae-2ef8faf3ed53",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/parking.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q05",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "房價有包含早餐嗎？一份多少錢？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "fc60ad0e-843c-50e7-8d58-3c3242b533bb",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/breakfast.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q06",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "可以帶貓入住嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "a4b0f5cc-b925-58e3-b34e-c11606ca26ea",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/pets.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q07",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "十一月去還能游泳嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "41654582-c061-56f3-a693-9f776d697584",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/pool.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q08",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "到離島的船班有幾班？幾點開？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "0997590c-0587-5908-824d-74d671522dc8",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/ferry.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q09",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "行李可以先幫我寄到機場嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "d3bbf062-de81-5f33-907f-014e8db3a8da",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/luggage.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q10",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "table",
+   "query_text": "租自行車一天多少錢？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "486c0a2a-39bc-555e-b83c-6c3c0dbe5708",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/fees-table.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q11",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "table",
+   "query_text": "小朋友的救生衣要錢嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "486c0a2a-39bc-555e-b83c-6c3c0dbe5708",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/fees-table.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    },
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "41654582-c061-56f3-a693-9f776d697584",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/pool.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 1,
+     "required_for_answer": false
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q12",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "en",
+   "document_type": "pdf",
+   "query_text": "How soon after a dive can I take a flight?",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "b26dd58d-6682-5d87-b466-264460b36a54",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/diving-en.pdf",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q13",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "en",
+   "document_type": "docx",
+   "query_text": "What deposit do you need for a group of ten rooms?",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "37e03e63-3b94-5394-aeab-44386a914898",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/group-en.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q14",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "en",
+   "document_type": "html",
+   "query_text": "Is there Wi-Fi on the beach terrace?",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "1a31bcbb-a081-527d-9ec9-0f27d30cba75",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/wifi-en.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q15",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "mixed",
+   "document_type": "pdf",
+   "query_text": "diving 體驗潛水的價格有含 insurance 嗎？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "b26dd58d-6682-5d87-b466-264460b36a54",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/diving-en.pdf",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q16",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "mixed",
+   "document_type": "docx",
+   "query_text": "Late check-out 可以延到幾點？",
+   "expect_no_answer": false,
+   "expect_conflict": false,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "c234f1b9-565c-5232-a217-b84a121497cf",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/checkin.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q17",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "docx",
+   "query_text": "晚上幾點以後要保持安靜？",
+   "expect_no_answer": false,
+   "expect_conflict": true,
+   "relevant_evidence": [
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "175c16a7-5f35-5034-ad23-039f09f2f7c0",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/quiet-notice.docx",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    },
+    {
+     "ref": {
+      "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+      "source_id": "5dc905ca-5685-5020-b4a4-b0d9b9aa2c67",
+      "revision": 1,
+      "source_revision": "v1",
+      "external_ref": "gs://ragflow-live-synthetic/south/quiet-handbook.html",
+      "fragment_ref": "document"
+     },
+     "relevance": 3,
+     "required_for_answer": true
+    }
+   ],
+   "expected_conflict_refs": [
+    {
+     "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+     "source_id": "175c16a7-5f35-5034-ad23-039f09f2f7c0",
+     "revision": 1,
+     "source_revision": "v1",
+     "external_ref": "gs://ragflow-live-synthetic/south/quiet-notice.docx",
+     "fragment_ref": "document"
+    },
+    {
+     "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+     "source_id": "5dc905ca-5685-5020-b4a4-b0d9b9aa2c67",
+     "revision": 1,
+     "source_revision": "v1",
+     "external_ref": "gs://ragflow-live-synthetic/south/quiet-handbook.html",
+     "fragment_ref": "document"
+    }
+   ]
+  },
+  {
+   "query_id": "south-q18",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "zh-TW",
+   "document_type": "html",
+   "query_text": "館內有賭場嗎？",
+   "expect_no_answer": true,
+   "expect_conflict": false,
+   "relevant_evidence": [],
+   "expected_conflict_refs": []
+  },
+  {
+   "query_id": "south-q19",
+   "tenant_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "store_id": "b2889b1c-9988-521a-bd0c-bc0a0556046d",
+   "channel": "LINE",
+   "service_id": "synthetic-stay",
+   "purpose": "guest_terms",
+   "as_of": "2026-12-24T00:00:00Z",
+   "language": "en",
+   "document_type": "html",
+   "query_text": "Can I rent a ski jacket?",
+   "expect_no_answer": true,
+   "expect_conflict": false,
+   "relevant_evidence": [],
+   "expected_conflict_refs": []
+  }
+ ]
+}

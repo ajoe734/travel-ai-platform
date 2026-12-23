@@ -1,0 +1,67 @@
+name: RAGFlow isolated measurement
+
+# 只能手動觸發。在拋棄式 GitHub 主機上啟動固定摘要的 RAGFlow，結束時停止並移除全部容器。
+# 不使用 repository secrets，所有密碼與金鑰於執行時產生並遮罩。
+on:
+  workflow_dispatch:
+    inputs:
+      ragflow_mem_limit:
+        description: RAGFLOW_MEM_LIMIT
+        default: 5g
+      doc_engine_mem_limit:
+        description: DOC_ENGINE_MEM_LIMIT
+        default: 4g
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ragflow-isolated-measurement
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      MEASUREMENT_STATE_DIR: /var/tmp/ragflow-live/state
+      MEASUREMENT_EVIDENCE_DIR: ${{ github.workspace }}/.measurement-evidence
+      MEASUREMENT_RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+      MEASUREMENT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RAGFLOW_MEM_LIMIT: ${{ inputs.ragflow_mem_limit }}
+      DOC_ENGINE_MEM_LIMIT: ${{ inputs.doc_engine_mem_limit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
+        with:
+          persist-credentials: false
+      - name: Install verification dependencies
+        run: |
+          python3 -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/pip install -r db/requirements.txt
+      - name: Free disk and check resources
+        run: python3 scripts/ragflow_live_measurement.py preflight
+      - name: Fetch pinned embedding model
+        run: python3 scripts/ragflow_live_measurement.py fetch-model
+      - name: Start pinned RAGFlow
+        run: python3 scripts/ragflow_live_measurement.py start
+      - name: Ingest, score, isolate and run drills
+        timeout-minutes: 70
+        run: python3 scripts/ragflow_live_measurement.py measure
+      - name: Stop and remove all containers
+        if: always()
+        run: python3 scripts/ragflow_live_measurement.py stop
+      - name: Scan evidence for secrets
+        id: scan
+        if: always()
+        run: python3 scripts/ragflow_live_measurement.py scan
+      - name: Upload evidence
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, verified 2026-12-24
+        with:
+          name: ragflow-live-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .measurement-evidence/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
