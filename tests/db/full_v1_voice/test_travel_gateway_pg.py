@@ -15,7 +15,8 @@ from connectors.voice_gateway.types import (
 )
 from db.repository import full_v1, voice_repository
 from db.seeds import full_v1 as seed
-from services.ops.canary import CanaryRegistry, ChannelFlag
+from services.ops.canary import CanaryClosed, CanaryRegistry, ChannelFlag
+from services.ops.telemetry import TelemetryHandler
 from services.voice.errors import VoiceStateConflict
 from services.voice.gateway import TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore, Segment
@@ -228,11 +229,10 @@ def remedy_call(conn, stores, *, replies, canary=None):
         return View(current, [], [] if rows else [proposal], rows, operation)
 
     store = GatewayStore(
-        voice=VoiceService(), transaction=transaction,
+        voice=VoiceService(), transaction=transaction, canary=canary,
         segment=lambda *_: Segment("zh-TW", 1.0, "FINAL", business_key=key),
         agent_options=lambda _: dict(holder="test", aftercare=runtime, read=read,
                                      read_tool=lambda *_: pytest.fail("read reached")))
-    store.canary = canary
 
     def propose(gateway, index):
         return send(gateway, route, index, "tool_proposal", tool_name=tool, arguments={}, business_operation_key=key)
@@ -271,16 +271,100 @@ def test_voice_submission_then_line_lookup_reads_same_receipt(conn, stores):
         assert saved["receipt_id"] == lookup["receipt"]["id"] and saved["call_id"] == "call-2"
 
 
-def test_stopped_voice_channel_never_reaches_provider(conn, stores):
-    x = remedy_call(conn, stores, replies=["PENDING"])
-    x.store.canary = lambda: voice_flag(x.tenant, "STOPPED")
+def remedy_rows(x):
+    with x.transaction() as conn:
+        return tuple(conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s AND business_key=%s",
+                                  (x.tenant, x.key)).fetchone()[0] for table in ("remedy_action", "execution_task"))
+
+
+def test_closed_voice_channel_never_reaches_provider_and_resumes_once(conn, stores):
+    """渠道與環境讀自 PG。拒絕不占用業務鍵與 call_id，恢復後同一事件只送出一次。"""
+    state = SimpleNamespace(registry=CanaryRegistry())
+    x = remedy_call(conn, stores, replies=["PENDING"], canary=lambda: state.registry)
+    gateway, exported = connected(x.store, x.route), []
+    handler = TelemetryHandler(exported.append).attach()
+    try:
+        send(gateway, x.route, 1, "input_transcript", text="synthetic-private-text")
+        for state.registry in (
+                CanaryRegistry(), voice_flag(x.tenant, "DISABLED"), voice_flag(x.tenant, "STOPPED"),
+                voice_flag(x.tenant, environment="SANDBOX"), voice_flag(x.tenant, channel="LINE"), voice_flag(x.other)):
+            with pytest.raises(CanaryClosed):
+                x.propose(gateway, 2)
+            for tool, arguments in (("quote.lookup", {}), ("knowledge.search", dict(query="synthetic-private-text"))):
+                with pytest.raises(CanaryClosed):
+                    send(gateway, x.route, 2, "tool_proposal", tool_name=tool, arguments=arguments)
+        assert x.source.calls == [] and remedy_rows(x) == (0, 0)
+        state.registry = voice_flag(x.tenant)
+        assert x.propose(gateway, 2)["result"]["outcome"] == "pending"
+        assert x.propose(gateway, 3)["status"] == "reused"
+    finally:
+        handler.close()
+    assert x.source.calls == [("submit", x.key)] and remedy_rows(x) == (1, 1)
+    gates = [r["attributes"] for r in exported if r.get("event_name") == "canary_gate"]
+    assert [g["travel.outcome"] for g in gates[::3][:6]] == [
+        "DEFAULT_DISABLED", "CHANNEL_DISABLED", "MUTATIONS_STOPPED", "ENVIRONMENT_MISMATCH",
+        "DEFAULT_DISABLED", "DEFAULT_DISABLED"]
+    assert {(g["travel.channel"], g["travel.thread_id"], g["travel.channel_session_id"], g["travel.case_id"])
+            for g in gates} == {("VOICE", x.route.binding.thread_id, x.route.session_id, x.route.binding.case_id)}
+    assert "synthetic-private-text" not in str(exported)
+
+
+def test_stopped_voice_channel_reconciles_unknown_with_original_key(conn, stores):
+    state = SimpleNamespace(registry=None)
+    x = remedy_call(conn, stores, replies=["TIMEOUT", "SUCCEEDED"], canary=lambda: state.registry)
+    state.registry = voice_flag(x.tenant)
     gateway = connected(x.store, x.route)
     send(gateway, x.route, 1, "input_transcript")
-    try:
-        x.propose(gateway, 2)
-    except Exception as exc:
-        assert getattr(exc, "code", None) == "CAPABILITY_UNAVAILABLE"
-    assert x.source.calls == []
+    first = x.propose(gateway, 2)["result"]
+    assert first["outcome"] == "unknown" and x.source.calls == [("submit", x.key)]
+
+    # 停寫並重建 Gateway，模擬程序重啟後沒有快取。
+    gateway = connected(x.store, x.route)
+    send(gateway, x.route, 3, "input_transcript")
+    evaluations = iter([voice_flag(x.tenant)])
+    state.registry = voice_flag(x.tenant, "STOPPED")
+    x.store.canary = lambda: next(evaluations, state.registry)
+    # 前置檢查後才停寫。原鍵已受理，讀回原 UNKNOWN 收據，不回報為未送出。
+    raced = x.propose(gateway, 4)["result"]
+    assert (raced["outcome"], raced["data"]) == ("unknown", first["data"])
+    with pytest.raises(CanaryClosed):
+        x.propose(gateway, 5)
+    final = send(gateway, x.route, 5, "tool_proposal", tool_name="receipt.lookup", arguments={})["result"]
+    assert (final["outcome"], final["data"]["status"]) == ("ok", "SUCCEEDED")
+    assert x.source.calls == [("submit", x.key), ("lookup", x.key)] and remedy_rows(x) == (1, 1)
+
+
+@pytest.mark.parametrize("evaluations", [1, 2, 3])
+def test_stop_after_admission_rolls_back_and_rejects(conn, stores, evaluations):
+    """前置檢查、兩次快照及 TX1 內的提交前重讀。最後一次停寫時，已寫入的受理須整筆回滾。"""
+    state = SimpleNamespace(seen=0, limit=evaluations)
+    x = remedy_call(conn, stores, replies=["PENDING"])
+
+    def canary():
+        state.seen += 1
+        return voice_flag(x.tenant, "ENABLED" if state.seen <= state.limit else "STOPPED")
+
+    x.store.canary = canary
+    gateway = connected(x.store, x.route)
+    send(gateway, x.route, 1, "input_transcript")
+    result = x.propose(gateway, 2)["result"]
+    assert state.seen == evaluations + 1
+    assert (result["outcome"], result["error_code"], result["operation_ref"]) == (
+        "rejected", "CAPABILITY_UNAVAILABLE", None)
+    assert x.source.calls == [] and remedy_rows(x) == (0, 0)
+    with x.transaction():
+        saved = conn.execute("""SELECT payload FROM outbox_event WHERE aggregate_type='VoiceGateway'
+                                AND aggregate_id=%s AND payload->>'kind'='tool_proposal'""",
+                             (x.route.session_id,)).fetchone()[0]
+        assert (saved["outcome"], saved["receipt_id"]) == ("rejected", None)
+    # 同一程序恢復後讀回舊拒絕。重建 Gateway 後才能以同一鍵送出一次。
+    state.limit = float("inf")
+    replay = x.propose(gateway, 3)
+    assert (replay["status"], replay["result"]["outcome"], x.source.calls) == ("reused", "rejected", [])
+    gateway = connected(x.store, x.route)
+    send(gateway, x.route, 4, "input_transcript")
+    assert x.propose(gateway, 5)["result"]["outcome"] == "pending"
+    assert x.source.calls == [("submit", x.key)] and remedy_rows(x) == (1, 1)
 
 
 def test_wait_correction_and_stale_generation(call):

@@ -13,7 +13,7 @@ from connectors.voice_gateway.types import (
 )
 from services.conversations import agent
 from services.conversations.context import ScopedReceipt
-from services.ops.canary import CanaryRegistry, ChannelFlag
+from services.ops.canary import CanaryClosed, CanaryRegistry, ChannelFlag
 from services.voice.gateway import NativeTurn, TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore, playback_reference, Segment
 from services.voice.thread_binding import TrustedVoiceBinding
@@ -37,7 +37,7 @@ class Projection:
     def record(self, route, event, result, *, retain):
         self.events.append((event.kind, result))
 
-    def turn(self, route, item, generation, key, tool):
+    def turn(self, route, item, generation, key, tool, *, admit=True):
         if item != "utterance":
             raise PermissionError
         return NativeTurn(self.turn_id, item, generation, 1, 1, key)
@@ -351,10 +351,10 @@ def gated(monkeypatch):
         state.calls.append(("read", output["tool"]))
         return dict(binding=binding, tool=output["tool"], result={})
 
-    store = GatedStore(voice=None, transaction=lambda _: nullcontext(Conn()), segment=None, agent_options=lambda _: dict(
+    store = GatedStore(voice=None, transaction=lambda _: nullcontext(Conn()), segment=None, canary=canary,
+                       agent_options=lambda _: dict(
         holder="test", aftercare=SimpleNamespace(conn=Conn()), read_tool=read_tool,
         read=lambda _: agent.View(binding, [], [] if state.receipts else [proposal], list(state.receipts), operation)))
-    store.canary = canary
     store.route, store.events, store.turn_id = route, [], uid()
 
     def connect():
@@ -379,10 +379,137 @@ def propose(state, seq, tool=CANCEL, key=KEY, **arguments):
                                       **({"business_operation_key": key} if key else {})))
 
 
-def test_stopped_voice_channel_never_dispatches_proposal(gated):
-    gated.registry = flag(gated, "STOPPED")
-    try:
-        propose(gated, 2)
-    except Exception as exc:
-        assert getattr(exc, "code", None) == "CAPABILITY_UNAVAILABLE"
+READS = [("quote.lookup", {}), ("knowledge.search", dict(query="synthetic-private-text"))]
+
+
+@pytest.mark.parametrize("closed", ["DEFAULT", "DISABLED", "STOPPED", "ENVIRONMENT", "OTHER_STORE", "OTHER_CHANNEL"])
+@pytest.mark.parametrize("tool,arguments", [(CANCEL, {}), *READS])
+def test_closed_channel_refuses_before_gateway_reserves_anything(gated, closed, tool, arguments):
+    gated.registry = {
+        "DEFAULT": CanaryRegistry(), "DISABLED": flag(gated, "DISABLED"), "STOPPED": flag(gated, "STOPPED"),
+        "ENVIRONMENT": flag(gated, environment="SANDBOX"), "OTHER_STORE": flag(gated, tenant=uid()),
+        "OTHER_CHANNEL": flag(gated, channel="LINE")}[closed]
+    key = KEY if tool == CANCEL else None
+    for _ in range(2):
+        with pytest.raises(CanaryClosed) as refused:
+            propose(gated, 2, tool, key, **arguments)
+        assert refused.value.code == "CAPABILITY_UNAVAILABLE"
+    assert gated.calls == [] and [kind for kind, _ in gated.store.events] == ["input_transcript"]
+    # 同一事件、call_id 與業務鍵都未被占用。恢復後原樣重送，只送出一次。
+    gated.registry = flag(gated)
+    result = propose(gated, 2, tool, key, **arguments)
+    assert result["status"] == "ok" and result["result"]["outcome"] in ("pending", "ok")
+    if key:
+        assert propose(gated, 3)["status"] == "reused"
+    assert gated.calls == [("submit", KEY) if key else ("read", tool)]
+
+
+@pytest.mark.parametrize("evaluations", [1, 2, 3])
+def test_stop_after_admission_is_rejected_not_unknown(gated, evaluations):
+    """前置檢查、兩次快照與提交前共四次判定。第一次之後任一時點停寫都不得送出。"""
+    gated.registry, gated.stop_after = flag(gated), evaluations
+    result = propose(gated, 2)["result"]
+    assert gated.evaluations == evaluations + 1 and gated.calls == []
+    assert (result["outcome"], result["error_code"], result["operation_ref"], result["reconciliation_token"]) == (
+        "rejected", "CAPABILITY_UNAVAILABLE", None, None)
+    assert gated.store.events[-1][1]["result"] == result
+    # 已知限制：boundary 已保留此鍵，同一程序恢復後只讀回舊拒絕。
+    gated.stop_after = None
+    replay = propose(gated, 3)
+    assert (replay["status"], replay["result"]["outcome"], gated.calls) == ("reused", "rejected", [])
+    # 重建 Gateway 後可用同一業務鍵送出，且只送出一次。
+    gated.gateway = gated.connect()
+    assert propose(gated, 4)["result"]["outcome"] == "pending"
+    assert propose(gated, 5)["status"] == "reused" and gated.calls == [("submit", KEY)]
+
+
+@pytest.mark.parametrize("evaluations", [1, 2])
+@pytest.mark.parametrize("tool,arguments", READS)
+def test_stop_after_admission_blocks_read_tools(gated, evaluations, tool, arguments):
+    gated.registry, gated.stop_after = flag(gated), evaluations
+    result = propose(gated, 2, tool, None, **arguments)["result"]
+    assert (result["outcome"], result["error_code"]) == ("rejected", "CAPABILITY_UNAVAILABLE")
     assert gated.calls == []
+
+
+def test_stop_race_returns_original_receipt_instead_of_rejecting_accepted_operation(gated):
+    """Gateway 重建後沒有快取。原鍵先前已送出時，停寫競態不得回報為未送出。"""
+    gated.registry, gated.stop_after = flag(gated), 1
+    gated.receipts = [gated.receipt("UNKNOWN")]
+    result = propose(gated, 2)["result"]
+    assert (result["outcome"], result["error_code"]) == ("unknown", None)
+    assert result["data"]["receipt_id"] == gated.receipts[0].result["receipt"]["id"] and gated.calls == []
+
+
+def test_stop_race_does_not_return_receipt_of_another_key(gated):
+    gated.registry, gated.stop_after = flag(gated), 1
+    gated.receipts = [gated.receipt("PENDING", "aftercare:other:1")]
+    result = propose(gated, 2)["result"]
+    assert (result["outcome"], result["data"], gated.calls) == ("rejected", {}, [])
+
+
+def test_stopped_channel_still_looks_up_original_operation(gated):
+    gated.registry, gated.timeout = flag(gated), True
+    assert propose(gated, 2)["result"]["outcome"] == "unknown"
+    gated.receipts = [gated.receipt("UNKNOWN")]
+    gated.registry = flag(gated, "STOPPED")
+    with pytest.raises(CanaryClosed):
+        propose(gated, 3)
+    result = propose(gated, 3, "receipt.lookup", None)["result"]
+    assert (result["outcome"], result["data"]["status"]) == ("ok", "SUCCEEDED")
+    assert gated.calls == [("submit", KEY), ("lookup", KEY)]
+
+
+def test_only_the_gate_is_reported_as_rejected(gated):
+    """供應商逾時與登錄表讀取失敗都不是「開關關閉」，維持 UNKNOWN。"""
+    gated.registry, gated.timeout = flag(gated), True
+    result = propose(gated, 2)["result"]
+    assert (result["outcome"], result["error_code"]) == ("unknown", "PROVIDER_TIMEOUT")
+
+    gated.gateway, gated.calls[:] = gated.connect(), []
+    reads = iter([gated.registry])
+    gated.store.canary = lambda: next(reads)
+    with pytest.raises(StopIteration):
+        propose(gated, 3)
+    gated.store.canary = lambda: gated.registry
+    replay = propose(gated, 4)["result"]
+    assert (replay["outcome"], replay["error_code"], gated.calls) == ("unknown", "EXECUTOR_EXCEPTION", [])
+
+
+@pytest.mark.parametrize("environment,allowed", [("MOCK", True), ("SANDBOX", False), ("PRODUCTION", False)])
+def test_missing_registry_only_opens_mock(gated, environment, allowed):
+    gated.store.canary, gated.environment = None, environment
+    if allowed:
+        assert propose(gated, 2)["result"]["outcome"] == "pending"
+    else:
+        with pytest.raises(CanaryClosed):
+            propose(gated, 2)
+    assert bool(gated.calls) is allowed
+
+
+def test_channel_and_environment_come_from_database(gated):
+    gated.registry, gated.channel = flag(gated), "LINE"
+    with pytest.raises(CanaryClosed):
+        propose(gated, 2)
+    gated.channel, gated.environment = "VOICE", "SANDBOX"
+    with pytest.raises(CanaryClosed):
+        propose(gated, 2)
+    gated.channel, gated.environment = None, "MOCK"
+    with pytest.raises(PermissionError):
+        propose(gated, 2)
+    assert gated.calls == []
+
+
+def test_stop_does_not_block_projection_of_dispatched_operation(gated, monkeypatch):
+    """送出後寫入失敗，停寫時仍可用原事件補寫，不再送出。"""
+    gated.registry, original = flag(gated), gated.store.record
+
+    def unavailable(*args, **kwargs):
+        raise ConnectionError("projection unavailable")
+
+    monkeypatch.setattr(gated.store, "record", unavailable)
+    with pytest.raises(ConnectionError):
+        propose(gated, 2)
+    monkeypatch.setattr(gated.store, "record", original)
+    gated.registry = flag(gated, "STOPPED")
+    assert propose(gated, 2)["result"]["outcome"] == "pending" and gated.calls == [("submit", KEY)]

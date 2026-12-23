@@ -9,6 +9,7 @@ from connectors.voice_gateway.types import (
 )
 from services.conversations.agent import run_turn
 from services.execution.travel_tools import gateway_tools
+from services.ops.canary import CanaryClosed
 from .thread_binding import TrustedVoiceBinding
 
 
@@ -147,9 +148,17 @@ class TravelGateway:
                 or not ctx.source_utterance_refs):
             raise PermissionError("unbound gateway turn")
         turn = self.store.turn(route, ctx.source_utterance_refs[-1], ctx.connection_generation,
-                               ctx.business_operation_key, request.tool_name)
+                               ctx.business_operation_key, request.tool_name, admit=False)
         output = dict(tool=request.tool_name, **request.arguments)
-        result = run_turn(model=lambda _: output, **self.store.execution(route, turn, request.tool_name))
+        try:
+            result = run_turn(model=lambda _: output, **self.store.execution(route, turn, request.tool_name))
+        except CanaryClosed as exc:
+            # 前置檢查後才停寫，且確定未送出。其他例外與逾時仍由 boundary 記為 UNKNOWN。
+            return ToolExecutionResult(
+                tool_name=request.tool_name, outcome=ToolOutcome.REJECTED, correlation_ref=ctx.provider_call_id,
+                operation_ref=None, business_operation_key=ctx.business_operation_key, reconciliation_token=None,
+                data={}, error_code=exc.code, error_message=str(exc), retryable=False,
+                evidence_refs=(turn.turn_id,), source_connection_generation=ctx.connection_generation)
         receipt = result.get("receipt")
         if receipt:
             if ctx.business_operation_key and result["business_key"] != ctx.business_operation_key:

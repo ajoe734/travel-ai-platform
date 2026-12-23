@@ -49,7 +49,7 @@
 
 ## 2. 分租戶、分渠道開關
 
-部署端提供 `ThreadRuntime(canary=...)`，每次判定都呼叫它取得目前的 `CanaryRegistry`。登錄表不可變，變更時整份替換，所有副本須換到同一版本才算停寫。渠道由資料庫的 `channel_session` 或 `source_account` 決定，不採信請求或 provider 自報。
+部署端把同一個登錄表讀取函式提供給 `ThreadRuntime(canary=...)` 與 `GatewayStore(canary=...)`。兩者共用 [canary.py](../../services/ops/canary.py) 的 `canary_open`，每次判定都呼叫它取得目前的 `CanaryRegistry`。登錄表不可變，變更時整份替換，所有副本須換到同一版本才算停寫。渠道由資料庫的 `channel_session` 或 `source_account` 決定，不採信請求或 provider 自報。
 
 | 狀態 | inbound、reply、transfer | turn | 讀取、lease-evidence、transfer-evidence、claim、release、expire、close |
 | --- | --- | --- | --- |
@@ -60,7 +60,22 @@
 - 拒絕沿用既有契約 `422 CAPABILITY_UNAVAILABLE`。沒有設定 `canary` 時，只有 `MOCK` 測試組裝不設限，`SANDBOX` 與 `PRODUCTION` 一律關閉。`TEST` 租戶在對話 runtime 的環境代碼是 `MOCK`。
 - **inbound 未放行時不寫入也不 ACK。** 轉送者須保留原事件，開放後以原 `source_event_id` 重送。轉送者沒有保留能力時，不可停這個渠道，須先改由既有入口接手。
 - **turn 在每次重讀授權時重新判定。** 停寫後，同一 binding 沒有 `PENDING`、`UNKNOWN` 或 `ACCEPTED` 收據就不呼叫模型。有未決收據時移除全部提案，只能用 `receipt.lookup` 以原鍵查核。模型執行期間停寫，也不會再投遞回覆。已送往供應商的操作不會中斷，結果照常記錄。
+- **語音閘道的即時工具呼叫**由 `GatewayStore` 判定，見下節。
 - 租約動作不受開關限制，停寫時仍可由真人接手、停用或關閉。停寫期間交還 AI 不會恢復 AI 回覆。
+
+### 語音閘道的工具呼叫
+
+通話中的工具提案不經 HTTP 入口，由 [gateway_store.py](../../services/voice/gateway_store.py) 套用同一開關。環境讀自資料庫的 `tenant`，渠道讀自 `channel_session`。
+
+| 停寫時點 | 新提案、報價、知識查詢 | `receipt.lookup` |
+| --- | --- | --- |
+| 提案送達前（含未登錄、`DISABLED`、環境不符） | `ingest` 拋出 `CanaryClosed`，代碼 `CAPABILITY_UNAVAILABLE`。不占用業務鍵與 `call_id`，也沒有收據。恢復後以同一事件或同一業務鍵送出 | 放行，只以原鍵查核 |
+| 前置檢查通過後、送出前 | 送出前重讀時擋下，本地受理整筆回滾，回報 `rejected` 與 `CAPABILITY_UNAVAILABLE`。原鍵先前已有收據時，讀回原收據 | 放行 |
+| 已提交受理或已開始讀取 | 不中斷，結果照常記錄。供應商逾時仍為 `UNKNOWN` | 放行 |
+
+- **競態中被拒的業務鍵有恢復限制。** Gateway 在前置檢查後已保留該鍵。同一 Gateway 程序內，即使恢復 `ENABLED`，以該鍵重送也只讀回舊的 `rejected`，不會送出。先以原鍵確認沒有受理紀錄，再於 Gateway 程序重建並重新驗身後以原鍵送出，或由已開放的文字渠道處理。不得換鍵重送。
+- 其他例外仍記為 `UNKNOWN`，包括讀不到登錄表，須以原鍵查核。
+- 轉接、交還、斷線續接與錄音不經此檢查。經 HTTP 發起的轉接仍由上表的 `transfer` 控制。
 
 ### 放量步驟（逐 tenant、逐 channel）
 
@@ -174,10 +189,24 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 | `recovery_drill`，F1：轉接未決仍判定可回退 | `measure_unresolved` 沿用 `measure_transfer_metrics`，並計入 `RECEIVED` 收件。範圍見第 4 節 | `c822b7d` 對 `REQUESTED`、`RINGING` 回 `ROLLBACK_READY` → `BLOCKED`，直到 `FAILED` 或證據完整的 `CONNECTED` | PG 案例 `test_open_voice_transfer_blocks_rollback_until_terminal`、`test_unresolved_counts_received_inbox_until_processed`，離線案例 `test_unresolved_includes_transfers_without_trusted_terminal`。`ffcad47` 只加測試，用來在舊產品碼上重現 | 供應商轉接結果為合成 |
 | `retirement_inventory` | 本文第 2、4、5 節、`services/ops/retirement.py` | 盤點停在 `ddd3d92` → 於 `d9a28c0` 重查 | `test_retirement.py`、`test_retirement_inventory.py` 與第 5 節命令 | 沒有現場 `RUNTIME` 零流量證據 |
 
+### `DEV-FIX-2F105EA692F92339`：語音閘道停寫
+
+原卡為 `VOICE-E2E-TRAVEL-01`，接回位置是第 7 節與該卡的 `canary_recovery`。基準 `a3de9f6b84e5940059c8cb3cd7816923494fb60e`。重現提交 `ace4d6d39d9667727af1a341472243f44fa542c7` 只加測試，產品碼與基準相同。候選 SHA、命令、退出碼與計數記錄在 PR。
+
+| 驗收項 | 修改位置 | 基準 → 本版 | 驗證 |
+| --- | --- | --- | --- |
+| 停寫後不送出 | `GatewayStore.turn` | `STOPPED` 時仍呼叫供應商一次 → 零次 | 離線 `test_closed_channel_refuses_before_gateway_reserves_anything`，PG `test_closed_voice_channel_never_reaches_provider_and_resumes_once` |
+| 拒絕不占用業務鍵，恢復後只送出一次 | 同上，在 `ingest_media_event` 之前判定 | 無閘門 → 同一事件恢復後送出一次 | 同上 |
+| 停寫後以原鍵查核 | `GatewayStore.turn`、`execution` | 新行為 | 離線 `test_stopped_channel_still_looks_up_original_operation`，PG `test_stopped_voice_channel_reconciles_unknown_with_original_key` |
+| 檢查後才停寫 | `GatewayStore.execution`、`TravelGateway._execute` | 無重讀 → 明確拒絕並回滾，其他例外仍為 `UNKNOWN` | 離線 `test_stop_after_admission_is_rejected_not_unknown`、`test_only_the_gate_is_reported_as_rejected`，PG `test_stop_after_admission_rolls_back_and_rejects` |
+| 共用判定、租戶隔離與紀錄 | `canary_open` | 規則只在 `ThreadRuntime` → 兩個入口共用 | 離線 `test_thread_runtime_and_voice_gateway_share_one_decision`、`test_missing_registry_only_opens_mock`、`test_channel_and_environment_come_from_database` |
+
+媒體傳輸、供應商與登入均為合成，沒有部署、撥號或啟用渠道。
+
 ## 7. 限制與後續交接（`VOICE-E2E-TRAVEL-01`）
 
-- **語音閘道的即時工具呼叫不受本開關控制。** `services/voice/gateway.py` 直接執行 `run_turn`，不經 HTTP 對話入口，也不在本卡寫入範圍。啟用 VOICE 前，部署端須在 `GatewayStore` 的 `agent_options` 套用同一登錄表，否則不得宣稱語音已停寫。
-- 舊旅程、訂位、工作台與發布入口同樣不受本開關控制，依 [full-v1-recovery.md](./full-v1-recovery.md) 的既有方式停寫。
+- 語音閘道的即時工具呼叫自 `DEV-FIX-2F105EA692F92339` 起受同一開關控制。**此修正不在候選 `867d35bb051211f51088048266e9557c6a30ea83` 內。** 該候選的語音提案不受停寫控制，不得宣稱語音已停寫，也不得以本修正的測試結果作為該候選的驗收證據。
+- 舊旅程、訂位、工作台與發布入口不受本開關控制，依 [full-v1-recovery.md](./full-v1-recovery.md) 的既有方式停寫。
 - 登錄表的儲存、多副本同步與變更授權由部署端提供，本卡沒有管理介面。
 - 尚缺真實 LINE、Web Chat、Email 驗簽與回執，DRTS Voice Gateway、PBX、SIP、WebRTC 媒體與錄音授權，RAGFlow 實機，供應商、金流、OTA 帳號，正式環境 RPO／RTO，收集器接線，以及舊入口的現場零流量窗口。
 

@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 import logging
 
@@ -193,3 +193,37 @@ def observe_decision(tenant_id: str, channel: str, environment: str, decision: C
     except Exception:
         # 觀測失敗不改變開關判定。
         return
+
+
+class CanaryClosed(Exception):
+    """開關關閉且本次操作確定未送出。不繼承 OSError，避免被當成來源讀取失敗而降為 UNKNOWN。"""
+
+    code = "CAPABILITY_UNAVAILABLE"
+
+    def __init__(self) -> None:
+        super().__init__("此據點與渠道目前未開放新操作")
+
+
+def canary_open(conn: psycopg.Connection, canary: Callable[[], CanaryRegistry] | None, *, tenant_id: str,
+                environment: str, thread_id: str, session_id: str | None = None, account_id: str | None = None,
+                **correlation: object) -> bool:
+    """對話入口與語音閘道共用的新操作判定。
+
+    每次都重讀登錄表。渠道取自本店資料列，不採信請求或 provider 自報。
+    沒有設定登錄表時，只有 MOCK 測試組裝不設限。
+    """
+    if canary is None and environment == "MOCK":
+        return True
+    if session_id:
+        row = conn.execute("SELECT channel FROM channel_session WHERE tenant_id=%s AND thread_id=%s AND id=%s",
+                           (tenant_id, thread_id, session_id)).fetchone()
+    else:
+        row = conn.execute("SELECT channel FROM source_account WHERE tenant_id=%s AND id=%s",
+                           (tenant_id, account_id)).fetchone()
+    if row is None:
+        raise PermissionError
+    registry = canary() if canary else CanaryRegistry()
+    decision = registry.evaluate(tenant_id, row[0], environment=environment)
+    observe_decision(tenant_id, row[0], environment, decision,
+                     thread_id=thread_id, channel_session_id=session_id, **correlation)
+    return decision.allowed
