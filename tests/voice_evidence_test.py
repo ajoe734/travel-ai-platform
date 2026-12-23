@@ -1045,3 +1045,66 @@ def test_section_rules_follow_product_contracts():
         **observed["rollback"])
     assert assessment.action == "ROLLBACK_READY"
     assert stopped.rollback(assessment, policy_version="v3").flag("tenant-a", "LINE").mode == "DISABLED"
+
+
+ENGINE_PIN = "deploy/ragflow/engine-pin.json"
+
+
+def git(root, *args):
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+         "-c", "commit.gpgsign=false", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(root, files):
+    """以 files 作為完整內容建立提交，回傳完整 SHA。"""
+    git(root, "rm", "-rq", "--ignore-unmatch", ".")
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "synthetic", "--allow-empty")
+    return git(root, "rev-parse", "HEAD")
+
+
+def baseline_files(migrations, release=RAGFLOW_V1_1_0_PIN.release, digest=RAGFLOW_V1_1_0_PIN.image_digest):
+    return {**{f"db/migrations/{name}.{way}.sql": "" for name in migrations for way in ("up", "down")},
+            ENGINE_PIN: json.dumps(dict(release=release, primary_image=dict(digest=digest)))}
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    """暫存 Git 庫的候選提交之後，工具版本另有一筆 migration 與不同的引擎版本。"""
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    candidate = commit(root, baseline_files(["0001_base", "0002_candidate"]))
+    commit(root, baseline_files(["0001_base", "0002_candidate", "0003_tool"], "v9.9.9", "sha256:" + "9" * 64))
+    monkeypatch.setattr(shared, "ROOT", root)
+    monkeypatch.setattr(sys.modules[__name__], "SHA", candidate)
+    return root
+
+
+def evidence_gaps(tmp_path, key, change=lambda data: None):
+    directory = tmp_path / "evidence"
+    directory.mkdir(exist_ok=True)
+    path = bundle(directory)
+    data = json.loads((directory / f"{key}.json").read_text())
+    change(data)
+    write(directory / f"{key}.json", data)
+    return voice.verify(SHA, path)["gaps"]
+
+
+@pytest.mark.parametrize(("version", "valid"), [("0002_candidate", True), ("0003_tool", False), ("0001_base", False)])
+def test_schema_version_follows_candidate_commit(tmp_path, repo, version, valid):
+    key = "operational_acceptance_sha"
+
+    def change(data):
+        for row in data["component_versions"]:
+            if row["component"] in ("migration", "db"):
+                row["version"] = version
+            if row["component"] == "ragflow":
+                row["version"] = RAGFLOW_V1_1_0_PIN.image_digest
+
+    assert evidence_gaps(tmp_path, key, change) == ({} if valid else {
+        key: [position(key, name) + "invalid_version" for name in ("migration", "db")]})
