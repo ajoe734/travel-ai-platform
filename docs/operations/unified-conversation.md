@@ -183,24 +183,46 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 
 ## 8. 合併後收證與缺件報告（`VOICE-E2E-TRAVEL-01`）
 
-候選固定為原卡的 merge SHA。[verify_travel_voice.py](../../scripts/verify_travel_voice.py) 只做離線核對，不撥號、不發訊，也不修改開關。欄位說明以 `--help` 為準。
+[verify_travel_voice.py](../../scripts/verify_travel_voice.py) 只做離線核對，不撥號、不發訊，也不修改開關。欄位說明以 `--help` 為準。受測候選與驗證工具是兩個版本，分開記錄：
 
-1. 簽出 merge SHA 的乾淨工作樹。以 `component_versions` 固定 migration、部署元件、模型、供應商、Gateway 與 RAGFlow 映像，版本不符就停止。
+| 版本 | 取值 | 決定的內容 | 報告欄位 |
+| --- | --- | --- | --- |
+| 候選 SHA | 固定為原卡的 merge SHA `867d35bb051211f51088048266e9557c6a30ea83` | 部署與受測的版本。預期的 migration 與 RAGFlow release、映像摘要，由工具從此提交的 `db/migrations` 與 `deploy/ragflow/engine-pin.json` 讀取 | `candidate_sha` |
+| 工具 SHA | 已獨立審查、CI 通過並合併的工具版本 | 驗收矩陣、收據欄位與檢查規則 | `tool_sha`、`tool_dirty` |
+
+工具更新後不必改候選，但須以新的工具 SHA 重跑並重新記錄。收據的 `candidate_sha` 一律填候選 SHA，不填工具 SHA。
+
+1. 在隔離環境部署候選 SHA。以 `component_versions` 固定 migration、部署元件、模型、供應商、Gateway 與 RAGFlow 映像，版本不符就停止。
 2. 逐項取得測試租戶與帳號的書面授權，才可在隔離租戶實測渠道、語音、檢索、設計及實機操作。每列保存去識別收據。設計審查的 `design_review.receipt.review.conclusion` 照審查者的實際結論填寫，只有確實核准才填 `accepted`，大小寫與內容須完全相同。退回、附條件核准或其他文字會列為 `unaccepted_design`，須待條件解除並重新審查後才可改填。一般設計交付清單的結論仍可用自由文字，但不能直接當作驗收收據。
-   `ragflow_measurements` 須先由核准人決定門檻，再以 `--thresholds` 計分並摘錄報告。四項演練各留一筆獨立證據。`pending_threshold_*` 與 `pending_adoption_review` 表示仍待人員決定，不得自行填值消除。欄位與通過條件見 [holdout 契約第 3.7 節](../../specs/full_v1/source_context/ragflow-holdout.md)。
-3. 以同一版本重驗發布矩陣。`release_items` 逐列填實際層級，未執行、模擬或只到資料庫的項目照實填寫，工具會列為缺件。
+   `ragflow_measurements` 須先由核准人決定門檻，再以 `--thresholds` 計分並摘錄報告。四項演練各留一筆獨立證據。計分也用工具 SHA 的 `scripts/ragflow_holdout.py`，候選提交內的舊版沒有輸出必要欄位。報告的引擎版本若與候選提交不同，會列為 `invalid_holdout_source`，須停止並查明。`pending_threshold_*` 與 `pending_adoption_review` 表示仍待人員決定，不得自行填值消除。欄位與通過條件見 [holdout 契約第 3.7 節](../../specs/full_v1/source_context/ragflow-holdout.md)。
+3. 以同一候選 SHA 重驗發布矩陣。`release_items` 逐列填實際層級，未執行、模擬或只到資料庫的項目照實填寫，工具會列為缺件。
 4. 前六項沒有缺件後，另取核准，再依第 2 節對單一租戶渠道放量，並依第 4 節演練停寫、核對、還原、回退與再啟用。結果填入 `rollout_steps`。工具不判定核准是否晚於前六項，由核准人核對前六項報告。
-5. 執行下列命令。退出 1 時，`gaps` 逐鍵列出缺件，補齊後重跑，不得改寫結果來通過。
+5. 在工具 SHA 的乾淨工作樹執行下列命令。收據放在工作樹外，`EVIDENCE_DIR` 填絕對路徑。設計匯出檔若以本機檔案申報，須已包含在工具版本內。
 
 ```bash
-python3 scripts/verify_travel_voice.py "$MERGE_SHA" evidence/rows.json
+CANDIDATE_SHA=867d35bb051211f51088048266e9557c6a30ea83
+git fetch origin
+git worktree add --detach ../travel-voice-tool "$TOOL_SHA"
+cd ../travel-voice-tool
+git cat-file -e "$CANDIDATE_SHA^{commit}"
+python3 scripts/verify_travel_voice.py "$CANDIDATE_SHA" "$EVIDENCE_DIR/rows.json"
 ```
+
+`git cat-file` 失敗表示本機沒有候選提交，先執行 `git fetch origin "$CANDIDATE_SHA"`。工具不連線補抓，也不會改用自己的工作樹代替。
+
+| 退出碼 | 意義與處理 |
+| --- | --- |
+| 0 | 結構齊備，仍待獨立審查與外部驗收 |
+| 1 | `gaps` 逐鍵列出缺件，補齊後重跑，不得改寫結果來通過。模擬收據也固定退出 1 |
+| 2 | 清單無法解析，或讀不到候選提交、其基準檔或工具版本，原因在 stderr |
+
+正式收證前確認 `tool_sha` 等於 `TOOL_SHA` 且 `tool_dirty` 為 `false`，並保存整份報告。`tool_dirty` 為 `true` 不影響退出碼，但該報告不得用於正式收證。
 
 即使退出 0，`external_acceptance` 仍為 `external_pending`。收據真偽由獨立審查核對原始來源後，才以 `record-acceptance` 逐鍵回填，正式發布由人員決定。
 
 | 驗收鍵 | 目前狀態 | 尚缺 |
 | --- | --- | --- |
-| `operational_acceptance_sha` | 待驗 | merge SHA 的部署紀錄，以及模型、供應商與執行環境版本 |
+| `operational_acceptance_sha` | 待驗 | 候選 SHA 的部署紀錄，以及模型、供應商與執行環境版本 |
 | `real_channels` | 待驗 | LINE、Web、Email、PMS、通知、金流的測試帳號與授權，OTA 是否適用的決定 |
 | `native_voice_media` | 待驗 | DRTS Gateway 部署、測試門號或 SIP-PBX、WebRTC 撥測與錄音授權 |
 | `ragflow_measurements` | 待驗 | RAGFlow 實機與人工標註的 holdout（語言、文件格式各至少兩種），更新、撤回、故障降級、備份復原四項演練，以及待決的十項門檻與採用審查 |
