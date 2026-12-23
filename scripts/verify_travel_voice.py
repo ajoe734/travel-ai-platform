@@ -222,6 +222,9 @@ release_matrix 另填 release_items，RELEASE_ITEMS 的 F01～F12、旅行社與
 canary_recovery 另填 rollout_steps，ROLLOUT_STEPS 每步一筆，依該表順序發生，一份收據只收一個租戶渠道。
 approval_ref 均對 refs.approval，observed 恰為該步的必要觀察。rollback 只收可回退的結果，須向前修復者
 不算完成回退演練。重新啟用須用新的 policy_version。此處不核發啟用許可，正式發布仍由人員決定。
+任一步的 channel 為 VOICE 時，另從 MERGE_SHA 的 services/voice/gateway_store.py 靜態確認 GatewayStore 的 turn
+與 execution 都直接或經 _canary_open 呼叫 canary_open。沒有呼叫、缺檔或無法解析都列為 voice_gate_not_in_candidate，其他渠道不檢查。
+不匯入也不執行候選程式。這只證明候選含有開關呼叫，不證明停寫有效，仍須實測停寫及以原鍵查核。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
 保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
 deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
@@ -233,6 +236,7 @@ channels 渠道陣列），收據另填 assessment_id 及 snapshots（Retirement
 無法認證來源、查證識別碼或判定業務結果，所有結果均待原卡獨審與外部驗收。
 """
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
@@ -2889,8 +2893,38 @@ def check_rollout_step(row, receipt, refs):
     return issues
 
 
+VOICE_GATE_PATH = "services/voice/gateway_store.py"
+
+
+def voice_gate_in(sha):
+    """候選的 GatewayStore.turn 與 execution 是否都呼叫 canary_open。只做靜態解析，不證明停寫有效。"""
+    try:
+        tree = ast.parse(git_query("cat-file", "blob", f"{sha}:{VOICE_GATE_PATH}"))
+    except (ValueError, SyntaxError, RecursionError, MemoryError):  # 後兩者為巢狀過深而無法解析。
+        return False
+    gates = {alias.asname or alias.name for node in tree.body
+             if isinstance(node, ast.ImportFrom) and node.module == "services.ops.canary"
+             for alias in node.names if alias.name == "canary_open"}
+    methods = {item.name: item for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GatewayStore"
+               for item in node.body if isinstance(item, ast.FunctionDef)}
+
+    def called(name):
+        calls = [node.func for node in ast.walk(methods[name]) if isinstance(node, ast.Call)] if name in methods else []
+        return ({func.id for func in calls if isinstance(func, ast.Name)},
+                {func.attr for func in calls if isinstance(func, ast.Attribute)
+                 and isinstance(func.value, ast.Name) and func.value.id == "self"})
+
+    helper = bool(gates & called("_canary_open")[0])
+    return all(gates & names or helper and "_canary_open" in attributes
+               for names, attributes in map(called, ("turn", "execution")))
+
+
 def check_rollout(receipt, refs):
     issues = [] if distinct_refs(refs, REQUIRED_REFS["canary_recovery"]) else ["invalid_canary_ref"]
+    rows = receipt.get("rollout_steps")
+    if (any(isinstance(row, dict) and row.get("channel") == "VOICE" for row in (rows if isinstance(rows, list) else []))
+            and not voice_gate_in(receipt["candidate_sha"])):
+        issues.append("voice_gate_not_in_candidate")
     problems = check_evidence_rows(receipt, "rollout_steps", "step", ROLLOUT_STEPS, ROLLOUT_FIELDS,
                                    lambda row: check_rollout_step(row, receipt, refs))
     if problems:

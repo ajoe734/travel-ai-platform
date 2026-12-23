@@ -205,7 +205,7 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 
 ## 7. 限制與後續交接（`VOICE-E2E-TRAVEL-01`）
 
-- 語音閘道的即時工具呼叫自 `DEV-FIX-2F105EA692F92339` 起受同一開關控制。**此修正不在候選 `867d35bb051211f51088048266e9557c6a30ea83` 內。** 該候選的語音提案不受停寫控制，不得宣稱語音已停寫，也不得以本修正的測試結果作為該候選的驗收證據。
+- 語音閘道的即時工具呼叫自 `DEV-FIX-2F105EA692F92339` 起受同一開關控制。**此修正不在候選 `867d35bb051211f51088048266e9557c6a30ea83` 內。** 該候選的語音提案不受停寫控制，不得宣稱語音已停寫，也不得以本修正的測試結果作為該候選的驗收證據。收證工具會將此候選的 `VOICE` 放量收據列為 `voice_gate_not_in_candidate`，處理方式見第 8 節。
 - 舊旅程、訂位、工作台與發布入口不受本開關控制，依 [full-v1-recovery.md](./full-v1-recovery.md) 的既有方式停寫。
 - 登錄表的儲存、多副本同步與變更授權由部署端提供，本卡沒有管理介面。
 - 尚缺真實 LINE、Web Chat、Email 驗簽與回執，DRTS Voice Gateway、PBX、SIP、WebRTC 媒體與錄音授權，RAGFlow 實機，供應商、金流、OTA 帳號，正式環境 RPO／RTO，收集器接線，以及舊入口的現場零流量窗口。
@@ -226,6 +226,9 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
    `ragflow_measurements` 須先由核准人決定門檻，再以 `--thresholds` 計分並摘錄報告。四項演練各留一筆獨立證據。計分也用工具 SHA 的 `scripts/ragflow_holdout.py`，候選提交內的舊版沒有輸出必要欄位。報告的引擎版本若與候選提交不同，會列為 `invalid_holdout_source`，須停止並查明。`pending_threshold_*` 與 `pending_adoption_review` 表示仍待人員決定，不得自行填值消除。欄位與通過條件見 [holdout 契約第 3.7 節](../../specs/full_v1/source_context/ragflow-holdout.md)。
 3. 以同一候選 SHA 重驗發布矩陣。`release_items` 逐列填實際層級，未執行、模擬或只到資料庫的項目照實填寫，工具會列為缺件。
 4. 前六項沒有缺件後，另取核准，再依第 2 節對單一租戶渠道放量，並依第 4 節演練停寫、核對、還原、回退與再啟用。結果填入 `rollout_steps`。工具不判定核准是否晚於前六項，由核准人核對前六項報告。
+   渠道為 `VOICE` 時，工具另從候選提交靜態讀取 `services/voice/gateway_store.py`，確認 `GatewayStore` 的 `turn` 與 `execution` 都直接或經 `_canary_open` 呼叫 `canary_open`。沒有呼叫、缺檔、讀不到或無法解析，都列為 `voice_gate_not_in_candidate`。其他渠道不做此檢查。
+   - 出現此缺件時，停止該候選的語音放量，不得改填渠道或候選 SHA 來消除。固定候選 `867d35bb` 不含開關，屬於這種情形。改以其他渠道演練須重新核准並實際執行。若要放量語音，由原卡決定是否改用含開關的候選，改用後七項驗收都須以新候選重新收證。
+   - 沒有此缺件，只表示候選含有開關呼叫，不證明停寫有效。仍須實測停寫後新提案不送出，並以原鍵查核未決操作。
 5. 在工具 SHA 的乾淨工作樹執行下列命令。收據放在工作樹外，`EVIDENCE_DIR` 填絕對路徑。設計匯出檔若以本機檔案申報，須已包含在工具版本內。
 
 ```bash

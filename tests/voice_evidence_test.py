@@ -1226,3 +1226,80 @@ def test_newer_tool_still_lists_named_gaps(tmp_path, repo):
     assert evidence_gaps(tmp_path, "design_and_devices", reject) == {"design_and_devices": ["unaccepted_design"]}
     assert evidence_gaps(tmp_path, "ragflow_measurements", lambda data: data.pop("ragflow_drills")) == {
         "ragflow_measurements": [f"missing_drill_{name}" for name in voice.RAGFLOW_DRILLS]}
+
+
+GATEWAY_STORE = "services/voice/gateway_store.py"
+GATED_STORE = """from services.ops.canary import canary_open
+
+
+class GatewayStore:
+    def _canary_open(self, conn, route):
+        return canary_open(conn, self.canary, session_id=route.session_id)
+
+    def turn(self, conn, route, tool):
+        if tool != "receipt.lookup" and not self._canary_open(conn, route):
+            raise PermissionError
+
+    def execution(self, route):
+        def read(conn):
+            return self._canary_open(conn, route)
+        return read
+"""
+GATE_CALL = "self._canary_open(conn, route)"
+DIRECT_CALL = "canary_open(conn, self.canary, session_id=route.session_id)"
+
+
+def rollout_gaps(tmp_path, repo, monkeypatch, candidate, tool, channel="VOICE"):
+    """以兩份 gateway_store.py 分別建立候選與工具提交，None 表示沒有此檔。回傳單一渠道放量收據的缺件。"""
+    base = baseline_files(["0001_base"])
+    candidate, tool = (dict(base, **({} if text is None else {GATEWAY_STORE: text})) for text in (candidate, tool))
+    monkeypatch.setattr(sys.modules[__name__], "SHA", commit(repo, candidate))
+    commit(repo, tool)
+
+    def change(data):
+        for row in data["rollout_steps"]:
+            row["channel"] = channel
+
+    return evidence_gaps(tmp_path, "canary_recovery", change)
+
+
+@pytest.mark.parametrize("source", [
+    None, "", "class GatewayStore(:\n", GATED_STORE + "\0", "x = " + "-" * 100_000 + "1\n" + GATED_STORE,
+    GATED_STORE.replace(GATE_CALL, "True"),
+    GATED_STORE.replace(f"not {GATE_CALL}", "False"),
+    GATED_STORE.replace(f"return {GATE_CALL}", "return True"),
+    GATED_STORE.replace(GATE_CALL, f"(True  # {GATE_CALL}\n            )"),
+    GATED_STORE.replace(GATE_CALL, f'"{GATE_CALL}"'),
+    GATED_STORE.replace(GATE_CALL, "self._canary_open"),
+    GATED_STORE.replace(DIRECT_CALL, "True"),
+    GATED_STORE.replace("from services.ops.canary import canary_open", "def canary_open(*args, **kwargs):\n    return True"),
+    GATED_STORE.replace("class GatewayStore", "class OtherStore"),
+], ids=["missing_file", "empty", "syntax_error", "null_byte", "too_deep", "unused_import", "turn_ungated",
+        "execution_ungated", "comment", "string", "not_called", "helper_ignores_gate", "local_stub", "other_class"])
+def test_voice_rollout_needs_gate_in_candidate(tmp_path, repo, monkeypatch, source):
+    # 工具工作樹一律含有開關，不得用來代替候選內容。
+    assert rollout_gaps(tmp_path, repo, monkeypatch, source, GATED_STORE) == {
+        "canary_recovery": ["voice_gate_not_in_candidate"]}
+
+
+@pytest.mark.parametrize("source", [
+    GATED_STORE, GATED_STORE.replace(GATE_CALL, DIRECT_CALL),
+    GATED_STORE.replace("import canary_open", "import canary_open as gate").replace("return canary_open", "return gate"),
+    (shared.ROOT / GATEWAY_STORE).read_text(encoding="utf-8"),
+], ids=["helper", "direct", "alias", "product"])
+def test_voice_rollout_accepts_gated_candidate(tmp_path, repo, monkeypatch, source):
+    assert rollout_gaps(tmp_path, repo, monkeypatch, source, None) == {}
+
+
+@pytest.mark.parametrize("channel", [name for name in voice.ROLLOUT_CHANNELS if name != "VOICE"])
+def test_other_rollouts_ignore_voice_gate(tmp_path, repo, monkeypatch, channel):
+    assert rollout_gaps(tmp_path, repo, monkeypatch, None, None, channel) == {}
+
+
+def test_voice_gate_is_listed_with_other_rollout_gaps(tmp_path, repo):
+    # repo 的候選沒有語音閘道檔。步驟不全時仍要列出，避免補齊後才發現候選不適用。
+    def change(data):
+        data["rollout_steps"] = [dict(row, channel="VOICE") for row in data["rollout_steps"] if row["step"] != "restore"]
+
+    assert sorted(evidence_gaps(tmp_path, "canary_recovery", change)["canary_recovery"]) == [
+        "missing_step_restore", "voice_gate_not_in_candidate"]
