@@ -4,15 +4,15 @@
 
 ## 命令與交易
 
-呼叫端以 `db.tenant_transaction` 綁定租戶。[服務](../../../services/voice/service.py)與 [repository](../../../db/repository/voice_repository.py) 依序鎖會話與案件。移除 `set_session_status` 和獨立的 `consume_resume_challenge`，不接受任意目標狀態。
+呼叫端以 `db.tenant_transaction` 綁定租戶。[服務](../../../services/voice/service.py)與 [repository](../../../db/repository/voice_repository.py) 依序鎖案件與會話。移除 `set_session_status` 和獨立的 `consume_resume_challenge`，不接受任意目標狀態。
 
 | 命令 | 允許來源 | 成功結果與拒絕行為 |
 | --- | --- | --- |
 | start_session | CONNECTING | apply_session_command 寫入 ACTIVE，其餘狀態拋 VoiceStateConflict |
 | disconnect_session | ACTIVE、TRANSFERRING | 寫入 DISCONNECTED |
-| close_session | CONNECTING、ACTIVE、TRANSFERRING、DISCONNECTED | 寫入 CLOSED，終態不可啟動 |
+| close_session | CONNECTING、ACTIVE、TRANSFERRING、DISCONNECTED | 寫入 CLOSED，終態不可啟動。未決轉接保持原狀，等待供應商結果 |
 | resume_session | DISCONNECTED | resume_with_challenge 再鎖同租戶、同會話的挑戰，未消耗、未鎖定且證據正確時按資料庫實際時間查效期，同交易消耗並寫入 ACTIVE |
-| apply_transfer_result | TRANSFERRING | 沿用 [轉接契約](transfer_followup.md)，先鎖 transfer 再鎖會話與案件。FAILED 恢復 ACTIVE，CONNECTED 關閉，保留先接手的人工權屬 |
+| apply_transfer_result | TRANSFERRING。CLOSED 僅接受未決轉接的 FAILED | 沿用[轉接契約](transfer_followup.md)，依序鎖案件、會話與轉接。TRANSFERRING 時，FAILED 恢復 ACTIVE，CONNECTED 關閉，保留先接手的人工權屬。CLOSED 時，FAILED 只記錄結果並建立跟催，通話維持 CLOSED |
 
 查無可見會話拋 VoiceSessionNotFound。續接狀態不符、挑戰不符、過期、鎖定或重播回傳 None。有效挑戰的錯誤證據也回傳 None，外層正常提交後保留 failed_attempts，第五次寫入 locked_at。等待鎖期間若已過期，不能使用交易開始時間放行。
 

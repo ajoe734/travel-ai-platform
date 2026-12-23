@@ -301,7 +301,9 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
             kind = "failure" if status == "FAILED" else "connection"
             raise RuntimeError(f"conflicting transfer {kind} receipt")
         return {**result, "provider_result_ref": current[2], "changed": False}
-    if status not in allowed[current[1]] or session["status"] != "TRANSFERRING":
+    # 通話已關閉時只補記失敗。接通涉及案件移交，仍須向供應商查證。
+    late_failure = session["status"] == "CLOSED" and status == "FAILED"
+    if status not in allowed[current[1]] or not (session["status"] == "TRANSFERRING" or late_failure):
         raise RuntimeError("invalid transfer/session transition")
     if _pending_transfer_id(conn, tenant_id, session["id"]) != current[3]:
         raise RuntimeError("transfer is not current")
@@ -313,7 +315,7 @@ def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id
     ).fetchone()
     if row is None:
         raise ValueError("voice transfer not found")
-    if status == "FAILED":
+    if status == "FAILED" and not late_failure:
         conn.execute("UPDATE voice_session SET status='ACTIVE' WHERE tenant_id=%s AND id=%s", (tenant_id, current[0]))
     elif status == "CONNECTED":
         result["can_transfer_case"] = _ai_retains_case(session, case)

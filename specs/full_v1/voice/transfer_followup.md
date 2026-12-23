@@ -5,7 +5,7 @@
 ## 交易與回覆契約
 
 - 呼叫端維持原租戶交易。已設定的目的地通過白名單後，`request_transfer` 使用本地 `on_duty(tenant_id, destination_ref)`。未注入時沿用原轉接流程。明確無值班時，原交易內即記為 FAILED／NO_ON_DUTY，供應商回執為空。回傳值僅為轉接識別，渠道只可對仍為 REQUESTED 的請求進行轉接。
-- `apply_transfer_result` 收到 FAILED 時記為 TRANSFER_FAILED。鎖定 transfer、session、case，恢復 ACTIVE 並以 transfer_id 作為同租戶 Work 的主鍵。原案與回覆所有權不變。僅 RINGING → CONNECTED 可關閉通話，操作權移交依下方 v2 版本檢查。相同失敗回執重播回傳原結果，衝突回執或矛盾終態拒絕。儲存失敗會回滾該命令。既有歷史 FAILED 不自動回填。
+- `apply_transfer_result` 收到 FAILED 時記為 TRANSFER_FAILED。依序鎖定 case、session、transfer，並以 transfer_id 作為同租戶 Work 的主鍵。通話為 TRANSFERRING 時恢復 ACTIVE，已 CLOSED 時維持 CLOSED，規則見[通話先關閉的轉接結果](#dev-fix-de5eea8beb3d1f41-通話先關閉的轉接結果)。原案與回覆所有權不變。僅 RINGING → CONNECTED 可關閉通話，操作權移交依下方 v2 版本檢查。相同失敗回執重播回傳原結果，衝突回執或矛盾終態拒絕。儲存失敗會回滾該命令。既有歷史 FAILED 不自動回填。
 - [接續處理](../../../services/voice/transfer_followup.py)建立 RUNNING 的 VOICE_TRANSFER_FOLLOWUP。原負責人承接，完成條件為取得回覆送達證據。首筆 VoiceTransferFollowupRequested v1 保存案件類別、需求與所有權版本、原 next_step 摘要、責任人、原因、回覆安排、案件、通話與轉接識別。透過 [get_transfer_followup](../../../db/repository/voice_repository.py) 以租戶及轉接識別讀取快照與現行工作狀態。快照不授予執行權。
 - 本地 `contact_grant_lookup(tenant_id, case_id, session_id)` 只回傳可信來源確認可供本案回覆的 ContactGrant 或空值。有效且三者相符才記錄原 CALLBACK 或 MESSAGE 渠道、聯絡與授權參照及期限。其他情況僅限原通話 IN_SESSION_ONLY，斷線後等待旅客重新接續或取得新授權。未承諾回覆時間，未發送或外呼。執行前仍須核對當前負責人、政策、授權有效性及撤回狀態。
 
@@ -34,7 +34,7 @@
 核對基準 `72fc4ea1` 的 #79、#98 與工作分支起點 `ffd07e46`，兩者語音服務及 repository 無差異。原卡 FV1-VOICE 從 `VoiceService.request_transfer`、`apply_transfer_result` 接回實際渠道，仍須驗收正式跨渠道身分與續接。此處只使用合成通話及人工接手資料。
 
 - `create_transfer_from_active` 鎖定同租戶 session、Case 後，比對 session 的 `case_owner_revision` 與 Case 的 `owner_revision`。版本不同時拒絕建立轉接，回報 `TransferDestinationRejected`。
-- `set_transfer_status` 依序鎖定 transfer、session、Case。首次接通時，`_transfer_result` 只在鎖內兩版本相等時移交。兩種順序都保存 CONNECTED、真實回執參照並關閉 session。回傳的 status 僅代表通話結果。遲到接通不建立失敗跟催。
+- `set_transfer_status` 依序鎖定 Case、session、transfer。首次接通時，`_transfer_result` 只在鎖內兩版本相等時移交。兩種順序都保存 CONNECTED、真實回執參照並關閉 session。回傳的 status 僅代表通話結果。遲到接通不建立失敗跟催。
 - 同交易寫入 `outbox_event` 的 `VoiceTransferConnected` v1，依 tenant、aggregate_type=VoiceTransfer、aggregate_id=transfer_id、sequence=1 查核。payload 保存 case_id、session_id、通話建立時的 case_owner_revision 與接通判定前的 owner_revision。ownership 為 TRANSFERRED（移交一次）或 SKIPPED_OWNER_CHANGED（保留現任）。此歷史判定不授權後續操作。重播不追加事件或重做移交，歷史終態不回填。
 
 ### 重現與驗證
@@ -48,3 +48,35 @@
 | 接通在先、人工在後、重播 | 同上 [False]、take_over_ownership | 舊版順序對照通過 → 首次只移交一次，重播保留後來人工與版本 2，跨租戶不可查案或讀事件 |
 | 同交易保存結果 | test_connected_evidence_failure_rolls_back | 新增案例通過，模擬事件取時失敗，回滾至響鈴及原權屬後可重試 |
 | 失敗跟催、無值班 | retain_followup、test_transfer_followup.py | 既有回歸通過，保留原案與失敗原因，無值班無供應商回執 |
+
+## DEV-FIX-DE5EEA8BEB3D1F41 通話先關閉的轉接結果
+
+旅客在轉接未決時掛斷，供應商之後才回報未接通。舊版拒絕這筆結果，轉接停在 REQUESTED 或 RINGING，跟催沒有建立，回退判定也一直是 BLOCKED。原卡為 VOICE-E2E-TRAVEL-01，接回位置是該卡 `canary_recovery` 的在途核對與回退步驟，操作見[手冊第 4 節](../../../docs/operations/unified-conversation.md#4-停寫復原與回退)。
+
+`set_transfer_status` 依通話狀態處理未決轉接的結果：
+
+| 通話狀態 | FAILED | RINGING、CONNECTED |
+| --- | --- | --- |
+| TRANSFERRING | 記錄失敗並建立跟催，通話恢復 ACTIVE | 沿用原規則，僅 RINGING 可轉為 CONNECTED |
+| CLOSED | 記錄失敗並建立跟催，通話維持 CLOSED | 拒絕，轉接維持未決 |
+| DISCONNECTED | 拒絕，等待續接或關閉後再送 | 拒絕，等待續接 |
+
+- 關閉後的失敗沿用相同的鎖定順序、唯一未決轉接檢查、回執重播規則與 `retain_followup`。案件負責人與 owner_revision 不變。沒有有效聯絡授權時，回覆安排仍為 IN_SESSION_ONLY，不外呼也不發訊。
+- 關閉後的 CONNECTED 涉及真人是否接通及案件移交，系統不自行判定，須向供應商查證。查證為未接通時，以供應商回執經原入口送入 FAILED。查證為已接通時，維持 BLOCKED 並向前修復，不得改送 FAILED 或直接改寫狀態。
+- TravelGateway 的 FAILED_NO_AGENT 與 CANCELLED 都記為 FAILED。身分與授權檢查不變，因此下列兩種情況仍會拒收晚到的失敗，轉接維持未決：通話授權已到期或撤銷，以及 Gateway 程序重啟後不再持有該通話。
+
+### 重現與驗證
+
+只含測試的重現提交為 `57d87019dfc7f044e8a226bae44cc4efbc8a7630`，產品碼與基準 `7c0584c64af9895b80c423395ebb897d883a8de8` 相同。以本機 PostgreSQL 16.2、正式 migration 與 app_role 執行下列三個測試檔，退出 1，16 敗、27 過、0 略過。其中 14 項因關閉後的 FAILED 遭拒而失敗。另 2 項是多筆未決轉接，舊版同樣拒絕，只是在唯一性檢查之前就已拒絕，錯誤訊息不同。候選 SHA、完整命令、退出碼與計數記錄在 PR。
+
+| 驗收情境 | 測試 | 舊版 → 修正版 |
+| --- | --- | --- |
+| 關閉後的失敗、重播與衝突回執 | [test_transfer_after_close.py](../../../tests/db/full_v1_voice/test_transfer_after_close.py) 的 test_late_failure_is_recorded_once | 遭拒且無跟催 → FAILED、通話 CLOSED、跟催與事件各一筆，衝突回執與相反終態遭拒 |
+| 跟催建立失敗 | 同檔 test_followup_error_rolls_back_late_failure | 遭拒 → 整筆回滾，可重試 |
+| 關閉後的 RINGING、CONNECTED | 同檔 test_other_late_results_stay_rejected | 兩版皆拒絕，狀態不變 |
+| 斷線、多筆未決與跨租戶 | 同檔 test_disconnected_still_rejects_until_resumed_or_closed、test_multiple_pending_and_other_tenant_stay_rejected | 兩版皆拒絕。斷線後再關閉的失敗，由拒絕改為入帳 |
+| 關閉與失敗競爭 | 同檔 test_close_races_failure，兩條連線 | 關閉在先時遭拒 → 兩種順序都是 CLOSED、FAILED 與一筆跟催 |
+| Gateway 入口 | [test_travel_gateway_pg.py](../../../tests/db/full_v1_voice/test_travel_gateway_pg.py) 的 test_provider_failure_after_caller_hung_up、test_late_bridge_and_expired_grant_stay_pending | FAILED_NO_AGENT、CANCELLED 遭拒 → 資料庫與 boundary 一致。晚到接通與授權到期兩版皆拒絕 |
+| 回退判定 | [test_canary_thread_gate.py](../../../tests/db/full_v1_recovery/test_canary_thread_gate.py) 的 test_late_transfer_failure_after_close_unblocks_rollback | 維持 BLOCKED → 失敗入帳後為 ROLLBACK_READY，他店計數不變 |
+
+供應商結果、媒體與登入均為合成，沒有部署、撥號或啟用渠道。
