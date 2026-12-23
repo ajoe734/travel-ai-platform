@@ -209,9 +209,12 @@ DEVICE_OPERATIONS 所列代碼，取自 V1-AT-047、060 共用的 DEVICE_EVIDENC
 模擬分別只收 simulation 與 fixture。refs 為各自獨立的 UUIDv4。此處不證明設計審查或實機操作已完成，
 也不代替 V1-AT-047、060 的逐列收據。
 operational_acceptance_sha 另填 component_versions，REQUIRED_REFS 所列元件各一筆，恰含 COMPONENT_FIELDS，
-綁定同外層收據，evidence_ref 對 refs 的同名引用。migration、db 的 version 須為本儲存庫最新 migration，
-media 為固定 Gateway SHA 並與 native_voice_media 相同，ragflow 為固定映像摘要，model、provider、runtime
-須為含數字的固定版本，不收 latest 等浮動名稱。其餘 version 須為候選 SHA。須在候選版本的工作樹執行。
+綁定同外層收據，evidence_ref 對 refs 的同名引用。migration、db 的 version 須為候選提交的最新 migration，
+media 為固定 Gateway SHA 並與 native_voice_media 相同，ragflow 為候選提交 engine-pin.json 的映像摘要，
+model、provider、runtime 須為含數字的固定版本，不收 latest 等浮動名稱。其餘 version 須為候選 SHA。
+migration 與 RAGFlow 的預期版本依 MERGE_SHA 從本機 Git 唯讀取得，讀不到就停止，不改讀工具的工作樹。
+驗收矩陣與檢查規則沿用工具版本。報告的 tool_sha 為工具工作樹的 HEAD，tool_dirty 表示該工作樹有未提交的
+修改，包含未追蹤且未忽略的檔案。
 release_matrix 另填 release_items，RELEASE_ITEMS 的 F01～F12、旅行社與五類服務、UCV-11 的 12 項故障情境
 （依任務文件的編號）及四項負向結果各一筆，evidence_ref 對所屬群組的 refs，receipt_ref 逐列獨立。layer 區分
 未執行、模擬、DB、供應商測試與正式使用，須等於收據 environment 才算達成。四項負向結果為跨渠道單案、
@@ -226,7 +229,7 @@ channels 渠道陣列），收據另填 assessment_id 及 snapshots（Retirement
 陣列）。快照沿用收據版本與環境，每列明列租戶、渠道和批次。
 範例見 tests/voice_evidence_test.py。不要放個資、音訊或憑證。
 
-0 僅表示實測申報結構齊備，1 缺件或模擬，2 輸入無法解析。只讀取本機檔案。
+0 僅表示實測申報結構齊備，1 缺件或模擬，2 輸入無法解析或讀不到版本。只讀取本機檔案與本機 Git。
 無法認證來源、查證識別碼或判定業務結果，所有結果均待原卡獨審與外部驗收。
 """
 import argparse
@@ -234,10 +237,13 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import re
+import subprocess
 import sys
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 if __package__:
@@ -246,7 +252,6 @@ else:
     import full_v1_evidence as shared
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN
 from connectors.types import AuthorizationState, Failed, Pending, SideEffectDisposition, Succeeded, Unknown
 from scripts.ragflow_holdout import (
     DOCUMENT_TYPES,
@@ -274,6 +279,62 @@ def load_design_validator():
 
 
 design = load_design_validator()
+
+
+def git_query(*args):
+    """唯讀查詢工具所在的 Git 庫，不受呼叫端 Git 環境與 replace ref 影響，不寫索引，也不連線補抓物件。"""
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")}
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "--no-replace-objects", "-C", str(shared.ROOT), *args],
+        env={**env, "GIT_ALLOW_PROTOCOL": ""}, capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} 失敗")
+    return result.stdout
+
+
+ENGINE_PIN_PATH = "deploy/ragflow/engine-pin.json"
+
+
+@dataclass(frozen=True)
+class CandidateBaseline:
+    migration: str
+    engine_release: str
+    engine_image_digest: str
+
+
+@lru_cache(maxsize=None)
+def candidate_baseline(sha):
+    """由候選提交取得預期版本。同一 SHA 的內容不變，故可快取。任何一項讀不到都停止。"""
+    try:
+        if git_query("cat-file", "-t", sha).strip() != b"commit":
+            raise ValueError("此 SHA 不是提交")
+        names = git_query("ls-tree", "-z", "--name-only", "--full-tree", sha, "db/migrations/").decode().split("\0")
+        migrations = [Path(name).name.removesuffix(".up.sql") for name in names if name.endswith(".up.sql")]
+        if not migrations:
+            raise ValueError("db/migrations 沒有 .up.sql")
+        pin = shared.parse_evidence_json(git_query("cat-file", "blob", f"{sha}:{ENGINE_PIN_PATH}"))
+        try:
+            release, digest = pin["release"], pin["primary_image"]["digest"]
+        except (KeyError, TypeError):
+            raise ValueError(f"{ENGINE_PIN_PATH} 缺少 release 或 primary_image.digest") from None
+        if (not shared.present(release) or not isinstance(digest, str)
+                or not re.fullmatch("sha256:[0-9a-f]{64}", digest)):
+            raise ValueError(f"{ENGINE_PIN_PATH} 的 release 或 primary_image.digest 格式不符")
+    except ValueError as exc:
+        raise ValueError(f"無法讀取候選提交 {sha} 的版本基準：{exc}") from exc
+    return CandidateBaseline(max(migrations), release, digest)
+
+
+def tool_state():
+    """回傳工具工作樹的 HEAD 與是否有未提交修改。工具不在工作樹根目錄時，HEAD 不能代表工具版本。"""
+    try:
+        top, sha = git_query("rev-parse", "--show-toplevel", "HEAD").decode().splitlines()
+        if Path(top).resolve() != shared.ROOT.resolve():
+            raise ValueError(f"{shared.ROOT} 不是 Git 工作樹的根目錄")
+        return {"tool_sha": sha, "tool_dirty": bool(git_query("status", "--porcelain", "--untracked-files=normal"))}
+    except ValueError as exc:
+        raise ValueError(f"無法取得工具版本：{exc}") from exc
 
 
 REQUIRED_REFS = {
@@ -2437,7 +2498,7 @@ def check_holdout_thresholds(report, comparable):
     return issues
 
 
-def check_holdout(receipt, refs, simulated):
+def check_holdout(receipt, refs, simulated, baseline):
     report = receipt.get("holdout_report")
     if not isinstance(report, dict) or report.keys() | {"thresholds"} != {
         "holdout_ref", "image_digest_ref", "schema_version", "data_source", "coverage", "thresholds",
@@ -2451,16 +2512,16 @@ def check_holdout(receipt, refs, simulated):
             or report["holdout_ref"] == report["image_digest_ref"]):
         issues.append("holdout_ref_mismatch")
 
-    pin = RAGFLOW_V1_1_0_PIN
     source = report["data_source"]
     dataset = source.get("annotations_dataset_id") if isinstance(source, dict) else None
     if not shared.present(dataset) or not exact_snapshot(
         source, annotations_dataset_id=dataset, observations_run_id=receipt.get("run_id"),
         annotations_source_kind="synthetic" if simulated else "human_labeled",
         observations_source_kind="synthetic" if simulated else "recorded_ragflow",
-        expected_engine_release=pin.release, expected_engine_image_digest=pin.image_digest,
-        observed_engine_release=None if simulated else pin.release,
-        observed_engine_image_digest=None if simulated else pin.image_digest,
+        expected_engine_release=baseline.engine_release,
+        expected_engine_image_digest=baseline.engine_image_digest,
+        observed_engine_release=None if simulated else baseline.engine_release,
+        observed_engine_image_digest=None if simulated else baseline.engine_image_digest,
     ):
         issues.append("invalid_holdout_source")
 
@@ -2550,7 +2611,7 @@ def check_adoption_review(receipt, refs):
 def check_ragflow(receipt, refs, simulated):
     names = (*RAGFLOW_DRILLS, "adoption_review")
     values = list(refs.values())
-    issues = check_holdout(receipt, refs, simulated)
+    issues = check_holdout(receipt, refs, simulated, candidate_baseline(receipt["candidate_sha"]))
     if not distinct_refs(refs, names) or any(values.count(refs[k]) > 1 for k in names if k in refs):
         issues.append("invalid_drill_ref")
     issues.extend(check_evidence_rows(receipt, "ragflow_drills", "drill", RAGFLOW_DRILLS, DRILL_FIELDS,
@@ -2716,28 +2777,24 @@ PINNED_COMPONENTS = {"model", "provider", "runtime"}
 FLOATING_VERSIONS = {"latest", "main", "master", "dev", "head", "stable", "nightly", "edge", "unknown"}
 
 
-def latest_migration():
-    return max(path.name.removesuffix(".up.sql") for path in (shared.ROOT / "db/migrations").glob("*.up.sql"))
-
-
-def valid_component_version(component, version, sha):
+def valid_component_version(component, version, sha, baseline):
     if not isinstance(version, str):
         return False
     if component in SCHEMA_COMPONENTS:
-        return version == latest_migration()
+        return version == baseline.migration
     if component == "media":
         return bool(re.fullmatch("[0-9a-f]{40}", version))
     if component == "ragflow":
-        return version == RAGFLOW_V1_1_0_PIN.image_digest
+        return version == baseline.engine_image_digest
     if component in PINNED_COMPONENTS:
         return (bool(re.fullmatch(r"(?=.*[0-9])[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}", version))
                 and not FLOATING_VERSIONS & set(re.split("[._:@/-]", version.lower())))
     return version == sha
 
 
-def check_component(row, receipt, refs):
+def check_component(row, receipt, refs, baseline):
     issues = check_row_claim(row, receipt, refs.get(row["component"]))
-    if not valid_component_version(row["component"], row["version"], receipt.get("candidate_sha")):
+    if not valid_component_version(row["component"], row["version"], receipt["candidate_sha"], baseline):
         issues.append("invalid_version")
     return issues
 
@@ -2745,8 +2802,9 @@ def check_component(row, receipt, refs):
 def check_operational(receipt, refs):
     names = REQUIRED_REFS["operational_acceptance_sha"]
     issues = [] if distinct_refs(refs, names) else ["invalid_component_ref"]
+    baseline = candidate_baseline(receipt["candidate_sha"])
     return issues + check_evidence_rows(receipt, "component_versions", "component", names, COMPONENT_FIELDS,
-                                        lambda row: check_component(row, receipt, refs))
+                                        lambda row: check_component(row, receipt, refs, baseline))
 
 
 def component_version(receipt, component):
@@ -3020,6 +3078,8 @@ def verify(sha, manifest):
     rows = shared.parse_evidence_json(manifest.read_bytes())
     directory = manifest.parent.resolve()
     common = shared.audit(rows, sha, directory, matrix)
+    candidate_baseline(sha)  # 即使沒有收據用到版本，讀不到候選提交也先停止。
+    tool = tool_state()
     by_id = {row["id"]: row for row in rows if isinstance(row, dict)
              and shared.present(row.get("id"))}
     scope = by_id.get("operational_acceptance_sha", {})
@@ -3063,7 +3123,7 @@ def verify(sha, manifest):
         if issues:
             gaps["release_matrix"] = issues
             checked.remove("release_matrix")
-    return {"candidate_sha": sha, "retirement_decision": decision,
+    return {"candidate_sha": sha, **tool, "retirement_decision": decision,
             "structure_complete": not gaps and not common["errors"],
             "mode": {"simulation": "simulation", "supplier_test": "supplier_test_claim",
                      "production": "production_claim"}.get(environment, "unknown")

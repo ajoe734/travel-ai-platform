@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 
 from scripts import verify_travel_voice as voice
-from voice_evidence_test import bundle, run, write
+from voice_evidence_test import SHA, bundle, run, write
 
 KEY = "real_channels"
 SOURCES = ("line", "web", "email", "pms", "notification", "payment")
@@ -179,7 +179,7 @@ def test_simulated_operations_in_provider_claim(tmp_path, receipt):
     simulated = json.loads((folder / f"{KEY}.json").read_text())
     receipt.update({k: simulated[k] for k in ("refs", "channel_operations")})
     write(tmp_path / f"{KEY}.json", receipt)
-    gaps = voice.verify("a" * 40, tmp_path / "rows.json")["gaps"]
+    gaps = voice.verify(SHA, tmp_path / "rows.json")["gaps"]
     assert set(gaps) == {KEY}
     for index in range(len(receipt["channel_operations"]["operations"])):
         assert f"operations[{index}].data_source_mismatch" in gaps[KEY]

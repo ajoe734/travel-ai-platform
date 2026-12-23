@@ -12,7 +12,9 @@ from scripts import full_v1_evidence as shared
 from scripts.ragflow_holdout import build_synthetic_holdout, evaluate_holdout
 from scripts import verify_travel_voice as voice
 
-SHA = "a" * 40
+# 淺層檢出也一定有 HEAD，不依賴特定歷史提交。
+SHA = subprocess.run(["git", "rev-parse", "HEAD"], cwd=shared.ROOT, check=True, capture_output=True,
+                     text=True).stdout.strip()
 KEYS = ("operational_acceptance_sha", "real_channels", "native_voice_media",
         "ragflow_measurements", "design_and_devices", "release_matrix", "canary_recovery")
 MEDIA_CLAIMS = {"phone": "sip_pbx", "webrtc": "webrtc"}
@@ -356,9 +358,10 @@ def design_and_devices(refs, binding, simulated):
 
 def component_versions(refs, binding):
     refs.update({name: str(uuid4()) for name in voice.REQUIRED_REFS["operational_acceptance_sha"]})
-    versions = dict(migration=voice.latest_migration(), db=voice.latest_migration(), media="b" * 40,
+    baseline = voice.candidate_baseline(SHA)
+    versions = dict(migration=baseline.migration, db=baseline.migration, media="b" * 40,
                     model="model-2026-11-01", provider="line-messaging-api-v2", runtime="python-3.12.3",
-                    ragflow=RAGFLOW_V1_1_0_PIN.image_digest)
+                    ragflow=baseline.engine_image_digest)
     return [dict({k: binding[k] for k in voice.CHANNEL_BINDING}, component=name, evidence_ref=refs[name],
                  version=versions.get(name, SHA), result="passed")
             for name in voice.REQUIRED_REFS["operational_acceptance_sha"]]
@@ -702,6 +705,7 @@ def run(path, code, sha=SHA):
 def test_structure_never_grants_acceptance(tmp_path, simulated):
     report = run(bundle(tmp_path, simulated), int(simulated))
     assert report["structure_complete"] and report["gaps"] == {}
+    assert report["candidate_sha"] == report["tool_sha"] == SHA and type(report["tool_dirty"]) is bool
     assert report["mode"] == ("simulation" if simulated else "supplier_test_claim")
 
 
@@ -740,9 +744,16 @@ def test_missing_files_and_version(tmp_path):
     assert "rows.json" in run(tmp_path / "rows.json", 2)
     path = bundle(tmp_path)
     assert "SHA" in run(path, 2, SHA[:12])
-    assert len(run(path, 1, "c" * 40)["gaps"]) == 19
+    assert "無法讀取候選提交 " + "c" * 40 in run(path, 2, "c" * 40)
     (tmp_path / "UCV-AT-002.json").unlink()
     assert "receipt_missing" in run(path, 1)["gaps"]["UCV-AT-002"]
+
+
+def test_receipts_for_another_version(tmp_path):
+    path = bundle(tmp_path)
+    for file in tmp_path.iterdir():
+        file.write_text(file.read_text().replace(SHA, "c" * 40))
+    assert len(run(path, 1)["gaps"]) == 19
 
 
 @pytest.mark.parametrize(("field", "value", "issue"), [
@@ -1025,14 +1036,18 @@ def test_malformed_section_values_are_rejected_without_crashing(tmp_path, key, c
         target[name] = original
 
 
-def test_section_rules_follow_product_contracts():
+def test_section_rules_follow_product_contracts(tmp_path, monkeypatch):
     # 工具本身不需資料庫套件，對照正式模組時才需要。
     pytest.importorskip("psycopg")
     from db.migrate import discover_migrations
     from services.application.offers import KINDS
     from services.ops import canary
 
-    assert voice.latest_migration() == repr(discover_migrations()[-1])
+    # 以工作樹的 migration 清單建立候選提交，核對選出的版本與正式模組一致。
+    root = tmp_path / "repo"
+    candidate = new_repo(root, baseline_files(repr(migration) for migration in discover_migrations()))
+    monkeypatch.setattr(shared, "ROOT", root)
+    assert voice.candidate_baseline(candidate).migration == repr(discover_migrations()[-1])
     assert {name for name, group in voice.RELEASE_ITEMS.items() if group == "services"} == {"agency", *KINDS}
     assert set(voice.ROLLOUT_CHANNELS) == canary.CANARY_CHANNELS
     assert {mode for mode, _ in voice.ROLLOUT_STEPS.values()} == canary.CANARY_MODES
@@ -1067,6 +1082,12 @@ def commit(root, files):
     return git(root, "rev-parse", "HEAD")
 
 
+def new_repo(root, files):
+    root.mkdir()
+    git(root, "init", "-q")
+    return commit(root, files)
+
+
 def baseline_files(migrations, release=RAGFLOW_V1_1_0_PIN.release, digest=RAGFLOW_V1_1_0_PIN.image_digest):
     return {**{f"db/migrations/{name}.{way}.sql": "" for name in migrations for way in ("up", "down")},
             ENGINE_PIN: json.dumps(dict(release=release, primary_image=dict(digest=digest)))}
@@ -1076,9 +1097,7 @@ def baseline_files(migrations, release=RAGFLOW_V1_1_0_PIN.release, digest=RAGFLO
 def repo(tmp_path, monkeypatch):
     """暫存 Git 庫的候選提交之後，工具版本另有一筆 migration 與不同的引擎版本。"""
     root = tmp_path / "repo"
-    root.mkdir()
-    git(root, "init", "-q")
-    candidate = commit(root, baseline_files(["0001_base", "0002_candidate"]))
+    candidate = new_repo(root, baseline_files(["0001_base", "0002_candidate"]))
     commit(root, baseline_files(["0001_base", "0002_candidate", "0003_tool"], "v9.9.9", "sha256:" + "9" * 64))
     monkeypatch.setattr(shared, "ROOT", root)
     monkeypatch.setattr(sys.modules[__name__], "SHA", candidate)
@@ -1103,8 +1122,107 @@ def test_schema_version_follows_candidate_commit(tmp_path, repo, version, valid)
         for row in data["component_versions"]:
             if row["component"] in ("migration", "db"):
                 row["version"] = version
-            if row["component"] == "ragflow":
-                row["version"] = RAGFLOW_V1_1_0_PIN.image_digest
 
     assert evidence_gaps(tmp_path, key, change) == ({} if valid else {
         key: [position(key, name) + "invalid_version" for name in ("migration", "db")]})
+
+
+@pytest.mark.parametrize(("release", "digest"), [
+    ("v1.2.0", RAGFLOW_V1_1_0_PIN.image_digest), (RAGFLOW_V1_1_0_PIN.release, "sha256:" + "2" * 64)])
+def test_engine_pin_follows_candidate_commit(tmp_path, repo, monkeypatch, release, digest):
+    # 工具工作樹的引擎版本不同，仍以候選提交核對。
+    holdout, operational = "ragflow_measurements", "operational_acceptance_sha"
+    assert evidence_gaps(tmp_path, holdout) == {}
+    # 換成引擎版本不同的候選提交。計分報告仍是舊版本，兩份收據各自列出不符。
+    monkeypatch.setattr(sys.modules[__name__], "SHA", commit(repo, baseline_files(["0001_base"], release, digest)))
+    assert evidence_gaps(tmp_path, holdout) == {holdout: ["invalid_holdout_source"]}
+
+    def rescore(data):
+        report = data["holdout_report"]
+        source = {**report["data_source"], **{f"{kind}_engine_release": release for kind in ("expected", "observed")},
+                  **{f"{kind}_engine_image_digest": digest for kind in ("expected", "observed")}}
+        # 各指標都附同一份來源，須一併替換。
+        replaced = json.loads(json.dumps(report), object_hook=lambda item: (
+            source if item == report["data_source"] else item))
+        data["holdout_report"] = replaced
+        data["refs"].update({k: voice.holdout_measurement_ref(k, replaced) for k in voice.HOLDOUT_MEASUREMENTS})
+
+    assert evidence_gaps(tmp_path, holdout, rescore) == {}
+
+    def tool_digest(data):
+        next(row for row in data["component_versions"] if row["component"] == "ragflow")["version"] = (
+            "sha256:" + "9" * 64)
+
+    assert evidence_gaps(tmp_path, operational, tool_digest)[operational] == [
+        position(operational, "ragflow") + "invalid_version"]
+
+
+PIN = json.loads(baseline_files([])[ENGINE_PIN])
+
+
+@pytest.mark.parametrize(("files", "reason"), [
+    ({ENGINE_PIN: json.dumps(PIN)}, "db/migrations 沒有 .up.sql"),
+    ({"db/migrations/0001_base.up.sql": ""}, ENGINE_PIN),
+    *(({"db/migrations/0001_base.up.sql": "", ENGINE_PIN: text}, reason) for text, reason in (
+        ("{", ""), ("[]", "缺少 release"), (json.dumps(dict(PIN, primary_image=None)), "缺少 release"),
+        (json.dumps(dict(PIN, release=" ")), "格式不符"),
+        (json.dumps(dict(PIN, primary_image=dict(digest="latest"))), "格式不符"))),
+])
+def test_unreadable_candidate_never_falls_back_to_tool_tree(tmp_path, repo, files, reason):
+    candidate = commit(repo, files)
+    commit(repo, baseline_files(["0001_base", "0002_candidate"]))  # 工具工作樹的基準檔完整可讀。
+    write(tmp_path / "rows.json", [])
+    with pytest.raises(ValueError, match=f"無法讀取候選提交 {candidate} 的版本基準：.*{reason}"):
+        voice.verify(candidate, tmp_path / "rows.json")
+
+
+def test_candidate_must_be_an_existing_commit(tmp_path, repo):
+    write(tmp_path / "rows.json", [])
+    for sha in ("c" * 40, git(repo, "rev-parse", f"{SHA}^{{tree}}")):
+        with pytest.raises(ValueError, match=f"無法讀取候選提交 {sha} 的版本基準"):
+            voice.verify(sha, tmp_path / "rows.json")
+
+
+def test_report_separates_candidate_and_tool_versions(tmp_path, repo):
+    write(tmp_path / "rows.json", [])
+
+    def versions():
+        report = voice.verify(SHA, tmp_path / "rows.json")
+        return report["candidate_sha"], report["tool_sha"], report["tool_dirty"]
+
+    tool = git(repo, "rev-parse", "HEAD")
+    assert tool != SHA
+    assert versions() == (SHA, tool, False)
+    (repo / "untracked.py").write_text("")
+    assert versions() == (SHA, tool, True)
+    (repo / "untracked.py").unlink()
+    (repo / ENGINE_PIN).write_text("{}")
+    assert versions() == (SHA, tool, True)
+    git(repo, "add", "-A")
+    assert versions() == (SHA, tool, True)
+
+
+def test_tool_outside_worktree_root_has_no_version(tmp_path, repo, monkeypatch):
+    write(tmp_path / "rows.json", [])
+    monkeypatch.setattr(shared, "ROOT", repo / "db")
+    with pytest.raises(ValueError, match="無法取得工具版本：.*不是 Git 工作樹的根目錄"):
+        voice.verify(SHA, tmp_path / "rows.json")
+
+
+def test_git_environment_cannot_redirect_queries(tmp_path, repo, monkeypatch):
+    write(tmp_path / "rows.json", [])
+    expected = voice.verify(SHA, tmp_path / "rows.json")
+    new_repo(tmp_path / "other", {"other": ""})
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "other/.git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "other"))
+    voice.candidate_baseline.cache_clear()
+    assert voice.verify(SHA, tmp_path / "rows.json") == expected
+
+
+def test_newer_tool_still_lists_named_gaps(tmp_path, repo):
+    def reject(data):
+        data["design_review"]["receipt"]["review"]["conclusion"] = "accepted with conditions"
+
+    assert evidence_gaps(tmp_path, "design_and_devices", reject) == {"design_and_devices": ["unaccepted_design"]}
+    assert evidence_gaps(tmp_path, "ragflow_measurements", lambda data: data.pop("ragflow_drills")) == {
+        "ragflow_measurements": [f"missing_drill_{name}" for name in voice.RAGFLOW_DRILLS]}
