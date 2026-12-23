@@ -188,6 +188,7 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 1. 簽出 merge SHA 的乾淨工作樹。以 `component_versions` 固定 migration、部署元件、模型、供應商、Gateway 與 RAGFlow 映像，版本不符就停止。
 2. 逐項取得測試租戶與帳號的書面授權，才可在隔離租戶實測渠道、語音、檢索、設計及實機操作。每列保存去識別收據。設計審查的 `design_review.receipt.review.conclusion` 照審查者的實際結論填寫，只有確實核准才填 `accepted`，大小寫與內容須完全相同。退回、附條件核准或其他文字會列為 `unaccepted_design`，須待條件解除並重新審查後才可改填。一般設計交付清單的結論仍可用自由文字，但不能直接當作驗收收據。
 3. 以同一版本重驗發布矩陣。`release_items` 逐列填實際層級，未執行、模擬或只到資料庫的項目照實填寫，工具會列為缺件。
+   `ragflow_measurements` 須先由核准人決定門檻，再以 `--thresholds` 計分並摘錄報告。四項演練各留一筆獨立證據。`pending_threshold_*` 與 `pending_adoption_review` 表示仍待人員決定，不得自行填值消除。欄位與通過條件見 [holdout 契約第 3.7 節](../../specs/full_v1/source_context/ragflow-holdout.md)。
 4. 前六項沒有缺件後，另取核准，再依第 2 節對單一租戶渠道放量，並依第 4 節演練停寫、核對、還原、回退與再啟用。結果填入 `rollout_steps`。工具不判定核准是否晚於前六項，由核准人核對前六項報告。
 5. 執行下列命令。退出 1 時，`gaps` 逐鍵列出缺件，補齊後重跑，不得改寫結果來通過。
 
@@ -202,7 +203,7 @@ python3 scripts/verify_travel_voice.py "$MERGE_SHA" evidence/rows.json
 | `operational_acceptance_sha` | 待驗 | merge SHA 的部署紀錄，以及模型、供應商與執行環境版本 |
 | `real_channels` | 待驗 | LINE、Web、Email、PMS、通知、金流的測試帳號與授權，OTA 是否適用的決定 |
 | `native_voice_media` | 待驗 | DRTS Gateway 部署、測試門號或 SIP-PBX、WebRTC 撥測與錄音授權 |
-| `ragflow_measurements` | 待驗 | RAGFlow 實機與人工標註的多語多格式 holdout |
+| `ragflow_measurements` | 待驗 | RAGFlow 實機與人工標註的 holdout（語言、文件格式各至少兩種），更新、撤回、故障降級、備份復原四項演練，以及待決的十項門檻與採用審查 |
 | `design_and_devices` | 待驗 | Google 設計成果、審查紀錄與實機操作 |
 | `release_matrix` | 待驗 | 同版 60 列 V1、12 列 UCV、功能群、服務、故障與負向結果 |
 | `canary_recovery` | 待驗 | 前六項完成後的另行核准、遙測收集器與單一渠道演練 |

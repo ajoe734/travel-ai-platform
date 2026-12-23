@@ -1,10 +1,17 @@
 """VOICE-E2E-TRAVEL-01 的 RAGFlow 收據。所有申報均為本機合成。"""
+from copy import deepcopy
+from dataclasses import fields
 import json
+import random
+from uuid import uuid4
 
 import pytest
 
-from scripts.ragflow_holdout import build_synthetic_holdout, evaluate_holdout
+from connectors.ragflow.retrieval import RetrievalOutcome
+from scripts import verify_travel_voice as voice
+from scripts.ragflow_holdout import THRESHOLD_METRICS, build_synthetic_holdout, evaluate_holdout
 from scripts.verify_travel_voice import holdout_measurement_ref, valid_latency
+import voice_evidence_test
 from voice_evidence_test import bundle, holdout_report, run, write
 
 KEY = "ragflow_measurements"
@@ -153,6 +160,19 @@ def section(receipt, path):
     return receipt["holdout_report"][group][key]
 
 
+def adopt(receipt, **bounds):
+    """改寫合成門檻，讓案例只剩待測的規則。"""
+    receipt["holdout_report"]["thresholds"].update(bounds)
+
+
+RANKED = ("recall_at_k", "precision_at_k", "ndcg_at_k")
+
+
+def set_rank_metric(receipt, name, k, total):
+    metric = receipt["holdout_report"]["retrieval_metrics"][name][k]
+    metric.update(numerator_sum=total, value=total / metric["denominator"])
+
+
 @pytest.mark.parametrize("path", [MRR, CITATION, LATENCY, COST, HITS,
                                   ABSTENTION, CONFLICT, LAG, RESOURCES])
 def test_detached_metric_source(tmp_path, receipt, path):
@@ -274,6 +294,7 @@ def test_citation_count_bounds_allow_overlap(tmp_path, receipt, total):
     quality = section(receipt, CITATION)
     quality.update(numerator=0, value=0.0, duplicate_citation_count=total - 1,
                    ungrounded_citation_count=total)
+    adopt(receipt, min_citation_correctness=0)
     rebind(receipt)
     write(tmp_path / f"{KEY}.json", receipt)
     assert run(tmp_path / "rows.json", 0)["structure_complete"]
@@ -309,6 +330,12 @@ def test_mrr_within_one_hit_after_rebinding(tmp_path, receipt, total):
     section(receipt, HITS)["retrieval_total_hits"] = 1
     mrr = section(receipt, MRR)
     mrr.update(numerator_sum=total, value=total / mrr["denominator"])
+    # 唯一命中落在第 1/total 名，截點指標須對應同一筆命中。
+    for k in ("1", "3", "5"):
+        found = float(total > 0 and 1 / total <= int(k))
+        for name, value in zip(RANKED, (found, found / int(k), found)):
+            set_rank_metric(receipt, name, k, value)
+    adopt(receipt, min_mrr=0, min_recall_at_k={"3": 0}, min_precision_at_k={"1": 0}, min_ndcg_at_k={"3": 0})
     rebind(receipt)
     write(tmp_path / f"{KEY}.json", receipt)
     result = run(tmp_path / "rows.json", 0)
@@ -533,7 +560,7 @@ def test_index_lag_quantile_order(tmp_path, receipt, p50, p95, high):
 
 
 @pytest.mark.parametrize("path,update", [
-    # 低比率、零用量與極端延遲仍合乎契約，合格門檻待決，收證工具不代為判定。
+    # 低比率、零用量與極端用量仍合乎契約，是否合格只看收據記錄的門檻。
     (ABSTENTION, dict(numerator=0, value=0.0)),
     (CONFLICT, dict(numerator=0, value=0.0)),
     (LAG, dict(sample_count=1, p50_ms=0, p95_ms=0, max_ms=0)),
@@ -541,6 +568,7 @@ def test_index_lag_quantile_order(tmp_path, receipt, p50, p95, high):
 ])
 def test_consistent_values_do_not_imply_threshold(tmp_path, receipt, path, update):
     section(receipt, path).update(update)
+    adopt(receipt, min_abstention_rate=0, min_conflict_detection_rate=0)
     rebind(receipt)
     write(tmp_path / f"{KEY}.json", receipt)
     result = run(tmp_path / "rows.json", 0)
@@ -572,7 +600,329 @@ def test_scored_failures_keep_consistent_counts(tmp_path):
     assert section(receipt, ABSTENTION)["false_abstention_count"] == 1
     assert section(receipt, CONFLICT)["numerator"] == 0
     assert section(receipt, CONFLICT)["false_positive_count"] == 1
+    adopt(receipt, min_abstention_rate=0, min_conflict_detection_rate=0)
     rebind(receipt)
     write(tmp_path / f"{KEY}.json", receipt)
     result = run(rows, 1)
     assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+# 以下為多語多格式、門檻、四項演練與採用審查。修正前的工具不讀取這些內容，缺少時仍會通過。
+DRILLS = ("update", "withdrawal", "outage", "restore")
+PENDING_THRESHOLDS = ["pending_threshold_" + key for key in THRESHOLD_METRICS]
+
+
+def reject_only(tmp_path, receipt, *issues):
+    """重新綁定摘錄後，確認缺件只來自指定原因。"""
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 1)
+    assert set(result["gaps"]) == {KEY} and KEY not in result["structurally_valid"]
+    assert sorted(result["gaps"][KEY]) == sorted(issues)
+
+
+def test_receipt_without_new_evidence_lists_every_gap(tmp_path, receipt):
+    """這是修正前可通過的收據內容。"""
+    report = receipt["holdout_report"]
+    del report["thresholds"], report["coverage"]["language"], report["coverage"]["document_type"]
+    for name in (*DRILLS, "adoption_review"):
+        del receipt["refs"][name]
+    del receipt["ragflow_drills"], receipt["adoption_review"]
+    reject_only(tmp_path, receipt, "missing_holdout_language", "missing_holdout_document_type",
+                "missing_holdout_thresholds", *PENDING_THRESHOLDS, "pending_adoption_review",
+                *("missing_drill_" + name for name in DRILLS),
+                *("missing_ref_" + name for name in (*DRILLS, "adoption_review")))
+
+
+@pytest.mark.parametrize("field,value", [("language", "en"), ("document_type", "pdf")])
+def test_single_kind_scored_by_holdout(tmp_path, monkeypatch, field, value):
+    """由正式計分器對單一語言或單一格式的標註集計分，其他內容均有效。"""
+    def uniform():
+        annotations, observations = build_synthetic_holdout()
+        for case in annotations["cases"]:
+            case[field] = value
+        return annotations, observations
+
+    monkeypatch.setattr(voice_evidence_test, "build_synthetic_holdout", uniform)
+    result = run(bundle(tmp_path), 1)
+    assert result["gaps"] == {KEY: ["insufficient_holdout_" + field]}
+
+
+@pytest.mark.parametrize("field", ["language", "document_type"])
+def test_distribution_counts(tmp_path, receipt, field):
+    coverage = receipt["holdout_report"]["coverage"]
+    original = coverage[field]
+    assert sum(original.values()) == coverage["complete_queries"] == 12
+    first = next(iter(original))
+    for counts, issues in (
+        (dict(original, **{first: original[first] + 1}), [f"holdout_{field}_count_mismatch"]),
+        ({}, ["insufficient_holdout_" + field, f"holdout_{field}_count_mismatch"]),
+        *((value, ["invalid_holdout_" + field]) for value in (
+            None, [], "zh-TW", dict(original, other=1), *(dict(original, **{first: count})
+                                                         for count in (0, -1, True, 1.0, "1", None)))),
+    ):
+        coverage[field] = counts
+        reject_only(tmp_path, receipt, *issues)
+    del coverage[field]
+    reject_only(tmp_path, receipt, "missing_holdout_" + field)
+
+
+@pytest.mark.parametrize("key", THRESHOLD_METRICS)
+def test_missing_threshold_is_pending(tmp_path, receipt, key):
+    del receipt["holdout_report"]["thresholds"][key]
+    reject_only(tmp_path, receipt, "pending_threshold_" + key)
+
+
+def test_empty_thresholds_are_pending(tmp_path, receipt):
+    receipt["holdout_report"]["thresholds"] = {}
+    reject_only(tmp_path, receipt, *PENDING_THRESHOLDS)
+
+
+def test_threshold_without_cutoff_is_pending(tmp_path, receipt):
+    adopt(receipt, min_recall_at_k={})
+    reject_only(tmp_path, receipt, "pending_threshold_min_recall_at_k")
+
+
+def assert_complete(tmp_path, receipt):
+    rebind(receipt)
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 0)
+    assert result["structure_complete"] and result["external_acceptance"] == "external_pending"
+
+
+# 合成摘錄的實際值。門檻等於實際值時達標，再嚴一點就未達，gate 申報通過也不採信。
+@pytest.mark.parametrize("key,name,met,failed", [
+    ("min_recall_at_k", "min_recall_at_k[1]", {"1": 0.875}, {"1": 0.876}),
+    ("min_precision_at_k", "min_precision_at_k[1]", {"1": 1}, None),
+    ("max_p95_latency_ms", "max_p95_latency_ms", 329, 328.9),
+    ("max_index_lag_p95_ms", "max_index_lag_p95_ms", 1560, 1559.9),
+    ("max_cost_per_1k_queries_usd", "max_cost_per_1k_queries_usd", 2.5, 2.4),
+])
+def test_threshold_boundary(tmp_path, receipt, key, name, met, failed):
+    adopt(receipt, **{key: met})
+    assert_complete(tmp_path, receipt)
+    if failed is not None:
+        adopt(receipt, **{key: failed})
+        reject_only(tmp_path, receipt, "threshold_failed_" + name)
+
+
+@pytest.mark.parametrize("path,key", [(CITATION, "min_citation_correctness"), (ABSTENTION, "min_abstention_rate"),
+                                      (CONFLICT, "min_conflict_detection_rate")])
+def test_failed_answer_threshold(tmp_path, receipt, path, key):
+    section(receipt, path).update(numerator=0, value=0.0)
+    reject_only(tmp_path, receipt, "threshold_failed_" + key)
+
+
+def test_failed_rank_thresholds(tmp_path, receipt):
+    # 半數查詢的第一筆相關命中移到第 2 名以後，其餘不變。
+    for name in RANKED:
+        set_rank_metric(receipt, name, "1", 4.0)
+    set_rank_metric(receipt, "ndcg_at_k", "3", 6.0)
+    mrr = section(receipt, MRR)
+    mrr.update(numerator_sum=6.0, value=0.75)
+    reject_only(tmp_path, receipt, "threshold_failed_min_mrr", "threshold_failed_min_precision_at_k[1]",
+                "threshold_failed_min_ndcg_at_k[3]")
+
+
+def test_threshold_cutoff_outside_excerpt(tmp_path, receipt):
+    adopt(receipt, min_recall_at_k={"3": 0.8, "10": 0})
+    reject_only(tmp_path, receipt, "unverified_threshold_min_recall_at_k[10]")
+
+
+@pytest.mark.parametrize("thresholds", [
+    None, [], "none", {"min_f1": 0.5}, {"min_mrr": True}, {"min_mrr": 1.1}, {"min_mrr": -0.1}, {"min_mrr": "0.8"},
+    {"min_mrr": None}, {"max_p95_latency_ms": 10 ** 400}, {"min_recall_at_k": 0.8}, {"min_recall_at_k": {"0": 0.8}},
+    {"min_recall_at_k": {"²": 0.8}},
+])
+def test_invalid_thresholds(tmp_path, receipt, thresholds):
+    receipt["holdout_report"]["thresholds"] = thresholds
+    reject_only(tmp_path, receipt, "invalid_holdout_thresholds")
+
+
+def check(receipt):
+    """直接呼叫收證規則，供大量反例使用，正式命令列另由其他案例執行。"""
+    rebind(receipt)
+    return voice.check_ragflow(receipt, receipt["refs"], receipt["environment"] == "simulation")
+
+
+@pytest.mark.parametrize("name", RANKED)
+def test_rank_metric_contradiction(receipt, name):
+    assert check(receipt) == []
+    metrics = receipt["holdout_report"]["retrieval_metrics"]
+    changes = [{field: value} for field, value in (
+        ("denominator", 7), ("value", 0.123), ("numerator_sum", True), ("numerator_sum", None),
+        ("evaluated_query_ids", []), ("excluded_no_answer_query_ids", []), ("data_source", {}), ("extra", 1))]
+    # 比率與加總一致，但超過樣本數、為負，或與其他兩項不能同時成立。
+    changes += [dict(numerator_sum=total, value=total / 8) for total in (8.1, -1.0, 0.0)]
+    for change in changes:
+        original = deepcopy(metrics[name]["3"])
+        metrics[name]["3"].update(change)
+        assert "invalid_holdout_metrics" in check(receipt), change
+        metrics[name]["3"] = original
+    for cutoffs in ({}, None, [], {"3": metrics[name]["3"]}, {"0": metrics[name]["3"]}):
+        original, metrics[name] = metrics[name], cutoffs
+        assert "invalid_holdout_metrics" in check(receipt), cutoffs
+        metrics[name] = original
+    del metrics[name]
+    assert "invalid_holdout_metrics" in check(receipt)
+
+
+def test_rank_metrics_are_jointly_possible(receipt):
+    metrics = receipt["holdout_report"]["retrieval_metrics"]
+    original = deepcopy(metrics)
+    set_rank_metric(receipt, "recall_at_k", "5", 7.5)  # 截點變大，召回率不會下降。
+    assert "invalid_holdout_metrics" in check(receipt)
+    metrics.update(deepcopy(original))
+    metrics["mrr"].update(numerator_sum=4.0, value=0.5)  # precision@1 為 1 時，mrr 必為 1。
+    assert "invalid_holdout_metrics" in check(receipt)
+    metrics.update(deepcopy(original))
+    hits = section(receipt, HITS)
+    hits["retrieval_total_hits"] = 9  # precision@3、@5 合計 10 筆相關命中。
+    assert "invalid_holdout_metrics" in check(receipt)
+    hits["retrieval_total_hits"] = 10
+    assert check(receipt) == []
+
+
+def test_scored_reports_are_always_consistent():
+    """正式計分器產生的摘錄不得被一致性規則誤拒，涵蓋漏命中、錯序、重複與跳號。"""
+    choose = random.Random(27)
+    for _ in range(300):
+        annotations, observations = build_synthetic_holdout()
+        for row in observations["observations"]:
+            hits = row["retrieval"]["hits"]
+            choose.shuffle(hits)
+            hits = hits[choose.randrange(2):] + choose.sample(hits, choose.randrange(len(hits) + 1))
+            rank = 0
+            for index, hit in enumerate(hits):
+                rank += choose.randint(1, 3)
+                hits[index] = dict(hit, rank=rank)
+            row["retrieval"]["hits"] = hits
+        report = evaluate_holdout(annotations, observations, ks=choose.sample(range(1, 12), 3))
+        excerpt = dict(report, retrieval_metrics={k: report["retrieval_metrics"][k] for k in ("mrr", *RANKED)},
+                       telemetry_metrics={k: report["telemetry_metrics"][k] for k in (
+                           "query_latency_ms", "cost_per_1k_queries", "index_update_lag_ms", "resources")})
+        assert voice.valid_holdout_metrics(excerpt, 12, report["data_source"])
+
+
+def drill(receipt, name):
+    index = DRILLS.index(name)
+    assert receipt["ragflow_drills"][index]["drill"] == name
+    return receipt["ragflow_drills"][index], f"ragflow_drills[{index}]."
+
+
+@pytest.mark.parametrize("name", DRILLS)
+def test_missing_or_duplicate_drill(tmp_path, receipt, name):
+    row, _ = drill(receipt, name)
+    receipt["ragflow_drills"].append(deepcopy(row))
+    reject_only(tmp_path, receipt, "duplicate_drill_" + name)
+    receipt["ragflow_drills"] = [r for r in receipt["ragflow_drills"] if r["drill"] != name]
+    reject_only(tmp_path, receipt, "missing_drill_" + name)
+
+
+@pytest.mark.parametrize("name", DRILLS)
+def test_drill_claim(receipt, name):
+    row, prefix = drill(receipt, name)
+    for field, value, issue in (
+        ("tenant_id", "tenant-b", "tenant_id_mismatch"), ("environment", "production", "environment_mismatch"),
+        ("run_id", "run-2", "run_id_mismatch"), ("candidate_sha", "c" * 40, "candidate_sha_mismatch"),
+        ("data_source", "fixture", "data_source_mismatch"), ("evidence_ref", str(uuid4()), "evidence_ref_mismatch"),
+        ("evidence_ref", receipt["refs"]["adoption_review"], "evidence_ref_mismatch"),
+        *(("result", result, "result_" + result) for result in ("failed", "skipped", "not_run", "external_pending")),
+        ("result", "ok", "invalid_result"), ("waived", True, "unexpected_field"),
+        *(("checked_count", count, "invalid_checked_count") for count in (0, -1, True, 1.0, "1", None)),
+        *(("observed", value, "invalid_observed") for value in (None, {}, [], dict(row["observed"], extra=1))),
+    ):
+        original = dict(row)
+        row[field] = value
+        assert check(receipt) == [prefix + issue], (field, value)
+        row.clear()
+        row.update(original)
+    for field in sorted(voice.DRILL_FIELDS - {"drill"}):
+        value = row.pop(field)
+        assert check(receipt) == [prefix + "missing_" + field]
+        row[field] = value
+
+
+@pytest.mark.parametrize("name,field,value,issue", [
+    ("update", "cited_revision", 1, "cited_revision_mismatch"),
+    ("update", "previous_revision", 2, "revision_not_advanced"),
+    ("update", "superseded_hits", 1, "invalid_observed"), ("update", "superseded_hits", False, "invalid_observed"),
+    ("update", "current_revision", "2", "invalid_observed"), ("update", "previous_revision", 0, "invalid_observed"),
+    ("withdrawal", "withdrawn_hits", 1, "invalid_observed"), ("withdrawal", "withdrawn_hits", None, "invalid_observed"),
+    ("outage", "status", "SUCCEEDED", "invalid_observed"), ("outage", "fallback_used", True, "invalid_observed"),
+    ("outage", "fallback_used", 0, "invalid_observed"),
+    ("restore", "restored_documents", 11, "document_count_mismatch"),
+    ("restore", "expected_documents", 0, "invalid_observed"), ("restore", "cross_tenant_hits", 1, "invalid_observed"),
+])
+def test_drill_observation(tmp_path, receipt, name, field, value, issue):
+    row, prefix = drill(receipt, name)
+    row["observed"][field] = value
+    reject_only(tmp_path, receipt, prefix + issue)
+
+
+@pytest.mark.parametrize("name", (*DRILLS, "adoption_review"))
+def test_drill_and_review_refs_are_independent(receipt, name):
+    row = receipt["adoption_review"] if name == "adoption_review" else drill(receipt, name)[0]
+    other = "withdrawal" if name == "update" else "update"
+    shared_ref = str(uuid4())
+    receipt["refs"]["holdout"] = receipt["holdout_report"]["holdout_ref"] = shared_ref
+    assert check(receipt) == []  # 評測引用本身可用 UUIDv4，但不得兼作演練證據。
+    for value in ("arbitrary", receipt["refs"][other], shared_ref):
+        receipt["refs"][name] = row["evidence_ref"] = value
+        assert check(receipt) == ["invalid_drill_ref"]
+
+
+def test_adoption_review_is_pending(tmp_path, receipt):
+    review = receipt["adoption_review"]
+    for conclusion in ("rejected", "pending", "accepted with conditions", "Accepted", " accepted", "", None, True):
+        review["conclusion"] = conclusion
+        assert check(receipt) == ["pending_adoption_review.unaccepted_conclusion"]
+    reject_only(tmp_path, receipt, "pending_adoption_review.unaccepted_conclusion")
+    for value in (None, [], "accepted"):
+        receipt["adoption_review"] = value
+        assert check(receipt) == ["pending_adoption_review"]
+    del receipt["adoption_review"]
+    reject_only(tmp_path, receipt, "pending_adoption_review")
+
+
+def test_adoption_review_fields(receipt):
+    review = receipt["adoption_review"]
+    for field in sorted(voice.ADOPTION_REVIEW_FIELDS):
+        value = review.pop(field)
+        assert check(receipt) == ["pending_adoption_review.missing_" + field]
+        review[field] = value
+    for field, value, issue in (
+        ("reviewer", "王小明", "invalid_reviewer"), ("reviewer", None, "invalid_reviewer"),
+        ("evidence_ref", str(uuid4()), "evidence_ref_mismatch"), ("run_id", "run-2", "run_id_mismatch"),
+        ("candidate_sha", "c" * 40, "candidate_sha_mismatch"), ("tenant_id", "tenant-b", "tenant_id_mismatch"),
+        ("waived", True, "unexpected_field"),
+    ):
+        original = dict(review)
+        review[field] = value
+        assert check(receipt) == ["pending_adoption_review." + issue]
+        review.clear()
+        review.update(original)
+
+
+def test_malformed_values_are_rejected_without_crashing(receipt):
+    assert check(receipt) == []
+    report = receipt["holdout_report"]
+    targets = [(receipt, "ragflow_drills"), *((receipt["ragflow_drills"], index) for index in range(4)),
+               *((row, name) for row in receipt["ragflow_drills"] for name in row),
+               (receipt, "adoption_review"), *((receipt["adoption_review"], name) for name in receipt["adoption_review"]),
+               (report, "coverage"), (report, "thresholds"),
+               *((group, name) for group in (report["coverage"], report["thresholds"], report["retrieval_metrics"])
+                 for name in group),
+               *((receipt["refs"], name) for name in receipt["refs"] if name not in MEASUREMENTS)]
+    for target, name in targets:
+        original = target[name]
+        for value in (None, True, 1.5, "", [], {}, ["x"], {"a": 1}, [[]]):
+            if value == original:
+                continue  # 完整樣本的缺測清單原本就是空陣列。
+            target[name] = value
+            assert check(receipt), (name, value)
+        target[name] = original
+
+
+def test_outage_fields_follow_retrieval_outcome():
+    assert set(voice.RAGFLOW_DRILLS["outage"][1]) <= {field.name for field in fields(RetrievalOutcome)}

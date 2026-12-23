@@ -381,6 +381,13 @@ def rollout_steps(refs, binding):
             for hour, (step, (mode, observed)) in enumerate(voice.ROLLOUT_STEPS.items())]
 
 
+# 只供測試比對，不是採用的門檻。
+THRESHOLDS = dict(min_recall_at_k={"3": 0.8}, min_precision_at_k={"1": 0.8}, min_ndcg_at_k={"3": 0.8},
+                  min_mrr=0.8, min_citation_correctness=0.8, min_abstention_rate=0.8,
+                  min_conflict_detection_rate=0.8, max_p95_latency_ms=1000, max_index_lag_p95_ms=5000,
+                  max_cost_per_1k_queries_usd=10)
+
+
 def holdout_report(refs, run_id, simulated):
     # 僅在測試中模擬供應商申報格式，兩條路徑都使用正式離線計分器。
     annotations, observations = build_synthetic_holdout()
@@ -389,17 +396,32 @@ def holdout_report(refs, run_id, simulated):
         annotations.update(source_kind="human_labeled", dataset_id="dataset-a")
         observations.update(source_kind="recorded_ragflow", engine=dict(
             release=RAGFLOW_V1_1_0_PIN.release, image_digest=RAGFLOW_V1_1_0_PIN.image_digest))
-    report = evaluate_holdout(annotations, observations, require_pinned_engine=True)
-    excerpt = {k: report[k] for k in ("schema_version", "data_source", "coverage", "gate",
+    report = evaluate_holdout(annotations, observations, thresholds=THRESHOLDS, require_pinned_engine=True)
+    excerpt = {k: report[k] for k in ("schema_version", "data_source", "coverage", "thresholds", "gate",
                                       "isolation_metrics")}
     excerpt.update(holdout_ref=refs["holdout"], image_digest_ref=refs["image_digest"],
-                   retrieval_metrics={"mrr": report["retrieval_metrics"]["mrr"]},
+                   retrieval_metrics={k: report["retrieval_metrics"][k]
+                                      for k in ("mrr", "recall_at_k", "precision_at_k", "ndcg_at_k")},
                    answer_metrics=report["answer_metrics"],
                    telemetry_metrics={k: report["telemetry_metrics"][k]
                                       for k in ("query_latency_ms", "cost_per_1k_queries",
                                                 "index_update_lag_ms", "resources")})
     refs.update({k: voice.holdout_measurement_ref(k, excerpt) for k in voice.HOLDOUT_MEASUREMENTS})
     return excerpt
+
+
+def ragflow_adoption(refs, binding):
+    # 只組出申報格式，沒有執行演練，也沒有採用決定。
+    refs.update({name: str(uuid4()) for name in (*voice.RAGFLOW_DRILLS, "adoption_review")})
+    common = {k: binding[k] for k in voice.CHANNEL_BINDING}
+    observed = dict(update=dict(previous_revision=1, current_revision=2, cited_revision=2, superseded_hits=0),
+                    withdrawal=dict(withdrawn_hits=0), outage=dict(status="UNKNOWN", fallback_used=False),
+                    restore=dict(expected_documents=12, restored_documents=12, cross_tenant_hits=0))
+    return dict(
+        ragflow_drills=[dict(common, drill=drill, evidence_ref=refs[drill], checked_count=3,
+                             observed=observed[drill], result="passed") for drill in voice.RAGFLOW_DRILLS],
+        adoption_review=dict(common, evidence_ref=refs["adoption_review"], reviewer=str(uuid4()),
+                             conclusion="accepted"))
 
 
 def write_release_matrix(directory, matrix, rows, simulated):
@@ -450,6 +472,7 @@ def bundle(directory, simulated=False):
             data["channel_operations"] = channel_operations(refs, binding)
         if key == "ragflow_measurements":
             data["holdout_report"] = holdout_report(refs, binding["run_id"], simulated)
+            data.update(ragflow_adoption(refs, binding))
         if key == "design_and_devices":
             data.update(design_and_devices(refs, binding, simulated))
         if key == "canary_recovery":

@@ -9,6 +9,7 @@ independently labeled annotations against recorded retrieval/answer observations
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -68,20 +69,23 @@ COST_REQUIRED_FIELDS = (
     "infra_cost_usd",
 )
 
-SUPPORTED_THRESHOLD_KEYS = frozenset(
-    {
-        "min_recall_at_k",
-        "min_precision_at_k",
-        "min_ndcg_at_k",
-        "min_mrr",
-        "min_citation_correctness",
-        "min_abstention_rate",
-        "min_conflict_detection_rate",
-        "max_p95_latency_ms",
-        "max_index_lag_p95_ms",
-        "max_cost_per_1k_queries_usd",
-    }
-)
+# Each threshold key maps to the report field it bounds: (group, metric, field).
+THRESHOLD_METRICS = {
+    "min_recall_at_k": ("retrieval_metrics", "recall_at_k", "value"),
+    "min_precision_at_k": ("retrieval_metrics", "precision_at_k", "value"),
+    "min_ndcg_at_k": ("retrieval_metrics", "ndcg_at_k", "value"),
+    "min_mrr": ("retrieval_metrics", "mrr", "value"),
+    "min_citation_correctness": ("answer_metrics", "citation_correctness", "value"),
+    "min_abstention_rate": ("answer_metrics", "abstention", "value"),
+    "min_conflict_detection_rate": ("answer_metrics", "conflict_detection", "value"),
+    "max_p95_latency_ms": ("telemetry_metrics", "query_latency_ms", "p95_ms"),
+    "max_index_lag_p95_ms": ("telemetry_metrics", "index_update_lag_ms", "p95_ms"),
+    "max_cost_per_1k_queries_usd": (
+        "telemetry_metrics",
+        "cost_per_1k_queries",
+        "cost_per_1k_queries_usd",
+    ),
+}
 
 
 class HoldoutValidationError(ValueError):
@@ -899,11 +903,11 @@ def _normalize_ks(ks: Sequence[int]) -> tuple[int, ...]:
     return tuple(normalized)
 
 
-def _validate_thresholds(thresholds: Any) -> dict[str, Any]:
+def validate_thresholds(thresholds: Any) -> dict[str, Any]:
     if thresholds is None:
         return {}
     obj = _require_mapping(thresholds, "thresholds")
-    unknown = sorted(set(obj.keys()) - SUPPORTED_THRESHOLD_KEYS)
+    unknown = sorted(set(obj.keys()) - THRESHOLD_METRICS.keys())
     if unknown:
         raise HoldoutValidationError(f"Unsupported threshold keys: {unknown}")
     result: dict[str, Any] = {}
@@ -944,6 +948,29 @@ def _validate_thresholds(thresholds: Any) -> dict[str, Any]:
                 obj[bound_key], f"thresholds.{bound_key}", minimum=0.0
             )
     return result
+
+
+def threshold_checks(
+    thresholds: Mapping[str, Any], metrics: Mapping[str, Any]
+) -> list[tuple[str, str, float | None, float]]:
+    """Pair every supplied bound with its measured value as (name, label, actual, bound).
+
+    Names starting with ``min_`` are lower bounds and ``max_`` upper bounds. ``actual`` is
+    None when the report has no value for that metric or cutoff.
+    """
+    checks: list[tuple[str, str, float | None, float]] = []
+    for key, (group, metric, field) in THRESHOLD_METRICS.items():
+        if key not in thresholds:
+            continue
+        measured, bound = metrics[group][metric], thresholds[key]
+        if key.endswith("_at_k"):
+            for k_str, k_bound in bound.items():
+                name = f"{key}[{k_str}]"
+                checks.append((name, name, measured.get(k_str, {}).get(field), k_bound))
+        else:
+            label = metric if field == "value" else f"{metric}.{field}"
+            checks.append((key, label, measured[field], bound))
+    return checks
 
 
 def percentile_linear(values: Sequence[float], q: float) -> float:
@@ -989,7 +1016,7 @@ def evaluate_holdout(
         observations_data, require_pinned_engine=require_pinned_engine
     )
     norm_ks = _normalize_ks(ks)
-    parsed_thresholds = _validate_thresholds(thresholds)
+    parsed_thresholds = validate_thresholds(thresholds)
 
     ann_ids = set(annotations.by_id.keys())
     obs_ids = set(observations.by_id.keys())
@@ -1523,70 +1550,30 @@ def evaluate_holdout(
         has_incomplete = True
         failure_reasons.append(f"unavailable telemetry metrics: {missing_metrics}")
 
-    def _check_min(label: str, actual: float | None, minimum: float) -> None:
-        nonlocal has_hard_fail
-        if actual is None:
-            has_hard_fail = True
-            failure_reasons.append(f"threshold {label} >= {minimum} cannot be evaluated (value is null)")
-        elif actual < minimum:
-            has_hard_fail = True
-            failure_reasons.append(f"threshold failed: {label} ({actual:.6f}) < {minimum}")
-
-    def _check_max(label: str, actual: float | None, maximum: float) -> None:
-        nonlocal has_hard_fail
-        if actual is None:
-            has_hard_fail = True
-            failure_reasons.append(f"threshold {label} <= {maximum} cannot be evaluated (value is null)")
-        elif actual > maximum:
-            has_hard_fail = True
-            failure_reasons.append(f"threshold failed: {label} ({actual:.6f}) > {maximum}")
-
-    for map_key, bucket in (
-        ("min_recall_at_k", recall_at_k),
-        ("min_precision_at_k", precision_at_k),
-        ("min_ndcg_at_k", ndcg_at_k),
+    for name, label, actual, bound in threshold_checks(
+        parsed_thresholds,
+        {
+            "retrieval_metrics": {
+                "recall_at_k": recall_at_k,
+                "precision_at_k": precision_at_k,
+                "ndcg_at_k": ndcg_at_k,
+                "mrr": mrr_metric,
+            },
+            "answer_metrics": answer_metrics,
+            "telemetry_metrics": telemetry_groups,
+        },
     ):
-        for k_str, bound in parsed_thresholds.get(map_key, {}).items():
-            actual_val = bucket[k_str]["value"] if k_str in bucket else None
-            _check_min(f"{map_key}[{k_str}]", actual_val, bound)
-    if "min_mrr" in parsed_thresholds:
-        _check_min("mrr", mrr_metric["value"], parsed_thresholds["min_mrr"])
-    if "min_citation_correctness" in parsed_thresholds:
-        _check_min(
-            "citation_correctness",
-            answer_metrics["citation_correctness"]["value"],
-            parsed_thresholds["min_citation_correctness"],
-        )
-    if "min_abstention_rate" in parsed_thresholds:
-        _check_min(
-            "abstention",
-            answer_metrics["abstention"]["value"],
-            parsed_thresholds["min_abstention_rate"],
-        )
-    if "min_conflict_detection_rate" in parsed_thresholds:
-        _check_min(
-            "conflict_detection",
-            answer_metrics["conflict_detection"]["value"],
-            parsed_thresholds["min_conflict_detection_rate"],
-        )
-    if "max_p95_latency_ms" in parsed_thresholds:
-        _check_max(
-            "query_latency_ms.p95_ms",
-            query_latency_metric["p95_ms"],
-            parsed_thresholds["max_p95_latency_ms"],
-        )
-    if "max_index_lag_p95_ms" in parsed_thresholds:
-        _check_max(
-            "index_update_lag_ms.p95_ms",
-            index_lag_metric["p95_ms"],
-            parsed_thresholds["max_index_lag_p95_ms"],
-        )
-    if "max_cost_per_1k_queries_usd" in parsed_thresholds:
-        _check_max(
-            "cost_per_1k_queries.cost_per_1k_queries_usd",
-            cost_metric["cost_per_1k_queries_usd"],
-            parsed_thresholds["max_cost_per_1k_queries_usd"],
-        )
+        is_minimum = name.startswith("min_")
+        if actual is None:
+            has_hard_fail = True
+            failure_reasons.append(
+                f"threshold {label} {'>=' if is_minimum else '<='} {bound} cannot be evaluated (value is null)"
+            )
+        elif actual < bound if is_minimum else actual > bound:
+            has_hard_fail = True
+            failure_reasons.append(
+                f"threshold failed: {label} ({actual:.6f}) {'<' if is_minimum else '>'} {bound}"
+            )
 
     if has_hard_fail:
         gate_status = "fail"
@@ -1609,7 +1596,14 @@ def evaluate_holdout(
             "missing_observation_query_ids": missing_obs_ids,
             "unexpected_observation_query_ids": unexpected_obs_ids,
             "incomplete_observation_query_ids": incomplete_obs_ids,
+            **{
+                field: dict(
+                    sorted(Counter(getattr(annotations.by_id[q], field) for q in complete_ids).items())
+                )
+                for field in ("language", "document_type")
+            },
         },
+        "thresholds": parsed_thresholds,
         "retrieval_metrics": {
             "ks": list(norm_ks),
             "recall_at_k": recall_at_k,
@@ -2090,7 +2084,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     eval_parser.add_argument("--annotations", required=True, type=Path)
     eval_parser.add_argument("--observations", required=True, type=Path)
     eval_parser.add_argument("--ks", default="1,3,5", help="Comma-separated k cutoffs")
-    eval_parser.add_argument("--thresholds", type=Path, default=None)
+    eval_parser.add_argument(
+        "--thresholds",
+        type=Path,
+        default=None,
+        help="Adopted thresholds JSON, recorded in the report (empty object when omitted)",
+    )
     eval_parser.add_argument("--output", type=Path, default=None)
     eval_parser.add_argument(
         "--require-pinned-engine",

@@ -528,6 +528,52 @@ class TestRagflowHoldout(unittest.TestCase):
         self.assertTrue(report["isolation_metrics"]["cross_tenant_hits"]["zero_leakage"])
         self.assertTrue(report["telemetry_metrics"]["all_available"])
 
+    def test_coverage_counts_only_complete_queries_by_kind(self) -> None:
+        ann, obs = rh.build_synthetic_holdout()
+        coverage = rh.evaluate_holdout(ann, obs)["coverage"]
+        self.assertEqual(coverage["language"], {"en": 3, "mixed": 3, "zh-TW": 6})
+        self.assertEqual(coverage["document_type"], {
+            "cross_channel": 1, "docx": 2, "html": 2, "image": 2, "ota": 1, "pdf": 2, "scanned": 1, "table": 1,
+        })
+
+        # Labels: q1 zh-TW/pdf complete, q2 en/docx null answer, q3 en/pdf complete, q4 mixed/ota missing.
+        labels = [("zh-TW", "pdf"), ("en", "docx"), ("en", "pdf"), ("mixed", "ota")]
+        ann["cases"] = ann["cases"][:4]
+        for case, (language, document_type) in zip(ann["cases"], labels):
+            case.update(language=language, document_type=document_type)
+        by_id = {o["query_id"]: o for o in obs["observations"]}
+        obs["observations"] = [by_id[c["query_id"]] for c in ann["cases"][:3]]
+        obs["observations"][1]["answer"] = None
+        coverage = rh.evaluate_holdout(ann, obs)["coverage"]
+        self.assertEqual(coverage["complete_queries"], 2)
+        self.assertEqual(coverage["language"], {"en": 1, "zh-TW": 1})
+        self.assertEqual(coverage["document_type"], {"pdf": 2})
+
+    def test_report_records_adopted_thresholds(self) -> None:
+        ann, obs = rh.build_synthetic_holdout()
+        for omitted in (None, {}):
+            self.assertEqual(rh.evaluate_holdout(ann, obs, thresholds=omitted)["thresholds"], {})
+        adopted = {
+            "min_recall_at_k": {"1": 0.5, "3": 0.9}, "min_precision_at_k": {"1": 0.9}, "min_ndcg_at_k": {"3": 0.9},
+            "min_mrr": 0.9, "min_citation_correctness": 0.9, "min_abstention_rate": 0.9,
+            "min_conflict_detection_rate": 0.9, "max_p95_latency_ms": 400, "max_index_lag_p95_ms": 2000,
+            "max_cost_per_1k_queries_usd": 3,
+        }
+        self.assertEqual(set(adopted), set(rh.THRESHOLD_METRICS))
+        report = rh.evaluate_holdout(ann, obs, thresholds=adopted)
+        self.assertEqual(report["thresholds"], adopted)
+        self.assertTrue(report["gate"]["passed"])
+
+        # A failed or unmeasured bound is still recorded exactly as adopted.
+        strict = {"min_recall_at_k": {"1": 0.9, "7": 0.1}, "max_p95_latency_ms": 300}
+        report = rh.evaluate_holdout(ann, obs, thresholds=strict)
+        self.assertEqual(report["thresholds"], strict)
+        self.assertEqual(report["gate"]["failure_reasons"], [
+            "threshold failed: min_recall_at_k[1] (0.875000) < 0.9",
+            "threshold min_recall_at_k[7] >= 0.1 cannot be evaluated (value is null)",
+            "threshold failed: query_latency_ms.p95_ms (329.000000) > 300.0",
+        ])
+
     def test_invalid_inputs_and_non_false_pass_guards(self) -> None:
         ann, obs = rh.build_synthetic_holdout()
 
@@ -996,6 +1042,7 @@ class TestRagflowHoldout(unittest.TestCase):
             self.assertEqual(thr_proc.returncode, 1)
             thr_payload = json.loads(thr_proc.stdout)
             self.assertEqual(thr_payload["gate"]["status"], "fail")
+            self.assertEqual(thr_payload["thresholds"], {"max_p95_latency_ms": 200.0})
 
             # Invalid payloads -> exit 2 with structured JSON error
             for label, fn in (
