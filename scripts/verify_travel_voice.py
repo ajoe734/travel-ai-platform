@@ -181,8 +181,10 @@ design_and_devices 另填 design_review 與 device_operations 陣列。design_re
 refs.design_review、refs.journeys，receipt 為設計交付清單。清單的基準、欄位與規則沿用
 docs/ux/unified-conversation/validate_design_receipt.py，須逐項列齊 UI-01～23 與 J-01～16，各為
 covered 與 reviewed，整體為 complete 與 reviewed。source_commit 是設計所依規格的來源提交，不必等於
-候選 SHA，審查對象由 design_review 的 candidate_sha 綁定。reviewer 填 UUIDv4 去識別代碼，synthetic
-在模擬收據填 true，實測申報填 false。本機匯出檔以本儲存庫根目錄為準，外部連結不連線查核。
+候選 SHA，審查對象由 design_review 的 candidate_sha 綁定。reviewer 填 UUIDv4 去識別代碼。
+review.conclusion 只有審查者確實核准時才填 accepted，須完全相同。退回、附條件核准或其他文字
+一律列為 unaccepted_design，條件解除並重新審查後才可改填。synthetic 在模擬收據填 true，
+實測申報填 false。本機匯出檔以本儲存庫根目錄為準，外部連結不連線查核。
 device_operations 恰含 DEVICE_OPERATIONS 的五項各一筆：mobile（手機）、keyboard（鍵盤）、focus（焦點
 可見與返回）、zoom（縮放）、no_audio（無音訊）。每筆恰含 DEVICE_FIELDS，綁定同上，evidence_ref 對 refs
 的同名引用，result 沿用 full_v1_evidence 的 STATUSES，只有 passed 算達成。external_evidence 填
@@ -2455,8 +2457,11 @@ def check_design_receipt(receipt, simulated):
     review = receipt.get("review")
     if not isinstance(review, dict) or review.get("status") != "reviewed":
         issues.append("unreviewed_design")
-    elif not knowledge_tokens({"reviewer": review.get("reviewer")}, "reviewer"):
-        issues.append("invalid_design_reviewer")
+    else:
+        if not knowledge_tokens({"reviewer": review.get("reviewer")}, "reviewer"):
+            issues.append("invalid_design_reviewer")
+        if review.get("conclusion") != "accepted":  # 設計清單檢查器允許自由文字，驗收只收明確核准。
+            issues.append("unaccepted_design")
     if receipt.get("synthetic") is not simulated:
         issues.append("invalid_design_source")
     if unknown_design_field(receipt):
