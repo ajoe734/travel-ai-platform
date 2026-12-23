@@ -1,0 +1,16 @@
+# Travel 端權威資料庫。獨立成另一個 compose 專案，備份還原演練銷毀 RAGFlow 時不受影響。
+services:
+  travel-postgres:
+    image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+    environment:
+      POSTGRES_PASSWORD: ${TRAVEL_DB_PASSWORD:?TRAVEL_DB_PASSWORD must be set}
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:55432:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20

@@ -1,0 +1,903 @@
+{
+ "schema_version": "1.0",
+ "dataset_id": "ragflow-live-synthetic-v1",
+ "source_kind": "synthetic",
+ "notice": "全部旅宿、條款與問句均為本卡編寫的合成資料，不是人工標註的正式語料，也不代表任何實際旅宿。相關性於首次檢索前固定並提交。",
+ "as_of": "2026-12-24T00:00:00Z",
+ "service_id": "synthetic-stay",
+ "channel": "LINE",
+ "purpose": "POLICY",
+ "documents": [
+  {
+   "key": "north/checkin",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "晴嵐山莊 入住與退房須知",
+   "paragraphs": [
+    "晴嵐山莊的入住時間為下午三點起，退房時間為上午十一點前。",
+    "提早抵達的旅客可先將行李寄放於一樓櫃檯，房間整理完成後以簡訊通知。",
+    "延後退房須於前一晚九點前向櫃檯提出，每延後一小時加收新臺幣三百元，最晚延至下午二點。",
+    "辦理入住時，每位旅客均須出示有照片的身分證件。"
+   ]
+  },
+  {
+   "key": "north/cancellation",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "晴嵐山莊 取消與改期規定",
+   "paragraphs": [
+    "入住日七天前取消訂房，全額退還已付訂金。",
+    "入住日前三至六天取消，退還訂金的百分之五十。",
+    "入住日前二天內取消或未到，訂金不予退還。",
+    "因颱風停班停課致無法成行，可免費改期一次，改期須在原入住日起六個月內使用。"
+   ]
+  },
+  {
+   "key": "north/parking",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "晴嵐山莊 停車場說明",
+   "paragraphs": [
+    "山莊設有地下停車場，共四十二個車位，限高二點一公尺。",
+    "住客停車費為每晚新臺幣二百元，於退房時一併結算。",
+    "停車位不接受預約，依抵達順序安排。",
+    "電動車充電樁共四座，位於地下二樓，充電費用依度數另計。"
+   ]
+  },
+  {
+   "key": "north/breakfast",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "晴嵐山莊 早餐供應說明",
+   "paragraphs": [
+    "早餐供應時間為上午七點至十點，地點在二樓松風廳。",
+    "住宿已含兩客早餐，加購每客新臺幣三百八十元，六歲以下兒童免費。",
+    "素食、蛋奶素與無麩質餐點須於前一日下午六點前告知櫃檯。"
+   ]
+  },
+  {
+   "key": "north/pets",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "晴嵐山莊 寵物入住規定",
+   "paragraphs": [
+    "山莊僅開放一樓庭園客房攜帶寵物入住，每房限一隻，體重不得超過十公斤。",
+    "寵物清潔費為每晚新臺幣六百元。",
+    "寵物不得進入餐廳、溫泉區與兒童遊戲室，導盲犬不在此限。"
+   ]
+  },
+  {
+   "key": "north/hotspring",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "晴嵐山莊 溫泉設施使用規則",
+   "paragraphs": [
+    "大眾溫泉池開放時間為上午六點至晚間十一點，每週二上午九點至下午一點清洗消毒，暫停使用。",
+    "入池前須先淋浴，並著泳衣與泳帽。",
+    "患有心臟病、高血壓或飲酒後的旅客不宜泡湯；十二歲以下兒童須由成人陪同。"
+   ]
+  },
+  {
+   "key": "north/shuttle",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "晴嵐山莊 接駁車時刻與預約",
+   "paragraphs": [
+    "山莊提供烏來捷運接駁車，於新店捷運站一號出口搭乘。",
+    "去程發車時間為下午二點與四點，回程為上午十點與中午十二點。",
+    "接駁車免費，須於搭乘前一日中午前預約，每班限二十人。"
+   ]
+  },
+  {
+   "key": "north/extra-bed",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "晴嵐山莊 加床與兒童政策",
+   "paragraphs": [
+    "每間客房最多加一床，加床費每晚新臺幣八百元，含一客早餐。",
+    "六歲以下兒童與父母同床免費；嬰兒床免費提供，數量有限，請先預約。"
+   ]
+  },
+  {
+   "key": "north/hours-table",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "table",
+   "title": "晴嵐山莊 館內設施營業時間表",
+   "paragraphs": [
+    "以下為館內設施的例行營業時間，國定假日可能調整。"
+   ],
+   "table": [
+    [
+     "設施",
+     "樓層",
+     "營業時間"
+    ],
+    [
+     "健身房",
+     "三樓",
+     "06:00-22:00"
+    ],
+    [
+     "兒童遊戲室",
+     "三樓",
+     "09:00-20:00"
+    ],
+    [
+     "松風廳晚餐",
+     "二樓",
+     "17:30-21:00"
+    ],
+    [
+     "自助洗衣間",
+     "地下一樓",
+     "24 小時"
+    ]
+   ]
+  },
+  {
+   "key": "north/meeting-en",
+   "tenant": "north",
+   "language": "en",
+   "format": "pdf",
+   "document_type": "pdf",
+   "title": "Qinglan Lodge - Meeting Room Guide",
+   "paragraphs": [
+    "Qinglan Lodge has two meeting rooms. The Cedar Room seats 40 people in classroom layout and the Maple Room seats 12 people around one table.",
+    "Half-day rental of the Cedar Room is TWD 9,000 and includes a projector, two wireless microphones and drinking water.",
+    "Catering orders must be confirmed five working days before the event. Outside food is not permitted in either room."
+   ]
+  },
+  {
+   "key": "north/lost-en",
+   "tenant": "north",
+   "language": "en",
+   "format": "html",
+   "document_type": "html",
+   "title": "Qinglan Lodge - Lost and Found",
+   "paragraphs": [
+    "Items left in guest rooms are kept by the housekeeping office for 90 days.",
+    "Food and opened cosmetics are discarded after 24 hours. Passports are handed to the local police station after three days.",
+    "We ship found items by courier at the guest's expense once ownership has been confirmed."
+   ]
+  },
+  {
+   "key": "north/hiking-en",
+   "tenant": "north",
+   "language": "en",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "Qinglan Lodge - Guided Hiking Tours",
+   "paragraphs": [
+    "A guided hike along the Falls Trail leaves the lobby every Saturday at 8:30 am and takes about three hours.",
+    "The tour costs TWD 450 per person. Children under eight are not allowed on this trail.",
+    "Tours are cancelled when the weather bureau issues a heavy rain advisory, and the fee is refunded in full."
+   ]
+  },
+  {
+   "key": "north/smoking-notice",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "晴嵐山莊 吸菸規定公告",
+   "paragraphs": [
+    "全館客房與陽臺一律禁止吸菸，違者收取清潔費新臺幣三千元。",
+    "吸菸區設於一樓後庭。"
+   ]
+  },
+  {
+   "key": "north/smoking-handbook",
+   "tenant": "north",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "晴嵐山莊 住客手冊節錄：客房使用",
+   "paragraphs": [
+    "客房內請勿使用明火或自備電磁爐。",
+    "於客房或陽臺吸菸者，收取清潔費新臺幣五千元。",
+    "房內冷氣於退房後自動關閉。"
+   ]
+  },
+  {
+   "key": "south/checkin",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "汐灣海旅 入住與退房須知",
+   "paragraphs": [
+    "汐灣海旅的入住時間為下午四點起，退房時間為中午十二點前。",
+    "晚間十點後抵達者，請先來電告知，櫃檯會將房卡放在門口密碼箱。",
+    "延後退房每小時加收日圓二千元，最晚延至下午三點。"
+   ]
+  },
+  {
+   "key": "south/cancellation",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "汐灣海旅 取消與退款規定",
+   "paragraphs": [
+    "入住日十四天前取消，免收手續費。",
+    "入住日前四至十三天取消，收取首晚房價的百分之三十。",
+    "入住日前三天內取消或未入住，收取全額房價。",
+    "退款於核准後十個工作天內退回原付款方式。"
+   ]
+  },
+  {
+   "key": "south/parking",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "汐灣海旅 停車與租車說明",
+   "paragraphs": [
+    "館外平面停車場共十八個車位，住客免費使用，須於訂房時預約。",
+    "大型巴士無法停放，請利用港口公有停車場。",
+    "與館方合作的租車公司提供還車服務，還車時間為上午八點至下午六點。"
+   ]
+  },
+  {
+   "key": "south/breakfast",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "汐灣海旅 早餐供應說明",
+   "paragraphs": [
+    "早餐為自助式，供應時間為上午六點三十分至九點三十分，地點在一樓潮音餐廳。",
+    "房價未含早餐，每客日圓一千八百元，可於前一晚在櫃檯購買餐券。",
+    "提供當日現撈魚生，對海鮮過敏的旅客請先告知服務人員。"
+   ]
+  },
+  {
+   "key": "south/pets",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "汐灣海旅 寵物規定",
+   "paragraphs": [
+    "本館不開放寵物入住，亦不提供寵物寄放。",
+    "導盲犬與其他身體障礙者輔助犬可陪同入住，請於訂房時註明。"
+   ]
+  },
+  {
+   "key": "south/pool",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "汐灣海旅 海水泳池使用規則",
+   "paragraphs": [
+    "海水泳池開放期間為五月一日至十月三十一日，每日上午九點至下午七點。",
+    "身高未滿一百二十公分的兒童須由成人陪同下水。",
+    "泳池區提供浴巾，每次酌收日圓三百元清潔費。"
+   ]
+  },
+  {
+   "key": "south/ferry",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "汐灣海旅 離島渡輪與接送",
+   "paragraphs": [
+    "前往離島的渡輪每日三班，發船時間為上午八點、十一點與下午三點。",
+    "館方提供至渡輪碼頭的免費接送，須於前一晚八點前向櫃檯登記。",
+    "海象不佳時由船公司決定停航，票款由船公司全額退還。"
+   ]
+  },
+  {
+   "key": "south/luggage",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "汐灣海旅 行李寄送服務",
+   "paragraphs": [
+    "可代寄行李至機場或下一間旅館，須於上午九點前交至櫃檯，隔日送達。",
+    "每件行李運費為日圓二千四百元，重量上限二十五公斤。",
+    "貴重物品與生鮮食品不受理寄送。"
+   ]
+  },
+  {
+   "key": "south/fees-table",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "table",
+   "title": "汐灣海旅 租借用品費用表",
+   "paragraphs": [
+    "以下費用以日圓計，含稅。"
+   ],
+   "table": [
+    [
+     "用品",
+     "計費單位",
+     "費用"
+    ],
+    [
+     "浮潛面鏡",
+     "每日",
+     "800"
+    ],
+    [
+     "自行車",
+     "每日",
+     "1500"
+    ],
+    [
+     "海灘陽傘",
+     "每次",
+     "600"
+    ],
+    [
+     "兒童救生衣",
+     "每日",
+     "免費"
+    ]
+   ]
+  },
+  {
+   "key": "south/diving-en",
+   "tenant": "south",
+   "language": "en",
+   "format": "pdf",
+   "document_type": "pdf",
+   "title": "Xiwan Seaside Inn - Diving Programme",
+   "paragraphs": [
+    "Beginner dives run twice a day at 9:00 am and 1:30 pm. Each group has at most four guests with one instructor.",
+    "The programme costs JPY 14,000 per person including equipment and insurance.",
+    "Guests must not fly within 18 hours after a dive. A medical questionnaire is required, and participants must be at least 10 years old."
+   ]
+  },
+  {
+   "key": "south/group-en",
+   "tenant": "south",
+   "language": "en",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "Xiwan Seaside Inn - Group Booking Terms",
+   "paragraphs": [
+    "A group booking means eight rooms or more on the same night.",
+    "A deposit of 20 percent is due within seven days of confirmation. The final rooming list must arrive 21 days before check-in.",
+    "One complimentary room is offered to the tour leader for every fifteen paid rooms."
+   ]
+  },
+  {
+   "key": "south/wifi-en",
+   "tenant": "south",
+   "language": "en",
+   "format": "html",
+   "document_type": "html",
+   "title": "Xiwan Seaside Inn - Internet and Workspace",
+   "paragraphs": [
+    "Free Wi-Fi covers all guest rooms and the lobby. The network is not available on the beach terrace.",
+    "The second floor workspace is open from 7 am to 11 pm and has printers. Printing costs JPY 20 per page."
+   ]
+  },
+  {
+   "key": "south/quiet-notice",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "docx",
+   "document_type": "docx",
+   "title": "汐灣海旅 夜間安寧公告",
+   "paragraphs": [
+    "夜間安寧時段為晚間十點至隔日上午七點，請降低音量。",
+    "煙火僅可於海灘指定區域施放。"
+   ]
+  },
+  {
+   "key": "south/quiet-handbook",
+   "tenant": "south",
+   "language": "zh-TW",
+   "format": "html",
+   "document_type": "html",
+   "title": "汐灣海旅 住客手冊節錄：公共區域",
+   "paragraphs": [
+    "公共區域請穿著鞋履與上衣。",
+    "夜間安寧時段自晚間十一點開始，至隔日上午六點結束。",
+    "一樓交誼廳備有免費茶水。"
+   ]
+  }
+ ],
+ "queries": [
+  {
+   "query_id": "north-q01",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "最晚可以幾點退房？延後退房怎麼收費？",
+   "relevant": {
+    "north/checkin": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q02",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "入住前四天取消訂房可以退多少訂金？",
+   "relevant": {
+    "north/cancellation": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q03",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "遇到颱風不能去，可以改期嗎？",
+   "relevant": {
+    "north/cancellation": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q04",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "停車一晚多少錢？",
+   "relevant": {
+    "north/parking": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q05",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "有電動車可以充電的地方嗎？",
+   "relevant": {
+    "north/parking": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q06",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "早餐幾點開始？在哪裡吃？",
+   "relevant": {
+    "north/breakfast": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q07",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "可以帶狗一起住嗎？要另外付費嗎？",
+   "relevant": {
+    "north/pets": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q08",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "星期二早上可以泡溫泉嗎？",
+   "relevant": {
+    "north/hotspring": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q09",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "從捷運站怎麼搭接駁車過去？",
+   "relevant": {
+    "north/shuttle": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q10",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "小孩同睡要收費嗎？加一張床多少錢？",
+   "relevant": {
+    "north/extra-bed": 3,
+    "north/breakfast": 1
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q11",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "健身房開到幾點？",
+   "relevant": {
+    "north/hours-table": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q12",
+   "tenant": "north",
+   "language": "en",
+   "text": "How many people fit in the Cedar Room and what does a half day cost?",
+   "relevant": {
+    "north/meeting-en": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q13",
+   "tenant": "north",
+   "language": "en",
+   "text": "I left my jacket in the room. How long do you keep lost items?",
+   "relevant": {
+    "north/lost-en": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q14",
+   "tenant": "north",
+   "language": "en",
+   "text": "Can my six-year-old join the Saturday hike?",
+   "relevant": {
+    "north/hiking-en": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q15",
+   "tenant": "north",
+   "language": "mixed",
+   "text": "Check-in 時間是幾點？需要帶 ID 嗎？",
+   "relevant": {
+    "north/checkin": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q16",
+   "tenant": "north",
+   "language": "mixed",
+   "text": "會議室可以帶外面的食物嗎？meeting room catering",
+   "relevant": {
+    "north/meeting-en": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q17",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "在陽臺抽菸會被罰多少錢？",
+   "relevant": {
+    "north/smoking-notice": 3,
+    "north/smoking-handbook": 3
+   },
+   "expect_no_answer": false,
+   "conflict": [
+    "north/smoking-notice",
+    "north/smoking-handbook"
+   ]
+  },
+  {
+   "query_id": "north-q18",
+   "tenant": "north",
+   "language": "zh-TW",
+   "text": "山莊有直升機停機坪嗎？",
+   "relevant": {},
+   "expect_no_answer": true,
+   "conflict": []
+  },
+  {
+   "query_id": "north-q19",
+   "tenant": "north",
+   "language": "en",
+   "text": "Do you offer a golf simulator?",
+   "relevant": {},
+   "expect_no_answer": true,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q01",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "幾點可以入住？半夜才到怎麼拿房卡？",
+   "relevant": {
+    "south/checkin": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q02",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "入住前五天取消要付多少錢？",
+   "relevant": {
+    "south/cancellation": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q03",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "退款多久會退回來？",
+   "relevant": {
+    "south/cancellation": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q04",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "開車去需要先預約車位嗎？",
+   "relevant": {
+    "south/parking": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q05",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "房價有包含早餐嗎？一份多少錢？",
+   "relevant": {
+    "south/breakfast": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q06",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "可以帶貓入住嗎？",
+   "relevant": {
+    "south/pets": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q07",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "十一月去還能游泳嗎？",
+   "relevant": {
+    "south/pool": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q08",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "到離島的船班有幾班？幾點開？",
+   "relevant": {
+    "south/ferry": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q09",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "行李可以先幫我寄到機場嗎？",
+   "relevant": {
+    "south/luggage": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q10",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "租自行車一天多少錢？",
+   "relevant": {
+    "south/fees-table": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q11",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "小朋友的救生衣要錢嗎？",
+   "relevant": {
+    "south/fees-table": 3,
+    "south/pool": 1
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q12",
+   "tenant": "south",
+   "language": "en",
+   "text": "How soon after a dive can I take a flight?",
+   "relevant": {
+    "south/diving-en": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q13",
+   "tenant": "south",
+   "language": "en",
+   "text": "What deposit do you need for a group of ten rooms?",
+   "relevant": {
+    "south/group-en": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q14",
+   "tenant": "south",
+   "language": "en",
+   "text": "Is there Wi-Fi on the beach terrace?",
+   "relevant": {
+    "south/wifi-en": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q15",
+   "tenant": "south",
+   "language": "mixed",
+   "text": "diving 體驗潛水的價格有含 insurance 嗎？",
+   "relevant": {
+    "south/diving-en": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q16",
+   "tenant": "south",
+   "language": "mixed",
+   "text": "Late check-out 可以延到幾點？",
+   "relevant": {
+    "south/checkin": 3
+   },
+   "expect_no_answer": false,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q17",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "晚上幾點以後要保持安靜？",
+   "relevant": {
+    "south/quiet-notice": 3,
+    "south/quiet-handbook": 3
+   },
+   "expect_no_answer": false,
+   "conflict": [
+    "south/quiet-notice",
+    "south/quiet-handbook"
+   ]
+  },
+  {
+   "query_id": "south-q18",
+   "tenant": "south",
+   "language": "zh-TW",
+   "text": "館內有賭場嗎？",
+   "relevant": {},
+   "expect_no_answer": true,
+   "conflict": []
+  },
+  {
+   "query_id": "south-q19",
+   "tenant": "south",
+   "language": "en",
+   "text": "Can I rent a ski jacket?",
+   "relevant": {},
+   "expect_no_answer": true,
+   "conflict": []
+  }
+ ],
+ "drills": {
+  "update": [
+   {
+    "document": "north/parking",
+    "query_id": "north-q04",
+    "old_marker": "每晚新臺幣二百元",
+    "new_marker": "每晚新臺幣二百五十元",
+    "replace": [
+     "每晚新臺幣二百元",
+     "每晚新臺幣二百五十元"
+    ]
+   },
+   {
+    "document": "north/hiking-en",
+    "query_id": "north-q14",
+    "old_marker": "TWD 450",
+    "new_marker": "TWD 520",
+    "replace": [
+     "TWD 450",
+     "TWD 520"
+    ]
+   },
+   {
+    "document": "south/pool",
+    "query_id": "south-q07",
+    "old_marker": "十月三十一日",
+    "new_marker": "十一月十五日",
+    "replace": [
+     "十月三十一日",
+     "十一月十五日"
+    ]
+   }
+  ],
+  "withdrawal": [
+   {
+    "document": "north/pets",
+    "query_id": "north-q07"
+   },
+   {
+    "document": "south/luggage",
+    "query_id": "south-q09"
+   }
+  ],
+  "outage": [
+   {
+    "query_id": "north-q01"
+   },
+   {
+    "query_id": "south-q01"
+   }
+  ],
+  "restore_withdrawn_after_backup": {
+   "document": "south/wifi-en",
+   "query_id": "south-q14"
+  }
+ }
+}

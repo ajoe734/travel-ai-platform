@@ -1,0 +1,32 @@
+# 疊加於 deploy/ragflow/docker-compose.isolated.yml，只供 GitHub 主機上的隔離量測使用。
+# 基礎檔的映像、網路隔離與健康檢查原樣沿用，此檔僅補上：
+# - 本機 CPU embedding 服務（基礎檔沒有內建）
+# - 固定網段與位址：internal 網路不對宿主開放連接埠，而登記後的 base_url 不可變更
+services:
+  ragflow-api:
+    environment:
+      TEI_HOST: tei
+    networks:
+      ragflow-internal:
+        ipv4_address: 172.30.93.10
+
+  tei:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4@sha256:2538ea1c9640d3763b15af668039d24172d063b42337b0c27796fc2be180c78d
+    command: ["--model-id", "/model", "--max-batch-tokens", "4096", "--auto-truncate"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HF_HUB_OFFLINE: "1"
+    mem_limit: ${EMBEDDING_MEM_LIMIT:-4g}
+    volumes:
+      - ${EMBEDDING_MODEL_DIR:?EMBEDDING_MODEL_DIR must be set}:/model:ro
+    networks:
+      ragflow-internal:
+        ipv4_address: 172.30.93.11
+
+networks:
+  ragflow-internal:
+    ipam:
+      config:
+        - subnet: 172.30.93.0/24
