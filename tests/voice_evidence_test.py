@@ -15,6 +15,7 @@ from scripts import verify_travel_voice as voice
 SHA = "a" * 40
 KEYS = ("operational_acceptance_sha", "real_channels", "native_voice_media",
         "ragflow_measurements", "design_and_devices", "release_matrix", "canary_recovery")
+MEDIA_CLAIMS = {"phone": "sip_pbx", "webrtc": "webrtc"}
 CASES = tuple(f"UCV-AT-{n:03}" for n in range(1, 13))
 
 
@@ -204,6 +205,120 @@ def channel_operations(refs, binding):
     ])
 
 
+def native_media(refs, binding, simulated):
+    # 只組出申報格式，不撥號。真人接通與交還同屬一通，其餘情境各用一通。
+    def token():
+        return str(uuid4())
+
+    refs.update({name: token() for name in voice.REQUIRED_REFS["native_voice_media"]}, gateway_sha="b" * 40)
+    common = {k: binding[k] for k in voice.CHANNEL_BINDING}
+    people = dict(thread_id=token(), case_id=token())
+    subject, staff, assistant = token(), token(), token()
+    notice, queue = "travel:" + token(), "travel:" + token()
+    rows = []
+    for source, transport in (("phone", "PBX_ARI_EXTERNAL_MEDIA"), ("webrtc", "WEBRTC")):
+        def scenario(name, start, session=None, withdrawn=False, **events):
+            session = session or dict(session_id=token(), grant=token())
+            for second, event in enumerate(events.values()):
+                event.update(event_id=event.get("event_id") or token(),
+                             occurred_at=f"2026-12-22T0{start}:00:{second + 10}Z")
+            rows.append(dict(
+                common, **people, session_id=session["session_id"], gateway_sha=refs["gateway_sha"],
+                receipt_ref=token(), source=source, source_ref=refs[source], scenario=name,
+                evidence_ref=refs[voice.MEDIA_EVIDENCE.get(name, source)], catalog_id="travel",
+                transport=transport, media_source="fixture" if simulated else MEDIA_CLAIMS[source],
+                verification_tier="LOOPBACK_SIMULATION" if simulated else "REAL_MEDIA_CARRIER",
+                authorization=dict(
+                    tenant_id=binding["tenant_id"], session_id=session["session_id"], case_id=people["case_id"],
+                    identity_grant_id=session["grant"], subject_id=subject,
+                    link_status="REVOKED" if withdrawn else "VERIFIED",
+                    verified_at="2026-12-22T00:50:00Z", challenge_expiry="2026-12-22T00:55:00Z",
+                    expires_at="2026-12-22T09:00:00Z", checked_at=f"2026-12-22T0{start}:00:05Z",
+                    revoked_at=f"2026-12-22T0{start}:00:00Z" if withdrawn else None),
+                events=events))
+
+        def step(kind, epoch=1, generation=1, **fields):
+            return dict(fields, kind=kind, owner_epoch=epoch, generation=generation)
+
+        def heard(demand=1, **versions):
+            return step("input_transcript", item_id=token(), turn_id=token(), status="FINAL",
+                        demand_revision=demand, **versions)
+
+        def played(playback=1):
+            return step("playback_confirmed", response_id=token(), playback_generation=playback,
+                        confirmed_audio_ms=900, outcome="completed")
+
+        scenario("dialogue", 1, first_input=heard(), first_reply=played(), second_input=heard(), second_reply=played())
+        cancelled = token()
+        scenario(
+            "barge_in", 1, playing=step("response_started", response_id=cancelled, playback_generation=1),
+            interrupted=step("barge_in_truncated", previous_response_id=cancelled, previous_generation=1, new_generation=2),
+            corrected=step("CORRECTED", prior_demand_revision=1, demand_revision=2),
+            corrected_input=heard(2), reply=played(2))
+        asked = heard()
+        scenario(
+            "tool_result", 1, input=asked,
+            result=step("tool_proposal", call_id=token(), item_id=asked["item_id"], turn_id=asked["turn_id"],
+                        tool="quote.lookup", outcome="ok", operation_ref=None, receipt_id=None), reply=played())
+        operation = dict(task_id=token(), business_key="booking.create:" + token(), request_hash="c" * 64)
+        original, again = token(), heard(generation=2)
+        scenario(
+            "reconnect", 1,
+            original=step("tool_proposal", **operation, call_id=token(), item_id=token(), turn_id=token(),
+                          tool="booking.propose", status="UNKNOWN", outcome="unknown", receipt_id=original,
+                          operation_ref=original),
+            disconnected=step("disconnected", write_dispatch_count=1),
+            resumed=step("reconnected", generation=2, challenge_id=token()), lookup_input=again,
+            lookup=step("tool_proposal", generation=2, **operation, call_id=token(), item_id=again["item_id"],
+                        turn_id=again["turn_id"], tool="receipt.lookup", status="SUCCEEDED", outcome="ok",
+                        receipt_id=token(), operation_ref=None, original_receipt_ref=original,
+                        write_dispatch_count=1))
+        missed = token()
+        scenario(
+            "transfer_no_agent", 1,
+            requested=step("transfer_requested", transfer_id=missed, target_queue=queue, state="REQUESTED"),
+            failed=step("transfer_failed_no_agent", transfer_id=missed, local_transfer_id=token(),
+                        state="FAILED_NO_AGENT", connected_evidence_ref=None, followup_preserved=True,
+                        reason="TRANSFER_FAILED"))
+        call = dict(session_id=token(), grant=token())
+        remote, local, bridge, claimed, resumed = (token() for _ in range(5))
+        scenario(
+            "transfer_connected", 1, call,
+            requested=step("transfer_requested", transfer_id=remote, target_queue=queue, state="REQUESTED"),
+            ringing=step("transfer_ringing", transfer_id=remote, state="RINGING", connected_evidence_ref=None),
+            connected=step("transfer_bridged_connected", 2, transfer_id=remote, local_transfer_id=local,
+                           state="BRIDGED_CONNECTED", connected_evidence_ref=bridge, followup_preserved=False,
+                           ownership="TRANSFERRED"),
+            claim=dict(kind="CLAIM", event_id=claimed, local_transfer_id=local, reply_owner_epoch=3, source="PBX",
+                       outcome="BRIDGED", state="HUMAN_ACTIVE", actor_id=staff, prior_ai_ref=assistant,
+                       accepted_evidence_ref=token(), connected_evidence_ref=bridge))
+        scenario(
+            "handback", 2, call,
+            returned=dict(kind="RETURN", local_transfer_id=local, reply_owner_epoch=4, state="AI_RESUME_PENDING",
+                          actor_id=staff, claim_event_id=claimed, connected_evidence_ref=bridge),
+            resumed=dict(kind="RESUME", event_id=resumed, local_transfer_id=local, reply_owner_epoch=5,
+                         state="AI_ACTIVE", actor_id=assistant),
+            released=step("human_owner_released", 3, transfer_id=remote, human_actor_ref=staff,
+                          refreshed_state_ref=resumed))
+        consent = token()
+        denied = dict(kind="timeline_projection", consent_id=consent, playable=False, audio_ref=None)
+        scenario(
+            "recording", 1,
+            notice=dict(kind="NOTICE_GIVEN", consent_id=consent, notice_ref=notice, notice_played_evidence_ref=token(),
+                        recording_status="NOTICE_GIVEN", recording_active=False),
+            granted=dict(kind="GRANTED", consent_id=consent, channel_proof="DTMF", policy_permitted=True,
+                         recording_status="RECORDING", recording_active=True, manifest_ref=token()),
+            audio_denied=dict(denied, recording_status="RECORDING", consent_revoked=False, viewer_kind="EMPLOYEE",
+                              can_play_audio=False, access_status="DENIED"),
+            revoked=dict(kind="REVOKED", consent_id=consent, recording_status="REDACTED", recording_active=False,
+                         manifest_ref=None, live_voice_allowed=True),
+            audio_revoked=dict(denied, recording_status="REDACTED", recording_active=False, consent_revoked=True,
+                               access_status="REDACTED"))
+        scenario("permission", 1, withdrawn=True, rejected=step(
+            "tool_proposal", call_id=token(), tool="booking.propose", error="PermissionError", write_dispatch_count=0))
+    return rows
+
+
 def holdout_report(refs, run_id, simulated):
     # 僅在測試中模擬供應商申報格式，兩條路徑都使用正式離線計分器。
     annotations, observations = build_synthetic_holdout()
@@ -283,9 +398,9 @@ def bundle(directory, simulated=False):
                 for channel in ("line", "phone")
             ])
         if key == "native_voice_media":
-            refs["gateway_sha"] = "b" * 40
-            data.update(phone_source="fixture" if simulated else "sip_pbx",
-                        webrtc_source="fixture" if simulated else "webrtc")
+            data.update({f"{source}_source": "fixture" if simulated else claim
+                         for source, claim in MEDIA_CLAIMS.items()},
+                        media_scenarios=native_media(refs, binding, simulated))
         if key in CASES:
             links = dict(tenant_id="tenant-a", thread_id=f"thread-{key}",
                          case_id=f"case-{key}", operation_ref=f"op-{key}")

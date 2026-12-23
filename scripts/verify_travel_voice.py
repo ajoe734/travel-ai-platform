@@ -138,6 +138,32 @@ ota 適用時填 applicable=true、authorization_ref、receipt_ref，並另列 O
 evidence_ref 與 source_ref 分別對這兩個引用。不適用時填 applicable=false 與 reason_ref，
 不得附 OTA 操作。refs 與新增識別碼均為各自獨立的 UUIDv4 去識別代碼，只有帳號、同一來源、
 帳號與操作的授權，以及同一業務鍵內的外部引用與查核憑證可重複。此處不證明真實渠道已實測。
+native_voice_media 另填 phone_source、webrtc_source 與 media_scenarios 陣列。phone、webrtc 各自列齊
+MEDIA_SCENARIOS 的九種情境各一筆，不能互相代替：dialogue（持續對話）、barge_in（插話改口）、
+tool_result（工具回傳）、reconnect（斷線查回）、transfer_no_agent（轉接無人）、transfer_connected
+（真人接通）、handback（交還）、recording（錄音告知、同意、拒聽與撤回）、permission（撤權後拒絕）。
+每筆恰含 MEDIA_FIELDS，租戶、環境、run_id、候選 SHA 與 data_source 同外層收據，gateway_sha 對
+refs.gateway_sha，source_ref 對 refs 的同名來源，evidence_ref 對 MEDIA_EVIDENCE 所列引用，未列者
+對 source_ref。catalog_id 固定 travel，media_source 同外層該來源。transport 沿用 TransportKind，
+verification_tier 沿用 VerificationTier，實測申報只收 REAL_MEDIA_CARRIER，模擬不得填此值。
+authorization 摘錄 GatewayStore 每次操作前重查的 session_grant 與最新 IdentityLink。permission 填
+REVOKED 及不晚於查核的 revoked_at，其餘填 VERIFIED 與 null。同一授權撤銷後不得再有其他情境事件。
+events 以 MEDIA_SCENARIOS 的步驟名稱為鍵，各步恰含所列欄位。kind 為正式事件或判定名稱，取自
+閘道媒體事件、callback、回覆租約事件、錄音決定、改口續接理由 CORRECTED，或 timeline_projection。
+步驟依表列順序發生，只有 PBX CLAIM 可早於或晚於接通，但須在振鈴之後。owner_epoch 為閘道版本，
+reply_owner_epoch 為 Thread 回覆租約版本。generation 只在續接後加一。
+插話取 barge_in_truncated，改口後需求版本加一，回覆不得沿用被中斷的 response_id。
+tool_result 取唯讀工具，turn_id 為回傳的 evidence_refs。寫入收據由 reconnect 核對，status 為工具
+結果，outcome 依閘道對照。write_dispatch_count 為該通會話所有業務鍵的寫入 DISPATCH 總次數，斷線時
+與查回後均為 1。查回以 receipt.lookup 對回 original_receipt_ref、task_id、業務鍵與雜湊，須取得終態。
+原收據已是終態時讀回同一筆，仍未決時可為同一操作的新查核收據。permission 的次數僅計該次拒絕。
+transfer_id 為閘道轉接，local_transfer_id 為本地轉接，兩者不可混用。轉接無人只收閘道的
+FAILED_NO_AGENT，並保留後續聯絡。交還須沿用同來源該次接通的會話、轉接、接通憑證、真人及原 AI，
+同時填 RETURN、RESUME 與 human_owner_released。重讀五類資料的細節由 UCV-AT-008 核對。
+錄音沿用同一 consent_id，順序為告知、同意、錄音中拒絕無權限人員播放、撤回及撤回後查無錄音。
+target_queue、notice_ref 為 travel: 加 UUIDv4 代碼，可重複使用。refs 除 gateway_sha 外，與新增識別碼
+均為各自獨立的 UUIDv4。僅會話、Thread、Case、Subject、授權及真人與 AI 代碼可在歸屬相同時重複。
+不收音訊、逐字稿、電話號碼、播放連結或核身碼。此處不證明真實語音已實測。
 ragflow_measurements 另填 holdout_report。holdout_ref、image_digest_ref 分別對應
 refs.holdout、refs.image_digest，兩者為不同的證據識別碼。其餘欄位從
 scripts/ragflow_holdout.py 的 evaluate_holdout 報告原樣摘錄 schema_version、
@@ -185,6 +211,7 @@ from scripts.ragflow_holdout import (
 )
 from services.source_context.model import STATIC
 from services.ops.retirement import RetirementEvidence, assess_retirement_inventory
+from specs.full_v1.shared.thread_scope import PROPOSAL_TOOL_BY_OPERATION
 
 
 REQUIRED_REFS = {
@@ -1706,6 +1733,381 @@ def check_channels(receipt, refs):
     return issues
 
 
+# 語音情境的欄位規則。NEW 為本步首次出現的識別碼，LINK 為須對回其他欄位的引用，
+# SCOPED 為 travel 命名空間內可共用的代碼，tuple 列出允許的固定值。
+NEW, LINK, SCOPED, COUNT, TIME, KEY, HASH = (
+    "NEW", "LINK", "SCOPED", "COUNT", "TIME", "KEY", "HASH")
+GATEWAY_STEP = dict(owner_epoch=COUNT, generation=COUNT)
+LEASE_STEP = dict(local_transfer_id=LINK, reply_owner_epoch=COUNT)
+MEDIA_INPUT = dict(GATEWAY_STEP, kind=("input_transcript",), item_id=NEW, turn_id=NEW,
+                   status=("FINAL", "CONFIRMED"), demand_revision=COUNT)
+MEDIA_REPLY = dict(GATEWAY_STEP, kind=("playback_confirmed",), response_id=NEW, playback_generation=COUNT,
+                   confirmed_audio_ms=COUNT, outcome=("completed",))
+AUDIO_DENIAL = dict(kind=("timeline_projection",), playable=(False,), audio_ref=(None,))
+# TravelGateway._execute 將 ToolResult 狀態投影為閘道結果。首次派送不回傳 ACCEPTED。
+TOOL_OUTCOMES = {"PENDING": "pending", "UNKNOWN": "unknown", "SUCCEEDED": "ok", "FAILED": "rejected"}
+WRITE_TOOLS = tuple(PROPOSAL_TOOL_BY_OPERATION.values())
+RECEIPT_STEP = dict(GATEWAY_STEP, kind=("tool_proposal",), call_id=NEW, outcome=tuple(TOOL_OUTCOMES.values()),
+                    task_id=LINK, business_key=KEY, request_hash=HASH)
+MEDIA_SCENARIOS = {
+    "dialogue": {"first_input": MEDIA_INPUT, "first_reply": MEDIA_REPLY,
+                 "second_input": MEDIA_INPUT, "second_reply": MEDIA_REPLY},
+    "barge_in": {
+        "playing": dict(GATEWAY_STEP, kind=("response_started",), response_id=NEW, playback_generation=COUNT),
+        "interrupted": dict(GATEWAY_STEP, kind=("barge_in_truncated",), previous_response_id=LINK,
+                            previous_generation=COUNT, new_generation=COUNT),
+        "corrected": dict(GATEWAY_STEP, kind=("CORRECTED",), prior_demand_revision=COUNT, demand_revision=COUNT),
+        "corrected_input": MEDIA_INPUT, "reply": MEDIA_REPLY},
+    "tool_result": {
+        "input": MEDIA_INPUT,
+        "result": dict(GATEWAY_STEP, kind=("tool_proposal",), call_id=NEW, item_id=LINK, turn_id=LINK,
+                       tool=("quote.lookup", "knowledge.search"), outcome=("ok",), operation_ref=(None,),
+                       receipt_id=(None,)),
+        "reply": MEDIA_REPLY},
+    "reconnect": {
+        "original": dict(RECEIPT_STEP, item_id=NEW, turn_id=NEW, tool=WRITE_TOOLS, status=tuple(TOOL_OUTCOMES),
+                         receipt_id=NEW, operation_ref=LINK, task_id=NEW),
+        "disconnected": dict(GATEWAY_STEP, kind=("disconnected", "reconnecting"), write_dispatch_count=(1,)),
+        "resumed": dict(GATEWAY_STEP, kind=("reconnected",), challenge_id=NEW),
+        "lookup_input": MEDIA_INPUT,
+        "lookup": dict(RECEIPT_STEP, item_id=LINK, turn_id=LINK, tool=("receipt.lookup",),
+                       status=("SUCCEEDED", "FAILED"), receipt_id=LINK, operation_ref=(None,),
+                       original_receipt_ref=LINK, write_dispatch_count=(1,))},
+    "transfer_no_agent": {
+        "requested": dict(GATEWAY_STEP, kind=("transfer_requested",), transfer_id=NEW, target_queue=SCOPED,
+                          state=("REQUESTED",)),
+        "failed": dict(GATEWAY_STEP, kind=("transfer_failed_no_agent",), transfer_id=LINK, local_transfer_id=NEW,
+                       state=("FAILED_NO_AGENT",), connected_evidence_ref=(None,), followup_preserved=(True,),
+                       reason=("TRANSFER_FAILED",))},
+    "transfer_connected": {
+        "requested": dict(GATEWAY_STEP, kind=("transfer_requested",), transfer_id=NEW, target_queue=SCOPED,
+                          state=("REQUESTED",)),
+        "ringing": dict(GATEWAY_STEP, kind=("transfer_ringing",), transfer_id=LINK, state=("RINGING",),
+                        connected_evidence_ref=(None,)),
+        "connected": dict(GATEWAY_STEP, kind=("transfer_bridged_connected",), transfer_id=LINK,
+                          local_transfer_id=NEW, state=("BRIDGED_CONNECTED",), connected_evidence_ref=NEW,
+                          followup_preserved=(False,), ownership=("TRANSFERRED",)),
+        "claim": dict(LEASE_STEP, kind=("CLAIM",), source=("PBX",), outcome=("BRIDGED",), state=("HUMAN_ACTIVE",),
+                      actor_id=LINK, prior_ai_ref=LINK, accepted_evidence_ref=NEW, connected_evidence_ref=LINK)},
+    "handback": {
+        "returned": dict(LEASE_STEP, kind=("RETURN",), state=("AI_RESUME_PENDING",), actor_id=LINK,
+                         claim_event_id=LINK, connected_evidence_ref=LINK),
+        "resumed": dict(LEASE_STEP, kind=("RESUME",), state=("AI_ACTIVE",), actor_id=LINK),
+        "released": dict(GATEWAY_STEP, kind=("human_owner_released",), transfer_id=LINK, human_actor_ref=LINK,
+                         refreshed_state_ref=LINK)},
+    "recording": {
+        "notice": dict(kind=("NOTICE_GIVEN",), consent_id=NEW, notice_ref=SCOPED, notice_played_evidence_ref=NEW,
+                       recording_status=("NOTICE_GIVEN",), recording_active=(False,)),
+        "granted": dict(kind=("GRANTED",), consent_id=LINK, channel_proof=("DTMF", "SPOKEN_ATTESTATION"),
+                        policy_permitted=(True,), recording_status=("RECORDING",), recording_active=(True,),
+                        manifest_ref=NEW),
+        "audio_denied": dict(AUDIO_DENIAL, consent_id=LINK, recording_status=("RECORDING",), consent_revoked=(False,),
+                             viewer_kind=("EMPLOYEE",), can_play_audio=(False,), access_status=("DENIED",)),
+        "revoked": dict(kind=("REVOKED",), consent_id=LINK, recording_status=("REDACTED",),
+                        recording_active=(False,), manifest_ref=(None,), live_voice_allowed=(True,)),
+        "audio_revoked": dict(AUDIO_DENIAL, consent_id=LINK, recording_status=("REDACTED",),
+                              recording_active=(False,), consent_revoked=(True,), access_status=("REDACTED",))},
+    "permission": {
+        "rejected": dict(GATEWAY_STEP, kind=("tool_proposal",), call_id=NEW, tool=WRITE_TOOLS,
+                         error=("PermissionError",), write_dispatch_count=(0,))},
+}
+MEDIA_EVIDENCE = {
+    "tool_result": "travel_api", "reconnect": "travel_api", "permission": "travel_api",
+    "transfer_no_agent": "handoff", "transfer_connected": "handoff", "handback": "handoff",
+    "recording": "consent",
+}
+# 從該步起閘道版本加一，其餘步驟沿用同一版本。
+MEDIA_VERSION_CHANGES = {("transfer_connected", "owner_epoch"): "connected", ("reconnect", "generation"): "resumed"}
+MEDIA_TRANSPORTS = {"phone": ("SIP_TRUNK", "PBX_ARI_EXTERNAL_MEDIA"), "webrtc": ("WEBRTC",)}
+MEDIA_FIELDS = {*CHANNEL_BINDING, "gateway_sha", "receipt_ref", "source", "source_ref", "evidence_ref", "scenario",
+                "catalog_id", "transport", "verification_tier", "media_source", "session_id", "thread_id",
+                "case_id", "authorization", "events"}
+
+
+def valid_media_field(rule, value):
+    if isinstance(rule, tuple):
+        return any(type(value) is type(fixed) and value == fixed for fixed in rule)
+    if rule == COUNT:
+        return type(value) is int and value > 0
+    if rule == TIME:
+        return channel_time(value) is not None
+    if not isinstance(value, str):
+        return False
+    if rule == KEY:
+        return len(value) <= 200 and bool(BUSINESS_KEY.fullmatch(value))
+    if rule == HASH:
+        return bool(re.fullmatch("[0-9a-f]{64}", value))
+    if rule == SCOPED:
+        return value.startswith("travel:") and bool(IDENTITY_TOKEN.fullmatch(value[len("travel:"):]))
+    return bool(IDENTITY_TOKEN.fullmatch(value))
+
+
+def check_media_steps(scenario, events):
+    """逐步核對必備步驟與欄位，固定值不符時直接指出欄位。"""
+    steps = MEDIA_SCENARIOS[scenario]
+    if not isinstance(events, dict):
+        return ["invalid_events"]
+    issues = ["missing_event_" + step for step in steps if step not in events]
+    if events.keys() - steps.keys():
+        issues.append("unexpected_event")
+    for step, rules in steps.items():
+        if step not in events:
+            continue
+        event = events[step]
+        if not isinstance(event, dict):
+            issues.append("invalid_event_" + step)
+            continue
+        rules = dict(rules, event_id=NEW, occurred_at=TIME)
+        if event.keys() - rules.keys():
+            issues.append(step + ".unexpected_field")
+        for field, rule in rules.items():
+            if field not in event:
+                issues.append(f"{step}.missing_{field}")
+            elif not valid_media_field(rule, event[field]):
+                issues.append(f"{step}.invalid_{field}")
+    return issues
+
+
+def check_media_relations(scenario, events):
+    """核對同一情境內各步的先後、版本與引用。"""
+    issues = []
+    steps = [step for step in events if step != "claim"]
+    times = [expiry(events[step]["occurred_at"]) for step in MEDIA_SCENARIOS[scenario] if step in steps]
+    if times != sorted(times) or (
+            "claim" in events and expiry(events["claim"]["occurred_at"]) < expiry(events["ringing"]["occurred_at"])):
+        issues.append("invalid_event_order")
+    for field in GATEWAY_STEP:
+        change = MEDIA_VERSION_CHANGES.get((scenario, field))
+        expected = None
+        for step in MEDIA_SCENARIOS[scenario]:
+            if field not in events[step]:
+                continue
+            expected = events[step][field] if expected is None else expected + (step == change)
+            if events[step][field] != expected:
+                issues.append(f"{step}.invalid_{field}")
+
+    def linked(left, right, *names):
+        return all(events[left][name] == events[right][name] for name in names)
+
+    if scenario == "dialogue":
+        first, second = events["first_reply"], events["second_reply"]
+        if (events["second_input"]["demand_revision"] < events["first_input"]["demand_revision"]
+                or second["playback_generation"] < first["playback_generation"]):
+            issues.append("invalid_dialogue_version")
+    elif scenario == "barge_in":
+        playing, cut, corrected = events["playing"], events["interrupted"], events["corrected"]
+        if (cut["previous_response_id"] != playing["response_id"]
+                or cut["previous_generation"] != playing["playback_generation"]
+                or cut["new_generation"] != cut["previous_generation"] + 1
+                or events["reply"]["playback_generation"] < cut["new_generation"]):
+            issues.append("invalid_interruption")
+        if (corrected["demand_revision"] != corrected["prior_demand_revision"] + 1
+                or not linked("corrected", "corrected_input", "demand_revision")):
+            issues.append("invalid_correction")
+    elif scenario == "tool_result":
+        if not linked("input", "result", "item_id", "turn_id"):
+            issues.append("tool_turn_mismatch")
+    elif scenario == "reconnect":
+        original, lookup = events["original"], events["lookup"]
+        if not linked("lookup_input", "lookup", "item_id", "turn_id"):
+            issues.append("tool_turn_mismatch")
+        if any(event["outcome"] != TOOL_OUTCOMES[event["status"]] for event in (original, lookup)):
+            issues.append("invalid_tool_outcome")
+        if (original["operation_ref"] != original["receipt_id"]
+                or lookup["original_receipt_ref"] != original["receipt_id"]
+                or not linked("original", "lookup", "task_id", "business_key", "request_hash")):
+            issues.append("original_receipt_mismatch")
+        # 終態只能讀回同一筆收據。未決操作取得終態時，查核會另產生收據。
+        same = lookup["receipt_id"] == original["receipt_id"]
+        if same != (original["status"] in ("SUCCEEDED", "FAILED")) or (
+                same and lookup["status"] != original["status"]):
+            issues.append("invalid_lookup_result")
+    elif scenario in ("transfer_no_agent", "transfer_connected"):
+        if any(event.get("transfer_id", events["requested"]["transfer_id"]) != events["requested"]["transfer_id"]
+               for event in events.values()):
+            issues.append("transfer_id_mismatch")
+        if "claim" in events and not linked("connected", "claim", "local_transfer_id", "connected_evidence_ref"):
+            issues.append("invalid_human_claim")
+    elif scenario == "handback":
+        if (events["released"]["refreshed_state_ref"] != events["resumed"]["event_id"]
+                or events["resumed"]["reply_owner_epoch"] != events["returned"]["reply_owner_epoch"] + 1):
+            issues.append("invalid_ai_resume")
+    elif scenario == "recording":
+        if any(event["consent_id"] != events["notice"]["consent_id"] for event in events.values()):
+            issues.append("consent_id_mismatch")
+    return issues
+
+
+def check_media_authorization(row, tenant):
+    """核對撥測當下的身分授權。撤權情境須先撤銷再查核，其餘情境整段都在有效期內。"""
+    proof = row["authorization"]
+    revoked = row["scenario"] == "permission"
+    dates = ("verified_at", "challenge_expiry", "expires_at", "checked_at")
+    if not knowledge_projection(
+        proof, ("identity_grant_id", "subject_id", "revoked_at", *dates), tenant_id=tenant,
+        session_id=row["session_id"], case_id=row["case_id"], link_status="REVOKED" if revoked else "VERIFIED",
+    ) or not knowledge_tokens(proof, "identity_grant_id", "subject_id"):
+        return ["invalid_authorization"]
+    times = [channel_time(proof[field]) for field in dates]
+    limit = channel_time(proof["revoked_at"])
+    if not all(times) or (limit is None if revoked else proof["revoked_at"] is not None):
+        return ["invalid_authorization_time"]
+    verified, challenge_expiry, expires, checked = times
+    events = [expiry(event["occurred_at"]) for event in row["events"].values()]
+    if (not verified < challenge_expiry or not verified <= checked <= min(events) or max(events) >= expires
+            or (revoked and not verified <= limit <= checked)):
+        return ["invalid_authorization_time"]
+    return []
+
+
+def check_media_scenario(row, receipt, refs, simulated):
+    """核對單筆情境自身的綁定、來源、步驟與授權。"""
+    source, scenario = row["source"], row["scenario"]
+    issues = [field + "_mismatch" for field in CHANNEL_BINDING if row[field] != receipt.get(field)]
+    for field, expected in (
+        ("gateway_sha", refs.get("gateway_sha")), ("source_ref", refs.get(source)),
+        ("evidence_ref", refs.get(MEDIA_EVIDENCE.get(scenario, source))),
+        ("media_source", receipt.get(source + "_source")),
+    ):
+        if row[field] != expected:
+            issues.append(field + "_mismatch")
+    if row["catalog_id"] != "travel":
+        issues.append("invalid_catalog")
+    if row["transport"] not in MEDIA_TRANSPORTS[source]:
+        issues.append("invalid_transport")
+    if row["verification_tier"] not in (
+            ("LOOPBACK_SIMULATION", "CONTRACT_UNIT") if simulated else ("REAL_MEDIA_CARRIER",)):
+        issues.append("invalid_verification_tier")
+    if not knowledge_tokens(row, "receipt_ref", "session_id", "thread_id", "case_id"):
+        issues.append("invalid_scenario_ref")
+    problems = check_media_steps(scenario, row["events"])
+    if problems:
+        return issues + problems
+    issues.extend(check_media_relations(scenario, row["events"]))
+    issues.extend(check_media_authorization(row, receipt.get("tenant_id")))
+    return issues
+
+
+def reused_media_refs(rows, claims):
+    """沿用 claims 記錄各識別碼的歸屬，回傳歸屬不同的情境序號。"""
+    reused = []
+    for index, row in rows.items():
+        proof, events = row["authorization"], row["events"]
+        session = ("session", row["source"], row["transport"], row["thread_id"], row["case_id"])
+        owned = [(row["receipt_ref"], (index, "receipt_ref")), (row["session_id"], session),
+                 (row["thread_id"], "thread"), (row["case_id"], "case"), (proof["subject_id"], "subject"),
+                 (proof["identity_grant_id"], ("grant", row["session_id"], proof["subject_id"]))]
+        for step, rules in MEDIA_SCENARIOS[row["scenario"]].items():
+            event = events[step]
+            owned.extend((event[field], (index, step, field)) for field, rule in rules.items() if rule == NEW)
+            owned.append((event["event_id"], (index, step, "event_id")))
+        if "claim" in events:
+            owned.extend([(events["claim"]["actor_id"], "human"), (events["claim"]["prior_ai_ref"], "assistant")])
+        if row["scenario"] == "reconnect":
+            original, lookup = events["original"], events["lookup"]
+            owned.append((original["business_key"], (index, "business_key")))
+            if lookup["receipt_id"] != original["receipt_id"]:
+                owned.append((lookup["receipt_id"], (index, "lookup", "receipt_id")))
+        if any([claims.setdefault(token, owner) != owner for token, owner in owned]):
+            reused.append(index)
+    return reused
+
+
+def check_media_links(rows):
+    """核對跨情境關係，包括交還所屬的接通、撤權後的事件，以及同一會話的控制權版本。"""
+    issues = []
+    bridges = {row["source"]: row for row in rows.values() if row["scenario"] == "transfer_connected"}
+    limits = {row["authorization"]["identity_grant_id"]: expiry(row["authorization"]["revoked_at"])
+              for row in rows.values() if row["scenario"] == "permission"}
+    human = {(row["session_id"], row["events"]["connected"]["owner_epoch"]) for row in bridges.values()}
+    versions = {}
+    for index, row in rows.items():
+        prefix = f"media_scenarios[{index}]."
+        scenario, events = row["scenario"], row["events"]
+        limit = limits.get(row["authorization"]["identity_grant_id"])
+        if scenario != "permission" and limit is not None and any(
+                expiry(event["occurred_at"]) >= limit for event in events.values()):
+            issues.append(prefix + "event_after_revocation")
+        steps = [event for event in events.values() if "owner_epoch" in event]
+        if scenario != "transfer_connected" and any(
+                (row["session_id"], event["owner_epoch"]) in human for event in steps):
+            issues.append(prefix + "human_controlled_session")
+        versions.setdefault(row["session_id"], []).extend(
+            (expiry(event["occurred_at"]), event["owner_epoch"], event["generation"], index) for event in steps)
+        bridge = bridges.get(row["source"])
+        if scenario != "handback" or bridge is None:
+            continue
+        connected, claim = bridge["events"]["connected"], bridge["events"]["claim"]
+        returned, resumed, released = (events[step] for step in MEDIA_SCENARIOS["handback"])
+        if (any(row[k] != bridge[k] for k in ("session_id", "thread_id", "case_id"))
+                or released["transfer_id"] != connected["transfer_id"]
+                or any(step["local_transfer_id"] != connected["local_transfer_id"] for step in (returned, resumed))
+                or returned["connected_evidence_ref"] != connected["connected_evidence_ref"]
+                or returned["claim_event_id"] != claim["event_id"]
+                or any(actor != claim["actor_id"] for actor in (returned["actor_id"], released["human_actor_ref"]))
+                or resumed["actor_id"] != claim["prior_ai_ref"]
+                or returned["reply_owner_epoch"] != claim["reply_owner_epoch"] + 1
+                or released["owner_epoch"] != connected["owner_epoch"] + 1
+                or expiry(returned["occurred_at"]) < max(
+                    expiry(connected["occurred_at"]), expiry(claim["occurred_at"]))):
+            issues.append(prefix + "connected_transfer_mismatch")
+    for history in versions.values():
+        history.sort()
+        issues.extend(f"media_scenarios[{later[3]}].stale_session_version"
+                      for earlier, later in zip(history, history[1:])
+                      if later[1] < earlier[1] or later[2] < earlier[2])
+    return issues
+
+
+def check_native_media(receipt, refs, simulated):
+    issues = []
+    gateway = refs.get("gateway_sha")
+    if not shared.present(gateway) or not re.fullmatch("[0-9a-f]{40}", gateway):
+        issues.append("invalid_gateway_sha")
+    for source, allowed in MEDIA.items():
+        if receipt.get(source + "_source") not in (("fixture",) if simulated else allowed):
+            issues.append(f"invalid_{source}_source")
+    named = {name: refs[name] for name in REQUIRED_REFS["native_voice_media"][1:] if name in refs}
+    if not knowledge_tokens(named, *named) or len(set(named.values())) != len(named):
+        issues.append("invalid_media_ref")
+    rows = receipt.get("media_scenarios", [])
+    if not isinstance(rows, list):
+        issues.append("invalid_media_scenarios")
+        rows = []
+
+    seen = set()
+    valid = {}
+    for index, row in enumerate(rows):
+        prefix = f"media_scenarios[{index}]."
+        if not isinstance(row, dict):
+            issues.append(prefix + "invalid_scenario")
+            continue
+        source, scenario = row.get("source"), row.get("scenario")
+        if not isinstance(source, str) or source not in MEDIA:
+            issues.append(prefix + "invalid_source")
+            continue
+        if not isinstance(scenario, str) or scenario not in MEDIA_SCENARIOS:
+            issues.append(prefix + "invalid_scenario")
+            continue
+        if (source, scenario) in seen:
+            issues.append(f"duplicate_scenario_{source}.{scenario}")
+        seen.add((source, scenario))
+        problems = ["missing_" + field for field in sorted(MEDIA_FIELDS - row.keys())]
+        if row.keys() - MEDIA_FIELDS:
+            problems.append("unexpected_field")
+        if not MEDIA_FIELDS - row.keys():
+            problems.extend(check_media_scenario(row, receipt, refs, simulated))
+        if not problems:
+            valid[index] = row
+        issues.extend(prefix + problem for problem in problems)
+    issues.extend(f"missing_scenario_{source}.{scenario}" for source in MEDIA for scenario in MEDIA_SCENARIOS
+                  if (source, scenario) not in seen)
+    claims = {token: name for name, token in named.items() if isinstance(token, str)}
+    issues.extend(f"media_scenarios[{index}].reused_ref" for index in reused_media_refs(valid, claims))
+    issues.extend(check_media_links(valid))
+    return issues
+
+
 HOLDOUT_MEASUREMENTS = ("quality", "latency", "cost", "isolation")
 
 
@@ -1961,7 +2363,7 @@ def check_travel(row, data, environment, tenant):
     if key.startswith("UCV-"):
         allowed.update((*LINKS, "events"))
     elif key == "native_voice_media":
-        allowed.update(("phone_source", "webrtc_source"))
+        allowed.update(("phone_source", "webrtc_source", "media_scenarios"))
     elif key == "real_channels":
         allowed.add("channel_operations")
     elif key == "ragflow_measurements":
@@ -2009,12 +2411,7 @@ def check_travel(row, data, environment, tenant):
     if key == "ragflow_measurements":
         issues.extend(check_ragflow(data, refs, simulated))
     if key == "native_voice_media":
-        gateway = refs.get("gateway_sha")
-        if not shared.present(gateway) or not re.fullmatch("[0-9a-f]{40}", gateway):
-            issues.append("invalid_gateway_sha")
-        for field, sources in MEDIA.items():
-            if data.get(field + "_source") not in (("fixture",) if simulated else sources):
-                issues.append(f"invalid_{field}_source")
+        issues.extend(check_native_media(data, refs, simulated))
     if key.startswith("UCV-"):
         issues.extend(check_events(key, data, simulated))
     return issues
