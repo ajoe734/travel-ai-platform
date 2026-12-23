@@ -159,6 +159,47 @@ def test_pending_delivery_lists_every_requirement(tmp_path, receipt):
                 *("missing_" + name for name in UI + JOURNEYS))
 
 
+# 設計清單檢查器只要求結論非空，修正前 rejected 也會通過。
+@pytest.mark.parametrize("conclusion", [
+    "rejected", "not accepted", "conditionally accepted", "accepted with conditions", "附條件核准", "核准",
+    "Accepted", "ACCEPTED", " accepted", "accepted\n", "accepted.",
+])
+def test_unaccepted_conclusion(tmp_path, receipt, conclusion):
+    receipt["design_review"]["receipt"]["review"]["conclusion"] = conclusion
+    reject_only(tmp_path, receipt, "unaccepted_design")
+
+
+# 空值與非文字本來就不符設計清單契約，仍須同時指出未核准。
+@pytest.mark.parametrize(("conclusion", "extra"), [
+    (None, ()), (True, ()), (1, ()), (["accepted"], ()), ("", ()), (" ", ()),
+    ({"accepted": True}, ("design_receipt.unexpected_field",)),
+])
+def test_missing_or_non_text_conclusion(tmp_path, receipt, conclusion, extra):
+    receipt["design_review"]["receipt"]["review"]["conclusion"] = conclusion
+    reject_only(tmp_path, receipt, "design_receipt.review.conclusion.MISSING_REVIEW_CONCLUSION",
+                "design_receipt.review.status.CANNOT_MARK_VERIFIED_WITH_GAPS",
+                "incomplete_design_delivery", "unaccepted_design", *extra)
+
+
+def test_accepted_conclusion(tmp_path, receipt):
+    receipt["design_review"]["receipt"]["review"]["conclusion"] = "accepted"
+    write(tmp_path / f"{KEY}.json", receipt)
+    result = run(tmp_path / "rows.json", 0)
+    assert result["structure_complete"] and KEY in result["structurally_valid"]
+    assert result["external_acceptance"] == "external_pending"
+
+
+def test_reviewer_and_conclusion_are_both_reported(tmp_path, receipt):
+    receipt["design_review"]["receipt"]["review"].update(reviewer="王小明", conclusion="rejected")
+    reject_only(tmp_path, receipt, "invalid_design_reviewer", "unaccepted_design")
+
+
+@pytest.mark.parametrize("status", ["pending", "partial"])
+def test_unfinished_review_does_not_report_conclusion(tmp_path, receipt, status):
+    receipt["design_review"]["receipt"]["review"].update(status=status, conclusion="rejected")
+    reject_only(tmp_path, receipt, "unreviewed_design")
+
+
 @pytest.mark.parametrize(("path", "value", "issue"), [
     (("spec_version",), "Design Specification 0.1", "design_receipt.spec_version.SPEC_VERSION_MISMATCH"),
     (("source_commit",), "main", "design_receipt.source_commit.INVALID_SOURCE_COMMIT"),
