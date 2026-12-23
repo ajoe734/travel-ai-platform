@@ -321,6 +321,43 @@ def score_retrieval_only(
     }
 
 
+def retrieval_ceiling(annotations: Mapping[str, Any], engine: Mapping[str, str], *, ks: Sequence[int] = KS) -> dict[str, Any]:
+    """同一份標註在完美排序下的分數。實測等於此值時，表示語料已無法區分更好的設定。"""
+    entries = [
+        holdout.build_observation_entry_from_retrieval(case["query_id"], case["tenant_id"], {"hits": [
+            {"ref": item["ref"], "rank": rank} for rank, item in enumerate(
+                sorted(case["relevant_evidence"], key=lambda item: -item["relevance"]), start=1)]})
+        for case in annotations["cases"]
+    ]
+    observations = holdout.build_observations_from_retrieval_outcomes(
+        "ceiling", entries, source_kind="recorded_ragflow", engine=engine)
+    metrics = score_retrieval_only(annotations, observations, ks=ks)["retrieval_metrics"]
+    return {
+        **{name: {k: metrics[name][k]["value"] for k in metrics[name]}
+           for name in ("recall_at_k", "precision_at_k", "ndcg_at_k")},
+        "mrr": metrics["mrr"]["value"],
+    }
+
+
+def answerability_signal(queries: Mapping[str, Mapping[str, Any]], results: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """無答案問句仍取得多少片段，以及最高相似度能否與可回答問句分開。只作診斷，不是拒答率。"""
+    top = {True: [], False: []}
+    returned = 0
+    for query_id, result in results.items():
+        no_answer = queries[query_id]["expect_no_answer"]
+        scores = [hit["similarity"] for hit in result["hits"] if hit["similarity"] is not None]
+        returned += no_answer and bool(result["hits"])
+        if scores:
+            top[no_answer].append(round(max(scores), 4))
+    return {
+        "no_answer_queries": sum(item["expect_no_answer"] for item in queries.values()),
+        "no_answer_queries_with_hits": returned,
+        "no_answer_top_similarity": sorted(top[True]),
+        "answerable_top_similarity_min": min(top[False], default=None),
+        "separable_by_similarity": bool(top[True] and top[False]) and max(top[True]) < min(top[False]),
+    }
+
+
 def threshold_measurements(retrieval: Mapping[str, Any], report: Mapping[str, Any]) -> dict[str, Any]:
     """依計分器的 THRESHOLD_METRICS 逐項列出十項門檻的實測值，沒有量測就標示未量測。"""
     groups = {
@@ -442,8 +479,9 @@ class State:
         }
         self._write_private(self.env_path, "".join(f"{key}={value}\n" for key, value in env.items()))
 
-    def write(self, name: str, payload: Any) -> None:
-        text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    def write(self, name: str, payload: Any, *, compact: bool = False) -> None:
+        text = json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=None if compact else 2,
+                          separators=(",", ":") if compact else None) + "\n"
         if any(value in text for value in self.secret_values()):
             raise MeasurementError(f"證據檔 {name} 含有秘密，拒絕寫入")
         path = self.evidence / name
@@ -585,6 +623,8 @@ class ResourceSampler:
         cpu = ram = 0.0
         for line in output.splitlines():
             row = json.loads(line)
+            if row["Name"] == "--":  # 取樣瞬間已停止的容器
+                continue
             cores = float(row["CPUPerc"].rstrip("%")) / 100
             memory = parse_size(row["MemUsage"].split("/")[0])
             cpu, ram = cpu + cores, ram + memory
@@ -1057,7 +1097,7 @@ class Measurement:
             os.environ.get("MEASUREMENT_RUN_ID") or "local-dry-run", entries, source_kind="recorded_ragflow",
             engine=engine, telemetry=telemetry,
         )
-        self.state.write("observations.json", observations)
+        self.state.write("observations.json", observations, compact=True)
         report_path = self.state.evidence / "holdout-report.json"
         completed = subprocess.run(
             [sys.executable, str(ROOT / "scripts/ragflow_holdout.py"), "evaluate",
@@ -1068,7 +1108,9 @@ class Measurement:
         if completed.returncode not in (0, 1):
             raise MeasurementError(f"計分器退出碼 {completed.returncode}: {completed.stdout[-800:]}")
         report = load_json(report_path)
-        retrieval = score_retrieval_only(load_json(ANNOTATIONS_PATH), observations)
+        annotations = load_json(ANNOTATIONS_PATH)
+        retrieval = score_retrieval_only(annotations, observations)
+        retrieval["ceiling"] = retrieval_ceiling(annotations, engine)
         self.state.write("retrieval-metrics.json", retrieval)
         thresholds = threshold_measurements(retrieval, report)
         self.state.write("threshold-measurements.json", {
@@ -1077,7 +1119,8 @@ class Measurement:
         return verdict({"every_query_observed": answered == len(entries),
                         "zero_leakage": report["isolation_metrics"]["cross_tenant_hits"]["zero_leakage"]},
                        queries=len(entries), observed=answered, scorer_exit_code=completed.returncode,
-                       scorer_gate=report["gate"]["status"], thresholds=thresholds)
+                       scorer_gate=report["gate"]["status"], thresholds=thresholds,
+                       answerability=answerability_signal(self.travel.queries, self.scored))
 
     def repeat_latency(self, passes: int = 5) -> dict[str, Any]:
         first = [item["latency_ms"] for item in self.scored.values() if item["latency_ms"] is not None]
@@ -1104,6 +1147,7 @@ class Measurement:
             rows.append({
                 "query_id": query["query_id"], "owner": owner, "searched_as": other,
                 "status": crossed["status"], "owner_document_hits": foreign_hits(crossed, other),
+                "searcher_own_hits": len(crossed["hits"]) - foreign_hits(crossed, other),
                 "foreign_wire_chunks": foreign_wire_chunks(crossed, other),
                 "isolation_breach": crossed["isolation_breach"],
                 "control_target_hits": sum(hits_for(control, key) for key in targets),
@@ -1354,7 +1398,8 @@ class Measurement:
                     self.travel.register_dataset(tenant)
             if self.steps[-1]["status"] == "completed":
                 self._run_phases(results, engine, sampler, started_disk)
-            resources = {**sampler.summary(), "disk_gib_used": self._disk_used(started_disk)}
+            resources = {**sampler.summary(), "disk_gib_used": self._disk_used(started_disk),
+                         "containers_at_end": self._container_states()}
         self.state.write("resources.json", resources)
         required = ("ingestion", "scoring", "isolation", "drill-update", "drill-withdrawal", "drill-outage",
                     "drill-restore")
@@ -1370,6 +1415,15 @@ class Measurement:
         })
         print(json.dumps(outcome, ensure_ascii=False), flush=True)
         return 0 if passed else 1
+
+    def _container_states(self) -> dict[str, Any]:
+        """是否曾因記憶體上限被終止或重啟。還原演練會重建容器，故演練前後各記一次。"""
+        names = run("docker", "ps", "-a", "--format", "{{.Names}}").split()
+        rows = json.loads(run("docker", "inspect", *names)) if names else []
+        return {row["Name"].lstrip("/"): {
+            "status": row["State"]["Status"], "oom_killed": row["State"]["OOMKilled"], "restarts": row["RestartCount"],
+            "memory_limit_gib": round(row["HostConfig"]["Memory"] / 2**30, 2),
+        } for row in rows}
 
     def _disk_used(self, started_free: float) -> float:
         return round(max(0.0, started_free - host_resources()["disk_free_gib"]), 2)
@@ -1391,6 +1445,8 @@ class Measurement:
         ]
         for name, phase in phases:
             with self.step(name) as row:
+                if name == "drill-restore":
+                    self.state.write("containers-before-restore.json", self._container_states())
                 results[name] = phase()
                 self.state.write(f"{name}.json", results[name])
                 if "checks" in results[name]:
@@ -1414,7 +1470,7 @@ def command_preflight(state: State, args: argparse.Namespace) -> int:
     state.write("preflight.json", {
         "before_cleanup": before, "after_cleanup": after, "required_disk_free_gib": MIN_DISK_GIB,
         "required_memory_total_gib": MIN_MEMORY_GIB, "sufficient": enough,
-        "limits": resource_limits(), "limit_note": "既有環境變數。三者合計加上其餘容器須留在主機記憶體內。",
+        "limits": resource_limits(), "limit_note": "前兩項為基礎 compose 既有的環境變數，由預設 8g、6g 調低以適應 16 GiB 主機。各上限不等於實際用量。",
     })
     print(json.dumps(after), flush=True)
     return 0 if enough else 1
@@ -1422,7 +1478,7 @@ def command_preflight(state: State, args: argparse.Namespace) -> int:
 
 def resource_limits() -> dict[str, str]:
     return {name: os.environ.get(name, default) for name, default in (
-        ("RAGFLOW_MEM_LIMIT", "5g"), ("DOC_ENGINE_MEM_LIMIT", "4g"), ("EMBEDDING_MEM_LIMIT", "4g"))}
+        ("RAGFLOW_MEM_LIMIT", "5g"), ("DOC_ENGINE_MEM_LIMIT", "4g"), ("EMBEDDING_MEM_LIMIT", "6g"))}
 
 
 def command_model(state: State, args: argparse.Namespace) -> int:

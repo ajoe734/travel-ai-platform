@@ -18,7 +18,7 @@ services:
       - no-new-privileges:true
     environment:
       HF_HUB_OFFLINE: "1"
-    mem_limit: ${EMBEDDING_MEM_LIMIT:-4g}
+    mem_limit: ${EMBEDDING_MEM_LIMIT:-6g}
     volumes:
       - ${EMBEDDING_MODEL_DIR:?EMBEDDING_MODEL_DIR must be set}:/model:ro
     networks:

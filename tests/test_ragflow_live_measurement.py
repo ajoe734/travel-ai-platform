@@ -156,6 +156,25 @@ def test_threshold_rows_keep_unmeasured_metrics_unmeasured(annotations):
     assert all(rows[key]["measured"] is None for key in unmeasured)
 
 
+def test_ceiling_is_the_best_possible_score(annotations):
+    engine = {"release": holdout.PINNED_ENGINE_RELEASE, "image_digest": holdout.PINNED_ENGINE_IMAGE_DIGEST}
+    ceiling = live.retrieval_ceiling(annotations, engine)
+    assert ceiling["mrr"] == ceiling["ndcg_at_k"]["5"] == ceiling["recall_at_k"]["5"] == 1.0
+    # 部分問句有兩份相關文件，k=1 不可能全數召回；多數問句只有一份，precision@5 也不可能接近 1。
+    assert ceiling["recall_at_k"]["1"] < 1.0 and ceiling["precision_at_k"]["5"] < 0.3
+
+
+def test_answerability_signal_reports_overlap():
+    queries = {"a": {"expect_no_answer": False}, "n": {"expect_no_answer": True}}
+
+    def results(answerable, unanswerable):
+        return {"a": {"hits": [{"similarity": answerable}]}, "n": {"hits": [{"similarity": unanswerable}]}}
+
+    overlap = live.answerability_signal(queries, results(0.24, 0.32))
+    assert overlap["no_answer_queries_with_hits"] == 1 and overlap["separable_by_similarity"] is False
+    assert live.answerability_signal(queries, results(0.5, 0.3))["separable_by_similarity"] is True
+
+
 # --- 隔離與演練判定 ---
 
 
@@ -261,7 +280,9 @@ def test_resource_sampler_keeps_peaks():
     sampler = live.ResourceSampler()
     sampler.record('{"Name":"a","CPUPerc":"150.00%","MemUsage":"1GiB / 5GiB"}\n'
                    '{"Name":"b","CPUPerc":"50.00%","MemUsage":"512MiB / 4GiB"}')
-    sampler.record('{"Name":"a","CPUPerc":"10.00%","MemUsage":"2GiB / 5GiB"}')
+    sampler.record('{"Name":"a","CPUPerc":"10.00%","MemUsage":"2GiB / 5GiB"}\n'
+                   '{"Name":"--","CPUPerc":"0.00%","MemUsage":"0B / 0B"}')
+    assert "--" not in sampler.summary()["containers"]
     assert sampler.summary()["cpu_cores_peak"] == 2.0
     assert sampler.summary()["ram_gib_peak"] == 2.0
     assert sampler.summary()["containers"]["b"]["ram_gib_peak"] == 0.5
