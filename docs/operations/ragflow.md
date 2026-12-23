@@ -57,6 +57,22 @@
 
 - **故障降級**：當 RAGFlow 逾時、5xx、連線中斷或索引落後時，`RagflowRetrievalConnector` 一律回傳 `status="UNKNOWN"` 且 `fallback_used=false`。**不得**啟用任何自製分段、embedding、BM25 或向量備用管線。
 - **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
+- **還原舊備份後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但必須清除。還原完成且引擎可用後，對每個據點以 `MANAGER` 身分執行：
+  1. 列出要對帳的紀錄。這些紀錄都已撤回，順序不影響結果：
+
+     ```sql
+     SELECT source_id, revision, index_state, base_url, instance_id, dataset_id
+     FROM ragflow_document_sync
+     WHERE tenant_id = :tenant_id AND index_state IN ('DELETED', 'WITHDRAW_PENDING')
+     ORDER BY source_id, revision;
+     ```
+
+  2. 以 `create_ingestion_connector(..., require_active=False)` 建立該 dataset 的連接器，逐筆呼叫 `ragflow_sync.reconcile_deleted_document(session, scope, source_id=..., revision=..., ingestion_connector=...)`。
+  3. 依回傳處理。只有 `engine_cleared=true` 算完成：
+     - `retryable=true`：引擎查詢或刪除未成功，或另一次執行剛更新紀錄。排除原因後重跑同一筆。紀錄若停在 `WITHDRAW_PENDING`，也可用 `retry_pending_delete` 接續。
+     - `AMBIGUOUS_REMOTE_DOCUMENT`、`REMOTE_DOCUMENT_ID_MISMATCH`、`REMOTE_DOCUMENT_OWNERSHIP_MISMATCH`：無法證明歸屬，不會刪除。由維運人員核對引擎內的文件，不得直接以連接器刪除。
+  4. 全部完成後再跑一次，每筆都應為 `engine_cleared=true` 且 `resurfaced=false`。
+- **清除被取代的舊版**：來源更新後，舊版不會自動從引擎刪除。新版為 `INDEXED` 後，對舊版次呼叫 `withdraw_source_document(..., revision=<舊版次>, withdraw_governance=False)`。必須帶 `withdraw_governance=False`；預設值會要求撤回來源的最新版次，因此對舊版次會被拒絕。失敗時以 `retry_pending_delete` 接續。
 - **索引重建與退出**：
   1. 依 `deploy/ragflow/engine-pin.json` 部署新固定摘要實例（或核准替代引擎）。
   2. 從 Travel PostgreSQL 篩選所有 `confirmed=true`、`usage='ACTIVE'`、有效且具同意紀錄的 `source_version`。
@@ -74,6 +90,6 @@
 
 - **連線路徑**：隔離設定只使用 `internal: true` 網路，實測無法從宿主的 `127.0.0.1:9380` 連入。部署前須先決定 Travel API 的連線路徑。
 - **金鑰格式**：`RAGFLOW_CONNECTOR_KEY` 必須是 base64 編碼的 32 bytes（`openssl rand -base64 32`），格式錯誤時 RAGFlow 不會啟動。
-- **還原後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但須比對 `ragflow_document_sync` 中的 `DELETED` 紀錄並從引擎刪除。
-- **更新後的舊版**：舊版文件不會自動從引擎刪除，須另行清理。
+- **還原後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但須依第 5 節以 `reconcile_deleted_document` 逐筆對帳，不得改用連接器直接刪除。
+- **更新後的舊版**：舊版文件不會自動從引擎刪除，依第 5 節清除。
 - **無答案判斷**：檢索狀態 `FOUND` 只表示有片段達到相似度門檻，不表示問題有答案。
