@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 from types import SimpleNamespace
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 from connectors.ragflow import (
@@ -572,6 +573,14 @@ class _FakeDb:
             if not d:
                 return _FakeCursor([])
             return _FakeCursor([(d["operation_key"], d["base_url"], d["ragflow_document_id"], d["index_state"], d["delete_receipt"])])
+        if norm.startswith("SELECT OPERATION_KEY, BASE_URL, RAGFLOW_DOCUMENT_ID, INDEX_STATE, DELETE_RECEIPT, DELETED_AT FROM RAGFLOW_DOCUMENT_SYNC"):
+            d = self.doc_syncs.get(tuple(params))
+            return _FakeCursor([] if not d else [(
+                d["operation_key"], d["base_url"], d["ragflow_document_id"], d["index_state"], d["delete_receipt"], d["deleted_at"],
+            )])
+        if norm.startswith("SELECT DELETED_AT, SNAPSHOT_SIZE FROM RAGFLOW_DOCUMENT_SYNC"):
+            d = self.doc_syncs[tuple(params)]
+            return _FakeCursor([(d["deleted_at"], d["snapshot_size"])])
         if norm.startswith("SELECT INSTANCE_ID, DATASET_ID, BASE_URL, RAGFLOW_DOCUMENT_ID, UPLOAD_STATE, SOURCE_CONTEXT_PURPOSE"):
             tenant_id, source_id, rev = params
             d = self.doc_syncs.get((tenant_id, source_id, rev))
@@ -955,6 +964,43 @@ def _ret_ok(chunks: list[dict]) -> RagflowHttpResponse:
         status_code=200,
         body={"code": 0, "data": {"chunks": chunks, "doc_aggs": []}},
     )
+
+
+class _FakeEngine:
+    """保存文件狀態的假引擎。查無檔名時比照 v1.1.0 回 ``code`` 102，而不是空清單。"""
+
+    def __init__(self, docs: list[dict], *, before_send=None):
+        self.docs = {doc["id"]: doc for doc in docs}
+        self.before_send = before_send
+        self.failures: dict[str, SyncHttpResponse | Exception] = {}
+        self.calls: list[str] = []
+
+    def send(self, request: SyncHttpRequest) -> SyncHttpResponse:
+        self.calls.append(request.method)
+        if self.before_send:
+            self.before_send(request)
+        failure = self.failures.get(request.method)
+        if isinstance(failure, Exception):
+            raise failure
+        if failure is not None:
+            return failure
+        if request.method == "GET":
+            name = parse_qs(urlsplit(request.url).query)["name"][0]
+            docs = [doc for doc in self.docs.values() if doc["name"] == name]
+            return _sync_ok({"docs": docs}) if docs else _sync_error(f"you don't own the document {name}")
+        if request.method == "PATCH":
+            doc_id = request.url.rsplit("/", 1)[1]
+            if doc_id not in self.docs:
+                return _sync_error("can't find this document")
+            self.docs[doc_id]["status"] = "0"
+            return _sync_ok({"id": doc_id})
+        for doc_id in json.loads(request.body)["ids"]:
+            self.docs.pop(doc_id)
+        return _sync_ok({})
+
+
+def _sync_error(message: str) -> SyncHttpResponse:
+    return SyncHttpResponse(200, json.dumps({"code": 102, "message": message}).encode("utf-8"))
 
 
 class TestRagflowSyncOrchestration(unittest.TestCase):
@@ -5725,6 +5771,267 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         )
         self.assertEqual((s2_c2["status"], s2_c2["reason"], s2_c2["parse_state"]), ("UNKNOWN", "PARSE_STOPPING", "UNKNOWN"))
         self.assertEqual(_seq(tr_c2_after), [("GET", "documents")])
+
+    # --- 還原舊備份後對帳已撤回文件 ---
+
+    def _deleted_document(self) -> dict:
+        """以正式流程同步、索引並撤回一份文件；回傳其平台紀錄。"""
+        self._register_default_dataset()
+        ragflow_sync.sync_source_document(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1, instance_id=self.instance_id,
+            dataset_id=self.dataset_id, channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", document_payload=self.payload,
+            approval_id=self._seed_approval(), approved_at=EFF_FROM, effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+            ingestion_connector=self._connector(
+                _SyncFakeTransport([_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})])),
+            now=BASE_TIME,
+        )
+        indexed = ragflow_sync.reconcile_document_index(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1, now=BASE_TIME,
+            ingestion_connector=self._connector(_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc()]})])),
+        )
+        self.assertEqual(indexed["index_state"], "INDEXED")
+        withdrawn = ragflow_sync.withdraw_source_document(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1, purpose="guest_terms",
+            reason="政策撤回", ingestion_connector=self._connector(_FakeEngine([self._remote_doc()])),
+            withdraw_governance=False,
+        )
+        self.assertEqual(withdrawn["index_state"], "DELETED")
+        return self._row()
+
+    def _connector(self, transport) -> RagflowIngestionConnector:
+        return RagflowIngestionConnector(self._boundary(), transport=transport)
+
+    def _row(self) -> dict:
+        return self.db.committed_doc_syncs[(self.tenant_a, self.source_id, 1)]
+
+    def _reconcile_deleted(self, transport) -> dict:
+        return ragflow_sync.reconcile_deleted_document(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1,
+            ingestion_connector=self._connector(transport),
+        )
+
+    def _assert_blocked(self, _request=None) -> None:
+        """外部 I/O 期間沒有未提交交易，且撤回標記與檢索阻擋持續有效。"""
+        self.assertFalse(self.db.in_transaction)
+        self.assertIsNotNone(self._row()["revoked_at"])
+        search = ragflow_sync.knowledge_search(
+            self.viewer_a, channel="LINE", purpose="POLICY", visibility="traveler_visible", query="幾點入住",
+            config=self.config, transport=_RetrievalFakeTransport([]), clock=lambda: BASE_TIME,
+        )
+        self.assertEqual((search.status, search.verified_citations), ("NO_ANSWER", ()))
+
+    def _audits(self, action: str = "RAGFLOW_DOC_DELETED_RECONCILE") -> list[dict]:
+        return [detail for name, _, detail in self.db.audits if name == action]
+
+    def test_restored_document_is_missed_by_retry_and_cleared_by_deleted_reconcile(self) -> None:
+        self._deleted_document()
+        engine = _FakeEngine([self._remote_doc()], before_send=self._assert_blocked)
+
+        # 缺口：引擎內仍有同一文件，重試刪除卻不送任何請求就回報已刪除。
+        missed = ragflow_sync.retry_pending_delete(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1,
+            ingestion_connector=self._connector(engine),
+        )
+        self.assertEqual((missed["index_state"], missed["deleted"]), ("DELETED", True))
+        self.assertEqual((engine.calls, list(engine.docs)), ([], ["doc-a-1"]))
+
+        cleared = self._reconcile_deleted(engine)
+        self.assertEqual(engine.calls, ["GET", "PATCH", "DELETE"])
+        self.assertEqual(engine.docs, {})
+        self.assertEqual((cleared["index_state"], cleared["resurfaced"], cleared["engine_cleared"], cleared["reason"]),
+                         ("DELETED", True, True, "OK"))
+        self._assert_blocked()
+
+        # 重複執行只查清單，結果一致，也不改動刪除紀錄。
+        settled = self._row()
+        repeats = [self._reconcile_deleted(engine) for _ in range(2)]
+        self.assertEqual(repeats[0], repeats[1])
+        self.assertEqual((repeats[0]["resurfaced"], repeats[0]["engine_cleared"], repeats[0]["reason"]),
+                         (False, True, "REMOTE_DOCUMENT_ABSENT"))
+        self.assertEqual(engine.calls, ["GET", "PATCH", "DELETE", "GET", "GET"])
+        self.assertEqual(self._row(), settled)
+        self.assertEqual([item["reason"] for item in self._audits()],
+                         ["REMOTE_DOCUMENT_RESURFACED", "REMOTE_DOCUMENT_ABSENT", "REMOTE_DOCUMENT_ABSENT"])
+        self.assertEqual(len(self._audits("RAGFLOW_DOC_DELETED_RECONCILE_PREPARE")), 3)
+
+    def test_deleted_reconcile_list_failure_is_unconfirmed_and_retryable(self) -> None:
+        before = self._deleted_document()
+        for failure in (
+            TimeoutError(), OSError("down"), SyncHttpResponse(503, b""), SyncHttpResponse(401, b""),
+            _sync_ok({}), _sync_error("you don't own the dataset ds-a"), _sync_error("you don't own the document other.txt"),
+        ):
+            with self.subTest(failure=failure):
+                engine = _FakeEngine([self._remote_doc()], before_send=self._assert_blocked)
+                engine.failures["GET"] = failure
+                result = self._reconcile_deleted(engine)
+                self.assertEqual((result["engine_cleared"], result["resurfaced"], result["retryable"]), (False, False, True))
+                self.assertTrue(result["reason"].startswith("RECONCILE_LIST_"))
+                self.assertEqual(engine.calls, ["GET"])
+                self.assertEqual(self._row(), before)
+                self.assertFalse(self._audits()[-1]["engine_cleared"])
+
+    def test_deleted_reconcile_never_deletes_unproven_documents(self) -> None:
+        before = self._deleted_document()
+        name = self._remote_name()
+        own = self._remote_doc()
+        bare = {"dataset_id": self.dataset_id, "name": name, "size": len(self.content)}
+        cases = {
+            "同名異件": ([{**own, "id": "other", "meta_fields": {"operation_key": "other"}}], True, "REMOTE_DOCUMENT_ABSENT"),
+            "原識別但歸屬不符": ([self._remote_doc(meta_override={"operation_key": "other"})], False,
+                          "REMOTE_DOCUMENT_OWNERSHIP_MISMATCH"),
+            "其他租戶": ([self._remote_doc(meta_override={"operation_key": "ragflow-sync:tenant-b"})], False,
+                      "REMOTE_DOCUMENT_OWNERSHIP_MISMATCH"),
+            "其他 dataset": ([self._remote_doc(dataset_id="ds-b")], False, "REMOTE_DOCUMENT_OWNERSHIP_MISMATCH"),
+            "長度不符": ([{**bare, "id": "doc-a-1", "size": 999}], False, "REMOTE_DOCUMENT_OWNERSHIP_MISMATCH"),
+            "識別不同": ([self._remote_doc("doc-a-2")], False, "REMOTE_DOCUMENT_ID_MISMATCH"),
+            "多筆相符": ([own, self._remote_doc("doc-a-2")], False, "AMBIGUOUS_REMOTE_DOCUMENT"),
+        }
+        for label, (docs, cleared, reason) in cases.items():
+            with self.subTest(label):
+                engine = _FakeEngine(docs, before_send=self._assert_blocked)
+                result = self._reconcile_deleted(engine)
+                self.assertEqual((result["engine_cleared"], result["resurfaced"], result["reason"]), (cleared, False, reason))
+                self.assertEqual((engine.calls, len(engine.docs)), (["GET"], len(docs)))
+                self.assertEqual(self._row(), before)
+
+    def test_deleted_reconcile_without_recorded_id_deletes_only_proven_match(self) -> None:
+        self._deleted_document()
+        # 上傳未獲接受即撤回的紀錄沒有文件識別。
+        self.db.doc_syncs[(self.tenant_a, self.source_id, 1)].update(
+            ragflow_document_id=None, upload_state="FAILED", metadata_synced=False, parse_state="NOT_REQUESTED",
+            parse_attempt=0, reconcile_version=0)
+        self.db.committed_doc_syncs = copy.deepcopy(self.db.doc_syncs)
+        foreign = _FakeEngine([self._remote_doc("other", meta_override={"operation_key": "other"})
+                               | {"name": self._remote_name()}])
+        result = self._reconcile_deleted(foreign)
+        self.assertEqual((result["engine_cleared"], result["reason"]), (False, "REMOTE_DOCUMENT_OWNERSHIP_MISMATCH"))
+        self.assertEqual(foreign.calls, ["GET"])
+
+        engine = _FakeEngine([self._remote_doc()], before_send=self._assert_blocked)
+        result = self._reconcile_deleted(engine)
+        self.assertEqual((result["engine_cleared"], result["ragflow_document_id"], engine.docs), (True, "doc-a-1", {}))
+
+    def test_deleted_reconcile_partial_failure_resumes_from_durable_state(self) -> None:
+        self._deleted_document()
+        for resume in ("retry", "reconcile"):
+            for method in ("PATCH", "DELETE"):
+                with self.subTest(resume=resume, method=method):
+                    engine = _FakeEngine([self._remote_doc()], before_send=self._assert_blocked)
+                    engine.failures[method] = SyncHttpResponse(503, b"")
+                    failed = self._reconcile_deleted(engine)
+                    self.assertEqual((failed["index_state"], failed["resurfaced"], failed["engine_cleared"], failed["retryable"]),
+                                     ("WITHDRAW_PENDING", True, False, True))
+                    self.assertEqual((self._row()["index_state"], self._row()["deleted_at"]), ("WITHDRAW_PENDING", None))
+                    self._assert_blocked()
+
+                    engine.failures.clear()
+                    if resume == "retry":
+                        done = ragflow_sync.retry_pending_delete(
+                            self.session_a, self.scope_a, source_id=self.source_id, revision=1,
+                            ingestion_connector=self._connector(engine))
+                        self.assertTrue(done["deleted"])
+                    else:
+                        self.assertTrue(self._reconcile_deleted(engine)["engine_cleared"])
+                    self.assertEqual((self._row()["index_state"], engine.docs), ("DELETED", {}))
+
+    def test_lost_delete_response_converges_on_rerun(self) -> None:
+        self._deleted_document()
+        engine = _FakeEngine([self._remote_doc()])
+
+        def delete_then_lose_response(request) -> None:
+            if request.method == "DELETE":
+                engine.docs.clear()
+
+        engine.before_send = delete_then_lose_response
+        engine.failures["DELETE"] = TimeoutError()
+        failed = self._reconcile_deleted(engine)
+        self.assertEqual((failed["index_state"], failed["engine_cleared"]), ("WITHDRAW_PENDING", False))
+
+        # 其他停用失敗仍維持待刪除；只有引擎明確回報查無此識別才結案。
+        engine.failures["PATCH"] = _sync_error("can't find this dataset")
+        self.assertFalse(self._reconcile_deleted(engine)["engine_cleared"])
+        engine.failures.clear()
+        done = self._reconcile_deleted(engine)
+        self.assertEqual((done["index_state"], done["engine_cleared"], done["reason"]),
+                         ("DELETED", True, "REMOTE_DOCUMENT_ALREADY_ABSENT"))
+
+    def test_deleted_reconcile_crash_after_transition_keeps_pending(self) -> None:
+        self._deleted_document()
+        engine = _FakeEngine([self._remote_doc()])
+        engine.failures["PATCH"] = RuntimeError("process died")
+        with self.assertRaises(RuntimeError):
+            self._reconcile_deleted(engine)
+        self.assertEqual(self._row()["index_state"], "WITHDRAW_PENDING")
+        self._assert_blocked()
+
+    def test_interleaved_deleted_reconcile_does_not_overwrite_newer_result(self) -> None:
+        self._deleted_document()
+        for inner_fails in (False, True):
+            with self.subTest(inner_fails=inner_fails):
+                inner_engine = _FakeEngine([self._remote_doc()])
+                if inner_fails:
+                    inner_engine.failures["DELETE"] = SyncHttpResponse(503, b"")
+                inner: dict = {}
+
+                def interleave(_request) -> None:
+                    if not inner:
+                        inner.update(self._reconcile_deleted(inner_engine))
+                        inner["row"] = self._row()
+
+                outer_engine = _FakeEngine([self._remote_doc()], before_send=interleave)
+                outer = self._reconcile_deleted(outer_engine)
+                self.assertEqual(inner["engine_cleared"], not inner_fails)
+                self.assertEqual((outer["reason"], outer["engine_cleared"], outer["retryable"]),
+                                 ("STALE_RECONCILE_RESULT_IGNORED", False, True))
+                self.assertEqual(outer_engine.calls, ["GET"])
+                self.assertEqual(self._row(), inner["row"])
+                self.assertEqual(self._audits()[-1]["ignored_reason"], "REMOTE_DOCUMENT_RESURFACED")
+
+    def test_deleted_reconcile_ignores_other_worker_success_when_own_delete_fails(self) -> None:
+        self._deleted_document()
+        other = _FakeEngine([self._remote_doc()])
+
+        def other_worker_finishes(request) -> None:
+            if request.method == "DELETE":
+                ragflow_sync.retry_pending_delete(
+                    self.session_a, self.scope_a, source_id=self.source_id, revision=1,
+                    ingestion_connector=self._connector(other))
+
+        engine = _FakeEngine([self._remote_doc()], before_send=other_worker_finishes)
+        engine.failures["DELETE"] = TimeoutError()
+        result = self._reconcile_deleted(engine)
+        self.assertEqual((result["index_state"], result["engine_cleared"], result["retryable"], result["reason"]),
+                         ("DELETED", False, True, "STALE_DELETE_RESULT_IGNORED"))
+
+    def test_deleted_reconcile_rejects_role_state_and_boundary_with_zero_egress(self) -> None:
+        before = self._deleted_document()
+        engine = _FakeEngine([self._remote_doc()])
+
+        def call(session, scope, **boundary):
+            return ragflow_sync.reconcile_deleted_document(
+                session, scope, source_id=self.source_id, revision=1,
+                ingestion_connector=RagflowIngestionConnector(self._boundary(**boundary), transport=engine))
+
+        for role in ("OPERATOR", "VIEWER"):
+            actor = str(uuid4())
+            self.db.roles[(self.tenant_a, actor)] = role
+            session = _FakeStoreSession(self.db, actor)
+            with self.subTest(role=role), self.assertRaises(PermissionError):
+                call(session, session.switch(self.tenant_a))
+        actor = str(uuid4())
+        self.db.roles[(self.tenant_b, actor)] = "MANAGER"
+        session_b = _FakeStoreSession(self.db, actor)
+        with self.assertRaises(PermissionError):
+            call(session_b, session_b.switch(self.tenant_b), tenant=self.tenant_b)
+        for boundary in ({"dataset_id": "ds-b"}, {"base_url": "http://other.internal:9380"}, {"tenant": self.tenant_b}):
+            with self.subTest(boundary=boundary), self.assertRaises(PermissionError):
+                call(self.session_a, self.scope_a, **boundary)
+        self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]["index_state"] = "LAGGING"
+        with self.assertRaises(ValueError):
+            call(self.session_a, self.scope_a)
+        self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]["index_state"] = "DELETED"
+        self.assertEqual((engine.calls, self._row()), ([], before))
 
 
 if __name__ == "__main__":
