@@ -37,6 +37,7 @@ def default_state() -> dict[str, Any]:
         "provider_pauses": {},
         "provider_pause_schema": 3,
         "deadlock_recovery": {},
+        "ready_dispatcher": {},
         "failure_streaks": {},
         "chair_reassignment_guards": {},
         "governance_escalations": {},
@@ -115,6 +116,8 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     state["provider_pause_schema"] = 3
     if not isinstance(state.get("deadlock_recovery"), dict):
         state["deadlock_recovery"] = {}
+    if not isinstance(state.get("ready_dispatcher"), dict):
+        state["ready_dispatcher"] = {}
     state.setdefault("failure_streaks", {})
     state.setdefault("chair_reassignment_guards", {})
     state.setdefault("dispatch_pauses", [])

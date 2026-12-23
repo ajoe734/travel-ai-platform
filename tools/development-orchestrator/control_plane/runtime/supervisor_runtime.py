@@ -196,6 +196,7 @@ from common import (
     ensure_task_brief,
     load_config,
     load_json,
+    load_rotation_cooldowns,
     load_status,
     new_runtime_id,
     normalize_agent_id,
@@ -8893,6 +8894,124 @@ def verification_held(config, state, task):
     )
 
 
+def review_skip_details(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any],
+    code: str,
+    task_id: str,
+    agent_id: str,
+) -> dict[str, Any]:
+    """Evidence for a skip the dispatcher already decided; never decides one itself."""
+    def occupants(statuses: Any, only_task: str | None = None) -> list[dict[str, Any]]:
+        return [
+            {"run_id": run_id, "worker_status": worker.get("status"), "task_id": worker.get("task_id")}
+            for run_id, worker in state.get("workers", {}).items()
+            if worker.get("status") in statuses
+            and normalize_agent_id(str(worker.get("agent_id") or "")) == agent_id
+            and only_task in (None, str(worker.get("task_id") or ""))
+        ]
+
+    def pending_events(only_task: str | None = None) -> list[dict[str, Any]]:
+        records = state.get("queue", {}).get("events", {})
+        started = active_worker_queue_event_ids(state, set(ACTIVE_RUNTIME_STATUSES))
+        events = []
+        for event in load_event_queue(config):
+            event_id = str(event.get("event_id") or "")
+            record = records.get(event_id, {})
+            if (
+                event_id and event_id not in started
+                and record.get("status") not in {"completed", "failed"}
+                and event.get("target_agent") == agent_id
+                and only_task in (None, str(event.get("task_id") or ""))
+            ):
+                events.append({
+                    "event_id": event_id,
+                    "status": record.get("status") or "queued",
+                    "task_id": event.get("task_id"),
+                    "next_retry_at": record.get("next_retry_at"),
+                })
+        return events
+
+    if code == "redispatch_cooldown":
+        # The deferring attempt is the newest of those that defer on their own.
+        run_id, worker = max(
+            (
+                (run_id, worker)
+                for run_id, worker in state.get("workers", {}).items()
+                if redispatch_is_deferred({run_id: worker}, task_id, display_name_for(config, agent_id))
+            ),
+            key=lambda item: str(item[1].get("completed_at") or item[1].get("last_event_at") or ""),
+            default=(None, {}),
+        )
+        return {
+            "run_id": run_id,
+            "worker_status": worker.get("status"),
+            "expires_at": worker.get("redispatch_after"),
+        }
+    if code == "worker_occupied":
+        return {"occupants": occupants(ACTIVE_RUNTIME_STATUSES, task_id)}
+    if code == "pending_event":
+        return {"pending_events": pending_events(task_id)}
+    if code == "lane_full":
+        return {
+            "capacity": max_tasks_per_agent_for_lane(ready_dispatch_settings(config), agent_id),
+            "occupants": occupants(OCCUPIED_WORKER_STATUSES),
+            "pending_events": pending_events(),
+        }
+    if code == "lane_paused":
+        pauses = [
+            {"kind": entry.get("kind"), "resume_at": entry.get("resume_at")}
+            for entry in provider_pause_registry(state).values()
+            if isinstance(entry, dict) and pause_covers_lane(config, provider_report, entry, agent_id)
+        ]
+        rotation = _antigravity_rotation_for_worker(config, {"agent_id": agent_id})
+        return {
+            "auth_ready": provider_info_for_agent(config, provider_report, agent_id).get("auth_ready"),
+            "pauses": pauses,
+            "model_cooldowns": (
+                load_rotation_cooldowns(config, provider_report_key_for_agent(config, agent_id))
+                if rotation["enabled"] else {}
+            ),
+        }
+    if code == "awaiting_chair":
+        record = failure_streak_registry(state).get(failure_streak_key(task_id, "reviewer"), {})
+        return {"run_id": record.get("last_worker_run_id"), "failure_count": record.get("count")}
+    return {}
+
+
+def record_review_skips(
+    config: dict[str, Any], dispatcher_state: dict[str, Any], skips: dict[str, dict[str, Any]]
+) -> None:
+    """Replace last tick's skips, logging only those whose reason is new.
+
+    Cards that were dispatched or left review are absent from ``skips``, so
+    replacing the mapping clears them. ``since`` is the only timestamp: a
+    per-tick one would rewrite the state file on every idle tick.
+    """
+    previous = dispatcher_state.pop("review_skips", {})
+    if skips:
+        dispatcher_state["review_skips"] = skips
+    for task_id, skip in skips.items():
+        before = previous.get(task_id, {})
+        if all(before.get(key) == skip[key] for key in ("reason", "reviewer", "candidate_sha")):
+            skip["since"] = before.get("since")
+            continue
+        skip["since"] = utc_now()
+        try:
+            write_activity_log(
+                config,
+                {
+                    "type": "review_dispatch_skipped",
+                    "message": f"Review of {task_id} not dispatched to {skip['reviewer']}: {skip['reason']}.",
+                    "target_agent": skip["reviewer"],
+                    **skip,
+                },
+            )
+        except (KeyError, OSError):  # no configured or writable log; the state record still stands
+            pass
+
+
 def dispatch_ready_tasks(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -8927,6 +9046,11 @@ def dispatch_ready_tasks(
 
     agent_ids = list(config.get("agents", {}).keys())
     dispatcher_state = state.setdefault("ready_dispatcher", {})
+    receipts = dispatcher_state.get("owner_verifications")
+    if receipts and tasks:  # a missing board also reads as empty, so it proves no task has left
+        dispatcher_state["owner_verifications"] = {
+            task_id: receipt for task_id, receipt in receipts.items() if task_id in task_map
+        }
     start_cursor = 0
     if agent_ids:
         try:
@@ -8946,8 +9070,35 @@ def dispatch_ready_tasks(
     changed = False
     dispatches = 0
     last_dispatched_agent_id: str | None = None
+    dispatched_task_ids: set[str] = set()
+    review_skips: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def is_review_card(task: dict[str, Any]) -> bool:
+        return str(task.get("status") or "").lower() in domain_policy.review_statuses
+
+    def held_by(task_id: str, agent_id: str) -> str | None:
+        if (task_id, agent_id) in active_task_agents:
+            return "worker_occupied"
+        return "pending_event" if (task_id, agent_id) in pending_task_agents else None
+
+    def note_review_skip(task: dict[str, Any], agent_id: str, target_agent: str | None, code: str) -> None:
+        if not is_review_card(task) or task.get(reviewer_field) != target_agent:
+            return
+        task_id = str(task[task_id_field])
+        review_skips[(task_id, str(target_agent))] = {
+            "reason": code,
+            **review_skip_details(config, state, provider_report, code, task_id, agent_id),
+        }
+
+    def note_lane_skip(agent_id: str, code: str) -> None:
+        # A card already held on this lane is waiting for its own attempt, not for the lane.
+        target_agent = display_name_for(config, agent_id)
+        for task in tasks:
+            held = held_by(str(task[task_id_field]), agent_id)
+            note_review_skip(task, agent_id, target_agent, held or code)
 
     def record_pending_dispatch(agent_id: str, target_agent: str, task_id: str, reason: str, event_key: str) -> None:
+        dispatched_task_ids.add(task_id)
         seen[event_key] = utc_now()
         pending_event_keys.add(event_key)
         pending_agents.add(agent_id)
@@ -8982,8 +9133,10 @@ def dispatch_ready_tasks(
             lane_capacity = max_tasks_per_agent_for_lane(settings, agent_id)
             lane_load = active_agent_counts.get(agent_id, 0) + pending_agent_counts.get(agent_id, 0)
             if lane_load >= lane_capacity:
+                note_lane_skip(agent_id, "lane_full")
                 continue
             if is_agent_dispatch_paused(config, state, agent_id, provider_report=provider_report):
+                note_lane_skip(agent_id, "lane_paused")
                 continue
 
             target_agent = display_name_for(config, agent_id)
@@ -8996,12 +9149,15 @@ def dispatch_ready_tasks(
                 if not task_id:
                     continue
                 if redispatch_is_deferred(state.get("workers", {}), task_id, target_agent):
+                    note_review_skip(task, agent_id, target_agent, "redispatch_cooldown")
                     continue
                 task_status = str(task.get("status") or "").lower()
                 task_owner = task.get(owner_field)
                 task_reviewer = task.get(reviewer_field)
 
-                if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
+                held = held_by(task_id, agent_id)
+                if held:
+                    note_review_skip(task, agent_id, target_agent, held)
                     continue
                 verification = verifications.get(task_id)
                 if verification and (target_agent != task_owner or verification["key"] in seen
@@ -9010,6 +9166,7 @@ def dispatch_ready_tasks(
                 if (verification or pending_acceptance_review(task)) and (task_id in active_task_ids or task_id in pending_task_ids):
                     continue
                 if not task_is_dispatch_eligible_for_agent(task, target_agent):
+                    note_review_skip(task, agent_id, target_agent, "reviewer_ineligible")
                     continue
 
                 normalized_task = {
@@ -9031,6 +9188,7 @@ def dispatch_ready_tasks(
                 priority = dispatch_reason_priority(reason)
 
                 if reason and task_waiting_on_chair_reassignment(state, task, reason=reason, target_agent=target_agent):
+                    note_review_skip(task, agent_id, target_agent, "awaiting_chair")
                     continue
 
                 helper_claim_allowed_statuses = {str(v).lower() for v in helper_settings.get("task_statuses", ["backlog", "todo", "in_progress", "review"])}
@@ -9120,6 +9278,7 @@ def dispatch_ready_tasks(
 
                 event = verifications.get(task_id) or build_dispatch_event(task, target_agent, reason, task_map)
                 if event["key"] in pending_event_keys:
+                    note_review_skip(task, agent_id, target_agent, "pending_event")
                     continue
                 candidates.append((priority, index, task, reason))
 
@@ -9148,6 +9307,20 @@ def dispatch_ready_tasks(
         else:
             dispatcher_state["next_agent_cursor"] = start_cursor
 
+    # A review card no lane turned down was either never reached this tick or has no lane to reach it.
+    unreached = "tick_budget_exhausted" if dispatches >= max_dispatches_per_tick else "reviewer_lane_missing"
+    record_review_skips(config, dispatcher_state, {
+        str(task[task_id_field]): {
+            "task_id": str(task[task_id_field]),
+            "reviewer": str(task.get(reviewer_field) or ""),
+            "candidate_sha": task.get("candidate_sha"),
+            **review_skips.get(
+                (str(task[task_id_field]), str(task.get(reviewer_field) or "")), {"reason": unreached}
+            ),
+        }
+        for task in tasks
+        if is_review_card(task) and str(task[task_id_field]) not in dispatched_task_ids
+    })
     return changed
 
 
