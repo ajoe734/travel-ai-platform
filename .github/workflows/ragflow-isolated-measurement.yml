@@ -3,6 +3,8 @@ name: RAGFlow isolated measurement
 # 只能手動觸發。在拋棄式 GitHub 主機上啟動固定摘要的 RAGFlow，結束時停止並移除全部容器。
 # 不使用 repository secrets，所有密碼與金鑰於執行時產生並遮罩。
 on:
+  push:
+    branches: [claude2/voice-e2e-travel-01-dev-31]
   workflow_dispatch:
     inputs:
       ragflow_mem_limit:
@@ -21,6 +23,7 @@ concurrency:
 
 jobs:
   measure:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     env:
