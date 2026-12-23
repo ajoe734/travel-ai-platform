@@ -20,6 +20,7 @@ from services.ops.canary import (
     CanaryRegistry, ChannelFlag, UnresolvedOperations, assess_rollback_readiness, measure_unresolved,
 )
 from services.ops.telemetry import TelemetryHandler
+from services.voice.errors import VoiceStateConflict
 from services.voice.service import VoiceService
 from tests.db.full_v1_aftercare.test_thread_tools_pg import prepare
 from tests.db.full_v1_application.test_thread_http import Provider, login
@@ -264,6 +265,48 @@ def test_open_voice_transfer_blocks_rollback_until_terminal(conn, tenant_a, tena
     apply(transfer, "CONNECTED", None)
     assert_blocked("UNKNOWN", unknown=1)
     assert_ready(tenant_b)
+
+
+@pytest.mark.parametrize("ringing", [False, True])
+def test_late_transfer_failure_after_close_unblocks_rollback(conn, tenant_a, tenant_b, case_factory, ringing):
+    """通話先關閉時，晚到的響鈴與接通不能解除阻擋，供應商回報的失敗才可以。他店各自計數。"""
+    voice = VoiceService(transfer_destinations={"desk"})
+
+    def pending(tenant):
+        session = _active_session(voice, conn, tenant, case_factory)
+        with db.tenant_transaction(conn, tenant):
+            return session, voice.request_transfer(conn, tenant_id=tenant, session_id=session, destination_ref="desk")
+
+    def assess(tenant):
+        with db.tenant_transaction(conn, tenant):
+            found = measure_unresolved(conn, tenant_id=tenant)
+        flag = ChannelFlag(tenant, "VOICE", "MOCK", mode="STOPPED", single_owner=True)
+        return found.pending, found.unknown, found.in_flight, assess_rollback_readiness(
+            flag, unresolved=found, schema_compatible=True, external_committed=False).action
+
+    def report(status):
+        """回傳拒絕原因與入帳後的回退判定。"""
+        rejected = None
+        with db.tenant_transaction(conn, tenant_a):
+            try:
+                voice.apply_transfer_result(conn, tenant_id=tenant_a, transfer_id=transfer, status=status,
+                                            provider_result_ref="late")
+            except VoiceStateConflict as exc:
+                rejected = str(exc)
+        return rejected, assess(tenant_a)
+
+    session, transfer = pending(tenant_a)
+    pending(tenant_b)
+    if ringing:
+        assert report("RINGING")[0] is None
+    with db.tenant_transaction(conn, tenant_a):
+        voice.close_session(conn, tenant_id=tenant_a, session_id=session)
+    blocked = (1, 0, 0, "BLOCKED")
+    assert assess(tenant_a) == assess(tenant_b) == blocked
+    for status in ("RINGING", "CONNECTED"):
+        assert report(status) == ("invalid transfer/session transition", blocked)
+    assert report("FAILED") == (None, (0, 0, 0, "ROLLBACK_READY"))
+    assert assess(tenant_b) == blocked
 
 
 def test_unresolved_counts_received_inbox_until_processed(conn, tenant_a, tenant_b):

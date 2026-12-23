@@ -10,7 +10,7 @@ from connectors.voice_gateway.boundary import (
     CAP_TRANSPORT_MAP, VoiceGatewayBoundary, default_development_capabilities,
 )
 from connectors.voice_gateway.types import (
-    MediaEventEnvelope, RecordingDecision, RecordingProofKind, TransferState, TransportKind,
+    MediaEventEnvelope, RecordingDecision, RecordingProofKind, SessionState, TransferState, TransportKind,
     VerificationTier, media_event_payload_hash,
 )
 from db.repository import full_v1, voice_repository
@@ -127,6 +127,67 @@ def test_missed_transfer_preserves_work_before_connected(call):
     with gateway.store.control(route) as (conn, _):
         _, case = voice_repository.lock_session_and_case(conn, **route.local())
         assert case["current_owner"]["actor_kind"] == "HUMAN_MERCHANT"
+
+
+def ended_transfer(gateway, route, *, ringing=False):
+    """旅客在轉接未決時掛斷。回傳遠端轉接、本地識別與讀取兩側狀態的函式。"""
+    args = route.binding.tenant_id, route.binding.provider_ref
+    transfer = gateway.request_transfer(*args, "desk")
+    if ringing:
+        gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
+    assert send(gateway, route, 1, "ended")["status"] == "ok"
+    with gateway.store.control(route) as (conn, _):
+        local = gateway.store.transfer_id(conn, route, transfer.transfer_id)
+
+    def state():
+        # 另開交易讀取，授權到期後仍可核對資料庫內容。
+        with gateway.store.transaction(route) as conn:
+            session, case = voice_repository.lock_session_and_case(conn, **route.local())
+            rows = conn.execute("SELECT status,provider_result_ref FROM voice_transfer WHERE session_id=%s",
+                                (route.session_id,)).fetchall()
+            work = conn.execute("""SELECT w.id::text,w.work_type,e.event_type FROM work w JOIN work_event e
+                                   ON (e.tenant_id,e.work_id)=(w.tenant_id,w.id) WHERE w.case_id=%s
+                                   AND w.work_type='VOICE_TRANSFER_FOLLOWUP'""", (case["id"],)).fetchall()
+        return (session["status"], case["current_owner"], case["owner_revision"], rows, work,
+                gateway.boundary.get_session(**route.gateway()).state)
+
+    return args, transfer.transfer_id, local, state
+
+
+@pytest.mark.parametrize("ringing", [False, True])
+@pytest.mark.parametrize("terminal", [TransferState.FAILED_NO_AGENT, TransferState.CANCELLED])
+def test_provider_failure_after_caller_hung_up(call, terminal, ringing):
+    gateway, route = call
+    args, remote, local, state = ended_transfer(gateway, route, ringing=ringing)
+    before = state()
+    assert (before[0], before[4], before[5]) == ("CLOSED", [], SessionState.CLOSED)
+    expected = ("CLOSED", *before[1:3], [("FAILED", remote)],
+                [(local, "VOICE_TRANSFER_FOLLOWUP", "VoiceTransferFollowupRequested")], SessionState.CLOSED)
+    for _ in range(2):
+        record = gateway.transfer_result(*args, remote, terminal)
+        assert (record.state, record.owner_epoch_after) == (terminal, route.owner_epoch)
+        assert state() == expected
+    with pytest.raises(VoiceStateConflict):
+        gateway.transfer_result(*args, remote, TransferState.BRIDGED_CONNECTED, connected_ref="late-bridge")
+    assert state() == expected
+
+
+def test_late_bridge_and_expired_grant_stay_pending(call, admin_database_url):
+    """晚到的接通仍須向供應商查證。授權到期後，失敗回報也不放行。"""
+    gateway, route = call
+    args, remote, _, state = ended_transfer(gateway, route, ringing=True)
+    before = state()
+    with pytest.raises(VoiceStateConflict):
+        gateway.transfer_result(*args, remote, TransferState.BRIDGED_CONNECTED, connected_ref="late-bridge")
+    assert state() == before
+    with psycopg.connect(admin_database_url) as admin:
+        # 授權只可新增。僅在測試中略過觸發器，模擬時間已過期限。
+        admin.execute("SET session_replication_role = replica")
+        assert admin.execute("UPDATE session_grant SET expires_at=clock_timestamp() WHERE id=%s",
+                             (route.identity_grant_id,)).rowcount == 1
+    with pytest.raises(PermissionError, match="expired or revoked"):
+        gateway.transfer_result(*args, remote, TransferState.FAILED_NO_AGENT)
+    assert state() == before
 
 
 @pytest.mark.parametrize("kind", ["ended", "disconnected", "reconnecting"])
