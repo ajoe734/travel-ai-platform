@@ -190,6 +190,17 @@ DEVICE_OPERATIONS 所列代碼，取自 V1-AT-047、060 共用的 DEVICE_EVIDENC
 實測申報的 device_environment 與 device_source 沿用該兩項的 DEVICE_ENVIRONMENTS 與實機來源規則，
 模擬分別只收 simulation 與 fixture。refs 為各自獨立的 UUIDv4。此處不證明設計審查或實機操作已完成，
 也不代替 V1-AT-047、060 的逐列收據。
+operational_acceptance_sha 另填 component_versions，REQUIRED_REFS 所列元件各一筆，恰含 COMPONENT_FIELDS，
+綁定同外層收據，evidence_ref 對 refs 的同名引用。migration、db 的 version 須為本儲存庫最新 migration，
+media 為固定 Gateway SHA 並與 native_voice_media 相同，ragflow 為固定映像摘要，model、provider、runtime
+須為含數字的固定版本，不收 latest 等浮動名稱。其餘 version 須為候選 SHA。須在候選版本的工作樹執行。
+release_matrix 另填 release_items，RELEASE_ITEMS 的 F01～F12、旅行社與五類服務、UCV-11 的 12 項故障情境
+（依任務文件的編號）及四項負向結果各一筆，evidence_ref 對所屬群組的 refs，receipt_ref 逐列獨立。layer 區分
+未執行、模擬、DB、供應商測試與正式使用，須等於收據 environment 才算達成。四項負向結果為跨渠道單案、
+單一提交、真人接手不競爭與租戶隔離。每列 checked_count 為實際核對數，violation_count 須為零。
+canary_recovery 另填 rollout_steps，ROLLOUT_STEPS 每步一筆，依該表順序發生，一份收據只收一個租戶渠道。
+approval_ref 均對 refs.approval，observed 恰為該步的必要觀察。rollback 只收可回退的結果，須向前修復者
+不算完成回退演練。重新啟用須用新的 policy_version。此處不核發啟用許可，正式發布仍由人員決定。
 canary_recovery 收據除決策引用外，另填 retirement_decision。KEEP_LEGACY
 保留舊入口，不附退役資料。REQUEST_REVIEW 僅申請人工覆核，須在清單列獨立填
 deployment_inventory（candidate_sha、tenant_id、environment、assessment_id、
@@ -243,14 +254,15 @@ design = load_design_validator()
 
 
 REQUIRED_REFS = {
-    "operational_acceptance_sha": ("migration", "db", "api", "worker", "ui", "model", "ci"),
+    "operational_acceptance_sha": ("migration", "db", "api", "worker", "ui", "channel_event", "model", "provider",
+                                   "media", "ragflow", "operation_receipt", "ci", "runtime", "negative_result"),
     "real_channels": ("authorization", "line", "web", "email", "pms", "notification", "payment"),
     "native_voice_media": ("gateway_sha", "travel_api", "webrtc", "phone", "handoff", "consent"),
     "ragflow_measurements": ("image_digest", "holdout", "quality", "latency", "cost", "isolation"),
     "design_and_devices": ("design_review", "journeys", "mobile", "keyboard", "focus", "zoom", "no_audio"),
     "release_matrix": ("features", "services", "v1", "ucv", "faults", "negative_results"),
     "canary_recovery": ("approval", "monitoring", "owner", "stop_writes", "reconciliation",
-                        "rollback", "restore", "retirement_decision"),
+                        "rollback", "restore", "reenable", "retirement_decision"),
 }
 UCV_REFS = ("migration", "api_log", "worker_log", "provider_receipt", "operation_receipt",
             "test_result", "negative_result")
@@ -2470,9 +2482,7 @@ def check_design_review(receipt, refs, simulated):
 def check_device_operation(row, receipt, refs, simulated):
     """核對單項操作的綁定、結果與裝置來源，實機規則同 V1-AT-047、060。"""
     operation = row["operation"]
-    issues = [field + "_mismatch" for field in CHANNEL_BINDING if row[field] != receipt.get(field)]
-    if row["evidence_ref"] != refs.get(operation):
-        issues.append("evidence_ref_mismatch")
+    issues = check_row_claim(row, receipt, refs.get(operation))
     if row["external_evidence"] != DEVICE_OPERATIONS[operation]:
         issues.append("invalid_external_evidence")
     if row["device_environment"] not in (("simulation",) if simulated else shared.DEVICE_ENVIRONMENTS):
@@ -2480,6 +2490,39 @@ def check_device_operation(row, receipt, refs, simulated):
     if not (row["device_source"] == "fixture" if simulated
             else shared.is_physical_device_source(row["device_source"])):
         issues.append("invalid_device_source")
+    return issues
+
+
+def check_evidence_rows(receipt, field, name, expected, row_fields, check):
+    """逐列核對具名證據，回報缺漏、重複與未知項。check 只收到欄位齊全的列。"""
+    rows = receipt.get(field, [])
+    if not isinstance(rows, list):
+        return ["invalid_" + field, *(f"missing_{name}_{key}" for key in expected)]
+    issues = []
+    seen = set()
+    for index, row in enumerate(rows):
+        prefix = f"{field}[{index}]."
+        key = row.get(name) if isinstance(row, dict) else None
+        if not isinstance(key, str) or key not in expected:
+            issues.append(prefix + "invalid_" + name)
+            continue
+        if key in seen:
+            issues.append(f"duplicate_{name}_{key}")
+        seen.add(key)
+        problems = ["missing_" + column for column in sorted(row_fields - row.keys())]
+        if row.keys() - row_fields:
+            problems.append("unexpected_field")
+        if not row_fields - row.keys():
+            problems.extend(check(row))
+        issues.extend(prefix + problem for problem in problems)
+    return issues + [f"missing_{name}_{key}" for key in expected if key not in seen]
+
+
+def check_row_claim(row, receipt, evidence_ref):
+    """核對各列共用的綁定、引用與結果，只有 passed 算達成。"""
+    issues = [field + "_mismatch" for field in CHANNEL_BINDING if row[field] != receipt.get(field)]
+    if row["evidence_ref"] != evidence_ref:
+        issues.append("evidence_ref_mismatch")
     if row["result"] not in shared.STATUSES:
         issues.append("invalid_result")
     elif row["result"] != "passed":
@@ -2487,33 +2530,157 @@ def check_device_operation(row, receipt, refs, simulated):
     return issues
 
 
+def distinct_refs(refs, names):
+    named = {name: refs[name] for name in names if name in refs}
+    return knowledge_tokens(named, *named) and len(set(named.values())) == len(named)
+
+
 def check_design_and_devices(receipt, refs, simulated):
-    issues = []
-    named = {name: refs[name] for name in REQUIRED_REFS["design_and_devices"] if name in refs}
-    if not knowledge_tokens(named, *named) or len(set(named.values())) != len(named):
-        issues.append("invalid_design_ref")
+    issues = [] if distinct_refs(refs, REQUIRED_REFS["design_and_devices"]) else ["invalid_design_ref"]
     issues.extend(check_design_review(receipt, refs, simulated))
-    rows = receipt.get("device_operations", [])
-    if not isinstance(rows, list):
-        issues.append("invalid_device_operations")
-        rows = []
-    seen = set()
-    for index, row in enumerate(rows):
-        prefix = f"device_operations[{index}]."
-        operation = row.get("operation") if isinstance(row, dict) else None
-        if not isinstance(operation, str) or operation not in DEVICE_OPERATIONS:
-            issues.append(prefix + "invalid_operation")
-            continue
-        if operation in seen:
-            issues.append("duplicate_operation_" + operation)
-        seen.add(operation)
-        problems = ["missing_" + field for field in sorted(DEVICE_FIELDS - row.keys())]
-        if row.keys() - DEVICE_FIELDS:
-            problems.append("unexpected_field")
-        if not DEVICE_FIELDS - row.keys():
-            problems.extend(check_device_operation(row, receipt, refs, simulated))
-        issues.extend(prefix + problem for problem in problems)
-    issues.extend("missing_operation_" + operation for operation in DEVICE_OPERATIONS if operation not in seen)
+    return issues + check_evidence_rows(
+        receipt, "device_operations", "operation", DEVICE_OPERATIONS, DEVICE_FIELDS,
+        lambda row: check_device_operation(row, receipt, refs, simulated))
+
+
+COMPONENT_FIELDS = {*CHANNEL_BINDING, "component", "version", "evidence_ref", "result"}
+# 其餘元件與證據都由候選產生，版本須為候選 SHA。
+SCHEMA_COMPONENTS = {"migration", "db"}
+PINNED_COMPONENTS = {"model", "provider", "runtime"}
+FLOATING_VERSIONS = {"latest", "main", "master", "dev", "head", "stable", "nightly", "edge", "unknown"}
+
+
+def latest_migration():
+    return max(path.name.removesuffix(".up.sql") for path in (shared.ROOT / "db/migrations").glob("*.up.sql"))
+
+
+def valid_component_version(component, version, sha):
+    if not isinstance(version, str):
+        return False
+    if component in SCHEMA_COMPONENTS:
+        return version == latest_migration()
+    if component == "media":
+        return bool(re.fullmatch("[0-9a-f]{40}", version))
+    if component == "ragflow":
+        return version == RAGFLOW_V1_1_0_PIN.image_digest
+    if component in PINNED_COMPONENTS:
+        return (bool(re.fullmatch(r"(?=.*[0-9])[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}", version))
+                and not FLOATING_VERSIONS & set(re.split("[._:@/-]", version.lower())))
+    return version == sha
+
+
+def check_component(row, receipt, refs):
+    issues = check_row_claim(row, receipt, refs.get(row["component"]))
+    if not valid_component_version(row["component"], row["version"], receipt.get("candidate_sha")):
+        issues.append("invalid_version")
+    return issues
+
+
+def check_operational(receipt, refs):
+    names = REQUIRED_REFS["operational_acceptance_sha"]
+    issues = [] if distinct_refs(refs, names) else ["invalid_component_ref"]
+    return issues + check_evidence_rows(receipt, "component_versions", "component", names, COMPONENT_FIELDS,
+                                        lambda row: check_component(row, receipt, refs))
+
+
+def component_version(receipt, component):
+    return next(row["version"] for row in receipt["component_versions"] if row["component"] == component)
+
+
+# 五類服務沿用 services/application/offers.py 的 KINDS，旅行社業務另列。
+RELEASE_ITEMS = {
+    **{f"F{n:02}": "features" for n in range(1, 13)},
+    **dict.fromkeys(("agency", "lodging", "transport", "experience", "ticket", "travel_service"), "services"),
+    **{f"UCV-11-{n:02}": "faults" for n in range(1, 13)},
+    **dict.fromkeys(("single_case", "single_submission", "human_takeover", "tenant_isolation"), "negative_results"),
+}
+RELEASE_FIELDS = {*CHANNEL_BINDING, "item", "layer", "evidence_ref", "receipt_ref", "result",
+                  "checked_count", "violation_count"}
+RELEASE_LAYERS = ("not_run", "simulation", "database", "supplier_test", "production")
+
+
+def check_release_item(row, receipt, refs):
+    issues = check_row_claim(row, receipt, refs.get(RELEASE_ITEMS[row["item"]]))
+    if row["layer"] not in RELEASE_LAYERS:
+        issues.append("invalid_layer")
+    elif row["layer"] != receipt.get("environment"):
+        issues.append("insufficient_layer_" + row["layer"])
+    if not knowledge_tokens(row, "receipt_ref"):
+        issues.append("invalid_receipt_ref")
+    if type(row["checked_count"]) is not int or row["checked_count"] < 1:
+        issues.append("invalid_checked_count")
+    if type(row["violation_count"]) is not int or row["violation_count"] != 0:
+        issues.append("invalid_violation_count")
+    return issues
+
+
+def check_release_items(receipt, refs):
+    issues = [] if distinct_refs(refs, dict.fromkeys(RELEASE_ITEMS.values())) else ["invalid_release_ref"]
+    issues.extend(check_evidence_rows(receipt, "release_items", "item", RELEASE_ITEMS, RELEASE_FIELDS,
+                                      lambda row: check_release_item(row, receipt, refs)))
+    rows = receipt.get("release_items")
+    seen = {value for value in refs.values() if isinstance(value, str)}
+    for index, row in enumerate(rows if isinstance(rows, list) else []):
+        token = row.get("receipt_ref") if isinstance(row, dict) else None
+        if isinstance(token, str):
+            if token in seen:
+                issues.append(f"release_items[{index}].reused_ref")
+            seen.add(token)
+    return issues
+
+
+# 各步驟後的開關狀態與必要觀察，規則取自 services/ops/canary.py 與 unified-conversation.md 第 4 節。
+ROLLOUT_STEPS = {
+    "approval": ("DISABLED", {}),
+    "owner": ("ENABLED", {"single_owner": True}),
+    "monitoring": ("ENABLED", {"stop_alerts": 0, "export_failures": 0}),
+    "stop_writes": ("STOPPED", {}),
+    "reconciliation": ("STOPPED", {"pending": 0, "unknown": 0, "in_flight": 0}),
+    "restore": ("STOPPED", {"replay_verified": True, "added_writes": 0}),
+    "rollback": ("DISABLED", {"schema_compatible": True, "external_committed": False}),
+    "reenable": ("ENABLED", {"single_owner": True}),
+}
+ROLLOUT_CHANNELS = ("LINE", "WEB", "EMAIL", "VOICE")
+ROLLOUT_FIELDS = {*CHANNEL_BINDING, "channel", "step", "mode", "policy_version", "occurred_at", "approval_ref",
+                  "evidence_ref", "observed", "result"}
+# 相鄰步驟沿用同一份開關設定，其版本須相同。
+SAME_POLICY = (("owner", "monitoring"), ("stop_writes", "reconciliation"), ("stop_writes", "restore"))
+
+
+def check_rollout_step(row, receipt, refs):
+    mode, observed = ROLLOUT_STEPS[row["step"]]
+    issues = check_row_claim(row, receipt, refs.get(row["step"]))
+    if row["channel"] not in ROLLOUT_CHANNELS:
+        issues.append("invalid_channel")
+    if row["mode"] != mode:
+        issues.append("invalid_mode")
+    if row["approval_ref"] != refs.get("approval"):
+        issues.append("approval_ref_mismatch")
+    if not shared.present(row["policy_version"]) or row["policy_version"] != row["policy_version"].strip():
+        issues.append("invalid_policy_version")
+    if channel_time(row["occurred_at"]) is None:
+        issues.append("invalid_occurred_at")
+    if not exact_snapshot(row["observed"], **observed):
+        issues.append("invalid_observed")
+    return issues
+
+
+def check_rollout(receipt, refs):
+    issues = [] if distinct_refs(refs, REQUIRED_REFS["canary_recovery"]) else ["invalid_canary_ref"]
+    problems = check_evidence_rows(receipt, "rollout_steps", "step", ROLLOUT_STEPS, ROLLOUT_FIELDS,
+                                   lambda row: check_rollout_step(row, receipt, refs))
+    if problems:
+        return issues + problems  # 步驟齊全且各自有效時，才核對先後與版本。
+    steps = {row["step"]: row for row in receipt["rollout_steps"]}
+    if len({row["channel"] for row in steps.values()}) != 1:
+        issues.append("mixed_rollout_channels")
+    times = {step: channel_time(row["occurred_at"]) for step, row in steps.items()}
+    order = list(ROLLOUT_STEPS)
+    issues.extend(f"{step}.reversed_time" for previous, step in zip(order, order[1:]) if times[step] < times[previous])
+    versions = {step: row["policy_version"] for step, row in steps.items()}
+    issues.extend(f"{step}.policy_version_mismatch" for base, step in SAME_POLICY if versions[step] != versions[base])
+    if versions["reenable"] in {version for step, version in versions.items() if step != "reenable"}:
+        issues.append("reenable.reused_policy_version")
     return issues
 
 
@@ -2532,9 +2699,13 @@ def check_travel(row, data, environment, tenant):
         allowed.add("holdout_report")
     elif key == "design_and_devices":
         allowed.update(("design_review", "device_operations"))
+    elif key == "operational_acceptance_sha":
+        allowed.add("component_versions")
+    elif key == "release_matrix":
+        allowed.add("release_items")
     elif key == "canary_recovery":
         row_fields = ROW_FIELDS | {"deployment_inventory"}
-        allowed.update(("retirement_decision", "assessment_id", "snapshots"))
+        allowed.update(("retirement_decision", "assessment_id", "snapshots", "rollout_steps"))
         issues.extend(check_retirement(row, data))
     if row.keys() - row_fields or data.keys() - allowed:
         issues.append("unexpected_field")
@@ -2578,6 +2749,12 @@ def check_travel(row, data, environment, tenant):
         issues.extend(check_native_media(data, refs, simulated))
     if key == "design_and_devices":
         issues.extend(check_design_and_devices(data, refs, simulated))
+    if key == "operational_acceptance_sha":
+        issues.extend(check_operational(data, refs))
+    if key == "release_matrix":
+        issues.extend(check_release_items(data, refs))
+    if key == "canary_recovery":
+        issues.extend(check_rollout(data, refs))
     if key.startswith("UCV-"):
         issues.extend(check_events(key, data, simulated))
     return issues
@@ -2685,6 +2862,7 @@ def verify(sha, manifest):
     checked = []
     decision = None
     release_refs = None
+    media_version = gateway_sha = None
     for result in common["rows"]:
         key = result["id"]
         issues = result["issues"]
@@ -2698,6 +2876,10 @@ def verify(sha, manifest):
                     issues.append("receipt_changed")
                 else:
                     issues.extend(check_travel(by_id[key], data, environment, scope.get("tenant_id")))
+                    if key == "operational_acceptance_sha" and not issues:
+                        media_version = component_version(data, "media")
+                    if key == "native_voice_media" and not issues:
+                        gateway_sha = data["refs"]["gateway_sha"]
                     if key == "release_matrix" and not issues:
                         release_refs = data["refs"]
                     if key == "canary_recovery" and not issues:
@@ -2706,6 +2888,9 @@ def verify(sha, manifest):
             gaps[key] = issues
         else:
             checked.append(key)
+    if media_version and gateway_sha and media_version != gateway_sha:
+        gaps["operational_acceptance_sha"] = ["media_gateway_mismatch"]
+        checked.remove("operational_acceptance_sha")
     # 先核對所有主清單收據的原始摘要，再啟動第二次跨矩陣稽核。
     if release_refs is not None:
         issues = check_release_matrix(release_refs, directory, sha, full_matrix | matrix, common, rows, scope)
