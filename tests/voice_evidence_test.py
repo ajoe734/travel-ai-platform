@@ -1,4 +1,5 @@
 """只在 tmp_path 建立合成資料。實測格式正例也不代表有供應商操作。"""
+from itertools import combinations
 import json
 from pathlib import Path
 import subprocess
@@ -380,8 +381,9 @@ def rollout_steps(refs, binding):
     policies = dict(approval="v0", owner="v1", monitoring="v1", rollback="v3", reenable="v4")
     return [dict({k: binding[k] for k in voice.CHANNEL_BINDING}, channel="LINE", step=step, mode=mode,
                  policy_version=policies.get(step, "v2"), occurred_at=f"2026-12-22T0{hour}:00:00Z",
-                 approval_ref=refs["approval"], evidence_ref=refs[step], observed=dict(observed), result="passed")
-            for hour, (step, (mode, observed)) in enumerate(voice.ROLLOUT_STEPS.items())]
+                 approval_ref=refs["approval"], evidence_ref=refs[step],
+                 observed={**dict.fromkeys(counts, 1), **fixed}, result="passed")
+            for hour, (step, (mode, counts, fixed)) in enumerate(voice.ROLLOUT_STEPS.items())]
 
 
 # 只供測試比對，不是採用的門檻。
@@ -992,6 +994,11 @@ def test_release_item_receipt_cannot_be_reused(tmp_path):
     ("owner", "observed", {"single_owner": False}, "invalid_observed"),
     ("monitoring", "observed", {"stop_alerts": 1, "export_failures": 0}, "invalid_observed"),
     ("monitoring", "observed", {"stop_alerts": 0}, "invalid_observed"),
+    *(("stop_writes", "observed", observed, "invalid_observed") for observed in (
+        {}, {"rejected_operations": 1}, {"dispatched_operations": 0},
+        {"rejected_operations": 1, "dispatched_operations": 0, "unknown": 0},
+        *({"rejected_operations": value, "dispatched_operations": 0} for value in (0, -1, True, 1.0, "1", None)),
+        *({"rejected_operations": 1, "dispatched_operations": value} for value in (1, -1, False, 0.0, "0", None)))),
     *(("reconciliation", "observed", dict(dict(pending=0, unknown=0, in_flight=0), **{name: 1}), "invalid_observed")
       for name in ("pending", "unknown", "in_flight")),
     ("restore", "observed", {"replay_verified": True, "added_writes": 1}, "invalid_observed"),
@@ -1014,6 +1021,20 @@ def test_rollout_step(tmp_path, step, field, value, issue):
 ])
 def test_rollout_relations(tmp_path, step, field, value, issue):
     assert section_gaps(tmp_path, "canary_recovery", lambda data, rows: rows[step].update({field: value})) == [issue]
+
+
+# 每段的首步變更開關設定，其餘步驟沿用同一版本。
+POLICY_SEGMENTS = {"approval": (), "owner": ("monitoring",), "stop_writes": ("reconciliation", "restore"),
+                   "rollback": (), "reenable": ()}
+
+
+@pytest.mark.parametrize(("earlier", "later"), combinations(POLICY_SEGMENTS, 2))
+def test_rollout_policy_version_cannot_be_reused(tmp_path, earlier, later):
+    def change(data, rows):
+        for step in (later, *POLICY_SEGMENTS[later]):
+            rows[step].update(policy_version=rows[earlier]["policy_version"])
+
+    assert section_gaps(tmp_path, "canary_recovery", change) == [f"{later}.reused_policy_version"]
 
 
 @pytest.mark.parametrize(("key", "check"), [
@@ -1050,8 +1071,8 @@ def test_section_rules_follow_product_contracts(tmp_path, monkeypatch):
     assert voice.candidate_baseline(candidate).migration == repr(discover_migrations()[-1])
     assert {name for name, group in voice.RELEASE_ITEMS.items() if group == "services"} == {"agency", *KINDS}
     assert set(voice.ROLLOUT_CHANNELS) == canary.CANARY_CHANNELS
-    assert {mode for mode, _ in voice.ROLLOUT_STEPS.values()} == canary.CANARY_MODES
-    observed = {step: values for step, (_, values) in voice.ROLLOUT_STEPS.items()}
+    assert {mode for mode, _, _ in voice.ROLLOUT_STEPS.values()} == canary.CANARY_MODES
+    observed = {step: fixed for step, (_, _, fixed) in voice.ROLLOUT_STEPS.items()}
     registry = canary.CanaryRegistry([canary.ChannelFlag(
         "tenant-a", "LINE", "SANDBOX", mode="ENABLED", policy_version="v1", **observed["owner"])])
     stopped = registry.stop_mutations("tenant-a", "LINE", policy_version="v2")
@@ -1249,7 +1270,7 @@ GATE_CALL = "self._canary_open(conn, route)"
 DIRECT_CALL = "canary_open(conn, self.canary, session_id=route.session_id)"
 
 
-def rollout_gaps(tmp_path, repo, monkeypatch, candidate, tool, channel="VOICE"):
+def rollout_gaps(tmp_path, repo, monkeypatch, candidate, tool, channel="VOICE", edit=None):
     """以兩份 gateway_store.py 分別建立候選與工具提交，None 表示沒有此檔。回傳單一渠道放量收據的缺件。"""
     base = baseline_files(["0001_base"])
     candidate, tool = (dict(base, **({} if text is None else {GATEWAY_STORE: text})) for text in (candidate, tool))
@@ -1259,6 +1280,8 @@ def rollout_gaps(tmp_path, repo, monkeypatch, candidate, tool, channel="VOICE"):
     def change(data):
         for row in data["rollout_steps"]:
             row["channel"] = channel
+            if edit:
+                edit(row)
 
     return evidence_gaps(tmp_path, "canary_recovery", change)
 
@@ -1303,3 +1326,23 @@ def test_voice_gate_is_listed_with_other_rollout_gaps(tmp_path, repo):
 
     assert sorted(evidence_gaps(tmp_path, "canary_recovery", change)["canary_recovery"]) == [
         "missing_step_restore", "voice_gate_not_in_candidate"]
+
+
+@pytest.mark.parametrize("channel", voice.ROLLOUT_CHANNELS)
+def test_stop_writes_counts_are_required_on_every_channel(tmp_path, repo, monkeypatch, channel):
+    def edit(observed):
+        return lambda row: row["step"] == "stop_writes" and row.update(observed=observed)
+
+    assert rollout_gaps(tmp_path, repo, monkeypatch, GATED_STORE, None, channel, edit({})) == {
+        "canary_recovery": [position("canary_recovery", "stop_writes") + "invalid_observed"]}
+    assert rollout_gaps(tmp_path, repo, monkeypatch, GATED_STORE, None, channel, edit(
+        {"rejected_operations": 3, "dispatched_operations": 0})) == {}
+
+
+@pytest.mark.parametrize("channel", voice.ROLLOUT_CHANNELS)
+def test_policy_versions_advance_on_every_channel(tmp_path, repo, monkeypatch, channel):
+    def edit(row):
+        row["policy_version"] = "v2" if row["step"] == "reenable" else "v1"
+
+    assert rollout_gaps(tmp_path, repo, monkeypatch, GATED_STORE, None, channel, edit) == {
+        "canary_recovery": [f"{step}.reused_policy_version" for step in ("owner", "stop_writes", "rollback")]}

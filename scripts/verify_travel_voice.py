@@ -220,8 +220,12 @@ release_matrix 另填 release_items，RELEASE_ITEMS 的 F01～F12、旅行社與
 未執行、模擬、DB、供應商測試與正式使用，須等於收據 environment 才算達成。四項負向結果為跨渠道單案、
 單一提交、真人接手不競爭與租戶隔離。每列 checked_count 為實際核對數，violation_count 須為零。
 canary_recovery 另填 rollout_steps，ROLLOUT_STEPS 每步一筆，依該表順序發生，一份收據只收一個租戶渠道。
-approval_ref 均對 refs.approval，observed 恰為該步的必要觀察。rollback 只收可回退的結果，須向前修復者
-不算完成回退演練。重新啟用須用新的 policy_version。此處不核發啟用許可，正式發布仍由人員決定。
+approval_ref 均對 refs.approval，observed 恰為該步的必要觀察。stop_writes 填 rejected_operations 與
+dispatched_operations，分別為停寫生效後實際送出並被拒的新操作數，須為正整數，以及同一段時間仍送達供應商的
+新操作數，須為零。兩者都不含停寫前已受理的操作，其原鍵查核結果填在 reconciliation。rollback 只收可回退的
+結果，須向前修復者不算完成回退演練。approval、owner、stop_writes、rollback、reenable 各用新的 policy_version，
+沿用較早的版本列為該步的 reused_policy_version。monitoring 沿用 owner 的版本，reconciliation 與 restore
+沿用 stop_writes 的版本。此處不核發啟用許可，正式發布仍由人員決定。
 任一步的 channel 為 VOICE 時，另從 MERGE_SHA 的 services/voice/gateway_store.py 靜態確認 GatewayStore 的 turn
 與 execution 都直接或經 _canary_open 呼叫 canary_open。沒有呼叫、缺檔或無法解析都列為 voice_gate_not_in_candidate，其他渠道不檢查。
 不匯入也不執行候選程式。這只證明候選含有開關呼叫，不證明停寫有效，仍須實測停寫及以原鍵查核。
@@ -2857,26 +2861,28 @@ def check_release_items(receipt, refs):
     return issues
 
 
-# 各步驟後的開關狀態與必要觀察，規則取自 services/ops/canary.py 與 unified-conversation.md 第 4 節。
+# 各步驟後的開關狀態、須為正整數的觀察值與固定的必要結果，規則取自 services/ops/canary.py 與
+# unified-conversation.md 第 4 節、第 8 節。
 ROLLOUT_STEPS = {
-    "approval": ("DISABLED", {}),
-    "owner": ("ENABLED", {"single_owner": True}),
-    "monitoring": ("ENABLED", {"stop_alerts": 0, "export_failures": 0}),
-    "stop_writes": ("STOPPED", {}),
-    "reconciliation": ("STOPPED", {"pending": 0, "unknown": 0, "in_flight": 0}),
-    "restore": ("STOPPED", {"replay_verified": True, "added_writes": 0}),
-    "rollback": ("DISABLED", {"schema_compatible": True, "external_committed": False}),
-    "reenable": ("ENABLED", {"single_owner": True}),
+    "approval": ("DISABLED", (), {}),
+    "owner": ("ENABLED", (), {"single_owner": True}),
+    "monitoring": ("ENABLED", (), {"stop_alerts": 0, "export_failures": 0}),
+    "stop_writes": ("STOPPED", ("rejected_operations",), {"dispatched_operations": 0}),
+    "reconciliation": ("STOPPED", (), {"pending": 0, "unknown": 0, "in_flight": 0}),
+    "restore": ("STOPPED", (), {"replay_verified": True, "added_writes": 0}),
+    "rollback": ("DISABLED", (), {"schema_compatible": True, "external_committed": False}),
+    "reenable": ("ENABLED", (), {"single_owner": True}),
 }
 ROLLOUT_CHANNELS = ("LINE", "WEB", "EMAIL", "VOICE")
 ROLLOUT_FIELDS = {*CHANNEL_BINDING, "channel", "step", "mode", "policy_version", "occurred_at", "approval_ref",
                   "evidence_ref", "observed", "result"}
-# 相鄰步驟沿用同一份開關設定，其版本須相同。
+# 後者沿用前者的開關設定，其版本須相同。未列為後者的步驟各自變更設定，須用新的版本。
 SAME_POLICY = (("owner", "monitoring"), ("stop_writes", "reconciliation"), ("stop_writes", "restore"))
 
 
 def check_rollout_step(row, receipt, refs):
-    mode, observed = ROLLOUT_STEPS[row["step"]]
+    mode, counts, fixed = ROLLOUT_STEPS[row["step"]]
+    observed = row["observed"]
     issues = check_row_claim(row, receipt, refs.get(row["step"]))
     if row["channel"] not in ROLLOUT_CHANNELS:
         issues.append("invalid_channel")
@@ -2888,7 +2894,8 @@ def check_rollout_step(row, receipt, refs):
         issues.append("invalid_policy_version")
     if channel_time(row["occurred_at"]) is None:
         issues.append("invalid_occurred_at")
-    if not exact_snapshot(row["observed"], **observed):
+    if (not knowledge_projection(observed, counts, **fixed)
+            or not all(positive_count(observed[k]) for k in counts)):
         issues.append("invalid_observed")
     return issues
 
@@ -2937,8 +2944,9 @@ def check_rollout(receipt, refs):
     issues.extend(f"{step}.reversed_time" for previous, step in zip(order, order[1:]) if times[step] < times[previous])
     versions = {step: row["policy_version"] for step, row in steps.items()}
     issues.extend(f"{step}.policy_version_mismatch" for base, step in SAME_POLICY if versions[step] != versions[base])
-    if versions["reenable"] in {version for step, version in versions.items() if step != "reenable"}:
-        issues.append("reenable.reused_policy_version")
+    inherited = {step for _, step in SAME_POLICY}
+    issues.extend(f"{step}.reused_policy_version" for index, step in enumerate(order)
+                  if step not in inherited and versions[step] in {versions[earlier] for earlier in order[:index]})
     return issues
 
 
