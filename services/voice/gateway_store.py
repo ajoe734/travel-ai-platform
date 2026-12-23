@@ -1,12 +1,13 @@
 """Postgres port. Transactions are tenant-scoped and never surround provider I/O."""
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from uuid import UUID, uuid4, uuid5
 
 from db.repository import case_repository, conversation_repository, outbox_inbox_repository, voice_repository
 from services.conversations import ownership
 from services.conversations.transfer_evidence import read_transfer_attempt_evidence
+from services.ops.canary import CanaryClosed, canary_open
 from services.voice.booking import booking_confirmation
 from services.voice.gateway import NativeTurn
 from services.voice.thread_binding import _existing_session
@@ -32,8 +33,10 @@ class Segment:
 
 
 class GatewayStore:
-    def __init__(self, *, voice, transaction, agent_options, segment, resume_reader=None):
+    def __init__(self, *, voice, transaction, agent_options, segment, resume_reader=None, canary=None):
         self.voice, self.transaction = voice, transaction
+        # 與 ThreadRuntime.canary 使用同一登錄表。每次判定都重讀，未設定時只有 MOCK 不設限。
+        self.canary = canary
         self.resume_reader = resume_reader
         # Both callbacks are server lookups. Neither deserializes provider/model authority.
         self.agent_options, self.segment = agent_options, segment
@@ -246,9 +249,23 @@ class GatewayStore:
         return NativeTurn(latest["id"], item, generation, p["demand_revision"], p["owner_revision"],
                           key, p["decision_id"])
 
-    def turn(self, route, item, generation, key, tool):
+    def _canary_open(self, conn, route):
+        b = route.binding
+        tenant, environment = conversation_repository.scope(conn)
+        return canary_open(conn, self.canary, tenant_id=tenant, environment=environment, thread_id=b.thread_id,
+                           session_id=route.session_id, case_id=b.case_id,
+                           owner_epoch=route.thread_epoch or route.owner_epoch)
+
+    def turn(self, route, item, generation, key, tool, *, admit=True):
+        """admit 是 Gateway 保留業務鍵前的檢查，停寫時只放行原鍵查核。
+
+        保留後不再於此拒絕，由 execution 對照原鍵收據，分辨未送出與先前已受理。
+        """
         with self.transaction(route) as conn:
-            return self._turn(conn, route, item, generation, key, tool)
+            turn = self._turn(conn, route, item, generation, key, tool)
+            if admit and tool != "receipt.lookup" and not self._canary_open(conn, route):
+                raise CanaryClosed
+            return turn
 
     def execution(self, route, turn, tool):
         options = self.agent_options(route)
@@ -261,7 +278,16 @@ class GatewayStore:
                     or view.binding["owner_revision"] != turn.owner_revision
                     or turn.business_key and (not view.operation or view.operation["business_key"] != turn.business_key)):
                 raise PermissionError("stale operation")
-            return view
+            if tool == "receipt.lookup":
+                # 查核用不到提案。一律移除，查核途中停寫才不會被當成內容已變。
+                return replace(view, proposals=[])
+            if self._canary_open(conn, route):
+                return view
+            # run_turn 只在送出前重讀。原鍵已有收據時讀回原結果，否則本次確定未送出。
+            if not any(r.read_binding == view.binding and r.result["business_key"] == turn.business_key
+                       for r in view.receipts):
+                raise CanaryClosed
+            return replace(view, proposals=[])
         return dict(options, read=read, transaction=lambda: self.transaction(route))
 
     def resume(self, route, challenge_id, proof):

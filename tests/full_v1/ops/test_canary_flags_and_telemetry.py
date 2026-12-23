@@ -45,6 +45,7 @@ from services.ops.telemetry import (
     to_otel_metrics,
 )
 from services.ops.transfer_metrics import TransferMetrics
+from services.voice.gateway_store import GatewayStore
 from tests.full_v1.application.test_http_entrypoint import call
 
 T_A = str(UUID(int=101))
@@ -308,6 +309,44 @@ def test_missing_registry_is_closed_outside_the_mock_harness(entry):
     entry.environment = "MOCK"
     _send(entry, "transfer", canary=None)
     assert entry.reached == ["voice"]
+
+
+@pytest.mark.parametrize("environment", ["MOCK", "SANDBOX", "PRODUCTION"])
+def test_thread_runtime_and_voice_gateway_share_one_decision(entry, caplog, environment):
+    """同一登錄表與資料列，兩個入口的結論與 canary_gate 紀錄完全相同。"""
+    entry.environment, entry.channel = environment, "VOICE"
+    route = SimpleNamespace(binding=SimpleNamespace(thread_id=THREAD, case_id=CASE), session_id=SESSION,
+                            owner_epoch=1, thread_epoch=3)
+    context = SimpleNamespace(tenant_id=T_A)
+    enabled = CanaryRegistry([_flag(channel="VOICE", environment=environment)])
+    cases = [(None, environment == "MOCK"), (CanaryRegistry(), False), (enabled, True),
+             (CanaryRegistry([_flag(channel="VOICE", environment="TEST")]), False),
+             (CanaryRegistry([_flag(T_B, "VOICE", environment=environment)]), False),
+             (CanaryRegistry([_flag(channel="LINE", environment=environment)]), False),
+             (CanaryRegistry([_flag(channel="VOICE", mode="DISABLED", environment=environment)]), False),
+             (enabled.stop_mutations(T_A, "VOICE", policy_version="v2"), False)]
+    caplog.set_level(logging.INFO, logger="services.ops.canary")
+    for registry, allowed in cases:
+        canary = registry and (lambda: registry)
+        runtime = threads.ThreadRuntime(None, None, environment, canary=canary)
+        store = GatewayStore(voice=None, transaction=None, agent_options=None, segment=None, canary=canary)
+        caplog.clear()
+        assert runtime.canary_open(_Conn("VOICE"), context, THREAD, session_id=SESSION, case_id=CASE,
+                                   owner_epoch=3) is allowed
+        assert store._canary_open(_Conn("VOICE"), route) is allowed
+        records = [record.msg for record in caplog.records]
+        if registry is None and environment == "MOCK":
+            assert records == []
+            continue
+        text, voice = records
+        assert text == voice
+        assert set(voice) - {"policy_version"} == {"event", "tenant_id", "channel", "environment", "outcome",
+                                                   "thread_id", "channel_session_id", "case_id", "owner_epoch"}
+    # 資料列不屬於本店時，兩者都不揭露開關狀態。
+    for check in (lambda: runtime.canary_open(_Conn(None), context, THREAD, session_id=SESSION),
+                  lambda: store._canary_open(_Conn(None), route)):
+        with pytest.raises(PermissionError):
+            check()
 
 
 def test_stop_keeps_reads_and_lease_control(entry):

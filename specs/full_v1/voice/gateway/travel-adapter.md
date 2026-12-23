@@ -4,7 +4,7 @@
 
 ## 使用方式與權威來源
 
-由可信 ingress 在原案呼叫 VoiceService.create_thread_bound_session 和 start_session，經既有驗身流程核發 session_grant。每個 Gateway 註冊一個 TravelGateway，注入租戶白名單、resolve 與 GatewayStore。resolve 只從當前已驗證渠道連線取得 VoiceRoute，拒絕由來電號碼、語音或模型參數選擇身分。GatewayStore.transaction 開啟該據點與登入者的短 store_transaction。segment 依可信來源事件讀取已核實的 Segment，agent_options 提供當前 View、read_tool、holder 及既有 worker 或售後 runtime。resume_reader 只從本地授權來源重讀交還證據。這些都是伺服端接線點，不能從 webhook 反序列化。
+由可信 ingress 在原案呼叫 VoiceService.create_thread_bound_session 和 start_session，經既有驗身流程核發 session_grant。每個 Gateway 註冊一個 TravelGateway，注入租戶白名單、resolve 與 GatewayStore。resolve 只從當前已驗證渠道連線取得 VoiceRoute，拒絕由來電號碼、語音或模型參數選擇身分。GatewayStore.transaction 開啟該據點與登入者的短 store_transaction。segment 依可信來源事件讀取已核實的 Segment，agent_options 提供當前 View、read_tool、holder 及既有 worker 或售後 runtime。resume_reader 只從本地授權來源重讀交還證據。canary 讀取目前的渠道登錄表，須與 ThreadRuntime 使用同一來源，未設定時只有 MOCK 不設限。這些都是伺服端接線點，不能從 webhook 反序列化。
 
 | 驗收項 | 實作與觸發情境 | 可重跑證據及限制 |
 | --- | --- | --- |
@@ -89,3 +89,11 @@ cdfea3a27c241f8be574b85c404f4a8b1d8abc0d 的 [PG16 job](https://github.com/ajoe7
 | test_populated_voice_upgrade_and_refused_downgrade | 兩例升版回傳空清單 | 兩例 PASSED。保留 WEBRTC 和 SIP_TEST 降至 0015，拒絕電話後再升版。寫入電話後降版觸發指定 CHECK，三表快照和版本不變，原通話可重播。 |
 
 同版 [lifecycle](https://github.com/ajoe734/travel-ai-platform/actions/runs/50803519086/job/156783373605) 依序核對 16 → 0 → 16，[非 DB](https://github.com/ajoe734/travel-ai-platform/actions/runs/50803519086/job/156783373183) 4011 passed。Linux Python 3.12.3 本機執行 `/tmp/fvenv/bin/python -m pytest tests/full_v1/voice tests/full_v1/conversations -q --disable-warnings` 為 657 passed，均 0 failed、0 skipped。`python3 scripts/validate_repository.py` 和 `git diff origin/dev...HEAD --check` 均退出 0。開頭驗收表的 barge_in、media_rights 和 gateway_tests使用 test_travel_gateway_pg.py 五例，均 PASSED，供應商回應為合成資料。最終候選同版檢查另見 PR 與 handoff。
+
+### 停寫後語音提案仍會送出（DEV-FIX-2F105EA692F92339）
+
+ace4d6d39d9667727af1a341472243f44fa542c7 只加測試，產品碼與 a3de9f6b84e5940059c8cb3cd7816923494fb60e 相同。Linux Python 3.12.3 執行 /tmp/fvenv/bin/python -m pytest tests/full_v1/voice/test_travel_gateway.py -q，1 failed、14 passed，退出 1。VOICE 為 STOPPED 時，合成供應商仍收到一次送出。同一提交的 [hosted 檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/51292961748)以 PostgreSQL 16 重現相同結果，DB 1 failed、1350 passed，非 DB 1 failed、6600 passed，兩個工作都退出 1，失敗的只有這兩個新案例。
+
+修正後 GatewayStore 與 ThreadRuntime 共用 services/ops/canary.py 的 canary_open。TravelGateway.ingest 先經 GatewayStore.turn 判定，關閉時拋出 CanaryClosed，此時 boundary 尚未保留業務鍵或 call_id。execution 的 read 在每次重讀時再判定一次，含提交交易內的最後一次。確定未送出才回報 REJECTED 與 CAPABILITY_UNAVAILABLE。原鍵已有收據時讀回原收據，其他例外與供應商逾時仍為 UNKNOWN。receipt.lookup 不受停寫限制。
+
+boundary 會保留競態中被拒的業務鍵，同一程序恢復後只讀回舊拒絕，處理方式見[操作手冊](../../../../docs/operations/unified-conversation.md#語音閘道的工具呼叫)。本次沒有修改 connectors/voice_gateway/boundary.py，也沒有修改轉接、交還與錄音。原卡為 VOICE-E2E-TRAVEL-01，此修正不在其候選 867d35bb051211f51088048266e9557c6a30ea83 內。

@@ -14,7 +14,7 @@ from services.fulfillment.quote_availability import Unavailable
 from db.repository import conversation_repository as repository, full_v1
 from services.conversations import agent, ownership, text
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
-from services.ops.canary import CanaryRegistry, observe_decision
+from services.ops.canary import CanaryRegistry, canary_open
 from services.ops.operation_metrics import observe_operation_receipt
 from services.voice.errors import VoiceError
 from specs.full_v1.shared.thread_scope import _time
@@ -140,23 +140,9 @@ class ThreadRuntime:
     # 每次判定都重讀目前的 CanaryRegistry。MOCK 測試組裝以外未設定即關閉。
     canary: Callable[[], CanaryRegistry] | None = None
 
-    def canary_open(self, conn, context, thread, *, session_id=None, account_id=None, **correlation):
-        """新操作的渠道取自本店資料列，不採信請求或 provider 自報。"""
-        if self.canary is None and self.environment == "MOCK":
-            return True
-        if session_id:
-            row = conn.execute("SELECT channel FROM channel_session WHERE tenant_id=%s AND thread_id=%s AND id=%s",
-                               (context.tenant_id, thread, session_id)).fetchone()
-        else:
-            row = conn.execute("SELECT channel FROM source_account WHERE tenant_id=%s AND id=%s",
-                               (context.tenant_id, account_id)).fetchone()
-        if row is None:
-            raise PermissionError
-        registry = self.canary() if self.canary else CanaryRegistry()
-        decision = registry.evaluate(context.tenant_id, row[0], environment=self.environment)
-        observe_decision(context.tenant_id, row[0], self.environment, decision,
-                         thread_id=thread, channel_session_id=session_id, **correlation)
-        return decision.allowed
+    def canary_open(self, conn, context, thread, **scope):
+        return canary_open(conn, self.canary, tenant_id=context.tenant_id, environment=self.environment,
+                           thread_id=thread, **scope)
 
     def require_canary(self, conn, context, thread, **scope):
         if not self.canary_open(conn, context, thread, **scope):
