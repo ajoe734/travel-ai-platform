@@ -54,6 +54,43 @@ class RuntimeStateMigrationTests(unittest.TestCase):
         )
         self.assertEqual(restored["chair_review"]["last_decision"], decision)
 
+    def test_ready_dispatcher_survives_save_and_load(self) -> None:
+        dispatcher = {
+            "review_skips": {
+                "DEV-29": {
+                    "task_id": "DEV-29",
+                    "reviewer": "Claude2",
+                    "candidate_sha": "57ff3b4cd707f1f25964d5c0e09cdd39829a71d6",
+                    "reason": "worker_occupied",
+                    "occupants": [{"run_id": "run-1", "worker_status": "waiting_approval", "task_id": "DEV-29"}],
+                    "since": "2026-12-23T11:09:07Z",
+                }
+            },
+            "next_agent_cursor": 2,
+            "owner_verifications": {"TASK-1": {"generation": "g1", "keys": ["k1"]}},
+        }
+        state = runtime_state.default_state()
+        state["ready_dispatcher"] = dispatcher
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            state_path = Path(temporary_directory) / "state.json"
+            config = {
+                "paths": {
+                    "state_file": str(state_path),
+                    "event_queue": str(Path(temporary_directory) / "queue.jsonl"),
+                }
+            }
+            runtime_state.save_runtime_state(config, state)
+            self.assertEqual(json.loads(state_path.read_text()).get("ready_dispatcher"), dispatcher)
+            restored = runtime_state.load_runtime_state(config)
+
+        self.assertEqual(restored["ready_dispatcher"], dispatcher)
+
+    def test_migrate_state_defaults_missing_or_malformed_ready_dispatcher(self) -> None:
+        for raw in (None, {}, {"version": 5}, *({"ready_dispatcher": bad} for bad in (None, [], "x", 3))):
+            with self.subTest(raw=raw):
+                self.assertEqual(runtime_state.migrate_state(raw).get("ready_dispatcher"), {})
+
     def test_migrate_state_preserves_maintenance_throttle_metadata(self) -> None:
         raw = {
             "version": 4,

@@ -3094,6 +3094,55 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         self.tick()
         self.queue.assert_called_once()
 
+    def test_receipt_on_disk_blocks_only_the_same_generation_and_head(self):
+        root = Path(self.config["paths"]["status_file"]).parent
+        self.config["paths"].update(state_file=str(root / "state.json"), event_queue=str(root / "events.jsonl"))
+
+        def reload():
+            supervisor.save_runtime_state(self.config, self.state)
+            self.state = supervisor.load_runtime_state(self.config)
+            # Leave the receipt as the only thing that can remember the delivery.
+            self.state["workers"].clear()
+            self.state["seen_event_keys"].clear()
+
+        def deliver():
+            raw = self.queue.call_args.args[1]
+            event = dict(raw, event_id=raw["key"], event_key=raw["key"], target_agent="codex",
+                         target_display_name="Codex", message="核實原候選", context_files=["AGENTS.md"],
+                         metadata={"task": raw["task"], "mode": "execution"})
+            adapter = mock.Mock()
+            adapter.deliver.return_value = DeliveryResult(
+                ok=True, adapter="test_sink", mode="codex", target="Codex", auto_delivered=True,
+                manual_confirmation_required=False, run_id="run-" + raw["key"][-8:])
+            with (mock.patch.object(supervisor, "load_event_queue", return_value=[event]),
+                  mock.patch.object(supervisor, "ensure_task_brief"),
+                  mock.patch.object(supervisor, "ensure_execution_workspace", return_value=(
+                      root / "isolated", self.task["candidate_branch"], "dev", "existing_worktree")),
+                  mock.patch.object(supervisor, "write_activity_log"),
+                  mock.patch.object(supervisor, "build_adapter", return_value=adapter)):
+                supervisor.process_queue(self.config, self.state, {})
+            adapter.deliver.assert_called_once()
+
+        def new_head():
+            self.head = self.obs["headRefOid"] = "c" * 40
+
+        def new_generation():
+            self.task["candidate_generation"] = "g2"
+            self.task["candidate_review_handoff"]["candidate_generation"] = "g2"
+
+        for sent, change in enumerate((lambda: None, new_head, new_generation), start=1):
+            with self.subTest(sent=sent):
+                change()
+                self.tick()
+                self.assertEqual(self.queue.call_count, sent)
+                deliver()
+                for _ in range(4):
+                    reload()
+                    self.tick()
+                self.assertEqual(self.queue.call_count, sent)
+        receipt = self.state["ready_dispatcher"]["owner_verifications"][self.task["id"]]
+        self.assertEqual((receipt["generation"], len(receipt["keys"])), ("g2", 1))
+
     def test_native_rehandoff_requires_fresh_review_and_ci(self):
         from test_ai_status import ai_status
         self.tick()
@@ -3101,7 +3150,8 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         board = {"tasks": [self.task], "handoffs": [], "blockers": []}
         key = self.task["id"]
         branch, url = self.task["candidate_branch"], self.task["pr_url"]
-        new = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        # 用根提交而非 HEAD。工作分支若有 Claude 的提交，獨審檢查會正確拒絕 Claude 簽核，與本案例無關。
+        new = subprocess.check_output(["git", "rev-list", "--max-parents=0", "-1", "HEAD"], text=True).strip()
         with mock.patch.object(ai_status, "append_log"), mock.patch.dict(os.environ, {
                 "AI_NAME": "Codex", "CANDIDATE_SHA": new, "CANDIDATE_BRANCH": branch, "PR_URL": url
         }, clear=True):
@@ -4544,11 +4594,14 @@ class ChairDecisionMalformedJsonTests(unittest.TestCase):
 
             logged = (root / "activity-log.jsonl").read_text(encoding="utf-8")
             self.assertIn("not valid JSON", logged)
+
+
 class ReviewDispatchSkipTests(unittest.TestCase):
     """DEV-29 sat in review with nothing on record saying what held it.
 
-    Board, event queue and activity log are real files and every tick enters
-    through dispatch_ready_tasks; no worker process is ever started.
+    Board, event queue, activity log and runtime state are real files, and every
+    tick loads, dispatches and saves as the supervisor does. No worker process
+    is ever started.
     """
 
     SHA = "57ff3b4cd707f1f25964d5c0e09cdd39829a71d6"
@@ -4579,8 +4632,11 @@ class ReviewDispatchSkipTests(unittest.TestCase):
 
     def tick(self, provider_report=None):
         Path(self.config["paths"]["status_file"]).write_text(json.dumps({"tasks": self.tasks}))
-        self.state = json.loads(json.dumps(self.state))
-        supervisor.dispatch_ready_tasks(self.config, self.state, provider_report or {})
+        supervisor.save_runtime_state(self.config, self.state)
+        state = supervisor.load_runtime_state(self.config)
+        supervisor.dispatch_ready_tasks(self.config, state, provider_report or {})
+        supervisor.save_runtime_state(self.config, state)
+        self.state = supervisor.load_runtime_state(self.config)
         return self.state["ready_dispatcher"].get("review_skips", {}).get("DEV-29")
 
     def logged(self, kind="review_dispatch_skipped"):
@@ -4675,10 +4731,12 @@ class ReviewDispatchSkipTests(unittest.TestCase):
     def test_repeats_are_silent_until_the_reason_or_candidate_changes(self) -> None:
         self.worker()
         first = self.tick()
-        settled = json.dumps(self.state)
-        self.assertEqual(self.tick(), first)
+        state_file = Path(self.config["paths"]["state_file"])
+        written = state_file.stat().st_mtime_ns
+        for _ in range(3):
+            self.assertEqual(self.tick(), first)
         # An idle tick must leave the document untouched, or it is rewritten every tick.
-        self.assertEqual(json.dumps(self.state), settled)
+        self.assertEqual(state_file.stat().st_mtime_ns, written)
         self.state["workers"]["run-1"]["status"] = "stalled"
         self.assertEqual(self.tick()["occupants"][0]["worker_status"], "stalled")
         self.assertEqual(len(self.logged()), 1)
@@ -4722,6 +4780,31 @@ class ReviewDispatchSkipTests(unittest.TestCase):
         self.tasks = [{**self.card, "id": "FIRST"}, self.card]
         self.assertEqual(self.tick()["reason"], "tick_budget_exhausted")
         self.assertEqual([e["task_id"] for e in self.queued()], ["FIRST"])
+
+    def test_next_tick_starts_after_the_lane_served_last(self) -> None:
+        self.config["ready_dispatcher"]["max_dispatches_per_tick"] = 1
+        self.tasks = [
+            {**self.card, "id": task_id, "owner": "Ops", "reviewer": reviewer}
+            for task_id, reviewer in (("A1", "Claude"), ("A2", "Claude"), ("B1", "Claude2"))
+        ]
+        cursors = []
+        for _ in range(4):
+            self.tick()
+            cursors.append(self.state["ready_dispatcher"]["next_agent_cursor"])
+        # Restarting from the first lane every tick would drain A2 before B1.
+        self.assertEqual([e["task_id"] for e in self.queued()], ["A1", "B1", "A2"])
+        self.assertEqual(cursors, [1, 0, 1, 1])
+
+    def test_receipts_are_dropped_only_for_tasks_off_the_board(self) -> None:
+        receipt = {"generation": "g1", "keys": ["k1"]}
+        self.state["ready_dispatcher"] = {"owner_verifications": {
+            "DEV-29": receipt, "FINISHED": receipt, "ARCHIVED": receipt}}
+        board = [self.card, {**self.card, "id": "FINISHED", "status": "done"}]
+        for tasks, kept in (([], {"DEV-29", "FINISHED", "ARCHIVED"}), (board, {"DEV-29", "FINISHED"})):
+            self.tasks = tasks
+            self.tick()
+            self.assertEqual(self.state["ready_dispatcher"]["owner_verifications"],
+                             dict.fromkeys(kept, receipt))
 
 
 class SupervisorTickContainmentTests(unittest.TestCase):

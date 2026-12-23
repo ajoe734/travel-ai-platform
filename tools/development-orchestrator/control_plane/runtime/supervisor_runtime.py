@@ -9046,6 +9046,11 @@ def dispatch_ready_tasks(
 
     agent_ids = list(config.get("agents", {}).keys())
     dispatcher_state = state.setdefault("ready_dispatcher", {})
+    receipts = dispatcher_state.get("owner_verifications")
+    if receipts and tasks:  # a missing board also reads as empty, so it proves no task has left
+        dispatcher_state["owner_verifications"] = {
+            task_id: receipt for task_id, receipt in receipts.items() if task_id in task_map
+        }
     start_cursor = 0
     if agent_ids:
         try:
