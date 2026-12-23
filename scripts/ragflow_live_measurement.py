@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+from base64 import b64encode
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -74,6 +75,8 @@ DOCUMENT_FRAGMENT = "document"
 KS = (1, 3, 5)
 MIN_DISK_GIB = 30.0
 MIN_MEMORY_GIB = 14.0
+# 文件引擎比 RAGFlow 晚就緒時會重啟數次，超過此數視為設定錯誤。
+MAX_ENGINE_RESTARTS = 15
 NOT_MEASURED = "NOT_MEASURED"
 # 只用來讓計分器納入檢索指標。計分器要求每題同時有檢索與回答，而本次沒有生成模型。
 # 由此產生的回答指標一律捨棄，不寫入任何報告。
@@ -359,6 +362,10 @@ def generate_secrets() -> dict[str, str]:
     def password() -> str:
         return f"Rf-{secrets.token_hex(20)}-Zq9"
 
+    def key() -> str:
+        # 引擎要求 base64 編碼的 32 bytes，否則拒絕啟動。
+        return b64encode(secrets.token_bytes(32)).decode("ascii")
+
     return {
         "MYSQL_PASSWORD": password(),
         "OPENSEARCH_PASSWORD": password(),
@@ -366,8 +373,8 @@ def generate_secrets() -> dict[str, str]:
         "OBJECT_STORE_USER": "ragflow" + secrets.token_hex(6),
         "OBJECT_STORE_PASSWORD": password(),
         "KVROCKS_PASSWORD": password(),
-        "RAGFLOW_CRYPTO_KEY": secrets.token_hex(32),
-        "RAGFLOW_CONNECTOR_KEY": secrets.token_hex(32),
+        "RAGFLOW_CRYPTO_KEY": key(),
+        "RAGFLOW_CONNECTOR_KEY": key(),
         "TRAVEL_DB_PASSWORD": password(),
         "TRAVEL_APP_PASSWORD": password(),
         "RAGFLOW_ACCOUNT_PASSWORD": password(),
@@ -486,6 +493,9 @@ class Stack:
             last = result.reason
             if result.status == "SUCCEEDED" and http_ok(EMBEDDING_URL + "/health"):
                 return round(time.monotonic() - started, 3)
+            restarts = int(run("docker", "inspect", "--format", "{{.RestartCount}}", f"{PROJECT}-ragflow-api-1"))
+            if restarts > MAX_ENGINE_RESTARTS:
+                raise MeasurementError(f"RAGFlow 已重啟 {restarts} 次仍無法就緒，原因見容器日誌摘錄")
             time.sleep(3)
         raise MeasurementError(f"RAGFlow 於 {timeout:.0f} 秒內未就緒，最後狀態 {last}")
 

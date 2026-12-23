@@ -1,4 +1,5 @@
 """RAGFlow 實機量測工具的離線檢查。不啟動容器，也不代表實測結果。"""
+from base64 import b64decode
 from copy import deepcopy
 import json
 import re
@@ -203,6 +204,12 @@ def test_secrets_are_fresh_private_and_never_written_as_evidence(tmp_path):
         with pytest.raises(live.MeasurementError):
             first.write("leak.json", {"nested": [value]})
     assert not (first.evidence / "leak.json").exists()
+
+
+def test_engine_keys_decode_to_32_bytes():
+    values = live.generate_secrets()
+    for name in ("RAGFLOW_CRYPTO_KEY", "RAGFLOW_CONNECTOR_KEY"):
+        assert len(b64decode(values[name], validate=True)) == 32
 
 
 def test_scan_removes_leaked_file_and_fails(tmp_path):
