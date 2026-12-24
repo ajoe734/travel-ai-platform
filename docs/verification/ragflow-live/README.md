@@ -24,6 +24,8 @@
 | [51472881378](https://github.com/ajoe734/travel-ai-platform/actions/runs/51472881378) | `fdafeb5` | 全部步驟通過。已修正連線路徑與啟動順序，但對外探測尚未分辨名稱能否解析 |
 | [51474771516](https://github.com/ajoe734/travel-ai-platform/actions/runs/51474771516) | `36a9bfa` | 失敗，退出碼 1，停在啟動步驟，量測沒有執行。新增的檢查發現 `ragflow-api` 能解析公開網域。容器與磁碟區全數移除 |
 | [51475686422](https://github.com/ajoe734/travel-ai-platform/actions/runs/51475686422) | `264f24a` | 全部步驟通過，為 DEV-33 的修正後結果 |
+| [51539358235](https://github.com/ajoe734/travel-ai-platform/actions/runs/51539358235) | `ce5b93d` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-40` 執行。只加記引擎訊息與對照查詢、判定未修正，見[文件引擎停止時的判定](#文件引擎停止時的判定voice-e2e-travel-01-dev-40) |
+| [51541434917](https://github.com/ajoe734/travel-ai-platform/actions/runs/51541434917) | `2af91da` | 全部步驟通過，為 DEV-40 的修正後結果 |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -106,6 +108,7 @@
 5. **引擎完全無回應時，每次查詢都等滿 5 秒。** 語音通話需要更短的逾時或熔斷。
    - 後續（DEV-34）：`knowledge.search` 已遵守 Gateway 傳入的 `deadline_ms`，並限制整次請求的總時間，見[檢索時限](../../operations/ragflow.md#5-故障降級撤回傳播與索引重建)。只以本機合成伺服器驗證，沒有重跑實機量測。正式語音時限的數值仍待核准，也沒有加入熔斷。
 6. **文件引擎停止時標為 `retryable=false`**（`RAGFLOW_API_ERROR`），但服務恢復後可重查成功。呼叫端若依此欄位決定是否重試，會過早放棄。
+   - 後續（DEV-40）：已修正。實機訊息可與資料集不存在明確區分，文件引擎連不上時改為 `retryable=true`，見[下文](#文件引擎停止時的判定voice-e2e-travel-01-dev-40)。
 7. **`ragflow-api` 在還原演練重建容器後重啟 8 次，原因未查明。**
    - 還原演練前讀數為 0（[containers-before-restore.json](run-51428143936/containers-before-restore.json)），結束時為 8（[resources.json](run-51428143936/resources.json) 的 `containers_at_end`）。演練以 `down -v` 刪除並重建容器，所以這 8 次都發生在重建後到結束之間。兩次讀取都沒有記憶體不足的紀錄。
    - 還原前的 0 不是全程累計。故障演練曾手動停止再啟動該容器，而 Docker 手動啟動時會將計數歸零（依 [Moby v28.0.4 原始碼](https://github.com/moby/moby/blob/v28.0.4/daemon/start.go#L170-L173)，主機的 Docker 版本沒有記錄）。先前是否重啟過，無法從現有證據得知。
@@ -263,6 +266,75 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 | 故障演練未放寬 | 停止 API 時由等滿 5 秒的 `RAGFLOW_TIMEOUT` 變成立即的 `RAGFLOW_TRANSPORT_ERROR`。三種故障都仍為 `UNKNOWN`、`fallback_used=false`、0 筆內容 | 發現 1、5、6 不在本卡範圍 |
 
 離線測試：`tests/test_ragflow_live_measurement.py` 與 `tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` 共 83 項通過。`python3 scripts/validate_repository.py` 通過。候選 SHA 的 hosted 量測與 CI 結果列在 PR。
+
+## 文件引擎停止時的判定（VOICE-E2E-TRAVEL-01-DEV-40）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-40`（Owner `Claude2`、Reviewer `Antigravity2`）處理發現 6。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由原卡在合併後更新缺件說明。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements`，也不能代替其他外部驗收。**
+
+### 實機回應
+
+兩次執行的回應相同，每次在文件引擎停止時查 2 題：
+
+| 情境 | HTTP | `code` | 去識別後的引擎訊息 |
+| --- | --- | --- | --- |
+| 文件引擎停止 | 200 | 102 | `retrieval search failed: search failed: search failed: opensearch: search index "ragflow_[ID]": search failed: search request failed: dial tcp: lookup [ADDRESS] on [ADDRESS]: server misbehaving` |
+| 對照：引擎正常，資料集不存在 | 200 | 404 | `Resource not found` |
+
+- 對照組沿用正式請求，只換成不存在的 dataset。結果另存在 `missing_dataset_control`，不計入 `only_official_retrieval_attempted`。
+- 訊息先遮蔽秘密，再遮蔽位址與識別碼，最後截至 400 字。
+
+### 判定
+
+兩者可以區分，所以放寬這一種情況。只看 `code` 不夠：依 [`v1.1.0` 原始碼](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/handler/dataset.go#L1195-L1202)，檢索過程中權限以外的錯誤都回 102。
+
+- `_parse_response_payload` 只在 `code` 為 102 且整段訊息符合上述格式時回 `retryable=true`。
+- 其他引擎錯誤維持 `false`，包括訊息缺漏或型別錯誤、文件引擎有回應但拒絕查詢、embedding 服務連不上。
+- 狀態仍為 `UNKNOWN`、原因仍為 `RAGFLOW_API_ERROR`、`fallback_used=false`、0 筆內容。引擎訊息不寫入檢索結果或日誌。
+- 沒有加入自動重送或熔斷。
+
+**限制**：只涵蓋實測到的一種格式，即容器停止後服務名稱無法解析。連線遭拒、連線逾時，以及以固定 IP 連線的文件引擎都沒有量測，仍為 `false`。升版後訊息可能改變，須重新量測；故障演練已將此判定列為必要檢查。
+
+### 呼叫端
+
+目前沒有正式程式依檢索結果的 `retryable` 重送查詢，因此這項修改不會造成重複查詢：
+
+| 呼叫端 | 處理方式 |
+| --- | --- |
+| `ragflow_sync.knowledge_search` | 原樣回傳結果，稽核紀錄不含 `retryable`。每次呼叫只送一個請求 |
+| `services/source_context/knowledge.py` 的 `search`（文字、語音與商家工作） | 只回傳 `KnowledgeResult`，不含 `retryable` |
+| `services/voice/gateway.py` 的 `TravelGateway._execute` | 固定回 `retryable=False`，不讀取檢索結果的值 |
+
+### 執行結果
+
+| 項目 | 修正前 `ce5b93d` | 修正後 `2af91da` |
+| --- | --- | --- |
+| 文件引擎停止時的 `retryable` | `false` | `true` |
+| 資料集不存在時的 `retryable` | `false` | `false` |
+| 匯入、計分、隔離 | 通過 | 通過 |
+| 更新演練 | 通過 | 通過，3 份文件，舊版命中 0 |
+| 撤回演練 | 通過 | 通過，2 份文件，撤回後命中 0 |
+| 故障演練 | 通過（當時沒有此項檢查） | 通過，7 項檢查，三種故障各 2 題 |
+| 還原演練 | 通過 | 通過，12 項檢查，38 題，跨租戶命中 0 |
+| 秘密掃描命中、殘留容器與磁碟區 | 0、無 | 0、無 |
+
+- 修正前：[run 51539358235](https://github.com/ajoe734/travel-ai-platform/actions/runs/51539358235)，SHA `ce5b93d258b16261c5a128d57caa6b3500232582`。附件 `ragflow-live-51539358235-1`，SHA-256 `d02be3fc519d4f33affce0b4024cd2f6ea0d2061c808710802cc194b26c4817a`。
+- 修正後：[run 51541434917](https://github.com/ajoe734/travel-ai-platform/actions/runs/51541434917)，SHA `2af91daf9f84ed03196bbe77722a2850e4c30c16`。附件 `ragflow-live-51541434917-1`，SHA-256 `5d5ce4c327444aa324d180e055ec0ad5b64dcdbe09d283bc142dc44980efb06d`。
+- 兩份附件都保留至 2027-03-24，未提交到 repo。
+- `2af91da` 是量測所屬的最終程式版本，之後的提交只改文件。
+
+### 驗收對照
+
+| 驗收項 | 依據 | 修正前 `1c5367c`（只加測試） | 修正後 `2af91da` |
+| --- | --- | --- | --- |
+| 只有實測的文件引擎故障可重試；資料集錯誤、訊息缺漏或型別錯誤等 14 種情況不可重試 | `test_only_measured_doc_engine_outage_is_retryable` | 失敗，實測故障回 `false` | 通過 |
+| 所有引擎錯誤為 `UNKNOWN`、無備援、0 筆，結果與日誌不含引擎訊息 | 同上，逐項檢查 | 同上 | 通過 |
+| 故障演練要求文件引擎停止時可重試 | `test_outage_drill_requires_doc_engine_outage_to_be_retryable` | 失敗，沒有此項檢查 | 通過 |
+| 對照組與故障查詢分開，結果異常時演練失敗 | `test_outage_drill_keeps_control_apart_from_outage_rows`、`test_outage_drill_rejects_unexpected_control` | 通過 | 通過 |
+| 訊息遮蔽秘密、位址與識別碼後才截短 | `test_wire_facts_handles_error_bodies`、`test_engine_message_hides_addresses_and_ids`、`test_engine_message_redacts_before_truncating` | 通過 | 通過 |
+
+本機以 Python 3.12.3 執行 `tests/full_v1/source_context/test_ragflow_retrieval.py` 與 `tests/test_ragflow_live_measurement.py`：修正前 155 項中 2 項失敗，修正後 155 項通過。`python3 scripts/validate_repository.py` 通過。最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 

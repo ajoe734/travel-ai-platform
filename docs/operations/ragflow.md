@@ -63,6 +63,15 @@
 ## 5. 故障降級、撤回傳播與索引重建
 
 - **故障降級**：當 RAGFlow 逾時、5xx、連線中斷或索引落後時，`RagflowRetrievalConnector` 一律回傳 `status="UNKNOWN"` 且 `fallback_used=false`。**不得**啟用任何自製分段、embedding、BM25 或向量備用管線。
+- **引擎錯誤能否重試**：RAGFlow 以 `code` 回報的錯誤一律為 `UNKNOWN`／`RAGFLOW_API_ERROR`。`retryable` 依下表設定，平台不會自動重送：
+
+  | 情況 | `retryable` | 處理 |
+  | --- | --- | --- |
+  | 文件引擎停止，且訊息符合 `v1.1.0` 的實測格式 | `true` | 恢復文件引擎後可重新查詢 |
+  | 其他引擎錯誤，包括資料集不存在與無法辨識的訊息 | `false` | 先查 RAGFlow 日誌並排除原因，不要直接重試 |
+
+  - 文件引擎連線遭拒或逾時沒有實測，目前仍為 `false`。遇到 `RAGFLOW_API_ERROR` 時，仍應檢查文件引擎是否正常。
+  - 升級 RAGFlow 前須重跑隔離量測，確認訊息格式沒有改變。依據見[量測紀錄](../verification/ragflow-live/README.md#文件引擎停止時的判定voice-e2e-travel-01-dev-40)。
 - **檢索時限**：`RagflowConfig.timeout_seconds`（預設 5 秒）限制整次檢索請求，連線、TLS 握手、送出、標頭與內容共用同一個上限。逾時即關閉連線，回報 `RAGFLOW_TIMEOUT`，沒有背景請求，也不自動重送。
   - 語音提案的 `deadline_ms` 只會縮短這個上限。送出前已用完時不送出請求，連接器回報 `DEADLINE_EXHAUSTED`。計算起點與適用範圍見 [Voice Gateway 邊界規格 5.3](../sd/voice-gateway-boundary.md#53-deadline_ms-的實際作用)。
   - 文字渠道沒有 `deadline_ms`，沿用 `timeout_seconds`。
