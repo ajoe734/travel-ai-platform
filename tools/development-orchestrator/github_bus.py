@@ -31,6 +31,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
+from control_plane.domain.chair_policy import candidate_ci_recovery_identity
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -1039,6 +1040,20 @@ def observe_candidate_drift(config, entry, task, repo, number, observation):
     return True
 
 
+def awaiting_ci_recovery(task: dict[str, Any]) -> bool:
+    """CI failure returned this candidate, and its owner has not taken it back.
+
+    `start` voids the recorded handoff, so an exact match means the original
+    review request still stands. A missing record is never inferred from older
+    receipts here.
+    """
+    return (
+        task.get("status") == "in_progress"
+        and task.get("ci_status") == "failure"
+        and candidate_ci_recovery_identity(task) is not None
+    )
+
+
 def reconcile_candidate_lifecycle(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1051,7 +1066,7 @@ def reconcile_candidate_lifecycle(
 
     changed = False
     for task in status.get("tasks", []):
-        if task.get("status") not in {"review", "integrating"}:
+        if task.get("status") not in {"review", "integrating"} and not awaiting_ci_recovery(task):
             continue
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if not candidate_sha or candidate_sha == "not_applicable":
@@ -1092,6 +1107,10 @@ def reconcile_candidate_lifecycle(
         for key in ("candidate_head_mismatch", "owner_verification"):
             changed = entry.pop(key, None) is not None or changed
         ci_status, ci_run_url = candidate_ci_status(observation)
+        if task.get("status") == "in_progress" and ci_status == "failure":
+            # Still failed, whichever run says so: there is no transition to
+            # make, and a transaction would overwrite the owner's progress.
+            continue
         merge = observation.get("mergeCommit") or {}
         merge_sha = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
         env = {

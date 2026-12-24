@@ -18,6 +18,23 @@ reference it at handoff; use the lifecycle below without extra transitions.
 4. The GitHub bus records CI and merge only when the PR head is the same candidate SHA. A later push invalidates review/CI evidence and returns the task to `in_progress`.
 5. A merged task with `required_acceptance` enters `acceptance`; record each required key through `record-acceptance`. Tasks with no outstanding acceptance evidence become `done` automatically after the same-SHA merge.
 
+When CI fails, the bus returns the candidate to `in_progress` but keeps the
+recorded owner handoff. If the failure was not caused by the candidate (runner,
+image pull, timeout), rerun the failed job without running `start`. The bus keeps
+polling the task while `ci_status` is `failure`, there is no `reviewed_sha`, and
+`candidate_review_handoff` still equals the current owner, reviewer, candidate
+SHA, branch and generation. Once the same PR head reports CI queued, running or
+successful, the existing `reconcile-candidate` transaction returns the task to
+`review` for the same reviewer. This restores the review request only; it is not
+approval.
+
+Recovery does not apply once the handoff is void or missing. `start` voids it,
+even at the same SHA, and so does a closed PR or a merge conflict. The owner must
+then run `handoff` again, whether or not the SHA changed and even if CI is
+already green. A PR head that differs from the candidate is only logged as drift;
+it never changes the owner's task. While the task waits in `in_progress`,
+`progress` keeps the handoff and is the right way to report a rerun.
+
 Never call `done` directly. Never use branch-only, a merged commit message, or a stale CI run as a substitute for candidate evidence.
 
 During `acceptance` or after `done`, owner `progress` reports behave as `note`:
