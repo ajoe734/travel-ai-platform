@@ -1,5 +1,5 @@
 """RAGFlow 實機量測工具的離線檢查。不啟動容器，也不代表實測結果。"""
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime
@@ -22,7 +22,7 @@ from scripts import ragflow_live_measurement as live
 from services.authorization import canonical_json
 from services.source_context import ragflow_sync
 from tests.full_v1.source_context.test_ragflow_retrieval import SlowRagflow
-from tests.full_v1.source_context.test_ragflow_sync_unit import _FakeDb, _FakeStoreSession
+from tests.full_v1.source_context.test_ragflow_sync_unit import _FakeDb, _FakeStoreSession, _FakeUniqueViolation
 
 EVIDENCE = live.ROOT / "docs/verification/ragflow-live/run-51428143936"
 WORKFLOW = live.ROOT / ".github/workflows/ragflow-isolated-measurement.yml"
@@ -779,8 +779,8 @@ class OfflineTravel(live.Travel):
         self.session = _FakeStoreSession(self.db, "actor")
         with self.command("north") as (ctx, _):
             ragflow_sync.register_tenant_dataset(
-                ctx, instance_id=live.INSTANCE_ID, dataset_id="ds-north", isolation_mode="DEDICATED_DATASET",
-                credential_ref=live.CREDENTIAL_REF, base_url=live.BASE_URL, embedding_model="bge-m3@offline")
+                ctx, instance_id=live.SHARED_INSTANCE.instance_id, dataset_id="ds-north", isolation_mode="DEDICATED_DATASET",
+                credential_ref=live.SHARED_INSTANCE.credential_ref, base_url=live.SHARED_INSTANCE.base_url, embedding_model="bge-m3@offline")
 
     def _record_and_approve(self, document, payload, revision):
         scope, tenant = self._sync_scope(document, revision), live.store_uuid("north")
@@ -855,7 +855,7 @@ def run_timeout_drill(tmp_path, monkeypatch, name, **faults):
                 kwargs["ingestion_connector"].upload_document(
                     "ds-north", kwargs["document_payload"], operation_key=ragflow_sync.build_sync_operation_key(
                         tenant_id=live.store_uuid("north"), source_id=kwargs["source_id"], revision=1,
-                        instance_id=live.INSTANCE_ID, dataset_id="ds-north"))
+                        instance_id=live.SHARED_INSTANCE.instance_id, dataset_id="ds-north"))
             return official(session, scope, **kwargs)
 
         monkeypatch.setattr(ragflow_sync, "sync_source_document", upload_again)
@@ -1532,7 +1532,7 @@ def test_fault_transport_acts_once_and_records_no_sensitive_values(monkeypatch):
                                         live.INJECTED_FAULTS["response_discarded"])
 
     def request(method, path):
-        return SyncHttpRequest(method, f"{live.BASE_URL}/api/v1/datasets/secret-ds{path}",
+        return SyncHttpRequest(method, f"{live.SHARED_INSTANCE.base_url}/api/v1/datasets/secret-ds{path}",
                                {"Authorization": "Bearer secret-key"}, b"secret-body", 1.0)
 
     with pytest.raises(TimeoutError):
@@ -1682,7 +1682,7 @@ def test_ingest_records_the_engine_rejection_without_secrets(tmp_path, corpus, m
 
 def container_event(at, service, action, **attributes):
     return {"timeNano": int(datetime.fromisoformat(at).timestamp() * 1e9), "Action": action, "Actor": {"Attributes": {
-        "com.docker.compose.project": live.PROJECT, "com.docker.compose.service": service, **attributes}}}
+        "com.docker.compose.project": live.SHARED_INSTANCE.project, "com.docker.compose.service": service, **attributes}}}
 
 
 def test_restart_report_keeps_log_lines_of_each_exit():
@@ -1701,7 +1701,7 @@ def test_restart_report_keeps_log_lines_of_each_exit():
         "2026-12-24T00:00:04.900000000Z second start",
         "2026-12-24T00:00:30.000000000Z running",
     ))
-    report = live.restart_report(events, log, 3, ["top-secret"])
+    report = live.restart_report(events, log, 3, ["top-secret"], project=live.SHARED_INSTANCE.project)
     assert report["restart_count"] == report["observed_exits"] == 3
     assert report["exits_before_opensearch_healthy"] == 2
     texts = [[line.split(" ", 1)[1] for line in row["last_lines"]] for row in report["exits"]]
@@ -1711,7 +1711,7 @@ def test_restart_report_keeps_log_lines_of_each_exit():
 
 def test_restart_report_without_healthy_document_engine_counts_every_exit():
     events = [container_event("2026-12-24T00:00:02+00:00", "ragflow-api", "die", exitCode="1")]
-    report = live.restart_report(events, "", 1, [])
+    report = live.restart_report(events, "", 1, [], project=live.SHARED_INSTANCE.project)
     assert report["opensearch_healthy_at"] is None and report["exits_before_opensearch_healthy"] == 1
 
 
@@ -1783,7 +1783,8 @@ def test_images_are_pinned_and_overlay_does_not_replace_engine_images():
 
 def test_measurement_uses_only_the_published_port():
     base = live.BASE_COMPOSE.read_text(encoding="utf-8")
-    assert '"127.0.0.1:${RAGFLOW_HTTP_PORT:-9380}:9380"' in base and live.BASE_URL == "http://127.0.0.1:9380"
+    assert '"127.0.0.1:${RAGFLOW_HTTP_PORT:-9380}:9380"' in base 
+    assert live.SHARED_INSTANCE.base_url == "http://127.0.0.1:9380"
     overlay = live.OVERLAY_COMPOSE.read_text(encoding="utf-8")
     assert "ipv4_address" not in overlay and "ports:" not in overlay and "ragflow-host" not in overlay
 
@@ -1818,9 +1819,12 @@ def network_facts():
 def test_network_checks_reject_each_exposure(change, failed):
     reachable, services, egress = network_facts()
     change(reachable, services, egress)
-    checks = live.network_checks(reachable, services, egress)
+    checks = live.network_checks(reachable, services, egress, live.SHARED_INSTANCE)
     assert {name for name, ok in checks.items() if not ok} == failed
-    assert not live.network_checks(False, services, egress)["published_port_reachable"]
+    assert not live.network_checks(False, services, egress, live.SHARED_INSTANCE)["published_port_reachable"]
+
+
+DEDICATED_PORTS = {instance.slug: instance.port for instance in live.DEPLOYMENTS["dedicated"].values()}
 
 
 def resolved_config(engine, *, tenant=None, port="9380"):
@@ -1850,7 +1854,7 @@ def resolved_config(engine, *, tenant=None, port="9380"):
 ])
 def test_deployment_config_checks_reject_each_defect(change, failed):
     profiles = {name: resolved_config(name) for name in live.DOC_ENGINE_SERVICES}
-    tenants = {name: resolved_config("opensearch", tenant=name, port=port) for name, port in live.DEDICATED_TENANTS.items()}
+    tenants = {name: resolved_config("opensearch", tenant=name, port=port) for name, port in DEDICATED_PORTS.items()}
     change(profiles, tenants)
     checks = live.deployment_config_checks(profiles, tenants)
     assert {name for name, ok in checks.items() if not ok} == failed
@@ -1864,8 +1868,9 @@ def test_start_requires_published_port_and_no_restart(tmp_path, monkeypatch, rea
     monkeypatch.setattr(live, "http_ok", lambda url: reachable)
     monkeypatch.setattr(live, "deployment_config", lambda state: live.verdict({"only_api_joins_host_network": config_ok}))
     _, services, egress = network_facts()
-    monkeypatch.setattr(live, "container_networks", lambda: services)
-    monkeypatch.setattr(live, "egress_report", lambda: egress)
+    monkeypatch.setattr(live, "container_facts", lambda _project: services)
+    monkeypatch.setattr(live, "container_states", dict)
+    monkeypatch.setattr(live, "egress_report", lambda _container: egress)
 
     def wait_engine(self):
         if not ready:
@@ -1879,6 +1884,483 @@ def test_start_requires_published_port_and_no_restart(tmp_path, monkeypatch, rea
     code = live.main(["start", "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")])
     assert code == (0 if reachable and ready and not restart_count and config_ok else 1)
     assert live.load_json(tmp_path / "e/startup.json")["published_port_reachable"] is reachable
+
+
+# --- 專屬租戶實例 ---
+
+
+DEDICATED = live.DEPLOYMENTS["dedicated"]
+STARTED = "2026-12-24T00:00:00Z"
+
+
+def dedicated_facts(tenant, instance):
+    """正式專屬部署在該租戶應有的容器。"""
+    images = live.expected_images()
+    roles = {"ragflow-api": "ragflow-server", "opensearch": "doc-engine-default", "mysql": "metadata-db"}
+    rest = [ref for role, ref in images.items() if role not in roles.values()]
+    members = sorted([live.EMBEDDING_CONTAINER, *(instance.container(name) for name in live.DEDICATED_SERVICES)])
+    volumes = {"ragflow-api": "logs", "object-store": "object"}
+    facts = {}
+    for name in live.DEDICATED_SERVICES:
+        networks = {f"ragflow-net-{instance.slug}": {"internal": True, "options": {}, "members": members}}
+        if name == "ragflow-api":
+            networks[f"ragflow-host-{instance.slug}"] = {
+                "internal": False, "options": NO_MASQUERADE, "members": [instance.container(name)]}
+        facts[name] = {"networks": networks, "health": "healthy",
+                       "published": instance.published.get(name, []),
+                       "volumes": [f"ragflow-{volumes.get(name, name)}-{instance.slug}"],
+                       "image": images[roles[name]] if name in roles else rest.pop()}
+    return facts
+
+
+def separation_inputs():
+    facts = {tenant: dedicated_facts(tenant, instance) for tenant, instance in DEDICATED.items()}
+    databases = {tenant: {f"rag_flow_{instance.slug}": 40} for tenant, instance in DEDICATED.items()}
+    probes = [{"source": source, "target": target, "service": service, "connected": source == target}
+              for target in DEDICATED for service in ("opensearch", "ragflow-api") for source in DEDICATED]
+    return facts, databases, dict.fromkeys(DEDICATED, True), probes
+
+
+@pytest.mark.parametrize("change,failed", [
+    (lambda f, d, h, p: None, set()),
+    (lambda f, d, h, p: h.update(south=False), {"both_instances_healthy_together"}),
+    (lambda f, d, h, p: f["south"]["mysql"].update(health="starting"), {"both_instances_healthy_together"}),
+    (lambda f, d, h, p: f["south"].clear(), {
+        "both_instances_healthy_together", "images_match_pin", "each_tenant_has_its_own_networks",
+        "only_measurement_embedding_spans_tenants", "each_tenant_has_its_own_volumes",
+        "only_api_publishes_own_loopback_port"}),
+    (lambda f, d, h, p: f["south"]["mysql"].update(image="mysql:8.0.40"), {"images_match_pin"}),
+    (lambda f, d, h, p: f["south"]["mysql"].update(networks=f["north"]["mysql"]["networks"]),
+     {"each_tenant_has_its_own_networks", "only_measurement_embedding_spans_tenants"}),
+    # 多一個跨租戶的容器，即使設定檔沒有寫明也要抓到。
+    (lambda f, d, h, p: [row["networks"]["ragflow-net-tenant-beta"]["members"].append("ragflow-tenant-alpha-mysql-1")
+                         for row in f["south"].values()], {"only_measurement_embedding_spans_tenants"}),
+    (lambda f, d, h, p: f["south"]["mysql"].update(volumes=["ragflow-mysql-tenant-alpha"]),
+     {"each_tenant_has_its_own_volumes"}),
+    (lambda f, d, h, p: f["south"]["mysql"].update(volumes=[]), {"each_tenant_has_its_own_volumes"}),
+    (lambda f, d, h, p: f["south"]["ragflow-api"].update(published=["127.0.0.1:19381->9380/tcp"]),
+     {"only_api_publishes_own_loopback_port"}),
+    (lambda f, d, h, p: f["south"]["mysql"].update(published=["127.0.0.1:3306->3306/tcp"]),
+     {"only_api_publishes_own_loopback_port"}),
+    (lambda f, d, h, p: d.update(south={"rag_flow": 40}), {"each_tenant_has_its_own_database"}),
+    (lambda f, d, h, p: d["south"].update({"rag_flow_tenant-alpha": 40}), {"each_tenant_has_its_own_database"}),
+    (lambda f, d, h, p: d.update(south={"rag_flow_tenant-beta": 0}), {"each_tenant_has_its_own_database"}),
+    (lambda f, d, h, p: p[1].update(connected=True), {"other_instance_unreachable_by_address"}),
+    (lambda f, d, h, p: p[0].update(connected=False), {"other_instance_unreachable_by_address"}),
+    (lambda f, d, h, p: p.clear(), {"other_instance_unreachable_by_address"}),
+])
+def test_separation_checks_reject_each_defect(change, failed):
+    facts, databases, healthz, probes = separation_inputs()
+    facts, databases = deepcopy(facts), deepcopy(databases)
+    change(facts, databases, healthz, probes)
+    checks = live.separation_checks(DEDICATED, facts, databases, healthz, probes)
+    assert {name for name, ok in checks.items() if not ok} == failed
+
+
+class DedicatedWorld:
+    """兩套互不相通的假引擎。據點登記使用正式入口與記憶體資料庫，其餘只模擬容器與引擎的回應。"""
+
+    def __init__(self, tmp_path, monkeypatch, **faults):
+        self.faults = faults
+        measurement = self.measurement = live.DedicatedMeasurement(state(tmp_path))
+        self.travel = measurement.travel
+        self.stopped, self.connectors, self.log = set(), {}, []
+        for tenant, instance in DEDICATED.items():
+            own = measurement.state.of(instance)
+            own.create(instance.compose_env)
+            own.add_secret("RAGFLOW_API_KEY", "same-key" if "shared_api_key" in faults else f"key-{tenant}")
+        db = _FakeDb()
+        self.travel.stores = {name: {"store": live.store_uuid(name)} for name in (*DEDICATED, live.THIRD_STORE)}
+        for store in self.travel.stores.values():
+            db.roles[store["store"], "actor"] = "MANAGER"
+        self.travel.session = _FakeStoreSession(db, "actor")
+        self._install_registry(monkeypatch)
+        for tenant in DEDICATED:
+            self.travel.datasets[tenant] = f"ds-{tenant}"
+            self.travel.register(tenant, f"ds-{tenant}")
+        self.travel.search = lambda tenant, text, *_args, credential_resolver=None: (
+            tenant, text, credential_resolver("ref") if credential_resolver else self.travel.api_key(tenant))
+        self.travel.describe = self.answer
+        self.travel.engine_response = self.engine_response
+        measurement._override_probe = lambda: (True, 0)
+        measurement._container_states = lambda: faults.get("states", self.states())
+        for tenant, stack in measurement.stacks.items():
+            stack.engine = lambda *args, _tenant=tenant: self.control(_tenant, *args)
+            stack.wait_engine = lambda: 1.0
+            stack.mysql = lambda sql, _tenant=tenant: self.mysql(_tenant, sql)
+        monkeypatch.setattr(live, "provisioning_connector", self.connector)
+        monkeypatch.setattr(live, "project_containers", self.containers)
+        monkeypatch.setattr(live, "run", self.run)
+
+    def _install_registry(self, monkeypatch):
+        import psycopg
+
+        official = ragflow_sync.register_tenant_dataset
+
+        def register(ctx, **values):
+            if "database_accepts" in self.faults and ctx.tenant == live.store_uuid(live.THIRD_STORE):
+                values["credential_ref"] = values["instance_id"] = uuid4().hex
+                values["base_url"] = f"http://127.0.0.1:{20000 + len(self.log)}"
+                self.log.append("registered")
+            if "third_never_allowed" in self.faults and ctx.tenant == live.store_uuid(live.THIRD_STORE):
+                raise psycopg.errors.InsufficientPrivilege("permission denied")
+            try:
+                return official(ctx, **values)
+            except _FakeUniqueViolation as exc:
+                raise psycopg.errors.UniqueViolation(str(exc)) from None
+
+        monkeypatch.setattr(ragflow_sync, "register_tenant_dataset", register)
+
+    def names(self, instance):
+        return [instance.container(name) for name in live.DEDICATED_SERVICES]
+
+    def states(self):
+        return {name: {"status": "running", "oom_killed": False, "restarts": 0} for name in (
+            live.EMBEDDING_CONTAINER, *(name for item in DEDICATED.values() for name in self.names(item)))}
+
+    def control(self, tenant, *args):
+        self.log.append((tenant, *args))
+        if args[0] == "stop" and "stop_ignored" not in self.faults:
+            self.stopped.add(tenant)
+            if "stop_takes_both_down" in self.faults:
+                self.stopped |= set(DEDICATED)
+        if args[0] == "up":
+            self.stopped.clear()
+
+    def containers(self, project):
+        [(tenant, instance)] = [(name, item) for name, item in DEDICATED.items() if item.project == project]
+        if tenant in self.stopped:
+            return []
+        values = self.measurement.state.of(instance).secrets()
+        env = {"MYSQL_PASSWORD": values["MYSQL_PASSWORD"], "OPENSEARCH_PASSWORD": values["OPENSEARCH_PASSWORD"],
+               "MINIO_PASSWORD": values["OBJECT_STORE_PASSWORD"], "REDIS_PASSWORD": values["KVROCKS_PASSWORD"],
+               "RAGFLOW_CONNECTOR_KEY": values["RAGFLOW_CONNECTOR_KEY"], **self.faults.get("env", {})}
+        started = f"{STARTED}{len(self.log)}" if "restarts_other" in self.faults else STARTED
+        return [{"Name": "/" + instance.container(name), "State": {"StartedAt": started}, "Config": {
+            "Labels": {"com.docker.compose.service": name}, "Env": [f"{key}={value}" for key, value in env.items()]}}
+            for name in live.DEDICATED_SERVICES]
+
+    def owner_of(self, key):
+        return next(tenant for tenant in DEDICATED if self.travel.api_key(tenant) == key)
+
+    def refuses(self, tenant, key):
+        return self.owner_of(key) != tenant and "accepts_any_key" not in self.faults
+
+    def answer(self, tenant, text, key):
+        query = next(item for item in self.measurement.corpus["queries"] if item["text"] == text)
+        result = {"status": "UNKNOWN", "reason_code": "RAGFLOW_TRANSPORT_ERROR", "http_status": None, "hits": [],
+                  "fallback_used": "fallback" in self.faults, "isolation_breach": False, "latency_ms": 1.0,
+                  "outbound": []}
+        if tenant in self.stopped:
+            return result
+        if self.refuses(tenant, key):
+            return {**result, "reason_code": "RAGFLOW_HTTP_ERROR", "http_status": 401}
+        own = [item["key"] for item in self.measurement.corpus["documents"] if item["tenant"] == tenant]
+        keys = list(query["relevant"]) if query["tenant"] == tenant else own[:1]
+        if query["tenant"] != tenant and "leaks" in self.faults:
+            keys += list(query["relevant"])
+        if self.faults.get("uncited") == tenant:
+            keys = []
+        port = int(DEDICATED["north" if "one_endpoint" in self.faults else tenant].port)
+        raw = [tenant, *(["south", "north"] if "leaks_on_wire" in self.faults else [])]
+        return {**result, "status": "FOUND", "reason_code": None, "http_status": 200, "fallback_used": False,
+                "hits": [{"document": key, "revision": 1} for key in keys],
+                "outbound": [{"queried_tenants": [tenant], "raw_chunk_tenants": raw, "published_port": port}]}
+
+    def connector(self, key, instance, *, tenant="north", **_kwargs):
+        def find(name):
+            if self.refuses(tenant, key):
+                return SyncOperationResult("FAILED", "HTTP_401", False, http_status=401)
+            found = name == live.dataset_name(tenant) or "shared_engine" in self.faults
+            return SyncOperationResult("SUCCEEDED", "DATASET_FOUND" if found else "DATASET_NOT_FOUND", False,
+                                       http_status=200)
+
+        return SimpleNamespace(find_datasets_by_name=find)
+
+    def run(self, *command, **_kwargs):
+        name = command[-1]
+        counts = {live.EFFECTIVE_KEY_SETTING: 1, **self.faults.get("mentions", {})}
+        return f"{counts.get(name, 0)}\n"
+
+    def _seal(self, tenant, credential):
+        key = "shared" if "same_key" in self.faults else tenant
+        return "enc:v1:" + b64encode(json.dumps([key, credential]).encode()).decode()
+
+    def engine_response(self, method, path, body=None, *, tenant):
+        def reply(data=None, code=0, message="success", status=200):
+            return SyncHttpResponse(status, json.dumps({"code": code, "data": data, "message": message}).encode(), {})
+
+        if method == "POST":
+            if "connector_fails" in self.faults and tenant == "south":
+                return reply(code=500, message="failed", status=500)
+            identity = uuid4().hex
+            credential = body["config"]["credentials"]["probe"]
+            self.connectors[identity] = credential if "plaintext" in self.faults else self._seal(tenant, credential)
+            return reply({"id": identity})
+        identity = path.rsplit("/", 1)[1]
+        if method == "DELETE":
+            del self.connectors[identity]
+            return reply()
+        key, credential = json.loads(b64decode(self.connectors[identity].removeprefix("enc:v1:")))
+        if key not in (tenant, "shared"):
+            return reply(code=500, message="cannot decrypt connector credentials: wrong key", status=500)
+        return reply({"config": {"credentials": {"probe": credential}}})
+
+    def mysql(self, _tenant, sql):
+        identity = re.search(r"id = '([0-9a-f]{32})'", sql).group(1)
+        if sql.startswith("UPDATE"):
+            self.connectors[identity] = re.search(r"'(enc:v1:[^']+)'", sql).group(1)
+            return []
+        return [[self.connectors[identity]]]
+
+
+def run_dedicated(tmp_path, monkeypatch, name, **faults):
+    world = DedicatedWorld(tmp_path, monkeypatch, **faults)
+    if name == "isolation":
+        world.measurement.retrieval()
+    result = getattr(world.measurement, name)()
+    text = json.dumps(result, ensure_ascii=False)
+    assert not any(value in text for value in world.measurement.state.secret_values())
+    return result, {check for check, ok in result["checks"].items() if not ok}, world
+
+
+@pytest.mark.parametrize("name", ["retrieval", "isolation", "credentials", "encryption_key", "registry", "outage"])
+def test_dedicated_phases_pass_when_the_instances_are_separate(tmp_path, monkeypatch, name):
+    result, failed, world = run_dedicated(tmp_path, monkeypatch, name)
+    assert not failed and result["result"] == "passed"
+    assert not world.connectors and not world.stopped
+
+
+@pytest.mark.parametrize("name,faults,failed", [
+    ("retrieval", {"uncited": "south"}, {"own_documents_cited"}),
+    ("isolation", {"leaks": True}, {"zero_cross_tenant_hits"}),
+    ("isolation", {"leaks_on_wire": True}, {"zero_foreign_wire_chunks"}),
+    ("isolation", {"uncited": "south"}, {"every_control_found"}),
+    ("isolation", {"one_endpoint": True}, {"queries_reached_only_own_instance"}),
+    ("isolation", {"shared_engine": True}, {"engine_holds_only_its_own_dataset"}),
+    ("credentials", {"accepts_any_key": True}, {"other_tenants_key_refused"}),
+    ("credentials", {"uncited": "south"}, {"own_key_accepted"}),
+    ("credentials", {"env": {"RAGFLOW_CONNECTOR_KEY": "same"}}, {"every_secret_differs"}),
+    ("credentials", {"env": {"MYSQL_PASSWORD": ""}}, {"every_secret_differs"}),
+    ("encryption_key", {"same_key": True}, {"other_tenants_value_unreadable"}),
+    ("encryption_key", {"mentions": {"RAGFLOW_CRYPTO_KEY": 1}}, {"engine_knows_only_the_effective_setting"}),
+    ("encryption_key", {"mentions": {"RAGFLOW_CONNECTOR_KEY": 0}}, {"engine_knows_only_the_effective_setting"}),
+    ("registry", {"database_accepts": True}, {"every_shared_value_refused", "refusal_left_no_registration",
+                                              "unshared_registration_accepted"}),
+    # 權限不足也會拒絕，但不能當成共用被擋下。
+    ("registry", {"third_never_allowed": True}, {"every_shared_value_refused", "unshared_registration_accepted"}),
+    ("outage", {"stop_ignored": True}, {"instance_was_fully_stopped", "stopped_tenant_is_unknown_without_fallback"}),
+    ("outage", {"stop_takes_both_down": True}, {"other_tenant_still_cited"}),
+    ("outage", {"fallback": True}, {"stopped_tenant_is_unknown_without_fallback"}),
+    ("outage", {"restarts_other": True}, {"other_tenant_containers_untouched"}),
+    ("outage", {"uncited": "south"}, {"other_tenant_still_cited", "both_recovered"}),
+])
+def test_dedicated_phases_reject_each_defect(tmp_path, monkeypatch, name, faults, failed):
+    result, actual, _ = run_dedicated(tmp_path, monkeypatch, name, **faults)
+    assert result["result"] == "failed" and actual == failed
+
+
+def test_dedicated_phases_without_samples_fail(tmp_path, monkeypatch):
+    world = DedicatedWorld(tmp_path, monkeypatch)
+    world.measurement.corpus = {**world.measurement.corpus, "queries": []}
+    for name in ("retrieval", "isolation", "outage"):
+        assert getattr(world.measurement, name)()["result"] == "failed", name
+
+
+@pytest.mark.parametrize("fault", ["plaintext", "connector_fails"])
+def test_encryption_key_phase_removes_its_connectors_after_a_failure(tmp_path, monkeypatch, fault):
+    world = DedicatedWorld(tmp_path, monkeypatch, **{fault: True})
+    with pytest.raises(live.MeasurementError) as caught:
+        world.measurement.encryption_key()
+    assert "synthetic-" not in str(caught.value) and not world.connectors
+
+
+def test_outage_phase_always_restarts_the_stopped_tenant(tmp_path, monkeypatch):
+    world = DedicatedWorld(tmp_path, monkeypatch)
+    monkeypatch.setattr(world.measurement, "query", lambda _query_id: pytest.fail("查詢中斷"))
+    with pytest.raises(pytest.fail.Exception):
+        world.measurement.outage()
+    assert world.log[-2:] == [("north", "stop"), ("north", "up", "-d")] and not world.stopped
+
+
+@pytest.mark.parametrize("change,failed", [
+    (lambda s, u: None, set()),
+    (lambda s, u: u.update(samples=0), {"every_container_sampled"}),
+    (lambda s, u: u["containers"].pop("ragflow-tenant-beta-mysql-1"), {"every_container_sampled"}),
+    (lambda s, u: s.pop(live.EMBEDDING_CONTAINER), {"every_container_running"}),
+    (lambda s, u: s["ragflow-tenant-beta-mysql-1"].update(restarts=1), {"no_container_restarted"}),
+    (lambda s, u: s["ragflow-tenant-beta-opensearch-1"].update(oom_killed=True), {"no_container_out_of_memory"}),
+])
+def test_dedicated_runtime_requires_samples_and_no_restart(tmp_path, monkeypatch, change, failed):
+    world = DedicatedWorld(tmp_path, monkeypatch)
+    states = world.states()
+    usage = {"samples": 3, "containers": {name: {"ram_gib_peak": 1.0} for name in states}}
+    change(states, usage)
+    world.faults["states"] = states
+    checks = world.measurement.runtime(SimpleNamespace(summary=lambda: usage))["checks"]
+    assert {name for name, ok in checks.items() if not ok} == failed
+
+
+def test_dedicated_results_are_required_and_shared_ones_unchanged(tmp_path):
+    required = live.DEDICATED_REQUIRED_RESULTS
+    measurement = live.DedicatedMeasurement(state(tmp_path))
+    assert required == ("ingestion", *(name for name, _ in measurement.phases({}, {}, None, 0.0)))
+    assert live.Measurement.required is live.REQUIRED_RESULTS and measurement.required is required
+    passed = {name: {"result": "passed"} for name in required}
+    assert live.overall_result(passed, required)["result"] == "passed"
+    for name in required:
+        assert live.overall_result({**passed, name: {"result": "failed"}}, required)["result"] == "failed"
+        missing = live.overall_result({key: value for key, value in passed.items() if key != name}, required)
+        assert missing["result"] == "failed" and missing["outcome"][name] == "not_executed"
+
+
+def test_dedicated_instances_share_no_setting_and_match_the_deployment_files():
+    north, south = DEDICATED.values()
+    for field in ("project", "port", "instance_id", "credential_ref", "base_url", "slug"):
+        assert getattr(north, field) != getattr(south, field)
+    text = live.DEDICATED_COMPOSE.read_text(encoding="utf-8")
+    assert 'RAGFLOW_INSTANCE_ID: "ragflow-dedicated-${TENANT_ISOLATION_ID' in text
+    for instance in DEDICATED.values():
+        assert instance.compose_files == (live.BASE_COMPOSE, live.DEDICATED_COMPOSE)
+        assert instance.instance_id == f"ragflow-dedicated-{instance.slug}"
+        assert instance.isolation_mode == "DEDICATED_INSTANCE" and instance.project.startswith(live.RESOURCE_PREFIX)
+
+
+def test_shared_embedding_exists_only_in_the_measurement_file():
+    shared, overlay = (path.read_text(encoding="utf-8") for path in (live.SHARED_EMBEDDING_COMPOSE, live.OVERLAY_COMPOSE))
+    assert validate_compose_file_pins(shared) == validate_compose_file_pins(overlay)
+    [command] = re.findall(r"^    command: .*$", overlay, re.MULTILINE)
+    assert command in shared and "ports:" not in shared
+    assert re.findall(r"^    name: (\S+)\n    external: true$", shared, re.MULTILINE) == [
+        f"ragflow-net-{instance.slug}" for instance in DEDICATED.values()]
+    for path in (live.BASE_COMPOSE, live.DEDICATED_COMPOSE):
+        text = path.read_text(encoding="utf-8")
+        assert "tei" not in text and "text-embeddings" not in text and "external:" not in text
+
+
+def recorded_commands(monkeypatch, answer=lambda command: ""):
+    commands = []
+    monkeypatch.setattr(live, "require_hosted_runner", lambda: None)
+    monkeypatch.setattr(live, "run", lambda *command, **_kwargs: commands.append(command) or answer(command))
+    monkeypatch.setattr(live.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(returncode=1, stdout=""))
+    return commands
+
+
+def test_both_deployments_start_through_the_same_stack(tmp_path, monkeypatch):
+    commands = recorded_commands(monkeypatch)
+    current = state(tmp_path)
+    live.Stack(current).engine("up", "-d")
+    live.Stack(current, DEDICATED["south"]).engine("up", "-d")
+    live.Stack(current, DEDICATED["south"]).engine("stop")
+    shared, dedicated, stop = commands
+    assert shared[:5] == ("docker", "compose", "-p", "ragflow-live", "--env-file") and shared[-2:] == ("up", "-d")
+    assert str(live.DEDICATED_COMPOSE) not in shared and shared[5] == str(current.env_path)
+    assert dedicated[3] == "ragflow-tenant-beta" and dedicated[-4:] == ("up", "-d", "--scale", "tei=0")
+    assert dedicated.index(str(live.BASE_COMPOSE)) < dedicated.index(str(live.DEDICATED_COMPOSE))
+    assert dedicated[5] == str(current.root / "tenant-beta/compose.env") and stop[-1] == "stop"
+
+
+@pytest.mark.parametrize("defect,tenant", [
+    (None, None), *((defect, tenant) for defect in ("unreachable", "restarted", "exposed", "not_ready")
+                    for tenant in DEDICATED)])
+def test_dedicated_start_requires_both_tenants_online_together(tmp_path, monkeypatch, defect, tenant):
+    broken = DEDICATED.get(tenant)
+    log = []
+    monkeypatch.setattr(live, "require_hosted_runner", lambda: None)
+    monkeypatch.setattr(live, "run", lambda *a, **k: "28.0.4")
+    monkeypatch.setattr(live, "deployment_config", lambda state: live.verdict({"ok": True}))
+    monkeypatch.setattr(live, "http_ok", lambda url: defect != "unreachable" or not url.startswith(broken.base_url))
+    monkeypatch.setattr(live, "container_states", dict)
+    _, _, egress = network_facts()
+    monkeypatch.setattr(live, "egress_report", lambda _container: egress)
+
+    def container_facts(project):
+        [instance] = [item for item in DEDICATED.values() if item.project == project]
+        facts = dedicated_facts(None, instance)
+        if defect == "exposed" and instance == broken:
+            facts["mysql"]["published"] = ["127.0.0.1:3306->3306/tcp"]
+        return facts
+
+    def wait_engine(self):
+        log.append(("ready", self.instance.slug))
+        if defect == "not_ready" and self.instance == broken:
+            raise live.MeasurementError("未就緒")
+
+    monkeypatch.setattr(live, "container_facts", container_facts)
+    monkeypatch.setattr(live.Stack, "engine", lambda self, *args, **k: log.append((args[0], self.instance.slug)) or "")
+    monkeypatch.setattr(live.Stack, "support", lambda self, *args: "")
+    monkeypatch.setattr(live.Stack, "embedding", lambda self, *args: log.append((args[0], "embedding")))
+    monkeypatch.setattr(live.Stack, "wait_engine", wait_engine)
+    monkeypatch.setattr(live.Stack, "restart_evidence", lambda self, label: nullcontext(
+        dict.fromkeys(("restart_count", "observed_exits"), int(defect == "restarted" and self.instance == broken))))
+    code = live.main(["start", "--deployment", "dedicated", "--state-dir", str(tmp_path / "s"),
+                      "--evidence-dir", str(tmp_path / "e")])
+    assert code == (1 if defect else 0)
+    # 共用的 embedding 要等兩個租戶的網路都建立，就緒檢查則在兩套都啟動之後。
+    assert log[2:6] == [("up", "tenant-alpha"), ("up", "tenant-beta"), ("up", "embedding"), ("ready", "tenant-alpha")]
+    for instance in DEDICATED.values():
+        assert "published_port_reachable" in live.load_json(tmp_path / "e" / instance.evidence("startup"))
+
+
+@pytest.mark.parametrize("kind,name", [
+    ("volume", "ragflow-mysql-tenant-alpha"), ("network", "ragflow-net-tenant-beta"),
+    ("ps", "ragflow-tenant-beta-mysql-1"), ("volume", "ragflow-live_mysql_data"), (None, "")])
+def test_stop_reports_every_leftover_of_both_tenants(tmp_path, monkeypatch, kind, name):
+    """專屬磁碟區與網路不以 ragflow-live 開頭，仍須視為殘留。"""
+    def answer(command):
+        if command[:2] == ("docker", "ps") and "-a" not in command:
+            return ""
+        return f"bridge\n{name}\n" if command[1] == kind else "bridge\n"
+
+    commands = recorded_commands(monkeypatch, answer)
+    current = state(tmp_path)
+    for instance in DEDICATED.values():
+        live.State(current.dir, current.evidence, instance.slug).create(instance.compose_env)
+    code = live.main(["stop", "--deployment", "dedicated", "--state-dir", str(tmp_path / "state"),
+                      "--evidence-dir", str(tmp_path / "evidence")])
+    report = live.load_json(tmp_path / "evidence/teardown.json")
+    assert (code, report["all_stopped"]) == ((1, False) if kind else (0, True))
+    downs = [command[3] for command in commands if "down" in command]
+    assert downs == [live.EMBEDDING_PROJECT, "ragflow-tenant-alpha", "ragflow-tenant-beta", live.SUPPORT_PROJECT]
+    assert all("-v" in command for command in commands if "down" in command)
+
+
+def test_secrets_of_every_tenant_are_independent_and_scanned(tmp_path):
+    current = state(tmp_path)
+    scopes = [current.of(instance) for instance in DEDICATED.values()]
+    for scope, instance in zip(scopes, DEDICATED.values(), strict=True):
+        scope.create(instance.compose_env)
+        scope.add_secret("RAGFLOW_API_KEY", f"key-of-{instance.slug}")
+        assert scope.env_path.stat().st_mode & 0o077 == 0
+        assert f"TENANT_ISOLATION_ID={instance.slug}\n" in scope.env_path.read_text(encoding="utf-8")
+    values = [set(item.secrets().values()) for item in (current, *scopes)]
+    assert not values[0] & values[1] and not values[1] & values[2]
+    assert set(current.secret_values()) == set.union(*values) == set(scopes[0].secret_values())
+    for index, scope in enumerate(scopes):
+        with pytest.raises(live.MeasurementError):
+            current.write("leak.json", {"value": scope.secrets()["MYSQL_PASSWORD"]})
+        current.evidence.mkdir(parents=True, exist_ok=True)
+        (current.evidence / f"dirty-{index}.json").write_text(scope.secrets()["RAGFLOW_API_KEY"], encoding="utf-8")
+    assert live.command_scan(current, None) == 1
+    report = live.load_json(current.evidence / "secret-scan.json")
+    assert report["leaked_files"] == ["dirty-0.json", "dirty-1.json"]
+    assert report["compared_by_source"] == {
+        "secrets.json": 11, "tenant-alpha/secrets.json": 12, "tenant-beta/secrets.json": 12}
+
+
+def test_travel_uses_the_endpoint_and_key_of_each_tenant(tmp_path, corpus):
+    current = state(tmp_path)
+    for tenant, instance in DEDICATED.items():
+        current.of(instance).create({})
+        current.of(instance).add_secret("RAGFLOW_API_KEY", f"key-{tenant}")
+    travel = live.Travel(current, corpus, DEDICATED)
+    assert [travel.api_key(tenant) for tenant in DEDICATED] == ["key-north", "key-south"]
+    with pytest.raises(live.MeasurementError):
+        travel._resolver(live.SHARED_INSTANCE.credential_ref)
+    for tenant, instance in DEDICATED.items():
+        boundary = travel.provisioner(tenant)._boundary
+        assert (boundary.base_url, boundary.instance_id, boundary.isolation_mode, boundary.api_key) == (
+            instance.base_url, instance.instance_id, "DEDICATED_INSTANCE", f"key-{tenant}")
 
 
 # --- 引擎呼叫不跟隨轉址（本機合成伺服器與合成權杖） ---
@@ -1905,11 +2387,10 @@ every_redirect = pytest.mark.parametrize(
     ("POST", "/api/v1/users", {"password": "synthetic-password"}),
     ("GET", "/api/v1/system/version", None),
 ])
-def test_bootstrap_call_rejects_redirects_without_leaking(monkeypatch, kind, code, method, path, body):
+def test_bootstrap_call_rejects_redirects_without_leaking(kind, code, method, path, body):
     with redirecting(kind, code, b'{"code": 0, "data": {}}') as origin:
-        monkeypatch.setattr(live, "BASE_URL", origin.url)
         with pytest.raises(live.MeasurementError) as caught:
-            live._bootstrap_call(method, path, body=body, token="synthetic-token")
+            live._bootstrap_call(origin.url, method, path, body=body, token="synthetic-token")
     assert str(caught.value) == f"引擎開通 {path} 回應 HTTP {code}"
     assert "synthetic" not in str(caught.value)
     assert origin.request_lines == [f"{method} {path} HTTP/1.1"]
@@ -1917,17 +2398,15 @@ def test_bootstrap_call_rejects_redirects_without_leaking(monkeypatch, kind, cod
 
 
 @every_redirect
-def test_published_port_probe_rejects_redirects(monkeypatch, kind, code):
+def test_published_port_probe_rejects_redirects(kind, code):
     with redirecting(kind, code, b"ok") as origin:
-        monkeypatch.setattr(live, "BASE_URL", origin.url)
-        assert live.http_ok(live.BASE_URL + "/api/v1/system/healthz") is False
+        assert live.http_ok(origin.url + "/api/v1/system/healthz") is False
 
 
-def test_direct_engine_responses_still_succeed(monkeypatch):
+def test_direct_engine_responses_still_succeed():
     with SlowRagflow("ok", "ok", body=b'{"code": 0, "data": {"version": "v1.1.0"}}') as server:
-        monkeypatch.setattr(live, "BASE_URL", server.url)
-        assert live.http_ok(live.BASE_URL + "/api/v1/system/healthz") is True
-        assert live._bootstrap_call("GET", "/api/v1/system/version")[0] == {"version": "v1.1.0"}
+        assert live.http_ok(server.url + "/api/v1/system/healthz") is True
+        assert live._bootstrap_call(server.url, "GET", "/api/v1/system/version")[0] == {"version": "v1.1.0"}
 
 
 def test_workflow_is_manual_only_and_always_stops_containers():
@@ -1937,6 +2416,10 @@ def test_workflow_is_manual_only_and_always_stops_containers():
     assert "secrets." not in text
     assert re.search(r"if: always\(\)\n\s+run: python3 scripts/ragflow_live_measurement.py stop", text)
     assert "steps.scan.outcome == 'success'" in text
+    assert re.findall(r"^          - deployment: (\w+)$", text, re.MULTILINE) == ["shared", "dedicated"]
+    assert set(live.DEPLOYMENTS) == set(live.MEASUREMENTS) == {"shared", "dedicated"}
+    assert "fail-fast: false" in text and "MEASUREMENT_DEPLOYMENT: ${{ matrix.deployment }}" in text
+    assert "continue-on-error" not in text
     assert text.index("measurement.py stop") < text.index("measurement.py scan") < text.index("upload-artifact@")
     assert all(re.search(r"@[0-9a-f]{40}\b", line) for line in text.splitlines() if "uses:" in line)
 

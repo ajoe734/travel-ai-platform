@@ -87,6 +87,24 @@ def _boundary(tenant_id: str | None = None, dataset_id: str = "ds-tenant-a") -> 
     )
 
 
+def _tenant_env(name: str, port: str) -> dict[str, str]:
+    """專屬租戶自己的 env 檔內容。每一項秘密都與其他租戶不同。"""
+    return {
+        "TENANT_ISOLATION_ID": f"tenant-{name}",
+        "TENANT_RAGFLOW_HTTP_PORT": port,
+        **{
+            key: f"synthetic-{name}-{key.lower()}"
+            for key in (
+                "MYSQL_PASSWORD",
+                "OPENSEARCH_PASSWORD",
+                "OBJECT_STORE_PASSWORD",
+                "KVROCKS_PASSWORD",
+                "RAGFLOW_CONNECTOR_KEY",
+            )
+        },
+    }
+
+
 class TestEnginePinAndDeployManifests(unittest.TestCase):
     def test_engine_pin_json_matches_canonical_v1_1_0(self) -> None:
         data = json.loads((DEPLOY / "engine-pin.json").read_text(encoding="utf-8"))
@@ -120,18 +138,8 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
 
         # 雙專屬租戶最終合併配置驗證：DB 統一為 rag_flow_<tenant>、ports !override 移除共用 9380、零衝突
         base_env = parse_env_file((DEPLOY / ".env.example").read_text(encoding="utf-8"))
-        tenant_a_env = {
-            "TENANT_ISOLATION_ID": "tenant-alpha",
-            "TENANT_RAGFLOW_HTTP_PORT": "19381",
-            "TENANT_API_KEY_SECRET_FILE": "/run/secrets/alpha_api_key",
-            "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/alpha_crypto_key",
-        }
-        tenant_b_env = {
-            "TENANT_ISOLATION_ID": "tenant-beta",
-            "TENANT_RAGFLOW_HTTP_PORT": "19382",
-            "TENANT_API_KEY_SECRET_FILE": "/run/secrets/beta_api_key",
-            "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/beta_crypto_key",
-        }
+        tenant_a_env = _tenant_env("alpha", "19381")
+        tenant_b_env = _tenant_env("beta", "19382")
         rendered = validate_dedicated_tenant_compose_pair(
             isolated, dedicated, base_env, [tenant_a_env, tenant_b_env], deploy_dir=DEPLOY
         )
@@ -177,19 +185,45 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
                 isolated, dedicated, base_env, [tenant_a_env, same_port_b], deploy_dir=DEPLOY
             )
 
+    def test_dedicated_tenants_use_one_effective_secret_source_each(self) -> None:
+        """v1.1.0 只讀取環境變數。掛載檔沒有作用，因此不得出現；環境變數中的秘密必須各租戶不同。"""
+        isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
+        dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")
+        example = (DEPLOY / ".env.example").read_text(encoding="utf-8")
+        base_env = parse_env_file(example)
+        alpha, beta = _tenant_env("alpha", "19381"), _tenant_env("beta", "19382")
+
+        def validate(override: str = dedicated, second: dict[str, str] = beta) -> list[dict]:
+            return validate_dedicated_tenant_compose_pair(isolated, override, base_env, [alpha, second], deploy_dir=DEPLOY)
+
+        for cfg, env in zip(validate(), (alpha, beta), strict=True):
+            self.assertEqual(cfg["secrets"], {})
+            self.assertEqual(
+                cfg["services"]["ragflow-api"]["environment"]["RAGFLOW_CONNECTOR_KEY"], env["RAGFLOW_CONNECTOR_KEY"])
+        for text in (dedicated, example):
+            self.assertNotIn("_SECRET_FILE", text)
+
+        # 負例：任一項秘密與另一租戶相同，或兩個租戶都沿用範本的值
+        for key in (name for name in alpha if not name.startswith("TENANT_")):
+            with self.assertRaisesRegex(EnginePinError, "缺失或與其他租戶相同", msg=key):
+                validate(second={**beta, key: alpha[key]})
+        ports_only = [{key: env[key] for key in env if key.startswith("TENANT_")} for env in (alpha, beta)]
+        with self.assertRaisesRegex(EnginePinError, "缺失或與其他租戶相同"):
+            validate_dedicated_tenant_compose_pair(isolated, dedicated, base_env, ports_only, deploy_dir=DEPLOY)
+
+        # 負例：重新加入引擎不會讀取的掛載檔
+        declared = dedicated + '\nsecrets:\n  tenant_crypto_key:\n    file: "/run/secrets/tenant_crypto_key"\n'
+        mounted = dedicated.replace("    ports: !override\n", "    secrets:\n      - tenant_crypto_key\n    ports: !override\n")
+        for label, override in (("declared", declared), ("mounted", mounted)):
+            self.assertNotEqual(override, dedicated, label)
+            with self.assertRaisesRegex(EnginePinError, "掛載檔沒有作用", msg=label):
+                validate(override=override)
+
     def test_only_ragflow_api_is_reachable_from_host_and_tenants_share_no_network(self) -> None:
         isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
         dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")
         base_env = parse_env_file((DEPLOY / ".env.example").read_text(encoding="utf-8"))
-        tenant_envs = [
-            {
-                "TENANT_ISOLATION_ID": f"tenant-{name}",
-                "TENANT_RAGFLOW_HTTP_PORT": port,
-                "TENANT_API_KEY_SECRET_FILE": f"/run/secrets/{name}_api_key",
-                "TENANT_CRYPTO_KEY_SECRET_FILE": f"/run/secrets/{name}_crypto_key",
-            }
-            for name, port in (("alpha", "19381"), ("beta", "19382"))
-        ]
+        tenant_envs = [_tenant_env("alpha", "19381"), _tenant_env("beta", "19382")]
         iso_cfg = validate_isolated_compose_config(isolated, base_env, deploy_dir=DEPLOY)
         ded_cfgs = validate_dedicated_tenant_compose_pair(
             isolated, dedicated, base_env, tenant_envs, deploy_dir=DEPLOY
@@ -266,18 +300,8 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
         isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
         dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")
         base_env = parse_env_file((DEPLOY / ".env.example").read_text(encoding="utf-8"))
-        tenant_a_env = {
-            "TENANT_ISOLATION_ID": "tenant-alpha",
-            "TENANT_RAGFLOW_HTTP_PORT": "19381",
-            "TENANT_API_KEY_SECRET_FILE": "/run/secrets/alpha_api_key",
-            "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/alpha_crypto_key",
-        }
-        tenant_b_env = {
-            "TENANT_ISOLATION_ID": "tenant-beta",
-            "TENANT_RAGFLOW_HTTP_PORT": "19382",
-            "TENANT_API_KEY_SECRET_FILE": "/run/secrets/beta_api_key",
-            "TENANT_CRYPTO_KEY_SECRET_FILE": "/run/secrets/beta_crypto_key",
-        }
+        tenant_a_env = _tenant_env("alpha", "19381")
+        tenant_b_env = _tenant_env("beta", "19382")
 
         iso_cfg = validate_isolated_compose_config(isolated, base_env, deploy_dir=DEPLOY)
         ded_cfgs = validate_dedicated_tenant_compose_pair(

@@ -376,6 +376,14 @@ _REQUIRED_DEDICATED_VOLUMES = (
     "kvrocks_data",
     "nats_data",
 )
+# v1.1.0 只從環境變數讀取秘密，專屬租戶之間每一項都必須不同。RAGFLOW_CRYPTO_KEY 不在此列，引擎不讀取它。
+DEDICATED_SECRET_ENV = (
+    "MYSQL_PASSWORD",
+    "OPENSEARCH_PASSWORD",
+    "MINIO_PASSWORD",
+    "REDIS_PASSWORD",
+    "RAGFLOW_CONNECTOR_KEY",
+)
 _REQUIRED_API_HEALTHY_DEPS = ("mysql", "kvrocks", "nats", "object-store")
 _INTERNAL_NETWORK = "ragflow-internal"
 _HOST_NETWORK = "ragflow-host"
@@ -963,7 +971,7 @@ def validate_dedicated_tenant_compose_pair(
     seen_instance_ids: set[str] = set()
     seen_networks: set[str] = set()
     seen_volumes: set[str] = set()
-    seen_secret_files: set[str] = set()
+    seen_secrets: dict[str, set[str]] = {name: set() for name in DEDICATED_SECRET_ENV}
 
     for idx, t_env in enumerate(tenant_envs):
         merged_env = dict(base_env)
@@ -1024,11 +1032,13 @@ def validate_dedicated_tenant_compose_pair(
                 raise EnginePinError(f"專屬租戶 volume {vol_key} 名稱缺失或衝突: {vol_name!r}")
             seen_volumes.add(vol_name)
 
-        for sec_key in ("tenant_ragflow_api_key", "tenant_crypto_key"):
-            sec_file = cfg["secrets"].get(sec_key, {}).get("file", "")
-            if not sec_file or sec_file in seen_secret_files:
-                raise EnginePinError(f"專屬租戶 secret {sec_key} file 缺失或衝突: {sec_file!r}")
-            seen_secret_files.add(sec_file)
+        if cfg["secrets"] or any(svc.get("secrets") for svc in cfg["services"].values()):
+            raise EnginePinError(f"專屬租戶 {tenant_id} 不得掛載秘密檔案，v1.1.0 只讀取環境變數，掛載檔沒有作用")
+        for name, seen in seen_secrets.items():
+            value = api_svc["environment"].get(name, "")
+            if not value or value in seen:
+                raise EnginePinError(f"專屬租戶 {tenant_id} 的 {name} 缺失或與其他租戶相同")
+            seen.add(value)
 
         rendered_list.append(cfg)
     return rendered_list

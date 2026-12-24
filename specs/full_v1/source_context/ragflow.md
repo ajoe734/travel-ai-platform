@@ -59,6 +59,8 @@
 - 首次外部上傳即以綁定 `operation_key` 之遠端檔名（`build_remote_document_name`）與 `X-Idempotency-Key` 外送；遇逾時／回應遺失／本地崩潰轉 `DISPATCHING`／`UNKNOWN`，重試先呼叫 `list_documents` 嚴格對帳：僅確證 `meta_fields.operation_key` 或精確匹配綁定遠端檔名之未標記文件可命中。單次清單缺席（含引擎明確回報查無此檔名）或同名異件一律維持 `UNKNOWN`／`WITHDRAW_PENDING`（`REMOTE_DOCUMENT_NOT_CONFIRMED`），禁止重送、改寫、刪除或宣稱已刪；唯一例外是 `upload_state='FAILED'` 的撤回，見下方撤回規則；已 `PENDING`/`INDEXED` 且已排程解析之相同版本重跑冪等回傳 `ALREADY_SYNCED`。
 - 對帳（`reconcile_document_index`）嚴格核對 `snapshot_verified=true`、遠端 `status`（`1`）、綁定遠端檔名、快照長度（`size`）／`content_sha256`（不得採信無雜湊證據之遠端 `source_type='web'/'url'` 即時抓取）與完整 15 欄 `meta_fields`（含 `operation_key`、`tenant_id`、`store_id`、`source_id`、`revision`、`source_revision`、`source_mode`、`source_uri`、`source_hash`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`）；缺失、停用或漂移時清除 8 欄 `indexed_*` 並設為 `LAGGING` 禁止引用。
 - 專屬租戶部署覆寫（`deploy/ragflow/docker-compose.dedicated-tenant.yml`，需 Compose v2.26.0+）以 `ports: !override` 替換共用 `9380` 並同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`。
+  - 秘密只有一個來源：各租戶自己的 env 檔。`MYSQL_PASSWORD`、`OPENSEARCH_PASSWORD`、`MINIO_PASSWORD`、`REDIS_PASSWORD` 與 `RAGFLOW_CONNECTOR_KEY` 任一項缺少，或與其他租戶相同，即拒收。
+  - 不得宣告或掛載 `secrets` 檔案。`v1.1.0` 不讀取掛載檔，掛載後只會讓人誤以為租戶已有獨立金鑰。
 - 部署網路契約（由 `pin.py::validate_compose_network_exposure` 驗證，共用與專屬部署皆適用）：
   - 只有 `ragflow-api` 同時接上 `ragflow-internal` 與 `ragflow-host`，並只發布一個 `127.0.0.1` 連接埠。其他服務僅在 `ragflow-internal`，不得發布連接埠或使用 `network_mode`。
   - `ragflow-internal` 必須為 `internal: true`。`ragflow-host` 必須為 `bridge` 且關閉 IP masquerade。兩者都不得引用外部既有網路。

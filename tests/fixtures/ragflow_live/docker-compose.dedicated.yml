@@ -1,0 +1,26 @@
+# 量測專用的共用點，禁止加入正式部署檔。
+# 免費主機放不下兩份 embedding，因此兩個專屬租戶共用這一個容器，它同時接上兩個租戶的 internal 網路。
+# 其餘服務都由正式部署檔各自啟動。映像與參數須與 docker-compose.measurement.yml 的 tei 相同。
+services:
+  tei:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4@sha256:2538ea1c9640d3763b15af668039d24172d063b42337b0c27796fc2be180c78d
+    command: ["--model-id", "/model", "--max-batch-tokens", "4096", "--auto-truncate"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HF_HUB_OFFLINE: "1"
+    mem_limit: ${EMBEDDING_MEM_LIMIT:-6g}
+    volumes:
+      - ${EMBEDDING_MODEL_DIR:?EMBEDDING_MODEL_DIR must be set}:/model:ro
+    networks:
+      - tenant-alpha
+      - tenant-beta
+
+networks:
+  tenant-alpha:
+    name: ragflow-net-tenant-alpha
+    external: true
+  tenant-beta:
+    name: ragflow-net-tenant-beta
+    external: true

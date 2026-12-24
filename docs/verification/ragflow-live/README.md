@@ -31,6 +31,7 @@
 | [51577205760](https://github.com/ajoe734/travel-ai-platform/actions/runs/51577205760) | `ea9c8e3` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-44` 執行。新增更新中繼資料逾時、觸發解析結果不明與解析狀態取樣的演練，見[更新中繼資料逾時與觸發解析結果不明](#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44) |
 | [51588685159](https://github.com/ajoe734/travel-ai-platform/actions/runs/51588685159) | `87c0aeb` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-45` 執行。新增建立 dataset 逾時、回應遺失、依名稱查詢與解析中斷的演練，見[建立 dataset 逾時與解析中斷](#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45) |
 | [51600874005](https://github.com/ajoe734/travel-ai-platform/actions/runs/51600874005) | `efc0d69` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-46` 執行。新增以自架供應商登記非內建模型的演練，見[非內建嵌入模型的接回](#非內建嵌入模型的接回voice-e2e-travel-01-dev-46) |
+| [51611968010](https://github.com/ajoe734/travel-ai-platform/actions/runs/51611968010) | `efab1c0` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-47` 執行。新增兩個專屬租戶同時在線的隔離檢查，見[兩個專屬租戶同時在線](#兩個專屬租戶同時在線voice-e2e-travel-01-dev-47) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -84,7 +85,7 @@
 - 對照組：同樣 34 題在自己的租戶全部找到目標文件。
 - 互查時仍會回傳查詢方自己的文件，每題至少 8 筆，表示查詢確實有執行，不是因故障而沒有結果。
 - 呼叫端指定對方 dataset 時直接被拒，沒有送出請求。
-- 沒有測 `DEDICATED_INSTANCE`。
+- 沒有測 `DEDICATED_INSTANCE`。後續（DEV-47）已實測，見[兩個專屬租戶同時在線](#兩個專屬租戶同時在線voice-e2e-travel-01-dev-47)。
 
 證據：[isolation.json](run-51428143936/isolation.json)
 
@@ -822,6 +823,104 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 
 - 最後一欄的失敗都在預期內：兩項是列舉演練清單的測試，五項在建立或接回時使用兩段式的非內建名稱，已改為完整名稱，斷言沒有放寬。
 - `services/source_context/ragflow_sync.py` 查證後不需要修改。
+- 最終候選以該 SHA 的 CI 為準。
+
+## 兩個專屬租戶同時在線（VOICE-E2E-TRAVEL-01-DEV-47）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-47`（Owner `Claude2`、Reviewer `Antigravity2`）首次實際啟動專屬部署檔，並核對兩個租戶互相隔離。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由 Supervisor 在合併後核對並更新 RAGFlow 缺件說明。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements` 或 `real_channels`。原卡的正式驗收、門檻核准與人工標註語料都不因此解除。**
+
+### 三個假設的查證
+
+| 假設 | 結果 |
+| --- | --- |
+| 含連字號的資料庫名稱能否使用 | **可以。** 兩個租戶分別建立並使用 `rag_flow_tenant-alpha` 與 `rag_flow_tenant-beta`，各有 50 張資料表，沒有共用的 `rag_flow`。不需要限制租戶代號 |
+| 掛載的 `tenant_crypto_key` 與 `tenant_ragflow_api_key` 是否有作用 | **沒有。** 引擎不讀取，已移除，見下節 |
+| 兩套引擎能否放進 15.61 GiB 的主機 | **共用一個 embedding 時可以。** 記憶體合計峰值 11.78 GiB，主機可用記憶體最低 2.84 GiB。embedding 峰值 4.11 GiB，再加一份約為 15.9 GiB，超過主機總量，因此沒有嘗試各跑一份 |
+
+### 金鑰設定的查證與修正
+
+以固定提交 `43ee1ef65c11b15f6979c7a487fed7cc47a3da98` 的原始碼為準，並在執行中的容器核對：
+
+| 設定 | 原始碼 | 執行中的引擎程式 |
+| --- | --- | --- |
+| `/run/secrets` 的兩個掛載檔 | [啟動程式](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/docker/entrypoint.sh#L37)只用環境變數產生設定檔，原始碼沒有讀取 `/run/secrets` 的程式 | 兩個檔名都沒有出現 |
+| `RAGFLOW_CONNECTOR_KEY` | [讀取環境變數](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/common/connector_credentials.go#L44)，[啟動時檢查格式](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/server/config/environments.go#L134) | 有出現，作為對照 |
+| `RAGFLOW_CRYPTO_KEY` | 整份原始碼沒有 `RAGFLOW_CRYPTO` 字樣 | 沒有出現 |
+
+修正後，每個租戶只有一個秘密來源，就是自己的 env 檔。部署檔驗證會拒收掛載檔，以及任何與其他租戶相同的密碼或金鑰。
+
+**`RAGFLOW_CONNECTOR_KEY` 確實讓兩個租戶不能解開彼此的內容。** 各租戶先建立一筆合成的資料來源憑證，資料庫內都是密文。把對方的密文換入後，引擎回報 `cannot decrypt connector credentials`；換回原密文即恢復可讀。這把金鑰只加密資料來源憑證，不加密文件、索引或資料庫的其他內容。
+
+**留待原卡處理：** `docker-compose.isolated.yml` 仍要求填寫 `RAGFLOW_CRYPTO_KEY`，`gcp-topology.json` 也仍把它列為加密金鑰。兩個檔案不在本卡可修改的範圍，因此只在 `.env.example` 與維運手冊註明它沒有作用。建議另行移除，避免誤以為資料已加密。
+
+### 實機結果
+
+- 執行：[run 51611968010](https://github.com/ajoe734/travel-ai-platform/actions/runs/51611968010)，手動觸發，SHA `efab1c0d89ba9c46656eb7f6530cd1d2a90ba512`。這是量測所屬的最終程式版本，之後的提交只改文件。第一次執行即通過，沒有失敗的 run。
+- 共用實例與專屬租戶各用一台主機，步驟相同，任一台失敗則整次失敗。附件保留至 2027-03-24，未提交到 repo：
+  - 專屬租戶 `ragflow-dedicated-51611968010-1`，SHA-256 `0696ec1389e0ea486c5abfda145196a57e4a62b3c232a828bdd2d4d9a08f1e2a`。九項必要結果全部通過。
+  - 共用實例 `ragflow-live-51611968010-1`，SHA-256 `f6208350db19d6ba143d3ceeb26be1e51b656501d468727797868ea0e4d6cf92`。既有二十一項全部通過，語料與標註雜湊不變（`ee8cd48d…`、`11fc0ac2…`）。
+- 專屬租戶的量測步驟共 3 分 14 秒，啟動到兩套都就緒約 1 分 39 秒（不含下載映像）。
+
+| 項目 | `tenant-alpha` | `tenant-beta` |
+| --- | --- | --- |
+| 發布埠（只有 `ragflow-api`） | `127.0.0.1:19381` | `127.0.0.1:19382` |
+| 網路 | `ragflow-net-tenant-alpha`、`ragflow-host-tenant-alpha` | `ragflow-net-tenant-beta`、`ragflow-host-tenant-beta` |
+| 磁碟區 | 六個，名稱都以 `-tenant-alpha` 結尾 | 六個，名稱都以 `-tenant-beta` 結尾 |
+| 記憶體峰值（OpenSearch／RAGFlow） | 2.65／0.75 GiB | 2.69／0.67 GiB |
+| 重啟次數、記憶體不足 | 0、無 | 0、無 |
+
+兩套引擎都在執行時，`healthz` 均成功。RAGFlow 映像摘要都是 `sha256:98de5858…`，其餘映像也與 `engine-pin.json` 相符。
+
+**量測專用的共用點：** `ragflow-live-embedding-tei-1` 同時接上兩個租戶的 internal 網路，是唯一跨租戶的容器。它只存在於 [docker-compose.dedicated.yml](../../../tests/fixtures/ragflow_live/docker-compose.dedicated.yml)，正式部署檔沒有。兩個租戶的文字都會送到這個容器計算向量，因此本次**沒有證明** embedding 服務的隔離。
+
+隔離檢查：
+
+- **網路位址：** 以容器位址直連對方的 OpenSearch 與 `ragflow-api` 都逾時。各租戶連自己的同一個位址都成功。
+- **API key：** 以對方的 key 查詢管理與檢索兩條路徑都得到 HTTP 401，檢索結果為 `UNKNOWN`、`fallback_used=false`、0 筆。改用正確的 key 都成功。兩個方向都測。
+- **匯入與互查：** 兩租戶以 `DEDICATED_INSTANCE` 登記，28 份文件全部 `INDEXED`。兩租戶各 17 題可回答問句都找到目標文件；這 34 題互查時平台結果與引擎原始回應都沒有對方內容，請求也只送往自己的連接埠。引擎內查不到對方的 dataset。
+- **第三個據點：** 分別共用兩個租戶的 `instance_id`、`credential_ref`、`base_url`，並以兩種隔離模式登記，共 12 次都被資料庫拒絕（`23505`），拒絕後登記數為 0。完全不共用的登記會被接受，檢查後已回滾。
+- **停止一個租戶：** 停止全部六個容器後，該租戶回 `UNKNOWN`、`fallback_used=false`。另一租戶仍可引用，容器也沒有重啟。恢復後兩者都可查詢。兩個方向都測。
+
+結束後兩租戶的容器、網路與磁碟區全部移除。秘密掃描比對 41 項，命中 0，其中兩租戶各 15 項。
+
+### 仍未量測
+
+- embedding 服務的隔離，以及兩個租戶各跑一份 embedding。
+- `elasticsearch` 與 `infinity` 文件引擎，以及專屬租戶的備份還原。
+- 並行負載。記憶體餘裕只有 2.84 GiB，這台主機的數字不能當作正式規格。
+- 只測容器之間的 TCP 連線，沒有測試取得宿主權限後的情況。兩套引擎共用同一個 Docker 與核心。
+- 每種情境只執行一次。
+
+### 本卡驗收結果
+
+| 驗收項 | 實機證據（專屬附件） | 離線負例 |
+| --- | --- | --- |
+| 兩個專屬租戶同時在線 | `startup-*.json`、`images-*.json`、`dedicated-runtime.json` | `test_dedicated_start_requires_both_tenants_online_together`、`test_dedicated_runtime_requires_samples_and_no_restart` |
+| 網路、磁碟區、連接埠與資料庫各自獨立 | `dedicated-separation.json` | `test_separation_checks_reject_each_defect` |
+| 密碼、加密金鑰與 API key 不同，對方的 key 被拒 | `dedicated-credentials.json`、`dedicated-encryption-key.json` | `test_dedicated_phases_reject_each_defect` |
+| 以正式入口登記、匯入與查詢，互查沒有對方內容 | `ingestion.json`、`dedicated-retrieval.json`、`dedicated-isolation.json` | 同上 |
+| 第三個據點不能共用，且沒有留下登記 | `dedicated-registry.json` | 同上，另含「權限不足不算因共用被拒」 |
+| 停止一個租戶不影響另一個 | `dedicated-outage.json` | 同上、`test_outage_phase_always_restarts_the_stopped_tenant` |
+| 掛載檔查證並改為單一設定 | `dedicated-encryption-key.json` 與上方原始碼連結 | `test_dedicated_tenants_use_one_effective_secret_source_each` |
+| 新檢查為必要結果 | `measurement.json` | `test_dedicated_results_are_required_and_shared_ones_unchanged`、`test_dedicated_phases_without_samples_fail` |
+| 既有二十一項不變、資源全部移除、秘密命中 0 | 兩份附件的 `measurement.json`、`teardown.json`、`secret-scan.json` | `test_stop_reports_every_leftover_of_both_tenants`、`test_secrets_of_every_tenant_are_independent_and_scanned` |
+
+在基準版 `ad3b542` 重現的缺陷：
+
+- 主機殘留 `ragflow-mysql-tenant-alpha` 磁碟區時，清理步驟仍回報全部移除（退出碼 0）。
+- 兩個租戶使用同一把 `RAGFLOW_CONNECTOR_KEY` 時，部署檔驗證仍通過。
+- 新的 `test_ragflow_pin_and_ingestion.py` 配基準版程式為 4 失敗、32 通過，失敗原因都是舊版要求掛載檔。
+
+本機以 Python 3.12.3 執行，沒有略過：
+
+| 命令 | 結果 |
+| --- | --- |
+| `pytest tests/test_ragflow_live_measurement.py` | 377 通過 |
+| `pytest tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` | 36 通過 |
+| `python3 scripts/validate_repository.py` | 通過 |
+
 - 最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照

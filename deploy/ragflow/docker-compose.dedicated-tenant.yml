@@ -1,11 +1,13 @@
 # Dedicated-instance override for high-sensitivity tenants (ADR 0008 / dataset_isolation).
 # Requires Docker Compose v2.26.0+ (`ports: !override` here, optional `depends_on` in the base file).
 # Usage (staging/production GCP only; never on supervisor VM):
-#   TENANT_ISOLATION_ID=<tenant-slug> docker compose -p "ragflow-${TENANT_ISOLATION_ID}" \
+#   docker compose -p "ragflow-<tenant-slug>" --env-file <tenant-env-file> \
 #     -f docker-compose.isolated.yml -f docker-compose.dedicated-tenant.yml up -d
 # Enforces isolated internal and host-facing networks, dedicated storage volumes, unified tenant DB name
-# (`MYSQL_DBNAME` == `MYSQL_DATABASE` == `rag_flow_<tenant>`), replaced host port (no 9380 clash),
-# and separate API credential secret.
+# (`MYSQL_DBNAME` == `MYSQL_DATABASE` == `rag_flow_<tenant>`) and replaced host port (no 9380 clash).
+# Every tenant needs its own env file with its own passwords and RAGFLOW_CONNECTOR_KEY. RAGFlow v1.1.0 reads
+# them from environment variables only, so key files mounted into the container would have no effect.
+# The Travel API key is created inside the running engine and never passed to these containers.
 
 services:
   ragflow-api:
@@ -18,9 +20,6 @@ services:
     environment:
       RAGFLOW_INSTANCE_ID: "ragflow-dedicated-${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
       MYSQL_DBNAME: "rag_flow_${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
-    secrets:
-      - tenant_ragflow_api_key
-      - tenant_crypto_key
 
   mysql:
     image: mysql:8.0.40@sha256:d58ac93387f644e4e040c636b8f50494e78e5afc27ca0a87348b2f577da2b7ff
@@ -54,9 +53,3 @@ volumes:
     name: "ragflow-kvrocks-${TENANT_ISOLATION_ID}"
   nats_data:
     name: "ragflow-nats-${TENANT_ISOLATION_ID}"
-
-secrets:
-  tenant_ragflow_api_key:
-    file: "${TENANT_API_KEY_SECRET_FILE:?TENANT_API_KEY_SECRET_FILE must point to a secret manager mounted file}"
-  tenant_crypto_key:
-    file: "${TENANT_CRYPTO_KEY_SECRET_FILE:?TENANT_CRYPTO_KEY_SECRET_FILE must point to a secret manager mounted file}"
