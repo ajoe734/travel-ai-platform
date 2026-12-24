@@ -2,12 +2,16 @@
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import threading
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from connectors.ragflow import RagflowConfig, UrllibRagflowTransport, default_read_capability
 from connectors.voice_gateway import VoiceGatewayBoundary
+from connectors.voice_gateway.boundary import CatalogIsolationError
 from connectors.voice_gateway.types import (
     MediaEventEnvelope, TransportKind, VerificationTier, media_event_payload_hash, SessionState,
 )
@@ -42,7 +46,7 @@ class Projection:
             raise PermissionError
         return NativeTurn(self.turn_id, item, generation, 1, 1, key)
 
-    def execution(self, route, turn, tool):
+    def execution(self, route, turn, tool, *, deadline):
         self.read_count += 1
         return dict(transaction=nullcontext, read=lambda _: self.view, holder="test")
 
@@ -347,7 +351,7 @@ def gated(monkeypatch):
     monkeypatch.setattr(agent.ownership, "commit_ai_tool",
                         lambda conn, *, proposal, reload_authority, submit: reload_authority(conn, proposal["binding"]))
 
-    def read_tool(context, output):
+    def read_tool(context, output, *, deadline):
         state.calls.append(("read", output["tool"]))
         return dict(binding=binding, tool=output["tool"], result={})
 
@@ -513,3 +517,161 @@ def test_stop_does_not_block_projection_of_dispatched_operation(gated, monkeypat
     monkeypatch.setattr(gated.store, "record", original)
     gated.registry = flag(gated, "STOPPED")
     assert propose(gated, 2)["result"]["outcome"] == "pending" and gated.calls == [("submit", KEY)]
+
+
+@pytest.fixture
+def spoken(monkeypatch):
+    """從 Gateway 到 RAGFlow connector 都走正式程式。授權快照、PG 來源列與 connector 時鐘為替身。"""
+    from connectors.ragflow import retrieval as adapter
+    from services.conversations.knowledge import read_tools
+    from services.source_context.knowledge import RegisteredRetrieval
+    from tests.full_v1.acceptance.test_cross_channel_knowledge import _access
+    from tests.full_v1.source_context.test_ragflow_retrieval import (
+        BASE_URL, FakeTransport, T_NOW, _make_chunk, _make_mapping, _ok_response)
+
+    mapping = _make_mapping(channel="VOICE")
+    access = _access(mapping, channel="VOICE")
+    b = access.binding
+    # clock 為 None 時使用實際時間。spend 指定各階段耗用的秒數。
+    state = SimpleNamespace(clock=None, spend={}, rows=[mapping], answer=_ok_response([_make_chunk(mapping)]))
+
+    def spent(stage):
+        if state.clock is not None:
+            state.clock += state.spend.get(stage, 0)
+
+    def knowledge_access():
+        spent("authorization")
+        return access
+
+    def rows(self, ctx, scope):
+        spent("database")
+        return state.rows
+
+    def credential():
+        spent("credential")
+        return "synthetic"
+
+    monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic() if state.clock is None else state.clock)
+    monkeypatch.setattr(adapter, "_now_utc", lambda clock: T_NOW)
+    monkeypatch.setattr(RegisteredRetrieval, "_rows", rows)
+    context = dict(binding=b)
+    monkeypatch.setattr(agent, "_snapshot", lambda conn, read: (read(conn), context, None))
+    monkeypatch.setattr(GatedStore, "_canary_open", lambda *_: True)
+    route = VoiceRoute(TrustedVoiceBinding(b["tenant_id"], b["thread"]["id"], b["conversation"]["id"], uid(), uid(),
+                                           b["case"]["id"], uid()),
+                       b["session"]["id"], b["subject"]["id"], b["identity_grant"]["id"], 1, 1,
+                       TransportKind.PBX_ARI_EXTERNAL_MEDIA, VerificationTier.CONTRACT_UNIT,
+                       thread_epoch=b["owner_epoch"])
+    state.route, state.transport = route, FakeTransport(lambda request: state.answer)
+
+    def connect(base_url=BASE_URL, transport=None, timeout=5.0):
+        retrieval = RegisteredRetrieval(
+            SimpleNamespace(command=lambda selected: nullcontext()), None,
+            RagflowConfig(base_url=base_url, api_key_provider=credential, timeout_seconds=timeout),
+            transport or state.transport, default_read_capability(), "room", "zh-TW")
+        tools = read_tools(current=lambda: (context, access.now), quote_request=None,
+                           knowledge_access=knowledge_access, connector=retrieval, allow_evidence=lambda *_: True)
+        store = GatedStore(voice=None, transaction=lambda _: nullcontext(), segment=None,
+                           agent_options=lambda _: dict(holder="test", read_tool=tools,
+                                                        read=lambda _: agent.View(b, [], [], [])))
+        store.route, store.events, store.turn_id = route, [], uid()
+        gw = TravelGateway(VoiceGatewayBoundary(), tenants=[b["tenant_id"]], resolve=lambda *_: route, store=store)
+        gw.connect(b["tenant_id"], route.binding.provider_ref, dict(
+            connection_id="dev", channel="PJSIP/dev", format="ulaw", optimal_frame_size=160, ptime_ms=20))
+        gw.ingest(event(route, 1, "input_transcript"))
+        return gw
+
+    state.connect = connect
+    return state
+
+
+def ask(gateway, route, seq, *, query="入住時間為何？", arguments=None, **payload):
+    result = gateway.ingest(event(route, seq, "tool_proposal", tool_name="knowledge.search",
+                                  arguments=dict(query=query, **(arguments or {})), **payload))["result"]
+    assert (result["outcome"], result["error_code"]) == ("ok", None)
+    return result["data"]["result"]
+
+
+@pytest.mark.parametrize("deadline_ms,configured,spend,expected", [
+    (800, 5.0, {}, 0.8),
+    (800, 5.0, dict(authorization=0.1, database=0.2, credential=0.1), 0.3),
+    (30000, 5.0, dict(authorization=0.1), 5.0),
+    (800, 0.5, {}, 0.5),
+    (None, 5.0, dict(database=1), 4.0),
+])
+def test_gateway_deadline_limits_request_to_ragflow(spoken, deadline_ms, configured, spend, expected):
+    """授權在送出前讀兩次。未帶 deadline_ms 時由 boundary 補上契約預設的 5000。"""
+    gateway = spoken.connect(timeout=configured)
+    spoken.clock, spoken.spend = 1000.0, spend
+    result = ask(gateway, spoken.route, 2, **({} if deadline_ms is None else dict(deadline_ms=deadline_ms)))
+    assert [r.timeout_seconds for r in spoken.transport.requests] == [pytest.approx(expected)]
+    assert result["status"] == "FOUND" and len(result["citations"]) == 1
+
+
+@pytest.mark.parametrize("stage", ["authorization", "database", "credential"])
+def test_expired_deadline_sends_nothing_and_call_continues(spoken, stage):
+    gateway = spoken.connect()
+    spoken.clock, spoken.spend = 1000.0, {stage: 0.8}
+    result = ask(gateway, spoken.route, 2, deadline_ms=800)
+    assert (result["status"], result["citations"], spoken.transport.requests) == ("UNKNOWN", [], [])
+    # 截止點只屬於該次提案，不影響下一次查詢。
+    spoken.spend = {}
+    assert ask(gateway, spoken.route, 3, deadline_ms=800)["status"] == "FOUND"
+    assert [r.timeout_seconds for r in spoken.transport.requests] == [pytest.approx(0.8)]
+
+
+def test_model_arguments_cannot_change_the_deadline(spoken):
+    gateway = spoken.connect()
+    for seq, name in enumerate(("deadline_ms", "deadline", "timeout_seconds"), 2):
+        with pytest.raises(CatalogIsolationError):
+            ask(gateway, spoken.route, seq, arguments={name: 30000}, deadline_ms=800)
+    assert spoken.transport.requests == []
+
+
+@pytest.mark.parametrize("behavior", ["silent", "headers", "body"])
+def test_slow_engine_returns_within_deadline_and_call_continues(spoken, behavior):
+    from tests.full_v1.source_context.test_ragflow_retrieval import SlowRagflow
+
+    threads = threading.active_count()
+    with SlowRagflow(behavior, "ok", body=spoken.answer.body.encode()) as server:
+        gateway = spoken.connect(server.url, UrllibRagflowTransport())
+        started = time.monotonic()
+        result = ask(gateway, spoken.route, 2, deadline_ms=300)
+        elapsed = time.monotonic() - started
+        assert (result["status"], result["citations"]) == ("UNKNOWN", [])
+        assert 0.3 <= elapsed < 0.7
+        # 沒有自動重送。下一個問題才會產生第二次請求，並正常取得答案。
+        assert len(server.requests) == 1
+        assert ask(gateway, spoken.route, 3, deadline_ms=5000)["status"] == "FOUND"
+    assert len(server.requests) == 2 and server.closed_by_client == [True]
+    assert threading.active_count() == threads
+
+
+def test_revocation_during_slow_answer_is_not_skipped(spoken):
+    """回應抵達時截止點已過，來源也已撤回，仍以重讀結果為準。"""
+    gateway = spoken.connect()
+    spoken.clock = 1000.0
+
+    def answer(request):
+        spoken.clock += 1
+        spoken.rows = [replace(row, revoked_at="2026-12-20T10:59:00Z") for row in spoken.rows]
+        return spoken.answer
+
+    spoken.transport._handler = answer
+    result = ask(gateway, spoken.route, 2, deadline_ms=800)
+    assert len(spoken.transport.requests) == 1 and result["status"] != "FOUND" and result["citations"] == []
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_deadline_does_not_change_transaction_dispatch(gated, timeout):
+    """deadline_ms 只限制知識檢索。交易仍送出一次，供應商逾時仍為 UNKNOWN，收據仍可查核。"""
+    gated.registry, gated.timeout = flag(gated), timeout
+    result = gated.gateway.ingest(event(gated.route, 2, "tool_proposal", tool_name=CANCEL, arguments={},
+                                        business_operation_key=KEY, deadline_ms=1))["result"]
+    assert result["outcome"] == ("unknown" if timeout else "pending")
+    gated.receipts = [gated.receipt("UNKNOWN")]
+    result = gated.gateway.ingest(event(gated.route, 3, "tool_proposal", tool_name="receipt.lookup", arguments={},
+                                        deadline_ms=1))["result"]
+    assert (result["outcome"], result["data"]["status"]) == ("ok", "SUCCEEDED")
+    assert gated.calls == [("submit", KEY), ("lookup", KEY)]

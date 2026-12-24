@@ -1,5 +1,6 @@
 """Travel adapter for the pinned native Gateway. Only trusted ingress constructs routes."""
 from dataclasses import dataclass, replace
+import time
 from typing import Callable
 
 from connectors.voice_gateway.types import (
@@ -139,6 +140,7 @@ class TravelGateway:
         return result
 
     def _execute(self, request):
+        deadline = time.monotonic() + request.deadline_ms / 1000
         ctx = request.trusted_context
         route, record = self._current(ctx.tenant_id, ctx.voice_session_id)
         if (ctx.control_owner is not ControlOwner.AI or record.state is not SessionState.ACTIVE
@@ -151,7 +153,8 @@ class TravelGateway:
                                ctx.business_operation_key, request.tool_name, admit=False)
         output = dict(tool=request.tool_name, **request.arguments)
         try:
-            result = run_turn(model=lambda _: output, **self.store.execution(route, turn, request.tool_name))
+            result = run_turn(model=lambda _: output, **self.store.execution(
+                route, turn, request.tool_name, deadline=deadline))
         except CanaryClosed as exc:
             # 前置檢查後才停寫，且確定未送出。其他例外與逾時仍由 boundary 記為 UNKNOWN。
             return ToolExecutionResult(

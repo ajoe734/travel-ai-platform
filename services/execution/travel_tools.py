@@ -128,13 +128,16 @@ class QuoteRequest:
 
 @dataclass(frozen=True)
 class ReadTools:
-    """current 重讀授權、渠道能力及需求版本，回傳 (context, DB 時間)。"""
+    """current 重讀授權、渠道能力及需求版本，回傳 (context, DB 時間)。
+
+    deadline 是渠道入口給定的 time.monotonic() 截止點，只限制知識檢索。文字渠道沒有截止點。
+    """
     current: Callable
     quote_request: Callable
     knowledge_access: Callable
     retrieval: dict
 
-    def __call__(self, context, output):
+    def __call__(self, context, output, *, deadline=None):
         check_agent_output(output)
         b = context["binding"]
         tenant = b["tenant_id"]
@@ -165,18 +168,18 @@ class ReadTools:
                 if _time(live.now) < _time(initial.now) or live != replace(initial, now=live.now):
                     raise PermissionError("stale knowledge access")
                 refresh()
-                return self.retrieval["retrieve"](target, query)
+                return self.retrieval["retrieve"](target, query, deadline=deadline)
 
             result = knowledge.search(output, tenant_id=tenant, environment=b["environment"],
                                       current=access, **dict(self.retrieval, retrieve=retrieve))
             refresh()
         elif output.get("tool") == "quote.lookup" and b["purpose"] in ("QUOTE", "BOOK"):
             q = self.quote_request(deepcopy(b))
-            deadline = min(_time(q.decision_expiry), _time(q.inventory_expiry))
+            quote_expiry = min(_time(q.decision_expiry), _time(q.inventory_expiry))
 
             def before_read():
                 current_time = refresh()
-                if _time(current_time) >= deadline:
+                if _time(current_time) >= quote_expiry:
                     raise Unavailable("expired quote request")
                 return current_time
 

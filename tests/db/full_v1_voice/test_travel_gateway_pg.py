@@ -293,7 +293,7 @@ def remedy_call(conn, stores, *, replies, canary=None):
         voice=VoiceService(), transaction=transaction, canary=canary,
         segment=lambda *_: Segment("zh-TW", 1.0, "FINAL", business_key=key),
         agent_options=lambda _: dict(holder="test", aftercare=runtime, read=read,
-                                     read_tool=lambda *_: pytest.fail("read reached")))
+                                     read_tool=lambda *_, **__: pytest.fail("read reached")))
 
     def propose(gateway, index):
         return send(gateway, route, index, "tool_proposal", tool_name=tool, arguments={}, business_operation_key=key)

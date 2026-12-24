@@ -172,7 +172,7 @@ class RegisteredRetrieval:
                 and m.indexed_document and not m.is_index_lagging()
                 and not m.provenance_mismatch_reasons()]
 
-    def retrieve(self, scope, query):
+    def retrieve(self, scope, query, *, deadline=None):
         from connectors.ragflow import CAPABILITY_KNOWLEDGE_SEARCH, RagflowRetrievalConnector
 
         from services.source_context.ragflow_sync import _assert_session_connection_idle
@@ -181,4 +181,4 @@ class RegisteredRetrieval:
         connector = RagflowRetrievalConnector(
             capabilities={CAPABILITY_KNOWLEDGE_SEARCH: self.capability},
             config=self.config, mapping_store=self, transport=self.transport)
-        return connector.retrieve(self._target(scope), query)
+        return connector.retrieve(self._target(scope), query, deadline=deadline)

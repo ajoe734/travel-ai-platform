@@ -13,7 +13,12 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import select
+import socket
+import threading
+import time
 import unittest
+from unittest.mock import patch
 from uuid import UUID
 
 from connectors.errors import CapabilityUnavailableError
@@ -40,6 +45,7 @@ from connectors.ragflow import (
     ScopeAuthorizationError,
     ServerRetrievalScope,
     TrustedSourceMapping,
+    UrllibRagflowTransport,
     allowed_source_context_purposes,
     default_read_capability,
 )
@@ -2863,6 +2869,163 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
             with self.assertRaises(DatasetOverrideError):
                 connector.retrieve(_make_scope(), "入住政策", request_overrides={field: value})
             self.assertEqual(transport.call_count, 0)
+
+
+class SlowRagflow:
+    """本機 HTTP 伺服器。每個連線依序取用一種行為，並記錄收到的請求與用戶端是否已關閉連線。"""
+
+    DRIP_SECONDS = 0.05
+    # 遠大於測試時限。未限制總時間的實作會等到這裡才結束，而不是卡住整個測試。
+    GIVE_UP_SECONDS = 2.0
+
+    def __init__(self, *behaviors: str, body: bytes = b"{}") -> None:
+        self._behaviors = behaviors
+        self._body = body
+        self.requests: list[bytes] = []
+        self.closed_by_client: list[bool] = []
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._serve)
+
+    def __enter__(self) -> SlowRagflow:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        # 喚醒仍在等待連線的執行緒。
+        self._listener.shutdown(socket.SHUT_RDWR)
+        self._thread.join()
+        self._listener.close()
+
+    def _serve(self) -> None:
+        for behavior in self._behaviors:
+            try:
+                conn, _ = self._listener.accept()
+            except OSError:
+                return
+            with conn:
+                self._handle(conn, behavior)
+
+    def _handle(self, conn: socket.socket, behavior: str) -> None:
+        if behavior == "tls":
+            conn.recv(65536)
+            # 宣告 16 KiB 的 TLS 握手紀錄後逐位元組送出。
+            self._drip(conn, b"\x16\x03\x03\x40\x00", b"\x02")
+            return
+        request = b""
+        while b"\r\n\r\n" not in request:
+            request += conn.recv(65536)
+        head, _, received = request.partition(b"\r\n\r\n")
+        length = next((int(line.split(b":")[1]) for line in head.split(b"\r\n")
+                       if line.lower().startswith(b"content-length:")), 0)
+        while len(received) < length:
+            received += conn.recv(65536)
+        self.requests.append(received)
+        ok = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
+        if behavior == "ok":
+            conn.sendall(ok % len(self._body) + self._body)
+        elif behavior == "redirect":
+            time.sleep(0.15)
+            conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")
+        elif behavior == "silent":
+            self._drip(conn, b"", b"")
+        elif behavior == "headers":
+            self._drip(conn, b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a")
+        elif behavior == "body":
+            self._drip(conn, ok % 100_000, b" ")
+        elif behavior == "error_body":
+            self._drip(conn, b"HTTP/1.1 503 Busy\r\nContent-Length: 100000\r\n\r\n", b" ")
+
+    def _drip(self, conn: socket.socket, first: bytes, piece: bytes) -> None:
+        give_up = time.monotonic() + self.GIVE_UP_SECONDS
+        try:
+            conn.sendall(first)
+            while time.monotonic() < give_up:
+                if select.select([conn], [], [], self.DRIP_SECONDS)[0] and not conn.recv(65536):
+                    self.closed_by_client.append(True)
+                    return
+                conn.sendall(piece)
+        except OSError:
+            self.closed_by_client.append(True)
+            return
+        self.closed_by_client.append(False)
+
+
+class TestRagflowTotalTimeout(unittest.TestCase):
+    """本機連線驗證整次請求的總時間。合成資料，不是引擎或語音量測。"""
+
+    LIMIT = 0.3
+    TOLERANCE = 0.4
+
+    def _retrieve(self, base_url: str, *, deadline: float | None = None, timeout: float = LIMIT):
+        mapping = _make_mapping()
+        store = FakeMappingStore([[mapping], [mapping]])
+        connector = RagflowRetrievalConnector(
+            capabilities={CAPABILITY_KNOWLEDGE_SEARCH: default_read_capability()},
+            config=RagflowConfig(base_url=base_url, api_key_provider=lambda: SYNTHETIC_API_KEY,
+                                 timeout_seconds=timeout),
+            mapping_store=store, transport=UrllibRagflowTransport(), clock=lambda: T_NOW)
+        options = {} if deadline is None else {"deadline": deadline}
+        started = time.monotonic()
+        outcome = connector.retrieve(_make_scope(), "入住政策", **options)
+        return outcome, time.monotonic() - started
+
+    def _assert_timed_out(self, outcome: RetrievalOutcome, elapsed: float) -> None:
+        self.assertEqual((outcome.status, outcome.reason_code), ("UNKNOWN", "RAGFLOW_TIMEOUT"))
+        self.assertIs(outcome.fallback_used, False)
+        self.assertEqual(outcome.verified_citations, ())
+        self.assertGreaterEqual(elapsed, self.LIMIT)
+        self.assertLess(elapsed, self.LIMIT + self.TOLERANCE)
+
+    def test_every_response_stage_shares_one_limit(self) -> None:
+        threads = threading.active_count()
+        for behavior in ("silent", "headers", "body", "error_body"):
+            with self.subTest(behavior=behavior):
+                with SlowRagflow(behavior) as server:
+                    self._assert_timed_out(*self._retrieve(server.url))
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual(server.closed_by_client, [True])
+        self.assertEqual(threading.active_count(), threads)
+
+    def test_gateway_deadline_shortens_the_same_limit(self) -> None:
+        with SlowRagflow("body") as server:
+            outcome, elapsed = self._retrieve(
+                server.url, deadline=time.monotonic() + self.LIMIT, timeout=5.0)
+        self._assert_timed_out(outcome, elapsed)
+        self.assertEqual(server.closed_by_client, [True])
+
+    def test_redirect_and_tls_handshake_do_not_restart_the_limit(self) -> None:
+        with SlowRagflow(*["redirect"] * 5, "silent") as server:
+            self._assert_timed_out(*self._retrieve(server.url))
+        with SlowRagflow("tls") as server:
+            self._assert_timed_out(*self._retrieve(server.url.replace("http:", "https:")))
+        self.assertEqual(server.closed_by_client, [True])
+
+    def test_connecting_to_several_addresses_shares_one_limit(self) -> None:
+        with socket.create_server(("127.0.0.1", 0), backlog=0) as full:
+            address = full.getsockname()
+            waiting = [socket.socket() for _ in range(4)]
+            try:
+                for client in waiting:
+                    client.setblocking(False)
+                    client.connect_ex(address)
+                time.sleep(0.05)
+                resolved = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", address)] * 3
+                with patch("socket.getaddrinfo", return_value=resolved):
+                    self._assert_timed_out(*self._retrieve(f"http://ragflow.invalid:{address[1]}"))
+            finally:
+                for client in waiting:
+                    client.close()
+
+    def test_complete_response_and_refused_connection_are_unchanged(self) -> None:
+        body = _ok_response([_make_chunk(_make_mapping())]).body.encode()
+        with SlowRagflow("ok", body=body) as server:
+            outcome, _ = self._retrieve(server.url)
+        self.assertEqual((outcome.status, outcome.http_status), ("FOUND", 200))
+        self.assertEqual(json.loads(server.requests[0])["question"], "入住政策")
+        outcome, _ = self._retrieve(server.url)
+        self.assertEqual(outcome.reason_code, "RAGFLOW_TRANSPORT_ERROR")
 
 
 if __name__ == "__main__":
