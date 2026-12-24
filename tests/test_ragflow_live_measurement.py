@@ -604,7 +604,7 @@ class V110Engine:
 
     def __init__(self, clock, **faults):
         self.clock, self.faults = clock, faults
-        self.docs, self.queued, self.log = {}, [], []
+        self.docs, self.queued, self.log, self.progress = {}, [], [], {}
         self.paused = False
 
     def control(self, action, service):
@@ -636,7 +636,8 @@ class V110Engine:
             if self.faults.get("parse_rejected"):
                 return self.reply(message="parse rejected")
             for doc_id in json.loads(request.body)["document_ids"]:
-                self.docs[doc_id]["ingestion_status"] = "COMPLETED"
+                # 觸發後每次查詢依序前進一個狀態，停在最後一個。
+                self.progress[doc_id] = list(self.faults.get("after_parse", ["COMPLETED"]))
             return self.reply({})
         if request.method == "POST":
             if self.faults.get("upload_rejected"):
@@ -653,6 +654,9 @@ class V110Engine:
             return self.reply([self.docs[doc_id]])
         if request.method == "GET":
             query = {key: value[0] for key, value in parse_qs(url.query).items()}
+            for doc_id, steps in self.progress.items():
+                if steps and doc_id in self.docs:
+                    self.docs[doc_id]["ingestion_status"] = steps.pop(0)
             if "keywords" in query:
                 return self.reply({"docs": [doc for doc in self.docs.values() if query["keywords"] in doc["name"]]})
             [(field, value)] = query.items()
@@ -703,6 +707,8 @@ class OfflineTravel(live.Travel):
     def _record_and_approve(self, document, payload, revision):
         scope, tenant = self._sync_scope(document, revision), live.store_uuid("north")
         key = tenant, scope["source_id"], revision
+        # 與正式的 service.record 相同：新版次必須緊接在最新版次之後，撤回來源也會佔用一個版次。
+        assert revision == 1 + max((item[2] for item in self.db.source_versions if item[:2] == key[:2]), default=0)
         self.db.source_versions[key] = {
             "account_id": tenant, "source_revision": "v1", "observed_at": self.effective_from, "valid_until": None,
             "purpose": "guest_terms", "usage": "ACTIVE", "confirmed": True}
@@ -725,12 +731,12 @@ class OfflineTravel(live.Travel):
             "expires_at": self.effective_until}
         return approval_id
 
-    def row(self, key):
-        return self.db.committed_doc_syncs[live.store_uuid("north"), live.source_uuid(key), 1]
+    def row(self, key, revision=1):
+        return self.db.committed_doc_syncs[live.store_uuid("north"), live.source_uuid(key), revision]
 
-    def sync_record(self, key, revision=1):
-        return {**{name: self.row(key)[name] for name in ("upload_state", "index_state")},
-                **self.faults.get("record", {})}
+    def sync_record(self, key, revision=1, fields=("upload_state", "index_state")):
+        found = {name: self.row(key, revision)[name] for name in fields}
+        return found | {name: value for name, value in self.faults.get("record", {}).items() if name in fields}
 
 
 def run_timeout_drill(tmp_path, monkeypatch, name, **faults):
@@ -740,7 +746,8 @@ def run_timeout_drill(tmp_path, monkeypatch, name, **faults):
     clock = Clock()
     engine = V110Engine(clock, **faults)
     travel = measurement.travel = OfflineTravel(measurement.state, measurement.corpus, faults)
-    monkeypatch.setattr(access, "withdraw", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(access, "withdraw", lambda ctx, source_id, _purpose, *, revision, reason: (
+        travel.db.source_versions.__setitem__((ctx.tenant, source_id, revision + 1), {"usage": "HISTORICAL_ONLY"})))
     monkeypatch.setattr(live, "time", clock)
     monkeypatch.setattr(live, "UrllibSyncTransport", lambda: engine)
     measurement.stack = SimpleNamespace(engine=engine.control, wait_engine=lambda: engine.log.append("ready") or 0.0)
@@ -748,13 +755,17 @@ def run_timeout_drill(tmp_path, monkeypatch, name, **faults):
     def search(tenant, text):
         engine.log.append("search")
         [key] = [item["document"]["key"] for item in
-                 (live.DELETE_TIMEOUT_DRILL, live.UPLOAD_TIMEOUT_DRILL, *live.UPLOAD_OUTCOME_DRILLS.values())
+                 (live.DELETE_TIMEOUT_DRILL, live.UPLOAD_TIMEOUT_DRILL, *live.UPLOAD_OUTCOME_DRILLS.values(),
+                  live.METADATA_TIMEOUT_DRILL, live.PARSE_TIMEOUT_DRILL, live.PARSE_STATUS_DRILL,
+                  *live.PARSE_OUTCOME_DRILLS.values())
                  if item["query"] == text]
-        withdrawn = travel.row(key)["index_state"] in ("WITHDRAW_PENDING", "DELETED")
-        cited = travel.row(key)["index_state"] == "INDEXED" and not faults.get("never_found")
-        status = faults.get("status_after_withdrawal", "FOUND") if withdrawn else "FOUND"
-        return {"status": status, "hits": [{"document": key, "revision": 1}] if cited or (
-            withdrawn and faults.get("cited_after_withdrawal")) else []}
+        states = {revision: row["index_state"] for (_, source_id, revision), row
+                  in travel.db.committed_doc_syncs.items() if source_id == live.source_uuid(key)}
+        gone = {revision for revision, value in states.items() if value in ("WITHDRAW_PENDING", "DELETED")}
+        cited = {revision for revision, value in states.items() if value == "INDEXED" and not faults.get("never_found")}
+        status = faults.get("status_after_withdrawal", "FOUND") if max(states) in gone else "FOUND"
+        return {"status": status, "hits": [{"document": key, "revision": revision} for revision in sorted(
+            cited | (gone if faults.get("cited_after_withdrawal") else set()))]}
 
     measurement.search = search
     if faults.get("resync_uploads_again"):
@@ -769,7 +780,17 @@ def run_timeout_drill(tmp_path, monkeypatch, name, **faults):
             return official(session, scope, **kwargs)
 
         monkeypatch.setattr(ragflow_sync, "sync_source_document", upload_again)
-    for entry in ("withdraw", "retry_delete"):
+    if faults.get("resync_parses_again"):
+        resend = ragflow_sync.sync_source_document
+
+        def parse_again(session, scope, **kwargs):
+            row = travel.db.committed_doc_syncs.get((live.store_uuid("north"), kwargs["source_id"], 1))
+            if row and row["index_state"] not in ("WITHDRAW_PENDING", "DELETED"):
+                kwargs["ingestion_connector"].trigger_parse("ds-north", [row["ragflow_document_id"]])
+            return resend(session, scope, **kwargs)
+
+        monkeypatch.setattr(ragflow_sync, "sync_source_document", parse_again)
+    for entry in ("withdraw", "retry_delete", "reconcile_index"):
         if entry in faults:
             monkeypatch.setattr(travel, entry, lambda *args, _call=getattr(travel, entry), _entry=entry, **kwargs: {
                 **_call(*args, **kwargs), **faults[_entry]})
@@ -861,7 +882,9 @@ def test_upload_timeout_drill_rejects_each_defect(tmp_path, monkeypatch, faults,
     assert actual == failed and result["result"] == "failed" and not engine.paused
 
 
-@pytest.mark.parametrize("name,entry", [("drill_delete_timeout", "withdraw"), ("drill_upload_timeout", "sync")])
+@pytest.mark.parametrize("name,entry", [
+    ("drill_delete_timeout", "withdraw"), ("drill_upload_timeout", "sync"), ("drill_metadata_timeout", "sync"),
+    ("drill_parse_timeout", "sync")])
 def test_timeout_drills_always_resume_the_engine(tmp_path, monkeypatch, name, entry):
     official = getattr(OfflineTravel, entry)
 
@@ -946,6 +969,211 @@ def test_upload_unknown_drill_requires_every_scenario(tmp_path, monkeypatch, mis
     assert failed == {"all_scenarios_checked"} and result["result"] == "failed"
 
 
+# --- 更新中繼資料逾時與觸發解析結果不明 ---
+
+
+METADATA_KEY = live.METADATA_TIMEOUT_DRILL["document"]["key"]
+PARSE_KEY = live.PARSE_TIMEOUT_DRILL["document"]["key"]
+PARSE = "POST /api/v1/datasets/{dataset}/chunks"
+PATCH = f"PATCH {DOCUMENTS}/{{document}}"
+PARSE_LOST, NOT_RECEIVED, SOURCE_WITHDRAWN = live.PARSE_OUTCOME_DRILLS
+STUCK_RECORD = {"upload_state": "UPLOADED", "index_state": "LAGGING", "metadata_synced": True,
+                "parse_state": "UNKNOWN", "parse_attempt": 1}
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_metadata_timeout_drill_reuses_the_same_document(tmp_path, monkeypatch, applied):
+    result, failed, engine, travel = run_timeout_drill(
+        tmp_path, monkeypatch, "drill_metadata_timeout", runs_late=applied)
+    assert result["result"] == "passed" and not failed and result["evidence_kind"] == live.REAL_TIMEOUT
+    start = engine.log.index("pause")
+    assert engine.log[start - 1:start + 4] == ["POST", "pause", "PATCH", "unpause", "ready"]
+    assert result["committed_record"] == {
+        "upload_state": "UPLOADED", "index_state": "LAGGING", "metadata_synced": False,
+        "parse_state": "NOT_REQUESTED", "parse_attempt": 0}
+    assert result["engine_applied_timed_out_request"] is applied
+    assert result["unmeasured_branches"] == [
+        "engine_did_not_apply_metadata" if applied else "engine_applied_metadata"]
+    assert sent(result) == {f"POST {DOCUMENTS}": 1, PATCH: 2, PARSE: 1, f"GET {DOCUMENTS}?id": 1}
+    assert result["requests"][1]["seconds"] == live.SYNC_TIMEOUT_SECONDS
+    assert not engine.docs and travel.sync_record(METADATA_KEY)["index_state"] == "DELETED"
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"waits": 0.0}, {"metadata_really_timed_out"}),
+    ({"pause_ignored": True}, {"metadata_really_timed_out", "committed_document_without_metadata"}),
+    ({"record": {"metadata_synced": True}}, {"committed_document_without_metadata"}),
+    ({"record": {"ragflow_document_id": "another"}},
+     {"committed_document_without_metadata", "resync_kept_same_document"}),
+    ({"resync_uploads_again": True}, {"upload_requested_once", "resync_kept_same_document", "document_removed"}),
+    ({"resync_parses_again": True}, {"parse_requested_once"}),
+    ({"parse_rejected": True}, {"resync_indexed_and_cited"}),
+    ({"never_found": True}, {"resync_indexed_and_cited"}),
+    ({"keeps_deleted": True}, {"document_removed"}),
+    ({"cited_after_withdrawal": True}, {"document_removed"}),
+    ({"status_after_withdrawal": "UNKNOWN"}, {"document_removed"}),
+])
+def test_metadata_timeout_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, engine, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_metadata_timeout", **faults)
+    assert actual == failed and result["result"] == "failed" and not engine.paused
+
+
+def test_parse_timeout_drill_converges_when_engine_received_the_request(tmp_path, monkeypatch):
+    result, failed, engine, _ = run_timeout_drill(
+        tmp_path, monkeypatch, "drill_parse_timeout", runs_late=True, after_parse=["RUNNING", "RUNNING", "COMPLETED"])
+    assert result["result"] == "passed" and not failed and result["evidence_kind"] == live.REAL_TIMEOUT
+    assert result["committed_record"] == STUCK_RECORD
+    assert result["engine_received"] and result["unmeasured_branches"] == ["engine_did_not_receive"]
+    assert result["outcome"] == "converged" and "recovery" not in result and result["reconcile"] is None
+    assert result["resyncs"][0]["sync_reason"] == "PARSE_ALREADY_DONE"
+    assert sent(result)[PARSE] == 1 and not engine.docs
+
+
+def test_parse_timeout_drill_reports_the_stuck_record_and_recovers_with_a_new_version(tmp_path, monkeypatch):
+    result, failed, engine, travel = run_timeout_drill(tmp_path, monkeypatch, "drill_parse_timeout")
+    assert result["result"] == "passed" and not failed
+    assert not result["engine_received"] and result["unmeasured_branches"] == ["engine_received"]
+    # 通過只表示如實記錄停住，不表示已收斂。
+    assert result["outcome"] == "stuck_unknown" and result["hits_after_resync"] == 0
+    assert {row["sync_reason"] for row in result["resyncs"]} == {"PARSE_STATUS_UNCONFIRMED"}
+    assert result["reconcile"]["parse_state"] == result["record_after_resync"]["parse_state"] == "UNKNOWN"
+    assert [row["ingestion_status"] for row in result["ingestion_status_samples"]] == ["UNSTART"]
+    assert result["ingestion_status_samples"][0]["last_seconds"] >= live.REQUEST_SETTLE_SECONDS
+    assert sent(result) == {f"POST {DOCUMENTS}": 1, PATCH: 1, PARSE: 1, f"GET {DOCUMENTS}?id": 3}
+    recovery = result["recovery"]
+    assert recovery["removed_version"]["withdrawal"]["index_state"] == "DELETED"
+    assert recovery["new_revision"] == 2 and recovery["record"]["index_state"] == "INDEXED"
+    assert recovery["hits"] == 1 and recovery["superseded_hits"] == 0
+    assert sent(recovery)[PARSE] == 1 and not engine.docs
+    assert travel.sync_record(PARSE_KEY, 2)["index_state"] == "DELETED"
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"waits": 0.0}, {"parse_really_timed_out"}),
+    ({"pause_ignored": True}, {"parse_really_timed_out", "committed_as_unknown"}),
+    ({"resync_parses_again": True}, {"resync_queried_engine_first", "parse_requested_once", "reported_as_stuck"}),
+    ({"resync_uploads_again": True, "runs_late": True}, {
+        "resync_queried_engine_first", "record_kept_same_document", "upload_requested_once", "document_removed"}),
+    # 紀錄或對帳把停住寫成已收斂。
+    ({"record": {"parse_state": "SCHEDULED"}}, {"committed_as_unknown", "reported_as_stuck"}),
+    ({"reconcile_index": {"parse_state": "SCHEDULED"}}, {"reported_as_stuck"}),
+    ({"record": {"parse_attempt": 2}}, {"committed_as_unknown", "parse_requested_once"}),
+    ({"record": {"ragflow_document_id": "another"}}, {"record_kept_same_document"}),
+    # 收件後沒有完成或不能引用。
+    ({"runs_late": True, "after_parse": ["FAILED"]}, {"resync_converged_and_cited"}),
+    ({"runs_late": True, "never_found": True}, {"resync_converged_and_cited"}),
+    ({"runs_late": True, "keeps_deleted": True}, {"document_removed"}),
+    # 恢復步驟無效。
+    ({"never_found": True}, {"recovery_new_version_cited"}),
+    ({"parse_rejected": True}, {"recovery_new_version_cited"}),
+    ({"keeps_deleted": True}, {"recovery_removed_stuck_version", "recovery_document_removed"}),
+    ({"cited_after_withdrawal": True}, {
+        "recovery_removed_stuck_version", "recovery_new_version_cited", "recovery_document_removed"}),
+])
+def test_parse_timeout_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, engine, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_parse_timeout", **faults)
+    assert actual == failed and result["result"] == "failed" and not engine.paused
+
+
+def test_parse_unknown_drill_covers_each_injected_outcome(tmp_path, monkeypatch):
+    result, failed, engine, travel = run_timeout_drill(
+        tmp_path, monkeypatch, "drill_parse_unknown", after_parse=["UNSTART", "CREATED", "RUNNING", "COMPLETED"])
+    assert result["result"] == "passed" and not failed
+    assert result["evidence_kind"] == live.INJECTED and result["checked_count"] == 3
+    rows = {row["scenario"]: row for row in result["rows"]}
+    assert {name: (row["fault"], row["outcome"], row["request_counts"][PARSE]) for name, row in rows.items()} == {
+        PARSE_LOST: ("response_discarded", "converged", {"attempted": 1, "sent": 1}),
+        NOT_RECEIVED: ("request_withheld", "stuck_unknown", {"attempted": 1, "sent": 0}),
+        SOURCE_WITHDRAWN: ("request_withheld", "stuck_unknown", {"attempted": 1, "sent": 0})}
+    assert all(row["committed_record"] == STUCK_RECORD for row in rows.values())
+    assert rows[PARSE_LOST]["resyncs"][0]["sync_reason"] == "PARSE_ALREADY_RUNNING"
+    assert result["unmeasured_branches"] == ["resync:PARSE_ALREADY_DONE"]
+    assert {name: rows[name]["recovery"]["new_revision"] for name in (NOT_RECEIVED, SOURCE_WITHDRAWN)} == {
+        NOT_RECEIVED: 2, SOURCE_WITHDRAWN: 3}
+    assert "pause" not in engine.log and not engine.docs
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"parse_rejected": True}, {f"{PARSE_LOST}.{check}" for check in (
+        "fault_injected_as_declared", "engine_receipt_as_expected")}
+     | {f"{name}.recovery_new_version_cited" for name in live.PARSE_OUTCOME_DRILLS}),
+    # 引擎回報成功卻沒有開始解析，等同沒有收件。
+    ({"after_parse": ["UNSTART"]}, {f"{PARSE_LOST}.engine_receipt_as_expected"}
+     | {f"{name}.recovery_new_version_cited" for name in live.PARSE_OUTCOME_DRILLS}),
+    ({"after_parse": ["FAILED"]}, {f"{PARSE_LOST}.resync_converged_and_cited"}
+     | {f"{name}.recovery_new_version_cited" for name in (NOT_RECEIVED, SOURCE_WITHDRAWN)}),
+    ({"resync_parses_again": True}, {f"{name}.{check}" for name in live.PARSE_OUTCOME_DRILLS
+                                     for check in ("resync_queried_engine_first", "parse_requested_once")}
+     | {f"{name}.reported_as_stuck" for name in (NOT_RECEIVED, SOURCE_WITHDRAWN)}),
+    ({"withdraw": {"index_state": "WITHDRAW_PENDING", "deleted": False}}, {f"{PARSE_LOST}.document_removed"}
+     | {f"{name}.{check}" for name in (NOT_RECEIVED, SOURCE_WITHDRAWN)
+        for check in ("recovery_removed_stuck_version", "recovery_document_removed")}),
+])
+def test_parse_unknown_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_parse_unknown", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+@pytest.mark.parametrize("missing", live.PARSE_OUTCOME_DRILLS)
+def test_parse_unknown_drill_requires_every_scenario(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(live, "PARSE_OUTCOME_DRILLS", {
+        name: item for name, item in live.PARSE_OUTCOME_DRILLS.items() if name != missing})
+    result, failed, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_parse_unknown")
+    assert failed == {"all_scenarios_checked"} and result["result"] == "failed"
+
+
+@pytest.mark.parametrize("faults,created,unmeasured", [
+    ({"after_parse": ["CREATED", "CREATED", "SCHEDULED", "RUNNING", "COMPLETED"]},
+     {"before_trigger": live.NOT_MEASURED, "after_trigger": "SAMPLED"}, ["before_trigger:CREATED"]),
+    ({}, {"before_trigger": live.NOT_MEASURED, "after_trigger": live.NOT_MEASURED},
+     ["before_trigger:CREATED", *(f"after_trigger:{name}" for name in live.PARSE_IN_PROGRESS)]),
+    ({"unparsed_status": "CREATED", "after_parse": ["RUNNING", "COMPLETED"]},
+     {"before_trigger": "SAMPLED", "after_trigger": live.NOT_MEASURED},
+     ["after_trigger:CREATED", "after_trigger:SCHEDULED"]),
+])
+def test_parse_status_drill_reports_only_sampled_statuses(tmp_path, monkeypatch, faults, created, unmeasured):
+    result, failed, engine, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_parse_status", **faults)
+    assert result["result"] == "passed" and not failed and result["evidence_kind"] == live.NO_FAULT
+    assert result["created_status"] == created and result["unmeasured_branches"] == unmeasured
+    assert [row["ingestion_status"] for row in result["samples"]["before_trigger"]] == [
+        faults.get("unparsed_status", "UNSTART")]
+    assert [row["ingestion_status"] for row in result["samples"]["after_trigger"]] == list(
+        dict.fromkeys(faults.get("after_parse", ["COMPLETED"])))
+    assert sent(result)[PARSE] == 1 and not engine.docs
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"parse_rejected": True}, {"sampled_until_completed", "indexed_and_cited"}),
+    ({"after_parse": ["RUNNING", "FAILED"]}, {"sampled_until_completed", "indexed_and_cited"}),
+    ({"never_found": True}, {"indexed_and_cited"}),
+    ({"keeps_deleted": True}, {"document_removed"}),
+])
+def test_parse_status_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_parse_status", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+def test_sync_record_and_index_reconcile_read_committed_state(tmp_path, corpus, monkeypatch):
+    travel = offline_travel(tmp_path, corpus)
+    queries = []
+    conn = SimpleNamespace(execute=lambda sql, params: queries.append((sql, params)) or SimpleNamespace(
+        fetchone=lambda: ("UNKNOWN", 1)))
+    travel.command = lambda tenant: nullcontext((SimpleNamespace(conn=conn, tenant=tenant), None))
+    assert travel.sync_record(PARSE_KEY, 2, ("parse_state", "parse_attempt")) == {
+        "parse_state": "UNKNOWN", "parse_attempt": 1}
+    assert queries[0][0].startswith("SELECT parse_state, parse_attempt FROM ragflow_document_sync")
+    assert queries[0][1] == ("north", live.source_uuid(PARSE_KEY), 2)
+
+    secret = travel.state.secrets()["MYSQL_PASSWORD"]
+    monkeypatch.setattr(ragflow_sync, "reconcile_document_index", lambda _session, scope, **kwargs: {
+        "status": "SUCCEEDED", "reason": f"{secret} {kwargs['revision']} {kwargs['ingestion_connector']}",
+        "retryable": True, "index_state": "PENDING", "parse_state": "UNKNOWN", "parse_attempt": 1,
+        "ragflow_document_id": "hidden"})
+    assert travel.reconcile_index(PARSE_KEY) == {
+        "status": "SUCCEEDED", "index_state": "PENDING", "parse_state": "UNKNOWN", "parse_attempt": 1,
+        "retryable": True, "reason": "[REDACTED] 1 connector:north"}
+
+
 def test_fault_transport_acts_once_and_records_no_sensitive_values(monkeypatch):
     answers = iter([SyncHttpResponse(200, b'{"code": 0, "data": [{"id": "secret-doc"}]}'),
                     SyncHttpResponse(200, b'{"code": 102, "message": "secret-message"}'), SyncHttpResponse(502, b"<html>")])
@@ -988,7 +1216,8 @@ def test_travel_builds_drill_connectors_with_the_official_factory(tmp_path, corp
 def test_overall_result_requires_every_drill():
     passed = {name: {"result": "passed"} for name in live.REQUIRED_RESULTS}
     assert {"drill-update", "drill-withdrawal-timeout", "drill-rejected-upload", "drill-delete-timeout",
-            "drill-upload-timeout", "drill-upload-unknown"} <= set(live.REQUIRED_RESULTS)
+            "drill-upload-timeout", "drill-upload-unknown", "drill-metadata-timeout", "drill-parse-timeout",
+            "drill-parse-unknown", "drill-parse-status"} <= set(live.REQUIRED_RESULTS)
     assert live.overall_result(passed) == {
         "result": "passed", "outcome": {name: "passed" for name in live.REQUIRED_RESULTS}, "not_measured": []}
     for name in live.REQUIRED_RESULTS:
@@ -1004,7 +1233,8 @@ def test_new_drills_run_after_scored_phases_and_before_restore(tmp_path):
     order = []
     for name in ("score", "repeat_latency", "isolation", "drill_update", "drill_withdrawal", "drill_outage",
                  "drill_withdrawal_timeout", "drill_rejected_upload", "drill_delete_timeout",
-                 "drill_upload_timeout", "drill_upload_unknown", "drill_restore"):
+                 "drill_upload_timeout", "drill_upload_unknown", "drill_metadata_timeout", "drill_parse_timeout",
+                 "drill_parse_unknown", "drill_parse_status", "drill_restore"):
         setattr(measurement, name, lambda *_args, _name=name: order.append(_name) or live.verdict({"ok": True}))
     measurement.drill_upload_timeout = lambda: order.append("drill_upload_timeout") or live.verdict(
         {"ok": True}, unmeasured_branches=["engine_received"])
@@ -1014,8 +1244,9 @@ def test_new_drills_run_after_scored_phases_and_before_restore(tmp_path):
     results = {}
     measurement._run_phases(results, {}, None, 0.0)
     assert order[:3] == ["score", "repeat_latency", "isolation"] and order[-1] == "drill_restore"
-    assert order[-6:-1] == ["drill_withdrawal_timeout", "drill_rejected_upload", "drill_delete_timeout",
-                            "drill_upload_timeout", "drill_upload_unknown"]
+    assert order[-10:-1] == ["drill_withdrawal_timeout", "drill_rejected_upload", "drill_delete_timeout",
+                             "drill_upload_timeout", "drill_upload_unknown", "drill_metadata_timeout",
+                             "drill_parse_timeout", "drill_parse_unknown", "drill_parse_status"]
     assert live.overall_result(results)["result"] == "passed"
     # 沒有出現的分支要能在 measurement.json 的步驟紀錄直接看到。
     assert {row["step"]: row["unmeasured_branches"] for row in measurement.steps if "unmeasured_branches" in row} == {
