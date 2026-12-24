@@ -4213,7 +4213,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
     def test_dataset_found_by_name_cannot_be_registered_by_another_tenant(self) -> None:
         """共用 API key 能查到其他租戶的 dataset。即使名稱與模型都相符，已登記者仍不得重複歸屬。"""
         ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
-        model = "BAAI/bge-m3@BAAI"
+        model = "BAAI/bge-m3@travel-a@VLLM"
 
         def resolve(tenant: str):
             transport = _SyncFakeTransport([_sync_ok([
@@ -4232,7 +4232,8 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             with self.subTest(instance_id=instance_id), self.assertRaises(_FakeUniqueViolation):
                 register(ctx_b, instance_id)
         self.assertEqual(ragflow_sync.list_tenant_datasets(ctx_b), [])
-        self.assertEqual([row["tenant_id"] for row in self.db.datasets.values()], [self.tenant_a])
+        self.assertEqual([(row["tenant_id"], row["embedding_model"]) for row in self.db.datasets.values()],
+                         [(self.tenant_a, model)])
 
     def test_9cbdcf2_p1_physical_dataset_and_endpoint_isolation_guards(self) -> None:
         """回歸 9cbdcf2 P1：同一實體 (base_url, dataset_id) 與 DEDICATED_INSTANCE 端點不得跨租戶或混用。"""

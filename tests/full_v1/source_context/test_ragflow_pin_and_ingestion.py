@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import subprocess
@@ -554,7 +555,7 @@ class TestRagflowIngestionConnector(unittest.TestCase):
     def test_create_dataset_uses_v1_1_0_parse_type_not_chunk_method(self) -> None:
         transport = FakeTransport([_json_response({"code": 0, "data": {"id": "ds-tenant-a"}})])
         connector = RagflowIngestionConnector(_boundary(), transport=transport)
-        res = connector.create_dataset("tenant-a-kb", embedding_model="BAAI/bge-m3@BAAI")
+        res = connector.create_dataset("tenant-a-kb", embedding_model="BAAI/bge-m3@default@BAAI")
         self.assertEqual(res.status, "SUCCEEDED")
         req = transport.requests[0]
         self.assertEqual(req.method, "POST")
@@ -793,7 +794,7 @@ class TestRagflowIngestionConnector(unittest.TestCase):
         # 遠端可能已完成寫入，因此只能回 UNKNOWN，不得回 FAILED 或自動重送。
         operations = {
             "create_dataset": lambda connector: connector.create_dataset(
-                "tenant-a-kb", embedding_model="BAAI/bge-m3@BAAI"),
+                "tenant-a-kb", embedding_model="BAAI/bge-m3@default@BAAI"),
             "healthz": lambda connector: connector.healthz(),
         }
         for name, operate in operations.items():
@@ -844,7 +845,7 @@ class TestRagflowIngestionConnector(unittest.TestCase):
             (
                 "create_dataset",
                 lambda connector: connector.create_dataset(
-                    "tenant-a-kb", embedding_model="BAAI/bge-m3@BAAI"
+                    "tenant-a-kb", embedding_model="BAAI/bge-m3@default@BAAI"
                 ),
                 b'{"code": 0, "data": {"id": "fake"}}',
                 "UNKNOWN",
@@ -987,7 +988,7 @@ class TestRagflowSyncTotalTimeout(unittest.TestCase):
         operations = (
             ("healthz", lambda connector: connector.healthz(), general),
             ("create_dataset", lambda connector: connector.create_dataset(
-                "tenant-a-kb", embedding_model="BAAI/bge-m3@BAAI"), general),
+                "tenant-a-kb", embedding_model="BAAI/bge-m3@default@BAAI"), general),
             ("list_documents", lambda connector: connector.list_documents("ds-tenant-a"), general),
             ("upload_local", self._upload(), upload),
             ("upload_web", self._upload(mode="web"), upload),
@@ -1566,6 +1567,39 @@ def _dataset_row(**changes: object) -> dict:
             "tenant_id": "engine-account", "nickname": "engine-user", **changes}
 
 
+def _listed_model(created_with: str) -> str:
+    """v1.1.0 清單顯示的模型名稱。依 ``ParseCompositeModelName`` 與 ``ResolveTenantModelDisplayName``：
+
+    省略實例時引擎改用 ``default``，清單一律顯示實例；內建模型沒有模型紀錄，原樣顯示建立時的名稱。
+    """
+    parts = created_with.split("@")
+    if parts[-1] == "Builtin" or len(parts) > 2:
+        return created_with
+    return f"{parts[0]}@default@{parts[1]}"
+
+
+class _ListingEngine:
+    """只保存一個空 dataset 的假引擎，清單依 ``v1.1.0`` 顯示模型名稱。"""
+
+    def __init__(self) -> None:
+        self.requests: list[SyncHttpRequest] = []
+        self.row: dict | None = None
+
+    def send(self, request: SyncHttpRequest) -> SyncHttpResponse:
+        self.requests.append(request)
+        if request.method == "GET":
+            return _json_response({"code": 0, "data": [self.row] if self.row else []})
+        body = json.loads(request.body)
+        self.row = _dataset_row(name=body["name"], embedding_model=_listed_model(body["embedding_model"]))
+        return _json_response({"code": 0, "data": {**self.row, "embedding_model": body["embedding_model"]}})
+
+
+def _documented_endpoints(readme: str) -> list[str]:
+    """清冊第 3 節「必要端點」逐列的端點。同一列可以列出多個。"""
+    [section] = re.findall(r"^## 3\. .*?\n必要端點.*?\n(.*?)\n禁用或已移除端點", readme, re.DOTALL | re.MULTILINE)
+    return re.findall(r"`((?:GET|POST|PUT|PATCH|DELETE) /[^`]+)`", section)
+
+
 class TestDatasetLookupByName(unittest.TestCase):
     """建立 dataset 的回應遺失後，以完整名稱唯讀查詢並決定能否接回。"""
 
@@ -1667,6 +1701,61 @@ class TestDatasetLookupByName(unittest.TestCase):
                 self.assertEqual((result.status, result.reason, result.retryable), (status, reason, False))
                 self.assertEqual(result.data, {"dataset_id": "ds-1"} if status == "SUCCEEDED" else {})
                 self.assertEqual([request.method for request in transport.requests], ["GET"])
+
+    def test_every_name_accepted_at_creation_can_be_resolved_from_the_engine_listing(self) -> None:
+        """建立時接受、清單卻顯示成另一個名稱的模型，會留下永遠無法接回的 dataset。"""
+        accepted = []
+        for model in (
+            "BAAI/bge-m3@VLLM", "BAAI/bge-m3@default@VLLM", "BAAI/bge-m3@travel-a@OpenAI-API-Compatible",
+            "org/group/embed:v1.5@q8_0@travel-a@LM-Studio", "北區@北區嵌入@VLLM", DATASET_MODEL,
+        ):
+            with self.subTest(model=model):
+                engine = _ListingEngine()
+                connector = RagflowIngestionConnector(_boundary(), transport=engine)
+                try:
+                    connector.create_dataset(DATASET_NAME, embedding_model=model)
+                except ValueError:
+                    self.assertEqual(engine.requests, [])  # 拒絕時引擎不得已建立
+                    continue
+                accepted.append(model)
+                result = connector.resolve_created_dataset(DATASET_NAME, embedding_model=model)
+                self.assertEqual((result.status, result.reason, result.data), ("SUCCEEDED", "OK", {"dataset_id": "ds-1"}))
+                [listed] = connector.find_datasets_by_name(DATASET_NAME).data["datasets"]
+                self.assertEqual(listed["embedding_model"], model)
+        self.assertEqual(len(accepted), 5)
+
+    def test_model_provider_and_instance_must_all_match(self) -> None:
+        wanted = "BAAI/bge-m3@travel-a@VLLM"
+        for listed in (
+            "BAAI/bge-m3@travel-b@VLLM", "BAAI/bge-m3@default@VLLM", "BAAI/bge-m3@travel-a@LocalAI",
+            "BAAI/bge-m3-v2@travel-a@VLLM", "bge-m3@travel-a@VLLM", "x@BAAI/bge-m3@travel-a@VLLM",
+            # 大小寫不同、沒有實例或引擎無法解析名稱時，都不能確認是同一個模型。
+            "BAAI/bge-m3@Travel-A@VLLM", "BAAI/bge-m3@travel-a@vllm", "BAAI/bge-m3@VLLM", "BAAI/bge-m3@Builtin",
+            "BAAI/bge-m3@@VLLM", "BAAI/bge-m3", "", "5b6f1d0c8a2e4f3b9c7d1e2f3a4b5c6d",
+            "gp-88b17c7a12344f2f9e0d5a6b7c8d9e0f",
+        ):
+            with self.subTest(listed=listed):
+                connector, _ = self._listed(_dataset_row(embedding_model=listed))
+                result = connector.resolve_created_dataset(DATASET_NAME, embedding_model=wanted)
+                self.assertEqual((result.status, result.reason, result.retryable, result.data),
+                                 ("FAILED", "EMBEDDING_MODEL_MISMATCH", False, {}))
+
+    def test_model_name_without_a_confirmed_instance_is_refused_before_sending(self) -> None:
+        connector, transport = self._listed(_dataset_row(embedding_model="BAAI/bge-m3@default@VLLM"))
+        for bad in ("BAAI/bge-m3@VLLM", "BAAI/bge-m3", "@VLLM", "BAAI/bge-m3@", "BAAI/bge-m3@@VLLM", "@travel-a@VLLM",
+                    "BAAI/bge-m3@travel-a@", "BAAI/bge-m3@ @VLLM", "@Builtin", "", " ", None):
+            for call in (connector.create_dataset, connector.resolve_created_dataset):
+                with self.subTest(model=bad, call=call.__name__), self.assertRaisesRegex(ValueError, "embedding_model"):
+                    call(DATASET_NAME, embedding_model=bad)
+        self.assertEqual(transport.requests, [])
+
+    def test_inventory_lists_exactly_the_pinned_endpoints(self) -> None:
+        readme = (INVENTORY / "README.md").read_text(encoding="utf-8")
+        pinned = json.loads((DEPLOY / "engine-pin.json").read_text(encoding="utf-8"))["required_endpoints"]
+        self.assertEqual(_documented_endpoints(readme), pinned)
+        for endpoint in pinned:
+            with self.subTest(omitted=endpoint):  # 包括合併在同一列的兩個 chunks 端點
+                self.assertNotEqual(_documented_endpoints(readme.replace(f"`{endpoint}`", "")), pinned)
 
     def test_lookup_endpoint_is_part_of_the_pinned_contract(self) -> None:
         endpoint = "GET /api/v1/datasets?name={name}"
