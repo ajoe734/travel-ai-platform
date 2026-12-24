@@ -30,6 +30,7 @@
 | [51567759054](https://github.com/ajoe734/travel-ai-platform/actions/runs/51567759054) | `29a12b0` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-43` 執行。新增刪除逾時、上傳逾時與上傳結果不明的演練，見[刪除逾時、上傳逾時與上傳結果不明](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43) |
 | [51577205760](https://github.com/ajoe734/travel-ai-platform/actions/runs/51577205760) | `ea9c8e3` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-44` 執行。新增更新中繼資料逾時、觸發解析結果不明與解析狀態取樣的演練，見[更新中繼資料逾時與觸發解析結果不明](#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44) |
 | [51588685159](https://github.com/ajoe734/travel-ai-platform/actions/runs/51588685159) | `87c0aeb` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-45` 執行。新增建立 dataset 逾時、回應遺失、依名稱查詢與解析中斷的演練，見[建立 dataset 逾時與解析中斷](#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45) |
+| [51600874005](https://github.com/ajoe734/travel-ai-platform/actions/runs/51600874005) | `efc0d69` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-46` 執行。新增以自架供應商登記非內建模型的演練，見[非內建嵌入模型的接回](#非內建嵌入模型的接回voice-e2e-travel-01-dev-46) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -688,8 +689,9 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 引擎拒絕同名建立。
 - 引擎允許同名並存，查詢因此回 `DATASET_NAME_AMBIGUOUS`。
 - 中斷後重跑同步時解析已完成（`PARSE_ALREADY_DONE`）。
-- `DATASET_NOT_EMPTY`，以及清單滿一頁時的 `INCOMPLETE_DATASET_LIST`。
-- 非內建嵌入模型在清單中的顯示名稱。依原始碼會是三段式，與建立時的兩段式不同，連接器會拒絕接回。這項沒有離線以外的證據。
+- 清單滿一頁時的 `INCOMPLETE_DATASET_LIST`。
+
+`DATASET_NOT_EMPTY` 與非內建嵌入模型的顯示名稱，已由 `VOICE-E2E-TRAVEL-01-DEV-46` 補驗，見[非內建嵌入模型的接回](#非內建嵌入模型的接回voice-e2e-travel-01-dev-46)。
 
 ### 新演練的限制
 
@@ -726,6 +728,99 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 
 - 最後一欄唯一失敗的是列舉演練順序的測試，已改為包含新演練。
 - 比較用的後兩欄都以 `pytest` 執行，包括第三列。
+- `services/source_context/ragflow_sync.py` 查證後不需要修改。
+- 最終候選以該 SHA 的 CI 為準。
+
+## 非內建嵌入模型的接回（VOICE-E2E-TRAVEL-01-DEV-46）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-46`（Owner `Claude2`、Reviewer `Antigravity2`）處理前一節留下的缺口：以非內建模型建立的 dataset，在回應遺失後無法接回。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由 Supervisor 在合併後核對並更新缺件說明。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements`，也不代表選定正式嵌入模型或供應商。**
+
+### 原始碼查證
+
+以固定提交 `43ee1ef65c11b15f6979c7a487fed7cc47a3da98` 為準，這一節都是讀碼結果。
+
+| 問題 | 原始碼 | 結論 |
+| --- | --- | --- |
+| 建立時接受哪種名稱 | [`validateDatasetEmbeddingModel`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/dataset/helpers.go#L153) 只要求含 `@` 且兩側非空；上游測試 [`helpers_model_ref_test.go`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/dataset/helpers_model_ref_test.go#L31) 明列三段式合法 | **兩段式與三段式都接受。** 官方 API 文件只寫兩段式 |
+| 名稱如何切分 | [`ParseCompositeModelName`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/common/model.go#L80) | 最右兩段是實例與供應商，其餘（可含 `@`）是模型名稱 |
+| 省略實例時用哪一個 | 同上，[第 87 行](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/common/model.go#L87) | 固定使用名為 `default` 的實例。沒有這個實例時，[建立會失敗](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/model_factory.go#L885) |
+| 實例名稱從何而來 | [`CreateProviderInstanceRequest`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/model_service.go#L434) 必填，[格式](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/model_service.go#L421)限英數、底線、連字號與漢字 | 由登記供應商的人自訂，**登記時沒有預設值** |
+| 建立時存下什麼 | [`CreateDataset`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/dataset/crud.go#L254) | 原樣存下請求中的名稱，並另存模型紀錄的識別。建立回應顯示請求中的名稱 |
+| 清單如何顯示 | [`ListDatasets`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/dataset/crud.go#L900) 呼叫 [`ResolveTenantModelDisplayName`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/memory.go#L1795) | 有模型紀錄時，以目前的模型、實例與供應商組成 `模型@實例@供應商`。內建模型沒有模型紀錄，原樣顯示存下的名稱 |
+
+### 做法
+
+建立端點接受三段式，因此連接器從建立、接回到登記都使用引擎的完整名稱，並保留全等比對，沒有新增第二套比對規則。
+
+- `create_dataset` 與 `resolve_created_dataset` 只接受 `模型@實例@供應商`，內建模型為 `模型@Builtin`。省略實例時拋出 `ValueError`，不送出請求。
+- 舊程式的缺陷在於建立時接受兩段式名稱，而清單顯示三段式，之後以同一名稱接回必定得到 `EMBEDDING_MODEL_MISMATCH`。舊程式若一開始就用三段式，其實已可接回；修正是在建立前就擋下無法確認實例的名稱。
+- 不把兩段式自動補成 `default`。`default` 只是引擎在省略時的假設，不能證明呼叫端要的是這個實例。
+- `register_tenant_dataset` 沒有修改。它只記錄名稱，不參與接回判定。
+
+### 實機結果
+
+- 執行：[run 51600874005](https://github.com/ajoe734/travel-ai-platform/actions/runs/51600874005)，手動觸發，SHA `efc0d69d1780b48d63f90a19e03b1d6e5d3f8e24`。這是量測所屬的最終程式版本，之後的提交只改文件。
+- 附件：`ragflow-live-51600874005-1`，SHA-256 `7f78cdbb69379de48f7195b4725800b1c356a34805ccf9b9ee01eac0fc042d85`，保留至 2027-03-24，未提交到 repo。
+- 二十一項必要結果全部通過，其中二十項是既有項目。秘密掃描比對 14 項，命中 0。容器與磁碟區全數移除。
+- 量測步驟共 12 分 10 秒（上限 70 分鐘），其中新演練 2.1 秒。
+
+演練把既有的 `text-embeddings-inference` 容器登記為 RAGFlow 的 `OpenAI-API-Compatible` 供應商，模型權重與內建模型相同。登記兩個實例：`travel-drill` 與 `default`。此供應商[不要求金鑰](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/entity/models/vllm.go#L41)，因此沒有填入金鑰，也沒有使用付費 API。
+
+| 建立時的名稱 | 建立回應 | 清單顯示 |
+| --- | --- | --- |
+| `BAAI/bge-m3@travel-drill@OpenAI-API-Compatible` | 相同 | 相同 |
+| `BAAI/bge-m3@OpenAI-API-Compatible`（省略實例） | 相同 | `BAAI/bge-m3@default@OpenAI-API-Compatible` |
+
+第二列由量測工具直接呼叫引擎建立，因為連接器會拒絕送出這種名稱。
+
+第一個 dataset 的建立回應由量測端丟棄（附件標示 `evidence_kind=injected_by_measurement`），不是真實逾時。之後的結果都來自真實引擎：
+
+| 接回時指定的名稱或情況 | 結果 |
+| --- | --- |
+| 完整名稱相同 | `SUCCEEDED`，與引擎建立的是同一個識別。登記後匯入一份文件，`INDEXED` 且可引用 |
+| 只有實例不同（`default`，實際存在） | `EMBEDDING_MODEL_MISMATCH`，沒有回傳識別 |
+| 只有供應商不同（`VLLM`） | 同上 |
+| 同一模型的內建名稱（`BAAI/bge-m3@Builtin`） | 同上 |
+| 只有模型不同 | 同上 |
+| 省略實例 | 連接器拒絕，沒有送出請求 |
+| 完整名稱相同，但已匯入文件 | `DATASET_NOT_EMPTY`，沒有回傳識別 |
+| 省略實例所建立的 dataset，以 `default` 的完整名稱接回 | `SUCCEEDED`。以 `travel-drill` 接回則回 `EMBEDDING_MODEL_MISMATCH` |
+
+清理：兩個演練 dataset 都已從引擎刪除，登記已停用，供應商與兩個實例已移除並再次查詢確認。之後的還原演練 12 項檢查全部通過。
+
+### 限制與未量測
+
+- 只測過 `OpenAI-API-Compatible` 一種供應商。其他供應商走同一段名稱處理程式，屬讀碼推論。
+- 以下只有讀碼或離線測試，沒有實機結果：模型名稱含 `@`、實例在建立後改名、供應商在建立後被刪除，以及名稱只有大小寫不同。
+- 供應商的模型紀錄被刪除後，清單會[改為顯示建立時存下的名稱](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/memory.go#L1811)。連接器無法分辨這種情況，因此維運手冊要求登記後先匯入一份文件。
+- 同一據點同時使用兩個 dataset 時，引擎會比對模型的基本名稱，[不同就拒絕查詢](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/chunk/chunk.go#L216)。本次兩個 dataset 的基本名稱相同，查詢正常；更換成不同模型的情況沒有實測。
+- 每種情境只執行一次，沒有並行操作。
+
+### 本卡的驗收對照
+
+| 驗收項 | 依據 | 離線測試 |
+| --- | --- | --- |
+| 記錄建立端點與清單端點的名稱格式 | [原始碼查證](#原始碼查證)，附檔案與行號 | 不適用 |
+| 完整名稱相符且名稱唯一、沒有文件時可接回 | `drill-dataset-provider-model.json` 的 `same_dataset_resolved` | `test_every_name_accepted_at_creation_can_be_resolved_from_the_engine_listing`，含斜線與 `@` |
+| 模型、供應商或實例不同，或無法辨識時拒絕 | 同檔的四項 `*_refused` 與 `short_name_*` | `test_model_provider_and_instance_must_all_match`（15 種清單名稱）、`test_model_name_without_a_confirmed_instance_is_refused_before_sending`（12 種輸入） |
+| 內建模型與既有拒絕行為不變 | 三項既有 dataset 演練全部通過 | `test_only_a_unique_empty_dataset_with_the_same_model_is_resolved` 沒有修改 |
+| 舊程式重現、修正版通過 | 不適用 | 見下表。`f389cd6` 接受兩段式建立，之後接回失敗 |
+| 自架供應商實測 | 上節兩張表 | `test_dataset_provider_drill_*` |
+| 既有二十項未刪除或放寬；例外時清理 dataset 與供應商 | 二十項全部通過，語料與標註雜湊不變（`ee8cd48d…`、`11fc0ac2…`） | `test_dataset_drills_always_resume_the_engine_and_remove_their_datasets`、`test_dataset_provider_drill_failure_registers_nothing_and_cleans_up` |
+| 清冊與 `engine-pin.json` 一致 | 不適用 | `test_inventory_lists_exactly_the_pinned_endpoints` 逐一移除十個端點，漏列任何一個都會失敗，包括合併在同一列的兩個 |
+
+本機以 Python 3.12.3 執行，沒有略過：
+
+| 命令 | `efc0d69` | 新測試配 `f389cd6` 的程式 | `f389cd6` 的測試配新程式 |
+| --- | --- | --- | --- |
+| `pytest tests/test_ragflow_live_measurement.py` | 304 通過 | 未執行，舊腳本沒有新演練 | 2 失敗、287 通過 |
+| `pytest tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` | 35 通過 | 3 失敗、32 通過 | 4 失敗、27 通過 |
+| `pytest tests/full_v1/source_context/test_ragflow_sync_unit.py` | 43 通過 | 43 通過 | 1 失敗、42 通過 |
+| `python3 scripts/validate_repository.py` | 通過 | | |
+
+- 最後一欄的失敗都在預期內：兩項是列舉演練清單的測試，五項在建立或接回時使用兩段式的非內建名稱，已改為完整名稱，斷言沒有放寬。
 - `services/source_context/ragflow_sync.py` 查證後不需要修改。
 - 最終候選以該 SHA 的 CI 為準。
 

@@ -105,10 +105,14 @@
     - 詳見[撤回逾時](../verification/ragflow-live/README.md#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)、[刪除、上傳逾時](../verification/ragflow-live/README.md#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)、[更新中繼資料、觸發解析](../verification/ragflow-live/README.md#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)與[建立 dataset](../verification/ragflow-live/README.md#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45)的量測紀錄，包括沒有出現的分支。
 - **建立 dataset 結果不明**：`create_dataset` 回 `UNKNOWN` 時，引擎可能已經建立。**不要直接重送**：`v1.1.0` 遇到同名 dataset 不會拒絕，而是另建一個 `名稱(1)` 並回報成功。
 
-  建立之前先做兩件事，逾時後才能判斷查到的是不是這次建立的：
+  建立之前先做三件事，逾時後才能判斷查到的是不是這次建立的：
 
   - 每個據點使用專屬名稱，不與其他租戶相同，例如包含 `tenant_id`。共用實例的 API key 看得到所有租戶的 dataset。
   - 以同一名稱呼叫 `find_datasets_by_name`，確認回 `DATASET_NOT_FOUND`。已有同名 dataset 時不要建立，先查明來源。
+  - 記下嵌入模型的完整名稱，建立、接回與登記都用同一個值，大小寫也要相同：
+    - 內建模型：`模型@Builtin`，例如 `BAAI/bge-m3@Builtin`。
+    - 其他供應商：`模型@實例@供應商`，例如 `BAAI/bge-m3@travel-a@VLLM`。實例是在 RAGFlow 登記供應商時自訂的名稱，沒有預設值，不可省略。
+    - 省略實例時連接器會直接拒絕（`ValueError`），不送出請求。不要改填 `default` 重試，除非該供應商確實有名為 `default` 的實例。
 
   登記前還沒有 `dataset_id`，連接器的 `dataset_id` 先填占位文字。以下兩個查詢方法都是唯讀，不使用這個值：
 
@@ -122,24 +126,26 @@
   逾時後的步驟：
 
   1. 確認 RAGFlow 已恢復（`connector.healthz()` 回 `SUCCEEDED`）。
-  2. 以建立時的名稱與嵌入模型呼叫 `resolve_created_dataset`，依結果處理：
+  2. 以建立時的名稱與嵌入模型完整名稱呼叫 `resolve_created_dataset`，依結果處理：
 
      | `status`／`reason` | 意義 | 處理 |
      | --- | --- | --- |
      | `SUCCEEDED`／`OK` | 名稱唯一、模型相同且沒有文件 | 取 `result.data["dataset_id"]`，做第 4 步 |
      | `FAILED`／`DATASET_NOT_FOUND` | 引擎明確回報查無 | 做第 3 步 |
      | `FAILED`／`DATASET_NAME_AMBIGUOUS` | 有多個同名 dataset | 不登記，由維運人員查明 |
-     | `FAILED`／`EMBEDDING_MODEL_MISMATCH` | 模型與建立時指定的不同 | 不登記，由維運人員查明 |
+     | `FAILED`／`EMBEDDING_MODEL_MISMATCH` | 模型、實例或供應商與指定的不同，或引擎無法解析模型 | 不登記，以 `find_datasets_by_name` 查看清單顯示的名稱並查明原因 |
      | `FAILED`／`DATASET_NOT_EMPTY` | 已有文件，不是剛建立的 dataset | 不登記，由維運人員查明 |
      | 其他 `UNKNOWN` 或 `FAILED`（例如 `TIMEOUT`、`HTTP_502`、`HTTP_401`） | 查詢未確認，**不是查無** | 不登記也不重送，排除原因後重做第 2 步 |
 
   3. 至少隔 30 秒再查一次，仍為 `DATASET_NOT_FOUND` 才再呼叫一次 `create_dataset`。30 秒是量測採用的等待時間，不是正式時限；引擎忙碌時應等更久。成功後核對 `result.data["raw_data"]["name"]` 與要求的名稱完全相同，再重做第 2 步。名稱變成 `名稱(1)` 表示前一次請求其實已建立，多出的這個不要登記。
-  4. 以 `MANAGER` 身分呼叫 `register_tenant_dataset`。資料庫回報唯一約束衝突（`UniqueViolation`）時，表示這個 dataset 已經登記過，停止並查明歸屬，不得換 `instance_id` 再試。
+  4. 以 `MANAGER` 身分呼叫 `register_tenant_dataset`，`embedding_model` 填入與第 2 步相同的完整名稱。資料庫回報唯一約束衝突（`UniqueViolation`）時，表示這個 dataset 已經登記過，停止並查明歸屬，不得換 `instance_id` 再試。
   5. 登記後先匯入一份文件，確認 `INDEXED` 且查詢可引用。
 
   - 多出的空 dataset 由維運人員在引擎端移除。移除前確認它沒有文件，且 `ragflow_tenant_dataset` 沒有登記這個識別。正式連接器沒有刪除 dataset 的方法。
   - 查詢只比對完整名稱，大小寫不同也視為不同名稱，其他名稱的 dataset 不會出現在結果中。
-  - 只測過內建嵌入模型（`…@Builtin`）。依原始碼，其他供應商的模型在清單中會顯示為 `模型@實例@供應商`，與建立時的兩段式名稱不同，此時會回 `EMBEDDING_MODEL_MISMATCH`。這種情況沒有實測，由維運人員核對，不要直接登記。
+  - 建立後在 RAGFlow 改了實例名稱時，清單會顯示新名稱，以舊名稱接回會回 `EMBEDDING_MODEL_MISMATCH`。確認是同一個實例後，才改用新名稱接回。這項依原始碼判斷，沒有實測。
+  - 供應商的模型紀錄已被刪除時，引擎會改為顯示建立時填入的名稱，因此接回成功不代表供應商仍可使用。以第 5 步的匯入確認。這項同樣沒有實測。
+  - 內建模型與一種自架供應商（`OpenAI-API-Compatible`）已在隔離主機實測，見[量測紀錄](../verification/ragflow-live/README.md#非內建嵌入模型的接回voice-e2e-travel-01-dev-46)。其他供應商依原始碼適用相同規則，沒有實測。
 - **解析結果不明而停住**：引擎沒有收到解析請求時，平台不會重送，該版次會一直不能引用。處理方式是撤回這個版次，再以新版次重新同步。以 `MANAGER` 身分執行：
   1. 列出候選紀錄。以 `parse_state` 判斷，不要看 `index_state`：重跑同步後它是 `LAGGING`，索引對帳後會變成 `PENDING`，看起來像正常排程。
 
@@ -205,7 +211,7 @@
 
 ## 6. 隔離主機實測
 
-[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十七項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
 
 2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
 
