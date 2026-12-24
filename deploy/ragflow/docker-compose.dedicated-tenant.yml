@@ -1,5 +1,5 @@
 # Dedicated-instance override for high-sensitivity tenants (ADR 0008 / dataset_isolation).
-# Requires Docker Compose v2.24+ for `ports: !override` list replacement.
+# Requires Docker Compose v2.26.0+ (`ports: !override` here, optional `depends_on` in the base file).
 # Usage (staging/production GCP only; never on supervisor VM):
 #   TENANT_ISOLATION_ID=<tenant-slug> docker compose -p "ragflow-${TENANT_ISOLATION_ID}" \
 #     -f docker-compose.isolated.yml -f docker-compose.dedicated-tenant.yml up -d

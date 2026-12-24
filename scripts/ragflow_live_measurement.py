@@ -657,15 +657,15 @@ def container_networks() -> dict[str, dict[str, Any]]:
 
 
 def connect_probe(url: str, *prefix: str) -> dict[str, Any]:
-    """以 curl 測試能否建立 TCP 連線，不保留回應內容或位址。HTTP 錯誤仍算已連上。"""
+    """以 curl 測試名稱能否解析、能否建立 TCP 連線，不保留回應內容或位址。HTTP 錯誤仍算已連上。"""
     completed = subprocess.run(
         [*prefix, "curl", "-sS", "-o", "/dev/null", "--connect-timeout", "5", "--max-time", "10",
-         "-w", "%{time_connect}", url], capture_output=True, text=True, timeout=60)
+         "-w", "%{time_namelookup} %{time_connect}", url], capture_output=True, text=True, timeout=60)
     try:
-        connected = float(completed.stdout) > 0
+        resolved, connected = (float(value) > 0 for value in completed.stdout.split())
     except ValueError:
-        connected = False
-    return {"connected": connected, "curl_exit_code": completed.returncode}
+        resolved = connected = False
+    return {"name_resolved": resolved, "connected": connected, "curl_exit_code": completed.returncode}
 
 
 def egress_report() -> dict[str, Any]:
@@ -698,6 +698,9 @@ def network_checks(published_port_reachable: bool, services: Mapping[str, Mappin
         "egress_probe_is_valid": egress["container_to_internal_service"]["connected"] and all(
             targets[name]["host"]["connected"] for name in ("public_address", "public_name")),
         "container_cannot_connect_out": all(not row["container"]["connected"] for row in targets.values()),
+        # Docker 內建 DNS 若代為向外查詢，容器仍有一條對外通道。
+        "container_cannot_resolve_public_name": targets["public_name"]["host"]["name_resolved"]
+        and not targets["public_name"]["container"]["name_resolved"],
     }
 
 

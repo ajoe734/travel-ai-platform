@@ -315,10 +315,13 @@ def test_restart_report_without_healthy_document_engine_counts_every_exit():
     assert report["opensearch_healthy_at"] is None and report["exits_before_opensearch_healthy"] == 1
 
 
-@pytest.mark.parametrize("stdout,code,connected", [("0.000000", 28, False), ("0.012", 0, True), ("0.012", 35, True), ("", 126, False)])
-def test_connect_probe_judges_tcp_connection_only(monkeypatch, stdout, code, connected):
+@pytest.mark.parametrize("stdout,code,resolved,connected", [
+    ("0.000000 0.000000", 6, False, False), ("0.004 0.000000", 28, True, False), ("0.004 0.012", 0, True, True),
+    ("0.004 0.012", 35, True, True), ("", 126, False, False)])
+def test_connect_probe_separates_name_lookup_from_connection(monkeypatch, stdout, code, resolved, connected):
     monkeypatch.setattr(live.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=stdout, returncode=code))
-    assert live.connect_probe("https://example.invalid/") == {"connected": connected, "curl_exit_code": code}
+    assert live.connect_probe("https://example.invalid/") == {
+        "name_resolved": resolved, "connected": connected, "curl_exit_code": code}
 
 
 def test_failed_step_is_recorded_without_secret(tmp_path):
@@ -394,7 +397,8 @@ def network_facts():
     services["ragflow-api"] = {
         "networks": {"ragflow-internal": internal, "ragflow-host": {"internal": False, "options": NO_MASQUERADE}},
         "published": ["127.0.0.1:9380->9380/tcp"]}
-    egress = {"targets": {name: {"host": {"connected": True}, "container": {"connected": False}}
+    egress = {"targets": {name: {"host": {"connected": True, "name_resolved": True},
+                                 "container": {"connected": False, "name_resolved": False}}
                           for name in live.EGRESS_TARGETS}, "container_to_internal_service": {"connected": True}}
     return True, services, egress
 
@@ -406,6 +410,8 @@ def network_facts():
     (lambda r, s, e: s["mysql"].update(published=["127.0.0.1:3306->3306/tcp"]), {"only_api_publishes_loopback_port"}),
     (lambda r, s, e: s["ragflow-api"].update(published=["0.0.0.0:9380->9380/tcp"]), {"only_api_publishes_loopback_port"}),
     (lambda r, s, e: e["targets"]["cloud_metadata"]["container"].update(connected=True), {"container_cannot_connect_out"}),
+    (lambda r, s, e: e["targets"]["public_name"]["container"].update(name_resolved=True),
+     {"container_cannot_resolve_public_name"}),
     (lambda r, s, e: e["targets"]["public_address"]["host"].update(connected=False), {"egress_probe_is_valid"}),
     (lambda r, s, e: e["container_to_internal_service"].update(connected=False), {"egress_probe_is_valid"}),
 ])
