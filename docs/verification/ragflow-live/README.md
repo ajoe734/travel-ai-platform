@@ -27,6 +27,7 @@
 | [51539358235](https://github.com/ajoe734/travel-ai-platform/actions/runs/51539358235) | `ce5b93d` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-40` 執行。只加記引擎訊息與對照查詢、判定未修正，見[文件引擎停止時的判定](#文件引擎停止時的判定voice-e2e-travel-01-dev-40) |
 | [51541434917](https://github.com/ajoe734/travel-ai-platform/actions/runs/51541434917) | `2af91da` | 全部步驟通過，為 DEV-40 的修正後結果 |
 | [51549198154](https://github.com/ajoe734/travel-ai-platform/actions/runs/51549198154) | `9134d0a` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-41` 執行。新增舊版清除、撤回逾時與上傳遭拒的演練，見[舊版清除、撤回逾時與上傳遭拒](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41) |
+| [51567759054](https://github.com/ajoe734/travel-ai-platform/actions/runs/51567759054) | `29a12b0` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-43` 執行。新增刪除逾時、上傳逾時與上傳結果不明的演練，見[刪除逾時、上傳逾時與上傳結果不明](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -206,7 +207,7 @@
 
 本機沒有 PostgreSQL，資料庫測試只在 hosted CI 執行。之後的提交只改本頁，最終候選以該 SHA 的 CI 為準。
 
-後續（DEV-41）：已在實機確認上傳遭拒後撤回可結案，見[下文](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)。上傳結果不明（`DISPATCHING`、`UNKNOWN`）仍只有假引擎結果。
+後續（DEV-41）：已在實機確認上傳遭拒後撤回可結案，見[下文](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)。上傳結果不明（`DISPATCHING`、`UNKNOWN`）後由 [DEV-43](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43) 補驗。
 
 ## 連線路徑與重啟原因（VOICE-E2E-TRAVEL-01-DEV-33）
 
@@ -385,8 +386,10 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 
 - 30 秒是量測連接器設定的 `timeout_seconds`，正式預設為 10 秒。本次只證明逾時後的狀態與重試結果，不能用來決定時限。
 - 只測到停用請求逾時。刪除請求逾時、上傳逾時與建立 dataset 逾時都沒有實機量測。
-- 重試時文件仍在引擎內，所以 `REMOTE_DOCUMENT_ALREADY_ABSENT`（重試前文件已消失）只有離線測試，實機沒有出現。
+  - 後續（DEV-43）：刪除與上傳逾時已補驗，見[下文](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)。建立 dataset 逾時仍未量測。
+- 重試時文件仍在引擎內，所以 `REMOTE_DOCUMENT_ALREADY_ABSENT`（重試前文件已消失）只有離線測試，實機沒有出現。DEV-43 也沒有出現。
 - 上傳遭拒只測不支援的副檔名。檔案過大等其他拒收原因，以及上傳結果不明（`DISPATCHING`、`UNKNOWN`）都沒有實機量測。
+  - 後續（DEV-43）：上傳結果不明已補驗，見[下文](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)。其他拒收原因仍未量測。
 - 三種情境的文件都很短，進入引擎的每份只有一個片段，且沒有並行操作。
 
 ### 驗收對照
@@ -403,6 +406,97 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 | 撤回與重試使用正式入口，引擎訊息遮蔽後才寫入 | `test_withdraw_and_retry_use_the_official_entry_points`、`test_ingest_records_the_engine_rejection_without_secrets` | 失敗 | 通過 |
 
 本機以 Python 3.12.3 執行 `pytest tests/test_ragflow_live_measurement.py`：修正前 165 項中 36 項失敗，修正後 165 項通過。離線測試使用假引擎，只驗證演練的判定；實機結果以上述 run 為準。`python3 scripts/validate_repository.py` 通過。最終候選以該 SHA 的 CI 為準。
+
+## 刪除逾時、上傳逾時與上傳結果不明（VOICE-E2E-TRAVEL-01-DEV-43）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-43`（Owner `Claude2`、Reviewer `Antigravity2`）補驗 DEV-41 列為未量測的逾時與結果不明情境。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由原卡在合併後更新缺件說明。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements`，也不是固定候選 `867d35bb` 的驗收證據。**
+
+- 執行：[run 51567759054](https://github.com/ajoe734/travel-ai-platform/actions/runs/51567759054)，手動觸發，SHA `29a12b0cc49d55d7483afd98b53451438805ccff`。這是量測所屬的最終程式版本，之後的提交只改文件。
+- 附件：`ragflow-live-51567759054-1`，SHA-256 `0b9a8dd428d90aacef7534b9af9a1d3fc034e320a68b8f0a7f55f46975c06dcb`，保留至 2027-03-24，未提交到 repo。
+- 十二項必要結果全部通過。秘密掃描比對 14 項，命中 0。容器與磁碟區全數移除。
+- 量測步驟共 6 分 47 秒（上限 70 分鐘），其中新演練 78.6 秒。
+
+所有情境都走正式入口，沒有發現產品缺陷，產品程式未修改。
+
+### 真實逾時
+
+量測端只在指定請求送出前暫停 `ragflow-api`，逾時由真實連線等滿時限產生（附件標示 `evidence_kind=real_timeout`）。
+
+| 情境 | 步驟 | 實際結果 |
+| --- | --- | --- |
+| 刪除逾時 | 撤回：停用成功後，刪除請求送出時引擎已暫停 | 停用回 `code` 0。刪除等滿 30.0 秒後回 `DELETE_UNKNOWN:TIMEOUT`，紀錄為 `WITHDRAW_PENDING`，`retryable=true` |
+| | 恢復後、重試前查詢 | 文件仍在引擎內，平台命中 0 |
+| | 呼叫 `retry_pending_delete` | 回 `DELETED`／`OK`，引擎明確回報查無文件，平台命中 0 |
+| 上傳逾時 | 上傳請求送出時引擎已暫停 | 等滿 10.0 秒後回 `TIMEOUT`，已提交紀錄為 `upload_state=UNKNOWN` |
+| | 恢復後查詢引擎，最多等 30 秒 | 引擎內沒有這份文件 |
+| | 以相同參數與同一筆批准重跑同步 | 沒有再次上傳，維持 `UNKNOWN`／`REMOTE_DOCUMENT_NOT_CONFIRMED` |
+| | 撤回 | 維持 `WITHDRAW_PENDING`，沒有宣稱已刪除，平台命中 0 |
+
+### 量測端注入
+
+以下的上傳結果由量測端製造（附件標示 `evidence_kind=injected_by_measurement`），不能當作真實逾時的證據。每種情境使用不同文件，注入之後的請求都由真實引擎處理。
+
+| 情境 | 注入方式 | 已提交紀錄 | 收斂結果 |
+| --- | --- | --- | --- |
+| 回應遺失後重跑同步 | 引擎收件並回 `code` 0 後，丟棄回應並拋出 `TimeoutError` | `UNKNOWN` | 接回同一份文件並觸發解析，`INDEXED` 且查詢可引用。之後撤回為 `DELETED` |
+| 回應遺失後直接撤回 | 同上 | `UNKNOWN` | 依檔名找到文件並刪除，`DELETED`／`OK`，引擎查無文件 |
+| 呼叫端中斷 | 引擎收件後拋出連接器不攔截的例外 | `DISPATCHING` | 重跑同步接回同一份文件，`INDEXED` 且可引用。之後撤回為 `DELETED` |
+| 引擎沒有收件 | 不送出請求就拋出 `TimeoutError` | `UNKNOWN` | 重跑同步維持 `UNKNOWN`，撤回維持 `WITHDRAW_PENDING`，平台命中 0 |
+
+引擎收件的三種情境中，尚未解析的文件都回報 `ingestion_status=UNSTART`，因此重跑同步會觸發解析。`RECONCILE_UPLOAD` 遇到 `CREATED` 時會視為已排程而不觸發解析，但本次沒有出現這個狀態，文件也沒有停住。
+
+### 送出的請求
+
+欄位為實際送出的次數。量測端自己的查詢使用另一個連接器，不計入。
+
+| 情境 | 上傳 | 依檔名查詢 | 更新或停用 | 觸發解析 | 刪除 | 依識別查詢 | 引擎內文件數的最大值 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 刪除逾時（撤回與重試） | 不計入 | 0 | 2 | 0 | 2 | 1 | 1 |
+| 上傳逾時 | 1 | 2 | 0 | 0 | 0 | 0 | 0 |
+| 回應遺失後重跑同步 | 1 | 1 | 2 | 1 | 1 | 3 | 1 |
+| 回應遺失後直接撤回 | 1 | 1 | 1 | 0 | 1 | 1 | 1 |
+| 呼叫端中斷 | 1 | 1 | 2 | 1 | 1 | 3 | 1 |
+| 引擎沒有收件 | 0（嘗試 1） | 2 | 0 | 0 | 0 | 0 | 0 |
+
+- 刪除逾時的文件先以一般連接器匯入，該次上傳不在紀錄範圍內。
+- `v1.1.0` 會把同名的重複上傳改名為 `檔名(1)`，所以文件數以檔名中的操作標記計算，改名後的重複文件也會算入。
+- 紀錄只有方法、路徑類別、是否送出、耗時、HTTP 狀態與 `code`，沒有標頭、內容、識別碼或憑證。
+
+### 未量測的分支
+
+以下分支本次沒有出現，只有離線測試，**不得推定實機通過**。附件的 `unmeasured_branches` 也有列出前兩項。
+
+- 刪除逾時後，引擎在恢復時自行完成刪除，重試回 `REMOTE_DOCUMENT_ALREADY_ABSENT`。
+- 真實上傳逾時後引擎已收件，由重跑同步接回。注入的回應遺失走過同一段程式，但不能代替真實逾時。
+- 引擎對尚未解析的文件回報 `CREATED`。
+
+### 限制
+
+- 上傳時限 10 秒與其他操作的 30 秒都是量測設定，不是正式時限。正式預設分別為 120 秒與 10 秒，本次結果不能用來決定時限。
+- 逾時是以暫停容器製造，沒有測網路中斷、引擎處理過慢或大型檔案傳到一半。
+- 「引擎內沒有這份文件」依據文件清單查詢。引擎若留下未列入清單的殘餘資料，本次無法得知。
+- 沒有收件的兩份紀錄依契約停在 `WITHDRAW_PENDING`，沒有測長時間後的處理。
+- 建立 dataset、更新中繼資料與觸發解析的逾時都沒有實機量測。
+- 每種情境只執行一次，各用一份短文件，沒有並行操作。
+
+### 驗收對照
+
+新測試以記憶體資料庫與假引擎執行正式的 `ragflow_sync` 與連接器，只驗證演練的判定；實機結果以上述 run 為準。
+
+| 驗收項 | 實機依據 | 離線測試 |
+| --- | --- | --- |
+| 刪除逾時後收斂 | `drill-delete-timeout.json`，8 項檢查 | `test_delete_timeout_drill_*`，含 12 種缺陷 |
+| 上傳逾時後不重送 | `drill-upload-timeout.json`，9 項檢查 | `test_upload_timeout_drill_*`，兩種收斂結果與 7 種缺陷 |
+| 回應遺失的兩條路徑、`DISPATCHING` 中斷、未收件 | `drill-upload-unknown.json`，4 種情境 | `test_upload_unknown_drill_*`，含重複上傳、`CREATED`、誤報已刪除與缺少任一情境 |
+| 記錄請求方法與次數，文件數不超過 1 | 上節表格 | `test_fault_transport_acts_once_and_records_no_sensitive_values` |
+| 真實逾時與注入分開 | 各檔的 `evidence_kind` 與每個請求的 `fault`、`seconds` | 沒有等滿時限的逾時會被判定失敗 |
+| 列為必要結果，例外時恢復引擎 | `measurement.json` 的十二項結果 | `test_overall_result_requires_every_drill`、`test_timeout_drills_always_resume_the_engine` |
+| 既有檢查未放寬 | 既有九項全部通過：匯入 28 份、故障演練 6 次、還原 25 份且排序無變動、跨租戶命中 0 | 以 `7095489` 的測試檔執行新腳本，165 項中 164 項通過。唯一失敗的是列舉演練順序的測試，已改為包含新演練 |
+| 語料與標註不變 | 附件記錄的雜湊與檔案相符：語料 `ee8cd48d…`、標註 `11fc0ac2…` | `test_supplementary_documents_stay_out_of_the_corpus` |
+
+本機以 Python 3.12.3 執行 `pytest tests/test_ragflow_live_measurement.py`，208 項通過。以 `7095489` 的腳本執行同一測試檔時，因沒有新演練而在載入階段失敗。`python3 scripts/validate_repository.py` 通過。最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 
