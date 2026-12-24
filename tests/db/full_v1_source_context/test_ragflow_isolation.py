@@ -2955,10 +2955,18 @@ def _registered_refs(admin_database_url: str, *tenants: str) -> dict[tuple[str, 
             " WHERE tenant_id = ANY(%s::uuid[])", ([str(item) for item in tenants],))}
 
 
-def _rotation_audits(admin_database_url: str, tenant: str) -> list[dict]:
+def _registry_audits(admin_database_url: str, tenant: str, action: str) -> list[dict]:
     with psycopg.connect(admin_database_url) as admin:
         return [row[0] for row in admin.execute(
-            "SELECT detail FROM scope_event WHERE tenant_id = %s AND action = 'RAGFLOW_CREDENTIAL_ROTATE'", (tenant,))]
+            "SELECT detail FROM scope_event WHERE tenant_id = %s AND action = %s", (tenant, action))]
+
+
+def _rotation_audits(admin_database_url: str, tenant: str) -> list[dict]:
+    return _registry_audits(admin_database_url, tenant, "RAGFLOW_CREDENTIAL_ROTATE")
+
+
+def _register_audits(admin_database_url: str, tenant: str) -> list[dict]:
+    return _registry_audits(admin_database_url, tenant, "RAGFLOW_DATASET_REGISTER")
 
 
 @pytest.fixture
@@ -2983,6 +2991,7 @@ def rotation(stores):
     register(names.a, names.other, "ds-elsewhere", names.old)
     register(names.b, names.inst, "ds-b", names.old)
     register(names.b, names.dedicated, "ds-ded", names.dedicated_ref, mode="DEDICATED_INSTANCE")
+    names.register = register
     return names
 
 
@@ -3092,6 +3101,78 @@ def test_concurrent_credential_rotation_has_one_winner(
     refs = {ref for (tenant, instance, _), (ref, _) in _registered_refs(admin_database_url, r.a).items()
             if instance == r.inst}
     assert refs == {f"{r.new}-first"} and len(_rotation_audits(admin_database_url, r.a)) == 1
+
+
+def test_registering_with_another_ref_is_refused_and_keeps_retrieval_working(stores, admin_database_url):
+    """重現：同據點同實例以不同參照登記第二個 dataset 若成功，既有文件的檢索隨即被拒絕。"""
+    session, a, _, _ = stores
+    env = _register(session, a)
+    doc = _publish(env, b"policy before second registration")
+    before = _registered_refs(admin_database_url, a["store"])
+    audits = _register_audits(admin_database_url, a["store"])
+    other_ref = f"{env.cred}-other"
+    refusal = None
+    try:
+        with session.command(env.scope) as ctx:
+            ragflow_sync.register_tenant_dataset(
+                ctx, instance_id=env.inst, dataset_id=f"{env.ds}-second", isolation_mode="DEDICATED_DATASET",
+                credential_ref=other_ref, base_url=env.url, embedding_model="BAAI/bge-m3@BAAI")
+    except PermissionError as exc:
+        refusal = str(exc)
+
+    # 先檢索再核對拒絕：修正前登記會成功，失敗點就是這裡的「多個 RAGFlow 實例或憑證邊界」。
+    found = _env_search(env, doc)
+    assert (found.status, len(found.verified_citations)) == ("FOUND", 1)
+    assert refusal is not None and "rotate_tenant_credential_ref" in refusal
+    assert env.cred not in refusal and other_ref not in refusal
+    assert _registered_refs(admin_database_url, a["store"]) == before
+    assert _register_audits(admin_database_url, a["store"]) == audits
+
+
+def test_registration_compares_inactive_and_rotated_refs(rotation, admin_database_url):
+    r = rotation
+    solo = f"{r.inst}-solo"
+    r.register(r.a, solo, "ds-only-inactive", r.old, active=False)
+
+    def refused(instance, ref):
+        before = _registered_refs(admin_database_url, r.a, r.b)
+        audits = _register_audits(admin_database_url, r.a)
+        with pytest.raises(PermissionError, match="rotate_tenant_credential_ref"):
+            r.register(r.a, instance, "ds-refused", ref)
+        assert _registered_refs(admin_database_url, r.a, r.b) == before
+        assert _register_audits(admin_database_url, r.a) == audits
+
+    refused(solo, r.new)
+    with r.session.command(r.session.switch(r.a)) as ctx:
+        ragflow_sync.rotate_tenant_credential_ref(ctx, **r.call)
+    refused(r.inst, r.old)
+    r.register(r.a, r.inst, "ds-after-rotation", r.new)
+    # 據點 B 沒有輪替，仍以原參照登記同一個共用實例。
+    r.register(r.b, r.inst, "ds-b-second", r.old)
+    refs = _registered_refs(admin_database_url, r.a, r.b)
+    assert {ref for (tenant, instance, _), (ref, _) in refs.items() if (tenant, instance) == (r.a, r.inst)} == {r.new}
+    assert {ref for (tenant, instance, _), (ref, _) in refs.items() if (tenant, instance) == (r.b, r.inst)} == {r.old}
+
+
+def test_registration_allows_same_ref_and_unrelated_scopes(rotation, admin_database_url):
+    r = rotation
+    shared = f"{r.inst}-shared"
+    r.register(r.a, r.inst, "ds-second", r.old)
+    r.register(r.a, f"{r.inst}-third", "ds-third", r.new)  # 同據點的不同實例
+    r.register(r.a, shared, "ds-shared-a", r.old)
+    r.register(r.b, shared, "ds-shared-b", r.new)  # 不同據點共用同一實例
+    refs = _registered_refs(admin_database_url, r.a, r.b)
+    assert {(tenant, ref) for (tenant, instance, _), (ref, _) in refs.items() if instance == shared} == {
+        (r.a, r.old), (r.b, r.new)}
+
+    # 參照相同時，重複登記與專屬實例仍由資料庫以唯一約束拒絕。
+    for store, instance, dataset, ref, mode in (
+            (r.a, r.inst, "ds-active", r.old, "DEDICATED_DATASET"),
+            (r.b, r.dedicated, "ds-ded-second", r.dedicated_ref, "DEDICATED_INSTANCE"),
+            (r.a, r.dedicated, "ds-a-in-dedicated", r.old, "DEDICATED_DATASET")):
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            r.register(store, instance, dataset, ref, mode=mode)
+    assert _registered_refs(admin_database_url, r.a, r.b) == refs
 
 
 def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync(
