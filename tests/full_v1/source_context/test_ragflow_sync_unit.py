@@ -6304,6 +6304,53 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.assertEqual({row["credential_ref"] for row in self.db.datasets.values()}, {self.ROTATED_REF})
         self._search()
 
+    # --- 憑證參照不一致的修復 ---
+
+    THIRD_REF = "projects/demo/secrets/ragflow-a/versions/3"
+
+    def _diverge(self) -> dict[str, str]:
+        """登記兩筆啟用、一筆停用，再直接改寫其中兩筆，回傳目前的完整對照表。"""
+        self._register(self.ctx_a, self.dataset_id)
+        self._register(self.ctx_a, "ds-a2")
+        self._register(self.ctx_a, "ds-a-inactive", active=False)
+        for name in ("ds-a2", "ds-a-inactive"):
+            self.db.datasets[(self.tenant_a, self.instance_id, name)]["credential_ref"] = self.ROTATED_REF
+        return {self.dataset_id: self.cred_ref, "ds-a2": self.ROTATED_REF, "ds-a-inactive": self.ROTATED_REF}
+
+    def _reconcile(self, expected, ctx=None, **values) -> dict:
+        return ragflow_sync.reconcile_tenant_credential_refs(ctx or self.ctx_a, **{
+            "instance_id": self.instance_id, "expected_credential_refs": expected,
+            "credential_ref": self.cred_ref, **values})
+
+    def test_reconcile_converges_every_registration_and_restores_the_other_entries(self) -> None:
+        for target in (self.cred_ref, self.ROTATED_REF, self.THIRD_REF):
+            with self.subTest(target=target):
+                self.setUp()
+                expected = self._diverge()
+                self._register(self.ctx_a, "ds-a-elsewhere", instance_id="ragflow-other",
+                               base_url="http://other.internal:9380")
+                self._register(_FakeCtx(self.db, self.tenant_b, "MANAGER"), "ds-b")
+                before = copy.deepcopy(self.db.datasets)
+                self.db.audits.clear()
+                with self.assertRaisesRegex(PermissionError, "多個 RAGFlow 實例或憑證邊界"):
+                    self._search()
+
+                result = self._reconcile(expected, credential_ref=target)
+
+                self.assertEqual(self.db.datasets, {
+                    key: {**row, "credential_ref": target} if key[:2] == (self.tenant_a, self.instance_id) else row
+                    for key, row in before.items()})
+                self.assertEqual(result, {
+                    "tenant_id": self.tenant_a, "instance_id": self.instance_id, "previous_credential_refs": expected,
+                    "credential_ref": target, "dataset_ids": sorted(expected)})
+                self.assertEqual(self.db.audits, [("RAGFLOW_CREDENTIAL_RECONCILE", self.tenant_a, {
+                    "instance_id": self.instance_id, "previous_credential_refs": expected, "credential_ref": target,
+                    "updated_registrations": 3})])
+                self._search()
+                self._register(self.ctx_a, "ds-a-after", credential_ref=target)
+                self._rotate(expected_credential_ref=target, new_credential_ref="ref-after-reconcile")
+                self._search()
+
     # --- 上傳未取得文件識別時的撤回與對帳 ---
 
     def _upload_without_id(self, response: SyncHttpResponse | Exception, upload_state: str) -> str:

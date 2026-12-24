@@ -2969,13 +2969,27 @@ def _register_audits(admin_database_url: str, tenant: str) -> list[dict]:
     return _registry_audits(admin_database_url, tenant, "RAGFLOW_DATASET_REGISTER")
 
 
+def _reconcile_audits(admin_database_url: str, tenant: str) -> list[dict]:
+    return _registry_audits(admin_database_url, tenant, "RAGFLOW_CREDENTIAL_RECONCILE")
+
+
+def _diverge(admin_database_url: str, r, *datasets: str, ref: str | None = None, instance: str | None = None) -> None:
+    """以管理連線直接改寫據點 A 的部分登記。正式入口已不會產生這種不一致，只在測試資料庫使用。"""
+    with psycopg.connect(admin_database_url) as admin:
+        for dataset in datasets:
+            assert admin.execute(
+                "UPDATE ragflow_tenant_dataset SET credential_ref = %s"
+                " WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                (ref or r.new, r.a, instance or r.inst, f"{dataset}-{r.suffix}")).rowcount == 1
+
+
 @pytest.fixture
 def rotation(stores):
     """據點 A 在共用實例有啟用與停用的登記各一筆；據點 B 共用同一實例，另有自己的專屬實例。"""
     session, a, b, login = stores
     suffix = uuid4().hex[:8]
     names = SimpleNamespace(
-        session=session, a=a["store"], b=b["store"], login=login, inst=f"rot-{suffix}", other=f"rot-other-{suffix}",
+        session=session, a=a["store"], b=b["store"], login=login, suffix=suffix, inst=f"rot-{suffix}", other=f"rot-other-{suffix}",
         dedicated=f"rot-ded-{suffix}", old=f"projects/ci/secrets/rot-{suffix}/versions/1",
         new=f"projects/ci/secrets/rot-{suffix}/versions/2", dedicated_ref=f"projects/ci/secrets/ded-{suffix}/versions/1")
     names.call = {"instance_id": names.inst, "expected_credential_ref": names.old, "new_credential_ref": names.new}
@@ -3263,6 +3277,81 @@ def test_registration_allows_same_ref_and_unrelated_scopes(rotation, admin_datab
         with pytest.raises(psycopg.errors.UniqueViolation):
             r.register(store, instance, dataset, ref, mode=mode)
     assert _registered_refs(admin_database_url, r.a, r.b) == refs
+
+
+@pytest.mark.parametrize("target", ["old", "new", "third"])
+def test_reconcile_restores_retrieval_after_refs_diverged(stores, rotation, admin_database_url, target):
+    """重現：登記已有兩種參照時，檢索、輪替與登記都被拒絕，只有正式修復入口能恢復。"""
+    r = rotation
+    r.register(r.a, r.inst, "ds-second", r.old)
+    env = SimpleNamespace(
+        session=r.session, store=stores[1], scope=r.session.switch(r.a), inst=r.inst, ds=f"ds-active-{r.suffix}",
+        cred=r.old, url=f"http://{r.inst}.internal:9380")
+    doc = _publish(env, b"policy before refs diverged")
+    _diverge(admin_database_url, r, "ds-second", "ds-inactive")
+    before = _registered_refs(admin_database_url, r.a, r.b)
+    registered = _register_audits(admin_database_url, r.a)
+
+    def register(ctx, dataset: str, ref: str) -> None:
+        ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=r.inst, dataset_id=f"{dataset}-{r.suffix}", isolation_mode="DEDICATED_DATASET",
+            credential_ref=ref, base_url=env.url, embedding_model="BAAI/bge-m3@BAAI")
+
+    with pytest.raises(PermissionError, match="多個 RAGFlow 實例或憑證邊界"):
+        _env_search(env, doc)
+    for ref, other in ((r.old, r.new), (r.new, r.old)):
+        with pytest.raises(PermissionError, match="與預期的舊參照不符"):
+            with r.session.command(env.scope) as ctx:
+                ragflow_sync.rotate_tenant_credential_ref(
+                    ctx, instance_id=r.inst, expected_credential_ref=ref, new_credential_ref=other)
+        with pytest.raises(PermissionError, match="既有登記使用不同的 credential_ref"):
+            with r.session.command(env.scope) as ctx:
+                register(ctx, "ds-refused", ref)
+    assert _registered_refs(admin_database_url, r.a, r.b) == before
+    assert _register_audits(admin_database_url, r.a) == registered
+    assert _rotation_audits(admin_database_url, r.a) == []
+
+    # 依維運步驟：先取得含停用登記的完整現況，再指定唯一的目標參照。修正前沒有這個入口，失敗點就在這裡。
+    env.cred = {"old": r.old, "new": r.new, "third": f"{r.new}-third"}[target]
+    with r.session.command(env.scope) as ctx:
+        expected = {row["dataset_id"]: row["credential_ref"] for row in ragflow_sync.list_tenant_datasets(
+            ctx, instance_id=r.inst, active_only=False)}
+        result = ragflow_sync.reconcile_tenant_credential_refs(
+            ctx, instance_id=r.inst, expected_credential_refs=expected, credential_ref=env.cred)
+    assert expected == {f"ds-active-{r.suffix}": r.old, f"ds-second-{r.suffix}": r.new, f"ds-inactive-{r.suffix}": r.new}
+    # 其他據點與其他實例的登記不變，啟用狀態也不變。
+    assert _registered_refs(admin_database_url, r.a, r.b) == {
+        key: (env.cred, active) if key[:2] == (r.a, r.inst) else (ref, active) for key, (ref, active) in before.items()}
+    assert result == {
+        "tenant_id": r.a, "instance_id": r.inst, "previous_credential_refs": expected, "credential_ref": env.cred,
+        "dataset_ids": sorted(expected)}
+    assert _reconcile_audits(admin_database_url, r.a) == [{
+        "instance_id": r.inst, "previous_credential_refs": expected, "credential_ref": env.cred,
+        "updated_registrations": 3}]
+    assert _rotation_audits(admin_database_url, r.a) == []
+
+    def assert_recovered() -> None:
+        found = _env_search(env, doc)
+        assert (found.status, len(found.verified_citations)) == ("FOUND", 1)
+        with r.session.command(env.scope) as ctx:
+            for dataset in expected:
+                resolved: list[str] = []
+                ragflow_sync.create_ingestion_connector(
+                    ctx, instance_id=r.inst, dataset_id=dataset, require_active=False,
+                    transport=_FakeSyncTransport([]),
+                    credential_resolver=lambda ref: resolved.append(ref) or "ci-test-only-placeholder")
+                assert resolved == [env.cred]
+
+    assert_recovered()
+    with r.session.command(env.scope) as ctx:
+        register(ctx, "ds-after-reconcile", env.cred)
+    rotated = f"{r.new}-rotated"
+    with r.session.command(env.scope) as ctx:
+        ragflow_sync.rotate_tenant_credential_ref(
+            ctx, instance_id=r.inst, expected_credential_ref=env.cred, new_credential_ref=rotated)
+    env.cred = rotated
+    assert _refs_of(admin_database_url, r.a, r.inst) == [rotated] * 4
+    assert_recovered()
 
 
 def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync(
