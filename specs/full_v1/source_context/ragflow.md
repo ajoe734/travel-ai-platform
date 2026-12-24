@@ -32,6 +32,13 @@
    - `isolation_mode = 'DEDICATED_INSTANCE'` 時，局部唯一索引 `ragflow_dedicated_instance_unique`、`ragflow_dedicated_credential_unique` 與 `ragflow_dedicated_endpoint_unique` 強制保證高敏感租戶之實例、憑證參照與正規化端點皆不可共用。
    - 同實體端點不同 `dataset_id`（兩側皆為 `DEDICATED_DATASET`）合法共用；不同實體端點可合法使用同名 `dataset_id`。
    - RLS：`SELECT` 限有效 `store_membership`；`INSERT`/`UPDATE` 限 `MANAGER`。
+   - **同據點同實例只能使用一個 `credential_ref`**，由正式入口保證，資料表沒有對應的約束：
+     - `register_tenant_dataset` 在 `INSERT` 前鎖定並讀取本據點在該實例的全部登記（含已停用）。任一筆的參照與傳入值不同即拋 `PermissionError`，不寫入登記或稽核，訊息不含任何參照。不同據點或不同實例不比對。
+     - `rotate_tenant_credential_ref` 共用同一個 `ORDER BY dataset_id FOR UPDATE` 查詢，在同一交易更新全部登記。
+     - 兩者都先取得列鎖，再由觸發器取得 advisory lock，因此不會互鎖。
+     - 尚無登記時沒有列可鎖，首次並行登記只由 `StoreSession.command` 的據點命令鎖序列化。略過該鎖時不保證只有一種參照。
+     - 參照相同時，重複登記與專屬實例衝突仍由資料庫以 `UniqueViolation`（`23505`）拒絕。
+     - 舊資料的參照若已不一致，登記與輪替都會拒絕，目前沒有正式的修復入口。
 2. `ragflow_document_sync`：
    - 紀錄來源對應、穩定操作識別與檢索範圍：`source_id`、`revision`、`instance_id`、`dataset_id`、`base_url`（`CHECK (base_url = normalize_ragflow_base_url(base_url))`）、`operation_key`（`UNIQUE (tenant_id, operation_key)`）、`upload_state`（`DISPATCHING`/`UPLOADED`/`UNKNOWN`/`FAILED`）、`metadata_synced`（`boolean`）、`parse_state`（`NOT_REQUESTED`/`DISPATCHING`/`SCHEDULED`/`UNKNOWN`/`FAILED`/`DONE`）、`parse_attempt`（`integer NOT NULL DEFAULT 0 CHECK (parse_attempt >= 0)`）、`reconcile_version`（`bigint NOT NULL DEFAULT 0 CHECK (reconcile_version >= 0)`）、`ragflow_document_id`（`UPLOADED` 狀態前可為 `NULL`）、`store_id`、`channel`、`service_id`、`language`、`purpose`、`source_context_purpose`、`visibility`、`source_mode`（`local`/`web`）、`snapshot_verified`（`boolean`）、`snapshot_size`（`integer` 正整數或 `NULL`）、`source_uri`、`source_hash`（SHA-256）、`document_name`、`approval_id`、`approved_at`、`effective_from`、`effective_until`。
    - 紀錄索引狀態與刪除傳播：`index_state`（`PENDING`/`INDEXED`/`LAGGING`/`FAILED`/`WITHDRAW_PENDING`/`DELETED`）、`indexed_dataset_id`、`indexed_document_id`、`indexed_document_name`、`indexed_source_uri`、`indexed_source_hash`、`indexed_source_revision`、`indexed_revision`、`indexed_at`、`revoked_at`、`delete_requested_at`、`deleted_at`、`delete_receipt`；並以 `CHECK` 約束強制：

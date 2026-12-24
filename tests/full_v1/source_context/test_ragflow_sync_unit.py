@@ -233,6 +233,8 @@ class _FakeDb:
             cur["credential_ref"] = cred
             return _FakeCursor()
         if norm.startswith("SELECT DATASET_ID, CREDENTIAL_REF FROM RAGFLOW_TENANT_DATASET"):
+            if not norm.endswith("WHERE TENANT_ID = %S AND INSTANCE_ID = %S ORDER BY DATASET_ID FOR UPDATE"):
+                raise AssertionError(f"登記與輪替必須依序鎖定本租戶同實例的全部登記: {sql}")
             tenant_id, inst = params
             return _FakeCursor(sorted(
                 (d["dataset_id"], d["credential_ref"]) for d in self.datasets.values()
@@ -6253,6 +6255,54 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self._rotate()
         self.assertEqual(self._rotate(expected_credential_ref=self.ROTATED_REF, new_credential_ref=self.cred_ref)[
             "credential_ref"], self.cred_ref)
+
+    # --- 登記時的憑證參照比對 ---
+
+    def test_registration_refuses_another_ref_and_changes_nothing(self) -> None:
+        inactive = "ragflow-inactive-only"
+        self._register(self.ctx_a, self.dataset_id)
+        self._register(self.ctx_a, "ds-inactive", instance_id=inactive, active=False)
+        before, audits = copy.deepcopy(self.db.datasets), copy.deepcopy(self.db.audits)
+        for label, instance_id in (("啟用的登記", self.instance_id), ("只有停用的登記", inactive)):
+            with self.subTest(label):
+                with self.assertRaisesRegex(PermissionError, "rotate_tenant_credential_ref") as caught:
+                    self._register(self.ctx_a, "ds-second", instance_id=instance_id, credential_ref=self.ROTATED_REF)
+                for ref in (self.cred_ref, self.ROTATED_REF):
+                    self.assertNotIn(ref, str(caught.exception))
+                self.assertEqual((self.db.datasets, self.db.audits), (before, audits))
+        self._search()
+
+    def test_registration_refuses_when_existing_refs_already_differ(self) -> None:
+        """舊資料已不一致時，不論傳入哪一個參照都不得再新增。"""
+        self._register(self.ctx_a, self.dataset_id)
+        self._register(self.ctx_a, "ds-a2")
+        self.db.datasets[(self.tenant_a, self.instance_id, "ds-a2")]["credential_ref"] = self.ROTATED_REF
+        for ref in (self.cred_ref, self.ROTATED_REF):
+            with self.subTest(ref=ref), self.assertRaises(PermissionError):
+                self._register(self.ctx_a, "ds-a3", credential_ref=ref)
+        self.assertEqual(len(self.db.datasets), 2)
+
+    def test_registration_allows_same_ref_other_tenant_and_other_instance(self) -> None:
+        ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
+        self._register(self.ctx_a, self.dataset_id)
+        self._register(self.ctx_a, "ds-same-ref")
+        self._register(ctx_b, "ds-b", credential_ref="ref-b")
+        self._register(self.ctx_a, "ds-other-instance", instance_id="ragflow-other", credential_ref=self.ROTATED_REF)
+        self.assertEqual({key: row["credential_ref"] for key, row in self.db.datasets.items()}, {
+            (self.tenant_a, self.instance_id, self.dataset_id): self.cred_ref,
+            (self.tenant_a, self.instance_id, "ds-same-ref"): self.cred_ref,
+            (self.tenant_b, self.instance_id, "ds-b"): "ref-b",
+            (self.tenant_a, "ragflow-other", "ds-other-instance"): self.ROTATED_REF})
+        self._search()
+
+    def test_registration_after_rotation_needs_the_new_ref(self) -> None:
+        self._register(self.ctx_a, self.dataset_id)
+        self._rotate()
+        with self.assertRaises(PermissionError):
+            self._register(self.ctx_a, "ds-after-rotation")
+        self._register(self.ctx_a, "ds-after-rotation", credential_ref=self.ROTATED_REF)
+        self.assertEqual({row["credential_ref"] for row in self.db.datasets.values()}, {self.ROTATED_REF})
+        self._search()
 
     # --- 上傳未取得文件識別時的撤回與對帳 ---
 

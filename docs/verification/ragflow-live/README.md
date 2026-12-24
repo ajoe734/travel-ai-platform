@@ -1057,7 +1057,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 沒有使用 Secret Manager，參照由量測程式對應到臨時金鑰。
 - `RAGFLOW_CONNECTOR_KEY` 輪替的實際停機時間沒有單獨量測。
 - 刪除端點的日誌只測了成功與 401 兩種回應，沒有測試 `info` 層級。
-- 登記的參照已經不一致時，輪替入口會拒絕，目前沒有正式的修復入口。`register_tenant_dataset` 仍允許同一共用實例以不同參照登記，不在本卡修改範圍。
+- 登記的參照已經不一致時，輪替入口會拒絕，目前沒有正式的修復入口。登記入口的參照比對不在本卡範圍，已由 `VOICE-E2E-TRAVEL-01-DEV-50` 處理，見[登記時的憑證參照比對](#登記時的憑證參照比對voice-e2e-travel-01-dev-50)。
 
 ### 輪替項目的驗收對照
 
@@ -1083,6 +1083,60 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 | `python3 scripts/validate_repository.py` | 通過 | | |
 
 本機沒有 PostgreSQL。資料庫測試由 [CI run 51639294081](https://github.com/ajoe734/travel-ai-platform/actions/runs/51639294081) 在同一個 SHA `18230d4` 執行，四個輪替案例都實際執行並通過，沒有略過。最終候選以該 SHA 的 CI 為準。
+
+## 登記時的憑證參照比對（VOICE-E2E-TRAVEL-01-DEV-50）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-50`（Owner `Claude2`、Reviewer `Antigravity2`）處理 DEV-49 留下的登記入口限制。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由 Supervisor 在合併後核對。操作說明見[維運手冊](../../operations/ragflow.md#登記-dataset-時的憑證參照)。
+
+**本卡沒有執行實機量測，也沒有改動真實登記、憑證或環境。結果不得登錄為 `ragflow_measurements` 或其他原卡驗收。**
+
+### 登記入口的變更
+
+- **原本的問題：** 同據點在同一實例以不同參照登記第二個 dataset 會成功，之後 `knowledge_search` 以「多個 RAGFlow 實例或憑證邊界」拒絕查詢。
+- **修正：** `register_tenant_dataset` 在寫入前鎖定並比對本據點在該實例的全部登記，包括已停用的。任一筆參照不同就以 `PermissionError` 拒絕，不寫入登記或稽核，訊息不含任何參照。
+- **與輪替共用查詢：** 登記與 `rotate_tenant_credential_ref` 都呼叫 `_lock_instance_registrations`，先取得列鎖，寫入時才由觸發器取得 advisory lock。
+- 沒有修改資料表、觸發器、RLS 或 `scripts/`。
+
+### 登記比對的限制
+
+- 尚無登記時沒有列可鎖，首次並行登記只由 `StoreSession.command` 的據點命令鎖序列化。略過該鎖時沒有這項保護，也沒有測試。
+- 「同據點同實例只有一個參照」由正式入口保證，資料庫沒有對應的約束。以 SQL 直接寫入仍可能造成不一致。
+- 舊資料的參照若已不一致，登記與輪替都會拒絕，仍沒有正式的修復入口。
+- 略過據點命令鎖時，若登記在輪替等待列鎖期間完成，新的一筆也會改用新參照，但輪替回傳的 `dataset_ids` 與稽核的 `updated_registrations` 不含這一筆（依程式與 `READ COMMITTED` 的行為判斷，測試只核對參照）。正式入口有命令鎖，不會出現這個情況。
+
+### 登記比對的驗收對照
+
+下列 PostgreSQL 測試都在 `tests/db/full_v1_source_context/test_ragflow_isolation.py`。
+
+| 驗收項 | 修改前 `102cf66` | 修改後 `b0d0c6c` 的證據 |
+| --- | --- | --- |
+| 不同參照登記第二個 dataset 後檢索被拒 | `test_registering_with_another_ref_is_refused_and_keeps_retrieval_working` 失敗：登記成功，檢索拋出 `PermissionError`（多個 RAGFlow 實例或憑證邊界） | 同一測試通過：登記被拒，登記與稽核不變，檢索仍引用到文件 |
+| 停用的登記同樣比對；輪替後新參照成功、舊參照被拒 | `test_registration_compares_inactive_and_rotated_refs` 失敗：沒有拋出 `PermissionError` | 同一測試通過 |
+| 相同參照、不同據點、不同實例不受影響 | `test_registration_allows_same_ref_and_unrelated_scopes` 通過 | 同一測試通過 |
+| 登記與輪替並行，兩種先後順序，保留與略過據點命令鎖 | 未執行，測試隨修正加入 | `test_concurrent_registration_and_rotation_leave_one_ref` 四個組合都通過，只剩一種參照，沒有死結 |
+| 首次並行登記由據點命令鎖序列化 | 未執行，測試隨修正加入 | `test_first_registrations_are_serialized_by_store_command_lock` 通過 |
+| 唯一約束與專屬實例仍以原本的錯誤類型拒絕 | 通過 | `test_registration_allows_same_ref_and_unrelated_scopes` 內的三種 `UniqueViolation`，以及既有隔離測試都通過 |
+
+CI 的 PostgreSQL 測試（`pytest tests/db -v`）：
+
+| 執行 | SHA | 退出碼 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- | --- | --- |
+| 修改前，[run 51652200614](https://github.com/ajoe734/travel-ai-platform/actions/runs/51652200614) | `102cf664edd637896d34f88e167fcd80de626a09` | 1 | 1393 | 2（上表兩項） | 0 |
+| 修改後，[run 51652390553](https://github.com/ajoe734/travel-ai-platform/actions/runs/51652390553) | `b0d0c6c9c42cd08051d06dd7a346fe2ba0a74bad` | 0 | 1400 | 0 | 0 |
+
+修改後的同一次執行另跑 `pytest tests --ignore=tests/db`，7276 通過、0 失敗、0 略過。
+
+本機以 Python 3.12.3 執行。程式與測試和 `b0d0c6c` 相同，之後的提交只改文件。退出碼都是 0：
+
+| 命令 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- |
+| `pytest tests/full_v1/source_context/test_ragflow_sync_unit.py` | 51 | 0 | 0 |
+| `pytest tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` | 37 | 0 | 0 |
+| `pytest tests/test_ragflow_live_measurement.py` | 434 | 0 | 0 |
+| `python3 scripts/validate_repository.py` | 通過 | | |
+
+- 把 `ragflow_sync.py` 換回 `b31e16a` 後，同一份同步單元測試為 3 失敗、48 通過，三項都是沒有拋出 `PermissionError`。
+- 本機沒有 PostgreSQL。最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 

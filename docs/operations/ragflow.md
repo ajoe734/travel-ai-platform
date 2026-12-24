@@ -77,6 +77,7 @@
    - 傳入的是秘密的參照，**不是 API key 本身**。參照會寫入登記與稽核紀錄。
    - 它在同一交易內更新該據點在該實例的全部登記，包括已停用的，因為待撤回的文件仍要經停用的登記送出。
    - 不得以 SQL 直接修改 `credential_ref`。同一實例的登記若留有不同參照，檢索會拒絕查詢。
+   - 切換後，在該實例登記新的 dataset 必須使用新參照，舊參照會被拒絕。
    - 共用實例的每個據點都要各執行一次。
 3. **驗證。** 重新建立連接器，再完成一次查詢與一份文件的同步。沿用舊參照的連接器會被拒絕，不會送出請求。
 4. **刪除舊 key。** 確認使用同一把 key 的據點全部切換完成後，以建立該 key 的帳號呼叫 `DELETE /api/v1/system/tokens/{key}`。
@@ -101,6 +102,21 @@
 - 引擎前方的負載平衡器或代理也可能記錄網址路徑，沒有實測。
 
 若需遷移至不同實體端點（`base_url`），**禁止**原地修改既有 `base_url`；須先將舊 mapping 設為 `active = false` 並另建新 `instance_id`／`base_url` mapping，以確保既有 `WITHDRAW_PENDING` 撤回與重試仍精準送往原實體端點。
+
+### 登記 dataset 時的憑證參照
+
+同一據點在同一實例的全部登記必須使用同一個 `credential_ref`。`register_tenant_dataset` 會先比對既有登記，包括已停用的，任一筆不同就拒絕。不同據點共用同一實例，或同一據點使用不同實例時，可以使用不同參照。
+
+登記被拒時，既有登記維持原狀，也不寫入 `RAGFLOW_DATASET_REGISTER` 稽核。兩種錯誤的處理不同：
+
+| 回報 | 原因 | 處理 |
+| --- | --- | --- |
+| `PermissionError`：既有登記使用不同的 `credential_ref` | 傳入的參照與本據點在此實例的登記不一致，例如輪替後仍使用舊參照 | 以 `list_tenant_datasets(ctx, instance_id=instance_id, active_only=False)` 查看現有參照。應沿用時改傳現有參照；確實要更換時，先完成[參照輪替](#輪替-api-key)再登記 |
+| `UniqueViolation` | 參照比對已通過，但 dataset 已登記過、實例識別已綁定其他端點，或與專屬實例共用了實例、憑證參照或端點 | 停止並查明歸屬，不得換 `instance_id` 或參照再試 |
+
+- 參照比對在資料庫約束之前執行。兩種問題同時存在時，只會先看到 `PermissionError`。
+- 據點角色不是 `MANAGER` 時同樣回報 `PermissionError`，訊息為「據點角色不符」。
+- 舊資料的參照若已不一致，登記與輪替都會拒絕，**目前沒有正式的修復入口**，交開發處理。
 
 ### 更換 `RAGFLOW_CONNECTOR_KEY`
 
@@ -212,7 +228,7 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
      | 其他 `UNKNOWN` 或 `FAILED`（例如 `TIMEOUT`、`HTTP_502`、`HTTP_401`） | 查詢未確認，**不是查無** | 不登記也不重送，排除原因後重做第 2 步 |
 
   3. 至少隔 30 秒再查一次，仍為 `DATASET_NOT_FOUND` 才再呼叫一次 `create_dataset`。30 秒是量測採用的等待時間，不是正式時限；引擎忙碌時應等更久。成功後核對 `result.data["raw_data"]["name"]` 與要求的名稱完全相同，再重做第 2 步。名稱變成 `名稱(1)` 表示前一次請求其實已建立，多出的這個不要登記。
-  4. 以 `MANAGER` 身分呼叫 `register_tenant_dataset`，`embedding_model` 填入與第 2 步相同的完整名稱。資料庫回報唯一約束衝突（`UniqueViolation`）時，表示這個 dataset 已經登記過，停止並查明歸屬，不得換 `instance_id` 再試。
+  4. 以 `MANAGER` 身分呼叫 `register_tenant_dataset`，`embedding_model` 填入與第 2 步相同的完整名稱。`credential_ref` 必須與本據點在此實例的既有登記相同，否則回報 `PermissionError`。資料庫回報唯一約束衝突（`UniqueViolation`）時，停止並查明歸屬，不得換 `instance_id` 再試。兩者的差別見[第 3 節](#登記-dataset-時的憑證參照)。
   5. 登記後先匯入一份文件，確認 `INDEXED` 且查詢可引用。
 
   - 多出的空 dataset 由維運人員在引擎端移除。移除前確認它沒有文件，且 `ragflow_tenant_dataset` 沒有登記這個識別。正式連接器沒有刪除 dataset 的方法。
