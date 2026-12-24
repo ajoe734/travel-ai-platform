@@ -4,7 +4,8 @@
 只由 ``.github/workflows/ragflow-isolated-measurement.yml`` 手動觸發，禁止在開發／Supervisor VM
 執行會啟動容器的子命令。匯入與查詢一律經 ``services.source_context.ragflow_sync`` 與
 ``connectors.ragflow``。引擎本身的首次開通（註冊帳號、建立 API key）沒有對應的正式連接器，
-因此集中在 ``bootstrap_engine`` 一處，不用於匯入、索引或查詢。
+因此集中在 ``bootstrap_engine`` 一處，不用於匯入、索引或查詢。演練專用 dataset 的刪除同樣沒有正式連接器，
+只在 ``Travel.delete_datasets`` 直接呼叫引擎。
 
 語料、問句與相關性標註都是合成資料，執行前即提交。引擎的 chunk id 含隨機文件識別碼，無法事先標註，
 故相關性以文件為單位（``fragment_ref`` 固定為 ``document``），同一文件的後續片段計為重複並佔用名次。
@@ -47,6 +48,7 @@ from connectors.ragflow import (  # noqa: E402
     DatasetOverrideError,
     DocumentPayload,
     RagflowIngestionConnector,
+    SyncHttpRequest,
     TenantInstanceBoundary,
     UrllibRagflowTransport,
     UrllibSyncTransport,
@@ -173,22 +175,45 @@ PARSE_OUTCOME_DRILLS = {
         **_drill("workshop", "木工坊活動說明", "木工坊的材料費是多少？",
                  "木工坊每場材料費四百八十元，可完成一件小型木盒。", "木工坊每場最多十人，須年滿八歲。")},
 }
+# 程序在解析送出前後中斷。``received`` 同上，兩種情境的已提交紀錄都應停在 DISPATCHING。
+PARSE_INTERRUPTED_DRILLS = {
+    "interrupted_after_send": {
+        "fault": "caller_interrupted", "received": True, "withdraw_governance": False,
+        **_drill("canoe", "獨木舟體驗須知", "獨木舟體驗一次多少錢？",
+                 "獨木舟體驗每人六百五十元，全程約八十分鐘。", "參加者須會游泳並全程穿著救生衣。")},
+    "interrupted_before_send": {
+        "fault": "caller_interrupted_before_send", "received": False, "withdraw_governance": False,
+        **_drill("tailor", "旗袍租借說明", "租借旗袍可以穿幾個小時？",
+                 "旗袍租借每次以四小時為限，費用八百元。", "租借時須留下證件，歸還後退回。")},
+}
+# 演練專用的 dataset 名稱，與計分用的兩個租戶 dataset 分開。
+DATASET_LOOKUP_NAME = "ragflow-live-drill-lookup"
+DATASET_TIMEOUT_NAME = "ragflow-live-drill-create-timeout"
+DATASET_LOST_DRILL = {
+    "name": "ragflow-live-drill-create-lost",
+    **_drill("lantern", "天燈施放規定", "天燈施放要在幾點以前完成？",
+             "天燈施放須於晚間九點以前完成，每組限放一盞。", "風速過大時停止施放並全額退費。")}
 SUPPLEMENTARY_DOCUMENTS = (
     WITHDRAWAL_TIMEOUT_DRILL["document"], REJECTED_UPLOAD_DOCUMENT, *(item["document"] for item in (
         DELETE_TIMEOUT_DRILL, UPLOAD_TIMEOUT_DRILL, *UPLOAD_OUTCOME_DRILLS.values(), METADATA_TIMEOUT_DRILL,
-        PARSE_TIMEOUT_DRILL, PARSE_STATUS_DRILL, *PARSE_OUTCOME_DRILLS.values())))
+        PARSE_TIMEOUT_DRILL, PARSE_STATUS_DRILL, *PARSE_OUTCOME_DRILLS.values(),
+        *PARSE_INTERRUPTED_DRILLS.values(), DATASET_LOST_DRILL)))
 UNSUPPORTED_FILE_MESSAGE = "This type of file has not been supported yet!"
 REQUIRED_RESULTS = ("ingestion", "scoring", "isolation", "drill-update", "drill-withdrawal", "drill-outage",
                     "drill-withdrawal-timeout", "drill-rejected-upload", "drill-delete-timeout",
                     "drill-upload-timeout", "drill-upload-unknown", "drill-metadata-timeout", "drill-parse-timeout",
-                    "drill-parse-unknown", "drill-parse-status", "drill-restore")
+                    "drill-parse-unknown", "drill-parse-status", "drill-parse-interrupted", "drill-dataset-lookup",
+                    "drill-dataset-create-timeout", "drill-dataset-create-lost", "drill-restore")
 SYNC_TIMEOUT_SECONDS = 30.0
 # 只為縮短量測時間，不是正式時限。正式預設為 120 秒。
 MEASURED_UPLOAD_TIMEOUT_SECONDS = 10.0
 # 暫停期間收到的上傳可能在恢復後才執行。超過此時間仍查無文件，才判定引擎沒有收件。
 UPLOAD_SETTLE_SECONDS = 30.0
-# 同理，暫停期間送出的更新中繼資料與觸發解析，也要等過這段時間才判定引擎沒有執行。
+# 同理，暫停期間送出的更新中繼資料、觸發解析與建立 dataset，也要等過這段時間才判定引擎沒有執行。
 REQUEST_SETTLE_SECONDS = 30.0
+DATASETS_PATH = "/api/v1/datasets"
+CREATE_DATASET_REQUEST = ("POST", DATASETS_PATH)
+DATASET_QUERY_REQUEST = ("GET", DATASETS_PATH + "?name&page&page_size")
 DOCUMENTS_PATH = "/api/v1/datasets/{dataset}/documents"
 UPLOAD_REQUEST = ("POST", DOCUMENTS_PATH)
 DELETE_REQUEST = ("DELETE", DOCUMENTS_PATH)
@@ -1092,7 +1117,7 @@ class MissingDatasetTransport(RecordingRetrievalTransport):
 
 
 class CallerInterrupted(Exception):
-    """模擬呼叫端在請求送出後中斷。不是 ``OSError``，因此連接器不會攔截。"""
+    """模擬呼叫端在請求送出前後中斷。不是 ``OSError``，因此連接器不會攔截。"""
 
 
 def request_kind(request: Any) -> tuple[str, str]:
@@ -1125,14 +1150,20 @@ def _interrupt_caller(forward: Callable[[], Any]) -> Any:
     raise CallerInterrupted("量測端中止呼叫")
 
 
+def _interrupt_caller_before_send(_forward: Callable[[], Any]) -> Any:
+    raise CallerInterrupted("量測端在送出前中止呼叫")
+
+
 INJECTED_FAULTS = {"response_discarded": _discard_response, "request_withheld": _withhold_request,
-                   "caller_interrupted": _interrupt_caller}
+                   "caller_interrupted": _interrupt_caller,
+                   "caller_interrupted_before_send": _interrupt_caller_before_send}
 
 
 class SyncFaultTransport:
     """包住正式同步傳輸，只對第一個符合 ``target`` 的請求執行 ``action``，其餘原樣轉送。不帶參數時只記錄。
 
-    每次請求只記錄方法、路徑類別、是否送出、耗時、HTTP 狀態與引擎 ``code``，不記錄標頭、內容、識別碼或憑證。
+    每次請求只記錄方法、路徑類別、是否送出、耗時、HTTP 狀態、引擎 ``code`` 與 dataset 查詢的筆數，
+    不記錄標頭、內容、識別碼或憑證。
     """
 
     def __init__(self, target: tuple[str, str] | None = None, fault: str = "",
@@ -1157,6 +1188,9 @@ class SyncFaultTransport:
             finally:
                 call["seconds"] = round(time.monotonic() - started, 1)
             call.update(http_status=response.status_code, code=engine_code(response.body))
+            if kind == DATASET_QUERY_REQUEST and call["code"] == 0:
+                # 只記筆數，用來對照連接器捨棄了多少名稱不同的項目。
+                call["returned_rows"] = len(json.loads(response.body).get("data") or ())
             return response
 
         try:
@@ -1198,14 +1232,18 @@ def wire_facts(body: Any, secret_values: Sequence[str] = ()) -> dict[str, Any]:
         return {"code": None, "raw_chunk_count": None}
 
 
+def embedding_model() -> str:
+    return load_json(MODEL_PATH)["ragflow_embedding_model"]
+
+
 def provisioning_connector(api_key: str, *, dataset_id: str = "pending-provision", tenant: str = "north",
-                           timeout: float = 30.0) -> RagflowIngestionConnector:
+                           timeout: float = 30.0, transport: Any = None) -> RagflowIngestionConnector:
     return RagflowIngestionConnector(
         TenantInstanceBoundary(
             tenant_id=store_uuid(tenant), instance_id=INSTANCE_ID, dataset_id=dataset_id, base_url=BASE_URL,
             api_key=api_key, credential_ref=CREDENTIAL_REF, timeout_seconds=timeout,
         ),
-        transport=UrllibSyncTransport(),
+        transport=transport or UrllibSyncTransport(),
     )
 
 
@@ -1219,6 +1257,7 @@ class Travel:
         self.queries = {item["query_id"]: item for item in corpus["queries"]}
         self.key_by_source = {source_uuid(key): key for key in self.documents}
         self.datasets: dict[str, str] = {}
+        self.dataset_owners: dict[str, str] = {}
         self.remote_ids: dict[tuple[str, int], str] = {}
         self.approvals: dict[tuple[str, int], str] = {}
         self.stores: dict[str, dict[str, str]] = {}
@@ -1286,20 +1325,61 @@ class Travel:
                 timeout_seconds=SYNC_TIMEOUT_SECONDS, **limits,
             )
 
-    def register_dataset(self, tenant: str) -> None:
-        from services.source_context import ragflow_sync
+    def provisioner(self, tenant: str, transport: Any = None) -> RagflowIngestionConnector:
+        """登記前使用的連接器，只用來建立與查詢 dataset。"""
+        return provisioning_connector(self._resolver(CREDENTIAL_REF), tenant=tenant, transport=transport,
+                                      timeout=SYNC_TIMEOUT_SECONDS)
 
-        model = load_json(MODEL_PATH)["ragflow_embedding_model"]
-        result = provisioning_connector(self._resolver(CREDENTIAL_REF), tenant=tenant).create_dataset(
-            f"ragflow-live-{tenant}", embedding_model=model)
+    def register_dataset(self, tenant: str) -> None:
+        result = self.provisioner(tenant).create_dataset(f"ragflow-live-{tenant}", embedding_model=embedding_model())
         if result.status != "SUCCEEDED":
             raise MeasurementError(f"建立 {tenant} dataset 失敗: {result.status} {result.reason}")
         self.datasets[tenant] = result.data["raw_data"]["id"]
+        self.register(tenant, self.datasets[tenant])
+
+    def register(self, tenant: str, dataset_id: str) -> None:
+        from services.source_context import ragflow_sync
+
         with self.command(tenant) as (ctx, _):
             ragflow_sync.register_tenant_dataset(
-                ctx, instance_id=INSTANCE_ID, dataset_id=self.datasets[tenant], isolation_mode="DEDICATED_DATASET",
-                credential_ref=CREDENTIAL_REF, base_url=BASE_URL, embedding_model=model,
+                ctx, instance_id=INSTANCE_ID, dataset_id=dataset_id, isolation_mode="DEDICATED_DATASET",
+                credential_ref=CREDENTIAL_REF, base_url=BASE_URL, embedding_model=embedding_model(),
             )
+
+    def registered(self, tenant: str, dataset_id: str) -> bool:
+        from services.source_context import ragflow_sync
+
+        with self.command(tenant) as (ctx, _):
+            return bool(ragflow_sync.list_tenant_datasets(
+                ctx, instance_id=INSTANCE_ID, dataset_id=dataset_id, active_only=False))
+
+    def deactivate(self, tenant: str, dataset_id: str) -> None:
+        """停用登記。文件紀錄仍參照這個 dataset，因此不刪除資料列。"""
+        with self.command(tenant) as (ctx, _):
+            ctx.conn.execute(
+                "UPDATE ragflow_tenant_dataset SET active = %s"
+                " WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                (False, ctx.tenant, INSTANCE_ID, dataset_id))
+
+    def delete_datasets(self, dataset_ids: Sequence[str]) -> None:
+        """清除演練專用的 dataset。正式連接器沒有這項操作，因此直接呼叫引擎。"""
+        response = UrllibSyncTransport().send(SyncHttpRequest(
+            "DELETE", BASE_URL + DATASETS_PATH,
+            {"Authorization": f"Bearer {self._resolver(CREDENTIAL_REF)}", "Content-Type": "application/json"},
+            json.dumps({"ids": list(dataset_ids)}).encode("utf-8"), SYNC_TIMEOUT_SECONDS))
+        if engine_code(response.body) != 0:
+            raise MeasurementError(f"刪除演練 dataset 失敗: HTTP {response.status_code}")
+
+    @contextmanager
+    def using_dataset(self, tenant: str, dataset_id: str) -> Any:
+        """區塊內把該租戶的匯入與撤回改到另一個已登記的 dataset。"""
+        original = self.datasets[tenant]
+        self.dataset_owners |= {original: tenant, dataset_id: tenant}
+        self.datasets[tenant] = dataset_id
+        try:
+            yield
+        finally:
+            self.datasets[tenant] = original
 
     def _record_and_approve(self, document: Mapping[str, Any], payload: DocumentPayload, revision: int) -> str:
         from db.repository import approval_repository
@@ -1432,7 +1512,7 @@ class Travel:
         return outcome, transport
 
     def describe(self, outcome: Any, transport: RecordingRetrievalTransport) -> dict[str, Any]:
-        owners = {dataset: tenant for tenant, dataset in self.datasets.items()}
+        owners = self.dataset_owners | {dataset: tenant for tenant, dataset in self.datasets.items()}
         return {
             "status": outcome.status, "reason_code": outcome.reason_code, "retryable": outcome.retryable,
             "fallback_used": outcome.fallback_used, "isolation_breach": outcome.isolation_breach,
@@ -2315,14 +2395,19 @@ class Measurement:
             unmeasured_branches=["engine_did_not_receive" if received else "engine_received"], **facts,
         )
 
-    def drill_parse_unknown(self) -> dict[str, Any]:
-        """由量測端丟棄解析回應或攔下解析請求，重現引擎有收件與沒有收件兩種收斂路徑。"""
+    def _parse_outcomes(self, drills: Mapping[str, Mapping[str, Any]], committed_check: str,
+                        committed_as_expected: Callable[[Any, Mapping[str, Any]], bool],
+                        ) -> tuple[dict[str, bool], list[dict[str, Any]]]:
+        """逐一注入解析階段的故障並收斂。呼叫端中斷時沒有同步結果，``first_sync`` 為 ``None``。"""
         rows, checks = [], {}
-        for scenario, drill in PARSE_OUTCOME_DRILLS.items():
+        for scenario, drill in drills.items():
             document, fault = drill["document"], drill["fault"]
             transport = SyncFaultTransport(PARSE_REQUEST, fault, INJECTED_FAULTS[fault])
             connector = self.travel.connector(document["tenant"], transport=transport)
-            first = self.travel.ingest(document, connector=connector)
+            try:
+                first = self.travel.ingest(document, connector=connector)
+            except CallerInterrupted:
+                first = None
             committed = self.travel.sync_record(document["key"], fields=PARSE_FIELDS)
             parses = transport.matching(PARSE_REQUEST)
             injected = transport.faults() == [fault] and len(parses) == 1 and parses[0]["sent"] is drill["received"] \
@@ -2330,18 +2415,40 @@ class Measurement:
             received, converged, facts = self._converge_parse(
                 drill, transport, connector, withdraw_governance=drill["withdraw_governance"])
             found = {"fault_injected_as_declared": injected,
-                     "committed_as_unknown": self._parse_left_unknown(first, committed),
+                     committed_check: committed_as_expected(first, committed),
                      "engine_receipt_as_expected": received is drill["received"], **converged}
             checks |= {f"{scenario}.{name}": ok for name, ok in found.items()}
             rows.append({"scenario": scenario, "fault": fault, "document": document["key"], "first_sync": first,
                          "committed_record": committed, **facts})
+        return checks, rows
+
+    @staticmethod
+    def _unmeasured_resyncs(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+        reasons = {resync["sync_reason"] for row in rows for resync in row["resyncs"]}
+        return [f"resync:{reason}" for reason in ("PARSE_ALREADY_RUNNING", "PARSE_ALREADY_DONE")
+                if reason not in reasons]
+
+    def drill_parse_unknown(self) -> dict[str, Any]:
+        """由量測端丟棄解析回應或攔下解析請求，重現引擎有收件與沒有收件兩種收斂路徑。"""
+        checks, rows = self._parse_outcomes(
+            PARSE_OUTCOME_DRILLS, "committed_as_unknown",
+            lambda sync, committed: sync is not None and self._parse_left_unknown(sync, committed))
         checks["all_scenarios_checked"] = {row["scenario"] for row in rows} == {
             "response_lost", "never_received", "never_received_source_withdrawn"}
-        reasons = {resync["sync_reason"] for row in rows for resync in row["resyncs"]}
-        return verdict(
-            checks, drill="parse-unknown", evidence_kind=INJECTED, checked_count=len(rows), rows=rows,
-            unmeasured_branches=[f"resync:{reason}" for reason in ("PARSE_ALREADY_RUNNING", "PARSE_ALREADY_DONE")
-                                 if reason not in reasons])
+        return verdict(checks, drill="parse-unknown", evidence_kind=INJECTED, checked_count=len(rows), rows=rows,
+                       unmeasured_branches=self._unmeasured_resyncs(rows))
+
+    def drill_parse_interrupted(self) -> dict[str, Any]:
+        """由量測端在解析送出前後中止呼叫，紀錄停在 DISPATCHING。不得重送解析，沒有送達時停住是預期結果。"""
+        checks, rows = self._parse_outcomes(
+            PARSE_INTERRUPTED_DRILLS, "committed_as_dispatching",
+            lambda sync, committed: sync is None and committed == {
+                "upload_state": "UPLOADED", "index_state": "LAGGING", "metadata_synced": True,
+                "parse_state": "DISPATCHING", "parse_attempt": 1})
+        checks["all_scenarios_checked"] = {row["scenario"] for row in rows} == {
+            "interrupted_after_send", "interrupted_before_send"}
+        return verdict(checks, drill="parse-interrupted", evidence_kind=INJECTED, checked_count=len(rows), rows=rows,
+                       unmeasured_branches=self._unmeasured_resyncs(rows))
 
     def drill_parse_status(self) -> dict[str, Any]:
         """正常同步時，在觸發解析的前後取樣 ``ingestion_status``。沒有取樣到的狀態標為未量測，不推定不存在。"""
@@ -2382,6 +2489,227 @@ class Measurement:
                                    if name not in seen["after_trigger"])],
             cleanup=cleanup, **requests,
         )
+
+    # --- 建立 dataset ---
+
+    @contextmanager
+    def _drill_datasets(self, tenant: str, *names: str) -> Any:
+        """演練專用的 dataset。離開區塊時（包括例外）一律停用登記並從引擎刪除，結果寫入 ``cleanup``。
+
+        ``known`` 由演練填入已取得的識別與名稱；沒有取得識別的 dataset 依 ``names`` 查出。
+        """
+        scratch: dict[str, Any] = {"known": {}, "cleanup": None}
+        try:
+            yield scratch
+        finally:
+            self.stack.wait_engine()
+            known = dict(scratch["known"])
+            lookup = self.travel.provisioner(tenant).find_datasets_by_name
+            for name in names:
+                # 查詢未確認時仍先刪除已知的項目；刪除後的查詢同樣無法確認，因此不會判定為已清除。
+                known |= {item["dataset_id"]: name for item in lookup(name).data.get("datasets", ())}
+            registered = [dataset_id for dataset_id in known if self.travel.registered(tenant, dataset_id)]
+            for dataset_id in registered:
+                self.travel.deactivate(tenant, dataset_id)
+            if known:
+                self.travel.delete_datasets(list(known))
+            after = {name: lookup(name).reason for name in dict.fromkeys((*names, *known.values()))}
+            scratch["cleanup"] = {
+                "deleted_datasets": len(known), "deactivated_registrations": len(registered), "lookup_after": after,
+                "all_removed": all(reason == "DATASET_NOT_FOUND" for reason in after.values())}
+
+    def _dataset_facts(self, result: Any) -> dict[str, Any]:
+        """查詢或接回結果的可留存版本。不含 dataset 識別。"""
+        datasets = result.data.get("datasets")
+        return {"status": result.status, "reason": engine_message(result.reason, self.state.secret_values()),
+                "retryable": result.retryable, **({} if datasets is None else {"datasets": [
+                    {key: value for key, value in item.items() if key != "dataset_id"} for item in datasets]})}
+
+    def _created_facts(self, result: Any) -> tuple[str | None, dict[str, Any]]:
+        """建立結果。回應沒有識別時視為未取得 dataset。"""
+        raw = result.data.get("raw_data")
+        row = raw if isinstance(raw, Mapping) else {}
+        return row.get("id"), {**self._dataset_facts(result), "http_status": result.http_status,
+                               "returned_name": row.get("name"), "returned_embedding_model": row.get("embedding_model")}
+
+    @staticmethod
+    def _answers(result: Any, reason: str, *dataset_ids: str | None) -> bool:
+        return (result.status, result.reason) == ("SUCCEEDED", reason) \
+            and [item["dataset_id"] for item in result.data["datasets"]] == list(dataset_ids)
+
+    def drill_dataset_lookup(self) -> dict[str, Any]:
+        """依名稱查詢存在與不存在的 dataset，並實測同名重複建立時引擎的回應。不注入故障，也不登記。"""
+        tenant, name, model = "north", DATASET_LOOKUP_NAME, embedding_model()
+        transport = SyncFaultTransport()
+        connector = self.travel.provisioner(tenant, transport)
+        with self._drill_datasets(tenant, name, f"{name}(1)") as scratch:
+            absent = connector.find_datasets_by_name(name)
+            original, first = self._created_facts(connector.create_dataset(name, embedding_model=model))
+            if not original:
+                raise MeasurementError(f"建立演練 dataset 失敗: {first['reason']}")
+            scratch["known"][original] = name
+            found = connector.find_datasets_by_name(name)
+            resolved = connector.resolve_created_dataset(name, embedding_model=model)
+            other_model = connector.resolve_created_dataset(name, embedding_model="unrelated-model@Builtin")
+            other_case = connector.find_datasets_by_name(name.upper())
+            # 計分用的 dataset 名稱都以此開頭，部分相符不得回傳。
+            partial = connector.find_datasets_by_name("ragflow-live")
+            repeated = connector.create_dataset(name, embedding_model=model)
+            duplicate, second = self._created_facts(repeated)
+            returned = second["returned_name"]
+            if duplicate:
+                scratch["known"][duplicate] = returned or name
+            after = connector.find_datasets_by_name(name)
+            resolved_after = connector.resolve_created_dataset(name, embedding_model=model)
+            renamed = connector.find_datasets_by_name(returned) if returned and returned != name else None
+        if repeated.status == "FAILED":
+            outcome = "rejected"
+        elif repeated.status == "SUCCEEDED" and duplicate and duplicate != original:
+            outcome = "renamed" if renamed else "same_name_created"
+        else:
+            outcome = "unconfirmed"
+        ambiguous = outcome == "same_name_created"
+        checks = {
+            "absent_name_is_confirmed": self._answers(absent, "DATASET_NOT_FOUND"),
+            "existing_name_found_once": first["returned_name"] == name
+            and self._answers(found, "DATASET_FOUND", original),
+            "unique_match_resolved": resolved.status == "SUCCEEDED" and resolved.data["dataset_id"] == original,
+            "other_model_refused": (other_model.status, other_model.reason) == ("FAILED", "EMBEDDING_MODEL_MISMATCH"),
+            "other_case_not_matched": self._answers(other_case, "DATASET_NOT_FOUND"),
+            "partial_name_not_matched": self._answers(partial, "DATASET_NOT_FOUND"),
+            "duplicate_outcome_confirmed": outcome != "unconfirmed",
+            # 引擎若允許同名，名稱不再唯一，必須拒絕接回；否則原名稱仍只對應原本的 dataset。
+            "duplicate_never_resolved": (resolved_after.status, resolved_after.reason)
+            == ("FAILED", "DATASET_NAME_AMBIGUOUS") if ambiguous
+            else resolved_after.data.get("dataset_id") == original and self._answers(after, "DATASET_FOUND", original),
+            "renamed_duplicate_found_by_returned_name": renamed is None
+            or self._answers(renamed, "DATASET_FOUND", duplicate),
+            "each_create_sent_once": len(transport.matching(CREATE_DATASET_REQUEST)) == 2,
+            "datasets_removed": scratch["cleanup"]["all_removed"],
+        }
+        return verdict(
+            checks, drill="dataset-lookup", evidence_kind=NO_FAULT, checked_count=1, name=name,
+            lookups={label: self._dataset_facts(item) for label, item in (
+                ("absent", absent), ("existing", found), ("resolved", resolved), ("other_model", other_model),
+                ("other_case", other_case), ("partial_name", partial), ("after_duplicate", after),
+                ("resolved_after_duplicate", resolved_after),
+                *((("returned_name", renamed),) if renamed else ()))},
+            first_create=first, duplicate_create=second, duplicate_outcome=outcome, cleanup=scratch["cleanup"],
+            unmeasured_branches=[f"duplicate:{item}" for item in ("renamed", "rejected", "same_name_created")
+                                 if item != outcome], **transport.evidence())
+
+    def drill_dataset_create_timeout(self) -> dict[str, Any]:
+        """建立請求送出前暫停引擎，由真實連線等到逾時。引擎是否建立不由量測端決定，兩種結果分別依維運步驟判定。"""
+        tenant, name, model = "north", DATASET_TIMEOUT_NAME, embedding_model()
+        with self._drill_datasets(tenant, name, f"{name}(1)") as scratch:
+            with self._engine_paused_on_request() as pause:
+                transport = SyncFaultTransport(CREATE_DATASET_REQUEST, "engine_paused_before_send", pause)
+                connector = self.travel.provisioner(tenant, transport)
+                absent = connector.find_datasets_by_name(name)
+                _, first = self._created_facts(connector.create_dataset(name, embedding_model=model))
+                during = connector.find_datasets_by_name(name)
+            timed_out = self._really_timed_out(transport.matching(CREATE_DATASET_REQUEST), SYNC_TIMEOUT_SECONDS)
+            recovery = self.stack.wait_engine()
+            answers: list[Any] = []
+
+            def lookup() -> str:
+                answers.append(connector.find_datasets_by_name(name))
+                return answers[-1].reason
+
+            samples = self._sample("reason", lookup, ("DATASET_FOUND", "DATASET_NAME_AMBIGUOUS"),
+                                   REQUEST_SETTLE_SECONDS)
+            confirmed = all(item.status == "SUCCEEDED" for item in answers)
+            created = samples[-1]["reason"] == "DATASET_FOUND"
+            recreated, second = None, None
+            if confirmed and samples[-1]["reason"] == "DATASET_NOT_FOUND":
+                # 依維運手冊：持續查無才由維運人員決定另送一次。這不是連接器的自動重送。
+                recreated, second = self._created_facts(connector.create_dataset(name, embedding_model=model))
+                if recreated:
+                    scratch["known"][recreated] = second["returned_name"] or name
+            resolved = connector.resolve_created_dataset(name, embedding_model=model)
+        creates = len(transport.matching(CREATE_DATASET_REQUEST))
+        checks = {
+            "absent_before_create": self._answers(absent, "DATASET_NOT_FOUND"),
+            "create_really_timed_out": timed_out and (first["status"], first["reason"]) == ("UNKNOWN", "TIMEOUT"),
+            "lookup_during_outage_unconfirmed": (during.status, during.reason) == ("UNKNOWN", "TIMEOUT"),
+            "lookup_confirmed_after_recovery": confirmed,
+            "resolved_after_recovery": resolved.status == "SUCCEEDED" and (
+                created or (second is not None and second["returned_name"] == name
+                            and resolved.data["dataset_id"] == recreated)),
+            "create_requests_as_expected": creates == (1 if created else 2),
+            "datasets_removed": scratch["cleanup"]["all_removed"],
+        }
+        return verdict(
+            checks, drill="dataset-create-timeout", evidence_kind=REAL_TIMEOUT, checked_count=1, name=name,
+            timeout_seconds=SYNC_TIMEOUT_SECONDS, create=first, recovery_seconds=recovery, engine_created=created,
+            lookups={"before": self._dataset_facts(absent), "during_outage": self._dataset_facts(during),
+                     "after_recovery": self._dataset_facts(answers[-1])},
+            lookup_samples=samples, operator_create=second, resolved=self._dataset_facts(resolved),
+            cleanup=scratch["cleanup"],
+            unmeasured_branches=["engine_did_not_create" if created else "engine_created"], **transport.evidence())
+
+    def _other_tenant_refused(self, tenant: str, dataset_id: str) -> dict[str, Any]:
+        """以另一個租戶登記同一個 dataset，必須被資料庫的唯一約束拒絕。"""
+        error = None
+        try:
+            self.travel.register(tenant, dataset_id)
+        except Exception as exc:  # noqa: BLE001 - 錯誤類型本身就是證據
+            error = type(exc).__name__
+        return {"error": error, "registered": self.travel.registered(tenant, dataset_id)}
+
+    def drill_dataset_create_lost(self) -> dict[str, Any]:
+        """引擎建立完成後由量測端丟棄回應，依名稱接回同一個 dataset，登記後匯入文件並查詢引用。"""
+        name, document, text = (DATASET_LOST_DRILL[key] for key in ("name", "document", "query"))
+        key, tenant, model = document["key"], document["tenant"], embedding_model()
+        created: list[str] = []
+
+        def discard(forward: Callable[[], Any]) -> Any:
+            def remember() -> None:
+                row = json.loads(forward().body).get("data")
+                created.extend([row["id"]] if isinstance(row, Mapping) else [])
+
+            return INJECTED_FAULTS["response_discarded"](remember)
+
+        # 整個情境共用同一個傳輸，建立請求的次數才完整。
+        transport = SyncFaultTransport(CREATE_DATASET_REQUEST, "response_discarded", discard)
+        connector = self.travel.provisioner(tenant, transport)
+        with self._drill_datasets(tenant, name, f"{name}(1)") as scratch:
+            absent = connector.find_datasets_by_name(name)
+            _, first = self._created_facts(connector.create_dataset(name, embedding_model=model))
+            scratch["known"] |= dict.fromkeys(created, name)
+            found = connector.find_datasets_by_name(name)
+            resolved = connector.resolve_created_dataset(name, embedding_model=model)
+            if resolved.status != "SUCCEEDED":
+                raise MeasurementError(f"無法接回 dataset: {resolved.reason}")
+            dataset_id = resolved.data["dataset_id"]
+            self.travel.register(tenant, dataset_id)
+            refused = self._other_tenant_refused("south", dataset_id)
+            with self.travel.using_dataset(tenant, dataset_id):
+                ingested = self.travel.ingest(document, connector=self.travel.connector(tenant, transport=transport))
+                record, result = self.travel.sync_record(key), self.search(tenant, text)
+                removed, cleanup = self._clear_version(DATASET_LOST_DRILL)
+            registered = self.travel.registered(tenant, dataset_id)
+        creates = transport.matching(CREATE_DATASET_REQUEST)
+        checks = {
+            "absent_before_create": self._answers(absent, "DATASET_NOT_FOUND"),
+            "fault_injected_as_declared": transport.faults() == ["response_discarded"] and len(created) == 1
+            and creates[0]["sent"] and creates[0].get("code") == 0
+            and (first["status"], first["reason"]) == ("UNKNOWN", "TIMEOUT"),
+            "same_dataset_resolved": self._answers(found, "DATASET_FOUND", *created) and created == [dataset_id],
+            "registered_once_for_owner": registered,
+            "other_tenant_refused": (refused["error"] or "").endswith("UniqueViolation") and not refused["registered"],
+            "document_indexed_and_cited": ingested["index_state"] == record["index_state"] == "INDEXED"
+            and hits_for(result, key) > 0,
+            "create_requested_once": len(creates) == 1,
+            "document_removed": removed,
+            "datasets_removed": scratch["cleanup"]["all_removed"],
+        }
+        return verdict(
+            checks, drill="dataset-create-lost", evidence_kind=INJECTED, checked_count=1, name=name, document=key,
+            create=first, lookups={"before": self._dataset_facts(absent), "after": self._dataset_facts(found)},
+            resolved=self._dataset_facts(resolved), other_tenant_registration=refused, ingested=ingested,
+            record=record, hits=hits_for(result, key), document_cleanup=cleanup, cleanup=scratch["cleanup"],
+            **transport.evidence())
 
     def _volume_path(self, volume: str) -> str:
         return run("docker", "volume", "inspect", "--format", "{{.Mountpoint}}", f"{PROJECT}_{volume}").strip()
@@ -2563,6 +2891,10 @@ class Measurement:
             ("drill-parse-timeout", self.drill_parse_timeout),
             ("drill-parse-unknown", self.drill_parse_unknown),
             ("drill-parse-status", self.drill_parse_status),
+            ("drill-parse-interrupted", self.drill_parse_interrupted),
+            ("drill-dataset-lookup", self.drill_dataset_lookup),
+            ("drill-dataset-create-timeout", self.drill_dataset_create_timeout),
+            ("drill-dataset-create-lost", self.drill_dataset_create_lost),
             ("drill-restore", self.drill_restore),
         ]
         for name, phase in phases:

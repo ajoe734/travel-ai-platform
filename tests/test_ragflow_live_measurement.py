@@ -600,11 +600,13 @@ class V110Engine:
     """保存文件狀態的假引擎，取代真實連線。連接器與 ``ragflow_sync`` 都是正式程式。
 
     回應格式與錯誤訊息比照 ``v1.1.0``：查無檔名回 ``code`` 102，重複上傳改名為 ``檔名(1)``。
+    dataset 依名稱查詢不分大小寫，查無時回空清單，同名重複建立也會改名。
     """
 
     def __init__(self, clock, **faults):
         self.clock, self.faults = clock, faults
         self.docs, self.queued, self.log, self.progress = {}, [], [], {}
+        self.datasets = {"ds-north": self.dataset("ragflow-live-north"), "ds-south": self.dataset("ragflow-live-south")}
         self.paused = False
 
     def control(self, action, service):
@@ -629,8 +631,41 @@ class V110Engine:
         return SyncHttpResponse(200, json.dumps(
             {"code": 0, "data": data} if message is None else {"code": 102, "message": message}).encode())
 
+    def dataset(self, name):
+        return {"name": name, "embedding_model": self.faults.get("listed_model", live.embedding_model())}
+
+    def handle_datasets(self, request):
+        if request.method == "GET":
+            [name] = parse_qs(urlsplit(request.url).query)["name"]
+            if self.faults.get("lookup_fails") and "unpause" in self.log:
+                return SyncHttpResponse(502, b"<html>")
+            return self.reply([
+                {"id": key, "document_count": 0, **row} for key, row in self.datasets.items()
+                if (row["name"].lower() == name.lower() or (self.faults.get("matches_partial_name")
+                                                           and row["name"].startswith(name)))
+                and not self.faults.get("lookup_misses")])
+        body = json.loads(request.body)
+        if request.method == "DELETE":
+            for key in () if self.faults.get("keeps_datasets") else body["ids"]:
+                del self.datasets[key]
+                self.docs = {doc_id: doc for doc_id, doc in self.docs.items() if doc["dataset_id"] != key}
+            return self.reply({"success_count": len(body["ids"])})
+        assert request.method == "POST"
+        if self.faults.get("create_rejected"):
+            return self.reply(message="denied")
+        name, taken = body["name"], {row["name"].lower() for row in self.datasets.values()}
+        if name.lower() in taken and self.faults.get("duplicate") == "rejected":
+            return self.reply(message=f"dataset name '{name}' already exists")
+        if name.lower() in taken and self.faults.get("duplicate") != "same_name":
+            name += "(1)"
+        key = "ds-" + uuid4().hex
+        self.datasets[key] = self.dataset(name)
+        return self.reply({"id": key, **self.datasets[key]})
+
     def handle(self, request):
         url = urlsplit(request.url)
+        if url.path == live.DATASETS_PATH:
+            return self.handle_datasets(request)
         tail = url.path.split("/documents")[-1].strip("/")
         if request.method == "POST" and url.path.endswith("/chunks"):
             if self.faults.get("parse_rejected"):
@@ -649,7 +684,7 @@ class V110Engine:
                 name = "(1).".join(name.rsplit(".", 1))
             doc_id = uuid4().hex
             self.docs[doc_id] = {
-                "id": doc_id, "dataset_id": "ds-north", "name": name, "size": size, "chunk_count": 1, "status": "1",
+                "id": doc_id, "dataset_id": url.path.split("/")[4], "name": name, "size": size, "chunk_count": 1, "status": "1",
                 "ingestion_status": self.faults.get("unparsed_status", "UNSTART"), "meta_fields": {}}
             return self.reply([self.docs[doc_id]])
         if request.method == "GET":
@@ -695,9 +730,9 @@ class OfflineTravel(live.Travel):
         self.faults, self.db = faults, _FakeDb()
         self.state.add_secret("RAGFLOW_API_KEY", "offline-key")
         self.datasets = {"north": "ds-north"}
-        store = live.store_uuid("north")
-        self.stores = {"north": {"store": store}}
-        self.db.roles[store, "actor"] = "MANAGER"
+        self.stores = {tenant: {"store": live.store_uuid(tenant)} for tenant in ("north", "south")}
+        for store in self.stores.values():
+            self.db.roles[store["store"], "actor"] = "MANAGER"
         self.session = _FakeStoreSession(self.db, "actor")
         with self.command("north") as (ctx, _):
             ragflow_sync.register_tenant_dataset(
@@ -757,7 +792,8 @@ def run_timeout_drill(tmp_path, monkeypatch, name, **faults):
         [key] = [item["document"]["key"] for item in
                  (live.DELETE_TIMEOUT_DRILL, live.UPLOAD_TIMEOUT_DRILL, *live.UPLOAD_OUTCOME_DRILLS.values(),
                   live.METADATA_TIMEOUT_DRILL, live.PARSE_TIMEOUT_DRILL, live.PARSE_STATUS_DRILL,
-                  *live.PARSE_OUTCOME_DRILLS.values())
+                  *live.PARSE_OUTCOME_DRILLS.values(), *live.PARSE_INTERRUPTED_DRILLS.values(),
+                  live.DATASET_LOST_DRILL)
                  if item["query"] == text]
         states = {revision: row["index_state"] for (_, source_id, revision), row
                   in travel.db.committed_doc_syncs.items() if source_id == live.source_uuid(key)}
@@ -1153,6 +1189,201 @@ def test_parse_status_drill_rejects_each_defect(tmp_path, monkeypatch, faults, f
     assert actual == failed and result["result"] == "failed"
 
 
+# --- 解析送出前後中斷 ---
+
+
+AFTER_SEND, BEFORE_SEND = live.PARSE_INTERRUPTED_DRILLS
+
+
+def test_parse_interrupted_drill_never_resends_the_parse(tmp_path, monkeypatch):
+    result, failed, engine, _ = run_timeout_drill(
+        tmp_path, monkeypatch, "drill_parse_interrupted", after_parse=["RUNNING", "RUNNING", "COMPLETED"])
+    assert result["result"] == "passed" and not failed
+    assert result["evidence_kind"] == live.INJECTED and result["checked_count"] == 2
+    rows = {row["scenario"]: row for row in result["rows"]}
+    assert {name: (row["fault"], row["outcome"], row["request_counts"][PARSE]) for name, row in rows.items()} == {
+        AFTER_SEND: ("caller_interrupted", "converged", {"attempted": 1, "sent": 1}),
+        BEFORE_SEND: ("caller_interrupted_before_send", "stuck_unknown", {"attempted": 1, "sent": 0})}
+    for row in rows.values():
+        assert row["first_sync"] is None and row["committed_record"] == {**STUCK_RECORD, "parse_state": "DISPATCHING"}
+    recovery = rows[BEFORE_SEND]["recovery"]
+    assert recovery["new_revision"] == 2 and recovery["hits"] == 1 and sent(recovery)[PARSE] == 1
+    assert "pause" not in engine.log and not engine.docs
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"record": {"parse_state": "UNKNOWN"}},
+     {f"{name}.committed_as_dispatching" for name in live.PARSE_INTERRUPTED_DRILLS}
+     | {f"{name}.recovery_new_version_cited" for name in live.PARSE_INTERRUPTED_DRILLS}
+     | {f"{AFTER_SEND}.resync_converged_and_cited"}),
+    ({"resync_parses_again": True}, {f"{name}.{check}" for name in live.PARSE_INTERRUPTED_DRILLS
+                                     for check in ("resync_queried_engine_first", "parse_requested_once")}
+     | {f"{BEFORE_SEND}.reported_as_stuck"}),
+    ({"after_parse": ["FAILED"]},
+     {f"{AFTER_SEND}.resync_converged_and_cited", f"{BEFORE_SEND}.recovery_new_version_cited"}),
+])
+def test_parse_interrupted_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_parse_interrupted", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+@pytest.mark.parametrize("missing", live.PARSE_INTERRUPTED_DRILLS)
+def test_parse_interrupted_drill_requires_every_scenario(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(live, "PARSE_INTERRUPTED_DRILLS", {
+        name: item for name, item in live.PARSE_INTERRUPTED_DRILLS.items() if name != missing})
+    _, failed, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_parse_interrupted")
+    assert failed == {"all_scenarios_checked"}
+
+
+# --- 建立 dataset ---
+
+
+CREATE = f"POST {live.DATASETS_PATH}"
+LOST_DATASET_KEY = live.DATASET_LOST_DRILL["document"]["key"]
+
+
+def assert_scored_datasets_untouched(result, engine, travel):
+    """計分用的 dataset 還在，演練用的已從引擎刪除、登記已停用，證據不含識別。"""
+    assert set(engine.datasets) == {"ds-north", "ds-south"} and travel.datasets == {"north": "ds-north"}
+    active = [key[2] for key, row in travel.db.datasets.items() if row["active"]]
+    assert active == ["ds-north"] and not engine.paused
+    assert not re.search(r"ds-(north|south|[0-9a-f]{32})", json.dumps(result))
+
+
+def test_dataset_lookup_drill_records_the_renamed_duplicate(tmp_path, monkeypatch):
+    result, failed, engine, travel = run_timeout_drill(tmp_path, monkeypatch, "drill_dataset_lookup")
+    assert result["result"] == "passed" and not failed and result["evidence_kind"] == live.NO_FAULT
+    assert result["duplicate_outcome"] == "renamed"
+    assert result["duplicate_create"]["returned_name"] == f"{live.DATASET_LOOKUP_NAME}(1)"
+    assert result["unmeasured_branches"] == ["duplicate:rejected", "duplicate:same_name_created"]
+    assert result["lookups"]["absent"]["reason"] == result["lookups"]["other_case"]["reason"] == "DATASET_NOT_FOUND"
+    # 引擎不分大小寫而回傳一筆，連接器捨棄。
+    assert [call.get("returned_rows") for call in result["requests"] if call["method"] == "GET"] == [
+        0, 1, 1, 1, 1, 0, 1, 1, 1]
+    assert result["cleanup"]["deleted_datasets"] == 2 and result["cleanup"]["deactivated_registrations"] == 0
+    assert_scored_datasets_untouched(result, engine, travel)
+
+
+@pytest.mark.parametrize("duplicate,outcome", [("rejected", "rejected"), ("same_name", "same_name_created")])
+def test_dataset_lookup_drill_reports_other_duplicate_outcomes(tmp_path, monkeypatch, duplicate, outcome):
+    result, failed, engine, travel = run_timeout_drill(
+        tmp_path, monkeypatch, "drill_dataset_lookup", duplicate=duplicate)
+    assert not failed and result["duplicate_outcome"] == outcome
+    assert f"duplicate:{outcome}" not in result["unmeasured_branches"]
+    ambiguous = outcome == "same_name_created"
+    assert result["lookups"]["resolved_after_duplicate"]["reason"] == ("DATASET_NAME_AMBIGUOUS" if ambiguous else "OK")
+    assert_scored_datasets_untouched(result, engine, travel)
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"listed_model": "BAAI/bge-m3@default@Builtin"}, {"unique_match_resolved", "duplicate_never_resolved"}),
+    ({"lookup_misses": True}, {"existing_name_found_once", "unique_match_resolved", "other_model_refused",
+                               "duplicate_never_resolved", "renamed_duplicate_found_by_returned_name"}),
+    ({"keeps_datasets": True}, {"datasets_removed"}),
+])
+def test_dataset_lookup_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_dataset_lookup", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+def test_dataset_lookup_drill_never_returns_partial_matches(tmp_path, monkeypatch):
+    result, failed, _, _ = run_timeout_drill(
+        tmp_path, monkeypatch, "drill_dataset_lookup", matches_partial_name=True)
+    assert not failed and "ragflow-live-south" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("created", [False, True])
+def test_dataset_create_timeout_drill_follows_the_operating_steps(tmp_path, monkeypatch, created):
+    result, failed, engine, travel = run_timeout_drill(
+        tmp_path, monkeypatch, "drill_dataset_create_timeout", runs_late=created)
+    assert result["result"] == "passed" and not failed and result["evidence_kind"] == live.REAL_TIMEOUT
+    assert engine.log[:5] == ["GET", "pause", "POST", "GET", "unpause"]
+    assert result["create"]["reason"] == result["lookups"]["during_outage"]["reason"] == "TIMEOUT"
+    assert result["engine_created"] is created
+    assert result["unmeasured_branches"] == ["engine_did_not_create" if created else "engine_created"]
+    if created:
+        assert sent(result)[CREATE] == 1 and result["operator_create"] is None
+    else:
+        assert result["lookup_samples"][0]["last_seconds"] >= live.REQUEST_SETTLE_SECONDS
+        assert sent(result)[CREATE] == 2 and result["operator_create"]["returned_name"] == live.DATASET_TIMEOUT_NAME
+    assert_scored_datasets_untouched(result, engine, travel)
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"waits": 0.0}, {"create_really_timed_out"}),
+    ({"pause_ignored": True}, {"create_really_timed_out", "lookup_during_outage_unconfirmed"}),
+    # 恢復後仍無法確認時，不得當成查無而再次建立。
+    ({"lookup_fails": True}, {"lookup_confirmed_after_recovery", "resolved_after_recovery",
+                              "create_requests_as_expected", "datasets_removed"}),
+    ({"listed_model": "other@Builtin"}, {"resolved_after_recovery"}),
+    ({"runs_late": True, "keeps_datasets": True}, {"datasets_removed"}),
+])
+def test_dataset_create_timeout_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, engine, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_dataset_create_timeout", **faults)
+    assert actual == failed and result["result"] == "failed" and not engine.paused
+    if "lookup_fails" in faults:
+        assert sent(result)[CREATE] == 1 and result["operator_create"] is None
+
+
+def test_dataset_create_lost_drill_registers_the_same_dataset_once(tmp_path, monkeypatch):
+    result, failed, engine, travel = run_timeout_drill(tmp_path, monkeypatch, "drill_dataset_create_lost")
+    assert result["result"] == "passed" and not failed and result["evidence_kind"] == live.INJECTED
+    assert result["create"] == {"status": "UNKNOWN", "reason": "TIMEOUT", "retryable": True, "http_status": None,
+                                "returned_name": None, "returned_embedding_model": None}
+    assert result["request_counts"][CREATE] == {"attempted": 1, "sent": 1} and result["hits"] == 1
+    assert result["other_tenant_registration"] == {"error": "_FakeUniqueViolation", "registered": False}
+    assert result["cleanup"]["deactivated_registrations"] == 1 and "pause" not in engine.log
+    assert travel.row(LOST_DATASET_KEY)["dataset_id"] not in ("ds-north", "ds-south")
+    assert_scored_datasets_untouched(result, engine, travel)
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"never_found": True}, {"document_indexed_and_cited"}),
+    ({"after_parse": ["FAILED"]}, {"document_indexed_and_cited"}),
+    ({"keeps_deleted": True}, {"document_removed"}),
+    ({"keeps_datasets": True}, {"datasets_removed"}),
+])
+def test_dataset_create_lost_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_dataset_create_lost", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+def test_dataset_create_lost_drill_requires_the_database_to_refuse_other_tenants(tmp_path, monkeypatch):
+    monkeypatch.setattr(OfflineTravel, "register", lambda self, tenant, dataset_id, _call=live.Travel.register: (
+        _call(self, tenant, dataset_id) if tenant == "north" else None))
+    result, failed, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_dataset_create_lost")
+    assert failed == {"other_tenant_refused"} and result["result"] == "failed"
+
+
+@pytest.mark.parametrize("faults", [
+    {"listed_model": "other@Builtin"}, {"lookup_misses": True}, {"create_rejected": True}])
+def test_dataset_create_lost_drill_never_registers_an_unresolved_dataset(tmp_path, monkeypatch, faults):
+    registered = []
+    monkeypatch.setattr(OfflineTravel, "register", lambda self, *args: registered.append(args))
+    with pytest.raises(live.MeasurementError, match="無法接回 dataset"):
+        run_timeout_drill(tmp_path, monkeypatch, "drill_dataset_create_lost", **faults)
+    assert not registered
+
+
+@pytest.mark.parametrize("name,broken", [
+    ("drill_dataset_lookup", "_answers"), ("drill_dataset_create_timeout", "_sample"),
+    ("drill_dataset_create_lost", "_clear_version")])
+def test_dataset_drills_always_resume_the_engine_and_remove_their_datasets(tmp_path, monkeypatch, name, broken):
+    def interrupted(*_args, **_kwargs):
+        raise RuntimeError("量測中斷")
+
+    engines, travels = [], []
+    monkeypatch.setattr(V110Engine, "__init__", lambda self, *args, _call=V110Engine.__init__, **kwargs: (
+        engines.append(self), _call(self, *args, **kwargs))[1])
+    monkeypatch.setattr(OfflineTravel, "__init__", lambda self, *args, _call=OfflineTravel.__init__: (
+        travels.append(self), _call(self, *args))[1])
+    monkeypatch.setattr(live.Measurement, broken, interrupted)
+    with pytest.raises(RuntimeError, match="量測中斷"):
+        run_timeout_drill(tmp_path, monkeypatch, name, runs_late=True)
+    assert_scored_datasets_untouched({}, engines[0], travels[0])
+    assert not engines[0].docs
+
+
 def test_sync_record_and_index_reconcile_read_committed_state(tmp_path, corpus, monkeypatch):
     travel = offline_travel(tmp_path, corpus)
     queries = []
@@ -1217,7 +1448,9 @@ def test_overall_result_requires_every_drill():
     passed = {name: {"result": "passed"} for name in live.REQUIRED_RESULTS}
     assert {"drill-update", "drill-withdrawal-timeout", "drill-rejected-upload", "drill-delete-timeout",
             "drill-upload-timeout", "drill-upload-unknown", "drill-metadata-timeout", "drill-parse-timeout",
-            "drill-parse-unknown", "drill-parse-status"} <= set(live.REQUIRED_RESULTS)
+            "drill-parse-unknown", "drill-parse-status", "drill-parse-interrupted", "drill-dataset-lookup",
+            "drill-dataset-create-timeout", "drill-dataset-create-lost"} <= set(live.REQUIRED_RESULTS)
+    assert len(live.REQUIRED_RESULTS) == len(set(live.REQUIRED_RESULTS)) == 20
     assert live.overall_result(passed) == {
         "result": "passed", "outcome": {name: "passed" for name in live.REQUIRED_RESULTS}, "not_measured": []}
     for name in live.REQUIRED_RESULTS:
@@ -1234,7 +1467,8 @@ def test_new_drills_run_after_scored_phases_and_before_restore(tmp_path):
     for name in ("score", "repeat_latency", "isolation", "drill_update", "drill_withdrawal", "drill_outage",
                  "drill_withdrawal_timeout", "drill_rejected_upload", "drill_delete_timeout",
                  "drill_upload_timeout", "drill_upload_unknown", "drill_metadata_timeout", "drill_parse_timeout",
-                 "drill_parse_unknown", "drill_parse_status", "drill_restore"):
+                 "drill_parse_unknown", "drill_parse_status", "drill_parse_interrupted", "drill_dataset_lookup",
+                 "drill_dataset_create_timeout", "drill_dataset_create_lost", "drill_restore"):
         setattr(measurement, name, lambda *_args, _name=name: order.append(_name) or live.verdict({"ok": True}))
     measurement.drill_upload_timeout = lambda: order.append("drill_upload_timeout") or live.verdict(
         {"ok": True}, unmeasured_branches=["engine_received"])
@@ -1244,9 +1478,11 @@ def test_new_drills_run_after_scored_phases_and_before_restore(tmp_path):
     results = {}
     measurement._run_phases(results, {}, None, 0.0)
     assert order[:3] == ["score", "repeat_latency", "isolation"] and order[-1] == "drill_restore"
-    assert order[-10:-1] == ["drill_withdrawal_timeout", "drill_rejected_upload", "drill_delete_timeout",
+    assert order[-14:-1] == ["drill_withdrawal_timeout", "drill_rejected_upload", "drill_delete_timeout",
                              "drill_upload_timeout", "drill_upload_unknown", "drill_metadata_timeout",
-                             "drill_parse_timeout", "drill_parse_unknown", "drill_parse_status"]
+                             "drill_parse_timeout", "drill_parse_unknown", "drill_parse_status",
+                             "drill_parse_interrupted", "drill_dataset_lookup", "drill_dataset_create_timeout",
+                             "drill_dataset_create_lost"]
     assert live.overall_result(results)["result"] == "passed"
     # 沒有出現的分支要能在 measurement.json 的步驟紀錄直接看到。
     assert {row["step"]: row["unmeasured_branches"] for row in measurement.steps if "unmeasured_branches" in row} == {

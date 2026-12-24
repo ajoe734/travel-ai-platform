@@ -4210,6 +4210,30 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.assertEqual((stale_rec_after_sync["reason"], stale_rec_after_sync["index_state"], stale_rec_after_sync["parse_state"]), ("STALE_RESULT_IGNORED", "PENDING", "SCHEDULED"))
         self.assertIsNone(self.db.committed_doc_syncs[(self.tenant_a, src_sync, 1)]["indexed_source_hash"])
 
+    def test_dataset_found_by_name_cannot_be_registered_by_another_tenant(self) -> None:
+        """共用 API key 能查到其他租戶的 dataset。即使名稱與模型都相符，已登記者仍不得重複歸屬。"""
+        ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
+        model = "BAAI/bge-m3@BAAI"
+
+        def resolve(tenant: str):
+            transport = _SyncFakeTransport([_sync_ok([
+                {"id": "ds-lost", "name": "travel-a", "embedding_model": model, "document_count": 0}])])
+            connector = RagflowIngestionConnector(self._boundary(tenant=tenant), transport=transport)
+            return connector.resolve_created_dataset("travel-a", embedding_model=model)
+
+        def register(ctx, instance_id: str):
+            return ragflow_sync.register_tenant_dataset(
+                ctx, instance_id=instance_id, dataset_id=resolve(ctx.tenant).data["dataset_id"],
+                isolation_mode="DEDICATED_DATASET", credential_ref=self.cred_ref, base_url=self.base_url,
+                embedding_model=model)
+
+        self.assertEqual(register(self.ctx_a, self.instance_id)["dataset_id"], "ds-lost")
+        for instance_id in (self.instance_id, "ragflow-alias"):
+            with self.subTest(instance_id=instance_id), self.assertRaises(_FakeUniqueViolation):
+                register(ctx_b, instance_id)
+        self.assertEqual(ragflow_sync.list_tenant_datasets(ctx_b), [])
+        self.assertEqual([row["tenant_id"] for row in self.db.datasets.values()], [self.tenant_a])
+
     def test_9cbdcf2_p1_physical_dataset_and_endpoint_isolation_guards(self) -> None:
         """回歸 9cbdcf2 P1：同一實體 (base_url, dataset_id) 與 DEDICATED_INSTANCE 端點不得跨租戶或混用。"""
         ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
