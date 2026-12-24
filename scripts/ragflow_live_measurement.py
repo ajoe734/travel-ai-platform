@@ -675,7 +675,7 @@ def egress_report() -> dict[str, Any]:
         "targets": {name: {"url": url, "host": connect_probe(url), "container": connect_probe(url, *inside)}
                     for name, url in EGRESS_TARGETS.items()},
         "container_to_internal_service": connect_probe("http://opensearch:9201/", *inside),
-        "note": "curl 結束碼 6 為名稱無法解析，7 為連線失敗，28 為逾時。",
+        "note": "curl 結束碼 6 為名稱無法解析，7 為連線失敗，28 為逾時。目標是位址時，name_resolved 沒有意義。",
     }
 
 

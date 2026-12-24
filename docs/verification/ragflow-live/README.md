@@ -20,6 +20,10 @@
 | [51428143936](https://github.com/ajoe734/travel-ai-platform/actions/runs/51428143936) | `06d6804` | 全部步驟通過，為參考執行。補記理論上限、無答案問句、查詢方命中數與容器狀態 |
 | [51456893040](https://github.com/ajoe734/travel-ai-platform/actions/runs/51456893040) | `f2b0113` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-32` 執行，還原演練改用正式對帳入口，見[還原後對帳](#還原後對帳voice-e2e-travel-01-dev-32)。本頁其他數值仍取自參考執行 |
 | [51464256009](https://github.com/ajoe734/travel-ai-platform/actions/runs/51464256009) | `439654b` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-32` 退修後執行，刪除後增加引擎複查，見[退修紀錄](#退修紀錄刪除回報成功但文件仍在) |
+| [51471023084](https://github.com/ajoe734/travel-ai-platform/actions/runs/51471023084) | `72f3d75` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-33` 執行。只加診斷、部署設定未修正，作為對照，見[連線路徑與重啟原因](#連線路徑與重啟原因voice-e2e-travel-01-dev-33) |
+| [51472881378](https://github.com/ajoe734/travel-ai-platform/actions/runs/51472881378) | `fdafeb5` | 全部步驟通過。已修正連線路徑與啟動順序，但對外探測尚未分辨名稱能否解析 |
+| [51474771516](https://github.com/ajoe734/travel-ai-platform/actions/runs/51474771516) | `36a9bfa` | 失敗，退出碼 1，停在啟動步驟，量測沒有執行。新增的檢查發現 `ragflow-api` 能解析公開網域。容器與磁碟區全數移除 |
+| [51475686422](https://github.com/ajoe734/travel-ai-platform/actions/runs/51475686422) | `264f24a` | 全部步驟通過，為 DEV-33 的修正後結果 |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -94,6 +98,7 @@
 
 1. **無答案的問句仍回傳 `FOUND`。** 4 題各取得 15 筆片段，最高相似度 0.317，高於部分可回答問句的 0.238，所以調整相似度門檻無法區分。回答層不能把 `FOUND` 當成有答案。
 2. **`docker-compose.isolated.yml` 對宿主發布的 `9380` 連不上。** 實測 `published_port_reachable=false`。該檔只使用 `internal: true` 網路，研判是 Docker 不對這類網路發布連接埠。量測改以固定容器位址連線。正式部署前須決定 Travel API 的連線路徑。
+   - 後續（DEV-33）：已修正，宿主可從 `127.0.0.1:9380` 連入，量測也改走此埠，見[下節](#連線路徑與重啟原因voice-e2e-travel-01-dev-33)。
 3. **更新後，舊版文件仍留在引擎內。** 平台不會引用，但 `sync_source_document` 不會自動刪除。依程式可另以 `withdraw_source_document(..., withdraw_governance=False)` 清除，本次未驗證。
    - 後續（DEV-32）：已在隔離 PostgreSQL 以假引擎驗證，舊版刪除後新版仍可查詢。實機未執行此清除。
 4. **還原舊備份會讓備份後才撤回的文件重新出現在引擎內。** 平台仍不引用，命中 0。依程式 `retry_pending_delete` 會因紀錄已是 `DELETED` 而略過，本次改用連接器的 `disable_and_delete_documents` 清除成功。還原後須對帳引擎端的多餘文件。
@@ -104,6 +109,7 @@
    - 還原演練前讀數為 0（[containers-before-restore.json](run-51428143936/containers-before-restore.json)），結束時為 8（[resources.json](run-51428143936/resources.json) 的 `containers_at_end`）。演練以 `down -v` 刪除並重建容器，所以這 8 次都發生在重建後到結束之間。兩次讀取都沒有記憶體不足的紀錄。
    - 還原前的 0 不是全程累計。故障演練曾手動停止再啟動該容器，而 Docker 手動啟動時會將計數歸零（依 [Moby v28.0.4 原始碼](https://github.com/moby/moby/blob/v28.0.4/daemon/start.go#L170-L173)，主機的 Docker 版本沒有記錄）。先前是否重啟過，無法從現有證據得知。
    - 附件中的容器日誌摘錄只留最後 40 筆警告或錯誤，沒有涵蓋重啟當時。基礎設定的 `depends_on` 沒有包含 OpenSearch，只是可能原因，尚未驗證。
+   - 後續（DEV-33）：原因已證實為 OpenSearch 未就緒。修正後，首次啟動與還原重建的重啟次數都是 0。
 
 ## 還原後對帳（VOICE-E2E-TRAVEL-01-DEV-32）
 
@@ -163,6 +169,70 @@
   - 25 份全數恢復，排序無變動，跨租戶命中 0。備份 1.7 秒，還原到可用 57.1 秒。
 - **限制**：實機只走到正常刪除並複查成功的路徑。引擎回 `deleted` 0 的情境以假引擎驗證，沒有在實機製造。
 - **CI**：`439654b` 的 [PR CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/51464264577) 通過，一般測試 6,743 項、PostgreSQL 測試 1,383 項。之後的提交只改文件，最終候選以該 SHA 的 CI 為準。
+
+## 連線路徑與重啟原因（VOICE-E2E-TRAVEL-01-DEV-33）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-33`（Owner `Claude2`、Reviewer `Claude`）處理發現 2、7。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由原卡在合併後更新缺件說明。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements`，也不是固定候選 `867d35bb` 的驗收證據。**
+
+兩次執行都使用 Docker `28.0.4` 與 Compose `2.38.2`：
+
+| 項目 | 修正前 `72f3d75` | 修正後 `264f24a` |
+| --- | --- | --- |
+| 從宿主連 `127.0.0.1:9380` 的 `healthz` | 失敗 | 成功 |
+| 首次啟動的 `ragflow-api` 重啟次數 | 8 | 0 |
+| 還原重建的 `ragflow-api` 重啟次數 | 9 | 0 |
+| 還原到可用 | 77.4 秒 | 51.0 秒 |
+| 七個階段 | 全部通過 | 全部通過 |
+| 秘密掃描命中、殘留容器與磁碟區 | 0、無 | 0、無 |
+
+附件都保留至 2027-03-24，未提交到 repo：
+
+- 修正前 `ragflow-live-51471023084-1`，SHA-256 `4a965530989f83e44baccf3d0e22079475681ad095a222033be1eac850ceba42`。
+- 修正後 `ragflow-live-51475686422-1`，SHA-256 `dc8e03dcff6ccc9d6897a7a0a71537d28744385b6fc24c4cfc7fd9a85f2e0d5b`。
+
+### 重啟原因
+
+`ragflow-api` 啟動時連不到 OpenSearch 就以退出碼 1 結束，再由 Docker 重啟。修正前兩個階段共退出 17 次，全部早於 OpenSearch 首次健康。17 次的最後一行日誌都是同一個錯誤，只有容器位址不同：
+
+```text
+Failed to start RAGFlow: initialize doc engine: failed to create doc engine: failed to ping OpenSearch: dial tcp 172.30.93.2:9201: connect: connection refused
+```
+
+原因是 `depends_on` 沒有包含 OpenSearch。加入 `service_healthy` 後，`ragflow-api` 都在 OpenSearch 健康後約 0.5 秒才啟動。沒有調整重啟上限或等待時間。
+
+完整時間軸與每次退出前的日誌在附件的 `engine-restarts-startup.json`、`engine-restarts-restore.json`。
+
+### 連線路徑
+
+`ragflow-api` 另接 `ragflow-host` 網路，其他服務不變。以下取自修正後的執行中容器（附件 `network.json`）：
+
+- 只有 `ragflow-api` 接上非 internal 網路，也只有它發布連接埠，位址為 `127.0.0.1:9380`。
+- 容器主動連外全部失敗。宿主連同一組目標都成功，容器連 OpenSearch 也成功，表示探測本身有效：
+
+| 目標 | 修正前（只有 internal 網路） | 修正後 |
+| --- | --- | --- |
+| 公開位址 `1.1.1.1:443` | 連線失敗 | 逾時 |
+| 公開網域 `github.com` | 無法解析 | 無法解析 |
+| 雲端中繼資料 `169.254.169.254:80` | 連線失敗 | 逾時 |
+
+中途發現一個缺口：只關閉 IP masquerade 時，容器仍能解析公開網域（run 51474771516）。依 [Moby v28.0.4 原始碼](https://github.com/moby/moby/blob/v28.0.4/libnetwork/resolver.go#L531-L542)，接上非 internal 網路後，Docker 會從宿主代為查詢，查詢內容可藉此流出。因此將 `ragflow-api` 的 `dns` 設為容器自身，並列為必要檢查。
+
+### 驗收對照
+
+| 驗收項 | 依據 | 限制 |
+| --- | --- | --- |
+| 發布埠可連且為必要檢查 | `published_port_reachable=true`；`test_start_requires_published_port_and_no_restart` 驗證連不上時 `start` 失敗 | — |
+| 只有 API 對宿主開放 | `network.json` 的實際網路與連接埠；`test_only_ragflow_api_is_reachable_from_host_and_tenants_share_no_network` 的負例包含資料庫接錯網路、發布連接埠與監聽 `0.0.0.0` | — |
+| 容器不能主動連外 | 上表 | 只測 TCP 與名稱解析。關閉 masquerade 是讓回應回不來，沒有證明封包不會送出，正式主機仍需出站防火牆 |
+| 專屬租戶不共用網路 | 主機上的 Compose 實際合併兩個租戶，網路名稱與連接埠各自獨立（`compose-config.json`）；缺少覆寫、共用名稱的負例會被拒收 | 只解析設定，沒有啟動專屬租戶 |
+| 重啟次數為 0 | 上表，兩個階段都列為必要檢查 | 主機或 Docker 重新啟動時，`depends_on` 不保證順序 |
+| 未啟用 OpenSearch 時仍可解析 | `elasticsearch`、`infinity` profile 都由主機上的 Compose 解析成功 | 沒有啟動這兩種引擎，也沒有替它們加入等待 |
+| 只保留一條連線路徑 | `BASE_URL` 為 `127.0.0.1:9380`，overlay 不再設定位址。embedding 的就緒檢查改由 `ragflow-api` 容器內查詢 | — |
+| 故障演練未放寬 | 停止 API 時由等滿 5 秒的 `RAGFLOW_TIMEOUT` 變成立即的 `RAGFLOW_TRANSPORT_ERROR`。三種故障都仍為 `UNKNOWN`、`fallback_used=false`、0 筆內容 | 發現 1、5、6 不在本卡範圍 |
+
+離線測試：`tests/test_ragflow_live_measurement.py` 與 `tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` 共 83 項通過。`python3 scripts/validate_repository.py` 通過。候選 SHA 的 hosted 量測與 CI 結果列在 PR。
 
 ## 驗收對照
 
