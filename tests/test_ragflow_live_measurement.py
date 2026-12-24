@@ -1,6 +1,8 @@
 """RAGFlow 實機量測工具的離線檢查。不啟動容器，也不代表實測結果。"""
 from base64 import b64decode
+from contextlib import nullcontext
 from copy import deepcopy
+from datetime import datetime
 from hashlib import sha256
 import json
 import re
@@ -263,7 +265,8 @@ def test_restore_drill_requires_official_reconcile_to_clear_engine(tmp_path, mon
         return {"status": "FOUND" if travel.up else "UNKNOWN", "fallback_used": False, "hits": hits if cited else []}
 
     monkeypatch.setattr(live, "run", run)
-    measurement.stack = SimpleNamespace(engine=engine, wait_engine=lambda: 0.0)
+    measurement.stack = SimpleNamespace(engine=engine, wait_engine=lambda: 0.0,
+                                        restart_evidence=lambda label: nullcontext())
     measurement.query = query
     measurement._volume_path = lambda volume: str(tmp_path / volume)
     measurement._volumes = lambda: []
@@ -273,6 +276,47 @@ def test_restore_drill_requires_official_reconcile_to_clear_engine(tmp_path, mon
     assert {name for name, passed in result["checks"].items() if not passed} == failed
     assert result["result"] == ("failed" if failed else "passed")
     assert travel.reconciles == 2
+
+
+def container_event(at, service, action, **attributes):
+    return {"timeNano": int(datetime.fromisoformat(at).timestamp() * 1e9), "Action": action, "Actor": {"Attributes": {
+        "com.docker.compose.project": live.PROJECT, "com.docker.compose.service": service, **attributes}}}
+
+
+def test_restart_report_keeps_log_lines_of_each_exit():
+    events = [
+        container_event("2026-12-24T00:00:09+00:00", "opensearch", "health_status: healthy"),
+        container_event("2026-12-24T00:00:02+00:00", "ragflow-api", "die", exitCode="1"),
+        container_event("2026-12-24T00:00:05+00:00", "ragflow-api", "die", exitCode="1"),
+        container_event("2026-12-24T00:00:20+00:00", "ragflow-api", "die", exitCode="137"),
+        container_event("2026-12-24T00:00:03+00:00", "ragflow-api", "die", exitCode="9",
+                        **{"com.docker.compose.project": "other"}),
+    ]
+    log = "\n".join((
+        "2026-12-24T00:00:01.000000001Z first start",
+        "2026-12-24T00:00:02.010000000Z refused top-secret",
+        "goroutine 1",
+        "2026-12-24T00:00:04.900000000Z second start",
+        "2026-12-24T00:00:30.000000000Z running",
+    ))
+    report = live.restart_report(events, log, 3, ["top-secret"])
+    assert report["restart_count"] == report["observed_exits"] == 3
+    assert report["exits_before_opensearch_healthy"] == 2
+    texts = [[line.split(" ", 1)[1] for line in row["last_lines"]] for row in report["exits"]]
+    assert texts == [["first start", "refused [REDACTED]", "goroutine 1"], ["second start"], []]
+    assert [row.get("exit_code") for row in report["timeline"]] == ["1", "1", None, "137"]
+
+
+def test_restart_report_without_healthy_document_engine_counts_every_exit():
+    events = [container_event("2026-12-24T00:00:02+00:00", "ragflow-api", "die", exitCode="1")]
+    report = live.restart_report(events, "", 1, [])
+    assert report["opensearch_healthy_at"] is None and report["exits_before_opensearch_healthy"] == 1
+
+
+@pytest.mark.parametrize("stdout,code,connected", [("0.000000", 28, False), ("0.012", 0, True), ("0.012", 35, True), ("", 126, False)])
+def test_connect_probe_judges_tcp_connection_only(monkeypatch, stdout, code, connected):
+    monkeypatch.setattr(live.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=stdout, returncode=code))
+    assert live.connect_probe("https://example.invalid/") == {"connected": connected, "curl_exit_code": code}
 
 
 def test_failed_step_is_recorded_without_secret(tmp_path):
