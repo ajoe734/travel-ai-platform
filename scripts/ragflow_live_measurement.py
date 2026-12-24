@@ -149,27 +149,61 @@ UPLOAD_OUTCOME_DRILLS = {
         **_drill("karaoke", "歌唱包廂預約規定", "歌唱包廂最多可以坐幾個人？",
                  "歌唱包廂每間最多容納八人，須於前一日預約。", "包廂使用時間為下午一點至晚間十點。")},
 }
+METADATA_TIMEOUT_DRILL = _drill(
+    "greenhouse", "溫室花園參觀須知", "溫室花園每梯次可以進去幾個人？",
+    "溫室花園每梯次限二十人入內，參觀時間為四十分鐘。", "溫室花園每週二休園，進行植栽維護。")
+PARSE_TIMEOUT_DRILL = _drill(
+    "archery", "射箭場使用規定", "射箭場租一次弓箭要多少錢？",
+    "射箭場弓箭租借每次三百五十元，含三十支箭與護具。", "未滿十歲的住客須由成人陪同才能進入射箭場。")
+PARSE_STATUS_DRILL = _drill(
+    "teahouse", "茶屋體驗說明", "茶屋的泡茶體驗一次多久？",
+    "茶屋泡茶體驗每次七十分鐘，附兩款茶點。", "茶屋體驗須於前一日晚間八點前預約。")
+# ``withdraw_governance`` 只用於停住的情境，分別實測只清除引擎文件與連同來源一起撤回兩種做法。
+PARSE_OUTCOME_DRILLS = {
+    "response_lost": {
+        "fault": "response_discarded", "received": True, "withdraw_governance": False,
+        **_drill("stables", "馬場騎乘課程", "馬場騎乘課程的體重限制是多少？",
+                 "馬場騎乘課程每堂五十分鐘，體重上限為八十五公斤。", "課程提供安全帽，須穿著長褲與包鞋。")},
+    "never_received": {
+        "fault": "request_withheld", "received": False, "withdraw_governance": False,
+        **_drill("sauna", "桑拿室使用須知", "桑拿室一次最多可以待幾分鐘？",
+                 "桑拿室每次使用以十二分鐘為限，溫度設定為攝氏八十度。", "桑拿室於上午十點至晚間九點開放。")},
+    "never_received_source_withdrawn": {
+        "fault": "request_withheld", "received": False, "withdraw_governance": True,
+        **_drill("workshop", "木工坊活動說明", "木工坊的材料費是多少？",
+                 "木工坊每場材料費四百八十元，可完成一件小型木盒。", "木工坊每場最多十人，須年滿八歲。")},
+}
 SUPPLEMENTARY_DOCUMENTS = (
-    WITHDRAWAL_TIMEOUT_DRILL["document"], REJECTED_UPLOAD_DOCUMENT, DELETE_TIMEOUT_DRILL["document"],
-    UPLOAD_TIMEOUT_DRILL["document"], *(item["document"] for item in UPLOAD_OUTCOME_DRILLS.values()))
+    WITHDRAWAL_TIMEOUT_DRILL["document"], REJECTED_UPLOAD_DOCUMENT, *(item["document"] for item in (
+        DELETE_TIMEOUT_DRILL, UPLOAD_TIMEOUT_DRILL, *UPLOAD_OUTCOME_DRILLS.values(), METADATA_TIMEOUT_DRILL,
+        PARSE_TIMEOUT_DRILL, PARSE_STATUS_DRILL, *PARSE_OUTCOME_DRILLS.values())))
 UNSUPPORTED_FILE_MESSAGE = "This type of file has not been supported yet!"
 REQUIRED_RESULTS = ("ingestion", "scoring", "isolation", "drill-update", "drill-withdrawal", "drill-outage",
                     "drill-withdrawal-timeout", "drill-rejected-upload", "drill-delete-timeout",
-                    "drill-upload-timeout", "drill-upload-unknown", "drill-restore")
+                    "drill-upload-timeout", "drill-upload-unknown", "drill-metadata-timeout", "drill-parse-timeout",
+                    "drill-parse-unknown", "drill-parse-status", "drill-restore")
 SYNC_TIMEOUT_SECONDS = 30.0
 # 只為縮短量測時間，不是正式時限。正式預設為 120 秒。
 MEASURED_UPLOAD_TIMEOUT_SECONDS = 10.0
 # 暫停期間收到的上傳可能在恢復後才執行。超過此時間仍查無文件，才判定引擎沒有收件。
 UPLOAD_SETTLE_SECONDS = 30.0
+# 同理，暫停期間送出的更新中繼資料與觸發解析，也要等過這段時間才判定引擎沒有執行。
+REQUEST_SETTLE_SECONDS = 30.0
 DOCUMENTS_PATH = "/api/v1/datasets/{dataset}/documents"
 UPLOAD_REQUEST = ("POST", DOCUMENTS_PATH)
 DELETE_REQUEST = ("DELETE", DOCUMENTS_PATH)
 DISABLE_REQUEST = ("PATCH", DOCUMENTS_PATH + "/{document}")
+METADATA_REQUEST = DISABLE_REQUEST  # 同一端點。同步時的第一次為更新中繼資料，撤回時才是停用
 NAME_QUERY_REQUEST = ("GET", DOCUMENTS_PATH + "?name")
+STATUS_QUERY_REQUEST = ("GET", DOCUMENTS_PATH + "?id")
 PARSE_REQUEST = ("POST", "/api/v1/datasets/{dataset}/chunks")
 # 證據分兩類：真實連線等到逾時，或由量測端製造的結果。兩者不得互相代替。
 REAL_TIMEOUT = "real_timeout"
 INJECTED = "injected_by_measurement"
+NO_FAULT = "normal_operation"
+PARSE_FIELDS = ("upload_state", "index_state", "metadata_synced", "parse_state", "parse_attempt")
+PARSE_IN_PROGRESS = ("CREATED", "SCHEDULED", "RUNNING")
+PARSE_FINISHED = ("COMPLETED", "FAILED", "STOPPED")
 
 
 class MeasurementError(RuntimeError):
@@ -1096,12 +1130,13 @@ INJECTED_FAULTS = {"response_discarded": _discard_response, "request_withheld": 
 
 
 class SyncFaultTransport:
-    """包住正式同步傳輸，只對第一個符合 ``target`` 的請求執行 ``action``，其餘原樣轉送。
+    """包住正式同步傳輸，只對第一個符合 ``target`` 的請求執行 ``action``，其餘原樣轉送。不帶參數時只記錄。
 
     每次請求只記錄方法、路徑類別、是否送出、耗時、HTTP 狀態與引擎 ``code``，不記錄標頭、內容、識別碼或憑證。
     """
 
-    def __init__(self, target: tuple[str, str], fault: str, action: Callable[[Callable[[], Any]], Any]) -> None:
+    def __init__(self, target: tuple[str, str] | None = None, fault: str = "",
+                 action: Callable[[Callable[[], Any]], Any] | None = None) -> None:
         self._inner = UrllibSyncTransport()
         self._target, self._fault, self._action = target, fault, action
         self.calls: list[dict[str, Any]] = []
@@ -1445,14 +1480,29 @@ class Travel:
         return {**{key: result[key] for key in ("index_state", "deleted", "retryable")},
                 "reason": engine_message(result["reason"], self.state.secret_values())}
 
-    def sync_record(self, document_key: str, revision: int = 1) -> dict[str, Any]:
+    def sync_record(self, document_key: str, revision: int = 1,
+                    fields: Sequence[str] = ("upload_state", "index_state")) -> dict[str, Any]:
         """讀取已提交的同步紀錄，不以呼叫端收到的回傳值代替。"""
         with self.command(self.documents[document_key]["tenant"]) as (ctx, _):
             row = ctx.conn.execute(
-                "SELECT upload_state, index_state FROM ragflow_document_sync"
+                f"SELECT {', '.join(fields)} FROM ragflow_document_sync"
                 " WHERE tenant_id = %s AND source_id = %s AND revision = %s",
                 (ctx.tenant, source_uuid(document_key), revision)).fetchone()
-        return {"upload_state": row[0], "index_state": row[1]}
+        return dict(zip(fields, row, strict=True))
+
+    def reconcile_index(self, document_key: str, revision: int = 1, *,
+                        connector: RagflowIngestionConnector | None = None) -> dict[str, Any]:
+        """索引對帳的正式入口。"""
+        from services.source_context import ragflow_sync
+
+        tenant = self.documents[document_key]["tenant"]
+        connector = connector or self.connector(tenant)
+        scope = self.session.switch(self.stores[tenant]["store"])
+        result = ragflow_sync.reconcile_document_index(
+            self.session, scope, source_id=source_uuid(document_key), revision=revision, ingestion_connector=connector,
+        )
+        return {**{key: result.get(key) for key in ("status", "index_state", "parse_state", "parse_attempt", "retryable")},
+                "reason": engine_message(result["reason"], self.state.secret_values())}
 
     def reconcile_deleted(self, document_key: str, revision: int = 1) -> dict[str, Any]:
         """還原後對帳的正式入口。reason 可能帶有引擎訊息，故遮蔽文件識別。"""
@@ -1472,9 +1522,11 @@ class Travel:
         result = self.connector(tenant).get_document_status(
             self.datasets[tenant], self.remote_ids[document_key, revision])
         return {"status": result.status, "reason": redact(result.reason, list(self.remote_ids.values())),
-                "ingestion_status": result.data.get("ingestion_status"), "chunk_count": result.data.get("chunk_count")}
+                "ingestion_status": result.data.get("ingestion_status"), "chunk_count": result.data.get("chunk_count"),
+                "metadata_present": bool(result.data.get("meta_fields"))}
 
-    def remote_copies(self, document_key: str, revision: int = 1) -> list[dict[str, Any]]:
+    def remote_copies(self, document_key: str, revision: int = 1, *,
+                      connector: RagflowIngestionConnector | None = None) -> list[dict[str, Any]]:
         """引擎內屬於同一操作的全部文件。``v1.1.0`` 會把重複上傳改名為 ``檔名(1)``，因此以不含副檔名的部分比對。"""
         from services.source_context import ragflow_sync
 
@@ -1484,7 +1536,8 @@ class Travel:
             tenant_id=store_uuid(document["tenant"]),
             **{name: scope[name] for name in ("source_id", "revision", "instance_id", "dataset_id")})
         stem = build_remote_document_name(self._payload(document).document_name, operation_key).rsplit(".", 1)[0]
-        result = self.connector(document["tenant"]).list_documents(scope["dataset_id"], keywords=stem, page_size=100)
+        connector = connector or self.connector(document["tenant"])
+        result = connector.list_documents(scope["dataset_id"], keywords=stem, page_size=100)
         if result.status != "SUCCEEDED":
             raise MeasurementError(f"查詢引擎文件清單失敗: {result.status}")
         return [{"document_id": str(item["id"]), "ingestion_status": item["ingestion_status"],
@@ -2076,6 +2129,260 @@ class Measurement:
             "never_received"}
         return verdict(checks, drill="upload-unknown", evidence_kind=INJECTED, checked_count=len(rows), rows=rows)
 
+    @staticmethod
+    def _sample(field: str, read: Callable[[], Any], done: Sequence[Any], seconds: float,
+                interval: float = 1.0) -> list[dict[str, Any]]:
+        """反覆讀取直到出現 ``done`` 其中一個值或時間用完。連續相同的值合併為一筆並保留次數。"""
+        samples: list[dict[str, Any]] = []
+        started = time.monotonic()
+        while True:
+            value, elapsed = read(), round(time.monotonic() - started, 3)
+            if not samples or samples[-1][field] != value:
+                samples.append({field: value, "first_seconds": elapsed, "count": 0})
+            samples[-1].update(last_seconds=elapsed, count=samples[-1]["count"] + 1)
+            if value in done or elapsed >= seconds:
+                return samples
+            time.sleep(interval)
+
+    def _attach_only_copy(self, key: str) -> str:
+        """第 1 版在引擎內必須恰有一份文件，後續才能依識別查詢。"""
+        copies = self.travel.remote_copies(key)
+        if len(copies) != 1:
+            raise MeasurementError(f"引擎內應有一份文件，實際 {len(copies)} 份: {key}")
+        self.travel.remote_ids[key, 1] = copies[0]["document_id"]
+        return copies[0]["document_id"]
+
+    def _record_keeps_document(self, key: str, document_id: str) -> bool:
+        return self.travel.sync_record(key, fields=("ragflow_document_id",))["ragflow_document_id"] == document_id
+
+    def _clear_version(self, drill: Mapping[str, Any], revision: int = 1, *, withdraw_governance: bool = True,
+                       connector: Any = None) -> tuple[bool, dict[str, Any]]:
+        """經正式撤回入口清除一個版次，並核對紀錄、引擎與查詢結果。"""
+        key, tenant = drill["document"]["key"], drill["document"]["tenant"]
+        for copy in self.travel.remote_copies(key, revision)[:1]:  # 同步失敗時沒有留下文件識別，改由引擎清單取得
+            self.travel.remote_ids[key, revision] = copy["document_id"]
+        withdrawal = self.travel.withdraw(key, revision, withdraw_governance=withdraw_governance, connector=connector)
+        settled = self.travel.sync_record(key, revision)
+        remote = self.travel.remote_status(key, revision) if (key, revision) in self.travel.remote_ids else None
+        remaining, after = self.travel.remote_copies(key, revision), self.search(tenant, drill["query"])
+        hits = hits_for(after, key, revision)
+        cleared = (withdrawal["deleted"] is True and withdrawal["index_state"] == settled["index_state"] == "DELETED"
+                   and remote is not None and confirmed_absent(remote) and not remaining
+                   and after["status"] != "UNKNOWN" and hits == 0)
+        return cleared, {"revision": revision, "withdraw_governance": withdraw_governance, "withdrawal": withdrawal,
+                         "settled_record": settled, "remote": remote, "remaining_engine_documents": len(remaining),
+                         "search_status": after["status"], "hits": hits}
+
+    def _recover_stuck(self, drill: Mapping[str, Any],
+                       withdraw_governance: bool) -> tuple[dict[str, bool], dict[str, Any]]:
+        """停在 UNKNOWN 的版次先經正式入口撤回，再以新版次重新核准並同步。連線不注入故障。"""
+        document = drill["document"]
+        key, tenant = document["key"], document["tenant"]
+        transport = SyncFaultTransport()
+        connector = self.travel.connector(tenant, transport=transport)
+        cleared, removal = self._clear_version(
+            drill, withdraw_governance=withdraw_governance, connector=connector)
+        # 撤回來源會寫入一個 HISTORICAL_ONLY 版次，新版次的觀測時間必須晚於它。登記時以現在前 1 秒為觀測時間。
+        revision = 3 if withdraw_governance else 2
+        if withdraw_governance:
+            time.sleep(2)
+        ingested = self.travel.ingest(document, revision=revision, connector=connector)
+        record, found = self.travel.sync_record(key, revision, PARSE_FIELDS), self.search(tenant, drill["query"])
+        hits = hits_for(found, key, revision)
+        requests = transport.evidence()
+        removed, cleanup = self._clear_version(drill, revision)
+        checks = {
+            "recovery_removed_stuck_version": cleared,
+            "recovery_new_version_cited": ingested["index_state"] == record["index_state"] == "INDEXED"
+            and record["parse_state"] == "DONE" and hits > 0 and hits_for(found, key, 1) == 0,
+            "recovery_requested_upload_and_parse_once": all(
+                len(transport.matching(kind)) == 1 for kind in (UPLOAD_REQUEST, PARSE_REQUEST)),
+            "recovery_document_removed": removed,
+        }
+        return checks, {"removed_version": removal, "new_revision": revision, "ingested": ingested, "record": record,
+                        "hits": hits, "superseded_hits": hits_for(found, key, 1), "cleanup": cleanup, **requests}
+
+    def _converge_parse(self, drill: Mapping[str, Any], transport: SyncFaultTransport, connector: Any, *,
+                        withdraw_governance: bool) -> tuple[bool, dict[str, bool], dict[str, Any]]:
+        """觸發解析結果不明之後的收斂。引擎有收件時須完成索引；沒有收件時如實記錄停住，再實測恢復步驟。"""
+        document = drill["document"]
+        key, tenant = document["key"], document["tenant"]
+        original = self._attach_only_copy(key)
+        samples = self._sample("ingestion_status", lambda: self.travel.remote_status(key)["ingestion_status"],
+                               (*PARSE_IN_PROGRESS, *PARSE_FINISHED), REQUEST_SETTLE_SECONDS)
+        received = samples[-1]["ingestion_status"] in (*PARSE_IN_PROGRESS, *PARSE_FINISHED)
+        earlier = len(transport.calls)
+        # 沒有收件時重跑兩次，確認停住不是單次查詢的時間差。
+        resyncs = [self.travel.sync(document, connector=connector) for _ in range(1 if received else 2)]
+        first_request = [(call["method"], call["path"]) for call in transport.calls[earlier:earlier + 1]]
+        reconciled = None if received else self.travel.reconcile_index(key, connector=connector)
+        record, found = self.travel.sync_record(key, fields=PARSE_FIELDS), self.search(tenant, drill["query"])
+        hits, copies = hits_for(found, key), self.travel.remote_copies(key)
+        converged = record["index_state"] == "INDEXED" and record["parse_state"] == "DONE" and hits > 0
+        stuck = record["parse_state"] == "UNKNOWN"
+        checks = {
+            "resync_queried_engine_first": first_request == [STATUS_QUERY_REQUEST],
+            "record_kept_same_document": self._record_keeps_document(key, original) and len(copies) == 1,
+            "upload_requested_once": len(transport.matching(UPLOAD_REQUEST)) == 1,
+            "parse_requested_once": len(transport.matching(PARSE_REQUEST)) == 1 and record["parse_attempt"] == 1,
+        }
+        if received:
+            checks["resync_converged_and_cited"] = converged and resyncs[0]["sync_status"] == "SUCCEEDED"
+        else:
+            checks["reported_as_stuck"] = stuck and not converged and hits == 0 and all(
+                (row["sync_status"], row["sync_reason"]) == ("UNKNOWN", "PARSE_STATUS_UNCONFIRMED") for row in resyncs
+            ) and reconciled["parse_state"] == "UNKNOWN"
+        facts: dict[str, Any] = {
+            "engine_received": received, "ingestion_status_samples": samples, "resyncs": resyncs,
+            "reconcile": reconciled, "record_after_resync": record, "hits_after_resync": hits,
+            "outcome": "converged" if converged else "stuck_unknown" if stuck else "unresolved", **transport.evidence()}
+        if stuck:
+            recovered, facts["recovery"] = self._recover_stuck(drill, withdraw_governance)
+            checks |= recovered
+        else:
+            checks["document_removed"], facts["cleanup"] = self._clear_version(drill)
+        return received, checks, facts
+
+    def drill_metadata_timeout(self) -> dict[str, Any]:
+        """上傳成功後、更新中繼資料送出前暫停引擎，由真實連線等到逾時，恢復後以相同參數重跑同步。"""
+        document = METADATA_TIMEOUT_DRILL["document"]
+        key, tenant = document["key"], document["tenant"]
+        with self._engine_paused_on_request() as pause:
+            transport = SyncFaultTransport(METADATA_REQUEST, "engine_paused_before_send", pause)
+            connector = self.travel.connector(tenant, transport=transport)
+            first = self.travel.ingest(document, connector=connector)
+            committed = self.travel.sync_record(key, fields=PARSE_FIELDS)
+        timed_out = self._really_timed_out(transport.matching(METADATA_REQUEST), SYNC_TIMEOUT_SECONDS)
+        recovery = self.stack.wait_engine()
+        original = self._attach_only_copy(key)
+        kept = self._record_keeps_document(key, original)
+        # 暫停期間送出的更新可能在恢復後才執行，兩種結果都合法。
+        applied = self._sample("metadata_present", lambda: self.travel.remote_status(key)["metadata_present"],
+                               (True,), REQUEST_SETTLE_SECONDS)
+        resync, record = self.travel.sync(document, connector=connector), self.travel.sync_record(key, fields=PARSE_FIELDS)
+        found, copies = self.search(tenant, METADATA_TIMEOUT_DRILL["query"]), self.travel.remote_copies(key)
+        requests = transport.evidence()
+        removed, cleanup = self._clear_version(METADATA_TIMEOUT_DRILL)
+        checks = {
+            "metadata_really_timed_out": timed_out
+            and (first["sync_status"], first["sync_reason"]) == ("UNKNOWN", "TIMEOUT"),
+            "committed_document_without_metadata": kept and committed == {
+                "upload_state": "UPLOADED", "index_state": "LAGGING", "metadata_synced": False,
+                "parse_state": "NOT_REQUESTED", "parse_attempt": 0},
+            "resync_kept_same_document": self._record_keeps_document(key, original)
+            and [item["document_id"] for item in copies] == [original],
+            "resync_indexed_and_cited": resync["sync_status"] == "SUCCEEDED" and record == {
+                "upload_state": "UPLOADED", "index_state": "INDEXED", "metadata_synced": True,
+                "parse_state": "DONE", "parse_attempt": 1} and hits_for(found, key) > 0,
+            "upload_requested_once": len(transport.matching(UPLOAD_REQUEST)) == 1,
+            "parse_requested_once": len(transport.matching(PARSE_REQUEST)) == 1,
+            "document_removed": removed,
+        }
+        engine_applied = applied[-1]["metadata_present"]
+        return verdict(
+            checks, drill="metadata-timeout", evidence_kind=REAL_TIMEOUT, checked_count=1, document=key,
+            timeout_seconds=SYNC_TIMEOUT_SECONDS, first_sync=first, committed_record=committed,
+            recovery_seconds=recovery, engine_applied_timed_out_request=engine_applied, metadata_samples=applied,
+            resync=resync, record_after_resync=record, hits_after_resync=hits_for(found, key), cleanup=cleanup,
+            unmeasured_branches=["engine_did_not_apply_metadata" if engine_applied else "engine_applied_metadata"],
+            **requests,
+        )
+
+    @staticmethod
+    def _parse_left_unknown(sync: Mapping[str, Any], committed: Mapping[str, Any]) -> bool:
+        return (sync["sync_status"], sync["sync_reason"]) == ("UNKNOWN", "TIMEOUT") and committed == {
+            "upload_state": "UPLOADED", "index_state": "LAGGING", "metadata_synced": True,
+            "parse_state": "UNKNOWN", "parse_attempt": 1}
+
+    def drill_parse_timeout(self) -> dict[str, Any]:
+        """觸發解析送出前暫停引擎，由真實連線等到逾時。引擎是否收件不由量測端決定，兩種結果分別依契約判定。"""
+        document = PARSE_TIMEOUT_DRILL["document"]
+        with self._engine_paused_on_request() as pause:
+            transport = SyncFaultTransport(PARSE_REQUEST, "engine_paused_before_send", pause)
+            connector = self.travel.connector(document["tenant"], transport=transport)
+            first = self.travel.ingest(document, connector=connector)
+            committed = self.travel.sync_record(document["key"], fields=PARSE_FIELDS)
+        timed_out = self._really_timed_out(transport.matching(PARSE_REQUEST), SYNC_TIMEOUT_SECONDS)
+        recovery = self.stack.wait_engine()
+        received, checks, facts = self._converge_parse(
+            PARSE_TIMEOUT_DRILL, transport, connector, withdraw_governance=False)
+        return verdict(
+            {"parse_really_timed_out": timed_out, "committed_as_unknown": self._parse_left_unknown(first, committed),
+             **checks},
+            drill="parse-timeout", evidence_kind=REAL_TIMEOUT, checked_count=1, document=document["key"],
+            timeout_seconds=SYNC_TIMEOUT_SECONDS, first_sync=first, committed_record=committed,
+            recovery_seconds=recovery,
+            unmeasured_branches=["engine_did_not_receive" if received else "engine_received"], **facts,
+        )
+
+    def drill_parse_unknown(self) -> dict[str, Any]:
+        """由量測端丟棄解析回應或攔下解析請求，重現引擎有收件與沒有收件兩種收斂路徑。"""
+        rows, checks = [], {}
+        for scenario, drill in PARSE_OUTCOME_DRILLS.items():
+            document, fault = drill["document"], drill["fault"]
+            transport = SyncFaultTransport(PARSE_REQUEST, fault, INJECTED_FAULTS[fault])
+            connector = self.travel.connector(document["tenant"], transport=transport)
+            first = self.travel.ingest(document, connector=connector)
+            committed = self.travel.sync_record(document["key"], fields=PARSE_FIELDS)
+            parses = transport.matching(PARSE_REQUEST)
+            injected = transport.faults() == [fault] and len(parses) == 1 and parses[0]["sent"] is drill["received"] \
+                and (parses[0].get("code") == 0) is drill["received"]
+            received, converged, facts = self._converge_parse(
+                drill, transport, connector, withdraw_governance=drill["withdraw_governance"])
+            found = {"fault_injected_as_declared": injected,
+                     "committed_as_unknown": self._parse_left_unknown(first, committed),
+                     "engine_receipt_as_expected": received is drill["received"], **converged}
+            checks |= {f"{scenario}.{name}": ok for name, ok in found.items()}
+            rows.append({"scenario": scenario, "fault": fault, "document": document["key"], "first_sync": first,
+                         "committed_record": committed, **facts})
+        checks["all_scenarios_checked"] = {row["scenario"] for row in rows} == {
+            "response_lost", "never_received", "never_received_source_withdrawn"}
+        reasons = {resync["sync_reason"] for row in rows for resync in row["resyncs"]}
+        return verdict(
+            checks, drill="parse-unknown", evidence_kind=INJECTED, checked_count=len(rows), rows=rows,
+            unmeasured_branches=[f"resync:{reason}" for reason in ("PARSE_ALREADY_RUNNING", "PARSE_ALREADY_DONE")
+                                 if reason not in reasons])
+
+    def drill_parse_status(self) -> dict[str, Any]:
+        """正常同步時，在觸發解析的前後取樣 ``ingestion_status``。沒有取樣到的狀態標為未量測，不推定不存在。"""
+        document = PARSE_STATUS_DRILL["document"]
+        key, tenant = document["key"], document["tenant"]
+        # 同步進行中不能重新選取據點，因此先建立取樣用的連接器。
+        reader = self.travel.connector(tenant)
+        samples: dict[str, list[dict[str, Any]]] = {"before_trigger": [], "after_trigger": []}
+
+        def status() -> Any:
+            copies = self.travel.remote_copies(key, connector=reader)
+            return copies[0]["ingestion_status"] if len(copies) == 1 else None
+
+        def sample_around(forward: Callable[[], Any]) -> Any:
+            samples["before_trigger"] = self._sample("ingestion_status", status, (), 1.0, 0.1)
+            response = forward()
+            samples["after_trigger"] = self._sample("ingestion_status", status, PARSE_FINISHED, 120.0, 0.01)
+            return response
+
+        transport = SyncFaultTransport(PARSE_REQUEST, "status_sampled_without_fault", sample_around)
+        ingested = self.travel.ingest(document, connector=self.travel.connector(tenant, transport=transport))
+        found, requests = self.search(tenant, PARSE_STATUS_DRILL["query"]), transport.evidence()
+        removed, cleanup = self._clear_version(PARSE_STATUS_DRILL)
+        seen = {phase: [row["ingestion_status"] for row in rows] for phase, rows in samples.items()}
+        checks = {
+            "sampled_before_trigger": bool(seen["before_trigger"]) and None not in seen["before_trigger"],
+            "sampled_until_completed": seen["after_trigger"][-1:] == ["COMPLETED"],
+            "parse_requested_once": len(transport.matching(PARSE_REQUEST)) == 1,
+            "indexed_and_cited": ingested["index_state"] == "INDEXED" and hits_for(found, key) > 0,
+            "document_removed": removed,
+        }
+        return verdict(
+            checks, drill="parse-status", evidence_kind=NO_FAULT, checked_count=1, document=key, ingested=ingested,
+            samples=samples, created_status={phase: "SAMPLED" if "CREATED" in values else NOT_MEASURED
+                                             for phase, values in seen.items()},
+            unmeasured_branches=[*(["before_trigger:CREATED"] if "CREATED" not in seen["before_trigger"] else []),
+                                 *(f"after_trigger:{name}" for name in PARSE_IN_PROGRESS
+                                   if name not in seen["after_trigger"])],
+            cleanup=cleanup, **requests,
+        )
+
     def _volume_path(self, volume: str) -> str:
         return run("docker", "volume", "inspect", "--format", "{{.Mountpoint}}", f"{PROJECT}_{volume}").strip()
 
@@ -2252,6 +2559,10 @@ class Measurement:
             ("drill-delete-timeout", self.drill_delete_timeout),
             ("drill-upload-timeout", self.drill_upload_timeout),
             ("drill-upload-unknown", self.drill_upload_unknown),
+            ("drill-metadata-timeout", self.drill_metadata_timeout),
+            ("drill-parse-timeout", self.drill_parse_timeout),
+            ("drill-parse-unknown", self.drill_parse_unknown),
+            ("drill-parse-status", self.drill_parse_status),
             ("drill-restore", self.drill_restore),
         ]
         for name, phase in phases:
