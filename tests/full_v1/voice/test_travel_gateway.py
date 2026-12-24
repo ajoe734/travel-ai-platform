@@ -525,7 +525,7 @@ def spoken(monkeypatch):
     from connectors.ragflow import retrieval as adapter
     from services.conversations.knowledge import read_tools
     from services.source_context.knowledge import RegisteredRetrieval
-    from tests.full_v1.acceptance.test_cross_channel_knowledge import _access
+    from tests.full_v1.acceptance.test_cross_channel_knowledge import _access, accept_all
     from tests.full_v1.source_context.test_ragflow_retrieval import (
         BASE_URL, FakeTransport, T_NOW, _make_chunk, _make_mapping, _ok_response)
 
@@ -533,7 +533,8 @@ def spoken(monkeypatch):
     access = _access(mapping, channel="VOICE")
     b = access.binding
     # clock 為 None 時使用實際時間。spend 指定各階段耗用的秒數。
-    state = SimpleNamespace(clock=None, spend={}, rows=[mapping], answer=_ok_response([_make_chunk(mapping)]))
+    state = SimpleNamespace(clock=None, spend={}, rows=[mapping], answer=_ok_response([_make_chunk(mapping)]),
+                            judge=accept_all)
 
     def spent(stage):
         if state.clock is not None:
@@ -571,7 +572,7 @@ def spoken(monkeypatch):
             RagflowConfig(base_url=base_url, api_key_provider=credential, timeout_seconds=timeout),
             transport or state.transport, default_read_capability(), "room", "zh-TW")
         tools = read_tools(current=lambda: (context, access.now), quote_request=None,
-                           knowledge_access=knowledge_access, connector=retrieval, allow_evidence=lambda *_: True)
+                           knowledge_access=knowledge_access, connector=retrieval, judge_evidence=lambda *args, **kw: state.judge(*args, **kw))
         store = GatedStore(voice=None, transaction=lambda _: nullcontext(), segment=None,
                            agent_options=lambda _: dict(holder="test", read_tool=tools,
                                                         read=lambda _: agent.View(b, [], [], [])))
@@ -661,6 +662,40 @@ def test_revocation_during_slow_answer_is_not_skipped(spoken):
     spoken.transport._handler = answer
     result = ask(gateway, spoken.route, 2, deadline_ms=800)
     assert len(spoken.transport.requests) == 1 and result["status"] != "FOUND" and result["citations"] == []
+
+
+@pytest.mark.parametrize("status,supports", [("FOUND", (1,)), ("NO_ANSWER", ()), ("CONFLICT", ()), ("UNKNOWN", ())])
+def test_gateway_returns_the_verdict_unchanged(spoken, status, supports):
+    from tests.full_v1.acceptance.test_cross_channel_knowledge import judged
+
+    spoken.judge = judged(status, *supports)
+    result = ask(spoken.connect(), spoken.route, 2)
+    assert (result["status"], len(result["citations"])) == (status, len(supports))
+
+
+@pytest.mark.parametrize("engine,remaining", [(0.3, 0.5), (0.8, None)])
+def test_gateway_deadline_covers_judgement(spoken, engine, remaining):
+    from unittest.mock import Mock
+    from services.source_context.evidence_judge import EvidenceJudge
+
+    client, answer = Mock(), spoken.answer
+    client.with_options.return_value.responses.create.side_effect = TimeoutError("synthetic")
+    gateway = spoken.connect()
+    spoken.clock, spoken.judge = 1000.0, EvidenceJudge(client, "synthetic", 5.0)
+
+    def slow(request):
+        spoken.clock += engine
+        return answer
+
+    spoken.transport._handler = slow
+    result = ask(gateway, spoken.route, 2, deadline_ms=800)
+    assert (result["status"], result["citations"]) == ("UNKNOWN", [])
+    assert [c.kwargs["timeout"] for c in client.with_options.call_args_list] == (
+        [] if remaining is None else [pytest.approx(remaining)])
+    # 判定逾時只影響這次查詢，同一通話可繼續。
+    from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all
+    spoken.judge, engine = accept_all, 0
+    assert ask(gateway, spoken.route, 3, deadline_ms=800)["status"] == "FOUND"
 
 
 @pytest.mark.parametrize("timeout", [False, True])

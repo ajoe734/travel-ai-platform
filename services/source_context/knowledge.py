@@ -18,14 +18,38 @@ class _ApprovedScope(ServerRetrievalScope):
     mappings: list[dict]
 
 
+@dataclass(frozen=True)
+class EvidenceVerdict:
+    """整組引文的判定。supports 是支持答案的本輪引用序號，從 1 起算，僅 FOUND 可附。"""
+
+    status: str
+    supports: tuple[int, ...] = ()
+
+
+def _apply_verdict(verdict, citations):
+    """判定只能從本輪已核對的引用中挑選，不符格式即拒絕。"""
+    numbered = dict(enumerate(citations, 1))
+    if (not isinstance(verdict, EvidenceVerdict)
+            or verdict.status not in ("FOUND", "NO_ANSWER", "CONFLICT", "UNKNOWN")
+            or type(verdict.supports) is not tuple
+            or any(type(n) is not int or n not in numbered for n in verdict.supports)
+            or len(set(verdict.supports)) != len(verdict.supports)
+            or bool(verdict.supports) != (verdict.status == "FOUND")):
+        raise ValueError("evidence verdict")
+    return dict(status=verdict.status, citations=[c for n, c in numbered.items() if n in verdict.supports])
+
+
 def check_chunks(result):
     for item in result["citations"]:
         if sha256(item["chunk"].encode()).hexdigest() != item["chunk_hash"]:
             raise ValueError("chunk hash")
 
 
-def search(request, *, tenant_id, environment, current, scope_factory, retrieve, allow_evidence):
-    """同一輪的兩次快照須一致。外部結果只可作引用，不能改寫授權或觸發操作。"""
+def search(request, *, tenant_id, environment, current, scope_factory, retrieve, judge_evidence):
+    """同一輪的兩次快照須一致。外部結果只可作引用，不能改寫授權或觸發操作。
+
+    judge_evidence(query, result) 是外部 I/O，在兩次快照的交易之間執行，回傳 EvidenceVerdict。
+    """
     check_agent_output(request)
     if request.get("tool") != "knowledge.search":
         raise ValueError("knowledge.search")
@@ -54,10 +78,14 @@ def search(request, *, tenant_id, environment, current, scope_factory, retrieve,
             return unknown
         _validate("KnowledgeResult", result, tenant_id)
         check_chunks(result)
-        if any(c["mapping"] not in before.mappings for c in result["citations"]):
+        if (bool(result["citations"]) != (result["status"] == "FOUND")
+                or any(c["mapping"] not in before.mappings for c in result["citations"])):
             return unknown
-        if result["citations"] and allow_evidence(query, deepcopy(result)) is not True:
-            return unknown
+        if result["status"] == "FOUND":
+            try:
+                result.update(_apply_verdict(judge_evidence(query, deepcopy(result)), result["citations"]))
+            except Exception:  # 模型 SDK 的例外型別不固定，任何失敗都不能當成有答案。
+                result = deepcopy(unknown)
         after = current()
         if (after.scope(tenant_id, environment) != scope or _time(after.now) < _time(before.now)
                 or after != replace(before, now=after.now)):
@@ -97,7 +125,7 @@ class _WorkAccess(WorkPolicy):
                     channel=self.channel, purpose=self.purpose, visibility=self.visibility)
 
 
-def search_work(request, *, session, selected, case_id, work_id, authorize, connector, allow_evidence):
+def search_work(request, *, session, selected, case_id, work_id, authorize, connector, judge_evidence):
     """商家工作不冒用旅客 grant。每次重新驗證登入與工作，HTTP 在命令交易外。"""
     def current():
         with session.command(selected) as ctx:
@@ -117,7 +145,7 @@ def search_work(request, *, session, selected, case_id, work_id, authorize, conn
 
     return search(request, tenant_id=selected.principal.tenant_id, environment=None,
                   current=current, scope_factory=ServerRetrievalScope,
-                  retrieve=connector.retrieve, allow_evidence=allow_evidence)
+                  retrieve=connector.retrieve, judge_evidence=judge_evidence)
 
 
 @dataclass(frozen=True)

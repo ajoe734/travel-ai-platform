@@ -20,6 +20,7 @@ from services.application.thread_channels import KnowledgeRoute
 from services.conversations import agent, knowledge
 from services.conversations.knowledge import KnowledgeAccess, search
 from services.fulfillment.quote_availability import Product, Source, read_inventory, read_offer
+from services.source_context.knowledge import EvidenceVerdict
 from services.source_context.model import Question, resolve
 from tests.full_v1.application.test_http_entrypoint import call
 from tests.full_v1.contracts.test_thread_scope import BINDING, LEASE, LINK, NOW
@@ -41,7 +42,11 @@ REQUEST = {"tool": "knowledge.search", "query": "入住政策是什麼？"}
 
 def judged(status, *supports):
     """取代內容判定。supports 為本輪片段序號，從 1 起算。"""
-    return lambda _query, _result: status == "FOUND"
+    return lambda _query, _result, *, deadline=None: EvidenceVerdict(status, supports)
+
+
+def accept_all(_query, result, *, deadline=None):
+    return EvidenceVerdict("FOUND", tuple(range(1, len(result["citations"]) + 1)))
 
 
 def _for_tenant(value, tenant_id):
@@ -79,7 +84,7 @@ def _search(accesses, connector):
         current=lambda: next(iterator),
         scope_factory=ServerRetrievalScope,
         retrieve=connector.retrieve,
-        allow_evidence=lambda _query, _result: True,
+        judge_evidence=accept_all,
     )
 
 
@@ -226,7 +231,7 @@ def test_live_transaction_question_skips_retrieval_and_keeps_designated_source_r
 def _voice_result(access, connector, judge):
     context = dict(binding=access.binding)
     tools = knowledge.read_tools(current=lambda: (context, access.now), quote_request=None,
-                                 knowledge_access=lambda: access, connector=connector, allow_evidence=judge)
+                                 knowledge_access=lambda: access, connector=connector, judge_evidence=judge)
     return tools(context, REQUEST)["result"]
 
 

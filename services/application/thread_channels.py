@@ -43,5 +43,5 @@ class KnowledgeRoute:
     """正式 RegisteredRetrieval 與同一 StoreSession 的已授權回覆生成器。"""
     connector: object
     predicate: str
-    allow_evidence: Callable
+    judge_evidence: Callable
     response: Callable

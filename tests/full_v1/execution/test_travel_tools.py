@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from services.conversations.context import ScopedEvent, build_agent_context
 from services.execution import travel_tools as tools
+from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all
 from tests.full_v1.booking import test_quote_availability as prices
 from tests.full_v1.booking.test_agent_context import channel, events, ref
 from tests.full_v1.contracts.test_thread_scope import NOW, TENANT
@@ -92,7 +93,7 @@ def test_knowledge_search_bound_to_current_session():
     context = dict(binding=deepcopy(source.access.binding))
     read = tools.ReadTools(lambda: (context, NOW), None, lambda: source.access,
                            dict(scope_factory=SimpleNamespace, retrieve=source.retrieve,
-                                allow_evidence=lambda query, result: True))
+                                judge_evidence=accept_all))
     assert read(context, faq.REQUEST)["result"]["citations"][0]["chunk"] == faq.TEXT
     source.access.binding["session"] = ref(92)
     source.retrieve.reset_mock()
@@ -198,7 +199,7 @@ def test_knowledge_rechecks_before_sending_query(change):
 
     read = tools.ReadTools(lambda: (live, NOW), None, lambda: source.access,
                            dict(scope_factory=prepare, retrieve=source.retrieve,
-                                allow_evidence=lambda query, result: True))
+                                judge_evidence=accept_all))
     if change == "channel":
         with pytest.raises(PermissionError, match="stale read"):
             read(context, faq.REQUEST)

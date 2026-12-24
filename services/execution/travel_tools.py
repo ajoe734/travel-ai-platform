@@ -130,7 +130,8 @@ class QuoteRequest:
 class ReadTools:
     """current 重讀授權、渠道能力及需求版本，回傳 (context, DB 時間)。
 
-    deadline 是渠道入口給定的 time.monotonic() 截止點，只限制知識檢索。文字渠道沒有截止點。
+    deadline 是渠道入口給定的 time.monotonic() 截止點，只限制知識檢索與內容判定。
+    文字渠道沒有截止點，兩者各用自己設定的逾時。
     """
     current: Callable
     quote_request: Callable
@@ -161,17 +162,24 @@ class ReadTools:
                     initial = deepcopy(value)
                 return value
 
-            def retrieve(target, query):
-                # scope_factory 可能等待。送出旅客文字前確認渠道、grant 及資料集仍有效。
+            def recheck():
+                # 前一步可能等待。送出旅客文字前確認渠道、grant 及資料集仍有效。
                 live = access()
                 live.scope(tenant, b["environment"])
                 if _time(live.now) < _time(initial.now) or live != replace(initial, now=live.now):
                     raise PermissionError("stale knowledge access")
                 refresh()
+
+            def retrieve(target, query):
+                recheck()
                 return self.retrieval["retrieve"](target, query, deadline=deadline)
 
+            def judge(query, evidence):
+                recheck()
+                return self.retrieval["judge_evidence"](query, evidence, deadline=deadline)
+
             result = knowledge.search(output, tenant_id=tenant, environment=b["environment"],
-                                      current=access, **dict(self.retrieval, retrieve=retrieve))
+                                      current=access, **dict(self.retrieval, retrieve=retrieve, judge_evidence=judge))
             refresh()
         elif output.get("tool") == "quote.lookup" and b["purpose"] in ("QUOTE", "BOOK"):
             q = self.quote_request(deepcopy(b))

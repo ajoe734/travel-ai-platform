@@ -448,7 +448,7 @@ class ThreadRuntime:
                         raise _HttpError(403, "SCOPE_DENIED", "目前身分沒有此工作範圍") from exc
 
                 options["read_tool"] = knowledge.read_tools(current=current, quote_request=quote_request,
-                    knowledge_access=access, connector=retrieval.connector, allow_evidence=retrieval.allow_evidence)
+                    knowledge_access=access, connector=retrieval.connector, judge_evidence=retrieval.judge_evidence)
             else:
                 options["read_tool"] = ReadTools(current, quote_request, unavailable, {})
 
@@ -459,7 +459,8 @@ class ThreadRuntime:
         if result.get("tool") == "knowledge.search":
             status = result["result"]["status"]
             if status != "FOUND" or not retrieval:
-                return dict(status="UNKNOWN", tool="knowledge.search")
+                # 沒有 KnowledgeRoute 就無法寫入引用，不得回報有答案。
+                return dict(status="UNKNOWN" if status == "FOUND" else status, tool="knowledge.search")
             with retrieval.connector.session.command(retrieval.connector.selected) as ctx:
                 if (ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]
                         or self.authorize(ctx.conn, context, thread, "turn") is not True):

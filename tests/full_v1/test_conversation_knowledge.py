@@ -9,6 +9,7 @@ from unittest.mock import Mock
 from jsonschema import ValidationError
 
 from services.conversations.knowledge import KnowledgeAccess, search
+from services.source_context.knowledge import EvidenceVerdict
 from services.source_context.model import LIVE
 from tests.full_v1.contracts.test_thread_scope import (
     BASE, BINDING, END, LEASE, LINK, NOW, START, TENANT, ref,
@@ -20,6 +21,13 @@ TEXT = "早餐七點開始。"
 
 def digest(text):
     return sha256(text.encode()).hexdigest()
+
+
+def judge_known_text(query, result):
+    """只認得本檔的早餐條款，其他內容或標籤都不採用。"""
+    citations = result["citations"]
+    known = all(c["chunk"] == TEXT and c["citation"] == "早餐 §1" for c in citations)
+    return EvidenceVerdict("FOUND", tuple(range(1, len(citations) + 1))) if known else EvidenceVerdict("UNKNOWN")
 
 
 class KnowledgeTest(unittest.TestCase):
@@ -39,6 +47,7 @@ class KnowledgeTest(unittest.TestCase):
                                        knowledge_result=dict(BASE, status="FOUND", citations=[self.item]))
         self.retrieve = Mock(return_value=self.outcome)
         self.projections = None
+        self.judge = Mock(side_effect=judge_known_text)
 
     def run_search(self, request=REQUEST, after=None):
         items = self.outcome.knowledge_result["citations"] if self.projections is None else self.projections
@@ -47,9 +56,7 @@ class KnowledgeTest(unittest.TestCase):
         return search(request, tenant_id=TENANT, environment="MOCK",
                       current=Mock(side_effect=[self.access, after or self.access]),
                       scope_factory=SimpleNamespace, retrieve=self.retrieve,
-                      allow_evidence=lambda query, result: all(
-                          c["chunk"] == TEXT and c["citation"] == "早餐 §1"
-                          for c in result["citations"]))
+                      judge_evidence=self.judge)
 
     def assert_unknown(self, **kwargs):
         self.assertEqual(self.run_search(**kwargs), dict(BASE, status="UNKNOWN", citations=[]))
@@ -150,6 +157,88 @@ class KnowledgeTest(unittest.TestCase):
                 self.assert_unknown()
                 self.outcome.knowledge_result["citations"] = []
                 self.assertEqual(self.run_search(), dict(BASE, status=status, citations=[]))
+        # 檢索已有結論或自相矛盾時不送判定，判定不能把它改成有答案。
+        self.judge.assert_not_called()
+
+    def three_citations(self):
+        items = [dict(self.item, chunk=text, chunk_hash=digest(text), evidence_ref=ref(21 + i))
+                 for i, text in enumerate(("停車免費。", TEXT, "早餐在一樓。"))]
+        self.outcome.knowledge_result["citations"] = items
+        return items
+
+    def test_verdict_keeps_only_supporting_citations_in_retrieved_order(self):
+        items = self.three_citations()
+        for supports, kept in (((2,), [items[1]]), ((3, 2), items[1:]), ((1, 2, 3), items)):
+            with self.subTest(supports=supports):
+                self.judge.side_effect = lambda *_: EvidenceVerdict("FOUND", supports)
+                self.assertEqual(self.run_search(), dict(BASE, status="FOUND", citations=kept))
+        for status in ("NO_ANSWER", "CONFLICT", "UNKNOWN"):
+            with self.subTest(status=status):
+                self.judge.side_effect = lambda *_: EvidenceVerdict(status)
+                self.assertEqual(self.run_search(), dict(BASE, status=status, citations=[]))
+
+    def test_malformed_verdict_is_unknown(self):
+        self.three_citations()
+        for verdict in (True, None, "FOUND", dict(status="FOUND", supports=(1,)), ("FOUND", (1,)),
+                        EvidenceVerdict("FOUND"), EvidenceVerdict("FOUND", (0,)), EvidenceVerdict("FOUND", (4,)),
+                        EvidenceVerdict("FOUND", (-1,)), EvidenceVerdict("FOUND", (2, 2)),
+                        EvidenceVerdict("FOUND", (True,)), EvidenceVerdict("FOUND", (1.0,)),
+                        EvidenceVerdict("FOUND", ("1",)), EvidenceVerdict("FOUND", [1]), EvidenceVerdict("FOUND", None),
+                        EvidenceVerdict("found", (1,)), EvidenceVerdict(None), EvidenceVerdict(["FOUND"], (1,)),
+                        EvidenceVerdict("NO_ANSWER", (1,)), EvidenceVerdict("CONFLICT", (1, 2)),
+                        EvidenceVerdict("UNKNOWN", (1,))):
+            with self.subTest(verdict=verdict):
+                self.judge.side_effect = lambda *_: verdict
+                self.assert_unknown()
+
+    def test_judge_failure_is_unknown_without_a_second_attempt(self):
+        class SdkError(Exception):
+            """模型 SDK 的例外不屬於 OSError 或 ValueError。"""
+
+        for error in (TimeoutError("timeout"), SdkError("503"), PermissionError(), RuntimeError()):
+            with self.subTest(error=error):
+                self.judge.reset_mock()
+                self.judge.side_effect = error
+                self.assert_unknown()
+                self.judge.assert_called_once()
+
+    def test_judge_cannot_rewrite_citations(self):
+        def rewrite(query, result):
+            result["status"] = "CONFLICT"
+            result["citations"][0].update(chunk="改寫", citation="改寫")
+            result["citations"].append(dict(result["citations"][0], evidence_ref=ref(88)))
+            return EvidenceVerdict("FOUND", (1,))
+
+        self.judge.side_effect = rewrite
+        self.assertEqual(self.run_search(), dict(BASE, status="FOUND", citations=[self.item]))
+        self.judge.side_effect = lambda query, result: (rewrite(query, result), EvidenceVerdict("FOUND", (2,)))[1]
+        self.assert_unknown()
+
+    def test_change_during_judgement_is_never_an_answer(self):
+        """判定可能耗時數秒，期間的撤回、改版、到期與撤權都以重讀結果為準。"""
+        for status in ("FOUND", "NO_ANSWER", "CONFLICT"):
+            for change in (dict(revoked_at=NOW), dict(source_revision="v2")):
+                with self.subTest(status=status, change=change):
+                    self.setUp()
+
+                    def withdraw(query, result):
+                        self.access.mappings[0] = dict(self.source, **change)
+                        return EvidenceVerdict(status, (1,) if status == "FOUND" else ())
+
+                    self.judge.side_effect = withdraw
+                    self.assert_unknown()
+
+        def revoke(query, result):
+            self.access.link["revoked_at"] = NOW
+            return EvidenceVerdict("FOUND", (1,))
+
+        self.setUp()
+        self.judge.side_effect = revoke
+        self.assert_unknown()
+        self.setUp()
+        self.source["effective_until"] = self.item["mapping"]["effective_until"] = "2026-12-20T11:01:00Z"
+        self.assert_unknown(after=replace(self.access, now="2026-12-20T11:01:00Z"))
+        self.judge.assert_called_once()
 
     def test_no_second_read_or_diagnostics_on_failure(self):
         for error in (TimeoutError("timeout"), ConnectionError("unavailable"), PermissionError()):
