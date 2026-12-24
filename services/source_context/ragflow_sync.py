@@ -578,6 +578,7 @@ def create_ingestion_connector(
     credential_resolver: Callable[[str], str],
     transport: SyncHttpTransport | None = None,
     timeout_seconds: float = 10.0,
+    upload_timeout_seconds: float = 120.0,
     capability: Any = None,
     require_active: bool = True,
 ) -> RagflowIngestionConnector:
@@ -607,6 +608,7 @@ def create_ingestion_connector(
         credential_ref=registered["credential_ref"],
         isolation_mode=registered["isolation_mode"],
         timeout_seconds=timeout_seconds,
+        upload_timeout_seconds=upload_timeout_seconds,
     )
     return RagflowIngestionConnector(boundary, transport=transport, capability=capability)
 

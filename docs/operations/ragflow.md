@@ -68,6 +68,20 @@
   - 文字渠道沒有 `deadline_ms`，沿用 `timeout_seconds`。
   - 有兩種情況仍可能超過上限，都發生在連線建立之前：系統的網域名稱解析無法中途取消；名稱對應多個位址且都沒有回應時，各位址分別計時。正式環境的 `base_url` 應使用 IP 位址，或只對應單一位址且能快速解析的名稱。
   - 目前沒有熔斷。引擎持續無回應時，每次查詢仍會等到各自的上限。
+- **文件同步時限**：文件同步與檢索共用同一套時限機制（`connectors/ragflow/request_limits.py`），計時範圍與上述兩種例外都相同。上限由 `TenantInstanceBoundary` 或 `create_ingestion_connector` 設定，每個請求各自計時：
+
+  | 參數 | 預設 | 適用操作 |
+  | --- | --- | --- |
+  | `timeout_seconds` | 10 秒 | 上傳以外的所有同步操作，包括停用、刪除與查詢 |
+  | `upload_timeout_seconds` | 120 秒 | 只有 `upload_document` |
+
+  - 120 秒是工程預設，不是實測值。請依最大檔案與可用頻寬調整，並預留引擎處理時間。例如 100 MB 檔案經 10 Mbps 連線，光是送出就要約 80 秒。
+  - 任何階段逾時都會關閉連線並回報 `UNKNOWN`／`TIMEOUT`（`retryable=true`）。連線遭拒或回應中斷則回報 `UNKNOWN`／`TRANSPORT_ERROR`。沒有背景請求，也不自動重送。
+  - 逾時只表示平台沒有收到完整回應，引擎可能已經執行。依操作處理：
+    - 上傳：紀錄為 `upload_state='UNKNOWN'`。以相同參數重跑 `sync_source_document`，它會先以檔名查詢引擎，不會再次上傳。
+    - 撤回時的停用或刪除：紀錄維持 `WITHDRAW_PENDING`，檢索持續阻擋。以 `retry_pending_delete` 重跑，確認引擎查無文件後才會改為 `DELETED`。
+    - 建立 dataset：先在引擎內確認是否已建立，再決定是否重試，以免重複建立。
+  - 以上行為只以本機合成伺服器驗證，尚未在正式環境或真實引擎上量測。
 - **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，再以文件識別複查引擎確已查無文件，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
 - **撤回沒有文件識別的紀錄**：上傳遭拒或結果不明時，紀錄沒有 `ragflow_document_id`。撤回與 `retry_pending_delete` 會先以檔名查詢引擎一次，依回傳的 `reason` 處理：
   - `UPLOAD_NEVER_ACCEPTED_CONFIRMED`：上傳曾被引擎明確拒絕（`upload_state='FAILED'`），且引擎查無此檔名。已結案為 `DELETED`，不需處理。

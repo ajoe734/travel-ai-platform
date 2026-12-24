@@ -22,10 +22,12 @@ from connectors.ragflow import (
     SyncHttpRequest,
     SyncHttpResponse,
     TenantInstanceBoundary,
+    UrllibSyncTransport,
     normalize_ragflow_base_url,
 )
 from services.authorization.canonical_json import payload_hash as canonical_payload_hash
 from services.source_context import ragflow_sync
+from tests.full_v1.source_context.test_ragflow_retrieval import SlowRagflow
 
 BASE_TIME = datetime(2026, 12, 15, 8, 0, 0, tzinfo=timezone.utc)
 EFF_FROM = BASE_TIME - timedelta(days=1)
@@ -1025,6 +1027,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.instance_id = "ragflow-shared-01"
         self.dataset_id = "ds-a"
         self.base_url = "http://ragflow.internal:9380"
+        self.limits: dict[str, float] = {}
         self.cred_ref = "projects/demo/secrets/ragflow-a/versions/1"
         self.config = RagflowConfig(
             base_url=self.base_url,
@@ -1182,6 +1185,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             api_key="unit-test-only-key",
             credential_ref=credential_ref or self.cred_ref,
             isolation_mode=isolation_mode,
+            **self.limits,
         )
 
     def _op_key(self, source_id: str | None = None, revision: int = 1) -> str:
@@ -6250,6 +6254,63 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 self.assertEqual((result["status"], result["retryable"]), ("UNKNOWN", True))
                 self.assertTrue(result["reason"].startswith("RECONCILE_LIST_"))
                 self.assertEqual([request.method for request in transport.requests], ["GET"])
+
+    # --- 以本機慢速伺服器驗證逾時後的平台狀態 ---
+
+    def _use_server(self, server: SlowRagflow, **limits: float) -> None:
+        self.setUp()
+        self.base_url, self.limits = server.url, limits
+        self.config = dataclasses.replace(self.config, base_url=server.url)
+        self._register_default_dataset()
+
+    def test_connector_factory_forwards_both_limits(self) -> None:
+        self._register_default_dataset()
+
+        def limits(**options: float) -> tuple[float, float]:
+            boundary = ragflow_sync.create_ingestion_connector(
+                self.ctx_a, instance_id=self.instance_id, dataset_id=self.dataset_id,
+                credential_resolver=self.cred_resolver, **options).boundary
+            return boundary.timeout_seconds, boundary.upload_timeout_seconds
+
+        self.assertEqual(limits(), (10.0, 120.0))
+        self.assertEqual(limits(timeout_seconds=3, upload_timeout_seconds=45), (3.0, 45.0))
+
+    def test_upload_timeout_is_sent_once_and_recorded_as_unknown(self) -> None:
+        for behavior in ("silent", "headers", "body", "error_body"):
+            with self.subTest(behavior=behavior):
+                # 第二個連線會得到完整回應，因此重送必定改變結果與請求數。
+                with SlowRagflow(behavior, "ok", body=_sync_ok([{"id": "doc-a-1"}]).body) as server:
+                    self._use_server(server, timeout_seconds=5.0, upload_timeout_seconds=0.3)
+                    result = self._sync(self._seed_approval(), UrllibSyncTransport())
+                self.assertEqual((result["status"], result["reason"], result["retryable"]),
+                                 ("UNKNOWN", "TIMEOUT", True))
+                self.assertEqual([line.split()[0] for line in server.request_lines], ["POST"])
+                row = self._row()
+                self.assertEqual((row["upload_state"], row["index_state"], row["ragflow_document_id"]),
+                                 ("UNKNOWN", "LAGGING", None))
+
+    def test_delete_timeout_stays_pending_until_confirmed(self) -> None:
+        for behavior in ("silent", "headers", "body", "error_body"):
+            for before, reason, methods in (
+                ((), "DISABLE_FAILED:TIMEOUT", ["PATCH"]),
+                (("ok",), "DELETE_UNKNOWN:TIMEOUT", ["PATCH", "DELETE"]),
+            ):
+                with self.subTest(behavior=behavior, stage=methods[-1]):
+                    with SlowRagflow(*before, behavior, "ok", body=_sync_ok({}).body) as server:
+                        self._use_server(server, timeout_seconds=0.3)
+                        self._sync(self._seed_approval(), _SyncFakeTransport(
+                            [_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})]))
+                        result = self._withdraw(UrllibSyncTransport())
+                    self.assertEqual(
+                        (result["index_state"], result["deleted"], result["retryable"], result["reason"]),
+                        ("WITHDRAW_PENDING", False, True, reason))
+                    self.assertEqual([line.split()[0] for line in server.request_lines], methods)
+                    self.assertEqual((self._row()["index_state"], self._row()["deleted_at"]),
+                                     ("WITHDRAW_PENDING", None))
+                    self._assert_blocked()
+
+                    engine = _FakeEngine([self._remote_doc()], before_send=self._assert_blocked)
+                    self.assertEqual((self._retry_delete(engine)["index_state"], engine.docs), ("DELETED", {}))
 
 
 if __name__ == "__main__":
