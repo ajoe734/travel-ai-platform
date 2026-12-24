@@ -37,9 +37,6 @@ services:
       REDIS_PASSWORD: ${KVROCKS_PASSWORD:?KVROCKS_PASSWORD must be set via secret store}
       NATS_HOST: nats
       NATS_PORT: "4222"
-      RAGFLOW_CRYPTO_ENABLED: "true"
-      RAGFLOW_CRYPTO_ALGORITHM: aes-256-cbc
-      RAGFLOW_CRYPTO_KEY: ${RAGFLOW_CRYPTO_KEY:?RAGFLOW_CRYPTO_KEY must be set via secret store}
       RAGFLOW_CONNECTOR_KEY: ${RAGFLOW_CONNECTOR_KEY:?RAGFLOW_CONNECTOR_KEY must be set via secret store}
       DISABLE_PASSWORD_LOGIN: "true"
     mem_limit: ${RAGFLOW_MEM_LIMIT:-8g}

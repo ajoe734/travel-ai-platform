@@ -626,7 +626,6 @@ def generate_secrets() -> dict[str, str]:
         "OBJECT_STORE_USER": "ragflow" + secrets.token_hex(6),
         "OBJECT_STORE_PASSWORD": password(),
         "KVROCKS_PASSWORD": password(),
-        "RAGFLOW_CRYPTO_KEY": key(),
         "RAGFLOW_CONNECTOR_KEY": key(),
         "TRAVEL_DB_PASSWORD": password(),
         "TRAVEL_APP_PASSWORD": password(),
@@ -914,6 +913,23 @@ def container_facts(project: str) -> dict[str, dict[str, Any]]:
             "image": row["Config"]["Image"], "health": row["State"].get("Health", {}).get("Status"),
         }
     return dict(sorted(result.items()))
+
+
+def api_environment(project: str) -> dict[str, str]:
+    """執行中 ragflow-api 容器的環境變數。含有秘密，不得直接寫入證據。"""
+    [api] = [row for row in project_containers(project)
+             if row["Config"]["Labels"]["com.docker.compose.service"] == "ragflow-api"]
+    return dict(item.split("=", 1) for item in api["Config"]["Env"])
+
+
+def environment_report(project: str) -> dict[str, Any]:
+    """引擎不讀取 RAGFLOW_CRYPTO 開頭的設定，容器不得再帶入。只記錄變數名稱，不記錄任何值。"""
+    names = sorted(api_environment(project))
+    return verdict({
+        "api_has_no_ragflow_crypto_setting": not any(name.startswith("RAGFLOW_CRYPTO") for name in names),
+        # 對照：讀得到有效的金鑰設定，才能證明上一項不是因為沒有讀到環境變數。
+        "api_has_the_effective_key_setting": EFFECTIVE_KEY_SETTING in names,
+    }, variable_names=names)
 
 
 def connect_probe(url: str, *prefix: str) -> dict[str, Any]:
@@ -3374,12 +3390,7 @@ class DedicatedMeasurement(Measurement):
 
     def credentials(self) -> dict[str, Any]:
         """比對執行中容器的秘密，並以對方的 API key 呼叫管理與檢索兩條正式路徑。只記錄是否相同，不記錄內容。"""
-        environments = []
-        for instance in self.instances.values():
-            [api] = [row for row in project_containers(instance.project)
-                     if row["Config"]["Labels"]["com.docker.compose.service"] == "ragflow-api"]
-            environments.append(dict(item.split("=", 1) for item in api["Config"]["Env"]))
-        first, second = environments
+        first, second = (api_environment(instance.project) for instance in self.instances.values())
         distinct = {name: bool(first.get(name) and second.get(name)) and first[name] != second[name]
                     for name in DEDICATED_SECRET_ENV}
         distinct["RAGFLOW_API_KEY"] = self.travel.api_key("north") != self.travel.api_key("south")
@@ -3698,7 +3709,10 @@ def command_start(state: State, args: argparse.Namespace) -> int:
         network = verdict(network_checks(reachable[instance], services, egress, instance),
                           services=services, egress=egress)
         state.write(instance.evidence("network"), network)
-        checks = {**network["checks"], "api_started_without_restart": never_restarted(reports[instance])}
+        environment = environment_report(instance.project)
+        state.write(instance.evidence("environment"), environment)
+        checks = {**network["checks"], **environment["checks"],
+                  "api_started_without_restart": never_restarted(reports[instance])}
         failed += [f"{instance.project}.{name}" for name, ok in checks.items() if not ok]
     print(f"啟動檢查未通過: {failed or '無'}", flush=True)
     return 1 if failed else 0

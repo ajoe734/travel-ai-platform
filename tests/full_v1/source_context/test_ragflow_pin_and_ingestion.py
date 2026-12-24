@@ -219,6 +219,29 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
             with self.assertRaisesRegex(EnginePinError, "掛載檔沒有作用", msg=label):
                 validate(override=override)
 
+    def test_deployment_lists_only_the_encryption_key_the_engine_reads(self) -> None:
+        """v1.1.0 不讀取任何 RAGFLOW_CRYPTO 設定。部署檔若再出現，會讓人誤以為資料已加密。"""
+        self.assertEqual([path.name for path in sorted(DEPLOY.rglob("*"))
+                          if path.is_file() and "RAGFLOW_CRYPTO" in path.read_text(encoding="utf-8").upper()], [])
+        topology = json.loads((DEPLOY / "gcp-topology.json").read_text(encoding="utf-8"))
+        self.assertEqual(topology["credential_rotation"]["encryption_keys"], ["RAGFLOW_CONNECTOR_KEY"])
+
+        # 有效的金鑰仍是必填，共用與專屬部署都一樣。
+        isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
+        dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")
+        env = parse_env_file((DEPLOY / ".env.example").read_text(encoding="utf-8"))
+        cfg = validate_isolated_compose_config(isolated, env, deploy_dir=DEPLOY)
+        self.assertEqual(
+            cfg["services"]["ragflow-api"]["environment"]["RAGFLOW_CONNECTOR_KEY"], env["RAGFLOW_CONNECTOR_KEY"])
+        alpha, beta = _tenant_env("alpha", "19381"), _tenant_env("beta", "19382")
+        for missing in ({}, {"RAGFLOW_CONNECTOR_KEY": ""}):
+            unset = {key: value for key, value in env.items() if key != "RAGFLOW_CONNECTOR_KEY"} | missing
+            tenant = {key: value for key, value in beta.items() if key != "RAGFLOW_CONNECTOR_KEY"} | missing
+            with self.assertRaisesRegex(EnginePinError, "缺少必填環境變數 RAGFLOW_CONNECTOR_KEY"):
+                validate_isolated_compose_config(isolated, unset, deploy_dir=DEPLOY)
+            with self.assertRaisesRegex(EnginePinError, "缺少必填環境變數 RAGFLOW_CONNECTOR_KEY"):
+                validate_dedicated_tenant_compose_pair(isolated, dedicated, unset, [alpha, tenant], deploy_dir=DEPLOY)
+
     def test_only_ragflow_api_is_reachable_from_host_and_tenants_share_no_network(self) -> None:
         isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
         dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")

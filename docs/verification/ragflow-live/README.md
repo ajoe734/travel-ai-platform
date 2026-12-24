@@ -32,6 +32,7 @@
 | [51588685159](https://github.com/ajoe734/travel-ai-platform/actions/runs/51588685159) | `87c0aeb` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-45` 執行。新增建立 dataset 逾時、回應遺失、依名稱查詢與解析中斷的演練，見[建立 dataset 逾時與解析中斷](#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45) |
 | [51600874005](https://github.com/ajoe734/travel-ai-platform/actions/runs/51600874005) | `efc0d69` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-46` 執行。新增以自架供應商登記非內建模型的演練，見[非內建嵌入模型的接回](#非內建嵌入模型的接回voice-e2e-travel-01-dev-46) |
 | [51611968010](https://github.com/ajoe734/travel-ai-platform/actions/runs/51611968010) | `efab1c0` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-47` 執行。新增兩個專屬租戶同時在線的隔離檢查，見[兩個專屬租戶同時在線](#兩個專屬租戶同時在線voice-e2e-travel-01-dev-47) |
+| [51626360558](https://github.com/ajoe734/travel-ai-platform/actions/runs/51626360558) | `3291a4d` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-48` 執行。移除引擎不讀取的加密設定，並檢查容器環境，見[移除不讀取的加密設定](#移除不讀取的加密設定voice-e2e-travel-01-dev-48) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -855,6 +856,8 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 
 **留待原卡處理：** `docker-compose.isolated.yml` 仍要求填寫 `RAGFLOW_CRYPTO_KEY`，`gcp-topology.json` 也仍把它列為加密金鑰。兩個檔案不在本卡可修改的範圍，因此只在 `.env.example` 與維運手冊註明它沒有作用。建議另行移除，避免誤以為資料已加密。
 
+**後續（`VOICE-E2E-TRAVEL-01-DEV-48`）：** 三個設定已從部署檔、範本與拓撲移除，見[移除不讀取的加密設定](#移除不讀取的加密設定voice-e2e-travel-01-dev-48)。上一段是 DEV-47 當時的狀態。
+
 ### 實機結果
 
 - 執行：[run 51611968010](https://github.com/ajoe734/travel-ai-platform/actions/runs/51611968010)，手動觸發，SHA `efab1c0d89ba9c46656eb7f6530cd1d2a90ba512`。這是量測所屬的最終程式版本，之後的提交只改文件。第一次執行即通過，沒有失敗的 run。
@@ -922,6 +925,61 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 | `python3 scripts/validate_repository.py` | 通過 |
 
 - 最終候選以該 SHA 的 CI 為準。
+
+## 移除不讀取的加密設定（VOICE-E2E-TRAVEL-01-DEV-48）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-48`（Owner `Claude2`、Reviewer `Antigravity2`）移除 DEV-47 查出沒有作用的 `RAGFLOW_CRYPTO_ENABLED`、`RAGFLOW_CRYPTO_ALGORITHM` 與 `RAGFLOW_CRYPTO_KEY`，並依原始碼改寫金鑰輪替說明。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由 Supervisor 在合併後核對。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements` 或 `real_channels`。原卡的正式驗收、門檻核准與人工標註語料都不因此解除。**
+
+### 變更
+
+- 部署檔、`.env.example` 與 `gcp-topology.json` 不再出現這三個設定，加密金鑰只列 `RAGFLOW_CONNECTOR_KEY`。沒有保留相容欄位或開關。
+- 引擎從未讀取這些設定，因此移除不影響既有資料。
+- 量測的啟動步驟新增檢查：執行中的 `ragflow-api` 不得有 `RAGFLOW_CRYPTO` 開頭的環境變數，且必須讀得到 `RAGFLOW_CONNECTOR_KEY`。後者用來證明檢查確實讀到了容器環境。證據只記錄變數名稱，不記錄值。
+- 輪替說明改寫於[維運手冊第 3 節](../../operations/ragflow.md#3-憑證管理與輪替不影響即時交易)，附固定提交的檔案與行號。舊版 `gcp-topology.json` 寫的「新舊金鑰並存」只適用於 API key。`RAGFLOW_CONNECTOR_KEY` 只接受一把，更換後須重新輸入既有連接器的憑證。
+
+### 本卡實機結果
+
+- 執行：[run 51626360558](https://github.com/ajoe734/travel-ai-platform/actions/runs/51626360558)，手動觸發，SHA `3291a4dd9d1ab059883055d19ff3cef2f7789b6a`。這是量測所屬的最終程式版本，之後的提交只改文件。第一次執行即通過。
+- 附件保留至 2027-03-24，未提交到 repo。語料與標註雜湊都沒有改變（`ee8cd48d…`、`11fc0ac2…`）。
+
+| 項目 | 共用實例 | 專屬租戶 |
+| --- | --- | --- |
+| 附件 | `ragflow-live-51626360558-1` | `ragflow-dedicated-51626360558-1` |
+| SHA-256 | `501c886bddecb21e076bd8999be808be540e2d98d240628f78b8e64f1a1530d7` | `5957322ed5342d28b07639a6f804dbf8d7ba345c6af7e21a59821e430f47d1c1` |
+| 必要結果 | 二十一項全部通過 | 九項全部通過 |
+| 容器環境檢查 | 通過（`environment.json`） | 兩個租戶都通過（`environment-tenant-*.json`） |
+| 秘密掃描 | 比對 13 項，命中 0 | 比對 38 項，命中 0 |
+| 容器、網路與磁碟區 | 全部移除 | 全部移除 |
+
+秘密掃描的比對項數比 DEV-47 少，因為不再產生 `RAGFLOW_CRYPTO_KEY`。
+
+### 尚未驗證
+
+- 兩種輪替流程都沒有實機演練，步驟依原始碼撰寫。DEV-47 只證明金鑰不同時舊密文無法讀取，沒有測試更換金鑰後重新輸入憑證。
+- 沒有以舊 env 檔（仍留有 `RAGFLOW_CRYPTO_KEY`）實機啟動。部署檔已不引用該欄位，多餘的值不會進入容器。
+
+### 本卡驗收依據
+
+| 驗收項 | 依據 |
+| --- | --- |
+| 部署檔、範本與拓撲不再列出這些設定 | `test_deployment_lists_only_the_encryption_key_the_engine_reads` |
+| 該測試能發現缺陷 | 配 `f1f7a77` 的部署檔為 1 失敗、36 通過，並列出三個檔案。把三個變數分別加回兩份 compose 檔與 `.env.example`，共 9 種情況全部失敗 |
+| 量測腳本不再產生此值，並檢查容器環境 | `test_engine_keys_decode_to_32_bytes`、`test_environment_report_*`、兩個啟動測試的新負例，以及上表的實機結果 |
+| 缺少 `RAGFLOW_CONNECTOR_KEY` 時仍被拒絕 | 同第一列的測試，涵蓋未設定與空值、共用與專屬部署 |
+| 兩個租戶使用相同值時仍被拒絕 | 既有的 `test_dedicated_tenants_use_one_effective_secret_source_each`，沒有修改 |
+| 輪替說明與靜態加密說明 | 維運手冊第 3 節 |
+
+本機以 Python 3.12.3 執行，退出碼都是 0：
+
+| 命令 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- |
+| `pytest tests/test_ragflow_live_measurement.py` | 386 | 0 | 0 |
+| `pytest tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` | 37 | 0 | 0 |
+| `python3 scripts/validate_repository.py` | 通過 | | |
+
+- 本機沒有執行其他測試，最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 
