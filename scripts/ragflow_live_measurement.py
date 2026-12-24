@@ -1551,6 +1551,8 @@ class Measurement:
                 [call["path"] for call in row["outbound"]] == ["/api/v1/retrieval"] for row in rows),
             "recovered_after_restart": all(
                 row["recovered_status"] == "FOUND" and row["recovered_target_hits"] for row in rows),
+            "doc_engine_outage_retryable": all(
+                row["retryable"] is True for row in rows if row["scenario"] == "doc_engine_stopped"),
             "missing_dataset_not_retryable": (
                 control["status"] == "UNKNOWN" and control["reason_code"] == "RAGFLOW_API_ERROR"
                 and control["retryable"] is False and control["fallback_used"] is False and not control["hits"]),
