@@ -283,6 +283,11 @@ def test_outage_drill_keeps_control_apart_from_outage_rows(tmp_path):
     assert result["checks"]["only_official_retrieval_attempted"] is True
 
 
+def test_outage_drill_requires_doc_engine_outage_to_be_retryable(tmp_path):
+    checks = run_outage_drill(tmp_path, doc_engine=outage_result())["checks"]
+    assert [name for name, passed in checks.items() if not passed] == ["doc_engine_outage_retryable"]
+
+
 @pytest.mark.parametrize("changes", [
     {"retryable": True}, {"status": "NO_ANSWER", "reason_code": "NO_MATCHES"}, {"fallback_used": True},
     {"reason_code": "RAGFLOW_TIMEOUT"}, {"hits": [{"document": "x", "revision": 1}]}])

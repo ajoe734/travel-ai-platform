@@ -1215,6 +1215,63 @@ class TestRagflowRetrievalConnector(unittest.TestCase):
         self.assertEqual(res_empty.reason_code, "NO_ELIGIBLE_DATASETS")
         self.assertEqual(empty_transport.call_count, 0)
 
+    def test_only_measured_doc_engine_outage_is_retryable(self) -> None:
+        # 訊息格式取自 v1.1.0 實機故障演練（run 51539358235），位址與識別碼為合成值。
+        outage = (
+            "retrieval search failed: search failed: search failed: opensearch: search index "
+            f'"ragflow_{"0a" * 16}": search failed: search request failed: dial tcp: '
+            "lookup opensearch on 127.0.0.11:53: server misbehaving"
+        )
+        cases = [
+            ("measured outage", {"code": 102, "message": outage}, True),
+            ("missing dataset, measured", {"code": 404, "message": "Resource not found"}, False),
+            ("missing dataset, code 102", {"code": 102, "message": "dataset 0a0a not found"}, False),
+            ("outage text under another code", {"code": 404, "message": outage}, False),
+            ("message absent", {"code": 102}, False),
+            ("message null", {"code": 102, "message": None}, False),
+            ("message number", {"code": 102, "message": 102}, False),
+            ("message list", {"code": 102, "message": [outage]}, False),
+            ("message object", {"code": 102, "message": {"text": outage}}, False),
+            ("message empty", {"code": 102, "message": ""}, False),
+            ("extra prefix", {"code": 102, "message": "dataset not found; " + outage}, False),
+            ("extra suffix", {"code": 102, "message": outage + "\n"}, False),
+            (
+                "engine answered with an error",
+                {"code": 102, "message": outage.split("search request failed")[0] + "search error (status 400): {}"},
+                False,
+            ),
+            (
+                "embedding service unreachable",
+                {
+                    "code": 102,
+                    "message": "retrieval search failed: search failed: GetVector failed: query embedding failed: "
+                    "dial tcp: lookup embedding on 127.0.0.11:53: server misbehaving",
+                },
+                False,
+            ),
+            (
+                "unmeasured connection error",
+                {"code": 102, "message": outage.split("dial tcp")[0] + "dial tcp 192.0.2.1:9201: connect: refused"},
+                False,
+            ),
+        ]
+        valid = _make_mapping()
+        for name, payload, expected_retry in cases:
+            with self.subTest(name):
+                transport = FakeTransport(RagflowHttpResponse(status_code=200, body=json.dumps(payload)))
+                with self.assertNoLogs(level="DEBUG"):
+                    res = _build_connector(FakeMappingStore([[valid]]), transport).retrieve(_make_scope(), "入住時間")
+                self.assertIs(res.retryable, expected_retry)
+                self.assertEqual((res.status, res.reason_code), ("UNKNOWN", "RAGFLOW_API_ERROR"))
+                self.assertEqual((res.http_status, res.ragflow_code), (200, payload["code"]))
+                self.assertIs(res.fallback_used, False)
+                self.assertEqual((res.verified_citations, res.knowledge_result["citations"]), ((), []))
+                self.assertEqual(transport.call_count, 1)
+                message = payload.get("message")
+                if isinstance(message, str) and message:
+                    self.assertNotIn(message, repr(res))
+                self.assertNotIn("lookup", repr(res))
+
     def test_source_context_purpose_authorization_preread_postread_and_mixed(self) -> None:
         self.assertEqual(RETRIEVABLE_SOURCE_CONTEXT_PURPOSES, frozenset({"guest_terms", "internal_note"}))
         self.assertEqual(
