@@ -3452,6 +3452,30 @@ def test_concurrent_reconcile_has_one_winner(
     assert len(_reconcile_audits(admin_database_url, r.a)) == 1
 
 
+def test_reconcile_locks_every_trigger_key_before_updating(diverged, monkeypatch):
+    """鍵公式若與觸發器不同，更新時就會多取得預先鎖定以外的 advisory lock。"""
+    r = diverged
+    update = ragflow_sync._set_instance_credential_ref
+    held: list[set] = []
+
+    def record(ctx) -> None:
+        held.append(set(ctx.conn.execute(
+            "SELECT classid, objid FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()").fetchall()))
+
+    def recorded_update(ctx, *args) -> int:
+        record(ctx)
+        updated = update(ctx, *args)
+        record(ctx)
+        return updated
+
+    monkeypatch.setattr(ragflow_sync, "_set_instance_credential_ref", recorded_update)
+    with r.session.command(r.session.switch(r.a)) as ctx:
+        ragflow_sync.reconcile_tenant_credential_refs(ctx, **{**r.repair, "credential_ref": f"{r.new}-third"})
+    before, after = held
+    # 據點命令鎖、三個參照、實例與端點各一。
+    assert len(before) == 6 and after == before
+
+
 @pytest.mark.parametrize("session_lock", [True, False])
 def test_reconcile_does_not_deadlock_with_another_tenant_rotating_on_the_shared_instance(
         rotation, admin_database_url, app_database_url, monkeypatch, session_lock):

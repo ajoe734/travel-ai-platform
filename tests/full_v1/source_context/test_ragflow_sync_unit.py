@@ -75,6 +75,7 @@ class _FakeDb:
         self.doc_syncs: dict[tuple[str, str, int], dict] = {}
         self.committed_doc_syncs: dict[tuple[str, str, int], dict] = {}
         self.audits: list[tuple[str, str, dict]] = []
+        self.advisory_locks: list[int] = []
         self.roles: dict[tuple[str, str], str] = {}
         self.in_transaction: bool = False
         self._snapshot: dict | None = None
@@ -240,6 +241,13 @@ class _FakeDb:
             return _FakeCursor(sorted(
                 (d["dataset_id"], d["credential_ref"]) for d in self.datasets.values()
                 if (d["tenant_id"], d["instance_id"]) == (tenant_id, inst)))
+        if norm.startswith("SELECT DISTINCT HASHTEXTEXTENDED("):
+            if not norm.endswith("ORDER BY LOCK_KEY"):
+                raise AssertionError(f"advisory lock 必須依鍵值順序取得: {sql}")
+            return _FakeCursor([(1,), (2,)])  # 鍵公式與實際鎖定由 PostgreSQL 測試核對
+        if norm == "SELECT PG_ADVISORY_XACT_LOCK(%S::BIGINT)":
+            self.advisory_locks.append(params[0])
+            return _FakeCursor()
         if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET CREDENTIAL_REF = %S, UPDATED_AT = CLOCK_TIMESTAMP() WHERE TENANT_ID = %S AND INSTANCE_ID = %S"):
             cred, tenant_id, inst = params
             keys = [key for key in self.datasets if key[:2] == (tenant_id, inst)]
@@ -6392,6 +6400,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
     def test_reconcile_can_only_be_applied_once(self) -> None:
         expected = self._diverge()
         self._reconcile(expected)
+        self.assertEqual(self.db.advisory_locks, [1, 2])
         with self.assertRaisesRegex(PermissionError, "登記不符"):
             self._reconcile(expected, credential_ref=self.ROTATED_REF)
         with self.assertRaisesRegex(PermissionError, "rotate_tenant_credential_ref"):

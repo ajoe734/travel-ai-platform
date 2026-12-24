@@ -1058,6 +1058,31 @@ def _lock_instance_registrations(ctx: Any, instance_id: str) -> list[Any]:
     ).fetchall()
 
 
+def _lock_reconcile_keys(ctx: Any, instance_id: str, credential_ref: str) -> None:
+    """更新前依鍵值順序，一次取得本租戶在此實例各列觸發器會用到的全部 advisory lock。
+
+    觸發器只在單列內排序。修復時各列的目前參照不同，跨列取鎖的順序會與共用實例的其他租戶相反而互鎖。
+    鍵公式必須與 ``guard_ragflow_tenant_dataset_isolation`` 相同；同一交易可重複取得，觸發器不會再等待。
+    """
+    keys = ctx.conn.execute(
+        """
+        SELECT DISTINCT hashtextextended(v.name, 0) AS lock_key
+        FROM ragflow_tenant_dataset r
+        CROSS JOIN LATERAL (VALUES
+            ('ragflow_credential:' || r.credential_ref),
+            ('ragflow_credential:' || %s::text),
+            ('ragflow_instance:' || r.instance_id),
+            ('ragflow_endpoint:' || r.base_url)
+        ) AS v(name)
+        WHERE r.tenant_id = %s AND r.instance_id = %s
+        ORDER BY lock_key
+        """,
+        (credential_ref, ctx.tenant, instance_id),
+    ).fetchall()
+    for (key,) in keys:
+        ctx.conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (key,))
+
+
 def _set_instance_credential_ref(ctx: Any, instance_id: str, credential_ref: str) -> int:
     """把本租戶在同一實例的全部登記改用同一個參照並回傳更新筆數，輪替與修復共用。"""
     return ctx.conn.execute(
@@ -1232,6 +1257,7 @@ def reconcile_tenant_credential_refs(
             "租戶在此 RAGFlow 實例的登記已使用同一個 credential_ref，未更新任何登記；"
             "需要更換時使用 rotate_tenant_credential_ref"
         )
+    _lock_reconcile_keys(ctx, clean_instance, target_ref)
     if _set_instance_credential_ref(ctx, clean_instance, target_ref) != len(current_refs):
         raise RuntimeError("更新筆數與 expected_credential_refs 不符，必須回滾交易")
     ctx.audit(
