@@ -207,7 +207,7 @@ test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page
     testInfo.annotations.push({ type: 'sha256', description: `${name} ${sha256(await body)}` });
   }
   testInfo.annotations.push({ type: 'browser', description: `${browser.browserType().name()} ${browser.version()}` });
-  expect((await page.goto(scenario.server.url + '/README.md')).status()).toBe(404);
+  expect(await page.evaluate(async () => (await fetch('/README.md')).status)).toBe(404);
 });
 
 test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核、交還與返回', async ({ page, open, lens }) => {
