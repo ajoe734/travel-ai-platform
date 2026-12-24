@@ -10,7 +10,9 @@ from pathlib import Path
 from unittest import mock
 
 import github_bus
+from control_plane.usecases.task_board_commands import run_task_board_command
 from github_command_parser import GitHubCommand
+from orchestrator_test_support import DispatchEnvironmentIsolation
 
 
 class BoundCandidatePRReadinessTests(unittest.TestCase):
@@ -193,6 +195,221 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
                     }
                     self.assertTrue(self.upsert())
                     self.assertEqual(self.calls, expected + [self.view_argv(), self.ready_argv()])
+
+
+class CandidateCiRecoveryPollingTests(DispatchEnvironmentIsolation, unittest.TestCase):
+    """Poll a real board: real handoff/start/reconcile transactions and log.
+
+    Only the `gh` process is doubled, and only the filesystem root is isolated.
+    """
+
+    REPO = "ajoe734/travel-ai-platform"
+    BRANCH = "claude2/ci-recovery"
+    PR_URL = f"https://github.com/{REPO}/pull/486"
+    TASK_ID = "CI-RECOVERY"
+    IDENTITY = ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
+
+    def setUp(self) -> None:
+        super().setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.board_path = self.root / "ai-status.json"
+        self.log_path = self.root / "ai-activity-log.jsonl"
+        self.config = {
+            "paths": {
+                "status_file": str(self.board_path),
+                "activity_log": str(self.log_path),
+                "github_bus_state": str(self.root / "github-bus-state.json"),
+            },
+            "github_bus": {
+                "enabled": True, "repo": self.REPO, "default_branch": "dev", "poll_interval_seconds": 0,
+            },
+        }
+        self.git("init", "-q")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "--allow-empty", "--no-verify", "-m", "candidate")
+        self.sha = self.git("rev-parse", "HEAD")
+        self.enterContext(mock.patch.object(github_bus, "run_gh", side_effect=self.github))
+        self.pr = {}
+        self.workflow = {}
+        self.rebuild()
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True, check=True).stdout.strip()
+
+    def rebuild(self) -> None:
+        """Start from a candidate the owner formally handed to the reviewer."""
+        for path in (self.log_path, self.root / "github-bus-state.json"):
+            path.unlink(missing_ok=True)
+        self.board_path.write_text(json.dumps({
+            "sprint": "test", "objective": "CI recovery polling", "handoffs": [], "blockers": [],
+            "tasks": [{
+                "id": self.TASK_ID, "title": "Candidate", "phase": "test", "status": "in_progress", "owner": "Claude2",
+                "reviewer": "Antigravity2", "depends_on": [], "artifacts": [], "next": "Implementing",
+                "last_update": "2026-12-24T04:00:00Z", "mutates_canonical": True, "candidate_lifecycle_version": 1,
+            }],
+        }))
+        self.command("handoff", "Antigravity2", "Ready for review", actor="Claude2",
+                     CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH=self.BRANCH, PR_URL=self.PR_URL)
+        self.pr = {
+            "url": self.PR_URL, "state": "OPEN", "isDraft": False, "isCrossRepository": False,
+            "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.sha,
+            "mergeStateStatus": "BLOCKED", "mergeCommit": None,
+        }
+
+    def command(self, name: str, *args: str, actor: str, **env: str) -> None:
+        result = run_task_board_command(self.config, name, [self.TASK_ID, *args], environ={"AI_NAME": actor, **env})
+        self.assertTrue(result.ok, result.error)
+
+    def github(self, args):
+        if args[:2] == ["pr", "view"]:
+            payload = self.pr
+        elif args[0] == "api" and "/actions/runs?" in args[1]:
+            payload = [{"workflow_runs": [self.workflow]}]
+        elif args[0] == "api" and "/reviews?" in args[1]:
+            payload = []
+        else:
+            self.fail(f"Unexpected GitHub call: {args}")
+        return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(payload), "")
+
+    def observe(self, ci: str, run_id: int = 51506462896) -> None:
+        """The same workflow run, as GitHub reports it around `gh run rerun`."""
+        status, conclusion = {
+            "failure": ("completed", "failure"), "running": ("in_progress", None), "success": ("completed", "success"),
+        }[ci]
+        url = f"https://github.com/{self.REPO}/actions/runs/{run_id}"
+        self.workflow = {
+            "id": run_id, "workflow_id": 7, "event": "pull_request", "head_branch": self.BRANCH,
+            "head_sha": self.pr["headRefOid"], "pull_requests": [{"number": 486}],
+            "created_at": "2026-12-24T04:08:39Z", "status": status, "conclusion": conclusion, "html_url": url,
+        }
+        self.pr["statusCheckRollup"] = [{
+            "workflowName": "CI", "name": "db-migration-lifecycle", "status": status.upper(),
+            "conclusion": (conclusion or "").upper(), "startedAt": "2026-12-24T04:09:37Z", "detailsUrl": f"{url}/job/1",
+        }]
+
+    def tick(self, ci: str | None = None, **kwargs) -> bool:
+        if ci:
+            self.observe(ci, **kwargs)
+        changed = github_bus.sync_github_bus(self.config, {})
+        # sync_github_bus records its own failures instead of raising them.
+        self.assertIsNone(github_bus.load_bus_state(self.config)["last_error"])
+        return changed
+
+    def task(self) -> dict:
+        return json.loads(self.board_path.read_text())["tasks"][0]
+
+    def put_task(self, task: dict) -> None:
+        board = json.loads(self.board_path.read_text())
+        self.board_path.write_text(json.dumps({**board, "tasks": [task]}))
+
+    def log_types(self) -> list[str]:
+        return [json.loads(line)["type"] for line in self.log_path.read_text().splitlines()]
+
+    def fail_ci(self) -> None:
+        self.rebuild()
+        self.tick("failure")
+        task = self.task()
+        self.assertEqual((task["status"], task["ci_status"]), ("in_progress", "failure"))
+
+    def assert_board_untouched_by(self, *observations: str) -> None:
+        before = self.board_path.read_bytes()
+        for ci in observations:
+            self.tick(ci)
+            self.assertEqual(self.board_path.read_bytes(), before, ci)
+
+    def test_same_candidate_rerun_returns_to_the_original_reviewer(self) -> None:
+        for recovery in (("running", "success"), ("success",)):
+            with self.subTest(recovery=recovery):
+                self.fail_ci()
+                before = self.task()
+                for ci in recovery:
+                    self.assertTrue(self.tick(ci))
+                    self.assertEqual((self.task()["status"], self.task()["ci_status"]), ("review", ci))
+                task = self.task()
+                self.assertEqual({k: task[k] for k in self.IDENTITY}, {k: before[k] for k in self.IDENTITY})
+                self.assertEqual(task["candidate_review_handoff"], {k: task[k] for k in self.IDENTITY})
+                self.assertEqual(task["candidate_sha"], self.sha)
+                self.assertNotIn("reviewed_sha", task)
+                self.assertEqual(self.log_types().count("candidate_reconciled"), 1 + len(recovery))
+
+    def test_repeated_observation_never_writes_a_second_transaction(self) -> None:
+        self.fail_ci()
+        self.assert_board_untouched_by("failure", "failure")
+        self.tick("success")
+        self.assert_board_untouched_by("success", "success")
+        self.assertEqual(self.log_types().count("candidate_reconciled"), 2)
+
+    def test_another_failure_keeps_the_owner_progress_message(self) -> None:
+        self.fail_ci()
+        self.command("progress", "Reran the failed job; reading its log", actor="Claude2")
+        before = self.board_path.read_bytes()
+        self.tick("failure", run_id=51506462999)
+        self.assertEqual(self.board_path.read_bytes(), before)
+        # The progress report did not take the candidate back from the reviewer.
+        self.tick("success")
+        self.assertEqual(self.task()["status"], "review")
+
+    def test_owner_start_requires_a_fresh_handoff(self) -> None:
+        self.fail_ci()
+        self.command("start", "Repairing the candidate", actor="Claude2")
+        self.assert_board_untouched_by("running", "success")
+        self.assertEqual(self.task()["next"], "Repairing the candidate")
+        self.command("handoff", "Antigravity2", "Same SHA, handed off again", actor="Claude2",
+                     CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH=self.BRANCH, PR_URL=self.PR_URL)
+        self.tick("success")
+        self.assertEqual((self.task()["status"], self.task()["ci_status"]), ("review", "success"))
+
+    def test_missing_or_stale_handoff_is_not_polled(self) -> None:
+        self.fail_ci()
+        failed = self.task()
+        handoff = failed["candidate_review_handoff"]
+        cases = [{"candidate_review_handoff": {**handoff, key: "stale"}} for key in self.IDENTITY]
+        cases += [{"candidate_review_handoff": None}, {"reviewed_sha": self.sha}, {"ci_status": "running"}]
+        # The transaction still honours pre-handoff-record receipts; polling does not.
+        legacy = {k: v for k, v in failed.items() if k != "candidate_review_handoff"}
+        legacy["worker_outcomes"] = {"run-1": {
+            "command": "handoff", "outcome": "advanced", "role": "owner", "agent": failed["owner"],
+            "candidate_sha": self.sha, "candidate_generation": failed["candidate_generation"],
+        }}
+        for task in [{**failed, **changes} for changes in cases] + [legacy]:
+            with self.subTest(task=task):
+                self.put_task(task)
+                self.assert_board_untouched_by("running", "success")
+
+    def test_a_drifted_pr_head_leaves_the_owner_task_alone(self) -> None:
+        self.fail_ci()
+        self.command("progress", "Pushed a repair checkpoint", actor="Claude2")
+        self.pr["headRefOid"] = "b" * 40
+        self.assert_board_untouched_by("running", "success", "success")
+        self.assertEqual(self.log_types().count("github_candidate_head_mismatch"), 1)
+        self.assertNotIn("candidate_invalidated", self.log_types())
+
+    def test_closed_or_conflicting_pr_needs_owner_repair(self) -> None:
+        for observed, ci in (({"state": "CLOSED"}, "closed"), ({"mergeStateStatus": "DIRTY"}, "merge_conflict")):
+            with self.subTest(ci=ci):
+                self.fail_ci()
+                healthy = dict(self.pr)
+                self.pr.update(observed)
+                self.tick("success")
+                task = self.task()
+                self.assertEqual((task["status"], task["ci_status"]), ("in_progress", ci))
+                self.assertIsNone(task["candidate_review_handoff"])
+                # Reopening the PR or clearing the conflict does not revive it.
+                self.pr = healthy
+                self.assert_board_untouched_by("success")
+
+    def test_other_statuses_are_still_not_polled(self) -> None:
+        self.fail_ci()
+        self.observe("success")
+        for status in ("backlog", "todo", "blocked", "acceptance", "done"):
+            with self.subTest(status=status):
+                task = {**self.task(), "status": status}
+                with mock.patch.object(github_bus, "run_ai_status") as board:
+                    self.assertFalse(github_bus.reconcile_candidate_lifecycle(
+                        self.config, {"tasks": {}}, {"tasks": [task]}, self.REPO))
+                board.assert_not_called()
 
 
 class GitHubBusCommandTests(unittest.TestCase):
