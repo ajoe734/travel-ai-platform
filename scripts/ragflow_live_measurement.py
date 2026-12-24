@@ -16,6 +16,7 @@ from base64 import b64encode
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from hashlib import sha256
 from html import escape
 from io import BytesIO
@@ -50,6 +51,7 @@ from connectors.ragflow import (  # noqa: E402
     UrllibSyncTransport,
     validate_compose_file_pins,
 )
+from connectors.ragflow.pin import NoRedirectHandler  # noqa: E402
 from scripts import ragflow_holdout as holdout  # noqa: E402
 
 FIXTURES = ROOT / "tests/fixtures/ragflow_live"
@@ -758,9 +760,14 @@ def deployment_config_checks(profiles: Mapping[str, Mapping[str, Any]],
     }
 
 
+@cache
+def _opener() -> urllib_request.OpenerDirector:
+    return urllib_request.build_opener(NoRedirectHandler())
+
+
 def http_ok(url: str) -> bool:
     try:
-        with urllib_request.urlopen(url, timeout=5) as response:
+        with _opener().open(url, timeout=5) as response:
             return response.status == 200
     except OSError:
         return False
@@ -899,7 +906,7 @@ def _bootstrap_call(method: str, path: str, *, body: Any = None, token: str | No
         data=json.dumps(body).encode("utf-8") if body is not None else None,
     )
     try:
-        with urllib_request.urlopen(request, timeout=30) as response:
+        with _opener().open(request, timeout=30) as response:
             payload, reply = json.loads(response.read()), dict(response.headers.items())
     except urllib_error.HTTPError as exc:
         raise MeasurementError(f"引擎開通 {path} 回應 HTTP {exc.code}") from None
