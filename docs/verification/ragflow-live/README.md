@@ -18,6 +18,8 @@
 | [51422877702](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422877702) | `9f82b13` | 失敗。量測工具產生的 `RAGFLOW_CONNECTOR_KEY` 不是 base64 的 32 bytes，RAGFlow 拒絕啟動，等待 600 秒後停止。沒有量測結果，容器全數移除 |
 | [51425646328](https://github.com/ajoe734/travel-ai-platform/actions/runs/51425646328) | `09e1d0f` | 全部步驟通過 |
 | [51428143936](https://github.com/ajoe734/travel-ai-platform/actions/runs/51428143936) | `06d6804` | 全部步驟通過，為參考執行。補記理論上限、無答案問句、查詢方命中數與容器狀態 |
+| [51456893040](https://github.com/ajoe734/travel-ai-platform/actions/runs/51456893040) | `f2b0113` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-32` 執行，還原演練改用正式對帳入口，見[還原後對帳](#還原後對帳voice-e2e-travel-01-dev-32)。本頁其他數值仍取自參考執行 |
+| [51464256009](https://github.com/ajoe734/travel-ai-platform/actions/runs/51464256009) | `439654b` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-32` 退修後執行，刪除後增加引擎複查，見[退修紀錄](#退修紀錄刪除回報成功但文件仍在) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -93,13 +95,74 @@
 1. **無答案的問句仍回傳 `FOUND`。** 4 題各取得 15 筆片段，最高相似度 0.317，高於部分可回答問句的 0.238，所以調整相似度門檻無法區分。回答層不能把 `FOUND` 當成有答案。
 2. **`docker-compose.isolated.yml` 對宿主發布的 `9380` 連不上。** 實測 `published_port_reachable=false`。該檔只使用 `internal: true` 網路，研判是 Docker 不對這類網路發布連接埠。量測改以固定容器位址連線。正式部署前須決定 Travel API 的連線路徑。
 3. **更新後，舊版文件仍留在引擎內。** 平台不會引用，但 `sync_source_document` 不會自動刪除。依程式可另以 `withdraw_source_document(..., withdraw_governance=False)` 清除，本次未驗證。
+   - 後續（DEV-32）：已在隔離 PostgreSQL 以假引擎驗證，舊版刪除後新版仍可查詢。實機未執行此清除。
 4. **還原舊備份會讓備份後才撤回的文件重新出現在引擎內。** 平台仍不引用，命中 0。依程式 `retry_pending_delete` 會因紀錄已是 `DELETED` 而略過，本次改用連接器的 `disable_and_delete_documents` 清除成功。還原後須對帳引擎端的多餘文件。
+   - 後續（DEV-32）：已新增正式對帳入口並在實機清除成功，見下節。
 5. **引擎完全無回應時，每次查詢都等滿 5 秒。** 語音通話需要更短的逾時或熔斷。
 6. **文件引擎停止時標為 `retryable=false`**（`RAGFLOW_API_ERROR`），但服務恢復後可重查成功。呼叫端若依此欄位決定是否重試，會過早放棄。
 7. **`ragflow-api` 在還原演練重建容器後重啟 8 次，原因未查明。**
    - 還原演練前讀數為 0（[containers-before-restore.json](run-51428143936/containers-before-restore.json)），結束時為 8（[resources.json](run-51428143936/resources.json) 的 `containers_at_end`）。演練以 `down -v` 刪除並重建容器，所以這 8 次都發生在重建後到結束之間。兩次讀取都沒有記憶體不足的紀錄。
    - 還原前的 0 不是全程累計。故障演練曾手動停止再啟動該容器，而 Docker 手動啟動時會將計數歸零（依 [Moby v28.0.4 原始碼](https://github.com/moby/moby/blob/v28.0.4/daemon/start.go#L170-L173)，主機的 Docker 版本沒有記錄）。先前是否重啟過，無法從現有證據得知。
    - 附件中的容器日誌摘錄只留最後 40 筆警告或錯誤，沒有涵蓋重啟當時。基礎設定的 `depends_on` 沒有包含 OpenSearch，只是可能原因，尚未驗證。
+
+## 還原後對帳（VOICE-E2E-TRAVEL-01-DEV-32）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-32`（Owner `Claude`、Reviewer `Claude2`）處理發現 3、4。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由原卡在合併後更新 `ragflow_measurements` 的缺件說明。原卡候選 `867d35bb` 不含本修正，以下結果不能作為該候選的驗收證據。
+
+- 執行：[run 51456893040](https://github.com/ajoe734/travel-ai-platform/actions/runs/51456893040)，手動觸發，SHA `f2b011322e361f1c98382ecfb15de8e8c55f559b`。
+- 附件：`ragflow-live-51456893040-1`，SHA-256 `24df7462ba35e01a585279868186303fa572dadd5ec96a9cedfd9dea63ad47af`，保留至 2027-03-23。原始檔未提交到 repo。
+- 七個階段全部通過，秘密掃描命中 0，容器與磁碟區全數移除。
+
+備份後撤回的文件 `south/wifi-en` 在還原演練中的變化：
+
+| 時點 | 引擎端 | 平台查詢命中 |
+| --- | --- | --- |
+| 撤回後 | 查無文件 | 未查詢 |
+| 還原舊備份後 | 重新出現，1 個片段 | 0 |
+| 呼叫 `reconcile_deleted_document` 後 | 查無文件（`resurfaced=true`、`engine_cleared=true`） | 0 |
+| 再次呼叫 | 查無文件（`REMOTE_DOCUMENT_ABSENT`，沒有送出刪除） | 未查詢 |
+
+演練不再直接呼叫連接器刪除，並新增四項必要檢查：文件確實重新出現、對帳回報已清除、引擎端查無文件、重複執行結果一致。其他還原結果與參考執行相同：25 份全數恢復、排序無變動、跨租戶命中 0。備份 2.1 秒，還原到可用 77.6 秒。
+
+| 驗收項 | 依據 | 限制 |
+| --- | --- | --- |
+| 重現缺口 | `test_restored_document_is_missed_by_retry_and_cleared_by_deleted_reconcile`、`test_restored_document_is_cleared_after_partial_failure_and_audited`：引擎仍有文件，`retry_pending_delete` 送出 0 個請求卻回報已刪除 | 該函式行為未改，由新入口補上 |
+| 歸屬確認、不誤刪 | `test_deleted_reconcile_never_deletes_unproven_documents`、`test_deleted_reconcile_without_recorded_id_deletes_only_proven_match` | 假引擎 |
+| 查詢失敗為未確認 | `test_deleted_reconcile_list_failure_is_unconfirmed_and_retryable` | 假引擎 |
+| 部分失敗可接續 | `test_deleted_reconcile_partial_failure_resumes_from_durable_state`、`test_lost_delete_response_converges_on_rerun`，PostgreSQL 同上 | 假引擎 |
+| 檢索阻擋、交易外 I/O、稽核 | 上述測試在每次外部請求時檢查連線閒置、`revoked_at` 與查詢命中 0；PostgreSQL 測試核對 `scope_event` | — |
+| 並行與權限 | `test_concurrent_deleted_reconcile_keeps_newer_result`、`test_deleted_reconcile_denies_other_tenant_and_non_manager`（PostgreSQL） | — |
+| 清除舊版 | `test_superseded_version_cleanup_keeps_current_version_searchable`（PostgreSQL），沿用 `withdraw_source_document(withdraw_governance=False)` | 實機未執行 |
+
+`f2b0113` 的 [CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/51455034062) 通過：一般測試 6,740 項、PostgreSQL 測試 1,382 項。之後的提交只改文件，最終候選以該 SHA 的 CI 為準。
+
+執行中另外確認：
+
+- **`v1.1.0` 依檔名查無文件時回錯誤，不回空清單。** 對帳入口已處理。既有刪除流程在紀錄沒有文件識別時仍把它當成查詢失敗，紀錄會停在 `WITHDRAW_PENDING`。這不會誤報已刪除，本卡未改。
+- **刪除已生效但回應遺失時，原本的重試永遠無法結案。** 引擎對已不存在的文件拒絕停用。現在只有引擎以同一識別明確回報不存在時才結案為 `DELETED`。
+- **`ragflow-api` 在重建容器後仍會重啟。** run 51456893040 為 9 次，run 51464256009 為 8 次。還原前讀數都是 0，也都沒有記憶體不足的紀錄。原因仍未查明（發現 7），不在本卡範圍。
+
+### 退修紀錄：刪除回報成功但文件仍在
+
+審查候選 `08ad9e7` 時發現（F1）：`v1.1.0` 逐筆刪除失敗時只記錄並略過，仍回 `code` 0、`deleted` 0，對帳因此在文件仍在時回報 `engine_cleared=true` 並把紀錄結案。
+
+- **修正**：`execute_source_document_delete_io` 在刪除回報成功後，以文件識別再查一次引擎，明確查無才結案。文件仍在（`REMOTE_DOCUMENT_STILL_PRESENT`）或查詢未確認（`DELETE_UNCONFIRMED:*`）時留在 `WITHDRAW_PENDING`，`retryable=true`。撤回、`retry_pending_delete` 與對帳共用這段程式，連接器未改。
+- **代價**：每次刪除多一個查詢請求。
+
+| 情境 | 測試 | `08ad9e7` 的程式 | `439654b` |
+| --- | --- | --- | --- |
+| 首次對帳，或先逾時留在 `WITHDRAW_PENDING` 再執行，引擎都回 `deleted` 0 | `test_delete_reported_success_without_removal_stays_pending` | 失敗 | 通過 |
+| 一般撤回遇到相同回應 | `test_withdrawal_stays_pending_when_engine_keeps_document` | 失敗，回 `DELETED` | 通過 |
+| 刪除後複查逾時、503、401 或回其他錯誤 | `test_unconfirmed_delete_check_stays_pending_and_converges` | 失敗 | 通過 |
+| 同上兩情境，紀錄留在 `WITHDRAW_PENDING`，之後可清除 | `test_delete_reported_success_without_removal_stays_pending_until_cleared`（PostgreSQL） | 未執行 | 通過 |
+| `deleted` 1 的正常路徑 | `test_restored_document_is_missed_by_retry_and_cleared_by_deleted_reconcile` | 不適用，請求序列已改 | 通過 |
+
+- **實機**：[run 51464256009](https://github.com/ajoe734/travel-ai-platform/actions/runs/51464256009)，手動觸發，SHA `439654ba3856941e55fb1f5e7e3ddb3df6d65fea`。附件 `ragflow-live-51464256009-1`，SHA-256 `9e82b6185553fe9961341c20757d0805d0e9b4c3862af9c11da9e2b4ac41528c`，保留至 2027-03-23，未提交到 repo。
+  - 七個階段全部通過，秘密掃描命中 0，容器與磁碟區全數移除。
+  - 還原演練 11 項檢查全部通過。`south/wifi-en` 還原後重新出現，對帳回 `OK`、`engine_cleared=true`，引擎端查無文件；再次對帳為 `REMOTE_DOCUMENT_ABSENT`。平台命中始終為 0。
+  - 25 份全數恢復，排序無變動，跨租戶命中 0。備份 1.7 秒，還原到可用 57.1 秒。
+- **限制**：實機只走到正常刪除並複查成功的路徑。引擎回 `deleted` 0 的情境以假引擎驗證，沒有在實機製造。
+- **CI**：`439654b` 的 [PR CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/51464264577) 通過，一般測試 6,743 項、PostgreSQL 測試 1,383 項。之後的提交只改文件，最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 

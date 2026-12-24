@@ -999,6 +999,19 @@ class Travel:
         )
         return {key: result[key] for key in ("index_state", "revoked", "deleted", "retryable", "reason")}
 
+    def reconcile_deleted(self, document_key: str, revision: int = 1) -> dict[str, Any]:
+        """還原後對帳的正式入口。reason 可能帶有引擎訊息，故遮蔽文件識別。"""
+        from services.source_context import ragflow_sync
+
+        tenant = self.documents[document_key]["tenant"]
+        connector = self.connector(tenant)
+        scope = self.session.switch(self.stores[tenant]["store"])
+        result = ragflow_sync.reconcile_deleted_document(
+            self.session, scope, source_id=source_uuid(document_key), revision=revision, ingestion_connector=connector,
+        )
+        return {**{key: result[key] for key in ("index_state", "resurfaced", "engine_cleared", "retryable")},
+                "reason": redact(result["reason"], list(self.remote_ids.values()))}
+
     def remote_status(self, document_key: str, revision: int = 1) -> dict[str, Any]:
         tenant = self.documents[document_key]["tenant"]
         result = self.connector(tenant).get_document_status(
@@ -1022,6 +1035,11 @@ def foreign_hits(result: Mapping[str, Any], tenant: str) -> int:
 def foreign_wire_chunks(result: Mapping[str, Any], tenant: str) -> int:
     return sum(1 for call in result["outbound"] for owner in (*call["queried_tenants"], *call["raw_chunk_tenants"])
                if owner != tenant)
+
+
+def confirmed_absent(remote: Mapping[str, Any]) -> bool:
+    """引擎明確回報查無此文件。逾時、授權或其他錯誤都不算已消失。"""
+    return remote["status"] == "FAILED" and remote["reason"].startswith("you don't own the document ")
 
 
 def verdict(checks: Mapping[str, bool], **payload: Any) -> dict[str, Any]:
@@ -1345,9 +1363,10 @@ class Measurement:
         isolation = self.isolation_after_restore()
         ghost_remote = self.travel.remote_status(ghost_key)
         ghost_hits = hits_for(self.query(ghost_query), ghost_key)
-        tenant = self.travel.documents[ghost_key]["tenant"]
-        cleanup = self.travel.connector(tenant).disable_and_delete_documents(
-            self.travel.datasets[tenant], [self.travel.remote_ids[ghost_key, 1]])
+        reconciled = self.travel.reconcile_deleted(ghost_key)
+        ghost_cleared = self.travel.remote_status(ghost_key)
+        ghost_hits_after = hits_for(self.query(ghost_query), ghost_key)
+        repeated = self.travel.reconcile_deleted(ghost_key)
         checks = {
             "volumes_destroyed": not remaining,
             "unavailable_while_destroyed": lost["status"] == "UNKNOWN" and lost["fallback_used"] is False,
@@ -1356,7 +1375,12 @@ class Measurement:
                 [item for item in before[q] if item not in strip][:1] == after[q][:1] for q in before),
             "zero_cross_tenant_hits": isolation["cross_tenant_hits"] == 0 and isolation["checked_queries"] > 0,
             "withdrawn_after_backup_was_retrievable": ghost_before > 0,
-            "withdrawn_after_backup_not_cited": ghost_hits == 0,
+            "withdrawn_after_backup_not_cited": ghost_hits == 0 and ghost_hits_after == 0,
+            "withdrawn_after_backup_resurfaced": ghost_remote["status"] == "SUCCEEDED",
+            "reconcile_cleared_engine": reconciled["resurfaced"] and reconciled["engine_cleared"]
+            and reconciled["index_state"] == "DELETED",
+            "engine_document_gone": confirmed_absent(ghost_cleared),
+            "repeated_reconcile_confirms_absent": repeated["engine_cleared"] and not repeated["resurfaced"],
         }
         return verdict(
             checks, drill="restore", checked_count=len(before),
@@ -1366,7 +1390,10 @@ class Measurement:
             timings=timings, archives=archives, documents=documents, queries_with_changed_ranking=changed,
             withdrawn_after_backup={"document": ghost_key, "receipt": ghost_receipt,
                                     "remote_after_withdrawal": ghost_deleted, "remote_after_restore": ghost_remote,
-                                    "platform_hits_after_restore": ghost_hits, "cleanup_status": cleanup.status},
+                                    "platform_hits_after_restore": ghost_hits, "reconcile": reconciled,
+                                    "remote_after_reconcile": ghost_cleared,
+                                    "platform_hits_after_reconcile": ghost_hits_after,
+                                    "repeated_reconcile": repeated},
             isolation=isolation,
         )
 

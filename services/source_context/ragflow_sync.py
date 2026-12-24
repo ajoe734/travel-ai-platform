@@ -26,8 +26,10 @@
   綁定遠端檔名證據；缺失、停用或漂移時清除 8 欄 ``indexed_*`` provenance 並設為 ``LAGGING``，
   禁止引用。
 - 撤回時立即寫入 ``revoked_at`` 與 ``index_state='WITHDRAW_PENDING'`` 阻擋檢索，
-  再執行遠端停用與刪除；已成交條件（``order_terms``）與稽核證據（``historical_evidence``）
+  再執行遠端停用與刪除，並複查文件已消失才結案；已成交條件（``order_terms``）與稽核證據（``historical_evidence``）
   不受撤回影響。
+- 引擎還原舊備份後，``DELETED`` 紀錄對應的文件可能重新出現；一律以
+  ``reconcile_deleted_document`` 查引擎清單並嚴格確認歸屬後，才轉回 ``WITHDRAW_PENDING`` 刪除。
 - ``knowledge_search`` 為文字（``LINE``/``WEB``/``EMAIL``）與語音（``VOICE``）共用唯讀
   入口，嚴格防止 ``ctx.role`` 向上提權。
 """
@@ -39,10 +41,11 @@ from datetime import datetime, timezone
 import json
 from typing import Any
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from connectors.ragflow import (
     CAPABILITY_KNOWLEDGE_SEARCH,
+    DeletePropagationReceipt,
     DocumentPayload,
     IndexedDocumentVersion,
     NormalizedIngestionStatus,
@@ -207,6 +210,22 @@ class DeleteIoOutcome:
     reason: str
     delete_receipt_note: str
     discovered_doc_id: bool = False
+
+
+@dataclass(frozen=True)
+class DeletedReconcilePlan:
+    action: str  # "LIST" | "RETRY_DELETE"
+    delete_plan: WithdrawDispatchPlan
+    deleted_at: datetime | None
+    snapshot_size: int | None
+
+
+@dataclass(frozen=True)
+class DeletedReconcileOutcome:
+    resurfaced: bool
+    engine_cleared: bool
+    retryable: bool
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -3610,12 +3629,46 @@ def prepare_pending_delete_retry(
     )
 
 
+# v1.1.0 對 dataset 內查無此文件識別的 PATCH 固定回覆 ``code`` 102 與此訊息；刪除時先清片段才移除文件列。
+_REMOTE_DOCUMENT_ID_NOT_FOUND = "DISABLE_FAILED:can't find this document"
+
+
+def _reports_document_absent(result: Any, identifier: str) -> bool:
+    """``v1.1.0`` 依檔名或識別查無文件時不回空清單，而是回 HTTP 200、``code`` 102 與此固定訊息。"""
+    return (
+        result.status == "FAILED"
+        and result.http_status == 200
+        and result.reason.casefold() == f"you don't own the document {identifier}".casefold()
+    )
+
+
+def _verify_remote_deleted(
+    receipt: DeletePropagationReceipt,
+    *,
+    dataset_id: str,
+    document_id: str,
+    ingestion_connector: RagflowIngestionConnector,
+) -> DeletePropagationReceipt:
+    """以識別複查文件已消失。``v1.1.0`` 逐筆刪除失敗時只記錄並略過，仍回 ``code`` 0，不能據此結案。"""
+    check = ingestion_connector.get_document_status(dataset_id, document_id)
+    if _reports_document_absent(check, document_id) or check.reason == "DOCUMENT_NOT_FOUND":
+        return receipt
+    return replace(
+        receipt,
+        status="DISABLED_DELETE_FAILED",
+        deleted=False,
+        reason="REMOTE_DOCUMENT_STILL_PRESENT" if check.status == "SUCCEEDED" else f"DELETE_UNCONFIRMED:{check.reason}",
+        receipt_ref=f"ragflow-del-pending:{uuid4().hex}",
+        retryable=True,
+    )
+
+
 def execute_source_document_delete_io(
     plan: WithdrawDispatchPlan,
     *,
     ingestion_connector: RagflowIngestionConnector,
 ) -> DeleteIoOutcome:
-    """Phase 2（無資料庫交易）：嚴格確認歸屬後停用並刪除；無確證則維持 ``WITHDRAW_PENDING``。"""
+    """Phase 2（無資料庫交易）：嚴格確認歸屬後停用並刪除，再複查文件已消失；無確證則維持 ``WITHDRAW_PENDING``。"""
     _require_boundary_match_plan(ingestion_connector, plan.registered_boundary)
     expected_url = _validate_base_url(plan.synced_base_url or plan.registered_boundary.base_url)
     _require_synced_endpoint_match(
@@ -3695,6 +3748,13 @@ def execute_source_document_delete_io(
         discovered = True
 
     receipt = ingestion_connector.disable_and_delete_documents(plan.dataset_id, [target_doc_id])
+    if receipt.deleted:
+        receipt = _verify_remote_deleted(
+            receipt,
+            dataset_id=plan.dataset_id,
+            document_id=target_doc_id,
+            ingestion_connector=ingestion_connector,
+        )
     if receipt.status == "DISABLED_AND_DELETED" and receipt.deleted:
         return DeleteIoOutcome(
             final_state="DELETED",
@@ -3704,6 +3764,18 @@ def execute_source_document_delete_io(
             receipt=receipt,
             reason="OK",
             delete_receipt_note=receipt.receipt_ref,
+            discovered_doc_id=discovered,
+        )
+    if receipt.reason == _REMOTE_DOCUMENT_ID_NOT_FOUND:
+        # 前次刪除已生效但回應遺失：引擎以同一識別明確回報不存在，否則會永遠停在待刪除。
+        return DeleteIoOutcome(
+            final_state="DELETED",
+            deleted=True,
+            retryable=False,
+            ragflow_document_id=target_doc_id,
+            receipt=None,
+            reason="REMOTE_DOCUMENT_ALREADY_ABSENT",
+            delete_receipt_note=f"REMOTE_DOCUMENT_ALREADY_ABSENT:{receipt.receipt_ref}",
             discovered_doc_id=discovered,
         )
     receipt_note = f"{receipt.status}:{receipt.reason}:{receipt.receipt_ref}"
@@ -3940,6 +4012,238 @@ def retry_pending_delete(
             audit_action="RAGFLOW_DOC_DELETE_RETRY",
             include_revoked=False,
         )
+
+
+def prepare_deleted_document_reconcile(
+    ctx: Any,
+    *,
+    source_id: str,
+    revision: int,
+    ingestion_connector: RagflowIngestionConnector,
+) -> DeletedReconcilePlan:
+    """TX1：鎖列驗證角色、狀態與邊界，記下本次刪除的識別供 TX2 防止覆寫（零外部 I/O）。"""
+    delete_plan = prepare_pending_delete_retry(
+        ctx,
+        source_id=source_id,
+        revision=revision,
+        ingestion_connector=ingestion_connector,
+    )
+    key = (ctx.tenant, delete_plan.source_id, delete_plan.revision)
+    deleted_at, snapshot_size = ctx.conn.execute(
+        """
+        SELECT deleted_at, snapshot_size
+        FROM ragflow_document_sync
+        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+        """,
+        key,
+    ).fetchone()
+    action = "RETRY_DELETE"
+    if delete_plan.action == "ALREADY_DELETED":
+        action = "LIST"
+        bound_rows = ctx.conn.execute(
+            """
+            SELECT ragflow_document_id FROM ragflow_document_sync
+            WHERE instance_id = %s AND dataset_id = %s AND base_url = %s
+              AND ragflow_document_id IS NOT NULL
+              AND NOT (tenant_id = %s AND source_id = %s AND revision = %s)
+            """,
+            (delete_plan.instance_id, delete_plan.dataset_id, delete_plan.synced_base_url, *key),
+        ).fetchall()
+        delete_plan = replace(delete_plan, bound_doc_ids=frozenset(str(r[0]) for r in bound_rows if r[0]))
+    ctx.audit(
+        "RAGFLOW_DOC_DELETED_RECONCILE_PREPARE",
+        delete_plan.source_id,
+        revision=delete_plan.revision,
+        dataset_id=delete_plan.dataset_id,
+        base_url=delete_plan.synced_base_url,
+        ragflow_document_id=delete_plan.ragflow_document_id,
+        dispatch_action=action,
+    )
+    return DeletedReconcilePlan(
+        action=action,
+        delete_plan=delete_plan,
+        deleted_at=deleted_at,
+        snapshot_size=snapshot_size,
+    )
+
+
+def execute_deleted_document_reconcile_io(
+    plan: DeletedReconcilePlan,
+    *,
+    ingestion_connector: RagflowIngestionConnector,
+) -> DeletedReconcileOutcome:
+    """Phase 2（無資料庫交易）：只查引擎清單並判定歸屬，不送出任何停用或刪除。"""
+    target = plan.delete_plan
+    _require_boundary_match_plan(ingestion_connector, target.registered_boundary)
+    list_res = ingestion_connector.list_documents(target.dataset_id, name=target.remote_document_name)
+    absent = DeletedReconcileOutcome(False, True, False, "REMOTE_DOCUMENT_ABSENT")
+    if _reports_document_absent(list_res, target.remote_document_name):
+        return absent
+    if list_res.status != "SUCCEEDED":
+        return DeletedReconcileOutcome(False, False, True, f"RECONCILE_LIST_{list_res.reason}")
+    docs = list_res.data["docs"]
+    if not docs:
+        return absent
+    matches = _match_remote_documents_for_reconcile(
+        docs,
+        operation_key=target.operation_key,
+        remote_document_name=target.remote_document_name,
+        source_hash=target.source_hash,
+        revision=target.revision,
+        expected_size=plan.snapshot_size,
+        bound_doc_ids=target.bound_doc_ids,
+        expected_dataset_id=target.dataset_id,
+    )
+    recorded_id = target.ragflow_document_id
+    if len(matches) > 1:
+        return DeletedReconcileOutcome(False, False, False, "AMBIGUOUS_REMOTE_DOCUMENT")
+    if not matches:
+        # 清單只有同名異件且不含原文件識別時，原文件確實不在引擎內。
+        listed_ids = {str(doc.get("id") or "").strip() for doc in docs}
+        if recorded_id and recorded_id not in listed_ids:
+            return absent
+        return DeletedReconcileOutcome(False, False, False, "REMOTE_DOCUMENT_OWNERSHIP_MISMATCH")
+    if recorded_id and matches[0] != recorded_id:
+        return DeletedReconcileOutcome(False, False, False, "REMOTE_DOCUMENT_ID_MISMATCH")
+    return DeletedReconcileOutcome(True, False, True, "REMOTE_DOCUMENT_RESURFACED")
+
+
+def commit_deleted_document_reconcile_result(
+    ctx: Any,
+    *,
+    plan: DeletedReconcilePlan,
+    outcome: DeletedReconcileOutcome,
+) -> dict[str, Any]:
+    """TX2：重開命令並複核身分後記錄判定；確認重現才把 ``DELETED`` 轉回 ``WITHDRAW_PENDING``。"""
+    ctx.require("MANAGER")
+    target = plan.delete_plan
+    if ctx.tenant != target.tenant_id:
+        raise PermissionError("對帳結果回寫之租戶與目前執行上下文不符")
+    registered = _resolve_registered_dataset(
+        ctx,
+        instance_id=target.instance_id,
+        dataset_id=target.dataset_id,
+        require_active=False,
+    )
+    key = (ctx.tenant, target.source_id, target.revision)
+    row = ctx.conn.execute(
+        """
+        SELECT operation_key, base_url, ragflow_document_id, index_state, delete_receipt, deleted_at
+        FROM ragflow_document_sync
+        WHERE tenant_id = %s AND source_id = %s AND revision = %s
+        FOR UPDATE
+        """,
+        key,
+    ).fetchone()
+    if not row:
+        raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
+    cur_op_key, cur_base_url, cur_doc_id, index_state, cur_receipt, cur_deleted_at = row
+    _require_synced_endpoint_match(cur_base_url, registered_base_url=registered["base_url"])
+    _require_synced_endpoint_match(target.synced_base_url, registered_base_url=cur_base_url)
+    if cur_op_key != target.operation_key:
+        raise PermissionError("ragflow_document_sync operation_key 與原對帳計畫不符")
+
+    # 查詢清單期間若有另一次對帳轉態或完成刪除，本次清單已過時，不得覆寫。
+    if (index_state, cur_doc_id, cur_receipt, cur_deleted_at) != (
+        "DELETED",
+        target.ragflow_document_id,
+        target.existing_receipt,
+        plan.deleted_at,
+    ):
+        ignored_reason = outcome.reason
+        outcome = DeletedReconcileOutcome(False, False, True, "STALE_RECONCILE_RESULT_IGNORED")
+    else:
+        ignored_reason = None
+    if outcome.resurfaced:
+        index_state = "WITHDRAW_PENDING"
+        ctx.conn.execute(
+            """
+            UPDATE ragflow_document_sync
+            SET index_state = 'WITHDRAW_PENDING',
+                deleted_at = NULL,
+                delete_receipt = %s,
+                revoked_at = COALESCE(revoked_at, clock_timestamp()),
+                delete_requested_at = COALESCE(delete_requested_at, clock_timestamp()),
+                updated_at = clock_timestamp()
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (outcome.reason, *key),
+        )
+    ctx.audit(
+        "RAGFLOW_DOC_DELETED_RECONCILE",
+        target.source_id,
+        revision=target.revision,
+        dataset_id=target.dataset_id,
+        base_url=target.synced_base_url,
+        ragflow_document_id=cur_doc_id,
+        index_state=index_state,
+        resurfaced=outcome.resurfaced,
+        engine_cleared=outcome.engine_cleared,
+        reason=outcome.reason,
+        ignored_reason=ignored_reason,
+        previous_receipt=cur_receipt,
+        previous_deleted_at=_format_ts(cur_deleted_at) if cur_deleted_at is not None else None,
+    )
+    return {
+        "source_id": target.source_id,
+        "revision": target.revision,
+        "dataset_id": target.dataset_id,
+        "ragflow_document_id": cur_doc_id,
+        "index_state": index_state,
+        "resurfaced": outcome.resurfaced,
+        "engine_cleared": outcome.engine_cleared,
+        "retryable": outcome.retryable,
+        "reason": outcome.reason,
+    }
+
+
+def reconcile_deleted_document(
+    session: Any,
+    scope: Any,
+    *,
+    source_id: str,
+    revision: int,
+    ingestion_connector: RagflowIngestionConnector,
+) -> dict[str, Any]:
+    """引擎還原後對帳單筆已撤回文件：TX1 讀紀錄 → 交易外查清單 → TX2 轉回待刪除 → ``retry_pending_delete``。
+
+    只有 ``engine_cleared=True`` 表示已確認引擎內沒有該文件；``index_state='DELETED'`` 僅為平台紀錄。
+    """
+    _require_session_command(session)
+    with session.command(scope) as ctx:
+        plan = prepare_deleted_document_reconcile(
+            ctx,
+            source_id=source_id,
+            revision=revision,
+            ingestion_connector=ingestion_connector,
+        )
+    if plan.action == "LIST":
+        _assert_session_connection_idle(session)
+        outcome = execute_deleted_document_reconcile_io(plan, ingestion_connector=ingestion_connector)
+        with session.command(scope) as ctx:
+            result = commit_deleted_document_reconcile_result(ctx, plan=plan, outcome=outcome)
+        if not result["resurfaced"]:
+            return result
+    deletion = retry_pending_delete(
+        session,
+        scope,
+        source_id=source_id,
+        revision=revision,
+        ingestion_connector=ingestion_connector,
+    )
+    # 他方已寫入 DELETED 而本次刪除失敗時，不得沿用他方結果宣稱引擎已清除。
+    stale = deletion["reason"] == "STALE_DELETE_RESULT_IGNORED"
+    return {
+        "source_id": deletion["source_id"],
+        "revision": deletion["revision"],
+        "dataset_id": deletion["dataset_id"],
+        "ragflow_document_id": deletion["ragflow_document_id"],
+        "index_state": deletion["index_state"],
+        "resurfaced": plan.action == "LIST",
+        "engine_cleared": deletion["deleted"] and not stale,
+        "retryable": deletion["retryable"] or stale,
+        "reason": deletion["reason"],
+    }
 
 
 class PostgresRagflowMappingStore:
@@ -4334,6 +4638,8 @@ def knowledge_search(
 
 __all__ = [
     "DeleteIoOutcome",
+    "DeletedReconcileOutcome",
+    "DeletedReconcilePlan",
     "PostgresRagflowMappingStore",
     "RAGFLOW_SYNC_DECISION_TYPE",
     "RAGFLOW_SYNC_OPERATION",
@@ -4347,19 +4653,23 @@ __all__ = [
     "build_remote_document_name",
     "build_sync_approval_payload",
     "build_sync_operation_key",
+    "commit_deleted_document_reconcile_result",
     "commit_document_index_reconcile_result",
     "commit_source_document_delete_result",
     "commit_source_document_sync_result",
     "create_ingestion_connector",
+    "execute_deleted_document_reconcile_io",
     "execute_document_index_reconcile_io",
     "execute_source_document_delete_io",
     "execute_source_document_sync_io",
     "knowledge_search",
     "list_tenant_datasets",
+    "prepare_deleted_document_reconcile",
     "prepare_document_index_reconcile",
     "prepare_pending_delete_retry",
     "prepare_source_document_sync",
     "prepare_source_document_withdrawal",
+    "reconcile_deleted_document",
     "reconcile_document_index",
     "register_tenant_dataset",
     "retry_pending_delete",

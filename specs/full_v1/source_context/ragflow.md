@@ -63,7 +63,30 @@
 - `type=web` 來源先經 `validate_external_web_url` 阻擋非 `http(s)`、認證內嵌、loopback／private／link-local／metadata IP，並強制 `source_uri == web_url` 且必須提供與 `source_hash` 一致之已驗證快照 `content_bytes`；缺少驗證快照一律拋 `UnverifiedWebSnapshotError`／`PermissionError` 零外送。已驗證快照改走 multipart 檔案上傳（不送 `?type=web` 讓遠端自行即時抓取未核實內容）。
 - `type=local` 上傳核對 `sha256(content_bytes) == source_hash`，不符即拒。
 - 更新 metadata 與停用使用 `PATCH /api/v1/datasets/{dataset_id}/documents/{document_id}`；觸發／停止解析使用 `POST`／`DELETE /api/v1/datasets/{dataset_id}/chunks`；`get_document_status` 與 `list_documents` 統一於 connector 層正規化官方 `v1.1.0` `docs[].ingestion_status`（權威優先於舊版 `run`；若 `ingestion_status` 鍵存在且非 `null`，絕不回退至 `run`），映射規則為：`COMPLETED -> INDEXED`、`UNSTART`/`CREATED`/`SCHEDULED`/`RUNNING -> PENDING`、`STOPPING`/`STOPPED -> LAGGING`、`FAILED -> FAILED`、未知／空值／非法型別一律映射 `UNKNOWN`／`LAGGING`（絕不判完成），並保留舊版 `run` 相容（`DONE`/`3 -> COMPLETED`、`UNSTART`/`0 -> UNSTART`、`RUNNING`/`1 -> RUNNING`、`CANCEL`/`2 -> STOPPED`、`FAIL`/`4 -> FAILED`）。`RECONCILE_PARSE`、`RECONCILE_UPLOAD` 與 `reconcile_document_index` 全路徑共用該正規化結果：`RECONCILE_UPLOAD` 與 `reconcile_document_index` 遇 `STOPPING`、未知遠端狀態、`UNSTART`（既有狀態非 `NOT_REQUESTED`/`SCHEDULED`）或既有 `parse_state != 'NOT_REQUESTED'` 時查核不確定（`504`／逾時等），一律將 `parse_state` 轉為 `'UNKNOWN'` 並原子保證 `parse_attempt >= 1`（符合 `install.sql` CHECK），清除舊 `FAILED` 以阻止直接 `POST /chunks` 並強制下次 `sync_source_document(trigger_parse=True)` 先 `GET` 查核（`RECONCILE_PARSE`）。
-- 撤回時：先於資料庫寫入 `governance.withdraw` 並將 `ragflow_document_sync` 標為 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（立即阻擋檢索），再依序呼叫 `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`。刪除遇逾時或 5xx 回傳 `DISABLED_DELETE_FAILED` 或 `FAILED`（絕不假報刪除成功）。**已成交承諾（`order_terms`）與稽核依據（`historical_evidence`）不受撤回影響。**
+- 撤回時：先於資料庫寫入 `governance.withdraw` 並將 `ragflow_document_sync` 標為 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（立即阻擋檢索），再依序呼叫 `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`。刪除遇逾時或 5xx 回傳 `DISABLED_DELETE_FAILED` 或 `FAILED`（絕不假報刪除成功）。`v1.1.0` 逐筆刪除失敗時只記錄並略過，仍回 `code` 0（上游 `internal/service/document/document_crud.go` 的 `DeleteDocuments`），所以刪除回報成功後一律再以文件識別查詢引擎：明確查無此識別才結案為 `DELETED`；文件仍在（`REMOTE_DOCUMENT_STILL_PRESENT`）或查詢未確認（`DELETE_UNCONFIRMED:*`）時維持 `WITHDRAW_PENDING`，`retryable=true`。撤回、`retry_pending_delete` 與還原後對帳共用此規則。前次刪除已生效但回應遺失時，重試的停用請求會得到引擎回覆 `can't find this document`；僅此訊息可結案為 `DELETED`（`REMOTE_DOCUMENT_ALREADY_ABSENT`），其他停用失敗仍維持 `WITHDRAW_PENDING`。**已成交承諾（`order_terms`）與稽核依據（`historical_evidence`）不受撤回影響。**
+- 還原舊備份後對帳（`reconcile_deleted_document`，限 `MANAGER`）：引擎還原到撤回之前的備份時，`DELETED` 紀錄對應的文件會重新出現，而 `retry_pending_delete` 對 `DELETED` 紀錄不送任何請求。此入口逐筆處理：
+  1. TX1 鎖列核對角色、狀態、dataset 與端點邊界，記下 `deleted_at` 與 `delete_receipt`。
+  2. 交易外以遠端檔名呼叫 `list_documents`，用 `_match_remote_documents_for_reconcile` 確認歸屬，並與紀錄中的 `ragflow_document_id` 比對。
+  3. TX2 鎖列複核。唯一相符才轉回 `WITHDRAW_PENDING` 並清空 `deleted_at`，再由 `retry_pending_delete` 停用及刪除。`revoked_at` 全程保留，檢索持續阻擋。
+  - 回傳的 `engine_cleared=true` 才表示已確認引擎內沒有該文件；`index_state='DELETED'` 只是平台紀錄。
+
+    | 清單結果 | `reason` | `engine_cleared` | `retryable` |
+    | --- | --- | --- | --- |
+    | 查無此檔名，或只有識別不同的同名異件 | `REMOTE_DOCUMENT_ABSENT` | `true` | `false` |
+    | 唯一相符，已停用並刪除，且複查查無此識別 | `OK` | `true` | `false` |
+    | 唯一相符，停用時引擎回報查無此識別 | `REMOTE_DOCUMENT_ALREADY_ABSENT` | `true` | `false` |
+    | 唯一相符，刪除回報成功但文件仍在 | `REMOTE_DOCUMENT_STILL_PRESENT`，紀錄留在 `WITHDRAW_PENDING` | `false` | `true` |
+    | 唯一相符，刪除回報成功但複查失敗或逾時 | `DELETE_UNCONFIRMED:*`，紀錄留在 `WITHDRAW_PENDING` | `false` | `true` |
+    | 唯一相符，停用或刪除失敗 | 失敗原因，紀錄留在 `WITHDRAW_PENDING` | `false` | `true` |
+    | 查詢失敗或逾時 | `RECONCILE_LIST_*` | `false` | `true` |
+    | 多筆相符 | `AMBIGUOUS_REMOTE_DOCUMENT` | `false` | `false` |
+    | 相符文件的識別與紀錄不同 | `REMOTE_DOCUMENT_ID_MISMATCH` | `false` | `false` |
+    | 識別相同但歸屬不符，或紀錄無識別而只有同名異件 | `REMOTE_DOCUMENT_OWNERSHIP_MISMATCH` | `false` | `false` |
+    | 查詢期間紀錄已被另一次執行更新 | `STALE_RECONCILE_RESULT_IGNORED` | `false` | `true` |
+
+  - `v1.1.0` 依檔名查無文件時不回空清單，而是回 HTTP 200、`code` 102 與 `you don't own the document <檔名>`（上游 `internal/handler/document.go` 的 `ListDocuments`）。只有檔名完全相同的此訊息視為查無文件，其他錯誤一律為未確認。
+  - 紀錄已是 `WITHDRAW_PENDING` 時直接交由 `retry_pending_delete` 接續。每次對帳寫入 `RAGFLOW_DOC_DELETED_RECONCILE_PREPARE`，查過清單的另寫 `RAGFLOW_DOC_DELETED_RECONCILE`，內含先前的刪除時間與回執。
+- 來源更新後，被取代的舊版以 `withdraw_source_document(..., withdraw_governance=False)` 從引擎清除。此參數不撤回來源治理，新版維持 `INDEXED` 且可查詢。
 
 ## 3. 共用檢索契約與安全邊界（`retrieval_contract`）
 
