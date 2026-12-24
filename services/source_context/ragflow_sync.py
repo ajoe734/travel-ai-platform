@@ -1041,6 +1041,23 @@ class _EmptyMappingStore:
         return []
 
 
+def _lock_instance_registrations(ctx: Any, instance_id: str) -> list[Any]:
+    """鎖定並讀取本租戶在同一實例的全部登記（含已停用），登記與輪替共用。
+
+    兩者都先取得這裡的列鎖，再由寫入時的觸發器取得 advisory lock，順序一致才不會互鎖。
+    """
+    return ctx.conn.execute(
+        """
+        SELECT dataset_id, credential_ref
+        FROM ragflow_tenant_dataset
+        WHERE tenant_id = %s AND instance_id = %s
+        ORDER BY dataset_id
+        FOR UPDATE
+        """,
+        (ctx.tenant, instance_id),
+    ).fetchall()
+
+
 def register_tenant_dataset(
     ctx: Any,
     *,
@@ -1052,7 +1069,11 @@ def register_tenant_dataset(
     embedding_model: str,
     active: bool = True,
 ) -> dict[str, Any]:
-    """登記單一租戶專屬 RAGFlow dataset 或 dedicated instance（限 ``MANAGER``）。"""
+    """登記單一租戶專屬 RAGFlow dataset 或 dedicated instance（限 ``MANAGER``）。
+
+    本租戶在同一實例的既有登記（含已停用）若使用不同的 ``credential_ref`` 即拒絕，否則檢索會因多個憑證邊界而停擺。
+    尚無登記時沒有列可鎖，首次並行登記只由 ``StoreSession.command`` 的據點命令鎖序列化。
+    """
     ctx.require("MANAGER")
     clean_instance = _require_non_empty(instance_id, "instance_id")
     clean_dataset = _require_non_empty(dataset_id, "dataset_id")
@@ -1067,6 +1088,11 @@ def register_tenant_dataset(
     if type(active) is not bool:
         raise ValueError("active 必須為布林值")
 
+    if any(row[1] != clean_cred for row in _lock_instance_registrations(ctx, clean_instance)):
+        raise PermissionError(
+            "租戶在此 RAGFlow 實例的既有登記使用不同的 credential_ref，未新增登記；"
+            "請先確認現有參照，需要更換時使用 rotate_tenant_credential_ref"
+        )
     ctx.conn.execute(
         """
         INSERT INTO ragflow_tenant_dataset (
@@ -1126,16 +1152,7 @@ def rotate_tenant_credential_ref(
     if new_ref == expected_ref:
         raise ValueError("new_credential_ref 必須與 expected_credential_ref 不同")
 
-    rows = ctx.conn.execute(
-        """
-        SELECT dataset_id, credential_ref
-        FROM ragflow_tenant_dataset
-        WHERE tenant_id = %s AND instance_id = %s
-        ORDER BY dataset_id
-        FOR UPDATE
-        """,
-        (ctx.tenant, clean_instance),
-    ).fetchall()
+    rows = _lock_instance_registrations(ctx, clean_instance)
     if not rows:
         raise PermissionError("找不到租戶在此 RAGFlow 實例的登記")
     if any(row[1] != expected_ref for row in rows):

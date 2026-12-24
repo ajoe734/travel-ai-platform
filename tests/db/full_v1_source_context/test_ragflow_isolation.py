@@ -3052,31 +3052,26 @@ def test_credential_rotation_refusals_leave_every_registration_unchanged(rotatio
         refused(other, r.a, PermissionError)
 
 
-@pytest.mark.parametrize("session_lock", [True, False])
-def test_concurrent_credential_rotation_has_one_winner(
-        rotation, admin_database_url, app_database_url, monkeypatch, session_lock):
-    """兩條連線以同一個舊參照輪替。即使略過據點命令鎖，列鎖仍須只讓一方成功。"""
-    r = rotation
-    if not session_lock:
-        monkeypatch.setattr(approval_repository, "lock_authority", lambda *_args: None)
-    first_done, release = threading.Event(), threading.Event()
+def _run_overlapping(r, admin_database_url: str, app_database_url: str, first, second) -> dict[str, object]:
+    """兩條連線先後對據點 A 執行。``first`` 呼叫 ``pause()`` 後停在交易中，確認 ``second`` 等到鎖才放行。"""
+    paused, release = threading.Event(), threading.Event()
     outcomes: dict[str, object] = {}
 
-    def rotate(name: str) -> None:
+    def pause() -> None:
+        paused.set()
+        assert release.wait(timeout=10.0)
+
+    def run(name: str, operation) -> None:
         try:
             with repo_db.connect(app_database_url) as own:
                 session = StoreSession(own, organization_id=r.session.org, actor_id=r.session.actor)
                 with session.command(session.switch(r.a)) as ctx:
-                    ragflow_sync.rotate_tenant_credential_ref(
-                        ctx, **{**r.call, "new_credential_ref": f"{r.new}-{name}"})
-                    if name == "first":
-                        first_done.set()
-                        assert release.wait(timeout=10.0)
-            outcomes[name] = "rotated"
+                    operation(ctx)
+            outcomes[name] = "done"
         except BaseException as exc:
             outcomes[name] = exc
         finally:
-            first_done.set()
+            paused.set()
 
     def lock_waiters() -> int:
         with psycopg.connect(admin_database_url) as admin:
@@ -3084,23 +3079,119 @@ def test_concurrent_credential_rotation_has_one_winner(
                 "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
             ).fetchone()[0]
 
-    first, second = (threading.Thread(target=rotate, args=(name,), daemon=True) for name in ("first", "second"))
-    first.start()
-    assert first_done.wait(timeout=10.0)
-    second.start()
+    one = threading.Thread(target=run, args=("first", lambda ctx: first(ctx, pause)), daemon=True)
+    two = threading.Thread(target=run, args=("second", second), daemon=True)
+    one.start()
+    assert paused.wait(timeout=10.0)
+    two.start()
     deadline = time.monotonic() + 10.0
-    while not lock_waiters() and second.is_alive() and time.monotonic() < deadline:
+    while not lock_waiters() and two.is_alive() and time.monotonic() < deadline:
         time.sleep(0.05)
-    waited = second.is_alive()
+    waited = two.is_alive()
     release.set()
-    for thread in (first, second):
+    for thread in (one, two):
         thread.join(timeout=10.0)
         assert not thread.is_alive()
-    assert waited and outcomes["first"] == "rotated", outcomes
+    assert waited, outcomes
+    return outcomes
+
+
+def _pause_after_row_lock(monkeypatch, operation):
+    """讓第一條連線停在已取得列鎖、尚未寫入的位置；放行後才會進入觸發器取得 advisory lock。"""
+    lock = ragflow_sync._lock_instance_registrations
+
+    def first(ctx, pause) -> None:
+        def lock_then_pause(*args):
+            rows = lock(*args)
+            monkeypatch.setattr(ragflow_sync, "_lock_instance_registrations", lock)  # 第二條連線不暫停
+            pause()
+            return rows
+
+        monkeypatch.setattr(ragflow_sync, "_lock_instance_registrations", lock_then_pause)
+        operation(ctx)
+
+    return first
+
+
+def _refs_of(admin_database_url: str, tenant: str, instance: str) -> list[str]:
+    return [ref for (_, inst, _), (ref, _) in _registered_refs(admin_database_url, tenant).items() if inst == instance]
+
+
+@pytest.mark.parametrize("session_lock", [True, False])
+def test_concurrent_credential_rotation_has_one_winner(
+        rotation, admin_database_url, app_database_url, monkeypatch, session_lock):
+    """兩條連線以同一個舊參照輪替。即使略過據點命令鎖，列鎖仍須只讓一方成功。"""
+    r = rotation
+    if not session_lock:
+        monkeypatch.setattr(approval_repository, "lock_authority", lambda *_args: None)
+
+    def rotate(ctx, name: str) -> None:
+        ragflow_sync.rotate_tenant_credential_ref(ctx, **{**r.call, "new_credential_ref": f"{r.new}-{name}"})
+
+    def first(ctx, pause) -> None:
+        rotate(ctx, "first")
+        pause()
+
+    outcomes = _run_overlapping(r, admin_database_url, app_database_url, first, lambda ctx: rotate(ctx, "second"))
+    assert outcomes["first"] == "done", outcomes
     assert isinstance(outcomes["second"], PermissionError), outcomes
-    refs = {ref for (tenant, instance, _), (ref, _) in _registered_refs(admin_database_url, r.a).items()
-            if instance == r.inst}
-    assert refs == {f"{r.new}-first"} and len(_rotation_audits(admin_database_url, r.a)) == 1
+    assert set(_refs_of(admin_database_url, r.a, r.inst)) == {f"{r.new}-first"}
+    assert len(_rotation_audits(admin_database_url, r.a)) == 1
+
+
+@pytest.mark.parametrize("session_lock", [True, False])
+@pytest.mark.parametrize("register_first", [True, False])
+def test_concurrent_registration_and_rotation_leave_one_ref(
+        rotation, admin_database_url, app_database_url, monkeypatch, session_lock, register_first):
+    """登記與輪替並行。不論先後、是否略過據點命令鎖，同據點同實例都只剩一種參照，且沒有死結。"""
+    r = rotation
+    if not session_lock:
+        monkeypatch.setattr(approval_repository, "lock_authority", lambda *_args: None)
+    registered = len(_register_audits(admin_database_url, r.a))
+
+    def register(ctx) -> None:
+        ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=r.inst, dataset_id=f"ds-race-{r.inst}", isolation_mode="DEDICATED_DATASET",
+            credential_ref=r.old, base_url=f"http://{r.inst}.internal:9380", embedding_model="BAAI/bge-m3@BAAI")
+
+    def rotate(ctx) -> None:
+        ragflow_sync.rotate_tenant_credential_ref(ctx, **r.call)
+
+    first, second = (register, rotate) if register_first else (rotate, register)
+    outcomes = _run_overlapping(
+        r, admin_database_url, app_database_url, _pause_after_row_lock(monkeypatch, first), second)
+    assert outcomes["first"] == "done", outcomes
+    refs = _refs_of(admin_database_url, r.a, r.inst)
+    if register_first:
+        assert outcomes["second"] == "done", outcomes
+        assert refs == [r.new] * 3
+    else:
+        # 輪替先完成時，以舊參照登記必須看到新值並拒絕；死結、唯一約束或其他授權錯誤都不算通過。
+        assert isinstance(outcomes["second"], PermissionError), outcomes
+        assert "credential_ref" in str(outcomes["second"])
+        assert refs == [r.new] * 2
+    assert len(_register_audits(admin_database_url, r.a)) == registered + register_first
+    assert len(_rotation_audits(admin_database_url, r.a)) == 1
+
+
+def test_first_registrations_are_serialized_by_store_command_lock(
+        rotation, admin_database_url, app_database_url, monkeypatch):
+    """尚無登記時沒有列可鎖，首次並行登記只靠據點命令鎖序列化；略過該鎖時沒有這項保護，因此不測。"""
+    r = rotation
+    instance = f"{r.inst}-first"
+
+    def register(name: str, ref: str):
+        return lambda ctx: ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=instance, dataset_id=f"ds-{name}-{instance}", isolation_mode="DEDICATED_DATASET",
+            credential_ref=ref, base_url=f"http://{instance}.internal:9380", embedding_model="BAAI/bge-m3@BAAI")
+
+    outcomes = _run_overlapping(
+        r, admin_database_url, app_database_url, _pause_after_row_lock(monkeypatch, register("one", r.old)),
+        register("two", r.new))
+    assert outcomes["first"] == "done", outcomes
+    assert isinstance(outcomes["second"], PermissionError), outcomes
+    assert "credential_ref" in str(outcomes["second"])
+    assert _refs_of(admin_database_url, r.a, instance) == [r.old]
 
 
 def test_registering_with_another_ref_is_refused_and_keeps_retrieval_working(stores, admin_database_url):
@@ -3149,9 +3240,8 @@ def test_registration_compares_inactive_and_rotated_refs(rotation, admin_databas
     r.register(r.a, r.inst, "ds-after-rotation", r.new)
     # 據點 B 沒有輪替，仍以原參照登記同一個共用實例。
     r.register(r.b, r.inst, "ds-b-second", r.old)
-    refs = _registered_refs(admin_database_url, r.a, r.b)
-    assert {ref for (tenant, instance, _), (ref, _) in refs.items() if (tenant, instance) == (r.a, r.inst)} == {r.new}
-    assert {ref for (tenant, instance, _), (ref, _) in refs.items() if (tenant, instance) == (r.b, r.inst)} == {r.old}
+    assert _refs_of(admin_database_url, r.a, r.inst) == [r.new] * 3
+    assert _refs_of(admin_database_url, r.b, r.inst) == [r.old] * 2
 
 
 def test_registration_allows_same_ref_and_unrelated_scopes(rotation, admin_database_url):

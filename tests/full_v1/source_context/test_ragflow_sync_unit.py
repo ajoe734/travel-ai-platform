@@ -233,6 +233,8 @@ class _FakeDb:
             cur["credential_ref"] = cred
             return _FakeCursor()
         if norm.startswith("SELECT DATASET_ID, CREDENTIAL_REF FROM RAGFLOW_TENANT_DATASET"):
+            if not norm.endswith("WHERE TENANT_ID = %S AND INSTANCE_ID = %S ORDER BY DATASET_ID FOR UPDATE"):
+                raise AssertionError(f"登記與輪替必須依序鎖定本租戶同實例的全部登記: {sql}")
             tenant_id, inst = params
             return _FakeCursor(sorted(
                 (d["dataset_id"], d["credential_ref"]) for d in self.datasets.values()
