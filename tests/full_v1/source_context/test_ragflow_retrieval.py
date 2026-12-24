@@ -2878,10 +2878,20 @@ class SlowRagflow:
     # 遠大於測試時限。未限制總時間的實作會等到這裡才結束，而不是卡住整個測試。
     GIVE_UP_SECONDS = 2.0
 
-    def __init__(self, *behaviors: str, body: bytes = b"{}") -> None:
+    def __init__(
+        self,
+        *behaviors: str,
+        body: bytes = b"{}",
+        redirect_status: int = 302,
+        redirect_location: str = "/next",
+    ) -> None:
         self._behaviors = behaviors
         self._body = body
+        self._redirect_status = redirect_status
+        self._redirect_location = redirect_location
         self.requests: list[bytes] = []
+        self.request_lines: list[str] = []
+        self.request_headers: list[dict[str, str]] = []
         self.closed_by_client: list[bool] = []
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.port = self._listener.getsockname()[1]
@@ -2915,12 +2925,26 @@ class SlowRagflow:
             return
         request = b""
         while b"\r\n\r\n" not in request:
-            request += conn.recv(65536)
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            request += chunk
         head, _, received = request.partition(b"\r\n\r\n")
-        length = next((int(line.split(b":")[1]) for line in head.split(b"\r\n")
-                       if line.lower().startswith(b"content-length:")), 0)
+        head_lines = head.decode("iso-8859-1").split("\r\n")
+        request_line = head_lines[0] if head_lines else ""
+        headers: dict[str, str] = {}
+        for line in head_lines[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.strip().lower()] = value.strip()
+        length = int(headers.get("content-length", "0") or "0")
         while len(received) < length:
-            received += conn.recv(65536)
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            received += chunk
+        self.request_lines.append(request_line)
+        self.request_headers.append(headers)
         self.requests.append(received)
         ok = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
         if behavior == "ok":
@@ -2928,8 +2952,11 @@ class SlowRagflow:
         elif behavior == "not_found":
             conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}")
         elif behavior == "redirect":
-            time.sleep(0.15)
-            conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")
+            conn.sendall(
+                f"HTTP/1.1 {self._redirect_status} Redirect\r\n"
+                f"Location: {self._redirect_location}\r\n"
+                f"Content-Length: 0\r\n\r\n".encode("ascii")
+            )
         elif behavior == "silent":
             self._drip(conn, b"", b"")
         elif behavior == "headers":
@@ -3005,11 +3032,62 @@ class TestRagflowTotalTimeout(unittest.TestCase):
         self.assertEqual(server.closed_by_client, [True])
 
     def test_redirect_and_tls_handshake_do_not_restart_the_limit(self) -> None:
-        with SlowRagflow(*["redirect"] * 5, "silent") as server:
-            self._assert_timed_out(*self._retrieve(server.url))
+        with SlowRagflow("redirect", "silent") as server:
+            outcome, _ = self._retrieve(server.url, timeout=5.0)
+        self.assertEqual((outcome.status, outcome.reason_code, outcome.http_status),
+                         ("UNKNOWN", "RAGFLOW_HTTP_ERROR", 302))
+        self.assertEqual(outcome.verified_citations, ())
+        self.assertIs(outcome.fallback_used, False)
+        self.assertEqual(len(server.requests), 1)
+        self.assertEqual(server.request_lines, ["POST /api/v1/retrieval HTTP/1.1"])
         with SlowRagflow("tls") as server:
             self._assert_timed_out(*self._retrieve(server.url.replace("http:", "https:")))
         self.assertEqual(server.closed_by_client, [True])
+
+    def test_redirects_are_not_followed_and_never_forward_authorization(self) -> None:
+        body = _ok_response([_make_chunk(_make_mapping())]).body.encode()
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(redirect_target="cross_port", status=code):
+                with SlowRagflow("ok", body=body) as target:
+                    with SlowRagflow(
+                        "redirect",
+                        redirect_status=code,
+                        redirect_location=f"{target.url}/leaked",
+                    ) as origin:
+                        outcome, _ = self._retrieve(origin.url, timeout=5.0)
+                self.assertEqual(
+                    (outcome.status, outcome.reason_code, outcome.http_status),
+                    ("UNKNOWN", "RAGFLOW_HTTP_ERROR", code),
+                )
+                self.assertEqual(outcome.verified_citations, ())
+                self.assertIs(outcome.fallback_used, False)
+                self.assertEqual(len(origin.requests), 1)
+                self.assertEqual(origin.request_lines, ["POST /api/v1/retrieval HTTP/1.1"])
+                self.assertEqual(
+                    origin.request_headers[0].get("authorization"),
+                    f"Bearer {SYNTHETIC_API_KEY}",
+                )
+                self.assertEqual(len(target.requests), 0)
+                self.assertEqual(target.request_lines, [])
+                self.assertEqual(target.request_headers, [])
+
+            with self.subTest(redirect_target="same_host", status=code):
+                with SlowRagflow(
+                    "redirect",
+                    "ok",
+                    body=body,
+                    redirect_status=code,
+                    redirect_location="/api/v1/retrieval?redirected=1",
+                ) as origin:
+                    outcome, _ = self._retrieve(origin.url, timeout=5.0)
+                self.assertEqual(
+                    (outcome.status, outcome.reason_code, outcome.http_status),
+                    ("UNKNOWN", "RAGFLOW_HTTP_ERROR", code),
+                )
+                self.assertEqual(outcome.verified_citations, ())
+                self.assertIs(outcome.fallback_used, False)
+                self.assertEqual(len(origin.requests), 1)
+                self.assertEqual(origin.request_lines, ["POST /api/v1/retrieval HTTP/1.1"])
 
     def test_slow_connect_leaves_only_the_remaining_time_for_tls(self) -> None:
         # 握手若重新取得完整時限，總時間約 1.8 秒，超過容差上限 1.4 秒。

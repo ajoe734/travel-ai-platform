@@ -17,6 +17,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+from urllib import request as urllib_request
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
@@ -1144,11 +1145,27 @@ def normalize_ragflow_base_url(url: Any) -> str:
     return f"{scheme}://{norm_host}{norm_path}"
 
 
+class NoRedirectHandler(urllib_request.HTTPRedirectHandler):
+    """禁止跟隨任何 HTTP 轉址，避免外送 Authorization 或把未執行的寫入轉成 GET。"""
+
+    def redirect_request(
+        self,
+        req: urllib_request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
 __all__ = [
     "ENGINE_PIN_HEX_RE",
     "EnginePinError",
     "EnginePinManifest",
     "ImagePin",
+    "NoRedirectHandler",
     "RAGFLOW_V1_1_0_PIN",
     "normalize_ragflow_base_url",
     "parse_env_file",

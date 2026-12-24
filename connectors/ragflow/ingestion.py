@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from hashlib import sha256
 from http import client as http_client
 import ipaddress
@@ -31,6 +32,7 @@ from uuid import UUID, uuid4
 from connectors.base import Connector
 from connectors.ragflow.pin import (
     EnginePinManifest,
+    NoRedirectHandler,
     RAGFLOW_V1_1_0_PIN,
     normalize_ragflow_base_url,
 )
@@ -311,6 +313,11 @@ class SyncHttpTransport(Protocol):
     def send(self, request: SyncHttpRequest) -> SyncHttpResponse: ...
 
 
+@cache
+def _opener() -> urllib_request.OpenerDirector:
+    return urllib_request.build_opener(NoRedirectHandler())
+
+
 class UrllibSyncTransport:
     """預設標準函式庫 HTTP 傳輸（供真實連線使用；測試可注入假傳輸）。"""
 
@@ -323,7 +330,7 @@ class UrllibSyncTransport:
         )
         try:
             try:
-                resp = urllib_request.urlopen(req, timeout=request.timeout_seconds)
+                resp = _opener().open(req, timeout=request.timeout_seconds)
             except urllib_error.HTTPError as exc:
                 resp = exc
             with resp:
