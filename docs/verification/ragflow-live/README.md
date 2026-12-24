@@ -33,6 +33,8 @@
 | [51600874005](https://github.com/ajoe734/travel-ai-platform/actions/runs/51600874005) | `efc0d69` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-46` 執行。新增以自架供應商登記非內建模型的演練，見[非內建嵌入模型的接回](#非內建嵌入模型的接回voice-e2e-travel-01-dev-46) |
 | [51611968010](https://github.com/ajoe734/travel-ai-platform/actions/runs/51611968010) | `efab1c0` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-47` 執行。新增兩個專屬租戶同時在線的隔離檢查，見[兩個專屬租戶同時在線](#兩個專屬租戶同時在線voice-e2e-travel-01-dev-47) |
 | [51626360558](https://github.com/ajoe734/travel-ai-platform/actions/runs/51626360558) | `3291a4d` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-48` 執行。移除引擎不讀取的加密設定，並檢查容器環境，見[移除不讀取的加密設定](#移除不讀取的加密設定voice-e2e-travel-01-dev-48) |
+| [51637511241](https://github.com/ajoe734/travel-ai-platform/actions/runs/51637511241) | `bfac5a2` | 失敗，由 `VOICE-E2E-TRAVEL-01-DEV-49` 執行。共用實例全部通過；專屬租戶只有日誌檢查的對照不成立，見[兩種金鑰輪替](#兩種金鑰輪替voice-e2e-travel-01-dev-49) |
+| [51639293544](https://github.com/ajoe734/travel-ai-platform/actions/runs/51639293544) | `18230d4` | 兩台主機的全部步驟通過，為 DEV-49 修正對照後的結果 |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -958,6 +960,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 ### 尚未驗證
 
 - 兩種輪替流程都沒有實機演練，步驟依原始碼撰寫。DEV-47 只證明金鑰不同時舊密文無法讀取，沒有測試更換金鑰後重新輸入憑證。
+  - 後續（DEV-49）：兩種流程都已實機演練，見[下節](#兩種金鑰輪替voice-e2e-travel-01-dev-49)。
 - 沒有以舊 env 檔（仍留有 `RAGFLOW_CRYPTO_KEY`）實機啟動。部署檔已不引用該欄位，多餘的值不會進入容器。
 
 ### 本卡驗收依據
@@ -980,6 +983,106 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 | `python3 scripts/validate_repository.py` | 通過 | | |
 
 - 本機沒有執行其他測試，最終候選以該 SHA 的 CI 為準。
+
+## 兩種金鑰輪替（VOICE-E2E-TRAVEL-01-DEV-49）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-49`（Owner `Claude2`、Reviewer `Antigravity2`）新增憑證參照輪替的正式入口，並實機演練 API key 與 `RAGFLOW_CONNECTOR_KEY` 的輪替。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由 Supervisor 在合併後核對。操作步驟見[維運手冊第 3 節](../../operations/ragflow.md#3-憑證管理與輪替不影響即時交易)。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements` 或 `real_channels`。原卡的正式驗收、門檻核准與人工標註語料都不因此解除。**
+
+### 正式入口
+
+`ragflow_sync.rotate_tenant_credential_ref` 限 `MANAGER` 使用，在同一交易內更新該據點在同一實例的全部登記，包括已停用的，並寫入 `RAGFLOW_CREDENTIAL_ROTATE` 稽核。回傳與稽核只有參照，沒有金鑰內容。沒有修改資料表或觸發器。
+
+原本只能以 SQL 逐筆修改。同一實例只改到部分登記時，檢索會以「多個 RAGFlow 實例或憑證邊界」拒絕查詢，離線測試已重現。
+
+### 輪替演練結果
+
+- 執行：[run 51639293544](https://github.com/ajoe734/travel-ai-platform/actions/runs/51639293544)，手動觸發，SHA `18230d49a023fce51fa7dc6b069aed27147a664a`。這是量測所屬的最終程式版本，之後的提交只改文件與拓撲檔的說明文字。
+- 附件保留至 2027-03-24，未提交到 repo。語料與標註雜湊都沒有改變（`ee8cd48d…`、`11fc0ac2…`）。
+
+| 項目 | 共用實例 | 專屬租戶 |
+| --- | --- | --- |
+| 附件 | `ragflow-live-51639293544-1` | `ragflow-dedicated-51639293544-1` |
+| SHA-256 | `b17ed341da5941a71db6cef2bcd993433b808d5b50de327c57c6371663f134a7` | `0cb5dad1f9eec5b04cea51f4710304e0e9d6d9e459540ef843488e55ec7dc6e8` |
+| 必要結果 | 既有二十一項全部通過 | 既有九項與新增兩項全部通過 |
+| 秘密掃描 | 比對 13 項，命中 0 | 比對 43 項，命中 0 |
+| 容器、網路與磁碟區 | 全部移除 | 全部移除 |
+
+兩種演練都在 `tenant-alpha` 執行。`tenant-beta` 在每個步驟後各查詢兩題，兩種演練各三次，全部引用到自己的文件，六個容器的啟動時間都沒有改變。
+
+**API key（6.1 秒）：**
+
+| 步驟 | 實測 |
+| --- | --- |
+| 新增第二個 key | 新舊 key 的管理與檢索請求都得到 HTTP 200 |
+| 以正式入口切換參照 | 登記只有 `credential_ref` 改變 |
+| 以新參照查詢與同步 | 查詢引用到目標文件；補充文件完成同步、引用與撤回 |
+| 刪除舊 key | 舊 key 的管理與檢索請求都得到 HTTP 401，新 key 仍可查詢 |
+| 容器 | `tenant-alpha` 的六個容器都沒有重啟或重建 |
+
+**`RAGFLOW_CONNECTOR_KEY`（9.9 秒）：**
+
+| 步驟 | 實測 |
+| --- | --- |
+| 建立合成連接器 | 憑證可讀，設定已記錄 |
+| 停止 `ragflow-api` 並更換 env 檔的金鑰 | 停止前的重啟次數為 0。其餘五個容器持續執行，沒有重建 |
+| 重新建立容器 | 容器內為新金鑰。引擎正常啟動，重啟 0 次 |
+| 讀取舊憑證 | HTTP 500，`cannot decrypt connector credentials` |
+| 以 `PATCH` 送出完整 `config` | 憑證可讀，資料庫內的密文已改變。名稱、來源、頻率、逾時與其他 `config` 設定都相同 |
+| 查詢既有文件 | 17 題可回答問句全部引用到目標文件 |
+| 刪除合成連接器 | 清單內已不存在 |
+
+### 刪除 API key 是否寫入引擎日誌
+
+刪除端點把 key 放在網址路徑。實測分兩種情況：
+
+| 情況 | 容器輸出 | `ragflow_logs` 磁碟區 |
+| --- | --- | --- |
+| 刪除成功（HTTP 200） | 沒有 key | 沒有 key |
+| 刪除被拒（無效登入權杖，HTTP 401） | **1 行含完整 key** | **`ragflow_standalone.log` 1 行含完整 key** |
+
+引擎預設只記錄警告以上，因此只有被拒的請求留下路徑。實際影響是：刪除失敗時，仍然有效的 key 會留在日誌。被拒的請求使用從未存在的合成 key，不是演練中的新舊 key。
+
+最小重現：對執行中的 `v1.1.0` 以無效的 `Authorization` 送出 `DELETE /api/v1/system/tokens/<任意字串>`，再查詢容器輸出。這是引擎的行為，平台無法修正，處理方式寫在維運手冊。
+
+第一次執行（[run 51637511241](https://github.com/ajoe734/travel-ai-platform/actions/runs/51637511241)，SHA `bfac5a27d6d5aa9961c169db26b55173d5b078fb`）的專屬部署因此失敗。當時假設成功的請求也會留下紀錄，以端點路徑作為「日誌讀得到」的對照，結果查無任何一行。改以被拒的請求作對照後通過，檢查項目沒有減少。該次其餘檢查都通過，容器與磁碟區也全部移除。
+
+### 限制與未量測的部分
+
+- 專屬實例只能有一筆登記。「一次更新多筆，包括停用的登記」由 PostgreSQL 測試驗證，沒有實機量測。
+- 另一個租戶是在每個步驟後查詢，不是不間斷監測。
+- 每種輪替只執行一次，只測 `tenant-alpha`，並各只有一個 `ragflow-api`。
+- 沒有測試共用實例上多個據點依序切換、多副本、連接器的實際同步，以及還原舊備份後使用舊金鑰。
+- 沒有使用 Secret Manager，參照由量測程式對應到臨時金鑰。
+- `RAGFLOW_CONNECTOR_KEY` 輪替的實際停機時間沒有單獨量測。
+- 刪除端點的日誌只測了成功與 401 兩種回應，沒有測試 `info` 層級。
+- 登記的參照已經不一致時，輪替入口會拒絕，目前沒有正式的修復入口。`register_tenant_dataset` 仍允許同一共用實例以不同參照登記，不在本卡修改範圍。
+
+### 輪替項目的驗收對照
+
+| 驗收項 | 證據 | 負例 |
+| --- | --- | --- |
+| 限 `MANAGER`，同一交易更新全部登記並寫入稽核 | `test_credential_rotation_updates_all_own_registrations_in_one_transaction`（PostgreSQL） | 同一測試的回滾案例 |
+| 五種拒絕都不改動登記，並行只有一方成功 | `test_credential_rotation_refusals_leave_every_registration_unchanged`、`test_concurrent_credential_rotation_has_one_winner`（PostgreSQL） | 並行測試另略過據點命令鎖執行一次，仍只有一方成功 |
+| API key 演練 | `dedicated-api-key-rotation.json` | `test_rotation_drills_reject_each_defect`、`test_interrupted_api_key_rotation_keeps_only_the_registered_key` |
+| `RAGFLOW_CONNECTOR_KEY` 演練 | `dedicated-connector-key-rotation.json` | `test_rotation_drills_reject_each_defect`、`test_interrupted_connector_key_rotation_restores_service` |
+| 另一個租戶持續可查詢，容器沒有重啟或重建 | 兩份演練檔的 `other_tenant_*` | 同上 |
+| 新演練為必要結果，既有檢查不變 | 兩份附件的 `measurement.json` | `test_dedicated_results_are_required_and_shared_ones_unchanged`、`test_rotation_drills_need_answers_from_both_tenants` |
+| 新舊金鑰都納入遮蔽與掃描，資源全部移除 | 兩份附件的 `secret-scan.json`、`teardown.json` | `test_rotated_secrets_keep_both_values_for_masking_and_scanning`、`test_secret_names_cannot_be_reused_for_a_new_value` |
+
+新的入口測試在實作前為 5 失敗、42 通過，失敗原因都是入口不存在。
+
+本機以 Python 3.12.3 執行，退出碼都是 0：
+
+| 命令 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- |
+| `pytest tests/test_ragflow_live_measurement.py` | 434 | 0 | 0 |
+| `pytest tests/full_v1/source_context/test_ragflow_sync_unit.py` | 47 | 0 | 0 |
+| `pytest tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` | 37 | 0 | 0 |
+| `python3 scripts/validate_repository.py` | 通過 | | |
+
+本機沒有 PostgreSQL。資料庫測試由 [CI run 51639294081](https://github.com/ajoe734/travel-ai-platform/actions/runs/51639294081) 在同一個 SHA `18230d4` 執行，四個輪替案例都實際執行並通過，沒有略過。最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 

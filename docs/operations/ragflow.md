@@ -55,18 +55,50 @@
 | | Travel 使用的 API key | `RAGFLOW_CONNECTOR_KEY` |
 | --- | --- | --- |
 | 新舊並存 | 可以 | **不可以** |
-| 停機 | 不需要 | 需要停止該實例的所有 `ragflow-api` |
+| 停機 | 不需要 | 需要停止該實例的所有 `ragflow-api`，期間查詢回報 `UNKNOWN` |
 | 既有資料 | 不受影響 | 既有連接器憑證無法解密，須重新輸入 |
 
-依據為固定提交 `43ee1ef65c11b15f6979c7a487fed7cc47a3da98` 的原始碼。兩種輪替流程都尚未實機演練。
+兩種輪替都已在隔離主機的專屬租戶完成一次演練，結果見[量測紀錄](../verification/ragflow-live/README.md#兩種金鑰輪替voice-e2e-travel-01-dev-49)。正式環境與 Secret Manager 都沒有測試。下文附原始碼連結的說明，依據為固定提交 `43ee1ef65c11b15f6979c7a487fed7cc47a3da98`。
 
 ### 輪替 API key
 
-`RAGFLOW_API_KEY` 建議每 90 天輪替。引擎把每個 API key 各存一列，[收到請求時以 key 查詢資料庫](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/api_token.go#L89)，所以新舊 key 可同時使用。每個引擎租戶[預設最多 16 個](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/api_token.go#L31)，達到上限時無法新增。
+`RAGFLOW_API_KEY` 建議每 90 天輪替。引擎把每個 API key 各存一列，[收到請求時以 key 查詢資料庫](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/api_token.go#L89)，所以新舊 key 可同時使用，過程不需要停機。每個引擎租戶[預設最多 16 個](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/api_token.go#L31)，達到上限時無法新增。
 
-1. 在目標 RAGFlow 實例建立新 API key 並寫入 Secret Manager 新版本。
-2. 更新同一個不可變實體端點列之 `ragflow_tenant_dataset.credential_ref`（或重新載入對應環境 secret），驗證 `GET /api/v1/system/healthz` 與單筆探測檢索正常。
-3. 觀察完成後撤銷舊 API key。須以建立該 key 的帳號刪除；[刪除條件包含使用者](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/api_token.go#L150)，不符時引擎不會回報錯誤。刪除後以舊 key 查詢，確認得到 HTTP 401。
+1. **新增 key。** 以建立原 key 的帳號呼叫 `POST /api/v1/system/tokens`，把新 key 寫入 Secret Manager 新版本。新版本的參照必須與舊的不同，例如 `…/versions/2`。
+2. **切換參照。** 以 `MANAGER` 身分呼叫正式入口：
+
+   ```python
+   with session.command(session.switch(tenant_id)) as ctx:
+       ragflow_sync.rotate_tenant_credential_ref(
+           ctx, instance_id=instance_id,
+           expected_credential_ref=old_ref, new_credential_ref=new_ref)
+   ```
+
+   - 傳入的是秘密的參照，**不是 API key 本身**。參照會寫入登記與稽核紀錄。
+   - 它在同一交易內更新該據點在該實例的全部登記，包括已停用的，因為待撤回的文件仍要經停用的登記送出。
+   - 不得以 SQL 直接修改 `credential_ref`。同一實例的登記若留有不同參照，檢索會拒絕查詢。
+   - 共用實例的每個據點都要各執行一次。
+3. **驗證。** 重新建立連接器，再完成一次查詢與一份文件的同步。沿用舊參照的連接器會被拒絕，不會送出請求。
+4. **刪除舊 key。** 確認使用同一把 key 的據點全部切換完成後，以建立該 key 的帳號呼叫 `DELETE /api/v1/system/tokens/{key}`。
+5. **確認舊 key 已失效。** 以舊 key 查詢必須得到 HTTP 401。[刪除條件包含使用者](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/api_token.go#L150)，帳號不符時引擎一樣回報成功，但 key 仍然有效。
+
+切換入口拒絕時，所有登記都維持原狀：
+
+| 回報 | 原因 | 處理 |
+| --- | --- | --- |
+| `PermissionError`：找不到登記 | 實例名稱錯誤，或不屬於這個據點 | 以 `list_tenant_datasets(ctx, active_only=False)` 核對 |
+| `PermissionError`：與預期的舊參照不符 | 已有人先完成輪替，或登記的參照不一致 | 先查稽核紀錄與目前登記的參照，確認是誰切換的，再決定是否需要重做。參照不一致時沒有正式的修復入口，交開發處理 |
+| `PermissionError`：據點角色不符 | 不是 `MANAGER` | 改由 `MANAGER` 執行 |
+| `UniqueViolation` | 新參照已被其他登記使用，且任一方是專屬實例 | 專屬實例須使用自己的參照 |
+
+刪除舊 key 之前，對調新舊參照再呼叫一次即可退回。
+
+**刪除失敗時，舊 key 會寫入引擎日誌。** 刪除端點[把 key 放在網址路徑](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/router/router.go#L645)：
+
+- 引擎[預設只記錄警告以上](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/server/config/log_config.go#L132)，實測刪除成功時日誌沒有 key。
+- 刪除被拒時（實測以無效登入權杖得到 HTTP 401），完整的 key 會同時寫入容器輸出與 `ragflow_logs` 磁碟區。此時 key 仍然有效，須先排除原因並完成刪除，再依第 5 步確認失效。
+- 若把引擎的日誌層級改為 `info`，刪除成功也會留下 key（依[原始碼](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/common/logger.go#L525)判斷，沒有實測）。輪替時不要調高日誌層級。
+- 引擎前方的負載平衡器或代理也可能記錄網址路徑，沒有實測。
 
 若需遷移至不同實體端點（`base_url`），**禁止**原地修改既有 `base_url`；須先將舊 mapping 設為 `active = false` 並另建新 `instance_id`／`base_url` mapping，以確保既有 `WITHDRAW_PENDING` 撤回與重試仍精準送往原實體端點。
 
@@ -81,11 +113,13 @@
 
 Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器。以 `GET /api/v1/connectors` 確認沒有連接器時，略過步驟 1 的設定紀錄與步驟 4。此清單[只列出目前帳號在目前租戶建立的連接器](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/connector.go#L66)，每個帳號都要查。
 
+以下步驟 1 至 5 已實機演練，但沒有測試連接器的實際同步。
+
 1. 更換前，逐一記下每個連接器的識別與 `config` 中憑證以外的設定，並備妥原始憑證。換金鑰後 `GET /api/v1/connectors/{connector_id}` 會失敗，無法再查出設定。此端點會回傳明文憑證，回應不得寫入日誌或工單。
 2. 停止該實例的**所有** `ragflow-api`。新舊金鑰的副本同時執行時，會各自寫入對方無法解密的憑證。
-3. 以 `openssl rand -base64 32` 產生新值並寫入 Secret Manager 新版本，再以新的環境變數**重新建立**容器。`docker compose restart` 不會套用新值。專屬租戶的新值不得與其他租戶相同。
+3. 以 `openssl rand -base64 32` 產生新值並寫入 Secret Manager 新版本，更新 env 檔後以 `docker compose up -d` **重新建立**容器。`docker compose restart` 不會套用新值。實測只有 `ragflow-api` 會重建，其餘服務不受影響。重建會把 `RestartCount` 歸零，需要保留時先記下。專屬租戶的新值不得與其他租戶相同。
 4. 對每個連接器以 `PATCH /api/v1/connectors/{connector_id}` 送出完整的 `config`，包括明文的 `credentials`。此操作會[整份取代 `config`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/connector.go#L1103)，漏填的設定會遺失。也可以刪除後重新建立。
-5. 逐一查詢連接器，確認不再出現解密錯誤，並確認下一次同步成功。
+5. 逐一查詢連接器，確認不再出現解密錯誤且其他設定不變，並確認下一次同步成功。既有文件不受影響，不需要重建索引。
 6. 還原更換前的資料庫備份時，需要當時的舊金鑰才能讀取其中的憑證。舊金鑰須保留到這些備份全部過期；若因外洩而更換，不應保留，還原後改為重新輸入憑證。
 
 ### 對交易的影響
@@ -251,7 +285,7 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
 
 ## 6. 隔離主機實測
 
-[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。另一台主機同時啟動兩個專屬租戶，核對彼此隔離。只能手動觸發，不使用正式憑證，結束時移除全部容器、網路與磁碟區。
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。另一台主機同時啟動兩個專屬租戶，核對彼此隔離，並演練第 3 節的兩種金鑰輪替。只能手動觸發，不使用正式憑證，結束時移除全部容器、網路與磁碟區。
 
 2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
 
