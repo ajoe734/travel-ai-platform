@@ -94,21 +94,6 @@
 
 刪除舊 key 之前，對調新舊參照再呼叫一次即可退回。
 
-### 登記 dataset 時的憑證參照
-
-同一據點在同一實例的全部登記必須使用同一個 `credential_ref`。`register_tenant_dataset` 會先比對既有登記，包括已停用的，任一筆不同就拒絕。不同據點共用同一實例，或同一據點使用不同實例時，可以使用不同參照。
-
-登記被拒時，既有登記維持原狀，也不寫入 `RAGFLOW_DATASET_REGISTER` 稽核。兩種錯誤的處理不同：
-
-| 回報 | 原因 | 處理 |
-| --- | --- | --- |
-| `PermissionError`：既有登記使用不同的 `credential_ref` | 傳入的參照與本據點在此實例的登記不一致，例如輪替後仍使用舊參照 | 以 `list_tenant_datasets(ctx, instance_id=instance_id, active_only=False)` 查看現有參照。應沿用時改傳現有參照；確實要更換時，先完成上節的輪替再登記 |
-| `UniqueViolation` | 參照比對已通過，但 dataset 已登記過、實例識別已綁定其他端點，或與專屬實例共用了實例、憑證參照或端點 | 停止並查明歸屬，不得換 `instance_id` 或參照再試 |
-
-- 參照比對在資料庫約束之前執行。兩種問題同時存在時，只會先看到 `PermissionError`。
-- 據點角色不是 `MANAGER` 時同樣回報 `PermissionError`，訊息為「據點角色不符」。
-- 舊資料的參照若已不一致，登記與輪替都會拒絕，**目前沒有正式的修復入口**，交開發處理。
-
 **刪除失敗時，舊 key 會寫入引擎日誌。** 刪除端點[把 key 放在網址路徑](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/router/router.go#L645)：
 
 - 引擎[預設只記錄警告以上](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/server/config/log_config.go#L132)，實測刪除成功時日誌沒有 key。
@@ -117,6 +102,21 @@
 - 引擎前方的負載平衡器或代理也可能記錄網址路徑，沒有實測。
 
 若需遷移至不同實體端點（`base_url`），**禁止**原地修改既有 `base_url`；須先將舊 mapping 設為 `active = false` 並另建新 `instance_id`／`base_url` mapping，以確保既有 `WITHDRAW_PENDING` 撤回與重試仍精準送往原實體端點。
+
+### 登記 dataset 時的憑證參照
+
+同一據點在同一實例的全部登記必須使用同一個 `credential_ref`。`register_tenant_dataset` 會先比對既有登記，包括已停用的，任一筆不同就拒絕。不同據點共用同一實例，或同一據點使用不同實例時，可以使用不同參照。
+
+登記被拒時，既有登記維持原狀，也不寫入 `RAGFLOW_DATASET_REGISTER` 稽核。兩種錯誤的處理不同：
+
+| 回報 | 原因 | 處理 |
+| --- | --- | --- |
+| `PermissionError`：既有登記使用不同的 `credential_ref` | 傳入的參照與本據點在此實例的登記不一致，例如輪替後仍使用舊參照 | 以 `list_tenant_datasets(ctx, instance_id=instance_id, active_only=False)` 查看現有參照。應沿用時改傳現有參照；確實要更換時，先完成[參照輪替](#輪替-api-key)再登記 |
+| `UniqueViolation` | 參照比對已通過，但 dataset 已登記過、實例識別已綁定其他端點，或與專屬實例共用了實例、憑證參照或端點 | 停止並查明歸屬，不得換 `instance_id` 或參照再試 |
+
+- 參照比對在資料庫約束之前執行。兩種問題同時存在時，只會先看到 `PermissionError`。
+- 據點角色不是 `MANAGER` 時同樣回報 `PermissionError`，訊息為「據點角色不符」。
+- 舊資料的參照若已不一致，登記與輪替都會拒絕，**目前沒有正式的修復入口**，交開發處理。
 
 ### 更換 `RAGFLOW_CONNECTOR_KEY`
 
