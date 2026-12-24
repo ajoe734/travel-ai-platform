@@ -1,6 +1,7 @@
 """RAG-ENGINE-01 版本固定、部署設定、OSS SBOM 與 ingestion 連接器離線測試（stdlib unittest）。"""
 from __future__ import annotations
 
+from dataclasses import replace
 from hashlib import sha256
 import json
 import os
@@ -38,6 +39,7 @@ from connectors.ragflow.pin import (
 from connectors.ragflow.retrieval import RagflowConfig
 
 from scripts import ragflow_holdout as rh
+from tests.full_v1.source_context.test_ragflow_retrieval import SlowRagflow
 
 ROOT = Path(__file__).resolve().parents[3]
 DEPLOY = ROOT / "deploy" / "ragflow"
@@ -781,6 +783,32 @@ class TestRagflowIngestionConnector(unittest.TestCase):
             _boundary(), transport=FakeTransport([SyncHttpResponse("200", b"ok")])  # type: ignore[arg-type]
         )
         self.assertEqual(bad_health.healthz().status, "UNKNOWN")
+
+    def test_broken_response_is_unknown_and_sent_once(self) -> None:
+        # 遠端可能已完成寫入，因此只能回 UNKNOWN，不得回 FAILED 或自動重送。
+        operations = {
+            "create_dataset": lambda connector: connector.create_dataset(
+                "tenant-a-kb", embedding_model="BAAI/bge-m3@BAAI"),
+            "healthz": lambda connector: connector.healthz(),
+        }
+        for name, operate in operations.items():
+            for behavior in ("cut_body", "cut_error_body", "bad_status_line"):
+                # 第二個連線會得到完整回應，因此重送必定改變結果與請求數。
+                with (self.subTest(operation=name, behavior=behavior),
+                      SlowRagflow(behavior, "ok", body=b'{"code": 0, "data": {"id": "ds"}}') as server):
+                    result = operate(RagflowIngestionConnector(
+                        replace(_boundary(), base_url=server.url, timeout_seconds=5.0)))
+                    self.assertEqual(
+                        (result.status, result.reason, result.retryable),
+                        ("UNKNOWN", "TRANSPORT_ERROR", True))
+                    self.assertEqual(len(server.requests), 1)
+
+    def test_complete_responses_keep_their_http_status(self) -> None:
+        for behavior, expected in (("ok", ("SUCCEEDED", 200)), ("not_found", ("FAILED", 404))):
+            with self.subTest(behavior=behavior), SlowRagflow(behavior) as server:
+                result = RagflowIngestionConnector(
+                    replace(_boundary(), base_url=server.url, timeout_seconds=5.0)).healthz()
+                self.assertEqual((result.status, result.http_status), expected)
 
 
 class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
