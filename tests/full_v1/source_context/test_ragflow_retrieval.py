@@ -2877,6 +2877,8 @@ class SlowRagflow:
     DRIP_SECONDS = 0.05
     # 遠大於測試時限。未限制總時間的實作會等到這裡才結束，而不是卡住整個測試。
     GIVE_UP_SECONDS = 2.0
+    # ``late_ok`` 回應前與 ``slow_read`` 讀取內容前的等待時間。
+    PAUSE_SECONDS = 0.8
 
     def __init__(
         self,
@@ -2938,6 +2940,10 @@ class SlowRagflow:
                 key, value = line.split(":", 1)
                 headers[key.strip().lower()] = value.strip()
         length = int(headers.get("content-length", "0") or "0")
+        if behavior == "slow_read":
+            # 縮小接收緩衝，使大型內容無法在讀取前全部送出。
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            time.sleep(self.PAUSE_SECONDS)
         while len(received) < length:
             chunk = conn.recv(65536)
             if not chunk:
@@ -2947,7 +2953,9 @@ class SlowRagflow:
         self.request_headers.append(headers)
         self.requests.append(received)
         ok = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
-        if behavior == "ok":
+        if behavior == "late_ok":
+            time.sleep(self.PAUSE_SECONDS)
+        if behavior in ("ok", "late_ok"):
             conn.sendall(ok % len(self._body) + self._body)
         elif behavior == "not_found":
             conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}")
@@ -2957,7 +2965,7 @@ class SlowRagflow:
                 f"Location: {self._redirect_location}\r\n"
                 f"Content-Length: 0\r\n\r\n".encode("ascii")
             )
-        elif behavior == "silent":
+        elif behavior in ("silent", "slow_read"):
             self._drip(conn, b"", b"")
         elif behavior == "headers":
             self._drip(conn, b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a")

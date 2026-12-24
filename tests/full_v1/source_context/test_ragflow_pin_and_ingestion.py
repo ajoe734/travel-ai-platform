@@ -6,9 +6,12 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from uuid import uuid4
 
@@ -18,6 +21,7 @@ from connectors.ragflow.ingestion import (
     RagflowIngestionConnector,
     SyncHttpRequest,
     SyncHttpResponse,
+    SyncOperationResult,
     TenantInstanceBoundary,
     UnsafeSourceUrlError,
     UnverifiedWebSnapshotError,
@@ -939,6 +943,134 @@ class TestRagflowIngestionConnector(unittest.TestCase):
                     )
                     self.assertEqual(len(origin.requests), 1)
                     self.assertEqual(len(origin.request_lines), 1)
+
+
+class TestRagflowSyncTotalTimeout(unittest.TestCase):
+    """本機連線驗證同步請求的總時間。合成資料，不是引擎量測。"""
+
+    LIMIT = 0.3
+    TOLERANCE = 0.4
+    TIMED_OUT = ("UNKNOWN", "TIMEOUT", True)
+    BODY = b'{"code": 0, "data": {"id": "doc-1"}}'
+
+    def _run(self, url: str, operate, **limits: float):
+        connector = RagflowIngestionConnector(replace(_boundary(), base_url=url, **limits))
+        started = time.monotonic()
+        result = operate(connector)
+        return result, time.monotonic() - started
+
+    def _upload(self, content: bytes = b"synthetic policy", mode: str = "local"):
+        payload = DocumentPayload(
+            document_name="policy.txt",
+            source_uri="https://example.com/policy.txt",
+            source_hash=sha256(content).hexdigest(),
+            mode=mode,
+            content_bytes=content,
+            web_url="https://example.com/policy.txt" if mode == "web" else None,
+        )
+        return lambda connector: connector.upload_document("ds-tenant-a", payload, operation_key="op-1")
+
+    def _assert_timed_out(self, result: SyncOperationResult, elapsed: float, limit: float = LIMIT) -> None:
+        self.assertEqual((result.status, result.reason, result.retryable), self.TIMED_OUT)
+        self._assert_stopped_at(elapsed, limit)
+
+    def _assert_stopped_at(self, elapsed: float, limit: float = LIMIT) -> None:
+        self.assertGreaterEqual(elapsed, limit)
+        self.assertLess(elapsed, limit + self.TOLERANCE)
+
+    def test_every_stage_of_every_operation_stops_at_its_limit(self) -> None:
+        threads = threading.active_count()
+        # 另一種時限設為 5 秒，誤用時測試會因超時而失敗。
+        general = {"timeout_seconds": self.LIMIT, "upload_timeout_seconds": 5.0}
+        upload = {"timeout_seconds": 5.0, "upload_timeout_seconds": self.LIMIT}
+        operations = (
+            ("healthz", lambda connector: connector.healthz(), general),
+            ("create_dataset", lambda connector: connector.create_dataset(
+                "tenant-a-kb", embedding_model="BAAI/bge-m3@BAAI"), general),
+            ("list_documents", lambda connector: connector.list_documents("ds-tenant-a"), general),
+            ("upload_local", self._upload(), upload),
+            ("upload_web", self._upload(mode="web"), upload),
+        )
+        for name, operate, limits in operations:
+            for behavior in ("silent", "headers", "body", "error_body", "tls"):
+                with self.subTest(operation=name, behavior=behavior):
+                    # 第二個連線會得到完整回應，因此重送必定改變結果。
+                    with SlowRagflow(behavior, "ok", body=self.BODY) as server:
+                        url = server.url.replace("http:", "https:") if behavior == "tls" else server.url
+                        self._assert_timed_out(*self._run(url, operate, **limits))
+                    self.assertEqual(len(server.requests), 0 if behavior == "tls" else 1)
+                    self.assertEqual(server.closed_by_client, [True])
+        self.assertEqual(threading.active_count(), threads)
+
+    def test_delete_timeout_never_reports_deletion(self) -> None:
+        def delete(connector: RagflowIngestionConnector):
+            return connector.disable_and_delete_documents("ds-tenant-a", ["doc-1"])
+
+        for behavior in ("silent", "headers", "body", "error_body"):
+            for before, status, reason, methods in (
+                ((), "FAILED", "DISABLE_FAILED:TIMEOUT", ["PATCH"]),
+                (("ok",), "DISABLED_DELETE_FAILED", "DELETE_UNKNOWN:TIMEOUT", ["PATCH", "DELETE"]),
+            ):
+                with self.subTest(behavior=behavior, stage=methods[-1]):
+                    with SlowRagflow(*before, behavior, "ok", body=self.BODY) as server:
+                        receipt, elapsed = self._run(server.url, delete, timeout_seconds=self.LIMIT)
+                    self._assert_stopped_at(elapsed)
+                    self.assertEqual(
+                        (receipt.status, receipt.reason, receipt.deleted, receipt.retryable),
+                        (status, reason, False, True))
+                    self.assertEqual([line.split()[0] for line in server.request_lines], methods)
+                    self.assertEqual(server.closed_by_client, [True])
+
+    def test_sending_and_waiting_share_one_limit(self) -> None:
+        operate = self._upload(b"x" * 8_000_000)
+        # 內容尚未送完就到上限：伺服器只收到部分內容。
+        with SlowRagflow("slow_read", "ok", body=self.BODY) as server:
+            self._assert_timed_out(*self._run(server.url, operate, upload_timeout_seconds=self.LIMIT))
+        self.assertEqual(len(server.requests), 1)
+        self.assertLess(len(server.requests[0]), 8_000_000)
+        self.assertEqual(server.closed_by_client, [True])
+        # 內容在 0.8 秒後才送完。等待回應若重新取得完整時限，總時間約 2.8 秒，超過容差上限 2.4 秒。
+        with SlowRagflow("slow_read", "ok", body=self.BODY) as server:
+            self._assert_timed_out(*self._run(server.url, operate, upload_timeout_seconds=2.0), limit=2.0)
+        self.assertEqual(len(server.requests), 1)
+        self.assertGreater(len(server.requests[0]), 8_000_000)
+        self.assertEqual(server.closed_by_client, [True])
+
+    def test_upload_may_exceed_the_general_limit(self) -> None:
+        limits = {"timeout_seconds": self.LIMIT, "upload_timeout_seconds": 5.0}
+        for mode in ("local", "web"):
+            with self.subTest(mode=mode), SlowRagflow("late_ok", "ok", body=self.BODY) as server:
+                result, elapsed = self._run(server.url, self._upload(mode=mode), **limits)
+                self.assertEqual((result.status, result.data["raw_data"]), ("SUCCEEDED", {"id": "doc-1"}))
+                self.assertGreater(elapsed, self.LIMIT)
+                self.assertEqual(len(server.requests), 1)
+
+    def test_unanswered_connection_is_a_timeout_and_refused_connection_is_not(self) -> None:
+        with socket.create_server(("127.0.0.1", 0), backlog=0) as full:
+            port = full.getsockname()[1]
+            waiting = [socket.socket() for _ in range(4)]
+            try:
+                for client in waiting:
+                    client.setblocking(False)
+                    client.connect_ex(("127.0.0.1", port))
+                time.sleep(0.05)
+                self._assert_timed_out(*self._run(
+                    f"http://127.0.0.1:{port}", lambda connector: connector.healthz(),
+                    timeout_seconds=self.LIMIT))
+            finally:
+                for client in waiting:
+                    client.close()
+        result, _ = self._run(
+            f"http://127.0.0.1:{port}", lambda connector: connector.healthz(), timeout_seconds=self.LIMIT)
+        self.assertEqual((result.status, result.reason, result.retryable), ("UNKNOWN", "TRANSPORT_ERROR", True))
+
+    def test_limits_must_be_positive_finite_numbers(self) -> None:
+        for field in ("timeout_seconds", "upload_timeout_seconds"):
+            for value in (0, -1, True, None, "5", float("nan"), float("inf")):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, f"^{field} "):
+                    replace(_boundary(), **{field: value})
+            self.assertEqual(getattr(replace(_boundary(), **{field: 7}), field), 7.0)
+        self.assertEqual((_boundary().timeout_seconds, _boundary().upload_timeout_seconds), (10.0, 120.0))
 
 
 class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):

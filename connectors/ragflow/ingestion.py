@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache
 from hashlib import sha256
 from http import client as http_client
 import ipaddress
@@ -32,10 +31,10 @@ from uuid import UUID, uuid4
 from connectors.base import Connector
 from connectors.ragflow.pin import (
     EnginePinManifest,
-    NoRedirectHandler,
     RAGFLOW_V1_1_0_PIN,
     normalize_ragflow_base_url,
 )
+from connectors.ragflow.request_limits import open_with_limit
 from connectors.types import (
     AuthorizationState,
     CapabilityDescriptor,
@@ -313,13 +312,11 @@ class SyncHttpTransport(Protocol):
     def send(self, request: SyncHttpRequest) -> SyncHttpResponse: ...
 
 
-@cache
-def _opener() -> urllib_request.OpenerDirector:
-    return urllib_request.build_opener(NoRedirectHandler())
-
-
 class UrllibSyncTransport:
-    """預設標準函式庫 HTTP 傳輸（供真實連線使用；測試可注入假傳輸）。"""
+    """預設標準函式庫 HTTP 傳輸（供真實連線使用；測試可注入假傳輸）。
+
+    ``timeout_seconds`` 限制整次請求，任何階段逾時都拋出 ``TimeoutError``。
+    """
 
     def send(self, request: SyncHttpRequest) -> SyncHttpResponse:
         req = urllib_request.Request(
@@ -330,7 +327,7 @@ class UrllibSyncTransport:
         )
         try:
             try:
-                resp = _opener().open(req, timeout=request.timeout_seconds)
+                resp = open_with_limit(req, request.timeout_seconds)
             except urllib_error.HTTPError as exc:
                 resp = exc
             with resp:
@@ -339,6 +336,10 @@ class UrllibSyncTransport:
                     body=resp.read(),
                     headers={k.lower(): v for k, v in resp.headers.items()},
                 )
+        except urllib_error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise TimeoutError("RAGFlow request timed out") from exc
+            raise
         except http_client.HTTPException as exc:
             # 回應中途斷線或格式無效時遠端可能已生效。轉成 OSError 子類別，由呼叫端回 UNKNOWN。
             raise ConnectionError("RAGFlow transport error") from exc
@@ -346,7 +347,10 @@ class UrllibSyncTransport:
 
 @dataclass(frozen=True)
 class TenantInstanceBoundary:
-    """單一租戶與 RAGFlow 實例／資料集之可信伺服器邊界。"""
+    """單一租戶與 RAGFlow 實例／資料集之可信伺服器邊界。
+
+    ``upload_timeout_seconds`` 只用於 ``upload_document``，其他操作使用 ``timeout_seconds``。
+    """
 
     tenant_id: str
     instance_id: str
@@ -356,6 +360,7 @@ class TenantInstanceBoundary:
     credential_ref: str
     isolation_mode: str = "DEDICATED_DATASET"
     timeout_seconds: float = 10.0
+    upload_timeout_seconds: float = 120.0
     engine_pin: EnginePinManifest = RAGFLOW_V1_1_0_PIN
 
     def __post_init__(self) -> None:
@@ -367,14 +372,16 @@ class TenantInstanceBoundary:
         object.__setattr__(self, "credential_ref", _require_non_empty(self.credential_ref, "credential_ref"))
         if self.isolation_mode not in SUPPORTED_ISOLATION_MODES:
             raise ValueError(f"不支援的 isolation_mode: {self.isolation_mode}")
-        if (
-            not isinstance(self.timeout_seconds, (int, float))
-            or isinstance(self.timeout_seconds, bool)
-            or not math.isfinite(self.timeout_seconds)
-            or self.timeout_seconds <= 0
-        ):
-            raise ValueError("timeout_seconds 必須為正有限數")
-        object.__setattr__(self, "timeout_seconds", float(self.timeout_seconds))
+        for field in ("timeout_seconds", "upload_timeout_seconds"):
+            seconds = getattr(self, field)
+            if (
+                not isinstance(seconds, (int, float))
+                or isinstance(seconds, bool)
+                or not math.isfinite(seconds)
+                or seconds <= 0
+            ):
+                raise ValueError(f"{field} 必須為正有限數")
+            object.__setattr__(self, field, float(seconds))
 
     def __repr__(self) -> str:
         return (
@@ -511,6 +518,7 @@ class RagflowIngestionConnector(Connector):
         raw_body: bytes | None = None,
         content_type: str = "application/json",
         extra_headers: Mapping[str, str] | None = None,
+        timeout_seconds: float | None = None,
     ) -> SyncOperationResult:
         headers = {"Authorization": f"Bearer {self._boundary.api_key}"}
         if extra_headers:
@@ -529,7 +537,7 @@ class RagflowIngestionConnector(Connector):
             url=f"{self._boundary.base_url}{path}",
             headers=headers,
             body=body,
-            timeout_seconds=self._boundary.timeout_seconds,
+            timeout_seconds=self._boundary.timeout_seconds if timeout_seconds is None else timeout_seconds,
         )
         try:
             resp = self._transport.send(req)
@@ -630,6 +638,7 @@ class RagflowIngestionConnector(Connector):
                 raw_body=body,
                 content_type=content_type,
                 extra_headers=extra_headers,
+                timeout_seconds=self._boundary.upload_timeout_seconds,
             )
         if not payload.snapshot_verified or payload.content_bytes is None:
             raise UnverifiedWebSnapshotError(
@@ -645,6 +654,7 @@ class RagflowIngestionConnector(Connector):
             raw_body=body,
             content_type=content_type,
             extra_headers=extra_headers,
+            timeout_seconds=self._boundary.upload_timeout_seconds,
         )
 
     def update_document_metadata(

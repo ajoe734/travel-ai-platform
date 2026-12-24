@@ -62,10 +62,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import cache
 from hashlib import sha256
 from http import client as http_client
-import io
 import json
 import math
 import re
@@ -77,7 +75,8 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from connectors.base import Connector
-from connectors.ragflow.pin import NoRedirectHandler, RAGFLOW_V1_1_0_PIN, normalize_ragflow_base_url
+from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN, normalize_ragflow_base_url
+from connectors.ragflow.request_limits import open_with_limit
 from connectors.types import (
     AuthorizationState,
     CapabilityDescriptor,
@@ -715,90 +714,6 @@ class RagflowTransport(Protocol):
         ...
 
 
-class _Expiry:
-    """單次請求的總時限。urllib 原樣把 ``timeout`` 交給連線，各階段共用同一份剩餘時間。"""
-
-    def __init__(self, seconds: float) -> None:
-        self._at = time.monotonic() + seconds
-
-    def remaining(self) -> float:
-        left = self._at - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("request time limit reached")
-        return left
-
-
-class _ExpiringReader(io.RawIOBase):
-    """socket 逾時只限制單次讀取，因此每次讀取前都改設為剩餘時間。"""
-
-    def __init__(self, sock: Any, raw: io.RawIOBase, expiry: _Expiry) -> None:
-        self._sock, self._raw, self._expiry = sock, raw, expiry
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buffer: Any) -> int | None:
-        self._sock.settimeout(self._expiry.remaining())
-        return self._raw.readinto(buffer)
-
-    def close(self) -> None:
-        self._raw.close()
-        super().close()
-
-
-class _ExpiringConnection:
-    """疊加在 urllib 的連線類別上，使各階段共用 ``_Expiry``。``timeout`` 即為該物件。"""
-
-    _SEND_BYTES = 16384
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        create_connection = self._create_connection
-
-        def connect(address: Any, expiry: _Expiry, source_address: Any) -> Any:
-            sock = create_connection(address, expiry.remaining(), source_address)
-            try:
-                # HTTPS 隨後以此 socket 進行 TLS 握手。
-                sock.settimeout(expiry.remaining())
-            except TimeoutError:
-                sock.close()
-                raise
-            return sock
-
-        self._create_connection = connect
-
-    def _tunnel(self) -> None:
-        super()._tunnel()
-        self.sock.settimeout(self.timeout.remaining())
-
-    def send(self, data: bytes) -> None:
-        if self.sock is None:
-            self.connect()
-        for start in range(0, len(data), self._SEND_BYTES):
-            self.sock.settimeout(self.timeout.remaining())
-            super().send(data[start:start + self._SEND_BYTES])
-
-    def response_class(self, sock: Any, **kwargs: Any) -> Any:
-        response = super().response_class(sock, **kwargs)
-        response.fp = io.BufferedReader(_ExpiringReader(sock, response.fp.detach(), self.timeout))
-        return response
-
-
-@cache
-def _expiring(http_class: Any) -> Any:
-    return type("ExpiringConnection", (_ExpiringConnection, http_class), {})
-
-
-class _ExpiringHandler(urllib_request.HTTPSHandler, urllib_request.HTTPHandler):
-    def do_open(self, http_class: Any, req: urllib_request.Request, **kwargs: Any) -> Any:
-        return super().do_open(_expiring(http_class), req, **kwargs)
-
-
-@cache
-def _opener() -> urllib_request.OpenerDirector:
-    return urllib_request.build_opener(_ExpiringHandler(), NoRedirectHandler())
-
-
 class UrllibRagflowTransport:
     """選用的標準函式庫 HTTP 傳輸；連接器不自動實例化，避免隱含連網。
 
@@ -819,7 +734,7 @@ class UrllibRagflowTransport:
         )
         try:
             try:
-                resp = _opener().open(req, timeout=_Expiry(request.timeout_seconds))
+                resp = open_with_limit(req, request.timeout_seconds)
             except urllib_error.HTTPError as exc:
                 resp = exc
             with resp:
