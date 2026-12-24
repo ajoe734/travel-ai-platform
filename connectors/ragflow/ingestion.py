@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
+from http import client as http_client
 import ipaddress
 import json
 import math
@@ -321,18 +322,19 @@ class UrllibSyncTransport:
             method=request.method,
         )
         try:
-            with urllib_request.urlopen(req, timeout=request.timeout_seconds) as resp:
+            try:
+                resp = urllib_request.urlopen(req, timeout=request.timeout_seconds)
+            except urllib_error.HTTPError as exc:
+                resp = exc
+            with resp:
                 return SyncHttpResponse(
                     status_code=int(resp.getcode()),
                     body=resp.read(),
                     headers={k.lower(): v for k, v in resp.headers.items()},
                 )
-        except urllib_error.HTTPError as exc:
-            return SyncHttpResponse(
-                status_code=int(exc.code),
-                body=exc.read(),
-                headers={k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())},
-            )
+        except http_client.HTTPException as exc:
+            # 回應中途斷線或格式無效時遠端可能已生效。轉成 OSError 子類別，由呼叫端回 UNKNOWN。
+            raise ConnectionError("RAGFlow transport error") from exc
 
 
 @dataclass(frozen=True)

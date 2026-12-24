@@ -18,6 +18,7 @@ import socket
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from uuid import UUID
 
 from connectors.errors import CapabilityUnavailableError
@@ -2924,6 +2925,8 @@ class SlowRagflow:
         ok = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
         if behavior == "ok":
             conn.sendall(ok % len(self._body) + self._body)
+        elif behavior == "not_found":
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}")
         elif behavior == "redirect":
             time.sleep(0.15)
             conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")
@@ -2935,6 +2938,13 @@ class SlowRagflow:
             self._drip(conn, ok % 100_000, b" ")
         elif behavior == "error_body":
             self._drip(conn, b"HTTP/1.1 503 Busy\r\nContent-Length: 100000\r\n\r\n", b" ")
+        # 以下三種送出後隨即關閉連線。
+        elif behavior == "cut_body":
+            conn.sendall(ok % 100_000 + b'{"code": 0')
+        elif behavior == "cut_error_body":
+            conn.sendall(b"HTTP/1.1 503 Busy\r\nContent-Length: 100000\r\n\r\nbusy")
+        elif behavior == "bad_status_line":
+            conn.sendall(b"NOT-HTTP\r\n\r\n")
 
     def _drip(self, conn: socket.socket, first: bytes, piece: bytes) -> None:
         give_up = time.monotonic() + self.GIVE_UP_SECONDS
@@ -3000,6 +3010,39 @@ class TestRagflowTotalTimeout(unittest.TestCase):
         with SlowRagflow("tls") as server:
             self._assert_timed_out(*self._retrieve(server.url.replace("http:", "https:")))
         self.assertEqual(server.closed_by_client, [True])
+
+    def test_slow_connect_leaves_only_the_remaining_time_for_tls(self) -> None:
+        # 握手若重新取得完整時限，總時間約 1.8 秒，超過容差上限 1.4 秒。
+        limit, connect_seconds = 1.0, 0.8
+        resolve = socket.getaddrinfo
+
+        def slow_resolve(*args: object, **kwargs: object) -> object:
+            time.sleep(connect_seconds)
+            return resolve(*args, **kwargs)
+
+        with SlowRagflow("tls") as server:
+            with patch("socket.getaddrinfo", side_effect=slow_resolve) as resolved:
+                outcome, elapsed = self._retrieve(
+                    server.url.replace("http:", "https:"), timeout=limit)
+        self.assertEqual(resolved.call_count, 1)
+        self.assertEqual((outcome.status, outcome.reason_code), ("UNKNOWN", "RAGFLOW_TIMEOUT"))
+        self.assertGreaterEqual(elapsed, limit)
+        self.assertLess(elapsed, limit + self.TOLERANCE)
+        # 確實進入握手後才由用戶端關閉。
+        self.assertEqual(server.closed_by_client, [True])
+
+    def test_broken_response_is_unknown_and_sent_once(self) -> None:
+        body = _ok_response([_make_chunk(_make_mapping())]).body.encode()
+        for behavior in ("cut_body", "cut_error_body", "bad_status_line"):
+            # 第二個連線會得到完整回應，因此重送必定改變結果與請求數。
+            with self.subTest(behavior=behavior), SlowRagflow(behavior, "ok", body=body) as server:
+                outcome, elapsed = self._retrieve(server.url, timeout=5.0)
+                self.assertEqual(
+                    (outcome.status, outcome.reason_code), ("UNKNOWN", "RAGFLOW_TRANSPORT_ERROR"))
+                self.assertEqual(outcome.verified_citations, ())
+                self.assertIs(outcome.fallback_used, False)
+                self.assertLess(elapsed, 5.0)
+                self.assertEqual(len(server.requests), 1)
 
     def test_unanswered_connection_stops_at_the_limit(self) -> None:
         with socket.create_server(("127.0.0.1", 0), backlog=0) as full:

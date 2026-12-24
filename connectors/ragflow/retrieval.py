@@ -64,6 +64,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
 from hashlib import sha256
+from http import client as http_client
 import io
 import json
 import math
@@ -832,6 +833,9 @@ class UrllibRagflowTransport:
         except urllib_error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):
                 raise RagflowTimeoutError("RAGFlow request timed out") from exc
+            raise RagflowTransportError("RAGFlow transport error") from exc
+        except http_client.HTTPException as exc:
+            # 回應中途斷線或格式無效。HTTPException 不屬於 OSError。
             raise RagflowTransportError("RAGFlow transport error") from exc
 
 
