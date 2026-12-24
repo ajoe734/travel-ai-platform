@@ -20,6 +20,7 @@ from tests.db.full_v1_application.test_thread_http import login
 from tests.db.full_v1_schema.test_thread import END, START, grant, inbound, ref, room, uid
 from tests.db.full_v1_source_context.test_knowledge import REQUEST, indexed, install, stores  # noqa: F401
 from tests.db.full_v1_source_context.test_ragflow_isolation import _FakeRetrievalTransport
+from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all
 from tests.full_v1.application.test_http_entrypoint import call
 from tests.full_v1.booking import test_quote_availability as prices
 
@@ -69,7 +70,7 @@ def test_ragflow_timeout_keeps_price_and_booking_available(stores, app_database_
 
     routes = dict(
         policy=dict(read=lambda c: View(binding(policy), [], [], []), model=lambda _: REQUEST, holder="test",
-                    knowledge=KnowledgeRoute(retrieval, "description", lambda *_: True, no_answer)),
+                    knowledge=KnowledgeRoute(retrieval, "description", accept_all, no_answer)),
         price=dict(read=lambda c: View(binding(book), [], [], []), model=lambda _: dict(tool="quote.lookup"),
                    holder="test", quote_request=lambda _: QuoteRequest(key, 2, END, END, catalog, supplier, stock)))
     asked = []
