@@ -1058,6 +1058,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - `RAGFLOW_CONNECTOR_KEY` 輪替的實際停機時間沒有單獨量測。
 - 刪除端點的日誌只測了成功與 401 兩種回應，沒有測試 `info` 層級。
 - 登記的參照已經不一致時，輪替入口會拒絕，目前沒有正式的修復入口。登記入口的參照比對不在本卡範圍，已由 `VOICE-E2E-TRAVEL-01-DEV-50` 處理，見[登記時的憑證參照比對](#登記時的憑證參照比對voice-e2e-travel-01-dev-50)。
+  - 後續（DEV-51）：已新增正式修復入口，見[參照不一致的正式修復入口](#參照不一致的正式修復入口voice-e2e-travel-01-dev-51)。輪替入口仍照舊拒絕。
 
 ### 輪替項目的驗收對照
 
@@ -1102,6 +1103,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 尚無登記時沒有列可鎖，首次並行登記只由 `StoreSession.command` 的據點命令鎖序列化。略過該鎖時沒有這項保護，也沒有測試。
 - 「同據點同實例只有一個參照」由正式入口保證，資料庫沒有對應的約束。以 SQL 直接寫入仍可能造成不一致。
 - 舊資料的參照若已不一致，登記與輪替都會拒絕，仍沒有正式的修復入口。
+  - 後續（DEV-51）：已新增正式修復入口，見[參照不一致的正式修復入口](#參照不一致的正式修復入口voice-e2e-travel-01-dev-51)。登記與輪替仍照舊拒絕。
 - 略過據點命令鎖時，若登記在輪替等待列鎖期間完成，新的一筆也會改用新參照，但輪替回傳的 `dataset_ids` 與稽核的 `updated_registrations` 不含這一筆（依程式與 `READ COMMITTED` 的行為判斷，測試只核對參照）。正式入口有命令鎖，不會出現這個情況。
 
 ### 登記比對的驗收對照
@@ -1137,6 +1139,77 @@ CI 的 PostgreSQL 測試（`pytest tests/db -v`）：
 
 - 把 `ragflow_sync.py` 換回 `b31e16a` 後，同一份同步單元測試為 3 失敗、48 通過，三項都是沒有拋出 `PermissionError`。
 - 本機沒有 PostgreSQL。最終候選以該 SHA 的 CI 為準。
+
+## 參照不一致的正式修復入口（VOICE-E2E-TRAVEL-01-DEV-51）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-51`（Owner `Claude2`、Reviewer `Antigravity2`）處理 DEV-49 與 DEV-50 留下的限制。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由 Supervisor 在合併後核對，原卡的阻塞、驗收與審查紀錄不變。操作步驟見[維運手冊](../../operations/ragflow.md#修復不一致的憑證參照)。
+
+**本卡是離線驗證，沒有執行實機量測，也沒有改動真實登記、憑證或環境。結果不得登錄為 `ragflow_measurements` 或其他原卡驗收。**
+
+### 修復入口的變更
+
+- **原本的問題：** 同據點同實例的登記一旦有兩種參照，檢索、輪替與登記都會拒絕，據點無法自行恢復。
+- **新增：** `ragflow_sync.reconcile_tenant_credential_refs` 限 `MANAGER` 使用。呼叫端提供全部登記（含已停用）的目前參照，並指定目標參照。逐筆比對相符才更新，並在同一交易寫入一筆 `RAGFLOW_CREDENTIAL_RECONCILE`。
+- **不變：** 檢索、輪替與登記遇到不一致仍然拒絕。輪替與登記的錯誤訊息增加修復入口的名稱，既有測試的斷言沒有修改。
+- 輪替與修復共用同一個更新函式。沒有修改 `install.sql` 或 `scripts/`。
+
+### 與共用實例其他據點的死結
+
+第一版沒有預先取鎖，並行測試確認會發生死結，保留與略過據點命令鎖都一樣：
+
+1. 據點 A 的兩筆登記分別使用參照 X 與 Y，據點 B 在同一共用實例使用 Y。
+2. B 輪替時先取得 Y 的鎖，接著等待實例的鎖。
+3. A 修復時，更新第一筆就取得實例的鎖，更新第二筆時才等待 Y。
+4. 兩者互等，PostgreSQL 以 `DeadlockDetected` 中止 A 的修復。
+
+觸發器只在單列內排序，因此只有 Y 的鍵值小於實例或端點時才會發生。測試會先挑出符合條件的名稱，再由第三條連線固定排隊順序，不靠時間差。
+
+修正後，入口在更新前以觸發器相同的鍵公式，依序一次取得全部所需的鎖。`test_reconcile_locks_every_trigger_key_before_updating` 核對更新期間沒有再取得其他 advisory lock，鍵公式日後若與觸發器不同就會失敗。
+
+### 修復入口的限制
+
+- 入口不檢查目標參照對應的 key 是否有效，也不判斷哪一個參照正確。維運步驟要求先人工確認。
+- 維運步驟中以 key 逐一查詢 dataset 的做法沒有實機執行。
+- 「同據點同實例只有一個參照」仍由正式入口保證，資料庫沒有對應的約束。以 SQL 直接寫入仍可能造成不一致。
+- 死結測試只涵蓋一個據點修復、另一個據點輪替。同一交易內連續處理多個實例沒有測試，請一個交易只處理一個實例。
+
+### 修復入口的驗收對照
+
+下列 PostgreSQL 測試都在 `tests/db/full_v1_source_context/test_ragflow_isolation.py`。
+
+| 驗收項 | 修改前的結果 | 修改後 `6567f3c` 的證據 |
+| --- | --- | --- |
+| 兩種參照時檢索、輪替與登記都被拒，修正前無法恢復 | `da2e710`：`test_reconcile_restores_retrieval_after_refs_diverged` 三個案例都通過拒絕的斷言，接著因入口不存在而失敗 | 同一測試通過 |
+| 成功時收斂全部登記並寫入一筆稽核，其他據點與實例不變 | 同上 | 同一測試通過，目標參照涵蓋既有的兩個與新的一個 |
+| 修復後可再引用既有文件，啟用與停用的登記都能建立連接器，之後登記與輪替成功 | 同上 | 同一測試通過 |
+| 限 `MANAGER`；對照表缺少、多出或不符時整批拒絕，錯誤訊息不含參照 | 入口不存在 | `test_reconcile_refusals_leave_registrations_and_audits_unchanged` 通過 |
+| 原本已一致時拒絕並指向輪替；目標屬於其他據點的專屬實例時 `UniqueViolation` | 入口不存在 | 同一測試通過 |
+| 呼叫端交易失敗時一起回滾；更新筆數不符時拋錯並回滾 | 入口不存在 | `test_reconcile_rolls_back_with_the_callers_transaction` 通過 |
+| 兩個修復並行只有一方成功 | 入口不存在 | `test_concurrent_reconcile_has_one_winner` 兩個案例都通過 |
+| 另一據點在同一共用實例輪替時沒有死結 | `a2e854b`：`test_reconcile_does_not_deadlock_with_another_tenant_rotating_on_the_shared_instance` 兩個案例都是 `DeadlockDetected` | 同一測試通過 |
+
+並行測試的兩個案例，分別是保留與略過據點命令鎖。
+
+CI 的 PostgreSQL 測試（`pytest tests/db -v`）：
+
+| 執行 | SHA | 退出碼 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- | --- | --- |
+| 重現，沒有入口，[run 51662347199](https://github.com/ajoe734/travel-ai-platform/actions/runs/51662347199) | `da2e710b61e2549ca12e636869a56be324b1d30e` | 1 | 1400 | 3 | 0 |
+| 有入口，沒有預先取鎖，[run 51662588366](https://github.com/ajoe734/travel-ai-platform/actions/runs/51662588366) | `a2e854b0c4488977127228b2b7bc05f791299286` | 1 | 1407 | 2 | 0 |
+| 修正後，[run 51665211668](https://github.com/ajoe734/travel-ai-platform/actions/runs/51665211668) | `6567f3cb4e14bb25d2228eee514391c3b3eae851` | 0 | 1410 | 0 | 0 |
+
+修正後的同一次執行另跑 `pytest tests --ignore=tests/db`，7280 通過、0 失敗、0 略過。重現版本的同一命令為 7276 通過、1 失敗，失敗的是同步單元測試中對應的重現案例。
+
+本機以 Python 3.12.3 執行。程式與測試和 `6567f3c` 相同，之後的提交只改文件。退出碼都是 0：
+
+| 命令 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- |
+| `pytest tests/full_v1/source_context/test_ragflow_sync_unit.py` | 55 | 0 | 0 |
+| `pytest tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` | 37 | 0 | 0 |
+| `pytest tests/test_ragflow_live_measurement.py` | 434 | 0 | 0 |
+| `python3 scripts/validate_repository.py` | 通過 | | |
+
+本機沒有 PostgreSQL。最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 
