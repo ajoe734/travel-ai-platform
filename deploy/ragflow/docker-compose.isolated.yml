@@ -1,6 +1,8 @@
 # RAGFlow v1.1.0 isolated deployment blueprint (DO NOT run on supervisor VM).
 # Every container image is pinned to an immutable release tag and OCI @sha256 digest.
 # Default doc engine: opensearch (Apache-2.0). Optional profiles: elasticsearch, infinity.
+# Only ragflow-api joins ragflow-host, so the host can reach its published 127.0.0.1 port.
+# Every other service stays on ragflow-internal only and publishes nothing.
 # Public web UI (ports 80/443) and sandbox executor are intentionally NOT exposed/included.
 
 services:
@@ -57,6 +59,11 @@ services:
         condition: service_healthy
       object-store:
         condition: service_healthy
+      # RAGFlow exits when it cannot reach its doc engine at startup, so wait for OpenSearch.
+      # required: false keeps the elasticsearch and infinity profiles usable (Docker Compose v2.26.0+).
+      opensearch:
+        condition: service_healthy
+        required: false
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9380/api/v1/system/healthz >/dev/null"]
       interval: 15s
@@ -65,6 +72,7 @@ services:
       start_period: 60s
     networks:
       - ragflow-internal
+      - ragflow-host
 
   opensearch:
     profiles:
@@ -255,6 +263,12 @@ networks:
   ragflow-internal:
     internal: true
     driver: bridge
+  # Docker does not publish ports for containers that only join internal networks.
+  # Masquerading is off, so connections opened by the container get no reply from outside the host.
+  ragflow-host:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 
 volumes:
   ragflow_logs:

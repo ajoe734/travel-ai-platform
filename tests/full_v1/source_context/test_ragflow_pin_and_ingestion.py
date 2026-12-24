@@ -169,6 +169,82 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
                 isolated, dedicated, base_env, [tenant_a_env, same_port_b], deploy_dir=DEPLOY
             )
 
+    def test_only_ragflow_api_is_reachable_from_host_and_tenants_share_no_network(self) -> None:
+        isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
+        dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")
+        base_env = parse_env_file((DEPLOY / ".env.example").read_text(encoding="utf-8"))
+        tenant_envs = [
+            {
+                "TENANT_ISOLATION_ID": f"tenant-{name}",
+                "TENANT_RAGFLOW_HTTP_PORT": port,
+                "TENANT_API_KEY_SECRET_FILE": f"/run/secrets/{name}_api_key",
+                "TENANT_CRYPTO_KEY_SECRET_FILE": f"/run/secrets/{name}_crypto_key",
+            }
+            for name, port in (("alpha", "19381"), ("beta", "19382"))
+        ]
+        iso_cfg = validate_isolated_compose_config(isolated, base_env, deploy_dir=DEPLOY)
+        ded_cfgs = validate_dedicated_tenant_compose_pair(
+            isolated, dedicated, base_env, tenant_envs, deploy_dir=DEPLOY
+        )
+        for cfg in (iso_cfg, *ded_cfgs):
+            self.assertEqual(
+                {name: svc["networks"] for name, svc in cfg["services"].items() if svc["networks"] != ["ragflow-internal"]},
+                {"ragflow-api": ["ragflow-internal", "ragflow-host"]},
+            )
+        self.assertEqual(iso_cfg["services"]["ragflow-api"]["ports"], ["127.0.0.1:9380:9380"])
+        self.assertEqual(
+            [{key: net["name"] for key, net in cfg["networks"].items()} for cfg in ded_cfgs],
+            [
+                {"ragflow-internal": f"ragflow-net-tenant-{name}", "ragflow-host": f"ragflow-host-tenant-{name}"}
+                for name in ("alpha", "beta")
+            ],
+        )
+
+        internal_only = "    networks:\n      - ragflow-internal\n"
+        mysql = isolated.index("\n  mysql:\n")
+        mysql_networks = isolated.index(internal_only, mysql)
+        masquerade = '      com.docker.network.bridge.enable_ip_masquerade: "false"\n'
+        mutations = {
+            "api_not_on_host_network": isolated.replace("      - ragflow-host\n", ""),
+            "database_on_host_network": isolated[:mysql_networks] + isolated[mysql_networks:].replace(
+                internal_only, internal_only + "      - ragflow-host\n", 1),
+            "database_on_default_network": isolated[:mysql_networks] + isolated[mysql_networks:].replace(internal_only, "", 1),
+            "database_uses_host_network_mode": isolated[:mysql_networks] + isolated[mysql_networks:].replace(
+                internal_only, internal_only + "    network_mode: host\n", 1),
+            "database_publishes_port": isolated[:mysql_networks] + isolated[mysql_networks:].replace(
+                internal_only, internal_only + '    ports:\n      - "127.0.0.1:3306:3306"\n', 1),
+            "internal_network_opened": isolated.replace("    internal: true\n", ""),
+            "masquerade_default": isolated.replace("    driver_opts:\n" + masquerade, ""),
+            "masquerade_enabled": isolated.replace(masquerade, masquerade.replace("false", "true")),
+            "external_shared_network": isolated.replace("  ragflow-host:\n", "  ragflow-host:\n    external: true\n"),
+        }
+        for label, mutated in mutations.items():
+            self.assertNotEqual(mutated, isolated, label)
+            with self.assertRaises(EnginePinError, msg=label):
+                validate_isolated_compose_config(mutated, base_env, deploy_dir=DEPLOY)
+            if label == "internal_network_opened":  # 覆寫檔自行宣告 internal: true，專屬租戶不受影響
+                continue
+            with self.assertRaises(EnginePinError, msg=label):
+                validate_dedicated_tenant_compose_pair(mutated, dedicated, base_env, tenant_envs, deploy_dir=DEPLOY)
+        for label, port in (("all_interfaces", '"0.0.0.0:'), ("implicit_all_interfaces", '"')):
+            mutated = isolated.replace('"127.0.0.1:${RAGFLOW_HTTP_PORT', port + "${RAGFLOW_HTTP_PORT")
+            self.assertNotEqual(mutated, isolated, label)
+            with self.assertRaises(EnginePinError, msg=label):
+                validate_isolated_compose_config(mutated, base_env, deploy_dir=DEPLOY)
+
+        # 負例：專屬租戶缺少對外網路覆寫、共用名稱，或與內部網路同名
+        host_name = "ragflow-host-${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
+        host_override = f'  ragflow-host:\n    name: "{host_name}"\n'
+        for label, replacement in (
+            ("missing_override", ""),
+            ("shared_name", '  ragflow-host:\n    name: "ragflow-host-shared"\n'),
+            ("same_as_internal", host_override.replace("ragflow-host-$", "ragflow-net-$")),
+        ):
+            mutated = dedicated.replace(host_override, replacement)
+            self.assertNotEqual(mutated, dedicated, label)
+            with self.assertRaisesRegex(EnginePinError, "ragflow-host 名稱缺失或衝突", msg=label):
+                validate_dedicated_tenant_compose_pair(isolated, mutated, base_env, tenant_envs, deploy_dir=DEPLOY)
+
     def test_isolated_and_dedicated_runtime_dependencies_kvrocks_and_nats(self) -> None:
         isolated = (DEPLOY / "docker-compose.isolated.yml").read_text(encoding="utf-8")
         dedicated = (DEPLOY / "docker-compose.dedicated-tenant.yml").read_text(encoding="utf-8")
@@ -231,6 +307,9 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
             ("nats_missing_js", 'command: ["-js", "-sd", "/data", "--http_port", "8222"]', 'command: ["-sd", "/data", "--http_port", "8222"]'),
             ("nats_missing_sd_data", 'command: ["-js", "-sd", "/data", "--http_port", "8222"]', 'command: ["-js", "--http_port", "8222"]'),
             ("nats_missing_volume_mount", "      - nats_data:/data\n", ""),
+            ("api_not_waiting_for_opensearch", "      opensearch:\n        condition: service_healthy\n        required: false\n", ""),
+            ("api_opensearch_started_only", "condition: service_healthy\n        required: false", "condition: service_started\n        required: false"),
+            ("api_opensearch_required_blocks_other_profiles", "        required: false\n", ""),
             ("api_missing_os_host", "      OS_HOST: opensearch\n", ""),
             ("object_store_missing_server_cmd", '    command: ["server", "--console-address", ":9001", "/data"]\n', ""),
         ]

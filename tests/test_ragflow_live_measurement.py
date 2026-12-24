@@ -238,12 +238,14 @@ class RestoreTravel:
                 "engine_cleared": self.clears, "retryable": not self.clears, "reason": "OK"}
 
 
-@pytest.mark.parametrize("options,failed", [
-    ({}, set()),
-    ({"gone": False}, {"engine_document_gone", "repeated_reconcile_confirms_absent"}),
-    ({"clears": False}, {"reconcile_cleared_engine", "repeated_reconcile_confirms_absent"}),
+@pytest.mark.parametrize("options,restart_count,failed", [
+    ({}, 0, set()),
+    ({}, 9, {"api_started_without_restart"}),
+    ({"gone": False}, 0, {"engine_document_gone", "repeated_reconcile_confirms_absent"}),
+    ({"clears": False}, 0, {"reconcile_cleared_engine", "repeated_reconcile_confirms_absent"}),
 ])
-def test_restore_drill_requires_official_reconcile_to_clear_engine(tmp_path, monkeypatch, corpus, options, failed):
+def test_restore_drill_checks_restarts_and_official_reconcile(tmp_path, monkeypatch, corpus, options, restart_count, failed):
+    restarts = {"restart_count": restart_count, "observed_exits": restart_count}
     measurement = live.Measurement(state(tmp_path))
     ghost = corpus["drills"]["restore_withdrawn_after_backup"]
     travel = measurement.travel = RestoreTravel(measurement.travel, ghost["document"], **options)
@@ -266,7 +268,7 @@ def test_restore_drill_requires_official_reconcile_to_clear_engine(tmp_path, mon
 
     monkeypatch.setattr(live, "run", run)
     measurement.stack = SimpleNamespace(engine=engine, wait_engine=lambda: 0.0,
-                                        restart_evidence=lambda label: nullcontext())
+                                        restart_evidence=lambda label: nullcontext(restarts))
     measurement.query = query
     measurement._volume_path = lambda volume: str(tmp_path / volume)
     measurement._volumes = lambda: []
@@ -374,6 +376,103 @@ def test_images_are_pinned_and_overlay_does_not_replace_engine_images():
     assert set(live.expected_images().values()) < set(base)
     assert live.expected_images()["ragflow-server"].endswith(holdout.PINNED_ENGINE_IMAGE_DIGEST)
     assert all(re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) for item in model["files"])
+
+
+def test_measurement_uses_only_the_published_port():
+    base = live.BASE_COMPOSE.read_text(encoding="utf-8")
+    assert '"127.0.0.1:${RAGFLOW_HTTP_PORT:-9380}:9380"' in base and live.BASE_URL == "http://127.0.0.1:9380"
+    overlay = live.OVERLAY_COMPOSE.read_text(encoding="utf-8")
+    assert "ipv4_address" not in overlay and "ports:" not in overlay and "ragflow-host" not in overlay
+
+
+NO_MASQUERADE = {"com.docker.network.bridge.enable_ip_masquerade": "false"}
+
+
+def network_facts():
+    internal = {"internal": True, "options": {}}
+    services = {name: {"networks": {"ragflow-internal": internal}, "published": []} for name in ("mysql", "tei")}
+    services["ragflow-api"] = {
+        "networks": {"ragflow-internal": internal, "ragflow-host": {"internal": False, "options": NO_MASQUERADE}},
+        "published": ["127.0.0.1:9380->9380/tcp"]}
+    egress = {"targets": {name: {"host": {"connected": True}, "container": {"connected": False}}
+                          for name in live.EGRESS_TARGETS}, "container_to_internal_service": {"connected": True}}
+    return True, services, egress
+
+
+@pytest.mark.parametrize("change,failed", [
+    (lambda r, s, e: None, set()),
+    (lambda r, s, e: s["mysql"]["networks"].update(s["ragflow-api"]["networks"]), {"only_api_joins_host_network"}),
+    (lambda r, s, e: s["ragflow-api"]["networks"]["ragflow-host"].update(options={}), {"host_network_has_no_masquerade"}),
+    (lambda r, s, e: s["mysql"].update(published=["127.0.0.1:3306->3306/tcp"]), {"only_api_publishes_loopback_port"}),
+    (lambda r, s, e: s["ragflow-api"].update(published=["0.0.0.0:9380->9380/tcp"]), {"only_api_publishes_loopback_port"}),
+    (lambda r, s, e: e["targets"]["cloud_metadata"]["container"].update(connected=True), {"container_cannot_connect_out"}),
+    (lambda r, s, e: e["targets"]["public_address"]["host"].update(connected=False), {"egress_probe_is_valid"}),
+    (lambda r, s, e: e["container_to_internal_service"].update(connected=False), {"egress_probe_is_valid"}),
+])
+def test_network_checks_reject_each_exposure(change, failed):
+    reachable, services, egress = network_facts()
+    change(reachable, services, egress)
+    checks = live.network_checks(reachable, services, egress)
+    assert {name for name, ok in checks.items() if not ok} == failed
+    assert not live.network_checks(False, services, egress)["published_port_reachable"]
+
+
+def resolved_config(engine, *, tenant=None, port="9380"):
+    service = live.DOC_ENGINE_SERVICES[engine]
+    suffix = tenant or engine
+    return {
+        "services": ["mysql", "ragflow-api", service],
+        "api_depends_on": {"opensearch": {"condition": "service_healthy", "required": False}} if engine == "opensearch" else {},
+        "service_networks": {"mysql": ["ragflow-internal"], service: ["ragflow-internal"],
+                             "ragflow-api": ["ragflow-host", "ragflow-internal"]},
+        "published": {"ragflow-api": [f"127.0.0.1:{port}->9380"]},
+        "networks": {"ragflow-internal": {"name": f"ragflow-net-{suffix}"}, "ragflow-host": {"name": f"ragflow-host-{suffix}"}},
+    }
+
+
+@pytest.mark.parametrize("change,failed", [
+    (lambda p, t: None, set()),
+    (lambda p, t: p["infinity"]["services"].append("opensearch"), {"each_profile_resolves_only_its_engine"}),
+    (lambda p, t: p["opensearch"]["api_depends_on"].clear(), {"opensearch_dependency_is_healthy_and_optional"}),
+    (lambda p, t: p["elasticsearch"]["api_depends_on"].update(opensearch={"condition": "service_healthy", "required": True}),
+     {"opensearch_dependency_is_healthy_and_optional"}),
+    (lambda p, t: p["opensearch"]["service_networks"].update(mysql=["ragflow-host", "ragflow-internal"]),
+     {"only_api_joins_host_network"}),
+    (lambda p, t: t["tenant-beta"]["networks"]["ragflow-host"].update(name="ragflow-host-tenant-alpha"),
+     {"tenants_share_no_network"}),
+    (lambda p, t: t["tenant-beta"].update(published=t["tenant-alpha"]["published"]), {"tenants_publish_own_loopback_port"}),
+])
+def test_deployment_config_checks_reject_each_defect(change, failed):
+    profiles = {name: resolved_config(name) for name in live.DOC_ENGINE_SERVICES}
+    tenants = {name: resolved_config("opensearch", tenant=name, port=port) for name, port in live.DEDICATED_TENANTS.items()}
+    change(profiles, tenants)
+    checks = live.deployment_config_checks(profiles, tenants)
+    assert {name for name, ok in checks.items() if not ok} == failed
+
+
+@pytest.mark.parametrize("reachable,ready,restart_count,config_ok", [
+    (True, True, 0, True), (False, True, 0, True), (False, False, 0, True), (True, True, 8, True), (True, True, 0, False)])
+def test_start_requires_published_port_and_no_restart(tmp_path, monkeypatch, reachable, ready, restart_count, config_ok):
+    monkeypatch.setattr(live, "require_hosted_runner", lambda: None)
+    monkeypatch.setattr(live, "run", lambda *a, **k: "28.0.4")
+    monkeypatch.setattr(live, "http_ok", lambda url: reachable)
+    monkeypatch.setattr(live, "deployment_config", lambda state: live.verdict({"only_api_joins_host_network": config_ok}))
+    _, services, egress = network_facts()
+    monkeypatch.setattr(live, "container_networks", lambda: services)
+    monkeypatch.setattr(live, "egress_report", lambda: egress)
+
+    def wait_engine(self):
+        if not ready:
+            raise live.MeasurementError("未就緒")
+
+    monkeypatch.setattr(live.Stack, "engine", lambda self, *a, **k: "")
+    monkeypatch.setattr(live.Stack, "support", lambda self, *a: "")
+    monkeypatch.setattr(live.Stack, "wait_engine", wait_engine)
+    monkeypatch.setattr(live.Stack, "restart_evidence", lambda self, label: nullcontext(
+        {"restart_count": restart_count, "observed_exits": restart_count}))
+    code = live.main(["start", "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")])
+    assert code == (0 if reachable and ready and not restart_count and config_ok else 1)
+    assert live.load_json(tmp_path / "e/startup.json")["published_port_reachable"] is reachable
 
 
 def test_workflow_is_manual_only_and_always_stops_containers():

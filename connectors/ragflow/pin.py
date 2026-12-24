@@ -375,6 +375,10 @@ _REQUIRED_DEDICATED_VOLUMES = (
     "nats_data",
 )
 _REQUIRED_API_HEALTHY_DEPS = ("mysql", "kvrocks", "nats", "object-store")
+_INTERNAL_NETWORK = "ragflow-internal"
+_HOST_NETWORK = "ragflow-host"
+_HOST_NETWORK_DRIVER_OPTS = {"com.docker.network.bridge.enable_ip_masquerade": "false"}
+_LOOPBACK_API_PORT_RE = re.compile(r"^127\.0\.0\.1:[1-9][0-9]{0,4}:9380\Z")
 
 
 def parse_env_file(text: str) -> dict[str, str]:
@@ -523,13 +527,13 @@ def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
                     svc[key] = _parse_yaml_scalar_or_inline_list(
                         rest, source_name=source_name, lineno=lineno
                     )
-                elif key in ("ports", "secrets", "volumes", "entrypoint", "command"):
+                elif key in ("ports", "secrets", "volumes", "networks", "entrypoint", "command"):
                     svc[key] = []
                 elif key in ("environment", "labels", "depends_on", "healthcheck"):
                     svc.setdefault(key, {})
                 continue
             if indent == 6 and field is not None:
-                if field in ("ports", "secrets", "volumes", "entrypoint", "command") and stripped.startswith("- "):
+                if field in ("ports", "secrets", "volumes", "networks", "entrypoint", "command") and stripped.startswith("- "):
                     svc[field].append(_strip_yaml_scalar(stripped[2:]))
                 elif field in ("environment", "labels") and ":" in stripped:
                     ek, ev = stripped.split(":", 1)
@@ -577,7 +581,14 @@ def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
                 continue
             if indent == 4 and entity is not None and ":" in stripped:
                 ek, ev = stripped.split(":", 1)
-                target[entity][ek.strip()] = _strip_yaml_scalar(ev)
+                field = ek.strip()
+                target[entity][field] = _strip_yaml_scalar(ev) if ev.strip() else {}
+                continue
+            if indent == 6 and entity is not None and field is not None and ":" in stripped:
+                if not isinstance(target[entity][field], dict):
+                    raise EnginePinError(f"{source_name}:{lineno} {field} 不得同時為純量與物件")
+                ek, ev = stripped.split(":", 1)
+                target[entity][field][ek.strip()] = _strip_yaml_scalar(ev)
 
     return {
         "services": services,
@@ -654,6 +665,9 @@ def render_dedicated_tenant_compose_config(
                     target[key] = _deep_copy_compose_value(val)
                 else:
                     target[key] = _deep_copy_compose_value(target.get(key, [])) + _deep_copy_compose_value(val)
+            elif key == "networks" and isinstance(val, list):
+                kept = [] if is_override else target.get(key, [])
+                target[key] = list(dict.fromkeys([*kept, *val]))
             elif key in ("environment", "labels", "depends_on", "healthcheck") and isinstance(val, dict):
                 if is_override:
                     target[key] = _deep_copy_compose_value(val)
@@ -666,7 +680,12 @@ def render_dedicated_tenant_compose_config(
 
     merged_networks = _deep_copy_compose_value(base["networks"])
     for k, v in over["networks"].items():
-        merged_networks.setdefault(k, {}).update(_deep_copy_compose_value(v))
+        network = merged_networks.setdefault(k, {})
+        for option, value in v.items():
+            if isinstance(value, dict) and isinstance(network.get(option), dict):
+                network[option].update(value)
+            else:
+                network[option] = _deep_copy_compose_value(value)
 
     merged_volumes = _deep_copy_compose_value(base["volumes"])
     for k, v in over["volumes"].items():
@@ -690,6 +709,35 @@ def _as_cmd_list(val: Any) -> list[str]:
     if isinstance(val, str) and val.strip():
         return val.strip().split()
     return []
+
+
+def validate_compose_network_exposure(cfg: Mapping[str, Any], *, source_name: str = "docker-compose") -> None:
+    """只有 ragflow-api 可接上對宿主的網路並發布 ``127.0.0.1`` 連接埠，其餘服務僅限 internal 網路。"""
+    networks = cfg.get("networks")
+    if not isinstance(networks, Mapping) or set(networks) != {_INTERNAL_NETWORK, _HOST_NETWORK}:
+        raise EnginePinError(f"{source_name} networks 必須恰為 {_INTERNAL_NETWORK} 與 {_HOST_NETWORK}")
+    internal, host = networks[_INTERNAL_NETWORK], networks[_HOST_NETWORK]
+    if not set(internal) <= {"name", "driver", "internal"} or internal.get("internal") != "true":
+        raise EnginePinError(f"{source_name} {_INTERNAL_NETWORK} 必須為本專案自有的 internal 網路")
+    if (
+        not set(host) <= {"name", "driver", "driver_opts"}
+        or host.get("driver") != "bridge"
+        or host.get("driver_opts") != _HOST_NETWORK_DRIVER_OPTS
+    ):
+        raise EnginePinError(f"{source_name} {_HOST_NETWORK} 必須為本專案自有的 bridge 網路且關閉 IP masquerade")
+
+    for name, svc in cfg["services"].items():
+        expected = [_INTERNAL_NETWORK, _HOST_NETWORK] if name == "ragflow-api" else [_INTERNAL_NETWORK]
+        attached = svc.get("networks")
+        if "network_mode" in svc or not isinstance(attached, list) or sorted(attached) != sorted(expected):
+            raise EnginePinError(f"{source_name} {name}.networks 必須恰為 {expected}，實際={attached!r}")
+        ports = svc.get("ports", [])
+        if name != "ragflow-api" and ports:
+            raise EnginePinError(f"{source_name} {name} 不得發布連接埠: {ports!r}")
+        if name == "ragflow-api" and (
+            not isinstance(ports, list) or len(ports) != 1 or not _LOOPBACK_API_PORT_RE.fullmatch(ports[0])
+        ):
+            raise EnginePinError(f"{source_name} ragflow-api 只能發布單一 127.0.0.1 連接埠: {ports!r}")
 
 
 def validate_compose_runtime_dependencies(
@@ -728,6 +776,12 @@ def validate_compose_runtime_dependencies(
             raise EnginePinError(
                 f"{source_name} ragflow-api.depends_on.{dep} 必須要求 service_healthy"
             )
+
+    # OpenSearch 未就緒時 ragflow-api 會直接退出；設為非必要才不會擋住其他文件引擎 profile。
+    if depends_on.get("opensearch") != {"condition": "service_healthy", "required": "false"}:
+        raise EnginePinError(
+            f"{source_name} ragflow-api.depends_on.opensearch 必須要求 service_healthy 且 required: false"
+        )
 
     api_env = api_svc.get("environment", {})
     kv_env = kv_svc.get("environment", {})
@@ -883,6 +937,7 @@ def validate_isolated_compose_config(
     validate_compose_runtime_dependencies(
         cfg, deploy_dir=deploy_dir, source_name="docker-compose.isolated.yml"
     )
+    validate_compose_network_exposure(cfg, source_name="docker-compose.isolated.yml")
     return cfg
 
 
@@ -950,10 +1005,12 @@ def validate_dedicated_tenant_compose_pair(
             raise EnginePinError(f"專屬租戶 RAGFLOW_INSTANCE_ID 缺失或衝突: {inst_id!r}")
         seen_instance_ids.add(inst_id)
 
-        net_name = cfg["networks"].get("ragflow-internal", {}).get("name", "")
-        if not net_name or net_name in seen_networks:
-            raise EnginePinError(f"專屬租戶 network 名稱缺失或衝突: {net_name!r}")
-        seen_networks.add(net_name)
+        validate_compose_network_exposure(cfg, source_name=f"dedicated-tenant({tenant_id})")
+        for net_key in (_INTERNAL_NETWORK, _HOST_NETWORK):
+            net_name = cfg["networks"][net_key].get("name", "")
+            if not net_name or net_name in seen_networks:
+                raise EnginePinError(f"專屬租戶 network {net_key} 名稱缺失或衝突: {net_name!r}")
+            seen_networks.add(net_name)
 
         for vol_key in _REQUIRED_DEDICATED_VOLUMES:
             vol_name = cfg["volumes"].get(vol_key, {}).get("name", "")
@@ -1094,6 +1151,7 @@ __all__ = [
     "render_dedicated_tenant_compose_config",
     "render_isolated_compose_config",
     "validate_compose_file_pins",
+    "validate_compose_network_exposure",
     "validate_compose_runtime_dependencies",
     "validate_dedicated_tenant_compose_pair",
     "validate_engine_pin_json",
