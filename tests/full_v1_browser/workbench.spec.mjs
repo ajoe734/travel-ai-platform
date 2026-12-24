@@ -86,8 +86,7 @@ async function typeInto(page, id, text) {
 }
 
 // 焦點樣式真的畫得出來：同一位置比較有、無焦點樣式的影像，數出對比至少 3:1 的變動像素。
-// 門檻取元件周長的一半（以 CSS px 計），少於這個數量視為看不見。
-async function focusPainted(page, lens, step) {
+async function focusPixels(page, lens) {
   const { clip, perimeter } = await page.evaluate(() => {
     const el = document.activeElement;
     el.scrollIntoView({ block: 'nearest' });
@@ -101,7 +100,7 @@ async function focusPainted(page, lens, step) {
   const style = await page.addStyleTag({ content: '*{outline:none!important;box-shadow:none!important}' });
   const plain = await shot();
   await style.evaluate(el => el.remove());
-  const changed = await lens.evaluate(async images => {
+  return { perimeter, changed: await lens.evaluate(async images => {
     const [a, b] = await Promise.all(images.map(async data => {
       const image = new Image();
       image.src = `data:image/png;base64,${data}`;
@@ -118,7 +117,12 @@ async function focusPainted(page, lens, step) {
       if ((high + 0.05) / (low + 0.05) >= 3) count++;
     }
     return count;
-  }, [focused, plain]);
+  }, [focused, plain]) };
+}
+
+// 門檻取元件周長的一半（以 CSS px 計），少於這個數量視為看不見。
+async function focusPainted(page, lens, step) {
+  const { changed, perimeter } = await focusPixels(page, lens);
   expect.soft(changed, `${step} 的焦點樣式應看得見`).toBeGreaterThanOrEqual(perimeter / 2);
 }
 
@@ -216,6 +220,10 @@ test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核�
 
   await page.keyboard.press('Tab');
   await step('進入登入頁', 'login-owner');
+  // 檢查方法本身的反向驗證：拿掉焦點樣式後必須量不到變動。
+  const hidden = await page.addStyleTag({ content: ':focus-visible{outline:none}' });
+  expect((await focusPixels(page, lens)).changed).toBe(0);
+  await hidden.evaluate(el => el.remove());
   await typeInto(page, 'login-owner', 'staff');
   await press(page, 'login-btn');
   await expect(page.locator('#thread-id-input')).toBeVisible();
