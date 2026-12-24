@@ -232,6 +232,23 @@ class _FakeDb:
             )
             cur["credential_ref"] = cred
             return _FakeCursor()
+        if norm.startswith("SELECT DATASET_ID, CREDENTIAL_REF FROM RAGFLOW_TENANT_DATASET"):
+            tenant_id, inst = params
+            return _FakeCursor(sorted(
+                (d["dataset_id"], d["credential_ref"]) for d in self.datasets.values()
+                if (d["tenant_id"], d["instance_id"]) == (tenant_id, inst)))
+        if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET CREDENTIAL_REF = %S, UPDATED_AT = CLOCK_TIMESTAMP() WHERE TENANT_ID = %S AND INSTANCE_ID = %S"):
+            cred, tenant_id, inst = params
+            keys = [key for key in self.datasets if key[:2] == (tenant_id, inst)]
+            # 逐列觸發檢查，任一列被拒時整個敘述都不生效。
+            for key in keys:
+                cur = self.datasets[key]
+                self._check_tenant_dataset_constraints(
+                    tenant_id=tenant_id, inst=inst, ds=cur["dataset_id"], mode=cur["isolation_mode"], cred=cred,
+                    url=cur["base_url"], old_key=key)
+            for key in keys:
+                self.datasets[key]["credential_ref"] = cred
+            return _FakeCursor()
         if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET ACTIVE = %S WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S"):
             active, tenant_id, inst, ds = params
             key = (tenant_id, inst, ds)
@@ -4661,10 +4678,9 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 "http://ragflow.internal:9380",
             )
         rotated_cred = "projects/demo/secrets/ragflow-tenant-a/versions/2"
-        self.db.execute(
-            "UPDATE ragflow_tenant_dataset SET credential_ref = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
-            (rotated_cred, self.tenant_a, self.instance_id, self.dataset_id),
-        )
+        ragflow_sync.rotate_tenant_credential_ref(
+            self.ctx_a, instance_id=self.instance_id, expected_credential_ref=self.cred_ref,
+            new_credential_ref=rotated_cred)
         old_cred_tr = _SyncFakeTransport([])
         old_cred_ing = RagflowIngestionConnector(self._boundary(), transport=old_cred_tr)
         with self.assertRaises(PermissionError):
@@ -6141,6 +6157,102 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             call(self.session_a, self.scope_a)
         self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]["index_state"] = "DELETED"
         self.assertEqual((engine.calls, self._row()), ([], before))
+
+    # --- 憑證參照輪替 ---
+
+    ROTATED_REF = "projects/demo/secrets/ragflow-a/versions/2"
+
+    def _register(self, ctx, dataset_id: str, *, instance_id: str | None = None, credential_ref: str | None = None,
+                  base_url: str | None = None, mode: str = "DEDICATED_DATASET", active: bool = True) -> None:
+        ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=instance_id or self.instance_id, dataset_id=dataset_id, isolation_mode=mode,
+            credential_ref=credential_ref or self.cred_ref, base_url=base_url or self.base_url,
+            embedding_model="BAAI/bge-m3@BAAI", active=active)
+
+    def _rotate(self, ctx=None, **values) -> dict:
+        return ragflow_sync.rotate_tenant_credential_ref(ctx or self.ctx_a, **{
+            "instance_id": self.instance_id, "expected_credential_ref": self.cred_ref,
+            "new_credential_ref": self.ROTATED_REF, **values})
+
+    def _search(self) -> None:
+        ragflow_sync.knowledge_search(
+            self.viewer_a, channel="LINE", purpose="POLICY", visibility="traveler_visible", query="幾點入住",
+            instance_id=self.instance_id, credential_resolver=self.cred_resolver,
+            transport=_RetrievalFakeTransport([]), clock=lambda: BASE_TIME)
+
+    def test_rotation_updates_every_registration_of_the_instance_including_inactive(self) -> None:
+        ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
+        self._register(self.ctx_a, self.dataset_id)
+        self._register(self.ctx_a, "ds-a-inactive", active=False)
+        self._register(self.ctx_a, "ds-a-elsewhere", instance_id="ragflow-other", base_url="http://other.internal:9380")
+        self._register(ctx_b, "ds-b")  # 共用實例與同一把 key 的另一個據點，不得一起更新
+        before = copy.deepcopy(self.db.datasets)
+        self.db.audits.clear()
+
+        result = self._rotate()
+
+        rotated = {(self.tenant_a, self.instance_id, name) for name in (self.dataset_id, "ds-a-inactive")}
+        self.assertEqual(self.db.datasets, {
+            key: {**row, "credential_ref": self.ROTATED_REF} if key in rotated else row for key, row in before.items()})
+        self.assertEqual(result, {
+            "tenant_id": self.tenant_a, "instance_id": self.instance_id, "previous_credential_ref": self.cred_ref,
+            "credential_ref": self.ROTATED_REF, "dataset_ids": [self.dataset_id, "ds-a-inactive"]})
+        self.assertEqual(self.db.audits, [("RAGFLOW_CREDENTIAL_ROTATE", self.tenant_a, {
+            "instance_id": self.instance_id, "previous_credential_ref": self.cred_ref,
+            "credential_ref": self.ROTATED_REF, "updated_registrations": 2})])
+
+    def test_partial_update_blocks_retrieval_and_rotation_keeps_it_working(self) -> None:
+        """只更新部分登記時查詢會被拒絕，這是必須整批更新的原因。"""
+        self._register_default_dataset()
+        self._register(self.ctx_a, "ds-a2")
+        snapshot = copy.deepcopy(self.db.datasets)
+        self.db.datasets[(self.tenant_a, self.instance_id, "ds-a2")]["credential_ref"] = self.ROTATED_REF
+        with self.assertRaisesRegex(PermissionError, "多個 RAGFlow 實例或憑證邊界"):
+            self._search()
+        # 參照已經不一致時，無法確認舊值，不得代為覆寫。
+        with self.assertRaises(PermissionError):
+            self._rotate()
+        self.db.datasets = snapshot
+        self._rotate()
+        self._search()
+        resolved: list[str] = []
+        connector = ragflow_sync.create_ingestion_connector(
+            self.ctx_a, instance_id=self.instance_id, dataset_id="ds-a2",
+            credential_resolver=lambda ref: resolved.append(ref) or "unit-test-only-key-v2",
+            transport=_SyncFakeTransport([]))
+        self.assertEqual((resolved, connector.boundary.credential_ref), ([self.ROTATED_REF], self.ROTATED_REF))
+
+    def test_rotation_refusals_change_nothing_and_write_no_audit(self) -> None:
+        ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
+        self._register(self.ctx_a, self.dataset_id)
+        self._register(self.ctx_a, "ds-a-inactive", active=False)
+        self._register(ctx_b, "ds-b-dedicated", instance_id="ragflow-b", credential_ref="ref-b-dedicated",
+                       base_url="https://ragflow-b.internal", mode="DEDICATED_INSTANCE")
+        before, audits = copy.deepcopy(self.db.datasets), copy.deepcopy(self.db.audits)
+        cases = {
+            "查無登記": (self.ctx_a, {"instance_id": "ragflow-missing"}, PermissionError),
+            "舊參照不符": (self.ctx_a, {"expected_credential_ref": "ref-stale"}, PermissionError),
+            "其他租戶": (ctx_b, {}, PermissionError),
+            "OPERATOR": (_FakeCtx(self.db, self.tenant_a, "OPERATOR"), {}, PermissionError),
+            "VIEWER": (self.viewer_a, {}, PermissionError),
+            "專屬憑證衝突": (self.ctx_a, {"new_credential_ref": "ref-b-dedicated"}, _FakeUniqueViolation),
+            "新舊相同": (self.ctx_a, {"new_credential_ref": self.cred_ref}, ValueError),
+            "空白新參照": (self.ctx_a, {"new_credential_ref": " "}, ValueError),
+            "空白舊參照": (self.ctx_a, {"expected_credential_ref": ""}, ValueError),
+            "空白實例": (self.ctx_a, {"instance_id": ""}, ValueError),
+        }
+        for label, (ctx, values, error) in cases.items():
+            with self.subTest(label), self.assertRaises(error):
+                self._rotate(ctx, **values)
+            self.assertEqual((self.db.datasets, self.db.audits), (before, audits), label)
+
+    def test_rotation_can_only_be_applied_once(self) -> None:
+        self._register_default_dataset()
+        self._rotate()
+        with self.assertRaises(PermissionError):
+            self._rotate()
+        self.assertEqual(self._rotate(expected_credential_ref=self.ROTATED_REF, new_credential_ref=self.cred_ref)[
+            "credential_ref"], self.cred_ref)
 
     # --- 上傳未取得文件識別時的撤回與對帳 ---
 

@@ -42,9 +42,10 @@
     "ragflow_api_key_cadence_days": 90,
     "encryption_keys": ["RAGFLOW_CONNECTOR_KEY"],
     "strategy": {
-      "ragflow_api_key": "Overlap supported: the engine accepts several API keys at once. Create the new key, switch Travel, then delete the old key.",
+      "ragflow_api_key": "Overlap supported: the engine accepts several API keys at once. Create the new key, switch every registration with ragflow_sync.rotate_tenant_credential_ref, then delete the old key and confirm it returns HTTP 401.",
       "ragflow_connector_key": "No overlap: the engine reads a single key and never re-encrypts stored values. Stop every ragflow-api replica, replace the key, start again, then re-enter the credentials of every data source connector.",
-      "source_evidence": "docs/operations/ragflow.md section 3 (commit 43ee1ef65c11b15f6979c7a487fed7cc47a3da98, read from source; rotation not exercised live)",
+      "source_evidence": "docs/operations/ragflow.md section 3 (commit 43ee1ef65c11b15f6979c7a487fed7cc47a3da98)",
+      "drill_status": "Both rotations exercised once on an ephemeral GitHub-hosted runner with synthetic keys (docs/verification/ragflow-live/README.md, VOICE-E2E-TRAVEL-01-DEV-49). Not exercised on GCP, with Secret Manager, or on an HA deployment.",
       "travel_impact": "Travel live booking/payment/refund APIs remain isolated and unaffected during rotation"
     }
   },

@@ -1998,11 +1998,15 @@ class DedicatedWorld:
         self.faults = faults
         measurement = self.measurement = live.DedicatedMeasurement(state(tmp_path))
         self.travel = measurement.travel
-        self.stopped, self.connectors, self.log = set(), {}, []
+        self.stopped, self.connectors, self.log, self.api_down = set(), {}, [], set()
+        self.keys = {tenant: {f"key-{tenant}"} for tenant in DEDICATED}
         for tenant, instance in DEDICATED.items():
             own = measurement.state.of(instance)
             own.create(instance.compose_env)
-            own.add_secret("RAGFLOW_API_KEY", "same-key" if "shared_api_key" in faults else f"key-{tenant}")
+            own.add_secret("RAGFLOW_API_KEY", f"key-{tenant}")
+            own.add_secret("RAGFLOW_LOGIN_TOKEN", f"login-{tenant}")
+        self.api = {tenant: self.new_container(tenant, restarts=faults.get("restarts_before", 0)) for tenant in DEDICATED}
+        self.generation = dict.fromkeys(DEDICATED, 0)  # 其餘服務被重建時增加
         db = _FakeDb()
         self.travel.stores = {name: {"store": live.store_uuid(name)} for name in (*DEDICATED, live.THIRD_STORE)}
         for store in self.travel.stores.values():
@@ -2018,10 +2022,13 @@ class DedicatedWorld:
         self.travel.engine_response = self.engine_response
         measurement._override_probe = lambda: (True, 0)
         measurement._container_states = lambda: faults.get("states", self.states())
+        self._install_documents(monkeypatch, db)
         for tenant, stack in measurement.stacks.items():
             stack.engine = lambda *args, _tenant=tenant: self.control(_tenant, *args)
-            stack.wait_engine = lambda: 1.0
+            stack.wait_engine = lambda: self.wait_engine()
+            stack.log_mentions = lambda needles: self.log_mentions(needles)
             stack.mysql = lambda sql, _tenant=tenant: self.mysql(_tenant, sql)
+        monkeypatch.setattr(live, "_bootstrap_call", self.account_call)
         monkeypatch.setattr(live, "provisioning_connector", self.connector)
         monkeypatch.setattr(live, "project_containers", self.containers)
         monkeypatch.setattr(live, "run", self.run)
@@ -2045,6 +2052,83 @@ class DedicatedWorld:
 
         monkeypatch.setattr(ragflow_sync, "register_tenant_dataset", register)
 
+        rotate = ragflow_sync.rotate_tenant_credential_ref
+
+        def rotate_with_fault(ctx, **values):
+            result = rotate(ctx, **values)
+            if "rotation_changes_model" in self.faults:
+                next(row for row in ctx.conn.datasets.values() if row["tenant_id"] == ctx.tenant)["embedding_model"] = "x@y"
+            return result
+
+        if "rotation_changes_model" in self.faults:
+            monkeypatch.setattr(ragflow_sync, "rotate_tenant_credential_ref", rotate_with_fault)
+
+    def _install_documents(self, monkeypatch, db):
+        """補充文件的同步與撤回使用正式程式，只取代引擎連線、批准登記與來源治理。"""
+        from services.data_governance import access
+
+        travel, faults = self.travel, self.faults
+        self.documents = V110Engine(Clock(), **faults)
+        travel.db, travel.faults = db, {}
+        for name in ("_record_and_approve", "row", "sync_record"):
+            setattr(travel, name, getattr(OfflineTravel, name).__get__(travel))
+        send = self.documents.send
+
+        def authorized(request):
+            key = request.headers["Authorization"].removeprefix("Bearer ")
+            return send(request) if key in self.keys["north"] else SyncHttpResponse(401, b'{"code": 401}')
+
+        self.documents.send = authorized
+        monkeypatch.setattr(live, "UrllibSyncTransport", lambda: self.documents)
+        monkeypatch.setattr(live, "time", Clock())
+        monkeypatch.setattr(access, "withdraw", lambda ctx, source_id, _purpose, *, revision, reason: (
+            db.source_versions.__setitem__((ctx.tenant, source_id, revision + 1), {"usage": "HISTORICAL_ONLY"})))
+        if "resolves_old_key" in faults:
+            travel._resolver = lambda _reference: "key-north"
+
+    def account_call(self, base_url, method, path, *, body=None, token=None):
+        """以帳號權杖新增與刪除 API key。刪除不存在的 key 同樣回報成功。"""
+        [tenant] = [name for name, item in DEDICATED.items() if item.base_url == base_url]
+        self.log.append((tenant, method, path.split("/ragflow-")[0]))
+        if token != f"login-{tenant}":
+            if "accepts_any_token" in self.faults:
+                return None, {}
+            raise live.MeasurementError(f"引擎開通 {path} 回應 HTTP {self.faults.get('refusal', 401)}")
+        if method == "POST":
+            token = "key-north" if "reissues_same_key" in self.faults else "ragflow-" + uuid4().hex
+            key = {"token": token, "beta": uuid4().hex}
+            if "replaces_key" in self.faults:
+                self.keys[tenant].clear()
+            self.keys[tenant].add(key["token"])
+            return key, {}
+        assert method == "DELETE"
+        if "keeps_old_key" not in self.faults:
+            self.keys[tenant].discard(path.rsplit("/", 1)[1])
+        return None, {}
+
+    def log_mentions(self, needles):
+        values = self.measurement.state.of(DEDICATED["north"]).secrets()
+        assert needles == {"deleted_key": values["RAGFLOW_API_KEY"], "key_in_use": values["RAGFLOW_API_KEY_ROTATED"],
+                           "key_of_refused_deletion": values["REFUSED_DELETION_PROBE"]}
+        hidden = {"deleted_key", "key_in_use", *self.faults.get("not_logged", ())} - set(self.faults.get("logged", ()))
+        return {name: {"container_output_lines": int(name not in hidden),
+                       "log_file_lines": {} if name in hidden else {"/ragflow/logs/server_main.log": 1}}
+                for name in needles}
+
+    def env_key(self, tenant):
+        text = self.measurement.state.of(DEDICATED[tenant]).env_path.read_text(encoding="utf-8")
+        [key] = re.findall(r"^RAGFLOW_CONNECTOR_KEY=(.+)$", text, re.MULTILINE)
+        return key
+
+    def new_container(self, tenant, *, restarts=0):
+        return {"id": uuid4().hex, "key": self.env_key(tenant), "restarts": restarts, "started": uuid4().hex}
+
+    def wait_engine(self):
+        self.log.append("wait")
+        if self.faults.get("never_ready") and self.log.count("wait") <= self.faults["never_ready"]:
+            raise live.MeasurementError("未就緒")
+        return 1.0
+
     def names(self, instance):
         return [instance.container(name) for name in live.DEDICATED_SERVICES]
 
@@ -2054,12 +2138,22 @@ class DedicatedWorld:
 
     def control(self, tenant, *args):
         self.log.append((tenant, *args))
-        if args[0] == "stop" and "stop_ignored" not in self.faults:
+        if args == ("stop", "ragflow-api"):
+            if "stop_ignored" not in self.faults:
+                self.api_down.add(tenant)
+        elif args[0] == "stop" and "stop_ignored" not in self.faults:
             self.stopped.add(tenant)
             if "stop_takes_both_down" in self.faults:
                 self.stopped |= set(DEDICATED)
         if args[0] == "up":
             self.stopped.clear()
+            if tenant in self.api_down:
+                self.api[tenant]["started"] = uuid4().hex
+                self.api_down.discard(tenant)
+            # compose 只在設定改變時重新建立容器。
+            if self.env_key(tenant) != self.api[tenant]["key"] and "never_recreated" not in self.faults:
+                self.api[tenant] = self.new_container(tenant, restarts=self.faults.get("restarts_after", 0))
+                self.generation[tenant] += "recreates_everything" in self.faults
 
     def containers(self, project):
         [(tenant, instance)] = [(name, item) for name, item in DEDICATED.items() if item.project == project]
@@ -2068,24 +2162,32 @@ class DedicatedWorld:
         values = self.measurement.state.of(instance).secrets()
         env = {"MYSQL_PASSWORD": values["MYSQL_PASSWORD"], "OPENSEARCH_PASSWORD": values["OPENSEARCH_PASSWORD"],
                "MINIO_PASSWORD": values["OBJECT_STORE_PASSWORD"], "REDIS_PASSWORD": values["KVROCKS_PASSWORD"],
-               "RAGFLOW_CONNECTOR_KEY": values["RAGFLOW_CONNECTOR_KEY"], **self.faults.get("env", {})}
-        started = f"{STARTED}{len(self.log)}" if "restarts_other" in self.faults else STARTED
-        return [{"Name": "/" + instance.container(name), "State": {"StartedAt": started}, "Config": {
-            "Labels": {"com.docker.compose.service": name}, "Env": [f"{key}={value}" for key, value in env.items()]}}
-            for name in live.DEDICATED_SERVICES]
-
-    def owner_of(self, key):
-        return next(tenant for tenant in DEDICATED if self.travel.api_key(tenant) == key)
+               "RAGFLOW_CONNECTOR_KEY": self.api[tenant]["key"], **self.faults.get("env", {})}
+        started = f"{STARTED}{self.generation[tenant]}"
+        if "restarts_other" in self.faults or self.faults.get("restarts_tenant") == tenant:
+            started += f"-{len(self.log)}"
+        api = self.api[tenant]
+        return [{"Name": "/" + instance.container(name), "Id": api["id"] if name == "ragflow-api" else name,
+                 "RestartCount": api["restarts"] if name == "ragflow-api" else 0,
+                 "State": {"StartedAt": started + (api["started"] if name == "ragflow-api" else ""),
+                           "OOMKilled": "out_of_memory" in self.faults},
+                 "Config": {"Labels": {"com.docker.compose.service": name},
+                            "Env": [f"{key}={value}" for key, value in env.items()]}}
+                for name in live.DEDICATED_SERVICES if name != "ragflow-api" or tenant not in self.api_down]
 
     def refuses(self, tenant, key):
-        return self.owner_of(key) != tenant and "accepts_any_key" not in self.faults
+        return key not in self.keys[tenant] and "accepts_any_key" not in self.faults
 
     def answer(self, tenant, text, key):
-        query = next(item for item in self.measurement.corpus["queries"] if item["text"] == text)
         result = {"status": "UNKNOWN", "reason_code": "RAGFLOW_TRANSPORT_ERROR", "http_status": None, "hits": [],
                   "fallback_used": "fallback" in self.faults, "isolation_breach": False, "latency_ms": 1.0,
                   "outbound": []}
-        if tenant in self.stopped:
+        if text == live.KEY_ROTATION_DRILL["query"]:
+            document = live.KEY_ROTATION_DRILL["document"]["key"]
+            cited = self.travel.sync_record(document)["index_state"] == "INDEXED" and "never_found" not in self.faults
+            return {**result, "status": "FOUND", "hits": [{"document": document, "revision": 1}] if cited else []}
+        query = next(item for item in self.measurement.corpus["queries"] if item["text"] == text)
+        if tenant in self.stopped | self.api_down:
             return result
         if self.refuses(tenant, key):
             return {**result, "reason_code": "RAGFLOW_HTTP_ERROR", "http_status": 401}
@@ -2117,35 +2219,59 @@ class DedicatedWorld:
         return f"{counts.get(name, 0)}\n"
 
     def _seal(self, tenant, credential):
-        key = "shared" if "same_key" in self.faults else tenant
-        return "enc:v1:" + b64encode(json.dumps([key, credential]).encode()).decode()
+        """每次加密的密文都不同，並綁定目前容器所用的金鑰。"""
+        key = "shared" if "same_key" in self.faults else self.api[tenant]["key"]
+        return "enc:v1:" + b64encode(json.dumps([key, credential, uuid4().hex]).encode()).decode()
+
+    def _store(self, tenant, body, identity, kept=None):
+        config = dict(body["config"])
+        credential = config.pop("credentials")["probe"]
+        self.connectors[identity] = {
+            **(kept or {"input_type": "poll", "status": "unstarted", **{
+                name: body.get(name) for name in ("name", "source", "refresh_freq", "prune_freq", "timeout_secs")}}),
+            "config": config, "sealed": credential if "plaintext" in self.faults else self._seal(tenant, credential)}
 
     def engine_response(self, method, path, body=None, *, tenant):
         def reply(data=None, code=0, message="success", status=200):
             return SyncHttpResponse(status, json.dumps({"code": code, "data": data, "message": message}).encode(), {})
 
+        assert tenant not in self.api_down | self.stopped and self.travel.api_key(tenant) in self.keys[tenant]
+        if path == live.CONNECTORS_PATH and method == "GET":
+            return reply([] if "never_listed" in self.faults else [{"id": key} for key in self.connectors])
         if method == "POST":
             if "connector_fails" in self.faults and tenant == "south":
                 return reply(code=500, message="failed", status=500)
             identity = uuid4().hex
-            credential = body["config"]["credentials"]["probe"]
-            self.connectors[identity] = credential if "plaintext" in self.faults else self._seal(tenant, credential)
+            self._store(tenant, body, identity)
+            if "create_drops_settings" in self.faults:
+                del self.connectors[identity]["config"]["prefix"]
             return reply({"id": identity})
         identity = path.rsplit("/", 1)[1]
         if method == "DELETE":
-            del self.connectors[identity]
+            if "keeps_connector" not in self.faults:
+                del self.connectors[identity]
             return reply()
-        key, credential = json.loads(b64decode(self.connectors[identity].removeprefix("enc:v1:")))
-        if key not in (tenant, "shared"):
-            return reply(code=500, message="cannot decrypt connector credentials: wrong key", status=500)
-        return reply({"config": {"credentials": {"probe": credential}}})
+        if method == "PATCH":
+            if "patch_rejected" in self.faults:
+                return reply(code=102, message="denied")
+            self._store(tenant, body, identity, self.connectors[identity])
+            if "patch_drops_settings" in self.faults:
+                del self.connectors[identity]["config"]["prefix"]
+            return reply({})
+        row = self.connectors[identity]
+        key, credential, _ = json.loads(b64decode(row["sealed"].removeprefix("enc:v1:")))
+        if key not in (self.api[tenant]["key"], "shared"):
+            message = self.faults.get("wrong_key_message", "cannot decrypt connector credentials: wrong key")
+            return reply(code=500, message=message, status=500)
+        return reply({**{name: value for name, value in row.items() if name != "sealed"},
+                      "config": {**row["config"], "credentials": {"probe": credential}}})
 
     def mysql(self, _tenant, sql):
         identity = re.search(r"id = '([0-9a-f]{32})'", sql).group(1)
         if sql.startswith("UPDATE"):
-            self.connectors[identity] = re.search(r"'(enc:v1:[^']+)'", sql).group(1)
+            self.connectors[identity]["sealed"] = re.search(r"'(enc:v1:[^']+)'", sql).group(1)
             return []
-        return [[self.connectors[identity]]]
+        return [[self.connectors[identity]["sealed"]]]
 
 
 def run_dedicated(tmp_path, monkeypatch, name, **faults):
@@ -2158,7 +2284,8 @@ def run_dedicated(tmp_path, monkeypatch, name, **faults):
     return result, {check for check, ok in result["checks"].items() if not ok}, world
 
 
-@pytest.mark.parametrize("name", ["retrieval", "isolation", "credentials", "encryption_key", "registry", "outage"])
+@pytest.mark.parametrize("name", ["retrieval", "isolation", "credentials", "encryption_key", "registry", "outage",
+                                  "api_key_rotation", "connector_key_rotation"])
 def test_dedicated_phases_pass_when_the_instances_are_separate(tmp_path, monkeypatch, name):
     result, failed, world = run_dedicated(tmp_path, monkeypatch, name)
     assert not failed and result["result"] == "passed"
@@ -2192,6 +2319,197 @@ def test_dedicated_phases_pass_when_the_instances_are_separate(tmp_path, monkeyp
 def test_dedicated_phases_reject_each_defect(tmp_path, monkeypatch, name, faults, failed):
     result, actual, _ = run_dedicated(tmp_path, monkeypatch, name, **faults)
     assert result["result"] == "failed" and actual == failed
+
+
+# --- 金鑰輪替演練 ---
+
+
+OTHER_NOT_CITED = {"other_tenant_cited_at_every_step"}
+
+
+@pytest.mark.parametrize("name,faults,failed", [
+    ("api_key_rotation", {"replaces_key": True}, {"both_keys_accepted_together"}),
+    ("api_key_rotation", {"reissues_same_key": True}, {"new_key_still_accepted", "both_keys_kept_for_scan"}),
+    ("api_key_rotation", {"rotation_changes_model": True}, {"official_entry_changed_only_the_reference"}),
+    ("api_key_rotation", {"never_found": True}, {"new_reference_served_query_and_sync"}),
+    ("api_key_rotation", {"keeps_deleted": True}, {"supplementary_document_withdrawn"}),
+    ("api_key_rotation", {"keeps_old_key": True}, {"old_key_refused_after_deletion"}),
+    ("api_key_rotation", {"restarts_tenant": "north"}, {"own_containers_untouched"}),
+    ("api_key_rotation", {"restarts_tenant": "south"}, {"other_tenant_containers_untouched"}),
+    ("api_key_rotation", {"uncited": "south"}, OTHER_NOT_CITED),
+    ("api_key_rotation", {"uncited": "north"}, {
+        "both_keys_accepted_together", "new_reference_served_query_and_sync", "new_key_still_accepted"}),
+    ("api_key_rotation", {"not_logged": ["key_of_refused_deletion"]}, {"log_search_is_valid"}),
+    ("api_key_rotation", {"accepts_any_token": True}, {"log_search_is_valid"}),
+    ("api_key_rotation", {"refusal": 503}, {"log_search_is_valid"}),
+    ("api_key_rotation", {"logged": ["key_in_use"]}, {"key_in_use_absent_from_engine_log"}),
+    ("connector_key_rotation", {"create_drops_settings": True}, {
+        "connector_readable_before_rotation", "other_settings_unchanged"}),
+    ("connector_key_rotation", {"stop_ignored": True}, {"only_the_api_was_stopped"}),
+    ("connector_key_rotation", {"restarts_before": 1}, {"no_restart_before_recreation"}),
+    ("connector_key_rotation", {"restarts_after": 1}, {"engine_started_without_restart"}),
+    ("connector_key_rotation", {"out_of_memory": True}, {
+        "no_restart_before_recreation", "engine_started_without_restart"}),
+    ("connector_key_rotation", {"never_recreated": True}, {
+        "container_recreated_with_the_new_key", "old_credential_undecryptable"}),
+    ("connector_key_rotation", {"env": {"RAGFLOW_CONNECTOR_KEY": "ignored"}}, {"container_recreated_with_the_new_key"}),
+    ("connector_key_rotation", {"recreates_everything": True}, {"other_services_not_recreated"}),
+    ("connector_key_rotation", {"same_key": True}, {"old_credential_undecryptable"}),
+    # 其他原因的失敗不能當成金鑰不符。
+    ("connector_key_rotation", {"wrong_key_message": "record not found"}, {"old_credential_undecryptable"}),
+    ("connector_key_rotation", {"patch_rejected": True}, {"reentered_credential_readable", "other_settings_unchanged"}),
+    ("connector_key_rotation", {"patch_drops_settings": True}, {"other_settings_unchanged"}),
+    ("connector_key_rotation", {"uncited": "north"}, {"existing_documents_cited"}),
+    ("connector_key_rotation", {"uncited": "south"}, OTHER_NOT_CITED),
+    ("connector_key_rotation", {"restarts_tenant": "south"}, {"other_tenant_containers_untouched"}),
+    ("connector_key_rotation", {"keeps_connector": True}, {"connector_removed"}),
+    ("connector_key_rotation", {"never_listed": True}, {"connector_removed"}),
+])
+def test_rotation_drills_reject_each_defect(tmp_path, monkeypatch, name, faults, failed):
+    result, actual, _ = run_dedicated(tmp_path, monkeypatch, name, **faults)
+    assert result["result"] == "failed" and actual == failed
+
+
+def test_api_key_rotation_order_and_final_state(tmp_path, monkeypatch):
+    result, _, world = run_dedicated(tmp_path, monkeypatch, "api_key_rotation")
+    # 只新增一把、只刪除舊的一把，另有一次以無效權杖送出的對照。過程沒有操作容器。
+    assert world.log == [("north", "POST", live.TOKENS_PATH), ("north", "DELETE", f"{live.TOKENS_PATH}/key-north"),
+                         ("north", "DELETE", live.TOKENS_PATH)]
+    assert world.keys["north"] == {world.travel.api_key("north")} and world.keys["south"] == {"key-south"}
+    assert not world.documents.docs and result["cleanup"]["settled_record"]["index_state"] == "DELETED"
+    assert result["rotation"]["previous_credential_ref"] == DEDICATED["north"].credential_ref
+    assert result["deleted_key_written_to_engine_log"] is False
+    with pytest.raises(live.MeasurementError):
+        world.travel._resolver(DEDICATED["north"].credential_ref)
+    # 部署定義不變，既有的登記檢查仍以它比對。
+    assert world.measurement.instances == DEDICATED
+    # 引擎把已刪除的 key 寫入日誌時照實記錄，不影響判定。
+    other, failed, _ = run_dedicated(tmp_path / "logged", monkeypatch, "api_key_rotation", logged=["deleted_key"])
+    assert not failed and other["deleted_key_written_to_engine_log"] is True
+
+
+def test_api_key_rotation_requires_the_new_key_behind_the_new_reference(tmp_path, monkeypatch):
+    """切換後若仍解析出舊 key，舊 key 刪除前的查詢與同步都會成功，必須另外比對。"""
+    world = DedicatedWorld(tmp_path, monkeypatch, resolves_old_key=True)
+    checks = world.measurement.api_key_rotation()["checks"]
+    assert not checks["new_reference_served_query_and_sync"] and not checks["new_key_still_accepted"]
+
+
+@pytest.mark.parametrize("target,entry,in_use", [
+    ("travel", "rotate_credential", "old"), ("measurement", "_clear_version", "new"), ("travel", "remote_copies", "new")])
+def test_interrupted_api_key_rotation_keeps_only_the_registered_key(tmp_path, monkeypatch, target, entry, in_use):
+    """切換前中斷須移除新 key；切換後中斷須移除舊 key 與補充文件。清除文件失敗時仍須處理 key。"""
+    world = DedicatedWorld(tmp_path, monkeypatch)
+    monkeypatch.setattr(getattr(world, target), entry, lambda *_a, **_k: pytest.fail("中斷"))
+    with pytest.raises(pytest.fail.Exception):
+        world.measurement.api_key_rotation()
+    assert len([item for item in world.log if item[1] == "POST"]) == 1
+    assert world.keys["north"] == {world.travel.api_key("north")}
+    assert (world.travel.api_key("north") == "key-north") == (in_use == "old")
+    assert entry == "remote_copies" or not world.documents.docs
+
+
+def test_connector_key_rotation_stops_the_api_before_changing_the_key(tmp_path, monkeypatch):
+    world = DedicatedWorld(tmp_path, monkeypatch)
+    old, keys = world.env_key("north"), []
+    control = world.control
+    monkeypatch.setattr(world, "control", lambda tenant, *args: keys.append(
+        (tenant, args, world.env_key("north") == old)) or control(tenant, *args))
+    result = world.measurement.connector_key_rotation()
+    assert result["result"] == "passed" and not world.connectors
+    assert keys == [("north", ("stop", "ragflow-api"), True), ("north", ("up", "-d"), False)]
+    own = world.measurement.state.of(DEDICATED["north"])
+    assert own.env_path.stat().st_mode & 0o077 == 0
+    assert own.secrets()["RAGFLOW_CONNECTOR_KEY"] == old != own.secrets()["RAGFLOW_CONNECTOR_KEY_ROTATED"]
+    assert result["before"]["settings"]["config"] == live.ROTATION_CONNECTOR["config"]
+    assert len(result["answers"]) == len(world.measurement._answerable("north")) > 2
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_interrupted_connector_key_rotation_restores_service(tmp_path, monkeypatch, failures):
+    world = DedicatedWorld(tmp_path, monkeypatch, never_ready=failures)
+    with pytest.raises(live.MeasurementError, match="未就緒"):
+        world.measurement.connector_key_rotation()
+    assert [item for item in world.log if item != "wait"][-1] == ("north", "up", "-d") and not world.api_down
+    assert not world.connectors if failures == 1 else world.connectors
+
+
+@pytest.mark.parametrize("name", ["api_key_rotation", "connector_key_rotation"])
+def test_rotation_drills_need_answers_from_both_tenants(tmp_path, monkeypatch, name):
+    for tenant in DEDICATED:
+        world = DedicatedWorld(tmp_path / tenant, monkeypatch)
+        world.measurement.corpus = {**world.measurement.corpus, "queries": [
+            query for query in world.measurement.corpus["queries"] if query["tenant"] != tenant]}
+        with world.measurement.step(name) as row:
+            row["result"] = getattr(world.measurement, name)()["result"]
+        assert world.measurement.steps[-1].get("result") != "passed"
+
+
+def test_rotated_secrets_keep_both_values_for_masking_and_scanning(tmp_path, monkeypatch):
+    world = DedicatedWorld(tmp_path, monkeypatch)
+    current = world.measurement.state
+    before = set(current.secret_values())
+    for name in ("api_key_rotation", "connector_key_rotation"):
+        assert getattr(world.measurement, name)()["result"] == "passed"
+    own = current.of(DEDICATED["north"]).secrets()
+    added = {own[name] for name in ("RAGFLOW_API_KEY_ROTATED", "RAGFLOW_BETA_KEY_ROTATED",
+                                    "REFUSED_DELETION_PROBE", "RAGFLOW_CONNECTOR_KEY_ROTATED",
+                                    "CONNECTOR_ROTATION_CREDENTIAL")}
+    assert len(added) == 5 and set(current.secret_values()) == before | added
+    current.evidence.mkdir(parents=True, exist_ok=True)
+    for index, name in enumerate(("RAGFLOW_API_KEY", "RAGFLOW_API_KEY_ROTATED", "RAGFLOW_CONNECTOR_KEY",
+                                  "RAGFLOW_CONNECTOR_KEY_ROTATED")):
+        (current.evidence / f"dirty-{index}.json").write_text(own[name], encoding="utf-8")
+    assert live.command_scan(current, None) == 1
+    assert live.load_json(current.evidence / "secret-scan.json")["leaked_files"] == [
+        f"dirty-{index}.json" for index in range(4)]
+
+
+def test_secret_names_cannot_be_reused_for_a_new_value(tmp_path):
+    current = state(tmp_path)
+    old = current.secrets()["RAGFLOW_CONNECTOR_KEY"]
+    with pytest.raises(live.MeasurementError) as caught:
+        current.add_secret("RAGFLOW_CONNECTOR_KEY", "replacement-value")
+    assert "replacement-value" not in str(caught.value) and old in current.secret_values()
+    current.add_secret("RAGFLOW_CONNECTOR_KEY", old)
+
+
+def test_replace_env_changes_one_line_and_keeps_the_file_private(tmp_path):
+    current = state(tmp_path)
+    before = current.env_path.read_text(encoding="utf-8").splitlines()
+    current.replace_env("RAGFLOW_CONNECTOR_KEY", "bmV3+/=")
+    after = current.env_path.read_text(encoding="utf-8").splitlines()
+    assert [line for line in after if line not in before] == ["RAGFLOW_CONNECTOR_KEY=bmV3+/="]
+    assert len(after) == len(before) and current.env_path.stat().st_mode & 0o077 == 0
+    with pytest.raises(live.MeasurementError):
+        current.replace_env("RAGFLOW_CONNECTOR", "value")
+
+
+def test_log_mentions_counts_lines_without_putting_the_key_on_the_command_line(tmp_path, monkeypatch):
+    commands = []
+
+    def run(*command, stdin=None, **_kwargs):
+        commands.append((command, stdin))
+        return "/ragflow/logs/server_main.log:2\n/ragflow/logs/other.log:0\n" if stdin == "secret-key\n" else ""
+
+    monkeypatch.setattr(live, "run", run)
+    monkeypatch.setattr(live.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
+        stdout="DELETE /tokens/secret-key\nGET /healthz\n"))
+    stack = live.Stack(state(tmp_path), DEDICATED["north"])
+    assert stack.log_mentions({"key": "secret-key", "absent": "missing"}) == {
+        "key": {"container_output_lines": 1, "log_file_lines": {"/ragflow/logs/server_main.log": 2}},
+        "absent": {"container_output_lines": 0, "log_file_lines": {}}}
+    assert not any("secret-key" in part for command, _ in commands for part in command)
+    assert "ragflow_logs:/ragflow/logs" in live.BASE_COMPOSE.read_text(encoding="utf-8")
+
+
+def test_api_key_deletion_error_hides_the_key(tmp_path, monkeypatch):
+    current = state(tmp_path)
+    current.add_secret("RAGFLOW_LOGIN_TOKEN", "login")
+    with redirecting("cross_port", 302, b"{}") as origin:
+        with pytest.raises(live.MeasurementError) as caught:
+            live.delete_api_key(current, SimpleNamespace(base_url=origin.url), "short-key")
+    assert "short-key" not in str(caught.value) and "HTTP 302" in str(caught.value)
 
 
 def test_dedicated_phases_without_samples_fail(tmp_path, monkeypatch):
