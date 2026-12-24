@@ -19,8 +19,9 @@
 - **Compose 部署的連線路徑**：Travel API 與 RAGFlow 同主機時，連線到發布埠 `127.0.0.1:9380`（`RAGFLOW_HTTP_PORT`）；專屬租戶使用各自的 `TENANT_RAGFLOW_HTTP_PORT`。
   - 只有 `ragflow-api` 接上 `ragflow-host` 網路，資料庫、文件引擎、物件儲存、快取與佇列都只在 `internal: true` 的 `ragflow-internal`。
   - `ragflow-host` 關閉 IP masquerade，容器主動連外時收不到回應。這不會擋下送出的封包，正式主機仍須以 VPC 或主機防火牆限制出站。
+  - `ragflow-api` 的 `dns` 設為 `127.0.0.1`，使容器無法解析公開網域；服務名稱仍可解析。移除此設定後，Docker 會從宿主代為查詢，查詢內容可藉此流出。
   - 需要連到外部模型端點時，須另行核准出站路徑，不得直接開啟 masquerade。
-- **Docker Compose 最低版本為 `v2.26.0`**（兩種部署共用）：`ragflow-api` 以 `required: false` 等待 OpenSearch。`v2.20.0` 起支援此欄位，但部分後續版本在 OpenSearch 未啟用時會拒絕設定，`v2.26.0` 內含修正（[compose-go #609](https://github.com/compose-spec/compose-go/pull/609)）。隔離主機實測版本為 `2.38.2`。
+- **Docker Compose 最低版本為 `v2.26.0`**（兩種部署共用）：`ragflow-api` 以 `required: false` 等待 OpenSearch。此欄位自 `v2.20.2` 支援，而 `v2.26.0` 起使用的 compose-go 才明確容許選用的相依服務未啟用（[compose-go #609](https://github.com/compose-spec/compose-go/pull/609)），較舊版本沒有驗證。隔離主機實測版本為 `2.38.2`。
 - **高敏感租戶實體拆分（`DEDICATED_INSTANCE`）**：
   - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立對宿主網路（`ragflow-host-<tenant>`）、獨立 volume（含 `ragflow-kvrocks-<tenant>` 與 `ragflow-nats-<tenant>`）、獨立 Secret Manager API Key 與獨立加密金鑰。
   - 資料庫層由 `ragflow_tenant_dataset` 的 `DEDICATED_INSTANCE` 局部唯一索引與混合模式 trigger（`guard_ragflow_tenant_dataset_isolation`）強制保證高敏感租戶之實例與憑證參照不可與其他租戶共用（含混合 `DEDICATED_INSTANCE` / `DEDICATED_DATASET` 雙向插入與更新）。
@@ -95,7 +96,7 @@
 
 依該次實測，維運時須注意：
 
-- **連線路徑**：從宿主連線 `127.0.0.1:9380`，量測也走這個發布埠，不使用容器位址。實測宿主可連入，`ragflow-api` 容器無法連到公開位址、公開網域或雲端中繼資料位址。連不上時先確認 `ragflow-api` 已接上 `ragflow-host`；Docker 不會替只接 `internal: true` 網路的容器發布連接埠。
+- **連線路徑**：從宿主連線 `127.0.0.1:9380`，量測也走這個發布埠，不使用容器位址。實測宿主可連入，`ragflow-api` 容器無法解析公開網域，也無法連到公開位址或雲端中繼資料位址。連不上時先確認 `ragflow-api` 已接上 `ragflow-host`；Docker 不會替只接 `internal: true` 網路的容器發布連接埠。
 - **啟動後檢查**：`docker inspect --format '{{.RestartCount}}'` 查 `ragflow-api` 應為 `0`。大於 `0` 時查容器日誌的 `Failed to start RAGFlow`，常見原因是文件引擎尚未就緒。
 - **金鑰格式**：`RAGFLOW_CONNECTOR_KEY` 必須是 base64 編碼的 32 bytes（`openssl rand -base64 32`），格式錯誤時 RAGFlow 不會啟動。
 - **還原後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但須依第 5 節以 `reconcile_deleted_document` 逐筆對帳，不得改用連接器直接刪除。

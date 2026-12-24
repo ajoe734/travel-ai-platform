@@ -527,13 +527,13 @@ def _parse_compose_subset(text: str, *, source_name: str) -> dict[str, Any]:
                     svc[key] = _parse_yaml_scalar_or_inline_list(
                         rest, source_name=source_name, lineno=lineno
                     )
-                elif key in ("ports", "secrets", "volumes", "networks", "entrypoint", "command"):
+                elif key in ("ports", "secrets", "volumes", "networks", "dns", "entrypoint", "command"):
                     svc[key] = []
                 elif key in ("environment", "labels", "depends_on", "healthcheck"):
                     svc.setdefault(key, {})
                 continue
             if indent == 6 and field is not None:
-                if field in ("ports", "secrets", "volumes", "networks", "entrypoint", "command") and stripped.startswith("- "):
+                if field in ("ports", "secrets", "volumes", "networks", "dns", "entrypoint", "command") and stripped.startswith("- "):
                     svc[field].append(_strip_yaml_scalar(stripped[2:]))
                 elif field in ("environment", "labels") and ":" in stripped:
                     ek, ev = stripped.split(":", 1)
@@ -660,7 +660,7 @@ def render_dedicated_tenant_compose_config(
         )
         for key, val in over_svc.items():
             is_override = ("services", svc_name, key) in override_paths
-            if key in ("ports", "secrets", "volumes") and isinstance(val, list):
+            if key in ("ports", "secrets", "volumes", "dns") and isinstance(val, list):
                 if is_override:
                     target[key] = _deep_copy_compose_value(val)
                 else:
@@ -725,6 +725,10 @@ def validate_compose_network_exposure(cfg: Mapping[str, Any], *, source_name: st
         or host.get("driver_opts") != _HOST_NETWORK_DRIVER_OPTS
     ):
         raise EnginePinError(f"{source_name} {_HOST_NETWORK} 必須為本專案自有的 bridge 網路且關閉 IP masquerade")
+
+    # 接上非 internal 網路後，Docker 內建 DNS 會從宿主代查公開網域；上游指向容器自身即可阻斷。
+    if cfg["services"]["ragflow-api"].get("dns") != ["127.0.0.1"]:
+        raise EnginePinError(f"{source_name} ragflow-api.dns 必須恰為 ['127.0.0.1']，避免代查公開網域")
 
     for name, svc in cfg["services"].items():
         expected = [_INTERNAL_NETWORK, _HOST_NETWORK] if name == "ragflow-api" else [_INTERNAL_NETWORK]

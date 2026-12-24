@@ -62,6 +62,7 @@
 - 部署網路契約（由 `pin.py::validate_compose_network_exposure` 驗證，共用與專屬部署皆適用）：
   - 只有 `ragflow-api` 同時接上 `ragflow-internal` 與 `ragflow-host`，並只發布一個 `127.0.0.1` 連接埠。其他服務僅在 `ragflow-internal`，不得發布連接埠或使用 `network_mode`。
   - `ragflow-internal` 必須為 `internal: true`。`ragflow-host` 必須為 `bridge` 且關閉 IP masquerade。兩者都不得引用外部既有網路。
+  - `ragflow-api` 的 `dns` 必須恰為 `127.0.0.1`。否則接上 `ragflow-host` 後，Docker 內建 DNS 會從宿主代查公開網域。服務名稱解析不受影響。
   - 專屬租戶的兩個網路須各自命名為 `ragflow-net-<tenant>` 與 `ragflow-host-<tenant>`，名稱缺少或重複即拒收。
 - `ragflow-api` 須等待 `opensearch` 為 `service_healthy`，並設 `required: false`，使未啟用 `opensearch` profile 的部署仍可解析。
 - 建立 dataset 使用 `v1.1.0` 契約 `parse_type: 1` + `parser_id`（不送 1.x 已拒收之建立期 `chunk_method`）。

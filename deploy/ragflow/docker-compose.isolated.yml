@@ -70,6 +70,10 @@ services:
       timeout: 10s
       retries: 20
       start_period: 60s
+    # Joining a non-internal network lets Docker's embedded DNS forward public lookups from the host.
+    # Nothing listens on the container's own port 53, so those lookups fail; service names still resolve.
+    dns:
+      - "127.0.0.1"
     networks:
       - ragflow-internal
       - ragflow-host

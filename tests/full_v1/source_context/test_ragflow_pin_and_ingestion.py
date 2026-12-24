@@ -214,6 +214,8 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
             "database_publishes_port": isolated[:mysql_networks] + isolated[mysql_networks:].replace(
                 internal_only, internal_only + '    ports:\n      - "127.0.0.1:3306:3306"\n', 1),
             "internal_network_opened": isolated.replace("    internal: true\n", ""),
+            "api_public_dns_forwarded": isolated.replace('    dns:\n      - "127.0.0.1"\n', ""),
+            "api_public_dns_server": isolated.replace('      - "127.0.0.1"\n', '      - "1.1.1.1"\n'),
             "masquerade_default": isolated.replace("    driver_opts:\n" + masquerade, ""),
             "masquerade_enabled": isolated.replace(masquerade, masquerade.replace("false", "true")),
             "external_shared_network": isolated.replace("  ragflow-host:\n", "  ragflow-host:\n    external: true\n"),
@@ -231,6 +233,13 @@ class TestEnginePinAndDeployManifests(unittest.TestCase):
             self.assertNotEqual(mutated, isolated, label)
             with self.assertRaises(EnginePinError, msg=label):
                 validate_isolated_compose_config(mutated, base_env, deploy_dir=DEPLOY)
+
+        # 負例：覆寫檔追加公開 DNS
+        with self.assertRaisesRegex(EnginePinError, "ragflow-api.dns"):
+            validate_dedicated_tenant_compose_pair(
+                isolated, dedicated.replace("    ports: !override\n", '    dns:\n      - "1.1.1.1"\n    ports: !override\n'),
+                base_env, tenant_envs, deploy_dir=DEPLOY,
+            )
 
         # 負例：專屬租戶缺少對外網路覆寫、共用名稱，或與內部網路同名
         host_name = "ragflow-host-${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
