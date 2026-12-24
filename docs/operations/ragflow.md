@@ -23,7 +23,10 @@
   - 需要連到外部模型端點時，須另行核准出站路徑，不得直接開啟 masquerade。
 - **Docker Compose 最低版本為 `v2.26.0`**（兩種部署共用）：`ragflow-api` 以 `required: false` 等待 OpenSearch。此欄位自 `v2.20.2` 支援，而 `v2.26.0` 起使用的 compose-go 才明確容許選用的相依服務未啟用（[compose-go #609](https://github.com/compose-spec/compose-go/pull/609)），較舊版本沒有驗證。隔離主機實測版本為 `2.38.2`。
 - **高敏感租戶實體拆分（`DEDICATED_INSTANCE`）**：
-  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立對宿主網路（`ragflow-host-<tenant>`）、獨立 volume（含 `ragflow-kvrocks-<tenant>` 與 `ragflow-nats-<tenant>`）、獨立 Secret Manager API Key 與獨立加密金鑰。
+  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立對宿主網路（`ragflow-host-<tenant>`）、獨立 volume（含 `ragflow-kvrocks-<tenant>` 與 `ragflow-nats-<tenant>`）。
+  - **每個租戶各用一份 env 檔**，由 `docker compose -p ragflow-<tenant> --env-file <檔案>` 帶入，密碼與 `RAGFLOW_CONNECTOR_KEY` 都不得與其他租戶相同。`pin.py::validate_dedicated_tenant_compose_pair` 會拒收相同的值。
+  - **不要掛載金鑰檔。** `v1.1.0` 只從環境變數讀取秘密。舊版部署檔掛載的 `tenant_crypto_key` 與 `tenant_ragflow_api_key` 從未生效，已移除；若曾依舊檔部署，租戶實際使用的是 env 檔內的 `RAGFLOW_CONNECTOR_KEY`，請確認各租戶不同。
+  - Travel 使用的 API key 由引擎啟動後建立，存入 Secret Manager 並以 `credential_ref` 登記，不傳入 RAGFlow 容器。
   - 資料庫層由 `ragflow_tenant_dataset` 的 `DEDICATED_INSTANCE` 局部唯一索引與混合模式 trigger（`guard_ragflow_tenant_dataset_isolation`）強制保證高敏感租戶之實例與憑證參照不可與其他租戶共用（含混合 `DEDICATED_INSTANCE` / `DEDICATED_DATASET` 雙向插入與更新）。
 - **相依服務啟動與健康檢查契約（兩種部署共用）**：
   - **Kvrocks**：`apache/kvrocks:2.16.0` 預設監聽 `6666` 且未啟用 `requirepass`，亦不展開設定檔環境變數或接受 `--requirepass`。部署藍圖掛載 [kvrocks-entrypoint.sh](../../deploy/ragflow/kvrocks-entrypoint.sh) 並以 `user: "0:0"` 啟動，於容器啟動時將 `REDIS_PASSWORD` 與 `KVROCKS_PORT=6379` 渲染至 `/var/lib/kvrocks/kvrocks.conf`（`umask 077`），healthcheck 顯式以 `REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -h 127.0.0.1 -p 6379 ping | grep -qx PONG` 驗證正確憑證通過、錯誤或缺少憑證失敗。
@@ -44,7 +47,9 @@
 
 ## 3. 憑證管理與輪替（不影響即時交易）
 
-- 所有密碼、加密金鑰（`RAGFLOW_CRYPTO_KEY`、`RAGFLOW_CONNECTOR_KEY`）與 API key 均存放於 GCP Secret Manager，**嚴禁**寫入 Git、前端、模型 prompt 或日誌。
+- 所有密碼、加密金鑰（`RAGFLOW_CONNECTOR_KEY`）與 API key 均存放於 GCP Secret Manager，**嚴禁**寫入 Git、前端、模型 prompt 或日誌。
+- **`RAGFLOW_CONNECTOR_KEY` 只加密資料來源連接器的憑證**，不加密文件、索引或資料庫的其他內容。這些內容的靜態加密須由磁碟或 CMEK 提供。
+- **`RAGFLOW_CRYPTO_KEY` 沒有作用。** `v1.1.0` 不讀取 `RAGFLOW_CRYPTO_ENABLED`、`RAGFLOW_CRYPTO_ALGORITHM` 與 `RAGFLOW_CRYPTO_KEY`。基礎部署檔仍要求填值，不得據此認定資料已加密。查證依據見[專屬租戶實測](../verification/ragflow-live/README.md#兩個專屬租戶同時在線voice-e2e-travel-01-dev-47)。
 - `RAGFLOW_API_KEY` 建議每 90 天輪替：
   1. 在目標 RAGFlow 實例建立新 API key 並寫入 Secret Manager 新版本。
   2. 更新同一個不可變實體端點列之 `ragflow_tenant_dataset.credential_ref`（或重新載入對應環境 secret），驗證 `GET /api/v1/system/healthz` 與單筆探測檢索正常。
@@ -211,7 +216,7 @@
 
 ## 6. 隔離主機實測
 
-[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。另一台主機同時啟動兩個專屬租戶，核對彼此隔離。只能手動觸發，不使用正式憑證，結束時移除全部容器、網路與磁碟區。
 
 2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
 
@@ -219,6 +224,7 @@
 
 - **連線路徑**：從宿主連線 `127.0.0.1:9380`，量測也走這個發布埠，不使用容器位址。實測宿主可連入，`ragflow-api` 容器無法解析公開網域，也無法連到公開位址或雲端中繼資料位址。連不上時先確認 `ragflow-api` 已接上 `ragflow-host`；Docker 不會替只接 `internal: true` 網路的容器發布連接埠。
 - **啟動後檢查**：`docker inspect --format '{{.RestartCount}}'` 查 `ragflow-api` 應為 `0`。大於 `0` 時查容器日誌的 `Failed to start RAGFlow`，常見原因是文件引擎尚未就緒。
+- **專屬租戶**：兩套引擎不含 embedding 時，記憶體合計峰值約 7.6 GiB。實測時兩個租戶共用一個量測專用的 embedding 容器，正式部署不得比照；embedding 服務的隔離尚未實測。租戶代號可含連字號。
 - **金鑰格式**：`RAGFLOW_CONNECTOR_KEY` 必須是 base64 編碼的 32 bytes（`openssl rand -base64 32`），格式錯誤時 RAGFlow 不會啟動。
 - **還原後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但須依第 5 節以 `reconcile_deleted_document` 逐筆對帳，不得改用連接器直接刪除。
 - **更新後的舊版**：舊版文件不會自動從引擎刪除，依第 5 節清除。
