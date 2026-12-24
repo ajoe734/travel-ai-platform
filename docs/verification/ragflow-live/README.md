@@ -29,6 +29,7 @@
 | [51549198154](https://github.com/ajoe734/travel-ai-platform/actions/runs/51549198154) | `9134d0a` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-41` 執行。新增舊版清除、撤回逾時與上傳遭拒的演練，見[舊版清除、撤回逾時與上傳遭拒](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41) |
 | [51567759054](https://github.com/ajoe734/travel-ai-platform/actions/runs/51567759054) | `29a12b0` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-43` 執行。新增刪除逾時、上傳逾時與上傳結果不明的演練，見[刪除逾時、上傳逾時與上傳結果不明](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43) |
 | [51577205760](https://github.com/ajoe734/travel-ai-platform/actions/runs/51577205760) | `ea9c8e3` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-44` 執行。新增更新中繼資料逾時、觸發解析結果不明與解析狀態取樣的演練，見[更新中繼資料逾時與觸發解析結果不明](#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44) |
+| [51588685159](https://github.com/ajoe734/travel-ai-platform/actions/runs/51588685159) | `87c0aeb` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-45` 執行。新增建立 dataset 逾時、回應遺失、依名稱查詢與解析中斷的演練，見[建立 dataset 逾時與解析中斷](#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -387,7 +388,8 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 
 - 30 秒是量測連接器設定的 `timeout_seconds`，正式預設為 10 秒。本次只證明逾時後的狀態與重試結果，不能用來決定時限。
 - 只測到停用請求逾時。刪除請求逾時、上傳逾時與建立 dataset 逾時都沒有實機量測。
-  - 後續（DEV-43）：刪除與上傳逾時已補驗，見[下文](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)。建立 dataset 逾時仍未量測。
+  - 後續（DEV-43）：刪除與上傳逾時已補驗，見[下文](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)。
+  - 後續（DEV-45）：建立 dataset 逾時已補驗，見[下文](#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45)。
 - 重試時文件仍在引擎內，所以 `REMOTE_DOCUMENT_ALREADY_ABSENT`（重試前文件已消失）只有離線測試，實機沒有出現。DEV-43 也沒有出現。
 - 上傳遭拒只測不支援的副檔名。檔案過大等其他拒收原因，以及上傳結果不明（`DISPATCHING`、`UNKNOWN`）都沒有實機量測。
   - 後續（DEV-43）：上傳結果不明已補驗，見[下文](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)。其他拒收原因仍未量測。
@@ -481,7 +483,8 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 「引擎內沒有這份文件」依據文件清單查詢。引擎若留下未列入清單的殘餘資料，本次無法得知。
 - 沒有收件的兩份紀錄依契約停在 `WITHDRAW_PENDING`，沒有測長時間後的處理。
 - 建立 dataset、更新中繼資料與觸發解析的逾時都沒有實機量測。
-  - 後續（DEV-44）：後兩項已補驗，見[下文](#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)。建立 dataset 逾時仍未量測。
+  - 後續（DEV-44）：後兩項已補驗，見[下文](#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)。
+  - 後續（DEV-45）：建立 dataset 逾時已補驗，見[下文](#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45)。
 - 每種情境只執行一次，各用一份短文件，沒有並行操作。
 
 ### 驗收對照
@@ -579,6 +582,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 觸發後出現 `CREATED` 或 `SCHEDULED`。
 - 解析結果不明後，引擎回報 `FAILED`、`STOPPED` 或 `STOPPING`。
 - 程序在解析送出前後中斷，紀錄停在 `parse_state=DISPATCHING`。
+  - 後續（DEV-45）：兩種中斷都已補驗，見[下文](#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45)。
 
 ### 本次限制
 
@@ -586,6 +590,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 停住的情況只觀察約 30 秒，並重跑同步兩次、對帳一次，沒有長時間觀察。
 - 逾時是以暫停容器製造，沒有測網路中斷或引擎忙碌。
 - 建立 dataset 逾時仍未量測。
+  - 後續（DEV-45）：已補驗，見[下文](#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45)。
 - 每種情境只執行一次，各用一份短文件，沒有並行操作。
 
 ### 本卡驗收對照
@@ -614,6 +619,115 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 | `python3 scripts/validate_repository.py` | 通過 | | |
 
 以 `5eb2aa6` 的腳本執行同一份量測測試時，因沒有新演練而在載入階段失敗。最終候選以該 SHA 的 CI 為準。
+
+## 建立 dataset 逾時與解析中斷（VOICE-E2E-TRAVEL-01-DEV-45）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-45`（Owner `Claude2`、Reviewer `Antigravity2`）新增依名稱查詢 dataset 的唯讀入口，並補驗前面列為未量測的建立逾時與解析中斷。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由 Supervisor 在合併後核對並更新缺件說明。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements`，也不是固定候選 `867d35bb` 的驗收證據。**
+
+- 執行：[run 51588685159](https://github.com/ajoe734/travel-ai-platform/actions/runs/51588685159)，手動觸發，SHA `87c0aebbaaecd4390a38d337fac44986f00c7901`。這是量測所屬的最終程式版本，之後的提交只改文件。
+- 附件：`ragflow-live-51588685159-1`，SHA-256 `8040f21eb200f57d9d9edbb8d2484ed47aa7027da999afc025bf3fe5ccc56b7a`，保留至 2027-03-24，未提交到 repo。
+- 二十項必要結果全部通過。秘密掃描比對 14 項，命中 0。容器與磁碟區全數移除。
+- 量測步驟共 13 分 18 秒（上限 70 分鐘），其中新演練 2 分 12 秒。
+
+### 引擎的查詢與建立行為
+
+契約依固定提交 `43ee1ef6` 的原始碼擬定，再由實機確認。讀碼與實測結果一致，產品程式因此沒有在量測後修改。
+
+| 問題 | 原始碼 | 實測結果 |
+| --- | --- | --- |
+| 依名稱查詢存在的 dataset | [`ListByQuery`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/kb.go#L266) 以 `name = ?` 比對 | `code` 0，一筆，識別與建立時相同。嵌入模型顯示為 `BAAI/bge-m3@Builtin`，與建立時相同 |
+| 查詢不存在的名稱 | [`ListDatasets`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/dataset/crud.go#L700) 回傳空清單 | `code` 0，0 筆，**不是錯誤**。這點與依檔名查詢文件不同，後者回 `code` 102 |
+| 同名重複建立 | [`dedupeDatasetName`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/dataset/crud.go#L347) 自動改名 | HTTP 200、`code` 0，另建一個 `ragflow-live-drill-lookup(1)`。原名稱仍只對應原本的 dataset |
+| 只有大小寫不同的名稱 | 由資料庫的比對規則決定，讀碼無法確定 | 引擎回傳一筆，連接器因名稱不完全相同而捨棄，回 `DATASET_NOT_FOUND` |
+| 部分相符的名稱（`ragflow-live`） | 不相符 | 0 筆，沒有取得兩個計分用的 dataset |
+
+以不同的嵌入模型接回時回 `EMBEDDING_MODEL_MISMATCH`，沒有取得識別。
+
+### 建立逾時（真實逾時）
+
+量測端只在建立請求送出前暫停 `ragflow-api`，由真實連線等滿 30 秒（附件標示 `evidence_kind=real_timeout`）。
+
+| 步驟 | 實際結果 |
+| --- | --- |
+| 建立前以同一名稱查詢 | `DATASET_NOT_FOUND` |
+| 建立請求送出時引擎已暫停 | 等滿 30.0 秒後回 `UNKNOWN`／`TIMEOUT` |
+| 暫停期間查詢 | 同樣等滿 30.0 秒後回 `UNKNOWN`／`TIMEOUT`，沒有誤報為查無 |
+| 恢復後取樣 30 秒，共 31 次 | 都是 `DATASET_NOT_FOUND`。**引擎沒有建立** |
+| 依維運手冊另送一次建立 | 成功，回傳的名稱與要求的相同，接著以名稱查得同一個識別 |
+
+第二次建立由量測端依手冊步驟送出，不是連接器自動重送。這項演練沒有登記 dataset；登記與匯入由下一項涵蓋。
+
+### 建立回應遺失與解析中斷（量測端注入）
+
+以下由量測端製造（附件標示 `evidence_kind=injected_by_measurement`），不能當作真實逾時或程序當機的證據。注入之後的請求都由真實引擎處理。
+
+| 情境 | 注入方式 | 已提交紀錄或回傳 | 結果 |
+| --- | --- | --- | --- |
+| 建立 dataset 的回應遺失 | 引擎建立並回 `code` 0 後丟棄回應 | `UNKNOWN`／`TIMEOUT` | 依名稱接回同一個識別並完成登記。匯入一份文件後 `INDEXED` 且可引用。整個情境只送出一次建立請求 |
+| 另一個租戶登記同一個 dataset | 無 | PostgreSQL 回 `UniqueViolation` | 拒絕，該租戶沒有留下登記 |
+| 解析送出後中斷 | 引擎收件後拋出連接器不攔截的例外 | `parse_state=DISPATCHING`、`parse_attempt=1` | 重跑同步先查詢引擎，狀態為 `RUNNING`，回 `PARSE_ALREADY_RUNNING`。之後 `INDEXED` 且可引用，沒有再次送出解析 |
+| 解析送出前中斷 | 不送出請求就拋出同一種例外 | 同上 | 停住。引擎狀態 30 秒內都是 `UNSTART`，重跑同步兩次都回 `PARSE_STATUS_UNCONFIRMED`，紀錄變為 `UNKNOWN`，平台命中 0，沒有重送解析 |
+| 　停住後依維運手冊恢復 | 無 | 第 1 版 `DELETED` | 撤回第 1 版（`withdraw_governance=False`）後，第 2 版 `INDEXED` 且可引用，第 1 版命中 0 |
+
+停住是「不得重送解析」契約的預期結果，與 DEV-44 相同。實機結果沒有與契約不符之處。
+
+### 清理
+
+- 三項 dataset 演練使用專用名稱，排在計分、延遲與隔離之後、還原演練之前，沒有使用計分用的兩個租戶 dataset。
+- 共建立 4 個演練 dataset，全部從引擎刪除，再以名稱查詢確認查無。唯一登記過的一筆已停用；文件紀錄仍參照它，因此不刪除資料列。
+- 正式連接器沒有刪除 dataset 的方法，清理由量測工具直接呼叫 `DELETE /api/v1/datasets`。發生例外時同樣會恢復引擎並清理，由離線測試確認。
+- 之後的還原演練 25 份文件全數恢復，38 題排序無變動。
+
+### 仍未量測的分支
+
+以下分支本次沒有出現，只有離線測試，**不得推定實機通過**。前四項也列在附件的 `unmeasured_branches`。
+
+- 建立逾時後，引擎在恢復時自行完成建立。注入的回應遺失走過同一段程式，但不能代替真實逾時。
+- 引擎拒絕同名建立。
+- 引擎允許同名並存，查詢因此回 `DATASET_NAME_AMBIGUOUS`。
+- 中斷後重跑同步時解析已完成（`PARSE_ALREADY_DONE`）。
+- `DATASET_NOT_EMPTY`，以及清單滿一頁時的 `INCOMPLETE_DATASET_LIST`。
+- 非內建嵌入模型在清單中的顯示名稱。依原始碼會是三段式，與建立時的兩段式不同，連接器會拒絕接回。這項沒有離線以外的證據。
+
+### 新演練的限制
+
+- 30 秒的時限與等待時間都是量測設定，不是正式時限，不能用來決定正式值。
+- 逾時是以暫停容器製造，中斷是以例外模擬，沒有實際終止程序或中斷網路。
+- `resolve_created_dataset` 只能確認名稱唯一、模型相同且沒有文件，不能證明是誰建立的。因此維運手冊要求名稱專屬於單一據點，且建立前先確認查無。
+- 每種情境只執行一次，沒有並行操作。
+
+### 新增項目的驗收對照
+
+離線測試以記憶體資料庫與假引擎執行正式的 `ragflow_sync` 與連接器，只驗證判定；實機結果以上述 run 為準。
+
+| 驗收項 | 實機依據 | 離線測試 |
+| --- | --- | --- |
+| 唯讀查詢能分辨一筆、多筆、查無與未確認 | `drill-dataset-lookup.json`，11 項檢查 | `TestDatasetLookupByName`，含逾時、5xx、授權錯誤與格式錯誤 |
+| 端點列入固定清單且一致 | 不適用 | `test_lookup_endpoint_is_part_of_the_pinned_contract` |
+| 真實建立逾時 | `drill-dataset-create-timeout.json`，7 項檢查 | `test_dataset_create_timeout_drill_*`，兩種結果與 5 種缺陷 |
+| 回應遺失後接回、登記、匯入與引用，只建立一次 | `drill-dataset-create-lost.json`，9 項檢查 | `test_dataset_create_lost_drill_*` |
+| 同名重複建立的實際回應；結果不明確不登記 | `drill-dataset-lookup.json` 的 `duplicate_create` | 改名、拒絕與同名並存三種回應，以及無法接回時不登記 |
+| 名稱不同、模型不符或已由其他租戶登記時拒絕 | `other_case`、`partial_name`、`other_model` 與 `other_tenant_registration` | `test_only_a_unique_empty_dataset_with_the_same_model_is_resolved`、`test_dataset_found_by_name_cannot_be_registered_by_another_tenant` |
+| 解析送出前後中斷，不重送；停住後恢復 | `drill-parse-interrupted.json`，兩種情境共 22 項檢查 | `test_parse_interrupted_drill_*` |
+| 列為必要結果；例外時恢復引擎並清理 | `measurement.json` 的二十項結果 | `test_overall_result_requires_every_drill`、`test_dataset_drills_always_resume_the_engine_and_remove_their_datasets` |
+| 既有十六項未刪除或放寬 | 十六項全部通過：匯入 28 份、故障演練 6 次、跨租戶命中 0 | 以 `5512565` 的測試檔執行新程式，見下方說明 |
+| 語料與標註不變 | 附件記錄的雜湊與前次相同：語料 `ee8cd48d…`、標註 `11fc0ac2…` | `test_supplementary_documents_stay_out_of_the_corpus` |
+
+本機以 Python 3.12.3 執行，沒有略過：
+
+| 命令 | `87c0aeb` | 新測試配 `5512565` 的程式 | `5512565` 的測試配新程式 |
+| --- | --- | --- | --- |
+| `pytest tests/test_ragflow_live_measurement.py` | 289 通過 | 載入階段失敗，沒有新演練 | 257 項中 256 項通過 |
+| `pytest tests/full_v1/source_context/test_ragflow_pin_and_ingestion.py` | 31 通過 | 6 失敗、25 通過 | 25 通過 |
+| `python3 -m unittest tests.full_v1.source_context.test_ragflow_sync_unit` | 43 通過 | 1 失敗、42 通過 | 42 通過 |
+| `python3 scripts/validate_repository.py` | 通過 | | |
+
+- 最後一欄唯一失敗的是列舉演練順序的測試，已改為包含新演練。
+- 比較用的後兩欄都以 `pytest` 執行，包括第三列。
+- `services/source_context/ragflow_sync.py` 查證後不需要修改。
+- 最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 
