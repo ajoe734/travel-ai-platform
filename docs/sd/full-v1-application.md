@@ -88,7 +88,9 @@ F01–F12、V1-AT-013 至 019、028 至 035、UCV-AT-001 至 012 仍須逐項驗
 - `turns` 依已核對的 thread 與 session 提供 agent.run_turn 的 read、model、
   holder 及既有領域 worker 組裝。read 必須於每次交易重建 View，售後另供獨立連線。
   quote_request 提供指定價格及容量來源，KnowledgeRoute 以原 StoreSession 重驗來源並
-  寫入引用。可選的 delivery 在同交易寫入 AI_RESPONSE 並回傳固定嘗試識別與傳輸函式，
+  寫入引用。其 `judge_evidence` 注入 EvidenceJudge，須設定已核准的 client、模型與 `timeout_seconds`。
+  只有 FOUND 會寫入 AI_RESPONSE，且只附支持答案的引用。NO_ANSWER、CONFLICT、UNKNOWN 如實回傳狀態，
+  不寫入主線，判定方式見[知識工具契約](../../specs/full_v1/source_context/knowledge.md#結果及引用)。可選的 delivery 在同交易寫入 AI_RESPONSE 並回傳固定嘗試識別與傳輸函式，
   submit_customer_reply 在交易外投遞，查核沿用同一 attempt。未綁定外部投遞的回覆
   不會標為已送達。操作復原見[開發驗證](../operations/full-v1-dev.md)。
 

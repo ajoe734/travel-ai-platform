@@ -4,15 +4,25 @@
 ``RagflowRetrievalConnector.retrieve`` 及 connector 的 citation projection；只有
 RAGFlow HTTP transport 與其輸入資料是合成的。它不是實際 RAGFlow 服務驗收。
 """
+from contextlib import nullcontext
 from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
 
 from connectors.mocks.account import MockAccount
 from connectors.mocks.experience_reservation import ExperienceReservationMock
 from connectors.mocks.services import Offer, SupplierMock
 from connectors.ragflow import ServerRetrievalScope
+from services.application import threads
+from services.application.http import Application, AuthenticatedContext, StaticSessionResolver
+from services.application.thread_channels import KnowledgeRoute
+from services.conversations import agent, knowledge
 from services.conversations.knowledge import KnowledgeAccess, search
 from services.fulfillment.quote_availability import Product, Source, read_inventory, read_offer
+from services.source_context.knowledge import EvidenceVerdict
 from services.source_context.model import Question, resolve
+from tests.full_v1.application.test_http_entrypoint import call
 from tests.full_v1.contracts.test_thread_scope import BINDING, LEASE, LINK, NOW
 from tests.full_v1.source_context.test_ragflow_retrieval import (
     FakeMappingStore,
@@ -28,6 +38,15 @@ from tests.full_v1.source_context.test_ragflow_retrieval import (
 
 
 REQUEST = {"tool": "knowledge.search", "query": "入住政策是什麼？"}
+
+
+def judged(status, *supports):
+    """取代內容判定。supports 為本輪片段序號，從 1 起算。"""
+    return lambda _query, _result, *, deadline=None: EvidenceVerdict(status, supports)
+
+
+def accept_all(_query, result, *, deadline=None):
+    return EvidenceVerdict("FOUND", tuple(range(1, len(result["citations"]) + 1)))
 
 
 def _for_tenant(value, tenant_id):
@@ -65,7 +84,7 @@ def _search(accesses, connector):
         current=lambda: next(iterator),
         scope_factory=ServerRetrievalScope,
         retrieve=connector.retrieve,
-        allow_evidence=lambda _query, _result: True,
+        judge_evidence=accept_all,
     )
 
 
@@ -207,3 +226,70 @@ def test_live_transaction_question_skips_retrieval_and_keeps_designated_source_r
     assert read_inventory(
         inventory_connector, TENANT_A, product, NOW, "2026-12-21T12:00:00Z"
     ).data["latest-session"]["capacity"] == 4
+
+
+def _voice_result(access, connector, judge):
+    context = dict(binding=access.binding)
+    tools = knowledge.read_tools(current=lambda: (context, access.now), quote_request=None,
+                                 knowledge_access=lambda: access, connector=connector, judge_evidence=judge)
+    return tools(context, REQUEST)["result"]
+
+
+def _text_turn(monkeypatch, access, connector, judge):
+    """走正式 HTTP、run_turn 與 ReadTools。授權快照、登入與主線寫入為替身，回傳 HTTP 結果與寫入內容。"""
+    b, written = access.binding, []
+    user = AuthenticatedContext(b["tenant_id"], dict(actor_kind="EMPLOYEE", actor_id="synthetic"),
+                                "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    ctx = SimpleNamespace(tenant=user.tenant_id, actor="synthetic", conn=object())
+
+    def append(_ctx, *, turn, event, **_):
+        written.append((event["event_id"], turn["result"]["citations"]))
+        return "CREATED"
+
+    monkeypatch.setattr(threads.full_v1, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(threads.repository, "scope", lambda conn: (user.tenant_id, "MOCK"))
+    monkeypatch.setattr(agent, "_snapshot", lambda conn, read: (
+        read(conn), dict(binding=b), SimpleNamespace(now=access.now)))
+    monkeypatch.setattr(knowledge, "session_access", lambda *a, **kw: access)
+    monkeypatch.setattr(knowledge, "append_response", append)
+    source = SimpleNamespace(retrieve=connector.retrieve, selected=None,
+                             session=SimpleNamespace(command=lambda selected: nullcontext(ctx)))
+    route = dict(read=lambda conn: agent.View(b, [], [], []), model=lambda _: REQUEST, holder="test",
+                 knowledge=KnowledgeRoute(source, "transfer", judge, lambda ctx, turn: dict(event_id="answer")))
+    runtime = threads.ThreadRuntime(lambda: nullcontext(object()), lambda *_: True, "MOCK", turns=lambda *_: route)
+    app = Application(sessions=StaticSessionResolver({"merchant": user}), workbench=None, threads=runtime)
+    status, body, _ = call(app, "POST", f"/v1/threads/{b['thread']['id']}/turn",
+                           body=dict(session_id=b["session"]["id"]))
+    assert status == 200
+    return body, written
+
+
+@pytest.mark.parametrize("verdict,kept", [
+    (("FOUND", 2), ["入住時間為下午三點。"]), (("NO_ANSWER",), []), (("CONFLICT",), []), (("UNKNOWN",), [])])
+def test_text_and_voice_report_the_same_verdict(monkeypatch, verdict, kept):
+    """片段都已通過來源核對，結論仍取決於整組片段能否回答問題。"""
+    results = {}
+    for channel in ("LINE", "VOICE"):
+        mapping = _make_mapping(channel=channel)
+        chunks = [_make_chunk(mapping, chunk_id=f"c-{i}", content=text)
+                  for i, text in enumerate(("停車場在地下一樓。", "入住時間為下午三點。"))]
+        connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response(chunks)))
+        args = _access(mapping, channel=channel), connector, judged(*verdict)
+        if channel == "VOICE":
+            result = _voice_result(*args)
+            results[channel] = result["status"], [c["chunk"] for c in result["citations"]]
+            continue
+        body, written = _text_turn(monkeypatch, *args)
+        # 沒有答案時不寫入 AI_RESPONSE。
+        assert len(written) == (body["status"] == "FOUND")
+        assert body == (dict(status="FOUND", event_id="answer") if written
+                        else dict(status=body["status"], tool="knowledge.search"))
+        results[channel] = body["status"], [c["chunk"] for _, items in written for c in items]
+    assert results == dict.fromkeys(("LINE", "VOICE"), (verdict[0], kept))
+
+
+def test_text_reports_no_answer_when_nothing_is_retrieved(monkeypatch):
+    mapping = _make_mapping(channel="LINE")
+    connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response([])))
+    body, written = _text_turn(monkeypatch, _access(mapping, channel="LINE"), connector, judged("FOUND", 1))
+    assert (body, written) == (dict(status="NO_ANSWER", tool="knowledge.search"), [])

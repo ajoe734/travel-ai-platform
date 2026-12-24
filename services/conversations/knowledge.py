@@ -38,13 +38,13 @@ class KnowledgeAccess:
                     purpose=purpose, visibility=self.visibility)
 
 
-def read_tools(*, current, quote_request, knowledge_access, connector, allow_evidence):
+def read_tools(*, current, quote_request, knowledge_access, connector, judge_evidence):
     """注入 agent.run_turn 的 read_tool，保留原 session binding 與正式報價路徑。"""
     from services.execution.travel_tools import ReadTools
 
     return ReadTools(current, quote_request, knowledge_access,
                      dict(scope_factory=ServerRetrievalScope, retrieve=connector.retrieve,
-                          allow_evidence=allow_evidence))
+                          judge_evidence=judge_evidence))
 
 
 def session_access(ctx, *, read, retrieval, predicate):

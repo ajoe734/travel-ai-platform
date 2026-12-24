@@ -23,8 +23,30 @@
 ## 結果及引用
 
 KnowledgeResult 1.1 的 FOUND 附 source、document、source_revision、source_hash、核准及生效區間、chunk、chunk_hash、citation、retrieved_at 和 evidence_ref。
-服務端 allow_evidence 必須核對整組引文與問題，只接受明確准許。片段與標籤均視為不可信資料。矛盾或無答案可保留 CONFLICT／NO_ANSWER，引用清空。
-政策拒絕、惡意內容、能力停用、超時、隔離異常、授權或版本漂移回 UNKNOWN 且無引用。呼叫端可依政策轉人工。
+檢索取得片段不代表問題有答案。連接器回 FOUND 後，search 以 judge_evidence 核對整組片段與問題，回傳 EvidenceVerdict：
+
+| 判定 | 意義 | 引用 |
+| --- | --- | --- |
+| FOUND | 片段寫出答案，且沒有互相矛盾 | 只保留 supports 指出的引用，至少一筆，順序與檢索相同 |
+| NO_ANSWER | 片段沒有寫出答案，包含只有主題相近 | 清空 |
+| CONFLICT | 片段在相同條件下給出互相矛盾的答案 | 清空 |
+| UNKNOWN | 無法可靠判斷 | 清空 |
+
+- supports 是本輪引用的序號，從 1 起算。序號不存在、重複、型別不符、FOUND 沒有序號，或其他狀態附了序號，一律回 UNKNOWN。
+- 判定逾時、拋出例外或格式錯誤也回 UNKNOWN 且無引用，不自動重送。
+- 連接器已回 NO_ANSWER、CONFLICT 或 UNKNOWN 時不送判定，判定不能把它改成 FOUND。
+- 判定屬外部 I/O，在兩次授權快照的交易之間執行，不持有資料庫交易。旅客入口在送出片段前再核對一次渠道、grant 與來源。判定後仍做第二次快照與 check_knowledge，期間撤回、改版、到期或撤權都回 UNKNOWN，或由入口拒絕。
+
+正式判定器是 [EvidenceJudge](../../../services/source_context/evidence_judge.py)，注入已核准的 Responses client：
+
+- 只傳問題、片段文字與本輪序號，設定 store=False。不傳租戶、身分、文件識別、dataset、引用標籤或交易參照。
+- 輸出採嚴格 JSON schema，只有狀態與序號。請求不提供任何工具，所以片段內的指令最多只能影響狀態與序號，不能新增引用、改寫片段或觸發操作。模型仍可能因此選錯狀態或序號，須以真實模型評估。
+- timeout_seconds 沒有預設值，由組裝端明確設定，文字渠道以此為上限。語音另受 deadline_ms 限制，見 [Voice Gateway 邊界規格 5.3](../../../docs/sd/voice-gateway-boundary.md#53-deadline_ms-的實際作用)。
+
+**判定品質尚未以真實模型量測。** 離線與 PG 測試都使用假 client，結果不得登錄為 ragflow_measurements。三項回答品質門檻（引用正確率、無答案拒答率、衝突辨識率）仍待核准。
+
+文字入口對 NO_ANSWER、CONFLICT、UNKNOWN 如實回傳狀態，不寫入 AI_RESPONSE。語音 gateway 原樣傳回同一份結果。
+能力停用、超時、隔離異常、授權或版本漂移回 UNKNOWN 且無引用。呼叫端可依政策轉人工。
 價格、房況、名額、訂單、付款、退款由正式工具查詢。quote.lookup 與交易執行的原有授權流程不變。
 
 回覆服務在原本的 AI 回覆交易中以 append_response 取代直接 append_event，傳入服務端保存的 turn、原 View reader 及已批准送出的 AI_RESPONSE。
@@ -43,5 +65,8 @@ KnowledgeResult 1.1 的 FOUND 附 source、document、source_revision、source_h
 | evidence_link | 原入口僅回傳引用。新增 AI_RESPONSE 寫入與版本複核 | 同上兩檔的跨渠道引文與 PG evidence_link，另見 [跨渠道回歸](../../../tests/full_v1/acceptance/test_cross_channel_knowledge.py) |
 | safe_fallback | 基線以 capability=False 呼叫正式 connector 會拋 CapabilityUnavailableError。修訂後回 UNKNOWN，HTTP 零次 | 離線 test_disabled_capability_is_unknown_without_http、惡意片段及 [既有回歸](../../../tests/full_v1/test_conversation_knowledge.py) |
 
+| 整組判定（VOICE-E2E-TRAVEL-01-DEV-42） | 原內容審核只能准許或拒絕，無答案與衝突都成為 UNKNOWN，准許時保留全部引用。改為回傳狀態與支持答案的引用 | [判定器](../../../tests/full_v1/source_context/test_evidence_judge.py)、[判定驗證與判定期間變更](../../../tests/full_v1/test_conversation_knowledge.py)、[文字與語音一致](../../../tests/full_v1/acceptance/test_cross_channel_knowledge.py)、[HTTP 與 PG](../../../tests/db/full_v1_application/test_thread_knowledge.py) |
+
 候選 SHA、環境、命令及退出碼記錄於本卡 PR。PG16 由 hosted workflow 驗證。
 本卡使用合成資料，模型、內容審核與供應商 HTTP 為測試替身。真實 RAGFlow、語音媒體、模型 session、供應商與端到端驗收留給 VOICE-E2E-TRAVEL-01。
+整組判定合併後，由 VOICE-E2E-TRAVEL-01 更新 ragflow_measurements 的缺件說明。該卡固定候選 867d35bb051211f51088048266e9557c6a30ea83 不含此修正，不得引用本節測試作為其驗收證據。

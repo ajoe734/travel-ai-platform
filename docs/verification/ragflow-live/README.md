@@ -100,6 +100,7 @@
 以下都在本卡可修改的檔案之外，交原卡 `VOICE-E2E-TRAVEL-01` 分派。
 
 1. **無答案的問句仍回傳 `FOUND`。** 4 題各取得 15 筆片段，最高相似度 0.317，高於部分可回答問句的 0.238，所以調整相似度門檻無法區分。回答層不能把 `FOUND` 當成有答案。
+   - 後續（DEV-42）：`knowledge.search` 已改為先判定整組片段能否回答問題，再回報 `FOUND`、`NO_ANSWER`、`CONFLICT` 或 `UNKNOWN`，見[知識工具契約](../../../specs/full_v1/source_context/knowledge.md#結果及引用)。只以假模型 client 驗證，沒有重跑實機量測，本頁數值不變。判定品質仍未量測，結果不得登錄為 `ragflow_measurements`，三項回答品質門檻仍待核准。
 2. **`docker-compose.isolated.yml` 對宿主發布的 `9380` 連不上。** 實測 `published_port_reachable=false`。該檔只使用 `internal: true` 網路，研判是 Docker 不對這類網路發布連接埠。量測改以固定容器位址連線。正式部署前須決定 Travel API 的連線路徑。
    - 後續（DEV-33）：已修正，宿主可從 `127.0.0.1:9380` 連入，量測也改走此埠，見[下節](#連線路徑與重啟原因voice-e2e-travel-01-dev-33)。
 3. **更新後，舊版文件仍留在引擎內。** 平台不會引用，但 `sync_source_document` 不會自動刪除。依程式可另以 `withdraw_source_document(..., withdraw_governance=False)` 清除，本次未驗證。

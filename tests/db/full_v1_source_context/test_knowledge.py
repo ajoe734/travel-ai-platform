@@ -1,4 +1,5 @@
-"""Hosted PG16，使用正式同步、授權、Agent、主線與 RLS，僅模擬引擎 HTTP、模型與內容審核。"""
+"""Hosted PG16，使用正式同步、授權、Agent、主線與 RLS，僅模擬引擎 HTTP、模型與內容判定。"""
+from dataclasses import replace
 from hashlib import sha256
 
 import pytest
@@ -8,12 +9,13 @@ from db.repository import conversation_repository as threads
 from db.repository.full_v1 import thread_scope
 from services.conversations import agent, knowledge
 from services.source_context import ragflow_sync as sync
-from services.source_context.knowledge import RegisteredRetrieval, WorkPolicy, search_work
+from services.source_context.knowledge import EvidenceVerdict, RegisteredRetrieval, WorkPolicy, search_work
 from tests.db.full_v1_schema.test_thread import END, grant, inbound, ref, room, uid
 from tests.db.full_v1_source_context.test_ragflow_isolation import (
     EFF_FROM, EFF_UNTIL, _FakeRetrievalTransport, _FakeSyncTransport, _bound_cfg, _boundary,
     _remote_doc, _ret_ok, _seed_source, _seed_sync_approval, _sync_ok, install, stores,
 )
+from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all
 
 REQUEST = dict(tool="knowledge.search", query="幾點入住？")
 
@@ -50,18 +52,21 @@ def indexed(session, selected, x, visibility):
                                default_read_capability(), "room-deluxe", "zh-TW")
 
 
-def test_work_internal_scope_and_foreign_case(stores):
-    session, x, other, _ = stores
-    selected = session.switch(x["store"])
-    retrieval = indexed(session, selected, x, "internal")
-
+def internal_policy(x, retrieval):
     def authorize(ctx, case, work, query):
         scope = ServerRetrievalScope(tenant_id=ctx.tenant, store=ref(x, ctx.tenant), actor_role=ctx.role,
                                      purpose="POLICY", channel="LINE", visibility="internal", predicate="description")
         return WorkPolicy("LINE", "POLICY", "internal", "description", retrieval.active_mappings(ctx, scope))
 
-    args = dict(session=session, selected=selected, work_id=x["work"], authorize=authorize,
-                connector=retrieval, allow_evidence=lambda *_: True)
+    return authorize
+
+
+def test_work_internal_scope_and_foreign_case(stores):
+    session, x, other, _ = stores
+    selected = session.switch(x["store"])
+    retrieval = indexed(session, selected, x, "internal")
+    args = dict(session=session, selected=selected, work_id=x["work"], authorize=internal_policy(x, retrieval),
+                connector=retrieval, judge_evidence=accept_all)
     assert search_work(REQUEST, case_id=other["case"], **args)["status"] == "UNKNOWN"
     assert not retrieval.transport.requests
     result = search_work(REQUEST, case_id=x["case"], **args)
@@ -69,6 +74,43 @@ def test_work_internal_scope_and_foreign_case(stores):
     session.switch(other["store"])
     assert search_work(REQUEST, case_id=x["case"], **args)["status"] == "UNKNOWN"
     assert len(retrieval.transport.requests) == 1
+
+
+def test_work_verdict_runs_outside_transactions_and_rechecks_source(stores):
+    """判定時不持有資料庫交易。判定期間來源撤回，結果不得為有答案。"""
+    from services.data_governance import access as governance
+
+    session, x, _, _ = stores
+    selected = session.switch(x["store"])
+    retrieval = indexed(session, selected, x, "internal")
+    answer = retrieval.transport._responses[0]
+    retrieval = replace(retrieval, transport=_FakeRetrievalTransport([answer] * 4))
+    states = []
+
+    def ask(verdict, during=lambda evidence: None):
+        def judge(query, evidence):
+            states.append(session.conn.info.transaction_status.name)
+            during(evidence)
+            return verdict
+
+        result = search_work(REQUEST, case_id=x["case"], session=session, selected=selected, work_id=x["work"],
+                             authorize=internal_policy(x, retrieval), connector=retrieval, judge_evidence=judge)
+        return result["status"], len(result["citations"])
+
+    withdrawn = []
+
+    def withdraw(evidence):
+        source = evidence["citations"][0]["mapping"]["source"]["id"]
+        with session.command(selected) as ctx:
+            revision, = ctx.conn.execute("SELECT max(revision) FROM source_version WHERE tenant_id=%s AND id=%s",
+                                         (ctx.tenant, source)).fetchone()
+            withdrawn.append(governance.withdraw(ctx, source, "internal_note", revision=revision, reason="synthetic"))
+
+    assert ask(EvidenceVerdict("NO_ANSWER")) == ("NO_ANSWER", 0)
+    assert ask(EvidenceVerdict("CONFLICT")) == ("CONFLICT", 0)
+    assert ask(EvidenceVerdict("FOUND", (1,))) == ("FOUND", 1)
+    assert ask(EvidenceVerdict("FOUND", (1,)), withdraw) == ("UNKNOWN", 0)
+    assert len(withdrawn) == 1 and states == ["IDLE"] * 4
 
 
 def test_agent_response_reuses_verified_evidence(stores):
@@ -118,7 +160,7 @@ def test_agent_response_reuses_verified_evidence(stores):
             yield ctx.conn
 
     tools = knowledge.read_tools(current=current, quote_request=None, knowledge_access=access,
-                                 connector=retrieval, allow_evidence=lambda *_: True)
+                                 connector=retrieval, judge_evidence=accept_all)
     turn = agent.run_turn(transaction=transaction, read=read, model=lambda _: REQUEST, holder=None, read_tool=tools)
     item, = turn["result"]["citations"]
     answer = dict(inbound(x, sid, 2), event_type="AI_RESPONSE", owner_epoch=1,

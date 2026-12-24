@@ -1,7 +1,9 @@
 """Hosted PG only. WebRTC handshake capabilities here are synthetic, never carrier evidence."""
 from contextlib import contextmanager
 from dataclasses import replace
+import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import psycopg
@@ -538,19 +540,21 @@ def voice_document(session, selected, x):
 
 
 def test_deadline_covers_authorization_and_database_reads(merchant_stores):
-    """授權、來源與會話讀自 PG。截止點計入這些交易，並保留檢索後的撤回核對。"""
+    """授權、來源與會話讀自 PG。截止點計入這些交易與內容判定，並保留檢索後的撤回核對。"""
     from connectors.ragflow import RagflowTimeoutError, default_read_capability
     from db.repository import conversation_repository as threads
     from db.repository.full_v1 import thread_scope
     from services.conversations import agent, knowledge
     from services.data_governance import access as governance
+    from services.source_context.evidence_judge import EvidenceJudge
     from services.source_context.knowledge import RegisteredRetrieval
+    from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all, judged
 
     session, x, _, _ = merchant_stores
     tenant = x["store"]
     selected = session.switch(tenant)
     config, (source, revision), chunk = voice_document(session, selected, x)
-    state = SimpleNamespace(delay=0, answer=None, requests=[])
+    state = SimpleNamespace(delay=0, answer=None, requests=[], judge=accept_all)
 
     def send_to_engine(request):
         state.requests.append(request)
@@ -609,7 +613,7 @@ def test_deadline_covers_authorization_and_database_reads(merchant_stores):
             return context, identity.now
 
     tools = knowledge.read_tools(current=current, quote_request=None, knowledge_access=access,
-                                 connector=retrieval, allow_evidence=lambda *_: True)
+                                 connector=retrieval, judge_evidence=lambda *args, **kw: state.judge(*args, **kw))
     route = VoiceRoute(TrustedVoiceBinding(tenant, thread, conversation, account, conversation, x["case"], sid), sid,
                        link["identity"]["subject"]["id"], link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
                        VerificationTier.CONTRACT_UNIT)
@@ -633,5 +637,19 @@ def test_deadline_covers_authorization_and_database_reads(merchant_stores):
     assert (status, citations) == ("UNKNOWN", 0) and 0 < timeout <= 2.6
     assert ask(4, 300, found, delay=0.2) == ("UNKNOWN", 0, [])
     assert ask(5, 30000, found) == ("FOUND", 1, [config.timeout_seconds])
-    status, citations, sent = ask(6, 3000, withdrawn)
+    for index, status in enumerate(("NO_ANSWER", "CONFLICT"), 6):
+        state.judge = judged(status)
+        assert ask(index, 30000, found) == (status, 0, [config.timeout_seconds])
+    # 引擎回應時截止點已過，仍重讀來源，但不送出判定。
+    client = Mock()
+
+    def slow():
+        time.sleep(0.6)
+        return found()
+
+    state.judge = EvidenceJudge(client, "synthetic", 5.0)
+    status, citations, sent = ask(8, 600, slow)
+    assert (status, citations, len(sent), client.mock_calls) == ("UNKNOWN", 0, 1, [])
+    state.judge = accept_all
+    status, citations, sent = ask(9, 3000, withdrawn)
     assert status != "FOUND" and citations == 0 and len(sent) == 1
