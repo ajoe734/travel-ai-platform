@@ -35,7 +35,7 @@ import time
 from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 import zipfile
 
@@ -50,6 +50,7 @@ from connectors.ragflow import (  # noqa: E402
     TenantInstanceBoundary,
     UrllibRagflowTransport,
     UrllibSyncTransport,
+    build_remote_document_name,
     validate_compose_file_pins,
 )
 from connectors.ragflow.pin import NoRedirectHandler  # noqa: E402
@@ -115,10 +116,60 @@ REJECTED_UPLOAD_DOCUMENT = {
     "key": "north/drill-unsupported", "tenant": "north", "format": "bin", "language": "zh-TW",
     "title": "晴嵐山莊 不支援格式的檔案", "paragraphs": ["此檔案只用來確認引擎會拒絕不支援的副檔名。"],
 }
-SUPPLEMENTARY_DOCUMENTS = (WITHDRAWAL_TIMEOUT_DRILL["document"], REJECTED_UPLOAD_DOCUMENT)
+
+
+def _drill(name: str, title: str, query: str, *paragraphs: str) -> dict[str, Any]:
+    return {"query": query, "document": {
+        "key": f"north/drill-{name}", "tenant": "north", "format": "html", "language": "zh-TW",
+        "title": f"晴嵐山莊 {title}", "paragraphs": list(paragraphs)}}
+
+
+DELETE_TIMEOUT_DRILL = _drill(
+    "laundry", "自助洗衣房使用說明", "自助洗衣房每次洗衣要多少錢？",
+    "自助洗衣房位於地下一樓，每次洗衣收費六十元，烘乾每三十分鐘四十元。", "洗衣房於晚間十一點關閉，請提前一小時投幣。")
+UPLOAD_TIMEOUT_DRILL = _drill(
+    "library", "圖書閱覽室借閱規則", "圖書閱覽室的書可以借幾天？",
+    "圖書閱覽室位於二樓，每位住客可借閱三本書，借期為兩天。", "書籍須於退房前歸還閱覽室櫃檯。")
+# 各情境使用不同文件。``received`` 是該故障下引擎應有的收件結果，``resync`` 表示撤回前先重跑同步。
+UPLOAD_OUTCOME_DRILLS = {
+    "response_lost_then_resync": {
+        "fault": "response_discarded", "received": True, "resync": True, "upload_state": "UNKNOWN",
+        **_drill("bicycle", "自行車租借辦法", "租借自行車的押金是多少？",
+                 "自行車每小時租金一百元，押金五百元，須出示證件。", "租借時間為上午八點至下午六點，逾時歸還加收一小時租金。")},
+    "response_lost_then_withdraw": {
+        "fault": "response_discarded", "received": True, "resync": False, "upload_state": "UNKNOWN",
+        **_drill("pottery", "陶藝教室課程說明", "陶藝教室的作品多久可以寄出？",
+                 "陶藝教室每週六下午兩點開課，課程長度九十分鐘。", "作品燒製需三週，完成後以宅配寄出。")},
+    "caller_interrupted_then_resync": {
+        "fault": "caller_interrupted", "received": True, "resync": True, "upload_state": "DISPATCHING",
+        **_drill("campfire", "營火晚會活動須知", "營火晚會在哪裡集合？",
+                 "營火晚會於每週五晚間八點舉行，集合地點為後山草坪。", "強風或下雨時改為室內說故事活動。")},
+    "never_received": {
+        "fault": "request_withheld", "received": False, "resync": True, "upload_state": "UNKNOWN",
+        **_drill("karaoke", "歌唱包廂預約規定", "歌唱包廂最多可以坐幾個人？",
+                 "歌唱包廂每間最多容納八人，須於前一日預約。", "包廂使用時間為下午一點至晚間十點。")},
+}
+SUPPLEMENTARY_DOCUMENTS = (
+    WITHDRAWAL_TIMEOUT_DRILL["document"], REJECTED_UPLOAD_DOCUMENT, DELETE_TIMEOUT_DRILL["document"],
+    UPLOAD_TIMEOUT_DRILL["document"], *(item["document"] for item in UPLOAD_OUTCOME_DRILLS.values()))
 UNSUPPORTED_FILE_MESSAGE = "This type of file has not been supported yet!"
 REQUIRED_RESULTS = ("ingestion", "scoring", "isolation", "drill-update", "drill-withdrawal", "drill-outage",
-                    "drill-withdrawal-timeout", "drill-rejected-upload", "drill-restore")
+                    "drill-withdrawal-timeout", "drill-rejected-upload", "drill-delete-timeout",
+                    "drill-upload-timeout", "drill-upload-unknown", "drill-restore")
+SYNC_TIMEOUT_SECONDS = 30.0
+# 只為縮短量測時間，不是正式時限。正式預設為 120 秒。
+MEASURED_UPLOAD_TIMEOUT_SECONDS = 10.0
+# 暫停期間收到的上傳可能在恢復後才執行。超過此時間仍查無文件，才判定引擎沒有收件。
+UPLOAD_SETTLE_SECONDS = 30.0
+DOCUMENTS_PATH = "/api/v1/datasets/{dataset}/documents"
+UPLOAD_REQUEST = ("POST", DOCUMENTS_PATH)
+DELETE_REQUEST = ("DELETE", DOCUMENTS_PATH)
+DISABLE_REQUEST = ("PATCH", DOCUMENTS_PATH + "/{document}")
+NAME_QUERY_REQUEST = ("GET", DOCUMENTS_PATH + "?name")
+PARSE_REQUEST = ("POST", "/api/v1/datasets/{dataset}/chunks")
+# 證據分兩類：真實連線等到逾時，或由量測端製造的結果。兩者不得互相代替。
+REAL_TIMEOUT = "real_timeout"
+INJECTED = "injected_by_measurement"
 
 
 class MeasurementError(RuntimeError):
@@ -1006,6 +1057,94 @@ class MissingDatasetTransport(RecordingRetrievalTransport):
         return super().send(replace(request, body={**request.body, "dataset_ids": [uuid4().hex]}))
 
 
+class CallerInterrupted(Exception):
+    """模擬呼叫端在請求送出後中斷。不是 ``OSError``，因此連接器不會攔截。"""
+
+
+def request_kind(request: Any) -> tuple[str, str]:
+    """請求方法與路徑類別。識別碼與查詢值都不保留。"""
+    url = urlsplit(request.url)
+    path = re.sub(r"(/datasets/)[^/]+", r"\1{dataset}", url.path)
+    path = re.sub(r"(/documents/)[^/]+", r"\1{document}", path)
+    return request.method, path + ("?" + "&".join(sorted(parse_qs(url.query))) if url.query else "")
+
+
+def engine_code(body: Any) -> Any:
+    """引擎回應的 ``code``。內容無法解析時為 ``None``。"""
+    try:
+        return json.loads(body)["code"]
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def _discard_response(forward: Callable[[], Any]) -> Any:
+    forward()
+    raise TimeoutError("量測端丟棄回應")
+
+
+def _withhold_request(_forward: Callable[[], Any]) -> Any:
+    raise TimeoutError("量測端沒有送出請求")
+
+
+def _interrupt_caller(forward: Callable[[], Any]) -> Any:
+    forward()
+    raise CallerInterrupted("量測端中止呼叫")
+
+
+INJECTED_FAULTS = {"response_discarded": _discard_response, "request_withheld": _withhold_request,
+                   "caller_interrupted": _interrupt_caller}
+
+
+class SyncFaultTransport:
+    """包住正式同步傳輸，只對第一個符合 ``target`` 的請求執行 ``action``，其餘原樣轉送。
+
+    每次請求只記錄方法、路徑類別、是否送出、耗時、HTTP 狀態與引擎 ``code``，不記錄標頭、內容、識別碼或憑證。
+    """
+
+    def __init__(self, target: tuple[str, str], fault: str, action: Callable[[Callable[[], Any]], Any]) -> None:
+        self._inner = UrllibSyncTransport()
+        self._target, self._fault, self._action = target, fault, action
+        self.calls: list[dict[str, Any]] = []
+
+    def send(self, request: Any) -> Any:
+        kind = request_kind(request)
+        call: dict[str, Any] = {"method": kind[0], "path": kind[1], "sent": False}
+        inject = kind == self._target and not self.faults()
+        if inject:
+            call["fault"] = self._fault
+        self.calls.append(call)
+
+        def forward() -> Any:
+            call["sent"] = True
+            started = time.monotonic()
+            try:
+                response = self._inner.send(request)
+            finally:
+                call["seconds"] = round(time.monotonic() - started, 1)
+            call.update(http_status=response.status_code, code=engine_code(response.body))
+            return response
+
+        try:
+            return self._action(forward) if inject else forward()
+        except Exception as exc:
+            call["error"] = type(exc).__name__
+            raise
+
+    def faults(self) -> list[str]:
+        return [call["fault"] for call in self.calls if "fault" in call]
+
+    def matching(self, kind: tuple[str, str]) -> list[dict[str, Any]]:
+        return [call for call in self.calls if (call["method"], call["path"]) == kind]
+
+    def evidence(self) -> dict[str, Any]:
+        counts: dict[str, dict[str, int]] = {}
+        for call in self.calls:
+            row = counts.setdefault(f"{call['method']} {call['path']}", {"attempted": 0, "sent": 0})
+            row["attempted"] += 1
+            row["sent"] += call["sent"]
+        return {"request_counts": counts, "requests": [dict(call) for call in self.calls]}
+
+
 def wire_facts(body: Any, secret_values: Sequence[str] = ()) -> dict[str, Any]:
     """未經平台過濾的原始回應中，各片段所屬的 dataset 與文件。引擎回報錯誤時另記去識別的訊息。"""
     try:
@@ -1046,6 +1185,7 @@ class Travel:
         self.key_by_source = {source_uuid(key): key for key in self.documents}
         self.datasets: dict[str, str] = {}
         self.remote_ids: dict[tuple[str, int], str] = {}
+        self.approvals: dict[tuple[str, int], str] = {}
         self.stores: dict[str, dict[str, str]] = {}
         now = datetime.now(timezone.utc)
         self.effective_from = now - timedelta(hours=2)
@@ -1101,13 +1241,14 @@ class Travel:
             raise MeasurementError("未知的憑證參照")
         return self.state.secrets()["RAGFLOW_API_KEY"]
 
-    def connector(self, tenant: str) -> RagflowIngestionConnector:
+    def connector(self, tenant: str, *, transport: Any = None, **limits: float) -> RagflowIngestionConnector:
         from services.source_context import ragflow_sync
 
         with self.command(tenant) as (ctx, _):
             return ragflow_sync.create_ingestion_connector(
                 ctx, instance_id=INSTANCE_ID, dataset_id=self.datasets[tenant],
-                credential_resolver=self._resolver, transport=UrllibSyncTransport(), timeout_seconds=30.0,
+                credential_resolver=self._resolver, transport=transport or UrllibSyncTransport(),
+                timeout_seconds=SYNC_TIMEOUT_SECONDS, **limits,
             )
 
     def register_dataset(self, tenant: str) -> None:
@@ -1186,22 +1327,33 @@ class Travel:
             "effective_until": self.effective_until,
         }
 
-    def ingest(self, document: Mapping[str, Any], *, revision: int = 1,
-               before_sync: Callable[[], None] | None = None, timeout: float = 240) -> dict[str, Any]:
-        """登記來源與批准後同步，輪詢正式對帳直到可引用。索引延遲自同步開始起算。"""
-        from services.source_context import ragflow_sync
-
+    @staticmethod
+    def _payload(document: Mapping[str, Any]) -> DocumentPayload:
         content = build_document(document)
-        payload = DocumentPayload(
+        return DocumentPayload(
             document_name=f"{document['key'].split('/')[1]}.{document['format']}", source_uri=source_uri(document),
             source_hash=sha256(content).hexdigest(), content_bytes=content,
             content_type=CONTENT_TYPES[document["format"]],
         )
-        approval_id = self._record_and_approve(document, payload, revision)
+
+    def ingest(self, document: Mapping[str, Any], *, revision: int = 1,
+               before_sync: Callable[[], None] | None = None, timeout: float = 240,
+               connector: RagflowIngestionConnector | None = None) -> dict[str, Any]:
+        """登記來源與批准後同步，輪詢正式對帳直到可引用。索引延遲自同步開始起算。"""
+        self.approvals[document["key"], revision] = self._record_and_approve(
+            document, self._payload(document), revision)
         if before_sync:
             before_sync()
+        return self.sync(document, revision=revision, timeout=timeout, connector=connector)
+
+    def sync(self, document: Mapping[str, Any], *, revision: int = 1, timeout: float = 240,
+             connector: RagflowIngestionConnector | None = None) -> dict[str, Any]:
+        """以已登記的來源與同一筆批准執行正式同步。重跑時參數完全相同。"""
+        from services.source_context import ragflow_sync
+
+        payload, approval_id = self._payload(document), self.approvals[document["key"], revision]
         tenant = document["tenant"]
-        connector = self.connector(tenant)
+        connector = connector or self.connector(tenant)
         scope = self.session.switch(self.stores[tenant]["store"])
         started = time.monotonic()
         synced = ragflow_sync.sync_source_document(
@@ -1210,7 +1362,7 @@ class Travel:
         )
         row = {
             "document": document["key"], "revision": revision, "format": document["format"],
-            "language": document["language"], "bytes": len(content), "source_hash": payload.source_hash,
+            "language": document["language"], "bytes": payload.content_size, "source_hash": payload.source_hash,
             "sync_status": synced["status"], "upload_state": synced["upload_state"],
             "sync_reason": engine_message(synced["reason"], self.state.secret_values()),
         }
@@ -1264,12 +1416,13 @@ class Travel:
             ],
         }
 
-    def withdraw(self, document_key: str, revision: int = 1, *, withdraw_governance: bool = True) -> dict[str, Any]:
+    def withdraw(self, document_key: str, revision: int = 1, *, withdraw_governance: bool = True,
+                 connector: RagflowIngestionConnector | None = None) -> dict[str, Any]:
         """正式撤回。清除被取代的舊版次時須帶 ``withdraw_governance=False``。"""
         from services.source_context import ragflow_sync
 
         tenant = self.documents[document_key]["tenant"]
-        connector = self.connector(tenant)
+        connector = connector or self.connector(tenant)
         scope = self.session.switch(self.stores[tenant]["store"])
         result = ragflow_sync.withdraw_source_document(
             self.session, scope, source_id=source_uuid(document_key), revision=revision, purpose="guest_terms",
@@ -1278,12 +1431,13 @@ class Travel:
         return {**{key: result[key] for key in ("index_state", "revoked", "deleted", "retryable")},
                 "reason": engine_message(result["reason"], self.state.secret_values())}
 
-    def retry_delete(self, document_key: str, revision: int = 1) -> dict[str, Any]:
+    def retry_delete(self, document_key: str, revision: int = 1, *,
+                     connector: RagflowIngestionConnector | None = None) -> dict[str, Any]:
         """接續 ``WITHDRAW_PENDING`` 紀錄的正式入口。"""
         from services.source_context import ragflow_sync
 
         tenant = self.documents[document_key]["tenant"]
-        connector = self.connector(tenant)
+        connector = connector or self.connector(tenant)
         scope = self.session.switch(self.stores[tenant]["store"])
         result = ragflow_sync.retry_pending_delete(
             self.session, scope, source_id=source_uuid(document_key), revision=revision, ingestion_connector=connector,
@@ -1319,6 +1473,23 @@ class Travel:
             self.datasets[tenant], self.remote_ids[document_key, revision])
         return {"status": result.status, "reason": redact(result.reason, list(self.remote_ids.values())),
                 "ingestion_status": result.data.get("ingestion_status"), "chunk_count": result.data.get("chunk_count")}
+
+    def remote_copies(self, document_key: str, revision: int = 1) -> list[dict[str, Any]]:
+        """引擎內屬於同一操作的全部文件。``v1.1.0`` 會把重複上傳改名為 ``檔名(1)``，因此以不含副檔名的部分比對。"""
+        from services.source_context import ragflow_sync
+
+        document = self.documents[document_key]
+        scope = self._sync_scope(document, revision)
+        operation_key = ragflow_sync.build_sync_operation_key(
+            tenant_id=store_uuid(document["tenant"]),
+            **{name: scope[name] for name in ("source_id", "revision", "instance_id", "dataset_id")})
+        stem = build_remote_document_name(self._payload(document).document_name, operation_key).rsplit(".", 1)[0]
+        result = self.connector(document["tenant"]).list_documents(scope["dataset_id"], keywords=stem, page_size=100)
+        if result.status != "SUCCEEDED":
+            raise MeasurementError(f"查詢引擎文件清單失敗: {result.status}")
+        return [{"document_id": str(item["id"]), "ingestion_status": item["ingestion_status"],
+                 "status_source": item["status_source"]}
+                for item in result.data["docs"] if str(item.get("name", "")).startswith(stem)]
 
 
 # --- 量測與演練 ---------------------------------------------------------------
@@ -1709,6 +1880,202 @@ class Measurement:
                          uploaded_record=uploaded, withdrawal=withdrawal, settled_record=settled)
         return {**result, "result": NOT_MEASURED} if upload["upload_state"] == "UPLOADED" else result
 
+    @contextmanager
+    def _engine_paused_on_request(self) -> Any:
+        """提供一個動作：指定請求送出前才暫停引擎，再由真實連線等到逾時。離開區塊時一律恢復。"""
+        paused = False
+
+        def pause_then_send(forward: Callable[[], Any]) -> Any:
+            nonlocal paused
+            paused = True
+            self.stack.engine("pause", "ragflow-api")
+            return forward()
+
+        try:
+            yield pause_then_send
+        finally:
+            if paused:
+                self.stack.engine("unpause", "ragflow-api")
+
+    def drill_delete_timeout(self) -> dict[str, Any]:
+        """停用成功後、刪除送出前暫停引擎，由真實連線等到逾時，恢復後以正式重試入口收斂。"""
+        document, text = DELETE_TIMEOUT_DRILL["document"], DELETE_TIMEOUT_DRILL["query"]
+        key, tenant = document["key"], document["tenant"]
+        ingested = self.travel.ingest(document)
+        before, copies_before = self.search(tenant, text), self.travel.remote_copies(key)
+        with self._engine_paused_on_request() as pause:
+            transport = SyncFaultTransport(DELETE_REQUEST, "engine_paused_before_send", pause)
+            connector = self.travel.connector(tenant, transport=transport)
+            withdrawal = self.travel.withdraw(key, connector=connector)
+            pending = self.travel.sync_record(key)
+        withdrawal_requests = list(transport.calls)
+        recovery = self.stack.wait_engine()
+        # 重試之前先查詢：暫停期間送出的刪除可能在恢復後才執行，文件在或不在都是合法結果。
+        waiting, remote_waiting = self.search(tenant, text), self.travel.remote_status(key)
+        retry = self.travel.retry_delete(key, connector=connector)
+        settled, remote_after = self.travel.sync_record(key), self.travel.remote_status(key)
+        after, copies_after = self.search(tenant, text), self.travel.remote_copies(key)
+        deletes = transport.matching(DELETE_REQUEST)
+        outcomes = ("OK", "REMOTE_DOCUMENT_ALREADY_ABSENT")
+        checks = {
+            "was_retrievable": hits_for(before, key) > 0 and len(copies_before) == 1,
+            "disabled_before_delete": [(call["method"], call["path"]) for call in withdrawal_requests]
+            == [DISABLE_REQUEST, DELETE_REQUEST] and withdrawal_requests[0].get("code") == 0,
+            "delete_really_timed_out": withdrawal["reason"] == "DELETE_UNKNOWN:TIMEOUT"
+            and self._really_timed_out(deletes[:1], SYNC_TIMEOUT_SECONDS),
+            "stayed_pending_and_retryable": withdrawal["index_state"] == pending["index_state"] == "WITHDRAW_PENDING"
+            and withdrawal["retryable"] is True and not withdrawal["deleted"],
+            "zero_hits_before_retry": waiting["status"] != "UNKNOWN" and hits_for(waiting, key) == 0,
+            "retry_converged": retry["deleted"] and retry["index_state"] == settled["index_state"] == "DELETED"
+            and retry["reason"] in outcomes,
+            "engine_document_gone": confirmed_absent(remote_after) and not copies_after,
+            "zero_hits_after_retry": after["status"] != "UNKNOWN" and hits_for(after, key) == 0,
+        }
+        return verdict(
+            checks, drill="delete-timeout", evidence_kind=REAL_TIMEOUT, checked_count=1, document=key,
+            timeout_seconds=SYNC_TIMEOUT_SECONDS, ingested=ingested, before_hits=hits_for(before, key),
+            withdrawal=withdrawal, pending_record=pending, recovery_seconds=recovery,
+            before_retry={"status": waiting["status"], "hits": hits_for(waiting, key), "remote": remote_waiting},
+            retry=retry, settled_record=settled,
+            after_retry={"status": after["status"], "hits": hits_for(after, key), "remote": remote_after},
+            unmeasured_branches=[f"retry:{reason}" for reason in outcomes if reason != retry["reason"]],
+            **transport.evidence(),
+        )
+
+    @staticmethod
+    def _really_timed_out(calls: Sequence[Mapping[str, Any]], seconds: float) -> bool:
+        """請求確實送出並等滿時限。量測端注入的 ``TimeoutError`` 不會等待，因此不符合。"""
+        return len(calls) == 1 and calls[0]["sent"] and calls[0].get("error") == "TimeoutError" \
+            and calls[0].get("fault") == "engine_paused_before_send" and calls[0]["seconds"] >= seconds
+
+    def _wait_for_copies(self, document_key: str) -> list[dict[str, Any]]:
+        deadline = time.monotonic() + UPLOAD_SETTLE_SECONDS
+        while not (copies := self.travel.remote_copies(document_key)) and time.monotonic() < deadline:
+            time.sleep(1)
+        return copies
+
+    def _converge_upload(self, drill: Mapping[str, Any], transport: SyncFaultTransport, connector: Any,
+                         copies: Sequence[Mapping[str, Any]], *, received: bool,
+                         resync: bool) -> tuple[dict[str, bool], dict[str, Any]]:
+        """上傳結果不明之後的收斂：先視需要重跑同步，再撤回並清除引擎內的文件。"""
+        document, text = drill["document"], drill["query"]
+        key, tenant = document["key"], document["tenant"]
+        counts = [len(copies)]
+        original = copies[0]["document_id"] if copies else None
+        if original:
+            self.travel.remote_ids[key, 1] = original
+        checks: dict[str, bool] = {"engine_receipt_as_expected": len(copies) == int(received)}
+        facts: dict[str, Any] = {"engine_documents_before": [
+            {name: value for name, value in item.items() if name != "document_id"} for item in copies]}
+        if resync:
+            synced, record = self.travel.sync(document, connector=connector), self.travel.sync_record(key)
+            found = self.search(tenant, text)
+            counts.append(len(self.travel.remote_copies(key)))
+            facts["resync"] = {**synced, "record": record, "hits": hits_for(found, key)}
+            if received:
+                parses = transport.matching(PARSE_REQUEST)
+                checks |= {
+                    "resync_attached_same_document": synced["sync_status"] == "SUCCEEDED"
+                    and record["upload_state"] == "UPLOADED" and self.travel.remote_ids[key, 1] == original,
+                    "resync_triggered_parse": len(parses) == 1 and parses[0].get("code") == 0,
+                    "resynced_document_cited": synced["index_state"] == record["index_state"] == "INDEXED"
+                    and hits_for(found, key) > 0,
+                }
+            else:
+                checks["resync_stayed_unknown"] = (
+                    synced["sync_status"] == synced["upload_state"] == record["upload_state"] == "UNKNOWN"
+                    and synced["sync_reason"] == "REMOTE_DOCUMENT_NOT_CONFIRMED" and hits_for(found, key) == 0)
+        earlier = len(transport.calls)
+        withdrawal, settled = self.travel.withdraw(key, connector=connector), self.travel.sync_record(key)
+        looked_up = [(call["method"], call["path"]) for call in transport.calls[earlier:]]
+        after, remaining = self.search(tenant, text), self.travel.remote_copies(key)
+        counts.append(len(remaining))
+        if received:
+            remote = self.travel.remote_status(key) if original else None
+            facts["remote_after_withdrawal"] = remote
+            checks |= {
+                "withdrawal_deleted": withdrawal["deleted"] and withdrawal["reason"] == "OK"
+                and withdrawal["index_state"] == settled["index_state"] == "DELETED",
+                "engine_document_gone": remote is not None and confirmed_absent(remote) and not remaining,
+            }
+            if not resync:
+                checks["withdrawal_found_document_by_name"] = looked_up[:1] == [NAME_QUERY_REQUEST]
+        else:
+            checks |= {
+                "withdrawal_stayed_pending": withdrawal["index_state"] == settled["index_state"] == "WITHDRAW_PENDING"
+                and withdrawal["deleted"] is False and withdrawal["retryable"] is True
+                and withdrawal["reason"] == "REMOTE_DOCUMENT_NOT_CONFIRMED",
+                "engine_has_no_document": not remaining,
+            }
+        checks |= {
+            "zero_hits_after_withdrawal": after["status"] != "UNKNOWN" and hits_for(after, key) == 0,
+            "upload_requested_once": len(transport.matching(UPLOAD_REQUEST)) == 1,
+            "at_most_one_engine_document": max(counts) <= 1,
+        }
+        return checks, {**facts, "withdrawal": withdrawal, "settled_record": settled,
+                        "after_withdrawal": {"status": after["status"], "hits": hits_for(after, key)},
+                        "engine_document_counts": counts, **transport.evidence()}
+
+    def drill_upload_timeout(self) -> dict[str, Any]:
+        """上傳送出前暫停引擎，由真實連線等到逾時。引擎是否收件不由量測端決定，兩種結果分別依契約判定。"""
+        document = UPLOAD_TIMEOUT_DRILL["document"]
+        key = document["key"]
+        with self._engine_paused_on_request() as pause:
+            transport = SyncFaultTransport(UPLOAD_REQUEST, "engine_paused_before_send", pause)
+            connector = self.travel.connector(
+                document["tenant"], transport=transport, upload_timeout_seconds=MEASURED_UPLOAD_TIMEOUT_SECONDS)
+            upload = self.travel.ingest(document, connector=connector)
+            uploaded = self.travel.sync_record(key)
+        recovery = self.stack.wait_engine()
+        copies = self._wait_for_copies(key)
+        received = bool(copies)
+        checks, facts = self._converge_upload(
+            UPLOAD_TIMEOUT_DRILL, transport, connector, copies, received=received, resync=True)
+        checks = {
+            "upload_really_timed_out": upload["sync_status"] == "UNKNOWN" and upload["sync_reason"] == "TIMEOUT"
+            and self._really_timed_out(transport.matching(UPLOAD_REQUEST)[:1], MEASURED_UPLOAD_TIMEOUT_SECONDS),
+            "committed_as_unknown": uploaded["upload_state"] == "UNKNOWN", **checks,
+        }
+        return verdict(
+            checks, drill="upload-timeout", evidence_kind=REAL_TIMEOUT, checked_count=1, document=key,
+            upload_timeout_seconds=MEASURED_UPLOAD_TIMEOUT_SECONDS, upload=upload, uploaded_record=uploaded,
+            recovery_seconds=recovery, engine_received=received,
+            unmeasured_branches=["engine_did_not_receive" if received else "engine_received"], **facts,
+        )
+
+    def drill_upload_unknown(self) -> dict[str, Any]:
+        """由量測端製造回應遺失、呼叫端中斷與未收件，重現上傳結果不明後的各條收斂路徑。"""
+        rows, checks = [], {}
+        for scenario, drill in UPLOAD_OUTCOME_DRILLS.items():
+            document, fault = drill["document"], drill["fault"]
+            transport = SyncFaultTransport(UPLOAD_REQUEST, fault, INJECTED_FAULTS[fault])
+            connector = self.travel.connector(document["tenant"], transport=transport)
+            upload, interrupted = None, False
+            try:
+                upload = self.travel.ingest(document, connector=connector)
+            except CallerInterrupted:
+                interrupted = True
+            uploaded = self.travel.sync_record(document["key"])
+            first = transport.matching(UPLOAD_REQUEST)[:1]
+            copies = self.travel.remote_copies(document["key"])
+            converged, facts = self._converge_upload(
+                drill, transport, connector, copies, received=drill["received"], resync=drill["resync"])
+            found = {
+                "fault_injected_as_declared": transport.faults() == [fault] and len(first) == 1
+                and first[0]["sent"] is drill["received"] and (first[0].get("code") == 0) is drill["received"],
+                "committed_state_as_expected": uploaded["upload_state"] == drill["upload_state"]
+                and interrupted is (fault == "caller_interrupted")
+                and (interrupted or (upload["sync_status"], upload["sync_reason"]) == ("UNKNOWN", "TIMEOUT")),
+                **converged,
+            }
+            checks |= {f"{scenario}.{name}": ok for name, ok in found.items()}
+            rows.append({"scenario": scenario, "fault": fault, "document": document["key"], "upload": upload,
+                         "caller_interrupted": interrupted, "uploaded_record": uploaded, **facts})
+        checks["all_scenarios_checked"] = bool(rows) and {row["scenario"] for row in rows} == {
+            "response_lost_then_resync", "response_lost_then_withdraw", "caller_interrupted_then_resync",
+            "never_received"}
+        return verdict(checks, drill="upload-unknown", evidence_kind=INJECTED, checked_count=len(rows), rows=rows)
+
     def _volume_path(self, volume: str) -> str:
         return run("docker", "volume", "inspect", "--format", "{{.Mountpoint}}", f"{PROJECT}_{volume}").strip()
 
@@ -1882,6 +2249,9 @@ class Measurement:
             ("drill-outage", self.drill_outage),
             ("drill-withdrawal-timeout", self.drill_withdrawal_timeout),
             ("drill-rejected-upload", self.drill_rejected_upload),
+            ("drill-delete-timeout", self.drill_delete_timeout),
+            ("drill-upload-timeout", self.drill_upload_timeout),
+            ("drill-upload-unknown", self.drill_upload_unknown),
             ("drill-restore", self.drill_restore),
         ]
         for name, phase in phases:
@@ -1893,6 +2263,8 @@ class Measurement:
                 if "checks" in results[name]:
                     row["result"] = results[name]["result"]
                     row["failed_checks"] = [key for key, ok in results[name]["checks"].items() if not ok]
+                if results[name].get("unmeasured_branches"):
+                    row["unmeasured_branches"] = results[name]["unmeasured_branches"]
 
 
 # --- 子命令 -------------------------------------------------------------------

@@ -7,16 +7,21 @@ from hashlib import sha256
 import json
 import re
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 import zipfile
 from io import BytesIO
 
 import pytest
 
-from connectors.ragflow import RagflowHttpRequest, validate_compose_file_pins
+from connectors.ragflow import RagflowHttpRequest, SyncHttpRequest, SyncHttpResponse, validate_compose_file_pins
 from db.seeds import full_v1 as seed
 from scripts import ragflow_holdout as holdout
 from scripts import ragflow_live_measurement as live
+from services.authorization import canonical_json
+from services.source_context import ragflow_sync
 from tests.full_v1.source_context.test_ragflow_retrieval import SlowRagflow
+from tests.full_v1.source_context.test_ragflow_sync_unit import _FakeDb, _FakeStoreSession
 
 EVIDENCE = live.ROOT / "docs/verification/ragflow-live/run-51428143936"
 WORKFLOW = live.ROOT / ".github/workflows/ragflow-isolated-measurement.yml"
@@ -582,9 +587,408 @@ def test_accepted_upload_is_reported_as_not_measured_and_removed(tmp_path):
     assert (live.REJECTED_UPLOAD_DOCUMENT["key"], 1) not in travel.remote
 
 
+# --- 刪除逾時、上傳逾時與上傳結果不明 ---
+
+
+DELETE_KEY = live.DELETE_TIMEOUT_DRILL["document"]["key"]
+UPLOAD_KEY = live.UPLOAD_TIMEOUT_DRILL["document"]["key"]
+LOST_KEY, DIRECT_KEY, INTERRUPTED_KEY, WITHHELD_KEY = (
+    item["document"]["key"] for item in live.UPLOAD_OUTCOME_DRILLS.values())
+
+
+class V110Engine:
+    """保存文件狀態的假引擎，取代真實連線。連接器與 ``ragflow_sync`` 都是正式程式。
+
+    回應格式與錯誤訊息比照 ``v1.1.0``：查無檔名回 ``code`` 102，重複上傳改名為 ``檔名(1)``。
+    """
+
+    def __init__(self, clock, **faults):
+        self.clock, self.faults = clock, faults
+        self.docs, self.queued, self.log = {}, [], []
+        self.paused = False
+
+    def control(self, action, service):
+        assert service == "ragflow-api"
+        self.log.append(action)
+        self.paused = action == "pause"
+        if not self.paused:
+            for request in self.queued if self.faults.get("runs_late") else ():
+                self.handle(request)
+            self.queued.clear()
+
+    def send(self, request):
+        self.log.append(request.method)
+        if self.paused and not self.faults.get("pause_ignored"):
+            self.queued.append(request)
+            self.clock.now += self.faults.get("waits", request.timeout_seconds)
+            raise TimeoutError("timed out")
+        return self.handle(request)
+
+    @staticmethod
+    def reply(data=None, *, message=None):
+        return SyncHttpResponse(200, json.dumps(
+            {"code": 0, "data": data} if message is None else {"code": 102, "message": message}).encode())
+
+    def handle(self, request):
+        url = urlsplit(request.url)
+        tail = url.path.split("/documents")[-1].strip("/")
+        if request.method == "POST" and url.path.endswith("/chunks"):
+            if self.faults.get("parse_rejected"):
+                return self.reply(message="parse rejected")
+            for doc_id in json.loads(request.body)["document_ids"]:
+                self.docs[doc_id]["ingestion_status"] = "COMPLETED"
+            return self.reply({})
+        if request.method == "POST":
+            if self.faults.get("upload_rejected"):
+                return self.reply(message=live.UNSUPPORTED_FILE_MESSAGE)
+            head, _, rest = request.body.partition(b"\r\n\r\n")
+            name = re.search(r'filename="([^"]+)"', head.decode()).group(1)
+            size = len(rest[:rest.rindex(b"\r\n--")])
+            if name in {doc["name"] for doc in self.docs.values()}:
+                name = "(1).".join(name.rsplit(".", 1))
+            doc_id = uuid4().hex
+            self.docs[doc_id] = {
+                "id": doc_id, "dataset_id": "ds-north", "name": name, "size": size, "chunk_count": 1, "status": "1",
+                "ingestion_status": self.faults.get("unparsed_status", "UNSTART"), "meta_fields": {}}
+            return self.reply([self.docs[doc_id]])
+        if request.method == "GET":
+            query = {key: value[0] for key, value in parse_qs(url.query).items()}
+            if "keywords" in query:
+                return self.reply({"docs": [doc for doc in self.docs.values() if query["keywords"] in doc["name"]]})
+            [(field, value)] = query.items()
+            docs = [doc for doc in self.docs.values() if doc[field] == value]
+            return self.reply({"docs": docs}) if docs else self.reply(message=f"you don't own the document {value}")
+        if request.method == "PATCH":
+            if tail not in self.docs:
+                return self.reply(message="can't find this document")
+            body = json.loads(request.body)
+            if body.get("enabled") == 0 and self.faults.get("disable_rejected"):
+                return self.reply(message="denied")
+            self.docs[tail].update({key: value for key, value in body.items() if key == "meta_fields"},
+                                   status=str(body["enabled"]))
+            return self.reply({"id": tail})
+        assert request.method == "DELETE" and not tail
+        for doc_id in () if self.faults.get("keeps_deleted") else json.loads(request.body)["ids"]:
+            self.docs.pop(doc_id, None)
+        return self.reply({"deleted": 1})
+
+
+class Clock:
+    now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class OfflineTravel(live.Travel):
+    """以記憶體資料庫執行正式的同步、撤回與重試。只取代 PostgreSQL、批准登記與檢索。"""
+
+    def __init__(self, state, corpus, faults):
+        super().__init__(state, corpus)
+        self.faults, self.db = faults, _FakeDb()
+        self.state.add_secret("RAGFLOW_API_KEY", "offline-key")
+        self.datasets = {"north": "ds-north"}
+        store = live.store_uuid("north")
+        self.stores = {"north": {"store": store}}
+        self.db.roles[store, "actor"] = "MANAGER"
+        self.session = _FakeStoreSession(self.db, "actor")
+        with self.command("north") as (ctx, _):
+            ragflow_sync.register_tenant_dataset(
+                ctx, instance_id=live.INSTANCE_ID, dataset_id="ds-north", isolation_mode="DEDICATED_DATASET",
+                credential_ref=live.CREDENTIAL_REF, base_url=live.BASE_URL, embedding_model="bge-m3@offline")
+
+    def _record_and_approve(self, document, payload, revision):
+        scope, tenant = self._sync_scope(document, revision), live.store_uuid("north")
+        key = tenant, scope["source_id"], revision
+        self.db.source_versions[key] = {
+            "account_id": tenant, "source_revision": "v1", "observed_at": self.effective_from, "valid_until": None,
+            "purpose": "guest_terms", "usage": "ACTIVE", "confirmed": True}
+        self.db.consents[key] = {"granted": True, "allow_derivation": True, "allowed_until": self.effective_until}
+        self.db.context_facts.append({
+            "tenant_id": tenant, "source_id": scope["source_id"], "revision": revision, "case_id": None,
+            "service": scope["service_id"], "channel": scope["channel"], "predicate": "description",
+            "valid_from": self.effective_from, "valid_to": self.effective_until})
+        body = ragflow_sync.build_sync_approval_payload(
+            tenant_id=tenant, store_id=tenant, source_mode=payload.mode, source_uri=payload.source_uri,
+            actual_source_uri=payload.effective_source_uri, source_hash=payload.source_hash,
+            document_name=payload.document_name, **scope)
+        digest, approval_id = canonical_json.payload_hash(body), str(uuid4())
+        self.db.decision_requests[tenant, approval_id, 1] = {
+            "status": "APPROVED", "decision_type": ragflow_sync.RAGFLOW_SYNC_DECISION_TYPE, "display_payload": body,
+            "payload_hash": digest, "target_revision": revision, "expires_at": self.effective_until}
+        self.db.approval_records[tenant, approval_id] = {
+            "decision_id": approval_id, "reviewed_revision": 1, "approved_payload": body, "payload_hash": digest,
+            "policy_version": ragflow_sync.RAGFLOW_SYNC_POLICY_VERSION, "approved_at": self.approved_at,
+            "expires_at": self.effective_until}
+        return approval_id
+
+    def row(self, key):
+        return self.db.committed_doc_syncs[live.store_uuid("north"), live.source_uuid(key), 1]
+
+    def sync_record(self, key, revision=1):
+        return {**{name: self.row(key)[name] for name in ("upload_state", "index_state")},
+                **self.faults.get("record", {})}
+
+
+def run_timeout_drill(tmp_path, monkeypatch, name, **faults):
+    from services.data_governance import access
+
+    measurement = live.Measurement(state(tmp_path))
+    clock = Clock()
+    engine = V110Engine(clock, **faults)
+    travel = measurement.travel = OfflineTravel(measurement.state, measurement.corpus, faults)
+    monkeypatch.setattr(access, "withdraw", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(live, "time", clock)
+    monkeypatch.setattr(live, "UrllibSyncTransport", lambda: engine)
+    measurement.stack = SimpleNamespace(engine=engine.control, wait_engine=lambda: engine.log.append("ready") or 0.0)
+
+    def search(tenant, text):
+        engine.log.append("search")
+        [key] = [item["document"]["key"] for item in
+                 (live.DELETE_TIMEOUT_DRILL, live.UPLOAD_TIMEOUT_DRILL, *live.UPLOAD_OUTCOME_DRILLS.values())
+                 if item["query"] == text]
+        withdrawn = travel.row(key)["index_state"] in ("WITHDRAW_PENDING", "DELETED")
+        cited = travel.row(key)["index_state"] == "INDEXED" and not faults.get("never_found")
+        status = faults.get("status_after_withdrawal", "FOUND") if withdrawn else "FOUND"
+        return {"status": status, "hits": [{"document": key, "revision": 1}] if cited or (
+            withdrawn and faults.get("cited_after_withdrawal")) else []}
+
+    measurement.search = search
+    if faults.get("resync_uploads_again"):
+        official = ragflow_sync.sync_source_document
+
+        def upload_again(session, scope, **kwargs):
+            if (live.store_uuid("north"), kwargs["source_id"], 1) in travel.db.committed_doc_syncs:
+                kwargs["ingestion_connector"].upload_document(
+                    "ds-north", kwargs["document_payload"], operation_key=ragflow_sync.build_sync_operation_key(
+                        tenant_id=live.store_uuid("north"), source_id=kwargs["source_id"], revision=1,
+                        instance_id=live.INSTANCE_ID, dataset_id="ds-north"))
+            return official(session, scope, **kwargs)
+
+        monkeypatch.setattr(ragflow_sync, "sync_source_document", upload_again)
+    for entry in ("withdraw", "retry_delete"):
+        if entry in faults:
+            monkeypatch.setattr(travel, entry, lambda *args, _call=getattr(travel, entry), _entry=entry, **kwargs: {
+                **_call(*args, **kwargs), **faults[_entry]})
+    result = getattr(measurement, name)()
+    json.dumps(result)  # 必須能寫入證據檔
+    return result, {check for check, ok in result["checks"].items() if not ok}, engine, travel
+
+
+def sent(result):
+    return {kind: row["sent"] for kind, row in result["request_counts"].items()}
+
+
+DOCUMENTS = live.DOCUMENTS_PATH
+
+
+def test_delete_timeout_drill_pauses_only_the_delete_request(tmp_path, monkeypatch):
+    result, failed, engine, travel = run_timeout_drill(tmp_path, monkeypatch, "drill_delete_timeout")
+    assert result["result"] == "passed" and not failed and result["evidence_kind"] == live.REAL_TIMEOUT
+    # 停用在暫停前完成，刪除在暫停後送出；恢復後先查詢再重試。
+    start = engine.log.index("pause")
+    assert engine.log[start - 1:start + 6] == ["PATCH", "pause", "DELETE", "unpause", "ready", "search", "GET"]
+    assert result["withdrawal"]["reason"] == "DELETE_UNKNOWN:TIMEOUT" and result["retry"]["reason"] == "OK"
+    assert result["before_retry"]["remote"]["status"] == "SUCCEEDED" and not engine.docs
+    assert result["unmeasured_branches"] == ["retry:REMOTE_DOCUMENT_ALREADY_ABSENT"]
+    assert sent(result) == {f"PATCH {DOCUMENTS}/{{document}}": 2, f"DELETE {DOCUMENTS}": 2, f"GET {DOCUMENTS}?id": 1}
+    assert travel.sync_record(DELETE_KEY)["index_state"] == "DELETED"
+
+
+def test_delete_timeout_drill_accepts_delete_that_runs_after_recovery(tmp_path, monkeypatch):
+    result, failed, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_delete_timeout", runs_late=True)
+    assert not failed and result["retry"]["reason"] == "REMOTE_DOCUMENT_ALREADY_ABSENT"
+    assert live.confirmed_absent(result["before_retry"]["remote"])
+    assert result["unmeasured_branches"] == ["retry:OK"]
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"never_found": True}, {"was_retrievable"}),
+    ({"waits": 0.0}, {"delete_really_timed_out"}),
+    ({"disable_rejected": True}, {"disabled_before_delete", "delete_really_timed_out", "retry_converged",
+                                  "engine_document_gone"}),
+    ({"withdraw": {"reason": "DISABLE_FAILED:TIMEOUT"}}, {"delete_really_timed_out"}),
+    ({"withdraw": {"retryable": False}}, {"stayed_pending_and_retryable"}),
+    ({"withdraw": {"index_state": "DELETED", "deleted": True}}, {"stayed_pending_and_retryable"}),
+    ({"record": {"index_state": "INDEXED"}}, {"stayed_pending_and_retryable", "retry_converged"}),
+    ({"cited_after_withdrawal": True}, {"zero_hits_before_retry", "zero_hits_after_retry"}),
+    ({"status_after_withdrawal": "UNKNOWN"}, {"zero_hits_before_retry", "zero_hits_after_retry"}),
+    ({"keeps_deleted": True}, {"retry_converged", "engine_document_gone"}),
+    ({"keeps_deleted": True, "retry_delete": {"index_state": "DELETED", "deleted": True, "reason": "OK"}},
+     {"retry_converged", "engine_document_gone"}),
+    ({"retry_delete": {"reason": "REMOTE_DOCUMENT_NOT_CONFIRMED"}}, {"retry_converged"}),
+])
+def test_delete_timeout_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, engine, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_delete_timeout", **faults)
+    assert actual == failed and result["result"] == "failed" and not engine.paused
+
+
+def test_upload_timeout_drill_attaches_when_engine_received_the_file(tmp_path, monkeypatch):
+    result, failed, engine, travel = run_timeout_drill(tmp_path, monkeypatch, "drill_upload_timeout", runs_late=True)
+    assert result["result"] == "passed" and not failed and result["evidence_kind"] == live.REAL_TIMEOUT
+    assert result["engine_received"] and result["unmeasured_branches"] == ["engine_did_not_receive"]
+    assert result["uploaded_record"] == {"upload_state": "UNKNOWN", "index_state": "LAGGING"}
+    assert result["requests"][0]["seconds"] == live.MEASURED_UPLOAD_TIMEOUT_SECONDS
+    assert result["engine_documents_before"] == [{"ingestion_status": "UNSTART", "status_source": "ingestion_status"}]
+    assert sent(result)[f"POST {DOCUMENTS}"] == 1 and result["engine_document_counts"] == [1, 1, 0]
+    assert not engine.docs and travel.sync_record(UPLOAD_KEY)["index_state"] == "DELETED"
+
+
+def test_upload_timeout_drill_stays_unknown_when_engine_never_received_it(tmp_path, monkeypatch):
+    result, failed, engine, travel = run_timeout_drill(tmp_path, monkeypatch, "drill_upload_timeout")
+    assert result["result"] == "passed" and not failed
+    assert not result["engine_received"] and result["unmeasured_branches"] == ["engine_received"]
+    assert result["resync"]["sync_status"] == "UNKNOWN" and result["withdrawal"]["index_state"] == "WITHDRAW_PENDING"
+    assert sent(result) == {f"POST {DOCUMENTS}": 1, f"GET {DOCUMENTS}?name": 2} and not engine.docs
+    assert travel.sync_record(UPLOAD_KEY) == {"upload_state": "UNKNOWN", "index_state": "WITHDRAW_PENDING"}
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"waits": 0.0}, {"upload_really_timed_out"}),
+    ({"pause_ignored": True}, {"upload_really_timed_out", "committed_as_unknown"}),
+    ({"record": {"upload_state": "UPLOADED"}}, {"committed_as_unknown", "resync_stayed_unknown"}),
+    ({"resync_uploads_again": True}, {"upload_requested_once", "resync_stayed_unknown", "withdrawal_stayed_pending"}),
+    ({"resync_uploads_again": True, "runs_late": True},
+     {"engine_document_gone", "upload_requested_once", "at_most_one_engine_document"}),
+    ({"withdraw": {"index_state": "DELETED", "deleted": True}}, {"withdrawal_stayed_pending"}),
+    ({"cited_after_withdrawal": True}, {"zero_hits_after_withdrawal"}),
+])
+def test_upload_timeout_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, engine, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_upload_timeout", **faults)
+    assert actual == failed and result["result"] == "failed" and not engine.paused
+
+
+@pytest.mark.parametrize("name,entry", [("drill_delete_timeout", "withdraw"), ("drill_upload_timeout", "sync")])
+def test_timeout_drills_always_resume_the_engine(tmp_path, monkeypatch, name, entry):
+    official = getattr(OfflineTravel, entry)
+
+    def broken(self, *args, **kwargs):
+        official(self, *args, **kwargs)
+        raise RuntimeError("量測中斷")
+
+    engines = []
+    monkeypatch.setattr(V110Engine, "control", lambda self, action, _service, _call=V110Engine.control: (
+        engines.append(self), _call(self, action, _service)))
+    monkeypatch.setattr(OfflineTravel, entry, broken)
+    with pytest.raises(RuntimeError):
+        run_timeout_drill(tmp_path, monkeypatch, name)
+    assert engines and [item for item in engines[-1].log if item in ("pause", "unpause")] == ["pause", "unpause"]
+    assert not engines[-1].paused
+
+
+def test_upload_unknown_drill_covers_each_injected_outcome(tmp_path, monkeypatch):
+    result, failed, engine, travel = run_timeout_drill(tmp_path, monkeypatch, "drill_upload_unknown")
+    assert result["result"] == "passed" and not failed
+    assert result["evidence_kind"] == live.INJECTED and result["checked_count"] == 4
+    rows = {row["document"]: row for row in result["rows"]}
+    assert {key: (row["fault"], row["uploaded_record"]["upload_state"]) for key, row in rows.items()} == {
+        LOST_KEY: ("response_discarded", "UNKNOWN"), DIRECT_KEY: ("response_discarded", "UNKNOWN"),
+        INTERRUPTED_KEY: ("caller_interrupted", "DISPATCHING"), WITHHELD_KEY: ("request_withheld", "UNKNOWN")}
+    assert {key: row["request_counts"][f"POST {DOCUMENTS}"] for key, row in rows.items()} == {
+        LOST_KEY: {"attempted": 1, "sent": 1}, DIRECT_KEY: {"attempted": 1, "sent": 1},
+        INTERRUPTED_KEY: {"attempted": 1, "sent": 1}, WITHHELD_KEY: {"attempted": 1, "sent": 0}}
+    assert rows[LOST_KEY]["resync"]["hits"] == 1 and rows[INTERRUPTED_KEY]["resync"]["hits"] == 1
+    assert "resync" not in rows[DIRECT_KEY] and rows[DIRECT_KEY]["withdrawal"]["index_state"] == "DELETED"
+    assert travel.sync_record(WITHHELD_KEY) == {"upload_state": "UNKNOWN", "index_state": "WITHDRAW_PENDING"}
+    assert "pause" not in engine.log and not engine.docs
+
+
+LOST, DIRECT, INTERRUPTED, WITHHELD = live.UPLOAD_OUTCOME_DRILLS
+
+
+@pytest.mark.parametrize("faults,failed", [
+    # 引擎若對尚未解析的文件回報 CREATED，現行程式視為已排程而不觸發解析，文件會停住。
+    ({"unparsed_status": "CREATED"}, {f"{name}.{check}" for name in (LOST, INTERRUPTED)
+                                      for check in ("resync_triggered_parse", "resynced_document_cited")}),
+    ({"parse_rejected": True}, {f"{name}.{check}" for name in (LOST, INTERRUPTED) for check in (
+        "resync_attached_same_document", "resync_triggered_parse", "resynced_document_cited")}),
+    ({"never_found": True}, {f"{name}.resynced_document_cited" for name in (LOST, INTERRUPTED)}),
+    ({"record": {"upload_state": "UNKNOWN"}}, {f"{INTERRUPTED}.committed_state_as_expected", *(
+        f"{name}.resync_attached_same_document" for name in (LOST, INTERRUPTED))}),
+    ({"keeps_deleted": True}, {f"{name}.{check}" for name in (LOST, DIRECT, INTERRUPTED)
+                               for check in ("withdrawal_deleted", "engine_document_gone")}),
+    ({"withdraw": {"index_state": "DELETED", "deleted": True, "reason": "OK"}}, {f"{WITHHELD}.withdrawal_stayed_pending"}),
+    ({"cited_after_withdrawal": True}, {f"{name}.zero_hits_after_withdrawal" for name in live.UPLOAD_OUTCOME_DRILLS}),
+    ({"status_after_withdrawal": "UNKNOWN"},
+     {f"{name}.zero_hits_after_withdrawal" for name in live.UPLOAD_OUTCOME_DRILLS}),
+    ({"resync_uploads_again": True},
+     {f"{name}.{check}" for name in (LOST, INTERRUPTED)
+      for check in ("upload_requested_once", "at_most_one_engine_document", "engine_document_gone")}
+     | {f"{WITHHELD}.{check}" for check in (
+         "upload_requested_once", "resync_stayed_unknown", "withdrawal_stayed_pending")}),
+])
+def test_upload_unknown_drill_rejects_each_defect(tmp_path, monkeypatch, faults, failed):
+    result, actual, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_upload_unknown", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+def test_upload_unknown_drill_requires_the_engine_to_accept_the_file(tmp_path, monkeypatch):
+    result, failed, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_upload_unknown", upload_rejected=True)
+    assert result["result"] == "failed"
+    for name in (LOST, DIRECT, INTERRUPTED):
+        assert {f"{name}.fault_injected_as_declared", f"{name}.engine_receipt_as_expected"} <= failed
+
+
+def test_upload_unknown_drill_requires_direct_withdrawal_to_look_up_the_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, "NAME_QUERY_REQUEST", live.PARSE_REQUEST)
+    _, failed, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_upload_unknown")
+    assert failed == {f"{DIRECT}.withdrawal_found_document_by_name"}
+
+
+@pytest.mark.parametrize("missing", live.UPLOAD_OUTCOME_DRILLS)
+def test_upload_unknown_drill_requires_every_scenario(tmp_path, monkeypatch, missing):
+    drills = {name: item for name, item in live.UPLOAD_OUTCOME_DRILLS.items() if name != missing}
+    monkeypatch.setattr(live, "UPLOAD_OUTCOME_DRILLS", drills)
+    result, failed, _, _ = run_timeout_drill(tmp_path, monkeypatch, "drill_upload_unknown")
+    assert failed == {"all_scenarios_checked"} and result["result"] == "failed"
+
+
+def test_fault_transport_acts_once_and_records_no_sensitive_values(monkeypatch):
+    answers = iter([SyncHttpResponse(200, b'{"code": 0, "data": [{"id": "secret-doc"}]}'),
+                    SyncHttpResponse(200, b'{"code": 102, "message": "secret-message"}'), SyncHttpResponse(502, b"<html>")])
+    inner = SimpleNamespace(send=lambda _request: next(answers))
+    monkeypatch.setattr(live, "UrllibSyncTransport", lambda: inner)
+    transport = live.SyncFaultTransport(live.UPLOAD_REQUEST, "response_discarded",
+                                        live.INJECTED_FAULTS["response_discarded"])
+
+    def request(method, path):
+        return SyncHttpRequest(method, f"{live.BASE_URL}/api/v1/datasets/secret-ds{path}",
+                               {"Authorization": "Bearer secret-key"}, b"secret-body", 1.0)
+
+    with pytest.raises(TimeoutError):
+        transport.send(request("POST", "/documents"))
+    assert transport.send(request("POST", "/documents")).status_code == 200
+    assert transport.send(request("PATCH", "/documents/secret-doc")).status_code == 502
+    evidence = transport.evidence()
+    assert "secret" not in json.dumps(evidence) and transport.faults() == ["response_discarded"]
+    assert [(call["method"], call["path"], call["sent"], call.get("code"), call.get("error"))
+            for call in evidence["requests"]] == [
+        ("POST", DOCUMENTS, True, 0, "TimeoutError"), ("POST", DOCUMENTS, True, 102, None),
+        ("PATCH", f"{DOCUMENTS}/{{document}}", True, None, None)]
+    assert evidence["request_counts"][f"POST {DOCUMENTS}"] == {"attempted": 2, "sent": 2}
+    assert live.request_kind(request("GET", "/documents?name=secret&page_size=1"))[1] == f"{DOCUMENTS}?name&page_size"
+    assert live.request_kind(request("POST", "/chunks")) == live.PARSE_REQUEST
+
+
+def test_travel_builds_drill_connectors_with_the_official_factory(tmp_path, corpus, monkeypatch):
+    travel = OfflineTravel(state(tmp_path), corpus, {})
+    calls = []
+    monkeypatch.setattr(ragflow_sync, "create_ingestion_connector", lambda _ctx, **kwargs: calls.append(kwargs))
+    marker = object()
+    travel.connector("north")
+    travel.connector("north", transport=marker, upload_timeout_seconds=live.MEASURED_UPLOAD_TIMEOUT_SECONDS)
+    assert [call["timeout_seconds"] for call in calls] == [30.0, 30.0]
+    assert "upload_timeout_seconds" not in calls[0] and calls[1]["upload_timeout_seconds"] == 10.0
+    assert isinstance(calls[0]["transport"], live.UrllibSyncTransport) and calls[1]["transport"] is marker
+
+
 def test_overall_result_requires_every_drill():
     passed = {name: {"result": "passed"} for name in live.REQUIRED_RESULTS}
-    assert {"drill-update", "drill-withdrawal-timeout", "drill-rejected-upload"} <= set(live.REQUIRED_RESULTS)
+    assert {"drill-update", "drill-withdrawal-timeout", "drill-rejected-upload", "drill-delete-timeout",
+            "drill-upload-timeout", "drill-upload-unknown"} <= set(live.REQUIRED_RESULTS)
     assert live.overall_result(passed) == {
         "result": "passed", "outcome": {name: "passed" for name in live.REQUIRED_RESULTS}, "not_measured": []}
     for name in live.REQUIRED_RESULTS:
@@ -599,16 +1003,23 @@ def test_new_drills_run_after_scored_phases_and_before_restore(tmp_path):
     measurement = live.Measurement(state(tmp_path))
     order = []
     for name in ("score", "repeat_latency", "isolation", "drill_update", "drill_withdrawal", "drill_outage",
-                 "drill_withdrawal_timeout", "drill_rejected_upload", "drill_restore"):
+                 "drill_withdrawal_timeout", "drill_rejected_upload", "drill_delete_timeout",
+                 "drill_upload_timeout", "drill_upload_unknown", "drill_restore"):
         setattr(measurement, name, lambda *_args, _name=name: order.append(_name) or live.verdict({"ok": True}))
+    measurement.drill_upload_timeout = lambda: order.append("drill_upload_timeout") or live.verdict(
+        {"ok": True}, unmeasured_branches=["engine_received"])
     measurement.ingest_all = lambda: {**live.verdict({"ok": True}), "indexed": 1}
     measurement._container_states = dict
     measurement._disk_used = lambda _started: 0.0
     results = {}
     measurement._run_phases(results, {}, None, 0.0)
     assert order[:3] == ["score", "repeat_latency", "isolation"] and order[-1] == "drill_restore"
-    assert set(order[-3:-1]) == {"drill_withdrawal_timeout", "drill_rejected_upload"}
+    assert order[-6:-1] == ["drill_withdrawal_timeout", "drill_rejected_upload", "drill_delete_timeout",
+                            "drill_upload_timeout", "drill_upload_unknown"]
     assert live.overall_result(results)["result"] == "passed"
+    # 沒有出現的分支要能在 measurement.json 的步驟紀錄直接看到。
+    assert {row["step"]: row["unmeasured_branches"] for row in measurement.steps if "unmeasured_branches" in row} == {
+        "drill-upload-timeout": ["engine_received"]}
 
 
 def test_supplementary_documents_stay_out_of_the_corpus(tmp_path, corpus):
