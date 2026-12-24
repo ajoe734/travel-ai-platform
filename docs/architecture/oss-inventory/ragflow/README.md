@@ -41,7 +41,8 @@
 ## 3. 匹配的 `v1.1.0` REST API 契約
 
 必要端點（納入 `deploy/ragflow/engine-pin.json` 驗證）：
-- `POST /api/v1/datasets`（必傳 `parse_type: 1`、`parser_id`；`v1.x` 拒收建立時傳 `chunk_method`）
+- `POST /api/v1/datasets`（必傳 `parse_type: 1`、`parser_id`；`v1.x` 拒收建立時傳 `chunk_method`；非內建模型的 `embedding_model` 必須使用 `模型@實例@供應商`）
+- `GET /api/v1/datasets?name={name}`（建立回應遺失後依完整名稱唯讀查詢）
 - `POST /api/v1/datasets/{dataset_id}/documents`（`type=local` multipart / `type=web` / `type=empty`）
 - `PATCH /api/v1/datasets/{dataset_id}/documents/{document_id}`（`meta_fields`、`enabled: 1|0`）
 - `GET /api/v1/datasets/{dataset_id}/documents?id={document_id}`（索引狀態輪詢）

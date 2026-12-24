@@ -4,8 +4,8 @@
 只由 ``.github/workflows/ragflow-isolated-measurement.yml`` 手動觸發，禁止在開發／Supervisor VM
 執行會啟動容器的子命令。匯入與查詢一律經 ``services.source_context.ragflow_sync`` 與
 ``connectors.ragflow``。引擎本身的首次開通（註冊帳號、建立 API key）沒有對應的正式連接器，
-因此集中在 ``bootstrap_engine`` 一處，不用於匯入、索引或查詢。演練專用 dataset 的刪除同樣沒有正式連接器，
-只在 ``Travel.delete_datasets`` 直接呼叫引擎。
+因此集中在 ``bootstrap_engine`` 一處，不用於匯入、索引或查詢。演練專用 dataset 的刪除與模型供應商的登記
+同樣沒有正式連接器，只由 ``Travel.engine_call`` 直接呼叫引擎。
 
 語料、問句與相關性標註都是合成資料，執行前即提交。引擎的 chunk id 含隨機文件識別碼，無法事先標註，
 故相關性以文件為單位（``fragment_ref`` 固定為 ``document``），同一文件的後續片段計為重複並佔用名次。
@@ -193,17 +193,27 @@ DATASET_LOST_DRILL = {
     "name": "ragflow-live-drill-create-lost",
     **_drill("lantern", "天燈施放規定", "天燈施放要在幾點以前完成？",
              "天燈施放須於晚間九點以前完成，每組限放一盞。", "風速過大時停止施放並全額退費。")}
+DATASET_PROVIDER_DRILL = {
+    "name": "ragflow-live-drill-provider", "short_name": "ragflow-live-drill-provider-short",
+    **_drill("soap", "手作皂課程說明", "手作皂要放多久才能使用？",
+             "手作皂課程每場兩小時，每人可製作三塊。", "手作皂須晾置三十五天才能使用。")}
+# 以引擎支援的自架供應商，把量測既有的 text-embeddings-inference 服務登記為非內建模型。
+# 此供應商不要求金鑰（internal/entity/models/vllm.go 的 AllowEmptyAPIKey），因此不填。
+SELF_HOSTED_PROVIDER = "OpenAI-API-Compatible"
+SELF_HOSTED_URL = "http://tei:80/v1"
+SELF_HOSTED_INSTANCES = ("travel-drill", "default")
 SUPPLEMENTARY_DOCUMENTS = (
     WITHDRAWAL_TIMEOUT_DRILL["document"], REJECTED_UPLOAD_DOCUMENT, *(item["document"] for item in (
         DELETE_TIMEOUT_DRILL, UPLOAD_TIMEOUT_DRILL, *UPLOAD_OUTCOME_DRILLS.values(), METADATA_TIMEOUT_DRILL,
         PARSE_TIMEOUT_DRILL, PARSE_STATUS_DRILL, *PARSE_OUTCOME_DRILLS.values(),
-        *PARSE_INTERRUPTED_DRILLS.values(), DATASET_LOST_DRILL)))
+        *PARSE_INTERRUPTED_DRILLS.values(), DATASET_LOST_DRILL, DATASET_PROVIDER_DRILL)))
 UNSUPPORTED_FILE_MESSAGE = "This type of file has not been supported yet!"
 REQUIRED_RESULTS = ("ingestion", "scoring", "isolation", "drill-update", "drill-withdrawal", "drill-outage",
                     "drill-withdrawal-timeout", "drill-rejected-upload", "drill-delete-timeout",
                     "drill-upload-timeout", "drill-upload-unknown", "drill-metadata-timeout", "drill-parse-timeout",
                     "drill-parse-unknown", "drill-parse-status", "drill-parse-interrupted", "drill-dataset-lookup",
-                    "drill-dataset-create-timeout", "drill-dataset-create-lost", "drill-restore")
+                    "drill-dataset-create-timeout", "drill-dataset-create-lost", "drill-dataset-provider-model",
+                    "drill-restore")
 SYNC_TIMEOUT_SECONDS = 30.0
 # 只為縮短量測時間，不是正式時限。正式預設為 120 秒。
 MEASURED_UPLOAD_TIMEOUT_SECONDS = 10.0
@@ -212,6 +222,7 @@ UPLOAD_SETTLE_SECONDS = 30.0
 # 同理，暫停期間送出的更新中繼資料、觸發解析與建立 dataset，也要等過這段時間才判定引擎沒有執行。
 REQUEST_SETTLE_SECONDS = 30.0
 DATASETS_PATH = "/api/v1/datasets"
+PROVIDERS_PATH = "/api/v1/providers"
 CREATE_DATASET_REQUEST = ("POST", DATASETS_PATH)
 DATASET_QUERY_REQUEST = ("GET", DATASETS_PATH + "?name&page&page_size")
 DOCUMENTS_PATH = "/api/v1/datasets/{dataset}/documents"
@@ -1236,6 +1247,11 @@ def embedding_model() -> str:
     return load_json(MODEL_PATH)["ragflow_embedding_model"]
 
 
+def self_hosted_model(instance: str, *, model: str = "", provider: str = SELF_HOSTED_PROVIDER) -> str:
+    """非內建模型的完整名稱。模型權重與內建模型相同，只有登記方式不同。"""
+    return f"{model or load_json(MODEL_PATH)['model']}@{instance}@{provider}"
+
+
 def provisioning_connector(api_key: str, *, dataset_id: str = "pending-provision", tenant: str = "north",
                            timeout: float = 30.0, transport: Any = None) -> RagflowIngestionConnector:
     return RagflowIngestionConnector(
@@ -1337,13 +1353,14 @@ class Travel:
         self.datasets[tenant] = result.data["raw_data"]["id"]
         self.register(tenant, self.datasets[tenant])
 
-    def register(self, tenant: str, dataset_id: str) -> None:
+    def register(self, tenant: str, dataset_id: str, model: str = "") -> None:
         from services.source_context import ragflow_sync
 
         with self.command(tenant) as (ctx, _):
             ragflow_sync.register_tenant_dataset(
                 ctx, instance_id=INSTANCE_ID, dataset_id=dataset_id, isolation_mode="DEDICATED_DATASET",
-                credential_ref=CREDENTIAL_REF, base_url=BASE_URL, embedding_model=embedding_model(),
+                credential_ref=CREDENTIAL_REF, base_url=BASE_URL,
+                embedding_model=model or embedding_model(),
             )
 
     def registered(self, tenant: str, dataset_id: str) -> bool:
@@ -1361,14 +1378,36 @@ class Travel:
                 " WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
                 (False, ctx.tenant, INSTANCE_ID, dataset_id))
 
-    def delete_datasets(self, dataset_ids: Sequence[str]) -> None:
-        """清除演練專用的 dataset。正式連接器沒有這項操作，因此直接呼叫引擎。"""
+    def engine_call(self, method: str, path: str, body: Any = None) -> Any:
+        """呼叫沒有正式連接器的引擎管理端點，只供演練的準備與清理。"""
         response = UrllibSyncTransport().send(SyncHttpRequest(
-            "DELETE", BASE_URL + DATASETS_PATH,
+            method, BASE_URL + path,
             {"Authorization": f"Bearer {self._resolver(CREDENTIAL_REF)}", "Content-Type": "application/json"},
-            json.dumps({"ids": list(dataset_ids)}).encode("utf-8"), SYNC_TIMEOUT_SECONDS))
+            None if body is None else json.dumps(body).encode("utf-8"), SYNC_TIMEOUT_SECONDS))
         if engine_code(response.body) != 0:
-            raise MeasurementError(f"刪除演練 dataset 失敗: HTTP {response.status_code}")
+            raise MeasurementError(f"引擎管理操作失敗: {method} {path} HTTP {response.status_code}")
+        return json.loads(response.body).get("data")
+
+    def delete_datasets(self, dataset_ids: Sequence[str]) -> None:
+        """清除演練專用的 dataset。"""
+        self.engine_call("DELETE", DATASETS_PATH, {"ids": list(dataset_ids)})
+
+    def provider_registered(self) -> bool:
+        return any(item["name"].lower() == SELF_HOSTED_PROVIDER.lower()
+                   for item in self.engine_call("GET", PROVIDERS_PATH) or ())
+
+    def add_provider(self) -> None:
+        """以兩個實例登記同一個自架 embedding 服務，用來確認引擎能分辨實例。"""
+        self.engine_call("PUT", PROVIDERS_PATH, {"provider_name": SELF_HOSTED_PROVIDER})
+        for instance in SELF_HOSTED_INSTANCES:
+            self.engine_call("POST", f"{PROVIDERS_PATH}/{SELF_HOSTED_PROVIDER}/instances", {
+                "instance_name": instance, "base_url": SELF_HOSTED_URL,
+                "model_info": [{"model_name": load_json(MODEL_PATH)["model"], "model_type": ["embedding"],
+                                "max_tokens": 8192}]})
+
+    def remove_provider(self) -> None:
+        """連同實例與模型一起移除。"""
+        self.engine_call("DELETE", f"{PROVIDERS_PATH}/{SELF_HOSTED_PROVIDER}")
 
     @contextmanager
     def using_dataset(self, tenant: str, dataset_id: str) -> Any:
@@ -2518,6 +2557,35 @@ class Measurement:
                 "deleted_datasets": len(known), "deactivated_registrations": len(registered), "lookup_after": after,
                 "all_removed": all(reason == "DATASET_NOT_FOUND" for reason in after.values())}
 
+    @contextmanager
+    def _drill_provider(self) -> Any:
+        """登記自架供應商。離開區塊時（包括例外）一律移除，結果寫入 ``cleanup``。"""
+        scratch: dict[str, Any] = {"cleanup": None}
+        if self.travel.provider_registered():
+            raise MeasurementError("自架供應商已存在，不覆寫也不移除")
+        try:
+            self.travel.add_provider()
+            yield scratch
+        finally:
+            self.stack.wait_engine()
+            if self.travel.provider_registered():
+                self.travel.remove_provider()
+            scratch["cleanup"] = {"provider_removed": not self.travel.provider_registered()}
+
+    @staticmethod
+    def _create_answer_lost() -> tuple[SyncFaultTransport, list[dict[str, Any]]]:
+        """引擎建立完成後由量測端丟棄回應。引擎實際回傳的 dataset 另外保留，供核對接回的是不是同一個。"""
+        created: list[dict[str, Any]] = []
+
+        def discard(forward: Callable[[], Any]) -> Any:
+            def remember() -> None:
+                row = json.loads(forward().body).get("data")
+                created.extend([row] if isinstance(row, Mapping) else [])
+
+            return INJECTED_FAULTS["response_discarded"](remember)
+
+        return SyncFaultTransport(CREATE_DATASET_REQUEST, "response_discarded", discard), created
+
     def _dataset_facts(self, result: Any) -> dict[str, Any]:
         """查詢或接回結果的可留存版本。不含 dataset 識別。"""
         datasets = result.data.get("datasets")
@@ -2661,21 +2729,13 @@ class Measurement:
         """引擎建立完成後由量測端丟棄回應，依名稱接回同一個 dataset，登記後匯入文件並查詢引用。"""
         name, document, text = (DATASET_LOST_DRILL[key] for key in ("name", "document", "query"))
         key, tenant, model = document["key"], document["tenant"], embedding_model()
-        created: list[str] = []
-
-        def discard(forward: Callable[[], Any]) -> Any:
-            def remember() -> None:
-                row = json.loads(forward().body).get("data")
-                created.extend([row["id"]] if isinstance(row, Mapping) else [])
-
-            return INJECTED_FAULTS["response_discarded"](remember)
-
         # 整個情境共用同一個傳輸，建立請求的次數才完整。
-        transport = SyncFaultTransport(CREATE_DATASET_REQUEST, "response_discarded", discard)
+        transport, answers = self._create_answer_lost()
         connector = self.travel.provisioner(tenant, transport)
         with self._drill_datasets(tenant, name, f"{name}(1)") as scratch:
             absent = connector.find_datasets_by_name(name)
             _, first = self._created_facts(connector.create_dataset(name, embedding_model=model))
+            created = [row["id"] for row in answers]
             scratch["known"] |= dict.fromkeys(created, name)
             found = connector.find_datasets_by_name(name)
             resolved = connector.resolve_created_dataset(name, embedding_model=model)
@@ -2710,6 +2770,107 @@ class Measurement:
             resolved=self._dataset_facts(resolved), other_tenant_registration=refused, ingested=ingested,
             record=record, hits=hits_for(result, key), document_cleanup=cleanup, cleanup=scratch["cleanup"],
             **transport.evidence())
+
+    def _refused_before_sending(self, transport: SyncFaultTransport, call: Callable[[], Any]) -> bool:
+        """連接器在送出任何請求之前就拒絕。"""
+        before = len(transport.calls)
+        try:
+            call()
+        except ValueError:
+            return len(transport.calls) == before
+        return False
+
+    def drill_dataset_provider_model(self) -> dict[str, Any]:
+        """以自架供應商登記非內建模型，建立回應遺失後依完整名稱接回，並確認供應商或實例不同時一律拒絕。"""
+        name, short_name, document, text = (
+            DATASET_PROVIDER_DRILL[key] for key in ("name", "short_name", "document", "query"))
+        key, tenant = document["key"], document["tenant"]
+        instance, other = SELF_HOSTED_INSTANCES
+        model, other_model = self_hosted_model(instance), self_hosted_model(other)
+        short = f"{load_json(MODEL_PATH)['model']}@{SELF_HOSTED_PROVIDER}"
+        transport, answers = self._create_answer_lost()
+        connector = self.travel.provisioner(tenant, transport)
+        with self._drill_provider() as provider, self._drill_datasets(
+                tenant, name, f"{name}(1)", short_name, f"{short_name}(1)") as scratch:
+            absent = connector.find_datasets_by_name(name)
+            _, first = self._created_facts(connector.create_dataset(name, embedding_model=model))
+            created = [row["id"] for row in answers]
+            scratch["known"] |= dict.fromkeys(created, name)
+            found = connector.find_datasets_by_name(name)
+            refused = {label: connector.resolve_created_dataset(name, embedding_model=value) for label, value in (
+                ("other_instance", other_model),
+                ("other_provider", self_hosted_model(instance, provider="VLLM")),
+                ("builtin_provider", embedding_model()),
+                ("other_model", self_hosted_model(instance, model="unrelated-model")))}
+            resolved = connector.resolve_created_dataset(name, embedding_model=model)
+            if resolved.status != "SUCCEEDED":
+                raise MeasurementError(f"無法接回 dataset: {resolved.reason}，清單 {self._dataset_facts(found)}")
+            dataset_id = resolved.data["dataset_id"]
+            self.travel.register(tenant, dataset_id, model)
+            registered = self.travel.registered(tenant, dataset_id)
+            with self.travel.using_dataset(tenant, dataset_id):
+                ingested = self.travel.ingest(document, connector=self.travel.connector(tenant, transport=transport))
+                record, result = self.travel.sync_record(key), self.search(tenant, text)
+                not_empty = connector.resolve_created_dataset(name, embedding_model=model)
+                removed, cleanup = self._clear_version(DATASET_PROVIDER_DRILL)
+            # 引擎接受省略實例的名稱，連接器則拒絕送出。直接呼叫引擎建立，確認清單實際顯示的名稱。
+            short_refused = all(self._refused_before_sending(transport, call) for call in (
+                lambda: connector.create_dataset(short_name, embedding_model=short),
+                lambda: connector.resolve_created_dataset(name, embedding_model=short)))
+            direct = self.travel.engine_call("POST", DATASETS_PATH, {
+                "name": short_name, "embedding_model": short, "parse_type": 1, "parser_id": "general"})
+            scratch["known"][direct["id"]] = short_name
+            short_found = connector.find_datasets_by_name(short_name)
+            short_other = connector.resolve_created_dataset(short_name, embedding_model=model)
+            short_resolved = connector.resolve_created_dataset(short_name, embedding_model=other_model)
+        creates = transport.matching(CREATE_DATASET_REQUEST)
+
+        def listed(result: Any) -> list[str]:
+            return [item["embedding_model"] for item in result.data.get("datasets", ())]
+
+        def mismatched(result: Any) -> bool:
+            return (result.status, result.reason, result.data) == ("FAILED", "EMBEDDING_MODEL_MISMATCH", {})
+
+        checks = {
+            "absent_before_create": self._answers(absent, "DATASET_NOT_FOUND"),
+            "fault_injected_as_declared": transport.faults() == ["response_discarded"] and len(created) == 1
+            and (first["status"], first["reason"]) == ("UNKNOWN", "TIMEOUT"),
+            "full_name_kept_from_create_to_listing": [row["embedding_model"] for row in answers] == listed(found)
+            == [model],
+            "same_dataset_resolved": self._answers(found, "DATASET_FOUND", *created) and created == [dataset_id],
+            **{f"{label}_refused": mismatched(item) for label, item in refused.items()},
+            "registered_for_owner": registered,
+            "document_indexed_and_cited": ingested["index_state"] == record["index_state"] == "INDEXED"
+            and hits_for(result, key) > 0,
+            "nonempty_dataset_refused": (not_empty.status, not_empty.reason, not_empty.data)
+            == ("FAILED", "DATASET_NOT_EMPTY", {}),
+            "short_name_refused_before_sending": short_refused,
+            "short_name_listed_with_default_instance": direct["embedding_model"] == short
+            and listed(short_found) == [other_model],
+            "short_name_dataset_resolved_only_by_full_name": mismatched(short_other)
+            and short_resolved.data.get("dataset_id") == direct["id"],
+            "create_requested_once": len(creates) == 1,
+            "document_removed": removed,
+            "datasets_removed": scratch["cleanup"]["all_removed"],
+            "provider_removed": provider["cleanup"]["provider_removed"],
+        }
+        return verdict(
+            checks, drill="dataset-provider-model", evidence_kind=INJECTED, checked_count=1, name=name, document=key,
+            provider={"name": SELF_HOSTED_PROVIDER, "instances": list(SELF_HOSTED_INSTANCES),
+                      "service": "text-embeddings-inference", "api_key_sent": False},
+            model_names={
+                "full": {"requested": model, "create_response": [row["embedding_model"] for row in answers],
+                         "listed": listed(found)},
+                "without_instance": {"requested": short, "create_response": direct["embedding_model"],
+                                     "listed": listed(short_found)}},
+            create=first, lookups={"before": self._dataset_facts(absent), "after": self._dataset_facts(found),
+                                   "without_instance": self._dataset_facts(short_found)},
+            resolved=self._dataset_facts(resolved),
+            refused={label: self._dataset_facts(item) for label, item in (
+                *refused.items(), ("not_empty", not_empty), ("without_instance_other_instance", short_other))},
+            resolved_without_instance=self._dataset_facts(short_resolved), ingested=ingested, record=record,
+            hits=hits_for(result, key), document_cleanup=cleanup,
+            cleanup={**scratch["cleanup"], **provider["cleanup"]}, **transport.evidence())
 
     def _volume_path(self, volume: str) -> str:
         return run("docker", "volume", "inspect", "--format", "{{.Mountpoint}}", f"{PROJECT}_{volume}").strip()
@@ -2895,6 +3056,7 @@ class Measurement:
             ("drill-dataset-lookup", self.drill_dataset_lookup),
             ("drill-dataset-create-timeout", self.drill_dataset_create_timeout),
             ("drill-dataset-create-lost", self.drill_dataset_create_lost),
+            ("drill-dataset-provider-model", self.drill_dataset_provider_model),
             ("drill-restore", self.drill_restore),
         ]
         for name, phase in phases:

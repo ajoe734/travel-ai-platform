@@ -183,6 +183,21 @@ def _require_non_empty(value: Any, field: str) -> str:
     return value.strip()
 
 
+def _require_full_embedding_model(value: Any) -> str:
+    """要求引擎清單顯示的完整模型名稱：``模型@實例@供應商``，內建模型為 ``模型@Builtin``。
+
+    ``v1.1.0`` 建立時也接受省略實例的名稱，但會改用 ``default`` 實例，清單則一律顯示實例，
+    建立後便無法以原名稱確認。名稱由右側切分，因為模型名稱可含斜線與 ``@``。
+    """
+    name = _require_non_empty(value, "embedding_model")
+    parts = name.rsplit("@", 2)
+    if not all(part and part == part.strip() for part in parts) or not (
+        len(parts) == 3 or (len(parts) == 2 and parts[1].lower() == "builtin")
+    ):
+        raise ValueError("embedding_model 必須為完整名稱 模型@實例@供應商；內建模型為 模型@Builtin")
+    return name
+
+
 def _require_uuid(value: Any, field: str) -> str:
     raw = _require_non_empty(value, field)
     parsed = UUID(raw)
@@ -593,9 +608,7 @@ class RagflowIngestionConnector(Connector):
     ) -> SyncOperationResult:
         self._require_sync_capability()
         clean_name = _require_non_empty(name, "name")
-        clean_model = _require_non_empty(embedding_model, "embedding_model")
-        if "@" not in clean_model:
-            raise ValueError("embedding_model 必須符合 model_name@model_factory 格式")
+        clean_model = _require_full_embedding_model(embedding_model)
         if parser_id not in SUPPORTED_PARSER_IDS:
             raise ValueError(f"不支援的 parser_id: {parser_id}")
         if permission not in ("me", "team"):
@@ -665,10 +678,11 @@ class RagflowIngestionConnector(Connector):
     def resolve_created_dataset(self, name: str, *, embedding_model: str) -> SyncOperationResult:
         """建立回應遺失後，取得可交給 ``register_tenant_dataset`` 的 ``dataset_id``（唯讀，不登記也不重送建立）。
 
-        名稱必須唯一、嵌入模型完全相同且尚無文件，否則回 ``FAILED``。查詢未確認時原樣回傳查詢結果。
+        名稱必須唯一、嵌入模型的完整名稱（含實例與供應商）完全相同且尚無文件，否則回 ``FAILED``。
+        查詢未確認時原樣回傳查詢結果。
         無法得知 dataset 是否已屬於其他租戶，須由登記時的資料庫唯一約束阻擋。
         """
-        clean_model = _require_non_empty(embedding_model, "embedding_model")
+        clean_model = _require_full_embedding_model(embedding_model)
         found = self.find_datasets_by_name(name)
         if found.status != "SUCCEEDED":
             return found
