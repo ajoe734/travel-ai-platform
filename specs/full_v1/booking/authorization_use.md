@@ -275,3 +275,62 @@ DB 斷言仍待 Supervisor 擴入原檔。修正範圍僅匯入
 tenant A 各有一筆 AuthorizationUse，tenant B 均為零。供應商替身於備份前寫一次，
 重啟首查只讀一次，後續兩次重播讀寫均零。同期 migration 與 validate 成功，
 非 DB 1357 過、0 敗、0 略過。後續僅補本段與工作流程連結，交審版另核對同版 CI。
+
+## 需求版本核對（VOICE-E2E-TRAVEL-01-DEV-53）
+
+原卡 `VOICE-E2E-TRAVEL-01`，基線 `560fec9f817102568168ac6cd94e6e1ad9c0b742`。旅客改需求只推進
+`case_record.demand_revision`，舊報價仍待確認、待核准或待派送。原版三個時點都沒有比對這個版本，
+舊報價可以一路訂到供應商。
+
+### 契約
+
+- `accept_order` 與 `revise_booking` 必須傳入 `expected_demand_revision`，沒有預設值。
+  `lock_booking_owner` 在同一次案件列鎖定內核對它與 `owner_revision`，不符即拒絕，不建立 Work、報價、訂單或決策。
+- 核對後的版本寫入決策的 `display_payload.demand_revision`。`confirmation_target_hash`、批准內容與根任務快照都涵蓋此欄，
+  事後不能改寫。
+- 下列三處鎖定案件列後比對現行版本。版本前進、缺少或不是整數時一律拒絕，不以現行版本補值，須重新報價。
+
+| 時點 | 位置 | 拒絕結果 |
+| --- | --- | --- |
+| 文字旅客確認 | `services/application/booking.py` `BookingAuthority.confirm`，寫入同意之前 | 409，交易回滾，確認碼與同意都不留下 |
+| 商家核准 | `FulfillmentService.approve_consent` 的案件鎖之後、寫入批准之前 | 409，同一交易的商家批准一併回滾，沒有授權或任務 |
+| 首次派送 | `_assert_dispatch_approval`，在批准內容核對之後、報價來源核對與 claim 之前 | 任務與 Work 改為 CANCELLED，旅客批准撤回，提交後才拋出錯誤，沒有 attempt 或供應商呼叫 |
+
+- 首次派送先核對版本再讀報價來源。來源暫時不可用時，過期任務仍會取消，不會留在 NEW 反覆失敗。
+- `BookingAuthority` 建構時不核對版本，它也是派送時的 `authority_factory`。
+- 拒絕報價（`decline`）不比對版本，過期報價仍可拒絕。相同冪等鍵的重送取回原結果，不重新判定。
+- 任務一旦送出，`reconcile_booking` 與回呼只依原批准標的查核，不受後續改版影響。
+- `revise_booking` 的預期版本過期時，整個交易須由呼叫端回滾，原任務不變。後續派送會取消該任務。
+- 改版與派送競爭同一案件列鎖。改版先提交則任務取消，派送先提交則任務保留並進入查核。
+  派送改為先鎖案件再更新任務，與 `take_over_work` 的次序相同。
+
+### 上線影響
+
+部署前建立、尚未送出的決策沒有此欄位，確認與核准會收到 409，已核准的任務在下一次派送時取消。
+這些案件須重新報價。不需要 migration。
+
+### 重現與驗證
+
+`tests/db/full_v1_booking/test_demand_revision.py` 由正式應用入口接單、確認、核准與派送，只有供應來源為合成。
+重現提交 `1fbb13cdee49b2b64b4b8004c645f73e50f9f90d` 的產品碼與基線相同，在隔離 PostgreSQL 16.2 執行該檔退出 1，
+3 失敗、1 通過、0 略過。
+
+| 改版時點 | 基線結果 | 現行結果 |
+| --- | --- | --- |
+| 旅客確認前 | 確認回傳 200，寫入同意與商家決策 | `test_stale_quote_cannot_be_accepted[before_confirmation]` |
+| 已確認、未核准 | 核准回傳 200，建立批准、授權與任務 | 同上 `[before_approval]` |
+| 已核准、未派送 | 供應商寫入 1 次，任務 DONE | `test_stale_task_is_cancelled_before_first_dispatch` |
+
+其餘案例涵蓋缺少版本或型別錯誤的舊決策、預期版本不符、拒絕報價、同鍵重送、報價來源中斷、已派送後對帳，
+以及兩個連線的兩種先後順序。各次命令、退出碼與同版 CI 記於本卡 PR。
+
+### 未涵蓋
+
+- `services/application/package_consent.py` 有相同缺口。組合報價未記錄需求版本，改版後旅客仍可同意並進入詢價，
+  `services/agency/service.py` 的 `_consent` 也不比對。須另卡處理。
+- `services/voice/booking.py` 的 `booking_confirmation` 只比對通話輪次與案件的版本，沒有比對決策內的版本。
+  旅客在改版後的輪次確認舊報價時，仍會記下一筆旅客同意。商家核准會拒絕，不會產生授權、任務或訂位。須另卡處理。
+- 真人接手而未取消未送任務時，首次派送仍由 `check_booking_resources` 拒絕並保留任務。正式接手入口
+  `take_over_work` 會在接手時取消未送任務。
+
+接回位置為原卡的訂位確認與派送開發證據，僅屬 DB 層與合成來源，不登錄為 `real_channels` 或 `native_voice_media`。
