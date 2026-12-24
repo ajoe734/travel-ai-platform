@@ -69,6 +69,19 @@
   - 有兩種情況仍可能超過上限，都發生在連線建立之前：系統的網域名稱解析無法中途取消；名稱對應多個位址且都沒有回應時，各位址分別計時。正式環境的 `base_url` 應使用 IP 位址，或只對應單一位址且能快速解析的名稱。
   - 目前沒有熔斷。引擎持續無回應時，每次查詢仍會等到各自的上限。
 - **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，再以文件識別複查引擎確已查無文件，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
+- **撤回沒有文件識別的紀錄**：上傳遭拒或結果不明時，紀錄沒有 `ragflow_document_id`。撤回與 `retry_pending_delete` 會先以檔名查詢引擎一次，依回傳的 `reason` 處理：
+  - `UPLOAD_NEVER_ACCEPTED_CONFIRMED`：上傳曾被引擎明確拒絕（`upload_state='FAILED'`），且引擎查無此檔名。已結案為 `DELETED`，不需處理。
+  - `REMOTE_DOCUMENT_NOT_CONFIRMED`：上傳結果不明（`DISPATCHING` 或 `UNKNOWN`），文件可能稍後才出現。紀錄留在 `WITHDRAW_PENDING`，檢索持續阻擋。稍後以 `retry_pending_delete` 重跑，不得手動改為 `DELETED`。
+  - `RECONCILE_LIST_*`：查詢未成功。排除原因後重跑 `retry_pending_delete`。
+  - 舊版會把查無檔名當成查詢失敗，讓上傳遭拒的紀錄永遠停在 `WITHDRAW_PENDING`。更新後對這些紀錄各執行一次 `retry_pending_delete` 即可結案。以 `MANAGER` 身分逐據點列出：
+
+    ```sql
+    SELECT source_id, revision, base_url, instance_id, dataset_id, delete_receipt
+    FROM ragflow_document_sync
+    WHERE tenant_id = :tenant_id AND index_state = 'WITHDRAW_PENDING'
+      AND upload_state = 'FAILED' AND ragflow_document_id IS NULL
+    ORDER BY source_id, revision;
+    ```
 - **還原舊備份後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但必須清除。還原完成且引擎可用後，對每個據點以 `MANAGER` 身分執行：
   1. 列出要對帳的紀錄。這些紀錄都已撤回，順序不影響結果：
 
