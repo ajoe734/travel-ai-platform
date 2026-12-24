@@ -35,8 +35,9 @@ EFF_UNTIL = BASE_TIME + timedelta(days=30)
 
 
 class _FakeCursor:
-    def __init__(self, rows=None):
+    def __init__(self, rows=None, rowcount: int = -1):
         self._rows = list(rows or [])
+        self.rowcount = rowcount
 
     def fetchone(self):
         return self._rows[0] if self._rows else None
@@ -74,6 +75,7 @@ class _FakeDb:
         self.doc_syncs: dict[tuple[str, str, int], dict] = {}
         self.committed_doc_syncs: dict[tuple[str, str, int], dict] = {}
         self.audits: list[tuple[str, str, dict]] = []
+        self.advisory_locks: list[int] = []
         self.roles: dict[tuple[str, str], str] = {}
         self.in_transaction: bool = False
         self._snapshot: dict | None = None
@@ -234,11 +236,18 @@ class _FakeDb:
             return _FakeCursor()
         if norm.startswith("SELECT DATASET_ID, CREDENTIAL_REF FROM RAGFLOW_TENANT_DATASET"):
             if not norm.endswith("WHERE TENANT_ID = %S AND INSTANCE_ID = %S ORDER BY DATASET_ID FOR UPDATE"):
-                raise AssertionError(f"登記與輪替必須依序鎖定本租戶同實例的全部登記: {sql}")
+                raise AssertionError(f"登記、輪替與修復必須依序鎖定本租戶同實例的全部登記: {sql}")
             tenant_id, inst = params
             return _FakeCursor(sorted(
                 (d["dataset_id"], d["credential_ref"]) for d in self.datasets.values()
                 if (d["tenant_id"], d["instance_id"]) == (tenant_id, inst)))
+        if norm.startswith("SELECT DISTINCT HASHTEXTEXTENDED("):
+            if not norm.endswith("ORDER BY LOCK_KEY"):
+                raise AssertionError(f"advisory lock 必須依鍵值順序取得: {sql}")
+            return _FakeCursor([(1,), (2,)])  # 鍵公式與實際鎖定由 PostgreSQL 測試核對
+        if norm == "SELECT PG_ADVISORY_XACT_LOCK(%S::BIGINT)":
+            self.advisory_locks.append(params[0])
+            return _FakeCursor()
         if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET CREDENTIAL_REF = %S, UPDATED_AT = CLOCK_TIMESTAMP() WHERE TENANT_ID = %S AND INSTANCE_ID = %S"):
             cred, tenant_id, inst = params
             keys = [key for key in self.datasets if key[:2] == (tenant_id, inst)]
@@ -250,7 +259,7 @@ class _FakeDb:
                     url=cur["base_url"], old_key=key)
             for key in keys:
                 self.datasets[key]["credential_ref"] = cred
-            return _FakeCursor()
+            return _FakeCursor(rowcount=len(keys))
         if norm.startswith("UPDATE RAGFLOW_TENANT_DATASET SET ACTIVE = %S WHERE TENANT_ID = %S AND INSTANCE_ID = %S AND DATASET_ID = %S"):
             active, tenant_id, inst, ds = params
             key = (tenant_id, inst, ds)
@@ -6303,6 +6312,107 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self._register(self.ctx_a, "ds-after-rotation", credential_ref=self.ROTATED_REF)
         self.assertEqual({row["credential_ref"] for row in self.db.datasets.values()}, {self.ROTATED_REF})
         self._search()
+
+    # --- 憑證參照不一致的修復 ---
+
+    THIRD_REF = "projects/demo/secrets/ragflow-a/versions/3"
+
+    def _diverge(self) -> dict[str, str]:
+        """登記兩筆啟用、一筆停用，再直接改寫其中兩筆，回傳目前的完整對照表。"""
+        self._register(self.ctx_a, self.dataset_id)
+        self._register(self.ctx_a, "ds-a2")
+        self._register(self.ctx_a, "ds-a-inactive", active=False)
+        for name in ("ds-a2", "ds-a-inactive"):
+            self.db.datasets[(self.tenant_a, self.instance_id, name)]["credential_ref"] = self.ROTATED_REF
+        return {self.dataset_id: self.cred_ref, "ds-a2": self.ROTATED_REF, "ds-a-inactive": self.ROTATED_REF}
+
+    def _reconcile(self, expected, ctx=None, **values) -> dict:
+        return ragflow_sync.reconcile_tenant_credential_refs(ctx or self.ctx_a, **{
+            "instance_id": self.instance_id, "expected_credential_refs": expected,
+            "credential_ref": self.cred_ref, **values})
+
+    def test_reconcile_converges_every_registration_and_restores_the_other_entries(self) -> None:
+        for target in (self.cred_ref, self.ROTATED_REF, self.THIRD_REF):
+            with self.subTest(target=target):
+                self.setUp()
+                expected = self._diverge()
+                self._register(self.ctx_a, "ds-a-elsewhere", instance_id="ragflow-other",
+                               base_url="http://other.internal:9380")
+                self._register(_FakeCtx(self.db, self.tenant_b, "MANAGER"), "ds-b")
+                before = copy.deepcopy(self.db.datasets)
+                self.db.audits.clear()
+                with self.assertRaisesRegex(PermissionError, "多個 RAGFlow 實例或憑證邊界"):
+                    self._search()
+
+                result = self._reconcile(expected, credential_ref=target)
+
+                self.assertEqual(self.db.datasets, {
+                    key: {**row, "credential_ref": target} if key[:2] == (self.tenant_a, self.instance_id) else row
+                    for key, row in before.items()})
+                self.assertEqual(result, {
+                    "tenant_id": self.tenant_a, "instance_id": self.instance_id, "previous_credential_refs": expected,
+                    "credential_ref": target, "dataset_ids": sorted(expected)})
+                self.assertEqual(self.db.audits, [("RAGFLOW_CREDENTIAL_RECONCILE", self.tenant_a, {
+                    "instance_id": self.instance_id, "previous_credential_refs": expected, "credential_ref": target,
+                    "updated_registrations": 3})])
+                self._search()
+                self._register(self.ctx_a, "ds-a-after", credential_ref=target)
+                self._rotate(expected_credential_ref=target, new_credential_ref="ref-after-reconcile")
+                self._search()
+
+    def test_reconcile_refusals_change_nothing_and_never_show_refs(self) -> None:
+        ctx_b = _FakeCtx(self.db, self.tenant_b, "MANAGER")
+        expected = self._diverge()
+        self._register(self.ctx_a, "ds-same", instance_id="ragflow-same", base_url="http://same.internal:9380")
+        self._register(ctx_b, "ds-b-dedicated", instance_id="ragflow-b", credential_ref="ref-b-dedicated",
+                       base_url="https://ragflow-b.internal", mode="DEDICATED_INSTANCE")
+        before, audits = copy.deepcopy(self.db.datasets), copy.deepcopy(self.db.audits)
+        missing = {name: ref for name, ref in expected.items() if name != "ds-a-inactive"}
+        a, stale = self.ctx_a, "expected_credential_refs 與租戶在此 RAGFlow 實例的登記不符"
+        cases = {
+            "缺少停用的登記": (a, missing, {}, PermissionError, stale),
+            "多出一筆": (a, {**expected, "ds-extra": self.cred_ref}, {}, PermissionError, stale),
+            "參照已變更": (a, {**expected, "ds-a2": self.THIRD_REF}, {}, PermissionError, stale),
+            "參照對調": (a, {**expected, self.dataset_id: self.ROTATED_REF, "ds-a2": self.cred_ref}, {},
+                     PermissionError, stale),
+            "查無登記": (a, expected, {"instance_id": "ragflow-missing"}, PermissionError, "找不到租戶"),
+            "其他租戶": (ctx_b, expected, {}, PermissionError, "找不到租戶"),
+            "原本已一致": (a, {"ds-same": self.cred_ref}, {"instance_id": "ragflow-same", "credential_ref": self.THIRD_REF},
+                      PermissionError, "rotate_tenant_credential_ref"),
+            "OPERATOR": (_FakeCtx(self.db, self.tenant_a, "OPERATOR"), expected, {}, PermissionError, "角色"),
+            "VIEWER": (self.viewer_a, expected, {}, PermissionError, "角色"),
+            "專屬憑證衝突": (a, expected, {"credential_ref": "ref-b-dedicated"}, _FakeUniqueViolation, "dedicated"),
+            "空對照表": (a, {}, {}, ValueError, "對照表"),
+            "不是對照表": (a, list(expected.items()), {}, ValueError, "對照表"),
+            "空白 dataset": (a, {**expected, " ": self.cred_ref}, {}, ValueError, "dataset_id"),
+            "重複 dataset": (a, {**expected, " ds-a2": self.ROTATED_REF}, {}, ValueError, "重複"),
+            "空白目前參照": (a, {**expected, "ds-a2": ""}, {}, ValueError, "credential_ref"),
+            "空白目標參照": (a, expected, {"credential_ref": " "}, ValueError, "credential_ref"),
+            "空白實例": (a, expected, {"instance_id": ""}, ValueError, "instance_id"),
+        }
+        for label, (ctx, refs, values, error, message) in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(error, message) as caught:
+                self._reconcile(refs, ctx, **values)
+            for ref in (self.cred_ref, self.ROTATED_REF, self.THIRD_REF, "ref-b-dedicated"):
+                self.assertNotIn(ref, str(caught.exception), label)
+            self.assertEqual((self.db.datasets, self.db.audits), (before, audits), label)
+
+    def test_reconcile_can_only_be_applied_once(self) -> None:
+        expected = self._diverge()
+        self._reconcile(expected)
+        self.assertEqual(self.db.advisory_locks, [1, 2])
+        with self.assertRaisesRegex(PermissionError, "登記不符"):
+            self._reconcile(expected, credential_ref=self.ROTATED_REF)
+        with self.assertRaisesRegex(PermissionError, "rotate_tenant_credential_ref"):
+            self._reconcile(dict.fromkeys(expected, self.cred_ref), credential_ref=self.ROTATED_REF)
+        self.assertEqual({row["credential_ref"] for row in self.db.datasets.values()}, {self.cred_ref})
+
+    def test_refused_rotation_and_registration_point_to_reconcile(self) -> None:
+        self._diverge()
+        with self.assertRaisesRegex(PermissionError, "reconcile_tenant_credential_refs"):
+            self._rotate()
+        with self.assertRaisesRegex(PermissionError, "reconcile_tenant_credential_refs"):
+            self._register(self.ctx_a, "ds-a3")
 
     # --- 上傳未取得文件識別時的撤回與對帳 ---
 

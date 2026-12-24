@@ -76,7 +76,7 @@
 
    - 傳入的是秘密的參照，**不是 API key 本身**。參照會寫入登記與稽核紀錄。
    - 它在同一交易內更新該據點在該實例的全部登記，包括已停用的，因為待撤回的文件仍要經停用的登記送出。
-   - 不得以 SQL 直接修改 `credential_ref`。同一實例的登記若留有不同參照，檢索會拒絕查詢。
+   - 不得以 SQL 直接修改 `credential_ref`。同一實例的登記若留有不同參照，檢索會拒絕查詢，須[修復參照](#修復不一致的憑證參照)。
    - 切換後，在該實例登記新的 dataset 必須使用新參照，舊參照會被拒絕。
    - 共用實例的每個據點都要各執行一次。
 3. **驗證。** 重新建立連接器，再完成一次查詢與一份文件的同步。沿用舊參照的連接器會被拒絕，不會送出請求。
@@ -88,7 +88,7 @@
 | 回報 | 原因 | 處理 |
 | --- | --- | --- |
 | `PermissionError`：找不到登記 | 實例名稱錯誤，或不屬於這個據點 | 以 `list_tenant_datasets(ctx, active_only=False)` 核對 |
-| `PermissionError`：與預期的舊參照不符 | 已有人先完成輪替，或登記的參照不一致 | 先查稽核紀錄與目前登記的參照，確認是誰切換的，再決定是否需要重做。參照不一致時沒有正式的修復入口，交開發處理 |
+| `PermissionError`：與預期的舊參照不符 | 已有人先完成輪替，或登記的參照不一致 | 先查稽核紀錄與目前登記的參照，確認是誰切換的，再決定是否需要重做。登記彼此不一致時，改走[修復參照](#修復不一致的憑證參照) |
 | `PermissionError`：據點角色不符 | 不是 `MANAGER` | 改由 `MANAGER` 執行 |
 | `UniqueViolation` | 新參照已被其他登記使用，且任一方是專屬實例 | 專屬實例須使用自己的參照 |
 
@@ -116,7 +116,49 @@
 
 - 參照比對在資料庫約束之前執行。兩種問題同時存在時，只會先看到 `PermissionError`。
 - 據點角色不是 `MANAGER` 時同樣回報 `PermissionError`，訊息為「據點角色不符」。
-- 舊資料的參照若已不一致，登記與輪替都會拒絕，**目前沒有正式的修復入口**，交開發處理。
+- 既有登記的參照若已彼此不一致，不論傳入哪一個參照都會拒絕，須先[修復參照](#修復不一致的憑證參照)。
+
+### 修復不一致的憑證參照
+
+適用情況：同一據點在同一實例的登記使用兩種以上的 `credential_ref`。此時檢索、登記與輪替都會拒絕。正式入口不會造成這種狀態，通常是舊資料或以 SQL 直接改寫的結果。
+
+1. **取得完整現況。** 必須包括已停用的登記：
+
+   ```python
+   with session.command(session.switch(tenant_id)) as ctx:
+       rows = ragflow_sync.list_tenant_datasets(ctx, instance_id=instance_id, active_only=False)
+   current_refs = {row["dataset_id"]: row["credential_ref"] for row in rows}
+   ```
+
+2. **決定目標參照。** 對照稽核紀錄與 Secret Manager，選出一個參照，可以是現有的其中一個，也可以是新的。入口不會代為判斷。
+3. **確認目標 key 在該實例有效。** 以目標參照對應的 key，對第 1 步的每個 dataset（包括已停用的）呼叫 `GET /api/v1/datasets/{dataset_id}/documents`，都必須得到 HTTP 200 且 `code` 為 0。入口不檢查 key 是否有效。
+4. **執行修復。** 以 `MANAGER` 身分執行，`current_refs` 使用已核對過的內容，不要在同一段程式重新查詢後直接帶入：
+
+   ```python
+   with session.command(session.switch(tenant_id)) as ctx:
+       ragflow_sync.reconcile_tenant_credential_refs(
+           ctx, instance_id=instance_id,
+           expected_credential_refs=current_refs, credential_ref=target_ref)
+   ```
+
+   - 傳入的是秘密的參照，**不是 API key 本身**。修復前後的參照都會寫入 `RAGFLOW_CREDENTIAL_RECONCILE` 稽核。
+   - 它只更新這個據點在這個實例的登記，並在同一交易內完成。共用實例的其他據點須各自核對。
+   - 一個交易只處理一個實例。
+5. **驗證。** 再執行一次第 1 步，確認全部登記都是目標參照。重新建立連接器，並完成一次查詢，確認能引用既有文件。沿用舊參照的連接器會被拒絕。
+6. 不再使用的 key，依[輪替 API key](#輪替-api-key) 第 4、5 步刪除並確認失效。
+
+修復被拒時，所有登記都維持原狀，也不寫入稽核：
+
+| 回報 | 原因 | 處理 |
+| --- | --- | --- |
+| `PermissionError`：與登記不符 | 對照表缺少或多出 dataset，或參照已被更改 | 從第 1 步重新開始，不要只補上缺少的項目 |
+| `PermissionError`：已使用同一個 `credential_ref` | 登記已經一致，例如另一人已完成修復 | 確認現有參照是否正確。需要更換時改用[參照輪替](#輪替-api-key) |
+| `PermissionError`：找不到登記 | 實例名稱錯誤，或不屬於這個據點 | 核對實例名稱與據點 |
+| `PermissionError`：據點角色不符 | 不是 `MANAGER` | 改由 `MANAGER` 執行 |
+| `UniqueViolation` | 目標參照已由其他據點的專屬實例使用 | 改用自己的參照 |
+| `RuntimeError`：更新筆數不符 | 修復期間有人直接改動資料庫 | 讓交易回滾，查明來源後從第 1 步重新開始 |
+
+選錯目標參照時，登記已經一致，可用參照輪替改成正確的參照。
 
 ### 更換 `RAGFLOW_CONNECTOR_KEY`
 

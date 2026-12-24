@@ -2969,13 +2969,27 @@ def _register_audits(admin_database_url: str, tenant: str) -> list[dict]:
     return _registry_audits(admin_database_url, tenant, "RAGFLOW_DATASET_REGISTER")
 
 
+def _reconcile_audits(admin_database_url: str, tenant: str) -> list[dict]:
+    return _registry_audits(admin_database_url, tenant, "RAGFLOW_CREDENTIAL_RECONCILE")
+
+
+def _diverge(admin_database_url: str, r, *datasets: str, ref: str | None = None, instance: str | None = None) -> None:
+    """以管理連線直接改寫據點 A 的部分登記。正式入口已不會產生這種不一致，只在測試資料庫使用。"""
+    with psycopg.connect(admin_database_url) as admin:
+        for dataset in datasets:
+            assert admin.execute(
+                "UPDATE ragflow_tenant_dataset SET credential_ref = %s"
+                " WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
+                (ref or r.new, r.a, instance or r.inst, f"{dataset}-{r.suffix}")).rowcount == 1
+
+
 @pytest.fixture
 def rotation(stores):
     """據點 A 在共用實例有啟用與停用的登記各一筆；據點 B 共用同一實例，另有自己的專屬實例。"""
     session, a, b, login = stores
     suffix = uuid4().hex[:8]
     names = SimpleNamespace(
-        session=session, a=a["store"], b=b["store"], login=login, inst=f"rot-{suffix}", other=f"rot-other-{suffix}",
+        session=session, a=a["store"], b=b["store"], login=login, suffix=suffix, inst=f"rot-{suffix}", other=f"rot-other-{suffix}",
         dedicated=f"rot-ded-{suffix}", old=f"projects/ci/secrets/rot-{suffix}/versions/1",
         new=f"projects/ci/secrets/rot-{suffix}/versions/2", dedicated_ref=f"projects/ci/secrets/ded-{suffix}/versions/1")
     names.call = {"instance_id": names.inst, "expected_credential_ref": names.old, "new_credential_ref": names.new}
@@ -3263,6 +3277,279 @@ def test_registration_allows_same_ref_and_unrelated_scopes(rotation, admin_datab
         with pytest.raises(psycopg.errors.UniqueViolation):
             r.register(store, instance, dataset, ref, mode=mode)
     assert _registered_refs(admin_database_url, r.a, r.b) == refs
+
+
+@pytest.mark.parametrize("target", ["old", "new", "third"])
+def test_reconcile_restores_retrieval_after_refs_diverged(stores, rotation, admin_database_url, target):
+    """重現：登記已有兩種參照時，檢索、輪替與登記都被拒絕，只有正式修復入口能恢復。"""
+    r = rotation
+    r.register(r.a, r.inst, "ds-second", r.old)
+    env = SimpleNamespace(
+        session=r.session, store=stores[1], scope=r.session.switch(r.a), inst=r.inst, ds=f"ds-active-{r.suffix}",
+        cred=r.old, url=f"http://{r.inst}.internal:9380")
+    doc = _publish(env, b"policy before refs diverged")
+    _diverge(admin_database_url, r, "ds-second", "ds-inactive")
+    before = _registered_refs(admin_database_url, r.a, r.b)
+    registered = _register_audits(admin_database_url, r.a)
+
+    def register(ctx, dataset: str, ref: str) -> None:
+        ragflow_sync.register_tenant_dataset(
+            ctx, instance_id=r.inst, dataset_id=f"{dataset}-{r.suffix}", isolation_mode="DEDICATED_DATASET",
+            credential_ref=ref, base_url=env.url, embedding_model="BAAI/bge-m3@BAAI")
+
+    with pytest.raises(PermissionError, match="多個 RAGFlow 實例或憑證邊界"):
+        _env_search(env, doc)
+    for ref, other in ((r.old, r.new), (r.new, r.old)):
+        with pytest.raises(PermissionError, match="與預期的舊參照不符"):
+            with r.session.command(env.scope) as ctx:
+                ragflow_sync.rotate_tenant_credential_ref(
+                    ctx, instance_id=r.inst, expected_credential_ref=ref, new_credential_ref=other)
+        with pytest.raises(PermissionError, match="既有登記使用不同的 credential_ref"):
+            with r.session.command(env.scope) as ctx:
+                register(ctx, "ds-refused", ref)
+    assert _registered_refs(admin_database_url, r.a, r.b) == before
+    assert _register_audits(admin_database_url, r.a) == registered
+    assert _rotation_audits(admin_database_url, r.a) == []
+
+    # 依維運步驟：先取得含停用登記的完整現況，再指定唯一的目標參照。修正前沒有這個入口，失敗點就在這裡。
+    env.cred = {"old": r.old, "new": r.new, "third": f"{r.new}-third"}[target]
+    with r.session.command(env.scope) as ctx:
+        expected = {row["dataset_id"]: row["credential_ref"] for row in ragflow_sync.list_tenant_datasets(
+            ctx, instance_id=r.inst, active_only=False)}
+        result = ragflow_sync.reconcile_tenant_credential_refs(
+            ctx, instance_id=r.inst, expected_credential_refs=expected, credential_ref=env.cred)
+    assert expected == {f"ds-active-{r.suffix}": r.old, f"ds-second-{r.suffix}": r.new, f"ds-inactive-{r.suffix}": r.new}
+    # 其他據點與其他實例的登記不變，啟用狀態也不變。
+    assert _registered_refs(admin_database_url, r.a, r.b) == {
+        key: (env.cred, active) if key[:2] == (r.a, r.inst) else (ref, active) for key, (ref, active) in before.items()}
+    assert result == {
+        "tenant_id": r.a, "instance_id": r.inst, "previous_credential_refs": expected, "credential_ref": env.cred,
+        "dataset_ids": sorted(expected)}
+    assert _reconcile_audits(admin_database_url, r.a) == [{
+        "instance_id": r.inst, "previous_credential_refs": expected, "credential_ref": env.cred,
+        "updated_registrations": 3}]
+    assert _rotation_audits(admin_database_url, r.a) == []
+
+    def assert_recovered() -> None:
+        found = _env_search(env, doc)
+        assert (found.status, len(found.verified_citations)) == ("FOUND", 1)
+        with r.session.command(env.scope) as ctx:
+            for dataset in expected:
+                resolved: list[str] = []
+                ragflow_sync.create_ingestion_connector(
+                    ctx, instance_id=r.inst, dataset_id=dataset, require_active=False,
+                    transport=_FakeSyncTransport([]),
+                    credential_resolver=lambda ref: resolved.append(ref) or "ci-test-only-placeholder")
+                assert resolved == [env.cred]
+
+    assert_recovered()
+    with r.session.command(env.scope) as ctx:
+        register(ctx, "ds-after-reconcile", env.cred)
+    rotated = f"{r.new}-rotated"
+    with r.session.command(env.scope) as ctx:
+        ragflow_sync.rotate_tenant_credential_ref(
+            ctx, instance_id=r.inst, expected_credential_ref=env.cred, new_credential_ref=rotated)
+    env.cred = rotated
+    assert _refs_of(admin_database_url, r.a, r.inst) == [rotated] * 4
+    assert_recovered()
+
+
+@pytest.fixture
+def diverged(rotation, admin_database_url):
+    """據點 A 在共用實例的停用登記已使用另一個參照。"""
+    r = rotation
+    _diverge(admin_database_url, r, "ds-inactive")
+    r.expected = {f"ds-active-{r.suffix}": r.old, f"ds-inactive-{r.suffix}": r.new}
+    r.repair = {"instance_id": r.inst, "expected_credential_refs": r.expected, "credential_ref": r.new}
+    return r
+
+
+def test_reconcile_refusals_leave_registrations_and_audits_unchanged(diverged, conn, admin_database_url):
+    r = diverged
+    before = _registered_refs(admin_database_url, r.a, r.b)
+    active, inactive = r.expected
+
+    def refused(session, store, error, message, **values):
+        with pytest.raises(error, match=message) as caught:
+            with session.command(session.switch(store)) as ctx:
+                ragflow_sync.reconcile_tenant_credential_refs(ctx, **{**r.repair, **values})
+        for ref in (r.old, r.new, r.dedicated_ref):
+            assert ref not in str(caught.value)
+        assert _registered_refs(admin_database_url, r.a, r.b) == before
+        assert _reconcile_audits(admin_database_url, r.a) == _reconcile_audits(admin_database_url, r.b) == []
+
+    for expected in (
+            {active: r.old}, {inactive: r.new}, {**r.expected, "ds-extra": r.old},
+            {**r.expected, active: f"{r.old}-stale"}, {active: r.new, inactive: r.old}):
+        refused(r.session, r.a, PermissionError, "登記不符", expected_credential_refs=expected)
+    refused(r.session, r.a, PermissionError, "找不到租戶", instance_id=f"{r.inst}-missing")
+    refused(r.session, r.a, PermissionError, "找不到租戶", instance_id=r.dedicated)
+    # 據點 B 只能看到自己的登記，不能修復據點 A。
+    refused(r.session, r.b, PermissionError, "登記不符")
+    # 原本已一致的登記須走輪替。
+    refused(r.session, r.a, PermissionError, "rotate_tenant_credential_ref", instance_id=r.other,
+            expected_credential_refs={f"ds-elsewhere-{r.suffix}": r.old})
+    refused(r.session, r.a, psycopg.errors.UniqueViolation, "RAGFLOW_ISOLATION_CONFLICT",
+            credential_ref=r.dedicated_ref)
+    for role in ("VIEWER", "OPERATOR"):
+        other = StoreSession(conn, organization_id=r.session.org, actor_id=uuid4())
+        with r.session.command(r.session.switch(r.a)) as ctx:
+            change_member(ctx, other.actor, login=r.login, role=role)
+        refused(other, r.a, PermissionError, "據點角色不符")
+
+
+def test_reconcile_rolls_back_with_the_callers_transaction(diverged, admin_database_url, monkeypatch):
+    r = diverged
+    before = _registered_refs(admin_database_url, r.a, r.b)
+    with pytest.raises(RuntimeError, match="rollback"):
+        with r.session.command(r.session.switch(r.a)) as ctx:
+            ragflow_sync.reconcile_tenant_credential_refs(ctx, **r.repair)
+            raise RuntimeError("rollback")
+    assert _registered_refs(admin_database_url, r.a, r.b) == before
+    assert _reconcile_audits(admin_database_url, r.a) == []
+
+    # 鎖列之後才由資料庫直接新增的登記不在對照表內，更新筆數不符時整批回滾。
+    lock = ragflow_sync._lock_instance_registrations
+
+    def lock_then_insert(*args):
+        rows = lock(*args)
+        with psycopg.connect(admin_database_url) as admin:
+            admin.execute(
+                "INSERT INTO ragflow_tenant_dataset (tenant_id, instance_id, dataset_id, isolation_mode,"
+                " credential_ref, base_url, embedding_model) VALUES (%s, %s, %s, 'DEDICATED_DATASET', %s, %s, %s)",
+                (r.a, r.inst, f"ds-late-{r.suffix}", r.old, f"http://{r.inst}.internal:9380", "BAAI/bge-m3@BAAI"))
+        return rows
+
+    monkeypatch.setattr(ragflow_sync, "_lock_instance_registrations", lock_then_insert)
+    with pytest.raises(RuntimeError, match="更新筆數"):
+        with r.session.command(r.session.switch(r.a)) as ctx:
+            ragflow_sync.reconcile_tenant_credential_refs(ctx, **r.repair)
+    assert _registered_refs(admin_database_url, r.a, r.b) == {
+        **before, (r.a, r.inst, f"ds-late-{r.suffix}"): (r.old, True)}
+    assert _reconcile_audits(admin_database_url, r.a) == []
+
+
+@pytest.mark.parametrize("session_lock", [True, False])
+def test_concurrent_reconcile_has_one_winner(
+        diverged, admin_database_url, app_database_url, monkeypatch, session_lock):
+    """兩條連線以同一份對照表修復。即使略過據點命令鎖，列鎖仍須只讓一方成功。"""
+    r = diverged
+    if not session_lock:
+        monkeypatch.setattr(approval_repository, "lock_authority", lambda *_args: None)
+
+    def reconcile(ctx, name: str) -> None:
+        ragflow_sync.reconcile_tenant_credential_refs(ctx, **{**r.repair, "credential_ref": f"{r.new}-{name}"})
+
+    def first(ctx, pause) -> None:
+        reconcile(ctx, "first")
+        pause()
+
+    outcomes = _run_overlapping(r, admin_database_url, app_database_url, first, lambda ctx: reconcile(ctx, "second"))
+    assert outcomes["first"] == "done", outcomes
+    assert isinstance(outcomes["second"], PermissionError), outcomes
+    assert "登記不符" in str(outcomes["second"])
+    assert _refs_of(admin_database_url, r.a, r.inst) == [f"{r.new}-first"] * 2
+    assert len(_reconcile_audits(admin_database_url, r.a)) == 1
+
+
+def test_reconcile_locks_every_trigger_key_before_updating(diverged, monkeypatch):
+    """鍵公式若與觸發器不同，更新時就會多取得預先鎖定以外的 advisory lock。"""
+    r = diverged
+    update = ragflow_sync._set_instance_credential_ref
+    held: list[set] = []
+
+    def record(ctx) -> None:
+        held.append(set(ctx.conn.execute(
+            "SELECT classid, objid FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()").fetchall()))
+
+    def recorded_update(ctx, *args) -> int:
+        record(ctx)
+        updated = update(ctx, *args)
+        record(ctx)
+        return updated
+
+    monkeypatch.setattr(ragflow_sync, "_set_instance_credential_ref", recorded_update)
+    with r.session.command(r.session.switch(r.a)) as ctx:
+        ragflow_sync.reconcile_tenant_credential_refs(ctx, **{**r.repair, "credential_ref": f"{r.new}-third"})
+    before, after = held
+    # 據點命令鎖、三個參照、實例與端點各一。
+    assert len(before) == 6 and after == before
+
+
+@pytest.mark.parametrize("session_lock", [True, False])
+def test_reconcile_does_not_deadlock_with_another_tenant_rotating_on_the_shared_instance(
+        rotation, admin_database_url, app_database_url, monkeypatch, session_lock):
+    """據點 B 先取得參照 Y 再等共用實例，據點 A 若更新首列就取得實例鎖、到次列才等 Y，兩者會互鎖。
+
+    觸發器只在單列內依鍵值排序，因此先挑出 Y 的鍵小於實例與端點的名稱，再由第三條連線持有 Y，
+    讓 B、A 依序排隊後才放行，順序固定且不靠時間差。
+    """
+    r = rotation
+    if not session_lock:
+        monkeypatch.setattr(approval_repository, "lock_authority", lambda *_args: None)
+    with psycopg.connect(admin_database_url) as admin:
+        ref_y, key_y = admin.execute(
+            "SELECT ref, k FROM (SELECT ref, hashtextextended('ragflow_credential:' || ref, 0) AS k"
+            " FROM (SELECT %s::text || '-y' || n AS ref FROM generate_series(1, 200) AS n) AS c) AS keyed"
+            " ORDER BY k LIMIT 1", (r.old,)).fetchone()
+        shared, shared_key = admin.execute(
+            "SELECT inst, k FROM (SELECT inst, least(hashtextextended('ragflow_instance:' || inst, 0),"
+            " hashtextextended('ragflow_endpoint:http://' || inst || '.internal:9380', 0)) AS k"
+            " FROM (SELECT %s::text || '-s' || n AS inst FROM generate_series(1, 200) AS n) AS c) AS keyed"
+            " ORDER BY k DESC LIMIT 1", (r.inst,)).fetchone()
+    assert key_y < shared_key
+    r.register(r.a, shared, "ds-1", r.old)
+    r.register(r.a, shared, "ds-2", r.old)
+    _diverge(admin_database_url, r, "ds-2", ref=ref_y, instance=shared)
+    r.register(r.b, shared, "ds-b-shared", ref_y)
+
+    def rotate_b(ctx) -> None:
+        ragflow_sync.rotate_tenant_credential_ref(
+            ctx, instance_id=shared, expected_credential_ref=ref_y, new_credential_ref=f"{r.new}-b")
+
+    def reconcile_a(ctx) -> None:
+        ragflow_sync.reconcile_tenant_credential_refs(
+            ctx, instance_id=shared, credential_ref=r.new,
+            expected_credential_refs={f"ds-1-{r.suffix}": r.old, f"ds-2-{r.suffix}": ref_y})
+
+    outcomes: dict[str, object] = {}
+
+    def run(name: str, store: str, operation) -> None:
+        try:
+            with repo_db.connect(app_database_url) as own:
+                session = StoreSession(own, organization_id=r.session.org, actor_id=r.session.actor)
+                with session.command(session.switch(store)) as ctx:
+                    operation(ctx)
+            outcomes[name] = "done"
+        except BaseException as exc:
+            outcomes[name] = exc
+
+    def wait_for_queue(expected: int) -> None:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            with psycopg.connect(admin_database_url) as admin:
+                queued = admin.execute(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1"
+                    " AND ((classid::bigint << 32) | objid::bigint) = %s", (key_y,)).fetchone()[0]
+            if queued == expected:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"等不到 {expected} 條連線排隊: {outcomes}")
+
+    threads = [threading.Thread(target=run, args=args, daemon=True) for args in (
+        ("rotate", r.b, rotate_b), ("reconcile", r.a, reconcile_a))]
+    with psycopg.connect(admin_database_url) as holder:
+        holder.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (key_y,))
+        for position, thread in enumerate(threads, start=1):
+            thread.start()
+            wait_for_queue(position)
+    for thread in threads:
+        thread.join(timeout=15.0)
+        assert not thread.is_alive()
+    assert outcomes == {"rotate": "done", "reconcile": "done"}
+    assert _refs_of(admin_database_url, r.a, shared) == [r.new] * 2
+    assert _refs_of(admin_database_url, r.b, shared) == [f"{r.new}-b"]
+    assert len(_reconcile_audits(admin_database_url, r.a)) == len(_rotation_audits(admin_database_url, r.b)) == 1
 
 
 def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync(

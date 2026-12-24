@@ -1042,9 +1042,9 @@ class _EmptyMappingStore:
 
 
 def _lock_instance_registrations(ctx: Any, instance_id: str) -> list[Any]:
-    """鎖定並讀取本租戶在同一實例的全部登記（含已停用），登記與輪替共用。
+    """鎖定並讀取本租戶在同一實例的全部登記（含已停用），登記、輪替與修復共用。
 
-    兩者都先取得這裡的列鎖，再由寫入時的觸發器取得 advisory lock，順序一致才不會互鎖。
+    三者都先取得這裡的列鎖，再取得觸發器使用的 advisory lock，順序一致才不會互鎖。
     """
     return ctx.conn.execute(
         """
@@ -1056,6 +1056,43 @@ def _lock_instance_registrations(ctx: Any, instance_id: str) -> list[Any]:
         """,
         (ctx.tenant, instance_id),
     ).fetchall()
+
+
+def _lock_reconcile_keys(ctx: Any, instance_id: str, credential_ref: str) -> None:
+    """更新前依鍵值順序，一次取得本租戶在此實例各列觸發器會用到的全部 advisory lock。
+
+    觸發器只在單列內排序。修復時各列的目前參照不同，跨列取鎖的順序會與共用實例的其他租戶相反而互鎖。
+    鍵公式必須與 ``guard_ragflow_tenant_dataset_isolation`` 相同；同一交易可重複取得，觸發器不會再等待。
+    """
+    keys = ctx.conn.execute(
+        """
+        SELECT DISTINCT hashtextextended(v.name, 0) AS lock_key
+        FROM ragflow_tenant_dataset r
+        CROSS JOIN LATERAL (VALUES
+            ('ragflow_credential:' || r.credential_ref),
+            ('ragflow_credential:' || %s::text),
+            ('ragflow_instance:' || r.instance_id),
+            ('ragflow_endpoint:' || r.base_url)
+        ) AS v(name)
+        WHERE r.tenant_id = %s AND r.instance_id = %s
+        ORDER BY lock_key
+        """,
+        (credential_ref, ctx.tenant, instance_id),
+    ).fetchall()
+    for (key,) in keys:
+        ctx.conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (key,))
+
+
+def _set_instance_credential_ref(ctx: Any, instance_id: str, credential_ref: str) -> int:
+    """把本租戶在同一實例的全部登記改用同一個參照並回傳更新筆數，輪替與修復共用。"""
+    return ctx.conn.execute(
+        """
+        UPDATE ragflow_tenant_dataset
+        SET credential_ref = %s, updated_at = clock_timestamp()
+        WHERE tenant_id = %s AND instance_id = %s
+        """,
+        (credential_ref, ctx.tenant, instance_id),
+    ).rowcount
 
 
 def register_tenant_dataset(
@@ -1091,7 +1128,8 @@ def register_tenant_dataset(
     if any(row[1] != clean_cred for row in _lock_instance_registrations(ctx, clean_instance)):
         raise PermissionError(
             "租戶在此 RAGFlow 實例的既有登記使用不同的 credential_ref，未新增登記；"
-            "請先確認現有參照，需要更換時使用 rotate_tenant_credential_ref"
+            "請先確認現有參照，需要更換時使用 rotate_tenant_credential_ref，"
+            "既有登記彼此不一致時使用 reconcile_tenant_credential_refs"
         )
     ctx.conn.execute(
         """
@@ -1143,6 +1181,7 @@ def rotate_tenant_credential_ref(
 
     包含已停用的登記，因為待撤回的文件仍須經它送出；同一實例留有不同參照時檢索也會被拒絕。
     任一登記的參照與 ``expected_credential_ref`` 不符時全部不更新，因此並行輪替只有一方成功。
+    登記彼此不一致時改用 ``reconcile_tenant_credential_refs``。
     參照是秘密的名稱而非金鑰內容，不得傳入 API key。專屬憑證衝突由資料庫觸發器拒絕。
     """
     ctx.require("MANAGER")
@@ -1156,15 +1195,11 @@ def rotate_tenant_credential_ref(
     if not rows:
         raise PermissionError("找不到租戶在此 RAGFlow 實例的登記")
     if any(row[1] != expected_ref for row in rows):
-        raise PermissionError("登記的 credential_ref 與預期的舊參照不符，未更新任何登記")
-    ctx.conn.execute(
-        """
-        UPDATE ragflow_tenant_dataset
-        SET credential_ref = %s, updated_at = clock_timestamp()
-        WHERE tenant_id = %s AND instance_id = %s
-        """,
-        (new_ref, ctx.tenant, clean_instance),
-    )
+        raise PermissionError(
+            "登記的 credential_ref 與預期的舊參照不符，未更新任何登記；"
+            "登記彼此不一致時使用 reconcile_tenant_credential_refs"
+        )
+    _set_instance_credential_ref(ctx, clean_instance, new_ref)
     ctx.audit(
         "RAGFLOW_CREDENTIAL_ROTATE",
         ctx.tenant,
@@ -1179,6 +1214,66 @@ def rotate_tenant_credential_ref(
         "previous_credential_ref": expected_ref,
         "credential_ref": new_ref,
         "dataset_ids": [row[0] for row in rows],
+    }
+
+
+def reconcile_tenant_credential_refs(
+    ctx: Any,
+    *,
+    instance_id: str,
+    expected_credential_refs: Mapping[str, str],
+    credential_ref: str,
+) -> dict[str, Any]:
+    """在呼叫端的同一交易內，把本租戶在同一實例彼此不一致的登記收斂為 ``credential_ref``（限 ``MANAGER``）。
+
+    ``expected_credential_refs`` 是該實例全部登記（含已停用）的 ``dataset_id`` 與目前參照，任一筆不符就全部不更新，
+    因此並行修復只有一方成功。目標參照由呼叫端指定，本函式不判斷哪一個參照正確。
+    登記原本已一致時改用 ``rotate_tenant_credential_ref``。
+    參照是秘密的名稱而非金鑰內容，不得傳入 API key。專屬憑證衝突由資料庫觸發器拒絕。
+    """
+    ctx.require("MANAGER")
+    clean_instance = _require_non_empty(instance_id, "instance_id")
+    if not isinstance(expected_credential_refs, Mapping) or not expected_credential_refs:
+        raise ValueError("expected_credential_refs 必須為非空的 dataset_id 與 credential_ref 對照表")
+    expected_refs = {
+        _require_non_empty(dataset, "expected_credential_refs 的 dataset_id"):
+            _require_non_empty(ref, "expected_credential_refs 的 credential_ref")
+        for dataset, ref in expected_credential_refs.items()
+    }
+    if len(expected_refs) != len(expected_credential_refs):
+        raise ValueError("expected_credential_refs 的 dataset_id 重複")
+    target_ref = _require_non_empty(credential_ref, "credential_ref")
+
+    current_refs = {row[0]: row[1] for row in _lock_instance_registrations(ctx, clean_instance)}
+    if not current_refs:
+        raise PermissionError("找不到租戶在此 RAGFlow 實例的登記")
+    if current_refs != expected_refs:
+        raise PermissionError(
+            "expected_credential_refs 與租戶在此 RAGFlow 實例的登記不符，未更新任何登記；"
+            "請以 list_tenant_datasets(active_only=False) 重新取得完整現況"
+        )
+    if len(set(current_refs.values())) == 1:
+        raise PermissionError(
+            "租戶在此 RAGFlow 實例的登記已使用同一個 credential_ref，未更新任何登記；"
+            "需要更換時使用 rotate_tenant_credential_ref"
+        )
+    _lock_reconcile_keys(ctx, clean_instance, target_ref)
+    if _set_instance_credential_ref(ctx, clean_instance, target_ref) != len(current_refs):
+        raise RuntimeError("更新筆數與 expected_credential_refs 不符，必須回滾交易")
+    ctx.audit(
+        "RAGFLOW_CREDENTIAL_RECONCILE",
+        ctx.tenant,
+        instance_id=clean_instance,
+        previous_credential_refs=current_refs,
+        credential_ref=target_ref,
+        updated_registrations=len(current_refs),
+    )
+    return {
+        "tenant_id": ctx.tenant,
+        "instance_id": clean_instance,
+        "previous_credential_refs": current_refs,
+        "credential_ref": target_ref,
+        "dataset_ids": list(current_refs),
     }
 
 
@@ -4751,6 +4846,7 @@ __all__ = [
     "prepare_source_document_withdrawal",
     "reconcile_deleted_document",
     "reconcile_document_index",
+    "reconcile_tenant_credential_refs",
     "register_tenant_dataset",
     "retry_pending_delete",
     "rotate_tenant_credential_ref",
