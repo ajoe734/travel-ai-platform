@@ -104,6 +104,7 @@
 4. **還原舊備份會讓備份後才撤回的文件重新出現在引擎內。** 平台仍不引用，命中 0。依程式 `retry_pending_delete` 會因紀錄已是 `DELETED` 而略過，本次改用連接器的 `disable_and_delete_documents` 清除成功。還原後須對帳引擎端的多餘文件。
    - 後續（DEV-32）：已新增正式對帳入口並在實機清除成功，見下節。
 5. **引擎完全無回應時，每次查詢都等滿 5 秒。** 語音通話需要更短的逾時或熔斷。
+   - 後續（DEV-34）：`knowledge.search` 已遵守 Gateway 傳入的 `deadline_ms`，並限制整次請求的總時間，見[檢索時限](../../operations/ragflow.md#5-故障降級撤回傳播與索引重建)。只以本機合成伺服器驗證，沒有重跑實機量測。正式語音時限的數值仍待核准，也沒有加入熔斷。
 6. **文件引擎停止時標為 `retryable=false`**（`RAGFLOW_API_ERROR`），但服務恢復後可重查成功。呼叫端若依此欄位決定是否重試，會過早放棄。
 7. **`ragflow-api` 在還原演練重建容器後重啟 8 次，原因未查明。**
    - 還原演練前讀數為 0（[containers-before-restore.json](run-51428143936/containers-before-restore.json)），結束時為 8（[resources.json](run-51428143936/resources.json) 的 `containers_at_end`）。演練以 `down -v` 刪除並重建容器，所以這 8 次都發生在重建後到結束之間。兩次讀取都沒有記憶體不足的紀錄。

@@ -95,6 +95,25 @@
 | `LOOPBACK_SIMULATION` | 合成 `PBX_ARI_EXTERNAL_MEDIA` 握手、`MEDIA_XOFF`/`MEDIA_XON`、barge-in 截斷圍欄、斷線重連 generation fence | **已實跑通過（純進程內合成，非真實 Asterisk）** |
 | `REAL_MEDIA_CARRIER` | 真實 Asterisk ARI、SIP trunk、電信號碼、WebRTC signaling/ICE、即時語音 LLM provider、錄音物件儲存 | **未執行（缺正式環境／帳號／授權；交 `VOICE-E2E-TRAVEL-01`）** |
 
+### 5.3 `deadline_ms` 的實際作用
+
+`tool_proposal` 可帶 `deadline_ms`（1 至 30000 的整數）。未提供時，boundary 補上契約預設的 5000。這個欄位由 Gateway 事件提供，放進工具參數會被拒絕。正式語音應使用的數值尚未核准。
+
+Travel 執行器（[gateway.py](../../services/voice/gateway.py) 的 `_execute`）一開始就把它換成單調時鐘的截止點，並一路傳到 RAGFlow 連接器。
+
+| 項目 | 行為 |
+| --- | --- |
+| 適用工具 | 只有 `knowledge.search`。查價、訂位、改期、取消、退款與收據查詢的逾時行為不變 |
+| 計入的時間 | 從進入執行器起，包含送出前的授權與資料庫讀取，以及整次 RAGFlow 請求 |
+| 送往 RAGFlow 的時限 | 剩餘時間與 `RagflowConfig.timeout_seconds` 的較小值，在送出前才計算 |
+| 送出前已用完 | 不送出請求，知識結果為 `UNKNOWN` 且沒有引用 |
+| 請求途中用完 | 關閉連線，知識結果為 `UNKNOWN`，不自動重送。同一通話可繼續查詢 |
+| 回應已收到 | 授權、撤回、來源版本與租戶核對全部執行，不因截止點已過而略過 |
+
+`deadline_ms` 不是整個工具呼叫的硬性上限。進行中的資料庫查詢不會被中斷，收到回應後的核對也可能超過截止點。進入執行器之前的事件檢查不計入。
+
+工具執行結果的 `outcome` 在上述情況仍為 `ok`，因為查詢已有明確結論。呼叫端須讀 `data.result.status` 判斷是否有答案。
+
 ## 6. 追溯矩陣
 
 | 來源／驗收鍵 | 對應契約或實作 | 測試覆蓋 |
