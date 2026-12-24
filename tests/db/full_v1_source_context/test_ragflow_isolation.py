@@ -3614,8 +3614,9 @@ def _env_connector(env, transport) -> RagflowIngestionConnector:
         _boundary(env.store["store"], env.inst, env.ds, env.cred, base_url=env.url), transport=transport)
 
 
-def _publish(env, content: bytes, *, source_id: str | None = None, expected_revision: int = 0) -> SimpleNamespace:
-    """以正式流程登記、核准、同步並索引一個版本，回傳識別與引擎端文件。"""
+def _submit(env, content: bytes, transport, *, doc_id: str, source_id: str | None = None,
+            expected_revision: int = 0) -> SimpleNamespace:
+    """以正式流程登記、核准並同步一個版本一次，回傳識別與引擎端應有的文件。"""
     payload = DocumentPayload(
         document_name="policy.txt", source_uri="gs://travel-ci/a/policy.txt",
         source_hash=sha256(content).hexdigest(), mode="local", content_bytes=content,
@@ -3629,22 +3630,28 @@ def _publish(env, content: bytes, *, source_id: str | None = None, expected_revi
             ctx, env.store, source_id=source_id, expected_revision=expected_revision, source_revision=source_revision)
         approval_id, approved_at = _seed_sync_approval(
             ctx, env.store, source_id=source_id, revision=revision, payload=payload, **scope_kw)
-    doc_id = f"doc-{uuid4().hex[:8]}"
     ragflow_sync.sync_source_document(
         env.session, env.scope, source_id=source_id, revision=revision, document_payload=payload,
         approval_id=approval_id, approved_at=approved_at, effective_from=EFF_FROM, effective_until=EFF_UNTIL,
-        ingestion_connector=_env_connector(
-            env, _FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})])),
-        **scope_kw,
+        ingestion_connector=_env_connector(env, transport), **scope_kw,
     )
     remote = _remote_doc(env.store["store"], doc_id, env.ds, source_id, revision, payload, instance_id=env.inst,
                          source_revision=source_revision)
+    return SimpleNamespace(source_id=source_id, revision=revision, doc_id=doc_id, remote=remote)
+
+
+def _publish(env, content: bytes, *, source_id: str | None = None, expected_revision: int = 0) -> SimpleNamespace:
+    """以正式流程同步並索引一個版本，回傳識別與引擎端文件。"""
+    doc_id = f"doc-{uuid4().hex[:8]}"
+    doc = _submit(
+        env, content, _FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
+        doc_id=doc_id, source_id=source_id, expected_revision=expected_revision)
     indexed = ragflow_sync.reconcile_document_index(
-        env.session, env.scope, source_id=source_id, revision=revision,
-        ingestion_connector=_env_connector(env, _FakeSyncTransport([_sync_ok({"docs": [remote]})])),
+        env.session, env.scope, source_id=doc.source_id, revision=doc.revision,
+        ingestion_connector=_env_connector(env, _FakeSyncTransport([_sync_ok({"docs": [doc.remote]})])),
     )
     assert indexed["index_state"] == "INDEXED"
-    return SimpleNamespace(source_id=source_id, revision=revision, doc_id=doc_id, remote=remote)
+    return doc
 
 
 def _env_search(env, *documents: SimpleNamespace):
@@ -3853,3 +3860,106 @@ def test_superseded_version_cleanup_keeps_current_version_searchable(stores):
     found = _env_search(env, current)
     assert found.status == "FOUND"
     assert [item.revision for item in found.verified_citations] == [current.revision]
+
+
+# --- 上傳未取得文件識別時的撤回與重試 ---
+
+
+def _withdraw(env, doc, transport) -> dict:
+    return ragflow_sync.withdraw_source_document(
+        env.session, env.scope, source_id=doc.source_id, revision=doc.revision, purpose="guest_terms",
+        reason="停止適用", ingestion_connector=_env_connector(env, transport))
+
+
+def _retry_delete(env, doc, transport) -> dict:
+    return ragflow_sync.retry_pending_delete(
+        env.session, env.scope, source_id=doc.source_id, revision=doc.revision,
+        ingestion_connector=_env_connector(env, transport))
+
+
+def _upload_columns(env, doc) -> tuple:
+    with env.session.command(env.scope) as ctx:
+        return ctx.conn.execute(
+            """SELECT upload_state, ragflow_document_id, revoked_at, deleted_at FROM ragflow_document_sync
+               WHERE tenant_id = %s AND source_id = %s AND revision = %s""",
+            (env.store["store"], doc.source_id, doc.revision),
+        ).fetchone()
+
+
+def _delete_audits(admin_database_url, env, doc) -> list[tuple]:
+    with psycopg.connect(admin_database_url) as admin:
+        return admin.execute(
+            """SELECT action, detail->>'index_state', detail->>'reason' FROM scope_event
+               WHERE tenant_id = %s AND subject = %s
+                 AND action IN ('RAGFLOW_DOC_WITHDRAW', 'RAGFLOW_DOC_DELETE_RETRY')
+               ORDER BY action DESC""",
+            (env.store["store"], doc.source_id),
+        ).fetchall()
+
+
+@pytest.mark.parametrize("previously_stuck", [False, True])
+def test_rejected_upload_closes_when_engine_reports_name_absent(stores, conn, admin_database_url, previously_stuck):
+    session, a, _, _ = stores
+    env = _register(session, a)
+    rejected = SyncHttpResponse(200, json.dumps({"code": 102, "message": "file type not supported"}).encode("utf-8"))
+    doc = _submit(env, b"rejected policy", _FakeSyncTransport([rejected]), doc_id="doc-never-accepted")
+    assert _upload_columns(env, doc) == ("FAILED", None, None, None)
+
+    expected_audits = []
+    if previously_stuck:
+        # 首次查詢未確認，紀錄先留在待刪除，再由重試入口收斂。
+        kept = _withdraw(env, doc, _FakeSyncTransport([TimeoutError()]))
+        assert (kept["index_state"], kept["retryable"]) == ("WITHDRAW_PENDING", True)
+        assert _sync_row(env, doc) == ("WITHDRAW_PENDING", True, False, "RECONCILE_LIST_TIMEOUT")
+        expected_audits.append(("RAGFLOW_DOC_WITHDRAW", "WITHDRAW_PENDING", "RECONCILE_LIST_TIMEOUT"))
+    revoked_before = _upload_columns(env, doc)[2]
+
+    def blocked(_request) -> None:
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+        assert _sync_row(env, doc)[:3] == ("WITHDRAW_PENDING", True, False)
+        assert _env_search(env, doc).verified_citations == ()
+
+    engine = _FakeEngine(before_send=blocked)
+    result = (_retry_delete if previously_stuck else _withdraw)(env, doc, engine)
+    assert (result["index_state"], result["deleted"], result["retryable"], result["reason"]) == (
+        "DELETED", True, False, "UPLOAD_NEVER_ACCEPTED_CONFIRMED")
+    assert engine.calls == ["GET"]
+    assert _sync_row(env, doc) == ("DELETED", True, True, "UPLOAD_NEVER_ACCEPTED_CONFIRMED")
+    settled = _upload_columns(env, doc)
+    assert settled[:2] == ("FAILED", None)
+    if previously_stuck:
+        assert settled[2] == revoked_before
+    expected_audits.append(("RAGFLOW_DOC_DELETE_RETRY" if previously_stuck else "RAGFLOW_DOC_WITHDRAW",
+                            "DELETED", "UPLOAD_NEVER_ACCEPTED_CONFIRMED"))
+    assert _delete_audits(admin_database_url, env, doc) == expected_audits
+    search = _env_search(env, doc)
+    assert (search.status, len(search.verified_citations)) == ("NO_ANSWER", 0)
+
+    # 再次執行不送出任何請求，也不改動結案紀錄。
+    assert _retry_delete(env, doc, engine)["deleted"] is True
+    assert engine.calls == ["GET"] and _upload_columns(env, doc) == settled
+
+
+def test_unconfirmed_upload_stays_pending_when_engine_reports_name_absent(stores, admin_database_url):
+    session, a, _, _ = stores
+    env = _register(session, a)
+    doc = _submit(env, b"policy with lost response", _FakeSyncTransport([TimeoutError()]), doc_id="doc-late")
+    engine = _FakeEngine()
+    for attempt in (_withdraw, _retry_delete):
+        kept = attempt(env, doc, engine)
+        assert (kept["index_state"], kept["deleted"], kept["retryable"], kept["reason"]) == (
+            "WITHDRAW_PENDING", False, True, "REMOTE_DOCUMENT_NOT_CONFIRMED")
+        assert _sync_row(env, doc) == ("WITHDRAW_PENDING", True, False, "UNCONFIRMED_REMOTE_DOCUMENT")
+        assert _upload_columns(env, doc)[:2] == ("UNKNOWN", None)
+    assert engine.calls == ["GET", "GET"]
+    assert _delete_audits(admin_database_url, env, doc) == [
+        ("RAGFLOW_DOC_WITHDRAW", "WITHDRAW_PENDING", "REMOTE_DOCUMENT_NOT_CONFIRMED"),
+        ("RAGFLOW_DOC_DELETE_RETRY", "WITHDRAW_PENDING", "REMOTE_DOCUMENT_NOT_CONFIRMED"),
+    ]
+    search = _env_search(env, doc)
+    assert (search.status, len(search.verified_citations)) == ("NO_ANSWER", 0)
+
+    # 文件稍後出現時，仍須確認歸屬後才刪除並結案。
+    late = _FakeEngine(dict(doc.remote))
+    assert _retry_delete(env, doc, late)["index_state"] == "DELETED"
+    assert late.docs == {} and _upload_columns(env, doc)[:2] == ("UPLOADED", "doc-late")

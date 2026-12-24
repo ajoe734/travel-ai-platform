@@ -5785,15 +5785,8 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
     def _deleted_document(self) -> dict:
         """以正式流程同步、索引並撤回一份文件；回傳其平台紀錄。"""
         self._register_default_dataset()
-        ragflow_sync.sync_source_document(
-            self.session_a, self.scope_a, source_id=self.source_id, revision=1, instance_id=self.instance_id,
-            dataset_id=self.dataset_id, channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
-            source_context_purpose="guest_terms", visibility="traveler_visible", document_payload=self.payload,
-            approval_id=self._seed_approval(), approved_at=EFF_FROM, effective_from=EFF_FROM, effective_until=EFF_UNTIL,
-            ingestion_connector=self._connector(
-                _SyncFakeTransport([_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})])),
-            now=BASE_TIME,
-        )
+        self._sync(self._seed_approval(), _SyncFakeTransport(
+            [_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})]))
         indexed = ragflow_sync.reconcile_document_index(
             self.session_a, self.scope_a, source_id=self.source_id, revision=1, now=BASE_TIME,
             ingestion_connector=self._connector(_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc()]})])),
@@ -5809,6 +5802,15 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
 
     def _connector(self, transport) -> RagflowIngestionConnector:
         return RagflowIngestionConnector(self._boundary(), transport=transport)
+
+    def _sync(self, approval_id: str, transport) -> dict:
+        return ragflow_sync.sync_source_document(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1, instance_id=self.instance_id,
+            dataset_id=self.dataset_id, channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            source_context_purpose="guest_terms", visibility="traveler_visible", document_payload=self.payload,
+            approval_id=approval_id, approved_at=EFF_FROM, effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+            ingestion_connector=self._connector(transport), now=BASE_TIME,
+        )
 
     def _row(self) -> dict:
         return self.db.committed_doc_syncs[(self.tenant_a, self.source_id, 1)]
@@ -6110,6 +6112,144 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             call(self.session_a, self.scope_a)
         self.db.doc_syncs[(self.tenant_a, self.source_id, 1)]["index_state"] = "DELETED"
         self.assertEqual((engine.calls, self._row()), ([], before))
+
+    # --- 上傳未取得文件識別時的撤回與對帳 ---
+
+    def _upload_without_id(self, response: SyncHttpResponse | Exception, upload_state: str) -> str:
+        """以正式流程上傳一次但未取得文件識別；回傳批准識別供重跑同步。"""
+        self.setUp()
+        self._register_default_dataset()
+        approval_id = self._seed_approval()
+        transport = _SyncFakeTransport([response])
+        if isinstance(response, RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self._sync(approval_id, transport)
+        else:
+            self._sync(approval_id, transport)
+        self.assertEqual([request.method for request in transport.requests], ["POST"])
+        self.assertEqual((self._row()["upload_state"], self._row()["ragflow_document_id"]), (upload_state, None))
+        return approval_id
+
+    def _withdraw(self, transport) -> dict:
+        return ragflow_sync.withdraw_source_document(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1, purpose="guest_terms",
+            reason="政策撤回", ingestion_connector=self._connector(transport), withdraw_governance=False)
+
+    def _retry_delete(self, transport) -> dict:
+        return ragflow_sync.retry_pending_delete(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1,
+            ingestion_connector=self._connector(transport))
+
+    def _stuck_pending_delete(self) -> None:
+        """重現舊版把查無檔名當成查詢失敗後留下的紀錄。"""
+        note = f"RECONCILE_LIST_you don't own the document {self._remote_name()}"
+        with self.session_a.command(self.scope_a) as ctx:
+            plan = ragflow_sync.prepare_source_document_withdrawal(
+                ctx, source_id=self.source_id, revision=1, purpose="guest_terms", reason="政策撤回",
+                ingestion_connector=self._connector(_SyncFakeTransport([])), withdraw_governance=False)
+        with self.session_a.command(self.scope_a) as ctx:
+            ragflow_sync.commit_source_document_delete_result(ctx, plan=plan, outcome=ragflow_sync.DeleteIoOutcome(
+                final_state="WITHDRAW_PENDING", deleted=False, retryable=True, ragflow_document_id=None, receipt=None,
+                reason=note, delete_receipt_note=note))
+        self.assertEqual((self._row()["index_state"], self._row()["delete_receipt"]), ("WITHDRAW_PENDING", note))
+
+    def _assert_never_accepted(self, result: dict, transport: _SyncFakeTransport) -> None:
+        self.assertEqual((result["index_state"], result["deleted"], result["retryable"], result["reason"]),
+                         ("DELETED", True, False, "UPLOAD_NEVER_ACCEPTED_CONFIRMED"))
+        self.assertEqual([request.method for request in transport.requests], ["GET"])
+        self.assertEqual(parse_qs(urlsplit(transport.requests[0].url).query), {"name": [self._remote_name()]})
+        row = self._row()
+        self.assertEqual((row["index_state"], row["upload_state"], row["ragflow_document_id"], row["delete_receipt"]),
+                         ("DELETED", "FAILED", None, "UPLOAD_NEVER_ACCEPTED_CONFIRMED"))
+        self.assertIsNotNone(row["deleted_at"])
+        self._assert_blocked()
+
+    def test_withdrawing_rejected_upload_closes_when_engine_reports_name_absent(self) -> None:
+        self._upload_without_id(_sync_error("This type of file has not been supported yet!"), "FAILED")
+        transport = _SyncFakeTransport([_sync_absent(self._remote_name())])
+        self._assert_never_accepted(self._withdraw(transport), transport)
+        self.assertEqual(self._audits("RAGFLOW_DOC_WITHDRAW")[-1]["reason"], "UPLOAD_NEVER_ACCEPTED_CONFIRMED")
+
+    def test_previously_stuck_rejected_upload_converges_on_retry(self) -> None:
+        self._upload_without_id(_sync_error("This type of file has not been supported yet!"), "FAILED")
+        self._stuck_pending_delete()
+        transport = _SyncFakeTransport([_sync_absent(self._remote_name())])
+        self._assert_never_accepted(self._retry_delete(transport), transport)
+
+        settled = self._row()
+        idle = _SyncFakeTransport([])
+        self.assertTrue(self._retry_delete(idle)["deleted"])
+        self.assertTrue(self._withdraw(idle)["deleted"])
+        self.assertEqual(idle.requests, [])
+        self.assertEqual((self._row()["deleted_at"], self._row()["delete_receipt"]),
+                         (settled["deleted_at"], settled["delete_receipt"]))
+
+    def test_withdrawing_unconfirmed_upload_stays_pending_when_name_absent(self) -> None:
+        for upload_state, response in (("DISPATCHING", RuntimeError("process died")), ("UNKNOWN", TimeoutError())):
+            with self.subTest(upload_state=upload_state):
+                self._upload_without_id(response, upload_state)
+                for attempt in (self._withdraw, self._retry_delete):
+                    transport = _SyncFakeTransport([_sync_absent(self._remote_name())])
+                    result = attempt(transport)
+                    self.assertEqual((result["index_state"], result["deleted"], result["retryable"], result["reason"]),
+                                     ("WITHDRAW_PENDING", False, True, "REMOTE_DOCUMENT_NOT_CONFIRMED"))
+                    self.assertEqual([request.method for request in transport.requests], ["GET"])
+                    self.assertEqual((self._row()["index_state"], self._row()["upload_state"], self._row()["deleted_at"]),
+                                     ("WITHDRAW_PENDING", upload_state, None))
+                    self._assert_blocked()
+
+                # 文件稍後出現時仍依歸屬確認後刪除。
+                late = _FakeEngine([self._remote_doc()], before_send=self._assert_blocked)
+                self.assertEqual((self._retry_delete(late)["index_state"], late.docs), ("DELETED", {}))
+
+    def test_reconcile_upload_stays_unknown_when_name_absent_and_attaches_later(self) -> None:
+        for upload_state, response in (("DISPATCHING", RuntimeError("process died")), ("UNKNOWN", TimeoutError())):
+            with self.subTest(upload_state=upload_state):
+                approval_id = self._upload_without_id(response, upload_state)
+                for _ in range(2):
+                    transport = _SyncFakeTransport([_sync_absent(self._remote_name())])
+                    result = self._sync(approval_id, transport)
+                    self.assertEqual((result["status"], result["reason"], result["retryable"]),
+                                     ("UNKNOWN", "REMOTE_DOCUMENT_NOT_CONFIRMED", True))
+                    self.assertEqual([request.method for request in transport.requests], ["GET"])
+                    self.assertEqual((self._row()["upload_state"], self._row()["ragflow_document_id"]), ("UNKNOWN", None))
+
+                later = _SyncFakeTransport([
+                    _sync_ok({"docs": [{"id": "doc-late", "name": self._remote_name(), "size": len(self.content)}]}),
+                    _sync_ok({"id": "doc-late"}), _sync_ok({}),
+                ])
+                attached = self._sync(approval_id, later)
+                self.assertEqual((attached["status"], attached["ragflow_document_id"]), ("SUCCEEDED", "doc-late"))
+                self.assertEqual([(request.method, request.url.rsplit("/", 1)[1].split("?")[0]) for request in later.requests],
+                                 [("GET", "documents"), ("PATCH", "doc-late"), ("POST", "chunks")])
+
+    def test_unconfirmed_name_lookup_never_closes_or_attaches(self) -> None:
+        def failures() -> tuple[SyncHttpResponse | Exception, ...]:
+            absent = _sync_absent(self._remote_name()).body
+            return (
+                TimeoutError(), OSError("down"), SyncHttpResponse(503, absent), SyncHttpResponse(401, absent),
+                SyncHttpResponse(201, absent), _sync_ok({}), _sync_error("you don't own the dataset ds-a"),
+                _sync_absent("checkin.txt"), _sync_absent(f"{self._remote_name()}.bak"),
+            )
+
+        for index in range(len(failures())):
+            with self.subTest(entry="delete", failure=failures()[index]):
+                self._upload_without_id(_sync_error("unsupported"), "FAILED")
+                for attempt in (self._withdraw, self._retry_delete):
+                    transport = _SyncFakeTransport([failures()[index]])
+                    result = attempt(transport)
+                    self.assertEqual((result["index_state"], result["deleted"], result["retryable"]),
+                                     ("WITHDRAW_PENDING", False, True))
+                    self.assertTrue(result["reason"].startswith("RECONCILE_LIST_"))
+                    self.assertEqual([request.method for request in transport.requests], ["GET"])
+                    self.assertEqual((self._row()["index_state"], self._row()["deleted_at"]), ("WITHDRAW_PENDING", None))
+            with self.subTest(entry="upload", failure=failures()[index]):
+                approval_id = self._upload_without_id(TimeoutError(), "UNKNOWN")
+                transport = _SyncFakeTransport([failures()[index]])
+                result = self._sync(approval_id, transport)
+                self.assertEqual((result["status"], result["retryable"]), ("UNKNOWN", True))
+                self.assertTrue(result["reason"].startswith("RECONCILE_LIST_"))
+                self.assertEqual([request.method for request in transport.requests], ["GET"])
 
 
 if __name__ == "__main__":

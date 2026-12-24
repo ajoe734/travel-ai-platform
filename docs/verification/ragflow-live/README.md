@@ -146,6 +146,7 @@
 執行中另外確認：
 
 - **`v1.1.0` 依檔名查無文件時回錯誤，不回空清單。** 對帳入口已處理。既有刪除流程在紀錄沒有文件識別時仍把它當成查詢失敗，紀錄會停在 `WITHDRAW_PENDING`。這不會誤報已刪除，本卡未改。
+  - 後續（DEV-38）：已修正，見[後續處理](#後續處理撤回沒有文件識別的紀錄voice-e2e-travel-01-dev-38)。只以假引擎驗證，沒有重跑實機量測。
 - **刪除已生效但回應遺失時，原本的重試永遠無法結案。** 引擎對已不存在的文件拒絕停用。現在只有引擎以同一識別明確回報不存在時才結案為 `DELETED`。
 - **`ragflow-api` 在重建容器後仍會重啟。** run 51456893040 為 9 次，run 51464256009 為 8 次。還原前讀數都是 0，也都沒有記憶體不足的紀錄。原因仍未查明（發現 7），不在本卡範圍。
 
@@ -170,6 +171,34 @@
   - 25 份全數恢復，排序無變動，跨租戶命中 0。備份 1.7 秒，還原到可用 57.1 秒。
 - **限制**：實機只走到正常刪除並複查成功的路徑。引擎回 `deleted` 0 的情境以假引擎驗證，沒有在實機製造。
 - **CI**：`439654b` 的 [PR CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/51464264577) 通過，一般測試 6,743 項、PostgreSQL 測試 1,383 項。之後的提交只改文件，最終候選以該 SHA 的 CI 為準。
+
+### 後續處理：撤回沒有文件識別的紀錄（VOICE-E2E-TRAVEL-01-DEV-38）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-38`（Owner `Claude2`、Reviewer `Antigravity2`），成果接回原卡 `VOICE-E2E-TRAVEL-01`。**以下結果全部來自假引擎，不是實機量測，不得登錄為 `ragflow_measurements`。** 本頁既有實測數值未變動。
+
+- **問題**：上傳遭引擎拒絕的紀錄沒有文件識別。撤回時引擎以 `code` 102 回報查無檔名，程式卻當成查詢失敗，紀錄永遠停在 `WITHDRAW_PENDING`。
+- **修正**：`execute_source_document_delete_io` 與 `execute_source_document_sync_io` 的 `RECONCILE_UPLOAD` 改用對帳入口既有的 `_reports_document_absent`，把檔名完全相同的查無訊息當成零筆清單。連接器與資料表未改。
+- **界線**：只有 `upload_state='FAILED'` 會結案。`DISPATCHING` 與 `UNKNOWN` 維持待確認。
+
+修正前為 `fd133c011f6c5d7f83b9cb498f303a990bb20dc2`（只加測試），修正後為 `7e312510ecdf1d0db1141e036202e959aeb9231b`。單元測試在 `tests/full_v1/source_context/test_ragflow_sync_unit.py`，PostgreSQL 測試在 `tests/db/full_v1_source_context/test_ragflow_isolation.py`。
+
+| 驗收項 | 測試 | 修正前 | 修正後 |
+| --- | --- | --- | --- |
+| 上傳遭拒後撤回，結案為 `DELETED`，只送一次 GET | `test_withdrawing_rejected_upload_closes_when_engine_reports_name_absent` | 失敗，停在 `WITHDRAW_PENDING` | 通過 |
+| 已停在 `WITHDRAW_PENDING` 的紀錄由 `retry_pending_delete` 收斂，再次執行不送請求 | `test_previously_stuck_rejected_upload_converges_on_retry` | 失敗 | 通過 |
+| `DISPATCHING`、`UNKNOWN` 維持待刪除，原因為 `REMOTE_DOCUMENT_NOT_CONFIRMED` | `test_withdrawing_unconfirmed_upload_stays_pending_when_name_absent` | 失敗，原因為 `RECONCILE_LIST_*` | 通過 |
+| `RECONCILE_UPLOAD` 維持 `UNKNOWN`，不重送上傳，文件稍後出現可接回 | `test_reconcile_upload_stays_unknown_when_name_absent_and_attaches_later` | 失敗，原因為 `RECONCILE_LIST_*` | 通過 |
+| 逾時、連線錯誤、503、401、dataset 錯誤、檔名不同一律未確認 | `test_unconfirmed_name_lookup_never_closes_or_attaches` | 通過（防止放寬） | 通過 |
+| 撤回與重試兩個入口的最終狀態、`revoked_at`、稽核紀錄與檢索命中 0 | `test_rejected_upload_closes_when_engine_reports_name_absent`（PostgreSQL，兩種情境） | 失敗 | 通過 |
+| 上傳結果不明時，兩個入口都維持待刪除 | `test_unconfirmed_upload_stays_pending_when_engine_reports_name_absent`（PostgreSQL） | 失敗 | 通過 |
+
+| 命令 | 環境 | 修正前 | 修正後 |
+| --- | --- | --- | --- |
+| `python3 -m unittest tests.full_v1.source_context.test_ragflow_sync_unit` | 本機 Python 3.12.3 | 39 項中 4 項失敗 | 39 項通過，略過 0 |
+| `pytest tests/db -v`（含上述 PostgreSQL 測試檔） | hosted CI、PostgreSQL 16 | [run 51521408984](https://github.com/ajoe734/travel-ai-platform/actions/runs/51521408984)：3 項失敗、1,384 項通過 | [run 51521460645](https://github.com/ajoe734/travel-ai-platform/actions/runs/51521460645)：1,387 項通過，略過 0 |
+| `python3 scripts/validate_repository.py` | 本機 | 不適用 | 通過 |
+
+本機沒有 PostgreSQL，資料庫測試只在 hosted CI 執行。之後的提交只改本頁，最終候選以該 SHA 的 CI 為準。實機未製造上傳遭拒後撤回的情境。
 
 ## 連線路徑與重啟原因（VOICE-E2E-TRAVEL-01-DEV-33）
 

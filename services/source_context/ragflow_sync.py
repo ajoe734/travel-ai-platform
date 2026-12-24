@@ -1804,7 +1804,8 @@ def execute_source_document_sync_io(
         list_res = ingestion_connector.list_documents(
             plan.dataset_id, name=plan.remote_document_name
         )
-        if list_res.status != "SUCCEEDED":
+        # 引擎明確回報查無此檔名時等同零筆清單，由下方的零筆分支判定。
+        if list_res.status != "SUCCEEDED" and not _reports_document_absent(list_res, plan.remote_document_name):
             return SyncIoOutcome(
                 status="UNKNOWN",
                 reason=f"RECONCILE_LIST_{list_res.reason}",
@@ -3693,7 +3694,8 @@ def execute_source_document_delete_io(
         list_res = ingestion_connector.list_documents(
             plan.dataset_id, name=plan.remote_document_name
         )
-        if list_res.status != "SUCCEEDED":
+        # 引擎明確回報查無此檔名時等同零筆清單，由下方的零筆分支判定。
+        if list_res.status != "SUCCEEDED" and not _reports_document_absent(list_res, plan.remote_document_name):
             return DeleteIoOutcome(
                 final_state="WITHDRAW_PENDING",
                 deleted=False,
