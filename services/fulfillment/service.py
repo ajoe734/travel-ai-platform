@@ -38,7 +38,8 @@ from services.authorization.repository import ref
 from services.authorization.temporal import is_at_or_before, parse_timestamp
 
 from .booking_authority import (authorize_booking, bind_booking_owner, booking_authorization,
-                                check_booking_resources, lock_booking_owner, mark_booking_dispatched)
+                                booking_demand_is_current, check_booking_resources, lock_booking_owner,
+                                mark_booking_dispatched)
 from .quote_availability import QuoteCatalog, Unavailable
 from .errors import (
     DecisionOptionUnknownError,
@@ -53,7 +54,7 @@ SYSTEM_ACTOR = {"actor_kind": "SYSTEM", "actor_id": "00000000-0000-4000-8000-000
 
 
 class _RequoteRequired(WorkPhaseMismatchError):
-    """指定來源已證實有效條件改版，不能再喚醒原意圖。"""
+    """報價、期限或旅客需求已改版，不能再喚醒原意圖。"""
 
 
 def _booking_snapshot(payload, decision_id):
@@ -268,6 +269,7 @@ class FulfillmentService:
         principal: dict[str, Any],
         decision_expires_at: str,
         now: str,
+        expected_demand_revision: int,
         expected_owner_revision: int = 0,
     ) -> dict[str, Any]:
         """SD §3 DRAFT->RUNNING->WAITING_DECISION: the caller (an existing
@@ -282,7 +284,7 @@ class FulfillmentService:
         currency_scale_ref = quote_content["currency_scale_ref"]
         total_amount_minor_units = quote_content["total_amount_minor_units"]
 
-        lock_booking_owner(conn, tenant_id, case_id, expected_owner_revision)
+        lock_booking_owner(conn, tenant_id, case_id, expected_owner_revision, expected_demand_revision)
         work_id = _new_id()
         work = work_repository.create_work(
             conn,
@@ -350,6 +352,7 @@ class FulfillmentService:
             # RUNNING → WAITING_DECISION → RUNNING，每次狀態轉移增加一版。
             "work_revision": work["revision"] + 2,
             "owner_revision": expected_owner_revision,
+            "demand_revision": expected_demand_revision,
             "customer_impact": f"預訂方案 {product_id}，{party_size} 人，金額 {total_amount_minor_units} {currency}",
             "required_consent_refs": [],
             "quote": quote_content,
@@ -448,7 +451,8 @@ class FulfillmentService:
             approval_id = payload.get("approval_id")
             if not approval_id or payload.get("work_revision") != work["revision"] + 1:
                 raise WorkPhaseMismatchError("booking requires a current confirmation target")
-            lock_booking_owner(conn, tenant_id, payload["case_id"], payload.get("owner_revision"))
+            lock_booking_owner(conn, tenant_id, payload["case_id"], payload.get("owner_revision"),
+                               payload.get("demand_revision"))
             request_snapshot = _booking_snapshot(payload, decision_id)
             if (target_hash(request_snapshot) != payload.get("confirmation_target_hash")
                     or canonical_json.payload_hash(request_snapshot["manifest_items"])
@@ -997,6 +1001,9 @@ class FulfillmentService:
         ):
             raise WorkPhaseMismatchError("booking approval is expired, revoked, or unavailable")
         payload = self._assert_booking_binding(conn, tenant_id, task)
+        # 先於報價來源核對。來源暫時不可用時，過期需求的任務仍須取消而不是留待重試。
+        if not booking_demand_is_current(conn, tenant_id, payload):
+            raise _RequoteRequired("booking demand revision changed, new quote required")
         self._require_dispatchable_quote(tenant_id, payload, now)
 
     def _assert_booking_binding(self, conn, tenant_id, task):
@@ -1074,7 +1081,7 @@ class FulfillmentService:
             raise _RequoteRequired("quote changed, new consent required")
 
     def revise_booking(self, conn, *, tenant_id, work_id, task_id, product_id, party_size,
-                       principal, decision_expires_at, now):
+                       principal, decision_expires_at, now, expected_demand_revision):
         """先撤銷同案未送意圖。替代方案不可售時仍提交撤銷，已送則交查核。"""
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
         if work is None:
@@ -1095,6 +1102,7 @@ class FulfillmentService:
                 conn, tenant_id=tenant_id, case_id=str(work["case_id"]), product_id=product_id,
                 party_size=party_size, principal=principal, decision_expires_at=decision_expires_at, now=now,
                 expected_owner_revision=cancelled["task"]["owner_revision"],
+                expected_demand_revision=expected_demand_revision,
             )
         except Unavailable:
             return {"cancelled": cancelled, "replacement": None}

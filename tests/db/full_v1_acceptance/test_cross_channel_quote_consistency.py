@@ -78,7 +78,8 @@ def phone_quote(conn, stores):
         now = shop.refresh(conn, tenant, FIRST)
         accepted = FulfillmentService(shop.stock, catalog=shop.catalog).accept_order(
             conn, tenant_id=tenant, case_id=north["case"], product_id=FIRST, party_size=2,
-            principal=dict(actor_kind="CUSTOMER", actor_id=subject), decision_expires_at=END, now=now)
+            principal=dict(actor_kind="CUSTOMER", actor_id=subject), decision_expires_at=END, now=now,
+            expected_demand_revision=1)
         x = dict(north, work=accepted["work"]["id"], order=accepted["order"]["id"])
         voice, voice_account, voice_link = open_channel(conn, x, lease, "VOICE", subject)
         line, line_account, line_link = open_channel(conn, x, lease, "LINE", subject)

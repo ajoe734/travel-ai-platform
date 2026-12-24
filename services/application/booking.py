@@ -6,6 +6,7 @@ from db.repository import approval_repository, db, full_v1
 from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.service import AuthorizationService
+from services.fulfillment.booking_authority import booking_demand_is_current
 from services.fulfillment.service import FulfillmentService, _booking_snapshot
 from services.workbench.errors import WorkNotFoundError, VersionConflictError
 from .http import InvalidApplicationRequest
@@ -90,6 +91,8 @@ class BookingAuthority:
         if (self.confirmed or not record or record["decision_id"] != d["id"] or d["status"] != "PENDING"
                 or record["payload_hash"] != d["payload_hash"] or record["revision"] != d["revision"]):
             raise VersionConflictError("確認已失效")
+        if not booking_demand_is_current(self.conn, self.tenant, p):
+            raise VersionConflictError("需求已變更，須重新報價")
         evidence = dict(tenant_id=self.tenant, case_id=ref(self.tenant, p["case_id"]), subject=TRAVELER,
             target_type=p["target_type"], target_id=p["quote_id"], target_revision=p["target_revision"],
             target_hash=d["display_payload"]["confirmation_target_hash"], purpose=p["purpose"],

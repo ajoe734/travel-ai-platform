@@ -111,8 +111,6 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
   在這裡驗證。
 - 關閉的下拉選單在窄螢幕仍只顯示一行，完整編號與時間要看同一畫面的事件或 Session 列。
 - 事件正文、逐字稿文字與可播放錄音仍沒有讀取端點，這是既有缺口。
-- `specs/full_v1/application/timeline.md` 約第 743 行仍寫 `lastFocusTriple`，該檔不在本卡範圍，待後續更新為
-  `returnTrigger`。
 
 ## 接回原卡
 

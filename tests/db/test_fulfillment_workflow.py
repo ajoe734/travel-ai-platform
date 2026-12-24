@@ -46,7 +46,8 @@ def fulfillment(connector, app_database_url):
     )
 
 
-def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, session_id=SESSION_ID, expected_owner_revision=0, now="2026-12-01T00:00:00+00:00"):
+def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, session_id=SESSION_ID, expected_owner_revision=0,
+                        expected_demand_revision=1, now="2026-12-01T00:00:00+00:00"):
     # 語音回歸也以此 helper 建立合成來源，傳入的是包住無帳號 fixture 的 Mock。
     if not fulfillment.catalog.products:
         fulfillment._connector.account = account(tenant_id)
@@ -56,7 +57,7 @@ def _accept_and_approve(fulfillment, conn, tenant_id, case_id, *, party_size=2, 
             conn, tenant_id=tenant_id, case_id=case_id, product_id=session_id, party_size=party_size,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
             decision_expires_at=synthetic_booking_expiry(fulfillment.catalog), now=now,
-            expected_owner_revision=expected_owner_revision,
+            expected_owner_revision=expected_owner_revision, expected_demand_revision=expected_demand_revision,
         )
     with repo_db.tenant_transaction(conn, tenant_id):
         authority = SyntheticBookingAuthority(conn, tenant_id, accepted, "confirmation-flow-probe")
@@ -111,6 +112,7 @@ def test_declining_the_quote_cancels_the_work_without_creating_a_task(fulfillmen
             conn, tenant_id=tenant_a, case_id=case_id, product_id=SESSION_ID, party_size=1,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
             decision_expires_at="2026-12-01T01:00:00+00:00", now="2026-12-01T00:00:00+00:00",
+            expected_demand_revision=1,
         )
     with repo_db.tenant_transaction(conn, tenant_a):
         declined = fulfillment.approve_consent(
@@ -548,6 +550,7 @@ def test_expired_revoked_and_cross_tenant_commands_cannot_authorize_dispatch(ful
             conn, tenant_id=tenant_a, case_id=expired_case, product_id=SESSION_ID, party_size=1,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
             decision_expires_at="2026-12-01T00:01:00+00:00", now="2026-12-01T00:00:00+00:00",
+            expected_demand_revision=1,
         )
     with pytest.raises(WorkPhaseMismatchError, match="expired"):
         with repo_db.tenant_transaction(conn, tenant_a):
@@ -576,7 +579,7 @@ def test_revision_preserves_quote_and_revokes_unsent(fulfillment, conn, tenant_a
             conn, tenant_id=tenant_a, work_id=accepted["work"]["id"], task_id=task_id,
             product_id=key, party_size=3 if change == "party" else 2,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid.uuid4())},
-            decision_expires_at="2026-12-01T01:00:00+00:00", now=now,
+            decision_expires_at="2026-12-01T01:00:00+00:00", now=now, expected_demand_revision=1,
         )
     with repo_db.tenant_transaction(conn, tenant_a):
         assert not approval_repository.approval_is_effective(

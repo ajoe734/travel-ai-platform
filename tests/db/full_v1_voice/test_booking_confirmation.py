@@ -12,9 +12,9 @@ from connectors.mocks.experience_reservation import ExperienceReservationMock
 from connectors.types import Pending
 from db.repository import approval_repository, case_repository, db, voice_repository
 from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
-from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository
 from services.authorization.service import AuthorizationService
+from services.fulfillment.errors import WorkPhaseMismatchError
 from services.fulfillment.service import FulfillmentService
 from services.voice.booking import booking_confirmation
 from services.voice.consent import BookingAttestation, quote_target
@@ -36,6 +36,7 @@ def phone_booking(conn, tenant_a, call, app_database_url):
         result = FulfillmentService(connector, catalog=catalog).accept_order(
             conn, tenant_id=tenant_a, case_id=case["id"], product_id=SESSION_ID, party_size=2,
             principal=customer, decision_expires_at=synthetic_booking_expiry(catalog), now=NOW,
+            expected_demand_revision=1,
         )
         decision_id = result["decision_id"]
         decision = approval_repository.get_decision_request(conn, tenant_id=tenant_a, decision_id=decision_id)
@@ -104,7 +105,7 @@ def test_phone_to_customer_consent(conn, tenant_a, call, phone_booking, correcti
             assert voice_repository.latest_turn(conn, **scope)["status"] == "CONFIRMED"
             assert authority.confirmation(tenant_a, turn) is None
     if correction:
-        with pytest.raises(AuthorizationError):
+        with pytest.raises(WorkPhaseMismatchError, match="demand revision"):
             fulfillment.dispatch_booking(conn, **dispatch)
         assert connector.query_availability(SESSION_ID)["booked"] == 0
     else:
@@ -177,7 +178,7 @@ def test_correction_first(conn, tenant_a, call, phone_booking, app_database_url)
             ) == 2
             pending = pool.submit(service.dispatch_booking, conn, **dispatch)
             wait_for_blocker(conn, pid)
-        with pytest.raises(AuthorizationError):
+        with pytest.raises(WorkPhaseMismatchError, match="demand revision"):
             pending.result(timeout=10)
     assert connector.query_availability(SESSION_ID)["booked"] == 0
 

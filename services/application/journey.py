@@ -143,14 +143,14 @@ class Journey:
                 kind, party = body["requirements"], body["party_size"]
                 if type(party) is not int or not 1 <= party <= 100:
                     raise InvalidApplicationRequest("人數必須為 1 至 100")
-            row = conn.execute("""SELECT c.id,c.owner_revision,clock_timestamp() FROM work w
+            row = conn.execute("""SELECT c.id,c.owner_revision,c.demand_revision,clock_timestamp() FROM work w
                                   JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
                                   WHERE w.tenant_id=%s AND w.id=%s AND c.id=%s AND c.status='OPEN'
                                   AND w.status='RUNNING' FOR UPDATE OF c""",
                                (tenant, work_id, self.store["case"])).fetchone()
             if not row:
                 raise WorkNotFoundError("無可接續案件")
-            case, revision, now = row
+            case, revision, demand_revision, now = row
             if action == "inquire":
                 return inquire(self.store, now, self.currency, kind, party)
             if not key.strip() or len(key) > 128:
@@ -179,7 +179,7 @@ class Journey:
                     result = FulfillmentService(None, catalog=catalog).accept_order(
                         conn, tenant_id=tenant, case_id=str(case), product_id=kind, party_size=party,
                         principal=dict(self.customer), decision_expires_at=expiry, now=now.isoformat(),
-                        expected_owner_revision=revision)
+                        expected_owner_revision=revision, expected_demand_revision=demand_revision)
                 except Unavailable as exc:
                     raise InvalidApplicationRequest(str(exc)) from exc
                 receipt = dict(work_id=str(result["work"]["id"]), status=result["work"]["status"],

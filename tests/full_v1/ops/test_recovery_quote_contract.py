@@ -35,7 +35,8 @@ def test_booking_quote_at_each_boundary(booking, fault):
     approvals = service.approval_repository
     tasks = service.execution_repository
     conn = Mock()
-    recovery._accept_booking(fulfillment, conn, tenant, str(uuid4()))
+    conn.execute.return_value.fetchone.return_value = (1,)  # 案件的現行需求版本
+    recovery._accept_booking(fulfillment, conn, tenant, str(uuid4()), expected_demand_revision=1)
     decision = approvals.create_decision_request.call_args.kwargs
     payload = decision["display_payload"]
     quote = payload["quote"]
@@ -74,9 +75,9 @@ def test_booking_quote_at_each_boundary(booking, fault):
 
     task = approve()["task"]
     task["owner_revision"] = 0
-    fulfillment._worker_connection_factory.return_value.execute.return_value.fetchall.return_value = [
-        (0, quote, request_hash(quote), payload["subject"], payload["case_id"])
-    ]
+    worker = fulfillment._worker_connection_factory.return_value.execute.return_value
+    worker.fetchone.return_value = (1,)
+    worker.fetchall.return_value = [(0, quote, request_hash(quote), payload["subject"], payload["case_id"])]
     snapshot = task["request_snapshot"]
     use = tasks.auth_repo.get_authorization_use.return_value
     assert task["authorization_use_id"] == use["id"]
@@ -120,7 +121,7 @@ def test_invalid_source_prevents_acceptance(booking, purpose, fault):
     else:
         readings[key].ref["account"]["tenant_id"] = str(uuid4())
     with pytest.raises(Unavailable):
-        recovery._accept_booking(fulfillment, Mock(), tenant, str(uuid4()))
+        recovery._accept_booking(fulfillment, Mock(), tenant, str(uuid4()), expected_demand_revision=1)
     service.work_repository.create_work.assert_not_called()
     service.fulfillment_repository.create_quote_snapshot.assert_not_called()
     assert not calls.calls
