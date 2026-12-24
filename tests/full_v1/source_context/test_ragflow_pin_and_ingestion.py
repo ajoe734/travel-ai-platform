@@ -810,6 +810,116 @@ class TestRagflowIngestionConnector(unittest.TestCase):
                     replace(_boundary(), base_url=server.url, timeout_seconds=5.0)).healthz()
                 self.assertEqual((result.status, result.http_status), expected)
 
+    def test_redirects_are_not_followed_and_never_forward_authorization(self) -> None:
+        content = b"check-in policy"
+        payload = DocumentPayload(
+            document_name="policy.txt",
+            source_uri="gs://travel-sources/policy.txt",
+            source_hash=sha256(content).hexdigest(),
+            mode="local",
+            content_bytes=content,
+        )
+        operations = (
+            (
+                "trigger_parse",
+                lambda connector: connector.trigger_parse("ds-tenant-a", ["doc-1"]),
+                b'{"code": 0, "data": {"id": "fake"}}',
+                "UNKNOWN",
+                True,
+            ),
+            (
+                "upload_document",
+                lambda connector: connector.upload_document(
+                    "ds-tenant-a", payload, operation_key="op-redirect-test"
+                ),
+                b'{"code": 0, "data": {"id": "fake"}}',
+                "UNKNOWN",
+                True,
+            ),
+            (
+                "create_dataset",
+                lambda connector: connector.create_dataset(
+                    "tenant-a-kb", embedding_model="BAAI/bge-m3@BAAI"
+                ),
+                b'{"code": 0, "data": {"id": "fake"}}',
+                "UNKNOWN",
+                True,
+            ),
+            (
+                "update_document_metadata",
+                lambda connector: connector.update_document_metadata(
+                    "ds-tenant-a", "doc-1", enabled=0
+                ),
+                b'{"code": 0, "data": {"id": "fake"}}',
+                "UNKNOWN",
+                True,
+            ),
+            (
+                "stop_parse",
+                lambda connector: connector.stop_parse("ds-tenant-a", ["doc-1"]),
+                b'{"code": 0, "data": {"id": "fake"}}',
+                "UNKNOWN",
+                True,
+            ),
+            (
+                "healthz",
+                lambda connector: connector.healthz(),
+                b'{"status": "ok"}',
+                "FAILED",
+                False,
+            ),
+        )
+        for name, operate, target_body, expected_status, expected_retryable in operations:
+            for code in (301, 302, 303, 307, 308):
+                expected = (expected_status, f"HTTP_{code}", code, expected_retryable)
+                with self.subTest(operation=name, redirect_target="cross_port", status=code):
+                    with SlowRagflow("ok", body=target_body) as target:
+                        with SlowRagflow(
+                            "redirect",
+                            redirect_status=code,
+                            redirect_location=f"{target.url}/leaked",
+                        ) as origin:
+                            result = operate(
+                                RagflowIngestionConnector(
+                                    replace(_boundary(), base_url=origin.url, timeout_seconds=5.0)
+                                )
+                            )
+                    self.assertNotEqual(result.status, "SUCCEEDED")
+                    self.assertEqual(
+                        (result.status, result.reason, result.http_status, result.retryable),
+                        expected,
+                    )
+                    self.assertEqual(len(origin.requests), 1)
+                    self.assertEqual(len(origin.request_lines), 1)
+                    self.assertEqual(
+                        origin.request_headers[0].get("authorization"),
+                        "Bearer test-only-placeholder-key",
+                    )
+                    self.assertEqual(len(target.requests), 0)
+                    self.assertEqual(target.request_lines, [])
+                    self.assertEqual(target.request_headers, [])
+
+                with self.subTest(operation=name, redirect_target="same_host", status=code):
+                    with SlowRagflow(
+                        "redirect",
+                        "ok",
+                        body=target_body,
+                        redirect_status=code,
+                        redirect_location="/leaked",
+                    ) as origin:
+                        result = operate(
+                            RagflowIngestionConnector(
+                                replace(_boundary(), base_url=origin.url, timeout_seconds=5.0)
+                            )
+                        )
+                    self.assertNotEqual(result.status, "SUCCEEDED")
+                    self.assertEqual(
+                        (result.status, result.reason, result.http_status, result.retryable),
+                        expected,
+                    )
+                    self.assertEqual(len(origin.requests), 1)
+                    self.assertEqual(len(origin.request_lines), 1)
+
 
 class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
     def test_v1_1_0_pin_passes_recorded_ragflow_validation_and_synthetic_is_not_live(self) -> None:

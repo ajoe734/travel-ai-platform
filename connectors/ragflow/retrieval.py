@@ -77,7 +77,7 @@ from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from connectors.base import Connector
-from connectors.ragflow.pin import RAGFLOW_V1_1_0_PIN, normalize_ragflow_base_url
+from connectors.ragflow.pin import NoRedirectHandler, RAGFLOW_V1_1_0_PIN, normalize_ragflow_base_url
 from connectors.types import (
     AuthorizationState,
     CapabilityDescriptor,
@@ -716,7 +716,7 @@ class RagflowTransport(Protocol):
 
 
 class _Expiry:
-    """單次請求的總時限。urllib 原樣把 ``timeout`` 交給連線，轉址後的連線也共用同一份。"""
+    """單次請求的總時限。urllib 原樣把 ``timeout`` 交給連線，各階段共用同一份剩餘時間。"""
 
     def __init__(self, seconds: float) -> None:
         self._at = time.monotonic() + seconds
@@ -796,7 +796,7 @@ class _ExpiringHandler(urllib_request.HTTPSHandler, urllib_request.HTTPHandler):
 
 @cache
 def _opener() -> urllib_request.OpenerDirector:
-    return urllib_request.build_opener(_ExpiringHandler())
+    return urllib_request.build_opener(_ExpiringHandler(), NoRedirectHandler())
 
 
 class UrllibRagflowTransport:
