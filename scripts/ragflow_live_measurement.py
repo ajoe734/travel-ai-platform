@@ -72,6 +72,7 @@ ENGINE_PIN_PATH = ROOT / "deploy/ragflow/engine-pin.json"
 SUPPORT_PROJECT = "ragflow-live-support"
 EMBEDDING_PROJECT = "ragflow-live-embedding"
 EMBEDDING_CONTAINER = f"{EMBEDDING_PROJECT}-tei-1"
+ENGINE_LOG_DIR = "/ragflow/logs"  # 部署檔掛載的 ragflow_logs 磁碟區，容器重建後仍保留
 # 量測建立的容器、網路與磁碟區都以此開頭，包含專屬部署檔自行命名的資源。
 RESOURCE_PREFIX = "ragflow-"
 
@@ -255,11 +256,15 @@ DATASET_PROVIDER_DRILL = {
 SELF_HOSTED_PROVIDER = "OpenAI-API-Compatible"
 SELF_HOSTED_URL = "http://tei:80/v1"
 SELF_HOSTED_INSTANCES = ("travel-drill", "default")
+# 專屬部署的金鑰輪替演練。補充文件只用來確認切換參照後仍可同步與撤回。
+KEY_ROTATION_DRILL = _drill(
+    "kite", "風箏場使用說明", "風箏場借風箏的押金是多少？",
+    "風箏場每次借用以一小時為限，押金三百元。", "風速超過每秒八公尺時，風箏場停止開放。")
 SUPPLEMENTARY_DOCUMENTS = (
     WITHDRAWAL_TIMEOUT_DRILL["document"], REJECTED_UPLOAD_DOCUMENT, *(item["document"] for item in (
         DELETE_TIMEOUT_DRILL, UPLOAD_TIMEOUT_DRILL, *UPLOAD_OUTCOME_DRILLS.values(), METADATA_TIMEOUT_DRILL,
         PARSE_TIMEOUT_DRILL, PARSE_STATUS_DRILL, *PARSE_OUTCOME_DRILLS.values(),
-        *PARSE_INTERRUPTED_DRILLS.values(), DATASET_LOST_DRILL, DATASET_PROVIDER_DRILL)))
+        *PARSE_INTERRUPTED_DRILLS.values(), DATASET_LOST_DRILL, DATASET_PROVIDER_DRILL, KEY_ROTATION_DRILL)))
 UNSUPPORTED_FILE_MESSAGE = "This type of file has not been supported yet!"
 REQUIRED_RESULTS = ("ingestion", "scoring", "isolation", "drill-update", "drill-withdrawal", "drill-outage",
                     "drill-withdrawal-timeout", "drill-rejected-upload", "drill-delete-timeout",
@@ -269,7 +274,8 @@ REQUIRED_RESULTS = ("ingestion", "scoring", "isolation", "drill-update", "drill-
                     "drill-restore")
 DEDICATED_REQUIRED_RESULTS = ("ingestion", "dedicated-separation", "dedicated-retrieval", "dedicated-isolation",
                               "dedicated-credentials", "dedicated-encryption-key", "dedicated-registry",
-                              "dedicated-outage", "dedicated-runtime")
+                              "dedicated-outage", "dedicated-api-key-rotation", "dedicated-connector-key-rotation",
+                              "dedicated-runtime")
 SYNC_TIMEOUT_SECONDS = 30.0
 # 只為縮短量測時間，不是正式時限。正式預設為 120 秒。
 MEASURED_UPLOAD_TIMEOUT_SECONDS = 10.0
@@ -277,6 +283,7 @@ MEASURED_UPLOAD_TIMEOUT_SECONDS = 10.0
 UPLOAD_SETTLE_SECONDS = 30.0
 # 同理，暫停期間送出的更新中繼資料、觸發解析與建立 dataset，也要等過這段時間才判定引擎沒有執行。
 REQUEST_SETTLE_SECONDS = 30.0
+TOKENS_PATH = "/api/v1/system/tokens"
 DATASETS_PATH = "/api/v1/datasets"
 PROVIDERS_PATH = "/api/v1/providers"
 CREATE_DATASET_REQUEST = ("POST", DATASETS_PATH)
@@ -609,15 +616,16 @@ def latency_summary(values: Sequence[float]) -> dict[str, Any]:
 # --- 秘密與證據檔 -------------------------------------------------------------
 
 
+def generate_connector_key() -> str:
+    """引擎要求 base64 編碼的 32 bytes，否則拒絕啟動。"""
+    return b64encode(secrets.token_bytes(32)).decode("ascii")
+
+
 def generate_secrets() -> dict[str, str]:
     """每次執行現場產生，不沿用任何正式憑證。避開 YAML、compose 與 kvrocks 的特殊字元。"""
 
     def password() -> str:
         return f"Rf-{secrets.token_hex(20)}-Zq9"
-
-    def key() -> str:
-        # 引擎要求 base64 編碼的 32 bytes，否則拒絕啟動。
-        return b64encode(secrets.token_bytes(32)).decode("ascii")
 
     return {
         "MYSQL_PASSWORD": password(),
@@ -626,7 +634,7 @@ def generate_secrets() -> dict[str, str]:
         "OBJECT_STORE_USER": "ragflow" + secrets.token_hex(6),
         "OBJECT_STORE_PASSWORD": password(),
         "KVROCKS_PASSWORD": password(),
-        "RAGFLOW_CONNECTOR_KEY": key(),
+        "RAGFLOW_CONNECTOR_KEY": generate_connector_key(),
         "TRAVEL_DB_PASSWORD": password(),
         "TRAVEL_APP_PASSWORD": password(),
         "RAGFLOW_ACCOUNT_PASSWORD": password(),
@@ -699,8 +707,20 @@ class State:
         return sorted(self.root.rglob("secrets.json")) if self.root.exists() else []
 
     def add_secret(self, name: str, value: str) -> None:
+        """輪替後的新值須另取名稱。覆寫會讓舊值脫離遮蔽與掃描，因此拒絕。"""
         mask([value])
-        self._write_private(self.secrets_path, json.dumps({**self.secrets(), name: value}))
+        values = self.secrets()
+        if values.get(name, value) != value:
+            raise MeasurementError(f"秘密 {name} 已有不同的值，不得覆寫")
+        self._write_private(self.secrets_path, json.dumps({**values, name: value}))
+
+    def replace_env(self, name: str, value: str) -> None:
+        """更換 env 檔內既有的一個欄位，其餘各行不變。"""
+        lines = self.env_path.read_text(encoding="utf-8").splitlines()
+        if sum(line.startswith(f"{name}=") for line in lines) != 1:
+            raise MeasurementError(f"env 檔應恰有一個 {name}")
+        self._write_private(self.env_path, "".join(
+            f"{name}={value}\n" if line.startswith(f"{name}=") else f"{line}\n" for line in lines))
 
     def _write_private(self, path: Path, text: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -839,6 +859,20 @@ class Stack:
 
     def _inspect_restarts(self, *, check: bool = True) -> str:
         return run("docker", "inspect", "--format", "{{.RestartCount}}", self.api_container, check=check).strip()
+
+    def log_mentions(self, needles: Mapping[str, str]) -> dict[str, dict[str, Any]]:
+        """各字串在引擎日誌出現的行數，分別查容器輸出與日誌磁碟區。不回傳日誌內容。"""
+        output = subprocess.run(["docker", "logs", self.api_container],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace").stdout
+        found = {}
+        for label, needle in needles.items():
+            # 由標準輸入傳入，避免金鑰出現在命令列。
+            counts = run("docker", "exec", "-i", self.api_container, "sh", "-c",
+                         f"grep -rcF -f - {ENGINE_LOG_DIR} || true", stdin=needle + "\n")
+            files = {path: int(count) for path, _, count in (line.rpartition(":") for line in counts.splitlines())}
+            found[label] = {"container_output_lines": sum(needle in line for line in output.splitlines()),
+                            "log_file_lines": {path: count for path, count in sorted(files.items()) if count}}
+        return found
 
     @contextmanager
     def restart_evidence(self, label: str) -> Any:
@@ -1199,6 +1233,25 @@ def _bootstrap_call(base_url: str, method: str, path: str, *, body: Any = None,
     return payload.get("data"), reply
 
 
+def issue_api_key(state: State, instance: Instance, name: str, suffix: str = "") -> str:
+    """以開通時的帳號建立 API key。``state`` 須屬於該實例，``suffix`` 讓輪替後的新值與舊值分名保存。"""
+    key, _ = _bootstrap_call(instance.base_url, "POST", TOKENS_PATH, body={"name": name},
+                             token=state.secrets()["RAGFLOW_LOGIN_TOKEN"])
+    state.add_secret("RAGFLOW_API_KEY" + suffix, key["token"])
+    if key.get("beta"):
+        state.add_secret("RAGFLOW_BETA_KEY" + suffix, key["beta"])
+    return key["token"]
+
+
+def delete_api_key(state: State, instance: Instance, key: str) -> None:
+    """以同一帳號刪除 API key。端點把 key 放在網址路徑，錯誤訊息須先遮蔽。查無 key 時引擎同樣回報成功。"""
+    try:
+        _bootstrap_call(instance.base_url, "DELETE", f"{TOKENS_PATH}/{key}",
+                        token=state.secrets()["RAGFLOW_LOGIN_TOKEN"])
+    except MeasurementError as exc:
+        raise MeasurementError(redact(str(exc), [key])) from None
+
+
 def bootstrap_engine(state: State, instance: Instance) -> str:
     """拋棄式引擎的首次開通：註冊帳號並建立伺服器 API key。回傳引擎自報版本。"""
     state = state.of(instance)
@@ -1210,11 +1263,7 @@ def bootstrap_engine(state: State, instance: Instance) -> str:
     if not login:
         raise MeasurementError("引擎開通未回傳登入權杖")
     state.add_secret("RAGFLOW_LOGIN_TOKEN", login)
-    key, _ = _bootstrap_call(instance.base_url, "POST", "/api/v1/system/tokens", body={"name": "travel-measurement"},
-                             token=login)
-    state.add_secret("RAGFLOW_API_KEY", key["token"])
-    if key.get("beta"):
-        state.add_secret("RAGFLOW_BETA_KEY", key["beta"])
+    issue_api_key(state, instance, "travel-measurement")
     version, _ = _bootstrap_call(instance.base_url, "GET", "/api/v1/system/version")
     return version["version"] if isinstance(version, Mapping) else str(version)
 
@@ -1399,7 +1448,8 @@ class Travel:
     def __init__(self, state: State, corpus: Mapping[str, Any],
                  instances: Mapping[str, Instance] = DEPLOYMENTS["shared"], extra_stores: Sequence[str] = ()) -> None:
         self.state = state
-        self.instances = instances
+        self.instances = dict(instances)  # 輪替後記錄目前登記的憑證參照，不改動部署定義
+        self.secret_names: dict[str, str] = {}  # 輪替後的參照所對應的秘密名稱
         self.extra_stores = extra_stores
         self.corpus = corpus
         self.documents = {item["key"]: item for item in (*corpus["documents"], *SUPPLEMENTARY_DOCUMENTS)}
@@ -1468,7 +1518,7 @@ class Travel:
     def _resolver(self, reference: str) -> str:
         for instance in self.instances.values():
             if instance.credential_ref == reference:
-                return self.state.of(instance).secrets()["RAGFLOW_API_KEY"]
+                return self.state.of(instance).secrets()[self.secret_names.get(reference, "RAGFLOW_API_KEY")]
         raise MeasurementError("未知的憑證參照")
 
     def api_key(self, tenant: str) -> str:
@@ -1506,6 +1556,19 @@ class Travel:
                 credential_ref=instance.credential_ref, base_url=instance.base_url,
                 embedding_model=model or embedding_model(),
             )
+
+    def rotate_credential(self, tenant: str, reference: str, secret_name: str) -> dict[str, Any]:
+        """以正式入口切換登記的憑證參照。成功後，舊參照不再能解析出 key。"""
+        from services.source_context import ragflow_sync
+
+        instance = self.instances[tenant]
+        with self.command(tenant) as (ctx, _):
+            result = ragflow_sync.rotate_tenant_credential_ref(
+                ctx, instance_id=instance.instance_id, expected_credential_ref=instance.credential_ref,
+                new_credential_ref=reference)
+        self.instances[tenant] = replace(instance, credential_ref=reference)
+        self.secret_names[reference] = secret_name
+        return result
 
     def registered(self, tenant: str, dataset_id: str) -> bool:
         from services.source_context import ragflow_sync
@@ -3237,6 +3300,14 @@ THIRD_STORE_REGISTRATION = {"instance_id": "ragflow-dedicated-third", "base_url"
 DEDICATED_SERVICES = ("ragflow-api", "opensearch", "mysql", "object-store", "kvrocks", "nats")
 DEDICATED_VOLUME_KINDS = ("logs", "opensearch", "mysql", "object", "kvrocks", "nats")
 CONNECTORS_PATH = "/api/v1/connectors"
+# 輪替演練的對象。另一個租戶在每個步驟後都要能查詢。
+ROTATED_TENANT = "north"
+ROTATED_SUFFIX = "_ROTATED"
+# 合成的連接器設定。沒有綁定 dataset，因此不會執行同步，也不會連往外部。
+ROTATION_CONNECTOR = {
+    "name": "travel-key-rotation", "source": "s3", "refresh_freq": 45, "prune_freq": 90, "timeout_secs": 1200,
+    "config": {"bucket_name": "synthetic-bucket", "bucket_type": "s3", "prefix": "guides/2026/", "batch_size": 7}}
+CONNECTOR_FIELDS = ("name", "source", "input_type", "status", "refresh_freq", "prune_freq", "timeout_secs")
 WRONG_KEY_MESSAGE = "cannot decrypt connector credentials"
 # 前者是引擎會讀取的設定，作為對照；其餘三項應完全不存在於引擎程式。
 EFFECTIVE_KEY_SETTING = "RAGFLOW_CONNECTOR_KEY"
@@ -3323,6 +3394,8 @@ class DedicatedMeasurement(Measurement):
             ("dedicated-encryption-key", self.encryption_key),
             ("dedicated-registry", self.registry),
             ("dedicated-outage", self.outage),
+            ("dedicated-api-key-rotation", self.api_key_rotation),
+            ("dedicated-connector-key-rotation", self.connector_key_rotation),
             ("dedicated-runtime", lambda: self.runtime(sampler)),
         ]
 
@@ -3336,6 +3409,20 @@ class DedicatedMeasurement(Measurement):
     @staticmethod
     def _target_hits(query: Mapping[str, Any], result: Mapping[str, Any]) -> int:
         return sum(hits_for(result, key) for key in query["relevant"])
+
+    def _ask(self, tenant: str, limit: int | None = 2) -> list[dict[str, Any]]:
+        """以正式入口查詢該據點自己的可回答問句。"""
+        rows = []
+        for query in self._answerable(tenant)[:limit]:
+            result = self.query(query["query_id"])
+            rows.append({"query_id": query["query_id"], "hits": len(result["hits"]),
+                         "target_hits": self._target_hits(query, result),
+                         **{name: result[name] for name in ("status", "reason_code", "fallback_used")}})
+        return rows
+
+    @staticmethod
+    def _cited(answers: Sequence[Mapping[str, Any]]) -> bool:
+        return bool(answers) and all(row["status"] == "FOUND" and row["target_hits"] for row in answers)
 
     def separation(self) -> dict[str, Any]:
         healthz = {tenant: provisioning_connector("unused-for-healthz", instance).healthz().status == "SUCCEEDED"
@@ -3395,43 +3482,72 @@ class DedicatedMeasurement(Measurement):
                     for name in DEDICATED_SECRET_ENV}
         distinct["RAGFLOW_API_KEY"] = self.travel.api_key("north") != self.travel.api_key("south")
         rows = []
-        for tenant, instance in self.instances.items():
+        for tenant in self.instances:
             query = self._answerable(tenant)[0]
             for key_of in (self._other(tenant), tenant):
-                key = self.travel.api_key(key_of)
-                managed = provisioning_connector(key, instance, tenant=tenant).find_datasets_by_name(dataset_name(tenant))
-                searched = self.travel.describe(*self.travel.search(
-                    tenant, query["text"], credential_resolver=lambda _reference, _key=key: _key))
-                rows.append({
-                    "instance_of": tenant, "key_of": key_of,
-                    "management": {"status": managed.status, "http_status": managed.http_status,
-                                   "reason": engine_message(managed.reason, self.state.secret_values())},
-                    "retrieval": {**{name: searched[name] for name in (
-                        "status", "reason_code", "http_status", "fallback_used")}, "hits": len(searched["hits"]),
-                        "target_hits": self._target_hits(query, searched)}})
+                rows.append({"instance_of": tenant, "key_of": key_of,
+                             **self._try_key(tenant, self.travel.api_key(key_of), query)})
         own = [row for row in rows if row["instance_of"] == row["key_of"]]
         foreign = [row for row in rows if row["instance_of"] != row["key_of"]]
         return verdict({
             "every_secret_differs": all(distinct.values()),
             "both_directions_covered": {row["instance_of"] for row in own} == {row["instance_of"] for row in foreign}
             == set(self.instances),
-            "other_tenants_key_refused": all(
-                row["management"]["status"] == "FAILED" and row["management"]["http_status"] == 401
-                and row["retrieval"]["status"] == "UNKNOWN" and row["retrieval"]["http_status"] == 401
-                and row["retrieval"]["fallback_used"] is False and not row["retrieval"]["hits"] for row in foreign),
-            "own_key_accepted": all(
-                row["management"]["reason"] == "DATASET_FOUND" and row["retrieval"]["status"] == "FOUND"
-                and row["retrieval"]["target_hits"] for row in own),
+            "other_tenants_key_refused": all(self._key_refused(row) for row in foreign),
+            "own_key_accepted": all(self._key_accepted(row) for row in own),
         }, distinct_secrets=distinct, rows=rows)
 
-    def _connector_read(self, tenant: str, connector: str) -> dict[str, Any]:
+    def _try_key(self, tenant: str, key: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        """以指定的 key 呼叫管理與檢索兩條正式路徑。不記錄 key。"""
+        managed = provisioning_connector(key, self.instances[tenant], tenant=tenant).find_datasets_by_name(
+            dataset_name(tenant))
+        searched = self.travel.describe(*self.travel.search(
+            tenant, query["text"], credential_resolver=lambda _reference: key))
+        return {"management": {"status": managed.status, "http_status": managed.http_status,
+                               "reason": engine_message(managed.reason, self.state.secret_values())},
+                "retrieval": {**{name: searched[name] for name in (
+                    "status", "reason_code", "http_status", "fallback_used")}, "hits": len(searched["hits"]),
+                    "target_hits": self._target_hits(query, searched)}}
+
+    @staticmethod
+    def _key_refused(row: Mapping[str, Any]) -> bool:
+        return (row["management"]["status"] == "FAILED" and row["management"]["http_status"] == 401
+                and row["retrieval"]["status"] == "UNKNOWN" and row["retrieval"]["http_status"] == 401
+                and row["retrieval"]["fallback_used"] is False and not row["retrieval"]["hits"])
+
+    @staticmethod
+    def _key_accepted(row: Mapping[str, Any]) -> bool:
+        return bool(row["management"]["reason"] == "DATASET_FOUND" and row["retrieval"]["status"] == "FOUND"
+                    and row["retrieval"]["target_hits"])
+
+    def _connector_read(self, tenant: str, connector: str, credential: str) -> dict[str, Any]:
+        """讀取連接器。憑證只記錄是否與預期相同，其餘設定原樣記錄。"""
         response = self.travel.engine_response("GET", f"{CONNECTORS_PATH}/{connector}", tenant=tenant)
         payload = json.loads(response.body)
-        config = (payload.get("data") or {}).get("config") or {}
+        data = payload.get("data") or {}
+        config = data.get("config") or {}
         return {"http_status": response.status_code, "code": payload.get("code"),
                 "message": engine_message(payload.get("message"), self.state.secret_values()),
-                "credential_readable": (config.get("credentials") or {}) == {
-                    "probe": self.state.of(self.instances[tenant]).secrets()["CONNECTOR_PROBE_CREDENTIAL"]}}
+                "credential_readable": config.get("credentials") == {"probe": credential},
+                "settings": {**{name: data.get(name) for name in CONNECTOR_FIELDS},
+                             "config": {key: value for key, value in config.items() if key != "credentials"}}}
+
+    def _create_connector(self, tenant: str, values: Mapping[str, Any]) -> str:
+        created = self.travel.engine_call("POST", CONNECTORS_PATH, dict(values), tenant=tenant)
+        if not re.fullmatch(r"[0-9a-f]{32}", created["id"]):
+            raise MeasurementError("引擎回傳的 connector 識別格式不符")
+        return created["id"]
+
+    def _connector_ids(self, tenant: str) -> list[str]:
+        return [item["id"] for item in self.travel.engine_call("GET", CONNECTORS_PATH, tenant=tenant) or ()]
+
+    def _stored_credential(self, tenant: str, connector: str) -> str:
+        """資料庫內的密文，不得寫入證據。"""
+        [[stored]] = self.stacks[tenant].mysql(
+            f"SELECT JSON_UNQUOTE(JSON_EXTRACT(config, '$.credentials')) FROM connector WHERE id = '{connector}'")
+        if not re.fullmatch(r"enc:v1:[A-Za-z0-9+/=]+", stored):
+            raise MeasurementError("資料來源憑證沒有加密儲存")
+        return stored
 
     def encryption_key(self) -> dict[str, Any]:
         """確認引擎真正使用哪一項金鑰設定，以及兩個租戶不能解開彼此的內容。
@@ -3446,6 +3562,7 @@ class DedicatedMeasurement(Measurement):
                 'grep -c -a -F -- "$1" /ragflow/bin/ragflow_server || true', "sh", name).strip())
                 for name in (EFFECTIVE_KEY_SETTING, *INEFFECTIVE_KEY_SETTINGS)}
         connectors: dict[str, str] = {}
+        credentials: dict[str, str] = {}
         stored: dict[str, str] = {}
         rows = []
 
@@ -3456,26 +3573,22 @@ class DedicatedMeasurement(Measurement):
 
         try:
             for tenant, instance in self.instances.items():
-                credential = f"synthetic-{secrets.token_hex(16)}"
+                credential = credentials[tenant] = f"synthetic-{secrets.token_hex(16)}"
                 self.state.of(instance).add_secret("CONNECTOR_PROBE_CREDENTIAL", credential)
-                created = self.travel.engine_call("POST", CONNECTORS_PATH, {
-                    "name": "travel-key-probe", "source": "s3", "config": {"credentials": {"probe": credential}},
-                }, tenant=tenant)
-                if not re.fullmatch(r"[0-9a-f]{32}", created["id"]):
-                    raise MeasurementError("引擎回傳的 connector 識別格式不符")
-                connectors[tenant] = created["id"]
-                [[stored[tenant]]] = self.stacks[tenant].mysql(
-                    "SELECT JSON_UNQUOTE(JSON_EXTRACT(config, '$.credentials')) FROM connector"
-                    f" WHERE id = '{created['id']}'")
-                if not re.fullmatch(r"enc:v1:[A-Za-z0-9+/=]+", stored[tenant]):
-                    raise MeasurementError("資料來源憑證沒有加密儲存")
+                connectors[tenant] = self._create_connector(tenant, {
+                    "name": "travel-key-probe", "source": "s3", "config": {"credentials": {"probe": credential}}})
+                stored[tenant] = self._stored_credential(tenant, connectors[tenant])
+
+            def read(tenant: str) -> dict[str, Any]:
+                return self._connector_read(tenant, connectors[tenant], credentials[tenant])
+
             for tenant in self.instances:
-                own = self._connector_read(tenant, connectors[tenant])
+                own = read(tenant)
                 replace_stored(tenant, stored[self._other(tenant)])
-                foreign = self._connector_read(tenant, connectors[tenant])
+                foreign = read(tenant)
                 replace_stored(tenant, stored[tenant])
                 rows.append({"tenant": tenant, "stored_encrypted": True, "own": own, "other_tenants_value": foreign,
-                             "own_restored": self._connector_read(tenant, connectors[tenant])})
+                             "own_restored": read(tenant)})
         finally:
             for tenant, connector in connectors.items():
                 self.travel.engine_call("DELETE", f"{CONNECTORS_PATH}/{connector}", tenant=tenant)
@@ -3549,16 +3662,6 @@ class DedicatedMeasurement(Measurement):
 
     def outage(self) -> dict[str, Any]:
         """輪流停止一個租戶的全部容器。該租戶須回 UNKNOWN，另一租戶不受影響，恢復後兩者都可查詢。"""
-
-        def ask(tenant: str) -> list[dict[str, Any]]:
-            rows = []
-            for query in self._answerable(tenant)[:2]:
-                result = self.query(query["query_id"])
-                rows.append({"query_id": query["query_id"], "hits": len(result["hits"]),
-                             "target_hits": self._target_hits(query, result),
-                             **{name: result[name] for name in ("status", "reason_code", "fallback_used")}})
-            return rows
-
         rows = []
         for stopped in self.instances:
             other = self._other(stopped)
@@ -3567,18 +3670,14 @@ class DedicatedMeasurement(Measurement):
             stack.engine("stop")
             try:
                 running = len(project_containers(self.instances[stopped].project))
-                during = {"stopped": ask(stopped), "other": ask(other)}
+                during = {"stopped": self._ask(stopped), "other": self._ask(other)}
             finally:
                 stack.engine("up", "-d")
             recovery = stack.wait_engine()
             rows.append({"stopped": stopped, "containers_running_while_stopped": running, "during": during,
                          "other_containers_untouched": bool(before) and before == self._started_at(other),
                          "recovery_seconds": recovery,
-                         "recovered": {tenant: ask(tenant) for tenant in self.instances}})
-
-        def cited(answers: Sequence[Mapping[str, Any]]) -> bool:
-            return bool(answers) and all(row["status"] == "FOUND" and row["target_hits"] for row in answers)
-
+                         "recovered": {tenant: self._ask(tenant) for tenant in self.instances}})
         return verdict({
             "each_tenant_stopped_once": [row["stopped"] for row in rows] == list(self.instances),
             "instance_was_fully_stopped": all(row["containers_running_while_stopped"] == 0 for row in rows),
@@ -3586,10 +3685,170 @@ class DedicatedMeasurement(Measurement):
                 bool(row["during"]["stopped"]) and all(
                     item["status"] == "UNKNOWN" and item["fallback_used"] is False and not item["hits"]
                     for item in row["during"]["stopped"]) for row in rows),
-            "other_tenant_still_cited": all(cited(row["during"]["other"]) for row in rows),
+            "other_tenant_still_cited": all(self._cited(row["during"]["other"]) for row in rows),
             "other_tenant_containers_untouched": all(row["other_containers_untouched"] for row in rows),
-            "both_recovered": all(cited(answers) for row in rows for answers in row["recovered"].values()),
+            "both_recovered": all(self._cited(answers) for row in rows for answers in row["recovered"].values()),
         }, rows=rows)
+
+    # --- 金鑰輪替 ---
+
+    def _keys_kept(self, tenant: str, name: str) -> bool:
+        """輪替前後的值不同，且都仍在遮蔽與掃描的比對範圍內。"""
+        values = self.state.of(self.instances[tenant]).secrets()
+        pair = {values[name], values[name + ROTATED_SUFFIX]}
+        return len(pair) == 2 and pair <= set(self.state.secret_values())
+
+    def _other_checks(self, tenant: str, started: Mapping[str, Mapping[str, str]],
+                      observed: Mapping[str, Sequence[Mapping[str, Any]]], stages: Sequence[str]) -> dict[str, bool]:
+        """另一個租戶在每個步驟後都查得到自己的文件，容器從頭到尾沒有重啟或重建。"""
+        other = self._other(tenant)
+        return {"other_tenant_cited_at_every_step": list(observed) == list(stages) and all(
+                    self._cited(answers) for answers in observed.values()),
+                "other_tenant_containers_untouched": bool(started[other]) and started[other] == self._started_at(other)}
+
+    def api_key_rotation(self) -> dict[str, Any]:
+        """新增第二個 key、以正式入口切換參照、驗證查詢與同步，再刪除舊 key。全程不停機。"""
+        tenant, drill = ROTATED_TENANT, KEY_ROTATION_DRILL
+        instance, own, document = self.instances[tenant], self.state.of(self.instances[tenant]), drill["document"]
+        other, query = self._other(tenant), self._answerable(tenant)[0]
+        old_key, new_ref = self.travel.api_key(tenant), instance.credential_ref + "-rotated"
+        started = {name: self._started_at(name) for name in self.instances}
+        registered = self._registrations(tenant)
+        observed: dict[str, Any] = {}
+        new_key = ""
+        cleared = old_deleted = False
+        try:
+            new_key = issue_api_key(own, instance, "travel-rotation", ROTATED_SUFFIX)
+            together = {name: self._try_key(tenant, key, query) for name, key in (("old", old_key), ("new", new_key))}
+            observed["both_keys_active"] = self._ask(other)
+
+            rotation = self.travel.rotate_credential(tenant, new_ref, "RAGFLOW_API_KEY" + ROTATED_SUFFIX)
+            switched = self._registrations(tenant)
+            connector = self.travel.connector(tenant)
+            boundary_is_new = (connector.boundary.credential_ref, connector.boundary.api_key) == (new_ref, new_key)
+            answers = self._ask(tenant)
+            ingested = self.travel.ingest(document, connector=connector)
+            found = hits_for(self.search(tenant, drill["query"]), document["key"], 1)
+            cleared, cleanup = self._clear_version(drill, connector=connector)
+            observed["reference_switched"] = self._ask(other)
+
+            delete_api_key(own, instance, old_key)
+            old_deleted = True
+            after = {name: self._try_key(tenant, key, query) for name, key in (("old", old_key), ("new", new_key))}
+            final = self._ask(tenant)
+            observed["old_key_deleted"] = self._ask(other)
+            logs = self.stacks[tenant].log_mentions(
+                {"old_key": old_key, "new_key": new_key, "token_endpoint": TOKENS_PATH})
+        finally:
+            # 中途失敗時，只留下登記正在使用的那一把 key，並清除補充文件。
+            try:
+                if not cleared and self.travel.remote_copies(document["key"]):
+                    self.travel.withdraw(document["key"])
+            finally:
+                if new_key and not old_deleted:
+                    in_use = self.travel.instances[tenant].credential_ref == new_ref
+                    delete_api_key(own, instance, old_key if in_use else new_key)
+
+        def logged(name: str) -> bool:
+            return bool(logs[name]["container_output_lines"] or logs[name]["log_file_lines"])
+
+        return verdict({
+            "both_keys_accepted_together": all(self._key_accepted(row) for row in together.values()),
+            "official_entry_changed_only_the_reference": bool(registered) and all(
+                row["credential_ref"] == instance.credential_ref for row in registered)
+            and switched == [{**row, "credential_ref": new_ref} for row in registered]
+            and rotation["dataset_ids"] == [row["dataset_id"] for row in registered],
+            "new_reference_served_query_and_sync": boundary_is_new and self._cited(answers)
+            and ingested["index_state"] == "INDEXED" and found > 0,
+            "supplementary_document_withdrawn": cleared,
+            "old_key_refused_after_deletion": self._key_refused(after["old"]),
+            "new_key_still_accepted": self._key_accepted(after["new"]) and self._cited(final),
+            "own_containers_untouched": bool(started[tenant]) and started[tenant] == self._started_at(tenant),
+            **self._other_checks(tenant, started, observed, ("both_keys_active", "reference_switched", "old_key_deleted")),
+            # 查得到同一端點的紀錄，才能證明「沒有出現」不是因為讀不到日誌。
+            "log_search_is_valid": bool(logs["token_endpoint"]["container_output_lines"]
+                                        and logs["token_endpoint"]["log_file_lines"]),
+            "new_key_absent_from_engine_log": not logged("new_key"),
+            "both_keys_kept_for_scan": self._keys_kept(tenant, "RAGFLOW_API_KEY"),
+        }, tenant=tenant, both_active=together, rotation=rotation, registrations={"before": registered, "after": switched},
+            answers=answers, ingested=ingested, supplementary_hits=found, cleanup=cleanup, after_deletion=after,
+            answers_after_deletion=final, other_tenant=observed, engine_log=logs,
+            deleted_key_written_to_engine_log=logged("old_key"))
+
+    def _api_container(self, tenant: str) -> dict[str, Any]:
+        [row] = [row for row in project_containers(self.instances[tenant].project)
+                 if row["Config"]["Labels"]["com.docker.compose.service"] == "ragflow-api"]
+        return {"id": row["Id"], "restarts": row["RestartCount"], "oom_killed": row["State"]["OOMKilled"]}
+
+    def connector_key_rotation(self) -> dict[str, Any]:
+        """停止 ragflow-api、更換 RAGFLOW_CONNECTOR_KEY 並重新建立容器，再重新輸入連接器憑證。"""
+        tenant = ROTATED_TENANT
+        own, stack, other = self.state.of(self.instances[tenant]), self.stacks[tenant], self._other(tenant)
+        api = self.instances[tenant].container("ragflow-api")
+        new_key, credential = generate_connector_key(), f"synthetic-{secrets.token_hex(16)}"
+        own.add_secret(EFFECTIVE_KEY_SETTING + ROTATED_SUFFIX, new_key)
+        own.add_secret("CONNECTOR_ROTATION_CREDENTIAL", credential)
+        config = {**ROTATION_CONNECTOR["config"], "credentials": {"probe": credential}}
+        observed: dict[str, Any] = {}
+        serving = True
+        connector = self._create_connector(tenant, {**ROTATION_CONNECTOR, "config": config})
+        try:
+            listed = self._connector_ids(tenant)
+            before = self._connector_read(tenant, connector, credential)
+            stored = self._stored_credential(tenant, connector)
+            # 重建容器會把重啟次數歸零，因此先保存。
+            old_container = self._api_container(tenant)
+            started = {name: self._started_at(name) for name in self.instances}
+            serving = False
+            stack.engine("stop", "ragflow-api")
+            running = self._started_at(tenant)
+            observed["api_stopped"] = self._ask(other)
+
+            own.replace_env(EFFECTIVE_KEY_SETTING, new_key)
+            stack.engine("up", "-d")
+            recovery = stack.wait_engine()
+            serving = True
+            new_container = self._api_container(tenant)
+            key_in_use = api_environment(self.instances[tenant].project).get(EFFECTIVE_KEY_SETTING) == new_key
+            undecryptable = self._connector_read(tenant, connector, credential)
+            observed["new_key_running"] = self._ask(other)
+
+            patched = self.travel.engine_response(
+                "PATCH", f"{CONNECTORS_PATH}/{connector}", {"config": config}, tenant=tenant)
+            reentered = self._connector_read(tenant, connector, credential)
+            encrypted_again = self._stored_credential(tenant, connector) != stored
+            answers = self._ask(tenant, None)
+            observed["credentials_reentered"] = self._ask(other)
+        finally:
+            if not serving:
+                stack.engine("up", "-d")
+                stack.wait_engine()
+            self.travel.engine_call("DELETE", f"{CONNECTORS_PATH}/{connector}", tenant=tenant)
+        remaining = self._connector_ids(tenant)
+        rest = {name: at for name, at in started[tenant].items() if name != api}
+        return verdict({
+            "connector_readable_before_rotation": before["code"] == 0 and before["credential_readable"]
+            and before["settings"]["config"] == ROTATION_CONNECTOR["config"],
+            "only_the_api_was_stopped": api in started[tenant] and running == rest,
+            "no_restart_before_recreation": old_container["restarts"] == 0 and not old_container["oom_killed"],
+            "container_recreated_with_the_new_key": new_container["id"] != old_container["id"] and key_in_use,
+            "engine_started_without_restart": new_container["restarts"] == 0 and not new_container["oom_killed"],
+            "other_services_not_recreated": bool(rest) and rest == {
+                name: at for name, at in self._started_at(tenant).items() if name != api},
+            "old_credential_undecryptable": undecryptable["code"] != 0 and not undecryptable["credential_readable"]
+            and WRONG_KEY_MESSAGE in (undecryptable["message"] or ""),
+            "reentered_credential_readable": engine_code(patched.body) == 0 and reentered["code"] == 0
+            and reentered["credential_readable"] and encrypted_again,
+            "other_settings_unchanged": reentered["settings"] == before["settings"],
+            "existing_documents_cited": self._cited(answers),
+            **self._other_checks(tenant, started, observed, ("api_stopped", "new_key_running", "credentials_reentered")),
+            "connector_removed": connector in listed and connector not in remaining,
+            "both_keys_kept_for_scan": self._keys_kept(tenant, EFFECTIVE_KEY_SETTING),
+        }, tenant=tenant, before=before, containers={
+            "before": {key: value for key, value in old_container.items() if key != "id"},
+            "after": {key: value for key, value in new_container.items() if key != "id"}},
+            recovery_seconds=recovery, with_new_key=undecryptable, reentered=reentered, answers=answers,
+            other_tenant=observed, connectors_left=len(remaining))
 
     def runtime(self, sampler: ResourceSampler) -> dict[str, Any]:
         """全程的記憶體、重啟與記憶體不足紀錄。每個容器都要有樣本。"""
