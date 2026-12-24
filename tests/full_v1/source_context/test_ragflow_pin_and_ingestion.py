@@ -920,6 +920,26 @@ class TestRagflowIngestionConnector(unittest.TestCase):
                     self.assertEqual(len(origin.requests), 1)
                     self.assertEqual(len(origin.request_lines), 1)
 
+                with self.subTest(operation=name, redirect_target="unparsable", status=code):
+                    with SlowRagflow(
+                        "redirect",
+                        "ok",
+                        body=target_body,
+                        redirect_status=code,
+                        redirect_location="http://[bad",
+                    ) as origin:
+                        result = operate(
+                            RagflowIngestionConnector(
+                                replace(_boundary(), base_url=origin.url, timeout_seconds=5.0)
+                            )
+                        )
+                    self.assertEqual(
+                        (result.status, result.reason, result.http_status, result.retryable),
+                        expected,
+                    )
+                    self.assertEqual(len(origin.requests), 1)
+                    self.assertEqual(len(origin.request_lines), 1)
+
 
 class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
     def test_v1_1_0_pin_passes_recorded_ragflow_validation_and_synthetic_is_not_live(self) -> None:

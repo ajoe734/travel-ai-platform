@@ -3089,6 +3089,22 @@ class TestRagflowTotalTimeout(unittest.TestCase):
                 self.assertEqual(len(origin.requests), 1)
                 self.assertEqual(origin.request_lines, ["POST /api/v1/retrieval HTTP/1.1"])
 
+    def test_unparsable_redirect_location_keeps_the_http_status(self) -> None:
+        body = _ok_response([_make_chunk(_make_mapping())]).body.encode()
+        for code in (301, 302, 303, 307, 308):
+            # 第二個連線會得到完整回應，因此重送必定改變結果與請求數。
+            with self.subTest(status=code), SlowRagflow(
+                "redirect", "ok", body=body, redirect_status=code, redirect_location="http://[bad",
+            ) as origin:
+                outcome, _ = self._retrieve(origin.url, timeout=5.0)
+                self.assertEqual(
+                    (outcome.status, outcome.reason_code, outcome.http_status),
+                    ("UNKNOWN", "RAGFLOW_HTTP_ERROR", code),
+                )
+                self.assertEqual(outcome.verified_citations, ())
+                self.assertIs(outcome.fallback_used, False)
+                self.assertEqual(origin.request_lines, ["POST /api/v1/retrieval HTTP/1.1"])
+
     def test_slow_connect_leaves_only_the_remaining_time_for_tls(self) -> None:
         # 握手若重新取得完整時限，總時間約 1.8 秒，超過容差上限 1.4 秒。
         limit, connect_seconds = 1.0, 0.8

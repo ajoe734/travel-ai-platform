@@ -1,6 +1,6 @@
 """RAGFlow 實機量測工具的離線檢查。不啟動容器，也不代表實測結果。"""
 from base64 import b64decode
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
@@ -16,6 +16,7 @@ from connectors.ragflow import validate_compose_file_pins
 from db.seeds import full_v1 as seed
 from scripts import ragflow_holdout as holdout
 from scripts import ragflow_live_measurement as live
+from tests.full_v1.source_context.test_ragflow_retrieval import SlowRagflow
 
 EVIDENCE = live.ROOT / "docs/verification/ragflow-live/run-51428143936"
 WORKFLOW = live.ROOT / ".github/workflows/ragflow-isolated-measurement.yml"
@@ -479,6 +480,55 @@ def test_start_requires_published_port_and_no_restart(tmp_path, monkeypatch, rea
     code = live.main(["start", "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")])
     assert code == (0 if reachable and ready and not restart_count and config_ok else 1)
     assert live.load_json(tmp_path / "e/startup.json")["published_port_reachable"] is reachable
+
+
+# --- 引擎呼叫不跟隨轉址（本機合成伺服器與合成權杖） ---
+
+
+@contextmanager
+def redirecting(kind, code, body):
+    """若跟隨轉址，目標或原主機的第二個連線會得到完整回應，因此必定改變結果與請求數。"""
+    with SlowRagflow("ok", body=body) as target:
+        location = {"cross_port": f"{target.url}/leaked", "same_host": "/leaked", "unparsable": "http://[bad"}[kind]
+        with SlowRagflow("redirect", "ok", body=body, redirect_status=code, redirect_location=location) as origin:
+            yield origin
+        assert len(origin.requests) == 1
+        assert target.requests == []
+
+
+every_redirect = pytest.mark.parametrize(
+    ("kind", "code"),
+    [(kind, code) for kind in ("cross_port", "same_host", "unparsable") for code in (301, 302, 303, 307, 308)])
+
+
+@every_redirect
+@pytest.mark.parametrize(("method", "path", "body"), [
+    ("POST", "/api/v1/users", {"password": "synthetic-password"}),
+    ("GET", "/api/v1/system/version", None),
+])
+def test_bootstrap_call_rejects_redirects_without_leaking(monkeypatch, kind, code, method, path, body):
+    with redirecting(kind, code, b'{"code": 0, "data": {}}') as origin:
+        monkeypatch.setattr(live, "BASE_URL", origin.url)
+        with pytest.raises(live.MeasurementError) as caught:
+            live._bootstrap_call(method, path, body=body, token="synthetic-token")
+    assert str(caught.value) == f"引擎開通 {path} 回應 HTTP {code}"
+    assert "synthetic" not in str(caught.value)
+    assert origin.request_lines == [f"{method} {path} HTTP/1.1"]
+    assert origin.request_headers[0]["authorization"] == "synthetic-token"
+
+
+@every_redirect
+def test_published_port_probe_rejects_redirects(monkeypatch, kind, code):
+    with redirecting(kind, code, b"ok") as origin:
+        monkeypatch.setattr(live, "BASE_URL", origin.url)
+        assert live.http_ok(live.BASE_URL + "/api/v1/system/healthz") is False
+
+
+def test_direct_engine_responses_still_succeed(monkeypatch):
+    with SlowRagflow("ok", "ok", body=b'{"code": 0, "data": {"version": "v1.1.0"}}') as server:
+        monkeypatch.setattr(live, "BASE_URL", server.url)
+        assert live.http_ok(live.BASE_URL + "/api/v1/system/healthz") is True
+        assert live._bootstrap_call("GET", "/api/v1/system/version")[0] == {"version": "v1.1.0"}
 
 
 def test_workflow_is_manual_only_and_always_stops_containers():

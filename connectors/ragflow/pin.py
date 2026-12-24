@@ -1146,18 +1146,23 @@ def normalize_ragflow_base_url(url: Any) -> str:
 
 
 class NoRedirectHandler(urllib_request.HTTPRedirectHandler):
-    """禁止跟隨任何 HTTP 轉址，避免外送 Authorization 或把未執行的寫入轉成 GET。"""
+    """禁止跟隨任何 HTTP 轉址，避免外送 Authorization 或把未執行的寫入轉成 GET。
 
-    def redirect_request(
+    在解析 ``Location`` 之前就停止，由 urllib 的預設處理產生帶原狀態碼的 ``HTTPError``。
+    必須繼承 ``HTTPRedirectHandler``，否則 ``build_opener`` 會加回預設的轉址處理器。
+    """
+
+    def http_error_302(
         self,
         req: urllib_request.Request,
         fp: Any,
         code: int,
         msg: str,
         headers: Any,
-        newurl: str,
     ) -> None:
         return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 __all__ = [
