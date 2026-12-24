@@ -57,14 +57,16 @@ CORPUS_PATH = FIXTURES / "corpus.json"
 ANNOTATIONS_PATH = FIXTURES / "annotations.json"
 MODEL_PATH = FIXTURES / "embedding-model.json"
 BASE_COMPOSE = ROOT / "deploy/ragflow/docker-compose.isolated.yml"
+DEDICATED_COMPOSE = ROOT / "deploy/ragflow/docker-compose.dedicated-tenant.yml"
 OVERLAY_COMPOSE = FIXTURES / "docker-compose.measurement.yml"
 SUPPORT_COMPOSE = FIXTURES / "docker-compose.support.yml"
 ENGINE_PIN_PATH = ROOT / "deploy/ragflow/engine-pin.json"
 
 PROJECT = "ragflow-live"
 SUPPORT_PROJECT = "ragflow-live-support"
-BASE_URL = "http://172.30.93.10:9380"
-EMBEDDING_URL = "http://172.30.93.11:80"
+API_CONTAINER = f"{PROJECT}-ragflow-api-1"
+# 正式部署對宿主發布的連接埠，量測不使用容器位址。
+BASE_URL = "http://127.0.0.1:9380"
 INSTANCE_ID = "ragflow-live-shared"
 CREDENTIAL_REF = "ephemeral/ragflow-live/api-key"
 STATE_VOLUMES = ("mysql_data", "opensearch_data", "object_store_data", "kvrocks_data", "nats_data")
@@ -75,8 +77,15 @@ DOCUMENT_FRAGMENT = "document"
 KS = (1, 3, 5)
 MIN_DISK_GIB = 30.0
 MIN_MEMORY_GIB = 14.0
-# 文件引擎比 RAGFlow 晚就緒時會重啟數次，超過此數視為設定錯誤。
+# 正常啟動不應重啟。超過此數即提早停止等待，不必等到逾時。
 MAX_ENGINE_RESTARTS = 15
+DOC_ENGINE_SERVICES = {"opensearch": "opensearch", "elasticsearch": "es01", "infinity": "infinity"}
+DEDICATED_TENANTS = {"tenant-alpha": "19381", "tenant-beta": "19382"}
+EGRESS_TARGETS = {
+    "public_address": "https://1.1.1.1/",
+    "public_name": "https://github.com/",
+    "cloud_metadata": "http://169.254.169.254/",
+}
 NOT_MEASURED = "NOT_MEASURED"
 # 只用來讓計分器納入檢索指標。計分器要求每題同時有檢索與回答，而本次沒有生成模型。
 # 由此產生的回答指標一律捨棄，不寫入任何報告。
@@ -504,6 +513,55 @@ def require_hosted_runner() -> None:
         raise MeasurementError("僅限 GitHub 主機執行，禁止在開發／Supervisor VM 啟動容器")
 
 
+def event_time(row: Mapping[str, Any]) -> datetime:
+    return datetime.fromtimestamp(row["timeNano"] / 1e9, timezone.utc)
+
+
+def restart_report(events: Sequence[Mapping[str, Any]], log: str, restart_count: int | None,
+                   secret_values: Sequence[str], *, tail: int = 20) -> dict[str, Any]:
+    """整理啟動期間的容器事件，並取出 ragflow-api 每次退出前的最後數行日誌。"""
+    timeline = []
+    exits: list[datetime] = []
+    for row in sorted(events, key=lambda item: item["timeNano"]):
+        attributes = row["Actor"]["Attributes"]
+        service = attributes.get("com.docker.compose.service")
+        if attributes.get("com.docker.compose.project") != PROJECT:
+            continue
+        at = event_time(row)
+        timeline.append({"at": at.isoformat(), "service": service, "event": row["Action"],
+                         **({"exit_code": attributes.get("exitCode")} if row["Action"] == "die" else {})})
+        if service == "ragflow-api" and row["Action"] == "die":
+            exits.append(at)
+    lines = []
+    for line in log.splitlines():
+        stamp, _, text = line.partition(" ")
+        try:
+            lines.append((datetime.fromisoformat(stamp), text))
+        except ValueError:  # 沒有時間戳的續行沿用前一行的時間
+            if lines:
+                lines.append((lines[-1][0], line))
+    excerpts = []
+    previous = datetime.min.replace(tzinfo=timezone.utc)
+    for at in exits:
+        # 日誌可能比退出事件晚幾毫秒寫入；Docker 至少隔 100 毫秒才重啟。
+        until = at + timedelta(milliseconds=50)
+        excerpts.append({"exited_at": at.isoformat(), "last_lines": [
+            f"{stamp.isoformat()} {redact(text, secret_values)[:600]}"
+            for stamp, text in lines if previous < stamp <= until][-tail:]})
+        previous = until
+    ready = next((row["at"] for row in timeline
+                  if row["service"] == "opensearch" and row["event"] == "health_status: healthy"), None)
+    return {
+        "restart_count": restart_count, "observed_exits": len(exits), "opensearch_healthy_at": ready,
+        "exits_before_opensearch_healthy": sum(ready is None or at.isoformat() < ready for at in exits),
+        "exits": excerpts, "timeline": timeline,
+    }
+
+
+def never_restarted(report: Mapping[str, Any]) -> bool:
+    return report["restart_count"] == 0 and report["observed_exits"] == 0
+
+
 class Stack:
     def __init__(self, state: State) -> None:
         self.state = state
@@ -521,6 +579,49 @@ class Stack:
             "-f", str(SUPPORT_COMPOSE), *args,
         )
 
+    def embedding_ready(self) -> bool:
+        """embedding 服務只在 internal 網路，宿主不直接連線，改由 ragflow-api 容器內查詢。"""
+        return subprocess.run(["docker", "exec", API_CONTAINER, "curl", "-fsS", "-m", "5", "http://tei:80/health"],
+                              capture_output=True, timeout=60).returncode == 0
+
+    def restart_count(self) -> int:
+        return int(self._inspect_restarts())
+
+    def _inspect_restarts(self, *, check: bool = True) -> str:
+        return run("docker", "inspect", "--format", "{{.RestartCount}}", API_CONTAINER, check=check).strip()
+
+    @contextmanager
+    def restart_evidence(self, label: str) -> Any:
+        """記錄區塊內的容器啟停事件與 ragflow-api 每次退出前的日誌，失敗時同樣保存。
+
+        取得的字典在區塊結束後才有內容。
+
+        Docker 只保留最近 256 筆事件，健康檢查很快就會擠掉重啟紀錄，因此必須即時接收。
+        """
+        report: dict[str, Any] = {}
+        path = self.state.dir / f"events-{label}.jsonl"
+        with path.open("w", encoding="utf-8") as output:
+            watcher = subprocess.Popen(
+                ["docker", "events", "--filter", "type=container", "--filter", "event=start", "--filter", "event=die",
+                 "--filter", "event=health_status", "--format", "{{json .}}"],
+                stdout=output, stderr=subprocess.DEVNULL)
+            try:
+                yield report
+            finally:
+                time.sleep(1)
+                watcher.terminate()
+                watcher.wait(timeout=30)
+                report.update(self._restarts(path))
+                self.state.write(f"engine-restarts-{label}.json", report)
+
+    def _restarts(self, path: Path) -> dict[str, Any]:
+        log = subprocess.run(["docker", "logs", "--timestamps", API_CONTAINER],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace").stdout
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        # 容器未建立時記為 None，保留原本的啟動錯誤。
+        count = self._inspect_restarts(check=False)
+        return restart_report(events, log, int(count) if count else None, self.state.secret_values())
+
     def wait_engine(self, timeout: float = 600) -> float:
         """等待 RAGFlow 自身的 healthz 與 embedding 服務，回傳等待秒數。"""
         started = time.monotonic()
@@ -529,13 +630,132 @@ class Stack:
         while time.monotonic() - started < timeout:
             result = connector.healthz()
             last = result.reason
-            if result.status == "SUCCEEDED" and http_ok(EMBEDDING_URL + "/health"):
+            if result.status == "SUCCEEDED" and self.embedding_ready():
                 return round(time.monotonic() - started, 3)
-            restarts = int(run("docker", "inspect", "--format", "{{.RestartCount}}", f"{PROJECT}-ragflow-api-1"))
+            restarts = self.restart_count()
             if restarts > MAX_ENGINE_RESTARTS:
                 raise MeasurementError(f"RAGFlow 已重啟 {restarts} 次仍無法就緒，原因見容器日誌摘錄")
             time.sleep(3)
         raise MeasurementError(f"RAGFlow 於 {timeout:.0f} 秒內未就緒，最後狀態 {last}")
+
+
+def container_networks() -> dict[str, dict[str, Any]]:
+    """各服務實際接上的網路與發布的連接埠，取自執行中的容器而非設定檔。"""
+    names = run("docker", "ps", "--filter", f"label=com.docker.compose.project={PROJECT}", "--format", "{{.Names}}").split()
+    result = {}
+    for row in json.loads(run("docker", "inspect", *names)):
+        networks = {}
+        for name in row["NetworkSettings"]["Networks"]:
+            network = json.loads(run("docker", "network", "inspect", name))[0]
+            networks[name] = {"internal": network["Internal"], "options": network["Options"] or {}}
+        result[row["Config"]["Labels"]["com.docker.compose.service"]] = {
+            "networks": networks,
+            "published": sorted(f"{item['HostIp']}:{item['HostPort']}->{port}"
+                                for port, items in row["NetworkSettings"]["Ports"].items() for item in items or ()),
+        }
+    return dict(sorted(result.items()))
+
+
+def connect_probe(url: str, *prefix: str) -> dict[str, Any]:
+    """以 curl 測試名稱能否解析、能否建立 TCP 連線，不保留回應內容或位址。HTTP 錯誤仍算已連上。"""
+    completed = subprocess.run(
+        [*prefix, "curl", "-sS", "-o", "/dev/null", "--connect-timeout", "5", "--max-time", "10",
+         "-w", "%{time_namelookup} %{time_connect}", url], capture_output=True, text=True, timeout=60)
+    try:
+        resolved, connected = (float(value) > 0 for value in completed.stdout.split())
+    except ValueError:
+        resolved = connected = False
+    return {"name_resolved": resolved, "connected": connected, "curl_exit_code": completed.returncode}
+
+
+def egress_report() -> dict[str, Any]:
+    """從 ragflow-api 容器主動連外，並以宿主連同一目標、容器連內部服務作對照。"""
+    inside = ("docker", "exec", API_CONTAINER)
+    return {
+        "targets": {name: {"url": url, "host": connect_probe(url), "container": connect_probe(url, *inside)}
+                    for name, url in EGRESS_TARGETS.items()},
+        "container_to_internal_service": connect_probe("http://opensearch:9201/", *inside),
+        "note": "curl 結束碼 6 為名稱無法解析，7 為連線失敗，28 為逾時。目標是位址時，name_resolved 沒有意義。",
+    }
+
+
+def network_checks(published_port_reachable: bool, services: Mapping[str, Mapping[str, Any]],
+                   egress: Mapping[str, Any]) -> dict[str, bool]:
+    """start 步驟的必要檢查：宿主連得到發布埠、只有 ragflow-api 對宿主開放，且它不能主動連外。"""
+    external = {name: [item for item in row["networks"].values() if not item["internal"]]
+                for name, row in services.items()}
+    targets = egress["targets"]
+    return {
+        "published_port_reachable": published_port_reachable,
+        "only_api_joins_host_network": {name for name, rows in external.items() if rows} == {"ragflow-api"},
+        "host_network_has_no_masquerade": all(
+            row["options"].get("com.docker.network.bridge.enable_ip_masquerade") == "false"
+            for rows in external.values() for row in rows),
+        "only_api_publishes_loopback_port": {
+            name: row["published"] for name, row in services.items() if row["published"]
+        } == {"ragflow-api": ["127.0.0.1:9380->9380/tcp"]},
+        # 對照組不成立時，連不上不能證明隔離有效。
+        "egress_probe_is_valid": egress["container_to_internal_service"]["connected"] and all(
+            targets[name]["host"]["connected"] for name in ("public_address", "public_name")),
+        "container_cannot_connect_out": all(not row["container"]["connected"] for row in targets.values()),
+        # Docker 內建 DNS 若代為向外查詢，容器仍有一條對外通道。
+        "container_cannot_resolve_public_name": targets["public_name"]["host"]["name_resolved"]
+        and not targets["public_name"]["container"]["name_resolved"],
+    }
+
+
+def deployment_config(state: State) -> dict[str, Any]:
+    """以主機的 Docker Compose 實際解析正式部署檔，涵蓋三種文件引擎與兩個專屬租戶，不啟動容器。
+
+    完整輸出含有密碼，只取出依賴、網路與連接埠。
+    """
+
+    def resolve(profile: str, *files: Path, **variables: str) -> dict[str, Any]:
+        paths = [part for path in files for part in ("-f", str(path))]
+        config = json.loads(run(
+            "env", f"DOC_ENGINE={profile}", *(f"{key}={value}" for key, value in variables.items()),
+            "docker", "compose", "-p", f"config-check-{profile}", "--env-file", str(state.env_path), *paths,
+            "--profile", profile, "config", "--format", "json"))
+        api = config["services"]["ragflow-api"]
+        return {
+            "services": sorted(config["services"]),
+            "api_depends_on": {name: {key: row.get(key) for key in ("condition", "required")}
+                               for name, row in sorted(api["depends_on"].items())},
+            "service_networks": {name: sorted(row["networks"]) for name, row in sorted(config["services"].items())},
+            "published": {name: [f"{item.get('host_ip')}:{item['published']}->{item['target']}" for item in row["ports"]]
+                          for name, row in sorted(config["services"].items()) if row.get("ports")},
+            "networks": {name: {key: row.get(key) for key in ("name", "internal", "driver_opts")}
+                         for name, row in sorted(config["networks"].items())},
+        }
+
+    profiles = {name: resolve(name, BASE_COMPOSE) for name in DOC_ENGINE_SERVICES}
+    tenants = {name: resolve(
+        "opensearch", BASE_COMPOSE, DEDICATED_COMPOSE, TENANT_ISOLATION_ID=name, TENANT_RAGFLOW_HTTP_PORT=port,
+        TENANT_API_KEY_SECRET_FILE=f"/run/secrets/{name}-api", TENANT_CRYPTO_KEY_SECRET_FILE=f"/run/secrets/{name}-crypto",
+    ) for name, port in DEDICATED_TENANTS.items()}
+    return verdict(deployment_config_checks(profiles, tenants), profiles=profiles, dedicated_tenants=tenants)
+
+
+def deployment_config_checks(profiles: Mapping[str, Mapping[str, Any]],
+                             tenants: Mapping[str, Mapping[str, Any]]) -> dict[str, bool]:
+    names = [network["name"] for row in tenants.values() for network in row["networks"].values()]
+    return {
+        "each_profile_resolves_only_its_engine": all(
+            set(row["services"]) & set(DOC_ENGINE_SERVICES.values()) == {DOC_ENGINE_SERVICES[name]}
+            for name, row in profiles.items()),
+        "opensearch_dependency_is_healthy_and_optional": all(
+            dependency == {"condition": "service_healthy", "required": False}
+            or (dependency is None and name != "opensearch")
+            for name, row in profiles.items() for dependency in [row["api_depends_on"].get("opensearch")]),
+        "only_api_joins_host_network": all(
+            networks == (["ragflow-host", "ragflow-internal"] if service == "ragflow-api" else ["ragflow-internal"])
+            for row in (*profiles.values(), *tenants.values())
+            for service, networks in row["service_networks"].items()),
+        "tenants_share_no_network": len(names) == 2 * len(tenants) == len(set(names)),
+        "tenants_publish_own_loopback_port": all(
+            row["published"] == {"ragflow-api": [f"127.0.0.1:{DEDICATED_TENANTS[name]}->9380"]}
+            for name, row in tenants.items()),
+    }
 
 
 def http_ok(url: str) -> bool:
@@ -1349,8 +1569,9 @@ class Measurement:
                 raise MeasurementError(f"備份檔雜湊不符: {item['volume']}")
             run("sudo", "find", path, "-mindepth", "1", "-delete")
             run("sudo", "tar", "--numeric-owner", "--xattrs", "-C", path, "-xpf", archive)
-        self.stack.engine("up", "-d")
-        self.stack.wait_engine()
+        with self.stack.restart_evidence("restore") as restarts:
+            self.stack.engine("up", "-d")
+            self.stack.wait_engine()
         timings["restore_seconds"] = round(time.monotonic() - started, 1)
 
         documents = [{"document": key, "revision": revision, **self.travel.remote_status(key, revision)}
@@ -1369,6 +1590,7 @@ class Measurement:
         repeated = self.travel.reconcile_deleted(ghost_key)
         checks = {
             "volumes_destroyed": not remaining,
+            "api_started_without_restart": never_restarted(restarts),
             "unavailable_while_destroyed": lost["status"] == "UNKNOWN" and lost["fallback_used"] is False,
             "all_documents_restored": restored == len(documents),
             "same_top_document_for_every_query": all(
@@ -1534,24 +1756,41 @@ def command_start(state: State, args: argparse.Namespace) -> int:
         validate_compose_file_pins(path.read_text(encoding="utf-8"), source_name=path.name)
     state.create(resource_limits())
     stack = Stack(state)
-    timings: dict[str, Any] = {}
-    for name, action in (
-        ("pull", lambda: (stack.engine("pull", "--quiet", timeout=1800), stack.support("pull", "--quiet"))),
-        ("support_up", lambda: stack.support("up", "-d", "--wait")),
-        ("engine_up", lambda: stack.engine("up", "-d")),
-        ("engine_ready", stack.wait_engine),
-    ):
+    timings: dict[str, Any] = {
+        "docker_version": run("docker", "version", "--format", "{{.Server.Version}}").strip(),
+        "compose_version": run("docker", "compose", "version", "--short").strip(),
+    }
+
+    def timed(name: str, action: Callable[[], Any]) -> None:
         started = time.monotonic()
         action()
         timings[name + "_seconds"] = round(time.monotonic() - started, 1)
         print(f"{name}: {timings[name + '_seconds']} 秒", flush=True)
-    timings["published_port_reachable"] = http_ok("http://127.0.0.1:9380/api/v1/system/healthz")
-    timings["containers"] = json.loads(
-        "[" + ",".join(stack.engine("ps", "--format", "json").splitlines()) + "]")
-    timings["containers"] = [{key: row.get(key) for key in ("Service", "Image", "State", "Health")}
-                             for row in timings["containers"]]
-    state.write("startup.json", timings)
-    return 0
+
+    timed("pull", lambda: (stack.engine("pull", "--quiet", timeout=1800), stack.support("pull", "--quiet")))
+    config = deployment_config(state)
+    state.write("compose-config.json", config)
+    timed("support_up", lambda: stack.support("up", "-d", "--wait"))
+    try:
+        with stack.restart_evidence("startup") as restarts:
+            timed("engine_up", lambda: stack.engine("up", "-d"))
+            timed("engine_ready", stack.wait_engine)
+    finally:  # 就緒檢查本身就走發布埠，失敗時仍須留下連線與容器狀態
+        timings["published_port_reachable"] = http_ok(BASE_URL + "/api/v1/system/healthz")
+        timings["containers"] = [
+            {key: row.get(key) for key in ("Service", "Image", "State", "Health")}
+            for row in map(json.loads, stack.engine("ps", "--format", "json").splitlines())]
+        state.write("startup.json", timings)
+    services, egress = container_networks(), egress_report()
+    network = verdict(network_checks(timings["published_port_reachable"], services, egress),
+                      services=services, egress=egress)
+    state.write("network.json", network)
+    failed = [f"{group}.{name}" for group, checks in (
+        ("compose-config", config["checks"]), ("network", network["checks"]),
+        ("engine-restarts-startup", {"api_started_without_restart": never_restarted(restarts)}),
+    ) for name, ok in checks.items() if not ok]
+    print(f"啟動檢查未通過: {failed or '無'}", flush=True)
+    return 1 if failed else 0
 
 
 def command_measure(state: State, args: argparse.Namespace) -> int:

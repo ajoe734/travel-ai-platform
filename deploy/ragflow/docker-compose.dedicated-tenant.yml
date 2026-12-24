@@ -1,9 +1,9 @@
 # Dedicated-instance override for high-sensitivity tenants (ADR 0008 / dataset_isolation).
-# Requires Docker Compose v2.24+ for `ports: !override` list replacement.
+# Requires Docker Compose v2.26.0+ (`ports: !override` here, optional `depends_on` in the base file).
 # Usage (staging/production GCP only; never on supervisor VM):
 #   TENANT_ISOLATION_ID=<tenant-slug> docker compose -p "ragflow-${TENANT_ISOLATION_ID}" \
 #     -f docker-compose.isolated.yml -f docker-compose.dedicated-tenant.yml up -d
-# Enforces isolated internal network, dedicated storage volumes, unified tenant DB name
+# Enforces isolated internal and host-facing networks, dedicated storage volumes, unified tenant DB name
 # (`MYSQL_DBNAME` == `MYSQL_DATABASE` == `rag_flow_<tenant>`), replaced host port (no 9380 clash),
 # and separate API credential secret.
 
@@ -34,6 +34,8 @@ networks:
   ragflow-internal:
     name: "ragflow-net-${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
     internal: true
+  ragflow-host:
+    name: "ragflow-host-${TENANT_ISOLATION_ID:?TENANT_ISOLATION_ID must be set}"
 
 volumes:
   ragflow_logs:

@@ -16,12 +16,19 @@
 
 - **零公開 IP**：RAGFlow API（`9380`）僅掛載於內部負載平衡器／Private VPC subnet，管理 Web UI（`80`/`443`）與 `sandbox-executor-manager` 預設關閉且不納入部署藍圖。
 - **服務間最小權限**：僅允許 Travel API service account 透過 VPC 防火牆連線 TCP `9380`；Cloud NAT 僅放行已核准之 embedding／rerank 模型端點出站。
+- **Compose 部署的連線路徑**：Travel API 與 RAGFlow 同主機時，連線到發布埠 `127.0.0.1:9380`（`RAGFLOW_HTTP_PORT`）；專屬租戶使用各自的 `TENANT_RAGFLOW_HTTP_PORT`。
+  - 只有 `ragflow-api` 接上 `ragflow-host` 網路，資料庫、文件引擎、物件儲存、快取與佇列都只在 `internal: true` 的 `ragflow-internal`。
+  - `ragflow-host` 關閉 IP masquerade，容器主動連外時收不到回應。這不會擋下送出的封包，正式主機仍須以 VPC 或主機防火牆限制出站。
+  - `ragflow-api` 的 `dns` 設為 `127.0.0.1`，使容器無法解析公開網域；服務名稱仍可解析。移除此設定後，Docker 會從宿主代為查詢，查詢內容可藉此流出。
+  - 需要連到外部模型端點時，須另行核准出站路徑，不得直接開啟 masquerade。
+- **Docker Compose 最低版本為 `v2.26.0`**（兩種部署共用）：`ragflow-api` 以 `required: false` 等待 OpenSearch。此欄位自 `v2.20.2` 支援，而 `v2.26.0` 起使用的 compose-go 才明確容許選用的相依服務未啟用（[compose-go #609](https://github.com/compose-spec/compose-go/pull/609)），較舊版本沒有驗證。隔離主機實測版本為 `2.38.2`。
 - **高敏感租戶實體拆分（`DEDICATED_INSTANCE`）**：
-  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)（需 Docker Compose v2.24+）配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立 volume（含 `ragflow-kvrocks-<tenant>` 與 `ragflow-nats-<tenant>`）、獨立 Secret Manager API Key 與獨立加密金鑰。
+  - 使用 [docker-compose.dedicated-tenant.yml](../../deploy/ragflow/docker-compose.dedicated-tenant.yml)配合 `TENANT_ISOLATION_ID` 與獨立 `TENANT_RAGFLOW_HTTP_PORT`：以 `ports: !override` 替換 base 檔共用 `9380` 避免雙租戶埠衝突，同步覆寫 `ragflow-api.MYSQL_DBNAME` 與 `mysql.MYSQL_DATABASE` 為 `rag_flow_<tenant>`，並配置獨立內部網路（`ragflow-net-<tenant>`）、獨立對宿主網路（`ragflow-host-<tenant>`）、獨立 volume（含 `ragflow-kvrocks-<tenant>` 與 `ragflow-nats-<tenant>`）、獨立 Secret Manager API Key 與獨立加密金鑰。
   - 資料庫層由 `ragflow_tenant_dataset` 的 `DEDICATED_INSTANCE` 局部唯一索引與混合模式 trigger（`guard_ragflow_tenant_dataset_isolation`）強制保證高敏感租戶之實例與憑證參照不可與其他租戶共用（含混合 `DEDICATED_INSTANCE` / `DEDICATED_DATASET` 雙向插入與更新）。
 - **相依服務啟動與健康檢查契約（兩種部署共用）**：
   - **Kvrocks**：`apache/kvrocks:2.16.0` 預設監聽 `6666` 且未啟用 `requirepass`，亦不展開設定檔環境變數或接受 `--requirepass`。部署藍圖掛載 [kvrocks-entrypoint.sh](../../deploy/ragflow/kvrocks-entrypoint.sh) 並以 `user: "0:0"` 啟動，於容器啟動時將 `REDIS_PASSWORD` 與 `KVROCKS_PORT=6379` 渲染至 `/var/lib/kvrocks/kvrocks.conf`（`umask 077`），healthcheck 顯式以 `REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -h 127.0.0.1 -p 6379 ping | grep -qx PONG` 驗證正確憑證通過、錯誤或缺少憑證失敗。
   - **NATS**：`nats:2.14.2`（`FROM scratch`）無 `/bin/sh` 與 `wget`，且 `nats-server` `v2.14.2` 未實作 `--health-check` CLI 旗標。部署藍圖固定官方 `nats:2.14.2-alpine3.22@sha256:952d157e28d5394a211229bd57a7b37ff9f184e58e2c8486a08fa909fd254e32`（同版 `nats-server` 二進位），以 `-js -sd /data --http_port 8222` 啟用 JetStream 並掛載持久卷 `nats_data:/data`（專屬租戶隔離為 `ragflow-nats-<tenant>`），採原生 `["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz"]` 探測就緒狀態且不對宿主暴露埠。
+  - **啟動順序**：`ragflow-api` 啟動時連不到文件引擎就會退出，因此等 OpenSearch 健康後才啟動。此順序只在 `docker compose up`／`start` 時生效；主機或 Docker 重新啟動時不保證，`ragflow-api` 可能重啟數次，待 OpenSearch 就緒後恢復。`elasticsearch` 與 `infinity` profile 未加入等待，也未實測。
   - **OpenSearch 與物件儲存**：`ragflow-api` 顯式傳入 `OS_HOST=opensearch`／`OS_USER=admin` 對齊 `v1.1.0` `service_conf.yaml.template`；`object-store` 顯式指定 `command: ["server", "--console-address", ":9001", "/data"]` 與原生 `CMD curl` 健康檢查。
 
 ## 2. 資源配置與備份還原
@@ -89,7 +96,8 @@
 
 依該次實測，維運時須注意：
 
-- **連線路徑**：隔離設定只使用 `internal: true` 網路，實測無法從宿主的 `127.0.0.1:9380` 連入。部署前須先決定 Travel API 的連線路徑。
+- **連線路徑**：從宿主連線 `127.0.0.1:9380`，量測也走這個發布埠，不使用容器位址。實測宿主可連入，`ragflow-api` 容器無法解析公開網域，也無法連到公開位址或雲端中繼資料位址。連不上時先確認 `ragflow-api` 已接上 `ragflow-host`；Docker 不會替只接 `internal: true` 網路的容器發布連接埠。
+- **啟動後檢查**：`docker inspect --format '{{.RestartCount}}'` 查 `ragflow-api` 應為 `0`。大於 `0` 時查容器日誌的 `Failed to start RAGFlow`，常見原因是文件引擎尚未就緒。
 - **金鑰格式**：`RAGFLOW_CONNECTOR_KEY` 必須是 base64 編碼的 32 bytes（`openssl rand -base64 32`），格式錯誤時 RAGFlow 不會啟動。
 - **還原後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但須依第 5 節以 `reconcile_deleted_document` 逐筆對帳，不得改用連接器直接刪除。
 - **更新後的舊版**：舊版文件不會自動從引擎刪除，依第 5 節清除。
