@@ -257,6 +257,9 @@ test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核�
   await press(page, 'release-btn');
   await expect(app(page)).toContainText('AI_ACTIVE');
   await step('交還', 'release-btn');
+  await expect(page.locator('#take-over-reason')).toHaveValue('inbox');
+  await expect(page.locator('#return-summary')).toHaveValue('');
+  await expect(page.locator('#return-unresolved')).toHaveValue('');
   expect(scenario.posts('return-to-ai')[0].body.ai_proposal).toEqual({ summary: '已改期，待系統確認', unresolved: ['確認車次', '寄送新票'] });
 
   await press(page, 'back-btn');
@@ -265,9 +268,10 @@ test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核�
   expect(scenario.writes().map(c => c.action)).toEqual(['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai']);
 });
 
-test('FOCUS-01 讀取中移到回覆欄輸入，重繪後焦點與文字都保留', async ({ page, open }) => {
+test('FOCUS-01 讀取中移到回覆欄輸入，重繪後焦點與未送出的文字都保留', async ({ page, open }) => {
   const scenario = await open();
   await openThread(page);
+  await typeInto(page, 'return-summary', '重新整理前已填的摘要');
   const { wait, open: release } = gate();
   scenario.fault('timeline', { gate: wait });
   await press(page, 'thread-refresh-btn');
@@ -276,7 +280,8 @@ test('FOCUS-01 讀取中移到回覆欄輸入，重繪後焦點與文字都保�
   await typeInto(page, 'reply-text', '讀取期間輸入的回覆');
   await redraw(page, release);
   await focusIs(page, 'reply-text', '重繪');
-  await expect(page.locator('#reply-text')).toHaveValue('讀取期間輸入的回覆');
+  await expect.soft(page.locator('#reply-text')).toHaveValue('讀取期間輸入的回覆');
+  await expect.soft(page.locator('#return-summary')).toHaveValue('重新整理前已填的摘要');
 });
 
 test('FOCUS-02 讀取中重複按重新整理，畫面與焦點不消失', async ({ page, open }) => {

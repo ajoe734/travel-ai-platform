@@ -108,11 +108,16 @@ function renderEvent(e) {
   const delivery = e.delivery_summary
     ? `<div class="muted">送達：${esc(e.delivery_summary.status)}${e.delivery_summary.confirmed ? '（已確認）' : '（尚未確認，不得顯示為已送出）'}</div>`
     : '';
+  // 編號與時間要列在事件上：窄螢幕的回覆對象下拉選單只有一行，放不下完整選項，靠這裡對照。
+  // 逐字稿事件可以有自己的錄音紀錄，存取狀態不一定等於所屬 session（timeline_projection.py 的
+  // _resolve_audio_access()），原因要各自顯示。
   // 事件的 actor 是 services/conversations/text.py 寫入的原始形狀（actor_id，不是 id）；
   // header.ownership.owner 才是用 id——兩者鍵名不同，不能共用同一個讀法。
   return `<li class="event" data-event-id="${esc(e.event_id)}">
     <div>${esc(e.actor?.actor_kind)} ${esc(e.actor?.actor_id)}　<em>${esc(e.event_type)}</em> ${visBadge} ${epochBadge}${confidence}${citations}</div>
+    <div class="muted">${esc(e.event_id)}　${esc(e.occurred_at || '')}</div>
     <div class="muted">${content}</div>
+    ${e.audio ? `<div class="muted">錄音：${esc(audioLine(e.audio))}</div>` : ''}
     ${eventDetailLines(e)}
     ${delivery}
   </li>`;
@@ -402,6 +407,9 @@ function renderError(state) {
   `;
 }
 
+const WRITES = ['claim', 'release', 'reply', 'transfer'];
+const HEADINGS = ['home-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
+const THREAD_INPUTS = ['take-over-reason', 'return-summary', 'return-unresolved', 'reply-causation', 'reply-text', 'transfer-session'];
 const THREAD_SUBVIEWS = { threadCitations: renderCitations, threadReceipts: renderReceipts, threadAudio: renderAudio };
 
 // Codex 十三輪獨審重現（P0 human_workflow）：claim 弱證據確定生效、呈現確認畫面等待真人明確
@@ -428,21 +436,36 @@ export function mount(doc, fetchSession, domains) {
   const field = id => doc.getElementById(id);
   // Interaction.back() 的 exists() 檢查在目的頁渲染「之前」就要做決定，當下只能查到正在離開、
   // 即將被整個換掉的那一頁，而觸發元件多半屬於目的頁（例如首頁列表上的按鈕），此時必然查不到。
-  // 真正能回答「觸發元件在目的頁是否還在」的時機是目的頁 render() 之後；這裡保留最近一次開啟
-  // Thread 時使用的 focus 三元組，在渲染完成後重新核對一次目的地 DOM，而不是只信任 render() 之前
-  // 已經決定好、而且必然偏向備援的那個結果。
-  let lastFocusTriple;
+  // 真正能回答「觸發元件在目的頁是否還在」的時機是目的頁 render() 之後；這裡記下這次返回的觸發
+  // 元件，在渲染完成後重新核對一次目的地 DOM，而不是只信任 render() 之前已經決定好、而且必然
+  // 偏向備援的那個結果。
+  let returnTrigger;
+  // 已套用過 Interaction 指定焦點的那次讀取。同一次讀取之後的重繪不再把焦點拉回標題。
+  let focusedToken;
   // Thread 鍵 → 上次轉接收據；見 transferReceiptKey() 的隔離說明。
   const transferReceipts = new Map();
 
-  function focusAfterRender() {
-    let id = ui.state.focus;
-    if (lastFocusTriple && id === lastFocusTriple.fallback) {
-      const trigger = doc.getElementById(lastFocusTriple.trigger);
-      if (trigger) id = lastFocusTriple.trigger;
+  // render() 會換掉整個畫面，原本有焦點的元件隨之消失，瀏覽器會把焦點丟回 body。依序還原：
+  // 返回時的觸發元件、開啟畫面時指定的入口、重繪前的同一個元件，都不在就落到畫面標題。
+  // 重繪前焦點不在畫面內（首次載入）時不主動搶焦點。
+  function focusAfterRender(focused) {
+    const { focus, token } = ui.state;
+    const targets = [returnTrigger, token === focusedToken ? undefined : focus];
+    if (focused) targets.push(focused, ...HEADINGS);
+    returnTrigger = undefined;
+    focusedToken = token;
+    const id = targets.find(target => target && field(target));
+    if (id) field(id).focus();
+  }
+
+  // 同一個 Thread 畫面重繪時保留還沒送出的輸入，讀取期間打的字不會消失。伺服器已接受的內容由
+  // accepted() 先還原成預設值，不會被當成未送出的輸入留下。
+  let shownThread;
+  function accepted(submitted) {
+    for (const [id, value] of Object.entries(submitted)) {
+      const el = field(id);
+      if (el && el.value === value) el.value = el.defaultValue ?? '';
     }
-    const el = id && doc.getElementById(id);
-    if (el && typeof el.focus === 'function') el.focus();
   }
 
   function render() {
@@ -453,6 +476,11 @@ export function mount(doc, fetchSession, domains) {
     if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) {
       transferReceipts.clear(); pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
     }
+    const focused = doc.activeElement?.id;
+    const thread = state.route?.group === 'thread' && state.data
+      ? JSON.stringify([state.context.tenant_id, state.context.subject_kind, threadId]) : undefined;
+    const inputs = thread && thread === shownThread ? THREAD_INPUTS.map(id => [id, field(id)?.value]) : [];
+    shownThread = thread;
     if (state.phase === 'SIGNED_OUT') root.innerHTML = renderLogin();
     else if (state.phase === 'EXPIRED') root.innerHTML = renderLogin('登入逾時，請重新登入。');
     else if (state.phase === 'DENIED') root.innerHTML = renderLogin('目前身分沒有這個範圍的存取權，或工作階段已被收回，請重新登入。');
@@ -486,25 +514,21 @@ export function mount(doc, fetchSession, domains) {
       root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)), pendingConfirmation, continuationRevokedNotice);
     }
     else root.innerHTML = renderHome(state);
-    focusAfterRender();
+    for (const [id, value] of inputs) {
+      const el = field(id);
+      if (!el || value === undefined) continue;
+      const initial = el.value;
+      el.value = value;
+      // 下拉選單的選項可能已隨新資料消失，此時維持新畫面的預設選項。
+      if (el.value !== value) el.value = initial;
+    }
+    focusAfterRender(focused);
   }
 
   async function guarded(action) {
-    try { await action(); } catch { /* 狀態已由 Interaction 更新或維持原樣，下面一律重繪。 */ }
-    render();
-  }
-
-  function openThread(id, focus) {
-    lastFocusTriple = focus;
-    return ui.open({ group: 'thread', id }, focus);
-  }
-
-  // 寫入成功後 Interaction.submit() 只留下一次性的 receipt（phase 'RECEIVED'，沒有 data），
-  // 必須接著重整才能拿回可畫面呈現的最新投影——這與既有測試（thread_timeline.test.mjs）
-  // 每次 submit 後都接著 refresh 的既定慣例一致，不是另外發明的流程。
-  async function submitThenRefresh(action, body) {
-    await ui.submit(ui.state.token, action, body);
-    if (ui.state.phase === 'RECEIVED') await ui.refresh();
+    try { await action(); } catch { /* 狀態已由 Interaction 更新或維持原樣，下面重繪。 */ }
+    // 還在讀取代表另一個較晚的操作接手了畫面，由它完成時重繪，不先換成沒有任何操作的畫面。
+    if (ui.state.phase !== 'LOADING') render();
   }
 
   // timeline.md「用戶端寫入面」：有活動 Work 時，thread.claim 與 thread.release 之間必須插入
@@ -707,7 +731,8 @@ export function mount(doc, fetchSession, domains) {
       { case_id: continuation.caseId, ai_proposal: continuation.proposal, expected_lease });
     if (ui.state.phase === 'RECEIVED' && sameIdentity(continuation, ui.state.context)) {
       pendingWorkContinuation = undefined;
-      await openThread(continuation.threadId);
+      // work 是從這個 Thread 開啟的，用返回離開，瀏覽歷史才不會多出 work 與重複的 Thread。
+      await ui.back();
     }
     // 未成功（CHECK_ORIGINAL，或下一次 recheck 之後變成 READY＋pending.unknown）時刻意不清
     // pendingWorkContinuation：人工填寫的接手原因／交還摘要／未完事項與「還欠哪個 Work 一次
@@ -789,18 +814,21 @@ export function mount(doc, fetchSession, domains) {
         // 永遠鎖住，連之後完全無關的下一次 take-over／return-to-ai 都會被一起擋下（見 Interaction
         // #resource() 的鍵只到 group／id，不分動作）。
         ui.forget({ group: 'work', id: continuation.workId });
-        await openThread(continuation.threadId);
+        await ui.back();
       }
     }
   }
 
   async function handle(act) {
+    // 送出或讀取期間畫面仍是舊的，按鈕還按得到。此時的寫入不成立，直接忽略：若照常往下走，
+    // claim／release 會先覆寫還在進行的續辦記憶，續辦結果不明時就再也查核不回來。
+    if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
     if (act === 'login') return guarded(() => ui.connect(api, field('login-owner').value));
     if (act === 'logout') return guarded(async () => ui.logout());
     if (act === 'switch-store') return guarded(() => ui.switchStore(api, field('switch-tenant-input').value));
     if (act === 'open-thread') {
       const id = field('thread-id-input').value;
-      return guarded(() => openThread(id,
+      return guarded(() => ui.open({ group: 'thread', id },
         { entry: 'thread-heading', trigger: 'open-thread-btn', fallback: 'home-heading' }));
     }
     if (act === 'view-citations' || act === 'view-receipts' || act === 'view-audio') {
@@ -809,11 +837,10 @@ export function mount(doc, fetchSession, domains) {
       const threadId = ui.state.route.id;
       // trigger 是這次點擊離開 Thread 頁時用的按鈕，回來時優先聚焦回它；Thread 頁的這三個
       // 按鈕只在有資料時才渲染，備援一律回到 thread-heading。
-      const focus = { entry, trigger: `${act}-btn`, fallback: 'thread-heading' };
-      lastFocusTriple = focus;
-      return guarded(() => ui.open({ group, id: threadId }, focus));
+      return guarded(() => ui.open({ group, id: threadId },
+        { entry, trigger: `${act}-btn`, fallback: 'thread-heading' }));
     }
-    if (act === 'back') return guarded(() => ui.back(id => !!doc.getElementById(id)));
+    if (act === 'back') return guarded(() => ui.back(id => { returnTrigger = id; return !!field(id); }));
     // Codex 二十一輪獨審重現（P0 human_workflow）：先前這裡要不要呼叫 lease-evidence，看的是
     // 「這一刻 ui.state.pending 還在不在」；ui.refresh() 內部既有的弱證據查核
     // （interaction.mjs 的 threadReconciliation／confirmWeak）卻是完全獨立的另一條路徑，連續
@@ -938,6 +965,7 @@ export function mount(doc, fetchSession, domains) {
         pendingLeaseAttempt = { threadId, attempt, tenantId: context?.tenant_id, subjectKind: context?.subject_kind };
         await ui.submit(ui.state.token, 'claim', { expected_epoch });
         if (ui.state.phase === 'RECEIVED') {
+          accepted({ 'take-over-reason': reason });
           pendingLeaseAttempt = undefined;
           if (!activeWork) { pendingWorkContinuation = undefined; await ui.refresh(); return; }
           await continueWork(pendingWorkContinuation);
@@ -965,7 +993,8 @@ export function mount(doc, fetchSession, domains) {
       const activeWork = header?.active_work;
       const activeCase = header?.active_case;
       const summary = field('return-summary')?.value;
-      const unresolved = (field('return-unresolved')?.value || '').split('\n').map(s => s.trim()).filter(Boolean);
+      const unresolvedText = field('return-unresolved')?.value;
+      const unresolved = (unresolvedText || '').split('\n').map(s => s.trim()).filter(Boolean);
       return guarded(async () => {
         // priorOwnerId：送出 release 之前讀到的 owner，見 continuationApplied() 的註解——
         // 真正由這次 release 造成的轉移，owner 必然原封不動等於這個值。
@@ -977,6 +1006,7 @@ export function mount(doc, fetchSession, domains) {
           tenantId: context?.tenant_id, subjectKind: context?.subject_kind };
         await ui.submit(ui.state.token, 'release', { expected_epoch });
         if (ui.state.phase === 'RECEIVED') {
+          accepted({ 'return-summary': summary, 'return-unresolved': unresolvedText });
           pendingLeaseAttempt = undefined;
           if (!activeWork) { pendingWorkContinuation = undefined; await ui.refresh(); return; }
           await continueWork(pendingWorkContinuation);
@@ -996,7 +1026,15 @@ export function mount(doc, fetchSession, domains) {
       const expected_epoch = ui.state.data?.header?.ownership?.owner_epoch;
       const causation_id = field('reply-causation').value;
       const text = field('reply-text').value;
-      return guarded(() => submitThenRefresh('reply', { expected_epoch, causation_id, text }));
+      return guarded(async () => {
+        await ui.submit(ui.state.token, 'reply', { expected_epoch, causation_id, text });
+        // 寫入成功後 Interaction.submit() 只留下一次性的 receipt（phase 'RECEIVED'，沒有 data），
+        // 必須接著重整才能拿回可畫面呈現的最新投影——這與既有測試（thread_timeline.test.mjs）
+        // 每次 submit 後都接著 refresh 的既定慣例一致，不是另外發明的流程。
+        if (ui.state.phase !== 'RECEIVED') return;
+        accepted({ 'reply-text': text });
+        await ui.refresh();
+      });
     }
     if (act === 'transfer') {
       const threadId = ui.state.route.id;
