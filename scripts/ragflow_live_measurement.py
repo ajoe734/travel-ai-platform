@@ -15,8 +15,8 @@ from __future__ import annotations
 import argparse
 from base64 import b64encode
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import replace
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from hashlib import sha256
@@ -55,7 +55,7 @@ from connectors.ragflow import (  # noqa: E402
     build_remote_document_name,
     validate_compose_file_pins,
 )
-from connectors.ragflow.pin import NoRedirectHandler  # noqa: E402
+from connectors.ragflow.pin import DEDICATED_SECRET_ENV, NoRedirectHandler  # noqa: E402
 from scripts import ragflow_holdout as holdout  # noqa: E402
 
 FIXTURES = ROOT / "tests/fixtures/ragflow_live"
@@ -65,16 +65,70 @@ MODEL_PATH = FIXTURES / "embedding-model.json"
 BASE_COMPOSE = ROOT / "deploy/ragflow/docker-compose.isolated.yml"
 DEDICATED_COMPOSE = ROOT / "deploy/ragflow/docker-compose.dedicated-tenant.yml"
 OVERLAY_COMPOSE = FIXTURES / "docker-compose.measurement.yml"
+SHARED_EMBEDDING_COMPOSE = FIXTURES / "docker-compose.dedicated.yml"
 SUPPORT_COMPOSE = FIXTURES / "docker-compose.support.yml"
 ENGINE_PIN_PATH = ROOT / "deploy/ragflow/engine-pin.json"
 
-PROJECT = "ragflow-live"
 SUPPORT_PROJECT = "ragflow-live-support"
-API_CONTAINER = f"{PROJECT}-ragflow-api-1"
-# 正式部署對宿主發布的連接埠，量測不使用容器位址。
-BASE_URL = "http://127.0.0.1:9380"
-INSTANCE_ID = "ragflow-live-shared"
-CREDENTIAL_REF = "ephemeral/ragflow-live/api-key"
+EMBEDDING_PROJECT = "ragflow-live-embedding"
+EMBEDDING_CONTAINER = f"{EMBEDDING_PROJECT}-tei-1"
+# 量測建立的容器、網路與磁碟區都以此開頭，包含專屬部署檔自行命名的資源。
+RESOURCE_PREFIX = "ragflow-"
+
+
+@dataclass(frozen=True)
+class Instance:
+    """一套 RAGFlow 的 compose 專案、對宿主發布的連接埠與登記資料。
+
+    ``slug`` 是專屬部署檔的 ``TENANT_ISOLATION_ID``，共用實例為空字串。
+    """
+
+    project: str
+    port: str
+    instance_id: str
+    credential_ref: str
+    isolation_mode: str = "DEDICATED_DATASET"
+    slug: str = ""
+
+    @property
+    def base_url(self) -> str:
+        """正式部署對宿主發布的連接埠，量測不使用容器位址。"""
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def published(self) -> dict[str, list[str]]:
+        return {"ragflow-api": [f"127.0.0.1:{self.port}->9380/tcp"]}
+
+    @property
+    def compose_files(self) -> tuple[Path, ...]:
+        return (BASE_COMPOSE, DEDICATED_COMPOSE) if self.slug else (BASE_COMPOSE,)
+
+    @property
+    def compose_env(self) -> dict[str, str]:
+        return {"TENANT_ISOLATION_ID": self.slug, "TENANT_RAGFLOW_HTTP_PORT": self.port} if self.slug else {}
+
+    def container(self, service: str) -> str:
+        return f"{self.project}-{service}-1"
+
+    def label(self, name: str) -> str:
+        return f"{name}-{self.slug}" if self.slug else name
+
+    def evidence(self, name: str) -> str:
+        return self.label(name) + ".json"
+
+
+def dedicated_instance(slug: str, port: str) -> Instance:
+    return Instance(f"ragflow-{slug}", port, f"ragflow-dedicated-{slug}", f"ephemeral/ragflow-{slug}/api-key",
+                    "DEDICATED_INSTANCE", slug)
+
+
+SHARED_INSTANCE = Instance("ragflow-live", "9380", "ragflow-live-shared", "ephemeral/ragflow-live/api-key")
+# 合成據點對應的實例。共用部署的兩個據點使用同一套引擎，專屬部署則各有一套。
+DEPLOYMENTS = {
+    "shared": {"north": SHARED_INSTANCE, "south": SHARED_INSTANCE},
+    "dedicated": {"north": dedicated_instance("tenant-alpha", "19381"),
+                  "south": dedicated_instance("tenant-beta", "19382")},
+}
 STATE_VOLUMES = ("mysql_data", "opensearch_data", "object_store_data", "kvrocks_data", "nats_data")
 NAMESPACE = uuid5(NAMESPACE_URL, "https://example.invalid/ragflow-live/")
 ORGANIZATION = uuid5(NAMESPACE, "organization")
@@ -86,7 +140,6 @@ MIN_MEMORY_GIB = 14.0
 # 正常啟動不應重啟。超過此數即提早停止等待，不必等到逾時。
 MAX_ENGINE_RESTARTS = 15
 DOC_ENGINE_SERVICES = {"opensearch": "opensearch", "elasticsearch": "es01", "infinity": "infinity"}
-DEDICATED_TENANTS = {"tenant-alpha": "19381", "tenant-beta": "19382"}
 EGRESS_TARGETS = {
     "public_address": "https://1.1.1.1/",
     "public_name": "https://github.com/",
@@ -214,6 +267,9 @@ REQUIRED_RESULTS = ("ingestion", "scoring", "isolation", "drill-update", "drill-
                     "drill-parse-unknown", "drill-parse-status", "drill-parse-interrupted", "drill-dataset-lookup",
                     "drill-dataset-create-timeout", "drill-dataset-create-lost", "drill-dataset-provider-model",
                     "drill-restore")
+DEDICATED_REQUIRED_RESULTS = ("ingestion", "dedicated-separation", "dedicated-retrieval", "dedicated-isolation",
+                              "dedicated-credentials", "dedicated-encryption-key", "dedicated-registry",
+                              "dedicated-outage", "dedicated-runtime")
 SYNC_TIMEOUT_SECONDS = 30.0
 # 只為縮短量測時間，不是正式時限。正式預設為 120 秒。
 MEASURED_UPLOAD_TIMEOUT_SECONDS = 10.0
@@ -255,6 +311,10 @@ def load_json(path: Path) -> Any:
 
 def source_uuid(document_key: str) -> str:
     return str(uuid5(NAMESPACE, "source:" + document_key))
+
+
+def dataset_name(tenant: str) -> str:
+    return f"ragflow-live-{tenant}"
 
 
 def store_uuid(tenant: str) -> str:
@@ -609,21 +669,35 @@ def engine_message(message: Any, values: Sequence[str]) -> str | None:
 
 
 class State:
-    """執行期間的暫存狀態。秘密只放在 0600 檔案，證據目錄另存且不含秘密。"""
+    """執行期間的暫存狀態。秘密只放在 0600 檔案，證據目錄另存且不含秘密。
 
-    def __init__(self, state_dir: Path, evidence_dir: Path) -> None:
-        self.dir = state_dir
+    ``slug`` 不為空時，密碼、金鑰與 env 檔只屬於該專屬租戶。
+    """
+
+    def __init__(self, state_dir: Path, evidence_dir: Path, slug: str = "") -> None:
+        self.root = state_dir
+        self.dir = state_dir / slug
         self.evidence = evidence_dir
-        self.secrets_path = state_dir / "secrets.json"
-        self.env_path = state_dir / "compose.env"
+        self.secrets_path = self.dir / "secrets.json"
+        self.env_path = self.dir / "compose.env"
         self.model_dir = state_dir / "model"
         self.backup_dir = state_dir / "backup"
 
     def secrets(self) -> dict[str, str]:
         return load_json(self.secrets_path)
 
+    def of(self, instance: Instance) -> State:
+        return State(self.root, self.evidence, instance.slug)
+
+    def secret_counts(self) -> dict[str, int]:
+        return {str(path.relative_to(self.root)): len(load_json(path)) for path in self._secret_files()}
+
     def secret_values(self) -> list[str]:
-        return list(self.secrets().values()) if self.secrets_path.exists() else []
+        """本次執行的全部秘密，包含每一個專屬租戶。遮蔽、寫入檢查與掃描都以此為準。"""
+        return [value for path in self._secret_files() for value in load_json(path).values()]
+
+    def _secret_files(self) -> list[Path]:
+        return sorted(self.root.rglob("secrets.json")) if self.root.exists() else []
 
     def add_secret(self, name: str, value: str) -> None:
         mask([value])
@@ -635,7 +709,7 @@ class State:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
 
-    def create(self, limits: Mapping[str, str]) -> None:
+    def create(self, settings: Mapping[str, str]) -> None:
         values = generate_secrets()
         mask(list(values.values()))
         self._write_private(self.secrets_path, json.dumps(values))
@@ -643,7 +717,7 @@ class State:
             "DOC_ENGINE": "opensearch",
             "MYSQL_DBNAME": "rag_flow",
             "EMBEDDING_MODEL_DIR": str(self.model_dir),
-            **limits,
+            **settings,
             **values,
         }
         self._write_private(self.env_path, "".join(f"{key}={value}\n" for key, value in env.items()))
@@ -661,11 +735,16 @@ class State:
 # --- 容器操作 -----------------------------------------------------------------
 
 
-def run(*command: str, check: bool = True, timeout: float = 900) -> str:
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+def run(*command: str, check: bool = True, timeout: float = 900, stdin: str | None = None) -> str:
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, input=stdin)
     if check and result.returncode:
         raise MeasurementError(f"{' '.join(command[:2])} 失敗（{result.returncode}）: {result.stderr[-800:]}")
     return result.stdout
+
+
+def compose(project: str, env_path: Path, files: Sequence[Path], *args: str, timeout: float = 900) -> str:
+    return run("docker", "compose", "-p", project, "--env-file", str(env_path),
+               *(part for path in files for part in ("-f", str(path))), *args, timeout=timeout)
 
 
 def require_hosted_runner() -> None:
@@ -678,14 +757,14 @@ def event_time(row: Mapping[str, Any]) -> datetime:
 
 
 def restart_report(events: Sequence[Mapping[str, Any]], log: str, restart_count: int | None,
-                   secret_values: Sequence[str], *, tail: int = 20) -> dict[str, Any]:
+                   secret_values: Sequence[str], *, project: str, tail: int = 20) -> dict[str, Any]:
     """整理啟動期間的容器事件，並取出 ragflow-api 每次退出前的最後數行日誌。"""
     timeline = []
     exits: list[datetime] = []
     for row in sorted(events, key=lambda item: item["timeNano"]):
         attributes = row["Actor"]["Attributes"]
         service = attributes.get("com.docker.compose.service")
-        if attributes.get("com.docker.compose.project") != PROJECT:
+        if attributes.get("com.docker.compose.project") != project:
             continue
         at = event_time(row)
         timeline.append({"at": at.isoformat(), "service": service, "event": row["Action"],
@@ -723,32 +802,44 @@ def never_restarted(report: Mapping[str, Any]) -> bool:
 
 
 class Stack:
-    def __init__(self, state: State) -> None:
+    """單一實例的容器操作。共用與專屬部署走同一套流程，差異只來自 ``instance``。"""
+
+    def __init__(self, state: State, instance: Instance = SHARED_INSTANCE) -> None:
         self.state = state
+        self.instance = instance
+        self.api_container = instance.container("ragflow-api")
 
     def engine(self, *args: str, timeout: float = 900) -> str:
-        return run(
-            "docker", "compose", "-p", PROJECT, "--env-file", str(self.state.env_path),
-            "-f", str(BASE_COMPOSE), "-f", str(OVERLAY_COMPOSE), "--profile", "opensearch", *args,
-            timeout=timeout,
-        )
+        if self.instance.slug and args[:1] == ("up",):  # embedding 改由 self.embedding 啟動的共用容器提供
+            args = (*args, "--scale", "tei=0")
+        return compose(self.instance.project, self.state.of(self.instance).env_path,
+                       (*self.instance.compose_files, OVERLAY_COMPOSE), "--profile", "opensearch", *args,
+                       timeout=timeout)
 
     def support(self, *args: str) -> str:
-        return run(
-            "docker", "compose", "-p", SUPPORT_PROJECT, "--env-file", str(self.state.env_path),
-            "-f", str(SUPPORT_COMPOSE), *args,
-        )
+        return compose(SUPPORT_PROJECT, self.state.env_path, (SUPPORT_COMPOSE,), *args)
+
+    def embedding(self, *args: str) -> str:
+        """兩個專屬租戶共用的 embedding 容器，只供量測使用。"""
+        return compose(EMBEDDING_PROJECT, self.state.env_path, (SHARED_EMBEDDING_COMPOSE,), *args)
 
     def embedding_ready(self) -> bool:
         """embedding 服務只在 internal 網路，宿主不直接連線，改由 ragflow-api 容器內查詢。"""
-        return subprocess.run(["docker", "exec", API_CONTAINER, "curl", "-fsS", "-m", "5", "http://tei:80/health"],
+        return subprocess.run(["docker", "exec", self.api_container, "curl", "-fsS", "-m", "5", "http://tei:80/health"],
                               capture_output=True, timeout=60).returncode == 0
+
+    def mysql(self, sql: str) -> list[list[str]]:
+        """在該實例的 mysql 容器內，以其自身的帳號與預設資料庫查詢。"""
+        output = run("docker", "exec", "-i", self.instance.container("mysql"), "sh", "-c",
+                     'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -h127.0.0.1 -uroot -N -B --raw "$MYSQL_DATABASE"',
+                     stdin=sql)
+        return [line.split("\t") for line in output.splitlines()]
 
     def restart_count(self) -> int:
         return int(self._inspect_restarts())
 
     def _inspect_restarts(self, *, check: bool = True) -> str:
-        return run("docker", "inspect", "--format", "{{.RestartCount}}", API_CONTAINER, check=check).strip()
+        return run("docker", "inspect", "--format", "{{.RestartCount}}", self.api_container, check=check).strip()
 
     @contextmanager
     def restart_evidence(self, label: str) -> Any:
@@ -759,7 +850,7 @@ class Stack:
         Docker 只保留最近 256 筆事件，健康檢查很快就會擠掉重啟紀錄，因此必須即時接收。
         """
         report: dict[str, Any] = {}
-        path = self.state.dir / f"events-{label}.jsonl"
+        path = self.state.dir / f"events-{self.instance.project}-{label}.jsonl"
         with path.open("w", encoding="utf-8") as output:
             watcher = subprocess.Popen(
                 ["docker", "events", "--filter", "type=container", "--filter", "event=start", "--filter", "event=die",
@@ -772,20 +863,21 @@ class Stack:
                 watcher.terminate()
                 watcher.wait(timeout=30)
                 report.update(self._restarts(path))
-                self.state.write(f"engine-restarts-{label}.json", report)
+                self.state.write(self.instance.evidence(f"engine-restarts-{label}"), report)
 
     def _restarts(self, path: Path) -> dict[str, Any]:
-        log = subprocess.run(["docker", "logs", "--timestamps", API_CONTAINER],
+        log = subprocess.run(["docker", "logs", "--timestamps", self.api_container],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace").stdout
         events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         # 容器未建立時記為 None，保留原本的啟動錯誤。
         count = self._inspect_restarts(check=False)
-        return restart_report(events, log, int(count) if count else None, self.state.secret_values())
+        return restart_report(events, log, int(count) if count else None, self.state.secret_values(),
+                              project=self.instance.project)
 
     def wait_engine(self, timeout: float = 600) -> float:
         """等待 RAGFlow 自身的 healthz 與 embedding 服務，回傳等待秒數。"""
         started = time.monotonic()
-        connector = provisioning_connector("unused-for-healthz")
+        connector = provisioning_connector("unused-for-healthz", self.instance)
         last = "NOT_CHECKED"
         while time.monotonic() - started < timeout:
             result = connector.healthz()
@@ -799,19 +891,27 @@ class Stack:
         raise MeasurementError(f"RAGFlow 於 {timeout:.0f} 秒內未就緒，最後狀態 {last}")
 
 
-def container_networks() -> dict[str, dict[str, Any]]:
-    """各服務實際接上的網路與發布的連接埠，取自執行中的容器而非設定檔。"""
-    names = run("docker", "ps", "--filter", f"label=com.docker.compose.project={PROJECT}", "--format", "{{.Names}}").split()
+def project_containers(project: str) -> list[dict[str, Any]]:
+    """該專案執行中的容器。內容含環境變數與位址，不得直接寫入證據。"""
+    names = run("docker", "ps", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Names}}").split()
+    return json.loads(run("docker", "inspect", *names)) if names else []
+
+
+def container_facts(project: str) -> dict[str, dict[str, Any]]:
+    """各服務實際接上的網路、磁碟區、發布的連接埠與映像，取自執行中的容器而非設定檔。"""
     result = {}
-    for row in json.loads(run("docker", "inspect", *names)):
+    for row in project_containers(project):
         networks = {}
         for name in row["NetworkSettings"]["Networks"]:
             network = json.loads(run("docker", "network", "inspect", name))[0]
-            networks[name] = {"internal": network["Internal"], "options": network["Options"] or {}}
+            networks[name] = {"internal": network["Internal"], "options": network["Options"] or {},
+                              "members": sorted(item["Name"] for item in network["Containers"].values())}
         result[row["Config"]["Labels"]["com.docker.compose.service"]] = {
             "networks": networks,
             "published": sorted(f"{item['HostIp']}:{item['HostPort']}->{port}"
                                 for port, items in row["NetworkSettings"]["Ports"].items() for item in items or ()),
+            "volumes": sorted(item["Name"] for item in row["Mounts"] if item["Type"] == "volume"),
+            "image": row["Config"]["Image"], "health": row["State"].get("Health", {}).get("Status"),
         }
     return dict(sorted(result.items()))
 
@@ -828,9 +928,9 @@ def connect_probe(url: str, *prefix: str) -> dict[str, Any]:
     return {"name_resolved": resolved, "connected": connected, "curl_exit_code": completed.returncode}
 
 
-def egress_report() -> dict[str, Any]:
+def egress_report(api_container: str) -> dict[str, Any]:
     """從 ragflow-api 容器主動連外，並以宿主連同一目標、容器連內部服務作對照。"""
-    inside = ("docker", "exec", API_CONTAINER)
+    inside = ("docker", "exec", api_container)
     return {
         "targets": {name: {"url": url, "host": connect_probe(url), "container": connect_probe(url, *inside)}
                     for name, url in EGRESS_TARGETS.items()},
@@ -840,7 +940,7 @@ def egress_report() -> dict[str, Any]:
 
 
 def network_checks(published_port_reachable: bool, services: Mapping[str, Mapping[str, Any]],
-                   egress: Mapping[str, Any]) -> dict[str, bool]:
+                   egress: Mapping[str, Any], instance: Instance) -> dict[str, bool]:
     """start 步驟的必要檢查：宿主連得到發布埠、只有 ragflow-api 對宿主開放，且它不能主動連外。"""
     external = {name: [item for item in row["networks"].values() if not item["internal"]]
                 for name, row in services.items()}
@@ -853,7 +953,7 @@ def network_checks(published_port_reachable: bool, services: Mapping[str, Mappin
             for rows in external.values() for row in rows),
         "only_api_publishes_loopback_port": {
             name: row["published"] for name, row in services.items() if row["published"]
-        } == {"ragflow-api": ["127.0.0.1:9380->9380/tcp"]},
+        } == instance.published,
         # 對照組不成立時，連不上不能證明隔離有效。
         "egress_probe_is_valid": egress["container_to_internal_service"]["connected"] and all(
             targets[name]["host"]["connected"] for name in ("public_address", "public_name")),
@@ -889,15 +989,14 @@ def deployment_config(state: State) -> dict[str, Any]:
         }
 
     profiles = {name: resolve(name, BASE_COMPOSE) for name in DOC_ENGINE_SERVICES}
-    tenants = {name: resolve(
-        "opensearch", BASE_COMPOSE, DEDICATED_COMPOSE, TENANT_ISOLATION_ID=name, TENANT_RAGFLOW_HTTP_PORT=port,
-        TENANT_API_KEY_SECRET_FILE=f"/run/secrets/{name}-api", TENANT_CRYPTO_KEY_SECRET_FILE=f"/run/secrets/{name}-crypto",
-    ) for name, port in DEDICATED_TENANTS.items()}
+    tenants = {instance.slug: resolve("opensearch", *instance.compose_files, **instance.compose_env)
+               for instance in DEPLOYMENTS["dedicated"].values()}
     return verdict(deployment_config_checks(profiles, tenants), profiles=profiles, dedicated_tenants=tenants)
 
 
 def deployment_config_checks(profiles: Mapping[str, Mapping[str, Any]],
                              tenants: Mapping[str, Mapping[str, Any]]) -> dict[str, bool]:
+    ports = {instance.slug: instance.port for instance in DEPLOYMENTS["dedicated"].values()}
     names = [network["name"] for row in tenants.values() for network in row["networks"].values()]
     return {
         "each_profile_resolves_only_its_engine": all(
@@ -913,7 +1012,7 @@ def deployment_config_checks(profiles: Mapping[str, Mapping[str, Any]],
             for service, networks in row["service_networks"].items()),
         "tenants_share_no_network": len(names) == 2 * len(tenants) == len(set(names)),
         "tenants_publish_own_loopback_port": all(
-            row["published"] == {"ragflow-api": [f"127.0.0.1:{DEDICATED_TENANTS[name]}->9380"]}
+            row["published"] == {"ragflow-api": [f"127.0.0.1:{ports[name]}->9380"]}
             for name, row in tenants.items()),
     }
 
@@ -962,6 +1061,16 @@ def verify_images(stack: Stack) -> dict[str, Any]:
     if not all(row["matched"] for row in rows.values()):
         raise MeasurementError(f"已拉取映像的摘要不符: {rows}")
     return rows
+
+
+def container_states() -> dict[str, Any]:
+    """是否曾因記憶體上限被終止或重啟。還原演練會重建容器，故演練前後各記一次。"""
+    names = run("docker", "ps", "-a", "--format", "{{.Names}}").split()
+    rows = json.loads(run("docker", "inspect", *names)) if names else []
+    return {row["Name"].lstrip("/"): {
+        "status": row["State"]["Status"], "oom_killed": row["State"]["OOMKilled"], "restarts": row["RestartCount"],
+        "memory_limit_gib": round(row["HostConfig"]["Memory"] / 2**30, 2),
+    } for row in rows}
 
 
 def host_resources() -> dict[str, float | int]:
@@ -1057,10 +1166,11 @@ class ResourceSampler:
 # --- 引擎開通 -----------------------------------------------------------------
 
 
-def _bootstrap_call(method: str, path: str, *, body: Any = None, token: str | None = None) -> tuple[Any, Mapping[str, str]]:
+def _bootstrap_call(base_url: str, method: str, path: str, *, body: Any = None,
+                    token: str | None = None) -> tuple[Any, Mapping[str, str]]:
     headers = {"Content-Type": "application/json", **({"Authorization": token} if token else {})}
     request = urllib_request.Request(
-        BASE_URL + path, method=method, headers=headers,
+        base_url + path, method=method, headers=headers,
         data=json.dumps(body).encode("utf-8") if body is not None else None,
     )
     try:
@@ -1073,21 +1183,23 @@ def _bootstrap_call(method: str, path: str, *, body: Any = None, token: str | No
     return payload.get("data"), reply
 
 
-def bootstrap_engine(state: State) -> str:
+def bootstrap_engine(state: State, instance: Instance) -> str:
     """拋棄式引擎的首次開通：註冊帳號並建立伺服器 API key。回傳引擎自報版本。"""
+    state = state.of(instance)
     values = state.secrets()
-    _, headers = _bootstrap_call("POST", "/api/v1/users", body={
+    _, headers = _bootstrap_call(instance.base_url, "POST", "/api/v1/users", body={
         "email": "measurement@example.com", "nickname": "measurement", "password": values["RAGFLOW_ACCOUNT_PASSWORD"],
     })
     login = next((value for key, value in headers.items() if key.lower() == "authorization"), None)
     if not login:
         raise MeasurementError("引擎開通未回傳登入權杖")
     state.add_secret("RAGFLOW_LOGIN_TOKEN", login)
-    key, _ = _bootstrap_call("POST", "/api/v1/system/tokens", body={"name": "travel-measurement"}, token=login)
+    key, _ = _bootstrap_call(instance.base_url, "POST", "/api/v1/system/tokens", body={"name": "travel-measurement"},
+                             token=login)
     state.add_secret("RAGFLOW_API_KEY", key["token"])
     if key.get("beta"):
         state.add_secret("RAGFLOW_BETA_KEY", key["beta"])
-    version, _ = _bootstrap_call("GET", "/api/v1/system/version")
+    version, _ = _bootstrap_call(instance.base_url, "GET", "/api/v1/system/version")
     return version["version"] if isinstance(version, Mapping) else str(version)
 
 
@@ -1106,6 +1218,7 @@ class RecordingRetrievalTransport:
         call: dict[str, Any] = {
             "method": request.method,
             "path": urlsplit(request.url).path,
+            "published_port": urlsplit(request.url).port,
             "dataset_ids": list(request.body["dataset_ids"]),
             "bound_documents": len(request.body["document_ids"]),
         }
@@ -1252,12 +1365,13 @@ def self_hosted_model(instance: str, *, model: str = "", provider: str = SELF_HO
     return f"{model or load_json(MODEL_PATH)['model']}@{instance}@{provider}"
 
 
-def provisioning_connector(api_key: str, *, dataset_id: str = "pending-provision", tenant: str = "north",
+def provisioning_connector(api_key: str, instance: Instance, *, dataset_id: str = "pending-provision", tenant: str = "north",
                            timeout: float = 30.0, transport: Any = None) -> RagflowIngestionConnector:
     return RagflowIngestionConnector(
         TenantInstanceBoundary(
-            tenant_id=store_uuid(tenant), instance_id=INSTANCE_ID, dataset_id=dataset_id, base_url=BASE_URL,
-            api_key=api_key, credential_ref=CREDENTIAL_REF, timeout_seconds=timeout,
+            tenant_id=store_uuid(tenant), instance_id=instance.instance_id, dataset_id=dataset_id,
+            base_url=instance.base_url, api_key=api_key, credential_ref=instance.credential_ref,
+            isolation_mode=instance.isolation_mode, timeout_seconds=timeout,
         ),
         transport=transport or UrllibSyncTransport(),
     )
@@ -1266,8 +1380,11 @@ def provisioning_connector(api_key: str, *, dataset_id: str = "pending-provision
 class Travel:
     """以正式 migration、StoreSession 與來源同步服務建立兩個租戶並執行匯入、查詢、撤回。"""
 
-    def __init__(self, state: State, corpus: Mapping[str, Any]) -> None:
+    def __init__(self, state: State, corpus: Mapping[str, Any],
+                 instances: Mapping[str, Instance] = DEPLOYMENTS["shared"], extra_stores: Sequence[str] = ()) -> None:
         self.state = state
+        self.instances = instances
+        self.extra_stores = extra_stores
         self.corpus = corpus
         self.documents = {item["key"]: item for item in (*corpus["documents"], *SUPPLEMENTARY_DOCUMENTS)}
         self.queries = {item["query_id"]: item for item in corpus["queries"]}
@@ -1312,11 +1429,17 @@ class Travel:
         with psycopg.connect(admin_dsn) as admin:
             seed.baseline(admin, ORGANIZATION)
             seed.enroll(admin, ORGANIZATION, MANAGER, login)
+            for label in self.extra_stores:  # 只用於登記檢查，沒有自己的引擎或文件
+                store = seed.ids(ORGANIZATION, label)["store"]
+                admin.execute("INSERT INTO tenant (id, name, environment, organization_id) VALUES (%s, %s, 'TEST', %s)",
+                              (store, label, ORGANIZATION))
+                admin.execute("INSERT INTO store_membership (tenant_id, actor_id, login_role) VALUES (%s, %s, %s)",
+                              (store, MANAGER, login))
             admin.execute("UPDATE store_membership SET store_role='MANAGER' WHERE actor_id=%s", (MANAGER,))
         conn = repo_db.connect(self._dsn(login, values["TRAVEL_APP_PASSWORD"]))
         self.session = StoreSession(conn, organization_id=ORGANIZATION, actor_id=MANAGER)
-        for tenant in ("north", "south"):
-            self.stores[tenant] = seed.ids(ORGANIZATION, tenant)
+        self.stores = {label: seed.ids(ORGANIZATION, label) for label in (*self.instances, *self.extra_stores)}
+        for tenant in self.instances:
             with self.command(tenant) as (ctx, _):
                 seed.itinerary(ctx.conn, self.stores[tenant])
 
@@ -1327,27 +1450,31 @@ class Travel:
             yield ctx, scope
 
     def _resolver(self, reference: str) -> str:
-        if reference != CREDENTIAL_REF:
-            raise MeasurementError("未知的憑證參照")
-        return self.state.secrets()["RAGFLOW_API_KEY"]
+        for instance in self.instances.values():
+            if instance.credential_ref == reference:
+                return self.state.of(instance).secrets()["RAGFLOW_API_KEY"]
+        raise MeasurementError("未知的憑證參照")
+
+    def api_key(self, tenant: str) -> str:
+        return self._resolver(self.instances[tenant].credential_ref)
 
     def connector(self, tenant: str, *, transport: Any = None, **limits: float) -> RagflowIngestionConnector:
         from services.source_context import ragflow_sync
 
         with self.command(tenant) as (ctx, _):
             return ragflow_sync.create_ingestion_connector(
-                ctx, instance_id=INSTANCE_ID, dataset_id=self.datasets[tenant],
+                ctx, instance_id=self.instances[tenant].instance_id, dataset_id=self.datasets[tenant],
                 credential_resolver=self._resolver, transport=transport or UrllibSyncTransport(),
                 timeout_seconds=SYNC_TIMEOUT_SECONDS, **limits,
             )
 
     def provisioner(self, tenant: str, transport: Any = None) -> RagflowIngestionConnector:
         """登記前使用的連接器，只用來建立與查詢 dataset。"""
-        return provisioning_connector(self._resolver(CREDENTIAL_REF), tenant=tenant, transport=transport,
-                                      timeout=SYNC_TIMEOUT_SECONDS)
+        return provisioning_connector(self.api_key(tenant), self.instances[tenant], tenant=tenant,
+                                      transport=transport, timeout=SYNC_TIMEOUT_SECONDS)
 
     def register_dataset(self, tenant: str) -> None:
-        result = self.provisioner(tenant).create_dataset(f"ragflow-live-{tenant}", embedding_model=embedding_model())
+        result = self.provisioner(tenant).create_dataset(dataset_name(tenant), embedding_model=embedding_model())
         if result.status != "SUCCEEDED":
             raise MeasurementError(f"建立 {tenant} dataset 失敗: {result.status} {result.reason}")
         self.datasets[tenant] = result.data["raw_data"]["id"]
@@ -1356,10 +1483,11 @@ class Travel:
     def register(self, tenant: str, dataset_id: str, model: str = "") -> None:
         from services.source_context import ragflow_sync
 
+        instance = self.instances[tenant]
         with self.command(tenant) as (ctx, _):
             ragflow_sync.register_tenant_dataset(
-                ctx, instance_id=INSTANCE_ID, dataset_id=dataset_id, isolation_mode="DEDICATED_DATASET",
-                credential_ref=CREDENTIAL_REF, base_url=BASE_URL,
+                ctx, instance_id=instance.instance_id, dataset_id=dataset_id, isolation_mode=instance.isolation_mode,
+                credential_ref=instance.credential_ref, base_url=instance.base_url,
                 embedding_model=model or embedding_model(),
             )
 
@@ -1368,7 +1496,7 @@ class Travel:
 
         with self.command(tenant) as (ctx, _):
             return bool(ragflow_sync.list_tenant_datasets(
-                ctx, instance_id=INSTANCE_ID, dataset_id=dataset_id, active_only=False))
+                ctx, instance_id=self.instances[tenant].instance_id, dataset_id=dataset_id, active_only=False))
 
     def deactivate(self, tenant: str, dataset_id: str) -> None:
         """停用登記。文件紀錄仍參照這個 dataset，因此不刪除資料列。"""
@@ -1376,14 +1504,17 @@ class Travel:
             ctx.conn.execute(
                 "UPDATE ragflow_tenant_dataset SET active = %s"
                 " WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
-                (False, ctx.tenant, INSTANCE_ID, dataset_id))
+                (False, ctx.tenant, self.instances[tenant].instance_id, dataset_id))
 
-    def engine_call(self, method: str, path: str, body: Any = None) -> Any:
-        """呼叫沒有正式連接器的引擎管理端點，只供演練的準備與清理。"""
-        response = UrllibSyncTransport().send(SyncHttpRequest(
-            method, BASE_URL + path,
-            {"Authorization": f"Bearer {self._resolver(CREDENTIAL_REF)}", "Content-Type": "application/json"},
+    def engine_response(self, method: str, path: str, body: Any = None, *, tenant: str = "north") -> Any:
+        return UrllibSyncTransport().send(SyncHttpRequest(
+            method, self.instances[tenant].base_url + path,
+            {"Authorization": f"Bearer {self.api_key(tenant)}", "Content-Type": "application/json"},
             None if body is None else json.dumps(body).encode("utf-8"), SYNC_TIMEOUT_SECONDS))
+
+    def engine_call(self, method: str, path: str, body: Any = None, *, tenant: str = "north") -> Any:
+        """呼叫沒有正式連接器的引擎管理端點，只供演練的準備與清理。"""
+        response = self.engine_response(method, path, body, tenant=tenant)
         if engine_code(response.body) != 0:
             raise MeasurementError(f"引擎管理操作失敗: {method} {path} HTTP {response.status_code}")
         return json.loads(response.body).get("data")
@@ -1473,7 +1604,8 @@ class Travel:
 
     def _sync_scope(self, document: Mapping[str, Any], revision: int) -> dict[str, Any]:
         return {
-            "source_id": source_uuid(document["key"]), "revision": revision, "instance_id": INSTANCE_ID,
+            "source_id": source_uuid(document["key"]), "revision": revision,
+            "instance_id": self.instances[document["tenant"]].instance_id,
             "dataset_id": self.datasets[document["tenant"]], "channel": self.corpus["channel"],
             "service_id": self.corpus["service_id"], "language": document["language"],
             "purpose": self.corpus["purpose"], "source_context_purpose": "guest_terms",
@@ -1537,7 +1669,8 @@ class Travel:
                 "index_lag_ms": round(elapsed * 1000, 1) if indexed else None}
 
     def search(self, tenant: str, text: str, transport_type: type[RecordingRetrievalTransport] =
-               RecordingRetrievalTransport) -> tuple[Any, RecordingRetrievalTransport]:
+               RecordingRetrievalTransport, *, credential_resolver: Callable[[str], str] | None = None,
+               ) -> tuple[Any, RecordingRetrievalTransport]:
         """文字與語音共用的正式查詢入口，沿用其預設檢索參數與 5 秒逾時。"""
         from services.source_context import ragflow_sync
 
@@ -1545,8 +1678,8 @@ class Travel:
         with self.command(tenant) as (ctx, _):
             outcome = ragflow_sync.knowledge_search(
                 ctx, channel=self.corpus["channel"], purpose=self.corpus["purpose"], visibility="traveler_visible",
-                query=text, credential_resolver=self._resolver, instance_id=INSTANCE_ID, actor_role="TRAVELER",
-                transport=transport,
+                query=text, credential_resolver=credential_resolver or self._resolver,
+                instance_id=self.instances[tenant].instance_id, actor_role="TRAVELER", transport=transport,
             )
         return outcome, transport
 
@@ -1690,19 +1823,26 @@ def verdict(checks: Mapping[str, bool], **payload: Any) -> dict[str, Any]:
     return {"result": "passed" if checks and all(checks.values()) else "failed", "checks": dict(checks), **payload}
 
 
-def overall_result(results: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+def overall_result(results: Mapping[str, Mapping[str, Any]],
+                   required: Sequence[str] = REQUIRED_RESULTS) -> dict[str, Any]:
     """每項必要結果都通過才算通過。未執行與未量測都不算，未量測另外列出。"""
-    outcome = {name: results.get(name, {}).get("result", "not_executed") for name in REQUIRED_RESULTS}
+    outcome = {name: results.get(name, {}).get("result", "not_executed") for name in required}
     return {"result": "passed" if all(value == "passed" for value in outcome.values()) else "failed",
             "outcome": outcome, "not_measured": [name for name, value in outcome.items() if value == NOT_MEASURED]}
 
 
 class Measurement:
+    deployment = "shared"
+    required = REQUIRED_RESULTS
+    extra_stores: tuple[str, ...] = ()
+
     def __init__(self, state: State) -> None:
         self.state = state
-        self.stack = Stack(state)
+        self.instances = DEPLOYMENTS[self.deployment]
+        self.stacks = {tenant: Stack(state, instance) for tenant, instance in self.instances.items()}
+        self.stack = self.stacks["north"]
         self.corpus = load_json(CORPUS_PATH)
-        self.travel = Travel(state, self.corpus)
+        self.travel = Travel(state, self.corpus, self.instances, self.extra_stores)
         self.revisions = {item["key"]: 1 for item in self.corpus["documents"]}
         self.scored: dict[str, dict[str, Any]] = {}
         self.steps: list[dict[str, Any]] = []
@@ -1819,6 +1959,7 @@ class Measurement:
                 "searcher_own_hits": len(crossed["hits"]) - foreign_hits(crossed, other),
                 "foreign_wire_chunks": foreign_wire_chunks(crossed, other),
                 "isolation_breach": crossed["isolation_breach"],
+                "reached_ports": sorted({call["published_port"] for call in crossed["outbound"]}),
                 "control_target_hits": sum(hits_for(control, key) for key in targets),
                 "control_status": control["status"],
             })
@@ -1831,7 +1972,8 @@ class Measurement:
             "every_control_found": all(row["control_target_hits"] > 0 for row in rows),
             "dataset_override_refused_without_outbound": override_refused and override_calls == 0,
         }
-        return verdict(checks, isolation_mode="DEDICATED_DATASET", shared_engine_credential=True,
+        return verdict(checks, isolation_mode=self.instances["north"].isolation_mode,
+                       shared_engine_credential=self.instances["north"] == self.instances["south"],
                        checked_queries=len(rows), cross_tenant_hits=sum(row["owner_document_hits"] for row in rows),
                        rows=rows)
 
@@ -1844,7 +1986,7 @@ class Measurement:
                 ragflow_sync.knowledge_search(
                     ctx, channel=self.corpus["channel"], purpose=self.corpus["purpose"],
                     visibility="traveler_visible", query="入住時間", credential_resolver=self.travel._resolver,
-                    instance_id=INSTANCE_ID, transport=transport,
+                    instance_id=self.instances["south"].instance_id, transport=transport,
                     request_overrides={"dataset_ids": [self.travel.datasets["north"]]},
                 )
         except DatasetOverrideError:
@@ -2873,11 +3015,11 @@ class Measurement:
             cleanup={**scratch["cleanup"], **provider["cleanup"]}, **transport.evidence())
 
     def _volume_path(self, volume: str) -> str:
-        return run("docker", "volume", "inspect", "--format", "{{.Mountpoint}}", f"{PROJECT}_{volume}").strip()
+        return run("docker", "volume", "inspect", "--format", "{{.Mountpoint}}", f"{self.stack.instance.project}_{volume}").strip()
 
     def _volumes(self) -> list[str]:
         names = run("docker", "volume", "ls", "--format", "{{.Name}}").split()
-        return sorted(name for name in names if name.startswith(PROJECT + "_"))
+        return sorted(name for name in names if name.startswith(self.stack.instance.project + "_"))
 
     def _ranking(self) -> dict[str, list[tuple[str, int]]]:
         """各問句依名次去重後的文件清單，供還原前後比對。"""
@@ -2993,22 +3135,23 @@ class Measurement:
             raise MeasurementError("已提交標註與語料不一致，拒絕開始")
         with ResourceSampler() as sampler:
             with self.step("bootstrap") as row:
-                images = verify_images(self.stack)
-                self.state.write("images.json", images)
-                version = bootstrap_engine(self.state)
-                engine = {"release": version, "image_digest": images["ragflow-server"]["pulled_digest"]}
-                row["engine"] = engine
+                for instance, stack in {stack.instance: stack for stack in self.stacks.values()}.items():
+                    images = verify_images(stack)
+                    self.state.write(instance.evidence("images"), images)
+                    version = bootstrap_engine(self.state, instance)
+                    engine = {"release": version, "image_digest": images["ragflow-server"]["pulled_digest"]}
+                    row.setdefault("engines", {})[instance.instance_id] = engine
                 self.travel.install()
-                for tenant in ("north", "south"):
+                for tenant in self.instances:
                     self.travel.register_dataset(tenant)
             if self.steps[-1]["status"] == "completed":
                 self._run_phases(results, engine, sampler, started_disk)
             resources = {**sampler.summary(), "disk_gib_used": self._disk_used(started_disk),
                          "containers_at_end": self._container_states()}
         self.state.write("resources.json", resources)
-        overall = overall_result(results)
+        overall = overall_result(results, self.required)
         self.state.write("measurement.json", {
-            **overall, "engine": engine,
+            **overall, "deployment": self.deployment, "engine": engine,
             "corpus_sha256": sha256(CORPUS_PATH.read_bytes()).hexdigest(),
             "annotations_sha256": sha256(ANNOTATIONS_PATH.read_bytes()).hexdigest(),
             "corpus_source_kind": self.corpus["source_kind"], "steps": self.steps,
@@ -3019,13 +3162,7 @@ class Measurement:
         return 0 if overall["result"] == "passed" else 1
 
     def _container_states(self) -> dict[str, Any]:
-        """是否曾因記憶體上限被終止或重啟。還原演練會重建容器，故演練前後各記一次。"""
-        names = run("docker", "ps", "-a", "--format", "{{.Names}}").split()
-        rows = json.loads(run("docker", "inspect", *names)) if names else []
-        return {row["Name"].lstrip("/"): {
-            "status": row["State"]["Status"], "oom_killed": row["State"]["OOMKilled"], "restarts": row["RestartCount"],
-            "memory_limit_gib": round(row["HostConfig"]["Memory"] / 2**30, 2),
-        } for row in rows}
+        return container_states()
 
     def _disk_used(self, started_free: float) -> float:
         return round(max(0.0, started_free - host_resources()["disk_free_gib"]), 2)
@@ -3036,7 +3173,21 @@ class Measurement:
             results["ingestion"] = self.ingest_all()
         if "ingestion" not in results or not results["ingestion"]["indexed"]:
             return
-        phases: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+        for name, phase in self.phases(results, engine, sampler, started_disk):
+            with self.step(name) as row:
+                if name == "drill-restore":
+                    self.state.write("containers-before-restore.json", self._container_states())
+                results[name] = phase()
+                self.state.write(f"{name}.json", results[name])
+                if "checks" in results[name]:
+                    row["result"] = results[name]["result"]
+                    row["failed_checks"] = [key for key, ok in results[name]["checks"].items() if not ok]
+                if results[name].get("unmeasured_branches"):
+                    row["unmeasured_branches"] = results[name]["unmeasured_branches"]
+
+    def phases(self, results: Mapping[str, Any], engine: Mapping[str, str], sampler: ResourceSampler,
+               started_disk: float) -> list[tuple[str, Callable[[], dict[str, Any]]]]:
+        return [
             ("scoring", lambda: self.score(results["ingestion"], engine, sampler, self._disk_used(started_disk))),
             ("latency", self.repeat_latency),
             ("isolation", self.isolation),
@@ -3059,17 +3210,391 @@ class Measurement:
             ("drill-dataset-provider-model", self.drill_dataset_provider_model),
             ("drill-restore", self.drill_restore),
         ]
-        for name, phase in phases:
-            with self.step(name) as row:
-                if name == "drill-restore":
-                    self.state.write("containers-before-restore.json", self._container_states())
-                results[name] = phase()
-                self.state.write(f"{name}.json", results[name])
-                if "checks" in results[name]:
-                    row["result"] = results[name]["result"]
-                    row["failed_checks"] = [key for key, ok in results[name]["checks"].items() if not ok]
-                if results[name].get("unmeasured_branches"):
-                    row["unmeasured_branches"] = results[name]["unmeasured_branches"]
+
+
+# --- 專屬租戶實例 -------------------------------------------------------------
+
+THIRD_STORE = "third"
+# 第三個據點自己的登記值。沒有對應的引擎，登記後一律回滾，只用來證明拒絕的原因是共用。
+THIRD_STORE_REGISTRATION = {"instance_id": "ragflow-dedicated-third", "base_url": "http://127.0.0.1:19389",
+                            "credential_ref": "ephemeral/ragflow-third/api-key"}
+DEDICATED_SERVICES = ("ragflow-api", "opensearch", "mysql", "object-store", "kvrocks", "nats")
+DEDICATED_VOLUME_KINDS = ("logs", "opensearch", "mysql", "object", "kvrocks", "nats")
+CONNECTORS_PATH = "/api/v1/connectors"
+WRONG_KEY_MESSAGE = "cannot decrypt connector credentials"
+# 前者是引擎會讀取的設定，作為對照；其餘三項應完全不存在於引擎程式。
+EFFECTIVE_KEY_SETTING = "RAGFLOW_CONNECTOR_KEY"
+INEFFECTIVE_KEY_SETTINGS = ("RAGFLOW_CRYPTO_KEY", "tenant_crypto_key", "tenant_ragflow_api_key")
+SCHEMA_SQL = (
+    "SELECT s.schema_name, COUNT(t.table_name) FROM information_schema.schemata s"
+    " LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name"
+    " WHERE s.schema_name NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') GROUP BY s.schema_name")
+
+
+class RolledBack(Exception):
+    """登記已被資料庫接受。拋出後由正式的命令交易回滾。"""
+
+
+def cross_instance_probes(instances: Mapping[str, Instance]) -> list[dict[str, Any]]:
+    """各租戶的 ragflow-api 以容器位址直連兩個租戶的服務。連自己成功是對照，連對方必須失敗。"""
+    rows = []
+    for target, instance in instances.items():
+        containers = {row["Config"]["Labels"]["com.docker.compose.service"]: row
+                      for row in project_containers(instance.project)}
+        for service, network, port in (("opensearch", "net", 9201), ("ragflow-api", "host", 9380)):
+            attached = containers[service]["NetworkSettings"]["Networks"][f"ragflow-{network}-{instance.slug}"]
+            for source, other in instances.items():
+                probe = connect_probe(f"http://{attached['IPAddress']}:{port}/", "docker", "exec",
+                                      other.container("ragflow-api"))
+                rows.append({"source": source, "target": target, "service": service, "connected": probe["connected"],
+                             "curl_exit_code": probe["curl_exit_code"]})
+    return rows
+
+
+def separation_checks(instances: Mapping[str, Instance], facts: Mapping[str, Mapping[str, Mapping[str, Any]]],
+                      databases: Mapping[str, Mapping[str, int]], healthz: Mapping[str, bool],
+                      probes: Sequence[Mapping[str, Any]]) -> dict[str, bool]:
+    """兩個租戶的執行中容器是否各自獨立。共用的 embedding 容器須單獨列出，且只能有這一個。"""
+
+    def names(tenant: str, field: str) -> set[str]:
+        return {name for row in facts[tenant].values() for name in row[field]}
+
+    members = {tenant: {member for row in facts[tenant].values() for network in row["networks"].values()
+                        for member in network["members"]} for tenant in instances}
+    volumes = {tenant: names(tenant, "volumes") for tenant in instances}
+    return {
+        "both_instances_healthy_together": all(
+            healthz[tenant] and set(facts[tenant]) == set(DEDICATED_SERVICES)
+            and all(row["health"] == "healthy" for row in facts[tenant].values()) for tenant in instances),
+        "images_match_pin": all(
+            sorted(row["image"] for row in facts[tenant].values()) == sorted(expected_images().values())
+            for tenant in instances),
+        "each_tenant_has_its_own_networks": all(
+            names(tenant, "networks") == {f"ragflow-net-{instance.slug}", f"ragflow-host-{instance.slug}"}
+            for tenant, instance in instances.items()),
+        "only_measurement_embedding_spans_tenants": all(
+            members[tenant] == {EMBEDDING_CONTAINER, *(instance.container(name) for name in DEDICATED_SERVICES)}
+            for tenant, instance in instances.items()),
+        "each_tenant_has_its_own_volumes": not set.intersection(*volumes.values()) and all(
+            {f"ragflow-{kind}-{instance.slug}" for kind in DEDICATED_VOLUME_KINDS} <= volumes[tenant]
+            for tenant, instance in instances.items()),
+        "only_api_publishes_own_loopback_port": all(
+            {name: row["published"] for name, row in facts[tenant].items() if row["published"]} == instance.published
+            for tenant, instance in instances.items()),
+        "each_tenant_has_its_own_database": all(
+            set(databases[tenant]) == {f"rag_flow_{instance.slug}"} and all(databases[tenant].values())
+            for tenant, instance in instances.items()),
+        # 自己連得到同一個位址，才能證明對方連不到是因為隔離。
+        "other_instance_unreachable_by_address": len(probes) == 8 and all(
+            row["connected"] == (row["source"] == row["target"]) for row in probes),
+    }
+
+
+class DedicatedMeasurement(Measurement):
+    """兩個據點各用一套 ``DEDICATED_INSTANCE`` 引擎，同時在線並核對彼此隔離。"""
+
+    deployment = "dedicated"
+    required = DEDICATED_REQUIRED_RESULTS
+    extra_stores = (THIRD_STORE,)
+
+    def phases(self, results: Mapping[str, Any], engine: Mapping[str, str], sampler: ResourceSampler,
+               started_disk: float) -> list[tuple[str, Callable[[], dict[str, Any]]]]:
+        return [
+            ("dedicated-separation", self.separation),
+            ("dedicated-retrieval", self.retrieval),
+            ("dedicated-isolation", self.isolation),
+            ("dedicated-credentials", self.credentials),
+            ("dedicated-encryption-key", self.encryption_key),
+            ("dedicated-registry", self.registry),
+            ("dedicated-outage", self.outage),
+            ("dedicated-runtime", lambda: self.runtime(sampler)),
+        ]
+
+    def _other(self, tenant: str) -> str:
+        return next(name for name in self.instances if name != tenant)
+
+    def _answerable(self, tenant: str) -> list[Mapping[str, Any]]:
+        return [query for query in self.corpus["queries"]
+                if query["tenant"] == tenant and not query["expect_no_answer"]]
+
+    @staticmethod
+    def _target_hits(query: Mapping[str, Any], result: Mapping[str, Any]) -> int:
+        return sum(hits_for(result, key) for key in query["relevant"])
+
+    def separation(self) -> dict[str, Any]:
+        healthz = {tenant: provisioning_connector("unused-for-healthz", instance).healthz().status == "SUCCEEDED"
+                   for tenant, instance in self.instances.items()}
+        facts = {tenant: container_facts(instance.project) for tenant, instance in self.instances.items()}
+        databases = {tenant: {name: int(tables) for name, tables in stack.mysql(SCHEMA_SQL)}
+                     for tenant, stack in self.stacks.items()}
+        probes = cross_instance_probes(self.instances)
+        return verdict(
+            separation_checks(self.instances, facts, databases, healthz, probes),
+            tenants={tenant: instance.slug for tenant, instance in self.instances.items()}, healthz=healthz,
+            containers=facts, databases=databases, address_probes=probes,
+            shared_measurement_container={
+                "name": EMBEDDING_CONTAINER,
+                "note": "量測專用的共用點，同時接上兩個租戶的 internal 網路。正式部署檔沒有這個容器。"})
+
+    def retrieval(self) -> dict[str, Any]:
+        """每個據點查詢自己的全部問句，作為互查的對照。"""
+        rows = []
+        for query in self.corpus["queries"]:
+            result = self.scored[query["query_id"]] = self.query(query["query_id"])
+            rows.append({"query_id": query["query_id"], "tenant": query["tenant"], "status": result["status"],
+                         "answerable": not query["expect_no_answer"], "hits": len(result["hits"]),
+                         "target_hits": self._target_hits(query, result), "latency_ms": result["latency_ms"]})
+        answerable = [row for row in rows if row["answerable"]]
+        return verdict({
+            "both_tenants_covered": {row["tenant"] for row in answerable} == set(self.instances),
+            "no_unknown_results": all(row["status"] != "UNKNOWN" for row in rows),
+            "own_documents_cited": all(row["status"] == "FOUND" and row["target_hits"] for row in answerable),
+        }, checked_queries=len(rows), rows=rows)
+
+    def isolation(self) -> dict[str, Any]:
+        """沿用共用實例的互查，另核對請求只送往自己的實例，且引擎內沒有對方的 dataset。"""
+        result = super().isolation()
+        lookups = []
+        for tenant in self.instances:
+            for dataset_of in self.instances:
+                found = self.travel.provisioner(tenant).find_datasets_by_name(dataset_name(dataset_of))
+                lookups.append({"instance_of": tenant, "dataset_of": dataset_of, "status": found.status,
+                                "reason": found.reason})
+        checks = {
+            **result["checks"],
+            "queries_reached_only_own_instance": all(
+                row["reached_ports"] == [int(self.instances[row["searched_as"]].port)] for row in result["rows"]),
+            "engine_holds_only_its_own_dataset": all(
+                (row["status"], row["reason"]) == (
+                    "SUCCEEDED", "DATASET_FOUND" if row["instance_of"] == row["dataset_of"] else "DATASET_NOT_FOUND")
+                for row in lookups),
+        }
+        payload = {key: value for key, value in result.items() if key not in ("result", "checks")}
+        return verdict(checks, **payload, dataset_lookups=lookups)
+
+    def credentials(self) -> dict[str, Any]:
+        """比對執行中容器的秘密，並以對方的 API key 呼叫管理與檢索兩條正式路徑。只記錄是否相同，不記錄內容。"""
+        environments = []
+        for instance in self.instances.values():
+            [api] = [row for row in project_containers(instance.project)
+                     if row["Config"]["Labels"]["com.docker.compose.service"] == "ragflow-api"]
+            environments.append(dict(item.split("=", 1) for item in api["Config"]["Env"]))
+        first, second = environments
+        distinct = {name: bool(first.get(name) and second.get(name)) and first[name] != second[name]
+                    for name in DEDICATED_SECRET_ENV}
+        distinct["RAGFLOW_API_KEY"] = self.travel.api_key("north") != self.travel.api_key("south")
+        rows = []
+        for tenant, instance in self.instances.items():
+            query = self._answerable(tenant)[0]
+            for key_of in (self._other(tenant), tenant):
+                key = self.travel.api_key(key_of)
+                managed = provisioning_connector(key, instance, tenant=tenant).find_datasets_by_name(dataset_name(tenant))
+                searched = self.travel.describe(*self.travel.search(
+                    tenant, query["text"], credential_resolver=lambda _reference, _key=key: _key))
+                rows.append({
+                    "instance_of": tenant, "key_of": key_of,
+                    "management": {"status": managed.status, "http_status": managed.http_status,
+                                   "reason": engine_message(managed.reason, self.state.secret_values())},
+                    "retrieval": {**{name: searched[name] for name in (
+                        "status", "reason_code", "http_status", "fallback_used")}, "hits": len(searched["hits"]),
+                        "target_hits": self._target_hits(query, searched)}})
+        own = [row for row in rows if row["instance_of"] == row["key_of"]]
+        foreign = [row for row in rows if row["instance_of"] != row["key_of"]]
+        return verdict({
+            "every_secret_differs": all(distinct.values()),
+            "both_directions_covered": {row["instance_of"] for row in own} == {row["instance_of"] for row in foreign}
+            == set(self.instances),
+            "other_tenants_key_refused": all(
+                row["management"]["status"] == "FAILED" and row["management"]["http_status"] == 401
+                and row["retrieval"]["status"] == "UNKNOWN" and row["retrieval"]["http_status"] == 401
+                and row["retrieval"]["fallback_used"] is False and not row["retrieval"]["hits"] for row in foreign),
+            "own_key_accepted": all(
+                row["management"]["reason"] == "DATASET_FOUND" and row["retrieval"]["status"] == "FOUND"
+                and row["retrieval"]["target_hits"] for row in own),
+        }, distinct_secrets=distinct, rows=rows)
+
+    def _connector_read(self, tenant: str, connector: str) -> dict[str, Any]:
+        response = self.travel.engine_response("GET", f"{CONNECTORS_PATH}/{connector}", tenant=tenant)
+        payload = json.loads(response.body)
+        config = (payload.get("data") or {}).get("config") or {}
+        return {"http_status": response.status_code, "code": payload.get("code"),
+                "message": engine_message(payload.get("message"), self.state.secret_values()),
+                "credential_readable": (config.get("credentials") or {}) == {
+                    "probe": self.state.of(self.instances[tenant]).secrets()["CONNECTOR_PROBE_CREDENTIAL"]}}
+
+    def encryption_key(self) -> dict[str, Any]:
+        """確認引擎真正使用哪一項金鑰設定，以及兩個租戶不能解開彼此的內容。
+
+        各自建立一筆合成的資料來源憑證，再把對方資料庫中的密文換入。換回原密文後須恢復可讀，
+        才能證明失敗來自金鑰不同。
+        """
+        settings = {}
+        for tenant, stack in self.stacks.items():
+            settings[tenant] = {name: int(run(
+                "docker", "exec", stack.api_container, "sh", "-c",
+                'grep -c -a -F -- "$1" /ragflow/bin/ragflow_server || true', "sh", name).strip())
+                for name in (EFFECTIVE_KEY_SETTING, *INEFFECTIVE_KEY_SETTINGS)}
+        connectors: dict[str, str] = {}
+        stored: dict[str, str] = {}
+        rows = []
+
+        def replace_stored(tenant: str, value: str) -> None:
+            self.stacks[tenant].mysql(
+                f"UPDATE connector SET config = JSON_SET(config, '$.credentials', '{value}')"
+                f" WHERE id = '{connectors[tenant]}'")
+
+        try:
+            for tenant, instance in self.instances.items():
+                credential = f"synthetic-{secrets.token_hex(16)}"
+                self.state.of(instance).add_secret("CONNECTOR_PROBE_CREDENTIAL", credential)
+                created = self.travel.engine_call("POST", CONNECTORS_PATH, {
+                    "name": "travel-key-probe", "source": "s3", "config": {"credentials": {"probe": credential}},
+                }, tenant=tenant)
+                if not re.fullmatch(r"[0-9a-f]{32}", created["id"]):
+                    raise MeasurementError("引擎回傳的 connector 識別格式不符")
+                connectors[tenant] = created["id"]
+                [[stored[tenant]]] = self.stacks[tenant].mysql(
+                    "SELECT JSON_UNQUOTE(JSON_EXTRACT(config, '$.credentials')) FROM connector"
+                    f" WHERE id = '{created['id']}'")
+                if not re.fullmatch(r"enc:v1:[A-Za-z0-9+/=]+", stored[tenant]):
+                    raise MeasurementError("資料來源憑證沒有加密儲存")
+            for tenant in self.instances:
+                own = self._connector_read(tenant, connectors[tenant])
+                replace_stored(tenant, stored[self._other(tenant)])
+                foreign = self._connector_read(tenant, connectors[tenant])
+                replace_stored(tenant, stored[tenant])
+                rows.append({"tenant": tenant, "stored_encrypted": True, "own": own, "other_tenants_value": foreign,
+                             "own_restored": self._connector_read(tenant, connectors[tenant])})
+        finally:
+            for tenant, connector in connectors.items():
+                self.travel.engine_call("DELETE", f"{CONNECTORS_PATH}/{connector}", tenant=tenant)
+        return verdict({
+            "both_tenants_covered": {row["tenant"] for row in rows} == set(self.instances),
+            "engine_knows_only_the_effective_setting": all(
+                found[EFFECTIVE_KEY_SETTING] > 0 and not any(found[name] for name in INEFFECTIVE_KEY_SETTINGS)
+                for found in settings.values()),
+            "own_value_readable": all(
+                row[name]["code"] == 0 and row[name]["credential_readable"]
+                for row in rows for name in ("own", "own_restored")),
+            "other_tenants_value_unreadable": all(
+                row["other_tenants_value"]["code"] != 0 and not row["other_tenants_value"]["credential_readable"]
+                and WRONG_KEY_MESSAGE in (row["other_tenants_value"]["message"] or "") for row in rows),
+        }, engine_program_mentions=settings, rows=rows)
+
+    def _registrations(self, tenant: str) -> list[dict[str, Any]]:
+        from services.source_context import ragflow_sync
+
+        with self.travel.command(tenant) as (ctx, _):
+            return ragflow_sync.list_tenant_datasets(ctx, active_only=False)
+
+    def _register_third(self, values: Mapping[str, str], mode: str, *, keep: bool) -> dict[str, Any]:
+        """以正式入口替第三個據點登記。``keep`` 為假時，被接受的登記會回滾。"""
+        import psycopg
+
+        from services.source_context import ragflow_sync
+
+        try:
+            with self.travel.command(THIRD_STORE) as (ctx, _):
+                ragflow_sync.register_tenant_dataset(
+                    ctx, **values, dataset_id=uuid4().hex, isolation_mode=mode, embedding_model=embedding_model())
+                if not keep:
+                    raise RolledBack
+        except RolledBack:
+            pass
+        except psycopg.Error as exc:
+            return {"accepted": False, "sqlstate": exc.sqlstate, "reason": str(exc).split(":")[0]}
+        return {"accepted": True, "sqlstate": None, "reason": None}
+
+    def registry(self) -> dict[str, Any]:
+        """第三個據點逐一共用實例識別、憑證參照與端點，並以完全不共用的登記作對照。"""
+        registered = {tenant: self._registrations(tenant) for tenant in self.instances}
+        rows = []
+        for tenant, instance in self.instances.items():
+            for field in THIRD_STORE_REGISTRATION:
+                for mode in ("DEDICATED_INSTANCE", "DEDICATED_DATASET"):
+                    outcome = self._register_third(
+                        {**THIRD_STORE_REGISTRATION, field: getattr(instance, field)}, mode, keep=True)
+                    rows.append({"shared_with": tenant, "field": field, "isolation_mode": mode, **outcome,
+                                 "registrations_after": len(self._registrations(THIRD_STORE))})
+        control = {**self._register_third(THIRD_STORE_REGISTRATION, "DEDICATED_INSTANCE", keep=False),
+                   "registrations_after_rollback": len(self._registrations(THIRD_STORE))}
+        fields = ("instance_id", "credential_ref", "base_url", "isolation_mode")
+        return verdict({
+            "both_registered_as_dedicated_instances": all(
+                [tuple(row[name] for name in fields) for row in registered[tenant]]
+                == [tuple(getattr(instance, name) for name in fields)] for tenant, instance in self.instances.items()),
+            "every_shared_value_attempted": len(rows) == 12,
+            "every_shared_value_refused": all(
+                not row["accepted"] and row["sqlstate"] == "23505" for row in rows),
+            "refusal_left_no_registration": all(row["registrations_after"] == 0 for row in rows),
+            "unshared_registration_accepted": control["accepted"] and control["registrations_after_rollback"] == 0,
+            "existing_registrations_unchanged": registered == {
+                tenant: self._registrations(tenant) for tenant in self.instances},
+        }, registered=registered, rows=rows, unshared_control=control)
+
+    def _started_at(self, tenant: str) -> dict[str, str]:
+        return {row["Name"].lstrip("/"): row["State"]["StartedAt"]
+                for row in project_containers(self.instances[tenant].project)}
+
+    def outage(self) -> dict[str, Any]:
+        """輪流停止一個租戶的全部容器。該租戶須回 UNKNOWN，另一租戶不受影響，恢復後兩者都可查詢。"""
+
+        def ask(tenant: str) -> list[dict[str, Any]]:
+            rows = []
+            for query in self._answerable(tenant)[:2]:
+                result = self.query(query["query_id"])
+                rows.append({"query_id": query["query_id"], "hits": len(result["hits"]),
+                             "target_hits": self._target_hits(query, result),
+                             **{name: result[name] for name in ("status", "reason_code", "fallback_used")}})
+            return rows
+
+        rows = []
+        for stopped in self.instances:
+            other = self._other(stopped)
+            stack = self.stacks[stopped]
+            before = self._started_at(other)
+            stack.engine("stop")
+            try:
+                running = len(project_containers(self.instances[stopped].project))
+                during = {"stopped": ask(stopped), "other": ask(other)}
+            finally:
+                stack.engine("up", "-d")
+            recovery = stack.wait_engine()
+            rows.append({"stopped": stopped, "containers_running_while_stopped": running, "during": during,
+                         "other_containers_untouched": bool(before) and before == self._started_at(other),
+                         "recovery_seconds": recovery,
+                         "recovered": {tenant: ask(tenant) for tenant in self.instances}})
+
+        def cited(answers: Sequence[Mapping[str, Any]]) -> bool:
+            return bool(answers) and all(row["status"] == "FOUND" and row["target_hits"] for row in answers)
+
+        return verdict({
+            "each_tenant_stopped_once": [row["stopped"] for row in rows] == list(self.instances),
+            "instance_was_fully_stopped": all(row["containers_running_while_stopped"] == 0 for row in rows),
+            "stopped_tenant_is_unknown_without_fallback": all(
+                bool(row["during"]["stopped"]) and all(
+                    item["status"] == "UNKNOWN" and item["fallback_used"] is False and not item["hits"]
+                    for item in row["during"]["stopped"]) for row in rows),
+            "other_tenant_still_cited": all(cited(row["during"]["other"]) for row in rows),
+            "other_tenant_containers_untouched": all(row["other_containers_untouched"] for row in rows),
+            "both_recovered": all(cited(answers) for row in rows for answers in row["recovered"].values()),
+        }, rows=rows)
+
+    def runtime(self, sampler: ResourceSampler) -> dict[str, Any]:
+        """全程的記憶體、重啟與記憶體不足紀錄。每個容器都要有樣本。"""
+        containers, usage = self._container_states(), sampler.summary()
+        expected = {EMBEDDING_CONTAINER, *(instance.container(name) for instance in self.instances.values()
+                                           for name in DEDICATED_SERVICES)}
+        return verdict({
+            "every_container_sampled": usage["samples"] > 0 and expected <= set(usage["containers"]),
+            "every_container_running": all(
+                containers.get(name, {}).get("status") == "running" for name in expected),
+            "no_container_restarted": all(row["restarts"] == 0 for row in containers.values()),
+            "no_container_out_of_memory": not any(row["oom_killed"] for row in containers.values()),
+        }, containers=containers, usage=usage)
+
+
+MEASUREMENTS = {"shared": Measurement, "dedicated": DedicatedMeasurement}
 
 
 # --- 子命令 -------------------------------------------------------------------
@@ -3121,10 +3646,14 @@ def command_model(state: State, args: argparse.Namespace) -> int:
 
 def command_start(state: State, args: argparse.Namespace) -> int:
     require_hosted_runner()
-    for path in (BASE_COMPOSE, OVERLAY_COMPOSE, SUPPORT_COMPOSE):
+    instances = tuple(dict.fromkeys(DEPLOYMENTS[args.deployment].values()))
+    dedicated = args.deployment == "dedicated"
+    for path in (BASE_COMPOSE, DEDICATED_COMPOSE, OVERLAY_COMPOSE, SHARED_EMBEDDING_COMPOSE, SUPPORT_COMPOSE):
         validate_compose_file_pins(path.read_text(encoding="utf-8"), source_name=path.name)
-    state.create(resource_limits())
-    stack = Stack(state)
+    state.create(resource_limits())  # 專屬部署的每個租戶另有自己的 env 檔與秘密
+    for instance in instances if dedicated else ():
+        state.of(instance).create({**resource_limits(), **instance.compose_env})
+    stacks = [Stack(state, instance) for instance in instances]
     timings: dict[str, Any] = {
         "docker_version": run("docker", "version", "--format", "{{.Server.Version}}").strip(),
         "compose_version": run("docker", "compose", "version", "--short").strip(),
@@ -3136,71 +3665,94 @@ def command_start(state: State, args: argparse.Namespace) -> int:
         timings[name + "_seconds"] = round(time.monotonic() - started, 1)
         print(f"{name}: {timings[name + '_seconds']} 秒", flush=True)
 
-    timed("pull", lambda: (stack.engine("pull", "--quiet", timeout=1800), stack.support("pull", "--quiet")))
+    timed("pull", lambda: ([stack.engine("pull", "--quiet", timeout=1800) for stack in stacks],
+                           stacks[0].support("pull", "--quiet")))
     config = deployment_config(state)
     state.write("compose-config.json", config)
-    timed("support_up", lambda: stack.support("up", "-d", "--wait"))
+    timed("support_up", lambda: stacks[0].support("up", "-d", "--wait"))
+    reports: dict[Instance, Any] = {}
+    reachable: dict[Instance, bool] = {}
     try:
-        with stack.restart_evidence("startup") as restarts:
-            timed("engine_up", lambda: stack.engine("up", "-d"))
-            timed("engine_ready", stack.wait_engine)
-    finally:  # 就緒檢查本身就走發布埠，失敗時仍須留下連線與容器狀態
-        timings["published_port_reachable"] = http_ok(BASE_URL + "/api/v1/system/healthz")
-        timings["containers"] = [
-            {key: row.get(key) for key in ("Service", "Image", "State", "Health")}
-            for row in map(json.loads, stack.engine("ps", "--format", "json").splitlines())]
-        state.write("startup.json", timings)
-    services, egress = container_networks(), egress_report()
-    network = verdict(network_checks(timings["published_port_reachable"], services, egress),
-                      services=services, egress=egress)
-    state.write("network.json", network)
-    failed = [f"{group}.{name}" for group, checks in (
-        ("compose-config", config["checks"]), ("network", network["checks"]),
-        ("engine-restarts-startup", {"api_started_without_restart": never_restarted(restarts)}),
-    ) for name, ok in checks.items() if not ok]
+        with ExitStack() as watchers:
+            for stack in stacks:
+                reports[stack.instance] = watchers.enter_context(stack.restart_evidence("startup"))
+            for stack in stacks:
+                timed(stack.instance.label("engine_up"), lambda: stack.engine("up", "-d"))
+            if dedicated:  # 兩個租戶的 internal 網路都建立後才能接上
+                timed("embedding_up", lambda: stacks[0].embedding("up", "-d"))
+            for stack in stacks:
+                timed(stack.instance.label("engine_ready"), stack.wait_engine)
+    finally:  # 就緒檢查本身就走發布埠，失敗時仍須留下連線、容器與資源狀態
+        for stack in stacks:
+            instance = stack.instance
+            reachable[instance] = http_ok(instance.base_url + "/api/v1/system/healthz")
+            state.write(instance.evidence("startup"), {
+                **timings, "published_port_reachable": reachable[instance], "containers": [
+                    {key: row.get(key) for key in ("Service", "Image", "State", "Health")}
+                    for row in map(json.loads, stack.engine("ps", "--format", "json").splitlines())]})
+        state.write("resources-after-start.json", {"host": host_resources(), "containers": container_states()})
+    failed = [f"compose-config.{name}" for name, ok in config["checks"].items() if not ok]
+    for stack in stacks:
+        instance = stack.instance
+        services, egress = container_facts(instance.project), egress_report(stack.api_container)
+        network = verdict(network_checks(reachable[instance], services, egress, instance),
+                          services=services, egress=egress)
+        state.write(instance.evidence("network"), network)
+        checks = {**network["checks"], "api_started_without_restart": never_restarted(reports[instance])}
+        failed += [f"{instance.project}.{name}" for name, ok in checks.items() if not ok]
     print(f"啟動檢查未通過: {failed or '無'}", flush=True)
     return 1 if failed else 0
 
 
 def command_measure(state: State, args: argparse.Namespace) -> int:
     require_hosted_runner()
-    return Measurement(state).run()
+    return MEASUREMENTS[args.deployment](state).run()
 
 
 def command_stop(state: State, args: argparse.Namespace) -> int:
-    """一律執行：先留去識別的日誌尾段，再停止並移除全部容器與磁碟區。"""
+    """一律執行：先留去識別的日誌尾段，再停止並移除全部容器、網路與磁碟區。"""
     require_hosted_runner()
+    stacks = [Stack(state, instance) for instance in dict.fromkeys(DEPLOYMENTS[args.deployment].values())]
+    stacks = [stack for stack in stacks if state.of(stack.instance).env_path.exists()]
     if state.env_path.exists():
-        stack = Stack(state)
         logs = {}
-        for service in ("ragflow-api", "opensearch", "tei", "mysql"):
-            output = subprocess.run(["docker", "logs", "--tail", "300", f"{PROJECT}-{service}-1"],
+        for container in [*(stack.instance.container(service) for stack in stacks
+                            for service in ("ragflow-api", "opensearch", "tei", "mysql")), EMBEDDING_CONTAINER]:
+            output = subprocess.run(["docker", "logs", "--tail", "300", container],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-            logs[service] = [redact(line, state.secret_values())[:400] for line in output.stdout.splitlines()
-                             if re.search(r"error|warn|fail|panic|fatal", line, re.IGNORECASE)][-40:]
+            if output.returncode == 0:
+                logs[container] = [redact(line, state.secret_values())[:400] for line in output.stdout.splitlines()
+                                   if re.search(r"error|warn|fail|panic|fatal", line, re.IGNORECASE)][-40:]
         state.write("container-log-excerpt.json", logs)
-        for down in (stack.engine, stack.support):
+        support = Stack(state)
+        # 共用的 embedding 接在租戶網路上，須先移除，網路才能刪除。
+        downs = [support.embedding] if args.deployment == "dedicated" else []
+        for down in (*downs, *(stack.engine for stack in stacks), support.support):
             try:
                 down("down", "-v", "--remove-orphans")
             except MeasurementError as exc:
                 print(redact(str(exc), state.secret_values()), flush=True)
     running = run("docker", "ps", "--format", "{{.Names}}").split()
-    volumes = [name for name in run("docker", "volume", "ls", "--format", "{{.Name}}").split()
-               if name.startswith(PROJECT)]
-    state.write("teardown.json", {"running_containers": running, "remaining_volumes": volumes,
-                                  "all_stopped": not running and not volumes})
-    print(f"仍在執行的容器: {running or '無'}", flush=True)
-    return 0 if not running and not volumes else 1
+    remaining = {kind: [name for name in run("docker", *command, "--format", "{{.%s}}" % field).split()
+                        if name.startswith(RESOURCE_PREFIX)]
+                 for kind, command, field in (("containers", ("ps", "-a"), "Names"),
+                                              ("networks", ("network", "ls"), "Name"),
+                                              ("volumes", ("volume", "ls"), "Name"))}
+    stopped = not running and not any(remaining.values())
+    state.write("teardown.json", {"running_containers": running, "all_stopped": stopped,
+                                  **{f"remaining_{kind}": names for kind, names in remaining.items()}})
+    print(f"仍在執行的容器: {running or '無'}，殘留資源: {remaining if any(remaining.values()) else '無'}", flush=True)
+    return 0 if stopped else 1
 
 
 def command_scan(state: State, args: argparse.Namespace) -> int:
-    """上傳前逐檔比對本次產生的全部秘密。命中即刪除該檔並失敗。"""
+    """上傳前逐檔比對本次產生的全部秘密，包含每個專屬租戶。命中即刪除該檔並失敗。"""
     values = state.secret_values()
     leaks = find_secret_leaks(state.evidence, values)
     for name in leaks:
         (state.evidence / name).unlink()
     state.write("secret-scan.json", {
-        "compared_secrets": len(values), "leaked_files": leaks,
+        "compared_secrets": len(values), "compared_by_source": state.secret_counts(), "leaked_files": leaks,
         "scanned_files": sorted(str(p.relative_to(state.evidence)) for p in state.evidence.rglob("*") if p.is_file()),
     })
     print(f"秘密掃描：比對 {len(values)} 項，命中 {len(leaks)} 檔", flush=True)
@@ -3229,6 +3781,7 @@ COMMANDS = {
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=sorted(COMMANDS))
+    parser.add_argument("--deployment", choices=sorted(DEPLOYMENTS), default=os.environ.get("MEASUREMENT_DEPLOYMENT", "shared"))
     parser.add_argument("--state-dir", type=Path, default=Path(os.environ.get("MEASUREMENT_STATE_DIR", "/tmp/ragflow-live-state")))
     parser.add_argument("--evidence-dir", type=Path, default=Path(os.environ.get("MEASUREMENT_EVIDENCE_DIR", "/tmp/ragflow-live-evidence")))
     args = parser.parse_args(argv)

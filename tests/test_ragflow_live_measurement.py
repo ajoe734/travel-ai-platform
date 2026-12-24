@@ -779,8 +779,8 @@ class OfflineTravel(live.Travel):
         self.session = _FakeStoreSession(self.db, "actor")
         with self.command("north") as (ctx, _):
             ragflow_sync.register_tenant_dataset(
-                ctx, instance_id=live.INSTANCE_ID, dataset_id="ds-north", isolation_mode="DEDICATED_DATASET",
-                credential_ref=live.CREDENTIAL_REF, base_url=live.BASE_URL, embedding_model="bge-m3@offline")
+                ctx, instance_id=live.SHARED_INSTANCE.instance_id, dataset_id="ds-north", isolation_mode="DEDICATED_DATASET",
+                credential_ref=live.SHARED_INSTANCE.credential_ref, base_url=live.SHARED_INSTANCE.base_url, embedding_model="bge-m3@offline")
 
     def _record_and_approve(self, document, payload, revision):
         scope, tenant = self._sync_scope(document, revision), live.store_uuid("north")
@@ -855,7 +855,7 @@ def run_timeout_drill(tmp_path, monkeypatch, name, **faults):
                 kwargs["ingestion_connector"].upload_document(
                     "ds-north", kwargs["document_payload"], operation_key=ragflow_sync.build_sync_operation_key(
                         tenant_id=live.store_uuid("north"), source_id=kwargs["source_id"], revision=1,
-                        instance_id=live.INSTANCE_ID, dataset_id="ds-north"))
+                        instance_id=live.SHARED_INSTANCE.instance_id, dataset_id="ds-north"))
             return official(session, scope, **kwargs)
 
         monkeypatch.setattr(ragflow_sync, "sync_source_document", upload_again)
@@ -1532,7 +1532,7 @@ def test_fault_transport_acts_once_and_records_no_sensitive_values(monkeypatch):
                                         live.INJECTED_FAULTS["response_discarded"])
 
     def request(method, path):
-        return SyncHttpRequest(method, f"{live.BASE_URL}/api/v1/datasets/secret-ds{path}",
+        return SyncHttpRequest(method, f"{live.SHARED_INSTANCE.base_url}/api/v1/datasets/secret-ds{path}",
                                {"Authorization": "Bearer secret-key"}, b"secret-body", 1.0)
 
     with pytest.raises(TimeoutError):
@@ -1682,7 +1682,7 @@ def test_ingest_records_the_engine_rejection_without_secrets(tmp_path, corpus, m
 
 def container_event(at, service, action, **attributes):
     return {"timeNano": int(datetime.fromisoformat(at).timestamp() * 1e9), "Action": action, "Actor": {"Attributes": {
-        "com.docker.compose.project": live.PROJECT, "com.docker.compose.service": service, **attributes}}}
+        "com.docker.compose.project": live.SHARED_INSTANCE.project, "com.docker.compose.service": service, **attributes}}}
 
 
 def test_restart_report_keeps_log_lines_of_each_exit():
@@ -1701,7 +1701,7 @@ def test_restart_report_keeps_log_lines_of_each_exit():
         "2026-12-24T00:00:04.900000000Z second start",
         "2026-12-24T00:00:30.000000000Z running",
     ))
-    report = live.restart_report(events, log, 3, ["top-secret"])
+    report = live.restart_report(events, log, 3, ["top-secret"], project=live.SHARED_INSTANCE.project)
     assert report["restart_count"] == report["observed_exits"] == 3
     assert report["exits_before_opensearch_healthy"] == 2
     texts = [[line.split(" ", 1)[1] for line in row["last_lines"]] for row in report["exits"]]
@@ -1711,7 +1711,7 @@ def test_restart_report_keeps_log_lines_of_each_exit():
 
 def test_restart_report_without_healthy_document_engine_counts_every_exit():
     events = [container_event("2026-12-24T00:00:02+00:00", "ragflow-api", "die", exitCode="1")]
-    report = live.restart_report(events, "", 1, [])
+    report = live.restart_report(events, "", 1, [], project=live.SHARED_INSTANCE.project)
     assert report["opensearch_healthy_at"] is None and report["exits_before_opensearch_healthy"] == 1
 
 
@@ -1783,7 +1783,8 @@ def test_images_are_pinned_and_overlay_does_not_replace_engine_images():
 
 def test_measurement_uses_only_the_published_port():
     base = live.BASE_COMPOSE.read_text(encoding="utf-8")
-    assert '"127.0.0.1:${RAGFLOW_HTTP_PORT:-9380}:9380"' in base and live.BASE_URL == "http://127.0.0.1:9380"
+    assert '"127.0.0.1:${RAGFLOW_HTTP_PORT:-9380}:9380"' in base 
+    assert live.SHARED_INSTANCE.base_url == "http://127.0.0.1:9380"
     overlay = live.OVERLAY_COMPOSE.read_text(encoding="utf-8")
     assert "ipv4_address" not in overlay and "ports:" not in overlay and "ragflow-host" not in overlay
 
@@ -1818,9 +1819,12 @@ def network_facts():
 def test_network_checks_reject_each_exposure(change, failed):
     reachable, services, egress = network_facts()
     change(reachable, services, egress)
-    checks = live.network_checks(reachable, services, egress)
+    checks = live.network_checks(reachable, services, egress, live.SHARED_INSTANCE)
     assert {name for name, ok in checks.items() if not ok} == failed
-    assert not live.network_checks(False, services, egress)["published_port_reachable"]
+    assert not live.network_checks(False, services, egress, live.SHARED_INSTANCE)["published_port_reachable"]
+
+
+DEDICATED_PORTS = {instance.slug: instance.port for instance in live.DEPLOYMENTS["dedicated"].values()}
 
 
 def resolved_config(engine, *, tenant=None, port="9380"):
@@ -1850,7 +1854,7 @@ def resolved_config(engine, *, tenant=None, port="9380"):
 ])
 def test_deployment_config_checks_reject_each_defect(change, failed):
     profiles = {name: resolved_config(name) for name in live.DOC_ENGINE_SERVICES}
-    tenants = {name: resolved_config("opensearch", tenant=name, port=port) for name, port in live.DEDICATED_TENANTS.items()}
+    tenants = {name: resolved_config("opensearch", tenant=name, port=port) for name, port in DEDICATED_PORTS.items()}
     change(profiles, tenants)
     checks = live.deployment_config_checks(profiles, tenants)
     assert {name for name, ok in checks.items() if not ok} == failed
@@ -1864,8 +1868,9 @@ def test_start_requires_published_port_and_no_restart(tmp_path, monkeypatch, rea
     monkeypatch.setattr(live, "http_ok", lambda url: reachable)
     monkeypatch.setattr(live, "deployment_config", lambda state: live.verdict({"only_api_joins_host_network": config_ok}))
     _, services, egress = network_facts()
-    monkeypatch.setattr(live, "container_networks", lambda: services)
-    monkeypatch.setattr(live, "egress_report", lambda: egress)
+    monkeypatch.setattr(live, "container_facts", lambda _project: services)
+    monkeypatch.setattr(live, "container_states", dict)
+    monkeypatch.setattr(live, "egress_report", lambda _container: egress)
 
     def wait_engine(self):
         if not ready:
@@ -1905,11 +1910,10 @@ every_redirect = pytest.mark.parametrize(
     ("POST", "/api/v1/users", {"password": "synthetic-password"}),
     ("GET", "/api/v1/system/version", None),
 ])
-def test_bootstrap_call_rejects_redirects_without_leaking(monkeypatch, kind, code, method, path, body):
+def test_bootstrap_call_rejects_redirects_without_leaking(kind, code, method, path, body):
     with redirecting(kind, code, b'{"code": 0, "data": {}}') as origin:
-        monkeypatch.setattr(live, "BASE_URL", origin.url)
         with pytest.raises(live.MeasurementError) as caught:
-            live._bootstrap_call(method, path, body=body, token="synthetic-token")
+            live._bootstrap_call(origin.url, method, path, body=body, token="synthetic-token")
     assert str(caught.value) == f"引擎開通 {path} 回應 HTTP {code}"
     assert "synthetic" not in str(caught.value)
     assert origin.request_lines == [f"{method} {path} HTTP/1.1"]
@@ -1917,17 +1921,15 @@ def test_bootstrap_call_rejects_redirects_without_leaking(monkeypatch, kind, cod
 
 
 @every_redirect
-def test_published_port_probe_rejects_redirects(monkeypatch, kind, code):
+def test_published_port_probe_rejects_redirects(kind, code):
     with redirecting(kind, code, b"ok") as origin:
-        monkeypatch.setattr(live, "BASE_URL", origin.url)
-        assert live.http_ok(live.BASE_URL + "/api/v1/system/healthz") is False
+        assert live.http_ok(origin.url + "/api/v1/system/healthz") is False
 
 
-def test_direct_engine_responses_still_succeed(monkeypatch):
+def test_direct_engine_responses_still_succeed():
     with SlowRagflow("ok", "ok", body=b'{"code": 0, "data": {"version": "v1.1.0"}}') as server:
-        monkeypatch.setattr(live, "BASE_URL", server.url)
-        assert live.http_ok(live.BASE_URL + "/api/v1/system/healthz") is True
-        assert live._bootstrap_call("GET", "/api/v1/system/version")[0] == {"version": "v1.1.0"}
+        assert live.http_ok(server.url + "/api/v1/system/healthz") is True
+        assert live._bootstrap_call(server.url, "GET", "/api/v1/system/version")[0] == {"version": "v1.1.0"}
 
 
 def test_workflow_is_manual_only_and_always_stops_containers():

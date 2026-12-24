@@ -2,6 +2,7 @@ name: RAGFlow isolated measurement
 
 # 只能手動觸發。在拋棄式 GitHub 主機上啟動固定摘要的 RAGFlow，結束時停止並移除全部容器。
 # 不使用 repository secrets，所有密碼與金鑰於執行時產生並遮罩。
+# 共用實例與兩個專屬租戶實例各用一台主機，步驟相同。任一台失敗，整次執行就是失敗。
 on:
   workflow_dispatch:
     inputs:
@@ -21,9 +22,19 @@ concurrency:
 
 jobs:
   measure:
+    name: measure (${{ matrix.deployment }})
     runs-on: ubuntu-24.04
     timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deployment: shared
+            artifact: ragflow-live
+          - deployment: dedicated
+            artifact: ragflow-dedicated
     env:
+      MEASUREMENT_DEPLOYMENT: ${{ matrix.deployment }}
       MEASUREMENT_STATE_DIR: /var/tmp/ragflow-live/state
       MEASUREMENT_EVIDENCE_DIR: ${{ github.workspace }}/.measurement-evidence
       MEASUREMENT_RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
@@ -60,7 +71,7 @@ jobs:
         if: always() && steps.scan.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, verified 2026-12-24
         with:
-          name: ragflow-live-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ matrix.artifact }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .measurement-evidence/
           include-hidden-files: true
           if-no-files-found: error
