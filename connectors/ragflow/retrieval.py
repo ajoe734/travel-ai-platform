@@ -96,6 +96,12 @@ RAGFLOW_API_CONTRACT_BASIS = RAGFLOW_V1_1_0_PIN.api_contract_basis
 RAGFLOW_ENGINE_RELEASE = RAGFLOW_V1_1_0_PIN.release
 RAGFLOW_IMAGE_DIGEST = RAGFLOW_V1_1_0_PIN.image_digest
 ENGINE_PIN_STATUS = "PINNED_V1_1_0"
+# v1.1.0 對多種錯誤都回 code 102，只能靠訊息辨識文件引擎連不上。格式取自隔離主機實測
+# （docs/verification/ragflow-live/README.md 發現 6），升版時須重新量測。
+_DOC_ENGINE_UNREACHABLE_V1_1_0 = re.compile(
+    r'retrieval search failed: search failed: search failed: opensearch: search index "ragflow_[^"\s]+": '
+    r"search failed: search request failed: dial tcp: lookup \S+ on \S+: server misbehaving"
+)
 
 SUPPORTED_CHANNELS = frozenset({"LINE", "WEB", "EMAIL", "VOICE"})
 SUPPORTED_PURPOSES = frozenset({"POLICY", "FAQ"})
@@ -1290,7 +1296,13 @@ class RagflowRetrievalConnector(Connector):
         if type(code) is not int:
             return None, "RAGFLOW_INVALID_RESPONSE", False, None
         if code != 0:
-            return None, "RAGFLOW_API_ERROR", False, code
+            message = parsed.get("message")
+            doc_engine_unreachable = (
+                code == 102
+                and isinstance(message, str)
+                and _DOC_ENGINE_UNREACHABLE_V1_1_0.fullmatch(message) is not None
+            )
+            return None, "RAGFLOW_API_ERROR", doc_engine_unreachable, code
 
         data = parsed.get("data")
         if not isinstance(data, Mapping):

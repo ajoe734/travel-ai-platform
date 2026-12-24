@@ -15,6 +15,7 @@ import argparse
 from base64 import b64encode
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from hashlib import sha256
@@ -89,6 +90,7 @@ EGRESS_TARGETS = {
     "cloud_metadata": "http://169.254.169.254/",
 }
 NOT_MEASURED = "NOT_MEASURED"
+MAX_ENGINE_MESSAGE = 400
 # 只用來讓計分器納入檢索指標。計分器要求每題同時有檢索與回答，而本次沒有生成模型。
 # 由此產生的回答指標一律捨棄，不寫入任何報告。
 PLACEHOLDER_ANSWER = {"abstained": False, "conflict_detected": False, "citations": [], "conflict_citations": []}
@@ -448,6 +450,19 @@ def redact(text: str, values: Sequence[str]) -> str:
     for value in sorted((v for v in values if v), key=len, reverse=True):
         text = text.replace(value, "[REDACTED]")
     return re.sub(r"ragflow-[A-Za-z0-9_-]{20,}", "[REDACTED]", text)
+
+
+def engine_message(message: Any, values: Sequence[str]) -> str | None:
+    """引擎錯誤訊息的可留存版本：先遮蔽秘密，再遮蔽內部位址與識別碼，最後才截短。"""
+    if not isinstance(message, str):
+        return None
+    text = redact(message, values)
+    text = re.sub(r"\blookup [^\s:]+", "lookup [ADDRESS]", text)
+    text = re.sub(r"(https?://)[^\s/\"']+", r"\1[ADDRESS]", text)
+    text = re.sub(r"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b"
+                  r"|\b[A-Za-z0-9][A-Za-z0-9_.-]*:\d{2,5}\b", "[ADDRESS]", text)
+    text = re.sub(r"[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}", "[ID]", text)
+    return text[:MAX_ENGINE_MESSAGE]
 
 
 class State:
@@ -939,8 +954,9 @@ def bootstrap_engine(state: State) -> str:
 class RecordingRetrievalTransport:
     """原樣轉送正式檢索傳輸，只記錄去識別的外送事實，供隔離與降級舉證。"""
 
-    def __init__(self) -> None:
+    def __init__(self, secret_values: Sequence[str] = ()) -> None:
         self._inner = UrllibRagflowTransport()
+        self._secret_values = secret_values
         self.calls: list[dict[str, Any]] = []
 
     def send(self, request: Any) -> Any:
@@ -957,21 +973,31 @@ class RecordingRetrievalTransport:
             call["error"] = type(exc).__name__
             raise
         call["http_status"] = response.status_code
-        call.update(wire_facts(response.body))
+        call.update(wire_facts(response.body, self._secret_values))
         return response
 
 
-def wire_facts(body: Any) -> dict[str, Any]:
-    """未經平台過濾的原始回應中，各片段所屬的 dataset 與文件。"""
+class MissingDatasetTransport(RecordingRetrievalTransport):
+    """對照組：沿用正式請求，只把 dataset 換成引擎內不存在的識別。"""
+
+    def send(self, request: Any) -> Any:
+        return super().send(replace(request, body={**request.body, "dataset_ids": [uuid4().hex]}))
+
+
+def wire_facts(body: Any, secret_values: Sequence[str] = ()) -> dict[str, Any]:
+    """未經平台過濾的原始回應中，各片段所屬的 dataset 與文件。引擎回報錯誤時另記去識別的訊息。"""
     try:
         payload = json.loads(body)
         chunks = (payload.get("data") or {}).get("chunks") or []
-        return {
+        facts = {
             "code": payload.get("code"),
             "raw_chunk_count": len(chunks),
             "raw_dataset_ids": sorted({str(item.get("dataset_id") or item.get("kb_id")) for item in chunks}),
             "raw_document_ids": sorted({str(item.get("document_id")) for item in chunks}),
         }
+        if facts["code"] != 0:
+            facts["message"] = engine_message(payload.get("message"), secret_values)
+        return facts
     except (ValueError, TypeError, AttributeError):
         return {"code": None, "raw_chunk_count": None}
 
@@ -1181,11 +1207,12 @@ class Travel:
         return {**row, "index_state": state["index_state"], "reconcile_reason": state.get("reason"),
                 "index_lag_ms": round(elapsed * 1000, 1) if indexed else None}
 
-    def search(self, tenant: str, text: str) -> tuple[Any, RecordingRetrievalTransport]:
+    def search(self, tenant: str, text: str, transport_type: type[RecordingRetrievalTransport] =
+               RecordingRetrievalTransport) -> tuple[Any, RecordingRetrievalTransport]:
         """文字與語音共用的正式查詢入口，沿用其預設檢索參數與 5 秒逾時。"""
         from services.source_context import ragflow_sync
 
-        transport = RecordingRetrievalTransport()
+        transport = transport_type(self.state.secret_values())
         with self.command(tenant) as (ctx, _):
             outcome = ragflow_sync.knowledge_search(
                 ctx, channel=self.corpus["channel"], purpose=self.corpus["purpose"], visibility="traveler_visible",
@@ -1484,8 +1511,14 @@ class Measurement:
         return verdict(checks, drill="withdrawal", checked_count=len(rows),
                        observed={"withdrawn_hits": sum(r["withdrawn_hits"] for r in rows)}, rows=rows)
 
+    def missing_dataset(self, query_id: str) -> dict[str, Any]:
+        """引擎正常時查詢不存在的 dataset，用來與文件引擎停止的回應對照。"""
+        query = self.travel.queries[query_id]
+        return self.travel.describe(*self.travel.search(query["tenant"], query["text"], MissingDatasetTransport))
+
     def drill_outage(self) -> dict[str, Any]:
         """三種故障：API 停止、API 無回應、文件引擎停止。每種都要先失敗再恢復。"""
+        control = self.missing_dataset(self.corpus["drills"]["outage"][0]["query_id"])
         scenarios = {
             "ragflow_api_stopped": (("stop", "ragflow-api"), ("start", "ragflow-api")),
             "ragflow_api_unresponsive": (("pause", "ragflow-api"), ("unpause", "ragflow-api")),
@@ -1518,10 +1551,16 @@ class Measurement:
                 [call["path"] for call in row["outbound"]] == ["/api/v1/retrieval"] for row in rows),
             "recovered_after_restart": all(
                 row["recovered_status"] == "FOUND" and row["recovered_target_hits"] for row in rows),
+            "doc_engine_outage_retryable": all(
+                row["retryable"] is True for row in rows if row["scenario"] == "doc_engine_stopped"),
+            "missing_dataset_not_retryable": (
+                control["status"] == "UNKNOWN" and control["reason_code"] == "RAGFLOW_API_ERROR"
+                and control["retryable"] is False and control["fallback_used"] is False and not control["hits"]),
         }
         return verdict(checks, drill="outage", checked_count=len(rows),
                        observed={"status": "UNKNOWN" if checks["unknown_during_outage"] else "MIXED",
-                                 "fallback_used": any(row["fallback_used"] for row in rows)}, rows=rows)
+                                 "fallback_used": any(row["fallback_used"] for row in rows)},
+                       missing_dataset_control=control, rows=rows)
 
     def _volume_path(self, volume: str) -> str:
         return run("docker", "volume", "inspect", "--format", "{{.Mountpoint}}", f"{PROJECT}_{volume}").strip()
