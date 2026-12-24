@@ -12,11 +12,11 @@ from tests.full_v1.source_context.test_ragflow_retrieval import (
 )
 
 
-def invoke(access, connector, policy):
+def invoke(access, connector, policy, **deadline):
     context = dict(binding=access.binding)
     tools = read_tools(current=lambda: (context, access.now), quote_request=None,
                        knowledge_access=lambda: access, connector=connector, allow_evidence=policy)
-    return tools(context, REQUEST)
+    return tools(context, REQUEST, **deadline)
 
 
 def test_disabled_capability_is_unknown_without_http():
@@ -95,3 +95,46 @@ def test_authorized_subset_limits_outgoing_document_ids(monkeypatch):
     body = transport.requests[0].body
     assert body["dataset_ids"] == [mapping.dataset_id]
     assert body["document_ids"] == [mapping.document]
+
+
+@pytest.mark.parametrize("deadline_in,expected", [(None, 3.0), (30, 3.0), (0.5, 0.5), (0, None), (-1, None)])
+def test_deadline_only_shortens_the_configured_timeout(monkeypatch, deadline_in, expected):
+    """文字渠道不帶截止點，沿用設定值。截止點已過則不送出。"""
+    monkeypatch.setattr("time.monotonic", lambda: 1000.0)
+    mapping = _make_mapping(channel="LINE")
+    transport = FakeTransport(_ok_response([_make_chunk(mapping)]))
+    connector = _build_connector(FakeMappingStore([[mapping], [mapping]]), transport)
+    result = invoke(_access(mapping, channel="LINE"), connector, lambda *_: True,
+                    **({} if deadline_in is None else dict(deadline=1000.0 + deadline_in)))["result"]
+    assert [r.timeout_seconds for r in transport.requests] == ([] if expected is None else [expected])
+    assert result["status"] == ("UNKNOWN" if expected is None else "FOUND")
+    assert bool(result["citations"]) is (expected is not None)
+
+
+@pytest.mark.parametrize("deadline", [float("nan"), float("inf"), "soon", True])
+def test_invalid_deadline_never_sends(deadline):
+    mapping = _make_mapping(channel="LINE")
+    transport = FakeTransport(_ok_response([_make_chunk(mapping)]))
+    connector = _build_connector(FakeMappingStore([[mapping]]), transport)
+    result = invoke(_access(mapping, channel="LINE"), connector, lambda *_: True, deadline=deadline)["result"]
+    assert (result["status"], result["citations"], transport.call_count) == ("UNKNOWN", [], 0)
+
+
+@pytest.mark.parametrize("change,status", [
+    (None, "FOUND"), (dict(revoked_at="2026-12-20T10:59:00Z"), "NO_ANSWER"), (dict(source_revision="v2"), "UNKNOWN"),
+    (dict(consent_granted=False), "NO_ANSWER")])
+def test_answer_at_the_deadline_is_still_verified(monkeypatch, change, status):
+    """回應抵達時截止點已過，仍須重讀來源並完成全部核對。"""
+    clock = [1000.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    mapping = _make_mapping(channel="LINE")
+
+    def answer(request):
+        clock[0] += 1
+        return _ok_response([_make_chunk(mapping)])
+
+    store = FakeMappingStore([[mapping], [replace(mapping, **(change or {}))]])
+    result = invoke(_access(mapping, channel="LINE"), _build_connector(store, FakeTransport(answer)),
+                    lambda *_: True, deadline=1000.5)["result"]
+    assert len(store.calls) == 2
+    assert (result["status"], bool(result["citations"])) == (status, status == "FOUND")

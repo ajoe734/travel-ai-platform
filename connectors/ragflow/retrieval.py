@@ -62,7 +62,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cache
 from hashlib import sha256
+import io
 import json
 import math
 import re
@@ -712,8 +714,96 @@ class RagflowTransport(Protocol):
         ...
 
 
+class _Expiry:
+    """單次請求的總時限。urllib 原樣把 ``timeout`` 交給連線，轉址後的連線也共用同一份。"""
+
+    def __init__(self, seconds: float) -> None:
+        self._at = time.monotonic() + seconds
+
+    def remaining(self) -> float:
+        left = self._at - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("request time limit reached")
+        return left
+
+
+class _ExpiringReader(io.RawIOBase):
+    """socket 逾時只限制單次讀取，因此每次讀取前都改設為剩餘時間。"""
+
+    def __init__(self, sock: Any, raw: io.RawIOBase, expiry: _Expiry) -> None:
+        self._sock, self._raw, self._expiry = sock, raw, expiry
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int | None:
+        self._sock.settimeout(self._expiry.remaining())
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        self._raw.close()
+        super().close()
+
+
+class _ExpiringConnection:
+    """疊加在 urllib 的連線類別上，使各階段共用 ``_Expiry``。``timeout`` 即為該物件。"""
+
+    _SEND_BYTES = 16384
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        create_connection = self._create_connection
+
+        def connect(address: Any, expiry: _Expiry, source_address: Any) -> Any:
+            sock = create_connection(address, expiry.remaining(), source_address)
+            try:
+                # HTTPS 隨後以此 socket 進行 TLS 握手。
+                sock.settimeout(expiry.remaining())
+            except TimeoutError:
+                sock.close()
+                raise
+            return sock
+
+        self._create_connection = connect
+
+    def _tunnel(self) -> None:
+        super()._tunnel()
+        self.sock.settimeout(self.timeout.remaining())
+
+    def send(self, data: bytes) -> None:
+        if self.sock is None:
+            self.connect()
+        for start in range(0, len(data), self._SEND_BYTES):
+            self.sock.settimeout(self.timeout.remaining())
+            super().send(data[start:start + self._SEND_BYTES])
+
+    def response_class(self, sock: Any, **kwargs: Any) -> Any:
+        response = super().response_class(sock, **kwargs)
+        response.fp = io.BufferedReader(_ExpiringReader(sock, response.fp.detach(), self.timeout))
+        return response
+
+
+@cache
+def _expiring(http_class: Any) -> Any:
+    return type("ExpiringConnection", (_ExpiringConnection, http_class), {})
+
+
+class _ExpiringHandler(urllib_request.HTTPSHandler, urllib_request.HTTPHandler):
+    def do_open(self, http_class: Any, req: urllib_request.Request, **kwargs: Any) -> Any:
+        return super().do_open(_expiring(http_class), req, **kwargs)
+
+
+@cache
+def _opener() -> urllib_request.OpenerDirector:
+    return urllib_request.build_opener(_ExpiringHandler())
+
+
 class UrllibRagflowTransport:
-    """選用的標準函式庫 HTTP 傳輸；連接器不自動實例化，避免隱含連網。"""
+    """選用的標準函式庫 HTTP 傳輸；連接器不自動實例化，避免隱含連網。
+
+    ``timeout_seconds`` 限制整次請求。逾時即在呼叫端執行緒關閉連線，沒有背景請求。
+    兩個例外都發生在連線建立前：網域名稱解析無法中斷，名稱對應多個位址時各位址分別計時。
+    """
 
     def send(self, request: RagflowHttpRequest) -> RagflowHttpResponse:
         parsed = urlsplit(request.url)
@@ -727,23 +817,16 @@ class UrllibRagflowTransport:
             method=request.method,
         )
         try:
-            with urllib_request.urlopen(req, timeout=request.timeout_seconds) as resp:
-                raw = resp.read()
-                status = getattr(resp, "status", None)
-                if status is None:
-                    status = resp.getcode()
+            try:
+                resp = _opener().open(req, timeout=_Expiry(request.timeout_seconds))
+            except urllib_error.HTTPError as exc:
+                resp = exc
+            with resp:
                 return RagflowHttpResponse(
-                    status_code=int(status),
-                    body=raw,
+                    status_code=int(resp.status),
+                    body=resp.read(),
                     headers=dict(resp.headers.items()),
                 )
-        except urllib_error.HTTPError as exc:
-            raw = exc.read()
-            return RagflowHttpResponse(
-                status_code=int(exc.code),
-                body=raw,
-                headers=dict(exc.headers.items()) if exc.headers else None,
-            )
         except TimeoutError as exc:
             raise RagflowTimeoutError("RAGFlow request timed out") from exc
         except urllib_error.URLError as exc:
@@ -1672,8 +1755,13 @@ class RagflowRetrievalConnector(Connector):
         *,
         options: RetrievalOptions | None = None,
         request_overrides: Mapping[str, Any] | None = None,
+        deadline: float | None = None,
     ) -> RetrievalOutcome:
-        """以服務端綁定範圍執行 ``POST /api/v1/retrieval``，並在回傳後重讀映射逐筆驗證。"""
+        """以服務端綁定範圍執行 ``POST /api/v1/retrieval``，並在回傳後重讀映射逐筆驗證。
+
+        ``deadline`` 是服務端給定的 ``time.monotonic()`` 截止點，只會縮短設定的逾時。
+        截止點不影響回傳後的核對，回應已收到時仍完整執行。
+        """
         # 1. Four-dimension capability gate before any validation/mapping/IO.
         self.ensure_capability(CAPABILITY_KNOWLEDGE_SEARCH, SideEffect.READ)
 
@@ -1694,6 +1782,8 @@ class RagflowRetrievalConnector(Connector):
         opts = options if options is not None else self._default_options
         if not isinstance(opts, RetrievalOptions):
             raise ValueError("options must be a RetrievalOptions instance")
+        if deadline is not None:
+            deadline = _require_finite_number(deadline, "deadline")
 
         # 4. Pre-retrieval authoritative mapping read (Call #1).
         pre_now = _now_utc(self._clock)
@@ -1808,6 +1898,28 @@ class RagflowRetrievalConnector(Connector):
         if opts.cross_languages:
             body["cross_languages"] = list(opts.cross_languages)
 
+        # 授權與來源讀取都已計入。剩餘時間在送出前才計算，用完就不送出。
+        timeout_seconds = self._config.timeout_seconds
+        if deadline is not None:
+            timeout_seconds = min(timeout_seconds, deadline - time.monotonic())
+        if timeout_seconds <= 0:
+            return self._finalize_outcome(
+                scope=scope,
+                status="UNKNOWN",
+                reason_code="DEADLINE_EXHAUSTED",
+                verified_citations=(),
+                rejected_chunks=(),
+                eligible_mappings=(),
+                verified_at_iso=_format_timestamp(_now_utc(self._clock)),
+                retryable=True,
+                isolation_breach=False,
+                request_dataset_ids=(),
+                request_document_ids=(),
+                http_status=None,
+                ragflow_code=None,
+                latency_ms=None,
+            )
+
         request = RagflowHttpRequest(
             method="POST",
             url=f"{self._config.base_url}{RAGFLOW_RETRIEVAL_PATH}",
@@ -1816,7 +1928,7 @@ class RagflowRetrievalConnector(Connector):
                 "Authorization": f"Bearer {api_key}",
             },
             body=body,
-            timeout_seconds=self._config.timeout_seconds,
+            timeout_seconds=timeout_seconds,
         )
 
         started = time.monotonic()

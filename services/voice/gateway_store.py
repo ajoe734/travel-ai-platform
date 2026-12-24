@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 from uuid import UUID, uuid4, uuid5
 
 from db.repository import case_repository, conversation_repository, outbox_inbox_repository, voice_repository
@@ -267,8 +268,12 @@ class GatewayStore:
                 raise CanaryClosed
             return turn
 
-    def execution(self, route, turn, tool):
+    def execution(self, route, turn, tool, *, deadline):
+        """deadline 只交給唯讀工具。交易與收據查核沿用各自的逾時語意。"""
         options = self.agent_options(route)
+        if options.get("read_tool") is not None:
+            options = dict(options, read_tool=partial(options["read_tool"], deadline=deadline))
+
         def read(conn):
             if self._turn(conn, route, turn.item_id, turn.generation, turn.business_key, tool) != turn:
                 raise PermissionError("turn replaced")

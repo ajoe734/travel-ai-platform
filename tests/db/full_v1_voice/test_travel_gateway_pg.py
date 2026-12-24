@@ -1,4 +1,5 @@
 """Hosted PG only. WebRTC handshake capabilities here are synthetic, never carrier evidence."""
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
@@ -22,7 +23,11 @@ from services.voice.gateway import TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore, Segment
 from services.voice.service import VoiceService
 from services.voice.thread_binding import TrustedVoiceBinding
-from tests.db.full_v1_schema.test_thread import grant, ref, room, stores
+from tests.db.full_v1_schema.test_thread import END, grant, inbound, ref, room, stores
+from tests.db.full_v1_source_context.test_ragflow_isolation import (  # noqa: F401
+    EFF_FROM, EFF_UNTIL, _FakeSyncTransport, _bound_cfg, _boundary, _remote_doc, _ret_ok, _seed_source,
+    _seed_sync_approval, _sync_ok, install, stores as merchant_stores,
+)
 
 
 def uid():
@@ -293,7 +298,7 @@ def remedy_call(conn, stores, *, replies, canary=None):
         voice=VoiceService(), transaction=transaction, canary=canary,
         segment=lambda *_: Segment("zh-TW", 1.0, "FINAL", business_key=key),
         agent_options=lambda _: dict(holder="test", aftercare=runtime, read=read,
-                                     read_tool=lambda *_: pytest.fail("read reached")))
+                                     read_tool=lambda *_, **__: pytest.fail("read reached")))
 
     def propose(gateway, index):
         return send(gateway, route, index, "tool_proposal", tool_name=tool, arguments={}, business_operation_key=key)
@@ -496,3 +501,137 @@ def test_verified_human_return_requires_fresh_reads(call):
         assert session["status"] == "ACTIVE" and case["current_owner"] == owner
         assert session["case_owner_revision"] == case["owner_revision"] == 2
         assert locked_lease(conn, b.thread_id)["owner_epoch"] == 5
+
+
+def voice_document(session, selected, x):
+    """經正式核准與同步入庫的語音渠道文件。引擎回應為合成資料。"""
+    from hashlib import sha256
+    from connectors.ragflow import DocumentPayload, RagflowIngestionConnector
+    from services.source_context import ragflow_sync as sync
+
+    inst, ds, doc = uid(), uid(), uid()
+    cred = f"projects/ci/secrets/{ds}/versions/1"
+    config, content = _bound_cfg(inst, cred), b"Check-in 15:00"
+    payload = DocumentPayload(document_name="checkin.txt", source_uri="gs://travel-ci/a/checkin.txt",
+                              source_hash=sha256(content).hexdigest(), mode="local", content_bytes=content)
+    fields = dict(channel="VOICE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+                  source_context_purpose="guest_terms", visibility="traveler_visible")
+    with session.command(selected) as ctx:
+        sync.register_tenant_dataset(ctx, instance_id=inst, dataset_id=ds, isolation_mode="DEDICATED_DATASET",
+                                     credential_ref=cred, base_url=config.base_url, embedding_model="BAAI/bge-m3@BAAI")
+        source, revision = _seed_source(ctx, x, channel="VOICE")
+        keys = dict(source_id=source, revision=revision, instance_id=inst, dataset_id=ds)
+        approval, approved = _seed_sync_approval(ctx, x, **keys, **fields, payload=payload)
+    boundary = _boundary(x["store"], inst, ds, cred)
+
+    def engine(*replies):
+        return RagflowIngestionConnector(boundary, transport=_FakeSyncTransport([_sync_ok(r) for r in replies]))
+
+    sync.sync_source_document(session, selected, **keys, **fields, document_payload=payload, approval_id=approval,
+                              approved_at=approved, effective_from=EFF_FROM, effective_until=EFF_UNTIL,
+                              ingestion_connector=engine([{"id": doc}], {"id": doc}, {}))
+    remote = _remote_doc(x["store"], doc, ds, source, revision, payload, instance_id=inst, **fields)
+    sync.reconcile_document_index(session, selected, source_id=source, revision=revision,
+                                  ingestion_connector=engine({"docs": [remote]}))
+    return config, (source, revision), dict(id="c-1", content=content.decode(), document_id=doc,
+                                document_keyword=remote["name"], dataset_id=ds, similarity=0.9)
+
+
+def test_deadline_covers_authorization_and_database_reads(merchant_stores):
+    """授權、來源與會話讀自 PG。截止點計入這些交易，並保留檢索後的撤回核對。"""
+    from connectors.ragflow import RagflowTimeoutError, default_read_capability
+    from db.repository import conversation_repository as threads
+    from db.repository.full_v1 import thread_scope
+    from services.conversations import agent, knowledge
+    from services.data_governance import access as governance
+    from services.source_context.knowledge import RegisteredRetrieval
+
+    session, x, _, _ = merchant_stores
+    tenant = x["store"]
+    selected = session.switch(tenant)
+    config, (source, revision), chunk = voice_document(session, selected, x)
+    state = SimpleNamespace(delay=0, answer=None, requests=[])
+
+    def send_to_engine(request):
+        state.requests.append(request)
+        return state.answer()
+
+    def found():
+        return _ret_ok([chunk])
+
+    def timed_out():
+        raise RagflowTimeoutError("synthetic timeout")
+
+    def withdrawn():
+        with session.command(selected) as ctx:
+            governance.withdraw(ctx, source, "guest_terms", revision=revision, reason="synthetic")
+        return found()
+
+    retrieval = RegisteredRetrieval(session, selected, config, SimpleNamespace(send=send_to_engine),
+                                    default_read_capability(), "room-deluxe", "zh-TW")
+    thread = uid()
+    with session.command(selected) as ctx:
+        conn = ctx.conn
+        sid, account, conversation = room(conn, x, "VOICE", thread, [x["case"]])
+        link = grant(conn, x, sid, conversation, uid())
+        link = dict(link, purpose="POLICY", identity_grant=ref(x, uid()),
+                    challenge=dict(link["challenge"], challenge=ref(x, uid())))
+        thread_scope.issue_grant(conn, link, session_id=sid)
+        lease = dict(schema_version="1.1", tenant_id=tenant, thread=ref(x, thread), owner=ref(x, ctx.actor),
+                     owner_epoch=1, state="AI_ACTIVE", expires_at=END, handoff_attempt=None,
+                     accepted_evidence=None, connected_evidence=None)
+        thread_scope.append_lease(conn, lease, expected_epoch=0)
+        threads.append_event(conn, thread_id=thread, account_id=account, expected_revision=0,
+                             event=dict(inbound(x, sid, 1), identity_grant=link["identity_grant"]))
+    b = dict(schema_version="1.1", tenant_id=tenant, environment="MOCK", thread=lease["thread"], thread_revision=1,
+             session=ref(x, sid), conversation=ref(x, conversation), subject=link["identity"]["subject"],
+             case=link["case"], identity_grant=link["identity_grant"],
+             channel_identity=link["identity"]["channel_identity"], link_revision=1, owner=lease["owner"],
+             owner_epoch=1, owner_revision=0, work=ref(x, x["work"]), work_revision=1, case_revision=1,
+             resource=link["resource"], purpose="POLICY", demand_revision=1)
+
+    def read(conn):
+        return agent.View(b, [], [], [])
+
+    def access():
+        with session.command(selected) as ctx:
+            ctx.conn.execute("SELECT pg_sleep(%s)", (state.delay,))
+            return knowledge.session_access(ctx, read=read, retrieval=retrieval, predicate="description")
+
+    @contextmanager
+    def transaction(_=None):
+        with session.command(selected) as ctx:
+            yield ctx.conn
+
+    def current():
+        with transaction() as conn:
+            _, context, identity = agent._snapshot(conn, read)
+            return context, identity.now
+
+    tools = knowledge.read_tools(current=current, quote_request=None, knowledge_access=access,
+                                 connector=retrieval, allow_evidence=lambda *_: True)
+    route = VoiceRoute(TrustedVoiceBinding(tenant, thread, conversation, account, conversation, x["case"], sid), sid,
+                       link["identity"]["subject"]["id"], link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
+                       VerificationTier.CONTRACT_UNIT)
+    store = GatewayStore(voice=VoiceService(), transaction=transaction,
+                         segment=lambda *_: Segment("zh-TW", 1.0, "FINAL"),
+                         agent_options=lambda _: dict(holder="test", read=read, read_tool=tools))
+    gateway = connected(store, route)
+    send(gateway, route, 1, "input_transcript")
+
+    def ask(index, deadline_ms, answer, delay=0):
+        state.answer, state.delay, state.requests[:] = answer, delay, []
+        result = send(gateway, route, index, "tool_proposal", tool_name="knowledge.search",
+                      arguments=dict(query="幾點入住？"), deadline_ms=deadline_ms)["result"]
+        assert result["outcome"] == "ok"
+        result = result["data"]["result"]
+        return result["status"], len(result["citations"]), [r.timeout_seconds for r in state.requests]
+
+    assert ask(2, 30000, found) == ("FOUND", 1, [config.timeout_seconds])
+    # 送出前授權讀兩次，各延遲 0.2 秒。
+    status, citations, (timeout,) = ask(3, 3000, timed_out, delay=0.2)
+    assert (status, citations) == ("UNKNOWN", 0) and 0 < timeout <= 2.6
+    assert ask(4, 300, found, delay=0.2) == ("UNKNOWN", 0, [])
+    assert ask(5, 30000, found) == ("FOUND", 1, [config.timeout_seconds])
+    status, citations, sent = ask(6, 3000, withdrawn)
+    assert status != "FOUND" and citations == 0 and len(sent) == 1
