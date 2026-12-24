@@ -1106,6 +1106,65 @@ def register_tenant_dataset(
     }
 
 
+def rotate_tenant_credential_ref(
+    ctx: Any,
+    *,
+    instance_id: str,
+    expected_credential_ref: str,
+    new_credential_ref: str,
+) -> dict[str, Any]:
+    """在呼叫端的同一交易內，把本租戶在同一實例的全部登記改用新的憑證參照（限 ``MANAGER``）。
+
+    包含已停用的登記，因為待撤回的文件仍須經它送出；同一實例留有不同參照時檢索也會被拒絕。
+    任一登記的參照與 ``expected_credential_ref`` 不符時全部不更新，因此並行輪替只有一方成功。
+    參照是秘密的名稱而非金鑰內容，不得傳入 API key。專屬憑證衝突由資料庫觸發器拒絕。
+    """
+    ctx.require("MANAGER")
+    clean_instance = _require_non_empty(instance_id, "instance_id")
+    expected_ref = _require_non_empty(expected_credential_ref, "expected_credential_ref")
+    new_ref = _require_non_empty(new_credential_ref, "new_credential_ref")
+    if new_ref == expected_ref:
+        raise ValueError("new_credential_ref 必須與 expected_credential_ref 不同")
+
+    rows = ctx.conn.execute(
+        """
+        SELECT dataset_id, credential_ref
+        FROM ragflow_tenant_dataset
+        WHERE tenant_id = %s AND instance_id = %s
+        ORDER BY dataset_id
+        FOR UPDATE
+        """,
+        (ctx.tenant, clean_instance),
+    ).fetchall()
+    if not rows:
+        raise PermissionError("找不到租戶在此 RAGFlow 實例的登記")
+    if any(row[1] != expected_ref for row in rows):
+        raise PermissionError("登記的 credential_ref 與預期的舊參照不符，未更新任何登記")
+    ctx.conn.execute(
+        """
+        UPDATE ragflow_tenant_dataset
+        SET credential_ref = %s, updated_at = clock_timestamp()
+        WHERE tenant_id = %s AND instance_id = %s
+        """,
+        (new_ref, ctx.tenant, clean_instance),
+    )
+    ctx.audit(
+        "RAGFLOW_CREDENTIAL_ROTATE",
+        ctx.tenant,
+        instance_id=clean_instance,
+        previous_credential_ref=expected_ref,
+        credential_ref=new_ref,
+        updated_registrations=len(rows),
+    )
+    return {
+        "tenant_id": ctx.tenant,
+        "instance_id": clean_instance,
+        "previous_credential_ref": expected_ref,
+        "credential_ref": new_ref,
+        "dataset_ids": [row[0] for row in rows],
+    }
+
+
 def list_tenant_datasets(
     ctx: Any,
     *,
@@ -4677,6 +4736,7 @@ __all__ = [
     "reconcile_document_index",
     "register_tenant_dataset",
     "retry_pending_delete",
+    "rotate_tenant_credential_ref",
     "sync_source_document",
     "withdraw_source_document",
 ]

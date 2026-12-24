@@ -2947,6 +2947,153 @@ def test_physical_endpoint_dataset_uniqueness_dedicated_endpoint_and_concurrency
     )
 
 
+def _registered_refs(admin_database_url: str, *tenants: str) -> dict[tuple[str, str, str], tuple[str, bool]]:
+    """不受 RLS 限制的實際登記，用來確認拒絕後沒有任何一列改變。"""
+    with psycopg.connect(admin_database_url) as admin:
+        return {(str(row[0]), row[1], row[2]): (row[3], row[4]) for row in admin.execute(
+            "SELECT tenant_id, instance_id, dataset_id, credential_ref, active FROM ragflow_tenant_dataset"
+            " WHERE tenant_id = ANY(%s::uuid[])", ([str(item) for item in tenants],))}
+
+
+def _rotation_audits(admin_database_url: str, tenant: str) -> list[dict]:
+    with psycopg.connect(admin_database_url) as admin:
+        return [row[0] for row in admin.execute(
+            "SELECT detail FROM scope_event WHERE tenant_id = %s AND action = 'RAGFLOW_CREDENTIAL_ROTATE'", (tenant,))]
+
+
+@pytest.fixture
+def rotation(stores):
+    """據點 A 在共用實例有啟用與停用的登記各一筆；據點 B 共用同一實例，另有自己的專屬實例。"""
+    session, a, b, login = stores
+    suffix = uuid4().hex[:8]
+    names = SimpleNamespace(
+        session=session, a=a["store"], b=b["store"], login=login, inst=f"rot-{suffix}", other=f"rot-other-{suffix}",
+        dedicated=f"rot-ded-{suffix}", old=f"projects/ci/secrets/rot-{suffix}/versions/1",
+        new=f"projects/ci/secrets/rot-{suffix}/versions/2", dedicated_ref=f"projects/ci/secrets/ded-{suffix}/versions/1")
+    names.call = {"instance_id": names.inst, "expected_credential_ref": names.old, "new_credential_ref": names.new}
+
+    def register(store, instance, dataset, ref, mode="DEDICATED_DATASET", active=True):
+        with session.command(session.switch(store)) as ctx:
+            ragflow_sync.register_tenant_dataset(
+                ctx, instance_id=instance, dataset_id=f"{dataset}-{suffix}", isolation_mode=mode, credential_ref=ref,
+                base_url=f"http://{instance}.internal:9380", embedding_model="BAAI/bge-m3@BAAI", active=active)
+
+    register(names.a, names.inst, "ds-active", names.old)
+    register(names.a, names.inst, "ds-inactive", names.old, active=False)
+    register(names.a, names.other, "ds-elsewhere", names.old)
+    register(names.b, names.inst, "ds-b", names.old)
+    register(names.b, names.dedicated, "ds-ded", names.dedicated_ref, mode="DEDICATED_INSTANCE")
+    return names
+
+
+def test_credential_rotation_updates_all_own_registrations_in_one_transaction(rotation, admin_database_url):
+    r = rotation
+    before = _registered_refs(admin_database_url, r.a, r.b)
+    # 命令失敗時，已完成的更新與稽核一起回滾。
+    with pytest.raises(RuntimeError, match="rollback"):
+        with r.session.command(r.session.switch(r.a)) as ctx:
+            ragflow_sync.rotate_tenant_credential_ref(ctx, **r.call)
+            raise RuntimeError("rollback")
+    assert _registered_refs(admin_database_url, r.a, r.b) == before
+    assert _rotation_audits(admin_database_url, r.a) == []
+
+    with r.session.command(r.session.switch(r.a)) as ctx:
+        result = ragflow_sync.rotate_tenant_credential_ref(ctx, **r.call)
+    assert _registered_refs(admin_database_url, r.a, r.b) == {
+        key: (r.new, active) if key[:2] == (r.a, r.inst) else (ref, active) for key, (ref, active) in before.items()}
+    assert len(result["dataset_ids"]) == 2 and result["credential_ref"] == r.new
+    assert _rotation_audits(admin_database_url, r.a) == [{
+        "instance_id": r.inst, "previous_credential_ref": r.old, "credential_ref": r.new, "updated_registrations": 2}]
+
+    # 啟用與停用的登記都以新參照建立連接器；檢索端也只看到一個憑證邊界。
+    with r.session.command(r.session.switch(r.a)) as ctx:
+        for dataset in result["dataset_ids"]:
+            resolved: list[str] = []
+            ragflow_sync.create_ingestion_connector(
+                ctx, instance_id=r.inst, dataset_id=dataset, require_active=False, transport=_FakeSyncTransport([]),
+                credential_resolver=lambda ref: resolved.append(ref) or "ci-test-only-placeholder")
+            assert resolved == [r.new]
+        ragflow_sync.knowledge_search(
+            ctx, channel="LINE", purpose="POLICY", visibility="traveler_visible", query="幾點入住", instance_id=r.inst,
+            credential_resolver=lambda _ref: "ci-test-only-placeholder", transport=_FakeRetrievalTransport([]))
+
+
+def test_credential_rotation_refusals_leave_every_registration_unchanged(rotation, conn, admin_database_url):
+    r = rotation
+    before = _registered_refs(admin_database_url, r.a, r.b)
+
+    def refused(session, store, error, **values):
+        with pytest.raises(error):
+            with session.command(session.switch(store)) as ctx:
+                ragflow_sync.rotate_tenant_credential_ref(ctx, **{**r.call, **values})
+        assert _registered_refs(admin_database_url, r.a, r.b) == before
+        assert _rotation_audits(admin_database_url, r.a) == _rotation_audits(admin_database_url, r.b) == []
+
+    refused(r.session, r.a, PermissionError, instance_id=f"{r.inst}-missing")
+    refused(r.session, r.a, PermissionError, expected_credential_ref=f"{r.old}-stale")
+    refused(r.session, r.a, PermissionError, instance_id=r.dedicated, expected_credential_ref=r.dedicated_ref)
+    refused(r.session, r.a, psycopg.errors.UniqueViolation, new_credential_ref=r.dedicated_ref)
+    # 反向：專屬實例不可換成其他據點正在使用的參照。
+    refused(r.session, r.b, psycopg.errors.UniqueViolation, instance_id=r.dedicated,
+            expected_credential_ref=r.dedicated_ref, new_credential_ref=r.old)
+    for role in ("VIEWER", "OPERATOR"):
+        other = StoreSession(conn, organization_id=r.session.org, actor_id=uuid4())
+        with r.session.command(r.session.switch(r.a)) as ctx:
+            change_member(ctx, other.actor, login=r.login, role=role)
+        refused(other, r.a, PermissionError)
+
+
+@pytest.mark.parametrize("session_lock", [True, False])
+def test_concurrent_credential_rotation_has_one_winner(
+        rotation, admin_database_url, app_database_url, monkeypatch, session_lock):
+    """兩條連線以同一個舊參照輪替。即使略過據點命令鎖，列鎖仍須只讓一方成功。"""
+    r = rotation
+    if not session_lock:
+        monkeypatch.setattr(approval_repository, "lock_authority", lambda *_args: None)
+    first_done, release = threading.Event(), threading.Event()
+    outcomes: dict[str, object] = {}
+
+    def rotate(name: str) -> None:
+        try:
+            with repo_db.connect(app_database_url) as own:
+                session = StoreSession(own, organization_id=r.session.org, actor_id=r.session.actor)
+                with session.command(session.switch(r.a)) as ctx:
+                    ragflow_sync.rotate_tenant_credential_ref(
+                        ctx, **{**r.call, "new_credential_ref": f"{r.new}-{name}"})
+                    if name == "first":
+                        first_done.set()
+                        assert release.wait(timeout=10.0)
+            outcomes[name] = "rotated"
+        except BaseException as exc:
+            outcomes[name] = exc
+        finally:
+            first_done.set()
+
+    def lock_waiters() -> int:
+        with psycopg.connect(admin_database_url) as admin:
+            return admin.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            ).fetchone()[0]
+
+    first, second = (threading.Thread(target=rotate, args=(name,), daemon=True) for name in ("first", "second"))
+    first.start()
+    assert first_done.wait(timeout=10.0)
+    second.start()
+    deadline = time.monotonic() + 10.0
+    while not lock_waiters() and second.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    waited = second.is_alive()
+    release.set()
+    for thread in (first, second):
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+    assert waited and outcomes["first"] == "rotated", outcomes
+    assert isinstance(outcomes["second"], PermissionError), outcomes
+    refs = {ref for (tenant, instance, _), (ref, _) in _registered_refs(admin_database_url, r.a).items()
+            if instance == r.inst}
+    assert refs == {f"{r.new}-first"} and len(_rotation_audits(admin_database_url, r.a)) == 1
+
+
 def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync(
     stores, conn, admin_database_url, app_database_url
 ):
@@ -3065,10 +3212,8 @@ def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync
 
     # 4. 合法憑證輪替：原地更新 credential_ref 成功；舊憑證拒送、新憑證仍送往原端點
     with session.command(scope_a) as ctx:
-        ctx.conn.execute(
-            "UPDATE ragflow_tenant_dataset SET credential_ref = %s WHERE tenant_id = %s AND instance_id = %s AND dataset_id = %s",
-            (cred_v2, a["store"], inst, ds),
-        )
+        ragflow_sync.rotate_tenant_credential_ref(
+            ctx, instance_id=inst, expected_credential_ref=cred_v1, new_credential_ref=cred_v2)
     old_tr = _FakeSyncTransport([])
     old_ing = RagflowIngestionConnector(
         TenantInstanceBoundary(
