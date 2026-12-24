@@ -12,7 +12,7 @@ from io import BytesIO
 
 import pytest
 
-from connectors.ragflow import validate_compose_file_pins
+from connectors.ragflow import RagflowHttpRequest, validate_compose_file_pins
 from db.seeds import full_v1 as seed
 from scripts import ragflow_holdout as holdout
 from scripts import ragflow_live_measurement as live
@@ -194,10 +194,33 @@ def test_foreign_results_are_counted_from_hits_and_wire():
 
 def test_wire_facts_handles_error_bodies():
     body = json.dumps({"code": 0, "data": {"chunks": [{"dataset_id": "d", "document_id": "x"}]}}).encode()
-    assert live.wire_facts(body)["raw_dataset_ids"] == ["d"]
-    assert live.wire_facts(b"<html>")["raw_chunk_count"] is None
-    assert live.wire_facts(b'{"code": 102, "data": null}') == {
-        "code": 102, "raw_chunk_count": 0, "raw_dataset_ids": [], "raw_document_ids": []}
+    assert live.wire_facts(body)["raw_dataset_ids"] == ["d"] and "message" not in live.wire_facts(body)
+    assert live.wire_facts(b"<html>") == {"code": None, "raw_chunk_count": None}
+    empty = {"code": 102, "raw_chunk_count": 0, "raw_dataset_ids": [], "raw_document_ids": []}
+    assert live.wire_facts(b'{"code": 102, "data": null}') == {**empty, "message": None}
+    assert live.wire_facts(b'{"code": 102, "message": {"a": 1}}') == {**empty, "message": None}
+    error = json.dumps({"code": 102, "message": "denied top-secret"}).encode()
+    assert live.wire_facts(error, ["top-secret"]) == {**empty, "message": "denied [REDACTED]"}
+
+
+@pytest.mark.parametrize("raw,kept", [
+    ("dial tcp 172.30.93.2:9201: connect: connection refused", "dial tcp [ADDRESS]: connect: connection refused"),
+    ("dial tcp [fd00::2]:9201: i/o timeout", "dial tcp [ADDRESS]: i/o timeout"),
+    ("dial tcp: lookup opensearch on 127.0.0.11:53: no such host",
+     "dial tcp: lookup [ADDRESS] on [ADDRESS]: no such host"),
+    ('Post "https://opensearch:9201/x/_search": EOF', 'Post "https://[ADDRESS]/x/_search": EOF'),
+    ("connect opensearch:9201 failed", "connect [ADDRESS] failed"),
+    (f'search index "ragflow_{"0a" * 16}": search failed', 'search index "ragflow_[ID]": search failed'),
+    ("dataset 6ba7b810-9dad-11d1-80b4-00c04fd430c8 not found", "dataset [ID] not found"),
+])
+def test_engine_message_hides_addresses_and_ids(raw, kept):
+    assert live.engine_message(raw, []) == kept
+
+
+def test_engine_message_redacts_before_truncating():
+    secret = "top-secret-value"
+    kept = live.engine_message("x" * (live.MAX_ENGINE_MESSAGE - 5) + secret, [secret])
+    assert len(kept) == live.MAX_ENGINE_MESSAGE and "top-" not in kept
 
 
 def test_verdict_fails_closed():
@@ -211,6 +234,61 @@ def test_only_explicit_not_found_counts_as_absent():
     for status, reason in (("SUCCEEDED", "OK"), ("UNKNOWN", "TIMEOUT"), ("FAILED", "HTTP_401"),
                            ("FAILED", "you don't own the dataset x")):
         assert not live.confirmed_absent({"status": status, "reason": reason})
+
+
+def test_missing_dataset_probe_changes_only_the_dataset():
+    sent = []
+    transport = live.MissingDatasetTransport(["top-secret"])
+    transport._inner = SimpleNamespace(send=lambda request: sent.append(request) or SimpleNamespace(
+        status_code=200, body=b'{"code": 102, "message": "no top-secret"}'))
+    original = RagflowHttpRequest(method="POST", url="http://127.0.0.1:9380/api/v1/retrieval", headers={},
+                                  body={"question": "q", "dataset_ids": ["real"], "document_ids": ["d"]},
+                                  timeout_seconds=1.0)
+    transport.send(original)
+    assert re.fullmatch(r"[0-9a-f]{32}", sent[0].body["dataset_ids"][0])
+    assert {**sent[0].body, "dataset_ids": ["real"]} == original.body and sent[0].url == original.url
+    assert transport.calls[0]["message"] == "no [REDACTED]"
+
+
+def outage_result(**changes):
+    return {"status": "UNKNOWN", "reason_code": "RAGFLOW_API_ERROR", "fallback_used": False, "retryable": False,
+            "hits": [], "latency_ms": 1.0, "outbound": [{"path": "/api/v1/retrieval", "code": 102}], **changes}
+
+
+def run_outage_drill(tmp_path, *, control=None, doc_engine=None):
+    """只模擬容器與查詢結果；判定邏輯仍由正式的 drill_outage 執行。"""
+    measurement = live.Measurement(state(tmp_path))
+    down = []
+
+    def engine(action, service):
+        down[:] = [service] if action in ("stop", "pause") else []
+
+    def query(query_id):
+        if not down:
+            key = measurement.travel.queries[query_id]["relevant"]
+            return outage_result(status="FOUND", hits=[{"document": name, "revision": 1} for name in key])
+        return doc_engine if down == ["opensearch"] and doc_engine else outage_result(retryable=True)
+
+    measurement.stack = SimpleNamespace(engine=engine, wait_engine=lambda: 0.0)
+    measurement.query = query
+    measurement.missing_dataset = lambda _query_id: control or outage_result()
+    return measurement.drill_outage()
+
+
+def test_outage_drill_keeps_control_apart_from_outage_rows(tmp_path):
+    control = outage_result(outbound=[{"path": "/control", "code": 102, "message": "dataset [ID] not found"}])
+    result = run_outage_drill(tmp_path, control=control)
+    assert result["result"] == "passed" and result["checked_count"] == 6
+    assert result["missing_dataset_control"] == control
+    assert result["checks"]["only_official_retrieval_attempted"] is True
+
+
+@pytest.mark.parametrize("changes", [
+    {"retryable": True}, {"status": "NO_ANSWER", "reason_code": "NO_MATCHES"}, {"fallback_used": True},
+    {"reason_code": "RAGFLOW_TIMEOUT"}, {"hits": [{"document": "x", "revision": 1}]}])
+def test_outage_drill_rejects_unexpected_control(tmp_path, changes):
+    checks = run_outage_drill(tmp_path, control=outage_result(**changes))["checks"]
+    assert [name for name, passed in checks.items() if not passed] == ["missing_dataset_not_retryable"]
 
 
 class RestoreTravel:
