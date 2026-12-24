@@ -28,6 +28,7 @@
 | [51541434917](https://github.com/ajoe734/travel-ai-platform/actions/runs/51541434917) | `2af91da` | 全部步驟通過，為 DEV-40 的修正後結果 |
 | [51549198154](https://github.com/ajoe734/travel-ai-platform/actions/runs/51549198154) | `9134d0a` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-41` 執行。新增舊版清除、撤回逾時與上傳遭拒的演練，見[舊版清除、撤回逾時與上傳遭拒](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41) |
 | [51567759054](https://github.com/ajoe734/travel-ai-platform/actions/runs/51567759054) | `29a12b0` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-43` 執行。新增刪除逾時、上傳逾時與上傳結果不明的演練，見[刪除逾時、上傳逾時與上傳結果不明](#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43) |
+| [51577205760](https://github.com/ajoe734/travel-ai-platform/actions/runs/51577205760) | `ea9c8e3` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-44` 執行。新增更新中繼資料逾時、觸發解析結果不明與解析狀態取樣的演練，見[更新中繼資料逾時與觸發解析結果不明](#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -471,6 +472,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 刪除逾時後，引擎在恢復時自行完成刪除，重試回 `REMOTE_DOCUMENT_ALREADY_ABSENT`。
 - 真實上傳逾時後引擎已收件，由重跑同步接回。注入的回應遺失走過同一段程式，但不能代替真實逾時。
 - 引擎對尚未解析的文件回報 `CREATED`。
+  - 後續（DEV-44）：在觸發解析前後取樣，仍沒有出現，見[下文](#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)。
 
 ### 限制
 
@@ -479,6 +481,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 「引擎內沒有這份文件」依據文件清單查詢。引擎若留下未列入清單的殘餘資料，本次無法得知。
 - 沒有收件的兩份紀錄依契約停在 `WITHDRAW_PENDING`，沒有測長時間後的處理。
 - 建立 dataset、更新中繼資料與觸發解析的逾時都沒有實機量測。
+  - 後續（DEV-44）：後兩項已補驗，見[下文](#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)。建立 dataset 逾時仍未量測。
 - 每種情境只執行一次，各用一份短文件，沒有並行操作。
 
 ### 驗收對照
@@ -497,6 +500,120 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 | 語料與標註不變 | 附件記錄的雜湊與檔案相符：語料 `ee8cd48d…`、標註 `11fc0ac2…` | `test_supplementary_documents_stay_out_of_the_corpus` |
 
 本機以 Python 3.12.3 執行 `pytest tests/test_ragflow_live_measurement.py`，208 項通過。以 `7095489` 的腳本執行同一測試檔時，因沒有新演練而在載入階段失敗。`python3 scripts/validate_repository.py` 通過。最終候選以該 SHA 的 CI 為準。
+
+## 更新中繼資料逾時與觸發解析結果不明（VOICE-E2E-TRAVEL-01-DEV-44）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-44`（Owner `Claude2`、Reviewer `Antigravity2`）補驗 DEV-43 列為未量測的兩種逾時。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由 Supervisor 在合併後核對並更新缺件說明。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements`，也不是固定候選 `867d35bb` 的驗收證據。**
+
+- 執行：[run 51577205760](https://github.com/ajoe734/travel-ai-platform/actions/runs/51577205760)，手動觸發，SHA `ea9c8e350cc06c8ef3310388a06f39c3d0492f4d`。這是量測所屬的最終程式版本，之後的提交只改文件。
+- 附件：`ragflow-live-51577205760-1`，SHA-256 `90da75366e6aa8adad780f3754e65cc223796116a0e4f8472b4785e5653bf1ce`，保留至 2027-03-24，未提交到 repo。
+- 十六項必要結果全部通過。秘密掃描比對 14 項，命中 0。容器與磁碟區全數移除。
+- 量測步驟共 10 分 11 秒（上限 70 分鐘），其中新演練 3 分 23 秒。
+
+**解析請求沒有送達引擎時，文件會停在 `UNKNOWN`，重跑同步與索引對帳都不會恢復。** 演練「通過」表示停住有如實記錄，且恢復步驟有效，不表示它會自行收斂。
+
+這是「不得重送解析」契約的預期結果，不是與契約不符的缺陷，因此產品程式與規格都沒有修改。撤回停住的版次，再以新版次同步，可讓同一來源重新可用。步驟見[維運手冊第 5 節](../../operations/ragflow.md#5-故障降級撤回傳播與索引重建)的「解析結果不明而停住」。
+
+### 真實逾時的結果
+
+量測端只在指定請求送出前暫停 `ragflow-api`，由真實連線等滿 30 秒（附件標示 `evidence_kind=real_timeout`）。
+
+| 情境 | 步驟 | 實際結果 |
+| --- | --- | --- |
+| 更新中繼資料逾時 | 上傳成功後，更新請求送出時引擎已暫停 | 等滿 30.0 秒後回 `TIMEOUT`。已提交紀錄為 `UPLOADED`、`metadata_synced=false`、`parse_state=NOT_REQUESTED`，文件識別與引擎內的文件相同 |
+| | 恢復後查詢引擎，最多等 30 秒 | 引擎沒有執行暫停期間送出的更新 |
+| | 以相同參數與同一筆批准重跑同步 | 沿用同一份文件，補完更新並觸發解析，`INDEXED` 且可引用。上傳與解析各送出一次 |
+| 觸發解析逾時 | 解析請求送出時引擎已暫停 | 等滿 30.0 秒後回 `TIMEOUT`。已提交紀錄為 `parse_state=UNKNOWN`、`parse_attempt=1`、`metadata_synced=true` |
+| | 恢復後取樣 30 秒，共 31 次 | `ingestion_status` 都是 `UNSTART`，引擎沒有執行這次請求 |
+| | 重跑同步兩次 | 都先查詢引擎，回 `UNKNOWN`／`PARSE_STATUS_UNCONFIRMED`，沒有再次送出解析 |
+| | 索引對帳一次 | `parse_state` 仍為 `UNKNOWN`，平台命中 0。`index_state` 由 `LAGGING` 變為 `PENDING` |
+| | 撤回第 1 版（`withdraw_governance=False`），以第 2 版重新核准並同步 | 舊文件已從引擎清除。第 2 版 `INDEXED` 且可引用，第 1 版命中 0 |
+
+### 量測端注入的結果
+
+以下由量測端製造（附件標示 `evidence_kind=injected_by_measurement`），不能當作真實逾時的證據。三種情境的已提交紀錄都是 `parse_state=UNKNOWN`、`parse_attempt=1`。
+
+| 情境 | 注入方式 | 重跑同步的結果 | 最終結果 |
+| --- | --- | --- | --- |
+| 解析回應遺失 | 引擎收件並回 `code` 0 後丟棄回應 | 先查詢引擎，狀態為 `RUNNING`，回 `PARSE_ALREADY_RUNNING` | 收斂。`INDEXED` 且可引用 |
+| 解析請求未送達 | 不送出請求就拋出 `TimeoutError` | 兩次都是 `UNKNOWN`／`PARSE_STATUS_UNCONFIRMED`，對帳後仍為 `UNKNOWN` | 停住。撤回第 1 版（`withdraw_governance=False`）後，第 2 版可引用 |
+| 解析請求未送達，連同來源一起撤回 | 同上 | 同上 | 停住。以預設參數撤回後，第 3 版可引用。第 2 版是撤回來源時寫入的版次 |
+
+### 正常觸發解析時的狀態
+
+另以一份文件正常同步，只在解析請求前後查詢狀態，不注入故障。
+
+| 時間 | 取樣 | `ingestion_status` |
+| --- | --- | --- |
+| 觸發前 1.0 秒 | 10 次 | `UNSTART` |
+| 收到回應後 0.02 至 0.49 秒 | 13 次 | `RUNNING` |
+| 收到回應後 0.52 秒 | 1 次 | `COMPLETED` |
+
+**`CREATED` 在觸發前後都沒有取樣到，標為未量測。** 送出請求到收到回應之間沒有取樣，`CREATED` 與 `SCHEDULED` 可能在這段時間短暫出現。
+
+依 [`v1.1.0` 原始碼](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/entity/document.go#L114-L145)，文件狀態取自最近一次解析工作，沒有工作時為 `UNSTART`。據此推論 `CREATED` 只會在觸發之後出現，與現行程式把它視為已排程一致。這是讀碼推論，不是實測結果。
+
+### 各情境送出的請求
+
+欄位為停住或收斂為止實際送出的次數，不含之後的撤回與新版次。量測端自己的查詢不計入。
+
+| 情境 | 上傳 | 更新中繼資料 | 觸發解析 | 依識別查詢 | 引擎內文件數 |
+| --- | --- | --- | --- | --- | --- |
+| 更新中繼資料逾時 | 1 | 2 | 1 | 2 | 1 |
+| 觸發解析逾時 | 1 | 1 | 1 | 3 | 1 |
+| 解析回應遺失 | 1 | 1 | 1 | 3 | 1 |
+| 解析請求未送達（兩種撤回方式相同） | 1 | 1 | 0（嘗試 1） | 3 | 1 |
+
+三次恢復都由新版次另送上傳與解析各一次，沒有對停住的文件重送。
+
+### 沒有出現的分支
+
+以下分支只有離線測試或沒有測試，**不得推定實機通過**。前五項也列在附件的 `unmeasured_branches`。
+
+- 更新中繼資料逾時後，引擎在恢復時自行完成更新。
+- 觸發解析逾時後，引擎在恢復時自行開始解析，由重跑同步接回。注入的回應遺失走過同一段程式，但不能代替真實逾時。
+- 重跑同步時解析已完成（`PARSE_ALREADY_DONE`）。
+- 觸發前出現 `CREATED`。
+- 觸發後出現 `CREATED` 或 `SCHEDULED`。
+- 解析結果不明後，引擎回報 `FAILED`、`STOPPED` 或 `STOPPING`。
+- 程序在解析送出前後中斷，紀錄停在 `parse_state=DISPATCHING`。
+
+### 本次限制
+
+- 30 秒的請求時限與 30 秒的等待時間都是量測設定，不是正式時限，不能用來決定正式值。
+- 停住的情況只觀察約 30 秒，並重跑同步兩次、對帳一次，沒有長時間觀察。
+- 逾時是以暫停容器製造，沒有測網路中斷或引擎忙碌。
+- 建立 dataset 逾時仍未量測。
+- 每種情境只執行一次，各用一份短文件，沒有並行操作。
+
+### 本卡驗收對照
+
+新測試以記憶體資料庫與假引擎執行正式的 `ragflow_sync` 與連接器，只驗證演練的判定；實機結果以上述 run 為準。
+
+| 驗收項 | 實機依據 | 離線測試 |
+| --- | --- | --- |
+| 更新中繼資料逾時 | `drill-metadata-timeout.json`，7 項檢查 | `test_metadata_timeout_drill_*`，兩種結果與 11 種缺陷 |
+| 觸發解析逾時 | `drill-parse-timeout.json`，11 項檢查 | `test_parse_timeout_drill_*`，收斂、停住與 15 種缺陷 |
+| 解析回應遺失、解析請求未送達 | `drill-parse-unknown.json`，三種情境共 34 項檢查 | `test_parse_unknown_drill_*`，5 種缺陷與缺少任一情境 |
+| 停住不得寫成已收斂 | 附件的 `outcome=stuck_unknown` 與 `record_after_resync` | 紀錄或對帳回報 `SCHEDULED` 時判定失敗 |
+| 停住後以正式入口恢復 | 附件的 `recovery`，三次都成功 | 舊文件未清除、新版不能引用時判定失敗 |
+| 解析前後的狀態順序 | `drill-parse-status.json`，5 項檢查 | `test_parse_status_drill_*`，三種狀態順序與 4 種缺陷 |
+| 真實逾時與注入分開 | 各檔的 `evidence_kind` 與每個請求的 `fault`、`seconds` | 沒有等滿時限的逾時會被判定失敗 |
+| 列為必要結果，例外時恢復引擎 | `measurement.json` 的十六項結果 | `test_overall_result_requires_every_drill`、`test_timeout_drills_always_resume_the_engine` |
+| 既有十二項未刪除或放寬 | 十二項全部通過：匯入 28 份、故障演練 6 次、還原 25 份且排序無變動、跨租戶命中 0 | 以 `5eb2aa6` 的測試檔執行新腳本，208 項中 207 項通過。唯一失敗的是列舉演練順序的測試，已改為包含新演練 |
+| 語料與標註不變 | 附件記錄的雜湊與前次相同：語料 `ee8cd48d…`、標註 `11fc0ac2…` | `test_supplementary_documents_stay_out_of_the_corpus` |
+
+本機以 Python 3.12.3 執行，退出碼都是 0，沒有略過：
+
+| 命令 | 通過 | 失敗 | 略過 |
+| --- | --- | --- | --- |
+| `pytest tests/test_ragflow_live_measurement.py` | 257 | 0 | 0 |
+| `pytest tests/full_v1/source_context/test_ragflow_sync_unit.py` | 42 | 0 | 0 |
+| `python3 scripts/validate_repository.py` | 通過 | | |
+
+以 `5eb2aa6` 的腳本執行同一份量測測試時，因沒有新演練而在載入階段失敗。最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 

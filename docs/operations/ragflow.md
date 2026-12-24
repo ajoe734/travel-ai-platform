@@ -93,13 +93,40 @@
   - 任何階段逾時都會關閉連線並回報 `UNKNOWN`／`TIMEOUT`（`retryable=true`）。連線遭拒或回應中斷則回報 `UNKNOWN`／`TRANSPORT_ERROR`。沒有背景請求，也不自動重送。
   - 逾時只表示平台沒有收到完整回應，引擎可能已經執行。依操作處理：
     - 上傳：紀錄為 `upload_state='UNKNOWN'`。以相同參數重跑 `sync_source_document`，它會先以檔名查詢引擎，不會再次上傳。
+    - 更新中繼資料：紀錄為 `upload_state='UPLOADED'`、`metadata_synced=false`。以相同參數重跑 `sync_source_document`，它會沿用同一份文件補完更新並觸發解析。
+    - 觸發解析：紀錄為 `parse_state='UNKNOWN'`。以相同參數重跑 `sync_source_document`，它會先查詢引擎，不會再次送出解析。引擎沒有收到請求時會一直停住，依下方「解析結果不明而停住」處理。
     - 撤回時的停用或刪除：紀錄維持 `WITHDRAW_PENDING`，檢索持續阻擋。以 `retry_pending_delete` 重跑，確認引擎查無文件後才會改為 `DELETED`。
     - 建立 dataset：先在引擎內確認是否已建立，再決定是否重試，以免重複建立。
   - 驗證範圍（正式環境都尚未量測）：
     - 停用、刪除與上傳逾時已在隔離主機以真實引擎確認。停用或刪除逾時後，紀錄停在 `WITHDRAW_PENDING`，恢復後以 `retry_pending_delete` 收斂為 `DELETED`。上傳逾時後，重跑 `sync_source_document` 沒有再次上傳，引擎沒有收件時維持 `UNKNOWN`。
     - 引擎已收件但平台沒有收到回應時，重跑同步可接回同一份文件，直接撤回也能依檔名找到並刪除。這部分的回應遺失由量測端製造，不是真實逾時。
-    - 建立 dataset、更新中繼資料與觸發解析的逾時沒有實機結果，只有離線測試。
-    - 詳見[撤回逾時](../verification/ragflow-live/README.md#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)與[刪除、上傳逾時](../verification/ragflow-live/README.md#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)的量測紀錄，包括沒有出現的分支。
+    - 更新中繼資料與觸發解析逾時已在隔離主機以真實引擎確認，兩次引擎都沒有執行暫停期間送出的請求。前者重跑同步後完成索引；後者停在 `UNKNOWN`，以新版次重新同步後恢復可用。
+    - 建立 dataset 的逾時沒有實機結果，只有離線測試。
+    - 詳見[撤回逾時](../verification/ragflow-live/README.md#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)、[刪除、上傳逾時](../verification/ragflow-live/README.md#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)與[更新中繼資料、觸發解析](../verification/ragflow-live/README.md#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)的量測紀錄，包括沒有出現的分支。
+- **解析結果不明而停住**：引擎沒有收到解析請求時，平台不會重送，該版次會一直不能引用。處理方式是撤回這個版次，再以新版次重新同步。以 `MANAGER` 身分執行：
+  1. 列出候選紀錄。以 `parse_state` 判斷，不要看 `index_state`：重跑同步後它是 `LAGGING`，索引對帳後會變成 `PENDING`，看起來像正常排程。
+
+     ```sql
+     SELECT source_id, revision, parse_state, index_state, dataset_id, ragflow_document_id, updated_at
+     FROM ragflow_document_sync
+     WHERE tenant_id = :tenant_id AND upload_state = 'UPLOADED' AND parse_state IN ('DISPATCHING', 'UNKNOWN')
+       AND revoked_at IS NULL
+     ORDER BY source_id, revision;
+     ```
+
+  2. 確認 RAGFlow 已恢復，並以相同參數重跑 `sync_source_document`。回 `SUCCEEDED` 表示引擎其實有收到請求，繼續呼叫 `reconcile_document_index` 直到 `INDEXED`，不需要下面的步驟。回 `FAILED` 表示引擎明確解析失敗，排除原因後可再重跑一次，此時才會重新送出解析。
+  3. 同時符合以下條件才判定停住：
+     - 重跑同步回 `UNKNOWN`／`PARSE_STATUS_UNCONFIRMED`。
+     - 以連接器的 `get_document_status` 查詢，`ingestion_status` 為 `UNSTART`。
+     - 引擎恢復後至少隔 30 秒再查一次，結果相同。30 秒是量測採用的等待時間，不是正式時限；引擎忙碌時應等更久。
+
+     其他原因（例如 `RECONCILE_PARSE_TIMEOUT`、`PARSE_STOPPING`）不適用，先排除原因再重跑第 2 步。
+  4. 對停住的版次呼叫 `withdraw_source_document(..., revision=<停住的版次>, withdraw_governance=False)`，確認回傳 `index_state='DELETED'`。若為 `WITHDRAW_PENDING`，以 `retry_pending_delete` 接續。
+  5. 以下一個版次重新登記來源（內容可以相同）、同意與批准，再執行 `sync_source_document` 與 `reconcile_document_index` 直到 `INDEXED`。批准內容包含版次，舊批准不能沿用。`source_revision` 不可與既有版次相同，`observed_at` 必須晚於既有版次。
+  6. 查詢一次，確認引用的是新版次。
+  - 若已用預設值撤回（`withdraw_governance=True`），來源本身也會撤回並多佔用一個版次。例如第 1 版停住時，新版次是第 3 版。新來源的 `observed_at` 必須晚於撤回時間，否則會以「版本已變更或事件過舊」拒絕。
+  - 不得手動修改 `parse_state`，也不得直接以連接器再次觸發解析。
+  - 兩種撤回方式都已在隔離主機實測可行，只測過 `parse_state='UNKNOWN'`，見[量測紀錄](../verification/ragflow-live/README.md#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)。`DISPATCHING`（程序在送出前後中斷）走相同程式路徑，沒有實測。
 - **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，再以文件識別複查引擎確已查無文件，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
 - **撤回沒有文件識別的紀錄**：上傳遭拒或結果不明時，紀錄沒有 `ragflow_document_id`。撤回與 `retry_pending_delete` 會先以檔名查詢引擎一次，依回傳的 `reason` 處理：
   - `UPLOAD_NEVER_ACCEPTED_CONFIRMED`：上傳曾被引擎明確拒絕（`upload_state='FAILED'`），且引擎查無此檔名。已結案為 `DELETED`，不需處理。
@@ -140,7 +167,7 @@
 
 ## 6. 隔離主機實測
 
-[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與九項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十三項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
 
 2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
 
