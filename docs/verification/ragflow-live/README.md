@@ -1057,7 +1057,7 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 - 沒有使用 Secret Manager，參照由量測程式對應到臨時金鑰。
 - `RAGFLOW_CONNECTOR_KEY` 輪替的實際停機時間沒有單獨量測。
 - 刪除端點的日誌只測了成功與 401 兩種回應，沒有測試 `info` 層級。
-- 登記的參照已經不一致時，輪替入口會拒絕，目前沒有正式的修復入口。`register_tenant_dataset` 仍允許同一共用實例以不同參照登記，不在本卡修改範圍。
+- 登記的參照已經不一致時，輪替入口會拒絕，目前沒有正式的修復入口。登記入口的參照比對不在本卡範圍，已由 `VOICE-E2E-TRAVEL-01-DEV-50` 處理，見[登記時的憑證參照比對](#登記時的憑證參照比對voice-e2e-travel-01-dev-50)。
 
 ### 輪替項目的驗收對照
 
