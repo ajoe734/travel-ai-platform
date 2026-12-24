@@ -321,11 +321,12 @@ def synthetic_booking_expiry(catalog):
     return expiry
 
 
-def _accept_booking(fulfillment, conn, tenant_id: str, case_id: str, *, expiry=T_EXPIRES):
+def _accept_booking(fulfillment, conn, tenant_id: str, case_id: str, *, expected_demand_revision: int,
+                    expiry=T_EXPIRES):
     return fulfillment.accept_order(
         conn, tenant_id=tenant_id, case_id=case_id, product_id=PRODUCT_ID, party_size=2,
         principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
-        decision_expires_at=expiry, now=T0,
+        decision_expires_at=expiry, now=T0, expected_demand_revision=expected_demand_revision,
     )
 
 
@@ -1519,7 +1520,7 @@ def _prepare_source(config: dict[str, dict[str, str]]):
                         next_step={"summary": "synthetic booking"},
                     )
                     accepted = _accept_booking(
-                        fulfillment, app_conn, tenant_a, booking_case,
+                        fulfillment, app_conn, tenant_a, booking_case, expected_demand_revision=1,
                         expiry=synthetic_booking_expiry(fulfillment.catalog),
                     )
                     authority = SyntheticBookingAuthority(app_conn, tenant_a, accepted, "rehearsal-customer")

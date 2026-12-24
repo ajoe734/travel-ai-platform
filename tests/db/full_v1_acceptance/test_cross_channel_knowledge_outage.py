@@ -99,7 +99,8 @@ def test_ragflow_timeout_keeps_price_and_booking_available(stores, app_database_
         accepted = fulfillment.accept_order(
             conn, tenant_id=tenant, case_id=x["case"], product_id=key, party_size=2,
             principal=dict(actor_kind="CUSTOMER", actor_id=book["identity"]["subject"]["id"]),
-            decision_expires_at=synthetic_booking_expiry(fulfillment.catalog), now=prices.NOW)
+            decision_expires_at=synthetic_booking_expiry(fulfillment.catalog), now=prices.NOW,
+            expected_demand_revision=1)
     with full_v1.store_transaction(conn, **store):
         authority = SyntheticBookingAuthority(conn, tenant, accepted, evidence)
         fulfillment._authority_factory = lambda *_: authority

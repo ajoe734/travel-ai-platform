@@ -4,13 +4,27 @@ from connectors.idempotency import request_hash
 from .errors import WorkPhaseMismatchError
 
 
-def lock_booking_owner(conn, tenant_id, case_id, expected_revision):
-    """版本為樂觀鎖前提，須由同租戶 Case 證實。"""
-    if type(expected_revision) is not int or expected_revision < 0 or conn.execute("""
-        SELECT 1 FROM case_record
-         WHERE tenant_id=%s AND id=%s AND owner_revision=%s FOR SHARE
-    """, (tenant_id, case_id, expected_revision)).fetchone() is None:
+def lock_booking_owner(conn, tenant_id, case_id, expected_revision, expected_demand_revision):
+    """兩個版本均為樂觀鎖前提，須由同一次案件列鎖證實。"""
+    row = None
+    if type(expected_revision) is int and expected_revision >= 0:
+        row = conn.execute("""
+            SELECT demand_revision FROM case_record
+             WHERE tenant_id=%s AND id=%s AND owner_revision=%s FOR SHARE
+        """, (tenant_id, case_id, expected_revision)).fetchone()
+    if row is None:
         raise WorkPhaseMismatchError("booking owner revision changed")
+    if type(expected_demand_revision) is not int or expected_demand_revision != row[0]:
+        raise WorkPhaseMismatchError("booking demand revision changed, new quote required")
+
+
+def booking_demand_is_current(conn, tenant_id, payload):
+    """鎖住案件後核對報價當時的需求版本。缺少版本的舊決策不推測，一律視為過期。"""
+    row = conn.execute("""
+        SELECT demand_revision FROM case_record WHERE tenant_id=%s AND id=%s FOR SHARE
+    """, (tenant_id, payload["case_id"])).fetchone()
+    revision = payload.get("demand_revision")
+    return row is not None and type(revision) is int and revision == row[0]
 
 
 def bind_booking_owner(conn, tenant_id, task_id, task, revision):

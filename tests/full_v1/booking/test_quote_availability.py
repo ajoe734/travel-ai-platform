@@ -47,10 +47,12 @@ def storage(monkeypatch):
 
 
 def accept(catalog, key, party=2, **kw):
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = (1,)  # 案件的現行需求版本
     return service.FulfillmentService(Mock(), catalog=catalog).accept_order(
-        Mock(), tenant_id=TENANT, case_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
+        conn, tenant_id=TENANT, case_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
         product_id=key, party_size=party, principal={"actor_kind": "CUSTOMER", "actor_id": TENANT},
-        decision_expires_at=EXPIRES_AT, now=NOW, **kw,
+        decision_expires_at=EXPIRES_AT, now=NOW, expected_demand_revision=1, **kw,
     )
 
 

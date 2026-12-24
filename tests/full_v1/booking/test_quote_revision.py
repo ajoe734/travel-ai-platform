@@ -62,7 +62,7 @@ def make_pending_booking(monkeypatch):
     receipts.fetchall.return_value = []  # 非渠道任務沒有主線受理事件
     conn.execute.side_effect = query
     owner = MagicMock()
-    owner.fetchone.return_value = (1,)
+    owner.fetchone.return_value = (1,)  # 案件的現行需求版本
     records = conn.execute.return_value
     records.fetchone.return_value = None  # 無撤回紀錄
     source = ExperienceReservationMock({ORIGINAL.session_id: ORIGINAL.availability}, account=account(TENANT))
@@ -84,7 +84,7 @@ def make_pending_booking(monkeypatch):
         conn, tenant_id=TENANT, case_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac",
         product_id=ORIGINAL.session_id, party_size=ORIGINAL.party_size,
         principal=ACTOR,
-        decision_expires_at=EXPIRES_AT, now="2026-12-01T00:00:00Z",
+        decision_expires_at=EXPIRES_AT, now="2026-12-01T00:00:00Z", expected_demand_revision=1,
     )
     pending = dict(decision.call_args.kwargs, status="PENDING")
     read_decision = Mock(return_value=pending)
@@ -297,7 +297,7 @@ def test_revision_withdraws_previous_intent(booking, name, monkeypatch):
     result = svc.revise_booking(
         conn, tenant_id=TENANT, work_id=task["work_id"], task_id=task["id"],
         product_id=revised.session_id, party_size=revised.party_size, principal=ACTOR,
-        decision_expires_at=EXPIRES_AT, now=case.now,
+        decision_expires_at=EXPIRES_AT, now=case.now, expected_demand_revision=1,
     )
     assert revoke.call_args.kwargs["approval_id"] == record["approval_id"]
     assert record == original

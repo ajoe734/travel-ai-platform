@@ -69,6 +69,7 @@ def test_other_customer_leaves_decision_pending(conn, tenant_a, case_factory, fu
             conn, tenant_id=tenant_a, case_id=case_id, product_id=SESSION_ID, party_size=1,
             principal={"actor_kind": "CUSTOMER", "actor_id": str(uuid4())},
             decision_expires_at="2026-12-01T01:00:00+00:00", now="2026-12-01T00:00:00+00:00",
+            expected_demand_revision=1,
         )
     with db.tenant_transaction(conn, tenant_a):
         with pytest.raises(WorkPhaseMismatchError, match="booking subject"):
@@ -216,7 +217,7 @@ def test_competing_customer_confirmations_create_one_root(conn, tenant_a, case_f
     with db.tenant_transaction(conn, tenant_a):
         accepted = fulfillment.accept_order(
             conn, tenant_id=tenant_a, case_id=case, product_id=SESSION_ID, party_size=2, principal=customer,
-            decision_expires_at=synthetic_booking_expiry(fulfillment.catalog), now=now,
+            decision_expires_at=synthetic_booking_expiry(fulfillment.catalog), now=now, expected_demand_revision=1,
         )
         authority = SyntheticBookingAuthority(conn, tenant_a, accepted, "confirmation-race", one_off=True)
     fulfillment._authority_factory = lambda conn, tenant: authority
