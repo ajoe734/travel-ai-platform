@@ -48,13 +48,48 @@
 ## 3. 憑證管理與輪替（不影響即時交易）
 
 - 所有密碼、加密金鑰（`RAGFLOW_CONNECTOR_KEY`）與 API key 均存放於 GCP Secret Manager，**嚴禁**寫入 Git、前端、模型 prompt 或日誌。
-- **`RAGFLOW_CONNECTOR_KEY` 只加密資料來源連接器的憑證**，不加密文件、索引或資料庫的其他內容。這些內容的靜態加密須由磁碟或 CMEK 提供。
-- **`RAGFLOW_CRYPTO_KEY` 沒有作用。** `v1.1.0` 不讀取 `RAGFLOW_CRYPTO_ENABLED`、`RAGFLOW_CRYPTO_ALGORITHM` 與 `RAGFLOW_CRYPTO_KEY`。基礎部署檔仍要求填值，不得據此認定資料已加密。查證依據見[專屬租戶實測](../verification/ragflow-live/README.md#兩個專屬租戶同時在線voice-e2e-travel-01-dev-47)。
-- `RAGFLOW_API_KEY` 建議每 90 天輪替：
-  1. 在目標 RAGFlow 實例建立新 API key 並寫入 Secret Manager 新版本。
-  2. 更新同一個不可變實體端點列之 `ragflow_tenant_dataset.credential_ref`（或重新載入對應環境 secret），驗證 `GET /api/v1/system/healthz` 與單筆探測檢索正常。
-  3. 觀察完成後撤銷舊 API key。
-  - 若需遷移至不同實體端點（`base_url`），**禁止**原地修改既有 `base_url`；須先將舊 mapping 設為 `active = false` 並另建新 `instance_id`／`base_url` mapping，以確保既有 `WITHDRAW_PENDING` 撤回與重試仍精準送往原實體端點。
+- **`RAGFLOW_CONNECTOR_KEY` 只加密資料來源連接器的憑證**，不加密文件、索引或資料庫的其他內容。文件與索引的靜態加密須由磁碟或 CMEK 提供，資料庫的其他內容也一樣。
+- **`RAGFLOW_CRYPTO_ENABLED`、`RAGFLOW_CRYPTO_ALGORITHM` 與 `RAGFLOW_CRYPTO_KEY` 已從部署檔移除。** `v1.1.0` 從不讀取這三個設定，也沒有用它們加密過任何資料，因此移除不影響既有資料，不需要解密、轉換或重建索引。舊 env 檔或 Secret Manager 若仍留有這些欄位，可直接刪除。查證依據見[專屬租戶實測](../verification/ragflow-live/README.md#金鑰設定的查證與修正)。
+- 以下兩種輪替互不相關，請分開執行：
+
+| | Travel 使用的 API key | `RAGFLOW_CONNECTOR_KEY` |
+| --- | --- | --- |
+| 新舊並存 | 可以 | **不可以** |
+| 停機 | 不需要 | 需要停止該實例的所有 `ragflow-api` |
+| 既有資料 | 不受影響 | 既有連接器憑證無法解密，須重新輸入 |
+
+依據為固定提交 `43ee1ef65c11b15f6979c7a487fed7cc47a3da98` 的原始碼。兩種輪替流程都尚未實機演練。
+
+### 輪替 API key
+
+`RAGFLOW_API_KEY` 建議每 90 天輪替。引擎把每個 API key 各存一列，[收到請求時以 key 查詢資料庫](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/api_token.go#L89)，所以新舊 key 可同時使用。每個引擎租戶[預設最多 16 個](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/api_token.go#L31)，達到上限時無法新增。
+
+1. 在目標 RAGFlow 實例建立新 API key 並寫入 Secret Manager 新版本。
+2. 更新同一個不可變實體端點列之 `ragflow_tenant_dataset.credential_ref`（或重新載入對應環境 secret），驗證 `GET /api/v1/system/healthz` 與單筆探測檢索正常。
+3. 觀察完成後撤銷舊 API key。須以建立該 key 的帳號刪除；[刪除條件包含使用者](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/api_token.go#L150)，不符時引擎不會回報錯誤。刪除後以舊 key 查詢，確認得到 HTTP 401。
+
+若需遷移至不同實體端點（`base_url`），**禁止**原地修改既有 `base_url`；須先將舊 mapping 設為 `active = false` 並另建新 `instance_id`／`base_url` mapping，以確保既有 `WITHDRAW_PENDING` 撤回與重試仍精準送往原實體端點。
+
+### 更換 `RAGFLOW_CONNECTOR_KEY`
+
+引擎的實際行為：
+
+- **只接受一把金鑰。** 引擎[只讀取這一個環境變數](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/common/connector_credentials.go#L44)，且值必須剛好解碼為 32 bytes。密文開頭只有[格式版本 `enc:v1:`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/common/connector_credentials.go#L33)，沒有金鑰識別，無法分辨由哪一把加密。
+- **不會重新加密。** 引擎的資料庫升級程式只處理明文憑證，[已加密的一律略過](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/connector_credentials_migration.go#L65)。
+- **啟動時不會發現金鑰換錯。** 啟動[只檢查格式](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/server/config/environments.go#L134)。讀取舊憑證時才回報 [`cannot decrypt connector credentials`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/common/connector_credentials.go#L40)，該連接器的[同步工作也會失敗](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/syncer/connector/builtin.go#L92)。
+- **可以直接覆寫。** 更新連接器時若附上新的 `config`，引擎[不會先解密舊值](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/connector.go#L1078)，因此金鑰遺失後仍可重新輸入。
+
+Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器。以 `GET /api/v1/connectors` 確認沒有連接器時，略過步驟 1 的設定紀錄與步驟 4。此清單[只列出目前帳號在目前租戶建立的連接器](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/dao/connector.go#L66)，每個帳號都要查。
+
+1. 更換前，逐一記下每個連接器的識別與 `config` 中憑證以外的設定，並備妥原始憑證。換金鑰後 `GET /api/v1/connectors/{connector_id}` 會失敗，無法再查出設定。此端點會回傳明文憑證，回應不得寫入日誌或工單。
+2. 停止該實例的**所有** `ragflow-api`。新舊金鑰的副本同時執行時，會各自寫入對方無法解密的憑證。
+3. 以 `openssl rand -base64 32` 產生新值並寫入 Secret Manager 新版本，再以新的環境變數**重新建立**容器。`docker compose restart` 不會套用新值。專屬租戶的新值不得與其他租戶相同。
+4. 對每個連接器以 `PATCH /api/v1/connectors/{connector_id}` 送出完整的 `config`，包括明文的 `credentials`。此操作會[整份取代 `config`](https://github.com/infiniflow/ragflow/blob/43ee1ef65c11b15f6979c7a487fed7cc47a3da98/internal/service/connector.go#L1103)，漏填的設定會遺失。也可以刪除後重新建立。
+5. 逐一查詢連接器，確認不再出現解密錯誤，並確認下一次同步成功。
+6. 還原更換前的資料庫備份時，需要當時的舊金鑰才能讀取其中的憑證。舊金鑰須保留到這些備份全部過期；若因外洩而更換，不應保留，還原後改為重新輸入憑證。
+
+### 對交易的影響
+
 - 輪替與故障期間，Travel 的即時訂位、報價、付款與退款 API **完全獨立運作**，不得受 RAGFlow 輪替或中斷影響。
 
 ## 4. TCO 規劃假設（非實測報價）
