@@ -26,6 +26,7 @@
 | [51475686422](https://github.com/ajoe734/travel-ai-platform/actions/runs/51475686422) | `264f24a` | 全部步驟通過，為 DEV-33 的修正後結果 |
 | [51539358235](https://github.com/ajoe734/travel-ai-platform/actions/runs/51539358235) | `ce5b93d` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-40` 執行。只加記引擎訊息與對照查詢、判定未修正，見[文件引擎停止時的判定](#文件引擎停止時的判定voice-e2e-travel-01-dev-40) |
 | [51541434917](https://github.com/ajoe734/travel-ai-platform/actions/runs/51541434917) | `2af91da` | 全部步驟通過，為 DEV-40 的修正後結果 |
+| [51549198154](https://github.com/ajoe734/travel-ai-platform/actions/runs/51549198154) | `9134d0a` | 全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-41` 執行。新增舊版清除、撤回逾時與上傳遭拒的演練，見[舊版清除、撤回逾時與上傳遭拒](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -102,7 +103,8 @@
 2. **`docker-compose.isolated.yml` 對宿主發布的 `9380` 連不上。** 實測 `published_port_reachable=false`。該檔只使用 `internal: true` 網路，研判是 Docker 不對這類網路發布連接埠。量測改以固定容器位址連線。正式部署前須決定 Travel API 的連線路徑。
    - 後續（DEV-33）：已修正，宿主可從 `127.0.0.1:9380` 連入，量測也改走此埠，見[下節](#連線路徑與重啟原因voice-e2e-travel-01-dev-33)。
 3. **更新後，舊版文件仍留在引擎內。** 平台不會引用，但 `sync_source_document` 不會自動刪除。依程式可另以 `withdraw_source_document(..., withdraw_governance=False)` 清除，本次未驗證。
-   - 後續（DEV-32）：已在隔離 PostgreSQL 以假引擎驗證，舊版刪除後新版仍可查詢。實機未執行此清除。
+   - 後續（DEV-32）：已在隔離 PostgreSQL 以假引擎驗證，舊版刪除後新版仍可查詢。
+   - 後續（DEV-41）：已在實機以此入口清除 3 份舊版，新版仍可引用，見[下文](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)。
 4. **還原舊備份會讓備份後才撤回的文件重新出現在引擎內。** 平台仍不引用，命中 0。依程式 `retry_pending_delete` 會因紀錄已是 `DELETED` 而略過，本次改用連接器的 `disable_and_delete_documents` 清除成功。還原後須對帳引擎端的多餘文件。
    - 後續（DEV-32）：已新增正式對帳入口並在實機清除成功，見下節。
 5. **引擎完全無回應時，每次查詢都等滿 5 秒。** 語音通話需要更短的逾時或熔斷。
@@ -142,7 +144,7 @@
 | 部分失敗可接續 | `test_deleted_reconcile_partial_failure_resumes_from_durable_state`、`test_lost_delete_response_converges_on_rerun`，PostgreSQL 同上 | 假引擎 |
 | 檢索阻擋、交易外 I/O、稽核 | 上述測試在每次外部請求時檢查連線閒置、`revoked_at` 與查詢命中 0；PostgreSQL 測試核對 `scope_event` | — |
 | 並行與權限 | `test_concurrent_deleted_reconcile_keeps_newer_result`、`test_deleted_reconcile_denies_other_tenant_and_non_manager`（PostgreSQL） | — |
-| 清除舊版 | `test_superseded_version_cleanup_keeps_current_version_searchable`（PostgreSQL），沿用 `withdraw_source_document(withdraw_governance=False)` | 實機未執行 |
+| 清除舊版 | `test_superseded_version_cleanup_keeps_current_version_searchable`（PostgreSQL），沿用 `withdraw_source_document(withdraw_governance=False)` | 本卡實機未執行，後由 [DEV-41](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41) 補驗 |
 
 `f2b0113` 的 [CI](https://github.com/ajoe734/travel-ai-platform/actions/runs/51455034062) 通過：一般測試 6,740 項、PostgreSQL 測試 1,382 項。之後的提交只改文件，最終候選以該 SHA 的 CI 為準。
 
@@ -201,7 +203,9 @@
 | `pytest tests/db -v`（含上述 PostgreSQL 測試檔） | hosted CI、PostgreSQL 16 | [run 51521408984](https://github.com/ajoe734/travel-ai-platform/actions/runs/51521408984)：3 項失敗、1,384 項通過 | [run 51521460645](https://github.com/ajoe734/travel-ai-platform/actions/runs/51521460645)：1,387 項通過，略過 0 |
 | `python3 scripts/validate_repository.py` | 本機 | 不適用 | 通過 |
 
-本機沒有 PostgreSQL，資料庫測試只在 hosted CI 執行。之後的提交只改本頁，最終候選以該 SHA 的 CI 為準。實機未製造上傳遭拒後撤回的情境。
+本機沒有 PostgreSQL，資料庫測試只在 hosted CI 執行。之後的提交只改本頁，最終候選以該 SHA 的 CI 為準。
+
+後續（DEV-41）：已在實機確認上傳遭拒後撤回可結案，見[下文](#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)。上傳結果不明（`DISPATCHING`、`UNKNOWN`）仍只有假引擎結果。
 
 ## 連線路徑與重啟原因（VOICE-E2E-TRAVEL-01-DEV-33）
 
@@ -335,6 +339,69 @@ Failed to start RAGFlow: initialize doc engine: failed to create doc engine: fai
 | 訊息遮蔽秘密、位址與識別碼後才截短 | `test_wire_facts_handles_error_bodies`、`test_engine_message_hides_addresses_and_ids`、`test_engine_message_redacts_before_truncating` | 通過 | 通過 |
 
 本機以 Python 3.12.3 執行 `tests/full_v1/source_context/test_ragflow_retrieval.py` 與 `tests/test_ragflow_live_measurement.py`：修正前 155 項中 2 項失敗，修正後 155 項通過。`python3 scripts/validate_repository.py` 通過。最終候選以該 SHA 的 CI 為準。
+
+## 舊版清除、撤回逾時與上傳遭拒（VOICE-E2E-TRAVEL-01-DEV-41）
+
+任務 `VOICE-E2E-TRAVEL-01-DEV-41`（Owner `Claude2`、Reviewer `Antigravity2`）補驗先前只有假引擎或合成伺服器結果的三種情境。成果接回原卡 `VOICE-E2E-TRAVEL-01`，由原卡在合併後更新缺件說明。
+
+**結果來自合成語料與拋棄式 GitHub 主機，不得登錄為 `ragflow_measurements`，也不是固定候選 `867d35bb` 的驗收證據。**
+
+- 執行：[run 51549198154](https://github.com/ajoe734/travel-ai-platform/actions/runs/51549198154)，手動觸發，SHA `9134d0ae975af67613fc2b7a5d2654b6e3c0cfbd`。這是量測所屬的最終程式版本，之後的提交只改文件。
+- 附件：`ragflow-live-51549198154-1`，SHA-256 `be71077007ac6d36ee37cb41a17c5fee5ba3336956e554f594d9f11eeba14dd2`，保留至 2027-03-24，未提交到 repo。
+- 九項必要結果全部通過，沒有未量測的項目。秘密掃描比對 14 項，命中 0。容器與磁碟區全數移除。
+
+### 實機結果
+
+三種情境都走正式入口，沒有發現產品缺陷，產品程式未修改。
+
+| 情境 | 步驟 | 引擎與紀錄的實際結果 |
+| --- | --- | --- |
+| 清除舊版，3 份文件 | 新版 `INDEXED` 且查詢已引用第 2 版後，對第 1 版呼叫 `withdraw_source_document(withdraw_governance=False)` | 清除前舊版仍在引擎內。清除後 3 份都回 `DELETED`／`OK`，引擎查無舊版，第 2 版仍為 `COMPLETED`。查詢仍引用第 2 版的新內容，舊版命中 0 |
+| 撤回逾時，1 份文件 | 暫停 `ragflow-api` 時撤回 | 等滿 30.0 秒後回 `DISABLE_FAILED:TIMEOUT`，紀錄為 `WITHDRAW_PENDING`，`retryable=true` |
+| | 恢復後、重試前查詢 | 文件仍在引擎內，但平台命中 0 |
+| | 呼叫 `retry_pending_delete` | 回 `DELETED`／`OK`，引擎查無文件，平台命中 0 |
+| 上傳遭拒，1 份 `.bin` 檔 | 經 `sync_source_document` 上傳 | 引擎拒收：`This type of file has not been supported yet!`，紀錄為 `upload_state='FAILED'` |
+| | 撤回 | 以 `UPLOAD_NEVER_ACCEPTED_CONFIRMED` 結案為 `DELETED` |
+
+「引擎查無文件」指引擎對該文件識別明確回覆 `you don't own the document`。逾時、授權或其他錯誤都不算。
+
+既有項目的檢查沒有刪除或放寬，本次結果如下：
+
+| 項目 | 結果 |
+| --- | --- |
+| 匯入、計分、隔離 | 通過，28 份文件全部索引完成，跨租戶命中 0 |
+| 撤回演練 | 通過，2 份文件，撤回後命中 0 |
+| 故障演練 | 通過，三種故障各 2 題 |
+| 還原演練 | 通過，25 份文件全數恢復，38 題排序無變動，跨租戶命中 0 |
+
+### 量測方式
+
+- 後兩種情境使用補充合成文件，內容寫在量測腳本內，不參與計分，並在還原演練前清除。`corpus.json` 與 `annotations.json` 未修改，雜湊記在附件的 `measurement.json`。
+- 新演練排在計分、延遲與隔離之後。
+- 三種情境都列入 `measurement.json` 的必要結果。檢查未通過、沒有樣本或步驟未執行時，整體為 `failed`。引擎若接受 `.bin` 檔，該項標為 `not_measured` 並單獨列出，整體同樣不算通過。
+
+### 限制
+
+- 30 秒是量測連接器設定的 `timeout_seconds`，正式預設為 10 秒。本次只證明逾時後的狀態與重試結果，不能用來決定時限。
+- 只測到停用請求逾時。刪除請求逾時、上傳逾時與建立 dataset 逾時都沒有實機量測。
+- 重試時文件仍在引擎內，所以 `REMOTE_DOCUMENT_ALREADY_ABSENT`（重試前文件已消失）只有離線測試，實機沒有出現。
+- 上傳遭拒只測不支援的副檔名。檔案過大等其他拒收原因，以及上傳結果不明（`DISPATCHING`、`UNKNOWN`）都沒有實機量測。
+- 三種情境的文件都很短，進入引擎的每份只有一個片段，且沒有並行操作。
+
+### 驗收對照
+
+「修正前」是以 `adfe5c7` 的量測腳本執行本卡的測試，「修正後」為 `9134d0a`。
+
+| 驗收項 | 離線測試 | 修正前 | 修正後 |
+| --- | --- | --- | --- |
+| 清除每一份舊版；清除不完整、新版遺失或沒有樣本時失敗；新版未索引完成時保留舊版 | `test_update_drill_clears_every_superseded_version`、`test_update_drill_rejects_incomplete_cleanup`、`test_update_drill_without_samples_fails`、`test_update_drill_keeps_old_version_until_new_one_is_indexed` | 失敗 | 通過 |
+| 撤回逾時後收斂，兩種收斂原因都接受；各項缺陷逐一判定失敗；發生例外時仍恢復引擎 | `test_withdrawal_timeout_drill_converges_after_recovery`、`test_withdrawal_timeout_drill_accepts_delete_that_already_took_effect`、`test_withdrawal_timeout_drill_rejects_each_defect`、`test_withdrawal_timeout_drill_always_resumes_the_engine` | 失敗 | 通過 |
+| 上傳遭拒後結案；各項缺陷逐一判定失敗；引擎接受檔案時標為未量測並清除 | `test_rejected_upload_drill_closes_the_record`、`test_rejected_upload_drill_rejects_each_defect`、`test_accepted_upload_is_reported_as_not_measured_and_removed` | 失敗 | 通過 |
+| 整體結果要求每一項都通過 | `test_overall_result_requires_every_drill` | 失敗 | 通過 |
+| 演練順序與補充文件不影響語料 | `test_new_drills_run_after_scored_phases_and_before_restore`、`test_supplementary_documents_stay_out_of_the_corpus` | 失敗 | 通過 |
+| 撤回與重試使用正式入口，引擎訊息遮蔽後才寫入 | `test_withdraw_and_retry_use_the_official_entry_points`、`test_ingest_records_the_engine_rejection_without_secrets` | 失敗 | 通過 |
+
+本機以 Python 3.12.3 執行 `pytest tests/test_ragflow_live_measurement.py`：修正前 165 項中 36 項失敗，修正後 165 項通過。離線測試使用假引擎，只驗證演練的判定；實機結果以上述 run 為準。`python3 scripts/validate_repository.py` 通過。最終候選以該 SHA 的 CI 為準。
 
 ## 驗收對照
 

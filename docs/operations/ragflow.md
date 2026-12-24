@@ -90,7 +90,7 @@
     - 上傳：紀錄為 `upload_state='UNKNOWN'`。以相同參數重跑 `sync_source_document`，它會先以檔名查詢引擎，不會再次上傳。
     - 撤回時的停用或刪除：紀錄維持 `WITHDRAW_PENDING`，檢索持續阻擋。以 `retry_pending_delete` 重跑，確認引擎查無文件後才會改為 `DELETED`。
     - 建立 dataset：先在引擎內確認是否已建立，再決定是否重試，以免重複建立。
-  - 以上行為只以本機合成伺服器驗證，尚未在正式環境或真實引擎上量測。
+  - 撤回時停用請求逾時，已在隔離主機以真實引擎確認：紀錄停在 `WITHDRAW_PENDING`，恢復後以 `retry_pending_delete` 收斂為 `DELETED`，見[量測紀錄](../verification/ragflow-live/README.md#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)。其他逾時情況只以本機合成伺服器驗證。正式環境都尚未量測。
 - **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，再以文件識別複查引擎確已查無文件，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
 - **撤回沒有文件識別的紀錄**：上傳遭拒或結果不明時，紀錄沒有 `ragflow_document_id`。撤回與 `retry_pending_delete` 會先以檔名查詢引擎一次，依回傳的 `reason` 處理：
   - `UPLOAD_NEVER_ACCEPTED_CONFIRMED`：上傳曾被引擎明確拒絕（`upload_state='FAILED'`），且引擎查無此檔名。已結案為 `DELETED`，不需處理。
@@ -131,7 +131,7 @@
 
 ## 6. 隔離主機實測
 
-[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與四項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與六項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
 
 2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
 
