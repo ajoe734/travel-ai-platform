@@ -1750,8 +1750,8 @@ def test_secrets_are_fresh_private_and_never_written_as_evidence(tmp_path):
 
 def test_engine_keys_decode_to_32_bytes():
     values = live.generate_secrets()
-    for name in ("RAGFLOW_CRYPTO_KEY", "RAGFLOW_CONNECTOR_KEY"):
-        assert len(b64decode(values[name], validate=True)) == 32
+    assert len(b64decode(values["RAGFLOW_CONNECTOR_KEY"], validate=True)) == 32
+    assert not any(name.startswith("RAGFLOW_CRYPTO") for name in values)
 
 
 def test_scan_removes_leaked_file_and_fails(tmp_path):
@@ -1824,6 +1824,35 @@ def test_network_checks_reject_each_exposure(change, failed):
     assert not live.network_checks(False, services, egress, live.SHARED_INSTANCE)["published_port_reachable"]
 
 
+def api_container(*extra):
+    """docker inspect 的 ragflow-api 與另一個服務。值都是合成秘密，不得出現在證據。"""
+    values = {"RAGFLOW_CONNECTOR_KEY": "synthetic-key==", "MYSQL_PASSWORD": "synthetic-password"}
+    env = [*(f"{name}={value}" for name, value in values.items()), *extra]
+    return [{"Config": {"Labels": {"com.docker.compose.service": name}, "Env": items}}
+            for name, items in (("mysql", ["RAGFLOW_CRYPTO_OF_ANOTHER_SERVICE=synthetic"]), ("ragflow-api", env))]
+
+
+@pytest.mark.parametrize("extra", [
+    (), ("RAGFLOW_CRYPTO_ENABLED=synthetic",), ("RAGFLOW_CRYPTO_ALGORITHM=synthetic",),
+    ("RAGFLOW_CRYPTO_KEY=synthetic=",), ("RAGFLOW_CRYPTO_KEY=",)])
+def test_environment_report_names_unread_settings_without_values(monkeypatch, extra):
+    monkeypatch.setattr(live, "project_containers", lambda _project: api_container(*extra))
+    report = live.environment_report("ragflow-live")
+    assert report["checks"] == {"api_has_no_ragflow_crypto_setting": not extra, "api_has_the_effective_key_setting": True}
+    assert report["result"] == ("failed" if extra else "passed")
+    assert report["variable_names"] == sorted(
+        ["MYSQL_PASSWORD", "RAGFLOW_CONNECTOR_KEY", *(item.split("=")[0] for item in extra)])
+    assert "synthetic" not in json.dumps(report)
+
+
+def test_environment_report_fails_when_the_environment_was_not_read(monkeypatch):
+    rows = api_container()
+    rows[1]["Config"]["Env"] = ["PATH=/usr/bin"]
+    monkeypatch.setattr(live, "project_containers", lambda _project: rows)
+    report = live.environment_report("ragflow-live")
+    assert report["result"] == "failed" and not report["checks"]["api_has_the_effective_key_setting"]
+
+
 DEDICATED_PORTS = {instance.slug: instance.port for instance in live.DEPLOYMENTS["dedicated"].values()}
 
 
@@ -1860,15 +1889,18 @@ def test_deployment_config_checks_reject_each_defect(change, failed):
     assert {name for name, ok in checks.items() if not ok} == failed
 
 
-@pytest.mark.parametrize("reachable,ready,restart_count,config_ok", [
-    (True, True, 0, True), (False, True, 0, True), (False, False, 0, True), (True, True, 8, True), (True, True, 0, False)])
-def test_start_requires_published_port_and_no_restart(tmp_path, monkeypatch, reachable, ready, restart_count, config_ok):
+@pytest.mark.parametrize("reachable,ready,restart_count,config_ok,extra", [
+    (True, True, 0, True, ()), (False, True, 0, True, ()), (False, False, 0, True, ()), (True, True, 8, True, ()),
+    (True, True, 0, False, ()), (True, True, 0, True, ("RAGFLOW_CRYPTO_KEY=synthetic",))])
+def test_start_requires_published_port_and_no_restart(
+        tmp_path, monkeypatch, reachable, ready, restart_count, config_ok, extra):
     monkeypatch.setattr(live, "require_hosted_runner", lambda: None)
     monkeypatch.setattr(live, "run", lambda *a, **k: "28.0.4")
     monkeypatch.setattr(live, "http_ok", lambda url: reachable)
     monkeypatch.setattr(live, "deployment_config", lambda state: live.verdict({"only_api_joins_host_network": config_ok}))
     _, services, egress = network_facts()
     monkeypatch.setattr(live, "container_facts", lambda _project: services)
+    monkeypatch.setattr(live, "project_containers", lambda _project: api_container(*extra))
     monkeypatch.setattr(live, "container_states", dict)
     monkeypatch.setattr(live, "egress_report", lambda _container: egress)
 
@@ -1882,7 +1914,9 @@ def test_start_requires_published_port_and_no_restart(tmp_path, monkeypatch, rea
     monkeypatch.setattr(live.Stack, "restart_evidence", lambda self, label: nullcontext(
         {"restart_count": restart_count, "observed_exits": restart_count}))
     code = live.main(["start", "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")])
-    assert code == (0 if reachable and ready and not restart_count and config_ok else 1)
+    assert code == (0 if reachable and ready and not restart_count and config_ok and not extra else 1)
+    if ready:
+        assert live.load_json(tmp_path / "e/environment.json")["result"] == ("failed" if extra else "passed")
     assert live.load_json(tmp_path / "e/startup.json")["published_port_reachable"] is reachable
 
 
@@ -2261,7 +2295,7 @@ def test_both_deployments_start_through_the_same_stack(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("defect,tenant", [
-    (None, None), *((defect, tenant) for defect in ("unreachable", "restarted", "exposed", "not_ready")
+    (None, None), *((defect, tenant) for defect in ("unreachable", "restarted", "exposed", "crypto_setting", "not_ready")
                     for tenant in DEDICATED)])
 def test_dedicated_start_requires_both_tenants_online_together(tmp_path, monkeypatch, defect, tenant):
     broken = DEDICATED.get(tenant)
@@ -2287,6 +2321,8 @@ def test_dedicated_start_requires_both_tenants_online_together(tmp_path, monkeyp
             raise live.MeasurementError("未就緒")
 
     monkeypatch.setattr(live, "container_facts", container_facts)
+    monkeypatch.setattr(live, "project_containers", lambda project: api_container(
+        *(["RAGFLOW_CRYPTO_KEY=synthetic"] if defect == "crypto_setting" and project == broken.project else [])))
     monkeypatch.setattr(live.Stack, "engine", lambda self, *args, **k: log.append((args[0], self.instance.slug)) or "")
     monkeypatch.setattr(live.Stack, "support", lambda self, *args: "")
     monkeypatch.setattr(live.Stack, "embedding", lambda self, *args: log.append((args[0], "embedding")))
@@ -2345,7 +2381,7 @@ def test_secrets_of_every_tenant_are_independent_and_scanned(tmp_path):
     report = live.load_json(current.evidence / "secret-scan.json")
     assert report["leaked_files"] == ["dirty-0.json", "dirty-1.json"]
     assert report["compared_by_source"] == {
-        "secrets.json": 11, "tenant-alpha/secrets.json": 12, "tenant-beta/secrets.json": 12}
+        "secrets.json": 10, "tenant-alpha/secrets.json": 11, "tenant-beta/secrets.json": 11}
 
 
 def test_travel_uses_the_endpoint_and_key_of_each_tenant(tmp_path, corpus):

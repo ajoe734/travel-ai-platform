@@ -40,8 +40,13 @@
   "credential_rotation": {
     "secret_store": "GCP Secret Manager",
     "ragflow_api_key_cadence_days": 90,
-    "encryption_keys": ["RAGFLOW_CRYPTO_KEY", "RAGFLOW_CONNECTOR_KEY"],
-    "strategy": "Dual-key overlap or staged rollout; Travel live booking/payment/refund APIs remain isolated and unaffected during rotation"
+    "encryption_keys": ["RAGFLOW_CONNECTOR_KEY"],
+    "strategy": {
+      "ragflow_api_key": "Overlap supported: the engine accepts several API keys at once. Create the new key, switch Travel, then delete the old key.",
+      "ragflow_connector_key": "No overlap: the engine reads a single key and never re-encrypts stored values. Stop every ragflow-api replica, replace the key, start again, then re-enter the credentials of every data source connector.",
+      "source_evidence": "docs/operations/ragflow.md section 3 (commit 43ee1ef65c11b15f6979c7a487fed7cc47a3da98, read from source; rotation not exercised live)",
+      "travel_impact": "Travel live booking/payment/refund APIs remain isolated and unaffected during rotation"
+    }
   },
   "tco_assumptions_monthly_usd": {
     "disclaimer": "Planning assumptions only — NOT GCP quotes, billing records, or measured workload cost.",

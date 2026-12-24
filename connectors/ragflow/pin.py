@@ -376,7 +376,7 @@ _REQUIRED_DEDICATED_VOLUMES = (
     "kvrocks_data",
     "nats_data",
 )
-# v1.1.0 只從環境變數讀取秘密，專屬租戶之間每一項都必須不同。RAGFLOW_CRYPTO_KEY 不在此列，引擎不讀取它。
+# v1.1.0 只從環境變數讀取秘密，專屬租戶之間每一項都必須不同。
 DEDICATED_SECRET_ENV = (
     "MYSQL_PASSWORD",
     "OPENSEARCH_PASSWORD",
