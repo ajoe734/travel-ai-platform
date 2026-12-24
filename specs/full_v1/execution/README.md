@@ -590,3 +590,14 @@ Linux、Python 3.12.3、pytest 8.3.4。本機以
 `pytest tests/db -v` 驗證。最終候選完整 SHA、同版 CI、各項命令及結果記於
 [PR #361](https://github.com/ajoe734/travel-ai-platform/pull/361)。
 僅合成渠道證據與模擬外部來源，未跑真實供應商、電話、模型、金流、瀏覽器或部署。
+
+### ReadTools 的知識判定（VOICE-E2E-TRAVEL-01-DEV-42）
+
+`ReadTools` 把同一個 `deadline` 交給檢索與 `judge_evidence`。兩者送出前都重驗渠道、grant 與來源快照，
+因此檢索期間撤權時，旅客問題與片段不會送往判定模型。判定期間不持有資料庫交易。
+
+檢索回應抵達時截止點已過，仍重讀來源並完成核對，但不再送出判定，結果為 UNKNOWN。
+此前這種情況會回 FOUND，現在沒有經過判定，不能視為有答案。
+
+判定契約、限制與測試見[知識工具契約](../source_context/knowledge.md#結果及引用)。
+真實模型與判定品質未驗，原卡為 VOICE-E2E-TRAVEL-01。
