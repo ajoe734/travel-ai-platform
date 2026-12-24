@@ -393,12 +393,10 @@ class DrillTravel:
         status = self.faults.get("status_after_retry" if retried else "status_before_retry", "FOUND")
         if self.paused or ("ready" in self.log and status == "UNKNOWN"):
             return {"status": "UNKNOWN", "reason_code": "RAGFLOW_TIMEOUT", "hits": []}
-        current = {}
-        for (key, revision), row in self.records.items():
-            visible = row["index_state"] == "INDEXED" or key in self.faults.get(
-                "cited_after_retry" if retried else "cited_after_withdrawal", ())
-            if visible and self.documents[key]["tenant"] == tenant:
-                current[key] = max(revision, current.get(key, 0))
+        forced = self.faults.get("cited_after_retry" if retried else "cited_after_withdrawal", ())
+        latest = {key: revision for key, revision in sorted(self.records) if self.documents[key]["tenant"] == tenant}
+        current = {key: revision for key, revision in latest.items()
+                   if self.records[key, revision]["index_state"] == "INDEXED" or key in forced}
         for key in self.faults.get("old_version_after_cleanup", ()):
             if self.records[key, 1]["index_state"] == "DELETED":
                 current[key] = 1
@@ -408,6 +406,7 @@ class DrillTravel:
 
     def ingest(self, document, *, revision=1, before_sync=None):
         key = document["key"], revision
+        self.records[key] = {"upload_state": "DISPATCHING", "index_state": "LAGGING"}
         if before_sync:
             before_sync()
         row = {"index_lag_ms": 1.0, "index_state": "INDEXED", "sync_status": "SUCCEEDED", "sync_reason": "OK",

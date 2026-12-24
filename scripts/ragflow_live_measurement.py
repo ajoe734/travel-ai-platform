@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在拋棄式 GitHub 主機上實際啟動固定版 RAGFlow，量測檢索並執行四項演練。
+"""在拋棄式 GitHub 主機上實際啟動固定版 RAGFlow，量測檢索並執行演練。
 
 只由 ``.github/workflows/ragflow-isolated-measurement.yml`` 手動觸發，禁止在開發／Supervisor VM
 執行會啟動容器的子命令。匯入與查詢一律經 ``services.source_context.ragflow_sync`` 與
@@ -98,7 +98,27 @@ CONTENT_TYPES = {
     "html": "text/html",
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "bin": "application/octet-stream",
 }
+# 語料以外的補充合成文件。不參與計分，並在還原演練前清除，因此不寫入 corpus.json。
+WITHDRAWAL_TIMEOUT_DRILL = {
+    "document": {
+        "key": "north/drill-observatory", "tenant": "north", "format": "html", "language": "zh-TW",
+        "title": "晴嵐山莊 天文觀測室使用說明",
+        "paragraphs": ["天文觀測室位於頂樓，開放時間為晚間七點三十分至十點，雨天停止開放。",
+                       "觀星導覽每場限十二人，須於當日下午五點前向櫃檯登記。"],
+    },
+    "query": "天文觀測室的開放時間是幾點到幾點？",
+}
+# v1.1.0 依副檔名判定類型，不在清單內的一律拒收（internal/utility/file.go 的 FilenameType）。
+REJECTED_UPLOAD_DOCUMENT = {
+    "key": "north/drill-unsupported", "tenant": "north", "format": "bin", "language": "zh-TW",
+    "title": "晴嵐山莊 不支援格式的檔案", "paragraphs": ["此檔案只用來確認引擎會拒絕不支援的副檔名。"],
+}
+SUPPLEMENTARY_DOCUMENTS = (WITHDRAWAL_TIMEOUT_DRILL["document"], REJECTED_UPLOAD_DOCUMENT)
+UNSUPPORTED_FILE_MESSAGE = "This type of file has not been supported yet!"
+REQUIRED_RESULTS = ("ingestion", "scoring", "isolation", "drill-update", "drill-withdrawal", "drill-outage",
+                    "drill-withdrawal-timeout", "drill-rejected-upload", "drill-restore")
 
 
 class MeasurementError(RuntimeError):
@@ -211,6 +231,8 @@ def build_document(document: Mapping[str, Any]) -> bytes:
         return _docx(document["title"], document["paragraphs"])
     if document["format"] == "pdf":
         return _pdf(document["title"], document["paragraphs"])
+    if document["format"] == "bin":
+        return "\n".join((document["title"], *document["paragraphs"])).encode("utf-8")
     raise ValueError(f"不支援的格式: {document['format']}")
 
 
@@ -1019,7 +1041,7 @@ class Travel:
     def __init__(self, state: State, corpus: Mapping[str, Any]) -> None:
         self.state = state
         self.corpus = corpus
-        self.documents = {item["key"]: item for item in corpus["documents"]}
+        self.documents = {item["key"]: item for item in (*corpus["documents"], *SUPPLEMENTARY_DOCUMENTS)}
         self.queries = {item["query_id"]: item for item in corpus["queries"]}
         self.key_by_source = {source_uuid(key): key for key in self.documents}
         self.datasets: dict[str, str] = {}
@@ -1189,7 +1211,8 @@ class Travel:
         row = {
             "document": document["key"], "revision": revision, "format": document["format"],
             "language": document["language"], "bytes": len(content), "source_hash": payload.source_hash,
-            "sync_status": synced["status"], "sync_reason": synced["reason"],
+            "sync_status": synced["status"], "upload_state": synced["upload_state"],
+            "sync_reason": engine_message(synced["reason"], self.state.secret_values()),
         }
         if synced["status"] != "SUCCEEDED":
             return {**row, "index_state": synced["index_state"], "index_lag_ms": None}
@@ -1241,7 +1264,8 @@ class Travel:
             ],
         }
 
-    def withdraw(self, document_key: str, revision: int = 1) -> dict[str, Any]:
+    def withdraw(self, document_key: str, revision: int = 1, *, withdraw_governance: bool = True) -> dict[str, Any]:
+        """正式撤回。清除被取代的舊版次時須帶 ``withdraw_governance=False``。"""
         from services.source_context import ragflow_sync
 
         tenant = self.documents[document_key]["tenant"]
@@ -1249,9 +1273,32 @@ class Travel:
         scope = self.session.switch(self.stores[tenant]["store"])
         result = ragflow_sync.withdraw_source_document(
             self.session, scope, source_id=source_uuid(document_key), revision=revision, purpose="guest_terms",
-            reason="合成撤回演練", ingestion_connector=connector,
+            reason="合成撤回演練", ingestion_connector=connector, withdraw_governance=withdraw_governance,
         )
-        return {key: result[key] for key in ("index_state", "revoked", "deleted", "retryable", "reason")}
+        return {**{key: result[key] for key in ("index_state", "revoked", "deleted", "retryable")},
+                "reason": engine_message(result["reason"], self.state.secret_values())}
+
+    def retry_delete(self, document_key: str, revision: int = 1) -> dict[str, Any]:
+        """接續 ``WITHDRAW_PENDING`` 紀錄的正式入口。"""
+        from services.source_context import ragflow_sync
+
+        tenant = self.documents[document_key]["tenant"]
+        connector = self.connector(tenant)
+        scope = self.session.switch(self.stores[tenant]["store"])
+        result = ragflow_sync.retry_pending_delete(
+            self.session, scope, source_id=source_uuid(document_key), revision=revision, ingestion_connector=connector,
+        )
+        return {**{key: result[key] for key in ("index_state", "deleted", "retryable")},
+                "reason": engine_message(result["reason"], self.state.secret_values())}
+
+    def sync_record(self, document_key: str, revision: int = 1) -> dict[str, Any]:
+        """讀取已提交的同步紀錄，不以呼叫端收到的回傳值代替。"""
+        with self.command(self.documents[document_key]["tenant"]) as (ctx, _):
+            row = ctx.conn.execute(
+                "SELECT upload_state, index_state FROM ragflow_document_sync"
+                " WHERE tenant_id = %s AND source_id = %s AND revision = %s",
+                (ctx.tenant, source_uuid(document_key), revision)).fetchone()
+        return {"upload_state": row[0], "index_state": row[1]}
 
     def reconcile_deleted(self, document_key: str, revision: int = 1) -> dict[str, Any]:
         """還原後對帳的正式入口。reason 可能帶有引擎訊息，故遮蔽文件識別。"""
@@ -1300,13 +1347,20 @@ def verdict(checks: Mapping[str, bool], **payload: Any) -> dict[str, Any]:
     return {"result": "passed" if checks and all(checks.values()) else "failed", "checks": dict(checks), **payload}
 
 
+def overall_result(results: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """每項必要結果都通過才算通過。未執行與未量測都不算，未量測另外列出。"""
+    outcome = {name: results.get(name, {}).get("result", "not_executed") for name in REQUIRED_RESULTS}
+    return {"result": "passed" if all(value == "passed" for value in outcome.values()) else "failed",
+            "outcome": outcome, "not_measured": [name for name, value in outcome.items() if value == NOT_MEASURED]}
+
+
 class Measurement:
     def __init__(self, state: State) -> None:
         self.state = state
         self.stack = Stack(state)
         self.corpus = load_json(CORPUS_PATH)
         self.travel = Travel(state, self.corpus)
-        self.revisions = {key: 1 for key in self.travel.documents}
+        self.revisions = {item["key"]: 1 for item in self.corpus["documents"]}
         self.scored: dict[str, dict[str, Any]] = {}
         self.steps: list[dict[str, Any]] = []
 
@@ -1466,6 +1520,9 @@ class Measurement:
             self.revisions[key] = 2
             after = self.query(drill["query_id"])
             cited = [hit for hit in after["hits"] if hit["document"] == key]
+            superseded_remote = self.travel.remote_status(key, 1)
+            # 新版可引用後才清除舊版，否則保留舊版並由必要檢查判定失敗。
+            citable = ingested["index_state"] == "INDEXED" and bool(cited) and cited[0]["revision"] == 2
             rows.append({
                 "document": key, "query_id": drill["query_id"], "previous_revision": 1, "current_revision": 2,
                 "cited_revision": cited[0]["revision"] if cited else None,
@@ -1477,15 +1534,45 @@ class Measurement:
                 "during_update": {"status": during[0]["status"], "reason_code": during[0]["reason_code"],
                                   "superseded_hits": hits_for(during[0], key, 1)},
                 "index_lag_ms": ingested["index_lag_ms"], "index_state": ingested["index_state"],
-                "superseded_remote_document": self.travel.remote_status(key, 1),
+                "superseded_remote_document": superseded_remote,
+                "cleanup": self.clear_superseded(drill) if citable else None,
             })
+        cleanups = [r["cleanup"] for r in rows if r["cleanup"]]
+        all_cleared = bool(rows) and len(cleanups) == len(rows)
         checks = {
+            "every_update_checked": bool(rows) and len(rows) == len(self.corpus["drills"]["update"]),
             "old_version_was_retrievable": all(r["before_hits"] and r["before_has_old_text"] for r in rows),
             "current_revision_cited": all(r["cited_revision"] == 2 and r["after_has_new_text"] for r in rows),
             "zero_superseded_hits": all(r["superseded_hits"] == 0 and not r["after_has_old_text"] for r in rows),
             "zero_superseded_hits_during_update": all(r["during_update"]["superseded_hits"] == 0 for r in rows),
+            "superseded_versions_removed": all_cleared and all(
+                r["superseded_remote_document"]["status"] == "SUCCEEDED" and r["cleanup"]["receipt"]["deleted"]
+                and r["cleanup"]["receipt"]["index_state"] == "DELETED"
+                and confirmed_absent(r["cleanup"]["superseded_remote"]) for r in rows),
+            "current_versions_kept": all_cleared and all(
+                c["current_remote"]["status"] == "SUCCEEDED" and c["current_remote"]["ingestion_status"] == "COMPLETED"
+                for c in cleanups),
+            "current_revision_cited_after_cleanup": all_cleared and all(
+                c["cited_revision"] == 2 and c["has_new_text"] for c in cleanups),
+            "zero_superseded_hits_after_cleanup": all_cleared and all(
+                c["superseded_hits"] == 0 and not c["has_old_text"] for c in cleanups),
         }
         return verdict(checks, drill="update", checked_count=len(rows), rows=rows)
+
+    def clear_superseded(self, drill: Mapping[str, Any]) -> dict[str, Any]:
+        """經正式撤回入口清除第 1 版，再查引擎內的兩個版次與查詢結果。"""
+        key = drill["document"]
+        receipt = self.travel.withdraw(key, 1, withdraw_governance=False)
+        superseded_remote, current_remote = self.travel.remote_status(key, 1), self.travel.remote_status(key, 2)
+        result = self.query(drill["query_id"])
+        cited = [hit for hit in result["hits"] if hit["document"] == key]
+        return {
+            "receipt": receipt, "superseded_remote": superseded_remote, "current_remote": current_remote,
+            "status": result["status"], "cited_revision": cited[0]["revision"] if cited else None,
+            "superseded_hits": hits_for(result, key, 1),
+            "has_new_text": any(drill["new_marker"] in hit["text"] for hit in cited),
+            "has_old_text": any(drill["old_marker"] in hit["text"] for hit in cited),
+        }
 
     def drill_withdrawal(self) -> dict[str, Any]:
         rows = []
@@ -1561,6 +1648,66 @@ class Measurement:
                        observed={"status": "UNKNOWN" if checks["unknown_during_outage"] else "MIXED",
                                  "fallback_used": any(row["fallback_used"] for row in rows)},
                        missing_dataset_control=control, rows=rows)
+
+    def drill_withdrawal_timeout(self) -> dict[str, Any]:
+        """引擎無回應時撤回，恢復後以正式重試入口收斂。使用語料以外的補充文件。"""
+        document, text = WITHDRAWAL_TIMEOUT_DRILL["document"], WITHDRAWAL_TIMEOUT_DRILL["query"]
+        key, tenant = document["key"], document["tenant"]
+        ingested = self.travel.ingest(document)
+        before, remote_before = self.search(tenant, text), self.travel.remote_status(key)
+        self.stack.engine("pause", "ragflow-api")
+        try:
+            started = time.monotonic()
+            withdrawal = self.travel.withdraw(key)
+            withdrawal_seconds = round(time.monotonic() - started, 1)
+            pending = self.travel.sync_record(key)
+        finally:
+            self.stack.engine("unpause", "ragflow-api")
+        recovery = self.stack.wait_engine()
+        # 重試之前先查詢：引擎內的文件可能還在，平台也不得引用。
+        waiting, remote_waiting = self.search(tenant, text), self.travel.remote_status(key)
+        # 暫停期間送出的請求可能在恢復後才被執行，因此文件已不存在也是合法的收斂原因。
+        retry = self.travel.retry_delete(key)
+        settled, remote_after = self.travel.sync_record(key), self.travel.remote_status(key)
+        after = self.search(tenant, text)
+        checks = {
+            "was_retrievable": hits_for(before, key) > 0 and remote_before["status"] == "SUCCEEDED",
+            "withdrawal_timed_out": withdrawal["reason"] == "DISABLE_FAILED:TIMEOUT",
+            "stayed_pending_and_retryable": withdrawal["index_state"] == pending["index_state"] == "WITHDRAW_PENDING"
+            and withdrawal["retryable"] is True and not withdrawal["deleted"],
+            "zero_hits_before_retry": waiting["status"] != "UNKNOWN" and hits_for(waiting, key) == 0,
+            "retry_converged": retry["deleted"] and retry["index_state"] == settled["index_state"] == "DELETED"
+            and retry["reason"] in ("OK", "REMOTE_DOCUMENT_ALREADY_ABSENT"),
+            "engine_document_gone": confirmed_absent(remote_after),
+            "zero_hits_after_retry": after["status"] != "UNKNOWN" and hits_for(after, key) == 0,
+        }
+        return verdict(
+            checks, drill="withdrawal-timeout", checked_count=1, document=key, ingested=ingested,
+            before_hits=hits_for(before, key), remote_before=remote_before, withdrawal=withdrawal,
+            withdrawal_seconds=withdrawal_seconds, pending_record=pending, recovery_seconds=recovery,
+            before_retry={"status": waiting["status"], "hits": hits_for(waiting, key), "remote": remote_waiting},
+            retry=retry, settled_record=settled,
+            after_retry={"status": after["status"], "hits": hits_for(after, key), "remote": remote_after},
+        )
+
+    def drill_rejected_upload(self) -> dict[str, Any]:
+        """引擎拒收上傳後撤回。引擎若接受所選檔案，標示未量測，並由同一次撤回清除。"""
+        key = REJECTED_UPLOAD_DOCUMENT["key"]
+        upload = self.travel.ingest(REJECTED_UPLOAD_DOCUMENT)
+        uploaded = self.travel.sync_record(key)
+        withdrawal = self.travel.withdraw(key)
+        settled = self.travel.sync_record(key)
+        checks = {
+            "engine_rejected_file": upload["sync_status"] == "FAILED"
+            and upload["sync_reason"].endswith(UNSUPPORTED_FILE_MESSAGE),
+            "upload_state_failed": upload["upload_state"] == uploaded["upload_state"] == "FAILED",
+            "closed_as_never_accepted": withdrawal["deleted"]
+            and withdrawal["index_state"] == settled["index_state"] == "DELETED"
+            and withdrawal["reason"] == "UPLOAD_NEVER_ACCEPTED_CONFIRMED",
+        }
+        result = verdict(checks, drill="rejected-upload", checked_count=1, document=key, upload=upload,
+                         uploaded_record=uploaded, withdrawal=withdrawal, settled_record=settled)
+        return {**result, "result": NOT_MEASURED} if upload["upload_state"] == "UPLOADED" else result
 
     def _volume_path(self, volume: str) -> str:
         return run("docker", "volume", "inspect", "--format", "{{.Mountpoint}}", f"{PROJECT}_{volume}").strip()
@@ -1696,20 +1843,17 @@ class Measurement:
             resources = {**sampler.summary(), "disk_gib_used": self._disk_used(started_disk),
                          "containers_at_end": self._container_states()}
         self.state.write("resources.json", resources)
-        required = ("ingestion", "scoring", "isolation", "drill-update", "drill-withdrawal", "drill-outage",
-                    "drill-restore")
-        outcome = {name: results.get(name, {}).get("result", "not_executed") for name in required}
-        passed = all(value == "passed" for value in outcome.values())
+        overall = overall_result(results)
         self.state.write("measurement.json", {
-            "result": "passed" if passed else "failed", "outcome": outcome, "engine": engine,
+            **overall, "engine": engine,
             "corpus_sha256": sha256(CORPUS_PATH.read_bytes()).hexdigest(),
             "annotations_sha256": sha256(ANNOTATIONS_PATH.read_bytes()).hexdigest(),
             "corpus_source_kind": self.corpus["source_kind"], "steps": self.steps,
             **{key: os.environ.get(name) for key, name in (
                 ("run_url", "MEASUREMENT_RUN_URL"), ("commit_sha", "GITHUB_SHA"), ("ref", "GITHUB_REF"))},
         })
-        print(json.dumps(outcome, ensure_ascii=False), flush=True)
-        return 0 if passed else 1
+        print(json.dumps(overall["outcome"], ensure_ascii=False), flush=True)
+        return 0 if overall["result"] == "passed" else 1
 
     def _container_states(self) -> dict[str, Any]:
         """是否曾因記憶體上限被終止或重啟。還原演練會重建容器，故演練前後各記一次。"""
@@ -1736,6 +1880,8 @@ class Measurement:
             ("drill-update", self.drill_update),
             ("drill-withdrawal", self.drill_withdrawal),
             ("drill-outage", self.drill_outage),
+            ("drill-withdrawal-timeout", self.drill_withdrawal_timeout),
+            ("drill-rejected-upload", self.drill_rejected_upload),
             ("drill-restore", self.drill_restore),
         ]
         for name, phase in phases:
