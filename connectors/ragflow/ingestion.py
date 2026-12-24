@@ -2,6 +2,7 @@
 
 對應 ``RAG-ENGINE-01``（``[dataset_isolation]``、UCV-09、ADR 0008）：
 - ``POST /api/v1/datasets``（``parse_type: 1``，不使用 1.x 已拒收之建立期 ``chunk_method``）
+- ``GET /api/v1/datasets?name={name}``（建立回應遺失後依完整名稱唯讀查詢）
 - ``POST /api/v1/datasets/{dataset_id}/documents``（``type=local`` multipart / ``type=web`` 防 SSRF）
 - ``PATCH /api/v1/datasets/{dataset_id}/documents/{document_id}``（``meta_fields``、``enabled``）
 - ``GET /api/v1/datasets/{dataset_id}/documents?id={document_id}``（索引狀態輪詢）
@@ -97,6 +98,8 @@ _INGESTION_STATUS_TO_INDEX_STATE: dict[str, str] = {
     "FAILED": "FAILED",
 }
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+# v1.1.0 接受的單頁上限（internal/common/pagination.go 的 MaxPageSize）。
+_DATASET_PAGE_SIZE = 100
 
 
 @dataclass(frozen=True)
@@ -610,6 +613,77 @@ class RagflowIngestionConnector(Connector):
                 "parser_id": parser_id,
             },
         )
+
+    def find_datasets_by_name(self, name: str) -> SyncOperationResult:
+        """依完整名稱查詢 dataset（唯讀），供建立回應遺失後確認引擎是否已建立。
+
+        只有 ``SUCCEEDED`` 是確定的答案，``reason`` 為 ``DATASET_FOUND``、``DATASET_NAME_AMBIGUOUS`` 或
+        ``DATASET_NOT_FOUND``。其他狀態都表示查詢未確認，不得當成查無。
+        共用實例的 API key 看得到其他租戶的 dataset，且引擎比對名稱不分大小寫，因此名稱不完全相同的項目一律捨棄。
+        """
+        self._require_sync_capability()
+        clean_name = _require_non_empty(name, "name")
+        query = urlencode({"name": clean_name, "page": 1, "page_size": _DATASET_PAGE_SIZE})
+        result = self._send_json("GET", f"/api/v1/datasets?{query}")
+        if result.status != "SUCCEEDED":
+            return result
+
+        def unconfirmed(reason: str) -> SyncOperationResult:
+            return SyncOperationResult("UNKNOWN", reason, True, http_status=result.http_status)
+
+        rows = result.data.get("raw_data")
+        if not isinstance(rows, list):
+            return unconfirmed("INVALID_DATASET_LIST")
+        if len(rows) >= _DATASET_PAGE_SIZE:
+            return unconfirmed("INCOMPLETE_DATASET_LIST")
+        datasets: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, Mapping) or not isinstance(row.get("name"), str):
+                return unconfirmed("INVALID_DATASET_ROW")
+            if row["name"] != clean_name:
+                continue
+            dataset_id, model, documents = (row.get(key) for key in ("id", "embedding_model", "document_count"))
+            if (
+                not isinstance(dataset_id, str)
+                or not dataset_id.strip()
+                or not isinstance(model, str)
+                or type(documents) is not int
+                or documents < 0
+            ):
+                return unconfirmed("INVALID_DATASET_ROW")
+            datasets.append(
+                {"dataset_id": dataset_id, "name": clean_name, "embedding_model": model, "document_count": documents}
+            )
+        if len(datasets) > 1:
+            reason = "DATASET_NAME_AMBIGUOUS"
+        else:
+            reason = "DATASET_FOUND" if datasets else "DATASET_NOT_FOUND"
+        return SyncOperationResult(
+            "SUCCEEDED", reason, False, data={"datasets": datasets}, http_status=result.http_status
+        )
+
+    def resolve_created_dataset(self, name: str, *, embedding_model: str) -> SyncOperationResult:
+        """建立回應遺失後，取得可交給 ``register_tenant_dataset`` 的 ``dataset_id``（唯讀，不登記也不重送建立）。
+
+        名稱必須唯一、嵌入模型完全相同且尚無文件，否則回 ``FAILED``。查詢未確認時原樣回傳查詢結果。
+        無法得知 dataset 是否已屬於其他租戶，須由登記時的資料庫唯一約束阻擋。
+        """
+        clean_model = _require_non_empty(embedding_model, "embedding_model")
+        found = self.find_datasets_by_name(name)
+        if found.status != "SUCCEEDED":
+            return found
+        reason = found.reason
+        if reason == "DATASET_FOUND":
+            [dataset] = found.data["datasets"]
+            if dataset["embedding_model"] != clean_model:
+                reason = "EMBEDDING_MODEL_MISMATCH"
+            elif dataset["document_count"]:
+                reason = "DATASET_NOT_EMPTY"
+            else:
+                return SyncOperationResult(
+                    "SUCCEEDED", "OK", False, data={"dataset_id": dataset["dataset_id"]}, http_status=found.http_status
+                )
+        return SyncOperationResult("FAILED", reason, False, http_status=found.http_status)
 
     def upload_document(
         self,

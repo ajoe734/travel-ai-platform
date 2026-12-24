@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from connectors.ragflow.ingestion import (
@@ -1553,6 +1554,128 @@ class TestHoldoutBridgeAndPromptInjectionBoundary(unittest.TestCase):
         )
         self.assertEqual((spoofed_bad.ingestion_status, spoofed_bad.index_state, spoofed_bad.status_source), ("UNKNOWN", "LAGGING", "ingestion_status"))
         self.assertEqual(normalize_ingestion_status_value(None).index_state, "LAGGING")
+
+
+DATASET_NAME = "travel-north"
+DATASET_MODEL = "BAAI/bge-m3@Builtin"
+
+
+def _dataset_row(**changes: object) -> dict:
+    """比照 v1.1.0 清單的欄位，含連接器不應保留的其他欄位。"""
+    return {"id": "ds-1", "name": DATASET_NAME, "embedding_model": DATASET_MODEL, "document_count": 0,
+            "tenant_id": "engine-account", "nickname": "engine-user", **changes}
+
+
+class TestDatasetLookupByName(unittest.TestCase):
+    """建立 dataset 的回應遺失後，以完整名稱唯讀查詢並決定能否接回。"""
+
+    def _connector(self, *responses: SyncHttpResponse | Exception) -> tuple[RagflowIngestionConnector, FakeTransport]:
+        transport = FakeTransport(list(responses))
+        return RagflowIngestionConnector(_boundary(), transport=transport), transport
+
+    def _listed(self, *rows: object) -> tuple[RagflowIngestionConnector, FakeTransport]:
+        return self._connector(_json_response({"code": 0, "data": list(rows), "total": len(rows)}))
+
+    def test_lookup_is_a_single_read_only_request_for_the_exact_name(self) -> None:
+        name = "北區 & 南區=1"
+        connector, transport = self._listed(_dataset_row(name=name))
+        self.assertEqual(connector.find_datasets_by_name(f" {name} ").reason, "DATASET_FOUND")
+        [request] = transport.requests
+        self.assertEqual((request.method, request.body, request.timeout_seconds), ("GET", None, 10.0))
+        url = urlsplit(request.url)
+        self.assertEqual(url.path, "/api/v1/datasets")
+        self.assertEqual(parse_qs(url.query), {"name": [name], "page": ["1"], "page_size": ["100"]})
+        for bad in ("", "  ", None):
+            with self.assertRaises(ValueError):
+                connector.find_datasets_by_name(bad)
+
+    def test_confirmed_answers_keep_only_exact_names_and_needed_fields(self) -> None:
+        kept = {"dataset_id": "ds-1", "name": DATASET_NAME, "embedding_model": DATASET_MODEL, "document_count": 0}
+        others = [_dataset_row(id="ds-other", name=name) for name in (
+            "Travel-North", "travel-north(1)", "travel-north ", "travel-south", "travel")]
+        cases = [
+            ([], "DATASET_NOT_FOUND", []),
+            (others, "DATASET_NOT_FOUND", []),
+            ([*others, _dataset_row()], "DATASET_FOUND", [kept]),
+            ([_dataset_row(), _dataset_row(id="ds-2")], "DATASET_NAME_AMBIGUOUS", [kept, {**kept, "dataset_id": "ds-2"}]),
+        ]
+        for rows, reason, datasets in cases:
+            with self.subTest(reason=reason, rows=len(rows)):
+                result = self._listed(*rows)[0].find_datasets_by_name(DATASET_NAME)
+                self.assertEqual((result.status, result.reason, result.retryable), ("SUCCEEDED", reason, False))
+                self.assertEqual(result.data, {"datasets": datasets})
+                self.assertNotIn("ds-other", repr(result))
+
+    def test_unconfirmed_queries_are_never_reported_as_not_found(self) -> None:
+        def body(raw: bytes) -> SyncHttpResponse:
+            return SyncHttpResponse(status_code=200, body=raw)
+
+        cases = [
+            (TimeoutError("timed out"), "UNKNOWN", "TIMEOUT"),
+            (ConnectionError("reset"), "UNKNOWN", "TRANSPORT_ERROR"),
+            *((_json_response({"code": 0, "data": []}, status), "UNKNOWN", f"HTTP_{status}")
+              for status in (302, 408, 429, 500, 502, 504)),
+            (_json_response({"code": 0, "data": []}, 401), "FAILED", "HTTP_401"),
+            (_json_response({"code": 102, "message": "denied"}), "FAILED", "denied"),
+            (body(b""), "UNKNOWN", "EMPTY_RESPONSE"),
+            (body(b"<html>"), "UNKNOWN", "INVALID_JSON"),
+            (_json_response({"data": []}), "UNKNOWN", "MISSING_CODE"),
+            *((_json_response({"code": 0, **extra}), "UNKNOWN", "INVALID_DATASET_LIST")
+              for extra in ({}, {"data": None}, {"data": {}}, {"data": {"docs": []}})),
+            *((_json_response({"code": 0, "data": [row]}), "UNKNOWN", "INVALID_DATASET_ROW") for row in (
+                None, "ds-1", {}, {"id": "ds-1"}, _dataset_row(name=None), _dataset_row(id=""), _dataset_row(id=None),
+                _dataset_row(embedding_model=None), _dataset_row(document_count=None),
+                _dataset_row(document_count=True), _dataset_row(document_count=-1))),
+            # 滿一頁時可能還有下一頁，不能宣稱查無或唯一。
+            (_json_response({"code": 0, "data": [_dataset_row(name="other")] * 100}),
+             "UNKNOWN", "INCOMPLETE_DATASET_LIST"),
+        ]
+        for response, status, reason in cases:
+            with self.subTest(status=status, reason=reason):
+                connector, transport = self._connector(response, response)
+                for call in (lambda: connector.find_datasets_by_name(DATASET_NAME),
+                             lambda: connector.resolve_created_dataset(DATASET_NAME, embedding_model=DATASET_MODEL)):
+                    result = call()
+                    self.assertEqual((result.status, result.reason), (status, reason))
+                    self.assertNotIn("datasets", result.data)
+                    self.assertNotIn("dataset_id", result.data)
+                self.assertEqual(len(transport.requests), 2)  # 每次呼叫只送一次，沒有自動重送
+
+    def test_lookup_obeys_the_request_time_limit(self) -> None:
+        # 第二個連線會得到完整回應，因此自動重送必定改變結果。
+        with SlowRagflow("silent", "ok", body=b'{"code": 0, "data": []}') as server:
+            boundary = replace(_boundary(), base_url=server.url, timeout_seconds=0.3)
+            result = RagflowIngestionConnector(boundary).find_datasets_by_name(DATASET_NAME)
+        self.assertEqual((result.status, result.reason, result.retryable), ("UNKNOWN", "TIMEOUT", True))
+        self.assertEqual([line.split()[0] for line in server.request_lines], ["GET"])
+
+    def test_only_a_unique_empty_dataset_with_the_same_model_is_resolved(self) -> None:
+        cases = [
+            ([_dataset_row()], "SUCCEEDED", "OK"),
+            ([], "FAILED", "DATASET_NOT_FOUND"),
+            ([_dataset_row(name="travel-north(1)")], "FAILED", "DATASET_NOT_FOUND"),
+            ([_dataset_row(name="TRAVEL-NORTH")], "FAILED", "DATASET_NOT_FOUND"),
+            ([_dataset_row(), _dataset_row(id="ds-2")], "FAILED", "DATASET_NAME_AMBIGUOUS"),
+            ([_dataset_row(embedding_model="BAAI/bge-m3@default@Builtin")], "FAILED", "EMBEDDING_MODEL_MISMATCH"),
+            ([_dataset_row(embedding_model="other@Builtin")], "FAILED", "EMBEDDING_MODEL_MISMATCH"),
+            ([_dataset_row(document_count=1)], "FAILED", "DATASET_NOT_EMPTY"),
+        ]
+        for rows, status, reason in cases:
+            with self.subTest(reason=reason, rows=rows):
+                connector, transport = self._listed(*rows)
+                result = connector.resolve_created_dataset(DATASET_NAME, embedding_model=DATASET_MODEL)
+                self.assertEqual((result.status, result.reason, result.retryable), (status, reason, False))
+                self.assertEqual(result.data, {"dataset_id": "ds-1"} if status == "SUCCEEDED" else {})
+                self.assertEqual([request.method for request in transport.requests], ["GET"])
+
+    def test_lookup_endpoint_is_part_of_the_pinned_contract(self) -> None:
+        endpoint = "GET /api/v1/datasets?name={name}"
+        data = json.loads((DEPLOY / "engine-pin.json").read_text(encoding="utf-8"))
+        self.assertIn(endpoint, RAGFLOW_V1_1_0_PIN.required_endpoints)
+        validate_engine_pin_json(data)
+        with self.assertRaises(EnginePinError):
+            validate_engine_pin_json({**data, "required_endpoints": [
+                item for item in data["required_endpoints"] if item != endpoint]})
 
 
 if __name__ == "__main__":

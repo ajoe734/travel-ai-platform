@@ -66,6 +66,11 @@
   - 專屬租戶的兩個網路須各自命名為 `ragflow-net-<tenant>` 與 `ragflow-host-<tenant>`，名稱缺少或重複即拒收。
 - `ragflow-api` 須等待 `opensearch` 為 `service_healthy`，並設 `required: false`，使未啟用 `opensearch` profile 的部署仍可解析。
 - 建立 dataset 使用 `v1.1.0` 契約 `parse_type: 1` + `parser_id`（不送 1.x 已拒收之建立期 `chunk_method`）。
+- 建立 dataset 的結果不明時，連接器不自動重送，改以兩個唯讀方法確認。兩者都只送一次 `GET /api/v1/datasets?name={name}`，沿用 `timeout_seconds` 與既有錯誤分類：
+  - `find_datasets_by_name(name)`：只有 `SUCCEEDED` 是確定的答案，`reason` 為 `DATASET_FOUND`、`DATASET_NAME_AMBIGUOUS` 或 `DATASET_NOT_FOUND`。逾時、5xx、授權或引擎錯誤、格式錯誤與滿一頁（100 筆，可能不完整）都是查詢未確認，不得當成查無。
+  - 共用實例的 API key 看得到其他租戶的 dataset，引擎比對名稱也不分大小寫。因此名稱不完全相同的項目一律捨棄，不寫入結果；相同者只保留識別、名稱、嵌入模型與文件數。
+  - `resolve_created_dataset(name, embedding_model=...)`：名稱唯一、嵌入模型完全相同且沒有文件時才回傳 `dataset_id`，否則回 `FAILED`。它不登記，也無法得知 dataset 是否已屬於其他租戶；重複歸屬由 `register_tenant_dataset` 與資料庫唯一約束阻擋。
+  - `v1.1.0` 依名稱查無 dataset 時回 HTTP 200、`code` 0 與空清單，與依檔名查詢文件不同。同名重複建立會改名為 `名稱(1)` 並回報成功。兩者都已實測。
 - `type=web` 來源先經 `validate_external_web_url` 阻擋非 `http(s)`、認證內嵌、loopback／private／link-local／metadata IP，並強制 `source_uri == web_url` 且必須提供與 `source_hash` 一致之已驗證快照 `content_bytes`；缺少驗證快照一律拋 `UnverifiedWebSnapshotError`／`PermissionError` 零外送。已驗證快照改走 multipart 檔案上傳（不送 `?type=web` 讓遠端自行即時抓取未核實內容）。
 - `type=local` 上傳核對 `sha256(content_bytes) == source_hash`，不符即拒。
 - 更新 metadata 與停用使用 `PATCH /api/v1/datasets/{dataset_id}/documents/{document_id}`；觸發／停止解析使用 `POST`／`DELETE /api/v1/datasets/{dataset_id}/chunks`；`get_document_status` 與 `list_documents` 統一於 connector 層正規化官方 `v1.1.0` `docs[].ingestion_status`（權威優先於舊版 `run`；若 `ingestion_status` 鍵存在且非 `null`，絕不回退至 `run`），映射規則為：`COMPLETED -> INDEXED`、`UNSTART`/`CREATED`/`SCHEDULED`/`RUNNING -> PENDING`、`STOPPING`/`STOPPED -> LAGGING`、`FAILED -> FAILED`、未知／空值／非法型別一律映射 `UNKNOWN`／`LAGGING`（絕不判完成），並保留舊版 `run` 相容（`DONE`/`3 -> COMPLETED`、`UNSTART`/`0 -> UNSTART`、`RUNNING`/`1 -> RUNNING`、`CANCEL`/`2 -> STOPPED`、`FAIL`/`4 -> FAILED`）。`RECONCILE_PARSE`、`RECONCILE_UPLOAD` 與 `reconcile_document_index` 全路徑共用該正規化結果：`RECONCILE_UPLOAD` 與 `reconcile_document_index` 遇 `STOPPING`、未知遠端狀態、`UNSTART`（既有狀態非 `NOT_REQUESTED`/`SCHEDULED`）或既有 `parse_state != 'NOT_REQUESTED'` 時查核不確定（`504`／逾時等），一律將 `parse_state` 轉為 `'UNKNOWN'` 並原子保證 `parse_attempt >= 1`（符合 `install.sql` CHECK），清除舊 `FAILED` 以阻止直接 `POST /chunks` 並強制下次 `sync_source_document(trigger_parse=True)` 先 `GET` 查核（`RECONCILE_PARSE`）。

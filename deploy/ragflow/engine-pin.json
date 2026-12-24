@@ -96,6 +96,7 @@
   ],
   "required_endpoints": [
     "POST /api/v1/datasets",
+    "GET /api/v1/datasets?name={name}",
     "POST /api/v1/datasets/{dataset_id}/documents",
     "PATCH /api/v1/datasets/{dataset_id}/documents/{document_id}",
     "GET /api/v1/datasets/{dataset_id}/documents?id={document_id}",

@@ -96,13 +96,50 @@
     - 更新中繼資料：紀錄為 `upload_state='UPLOADED'`、`metadata_synced=false`。以相同參數重跑 `sync_source_document`，它會沿用同一份文件補完更新並觸發解析。
     - 觸發解析：紀錄為 `parse_state='UNKNOWN'`。以相同參數重跑 `sync_source_document`，它會先查詢引擎，不會再次送出解析。引擎沒有收到請求時會一直停住，依下方「解析結果不明而停住」處理。
     - 撤回時的停用或刪除：紀錄維持 `WITHDRAW_PENDING`，檢索持續阻擋。以 `retry_pending_delete` 重跑，確認引擎查無文件後才會改為 `DELETED`。
-    - 建立 dataset：先在引擎內確認是否已建立，再決定是否重試，以免重複建立。
+    - 建立 dataset：平台沒有留下紀錄，也不會自動重送。依下方「建立 dataset 結果不明」處理。
   - 驗證範圍（正式環境都尚未量測）：
     - 停用、刪除與上傳逾時已在隔離主機以真實引擎確認。停用或刪除逾時後，紀錄停在 `WITHDRAW_PENDING`，恢復後以 `retry_pending_delete` 收斂為 `DELETED`。上傳逾時後，重跑 `sync_source_document` 沒有再次上傳，引擎沒有收件時維持 `UNKNOWN`。
     - 引擎已收件但平台沒有收到回應時，重跑同步可接回同一份文件，直接撤回也能依檔名找到並刪除。這部分的回應遺失由量測端製造，不是真實逾時。
     - 更新中繼資料與觸發解析逾時已在隔離主機以真實引擎確認，兩次引擎都沒有執行暫停期間送出的請求。前者重跑同步後完成索引；後者停在 `UNKNOWN`，以新版次重新同步後恢復可用。
-    - 建立 dataset 的逾時沒有實機結果，只有離線測試。
-    - 詳見[撤回逾時](../verification/ragflow-live/README.md#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)、[刪除、上傳逾時](../verification/ragflow-live/README.md#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)與[更新中繼資料、觸發解析](../verification/ragflow-live/README.md#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)的量測紀錄，包括沒有出現的分支。
+    - 建立 dataset 逾時已在隔離主機以真實引擎確認。引擎沒有執行暫停期間送出的請求，確認查無後另送一次即建立成功。引擎已建立但回應遺失時，可依名稱接回同一個 dataset，這部分由量測端製造，不是真實逾時。
+    - 詳見[撤回逾時](../verification/ragflow-live/README.md#舊版清除撤回逾時與上傳遭拒voice-e2e-travel-01-dev-41)、[刪除、上傳逾時](../verification/ragflow-live/README.md#刪除逾時上傳逾時與上傳結果不明voice-e2e-travel-01-dev-43)、[更新中繼資料、觸發解析](../verification/ragflow-live/README.md#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)與[建立 dataset](../verification/ragflow-live/README.md#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45)的量測紀錄，包括沒有出現的分支。
+- **建立 dataset 結果不明**：`create_dataset` 回 `UNKNOWN` 時，引擎可能已經建立。**不要直接重送**：`v1.1.0` 遇到同名 dataset 不會拒絕，而是另建一個 `名稱(1)` 並回報成功。
+
+  建立之前先做兩件事，逾時後才能判斷查到的是不是這次建立的：
+
+  - 每個據點使用專屬名稱，不與其他租戶相同，例如包含 `tenant_id`。共用實例的 API key 看得到所有租戶的 dataset。
+  - 以同一名稱呼叫 `find_datasets_by_name`，確認回 `DATASET_NOT_FOUND`。已有同名 dataset 時不要建立，先查明來源。
+
+  登記前還沒有 `dataset_id`，連接器的 `dataset_id` 先填占位文字。以下兩個查詢方法都是唯讀，不使用這個值：
+
+  ```python
+  connector = RagflowIngestionConnector(TenantInstanceBoundary(
+      tenant_id=tenant_id, instance_id=instance_id, dataset_id="pending-provision",
+      base_url=base_url, api_key=api_key, credential_ref=credential_ref))
+  result = connector.resolve_created_dataset(name, embedding_model=embedding_model)
+  ```
+
+  逾時後的步驟：
+
+  1. 確認 RAGFlow 已恢復（`connector.healthz()` 回 `SUCCEEDED`）。
+  2. 以建立時的名稱與嵌入模型呼叫 `resolve_created_dataset`，依結果處理：
+
+     | `status`／`reason` | 意義 | 處理 |
+     | --- | --- | --- |
+     | `SUCCEEDED`／`OK` | 名稱唯一、模型相同且沒有文件 | 取 `result.data["dataset_id"]`，做第 4 步 |
+     | `FAILED`／`DATASET_NOT_FOUND` | 引擎明確回報查無 | 做第 3 步 |
+     | `FAILED`／`DATASET_NAME_AMBIGUOUS` | 有多個同名 dataset | 不登記，由維運人員查明 |
+     | `FAILED`／`EMBEDDING_MODEL_MISMATCH` | 模型與建立時指定的不同 | 不登記，由維運人員查明 |
+     | `FAILED`／`DATASET_NOT_EMPTY` | 已有文件，不是剛建立的 dataset | 不登記，由維運人員查明 |
+     | 其他 `UNKNOWN` 或 `FAILED`（例如 `TIMEOUT`、`HTTP_502`、`HTTP_401`） | 查詢未確認，**不是查無** | 不登記也不重送，排除原因後重做第 2 步 |
+
+  3. 至少隔 30 秒再查一次，仍為 `DATASET_NOT_FOUND` 才再呼叫一次 `create_dataset`。30 秒是量測採用的等待時間，不是正式時限；引擎忙碌時應等更久。成功後核對 `result.data["raw_data"]["name"]` 與要求的名稱完全相同，再重做第 2 步。名稱變成 `名稱(1)` 表示前一次請求其實已建立，多出的這個不要登記。
+  4. 以 `MANAGER` 身分呼叫 `register_tenant_dataset`。資料庫回報唯一約束衝突（`UniqueViolation`）時，表示這個 dataset 已經登記過，停止並查明歸屬，不得換 `instance_id` 再試。
+  5. 登記後先匯入一份文件，確認 `INDEXED` 且查詢可引用。
+
+  - 多出的空 dataset 由維運人員在引擎端移除。移除前確認它沒有文件，且 `ragflow_tenant_dataset` 沒有登記這個識別。正式連接器沒有刪除 dataset 的方法。
+  - 查詢只比對完整名稱，大小寫不同也視為不同名稱，其他名稱的 dataset 不會出現在結果中。
+  - 只測過內建嵌入模型（`…@Builtin`）。依原始碼，其他供應商的模型在清單中會顯示為 `模型@實例@供應商`，與建立時的兩段式名稱不同，此時會回 `EMBEDDING_MODEL_MISMATCH`。這種情況沒有實測，由維運人員核對，不要直接登記。
 - **解析結果不明而停住**：引擎沒有收到解析請求時，平台不會重送，該版次會一直不能引用。處理方式是撤回這個版次，再以新版次重新同步。以 `MANAGER` 身分執行：
   1. 列出候選紀錄。以 `parse_state` 判斷，不要看 `index_state`：重跑同步後它是 `LAGGING`，索引對帳後會變成 `PENDING`，看起來像正常排程。
 
@@ -126,7 +163,8 @@
   6. 查詢一次，確認引用的是新版次。
   - 若已用預設值撤回（`withdraw_governance=True`），來源本身也會撤回並多佔用一個版次。例如第 1 版停住時，新版次是第 3 版。新來源的 `observed_at` 必須晚於撤回時間，否則會以「版本已變更或事件過舊」拒絕。
   - 不得手動修改 `parse_state`，也不得直接以連接器再次觸發解析。
-  - 兩種撤回方式都已在隔離主機實測可行，只測過 `parse_state='UNKNOWN'`，見[量測紀錄](../verification/ragflow-live/README.md#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)。`DISPATCHING`（程序在送出前後中斷）走相同程式路徑，沒有實測。
+  - 兩種撤回方式都已在隔離主機實測可行，見[量測紀錄](../verification/ragflow-live/README.md#更新中繼資料逾時與觸發解析結果不明voice-e2e-travel-01-dev-44)。
+  - 程序在解析送出前後中斷時，紀錄停在 `parse_state='DISPATCHING'`，處理步驟相同。已實測兩種情況：引擎有收到請求時，第 2 步即可收斂；沒有收到時，第 2 步後紀錄變為 `UNKNOWN`，以 `withdraw_governance=False` 撤回並同步新版次後恢復可用。見[量測紀錄](../verification/ragflow-live/README.md#建立-dataset-逾時與解析中斷voice-e2e-travel-01-dev-45)。
 - **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，再以文件識別複查引擎確已查無文件，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
 - **撤回沒有文件識別的紀錄**：上傳遭拒或結果不明時，紀錄沒有 `ragflow_document_id`。撤回與 `retry_pending_delete` 會先以檔名查詢引擎一次，依回傳的 `reason` 處理：
   - `UPLOAD_NEVER_ACCEPTED_CONFIRMED`：上傳曾被引擎明確拒絕（`upload_state='FAILED'`），且引擎查無此檔名。已結案為 `DELETED`，不需處理。
@@ -167,7 +205,7 @@
 
 ## 6. 隔離主機實測
 
-[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十三項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十七項演練。只能手動觸發，不使用正式憑證，結束時移除全部容器與磁碟區。
 
 2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
 
