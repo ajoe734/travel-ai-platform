@@ -66,7 +66,7 @@
 - **檢索時限**：`RagflowConfig.timeout_seconds`（預設 5 秒）限制整次檢索請求，連線、TLS 握手、送出、標頭與內容共用同一個上限。逾時即關閉連線，回報 `RAGFLOW_TIMEOUT`，沒有背景請求，也不自動重送。
   - 語音提案的 `deadline_ms` 只會縮短這個上限。送出前已用完時不送出請求，連接器回報 `DEADLINE_EXHAUSTED`。計算起點與適用範圍見 [Voice Gateway 邊界規格 5.3](../sd/voice-gateway-boundary.md#53-deadline_ms-的實際作用)。
   - 文字渠道沒有 `deadline_ms`，沿用 `timeout_seconds`。
-  - 系統的網域名稱解析無法中途取消，可能超過上限。解析完成後若已逾時，不會建立連線。須另外限制解析時間時，由主機的解析器設定處理。
+  - 有兩種情況仍可能超過上限，都發生在連線建立之前：系統的網域名稱解析無法中途取消；名稱對應多個位址且都沒有回應時，各位址分別計時。正式環境的 `base_url` 應使用 IP 位址，或只對應單一位址且能快速解析的名稱。
   - 目前沒有熔斷。引擎持續無回應時，每次查詢仍會等到各自的上限。
 - **撤回傳播**：呼叫 `services/source_context/ragflow_sync.py::withdraw_source_document(session, scope, ...)` 時，採三段式 `StoreSession` 流程：TX1 執行 `governance.withdraw` 並立即提交 `ragflow_document_sync` 之 `revoked_at` 與 `index_state='WITHDRAW_PENDING'`（檢索端立即停止回傳），連線釋放至 `IDLE` 後才於交易外執行嚴格歸屬確認、RAGFlow `PATCH enabled=0` 與 `DELETE /api/v1/datasets/{dataset_id}/documents`，再以文件識別複查引擎確已查無文件，最後 TX2 重開命令複核身分並回寫回執。若遠端文件尚未確認歸屬（例如延遲可見或同名異件無匹配識別），維持 `WITHDRAW_PENDING` 禁止誤刪或宣稱已刪；即使外部刪除逾時或崩潰，原來源亦不會再被檢索。已成交訂單（`order_terms`）與法定／商務稽核（`historical_evidence`）維持不變。
 - **還原舊備份後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但必須清除。還原完成且引擎可用後，對每個據點以 `MANAGER` 身分執行：

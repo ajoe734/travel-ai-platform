@@ -64,12 +64,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
 from hashlib import sha256
-import http.client
 import io
 import json
 import math
 import re
-import socket
 import time
 from typing import Any, Protocol
 from urllib import error as urllib_error
@@ -747,35 +745,29 @@ class _ExpiringReader(io.RawIOBase):
         super().close()
 
 
-class _ExpiringHTTPConnection(http.client.HTTPConnection):
-    """連線、TLS 握手、送出、標頭與內容共用 ``_Expiry``。``timeout`` 即為該物件。"""
+class _ExpiringConnection:
+    """疊加在 urllib 的連線類別上，使各階段共用 ``_Expiry``。``timeout`` 即為該物件。"""
 
     _SEND_BYTES = 16384
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._create_connection = self._connect_any
+        create_connection = self._create_connection
 
-    @staticmethod
-    def _connect_any(address: tuple[str, int], expiry: _Expiry, _source_address: Any) -> socket.socket:
-        # socket.create_connection 對每個位址重新計時，因此逐一以剩餘時間連線。
-        error: OSError = OSError("no address found")
-        for family, kind, proto, _, target in socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
-            sock = None
+        def connect(address: Any, expiry: _Expiry, source_address: Any) -> Any:
+            sock = create_connection(address, expiry.remaining(), source_address)
             try:
-                sock = socket.socket(family, kind, proto)
+                # HTTPS 隨後以此 socket 進行 TLS 握手。
                 sock.settimeout(expiry.remaining())
-                sock.connect(target)
-                return sock
-            except OSError as exc:
-                error = exc
-                if sock is not None:
-                    sock.close()
-        raise error
+            except TimeoutError:
+                sock.close()
+                raise
+            return sock
 
-    def connect(self) -> None:
-        super().connect()
-        # HTTPS 隨後以此 socket 進行 TLS 握手。
+        self._create_connection = connect
+
+    def _tunnel(self) -> None:
+        super()._tunnel()
         self.sock.settimeout(self.timeout.remaining())
 
     def send(self, data: bytes) -> None:
@@ -785,22 +777,20 @@ class _ExpiringHTTPConnection(http.client.HTTPConnection):
             self.sock.settimeout(self.timeout.remaining())
             super().send(data[start:start + self._SEND_BYTES])
 
-    def response_class(self, sock: Any, **kwargs: Any) -> http.client.HTTPResponse:
-        response = http.client.HTTPResponse(sock, **kwargs)
+    def response_class(self, sock: Any, **kwargs: Any) -> Any:
+        response = super().response_class(sock, **kwargs)
         response.fp = io.BufferedReader(_ExpiringReader(sock, response.fp.detach(), self.timeout))
         return response
 
 
-class _ExpiringHTTPSConnection(http.client.HTTPSConnection, _ExpiringHTTPConnection):
-    pass
+@cache
+def _expiring(http_class: Any) -> Any:
+    return type("ExpiringConnection", (_ExpiringConnection, http_class), {})
 
 
 class _ExpiringHandler(urllib_request.HTTPSHandler, urllib_request.HTTPHandler):
-    def http_open(self, req: urllib_request.Request) -> http.client.HTTPResponse:
-        return self.do_open(_ExpiringHTTPConnection, req)
-
-    def https_open(self, req: urllib_request.Request) -> http.client.HTTPResponse:
-        return self.do_open(_ExpiringHTTPSConnection, req, context=self._context)
+    def do_open(self, http_class: Any, req: urllib_request.Request, **kwargs: Any) -> Any:
+        return super().do_open(_expiring(http_class), req, **kwargs)
 
 
 @cache
@@ -812,7 +802,7 @@ class UrllibRagflowTransport:
     """選用的標準函式庫 HTTP 傳輸；連接器不自動實例化，避免隱含連網。
 
     ``timeout_seconds`` 限制整次請求。逾時即在呼叫端執行緒關閉連線，沒有背景請求。
-    唯一例外是系統的網域名稱解析無法中斷，解析後若已逾時則不會建立連線。
+    兩個例外都發生在連線建立前：網域名稱解析無法中斷，名稱對應多個位址時各位址分別計時。
     """
 
     def send(self, request: RagflowHttpRequest) -> RagflowHttpResponse:

@@ -18,7 +18,6 @@ import socket
 import threading
 import time
 import unittest
-from unittest.mock import patch
 from uuid import UUID
 
 from connectors.errors import CapabilityUnavailableError
@@ -3002,18 +3001,16 @@ class TestRagflowTotalTimeout(unittest.TestCase):
             self._assert_timed_out(*self._retrieve(server.url.replace("http:", "https:")))
         self.assertEqual(server.closed_by_client, [True])
 
-    def test_connecting_to_several_addresses_shares_one_limit(self) -> None:
+    def test_unanswered_connection_stops_at_the_limit(self) -> None:
         with socket.create_server(("127.0.0.1", 0), backlog=0) as full:
-            address = full.getsockname()
+            port = full.getsockname()[1]
             waiting = [socket.socket() for _ in range(4)]
             try:
                 for client in waiting:
                     client.setblocking(False)
-                    client.connect_ex(address)
+                    client.connect_ex(("127.0.0.1", port))
                 time.sleep(0.05)
-                resolved = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", address)] * 3
-                with patch("socket.getaddrinfo", return_value=resolved):
-                    self._assert_timed_out(*self._retrieve(f"http://ragflow.invalid:{address[1]}"))
+                self._assert_timed_out(*self._retrieve(f"http://127.0.0.1:{port}"))
             finally:
                 for client in waiting:
                     client.close()
