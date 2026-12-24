@@ -364,6 +364,324 @@ def test_restore_drill_checks_restarts_and_official_reconcile(tmp_path, monkeypa
     assert travel.reconciles == 2
 
 
+class DrillTravel:
+    """只模擬引擎、平台紀錄與查詢；判定邏輯仍由正式的演練執行。``faults`` 指定要製造的異常。"""
+
+    def __init__(self, measurement, **faults):
+        travel = measurement.travel
+        self.documents, self.queries, self.faults = travel.documents, travel.queries, faults
+        self.remote = {(item["key"], 1): self.text(item) for item in measurement.corpus["documents"]}
+        self.records = {key: {"upload_state": "UPLOADED", "index_state": "INDEXED"} for key in self.remote}
+        self.paused = False
+        self.log = []
+        measurement.travel = self
+        measurement.search = self.search
+        measurement.stack = SimpleNamespace(engine=self.engine, wait_engine=lambda: self.log.append("ready") or 0.0)
+
+    @staticmethod
+    def text(document):
+        return "\n".join((document["title"], *document["paragraphs"]))
+
+    def engine(self, action, service):
+        assert service == "ragflow-api"
+        self.log.append(action)
+        self.paused = action == "pause"
+
+    def search(self, tenant, text):
+        self.log.append("search")
+        retried = "retry" in self.log
+        status = self.faults.get("status_after_retry" if retried else "status_before_retry", "FOUND")
+        if self.paused or ("ready" in self.log and status == "UNKNOWN"):
+            return {"status": "UNKNOWN", "reason_code": "RAGFLOW_TIMEOUT", "hits": []}
+        forced = self.faults.get("cited_after_retry" if retried else "cited_after_withdrawal", ())
+        latest = {key: revision for key, revision in sorted(self.records) if self.documents[key]["tenant"] == tenant}
+        current = {key: revision for key, revision in latest.items()
+                   if self.records[key, revision]["index_state"] == "INDEXED" or key in forced}
+        for key in self.faults.get("old_version_after_cleanup", ()):
+            if self.records[key, 1]["index_state"] == "DELETED":
+                current[key] = 1
+        return {"status": "FOUND", "reason_code": None, "hits": [
+            {"document": key, "revision": revision, "text": self.remote.get((key, revision), "")}
+            for key, revision in current.items() if key not in self.faults.get("never_found", ())]}
+
+    def ingest(self, document, *, revision=1, before_sync=None):
+        key = document["key"], revision
+        self.records[key] = {"upload_state": "DISPATCHING", "index_state": "LAGGING"}
+        if before_sync:
+            before_sync()
+        row = {"index_lag_ms": 1.0, "index_state": "INDEXED", "sync_status": "SUCCEEDED", "sync_reason": "OK",
+               "upload_state": "UPLOADED"}
+        if document["format"] == "bin":
+            row.update(sync_status="FAILED", index_state="FAILED", upload_state="FAILED",
+                       sync_reason=f"x.bin: {live.UNSUPPORTED_FILE_MESSAGE}")
+        row.update(self.faults.get("ingest", {}))
+        self.records[key] = {name: row[name] for name in ("upload_state", "index_state")}
+        if row["upload_state"] == "UPLOADED":
+            self.remote[key] = self.text(document)
+        return row
+
+    def withdraw(self, key, revision=1, *, withdraw_governance=True):
+        self.log.append("withdraw")
+        # 正式入口以預設值撤回舊版次時會被拒絕。
+        if withdraw_governance and (key, revision + 1) in self.records:
+            raise PermissionError("僅能撤回最新版次")
+        row = self.records[key, revision]
+        receipt = {"index_state": "DELETED", "deleted": True, "retryable": False, "reason": "OK"}
+        if self.paused:
+            receipt = {"index_state": "WITHDRAW_PENDING", "deleted": False, "retryable": True,
+                       "reason": "DISABLE_FAILED:TIMEOUT"}
+        elif row["upload_state"] == "FAILED":
+            receipt["reason"] = "UPLOAD_NEVER_ACCEPTED_CONFIRMED"
+        receipt.update(self.faults.get("withdraw", {}))
+        return self.settle(key, revision, receipt, "keep_after_withdraw")
+
+    def retry_delete(self, key, revision=1):
+        self.log.append("retry")
+        receipt = {"index_state": "DELETED", "deleted": True, "retryable": False, "reason": "OK",
+                   **self.faults.get("retry", {})}
+        return self.settle(key, revision, receipt, "keep_after_retry")
+
+    def settle(self, key, revision, receipt, keep):
+        self.records[key, revision]["index_state"] = receipt["index_state"]
+        if receipt["deleted"] and not self.faults.get(keep):
+            self.remote.pop((key, revision), None)
+        for lost in self.faults.get("also_lost", ()):
+            self.remote.pop(lost, None)
+        return receipt
+
+    def sync_record(self, key, revision=1):
+        return {**self.records[key, revision], **self.faults.get("record", {})}
+
+    def remote_status(self, key, revision=1):
+        if (key, revision) in self.remote:
+            return {"status": "SUCCEEDED", "reason": "OK", "ingestion_status": "COMPLETED"}
+        return {"status": "FAILED", "reason": self.faults.get("absent_reason", "you don't own the document [REDACTED]"),
+                "ingestion_status": None}
+
+
+def run_drill(tmp_path, name, **faults):
+    measurement = live.Measurement(state(tmp_path))
+    travel = DrillTravel(measurement, **faults)
+    result = getattr(measurement, name)()
+    return result, {check for check, ok in result["checks"].items() if not ok}, travel, measurement
+
+
+def test_update_drill_clears_every_superseded_version(tmp_path, corpus):
+    result, failed, travel, measurement = run_drill(tmp_path, "drill_update")
+    updated = {drill["document"] for drill in corpus["drills"]["update"]}
+    assert result["result"] == "passed" and not failed
+    assert {key for key, revision in travel.remote if revision == 2} == updated
+    assert not any((key, 1) in travel.remote for key in updated)
+    assert travel.log.count("withdraw") == len(updated) == result["checked_count"]
+    assert {key for key, revision in measurement.revisions.items() if revision == 2} == updated
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"keep_after_withdraw": True}, {"superseded_versions_removed"}),
+    ({"absent_reason": "TIMEOUT"}, {"superseded_versions_removed"}),
+    ({"withdraw": {"index_state": "WITHDRAW_PENDING", "deleted": False, "retryable": True}}, {"superseded_versions_removed"}),
+    ({"also_lost": [("north/parking", 2)]}, {"current_versions_kept", "current_revision_cited_after_cleanup"}),
+    ({"old_version_after_cleanup": ["north/parking"]}, {
+        "current_revision_cited_after_cleanup", "zero_superseded_hits_after_cleanup"}),
+])
+def test_update_drill_rejects_incomplete_cleanup(tmp_path, faults, failed):
+    result, actual, _, _ = run_drill(tmp_path, "drill_update", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+def test_update_drill_keeps_old_version_until_new_one_is_indexed(tmp_path):
+    _, failed, travel, _ = run_drill(tmp_path, "drill_update", ingest={"index_state": "FAILED"})
+    assert "withdraw" not in travel.log
+    assert {"superseded_versions_removed", "current_versions_kept"} <= failed
+
+
+def test_update_drill_without_samples_fails(tmp_path):
+    measurement = live.Measurement(state(tmp_path))
+    DrillTravel(measurement)
+    measurement.corpus = {**measurement.corpus, "drills": {**measurement.corpus["drills"], "update": []}}
+    assert measurement.drill_update()["result"] == "failed"
+
+
+def test_withdrawal_timeout_drill_converges_after_recovery(tmp_path):
+    result, failed, travel, _ = run_drill(tmp_path, "drill_withdrawal_timeout")
+    assert result["result"] == "passed" and not failed
+    # 暫停期間才撤回；恢復就緒後先查詢，再重試。
+    assert travel.log == ["search", "pause", "withdraw", "unpause", "ready", "search", "retry", "search"]
+    assert result["withdrawal"]["reason"] == "DISABLE_FAILED:TIMEOUT" and result["retry"]["reason"] == "OK"
+    assert (live.WITHDRAWAL_TIMEOUT_DRILL["document"]["key"], 1) not in travel.remote
+
+
+def test_withdrawal_timeout_drill_accepts_delete_that_already_took_effect(tmp_path):
+    result, _, _, _ = run_drill(tmp_path, "drill_withdrawal_timeout", retry={"reason": "REMOTE_DOCUMENT_ALREADY_ABSENT"})
+    assert result["result"] == "passed" and result["retry"]["reason"] == "REMOTE_DOCUMENT_ALREADY_ABSENT"
+
+
+TIMEOUT_DOCUMENT = "north/drill-observatory"
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"never_found": [TIMEOUT_DOCUMENT]}, {"was_retrievable"}),
+    ({"withdraw": {"reason": "DISABLE_FAILED:TRANSPORT_ERROR"}}, {"withdrawal_timed_out"}),
+    ({"withdraw": {"retryable": False}}, {"stayed_pending_and_retryable"}),
+    ({"withdraw": {"index_state": "DELETED", "deleted": True}}, {"stayed_pending_and_retryable"}),
+    ({"record": {"index_state": "INDEXED"}}, {"stayed_pending_and_retryable", "retry_converged"}),
+    ({"cited_after_withdrawal": [TIMEOUT_DOCUMENT]}, {"zero_hits_before_retry"}),
+    ({"status_before_retry": "UNKNOWN"}, {"zero_hits_before_retry"}),
+    ({"retry": {"index_state": "WITHDRAW_PENDING", "deleted": False, "retryable": True, "reason": "DISABLE_FAILED:TIMEOUT"}},
+     {"retry_converged", "engine_document_gone"}),
+    ({"retry": {"reason": "REMOTE_DOCUMENT_NOT_CONFIRMED"}}, {"retry_converged"}),
+    ({"keep_after_retry": True}, {"engine_document_gone"}),
+    ({"absent_reason": "TIMEOUT"}, {"engine_document_gone"}),
+    ({"cited_after_retry": [TIMEOUT_DOCUMENT]}, {"zero_hits_after_retry"}),
+    ({"status_after_retry": "UNKNOWN"}, {"zero_hits_after_retry"}),
+])
+def test_withdrawal_timeout_drill_rejects_each_defect(tmp_path, faults, failed):
+    result, actual, _, _ = run_drill(tmp_path, "drill_withdrawal_timeout", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+def test_withdrawal_timeout_drill_always_resumes_the_engine(tmp_path):
+    measurement = live.Measurement(state(tmp_path))
+    travel = DrillTravel(measurement)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("撤回中斷")
+
+    travel.withdraw = broken
+    with pytest.raises(RuntimeError):
+        measurement.drill_withdrawal_timeout()
+    assert travel.log[-1] == "unpause" and not travel.paused
+
+
+def test_rejected_upload_drill_closes_the_record(tmp_path):
+    result, failed, travel, _ = run_drill(tmp_path, "drill_rejected_upload")
+    assert result["result"] == "passed" and not failed
+    assert result["upload"]["sync_reason"].endswith(live.UNSUPPORTED_FILE_MESSAGE)
+    assert travel.records[live.REJECTED_UPLOAD_DOCUMENT["key"], 1] == {"upload_state": "FAILED", "index_state": "DELETED"}
+
+
+@pytest.mark.parametrize("faults,failed", [
+    ({"ingest": {"sync_reason": "HTTP_401"}}, {"engine_rejected_file"}),
+    ({"ingest": {"sync_status": "UNKNOWN", "sync_reason": "TIMEOUT", "upload_state": "UNKNOWN"}},
+     {"engine_rejected_file", "upload_state_failed", "closed_as_never_accepted"}),
+    ({"record": {"upload_state": "UNKNOWN"}}, {"upload_state_failed"}),
+    ({"withdraw": {"index_state": "WITHDRAW_PENDING", "deleted": False, "retryable": True,
+                   "reason": "RECONCILE_LIST_TIMEOUT"}}, {"closed_as_never_accepted"}),
+    ({"withdraw": {"reason": "OK"}}, {"closed_as_never_accepted"}),
+])
+def test_rejected_upload_drill_rejects_each_defect(tmp_path, faults, failed):
+    result, actual, _, _ = run_drill(tmp_path, "drill_rejected_upload", **faults)
+    assert actual == failed and result["result"] == "failed"
+
+
+def test_accepted_upload_is_reported_as_not_measured_and_removed(tmp_path):
+    result, failed, travel, _ = run_drill(tmp_path, "drill_rejected_upload", ingest={
+        "sync_status": "SUCCEEDED", "sync_reason": "OK", "upload_state": "UPLOADED", "index_state": "FAILED"})
+    assert result["result"] == live.NOT_MEASURED and "engine_rejected_file" in failed
+    assert result["upload"]["sync_reason"] == "OK"
+    assert (live.REJECTED_UPLOAD_DOCUMENT["key"], 1) not in travel.remote
+
+
+def test_overall_result_requires_every_drill():
+    passed = {name: {"result": "passed"} for name in live.REQUIRED_RESULTS}
+    assert {"drill-update", "drill-withdrawal-timeout", "drill-rejected-upload"} <= set(live.REQUIRED_RESULTS)
+    assert live.overall_result(passed) == {
+        "result": "passed", "outcome": {name: "passed" for name in live.REQUIRED_RESULTS}, "not_measured": []}
+    for name in live.REQUIRED_RESULTS:
+        assert live.overall_result({**passed, name: {"result": "failed"}})["result"] == "failed"
+        missing = live.overall_result({key: value for key, value in passed.items() if key != name})
+        assert missing["result"] == "failed" and missing["outcome"][name] == "not_executed"
+    skipped = live.overall_result({**passed, "drill-rejected-upload": {"result": live.NOT_MEASURED}})
+    assert skipped["result"] == "failed" and skipped["not_measured"] == ["drill-rejected-upload"]
+
+
+def test_new_drills_run_after_scored_phases_and_before_restore(tmp_path):
+    measurement = live.Measurement(state(tmp_path))
+    order = []
+    for name in ("score", "repeat_latency", "isolation", "drill_update", "drill_withdrawal", "drill_outage",
+                 "drill_withdrawal_timeout", "drill_rejected_upload", "drill_restore"):
+        setattr(measurement, name, lambda *_args, _name=name: order.append(_name) or live.verdict({"ok": True}))
+    measurement.ingest_all = lambda: {**live.verdict({"ok": True}), "indexed": 1}
+    measurement._container_states = dict
+    measurement._disk_used = lambda _started: 0.0
+    results = {}
+    measurement._run_phases(results, {}, None, 0.0)
+    assert order[:3] == ["score", "repeat_latency", "isolation"] and order[-1] == "drill_restore"
+    assert set(order[-3:-1]) == {"drill_withdrawal_timeout", "drill_rejected_upload"}
+    assert live.overall_result(results)["result"] == "passed"
+
+
+def test_supplementary_documents_stay_out_of_the_corpus(tmp_path, corpus):
+    measurement = live.Measurement(state(tmp_path))
+    known = {item["key"] for item in corpus["documents"]}
+    extra = {item["key"]: item for item in live.SUPPLEMENTARY_DOCUMENTS}
+    assert TIMEOUT_DOCUMENT in extra and live.REJECTED_UPLOAD_DOCUMENT["key"] in extra and not known & set(extra)
+    assert set(measurement.revisions) == known
+    assert set(measurement.travel.documents) == known | set(extra)
+    for key, document in extra.items():
+        assert measurement.travel.key_by_source[live.source_uuid(key)] == key
+        assert live.build_document(document) == live.build_document(deepcopy(document))
+        assert document["format"] in live.CONTENT_TYPES
+
+    source = SimpleNamespace(mapping=SimpleNamespace(source={"id": live.source_uuid(TIMEOUT_DOCUMENT)}), revision=1,
+                             similarity=0.5, term_similarity=0.5, vector_similarity=0.5, chunk_text="x")
+    outcome = SimpleNamespace(status="FOUND", reason_code=None, retryable=False, fallback_used=False,
+                              isolation_breach=False, latency_ms=1.0, http_status=200, verified_citations=[source],
+                              rejected_chunks=[])
+    described = measurement.travel.describe(outcome, SimpleNamespace(calls=[]))
+    assert live.hits_for(described, TIMEOUT_DOCUMENT) == 1 and live.foreign_hits(described, "north") == 0
+
+
+def offline_travel(tmp_path, corpus):
+    travel = live.Travel(state(tmp_path), corpus)
+    travel.stores = {tenant: {"store": live.store_uuid(tenant)} for tenant in ("north", "south")}
+    travel.session = SimpleNamespace(switch=lambda store: store)
+    travel.connector = lambda tenant: f"connector:{tenant}"
+    return travel
+
+
+def test_withdraw_and_retry_use_the_official_entry_points(tmp_path, corpus, monkeypatch):
+    from services.source_context import ragflow_sync
+
+    travel = offline_travel(tmp_path, corpus)
+    secret = travel.state.secrets()["MYSQL_PASSWORD"]
+    calls = []
+
+    def official(name, **extra):
+        def call(session, scope, **kwargs):
+            calls.append((name, scope, kwargs))
+            return {"index_state": "WITHDRAW_PENDING", "deleted": False, "retryable": True, **extra,
+                    "reason": f"DISABLE_FAILED:{secret} at 172.30.93.2:9380 for {'0a' * 16}"}
+        return call
+
+    monkeypatch.setattr(ragflow_sync, "withdraw_source_document", official("withdraw", revoked=True))
+    monkeypatch.setattr(ragflow_sync, "retry_pending_delete", official("retry"))
+    receipts = [travel.withdraw("north/parking"),
+                travel.withdraw("north/parking", 1, withdraw_governance=False), travel.retry_delete("north/parking")]
+    assert {item["reason"] for item in receipts} == {"DISABLE_FAILED:[REDACTED] at [ADDRESS] for [ID]"}
+    assert [(name, kwargs.get("withdraw_governance")) for name, _, kwargs in calls] == [
+        ("withdraw", True), ("withdraw", False), ("retry", None)]
+    assert all(scope == live.store_uuid("north") and kwargs["revision"] == 1
+               and kwargs["source_id"] == live.source_uuid("north/parking")
+               and kwargs["ingestion_connector"] == "connector:north" for _, scope, kwargs in calls)
+
+
+def test_ingest_records_the_engine_rejection_without_secrets(tmp_path, corpus, monkeypatch):
+    from services.source_context import ragflow_sync
+
+    travel = offline_travel(tmp_path, corpus)
+    secret = travel.state.secrets()["MYSQL_PASSWORD"]
+    sent = []
+    travel.datasets = {"north": "ds"}
+    travel._record_and_approve = lambda *_args: "approval"
+    monkeypatch.setattr(ragflow_sync, "sync_source_document", lambda *_args, **kwargs: sent.append(kwargs) or {
+        "status": "FAILED", "reason": f"{secret}: {live.UNSUPPORTED_FILE_MESSAGE}", "upload_state": "FAILED",
+        "index_state": "FAILED"})
+    row = travel.ingest(live.REJECTED_UPLOAD_DOCUMENT)
+    assert row["upload_state"] == "FAILED" and row["sync_reason"] == f"[REDACTED]: {live.UNSUPPORTED_FILE_MESSAGE}"
+    assert sent[0]["document_payload"].document_name.endswith(".bin")
+
+
 def container_event(at, service, action, **attributes):
     return {"timeNano": int(datetime.fromisoformat(at).timestamp() * 1e9), "Action": action, "Actor": {"Attributes": {
         "com.docker.compose.project": live.PROJECT, "com.docker.compose.service": service, **attributes}}}
