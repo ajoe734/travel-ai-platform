@@ -1,0 +1,558 @@
+// 以真實 Chromium 載入正式的 clients/full_v1/thread-workbench.html 與其 mjs 模組。/v1 回應為合成資料。
+// 證據層級是 Chromium 模擬，不是實機、輔助科技或正式環境，範圍見 docs/verification/workbench-browser/README.md。
+//
+// 焦點規則（每一步都核對）：
+// 1. 開啟或返回一個畫面時，焦點在該畫面標題，或返回後的觸發按鈕。
+// 2. 同一畫面重繪後，原本操作的元件還在就留在原處。元件已移除則落在標題。
+// 3. 焦點不得掉到 body，也不得停在沒有可見焦點樣式的元件。
+import { createHash } from 'node:crypto';
+import { expect, test as base } from '@playwright/test';
+import { AUDIO_STATUSES, DENIED, ID, LONG, Scenario, UNAVAILABLE, clientFile, startServer } from './server.mjs';
+
+const PAGE = '/thread-workbench.html';
+
+const test = base.extend({
+  // 影像比對用的空白分頁，與受測頁面分屬不同 context。
+  lens: async ({ browser }, use) => {
+    const context = await browser.newContext();
+    await use(await context.newPage());
+    await context.close();
+  },
+  open: async ({ page }, use) => {
+    const servers = [];
+    const problems = [];
+    page.on('pageerror', error => problems.push(`pageerror: ${error.message}`));
+    page.on('request', request => {
+      if (!servers.some(server => request.url().startsWith(server.url + '/'))) problems.push(`外部請求: ${request.url()}`);
+    });
+    await use(async options => {
+      const scenario = new Scenario(options);
+      const server = await startServer(scenario);
+      servers.push(server);
+      await page.goto(server.url + PAGE);
+      return Object.assign(scenario, { server });
+    });
+    await Promise.all(servers.map(server => server.close()));
+    expect(problems).toEqual([]);
+  },
+});
+
+const active = page => page.evaluate(() => {
+  const el = document.activeElement;
+  return el === document.body ? 'body' : el.id;
+});
+
+// 焦點位置用 soft 斷言：一個步驟掉焦點時仍走完流程，一次列出全部問題，案例結果仍為失敗。
+async function focusIs(page, id, step) {
+  await expect.soft.poll(() => active(page), { message: `${step} 後的焦點`, timeout: 2_000 }).toBe(id);
+}
+
+// 等到畫面真的重繪過，避免把重繪前的焦點當成結果。
+async function redraw(page, action) {
+  const old = await page.locator('#threadApp > *').first().elementHandle();
+  await action();
+  await expect.poll(() => old.evaluate(el => el.isConnected), { message: '應重繪畫面' }).toBe(false);
+}
+
+// 只按 Tab 或 Shift+Tab 走到指定元件。途中每一站都要有可見的焦點樣式設定。
+async function tabTo(page, id) {
+  await expect(page.locator(`#${id}`)).toBeVisible();
+  const back = await page.evaluate(target => {
+    const from = document.activeElement;
+    return from !== document.body && !!(from.compareDocumentPosition(document.getElementById(target)) & Node.DOCUMENT_POSITION_PRECEDING);
+  }, id);
+  for (let i = 0; i < 40 && await active(page) !== id; i++) {
+    await page.keyboard.press(back ? 'Shift+Tab' : 'Tab');
+    const ring = await page.evaluate(() => {
+      const el = document.activeElement;
+      const style = getComputedStyle(el);
+      return el === document.body || (el.matches(':focus-visible') && style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) >= 1);
+    });
+    expect(ring, `Tab 停在 ${await active(page)} 時應有焦點樣式`).toBe(true);
+  }
+  expect(await active(page)).toBe(id);
+}
+
+async function press(page, id, key = 'Enter') {
+  await tabTo(page, id);
+  await page.keyboard.press(key);
+}
+
+async function typeInto(page, id, text) {
+  await tabTo(page, id);
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.type(text);
+  await expect(page.locator(`#${id}`)).toHaveValue(text);
+}
+
+// 焦點樣式真的畫得出來：同一位置比較有、無焦點樣式的影像，數出對比至少 3:1 的變動像素。
+async function focusPixels(page, lens) {
+  const { clip, perimeter } = await page.evaluate(() => {
+    const el = document.activeElement;
+    el.scrollIntoView({ block: 'nearest' });
+    const r = el.getBoundingClientRect();
+    const x = Math.max(0, r.left - 6), y = Math.max(0, r.top - 6);
+    return { perimeter: 2 * (r.width + r.height), clip: { x, y,
+      width: Math.min(innerWidth, r.right + 6) - x, height: Math.min(innerHeight, r.bottom + 6) - y } };
+  });
+  const shot = async () => (await page.screenshot({ clip, animations: 'disabled', scale: 'css' })).toString('base64');
+  const focused = await shot();
+  const style = await page.addStyleTag({ content: '*{outline:none!important;box-shadow:none!important}' });
+  const plain = await shot();
+  await style.evaluate(el => el.remove());
+  return { perimeter, changed: await lens.evaluate(async images => {
+    const [a, b] = await Promise.all(images.map(async data => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${data}`;
+      await image.decode();
+      const canvas = new OffscreenCanvas(image.width, image.height).getContext('2d');
+      canvas.drawImage(image, 0, 0);
+      return canvas.getImageData(0, 0, image.width, image.height).data;
+    }));
+    const channel = v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    const light = (d, i) => 0.2126 * channel(d[i]) + 0.7152 * channel(d[i + 1]) + 0.0722 * channel(d[i + 2]);
+    let count = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      const [low, high] = [light(a, i), light(b, i)].sort((x, y) => x - y);
+      if ((high + 0.05) / (low + 0.05) >= 3) count++;
+    }
+    return count;
+  }, [focused, plain]) };
+}
+
+// 門檻取元件周長的一半（以 CSS px 計），少於這個數量視為看不見。
+async function focusPainted(page, lens, step) {
+  const { changed, perimeter } = await focusPixels(page, lens);
+  expect.soft(changed, `${step} 的焦點樣式應看得見`).toBeGreaterThanOrEqual(perimeter / 2);
+}
+
+// 版面檢查：回傳問題清單，空陣列代表通過。
+async function layoutProblems(page) {
+  return page.evaluate(() => {
+    const problems = [];
+    const root = document.getElementById('threadApp');
+    const width = document.documentElement.clientWidth;
+    const name = el => el.id ? `#${el.id}` : `${el.tagName.toLowerCase()}「${el.textContent.trim().slice(0, 24)}」`;
+    if (document.documentElement.scrollWidth > width) problems.push(`頁面可水平捲動 ${document.documentElement.scrollWidth}>${width}`);
+    const shown = [...root.querySelectorAll('*')].filter(el => !el.closest('option') && el.getClientRects().length);
+    const texts = [];
+    for (const el of shown) {
+      const r = el.getBoundingClientRect();
+      if (r.left < -0.5 || r.right > width + 0.5) problems.push(`${name(el)} 超出畫面`);
+      const field = /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName);
+      if (!field && el.clientWidth && el.scrollWidth > el.clientWidth + 1) problems.push(`${name(el)} 內容寬於容器`);
+      if (field) continue;
+      for (const node of el.childNodes) if (node.nodeType === Node.TEXT_NODE && node.data.trim()) texts.push(node.data);
+    }
+    const visibleText = texts.join('\n');
+    // 關閉的下拉選單只顯示一行。放不下時，選項的完整內容必須在同一畫面另有可見文字。
+    for (const select of root.querySelectorAll('select')) {
+      const style = getComputedStyle(select);
+      const pen = document.createElement('canvas').getContext('2d');
+      pen.font = style.font;
+      const label = select.selectedOptions[0]?.text ?? '';
+      const room = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 16;
+      if (pen.measureText(label).width <= room) continue;
+      for (const part of label.split(/[（）]/).filter(Boolean)) {
+        if (!visibleText.includes(part)) problems.push(`${name(select)} 顯示不全且畫面沒有 ${part}`);
+      }
+    }
+    // 操作元件與文字區塊捲到畫面中央後，不得被其他元件蓋住。
+    for (const el of root.querySelectorAll('button,input,select,textarea,h2,h3,p,label,li')) {
+      el.scrollIntoView({ block: 'center' });
+      const r = el.getClientRects()[0];
+      if (!r || !r.width) continue;
+      const y = Math.min(Math.max(r.top + Math.min(r.height / 2, 12), 0), innerHeight - 1);
+      const hit = document.elementFromPoint(r.left + Math.min(r.width / 2, 12), y);
+      if (!hit || !(el.contains(hit) || hit.contains(el)) || hit === document.body) problems.push(`${name(el)} 被遮住`);
+      if (el.tagName === 'BUTTON' && r.height < 24) problems.push(`${name(el)} 高度不足 24px`);
+    }
+    window.scrollTo(0, 0);
+    return problems;
+  });
+}
+
+async function reflows(page, testInfo, view) {
+  await testInfo.attach(`${testInfo.title.split(' ')[0]}-${view}.png`, { body: await page.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png' });
+  expect.soft(await layoutProblems(page), view).toEqual([]);
+}
+
+async function login(page) {
+  await page.fill('#login-owner', 'staff');
+  await page.click('#login-btn');
+  await expect(page.locator('#thread-id-input')).toBeVisible();
+}
+
+async function openThread(page) {
+  await login(page);
+  await page.fill('#thread-id-input', ID.thread);
+  await page.click('#open-thread-btn');
+  await expect(page.locator('#thread-heading')).toContainText(ID.thread);
+}
+
+const app = page => page.locator('#threadApp');
+const gate = () => { let open; const wait = new Promise(resolve => { open = resolve; }); return { wait, open }; };
+
+test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page, open, browser }, testInfo) => {
+  const loaded = {};
+  page.on('response', async response => {
+    const name = new URL(response.url()).pathname.slice(1);
+    if (!name.startsWith('v1/')) loaded[name] = response.body();
+  });
+  const scenario = await open();
+  await expect(page.locator('#login-btn')).toBeVisible();
+  expect(scenario.server.address).toBe('127.0.0.1');
+  expect(Object.keys(loaded).filter(name => name !== 'favicon.ico').sort())
+    .toEqual(['application.mjs', 'forms.mjs', 'interaction.mjs', 'thread-workbench.html', 'thread-workbench.mjs']);
+  for (const [name, body] of Object.entries(loaded)) {
+    if (name === 'favicon.ico') continue;
+    const sha256 = data => createHash('sha256').update(data).digest('hex');
+    expect(sha256(await body), name).toBe(sha256(clientFile(name)));
+    testInfo.annotations.push({ type: 'sha256', description: `${name} ${sha256(await body)}` });
+  }
+  testInfo.annotations.push({ type: 'browser', description: `${browser.browserType().name()} ${browser.version()}` });
+  expect(await page.evaluate(async () => (await fetch('/README.md')).status)).toBe(404);
+});
+
+test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核、交還與返回', async ({ page, open, lens }) => {
+  const scenario = await open();
+  const step = async (name, id) => { await focusIs(page, id, name); if (await active(page) !== 'body') await focusPainted(page, lens, name); };
+
+  await page.keyboard.press('Tab');
+  await step('進入登入頁', 'login-owner');
+  // 檢查方法本身的反向驗證：拿掉焦點樣式後必須量不到變動。
+  const hidden = await page.addStyleTag({ content: ':focus-visible{outline:none}' });
+  expect((await focusPixels(page, lens)).changed).toBe(0);
+  await hidden.evaluate(el => el.remove());
+  await typeInto(page, 'login-owner', 'staff');
+  await press(page, 'login-btn');
+  await expect(page.locator('#thread-id-input')).toBeVisible();
+  await step('登入', 'home-heading');
+
+  await typeInto(page, 'thread-id-input', ID.thread);
+  await press(page, 'open-thread-btn', 'Space');
+  await expect(app(page)).toContainText('HUMAN_QUEUED');
+  await step('開啟 Thread', 'thread-heading');
+
+  await typeInto(page, 'take-over-reason', '旅客要求改期');
+  await press(page, 'claim-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE');
+  await step('接手', 'claim-btn');
+  expect(scenario.posts('take-over')[0].body.reason).toBe('旅客要求改期');
+
+  await typeInto(page, 'reply-text', '已為您查核保留');
+  await press(page, 'reply-submit');
+  await expect(page.locator('li.event')).toHaveCount(7);
+  await step('回覆', 'reply-submit');
+  await expect(page.locator('#reply-text')).toHaveValue('');
+  expect(scenario.posts('reply')[0].body).toEqual({ expected_epoch: 3, causation_id: ID.inbound, text: '已為您查核保留' });
+
+  await press(page, 'transfer-submit');
+  await expect(app(page)).toContainText('尚未接通');
+  await step('送出轉接', 'transfer-submit');
+  await press(page, 'check-transfer-btn');
+  await expect(app(page)).toContainText('已查核尚未接通');
+  await step('查核轉接，尚未接通', 'check-transfer-btn');
+  await press(page, 'check-transfer-btn');
+  await expect(app(page)).toContainText('已查核接通');
+  await step('查核轉接，已接通', 'thread-heading');
+
+  await typeInto(page, 'return-summary', '已改期，待系統確認');
+  await tabTo(page, 'return-unresolved');
+  await page.keyboard.type('確認車次');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('寄送新票');
+  await press(page, 'release-btn');
+  await expect(app(page)).toContainText('AI_ACTIVE');
+  await step('交還', 'release-btn');
+  await expect(page.locator('#take-over-reason')).toHaveValue('inbox');
+  await expect(page.locator('#return-summary')).toHaveValue('');
+  await expect(page.locator('#return-unresolved')).toHaveValue('');
+  expect(scenario.posts('return-to-ai')[0].body.ai_proposal).toEqual({ summary: '已改期，待系統確認', unresolved: ['確認車次', '寄送新票'] });
+
+  await press(page, 'back-btn');
+  await expect(page.locator('#thread-id-input')).toBeVisible();
+  await step('返回', 'open-thread-btn');
+  expect(scenario.writes().map(c => c.action)).toEqual(['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai']);
+});
+
+test('FOCUS-01 讀取中移到回覆欄輸入，重繪後焦點與未送出的文字都保留', async ({ page, open }) => {
+  const scenario = await open();
+  await openThread(page);
+  await typeInto(page, 'return-summary', '重新整理前已填的摘要');
+  const { wait, open: release } = gate();
+  scenario.fault('timeline', { gate: wait });
+  await press(page, 'thread-refresh-btn');
+  await expect.poll(() => scenario.calls.filter(c => c.action === 'timeline').length).toBe(2);
+  await focusIs(page, 'thread-refresh-btn', '讀取中');
+  await typeInto(page, 'reply-text', '讀取期間輸入的回覆');
+  await redraw(page, release);
+  await focusIs(page, 'reply-text', '重繪');
+  await expect.soft(page.locator('#reply-text')).toHaveValue('讀取期間輸入的回覆');
+  await expect.soft(page.locator('#return-summary')).toHaveValue('重新整理前已填的摘要');
+});
+
+test('FOCUS-02 讀取中重複按重新整理，畫面與焦點不消失', async ({ page, open }) => {
+  const scenario = await open();
+  await openThread(page);
+  const first = gate(), second = gate();
+  scenario.fault('timeline', { gate: first.wait });
+  await press(page, 'thread-refresh-btn');
+  await expect.poll(() => scenario.calls.filter(c => c.action === 'timeline').length).toBe(2);
+  scenario.fault('timeline', { gate: second.wait });
+  await page.keyboard.press('Enter');
+  await expect.poll(() => scenario.calls.filter(c => c.action === 'timeline').length).toBe(3);
+  const answered = page.waitForResponse(response => response.url().endsWith('/timeline'));
+  first.open();
+  await (await answered).finished();
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
+  await focusIs(page, 'thread-refresh-btn', '第一次讀取結束、第二次仍在讀取');
+  await redraw(page, second.open);
+  await expect(page.locator('#thread-refresh-btn')).toBeVisible();
+  await focusIs(page, 'thread-refresh-btn', '兩次讀取都結束');
+});
+
+test('FOCUS-03 看過三個子頁再返回，焦點逐層回到觸發按鈕', async ({ page, open }) => {
+  await open();
+  await openThread(page);
+  for (const view of ['citations', 'receipts', 'audio']) {
+    await press(page, `view-${view}-btn`);
+    await focusIs(page, `${view}-heading`, `開啟 ${view}`);
+    await press(page, 'back-btn');
+    await expect(page.locator('#thread-heading')).toBeVisible();
+    await focusIs(page, `view-${view}-btn`, `從 ${view} 返回`);
+  }
+  await press(page, 'back-btn');
+  await expect(page.locator('#thread-id-input')).toBeVisible();
+  await focusIs(page, 'open-thread-btn', '返回首頁');
+});
+
+// 送出接手後回應中斷，查核原操作後出現人工確認。claim 與 take-over 都只能送出一次。
+async function claimThenConfirm(page, scenario, beforeConfirm) {
+  scenario.fault('claim', { apply: true, cut: true });
+  await press(page, 'claim-btn');
+  await expect(page.locator('#recheck-btn')).toBeVisible();
+  await focusIs(page, 'thread-heading', '接手結果不明');
+  await beforeConfirm('結果不明');
+  await press(page, 'recheck-btn');
+  await expect(page.locator('#confirm-take-over-btn')).toBeVisible();
+  await focusIs(page, 'thread-heading', '查核後等待確認');
+  await beforeConfirm('等待確認');
+  await press(page, 'confirm-take-over-btn');
+  await expect(page.locator('#confirm-take-over-btn')).toHaveCount(0);
+  await expect(app(page)).toContainText('HUMAN_ACTIVE');
+  await focusIs(page, 'thread-heading', '確認接手');
+  expect(scenario.writes().map(c => c.action)).toEqual(['claim', 'take-over']);
+}
+
+const LONG_CASE = { long: true, voiceAudio: ['CONSENT_REQUIRED', 'DENIED'], transcriptAudio: ['REDACTED'] };
+
+for (const width of [320, 390, 1280]) {
+  test(`RWD-${width} 寬 ${width} CSS px 沒有水平捲動、裁切或遮擋，含長識別碼與長 business_key`, async ({ page, open }, testInfo) => {
+    await page.setViewportSize({ width, height: 800 });
+    const scenario = await open(LONG_CASE);
+    await reflows(page, testInfo, '登入');
+    await login(page);
+    await reflows(page, testInfo, '首頁');
+    await page.fill('#thread-id-input', ID.thread);
+    await page.click('#open-thread-btn');
+    await expect(app(page)).toContainText(LONG.business_key);
+    await expect(app(page)).toContainText(LONG.external_ref);
+    await reflows(page, testInfo, 'Thread');
+    for (const view of ['citations', 'receipts', 'audio']) {
+      await page.click(`#view-${view}-btn`);
+      await expect(page.locator(`#${view}-heading`)).toBeVisible();
+      await reflows(page, testInfo, view);
+      await page.click('#back-btn');
+      await expect(page.locator('#thread-heading')).toBeVisible();
+    }
+    await claimThenConfirm(page, scenario, view => reflows(page, testInfo, view));
+    await page.click('#transfer-submit');
+    await expect(app(page)).toContainText(LONG.transfer_id);
+    await reflows(page, testInfo, '轉接收據');
+    scenario.fault('timeline', { response: UNAVAILABLE });
+    await page.click('#thread-refresh-btn');
+    await expect(app(page)).toContainText('CHANNEL_UNAVAILABLE');
+    await reflows(page, testInfo, '讀取失敗');
+  });
+}
+
+// 以 1280x1024 為 100%，放大後的可用 CSS px 等比縮小。這是等效重排，不是操作瀏覽器的縮放功能。
+for (const [zoom, viewport] of [[100, { width: 1280, height: 1024 }], [200, { width: 640, height: 512 }], [400, { width: 320, height: 256 }]]) {
+  test.describe(() => {
+    test.use({ viewport, deviceScaleFactor: zoom / 100 });
+    test(`ZOOM-${zoom} 等效 ${zoom}% 縮放下可檢閱並完成接手確認`, async ({ page, open, lens }, testInfo) => {
+      const scenario = await open(LONG_CASE);
+      expect(await page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio])).toEqual([viewport.width, viewport.height, zoom / 100]);
+      await openThread(page);
+      await reflows(page, testInfo, 'Thread');
+      await claimThenConfirm(page, scenario, async view => {
+        await reflows(page, testInfo, view);
+        if (view !== '等待確認') return;
+        await expect(app(page)).toContainText(`Owner ${ID.staff}、epoch 3`);
+        await tabTo(page, 'confirm-take-over-btn');
+        await expect(page.locator('#confirm-take-over-btn')).toBeInViewport({ ratio: 1 });
+        await focusPainted(page, lens, '確認接手按鈕');
+      });
+    });
+  });
+}
+
+const REASONS = {
+  CONSENT_REQUIRED: '需要先取得錄音同意', NOT_RECORDED: '沒有錄音', REDACTED: '已依保留政策刪除', EXPIRED: '保存期限已過',
+  METADATA_ONLY: '僅保留錄音中繼資料', DENIED: '沒有播放這段錄音的權限', UNAVAILABLE: '沒有可播放的錄音檔案',
+  UNKNOWN: '無法判定錄音存取狀態',
+};
+
+test('AUDIO-01 八種不可播放狀態在 Session 與錄音頁都有可見原因', async ({ page, open }) => {
+  expect(Object.keys(REASONS)).toEqual(AUDIO_STATUSES);
+  const scenario = await open({ voiceAudio: AUDIO_STATUSES });
+  await openThread(page);
+  const voices = scenario.sessions.filter(s => s.audio);
+  expect(voices).toHaveLength(8);
+  for (const { session_id, audio } of voices) {
+    await expect(page.locator(`li[data-session-id="${session_id}"]`).getByText(REASONS[audio.access_status])).toBeVisible();
+  }
+  await page.click('#view-audio-btn');
+  await expect(page.locator('#audio-heading')).toBeVisible();
+  for (const { session_id, audio } of voices) {
+    await expect(app(page).locator('li', { hasText: session_id })).toContainText(REASONS[audio.access_status]);
+  }
+});
+
+test('AUDIO-02 逐字稿自己的錄音狀態也有可見原因', async ({ page, open }) => {
+  // 事件可有與 session 不同的錄音紀錄，見 timeline_projection.py 的 _resolve_audio_access()。
+  const scenario = await open({ transcriptAudio: AUDIO_STATUSES });
+  await openThread(page);
+  for (const { event_id, audio } of scenario.events.filter(e => e.event_type === 'TRANSCRIPT')) {
+    await expect.soft(page.locator(`li[data-event-id="${event_id}"]`), audio.access_status)
+      .toContainText(REASONS[audio.access_status], { timeout: 1000 });
+  }
+});
+
+test('AUDIO-03 不需音訊即可完成轉接查核與回覆', async ({ page, open }) => {
+  await page.addInitScript(() => {
+    window.audioUse = [];
+    HTMLMediaElement.prototype.play = async function () { window.audioUse.push('play'); };
+    for (const name of ['AudioContext', 'webkitAudioContext', 'Audio']) window[name] = class { constructor() { window.audioUse.push(name); } };
+  });
+  const scenario = await open();
+  await openThread(page);
+  await page.click('#claim-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE');
+  await page.click('#transfer-submit');
+  await page.click('#check-transfer-btn');
+  await expect(app(page)).toContainText('已查核尚未接通');
+  await page.fill('#reply-text', '已查核轉接狀態，改以文字回覆');
+  await page.click('#reply-submit');
+  await expect(app(page)).toContainText('尚未確認，不得顯示為已送出');
+  await expect(page.locator('li.event')).toHaveCount(7);
+  expect(scenario.posts('reply')).toHaveLength(1);
+  expect(await page.locator('audio,video').count()).toBe(0);
+  expect(await page.evaluate(() => window.audioUse)).toEqual([]);
+});
+
+test('NEG-01 回覆結果不明：只能查核，查到原事件後不重送', async ({ page, open }) => {
+  const scenario = await open();
+  await openThread(page);
+  await page.click('#claim-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE');
+  const before = scenario.writes().length;
+  await page.fill('#reply-text', '只能送出一次');
+  scenario.fault('reply', { apply: true, cut: true });
+  await press(page, 'reply-submit');
+  await expect(app(page)).toContainText('上一個操作的結果尚未確認，請勿重新送出');
+  await focusIs(page, 'thread-heading', '回覆結果不明');
+  await expect(page.locator('#threadApp button')).toHaveText(['重新查核', '返回', '登出']);
+  await page.keyboard.press('Enter');
+  await press(page, 'recheck-btn');
+  await expect(page.locator('#reply-submit')).toBeVisible();
+  await expect(page.locator(`li[data-event-id="${scenario.posts('reply')[0].key}"]`)).toBeVisible();
+  await focusIs(page, 'thread-heading', '查核完成');
+  expect(scenario.posts('reply')).toHaveLength(1);
+  expect(scenario.writes()).toHaveLength(before + 1);
+});
+
+test('NEG-02 轉接結果不明：反覆查核也不重送，且沒有其他可寫操作', async ({ page, open }) => {
+  const scenario = await open();
+  await openThread(page);
+  scenario.fault('transfer', { apply: true, response: UNAVAILABLE });
+  await press(page, 'transfer-submit');
+  await expect(page.locator('#recheck-btn')).toBeVisible();
+  for (let i = 0; i < 3; i++) {
+    await redraw(page, () => press(page, 'recheck-btn'));
+    await expect(app(page)).toContainText('目前身分或狀態沒有可操作的項目');
+    await expect(page.locator('#actions-panel button')).toHaveCount(0);
+  }
+  await focusIs(page, 'recheck-btn', '反覆查核');
+  expect(scenario.writes().map(c => c.action)).toEqual(['transfer']);
+});
+
+test('NEG-03 撤權：寫入或讀取被拒後清空受限資料，不再送出', async ({ page, open }) => {
+  for (const when of ['寫入', '讀取']) {
+    const scenario = await open();
+    await openThread(page);
+    await page.click('#claim-btn');
+    await expect(app(page)).toContainText('HUMAN_ACTIVE');
+    await page.fill('#reply-text', '撤權前輸入的內容');
+    const before = scenario.writes().length;
+    scenario.revoked = true;
+    await press(page, when === '寫入' ? 'reply-submit' : 'thread-refresh-btn');
+    await expect(app(page)).toContainText('工作階段已被收回');
+    await focusIs(page, 'home-heading', `${when}被撤權`);
+    const left = await page.evaluate(() => ({ html: document.documentElement.outerHTML, title: document.title, url: location.href,
+      fields: [...document.querySelectorAll('input,textarea,select')].map(el => [el.id, el.value]),
+      stored: localStorage.length + sessionStorage.length, cookie: document.cookie }));
+    for (const [name, value] of Object.entries({ ...ID, ...scenario.refs, text: '撤權前輸入的內容' })) {
+      expect(JSON.stringify(left).includes(value), `${when}被撤權後不得留下 ${name}`).toBe(false);
+    }
+    expect(left.fields).toEqual([['login-owner', '']]);
+    expect([left.stored, left.cookie]).toEqual([0, '']);
+    expect(scenario.writes()).toHaveLength(before + (when === '寫入' ? 1 : 0));
+    // 用同一身分重新登入仍被拒絕，也不會補送先前的寫入。
+    await page.fill('#login-owner', 'staff');
+    await redraw(page, () => page.click('#login-btn'));
+    expect(scenario.calls.at(-1).action).toBe('context');
+    await expect(page.locator('#login-btn')).toBeVisible();
+    expect(scenario.writes()).toHaveLength(before + (when === '寫入' ? 1 : 0));
+  }
+});
+
+test('NEG-04 讀取失敗：顯示原因並可重試，已完成的寫入不重送', async ({ page, open }) => {
+  const scenario = await open();
+  await openThread(page);
+  await page.click('#claim-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE');
+  const before = scenario.writes().length;
+  await page.fill('#reply-text', '寫入成功但重新讀取失敗');
+  scenario.fault('timeline', { response: UNAVAILABLE });
+  await press(page, 'reply-submit');
+  await expect(app(page)).toContainText('CHANNEL_UNAVAILABLE');
+  await expect(app(page)).not.toContainText(ID.thread);
+  await focusIs(page, 'home-heading', '讀取失敗');
+  scenario.fault('timeline', { response: UNAVAILABLE });
+  await redraw(page, () => press(page, 'recheck-btn'));
+  await expect(app(page)).toContainText('CHANNEL_UNAVAILABLE');
+  await focusIs(page, 'recheck-btn', '重試仍失敗');
+  await press(page, 'recheck-btn');
+  await expect(page.locator(`li[data-event-id="${scenario.posts('reply')[0].key}"]`)).toBeVisible();
+  await focusIs(page, 'thread-heading', '重試成功');
+  expect(scenario.posts('reply')).toHaveLength(1);
+  expect(scenario.writes()).toHaveLength(before + 1);
+});
+
+test('NEG-05 送出中連按不重複寫入', async ({ page, open }) => {
+  const scenario = await open();
+  await openThread(page);
+  await page.click('#claim-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE');
+  const { wait, open: release } = gate();
+  await page.fill('#reply-text', '連按只算一次');
+  scenario.fault('reply', { gate: wait });
+  await tabTo(page, 'reply-submit');
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Enter');
+  await expect.poll(() => scenario.posts('reply').length).toBe(1);
+  release();
+  await expect(page.locator('li.event')).toHaveCount(7);
+  expect(scenario.posts('reply')).toHaveLength(1);
+});

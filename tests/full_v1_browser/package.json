@@ -1,0 +1,15 @@
+{
+  "name": "travel-workbench-browser-tests",
+  "description": "只作測試依賴：在 GitHub 主機以固定版本 Chromium 驗證 clients/full_v1 工作台。",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

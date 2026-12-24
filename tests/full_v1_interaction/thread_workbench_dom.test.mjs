@@ -2389,3 +2389,33 @@ test('access_controls：轉接結果查核遇到暫時性失敗（逾時／5xx�
   assert.ok(x.e('threadApp').innerHTML.includes('上次查核暫時失敗，請重試'), '暫時性失敗須明確提示可重試，不是悄悄維持原樣');
   assert.ok(x.e('threadApp').innerHTML.includes('check-transfer-btn'), '仍須保留可重試的查核入口');
 });
+
+test('human_workflow：交還續辦 work.return-to-ai 送出中再按一次交還，結果不明後仍能查核回 Thread，不遺失這筆續辦', async () => {
+  const fixture = timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'KNOWN' } });
+  const srv = server({ fixture });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'RUNNING', work_type: 'BOOKING' }));
+  let returnToAiCalls = 0;
+  let lose;
+  srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => {
+    returnToAiCalls += 1;
+    srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
+      state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-2' }, owner_epoch: 5, human_connected: false } } };
+    return new Promise((_, reject) => { lose = () => reject(new TypeError('response lost')); });
+  });
+  const { x, m } = await openThread(srv);
+  x.e('return-summary').value = 'hello';
+  x.click('release');
+  await flush();
+  assert.equal(returnToAiCalls, 1);
+  x.click('release'); // return-to-ai 尚未回應，畫面仍是原本的 Thread
+  await flush();
+  lose();
+  await flush();
+  assert.equal(m.ui.state.phase, 'CHECK_ORIGINAL');
+  x.click('recheck');
+  await flush();
+  assert.equal(returnToAiCalls, 1, '不得重送 work.return-to-ai');
+  assert.equal(m.ui.state.route.group, 'thread', '重讀 Thread 已能確認生效，不得永遠停在查核畫面');
+  assert.equal(m.ui.state.data.header.ownership.state, 'AI_ACTIVE');
+});

@@ -20,6 +20,17 @@ DOM 對既有 UI/J 對照表及 UCV-10/11、V1-AT-047/060 的影響；不重複�
 [application-review.md](application-review.md)。該文件明確把 injected-domain Node loop、
 記憶體 WSGI adapter 與實機／外部環境分開，不能以其中任一較窄結果認列另一層。
 
+## 工作台證據分層（2026-12-25 更新）
+
+`VOICE-E2E-TRAVEL-01-DEV-52` 新增真實 Chromium 測試後，工作台證據分成三層。較窄的結果不能認列為下一層。
+執行編號、SHA 與缺陷修正見 [Chromium 模擬驗證](../../verification/workbench-browser/README.md)。第一至三輪的段落保留當時的歷史結論。
+
+| 層級 | 目前狀態 | 涵蓋 | 不涵蓋 |
+| --- | --- | --- | --- |
+| DOM 替身（Node） | 已執行。三套共 143 項，由 `test_client.py` 納入 hosted `validate` | 狀態投影、按鈕接線、查核與續辦流程 | 真實 DOM、CSS、鍵盤與版面 |
+| Chromium 模擬（GitHub 主機、合成 API） | 已執行。19 項通過、0 略過 | 純鍵盤流程、焦點位置與可見焦點樣式、320／390／1280 px 重排、100／200／400% 等效重排、錄音不可播放原因、結果不明／撤權／讀取失敗 | 實機、觸控、瀏覽器縮放功能、輔助科技、其他瀏覽器、真實 API |
+| 實機 | **NOT RUN** | 無 | V1-AT-047、V1-AT-060 與 `design_and_devices` 都需要這一層，由原卡 `VOICE-E2E-TRAVEL-01` 保留 |
+
 ## 判讀範圍
 
 現有 `clients/full_v1/forms.mjs` 定義路由群組與可送動作；
@@ -99,7 +110,7 @@ token 不可再次提交。`partial` 分支也只是一筆合成資料。
 | 手機決策（UI-12） | `python3 -m pytest tests/full_v1_interaction/test_accessibility_assertions.py tests/full_v1_interaction/test_mobile_decision_controls.py -q` | 有效控制項可操作；授權到期、切店或晚到結果後，決策內容與 controls 清空 | 合成 trace，無 viewport、DOM、觸控或螢幕閱讀器 |
 | 鍵盤焦點（UI-03/12） | `python3 -m pytest tests/full_v1_interaction/test_accessibility_assertions.py tests/full_v1_interaction/test_draft_focus_identity.py -q` | 關閉後回 trigger 或 fallback；通知晚到不搶草稿焦點 | 合成 focus target，非真實 tab order／瀏覽器焦點 |
 | 無音訊操作（UI-05） | `python3 -m pytest tests/full_v1_interaction/test_accessibility_assertions.py tests/full_v1_interaction/test_without_audio_controls.py -q` | `audio_available=False` 時仍見文字 transcript、結果及「查核保留」；通話結束不標完成 | 無音訊裝置／轉錄、沒有真實 player 或輔助科技 |
-| 縮放（V1-AT-060） | 在桌面及窄螢幕各開啟必要決策、鍵盤操作和無音訊替代；瀏覽器縮放依序設為 `100%`、`200%`、`400%`，重做選項檢閱／送出或返回 | 原因、證據摘要、完整選項與目前焦點仍可辨識及操作；不以水平捲動或只靠顏色隱藏資訊 | **NOT RUN**：現有無 DOM／browser／代表尺寸；規格 §10.2 僅要求列為待驗，不可由合成 trace 推定 |
+| 縮放（V1-AT-060） | 在桌面及窄螢幕各開啟必要決策、鍵盤操作和無音訊替代；瀏覽器縮放依序設為 `100%`、`200%`、`400%`，重做選項檢閱／送出或返回 | 原因、證據摘要、完整選項與目前焦點仍可辨識及操作；不以水平捲動或只靠顏色隱藏資訊 | Chromium 等效重排已執行（[ZOOM-100／200／400](../../verification/workbench-browser/README.md)），涵蓋接手確認。瀏覽器縮放功能與實機仍為 **NOT RUN** |
 | 16 J 指定 route/action | `node --test tests/full_v1_interaction/interaction.test.mjs` | 每個 J 的指定 domain command 只送一次，正常與 partial read projection 可被 controller 讀取 | injected domain、非 HTTP service／browser／外部 connector；**不是 23 UI 的 Node 實跑** |
 | Thread 工作台 DOM（UI-04/05/11/19、UCV-10） | `node --test tests/full_v1_interaction/thread_workbench_dom.test.mjs tests/full_v1_interaction/thread_timeline.test.mjs` | claim/reply/transfer/release 按鈕真的呼叫 `submit()`；焦點回 trigger 或 `tabindex="-1"` 備援；`CHECK_ORIGINAL` 期間停用可寫操作；無音訊時顯示具體原因文字 | Node 手造 DOM 替身（字串比對 `innerHTML` 取得 id，非真實 DOM tree／CSS／事件派送，見 `thread_workbench_dom.test.mjs:1-38`）；**不是瀏覽器、裝置、viewport 或縮放證據** |
 
@@ -107,10 +118,10 @@ token 不可再次提交。`partial` 分支也只是一筆合成資料。
 
 | 規格項 | 現有靜態依據 | 本卡結論 |
 | --- | --- | --- |
-| UCV-10 統一真人工作台與 Timeline | 第一、二輪：`Interaction` 有 `take-over/return-to-ai`、草稿隔離與 `back()`；`assert_j15` 模擬 owner 競爭。**第三輪新增**：`clients/full_v1/thread-workbench.mjs`（1068 行）＋`thread-workbench.html` 把 `timeline_projection` 的 header／sessions／events／operations 投影成真的 DOM，claim/reply/transfer/release 按鈕直接接回既有 `Interaction.submit()`，`thread_workbench_dom.test.mjs`（2391 行，39 項）與 `thread_timeline.test.mjs`（803 行，29 項）以 Node DOM-stub／adapter 層驗證 | **部分完成，仍非最終驗收**：真的 Timeline／header／claim-reply-transfer-release DOM 元件、電話轉接 connected evidence（`connection_status` 徽章＋`transfer-evidence` 查核結果，`renderSession()`／`renderTransferReceipt()`）、role／purpose（`identity.status/method`、引用 `source.purpose`）及 retention 相關原因文字（`REDACTED`／`EXPIRED`）**已存在且為顯示用途**——但這些是唯讀呈現，不是可互動的 consent 控制項（沒有錄音同意的開關 UI）。事件正文／逐字稿文字本身無可讀端點（已知缺口）。以上全部只在 Node 手造 DOM 替身（非 jsdom／真實瀏覽器，見 `thread_workbench_dom.test.mjs:1-38` 的 `environment()`／`element()`／`getElementById` 字串比對實作）下驗證，真實瀏覽器、裝置、CSS／breakpoint、縮放與真實鍵盤可見焦點仍是「未執行」 |
+| UCV-10 統一真人工作台與 Timeline | 第一、二輪：`Interaction` 有 `take-over/return-to-ai`、草稿隔離與 `back()`；`assert_j15` 模擬 owner 競爭。**第三輪新增**：`clients/full_v1/thread-workbench.mjs`（1068 行）＋`thread-workbench.html` 把 `timeline_projection` 的 header／sessions／events／operations 投影成真的 DOM，claim/reply/transfer/release 按鈕直接接回既有 `Interaction.submit()`，`thread_workbench_dom.test.mjs`（2391 行，39 項）與 `thread_timeline.test.mjs`（803 行，29 項）以 Node DOM-stub／adapter 層驗證 | **部分完成，仍非最終驗收**：真的 Timeline／header／claim-reply-transfer-release DOM 元件、電話轉接 connected evidence（`connection_status` 徽章＋`transfer-evidence` 查核結果，`renderSession()`／`renderTransferReceipt()`）、role／purpose（`identity.status/method`、引用 `source.purpose`）及 retention 相關原因文字（`REDACTED`／`EXPIRED`）**已存在且為顯示用途**——但這些是唯讀呈現，不是可互動的 consent 控制項（沒有錄音同意的開關 UI）。事件正文／逐字稿文字本身無可讀端點（已知缺口）。第三輪只有 Node 手造 DOM 替身。後續已在真實 Chromium 以合成 API 驗證版面重排、等效縮放、鍵盤流程與可見焦點（[紀錄](../../verification/workbench-browser/README.md)），裝置與真實 API 仍是「未執行」 |
 | UCV-11 跨渠道 E2E 與競態／故障 | J-01/J-11/J-15 合成序列及 16 條 injected-domain loop；第三輪疊加 `thread_timeline.test.mjs` 的 claim／take-over／reply／轉接未接／release／return-to-ai 端對端序列與 25 輪 Codex 獨審重現案例 | **未完成／待同版整合驗收**：沒有同 SHA DB migration、API/worker log、channel event ID、provider／operation receipt；`/v1/context` 已回傳 `actor_id`，但既有弱證據 fencing 本身仍不比對 `actor_id`（見 J-15 列），`transfer` 仍無可查核收據（只能由真人主動觸發 `transfer-evidence` 查詢，不是自動和解）。不得用本地 unit/DOM-stub pass 認列 12 項情境 |
-| V1-AT-047（手機必要事項） | 規格 §11.3：手機可看原因、證據摘要及作出具體決定；現有合成 `assert_mobile_decision` 有同三類欄位。第三輪核對：`thread-workbench.html` 僅有一個 `@media (max-width:30rem)` 寬度斷點（按鈕改滿版），`thread-workbench.mjs`／`thread_workbench_dom.test.mjs` 全文無 `viewport`／`matchMedia`／窄螢幕渲染斷言（已查證：grep 無結果） | **未認列／NOT RUN**：實機以手機開啟必要決策，核對原因、證據摘要及選項完整可見並可作出一項具體決定；現有僅合成 trace 與一個未經驗證的 CSS 斷點，無 viewport／觸控／真實決策結果。本 VM 不得啟動瀏覽器或裝置模擬工具（指派限制），無法自行補上這項驗收 |
-| V1-AT-060（鍵盤、手機、縮放、無音訊） | 規格 §11.3；合成 `assert_keyboard_focus`、`assert_mobile_decision`、`assert_without_audio`；本文件的 100/200/400% 步驟。第三輪新增：`thread-workbench.mjs` 的 `focusAfterRender()`（§438-446）／`lastFocusTriple` 把關閉後焦點回 trigger／消失時回 `tabindex="-1"` 備援標題接成真的呼叫，`thread_workbench_dom.test.mjs` 以 DOM-stub 驗證兩種情境；`audioLine()` 把無音訊／不可播放時的文字替代接成真的 DOM，同檔驗證 7 種 `access_status` | **部分完成，仍 NOT RUN**：鍵盤焦點回 trigger/fallback、關閉／不可用音訊時的文字替代**已有 DOM-stub 證據**（非真實瀏覽器）；手機完整原因與具體決定的重驗、100/200/400% 縮放**仍完全沒有任何程式碼或測試**（已查證 grep `zoom|縮放|100%|200%|400%` 僅命中規格與免責聲明文字，無實作）。沒有 browser、裝置、真實縮放或輔助科技證據；本 VM 的服務限制不允許啟動瀏覽器驗證這兩項 |
+| V1-AT-047（手機必要事項） | 規格 §11.3：手機可看原因、證據摘要及作出具體決定；現有合成 `assert_mobile_decision` 有同三類欄位。第三輪核對：`thread-workbench.html` 僅有一個 `@media (max-width:30rem)` 寬度斷點（按鈕改滿版），`thread-workbench.mjs`／`thread_workbench_dom.test.mjs` 全文無 `viewport`／`matchMedia`／窄螢幕渲染斷言（已查證：grep 無結果） | **未認列／NOT RUN**：實機以手機開啟必要決策，核對原因、證據摘要及選項完整可見並可作出一項具體決定；合成 trace 之外，工作台的 320／390 px 重排與接手確認已有 Chromium 模擬（[RWD 案例](../../verification/workbench-browser/README.md)），但不含決策卡、觸控或真實決策結果，不能認列本項 |
+| V1-AT-060（鍵盤、手機、縮放、無音訊） | 規格 §11.3；合成 `assert_keyboard_focus`、`assert_mobile_decision`、`assert_without_audio`；本文件的 100/200/400% 步驟。第三輪新增：`thread-workbench.mjs` 的 `focusAfterRender()` 把關閉後焦點回 trigger／消失時回 `tabindex="-1"` 備援標題接成真的呼叫，`thread_workbench_dom.test.mjs` 以 DOM-stub 驗證兩種情境；`audioLine()` 把無音訊／不可播放時的文字替代接成真的 DOM，同檔驗證 7 種 `access_status` | **部分完成，實機仍 NOT RUN**：鍵盤流程、可見焦點、100／200／400% 等效重排與無音訊操作已有 DOM 替身與 Chromium 模擬兩層證據（[紀錄](../../verification/workbench-browser/README.md)）。實體手機、瀏覽器縮放功能與輔助科技沒有證據，本項不認列通過 |
 
 ## 退修修正與複驗（候選 `469fd81a4270dbd1460731b27e88f827533ed82d`）
 
@@ -203,3 +214,6 @@ jsdom／playwright 等），且本次 dispatch 的 VM 限制明示不得啟動�
 引入新的 DOM／CSS 模擬套件本身屬新元件，需先依 OSS-02 走版本、授權、成本、測試、退出與
 復原核可，不是本卡可在單一輪內靜默新增的依賴。因此這兩項維持誠實記錄為 `NOT RUN`，交
 末卡或具瀏覽器／裝置環境的後續任務補齊，而不是降低驗收要求或以合成觀測頂替。
+
+後續註記（2026-12-25）：上段是第三輪當時的狀態。`VOICE-E2E-TRAVEL-01-DEV-52` 已依 OSS-02 加入只作測試用的
+Playwright，並在 GitHub 主機完成 Chromium 模擬，見[驗證紀錄](../../verification/workbench-browser/README.md)。實機部分沒有改變，仍為 `NOT RUN`。
