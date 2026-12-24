@@ -1243,11 +1243,11 @@ def issue_api_key(state: State, instance: Instance, name: str, suffix: str = "")
     return key["token"]
 
 
-def delete_api_key(state: State, instance: Instance, key: str) -> None:
+def delete_api_key(state: State, instance: Instance, key: str, *, token: str = "") -> None:
     """以同一帳號刪除 API key。端點把 key 放在網址路徑，錯誤訊息須先遮蔽。查無 key 時引擎同樣回報成功。"""
     try:
         _bootstrap_call(instance.base_url, "DELETE", f"{TOKENS_PATH}/{key}",
-                        token=state.secrets()["RAGFLOW_LOGIN_TOKEN"])
+                        token=token or state.secrets()["RAGFLOW_LOGIN_TOKEN"])
     except MeasurementError as exc:
         raise MeasurementError(redact(str(exc), [key])) from None
 
@@ -3737,8 +3737,10 @@ class DedicatedMeasurement(Measurement):
             after = {name: self._try_key(tenant, key, query) for name, key in (("old", old_key), ("new", new_key))}
             final = self._ask(tenant)
             observed["old_key_deleted"] = self._ask(other)
-            logs = self.stacks[tenant].log_mentions(
-                {"old_key": old_key, "new_key": new_key, "token_endpoint": TOKENS_PATH})
+            probe_refused = self._refused_deletion(own, instance)
+            logs = self.stacks[tenant].log_mentions({
+                "deleted_key": old_key, "key_in_use": new_key,
+                "key_of_refused_deletion": own.secrets()["REFUSED_DELETION_PROBE"]})
         finally:
             # 中途失敗時，只留下登記正在使用的那一把 key，並清除補充文件。
             try:
@@ -3765,15 +3767,27 @@ class DedicatedMeasurement(Measurement):
             "new_key_still_accepted": self._key_accepted(after["new"]) and self._cited(final),
             "own_containers_untouched": bool(started[tenant]) and started[tenant] == self._started_at(tenant),
             **self._other_checks(tenant, started, observed, ("both_keys_active", "reference_switched", "old_key_deleted")),
-            # 查得到同一端點的紀錄，才能證明「沒有出現」不是因為讀不到日誌。
-            "log_search_is_valid": bool(logs["token_endpoint"]["container_output_lines"]
-                                        and logs["token_endpoint"]["log_file_lines"]),
-            "new_key_absent_from_engine_log": not logged("new_key"),
+            # 查得到被拒的那一次，才能證明「沒有出現」不是因為讀不到日誌。
+            "log_search_is_valid": probe_refused and bool(
+                logs["key_of_refused_deletion"]["container_output_lines"]
+                and logs["key_of_refused_deletion"]["log_file_lines"]),
+            "key_in_use_absent_from_engine_log": not logged("key_in_use"),
             "both_keys_kept_for_scan": self._keys_kept(tenant, "RAGFLOW_API_KEY"),
         }, tenant=tenant, both_active=together, rotation=rotation, registrations={"before": registered, "after": switched},
             answers=answers, ingested=ingested, supplementary_hits=found, cleanup=cleanup, after_deletion=after,
             answers_after_deletion=final, other_tenant=observed, engine_log=logs,
-            deleted_key_written_to_engine_log=logged("old_key"))
+            deleted_key_written_to_engine_log=logged("deleted_key"))
+
+    @staticmethod
+    def _refused_deletion(own: State, instance: Instance) -> bool:
+        """以無效權杖刪除一個從未存在的合成 key。引擎預設只記錄警告以上，成功的請求可能不留紀錄，因此以被拒的請求作對照。"""
+        probe = "ragflow-" + secrets.token_urlsafe(32)
+        own.add_secret("REFUSED_DELETION_PROBE", probe)
+        try:
+            delete_api_key(own, instance, probe, token="invalid-token")
+        except MeasurementError as exc:
+            return "HTTP 401" in str(exc)
+        return False
 
     def _api_container(self, tenant: str) -> dict[str, Any]:
         [row] = [row for row in project_containers(self.instances[tenant].project)

@@ -2089,8 +2089,11 @@ class DedicatedWorld:
     def account_call(self, base_url, method, path, *, body=None, token=None):
         """以帳號權杖新增與刪除 API key。刪除不存在的 key 同樣回報成功。"""
         [tenant] = [name for name, item in DEDICATED.items() if item.base_url == base_url]
-        assert token == f"login-{tenant}"
         self.log.append((tenant, method, path.split("/ragflow-")[0]))
+        if token != f"login-{tenant}":
+            if "accepts_any_token" in self.faults:
+                return None, {}
+            raise live.MeasurementError(f"引擎開通 {path} 回應 HTTP {self.faults.get('refusal', 401)}")
         if method == "POST":
             token = "key-north" if "reissues_same_key" in self.faults else "ragflow-" + uuid4().hex
             key = {"token": token, "beta": uuid4().hex}
@@ -2104,10 +2107,10 @@ class DedicatedWorld:
         return None, {}
 
     def log_mentions(self, needles):
-        assert set(needles) == {"old_key", "new_key", "token_endpoint"}
         values = self.measurement.state.of(DEDICATED["north"]).secrets()
-        assert (needles["old_key"], needles["new_key"]) == (values["RAGFLOW_API_KEY"], values["RAGFLOW_API_KEY_ROTATED"])
-        hidden = {"new_key", *self.faults.get("not_logged", ())} - set(self.faults.get("logged", ()))
+        assert needles == {"deleted_key": values["RAGFLOW_API_KEY"], "key_in_use": values["RAGFLOW_API_KEY_ROTATED"],
+                           "key_of_refused_deletion": values["REFUSED_DELETION_PROBE"]}
+        hidden = {"deleted_key", "key_in_use", *self.faults.get("not_logged", ())} - set(self.faults.get("logged", ()))
         return {name: {"container_output_lines": int(name not in hidden),
                        "log_file_lines": {} if name in hidden else {"/ragflow/logs/server_main.log": 1}}
                 for name in needles}
@@ -2336,8 +2339,10 @@ OTHER_NOT_CITED = {"other_tenant_cited_at_every_step"}
     ("api_key_rotation", {"uncited": "south"}, OTHER_NOT_CITED),
     ("api_key_rotation", {"uncited": "north"}, {
         "both_keys_accepted_together", "new_reference_served_query_and_sync", "new_key_still_accepted"}),
-    ("api_key_rotation", {"not_logged": ["token_endpoint"]}, {"log_search_is_valid"}),
-    ("api_key_rotation", {"logged": ["new_key"]}, {"new_key_absent_from_engine_log"}),
+    ("api_key_rotation", {"not_logged": ["key_of_refused_deletion"]}, {"log_search_is_valid"}),
+    ("api_key_rotation", {"accepts_any_token": True}, {"log_search_is_valid"}),
+    ("api_key_rotation", {"refusal": 503}, {"log_search_is_valid"}),
+    ("api_key_rotation", {"logged": ["key_in_use"]}, {"key_in_use_absent_from_engine_log"}),
     ("connector_key_rotation", {"create_drops_settings": True}, {
         "connector_readable_before_rotation", "other_settings_unchanged"}),
     ("connector_key_rotation", {"stop_ignored": True}, {"only_the_api_was_stopped"}),
@@ -2367,19 +2372,20 @@ def test_rotation_drills_reject_each_defect(tmp_path, monkeypatch, name, faults,
 
 def test_api_key_rotation_order_and_final_state(tmp_path, monkeypatch):
     result, _, world = run_dedicated(tmp_path, monkeypatch, "api_key_rotation")
-    # 只新增一把、只刪除舊的一把，過程沒有操作容器。
-    assert world.log == [("north", "POST", live.TOKENS_PATH), ("north", "DELETE", f"{live.TOKENS_PATH}/key-north")]
+    # 只新增一把、只刪除舊的一把，另有一次以無效權杖送出的對照。過程沒有操作容器。
+    assert world.log == [("north", "POST", live.TOKENS_PATH), ("north", "DELETE", f"{live.TOKENS_PATH}/key-north"),
+                         ("north", "DELETE", live.TOKENS_PATH)]
     assert world.keys["north"] == {world.travel.api_key("north")} and world.keys["south"] == {"key-south"}
     assert not world.documents.docs and result["cleanup"]["settled_record"]["index_state"] == "DELETED"
     assert result["rotation"]["previous_credential_ref"] == DEDICATED["north"].credential_ref
-    assert result["deleted_key_written_to_engine_log"] is True
+    assert result["deleted_key_written_to_engine_log"] is False
     with pytest.raises(live.MeasurementError):
         world.travel._resolver(DEDICATED["north"].credential_ref)
     # 部署定義不變，既有的登記檢查仍以它比對。
     assert world.measurement.instances == DEDICATED
-    # 引擎沒有把 key 寫入日誌時照實記錄，不影響判定。
-    other, failed, _ = run_dedicated(tmp_path / "unlogged", monkeypatch, "api_key_rotation", not_logged=["old_key"])
-    assert not failed and other["deleted_key_written_to_engine_log"] is False
+    # 引擎把已刪除的 key 寫入日誌時照實記錄，不影響判定。
+    other, failed, _ = run_dedicated(tmp_path / "logged", monkeypatch, "api_key_rotation", logged=["deleted_key"])
+    assert not failed and other["deleted_key_written_to_engine_log"] is True
 
 
 def test_api_key_rotation_requires_the_new_key_behind_the_new_reference(tmp_path, monkeypatch):
@@ -2447,8 +2453,9 @@ def test_rotated_secrets_keep_both_values_for_masking_and_scanning(tmp_path, mon
         assert getattr(world.measurement, name)()["result"] == "passed"
     own = current.of(DEDICATED["north"]).secrets()
     added = {own[name] for name in ("RAGFLOW_API_KEY_ROTATED", "RAGFLOW_BETA_KEY_ROTATED",
-                                    "RAGFLOW_CONNECTOR_KEY_ROTATED", "CONNECTOR_ROTATION_CREDENTIAL")}
-    assert len(added) == 4 and set(current.secret_values()) == before | added
+                                    "REFUSED_DELETION_PROBE", "RAGFLOW_CONNECTOR_KEY_ROTATED",
+                                    "CONNECTOR_ROTATION_CREDENTIAL")}
+    assert len(added) == 5 and set(current.secret_values()) == before | added
     current.evidence.mkdir(parents=True, exist_ok=True)
     for index, name in enumerate(("RAGFLOW_API_KEY", "RAGFLOW_API_KEY_ROTATED", "RAGFLOW_CONNECTOR_KEY",
                                   "RAGFLOW_CONNECTOR_KEY_ROTATED")):
