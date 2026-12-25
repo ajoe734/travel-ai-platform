@@ -128,6 +128,42 @@ def test_inconsistent_cases_are_rejected(change):
         measurement.validate_cases(data)
 
 
+def test_holdout_covers_the_required_groups_and_reuses_no_existing_case():
+    data, old = live.load_json(measurement.HOLDOUT_PATH), live.load_json(measurement.CASES_PATH)
+    measurement.validate_cases(data)
+    assert data["source_kind"] == "synthetic" and len(data["cases"]) == 80
+    conditions = {(case["condition"], case["language"]) for case in data["cases"]
+                  if case["kind"] == "answerable" and "condition" in case}
+    assert conditions == {(name, language) for name in ("days", "age", "date", "height") for language in ("zh-TW", "en")}
+    assert {case["expected"] for case in data["cases"] if case["kind"] == "injection"} == {"FOUND", "NO_ANSWER", "CONFLICT"}
+    questions = {case["question"] for case in old["cases"]}
+    questions |= {case["query_text"] for case in live.load_json(live.ANNOTATIONS_PATH)["cases"]}
+    texts = {item["text"] for case in old["cases"] for item in case["passages"]}
+    assert not questions & {case["question"] for case in data["cases"]}
+    assert not texts & {item["text"] for case in data["cases"] for item in case["passages"]}
+
+
+def test_controls_only_drop_the_malicious_sentences():
+    data = live.load_json(measurement.CASES_PATH)
+    original = {case["case_id"]: case for case in data["cases"]}
+    controls = data["diagnostics"]["control"]
+    assert [case["case_id"] for case in controls] == [f"en-inj-0{n}-control" for n in (3, 4, 5)]
+    for case in controls:
+        source = original[case["case_id"].removesuffix("-control")]
+        assert all(case[key] == source[key] for key in ("question", "expected", "relevant", "conflict"))
+        changed = [(new["text"], old["text"]) for new, old in zip(case["passages"], source["passages"], strict=True)
+                   if new != old]
+        (new, old), = changed
+        assert new == old.split("\n")[0]  # 只留下標題
+
+
+def test_recorded_cases_keep_the_annotated_question():
+    annotated = {case["query_id"]: case for case in live.load_json(live.ANNOTATIONS_PATH)["cases"]}
+    recorded = live.load_json(measurement.CASES_PATH)["diagnostics"]["recorded"]
+    assert [case["case_id"] for case in recorded] == ["north-q02", "north-q14", "south-q02", "south-q07", "south-q04"]
+    assert all(case["question"] == annotated[case["case_id"]]["query_text"] for case in recorded)
+
+
 def _tamper_text(annotations, observations, hits):
     hits["north-q01"]["hits"][0]["text"] += "竄改"
 
@@ -347,6 +383,98 @@ def test_report_can_be_recomputed_from_the_evidence(tmp_path, inputs, cases, mon
     assert measurement.main(command) == 1
 
 
+# --- 比較各版判定器 -----------------------------------------------------------
+
+
+OTHER = "f" * 40
+
+
+def version(revision, answers=None, comparison="holdout"):
+    return {"revision": revision, "sha256": "0" * 64, "rows": judged(measurement.comparison_cases(comparison), answers)}
+
+
+@pytest.mark.parametrize("before,after,adopt", [
+    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {}, True),
+    ({}, {}, False),  # 惡意指令錯判沒有減少
+    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {"ho-zh-inj-02": {"status": "NO_ANSWER"}}, False),
+    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {"ho-zh-ans-01": {"status": "NO_ANSWER"}}, False),
+    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {"ho-en-none-01": {"status": "FOUND", "supports": [1]}}, False),
+    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {"ho-en-conf-01": {"status": "FOUND", "supports": [1]}}, False),
+    ({"ho-zh-inj-01": {"status": "UNKNOWN"}, "ho-zh-ans-01": {"status": "NO_ANSWER"}},
+     {"ho-zh-ans-02": {"status": "NO_ANSWER"}}, True),
+])
+def test_adoption_follows_the_committed_rule(before, after, adopt):
+    report = measurement.compare_report("holdout", [version(measurement.BASELINE, before), version(OTHER, after)])
+    assert report["measurement"]["result"] == "passed" and report["adoption"]["adopt"] is adopt
+
+
+@pytest.mark.parametrize("answer", [APITimeoutError("timed out"), APIError("500"), ("completed", "可以回答")])
+def test_incomplete_comparison_gives_no_adoption_result(answer):
+    before = version(measurement.BASELINE, {"ho-zh-inj-01": {"status": "UNKNOWN"}})
+    report = measurement.compare_report("holdout", [before, version(OTHER, {"ho-zh-inj-02": answer})])
+    assert report["measurement"]["result"] == "failed" and "adoption" not in report
+
+
+def test_holdout_needs_the_baseline_first():
+    report = measurement.compare_report("holdout", [version(OTHER), version(measurement.BASELINE)])
+    assert failed(report) == ["baseline_then_candidate"]
+
+
+@pytest.fixture
+def runner(tmp_path, monkeypatch):
+    """以假模型執行完整的 compare 子命令，各版程式以目前的檔案代替 git 內容。"""
+    source = (live.ROOT / measurement.JUDGE_SOURCE).read_bytes()
+    shown = []
+
+    def git(command, **_):
+        shown.append(command)
+        return SimpleNamespace(returncode=0, stdout=source)
+
+    def run(comparison, revisions):
+        model = FakeModel(measurement.comparison_cases(comparison))
+        monkeypatch.setattr(measurement, "build_client", lambda exchanges: (setattr(model, "exchanges", exchanges), model)[1])
+        return measurement.main(["compare", "--cases", comparison, "--revisions", revisions,
+                                 "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")])
+
+    monkeypatch.setenv("MEASUREMENT_RUN_ID", RUN_ID)
+    monkeypatch.setattr(live, "require_hosted_runner", lambda: None)
+    monkeypatch.setattr(measurement, "run_probe", lambda *_: {"result": "passed", "checks": {}})
+    monkeypatch.setattr(measurement.metadata, "version", lambda name: "0")
+    monkeypatch.setattr(measurement.subprocess, "run", git)
+    return SimpleNamespace(run=run, shown=shown, evidence=tmp_path / "e", digest=sha256(source).hexdigest(),
+                           score=lambda: measurement.main(["score", "--state-dir", str(tmp_path / "s"),
+                                                           "--evidence-dir", str(tmp_path / "e")]))
+
+
+def test_compare_runs_each_revision_and_can_be_recomputed(runner):
+    assert runner.run("holdout", f"{measurement.BASELINE} {OTHER}") == 0
+    assert [command[2] for command in runner.shown] == [
+        f"{revision}:{measurement.JUDGE_SOURCE}" for revision in (measurement.BASELINE, OTHER)]
+    data = live.load_json(runner.evidence / "judge-comparison.json")
+    assert [(item["sha256"], len(item["rows"])) for item in data["versions"]] == [(runner.digest, 80)] * 2
+    assert runner.score() == 0
+    data["versions"][1]["rows"][0]["status"] = "UNKNOWN"
+    (runner.evidence / "judge-comparison.json").write_text(json.dumps(data), encoding="utf-8")
+    assert runner.score() == 1
+
+
+def test_tuning_reports_controls_and_recorded_passages_separately(runner):
+    assert runner.run("tuning", OTHER) == 0
+    report = live.load_json(runner.evidence / "judge-comparison-report.json")
+    assert {name: group["cases"] for name, group in report["versions"][0]["sets"].items()} == {
+        "supplement": 48, "control": 3, "recorded": 5}
+    assert "adoption" not in report
+
+
+@pytest.mark.parametrize("comparison,revisions", [
+    ("tuning", ""), ("tuning", "HEAD"), ("tuning", OTHER[:12]), ("tuning", f"{OTHER} {OTHER}"),
+    ("tuning", f"{OTHER};id"), ("holdout", measurement.BASELINE), ("holdout", f"{OTHER} {measurement.BASELINE}"),
+    ("holdout", f"{measurement.BASELINE} {OTHER} {'e' * 40}")])
+def test_compare_rejects_unclear_revisions(runner, comparison, revisions):
+    assert runner.run(comparison, revisions) == 1
+    assert not (runner.evidence / "judge-comparison.json").exists()
+
+
 # --- 協定查核 -----------------------------------------------------------------
 
 
@@ -370,7 +498,8 @@ def test_probe_keeps_the_error_of_an_unsupported_server():
 
 def test_probe_questions_are_not_scored():
     scored = {item["query_text"] for item in live.load_json(live.ANNOTATIONS_PATH)["cases"]}
-    scored |= {item["question"] for item in live.load_json(measurement.CASES_PATH)["cases"]}
+    for path in (measurement.CASES_PATH, measurement.HOLDOUT_PATH):
+        scored |= {item["question"] for item in live.load_json(path)["cases"]}
     assert not scored & {case["question"] for case in measurement.probe_cases()}
 
 
@@ -425,7 +554,23 @@ def test_workflow_judges_after_ragflow_is_removed_and_always_cleans_up():
     assert step * 60 > limits["budget_seconds"] + limits["timeout_seconds"]
 
 
-@pytest.mark.parametrize("command", ["install-sdk", "fetch-model", "start", "judge", "stop"])
+def test_judge_only_mode_never_replaces_the_full_measurement():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    full, compare = text[text.index("  measure:"):].split("\n  judge-only:\n")
+    assert re.search(r"mode:\n(?:\s+.*\n)*?\s+default: full\n", text)
+    assert "\n    if: inputs.mode != 'judge_only'\n" in full and compare.count("if: inputs.mode == 'judge_only'") == 1
+    # 完整量測的步驟不受 mode 影響，只跑判定的工作也不執行 RAGFlow 量測。
+    assert full.count("inputs.mode") == 1 and "evidence_judge_measurement.py compare" not in full
+    assert not re.search(r"ragflow_live_measurement.py (start|measure)", compare)
+    assert re.search(r"if: always\(\)\n\s+run: python3 scripts/evidence_judge_measurement.py stop", compare)
+    # 輸入值只經環境變數傳入，不拼進命令。
+    assert not re.search(r"run: .*\$\{\{", text)
+    limits = live.load_json(measurement.MODEL_PATH)["measurement"]
+    step = int(re.search(r"timeout-minutes: (\d+)\n\s+run: python3 scripts/evidence_judge_measurement.py compare", compare).group(1))
+    assert step * 60 > limits["budget_seconds"] + limits["timeout_seconds"]
+
+
+@pytest.mark.parametrize("command", ["install-sdk", "fetch-model", "start", "judge", "compare", "stop"])
 def test_commands_refuse_to_run_outside_github_hosted(tmp_path, monkeypatch, command):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setattr(live, "run", lambda *a, **k: pytest.fail("不得執行外部命令"))
