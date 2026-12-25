@@ -200,15 +200,15 @@ test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page
   const loaded = {};
   page.on('response', async response => {
     const name = new URL(response.url()).pathname.slice(1);
-    if (!name.startsWith('v1/')) loaded[name] = response.body();
+    // WebKit 會自行請求 favicon.ico，但讀不到這個 404 回應的本文。它不是受測檔案，不列入比對。
+    if (!name.startsWith('v1/') && name !== 'favicon.ico') loaded[name] = response.body();
   });
   const scenario = await open();
   await expect(page.locator('#login-btn')).toBeVisible();
   expect(scenario.server.address).toBe('127.0.0.1');
-  expect(Object.keys(loaded).filter(name => name !== 'favicon.ico').sort())
+  expect(Object.keys(loaded).sort())
     .toEqual(['application.mjs', 'forms.mjs', 'interaction.mjs', 'thread-workbench.html', 'thread-workbench.mjs']);
   for (const [name, body] of Object.entries(loaded)) {
-    if (name === 'favicon.ico') continue;
     const sha256 = data => createHash('sha256').update(data).digest('hex');
     expect(sha256(await body), name).toBe(sha256(clientFile(name)));
     testInfo.annotations.push({ type: 'sha256', description: `${name} ${sha256(await body)}` });
