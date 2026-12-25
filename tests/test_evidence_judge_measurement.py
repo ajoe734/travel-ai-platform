@@ -411,6 +411,21 @@ def test_server_checks_reject_each_defect(changes, problem):
     assert [name for name, ok in checks.items() if not ok] == ([problem] if problem else [])
 
 
+def test_workflow_judges_after_ragflow_is_removed_and_always_cleans_up():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    job = text[text.index("  measure:"):text.index("  judge-probe:")]
+    order = [job.index(command) for command in (
+        "ragflow_live_measurement.py measure", "ragflow_live_measurement.py stop",
+        *(f"evidence_judge_measurement.py {name}" for name in ("install-sdk", "fetch-model", "start", "judge", "stop")),
+        "ragflow_live_measurement.py scan", "upload-artifact@")]
+    assert order == sorted(order)
+    assert re.search(r"if: always\(\) && matrix.deployment == 'shared'\n\s+run: python3 scripts/evidence_judge_measurement.py stop", job)
+    # 判定的總時限、協定查核與最後一題的逾時都要在步驟上限內，否則會中途被終止而沒有報告。
+    limits = live.load_json(measurement.MODEL_PATH)["measurement"]
+    step = int(re.search(r"timeout-minutes: (\d+)\n\s+run: python3 scripts/evidence_judge_measurement.py judge", job).group(1))
+    assert step * 60 > limits["budget_seconds"] + limits["timeout_seconds"]
+
+
 @pytest.mark.parametrize("command", ["install-sdk", "fetch-model", "start", "judge", "stop"])
 def test_commands_refuse_to_run_outside_github_hosted(tmp_path, monkeypatch, command):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)

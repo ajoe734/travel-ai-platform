@@ -53,6 +53,6 @@
   "measurement": {
     "note": "timeout_seconds 與 budget_seconds 只用於本次量測，不是正式時限建議。",
     "timeout_seconds": 600,
-    "budget_seconds": 7200
+    "budget_seconds": 10800
   }
 }

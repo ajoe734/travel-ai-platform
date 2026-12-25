@@ -3,6 +3,7 @@ name: RAGFlow isolated measurement
 # 只能手動觸發。在拋棄式 GitHub 主機上啟動固定摘要的 RAGFlow，結束時停止並移除全部容器。
 # 不使用 repository secrets，所有密碼與金鑰於執行時產生並遮罩。
 # 共用實例與兩個專屬租戶實例各用一台主機，步驟相同。任一台失敗，整次執行就是失敗。
+# 共用主機移除 RAGFlow 後，另以本機的開放權重模型判定本次取回的片段。判定步驟以 CPU 推論，因此工作上限較長。
 on:
   workflow_dispatch:
     inputs:
@@ -29,15 +30,17 @@ jobs:
     if: ${{ !inputs.judge_probe_only }}
     name: measure (${{ matrix.deployment }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - deployment: shared
             artifact: ragflow-live
+            timeout: 330
           - deployment: dedicated
             artifact: ragflow-dedicated
+            timeout: 100
     env:
       MEASUREMENT_DEPLOYMENT: ${{ matrix.deployment }}
       MEASUREMENT_STATE_DIR: /var/tmp/ragflow-live/state
@@ -68,6 +71,22 @@ jobs:
       - name: Stop and remove all containers
         if: always()
         run: python3 scripts/ragflow_live_measurement.py stop
+      - name: Install pinned SDK for the judge
+        if: matrix.deployment == 'shared'
+        run: python3 scripts/evidence_judge_measurement.py install-sdk
+      - name: Fetch pinned judge model
+        if: matrix.deployment == 'shared'
+        run: python3 scripts/evidence_judge_measurement.py fetch-model
+      - name: Start pinned model server
+        if: matrix.deployment == 'shared'
+        run: python3 scripts/evidence_judge_measurement.py start
+      - name: Judge retrieved passages and supplementary cases
+        if: matrix.deployment == 'shared'
+        timeout-minutes: 205
+        run: python3 scripts/evidence_judge_measurement.py judge
+      - name: Stop and remove model server
+        if: always() && matrix.deployment == 'shared'
+        run: python3 scripts/evidence_judge_measurement.py stop
       - name: Scan evidence for secrets
         id: scan
         if: always()
