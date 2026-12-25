@@ -20,6 +20,7 @@ from common import atomic_write_text, config_path, load_config, utc_now  # noqa:
 from control_plane.infra.scratch_cleanup import (  # noqa: E402
     Sweep,
     append_sweep_log,
+    open_task_texts,
     prune_sweep_logs,
     scratch_cleanup_settings,
 )
@@ -45,9 +46,12 @@ def main() -> int:
         parser.error("pass --config, or --settings with every path")
     if args.apply and not args.report_dir:
         parser.error("--apply needs --report-dir")
+    if args.apply and not args.settings.get("enabled"):
+        parser.error("--apply needs a policy that is enabled")
 
     lock = None
     if args.report_dir:
+        args.settings.setdefault("archive_root", str(args.report_dir / "archive"))
         args.report_dir.mkdir(parents=True, exist_ok=True)
         lock = (args.report_dir / "sweep.lock").open("w")
         try:
@@ -60,11 +64,13 @@ def main() -> int:
         # An unreadable state would hide which runs are alive, so it is fatal.
         state_text = args.state_file.read_text(encoding="utf-8")
         status_text = args.status_file.read_text(encoding="utf-8")
+        board = json.loads(status_text)
         sweep = Sweep(
             args.settings,
             repo_root=args.repo_root,
             state=json.loads(state_text),
             documents=(state_text, status_text),
+            open_documents=open_task_texts(board),
             apply=args.apply,
             record=partial(append_sweep_log, args.report_dir) if args.report_dir else None,
         )

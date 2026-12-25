@@ -3,8 +3,8 @@
 
 /tmp filled three development hosts because nothing in the supervisor owned
 it. The cases that matter are the ways a sweep does damage: deleting what a
-live process, an active run or a registered worktree still uses, or deleting
-commits that exist nowhere else.
+live process, an active run, a registered worktree or an open card still uses,
+or deleting git work that exists nowhere else.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import os
 import socket
 import subprocess
 import sys
+import tarfile
 import time
 import unittest
 from pathlib import Path
@@ -30,8 +31,9 @@ GIT_ENV = {
 }
 
 
-def git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, env=GIT_ENV)
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=GIT_ENV).stdout
 
 
 class ScratchCase(unittest.TestCase):
@@ -42,6 +44,7 @@ class ScratchCase(unittest.TestCase):
         self.root = base / "scratch"
         self.repo = base / "repo"
         self.proc = base / "proc"
+        self.archives = base / "archives"
         for path in (self.root, self.repo, self.proc):
             path.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
@@ -59,7 +62,9 @@ class ScratchCase(unittest.TestCase):
                 "status_file": str(self.repo / "ai-status.json"),
                 "activity_log": str(self.repo / "ai-activity-log.jsonl"),
             },
-            "supervisor": {"scratch_cleanup": {"root": str(self.root)}},
+            # No spare space is asked for: the host running the tests may be full.
+            "supervisor": {"scratch_cleanup": {
+                "root": str(self.root), "archive_root": str(self.archives), "archive_min_free_gb": 0}},
         }
 
     def entry(self, name: str) -> Path:
@@ -68,7 +73,20 @@ class ScratchCase(unittest.TestCase):
         (path / "file").write_text("x" * 128, encoding="utf-8")
         return path
 
-    def sweep(self, *, hours: float = 30.0, state=None, documents=(), apply=True, **settings):
+    def clone(self, name: str) -> Path:
+        path = self.root / name
+        git(self.repo, "clone", "-q", str(self.repo), str(path))
+        return path
+
+    def dirty_clone(self, name: str = "dirty") -> Path:
+        path = self.clone(name)
+        (path / "new.txt").write_text("only copy", encoding="utf-8")
+        return path
+
+    def archived(self) -> list[Path]:
+        return sorted(self.archives.iterdir()) if self.archives.exists() else []
+
+    def sweep(self, *, hours: float = 30.0, state=None, documents=(), apply=True, failures=0, **settings):
         self.offset = hours * 3600.0
         self.config["supervisor"]["scratch_cleanup"].update(settings)
         sweep = scratch.Sweep(
@@ -76,7 +94,7 @@ class ScratchCase(unittest.TestCase):
             repo_root=self.repo, state=state or {}, documents=documents, apply=apply, proc=self.proc,
         )
         report = sweep.run()
-        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(report["errors"]), failures, report["errors"])
         return report
 
 
@@ -302,6 +320,206 @@ class SweepTests(ScratchCase):
                 self.sweep(root=root)
 
 
+class UnsavedWorkTests(ScratchCase):
+    """Past every limit: unsaved git work leaves only as a proven archive."""
+
+    def during_verification(self, action):
+        """Run `action(archive file)` when the sweep opens its archive to check it."""
+        real = tarfile.open
+
+        def opened(name=None, mode="r", *args, **kwargs):
+            if mode.startswith("r") and name is not None:
+                action(Path(name))
+            return real(name, mode, *args, **kwargs)
+
+        return mock.patch("tarfile.open", opened)
+
+    def assert_kept(self, path: Path, reason: str, **sweep) -> None:
+        self.assertEqual(self.sweep(hours=9999, **sweep)["kept"], {reason: 1})
+        self.assertEqual((path / "new.txt").read_text(encoding="utf-8"), "only copy")
+        self.assertEqual(self.archived(), [])
+
+    def test_every_kind_of_unsaved_work_can_be_restored(self) -> None:
+        dirty = self.dirty_clone()
+        (dirty / "staged.txt").write_text("index", encoding="utf-8")
+        git(dirty, "add", "staged.txt")
+        (dirty / "staged.txt").write_text("tree", encoding="utf-8")
+        (dirty / "tool.sh").write_text("x", encoding="utf-8")
+        (dirty / "tool.sh").chmod(0o755)
+        (dirty / "dangling").symlink_to("/nowhere")
+        (dirty / "中文 檔名.md").write_text("x", encoding="utf-8")
+        ahead = self.clone("ahead")
+        git(ahead, "commit", "-q", "--allow-empty", "-m", "local only")
+        stashed = self.dirty_clone("stashed")
+        git(stashed, "stash", "-q", "--include-untracked")
+        detached = self.clone("detached")
+        git(detached, "checkout", "-q", "--detach")
+        git(detached, "commit", "-q", "--allow-empty", "-m", "on no branch")
+        nested = self.root / "holder" / "deep"
+        nested.parent.mkdir()
+        self.dirty_clone("holder/deep/tree")
+        bare = self.root / "bare"
+        git(self.repo, "clone", "-q", "--bare", str(self.repo), str(bare))
+        locked = self.dirty_clone("locked")
+        (locked / "ro").mkdir()
+        (locked / "ro" / "file").write_text("x", encoding="utf-8")
+        (locked / "ro").chmod(0o500)
+
+        def picture(path: Path) -> list[str]:
+            state = [git(path, "log", "--format=%H %s", "HEAD", "--all"), git(path, "for-each-ref")]
+            if path.name != "bare":
+                state.append(git(path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"))
+                state.append(git(path, "diff"))
+            return state
+
+        names = ("dirty", "ahead", "stashed", "detached", "holder/deep/tree", "bare", "locked")
+        before = {name: picture(self.root / name) for name in names}
+        self.assertEqual(self.sweep(hours=9999)["removed"], len(names))
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(len(self.archived()), len(names))
+        self.assertEqual(self.archives.stat().st_mode & 0o777, 0o700)
+        # As the module documents it: unpack below the scratch root.
+        for archive in self.archived():
+            subprocess.run(["tar", "-xpzf", str(archive), "-C", str(self.root)], check=True)
+        self.assertEqual({name: picture(self.root / name) for name in names}, before)
+        self.assertEqual((dirty / "tool.sh").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(os.readlink(dirty / "dangling"), "/nowhere")
+        (locked / "ro").chmod(0o700)
+
+    def test_removal_log_names_the_archive(self) -> None:
+        self.dirty_clone()
+        self.offset = 9999 * 3600.0
+        logged: list[dict] = []
+        scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config), repo_root=self.repo, state={},
+            apply=True, proc=self.proc, record=logged.append,
+        ).run()
+        self.assertEqual([entry.get("archive") for entry in logged], [str(path) for path in self.archived()])
+        self.assertEqual(len(logged), 1)
+
+    def test_saved_clone_is_not_archived(self) -> None:
+        self.clone("clone")
+        self.assertEqual(self.sweep(hours=9999)["removed"], 1)
+        self.assertEqual(self.archived(), [])
+
+    def test_dry_run_archives_nothing(self) -> None:
+        path = self.dirty_clone()
+        self.assertEqual(self.sweep(hours=9999, apply=False)["removed"], 1)
+        self.assertTrue(path.exists())
+        self.assertFalse(self.archives.exists())
+
+    def test_kept_when_the_archive_cannot_be_written(self) -> None:
+        path = self.dirty_clone()
+        blocker = self.repo.parent / "blocker"
+        blocker.write_text("a file, not a directory", encoding="utf-8")
+        other = self.entry("round-1")
+        self.assert_kept(path, "archive_failed", failures=1, archive_root=str(blocker / "archives"))
+        self.assertFalse(other.exists())
+
+    def test_kept_when_no_archive_directory_is_known(self) -> None:
+        path = self.dirty_clone()
+        self.assert_kept(path, "archive_failed", failures=1, archive_root=None)
+
+    def test_kept_when_space_is_short(self) -> None:
+        path = self.dirty_clone()
+        with mock.patch.object(scratch.shutil, "disk_usage", return_value=mock.Mock(free=1024 ** 3)):
+            self.assert_kept(path, "archive_failed", failures=1, archive_min_free_gb=1)
+
+    def test_kept_when_a_file_cannot_be_read(self) -> None:
+        path = self.dirty_clone()
+        (path / "secret").write_text("x", encoding="utf-8")
+        (path / "secret").chmod(0)
+        if os.access(path / "secret", os.R_OK):
+            self.skipTest("this user reads everything")
+        self.assert_kept(path, "archive_failed", failures=1)
+
+    def test_kept_when_the_archive_is_damaged(self) -> None:
+        path = self.dirty_clone()
+        with self.during_verification(lambda archive: os.truncate(archive, archive.stat().st_size // 2)):
+            self.assert_kept(path, "archive_failed", failures=1)
+
+    def test_kept_when_the_archive_unpacks_to_something_else(self) -> None:
+        path = self.dirty_clone()
+        for change in ("content", "missing"):
+            def swap(archive: Path) -> None:
+                copy = self.repo.parent / f"copy-{change}" / "dirty"
+                subprocess.run(["cp", "-a", str(path), f"{copy.parent}/"], check=True)
+                if change == "content":
+                    (copy / "new.txt").write_text("only c0py", encoding="utf-8")
+                else:
+                    (copy / "new.txt").unlink()
+                subprocess.run(["tar", "-czf", str(archive), "-C", str(copy.parent), "dirty"], check=True)
+
+            with self.subTest(change=change):
+                (self.repo.parent / f"copy-{change}").mkdir()
+                with self.during_verification(swap):
+                    self.assert_kept(path, "archive_failed", failures=1)
+
+    def test_kept_when_it_changes_while_being_archived(self) -> None:
+        path = self.dirty_clone()
+        with self.during_verification(lambda _archive: (path / "late.txt").write_text("x", encoding="utf-8")):
+            self.assert_kept(path, "changed")
+        self.assertTrue((path / "late.txt").exists())
+
+    def test_kept_when_a_process_enters_it_while_it_is_archived(self) -> None:
+        path = self.dirty_clone()
+
+        def enter(_archive: Path) -> None:
+            (self.proc / "4242").mkdir()
+            (self.proc / "4242" / "cwd").symlink_to(path)
+
+        with self.during_verification(enter):
+            self.assert_kept(path, "in_use")
+
+    def test_saved_clone_that_gains_work_before_removal_is_kept(self) -> None:
+        path = self.clone("clone")
+        real = scratch.Sweep.unsaved_git
+
+        def then_edited(git_entry: Path) -> bool:
+            unsaved = real(git_entry)
+            (path / "new.txt").write_text("only copy", encoding="utf-8")
+            return unsaved
+
+        with mock.patch.object(scratch.Sweep, "unsaved_git", staticmethod(then_edited)):
+            self.assert_kept(path, "changed")
+
+    def test_clone_that_borrows_objects_from_elsewhere_is_kept(self) -> None:
+        # Its archive would hold commits whose parents live in the other one.
+        path = self.root / "borrower"
+        git(self.repo, "clone", "-q", "--shared", str(self.repo), str(path))
+        (path / "new.txt").write_text("only copy", encoding="utf-8")
+        self.assert_kept(path, "git_alternates")
+
+    def test_broken_repository_inside_a_saved_one_counts_as_unsaved(self) -> None:
+        # Git walks up from a repository it cannot read and answers for the
+        # one around it, which is clean because it ignores the inner one.
+        (self.repo / ".gitignore").write_text("inner/\n", encoding="utf-8")
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-q", "-m", "ignore")
+        outer = self.clone("outer")
+        git(self.repo, "clone", "-q", str(self.repo), str(outer / "inner"))
+        (outer / "inner" / ".git" / "HEAD").unlink()
+        self.assertEqual(self.sweep(hours=30)["kept"], {"unsaved_git": 1})
+
+    def test_untracked_files_count_even_when_git_is_told_to_hide_them(self) -> None:
+        git(self.dirty_clone(), "config", "status.showUntrackedFiles", "no")
+        self.assertEqual(self.sweep(hours=30)["kept"], {"unsaved_git": 1})
+
+    def test_leftovers_of_a_killed_sweep_are_cleared(self) -> None:
+        self.archives.mkdir()
+        (self.archives / ".partial").mkdir()
+        (self.archives / ".partial" / "half.tar.gz").write_text("x", encoding="utf-8")
+        self.sweep()
+        self.assertEqual(self.archived(), [])
+
+    def test_archives_below_the_swept_directory_are_refused(self) -> None:
+        # A later sweep would delete them.
+        path = self.dirty_clone()
+        with self.assertRaises(RuntimeError):
+            self.sweep(hours=9999, archive_root=str(self.root / "archives"))
+        self.assertTrue(path.exists())
+
+
 class RunDirectoryTests(ScratchCase):
     def test_default_root_is_the_shared_directory_even_inside_a_worker(self) -> None:
         inside = scratch.run_scratch_dir(self.root, "claude-1")
@@ -373,6 +591,83 @@ class SupervisorTests(ScratchCase):
             scratch.maintain_scratch_cleanup(self.config, state)
         self.assertEqual(popen.call_count, 1)
         self.assertIn("no fork", state["disk_guard"]["scratch_cleanup"]["last_error"])
+
+    def test_example_config_does_not_sweep(self) -> None:
+        # Tests start a supervisor from it, and its root is the host's /tmp.
+        example = Path(scratch.__file__).parents[2] / "config" / "config.example.json"
+        self.config["supervisor"] = json.loads(example.read_text(encoding="utf-8"))["supervisor"]
+        self.assertIn("scratch_cleanup", self.config["supervisor"])
+        env: dict[str, str] = {}
+        with mock.patch.object(scratch.subprocess, "Popen") as popen, \
+                mock.patch.object(scratch.Path, "mkdir"):
+            self.assertFalse(scratch.maintain_scratch_cleanup(self.config, {}))
+            scratch.apply_run_scratch_env(env, self.config, "claude-1")
+        popen.assert_not_called()
+        self.assertEqual(env, {})
+
+    def launch(self, board: dict, **settings) -> subprocess.CompletedProcess:
+        """The real child process. Zero hours: every entry is past every limit."""
+        (self.repo / "ai-status.json").write_text(json.dumps(board, ensure_ascii=False), encoding="utf-8")
+        self.config["supervisor"]["scratch_cleanup"].update(
+            idle_hours=0, protected_idle_hours=0, pytest_idle_hours=0, run_dir_idle_hours=0, **settings)
+        return subprocess.run(
+            [sys.executable, str(scratch.LAUNCHER),
+             "--settings", json.dumps(scratch.scratch_cleanup_settings(self.config)),
+             "--repo-root", str(self.repo), "--state-file", str(self.repo / ".orchestrator/state.json"),
+             "--status-file", str(self.repo / "ai-status.json"),
+             "--report-dir", str(self.repo / ".orchestrator/scratch-cleanup"), "--apply"],
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def test_path_named_by_an_open_card_is_kept_past_every_limit(self) -> None:
+        pytest_run = f"pytest-of-{getpass.getuser()}/pytest-1"
+        open_names = ("in-next", "in-list", "in-handoff", "in-blocker", "證據（一）", 'quo"ted', "orch-0123456789",
+                      "status-review", "status-acceptance", "status-blocked", "status-backlog", "status-none",
+                      pytest_run)
+        closed_names = ("closed", "closed-handoff", "unnamed")
+        for name in (*open_names, *closed_names, f"{Path(pytest_run).parent}/pytest-2"):
+            self.entry(name)
+        board = {
+            "tasks": [
+                {"id": "A", "status": "in_progress", "next": f"見 {self.root}/in-next/file。",
+                 "candidate": {"evidence": [f"{self.root}/in-list"]},
+                 "note": f"{self.root}/證據（一）；{self.root}/quo\"ted、{self.root}/orch-0123456789/x {self.root}/{pytest_run}/log"},
+                *({"id": status, "status": status, "next": f"{self.root}/status-{status}"}
+                  for status in ("review", "acceptance", "blocked", "backlog")),
+                {"id": "none", "next": f"{self.root}/status-none"},
+                {"id": "B", "status": "done", "next": f"{self.root}/closed"},
+            ],
+            "handoffs": [{"task_id": "A", "status": "done", "message": f"{self.root}/in-handoff"},
+                         {"task_id": "B", "status": "done", "message": f"{self.root}/closed-handoff"}],
+            "blockers": [{"task_id": "A", "status": "resolved", "message": f"{self.root}/in-blocker"}],
+        }
+        result = self.launch(board, pytest_keep_runs=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([name for name in open_names if not (self.root / name).exists()], [])
+        self.assertEqual([name for name in closed_names if (self.root / name).exists()], [])
+
+    def test_unreadable_board_stops_the_sweep(self) -> None:
+        path = self.entry("round-1")
+        for board in ({"tasks": {"A": {}}}, []):
+            with self.subTest(board=board):
+                self.assertEqual(self.launch(board).returncode, 1)
+                self.assertTrue(path.exists())
+
+    def test_child_process_archives_unsaved_work_beside_its_reports(self) -> None:
+        self.dirty_clone()
+        del self.config["supervisor"]["scratch_cleanup"]["archive_root"]
+        result = self.launch({})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "dirty").exists())
+        archives = list((self.repo / ".orchestrator/scratch-cleanup/archive").glob("*.tar.gz"))
+        self.assertEqual(len(archives), 1)
+        with tarfile.open(archives[0]) as tar:
+            self.assertEqual(tar.extractfile("dirty/new.txt").read(), b"only copy")
+
+    def test_disabled_policy_is_not_applied_by_hand(self) -> None:
+        path = self.entry("round-1")
+        self.assertEqual(self.launch({}, enabled=False).returncode, 2)
+        self.assertTrue(path.exists())
 
     def test_child_process_sweeps_and_the_next_tick_collects_its_report(self) -> None:
         old = self.entry("round-1")
