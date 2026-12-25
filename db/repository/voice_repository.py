@@ -260,7 +260,8 @@ def _pending_transfer_id(conn: psycopg.Connection, tenant_id: str, session_id: s
     return rows[0][0] if rows else None
 
 
-def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, session_id: str, destination_ref: str) -> None:
+def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, session_id: str, destination_ref: str) -> bool:
+    """transfer_id 已用過時不寫入並回傳 False，不論原轉接屬於哪一通電話、目前是什麼狀態。"""
     locked = lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
     if locked is None or locked[0]["status"] != "ACTIVE":
         raise RuntimeError("transfer requires ACTIVE voice session")
@@ -269,8 +270,13 @@ def create_transfer_from_active(conn: psycopg.Connection, *, tenant_id: str, tra
         raise RuntimeError("transfer requires current AI ownership")
     if _pending_transfer_id(conn, tenant_id, session_id) is not None:
         raise RuntimeError("voice transfer still unresolved")
-    conn.execute("INSERT INTO voice_transfer (tenant_id,id,session_id,destination_ref,status) VALUES (%s,%s,%s,%s,'REQUESTED')", (tenant_id, transfer_id, session_id, destination_ref))
+    if conn.execute(
+        """INSERT INTO voice_transfer (tenant_id,id,session_id,destination_ref,status) VALUES (%s,%s,%s,%s,'REQUESTED')
+           ON CONFLICT (tenant_id,id) DO NOTHING RETURNING id""", (tenant_id, transfer_id, session_id, destination_ref),
+    ).fetchone() is None:
+        return False
     conn.execute("UPDATE voice_session SET status='TRANSFERRING' WHERE tenant_id=%s AND id=%s", (tenant_id, session_id))
+    return True
 
 
 def set_transfer_status(conn: psycopg.Connection, *, tenant_id: str, transfer_id: str, status: str, provider_result_ref: str | None) -> dict[str, Any]:

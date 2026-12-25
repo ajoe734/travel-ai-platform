@@ -39,9 +39,8 @@ _COMMANDS = {
     # tenant_id——body 任何位置出現 "tenant_id" 鍵都會被 Application._untrusted() 當成偽造
     # 受信任上下文而整請求拒收（見 http.py 的 _body()）。
     "lease-evidence": {"event_id", "kind", "attempt_id", "expected_epoch"},
-    # 唯讀核對：呼叫端回報自己發起那次 transfer 拿到的 attempt_id（"transfer" 動作回應新增的
-    # 本地值，不是同一個回應裡 provider 端的 transfer_id——兩者是不同的識別空間，見 workbench()
-    # 的 transfer 分支），由伺服器依 services.conversations.transfer_evidence.
+    # 唯讀核對：attempt_id 就是送出那次 transfer 的 Idempotency-Key，回應中斷後也能查核，不是
+    # provider 端的 transfer_id。由伺服器依 services.conversations.transfer_evidence.
     # read_transfer_attempt_evidence 逐筆核對該次轉接嘗試本身的狀態與接通證據，不把「session
     # 目前是否接通」（可能是轉接前既有的接通）當成這次轉接嘗試的結果。
     "transfer-evidence": {"case_id", "session_id", "attempt_id"},
@@ -52,7 +51,9 @@ _COMMANDS = {
 }
 _LEASE_EVIDENCE_KINDS = ("CLAIM", "RETURN")
 _LEASE_EVENTS = {"claim": "CLAIM", "release": "RETURN", "expire": "EXPIRE", "close": "CLOSE"}
-_KEYED = _LEASE_EVENTS.keys() | {"reply"}
+# 需要目前租約的動作。transfer 必須帶鍵，但沒有租約的 Thread 也可以提出轉接。
+_LEASED = _LEASE_EVENTS.keys() | {"reply"}
+_KEYED = _LEASED | {"transfer"}
 
 
 def unavailable():
@@ -194,7 +195,7 @@ class ThreadRuntime:
 
     def workbench(self, context, thread, action, body, key):
         with self.transaction(context, thread, action) as conn:
-            lease = ownership.locked_lease(conn, thread, required=action in _KEYED)
+            lease = ownership.locked_lease(conn, thread, required=action in _LEASED)
             history = text.load_text_thread_state(conn, thread_id=thread)
             if not history["sessions"]:
                 raise PermissionError
@@ -269,19 +270,12 @@ class ThreadRuntime:
             raise PermissionError
         if self.environment == "PRODUCTION" and resolved.tier is not VerificationTier.REAL_MEDIA_CARRIER:
             unavailable()
-        transfer = gateway.request_transfer(context.tenant_id, session["provider_session_ref"], destination)
+        transfer = gateway.request_transfer(context.tenant_id, session["provider_session_ref"], destination,
+                                            attempt_id=key)
         if not transfer:
-            return dict(state="FAILED")
-        # transfer.transfer_id 是 provider 端（遠端）編號；services.conversations.transfer_evidence.
-        # read_transfer_attempt_evidence 核對的是 voice_transfer 的本地主鍵（gateway_store.py 的
-        # local／GatewayStore.transfer_id() 映射），兩者不是同一個值，不能直接拿 transfer_id 去查
-        # 核。额外回傳 attempt_id（本地值）供 transfer-evidence 動作查核這一次嘗試本身，不取代既有
-        # transfer_id（既有呼叫端與測試已依它是遠端編號運作，例如 gateway.transfer_result()）。
-        with self.connect() as evidence_conn, full_v1.store_transaction(
-            evidence_conn, tenant_id=context.tenant_id, actor_id=context.actor["actor_id"]
-        ):
-            attempt_id = gateway.store.transfer_id(evidence_conn, resolved, transfer.transfer_id)
-        return dict(state="REQUESTED", transfer_id=transfer.transfer_id, attempt_id=attempt_id)
+            return dict(state="FAILED", attempt_id=key)
+        # transfer_id 是 provider 端編號，attempt_id 是 voice_transfer 的主鍵，兩者不可互換。
+        return dict(state="REQUESTED", transfer_id=transfer.transfer_id, attempt_id=key)
 
     def project(self, conn, context, history, lease, action):
         caps = context.capabilities
