@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "model": "Qwen/Qwen3-8B-GGUF",
+  "revision": "7c41481f57cb95916b40956ab2f0b139b296d974",
+  "base_model": "Qwen/Qwen3-8B",
+  "quantization": "Q4_K_M",
+  "license": "Apache-2.0",
+  "license_source": "https://huggingface.co/Qwen/Qwen3-8B-GGUF/blob/7c41481f57cb95916b40956ab2f0b139b296d974/LICENSE",
+  "approved_for_production": false,
+  "weights": "Qwen3-8B-Q4_K_M.gguf",
+  "alias": "qwen3-8b-q4_k_m",
+  "files": [
+    {
+      "path": "LICENSE",
+      "size": 11544,
+      "sha256": "5de36594c10839788a8c589443a8ef9d8b8d17c65a1b5807206ae037fc36c6bd"
+    },
+    {
+      "path": "Qwen3-8B-Q4_K_M.gguf",
+      "size": 5027783488,
+      "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+    }
+  ],
+  "server": {
+    "name": "llama.cpp",
+    "release": "b13681",
+    "revision": "1d113fe07aaf9ab8cd2348b386df10c6df711374",
+    "image": "ghcr.io/ggml-org/llama.cpp:server-b13681@sha256:51eedc876589a6ac3f0d99b62aa37a538250801c3045e9fdf344cd3c3bdd63fe",
+    "license": "MIT",
+    "license_source": "https://github.com/ggml-org/llama.cpp/blob/1d113fe07aaf9ab8cd2348b386df10c6df711374/LICENSE",
+    "arguments": ["--ctx-size", "8192", "--parallel", "1", "--threads", "4", "--temp", "0", "--seed", "56", "--n-predict", "512", "--reasoning", "off", "--cache-ram", "0", "--no-ui", "--offline"]
+  },
+  "sdk": {
+    "python": "3.12",
+    "platform": "linux-x86_64",
+    "packages": [
+      {"name": "annotated-types", "version": "0.8.0", "license": "MIT", "sha256": "f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0"},
+      {"name": "anyio", "version": "4.16.0", "license": "MIT", "sha256": "c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026"},
+      {"name": "h11", "version": "0.16.0", "license": "MIT", "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86"},
+      {"name": "httpcore2", "version": "2.18.2", "license": "BSD-3-Clause", "sha256": "cd1679a427a9ae15145b8c5489d38f1a2e3eaf800c6172ad5047c4eb0fececf9"},
+      {"name": "httpx2", "version": "2.18.2", "license": "BSD-3-Clause", "sha256": "fd5a5442460e9ee9ca8c20cb8a804353a6405b53ede0deb63eecc530e357acc9"},
+      {"name": "idna", "version": "3.22", "license": "BSD-3-Clause", "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"},
+      {"name": "jiter", "version": "0.21.0", "license": "MIT", "sha256": "3fcc29e0ed1e29888b5309ff1e36fa93214b3192dd6cc618bdc345057f198b85"},
+      {"name": "openai", "version": "3.76.1", "license": "Apache-2.0", "sha256": "7f19d5b371e35f9b95d78b1c2102ce50081dae78ff322d920bdc5b1a9de25eb8"},
+      {"name": "pydantic", "version": "2.14.4", "license": "MIT", "sha256": "653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc"},
+      {"name": "pydantic-core", "version": "2.50.5", "license": "MIT", "sha256": "470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d"},
+      {"name": "sniffio", "version": "1.3.1", "license": "MIT OR Apache-2.0", "sha256": "2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2"},
+      {"name": "truststore", "version": "0.10.5", "license": "MIT", "sha256": "9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c"},
+      {"name": "typing-inspection", "version": "0.4.5", "license": "MIT", "sha256": "bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39"},
+      {"name": "typing-extensions", "version": "4.16.0", "license": "PSF-2.0", "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"}
+    ]
+  },
+  "measurement": {
+    "note": "timeout_seconds 與 budget_seconds 只用於本次量測，不是正式時限建議。",
+    "timeout_seconds": 600,
+    "budget_seconds": 10800
+  }
+}

@@ -151,3 +151,44 @@ class RepositoryInventoryGateTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.source.write_text(source)
         self.assertIn("full_v1", self.run_inventory().stderr)
+
+    def test_measurement_sdk_is_scoped_to_its_importer_and_pin(self):
+        importer = "scripts/evidence_judge_measurement.py"
+        pin = "tests/fixtures/ragflow_live/judge-model.json"
+        package = {"name": "openai", "version": "1.2.3", "license": "synthetic", "sha256": "a" * 64}
+        source = "def build():\n    from openai import OpenAI\n"
+
+        def track_pin(*packages):
+            self.track(pin, json.dumps({"sdk": {"packages": list(packages)}}))
+
+        self.track(importer, source)
+        self.assertIn("['openai']", self.run_inventory().stderr)
+        track_pin(package, {**package, "name": "httpx2"})
+        result = self.run_inventory()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"openai {importer}", result.stdout)
+
+        invalid = [[], [package, package]]
+        invalid += [[{**package, **change}] for change in (
+            {"name": "other"}, {"version": ">=1.2"}, {"version": ""}, {"sha256": "a" * 63}, {"license": ""})]
+        dependency = {**package, "name": "httpx2"}
+        invalid += [[package, {key: value for key, value in dependency.items() if key != missing}]
+                    for missing in ("version", "sha256", "license")]
+        for packages in invalid:
+            with self.subTest(packages=packages):
+                track_pin(*packages)
+                result = self.run_inventory()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("['openai']", result.stderr)
+
+        track_pin(package)
+        self.track(importer, source + "    import httpx2\n")
+        self.assertIn("['httpx2']", self.run_inventory().stderr)
+        self.track(importer, source)
+        for other in ("services/other.py", "scripts/other.py", "tests/evidence_judge_measurement.py"):
+            with self.subTest(other=other):
+                self.track(other, source)
+                result = self.run_inventory()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("['openai']", result.stderr)
+                self.track(other)

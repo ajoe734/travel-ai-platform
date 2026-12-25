@@ -1771,7 +1771,7 @@ class Travel:
             "hits": [{
                 "rank": rank, "document": self.key_by_source[item.mapping.source["id"]], "revision": item.revision,
                 "similarity": item.similarity, "term_similarity": item.term_similarity,
-                "vector_similarity": item.vector_similarity, "text": item.chunk_text,
+                "vector_similarity": item.vector_similarity, "text": item.chunk_text, "chunk_hash": item.chunk_hash,
             } for rank, item in enumerate(outcome.verified_citations, start=1)],
             "rejected": [list(item.reasons) for item in outcome.rejected_chunks],
             "outbound": [

@@ -9,7 +9,7 @@
 
 固定摘要的 RAGFlow 已在 GitHub 免費主機實際啟動，經正式連接器完成匯入、索引與查詢。隔離與四項演練均通過。
 
-**這不代表可以採用。** 語料是 28 份短篇合成文件，檢索分數已達這份語料的理論上限，分不出設定好壞。回答品質與成本沒有量測，十項門檻也都未核准。計分器對本次的正式結論是 `incomplete`，`live_acceptance_eligible` 為 `false`。
+**這不代表可以採用。** 語料是 28 份短篇合成文件，檢索分數已達這份語料的理論上限，分不出設定好壞。本次沒有量測回答品質與成本，十項門檻也都未核准。後續（DEV-56）已用開放權重模型實測判定品質，見[判定品質實測](evidence-judge.md)，結果不改變本頁結論。計分器對本次的正式結論是 `incomplete`，`live_acceptance_eligible` 為 `false`。
 
 ## 執行紀錄
 
@@ -35,6 +35,7 @@
 | [51626360558](https://github.com/ajoe734/travel-ai-platform/actions/runs/51626360558) | `3291a4d` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-48` 執行。移除引擎不讀取的加密設定，並檢查容器環境，見[移除不讀取的加密設定](#移除不讀取的加密設定voice-e2e-travel-01-dev-48) |
 | [51637511241](https://github.com/ajoe734/travel-ai-platform/actions/runs/51637511241) | `bfac5a2` | 失敗，由 `VOICE-E2E-TRAVEL-01-DEV-49` 執行。共用實例全部通過；專屬租戶只有日誌檢查的對照不成立，見[兩種金鑰輪替](#兩種金鑰輪替voice-e2e-travel-01-dev-49) |
 | [51639293544](https://github.com/ajoe734/travel-ai-platform/actions/runs/51639293544) | `18230d4` | 兩台主機的全部步驟通過，為 DEV-49 修正對照後的結果 |
+| [51710168531](https://github.com/ajoe734/travel-ai-platform/actions/runs/51710168531) | `8ac3aa6` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-56` 執行。移除 RAGFlow 後，另以開放權重模型判定取回的片段，見[判定品質實測](evidence-judge.md) |
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -67,9 +68,9 @@
 | `min_precision_at_k` | @1 1.000、@3 0.373、@5 0.224 | @1 ≥ 0.80，不設 @3、@5 | 多數問句只有一份相關文件，@3、@5 的上限就是 0.373、0.224，設限沒有意義 |
 | `min_ndcg_at_k` | @1、@3、@5 皆 1.000 | @5 ≥ 0.85 | 與 recall@5 搭配檢查排序。實測達上限，無法支持更高的值 |
 | `min_mrr` | 1.000 | ≥ 0.85 | 語音通常只唸第一個答案，首筆正確最重要。實測達上限 |
-| `min_citation_correctness` | 未量測 | ≥ 0.95 | 沒有實測依據。引用錯誤會直接誤導旅客，應從嚴 |
-| `min_abstention_rate` | 未量測 | ≥ 0.95 | 沒有實測依據。4 題無答案問句全部仍取得片段，拒答須由回答層負責，見下方發現 1 |
-| `min_conflict_detection_rate` | 未量測 | ≥ 0.90 | 沒有實測依據。2 題衝突問句的兩份文件都排在前兩名，回答層有足夠資料可判斷，但樣本太少 |
+| `min_citation_correctness` | 正式值未量測。合成題目 27/32，補充案例 15/16 | ≥ 0.95 | 參考值來自非正式核准的模型，見[判定品質實測](evidence-judge.md)。引用錯誤會直接誤導旅客，應從嚴 |
+| `min_abstention_rate` | 正式值未量測。合成題目 4/4，補充案例 14/16 | ≥ 0.95 | 參考值來源同上。4 題無答案問句全部仍取得片段，拒答須由回答層負責，見下方發現 1 |
+| `min_conflict_detection_rate` | 正式值未量測。合成題目 1/2，補充案例 15/16，只比對狀態 | ≥ 0.90 | 參考值來源同上，且判定協定不回傳衝突來源，與正式定義不同。2 題衝突問句的兩份文件都排在前兩名，回答層有足夠資料可判斷，但樣本太少 |
 | `max_p95_latency_ms` | 362.7（前一次 437.8） | ≤ 1,000 | 兩次相差約兩成，取較高值再留約一倍餘裕。只含檢索，不含生成與語音，且為單一並行 |
 | `max_index_lag_p95_ms` | 5,579.9（前一次 5,395.0） | ≤ 60,000 | 單頁 PDF 約 6 至 8 秒，其他多為 2 至 4 秒。正式文件較長且會排隊，本次未測多頁與並行 |
 | `max_cost_per_1k_queries_usd` | 未量測 | 暫以 ≤ 15 討論 | 免費主機沒有可代表正式環境的費用。依 `gcp-topology.json` 的規劃假設每月 1,310 美元、並另行假設每月 10 萬次查詢，換算為 13.10 美元，不含模型費用。查詢量改變時須重算 |
@@ -108,7 +109,8 @@
 以下都在本卡可修改的檔案之外，交原卡 `VOICE-E2E-TRAVEL-01` 分派。
 
 1. **無答案的問句仍回傳 `FOUND`。** 4 題各取得 15 筆片段，最高相似度 0.317，高於部分可回答問句的 0.238，所以調整相似度門檻無法區分。回答層不能把 `FOUND` 當成有答案。
-   - 後續（DEV-42）：`knowledge.search` 已改為先判定整組片段能否回答問題，再回報 `FOUND`、`NO_ANSWER`、`CONFLICT` 或 `UNKNOWN`，見[知識工具契約](../../../specs/full_v1/source_context/knowledge.md#結果及引用)。只以假模型 client 驗證，沒有重跑實機量測，本頁數值不變。判定品質仍未量測，結果不得登錄為 `ragflow_measurements`，三項回答品質門檻仍待核准。
+   - 後續（DEV-42）：`knowledge.search` 已改為先判定整組片段能否回答問題，再回報 `FOUND`、`NO_ANSWER`、`CONFLICT` 或 `UNKNOWN`，見[知識工具契約](../../../specs/full_v1/source_context/knowledge.md#結果及引用)。當時只以假模型 client 驗證，沒有重跑實機量測，本頁數值不變。
+   - 後續（DEV-56）：已用開放權重模型實測判定品質，4 題無答案問句全部判為 `NO_ANSWER`，見[判定品質實測](evidence-judge.md)。語料是合成資料，模型也不是正式核准的模型，結果不得登錄為 `ragflow_measurements`，三項回答品質門檻仍待核准。
 2. **`docker-compose.isolated.yml` 對宿主發布的 `9380` 連不上。** 實測 `published_port_reachable=false`。該檔只使用 `internal: true` 網路，研判是 Docker 不對這類網路發布連接埠。量測改以固定容器位址連線。正式部署前須決定 Travel API 的連線路徑。
    - 後續（DEV-33）：已修正，宿主可從 `127.0.0.1:9380` 連入，量測也改走此埠，見[下節](#連線路徑與重啟原因voice-e2e-travel-01-dev-33)。
 3. **更新後，舊版文件仍留在引擎內。** 平台不會引用，但 `sync_source_document` 不會自動刪除。依程式可另以 `withdraw_source_document(..., withdraw_governance=False)` 清除，本次未驗證。

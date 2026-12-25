@@ -9,6 +9,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "docs/architecture/oss-inventory"
+# 只在量測主機安裝的套件。只准所列檔案匯入，版本與 SHA-256 以固定檔為準，不進 db/requirements.txt 與 SBOM。
+MEASUREMENT_IMPORTS = {
+    (Path("scripts/evidence_judge_measurement.py"), "openai"): "tests/fixtures/ragflow_live/judge-model.json",
+}
 
 
 def pins(content):
@@ -69,6 +73,18 @@ def external_imports(source, importer, tracked):
     return external
 
 
+def measurement_pinned(importer, module):
+    source = MEASUREMENT_IMPORTS.get((importer, module))
+    if source is None or not (ROOT / source).is_file():
+        return False
+    packages = json.loads((ROOT / source).read_text())["sdk"]["packages"]
+    # 相依套件會一起安裝，任一列缺版本、授權或雜湊都不放行。
+    complete = all(item.get("license")
+                   and re.fullmatch(r"\d+(\.\d+)+", item.get("version", ""))
+                   and re.fullmatch(r"[0-9a-f]{64}", item.get("sha256", "")) for item in packages)
+    return complete and [item.get("name") for item in packages].count(module) == 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compare", type=Path, help="與重新產生的 CycloneDX JSON 逐位元組比對")
@@ -87,7 +103,7 @@ def main():
             continue
         for module in sorted(external_imports((ROOT / path).read_text(), path, tracked)):
             print(module, path)
-            if module not in required:
+            if module not in required and not measurement_pinned(path, module):
                 unknown.add(module)
     if unknown:
         raise SystemExit(f"請核對 import 與套件對應 {sorted(unknown)}")
