@@ -121,9 +121,12 @@ jobs:
           must_fail 'firefox SRC-01 狀態為 skipped（skipped）' node "$gate" "$RUNNER_TEMP/forged.json"
           forge flaky failed,passed
           must_fail 'firefox SRC-01 狀態為 flaky（failed、passed）' node "$gate" "$RUNNER_TEMP/forged.json"
-          rm -rf test-results
+      # 上一步失敗時仍執行，才看得到各案例的結果。工作本身仍為失敗。
       - name: Run browser cases
-        run: npm test
+        if: ${{ !cancelled() }}
+        run: |
+          rm -rf test-results
+          npm test
       - name: Require every case
         if: ${{ !cancelled() }}
         run: |

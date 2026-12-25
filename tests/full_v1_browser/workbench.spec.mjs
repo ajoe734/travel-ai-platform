@@ -200,8 +200,9 @@ test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page
   const loaded = {};
   page.on('response', async response => {
     const name = new URL(response.url()).pathname.slice(1);
-    // WebKit 會自行請求 favicon.ico，但讀不到這個 404 回應的本文。它不是受測檔案，不列入比對。
-    if (!name.startsWith('v1/') && name !== 'favicon.ico') loaded[name] = response.body();
+    // 只讀成功的回應：WebKit 讀不到沒有本文的 404（favicon.ico 與最後一步的 README.md）。
+    // 正式檔案若載入失敗，會因下方的檔名清單缺項而失敗。
+    if (!name.startsWith('v1/') && response.ok()) loaded[name] = response.body();
   });
   const scenario = await open();
   await expect(page.locator('#login-btn')).toBeVisible();
