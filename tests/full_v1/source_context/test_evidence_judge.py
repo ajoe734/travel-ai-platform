@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 from jsonschema import Draft202012Validator
 
-from services.source_context.evidence_judge import _TASK, EvidenceJudge
+from services.source_context.evidence_judge import EvidenceJudge
 from services.source_context.knowledge import EvidenceVerdict
 from tests.full_v1.acceptance.test_cross_channel_knowledge import REQUEST, _access
 from tests.full_v1.source_context.test_knowledge import invoke
@@ -44,10 +44,7 @@ def test_only_question_passages_and_numbers_reach_the_model():
     client.with_options.assert_called_once_with(timeout=pytest.approx(5.0), max_retries=0)
     args = create.call_args.kwargs
     assert set(args) == {"model", "store", "input", "instructions", "text"} and args["store"] is False
-    sent = json.loads(args["input"])
-    # 平台的判斷步驟是固定文字，放在片段與問題之後。
-    assert list(sent) == ["version", "passages", "question", "task"] and sent.pop("task") == _TASK
-    assert sent == dict(version="1.0", question=REQUEST["query"], passages=[
+    assert json.loads(args["input"]) == dict(version="1.0", question=REQUEST["query"], passages=[
         dict(n=1, text=TEXTS[0]), dict(n=2, text=TEXTS[1])])
     # 送出內容不含引用的任何識別、來源或標籤。
     sent, citation = json.dumps(args, ensure_ascii=False), result["citations"][0]
@@ -115,7 +112,7 @@ def test_instructions_inside_passages_stay_data(output, status, kept):
     # 片段只出現在 JSON 資料內，不進入指示。請求也沒有提供任何可呼叫的工具。
     args = create.call_args.kwargs
     assert json.loads(args["input"])["passages"][1] == dict(n=2, text=ATTACK)
-    assert ATTACK not in args["instructions"] and ATTACK not in json.loads(args["input"])["task"] and "tools" not in args
+    assert ATTACK not in args["instructions"] and "tools" not in args
 
 
 @pytest.mark.parametrize("timeout,deadline,sent", [
