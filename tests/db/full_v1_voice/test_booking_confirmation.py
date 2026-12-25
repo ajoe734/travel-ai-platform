@@ -113,6 +113,50 @@ def test_phone_to_customer_consent(conn, tenant_a, call, phone_booking, correcti
         assert connector.query_availability(SESSION_ID)["booked"] == 2
 
 
+def confirm_after_revision(conn, voice, scope, quote, proof):
+    """改需求後建立同版的 CONFIRMED 回合與證詞，報價與決策由呼叫端指定。"""
+    fields = quote["content"]["terms"]
+    return voice.record_turn(
+        conn, **scope, status="CONFIRMED", expected_owner_revision=0, expected_demand_revision=2,
+        quote_id=quote["id"], confirmation_ref=proof.transcript_ref,
+        confirmed_fields=dict(service_date=fields["service_date"], timezone=fields["timezone"],
+                              party_size=2, amount_minor_units=200000, currency="TWD"))
+
+
+@pytest.mark.parametrize("renewed", [False, True], ids=["old_decision", "new_decision"])
+def test_new_turn_cannot_confirm_old_decision(conn, tenant_a, call, renewed):
+    """回合、證詞與案件都是新版本時，仍須核對決策當時的需求版本。"""
+    _, scope, case = call
+    connector = ExperienceReservationMock({SESSION_ID: 10}, account=account(tenant_a))
+    catalog = catalog_for(tenant_a, connector, SESSION_ID, terms=dict(
+        shared=[], service_date="2027-01-10", timezone="Asia/Taipei"))
+    customer = dict(actor_kind="CUSTOMER", actor_id=str(uuid4()))
+
+    def accept(revision):
+        return FulfillmentService(connector, catalog=catalog).accept_order(
+            conn, tenant_id=tenant_a, case_id=case["id"], product_id=SESSION_ID, party_size=2,
+            principal=customer, decision_expires_at=synthetic_booking_expiry(catalog), now=NOW,
+            expected_demand_revision=revision)
+
+    with db.tenant_transaction(conn, tenant_a):
+        result = accept(1)
+        assert case_repository.revise_demand(conn, tenant_id=tenant_a, case_id=case["id"]) == 2
+        if renewed:
+            result = accept(2)
+        decision_id, quote = result["decision_id"], result["quote"]
+        shown = approval_repository.get_decision_request(
+            conn, tenant_id=tenant_a, decision_id=decision_id)["display_payload"]
+        proof = BookingAttestation(
+            tenant_a, case["id"], scope["session_id"], 1, 2, 0, quote_target(quote), "read", "answer",
+            "EXPLICIT_ACCEPT", 1, quote["expires_at"], decision_id, shown["confirmation_target_hash"],
+            datetime.now(timezone.utc))
+        voice = VoiceService(consent_verifier=lambda *_: proof, media_policy_lookup=lambda *_: MediaPolicy(live=True))
+        turn = confirm_after_revision(conn, voice, scope, quote, proof)
+        confirmed = booking_confirmation(conn, voice, tenant_id=tenant_a, session_id=scope["session_id"],
+                                         decision_id=decision_id, evidence_ref=turn)
+    assert (confirmed is not None) == renewed
+
+
 def wait_for_blocker(owner, pid):
     deadline = monotonic() + 10
     while not owner.execute(
