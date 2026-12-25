@@ -159,7 +159,12 @@
 
 判定後開關又有變更，`rollback` 會拒絕舊判定，須重新核對。
 
-5. **恢復。** 解除停止條件並經原卡核准後，才以新的 `policy_version` 設為 `ENABLED`。
+5. **恢復。** 解除停止條件並經原卡核准後，才以新的 `policy_version` 設為 `ENABLED`。停用期間被拒的收件由轉送者以原事件重送，操作以原業務鍵提出。
+
+正式入口的 `ENABLED` → `STOPPED` → `DISABLED` → `ENABLED` 隔離演練見 [test_canary_thread_gate.py](../../tests/db/full_v1_recovery/test_canary_thread_gate.py)，四步各用不同的 `policy_version`。渠道與供應商為模擬，結果不得登錄為 `canary_recovery` 或 `real_channels`。
+
+- 收件：`test_rolled_back_inbound_channel_reopens_with_new_version_and_redelivers_once`
+- 操作：`test_operation_first_proposed_while_rolled_back_submits_once_after_reenable`
 
 ## 5. 舊入口退役盤點
 
@@ -190,7 +195,7 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 | 驗收項 | 修改位置 | `d7c0868` 的缺口 → 本版 | 驗證 | 未驗項 |
 | --- | --- | --- | --- | --- |
 | `telemetry` | `services/ops/telemetry.py`、`canary.py`、`cross_tenant_metrics.py`、`operation_metrics.py`、`logging.py`，`http.py` 的 `__call__` | OTel 紀錄沒有匯出接點，執行期計數沒有來源 → 既有 logger 統一彙總與轉換，同一請求共用 trace | `tests/full_v1/ops/test_canary_flags_and_telemetry.py`，以及 PG 案例 `test_canary_thread_gate.py` 核對實際收據的關聯欄位 | 真實收集器與告警管線 |
-| `recovery_drill` | `services/application/threads.py`、`services/ops/canary.py` | 正式入口未呼叫閘門，回退計數寫死 → 四種新操作都受檢，計數由 PG 讀取 | PG 案例 `test_canary_thread_gate.py`、`test_canary_rollout_recovery_drill.py`，連同既有 14 步、租約、通知與計費還原測試。舊資料遷移由 CI 的 `db-migration-lifecycle` 執行 | 本機沒有 PostgreSQL 16，PG 案例以 hosted CI 為準。演練的供應商與渠道均為合成 |
+| `recovery_drill` | `services/application/threads.py`、`services/ops/canary.py` | 正式入口未呼叫閘門，回退計數寫死 → 四種新操作都受檢，計數由 PG 讀取 | PG 案例 `test_canary_thread_gate.py`（回退停用後再啟用的兩個案例見第 4 節）、`test_canary_rollout_recovery_drill.py`，連同既有 14 步、租約、通知與計費還原測試。舊資料遷移由 CI 的 `db-migration-lifecycle` 執行 | 本機沒有 PostgreSQL 16，PG 案例以 hosted CI 為準。演練的供應商與渠道均為合成 |
 | `recovery_drill`，F1：轉接未決仍判定可回退 | `measure_unresolved` 沿用 `measure_transfer_metrics`，並計入 `RECEIVED` 收件。範圍見第 4 節 | `c822b7d` 對 `REQUESTED`、`RINGING` 回 `ROLLBACK_READY` → `BLOCKED`，直到 `FAILED` 或證據完整的 `CONNECTED` | PG 案例 `test_open_voice_transfer_blocks_rollback_until_terminal`、`test_unresolved_counts_received_inbox_until_processed`，離線案例 `test_unresolved_includes_transfers_without_trusted_terminal`。`ffcad47` 只加測試，用來在舊產品碼上重現 | 供應商轉接結果為合成 |
 | `retirement_inventory` | 本文第 2、4、5 節、`services/ops/retirement.py` | 盤點停在 `ddd3d92` → 於 `d9a28c0` 重查 | `test_retirement.py`、`test_retirement_inventory.py` 與第 5 節命令 | 沒有現場 `RUNTIME` 零流量證據 |
 
