@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from db.repository import db, full_v1
+from db.repository.outbox_inbox_repository import append_next_outbox_event
 from services.aftercare.service import operation_key
 from services.aftercare.thread_tools import RemedyRuntime
 from services.application.http import Application, StaticSessionResolver
@@ -37,11 +38,33 @@ def telemetry():
     handler.close()
 
 
-def enable(registry, x, channel):
-    return registry.with_flag(ChannelFlag(x["store"], channel, "MOCK", mode="ENABLED", single_owner=True))
+def enable(registry, x, channel, policy_version="v1"):
+    return registry.with_flag(ChannelFlag(x["store"], channel, "MOCK", mode="ENABLED", single_owner=True,
+                                          policy_version=policy_version))
 
 
-def test_inbound_is_closed_by_default_and_redelivers_once_after_stop(conn, stores, app_database_url, telemetry):
+def assess(conn, actor, x, registry, *, external_committed):
+    """未決計數一律讀自資料庫，判定對象是目前的 LINE 開關。"""
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        found = measure_unresolved(conn, tenant_id=x["store"])
+    return found, assess_rollback_readiness(registry.flag(x["store"], "LINE"), unresolved=found,
+                                            schema_compatible=True, external_committed=external_committed)
+
+
+def gate_records(telemetry, x):
+    return [(r["attributes"].get("travel.policy_version"), r["attributes"]["travel.outcome"])
+            for r in telemetry.exported
+            if r.get("event_name") == "canary_gate" and r["attributes"]["travel.tenant_id"] == x["store"]]
+
+
+def append_reply_event(conn, x, kind, aggregate, aggregate_id, event_id=None, **payload):
+    append_next_outbox_event(conn, tenant_id=x["store"], event_id=event_id or uid(), aggregate_type=aggregate,
+                             aggregate_id=aggregate_id, event_type="Conversation." + kind,
+                             schema_version="1.0", payload=payload, occurred_at="2026-01-01T00:00:00+00:00")
+
+
+def inbound_entry(conn, stores, app_database_url):
+    """收件入口。registry 可逐步替換，正式 ThreadRuntime 每次請求都重讀。"""
     actor, x, other = stores
     thread = uid()
     with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
@@ -50,27 +73,36 @@ def test_inbound_is_closed_by_default_and_redelivers_once_after_stop(conn, store
     # Provider 自報渠道刻意與資料列不同，閘門只採信 source_account。
     providers = dict(line=Provider(x, actor, "TEXT", line, inbound(x, line[0], 1)),
                      web=Provider(x, actor, "TEXT", web, inbound(x, web[0], 1)))
-    state = SimpleNamespace(registry=CanaryRegistry())
+    state = SimpleNamespace(registry=CanaryRegistry(), providers=providers, line=line)
     runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK",
                             channels=lambda c, ctx, tid, name: providers[name], canary=lambda: state.registry)
     app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor), "south": login(other, actor)}),
                       workbench=None, threads=runtime)
-    path = f"/v1/threads/{thread}/"
 
-    def send(provider="line", payload="synthetic-private-text", token="merchant"):
-        return call(app, "POST", path + "inbound", token=token,
+    def send(provider="line", payload="synthetic-private-text", token="merchant", thread=thread):
+        return call(app, "POST", f"/v1/threads/{thread}/inbound", token=token,
                     body=dict(provider=provider, payload=payload, signature="verified"))[:2]
 
-    def stored():
-        with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
-            return tuple(conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s", (x["store"],)).fetchone()[0]
+    def stored(store=x):
+        with full_v1.store_transaction(conn, tenant_id=store["store"], actor_id=actor):
+            return tuple(conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s",
+                                      (store["store"],)).fetchone()[0]
                          for table in ("inbox_event", "conversation_event", "outbox_event"))
-
-    empty = stored()
 
     def assert_blocked(provider="line"):
         status, problem = send(provider)
         assert (status, problem["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+
+    state.send, state.stored, state.assert_blocked = send, stored, assert_blocked
+    return state
+
+
+def test_inbound_is_closed_by_default_and_redelivers_once_after_stop(conn, stores, app_database_url, telemetry):
+    _, x, other = stores
+    state = inbound_entry(conn, stores, app_database_url)
+    providers, line, send = state.providers, state.line, state.send
+    stored, assert_blocked = state.stored, state.assert_blocked
+    empty = stored()
 
     # 預設關閉，另一租戶啟用也不影響本店。
     assert_blocked()
@@ -104,8 +136,88 @@ def test_inbound_is_closed_by_default_and_redelivers_once_after_stop(conn, store
     assert "synthetic-private-text" not in json.dumps(telemetry.exported)
 
 
-def test_stopped_channel_reconciles_unknown_with_original_key_only(conn, stores, app_database_url, telemetry):
-    """啟用後逾時成為 UNKNOWN，停寫後仍以原鍵查回結果，不再送出第二次。"""
+def test_rolled_back_inbound_channel_reopens_with_new_version_and_redelivers_once(
+        conn, stores, app_database_url, telemetry):
+    """ENABLED v1、STOPPED v2、DISABLED v3、ENABLED v4 依序走完，停用期間被拒的原事件只建立一次。"""
+    actor, x, other = stores
+    tenant, south, attempt, reply = x["store"], uid(), uid(), uid()
+    state = inbound_entry(conn, stores, app_database_url)
+    line, stored = state.providers["line"], state.stored
+    with full_v1.store_transaction(conn, tenant_id=other["store"], actor_id=actor):
+        south_line = room(conn, other, "LINE", south, [other["case"]])
+    state.providers["south"] = Provider(other, actor, "TEXT", south_line, inbound(other, south_line[0], 1))
+    state.registry = enable(state.registry, other, "LINE", "south-v1")
+    south_flag, south_before = state.registry.flag(other["store"], "LINE"), stored(other)
+
+    def flag():
+        current = state.registry.flag(tenant, "LINE")
+        return current.mode, current.policy_version
+
+    def assert_refused():
+        """以新事件送件，不寫入也不 ACK。"""
+        line.record = inbound(x, state.line[0], 1)
+        before, acks = stored(), list(line.acks)
+        state.assert_blocked()
+        assert stored() == before and line.acks == acks
+
+    state.registry = enable(state.registry, x, "LINE")
+    assert state.send()[1]["outcome"] == "CREATED" and line.acks == ["CREATED"]
+    # 停寫前已開始投遞一則回覆，尚無結果。
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        append_reply_event(conn, x, "DeliveryAttemptStarted", "CustomerReplyDispatch", attempt)
+
+    state.registry = state.registry.stop_mutations(tenant, "LINE", policy_version="v2")
+    assert flag() == ("STOPPED", "v2")
+    assert_refused()
+
+    def assert_rollback_blocked():
+        # 只有這則投遞未決，首筆收件沒有另外留下未決回覆。
+        found, assessment = assess(conn, actor, x, state.registry, external_committed=False)
+        assert found == UnresolvedOperations(pending=0, unknown=1, in_flight=0)
+        assert (assessment.action, assessment.blockers) == ("BLOCKED", ("UNKNOWN",))
+        with pytest.raises(ValueError, match="BLOCKED"):
+            state.registry.rollback(assessment, policy_version="v3")
+        assert flag() == ("STOPPED", "v2")
+
+    assert_rollback_blocked()
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        append_reply_event(conn, x, "DeliveryAttemptRecorded", "CustomerReplyDelivery", reply, attempt,
+                           attempt_id=attempt, status="UNKNOWN")
+    assert_rollback_blocked()
+    # 查核結果為未送達，外部沒有成交。
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        append_reply_event(conn, x, "DeliveryAttemptReconciled", "CustomerReplyDelivery", reply,
+                           attempt_id=attempt, status="FAILED")
+    found, assessment = assess(conn, actor, x, state.registry, external_committed=False)
+    assert found == UnresolvedOperations(0, 0, 0)
+    assert (assessment.action, assessment.blockers) == ("ROLLBACK_READY", ())
+
+    state.registry = state.registry.rollback(assessment, policy_version="v3")
+    assert flag() == ("DISABLED", "v3")
+    assert_refused()
+    # 本店停用時，另一租戶照常收件。
+    assert state.send("south", token="south", thread=south)[1]["outcome"] == "CREATED"
+
+    before = stored()
+    state.registry = enable(state.registry, x, "LINE", "v4")
+    assert flag() == ("ENABLED", "v4")
+    # line.record 仍是停用期間被拒的那一筆。
+    assert state.send()[1]["outcome"] == "CREATED"
+    created = stored()
+    assert created[1] == before[1] + 1
+    assert state.send()[1]["outcome"] == "DUPLICATE"
+    assert stored() == created and line.acks == ["CREATED", "CREATED", "DUPLICATE"]
+
+    assert gate_records(telemetry, x) == [
+        ("v1", "ENABLED"), ("v2", "MUTATIONS_STOPPED"), ("v3", "CHANNEL_DISABLED"),
+        ("v4", "ENABLED"), ("v4", "ENABLED")]
+    assert gate_records(telemetry, other) == [("south-v1", "ENABLED")]
+    assert state.registry.flag(other["store"], "LINE") == south_flag
+    assert stored(other)[1] == south_before[1] + 1
+
+
+def turn_entry(conn, stores, app_database_url):
+    """回合入口。每次 run 都重建 ThreadRuntime，source.calls 記錄送達供應商的呼叫。"""
     actor, x, _ = stores
     source, selected, owner, _ = prepare(conn, stores, "RESCHEDULE")
     binding = selected.binding
@@ -123,8 +235,9 @@ def test_stopped_channel_reconciles_unknown_with_original_key_only(conn, stores,
                      task=ref(x, uid()), resource=binding["resource"], target_revision=plan["order"]["revision"],
                      demand_revision=1, operation="aftercare.reschedule", business_key=key,
                      request_hash=selected.digest, policy_version="v1", source=origin)
-    source.replies = ["TIMEOUT", "SUCCEEDED"]
-    state = SimpleNamespace(registry=CanaryRegistry(), models=0)
+    # tool 可指定模型固定選用的工具，未指定時有收據就查核。
+    state = SimpleNamespace(registry=CanaryRegistry(), models=0, tool=None, source=source, key=key,
+                            thread=thread, sid=sid)
 
     def run(connection):
         source.conn = connection
@@ -138,7 +251,7 @@ def test_stopped_channel_reconciles_unknown_with_original_key_only(conn, stores,
 
             def model(context):
                 state.models += 1
-                return dict(tool="receipt.lookup" if context["receipts"] else tool)
+                return dict(tool=state.tool or ("receipt.lookup" if context["receipts"] else tool))
 
             return dict(read=read, model=model, holder="worker",
                         aftercare=RemedyRuntime(connection, actor, source, source,
@@ -148,6 +261,22 @@ def test_stopped_channel_reconciles_unknown_with_original_key_only(conn, stores,
                                 canary=lambda: state.registry)
         app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
         return call(app, "POST", f"/v1/threads/{thread}/turn", body=dict(session_id=sid))[:2]
+
+    def actions():
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+            return conn.execute("SELECT count(*) FROM remedy_action WHERE tenant_id=%s AND business_key=%s",
+                                (tenant, key)).fetchone()[0]
+
+    state.run, state.actions = run, actions
+    return state
+
+
+def test_stopped_channel_reconciles_unknown_with_original_key_only(conn, stores, app_database_url, telemetry):
+    """啟用後逾時成為 UNKNOWN，停寫後仍以原鍵查回結果，不再送出第二次。"""
+    actor, x, _ = stores
+    state = turn_entry(conn, stores, app_database_url)
+    source, key, run, tenant = state.source, state.key, state.run, x["store"]
+    source.replies = ["TIMEOUT", "SUCCEEDED"]
 
     def unresolved():
         with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
@@ -172,30 +301,58 @@ def test_stopped_channel_reconciles_unknown_with_original_key_only(conn, stores,
         assert run(fresh)[0] == 422 and state.models == models
     assert source.calls == [("submit", key), ("lookup", key)]
     assert unresolved().unknown == 0
-    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
-        assert conn.execute("SELECT count(*) FROM remedy_action WHERE tenant_id=%s AND business_key=%s",
-                            (tenant, key)).fetchone() == (1,)
+    assert state.actions() == 1
 
     operations = [r["attributes"] for r in telemetry.exported if r.get("event_name") == "conversation_operation"]
     assert [o["travel.outcome"] for o in operations] == ["UNKNOWN", "SUCCEEDED"]
     for record, receipt in zip(operations, (first["receipt"], final["receipt"])):
         assert (record["travel.thread_id"], record["travel.channel_session_id"], record["travel.case_id"],
-                record["travel.owner_epoch"]) == (thread, sid, x["case"], 1)
+                record["travel.owner_epoch"]) == (state.thread, state.sid, x["case"], 1)
         assert record["travel.operation_ref"] == record["travel.event_id"] == receipt["id"]
+
+
+def test_operation_first_proposed_while_rolled_back_submits_once_after_reenable(
+        conn, stores, app_database_url, telemetry):
+    """操作在回退停用後才首次提出，不呼叫模型與供應商。以新版本恢復後，原業務鍵只送出一次。"""
+    actor, x, _ = stores
+    state = turn_entry(conn, stores, app_database_url)
+    source, tenant = state.source, x["store"]
+    # 只備一個回應，第二次 submit 會直接失敗。
+    source.replies = ["SUCCEEDED"]
+
+    state.registry = enable(state.registry, x, "LINE")
+    state.registry = state.registry.stop_mutations(tenant, "LINE", policy_version="v2")
+    # 前置資料沒有留下未決任務，供應商也從未被呼叫，故外部未成交。
+    found, assessment = assess(conn, actor, x, state.registry, external_committed=bool(source.calls))
+    assert found == UnresolvedOperations(0, 0, 0)
+    assert (assessment.action, assessment.blockers) == ("ROLLBACK_READY", ())
+    state.registry = state.registry.rollback(assessment, policy_version="v3")
+    assert state.registry.flag(tenant, "LINE").mode == "DISABLED"
+
+    status, problem = state.run(conn)
+    assert (status, problem["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+    assert (state.models, source.calls, state.actions()) == (0, [], 0)
+    assert set(gate_records(telemetry, x)) == {("v3", "CHANNEL_DISABLED")}
+
+    telemetry.exported.clear()
+    state.registry = enable(state.registry, x, "LINE", "v4")
+    status, first = state.run(conn)
+    assert (status, first["status"]) == (200, "SUCCEEDED") and source.calls == [("submit", state.key)]
+
+    # 換新連線重跑。模型改為查核或堅持再提案，都只讀回原收據。
+    with db.connect(app_database_url) as fresh:
+        for tool in (None, "aftercare.reschedule.propose"):
+            state.tool = tool
+            status, again = state.run(fresh)
+            assert (status, again) == (200, first)
+    assert source.calls == [("submit", state.key)] and state.actions() == 1
+    assert set(gate_records(telemetry, x)) == {("v4", "ENABLED")}
 
 
 def test_unresolved_counts_open_and_unknown_reply_deliveries(conn, stores):
     """投遞已開始未記錄、結果 UNKNOWN 與未派送的回覆都阻擋回退，補查後才解除。"""
-    from db.repository.outbox_inbox_repository import append_next_outbox_event
-
     actor, x, other = stores
     tenant, reply, attempt = x["store"], uid(), uid()
-    at = "2026-01-01T00:00:00+00:00"
-
-    def append(kind, aggregate, aggregate_id, event_id=None, **payload):
-        append_next_outbox_event(conn, tenant_id=tenant, event_id=event_id or uid(), aggregate_type=aggregate,
-                                 aggregate_id=aggregate_id, event_type="Conversation." + kind,
-                                 schema_version="1.0", payload=payload, occurred_at=at)
 
     def counts():
         found = measure_unresolved(conn, tenant_id=tenant)
@@ -203,13 +360,15 @@ def test_unresolved_counts_open_and_unknown_reply_deliveries(conn, stores):
 
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
         assert counts() == (0, 0, 0)
-        append("CustomerReplyRequested", "Case", x["case"])
+        append_reply_event(conn, x, "CustomerReplyRequested", "Case", x["case"])
         assert counts() == (1, 0, 0)
-        append("DeliveryAttemptStarted", "CustomerReplyDispatch", attempt)
+        append_reply_event(conn, x, "DeliveryAttemptStarted", "CustomerReplyDispatch", attempt)
         assert counts() == (1, 1, 0)
-        append("DeliveryAttemptRecorded", "CustomerReplyDelivery", reply, attempt, attempt_id=attempt, status="UNKNOWN")
+        append_reply_event(conn, x, "DeliveryAttemptRecorded", "CustomerReplyDelivery", reply, attempt,
+                           attempt_id=attempt, status="UNKNOWN")
         assert counts() == (1, 1, 0)
-        append("DeliveryAttemptReconciled", "CustomerReplyDelivery", reply, attempt_id=attempt, status="DELIVERED")
+        append_reply_event(conn, x, "DeliveryAttemptReconciled", "CustomerReplyDelivery", reply,
+                           attempt_id=attempt, status="DELIVERED")
         assert counts() == (1, 0, 0)
     with full_v1.store_transaction(conn, tenant_id=other["store"], actor_id=actor):
         with pytest.raises(ValueError, match="tenant"):
