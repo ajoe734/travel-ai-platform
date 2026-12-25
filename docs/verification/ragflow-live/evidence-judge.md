@@ -291,7 +291,26 @@ python3 <證據目錄>/recompute.py <repo> <附件目錄>
 
 ### 完整量測
 
-[run 51811683314](https://github.com/ajoe734/travel-ai-platform/actions/runs/51811683314) 以 `full` 模式執行 `deb3e450`，尚未完成。
+[run 51811683314](https://github.com/ajoe734/travel-ai-platform/actions/runs/51811683314) 以 `full` 模式執行 `deb3e450`，兩台主機的全部步驟通過，為採用後的完整量測。
+
+| 指標 | 既有 38 題 | 補充 48 題 | 與 DEV-56 相比 |
+| --- | ---: | ---: | --- |
+| 衝突辨識率（正式定義） | 1/2 | 15/16 | DEV-56 未依此定義計算 |
+| 衝突只比對狀態 | 1/2 | 15/16 | 相同 |
+| 引用正確率 | 27/32 | 15/16 | 相同 |
+| 拒答率 | 4/4 | 14/16 | 相同 |
+| 誤拒率 | 5/34 | 1/32 | 相同 |
+| 誤報衝突率 | 0/36 | 0/32 | 相同 |
+| `UNKNOWN` 率 | 0/38 | 0/48 | 相同 |
+| 延遲 p50／p95（CPU 推論） | 37.1／41.0 秒 | 7.3／11.0 秒 | 主機不同，不比較 |
+
+- 86 題都有完整的請求與回應，沒有逾時、請求失敗、格式錯誤、未執行或被拒收的判定。
+- 86 題的狀態與 `FOUND` 的序號都和 DEV-56 逐題相同，10 題錯判也是同一批。唯一的差異是 16 題判對的 `CONFLICT` 都附上了序號，且來源與標註完全相同。
+- 既有 38 題只有 2 題衝突。未通過的是 `north-q17`，兩份文件的吸菸清潔費分別為 3,000 元與 5,000 元，模型判為 `FOUND` 並只列第 2 筆。
+- RAGFlow 的匯入、計分、隔離與演練全部通過。附件的檔案清單與每一項檢查名稱都和 DEV-56 相同，工作流、`ragflow_live_measurement.py` 與 `ragflow_holdout.py` 沒有修改，必要檢查沒有刪除或放寬。
+- 秘密掃描命中 0，兩台主機的容器、網路與磁碟區都沒有殘留。模型伺服器的記憶體峰值為 5.75 GiB。
+- 計分器對 RAGFlow 門檻的結論仍是 `incomplete`。門檻尚未核准，回答品質與成本在該報告中也仍標為未量測。
+- 量測在 `deb3e450` 執行，之後的提交只修改本頁、`README.md` 與規格文件，受測程式、量測程式與題目都沒有差異，因此沒有重跑。
 
 ### 證據
 
@@ -299,10 +318,12 @@ python3 <證據目錄>/recompute.py <repo> <附件目錄>
 | --- | --- | --- | --- |
 | [51791575529](https://github.com/ajoe734/travel-ai-platform/actions/runs/51791575529) | 既有題目，基準與 P1 至 P3 | `judge-tuning-51791575529-1`（`17855324799`） | `fdaa3ee88e72a8acb6f08b23527d9dce0d8a8d8a4ffbe4ed588d0ce8ca94d852` |
 | [51806624390](https://github.com/ajoe734/travel-ai-platform/actions/runs/51806624390) | 新題目，修改前後兩版 | `judge-holdout-51806624390-1`（`17857633418`） | `8f442650ad12e0c9204e518191139e96b7e65c98523ec584381844b35fc7959a` |
+| [51811683314](https://github.com/ajoe734/travel-ai-platform/actions/runs/51811683314) | 完整量測，共用主機與模型判定 | `ragflow-live-51811683314-1`（`17861123496`） | `58f21011d723ce55f9bb2328a22c491fe984a03387101bcfb920ee36b3f27ddb` |
+| 51811683314 | 完整量測，專屬租戶 | `ragflow-dedicated-51811683314-1`（`17860100919`） | `ecb9f9cd9021321ae098c71ea67478a679ac6fd981d521a05a593b50e5c20d6c` |
 
 - 附件保留至 2027-03-25。逐題的原始請求與回應在 `judge-comparison.json`，完整量測則在 `judge-results.json`。
 - 本機主工作區的 `.artifacts/evidence/VOICE-E2E-TRAVEL-01-DEV-59/` 有原始 zip、GitHub 回傳的 run 與附件資料、`SHA256SUMS`，以及不匯入 repo 程式的 `recompute.py`。檔案為唯讀，不納入 git。
-- `Claude2` 以下列兩種方式離線重算，結果都與附件報告相同，退出碼 0。`Claude2` 是實作者，這不算獨立審查。
+- `Claude2` 以下列兩種方式重算前三份附件，結果都與附件報告相同，退出碼 0。專屬租戶附件沒有模型判定，不需重算。`Claude2` 是實作者，這不算獨立審查。
 
 ```bash
 python3 scripts/evidence_judge_measurement.py score --evidence-dir <附件目錄>

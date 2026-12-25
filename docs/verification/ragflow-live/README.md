@@ -36,8 +36,9 @@
 | [51637511241](https://github.com/ajoe734/travel-ai-platform/actions/runs/51637511241) | `bfac5a2` | 失敗，由 `VOICE-E2E-TRAVEL-01-DEV-49` 執行。共用實例全部通過；專屬租戶只有日誌檢查的對照不成立，見[兩種金鑰輪替](#兩種金鑰輪替voice-e2e-travel-01-dev-49) |
 | [51639293544](https://github.com/ajoe734/travel-ai-platform/actions/runs/51639293544) | `18230d4` | 兩台主機的全部步驟通過，為 DEV-49 修正對照後的結果 |
 | [51710168531](https://github.com/ajoe734/travel-ai-platform/actions/runs/51710168531) | `8ac3aa6` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-56` 執行。移除 RAGFlow 後，另以開放權重模型判定取回的片段，見[判定品質實測](evidence-judge.md) |
+| [51811683314](https://github.com/ajoe734/travel-ai-platform/actions/runs/51811683314) | `deb3e45` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-59` 執行。以附序號的 `CONFLICT` 協定重跑完整量測，見[判定品質實測](evidence-judge.md#完整量測) |
 
-`VOICE-E2E-TRAVEL-01-DEV-57` 另以同一工作流的 `judge_only` 模式執行三次，只比較判定器，沒有啟動 RAGFlow，見[提示調整與新題目對照](evidence-judge.md#提示調整與新題目對照voice-e2e-travel-01-dev-57)。
+`VOICE-E2E-TRAVEL-01-DEV-57` 另以同一工作流的 `judge_only` 模式執行三次，只比較判定器，沒有啟動 RAGFlow，見[提示調整與新題目對照](evidence-judge.md#提示調整與新題目對照voice-e2e-travel-01-dev-57)。DEV-59 也以此模式執行兩次，見[衝突片段序號](evidence-judge.md#衝突片段序號voice-e2e-travel-01-dev-59)。
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 
@@ -72,7 +73,7 @@
 | `min_mrr` | 1.000 | ≥ 0.85 | 語音通常只唸第一個答案，首筆正確最重要。實測達上限 |
 | `min_citation_correctness` | 正式值未量測。合成題目 27/32，補充案例 15/16 | ≥ 0.95 | 參考值來自非正式核准的模型，見[判定品質實測](evidence-judge.md)。引用錯誤會直接誤導旅客，應從嚴 |
 | `min_abstention_rate` | 正式值未量測。合成題目 4/4，補充案例 14/16 | ≥ 0.95 | 參考值來源同上。4 題無答案問句全部仍取得片段，拒答須由回答層負責，見下方發現 1 |
-| `min_conflict_detection_rate` | 正式值未量測。DEV-59 依正式定義，新題目 30/32 | ≥ 0.90 | 參考值來源同上。2 題衝突問句的兩份文件都排在前兩名，回答層有足夠資料可判斷，但樣本太少 |
+| `min_conflict_detection_rate` | 正式值未量測。DEV-59 依正式定義，新題目 30/32，合成題目 1/2，補充案例 15/16 | ≥ 0.90 | 參考值來源同上。2 題衝突問句的兩份文件都排在前兩名，回答層有足夠資料可判斷，但樣本太少 |
 | `max_p95_latency_ms` | 362.7（前一次 437.8） | ≤ 1,000 | 兩次相差約兩成，取較高值再留約一倍餘裕。只含檢索，不含生成與語音，且為單一並行 |
 | `max_index_lag_p95_ms` | 5,579.9（前一次 5,395.0） | ≤ 60,000 | 單頁 PDF 約 6 至 8 秒，其他多為 2 至 4 秒。正式文件較長且會排隊，本次未測多頁與並行 |
 | `max_cost_per_1k_queries_usd` | 未量測 | 暫以 ≤ 15 討論 | 免費主機沒有可代表正式環境的費用。依 `gcp-topology.json` 的規劃假設每月 1,310 美元、並另行假設每月 10 萬次查詢，換算為 13.10 美元，不含模型費用。查詢量改變時須重算 |
