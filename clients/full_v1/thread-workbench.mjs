@@ -53,10 +53,12 @@ const AUDIO_FALLBACK = {
 const VISIBILITY_LABEL = { traveler_visible: '旅客可見', internal: '內部備註', restricted: '分層限制' };
 const EPOCH_LABEL = { STALE: '舊回合（換手前）', CURRENT: '目前回合', UNKNOWN: '不計入換手' };
 // sessions[].connection_status：'CONNECTED' 以外，伺服器原樣回傳 raw_status（FAILED／REQUESTED／
-// CLOSED…）或 'UNKNOWN'（見 services/conversations/timeline_projection.py）。用戶端只負責忠實
+// CLOSED…）或 'UNKNOWN'（見 services/conversations/timeline_projection.py）。語音會話的完整狀態見
+// db/migrations/0006_voice_multimedia_handoff.up.sql。用戶端只負責忠實
 // 呈現這些既有狀態的中文標籤，不自行合併或重判。
 const CONNECTION_LABEL = { CONNECTED: '已接通（有查核證據）', FAILED: '未接通（失敗）',
-  REQUESTED: '未接通（請求中）', CLOSED: '已結束', UNKNOWN: '未接通' };
+  REQUESTED: '未接通（請求中）', CONNECTING: '未接通（連線中）', TRANSFERRING: '轉接中（尚未接通）',
+  DISCONNECTED: '已斷線', CLOSED: '已結束', UNKNOWN: '未接通' };
 
 function connectionLabel(session) {
   return CONNECTION_LABEL[session.connection_status] || CONNECTION_LABEL.UNKNOWN;

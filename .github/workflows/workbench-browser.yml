@@ -1,18 +1,28 @@
 name: Workbench browser
 
-# 在 GitHub 主機以固定版本的 Chromium、Firefox 與 WebKit 驗證 clients/full_v1 工作台。/v1 為合成回應，
+# 在 GitHub 主機以固定版本的 Chromium、Firefox 與 WebKit 驗證 clients/full_v1 工作台。兩個獨立工作：
+# - workbench-browser：/v1 為合成回應，核對版面、鍵盤與錯誤畫面。
+# - workbench-api-browser：/v1 由正式 Application 與拋棄式 PostgreSQL 16 處理，核對寫入結果。
 # 不使用 secrets。結果是瀏覽器引擎模擬，不是 Safari 或實機證據，見 docs/verification/workbench-browser/README.md。
 on:
   push:
-    paths:
+    paths: &paths
       - clients/full_v1/**
       - tests/full_v1_browser/**
       - .github/workflows/workbench-browser.yml
+      # workbench-api-browser 執行的正式程式、資料表與沿用的測試資料。
+      - services/**
+      - db/**
+      - connectors/**
+      - specs/full_v1/shared/**
+      - tests/db/conftest.py
+      - tests/db/full_v1_application/test_thread_http.py
+      - tests/db/full_v1_conversations/test_text_channels_pg.py
+      - tests/db/full_v1_execution/test_thread_lease.py
+      - tests/db/full_v1_schema/test_thread.py
+      - tests/db/full_v1_voice/test_travel_gateway_pg.py
   pull_request:
-    paths:
-      - clients/full_v1/**
-      - tests/full_v1_browser/**
-      - .github/workflows/workbench-browser.yml
+    paths: *paths
 
 permissions:
   contents: read
@@ -32,15 +42,18 @@ jobs:
         SRC-01 KB-01 FOCUS-01 FOCUS-02 FOCUS-03 RWD-320 RWD-390 RWD-1280 ZOOM-100 ZOOM-200 ZOOM-400
         AUDIO-01 AUDIO-02 AUDIO-03 NEG-01 NEG-02 NEG-03 NEG-04 NEG-05
     steps:
-      - name: Checkout
+      - &checkout
+        name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
         with:
           persist-credentials: false
-      - name: Install pinned Playwright and browsers
+      - &browsers
+        name: Install pinned Playwright and browsers
         run: |
           npm ci --ignore-scripts
           npx playwright install --with-deps --no-shell $REQUIRED_BROWSERS
-      - name: Write case gate
+      - &gate
+        name: Write case gate
         run: |
           cat > "$RUNNER_TEMP/gate.mjs" <<'EOF'
           import { readFileSync } from 'node:fs';
@@ -141,5 +154,102 @@ jobs:
         with:
           name: workbench-browser-${{ github.run_id }}-${{ github.run_attempt }}
           path: tests/full_v1_browser/test-results/
+          if-no-files-found: error
+          retention-days: 90
+
+  workbench-api-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: eng02-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: tests/full_v1_browser
+    env:
+      # 只存在於這次工作的資料庫。管理連線用於遷移、撤權與查表，應用連線由 tests/db/conftest.py 建立的
+      # eng02_test_app_user 登入。
+      ENG02_ADMIN_DATABASE_URL: postgresql://postgres:eng02-ci-only@localhost:5432/postgres
+      REQUIRED_BROWSERS: chromium firefox webkit
+      REQUIRED_CASES: >-
+        SRC-01 FLOW-01 CUT-REPLY CUT-CLAIM CUT-TAKEOVER CUT-RELEASE CUT-RETURN CUT-TRANSFER RACE-01 STATE-01
+        TRANSFER-OWNED TENANT-01 REVOKE-WRITE REVOKE-READ REVOKE-SESSION SCOPE-01 SHAPE-01
+    steps:
+      - *checkout
+      - *browsers
+      - *gate
+      - name: Install database dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -r ../../db/requirements.txt
+          echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+      - name: Confirm missing or invalid API results fail
+        run: |
+          must_fail() {
+            local reason=$1 log="$RUNNER_TEMP/negative.log"; shift
+            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; exit 1; fi
+            grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::失敗原因不是「$reason」：$*"; exit 1; }
+            echo "如預期失敗：$*"
+          }
+          gate="$RUNNER_TEMP/gate.mjs" results=api-test-results/results.json
+          run() { npm run --silent test:api -- "$@"; }
+          # 改寫 webkit 那一筆真實結果，其他瀏覽器維持通過。
+          forge() {
+            node -e '
+              const fs = require("fs"), [status, runs, out] = process.argv.slice(1);
+              const report = JSON.parse(fs.readFileSync("api-test-results/results.json"));
+              const walk = s => { (s.specs ?? []).forEach(x => x.tests.filter(t => t.projectName === "webkit").forEach(t => {
+                t.status = status; t.results = runs.split(",").map(r => ({ ...t.results[0], status: r })); })); (s.suites ?? []).forEach(walk); };
+              report.suites.forEach(walk);
+              fs.writeFileSync(out, JSON.stringify(report));' "$1" "$2" "$RUNNER_TEMP/forged.json"
+          }
+          must_fail 'No tests found' run --grep NO_SUCH_CASE
+          must_fail 'chromium SRC-01 有 0 筆結果' node "$gate" $results
+          must_fail 'ENOENT' node "$gate" api-test-results/missing.json
+          export REQUIRED_CASES=SRC-01
+          # 沒有資料庫時是失敗，不是略過。
+          must_fail '只能使用本機的拋棄式 PostgreSQL' env ENG02_ADMIN_DATABASE_URL= npm run --silent test:api -- --grep SRC-01
+          must_fail 'firefox SRC-01 狀態為 unexpected（failed）' node "$gate" $results
+          run --project=chromium --project=firefox --grep SRC-01
+          must_fail 'webkit SRC-01 有 0 筆結果' node "$gate" $results
+          run --grep SRC-01 --repeat-each=2
+          must_fail 'webkit SRC-01 有 2 筆結果' node "$gate" $results
+          run --grep SRC-01
+          node "$gate" $results
+          must_fail 'webkit FLOW-01 有 0 筆結果' env REQUIRED_CASES='SRC-01 FLOW-01' node "$gate" $results
+          must_fail 'webkit SRC-01 不在必要清單' env REQUIRED_CASES=FLOW-01 node "$gate" $results
+          forge skipped skipped
+          must_fail 'webkit SRC-01 狀態為 skipped（skipped）' node "$gate" "$RUNNER_TEMP/forged.json"
+          forge flaky failed,passed
+          must_fail 'webkit SRC-01 狀態為 flaky（failed、passed）' node "$gate" "$RUNNER_TEMP/forged.json"
+      # 上一步失敗時仍執行，才看得到各案例的結果。工作本身仍為失敗。
+      - name: Run API browser cases
+        if: ${{ !cancelled() }}
+        run: |
+          rm -rf api-test-results
+          npm run test:api
+      - name: Require every API case
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          {
+            echo "受測 SHA：$(git rev-parse HEAD)（事件 ${{ github.event_name }}）"
+            node "$RUNNER_TEMP/gate.mjs" api-test-results/results.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload API evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, verified 2026-12-24
+        with:
+          name: workbench-api-browser-${{ github.run_id }}-${{ github.run_attempt }}
+          path: tests/full_v1_browser/api-test-results/
           if-no-files-found: error
           retention-days: 90

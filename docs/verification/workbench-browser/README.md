@@ -1,15 +1,144 @@
 # 工作台瀏覽器模擬驗證
 
-任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）與 `VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit），
-原卡 `VOICE-E2E-TRAVEL-01`。
+任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）與
+`VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL），原卡 `VOICE-E2E-TRAVEL-01`。
 
-**證據層級是瀏覽器引擎模擬加合成 API。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
-`clients/full_v1/thread-workbench.html` 與四個 mjs 模組，`/v1` 回應由
-[測試伺服器](../../../tests/full_v1_browser/server.mjs)合成。這份結果不是實機、輔助科技、正式環境或
-Google 設計審查，**不得登錄為 `design_and_devices`、V1-AT-047 或 V1-AT-060 的實機證據**。
-WebKit 是 Playwright 自行建置的 Linux 版本，**不得稱為 Safari 或 iPhone 實測**。
+**證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
+`clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
 
-## 結論
+| 工作 | `/v1` 由誰處理 | 核對重點 |
+| --- | --- | --- |
+| `workbench-browser` | [合成伺服器](../../../tests/full_v1_browser/server.mjs) | 鍵盤、焦點、重排、錯誤畫面，57 筆 |
+| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，51 筆 |
+
+這份結果不是實機、輔助科技、正式環境、真實渠道或 Google 設計審查，**不得登錄為 `real_channels`、
+`design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
+**不得稱為 Safari 或 iPhone 實測**。
+
+## 正式 API 與 PostgreSQL（DEV-61）
+
+### 結論
+
+- 三種瀏覽器都以正式 API 完成登入、開啟 Thread、接手、回覆、轉接查核與交還，逐步查表的筆數與版次都符合。
+- 回應在提交後中斷、兩人搶接手、他店登入、撤權與缺少寫入權限，都沒有多餘寫入。
+- 查出兩個產品缺陷並已修正，另修正合成伺服器與正式 API 的差異。
+
+| 項目 | 基準（產品碼未改） | 修正後 |
+| --- | --- | --- |
+| 完整 SHA | `c5f8f9624f530d9372d73d6c722c64eb6ebd5963` | `dc43d43b7f8a96686d4187f66d37a14b303b7c45` |
+| 執行 | [51842699125](https://github.com/ajoe734/travel-ai-platform/actions/runs/51842699125) | [51844263107](https://github.com/ajoe734/travel-ai-platform/actions/runs/51844263107) |
+| Chromium 161.0.8219.4 | 通過 14、失敗 3 | 通過 17、失敗 0 |
+| Firefox 162.0.1 | 通過 14、失敗 3 | 通過 17、失敗 0 |
+| WebKit 27.2 | 通過 14、失敗 3 | 通過 17、失敗 0 |
+| 合計 | 51 筆：通過 42、失敗 9、略過 0 | 51 筆：通過 51、失敗 0、略過 0 |
+| 合成 API 案例 | 57 筆通過 | 57 筆通過，`workbench.spec.mjs` 沒有修改 |
+
+基準的 `clients/`、`services/` 與 `server.mjs` 和起點 `3f1ff14d37a08605046ae3b3f09ade5a238012db` 完全相同。更早的
+[51841338063](https://github.com/ajoe734/travel-ai-platform/actions/runs/51841338063) 另有測試本身的等待條件與
+預期狀態碼錯誤，不作為基準。候選在 SHAPE-01 多比對一個拒絕情境，執行編號列在 PR。
+
+### 案例
+
+每個案例各起一個主機程序與一組新據點，結束時的資料庫紀錄存為結果檔的 `database.json`。
+
+| 編號 | 內容 | 基準 | 修正後 |
+| --- | --- | --- | --- |
+| SRC-01 | 頁面檔案雜湊等於 repo，主機只監聽 `127.0.0.1`。應用連線登入為 `eng02_test_app_user`，以 `app_role` 執行，沒有管理權限。頁面沒有憑證，未登入時回 401 | 通過 | 通過 |
+| FLOW-01 | 接手、回覆、轉接查核、交還的完整流程，逐步查表 | 失敗 | 通過 |
+| CUT-REPLY、CLAIM、TAKEOVER、RELEASE、RETURN、TRANSFER | 六種寫入各在伺服器提交後中斷回應。頁面只查核原操作，資料庫只有一筆 | 通過 | 通過 |
+| RACE-01 | 兩位員工的接手請求都到達後才一起處理。一方成功，另一方顯示衝突，沒有額外寫入 | 通過 | 通過 |
+| STATE-01 | 尚未接手、epoch 過舊或不是接手者時，回覆與交還顯示衝突，不登出也不寫入 | 失敗 | 通過 |
+| TRANSFER-OWNED | 真人已接手的案件不能再由原 AI 通話提出轉接 | 通過 | 通過 |
+| TENANT-01 | 他店登入開啟本店 Thread，並直接送出五種寫入 | 通過 | 通過 |
+| REVOKE-WRITE、READ、SESSION | 據點成員撤權後寫入或讀取，以及登入撤銷後寫入，畫面不留受限資料 | 通過 | 通過 |
+| SCOPE-01 | 唯讀登入沒有操作按鈕，直接送出也被拒。畫面開啟後才失去寫入權限時同樣被拒 | 通過 | 通過 |
+| SHAPE-01 | 以同一組動作比對合成伺服器與正式 API 的狀態碼、標頭、欄位、租約與通話狀態 | 失敗 | 通過 |
+
+FLOW-01 在基準只有轉接中的狀態文字不符，資料庫各步驟都已正確。SHAPE-01 的失敗是合成伺服器的差異，不是產品缺陷。
+
+「沒有寫入」的核對方式：以管理連線計算兩個據點所有含 `tenant_id` 的資料表的筆數與內容雜湊，前後必須完全相同。
+
+FLOW-01 各步驟的資料庫結果，三種瀏覽器相同：
+
+| 步驟 | `owner_epoch` 與狀態 | 案件 owner（版次） | 回覆事件 | 待送紀錄 |
+| --- | --- | --- | --- | --- |
+| 開啟 Thread | 3 `HUMAN_QUEUED` | AI（0） | 0 | 0 |
+| 接手並併入 Work | 4 `HUMAN_ACTIVE` | 登入的員工（1） | 0 | 0 |
+| 回覆 | 4 `HUMAN_ACTIVE` | 登入的員工（1） | 1 | 1 |
+| 轉接查核 | 不變。轉接依序為 `REQUESTED`、`RINGING`、`CONNECTED` | 登入的員工（1） | 1 | 1 |
+| 交還並恢復 AI | 5 `AI_RESUME_PENDING`、6 `AI_ACTIVE` | AI（2） | 1 | 1 |
+
+### 查出的缺陷
+
+| 分類 | 基準的實際結果 | 修正 |
+| --- | --- | --- |
+| 產品缺陷 | 尚未接手、epoch 過舊或不是接手者時，回覆與交還回 403 `SCOPE_DENIED`。頁面把 403 視為撤權，清空畫面並要求重新登入 | `services/application/threads.py` 改回 409 `THREAD_CONFLICT`，符合[入口契約](../../../specs/full_v1/application/README.md)「版本或操作衝突為 409」。據點、權限與撤權仍為 403 |
+| 產品缺陷 | 轉接中的語音會話顯示「未接通」，看不出為什麼不能再次轉接 | `thread-workbench.mjs` 補上 `TRANSFERRING`、`CONNECTING`、`DISCONNECTED` 的文字 |
+| 合成伺服器差異 | 見下表 | `server.mjs` |
+
+回歸另有 `test_thread_http.py`（正式 PostgreSQL，三種租約不符都是 409 且沒有寫入）與
+`thread_workbench_dom.test.mjs`（狀態文字，舊碼失敗）。
+
+任務列出的優先核對項目：
+
+| 項目 | 結果 |
+| --- | --- |
+| 冪等鍵 | 頁面送出的都是小寫標準 UUID。原鍵重送為 409，沒有第二筆 |
+| `application/problem+json` | 頁面能正確讀取錯誤代碼與說明 |
+| `take-over` 的 `expected_lease` | 送出 Thread、attempt 與接手後的 epoch 4，伺服器接受 |
+| 交還後的 epoch | `return-to-ai` 送出 epoch 5，恢復後為 6，頁面顯示相同 |
+
+合成伺服器原本與正式 API 的差異，現在都由 SHAPE-01 核對：
+
+| 項目 | 正式 API | 原合成回應 |
+| --- | --- | --- |
+| 標頭 | 錯誤為 `application/problem+json`，都有 `X-Trace-Id` | 一律 `application/json; charset=utf-8`，沒有 trace |
+| 冪等鍵不是標準 UUID | 400 | 接受 |
+| 轉接後的語音會話 | `TRANSFERRING`，再次轉接為 403 | 仍為 `ACTIVE`，再次轉接為 200 |
+| `take-over`、`return-to-ai` 的租約不符 | 403 | 409 |
+| `status.attempts` | 物件 | 陣列 |
+| `take-over` 的 `work` | 物件 | `null` |
+| `return-to-ai` 的 `reads`、`snapshot`、`merged`、`human_current` | 有內容 | 空物件 |
+
+正式 API 也不接受真人已接手的案件由原通話提出轉接。合成案例的步驟是先接手再轉接，因此合成的語音會話改屬於同一
+Thread 的另一案，並多一通可轉接的會話，案例與斷言都不必修改。
+
+### 模擬範圍
+
+頁面、授權範圍、租約、冪等鍵、交易與投影都走正式程式。只有下列項目是替身：
+
+| 替身 | 做法 | 沒有因此驗證的部分 |
+| --- | --- | --- |
+| 登入 | `StaticSessionResolver` 的合成身分，`Authorization` 由瀏覽器 context 注入 | 真實登入、憑證更新與頁面取得憑證的方式 |
+| LINE 渠道供應商 | 合成簽章的旅客訊息經正式收件入口入庫。回覆只在同一交易排入待送紀錄 | 真實收件、送達與已讀 |
+| PBX | 沿用既有測試的 `connected()` 與 WebRTC 合成能力，響鈴與接通由案例指定 | 真實通話、接通與掛斷 |
+| 接手證據來源 | 合成的收件匣認領紀錄 | 真實派工與認領 |
+
+`ThreadRuntime` 另需要部署端提供組裝掛點，repo 沒有正式實作：
+
+- `authorize` 一律允許，拒絕都來自正式的登入權限、據點成員與租約檢查。
+- `evidence` 從資料庫選出目前的 Work，並附上資料準備時建立的身分連結。
+- `replies` 從資料庫讀取案件版次，並附上合成的聯繫同意。
+- `source_reader` 固定回傳一筆合成價格。
+- 每位員工各有一份 `Application`，因為 `PostgresWorkbenchRepository` 綁定單一登入者。
+
+### 防止漏跑
+
+[工作流程](../../../.github/workflows/workbench-browser.yml)的 `workbench-api-browser` 與原有工作共用同一份檢查程式，
+按「瀏覽器加案例編號」核對 51 筆。少一筆、多一筆、重複、略過、失敗或重試都使工作失敗。每次執行先確認 11 個反向檢查
+都以預期原因失敗：收集數為零、沒有結果、沒有結果檔、沒有資料庫、該次結果為失敗、漏跑一種瀏覽器、每案跑兩次、
+缺一個案例、多一個案例、略過與重試後通過。設定與檔名都獨立，`pytest tests` 不會收集。
+
+### 已知限制
+
+- 併入 Work（`take-over`）的回應中斷後，正式 API 沒有可查核的結果，頁面會一直停在查核中。這是既有缺口，
+  CUT-TAKEOVER 只確認不會重送。轉接回應中斷亦同。
+- 下列情況仍回 403，頁面因此登出：轉接送出前，另一人已先提出同一通話的轉接；併入 Work 前租約又變動。前者由
+  `tests/db/full_v1_acceptance/test_transfer_attempt_http.py` 固定為 403，後者在 `services/execution/engine.py`，
+  都不在本卡範圍。
+- 頁面以既有的同源 `fetch` 呼叫。正式部署如何帶入登入不在本卡範圍。
+
+## 合成 API 的結論
 
 - Chromium、Firefox、WebKit 各 19 項，修正後 57 筆全過，沒有略過、重試或重複。
 - 頁面未修改時，Chromium 與 Firefox 各 19 項全過，WebKit 有 4 項失敗。原因相同：WebKit 預設焦點框太淡。
@@ -151,7 +280,7 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 
 焦點樣式除了核對計算樣式，還比較有無樣式時的畫面像素，並以拿掉樣式後量到 0 個變動像素作反向驗證。
 
-三套 Node 測試（DEV-60 重跑為 143 項通過、0 失敗、0 略過）由
+三套 Node 測試（DEV-61 為 144 項通過、0 失敗、0 略過）由
 [test_client.py](../../../tests/full_v1_interaction/test_client.py) 的 `test_node_suite` 執行，任一失敗、略過或
 沒有收集到案例都使 pytest 失敗。同檔的 `test_browser_fixture_matches_projection` 以正式的
 `project_workbench_timeline()` 逐層核對合成 timeline 的欄位。
@@ -165,14 +294,14 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 ## 重跑
 
 在 GitHub 執行，開發與 Supervisor VM 不啟動瀏覽器或測試伺服器。推送或 PR 變更
-`clients/full_v1`、`tests/full_v1_browser` 或工作流程檔時自動觸發。
+`clients/full_v1`、`tests/full_v1_browser`、`services`、`db`、`connectors`、沿用的測試資料或工作流程檔時自動觸發。
 
 ## 限制
 
 - 只有 Playwright 在 Linux 上的 Chromium、Firefox 與 WebKit。沒有測 Safari、iPhone、Android、螢幕閱讀器、觸控、
   螢幕鍵盤或實體手機。字型、表單元件外觀與鍵盤設定可能與 macOS、iOS 及 Windows 不同。
-- `/v1` 是合成回應。timeline 的欄位有自動比對，其他動作的回應依原始碼人工對照。授權、交易與渠道行為沒有
-  在這裡驗證。
+- `workbench-browser` 的 `/v1` 是合成回應，欄位由 `test_browser_fixture_matches_projection` 與 SHAPE-01 比對。
+  授權與交易由 `workbench-api-browser` 驗證，真實渠道與電信線路都沒有驗證。
 - 關閉的下拉選單在窄螢幕仍只顯示一行，完整編號與時間要看同一畫面的事件或 Session 列。
 - 事件正文、逐字稿文字與可播放錄音仍沒有讀取端點，這是既有缺口。
 

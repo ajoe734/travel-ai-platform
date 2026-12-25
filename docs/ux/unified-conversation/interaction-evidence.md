@@ -22,13 +22,14 @@ DOM 對既有 UI/J 對照表及 UCV-10/11、V1-AT-047/060 的影響；不重複�
 
 ## 工作台證據分層（2026-12-26 更新）
 
-`VOICE-E2E-TRAVEL-01-DEV-52` 新增真實 Chromium 測試，`VOICE-E2E-TRAVEL-01-DEV-60` 把同一套案例擴及 Firefox 與 WebKit。
-工作台證據分成三層，較窄的結果不能認列為下一層。執行編號、SHA 與缺陷修正見 [瀏覽器模擬驗證](../../verification/workbench-browser/README.md)。第一至三輪的段落保留當時的歷史結論。
+`VOICE-E2E-TRAVEL-01-DEV-52` 新增真實 Chromium 測試，`VOICE-E2E-TRAVEL-01-DEV-60` 把同一套案例擴及 Firefox 與 WebKit，
+`VOICE-E2E-TRAVEL-01-DEV-61` 再以正式 API 與 PostgreSQL 驗證寫入結果。工作台證據分成四層，較窄的結果不能認列為下一層。執行編號、SHA 與缺陷修正見 [瀏覽器模擬驗證](../../verification/workbench-browser/README.md)。第一至三輪的段落保留當時的歷史結論。
 
 | 層級 | 目前狀態 | 涵蓋 | 不涵蓋 |
 | --- | --- | --- | --- |
-| DOM 替身（Node） | 已執行。三套共 143 項，由 `test_client.py` 納入 hosted `validate` | 狀態投影、按鈕接線、查核與續辦流程 | 真實 DOM、CSS、鍵盤與版面 |
+| DOM 替身（Node） | 已執行。三套共 144 項，由 `test_client.py` 納入 hosted `validate` | 狀態投影、按鈕接線、查核與續辦流程 | 真實 DOM、CSS、鍵盤與版面 |
 | 瀏覽器引擎模擬（GitHub 主機的 Chromium、Firefox、WebKit，合成 API） | 已執行。三種各 19 項，共 57 筆通過、0 略過 | 純鍵盤流程、焦點位置與可見焦點樣式、320／390／1280 px 重排、100／200／400% 等效重排、錄音不可播放原因、結果不明／撤權／讀取失敗 | 實機、觸控、瀏覽器縮放功能、輔助科技、Safari 與 iPhone、真實 API |
+| 瀏覽器引擎模擬加正式 API（同三種瀏覽器，正式 `Application`、`ThreadRuntime` 與拋棄式 PostgreSQL 16） | 已執行。三種各 17 項，共 51 筆通過、0 略過 | 接手、回覆、轉接查核、交還的資料庫結果，回應中斷、搶接手、他店、撤權與缺少寫入權限 | 真實登入、渠道、PBX 與電信線路。登入、渠道供應商、PBX 與接手證據為替身 |
 | 實機 | **NOT RUN** | 無 | V1-AT-047、V1-AT-060 與 `design_and_devices` 都需要這一層，由原卡 `VOICE-E2E-TRAVEL-01` 保留 |
 
 ## 判讀範圍

@@ -17,7 +17,7 @@ from services.conversations.timeline_projection import ViewerAccess, project_wor
 from services.ops.canary import CanaryRegistry, canary_open
 from services.ops.operation_metrics import observe_operation_receipt
 from services.voice.errors import VoiceError
-from specs.full_v1.shared.thread_scope import _time
+from specs.full_v1.shared.thread_scope import _time, check_lease
 from .thread_channels import SignedTextRoute
 from .http import Application, InvalidApplicationRequest, StaticSessionResolver, _HttpError
 
@@ -211,7 +211,13 @@ class ThreadRuntime:
                         raise PermissionError
                     source, accepted, connected, reader = claim
                     event = replace(event, source=source, accepted_evidence=accepted, connected_evidence=connected)
-                result = ownership.apply_thread_event(conn, event, read_evidence=reader)
+                try:
+                    result = ownership.apply_thread_event(conn, event, read_evidence=reader)
+                except PermissionError as exc:
+                    if action != "release":
+                        raise
+                    # 據點與動作授權在此之前已核對，這裡只剩交還者不是目前接手者。
+                    raise ValueError("release requires the current owner") from exc
                 return dict(state=result["state"], owner_epoch=result["owner_epoch"])
             if action == "reply":
                 return self.reply(conn, context, history, lease, body, key)
@@ -332,6 +338,11 @@ class ThreadRuntime:
                 (context.tenant_id, cause["case"]["id"], route.owner_revision)).fetchone():
             raise PermissionError
         now = ownership.database_now(conn)
+        # 尚未接手、已換手、epoch 過舊或租約到期是衝突，不是登入者失去範圍。403 會使工作台登出。
+        check_lease(lease, tenant_id=context.tenant_id, now=now)
+        if (lease["state"], lease["owner_epoch"], lease["owner"]["id"]) != (
+                "HUMAN_ACTIVE", body["expected_epoch"], context.actor["actor_id"]):
+            raise ValueError("reply requires the current lease")
         result = text.record_text_human_reply_event(
             adapter=route.adapter, thread=history, session_id=cause["session"]["id"],
             event_id=key, causation_id=cause["event_id"], correlation_id=cause["correlation_id"],

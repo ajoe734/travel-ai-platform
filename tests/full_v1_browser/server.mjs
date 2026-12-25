@@ -8,6 +8,8 @@
 //   services/application/threads.py 的 ThreadRuntime.workbench() 與 reply()。
 // - context 與錯誤格式：services/application/http.py。
 // - work status、take-over、return-to-ai：services/workbench/service.py、services/execution/engine.py。
+// api.spec.mjs 的 SHAPE-01 以同一組動作逐項比對正式 API 的狀態碼、標頭與欄位，不一致時失敗。
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync, readdirSync } from 'node:fs';
 
@@ -20,7 +22,7 @@ const uid = n => `7c9e6679-7425-40de-944b-${String(n).padStart(12, '0')}`;
 export const TENANT = uid(1);
 const ref = n => ({ tenant_id: TENANT, id: uid(n) });
 export const ID = {
-  tenant: TENANT, thread: uid(4), case: uid(2), work: uid(73), task: uid(74), staff: uid(53), ai: uid(52),
+  tenant: TENANT, thread: uid(4), case: uid(2), voiceCase: uid(5), work: uid(73), task: uid(74), staff: uid(53), ai: uid(52),
   traveler: uid(51), attempt: uid(901), text: uid(31), voice: uid(33), inbound: uid(41), transcript: uid(42),
   aiReply: uid(43), humanReply: uid(45), delivery: uid(46), receipt: uid(48), transferAttempt: uid(960),
 };
@@ -39,11 +41,15 @@ export const AUDIO_STATUSES = ['CONSENT_REQUIRED', 'NOT_RECORDED', 'REDACTED', '
   'DENIED', 'UNAVAILABLE', 'UNKNOWN'];
 const blocked = access_status => ({ playable: false, audio_ref: null, access_status });
 
+// 語音會話屬於同一 Thread 的另一案。真人接手的案件不能再由原通話提出轉接（正式 API 回 409），
+// 只有仍由 AI 負責的案件可以。
+const caseOf = channel_type => ({ tenant_id: TENANT, id: channel_type === 'VOICE' ? ID.voiceCase : ID.case });
+
 function session(id, channel_type, overrides = {}) {
   return {
     session_id: id, conversation_id: uid(channel_type === 'VOICE' ? 13 : 11), channel_type,
     account: ref(channel_type === 'VOICE' ? 23 : 21), provider_session_ref: `sess-${channel_type.toLowerCase()}`,
-    case: { tenant_id: TENANT, id: ID.case }, consent: null, raw_status: 'ACTIVE', connection_status: 'UNKNOWN',
+    case: caseOf(channel_type), consent: null, raw_status: 'ACTIVE', connection_status: 'UNKNOWN',
     connected_confirmed: false, connected_evidence_ref: null, provider_result_ref: null, connected_at: null,
     ...(channel_type === 'VOICE' ? { audio: blocked('CONSENT_REQUIRED') } : {}), ...overrides,
   };
@@ -75,7 +81,7 @@ function humanReply(event_id, sequence, epoch) {
 
 function transcript(event_id, sequence, access_status) {
   return event(event_id, 'TRANSCRIPT', sequence, { channel_type: 'VOICE', conversation: ref(13), account: ref(23),
-    session: { tenant_id: TENANT, id: ID.voice }, visibility: 'restricted', producer: 'voice-gw',
+    session: { tenant_id: TENANT, id: ID.voice }, case: caseOf('VOICE'), visibility: 'restricted', producer: 'voice-gw',
     source_event_id: `asr-${sequence}`, audio: blocked(access_status),
     segment: { schema_version: '1.0', tenant_id: TENANT, turn: ref(70), sequence: 1, start_ms: 0, end_ms: 1200,
       confidence: 0.91, language: 'zh-TW' } });
@@ -104,18 +110,19 @@ function events({ business_key, external_ref }, transcripts) {
 }
 
 const problem = (status, code, detail, retryable = false) => ({ status, json: {
-  type: `https://travel.example.invalid/problems/${code}`, title: code, status, detail, code,
-  trace_id: 'trace-browser-test', retryable } });
+  type: `https://travel.example.invalid/problems/${code}`, title: code, status, detail, code, retryable } });
 export const DENIED = problem(403, 'SCOPE_DENIED', '目前身分沒有此工作範圍');
 export const UNAVAILABLE = problem(503, 'CHANNEL_UNAVAILABLE', '渠道暫時不可用，請先查核收據');
 const CONFLICT = problem(409, 'THREAD_CONFLICT', '對話狀態或證據不符，請重新讀取');
 const INVALID = problem(400, 'INVALID_REQUEST', '對話命令欄位不符');
 const NOT_FOUND = problem(404, 'RESOURCE_NOT_FOUND', '找不到資源或目前無權存取');
 const ok = json => ({ status: 200, json });
+// 正式 API 只接受小寫標準 UUID 作為冪等鍵。
+const KEY = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 // 每個案例各有一份獨立狀態。calls 記錄瀏覽器實際送達的請求，供案例核對寫入次數。
 export class Scenario {
-  constructor({ long = false, voiceAudio = ['CONSENT_REQUIRED'], transcriptAudio = ['CONSENT_REQUIRED'] } = {}) {
+  constructor({ long = false, voiceAudio = ['CONSENT_REQUIRED', 'CONSENT_REQUIRED'], transcriptAudio = ['CONSENT_REQUIRED'] } = {}) {
     this.calls = [];
     this.revoked = false;
     this.faults = {};
@@ -153,7 +160,7 @@ export class Scenario {
         schema_version: '1.1', environment: 'MOCK',
         identity: { status: 'VERIFIED', verified: true, method: 'OTP', subject: { tenant_id: TENANT, id: ID.traveler },
           active_identity_grant: ref(605), authorizes_execution: false },
-        ownership: this.ownership, cases: [{ tenant_id: TENANT, id: ID.case }], works: [work],
+        ownership: this.ownership, cases: [caseOf('LINE'), caseOf('VOICE')], works: [work],
         active_case: { tenant_id: TENANT, id: ID.case }, active_case_status: 'KNOWN',
         active_work: work, active_work_status: 'KNOWN',
         source_of_truth: 'SERVER_EVENT_LOG', uses_browser_storage: false, authorizes_execution: false,
@@ -186,7 +193,7 @@ export class Scenario {
 
   #lease(kind, body, key) {
     const lease = this.ownership;
-    if (!key || Object.keys(body).join() !== 'expected_epoch') return INVALID;
+    if (Object.keys(body).join() !== 'expected_epoch') return INVALID;
     if (body.expected_epoch !== lease.owner_epoch || this.applied.some(a => a.event_id === key)) return CONFLICT;
     if (kind === 'CLAIM') {
       if (!['HUMAN_REQUESTED', 'HUMAN_QUEUED'].includes(lease.state)) return CONFLICT;
@@ -203,9 +210,10 @@ export class Scenario {
   }
 
   #command(action, body, key) {
+    if (['claim', 'release', 'reply'].includes(action) && !KEY.test(key)) return INVALID;
     if (action === 'claim' || action === 'release') return this.#lease(action === 'claim' ? 'CLAIM' : 'RETURN', body, key);
     if (action === 'reply') {
-      if (!key || Object.keys(body).sort().join() !== 'causation_id,expected_epoch,text' || !body.text.trim()) return INVALID;
+      if (Object.keys(body).sort().join() !== 'causation_id,expected_epoch,text' || !body.text.trim()) return INVALID;
       if (body.causation_id !== ID.inbound) return DENIED;
       if (this.ownership.state !== 'HUMAN_ACTIVE' || body.expected_epoch !== this.ownership.owner_epoch ||
           this.events.some(e => e.event_id === key)) return CONFLICT;
@@ -213,7 +221,9 @@ export class Scenario {
       return ok({ event_id: key, status: 'QUEUED' });
     }
     if (action === 'transfer') {
-      if (!this.sessions.some(s => s.session_id === body.session_id && s.channel_type === 'VOICE' && s.raw_status === 'ACTIVE')) return DENIED;
+      const voice = this.sessions.find(s => s.session_id === body.session_id && s.channel_type === 'VOICE' && s.raw_status === 'ACTIVE');
+      if (!voice) return DENIED;
+      this.called = Object.assign(voice, { raw_status: 'TRANSFERRING', connection_status: 'TRANSFERRING' });
       return ok({ state: 'REQUESTED', transfer_id: this.refs.transfer_id, attempt_id: ID.transferAttempt });
     }
     if (action === 'lease-evidence') {
@@ -224,6 +234,11 @@ export class Scenario {
       if (body.attempt_id !== ID.transferAttempt) return ok({ status: null, connected: false, connected_at: null });
       const status = this.transferStatuses.length > 1 ? this.transferStatuses.shift() : this.transferStatuses[0];
       const connected = status === 'CONNECTED';
+      // 接通後原 AI 通話結束，接通證據留在會話上，不代表目前仍在通話。
+      if (connected) {
+        Object.assign(this.called, { raw_status: 'CLOSED', connection_status: 'CLOSED', connected_at: AT,
+          connected_evidence_ref: { tenant_id: TENANT, id: ID.transferAttempt }, provider_result_ref: 'pbx-bridge-1' });
+      }
       return ok({ status, connected, connected_at: connected ? AT : null });
     }
     return NOT_FOUND;
@@ -233,21 +248,29 @@ export class Scenario {
     if (action === 'status') {
       return ok({ work_id: ID.work, status: 'RUNNING', channels: {}, waiting_input: null, waiting_decision: null,
         waiting_external: null, partial_summary: null, failure: null, cancellation: null, completion_record: null,
-        completion_evidence: [], attempts: [], escalations: [] });
+        completion_evidence: [], attempts: {}, escalations: [] });
     }
     const lease = this.ownership;
     const expected = { thread_id: ID.thread, attempt_id: lease.handoff_attempt?.id, owner_epoch: lease.owner_epoch };
-    if (body.case_id !== ID.case || Object.keys(expected).some(k => body.expected_lease?.[k] !== expected[k])) return CONFLICT;
-    if (action === 'take-over' && lease.state === 'HUMAN_ACTIVE' && body.reason?.trim()) {
-      return ok({ owner_revision: 2, scopes: ['REPLY', 'EXECUTION'], cancelled: [], reconcile: [], work: null });
+    if (body.case_id !== ID.case || Object.keys(expected).some(k => body.expected_lease?.[k] !== expected[k])) return DENIED;
+    if (action === 'take-over' && lease.state === 'HUMAN_ACTIVE') {
+      return ok({ owner_revision: 2, scopes: ['REPLY', 'EXECUTION'], cancelled: [], reconcile: [],
+        work: { tenant_id: TENANT, id: ID.work, case_id: caseOf('LINE'), work_type: 'BOOKING', objective: '合成行程',
+          completion_contract_version: 'v1', completion_conditions: {}, principal: {}, status: 'RUNNING', revision: 1,
+          created_at: AT, updated_at: AT } });
     }
     if (action === 'return-to-ai' && lease.state === 'AI_RESUME_PENDING' && body.ai_proposal) {
       Object.assign(lease, { state: 'AI_ACTIVE', owner: { tenant_id: TENANT, id: ID.ai }, owner_epoch: lease.owner_epoch + 1,
         handoff_attempt: null, accepted_evidence: null, connected_evidence: null });
-      return ok({ owner_revision: 3, owner_epoch: lease.owner_epoch, reads: {}, snapshot: {}, merged: {}, conflicts: [],
-        reread_required: false, human_current: {} });
+      const source = { price: 1800 };
+      return ok({ owner_revision: 3, owner_epoch: lease.owner_epoch,
+        reads: { updates: ref(980), sources: ref(981), authorization: ref(982), work: ref(983), receipts: ref(984) },
+        snapshot: { updates: this.events.map(e => [e.event_id, e.sequence, e.event_type, e.content_hash]),
+          grants: [[uid(605), 1, LATER, 1, 'VERIFIED']], work: [{ id: ID.work, revision: 1, status: 'RUNNING' }],
+          work_events: { [ID.work]: 1 }, authorization: [[uid(985), null]], revocations: null, tasks: null, receipts: null },
+        merged: { ...source, ...body.ai_proposal }, conflicts: [], reread_required: true, human_current: source });
     }
-    return CONFLICT;
+    return DENIED;
   }
 
   respond(method, path, key, body) {
@@ -295,12 +318,15 @@ export async function startServer(scenario) {
     const result = await scenario.handle(request.method, pathname, request.headers['idempotency-key'], body);
     // 不重用連線，避免瀏覽器把閒置連線中斷當成可自行重送的請求。
     response.setHeader('Connection', 'close');
-    response.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const trace = randomUUID();
+    response.setHeader('X-Trace-Id', trace);
+    response.setHeader('Content-Type', result.status >= 400 ? 'application/problem+json' : 'application/json');
     if (result.cut) {
       response.writeHead(200, { 'Content-Length': 4096 });
       return response.write('{', () => response.destroy());
     }
-    response.writeHead(result.status).end(JSON.stringify(result.json));
+    const json = result.status >= 400 ? { ...result.json, trace_id: trace } : result.json;
+    response.writeHead(result.status).end(JSON.stringify(json));
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   const { address, port } = server.address();
