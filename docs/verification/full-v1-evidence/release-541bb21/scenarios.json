@@ -1,0 +1,139 @@
+[
+  {
+    "scenario": 1,
+    "text": "LINE 開案 → 電話續談 → LINE 收報價",
+    "acceptance": [
+      "UCV-AT-001",
+      "UCV-AT-002"
+    ],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_cross_channel_identity_continuation.py::test_line_then_verified_phone_continues_same_case_without_reask",
+      "tests/db/full_v1_acceptance/test_cross_channel_quote_consistency.py::test_phone_quote_reads_back_on_line_with_same_version_amount_expiry_and_citation",
+      "tests/db/full_v1_application/test_thread_http.py::test_signed_line_voice_line_quote_and_delivery"
+    ]
+  },
+  {
+    "scenario": 2,
+    "text": "電話詢價 → LINE 修改日期 → 原 proposal 失效 → 新報價",
+    "acceptance": [
+      "UCV-AT-003"
+    ],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_cross_channel_quote_consistency.py::test_line_date_change_invalidates_phone_proposal_and_requotes_without_second_order",
+      "tests/db/full_v1_voice/test_booking_confirmation.py::test_phone_to_customer_consent[True]"
+    ]
+  },
+  {
+    "scenario": 3,
+    "text": "LINE 人工接手 → Voice AI 晚到回覆被 fencing",
+    "acceptance": [
+      "UCV-AT-005"
+    ],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_cross_channel_owner_fencing.py::test_voice_ai_reply_and_mutation_fenced_after_text_human_claim",
+      "tests/db/full_v1_conversations/test_text_channels_pg.py::test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg"
+    ]
+  },
+  {
+    "scenario": 4,
+    "text": "Voice 交易已 accepted → 斷線 → LINE 查原 receipt，不重訂",
+    "acceptance": [
+      "UCV-AT-006"
+    ],
+    "cases": [
+      "tests/db/full_v1_application/test_thread_http.py::test_voice_reschedule_timeout_then_line_worker[disconnect]",
+      "tests/db/full_v1_acceptance/test_cross_channel_owner_fencing.py::test_voice_accepted_booking_rereads_via_text_without_duplicate_booking",
+      "tests/db/full_v1_aftercare/test_thread_tools_pg.py::test_agent_aftercare_restart[CRASH-REFUND]",
+      "tests/db/full_v1_voice/test_travel_gateway_pg.py::test_voice_submission_then_line_lookup_reads_same_receipt"
+    ]
+  },
+  {
+    "scenario": 5,
+    "text": "同一 webhook/message 重送與亂序",
+    "acceptance": [
+      "UCV-AT-011"
+    ],
+    "cases": [
+      "tests/db/full_v1_application/test_thread_http.py::test_line_voice_http_replay_takeover",
+      "tests/db/full_v1_conversations/test_inbound_receipt.py::test_shared_projection_orders_late_voice_and_quarantines_changed_capture",
+      "tests/db/full_v1_conversations/test_text_channels_pg.py::test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachment_pg"
+    ]
+  },
+  {
+    "scenario": 6,
+    "text": "同一旅客多 channel 同時 mutation，舊 revision 被拒絕",
+    "acceptance": [],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_cross_channel_owner_fencing.py::test_concurrent_line_and_voice_changes_commit_once_and_reject_old_revision",
+      "tests/db/full_v1_voice/test_booking_confirmation.py::test_correction_first"
+    ]
+  },
+  {
+    "scenario": 7,
+    "text": "未驗證 phone/email 不得讀取他人訂單",
+    "acceptance": [
+      "UCV-AT-004"
+    ],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_cross_channel_identity_continuation.py::test_matching_contact_without_verification_blocks_merge_and_order_disclosure"
+    ]
+  },
+  {
+    "scenario": 8,
+    "text": "真人電話接通後 AI 停止回覆；真人交還後 AI 正確續接",
+    "acceptance": [
+      "UCV-AT-007",
+      "UCV-AT-008"
+    ],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_cross_channel_human_takeover.py::test_connected_human_replies_on_same_thread_while_ai_stays_silent",
+      "tests/db/full_v1_acceptance/test_cross_channel_human_takeover.py::test_ai_resumes_only_after_rereading_human_messages_sources_and_open_work",
+      "tests/db/full_v1_acceptance/test_transfer_attempt_http.py::test_transfer_after_handback[CONNECTED]",
+      "tests/db/full_v1_acceptance/test_gateway_handback_atomicity.py::test_repaired_reads_single_resume_and_repeated_handback_no_effect"
+    ]
+  },
+  {
+    "scenario": 9,
+    "text": "transcript 顯示於 timeline，但未授權人員不能播放錄音",
+    "acceptance": [
+      "UCV-AT-009"
+    ],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_transcript_audio_access.py::test_workbench_audio_access_matrix",
+      "tests/db/full_v1_acceptance/test_transcript_audio_access.py::test_workbench_audio_access_cross_tenant_and_denied_permission_leak_nothing",
+      "tests/db/full_v1_acceptance/test_transcript_audio_access.py::test_shared_audio_revocation_blocks_both_transcripts_and_distinct_audio_remains_independent"
+    ]
+  },
+  {
+    "scenario": 10,
+    "text": "RAGFlow citation 在文字與語音回答一致；過期/撤回文件不命中",
+    "acceptance": [
+      "UCV-AT-010"
+    ],
+    "cases": [
+      "tests/full_v1/acceptance/test_cross_channel_knowledge.py::test_line_and_voice_keep_channel_scope_and_share_verified_source_version_and_citation",
+      "tests/db/full_v1_acceptance/test_cross_channel_tenant_isolation.py::test_expired_and_withdrawn_documents_are_absent_from_both_channels",
+      "tests/full_v1/acceptance/test_cross_channel_knowledge.py::test_revocation_during_query_removes_citations_without_a_second_retrieval"
+    ]
+  },
+  {
+    "scenario": 11,
+    "text": "RAGFlow timeout 不影響正式 booking/price API",
+    "acceptance": [],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_cross_channel_knowledge_outage.py::test_ragflow_timeout_keeps_price_and_booking_available",
+      "tests/full_v1/acceptance/test_cross_channel_knowledge.py::test_live_transaction_question_skips_retrieval_and_keeps_designated_source_route"
+    ]
+  },
+  {
+    "scenario": 12,
+    "text": "tenant A 的 channel identity、thread、dataset 不可存取 tenant B",
+    "acceptance": [
+      "UCV-AT-012"
+    ],
+    "cases": [
+      "tests/db/full_v1_acceptance/test_cross_channel_tenant_isolation.py::test_cross_tenant_actor_reads_zero_identity_thread_and_dataset",
+      "tests/full_v1/acceptance/test_cross_channel_knowledge.py::test_cross_tenant_chunk_is_not_projected_as_a_citation"
+    ]
+  }
+]

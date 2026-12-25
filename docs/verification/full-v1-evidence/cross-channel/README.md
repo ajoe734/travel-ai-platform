@@ -84,5 +84,9 @@ PY
 ## 剩餘責任
 
 - 所有渠道內容、身分挑戰、價格、名額、PBX 紀錄與 RAGFlow 回應均為合成資料。VOICE-E2E-TRAVEL-01 仍需隔離帳號、真總機雙向媒體、錄音授權、LINE 回執、隔離 RAGFlow 資料集、真人與實機，並在同一 release 留下紀錄。
-- 舊提案失效由 `run_turn` 的需求版本與語音確認核對。`VOICE-E2E-TRAVEL-01-DEV-53` 起，報價決策記錄接單時的 `demand_revision`，文字旅客確認、`FulfillmentService.approve_consent` 與首次派送都比對案件的現行版本，過期或缺少版本即拒絕，見[需求版本契約](../../../../specs/full_v1/booking/authorization_use.md#需求版本核對voice-e2e-travel-01-dev-53)。旅行社組合同意仍未比對需求版本。語音來源在需求改版後，仍可替舊報價記下旅客同意，但商家核准會拒絕。
+- 舊提案失效由 `run_turn` 的需求版本與語音確認核對。以下報價版本核對在本頁收據的 `decfd85` 之後才加入，本頁結果不涵蓋。`541bb21` 的結果見[同版重驗](../release-541bb21/README.md)。
+  - **訂位，`VOICE-E2E-TRAVEL-01-DEV-53` 起：** 報價決策記錄接單時的 `demand_revision`。文字旅客確認、`FulfillmentService.approve_consent` 與首次派送都比對案件的現行版本，過期或缺少版本即拒絕，見[需求版本契約](../../../../specs/full_v1/booking/authorization_use.md#需求版本核對voice-e2e-travel-01-dev-53)。
+  - **旅行社組合，`VOICE-E2E-TRAVEL-01-DEV-54` 起：** 組合報價同樣記錄版本。報價前、旅客同意、首次詢價與完成前都會比對，不符須重新報價。已送出的詢價仍以原鍵查核，見[組合契約](../../../../specs/full_v1/agency/acceptance.md#需求版本核對voice-e2e-travel-01-dev-54)。
+  - **語音確認，`VOICE-E2E-TRAVEL-01-DEV-54` 起：** `booking_confirmation` 要求決策與通話證詞的需求版本相同，改版後不能再替舊報價記下旅客同意，見[語音契約](../../../../specs/full_v1/voice/consent.md#決策版本核對voice-e2e-travel-01-dev-54)。
+  - **仍有的限制：** 部署前建立且尚未送出的報價沒有版本，須重新報價。已同意但過期的組合維持 `RUNNING`，由商家處理，不會自動取消。
 - 047、060 待實機，059 待供應商帳號逐操作收據。沒有新增第三方元件。未部署、未操作真實供應商、未啟動常駐服務。
