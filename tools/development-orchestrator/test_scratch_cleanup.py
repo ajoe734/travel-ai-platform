@@ -11,6 +11,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -183,6 +184,78 @@ class SweepTests(ScratchCase):
         self.assertEqual(self.sweep(hours=30, documents=[note])["kept"], {"mentioned": 1})
         self.assertEqual(self.sweep(hours=80, documents=[note])["removed"], 1)
 
+    def test_mention_is_found_whatever_punctuation_follows_it(self) -> None:
+        # The board is written in Chinese: no space ends the path.
+        path = self.root / "gate.patch"
+        for after in ("（SHA-256 d5d0）", "。正常合併", "，另見", "、", ".", "** ", "|", "\\n", ""):
+            with self.subTest(after=after):
+                path.write_text("x", encoding="utf-8")
+                note = f"修法在 {path}{after}"
+                self.assertEqual(self.sweep(hours=30, documents=[note])["kept"], {"mentioned": 1})
+
+    def test_mention_of_a_longer_name_does_not_count(self) -> None:
+        path = self.entry("dev5")
+        self.assertEqual(self.sweep(hours=30, documents=[f"see {path}-2, {path}_b and {path}6"])["removed"], 1)
+
+    def test_mentioned_pytest_run_gets_the_longer_period(self) -> None:
+        base = f"pytest-of-{getpass.getuser()}"
+        runs = [self.entry(f"{base}/pytest-{number}") for number in (1, 2, 12)]
+        report = self.sweep(hours=30, documents=[f"log: {runs[0]}/file"], pytest_keep_runs=1)
+        self.assertEqual((report["kept"], report["removed"]), ({"mentioned": 1}, 1))
+        self.assertTrue(runs[0].exists())
+
+    def test_process_argument_with_unusual_characters_is_in_use(self) -> None:
+        process = self.proc / "4242"
+        process.mkdir()
+        path = self.entry("run (1), copy")
+        (process / "cmdline").write_bytes(b"node\0" + str(path / "x.js").encode() + b"\0")
+        self.assertEqual(self.sweep(hours=999)["kept"], {"in_use": 1})
+
+    def test_directory_of_a_live_unix_socket_is_in_use(self) -> None:
+        # The descriptor of a bound socket reads "socket:[inode]", not a path.
+        path = self.entry("daemon")
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(str(path / "s"))
+        server.listen()
+        (self.proc / "net").mkdir()
+        table = Path("/proc/net/unix").read_text(encoding="utf-8")
+        self.assertIn(str(path / "s"), table)
+        (self.proc / "net" / "unix").write_text(table, encoding="utf-8")
+        self.assertEqual(self.sweep(hours=999)["kept"], {"in_use": 1})
+
+    def test_mount_points_are_kept(self) -> None:
+        # A bind mount shares the device number, and a mounted entry is its own
+        # device throughout, so neither shows up in a walk.
+        self.entry("bucket")
+        self.entry("holder/bind mount")
+        (self.proc / "self").mkdir()
+        (self.proc / "self" / "mountinfo").write_text("".join(
+            f"9{index} 1 8:1 / {str(target).replace(' ', chr(92) + '040')} rw - ext4 /dev/sda1 rw\n"
+            for index, target in enumerate((self.root / "bucket", self.root / "holder/bind mount"))
+        ), encoding="utf-8")
+        self.assertEqual(self.sweep(hours=999)["kept"], {"mount": 2})
+
+    def test_stashed_work_gets_the_longer_period(self) -> None:
+        clone = self.root / "clone"
+        git(self.repo, "clone", "-q", str(self.repo), str(clone))
+        (clone / "new.txt").write_text("x", encoding="utf-8")
+        git(clone, "stash", "-q", "--include-untracked")
+        self.assertEqual(self.sweep(hours=30)["kept"], {"unsaved_git": 1})
+
+    def test_bare_repository_is_recognised(self) -> None:
+        git(self.repo, "clone", "-q", "--bare", str(self.repo), str(self.root / "bare"))
+        self.assertEqual(self.sweep(hours=30)["kept"], {"unsaved_git": 1})
+        git(self.root / "bare", "worktree", "add", "-q", "--detach", str(self.repo.parent / "tree"))
+        self.assertEqual(self.sweep(hours=9999)["kept"], {"git_worktree": 1})
+
+    def test_deeply_nested_worktree_is_kept(self) -> None:
+        other = self.repo.parent / "other"
+        git(self.repo, "clone", "-q", str(self.repo), str(other))
+        nested = self.root / "a/b/c/d/e/tree"
+        git(other, "worktree", "add", "-q", "--detach", str(nested))
+        self.assertEqual(self.sweep(hours=9999)["kept"], {"git_worktree": 1})
+
     def test_symlink_is_removed_without_touching_its_target(self) -> None:
         target = self.repo.parent / "target"
         target.mkdir()
@@ -196,6 +269,19 @@ class SweepTests(ScratchCase):
         path.chmod(0o500)
         self.sweep()
         self.assertFalse(path.exists())
+
+    def test_removal_does_not_change_the_mode_of_a_file_linked_elsewhere(self) -> None:
+        # `git clone` and pnpm hard-link into the copy; the inode is shared.
+        shared = self.repo.parent / "shared"
+        shared.write_text("x", encoding="utf-8")
+        shared.chmod(0o444)
+        path = self.entry("copy")
+        (path / "file").unlink()
+        os.link(shared, path / "linked")
+        path.chmod(0o500)
+        self.sweep()
+        self.assertFalse(path.exists())
+        self.assertEqual(shared.stat().st_mode & 0o777, 0o444)
 
     def test_newest_pytest_runs_are_kept(self) -> None:
         base = f"pytest-of-{getpass.getuser()}"
@@ -217,6 +303,12 @@ class SweepTests(ScratchCase):
 
 
 class RunDirectoryTests(ScratchCase):
+    def test_default_root_is_the_shared_directory_even_inside_a_worker(self) -> None:
+        inside = scratch.run_scratch_dir(self.root, "claude-1")
+        with mock.patch.object(scratch.tempfile, "gettempdir", return_value=str(inside)):
+            settings = scratch.scratch_cleanup_settings({"supervisor": {"scratch_cleanup": {"enabled": True}}})
+        self.assertEqual(settings["root"], str(self.root))
+
     def test_worker_env_points_at_a_private_directory(self) -> None:
         env = {"TMPDIR": "/elsewhere"}
         apply_worker_unit_env(env, self.config, "claude-1", {})
@@ -303,6 +395,42 @@ class SupervisorTests(ScratchCase):
         self.assertFalse(scratch.maintain_scratch_cleanup(self.config, state))
         self.assertIn("scratch_cleanup", (self.repo / "ai-activity-log.jsonl").read_text())
         self.assertIn("round-1", next(report_dir.glob("[0-9]*.jsonl")).read_text())
+
+    def test_removals_are_recorded_when_the_sweep_dies_half_way(self) -> None:
+        # Two entries go, then the worktree list becomes unreadable.
+        gone = [self.entry(name) for name in ("round-1", "round-2")]
+        self.entry("round-3")
+        for index, name in enumerate(("round-1", "round-2", "round-3")):
+            os.utime(self.root / name, (index + 1, index + 1))
+        self.config["supervisor"]["scratch_cleanup"].update(idle_hours=0, protected_idle_hours=0)
+        report_dir = self.repo / ".orchestrator/scratch-cleanup"
+        code = (
+            "import runpy, sys\n"
+            "from control_plane.infra import scratch_cleanup as s\n"
+            "consider, calls = s.Sweep.consider, []\n"
+            "def dying(self, *args):\n"
+            "    calls.append(args)\n"
+            "    if len(calls) == 3:\n"
+            "        raise RuntimeError('cannot list worktrees')\n"
+            "    return consider(self, *args)\n"
+            "s.Sweep.consider = dying\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code, str(scratch.LAUNCHER),
+             "--settings", json.dumps(scratch.scratch_cleanup_settings(self.config)),
+             "--repo-root", str(self.repo), "--state-file", str(self.repo / ".orchestrator/state.json"),
+             "--status-file", str(self.repo / "ai-status.json"), "--report-dir", str(report_dir), "--apply"],
+            cwd=Path(scratch.__file__).parents[2], capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse(any(path.exists() for path in gone))
+        report = json.loads((report_dir / "last-report.json").read_text())
+        self.assertEqual(report["removed"], 2)
+        self.assertIn("cannot list worktrees", report["errors"][0])
+        logged = next(report_dir.glob("[0-9]*.jsonl")).read_text().splitlines()
+        self.assertEqual([json.loads(line)["name"] for line in logged], ["round-1", "round-2"])
 
 
 if __name__ == "__main__":

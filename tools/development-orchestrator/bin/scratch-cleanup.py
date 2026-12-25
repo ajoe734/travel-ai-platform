@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -18,8 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import atomic_write_text, config_path, load_config, utc_now  # noqa: E402
 from control_plane.infra.scratch_cleanup import (  # noqa: E402
     Sweep,
+    append_sweep_log,
+    prune_sweep_logs,
     scratch_cleanup_settings,
-    write_sweep_log,
 )
 
 
@@ -53,6 +55,7 @@ def main() -> int:
         except BlockingIOError:
             return 0  # The previous sweep is still going.
     os.nice(10)
+    sweep = None
     try:
         # An unreadable state would hide which runs are alive, so it is fatal.
         state_text = args.state_file.read_text(encoding="utf-8")
@@ -63,17 +66,20 @@ def main() -> int:
             state=json.loads(state_text),
             documents=(state_text, status_text),
             apply=args.apply,
+            record=partial(append_sweep_log, args.report_dir) if args.report_dir else None,
         )
         report = sweep.run()
     except Exception as exc:
-        report = {"finished_at": utc_now(), "applied": args.apply, "removed": 0, "bytes": 0,
-                  "errors": [f"{type(exc).__name__}: {exc}"[:240]]}
+        # What was removed before the failure stays removed, so it is reported.
+        report = sweep.report() if sweep else {
+            "finished_at": utc_now(), "applied": args.apply, "removed": 0, "bytes": 0, "errors": []}
+        report["errors"] = [f"{type(exc).__name__}: {exc}"[:240], *report["errors"]]
         if args.report_dir:
             atomic_write_text(args.report_dir / "last-report.json", json.dumps(report))
         print(json.dumps(report), file=sys.stderr)
         return 1
     if args.report_dir:
-        write_sweep_log(args.report_dir, sweep, float(args.settings["log_retention_days"]))
+        prune_sweep_logs(args.report_dir, float(args.settings["log_retention_days"]))
         atomic_write_text(args.report_dir / "last-report.json", json.dumps(report))
     else:
         for entry in sweep.entries:

@@ -33,7 +33,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
@@ -83,7 +83,10 @@ def scratch_cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
     settings.setdefault("enabled", bool(raw))
     for key, value in DEFAULTS.items():
         settings.setdefault(key, value)
-    settings.setdefault("root", tempfile.gettempdir())
+    if "root" not in settings:
+        shared = Path(tempfile.gettempdir())
+        # Started from inside a worker, TMPDIR is that run's own directory.
+        settings["root"] = str(shared.parent if RUN_DIR_PATTERN.fullmatch(shared.name) else shared)
     settings["exclude"] = [*DEFAULT_EXCLUDE, *[str(item) for item in settings.get("exclude") or []]]
     return settings
 
@@ -234,24 +237,24 @@ class Sweep:
         documents: Iterable[str] = (),
         apply: bool = False,
         proc: Path = Path("/proc"),
+        record: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.settings = settings
         self.root = Path(settings["root"]).resolve()
         self.repo_root = repo_root
         self.apply = apply
         self.proc = proc
+        self.record = record
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
-        self._name = re.compile(re.escape(str(self.root)) + r"/([^/\s\"'`:,;)\]}>\\\x00]+)")
-        self._run_name = re.compile(re.escape(str(self.root)) + r"/(pytest-of-[^/\s]+/pytest-\d+)")
-        self.mentioned = {name for text in documents for name in self._name.findall(text)}
+        self.documents = tuple(documents)
         self.active_runs = {
             run_scratch_dir(self.root, run_id).name
             for run_id, worker in (state.get("workers") or {}).items()
             if isinstance(worker, dict)
             and str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES
         }
-        self._busy: tuple[float, set[str]] = (float("-inf"), set())
+        self._busy: tuple[float, str] = (float("-inf"), "")
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
@@ -261,20 +264,43 @@ class Sweep:
 
     # -- evidence that something still needs an entry
 
-    def busy(self) -> set[str]:
-        """Names under the root that a live process refers to, at most 30s old."""
-        taken, names = self._busy
-        if time.monotonic() - taken < 30.0:
-            return names
-        names = set()
+    def refers_to(self, text: str, name: str) -> bool:
+        """Whether `text` holds the path of `name`, which is relative to the root.
+
+        Looks for the known name instead of parsing names out of the text: the
+        board is written in Chinese, where "。" or "（" follows a path directly.
+        """
+        path = f"{self.root}/{name}"
+        start = text.find(path)
+        while start >= 0:
+            end = start + len(path)
+            after = text[end:end + 1]
+            if not (after.isascii() and (after.isalnum() or after in ("_", "-"))):
+                return True
+            start = text.find(path, end)
+        return False
+
+    def in_use(self, name: str) -> bool:
+        """Whether a live process refers to `name`, judged on data at most 30s old."""
+        taken, text = self._busy
+        if time.monotonic() - taken >= 30.0:
+            text = "\0".join([*self._process_texts(), *self._registered_worktrees()])
+            self._busy = (time.monotonic(), text)
+        return self.refers_to(text, name)
+
+    def _process_texts(self) -> Iterable[str]:
+        try:
+            # The descriptor of a bound socket does not show its path.
+            yield os.fsdecode((self.proc / "net" / "unix").read_bytes())
+        except OSError:
+            pass
         own = str(os.getpid())
         for process in self.proc.iterdir():
             if not process.name.isdigit() or process.name == own:
                 continue
-            texts: list[str] = []
             for name in ("cmdline", "environ"):
                 try:
-                    texts.append((process / name).read_bytes().decode("utf-8", "replace"))
+                    yield os.fsdecode((process / name).read_bytes())
                 except OSError:
                     pass
             links = [process / "cwd", process / "exe"]
@@ -284,21 +310,11 @@ class Sweep:
                 pass
             for link in links:
                 try:
-                    target = os.readlink(link)
+                    yield os.readlink(link)
                 except OSError:
-                    continue
-                texts.append(target)
-                if target.startswith(f"{self.root}/"):
-                    # A real path, so unlike free text it may contain spaces.
-                    names.add(target[len(str(self.root)) + 1:].split("/", 1)[0])
-            for text in texts:
-                names.update(self._name.findall(text))
-                names.update(self._run_name.findall(text))
-        names |= self._registered_worktrees()
-        self._busy = (time.monotonic(), names)
-        return names
+                    pass
 
-    def _registered_worktrees(self) -> set[str]:
+    def _registered_worktrees(self) -> list[str]:
         result = subprocess.run(
             ["git", "-C", str(self.repo_root), "worktree", "list", "--porcelain"],
             capture_output=True, text=True, check=False, timeout=60,
@@ -306,15 +322,22 @@ class Sweep:
         if result.returncode != 0:
             # Without the list a live worktree looks like litter. Stop.
             raise RuntimeError(f"cannot list worktrees: {result.stderr.strip()[:160]}")
-        return {
-            name
-            for line in result.stdout.splitlines()
-            if line.startswith("worktree ")
-            for name in self._name.findall(line)
-        }
+        return [line for line in result.stdout.splitlines() if line.startswith("worktree ")]
+
+    def holds_mount(self, path: Path) -> bool:
+        """The walk misses bind mounts of the same device and `path` itself."""
+        try:
+            table = os.fsdecode((self.proc / "self" / "mountinfo").read_bytes())
+        except OSError:
+            return False
+        for line in table.splitlines():
+            point = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), line.split(" ")[4])
+            if point == str(path) or point.startswith(f"{path}/"):
+                return True
+        return False
 
     def inspect(self, path: Path, cutoff: float) -> tuple[float, int, list[Path], bool]:
-        """(newest change, bytes, git entries, holds a mount), stopping at `cutoff`.
+        """(newest change, bytes, git directories, holds a mount), stopping at `cutoff`.
 
         Uses ctime as well as mtime: a freshly unpacked archive carries the
         old mtimes of its contents.
@@ -325,13 +348,15 @@ class Sweep:
         repos: list[Path] = []
         if not stat.S_ISDIR(info.st_mode):
             return newest, size, repos, False
-        pending = [(path, 0)]
+        pending = [path]
         while pending and newest <= cutoff:
-            directory, depth = pending.pop()
+            directory = pending.pop()
             try:
                 children = list(os.scandir(directory))
             except FileNotFoundError:
                 continue
+            if directory.name != ".git" and {"HEAD", "objects", "refs"} <= {child.name for child in children}:
+                repos.append(directory)  # A bare repository.
             for child in children:
                 try:
                     child_info = child.stat(follow_symlinks=False)
@@ -341,10 +366,10 @@ class Sweep:
                     return newest, size, repos, True
                 newest = max(newest, child_info.st_mtime, child_info.st_ctime)
                 size += child_info.st_blocks * 512
-                if child.name == ".git" and depth < 4:
+                if child.name == ".git":
                     repos.append(Path(child.path))
                 if stat.S_ISDIR(child_info.st_mode):
-                    pending.append((Path(child.path), depth + 1))
+                    pending.append(Path(child.path))
         return newest, size, repos, False
 
     def linked_worktree(self, git_entry: Path, entry: Path) -> bool:
@@ -367,11 +392,16 @@ class Sweep:
             return True
 
     @staticmethod
-    def unsaved_git(checkout: Path) -> bool:
-        """Work that exists nowhere else, or a repository that cannot tell us."""
+    def unsaved_git(git_entry: Path) -> bool:
+        """Work that exists nowhere else, or a repository that cannot tell us.
+
+        A bare repository has no status, so it always counts as unsaved.
+        """
+        checkout = git_entry.parent if git_entry.name == ".git" else git_entry
         for args in (
             ["status", "--porcelain"],
-            ["log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes"],
+            # --all rather than --branches: a stash is a ref of its own.
+            ["log", "--oneline", "-1", "HEAD", "--all", "--not", "--remotes"],
         ):
             try:
                 result = subprocess.run(
@@ -392,8 +422,10 @@ class Sweep:
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""
         now = time.time()
-        if name in self.busy():
+        if self.in_use(name):
             return self.keep("in_use")
+        if self.holds_mount(path):
+            return self.keep("mount")
         cutoff = now - idle_hours * 3600.0
         newest, size, repos, mounted = self.inspect(path, cutoff)
         if newest > cutoff:
@@ -403,20 +435,34 @@ class Sweep:
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
         if newest > now - float(self.settings["protected_idle_hours"]) * 3600.0:
-            if name in self.mentioned:
+            if any(self.refers_to(text, name) for text in self.documents):
                 return self.keep("mentioned")
-            if any(self.unsaved_git(repo.parent) for repo in repos):
+            if any(self.unsaved_git(repo) for repo in repos):
                 return self.keep("unsaved_git")
-        if name in self.busy():
+        if self.in_use(name):
             return self.keep("in_use")
+        entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+        # Logged first: a restart of the supervisor kills the sweep mid-removal.
+        self._log(entry)
         if self.apply:
             self._remove(path)
             if os.path.lexists(path):
                 self.errors.append(f"{name}: not fully removed")
+                self._log({**entry, "error": "not fully removed"})
                 return self.keep("failed")
         self.removed += 1
         self.bytes += size
-        self.entries.append({"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)})
+        self.entries.append(entry)
+
+    def _log(self, entry: dict[str, Any]) -> None:
+        if self.record is None:
+            return
+        try:
+            self.record({"applied": self.apply, **entry})
+        except OSError as exc:
+            # A full disk is what the sweep is for, so it goes on without a log.
+            self.record = None
+            self.errors.append(f"removal log: {exc}")
 
     @staticmethod
     def _remove(path: Path) -> None:
@@ -430,7 +476,8 @@ class Sweep:
                 return
             try:
                 for target in (os.path.dirname(failed), failed):
-                    if target.startswith(str(path)) and not os.path.islink(target):
+                    # Directories only: a file may be a hard link into a store.
+                    if target.startswith(str(path)) and os.path.isdir(target) and not os.path.islink(target):
                         os.chmod(target, 0o700)
                 if function in (os.unlink, os.rmdir):
                     function(failed)
@@ -501,6 +548,9 @@ class Sweep:
                     self._guarded(path, name, float(self.settings["run_dir_idle_hours"]))
             else:
                 self._guarded(path, name, float(self.settings["idle_hours"]))
+        return self.report()
+
+    def report(self) -> dict[str, Any]:
         return {
             "finished_at": utc_now(),
             "applied": self.apply,
@@ -513,12 +563,14 @@ class Sweep:
         }
 
 
-def write_sweep_log(report_dir: Path, sweep: Sweep, retention_days: float) -> None:
+def append_sweep_log(report_dir: Path, entry: dict[str, Any]) -> None:
     """One JSON line per removed entry, so a missing file can be explained later."""
     log = report_dir / f"{datetime.now(timezone.utc):%Y%m%d}.jsonl"
     with log.open("a", encoding="utf-8") as handle:
-        for entry in sweep.entries:
-            handle.write(json.dumps({"ts": utc_now(), "applied": sweep.apply, **entry}) + "\n")
+        handle.write(json.dumps({"ts": utc_now(), **entry}) + "\n")
+
+
+def prune_sweep_logs(report_dir: Path, retention_days: float) -> None:
     cutoff = time.time() - retention_days * 86400.0
     for old in report_dir.glob("[0-9]*.jsonl"):
         if old.stat().st_mtime < cutoff:
