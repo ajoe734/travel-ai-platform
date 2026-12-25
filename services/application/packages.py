@@ -9,7 +9,7 @@ from .offers import offers
 REQUEST = "OfflineAgencyInquiryRequested"
 
 
-def enqueue(conn, store, customer, party, now):
+def enqueue(conn, store, customer, party, now, demand_revision):
     wid = str(uuid4())
     work_repository.create_work(
         conn, tenant_id=store["store"], work_id=wid, case_id=store["case"], work_type="BOOKING",
@@ -18,7 +18,8 @@ def enqueue(conn, store, customer, party, now):
     outbox_inbox_repository.append_outbox_event(
         conn, tenant_id=store["store"], event_id=str(uuid4()), aggregate_type="OfflineAgencyInquiry",
         aggregate_id=wid, sequence=1, event_type=REQUEST, schema_version="1.0",
-        correlation_id=store["case"], occurred_at=now.isoformat(), payload={"party": party})
+        correlation_id=store["case"], occurred_at=now.isoformat(),
+        payload=dict(party=party, demand_revision=demand_revision))
     return dict(work_id=wid, status="RUNNING")
 
 
@@ -41,17 +42,51 @@ def consume(url, store, actor, currency):
                 catalog, requirements, deadline = offers(store, datetime.now(timezone.utc), currency)
                 with full_v1.store_transaction(conn, **scope):
                     for reading in catalog.readings.values():
-                        full_v1.record_source(conn, reading.ref, version_id=str(uuid4()), revision=1,
-                                              fragment_ref=event, confirmed=True, valid_until=reading.expires_at)
-                service.process(conn, **scope, case_id=case, work_id=work, lead=timedelta(minutes=5),
-                    issue=dict(catalog=catalog, requirements=requirements, party=payload["party"],
-                               deadline=deadline, policy_ref="offline-v1", reason="首次詢價", expected_revision=0))
+                        _record_reading(conn, reading, event)
+                try:
+                    service.process(conn, **scope, case_id=case, work_id=work, lead=timedelta(minutes=5),
+                        issue=dict(catalog=catalog, requirements=requirements, party=payload["party"],
+                                   demand_revision=payload.get("demand_revision"), deadline=deadline,
+                                   policy_ref="offline-v1", reason="首次詢價", expected_revision=0))
+                except service.StaleDemandError as exc:
+                    _cancel_request(conn, scope, case, work, event, str(exc))
+                    continue
             with full_v1.store_transaction(conn, **scope):
                 outbox_inbox_repository.mark_outbox_published(conn, tenant_id=tenant, event_id=event)
     return len(requests)
 
 
-def _observe_supplier(url, store, view, item):
+def _record_reading(conn, reading, event):
+    """同一來源只有一條版鏈。重新報價追加新讀值，不另開識別。"""
+    source = reading.ref
+    version, revision = conn.execute(
+        """SELECT id::text,revision FROM source_version WHERE tenant_id=%s AND account_id=%s
+           AND external_ref=%s AND purpose=%s ORDER BY revision DESC LIMIT 1""",
+        (source["tenant_id"], source["account"]["id"], source["external_ref"], source["purpose"]),
+    ).fetchone() or (str(uuid4()), 0)
+    full_v1.record_source(conn, source, version_id=version, revision=revision + 1, fragment_ref=event,
+                          confirmed=True, valid_until=reading.expires_at)
+
+
+def _cancel_request(conn, scope, case, work, event, reason):
+    """取消與結清同一交易。中斷後會整筆重做，不會留下未結清的已取消工作。"""
+    args = dict(tenant_id=scope["tenant_id"], work_id=work)
+    with full_v1.store_transaction(conn, **scope):
+        service.lock_work(conn, scope["tenant_id"], case, work)
+        current = work_repository.get_work(conn, **args)
+        if current["status"] not in {"COMPLETED", "CANCELLED", "FAILED"}:
+            cancelled = work_repository.update_work_status(
+                conn, **args, expected_revision=current["revision"], new_status="CANCELLED",
+                cancellation={"reason": reason})
+            work_repository.append_work_event(
+                conn, **args, event_type="work.cancelled", schema_version="1.0", payload={"reason": reason},
+                occurred_at=conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat(),
+                causation_id=event, correlation_id=case, resource_revision=cancelled["revision"])
+        outbox_inbox_repository.mark_outbox_published(conn, tenant_id=scope["tenant_id"], event_id=event)
+
+
+def _observe_supplier(url, store, view, item, *, send):
+    """send 為否時只查核原操作鍵的既有紀錄，查無紀錄即回傳 None，不建立新詢價。"""
     from connectors.idempotency import request_hash
     from connectors.mocks.account import MockAccount
     from connectors.mocks.services import Offer, SupplierMock
@@ -83,7 +118,13 @@ def _observe_supplier(url, store, view, item):
         return dict(event=event, ref=verified.evidence_refs[0], observed=verified.observed_at,
                     revision=verified.source_revision)
 
-    proof = journal(url, tenant, supplier, "agency", key, package, contact)
+    def check(conn):
+        if not service.demand_is_current(conn, package):
+            raise service.StaleDemandError
+
+    proof = journal(url, tenant, supplier, "agency", key, package, contact if send else None, check)
+    if not proof:
+        return None
     event = proof["event"]
     with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ACTOR):
         conn.execute("SELECT id FROM work WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant, work))
@@ -111,16 +152,20 @@ def follow_up(url, store):
                 ON (o.tenant_id,o.aggregate_id)=(w.tenant_id,w.id)
                 WHERE w.tenant_id=%s AND w.case_id=%s AND w.status='RUNNING' AND o.event_type=%s
                 AND d.decision_type='AGENCY_QUOTE_APPROVAL' AND d.status='APPROVED'
-                AND d.expires_at>clock_timestamp() ORDER BY 1""", (tenant, store["case"], REQUEST)).fetchall()
+                ORDER BY 1""", (tenant, store["case"], REQUEST)).fetchall()
         for (wid,) in rows:
             args = dict(**scope, case_id=store["case"], work_id=wid, lead=timedelta(minutes=5))
             view = service.process(conn, **args)
-            if view["state"].required_consent is not None:
-                continue
-            item = next((k for k, r in view["results"].items() if r["status"] == "REQUESTED"), None)
-            if item:
-                event = _observe_supplier(url, store, view, item)
-                view = service.process(conn, **args, event=event)
+            # 改需求、撤回或報價到期後不再送出新詢價。已送出的分項仍須依原操作鍵查核並留存結果。
+            send = view["state"].required_consent is None
+            for item in [k for k, r in view["results"].items() if r["status"] == "REQUESTED"]:
+                try:
+                    event = _observe_supplier(url, store, view, item, send=send)
+                except service.StaleDemandError:
+                    break
+                if event:
+                    view = service.process(conn, **args, event=event)
+                    break
             if any(r["status"] != "CONFIRMED" or not r.get("evidence_id") or r.get("change_evidence")
                    for r in view["results"].values()):
                 continue
@@ -128,12 +173,10 @@ def follow_up(url, store):
 
 
 def _finish_inquiry(conn, scope, wid, view):
-    from db.repository import approval_repository
     tenant = scope["tenant_id"]
     args = dict(tenant_id=tenant, work_id=wid)
     with full_v1.store_transaction(conn, **scope):
-        conn.execute("SELECT id FROM work WHERE tenant_id=%s AND id=%s FOR UPDATE", (tenant, wid))
-        approval_repository.lock_authority(conn, tenant)
+        service.lock_work(conn, tenant, view["package"]["binding"]["case_id"], wid)
         work = work_repository.get_work(conn, **args)
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
         events = work_repository.list_work_events(conn, **args)

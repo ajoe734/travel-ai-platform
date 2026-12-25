@@ -12,7 +12,8 @@ from db.repository import db, full_v1
 from .runtime import ACTOR
 
 
-def journal(url, tenant, account, operation, key, payload=None, create=None):
+def journal(url, tenant, account, operation, key, payload=None, create=None, check=None):
+    """check 只在建立新紀錄前執行，與寫入同一交易。原鍵已有紀錄時直接取回。"""
     binding = (tenant, account, "offline.provider." + operation, key)
     with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ACTOR):
         if create:
@@ -24,6 +25,8 @@ def journal(url, tenant, account, operation, key, payload=None, create=None):
                 raise ValueError("同一來源操作鍵的內容不符")
             return row[1]
         if create:
+            if check:
+                check(conn)
             result = create()
             conn.execute("""INSERT INTO idempotency_key_record
                 (tenant_id,actor_id,operation,idempotency_key,request_hash,response_snapshot)

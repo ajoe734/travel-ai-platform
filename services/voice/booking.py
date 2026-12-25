@@ -25,6 +25,8 @@ def booking_confirmation(conn: Any, voice: Any, *, tenant_id: str, session_id: s
     digest = target_hash(_booking_snapshot(payload, decision_id))
     if (not quote or payload["quote"] != quote["content"]
             or payload["owner_revision"] != proof["owner_revision"]
+            or type(payload.get("demand_revision")) is not int
+            or payload["demand_revision"] != proof["demand_revision"]
             or payload["target_revision"] != proof["quote_revision"]
             or payload["target_id"] != proof["quote_id"]
             or payload["tenant_id"] != tenant_id or payload["subject"].get("actor_kind") != "CUSTOMER"

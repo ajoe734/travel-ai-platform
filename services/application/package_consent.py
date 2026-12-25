@@ -2,6 +2,7 @@
 from uuid import uuid4
 
 from db.repository import approval_repository, work_repository
+from services.agency.service import demand_is_current
 from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.service import AuthorizationService
@@ -55,6 +56,8 @@ class PackageConsent:
                 or record["payload_hash"] != d["payload_hash"] or d["status"] != "PENDING"
                 or self.work["status"] != "RUNNING" or "approve" not in {o["option_id"] for o in d["options"]}):
             raise VersionConflictError("旅客確認不屬目前組合")
+        if not demand_is_current(self.conn, p):
+            raise VersionConflictError("需求已變更，須重新報價")
         self.proof = dict(tenant_id=tenant, case_id=ref(tenant, self.store["case"]), subject=TRAVELER,
             target_type="QuoteSnapshot", target_id=p["binding"]["quote_id"], target_revision=p["revision"],
             target_hash=d["payload_hash"], purpose="AGENCY_QUOTE", confirmation_nonce_id=nonce,

@@ -77,7 +77,9 @@ def alternatives(catalog, tenant, candidates, party, now, deadline, kind):
 
 
 def compose(catalog, scope: Scope, case_id, requirements, party, now, deadline,
-            *, policy_ref, reason, previous=None):
+            *, demand_revision, policy_ref, reason, previous=None):
+    if type(demand_revision) is not int:
+        raise ValueError("需求版本必須是整數")
     if not requirements or not all(v.strip() for v in (case_id, policy_ref, reason)):
         raise ValueError("缺少案件、行程、變更原因或成交政策")
     binding = dict(asdict(scope), case_id=case_id)
@@ -106,7 +108,8 @@ def compose(catalog, scope: Scope, case_id, requirements, party, now, deadline,
         totals[currency] += int(offer["total_amount_minor_units"])
         lines[item] = row
     expiry = min((r["offer"]["expires_at"] for r in lines.values()), key=parse_timestamp)
-    return dict(binding=binding, revision=previous["revision"] + 1 if previous else 1,
+    return dict(binding=binding, demand_revision=demand_revision,
+                revision=previous["revision"] + 1 if previous else 1,
                 previous_hash=request_hash(previous) if previous else None,
                 lines=lines, totals_minor=dict(totals), policy_ref=policy_ref,
                 reason=reason, expires_at=expiry)

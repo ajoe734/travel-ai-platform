@@ -9,6 +9,7 @@ from connectors.idempotency import request_hash
 from services.agency.itinerary_state import Scope
 from services.agency.package import Requirement, alternatives, compose, detail, impacts, inquiry_board
 from services.agency.service import apply_result
+from services.authorization.canonical_json import payload_hash
 from services.fulfillment.quote_availability import Product, QuoteCatalog, Reading, Source, source_ref
 
 NOW = "2026-12-01T00:00:00Z"
@@ -45,7 +46,7 @@ def inputs(tenant=TENANT, now=NOW, end=END, service_at="2027-03-01T03:00:00Z"):
             "Asia/Taipei", "服務", "小費", "依原單", "核對集合", "核對已付費用",
             ("ride",) if name == "tour" else ())
     return dict(catalog=catalog, requirements=requirements, party=1, deadline=end,
-                policy_ref="all-v1", reason="組合詢價")
+                demand_revision=1, policy_ref="all-v1", reason="組合詢價")
 
 
 def quote(params, **extra):
@@ -67,6 +68,22 @@ def test_price_revision_and_current_consent():
         assert state.changed == {"ride"} and state.delta_minor == {"TWD": 300}
         assert (state.required_consent is not None) == required
         assert state.affected == {"ride", "tour"}
+
+
+def test_quote_covers_required_demand_revision():
+    params = inputs()
+    first, second = quote(params), quote(dict(params, demand_revision=2))
+    assert (first["demand_revision"], second["demand_revision"]) == (1, 2)
+    # 其餘內容相同時，版本仍改變報價雜湊與決策內容。
+    assert request_hash(first) != request_hash(second)
+    assert payload_hash(first) != payload_hash(second)
+    assert dict(second, demand_revision=1) == first
+    for value in (None, "1", True, 1.0):
+        with pytest.raises(ValueError, match="需求版本"):
+            quote(dict(params, demand_revision=value))
+    del params["demand_revision"]
+    with pytest.raises(TypeError, match="demand_revision"):
+        quote(params)
 
 
 def test_separate_currencies_and_alternatives_fail_closed():
