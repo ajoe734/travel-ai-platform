@@ -21,7 +21,10 @@ async function startHost(options) {
   const send = async (op, args = {}) => {
     child.stdin.write(`${JSON.stringify({ op, ...args })}\n`);
     const { value, done } = await lines.next();
-    if (done) throw new Error(`測試主機已結束：\n${log}`);
+    if (done) {
+      await exited;
+      throw new Error(`測試主機已結束：\n${log}`);
+    }
     const { result, error } = JSON.parse(value);
     if (error) throw new Error(`${op}：${error}\n${log}`);
     return result;
@@ -460,13 +463,13 @@ test('TENANT-01 其他租戶登入看不到也改不了本店 Thread', async ({ 
   const thread = `/v1/threads/${host.thread}`, work = `/v1/workbench/works/${host.work}`;
   const lease = { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 3 };
   const key = '7c9e6679-7425-40de-944b-e07fc1f90ae7';
-  // 需要租約的動作在他店查無租約，回 409。其餘回 403。都沒有透露本店資料。
+  // 需要租約的動作在他店查無租約，回 409。Work 在他店不存在，回 404。都沒有透露本店資料。
   for (const [path, body, status, code] of [
     [`${thread}/claim`, { expected_epoch: 3 }, 409, 'THREAD_CONFLICT'],
     [`${thread}/release`, { expected_epoch: 3 }, 409, 'THREAD_CONFLICT'],
     [`${thread}/reply`, { expected_epoch: 3, causation_id: host.inbound, text: '他店回覆' }, 409, 'THREAD_CONFLICT'],
     [`${thread}/transfer`, { session_id: host.voice }, 403, 'SCOPE_DENIED'],
-    [`${work}/take-over`, { case_id: host.case, reason: '他店接手', expected_lease: lease }, 403, 'SCOPE_DENIED'],
+    [`${work}/take-over`, { case_id: host.case, reason: '他店接手', expected_lease: lease }, 404, 'WORK_NOT_FOUND'],
   ]) {
     const result = await post(page, path, body, key);
     expect(result, path).toMatchObject(refusal(status, code));
@@ -570,8 +573,9 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
   await claim(user, host);
   for (const view of ['citations', 'receipts', 'audio']) {
     await page.click(`#view-${view}-btn`);
+    await expect(page.locator(`#${view}-heading`)).toBeVisible();
     await page.click('#back-btn');
-    await expect(page.locator('#thread-heading')).toBeVisible();
+    await expect(page.locator(`#view-${view}-btn`)).toBeVisible();
   }
   await page.fill('#reply-text', '比對欄位');
   await page.click('#reply-submit');
@@ -579,8 +583,7 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
   await page.click('#transfer-submit');
   await page.click('#check-transfer-btn');
   await expect(app(page)).toContainText('已查核尚未接通');
-  await page.click('#thread-refresh-btn');
-  await expect(page.locator('#check-transfer-btn')).toBeVisible();
+  await redraw(page, () => page.click('#thread-refresh-btn'));
   await page.click('#release-btn');
   await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
   // 同一組動作與拒絕情境，依序送給合成伺服器。
@@ -598,6 +601,11 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
     if (copy?.expected_lease) copy.expected_lease.owner_epoch -= 1;
     return copy;
   };
+  // 時間線除了欄位，也比對租約與語音會話的狀態值。
+  const states = ({ header, sessions }) => {
+    const voice = sessions?.find(s => s.channel_type === 'VOICE');
+    return header && [header.ownership.state, header.ownership.human_connected, voice.raw_status, voice.connection_status].join();
+  };
   let transferAttempt;
   const compare = async (label, formal, method, path, key, body) => {
     const copy = shift(body);
@@ -610,7 +618,8 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
       const values = [formal[name], name === 'status' ? response.status : response.headers.get(name)];
       const [a, b] = name === 'x-trace-id' ? values.map(value => UUID.test(value)) : values;
       return a === b ? [] : [`${label} ${name}：正式 ${a}，合成 ${b}`];
-    }), ...differences(formal.json, json, label)];
+    }), ...(states(formal.json) === states(json) ? [] : [`${label} 狀態：正式 ${states(formal.json)}，合成 ${states(json)}`]),
+    ...differences(formal.json, json, label)];
   };
   const found = [];
   for (const { action, method, path, key, body, response } of [...sent]) {
