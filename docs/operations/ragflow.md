@@ -343,7 +343,7 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
 
 ## 6. 隔離主機實測
 
-[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。另一台主機同時啟動兩個專屬租戶，核對彼此隔離，並演練第 3 節的兩種金鑰輪替。只能手動觸發，不使用正式憑證，結束時移除全部容器、網路與磁碟區。
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。另一台主機同時啟動兩個專屬租戶，核對彼此隔離，並演練第 3 節的兩種金鑰輪替。共用主機移除 RAGFlow 後，另以本機的開放權重模型執行 `EvidenceJudge`，見[判定量測](../verification/ragflow-live/evidence-judge.md)。只能手動觸發，不使用正式憑證，結束時移除全部容器、網路與磁碟區。
 
 2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
 
