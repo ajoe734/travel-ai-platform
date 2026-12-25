@@ -1,5 +1,6 @@
-// 以真實 Chromium 載入正式的 clients/full_v1/thread-workbench.html 與其 mjs 模組。/v1 回應為合成資料。
-// 證據層級是 Chromium 模擬，不是實機、輔助科技或正式環境，範圍見 docs/verification/workbench-browser/README.md。
+// 以 Playwright 的 Chromium、Firefox 與 WebKit 載入正式的 clients/full_v1/thread-workbench.html 與其 mjs 模組。
+// /v1 回應為合成資料。證據層級是瀏覽器引擎模擬，不是 Safari、實機、輔助科技或正式環境，範圍見
+// docs/verification/workbench-browser/README.md。
 //
 // 焦點規則（每一步都核對）：
 // 1. 開啟或返回一個畫面時，焦點在該畫面標題，或返回後的觸發按鈕。
@@ -150,6 +151,8 @@ async function layoutProblems(page) {
       const style = getComputedStyle(select);
       const pen = document.createElement('canvas').getContext('2d');
       pen.font = style.font;
+      // 取不到字型時 canvas 會改用 10px 預設字型，量出的寬度偏小而誤判為放得下。
+      if (parseFloat(pen.font.match(/[\d.]+px/)) !== parseFloat(style.fontSize)) problems.push(`${name(select)} 量不到實際字型`);
       const label = select.selectedOptions[0]?.text ?? '';
       const room = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 16;
       if (pen.measureText(label).width <= room) continue;
@@ -210,6 +213,8 @@ test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page
     expect(sha256(await body), name).toBe(sha256(clientFile(name)));
     testInfo.annotations.push({ type: 'sha256', description: `${name} ${sha256(await body)}` });
   }
+  // 核對結果掛名的瀏覽器就是實際啟動的瀏覽器。
+  expect(browser.browserType().name()).toBe(testInfo.project.name);
   testInfo.annotations.push({ type: 'browser', description: `${browser.browserType().name()} ${browser.version()}` });
   expect(await page.evaluate(async () => (await fetch('/README.md')).status)).toBe(404);
 });

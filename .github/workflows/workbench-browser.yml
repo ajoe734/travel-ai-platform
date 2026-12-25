@@ -1,7 +1,7 @@
 name: Workbench browser
 
-# 在 GitHub 主機以固定版本的 Chromium 驗證 clients/full_v1 工作台。/v1 為合成回應，不使用 secrets。
-# 結果是 Chromium 模擬，不是實機證據，見 docs/verification/workbench-browser/README.md。
+# 在 GitHub 主機以固定版本的 Chromium、Firefox 與 WebKit 驗證 clients/full_v1 工作台。/v1 為合成回應，
+# 不使用 secrets。結果是瀏覽器引擎模擬，不是 Safari 或實機證據，見 docs/verification/workbench-browser/README.md。
 on:
   push:
     paths:
@@ -20,12 +20,14 @@ permissions:
 jobs:
   workbench-browser:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: tests/full_v1_browser
     env:
-      # 必要案例清單。少一項、多一項、略過、失敗或重複都使工作失敗。
+      # 每個瀏覽器都要通過每個案例，按瀏覽器與案例編號逐筆核對。少一筆、多一筆、略過、失敗、重試或重複
+      # 都使工作失敗。
+      REQUIRED_BROWSERS: chromium firefox webkit
       REQUIRED_CASES: >-
         SRC-01 KB-01 FOCUS-01 FOCUS-02 FOCUS-03 RWD-320 RWD-390 RWD-1280 ZOOM-100 ZOOM-200 ZOOM-400
         AUDIO-01 AUDIO-02 AUDIO-03 NEG-01 NEG-02 NEG-03 NEG-04 NEG-05
@@ -34,52 +36,91 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
         with:
           persist-credentials: false
-      - name: Install pinned Playwright and Chromium
+      - name: Install pinned Playwright and browsers
         run: |
           npm ci --ignore-scripts
-          npx playwright install --with-deps --no-shell chromium
+          npx playwright install --with-deps --no-shell $REQUIRED_BROWSERS
       - name: Write case gate
         run: |
           cat > "$RUNNER_TEMP/gate.mjs" <<'EOF'
           import { readFileSync } from 'node:fs';
-          const required = process.env.REQUIRED_CASES.split(/\s+/).filter(Boolean);
+          const list = name => process.env[name].split(/\s+/).filter(Boolean);
+          const browsers = list('REQUIRED_BROWSERS'), cases = list('REQUIRED_CASES');
+          const required = browsers.flatMap(browser => cases.map(id => `${browser} ${id}`));
           const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-          const specs = [];
-          const walk = suite => { specs.push(...suite.specs ?? []); (suite.suites ?? []).forEach(walk); };
+          const seen = [];
+          const walk = suite => {
+            for (const spec of suite.specs ?? []) for (const test of spec.tests) {
+              const runs = test.results.map(result => result.status);
+              seen.push({ key: `${test.projectName} ${spec.title.split(' ')[0]}`, annotations: test.annotations,
+                status: test.status === 'expected' && runs.join() === 'passed' ? '通過' : `${test.status}（${runs.join('、') || '未執行'}）` });
+            }
+            (suite.suites ?? []).forEach(walk);
+          };
           report.suites.forEach(walk);
-          const seen = specs.map(spec => [spec.title.split(' ')[0], spec.tests.map(t => t.status).join()]);
           const errors = report.errors.map(e => e.message);
-          for (const id of required) {
-            const hits = seen.filter(([name]) => name === id);
-            if (hits.length !== 1) errors.push(`${id} 執行 ${hits.length} 次`);
+          for (const key of required) {
+            const hits = seen.filter(test => test.key === key).length;
+            if (hits !== 1) errors.push(`${key} 有 ${hits} 筆結果`);
           }
-          for (const [id, status] of seen) {
-            if (!required.includes(id)) errors.push(`${id} 不在必要案例清單`);
-            if (status !== 'expected') errors.push(`${id} 狀態為 ${status || '未執行'}`);
+          for (const { key, status } of seen) {
+            if (!required.includes(key)) errors.push(`${key} 不在必要清單`);
+            if (status !== '通過') errors.push(`${key} 狀態為 ${status}`);
           }
           const { expected, unexpected, flaky, skipped } = report.stats;
           console.log(`必要 ${required.length}，通過 ${expected}，失敗 ${unexpected}，不穩定 ${flaky}，略過 ${skipped}`);
-          for (const [id, status] of seen) console.log(`- ${id}: ${status === 'expected' ? '通過' : status}`);
-          for (const spec of specs) for (const t of spec.tests) for (const a of t.annotations) console.log(`- ${a.type}: ${a.description}`);
+          for (const browser of browsers) {
+            const passed = seen.filter(test => test.key.startsWith(`${browser} `) && test.status === '通過').length;
+            console.log(`- ${browser}：通過 ${passed}／${cases.length}`);
+          }
+          for (const { key, status } of seen) console.log(`- ${key}: ${status}`);
+          for (const { key, annotations } of seen) for (const a of annotations) console.log(`- ${key} ${a.type}: ${a.description}`);
           if (errors.length) { console.log(errors.map(e => `錯誤：${e}`).join('\n')); process.exit(1); }
           EOF
-      - name: Confirm missing browser, empty collection and skipped cases all fail
+      - name: Confirm every kind of missing or invalid result fails
         run: |
-          must_fail() { if "$@" > "$RUNNER_TEMP/negative.log" 2>&1; then cat "$RUNNER_TEMP/negative.log"; echo "::error::應失敗卻通過：$*"; exit 1; fi; tail -3 "$RUNNER_TEMP/negative.log"; echo "如預期失敗：$*"; }
-          must_fail env PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/no-browser" npx playwright test --grep SRC-01
-          grep -q "Executable doesn't exist" "$RUNNER_TEMP/negative.log"
-          must_fail npx playwright test --grep NO_SUCH_CASE
-          must_fail node "$RUNNER_TEMP/gate.mjs" test-results/results.json
-          must_fail node "$RUNNER_TEMP/gate.mjs" test-results/missing.json
+          # 第一個參數是必須出現的失敗原因，避免因為別的錯誤而誤判為有擋下。
+          must_fail() {
+            local reason=$1 log="$RUNNER_TEMP/negative.log"; shift
+            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; exit 1; fi
+            grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::失敗原因不是「$reason」：$*"; exit 1; }
+            echo "如預期失敗：$*"
+          }
+          gate="$RUNNER_TEMP/gate.mjs" results=test-results/results.json
+          # 改寫 firefox 那一筆真實結果，其他瀏覽器維持通過。
+          forge() {
+            node -e '
+              const fs = require("fs"), [status, runs, out] = process.argv.slice(1);
+              const report = JSON.parse(fs.readFileSync("test-results/results.json"));
+              const walk = s => { (s.specs ?? []).forEach(x => x.tests.filter(t => t.projectName === "firefox").forEach(t => {
+                t.status = status; t.results = runs.split(",").map(r => ({ ...t.results[0], status: r })); })); (s.suites ?? []).forEach(walk); };
+              report.suites.forEach(walk);
+              fs.writeFileSync(out, JSON.stringify(report));' "$1" "$2" "$RUNNER_TEMP/forged.json"
+          }
+          must_fail 'No tests found' npx playwright test --grep NO_SUCH_CASE
+          must_fail 'chromium SRC-01 有 0 筆結果' node "$gate" $results
+          must_fail 'ENOENT' node "$gate" test-results/missing.json
+          export REQUIRED_CASES=SRC-01
+          for browser in $REQUIRED_BROWSERS; do
+            # 找不到這個瀏覽器。
+            must_fail "Executable doesn't exist" env PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/no-browser" npx playwright test --project="$browser" --grep SRC-01
+            must_fail "$browser SRC-01 狀態為 unexpected（failed）" env REQUIRED_BROWSERS="$browser" node "$gate" $results
+            # 其他瀏覽器都通過，只漏跑這一個。
+            others=(); for other in $REQUIRED_BROWSERS; do [ "$other" = "$browser" ] || others+=(--project="$other"); done
+            npx playwright test "${others[@]}" --grep SRC-01
+            must_fail "$browser SRC-01 有 0 筆結果" node "$gate" $results
+          done
+          npx playwright test --grep SRC-01 --repeat-each=2
+          must_fail 'webkit SRC-01 有 2 筆結果' node "$gate" $results
           npx playwright test --grep SRC-01
-          must_fail node "$RUNNER_TEMP/gate.mjs" test-results/results.json
-          REQUIRED_CASES=SRC-01 node "$RUNNER_TEMP/gate.mjs" test-results/results.json
-          node -e '
-            const fs = require("fs"), report = JSON.parse(fs.readFileSync("test-results/results.json"));
-            const mark = s => { (s.specs ?? []).forEach(x => x.tests.forEach(t => { t.status = "skipped"; })); (s.suites ?? []).forEach(mark); };
-            report.suites.forEach(mark);
-            fs.writeFileSync(process.argv[1], JSON.stringify(report));' "$RUNNER_TEMP/skipped.json"
-          must_fail env REQUIRED_CASES=SRC-01 node "$RUNNER_TEMP/gate.mjs" "$RUNNER_TEMP/skipped.json"
+          node "$gate" $results
+          must_fail 'webkit KB-01 有 0 筆結果' env REQUIRED_CASES='SRC-01 KB-01' node "$gate" $results
+          must_fail 'webkit SRC-01 不在必要清單' env REQUIRED_CASES=KB-01 node "$gate" $results
+          must_fail 'webkit SRC-01 不在必要清單' env REQUIRED_BROWSERS='chromium firefox' node "$gate" $results
+          forge skipped skipped
+          must_fail 'firefox SRC-01 狀態為 skipped（skipped）' node "$gate" "$RUNNER_TEMP/forged.json"
+          forge flaky failed,passed
+          must_fail 'firefox SRC-01 狀態為 flaky（failed、passed）' node "$gate" "$RUNNER_TEMP/forged.json"
           rm -rf test-results
       - name: Run browser cases
         run: npm test
