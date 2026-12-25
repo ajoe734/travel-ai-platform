@@ -5,9 +5,9 @@
 ## 服務契約
 
 - [package.py](../../../services/agency/package.py) 的 `inquiry_board` 逐段讀 FV1-BOOKING 的 `QuoteCatalog`。回傳各自的可報價、無位、待確認、過期或無正式資料。查詢失敗不拼湊全案。Requirement 來自可信需求與供應條件，包含角色、當地服務時間、退改、責任、期限和銜接。僅將政策允許的既有方案交給 `alternatives`。沒有匯率來源時保留原幣最小單位、量尺與來源時間，不產生換算總價。
-- [service.py](../../../services/agency/service.py) 的 `process` 是受信後端入口。由已驗證登入上下文提供 tenant_id、actor_id、case_id、work_id，由伺服器提供正數 lead。使用專屬 BOOKING Work、store_transaction 及 Work 列鎖。未指定 issue 或 event 時重讀歷史並核對排程。不是可直接讓模型或旅客寫入的 HTTP 端點。
-- issue 提供 catalog、requirements、party、deadline、policy_ref、reason、expected_revision。首次為 0。0014 的 source_account 與最新有效 source_version 須符合 PRICE、INVENTORY 讀值。每版各段寫 0004 quote_snapshot，組合與前版雜湊寫入 0002 work_event。報價鏈 ID 固定。供應接受沿用原來的快照與操作，變價不重訂。替代不自動成交，跨供應商切換須有舊安排取消證據，避免舊供應責任懸空。各段確認與整案完成分開，本服務不關閉 Work。
-- 0003 DecisionRequest 以 CUSTOMER、完整版本和目標版號建立。既有可信批准流程簽發後讀取 ApprovalRecord，核對 Work principal、批准人、政策、選項、有效期及撤回。僅接受確切版本，沒有自行設定容許漲幅。舊承諾可從歷史查得。PROMISED 僅記錄有本版同意、全部供應已確認且旅中影響已核實的整案承諾，不授予派送權。
+- [service.py](../../../services/agency/service.py) 的 `process` 是受信後端入口。由已驗證登入上下文提供 tenant_id、actor_id、case_id、work_id，由伺服器提供正數 lead。使用專屬 BOOKING Work 與 store_transaction，依序取得授權鎖、案件共享鎖及 Work 列鎖。未指定 issue 或 event 時重讀歷史並核對排程。不是可直接讓模型或旅客寫入的 HTTP 端點。
+- issue 提供 catalog、requirements、party、deadline、policy_ref、reason、expected_revision、demand_revision。expected_revision 首次為 0。demand_revision 必填，與案件現行版本不符時不產生報價，見[需求版本核對](#需求版本核對voice-e2e-travel-01-dev-54)。0014 的 source_account 與最新有效 source_version 須符合 PRICE、INVENTORY 讀值。每版各段寫 0004 quote_snapshot，組合與前版雜湊寫入 0002 work_event。報價鏈 ID 固定。供應接受沿用原來的快照與操作，變價不重訂。替代不自動成交，跨供應商切換須有舊安排取消證據，避免舊供應責任懸空。各段確認與整案完成分開，本服務不關閉 Work。
+- 0003 DecisionRequest 以 CUSTOMER、完整版本和目標版號建立。既有可信批准流程簽發後讀取 ApprovalRecord，核對 Work principal、批准人、政策、選項、有效期、撤回及需求版本。僅接受確切版本，沒有自行設定容許漲幅。舊承諾可從歷史查得。PROMISED 僅記錄有本版同意、全部供應已確認且旅中影響已核實的整案承諾，不授予派送權。
 - event 包含 Work 內唯一的 event_id、item、kind、operation、revision、quote_hash、evidence_id。以 request_hash 對完整事件取值，核對 completion_evidence 同據點、工作、環境、供應帳號、外部參考、類別及核實時間。供應事件使用 SUPPLY_ 加結果狀態，天候取消使用 SUPPLY_CANCELLED。其他事實使用 kind。HELD 帶 hold_until，UNKNOWN 後的結果帶 lookup_ref。VERBAL 僅為口頭證據，不補造訂單。CONTACT_SENT、PAYMENT、VOUCHER、FULFILLED、PROMISED 各自留證。保留時的聯絡事實固定於排程快照，後續回執查 results 的 contact。
 - FLIGHT_CHANGED、WEATHER_CANCELLED 或 CANCELLED 帶 channel，保留受影響段及異動前證據。IMPACT_VERIFIED 的 change_ref 須符合目前異動證據。通知使用 notification_condition 穩定鍵，回傳 notifications 狀態與送達證據。整筆交易失敗即回滾。同事件同內容重播回讀，異內容拒絕。旅中異動不自行重訂、退款或發訊。
 - 保留時預建風險及到期兩筆 execution_task 與 operation_schedule。由既有 due_operations 喚醒，執行端須以當前投影、is_actionable 與執行授權再核對。過期只查原操作。due 是當前建議，非外部派送許可。
@@ -52,3 +52,61 @@ Antigravity 獨審候選 `b377e13b77f744e8ec89b690f492488cc3d7e83b`。本輪行�
 - 未啟動本機服務，未驗證真實供應商、實際通知送達、瀏覽器、部署及外部驗收。
 - `python3 -m pytest -q tests --ignore=tests/db` 退出 0，2991 通過、1327 警告。`python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 與 `git diff --check` 均退出 0。
 - PostgreSQL 16 正式遷移與 repository 結果以 [PR #255 的檢查](https://github.com/ajoe734/travel-ai-platform/pull/255/checks) 對應候選的 db-repository-tests 為準，具體 run 與結論記於交接。
+
+## 需求版本核對（VOICE-E2E-TRAVEL-01-DEV-54）
+
+原卡 `VOICE-E2E-TRAVEL-01`，基線 `10a28bf6ab9186890a0600bef825e055356f8643`。沿用 [DEV-53 的版本契約](../booking/authorization_use.md)，
+判定共用 `booking_demand_is_current`。原版組合報價不記錄需求版本，旅客改需求後仍可同意舊組合，並繼續向供應商詢價。
+
+### 契約
+
+- 受理時在案件列鎖內讀到的 `demand_revision` 寫入受理事件，再經 issue 寫入組合。報價雜湊、決策內容與批准內容都涵蓋此欄。
+- 版本前進、缺少或不是整數時一律要求重新報價，不以現行版本補值，也沒有沿用舊報價的相容分支。
+
+| 時點 | 位置 | 版本不符的結果 |
+| --- | --- | --- |
+| 受理後、報價前 | `service._issue`，在 compose 之前 | 拋出 `StaleDemandError`，不產生報價或決策。`packages.consume` 在另一個交易取消 Work、記錄原因並結清原事件，同輪其他請求照常處理 |
+| 旅客確認 | `PackageConsent.confirm`，寫入同意之前 | 409，交易回滾，決策維持 PENDING。同鍵重送由 `booking.command` 先取回原結果 |
+| 首次供應詢價 | `provider.journal` 的 check，與來源紀錄同一交易 | 不建立紀錄，不向供應商送出 |
+| PROMISED 與詢價完成 | `service._consent` | 視為沒有同意。拒絕 PROMISED，Work 不標記完成 |
+
+- `journal` 的 check 只在建立新紀錄前執行。付款、退款與刊登沒有傳入 check，行為不變。
+- `follow_up` 在同意失效後仍依原操作鍵查核已有來源紀錄的分項，並把結果寫回 Work。沒有紀錄的分項不送出。
+  報價到期也適用同一規則，原本到期後整案不再讀取，已送出的詢價會無人查核。
+- 組合已提交、事件尚未結清時改需求，只結清事件，由確認階段拒絕舊版本。
+- 來源讀值沿用同一條版鏈追加。原版每次都登記為第 1 版，同店第二份組合因唯一約束失敗，無法重新報價，也會擋住同輪後續請求。
+
+### 鎖定次序
+
+採用授權鎖、案件、Work。`process`、`_finish_inquiry` 與取消受理共用 `service.lock_work`。
+任務原建議為授權鎖、Work、案件，但下列既有路徑都先鎖案件再寫 Work，照建議次序會死結。
+
+| 路徑 | 次序 |
+| --- | --- |
+| `engine.take_over_work` | 案件、Work，沒有取授權鎖 |
+| `engine.return_work_to_ai` | 授權鎖、案件、Work |
+| `engine.validate_dispatch_preconditions` | 授權鎖、案件、Work |
+| `organization.context._take_pending` | 授權鎖、Work、案件，由授權鎖與本流程排開 |
+
+旅客確認只取授權鎖與案件鎖。來源交易只取操作鍵鎖與案件鎖。`process` 因此一律持有授權鎖，同店的組合處理會依序執行。
+
+### 重現與驗證
+
+重現提交 `888d20dccd14d549757e63e8167590eef6fcffa8` 的產品碼與基線相同。在隔離 PostgreSQL 16.2 執行新增的組合與語音案例退出 1，
+4 失敗、1 通過、0 略過。
+
+| 改版時點 | 基線結果 | 現行案例 |
+| --- | --- | --- |
+| 旅客確認前 | 確認回傳 200，寫入同意 | `test_stale_package_cannot_be_confirmed` |
+| 已同意、未詢價 | 仍向供應商送出 1 項 | `test_first_inquiry_waits_for_uncommitted_revision`、`test_sent_item_is_verified_after_revision_and_others_are_not_sent` |
+| 受理後、報價前 | 產生報價與 PENDING 決策 | `test_revision_before_quote_cancels_only_that_request` |
+
+案例位於 [test_package_demand_revision.py](../../../tests/db/full_v1_agency/test_package_demand_revision.py)，
+另以兩個連線驗證改需求與確認、改需求與首次詢價、真人接手與組合處理各兩種先後。把鎖定次序換成 Work、案件時，
+真人接手案例由 PostgreSQL 回報死結。各次命令、退出碼與同版 CI 記於本卡 PR。
+
+### 上線影響與限制
+
+- 部署前的受理事件沒有版本，下一輪會取消並要求重新報價。未確認的舊組合回 409，已同意的舊組合不再詢價。不需要 migration。
+- 已同意但過期的組合維持 RUNNING，由商家處理，本版不自動取消。
+- 僅為 DB 層與合成來源證據，不登錄為 `real_channels` 或其他外部驗收。接回位置為原卡的組合報價開發證據。

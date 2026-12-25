@@ -9,6 +9,7 @@
 3. 沿用 migration 0004 的 [quote_snapshot](../../../db/repository/fulfillment_repository.py)。本版可用於電話確認的 content 必須有 offer、service_version、source_ref、terms 非空字串，正整數 quote_revision、當前 demand_revision，以及一致的 service_date、timezone、party_size。以既有 request_hash 重算全部 content（含額外費用等巢狀欄位），核對 content_hash。quote_target 再納入租戶、案件、快照 ID、總額、幣別、精度來源及 UTC 截止時間。ENG-05 accept_order 的簡版快照缺少條款與期限，須先由正式報價來源補齊並重新播報。
 4. [voice_repository](../../../db/repository/voice_repository.py) 依序鎖通話與案件，以 append_turn 核對實際序號和回合 ID。沿用 migration 0006 的 JSONB，只有通過 consent_evidence 才寫入 confirmed_fields.consent。明示電話同意無須點擊。任一截止時間到達即失效。
 5. 執行層須從權威來源取得目前有效的 current_quote_id，在同一交易呼叫 verify_consent 並傳入租戶、案件、通話和回合 ID。只讀 ACTIVE 通話的最新回合，重新查證詞與快照，經同一判定後逐欄核對留存證據。缺證、撤回、改口、接手、後續回合或換價均不得回退舊證據。此入口不選擇最新報價。執行層仍須獨立驗證 actor、資源、參數、政策與批准，沿原業務鍵處理 UNKNOWN。
+6. 訂位確認另由 [booking_confirmation](../../../services/voice/booking.py) 核對決策。決策內容的 `demand_revision` 必須是整數，並等於證詞的 `demand_revision`。verify_consent 只證明回合、證詞與案件同版，不能證明旅客確認的報價也是同一版。版本不同、缺少或型別不符時回傳 None，須重新報價並重新播報。
 
 ## 驗收紀錄
 
@@ -24,3 +25,14 @@
 - B 於 196a1c4f83e8d60596d6b96c7a2d50165b9a8f10 的 [PG 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50068251937/job/154356601463) 執行 `pytest tests/db -v` 退出 0，139 通過，含同意 10、排序續接 2、既有語音 6，語音 0 失敗、0 略過。此版早於案件租戶顯式核對，最終版以 handoff 的同 SHA 日誌為準。
 - 未進行真實電話、STT、交易、部署或外部驗收。正式證詞來源與當前報價選擇由 FV1-VOICE 接回。
 - 文件版執行 `python3 scripts/validate_repository.py` 退出 0，12 份原檔、426 個文件連結與 5 個 JavaScript 檢查通過。
+
+## 決策版本核對（VOICE-E2E-TRAVEL-01-DEV-54）
+
+原卡 `VOICE-E2E-TRAVEL-01`，基線 `10a28bf6ab9186890a0600bef825e055356f8643`。以版本 1 接單後將案件改為版本 2，再以版本 2 的 CONFIRMED 回合與證詞確認版本 1 的決策。
+
+| 情境 | 基線 | 現行案例 |
+| --- | --- | --- |
+| 新回合確認舊決策 | booking_confirmation 回傳確認證據，見重現提交 `888d20dccd14d549757e63e8167590eef6fcffa8` | test_new_turn_needs_decision_of_same_revision，涵蓋舊版、同版、缺少、文字與布林值 |
+| Gateway 提案 | 未另跑基線 | test_gateway_proposal_needs_current_decision，舊決策時 booking.propose 拒絕，沒有 customer_consent，決策維持 PENDING。同版決策通過同一檢查 |
+
+案例位於 [test_booking_confirmation.py](../../../tests/db/full_v1_voice/test_booking_confirmation.py)，命令與同版 CI 記於本卡 PR。證詞與媒體皆為合成，不登錄為 `native_voice_media` 或 `real_channels`。
