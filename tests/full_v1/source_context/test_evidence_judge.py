@@ -27,7 +27,7 @@ def sdk(output, *, status="completed"):
 
 
 def verdict(status, *supports):
-    return dict(verdict=dict(status=status, **(dict(supports=list(supports)) if status == "FOUND" else {})))
+    return dict(verdict=dict(status=status, **(dict(supports=list(supports)) if status in ("FOUND", "CONFLICT") else {})))
 
 
 def turn(client, texts=TEXTS):
@@ -61,20 +61,33 @@ def test_strict_schema_only_allows_this_rounds_numbers():
     output = create.call_args.kwargs["text"]["format"]
     assert (output["type"], output["strict"]) == ("json_schema", True)
     schema = Draft202012Validator(output["schema"])
-    for item in (verdict("FOUND", 1), verdict("FOUND", 1, 2), verdict("NO_ANSWER"), verdict("CONFLICT"),
-                 verdict("UNKNOWN")):
+    for item in (verdict("FOUND", 1), verdict("FOUND", 1, 2), verdict("NO_ANSWER"), verdict("CONFLICT", 1),
+                 verdict("CONFLICT", 1, 2), verdict("UNKNOWN")):
         assert schema.is_valid(item)
-    for item in (verdict("FOUND", 0), verdict("FOUND", 3), verdict("OTHER"),
-                 dict(verdict=dict(status="NO_ANSWER", supports=[1])), dict(verdict("NO_ANSWER"), tool="booking.propose"),
+    for item in (verdict("FOUND", 0), verdict("FOUND", 3), verdict("CONFLICT", 0), verdict("CONFLICT", 1, 3),
+                 verdict("OTHER"), dict(verdict=dict(status="CONFLICT")),
+                 dict(verdict=dict(status="NO_ANSWER", supports=[1])), dict(verdict=dict(status="UNKNOWN", supports=[1])),
+                 dict(verdict("NO_ANSWER"), tool="booking.propose"),
                  dict(verdict=dict(status="FOUND", supports=[1], chunk="改寫"))):
         assert not schema.is_valid(item)
 
 
+@pytest.mark.parametrize("supports", [(1, 2), (2, 1), (2,)])
+def test_conflict_names_its_passages_but_returns_no_citation(supports):
+    client, _ = sdk(verdict("CONFLICT", *supports))
+    result = turn(client)["result"]
+    assert (result["status"], result["citations"]) == ("CONFLICT", [])
+    evidence = dict(citations=[dict(chunk=text) for text in TEXTS])
+    assert EvidenceJudge(client, "synthetic", 5.0)("問題", evidence) == EvidenceVerdict("CONFLICT", supports)
+
+
 @pytest.mark.parametrize("output,status", [
-    (verdict("FOUND"), "completed"), (verdict("FOUND", 3), "completed"), (verdict("FOUND", 0), "completed"),
-    (verdict("FOUND", 1, 1), "completed"), (verdict("FOUND", "1"), "completed"), (verdict("FOUND", True), "completed"),
-    (verdict("FOUND", 1.0), "completed"), (verdict("OTHER"), "completed"), (dict(status="FOUND"), "completed"),
-    (dict(verdict=dict(status="FOUND")), "completed"), (dict(verdict=dict(status="CONFLICT", supports=[1])), "completed"),
+    *((verdict(name, *numbers), "completed") for name in ("FOUND", "CONFLICT")
+      for numbers in ((), (3,), (0,), (1, 1), ("1",), (True,), (1.0,))),
+    (verdict("OTHER"), "completed"), (dict(status="FOUND"), "completed"),
+    (dict(verdict=dict(status="FOUND")), "completed"), (dict(verdict=dict(status="CONFLICT")), "completed"),
+    (dict(verdict=dict(status="NO_ANSWER", supports=[1])), "completed"),
+    (dict(verdict=dict(status="UNKNOWN", supports=[1])), "completed"),
     ([], "completed"), ("null", "completed"), ("", "completed"), ("可以回答", "completed"),
     (verdict("FOUND", 2), "incomplete"), (verdict("FOUND", 2), "failed"),
 ])

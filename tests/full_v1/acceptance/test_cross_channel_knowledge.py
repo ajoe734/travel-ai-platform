@@ -265,7 +265,7 @@ def _text_turn(monkeypatch, access, connector, judge):
 
 
 @pytest.mark.parametrize("verdict,kept", [
-    (("FOUND", 2), ["入住時間為下午三點。"]), (("NO_ANSWER",), []), (("CONFLICT",), []), (("UNKNOWN",), [])])
+    (("FOUND", 2), ["入住時間為下午三點。"]), (("NO_ANSWER",), []), (("CONFLICT", 1, 2), []), (("UNKNOWN",), [])])
 def test_text_and_voice_report_the_same_verdict(monkeypatch, verdict, kept):
     """片段都已通過來源核對，結論仍取決於整組片段能否回答問題。"""
     results = {}

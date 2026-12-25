@@ -79,7 +79,7 @@ def test_http_citations(stores, app_database_url):
     assert call(app, "POST", path + "turn", body=dict(session_id=sid))[0] == 403
     assert not retrieval.transport.requests
     revoked = False
-    for verdict in (("NO_ANSWER",), ("CONFLICT",), ("UNKNOWN",)):
+    for verdict in (("NO_ANSWER",), ("CONFLICT", 1, 2), ("UNKNOWN",)):
         status, result, _ = call(app, "POST", path + "turn", body=dict(session_id=sid))
         assert (status, result) == (200, dict(status=verdict[0], tool="knowledge.search"))
     assert call(app, "GET", path + "citations")[:2] == (200, {"citations": []})

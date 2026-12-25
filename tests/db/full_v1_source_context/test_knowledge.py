@@ -107,7 +107,7 @@ def test_work_verdict_runs_outside_transactions_and_rechecks_source(stores):
             withdrawn.append(governance.withdraw(ctx, source, "internal_note", revision=revision, reason="synthetic"))
 
     assert ask(EvidenceVerdict("NO_ANSWER")) == ("NO_ANSWER", 0)
-    assert ask(EvidenceVerdict("CONFLICT")) == ("CONFLICT", 0)
+    assert ask(EvidenceVerdict("CONFLICT", (1,))) == ("CONFLICT", 0)
     assert ask(EvidenceVerdict("FOUND", (1,))) == ("FOUND", 1)
     assert ask(EvidenceVerdict("FOUND", (1,)), withdraw) == ("UNKNOWN", 0)
     assert len(withdrawn) == 1 and states == ["IDLE"] * 4

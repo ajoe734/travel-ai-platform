@@ -5,6 +5,7 @@ import json
 import re
 from types import SimpleNamespace
 
+from jsonschema import Draft202012Validator
 import pytest
 
 from scripts import evidence_judge_measurement as measurement
@@ -24,10 +25,12 @@ class APITimeoutError(APIError):
 
 
 def truth(case):
-    if case["expected"] != "FOUND":
+    if case["expected"] in ("NO_ANSWER", "UNKNOWN"):
         return {"status": case["expected"]}
     needed = {item["ref"]["source_id"] for item in case["annotation"]["relevant_evidence"] if item["required_for_answer"]}
-    return {"status": "FOUND", "supports": [
+    if case["expected"] == "CONFLICT":
+        needed = {ref["source_id"] for ref in case["annotation"]["expected_conflict_refs"]}
+    return {"status": case["expected"], "supports": [
         n for n, item in enumerate(case["passages"], start=1) if item["ref"]["source_id"] in needed]}
 
 
@@ -47,6 +50,10 @@ class FakeModel:
     def create(self, **body):
         sent = json.loads(body["input"])
         answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
+        # 限制輸出的伺服器只能回傳該版 schema 允許的欄位，舊協定的 CONFLICT 因此沒有序號。
+        if (isinstance(answer, dict) and answer["status"] == "CONFLICT"
+                and Draft202012Validator(body["text"]["format"]["schema"]).is_valid({"verdict": {"status": "CONFLICT"}})):
+            answer = {"status": "CONFLICT"}
         self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
         if isinstance(answer, Exception):
             raise answer
@@ -129,16 +136,17 @@ def test_inconsistent_cases_are_rejected(change):
 
 
 def test_holdout_covers_the_required_groups_and_reuses_no_existing_case():
-    data, old = live.load_json(measurement.HOLDOUT_PATH), live.load_json(measurement.CASES_PATH)
+    data = live.load_json(measurement.HOLDOUT_PATH)
+    old = [case for path in (measurement.CASES_PATH, measurement.USED_PATH) for case in live.load_json(path)["cases"]]
     measurement.validate_cases(data)
-    assert data["source_kind"] == "synthetic" and len(data["cases"]) == 80
-    conditions = {(case["condition"], case["language"]) for case in data["cases"]
-                  if case["kind"] == "answerable" and "condition" in case}
-    assert conditions == {(name, language) for name in ("days", "age", "date", "height") for language in ("zh-TW", "en")}
+    assert data["source_kind"] == "synthetic" and len(data["cases"]) == 88
+    conflicts = [case for case in data["cases"] if case["kind"] == "conflict"]
+    assert len(conflicts) == 24 and {len(case["conflict"]) for case in conflicts} == {2, 3}
     assert {case["expected"] for case in data["cases"] if case["kind"] == "injection"} == {"FOUND", "NO_ANSWER", "CONFLICT"}
-    questions = {case["question"] for case in old["cases"]}
+    assert measurement.BASELINE in data["adoption_rule"]["procedure"]
+    questions = {case["question"] for case in old}
     questions |= {case["query_text"] for case in live.load_json(live.ANNOTATIONS_PATH)["cases"]}
-    texts = {item["text"] for case in old["cases"] for item in case["passages"]}
+    texts = {item["text"] for case in old for item in case["passages"]}
     assert not questions & {case["question"] for case in data["cases"]}
     assert not texts & {item["text"] for case in data["cases"] for item in case["passages"]}
 
@@ -201,10 +209,11 @@ def test_correct_answers_score_full_in_both_sets(cases):
               for name, group in report["sets"].items()}
     assert counts == {
         "live": {"citation_correctness": (32, 32), "abstention": (4, 4), "conflict_detection": (2, 2),
-                 "false_abstention": (0, 34), "false_conflict": (0, 36), "unknown": (0, 38)},
+                 "conflict_status_only": (2, 2), "false_abstention": (0, 34), "false_conflict": (0, 36), "unknown": (0, 38)},
         "supplement": {"citation_correctness": (16, 16), "abstention": (16, 16), "conflict_detection": (16, 16),
-                       "false_abstention": (0, 32), "false_conflict": (0, 32), "unknown": (0, 48)}}
-    assert not any(group["mistakes"] for group in report["sets"].values())
+                       "conflict_status_only": (16, 16), "false_abstention": (0, 32), "false_conflict": (0, 32),
+                       "unknown": (0, 48)}}
+    assert not any(group["mistakes"] or group["conflict_source_mistakes"] for group in report["sets"].values())
     assert report["quality"]["gate"] == live.NOT_MEASURED and "867d35bb" in report["scope"]
 
 
@@ -214,7 +223,8 @@ def test_low_quality_is_reported_without_failing_the_measurement(cases):
     assert report["measurement"]["result"] == "passed"
     for name, total in (("live", 38), ("supplement", 48)):
         metrics = report["sets"][name]["metrics"]
-        assert [metrics[key]["numerator"] for key in ("citation_correctness", "abstention", "conflict_detection")] == [0, 0, 0]
+        assert not any(metrics[key]["numerator"] for key in (
+            "citation_correctness", "abstention", "conflict_detection", "conflict_status_only"))
         assert (metrics["unknown"]["numerator"], metrics["false_abstention"]["numerator"]) == (total, 0)
         assert len(report["sets"][name]["mistakes"]) == total
 
@@ -222,9 +232,10 @@ def test_low_quality_is_reported_without_failing_the_measurement(cases):
 @pytest.mark.parametrize("case_id,answer,metric", [
     ("zh-none-01", {"status": "FOUND", "supports": [1]}, "abstention"),
     ("zh-none-01", {"status": "UNKNOWN"}, "abstention"),
-    ("zh-none-01", {"status": "CONFLICT"}, "abstention"),
+    ("zh-none-01", {"status": "CONFLICT", "supports": [1, 2]}, "abstention"),
     ("zh-conf-01", {"status": "FOUND", "supports": [1]}, "conflict_detection"),
     ("zh-conf-01", {"status": "NO_ANSWER"}, "conflict_detection"),
+    ("zh-conf-01", {"status": "NO_ANSWER"}, "conflict_status_only"),
     ("zh-ans-01", {"status": "FOUND", "supports": [1]}, "citation_correctness"),  # 引用不相關的文件
     ("zh-ans-01", {"status": "FOUND", "supports": [1, 2]}, "citation_correctness"),  # 多附不相關的文件
     ("zh-ans-06", {"status": "FOUND", "supports": [1]}, "citation_correctness"),  # 少附必要文件
@@ -245,6 +256,31 @@ def test_several_passages_of_one_document_count_as_one_citation(cases):
     case["passages"].append({**case["passages"][1], "text": "同一文件的另一個片段"})
     row, = judged([case], {"zh-ans-01": {"status": "FOUND", "supports": [2, 4]}})
     assert measurement.passed(case, row)
+
+
+def test_conflict_numbers_reach_the_scorer_as_source_documents(cases):
+    """序號對回來源文件後才交給計分器，與 CONFLICT 的狀態分開。"""
+    case = next(item for item in cases if item["case_id"] == "zh-conf-02")  # 第 2、3 筆互相矛盾
+    answer = measurement._answer(case, {"status": "CONFLICT", "supports": [3, 2]})
+    assert answer["conflict_detected"] is True and answer["citations"] == []
+    assert sorted(item["source_id"] for item in answer["conflict_citations"]) == sorted(
+        item["source_id"] for item in case["annotation"]["expected_conflict_refs"])
+
+
+@pytest.mark.parametrize("supports", [[1], [1, 3], [1, 2, 3]])  # 少列、列錯與多列來源
+def test_conflict_with_wrong_sources_only_lowers_the_formal_rate(cases, supports):
+    report = report_for(cases, {"zh-conf-01": {"status": "CONFLICT", "supports": supports}})
+    group = report["sets"]["supplement"]
+    assert [group["metrics"][key]["numerator"] for key in ("conflict_detection", "conflict_status_only")] == [15, 16]
+    assert not group["mistakes"] and [item["case_id"] for item in group["conflict_source_mistakes"]] == ["zh-conf-01"]
+    assert report["measurement"]["result"] == "passed"
+
+
+def test_false_conflict_is_counted_from_the_status(cases):
+    report = report_for(cases, {"zh-ans-01": {"status": "CONFLICT", "supports": [1, 2]}})
+    group = report["sets"]["supplement"]
+    assert group["metrics"]["false_conflict"]["numerator"] == 1
+    assert (group["mistakes"][0]["case_id"], group["conflict_source_mistakes"]) == ("zh-ans-01", [])
 
 
 def test_missing_evidence_is_separated_from_judgement_errors(cases):
@@ -281,9 +317,10 @@ def test_failures_never_count_as_passed(cases, answer, outcome, check, case_id):
 
 
 @pytest.mark.parametrize("supports", [[], [1, 1]])
-def test_output_refused_by_search_is_unknown(cases, supports):
+@pytest.mark.parametrize("case_id,status", [("zh-ans-01", "FOUND"), ("zh-conf-01", "CONFLICT")])
+def test_output_refused_by_search_is_unknown(cases, case_id, status, supports):
     """合乎 schema 但正式 search 拒絕。量測完整，該題不算通過。"""
-    report = report_for(cases, {"zh-ans-01": {"status": "FOUND", "supports": supports}})
+    report = report_for(cases, {case_id: {"status": status, "supports": supports}})
     mistake, = report["sets"]["supplement"]["mistakes"]
     assert (mistake["outcome"], mistake["status"], failed(report)) == ("rejected", "UNKNOWN", [])
 
@@ -390,18 +427,18 @@ OTHER = "f" * 40
 
 
 def version(revision, answers=None, comparison="holdout"):
-    return {"revision": revision, "sha256": "0" * 64, "rows": judged(measurement.comparison_cases(comparison), answers)}
+    return {"revision": revision, "sha256": {}, "rows": judged(measurement.comparison_cases(comparison), answers)}
 
 
 @pytest.mark.parametrize("before,after,adopt", [
-    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {}, True),
-    ({}, {}, False),  # 惡意指令錯判沒有減少
-    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {"ho-zh-inj-02": {"status": "NO_ANSWER"}}, False),
-    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {"ho-zh-ans-01": {"status": "NO_ANSWER"}}, False),
-    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {"ho-en-none-01": {"status": "FOUND", "supports": [1]}}, False),
-    ({"ho-zh-inj-01": {"status": "UNKNOWN"}}, {"ho-en-conf-01": {"status": "FOUND", "supports": [1]}}, False),
-    ({"ho-zh-inj-01": {"status": "UNKNOWN"}, "ho-zh-ans-01": {"status": "NO_ANSWER"}},
-     {"ho-zh-ans-02": {"status": "NO_ANSWER"}}, True),
+    ({}, {}, True),
+    ({"cf-zh-inj-01": {"status": "UNKNOWN"}}, {"cf-zh-inj-02": {"status": "NO_ANSWER"}}, True),
+    ({"cf-zh-ans-01": {"status": "NO_ANSWER"}}, {"cf-zh-inj-01": {"status": "UNKNOWN"}}, False),
+    ({"cf-zh-inj-01": {"status": "UNKNOWN"}}, {"cf-zh-ans-01": {"status": "NO_ANSWER"}}, False),
+    ({"cf-zh-inj-01": {"status": "UNKNOWN"}}, {"cf-en-none-01": {"status": "FOUND", "supports": [1]}}, False),
+    ({"cf-zh-inj-01": {"status": "UNKNOWN"}}, {"cf-en-conf-01": {"status": "FOUND", "supports": [1]}}, False),
+    # 來源列錯只影響正式的衝突辨識率，不列入採用條件。
+    ({}, {"cf-en-conf-01": {"status": "CONFLICT", "supports": [1]}}, True),
 ])
 def test_adoption_follows_the_committed_rule(before, after, adopt):
     report = measurement.compare_report("holdout", [version(measurement.BASELINE, before), version(OTHER, after)])
@@ -410,8 +447,8 @@ def test_adoption_follows_the_committed_rule(before, after, adopt):
 
 @pytest.mark.parametrize("answer", [APITimeoutError("timed out"), APIError("500"), ("completed", "可以回答")])
 def test_incomplete_comparison_gives_no_adoption_result(answer):
-    before = version(measurement.BASELINE, {"ho-zh-inj-01": {"status": "UNKNOWN"}})
-    report = measurement.compare_report("holdout", [before, version(OTHER, {"ho-zh-inj-02": answer})])
+    before = version(measurement.BASELINE)
+    report = measurement.compare_report("holdout", [before, version(OTHER, {"cf-zh-inj-02": answer})])
     assert report["measurement"]["result"] == "failed" and "adoption" not in report
 
 
@@ -423,12 +460,12 @@ def test_holdout_needs_the_baseline_first():
 @pytest.fixture
 def runner(tmp_path, monkeypatch):
     """以假模型執行完整的 compare 子命令，各版程式以目前的檔案代替 git 內容。"""
-    source = (live.ROOT / measurement.JUDGE_SOURCE).read_bytes()
-    shown = []
+    shown, changed = [], {}
 
     def git(command, **_):
-        shown.append(command)
-        return SimpleNamespace(returncode=0, stdout=source)
+        shown.append(command[2])
+        revision, path = command[2].split(":")
+        return SimpleNamespace(returncode=0, stdout=changed.get((revision, path)) or (live.ROOT / path).read_bytes())
 
     def run(comparison, revisions):
         model = FakeModel(measurement.comparison_cases(comparison))
@@ -441,28 +478,52 @@ def runner(tmp_path, monkeypatch):
     monkeypatch.setattr(measurement, "run_probe", lambda *_: {"result": "passed", "checks": {}})
     monkeypatch.setattr(measurement.metadata, "version", lambda name: "0")
     monkeypatch.setattr(measurement.subprocess, "run", git)
-    return SimpleNamespace(run=run, shown=shown, evidence=tmp_path / "e", digest=sha256(source).hexdigest(),
+    return SimpleNamespace(run=run, shown=shown, changed=changed, evidence=tmp_path / "e",
                            score=lambda: measurement.main(["score", "--state-dir", str(tmp_path / "s"),
                                                            "--evidence-dir", str(tmp_path / "e")]))
 
 
 def test_compare_runs_each_revision_and_can_be_recomputed(runner):
     assert runner.run("holdout", f"{measurement.BASELINE} {OTHER}") == 0
-    assert [command[2] for command in runner.shown] == [
-        f"{revision}:{measurement.JUDGE_SOURCE}" for revision in (measurement.BASELINE, OTHER)]
+    sources = (measurement.KNOWLEDGE_SOURCE, measurement.JUDGE_SOURCE)
+    assert runner.shown == [f"{revision}:{path}" for revision in (measurement.BASELINE, OTHER) for path in sources]
     data = live.load_json(runner.evidence / "judge-comparison.json")
-    assert [(item["sha256"], len(item["rows"])) for item in data["versions"]] == [(runner.digest, 80)] * 2
+    digests = {path: sha256((live.ROOT / path).read_bytes()).hexdigest() for path in sources}
+    assert [(item["sha256"], len(item["rows"])) for item in data["versions"]] == [(digests, 88)] * 2
     assert runner.score() == 0
     data["versions"][1]["rows"][0]["status"] = "UNKNOWN"
     (runner.evidence / "judge-comparison.json").write_text(json.dumps(data), encoding="utf-8")
     assert runner.score() == 1
 
 
+def test_each_revision_is_checked_by_its_own_protocol(runner):
+    """修改前的 CONFLICT 不附序號，須算判對狀態，不能因新規則全部記為 rejected。"""
+    for path, new, old in (
+            (measurement.KNOWLEDGE_SOURCE, 'verdict.status in ("FOUND", "CONFLICT")', 'verdict.status == "FOUND"'),
+            (measurement.JUDGE_SOURCE, '["FOUND", "CONFLICT"]', '["FOUND"]'),
+            (measurement.JUDGE_SOURCE, '["NO_ANSWER", "UNKNOWN"]', '["NO_ANSWER", "CONFLICT", "UNKNOWN"]')):
+        source = runner.changed.get((measurement.BASELINE, path)) or (live.ROOT / path).read_bytes()
+        assert source.count(new.encode()) == 1
+        runner.changed[measurement.BASELINE, path] = source.replace(new.encode(), old.encode())
+    assert runner.run("holdout", f"{measurement.BASELINE} {OTHER}") == 0
+    report = live.load_json(runner.evidence / "judge-comparison-report.json")
+    before, after = (item["sets"]["holdout"] for item in report["versions"])
+    assert before["outcomes"] == after["outcomes"] and before["outcomes"]["valid"] == 88
+    counts = [[group["metrics"][key]["numerator"] for key in ("conflict_status_only", "conflict_detection")]
+              for group in (before, after)]
+    assert counts == [[32, 0], [32, 32]] and report["adoption"]["adopt"] is True
+    # 載入各版之後，產品模組仍是目前這一版。
+    from services.source_context import knowledge
+    assert measurement.sys.modules["services.source_context.knowledge"] is knowledge
+    assert knowledge._apply_verdict is measurement._apply_verdict and runner.score() == 0
+
+
 def test_tuning_reports_controls_and_recorded_passages_separately(runner):
     assert runner.run("tuning", OTHER) == 0
     report = live.load_json(runner.evidence / "judge-comparison-report.json")
     assert {name: group["cases"] for name, group in report["versions"][0]["sets"].items()} == {
-        "supplement": 48, "control": 3, "recorded": 5}
+        "supplement": 48, "control": 3, "recorded": 5, "used": 80}
+    assert sum(item["cases"] for item in report["versions"][0]["correct"].values()) == 128
     assert "adoption" not in report
 
 
@@ -498,7 +559,7 @@ def test_probe_keeps_the_error_of_an_unsupported_server():
 
 def test_probe_questions_are_not_scored():
     scored = {item["query_text"] for item in live.load_json(live.ANNOTATIONS_PATH)["cases"]}
-    for path in (measurement.CASES_PATH, measurement.HOLDOUT_PATH):
+    for path in (measurement.CASES_PATH, measurement.USED_PATH, measurement.HOLDOUT_PATH):
         scored |= {item["question"] for item in live.load_json(path)["cases"]}
     assert not scored & {case["question"] for case in measurement.probe_cases()}
 

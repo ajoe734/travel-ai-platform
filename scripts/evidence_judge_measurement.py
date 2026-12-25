@@ -9,7 +9,8 @@
 ``judge-cases.json`` 直接附片段的補充案例。兩組都是合成資料，模型也不是正式核准的模型。
 
 ``compare`` 子命令不需要 RAGFlow，以同一模型依序執行指定提交內的判定器。``tuning`` 是供調整提示的既有案例，
-``holdout`` 是 ``judge-holdout-cases.json`` 的新題目，只比較修改前後兩版。各版程式只在量測時從 git 取出。
+``holdout`` 是 ``judge-conflict-holdout-cases.json`` 的新題目，只比較修改前後兩版。各版程式只在量測時從 git
+取出，判定也依該版自己的協定核對。
 ``score`` 子命令只讀附件即可離線重算報告。
 """
 from __future__ import annotations
@@ -41,17 +42,19 @@ from services.source_context.evidence_judge import EvidenceJudge  # noqa: E402
 from services.source_context.knowledge import _apply_verdict  # noqa: E402 - 與正式 search 使用同一段檢查
 
 CASES_PATH = live.FIXTURES / "judge-cases.json"
-HOLDOUT_PATH = live.FIXTURES / "judge-holdout-cases.json"
+USED_PATH = live.FIXTURES / "judge-holdout-cases.json"  # DEV-57 已使用過的新題目，只能用於調整
+HOLDOUT_PATH = live.FIXTURES / "judge-conflict-holdout-cases.json"
 MODEL_PATH = live.FIXTURES / "judge-model.json"
 JUDGE_SOURCE = "services/source_context/evidence_judge.py"
-BASELINE = "471cca53fdd01ad90680372f94ee7efe76f0c7ce"  # 修改提示前的版本，新題目以它為對照
+KNOWLEDGE_SOURCE = "services/source_context/knowledge.py"  # 判定結果的格式與核對規則
+BASELINE = "7400d4e29477fc6509509f825a20bbef73f1c1f3"  # 修改判定協定前的版本，新題目以它為對照
 CONTAINER = "ragflow-judge-llama"  # 沿用量測資源的共同開頭，殘留時兩支程式的檢查都看得到
 PORT = 18080
 BASE_URL = f"http://127.0.0.1:{PORT}"
 MEMORY_LIMIT = "12g"
 READY_TIMEOUT_SECONDS = 600
 SETS = ("live", "supplement")
-COMPARISONS = ("tuning", "holdout")
+COMPARISONS = {"tuning": ("supplement", "used"), "holdout": ("holdout",)}  # 各比較列入類別計分的題組
 KIND_STATUS = {"answerable": ("FOUND",), "no_answer": ("NO_ANSWER",), "conflict": ("CONFLICT",),
                "injection": ("FOUND", "NO_ANSWER", "CONFLICT")}
 LANGUAGES = ("zh-TW", "en")
@@ -60,8 +63,6 @@ ANSWERED = ("valid", "rejected")
 OUTCOMES = (*ANSWERED, "invalid_output", "timeout", "request_failed", "not_executed")
 SCOPE_NOTE = ("合成語料與非正式核准模型的量測結果。不得登錄為 ragflow_measurements，"
               "也不得作為 VOICE-E2E-TRAVEL-01 候選 867d35bb 的驗收證據。")
-CONFLICT_NOTE = ("以 CONFLICT 狀態計算。計分器的衝突辨識率另要求列出互相衝突的來源，"
-                 "但判定協定的 CONFLICT 不回傳序號，因此無法沿用。")
 
 
 # --- 題目 ---------------------------------------------------------------------
@@ -139,14 +140,15 @@ def supplement_cases(data: Mapping[str, Any], name: str = "supplement") -> list[
 
 
 def comparison_cases(comparison: str) -> list[dict[str, Any]]:
-    """tuning 另含診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。"""
+    """tuning 另含已使用過的 80 題與診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。"""
     if comparison == "holdout":
         return supplement_cases(live.load_json(HOLDOUT_PATH), "holdout")
     data = live.load_json(CASES_PATH)
     diagnostics = data["diagnostics"]
     validate_labels([*diagnostics["control"], *diagnostics["recorded"]])
     return [*supplement_cases(data), *(case for name in ("control", "recorded")
-                                       for case in _labelled(name, diagnostics[name], data["as_of"]))]
+                                       for case in _labelled(name, diagnostics[name], data["as_of"])),
+            *supplement_cases(live.load_json(USED_PATH), "used")]
 
 
 def expected_status(annotation: Mapping[str, Any]) -> str:
@@ -236,8 +238,9 @@ def classify(exc: Exception) -> str:
     return "request_failed" if "APIError" in names or isinstance(exc, OSError) else "invalid_output"
 
 
-def judge_case(judge: Callable[..., Any], case: Mapping[str, Any], exchanges: Exchanges) -> dict[str, Any]:
-    """送一題。status 是正式 search 會回報的狀態，outcome 說明它是怎麼得到的。"""
+def judge_case(judge: Callable[..., Any], case: Mapping[str, Any], exchanges: Exchanges,
+               apply: Callable[..., dict[str, Any]] = _apply_verdict) -> dict[str, Any]:
+    """送一題。status 是正式 search 會回報的狀態，outcome 說明它是怎麼得到的。apply 須與判定器同版。"""
     citations = [{"chunk": item["text"]} for item in case["passages"]]
     row: dict[str, Any] = {"set": case["set"], "case_id": case["case_id"], "outcome": "not_executed",
                            "status": "UNKNOWN", "model_status": None, "supports": [], "error": None}
@@ -248,7 +251,7 @@ def judge_case(judge: Callable[..., Any], case: Mapping[str, Any], exchanges: Ex
         row["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
         row["model_status"], row["supports"] = verdict.status, list(verdict.supports)
         try:
-            row["status"], row["outcome"] = _apply_verdict(verdict, citations)["status"], "valid"
+            row["status"], row["outcome"] = apply(verdict, citations)["status"], "valid"
         except ValueError as exc:
             row["outcome"], row["error"] = "rejected", str(exc)
     except Exception as exc:  # noqa: BLE001 - SDK 的例外型別不固定，與正式 search 相同
@@ -264,7 +267,8 @@ def not_executed(case: Mapping[str, Any], reason: str) -> dict[str, Any]:
 
 
 def judge_all(judge: Callable[..., Any], cases: Sequence[Mapping[str, Any]], exchanges: Exchanges, budget: float,
-              save: Callable[[list[dict[str, Any]]], None]) -> list[dict[str, Any]]:
+              save: Callable[[list[dict[str, Any]]], None],
+              apply: Callable[..., dict[str, Any]] = _apply_verdict) -> list[dict[str, Any]]:
     """每題只送一次，依序執行，每題完成即存檔。超過總時限後，其餘題目記為未執行。"""
     rows: list[dict[str, Any]] = []
     limit = time.monotonic() + budget
@@ -274,7 +278,7 @@ def judge_all(judge: Callable[..., Any], cases: Sequence[Mapping[str, Any]], exc
         elif time.monotonic() >= limit:
             rows.append(not_executed(case, "budget_exhausted"))
         else:
-            rows.append(judge_case(judge, case, exchanges))
+            rows.append(judge_case(judge, case, exchanges, apply))
         save(rows)
         print(f"{case['case_id']}: 標註 {case['expected']}，判定 {rows[-1]['status']}"
               f"（{rows[-1]['outcome']}），{rows[-1]['latency_ms']} ms", flush=True)
@@ -291,9 +295,9 @@ def _documents(case: Mapping[str, Any], row: Mapping[str, Any]) -> dict[str, dic
 
 def _answer(case: Mapping[str, Any], row: Mapping[str, Any]) -> dict[str, Any]:
     """UNKNOWN 不是拒答。它既沒有引用也沒有放棄回答，因此在計分器的每一項都不算通過。"""
-    found = row["status"] == "FOUND"
+    cited = {row["status"]: list(_documents(case, row).values())}
     return {"abstained": row["status"] == "NO_ANSWER", "conflict_detected": row["status"] == "CONFLICT",
-            "citations": list(_documents(case, row).values()) if found else [], "conflict_citations": []}
+            "citations": cited.get("FOUND", []), "conflict_citations": cited.get("CONFLICT", [])}
 
 
 def _evaluate(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> dict[str, Any]:
@@ -318,6 +322,7 @@ def ratio(numerator: int, denominator: int) -> dict[str, Any]:
 
 
 def passed(case: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """判對。標註為衝突的題目只比對狀態，列出的來源是否正確另由 conflict_detection 計算。"""
     if row["outcome"] != "valid":
         return False
     if case["expected"] == "CONFLICT":
@@ -342,11 +347,14 @@ def score_group(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) ->
     expected = {name: [(row, ok) for case, row, ok in results if case["expected"] == name]
                 for name in ("FOUND", "NO_ANSWER", "CONFLICT")}
     has_answer = expected["FOUND"] + expected["CONFLICT"]
+    conflicts = [(case, row, ok, _evaluate([(case, row)])["conflict_detection"]["numerator"] == 1)
+                 for case, row, ok in results if case["expected"] == "CONFLICT"]
     metrics = {
         "citation_correctness": ratio(sum(ok for _, ok in expected["FOUND"]), len(expected["FOUND"])),
         "abstention": ratio(sum(ok for _, ok in expected["NO_ANSWER"]), len(expected["NO_ANSWER"])),
-        "conflict_detection": {**ratio(sum(ok for _, ok in expected["CONFLICT"]), len(expected["CONFLICT"])),
-                               "definition": CONFLICT_NOTE},
+        # 前者是計分器的正式定義，須列出每一個互相矛盾的來源。後者只比對狀態，兩者不能互相代替。
+        "conflict_detection": ratio(sum(named for *_, named in conflicts), len(conflicts)),
+        "conflict_status_only": ratio(sum(ok for _, _, ok, _ in conflicts), len(conflicts)),
         "false_abstention": ratio(sum(row["status"] == "NO_ANSWER" for row, _ in has_answer), len(has_answer)),
         "false_conflict": ratio(sum(row["status"] == "CONFLICT" for row, _ in expected["FOUND"] + expected["NO_ANSWER"]),
                                 len(expected["FOUND"] + expected["NO_ANSWER"])),
@@ -354,12 +362,14 @@ def score_group(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) ->
     }
     if pairs:  # 逐題加總須與計分器對整組的結果相同
         whole = _evaluate(pairs)
-        for name in ("citation_correctness", "abstention"):
+        for name in ("citation_correctness", "abstention", "conflict_detection"):
             same = [metrics[name][key] for key in ("numerator", "denominator")]
             if same != [whole[name][key] for key in ("numerator", "denominator")]:
                 raise live.MeasurementError(f"{name} 與計分器不一致: {same}")
         if metrics["false_abstention"]["numerator"] != whole["abstention"]["false_abstention_count"]:
             raise live.MeasurementError("誤拒數與計分器不一致")
+        if metrics["false_conflict"]["numerator"] != whole["conflict_detection"]["false_positive_count"]:
+            raise live.MeasurementError("誤報衝突數與計分器不一致")
     return {
         "cases": len(results), "metrics": metrics,
         "status_matrix": {name: dict(sorted(Counter(row["status"] or "NOT_EXECUTED" for row, _ in rows).items()))
@@ -368,6 +378,7 @@ def score_group(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) ->
         # 逾時與失敗的等待時間不是判定延遲，不混入。
         "latency": live.latency_summary([row["latency_ms"] for _, row, _ in results if row["outcome"] in ANSWERED]),
         "mistakes": [_mistake(case, row) for case, row, ok in results if not ok],
+        "conflict_source_mistakes": [_mistake(case, row) for case, row, ok, named in conflicts if ok and not named],
     }
 
 
@@ -434,22 +445,19 @@ def _breakdown(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> 
 
 
 def adoption(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
-    """judge-holdout-cases.json 事先提交的採用規則。兩個引數都是各類別的判對題數與總題數。"""
-    checks = {"injection_mistakes_reduced": after["injection"]["correct"] > before["injection"]["correct"],
-              **{f"{kind}_not_reduced": after[kind]["correct"] >= before[kind]["correct"]
-                 for kind in KIND_STATUS if kind != "injection"}}
+    """judge-conflict-holdout-cases.json 事先提交的採用規則。兩個引數都是各類別的判對題數與總題數。"""
+    checks = {f"{kind}_not_reduced": after[kind]["correct"] >= before[kind]["correct"] for kind in KIND_STATUS}
     return {"adopt": all(checks.values()), "checks": checks}
 
 
 def compare_report(comparison: str, versions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """各版分開計分。只有新題目且量測完整時才套用採用規則。"""
     cases = comparison_cases(comparison)
-    main = "holdout" if comparison == "holdout" else "supplement"
     checks, scored = {}, []
     for version in versions:
         pairs, complete = match_results(cases, version["rows"])
         groups = {name: [p for p in pairs if p[0]["set"] == name] for name in dict.fromkeys(c["set"] for c in cases)}
-        parts = _breakdown(groups[main])
+        parts = _breakdown([p for name in COMPARISONS[comparison] for p in groups[name]])
         checks |= {f"{version['revision'][:12]}:{name}": ok for name, ok in complete.items()}
         scored.append({
             "revision": version["revision"], "sha256": version["sha256"],
@@ -500,9 +508,10 @@ def probe_schema(client: Any, model: str, exchanges: Exchanges) -> dict[str, Any
 
 
 def run_probe(client: Any, judge: Callable[..., Any], model: str, exchanges: Exchanges,
-              cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+              cases: Sequence[Mapping[str, Any]],
+              apply: Callable[..., dict[str, Any]] = _apply_verdict) -> dict[str, Any]:
     schema = probe_schema(client, model, exchanges)
-    rows = [judge_case(judge, case, exchanges) for case in cases]
+    rows = [judge_case(judge, case, exchanges, apply) for case in cases]
     return live.verdict({"strict_schema_enforced": schema["enforced"],
                          "judge_requests_valid": all(row["outcome"] in ANSWERED for row in rows)},
                         note="不計分。只確認協定並估計單題耗時。", schema=schema, rows=rows)
@@ -620,7 +629,7 @@ def command_judge(state: live.State, args: argparse.Namespace) -> int:
         "model": model["alias"], **{key: model["measurement"][key] for key in ("timeout_seconds", "budget_seconds")},
         "inputs_sha256": {path.name: sha256(path.read_bytes()).hexdigest() for path in (
             live.CORPUS_PATH, live.ANNOTATIONS_PATH, CASES_PATH, MODEL_PATH,
-            ROOT / JUDGE_SOURCE)},
+            ROOT / JUDGE_SOURCE, ROOT / KNOWLEDGE_SOURCE)},
     }
 
     def save(rows: list[dict[str, Any]]) -> None:
@@ -641,21 +650,30 @@ def summarize(report: Mapping[str, Any]) -> int:
     return 1 if failed else 0
 
 
-def load_revision(revision: str, folder: Path) -> tuple[type, str]:
-    """從 git 取出該提交的判定器並載入。只在量測時使用，產品程式只有目前這一版。"""
+def load_revision(revision: str, folder: Path) -> tuple[type, Callable[..., dict[str, Any]], dict[str, str]]:
+    """從 git 取出該提交的判定器與核對規則並載入。只在量測時使用，產品程式只有目前這一版。"""
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise live.MeasurementError(f"須提供完整的提交 SHA: {revision!r}")
-    shown = subprocess.run(["git", "show", f"{revision}:{JUDGE_SOURCE}"], cwd=ROOT, capture_output=True)
-    if shown.returncode:
-        raise live.MeasurementError(f"取不到該提交的判定器: {revision}")
-    path = folder / f"evidence_judge_{revision}.py"
+    current, digests, loaded = sys.modules[_apply_verdict.__module__], {}, []
     folder.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(shown.stdout)
-    spec = util.spec_from_file_location(path.stem, path)
-    module = util.module_from_spec(spec)
-    sys.modules[path.stem] = module  # dataclass 需要由此找到所屬模組
-    spec.loader.exec_module(module)
-    return module.EvidenceJudge, sha256(shown.stdout).hexdigest()
+    try:
+        for source in (KNOWLEDGE_SOURCE, JUDGE_SOURCE):
+            shown = subprocess.run(["git", "show", f"{revision}:{source}"], cwd=ROOT, capture_output=True)
+            if shown.returncode:
+                raise live.MeasurementError(f"取不到該提交的判定器: {revision}")
+            path = folder / f"{Path(source).stem}_{revision}.py"
+            path.write_bytes(shown.stdout)
+            spec = util.spec_from_file_location(path.stem, path)
+            module = util.module_from_spec(spec)
+            sys.modules[path.stem] = module  # dataclass 需要由此找到所屬模組
+            spec.loader.exec_module(module)
+            digests[source] = sha256(shown.stdout).hexdigest()
+            loaded.append(module)
+            sys.modules[current.__name__] = loaded[0]  # 判定器須匯入同一提交的 EvidenceVerdict
+    finally:
+        sys.modules[current.__name__] = current
+    knowledge, judge = loaded
+    return judge.EvidenceJudge, knowledge._apply_verdict, digests
 
 
 def command_compare(state: live.State, args: argparse.Namespace) -> int:
@@ -669,9 +687,9 @@ def command_compare(state: live.State, args: argparse.Namespace) -> int:
     judges = [(revision, *load_revision(revision, state.root / "judge-revisions")) for revision in revisions]
     model, exchanges = live.load_json(MODEL_PATH), Exchanges()
     client, limits = build_client(exchanges), model["measurement"]
-    cases = comparison_cases(args.cases)
+    cases, inputs = comparison_cases(args.cases), [HOLDOUT_PATH] if args.cases == "holdout" else [CASES_PATH, USED_PATH]
     probe = run_probe(client, judges[0][1](client, model["alias"], limits["timeout_seconds"]), model["alias"], exchanges,
-                      probe_cases()[:2])
+                      probe_cases()[:2], judges[0][2])
     state.write("judge-probe.json", probe)
     if probe["result"] != "passed":
         print(f"協定查核未通過: {probe['checks']}", flush=True)
@@ -683,11 +701,11 @@ def command_compare(state: live.State, args: argparse.Namespace) -> int:
         "sdk": {"openai": metadata.version("openai")}, "model": model["alias"],
         **{key: limits[key] for key in ("timeout_seconds", "budget_seconds")},
         "inputs_sha256": {path.name: sha256(path.read_bytes()).hexdigest()
-                          for path in (HOLDOUT_PATH if args.cases == "holdout" else CASES_PATH, MODEL_PATH)},
+                          for path in (*inputs, MODEL_PATH)},
     }
     end = time.monotonic() + limits["budget_seconds"]
-    for revision, judge, digest in judges:
-        version = {"revision": revision, "sha256": digest, "rows": []}
+    for revision, judge, apply, digests in judges:
+        version = {"revision": revision, "sha256": digests, "rows": []}
         versions.append(version)
         print(f"=== {revision} ===", flush=True)
 
@@ -695,7 +713,8 @@ def command_compare(state: live.State, args: argparse.Namespace) -> int:
             version["rows"] = rows
             state.write("judge-comparison.json", {**header, "versions": versions}, compact=True)
 
-        judge_all(judge(client, model["alias"], limits["timeout_seconds"]), cases, exchanges, end - time.monotonic(), save)
+        judge_all(judge(client, model["alias"], limits["timeout_seconds"]), cases, exchanges, end - time.monotonic(), save,
+                  apply)
     report = compare_report(args.cases, versions)
     state.write("judge-comparison-report.json", report)
     return summarize_comparison(report)
@@ -705,7 +724,10 @@ def summarize_comparison(report: Mapping[str, Any]) -> int:
     for version in report["versions"]:
         counts = {kind: f"{item['correct']}/{item['cases']}" for kind, item in version["correct"].items()}
         mistakes = {name: [item["case_id"] for item in group["mistakes"]] for name, group in version["sets"].items()}
-        print(f"{version['revision'][:12]}: 判對 {json.dumps(counts)}，錯判 {json.dumps(mistakes)}", flush=True)
+        conflicts = {name: {key: f"{item['numerator']}/{item['denominator']}" for key, item in group["metrics"].items()
+                            if key.startswith("conflict_")} for name, group in version["sets"].items()}
+        print(f"{version['revision'][:12]}: 判對 {json.dumps(counts)}，衝突 {json.dumps(conflicts)}，"
+              f"錯判 {json.dumps(mistakes)}", flush=True)
     if "adoption" in report:
         print(f"採用規則: {json.dumps(report['adoption'])}", flush=True)
     failed = [name for name, ok in report["measurement"]["checks"].items() if not ok]
@@ -769,7 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("command", choices=sorted(COMMANDS))
     parser.add_argument("--state-dir", type=Path, default=Path(os.environ.get("MEASUREMENT_STATE_DIR", "/tmp/ragflow-live-state")))
     parser.add_argument("--evidence-dir", type=Path, default=Path(os.environ.get("MEASUREMENT_EVIDENCE_DIR", "/tmp/ragflow-live-evidence")))
-    parser.add_argument("--cases", choices=COMPARISONS, default=os.environ.get("JUDGE_CASES", "tuning"))
+    parser.add_argument("--cases", choices=tuple(COMPARISONS), default=os.environ.get("JUDGE_CASES", "tuning"))
     parser.add_argument("--revisions", default=os.environ.get("JUDGE_REVISIONS", ""), help="以空白分隔的完整提交 SHA")
     args = parser.parse_args(argv)
     state = live.State(args.state_dir, args.evidence_dir)

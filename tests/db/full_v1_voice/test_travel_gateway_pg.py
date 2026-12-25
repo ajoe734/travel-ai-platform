@@ -637,9 +637,9 @@ def test_deadline_covers_authorization_and_database_reads(merchant_stores):
     assert (status, citations) == ("UNKNOWN", 0) and 0 < timeout <= 2.6
     assert ask(4, 300, found, delay=0.2) == ("UNKNOWN", 0, [])
     assert ask(5, 30000, found) == ("FOUND", 1, [config.timeout_seconds])
-    for index, status in enumerate(("NO_ANSWER", "CONFLICT"), 6):
-        state.judge = judged(status)
-        assert ask(index, 30000, found) == (status, 0, [config.timeout_seconds])
+    for index, verdict in enumerate((("NO_ANSWER",), ("CONFLICT", 1)), 6):
+        state.judge = judged(*verdict)
+        assert ask(index, 30000, found) == (verdict[0], 0, [config.timeout_seconds])
     # 引擎回應時截止點已過，仍重讀來源，但不送出判定。
     client = Mock()
 
