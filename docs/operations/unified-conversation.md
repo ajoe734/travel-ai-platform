@@ -216,6 +216,7 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 
 - 語音閘道的即時工具呼叫自 `DEV-FIX-2F105EA692F92339` 起受同一開關控制。**此修正不在候選 `867d35bb051211f51088048266e9557c6a30ea83` 內。** 該候選的語音提案不受停寫控制，不得宣稱語音已停寫，也不得以本修正的測試結果作為該候選的驗收證據。收證工具會將此候選的 `VOICE` 放量收據列為 `voice_gate_not_in_candidate`，處理方式見第 8 節。
 - 通話先關閉後仍可記錄轉接失敗，自 `DEV-FIX-DE5EEA8BEB3D1F41` 起生效。**此修正不在候選 `867d35bb051211f51088048266e9557c6a30ea83` 內。** 該候選遇到這種轉接會一直停在 `BLOCKED`，不得以本修正的測試結果作為該候選的驗收證據。若原卡改用含此修正的候選，七項驗收都須以新候選重新收證。
+- 報價的需求版本核對自 `VOICE-E2E-TRAVEL-01-DEV-53`（`10a28bf6`，訂位）與 `VOICE-E2E-TRAVEL-01-DEV-54`（`541bb21d`，旅行社組合與語音確認）起生效。**這兩項修正不在候選 `867d35bb051211f51088048266e9557c6a30ea83` 內。** 依候選程式碼靜態核對，旅客改需求後，訂位舊報價仍可確認、核准與派送，舊組合仍可同意並向供應商詢價，改版後的新通話輪次也仍可替舊報價記下同意。[dev `541bb21d` 的同版重驗](../verification/full-v1-evidence/release-541bb21/README.md)不得登錄為該候選的 `release_matrix` 或 `canary_recovery`，也不得登錄為 `real_channels`。是否更換固定候選由原卡決定，更換後七項驗收都須以新候選重新收證。
 - 舊旅程、訂位、工作台與發布入口不受本開關控制，依 [full-v1-recovery.md](./full-v1-recovery.md) 的既有方式停寫。
 - 登錄表的儲存、多副本同步與變更授權由部署端提供，本卡沒有管理介面。
 - 尚缺真實 LINE、Web Chat、Email 驗簽與回執，DRTS Voice Gateway、PBX、SIP、WebRTC 媒體與錄音授權，RAGFlow 實機，供應商、金流、OTA 帳號，正式環境 RPO／RTO，收集器接線，以及舊入口的現場零流量窗口。
