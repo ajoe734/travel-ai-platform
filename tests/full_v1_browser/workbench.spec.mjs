@@ -154,7 +154,8 @@ async function layoutProblems(page) {
       // 取不到字型時 canvas 會改用 10px 預設字型，量出的寬度偏小而誤判為放得下。
       if (parseFloat(pen.font.match(/[\d.]+px/)) !== parseFloat(style.fontSize)) problems.push(`${name(select)} 量不到實際字型`);
       const label = select.selectedOptions[0]?.text ?? '';
-      const room = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 16;
+      // 箭頭區以 32px 計，WebKit 實際約 23px，寧可多要求可見文字也不誤判為放得下。
+      const room = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 32;
       if (pen.measureText(label).width <= room) continue;
       for (const part of label.split(/[（）]/).filter(Boolean)) {
         if (!visibleText.includes(part)) problems.push(`${name(select)} 顯示不全且畫面沒有 ${part}`);
@@ -200,7 +201,7 @@ test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page
   const loaded = {};
   page.on('response', async response => {
     const name = new URL(response.url()).pathname.slice(1);
-    // 只讀成功的回應：WebKit 讀不到沒有本文的 404（favicon.ico 與最後一步的 README.md）。
+    // 只讀成功的回應：WebKit 讀不到沒有本文的 404（最後一步的 README.md）。
     // 正式檔案若載入失敗，會因下方的檔名清單缺項而失敗。
     if (!name.startsWith('v1/') && response.ok()) loaded[name] = response.body();
   });
