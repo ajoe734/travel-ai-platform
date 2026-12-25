@@ -1,21 +1,61 @@
 # 工作台瀏覽器模擬驗證
 
-任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）與
-`VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL），原卡 `VOICE-E2E-TRAVEL-01`。
+任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
+`VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）與 `VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
+租約衝突），原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
 
 | 工作 | `/v1` 由誰處理 | 核對重點 |
 | --- | --- | --- |
-| `workbench-browser` | [合成伺服器](../../../tests/full_v1_browser/server.mjs) | 鍵盤、焦點、重排、錯誤畫面，57 筆 |
-| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，51 筆 |
+| `workbench-browser` | [合成伺服器](../../../tests/full_v1_browser/server.mjs) | 鍵盤、焦點、重排、錯誤畫面，60 筆 |
+| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，63 筆 |
 
 這份結果不是實機、輔助科技、正式環境、真實渠道或 Google 設計審查，**不得登錄為 `real_channels`、
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
 
+## 併入 Work 的查核與租約衝突（DEV-62）
+
+- 併入 Work（`take-over`）的回應中斷後，三種瀏覽器都能查核到原操作並回到原 Thread，接著可以交還 AI。
+  `take-over` 只送出一次，資料庫只有一筆 `work.taken_over`。
+- 併入 Work、恢復 AI 前租約已變動，或同一通話已在轉接中時，頁面顯示衝突，不再登出，也沒有寫入。
+
+| 項目 | 基準（只加測試） | 修正後 |
+| --- | --- | --- |
+| 完整 SHA | `7cd6033cd10874a13d4697755ed5f37ba2da82a8` | `86fdea7ae86cfc18ca524fee6478adb89404b2ff` |
+| 執行 | [51851660194](https://github.com/ajoe734/travel-ai-platform/actions/runs/51851660194) | [51852643142](https://github.com/ajoe734/travel-ai-platform/actions/runs/51852643142) |
+| 正式 API，每種瀏覽器 | 通過 15、失敗 6 | 通過 21、失敗 0 |
+| 正式 API，合計 | 63 筆：通過 45、失敗 18、略過 0 | 63 筆：通過 63、失敗 0、略過 0 |
+| 合成 API，每種瀏覽器 | 通過 19、失敗 1 | 通過 20、失敗 0 |
+| 合成 API，合計 | 60 筆：通過 57、失敗 3、略過 0 | 60 筆：通過 60、失敗 0、略過 0 |
+
+基準的 `clients/`、`services/` 與起點 `8b1da152784dc50cc722f85ad99254063d0dad46` 完全相同。起點自己的執行
+[51850420915](https://github.com/ajoe734/travel-ai-platform/actions/runs/51850420915) 兩個工作都成功，基準的失敗都來自
+這次新增或加嚴的案例。候選本身的執行編號列在 PR。
+
+| 編號 | 內容 | 基準的實際結果 | 修正後的資料庫 |
+| --- | --- | --- | --- |
+| CUT-TAKEOVER（加嚴） | 提交後中斷，按一次重新查核回到 Thread，再交還 AI。同事以相同欄位查核為未驗證，原內容重送為 409 | 一直停在「Work 操作查核中」 | 查核後 `work.taken_over` 一筆，交還後另有 `work.returned_to_ai` 一筆 |
+| LOST-TAKEOVER | 請求沒有送達。反覆查核都顯示尚未查到與接手原因，按下再次送出後才有第二個請求，晚到的原請求為 409 | 同上，也沒有「尚未查到」 | `work.taken_over` 一筆，案件版次 1 |
+| MOVED-TAKEOVER | `take-over` 送達前，另一工作階段先交還 | 403，頁面登出 | `work.taken_over` 零筆，案件版次 0 |
+| MOVED-RETURN | `return-to-ai` 送達前，另一工作階段先完成恢復 | 403，頁面登出 | 接手與恢復各一筆，案件版次 2 |
+| TRANSFER-BUSY | 兩位員工先後對同一通話提出轉接 | 後到者 403，頁面登出 | 轉接一筆，仍為 `REQUESTED` |
+| SHAPE-01（加嚴） | 多比對新查核動作、上述 409、錯誤代碼與查核結論的值 | 新動作 404，三種衝突為 403 | 不適用 |
+| NEG-06（合成 API） | 查核暫時失敗與尚未查到都保留原因與焦點，只有真人能再送 | 停在查核中 | 不適用 |
+
+查核只看登入者本人的原事件，契約見[應用入口契約](../../../specs/full_v1/application/README.md)的 `takeover-evidence` 與
+[時間線消費契約](../../../specs/full_v1/application/timeline.md)的「續辦 Work 的查核」。正式 PostgreSQL 的回歸在
+`tests/db/full_v1_application/test_work_takeover_evidence.py`：他人、他店、錯誤 attempt 或 epoch、重複與矛盾事件都未驗證且
+不寫入，兩個相同的 `take-over` 並行時一個 200、一個 409，撤權、唯讀與他店維持原本的 403、404。
+同一 SHA 的 [51852643147](https://github.com/ajoe734/travel-ai-platform/actions/runs/51852643147) 三個工作都成功，
+資料庫測試 1487 項、其餘測試 7428 項通過，沒有失敗或略過。
+`thread_workbench_dom.test.mjs` 新增 7 項，在起點的產品碼全部失敗，修正後通過。
+
 ## 正式 API 與 PostgreSQL（DEV-61）
+
+本節是 DEV-61 當時的結果，保留原數字。狀態碼與已知限制已依 DEV-62 更新。
 
 ### 結論
 
@@ -94,8 +134,8 @@ FLOW-01 各步驟的資料庫結果，三種瀏覽器相同：
 | --- | --- | --- |
 | 標頭 | 錯誤為 `application/problem+json`，都有 `X-Trace-Id` | 一律 `application/json; charset=utf-8`，沒有 trace |
 | 冪等鍵不是標準 UUID | 400 | 接受 |
-| 轉接後的語音會話 | `TRANSFERRING`，再次轉接為 403 | 仍為 `ACTIVE`，再次轉接為 200 |
-| `take-over`、`return-to-ai` 的租約不符 | 403 | 409 |
+| 轉接後的語音會話 | `TRANSFERRING`，再次轉接為 403（DEV-62 起為 409） | 仍為 `ACTIVE`，再次轉接為 200 |
+| `take-over`、`return-to-ai` 的租約不符 | 403（DEV-62 起為 409） | 409 |
 | `status.attempts` | 物件 | 陣列 |
 | `take-over` 的 `work` | 物件 | `null` |
 | `return-to-ai` 的 `reads`、`snapshot`、`merged`、`human_current` | 有內容 | 空物件 |
@@ -125,17 +165,14 @@ Thread 的另一案，並多一通可轉接的會話，案例與斷言都不必�
 ### 防止漏跑
 
 [工作流程](../../../.github/workflows/workbench-browser.yml)的 `workbench-api-browser` 與原有工作共用同一份檢查程式，
-按「瀏覽器加案例編號」核對 51 筆。少一筆、多一筆、重複、略過、失敗或重試都使工作失敗。每次執行先確認 11 個反向檢查
+按「瀏覽器加案例編號」核對 63 筆。少一筆、多一筆、重複、略過、失敗或重試都使工作失敗。每次執行先確認 11 個反向檢查
 都以預期原因失敗：收集數為零、沒有結果、沒有結果檔、沒有資料庫、該次結果為失敗、漏跑一種瀏覽器、每案跑兩次、
 缺一個案例、多一個案例、略過與重試後通過。設定與檔名都獨立，`pytest tests` 不會收集。
 
 ### 已知限制
 
-- 併入 Work（`take-over`）的回應中斷後，正式 API 沒有可查核的結果，頁面會一直停在查核中。這是既有缺口，
-  CUT-TAKEOVER 只確認不會重送。轉接回應中斷亦同。
-- 下列情況仍回 403，頁面因此登出：轉接送出前，另一人已先提出同一通話的轉接；併入 Work 前租約又變動。前者由
-  `tests/db/full_v1_acceptance/test_transfer_attempt_http.py` 固定為 403，後者在 `services/execution/engine.py`，
-  都不在本卡範圍。
+- 轉接的回應中斷後仍沒有可查核的結果，頁面會一直停在查核中，不會重送。轉接沒有操作鍵，須另行設計。
+- 併入 Work 的結果不明時若登出或重新載入，接手原因與查核入口不會保留。資料庫仍只會成立一次。
 - 頁面以既有的同源 `fetch` 呼叫。正式部署如何帶入登入不在本卡範圍。
 
 ## 合成 API 的結論
@@ -265,7 +302,7 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 [工作流程](../../../.github/workflows/workbench-browser.yml)以單一工作 `workbench-browser` 依序安裝並執行三種瀏覽器，
 整個工作約 2 分鐘，因此沒有拆成 matrix。所有結果在同一個 artifact，以瀏覽器名稱區分。
 
-檢查程式列出 3 種瀏覽器與 19 個案例，按「瀏覽器加案例編號」逐筆核對 57 筆。少一筆、多一筆、重複、略過、失敗或
+檢查程式列出 3 種瀏覽器與 20 個案例，按「瀏覽器加案例編號」逐筆核對 60 筆。少一筆、多一筆、重複、略過、失敗或
 重試都使工作失敗。SRC-01 另核對實際啟動的瀏覽器與掛名相同。案例不重試，也不允許 `test.only`。
 
 每次執行會先確認下列 18 個反向檢查都失敗，而且失敗原因符合預期：
@@ -280,7 +317,7 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 
 焦點樣式除了核對計算樣式，還比較有無樣式時的畫面像素，並以拿掉樣式後量到 0 個變動像素作反向驗證。
 
-三套 Node 測試（DEV-61 為 144 項通過、0 失敗、0 略過）由
+三套 Node 測試（DEV-62 為 151 項通過、0 失敗、0 略過）由
 [test_client.py](../../../tests/full_v1_interaction/test_client.py) 的 `test_node_suite` 執行，任一失敗、略過或
 沒有收集到案例都使 pytest 失敗。同檔的 `test_browser_fixture_matches_projection` 以正式的
 `project_workbench_timeline()` 逐層核對合成 timeline 的欄位。
