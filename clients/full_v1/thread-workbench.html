@@ -8,13 +8,15 @@
   沒有正式視覺稿（見 specs/full_v1/application/timeline.md）：這份樣式只保證可操作、
   窄螢幕可重排、字級不以 px 鎖死（避免行動瀏覽器縮放跳動），配色與版面待設計。
   overflow-wrap:anywhere 讓沒有斷行機會的長識別碼（business_key 上限 200 字元）在卡片內換行。
-  焦點樣式沿用瀏覽器預設。重排與焦點以 Chromium 模擬驗證（docs/verification/workbench-browser/），
+  焦點框自訂顏色：WebKit 預設的淺藍框在白底只有 2.84:1，低於 3:1。
+  重排與焦點以 Chromium、Firefox 與 WebKit 模擬驗證（docs/verification/workbench-browser/），
   實機、單手操作與實際縮放仍待驗收，不在此宣稱通過。
 */
 :root{--ink:#19352f;--text:#314740;--muted:#566e60;--green:#245d48;--light:#e9f1eb;--paper:#f7f8f4;--line:#dde4dc;--amber:#946020;--amberbg:#fff5e5;--white:#fff;--radius:1rem}
 *{box-sizing:border-box}
 body{margin:0;background:var(--paper);color:var(--text);font-family:system-ui,-apple-system,"PingFang TC","Noto Sans CJK TC","Microsoft JhengHei",sans-serif;font-size:1rem;line-height:1.65;overflow-wrap:anywhere}
 button,input,textarea,select{font:inherit;font-size:1rem}
+:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
 button{cursor:pointer;border:0;background:var(--green);color:#fff;border-radius:0.5rem;padding:0.6rem 1rem;min-height:2.5rem;margin:0.25rem 0.25rem 0.25rem 0}
 h2{font-size:1.4rem;color:var(--ink)}
 h3{font-size:1rem;color:var(--ink)}

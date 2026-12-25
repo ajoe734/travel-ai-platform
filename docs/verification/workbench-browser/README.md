@@ -1,20 +1,72 @@
-# 工作台 Chromium 模擬驗證
+# 工作台瀏覽器模擬驗證
 
-任務 `VOICE-E2E-TRAVEL-01-DEV-52`，原卡 `VOICE-E2E-TRAVEL-01`。
+任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）與 `VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit），
+原卡 `VOICE-E2E-TRAVEL-01`。
 
-**證據層級是 Chromium 模擬加合成 API。** 瀏覽器在 GitHub 主機載入 repo 內正式的
+**證據層級是瀏覽器引擎模擬加合成 API。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組，`/v1` 回應由
 [測試伺服器](../../../tests/full_v1_browser/server.mjs)合成。這份結果不是實機、輔助科技、正式環境或
 Google 設計審查，**不得登錄為 `design_and_devices`、V1-AT-047 或 V1-AT-060 的實機證據**。
+WebKit 是 Playwright 自行建置的 Linux 版本，**不得稱為 Safari 或 iPhone 實測**。
 
 ## 結論
 
-- 未修改的頁面 19 項中 15 項失敗，修正後 19 項全過，沒有略過或重試。
-- 任務列出的三項假設：長識別碼溢出成立，重繪時焦點遺失成立，焦點樣式看不見**不成立**。
-  瀏覽器預設的焦點框在各步驟都看得見，因此沒有另加焦點樣式。
-- 另外查到五個問題，一併修正，見「缺陷與修正」。
+- Chromium、Firefox、WebKit 各 19 項，修正後 57 筆全過，沒有略過、重試或重複。
+- 頁面未修改時，Chromium 與 Firefox 各 19 項全過，WebKit 有 4 項失敗。原因相同：WebKit 預設焦點框太淡。
+  已在頁面自訂焦點框，斷言沒有放寬。
+- Firefox 沒有查出產品缺陷。三種瀏覽器的案例操作步驟完全相同，沒有任何案例因平台差異改用別的操作。
 
-## 受測版本與執行紀錄
+## 三種瀏覽器的執行紀錄（DEV-60）
+
+| 項目 | 基準（產品碼未改） | 修正後 |
+| --- | --- | --- |
+| 完整 SHA | `f392723b231cb549ef435dcb6722c6b9f7dfb2d8` | `f20eb3cc9536dcf451357f3ab247da4140754215` |
+| 執行 | [51830218569](https://github.com/ajoe734/travel-ai-platform/actions/runs/51830218569) | [51832044305](https://github.com/ajoe734/travel-ai-platform/actions/runs/51832044305) |
+| Chromium 161.0.8219.4（revision 1260） | 通過 19、失敗 0 | 通過 19、失敗 0 |
+| Firefox 162.0.1（revision 1589） | 通過 19、失敗 0 | 通過 19、失敗 0 |
+| WebKit 27.2（revision 2413） | 通過 15、失敗 4 | 通過 19、失敗 0 |
+| 合計 | 57 筆：通過 53、失敗 4、略過 0 | 57 筆：通過 57、失敗 0、略過 0 |
+| `thread-workbench.html` SHA-256 | `1c62ea67ce33f30962bbd68375db57a46e046757c3971bb9d4bf615cb1a960e2` | `7a0e778bba83daa066b0fde3c766bce72742e6904832adc6afe9eda29fe0bcb2` |
+| `thread-workbench.mjs` SHA-256 | `bb727c0fea14da57240b7241577567b7eb4ef1ec64203f4bfa8862bf5287a0f4` | 相同，沒有修改 |
+
+三種瀏覽器都由 lockfile 固定的 Playwright 1.66.1 安裝，在 `ubuntu-24.04` 以 headless 執行。基準的
+`clients/full_v1` 與起點 `29c31f5e` 完全相同。候選本身的執行編號列在 PR，由 `pull_request` 事件重跑同一套案例。
+
+### 失敗原因分類
+
+| 分類 | 案例 | 實際結果 | 處理 |
+| --- | --- | --- | --- |
+| 產品缺陷 | WebKit 的 KB-01、ZOOM-100、ZOOM-200、ZOOM-400 | 焦點位置都正確，焦點框也有畫出來，但顏色是 `rgb(92,156,233)`，對白底 2.84:1、對頁面底色 2.67:1。案例只計對比達 3:1 的像素，因此量到 0 | `thread-workbench.html` 加上 `:focus-visible{outline:3px solid var(--ink);outline-offset:2px}`，對白底 13.19:1、對頁面底色 12.37:1 |
+| 測試寫法 | WebKit 的 SRC-01 | 測試在最後一步請求不存在的 `/README.md`，並試圖讀取這個 404 的本文。WebKit 沒有本文可讀而回報錯誤 | 只讀取成功的回應。正式檔案若載入失敗，仍會因檔名清單缺項而失敗 |
+| 瀏覽器平台差異 | 無 | 沒有案例因此失敗 | 無 |
+
+SRC-01 的測試寫法問題出現在更早的
+[51826492856](https://github.com/ajoe734/travel-ai-platform/actions/runs/51826492856) 與
+[51827441811](https://github.com/ajoe734/travel-ai-platform/actions/runs/51827441811)。兩次都在檢查程式的反向驗證
+階段就停止，沒有跑到完整案例，不是產品結果。
+
+焦點框是 CSS 繪製結果，DOM 替身沒有樣式引擎，無法重現，因此沒有新增 `thread_workbench_dom.test.mjs` 案例。
+回歸由上列四個瀏覽器案例負責。
+
+### 逐項查過的待查方向
+
+| 方向 | 結果 |
+| --- | --- |
+| WebKit 以 Tab 移到按鈕 | Linux 版 WebKit 會停在按鈕，與另外兩種相同。macOS 與 iOS 的 Safari 有自己的鍵盤設定，沒有驗證 |
+| 焦點框樣式與像素比對 | 查出上述產品缺陷。拿掉焦點樣式後量到 0 個變動像素的反向驗證，修正後在三種瀏覽器都成立 |
+| `select` 寬度估算 | WebKit 的箭頭區約 23 px，大於原本估的 16 px。改以 32 px 計，並在量不到實際字型時判為失敗。這是收緊，修正後三種瀏覽器仍通過 |
+| `overflow-wrap` | 三種瀏覽器在 320、390、1280 px 都沒有水平捲動或裁切 |
+| `deviceScaleFactor` | 1、2、4 倍在三種瀏覽器都符合設定值 |
+| 回應中斷 | 三種瀏覽器都進入「結果尚未確認」，只能查核，沒有重送 |
+
+## Chromium 的歷史紀錄（DEV-52）
+
+本節與下方「案例」、「缺陷與修正」的基準和修正後欄位，是 DEV-52 當時只用 Chromium 的結果，保留原數字。
+
+- 未修改的頁面 19 項中 15 項失敗，修正後 19 項全過，沒有略過或重試。
+- 任務列出的三項假設：長識別碼溢出成立，重繪時焦點遺失成立，焦點樣式看不見在 Chromium **不成立**，
+  當時因此沒有另加焦點樣式。DEV-60 查出 WebKit 的預設焦點框對比不足，才加上自訂樣式。
+- 另外查到五個問題，一併修正，見「缺陷與修正」。
 
 | 項目 | 基準（產品碼未改） | 修正後 |
 | --- | --- | --- |
@@ -27,18 +79,17 @@ Google 設計審查，**不得登錄為 `design_and_devices`、V1-AT-047 或 V1-
 兩次都使用 Playwright 1.66.1 與 Chromium 161.0.8219.4（revision 1260，`ubuntu-24.04`，完整瀏覽器的
 headless 模式）。各執行的 artifact 含 `results.json` 與各寬度截圖，保存 90 天。
 
-表中的修正後 SHA 是最後一次變更受測檔案的提交，之後的提交只改文件。候選本身的執行編號列在 PR，由
-`pull_request` 事件對整個 PR 重跑同一套案例。更早的
+表中的修正後 SHA 是 DEV-52 最後一次變更受測檔案的提交。更早的
 [51675509657](https://github.com/ajoe734/travel-ai-platform/actions/runs/51675509657) 在進入案例前就因
 SRC-01 的測試寫法錯誤停止，不是產品結果。
 
 與原卡基準比對：`git diff 867d35bb051211f51088048266e9557c6a30ea83 48660d4331618f889ff168f92eaf3733ce3f03d6 -- clients/full_v1`
 
 - `application.mjs`、`forms.mjs`、`interaction.mjs` 相同。
-- `thread-workbench.html` 與 `thread-workbench.mjs` **不同**，差異就是本卡的修正。
-- `867d35bb` 與本卡起點 `d3c80871` 的 `clients/full_v1` 完全相同，所以基準結果適用於 `867d35bb`。
+- `thread-workbench.html` 與 `thread-workbench.mjs` **不同**，差異就是 DEV-52 的修正。
+- `867d35bb` 與 DEV-52 起點 `d3c80871` 的 `clients/full_v1` 完全相同，所以基準結果適用於 `867d35bb`。
 
-原卡若要沿用修正後的結果，受測候選必須含本卡修正。只含 `867d35bb` 的候選適用的是基準那一欄。
+原卡若要沿用修正後的結果，受測候選必須含 DEV-52 與 DEV-60 的修正。只含 `867d35bb` 的候選適用的是上表基準那一欄。
 
 ## 案例
 
@@ -82,13 +133,25 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 
 ## 防止漏跑
 
-[工作流程](../../../.github/workflows/workbench-browser.yml)列出 19 個必要案例。少一項、多一項、重複、略過或
-失敗都使工作失敗。每次執行會先實際確認這些情況都失敗：找不到瀏覽器、收集數為零、缺案例、沒有結果檔、
-案例標成略過。案例不重試，也不允許 `test.only`。
+[工作流程](../../../.github/workflows/workbench-browser.yml)以單一工作 `workbench-browser` 依序安裝並執行三種瀏覽器，
+整個工作約 2 分鐘，因此沒有拆成 matrix。所有結果在同一個 artifact，以瀏覽器名稱區分。
+
+檢查程式列出 3 種瀏覽器與 19 個案例，按「瀏覽器加案例編號」逐筆核對 57 筆。少一筆、多一筆、重複、略過、失敗或
+重試都使工作失敗。SRC-01 另核對實際啟動的瀏覽器與掛名相同。案例不重試，也不允許 `test.only`。
+
+每次執行會先確認下列 18 個反向檢查都失敗，而且失敗原因符合預期：
+
+| 情況 | 做法 |
+| --- | --- |
+| 收集數為零、因此沒有任何結果、沒有結果檔 | 實際執行，3 個檢查 |
+| 找不到某個瀏覽器、該筆結果為失敗、只漏跑該瀏覽器 | 三種瀏覽器各實際執行一次，9 個檢查 |
+| 每個案例跑兩次 | 以 `--repeat-each=2` 實際執行 |
+| 缺一個案例、多一個案例、多一種瀏覽器 | 以實際結果搭配不同的必要清單，3 個檢查 |
+| 只有 Firefox 略過、只有 Firefox 重試後才通過 | 改寫實際結果檔中 Firefox 那一筆，2 個檢查 |
 
 焦點樣式除了核對計算樣式，還比較有無樣式時的畫面像素，並以拿掉樣式後量到 0 個變動像素作反向驗證。
 
-三套 Node 測試由
+三套 Node 測試（DEV-60 重跑為 143 項通過、0 失敗、0 略過）由
 [test_client.py](../../../tests/full_v1_interaction/test_client.py) 的 `test_node_suite` 執行，任一失敗、略過或
 沒有收集到案例都使 pytest 失敗。同檔的 `test_browser_fixture_matches_projection` 以正式的
 `project_workbench_timeline()` 逐層核對合成 timeline 的欄位。
@@ -106,7 +169,8 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 
 ## 限制
 
-- 只有 Chromium。沒有測 Safari、Firefox、螢幕閱讀器、觸控、螢幕鍵盤或實體手機。
+- 只有 Playwright 在 Linux 上的 Chromium、Firefox 與 WebKit。沒有測 Safari、iPhone、Android、螢幕閱讀器、觸控、
+  螢幕鍵盤或實體手機。字型、表單元件外觀與鍵盤設定可能與 macOS、iOS 及 Windows 不同。
 - `/v1` 是合成回應。timeline 的欄位有自動比對，其他動作的回應依原始碼人工對照。授權、交易與渠道行為沒有
   在這裡驗證。
 - 關閉的下拉選單在窄螢幕仍只顯示一行，完整編號與時間要看同一畫面的事件或 Session 列。

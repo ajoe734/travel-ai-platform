@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | Python product、DB 與驗證依賴 | 精確版本見 `db/requirements.txt`、[environment.lock](environment.lock) 與 [CycloneDX](python.cdx.json)；CLI 在 Git 追蹤的 Python 檔執行 AST 核對 | SBOM 含每個 component 的 PURL、license 與來源；NOTICE 依各 wheel 的 METADATA／LICENSE 或 COPYING 核對。維護與回退責任見下表；尚未有 CVE 掃描、wheel hash／簽章報告。`psycopg-binary` 的 wheel 還帶原生共享物件 `libpq`、`libssl`、`libcrypto`、Kerberos 與 LDAP；其獨立版本、授權、NOTICE、來源與 SBOM 尚未取得，不能以外層 psycopg 的 LGPL 欄位推定 | 可在本機與 hosted CI 的 Python venv 使用；不等同正式部署。升退先重建 lock/SBOM、跑領域回歸；保留舊 wheel 組與資料備份，必要時替換 driver／validator。 |
 | JS／TS | 產品沒有 `package.json`、Node lockfile 或 TS build。唯一的 npm 清單是測試用的 `tests/full_v1_browser/package.json`，見下一列。產品 ESM clients `clients/full_v1/{application,forms,interaction}.mjs` 已由 `tests/full_v1/integration/session.mjs` 與 `tests/full_v1_interaction/{application,interaction.test}.mjs` 呼叫。它們使用 Node 內建 `node:test`、`node:assert/strict`、`node:readline` 與注入的原生 `fetch`，其中 Python `pytest` 在 CI 實跑互動測試。兩支 CJS 回歸另使用 `node:fs`、`node:path`、`node:vm`。本機 Node `v24.22.3`；CI runner `ubuntu-24.04` 的 Node 版本未鎖 | 平台組維護 Node 執行面；產品 clients 由 Full V1 interaction 組維護，CJS 由原型／workbench 維護。Node 本體授權／第三方條款見下表；產品沒有 npm component，也沒有 Node 第三方 SBOM、NOTICE 或 CVE 報告，且 `validate_repository.py` 只以 `node --check` 檢查五段 HTML inline script，未覆蓋 `.mjs`。工程協作檔 `tools/development-orchestrator/dashboard/*.js` 與 `tools/development-orchestrator/pi/worker-result.ts` 排除於產品 SBOM，須另依編排工具供應鏈取證 | 可在本機與 hosted CI 執行測試，不能藉此宣稱有已部署 Node runtime。新增 Node／TS 第三方依賴前須固定 lock、產出 SBOM／NOTICE 並核對授權。退出時先移除 MJS 呼叫端（`session.mjs`、`application.mjs`、`interaction.test.mjs`）與 clients，再移除 CJS callers／lock，重跑 `node --test`、pytest 互動測試與 CJS 回歸。 |
-| 瀏覽器測試（npm，只作測試依賴） | `@playwright/test`、`playwright`、`playwright-core` 皆為 1.66.1，版本與 SHA-512 固定在 [lockfile](../../../tests/full_v1_browser/package-lock.json)。瀏覽器由該版本固定為 Chromium 161.0.8219.4（revision 1260） | 三個套件皆為 Apache-2.0，隨附 NOTICE 與 ThirdPartyNotices。瀏覽器是 Google 發布的 Chrome for Testing，不是以 OSS 授權採用，其條款未逐條核對。`npm audit` 於 2026-12-25 回報 0 項已知弱點，沒有另產 SBOM | 只在 GitHub 主機的 `workbench-browser` 工作安裝與執行，不進產品、不再散布。採用理由、成本、升級與退出見[下方紀錄](#瀏覽器測試依賴的採用紀錄) |
+| 瀏覽器測試（npm，只作測試依賴） | `@playwright/test`、`playwright`、`playwright-core` 皆為 1.66.1，版本與 SHA-512 固定在 [lockfile](../../../tests/full_v1_browser/package-lock.json)。瀏覽器由該版本固定為 Chromium 161.0.8219.4（revision 1260）、Firefox 162.0.1（revision 1589）與 WebKit 27.2（revision 2413） | 三個套件皆為 Apache-2.0，隨附 NOTICE 與 ThirdPartyNotices。Chromium 是 Google 發布的 Chrome for Testing，不是以 OSS 授權採用。Firefox 與 WebKit 是 Playwright 自行建置的版本。三者條款都未逐條核對。`npm audit` 於 2026-12-25 回報 0 項已知弱點，沒有另產 SBOM | 只在 GitHub 主機的 `workbench-browser` 工作安裝與執行，不進產品、不再散布。採用理由、成本、升級與退出見[下方紀錄](#瀏覽器測試依賴的採用紀錄) |
 | 判定量測（只在手動量測安裝） | llama.cpp `b13681`、`Qwen/Qwen3-8B-GGUF` 修訂 `7c41481f`、`openai` SDK 與相依套件。版本、映像摘要與 SHA-256 固定在 [judge-model.json](../../../tests/fixtures/ragflow_live/judge-model.json) | 伺服器 MIT，模型與 SDK Apache-2.0，SDK 相依套件的授權逐一列在固定檔。沒有另產 SBOM 或 CVE 報告 | 只在 GitHub 拋棄式主機執行，不進產品、不再散布，模型不是正式核准的模型。盤點腳本只准 `scripts/evidence_judge_measurement.py` 匯入 `openai`，且固定檔的版本、授權與雜湊須完整。採用理由、成本、升級與退出見[採用紀錄](../../verification/ragflow-live/evidence-judge.md#採用紀錄oss-02) |
 | CI 容器與 OS | `.github/workflows/repository-validation.yml` 使用 `postgres:16` 與 `ubuntu-24.04`；既有基線記錄的拉取摘要是 `sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811`，workflow 仍是可變 tag，非正式 image pin | PostgreSQL License；runner 與 image 內含的 OS／傳遞套件需由正式 image SBOM／NOTICE 核對。維護責任是 DB／CI 組；既有報告只有 [FV1-REUSE 基線 hosted run](../../verification/oss/FV1-REUSE.md)，沒有本候選 image SBOM 或 CVE 報告 | 僅供 hosted test。正式映像 digest、base OS、SBOM、CVE、NOTICE、備份與演練均未取得；退出為保留邏輯匯出／WAL、停 mutation 後查核 UNKNOWN，再在已驗證舊叢集或替代 image 重建。 |
 | 模型與外部服務 | 產品的 Python／CJS 沒有模型 SDK、API key 或外部服務 client；量測專用的 `openai` 見上方判定量測列。Chatwoot、LiveKit、RAGFlow、Temporal、OpenTelemetry 及 DRTS 是規格中的候選／重用評估，詳細邊界見 [PR #27 reuse 記錄](../../verification/oss/pr27-reuse.md) | 未取得任何正式模型版本、權重／model license、provider 條款、帳號能力、服務映像 digest、NOTICE、SBOM 或 CVE 報告；維護者待採用 PR 指定 | 不可當作已接通或已授權。採用前由整合 owner 以 ADR、同負載首年 TCO、tenant 隔離、回復／退出和真實環境收據逐項補證；退出保留 Travel 的 Case／Work／operation key 與可匯出來源／設定，不讓 vendor ID 成為業務唯一識別。 |
@@ -53,18 +53,20 @@ db/migrate.py、db/repository/*、services/publication/service.py → psycopg[bi
 
 ### 瀏覽器測試依賴的採用紀錄
 
-`VOICE-E2E-TRAVEL-01-DEV-52`，依 [OSS-02](../../collaboration/backlog.md#oss-01) 記錄。
+`VOICE-E2E-TRAVEL-01-DEV-52` 採用，`VOICE-E2E-TRAVEL-01-DEV-60` 加入 Firefox 與 WebKit，套件與版本不變。依
+[OSS-02](../../collaboration/backlog.md#oss-01) 記錄。
 
 - **缺口**：既有 Node 測試使用手寫的 DOM 替身，驗不到版面、真實焦點與鍵盤。repo 內沒有可重用的瀏覽器工具。
 - **採用理由**：Playwright 能鎖定瀏覽器版本，支援鍵盤操作、viewport 與截圖。jsdom 沒有版面引擎，驗不到溢出與
   焦點樣式。Selenium 需另外管理瀏覽器與 driver 版本。沒有自建測試框架，只寫合成伺服器與案例。
-- **測試範圍**：[19 個案例](../../verification/workbench-browser/README.md)，只驗證 `clients/full_v1` 工作台。
-- **成本**：沒有授權費。每次執行約 1 至 3 分鐘 GitHub 主機時間，只在相關路徑變更時觸發。repo 目前為公開，
+- **測試範圍**：[19 個案例](../../verification/workbench-browser/README.md)在 Chromium、Firefox 與 WebKit 各執行一次，共
+  57 筆，只驗證 `clients/full_v1` 工作台。WebKit 是 Linux 版本，不是 Safari。
+- **成本**：沒有授權費。每次執行約 2 至 3 分鐘 GitHub 主機時間，只在相關路徑變更時觸發。repo 目前為公開，
   標準主機不另計費。若改為私有，會計入 Actions 分鐘數。
 - **維護**：Full V1 interaction 組。上游由 Microsoft 維護。
 - **升級**：同時更新 `package.json` 與 lockfile 的精確版本，重跑全部案例，再更新本表的瀏覽器版本。
 - **退出**：刪除 `tests/full_v1_browser`、`.github/workflows/workbench-browser.yml` 與 `test_client.py` 的
-  `test_browser_fixture_matches_projection`。產品碼沒有引用，不受影響，但會失去 Chromium 這一層證據。
+  `test_browser_fixture_matches_projection`。產品碼沒有引用，不受影響，但會失去瀏覽器引擎模擬這一層證據。
 - **復原**：還原上述檔案的前一版即可，沒有資料需要搬移。
 
 ## 授權與維護分工

@@ -12,12 +12,16 @@ export default defineConfig({
   expect: { timeout: 5_000 },
   reporter: [['list'], ['json', { outputFile: 'test-results/results.json' }]],
   use: {
-    browserName: 'chromium',
-    // 使用完整 Chromium 的 headless 模式，不用精簡的 headless shell。
-    channel: 'chromium',
     headless: true,
     locale: 'zh-TW',
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
   },
+  // 每個案例在三種瀏覽器各執行一次。project 名稱就是瀏覽器名稱，工作流程據此逐筆核對。
+  projects: [
+    // 使用完整 Chromium 的 headless 模式，不用精簡的 headless shell。
+    { name: 'chromium', use: { browserName: 'chromium', channel: 'chromium' } },
+    { name: 'firefox', use: { browserName: 'firefox' } },
+    { name: 'webkit', use: { browserName: 'webkit' } },
+  ],
 });
