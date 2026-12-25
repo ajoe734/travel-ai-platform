@@ -1622,7 +1622,8 @@ def test_supplementary_documents_stay_out_of_the_corpus(tmp_path, corpus):
         assert document["format"] in live.CONTENT_TYPES
 
     source = SimpleNamespace(mapping=SimpleNamespace(source={"id": live.source_uuid(TIMEOUT_DOCUMENT)}), revision=1,
-                             similarity=0.5, term_similarity=0.5, vector_similarity=0.5, chunk_text="x")
+                             similarity=0.5, term_similarity=0.5, vector_similarity=0.5, chunk_text="x",
+                             chunk_hash="h")
     outcome = SimpleNamespace(status="FOUND", reason_code=None, retryable=False, fallback_used=False,
                               isolation_breach=False, latency_ms=1.0, http_status=200, verified_citations=[source],
                               rejected_chunks=[])
