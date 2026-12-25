@@ -276,13 +276,12 @@ export class Interaction {
     return this.#load(this.#state.route);
   }
 
-  // 某些群組（例如 work 的 take-over／return-to-ai）伺服器沒有任何欄位能回報「這次動作到底有
-  // 沒有生效」（見 thread-workbench.mjs 的已知缺口說明），一旦 #pending 被標成 unknown 就只能
-  // 靠 verify／reconcile 解除——work 群組根本沒有這兩個動作，會永遠卡住，連帶擋住這個資源
-  // 之後任何動作（不分哪一種，見 #resource()：鍵只到 group／id，不分動作）。
-  // 這個方法只給應用層在「已經透過 Interaction 自己的查核機制以外的管道，獨立確定了這次動作
-  // 的結果」時使用（例如重讀另一個關聯資源的狀態間接證實），用來明確釋放卡住的 #pending；
-  // 不能無條件呼叫——那會戳破 CHECK_ORIGINAL 本身要擋的安全網，必須先握有確切結果才能呼叫。
+  // work 的 take-over／return-to-ai 沒有 verify／reconcile 動作，一旦 #pending 被標成 unknown，
+  // Interaction 自己無法解除，連帶擋住這個資源之後任何動作（見 #resource()：鍵只到 group／id，
+  // 不分動作）。這個方法給應用層明確釋放卡住的 #pending，只有兩種情況可以呼叫：
+  // - 已經由別的管道確定這次動作的結果（takeover-evidence，或重讀原 Thread）。
+  // - 真人在尚未查到原請求後決定再送，而且伺服器保證同一份租約只成立一次（take-over）。
+  // 其他情況呼叫會戳破 CHECK_ORIGINAL 本身要擋的安全網。
   forget(route) {
     check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
     this.#pending.delete(JSON.stringify([...this.#session.identity, route.group, route.id]));

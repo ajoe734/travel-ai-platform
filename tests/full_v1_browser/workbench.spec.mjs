@@ -563,3 +563,31 @@ test('NEG-05 送出中連按不重複寫入', async ({ page, open }) => {
   await expect(page.locator('li.event')).toHaveCount(7);
   expect(scenario.posts('reply')).toHaveLength(1);
 });
+
+test('NEG-06 併入 Work 結果不明：查核失敗與尚未查到都保留原因，只有真人能再送', async ({ page, open }) => {
+  const scenario = await open();
+  await openThread(page);
+  await typeInto(page, 'take-over-reason', '沒有送達的原因');
+  // 請求沒有生效，只看到連線中斷。
+  scenario.fault('take-over', { cut: true });
+  await press(page, 'claim-btn');
+  await expect(app(page)).toContainText('Work 操作查核中');
+  await focusIs(page, 'home-heading', '併入 Work 結果不明');
+  await expect(page.locator('#resend-take-over-btn')).toHaveCount(0);
+  scenario.fault('takeover-evidence', { response: UNAVAILABLE });
+  await redraw(page, () => press(page, 'recheck-btn'));
+  await expect(app(page)).toContainText('查核暫時失敗');
+  await expect(app(page)).toContainText('沒有送達的原因');
+  await expect(page.locator('#resend-take-over-btn')).toHaveCount(0);
+  await focusIs(page, 'recheck-btn', '查核暫時失敗');
+  await redraw(page, () => press(page, 'recheck-btn'));
+  await expect(app(page)).toContainText('尚未查到');
+  await expect(app(page)).toContainText('沒有送達的原因');
+  await focusIs(page, 'recheck-btn', '尚未查到');
+  expect(scenario.posts('take-over')).toHaveLength(1);
+  await press(page, 'resend-take-over-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE');
+  await focusIs(page, 'thread-heading', '再次送出');
+  expect(scenario.posts('take-over').map(c => c.body.reason)).toEqual(['沒有送達的原因', '沒有送達的原因']);
+  expect(scenario.takeovers).toHaveLength(1);
+});

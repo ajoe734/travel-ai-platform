@@ -45,6 +45,10 @@ _COMMANDS = {
     # read_transfer_attempt_evidence 逐筆核對該次轉接嘗試本身的狀態與接通證據，不把「session
     # 目前是否接通」（可能是轉接前既有的接通）當成這次轉接嘗試的結果。
     "transfer-evidence": {"case_id", "session_id", "attempt_id"},
+    # 唯讀核對：本人先前送出的 work.take-over 是否已生效，見
+    # services.conversations.work_takeover_evidence。欄位與 take-over 的 expected_lease 同值，
+    # Thread 取自路徑，操作人取自登入，租戶由伺服器補上。
+    "takeover-evidence": {"case_id", "work_id", "attempt_id", "owner_epoch"},
 }
 _LEASE_EVIDENCE_KINDS = ("CLAIM", "RETURN")
 _LEASE_EVENTS = {"claim": "CLAIM", "release": "RETURN", "expire": "EXPIRE", "close": "CLOSE"}
@@ -76,11 +80,11 @@ def dispatch(runtime, context, method, thread, action, body, key):
         fields = _COMMANDS[action]
         if action == "inbound" and "timestamp" in body:
             fields = fields | {"timestamp"}
-        non_string_fields = {"expected_epoch"}
+        non_string_fields = {"expected_epoch", "owner_epoch"}
         if set(body) != fields or any(
                 type(v) is not str or not v.strip() for k, v in body.items() if k not in non_string_fields):
             raise InvalidApplicationRequest("對話命令欄位不符")
-        if "expected_epoch" in body and (type(body["expected_epoch"]) is not int or body["expected_epoch"] < 1):
+        if any(type(body[k]) is not int or body[k] < 1 for k in non_string_fields & body.keys()):
             raise InvalidApplicationRequest("租約版本無效")
         if action == "lease-evidence" and body.get("kind") not in _LEASE_EVIDENCE_KINDS:
             raise InvalidApplicationRequest("lease-evidence 欄位不符")
@@ -94,7 +98,8 @@ def dispatch(runtime, context, method, thread, action, body, key):
             body = dict(body, suspended_until=until.isoformat())
     try:
         uuid_values = [thread] + [
-            body[k] for k in ("session_id", "causation_id", "case_id", "attempt_id", "event_id") if k in body]
+            body[k] for k in ("session_id", "causation_id", "case_id", "work_id", "attempt_id", "event_id")
+            if k in body]
         for value in uuid_values:
             if str(UUID(value)) != value:
                 raise ValueError
@@ -237,13 +242,20 @@ class ThreadRuntime:
                 connected = attempt.connection is not None and attempt.connection.verified
                 return dict(status=attempt.status, connected=connected,
                     connected_at=attempt.connection.connected_at if connected else None)
+            if action == "takeover-evidence":
+                from services.conversations.work_takeover_evidence import read_work_takeover_evidence
+                return dict(verified=read_work_takeover_evidence(conn, tenant_id=context.tenant_id,
+                    thread_id=thread, **body))
             if action != "transfer" or self.voice is None:
                 unavailable()
             session = next((s for s in history["sessions"] if s["session"]["id"] == body["session_id"]), None)
-            if not session or session["status"] != "ACTIVE" or not any(
+            if not session or not any(
                     c["conversation"] == session["conversation"] and c["channel_type"] == "VOICE"
                     for c in history["conversations"]):
                 raise PermissionError
+            if session["status"] != "ACTIVE":
+                # 會話屬於此 Thread，只是已在轉接中或已結束。這是狀態衝突，不是失去範圍。
+                raise ValueError("voice session is not active")
             self.require_canary(conn, context, thread, session_id=body["session_id"],
                                 case_id=(session.get("case") or {}).get("id"))
             route = self.voice(conn, context, session)

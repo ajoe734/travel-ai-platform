@@ -81,8 +81,11 @@ def test_transfer_after_handback(call, stores, app_database_url, outcome):
             local = gateway.store.transfer_id(conn, route, remote)
         assert remote not in links and local not in links.values()
         links[remote] = local
-        # 同一請求仍在處理中，正式入口拒絕重送。
-        assert http(app, "POST", path + "transfer", body=body)[0] == 403
+        # 會話屬於此 Thread 但已在轉接中，是狀態衝突。唯讀、他店與未知會話仍是 403。
+        status, problem, _ = http(app, "POST", path + "transfer", body=body)
+        assert (status, problem["code"]) == (409, "THREAD_CONFLICT")
+        for token, sent in (("reader", body), ("other", body), ("merchant", dict(session_id=uid()))):
+            assert http(app, "POST", path + "transfer", token=token, body=sent)[0] == 403
         return remote, local
 
     def check(remote, status, raw, revision, bridge=None):

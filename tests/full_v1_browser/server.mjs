@@ -4,7 +4,7 @@
 // 回應欄位對照正式來源，不自創：
 // - timeline：services/conversations/timeline_projection.py 的 project_workbench_timeline()。
 //   tests/full_v1_interaction/test_client.py 以正式投影逐層比對這裡的鍵，欄位漂移時 pytest 會失敗。
-// - claim／release／reply／transfer／lease-evidence／transfer-evidence：
+// - claim／release／reply／transfer 與三個 -evidence 查核：
 //   services/application/threads.py 的 ThreadRuntime.workbench() 與 reply()。
 // - context 與錯誤格式：services/application/http.py。
 // - work status、take-over、return-to-ai：services/workbench/service.py、services/execution/engine.py。
@@ -114,6 +114,7 @@ const problem = (status, code, detail, retryable = false) => ({ status, json: {
 export const DENIED = problem(403, 'SCOPE_DENIED', '目前身分沒有此工作範圍');
 export const UNAVAILABLE = problem(503, 'CHANNEL_UNAVAILABLE', '渠道暫時不可用，請先查核收據');
 const CONFLICT = problem(409, 'THREAD_CONFLICT', '對話狀態或證據不符，請重新讀取');
+const LEASE_CONFLICT = problem(409, 'VERSION_CONFLICT', '租約已變動，請重新讀取');
 const INVALID = problem(400, 'INVALID_REQUEST', '對話命令欄位不符');
 const NOT_FOUND = problem(404, 'RESOURCE_NOT_FOUND', '找不到資源或目前無權存取');
 const ok = json => ({ status: 200, json });
@@ -127,6 +128,7 @@ export class Scenario {
     this.revoked = false;
     this.faults = {};
     this.applied = [];
+    this.takeovers = [];
     this.transferStatuses = ['REQUESTED', 'CONNECTED'];
     this.refs = long ? LONG : { business_key: `booking:create:${uid(75)}`, external_ref: 'msg-ext-1', transfer_id: 'pbx-transfer-1' };
     this.ownership = { state: 'HUMAN_QUEUED', owner: { tenant_id: TENANT, id: ID.ai }, owner_epoch: 2, expires_at: LATER,
@@ -221,14 +223,20 @@ export class Scenario {
       return ok({ event_id: key, status: 'QUEUED' });
     }
     if (action === 'transfer') {
-      const voice = this.sessions.find(s => s.session_id === body.session_id && s.channel_type === 'VOICE' && s.raw_status === 'ACTIVE');
+      const voice = this.sessions.find(s => s.session_id === body.session_id && s.channel_type === 'VOICE');
       if (!voice) return DENIED;
+      if (voice.raw_status !== 'ACTIVE') return CONFLICT;
       this.called = Object.assign(voice, { raw_status: 'TRANSFERRING', connection_status: 'TRANSFERRING' });
       return ok({ state: 'REQUESTED', transfer_id: this.refs.transfer_id, attempt_id: ID.transferAttempt });
     }
     if (action === 'lease-evidence') {
       const hit = this.applied.find(a => ['event_id', 'kind', 'attempt_id', 'expected_epoch'].every(k => a[k] === body[k]));
       return ok({ verified: !!hit, state: hit?.state ?? null, resulting_epoch: hit?.resulting_epoch ?? null });
+    }
+    if (action === 'takeover-evidence') {
+      const fields = ['attempt_id', 'case_id', 'owner_epoch', 'work_id'];
+      if (Object.keys(body).sort().join() !== fields.join()) return INVALID;
+      return ok({ verified: this.takeovers.some(t => fields.every(k => t[k] === body[k])) });
     }
     if (action === 'transfer-evidence') {
       if (body.attempt_id !== ID.transferAttempt) return ok({ status: null, connected: false, connected_at: null });
@@ -252,8 +260,11 @@ export class Scenario {
     }
     const lease = this.ownership;
     const expected = { thread_id: ID.thread, attempt_id: lease.handoff_attempt?.id, owner_epoch: lease.owner_epoch };
-    if (body.case_id !== ID.case || Object.keys(expected).some(k => body.expected_lease?.[k] !== expected[k])) return DENIED;
-    if (action === 'take-over' && lease.state === 'HUMAN_ACTIVE') {
+    if (body.case_id !== ID.case) return DENIED;
+    if (Object.keys(expected).some(k => body.expected_lease?.[k] !== expected[k])) return LEASE_CONFLICT;
+    if (action === 'take-over' && lease.state === 'HUMAN_ACTIVE' &&
+        !this.takeovers.some(t => t.owner_epoch === lease.owner_epoch)) {
+      this.takeovers.push({ case_id: ID.case, work_id: ID.work, attempt_id: expected.attempt_id, owner_epoch: lease.owner_epoch });
       return ok({ owner_revision: 2, scopes: ['REPLY', 'EXECUTION'], cancelled: [], reconcile: [],
         work: { tenant_id: TENANT, id: ID.work, case_id: caseOf('LINE'), work_type: 'BOOKING', objective: '合成行程',
           completion_contract_version: 'v1', completion_conditions: {}, principal: {}, status: 'RUNNING', revision: 1,
@@ -270,7 +281,7 @@ export class Scenario {
           work_events: { [ID.work]: 1 }, authorization: [[uid(985), null]], revocations: null, tasks: null, receipts: null },
         merged: { ...source, ...body.ai_proposal }, conflicts: [], reread_required: true, human_current: source });
     }
-    return DENIED;
+    return LEASE_CONFLICT;
   }
 
   respond(method, path, key, body) {

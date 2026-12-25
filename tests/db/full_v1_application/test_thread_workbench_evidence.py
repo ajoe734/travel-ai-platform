@@ -35,6 +35,7 @@ from services.application.http import Application, StaticSessionResolver
 from services.application.threads import ThreadRuntime
 from services.conversations.ownership import apply_thread_event
 from services.execution import engine
+from services.workbench.errors import LeaseConflictError
 from tests.db.full_v1_application.test_thread_http import login
 from tests.db.full_v1_execution.test_thread_lease import start
 from tests.db.full_v1_schema.test_thread import ref, stores, uid
@@ -293,17 +294,17 @@ def test_take_over_and_return_to_ai_require_matching_original_lease(conn, stores
 
         # 錯的 expected_epoch（目前租約是 4，不是 3）：即使目前 owner 剛好是同一個 actor，
         # 也必須拒絕。
-        with pytest.raises(PermissionError):
+        with pytest.raises(LeaseConflictError):
             engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
                 new_owner=new_owner, reason="inbox", now=now,
                 expected_thread=request.thread, expected_attempt=request.attempt, expected_epoch=3)
         # 錯的 expected_attempt（換一個不相干的 attempt）同樣必須拒絕。
-        with pytest.raises(PermissionError):
+        with pytest.raises(LeaseConflictError):
             engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
                 new_owner=new_owner, reason="inbox", now=now,
                 expected_thread=request.thread, expected_attempt=ref(x, uid()), expected_epoch=4)
         # 錯的 expected_thread（換一個不相干的 Thread）同樣必須拒絕。
-        with pytest.raises(PermissionError):
+        with pytest.raises(LeaseConflictError):
             engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
                 new_owner=new_owner, reason="inbox", now=now,
                 expected_thread=ref(x, uid()), expected_attempt=request.attempt, expected_epoch=4)
@@ -322,7 +323,7 @@ def test_take_over_and_return_to_ai_require_matching_original_lease(conn, stores
 
     ai_owner = dict(actor_kind="AI_AGENT", actor_id=uid())
     # 錯的 expected_epoch（目前租約是 5，不是 3）：同一道理，交還重讀也必須拒絕。
-    with pytest.raises(PermissionError):
+    with pytest.raises(LeaseConflictError):
         engine.return_work_to_ai(lambda: db.connect(app_database_url), tenant_id=tenant, case_id=x["case"],
             work_id=x["work"], ai_owner=ai_owner, source_reader=lambda: {}, ai_proposal={}, now=now,
             actor_id=actor, expected_thread=request.thread, expected_attempt=request.attempt, expected_epoch=3)
@@ -356,12 +357,12 @@ def test_take_over_and_return_to_ai_without_any_thread_lease(conn, stores, app_d
         before_case = case_repository.get_case(conn, tenant_id=tenant, case_id=x["case"])
         before_work = work_repository.get_work(conn, tenant_id=tenant, work_id=x["work"])
 
-        with pytest.raises(PermissionError):
+        with pytest.raises(LeaseConflictError):
             engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
                 new_owner=new_owner, reason="inbox", now=now,
                 expected_thread=bogus_thread, expected_attempt=bogus_attempt, expected_epoch=1)
         # 只傳 expected_epoch（其餘省略）同樣必須拒絕——不是只有三者同時給出才核對。
-        with pytest.raises(PermissionError):
+        with pytest.raises(LeaseConflictError):
             engine.take_over_work(conn, tenant_id=tenant, case_id=x["case"], work_id=x["work"],
                 new_owner=new_owner, reason="inbox", now=now, expected_epoch=1)
 
@@ -374,7 +375,7 @@ def test_take_over_and_return_to_ai_without_any_thread_lease(conn, stores, app_d
             new_owner=new_owner, reason="inbox", now=now)
         assert taken["owner_revision"] == 1
 
-    with pytest.raises(PermissionError):
+    with pytest.raises(LeaseConflictError):
         engine.return_work_to_ai(lambda: db.connect(app_database_url), tenant_id=tenant, case_id=x["case"],
             work_id=x["work"], ai_owner=dict(actor_kind="AI_AGENT", actor_id=uid()),
             source_reader=lambda: {"price": 100}, ai_proposal={"price": 100}, now=now, actor_id=actor,

@@ -137,25 +137,23 @@ conversation state（依 UCV-10 單一 writer 限制）。暫無正式視覺稿�
 >    結束。改為：(a) 只在真正確定成功（`RECEIVED`）才清空 `pendingWorkContinuation`；
 >    (b) `render()` 新增 `state.route?.group==='work' && (state.phase==='CHECK_ORIGINAL' ||
 >    state.pending?.unknown)` 分支，兩種 phase 都留在查核中畫面；(c) 新增 `returnToAiConfirmed()`
->    ——伺服器對 `work.take-over`／`return-to-ai` 沒有 Idempotency-Key／可查核欄位去重（已確認
->    為真實伺服器缺口，見下節），對卡住的 `work` 資源重送任何動作都會被 `Interaction` 自己的
+>    ——伺服器對 `work.take-over`／`return-to-ai` 沒有 Idempotency-Key，對卡住的 `work` 資源重送任何動作都會被 `Interaction` 自己的
 >    `CHECK_ORIGINAL` 攔阻擋下（`work` 群組沒有 `verify`／`reconcile` 動作可解除），因此不盲目
 >    重試；`return-to-ai` 成功時會讓原 Thread 的 `ownership` 再往前推進一個 epoch、回到
 >    `AI_ACTIVE`，用 `api.read()` 直接重讀原 Thread（不經過 `Interaction` 的路由／`#pending`）
->    間接確認。`take-over` 完全不碰 Thread 的 `ownership`，查無從查，維持查核中，已知缺口見下節。
+>    間接確認。`take-over` 不改 Thread 的 `ownership`，改查原事件，見「續辦 Work 的查核」。
 >    新增「卡住後保留查核入口、不悄悄落回首頁」「原 Thread 顯示已生效後從查核畫面恢復」兩項
 >    回歸案例，直接重現 Codex 原始 probe。
-> 4. **已知缺口（新增，確認屬伺服器端限制）**：`work.take-over`／`work.return-to-ai`（
+> 4. **當時的伺服器端限制（`take-over` 的查核已由 VOICE-E2E-TRAVEL-01-DEV-62 補上）**：`work.take-over`／`work.return-to-ai`（
 >    `services/application/http.py:376-383`）完全不讀 `Idempotency-Key`；`take_over_work`
 >    （`services/execution/engine.py:533-632`）呼叫 `case_repository.take_over_ownership`
 >    （`db/repository/case_repository.py:56-77`）未帶 `expected_owner_revision`，若該 case 沒有
 >    Thread lease，重送會造成真正的重複狀態轉移；`/v1/workbench/works/{id}/status`
->    （`services/workbench/repository.py:35-76`）不含 `owner`／`last_actor`，無法查核
->    `take-over` 是否生效。`return-to-ai` 的 RESUME 步驟會真正改變原 Thread 的
+>    （`services/workbench/repository.py:35-76`）不含 `owner`／`last_actor`。`return-to-ai` 的 RESUME 步驟會真正改變原 Thread 的
 >    `reply_lease`（可間接查核），但 `apply_thread_event` 內建的去重比對的是每次呼叫重新產生
 >    的 `uuid4()`（`engine.py:741`），不是穩定鍵，等同虛設。此缺口跨 `services/` 共用檔，
->    不在本卡 `write_scopes` 內，交 Supervisor 協調後續任務；用戶端目前的因應是「只在能查核的
->    範圍內（`return-to-ai`）靠讀原 Thread 確認，查不到證據就維持查核中，不盲目重送」。
+>    不在本卡 `write_scopes` 內，交 Supervisor 協調後續任務；用戶端查不到證據就維持查核中，
+>    不盲目重送。
 
 > 修訂（Codex 六輪獨審 PR #412 `9ae23eb` 退修）：
 > 1. **P0 human_workflow（`pendingWorkContinuation` 未核對目前關聯）**：五輪修正只核對了
@@ -726,6 +724,22 @@ Thread 的回覆租約（`reply_lease`），不會變更 Case／Work 的 `curren
   `tests/full_v1_interaction/thread_timeline.test.mjs`「transfer 逾時後查明」案例。修正需要
   伺服器端新增逐次轉接可查核的嘗試記錄，列為缺口交 Supervisor 協調。
 
+### 續辦 Work 的查核（VOICE-E2E-TRAVEL-01-DEV-62）
+
+`work.take-over` 與 `work.return-to-ai` 的回應中斷後，頁面停在「Work 操作查核中」，不自動重送。
+
+| 續辦 | 查核方式 | 查到後 |
+| --- | --- | --- |
+| `take-over` | `takeover-evidence`，以送出時的 Case、Work、attempt 與 epoch 找回本人的 `work.taken_over` | 釋放原 Work，返回 Thread |
+| `return-to-ai` | 重讀原 Thread，`ownership` 須為 `AI_ACTIVE` 且多推進一個 epoch，Case 與 Work 不變 | 同上 |
+
+- `take-over` 查不到時顯示「尚未查到」與接手原因，並提供再次送出。這可能是請求沒有送達，也可能還在處理，
+  因此只有真人按下才送出，內容與租約和原請求相同。原請求晚到時，資料庫只成立一次，另一筆得到 409。
+- 查核或讀取暫時失敗時保留接手原因與重新查核，不提供再次送出。
+- 伺服器回 409 時，頁面先查核是否為自己先前的請求已生效。是就返回 Thread，否則顯示衝突，不登出，重試後
+  回到 Thread 依最新租約決定。
+- 查核期間登出、撤權或已離開該畫面時，結果不套用。
+
 ## 可操作畫面
 
 `clients/full_v1/thread-workbench.mjs`（邏輯）＋`thread-workbench.html`（瀏覽器載入殼）把
@@ -750,7 +764,7 @@ conversation state、不自己 fetch 重試或用計時器假裝完成：
   `take-over`／`return-to-ai`（分別收集 `reason`／`ai_proposal` 的 `summary`＋逐行的
   `unresolved` 事項），不是只送 Thread 本身的 POST + refresh 就停在 `AI_RESUME_PENDING`；
   串接途中暫時卡在 `work` 路由的 `CHECK_ORIGINAL`（例如 take-over 逾時）會顯示獨立的查核
-  畫面，不會悄悄落到首頁分支。`thread.claim`／`release` 本身逾時卡住時也不放棄第二段：
+  畫面，不會悄悄落到首頁分支，見「續辦 Work 的查核」。`thread.claim`／`release` 本身逾時卡住時也不放棄第二段：
   `pendingWorkContinuation` 在送出當下就記住要續辦哪個 Work、帶什麼人工資訊，`recheck`
   之後一旦 `threadReconciliation()` 弱證據確定生效，不重送 `claim`／`release` 本身，也不因為
   卡住而遺失逾時當下填的接手原因／交還摘要／未完事項。`release` 有 `priorOwnerId` 不變量可

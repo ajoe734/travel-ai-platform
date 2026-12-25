@@ -320,20 +320,64 @@ test('CUT-CLAIM 接手提交後中斷，查核原鍵並確認後才續辦', asyn
   await unchanged(host, done, '原鍵重送');
 });
 
-test('CUT-TAKEOVER 併入 Work 提交後中斷，停在查核且不重送', async ({ open, signIn }) => {
+test('CUT-TAKEOVER 併入 Work 提交後中斷，查核到原操作後回 Thread 續辦', async ({ open, signIn }) => {
   const host = await open();
   const user = await signIn(host, 'staff');
   const { page, posts } = user;
   await queued(user, host);
+  await page.fill('#take-over-reason', '中斷前填寫的原因');
   await host.send('cut', { action: 'take-over' });
   await page.click('#claim-btn');
   await expect(app(page)).toContainText('Work 操作查核中');
   const after = await host.facts();
   expect(after).toMatchObject({ case: ['EMPLOYEE', host.staff, 1], work_events: [['work.taken_over', 1]] });
-  for (let i = 0; i < 2; i++) await redraw(page, () => page.click('#recheck-btn'));
+  await page.click('#recheck-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+  const evidence = only(posts('takeover-evidence')), sent = only(posts('take-over'));
+  expect([evidence.path, evidence.body]).toEqual([`/v1/threads/${host.thread}/takeover-evidence`,
+    { case_id: host.case, work_id: host.work, attempt_id: host.attempt, owner_epoch: 4 }]);
+  expect(await evidence.response.json()).toEqual({ verified: true });
+  expect(posts('claim')).toHaveLength(1);
+  // 同店同事以相同欄位查核，不能認領別人的操作。
+  const colleague = await signIn(host, 'colleague');
+  expect(await post(colleague.page, evidence.path, evidence.body)).toMatchObject({ status: 200, verified: false });
+  // 以原內容重送，伺服器拒絕而不產生第二筆。
+  expect(await post(page, sent.path, sent.body)).toMatchObject(refusal(409, 'VERSION_CONFLICT'));
+  await unchanged(host, after, '查核與重送');
+  await page.click('#release-btn');
+  await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+  expect(await host.facts()).toMatchObject({ case: ['AI_AGENT', host.ai, 2],
+    work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]] });
+});
+
+test('LOST-TAKEOVER 併入 Work 沒有送達，顯示尚未查到並由真人決定再送', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await queued(user, host);
+  await page.fill('#take-over-reason', '沒有送達的原因');
+  await page.route('**/take-over', route => route.abort(), { times: 1 });
+  await page.click('#claim-btn');
   await expect(app(page)).toContainText('Work 操作查核中');
-  expect([posts('claim').length, posts('take-over').length]).toEqual([1, 1]);
-  await unchanged(host, after, '反覆查核');
+  const before = await host.facts();
+  expect(before).toMatchObject({ case: ['AI_AGENT', host.ai, 0], work_events: [] });
+  for (let i = 0; i < 2; i++) {
+    await redraw(page, () => page.click('#recheck-btn'));
+    await expect(app(page)).toContainText('尚未查到');
+    await expect(app(page)).toContainText('沒有送達的原因');
+  }
+  expect(posts('take-over')).toHaveLength(1);
+  await unchanged(host, before, '反覆查核');
+  await page.click('#resend-take-over-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+  const [first, second] = posts('take-over');
+  expect(posts('take-over')).toHaveLength(2);
+  expect(second.body).toEqual(first.body);
+  const done = await host.facts();
+  expect(done).toMatchObject({ case: ['EMPLOYEE', host.staff, 1], work_events: [['work.taken_over', 1]] });
+  // 原請求晚到時由資料庫擋下。
+  expect(await post(page, first.path, first.body)).toMatchObject(refusal(409, 'VERSION_CONFLICT'));
+  await unchanged(host, done, '晚到的原請求');
 });
 
 test('CUT-RELEASE 交還提交後中斷，查核原鍵後只續辦一次', async ({ open, signIn }) => {
@@ -444,6 +488,72 @@ test('STATE-01 租約不符的回覆與交還顯示衝突，不登出也不寫�
   await conflict(colleague, '#release-btn', '非接手者交還');
 });
 
+// 在頁面的請求送達前，先由同一位員工的另一個工作階段改變租約。
+async function overtake(page, other, action, path, body) {
+  let result;
+  await page.route(`**/${action}`, async route => {
+    result = await post(other.page, path, body ?? route.request().postDataJSON(), randomUUID());
+    await route.continue();
+  }, { times: 1 });
+  return () => result;
+}
+
+test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff'), other = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await queued(user, host);
+  const moved = await overtake(page, other, 'take-over', `/v1/threads/${host.thread}/release`, { expected_epoch: 4 });
+  await page.click('#claim-btn');
+  await expect(app(page)).toContainText('VERSION_CONFLICT');
+  expect(moved()).toMatchObject({ status: 200, owner_epoch: 5 });
+  expect(only(posts('take-over')).status).toBe(409);
+  const facts = await host.facts();
+  expect(facts.leases.at(-1)).toEqual([5, 'AI_RESUME_PENDING', host.staff]);
+  expect(facts).toMatchObject({ case: ['AI_AGENT', host.ai, 0], ownership: [], work_events: [] });
+  await page.click('#recheck-btn');
+  await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
+  expect(posts('take-over')).toHaveLength(1);
+  await unchanged(host, facts, '衝突後重新讀取');
+});
+
+test('MOVED-RETURN 恢復 AI 前租約已變動，顯示衝突且不登出', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff'), other = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await claim(user, host);
+  const moved = await overtake(page, other, 'return-to-ai', `/v1/workbench/works/${host.work}/return-to-ai`);
+  await page.click('#release-btn');
+  await expect(app(page)).toContainText('VERSION_CONFLICT');
+  expect(moved()).toMatchObject({ status: 200, owner_epoch: 6 });
+  expect(only(posts('return-to-ai')).status).toBe(409);
+  const facts = await host.facts();
+  expect(facts).toMatchObject({ case: ['AI_AGENT', host.ai, 2],
+    work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]] });
+  await page.click('#recheck-btn');
+  await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+  expect(posts('return-to-ai')).toHaveLength(1);
+  await unchanged(host, facts, '衝突後重新讀取');
+});
+
+test('TRANSFER-BUSY 同一通話已由同事提出轉接，後到者顯示衝突且不登出', async ({ open, signIn }) => {
+  const host = await open();
+  const first = await signIn(host, 'staff'), second = await signIn(host, 'colleague');
+  await queued(first, host);
+  await queued(second, host);
+  await first.page.click('#transfer-submit');
+  await expect(app(first.page)).toContainText('已送出轉接請求');
+  const before = await host.facts();
+  await second.page.click('#transfer-submit');
+  await expect(app(second.page)).toContainText('THREAD_CONFLICT');
+  expect(only(second.posts('transfer')).status).toBe(409);
+  await second.page.click('#recheck-btn');
+  await expect(second.page.locator(`li[data-session-id="${host.voice}"]`)).toContainText('轉接中');
+  await expect(second.page.locator('#transfer-submit')).toHaveCount(0);
+  expect(only((await host.facts()).transfers).slice(1)).toEqual(['REQUESTED', 'TRANSFERRING']);
+  await unchanged(host, before, '後到的轉接');
+});
+
 test('TRANSFER-OWNED 真人已接手的案件不能再由 AI 通話提出轉接', async ({ open, signIn }) => {
   const host = await open({ voice_case: 'own' });
   const user = await signIn(host, 'staff');
@@ -536,6 +646,7 @@ test('SCOPE-01 沒有寫入權限時不能操作，伺服器也拒絕', async ({
     [`${thread}/reply`, { expected_epoch: 3, causation_id: host.inbound, text: '唯讀回覆' }],
     [`${thread}/transfer`, { session_id: host.voice }],
     [`/v1/workbench/works/${host.work}/take-over`, { case_id: host.case, reason: '唯讀接手' }],
+    [`${thread}/takeover-evidence`, { case_id: host.case, work_id: host.work, attempt_id: host.attempt, owner_epoch: 4 }],
   ]) {
     expect(await post(reader.page, path, body, '7c9e6679-7425-40de-944b-e07fc1f90ae7'), path)
       .toMatchObject(refusal(403, 'SCOPE_DENIED'));
@@ -606,6 +717,7 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
     const copy = translate(body);
     if (copy?.expected_epoch) copy.expected_epoch -= 1;
     if (copy?.expected_lease) copy.expected_lease.owner_epoch -= 1;
+    if (copy?.owner_epoch) copy.owner_epoch -= 1;
     return copy;
   };
   // 時間線除了欄位，也比對租約與語音會話的狀態值。
@@ -626,6 +738,9 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
       const [a, b] = name === 'x-trace-id' ? values.map(value => UUID.test(value)) : values;
       return a === b ? [] : [`${label} ${name}：正式 ${a}，合成 ${b}`];
     }), ...(states(formal.json) === states(json) ? [] : [`${label} 狀態：正式 ${states(formal.json)}，合成 ${states(json)}`]),
+    // 錯誤代碼與查核結論的值也要相同。
+    ...['code', 'verified'].flatMap(name => formal.json[name] === json[name] ? [] :
+      [`${label} ${name}：正式 ${formal.json[name]}，合成 ${json[name]}`]),
     // work_events 以 Work 識別值為鍵，先換成合成伺服器的識別值再比對。
     ...differences(translate(formal.json), json, label)];
   };
@@ -635,12 +750,18 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
       method, path, key, body));
   }
   const thread = `/v1/threads/${host.thread}`;
+  const takeover = { case_id: host.case, work_id: host.work, attempt_id: host.attempt, owner_epoch: 4 };
   for (const [label, path, body, key] of [
+    ['查核併入 Work', `${thread}/takeover-evidence`, takeover],
+    ['以別的 epoch 查核併入 Work', `${thread}/takeover-evidence`, { ...takeover, owner_epoch: 5 }],
+    ['以別的 attempt 查核併入 Work', `${thread}/takeover-evidence`, { ...takeover, attempt_id: randomUUID() }],
+    ['查核併入 Work 缺欄位', `${thread}/takeover-evidence`, { ...takeover, work_id: undefined }],
     ['重送 claim', `${thread}/claim`, { expected_epoch: 3 }, claimKey],
     ['重送 reply', `${thread}/reply`, { expected_epoch: 4, causation_id: host.inbound, text: '比對欄位' }, replyKey],
     ['非標準 UUID 的鍵', `${thread}/claim`, { expected_epoch: 6 }, 'not-a-uuid'],
     ['空白回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: ' ' }, replyKey],
     ['轉接中再轉接', `${thread}/transfer`, { session_id: host.voice }],
+    ['轉接未知會話', `${thread}/transfer`, { session_id: randomUUID() }],
     ['交還後回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: '已交還' }, randomUUID()],
     ['交還後再交還', `${thread}/release`, { expected_epoch: 6 }, randomUUID()],
     ['已交還後接手 Work', `/v1/workbench/works/${host.work}/take-over`, { case_id: host.case, reason: 'inbox',
