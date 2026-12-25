@@ -639,7 +639,8 @@ class Sweep:
             except OSError:
                 pass  # Reported by the caller's existence check.
 
-        shutil.rmtree(path, onexc=retry)
+        # As text: rmtree hands its own argument back to `retry` unchanged.
+        shutil.rmtree(str(path), onexc=retry)
 
     def _pytest_runs(self, base: Path) -> None:
         runs = sorted(
