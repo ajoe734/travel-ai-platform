@@ -7,9 +7,9 @@ import psycopg
 import pytest
 
 from connectors.idempotency import request_hash
-from db.repository import approval_repository, full_v1, work_repository
+from db.repository import approval_repository, case_repository, full_v1, work_repository
 from db.seeds import full_v1 as seed
-from services.agency.service import process
+from services.agency.service import StaleDemandError, process
 from services.authorization.canonical_json import payload_hash
 from tests.full_v1.agency.test_package import inputs, LEAD
 
@@ -189,6 +189,41 @@ def test_reprice_and_promise_gates(conn, itinerary):
         assert conn.execute("""SELECT quote_id::text,quote_revision FROM supply_item
                                WHERE tenant_id=%s AND id=%s AND status='CANCELLED'""",
                             (tenant, old["room"]["id"])).fetchone() == (old["room"]["snapshot"], 1)
+
+
+def test_demand_revision_requires_requote_and_new_consent(conn, itinerary):
+    key, issue, access, _ = itinerary
+    tenant = key["tenant_id"]
+    view = process(conn, **key, issue=dict(issue, expected_revision=0))
+    approve(conn, itinerary, view)
+    for item in view["results"]:
+        view = process(conn, **key, event=record(conn, itinerary, view, item, "CONFIRMED"))
+    assert view["state"].required_consent is None
+    promise = record(conn, itinerary, view, "ride", "PROMISED")
+
+    def saved():
+        with full_v1.store_transaction(conn, **access):
+            return [conn.execute(f"SELECT count(*) FROM {name} WHERE tenant_id=%s", (tenant,)).fetchone()[0]
+                    for name in ("quote_snapshot", "decision_request", "work_event", "supply_item")]
+
+    with full_v1.store_transaction(conn, **access):
+        assert case_repository.revise_demand(conn, tenant_id=tenant, case_id=key["case_id"]) == 2
+    before = saved()
+    assert process(conn, **key)["state"].required_consent
+    with pytest.raises(ValueError, match="旅客同意"):
+        process(conn, **key, event=promise)
+    for value in (1, 3, None, "2", True):
+        with pytest.raises(StaleDemandError):
+            process(conn, **key, issue=dict(issue, expected_revision=1, demand_revision=value))
+    with pytest.raises(TypeError, match="demand_revision"):
+        process(conn, **key, issue={k: v for k, v in dict(issue, expected_revision=1).items()
+                                    if k != "demand_revision"})
+    assert saved() == before
+    view = process(conn, **key, issue=dict(issue, expected_revision=1, demand_revision=2))
+    assert view["package"]["demand_revision"] == 2 and view["state"].required_consent
+    approve(conn, itinerary, view)
+    view = process(conn, **key, event=record(conn, itinerary, view, "ride", "PROMISED"))
+    assert view["results"]["ride"]["PROMISED"]
 
 
 @pytest.mark.parametrize("status", ["DECLINED", "EXPIRED"])

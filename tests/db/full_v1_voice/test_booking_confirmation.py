@@ -10,16 +10,21 @@ import pytest
 
 from connectors.mocks.experience_reservation import ExperienceReservationMock
 from connectors.types import Pending
+from connectors.voice_gateway.types import RecordingDecision, RecordingProofKind
 from db.repository import approval_repository, case_repository, db, voice_repository
 from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
+from services.authorization.canonical_json import payload_hash
+from services.authorization.policy import target_hash
 from services.authorization.repository import PostgresAuthorizationRepository
 from services.authorization.service import AuthorizationService
 from services.fulfillment.errors import WorkPhaseMismatchError
-from services.fulfillment.service import FulfillmentService
+from services.fulfillment.service import FulfillmentService, _booking_snapshot
 from services.voice.booking import booking_confirmation
 from services.voice.consent import BookingAttestation, quote_target
+from services.voice.gateway_store import Segment
 from services.voice.media import MediaPolicy
 from services.voice.service import VoiceService
+from tests.db.full_v1_voice.test_travel_gateway_pg import call as gateway_call, send
 from tests.db.full_v1_voice.test_voice_event_ordering import call
 from tests.db.test_fulfillment_workflow import SESSION_ID
 from tests.full_v1.booking.test_quote_availability import NOW, account, catalog_for
@@ -113,48 +118,95 @@ def test_phone_to_customer_consent(conn, tenant_a, call, phone_booking, correcti
         assert connector.query_availability(SESSION_ID)["booked"] == 2
 
 
-def confirm_after_revision(conn, voice, scope, quote, proof):
-    """改需求後建立同版的 CONFIRMED 回合與證詞，報價與決策由呼叫端指定。"""
-    fields = quote["content"]["terms"]
-    return voice.record_turn(
-        conn, **scope, status="CONFIRMED", expected_owner_revision=0, expected_demand_revision=2,
-        quote_id=quote["id"], confirmation_ref=proof.transcript_ref,
-        confirmed_fields=dict(service_date=fields["service_date"], timezone=fields["timezone"],
-                              party_size=2, amount_minor_units=200000, currency="TWD"))
+def confirmed_turn(conn, monkeypatch, tenant, case, session, customer, *, revision, recorded):
+    """以 recorded 為決策內的版本接單，回合、證詞與案件都採用 revision。"""
+    connector = ExperienceReservationMock({SESSION_ID: 10}, account=account(tenant))
+    terms = dict(shared=[], service_date="2027-01-10", timezone="Asia/Taipei")
+    catalog = catalog_for(tenant, connector, SESSION_ID, terms=terms)
+    create = approval_repository.create_decision_request
+    quoted = recorded if type(recorded) is int else revision
+
+    def revise_to(target):
+        while case_repository.get_case(conn, tenant_id=tenant, case_id=case)["demand_revision"] < target:
+            case_repository.revise_demand(conn, tenant_id=tenant, case_id=case)
+
+    def legacy(conn, **row):
+        shown = dict(row["display_payload"], demand_revision=recorded)
+        if recorded is None:
+            del shown["demand_revision"]
+        shown["confirmation_target_hash"] = target_hash(_booking_snapshot(shown, row["decision_id"]))
+        return create(conn, **dict(row, display_payload=shown, payload_hash=payload_hash(shown)))
+
+    revise_to(quoted)
+    with monkeypatch.context() as old:
+        if type(recorded) is not int:
+            old.setattr(approval_repository, "create_decision_request", legacy)
+        result = FulfillmentService(connector, catalog=catalog).accept_order(
+            conn, tenant_id=tenant, case_id=case, product_id=SESSION_ID, party_size=2, principal=customer,
+            decision_expires_at=synthetic_booking_expiry(catalog), now=NOW,
+            expected_demand_revision=quoted)
+    revise_to(revision)
+    decision_id, quote = result["decision_id"], result["quote"]
+    shown = approval_repository.get_decision_request(
+        conn, tenant_id=tenant, decision_id=decision_id)["display_payload"]
+    assert shown.get("demand_revision") == recorded
+    proof = BookingAttestation(
+        tenant, case, session, 1, revision, 0, quote_target(quote), "read", "answer", "EXPLICIT_ACCEPT", 1,
+        quote["expires_at"], decision_id, shown["confirmation_target_hash"], datetime.now(timezone.utc))
+    voice = VoiceService(consent_verifier=lambda *_: proof, media_policy_lookup=lambda *_: MediaPolicy(live=True))
+    return voice, decision_id, dict(
+        status="CONFIRMED", quote_id=quote["id"], confirmation_ref="answer",
+        confirmed_fields=dict(service_date=terms["service_date"], timezone=terms["timezone"], party_size=2,
+                              amount_minor_units=200000, currency="TWD"))
 
 
-@pytest.mark.parametrize("renewed", [False, True], ids=["old_decision", "new_decision"])
-def test_new_turn_cannot_confirm_old_decision(conn, tenant_a, call, renewed):
-    """回合、證詞與案件都是新版本時，仍須核對決策當時的需求版本。"""
+@pytest.mark.parametrize("revision,recorded,accepted", [
+    (2, 1, False), (2, 2, True), (1, 1, True), (1, None, False), (1, "1", False), (1, True, False),
+], ids=["old", "renewed", "unchanged", "missing", "text", "boolean"])
+def test_new_turn_needs_decision_of_same_revision(conn, tenant_a, call, monkeypatch, revision, recorded, accepted):
+    """回合、證詞與案件版本一致仍不足夠，決策當時的版本也必須相同。"""
     _, scope, case = call
-    connector = ExperienceReservationMock({SESSION_ID: 10}, account=account(tenant_a))
-    catalog = catalog_for(tenant_a, connector, SESSION_ID, terms=dict(
-        shared=[], service_date="2027-01-10", timezone="Asia/Taipei"))
     customer = dict(actor_kind="CUSTOMER", actor_id=str(uuid4()))
-
-    def accept(revision):
-        return FulfillmentService(connector, catalog=catalog).accept_order(
-            conn, tenant_id=tenant_a, case_id=case["id"], product_id=SESSION_ID, party_size=2,
-            principal=customer, decision_expires_at=synthetic_booking_expiry(catalog), now=NOW,
-            expected_demand_revision=revision)
-
     with db.tenant_transaction(conn, tenant_a):
-        result = accept(1)
-        assert case_repository.revise_demand(conn, tenant_id=tenant_a, case_id=case["id"]) == 2
-        if renewed:
-            result = accept(2)
-        decision_id, quote = result["decision_id"], result["quote"]
-        shown = approval_repository.get_decision_request(
-            conn, tenant_id=tenant_a, decision_id=decision_id)["display_payload"]
-        proof = BookingAttestation(
-            tenant_a, case["id"], scope["session_id"], 1, 2, 0, quote_target(quote), "read", "answer",
-            "EXPLICIT_ACCEPT", 1, quote["expires_at"], decision_id, shown["confirmation_target_hash"],
-            datetime.now(timezone.utc))
-        voice = VoiceService(consent_verifier=lambda *_: proof, media_policy_lookup=lambda *_: MediaPolicy(live=True))
-        turn = confirm_after_revision(conn, voice, scope, quote, proof)
+        voice, decision_id, segment = confirmed_turn(
+            conn, monkeypatch, tenant_a, case["id"], scope["session_id"], customer,
+            revision=revision, recorded=recorded)
+        turn = voice.record_turn(conn, **scope, **segment, expected_owner_revision=0,
+                                 expected_demand_revision=revision)
+        # 通話證據本身有效，拒絕只來自決策版本。
+        assert voice.verify_consent(conn, **scope, case_id=case["id"], turn_id=turn,
+                                    current_quote_id=segment["quote_id"])["demand_revision"] == revision
         confirmed = booking_confirmation(conn, voice, tenant_id=tenant_a, session_id=scope["session_id"],
                                          decision_id=decision_id, evidence_ref=turn)
-    assert (confirmed is not None) == renewed
+    assert (confirmed is not None) == accepted
+
+
+@pytest.mark.parametrize("recorded", [1, 2], ids=["old", "renewed"])
+def test_gateway_proposal_needs_current_decision(conn, gateway_call, monkeypatch, recorded):
+    gateway, route = gateway_call
+    store, tenant, key = gateway.store, route.binding.tenant_id, "booking:revised:1"
+    customer = dict(actor_kind="CUSTOMER", actor_id=route.subject_id)
+    with store.transaction(route) as tx:
+        store.voice, decision_id, segment = confirmed_turn(
+            tx, monkeypatch, tenant, route.binding.case_id, route.session_id, customer,
+            revision=2, recorded=recorded)
+    store.segment = lambda *_: Segment("zh-TW", 1, transcript_ref="unretained", decision_id=decision_id,
+                                       business_key=key, **segment)
+    args = (tenant, route.binding.provider_ref)
+    gateway.notice(*args, notice_ref="travel:notice", played_ref="played")
+    gateway.recording(*args, decision=RecordingDecision.DECLINED, proof=RecordingProofKind.DTMF)
+    send(gateway, route, 1, "input_transcript", text="not retained")
+    if recorded == 2:
+        assert store.turn(route, "item", 1, key, "booking.propose").decision_id == decision_id
+    else:
+        with pytest.raises(PermissionError, match="unverified booking confirmation"):
+            send(gateway, route, 2, "tool_proposal", tool_name="booking.propose", arguments={},
+                 business_operation_key=key)
+    with store.transaction(route) as tx:
+        assert voice_repository.latest_turn(tx, **route.local())["status"] == "CONFIRMED"
+        assert tx.execute("SELECT count(*) FROM customer_consent WHERE tenant_id=%s", (tenant,)).fetchone() == (0,)
+        assert tx.execute("SELECT status FROM decision_request WHERE tenant_id=%s AND id=%s",
+                          (tenant, decision_id)).fetchone() == ("PENDING",)
 
 
 def wait_for_blocker(owner, pid):

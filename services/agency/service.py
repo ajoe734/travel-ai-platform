@@ -9,6 +9,7 @@ from services.authorization.temporal import parse_timestamp
 from services.agency import hold_followup as holds
 from services.agency.itinerary_state import Scope
 from services.agency.package import compose, detail, impacts
+from services.fulfillment.booking_authority import booking_demand_is_current
 
 PACKAGE = "AgencyQuoteIssued"
 RESULT = "AgencyObservation"
@@ -17,8 +18,31 @@ CHANGES = {"FLIGHT_CHANGED", "WEATHER_CANCELLED", "CANCELLED"}
 FACTS = {"IMPACT_VERIFIED", "CONTACT_SENT", "VERBAL", "FULFILLED", "PAYMENT", "VOUCHER", "PROMISED"}
 
 
+class StaleDemandError(ValueError):
+    """受理或報價後需求已改版，或舊紀錄沒有可用的版本。只能重新報價，不能重試。"""
+
+    def __init__(self):
+        super().__init__("需求已變更或缺少版本，須重新報價")
+
+
 def _id(*parts):
     return str(uuid5(NAMESPACE_URL, "agency:" + request_hash(parts)))
+
+
+def lock_work(conn, tenant_id, case_id, work_id):
+    """授權、案件、Work 依序上鎖。真人接手先鎖案件再寫 Work，次序相反會互等。"""
+    approvals.lock_authority(conn, tenant_id)
+    conn.execute("SELECT 1 FROM case_record WHERE tenant_id=%s AND id=%s FOR SHARE", (tenant_id, case_id))
+    if not conn.execute("""SELECT 1 FROM work WHERE tenant_id=%s AND case_id=%s AND id=%s
+                           AND work_type='BOOKING' FOR UPDATE""", (tenant_id, case_id, work_id)).fetchone():
+        raise PermissionError("無此案件工作")
+
+
+def demand_is_current(conn, package):
+    """共用訂位的版本判定，並持有案件共享鎖到交易結束。"""
+    binding = package["binding"]
+    return booking_demand_is_current(conn, binding["tenant_id"], dict(
+        case_id=binding["case_id"], demand_revision=package.get("demand_revision")))
 
 
 def _source(conn, ref):
@@ -56,13 +80,15 @@ def _supply(conn, package, item, result):
 
 
 def _issue(conn, work, previous, results, now, catalog, requirements, party, deadline,
-           policy_ref, reason, expected_revision):
+           policy_ref, reason, expected_revision, demand_revision):
     tenant, case, wid = work["tenant_id"], work["case_id"], work["id"]
     if expected_revision != (previous["revision"] if previous else 0):
         raise ValueError("報價版本已更新")
+    if not booking_demand_is_current(conn, tenant, dict(case_id=case, demand_revision=demand_revision)):
+        raise StaleDemandError
     scope = Scope(tenant, wid, _id(tenant, case, wid))
     package = compose(catalog, scope, case, requirements, party, now, deadline,
-                      policy_ref=policy_ref, reason=reason, previous=previous)
+                      demand_revision=demand_revision, policy_ref=policy_ref, reason=reason, previous=previous)
     for item, line in package["lines"].items():
         offer = line["offer"]
         _source(conn, offer["price_source"])
@@ -203,6 +229,8 @@ def _observe(conn, work, package, results, event, now, consent):
 
 
 def _consent(conn, work, package, decision, now):
+    if not demand_is_current(conn, package):
+        return None
     tenant = work["tenant_id"]
     row = conn.execute("""SELECT id FROM approval_record WHERE tenant_id=%s AND decision_id=%s
                           AND reviewed_revision=1""", (tenant, decision)).fetchone()
@@ -271,9 +299,7 @@ def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, ev
     if issue is not None and event is not None:
         raise ValueError("一次處理一項變更")
     with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
-        if not conn.execute("""SELECT 1 FROM work WHERE tenant_id=%s AND case_id=%s AND id=%s
-                               AND work_type='BOOKING' FOR UPDATE""", (tenant_id, case_id, work_id)).fetchone():
-            raise PermissionError("無此案件工作")
+        lock_work(conn, tenant_id, case_id, work_id)
         key = dict(tenant_id=tenant_id, work_id=work_id)
         work = work_repository.get_work(conn, **key)
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
@@ -301,8 +327,6 @@ def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, ev
             package, decision = _issue(conn, work, previous, results, now, **issue)
         if not package:
             raise ValueError("尚無組合報價")
-        if event is not None and event["kind"] == "PROMISED":
-            approvals.lock_authority(conn, tenant_id)
         consent = _consent(conn, work, package, decision, now)
         if event is not None:
             eid = event["event_id"]

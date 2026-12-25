@@ -172,7 +172,7 @@ class Journey:
             if action == "book" and kind == "agency":
                 if inquire(self.store, now, self.currency, kind, party)["status"] != "QUOTED":
                     raise InvalidApplicationRequest("組合無法報價")
-                receipt = packages.enqueue(conn, self.store, self.customer, party, now)
+                receipt = packages.enqueue(conn, self.store, self.customer, party, now, demand_revision)
             elif action == "book":
                 catalog, _, expiry = offers(self.store, now, self.currency)
                 try:
