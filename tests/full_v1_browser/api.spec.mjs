@@ -3,7 +3,7 @@
 // 登入由瀏覽器 context 的 Authorization 標頭注入，頁面本身沒有憑證。範圍與替身見
 // docs/verification/workbench-browser/README.md。
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { expect, test as base } from '@playwright/test';
@@ -47,6 +47,13 @@ const test = base.extend({
       return host;
     });
     for (const host of hosts) {
+      // 每個案例結束時的資料庫紀錄留在結果檔，摘要由工作流程列出。
+      const { fingerprint, ...facts } = await host.facts();
+      const [epoch, state] = facts.leases.at(-1), [kind, , revision] = facts.case;
+      const claims = facts.lease_events.filter(([event]) => event === 'CLAIM').length;
+      testInfo.annotations.push({ type: 'database', description: `epoch ${epoch} ${state}，案件 ${kind} 版次 ${revision}，` +
+        `接手 ${claims}、回覆 ${facts.replies.length}、待送 ${facts.queued.length}、轉接 ${facts.transfers.length}` });
+      await testInfo.attach('database.json', { body: JSON.stringify(facts, null, 1), contentType: 'application/json' });
       const log = await host.close();
       if (log.trim()) await testInfo.attach('api_server.log', { body: log, contentType: 'text/plain' });
     }
@@ -619,7 +626,8 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
       const [a, b] = name === 'x-trace-id' ? values.map(value => UUID.test(value)) : values;
       return a === b ? [] : [`${label} ${name}：正式 ${a}，合成 ${b}`];
     }), ...(states(formal.json) === states(json) ? [] : [`${label} 狀態：正式 ${states(formal.json)}，合成 ${states(json)}`]),
-    ...differences(formal.json, json, label)];
+    // work_events 以 Work 識別值為鍵，先換成合成伺服器的識別值再比對。
+    ...differences(translate(formal.json), json, label)];
   };
   const found = [];
   for (const { action, method, path, key, body, response } of [...sent]) {
@@ -633,6 +641,8 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
     ['非標準 UUID 的鍵', `${thread}/claim`, { expected_epoch: 6 }, 'not-a-uuid'],
     ['空白回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: ' ' }, replyKey],
     ['轉接中再轉接', `${thread}/transfer`, { session_id: host.voice }],
+    ['交還後回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: '已交還' }, randomUUID()],
+    ['交還後再交還', `${thread}/release`, { expected_epoch: 6 }, randomUUID()],
     ['已交還後接手 Work', `/v1/workbench/works/${host.work}/take-over`, { case_id: host.case, reason: 'inbox',
       expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } }],
   ]) {
