@@ -13,10 +13,6 @@ on:
       doc_engine_mem_limit:
         description: DOC_ENGINE_MEM_LIMIT
         default: 4g
-      judge_probe_only:
-        description: 只查核判定伺服器的協定與單題耗時
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -27,7 +23,6 @@ concurrency:
 
 jobs:
   measure:
-    if: ${{ !inputs.judge_probe_only }}
     name: measure (${{ matrix.deployment }})
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
@@ -96,41 +91,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, verified 2026-12-24
         with:
           name: ${{ matrix.artifact }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .measurement-evidence/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 90
-  judge-probe:
-    if: inputs.judge_probe_only
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      MEASUREMENT_STATE_DIR: /var/tmp/ragflow-live/state
-      MEASUREMENT_EVIDENCE_DIR: ${{ github.workspace }}/.measurement-evidence
-      MEASUREMENT_RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
-        with:
-          persist-credentials: false
-      - name: Install verification dependencies
-        run: |
-          python3 -m venv .venv
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/pip install -r db/requirements.txt
-      - run: python3 scripts/evidence_judge_measurement.py install-sdk
-      - run: python3 scripts/evidence_judge_measurement.py fetch-model
-      - run: python3 scripts/evidence_judge_measurement.py start
-      - run: python3 scripts/evidence_judge_measurement.py judge --probe-only
-      - if: always()
-        run: python3 scripts/evidence_judge_measurement.py stop
-      - id: scan
-        if: always()
-        run: python3 scripts/ragflow_live_measurement.py scan
-      - if: always() && steps.scan.outcome == 'success'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, verified 2026-12-24
-        with:
-          name: judge-probe-${{ github.run_id }}-${{ github.run_attempt }}
           path: .measurement-evidence/
           include-hidden-files: true
           if-no-files-found: error

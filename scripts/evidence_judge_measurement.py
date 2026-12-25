@@ -453,7 +453,10 @@ def command_install_sdk(state: live.State, args: argparse.Namespace) -> int:
     live.run(sys.executable, "-m", "pip", "install", "--no-deps", "--only-binary", ":all:", "--require-hashes",
              "-r", str(requirements))
     live.run(sys.executable, "-m", "pip", "check")
-    return 0
+    result = live.verdict({"versions_match_pin": all(metadata.version(item["name"]) == item["version"] for item in packages)},
+                          note="pip 以 --require-hashes 核對每個套件的 SHA-256，不符時安裝失敗。", packages=packages)
+    state.write("judge-sdk.json", result)
+    return 0 if result["result"] == "passed" else 1
 
 
 def command_fetch_model(state: live.State, args: argparse.Namespace) -> int:
@@ -533,9 +536,9 @@ def command_judge(state: live.State, args: argparse.Namespace) -> int:
     state.write("judge-probe.json", probe)
     for row in probe["rows"]:
         print(f"{row['case_id']}: {row['outcome']}，{row['latency_ms']} ms", flush=True)
-    if probe["result"] != "passed" or args.probe_only:
-        print(f"協定查核: {probe['checks']}", flush=True)
-        return 0 if probe["result"] == "passed" else 1
+    if probe["result"] != "passed":
+        print(f"協定查核未通過: {probe['checks']}", flush=True)
+        return 1
     cases = load_cases(state.evidence, os.environ["MEASUREMENT_RUN_ID"])
     header = {
         "scope": SCOPE_NOTE, "run_id": os.environ["MEASUREMENT_RUN_ID"], "started_at": datetime.now(timezone.utc).isoformat(),
@@ -611,7 +614,6 @@ COMMANDS = {
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=sorted(COMMANDS))
-    parser.add_argument("--probe-only", action="store_true", help="judge 只查核協定與耗時，不計分")
     parser.add_argument("--state-dir", type=Path, default=Path(os.environ.get("MEASUREMENT_STATE_DIR", "/tmp/ragflow-live-state")))
     parser.add_argument("--evidence-dir", type=Path, default=Path(os.environ.get("MEASUREMENT_EVIDENCE_DIR", "/tmp/ragflow-live-evidence")))
     args = parser.parse_args(argv)
