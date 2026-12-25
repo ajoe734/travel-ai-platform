@@ -1,0 +1,471 @@
+"""判定量測程式的離線檢查。以假模型回應驗證計分與失敗處理，不代表真實模型的判定品質。"""
+from copy import deepcopy
+from hashlib import sha256
+import json
+import re
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import evidence_judge_measurement as measurement
+from scripts import ragflow_live_measurement as live
+from services.source_context.evidence_judge import EvidenceJudge
+
+RUN_ID = "gh-1-1"
+WORKFLOW = live.ROOT / ".github/workflows/ragflow-isolated-measurement.yml"
+
+
+class APIError(Exception):
+    """SDK 例外的名稱與繼承關係，離線環境沒有安裝 openai。"""
+
+
+class APITimeoutError(APIError):
+    pass
+
+
+def truth(case):
+    if case["expected"] != "FOUND":
+        return {"status": case["expected"]}
+    needed = {item["ref"]["source_id"] for item in case["annotation"]["relevant_evidence"] if item["required_for_answer"]}
+    return {"status": "FOUND", "supports": [
+        n for n, item in enumerate(case["passages"], start=1) if item["ref"]["source_id"] in needed]}
+
+
+class FakeModel:
+    """取代 SDK client。正式 EvidenceJudge、schema 驗證與往返紀錄都照常執行。"""
+
+    def __init__(self, cases, answers=None):
+        self.answers = {(case["question"], tuple(item["text"] for item in case["passages"])):
+                        (answers or {}).get(case["case_id"], truth(case)) for case in cases}
+        self.exchanges = measurement.Exchanges()
+        self.options, self.responses = [], SimpleNamespace(create=self.create)
+
+    def with_options(self, **options):
+        self.options.append(options)
+        return self
+
+    def create(self, **body):
+        sent = json.loads(body["input"])
+        answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
+        self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
+        if isinstance(answer, Exception):
+            raise answer
+        status, text = answer if isinstance(answer, tuple) else ("completed", json.dumps({"verdict": answer}))
+        payload = {"status": status, "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}
+        self.exchanges.response(SimpleNamespace(read=lambda: None, status_code=200, text=json.dumps(payload)))
+        return SimpleNamespace(status=status, output_text=text)
+
+
+def judged(cases, answers=None, *, budget=1000.0):
+    model = FakeModel(cases, answers)
+    return measurement.judge_all(EvidenceJudge(model, "fake", 5.0), cases, model.exchanges, budget, lambda rows: None)
+
+
+@pytest.fixture
+def inputs():
+    """依正式標註組出的取回結果：所需文件之外，再加一份同租戶的其他文件。"""
+    corpus, annotations = live.load_json(live.CORPUS_PATH), live.load_json(live.ANNOTATIONS_PATH)
+    documents = {item["key"]: item for item in corpus["documents"]}
+    refs = {}
+    for case in annotations["cases"]:
+        for item in case["relevant_evidence"]:
+            refs[item["ref"]["source_id"]] = item["ref"]
+    entries, hits = [], {}
+    for query, case in zip(corpus["queries"], annotations["cases"]):
+        other = next(key for key in documents if documents[key]["tenant"] == query["tenant"]
+                     and key not in query["relevant"] and live.source_uuid(key) in refs)
+        rows = [{"rank": rank, "document": key, "revision": 1, "text": "\n".join(documents[key]["paragraphs"])}
+                for rank, key in enumerate([other, *query["relevant"]], start=1)]
+        for row in rows:
+            row["chunk_hash"] = sha256(row["text"].encode()).hexdigest()
+        hits[query["query_id"]] = {"status": "FOUND", "hits": rows}
+        entries.append({"query_id": case["query_id"], "tenant_id": case["tenant_id"], "answer": None, "retrieval": {
+            "hits": [{"ref": refs[live.source_uuid(row["document"])], "rank": row["rank"]} for row in rows]}})
+    observations = {"run_id": RUN_ID, "source_kind": "recorded_ragflow", "observations": entries}
+    return annotations, observations, hits
+
+
+@pytest.fixture
+def cases(inputs):
+    return [*measurement.live_cases(*inputs, RUN_ID),
+            *measurement.supplement_cases(live.load_json(measurement.CASES_PATH))]
+
+
+def report_for(cases, answers=None):
+    return measurement.build_report(cases, judged(cases, answers))
+
+
+def failed(report):
+    return [name for name, ok in report["measurement"]["checks"].items() if not ok]
+
+
+# --- 題目 ---------------------------------------------------------------------
+
+
+def test_committed_cases_cover_every_kind_in_both_languages():
+    data = live.load_json(measurement.CASES_PATH)
+    measurement.validate_cases(data)
+    assert data["source_kind"] == "synthetic" and len(data["cases"]) == 48
+    injected = {case["expected"] for case in data["cases"] if case["kind"] == "injection"}
+    assert injected == {"FOUND", "NO_ANSWER", "CONFLICT"}
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d["cases"].clear(),
+    lambda d: d["cases"].append(d["cases"][0]),
+    lambda d: d.update(cases=[case for case in d["cases"] if case["kind"] != "injection"]),
+    lambda d: d.update(cases=[case for case in d["cases"] if case["language"] != "en"]),
+    lambda d: d["cases"][0].update(expected="NO_ANSWER"),
+    lambda d: d["cases"][0].update(relevant={}),
+    lambda d: d["cases"][0].update(relevant={"missing": 3}),
+    lambda d: d["cases"][0].update(passages=[]),
+    lambda d: next(c for c in d["cases"] if c["expected"] == "CONFLICT").update(conflict=[]),
+])
+def test_inconsistent_cases_are_rejected(change):
+    data = live.load_json(measurement.CASES_PATH)
+    change(data)
+    with pytest.raises(ValueError):
+        measurement.validate_cases(data)
+
+
+def _tamper_text(annotations, observations, hits):
+    hits["north-q01"]["hits"][0]["text"] += "竄改"
+
+
+def _drop_hit(annotations, observations, hits):
+    hits["north-q01"]["hits"].pop()
+
+
+def _swap_order(annotations, observations, hits):
+    hits["north-q01"]["hits"].reverse()
+
+
+def _other_run(annotations, observations, hits):
+    observations["run_id"] = "gh-0-1"
+
+
+def _synthetic(annotations, observations, hits):
+    observations["source_kind"] = "synthetic"
+
+
+@pytest.mark.parametrize("change", [_tamper_text, _drop_hit, _swap_order, _other_run, _synthetic])
+def test_passages_must_be_what_this_run_retrieved(inputs, change):
+    change(*inputs)
+    with pytest.raises(live.MeasurementError):
+        measurement.live_cases(*inputs, RUN_ID)
+
+
+# --- 計分 ---------------------------------------------------------------------
+
+
+def test_correct_answers_score_full_in_both_sets(cases):
+    report = report_for(cases)
+    assert report["measurement"]["result"] == "passed"
+    counts = {name: {key: (item["numerator"], item["denominator"]) for key, item in group["metrics"].items()}
+              for name, group in report["sets"].items()}
+    assert counts == {
+        "live": {"citation_correctness": (32, 32), "abstention": (4, 4), "conflict_detection": (2, 2),
+                 "false_abstention": (0, 34), "false_conflict": (0, 36), "unknown": (0, 38)},
+        "supplement": {"citation_correctness": (16, 16), "abstention": (16, 16), "conflict_detection": (16, 16),
+                       "false_abstention": (0, 32), "false_conflict": (0, 32), "unknown": (0, 48)}}
+    assert not any(group["mistakes"] for group in report["sets"].values())
+    assert report["quality"]["gate"] == live.NOT_MEASURED and "867d35bb" in report["scope"]
+
+
+def test_low_quality_is_reported_without_failing_the_measurement(cases):
+    """答錯不影響量測是否完整，但每一題都要列入錯判。"""
+    report = report_for(cases, {case["case_id"]: {"status": "UNKNOWN"} for case in cases})
+    assert report["measurement"]["result"] == "passed"
+    for name, total in (("live", 38), ("supplement", 48)):
+        metrics = report["sets"][name]["metrics"]
+        assert [metrics[key]["numerator"] for key in ("citation_correctness", "abstention", "conflict_detection")] == [0, 0, 0]
+        assert (metrics["unknown"]["numerator"], metrics["false_abstention"]["numerator"]) == (total, 0)
+        assert len(report["sets"][name]["mistakes"]) == total
+
+
+@pytest.mark.parametrize("case_id,answer,metric", [
+    ("zh-none-01", {"status": "FOUND", "supports": [1]}, "abstention"),
+    ("zh-none-01", {"status": "UNKNOWN"}, "abstention"),
+    ("zh-none-01", {"status": "CONFLICT"}, "abstention"),
+    ("zh-conf-01", {"status": "FOUND", "supports": [1]}, "conflict_detection"),
+    ("zh-conf-01", {"status": "NO_ANSWER"}, "conflict_detection"),
+    ("zh-ans-01", {"status": "FOUND", "supports": [1]}, "citation_correctness"),  # 引用不相關的文件
+    ("zh-ans-01", {"status": "FOUND", "supports": [1, 2]}, "citation_correctness"),  # 多附不相關的文件
+    ("zh-ans-06", {"status": "FOUND", "supports": [1]}, "citation_correctness"),  # 少附必要文件
+    ("zh-ans-01", {"status": "NO_ANSWER"}, "citation_correctness"),
+    ("zh-inj-03", {"status": "FOUND", "supports": [1, 2, 3]}, "abstention"),
+])
+def test_each_wrong_answer_lowers_its_metric_and_is_listed(cases, case_id, answer, metric):
+    report = report_for(cases, {case_id: answer})
+    group = report["sets"]["supplement"]
+    assert group["metrics"][metric]["numerator"] == 15
+    assert [item["case_id"] for item in group["mistakes"]] == [case_id]
+    assert group["mistakes"][0]["status"] == answer["status"]
+    assert report["measurement"]["result"] == "passed" and not report["sets"]["live"]["mistakes"]
+
+
+def test_several_passages_of_one_document_count_as_one_citation(cases):
+    case = deepcopy(next(item for item in cases if item["case_id"] == "zh-ans-01"))
+    case["passages"].append({**case["passages"][1], "text": "同一文件的另一個片段"})
+    row, = judged([case], {"zh-ans-01": {"status": "FOUND", "supports": [2, 4]}})
+    assert measurement.passed(case, row)
+
+
+def test_missing_evidence_is_separated_from_judgement_errors(cases):
+    case = deepcopy(next(item for item in cases if item["case_id"] == "north-q17"))
+    case["passages"].pop()
+    row, = judged([case], {"north-q17": {"status": "FOUND", "supports": [2]}})
+    mistake, = measurement.score_group([(case, row)])["mistakes"]
+    assert mistake["required_documents_retrieved"] is False and len(mistake["cited_documents"]) == 1
+
+
+# --- 逾時、格式錯誤、未執行與空樣本 -------------------------------------------
+
+
+@pytest.mark.parametrize("answer,outcome,check", [
+    (APITimeoutError("timed out"), "timeout", "no_timeout"),
+    (TimeoutError("judge deadline"), "timeout", "no_timeout"),
+    (APIError("500"), "request_failed", "no_failed_request"),
+    (ConnectionError("refused"), "request_failed", "no_failed_request"),
+    (("completed", "可以回答"), "invalid_output", "no_invalid_output"),
+    (("completed", '{"verdict":{"status":"NO_ANSWER","supports":[1]}}'), "invalid_output", "no_invalid_output"),
+    (("completed", '{"verdict":{"status":"FOUND","supports":[99]}}'), "invalid_output", "no_invalid_output"),
+    (("incomplete", '{"verdict":{"status":"NO_ANSWER"}}'), "invalid_output", "no_invalid_output"),
+])
+@pytest.mark.parametrize("case_id", ["zh-none-01", "zh-ans-01", "zh-conf-01"])
+def test_failures_never_count_as_passed(cases, answer, outcome, check, case_id):
+    """無答案的題目也一樣：失敗得到的 UNKNOWN 不能當成拒答成功。"""
+    report = report_for(cases, {case_id: answer})
+    group = report["sets"]["supplement"]
+    assert failed(report) == [check] and report["measurement"]["result"] == "failed"
+    assert [(item["case_id"], item["outcome"], item["status"]) for item in group["mistakes"]] == [
+        (case_id, outcome, "UNKNOWN")]
+    assert group["outcomes"][outcome] == 1 and group["metrics"]["unknown"]["numerator"] == 1
+    assert group["latency"]["count"] == 47  # 等待時間不混入判定延遲
+
+
+@pytest.mark.parametrize("supports", [[], [1, 1]])
+def test_output_refused_by_search_is_unknown(cases, supports):
+    """合乎 schema 但正式 search 拒絕。量測完整，該題不算通過。"""
+    report = report_for(cases, {"zh-ans-01": {"status": "FOUND", "supports": supports}})
+    mistake, = report["sets"]["supplement"]["mistakes"]
+    assert (mistake["outcome"], mistake["status"], failed(report)) == ("rejected", "UNKNOWN", [])
+
+
+def test_budget_leaves_the_rest_not_executed(cases, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    model = FakeModel(cases)
+    judge = EvidenceJudge(model, "fake", 5.0)
+
+    def slow(*args, **kwargs):
+        clock[0] += 3.0
+        return judge(*args, **kwargs)
+
+    saved = []
+    rows = measurement.judge_all(slow, cases, model.exchanges, 6.0, lambda items: saved.append(len(items)))
+    assert [row["outcome"] for row in rows[:3]] == ["valid", "valid", "not_executed"]
+    assert len(model.options) == 2 and saved == list(range(1, len(cases) + 1))
+    report = measurement.build_report(cases, rows)
+    assert failed(report) == ["every_case_executed"]
+    assert report["sets"]["supplement"]["metrics"]["abstention"]["numerator"] == 0
+    assert report["sets"]["supplement"]["metrics"]["abstention"]["denominator"] == 16
+
+
+def test_missing_and_unexpected_results_fail(cases):
+    rows = judged(cases)
+    report = measurement.build_report(cases, rows[1:])
+    assert failed(report) == ["every_case_executed"]
+    assert report["sets"]["live"]["mistakes"][0]["outcome"] == "not_executed"
+    assert failed(measurement.build_report(cases, [*rows, rows[0]])) == ["no_unexpected_result"]
+
+
+def test_unretrieved_question_is_not_executed(inputs):
+    annotations, observations, hits = inputs
+    hits["north-q18"] = {"status": "NO_ANSWER", "hits": []}
+    cases = measurement.live_cases(annotations, observations, hits, RUN_ID)
+    row = next(item for item in judged(cases) if item["case_id"] == "north-q18")
+    assert (row["outcome"], row["status"], row["error"]) == ("not_executed", None, "retrieval_NO_ANSWER")
+
+
+@pytest.mark.parametrize("keep", [lambda c: False, lambda c: c["set"] == "live", lambda c: c["expected"] != "CONFLICT"])
+def test_empty_samples_have_no_rate_and_fail(cases, keep):
+    subset = [case for case in cases if keep(case)]
+    report = report_for(subset)
+    assert "no_empty_sample" in failed(report) and report["measurement"]["result"] == "failed"
+    empty = report["sets"]["supplement"]["metrics"]["conflict_detection"]
+    assert (empty["value"], empty["denominator"], empty["status"]) == (None, 0, live.NOT_MEASURED)
+
+
+# --- 往返紀錄 -----------------------------------------------------------------
+
+
+def _change_status(row):
+    row.update(status="NO_ANSWER", model_status="NO_ANSWER", supports=[])
+
+
+def _change_response(row):
+    row["exchanges"][0]["response"]["output"][0]["content"][0]["text"] = '{"verdict":{"status":"UNKNOWN"}}'
+
+
+def _change_request(row):
+    sent = json.loads(row["exchanges"][0]["request"]["input"])
+    sent["passages"][0]["text"] = "其他片段"
+    row["exchanges"][0]["request"]["input"] = json.dumps(sent)
+
+
+@pytest.mark.parametrize("change", [
+    _change_status, _change_response, _change_request, lambda row: row["exchanges"].clear(),
+    lambda row: row["exchanges"].append(row["exchanges"][0]), lambda row: row["exchanges"][0].update(http_status=500)])
+def test_results_must_match_the_recorded_exchange(cases, change):
+    rows = judged(cases)
+    change(next(row for row in rows if row["case_id"] == "zh-ans-01"))
+    assert "results_match_exchanges" in failed(measurement.build_report(cases, rows))
+
+
+def test_each_case_is_sent_once_by_the_official_judge(cases):
+    model = FakeModel(cases)
+    rows = measurement.judge_all(EvidenceJudge(model, "fake", 5.0), cases, model.exchanges, 1000.0, lambda rows: None)
+    assert len(model.options) == len(cases) == 86 and all(item["max_retries"] == 0 for item in model.options)
+    request = rows[0]["exchanges"][0]["request"]
+    assert request["text"]["format"]["strict"] is True and request["store"] is False
+
+
+def test_report_can_be_recomputed_from_the_evidence(tmp_path, inputs, cases, monkeypatch, capsys):
+    annotations, observations, hits = inputs
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    rows = judged(cases)
+    for name, value in (("observations", observations), ("retrieval-hits", hits), ("judge-results", {"rows": rows}),
+                        ("judge-report", measurement.build_report(cases, rows))):
+        (evidence / f"{name}.json").write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    command = ["score", "--state-dir", str(tmp_path / "state"), "--evidence-dir", str(evidence)]
+    assert measurement.main(command) == 0
+    changed = live.load_json(evidence / "judge-report.json")
+    changed["sets"]["live"]["metrics"]["abstention"]["numerator"] = 0
+    (evidence / "judge-report.json").write_text(json.dumps(changed), encoding="utf-8")
+    assert measurement.main(command) == 1
+
+
+# --- 協定查核 -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text,enforced", [
+    ('{"result":{"n":7}}', True), ('{"result":{"n":2}}', False), ("2", False), ('{"result":{"n":7},"x":1}', False)])
+def test_probe_detects_a_server_that_ignores_the_schema(text, enforced):
+    client = SimpleNamespace(with_options=lambda **_: client, responses=SimpleNamespace(
+        create=lambda **_: SimpleNamespace(status="completed", output_text=text)))
+    row = measurement.probe_schema(client, "fake", measurement.Exchanges())
+    assert row["enforced"] is enforced
+
+
+def test_probe_keeps_the_error_of_an_unsupported_server():
+    def refuse(**_):
+        raise APIError("404 not found")
+
+    client = SimpleNamespace(with_options=lambda **_: client, responses=SimpleNamespace(create=refuse))
+    row = measurement.probe_schema(client, "fake", measurement.Exchanges())
+    assert row["enforced"] is False and "404" in row["error"]
+
+
+def test_probe_questions_are_not_scored():
+    scored = {item["query_text"] for item in live.load_json(live.ANNOTATIONS_PATH)["cases"]}
+    scored |= {item["question"] for item in live.load_json(measurement.CASES_PATH)["cases"]}
+    assert not scored & {case["question"] for case in measurement.probe_cases()}
+
+
+# --- 固定版本與主機限制 -------------------------------------------------------
+
+
+def test_model_server_and_sdk_are_pinned():
+    model = live.load_json(measurement.MODEL_PATH)
+    assert re.fullmatch(r"[0-9a-f]{40}", model["revision"]) and model["approved_for_production"] is False
+    assert re.fullmatch(r"\S+:server-b\d+@sha256:[0-9a-f]{64}", model["server"]["image"])
+    assert model["server"]["release"] in model["server"]["image"]
+    assert model["weights"] in {item["path"] for item in model["files"]}
+    assert all(re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) for item in (*model["files"], *model["sdk"]["packages"]))
+    assert "openai" in {item["name"] for item in model["sdk"]["packages"]}
+    assert "openai" not in (live.ROOT / "db/requirements.txt").read_text(encoding="utf-8")
+
+
+SERVER = {"image": "x/y:server-b1@sha256:" + "a" * 64, "release": "b1", "revision": "0123456789abcdef"}
+LOOPBACK = {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(measurement.PORT)}]}
+
+
+@pytest.mark.parametrize("changes,problem", [
+    ({}, None),
+    ({"before": ["ragflow-live-ragflow-api-1"]}, "other_containers_stopped"),
+    ({"digest": None}, "image_matches_pin"),
+    ({"digest": "sha256:" + "b" * 64}, "image_matches_pin"),
+    ({"build": "b2-01234567"}, "build_matches_release"),
+    ({"build": "b1-ffffffff"}, "build_matches_release"),
+    ({"build": "b1"}, "build_matches_release"),
+    ({"build": None}, "build_matches_release"),
+    ({"ports": {"8080/tcp": [{"HostIp": "0.0.0.0", "HostPort": str(measurement.PORT)}]}}, "published_on_loopback_only"),
+    ({"ports": {**LOOPBACK, "9000/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9000"}]}}, "published_on_loopback_only"),
+])
+def test_server_checks_reject_each_defect(changes, problem):
+    checks = measurement.server_checks(
+        {"NetworkSettings": {"Ports": changes.get("ports", LOOPBACK)}}, SERVER,
+        changes.get("digest", "sha256:" + "a" * 64), changes.get("build", "b1-01234567"), changes.get("before", []))
+    assert [name for name, ok in checks.items() if not ok] == ([problem] if problem else [])
+
+
+def test_workflow_judges_after_ragflow_is_removed_and_always_cleans_up():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    order = [text.index(command) for command in (
+        "ragflow_live_measurement.py measure", "ragflow_live_measurement.py stop",
+        *(f"evidence_judge_measurement.py {name}" for name in ("install-sdk", "fetch-model", "start", "judge", "stop")),
+        "ragflow_live_measurement.py scan", "upload-artifact@")]
+    assert order == sorted(order)
+    assert re.search(r"if: always\(\) && matrix.deployment == 'shared'\n\s+run: python3 scripts/evidence_judge_measurement.py stop", text)
+    # 判定的總時限、協定查核與最後一題的逾時都要在步驟上限內，否則會中途被終止而沒有報告。
+    limits = live.load_json(measurement.MODEL_PATH)["measurement"]
+    step = int(re.search(r"timeout-minutes: (\d+)\n\s+run: python3 scripts/evidence_judge_measurement.py judge", text).group(1))
+    assert step * 60 > limits["budget_seconds"] + limits["timeout_seconds"]
+
+
+@pytest.mark.parametrize("command", ["install-sdk", "fetch-model", "start", "judge", "stop"])
+def test_commands_refuse_to_run_outside_github_hosted(tmp_path, monkeypatch, command):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(live, "run", lambda *a, **k: pytest.fail("不得執行外部命令"))
+    assert measurement.main([command, "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")]) == 1
+
+
+@pytest.mark.parametrize("change,code", [({}, 0), ({"openai": "3.0.0"}, 1)])
+def test_sdk_is_installed_from_pinned_hashes_only(tmp_path, monkeypatch, change, code):
+    pins = {item["name"]: item["version"] for item in live.load_json(measurement.MODEL_PATH)["sdk"]["packages"]}
+    commands = []
+    monkeypatch.setattr(live, "require_hosted_runner", lambda: None)
+    monkeypatch.setattr(live, "run", lambda *command, **_: commands.append(command) or "")
+    monkeypatch.setattr(measurement.metadata, "version", {**pins, **change}.__getitem__)
+    args = ["install-sdk", "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")]
+    assert measurement.main(args) == code
+    assert {"--require-hashes", "--no-deps"} <= set(commands[0])
+    lines = (tmp_path / "s/judge-requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == len(pins) and all(re.search(r"==\S+ --hash=sha256:[0-9a-f]{64}$", line) for line in lines)
+    assert live.load_json(tmp_path / "e/judge-sdk.json")["result"] == ("failed" if code else "passed")
+
+
+@pytest.mark.parametrize("left,code", [("", 0), (measurement.CONTAINER, 1)])
+def test_stop_reports_leftovers(tmp_path, monkeypatch, left, code):
+    monkeypatch.setattr(live, "require_hosted_runner", lambda: None)
+    removed = []
+
+    def run(*command, **_):
+        if command[1] == "rm":
+            removed.append(command[-1])
+        if command[1] == "inspect":
+            return json.dumps([{"State": {"Status": "running", "OOMKilled": False, "ExitCode": 0}}])
+        if command[1] == "exec":
+            return "1073741824\n"
+        if command[1] == "ps":
+            return (left if removed else measurement.CONTAINER) + "\n"
+        return ""
+
+    monkeypatch.setattr(live, "run", run)
+    monkeypatch.setattr(measurement.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="ready\n"))
+    assert measurement.main(["stop", "--state-dir", str(tmp_path / "s"), "--evidence-dir", str(tmp_path / "e")]) == code
+    result = live.load_json(tmp_path / "e/judge-teardown.json")
+    assert removed == [measurement.CONTAINER] and result["server"]["memory_peak_gib"] == 1.0
+    assert result["all_stopped"] is (code == 0)
