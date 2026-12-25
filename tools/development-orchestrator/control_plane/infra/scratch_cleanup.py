@@ -13,6 +13,12 @@ Two mechanisms, both driven by `supervisor.scratch_cleanup` in the config:
 2. Workers also write literal `/tmp/<name>` paths, which TMPDIR cannot
    redirect. A periodic sweep removes those once they are idle and unused.
 
+Two things never expire. What an open card names is kept however old it is.
+Unsaved git work is kept for `protected_idle_hours` and after that leaves only as
+`<report dir>/archive/<time>-<name>-<digest>.tar.gz`, unpacked and compared with
+the original first. `tar -xpzf <archive> -C <root>` puts it back. Nothing deletes
+these archives; that is for a person to decide.
+
 The sweep walks hundreds of thousands of files, which takes far longer than a
 supervisor tick may. It therefore runs as a child process
 (bin/scratch-cleanup.py) and the supervisor only starts it and reads its report.
@@ -29,6 +35,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -67,6 +74,7 @@ DEFAULTS: dict[str, Any] = {
     "protected_idle_hours": 72.0,
     "pytest_idle_hours": 24.0,
     "pytest_keep_runs": 3,
+    "archive_min_free_gb": 5.0,
     "max_runtime_seconds": 1800.0,
     "log_retention_days": 14.0,
 }
@@ -177,6 +185,7 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
                 ),
                 "removed": report.get("removed"),
                 "bytes": report.get("bytes"),
+                "archived": report.get("archived"),
                 "kept": report.get("kept"),
                 "errors": report.get("errors"),
                 "truncated": report.get("truncated"),
@@ -216,6 +225,80 @@ def _start_sweep(config: dict[str, Any], settings: dict[str, Any]) -> None:
 # --- sweep (child process) -------------------------------------------------
 
 
+def open_task_texts(board: dict[str, Any]) -> tuple[str, ...]:
+    """Every string the open cards hold, with their handoffs and blockers.
+
+    Taken from the parsed board, because JSON escapes quotes and backslashes. A
+    board of another shape raises: it would leave every card unprotected.
+    """
+    def strings(value: Any) -> Iterable[str]:
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (dict, list)):
+            for item in value.values() if isinstance(value, dict) else value:
+                yield from strings(item)
+
+    tasks = board.get("tasks", [])
+    if not isinstance(tasks, list):
+        raise ValueError("the board's tasks are not a list")
+    cards = [task for task in tasks if str(task.get("status") or "").strip().lower() != "done"]
+    ids = {task.get("id") for task in cards}
+    notes = [
+        note for key in ("handoffs", "blockers") for note in board.get(key) or []
+        if note.get("task_id") in ids
+    ]
+    return tuple(strings([*cards, *notes]))
+
+
+class BorrowedObjects(Exception):
+    """A repository reads objects from outside the entry, so a copy is not whole."""
+
+
+def tree_contents(path: Path) -> dict[str, tuple[Any, ...]]:
+    """What a copy of `path` must reproduce, by relative path. Raises if unreadable."""
+    contents: dict[str, tuple[Any, ...]] = {}
+    pending = [path]
+    while pending:
+        item = pending.pop()
+        info = item.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        key = str(item.relative_to(path))
+        if stat.S_ISDIR(info.st_mode):
+            contents[key] = ("directory", mode)
+            pending.extend(Path(child.path) for child in os.scandir(item))
+        elif stat.S_ISREG(info.st_mode):
+            with item.open("rb") as handle:
+                contents[key] = ("file", mode, info.st_size, hashlib.file_digest(handle, "sha256").hexdigest())
+        elif stat.S_ISLNK(info.st_mode):
+            contents[key] = ("symlink", os.readlink(item))
+        elif stat.S_ISFIFO(info.st_mode):
+            contents[key] = ("fifo", mode)
+        elif not stat.S_ISSOCK(info.st_mode):  # A socket without its process is nothing.
+            raise OSError(f"cannot archive the special file {key}")
+    return contents
+
+
+def borrows_objects(path: Path, contents: Iterable[str]) -> bool:
+    for key in contents:
+        if not key.endswith("objects/info/alternates"):
+            continue
+        objects = (path / key).parents[1]
+        for line in (path / key).read_text(encoding="utf-8", errors="surrogateescape").splitlines():
+            if line and not line.startswith("#"):
+                target = (objects / line).resolve(strict=False)
+                if target != path and path not in target.parents:
+                    return True
+    return False
+
+
+def _fsync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _unsafe_root(root: Path, protected: Iterable[Path]) -> str | None:
     """The sweep deletes top-level entries, so the root must be a temp directory."""
     if not root.is_absolute() or root == Path(root.anchor) or not root.is_dir():
@@ -235,6 +318,7 @@ class Sweep:
         repo_root: Path,
         state: dict[str, Any],
         documents: Iterable[str] = (),
+        open_documents: Iterable[str] = (),
         apply: bool = False,
         proc: Path = Path("/proc"),
         record: Callable[[dict[str, Any]], None] | None = None,
@@ -248,6 +332,9 @@ class Sweep:
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
         self.documents = tuple(documents)
+        self.open_documents = tuple(open_documents)
+        archive_root = settings.get("archive_root")
+        self.archive_root = Path(archive_root).resolve() if archive_root else None
         self.active_runs = {
             run_scratch_dir(self.root, run_id).name
             for run_id, worker in (state.get("workers") or {}).items()
@@ -260,6 +347,7 @@ class Sweep:
         self.errors: list[str] = []
         self.removed = 0
         self.bytes = 0
+        self.archived = 0
         self.truncated = False
 
     # -- evidence that something still needs an entry
@@ -398,21 +486,63 @@ class Sweep:
         A bare repository has no status, so it always counts as unsaved.
         """
         checkout = git_entry.parent if git_entry.name == ".git" else git_entry
+        # Or git answers for a repository around one that it cannot read.
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(checkout.parent)}
         for args in (
-            ["status", "--porcelain"],
+            # Stated because status.showUntrackedFiles can hide new files.
+            ["status", "--porcelain", "--untracked-files=normal"],
             # --all rather than --branches: a stash is a ref of its own.
             ["log", "--oneline", "-1", "HEAD", "--all", "--not", "--remotes"],
         ):
             try:
                 result = subprocess.run(
                     ["git", "--no-optional-locks", "-C", str(checkout), *args],
-                    capture_output=True, text=True, errors="replace", check=False, timeout=120,
+                    capture_output=True, text=True, errors="replace", check=False, timeout=120, env=env,
                 )
             except (OSError, subprocess.SubprocessError):
                 return True
             if result.returncode != 0 or result.stdout.strip():
                 return True
         return False
+
+    def archive(self, path: Path, name: str) -> Path:
+        """Store `path` outside the root and prove that the copy can be unpacked.
+
+        Raises when it cannot. The caller must then keep the original.
+        """
+        if self.archive_root is None:
+            raise OSError("no archive directory is configured")
+        contents = tree_contents(path)
+        if borrows_objects(path, contents):
+            raise BorrowedObjects(name)
+        self.archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        partial = self.archive_root / ".partial"
+        partial.mkdir(mode=0o700)
+        try:
+            # The archive and the copy unpacked from it exist side by side.
+            size = sum(4096 + (entry[2] if entry[0] == "file" else 0) for entry in contents.values())
+            needed = 2 * size + float(self.settings["archive_min_free_gb"]) * 1024 ** 3
+            free = shutil.disk_usage(partial).free
+            if free < needed:
+                raise OSError(f"archiving needs {needed / 1024 ** 3:.1f} GB free, there are {free / 1024 ** 3:.1f}")
+            written = partial / "entry.tar.gz"
+            with tarfile.open(written, "w:gz", compresslevel=6) as tar:
+                tar.add(path, arcname=name)
+            _fsync(written)
+            restored = partial / "restored"
+            with tarfile.open(written, "r:gz") as tar:
+                # Our own files: keep their modes and links exactly as they are.
+                tar.extractall(restored, filter="fully_trusted")
+            if tree_contents(restored / name) != contents:
+                raise OSError("the archive does not reproduce the original")
+            slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name)[:80]
+            digest = hashlib.sha256(os.fsencode(name)).hexdigest()[:10]
+            final = self.archive_root / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{slug}-{digest}.tar.gz"
+            written.rename(final)
+            _fsync(self.archive_root)
+            return final
+        finally:
+            self._remove(partial)
 
     # -- decisions
 
@@ -422,26 +552,48 @@ class Sweep:
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""
         now = time.time()
+        if any(self.refers_to(text, name) for text in self.open_documents):
+            return self.keep("open_task")
         if self.in_use(name):
             return self.keep("in_use")
         if self.holds_mount(path):
             return self.keep("mount")
         cutoff = now - idle_hours * 3600.0
-        newest, size, repos, mounted = self.inspect(path, cutoff)
+        seen = newest, size, repos, mounted = self.inspect(path, cutoff)
         if newest > cutoff:
             return self.keep("recent")
         if mounted:
             return self.keep("mount")
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
-        if newest > now - float(self.settings["protected_idle_hours"]) * 3600.0:
-            if any(self.refers_to(text, name) for text in self.documents):
-                return self.keep("mentioned")
-            if any(self.unsaved_git(repo) for repo in repos):
-                return self.keep("unsaved_git")
-        if self.in_use(name):
-            return self.keep("in_use")
+        protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
+        if protected and any(self.refers_to(text, name) for text in self.documents):
+            return self.keep("mentioned")
+        unsaved = any(self.unsaved_git(repo) for repo in repos)
+        if unsaved and protected:
+            return self.keep("unsaved_git")
         entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+        archive: Path | None = None
+        if unsaved:
+            entry["unsaved_git"] = True
+            if self.apply:
+                try:
+                    archive = self.archive(path, name)
+                except BorrowedObjects:
+                    return self.keep("git_alternates")
+                except Exception as exc:  # Whatever went wrong, there is no proven copy.
+                    self.errors.append(f"{name}: not archived: {exc}"[:240])
+                    return self.keep("archive_failed")
+                entry.update(archive=str(archive), archive_bytes=archive.stat().st_size)
+                self._busy = (float("-inf"), "")  # That took a while; look again.
+        reason = "in_use" if self.in_use(name) else None
+        # Any change since the first look has a newer ctime than all it saw.
+        if reason is None and repos and self.inspect(path, cutoff) != seen:
+            reason = "changed"
+        if reason:
+            if archive:
+                archive.unlink()  # The original stays, so this is a stale duplicate.
+            return self.keep(reason)
         # Logged first: a restart of the supervisor kills the sweep mid-removal.
         self._log(entry)
         if self.apply:
@@ -451,7 +603,8 @@ class Sweep:
                 self._log({**entry, "error": "not fully removed"})
                 return self.keep("failed")
         self.removed += 1
-        self.bytes += size
+        self.bytes += size - entry.get("archive_bytes", 0)
+        self.archived += archive is not None
         self.entries.append(entry)
 
     def _log(self, entry: dict[str, Any]) -> None:
@@ -515,9 +668,15 @@ class Sweep:
         return self.truncated
 
     def run(self) -> dict[str, Any]:
-        problem = _unsafe_root(self.root, [Path.home(), self.repo_root])
+        protected = [Path.home(), self.repo_root, *([self.archive_root] if self.archive_root else [])]
+        problem = _unsafe_root(self.root, protected)
         if problem:
             raise RuntimeError(problem)
+        if self.apply and self.archive_root:
+            try:
+                self._remove(self.archive_root / ".partial")  # Of a sweep that was killed.
+            except OSError:
+                pass  # Archiving will fail and say why; the rest can still go.
         # Oldest first, so a sweep that runs out of time still makes progress.
         found: list[tuple[float, Path]] = []
         for child in os.scandir(self.root):
@@ -556,6 +715,7 @@ class Sweep:
             "applied": self.apply,
             "removed": self.removed,
             "bytes": self.bytes,
+            "archived": self.archived,
             "kept": self.kept,
             "truncated": self.truncated,
             "error_count": len(self.errors),

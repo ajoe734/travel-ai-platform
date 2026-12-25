@@ -323,7 +323,7 @@ class SweepTests(ScratchCase):
 class UnsavedWorkTests(ScratchCase):
     """Past every limit: unsaved git work leaves only as a proven archive."""
 
-    def during_verification(self, action) -> None:
+    def during_verification(self, action):
         """Run `action(archive file)` when the sweep opens its archive to check it."""
         real = tarfile.open
 
@@ -332,9 +332,7 @@ class UnsavedWorkTests(ScratchCase):
                 action(Path(name))
             return real(name, mode, *args, **kwargs)
 
-        patcher = mock.patch("tarfile.open", opened)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        return mock.patch("tarfile.open", opened)
 
     def assert_kept(self, path: Path, reason: str, **sweep) -> None:
         self.assertEqual(self.sweep(hours=9999, **sweep)["kept"], {reason: 1})
@@ -379,6 +377,7 @@ class UnsavedWorkTests(ScratchCase):
         self.assertEqual(self.sweep(hours=9999)["removed"], len(names))
         self.assertEqual(list(self.root.iterdir()), [])
         self.assertEqual(len(self.archived()), len(names))
+        self.assertEqual(self.archives.stat().st_mode & 0o777, 0o700)
         # As the module documents it: unpack below the scratch root.
         for archive in self.archived():
             subprocess.run(["tar", "-xpzf", str(archive), "-C", str(self.root)], check=True)
@@ -413,7 +412,9 @@ class UnsavedWorkTests(ScratchCase):
         path = self.dirty_clone()
         blocker = self.repo.parent / "blocker"
         blocker.write_text("a file, not a directory", encoding="utf-8")
+        other = self.entry("round-1")
         self.assert_kept(path, "archive_failed", failures=1, archive_root=str(blocker / "archives"))
+        self.assertFalse(other.exists())
 
     def test_kept_when_no_archive_directory_is_known(self) -> None:
         path = self.dirty_clone()
@@ -434,8 +435,8 @@ class UnsavedWorkTests(ScratchCase):
 
     def test_kept_when_the_archive_is_damaged(self) -> None:
         path = self.dirty_clone()
-        self.during_verification(lambda archive: os.truncate(archive, archive.stat().st_size // 2))
-        self.assert_kept(path, "archive_failed", failures=1)
+        with self.during_verification(lambda archive: os.truncate(archive, archive.stat().st_size // 2)):
+            self.assert_kept(path, "archive_failed", failures=1)
 
     def test_kept_when_the_archive_unpacks_to_something_else(self) -> None:
         path = self.dirty_clone()
@@ -451,13 +452,13 @@ class UnsavedWorkTests(ScratchCase):
 
             with self.subTest(change=change):
                 (self.repo.parent / f"copy-{change}").mkdir()
-                self.during_verification(swap)
-                self.assert_kept(path, "archive_failed", failures=1)
+                with self.during_verification(swap):
+                    self.assert_kept(path, "archive_failed", failures=1)
 
     def test_kept_when_it_changes_while_being_archived(self) -> None:
         path = self.dirty_clone()
-        self.during_verification(lambda _archive: (path / "late.txt").write_text("x", encoding="utf-8"))
-        self.assert_kept(path, "changed")
+        with self.during_verification(lambda _archive: (path / "late.txt").write_text("x", encoding="utf-8")):
+            self.assert_kept(path, "changed")
         self.assertTrue((path / "late.txt").exists())
 
     def test_kept_when_a_process_enters_it_while_it_is_archived(self) -> None:
@@ -467,8 +468,8 @@ class UnsavedWorkTests(ScratchCase):
             (self.proc / "4242").mkdir()
             (self.proc / "4242" / "cwd").symlink_to(path)
 
-        self.during_verification(enter)
-        self.assert_kept(path, "in_use")
+        with self.during_verification(enter):
+            self.assert_kept(path, "in_use")
 
     def test_saved_clone_that_gains_work_before_removal_is_kept(self) -> None:
         path = self.clone("clone")
