@@ -796,6 +796,10 @@ def apply_worker_unit_env(
     unit_name = worker_unit_name(run_id)
     env["ORCH_WORKER_UNIT"] = unit_name
     env["ORCH_WORKER_UNIT_PROPERTIES"] = "\n".join(worker_unit_properties(config, metadata))
+    # Imported here because that module builds on this one.
+    from control_plane.infra.scratch_cleanup import apply_run_scratch_env
+
+    apply_run_scratch_env(env, config, run_id)
     return unit_name
 
 
