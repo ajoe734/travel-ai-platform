@@ -740,7 +740,7 @@ test('reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除、使用者重�
   assert.equal(ui.state.data.events.filter(e => e.event_id === keys[0]).length, 1);
 });
 
-test('transfer 逾時後查明：即使重整多次、即使轉接的 session 本來就已接通，仍沒有任何可歸因於這次嘗試的收據，維持卡住，不得只靠猜測或既有的接通狀態解除（已知缺口，見 timeline.md）', async () => {
+test('transfer 逾時後重整多次，即使該 session 本來就已接通，也不得從時間線猜測結果而解除', async () => {
   const fixture = timelineFixture();
   const ui = new Interaction();
   await ui.connect(client({
@@ -752,11 +752,55 @@ test('transfer 逾時後查明：即使重整多次、即使轉接的 session �
   assert.equal(ui.state.data.sessions[0].connection_status, 'CONNECTED');
   await ui.submit(ui.state.token, 'transfer', { session_id: 's1' });
   assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  const { key } = ui.state.pending;
   await ui.refresh();
   await ui.refresh();
   await ui.refresh();
   assert.ok(ui.state.pending.unknown);
+  assert.deepEqual([ui.state.pending.key, ui.state.pending.body], [key, { session_id: 's1' }], '查明前必須保留原鍵與內容');
   assert.deepEqual(ui.state.actions, []);
+});
+
+test('transfer 的鍵只屬於一次轉接：結果不明時再送沿用原鍵，成功、被拒或查明後再次轉接都換新鍵', async () => {
+  const keys = [];
+  let answer;
+  const ui = new Interaction();
+  await ui.connect(client({
+    '/v1/threads/t1/timeline': () => response(timelineFixture()),
+    '/v1/threads/t1/transfer': options => { keys.push(options.headers['Idempotency-Key']); return answer(); },
+  }), 'staff');
+  const lose = () => { throw new TypeError('network lost'); };
+  const accept = () => response({ state: 'REQUESTED', transfer_id: 'tr-1', attempt_id: keys.at(-1) });
+  const refuse = () => response({ code: 'THREAD_CONFLICT' }, 409);
+  const send = async reply => { answer = reply; await ui.submit(ui.state.token, 'transfer', { session_id: 's1' }); };
+  const again = async reply => { answer = reply; await ui.refresh(); await ui.resend(ui.state.token); };
+  await ui.open({ group: 'thread', id: 't1' });
+
+  await send(lose);
+  await assert.rejects(ui.resend(ui.state.token), /STALE_FORM/, '還沒重讀 Thread 前不能再送');
+  await again(refuse);
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL', '再送被拒可能是原請求已成立，不得當成確定未送出');
+  await again(lose);
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await again(accept);
+  assert.equal(ui.state.phase, 'RECEIVED');
+  assert.equal(new Set(keys).size, 1);
+  await ui.refresh();
+  assert.equal(ui.state.pending, undefined);
+  await assert.rejects(ui.resend(ui.state.token), /STALE_FORM/, '沒有結果不明的轉接時不能再送');
+
+  await send(refuse);
+  await ui.refresh();
+  await send(lose);
+  await ui.refresh();
+  // 原鍵由外部查明後釋放。別的鍵不能釋放它。
+  ui.forget({ group: 'thread', id: 't1' }, 'another-key');
+  await ui.refresh();
+  assert.ok(ui.state.pending.unknown);
+  ui.forget({ group: 'thread', id: 't1' }, ui.state.pending.key);
+  await ui.refresh();
+  await send(accept);
+  assert.equal(new Set(keys).size, 4);
 });
 
 test('claim 送出中被撤權，直接進入 DENIED，不停留在 Thread 的 pending', async () => {

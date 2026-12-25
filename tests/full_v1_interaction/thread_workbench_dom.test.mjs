@@ -2606,3 +2606,226 @@ test('take-over 送出中按重新整理會被忽略，結果不明後仍停在�
   assert.equal(m.ui.state.route.group, 'thread');
   assert.equal(s.takeOvers.length, 1);
 });
+
+// --- VOICE-E2E-TRAVEL-01-DEV-63：轉接的結果不明時以原鍵查核，尚未查到時由真人以同鍵再送 ---
+// ledger 代表伺服器已成立的 voice_transfer，以鍵為主鍵。同一通話轉接中或鍵已用過都是 409。
+function transferServer() {
+  const srv = server();
+  const s = { srv, ledger: new Map(), sent: [], checks: [],
+    commit(key, { session_id }) {
+      if (s.ledger.has(key) || [...s.ledger.values()].includes('REQUESTED')) {
+        return json({ code: 'THREAD_CONFLICT', detail: '對話狀態或證據不符，請重新讀取' }, 409);
+      }
+      assert.equal(session_id, 's1');
+      s.ledger.set(key, 'REQUESTED');
+      return json({ state: 'REQUESTED', transfer_id: `tr-${s.ledger.size}`, attempt_id: key });
+    } };
+  s.answer = s.commit;
+  s.evidence = body => {
+    const status = s.ledger.get(body.attempt_id) ?? null;
+    return json({ status, connected: status === 'CONNECTED', connected_at: status === 'CONNECTED' ? '2026-12-26T00:00:00Z' : null });
+  };
+  srv.addRoute('/v1/threads/t1/transfer', options => {
+    const key = options.headers['Idempotency-Key'], body = JSON.parse(options.body);
+    s.sent.push({ key, body });
+    return s.answer(key, body);
+  });
+  srv.addRoute('/v1/threads/t1/transfer-evidence', options => {
+    s.checks.push(JSON.parse(options.body));
+    return s.evidence(s.checks.at(-1));
+  });
+  return s;
+}
+
+async function transferWith(s) {
+  const { x, m } = await openThread(s.srv);
+  const press = async act => { x.click(act); await flush(); };
+  const transfer = async () => { x.e('transfer-session').value = 's1'; await press('transfer'); };
+  await transfer();
+  return { x, m, press, transfer, html: () => x.e('threadApp').innerHTML };
+}
+
+const unresolved = html => assert.ok(!/已查核|轉接失敗|已送出轉接|THREAD_CONFLICT|未送出|transfer-submit/.test(html), '結果不明時不得顯示成功、失敗、衝突或確定未送出');
+
+for (const [status, shown] of [['REQUESTED', '已查核尚未接通（REQUESTED）'], ['RINGING', '已查核尚未接通（RINGING）'],
+  ['CONNECTED', '已查核接通<'], ['FAILED', '已查核未接通（失敗）']]) {
+  test(`轉接已生效但回應遺失：以原鍵查到 ${status}，顯示這次轉接的狀態並恢復操作，不重送`, async () => {
+    const s = transferServer();
+    s.answer = (key, body) => { s.commit(key, body); return lost(); };
+    const { m, html, press } = await transferWith(s);
+    unresolved(html());
+    assert.equal(s.checks.length, 0, '沒有按下重新查核前不查');
+    s.ledger.set(s.sent[0].key, status);
+    await press('recheck');
+    assert.deepEqual(s.checks, [{ case_id: 'case-1', session_id: 's1', attempt_id: s.sent[0].key }]);
+    assert.ok(html().includes(shown), html().match(/上次轉接結果.*/)?.[0]);
+    assert.ok(!/transfer_id|undefined|null/.test(html().match(/上次轉接結果.*/)[0]), '沒有供應商端編號時不得印出空值');
+    assert.equal(m.ui.state.pending, undefined);
+    assert.ok(html().includes('claim-btn') && html().includes('reply-submit'));
+    assert.equal(s.sent.length, 1);
+  });
+}
+
+test('轉接查明為 FAILED 後，對同一通話再次轉接使用新鍵並成立', async () => {
+  const s = transferServer();
+  s.answer = (key, body) => { s.commit(key, body); return lost(); };
+  const { html, press, transfer } = await transferWith(s);
+  await press('recheck');
+  s.ledger.set(s.sent[0].key, 'FAILED');
+  await press('check-transfer');
+  assert.ok(html().includes('已查核未接通（失敗）'));
+  s.answer = s.commit;
+  await transfer();
+  assert.notEqual(s.sent[1].key, s.sent[0].key);
+  assert.deepEqual([...s.ledger.values()], ['FAILED', 'REQUESTED']);
+  assert.ok(html().includes('已送出轉接請求（transfer_id tr-2）'));
+});
+
+test('轉接沒有送達：反覆查核只顯示尚未查到，查核失敗不提供再送，真人按下後以同鍵只成立一筆', async () => {
+  const s = transferServer();
+  s.answer = lost;
+  const { x, m, html, press } = await transferWith(s);
+  for (let i = 0; i < 2; i++) {
+    await press('recheck');
+    assert.ok(html().includes('尚未查到') && html().includes('resend-transfer-btn'));
+    unresolved(html());
+  }
+  const evidence = s.evidence;
+  s.evidence = () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503);
+  await press('recheck');
+  assert.ok(html().includes('轉接查核暫時失敗') && html().includes('recheck-btn') && !html().includes('resend-transfer-btn'));
+  unresolved(html());
+  s.evidence = evidence;
+  await press('recheck');
+  assert.equal(s.sent.length, 1, '反覆查核不得自動重送');
+  s.answer = s.commit;
+  x.click('resend-transfer');
+  x.click('resend-transfer'); // 連按只算一次
+  await flush();
+  assert.equal(s.sent.length, 2);
+  assert.deepEqual(s.sent[1], s.sent[0], '再送的鍵與內容必須和原請求相同');
+  assert.equal(s.ledger.size, 1);
+  assert.ok(html().includes('已送出轉接請求（transfer_id tr-1）'));
+  assert.equal(m.ui.state.pending, undefined);
+  await press('check-transfer');
+  assert.deepEqual(s.checks.at(-1), { case_id: 'case-1', session_id: 's1', attempt_id: s.sent[0].key });
+});
+
+test('再次送出前原轉接已晚到：伺服器回 409，先以原鍵查到結果，不顯示成衝突', async () => {
+  const s = transferServer();
+  s.answer = lost;
+  const { m, html, press } = await transferWith(s);
+  await press('recheck');
+  s.commit(s.sent[0].key, s.sent[0].body); // 原請求這時才到
+  s.answer = s.commit;
+  await press('resend-transfer');
+  assert.equal(s.sent.length, 2);
+  assert.equal(s.ledger.size, 1);
+  assert.ok(html().includes('已查核尚未接通（REQUESTED）') && !html().includes('THREAD_CONFLICT'));
+  assert.equal(m.ui.state.phase, 'READY');
+});
+
+test('再次送出被拒或供應商結果不明，且原鍵仍查不到：維持尚未查到，不顯示衝突也不釋放', async () => {
+  const s = transferServer();
+  s.answer = lost;
+  const { m, html, press } = await transferWith(s);
+  await press('recheck');
+  // 409 但證據矛盾、供應商已受理但本地未提交，查核都沒有狀態。
+  for (const reply of [() => json({ code: 'THREAD_CONFLICT' }, 409), () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503), lost]) {
+    s.answer = reply;
+    await press('resend-transfer');
+    assert.ok(html().includes('尚未查到'));
+    unresolved(html());
+    assert.equal(m.ui.state.pending.key, s.sent[0].key);
+  }
+  assert.equal(new Set(s.sent.map(c => c.key)).size, 1);
+});
+
+test('轉接查核或再送遇到 401、403 時清空受限資料', async () => {
+  for (const [code, status, phase] of [['SESSION_INVALID', 401, 'EXPIRED'], ['SCOPE_DENIED', 403, 'DENIED']]) {
+    for (const act of ['recheck', 'resend-transfer']) {
+      const s = transferServer();
+      s.answer = lost;
+      const { m, html, press } = await transferWith(s);
+      if (act === 'resend-transfer') await press('recheck');
+      s.evidence = s.answer = () => json({ code }, status);
+      await press(act);
+      assert.equal(m.ui.state.phase, phase, `${act} ${status}`);
+      assert.ok(html().includes('login-btn') && !html().includes('traveler-1') && !html().includes('尚未查到'));
+    }
+  }
+});
+
+test('轉接查核期間登出、換帳號、離開或重新整理，晚到的結果都不套用', async () => {
+  for (const leave of ['logout', 'switch', 'back', 'recheck']) {
+    const s = transferServer();
+    s.answer = (key, body) => { s.commit(key, body); return lost(); };
+    const { x, m, html, press } = await transferWith(s);
+    let late;
+    const evidence = s.evidence;
+    s.evidence = body => new Promise(resolve => { late = () => resolve(evidence(body)); });
+    await press('recheck');
+    s.evidence = () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503);
+    if (leave === 'recheck') await m.handle('recheck');
+    else if (leave === 'back') await m.handle('back');
+    else await m.handle('logout');
+    if (leave === 'switch') {
+      x.e('login-owner').value = 'staff-2';
+      await press('login');
+      x.e('thread-id-input').value = 't1';
+      await press('open-thread');
+    }
+    const before = html();
+    late();
+    await flush();
+    assert.equal(html(), before, leave);
+    assert.ok(!html().includes('上次轉接結果：已查核'), leave);
+    if (leave === 'switch') assert.ok(html().includes('claim-btn') && !html().includes('recheck-btn'), '別人的待查操作不得帶到新登入');
+    if (leave !== 'back') continue;
+    // 回到原 Thread 仍是待查，再查一次才顯示。
+    s.evidence = evidence;
+    x.e('thread-id-input').value = 't1';
+    await press('open-thread');
+    await press('recheck');
+    assert.ok(html().includes('已查核尚未接通（REQUESTED）'));
+    assert.equal(s.sent.length, 1);
+  }
+});
+
+test('登出後以同一身分重新登入，結果不明的轉接仍以原鍵查核與再送', async () => {
+  const s = transferServer();
+  s.answer = lost;
+  const { x, press } = await transferWith(s);
+  await press('recheck');
+  await press('logout');
+  x.e('login-owner').value = 'staff';
+  await press('login');
+  x.e('thread-id-input').value = 't1';
+  await press('open-thread');
+  assert.ok(!x.e('threadApp').innerHTML.includes('resend-transfer-btn'), '重新登入後須先查核才能再送');
+  await press('recheck');
+  s.answer = s.commit;
+  await press('resend-transfer');
+  assert.equal(s.sent[1].key, s.sent[0].key);
+  assert.equal(s.ledger.size, 1);
+});
+
+test('先前 claim 的查核結果不得釋放之後才送出、結果不明的轉接', async () => {
+  const s = transferServer();
+  s.answer = lost;
+  s.srv.addRoute('/v1/threads/t1/claim', () => { throw new TypeError('response lost'); });
+  s.srv.addRoute('/v1/threads/t1/lease-evidence', () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503));
+  const { x, m } = await openThread(s.srv);
+  const press = async act => { x.click(act); await flush(); };
+  s.srv.served = { ...s.srv.served, header: { ...s.srv.served.header, ownership: { ...s.srv.served.header.ownership, state: 'HUMAN_QUEUED' } } };
+  await press('recheck');
+  await press('claim');
+  await press('recheck');
+  await press('recheck'); // 弱證據解除 claim，lease-evidence 仍沒有結果
+  x.e('transfer-session').value = 's1';
+  await press('transfer');
+  s.srv.addRoute('/v1/threads/t1/lease-evidence', () => json({ verified: true }));
+  await press('recheck');
+  assert.equal(m.ui.state.pending?.key, s.sent[0].key);
+  assert.ok(x.e('threadApp').innerHTML.includes('尚未查到'));
+});

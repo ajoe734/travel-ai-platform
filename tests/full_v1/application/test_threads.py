@@ -200,3 +200,53 @@ def test_suspension_commands_use_locked_attempt_and_login_actor(monkeypatch, act
             lease["state"] = state
             assert send()[0] == 409
         assert len(events) == 1
+
+
+@pytest.mark.parametrize("key", [None, "", "not-a-uuid", "7C9E6679-7425-40DE-944B-E07FC1F90AE7",
+                                 "7c9e6679742540de944be07fc1f90ae7"])
+def test_transfer_requires_a_standard_key_before_any_connection(key):
+    target = Application(sessions=app()._sessions, workbench=None, threads=ThreadRuntime(
+        lambda: pytest.fail("unexpected connection"), lambda *_: True, "MOCK"))
+    status, problem, _ = call(target, "POST", PATH + "transfer", body=dict(session_id=THREAD),
+                              headers={} if key is None else {"HTTP_IDEMPOTENCY_KEY": key})
+    assert (status, problem["code"]) == (400, "INVALID_REQUEST")
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_transfer_uses_its_key_without_a_lease_or_a_second_connection(monkeypatch, accepted):
+    """只替代 PG 讀寫。鍵原樣交給 Gateway 並作為 attempt_id，受理後不再另開連線。"""
+    from services.application import threads
+
+    user = app()._sessions.resolve("Bearer merchant")
+    key, session = "7c9e6679-7425-40de-944b-e07fc1f90ae7", "7c9e6679-7425-40de-944b-000000000033"
+    history = dict(thread=dict(tenant_id=user.tenant_id, id=THREAD), conversations=[dict(
+        conversation=dict(id="room"), channel_type="VOICE")], sessions=[dict(
+            session=dict(id=session), conversation=dict(id="room"), status="ACTIVE", case=dict(id="case"),
+            provider_session_ref="call")])
+    connections, requests = [], []
+
+    def connect():
+        connections.append(1)
+        return nullcontext(object())
+
+    def locked(conn, thread_id, *, required):
+        assert not required, "沒有租約的 Thread 也可以轉接"
+
+    def request_transfer(*args, attempt_id):
+        requests.append((*args, attempt_id))
+        return SimpleNamespace(transfer_id="tr_remote") if accepted else None
+
+    monkeypatch.setattr(threads.full_v1, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(threads.repository, "scope", lambda conn: (user.tenant_id, "MOCK"))
+    monkeypatch.setattr(threads.ownership, "locked_lease", locked)
+    monkeypatch.setattr(threads.text, "load_text_thread_state", lambda conn, *, thread_id: history)
+    route = SimpleNamespace(session_id=session, tier=None, binding=SimpleNamespace(
+        thread_id=THREAD, conversation_id="room", case_id="case"))
+    gateway = SimpleNamespace(_current=lambda *_: (route, None), request_transfer=request_transfer)
+    target = Application(sessions=app()._sessions, workbench=None, threads=ThreadRuntime(
+        connect, lambda *_: True, "MOCK", voice=lambda *_: (gateway, "desk")))
+    status, result, _ = call(target, "POST", PATH + "transfer", body=dict(session_id=session),
+                             headers={"HTTP_IDEMPOTENCY_KEY": key})
+    assert (status, result) == (200, dict(state="REQUESTED", transfer_id="tr_remote", attempt_id=key) if accepted
+                                else dict(state="FAILED", attempt_id=key))
+    assert requests == [(user.tenant_id, "call", "desk", key)] and connections == [1]

@@ -193,7 +193,7 @@ def test_lease_evidence_concurrent_reads_serialize_with_a_write(conn, stores, ap
 def test_transfer_evidence_http_uses_attempt_id_not_remote_transfer_id(conn, stores, app_database_url):
     """"transfer" 動作回應裡的 transfer_id 是 provider 端遠端編號
     （connectors.voice_gateway 配發），跟 voice_transfer 本地主鍵不是同一個識別空間；
-    transfer-evidence 查核用的是新增的 attempt_id（本地值）。用遠端 transfer_id 誤當
+    transfer-evidence 查核用的是 attempt_id，也就是送出轉接時的 Idempotency-Key。用遠端 transfer_id 誤當
     attempt_id 查核，一律查無此筆（不得誤判成任何已知狀態）；用正確的 attempt_id 查核則
     能看到伺服器端逐次更新的轉接狀態（REQUESTED → RINGING → FAILED）。"""
     from connectors.voice_gateway.types import TransferState
@@ -235,9 +235,12 @@ def test_transfer_evidence_http_uses_attempt_id_not_remote_transfer_id(conn, sto
     app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
     path = f"/v1/threads/{thread}/"
 
-    status, result, _ = call(app, "POST", path + "transfer", body={"session_id": sid})
+    key = uid()
+    status, result, _ = call(app, "POST", path + "transfer", body={"session_id": sid},
+                             headers={"HTTP_IDEMPOTENCY_KEY": key})
     assert status == 200 and result["state"] == "REQUESTED"
     remote, local = result["transfer_id"], result["attempt_id"]
+    assert local == key
     assert remote != local, "provider 端遠端編號與本地值必須是不同的識別空間，不能互換使用"
 
     def transfer_evidence(attempt_id):

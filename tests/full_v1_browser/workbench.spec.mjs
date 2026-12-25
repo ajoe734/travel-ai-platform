@@ -480,18 +480,23 @@ test('NEG-01 回覆結果不明：只能查核，查到原事件後不重送', a
   expect(scenario.writes()).toHaveLength(before + 1);
 });
 
-test('NEG-02 轉接結果不明：反覆查核也不重送，且沒有其他可寫操作', async ({ page, open }) => {
+test('NEG-02 轉接回應中斷：重新查核以原鍵查到狀態並恢復操作，不重送', async ({ page, open }) => {
   const scenario = await open();
   await openThread(page);
   scenario.fault('transfer', { apply: true, response: UNAVAILABLE });
   await press(page, 'transfer-submit');
   await expect(page.locator('#recheck-btn')).toBeVisible();
-  for (let i = 0; i < 3; i++) {
-    await redraw(page, () => press(page, 'recheck-btn'));
-    await expect(app(page)).toContainText('目前身分或狀態沒有可操作的項目');
-    await expect(page.locator('#actions-panel button')).toHaveCount(0);
-  }
-  await focusIs(page, 'recheck-btn', '反覆查核');
+  await focusIs(page, 'thread-heading', '轉接結果不明');
+  await press(page, 'recheck-btn');
+  await expect(app(page)).toContainText('上次轉接結果：已查核尚未接通（REQUESTED）');
+  await focusIs(page, 'thread-heading', '查到原轉接');
+  await expect(page.locator('#claim-btn')).toBeVisible();
+  const { key, body } = scenario.posts('transfer')[0];
+  expect(scenario.posts('transfer-evidence').map(c => c.body))
+    .toEqual([{ case_id: ID.voiceCase, session_id: body.session_id, attempt_id: key }]);
+  await press(page, 'check-transfer-btn');
+  await expect(app(page)).toContainText('上次轉接結果：已查核接通');
+  await expect(app(page)).not.toContainText('transfer_id');
   expect(scenario.writes().map(c => c.action)).toEqual(['transfer']);
 });
 
@@ -590,4 +595,34 @@ test('NEG-06 併入 Work 結果不明：查核失敗與尚未查到都保留原�
   await focusIs(page, 'thread-heading', '再次送出');
   expect(scenario.posts('take-over').map(c => c.body.reason)).toEqual(['沒有送達的原因', '沒有送達的原因']);
   expect(scenario.takeovers).toHaveLength(1);
+});
+
+test('NEG-07 轉接沒有送達：查核失敗與尚未查到都不重送，真人再送後沿用同一鍵', async ({ page, open }, testInfo) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  const scenario = await open(LONG_CASE);
+  await openThread(page);
+  // 請求沒有生效，只看到連線中斷。
+  scenario.fault('transfer', { cut: true });
+  await press(page, 'transfer-submit');
+  await expect(page.locator('#recheck-btn')).toBeVisible();
+  scenario.fault('transfer-evidence', { response: UNAVAILABLE });
+  await redraw(page, () => press(page, 'recheck-btn'));
+  await expect(app(page)).toContainText('轉接查核暫時失敗');
+  await expect(page.locator('#resend-transfer-btn')).toHaveCount(0);
+  for (let i = 0; i < 2; i++) {
+    await redraw(page, () => press(page, 'recheck-btn'));
+    await expect(app(page)).toContainText('尚未查到這次轉接的紀錄');
+    await expect(page.locator('#actions-panel button')).toHaveCount(0);
+  }
+  await focusIs(page, 'recheck-btn', '尚未查到');
+  await reflows(page, testInfo, '尚未查到');
+  expect(scenario.writes().map(c => c.action)).toEqual(['transfer']);
+  await press(page, 'resend-transfer-btn');
+  await expect(app(page)).toContainText('已送出轉接請求');
+  await expect(page.locator('#claim-btn')).toBeVisible();
+  await focusIs(page, 'thread-heading', '再次送出');
+  const [first, second] = scenario.posts('transfer');
+  expect([second.key, second.body]).toEqual([first.key, first.body]);
+  expect(scenario.posts('transfer')).toHaveLength(2);
+  expect(scenario.transfers.map(t => t.attempt_id)).toEqual([first.key]);
 });
