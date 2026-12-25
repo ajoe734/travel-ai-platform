@@ -45,6 +45,15 @@
       "archive_dirty_worktrees": true,
       "force_remove_dirty_worktrees_after_archive": true,
       "release_interval_seconds": 60
+    },
+    "scratch_cleanup": {
+      "enabled": true,
+      "interval_seconds": 3600,
+      "run_dir_idle_hours": 6,
+      "idle_hours": 24,
+      "protected_idle_hours": 72,
+      "pytest_idle_hours": 24,
+      "pytest_keep_runs": 3
     }
   },
   "worker_retry": {
