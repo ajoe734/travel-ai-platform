@@ -343,7 +343,7 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
 
 ## 6. 隔離主機實測
 
-[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。另一台主機同時啟動兩個專屬租戶，核對彼此隔離，並演練第 3 節的兩種金鑰輪替。共用主機移除 RAGFlow 後，另以本機的開放權重模型執行 `EvidenceJudge`，見[判定量測](../verification/ragflow-live/evidence-judge.md)。只能手動觸發，不使用正式憑證，結束時移除全部容器、網路與磁碟區。
+[ragflow-isolated-measurement.yml](../../.github/workflows/ragflow-isolated-measurement.yml) 在拋棄式 GitHub 主機上啟動第 1 節的隔離設定，執行匯入、檢索計分、租戶互查與十八項演練。另一台主機同時啟動兩個專屬租戶，核對彼此隔離，並演練第 3 節的兩種金鑰輪替。共用主機移除 RAGFlow 後，另以本機的開放權重模型執行 `EvidenceJudge`，見[判定量測](../verification/ragflow-live/evidence-judge.md)。觸發時 `mode` 預設為 `full`，執行全部步驟。`judge_only` 只比較不同提交的判定器，不啟動 RAGFlow，不能代替完整量測。只能手動觸發，不使用正式憑證，結束時移除全部容器、網路與磁碟區。
 
 2026-12-24 的結果、十項門檻的建議值與限制見[量測紀錄](../verification/ragflow-live/README.md)。語料為合成資料，結果不能作為採用核准，也不代表 GCP 正式環境。
 
@@ -355,4 +355,4 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
 - **金鑰格式**：`RAGFLOW_CONNECTOR_KEY` 必須是 base64 編碼的 32 bytes（`openssl rand -base64 32`），格式錯誤時 RAGFlow 不會啟動。
 - **還原後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但須依第 5 節以 `reconcile_deleted_document` 逐筆對帳，不得改用連接器直接刪除。
 - **更新後的舊版**：舊版文件不會自動從引擎刪除，依第 5 節清除。
-- **無答案判斷**：連接器的 `FOUND` 只表示有片段達到相似度門檻，不表示問題有答案。平台另以 `EvidenceJudge` 判定，`knowledge.search` 回傳的 `FOUND` 才表示片段支持答案。開放權重模型的[實測](../verification/ragflow-live/evidence-judge.md)仍有誤拒，也會受片段內的惡意指令影響，正式模型尚未量測。
+- **無答案判斷**：連接器的 `FOUND` 只表示有片段達到相似度門檻，不表示問題有答案。平台另以 `EvidenceJudge` 判定，`knowledge.search` 回傳的 `FOUND` 才表示片段支持答案。開放權重模型的[實測](../verification/ragflow-live/evidence-judge.md)仍有誤拒，也會受片段內的惡意指令影響。調整提示後沒有通過新題目的驗證，因此維持原提示。正式模型尚未量測。

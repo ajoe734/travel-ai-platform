@@ -9,7 +9,7 @@
 
 固定摘要的 RAGFlow 已在 GitHub 免費主機實際啟動，經正式連接器完成匯入、索引與查詢。隔離與四項演練均通過。
 
-**這不代表可以採用。** 語料是 28 份短篇合成文件，檢索分數已達這份語料的理論上限，分不出設定好壞。本次沒有量測回答品質與成本，十項門檻也都未核准。後續（DEV-56）已用開放權重模型實測判定品質，見[判定品質實測](evidence-judge.md)，結果不改變本頁結論。計分器對本次的正式結論是 `incomplete`，`live_acceptance_eligible` 為 `false`。
+**這不代表可以採用。** 語料是 28 份短篇合成文件，檢索分數已達這份語料的理論上限，分不出設定好壞。本次沒有量測回答品質與成本，十項門檻也都未核准。後續（DEV-56）已用開放權重模型實測判定品質，見[判定品質實測](evidence-judge.md)。DEV-57 嘗試調整提示，但沒有通過新題目的採用規則，產品維持原提示。這些結果都不改變本頁結論。計分器對本次的正式結論是 `incomplete`，`live_acceptance_eligible` 為 `false`。
 
 ## 執行紀錄
 
@@ -36,6 +36,8 @@
 | [51637511241](https://github.com/ajoe734/travel-ai-platform/actions/runs/51637511241) | `bfac5a2` | 失敗，由 `VOICE-E2E-TRAVEL-01-DEV-49` 執行。共用實例全部通過；專屬租戶只有日誌檢查的對照不成立，見[兩種金鑰輪替](#兩種金鑰輪替voice-e2e-travel-01-dev-49) |
 | [51639293544](https://github.com/ajoe734/travel-ai-platform/actions/runs/51639293544) | `18230d4` | 兩台主機的全部步驟通過，為 DEV-49 修正對照後的結果 |
 | [51710168531](https://github.com/ajoe734/travel-ai-platform/actions/runs/51710168531) | `8ac3aa6` | 兩台主機的全部步驟通過，由 `VOICE-E2E-TRAVEL-01-DEV-56` 執行。移除 RAGFlow 後，另以開放權重模型判定取回的片段，見[判定品質實測](evidence-judge.md) |
+
+`VOICE-E2E-TRAVEL-01-DEV-57` 另以同一工作流的 `judge_only` 模式執行三次，只比較判定器，沒有啟動 RAGFlow，見[提示調整與新題目對照](evidence-judge.md#提示調整與新題目對照voice-e2e-travel-01-dev-57)。
 
 另有一筆 [51422802985](https://github.com/ajoe734/travel-ai-platform/actions/runs/51422802985) 由 push 觸發，結果為 `skipped`。GitHub 只能派送已登記的 workflow，而本檔尚未進入 `main`，因此在任務分支暫加一次 push 觸發完成登記，下一個提交即移除。該次沒有執行任何步驟。
 

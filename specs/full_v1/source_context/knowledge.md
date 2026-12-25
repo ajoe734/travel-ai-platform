@@ -40,7 +40,7 @@ KnowledgeResult 1.1 的 FOUND 附 source、document、source_revision、source_h
 正式判定器是 [EvidenceJudge](../../../services/source_context/evidence_judge.py)，注入已核准的 Responses client：
 
 - 只傳問題、片段文字與本輪序號，設定 store=False。不傳租戶、身分、文件識別、dataset、引用標籤或交易參照。
-- 輸出採嚴格 JSON schema，只有狀態與序號。請求不提供任何工具，所以片段內的指令最多只能影響狀態與序號，不能新增引用、改寫片段或觸發操作。模型仍可能因此選錯狀態或序號，開放權重模型實測的 12 題惡意指令中有 3 題發生。
+- 輸出採嚴格 JSON schema，只有狀態與序號。請求不提供任何工具，所以片段內的指令最多只能影響狀態與序號，不能新增引用、改寫片段或觸發操作。模型仍可能因此選錯狀態或序號，開放權重模型實測時，既有 12 題惡意指令錯 3 題，另一批 24 題錯 5 題。調整提示後沒有減少，因此維持原提示。
 - timeout_seconds 沒有預設值，由組裝端明確設定，文字渠道以此為上限。語音另受 deadline_ms 限制，見 [Voice Gateway 邊界規格 5.3](../../../docs/sd/voice-gateway-boundary.md#53-deadline_ms-的實際作用)。
 
 **判定品質尚未以正式核准的模型量測。** 以合成語料與開放權重模型的結果見[判定品質實測](../../../docs/verification/ragflow-live/evidence-judge.md)。該結果與使用假 client 的離線、PG 測試都不得登錄為 ragflow_measurements。三項回答品質門檻（引用正確率、無答案拒答率、衝突辨識率）仍待核准。
