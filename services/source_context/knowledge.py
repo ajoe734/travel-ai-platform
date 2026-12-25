@@ -20,23 +20,27 @@ class _ApprovedScope(ServerRetrievalScope):
 
 @dataclass(frozen=True)
 class EvidenceVerdict:
-    """整組引文的判定。supports 是支持答案的本輪引用序號，從 1 起算，僅 FOUND 可附。"""
+    """整組引文的判定。supports 是本輪引用序號，從 1 起算，FOUND 與 CONFLICT 必附，其他狀態不得附。
+
+    FOUND 列出支持答案的引用。CONFLICT 列出互相矛盾的引用，只供核對判定，不對外回傳。
+    """
 
     status: str
     supports: tuple[int, ...] = ()
 
 
 def _apply_verdict(verdict, citations):
-    """判定只能從本輪已核對的引用中挑選，不符格式即拒絕。"""
+    """判定只能從本輪已核對的引用中挑選，不符格式即拒絕。只有 FOUND 保留引用。"""
     numbered = dict(enumerate(citations, 1))
     if (not isinstance(verdict, EvidenceVerdict)
             or verdict.status not in ("FOUND", "NO_ANSWER", "CONFLICT", "UNKNOWN")
             or type(verdict.supports) is not tuple
             or any(type(n) is not int or n not in numbered for n in verdict.supports)
             or len(set(verdict.supports)) != len(verdict.supports)
-            or bool(verdict.supports) != (verdict.status == "FOUND")):
+            or bool(verdict.supports) != (verdict.status in ("FOUND", "CONFLICT"))):
         raise ValueError("evidence verdict")
-    return dict(status=verdict.status, citations=[c for n, c in numbered.items() if n in verdict.supports])
+    kept = verdict.supports if verdict.status == "FOUND" else ()
+    return dict(status=verdict.status, citations=[c for n, c in numbered.items() if n in kept])
 
 
 def check_chunks(result):
