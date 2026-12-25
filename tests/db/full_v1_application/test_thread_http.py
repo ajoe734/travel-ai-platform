@@ -469,6 +469,27 @@ def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_ur
     assert call(app, "POST", path + "reply", body=command, headers=headers)[0] == 200
     assert call(app, "POST", path + "reply", body=command, headers=headers)[0] == 409
     assert len(queue) == 1 and queue[0]["actor"]["actor_id"] == actor
+
+    # 租約不符是衝突，不是失去範圍：同店另一位員工代回、代交還，或以舊 epoch 回覆，都是 409 且不寫入。
+    colleague = uid()
+    with psycopg.connect(admin_database_url) as admin:
+        admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
+                      (tenant, colleague, login_role))
+    staff = Application(sessions=StaticSessionResolver({"merchant": login(x, actor), "colleague": login(x, colleague)}),
+                        workbench=None, threads=replace(runtime, replies=lambda *_: replies))
+
+    def written():
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+            return [conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id=%s", (tenant,)).fetchone()[0]
+                    for table in ("conversation_event", "outbox_event", "reply_lease")]
+
+    before = written()
+    for token, action, body in (("merchant", "reply", dict(command, expected_epoch=2)), ("colleague", "reply", command),
+                                ("colleague", "release", dict(expected_epoch=3))):
+        status, problem, _ = call(staff, "POST", path + action, token=token, body=body,
+                                  headers={"HTTP_IDEMPOTENCY_KEY": uid()})
+        assert (status, problem["code"]) == (409, "THREAD_CONFLICT"), (token, action)
+    assert written() == before and len(queue) == 1
     assert call(app, "POST", path + "turn", body=dict(session_id=sid))[0] in (403, 409)
     assert sent == [reply]
     assert call(app, "GET", path + "receipts")[1]["receipts"][0]["status"] == "DELIVERED"

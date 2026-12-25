@@ -1265,6 +1265,17 @@ test('access_controls：沒有可下載錄音、也沒有可讀文字替代內�
   assert.ok(!html.includes('僅有文字轉錄'), '沒有真的可讀文字內容時不能宣稱已有文字轉錄替代');
 });
 
+// 語音會話的狀態見 db/migrations/0006_voice_multimedia_handoff.up.sql。正式 API 送出轉接後回傳
+// TRANSFERRING，先前沒有對應文字，Session 列與一般未接通無法區分。
+test('timeline_projection：語音會話轉接中、連線中與斷線各有自己的狀態文字', async () => {
+  const labels = { TRANSFERRING: '轉接中（尚未接通）', CONNECTING: '未接通（連線中）', DISCONNECTED: '已斷線' };
+  const sessions = Object.keys(labels).map((status, i) => ({ ...timelineFixture().sessions[0], session_id: `v${i}`,
+    channel_type: 'VOICE', raw_status: status, connection_status: status, connected_confirmed: false }));
+  const { x } = await openThread(server({ fixture: timelineFixture({ sessions }) }));
+  const rows = x.e('threadApp').innerHTML.split('<li class="session"').slice(1);
+  Object.values(labels).forEach((label, i) => assert.ok(rows[i].includes(label), label));
+});
+
 // Codex 十九輪獨審重現（access_controls）：DENIED（這位檢視者本身沒有播放權限或範圍不符，
 // 即撤權／層級不足）與 UNAVAILABLE（符合播放資格但這筆錄音沒有 audio_ref 可用）先前都落到
 // AUDIO_FALLBACK 的 UNKNOWN 通用文字（見 services/conversations/timeline_projection.py 的
