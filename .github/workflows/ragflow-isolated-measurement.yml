@@ -4,9 +4,23 @@ name: RAGFlow isolated measurement
 # 不使用 repository secrets，所有密碼與金鑰於執行時產生並遮罩。
 # 共用實例與兩個專屬租戶實例各用一台主機，步驟相同。任一台失敗，整次執行就是失敗。
 # 共用主機移除 RAGFlow 後，另以本機的開放權重模型判定本次取回的片段。判定步驟以 CPU 推論，因此工作上限較長。
+# mode 預設為 full，執行全部步驟。judge_only 不啟動 RAGFlow，只比較各提交內的判定器，不能代替完整量測。
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: full 為完整量測，judge_only 只比較判定器
+        type: choice
+        options: [full, judge_only]
+        default: full
+      judge_cases:
+        description: 僅 judge_only 使用。tuning 為既有案例，holdout 為新題目
+        type: choice
+        options: [tuning, holdout]
+        default: tuning
+      judge_revisions:
+        description: 僅 judge_only 使用。要比較的完整提交 SHA，以空白分隔
+        default: ""
       ragflow_mem_limit:
         description: RAGFLOW_MEM_LIMIT
         default: 5g
@@ -24,6 +38,7 @@ concurrency:
 jobs:
   measure:
     name: measure (${{ matrix.deployment }})
+    if: inputs.mode != 'judge_only'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -91,6 +106,56 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, verified 2026-12-24
         with:
           name: ${{ matrix.artifact }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .measurement-evidence/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
+
+  judge-only:
+    name: judge only (${{ inputs.judge_cases }})
+    if: inputs.mode == 'judge_only'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      MEASUREMENT_STATE_DIR: /var/tmp/ragflow-live/state
+      MEASUREMENT_EVIDENCE_DIR: ${{ github.workspace }}/.measurement-evidence
+      MEASUREMENT_RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+      JUDGE_CASES: ${{ inputs.judge_cases }}
+      JUDGE_REVISIONS: ${{ inputs.judge_revisions }}
+    steps:
+      - name: Checkout with history for the compared revisions
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install verification dependencies
+        run: |
+          python3 -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/pip install -r db/requirements.txt
+      - name: Free disk and check resources
+        run: python3 scripts/ragflow_live_measurement.py preflight
+      - name: Install pinned SDK for the judge
+        run: python3 scripts/evidence_judge_measurement.py install-sdk
+      - name: Fetch pinned judge model
+        run: python3 scripts/evidence_judge_measurement.py fetch-model
+      - name: Start pinned model server
+        run: python3 scripts/evidence_judge_measurement.py start
+      - name: Compare judge revisions
+        timeout-minutes: 205
+        run: python3 scripts/evidence_judge_measurement.py compare
+      - name: Stop and remove model server
+        if: always()
+        run: python3 scripts/evidence_judge_measurement.py stop
+      - name: Scan evidence for secrets
+        id: scan
+        if: always()
+        run: python3 scripts/ragflow_live_measurement.py scan
+      - name: Upload evidence
+        if: always() && steps.scan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, verified 2026-12-24
+        with:
+          name: judge-${{ inputs.judge_cases }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .measurement-evidence/
           include-hidden-files: true
           if-no-files-found: error

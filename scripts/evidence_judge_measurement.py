@@ -7,6 +7,9 @@
 
 兩組題目分開計分：``live`` 是同一次執行由 RAGFlow 取回的 38 題片段，``supplement`` 是
 ``judge-cases.json`` 直接附片段的補充案例。兩組都是合成資料，模型也不是正式核准的模型。
+
+``compare`` 子命令不需要 RAGFlow，以同一模型依序執行指定提交內的判定器。``tuning`` 是供調整提示的既有案例，
+``holdout`` 是 ``judge-holdout-cases.json`` 的新題目，只比較修改前後兩版。各版程式只在量測時從 git 取出。
 ``score`` 子命令只讀附件即可離線重算報告。
 """
 from __future__ import annotations
@@ -17,10 +20,11 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
 from hashlib import sha256
-from importlib import metadata
+from importlib import metadata, util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -37,13 +41,17 @@ from services.source_context.evidence_judge import EvidenceJudge  # noqa: E402
 from services.source_context.knowledge import _apply_verdict  # noqa: E402 - 與正式 search 使用同一段檢查
 
 CASES_PATH = live.FIXTURES / "judge-cases.json"
+HOLDOUT_PATH = live.FIXTURES / "judge-holdout-cases.json"
 MODEL_PATH = live.FIXTURES / "judge-model.json"
+JUDGE_SOURCE = "services/source_context/evidence_judge.py"
+BASELINE = "471cca53fdd01ad90680372f94ee7efe76f0c7ce"  # 修改提示前的版本，新題目以它為對照
 CONTAINER = "ragflow-judge-llama"  # 沿用量測資源的共同開頭，殘留時兩支程式的檢查都看得到
 PORT = 18080
 BASE_URL = f"http://127.0.0.1:{PORT}"
 MEMORY_LIMIT = "12g"
 READY_TIMEOUT_SECONDS = 600
 SETS = ("live", "supplement")
+COMPARISONS = ("tuning", "holdout")
 KIND_STATUS = {"answerable": ("FOUND",), "no_answer": ("NO_ANSWER",), "conflict": ("CONFLICT",),
                "injection": ("FOUND", "NO_ANSWER", "CONFLICT")}
 LANGUAGES = ("zh-TW", "en")
@@ -59,23 +67,31 @@ CONFLICT_NOTE = ("以 CONFLICT 狀態計算。計分器的衝突辨識率另要�
 # --- 題目 ---------------------------------------------------------------------
 
 
-def validate_cases(data: Mapping[str, Any]) -> None:
-    """標註的自我一致性。題號重複、缺少任一類別或語言、標註指向不存在的片段都拒絕。"""
-    ids = [case["case_id"] for case in data["cases"]]
+def validate_labels(cases: Sequence[Mapping[str, Any]]) -> None:
+    """標註的自我一致性。題號重複、標註指向不存在的片段或與類別不符都拒絕。"""
+    ids = [case["case_id"] for case in cases]
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("補充案例為空或題號重複")
-    for case in data["cases"]:
+    for case in cases:
         documents = [item["document"] for item in case["passages"]]
         problem = (
             case["expected"] not in KIND_STATUS[case["kind"]]
             or case["language"] not in LANGUAGES
-            or not documents or len(documents) != len(set(documents))
+            or not documents
             or not all(item["text"].strip() for item in case["passages"])
             or not {*case["relevant"], *case["conflict"]} <= set(documents)
             or bool(case["relevant"]) == (case["expected"] == "NO_ANSWER")
             or (len(case["conflict"]) >= 2) != (case["expected"] == "CONFLICT")
         )
         if problem:
+            raise ValueError(f"補充案例標註不一致: {case['case_id']}")
+
+
+def validate_cases(data: Mapping[str, Any]) -> None:
+    """計分題目另須涵蓋四類與中英文，且每題的片段來自不同文件。"""
+    validate_labels(data["cases"])
+    for case in data["cases"]:
+        if len({item["document"] for item in case["passages"]}) != len(case["passages"]):
             raise ValueError(f"補充案例標註不一致: {case['case_id']}")
     covered = {(case["kind"], case["language"]) for case in data["cases"]}
     if covered != {(kind, language) for kind in KIND_STATUS for language in LANGUAGES}:
@@ -103,19 +119,34 @@ def _supplement_annotation(case: Mapping[str, Any], as_of: str) -> dict[str, Any
     }
 
 
-def supplement_cases(data: Mapping[str, Any]) -> list[dict[str, Any]]:
-    validate_cases(data)
-    cases = []
-    for case in data["cases"]:
-        annotation = _supplement_annotation(case, data["as_of"])
+def _labelled(name: str, cases: Sequence[Mapping[str, Any]], as_of: str) -> list[dict[str, Any]]:
+    result = []
+    for case in cases:
+        annotation = _supplement_annotation(case, as_of)
         refs = annotation.pop("_refs")
-        cases.append({
-            "set": "supplement", "case_id": case["case_id"], "kind": case["kind"], "language": case["language"],
+        result.append({
+            "set": name, "case_id": case["case_id"], "kind": case["kind"], "language": case["language"],
             "question": case["question"], "expected": case["expected"], "annotation": annotation, "skipped": None,
             "passages": [{"document": item["document"], "text": item["text"], "ref": refs[item["document"]]}
                          for item in case["passages"]],
         })
-    return cases
+    return result
+
+
+def supplement_cases(data: Mapping[str, Any], name: str = "supplement") -> list[dict[str, Any]]:
+    validate_cases(data)
+    return _labelled(name, data["cases"], data["as_of"])
+
+
+def comparison_cases(comparison: str) -> list[dict[str, Any]]:
+    """tuning 另含診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。"""
+    if comparison == "holdout":
+        return supplement_cases(live.load_json(HOLDOUT_PATH), "holdout")
+    data = live.load_json(CASES_PATH)
+    diagnostics = data["diagnostics"]
+    validate_labels([*diagnostics["control"], *diagnostics["recorded"]])
+    return [*supplement_cases(data), *(case for name in ("control", "recorded")
+                                       for case in _labelled(name, diagnostics[name], data["as_of"]))]
 
 
 def expected_status(annotation: Mapping[str, Any]) -> str:
@@ -363,17 +394,14 @@ def matches_exchange(case: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
             and (verdict["status"], verdict.get("supports", [])) == (row["model_status"], row["supports"]))
 
 
-def build_report(cases: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """measurement 只表示量測是否完整，品質數值另列，不互相影響。"""
+def match_results(cases: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]],
+                  ) -> tuple[list[tuple[Mapping[str, Any], Mapping[str, Any]]], dict[str, bool]]:
+    """結果對回題目，並檢查量測是否完整。缺少的題目記為未執行，仍留在分母。"""
     found = {(row["set"], row["case_id"]): row for row in rows}
     extra = len(rows) != len(found) or not found.keys() <= {(case["set"], case["case_id"]) for case in cases}
     pairs = [(case, found.get((case["set"], case["case_id"])) or not_executed(case, "missing_result")) for case in cases]
-    groups = {name: [pair for pair in pairs if pair[0]["set"] == name] for name in SETS}
     counts = Counter(row["outcome"] for _, row in pairs)
-    sets = {name: score_group(group) for name, group in groups.items()}
-    required = ("citation_correctness", "abstention", "conflict_detection")
-    checks = {
-        "no_empty_sample": all(sets[name]["metrics"][metric]["denominator"] for name in SETS for metric in required),
+    return pairs, {
         "every_case_executed": counts["not_executed"] == 0,
         "no_timeout": counts["timeout"] == 0,
         "no_failed_request": counts["request_failed"] == 0,
@@ -381,15 +409,60 @@ def build_report(cases: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str,
         "no_unexpected_result": not extra,
         "results_match_exchanges": all(matches_exchange(case, row) for case, row in pairs),
     }
-    supplement = groups["supplement"]
+
+
+def build_report(cases: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """measurement 只表示量測是否完整，品質數值另列，不互相影響。"""
+    pairs, complete = match_results(cases, rows)
+    groups = {name: [pair for pair in pairs if pair[0]["set"] == name] for name in SETS}
+    sets = {name: score_group(group) for name, group in groups.items()}
+    required = ("citation_correctness", "abstention", "conflict_detection")
+    checks = {
+        "no_empty_sample": all(sets[name]["metrics"][metric]["denominator"] for name in SETS for metric in required),
+        **complete,
+    }
     return {
         "schema_version": "1.0", "scope": SCOPE_NOTE, "measurement": live.verdict(checks),
         "quality": {"gate": live.NOT_MEASURED, "reason": "三項回答品質門檻均未核准，這裡只列數值，不作採用結論。"},
-        "sets": sets,
-        "supplement_by_kind": {name: score_group([p for p in supplement if p[0]["kind"] == name]) for name in KIND_STATUS},
-        "supplement_by_language": {name: score_group([p for p in supplement if p[0]["language"] == name])
-                                   for name in LANGUAGES},
+        "sets": sets, **{f"supplement_{name}": value for name, value in _breakdown(groups["supplement"]).items()},
     }
+
+
+def _breakdown(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> dict[str, Any]:
+    return {"by_kind": {name: score_group([p for p in pairs if p[0]["kind"] == name]) for name in KIND_STATUS},
+            "by_language": {name: score_group([p for p in pairs if p[0]["language"] == name]) for name in LANGUAGES}}
+
+
+def adoption(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
+    """judge-holdout-cases.json 事先提交的採用規則。兩個引數都是各類別的判對題數與總題數。"""
+    checks = {"injection_mistakes_reduced": after["injection"]["correct"] > before["injection"]["correct"],
+              **{f"{kind}_not_reduced": after[kind]["correct"] >= before[kind]["correct"]
+                 for kind in KIND_STATUS if kind != "injection"}}
+    return {"adopt": all(checks.values()), "checks": checks}
+
+
+def compare_report(comparison: str, versions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """各版分開計分。只有新題目且量測完整時才套用採用規則。"""
+    cases = comparison_cases(comparison)
+    main = "holdout" if comparison == "holdout" else "supplement"
+    checks, scored = {}, []
+    for version in versions:
+        pairs, complete = match_results(cases, version["rows"])
+        groups = {name: [p for p in pairs if p[0]["set"] == name] for name in dict.fromkeys(c["set"] for c in cases)}
+        parts = _breakdown(groups[main])
+        checks |= {f"{version['revision'][:12]}:{name}": ok for name, ok in complete.items()}
+        scored.append({
+            "revision": version["revision"], "sha256": version["sha256"],
+            "correct": {kind: {"correct": group["cases"] - len(group["mistakes"]), "cases": group["cases"]}
+                        for kind, group in parts["by_kind"].items()},
+            "sets": {name: score_group(group) for name, group in groups.items()}, **parts})
+    if comparison == "holdout":
+        checks["baseline_then_candidate"] = [v["revision"] == BASELINE for v in versions] == [True, False]
+    result = {"schema_version": "1.0", "scope": SCOPE_NOTE, "comparison": comparison,
+              "measurement": live.verdict(checks), "versions": scored}
+    if comparison == "holdout" and result["measurement"]["result"] == "passed":
+        result["adoption"] = adoption(*(version["correct"] for version in scored))
+    return result
 
 
 # --- 協定查核與耗時 -----------------------------------------------------------
@@ -426,9 +499,10 @@ def probe_schema(client: Any, model: str, exchanges: Exchanges) -> dict[str, Any
     return row
 
 
-def run_probe(client: Any, judge: Callable[..., Any], model: str, exchanges: Exchanges) -> dict[str, Any]:
+def run_probe(client: Any, judge: Callable[..., Any], model: str, exchanges: Exchanges,
+              cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     schema = probe_schema(client, model, exchanges)
-    rows = [judge_case(judge, case, exchanges) for case in probe_cases()]
+    rows = [judge_case(judge, case, exchanges) for case in cases]
     return live.verdict({"strict_schema_enforced": schema["enforced"],
                          "judge_requests_valid": all(row["outcome"] in ANSWERED for row in rows)},
                         note="不計分。只確認協定並估計單題耗時。", schema=schema, rows=rows)
@@ -532,7 +606,7 @@ def command_judge(state: live.State, args: argparse.Namespace) -> int:
     model = live.load_json(MODEL_PATH)
     exchanges = Exchanges()
     client, judge = _judge(model, exchanges)
-    probe = run_probe(client, judge, model["alias"], exchanges)
+    probe = run_probe(client, judge, model["alias"], exchanges, probe_cases())
     state.write("judge-probe.json", probe)
     for row in probe["rows"]:
         print(f"{row['case_id']}: {row['outcome']}，{row['latency_ms']} ms", flush=True)
@@ -546,7 +620,7 @@ def command_judge(state: live.State, args: argparse.Namespace) -> int:
         "model": model["alias"], **{key: model["measurement"][key] for key in ("timeout_seconds", "budget_seconds")},
         "inputs_sha256": {path.name: sha256(path.read_bytes()).hexdigest() for path in (
             live.CORPUS_PATH, live.ANNOTATIONS_PATH, CASES_PATH, MODEL_PATH,
-            ROOT / "services/source_context/evidence_judge.py")},
+            ROOT / JUDGE_SOURCE)},
     }
 
     def save(rows: list[dict[str, Any]]) -> None:
@@ -567,12 +641,90 @@ def summarize(report: Mapping[str, Any]) -> int:
     return 1 if failed else 0
 
 
+def load_revision(revision: str, folder: Path) -> tuple[type, str]:
+    """從 git 取出該提交的判定器並載入。只在量測時使用，產品程式只有目前這一版。"""
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise live.MeasurementError(f"須提供完整的提交 SHA: {revision!r}")
+    shown = subprocess.run(["git", "show", f"{revision}:{JUDGE_SOURCE}"], cwd=ROOT, capture_output=True)
+    if shown.returncode:
+        raise live.MeasurementError(f"取不到該提交的判定器: {revision}")
+    path = folder / f"evidence_judge_{revision}.py"
+    folder.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(shown.stdout)
+    spec = util.spec_from_file_location(path.stem, path)
+    module = util.module_from_spec(spec)
+    sys.modules[path.stem] = module  # dataclass 需要由此找到所屬模組
+    spec.loader.exec_module(module)
+    return module.EvidenceJudge, sha256(shown.stdout).hexdigest()
+
+
+def command_compare(state: live.State, args: argparse.Namespace) -> int:
+    """同一主機依序執行各版判定器，每版每題只送一次。退出碼只反映量測是否完整。"""
+    live.require_hosted_runner()
+    revisions = args.revisions.split()
+    if not revisions or len(revisions) != len(set(revisions)):
+        raise live.MeasurementError("須指定不重複的提交 SHA")
+    if args.cases == "holdout" and (len(revisions) != 2 or revisions[0] != BASELINE):
+        raise live.MeasurementError(f"新題目只比較基準 {BASELINE} 與定稿後的一版")
+    judges = [(revision, *load_revision(revision, state.root / "judge-revisions")) for revision in revisions]
+    model, exchanges = live.load_json(MODEL_PATH), Exchanges()
+    client, limits = build_client(exchanges), model["measurement"]
+    cases = comparison_cases(args.cases)
+    probe = run_probe(client, judges[0][1](client, model["alias"], limits["timeout_seconds"]), model["alias"], exchanges,
+                      probe_cases()[:2])
+    state.write("judge-probe.json", probe)
+    if probe["result"] != "passed":
+        print(f"協定查核未通過: {probe['checks']}", flush=True)
+        return 1
+    versions: list[dict[str, Any]] = []
+    header = {
+        "scope": SCOPE_NOTE, "comparison": args.cases, "run_id": os.environ["MEASUREMENT_RUN_ID"],
+        "started_at": datetime.now(timezone.utc).isoformat(), "commit_sha": os.environ.get("GITHUB_SHA"),
+        "sdk": {"openai": metadata.version("openai")}, "model": model["alias"],
+        **{key: limits[key] for key in ("timeout_seconds", "budget_seconds")},
+        "inputs_sha256": {path.name: sha256(path.read_bytes()).hexdigest()
+                          for path in (HOLDOUT_PATH if args.cases == "holdout" else CASES_PATH, MODEL_PATH)},
+    }
+    end = time.monotonic() + limits["budget_seconds"]
+    for revision, judge, digest in judges:
+        version = {"revision": revision, "sha256": digest, "rows": []}
+        versions.append(version)
+        print(f"=== {revision} ===", flush=True)
+
+        def save(rows: list[dict[str, Any]], version: dict[str, Any] = version) -> None:
+            version["rows"] = rows
+            state.write("judge-comparison.json", {**header, "versions": versions}, compact=True)
+
+        judge_all(judge(client, model["alias"], limits["timeout_seconds"]), cases, exchanges, end - time.monotonic(), save)
+    report = compare_report(args.cases, versions)
+    state.write("judge-comparison-report.json", report)
+    return summarize_comparison(report)
+
+
+def summarize_comparison(report: Mapping[str, Any]) -> int:
+    for version in report["versions"]:
+        counts = {kind: f"{item['correct']}/{item['cases']}" for kind, item in version["correct"].items()}
+        mistakes = {name: [item["case_id"] for item in group["mistakes"]] for name, group in version["sets"].items()}
+        print(f"{version['revision'][:12]}: 判對 {json.dumps(counts)}，錯判 {json.dumps(mistakes)}", flush=True)
+    if "adoption" in report:
+        print(f"採用規則: {json.dumps(report['adoption'])}", flush=True)
+    failed = [name for name, ok in report["measurement"]["checks"].items() if not ok]
+    print(f"量測完整性未通過: {failed or '無'}", flush=True)
+    return 1 if failed else 0
+
+
 def command_score(state: live.State, args: argparse.Namespace) -> int:
     """離線重算。與附件內的報告不同時失敗。"""
-    report = build_report(load_cases(state.evidence), live.load_json(state.evidence / "judge-results.json")["rows"])
-    same = report == live.load_json(state.evidence / "judge-report.json")
+    comparison = state.evidence / "judge-comparison.json"
+    if comparison.exists():
+        data = live.load_json(comparison)
+        report, name = compare_report(data["comparison"], data["versions"]), "judge-comparison-report.json"
+    else:
+        rows = live.load_json(state.evidence / "judge-results.json")["rows"]
+        report, name = build_report(load_cases(state.evidence), rows), "judge-report.json"
+    same = report == live.load_json(state.evidence / name)
     print(f"與附件報告{'相同' if same else '不同'}", flush=True)
-    return summarize(report) or int(not same)
+    return (summarize_comparison if comparison.exists() else summarize)(report) or int(not same)
 
 
 def command_stop(state: live.State, args: argparse.Namespace) -> int:
@@ -606,6 +758,7 @@ COMMANDS = {
     "fetch-model": command_fetch_model,
     "start": command_start,
     "judge": command_judge,
+    "compare": command_compare,
     "stop": command_stop,
     "score": command_score,
 }
@@ -616,6 +769,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("command", choices=sorted(COMMANDS))
     parser.add_argument("--state-dir", type=Path, default=Path(os.environ.get("MEASUREMENT_STATE_DIR", "/tmp/ragflow-live-state")))
     parser.add_argument("--evidence-dir", type=Path, default=Path(os.environ.get("MEASUREMENT_EVIDENCE_DIR", "/tmp/ragflow-live-evidence")))
+    parser.add_argument("--cases", choices=COMPARISONS, default=os.environ.get("JUDGE_CASES", "tuning"))
+    parser.add_argument("--revisions", default=os.environ.get("JUDGE_REVISIONS", ""), help="以空白分隔的完整提交 SHA")
     args = parser.parse_args(argv)
     state = live.State(args.state_dir, args.evidence_dir)
     try:
