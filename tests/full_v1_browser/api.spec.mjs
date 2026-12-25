@@ -645,6 +645,8 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
     ['交還後再交還', `${thread}/release`, { expected_epoch: 6 }, randomUUID()],
     ['已交還後接手 Work', `/v1/workbench/works/${host.work}/take-over`, { case_id: host.case, reason: 'inbox',
       expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } }],
+    ['已交還後再恢復 AI', `/v1/workbench/works/${host.work}/return-to-ai`, { case_id: host.case, ai_proposal: {},
+      expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 5 } }],
   ]) {
     await post(page, path, body, key);
     const entry = sent.at(-1);

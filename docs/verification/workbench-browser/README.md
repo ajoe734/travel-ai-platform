@@ -35,7 +35,7 @@
 
 基準的 `clients/`、`services/` 與 `server.mjs` 和起點 `3f1ff14d37a08605046ae3b3f09ade5a238012db` 完全相同。更早的
 [51841338063](https://github.com/ajoe734/travel-ai-platform/actions/runs/51841338063) 另有測試本身的等待條件與
-預期狀態碼錯誤，不作為基準。候選本身的執行編號列在 PR。
+預期狀態碼錯誤，不作為基準。候選在 SHAPE-01 多比對一個拒絕情境，執行編號列在 PR。
 
 ### 案例
 
@@ -136,7 +136,7 @@ Thread 的另一案，並多一通可轉接的會話，案例與斷言都不必�
 - 下列情況仍回 403，頁面因此登出：轉接送出前，另一人已先提出同一通話的轉接；併入 Work 前租約又變動。前者由
   `tests/db/full_v1_acceptance/test_transfer_attempt_http.py` 固定為 403，後者在 `services/execution/engine.py`，
   都不在本卡範圍。
-- 頁面以既有的同源 `fetch` 呼叫，正式部署如何帶入登入尚未決定。
+- 頁面以既有的同源 `fetch` 呼叫。正式部署如何帶入登入不在本卡範圍。
 
 ## 合成 API 的結論
 
