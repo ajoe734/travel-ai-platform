@@ -355,4 +355,4 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
 - **金鑰格式**：`RAGFLOW_CONNECTOR_KEY` 必須是 base64 編碼的 32 bytes（`openssl rand -base64 32`），格式錯誤時 RAGFlow 不會啟動。
 - **還原後對帳**：備份之後才撤回的文件會隨舊備份重新出現在引擎內。平台不會引用，但須依第 5 節以 `reconcile_deleted_document` 逐筆對帳，不得改用連接器直接刪除。
 - **更新後的舊版**：舊版文件不會自動從引擎刪除，依第 5 節清除。
-- **無答案判斷**：連接器的 `FOUND` 只表示有片段達到相似度門檻，不表示問題有答案。平台另以 `EvidenceJudge` 判定，`knowledge.search` 回傳的 `FOUND` 才表示片段支持答案。判定品質尚未以真實模型量測。
+- **無答案判斷**：連接器的 `FOUND` 只表示有片段達到相似度門檻，不表示問題有答案。平台另以 `EvidenceJudge` 判定，`knowledge.search` 回傳的 `FOUND` 才表示片段支持答案。開放權重模型的[實測](../verification/ragflow-live/evidence-judge.md)仍有誤拒，也會受片段內的惡意指令影響，正式模型尚未量測。
