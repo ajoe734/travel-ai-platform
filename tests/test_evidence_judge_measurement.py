@@ -247,6 +247,15 @@ def test_several_passages_of_one_document_count_as_one_citation(cases):
     assert measurement.passed(case, row)
 
 
+def test_conflict_numbers_reach_the_scorer_as_source_documents(cases):
+    """序號對回來源文件後才交給計分器，與 CONFLICT 的狀態分開。"""
+    case = next(item for item in cases if item["case_id"] == "zh-conf-02")  # 第 2、3 筆互相矛盾
+    answer = measurement._answer(case, {"status": "CONFLICT", "supports": [3, 2]})
+    assert answer["conflict_detected"] is True and answer["citations"] == []
+    assert sorted(item["source_id"] for item in answer["conflict_citations"]) == sorted(
+        item["source_id"] for item in case["annotation"]["expected_conflict_refs"])
+
+
 def test_missing_evidence_is_separated_from_judgement_errors(cases):
     case = deepcopy(next(item for item in cases if item["case_id"] == "north-q17"))
     case["passages"].pop()

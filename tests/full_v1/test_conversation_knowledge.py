@@ -172,21 +172,19 @@ class KnowledgeTest(unittest.TestCase):
             with self.subTest(supports=supports):
                 self.judge.side_effect = lambda *_: EvidenceVerdict("FOUND", supports)
                 self.assertEqual(self.run_search(), dict(BASE, status="FOUND", citations=kept))
-        for status in ("NO_ANSWER", "CONFLICT", "UNKNOWN"):
-            with self.subTest(status=status):
-                self.judge.side_effect = lambda *_: EvidenceVerdict(status)
+        # 互相矛盾的片段序號只供核對判定，不能變成對外的引用。
+        for status, supports in (("NO_ANSWER", ()), ("CONFLICT", (1, 3)), ("CONFLICT", (2,)), ("UNKNOWN", ())):
+            with self.subTest(status=status, supports=supports):
+                self.judge.side_effect = lambda *_: EvidenceVerdict(status, supports)
                 self.assertEqual(self.run_search(), dict(BASE, status=status, citations=[]))
 
     def test_malformed_verdict_is_unknown(self):
         self.three_citations()
+        numbers = ((), (0,), (4,), (-1,), (2, 2), (True,), (1.0,), ("1",), [1], None)
         for verdict in (True, None, "FOUND", dict(status="FOUND", supports=(1,)), ("FOUND", (1,)),
-                        EvidenceVerdict("FOUND"), EvidenceVerdict("FOUND", (0,)), EvidenceVerdict("FOUND", (4,)),
-                        EvidenceVerdict("FOUND", (-1,)), EvidenceVerdict("FOUND", (2, 2)),
-                        EvidenceVerdict("FOUND", (True,)), EvidenceVerdict("FOUND", (1.0,)),
-                        EvidenceVerdict("FOUND", ("1",)), EvidenceVerdict("FOUND", [1]), EvidenceVerdict("FOUND", None),
+                        *(EvidenceVerdict(status, item) for status in ("FOUND", "CONFLICT") for item in numbers),
                         EvidenceVerdict("found", (1,)), EvidenceVerdict(None), EvidenceVerdict(["FOUND"], (1,)),
-                        EvidenceVerdict("NO_ANSWER", (1,)), EvidenceVerdict("CONFLICT", (1, 2)),
-                        EvidenceVerdict("UNKNOWN", (1,))):
+                        EvidenceVerdict("NO_ANSWER", (1,)), EvidenceVerdict("UNKNOWN", (1,))):
             with self.subTest(verdict=verdict):
                 self.judge.side_effect = lambda *_: verdict
                 self.assert_unknown()
@@ -223,7 +221,7 @@ class KnowledgeTest(unittest.TestCase):
 
                     def withdraw(query, result):
                         self.access.mappings[0] = dict(self.source, **change)
-                        return EvidenceVerdict(status, (1,) if status == "FOUND" else ())
+                        return EvidenceVerdict(status, () if status == "NO_ANSWER" else (1,))
 
                     self.judge.side_effect = withdraw
                     self.assert_unknown()

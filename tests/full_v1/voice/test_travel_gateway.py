@@ -664,13 +664,13 @@ def test_revocation_during_slow_answer_is_not_skipped(spoken):
     assert len(spoken.transport.requests) == 1 and result["status"] != "FOUND" and result["citations"] == []
 
 
-@pytest.mark.parametrize("status,supports", [("FOUND", (1,)), ("NO_ANSWER", ()), ("CONFLICT", ()), ("UNKNOWN", ())])
+@pytest.mark.parametrize("status,supports", [("FOUND", (1,)), ("NO_ANSWER", ()), ("CONFLICT", (1,)), ("UNKNOWN", ())])
 def test_gateway_returns_the_verdict_unchanged(spoken, status, supports):
     from tests.full_v1.acceptance.test_cross_channel_knowledge import judged
 
     spoken.judge = judged(status, *supports)
     result = ask(spoken.connect(), spoken.route, 2)
-    assert (result["status"], len(result["citations"])) == (status, len(supports))
+    assert (result["status"], len(result["citations"])) == (status, int(status == "FOUND"))
 
 
 @pytest.mark.parametrize("engine,remaining", [(0.3, 0.5), (0.8, None)])
