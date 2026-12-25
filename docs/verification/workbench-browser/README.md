@@ -1,20 +1,81 @@
 # 工作台瀏覽器模擬驗證
 
 任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
-`VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）與 `VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
-租約衝突），原卡 `VOICE-E2E-TRAVEL-01`。
+`VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）、`VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
+租約衝突）與 `VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送），原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
 
 | 工作 | `/v1` 由誰處理 | 核對重點 |
 | --- | --- | --- |
-| `workbench-browser` | [合成伺服器](../../../tests/full_v1_browser/server.mjs) | 鍵盤、焦點、重排、錯誤畫面，60 筆 |
-| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，63 筆 |
+| `workbench-browser` | [合成伺服器](../../../tests/full_v1_browser/server.mjs) | 鍵盤、焦點、重排、錯誤畫面，63 筆 |
+| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，78 筆 |
 
 這份結果不是實機、輔助科技、正式環境、真實渠道或 Google 設計審查，**不得登錄為 `real_channels`、
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
+
+## 轉接的查核與再送（DEV-63）
+
+- 轉接的回應中斷後，三種瀏覽器按一次重新查核就能看到這次轉接的實際狀態，並恢復其他操作。轉接只送出一次。
+- 請求沒有送達時顯示尚未查到，反覆查核不會重送。真人按下再次送出後使用同一把鍵，資料庫只有一筆轉接，
+  供應商端只受理一次，晚到的原請求為 409。
+- 供應商已受理但本地沒有提交，或轉接紀錄互相矛盾時，頁面維持尚未查到，不顯示成功、失敗或未送出。
+
+| 項目 | 基準（只加測試） | 修正後 |
+| --- | --- | --- |
+| 完整 SHA | `884c9f6347144d78ac11839efa2ec0a45e83ca16` | `df9a0c11d852ef13ad690cadc013e144ea9a48d2` |
+| 執行 | [51861336120](https://github.com/ajoe734/travel-ai-platform/actions/runs/51861336120) | [51861354231](https://github.com/ajoe734/travel-ai-platform/actions/runs/51861354231) |
+| 正式 API，每種瀏覽器 | 通過 18、失敗 8 | 通過 26、失敗 0 |
+| 正式 API，合計 | 78 筆：通過 54、失敗 24、略過 0 | 78 筆：通過 78、失敗 0、略過 0 |
+| 合成 API，每種瀏覽器 | 通過 19、失敗 2 | 通過 21、失敗 0 |
+| 合成 API，合計 | 63 筆：通過 57、失敗 6、略過 0 | 63 筆：通過 63、失敗 0、略過 0 |
+
+基準的 `clients/`、`services/`、`db/repository/` 與起點 `f0be4d99666a7e1fe8ea3f2c9ce23877144c2836` 完全相同。起點自己的
+執行 [51859349872](https://github.com/ajoe734/travel-ai-platform/actions/runs/51859349872) 成功，其中舊版 CUT-TRANSFER 核對的
+正是缺陷本身：資料庫已有 `REQUESTED`，查核三次後畫面仍沒有任何操作按鈕。候選本身的執行編號列在 PR。
+
+| 編號 | 內容 | 基準的實際結果 | 修正後的資料庫 |
+| --- | --- | --- | --- |
+| CUT-TRANSFER（改寫） | 提交後中斷，以原鍵查到 `REQUESTED` 後接手，再查核到接通。其他 Case、其他會話、未知的鍵與他店都查不到 | `voice_transfer.id` 不是送出的鍵，無法查核 | 轉接一筆，`CONNECTED` |
+| LOST-TRANSFER | 請求沒有送達，查核三次後由真人再送，晚到的原請求為 409 | 一直停在結果尚未確認，沒有再送入口 | 轉接一筆 |
+| LATE-TRANSFER | 再送前原請求已到達。再送得到 409，畫面顯示查到的狀態而不是衝突 | 同上 | 轉接一筆 |
+| RETRY-TRANSFER | 查明為 `FAILED` 後晚到的原請求為 409，真人再次轉接使用新鍵並成立 | 同上 | `FAILED`、`REQUESTED` 各一筆，供應商受理兩次 |
+| HALF-TRANSFER | 供應商受理後本地交易提交失敗，再送兩次都是 503 | 同上 | 沒有轉接，供應商受理一次 |
+| DOUBT-TRANSFER | 尚未接通的轉接卻有接通事件，查核沒有狀態，再送為 409 | 同上 | 內容不變 |
+| FLOW-01、SHAPE-01（加嚴） | 轉接的鍵就是 `attempt_id`。另比對缺少鍵、鍵格式錯誤、重送與三種查不到的查核 | 正式 API 接受沒有鍵的轉接，`attempt_id` 另行產生 | 不適用 |
+| NEG-02（改寫）、NEG-07（合成 API） | 查到與查不到兩種畫面的焦點、320 px 重排與再送 | 停在結果尚未確認 | 不適用 |
+
+正式 PostgreSQL 的回歸在 `tests/db/full_v1_acceptance/test_transfer_attempt_http.py`：鍵缺少或格式錯誤為 400，
+轉接中、`FAILED` 後與另一通電話使用同一鍵都是 409，所有租戶資料表的內容雜湊不變。兩個相同請求並行時只成立一筆。
+同據點的其他 Thread、Case、通話與他店都查不到。
+
+| 正式驗證（同一 SHA） | 基準 [51861336185](https://github.com/ajoe734/travel-ai-platform/actions/runs/51861336185) | 修正後 [51861354198](https://github.com/ajoe734/travel-ai-platform/actions/runs/51861354198) |
+| --- | --- | --- |
+| `pytest tests/db -v`（PostgreSQL 16） | 通過 1482、失敗 11 | 通過 1493、失敗 0 |
+| `pytest tests --ignore=tests/db -v` | 通過 7426、失敗 10 | 通過 7436、失敗 0 |
+
+兩次都沒有略過。基準的 21 項失敗都是新增或改為核對鍵的案例，其中 4 項因舊函式沒有 `attempt_id` 參數而失敗。
+Node 測試 164 項通過，新增的 13 項在起點的產品碼全部失敗。
+
+契約見[時間線消費契約](../../../specs/full_v1/application/timeline.md)的「轉接的查核與再送」，仍存在的限制也列在該節。
+
+### 驗收對照
+
+| 驗收項 | 原始碼位置 | 證據 |
+| --- | --- | --- |
+| 必須帶標準 UUID 的鍵，該鍵就是 `voice_transfer.id` 與 `attempt_id` | `threads.py` 的 `_KEYED` 與 `workbench()`、`gateway.py` 與 `service.py` 的 `request_transfer()` | `test_transfer_requires_a_standard_key_before_any_connection`、`test_transfer_key_identifies_exactly_one_attempt`、FLOW-01、SHAPE-01 |
+| 同一鍵只成立一筆，後到者 409 且沒有寫入 | `voice_repository.create_transfer_from_active()` | 同上，另有 `test_transfer_key_cannot_move_to_another_call`、`test_same_key_in_parallel_creates_one_attempt` |
+| 回應中斷後查到實際狀態並恢復操作 | `thread-workbench.mjs` 的 `checkTransfer()` | CUT-TRANSFER、NEG-02 |
+| 沒有送達時由真人以同一鍵再送 | `interaction.mjs` 的 `resend()` | LOST-TRANSFER、LATE-TRANSFER、NEG-07 |
+| 結果不明時不顯示成功、失敗或未送出，401 與 403 清空資料 | `gateway.py` 的 `request_transfer()`、`renderUnresolved()` | HALF-TRANSFER、DOUBT-TRANSFER、`test_provider_accepted_but_local_commit_failed`、`thread_workbench_dom.test.mjs` |
+| `FAILED` 後再次轉接換新鍵 | `interaction.mjs` 的 `submit()` | RETRY-TRANSFER |
+| 其他 Thread、Case、通話與租戶查不到 | `transfer_evidence.py`，沒有修改 | `test_transfer_key_is_only_visible_in_its_own_scope`、CUT-TRANSFER |
+| 三種瀏覽器逐筆通過 | `workbench-browser.yml` 的必要清單 | 上表的執行 |
+
+呼叫供應商後的錯誤原本依例外種類回應。`HandoffIsolationError` 不屬於 `VoiceError`，起點沒有處理而中斷請求，由 WSGI
+伺服器回 500，沒有錯誤格式與 trace。頁面把 5xx 視為結果不明，所以沒有誤判成未送出。現在統一回 503。
 
 ## 併入 Work 的查核與租約衝突（DEV-62）
 
@@ -165,13 +226,12 @@ Thread 的另一案，並多一通可轉接的會話，案例與斷言都不必�
 ### 防止漏跑
 
 [工作流程](../../../.github/workflows/workbench-browser.yml)的 `workbench-api-browser` 與原有工作共用同一份檢查程式，
-按「瀏覽器加案例編號」核對 63 筆。少一筆、多一筆、重複、略過、失敗或重試都使工作失敗。每次執行先確認 11 個反向檢查
+按「瀏覽器加案例編號」核對 78 筆。少一筆、多一筆、重複、略過、失敗或重試都使工作失敗。每次執行先確認 11 個反向檢查
 都以預期原因失敗：收集數為零、沒有結果、沒有結果檔、沒有資料庫、該次結果為失敗、漏跑一種瀏覽器、每案跑兩次、
 缺一個案例、多一個案例、略過與重試後通過。設定與檔名都獨立，`pytest tests` 不會收集。
 
 ### 已知限制
 
-- 轉接的回應中斷後仍沒有可查核的結果，頁面會一直停在查核中，不會重送。轉接沒有操作鍵，須另行設計。
 - 併入 Work 的結果不明時若登出或重新載入，接手原因與查核入口不會保留。資料庫仍只會成立一次。
 - 頁面以既有的同源 `fetch` 呼叫。正式部署如何帶入登入不在本卡範圍。
 
@@ -272,7 +332,7 @@ SRC-01 的測試寫法錯誤停止，不是產品結果。
 | AUDIO-02 | 逐字稿自己的錄音狀態也有可見原因 | 失敗 | 通過 |
 | AUDIO-03 | 不需音訊完成轉接查核與回覆，頁面沒有使用任何音訊介面 | 通過 | 通過 |
 | NEG-01 | 回覆結果不明，查到原事件後不重送 | 失敗（只有焦點） | 通過 |
-| NEG-02 | 轉接結果不明，反覆查核不重送，且沒有其他可寫操作 | 失敗（只有焦點） | 通過 |
+| NEG-02 | 轉接結果不明，反覆查核不重送，且沒有其他可寫操作（DEV-63 起改為以原鍵查到狀態） | 失敗（只有焦點） | 通過 |
 | NEG-03 | 寫入或讀取時撤權，畫面、欄位與瀏覽器儲存都不留受限資料 | 失敗（只有焦點） | 通過 |
 | NEG-04 | 讀取失敗可重試，已完成的寫入不重送 | 失敗（只有焦點） | 通過 |
 | NEG-05 | 送出中連按只送出一次 | 通過 | 通過 |
@@ -302,7 +362,7 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 [工作流程](../../../.github/workflows/workbench-browser.yml)以單一工作 `workbench-browser` 依序安裝並執行三種瀏覽器，
 整個工作約 2 分鐘，因此沒有拆成 matrix。所有結果在同一個 artifact，以瀏覽器名稱區分。
 
-檢查程式列出 3 種瀏覽器與 20 個案例，按「瀏覽器加案例編號」逐筆核對 60 筆。少一筆、多一筆、重複、略過、失敗或
+檢查程式列出 3 種瀏覽器與 21 個案例，按「瀏覽器加案例編號」逐筆核對 63 筆。少一筆、多一筆、重複、略過、失敗或
 重試都使工作失敗。SRC-01 另核對實際啟動的瀏覽器與掛名相同。案例不重試，也不允許 `test.only`。
 
 每次執行會先確認下列 18 個反向檢查都失敗，而且失敗原因符合預期：
@@ -317,7 +377,7 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 
 焦點樣式除了核對計算樣式，還比較有無樣式時的畫面像素，並以拿掉樣式後量到 0 個變動像素作反向驗證。
 
-三套 Node 測試（DEV-62 為 151 項通過、0 失敗、0 略過）由
+三套 Node 測試（DEV-63 為 164 項通過、0 失敗、0 略過）由
 [test_client.py](../../../tests/full_v1_interaction/test_client.py) 的 `test_node_suite` 執行，任一失敗、略過或
 沒有收集到案例都使 pytest 失敗。同檔的 `test_browser_fixture_matches_projection` 以正式的
 `project_workbench_timeline()` 逐層核對合成 timeline 的欄位。

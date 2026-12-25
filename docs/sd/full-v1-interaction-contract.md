@@ -668,7 +668,7 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
      `event_id`／`kind`／`attempt`／`expected_epoch`，或 `transfer` 用的 `attempt_id`，伺服器在
      既有 `ownership.locked_lease()` 鎖定的同一個 Thread 交易內逐筆核對持久化歷史，不接受以
      「目前狀態看起來像誰」反推成功。`transfer` 動作回應新增 `attempt_id`（`voice_transfer` 本地
-     主鍵，經 `GatewayStore.transfer_id()` 從 provider 端遠端 `transfer_id` 解析）；既有
+     主鍵，自 DEV-63 起就是送出轉接時的 `Idempotency-Key`）；既有
      `transfer_id` 欄位語意不變（仍是遠端編號，既有呼叫端與測試依賴它），兩者是不同識別空間，
      不能互換。
   3. 用戶端 `thread-workbench.mjs` 在 `recheck` 期間，若卡住的 `claim`／`release` 正是自己記下
@@ -837,7 +837,8 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
 [時間線消費契約](../../specs/full_v1/application/timeline.md)「AI 恢復不是 Thread 的動作」一節。
 `transfer` 只接受 `session_id`；目的地由伺服器既有語音路由決定，用戶端沒有任何欄位可指定去向，
 多餘欄位由伺服器既定地回 `INVALID_REQUEST`（`_COMMANDS["transfer"]={"session_id"}` 的集合比對），
-用戶端不吞掉此錯誤，原樣呈現為 `ERROR` 階段。
+用戶端不吞掉此錯誤，原樣呈現為 `ERROR` 階段。`transfer` 必須帶標準 UUID 的 `Idempotency-Key`，該鍵就是
+`voice_transfer.id` 與回應的 `attempt_id`，重複使用回 409。
 
 **有活動 Work 時，`claim`／`release` 之間必須插入既有 `groups.work` 的 `take-over`**（修訂：先前
 版本本節遺漏此步驟）。`work.return-to-ai` 要求 Case `current_owner` 已是本人 `EMPLOYEE` 且存在
@@ -866,9 +867,11 @@ Idempotency-Key 是否等於下次重讀時 `events[].event_id`（伺服器把�
 `release` 的 `owner_epoch`／`state` 比對、以及 `reply` 查無事件，都只是「目前讀到的樣子」，
 不能排除原逾時請求稍後才真正落地——先前版本單次重整就解除 `pending` 會在這個過渡態上誤判，
 新增重送風險。`interaction.mjs` 新增 `confirmWeak()`：這些弱證據必須連續兩次重整各自獨立觀察到
-同一個方向才真正生效，任何一次改變方向都重置確認次數、維持卡住。`transfer` 沒有可查核的收據，
-維持卡住為已知缺口，且**不能**改用 `sessions[].connection_status` 代替——暖轉接（轉接一個本來
-就已接通的 session）時會把轉接前既有的接通證據誤判為這次轉接的證據；`claim`／`release` 的核對
+同一個方向才真正生效，任何一次改變方向都重置確認次數、維持卡住。`transfer` 由 `transfer-evidence`
+以原鍵查核，查不到時只能由真人以同一鍵再送，見
+[時間線消費契約](../../specs/full_v1/application/timeline.md)「轉接的查核與再送」一節。**不能**改用
+`sessions[].connection_status` 代替——暖轉接（轉接一個本來就已接通的 session）時會把轉接前既有的
+接通證據誤判為這次轉接的證據；`claim`／`release` 的核對
 也因 `/v1/context` 不含呼叫者 `actor_id` 而無法比對 owner 身分，同為已知缺口——以上詳見
 [時間線消費契約](../../specs/full_v1/application/timeline.md)「錯誤復原」一節，修正需要異動共用的
 `services/application/http.py` 或新增伺服器端讀取動作，非本卡 `write_scopes`，交 Supervisor 協調
@@ -915,7 +918,7 @@ thread 動作、同一份內容（`action`＋`body` 完全相同）時沿用上�
 | `threadAudio`／`threadCitations`／`threadReceipts` 忠實轉發、禁止 query、唯讀能力可讀、旅客拒絕 | 同檔「threadAudio…」「唯讀能力可讀…」兩項 | 通過 | 正式瀏覽器渲染、真實錄音內容 |
 | 分層備註依 capability 由伺服器先行過濾，用戶端對不同結果各自忠實轉發 | 同檔「分層備註由伺服器依 capability…」項 | 通過 | 實際權限系統核發 capability |
 | 完整 `claim → work.take-over → 回覆 → 轉接未接 → release → work.return-to-ai`，新 epoch `AI_ACTIVE`、舊 AI 事件與未接通 session 不顯示為已完成；非法回覆原因遭拒 | 同檔「完整 human_workflow…」「human_workflow 拒絕非法原因…」兩項 | 通過 | PG、真實語音 Gateway、供應商收據 |
-| `claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 須連續兩次重整觀察到一致結果才解除（含延遲提交、他人搶接案例），`transfer` 逾時後查明仍維持卡住；重送一律沿用原 Idempotency-Key，命中伺服器既有鍵去重只會得到乾淨的 409 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後查明…」十二項 | 通過 | `/v1/context` 的 `actor_id` 缺口、`transfer` 逐次嘗試收據缺口、真實網路中斷時序 |
+| `claim`／`release`／`reply` 的 `CHECK_ORIGINAL` 須連續兩次重整觀察到一致結果才解除（含延遲提交、他人搶接案例），`transfer` 以原鍵查核，查明前維持結果不明；重送一律沿用原 Idempotency-Key，命中伺服器既有鍵去重只會得到乾淨的 409 | 同檔「claim 的 POST 已生效…」「claim 延遲提交…」「claim 他人搶接…」「claim 確定未套用…」「claim 連續兩次重整解除卡住之後…」「release 的 POST 已生效…」「release 確定未套用…」「reply 的 POST 已生效…」「reply 延遲提交…」「reply 真的沒有生效…」「reply 的 CHECK_ORIGINAL 連續兩次查無事件而解除…（Codex 三輪獨審重現案例）」「transfer 逾時後重整多次…」「transfer 的鍵只屬於一次轉接…」十三項 | 通過 | `/v1/context` 的 `actor_id` 缺口、真實網路中斷時序 |
 | claim 送出中撤權進 DENIED；切店不沿用舊店 Thread；focus 三元組回返到觸發點或備援 | 同檔「claim 送出中被撤權…」「商家切店時…」「開啟 Thread 帶 focus 三元組…」三項 | 通過 | 真實瀏覽器焦點可見性、手機單手操作、縮放 |
 | 可操作畫面：忠實呈現（含 `owner.id`／事件 `actor.actor_id`）、按鈕真的接到 `submit()`、分層備註差異、`CHECK_ORIGINAL` 停用操作面板、焦點回復（存在／消失兩種情境、備援標題有 `tabindex="-1"`）、換帳號／撤權／切店失敗 `switchError`、引用／送達收據／錄音存取狀態可點擊入口、轉接目標過濾與收據呈現、有活動 Work 時 claim／release 真的依序接到 `work.take-over`／`work.return-to-ai`、錯誤畫面 | `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 前 14 項 | 通過 | 真實瀏覽器渲染、CSS／breakpoint、縮放、鍵盤可見焦點樣式 |
 | P0：轉接收據依已驗證登入／tenant／Thread 隔離，登出換租戶、同帳號換 Thread 不殘留上一格收據，身分終止整個清空，合法原頁仍正確顯示 | 同檔「P0 access_controls：轉接收據按已驗證登入、tenant、Thread 隔離…」「同帳號換到不同 Thread，不沿用前一個 Thread 的轉接收據…」兩項（Codex 四輪獨審重現案例） | 通過 | 真實多分頁／多裝置並發登入 |
