@@ -57,6 +57,10 @@ class VersionConflictError(WorkbenchError):
     http_status = 409
 
 
+class LeaseConflictError(VersionConflictError):
+    """已授權的人員遇到租約或接手版本不符。重新讀取後再決定，不代表失去工作範圍。"""
+
+
 class AuthorizationStaleError(WorkbenchError):
     code = "AUTHORIZATION_STALE"
     http_status = 409

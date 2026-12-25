@@ -167,7 +167,7 @@ export function application(fetchSession, domains = {}) {
       const domain = domains[route.group];
       if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain) return domain.command(route, command);
-      // 唯讀核對動作（lease-evidence／transfer-evidence）不經過 Interaction.submit()，沒有
+      // 唯讀核對動作（lease-evidence／transfer-evidence／takeover-evidence）不經過 Interaction.submit()，沒有
       // Idempotency-Key 可帶（本身不是會寫入或觸發操作的命令，不需要去重）；key 為 falsy 時
       // 不送出這個標頭，不送出字面 "undefined"。
       const headers = key ? { 'Idempotency-Key': key } : {};

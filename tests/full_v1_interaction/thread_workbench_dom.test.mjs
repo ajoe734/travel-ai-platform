@@ -1492,7 +1492,7 @@ test('human_workflow：release 查核確定生效（lease-evidence 未部署，�
 
   x.click('recheck');
   await flush();
-  assert.equal(returnToAiCalls, 1, '沒有可靠的欄位能查核 work.take-over／return-to-ai 本身是否生效，不能對同一個 work 資源盲目重送');
+  assert.equal(returnToAiCalls, 1, '重讀原 Thread 還看不到生效，不能對同一個 work 資源盲目重送');
   html = x.e('threadApp').innerHTML;
   assert.ok(html.includes('Work 操作查核中'), '查無證據，維持查核中');
 
@@ -2429,4 +2429,180 @@ test('human_workflow：交還續辦 work.return-to-ai 送出中再按一次交�
   assert.equal(returnToAiCalls, 1, '不得重送 work.return-to-ai');
   assert.equal(m.ui.state.route.group, 'thread', '重讀 Thread 已能確認生效，不得永遠停在查核畫面');
   assert.equal(m.ui.state.data.header.ownership.state, 'AI_ACTIVE');
+});
+
+// --- VOICE-E2E-TRAVEL-01-DEV-62：併入 Work 的結果不明時查核原事件，租約衝突不登出 ---
+// ledger 代表伺服器已提交的 work.taken_over。同一個 epoch 只成立一次，後到者得到 409。
+function takeOverServer() {
+  const header = timelineFixture().header;
+  const srv = server({ fixture: timelineFixture({ header: { ...header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'KNOWN',
+    ownership: { ...header.ownership, state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' } } } }) });
+  const moveTo = ownership => { srv.served = { ...srv.served, header: { ...srv.served.header,
+    ownership: { ...srv.served.header.ownership, ...ownership } } }; };
+  const s = { srv, moveTo, ledger: [], takeOvers: [], checks: [],
+    commit(body) {
+      if (s.ledger.length || srv.served.header.ownership.owner_epoch !== body.expected_lease.owner_epoch) {
+        return json({ code: 'VERSION_CONFLICT', detail: '租約已變動，請重新讀取' }, 409);
+      }
+      s.ledger.push(body);
+      return json({ owner_revision: 1 });
+    } };
+  s.answer = s.commit;
+  s.evidence = body => json({ verified: s.ledger.length === 1 && body.owner_epoch === 4 });
+  srv.addRoute('/v1/threads/t1/claim', () => {
+    moveTo({ state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: 4 });
+    return json({ state: 'HUMAN_ACTIVE', owner_epoch: 4 });
+  });
+  srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'RUNNING', work_type: 'BOOKING' }));
+  srv.addRoute('/v1/workbench/works/w1/take-over', options => {
+    const body = JSON.parse(options.body);
+    s.takeOvers.push(body);
+    return s.answer(body);
+  });
+  srv.addRoute('/v1/threads/t1/takeover-evidence', options => {
+    const body = JSON.parse(options.body);
+    s.checks.push(body);
+    return s.evidence(body);
+  });
+  return s;
+}
+
+const lost = () => { throw new TypeError('response lost'); };
+
+async function claimWith(s, reason = '旅客要求改期') {
+  const { x, m } = await openThread(s.srv);
+  x.e('take-over-reason').value = reason;
+  x.click('claim');
+  await flush();
+  return { x, m, html: () => x.e('threadApp').innerHTML, press: async act => { x.click(act); await flush(); } };
+}
+
+test('take-over 已生效但回應遺失：以原租約查核到本人的事件後回 Thread，不重送，之後仍可交還', async () => {
+  const s = takeOverServer();
+  s.answer = body => { s.commit(body); return lost(); };
+  const { m, html, press } = await claimWith(s);
+  assert.ok(html().includes('Work 操作查核中') && html().includes('旅客要求改期'));
+  assert.equal(s.checks.length, 0, '沒有按下重新查核前不查');
+  await press('recheck');
+  assert.deepEqual(s.checks, [{ case_id: 'case-1', work_id: 'w1', attempt_id: 'attempt-1', owner_epoch: 4 }]);
+  assert.equal(m.ui.state.route.group, 'thread');
+  assert.equal(m.ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
+  assert.equal(s.takeOvers.length, 1);
+  // 卡住的 #pending 已釋放，同一個 Work 的下一個操作送得出去。
+  let returned = 0;
+  s.srv.addRoute('/v1/workbench/works/w1/return-to-ai', () => {
+    returned += 1;
+    s.moveTo({ state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 6 });
+    return json({ owner_epoch: 6 });
+  });
+  await press('release');
+  assert.equal(returned, 1);
+  assert.equal(m.ui.state.data.header.ownership.state, 'AI_ACTIVE');
+});
+
+test('take-over 沒有送達：尚未查到與查核失敗都保留原因，只有真人按下才再送一次', async () => {
+  const s = takeOverServer();
+  s.answer = lost;
+  const { x, m, html, press } = await claimWith(s, '沒有送達的原因');
+  for (let i = 0; i < 2; i++) {
+    await press('recheck');
+    assert.ok(html().includes('尚未查到') && html().includes('沒有送達的原因') && html().includes('resend-take-over-btn'));
+  }
+  // 查核管道或 Work 讀取暫時失敗時，不提供再次送出，原因與查核入口仍在。
+  const evidence = s.evidence;
+  s.evidence = () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503);
+  s.srv.addRoute('/v1/workbench/works/w1/status', () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503));
+  await press('recheck');
+  assert.ok(html().includes('查核暫時失敗') && html().includes('沒有送達的原因') && html().includes('recheck-btn'));
+  assert.ok(!html().includes('resend-take-over-btn'));
+  s.evidence = evidence;
+  s.srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'RUNNING', work_type: 'BOOKING' }));
+  await press('recheck');
+  assert.equal(s.takeOvers.length, 1, '反覆查核不得自動重送');
+  s.answer = s.commit;
+  x.click('resend-take-over');
+  x.click('resend-take-over'); // 連按只算一次
+  await flush();
+  assert.equal(s.takeOvers.length, 2);
+  assert.deepEqual(s.takeOvers[1], s.takeOvers[0], '再次送出的內容與租約必須和原請求相同');
+  assert.equal(s.ledger.length, 1);
+  assert.equal(m.ui.state.route.group, 'thread');
+});
+
+test('再次送出前原 take-over 已晚到：伺服器回 409，查核到原事件後回 Thread，不顯示成失敗', async () => {
+  const s = takeOverServer();
+  s.answer = lost;
+  const { m, press } = await claimWith(s);
+  await press('recheck');
+  s.commit(s.takeOvers[0]); // 原請求這時才到
+  s.answer = s.commit;
+  await press('resend-take-over');
+  assert.equal(s.takeOvers.length, 2);
+  assert.equal(s.ledger.length, 1);
+  assert.equal(m.ui.state.route.group, 'thread');
+  assert.equal(m.ui.state.phase, 'READY');
+});
+
+test('take-over 前租約已變動：409 顯示衝突且不登出，重試回到 Thread，不再送出', async () => {
+  const s = takeOverServer();
+  s.answer = body => { s.moveTo({ state: 'AI_RESUME_PENDING', owner_epoch: 5 }); return s.commit(body); };
+  const { m, html, press } = await claimWith(s);
+  assert.ok(html().includes('VERSION_CONFLICT') && !html().includes('login-btn'));
+  assert.ok(!html().includes('resend-take-over-btn'));
+  await press('recheck');
+  assert.equal(m.ui.state.route.group, 'thread');
+  assert.equal(m.ui.state.data.header.ownership.owner_epoch, 5);
+  assert.ok(!html().includes('confirm-take-over-btn'));
+  assert.equal(s.takeOvers.length, 1);
+});
+
+test('併入 Work 前讀不到 Work：請求沒有送出，重試後回 Thread 由真人確認再續辦，原因不遺失', async () => {
+  const s = takeOverServer();
+  s.srv.addRoute('/v1/workbench/works/w1/status', () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503));
+  const { html, press } = await claimWith(s, '還沒送出的原因');
+  assert.equal(s.takeOvers.length, 0);
+  s.srv.addRoute('/v1/workbench/works/w1/status', () => json({ work_id: 'w1', status: 'RUNNING', work_type: 'BOOKING' }));
+  await press('recheck');
+  assert.ok(html().includes('confirm-take-over-btn') && html().includes('還沒送出的原因'));
+  assert.equal(s.takeOvers.length, 0);
+  await press('confirm-take-over');
+  assert.deepEqual(s.takeOvers.map(b => b.reason), ['還沒送出的原因']);
+  assert.equal(s.ledger.length, 1);
+});
+
+test('take-over 查核遇到撤權或登出後才回應，都不留接手原因也不續辦', async () => {
+  const s = takeOverServer();
+  s.answer = lost;
+  const denied = await claimWith(s, '不得留下的原因');
+  s.evidence = () => json({ code: 'SCOPE_DENIED' }, 403);
+  await denied.press('recheck');
+  assert.equal(denied.m.ui.state.phase, 'DENIED');
+  assert.ok(!denied.html().includes('不得留下的原因'));
+
+  const late = takeOverServer();
+  late.answer = body => { late.commit(body); return lost(); };
+  let answer;
+  late.evidence = () => new Promise(resolve => { answer = () => resolve(json({ verified: true })); });
+  const left = await claimWith(late);
+  await left.press('recheck');
+  await left.press('logout');
+  answer();
+  await flush();
+  assert.equal(left.m.ui.state.phase, 'SIGNED_OUT');
+  assert.ok(left.html().includes('login-btn'));
+});
+
+test('take-over 送出中按重新整理會被忽略，結果不明後仍停在查核畫面', async () => {
+  const s = takeOverServer();
+  let drop;
+  s.answer = body => { s.commit(body); return new Promise((_, reject) => { drop = () => reject(new TypeError('response lost')); }); };
+  const { m, html, press } = await claimWith(s);
+  await press('recheck'); // 畫面仍是原本的 Thread
+  drop();
+  await flush();
+  assert.ok(html().includes('Work 操作查核中'));
+  await press('recheck');
+  assert.equal(m.ui.state.route.group, 'thread');
+  assert.equal(s.takeOvers.length, 1);
 });

@@ -557,7 +557,12 @@ def take_over_work(
     這個 Case 卻完全沒有鎖到任何 Thread 租約可核對（``lock_case_leases()`` 回傳空
     列），同樣視為不符而拒絕，不把「有預期值、但剛好查無租約列」悄悄當成「沒有預期
     值」的既有無租約相容路徑而放行。
+
+    租約或接手版本不符一律是 LeaseConflictError（409），呼叫端重新讀取即可。只有身分不是
+    本次連線的員工，或 Case 不在本店，才是 PermissionError（403）。
     """
+    from services.workbench.errors import LeaseConflictError
+
     r = _repos()
     leases = r["work"].lock_case_leases(conn, tenant_id, case_id)
     if leases:
@@ -567,27 +572,33 @@ def take_over_work(
         from services.conversations.durable import read_handoff_state
 
         lease = leases[0]
-        check_lease(lease, tenant_id=tenant_id, now=database_now(conn))
+        if (new_owner.get("actor_kind") != "EMPLOYEE"
+                or conn.execute("SELECT current_setting('app.actor_id',true)").fetchone()[0] != new_owner.get("actor_id")):
+            raise PermissionError("verified employee required")
+        try:
+            check_lease(lease, tenant_id=tenant_id, now=database_now(conn))
+        except ValueError as exc:
+            raise LeaseConflictError("租約已到期或不完整，請重新讀取") from exc
         if (len(leases) != 1 or lease["state"] != "HUMAN_ACTIVE"
-                or new_owner.get("actor_kind") != "EMPLOYEE"
-                or lease["owner"]["id"] != new_owner.get("actor_id")
-                or conn.execute("SELECT current_setting('app.actor_id',true)").fetchone()[0] != new_owner["actor_id"]):
-            raise PermissionError("verified claim required")
+                or lease["owner"]["id"] != new_owner["actor_id"]):
+            raise LeaseConflictError("目前不是由您接手，請重新讀取")
         if (expected_thread is not None and lease["thread"] != expected_thread
                 or expected_attempt is not None and lease["handoff_attempt"] != expected_attempt
                 or expected_epoch is not None and lease["owner_epoch"] != expected_epoch):
-            raise PermissionError("lease mismatch")
+            raise LeaseConflictError("租約已變動，請重新讀取")
         state = read_handoff_state(conn, tenant_id=tenant_id, case_id=case_id, for_update=True)
         event = HandoffEvent(tenant_id, case_id, lease["handoff_attempt"]["id"], "TAKEOVER", state.version)
         if apply_event(state, event).outcome != "APPLIED":
-            raise PermissionError("case takeover")
+            raise LeaseConflictError("案件已由真人接手，請重新讀取")
     elif expected_thread is not None or expected_attempt is not None or expected_epoch is not None:
         # 呼叫端明確回報了它原本查核／送出那次 claim 當時使用的租約，但這個 Case
         # 目前完全沒有鎖到任何 Thread 租約（lock_case_leases() 回傳空列）——不是
         # 「沒有租約可核對，維持既有無租約行為」，是呼叫端的預期與目前狀態本身就不符，
         # 必須拒絕；不能因為沒有租約列可比對，就把「有預期值」悄悄降級成「沒有預期值」
         # 的既有相容路徑而放行續辦。
-        raise PermissionError("lease mismatch")
+        if r["case"].get_case(conn, tenant_id=tenant_id, case_id=case_id) is None:
+            raise PermissionError("case not in store")
+        raise LeaseConflictError("租約已變動，請重新讀取")
     org_row = conn.execute("SELECT organization_id FROM tenant WHERE id = %s", (tenant_id,)).fetchone()
     if org_row is not None and org_row[0] is not None:
         new_rev = r["full_v1"].take_over(
@@ -698,8 +709,10 @@ def return_work_to_ai(
     ``expected_thread``／``expected_attempt``／``expected_epoch``：見 take_over_work() 的
     同名參數說明，這裡核對的是呼叫端原本查核／送出那次 release 當時使用的 Thread、
     handoff attempt 與 owner_epoch，必須與這把鎖目前鎖到的（AI_RESUME_PENDING）租約一致，
-    不接受以「目前 owner 剛好是同一個 actor」反推成功。
+    不接受以「目前 owner 剛好是同一個 actor」反推成功。租約不符同樣是 LeaseConflictError。
     """
+    from services.workbench.errors import LeaseConflictError
+
     r = _repos()
 
     def _open_tx(conn):
@@ -714,21 +727,29 @@ def return_work_to_ai(
                 raise LookupError(f"case {case_id} not found")
             leases = r["work"].lock_case_leases(conn, tenant_id, case_id)
             if leases:
+                from services.conversations.ownership import database_now
+                from specs.full_v1.shared.thread_scope import check_lease
+
                 pending = leases[0]
+                if ai_owner.get("actor_kind") != "AI_AGENT":
+                    raise PermissionError("AI owner required")
+                try:
+                    check_lease(pending, tenant_id=tenant_id, now=database_now(conn))
+                except ValueError as exc:
+                    raise LeaseConflictError("租約已到期或不完整，請重新讀取") from exc
                 if (len(leases) != 1 or pending["state"] != "AI_RESUME_PENDING"
                         or pending["owner"]["id"] != actor_id
-                        or case["current_owner"] != {"actor_kind": "EMPLOYEE", "actor_id": actor_id}
-                        or ai_owner.get("actor_kind") != "AI_AGENT"):
-                    raise PermissionError("pending handoff required")
+                        or case["current_owner"] != {"actor_kind": "EMPLOYEE", "actor_id": actor_id}):
+                    raise LeaseConflictError("目前沒有等待您交還的工作，請重新讀取")
                 if (expected_thread is not None and pending["thread"] != expected_thread
                         or expected_attempt is not None and pending["handoff_attempt"] != expected_attempt
                         or expected_epoch is not None and pending["owner_epoch"] != expected_epoch):
-                    raise PermissionError("lease mismatch")
+                    raise LeaseConflictError("租約已變動，請重新讀取")
             elif expected_thread is not None or expected_attempt is not None or expected_epoch is not None:
                 # 同 take_over_work()：呼叫端明確回報了原本查核／送出那次 release 使用的
                 # 租約，但這個 Case 目前完全沒有鎖到任何 Thread 租約，不能把「有預期值」
                 # 悄悄降級成既有無租約相容路徑而放行續辦。
-                raise PermissionError("lease mismatch")
+                raise LeaseConflictError("租約已變動，請重新讀取")
             takeover_rev = case["owner_revision"]
             taken_events = r["work"].list_work_events(
                 conn, tenant_id=tenant_id, work_id=work_id, event_type="work.taken_over"
@@ -738,7 +759,7 @@ def return_work_to_ai(
                            or taken.get("thread") != pending["thread"]
                            or taken.get("handoff_attempt") != pending["handoff_attempt"]
                            or taken.get("owner_epoch") != pending["owner_epoch"] - 1):
-                raise PermissionError("work takeover mismatch")
+                raise LeaseConflictError("接手紀錄與目前租約不符，請重新讀取")
             at_takeover = taken.get("at_takeover_snapshot") or {}
 
     # 外部讀取必須在資料庫交易外進行。
@@ -753,7 +774,7 @@ def return_work_to_ai(
         with _open_tx(conn):
             r["approval"].lock_authority(conn, tenant_id)
             if r["work"].lock_case_leases(conn, tenant_id, case_id) != leases:
-                raise r["VersionConflict"]("thread changed during return")
+                raise LeaseConflictError("交還期間租約已變動，請重新讀取")
             locked = conn.execute(
                 """
                 SELECT owner_revision
