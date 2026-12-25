@@ -136,6 +136,7 @@ from control_plane.infra.artifact_retention import (
     prune_runtime_artifacts,
     prune_stale_releases,
 )
+from control_plane.infra.scratch_cleanup import maintain_scratch_cleanup
 from control_plane.infra.worktree_maintenance import (
     _disk_guard_path,
     _disk_guard_should_cleanup,
@@ -322,6 +323,9 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
 
 def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
     resource_changed = maintain_resource_guard(config, state)
+    # Has its own switch: reclaiming /tmp must not require opting in to the
+    # usage threshold below, which stops dispatch.
+    resource_changed = maintain_scratch_cleanup(config, state) or resource_changed
     settings = disk_guard_settings(config)
     if not settings.get("enabled", False):
         return resource_changed

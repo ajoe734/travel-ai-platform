@@ -50,6 +50,27 @@ in place. A bounded codec repair does not authorize activation, supervisor
 restart, worker termination, config changes or product deployment; record the
 old release identity and outstanding maintainer continuation when it stays live.
 
+## Scratch space
+
+Worker leftovers in the shared temp directory belong to the supervisor. Do not
+add host timers or scripts for them; change `supervisor.scratch_cleanup`.
+
+- Each worker launch gets its own `TMPDIR` (`/tmp/orch-<id>`). It is removed
+  `run_dir_idle_hours` after the last change once the run is over.
+- Every `interval_seconds` the supervisor starts `bin/scratch-cleanup.py`,
+  which removes other top-level entries idle for `idle_hours`. Entries that a
+  process uses and linked git worktrees are always kept. Unsaved git work and
+  paths named in the board or runtime state are kept until
+  `protected_idle_hours`. `exclude` adds name patterns to the built-in list.
+- The newest `pytest_keep_runs` pytest runs are kept.
+
+The section is off when absent and is read at supervisor start. The last result
+is `disk_guard.scratch_cleanup` in the runtime state, and removed entries are
+listed in `.orchestrator/scratch-cleanup/<date>.jsonl`. To preview the policy
+without deleting anything:
+
+    python3 tools/development-orchestrator/bin/scratch-cleanup.py --config .orchestrator/config.json
+
 ## CI boundary
 
 Pull requests to `dev` that change only development-orchestrator paths or
