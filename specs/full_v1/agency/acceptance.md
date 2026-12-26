@@ -136,6 +136,6 @@ Antigravity 獨審候選 `b377e13b77f744e8ec89b690f492488cc3d7e83b`。本輪行�
 - `/tmp/cifast-venv/bin/python -m pytest -q tests/full_v1/agency/test_package.py -k scale` → 退出 `0`，`4 passed, 10 deselected`（含既有 `jsonschema.RefResolver` 棄用警告）。
 - `/tmp/cifast-venv/bin/python -m pytest -q tests/full_v1/agency/test_package.py` → 退出 `0`，`14 passed`。
 - `/tmp/cifast-venv/bin/python -m pytest -q tests/full_v1/agency tests/full_v1/booking` → 退出 `0`，`335 passed`（11 項既有 `jsonschema.RefResolver` 棄用警告）。
-- `/tmp/cifast-venv/bin/python -m pytest -q tests/db/full_v1_agency -rs` → 退出 `0`，因本機缺少 `ENG02_ADMIN_DATABASE_URL` 或 `DATABASE_URL` 全數略過（待同版 hosted CI 執行 PostgreSQL 16 驗證）。
+- `/tmp/cifast-venv/bin/python -m pytest -q tests/db/full_v1_agency -rs` → 退出 `0`，`46 skipped, 17 warnings`（皆因本機缺少 `ENG02_ADMIN_DATABASE_URL` 或 `DATABASE_URL`，待同版 hosted CI 執行 PostgreSQL 16 驗證）。
 - `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`python3 scripts/full_v1_inventory.py`、`git diff --check origin/dev..HEAD` → 均退出 `0`。
 - 本機未啟動開發伺服器、瀏覽器或 Docker Compose，未執行真實供應商交易、外部通知或部署；旅客介面接線、UI-08／J-09 瀏覽器驗證與整卡外部驗收仍由原卡 `FV1-UI-TRAVELER` 承接。
