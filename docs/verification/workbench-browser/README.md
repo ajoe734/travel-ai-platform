@@ -2,8 +2,8 @@
 
 任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
 `VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）、`VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
-租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）與 `VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼），
-原卡 `VOICE-E2E-TRAVEL-01`。
+租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）、`VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼）與
+`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控），原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
@@ -11,11 +11,93 @@
 | 工作 | `/v1` 由誰處理 | 核對重點 |
 | --- | --- | --- |
 | `workbench-browser` | [合成伺服器](../../../tests/full_v1_browser/server.mjs) | 鍵盤、焦點、重排、錯誤畫面，63 筆 |
-| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，78 筆 |
+| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，桌面 78 筆、窄螢幕觸控 18 筆 |
 
 這份結果不是實機、輔助科技、正式環境、真實渠道或 Google 設計審查，**不得登錄為 `real_channels`、
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
+
+## 窄螢幕觸控與連點（DEV-65）
+
+- 三種瀏覽器在 320×568 的觸控環境，都能只用觸控完成接手、回覆、轉接查核與交還。
+- 轉接受理後回應中斷，連點四下只有一筆轉接，供應商替身只受理一次。以原鍵查到結果之前，畫面沒有顯示成功。
+- 查出三個觸控下容易發生的產品缺陷，**尚未修正**，需要的修改路徑不在本卡範圍，見「查出而未修正的缺陷」。
+
+產品碼沒有修改，與起點 `32bdeb0fe8e3dd71d085df2a8d73ca75feaa1fb2` 相同。
+
+### 環境與事件來源
+
+`playwright.api.config.mjs` 為每種瀏覽器各加一個 `-touch` 專案，只執行 `TOUCH-` 案例。原有專案的名稱與 26 個桌面案例不變。
+
+| 專案 | 設定 | 觸控一次實際派送的事件 |
+| --- | --- | --- |
+| `chromium-touch`（161.0.8219.4） | 320×568、DPR 2、`hasTouch`、`isMobile` | `pointerdown(touch)`、`touchstart`、`touchend`、`click(touch)` |
+| `firefox-touch`（162.0.1） | 同上 | 同上 |
+| `webkit-touch`（27.2） | 同上 | 前三項相同，`click` 的 `pointerType` 是 `mouse` |
+
+- 案例核對每次觸控都有單指的 `touchstart`、`touchend` 與 `click`，`isTrusted` 為真，而且都落在指定按鈕。
+  滑鼠點擊沒有 touch 事件，未啟用 `hasTouch` 的環境不能 `tap`。
+- Thread 畫面的 10 個按鈕都能完整捲入畫面，中心與四邊內側都點得到自己，最矮的是 46 px。頁面沒有水平捲動。
+
+### 案例與結果
+
+「連點」是連續觸控四下。請求先停在瀏覽器，四下都落在按鈕之後才放行，因此每一下都早於結果。
+
+| 編號 | 內容 | 核對結果 |
+| --- | --- | --- |
+| TOUCH-ENV | 上述環境、事件來源與按鈕可操作範圍 | 三種瀏覽器一致 |
+| TOUCH-FLOW | 接手、回覆、轉接、三次查核與交還全部連點 | 每種寫入各送出一次。回覆與待送各一筆，轉接一筆且為 `CONNECTED`，供應商受理一次 |
+| TOUCH-CUT | 轉接受理後回應中斷。連點重新查核，再接手並查到接通 | 查核都帶原鍵且不寫入，晚到的原請求為 409。轉接一筆，供應商受理一次 |
+| TOUCH-LOST | 轉接沒有送達。連點查核後連點再次送出 | 查核不重送。再次送出只有一個請求，沿用原鍵，供應商受理一次 |
+| TOUCH-LATE | 回覆、轉接、轉接中斷、查核與再次送出，重繪後在同一位置再點一下 | 都沒有多送出寫入請求，資料庫不變。落點寫入結果檔 |
+| TOUCH-AGAIN | 接手或交還成立後，再點仍在的同一按鈕 | **核對的是目前的缺陷。** 資料庫不變，但畫面離開 Thread |
+
+唯讀查核在連點時可能送出多次，不影響資料。
+
+### 查出而未修正的缺陷
+
+| 缺陷 | 重現 | 原因 | 需要增補的路徑 |
+| --- | --- | --- | --- |
+| 接手成立後再點一次接手，員工被登出 | TOUCH-AGAIN，三種瀏覽器都發生。第二次 `claim` 為 403，畫面顯示「工作階段已被收回」並清空，未送出的輸入與轉接收據一起消失 | 頁面不看租約狀態，一律提供四種操作。伺服器先核對接手證據才核對租約狀態，證據不符時回 403，頁面視為撤權 | `clients/full_v1/application.mjs` 第 114 行的 `actions` 或 `thread-workbench.mjs`，以及 `services/application/threads.py` 的 `claim` |
+| 交還成立後再點一次交還，畫面換成 `THREAD_CONFLICT` | TOUCH-AGAIN，三種瀏覽器都發生。第二次 `release` 為 409，按重試可回到 Thread | 同上，頁面仍提供交還 | `clients/full_v1/application.mjs` 或 `thread-workbench.mjs` |
+| 轉接回應中斷後，連點的最後一下可能點到「登出」 | TOUCH-LATE 的「轉接後中斷」，只在 Chromium 落在 `logout-btn`。落點隨版面而變，不是固定斷言 | 結果不明的畫面很短，登出按鈕移到原本轉接按鈕的位置。登出會清掉原鍵，之後無法在頁面查核這次轉接 | `clients/full_v1/thread-workbench.mjs` |
+
+- 三者都沒有產生第二筆寫入，也沒有把未確認的結果顯示成成功。
+- 第一項的 403 來自測試的接手證據替身：它只有 epoch 3 的認領紀錄。真實收件匣或 PBX 對重複認領的回應尚未核實，若提供
+  epoch 4 的有效證據，租約狀態檢查會回 409。
+- 修正後 TOUCH-AGAIN 會失敗，屆時改為核對畫面留在原 Thread。
+
+### 執行紀錄
+
+| 版本 | 執行 | 結果 |
+| --- | --- | --- |
+| `2ecf11ea176eca3fa2a35c01e2ba89f789e1e8ca`，首輪實測 | [51883002425](https://github.com/ajoe734/travel-ai-platform/actions/runs/51883002425) | 觸控 10／15。失敗是測試寫法：誤以為 Firefox 不支援 `isMobile`、沒有容許小數像素、假設點在文字上一定有一個 `click`。另有接手後多送出一次 `claim` 的產品現象 |
+| `3cb331e96193d5b4ed865b37e02ff81ea1662bb2`，保留的失敗案例 | [51884484416](https://github.com/ajoe734/travel-ai-platform/actions/runs/51884484416) | 觸控 12／15。三筆失敗都是 TOUCH-LATE 對接手與交還的斷言，就是上表前兩項缺陷 |
+| `bf340b9d2736b8bac3ff2baaebe0116bc1d0f99a`，案例定案 | [51886146199](https://github.com/ajoe734/travel-ai-platform/actions/runs/51886146199) | 正式 API 96／96：桌面各 26、觸控各 6。合成 API 63／63。沒有失敗、略過、重試或漏跑 |
+
+三次執行的桌面 78 筆與合成 API 63 筆都通過。`bf340b9d` 之後只有本文件的提交，候選 SHA 的執行編號列在 PR。
+
+### 驗收對照
+
+| 驗收項 | 位置 | 證據 |
+| --- | --- | --- |
+| 窄螢幕以實際 tap 完成接手與轉接查核，核對事件來源與可操作範圍 | `api.spec.mjs` 的 `tap()`、`touched()` | TOUCH-ENV、TOUCH-FLOW、TOUCH-CUT |
+| 正式 Application 與隔離 PostgreSQL 重現受理後中斷，以原鍵查核，供應商只受理一次 | `api_server.py` 的 `cut()`、`provider()`，沒有修改 | TOUCH-CUT |
+| 連點沒有第二筆轉接或重複交付，未確認時不顯示成功 | `tapRapidly()`、`unconfirmed()` | TOUCH-FLOW、TOUCH-CUT、TOUCH-LOST、TOUCH-LATE |
+| 工作流程逐筆核對瀏覽器與觸控案例，保留桌面案例 | `workbench-browser.yml` 的 `REQUIRED_TOUCH_CASES` 與檢查程式 | 上表的執行，另見「防止漏跑」 |
+| 同一候選的收據，列出模擬與實機的差異 | 本節 | 候選執行與獨審列在 PR |
+
+### 瀏覽器模擬與實體裝置的差異
+
+| 項目 | 本卡實際執行 | 仍須實機驗收 |
+| --- | --- | --- |
+| 觸控來源 | 自動化介面在指定座標送出單指觸控 | 手指的接觸面積、誤觸、長按、滑動與雙擊縮放 |
+| 瀏覽器 | Linux 主機上的三種引擎，套用行動版面 | iPhone 的 Safari、Android 的 Chrome 與各廠牌瀏覽器 |
+| 畫面 | 固定 320×568，沒有瀏覽器工具列 | 螢幕鍵盤遮擋、瀏海與安全區域、直橫切換、單手操作 |
+| 輸入 | 觸控取得焦點後直接插入文字 | 螢幕鍵盤與中文輸入法 |
+| 網路與電話 | 由測試主機中斷回應，供應商與 PBX 是替身 | 行動網路切換、實際通話與媒體 |
+
+實機項目都**未執行**，由原卡 `VOICE-E2E-TRAVEL-01` 驗收。沒有撥號、發訊、交易或部署。
 
 ## 轉接先提交再外呼（DEV-64）
 
@@ -308,9 +390,13 @@ Thread 的另一案，並多一通可轉接的會話，案例與斷言都不必�
 ### 防止漏跑
 
 [工作流程](../../../.github/workflows/workbench-browser.yml)的 `workbench-api-browser` 與原有工作共用同一份檢查程式，
-按「瀏覽器加案例編號」核對 78 筆。少一筆、多一筆、重複、略過、失敗或重試都使工作失敗。每次執行先確認 11 個反向檢查
-都以預期原因失敗：收集數為零、沒有結果、沒有結果檔、沒有資料庫、該次結果為失敗、漏跑一種瀏覽器、每案跑兩次、
-缺一個案例、多一個案例、略過與重試後通過。設定與檔名都獨立，`pytest tests` 不會收集。
+按「瀏覽器加案例編號」核對桌面 78 筆與觸控 18 筆。少一筆、多一筆、重複、略過、失敗或重試都使工作失敗。每次執行先確認
+21 個反向檢查都以預期原因失敗。設定與檔名都獨立，`pytest tests` 不會收集。
+
+- 桌面 11 個：收集數為零、沒有結果、沒有結果檔、沒有資料庫、該次結果為失敗、漏跑一種瀏覽器、每案跑兩次、
+  缺一個案例、多一個案例、略過與重試後通過。
+- 觸控 10 個（DEV-65）：桌面全過但沒有跑觸控、三種瀏覽器各自只漏跑觸控、每案跑兩次、缺一個案例、多一個案例、
+  略過、失敗與重試後通過。
 
 ### 已知限制
 
@@ -477,8 +563,8 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 
 ## 限制
 
-- 只有 Playwright 在 Linux 上的 Chromium、Firefox 與 WebKit。沒有測 Safari、iPhone、Android、螢幕閱讀器、觸控、
-  螢幕鍵盤或實體手機。字型、表單元件外觀與鍵盤設定可能與 macOS、iOS 及 Windows 不同。
+- 只有 Playwright 在 Linux 上的 Chromium、Firefox 與 WebKit。沒有測 Safari、iPhone、Android、螢幕閱讀器、
+  螢幕鍵盤或實體手機。觸控只有自動化介面送出的模擬。字型、表單元件外觀與鍵盤設定可能與 macOS、iOS 及 Windows 不同。
 - `workbench-browser` 的 `/v1` 是合成回應，欄位由 `test_browser_fixture_matches_projection` 與 SHAPE-01 比對。
   授權與交易由 `workbench-api-browser` 驗證，真實渠道與電信線路都沒有驗證。
 - 關閉的下拉選單在窄螢幕仍只顯示一行，完整編號與時間要看同一畫面的事件或 Session 列。
