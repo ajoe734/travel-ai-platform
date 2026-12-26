@@ -43,6 +43,7 @@ def onboarding_schema(install, admin_database_url):
     folder = Path(__file__).resolve().parents[3] / "services/onboarding"
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
         if admin.execute("SELECT to_regclass('public.onboarding_vertical_config')").fetchone()[0] is None:
+            admin.execute((folder / "uninstall.sql").read_text())
             admin.execute((folder / "install.sql").read_text())
 
 
@@ -190,7 +191,7 @@ class _OnboardMerchant:
 
 
 def test_dynamic_vertical_onboarding_auto_question_bank_lifecycle_and_replay(stores):
-    session, a, _ = stores
+    session, a, _, _ = stores
     shop = _OnboardMerchant(session, a)
     shop.start()
 
@@ -221,7 +222,10 @@ def test_dynamic_vertical_onboarding_auto_question_bank_lifecycle_and_replay(sto
         rows = ctx.conn.execute(
             "SELECT action, seq FROM scope_event WHERE subject=%s ORDER BY seq", (bank_id,)
         ).fetchall()
-    assert [r[0] for r in rows] == [qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT]
+    assert [r[0] for r in rows] == [
+        qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT, qb.MEASURE_START, qb.MEASURE_RESULT,
+    ]
+    assert rows[0][1] < rows[1][1] < rows[2][1] < rows[3][1] < rows[4][1]
 
     proj = shop.projection()
     assert proj["status"] == "CURRENT"
