@@ -586,19 +586,22 @@ class Onboarding:
                 target_drafts = []
             if source.operations:
                 _account(ctx, channel, source.ref)
-                if not target_drafts and not set(source.operations) <= (OPERATIONS.keys() | p.custom_live_fields):
-                    raise ValueError("未知操作責任")
             old = next((s for s in p.sources if s.ref == source.ref), None)
             if old and source.state != ReadState.READ and old.operations:
                 # 重試失敗不能移除既有責任，否則可能錯切至同步帳號。
                 source = replace(source, operations=old.operations)
+            pending_vertical_saves = []
             for vc in target_drafts:
                 latest_ver, _ = _load_tenant_vertical(ctx, vc.name)
                 updated = incorporate_source_into_draft(vc, source, new_version=f"v{latest_ver + 1}")
                 if updated is not None:
-                    _save_tenant_vertical(ctx, latest_ver + 1, updated)
+                    pending_vertical_saves.append((latest_ver + 1, updated))
                     p = p.update_vertical(updated, add_work=updated.clarification_fields)
+            if source.operations and not set(source.operations) <= (OPERATIONS.keys() | p.custom_live_fields):
+                raise ValueError("未知操作責任")
             p = p.add_source(source)
+            for version_no, updated in pending_vertical_saves:
+                _save_tenant_vertical(ctx, version_no, updated)
             detail = dict(ref=source.ref, state=source.state)
         elif action == "UNDERSTAND":
             for field, service, predicate in args["questions"]:

@@ -988,3 +988,46 @@ def test_merged_basis_preserved_in_resume_and_snapshot_restore():
     api.change(ctx, "OTA", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
     confirmed_view = api.resume(ctx, "OTA")
     assert {b["field"] for b in confirmed_view["verticals"]["dive"]["basis"]} == expected_common
+
+
+def test_late_source_rejects_unknown_operation_on_non_read_state():
+    """非 READ/PARTIAL 的後補 SOURCE 不可繞過未知操作責任檢核，且失敗時不得殘留 DB 寫入。"""
+    tenant = "tenant-src-op"
+    scope = Scope(tenant, tenant)
+    ctx = _FakeCtx(tenant)
+    ctx.conn.accounts.add((tenant, "acc-op", "OTA"))
+    api = Onboarding({})
+    api.change(ctx, "OTA", 0, "START", services=["dive"])
+
+    with pytest.raises(ValueError, match="未知操作責任"):
+        api.change(
+            ctx, "OTA", 1, "SOURCE",
+            source=_src(scope, "acc-op", state=ReadState.READ_FAILED, operations=("unknown_bogus_op",)),
+        )
+
+    after_fail = api.resume(ctx, "OTA")
+    assert after_fail["revision"] == 1
+    assert after_fail["sources"] == []
+    assert after_fail["verticals"]["dive"]["version"] == "v1"
+
+    api.change(
+        ctx, "OTA", 1, "SOURCE",
+        source=_src(scope, "acc-op", state=ReadState.READ, operations=("boat_dispatch",)),
+    )
+    after_ok = api.resume(ctx, "OTA")
+    assert after_ok["revision"] == 2
+    assert after_ok["verticals"]["dive"]["version"] == "v2"
+    assert "boat_dispatch" in after_ok["verticals"]["dive"]["live_fields"]
+    assert "boat_dispatch" in after_ok["work"]
+    assert [s["ref"] for s in after_ok["sources"]] == ["acc-op"]
+    assert after_ok["sources"][0]["operations"] == ("boat_dispatch",)
+
+    # 合法重試失敗（READ_FAILED）不應升版變更草案，並保留既有操作責任
+    api.change(
+        ctx, "OTA", 2, "SOURCE",
+        source=_src(scope, "acc-op", state=ReadState.READ_FAILED, operations=()),
+    )
+    after_retry = api.resume(ctx, "OTA")
+    assert after_retry["revision"] == 3
+    assert after_retry["verticals"]["dive"]["version"] == "v2"
+    assert after_retry["sources"][0]["operations"] == ("boat_dispatch",)

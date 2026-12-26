@@ -832,6 +832,8 @@ def incorporate_source_into_draft(
         raise ValueError("業態版本不合法")
 
     state_val = source.state.value if isinstance(source.state, Enum) else source.state
+    if state_val not in ("READ", "PARTIAL"):
+        return None
     evidence_ref = f"source:{source.ref}@{source.version}"
     doc_fields = set(config.document_fields)
     live_fields = set(config.live_fields)
