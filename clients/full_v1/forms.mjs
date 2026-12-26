@@ -11,6 +11,7 @@ export const groups = {
   aftercare: { refund: 'order_id payment_id', change: 'request', cancel: 'reason', complain: 'message', remedy: 'proposal', redeliver: 'delivery', verify: 'operation', close: 'reason' },
   works: { schedule: 'rule', pause: 'schedule', resume: 'schedule', stopSchedule: 'schedule' },
   work: { verify: 'operation', report: 'result', input: '', 'request-decision': 'expires_at', stop: 'reason', 'take-over': 'case_id reason', 'return-to-ai': 'case_id', submit: 'selected_option_id' },
+  decisions: {}, // 待商家決定的訂位與退款清單，逐筆開啟 decision。
   decision: { choose: 'option_id', clarify: 'message', alternative: 'message' },
   metrics: { explain: 'metric', improve: 'metric goal' },
   plan: { compare: 'option', adjust: 'goal', delegate: 'option', defer: 'reason', explain: 'question' },

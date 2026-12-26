@@ -11,6 +11,9 @@ function requireAccess(context, kind, capability) {
   }
 }
 
+// 訂位以工作、退款以試算識別，兩者都是既有的確認入口。
+const decisionPath = ({ id, query }) => (query?.purpose === 'refund' ? 'refunds/' : 'bookings/') + segment(id) + '/';
+
 // 只有這種會話能成為轉接目標，與 services/application/threads.py 的 transfer 相同。
 export const transferable = sessions => (sessions || []).filter(s => s.raw_status === 'ACTIVE' && s.channel_type === 'VOICE');
 
@@ -67,10 +70,26 @@ export function application(fetchSession, domains = {}) {
       const page = new URLSearchParams(query);
       let data, actions = [];
       switch (group) {
-        case 'decision':
+        case 'decisions':
+          check(!page.size, 'UNSUPPORTED_FILTER');
+          data = await request('decisions');
+          break;
+        // 商家決定。原因、證據摘要、影響與選項都由伺服器取自批准綁定的內容，這裡不另外組字。
+        // 已處理、過期或內容已變更時仍有內容，但沒有可送出的操作。
+        case 'decision': {
+          requireAccess(context, 'MERCHANT_USER', 'workbench:write');
+          const { nonce, ...card } = await request(decisionPath(route) + 'challenge', {});
+          check((query.purpose === 'refund' ? card.id : card.work_id) === id && text(card.id) && text(card.status) &&
+            text(card.payload_hash) && Number.isSafeInteger(card.revision) && text(card.reason) &&
+            text(card.evidence_summary) && text(card.impact) && text(card.amount) && text(card.currency) &&
+            Number.isFinite(Date.parse(card.expires_at)), 'INVALID_DECISION');
+          const open = card.status === 'PENDING' && card.can_decide === true;
+          check(!open || text(nonce), 'INVALID_DECISION');
+          return { data: card, actions: open ? ['choose'] : [], version: card.payload_hash,
+            confirmation: open ? { nonce, id: card.id, revision: card.revision, payload_hash: card.payload_hash } : undefined };
+        }
         case 'traveler': {
-          const customer = group === 'traveler';
-          if (customer && query.purpose === 'refund') {
+          if (query.purpose === 'refund') {
             requireAccess(context, 'TRAVELER', 'traveler:refund:confirm');
             const { nonce, ...binding } = await request('refunds/' + segment(id) + '/challenge', {});
             check(binding.id === id && text(nonce) && text(binding.payload_hash) && text(binding.order_id) &&
@@ -80,8 +99,7 @@ export function application(fetchSession, domains = {}) {
               version: binding.payload_hash, confirmation: { nonce, id, revision: binding.revision,
                 payload_hash: binding.payload_hash } };
           }
-          requireAccess(context, customer ? 'TRAVELER' : 'MERCHANT_USER',
-            customer ? 'traveler:booking:confirm' : 'workbench:write');
+          requireAccess(context, 'TRAVELER', 'traveler:booking:confirm');
           const challenge = await request('bookings/' + segment(id) + '/challenge', {});
           check(challenge.work_id === id && text(challenge.id) && text(challenge.nonce) &&
             text(challenge.payload_hash) && text(challenge.quote_id) && object(challenge.quote) &&
@@ -91,9 +109,8 @@ export function application(fetchSession, domains = {}) {
           const quote = binding.quote;
           data = { ...binding, quote: binding.quote_id, terms: quote,
             reason: quote.kind + ' · ' + quote.party_size + ' 人',
-            evidence_summary: quote.total_amount_minor_units + ' ' + quote.currency + '（最小單位）',
-            options: [{ option_id: 'approve', description: '核准這份訂位' }] };
-          return { data, actions: [customer ? 'accept' : 'choose'], version: binding.payload_hash,
+            evidence_summary: quote.total_amount_minor_units + ' ' + quote.currency + '（最小單位）' };
+          return { data, actions: ['accept'], version: binding.payload_hash,
             confirmation: { nonce, id: binding.id, revision: binding.revision, payload_hash: binding.payload_hash } };
         }
         case 'support':
@@ -174,7 +191,7 @@ export function application(fetchSession, domains = {}) {
           return { data: null, view_state: 'UNAVAILABLE', actions: canWrite ? ['onboard'] : [] };
         default: throw { code: 'CAPABILITY_UNAVAILABLE' };
       }
-      const list = ['partner', 'home', 'works', 'search', 'notifications'].includes(group);
+      const list = ['decisions', 'partner', 'home', 'works', 'search', 'notifications'].includes(group);
       if (list) check(Array.isArray(data.items), 'INVALID_RESPONSE');
       return { data, actions, view_state: data.view_state ?? (list && !data.items.length ? 'EMPTY' : 'READY') };
     },
@@ -189,10 +206,14 @@ export function application(fetchSession, domains = {}) {
       const headers = key ? { 'Idempotency-Key': key } : {};
       // claim／release／reply／transfer 都打同一個受管入口，session_id／expected_epoch 等欄位已由 forms.validate 核對。
       if (route.group === 'thread') return request('threads/' + segment(route.id) + '/' + action, body, headers);
-      if ((route.group === 'traveler' && action === 'accept') ||
-          (route.group === 'decision' && action === 'choose')) {
-        const customer = action === 'accept';
-        if (customer && route.query?.purpose === 'refund') {
+      if (route.group === 'decision' && action === 'choose') {
+        check(text(approval?.nonce) && approval.payload_hash === command.version, 'STALE_DECISION');
+        const { nonce, ...binding } = approval;
+        return request(decisionPath(route) + (route.query?.purpose === 'refund' ? 'decide' : 'approve'),
+          { ...binding, option: body.option_id }, { ...headers, 'X-Approval-Nonce': nonce });
+      }
+      if (route.group === 'traveler' && action === 'accept') {
+        if (route.query?.purpose === 'refund') {
           requireAccess(context, 'TRAVELER', 'traveler:refund:confirm');
           check(text(approval?.nonce) && approval.payload_hash === command.version && approval.id === route.id,
             'STALE_PREVIEW');
@@ -200,12 +221,11 @@ export function application(fetchSession, domains = {}) {
           return request('refunds/' + segment(route.id) + '/confirm',
             { ...binding, option: 'accept' }, { ...headers, 'X-Approval-Nonce': nonce });
         }
-        requireAccess(context, customer ? 'TRAVELER' : 'MERCHANT_USER',
-          customer ? 'traveler:booking:confirm' : 'workbench:write');
+        requireAccess(context, 'TRAVELER', 'traveler:booking:confirm');
         check(text(approval?.nonce) && approval.payload_hash === command.version, 'STALE_QUOTE');
         const { nonce, ...binding } = approval;
-        return request('bookings/' + segment(route.id) + (customer ? '/confirm' : '/approve'),
-          { ...binding, option: customer ? 'accept' : body.option_id }, { ...headers, 'X-Approval-Nonce': nonce });
+        return request('bookings/' + segment(route.id) + '/confirm',
+          { ...binding, option: 'accept' }, { ...headers, 'X-Approval-Nonce': nonce });
       }
       if (['quote', 'voice', 'conversation', 'aftercare'].includes(route.group) &&
           ['inquire', 'book', 'text', 'call', 'end', 'complain', 'refund'].includes(action)) {

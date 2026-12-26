@@ -413,10 +413,90 @@ function renderAudio(state, threadId) {
   <button data-act="back" id="back-btn">返回 Thread</button>`;
 }
 
+// 必要處理事項：待商家決定的訂位與退款。內容與選項全部取自伺服器，這裡只負責呈現與送出選項。
+// 視覺稿尚未交付，沿用 Thread 畫面的樣式，待設計審查。
+const DECISION_KIND = { booking: '訂位', refund: '退款' };
+const DECISION_STATUS = {
+  PENDING: '等待決定', APPROVED: '已同意', REJECTED: '已拒絕', EXPIRED: '已過期，不能再決定',
+  CHANGED: '內容已變更，不能沿用這份內容決定', REVOKED: '原同意已撤回', SUPERSEDED: '已有新版本，不能沿用這份內容決定',
+};
+// 決定成立不等於外部已完成。
+const DECISION_NEXT = {
+  booking: '決定已記錄。訂位是否成立仍以供應商的查核結果為準。',
+  refund: '決定已記錄。退款仍須旅客確認，款項是否退回以原付款渠道的查核結果為準。',
+};
+const amountOf = d => `${esc(d.amount)} ${esc(d.currency)}（最小單位）`;
+const deadline = value => `<time datetime="${esc(value)}">${esc(new Date(value).toLocaleString('zh-TW', { year: 'numeric',
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short' }))}</time>`;
+
+function renderDecisions(state) {
+  const { items } = state.data;
+  const writable = state.context.capabilities.includes('workbench:write');
+  return `
+  <h2 id="decisions-heading" tabindex="-1">必要處理事項</h2>
+  ${items.length ? `<section class="card"><ul id="decisions-list">${items.map(d => `<li>
+    <h3>${DECISION_KIND[d.kind] ?? esc(d.kind)}　${amountOf(d)}</h3>
+    <p>${esc(d.reason)}</p>
+    <p class="muted">期限 ${deadline(d.expires_at)}</p>
+    ${writable ? `<button data-act="open-decision" data-item="${esc(d.id)}" id="open-decision-${esc(d.id)}">查看並決定${DECISION_KIND[d.kind] ?? ''}</button>` : ''}
+  </li>`).join('')}</ul></section>` : '<p id="decisions-empty">目前沒有需要您決定的訂位或退款。</p>'}
+  ${items.length && !writable ? '<p class="muted">目前身分只能查看，不能決定。</p>' : ''}
+  <button data-act="recheck" id="decisions-refresh-btn">重新整理</button>
+  <button data-act="back" id="back-btn">返回</button>
+  <button data-act="logout" id="logout-btn">登出</button>`;
+}
+
+function renderDecision(state, notice) {
+  const { data: d, actions, context } = state;
+  if (!d) { // 送出後結果不明。重讀之前沒有可信的內容可以顯示。
+    return `
+    <h2 id="decision-heading" tabindex="-1">決定</h2>
+    <div class="notice" role="alert">這次決定的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>
+    <button data-act="back" id="back-btn">返回</button>
+    <button data-act="logout" id="logout-btn">登出</button>`;
+  }
+  const kind = DECISION_KIND[d.kind] ?? '';
+  const chosen = d.options?.find(o => o.option_id === d.selected_option_id);
+  const pending = d.status === 'PENDING';
+  return `
+  <h2 id="decision-heading" tabindex="-1">${kind}決定</h2>
+  ${notice ? `<div class="notice" role="alert" id="decision-notice">${esc(notice)}</div>` : ''}
+  <section class="card">
+    <p id="decision-status"><span class="badge ${pending ? 'wait' : 'gray'}">${esc(DECISION_STATUS[d.status] ?? d.status)}</span></p>
+    ${chosen ? `<p>決定內容：${esc(chosen.description)}${d.decided_by ? `（${d.decided_by === context.actor_id ? '由您決定' : `由 ${esc(d.decided_by)} 決定`}）` : ''}</p>` : ''}
+    ${['APPROVED', 'REJECTED'].includes(d.status) ? `<p>${d.status === 'APPROVED' ? DECISION_NEXT[d.kind] ?? '' : '決定已記錄，不會執行這筆操作。'}</p>` : ''}
+    <dl>
+      <dt>原因</dt><dd>${esc(d.reason)}</dd>
+      <dt>證據摘要</dt><dd>${esc(d.evidence_summary)}</dd>
+      <dt>影響</dt><dd>${esc(d.impact)}</dd>
+      <dt>金額</dt><dd>${amountOf(d)}</dd>
+      <dt>期限</dt><dd>${deadline(d.expires_at)}</dd>
+      <dt>工作</dt><dd>${esc(d.work_id)}（${esc(d.work_status)}）</dd>
+    </dl>
+    <p class="muted">內容版本 ${esc(String(d.revision))}　${esc(d.payload_hash)}</p>
+  </section>
+  ${actions.includes('choose') ? `
+  <section class="card" id="decision-panel">
+    <fieldset>
+      <legend>請選擇一項決定</legend>
+      ${d.options.map((o, i) => `<label class="choice" for="decision-option-${i}"><input type="radio" name="decision-option" id="decision-option-${i}">${esc(o.description)}</label>`).join('')}
+    </fieldset>
+    <button data-act="choose" id="choose-btn">送出決定</button>
+  </section>` : pending ? '<p>只有店長可以決定，請交給店長處理。</p>' : ''}
+  <button data-act="recheck" id="decision-refresh-btn">重新整理</button>
+  <button data-act="back" id="back-btn">返回</button>
+  <button data-act="logout" id="logout-btn">登出</button>`;
+}
+
 function renderHome(state) {
   return `
   <h2 id="home-heading" tabindex="-1">工作台</h2>
   ${state.switchError ? `<div class="notice" role="alert">切店失敗，已保留原店家資料（${esc(state.switchError)}）。</div>` : ''}
+  <section class="card">
+    <h3>必要處理事項</h3>
+    <p class="muted">等待您決定的訂位與退款。</p>
+    <button data-act="open-decisions" id="open-decisions-btn">查看必要處理事項</button>
+  </section>
   <section class="card">
     <label for="thread-id-input">Thread ID</label>
     <input id="thread-id-input">
@@ -451,8 +531,8 @@ function renderError(state) {
   `;
 }
 
-const WRITES = ['claim', 'release', 'reply', 'transfer'];
-const HEADINGS = ['home-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
+const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose'];
+const HEADINGS = ['home-heading', 'decisions-heading', 'decision-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
 const THREAD_INPUTS = ['take-over-reason', 'return-summary', 'return-unresolved', 'reply-causation', 'reply-text', 'transfer-session'];
 const THREAD_SUBVIEWS = { threadCitations: renderCitations, threadReceipts: renderReceipts, threadAudio: renderAudio };
 
@@ -490,6 +570,10 @@ export function mount(doc, fetchSession, domains) {
   const transferReceipts = new Map();
   // 結果不明的轉接最近一次查核：{ key, outcome }。鍵與內容仍以 Interaction 的 #pending 為準。
   let transferCheck;
+  // 決定畫面的說明：上次送出為什麼沒有成立，{ id, text }。只屬於那一筆，離開後不保留。
+  let decisionNotice;
+  // 送出後結果不明的那一筆決定。讀取失敗或離開再回來時，仍要說明原請求有沒有成立。
+  let unknownDecision;
 
   // render() 會換掉整個畫面，原本有焦點的元件隨之消失，瀏覽器會把焦點丟回 body。依序還原：
   // 返回時的觸發元件、開啟畫面時指定的入口、重繪前的同一個元件，都不在就落到畫面標題。
@@ -540,7 +624,7 @@ export function mount(doc, fetchSession, domains) {
     // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
     // 下一個登入或不同租戶的畫面；見 transferReceiptKey() 的隔離說明。
     if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) {
-      transferReceipts.clear(); transferCheck = undefined;
+      transferReceipts.clear(); transferCheck = undefined; decisionNotice = unknownDecision = undefined;
       pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
     }
     const focused = doc.activeElement?.id;
@@ -560,6 +644,8 @@ export function mount(doc, fetchSession, domains) {
     else if (state.route?.group === 'work' && (state.phase === 'CHECK_ORIGINAL' || state.pending?.unknown ||
         pendingWorkContinuation?.unknown)) root.innerHTML = renderWorkCheck(pendingWorkContinuation);
     else if (state.phase === 'ERROR') root.innerHTML = renderError(state);
+    else if (state.route?.group === 'decisions') root.innerHTML = renderDecisions(state);
+    else if (state.route?.group === 'decision') root.innerHTML = renderDecision(state, decisionNotice?.id === threadId ? decisionNotice.text : undefined);
     else if (THREAD_SUBVIEWS[state.route?.group]) root.innerHTML = THREAD_SUBVIEWS[state.route.group](state, threadId);
     else if (state.route?.group === 'thread') {
       // 不論這次 render() 是怎麼被觸發的（recheck、子頁返回、或任何其他重整），只要還有一筆
@@ -958,7 +1044,19 @@ export function mount(doc, fetchSession, domains) {
     }
   }
 
-  async function handle(act) {
+  // 讀取決定。先前送出的結果不明而這筆仍待決定時，說明原請求沒有成立，由真人重新選擇。
+  async function readDecision(id, load) {
+    decisionNotice = undefined;
+    await load();
+    const { route, phase, data } = ui.state;
+    if (unknownDecision !== id || route?.group !== 'decision' || route.id !== id || phase !== 'READY') return;
+    unknownDecision = undefined;
+    if (data.status === 'PENDING') {
+      decisionNotice = { id, text: '沒有查到上次送出的決定，這筆仍在等待決定。請重新選擇，只有先到的一筆會成立。' };
+    }
+  }
+
+  async function handle(act, item) {
     // 送出或讀取期間畫面仍是舊的，按鈕還按得到。此時的寫入不成立，直接忽略：若照常往下走，
     // claim／release 會先覆寫還在進行的續辦記憶，續辦結果不明時就再也查核不回來。
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
@@ -969,6 +1067,41 @@ export function mount(doc, fetchSession, domains) {
       const id = field('thread-id-input').value;
       return guarded(() => ui.open({ group: 'thread', id },
         { entry: 'thread-heading', trigger: 'open-thread-btn', fallback: 'home-heading' }));
+    }
+    if (act === 'open-decisions') {
+      return guarded(() => ui.open({ group: 'decisions' },
+        { entry: 'decisions-heading', trigger: 'open-decisions-btn', fallback: 'home-heading' }));
+    }
+    if (act === 'open-decision') {
+      const decision = ui.state.data?.items?.find(d => d.id === item);
+      if (ui.state.route?.group !== 'decisions' || !decision) return;
+      return guarded(() => readDecision(decision.id, () => ui.open(
+        { group: 'decision', id: decision.id, query: decision.kind === 'refund' ? { purpose: 'refund' } : {} },
+        { entry: 'decision-heading', trigger: `open-decision-${decision.id}`, fallback: 'decisions-heading' })));
+    }
+    if (act === 'choose') {
+      const { token, data, route } = ui.state;
+      const option = data.options.find((_, i) => field(`decision-option-${i}`)?.checked);
+      if (!option) {
+        decisionNotice = { id: route.id, text: '請先選擇一項決定，再送出。' };
+        return render();
+      }
+      return guarded(async () => {
+        decisionNotice = undefined;
+        let refusal;
+        // 畫面停留期間到期時不送出，一樣重讀目前狀態。
+        try { await ui.submit(token, 'choose', { option_id: option.option_id }); } catch (error) { refusal = error; }
+        if (ui.state.route?.group !== 'decision' || ui.state.route.id !== route.id) return;
+        if (ui.state.phase === 'CHECK_ORIGINAL') { unknownDecision = route.id; return; } // 由真人重新查核。
+        if (ui.state.phase === 'ERROR') refusal = ui.state.error;
+        await ui.refresh();
+        if (refusal && ui.state.phase === 'READY') {
+          decisionNotice = { id: route.id, text: `這次決定沒有成立：${refusal.detail || '這份內容已不能送出'}。以下是目前狀態。` };
+        }
+      });
+    }
+    if (act === 'recheck' && ui.state.route?.group === 'decision') {
+      return guarded(() => readDecision(ui.state.route.id, () => ui.refresh()));
     }
     if (act === 'view-citations' || act === 'view-receipts' || act === 'view-audio') {
       const group = { 'view-citations': 'threadCitations', 'view-receipts': 'threadReceipts', 'view-audio': 'threadAudio' }[act];
@@ -1254,7 +1387,7 @@ export function mount(doc, fetchSession, domains) {
   doc.addEventListener('click', e => {
     const el = e.target.closest ? e.target.closest('[data-act]') : null;
     const act = el ? el.dataset.act : e.target.dataset?.act;
-    if (act) { e.preventDefault?.(); pressed = el?.id; handle(act); }
+    if (act) { e.preventDefault?.(); pressed = el?.id; handle(act, el?.dataset.item); }
   });
 
   render();

@@ -6,9 +6,11 @@ from db.repository import approval_repository, db, full_v1
 from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.service import AuthorizationService
-from services.fulfillment.booking_authority import booking_demand_is_current
+from services.fulfillment.booking_authority import booking_demand_is_current, lock_booking_owner
+from services.fulfillment.errors import WorkPhaseMismatchError
 from services.fulfillment.service import FulfillmentService, _booking_snapshot
 from services.workbench.errors import WorkNotFoundError, VersionConflictError
+from . import decisions
 from .http import InvalidApplicationRequest
 from .offers import offers
 from .reservation_source import ReservationSource
@@ -60,8 +62,17 @@ class BookingAuthority:
             return actor == TRAVELER and resource_id == self.target["work_id"]["id"]
         return (action in {"approve_decision", "retain_approval"} and actor == EMPLOYEE
                 and resource_id == self.confirmed["merchant_decision"] and verified_ref == VERIFIED
-                and bool(self.conn.execute("""SELECT 1 FROM store_membership WHERE tenant_id=%s
-                    AND actor_id=%s AND store_role='MANAGER'""", (tenant, ACTOR)).fetchone()))
+                and decisions.is_manager(self.conn, tenant, ACTOR))
+
+    def unchanged(self):
+        """報價仍屬於目前的需求與負責人，工作仍在等這個決定。"""
+        p = self.target
+        try:
+            lock_booking_owner(self.conn, self.tenant, p["case_id"], p.get("owner_revision"), p.get("demand_revision"))
+        except WorkPhaseMismatchError:
+            return False
+        return bool(self.conn.execute("SELECT 1 FROM work WHERE tenant_id=%s AND id=%s AND status='WAITING_DECISION'",
+                                      (self.tenant, p["work_id"]["id"])).fetchone())
 
     def challenge(self, customer):
         d = self.decision
@@ -72,7 +83,13 @@ class BookingAuthority:
             d = self.repo.get_decision_latest(self.tenant, self.confirmed["merchant_decision"])
         else:
             raise VersionConflictError("仍待旅客確認")
-        if d["status"] != "PENDING":
+        shown = {}
+        if not customer:
+            # 商家要看得到為什麼不能再決定，已處理時回傳目前狀態而不是錯誤。沒有 nonce 就不能送出。
+            shown = decisions.view(self.conn, d, self.unchanged, ACTOR)
+            if d["status"] != "PENDING":
+                return dict(shown, quote_id=self.target["quote_id"], quote=self.target["quote"])
+        elif d["status"] != "PENDING":
             raise VersionConflictError("決策已處理")
         quote = self.target["quote"]
         if customer:
@@ -81,7 +98,7 @@ class BookingAuthority:
             terms = {k: v for k, v in quote["terms"].items() if k != "payment"}
             quote = dict(public, terms=terms, payment_route=quote["terms"]["payment"]["route"])
         nonce = self.repo.issue_nonce(self.tenant, d["id"], d["revision"], d["payload_hash"])
-        return dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"],
+        return dict(shown, id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"],
                     quote_id=self.target["quote_id"], quote=quote, nonce=nonce,
                     expires_at=d["expires_at"], work_id=self.target["work_id"]["id"])
 
