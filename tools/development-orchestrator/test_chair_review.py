@@ -6591,3 +6591,237 @@ class ExistingApprovalSuccessCooldownFairnessTests(unittest.TestCase):
             self.state, {"pending": []}, status=idle, config=self.config))
         self.assertFalse(self.queue())
         self.assertEqual(self.enqueue.call_count, 1)
+
+
+class ChairUnblockAntigravityPreferenceTests(unittest.TestCase):
+    """Ensure chair unblock owner/reviewer selection prefers healthy Agy lanes."""
+
+    ALL_LANES = (
+        "Antigravity",
+        "Antigravity2",
+        "Claude",
+        "Claude2",
+        "Codex",
+        "Codex2",
+        "Gemini",
+        "Gemini2",
+        "Copilot",
+    )
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.status_file = self.root / "ai-status.json"
+        self.status_file.write_text('{"agents": [], "tasks": []}\n', encoding="utf-8")
+        self.rotation_file = self.root / "antigravity-rotation.json"
+        self.config: dict = {
+            "paths": {
+                "status_file": str(self.status_file),
+                "antigravity_rotation": str(self.rotation_file),
+            },
+            "agents": {
+                name.lower(): {
+                    "id": name.lower(),
+                    "display_name": name,
+                    "provider": name.lower(),
+                    "adapter": "antigravity" if name in {"Antigravity", "Antigravity2"} else name.lower(),
+                }
+                for name in self.ALL_LANES
+            },
+            "providers": {
+                key: {
+                    "antigravity": {
+                        "cli": "agy",
+                        "model_rotation": {
+                            "enabled": True,
+                            "primary": "",
+                            "fallback": "Claude Sonnet 4.6 (Thinking)",
+                            "cooldown_seconds": 900,
+                        },
+                    }
+                }
+                for key in ("antigravity", "antigravity2")
+            },
+        }
+
+    def _provider_report(self, *, auth_ready_map: dict[str, bool] | None = None) -> dict:
+        overrides = auth_ready_map or {}
+        return {
+            "providers": {
+                name.lower(): {"auth_ready": overrides.get(name, True)}
+                for name in self.ALL_LANES
+            }
+        }
+
+    def _pause_entry(self, lane_name: str, *, kind: str = "auth") -> dict:
+        return {
+            "schema": 3,
+            "scope": "lane",
+            "lane_id": lane_name.lower(),
+            "kind": kind,
+            "reason": f"{lane_name} unavailable",
+            "paused_at": "2026-12-26T00:00:00Z",
+            "resume_at": None if kind == "auth" else 9999999999,
+        }
+
+    def _create_unblock(
+        self,
+        *,
+        parent: dict,
+        state: dict,
+        provider_report: dict,
+        config: dict | None = None,
+    ) -> tuple[bool, list | None]:
+        status = {"tasks": [parent]}
+        action = {"task_id": parent["id"], "reason": "unblock blocked parent"}
+        with (
+            mock.patch.object(supervisor, "load_status", return_value=status),
+            mock.patch.object(supervisor, "run_task_board_command", return_value=mock.Mock(ok=True)) as board_cmd,
+            mock.patch.object(supervisor, "queue_delivery_event", return_value=True),
+            mock.patch.object(supervisor, "write_activity_log"),
+        ):
+            ok = supervisor.create_chair_unblock_task(
+                config or self.config, state, action, provider_report
+            )
+        assign_args = board_cmd.call_args.args[2] if board_cmd.called else None
+        return ok, assign_args
+
+    def test_chair_unblock_prefers_antigravity_and_antigravity2_for_owner_and_reviewer(self) -> None:
+        parent = {
+            "id": "BLOCKED-PREF-1",
+            "status": "blocked",
+            "owner": "Claude2",
+            "reviewer": "Claude",
+            "depends_on": [],
+        }
+        state = {
+            "provider_pauses": {
+                "claude2": self._pause_entry("Claude2", kind="auth"),
+                "claude": self._pause_entry("Claude", kind="auth"),
+            }
+        }
+        ok, assign_args = self._create_unblock(
+            parent=parent, state=state, provider_report=self._provider_report()
+        )
+        self.assertTrue(ok)
+        self.assertIsNotNone(assign_args)
+        self.assertEqual(assign_args[1:], ["Antigravity", "Antigravity2"])
+
+    def test_chair_unblock_picks_antigravity_when_other_lanes_unavailable(self) -> None:
+        parent = {
+            "id": "BLOCKED-ONLY-AGY",
+            "status": "blocked",
+            "owner": "Codex",
+            "reviewer": "Codex2",
+            "depends_on": [],
+        }
+        non_agy = [name for name in self.ALL_LANES if name not in {"Antigravity", "Antigravity2"}]
+        state = {"provider_pauses": {name.lower(): self._pause_entry(name) for name in ("Claude", "Claude2")}}
+        report = self._provider_report(auth_ready_map={name: False for name in non_agy})
+        ok, assign_args = self._create_unblock(parent=parent, state=state, provider_report=report)
+        self.assertTrue(ok)
+        self.assertEqual(assign_args[1:], ["Antigravity", "Antigravity2"])
+
+    def test_chair_unblock_enforces_hard_rules_auth_ready_paused_disabled_and_distinct_reviewer(self) -> None:
+        parent = {
+            "id": "BLOCKED-RULES",
+            "status": "blocked",
+            "owner": "Claude2",
+            "reviewer": "Claude",
+            "depends_on": [],
+        }
+        base_pauses = {
+            "claude2": self._pause_entry("Claude2", kind="auth"),
+            "claude": self._pause_entry("Claude", kind="auth"),
+        }
+        # Paused Antigravity -> owner skips to Antigravity2, reviewer skips Antigravity2 to Codex2.
+        ok, assign_args = self._create_unblock(
+            parent=parent,
+            state={"provider_pauses": {**base_pauses, "antigravity": self._pause_entry("Antigravity", kind="quota")}},
+            provider_report=self._provider_report(),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(assign_args[1:], ["Antigravity2", "Codex2"])
+
+        # auth_ready=False Antigravity -> same fallback.
+        ok, assign_args = self._create_unblock(
+            parent=parent,
+            state={"provider_pauses": dict(base_pauses)},
+            provider_report=self._provider_report(auth_ready_map={"Antigravity": False}),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(assign_args[1:], ["Antigravity2", "Codex2"])
+
+        # Disabled Antigravity (max_tasks_per_agent_by_lane=0) -> skipped.
+        banned_cfg = {
+            **self.config,
+            "ready_dispatcher": {"max_tasks_per_agent_by_lane": {"antigravity": 0}},
+        }
+        ok, assign_args = self._create_unblock(
+            parent=parent,
+            state={"provider_pauses": dict(base_pauses)},
+            provider_report=self._provider_report(),
+            config=banned_cfg,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(assign_args[1:], ["Antigravity2", "Codex2"])
+
+        # Both Agy lanes unavailable -> falls back to existing Codex / Codex2.
+        ok, assign_args = self._create_unblock(
+            parent=parent,
+            state={"provider_pauses": {**base_pauses, "antigravity": self._pause_entry("Antigravity")}},
+            provider_report=self._provider_report(auth_ready_map={"Antigravity2": False}),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(assign_args[1:], ["Codex", "Codex2"])
+
+    def test_chair_unblock_skips_antigravity_when_model_rotation_pools_cooling(self) -> None:
+        from common import record_rotation_cooldown
+
+        parent = {
+            "id": "BLOCKED-ROT",
+            "status": "blocked",
+            "owner": "Claude2",
+            "reviewer": "Claude",
+            "depends_on": [],
+        }
+        state = {
+            "provider_pauses": {
+                "claude2": self._pause_entry("Claude2", kind="auth"),
+                "claude": self._pause_entry("Claude", kind="auth"),
+            }
+        }
+        future = datetime.now(timezone.utc).timestamp() + 3600
+        record_rotation_cooldown(self.config, "antigravity", "gemini", future)
+        record_rotation_cooldown(self.config, "antigravity", "claude", future)
+        ok, assign_args = self._create_unblock(
+            parent=parent, state=state, provider_report=self._provider_report()
+        )
+        self.assertTrue(ok)
+        self.assertEqual(assign_args[1:], ["Antigravity2", "Codex2"])
+
+        record_rotation_cooldown(self.config, "antigravity2", "gemini", future)
+        record_rotation_cooldown(self.config, "antigravity2", "claude", future)
+        ok, assign_args = self._create_unblock(
+            parent=parent, state=state, provider_report=self._provider_report()
+        )
+        self.assertTrue(ok)
+        self.assertEqual(assign_args[1:], ["Codex", "Codex2"])
+
+    def test_chair_unblock_still_rejects_external_gate_parent_with_healthy_antigravity(self) -> None:
+        parent = {
+            "id": "BLOCKED-EXT-GATE",
+            "status": "blocked",
+            "owner": "Claude",
+            "reviewer": "Codex",
+            "depends_on": [],
+            "external_gate": True,
+        }
+        ok, assign_args = self._create_unblock(
+            parent=parent,
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(),
+        )
+        self.assertFalse(ok)
+        self.assertIsNone(assign_args)

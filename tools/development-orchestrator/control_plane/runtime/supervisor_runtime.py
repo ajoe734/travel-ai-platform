@@ -3401,13 +3401,15 @@ def worker_reassignment_settings(config: dict[str, Any]) -> dict[str, Any]:
                 default_eligible_statuses.append(normalized)
     settings.setdefault("eligible_statuses", default_eligible_statuses or ["backlog", "todo", "in_progress", "review"])
     default_fallbacks = {
-        "Claude": ["Claude2", "Codex", "Codex2", "Gemini", "Gemini2", "Copilot"],
-        "Claude2": ["Codex", "Codex2", "Claude", "Gemini", "Gemini2", "Copilot"],
-        "Gemini": ["Gemini2", "Codex", "Codex2", "Claude", "Claude2", "Copilot"],
-        "Gemini2": ["Gemini", "Codex", "Codex2", "Claude", "Claude2", "Copilot"],
-        "Codex": ["Codex2", "Claude2", "Claude", "Gemini", "Gemini2", "Copilot"],
-        "Codex2": ["Codex", "Claude2", "Claude", "Gemini", "Gemini2", "Copilot"],
-        "Copilot": ["Codex", "Codex2", "Claude2", "Claude", "Gemini", "Gemini2"],
+        "Antigravity": ["Antigravity2", "Codex", "Codex2", "Claude2", "Claude", "Gemini", "Gemini2", "Copilot"],
+        "Antigravity2": ["Antigravity", "Codex", "Codex2", "Claude2", "Claude", "Gemini", "Gemini2", "Copilot"],
+        "Claude": ["Antigravity", "Antigravity2", "Claude2", "Codex", "Codex2", "Gemini", "Gemini2", "Copilot"],
+        "Claude2": ["Antigravity", "Antigravity2", "Codex", "Codex2", "Claude", "Gemini", "Gemini2", "Copilot"],
+        "Gemini": ["Antigravity", "Antigravity2", "Gemini2", "Codex", "Codex2", "Claude", "Claude2", "Copilot"],
+        "Gemini2": ["Antigravity", "Antigravity2", "Gemini", "Codex", "Codex2", "Claude", "Claude2", "Copilot"],
+        "Codex": ["Antigravity", "Antigravity2", "Codex2", "Claude2", "Claude", "Gemini", "Gemini2", "Copilot"],
+        "Codex2": ["Antigravity", "Antigravity2", "Codex", "Claude2", "Claude", "Gemini", "Gemini2", "Copilot"],
+        "Copilot": ["Antigravity", "Antigravity2", "Codex", "Codex2", "Claude2", "Claude", "Gemini", "Gemini2"],
     }
     settings.setdefault("owner_fallbacks", default_fallbacks)
     return settings
@@ -6973,7 +6975,7 @@ def build_chair_review_message(
         "- `Agent`/subagent approval 只有在 prompt 明確是 read-only explore/review、無修改/無祕密/無破壞性操作時才可 allow；否則 deny，不要留空。\n"
         "- approval allow 只能放行 read-only、focused test、scoped validation，或 branch/upstream 清楚的普通 non-force `git push`。\n"
         "- `git push --force`、`--mirror`、`--delete`、`--all`、`--tags` 這類 broad push 一律不要 allow。\n"
-        "- lane/provider id 必須精確判讀：`Claude`/`Claude2`、`Gemini`/`Gemini2`、`Codex`/`Codex2` 是不同帳號/額度 lane；不要因為 `claude` paused 就推論 `claude2` 也 paused，除非 machine truth 明確列出該 exact lane。\n"
+        "- lane/provider id 必須精確判讀：`Antigravity`/`Antigravity2`、`Claude`/`Claude2`、`Gemini`/`Gemini2`、`Codex`/`Codex2` 是不同帳號/額度 lane；不要因為 `claude` paused 就推論 `claude2` 也 paused，除非 machine truth 明確列出該 exact lane。\n"
         "- 若 provider/lane 顯示 auth、quota、capacity 或 repeated terminal degraded，不要把新工作派回該 lane；請優先用 reassignment_actions 把可改派的 owner/reviewer work 移到健康 lane。\n"
         "- 若任務 owner/reviewer 指到 `legacy alias`，那不是可執行 lane；請用 reassignment_actions 改到真實健康 lane。\n"
         "- 若資訊不足，保守輸出 blocked_by / recommended_focus，不要猜。\n\n"
@@ -7814,6 +7816,8 @@ def chair_unblock_agent(
         seen.add(display_name)
         if display_name in exclude or display_name_is_legacy_alias(display_name):
             continue
+        if lane_dispatch_disabled(config, display_name):
+            continue
         if is_agent_dispatch_paused(config, state, display_name, provider_report=provider_report):
             continue
         return display_name
@@ -7938,7 +7942,19 @@ def create_chair_unblock_task(
         config,
         state,
         provider_report,
-        [requested_owner, parent_owner, "Codex", "Codex2", "Claude2", "Claude", "Gemini2", "Gemini", "Copilot"],
+        [
+            requested_owner,
+            parent_owner,
+            "Antigravity",
+            "Antigravity2",
+            "Codex",
+            "Codex2",
+            "Claude2",
+            "Claude",
+            "Gemini2",
+            "Gemini",
+            "Copilot",
+        ],
         exclude=set(),
     )
     if owner is None:
@@ -7947,7 +7963,19 @@ def create_chair_unblock_task(
         config,
         state,
         provider_report,
-        [requested_reviewer, parent_reviewer, "Codex2", "Codex", "Claude2", "Claude", "Gemini2", "Gemini", "Copilot"],
+        [
+            requested_reviewer,
+            parent_reviewer,
+            "Antigravity2",
+            "Antigravity",
+            "Codex2",
+            "Codex",
+            "Claude2",
+            "Claude",
+            "Gemini2",
+            "Gemini",
+            "Copilot",
+        ],
         exclude={owner},
     )
     if reviewer is None:
