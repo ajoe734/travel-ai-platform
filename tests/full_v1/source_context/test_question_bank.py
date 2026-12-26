@@ -1288,19 +1288,47 @@ def test_index_change_notification_rejects_non_idle_session_connection(store):
     reset_idle()
 
 
-def test_configured_index_change_coordinator_runs_on_formal_reconcile_withdraw_and_replay(store):
+def test_source_ingestion_dispatcher_permanently_wires_reconcile_withdraw_replay_and_fails_closed(store):
+    for removed in (
+        "configure_index_change_coordinator",
+        "get_index_change_coordinator",
+        "use_index_change_coordinator",
+        "_DEFAULT_INDEX_CHANGE_COORDINATOR",
+    ):
+        assert not hasattr(sync, removed)
+
     source = store.record(BREAKFAST, BREAKFAST_FACT)
     store.upload(source)
 
-    # 未設定協作器前 replay_document_index_change 對 PENDING 回 NOT_ELIGIBLE。
-    pending = sync.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
-    assert pending["status"] == "NOT_ELIGIBLE" and pending["index_change"] is None
-
-    # 非法 on_index_change 在任何 I/O 前即拒絕。
+    # 未配置失敗封閉：缺少 on_index_change 或 coordinator 時必須拋 ValueError，不得靜默略過。
+    with pytest.raises(ValueError, match="index_change_coordinator"):
+        sync.SourceIngestionDispatcher(index_change_coordinator=None)
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.reconcile_document_index(
+            store.session, store.scope, source_id=source, revision=1, now=unit.BASE_TIME,
+            on_index_change=None, require_index_change=True,
+            ingestion_connector=RagflowIngestionConnector(
+                store.case._boundary(), transport=unit._SyncFakeTransport([])))
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.withdraw_source_document(
+            store.session, store.scope, source_id=source, revision=1,
+            purpose="guest_terms", reason="synthetic", withdraw_governance=False,
+            on_index_change=None, require_index_change=True,
+            ingestion_connector=RagflowIngestionConnector(
+                store.case._boundary(), transport=unit._SyncFakeTransport([])))
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.replay_document_index_change(
+            store.session, store.scope, source_id=source, revision=1, on_index_change=None)
     with pytest.raises(ValueError, match="on_index_change"):
         sync.reconcile_document_index(
             store.session, store.scope, source_id=source, revision=1, now=unit.BASE_TIME,
             on_index_change="not-callable",
+            ingestion_connector=RagflowIngestionConnector(
+                store.case._boundary(), transport=unit._SyncFakeTransport([])))
+    with pytest.raises(ValueError, match="require_index_change"):
+        sync.reconcile_document_index(
+            store.session, store.scope, source_id=source, revision=1, now=unit.BASE_TIME,
+            require_index_change="yes",
             ingestion_connector=RagflowIngestionConnector(
                 store.case._boundary(), transport=unit._SyncFakeTransport([])))
 
@@ -1313,42 +1341,57 @@ def test_configured_index_change_coordinator_runs_on_formal_reconcile_withdraw_a
         calls.append(dict(event_result))
         return hook(event_result)
 
-    with sync.use_index_change_coordinator(coordinator):
-        # 正式 reconcile_document_index 未傳 on_index_change -> 自動呼叫協作器完成 FREEZE + MEASURE。
-        indexed = store.index(source)
-        assert indexed["index_state"] == "INDEXED"
-        assert indexed["index_change"]["status"] == "MEASURED"
-        assert indexed["index_change"]["refresh_status"] == "FROZEN"
-        assert len(calls) == 1
+    dispatcher = sync.SourceIngestionDispatcher(index_change_coordinator=coordinator)
+    assert dispatcher.index_change_coordinator is coordinator
 
-        # 顯式傳入 on_index_change 會覆蓋預設協作器。
-        explicit_calls = []
-        override = store.index(source, on_index_change=lambda r: explicit_calls.append(r) or {"status": "OVERRIDE"})
-        assert override["index_change"] == {"status": "OVERRIDE"}
-        assert len(explicit_calls) == 1 and len(calls) == 1
+    # 對尚未完成索引之來源重播回 NOT_ELIGIBLE。
+    pending = dispatcher.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
+    assert pending["status"] == "NOT_ELIGIBLE" and pending["index_change"] is None
 
-        # 正式 replay_document_index_change 未傳 on_index_change -> 自動重播協作器。
-        replayed = sync.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
-        assert replayed["index_change"]["status"] == "UNCHANGED"
-        assert len(calls) == 2
+    # 正式派送器對帳索引完成 -> 自動觸發 FREEZE + MEASURE（無須全域 hook 或 context）。
+    case, payload = store.case, store.payloads[source]
+    remote = case._remote_doc(
+        f"doc-{source}-1", source_id=source, revision=1, source_revision="etag-v1",
+        source_uri=payload.source_uri, source_hash=payload.source_hash, size=payload.content_size, run="DONE",
+        document_name=sync.build_remote_document_name(
+            payload.document_name, case._op_key(source_id=source, revision=1)))
+    indexed = dispatcher.reconcile_document_index(
+        store.session, store.scope, source_id=source, revision=1, now=unit.BASE_TIME,
+        ingestion_connector=RagflowIngestionConnector(
+            case._boundary(), transport=unit._SyncFakeTransport([unit._sync_ok({"docs": [remote]})])))
+    assert indexed["index_state"] == "INDEXED"
+    assert indexed["index_change"]["status"] == "MEASURED"
+    assert indexed["index_change"]["refresh_status"] == "FROZEN"
+    assert len(calls) == 1
 
-        # 非 IDLE 交易狀態必須拒絕 replay_document_index_change。
-        store.db.in_transaction = True
-        store.db.info.transaction_status = unit._FakeTxStatus("INTRANS")
-        try:
-            with pytest.raises(RuntimeError, match="未提交資料庫交易"):
-                sync.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
-        finally:
-            store.db.in_transaction = False
-            store.db.info.transaction_status = unit._FakeTxStatus("IDLE")
+    # 顯式傳入 on_index_change 至底層函式仍可運作。
+    explicit_calls = []
+    override = store.index(source, on_index_change=lambda r: explicit_calls.append(r) or {"status": "OVERRIDE"})
+    assert override["index_change"] == {"status": "OVERRIDE"}
+    assert len(explicit_calls) == 1 and len(calls) == 1
 
-        # 正式 withdraw_source_document 未傳 on_index_change -> 自動呼叫協作器。
-        withdrawn = store.withdraw(source)
-        assert withdrawn["index_state"] == "WITHDRAW_PENDING"
-        assert withdrawn["index_change"]["status"] == "MEASURED"
-        assert len(calls) == 3
+    # 正式派送器重播 -> 無變動回 UNCHANGED。
+    replayed = dispatcher.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
+    assert replayed["index_change"]["status"] == "UNCHANGED"
+    assert len(calls) == 2
 
-        # 確認離開範圍後預設協作器已還原；replay 回 NO_COORDINATOR。
-    assert sync.get_index_change_coordinator() is None
-    no_coord = sync.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
-    assert no_coord["status"] == "NO_COORDINATOR" and no_coord["index_change"] is None
+    # 非 IDLE 交易狀態必須拒絕 replay_document_index_change。
+    store.db.in_transaction = True
+    store.db.info.transaction_status = unit._FakeTxStatus("INTRANS")
+    try:
+        with pytest.raises(RuntimeError, match="未提交資料庫交易"):
+            dispatcher.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
+    finally:
+        store.db.in_transaction = False
+        store.db.info.transaction_status = unit._FakeTxStatus("IDLE")
+
+    # 正式派送器撤回 -> 自動觸發協作器完成 WITHDRAWN 量測。
+    withdrawn = dispatcher.withdraw_source_document(
+        store.session, store.scope, source_id=source, revision=1,
+        purpose="guest_terms", reason="synthetic", withdraw_governance=False,
+        ingestion_connector=RagflowIngestionConnector(
+            store.case._boundary(),
+            transport=unit._SyncFakeTransport([unit._sync_ok({}), unit.SyncHttpResponse(503, b"unavailable")])))
+    assert withdrawn["index_state"] == "WITHDRAW_PENDING"
+    assert withdrawn["index_change"]["status"] == "MEASURED"
+    assert len(calls) == 3

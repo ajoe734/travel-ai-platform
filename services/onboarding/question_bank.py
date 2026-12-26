@@ -12,8 +12,7 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 import csv
 from dataclasses import dataclass
 from hashlib import sha256
@@ -621,11 +620,9 @@ class OnboardingQuestionBank:
     def __call__(self, session: Any, scope: Any, result: Mapping[str, Any]) -> dict[str, Any]:
         return self.handle_index_change(session, scope, result)
 
-    @contextmanager
-    def bind_source_pipeline(self) -> Iterator[OnboardingQuestionBank]:
-        """將此協作器綁定至 ``ragflow_sync`` 正式入口，離開範圍時自動還原。"""
-        with sync.use_index_change_coordinator(self):
-            yield self
+    def build_source_dispatcher(self) -> sync.SourceIngestionDispatcher:
+        """建立明確持有此協作器的不可變正式來源派送器。"""
+        return sync.SourceIngestionDispatcher(index_change_coordinator=self)
 
     def _prepare_source_hook(
         self,
@@ -713,6 +710,7 @@ class OnboardingQuestionBank:
             ingestion_connector=ingestion_connector,
             now=now,
             on_index_change=hook,
+            require_index_change=True,
         )
 
     def withdraw_source(
@@ -745,6 +743,7 @@ class OnboardingQuestionBank:
             ingestion_connector=ingestion_connector,
             withdraw_governance=withdraw_governance,
             on_index_change=hook,
+            require_index_change=True,
         )
 
     def replay_source_change(
@@ -770,3 +769,57 @@ class OnboardingQuestionBank:
             revision=revision,
             on_index_change=hook,
         )
+
+
+@dataclass(frozen=True)
+class ManagedOnboardingRuntime:
+    """不可變的正式受管導入組裝，常駐持有 ``Onboarding``、``OnboardingQuestionBank`` 與 ``SourceIngestionDispatcher``。"""
+
+    onboarding: Any
+    question_bank: OnboardingQuestionBank
+    source_dispatcher: sync.SourceIngestionDispatcher
+
+    def __post_init__(self) -> None:
+        from services.onboarding.service import Onboarding
+
+        if not isinstance(self.onboarding, Onboarding):
+            raise ValueError("onboarding 必須為 Onboarding 實例")
+        if not isinstance(self.question_bank, OnboardingQuestionBank):
+            raise ValueError("question_bank 必須為 OnboardingQuestionBank 實例")
+        if not isinstance(self.source_dispatcher, sync.SourceIngestionDispatcher):
+            raise ValueError("source_dispatcher 必須為 SourceIngestionDispatcher 實例")
+        if self.onboarding.question_bank is not self.question_bank:
+            raise ValueError("onboarding.question_bank 必須與受管協作器為同一實例")
+        if self.onboarding.source_dispatcher is not self.source_dispatcher:
+            raise ValueError("onboarding.source_dispatcher 必須與受管派送器為同一實例")
+        if self.source_dispatcher.index_change_coordinator is not self.question_bank:
+            raise ValueError("source_dispatcher 必須綁定至同一 OnboardingQuestionBank")
+
+
+def compose_onboarding_runtime(
+    *,
+    connectors: Any,
+    question_bank: OnboardingQuestionBank,
+    authority: Any = None,
+    vertical_drafter: Any = None,
+    source_resolver: Any = None,
+) -> ManagedOnboardingRuntime:
+    """以明確授權的依賴建立常駐受管導入與來源派送組裝，拒絕未配置 ``question_bank``。"""
+    from services.onboarding.service import Onboarding
+
+    if not isinstance(question_bank, OnboardingQuestionBank):
+        raise ValueError("正式受管導入組裝必須提供 OnboardingQuestionBank 實例")
+    dispatcher = question_bank.build_source_dispatcher()
+    onboarding = Onboarding(
+        connectors,
+        authority=authority,
+        vertical_drafter=vertical_drafter,
+        source_resolver=source_resolver,
+        question_bank=question_bank,
+        source_dispatcher=dispatcher,
+    )
+    return ManagedOnboardingRuntime(
+        onboarding=onboarding,
+        question_bank=question_bank,
+        source_dispatcher=dispatcher,
+    )

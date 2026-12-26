@@ -946,25 +946,63 @@ class Onboarding:
         vertical_drafter=None,
         source_resolver=None,
         question_bank=None,
+        source_dispatcher=None,
     ):
+        from services.source_context.ragflow_sync import SourceIngestionDispatcher
         from .question_bank import OnboardingQuestionBank
 
         if question_bank is not None and not isinstance(question_bank, OnboardingQuestionBank):
             raise ValueError("question_bank 必須為 OnboardingQuestionBank 實例")
+        if source_dispatcher is not None:
+            if not isinstance(source_dispatcher, SourceIngestionDispatcher):
+                raise ValueError("source_dispatcher 必須為 SourceIngestionDispatcher 實例")
+            if question_bank is None:
+                raise ValueError("設定 source_dispatcher 時必須同時提供 question_bank")
+            if source_dispatcher.index_change_coordinator is not question_bank:
+                raise ValueError("source_dispatcher 必須綁定至同一 OnboardingQuestionBank")
+            resolved_dispatcher = source_dispatcher
+        elif question_bank is not None:
+            resolved_dispatcher = question_bank.build_source_dispatcher()
+        else:
+            resolved_dispatcher = None
         self.connectors = connectors
         self.authority = authority
         self.vertical_drafter = vertical_drafter
         self.source_resolver = source_resolver
         self.question_bank = question_bank
+        self.source_dispatcher = resolved_dispatcher
+
+    @classmethod
+    def compose_managed(
+        cls,
+        connectors,
+        *,
+        question_bank,
+        authority=None,
+        vertical_drafter=None,
+        source_resolver=None,
+    ):
+        """建立常駐綁定 ``OnboardingQuestionBank`` 與 ``SourceIngestionDispatcher`` 的受管 ``Onboarding``。"""
+        from .question_bank import compose_onboarding_runtime
+
+        runtime = compose_onboarding_runtime(
+            connectors=connectors,
+            question_bank=question_bank,
+            authority=authority,
+            vertical_drafter=vertical_drafter,
+            source_resolver=source_resolver,
+        )
+        return runtime.onboarding
 
     def _require_question_bank(self):
         if self.question_bank is None:
             raise ValueError("尚未設定 question_bank")
         return self.question_bank
 
-    def bind_source_pipeline(self):
-        """將此 ``Onboarding`` 持有的 ``question_bank`` 綁定至 ``ragflow_sync`` 正式入口。"""
-        return self._require_question_bank().bind_source_pipeline()
+    def _require_source_dispatcher(self):
+        if self.source_dispatcher is None:
+            raise ValueError("尚未設定 source_dispatcher")
+        return self.source_dispatcher
 
     def reconcile_source_index(
         self,
@@ -1056,12 +1094,14 @@ class Onboarding:
         """在交易內完成導入命令，於交易外自動刷新該渠道既有題庫。"""
         from services.source_context import ragflow_sync as sync
 
+        question_bank = self._require_question_bank()
+        dispatcher = self._require_source_dispatcher()
         sync._require_session_command(session)
         sync._assert_session_connection_idle(session)
         with session.command(scope) as ctx:
             result = self.change(ctx, channel, expected_revision, action, **args)
         sync._assert_session_connection_idle(session)
-        if self.question_bank is None or action not in (
+        if action not in (
             "START", "SOURCE", "CONFIRM_VERTICAL", "SYNC_VERTICAL",
         ):
             return result
@@ -1085,18 +1125,29 @@ class Onboarding:
                 seen_scopes.add(scope_key)
                 targets.append((str(row_source_id), int(row_revision)))
         sync._assert_session_connection_idle(session)
-        refreshes = [
-            self.question_bank.replay_source_change(
-                session,
-                scope,
-                channel=channel,
-                source_id=sid,
-                revision=rev,
-                vertical_key=vertical_key,
-                run_id=run_id,
-            )
-            for sid, rev in targets
-        ]
+        if vertical_key is None and run_id is None:
+            refreshes = [
+                dispatcher.replay_document_index_change(
+                    session,
+                    scope,
+                    source_id=sid,
+                    revision=rev,
+                )
+                for sid, rev in targets
+            ]
+        else:
+            refreshes = [
+                question_bank.replay_source_change(
+                    session,
+                    scope,
+                    channel=channel,
+                    source_id=sid,
+                    revision=rev,
+                    vertical_key=vertical_key,
+                    run_id=run_id,
+                )
+                for sid, rev in targets
+            ]
         return {**result, "question_bank_refresh": refreshes}
 
     def export_platform_promotion_proposal(self, ctx, channel, vertical_key):

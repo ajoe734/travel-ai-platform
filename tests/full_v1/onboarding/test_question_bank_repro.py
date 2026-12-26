@@ -273,17 +273,36 @@ def test_dynamic_vertical_onboarding_wires_question_bank_generation_and_projecti
     assert {m["topic"] for m in projection["missing"]} == {"裝備", "教練"}
 
 
-def test_formal_source_pipeline_automatically_triggers_question_bank_without_wrapper():
-    """F1 重現（候選 a592d9fa）：未傳入 on_index_change 呼叫正式 ragflow_sync 入口須自動觸發題庫產生、撤回與重播。"""
-    assert hasattr(sync, "configure_index_change_coordinator") and hasattr(sync, "replay_document_index_change"), (
-        "候選 a592d9fa 缺少 ragflow_sync 正式入口協作器設定與重播 API"
+def test_formal_managed_composition_permanently_wires_question_bank_and_rejects_unconfigured():
+    """F1 第 2 輪重現（候選 762c1a50）：移除全域可變 hook，由正式不可變 SourceIngestionDispatcher 與 ManagedOnboardingRuntime 常駐注入並對未配置失敗封閉。"""
+    import pytest
+
+    assert hasattr(sync, "SourceIngestionDispatcher"), (
+        "候選 762c1a50 缺少不可變正式派送器 ragflow_sync.SourceIngestionDispatcher"
     )
-    assert hasattr(Onboarding, "bind_source_pipeline") and hasattr(Onboarding, "change_with_question_bank"), (
-        "候選 a592d9fa Onboarding 尚未持有或綁定 OnboardingQuestionBank"
+    for removed in (
+        "configure_index_change_coordinator",
+        "get_index_change_coordinator",
+        "use_index_change_coordinator",
+        "_DEFAULT_INDEX_CHANGE_COORDINATOR",
+    ):
+        assert not hasattr(sync, removed), f"候選仍殘留全域可變 hook：{removed}"
+    assert not hasattr(Onboarding, "bind_source_pipeline"), (
+        "候選仍殘留暫時性 context manager Onboarding.bind_source_pipeline"
+    )
+    assert hasattr(Onboarding, "compose_managed"), (
+        "Onboarding 缺少正式受管組裝入口 compose_managed"
     )
 
     from services.onboarding import question_bank as ob_qb
     from services.source_context import question_bank as qb
+
+    assert hasattr(ob_qb, "compose_onboarding_runtime"), (
+        "services.onboarding.question_bank 缺少正式受管組裝函式 compose_onboarding_runtime"
+    )
+    assert not hasattr(ob_qb.OnboardingQuestionBank, "bind_source_pipeline"), (
+        "OnboardingQuestionBank 仍殘留暫時性 context manager bind_source_pipeline"
+    )
 
     case = unit.TestRagflowSyncOrchestration(
         "test_full_lifecycle_sync_reconcile_search_cross_tenant_and_withdraw_recovery"
@@ -318,21 +337,50 @@ def test_formal_source_pipeline_automatically_triggers_question_bank_without_wra
         source_id=source_id, revision=revision, payload=payload, service_id="dive-course"
     )
     doc_id = f"doc-{source_id}-1"
-    sync.sync_source_document(
-        case.session_a, case.scope_a,
-        source_id=source_id, revision=revision,
-        instance_id=case.instance_id, dataset_id=case.dataset_id,
-        channel="LINE", service_id="dive-course", language="zh-TW",
-        purpose="POLICY", source_context_purpose="guest_terms",
-        visibility="traveler_visible", document_payload=payload,
-        approval_id=approval, approved_at=unit.EFF_FROM,
-        effective_from=unit.EFF_FROM, effective_until=unit.EFF_UNTIL,
-        now=unit.BASE_TIME,
-        ingestion_connector=RagflowIngestionConnector(
-            case._boundary(),
-            transport=unit._SyncFakeTransport([unit._sync_ok([{"id": doc_id}]), unit._sync_ok({"id": doc_id}), unit._sync_ok({})]),
-        ),
-    )
+
+    # 未配置失敗封閉：所有正式入口缺少協作器時均須在 I/O 與寫入前立即拒絕。
+    with pytest.raises(ValueError, match="index_change_coordinator"):
+        sync.SourceIngestionDispatcher(index_change_coordinator=None)
+    with pytest.raises(ValueError, match="OnboardingQuestionBank"):
+        ob_qb.compose_onboarding_runtime(connectors={}, question_bank=None)
+    with pytest.raises(ValueError, match="OnboardingQuestionBank"):
+        Onboarding.compose_managed({}, question_bank=None)
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.reconcile_document_index(
+            case.session_a, case.scope_a,
+            source_id=source_id, revision=revision,
+            now=unit.BASE_TIME,
+            on_index_change=None,
+            require_index_change=True,
+            ingestion_connector=RagflowIngestionConnector(
+                case._boundary(), transport=unit._SyncFakeTransport([])
+            ),
+        )
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.withdraw_source_document(
+            case.session_a, case.scope_a,
+            source_id=source_id, revision=revision,
+            purpose="guest_terms", reason="synthetic",
+            withdraw_governance=False,
+            on_index_change=None,
+            require_index_change=True,
+            ingestion_connector=RagflowIngestionConnector(
+                case._boundary(), transport=unit._SyncFakeTransport([])
+            ),
+        )
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.replay_document_index_change(
+            case.session_a, case.scope_a,
+            source_id=source_id, revision=revision,
+            on_index_change=None,
+        )
+    with pytest.raises(ValueError, match="question_bank"):
+        Onboarding({}).change_with_question_bank(
+            case.session_a, case.scope_a, "LINE", 0, "START",
+            services=["diving_school"],
+            description="提供水肺潛水課程，需要裝備與教練",
+        )
+    assert case.db.revisions == []
 
     snapshot = ob_qb.ApprovedSnapshot.from_payload(
         tenant_id=case.tenant_a,
@@ -387,7 +435,25 @@ def test_formal_source_pipeline_automatically_triggers_question_bank_without_wra
         observe=observe,
         clock=lambda: unit.BASE_TIME,
     )
-    api = Onboarding({}, question_bank=coordinator)
+    runtime = ob_qb.compose_onboarding_runtime(connectors={}, question_bank=coordinator)
+    api = runtime.onboarding
+    dispatcher = runtime.source_dispatcher
+
+    dispatcher.sync_source_document(
+        case.session_a, case.scope_a,
+        source_id=source_id, revision=revision,
+        instance_id=case.instance_id, dataset_id=case.dataset_id,
+        channel="LINE", service_id="dive-course", language="zh-TW",
+        purpose="POLICY", source_context_purpose="guest_terms",
+        visibility="traveler_visible", document_payload=payload,
+        approval_id=approval, approved_at=unit.EFF_FROM,
+        effective_from=unit.EFF_FROM, effective_until=unit.EFF_UNTIL,
+        now=unit.BASE_TIME,
+        ingestion_connector=RagflowIngestionConnector(
+            case._boundary(),
+            transport=unit._SyncFakeTransport([unit._sync_ok([{"id": doc_id}]), unit._sync_ok({"id": doc_id}), unit._sync_ok({})]),
+        ),
+    )
     with case.session_a.command(case.scope_a) as ctx:
         api.change(
             ctx, "LINE", 0, "START",
@@ -403,43 +469,40 @@ def test_formal_source_pipeline_automatically_triggers_question_bank_without_wra
             payload.document_name, case._op_key(source_id=source_id, revision=revision)
         ),
     )
-    with api.bind_source_pipeline():
-        # 直接走正式 ragflow_sync 入口，不手動傳遞 on_index_change。
-        res = sync.reconcile_document_index(
-            case.session_a, case.scope_a,
-            source_id=source_id, revision=revision,
-            now=unit.BASE_TIME,
-            ingestion_connector=RagflowIngestionConnector(
-                case._boundary(), transport=unit._SyncFakeTransport([unit._sync_ok({"docs": [remote]})])
-            ),
-        )
-        assert res["index_state"] == "INDEXED"
-        assert "index_change" in res
-        assert res["index_change"]["status"] == "MEASURED"
-        assert res["index_change"]["refresh_status"] == "FROZEN"
-        actions = [a for a, _, _ in case.db.audits if a.startswith("QUESTION_BANK")]
-        assert actions == [qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT]
+    # 常駐組裝之正式 dispatcher 直接觸發 FREEZE -> MEASURE_START -> MEASURE_RESULT，無須人工 context 或全域 hook。
+    res = dispatcher.reconcile_document_index(
+        case.session_a, case.scope_a,
+        source_id=source_id, revision=revision,
+        now=unit.BASE_TIME,
+        ingestion_connector=RagflowIngestionConnector(
+            case._boundary(), transport=unit._SyncFakeTransport([unit._sync_ok({"docs": [remote]})])
+        ),
+    )
+    assert res["index_state"] == "INDEXED"
+    assert "index_change" in res
+    assert res["index_change"]["status"] == "MEASURED"
+    assert res["index_change"]["refresh_status"] == "FROZEN"
+    actions = [a for a, _, _ in case.db.audits if a.startswith("QUESTION_BANK")]
+    assert actions == [qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT]
 
-        # 正式重播入口不傳 on_index_change，無異動時回 UNCHANGED。
-        replay = sync.replay_document_index_change(
-            case.session_a, case.scope_a,
-            source_id=source_id, revision=revision,
-        )
-        assert replay["index_change"]["status"] == "UNCHANGED"
+    replay = dispatcher.replay_document_index_change(
+        case.session_a, case.scope_a,
+        source_id=source_id, revision=revision,
+    )
+    assert replay["index_change"]["status"] == "UNCHANGED"
 
-        # 正式撤回入口不傳 on_index_change，自動產生 WITHDRAWN 並重測。
-        w_res = sync.withdraw_source_document(
-            case.session_a, case.scope_a,
-            source_id=source_id, revision=revision,
-            purpose="guest_terms", reason="synthetic",
-            withdraw_governance=False,
-            ingestion_connector=RagflowIngestionConnector(
-                case._boundary(),
-                transport=unit._SyncFakeTransport([unit._sync_ok({}), unit.SyncHttpResponse(503, b"unavailable")]),
-            ),
-        )
-        assert w_res["index_state"] == "WITHDRAW_PENDING"
-        assert w_res["index_change"]["status"] == "MEASURED"
+    w_res = dispatcher.withdraw_source_document(
+        case.session_a, case.scope_a,
+        source_id=source_id, revision=revision,
+        purpose="guest_terms", reason="synthetic",
+        withdraw_governance=False,
+        ingestion_connector=RagflowIngestionConnector(
+            case._boundary(),
+            transport=unit._SyncFakeTransport([unit._sync_ok({}), unit.SyncHttpResponse(503, b"unavailable")]),
+        ),
+    )
+    assert w_res["index_state"] == "WITHDRAW_PENDING"
+    assert w_res["index_change"]["status"] == "MEASURED"
 
     with case.session_a.command(case.scope_a) as ctx:
         projection = api.question_bank_projection(

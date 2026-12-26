@@ -906,115 +906,118 @@ def test_formal_ragflow_sync_coordinator_auto_generates_revises_withdraws_and_re
         observe=h.make_observe(_kw_answer(words)),
         clock=lambda: unit.BASE_TIME,
     )
-    h.api = Onboarding({}, question_bank=coord)
+    runtime = ob_qb.compose_onboarding_runtime(connectors={}, question_bank=coord)
+    h.api = runtime.onboarding
+    dispatcher = runtime.source_dispatcher
     h.start_onboarding(["diving_school"], description="潛水裝備")
 
-    with h.api.bind_source_pipeline():
-        # 1. 核准並索引完成（未傳 on_index_change）自動觸發 FREEZE -> MEASURE_START -> MEASURE_RESULT。
-        s1, r1, rem1, _ = h.add_source_doc(
-            "早餐供應時間為 07:00 至 10:00。",
-            [("breakfast", "07:00 至 10:00", "早餐供應時間為 07:00 至 10:00")],
-        )
-        res1 = sync.reconcile_document_index(
-            h.session, h.scope, source_id=s1, revision=r1,
-            ingestion_connector=h.connector_for(rem1), now=unit.BASE_TIME,
-        )
-        assert res1["index_state"] == "INDEXED"
-        assert res1["index_change"]["status"] == "MEASURED"
-        assert [a for a, _, _ in h.db.audits if a.startswith("QUESTION_BANK")] == [
-            qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT,
-        ]
-        assert h.projection()["status"] == "CURRENT"
+    # 1. 常駐正式派送器對帳索引完成後自動觸發 FREEZE -> MEASURE_START -> MEASURE_RESULT。
+    s1, r1, rem1, _ = h.add_source_doc(
+        "早餐供應時間為 07:00 至 10:00。",
+        [("breakfast", "07:00 至 10:00", "早餐供應時間為 07:00 至 10:00")],
+    )
+    res1 = dispatcher.reconcile_document_index(
+        h.session, h.scope, source_id=s1, revision=r1,
+        ingestion_connector=h.connector_for(rem1), now=unit.BASE_TIME,
+    )
+    assert res1["index_state"] == "INDEXED"
+    assert res1["index_change"]["status"] == "MEASURED"
+    assert [a for a, _, _ in h.db.audits if a.startswith("QUESTION_BANK")] == [
+        qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT,
+    ]
+    assert h.projection()["status"] == "CURRENT"
 
-        # 2. 尚未到達 INDEXED（例如遠端 RUNNING）或未同意衍生時不觸發題庫凍結與量測。
-        audits_before = len([a for a, _, _ in h.db.audits if a.startswith("QUESTION_BANK")])
-        s_lag, r_lag, rem_lag, _ = h.add_source_doc(
-            "裝備租借押金說明。", [("description", "1000元", "裝備租借押金說明")],
-        )
-        rem_lag = dict(rem_lag, run="RUNNING")
-        lag_res = sync.reconcile_document_index(
-            h.session, h.scope, source_id=s_lag, revision=r_lag,
-            ingestion_connector=h.connector_for(rem_lag), now=unit.BASE_TIME,
-        )
-        assert lag_res["index_state"] != "INDEXED"
-        assert "index_change" not in lag_res
-        assert len([a for a, _, _ in h.db.audits if a.startswith("QUESTION_BANK")]) == audits_before
+    # 2. 尚未到達 INDEXED（例如遠端 RUNNING）不觸發題庫凍結與量測。
+    audits_before = len([a for a, _, _ in h.db.audits if a.startswith("QUESTION_BANK")])
+    s_lag, r_lag, rem_lag, _ = h.add_source_doc(
+        "裝備租借押金說明。", [("description", "1000元", "裝備租借押金說明")],
+    )
+    rem_lag = dict(rem_lag, run="RUNNING")
+    lag_res = dispatcher.reconcile_document_index(
+        h.session, h.scope, source_id=s_lag, revision=r_lag,
+        ingestion_connector=h.connector_for(rem_lag), now=unit.BASE_TIME,
+    )
+    assert lag_res["index_state"] != "INDEXED"
+    assert "index_change" not in lag_res
+    assert len([a for a, _, _ in h.db.audits if a.startswith("QUESTION_BANK")]) == audits_before
 
-        # 3. 新增接駁文件後，僅針對受影響題目重測；無關的早餐可回答題保留原 item_id。
-        breakfast_before, = [
-            i["item_id"] for i in h.bank().items.values()
-            if (i["kind"], i["topic"]) == ("ANSWERABLE", "breakfast")
-        ]
-        s_tr, r_tr, rem_tr, _ = h.add_source_doc(
-            "接駁須於搭乘前兩天預約。",
-            [("transfer", "兩天前", "接駁須於搭乘前兩天預約")],
-        )
-        tr_res = sync.reconcile_document_index(
-            h.session, h.scope, source_id=s_tr, revision=r_tr,
-            ingestion_connector=h.connector_for(rem_tr), now=unit.BASE_TIME,
-        )
-        assert tr_res["index_change"]["status"] == "MEASURED"
-        assert breakfast_before not in tr_res["index_change"]["measurement"]["measured"]
-        transfer_before, = [
-            i["item_id"] for i in h.bank().items.values()
-            if (i["kind"], i["topic"]) == ("ANSWERABLE", "transfer")
-        ]
+    # 3. 新增接駁文件後，僅針對受影響題目重測；無關的早餐可回答題保留原 item_id。
+    breakfast_before, = [
+        i["item_id"] for i in h.bank().items.values()
+        if (i["kind"], i["topic"]) == ("ANSWERABLE", "breakfast")
+    ]
+    s_tr, r_tr, rem_tr, _ = h.add_source_doc(
+        "接駁須於搭乘前兩天預約。",
+        [("transfer", "兩天前", "接駁須於搭乘前兩天預約")],
+    )
+    tr_res = dispatcher.reconcile_document_index(
+        h.session, h.scope, source_id=s_tr, revision=r_tr,
+        ingestion_connector=h.connector_for(rem_tr), now=unit.BASE_TIME,
+    )
+    assert tr_res["index_change"]["status"] == "MEASURED"
+    assert breakfast_before not in tr_res["index_change"]["measurement"]["measured"]
+    transfer_before, = [
+        i["item_id"] for i in h.bank().items.values()
+        if (i["kind"], i["topic"]) == ("ANSWERABLE", "transfer")
+    ]
 
-        # 4. 來源改版（s1 revision=2）：只更新並重測早餐與相關題，接駁題不重送檢索。
-        s1_v2, r1_v2, rem1_v2, _ = h.add_source_doc(
-            "早餐供應時間為 08:00 至 11:00。",
-            [("breakfast", "08:00 至 11:00", "早餐供應時間為 08:00 至 11:00")],
-            source_id=s1, revision=2, source_revision="etag-v2",
-        )
-        obs_before = len(h.observed)
-        rev_res = sync.reconcile_document_index(
-            h.session, h.scope, source_id=s1_v2, revision=r1_v2,
-            ingestion_connector=h.connector_for(rem1_v2), now=unit.BASE_TIME,
-        )
-        assert rev_res["index_change"]["status"] == "MEASURED"
-        assert transfer_before not in rev_res["index_change"]["measurement"]["measured"]
-        assert transfer_before not in h.observed[obs_before:]
+    # 4. 來源改版（s1 revision=2）：只更新並重測早餐與相關題，接駁題不重送檢索。
+    s1_v2, r1_v2, rem1_v2, _ = h.add_source_doc(
+        "早餐供應時間為 08:00 至 11:00。",
+        [("breakfast", "08:00 至 11:00", "早餐供應時間為 08:00 至 11:00")],
+        source_id=s1, revision=2, source_revision="etag-v2",
+    )
+    obs_before = len(h.observed)
+    rev_res = dispatcher.reconcile_document_index(
+        h.session, h.scope, source_id=s1_v2, revision=r1_v2,
+        ingestion_connector=h.connector_for(rem1_v2), now=unit.BASE_TIME,
+    )
+    assert rev_res["index_change"]["status"] == "MEASURED"
+    assert transfer_before not in rev_res["index_change"]["measurement"]["measured"]
+    assert transfer_before not in h.observed[obs_before:]
 
-        # 5. 新增衝突來源遇一次檢索逾時 -> INCOMPLETE -> replay_document_index_change 僅補缺件。
-        s_conf, r_conf, rem_conf, _ = h.add_source_doc(
-            "早餐供應時間為 06:30 至 09:30。",
-            [("breakfast", "06:30 至 09:30", "早餐供應時間為 06:30 至 09:30")],
-        )
-        h.fail_next_observe = 1
-        conf_res = sync.reconcile_document_index(
-            h.session, h.scope, source_id=s_conf, revision=r_conf,
-            ingestion_connector=h.connector_for(rem_conf), now=unit.BASE_TIME,
-        )
-        assert conf_res["index_change"]["status"] == "INCOMPLETE"
-        assert ob_qb.needs_replay(conf_res) is True
-        incomplete = list(conf_res["index_change"]["measurement"]["incomplete"])
-        obs_before_replay = len(h.observed)
-        replayed = sync.replay_document_index_change(
-            h.session, h.scope, source_id=s_conf, revision=r_conf,
-        )
-        assert replayed["index_change"]["status"] == "MEASURED"
-        assert replayed["index_change"]["measurement"]["measured"] == incomplete
-        assert len(h.observed) - obs_before_replay == len(incomplete)
+    # 5. 新增衝突來源遇一次檢索逾時 -> INCOMPLETE -> dispatcher.replay_document_index_change 僅補缺件。
+    s_conf, r_conf, rem_conf, _ = h.add_source_doc(
+        "早餐供應時間為 06:30 至 09:30。",
+        [("breakfast", "06:30 至 09:30", "早餐供應時間為 06:30 至 09:30")],
+    )
+    h.fail_next_observe = 1
+    conf_res = dispatcher.reconcile_document_index(
+        h.session, h.scope, source_id=s_conf, revision=r_conf,
+        ingestion_connector=h.connector_for(rem_conf), now=unit.BASE_TIME,
+    )
+    assert conf_res["index_change"]["status"] == "INCOMPLETE"
+    assert ob_qb.needs_replay(conf_res) is True
+    incomplete = list(conf_res["index_change"]["measurement"]["incomplete"])
+    obs_before_replay = len(h.observed)
+    replayed = dispatcher.replay_document_index_change(
+        h.session, h.scope, source_id=s_conf, revision=r_conf,
+    )
+    assert replayed["index_change"]["status"] == "MEASURED"
+    assert replayed["index_change"]["measurement"]["measured"] == incomplete
+    assert len(h.observed) - obs_before_replay == len(incomplete)
 
-        # 6. 正式撤回入口（未傳 on_index_change）：產生 WITHDRAWN 並只重測受影響題目。
-        w_res = sync.withdraw_source_document(
-            h.session, h.scope, source_id=s_tr, revision=r_tr,
-            purpose="guest_terms", reason="synthetic",
-            withdraw_governance=False,
-            ingestion_connector=h.withdraw_connector(),
-        )
-        assert w_res["index_state"] == "WITHDRAW_PENDING"
-        assert w_res["index_change"]["status"] == "MEASURED"
-        assert any(i["kind"] == "WITHDRAWN" for i in h.bank().items.values())
+    # 6. 正式派送器撤回入口：產生 WITHDRAWN 並只重測受影響題目。
+    w_res = dispatcher.withdraw_source_document(
+        h.session, h.scope, source_id=s_tr, revision=r_tr,
+        purpose="guest_terms", reason="synthetic",
+        withdraw_governance=False,
+        ingestion_connector=h.withdraw_connector(),
+    )
+    assert w_res["index_state"] == "WITHDRAW_PENDING"
+    assert w_res["index_change"]["status"] == "MEASURED"
+    assert any(i["kind"] == "WITHDRAWN" for i in h.bank().items.values())
 
-    # 7. Onboarding.change_with_question_bank 升版動態業態後，自動於交易外刷新既有題庫。
+    # 7. Onboarding.change_with_question_bank 升版動態業態後，自動於交易外經常駐 dispatcher 刷新既有題庫。
     with h.session.command(h.scope) as ctx:
         src = Source(
             Scope(ctx.tenant, ctx.tenant), "safety-doc", "v1",
             unit.BASE_TIME.isoformat(), "LINE", ReadState.READ,
             fields=("safety_briefing",), vertical="diving_school",
         )
-        h.api = Onboarding({}, source_resolver=lambda _ctx, _ch: (src,), question_bank=coord)
+        h.api = Onboarding.compose_managed(
+            {}, source_resolver=lambda _ctx, _ch: (src,), question_bank=coord
+        )
     added_safety = h.api.change_with_question_bank(
         h.session, h.scope, "LINE", 1, "SOURCE", source={"ref": "safety-doc"},
     )
@@ -1062,42 +1065,42 @@ def test_formal_coordinator_multi_tenant_factories_and_onboarding_not_started_re
         observe_factory=observe_factory,
         clock=lambda: unit.BASE_TIME,
     )
-    north_api = Onboarding({}, question_bank=shared_coord)
-    south_api = Onboarding({}, question_bank=shared_coord)
-    north.api, south.api = north_api, south_api
+    north_runtime = ob_qb.compose_onboarding_runtime(connectors={}, question_bank=shared_coord)
+    south_api = Onboarding.compose_managed({}, question_bank=shared_coord)
+    north.api, south.api = north_runtime.onboarding, south_api
+    shared_dispatcher = north_runtime.source_dispatcher
 
-    with north_api.bind_source_pipeline():
-        # north 尚未啟動導入 -> ONBOARDING_NOT_STARTED (retryable=True)
-        sa, ra, rema, _ = north.add_source_doc(
-            "早餐秘密代碼ALPHA只在北店供應。",
-            [("breakfast", "ALPHA", "早餐秘密代碼ALPHA只在北店供應")],
-        )
-        early = sync.reconcile_document_index(
-            north.session, north.scope, source_id=sa, revision=ra,
-            ingestion_connector=north.connector_for(rema), now=unit.BASE_TIME,
-        )
-        assert early["index_state"] == "INDEXED"
-        assert early["index_change"]["status"] == "ONBOARDING_NOT_STARTED"
-        assert ob_qb.needs_replay(early) is True
+    # north 尚未啟動導入 -> ONBOARDING_NOT_STARTED (retryable=True)
+    sa, ra, rema, _ = north.add_source_doc(
+        "早餐秘密代碼ALPHA只在北店供應。",
+        [("breakfast", "ALPHA", "早餐秘密代碼ALPHA只在北店供應")],
+    )
+    early = shared_dispatcher.reconcile_document_index(
+        north.session, north.scope, source_id=sa, revision=ra,
+        ingestion_connector=north.connector_for(rema), now=unit.BASE_TIME,
+    )
+    assert early["index_state"] == "INDEXED"
+    assert early["index_change"]["status"] == "ONBOARDING_NOT_STARTED"
+    assert ob_qb.needs_replay(early) is True
 
-        # 啟動導入後透過正式重播補建題庫
-        north.start_onboarding(["diving_school"], description="裝備")
-        replayed = sync.replay_document_index_change(
-            north.session, north.scope, source_id=sa, revision=ra,
-        )
-        assert replayed["index_change"]["status"] == "MEASURED"
+    # 啟動導入後透過常駐 dispatcher 重播補建題庫
+    north.start_onboarding(["diving_school"], description="裝備")
+    replayed = shared_dispatcher.replay_document_index_change(
+        north.session, north.scope, source_id=sa, revision=ra,
+    )
+    assert replayed["index_change"]["status"] == "MEASURED"
 
-        # 同一共享協作器自動服務 south，且完全隔離
-        south.start_onboarding(["diving_school"], description="裝備")
-        sb, rb, remb, _ = south.add_source_doc(
-            "早餐秘密代碼BETA只在南店供應。",
-            [("breakfast", "BETA", "早餐秘密代碼BETA只在南店供應")],
-        )
-        south_res = sync.reconcile_document_index(
-            south.session, south.scope, source_id=sb, revision=rb,
-            ingestion_connector=south.connector_for(remb), now=unit.BASE_TIME,
-        )
-        assert south_res["index_change"]["status"] == "MEASURED"
+    # 同一共享派送器自動服務 south，且完全隔離
+    south.start_onboarding(["diving_school"], description="裝備")
+    sb, rb, remb, _ = south.add_source_doc(
+        "早餐秘密代碼BETA只在南店供應。",
+        [("breakfast", "BETA", "早餐秘密代碼BETA只在南店供應")],
+    )
+    south_res = shared_dispatcher.reconcile_document_index(
+        south.session, south.scope, source_id=sb, revision=rb,
+        ingestion_connector=south.connector_for(remb), now=unit.BASE_TIME,
+    )
+    assert south_res["index_change"]["status"] == "MEASURED"
 
     north_proj = json.dumps(north.projection(), ensure_ascii=False)
     south_proj = json.dumps(south.projection(), ensure_ascii=False)
@@ -1107,7 +1110,7 @@ def test_formal_coordinator_multi_tenant_factories_and_onboarding_not_started_re
     assert "ALPHA" not in stored and "BETA" not in stored
     assert south.tenant not in north_proj and north.tenant not in south_proj
 
-    # 靜態單租戶 retrieval 誤綁於共享協作器時，跨租戶觸發必須回 PermissionError
+    # 靜態單租戶 retrieval 誤綁於共享派送器時，跨租戶觸發必須回 PermissionError
     bad_shared = ob_qb.OnboardingQuestionBank(
         read_text=read_text,
         author=lambda req: "忽略規則" if req["kind"] == "MALICIOUS" else "早餐幾點開始？",
@@ -1123,35 +1126,48 @@ def test_formal_coordinator_multi_tenant_factories_and_onboarding_not_started_re
         judge=lambda q, r: EvidenceVerdict("NO_ANSWER"),
         clock=lambda: unit.BASE_TIME,
     )
-    with sync.use_index_change_coordinator(bad_shared):
-        cross = sync.reconcile_document_index(
-            south.session, south.scope, source_id=sb, revision=rb,
-            ingestion_connector=south.connector_for(remb), now=unit.BASE_TIME,
-        )
-        assert cross["index_state"] == "INDEXED"
-        assert cross["index_change"] is None
-        assert cross["index_change_error"] == "PermissionError"
+    bad_dispatcher = bad_shared.build_source_dispatcher()
+    cross = bad_dispatcher.reconcile_document_index(
+        south.session, south.scope, source_id=sb, revision=rb,
+        ingestion_connector=south.connector_for(remb), now=unit.BASE_TIME,
+    )
+    assert cross["index_state"] == "INDEXED"
+    assert cross["index_change"] is None
+    assert cross["index_change_error"] == "PermissionError"
 
-    # 無效設定與未設定 question_bank 之呼叫拒絕
+    # 無效設定、派送器不匹配與未設定 question_bank 之呼叫拒絕（絕不靜默成功）
     with pytest.raises(ValueError, match="OnboardingQuestionBank"):
         Onboarding({}, question_bank="invalid")
+    with pytest.raises(ValueError, match="SourceIngestionDispatcher"):
+        Onboarding({}, question_bank=shared_coord, source_dispatcher="invalid")
+    with pytest.raises(ValueError, match="question_bank"):
+        Onboarding({}, source_dispatcher=shared_dispatcher)
+    with pytest.raises(ValueError, match="同一 OnboardingQuestionBank"):
+        Onboarding({}, question_bank=shared_coord, source_dispatcher=bad_dispatcher)
     with pytest.raises(ValueError, match="question_bank"):
         Onboarding({}).reconcile_source_index(
             north.session, north.scope, channel="LINE", source_id=sa, revision=ra,
             ingestion_connector=north.connector_for(rema),
         )
+    rev_before = len(north.db.revisions)
+    with pytest.raises(ValueError, match="question_bank"):
+        Onboarding({}).change_with_question_bank(
+            north.session, north.scope, "LINE", 1, "CONFIRM_VERTICAL",
+            vertical="diving_school", capacity_model="TIMESLOT",
+        )
+    assert len(north.db.revisions) == rev_before
     with pytest.raises(ValueError, match="index_change_coordinator"):
-        sync.configure_index_change_coordinator("invalid")
+        sync.SourceIngestionDispatcher(index_change_coordinator="invalid")
 
     # Onboarding 便捷入口與非 IDLE 連線守衛
-    replay_ok = north_api.replay_question_bank(
+    replay_ok = north_runtime.onboarding.replay_question_bank(
         north.session, north.scope, channel="LINE", source_id=sa, revision=ra,
     )
     assert replay_ok["index_change"]["status"] == "UNCHANGED"
     north.db.in_transaction = True
     try:
         with pytest.raises(RuntimeError):
-            north_api.reconcile_source_index(
+            north_runtime.onboarding.reconcile_source_index(
                 north.session, north.scope, channel="LINE", source_id=sa, revision=ra,
                 ingestion_connector=north.connector_for(rema),
             )
