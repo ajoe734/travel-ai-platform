@@ -33,6 +33,7 @@ from .verticals import (
     build_platform_promotion_proposal,
     draft_vertical_config,
     incorporate_source_into_draft,
+    incorporate_sources_into_draft,
     normalize_supplied_vertical_draft,
 )
 
@@ -1034,8 +1035,20 @@ class Onboarding:
                         custom_configs.append(cfg)
                         drafted_work.extend(cfg.clarification_fields)
                     elif existing is not None:
-                        custom_configs.append(existing)
-                        drafted_work.extend(existing.clarification_fields)
+                        merged = (
+                            incorporate_sources_into_draft(
+                                existing, svc_sources, new_version=f"v{latest_ver + 1}"
+                            )
+                            if existing.status == VerticalStatus.DRAFT and svc_sources
+                            else None
+                        )
+                        if merged is not None:
+                            pending_saves.append((latest_ver + 1, merged))
+                            custom_configs.append(merged)
+                            drafted_work.extend(merged.clarification_fields)
+                        else:
+                            custom_configs.append(existing)
+                            drafted_work.extend(existing.clarification_fields)
                     else:
                         draft = draft_vertical_config(
                             scope=scope,

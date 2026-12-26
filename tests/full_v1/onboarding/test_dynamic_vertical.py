@@ -2657,3 +2657,237 @@ def test_source_applicability_autoload_and_shared_late_source_merge():
     assert tx_final["operations"]["payment.capture"]["state"] == "ACTIVE_SIMULATION"
 
 
+def test_cross_channel_start_merges_sources_into_existing_draft():
+    """Codex R7-1 regression: 跨渠道 START 沿用既有 DRAFT 時須合併本渠道適用 READ/PARTIAL 來源。"""
+    scope = Scope("shop", "shop")
+
+    # 1. 自動載入（省略 sources）：保留 A 的欄位與依據，合併 B 的 guide，跨渠道過期防護，重送冪等，確認後留證且不受後續 SOURCE 覆蓋
+    conn_auto = _InMemoryConn()
+    ctx_auto = _FakeCtx("shop", conn=conn_auto)
+    sources_auto = {
+        "A": [_src(scope, "doc-a", fields=("safety_briefing",), channel="A", vertical="dive")],
+        "B": [_src(scope, "guide", fields=("equipment",), channel="B", vertical="dive")],
+    }
+    api_auto = Onboarding({}, source_resolver=lambda _ctx, ch: sources_auto.get(ch, []))
+    api_auto.change(ctx_auto, "A", 0, "START", services=["dive"])
+    view_a1 = api_auto.resume(ctx_auto, "A")
+    assert view_a1["verticals"]["dive"]["version"] == "v1"
+    assert view_a1["verticals"]["dive"]["document_fields"] == ["safety_briefing"]
+
+    res_b = api_auto.change(ctx_auto, "B", 0, "START", services=["dive"])
+    assert res_b["detail"]["vertical_drafts"]["dive"]["version"] == "v2"
+    view_b = api_auto.resume(ctx_auto, "B")
+    assert {s["ref"] for s in view_b["sources"]} == {"guide"}
+    dive_b = view_b["verticals"]["dive"]
+    assert dive_b["version"] == "v2"
+    assert dive_b["status"] == "DRAFT"
+    assert dive_b["document_fields"] == ["equipment", "safety_briefing"]
+    assert {"equipment", "safety_briefing"} <= set(view_b["work"])
+    assert any(e["evidence_ref"] == "source:guide@v1" for e in view_b["work_basis"]["equipment"])
+    assert any(e["evidence_ref"] == "source:doc-a@v1" for e in view_b["work_basis"]["safety_briefing"])
+    assert "equipment" not in {q["field"] for q in view_b["questions_to_ask"]}
+
+    # 跨渠道過期防護：A 停在 v1，須標示 stale_verticals，直接確認遭拒，SYNC_VERTICAL 可同步至 v2
+    view_a_stale = api_auto.resume(ctx_auto, "A")
+    assert view_a_stale["stale_verticals"]["dive"] == {
+        "channel_version": "v1",
+        "latest_version": "v2",
+        "latest_status": "DRAFT",
+        "next_step": "SYNC_VERTICAL",
+    }
+    with pytest.raises(ValueError, match="業態設定版本已變更，請先同步最新業態設定"):
+        api_auto.change(ctx_auto, "A", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api_auto.change(ctx_auto, "A", 1, "SYNC_VERTICAL", vertical="dive")
+    view_a_synced = api_auto.resume(ctx_auto, "A")
+    assert view_a_synced["stale_verticals"] == {}
+    assert view_a_synced["verticals"]["dive"]["version"] == "v2"
+    assert "equipment" in view_a_synced["work"]
+
+    # 重送相同 SOURCE 冪等（不升版 v3）
+    api_auto.change(ctx_auto, "B", 1, "SOURCE", source="guide")
+    assert api_auto.resume(ctx_auto, "B")["verticals"]["dive"]["version"] == "v2"
+    assert max(r[2] for r in conn_auto.verticals if r[1] == "dive") == 2
+
+    # 確認後保留完整欄位與依據，且之後 SOURCE 無法變更已確認設定
+    sources_auto["B"].append(_src(scope, "extra", fields=("certification",), channel="B", vertical="dive"))
+    api_auto.change(ctx_auto, "B", 2, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    view_b_conf = api_auto.resume(ctx_auto, "B")
+    assert view_b_conf["verticals"]["dive"]["version"] == "v3"
+    assert view_b_conf["verticals"]["dive"]["status"] == "CONFIRMED"
+    assert view_b_conf["verticals"]["dive"]["document_fields"] == ["equipment", "safety_briefing"]
+    assert any(e["evidence_ref"] == "source:guide@v1" for e in view_b_conf["work_basis"]["equipment"])
+    assert any(e["evidence_ref"] == "source:doc-a@v1" for e in view_b_conf["work_basis"]["safety_briefing"])
+    api_auto.change(ctx_auto, "B", 3, "SOURCE", source="extra")
+    view_b_post = api_auto.resume(ctx_auto, "B")
+    assert view_b_post["verticals"]["dive"]["version"] == "v3"
+    assert view_b_post["verticals"]["dive"]["status"] == "CONFIRMED"
+    assert view_b_post["verticals"]["dive"]["document_fields"] == ["equipment", "safety_briefing"]
+    assert max(r[2] for r in conn_auto.verticals if r[1] == "dive") == 3
+
+    # 2. 明示 sources=["guide"] 與 [{"ref": "guide"}]
+    for explicit_sources in (["guide"], [{"ref": "guide"}]):
+        ctx_exp = _FakeCtx("shop")
+        api_exp = Onboarding(
+            {},
+            source_resolver=lambda _ctx, ch: (
+                [_src(scope, "guide", fields=("equipment",), channel="B", vertical="dive")] if ch == "B" else []
+            ),
+        )
+        api_exp.change(ctx_exp, "A", 0, "START", services=["dive"])
+        api_exp.change(ctx_exp, "B", 0, "START", services=["dive"], sources=explicit_sources)
+        v_exp = api_exp.resume(ctx_exp, "B")
+        assert {s["ref"] for s in v_exp["sources"]} == {"guide"}
+        assert v_exp["verticals"]["dive"]["version"] == "v2"
+        assert v_exp["verticals"]["dive"]["status"] == "DRAFT"
+        assert v_exp["verticals"]["dive"]["document_fields"] == ["equipment"]
+        assert "equipment" in v_exp["work"]
+        assert any(e["evidence_ref"] == "source:guide@v1" for e in v_exp["work_basis"]["equipment"])
+        api_exp.change(ctx_exp, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+        v_exp_c = api_exp.resume(ctx_exp, "B")
+        assert v_exp_c["verticals"]["dive"]["version"] == "v3"
+        assert v_exp_c["verticals"]["dive"]["status"] == "CONFIRMED"
+        assert v_exp_c["verticals"]["dive"]["document_fields"] == ["equipment"]
+
+    # 3. 新舊混合：B 同時啟動既有 dive 與新建 kayak，未綁業態 guide 均合併；重送冪等；確認後均保留
+    for explicit_sources in (None, ["guide"]):
+        ctx_mix = _FakeCtx("shop")
+        api_mix = Onboarding(
+            {},
+            source_resolver=lambda _ctx, ch: (
+                [_src(scope, "guide", fields=("equipment",), channel="B")] if ch == "B" else []
+            ),
+        )
+        api_mix.change(ctx_mix, "A", 0, "START", services=["dive"])
+        kwargs = {"services": ["dive", "kayak"]}
+        if explicit_sources is not None:
+            kwargs["sources"] = explicit_sources
+        api_mix.change(ctx_mix, "B", 0, "START", **kwargs)
+        v_mix = api_mix.resume(ctx_mix, "B")
+        assert {s["ref"] for s in v_mix["sources"]} == {"guide"}
+        assert v_mix["verticals"]["dive"]["version"] == "v2"
+        assert v_mix["verticals"]["dive"]["document_fields"] == ["equipment"]
+        assert v_mix["verticals"]["kayak"]["version"] == "v1"
+        assert v_mix["verticals"]["kayak"]["document_fields"] == ["equipment"]
+        assert "equipment" in v_mix["work"]
+        assert any(e["evidence_ref"] == "source:guide@v1" for e in v_mix["work_basis"]["equipment"])
+        api_mix.change(ctx_mix, "B", 1, "SOURCE", source="guide")
+        v_mix_idem = api_mix.resume(ctx_mix, "B")
+        assert v_mix_idem["verticals"]["dive"]["version"] == "v2"
+        assert v_mix_idem["verticals"]["kayak"]["version"] == "v1"
+        api_mix.change(ctx_mix, "B", 2, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+        api_mix.change(ctx_mix, "B", 3, "CONFIRM_VERTICAL", vertical="kayak", capacity_model="TIMESLOT")
+        v_mix_conf = api_mix.resume(ctx_mix, "B")
+        assert (v_mix_conf["verticals"]["dive"]["version"], v_mix_conf["verticals"]["dive"]["status"]) == ("v3", "CONFIRMED")
+        assert v_mix_conf["verticals"]["dive"]["document_fields"] == ["equipment"]
+        assert (v_mix_conf["verticals"]["kayak"]["version"], v_mix_conf["verticals"]["kayak"]["status"]) == ("v2", "CONFIRMED")
+        assert v_mix_conf["verticals"]["kayak"]["document_fields"] == ["equipment"]
+
+    # 4. 明綁隔離：僅更新指定業態 dive，kayak 維持 v1 且 A 上不標示 kayak 過期
+    ctx_iso = _FakeCtx("shop")
+    api_iso = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [_src(scope, "guide", fields=("equipment",), channel="B", vertical="dive")] if ch == "B" else []
+        ),
+    )
+    api_iso.change(ctx_iso, "A", 0, "START", services=["dive", "kayak"])
+    api_iso.change(ctx_iso, "B", 0, "START", services=["dive", "kayak"])
+    v_iso_b = api_iso.resume(ctx_iso, "B")
+    assert v_iso_b["verticals"]["dive"]["version"] == "v2"
+    assert v_iso_b["verticals"]["dive"]["document_fields"] == ["equipment"]
+    assert v_iso_b["verticals"]["kayak"]["version"] == "v1"
+    assert v_iso_b["verticals"]["kayak"]["document_fields"] == []
+    v_iso_a = api_iso.resume(ctx_iso, "A")
+    assert set(v_iso_a["stale_verticals"].keys()) == {"dive"}
+
+    # 5. 多筆 READ/PARTIAL 來源一次升版；非 READ/PARTIAL、僅共通欄位或重複內容不升版
+    ctx_multi = _FakeCtx("shop")
+    api_multi = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [
+                _src(scope, "doc1", fields=("equipment",), channel="B", state=ReadState.READ, vertical="dive"),
+                _src(scope, "doc2", fields=("gear_list",), channel="B", state=ReadState.PARTIAL, vertical="dive"),
+            ]
+            if ch == "B"
+            else []
+        ),
+    )
+    api_multi.change(ctx_multi, "A", 0, "START", services=["dive"])
+    api_multi.change(ctx_multi, "B", 0, "START", services=["dive"])
+    v_multi = api_multi.resume(ctx_multi, "B")
+    assert v_multi["verticals"]["dive"]["version"] == "v2"
+    assert v_multi["verticals"]["dive"]["document_fields"] == ["equipment", "gear_list"]
+    assert any(e["evidence_ref"] == "source:doc1@v1" for e in v_multi["work_basis"]["equipment"])
+    assert any(e["evidence_ref"] == "source:doc2@v1" for e in v_multi["work_basis"]["gear_list"])
+
+    for label, b_sources in (
+        ("non_read", [_src(scope, "s1", fields=("equipment",), channel="B", state=ReadState.READING, vertical="dive"),
+                      _src(scope, "s2", fields=("gear_list",), channel="B", state=ReadState.READ_FAILED, vertical="dive"),
+                      _src(scope, "s3", fields=("cert",), channel="B", state=ReadState.MISSING_AUTHORIZATION, vertical="dive")]),
+        ("common_only", [_src(scope, "s-common", fields=("faq",), channel="B", state=ReadState.READ, vertical="dive")]),
+        ("duplicate_same_ref", [_src(scope, "guide", fields=("equipment",), channel="B", state=ReadState.READ, vertical="dive")]),
+    ):
+        conn_noop = _InMemoryConn()
+        ctx_noop = _FakeCtx("shop", conn=conn_noop)
+        a_src = (
+            [_src(scope, "guide", fields=("equipment",), channel="A", state=ReadState.READ, vertical="dive")]
+            if label == "duplicate_same_ref"
+            else []
+        )
+        api_noop = Onboarding(
+            {},
+            source_resolver=lambda _ctx, ch, a_s=a_src, b_s=b_sources: a_s if ch == "A" else (b_s if ch == "B" else []),
+        )
+        api_noop.change(ctx_noop, "A", 0, "START", services=["dive"])
+        api_noop.change(ctx_noop, "B", 0, "START", services=["dive"])
+        assert api_noop.resume(ctx_noop, "B")["verticals"]["dive"]["version"] == "v1", label
+        assert api_noop.resume(ctx_noop, "A")["stale_verticals"] == {}, label
+        assert max(r[2] for r in conn_noop.verticals if r[1] == "dive") == 1, label
+
+    # 6. 既有 CONFIRMED 設定於跨渠道 START 時保持不變，後續 SOURCE 亦不覆蓋
+    conn_conf = _InMemoryConn()
+    ctx_conf = _FakeCtx("shop", conn=conn_conf)
+    api_conf = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [_src(scope, "guide", fields=("equipment",), channel="B", vertical="dive")] if ch == "B" else []
+        ),
+    )
+    api_conf.change(ctx_conf, "A", 0, "START", services=["dive"])
+    api_conf.change(ctx_conf, "A", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api_conf.change(ctx_conf, "B", 0, "START", services=["dive"])
+    v_conf_b = api_conf.resume(ctx_conf, "B")
+    assert {s["ref"] for s in v_conf_b["sources"]} == {"guide"}
+    assert v_conf_b["verticals"]["dive"]["version"] == "v2"
+    assert v_conf_b["verticals"]["dive"]["status"] == "CONFIRMED"
+    assert v_conf_b["verticals"]["dive"]["document_fields"] == []
+    assert max(r[2] for r in conn_conf.verticals if r[1] == "dive") == 2
+    api_conf.change(ctx_conf, "B", 1, "SOURCE", source="guide")
+    assert api_conf.resume(ctx_conf, "B")["verticals"]["dive"]["version"] == "v2"
+    assert api_conf.resume(ctx_conf, "B")["verticals"]["dive"]["document_fields"] == []
+    assert max(r[2] for r in conn_conf.verticals if r[1] == "dive") == 2
+
+    # 7. 先驗後寫原子性：B 的 START 含合法 READ 來源與帶未知操作責任的 READING 來源，拋錯且 DB 維持 v1
+    conn_atom = _InMemoryConn()
+    conn_atom.accounts.add(("shop", "bad-op-src", "B"))
+    ctx_atom = _FakeCtx("shop", conn=conn_atom)
+    api_atom = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [
+                _src(scope, "good-doc", fields=("equipment",), channel="B", vertical="dive"),
+                _src(scope, "bad-op-src", operations=("unknown_op",), channel="B", state=ReadState.READING, vertical="dive"),
+            ]
+            if ch == "B"
+            else []
+        ),
+    )
+    api_atom.change(ctx_atom, "A", 0, "START", services=["dive"])
+    with pytest.raises(ValueError, match="未知操作責任"):
+        api_atom.change(ctx_atom, "B", 0, "START", services=["dive"])
+    assert max(r[2] for r in conn_atom.verticals if r[1] == "dive") == 1
+    assert api_atom.resume(ctx_atom, "B")["state"] == "EMPTY"
+
+
+

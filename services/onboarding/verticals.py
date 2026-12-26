@@ -1001,30 +1001,31 @@ def normalize_supplied_vertical_draft(
     )
 
 
-def incorporate_source_into_draft(
+def incorporate_sources_into_draft(
     config: VerticalConfig,
-    source: Any,
+    sources: Sequence[Any],
     *,
     new_version: str,
 ) -> VerticalConfig | None:
-    """將後補的已登記來源併入尚未確認的自訂業態草案；無實質變更時回傳 None。"""
+    """將一或多個已登記來源一次併入尚未確認的自訂業態草案；無實質變更時回傳 None。"""
     if not isinstance(config, VerticalConfig):
         raise ValueError("需要業態設定物件")
     if config.status != VerticalStatus.DRAFT:
         return None
-    if source.scope != config.owner_scope:
-        raise ValueError("來源不適用於目前商家")
-    source_vertical = getattr(source, "vertical", None)
-    if source_vertical is not None and source_vertical != config.name:
+    applicable: list[Any] = []
+    for source in sources:
+        if source.scope != config.owner_scope:
+            raise ValueError("來源不適用於目前商家")
+        source_vertical = getattr(source, "vertical", None)
+        if source_vertical is not None and source_vertical != config.name:
+            continue
+        applicable.append(source)
+    if not applicable:
         return None
     _text(new_version)
     if new_version.strip() != new_version:
         raise ValueError("業態版本不合法")
 
-    state_val = source.state.value if isinstance(source.state, Enum) else source.state
-    if state_val not in ("READ", "PARTIAL"):
-        return None
-    evidence_ref = f"source:{source.ref}@{source.version}"
     doc_fields = set(config.document_fields)
     live_fields = set(config.live_fields)
     basis_list = list(config.basis)
@@ -1049,7 +1050,12 @@ def incorporate_source_into_draft(
             conflicts.append(DraftConflict(field, reason, refs, detail))
             changed = True
 
-    if state_val in ("READ", "PARTIAL"):
+    for source in applicable:
+        state_val = source.state.value if isinstance(source.state, Enum) else source.state
+        if state_val not in ("READ", "PARTIAL"):
+            continue
+        evidence_ref = f"source:{source.ref}@{source.version}"
+
         for raw_field in source.fields:
             if not isinstance(raw_field, str) or not raw_field.strip():
                 continue
@@ -1103,32 +1109,32 @@ def incorporate_source_into_draft(
                 rationale=f"已登記來源 {source.ref}（{state_val}）包含此欄位",
             ))
 
-    for raw_op in source.operations:
-        if not isinstance(raw_op, str) or not raw_op.strip():
-            continue
-        op = raw_op.strip()
-        if op == "*" or op in COMMON_FIELDS:
-            continue
-        if op in doc_fields:
-            doc_fields.discard(op)
-            live_fields.add(op)
-            add_conflict(
-                op,
-                "CONFLICTING_CATEGORY",
-                tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == op)})),
-                "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
-            )
-            changed = True
-        elif op not in live_fields:
-            live_fields.add(op)
-            changed = True
-        add_basis(FieldBasis(
-            field=op,
-            category="live",
-            source_kind=BasisSourceKind.REGISTERED_SOURCE,
-            evidence_ref=evidence_ref,
-            rationale=f"已登記來源 {source.ref} 宣告操作責任",
-        ))
+        for raw_op in source.operations:
+            if not isinstance(raw_op, str) or not raw_op.strip():
+                continue
+            op = raw_op.strip()
+            if op == "*" or op in COMMON_FIELDS:
+                continue
+            if op in doc_fields:
+                doc_fields.discard(op)
+                live_fields.add(op)
+                add_conflict(
+                    op,
+                    "CONFLICTING_CATEGORY",
+                    tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == op)})),
+                    "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
+                )
+                changed = True
+            elif op not in live_fields:
+                live_fields.add(op)
+                changed = True
+            add_basis(FieldBasis(
+                field=op,
+                category="live",
+                source_kind=BasisSourceKind.REGISTERED_SOURCE,
+                evidence_ref=evidence_ref,
+                rationale=f"已登記來源 {source.ref} 宣告操作責任",
+            ))
 
     if not changed:
         return None
@@ -1158,6 +1164,16 @@ def incorporate_source_into_draft(
         conflicts=tuple(conflicts),
         promotion_requires_review=True,
     )
+
+
+def incorporate_source_into_draft(
+    config: VerticalConfig,
+    source: Any,
+    *,
+    new_version: str,
+) -> VerticalConfig | None:
+    """將後補的已登記來源併入尚未確認的自訂業態草案；無實質變更時回傳 None。"""
+    return incorporate_sources_into_draft(config, (source,), new_version=new_version)
 
 
 def build_platform_promotion_proposal(config: VerticalConfig) -> dict[str, Any]:
