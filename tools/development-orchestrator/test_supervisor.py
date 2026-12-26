@@ -4807,6 +4807,78 @@ class ReviewDispatchSkipTests(unittest.TestCase):
                              dict.fromkeys(kept, receipt))
 
 
+class ExternalGateIdleEscalationTests(unittest.TestCase):
+    """A board that can only wait on people must not look like a quiet idle tick."""
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = {
+            "paths": {
+                "status_file": str(self.root / "board.json"),
+                "event_queue": str(self.root / "events.jsonl"),
+                "activity_log": str(self.root / "activity.jsonl"),
+                "state_file": str(self.root / "state.json"),
+            },
+            "agents": {"codex": {"id": "codex", "display_name": "Codex", "provider": "codex"}},
+            "providers": {},
+        }
+        self.card = {
+            "id": "EXTERNAL-01", "status": "acceptance", "owner": "Codex", "reviewer": "Claude",
+            "external_gate": True, "required_acceptance": ["hosted CI", "merchant sign-off"],
+            "acceptance_evidence": {"merchant sign-off": "recorded"},
+            "waiting_for": "hosted environment", "depends_on": [],
+        }
+        self.state = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+
+    def tick(self) -> bool:
+        Path(self.config["paths"]["status_file"]).write_text(json.dumps({"tasks": [self.card]}))
+        return supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={})
+
+    def escalations(self) -> list[dict]:
+        path = Path(self.config["paths"]["activity_log"])
+        if not path.exists():
+            return []
+        return [entry for entry in map(json.loads, path.read_text().splitlines())
+                if entry["type"] == "external_gate_idle_escalated"]
+
+    def test_escalates_once_then_rearms_only_for_material_gate_change(self) -> None:
+        self.assertTrue(self.tick())
+        escalation = self.state["supervisor"]["idle_external_gate_escalation"]
+        self.assertEqual(escalation["reason_categories"], ["external_gate"])
+        self.assertEqual(escalation["affected_tasks"], [{
+            "id": "EXTERNAL-01", "status": "acceptance", "blocker": "external_gate",
+            "blocking_reason": "hosted environment", "missing_required_acceptance": ["hosted CI"],
+        }])
+        self.assertEqual(len(self.escalations()), 1)
+        supervisor.save_runtime_state(self.config, self.state)
+        digest = json.loads((self.root / "state-digest.json").read_text())
+        self.assertEqual(digest["supervisor"]["idle_external_gate_escalation"]["signature"],
+                         escalation["signature"])
+        self.assertFalse(self.tick())
+        self.assertEqual(len(self.escalations()), 1)
+
+        self.card["waiting_for"] = "production credential approval"
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.escalations()), 2)
+        self.assertIn("production credential approval", self.escalations()[-1]["message"])
+
+    def test_external_gate_does_not_become_dispatchable(self) -> None:
+        self.tick()
+        self.assertEqual(supervisor.load_event_queue(self.config), [])
+
+    def test_clears_stale_escalation_and_rearms_after_leaving_idle_gate(self) -> None:
+        self.assertTrue(self.tick())
+        self.assertIn("idle_external_gate_escalation", self.state["supervisor"])
+
+        self.card["external_gate"] = False
+        self.assertTrue(self.tick())
+        self.assertNotIn("idle_external_gate_escalation", self.state["supervisor"])
+
+        self.card["external_gate"] = True
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.escalations()), 2)
+
+
 class SupervisorTickContainmentTests(unittest.TestCase):
     """One bad tick must not stop the fleet, and a dead loop must not stay quiet.
 

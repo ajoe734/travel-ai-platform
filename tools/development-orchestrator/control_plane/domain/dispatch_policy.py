@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .models import TaskRecord
 
@@ -198,6 +198,68 @@ def resolve_dispatch_target(
     if record.status in policy.owned_statuses and record.owner:
         return DispatchDecision(record.id, record.owner, DispatchReason.OWNED_READY)
     return None
+
+
+def external_gate_idle_escalation(
+    tasks: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
+    tasks_by_id: Mapping[str, TaskRecord | Mapping[str, Any]],
+    policy: ReadyDispatchPolicy,
+    *,
+    holds_delivery: Callable[[Mapping[str, Any]], bool] | None = None,
+) -> dict[str, Any] | None:
+    """Describe an otherwise idle board that is waiting solely for a person.
+
+    This deliberately observes the existing dispatch decision rather than
+    changing it: a task that can be dispatched, or an open task with an
+    unrelated blocker, means this is not the narrow "all remaining work is
+    externally gated" condition. ``holds_delivery`` lets the runtime include
+    its established noncanonical-release hold without importing a use-case
+    policy into this domain module.
+    """
+    affected: list[dict[str, Any]] = []
+    for task in tasks:
+        record = _task(task)
+        if record.status in {"done", "superseded"}:
+            continue
+        if resolve_dispatch_target(record, tasks_by_id, policy) is not None:
+            return None
+        raw = record.raw
+        if (raw.get("external_gate")
+                and record.status in policy.acceptance_statuses | {"blocked"}):
+            blocker = "external_gate"
+        elif (record.status == "blocked"
+              and holds_delivery is not None
+              and holds_delivery(raw)):
+            blocker = "blocked_task_holds_delivery"
+        else:
+            return None
+        required = raw.get("required_acceptance")
+        evidence = raw.get("acceptance_evidence")
+        missing = [
+            name for item in required
+            if isinstance(item, str)
+            and (name := item.strip())
+            and not (isinstance(evidence, Mapping) and str(evidence.get(name) or "").strip())
+        ] if isinstance(required, (list, tuple)) else []
+        affected.append({
+            "id": record.id,
+            "status": record.status,
+            "blocker": blocker,
+            "blocking_reason": str(raw.get("waiting_for") or raw.get("next") or "").strip(),
+            "missing_required_acceptance": missing,
+        })
+    if not affected:
+        return None
+    return {
+        "affected_tasks": affected,
+        "reason_categories": sorted({item["blocker"] for item in affected}),
+    }
+
+
+def external_gate_idle_escalation_signature(summary: Mapping[str, Any]) -> str:
+    """Stable dedupe key; progress timestamps are intentionally absent."""
+    encoded = json.dumps(summary, ensure_ascii=True, sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
 
 
 def ready_dispatch_signature(
