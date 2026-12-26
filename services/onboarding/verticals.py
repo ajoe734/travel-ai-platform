@@ -546,6 +546,276 @@ def _extract_registered_source_cues(
     return tuple(cues)
 
 
+def _apply_description_or_drafter(
+    *,
+    vertical_key: str,
+    description: str,
+    applicable_sources: Sequence[Any],
+    drafter: Callable[..., Mapping[str, Any]] | None,
+    on_cue: Callable[[str, str, BasisSourceKind, str, str], None],
+    on_conflict: Callable[[str, str, tuple[str, ...], str], None],
+) -> str | None:
+    """解析商家說明或呼叫注入之 drafter，套用完整防護欄後回傳建議容量模型。"""
+    proposed_capacity: str | None = None
+    if drafter is not None:
+        output = drafter(vertical_key=vertical_key, description=description, sources=applicable_sources)
+        if not isinstance(output, Mapping):
+            raise ValueError("業態草案產生器必須回傳物件")
+        forbidden_present = sorted(_FORBIDDEN_DRAFTER_KEYS & set(output.keys()))
+        if forbidden_present:
+            on_conflict(
+                vertical_key,
+                "FORBIDDEN_MODEL_FIELD",
+                ("model_draft",),
+                "模型草案不可包含授權、價格、名額或政策結論：" + ", ".join(forbidden_present),
+            )
+        raw_model = output.get("capacity_model")
+        if raw_model is not None:
+            if isinstance(raw_model, str) and raw_model in SUPPORTED_CAPACITY_MODELS:
+                proposed_capacity = raw_model
+            else:
+                on_conflict(
+                    vertical_key,
+                    "UNSUPPORTED_CAPACITY_MODEL",
+                    ("model_draft",),
+                    f"模型建議的容量模型不在支援清單內：{raw_model!r}",
+                )
+        raw_items = output.get("items", ())
+        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
+            raise ValueError("業態草案 items 必須為序列")
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                raise ValueError("業態草案項目必須為物件")
+            f = item.get("field")
+            cat = item.get("category")
+            ev = item.get("evidence_ref")
+            rat = item.get("rationale")
+            if not isinstance(f, str) or not f.strip():
+                continue
+            if not isinstance(ev, str) or not ev.strip() or not isinstance(rat, str) or not rat.strip():
+                on_conflict(
+                    f.strip(),
+                    "MISSING_EVIDENCE",
+                    ("model_draft",),
+                    "模型草案項目缺少依據或理由，未自動採用",
+                )
+                continue
+            raw_kind = item.get("source_kind", BasisSourceKind.MODEL_DRAFT.value)
+            if raw_kind == BasisSourceKind.BUILTIN_CATALOG.value:
+                on_conflict(
+                    f.strip(),
+                    "FORBIDDEN_MODEL_FIELD",
+                    ("model_draft",),
+                    "模型草案不可偽稱內建業態依據",
+                )
+                kind = BasisSourceKind.MODEL_DRAFT
+            else:
+                try:
+                    kind = BasisSourceKind(raw_kind)
+                except ValueError:
+                    on_conflict(
+                        f.strip(),
+                        "INVALID_SOURCE_KIND",
+                        ("model_draft",),
+                        f"不合法的依據來源類型：{raw_kind!r}",
+                    )
+                    continue
+            cat_str = str(cat) if cat is not None else ""
+            if kind == BasisSourceKind.REGISTERED_SOURCE:
+                if cat_str not in ("document", "live"):
+                    on_conflict(
+                        f.strip(),
+                        "INVALID_CATEGORY",
+                        (ev.strip(),),
+                        f"不合法的分類：{cat_str}",
+                    )
+                    continue
+                ok, err = _verify_registered_source_evidence(
+                    f.strip(), cat_str, ev.strip(), applicable_sources
+                )
+                if not ok:
+                    on_conflict(
+                        f.strip(),
+                        "UNVERIFIED_SOURCE_BASIS",
+                        ("model_draft",),
+                        f"模型草案宣稱已登記來源 {ev.strip()}，但{err}，未標記為已登記來源",
+                    )
+                    continue
+            elif kind == BasisSourceKind.COMMON_DEFAULT:
+                if f.strip() not in COMMON_FIELDS or ev.strip() != "common:v1":
+                    on_conflict(
+                        f.strip(),
+                        "UNVERIFIED_SOURCE_BASIS",
+                        ("model_draft",),
+                        "模型草案不可對非共通項目偽稱共通依據",
+                    )
+                    continue
+            elif kind == BasisSourceKind.MERCHANT_DESCRIPTION:
+                if not description.strip():
+                    on_conflict(
+                        f.strip(),
+                        "UNVERIFIED_SOURCE_BASIS",
+                        ("model_draft",),
+                        "模型草案宣稱商家說明依據，但未提供商家說明，未自動採用",
+                    )
+                    continue
+            on_cue(f.strip(), cat_str, kind, ev.strip(), rat.strip())
+        for raw_conflict in output.get("conflicts", ()):
+            if not isinstance(raw_conflict, Mapping):
+                continue
+            cf = raw_conflict.get("field")
+            cr = raw_conflict.get("reason")
+            cd = raw_conflict.get("detail")
+            cevs = raw_conflict.get("evidence_refs", ())
+            if (
+                all(isinstance(v, str) and v.strip() for v in (cf, cr, cd))
+                and isinstance(cevs, Sequence)
+                and not isinstance(cevs, (str, bytes))
+                and cevs
+                and all(isinstance(e, str) and e.strip() for e in cevs)
+            ):
+                on_conflict(cf.strip(), cr.strip(), tuple(e.strip() for e in cevs), cd.strip())
+    else:
+        for item in _extract_description_items(description):
+            on_cue(
+                item["field"],
+                item["category"],
+                BasisSourceKind(item["source_kind"]),
+                item["evidence_ref"],
+                item["rationale"],
+            )
+    return proposed_capacity
+
+
+def _merge_description_into_state(
+    *,
+    vertical_key: str,
+    description: str,
+    applicable_sources: Sequence[Any],
+    drafter: Callable[..., Mapping[str, Any]] | None,
+    doc_fields: set[str],
+    live_fields: set[str],
+    basis_list: list[FieldBasis],
+    seen_basis: set[tuple[str, str, BasisSourceKind, str]],
+    conflicts: list[DraftConflict],
+    seen_conflicts: set[tuple[str, str, tuple[str, ...]]],
+    capacity_model: str | None,
+    capacity_conflict_existing_ref: str,
+) -> tuple[bool, str | None]:
+    """將非空商家說明或注入 drafter 併入既有 DRAFT 狀態，保守保留即時分類與既有容量模型。"""
+    if not isinstance(description, str):
+        raise ValueError("商家說明必須為文字")
+    if not description.strip():
+        return False, capacity_model
+
+    changed = False
+
+    def add_basis(entry: FieldBasis) -> None:
+        nonlocal changed
+        key = _basis_identity(entry)
+        if key not in seen_basis:
+            seen_basis.add(key)
+            basis_list.append(entry)
+            changed = True
+
+    def add_conflict(field: str, reason: str, evidence_refs: tuple[str, ...], detail: str) -> None:
+        nonlocal changed
+        refs = tuple(sorted(set(evidence_refs)))
+        key = (field, reason, refs)
+        if key not in seen_conflicts:
+            seen_conflicts.add(key)
+            conflicts.append(DraftConflict(field, reason, refs, detail))
+            changed = True
+
+    def has_category_conflict(field: str, evidence_ref: str) -> bool:
+        return any(
+            c.field == field and c.reason == "CONFLICTING_CATEGORY" and evidence_ref in c.evidence_refs
+            for c in conflicts
+        )
+
+    def on_cue(
+        field: str,
+        category: str,
+        source_kind: BasisSourceKind,
+        evidence_ref: str,
+        rationale: str,
+    ) -> None:
+        nonlocal changed
+        if not all(isinstance(v, str) and v.strip() for v in (field, category, evidence_ref, rationale)):
+            return
+        field = field.strip()
+        if field == "*":
+            return
+        if category not in ("document", "live"):
+            add_conflict(field, "INVALID_CATEGORY", (evidence_ref,), f"不合法的分類：{category}")
+            return
+        if category == "document" and field in NEVER_DOCUMENT_FIELDS:
+            add_conflict(
+                field,
+                "LIVE_FIELD_CANNOT_BE_DOCUMENT",
+                (evidence_ref,),
+                "即時或交易欄位不可降級為文件回答，已保留為即時欄位",
+            )
+            category = "live"
+        if field in COMMON_FIELDS:
+            add_basis(FieldBasis(field, category, source_kind, evidence_ref, rationale))
+            return
+        if category == "document":
+            if field in live_fields:
+                if not has_category_conflict(field, evidence_ref):
+                    ev_refs = tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == field)}))
+                    add_conflict(
+                        field,
+                        "CONFLICTING_CATEGORY",
+                        ev_refs,
+                        "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
+                    )
+                add_basis(FieldBasis(field, "live", source_kind, evidence_ref, rationale))
+                return
+            if field not in doc_fields:
+                doc_fields.add(field)
+                changed = True
+            add_basis(FieldBasis(field, "document", source_kind, evidence_ref, rationale))
+        else:
+            if field in doc_fields:
+                doc_fields.discard(field)
+                live_fields.add(field)
+                if not has_category_conflict(field, evidence_ref):
+                    ev_refs = tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == field)}))
+                    add_conflict(
+                        field,
+                        "CONFLICTING_CATEGORY",
+                        ev_refs,
+                        "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
+                    )
+                changed = True
+            elif field not in live_fields:
+                live_fields.add(field)
+                changed = True
+            add_basis(FieldBasis(field, "live", source_kind, evidence_ref, rationale))
+
+    proposed_capacity = _apply_description_or_drafter(
+        vertical_key=vertical_key,
+        description=description,
+        applicable_sources=applicable_sources,
+        drafter=drafter,
+        on_cue=on_cue,
+        on_conflict=add_conflict,
+    )
+    if proposed_capacity is not None:
+        if capacity_model is None:
+            capacity_model = proposed_capacity
+            changed = True
+        elif proposed_capacity != capacity_model:
+            add_conflict(
+                vertical_key,
+                "CONFLICTING_CAPACITY_MODEL",
+                (capacity_conflict_existing_ref, "model_draft"),
+                f"模型草案容量模型（{proposed_capacity}）與既有設定（{capacity_model}）衝突，已保留既有容量模型",
+            )
+    return changed, capacity_model
+
+
 def draft_vertical_config(
     *,
     scope: Scope,
@@ -633,134 +903,14 @@ def draft_vertical_config(
             )
 
     # 2. Drafter (fake/real model) or deterministic description cue extractor.
-    proposed_capacity: str | None = None
-    if drafter is not None:
-        output = drafter(vertical_key=vertical_key, description=description, sources=applicable_sources)
-        if not isinstance(output, Mapping):
-            raise ValueError("業態草案產生器必須回傳物件")
-        forbidden_present = sorted(_FORBIDDEN_DRAFTER_KEYS & set(output.keys()))
-        if forbidden_present:
-            add_conflict(
-                vertical_key,
-                "FORBIDDEN_MODEL_FIELD",
-                ("model_draft",),
-                "模型草案不可包含授權、價格、名額或政策結論：" + ", ".join(forbidden_present),
-            )
-        raw_model = output.get("capacity_model")
-        if raw_model is not None:
-            if isinstance(raw_model, str) and raw_model in SUPPORTED_CAPACITY_MODELS:
-                proposed_capacity = raw_model
-            else:
-                add_conflict(
-                    vertical_key,
-                    "UNSUPPORTED_CAPACITY_MODEL",
-                    ("model_draft",),
-                    f"模型建議的容量模型不在支援清單內：{raw_model!r}",
-                )
-        raw_items = output.get("items", ())
-        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes)):
-            raise ValueError("業態草案 items 必須為序列")
-        for item in raw_items:
-            if not isinstance(item, Mapping):
-                raise ValueError("業態草案項目必須為物件")
-            f = item.get("field")
-            cat = item.get("category")
-            ev = item.get("evidence_ref")
-            rat = item.get("rationale")
-            if not isinstance(f, str) or not f.strip():
-                continue
-            if not isinstance(ev, str) or not ev.strip() or not isinstance(rat, str) or not rat.strip():
-                add_conflict(
-                    f.strip(),
-                    "MISSING_EVIDENCE",
-                    ("model_draft",),
-                    "模型草案項目缺少依據或理由，未自動採用",
-                )
-                continue
-            raw_kind = item.get("source_kind", BasisSourceKind.MODEL_DRAFT.value)
-            if raw_kind == BasisSourceKind.BUILTIN_CATALOG.value:
-                add_conflict(
-                    f.strip(),
-                    "FORBIDDEN_MODEL_FIELD",
-                    ("model_draft",),
-                    "模型草案不可偽稱內建業態依據",
-                )
-                kind = BasisSourceKind.MODEL_DRAFT
-            else:
-                try:
-                    kind = BasisSourceKind(raw_kind)
-                except ValueError:
-                    add_conflict(
-                        f.strip(),
-                        "INVALID_SOURCE_KIND",
-                        ("model_draft",),
-                        f"不合法的依據來源類型：{raw_kind!r}",
-                    )
-                    continue
-            cat_str = str(cat) if cat is not None else ""
-            if kind == BasisSourceKind.REGISTERED_SOURCE:
-                if cat_str not in ("document", "live"):
-                    add_conflict(
-                        f.strip(),
-                        "INVALID_CATEGORY",
-                        (ev.strip(),),
-                        f"不合法的分類：{cat_str}",
-                    )
-                    continue
-                ok, err = _verify_registered_source_evidence(
-                    f.strip(), cat_str, ev.strip(), applicable_sources
-                )
-                if not ok:
-                    add_conflict(
-                        f.strip(),
-                        "UNVERIFIED_SOURCE_BASIS",
-                        ("model_draft",),
-                        f"模型草案宣稱已登記來源 {ev.strip()}，但{err}，未標記為已登記來源",
-                    )
-                    continue
-            elif kind == BasisSourceKind.COMMON_DEFAULT:
-                if f.strip() not in COMMON_FIELDS or ev.strip() != "common:v1":
-                    add_conflict(
-                        f.strip(),
-                        "UNVERIFIED_SOURCE_BASIS",
-                        ("model_draft",),
-                        "模型草案不可對非共通項目偽稱共通依據",
-                    )
-                    continue
-            elif kind == BasisSourceKind.MERCHANT_DESCRIPTION:
-                if not description.strip():
-                    add_conflict(
-                        f.strip(),
-                        "UNVERIFIED_SOURCE_BASIS",
-                        ("model_draft",),
-                        "模型草案宣稱商家說明依據，但未提供商家說明，未自動採用",
-                    )
-                    continue
-            record_candidate(f.strip(), cat_str, kind, ev.strip(), rat.strip())
-        for raw_conflict in output.get("conflicts", ()):
-            if not isinstance(raw_conflict, Mapping):
-                continue
-            cf = raw_conflict.get("field")
-            cr = raw_conflict.get("reason")
-            cd = raw_conflict.get("detail")
-            cevs = raw_conflict.get("evidence_refs", ())
-            if (
-                all(isinstance(v, str) and v.strip() for v in (cf, cr, cd))
-                and isinstance(cevs, Sequence)
-                and not isinstance(cevs, (str, bytes))
-                and cevs
-                and all(isinstance(e, str) and e.strip() for e in cevs)
-            ):
-                add_conflict(cf.strip(), cr.strip(), tuple(e.strip() for e in cevs), cd.strip())
-    else:
-        for item in _extract_description_items(description):
-            record_candidate(
-                item["field"],
-                item["category"],
-                BasisSourceKind(item["source_kind"]),
-                item["evidence_ref"],
-                item["rationale"],
-            )
+    proposed_capacity = _apply_description_or_drafter(
+        vertical_key=vertical_key,
+        description=description,
+        applicable_sources=applicable_sources,
+        drafter=drafter,
+        on_cue=record_candidate,
+        on_conflict=add_conflict,
+    )
 
     # 3. Resolve category conflicts conservatively to live.
     doc_fields: list[str] = []
@@ -1033,12 +1183,16 @@ def normalize_supplied_vertical_draft(
     sources: Sequence[Any] = (),
     common_work: Sequence[str] = ("faq", "policy", "booking", "payment", "refund"),
     existing: VerticalConfig | None = None,
+    description: str = "",
+    drafter: Callable[..., Mapping[str, Any]] | None = None,
 ) -> VerticalConfig:
-    """驗證外部送入的自訂業態草案，保留既有權威草案與未決衝突並合併適用已登記來源。"""
+    """驗證外部送入的自訂業態草案，保留既有權威草案與未決衝突並合併適用已登記來源與本次商家說明。"""
     if not isinstance(scope, Scope):
         raise ValueError("商家範圍錯誤")
     if not isinstance(config, VerticalConfig):
         raise ValueError("需要業態設定物件")
+    if not isinstance(description, str):
+        raise ValueError("商家說明必須為文字")
     if config.is_builtin or config.owner_scope != scope:
         raise PermissionError("業態設定歸屬不符")
     if config.status != VerticalStatus.DRAFT:
@@ -1212,6 +1366,21 @@ def normalize_supplied_vertical_draft(
         include_non_read_operations=False,
     )
 
+    _, merged_capacity_model = _merge_description_into_state(
+        vertical_key=config.name,
+        description=description,
+        applicable_sources=applicable_sources,
+        drafter=drafter,
+        doc_fields=doc_fields,
+        live_fields=live_fields,
+        basis_list=basis_list,
+        seen_basis=seen_basis,
+        conflicts=conflicts,
+        seen_conflicts=seen_conflicts,
+        capacity_model=merged_capacity_model,
+        capacity_conflict_existing_ref="existing_draft" if existing is not None else "supplied_draft",
+    )
+
     allowed_basis_fields = doc_fields | live_fields | COMMON_FIELDS
     final_basis: list[FieldBasis] = []
     seen_final: set[tuple[str, str, BasisSourceKind, str]] = set()
@@ -1279,10 +1448,14 @@ def incorporate_sources_into_draft(
     sources: Sequence[Any],
     *,
     new_version: str,
+    description: str = "",
+    drafter: Callable[..., Mapping[str, Any]] | None = None,
 ) -> VerticalConfig | None:
-    """將一或多個已登記來源一次併入尚未確認的自訂業態草案；無實質變更時回傳 None。"""
+    """將已登記來源與本次商家說明併入尚未確認的自訂業態草案；無實質變更時回傳 None。"""
     if not isinstance(config, VerticalConfig):
         raise ValueError("需要業態設定物件")
+    if not isinstance(description, str):
+        raise ValueError("商家說明必須為文字")
     if config.status != VerticalStatus.DRAFT:
         return None
     applicable: list[Any] = []
@@ -1293,7 +1466,7 @@ def incorporate_sources_into_draft(
         if source_vertical is not None and source_vertical != config.name:
             continue
         applicable.append(source)
-    if not applicable:
+    if not applicable and not description.strip():
         return None
     _text(new_version)
     if new_version.strip() != new_version:
@@ -1316,6 +1489,21 @@ def incorporate_sources_into_draft(
         seen_conflicts=seen_conflicts,
         include_non_read_operations=False,
     )
+    desc_changed, merged_capacity_model = _merge_description_into_state(
+        vertical_key=config.name,
+        description=description,
+        applicable_sources=applicable,
+        drafter=drafter,
+        doc_fields=doc_fields,
+        live_fields=live_fields,
+        basis_list=basis_list,
+        seen_basis=seen_basis,
+        conflicts=conflicts,
+        seen_conflicts=seen_conflicts,
+        capacity_model=config.capacity_model,
+        capacity_conflict_existing_ref="existing_draft",
+    )
+    changed = changed or desc_changed
 
     if not changed:
         return None
@@ -1341,7 +1529,7 @@ def incorporate_sources_into_draft(
         live_fields=sorted_live,
         owner_scope=config.owner_scope,
         status=VerticalStatus.DRAFT,
-        capacity_model=config.capacity_model,
+        capacity_model=merged_capacity_model,
         basis=tuple(normalized_basis),
         conflicts=tuple(conflicts),
         promotion_requires_review=True,

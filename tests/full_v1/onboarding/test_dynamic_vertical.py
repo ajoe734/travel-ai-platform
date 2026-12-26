@@ -3490,6 +3490,253 @@ def test_start_with_vertical_configs_preserves_authority_and_merges_sources():
     assert api_atom.resume(ctx_atom, "B")["state"] == "EMPTY"
 
 
+def test_start_description_merges_in_draft_paths_and_blocks_unresolved_conflicts():
+    """Codex R10-1 regression: START 在 existing DRAFT 與 supplied_map 兩路皆納入本次商家說明與注入 drafter。"""
+    scope = Scope("shop", "shop")
+    supplied_deposit = draft_vertical_config(
+        scope=scope, vertical_key="bistro", description="押金"
+    ).config.to_dict()
 
+    # 1. Codex R10-1 四組完整對照與變體 + 解決衝突後確認 + 相同輸入冪等
+    cases = (
+        ("control", False, False, "v1", ["allergens"], "v2"),
+        ("variant1_existing", True, False, "v2", ["allergens", "private_room"], "v3"),
+        ("variant2_supplied", False, True, "v1", ["allergens", "deposit"], "v2"),
+        ("variant3_both", True, True, "v2", ["allergens", "deposit", "private_room"], "v3"),
+    )
+    for label, prior_a, with_supplied, exp_ver, exp_docs, exp_confirm_ver in cases:
+        ctx = _FakeCtx("shop")
+        api = Onboarding({})
+        if prior_a:
+            api.change(ctx, "A", 0, "START", services=["bistro"], description="包廂")
+        kwargs = dict(
+            services=["bistro"],
+            description="桌位、過敏原",
+            sources=[_src(scope, "guide", fields=("table_availability",), channel="B", vertical="bistro")],
+        )
+        if with_supplied:
+            kwargs["vertical_configs"] = [dict(supplied_deposit)]
+        api.change(ctx, "B", 0, "START", **kwargs)
+        view = api.resume(ctx, "B")
+        v = view["verticals"]["bistro"]
+        assert v["version"] == exp_ver, label
+        assert v["document_fields"] == exp_docs, label
+        assert v["live_fields"] == ["table_availability"], label
+        assert any(
+            c["field"] == "table_availability"
+            and c["reason"] == "CONFLICTING_CATEGORY"
+            and c["evidence_refs"] == ["merchant_description", "source:guide@v1"]
+            for c in v["conflicts"]
+        ), label
+        wb = view["work_basis"]
+        assert "allergens" in view["work"], label
+        assert "table_availability" in view["work"], label
+        assert {b["evidence_ref"] for b in wb["allergens"]} == {"merchant_description"}, label
+        assert {b["evidence_ref"] for b in wb["table_availability"]} == {
+            "merchant_description", "source:guide@v1"
+        }, label
+        if prior_a:
+            assert "private_room" in view["work"], label
+            assert {b["evidence_ref"] for b in wb["private_room"]} == {"merchant_description"}, label
+        if with_supplied:
+            assert "deposit" in view["work"], label
+            assert {b["evidence_ref"] for b in wb["deposit"]} == {"merchant_description"}, label
+
+        # 未解分類衝突時不可確認
+        with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+            api.change(ctx, "B", 1, "CONFIRM_VERTICAL", vertical="bistro")
+
+        # 相同輸入重送（渠道 C）須冪等不升版
+        if prior_a:
+            before_count = len(ctx.conn.verticals)
+            c_kwargs = dict(
+                services=["bistro"],
+                description="桌位、過敏原",
+                sources=[_src(scope, "guide", fields=("table_availability",), channel="C", vertical="bistro")],
+            )
+            if with_supplied:
+                c_kwargs["vertical_configs"] = [dict(supplied_deposit)]
+            api.change(ctx, "C", 0, "START", **c_kwargs)
+            v_c = api.resume(ctx, "C")["verticals"]["bistro"]
+            assert len(ctx.conn.verticals) == before_count, label
+            assert v_c == v, label
+
+        # 解決衝突後可正常確認且保留即時分類與既有文件欄位
+        res = api.change(
+            ctx, "B", 1, "CONFIRM_VERTICAL", vertical="bistro", resolved_conflicts=["table_availability"]
+        )
+        assert res["detail"]["version"] == exp_confirm_ver, label
+        assert res["detail"]["status"] == "CONFIRMED", label
+        confirmed = api.resume(ctx, "B")["verticals"]["bistro"]
+        assert confirmed["status"] == "CONFIRMED", label
+        assert confirmed["live_fields"] == ["table_availability"], label
+        assert confirmed["document_fields"] == exp_docs, label
+        assert confirmed["conflicts"] == [], label
+
+    # 2. 空說明／純空白說明在 DRAFT 合併路徑不升版、不呼叫注入 drafter
+    calls = []
+
+    def tracking_drafter(*, vertical_key, description, sources):
+        calls.append((vertical_key, description, tuple(s.ref for s in sources)))
+        return {"items": []}
+
+    ctx_empty = _FakeCtx("shop")
+    api_empty = Onboarding({}, vertical_drafter=tracking_drafter)
+    api_empty.change(ctx_empty, "A", 0, "START", services=["bistro"], description="包廂")
+    assert len(calls) == 1
+    calls.clear()
+    base_count = len(ctx_empty.conn.verticals)
+    api_empty.change(ctx_empty, "B", 0, "START", services=["bistro"], description="", sources=[])
+    assert api_empty.resume(ctx_empty, "B")["verticals"]["bistro"]["version"] == "v1"
+    api_empty.change(ctx_empty, "C", 0, "START", services=["bistro"], description="   ", sources=[])
+    assert api_empty.resume(ctx_empty, "C")["verticals"]["bistro"]["version"] == "v1"
+    api_empty.change(
+        ctx_empty, "D", 0, "START", services=["bistro"], description="", sources=[],
+        vertical_configs=[dict(supplied_deposit)],
+    )
+    assert calls == []
+    assert len(ctx_empty.conn.verticals) == base_count + 1  # 僅 D 加入 deposit 升版一次
+
+    # 3. 已確認設定不被新 description 或來源覆寫
+    ctx_conf = _FakeCtx("shop")
+    api_conf = Onboarding({})
+    api_conf.change(ctx_conf, "A", 0, "START", services=["bistro"], description="包廂")
+    api_conf.change(ctx_conf, "A", 1, "CONFIRM_VERTICAL", vertical="bistro")
+    before_conf = api_conf.resume(ctx_conf, "A")["verticals"]["bistro"]
+    assert before_conf["status"] == "CONFIRMED"
+    assert before_conf["version"] == "v2"
+    api_conf.change(
+        ctx_conf, "B", 0, "START",
+        services=["bistro"],
+        description="桌位、過敏原",
+        sources=[_src(scope, "guide", fields=("table_availability",), channel="B", vertical="bistro")],
+    )
+    after_conf = api_conf.resume(ctx_conf, "B")["verticals"]["bistro"]
+    assert after_conf == before_conf
+    with pytest.raises(ValueError, match="業態設定已確認"):
+        api_conf.change(
+            ctx_conf, "C", 0, "START",
+            services=["bistro"],
+            description="桌位、過敏原",
+            vertical_configs=[dict(supplied_deposit)],
+        )
+
+    # 4. 純說明合併（無來源）：保留包廂、新增過敏原（文件）與桌位（即時）
+    ctx_desc_only = _FakeCtx("shop")
+    api_desc_only = Onboarding({})
+    api_desc_only.change(ctx_desc_only, "A", 0, "START", services=["bistro"], description="包廂")
+    api_desc_only.change(
+        ctx_desc_only, "B", 0, "START", services=["bistro"], description="桌位、過敏原", sources=[]
+    )
+    v_do = api_desc_only.resume(ctx_desc_only, "B")["verticals"]["bistro"]
+    assert v_do["version"] == "v2"
+    assert v_do["document_fields"] == ["allergens", "private_room"]
+    assert v_do["live_fields"] == ["table_availability"]
+
+    # 5. 注入 vertical_drafter 於 existing DRAFT 與 supplied_map 兩路皆套用完整防護欄
+    drafter_calls = []
+
+    def guarded_drafter(*, vertical_key, description, sources):
+        drafter_calls.append((vertical_key, description, tuple(s.ref for s in sources)))
+        if "conflict_check" in description:
+            return {
+                "authorized": True,  # 應觸發 FORBIDDEN_MODEL_FIELD
+                "capacity_model": "ROOM_NIGHT",  # 與既有 TIMESLOT 衝突
+                "items": [
+                    {
+                        "field": "private_room",
+                        "category": "live",
+                        "source_kind": "MODEL_DRAFT",
+                        "evidence_ref": "model_draft",
+                        "rationale": "改判即時",
+                    },
+                    {
+                        "field": "price",
+                        "category": "document",
+                        "source_kind": "MODEL_DRAFT",
+                        "evidence_ref": "model_draft",
+                        "rationale": "誤標文件",
+                    },
+                    {
+                        "field": "booking",
+                        "category": "document",
+                        "source_kind": "MODEL_DRAFT",
+                        "evidence_ref": "model_draft",
+                        "rationale": "誤標文件",
+                    },
+                ],
+            }
+        return {
+            "capacity_model": "TIMESLOT",
+            "items": [
+                {
+                    "field": "private_room",
+                    "category": "document",
+                    "source_kind": "MERCHANT_DESCRIPTION",
+                    "evidence_ref": "merchant_description",
+                    "rationale": "商家說明提及包廂規則",
+                }
+            ],
+        }
+
+    ctx_dr1 = _FakeCtx("shop")
+    api_dr1 = Onboarding({}, vertical_drafter=guarded_drafter)
+    api_dr1.change(ctx_dr1, "A", 0, "START", services=["bistro"], description="包廂")
+    api_dr1.change(
+        ctx_dr1, "B", 0, "START",
+        services=["bistro"],
+        description="conflict_check",
+        sources=[_src(scope, "menu", fields=("allergens",), channel="B", vertical="bistro")],
+    )
+    v_dr1 = api_dr1.resume(ctx_dr1, "B")["verticals"]["bistro"]
+    assert drafter_calls[-1] == ("bistro", "conflict_check", ("menu",))
+    assert v_dr1["capacity_model"] == "TIMESLOT"
+    assert v_dr1["document_fields"] == ["allergens"]
+    assert v_dr1["live_fields"] == ["price", "private_room"]
+    assert "booking" not in v_dr1["clarification_fields"]
+    dr1_reasons = {(c["field"], c["reason"]) for c in v_dr1["conflicts"]}
+    assert ("bistro", "FORBIDDEN_MODEL_FIELD") in dr1_reasons
+    assert ("bistro", "CONFLICTING_CAPACITY_MODEL") in dr1_reasons
+    assert ("private_room", "CONFLICTING_CATEGORY") in dr1_reasons
+    assert ("price", "LIVE_FIELD_CANNOT_BE_DOCUMENT") in dr1_reasons
+    assert ("booking", "LIVE_FIELD_CANNOT_BE_DOCUMENT") in dr1_reasons
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api_dr1.change(ctx_dr1, "B", 1, "CONFIRM_VERTICAL", vertical="bistro")
+
+    drafter_calls.clear()
+    ctx_dr2 = _FakeCtx("shop")
+    api_dr2 = Onboarding({}, vertical_drafter=guarded_drafter)
+    supplied_with_model = dict(supplied_deposit, capacity_model="TIMESLOT")
+    api_dr2.change(
+        ctx_dr2, "B", 0, "START",
+        services=["bistro"],
+        description="conflict_check",
+        sources=[_src(scope, "menu", fields=("allergens", "private_room"), channel="B", vertical="bistro")],
+        vertical_configs=[supplied_with_model],
+    )
+    v_dr2 = api_dr2.resume(ctx_dr2, "B")["verticals"]["bistro"]
+    assert drafter_calls[-1] == ("bistro", "conflict_check", ("menu",))
+    assert v_dr2["capacity_model"] == "TIMESLOT"
+    assert v_dr2["document_fields"] == ["allergens", "deposit"]
+    assert v_dr2["live_fields"] == ["price", "private_room"]
+    dr2_reasons = {(c["field"], c["reason"]) for c in v_dr2["conflicts"]}
+    assert ("bistro", "FORBIDDEN_MODEL_FIELD") in dr2_reasons
+    assert ("bistro", "CONFLICTING_CAPACITY_MODEL") in dr2_reasons
+    assert ("private_room", "CONFLICTING_CATEGORY") in dr2_reasons
+    assert ("price", "LIVE_FIELD_CANNOT_BE_DOCUMENT") in dr2_reasons
+    assert ("booking", "LIVE_FIELD_CANNOT_BE_DOCUMENT") in dr2_reasons
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api_dr2.change(ctx_dr2, "B", 1, "CONFIRM_VERTICAL", vertical="bistro")
+
+    # 6. 非法 description 型別須拋 ValueError 且零寫入
+    for bad_desc in (None, 123):
+        conn_bad = _InMemoryConn()
+        ctx_bad = _FakeCtx("shop", conn=conn_bad)
+        api_bad = Onboarding({})
+        with pytest.raises(ValueError, match="商家說明必須為文字"):
+            api_bad.change(ctx_bad, "B", 0, "START", services=["bistro"], description=bad_desc)
+        assert conn_bad.verticals == []
+        assert conn_bad.revisions == []
+        assert api_bad.resume(ctx_bad, "B")["state"] == "EMPTY"
 
 

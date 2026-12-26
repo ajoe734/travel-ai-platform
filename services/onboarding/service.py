@@ -978,6 +978,8 @@ class Onboarding:
             else:
                 scope = Scope(ctx.tenant, ctx.tenant)
                 description = args.get("description", "")
+                if not isinstance(description, str):
+                    raise ValueError("商家說明必須為文字")
                 supplied_raw = args.get("vertical_configs", ())
                 now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
                 registry = _load_registered_sources(ctx, channel, self.connectors, self.source_resolver, now)
@@ -1031,6 +1033,8 @@ class Onboarding:
                             sources=svc_sources,
                             common_work=common_work,
                             existing=existing,
+                            description=description,
+                            drafter=self.vertical_drafter,
                         )
                         if existing is None or cfg != existing:
                             pending_saves.append((version_no, cfg))
@@ -1039,9 +1043,13 @@ class Onboarding:
                     elif existing is not None:
                         merged = (
                             incorporate_sources_into_draft(
-                                existing, svc_sources, new_version=f"v{latest_ver + 1}"
+                                existing,
+                                svc_sources,
+                                new_version=f"v{latest_ver + 1}",
+                                description=description,
+                                drafter=self.vertical_drafter,
                             )
-                            if existing.status == VerticalStatus.DRAFT and svc_sources
+                            if existing.status == VerticalStatus.DRAFT and (svc_sources or description.strip())
                             else None
                         )
                         if merged is not None:
