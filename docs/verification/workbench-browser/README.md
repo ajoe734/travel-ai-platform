@@ -3,7 +3,8 @@
 任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
 `VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）、`VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
 租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）、`VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼）、
-`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）與 `VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出），原卡 `VOICE-E2E-TRAVEL-01`。
+`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）、`VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出）與
+`VOICE-E2E-TRAVEL-01-DEV-71`（訂位與退款決定），原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
@@ -16,6 +17,82 @@
 這份結果不是實機、輔助科技、正式環境、真實渠道或 Google 設計審查，**不得登錄為 `real_channels`、
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
+
+## 必要處理事項與訂位、退款決定（DEV-71）
+
+- 商家在 320 px 寬的手機畫面可看到待決定的訂位與退款，閱讀原因、證據摘要、影響、金額與期限後選擇決定。
+- 送出內容綁定畫面上的版本。過期、內容變更、他人已處理或撤權時，伺服器拒絕且不寫入，畫面顯示目前狀態。
+- 連點四下、四個請求同時送出或回應中斷後查核，都只成立一筆決定。
+- **畫面待設計審查。** 視覺稿尚未交付，沿用 Thread 畫面的樣式。
+
+### 沿用的核准流程
+
+| 決定 | 既有決策 | 送出後 |
+| --- | --- | --- |
+| 訂位 | `BOOKING_APPROVAL`，旅客同意報價後建立。讀取與核准沿用 `bookings/{work}/challenge`、`approve` | 建立一筆訂位任務，由 worker 送出並查核 |
+| 退款 | `AFTERCARE_EXCEPTION`，試算超出自動退款上限時由售後服務建立。先前沒有入口可以決定 | 仍須旅客確認，再由售後服務重新核對並執行 |
+
+- 核准、拒絕、確認 nonce、冪等與撤回都呼叫既有的 `approval_repository` 與 `PostgresAuthorizationRepository`，
+  沒有新增資料表或核准規則。`services/application/decisions.py` 只負責讀取與投影。
+- 新增的入口是 `GET /v1/decisions` 與 `POST /v1/refunds/{preview}/decide`，契約見
+  [應用層說明](../../../specs/full_v1/application/README.md)。
+- 訂位只有核准一個選項，與既有決策相同。不核准就不送出，到期失效。
+
+### 修正前後
+
+新案例併入既有編號，必要清單與工作流程沒有修改。
+
+| 項目 | 基準（只加測試） | 產品碼 |
+| --- | --- | --- |
+| 完整 SHA | `a7df2dbb3614d271cbcfa4fac07d4aea5d69c2fe` | `903359b8accbae0f91c1341b4161efbf4238323b` |
+| 瀏覽器執行 | [51970069307](https://github.com/ajoe734/travel-ai-platform/actions/runs/51970069307)，失敗 | [51978454341](https://github.com/ajoe734/travel-ai-platform/actions/runs/51978454341)，成功 |
+| 合成 API 63 筆 | 通過 27、失敗 36、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 桌面 78 筆 | 通過 60、失敗 18、略過 0 | 通過 78、失敗 0、略過 0 |
+| 正式 API 觸控 18 筆 | 通過 15、失敗 3、略過 0 | 通過 18、失敗 0、略過 0 |
+| Repository validation | [51970069397](https://github.com/ajoe734/travel-ai-platform/actions/runs/51970069397)，失敗。資料庫測試 1511 通過、19 失敗，失敗都在 `test_decisions_http.py` | [51978454322](https://github.com/ajoe734/travel-ai-platform/actions/runs/51978454322)，成功。資料庫測試 1530 通過，其他 pytest 7534 通過，都是 0 失敗 |
+| 決定的 Node 測試 7 筆，本機 | 通過 0、失敗 7 | 通過 7、失敗 0 |
+
+- 交審的候選在 `903359b8` 之後只加入本節，產品碼與測試相同。候選的執行編號列在 PR。
+- 基準的產品碼與起點 `2926671d` 相同。基準的瀏覽器失敗案例在三種瀏覽器一致：合成的 KB-01、RWD、ZOOM、AUDIO-03、
+  NEG-01、03、04、05，以及正式 API 的 FLOW-01、CUT-REPLY、STATE-01、REVOKE-WRITE、REVOKE-READ、SHAPE-01、TOUCH-FLOW。
+- 基準的 `validate` 停在套件盤點，因為新測試引用了當時還不存在的模組，沒有執行到後面的測試，不列為行為重現。
+
+先前的產品碼有四項失敗，都已處理。前三項出自 `10d2d337bceb3d05b513a7d597364149750e1c79`，第四項出自
+`f080cd7ee80216c3772876f3cd84173759e35d3d`：
+
+| 失敗 | 原因 | 處理 |
+| --- | --- | --- |
+| `test_revoked_or_unauthorized_actor_cannot_decide[refund]` | **產品缺陷。** 重算退款內容時沿用店長的執行權限，一般成員看到的是「內容已變更」。送出仍為 403 | 重算只比對內容，能否決定另由店長權限判斷。過期與變更情境也補上一般成員的核對 |
+| 固定版反例 `test_workbench_counterexamples[fixed]` | 7 個新的 Node 案例放在會於固定版重跑的測試檔，改變了固定版的失敗數。固定版沒有這個功能，不算反例 | 改放獨立的 `workbench_decisions.test.mjs`，原檔還原 |
+| KB-01，Chromium 與 WebKit（61／63） | 測試假設往回 Tab 會到第一個選項。群組還沒選擇時，這兩種瀏覽器到不了第一項 | 只改測試，進入群組後以方向鍵移動。[執行紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/51970089632) |
+| KB-01，WebKit（62／63） | **產品缺陷。** 以方向鍵移動選項後，焦點樣式的變動像素為 0，看不到停在哪一項 | 單選鈕在 `:focus` 時一律畫出外框。[執行紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/51976071561) |
+
+### 驗收對照
+
+| 驗收項 | 證據 | 結果 |
+| --- | --- | --- |
+| 手機寬度看原因與證據摘要，完成兩種決定，附修正前後 | RWD-320、RWD-390、TOUCH-FLOW、FLOW-01 與上表 | 通過 |
+| 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide` | 通過 |
+| 重複送出只受理一次 | TOUCH-FLOW、CUT-REPLY、NEG-01、NEG-05。`test_parallel_submissions_accept_only_one`、`test_decision_is_recorded_once_and_replay_returns_the_same_receipt` | 通過 |
+| 鍵盤、縮放與無音訊，三種瀏覽器 | KB-01、ZOOM-100、200、400、AUDIO-03 | 通過 |
+| 沿用既有核准流程 | 上節。`test_approved_refund_still_needs_the_traveler_and_runs_once`、`test_withdrawn_authority_stops_the_refund_after_traveler_consent`、`test_automatic_refund_keeps_the_original_flow` | 通過 |
+| 同一候選的 CI 與獨立審查 | PR | 交審後執行 |
+
+### 模擬與未執行的範圍
+
+| 範圍 | 狀態 |
+| --- | --- |
+| 正式 `Application`、核准與售後服務、migration 與 PostgreSQL 16 | 已執行，資料庫是拋棄式 |
+| 供應商、收款與退款 | 合成，沒有真實付款、退款或訂位 |
+| 期限經過、撤權與角色異動 | 由管理連線改寫紀錄模擬 |
+| 手機寬度、觸控與縮放 | 瀏覽器模擬，不是實體手機 |
+| 實體手機、輔助科技、真實渠道、正式環境與 Google 設計審查 | **未執行**，由原卡 `VOICE-E2E-TRAVEL-01` 驗收。本節不得登錄為 V1-AT-047 或 V1-AT-060 |
+
+### 仍存在的限制
+
+- 退款要超出自動上限才需要決定。隔離環境須以 `FV1_DEV_REFUND_LIMIT` 調低上限，實機測試前 serve 與 tick 都要設定同一個值。
+- 沒有組裝案件服務的入口，清單顯示尚未接通，不會顯示成沒有待辦。
+- 金額以最小單位顯示，與既有畫面相同，沒有換算。
 
 ## 重點原位置與誤登出（DEV-66）
 
