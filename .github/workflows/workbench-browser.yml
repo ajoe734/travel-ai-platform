@@ -59,8 +59,11 @@ jobs:
           cat > "$RUNNER_TEMP/gate.mjs" <<'EOF'
           import { readFileSync } from 'node:fs';
           const list = name => process.env[name].split(/\s+/).filter(Boolean);
-          const browsers = list('REQUIRED_BROWSERS'), cases = list('REQUIRED_CASES');
-          const required = browsers.flatMap(browser => cases.map(id => `${browser} ${id}`));
+          // 觸控案例只在 workbench-api-browser 執行，專案名稱是瀏覽器名稱加 -touch。
+          const touch = process.env.REQUIRED_TOUCH_CASES ? list('REQUIRED_TOUCH_CASES') : [];
+          const projects = list('REQUIRED_BROWSERS').flatMap(browser => [[browser, list('REQUIRED_CASES')], [`${browser}-touch`, touch]])
+            .filter(([, cases]) => cases.length);
+          const required = projects.flatMap(([project, cases]) => cases.map(id => `${project} ${id}`));
           const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
           const seen = [];
           const walk = suite => {
@@ -83,9 +86,9 @@ jobs:
           }
           const { expected, unexpected, flaky, skipped } = report.stats;
           console.log(`必要 ${required.length}，通過 ${expected}，失敗 ${unexpected}，不穩定 ${flaky}，略過 ${skipped}`);
-          for (const browser of browsers) {
-            const passed = seen.filter(test => test.key.startsWith(`${browser} `) && test.status === '通過').length;
-            console.log(`- ${browser}：通過 ${passed}／${cases.length}`);
+          for (const [project, cases] of projects) {
+            const passed = seen.filter(test => test.key.startsWith(`${project} `) && test.status === '通過').length;
+            console.log(`- ${project}：通過 ${passed}／${cases.length}`);
           }
           for (const { key, status } of seen) console.log(`- ${key}: ${status}`);
           for (const { key, annotations } of seen) for (const a of annotations) console.log(`- ${key} ${a.type}: ${a.description}`);
@@ -186,6 +189,8 @@ jobs:
         LOST-TRANSFER LATE-TRANSFER RETRY-TRANSFER HALF-TRANSFER DOUBT-TRANSFER RACE-01
         STATE-01 MOVED-TAKEOVER MOVED-RETURN TRANSFER-BUSY TRANSFER-OWNED TENANT-01
         REVOKE-WRITE REVOKE-READ REVOKE-SESSION SCOPE-01 SHAPE-01
+      # 窄螢幕觸控案例，每種瀏覽器都要在自己的 -touch 專案通過。
+      REQUIRED_TOUCH_CASES: TOUCH-ENV TOUCH-FLOW TOUCH-CUT TOUCH-LOST TOUCH-LATE TOUCH-AGAIN
     steps:
       - *checkout
       - *browsers
@@ -205,20 +210,20 @@ jobs:
           }
           gate="$RUNNER_TEMP/gate.mjs" results=api-test-results/results.json
           run() { npm run --silent test:api -- "$@"; }
-          # 改寫 webkit 那一筆真實結果，其他瀏覽器維持通過。
+          # 改寫 webkit（或 FORGE 指定的專案）那一筆真實結果，其他維持通過。
           forge() {
             node -e '
-              const fs = require("fs"), [status, runs, out] = process.argv.slice(1);
+              const fs = require("fs"), [status, runs, out, project] = process.argv.slice(1);
               const report = JSON.parse(fs.readFileSync("api-test-results/results.json"));
-              const walk = s => { (s.specs ?? []).forEach(x => x.tests.filter(t => t.projectName === "webkit").forEach(t => {
+              const walk = s => { (s.specs ?? []).forEach(x => x.tests.filter(t => t.projectName === project).forEach(t => {
                 t.status = status; t.results = runs.split(",").map(r => ({ ...t.results[0], status: r })); })); (s.suites ?? []).forEach(walk); };
               report.suites.forEach(walk);
-              fs.writeFileSync(out, JSON.stringify(report));' "$1" "$2" "$RUNNER_TEMP/forged.json"
+              fs.writeFileSync(out, JSON.stringify(report));' "$1" "$2" "$RUNNER_TEMP/forged.json" "${FORGE:-webkit}"
           }
           must_fail 'No tests found' run --grep NO_SUCH_CASE
           must_fail 'chromium SRC-01 有 0 筆結果' node "$gate" $results
           must_fail 'ENOENT' node "$gate" api-test-results/missing.json
-          export REQUIRED_CASES=SRC-01
+          export REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES=
           # 沒有資料庫時是失敗，不是略過。
           must_fail '只能使用本機的拋棄式 PostgreSQL' env ENG02_ADMIN_DATABASE_URL= npm run --silent test:api -- --grep SRC-01
           must_fail 'firefox SRC-01 狀態為 unexpected（failed）' node "$gate" $results
@@ -234,6 +239,30 @@ jobs:
           must_fail 'webkit SRC-01 狀態為 skipped（skipped）' node "$gate" "$RUNNER_TEMP/forged.json"
           forge flaky failed,passed
           must_fail 'webkit SRC-01 狀態為 flaky（failed、passed）' node "$gate" "$RUNNER_TEMP/forged.json"
+          # 桌面案例全部通過，但沒有執行觸控案例。
+          export REQUIRED_TOUCH_CASES=TOUCH-ENV
+          must_fail 'chromium-touch TOUCH-ENV 有 0 筆結果' node "$gate" $results
+          # 桌面與其他觸控專案都通過，只漏跑這一種瀏覽器的觸控。
+          for browser in $REQUIRED_BROWSERS; do
+            projects=(); for other in $REQUIRED_BROWSERS; do
+              projects+=(--project="$other"); [ "$other" = "$browser" ] || projects+=(--project="$other-touch")
+            done
+            run "${projects[@]}" --grep 'SRC-01|TOUCH-ENV'
+            must_fail "$browser-touch TOUCH-ENV 有 0 筆結果" node "$gate" $results
+          done
+          run --grep 'SRC-01|TOUCH-ENV' --repeat-each=2
+          must_fail 'webkit-touch TOUCH-ENV 有 2 筆結果' node "$gate" $results
+          run --grep 'SRC-01|TOUCH-ENV'
+          node "$gate" $results
+          must_fail 'webkit-touch TOUCH-CUT 有 0 筆結果' env REQUIRED_TOUCH_CASES='TOUCH-ENV TOUCH-CUT' node "$gate" $results
+          must_fail 'webkit-touch TOUCH-ENV 不在必要清單' env REQUIRED_TOUCH_CASES= node "$gate" $results
+          export FORGE=firefox-touch
+          forge skipped skipped
+          must_fail 'firefox-touch TOUCH-ENV 狀態為 skipped（skipped）' node "$gate" "$RUNNER_TEMP/forged.json"
+          forge unexpected failed
+          must_fail 'firefox-touch TOUCH-ENV 狀態為 unexpected（failed）' node "$gate" "$RUNNER_TEMP/forged.json"
+          forge flaky failed,passed
+          must_fail 'firefox-touch TOUCH-ENV 狀態為 flaky（failed、passed）' node "$gate" "$RUNNER_TEMP/forged.json"
       # 上一步失敗時仍執行，才看得到各案例的結果。工作本身仍為失敗。
       - name: Run API browser cases
         if: ${{ !cancelled() }}
