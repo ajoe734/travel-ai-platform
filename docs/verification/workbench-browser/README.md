@@ -72,12 +72,52 @@
 | KB-01，Chromium 與 WebKit（61／63） | 測試假設往回 Tab 會到第一個選項。群組還沒選擇時，這兩種瀏覽器到不了第一項 | 只改測試，進入群組後以方向鍵移動。[執行紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/51970089632) |
 | KB-01，WebKit（62／63） | **產品缺陷。** 以方向鍵移動選項後，焦點樣式的變動像素為 0，看不到停在哪一項 | 單選鈕在 `:focus` 時一律畫出外框。[執行紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/51976071561) |
 
+### 退修：候選 `8442205b`（Codex）
+
+基準 `3a27862edc9a3ed80823a8aef28fca1c4a44d7b3` 只在被退的候選上加測試，產品碼相同。修正版是
+`a9e377a5c1c4b780f99ebe478bce697ae1dba696`。兩者都由 PR 執行，資料庫是 hosted 的 PostgreSQL 16。
+下表的測試除另註明外都在 `tests/db/full_v1_application/test_decisions_http.py`，經正式 HTTP 入口送出。
+
+| 退修項目 | 修改 | 基準 | 修正版 |
+| --- | --- | --- | --- |
+| 1. 決策已不屬於原試算仍受理 | `refunds.bound()` 核對類型、工作、目標版本、雜湊、內容、送審角色、選項與期限。開啟、兩種決定、旅客確認與 worker 送出前都使用 | `test_refund_decision_must_still_belong_to_the_preview` 七種不符各兩個選項，14 筆失敗。工作、目標版本、角色、期限與選項不符時，同意回 `WAITING_CONSENT`，維持原條件回 `KEPT_ORIGINAL`。內容不符時同意已被 repository 拒絕，但畫面仍可決定，維持原條件會成立。類型不符時伺服器出錯 | 14 筆通過。畫面為 `CHANGED`、沒有確認、送出 409、沒有寫入 |
+| 1 的後續。已有不符的同意時，旅客仍可確認 | `refunds.approved()` 只認目前版本的批准，並核對同一組條件 | `test_traveler_cannot_continue_from_an_unrelated_approval` 3 筆失敗，旅客收到 `ACCEPTED` | 3 筆通過，旅客為 409，沒有退款。測試另確認售後服務對同一筆也拒絕 |
+| 2. 等鎖跨過期限仍受理 | `decisions.view()` 先核對內容再取時間。`refunds.merchant()` 兩個選項寫入後都再核對期限，逾期整筆回滾 | `test_refund_deadline_reached_while_waiting_for_a_lock_is_refused` 5 筆中 4 筆失敗。等預算鎖時維持原條件成立，開啟畫面仍給確認。等決策列的鎖時兩個選項都成立 | 5 筆通過，都是 409、沒有寫入，重讀為 `EXPIRED` |
+| 3. 沒有顯示需裁量額 | `decisions.content()` 回傳 `discretionary` 並寫進原因，畫面另列「需裁量額」。退款回應缺少這一欄時不提供決定 | `test_pending_list_and_card_show_reason_evidence_impact_amount_and_deadline[refund]`、`test_refund_reason_comes_from_the_reviewed_policy_result` 4 筆與 Node 1 筆失敗 | 全部通過。總額 3600、需裁量 2600 分開顯示，也涵蓋超出預算、兩個限制都超出與政策矛盾 |
+
+- 對照組在兩版都通過：內容完全相同的第二版決策可以照常決定（2 筆），等預算鎖後同意在舊版已會拒絕（1 筆）。
+- 等鎖的案例由另一交易持有鎖，確認請求在期限前已開始等候，期限過後才放開。期限由管理連線改為 5 秒後。
+- 核准流程沒有第二套。`bound()` 的類型、工作、目標版本、雜湊與內容條件和 `Aftercare._proofs` 相同，但目前是兩處各寫一份，
+  因為 `services/aftercare/` 不在本卡的修改範圍。抽成同一個函式須由 Supervisor 擴大範圍。
+- 訂位沒有同樣的等鎖缺口，這一點只有程式碼依據，沒有新增案例：`approve_consent` 取得案件鎖之後，簽發執行授權時會重取資料庫時間並核對報價期限。
+
+| 執行 | 基準 `3a27862e` | 修正版 `a9e377a5` |
+| --- | --- | --- |
+| Repository validation | [51991470850](https://github.com/ajoe734/travel-ai-platform/actions/runs/51991470850)，失敗 | [51994679886](https://github.com/ajoe734/travel-ai-platform/actions/runs/51994679886)，成功 |
+| 資料庫測試 | 通過 1538、失敗 22 | 通過 1560、失敗 0 |
+| 其他 pytest | 通過 7653、失敗 5 | 通過 7658、失敗 0 |
+| 瀏覽器 | [51991470778](https://github.com/ajoe734/travel-ai-platform/actions/runs/51991470778)，失敗 | [51994679885](https://github.com/ajoe734/travel-ai-platform/actions/runs/51994679885)，失敗，見下 |
+| 合成 API 63 筆 | 通過 39、失敗 24、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 89、失敗 13、略過 0 | 通過 101、失敗 1、略過 0 |
+
+瀏覽器基準的失敗中，合成 24 筆與正式 12 筆是新增的需裁量額核對，三種瀏覽器一致。另外兩筆與本卡的修改無關，兩版各一筆：
+
+| 失敗 | 錯誤 |
+| --- | --- |
+| 基準，Firefox `PHONE-ENTRY` | 收尾的停止命令找不到狀態檔 |
+| 修正版，WebKit 觸控 `TOUCH-PHONE` | 停止命令回報 `IncompleteRead` |
+
+兩筆都停在 DEV-70 的 `phone-acceptance stop`。伺服器可能在關閉請求的回應送完之前就結束，而 `scripts/run_full_v1.py` 的
+`_stop_phone_acceptance` 只處理 `OSError`，沒有處理 `IncompleteRead`。`TOUCH-PHONE` 的錯誤直接符合這個原因。
+`PHONE-ENTRY` 的原始錯誤被收尾步驟蓋掉，同一原因是推測。該檔不在本卡範圍，沒有修改，這兩筆仍可能偶發失敗。
+交審候選的執行編號與筆數列在 PR。
+
 ### 驗收對照
 
 | 驗收項 | 證據 | 結果 |
 | --- | --- | --- |
 | 手機寬度看原因與證據摘要，完成兩種決定，附修正前後 | RWD-320、RWD-390、TOUCH-FLOW、FLOW-01 與上表 | 通過 |
-| 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide` | 通過 |
+| 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_refund_decision_must_still_belong_to_the_preview`、`test_refund_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide` | 通過 |
 | 重複送出只受理一次 | TOUCH-FLOW、CUT-REPLY、NEG-01、NEG-05。`test_parallel_submissions_accept_only_one`、`test_decision_is_recorded_once_and_replay_returns_the_same_receipt` | 通過 |
 | 鍵盤、縮放與無音訊，三種瀏覽器 | KB-01、ZOOM-100、200、400、AUDIO-03 | 通過 |
 | 沿用既有核准流程 | 上節。`test_approved_refund_still_needs_the_traveler_and_runs_once`、`test_withdrawn_authority_stops_the_refund_after_traveler_consent`、`test_automatic_refund_keeps_the_original_flow` | 通過 |
