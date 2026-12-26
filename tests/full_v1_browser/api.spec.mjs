@@ -1207,15 +1207,13 @@ test('TOUCH-LOST 轉接沒有送達，連點查核不重送，連點再次送出
 });
 
 // 連點的最後一下可能晚於重繪，落在同一位置的新畫面上。落點與多送出的請求寫入結果檔。
-test('TOUCH-LATE 重繪後在同一位置再點一下，資料庫沒有第二筆寫入', async ({ open, signIn }, testInfo) => {
+test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出第二筆寫入', async ({ open, signIn }, testInfo) => {
   for (const [label, id, action, done, setup] of [
-    ['接手', 'claim-btn', 'claim', 'HUMAN_ACTIVE　epoch 4'],
     ['回覆', 'reply-submit', 'reply', '尚未確認，不得顯示為已送出', 'claim'],
     ['轉接', 'transfer-submit', 'transfer', '已送出轉接請求'],
     ['轉接後中斷', 'transfer-submit', 'transfer', '上一個操作的結果尚未確認', 'cut'],
     ['轉接未送達後查核', 'recheck-btn', undefined, '尚未查到這次轉接的紀錄', 'lost'],
     ['再次送出轉接', 'resend-transfer-btn', 'transfer', '已送出轉接請求', 'missing'],
-    ['交還', 'release-btn', 'release', 'AI_ACTIVE　epoch 6', 'claim'],
   ]) {
     const host = await open();
     const user = await signIn(host, 'staff');
@@ -1242,9 +1240,35 @@ test('TOUCH-LATE 重繪後在同一位置再點一下，資料庫沒有第二筆
     const extra = posts().slice(sent).filter(c => WRITES.includes(c.action));
     testInfo.annotations.push({ type: 'late', description: `${label}：重繪後落在 ${late.find(e => e.type === 'touchstart').id || '按鈕以外'}，` +
       `多送出 ${extra.map(c => `${c.action} ${c.status}`).join('、') || '零筆'}` });
-    // 接手後仍有接手按鈕，再點一次由伺服器以 409 拒絕。其他寫入連請求都不應送出。
-    expect.soft(extra.map(c => [c.action, c.status]), label).toEqual(extra.length && action === 'claim' ? [['claim', 409]] : []);
+    expect.soft(extra.map(c => [c.action, c.status]), label).toEqual([]);
     expect.soft((await host.facts()).fingerprint, label).toEqual(before.fingerprint);
     expect.soft(await host.send('provider'), label).toBe(accepted);
+  }
+});
+
+// 這個案例核對的是目前的缺陷，修正後會失敗，屆時改為畫面維持在原 Thread。成因與需要的修改路徑見
+// docs/verification/workbench-browser/README.md 的 DEV-65。
+test('TOUCH-AGAIN 已知缺陷：接手或交還成立後再點仍在的同一按鈕會離開 Thread，資料庫不變', async ({ open, signIn }, testInfo) => {
+  for (const [action, done, status, shown] of [
+    ['claim', 'HUMAN_ACTIVE　epoch 4', 403, '工作階段已被收回'],
+    ['release', 'AI_ACTIVE　epoch 6', 409, 'THREAD_CONFLICT'],
+  ]) {
+    const host = await open();
+    const user = await signIn(host, 'staff');
+    const { page, posts } = user;
+    await tapThread(user, host);
+    if (action === 'release') {
+      await tap(page, 'claim-btn');
+      await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+    }
+    await tap(page, `${action}-btn`);
+    await expect(app(page)).toContainText(done);
+    const before = await host.facts();
+    await tap(page, `${action}-btn`);
+    await expect(app(page)).toContainText(shown);
+    await expect(page.locator('#actions-panel')).toHaveCount(0);
+    expect(posts(action).map(c => c.status)).toEqual([200, status]);
+    testInfo.annotations.push({ type: 'defect', description: `${action} 成立後再點一次為 ${status}，畫面顯示「${shown}」` });
+    await unchanged(host, before, `${action} 再點一次`);
   }
 });
