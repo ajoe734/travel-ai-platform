@@ -9,7 +9,7 @@
 
 固定摘要的 RAGFlow 已在 GitHub 免費主機實際啟動，經正式連接器完成匯入、索引與查詢。隔離與四項演練均通過。
 
-**這不代表可以採用。** 語料是 28 份短篇合成文件，檢索分數已達這份語料的理論上限，分不出設定好壞。本次沒有量測回答品質與成本，十項門檻也都未核准。後續（DEV-56）已用開放權重模型實測判定品質，見[判定品質實測](evidence-judge.md)。DEV-57 嘗試調整提示，但沒有通過新題目的採用規則。DEV-59 讓 `CONFLICT` 附上互相矛盾的片段序號，通過採用規則。這些結果都不改變本頁結論。計分器對本次的正式結論是 `incomplete`，`live_acceptance_eligible` 為 `false`。
+**這不代表可以採用。** 語料是 28 份短篇合成文件，檢索分數已達這份語料的理論上限，分不出設定好壞。本次沒有量測回答品質與成本，當時十項門檻也尚未核准。後續（DEV-56）已用開放權重模型實測判定品質，見[判定品質實測](evidence-judge.md)。DEV-57 嘗試調整提示，但沒有通過新題目的採用規則。DEV-59 讓 `CONFLICT` 附上互相矛盾的片段序號，通過採用規則。後續（2026-12-26，`DOC-RAGFLOW-THRESHOLDS-20261226`）使用者已核准十項門檻（由雲端對話轉達，見[十項門檻](#十項門檻)與 [approved-thresholds.json](approved-thresholds.json)），但引用正確率與拒答率目前的參考值均未達標，且核准門檻不等於通過驗收。這些結果都不改變本頁結論。計分器對本次的正式結論是 `incomplete`，`live_acceptance_eligible` 為 `false`。
 
 ## 執行紀錄
 
@@ -63,20 +63,71 @@
 
 ## 十項門檻
 
-建議值供核准人討論，**都不是已核准的門檻**。人工標註語料完成後須重新量測。
+- **核准狀態與日期**：2026-12-26 已核准（`DOC-RAGFLOW-THRESHOLDS-20261226`），十項數值均照原建議值定案，機器可讀檔見 [approved-thresholds.json](approved-thresholds.json)（僅含 `scripts/ragflow_holdout.py` 之 `validate_thresholds` 允許的十個鍵，故核准來源與成本註記記於本節）。
+- **核准來源（如實記載轉達與原話）**：由雲端對話的 Claude 工作階段（`session_01VDobmZz9HurBB2PdnBaLEZ`）轉達，再由 travel 主機的遠端控制 Claude 工作階段代為登錄（非 Supervisor 審定）。該雲端對話先向使用者說明同意即為「門檻照建議」、引用正確率與拒答率目前未達標、核准門檻不等於通過驗收；使用者的原話回覆為「都同意」。登錄者與本卡實作者均沒有直接看到該則回覆，本節如實寫明係由上述雲端對話轉達。
+- **範圍與界線**：僅核准下表十項門檻值；不調低門檻，不代表驗收通過，不登錄 `ragflow_measurements`，不修改計分器、測試、題目、母卡或歷史量測。這項決定不包含付費測試、公開測試網址、代簽驗收或合併授權。人工標註語料完成後須以正式核准模型重新量測，並完成採用審查。
+- **目前未達標項目**：開放權重模型（`Qwen/Qwen3-8B-GGUF`，非正式核准模型）與合成語料的參考值中，**引用正確率與拒答率均尚未達標**（皆低於 0.95）：
+  - `min_citation_correctness`（門檻 ≥ 0.95）：合成題目 27/32（0.84375）、補充案例 15/16（0.9375），**未達標**。
+  - `min_abstention_rate`（門檻 ≥ 0.95）：補充案例 14/16（0.875），**未達標**（合成題目 4/4 樣本僅 4 題，且為合成語料與非正式模型）。
+  - （註：`min_conflict_detection_rate` 門檻 ≥ 0.90，合成題目 1/2 樣本過少、補充案例 15/16、新題目 30/32，正式值均未量測。）
 
-| 門檻 | 實測值 | 建議值 | 理由 |
+| 門檻 | 實測值 | 核准門檻（照原建議值） | 理由 |
 | --- | --- | --- | --- |
 | `min_recall_at_k` | @1 0.941、@3 1.000、@5 1.000 | @5 ≥ 0.90 | 實測等於理論上限，只能證明流程可用。先容許一成漏找，正式語料的干擾文件會更多 |
 | `min_precision_at_k` | @1 1.000、@3 0.373、@5 0.224 | @1 ≥ 0.80，不設 @3、@5 | 多數問句只有一份相關文件，@3、@5 的上限就是 0.373、0.224，設限沒有意義 |
 | `min_ndcg_at_k` | @1、@3、@5 皆 1.000 | @5 ≥ 0.85 | 與 recall@5 搭配檢查排序。實測達上限，無法支持更高的值 |
 | `min_mrr` | 1.000 | ≥ 0.85 | 語音通常只唸第一個答案，首筆正確最重要。實測達上限 |
-| `min_citation_correctness` | 正式值未量測。合成題目 27/32，補充案例 15/16 | ≥ 0.95 | 參考值來自非正式核准的模型，見[判定品質實測](evidence-judge.md)。引用錯誤會直接誤導旅客，應從嚴 |
-| `min_abstention_rate` | 正式值未量測。合成題目 4/4，補充案例 14/16 | ≥ 0.95 | 參考值來源同上。4 題無答案問句全部仍取得片段，拒答須由回答層負責，見下方發現 1 |
+| `min_citation_correctness` | 正式值未量測。合成題目 27/32（0.84375）、補充案例 15/16（0.9375）— **目前參考值未達標** | ≥ 0.95 | 參考值來自非正式核准的模型，見[判定品質實測](evidence-judge.md)。引用錯誤會直接誤導旅客，應從嚴 |
+| `min_abstention_rate` | 正式值未量測。合成題目 4/4（樣本僅 4 題）、補充案例 14/16（0.875）— **目前參考值未達標** | ≥ 0.95 | 參考值來源同上。4 題無答案問句全部仍取得片段，拒答須由回答層負責，見下方發現 1 |
 | `min_conflict_detection_rate` | 正式值未量測。DEV-59 依正式定義，新題目 30/32，合成題目 1/2，補充案例 15/16 | ≥ 0.90 | 參考值來源同上。2 題衝突問句的兩份文件都排在前兩名，回答層有足夠資料可判斷，但樣本太少 |
 | `max_p95_latency_ms` | 362.7（前一次 437.8） | ≤ 1,000 | 兩次相差約兩成，取較高值再留約一倍餘裕。只含檢索，不含生成與語音，且為單一並行 |
 | `max_index_lag_p95_ms` | 5,579.9（前一次 5,395.0） | ≤ 60,000 | 單頁 PDF 約 6 至 8 秒，其他多為 2 至 4 秒。正式文件較長且會排隊，本次未測多頁與並行 |
-| `max_cost_per_1k_queries_usd` | 未量測 | 暫以 ≤ 15 討論 | 免費主機沒有可代表正式環境的費用。依 `gcp-topology.json` 的規劃假設每月 1,310 美元、並另行假設每月 10 萬次查詢，換算為 13.10 美元，不含模型費用。查詢量改變時須重算 |
+| `max_cost_per_1k_queries_usd` | 未量測 | ≤ 15（暫定，不含模型費用） | 免費主機沒有可代表正式環境的費用。依 `gcp-topology.json` 的規劃假設每月 1,310 美元、並另行假設每月 10 萬次查詢，換算為 13.10 美元，不含模型費用。查詢量改變時須重算 |
+
+### 門檻檔與計分器載入驗證（DOC-RAGFLOW-THRESHOLDS-20261226）
+
+本節驗證 [approved-thresholds.json](approved-thresholds.json) 可由既有計分器與收證工具直接載入，**不代表正式量測或驗收通過**。
+
+```bash
+# 1. 對既有歷史量測 run-51428143936 載入門檻（退出碼 1，非 2；格式有效但觀測不完整且缺成本）
+python3 scripts/ragflow_holdout.py evaluate \
+  --annotations tests/fixtures/ragflow_live/annotations.json \
+  --observations docs/verification/ragflow-live/run-51428143936/observations.json \
+  --ks 1,3,5 \
+  --thresholds docs/verification/ragflow-live/approved-thresholds.json
+
+# 2. 對內建合成資料載入門檻（退出碼 0，synthetic_only=true，live_acceptance_eligible=false）
+tmpdir=$(mktemp -d)
+python3 scripts/ragflow_holdout.py export-synthetic --out-dir "$tmpdir" >/dev/null
+python3 scripts/ragflow_holdout.py evaluate \
+  --annotations "$tmpdir/annotations.json" \
+  --observations "$tmpdir/observations.json" \
+  --ks 1,3,5 \
+  --thresholds docs/verification/ragflow-live/approved-thresholds.json
+rm -rf "$tmpdir"
+
+# 3. 核對收證工具 check_holdout_thresholds 無 pending_threshold_* 或 invalid_holdout_thresholds（退出碼 0）
+python3 -c '
+import json
+from pathlib import Path
+from scripts import ragflow_holdout as h, verify_travel_voice as v
+t = json.loads(Path("docs/verification/ragflow-live/approved-thresholds.json").read_text(encoding="utf-8"))
+ann, obs = h.build_synthetic_holdout()
+rep = h.evaluate_holdout(ann, obs, ks=(1, 3, 5), thresholds=t)
+issues = v.check_holdout_thresholds(rep, True)
+assert issues == [], issues
+print("check_holdout_thresholds issues:", issues)
+'
+```
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 十項數值與核准內容逐項一致且成本標明暫定與不含模型費用 | [approved-thresholds.json](approved-thresholds.json)、本節表格、`docs/operations/unified-conversation.md` 第 8 節 | 原先標示「都不是已核准的門檻」→ 逐項登錄十項核准值，並標明 `max_cost_per_1k_queries_usd` ≤ 15 為暫定且不含模型費用 | 文件與 JSON 內容逐項核對一致（Python `validate_thresholds` 輸出十鍵皆符） | 正式環境成本未量測，查詢量改變時須重算 |
+| 核准來源如實寫明由雲端對話轉達並附原話 | 本節「核准來源」與「結論」 | 原無核准來源紀錄 → 載明由 `session_01VDobmZz9HurBB2PdnBaLEZ` 轉達、原話「都同意」，並註明登錄者與實作者未直接看到該則回覆 | 文件內容核對；`python3 scripts/validate_repository.py` 退出碼 `0` | 屬轉達紀錄，非直接截圖或 Supervisor 審定 |
+| 門檻 JSON 可由現有計分器載入並附命令與退出碼 | [approved-thresholds.json](approved-thresholds.json)（僅含 `THRESHOLD_METRICS` 允許的十鍵） | 原先無機器可讀門檻檔 → 新增後可由 `--thresholds` 載入並通過 `check_holdout_thresholds` | 上方命令 1 退出碼 `1`（`gate.status="fail"`、`live_acceptance_eligible=false`；延遲 p95 362.7 ms 與索引延遲 p95 5,579.9 ms 在上限內，其餘 8 項因答案為 `null`／缺成本無法評估）；命令 2 退出碼 `0`（`synthetic_only=true`、`live_acceptance_eligible=false`）；命令 3 退出碼 `0`（`issues: []`） | 歷史量測無回答與成本，合成資料不得冒充實測 |
+| 引用正確率與拒答率明列尚未達標且仍缺的正式量測與採用審查沒有被移除 | 本節、下方「發現與後續」、「驗收對照」與 `docs/operations/unified-conversation.md` 第 8 節 | 原僅記分數與未核准 → 明列引用正確率（27/32、15/16）與拒答率（補充案例 14/16）低於 0.95 未達標，保留正式題庫、達標量測、四項演練與採用審查等全部缺件 | 文件內容核對；`ragflow_measurements` 狀態維持 `待驗` | 尚未以人工標註正式題庫與核准模型重測 |
+| 沒有修改計分器或測試或題目或母卡或歷史量測 | `write_scopes` 僅含本頁、`approved-thresholds.json` 與 `docs/operations/unified-conversation.md` | 不適用（純文件與門檻檔登錄） | 僅變更上述三檔；未動 `scripts/`、`tests/`、`run-51428143936/`、`evidence-judge.md` 或母卡 | 待 CI 與 `Codex2` 核對最終 diff |
+| 同候選完成 CI 及獨立審查 | 本候選分支 `antigravity/doc-ragflow-thresholds-20261226` | 交接前待辦 | 本機驗證通過；同候選 hosted CI 與 `Codex2` 獨立審查為 handoff 後 pending | 合併與驗收狀態不由本卡宣告通過 |
 
 其他實測值：
 
@@ -114,6 +165,7 @@
 1. **無答案的問句仍回傳 `FOUND`。** 4 題各取得 15 筆片段，最高相似度 0.317，高於部分可回答問句的 0.238，所以調整相似度門檻無法區分。回答層不能把 `FOUND` 當成有答案。
    - 後續（DEV-42）：`knowledge.search` 已改為先判定整組片段能否回答問題，再回報 `FOUND`、`NO_ANSWER`、`CONFLICT` 或 `UNKNOWN`，見[知識工具契約](../../../specs/full_v1/source_context/knowledge.md#結果及引用)。當時只以假模型 client 驗證，沒有重跑實機量測，本頁數值不變。
    - 後續（DEV-56）：已用開放權重模型實測判定品質，4 題無答案問句全部判為 `NO_ANSWER`，見[判定品質實測](evidence-judge.md)。語料是合成資料，模型也不是正式核准的模型，結果不得登錄為 `ragflow_measurements`，三項回答品質門檻仍待核准。
+   - 後續（2026-12-26，`DOC-RAGFLOW-THRESHOLDS-20261226`）：十項門檻已核准（由雲端對話轉達，見[十項門檻](#十項門檻)），引用正確率與拒答率目前的參考值仍未達標；正式語料與核准模型的量測及採用審查仍待完成，結果仍不得登錄為 `ragflow_measurements`。
 2. **`docker-compose.isolated.yml` 對宿主發布的 `9380` 連不上。** 實測 `published_port_reachable=false`。該檔只使用 `internal: true` 網路，研判是 Docker 不對這類網路發布連接埠。量測改以固定容器位址連線。正式部署前須決定 Travel API 的連線路徑。
    - 後續（DEV-33）：已修正，宿主可從 `127.0.0.1:9380` 連入，量測也改走此埠，見[下節](#連線路徑與重啟原因voice-e2e-travel-01-dev-33)。
 3. **更新後，舊版文件仍留在引擎內。** 平台不會引用，但 `sync_source_document` 不會自動刪除。依程式可另以 `withdraw_source_document(..., withdraw_governance=False)` 清除，本次未驗證。
@@ -1226,7 +1278,7 @@ CI 的 PostgreSQL 測試（`pytest tests/db -v`）：
 | 四項演練各有獨立證據 | 四份檔案，結果均為 `passed` | 見各項說明 |
 | 計分由 `ragflow_holdout.py` 產生 | 離線測試以已提交的觀測資料重算，結果與已提交報告相同 | 檢索指標使用佔位回答 |
 | 不含密碼、金鑰或權杖 | 上傳前比對本次產生的 14 項秘密，命中 0（[secret-scan.json](run-51428143936/secret-scan.json)） | 掃描只比對這 14 項的原值，不含其他金鑰格式，也不含 Actions 執行日誌。執行日誌靠 GitHub 遮蔽這些值。API key 格式只用來遮蔽容器日誌摘錄與錯誤訊息，不是掃描項目 |
-| 十項門檻附實測、建議與理由 | 見上表，四項標示未量測 | 均未核准 |
+| 十項門檻附實測、建議與理由 | 見上表，四項標示未量測 | DEV-31 交付時均未核准；十項門檻已於 2026-12-26 核准（見[十項門檻](#十項門檻)），但引用正確率與拒答率參考值未達標，正式量測與採用審查仍待完成 |
 | 離線測試、既有 CI 與獨立審查 | 離線測試通過 | CI 與審查以候選 SHA 的結果為準 |
 
 第一次執行的失敗原因保留在執行紀錄。重現方式：在 Actions 手動執行 `RAGFlow isolated measurement`。工具拒絕在 GitHub 主機以外啟動容器。
