@@ -159,24 +159,27 @@ class WorkbenchService:
         work = self._require_work(tenant_id, work_id)
         if work["status"] != "WAITING_INPUT":
             raise WorkPhaseMismatchError(f"Work is {work['status']}, not WAITING_INPUT")
+        if not isinstance(asset_waived, bool) or not isinstance(rights_confirmed, bool):
+            raise InvalidServiceRevisionFieldError("asset_waived and rights_confirmed must be booleans")
         if asset_ref is not None and asset_waived:
             raise InvalidServiceRevisionFieldError("asset_ref and asset_waived must not both be provided in the same call")
-        if asset_ref == "":
-            raise InvalidServiceRevisionFieldError("asset_ref must not be an empty string; omit it or use asset_waived instead")
+        if asset_ref is not None and (not isinstance(asset_ref, str) or not asset_ref.strip()):
+            raise InvalidServiceRevisionFieldError("asset_ref must be a non-blank string")
         draft = self._repo.get_draft(tenant_id, work_id)
         if draft is None:
             raise WorkNotFoundError(f"no pending proposal draft for work {work_id}")
         if asset_ref is not None:
             draft["asset_ref"] = asset_ref
             draft.pop("asset_waived", None)
-            draft["rights_confirmed"] = bool(rights_confirmed)
+            draft["rights_confirmed"] = rights_confirmed
         elif asset_waived:
             draft["asset_waived"] = True
             draft.pop("asset_ref", None)
-            draft.pop("rights_confirmed", None)
-        elif rights_confirmed:
+            draft["rights_confirmed"] = False
+        elif rights_confirmed and draft.get("asset_ref"):
             draft["rights_confirmed"] = True
-        draft.setdefault("rights_confirmed", False)
+        else:
+            raise InvalidServiceRevisionFieldError("provide or waive an asset, or confirm rights for an existing asset")
 
         still_missing = _missing_fields(draft)
         waiting_input = dict(work["waiting_input"])
