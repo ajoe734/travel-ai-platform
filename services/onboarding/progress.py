@@ -9,10 +9,21 @@ import json
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
+from typing import Sequence
 
 from connectors.types import (
     AuthorizationState, CapabilityDescriptor, MerchantConsentState,
     OperationalAvailability, SupportLevel,
+)
+from .verticals import (
+    BUILTIN_LIVE_FIELDS,
+    BUILTIN_VERTICALS,
+    COMMON_FIELDS,
+    DraftConflict,
+    Scope,
+    VerticalConfig,
+    _names,
+    _text,
 )
 
 
@@ -30,28 +41,6 @@ class ReadState(str, Enum):
     READ_FAILED = "READ_FAILED"
     PARTIAL = "PARTIAL"
     MISSING_AUTHORIZATION = "MISSING_AUTHORIZATION"
-
-
-def _text(*values):
-    if any(not isinstance(v, str) or not v.strip() for v in values):
-        raise ValueError("引用及欄位名稱不可空白")
-
-
-def _names(values):
-    if not isinstance(values, tuple):
-        raise ValueError("需要欄位序列")
-    _text(*values)
-    if len(set(values)) != len(values):
-        raise ValueError("重複欄位")
-
-
-@dataclass(frozen=True)
-class Scope:
-    tenant_id: str
-    merchant_id: str
-
-    def __post_init__(self):
-        _text(self.tenant_id, self.merchant_id)
 
 
 @dataclass(frozen=True)
@@ -101,6 +90,7 @@ class Source:
     operations: tuple[str, ...] = ()  # 由來源責任契約提供，不能從文件內容推論
     capability: CapabilityObservation | None = None
     reason: str | None = None
+    vertical: str | None = None
 
     def __post_init__(self):
         _text(self.ref, self.version, self.observed_at, self.applies_to)
@@ -112,6 +102,10 @@ class Source:
         _names(self.operations)
         if self.reason is not None:
             _text(self.reason)
+        if self.vertical is not None:
+            _text(self.vertical)
+            if self.vertical.strip() != self.vertical or self.vertical == "*":
+                raise ValueError("來源業態名稱不合法")
         if self.capability is not None and not isinstance(self.capability, CapabilityObservation):
             raise ValueError("能力觀察格式錯誤")
 
@@ -123,16 +117,9 @@ class Source:
         return read + (("UNVERIFIED",) if self.operations else ())
 
 
-_QUESTIONS = {
-    "lodging": {"check_in", "housekeeping", "transfer", "ota_sync", "room_availability"},
-    "agency": {"quote", "supplier_confirmation", "collection", "fulfillment", "partial_confirmation", "deadline"},
-    "transport": {"dispatch", "pickup", "flight_change", "supplier_confirmation", "notification"},
-    "experience": {"session", "minimum_group", "meeting", "equipment", "weather", "reschedule"},
-    "ticket": {"issuance", "redemption", "resend", "validity", "cancellation", "collection"},
-}
-_COMMON = {"faq", "policy", "channel", "phone", "notification", "quiet_hours", "escalation",
-           "data_use", "analytics", "booking", "payment", "refund"}
-_LIVE = {"room_availability", "booking", "payment", "refund", "issuance", "redemption"}
+_QUESTIONS = {name: set(cfg.clarification_fields) for name, cfg in BUILTIN_VERTICALS.items()}
+_COMMON = set(COMMON_FIELDS)
+_LIVE = set(BUILTIN_LIVE_FIELDS)
 
 
 @dataclass(frozen=True)
@@ -146,6 +133,7 @@ class Progress:
     confirmations: tuple[tuple[str, str], ...] = ()
     selections: tuple[tuple[str, str], ...] = ()
     rehearsals: tuple[str, ...] = ()
+    vertical_configs: tuple[VerticalConfig, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.scope, Scope) or not isinstance(self.milestone, Milestone):
@@ -157,9 +145,30 @@ class Progress:
         if not isinstance(self.rehearsals, tuple):
             raise ValueError("演練紀錄格式錯誤")
         _text(*self.rehearsals)
-        if not self.services or not set(self.services) <= _QUESTIONS.keys():
-            raise ValueError("服務範圍錯誤")
-        allowed = _COMMON.union(*(_QUESTIONS[s] for s in self.services))
+        if not isinstance(self.vertical_configs, tuple) or not all(
+            isinstance(vc, VerticalConfig) for vc in self.vertical_configs
+        ):
+            raise ValueError("業態設定格式錯誤")
+        custom_map: dict[str, VerticalConfig] = {}
+        for vc in self.vertical_configs:
+            if vc.is_builtin:
+                raise ValueError("不可在自訂業態清單中放入內建業態")
+            if vc.name in custom_map:
+                raise ValueError("重複的業態設定")
+            if vc.owner_scope != self.scope:
+                raise ValueError("業態設定不適用於目前商家")
+            if vc.name not in self.services:
+                raise ValueError("業態設定未包含於服務範圍")
+            custom_map[vc.name] = vc
+        resolved = []
+        for service_name in self.services:
+            if service_name in BUILTIN_VERTICALS:
+                resolved.append(BUILTIN_VERTICALS[service_name])
+            elif service_name in custom_map:
+                resolved.append(custom_map[service_name])
+            else:
+                raise ValueError("服務範圍錯誤")
+        allowed = _COMMON.union(*(v.clarification_fields for v in resolved))
         if not self.work or not set(self.work) <= allowed:
             raise ValueError("工作不適用於目前服務")
         if not isinstance(self.sources, tuple) or not all(isinstance(s, Source) for s in self.sources):
@@ -169,6 +178,8 @@ class Progress:
         for s in self.sources:
             if s.scope != self.scope or s.applies_to != self.applies_to:
                 raise ValueError("來源不適用於目前商家或工作範圍")
+            if s.vertical is not None and s.vertical not in self.services:
+                raise ValueError("來源業態不適用於目前服務")
         _names(tuple(s.ref for s in self.sources))
         for pairs in (self.confirmations, self.selections):
             if not isinstance(pairs, tuple) or any(not isinstance(pair, tuple) for pair in pairs):
@@ -179,9 +190,37 @@ class Progress:
         for key, ref in self.selections:
             if key not in self.work or ref not in self._candidates(key):
                 raise ValueError("指定的操作來源不適用")
+        live = self.live_fields
         for key, _ in self.confirmations:
-            if key not in (*self.work, "policy") or key in _LIVE:
+            if key not in (*self.work, "policy") or key in live:
                 raise ValueError("此項目不能以一般回答確認")
+
+    @property
+    def custom_live_fields(self) -> frozenset[str]:
+        return frozenset().union(*(vc.live_fields for vc in self.vertical_configs)) if self.vertical_configs else frozenset()
+
+    @property
+    def live_fields(self) -> frozenset[str]:
+        return BUILTIN_LIVE_FIELDS | self.custom_live_fields
+
+    @property
+    def draft_conflicts(self) -> dict[str, tuple[DraftConflict, ...]]:
+        grouped: dict[str, list[DraftConflict]] = {}
+        for vc in self.vertical_configs:
+            for conflict in vc.conflicts:
+                grouped.setdefault(conflict.field, []).append(conflict)
+        return {k: tuple(v) for k, v in grouped.items()}
+
+    def update_vertical(self, config: VerticalConfig, *, add_work: Sequence[str] = ()) -> Progress:
+        if not isinstance(config, VerticalConfig) or config.is_builtin:
+            raise ValueError("需要有效的自訂業態設定")
+        if config.owner_scope != self.scope or config.name not in self.services:
+            raise ValueError("業態設定不適用於目前商家或服務範圍")
+        updated = tuple(config if vc.name == config.name else vc for vc in self.vertical_configs)
+        if all(vc.name != config.name for vc in updated):
+            updated = (*updated, config)
+        new_work = tuple(dict.fromkeys((*self.work, *add_work))) if add_work else self.work
+        return replace(self, vertical_configs=updated, work=new_work)
 
     def advance(self) -> Progress:
         """移動導入畫面，允許略過缺項；不代表授權或正式完成。"""
@@ -237,32 +276,71 @@ class Progress:
     def gaps(self) -> dict[str, tuple[str, ...]]:
         return {s.ref: s.gaps for s in self.sources if s.gaps}
 
+    def uncovered_document_verticals(
+        self,
+        field: str,
+        *,
+        non_setting_fields: frozenset[str] = frozenset(),
+    ) -> tuple[str, ...]:
+        """依適用業態判定文件／設定欄位尚未被來源涵蓋的業態。"""
+        if field in dict(self.confirmations):
+            return ()
+        config_by_name = {
+            svc: BUILTIN_VERTICALS[svc] for svc in self.services if svc in BUILTIN_VERTICALS
+        }
+        for vc in self.vertical_configs:
+            config_by_name[vc.name] = vc
+        if field in COMMON_FIELDS:
+            targets = self.services
+        else:
+            matched = tuple(
+                svc for svc in self.services
+                if svc in config_by_name and field in config_by_name[svc].clarification_fields
+            )
+            targets = matched if matched else self.services
+        if field in non_setting_fields:
+            return targets
+        covered: set[str] = set()
+        for s in self.sources:
+            if s.state not in (ReadState.READ, ReadState.PARTIAL) or field not in s.fields:
+                continue
+            if s.vertical is None:
+                covered.update(targets)
+            elif s.vertical in targets:
+                covered.add(s.vertical)
+        return tuple(svc for svc in targets if svc not in covered)
+
     @property
     def pending(self) -> tuple[str, ...]:
-        known = set(dict(self.confirmations))
-        for s in self.sources:
-            if s.state in (ReadState.READ, ReadState.PARTIAL):
-                known.update(s.fields)
+        live = self.live_fields
+        draft_conflicts = self.draft_conflicts
         missing = []
         for key in self.work:
-            if key in _LIVE or self._candidates(key):
+            if key in draft_conflicts:
+                missing.append(key)
+            elif key in live or self._candidates(key):
                 if self.operation_source(key) is None:
                     missing.append(key)
-            elif key not in known:
+            elif self.uncovered_document_verticals(key):
                 missing.append(key)
         return tuple(missing)
 
     @property
     def faq_prepared(self) -> bool:
         return "faq" in self.work and "faq" not in self.pending and (
-            "faq" in dict(self.confirmations) or any(
-                "faq" in s.fields and s.state in (ReadState.READ, ReadState.PARTIAL)
-                for s in self.sources
-            )
+            "faq" in dict(self.confirmations) or not self.uncovered_document_verticals("faq")
         )
 
     def snapshot(self) -> str:
-        return json.dumps({"schema_version": 1, **asdict(self)}, ensure_ascii=False, sort_keys=True)
+        payload = asdict(self)
+        for item in payload["sources"]:
+            if item.get("vertical") is None:
+                item.pop("vertical", None)
+        if not self.vertical_configs:
+            payload.pop("vertical_configs", None)
+        else:
+            payload["vertical_configs"] = [vc.to_dict() for vc in self.vertical_configs]
+        return json.dumps({"schema_version": 1, **payload}, ensure_ascii=False, sort_keys=True)
 
     @classmethod
     def restore(cls, payload: str, expected_scope: Scope) -> Progress:
@@ -283,6 +361,18 @@ class Progress:
                 if any(not isinstance(pair, list) for pair in data[key]):
                     raise ValueError("快照參照格式錯誤")
                 data[key] = tuple(map(tuple, data[key]))
+            raw_verticals = data.pop("vertical_configs", None)
+            vertical_configs = ()
+            if raw_verticals is not None:
+                if not isinstance(raw_verticals, list):
+                    raise ValueError("快照業態設定格式錯誤")
+                parsed = []
+                for item in raw_verticals:
+                    vc = VerticalConfig.from_dict(item)
+                    if vc.owner_scope != expected_scope:
+                        raise ValueError("業態設定商家不符")
+                    parsed.append(vc)
+                vertical_configs = tuple(parsed)
             sources = []
             for item in data["sources"]:
                 item["scope"] = Scope(**item["scope"])
@@ -294,6 +384,6 @@ class Progress:
                 if item["capability"] is not None:
                     item["capability"] = CapabilityObservation(**item["capability"])
                 sources.append(Source(**item))
-            return cls(**{**data, "sources": tuple(sources)})
+            return cls(**{**data, "sources": tuple(sources), "vertical_configs": vertical_configs})
         except (KeyError, TypeError) as exc:
             raise ValueError("快照結構錯誤") from exc

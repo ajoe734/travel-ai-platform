@@ -18,7 +18,10 @@ Owner、reviewer 與 Supervisor 都必須遵守 `AI_COLLABORATION_GUIDE.md` §0.
 如果你的工具清單沒有 shell，就不要呼叫不存在的 shell tool；若需要執行檢查，先用可用工具完成檔案修改與 evidence 記錄，並明確說明無法執行的驗證。
 
 {{completion_protocol}}
-完成前必須等待本次啟動的檢查結束並讀取結果；不要把仍在背景執行的測試宣告通過。
+完成前必須等待本次啟動的本機或快速檢查結束並讀取結果；不要把仍在背景執行的測試宣告通過。
+- owner 交審（`handoff`）只需完成本輪檢查與快速檢查，不必等待完整檢查（full CI）。
+- reviewer 審查與核准（`approve`）不需等待完整檢查；核准後派工器會對該 SHA 觸發一次完整檢查（`ci-full` 標籤），所有必要完整檢查工作均為 `SUCCESS` 後才會自動合併。
+- 核准後的完整檢查失敗時會退回 owner（`in_progress`）；修正並推送新版本後須重新 `handoff` 走新一輪獨立審查，舊核准與舊完整檢查自動失效。
 
 重要：不能只在最後文字回覆「完成」。supervisor 只認 machine truth 狀態。
 - 執行狀態命令時若 `AI_NAME` 沒有自動設定，請顯式加上 `AI_NAME={{target_agent}}`。
