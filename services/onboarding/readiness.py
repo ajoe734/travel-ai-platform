@@ -85,6 +85,64 @@ def _resolve_target_vertical(progress, field, *, source=None, vertical=None, aut
     return None, candidates, [], config_by_name
 
 
+def is_valid_shared_vertical_scope(scope) -> bool:
+    """驗證多業態共用客服的適用範圍映射（至少兩個有效業態及對應版本）。"""
+    if not isinstance(scope, Mapping) or len(scope) < 2:
+        return False
+    for svc, ver in scope.items():
+        if (not isinstance(svc, str) or not svc.strip() or svc.strip() != svc or svc == "*"
+                or not isinstance(ver, str) or not ver.strip() or ver.strip() != ver):
+            return False
+    return True
+
+
+def is_shared_cs_item(item) -> bool:
+    """判斷操作檢核項目是否為合法的多業態共用非交易客服操作。"""
+    return (
+        isinstance(item, Mapping)
+        and item.get("field") in OPERATIONS
+        and item.get("field") not in TRANSACTION_FIELDS
+        and item.get("vertical") is None
+        and item.get("vertical_version") is None
+        and is_valid_shared_vertical_scope(item.get("vertical_scope"))
+    )
+
+
+def resolve_operation_vertical_scope(
+    progress, field, *, source=None, vertical=None, authoritative_verticals=None
+):
+    """回傳 (vertical, vertical_version, vertical_scope)。
+
+    單一業態操作回傳 (v, vv, None)；多業態共用的非交易客服操作回傳
+    (None, None, {svc: version, ...})；歧義交易操作或綁定衝突回傳 (None, None, None)。
+    """
+    target, candidates, binding_gaps, config_by_name = _resolve_target_vertical(
+        progress, field, source=source, vertical=vertical,
+        authoritative_verticals=authoritative_verticals,
+    )
+    if binding_gaps:
+        return None, None, None
+    if target is not None:
+        cfg = config_by_name.get(target)
+        return target, (cfg.version if cfg is not None else None), None
+    custom_live = set(getattr(progress, "custom_live_fields", frozenset()))
+    if authoritative_verticals:
+        for svc, vc in authoritative_verticals.items():
+            if svc in progress.services:
+                custom_live.update(vc.live_fields)
+    if (field in OPERATIONS and field not in TRANSACTION_FIELDS
+            and field not in custom_live and len(candidates) >= 2):
+        scope = {}
+        for svc in sorted(candidates):
+            cfg = config_by_name.get(svc)
+            if (cfg is None or not isinstance(cfg.version, str)
+                    or not cfg.version.strip() or cfg.version.strip() != cfg.version):
+                return None, None, None
+            scope[svc] = cfg.version
+        return None, None, scope
+    return None, None, None
+
+
 def resolve_operation_vertical(progress, field, *, source=None, vertical=None, authoritative_verticals=None):
     """回傳操作目前唯一對應的業態與設定版本；未唯一對應時回傳 (None, None)。"""
     target, _, _, config_by_name = _resolve_target_vertical(
@@ -108,10 +166,6 @@ def _vertical_transaction_gaps(
     stale_verticals=None,
 ):
     """自訂業態未完成容量模型對應、確認、衝突解決、過期未同步或混合業態綁定時，封鎖交易相關操作。"""
-    custom = getattr(progress, "vertical_configs", ())
-    if (not custom and not authoritative_verticals and not stale_verticals
-            and vertical is None and getattr(source, "vertical", None) is None):
-        return []
     target, candidates, binding_gaps, config_by_name = _resolve_target_vertical(
         progress, field, source=source, vertical=vertical,
         authoritative_verticals=authoritative_verticals,
@@ -127,7 +181,15 @@ def _vertical_transaction_gaps(
             if svc in progress.services:
                 custom_live.update(vc.live_fields)
     if field not in TRANSACTION_FIELDS and field not in custom_live:
-        return stale_gaps
+        gaps = []
+        _extend_unique(gaps, stale_gaps)
+        _extend_unique(gaps, binding_gaps)
+        return gaps
+    custom = getattr(progress, "vertical_configs", ())
+    if (not custom and not authoritative_verticals and not stale_verticals
+            and vertical is None and getattr(source, "vertical", None) is None
+            and target is not None):
+        return []
     gaps = []
     _extend_unique(gaps, stale_gaps)
     _extend_unique(gaps, binding_gaps)
@@ -237,7 +299,7 @@ def inspect_operation(
         raise ValueError("操作不屬於此工作")
     ref = progress.operation_source(field)
     source = next((s for s in progress.sources if s.ref == ref), None) if ref else None
-    target_vertical, target_vertical_version = resolve_operation_vertical(
+    target_vertical, target_vertical_version, shared_vertical_scope = resolve_operation_vertical_scope(
         progress, field, source=source, vertical=vertical,
         authoritative_verticals=authoritative_verticals,
     )
@@ -255,6 +317,8 @@ def inspect_operation(
                   scope=dict(tenant_id=progress.scope.tenant_id,
                              store_id=progress.scope.merchant_id),
                   mode="SIMULATION", gaps=[], next_step="ENABLE")
+    if shared_vertical_scope is not None:
+        result["vertical_scope"] = dict(shared_vertical_scope)
     if not ref:
         gaps = ["CONFLICT" if field in progress.conflicts else "NO_SOURCE"]
         _extend_unique(gaps, vertical_gaps)
@@ -356,17 +420,30 @@ def evaluate(item, policy, activation):
     if isinstance(policy, Mapping):
         has_v = "vertical" in policy
         has_vv = "vertical_version" in policy
+        has_vs = "vertical_scope" in policy
         item_v = item.get("vertical")
         item_vv = item.get("vertical_version")
-        if has_v or has_vv:
+        item_vs = item.get("vertical_scope")
+        if has_vs and (has_v or has_vv):
+            effective_policy = None
+        elif has_vs:
+            policy_vs = policy.get("vertical_scope")
+            if (not is_shared_cs_item(item)
+                    or not is_valid_shared_vertical_scope(policy_vs)
+                    or dict(policy_vs) != dict(item_vs)):
+                effective_policy = None
+        elif has_v or has_vv:
             if (not has_v or not has_vv
-                    or item_v is None or item_vv is None
+                    or item_vs is not None
+                    or not isinstance(item_v, str) or not item_v.strip()
+                    or not isinstance(item_vv, str) or not item_vv.strip()
                     or policy.get("vertical") != item_v
                     or policy.get("vertical_version") != item_vv):
                 effective_policy = None
         elif "grant" in policy:
             is_builtin_target = (
-                isinstance(item_v, str)
+                item_vs is None
+                and isinstance(item_v, str)
                 and item_v in BUILTIN_VERTICALS
                 and item_vv == BUILTIN_VERTICALS[item_v].version
             )

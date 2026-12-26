@@ -16,12 +16,16 @@ from .readiness import (
     evaluate,
     inspect_operation,
     inspect_unmapped_live_field,
+    is_shared_cs_item,
+    is_valid_shared_vertical_scope,
     resolve_operation_vertical,
+    resolve_operation_vertical_scope,
 )
 from .verticals import (
     BUILTIN_VERTICALS,
     COMMON_FIELDS,
     COMMON_LIVE_FIELDS,
+    TRANSACTION_FIELDS,
     _VERTICAL_CONFIG_KEYS,
     BasisSourceKind,
     VerticalConfig,
@@ -267,59 +271,103 @@ def _answers(ctx, progress, questions, now):
 
 
 def _extract_grant_vertical_binding(payload, limits):
-    """核對 AUTHORITY_GRANT 所涵蓋的業態與版本綁定。
+    """核對 AUTHORITY_GRANT 所涵蓋的業態與版本綁定（或共用客服 vertical_scope）。
 
-    回傳 (status, vertical, vertical_version)，status 為 BOUND / UNBOUND / INVALID。
+    回傳 (status, vertical, vertical_version, vertical_scope)，status 為
+    BOUND / BOUND_SCOPE / UNBOUND / INVALID。
     approved_payload（display_payload）為正式 schema 允許的綁定載體；
     若 manifest_items 亦夾帶業態欄位，須完整且一致，否則 fail closed。
     """
     if not isinstance(payload, Mapping):
-        return "INVALID", None, None
+        return "INVALID", None, None, None
     p_has_v = "vertical" in payload
     p_has_vv = "vertical_version" in payload
+    p_has_vs = "vertical_scope" in payload
+    if p_has_vs and (p_has_v or p_has_vv):
+        return "INVALID", None, None, None
     if p_has_v != p_has_vv:
-        return "INVALID", None, None
-    if p_has_v:
+        return "INVALID", None, None, None
+    payload_single = None
+    payload_scope = None
+    if p_has_vs:
+        raw_vs = payload.get("vertical_scope")
+        if not is_valid_shared_vertical_scope(raw_vs):
+            return "INVALID", None, None, None
+        payload_scope = dict(raw_vs)
+    elif p_has_v:
         p_v = payload.get("vertical")
         p_vv = payload.get("vertical_version")
         if (not isinstance(p_v, str) or not p_v.strip()
                 or not isinstance(p_vv, str) or not p_vv.strip()):
-            return "INVALID", None, None
-        payload_binding = (p_v, p_vv)
-    else:
-        payload_binding = None
+            return "INVALID", None, None, None
+        payload_single = (p_v, p_vv)
 
-    manifest_binding = None
-    if any(isinstance(m, Mapping) and ("vertical" in m or "vertical_version" in m) for m in limits):
-        seen = set()
+    manifest_single = None
+    manifest_scope = None
+    if any(
+        isinstance(m, Mapping) and ("vertical" in m or "vertical_version" in m or "vertical_scope" in m)
+        for m in limits
+    ):
+        seen_single = set()
+        seen_scope = set()
         for m in limits:
             if not isinstance(m, Mapping):
-                return "INVALID", None, None
-            m_v = m.get("vertical")
-            m_vv = m.get("vertical_version")
-            if ("vertical" not in m or "vertical_version" not in m
-                    or not isinstance(m_v, str) or not m_v.strip()
-                    or not isinstance(m_vv, str) or not m_vv.strip()):
-                return "INVALID", None, None
-            seen.add((m_v, m_vv))
-        if len(seen) != 1:
-            return "INVALID", None, None
-        manifest_binding = next(iter(seen))
+                return "INVALID", None, None, None
+            m_has_v = "vertical" in m
+            m_has_vv = "vertical_version" in m
+            m_has_vs = "vertical_scope" in m
+            if m_has_vs and (m_has_v or m_has_vv):
+                return "INVALID", None, None, None
+            if m_has_vs:
+                raw_m_vs = m.get("vertical_scope")
+                if not is_valid_shared_vertical_scope(raw_m_vs):
+                    return "INVALID", None, None, None
+                seen_scope.add(tuple(sorted(raw_m_vs.items())))
+            else:
+                m_v = m.get("vertical")
+                m_vv = m.get("vertical_version")
+                if (not m_has_v or not m_has_vv
+                        or not isinstance(m_v, str) or not m_v.strip()
+                        or not isinstance(m_vv, str) or not m_vv.strip()):
+                    return "INVALID", None, None, None
+                seen_single.add((m_v, m_vv))
+        if seen_single and seen_scope:
+            return "INVALID", None, None, None
+        if seen_scope:
+            if len(seen_scope) != 1:
+                return "INVALID", None, None, None
+            manifest_scope = dict(next(iter(seen_scope)))
+        elif seen_single:
+            if len(seen_single) != 1:
+                return "INVALID", None, None, None
+            manifest_single = next(iter(seen_single))
 
-    if payload_binding is not None and manifest_binding is not None and payload_binding != manifest_binding:
-        return "INVALID", None, None
-    binding = payload_binding if payload_binding is not None else manifest_binding
-    if binding is not None:
-        return "BOUND", binding[0], binding[1]
-    return "UNBOUND", None, None
+    if ((payload_single is not None and manifest_scope is not None)
+            or (payload_scope is not None and manifest_single is not None)):
+        return "INVALID", None, None, None
+    if payload_single is not None and manifest_single is not None and payload_single != manifest_single:
+        return "INVALID", None, None, None
+    if payload_scope is not None and manifest_scope is not None and payload_scope != manifest_scope:
+        return "INVALID", None, None, None
+
+    final_single = payload_single if payload_single is not None else manifest_single
+    final_scope = payload_scope if payload_scope is not None else manifest_scope
+    if final_single is not None:
+        return "BOUND", final_single[0], final_single[1], None
+    if final_scope is not None:
+        return "BOUND_SCOPE", None, None, dict(final_scope)
+    return "UNBOUND", None, None, None
 
 
 def _grant(ctx, authority, channel, item, *, progress=None):
     if authority is None or not item["account"]:
         return None
-    has_item_vertical = "vertical" in item or "vertical_version" in item
+    has_item_vertical = (
+        "vertical" in item or "vertical_version" in item or "vertical_scope" in item
+    )
     target_vertical = item.get("vertical")
     target_version = item.get("vertical_version")
+    target_scope = item.get("vertical_scope")
     repo = PostgresAuthorizationRepository(ctx.conn, tenant_id=ctx.tenant, authority=authority)
     matches = []
     for key, in ctx.conn.execute("""SELECT a.id FROM approval_record a JOIN decision_request d
@@ -336,11 +384,13 @@ def _grant(ctx, authority, channel, item, *, progress=None):
             if not (limits and all(isinstance(m, Mapping) and (m.get("account"), m.get("channel"), m.get("operation")) ==
                                    (item["account"], channel, item["operation"]) for m in limits)):
                 continue
-            binding_status, g_v, g_vv = _extract_grant_vertical_binding(payload, limits)
+            binding_status, g_v, g_vv, g_vs = _extract_grant_vertical_binding(payload, limits)
             if binding_status == "INVALID":
                 continue
             if binding_status == "BOUND":
-                if (target_vertical is None or target_version is None
+                if (target_scope is not None
+                        or not isinstance(target_vertical, str) or not target_vertical.strip()
+                        or not isinstance(target_version, str) or not target_version.strip()
                         or (g_v, g_vv) != (target_vertical, target_version)):
                     continue
                 matches.append(dict(
@@ -353,7 +403,24 @@ def _grant(ctx, authority, channel, item, *, progress=None):
                     vertical=g_v,
                     vertical_version=g_vv,
                 ))
+            elif binding_status == "BOUND_SCOPE":
+                field = item.get("field") or _OP_TO_FIELD.get(item["operation"])
+                if (not is_shared_cs_item(item)
+                        or dict(target_scope) != g_vs
+                        or (progress is not None and field in progress.custom_live_fields)):
+                    continue
+                matches.append(dict(
+                    grant=str(key),
+                    version=payload["service_or_policy_version"],
+                    expires_at=grant["expiry"],
+                    remaining=grant["budget_remaining"],
+                    limits=limits,
+                    purpose=payload["purpose"],
+                    vertical_scope=dict(g_vs),
+                ))
             else:
+                if target_scope is not None:
+                    continue
                 if progress is not None:
                     field = item.get("field") or _OP_TO_FIELD.get(item["operation"])
                     legacy = _legacy_builtin_vertical_binding(progress, field) if field else None
@@ -447,43 +514,169 @@ def _legacy_builtin_vertical_binding(progress: Progress, field: str) -> tuple[st
     return None
 
 
+def _legacy_builtin_shared_cs_scope(progress: Progress, field: str) -> dict[str, str] | None:
+    """僅對純內建多業態共用非交易客服的歷史快照允許還原缺漏的 vertical_scope。"""
+    if progress.vertical_configs or not all(svc in BUILTIN_VERTICALS for svc in progress.services):
+        return None
+    target_v, target_vv, shared_scope = resolve_operation_vertical_scope(progress, field)
+    if (target_v is None and target_vv is None
+            and is_valid_shared_vertical_scope(shared_scope)
+            and all(svc in BUILTIN_VERTICALS and ver == BUILTIN_VERTICALS[svc].version
+                    for svc, ver in shared_scope.items())):
+        return dict(shared_scope)
+    return None
+
+
 def _is_legacy_key_absent(mapping) -> bool:
-    return isinstance(mapping, Mapping) and "vertical" not in mapping and "vertical_version" not in mapping
+    return (
+        isinstance(mapping, Mapping)
+        and "vertical" not in mapping
+        and "vertical_version" not in mapping
+        and "vertical_scope" not in mapping
+    )
 
 
-def _normalize_legacy_policy(progress: Progress, field: str, raw_policy, target_vertical, target_version):
+def _normalize_legacy_policy(
+    progress: Progress, field: str, raw_policy, target_vertical, target_version, target_scope=None
+):
     if not isinstance(raw_policy, Mapping) or not raw_policy or "grant" in raw_policy:
         return raw_policy
     if not _is_legacy_key_absent(raw_policy):
         return raw_policy
     legacy = _legacy_builtin_vertical_binding(progress, field)
-    if legacy is not None and (target_vertical, target_version) == legacy:
+    if legacy is not None and target_scope is None and (target_vertical, target_version) == legacy:
         return dict(raw_policy, vertical=legacy[0], vertical_version=legacy[1])
+    if (target_vertical is None and target_version is None
+            and is_valid_shared_vertical_scope(target_scope)):
+        legacy_scope = _legacy_builtin_shared_cs_scope(progress, field)
+        if legacy_scope is not None and legacy_scope == dict(target_scope):
+            return dict(raw_policy, vertical_scope=dict(legacy_scope))
     return raw_policy
 
 
-def _normalize_legacy_activation(progress: Progress, field: str, raw_activation, target_vertical, target_version):
+def _normalize_legacy_activation(
+    progress: Progress, field: str, raw_activation, target_vertical, target_version, target_scope=None
+):
     if not isinstance(raw_activation, Mapping) or not isinstance(raw_activation.get("item"), Mapping):
         return raw_activation
     legacy = _legacy_builtin_vertical_binding(progress, field)
-    if legacy is None or (target_vertical, target_version) != legacy:
-        return raw_activation
-    act_item = raw_activation["item"]
-    act_policy = raw_activation.get("policy")
-    new_item = (
-        dict(act_item, vertical=legacy[0], vertical_version=legacy[1])
-        if _is_legacy_key_absent(act_item)
-        else act_item
-    )
-    new_policy = (
-        dict(act_policy, vertical=legacy[0], vertical_version=legacy[1])
-        if (isinstance(act_policy, Mapping) and act_policy and "grant" not in act_policy
-            and _is_legacy_key_absent(act_policy))
-        else act_policy
-    )
-    if new_item is act_item and new_policy is act_policy:
-        return raw_activation
-    return dict(raw_activation, item=new_item, policy=new_policy)
+    if legacy is not None and target_scope is None and (target_vertical, target_version) == legacy:
+        act_item = raw_activation["item"]
+        act_policy = raw_activation.get("policy")
+        new_item = (
+            dict(act_item, vertical=legacy[0], vertical_version=legacy[1])
+            if _is_legacy_key_absent(act_item)
+            else act_item
+        )
+        new_policy = (
+            dict(act_policy, vertical=legacy[0], vertical_version=legacy[1])
+            if (isinstance(act_policy, Mapping) and act_policy and "grant" not in act_policy
+                and _is_legacy_key_absent(act_policy))
+            else act_policy
+        )
+        if new_item is act_item and new_policy is act_policy:
+            return raw_activation
+        return dict(raw_activation, item=new_item, policy=new_policy)
+    if (target_vertical is None and target_version is None
+            and is_valid_shared_vertical_scope(target_scope)):
+        legacy_scope = _legacy_builtin_shared_cs_scope(progress, field)
+        if legacy_scope is not None and legacy_scope == dict(target_scope):
+            act_item = raw_activation["item"]
+            act_policy = raw_activation.get("policy")
+            new_item = (
+                dict(act_item, vertical=None, vertical_version=None, vertical_scope=dict(legacy_scope))
+                if _is_legacy_key_absent(act_item)
+                else act_item
+            )
+            new_policy = (
+                dict(act_policy, vertical_scope=dict(legacy_scope))
+                if (isinstance(act_policy, Mapping) and act_policy and "grant" not in act_policy
+                    and _is_legacy_key_absent(act_policy))
+                else act_policy
+            )
+            if new_item is act_item and new_policy is act_policy:
+                return raw_activation
+            return dict(raw_activation, item=new_item, policy=new_policy)
+    return raw_activation
+
+
+def _scope_is_stale(target_vertical, target_scope, stale) -> bool:
+    if not stale:
+        return False
+    if target_vertical in stale:
+        return True
+    return isinstance(target_scope, Mapping) and any(svc in stale for svc in target_scope)
+
+
+def _policy_matches_target(
+    norm_policy,
+    target_vertical,
+    target_version,
+    target_scope,
+    *,
+    progress=None,
+    field=None,
+    allow_unbound_grant: bool = False,
+) -> bool:
+    if not isinstance(norm_policy, Mapping) or not norm_policy:
+        return False
+    has_v = "vertical" in norm_policy
+    has_vv = "vertical_version" in norm_policy
+    has_vs = "vertical_scope" in norm_policy
+    if has_vs and (has_v or has_vv):
+        return False
+    if has_vs:
+        policy_vs = norm_policy.get("vertical_scope")
+        return (
+            target_vertical is None
+            and target_version is None
+            and is_valid_shared_vertical_scope(target_scope)
+            and is_valid_shared_vertical_scope(policy_vs)
+            and dict(policy_vs) == dict(target_scope)
+        )
+    if has_v or has_vv:
+        return (
+            has_v
+            and has_vv
+            and target_scope is None
+            and isinstance(target_vertical, str)
+            and bool(target_vertical.strip())
+            and isinstance(target_version, str)
+            and bool(target_version.strip())
+            and norm_policy.get("vertical") == target_vertical
+            and norm_policy.get("vertical_version") == target_version
+        )
+    if allow_unbound_grant and "grant" in norm_policy:
+        if target_scope is not None or progress is None or field is None:
+            return False
+        legacy = _legacy_builtin_vertical_binding(progress, field)
+        return legacy is not None and (target_vertical, target_version) == legacy
+    return False
+
+
+def _item_matches_target(norm_item, target_vertical, target_version, target_scope) -> bool:
+    if not isinstance(norm_item, Mapping):
+        return False
+    if (is_valid_shared_vertical_scope(target_scope)
+            and target_vertical is None
+            and target_version is None):
+        item_vs = norm_item.get("vertical_scope")
+        return (
+            norm_item.get("vertical") is None
+            and norm_item.get("vertical_version") is None
+            and is_valid_shared_vertical_scope(item_vs)
+            and dict(item_vs) == dict(target_scope)
+        )
+    if (isinstance(target_vertical, str) and bool(target_vertical.strip())
+            and isinstance(target_version, str) and bool(target_version.strip())):
+        return (
+            "vertical" in norm_item
+            and "vertical_version" in norm_item
+            and norm_item.get("vertical_scope") is None
+            and norm_item.get("vertical") == target_vertical
+            and norm_item.get("vertical_version") == target_version
+        )
+    return False
 
 
 def _prune_stale_bindings(
@@ -503,44 +696,28 @@ def _prune_stale_bindings(
         field = item["field"]
         ref = progress.operation_source(field)
         source = source_by_ref.get(ref) if ref else None
-        target_vertical, target_version = resolve_operation_vertical(
+        target_vertical, target_version, target_scope = resolve_operation_vertical_scope(
             progress, field, source=source, authoritative_verticals=authoritative_verticals
         )
-        norm_binding = _normalize_legacy_activation(progress, field, binding, target_vertical, target_version)
+        norm_binding = _normalize_legacy_activation(
+            progress, field, binding, target_vertical, target_version, target_scope
+        )
         norm_item = norm_binding["item"] if isinstance(norm_binding, Mapping) else item
         norm_policy = norm_binding.get("policy") if isinstance(norm_binding, Mapping) else None
-        policy_mismatch = False
-        if isinstance(norm_policy, Mapping):
-            if "grant" in norm_policy:
-                has_v = "vertical" in norm_policy
-                has_vv = "vertical_version" in norm_policy
-                if has_v or has_vv:
-                    policy_mismatch = (
-                        not has_v
-                        or not has_vv
-                        or target_vertical is None
-                        or target_version is None
-                        or norm_policy.get("vertical") != target_vertical
-                        or norm_policy.get("vertical_version") != target_version
-                    )
-                else:
-                    legacy = _legacy_builtin_vertical_binding(progress, field)
-                    policy_mismatch = legacy is None or (target_vertical, target_version) != legacy
-            else:
-                policy_mismatch = (
-                    "vertical" not in norm_policy
-                    or "vertical_version" not in norm_policy
-                    or norm_policy.get("vertical") != target_vertical
-                    or norm_policy.get("vertical_version") != target_version
-                )
-        if (target_vertical in stale
+        policy_mismatch = isinstance(norm_policy, Mapping) and not _policy_matches_target(
+            norm_policy,
+            target_vertical,
+            target_version,
+            target_scope,
+            progress=progress,
+            field=field,
+            allow_unbound_grant=True,
+        )
+        if (_scope_is_stale(target_vertical, target_scope, stale)
                 or ref != norm_item["account"]
                 or source is None
                 or source.version != norm_item["source_version"]
-                or "vertical" not in norm_item
-                or "vertical_version" not in norm_item
-                or target_vertical != norm_item.get("vertical")
-                or target_version != norm_item.get("vertical_version")
+                or not _item_matches_target(norm_item, target_vertical, target_version, target_scope)
                 or policy_mismatch):
             del data["activations"][key]
     for key, policy in list(data["policies"].items()):
@@ -551,16 +728,24 @@ def _prune_stale_bindings(
             continue
         ref = progress.operation_source(field)
         source = source_by_ref.get(ref) if ref else None
-        target_vertical, target_version = resolve_operation_vertical(
+        target_vertical, target_version, target_scope = resolve_operation_vertical_scope(
             progress, field, source=source, authoritative_verticals=authoritative_verticals
         )
-        norm_policy = _normalize_legacy_policy(progress, field, policy, target_vertical, target_version)
-        if (target_vertical in stale
-                or "vertical" not in norm_policy
-                or "vertical_version" not in norm_policy
+        norm_policy = _normalize_legacy_policy(
+            progress, field, policy, target_vertical, target_version, target_scope
+        )
+        if (_scope_is_stale(target_vertical, target_scope, stale)
+                or not isinstance(norm_policy, Mapping)
                 or norm_policy.get("account") != ref
-                or norm_policy.get("vertical") != target_vertical
-                or norm_policy.get("vertical_version") != target_version):
+                or not _policy_matches_target(
+                    norm_policy,
+                    target_vertical,
+                    target_version,
+                    target_scope,
+                    progress=progress,
+                    field=field,
+                    allow_unbound_grant=False,
+                )):
             del data["policies"][key]
 
 
@@ -602,7 +787,7 @@ def _view(ctx, progress, data, connectors, authority):
                 stale_verticals=stale_verticals,
             )
             is_stale = (
-                item.get("vertical") in stale_verticals
+                _scope_is_stale(item.get("vertical"), item.get("vertical_scope"), stale_verticals)
                 or "STALE_VERTICAL_CONFIG" in item["gaps"]
             )
             raw_policy = data["policies"].get(key)
@@ -612,15 +797,21 @@ def _view(ctx, progress, data, connectors, authority):
                 policy = _grant(ctx, authority, progress.applies_to, item, progress=progress)
             else:
                 candidate = _normalize_legacy_policy(
-                    progress, field, raw_policy, item.get("vertical"), item.get("vertical_version")
+                    progress, field, raw_policy,
+                    item.get("vertical"), item.get("vertical_version"), item.get("vertical_scope"),
                 )
                 if (not isinstance(candidate, Mapping)
                         or not candidate
-                        or "vertical" not in candidate
-                        or "vertical_version" not in candidate
                         or candidate.get("account") != ref
-                        or candidate.get("vertical") != item.get("vertical")
-                        or candidate.get("vertical_version") != item.get("vertical_version")
+                        or not _policy_matches_target(
+                            candidate,
+                            item.get("vertical"),
+                            item.get("vertical_version"),
+                            item.get("vertical_scope"),
+                            progress=progress,
+                            field=field,
+                            allow_unbound_grant=False,
+                        )
                         or not candidate.get("expires_at")
                         or datetime.fromisoformat(candidate["expires_at"]) <= now):
                     policy = None
@@ -628,7 +819,7 @@ def _view(ctx, progress, data, connectors, authority):
                     policy = candidate
             activation = _normalize_legacy_activation(
                 progress, field, data["activations"].get(key),
-                item.get("vertical"), item.get("vertical_version"),
+                item.get("vertical"), item.get("vertical_version"), item.get("vertical_scope"),
             )
             operations[key] = evaluate(item, policy, activation)
     sources = [dict(asdict(s), next_step={
@@ -1009,15 +1200,32 @@ class Onboarding:
                     raise ValueError("業態設定版本已變更，請先同步最新業態設定")
                 if "UNMAPPED_OPERATION" in row.get("gaps", ()):
                     raise ValueError("此操作尚未對應正式操作契約")
+                if ("MISSING_VERTICAL_BINDING" in row.get("gaps", ())
+                        or "WRONG_VERTICAL_BINDING" in row.get("gaps", ())):
+                    raise ValueError("操作尚未明確綁定適用業態，請先指定來源業態")
                 expiry = datetime.fromisoformat(args["expires_at"])
                 if expiry.utcoffset() is None:
                     raise ValueError("政策期限須含時區")
                 if not row["account"] or expiry <= ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]:
                     raise ValueError("缺少指定來源或政策已過期")
+                row_v = row.get("vertical")
+                row_vv = row.get("vertical_version")
+                row_vs = row.get("vertical_scope")
+                if (isinstance(row_v, str) and row_v.strip()
+                        and isinstance(row_vv, str) and row_vv.strip()
+                        and row_vs is None):
+                    policy_binding = dict(vertical=row_v, vertical_version=row_vv)
+                elif (row_v is None and row_vv is None
+                      and is_valid_shared_vertical_scope(row_vs)
+                      and row.get("field") in OPERATIONS
+                      and row.get("field") not in TRANSACTION_FIELDS
+                      and row.get("field") not in p.custom_live_fields):
+                    policy_binding = dict(vertical_scope=dict(row_vs))
+                else:
+                    raise ValueError("操作缺少可驗證的業態適用範圍")
                 data["policies"][key] = dict(
                     detail,
-                    vertical=row.get("vertical"),
-                    vertical_version=row.get("vertical_version"),
+                    **policy_binding,
                     version=revision+1,
                     expires_at=expiry.isoformat(),
                 )

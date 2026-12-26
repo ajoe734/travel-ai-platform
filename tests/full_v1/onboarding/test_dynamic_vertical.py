@@ -2108,3 +2108,362 @@ def test_auto_policy_grant_requires_vertical_and_version_binding(monkeypatch):
         "target_revision": 1, "expires_at": "2030-01-01T00:00:00Z",
         "requested_role": "EMPLOYEE", "created_at": AT,
     })
+
+
+def test_shared_customer_service_scope_and_builtin_shared_transaction_binding(monkeypatch):
+    """Codex R5-1 regression: 多業態共用客服具可驗證 vertical_scope；純內建多業態共用交易須明列 MISSING_VERTICAL_BINDING 並拒絕無效 POLICY。"""
+    from connectors.mocks.services import SupplierMock
+    from services.onboarding import service
+
+    grants = {}
+
+    def _fake_get_grant(self, tenant_id, key):
+        return grants.get(key)
+
+    monkeypatch.setattr(service.PostgresAuthorizationRepository, "get_grant", _fake_get_grant)
+
+    def _make_grant(account, channel, operation, purpose, *, vertical_scope=None, extra_payload=None):
+        payload = {
+            "principal_kind": "AI_AGENT",
+            "resource_scope": "TENANT_TARGET_TYPE",
+            "manifest_items": [{"account": account, "channel": channel, "operation": operation}],
+            "service_or_policy_version": "v1",
+            "purpose": purpose,
+        }
+        if vertical_scope is not None:
+            payload["vertical_scope"] = dict(vertical_scope)
+        if extra_payload:
+            payload.update(extra_payload)
+        return {"payload": payload, "budget_remaining": 5, "expiry": "2030-01-01T00:00:00Z"}
+
+    # 1. 純內建多業態共用客服：["lodging", "experience"] + work=["channel", "phone"]
+    tenant_bi = "tenant-r5-builtin-cs"
+    scope_bi = Scope(tenant_bi, tenant_bi)
+    conn_bi = _InMemoryConn()
+    conn_bi.accounts.add((tenant_bi, "acc-msg", "OTA"))
+    ctx_bi = _FakeCtx(tenant_bi, conn=conn_bi)
+    msg_bi = MessagingMock(MockAccount(tenant_bi, "acc-msg", AT), {})
+    api_bi = Onboarding({"acc-msg": msg_bi})
+
+    api_bi.change(ctx_bi, "OTA", 0, "START", services=["lodging", "experience"], work=["channel", "phone"])
+    api_bi.change(
+        ctx_bi, "OTA", 1, "SOURCE",
+        source=_src(scope_bi, "acc-msg", operations=("channel", "phone")),
+    )
+    api_bi.change(ctx_bi, "OTA", 2, "POLICY", operation="text_message.read", expires_at="2030-01-01T00:00:00Z")
+    api_bi.change(ctx_bi, "OTA", 3, "POLICY", operation="telephone.transfer", expires_at="2030-01-01T00:00:00Z")
+
+    expected_bi_scope = {"experience": "builtin-v1", "lodging": "builtin-v1"}
+    stored_bi_policies = conn_bi.revisions[-1][6].obj["policies"]
+    for op_key in ("text_message.read", "telephone.transfer"):
+        assert stored_bi_policies[op_key]["vertical_scope"] == expected_bi_scope
+        assert "vertical" not in stored_bi_policies[op_key]
+        assert "vertical_version" not in stored_bi_policies[op_key]
+
+    res_bi = api_bi.resume(ctx_bi, "OTA")
+    for op_key in ("text_message.read", "telephone.transfer"):
+        op_row = res_bi["operations"][op_key]
+        assert op_row["state"] == "READY"
+        assert op_row["gaps"] == []
+        assert op_row["vertical"] is None and op_row["vertical_version"] is None
+        assert op_row["vertical_scope"] == expected_bi_scope
+
+    api_bi.change(ctx_bi, "OTA", 4, "ENABLE", operation="text_message.read")
+    api_bi.change(ctx_bi, "OTA", 5, "ENABLE", operation="telephone.transfer")
+    active_bi = api_bi.resume(ctx_bi, "OTA")
+    assert set(active_bi["available"]) == {"text_message.read", "telephone.transfer"}
+    assert active_bi["operations"]["text_message.read"]["state"] == "ACTIVE_SIMULATION"
+    assert active_bi["operations"]["telephone.transfer"]["state"] == "ACTIVE_SIMULATION"
+
+    # 重送相同 SOURCE 保留 ACTIVE_SIMULATION
+    api_bi.change(
+        ctx_bi, "OTA", 6, "SOURCE",
+        source=_src(scope_bi, "acc-msg", operations=("channel", "phone")),
+    )
+    assert api_bi.resume(ctx_bi, "OTA")["operations"]["text_message.read"]["state"] == "ACTIVE_SIMULATION"
+
+    # 純內建歷史快照缺鍵相容（移除 vertical / vertical_version / vertical_scope）
+    saved_snap = json.loads(json.dumps(conn_bi.revisions[-1][6].obj))
+    snap_stripped = conn_bi.revisions[-1][6].obj
+    for target in (
+        snap_stripped["policies"]["text_message.read"],
+        snap_stripped["activations"]["text_message.read"]["policy"],
+        snap_stripped["activations"]["text_message.read"]["item"],
+    ):
+        target.pop("vertical", None)
+        target.pop("vertical_version", None)
+        target.pop("vertical_scope", None)
+    assert api_bi.resume(ctx_bi, "OTA")["operations"]["text_message.read"]["state"] == "ACTIVE_SIMULATION"
+
+    # 明示 vertical=None / vertical_version=None（無 vertical_scope）仍嚴格拒絕
+    snap_explicit_none = json.loads(json.dumps(saved_snap))
+    for target in (
+        snap_explicit_none["policies"]["text_message.read"],
+        snap_explicit_none["activations"]["text_message.read"]["policy"],
+        snap_explicit_none["activations"]["text_message.read"]["item"],
+    ):
+        target.pop("vertical_scope", None)
+        target["vertical"] = None
+        target["vertical_version"] = None
+    conn_bi.revisions[-1] = (*conn_bi.revisions[-1][:6], type(conn_bi.revisions[-1][6])(snap_explicit_none))
+    explicit_none_row = api_bi.resume(ctx_bi, "OTA")["operations"]["text_message.read"]
+    assert explicit_none_row["state"] == "BLOCKED"
+    assert explicit_none_row["policy"] is None
+    assert "MISSING_POLICY" in explicit_none_row["gaps"]
+
+    # 還原並改綁來源至單一業態 lodging → 清除舊 shared vertical_scope 政策與啟用
+    conn_bi.revisions[-1] = (*conn_bi.revisions[-1][:6], type(conn_bi.revisions[-1][6])(saved_snap))
+    api_bi.change(
+        ctx_bi, "OTA", 7, "SOURCE",
+        source=_src(scope_bi, "acc-msg", operations=("channel", "phone"), vertical="lodging"),
+    )
+    rebound_bi = api_bi.resume(ctx_bi, "OTA")["operations"]["text_message.read"]
+    assert rebound_bi["state"] == "BLOCKED"
+    assert "MISSING_POLICY" in rebound_bi["gaps"]
+    assert rebound_bi["vertical"] == "lodging"
+    assert rebound_bi["vertical_version"] == "builtin-v1"
+    assert "vertical_scope" not in rebound_bi
+
+    # 2. 混合業態共用客服：["dive", "experience"]（dive 仍為 DRAFT v1）
+    tenant_mix = "tenant-r5-mixed-cs"
+    scope_mix = Scope(tenant_mix, tenant_mix)
+    conn_mix = _InMemoryConn()
+    conn_mix.accounts.add((tenant_mix, "acc-msg", "OTA"))
+    conn_mix.accounts.add((tenant_mix, "acc-msg-line", "LINE"))
+    ctx_mix = _FakeCtx(tenant_mix, conn=conn_mix)
+    api_mix = Onboarding({
+        "acc-msg": MessagingMock(MockAccount(tenant_mix, "acc-msg", AT), {}),
+        "acc-msg-line": MessagingMock(MockAccount(tenant_mix, "acc-msg-line", AT), {}),
+    })
+
+    api_mix.change(ctx_mix, "OTA", 0, "START", services=["dive", "experience"], work=["channel", "phone"])
+    api_mix.change(
+        ctx_mix, "OTA", 1, "SOURCE",
+        source=_src(scope_mix, "acc-msg", operations=("channel", "phone")),
+    )
+    api_mix.change(ctx_mix, "OTA", 2, "POLICY", operation="text_message.read", expires_at="2030-01-01T00:00:00Z")
+    api_mix.change(ctx_mix, "OTA", 3, "POLICY", operation="telephone.transfer", expires_at="2030-01-01T00:00:00Z")
+
+    expected_mix_v1 = {"dive": "v1", "experience": "builtin-v1"}
+    stored_mix_policies = conn_mix.revisions[-1][6].obj["policies"]
+    for op_key in ("text_message.read", "telephone.transfer"):
+        assert stored_mix_policies[op_key]["vertical_scope"] == expected_mix_v1
+        assert "vertical" not in stored_mix_policies[op_key]
+        assert "vertical_version" not in stored_mix_policies[op_key]
+
+    res_mix = api_mix.resume(ctx_mix, "OTA")
+    for op_key in ("text_message.read", "telephone.transfer"):
+        assert res_mix["operations"][op_key]["state"] == "READY"
+        assert res_mix["operations"][op_key]["vertical_scope"] == expected_mix_v1
+
+    api_mix.change(ctx_mix, "OTA", 4, "ENABLE", operation="text_message.read")
+    assert "text_message.read" in api_mix.resume(ctx_mix, "OTA")["available"]
+
+    # 混合業態缺鍵快照不可被當成純內建歷史快照補齊
+    saved_mix_snap = json.loads(json.dumps(conn_mix.revisions[-1][6].obj))
+    stripped_mix_snap = json.loads(json.dumps(saved_mix_snap))
+    for target in (
+        stripped_mix_snap["policies"]["text_message.read"],
+        stripped_mix_snap["activations"]["text_message.read"]["policy"],
+        stripped_mix_snap["activations"]["text_message.read"]["item"],
+    ):
+        target.pop("vertical", None)
+        target.pop("vertical_version", None)
+        target.pop("vertical_scope", None)
+    conn_mix.revisions[-1] = (*conn_mix.revisions[-1][:6], type(conn_mix.revisions[-1][6])(stripped_mix_snap))
+    stripped_mix_row = api_mix.resume(ctx_mix, "OTA")["operations"]["text_message.read"]
+    assert stripped_mix_row["state"] == "BLOCKED"
+    assert stripped_mix_row["policy"] is None
+    assert "MISSING_POLICY" in stripped_mix_row["gaps"]
+    conn_mix.revisions[-1] = (*conn_mix.revisions[-1][:6], type(conn_mix.revisions[-1][6])(saved_mix_snap))
+
+    # 另一渠道確認 dive 升版 v2 → OTA 共用客服立即 STALE_VERTICAL_CONFIG / SYNC_VERTICAL
+    api_mix.change(ctx_mix, "LINE", 0, "START", services=["dive"], work=["channel"])
+    api_mix.change(ctx_mix, "LINE", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    stale_mix = api_mix.resume(ctx_mix, "OTA")["operations"]["text_message.read"]
+    assert stale_mix["state"] == "BLOCKED"
+    assert "STALE_VERTICAL_CONFIG" in stale_mix["gaps"]
+    assert stale_mix["next_step"] == "SYNC_VERTICAL"
+    assert stale_mix["policy"] is None
+    with pytest.raises(ValueError, match="業態設定版本已變更"):
+        api_mix.change(ctx_mix, "OTA", 5, "POLICY", operation="text_message.read", expires_at="2030-01-01T00:00:00Z")
+
+    # SYNC_VERTICAL 後清除 v1 vertical_scope 政策與啟用，重設政策即寫入 v2 並可重新啟用
+    api_mix.change(ctx_mix, "OTA", 5, "SYNC_VERTICAL", vertical="dive")
+    synced_mix = api_mix.resume(ctx_mix, "OTA")["operations"]["text_message.read"]
+    assert synced_mix["state"] == "BLOCKED"
+    assert "MISSING_POLICY" in synced_mix["gaps"]
+    assert synced_mix["vertical_scope"] == {"dive": "v2", "experience": "builtin-v1"}
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_mix.change(ctx_mix, "OTA", 6, "ENABLE", operation="text_message.read")
+    api_mix.change(ctx_mix, "OTA", 6, "POLICY", operation="text_message.read", expires_at="2030-01-01T00:00:00Z")
+    api_mix.change(ctx_mix, "OTA", 7, "ENABLE", operation="text_message.read")
+    re_enabled_mix = api_mix.resume(ctx_mix, "OTA")["operations"]["text_message.read"]
+    assert re_enabled_mix["state"] == "ACTIVE_SIMULATION"
+    assert re_enabled_mix["vertical_scope"] == {"dive": "v2", "experience": "builtin-v1"}
+
+    # 3. 明確綁定單一業態客服正例 + 衝突綁定反例
+    for label, services, bound_v, expected_vv in (
+        ("builtin-bound", ["lodging", "experience"], "lodging", "builtin-v1"),
+        ("mixed-bound", ["dive", "experience"], "dive", "v1"),
+    ):
+        t_b = f"tenant-r5-{label}"
+        s_b = Scope(t_b, t_b)
+        c_b = _InMemoryConn()
+        c_b.accounts.add((t_b, "acc-msg", "OTA"))
+        ctx_b = _FakeCtx(t_b, conn=c_b)
+        api_b = Onboarding({"acc-msg": MessagingMock(MockAccount(t_b, "acc-msg", AT), {})})
+        api_b.change(ctx_b, "OTA", 0, "START", services=services, work=["channel", "phone"])
+        api_b.change(
+            ctx_b, "OTA", 1, "SOURCE",
+            source=_src(s_b, "acc-msg", operations=("channel", "phone"), vertical=bound_v),
+        )
+        api_b.change(ctx_b, "OTA", 2, "POLICY", operation="text_message.read", expires_at="2030-01-01T00:00:00Z")
+        api_b.change(ctx_b, "OTA", 3, "POLICY", operation="telephone.transfer", expires_at="2030-01-01T00:00:00Z")
+        row_b = api_b.resume(ctx_b, "OTA")["operations"]["text_message.read"]
+        assert row_b["state"] == "READY"
+        assert row_b["vertical"] == bound_v and row_b["vertical_version"] == expected_vv
+        assert "vertical_scope" not in row_b
+        api_b.change(ctx_b, "OTA", 4, "ENABLE", operation="text_message.read")
+        assert api_b.resume(ctx_b, "OTA")["available"] == ["text_message.read"]
+
+    # 客服來源與呼叫端指定業態衝突 → WRONG_VERTICAL_BINDING / BIND_VERTICAL_SERVICE
+    p_cs_conflict = Progress(
+        scope_bi, ("lodging", "experience"), ("channel",), "OTA"
+    ).add_source(_src(scope_bi, "acc-msg", operations=("channel",), vertical="lodging"))
+    cs_conflict = inspect_operation(p_cs_conflict, "channel", "text_message.read", msg_bi, NOW, vertical="experience")
+    assert "WRONG_VERTICAL_BINDING" in cs_conflict["gaps"]
+    assert cs_conflict["next_step"] == "BIND_VERTICAL_SERVICE"
+
+    # 4. 純內建多業態共用交易操作：POLICY 前即明列 MISSING_VERTICAL_BINDING / BIND_VERTICAL_SERVICE 並拒絕 POLICY
+    tenant_tx = "tenant-r5-builtin-tx"
+    scope_tx = Scope(tenant_tx, tenant_tx)
+    conn_tx = _InMemoryConn()
+    conn_tx.accounts.update({
+        (tenant_tx, "acc-exp", "OTA"),
+        (tenant_tx, "acc-pay", "OTA"),
+    })
+    ctx_tx = _FakeCtx(tenant_tx, conn=conn_tx)
+    api_tx = Onboarding({
+        "acc-exp": ExperienceReservationMock({}, account=MockAccount(tenant_tx, "acc-exp", AT)),
+        "acc-pay": PaymentMock(MockAccount(tenant_tx, "acc-pay", AT)),
+    })
+    api_tx.change(ctx_tx, "OTA", 0, "START", services=["lodging", "experience"], work=["booking", "payment", "refund"])
+    api_tx.change(ctx_tx, "OTA", 1, "SOURCE", source=_src(scope_tx, "acc-exp", operations=("booking",)))
+    api_tx.change(ctx_tx, "OTA", 2, "SOURCE", source=_src(scope_tx, "acc-pay", operations=("payment", "refund")))
+    view_tx = api_tx.resume(ctx_tx, "OTA")
+    for op_key in ("booking.create", "booking.lookup", "payment.capture", "refund.create"):
+        row_tx = view_tx["operations"][op_key]
+        assert row_tx["state"] == "BLOCKED"
+        assert "MISSING_VERTICAL_BINDING" in row_tx["gaps"]
+        assert row_tx["next_step"] == "BIND_VERTICAL_SERVICE"
+        assert "vertical_scope" not in row_tx
+    with pytest.raises(ValueError, match="明確綁定適用業態"):
+        api_tx.change(ctx_tx, "OTA", 3, "POLICY", operation="booking.create", expires_at="2030-01-01T00:00:00Z")
+    with pytest.raises(ValueError, match="明確綁定適用業態"):
+        api_tx.change(ctx_tx, "OTA", 3, "POLICY", operation="payment.capture", expires_at="2030-01-01T00:00:00Z")
+    with pytest.raises(PermissionError, match="MISSING_VERTICAL_BINDING"):
+        api_tx.change(ctx_tx, "OTA", 3, "ENABLE", operation="booking.create")
+
+    # 明綁後即可通過並啟用
+    api_tx.change(ctx_tx, "OTA", 3, "SOURCE", source=_src(scope_tx, "acc-exp", operations=("booking",), vertical="experience"))
+    api_tx.change(ctx_tx, "OTA", 4, "SOURCE", source=_src(scope_tx, "acc-pay", operations=("payment", "refund"), vertical="lodging"))
+    api_tx.change(ctx_tx, "OTA", 5, "POLICY", operation="booking.create", expires_at="2030-01-01T00:00:00Z")
+    api_tx.change(ctx_tx, "OTA", 6, "POLICY", operation="payment.capture", expires_at="2030-01-01T00:00:00Z")
+    api_tx.change(ctx_tx, "OTA", 7, "ENABLE", operation="booking.create")
+    api_tx.change(ctx_tx, "OTA", 8, "ENABLE", operation="payment.capture")
+    assert set(api_tx.resume(ctx_tx, "OTA")["available"]) == {"booking.create", "payment.capture"}
+
+    # 純內建 agency + transport 的共用 supplier_confirmation 同樣缺件提示並拒絕 POLICY
+    tenant_sup = "tenant-r5-sup"
+    scope_sup = Scope(tenant_sup, tenant_sup)
+    conn_sup = _InMemoryConn()
+    conn_sup.accounts.add((tenant_sup, "acc-sup", "OTA"))
+    ctx_sup = _FakeCtx(tenant_sup, conn=conn_sup)
+    api_sup = Onboarding({"acc-sup": SupplierMock(MockAccount(tenant_sup, "acc-sup", AT), {})})
+    api_sup.change(ctx_sup, "OTA", 0, "START", services=["agency", "transport"], work=["supplier_confirmation"])
+    api_sup.change(ctx_sup, "OTA", 1, "SOURCE", source=_src(scope_sup, "acc-sup", operations=("supplier_confirmation",)))
+    sup_row = api_sup.resume(ctx_sup, "OTA")["operations"]["supplier.request"]
+    assert sup_row["state"] == "BLOCKED"
+    assert "MISSING_VERTICAL_BINDING" in sup_row["gaps"]
+    assert sup_row["next_step"] == "BIND_VERTICAL_SERVICE"
+    with pytest.raises(ValueError, match="明確綁定適用業態"):
+        api_sup.change(ctx_sup, "OTA", 2, "POLICY", operation="supplier.request", expires_at="2030-01-01T00:00:00Z")
+
+    # 5. 安全邊界：未綁定舊 grant 不可覆蓋共用客服或交易；vertical_scope grant 僅限共用客服且隨升版失效
+    for label, services, expected_scope in (
+        ("grant-bi", ["lodging", "experience"], {"experience": "builtin-v1", "lodging": "builtin-v1"}),
+        ("grant-mix", ["dive", "experience"], {"dive": "v1", "experience": "builtin-v1"}),
+    ):
+        t_g = f"tenant-r5-{label}"
+        s_g = Scope(t_g, t_g)
+        c_g = _InMemoryConn()
+        c_g.accounts.add((t_g, "acc-msg", "OTA"))
+        c_g.grant_ids_by_op[(t_g, "text_message.read")] = [f"unbound-{label}"]
+        grants[f"unbound-{label}"] = _make_grant("acc-msg", "OTA", "text_message.read", "CS")
+        ctx_g = _FakeCtx(t_g, conn=c_g)
+        api_g = Onboarding({"acc-msg": MessagingMock(MockAccount(t_g, "acc-msg", AT), {})}, object())
+        api_g.change(ctx_g, "OTA", 0, "START", services=services, work=["channel"])
+        api_g.change(ctx_g, "OTA", 1, "SOURCE", source=_src(s_g, "acc-msg", operations=("channel",)))
+        unbound_row = api_g.resume(ctx_g, "OTA")["operations"]["text_message.read"]
+        assert unbound_row["state"] == "BLOCKED"
+        assert unbound_row["policy"] is None
+        assert "MISSING_POLICY" in unbound_row["gaps"]
+
+        # 改提供匹配 vertical_scope 的 grant → READY
+        c_g.grant_ids_by_op[(t_g, "text_message.read")] = [f"scoped-{label}"]
+        grants[f"scoped-{label}"] = _make_grant(
+            "acc-msg", "OTA", "text_message.read", "CS", vertical_scope=expected_scope
+        )
+        scoped_row = api_g.resume(ctx_g, "OTA")["operations"]["text_message.read"]
+        assert scoped_row["state"] == "READY"
+        assert scoped_row["policy"]["vertical_scope"] == expected_scope
+        assert "vertical" not in scoped_row["policy"]
+
+        if label == "grant-mix":
+            api_g.change(ctx_g, "OTA", 2, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+            upgraded_row = api_g.resume(ctx_g, "OTA")["operations"]["text_message.read"]
+            assert upgraded_row["state"] == "BLOCKED"
+            assert upgraded_row["policy"] is None
+            assert "MISSING_POLICY" in upgraded_row["gaps"]
+
+    # vertical_scope grant 不可用於交易操作
+    c_tx_g = _InMemoryConn()
+    c_tx_g.grant_ids_by_op[(tenant_tx, "booking.create")] = ["tx-scoped"]
+    grants["tx-scoped"] = _make_grant(
+        "acc-exp", "OTA", "booking.create", "BOOKING",
+        vertical_scope={"experience": "builtin-v1", "lodging": "builtin-v1"},
+    )
+    ctx_tx_g = _FakeCtx(tenant_tx, conn=c_tx_g)
+    forged_tx_item = dict(
+        field="booking", operation="booking.create", account="acc-exp",
+        vertical=None, vertical_version=None,
+        vertical_scope={"experience": "builtin-v1", "lodging": "builtin-v1"},
+        mode="SIMULATION", environment="sandbox", gaps=[], next_step="ENABLE",
+    )
+    assert service._grant(ctx_tx_g, object(), "OTA", forged_tx_item) is None
+    assert evaluate(
+        forged_tx_item,
+        {"version": 1, "vertical_scope": {"experience": "builtin-v1", "lodging": "builtin-v1"}},
+        None,
+    )["state"] == "BLOCKED"
+
+    valid_cs_item = dict(
+        field="channel", operation="text_message.read", account="acc-msg",
+        vertical=None, vertical_version=None,
+        vertical_scope={"experience": "builtin-v1", "lodging": "builtin-v1"},
+        mode="SIMULATION", environment="sandbox", gaps=[], next_step="ENABLE",
+    )
+    assert evaluate(
+        valid_cs_item,
+        {"version": 1, "vertical_scope": {"lodging": "builtin-v1", "experience": "builtin-v1"}},
+        None,
+    )["state"] == "READY"
+    for bad_policy in (
+        {"version": 1, "vertical": "lodging", "vertical_version": "builtin-v1", "vertical_scope": {"experience": "builtin-v1", "lodging": "builtin-v1"}},
+        {"version": 1, "vertical_scope": None},
+        {"version": 1, "vertical_scope": {"lodging": "builtin-v1"}},
+        {"version": 1, "vertical": None, "vertical_version": None},
+    ):
+        assert evaluate(valid_cs_item, bad_policy, None)["state"] == "BLOCKED"
+
