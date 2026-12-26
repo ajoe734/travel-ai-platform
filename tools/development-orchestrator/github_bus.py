@@ -38,6 +38,267 @@ from watch_events import render_wakeup_message
 
 COMMENT_MARKER = "<!-- pantheon-bus -->"
 MAX_PROCESSED_IDS = 2000
+DEFAULT_WORKBENCH_BROWSER_PATHS = (
+    "clients/full_v1/**",
+    "tests/full_v1_browser/**",
+    ".github/workflows/workbench-browser.yml",
+    "services/**",
+    "scripts/run_full_v1.py",
+    "db/**",
+    "connectors/**",
+    "specs/full_v1/shared/**",
+    "tests/db/conftest.py",
+    "tests/db/full_v1_acceptance/test_transfer_attempt_http.py",
+    "tests/db/full_v1_application/test_thread_http.py",
+    "tests/db/full_v1_conversations/test_text_channels_pg.py",
+    "tests/db/full_v1_execution/test_thread_lease.py",
+    "tests/db/full_v1_schema/test_thread.py",
+    "tests/db/full_v1_voice/test_travel_gateway_pg.py",
+)
+DEFAULT_FULL_CI_GATE: dict[str, Any] = {
+    "enabled": True,
+    "unpassable_result_timeout_seconds": 60,
+    "trigger": {
+        "enabled": True,
+        "method": "label",
+        "label": "ci-full",
+        "retry_backoff_seconds": [30, 60, 120, 300],
+        "run_appearance_timeout_seconds": 120,
+        "max_unobserved_retries": 1,
+    },
+    "workflows": [
+        {
+            "workflow": "Repository validation",
+            "path": ".github/workflows/repository-validation.yml",
+            "allowed_events": ["pull_request"],
+            "required_jobs": [
+                "validate",
+                "db-migration-lifecycle",
+                "db-repository-tests",
+            ],
+            "required": True,
+        },
+        {
+            "workflow": "Workbench browser",
+            "path": ".github/workflows/workbench-browser.yml",
+            "allowed_events": ["pull_request"],
+            "required_jobs": [
+                "workbench-browser",
+                "workbench-api-browser",
+            ],
+            "required": False,
+            "paths": list(DEFAULT_WORKBENCH_BROWSER_PATHS),
+        },
+    ],
+}
+_FAILURE_CONCLUSIONS = frozenset(
+    {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+)
+_UNPASSABLE_COMPLETED_WORKFLOW_STATUSES = frozenset(
+    {"skipped", "incomplete", "missing_jobs"}
+)
+_FULL_CI_GATE_TERMINAL_TRIGGER_STATES = frozenset(
+    {"reused_existing", "run_observed", "unobserved_timeout"}
+)
+
+
+def full_ci_gate_settings(config: dict[str, Any]) -> dict[str, Any]:
+    bus_cfg = config.get("github_bus", {}) or {}
+    override = bus_cfg.get("full_ci_gate") or {}
+    default_trigger = DEFAULT_FULL_CI_GATE["trigger"]
+    override_trigger = override.get("trigger") or {}
+    trigger = {
+        "enabled": bool(override_trigger.get("enabled", default_trigger["enabled"])),
+        "method": str(override_trigger.get("method") or default_trigger["method"]),
+        "label": str(override_trigger.get("label") or default_trigger["label"]),
+        "retry_backoff_seconds": list(
+            override_trigger.get("retry_backoff_seconds")
+            or default_trigger["retry_backoff_seconds"]
+        ),
+        "run_appearance_timeout_seconds": max(
+            1,
+            int(
+                override_trigger.get(
+                    "run_appearance_timeout_seconds",
+                    default_trigger["run_appearance_timeout_seconds"],
+                )
+            ),
+        ),
+        "max_unobserved_retries": max(
+            0,
+            int(
+                override_trigger.get(
+                    "max_unobserved_retries",
+                    default_trigger["max_unobserved_retries"],
+                )
+            ),
+        ),
+    }
+    workflows = override.get("workflows")
+    if not isinstance(workflows, list) or not workflows:
+        workflows = [
+            {
+                **item,
+                "allowed_events": list(item["allowed_events"]),
+                "required_jobs": list(item["required_jobs"]),
+                **({"paths": list(item["paths"])} if "paths" in item else {}),
+            }
+            for item in DEFAULT_FULL_CI_GATE["workflows"]
+        ]
+    return {
+        "enabled": bool(override.get("enabled", DEFAULT_FULL_CI_GATE["enabled"])),
+        "unpassable_result_timeout_seconds": max(
+            0,
+            int(
+                override.get(
+                    "unpassable_result_timeout_seconds",
+                    DEFAULT_FULL_CI_GATE["unpassable_result_timeout_seconds"],
+                )
+            ),
+        ),
+        "trigger": trigger,
+        "workflows": workflows,
+    }
+
+
+def _compile_github_path_pattern(pattern: str) -> re.Pattern[str]:
+    normalized = str(pattern or "").strip().lstrip("./")
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(normalized)
+    while idx < length:
+        if normalized.startswith("**/", idx):
+            parts.append("(?:.*/)?")
+            idx += 3
+        elif normalized.startswith("/**", idx) and idx + 3 == length:
+            parts.append("/.*")
+            idx += 3
+        elif normalized.startswith("**", idx):
+            parts.append(".*")
+            idx += 2
+        elif normalized[idx] == "*":
+            parts.append("[^/]*")
+            idx += 1
+        elif normalized[idx] == "?":
+            parts.append("[^/]")
+            idx += 1
+        else:
+            parts.append(re.escape(normalized[idx]))
+            idx += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def github_path_matches(file_path: str, pattern: str) -> bool:
+    candidate = str(file_path or "").strip().lstrip("./")
+    if not candidate or not pattern:
+        return False
+    return bool(_compile_github_path_pattern(pattern).fullmatch(candidate))
+
+
+def matching_workflow_paths(changed_files: list[str], patterns: list[str]) -> list[str]:
+    matched: list[str] = []
+    for file_path in changed_files:
+        if any(github_path_matches(file_path, pattern) for pattern in patterns):
+            matched.append(file_path)
+    return matched
+
+
+def fetch_pr_changed_files_count(repo: str, number: int) -> int:
+    payload = gh_json(["pr", "view", str(number), "--repo", repo, "--json", "changedFiles"])
+    count = payload.get("changedFiles") if isinstance(payload, dict) else None
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        raise GitHubBusError(
+            f"GitHub did not return authoritative changedFiles count for PR #{number}"
+        )
+    return count
+
+
+def fetch_pr_changed_files(
+    repo: str,
+    number: int,
+    *,
+    expected_count: int | None = None,
+) -> list[str]:
+    if expected_count is None:
+        expected_count = fetch_pr_changed_files_count(repo, number)
+    if (
+        not isinstance(expected_count, int)
+        or isinstance(expected_count, bool)
+        or expected_count < 0
+    ):
+        raise GitHubBusError(f"Invalid authoritative changedFiles count for PR #{number}")
+    payload = gh_json([
+        "api",
+        f"repos/{repo}/pulls/{number}/files?per_page=100",
+        "--paginate",
+        "--slurp",
+    ])
+    if not isinstance(payload, list):
+        raise GitHubBusError(f"GitHub did not return changed files for PR #{number}")
+    if not payload:
+        pages: list[list[Any]] = []
+    elif all(isinstance(item, dict) for item in payload):
+        pages = [payload]
+    elif all(isinstance(page, list) for page in payload):
+        pages = payload
+    else:
+        raise GitHubBusError(f"Invalid changed files page for PR #{number}")
+    files: list[str] = []
+    seen: set[str] = set()
+    raw_row_count = 0
+    for page in pages:
+        for item in page:
+            if not isinstance(item, dict):
+                raise GitHubBusError(f"Invalid changed file entry for PR #{number}")
+            filename = item.get("filename")
+            if not isinstance(filename, str) or not filename.strip():
+                raise GitHubBusError(f"Invalid changed file entry for PR #{number}")
+            prev_filename = item.get("previous_filename")
+            if prev_filename is not None and (
+                not isinstance(prev_filename, str) or not prev_filename.strip()
+            ):
+                raise GitHubBusError(f"Invalid previous_filename entry for PR #{number}")
+            raw_row_count += 1
+            for value in (filename, prev_filename):
+                if isinstance(value, str) and value not in seen:
+                    seen.add(value)
+                    files.append(value)
+    if raw_row_count != expected_count:
+        raise GitHubBusError(
+            f"PR #{number} changed file count mismatch: fetched {raw_row_count} row(s), "
+            f"expected authoritative changedFiles={expected_count}"
+        )
+    return files
+
+
+def fetch_head_workflow_runs(repo: str, head_sha: str) -> list[dict[str, Any]]:
+    payload = gh_json([
+        "api",
+        f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100",
+        "--paginate",
+        "--slurp",
+    ])
+    pages = payload if isinstance(payload, list) else [payload]
+    if not pages or any(
+        not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list)
+        for page in pages
+    ):
+        raise GitHubBusError("GitHub did not return workflow run metadata")
+    return [run for page in pages for run in page["workflow_runs"]]
+
+
+def fetch_pr_labels(repo: str, number: int) -> list[str]:
+    payload = gh_json(["pr", "view", str(number), "--repo", repo, "--json", "labels"])
+    if not isinstance(payload, dict) or not isinstance(payload.get("labels"), list):
+        raise GitHubBusError(f"GitHub did not return labels for PR #{number}")
+    names: list[str] = []
+    for item in payload["labels"]:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            names.append(item["name"])
+        elif isinstance(item, str):
+            names.append(item)
+    return names
 
 
 class GitHubBusError(RuntimeError):
@@ -87,6 +348,10 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("ops_issue"),
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
+                entry.get("full_ci_trigger"),
+                entry.get("full_ci_gate"),
+                entry.get("full_ci_observed"),
+                entry.get("full_ci_unpassable"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -96,6 +361,11 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     state["processed_comment_ids"] = state.get("processed_comment_ids", [])[-MAX_PROCESSED_IDS:]
     state["processed_webhook_deliveries"] = state.get("processed_webhook_deliveries", [])[-MAX_PROCESSED_IDS:]
     write_json(config_path(config, "github_bus_state"), state)
+
+
+def _persist_bus_state_if_configured(config: dict[str, Any], state: dict[str, Any]) -> None:
+    if (config.get("paths") or {}).get("github_bus_state"):
+        save_bus_state(config, state)
 
 
 def trim_text(value: str | None, limit: int = 400) -> str:
@@ -787,7 +1057,7 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             "--repo",
             repo,
             "--json",
-            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup",
+            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup,changedFiles",
         ]
     )
     if not isinstance(data, dict):
@@ -1054,6 +1324,1751 @@ def awaiting_ci_recovery(task: dict[str, Any]) -> bool:
     )
 
 
+def _workflow_matches_spec(run: dict[str, Any], spec: dict[str, Any]) -> bool:
+    expected_path = str(spec.get("path") or "").strip()
+    expected_name = str(spec.get("workflow") or "").strip()
+    if not expected_path and not expected_name:
+        return False
+    run_path = str(run.get("path") or "").strip()
+    run_name = str(run.get("name") or "").strip()
+    if expected_path and run_path != expected_path:
+        return False
+    if expected_name and run_name != expected_name:
+        return False
+    return True
+
+
+def _latest_checks_by_run_job(checks: list[Any]) -> dict[tuple[int, str], dict[str, Any]]:
+    latest: dict[tuple[int, str], dict[str, Any]] = {}
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        run_id = action_run_id(check)
+        job_name = str(check.get("name") or "").strip()
+        if run_id is None or not job_name:
+            continue
+        key = (run_id, job_name)
+        started = str(check.get("startedAt") or "")
+        existing = latest.get(key)
+        if existing is None or started >= str(existing.get("startedAt") or ""):
+            latest[key] = check
+    return latest
+
+
+def _full_ci_gate_signature(gate: dict[str, Any]) -> str:
+    return json.dumps(
+        {
+            "candidate_sha": gate.get("candidate_sha"),
+            "satisfied": gate.get("satisfied"),
+            "required_workflows_satisfied": gate.get("required_workflows_satisfied"),
+            "failed": gate.get("failed"),
+            "has_active_required_run": gate.get("has_active_required_run"),
+            "has_unpassable_required_workflow": gate.get("has_unpassable_required_workflow"),
+            "lookup_failed": gate.get("lookup_failed"),
+            "rollup_status": gate.get("rollup_status"),
+            "reason": gate.get("reason"),
+            "workflows": [
+                {
+                    "workflow": item.get("workflow"),
+                    "required": item.get("required"),
+                    "status": item.get("status"),
+                    "reason": item.get("reason"),
+                    "run_id": item.get("run_id"),
+                    "missing_jobs": item.get("missing_jobs"),
+                    "failed_jobs": item.get("failed_jobs"),
+                    "skipped_jobs": item.get("skipped_jobs"),
+                    "pending_jobs": item.get("pending_jobs"),
+                }
+                for item in (gate.get("workflows") or [])
+            ],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+
+
+def _log_full_ci_gate_evaluation(
+    config: dict[str, Any],
+    entry: dict[str, Any],
+    task_id: str | None,
+    number: int,
+    gate: dict[str, Any],
+) -> None:
+    sig = _full_ci_gate_signature(gate)
+    if entry.get("last_full_ci_gate_signature") == sig:
+        return
+    entry["last_full_ci_gate_signature"] = sig
+    write_activity_log(
+        config,
+        {
+            "type": "candidate_full_ci_evaluated",
+            "task_id": task_id,
+            "candidate_sha": gate.get("candidate_sha"),
+            "github_pr": number,
+            "satisfied": gate.get("satisfied"),
+            "reason": gate.get("reason"),
+            "message": trim_text(str(gate.get("detail") or gate.get("reason") or ""), 600),
+            "workflows": gate.get("workflows") or [],
+        },
+    )
+
+
+def evaluate_full_ci_gate(
+    config: dict[str, Any],
+    repo: str,
+    number: int,
+    candidate_sha: str,
+    observation: dict[str, Any],
+    *,
+    candidate_branch: str = "",
+) -> dict[str, Any]:
+    """Verify every required full-CI workflow and job is COMPLETED+SUCCESS for this SHA."""
+    gate_cfg = full_ci_gate_settings(config)
+    base: dict[str, Any] = {
+        "satisfied": False,
+        "required_workflows_satisfied": False,
+        "failed": False,
+        "has_active_required_run": False,
+        "has_unpassable_required_workflow": False,
+        "lookup_failed": False,
+        "workflow_runs_verified": False,
+        "rollup_provenance_failed": False,
+        "rollup_status": "",
+        "candidate_sha": candidate_sha,
+        "pr": number,
+        "reason": "",
+        "detail": "",
+        "ci_run_url": "",
+        "workflows": [],
+    }
+    if not candidate_sha or candidate_sha == "not_applicable":
+        return {**base, "reason": "missing_candidate_sha", "detail": "Candidate SHA is missing."}
+    state = str(observation.get("state") or "").upper()
+    if state != "OPEN":
+        return {**base, "failed": state != "MERGED", "reason": "pr_not_open", "detail": f"PR #{number} state is {state or 'unknown'}."}
+    head_oid = str(observation.get("headRefOid") or "")
+    if head_oid != candidate_sha:
+        return {
+            **base,
+            "reason": "head_sha_mismatch",
+            "detail": f"PR #{number} head {head_oid[:12] or '-'} does not match candidate {candidate_sha[:12]}.",
+        }
+    expected_base = str(default_branch(config) or "").strip()
+    base_ref = str(observation.get("baseRefName") or "").strip()
+    if not expected_base or base_ref != expected_base:
+        return {
+            **base,
+            "reason": "base_branch_mismatch",
+            "detail": f"PR #{number} base branch '{base_ref or '-'}' does not match required base '{expected_base or '-'}'.",
+        }
+    if str(observation.get("mergeStateStatus") or "").upper() == "DIRTY":
+        return {**base, "failed": True, "reason": "merge_conflict", "detail": f"PR #{number} has merge conflicts."}
+    if observation.get("workflowRunLookupFailed"):
+        return {
+            **base,
+            "lookup_failed": True,
+            "reason": "workflow_run_lookup_failed",
+            "detail": "Workflow run provenance lookup failed.",
+        }
+
+    raw_runs = observation.get("workflowRuns")
+    if raw_runs is None:
+        try:
+            raw_runs = fetch_head_workflow_runs(repo, candidate_sha)
+        except GitHubBusError as exc:
+            return {
+                **base,
+                "lookup_failed": True,
+                "reason": "workflow_run_lookup_failed",
+                "detail": trim_text(f"Workflow run lookup failed: {exc}", 400),
+            }
+    if not isinstance(raw_runs, list):
+        return {
+            **base,
+            "lookup_failed": True,
+            "reason": "workflow_run_lookup_invalid",
+            "detail": "Workflow run metadata is not a list.",
+        }
+    runs_by_id: dict[int, dict[str, Any]] = {}
+    for row in raw_runs:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+            return {
+                **base,
+                "lookup_failed": True,
+                "reason": "workflow_run_lookup_invalid",
+                "detail": "Workflow run metadata contains an invalid entry.",
+            }
+        existing = runs_by_id.get(row["id"])
+        if existing is not None and existing != row:
+            return {
+                **base,
+                "lookup_failed": True,
+                "reason": "workflow_run_conflict",
+                "detail": f"Conflicting snapshots for workflow run {row['id']}.",
+            }
+        runs_by_id[row["id"]] = row
+
+    workflows_cfg = gate_cfg["workflows"]
+    needs_changed_files = any(bool(spec.get("paths")) for spec in workflows_cfg)
+    changed_files: list[str] = []
+    if needs_changed_files:
+        raw_files = observation.get("changedFiles")
+        raw_count = observation.get("changedFilesCount")
+        if raw_files is None:
+            expected_count: int | None = None
+            if raw_count is not None:
+                if (
+                    not isinstance(raw_count, int)
+                    or isinstance(raw_count, bool)
+                    or raw_count < 0
+                ):
+                    return {
+                        **base,
+                        "lookup_failed": True,
+                        "reason": "pr_files_lookup_invalid",
+                        "detail": "PR changedFilesCount metadata is invalid.",
+                    }
+                expected_count = raw_count
+            try:
+                changed_files = fetch_pr_changed_files(
+                    repo, number, expected_count=expected_count
+                )
+            except GitHubBusError as exc:
+                return {
+                    **base,
+                    "lookup_failed": True,
+                    "reason": "pr_files_lookup_failed",
+                    "detail": trim_text(f"PR changed files lookup failed: {exc}", 400),
+                }
+        elif isinstance(raw_files, int) and not isinstance(raw_files, bool):
+            if raw_files < 0:
+                return {
+                    **base,
+                    "lookup_failed": True,
+                    "reason": "pr_files_lookup_invalid",
+                    "detail": "PR changedFiles count is invalid.",
+                }
+            try:
+                changed_files = fetch_pr_changed_files(
+                    repo, number, expected_count=raw_files
+                )
+            except GitHubBusError as exc:
+                return {
+                    **base,
+                    "lookup_failed": True,
+                    "reason": "pr_files_lookup_failed",
+                    "detail": trim_text(f"PR changed files lookup failed: {exc}", 400),
+                }
+        elif isinstance(raw_files, list) and all(
+            isinstance(item, str) and bool(item.strip()) for item in raw_files
+        ):
+            if raw_count is not None:
+                if (
+                    not isinstance(raw_count, int)
+                    or isinstance(raw_count, bool)
+                    or raw_count < 0
+                    or len(raw_files) != raw_count
+                ):
+                    return {
+                        **base,
+                        "lookup_failed": True,
+                        "reason": "pr_files_lookup_invalid",
+                        "detail": "PR changedFiles list does not match changedFilesCount.",
+                    }
+            elif not raw_files:
+                return {
+                    **base,
+                    "lookup_failed": True,
+                    "reason": "pr_files_lookup_invalid",
+                    "detail": "Empty PR changedFiles list requires authoritative changedFilesCount=0.",
+                }
+            changed_files = list(raw_files)
+        else:
+            return {
+                **base,
+                "lookup_failed": True,
+                "reason": "pr_files_lookup_invalid",
+                "detail": "PR changedFiles metadata is invalid.",
+            }
+
+    expected_branch = str(candidate_branch or observation.get("headRefName") or "").strip()
+    checks = observation.get("statusCheckRollup") or []
+    if not isinstance(checks, list):
+        return {
+            **base,
+            "lookup_failed": True,
+            "reason": "status_checks_invalid",
+            "detail": "statusCheckRollup is not a list.",
+        }
+    checks_by_run_job = _latest_checks_by_run_job(checks)
+
+    workflow_results: list[dict[str, Any]] = []
+    all_satisfied = True
+    any_failed = False
+    any_active = False
+    first_reason = ""
+    first_detail = ""
+    ci_run_url = ""
+
+    def record_block(reason: str, detail: str) -> None:
+        nonlocal all_satisfied, first_reason, first_detail
+        all_satisfied = False
+        if not first_reason:
+            first_reason = reason
+            first_detail = detail
+
+    for spec in workflows_cfg:
+        wf_name = str(spec.get("workflow") or "").strip()
+        wf_path = str(spec.get("path") or "").strip()
+        allowed_events = {str(ev).strip() for ev in (spec.get("allowed_events") or ["pull_request"])}
+        required_jobs = [str(job).strip() for job in (spec.get("required_jobs") or []) if str(job).strip()]
+        patterns = list(spec.get("paths") or [])
+
+        if patterns:
+            matched_files = matching_workflow_paths(changed_files, patterns)
+            if not matched_files:
+                workflow_results.append({
+                    "workflow": wf_name,
+                    "path": wf_path,
+                    "required": False,
+                    "status": "not_required",
+                    "reason": "no_matching_paths",
+                    "checked_files_count": len(changed_files),
+                    "matched_files": [],
+                })
+                continue
+        else:
+            matched_files = []
+
+        matching_runs: list[dict[str, Any]] = []
+        for run in runs_by_id.values():
+            if not _workflow_matches_spec(run, spec):
+                continue
+            if run.get("head_sha") != candidate_sha:
+                continue
+            if expected_branch and run.get("head_branch") != expected_branch:
+                continue
+            if str(run.get("event") or "") not in allowed_events:
+                continue
+            created = _parse_iso(run.get("created_at"))
+            if not created:
+                continue
+            prs = run.get("pull_requests")
+            if (
+                not isinstance(prs, list)
+                or not prs
+                or any(
+                    not isinstance(pr, dict) or not isinstance(pr.get("number"), int)
+                    for pr in prs
+                )
+            ):
+                continue
+            matching_prs = [pr for pr in prs if pr["number"] == number]
+            if not matching_prs:
+                continue
+            if not any(
+                isinstance(pr.get("base"), dict)
+                and str(pr["base"].get("ref") or "").strip() == expected_base
+                for pr in matching_prs
+            ):
+                continue
+            matching_runs.append(run)
+
+        if not matching_runs:
+            detail = f"Required workflow '{wf_name}' has no matching {sorted(allowed_events)} run for {candidate_sha[:12]}."
+            record_block("missing_workflow_run", detail)
+            workflow_results.append({
+                "workflow": wf_name,
+                "path": wf_path,
+                "required": True,
+                "status": "missing",
+                "reason": "missing_workflow_run",
+                "matched_files": matched_files,
+                "required_jobs": required_jobs,
+                "missing_jobs": required_jobs,
+            })
+            continue
+
+        latest_run = max(matching_runs, key=lambda r: (_parse_iso(r["created_at"]), r["id"]))
+        run_id = latest_run["id"]
+        run_url = str(latest_run.get("html_url") or "")
+        ci_run_url = ci_run_url or run_url
+        run_status = str(latest_run.get("status") or "").upper()
+        run_conclusion = str(latest_run.get("conclusion") or "").upper()
+
+        if run_status != "COMPLETED":
+            any_active = True
+            detail = f"Required workflow '{wf_name}' run {run_id} is {run_status or 'pending'}."
+            record_block("workflow_running", detail)
+            workflow_results.append({
+                "workflow": wf_name,
+                "path": wf_path,
+                "required": True,
+                "status": "running",
+                "reason": "workflow_running",
+                "run_id": run_id,
+                "run_url": run_url,
+                "event": latest_run.get("event"),
+                "head_sha": latest_run.get("head_sha"),
+                "matched_files": matched_files,
+            })
+            continue
+
+        if run_conclusion in _FAILURE_CONCLUSIONS:
+            any_failed = True
+            reason = "workflow_cancelled" if run_conclusion == "CANCELLED" else "workflow_failed"
+            detail = f"Required workflow '{wf_name}' run {run_id} completed with {run_conclusion}."
+            record_block(reason, detail)
+            workflow_results.append({
+                "workflow": wf_name,
+                "path": wf_path,
+                "required": True,
+                "status": "cancelled" if run_conclusion == "CANCELLED" else "failure",
+                "reason": reason,
+                "run_id": run_id,
+                "run_url": run_url,
+                "conclusion": run_conclusion,
+                "event": latest_run.get("event"),
+                "head_sha": latest_run.get("head_sha"),
+                "matched_files": matched_files,
+            })
+            continue
+
+        if run_conclusion != "SUCCESS":
+            reason = "workflow_skipped" if run_conclusion in {"SKIPPED", "NEUTRAL"} else "workflow_incomplete"
+            detail = f"Required workflow '{wf_name}' run {run_id} completed with {run_conclusion or 'empty'} (expected SUCCESS)."
+            record_block(reason, detail)
+            workflow_results.append({
+                "workflow": wf_name,
+                "path": wf_path,
+                "required": True,
+                "status": "skipped" if run_conclusion in {"SKIPPED", "NEUTRAL"} else "incomplete",
+                "reason": reason,
+                "run_id": run_id,
+                "run_url": run_url,
+                "conclusion": run_conclusion,
+                "event": latest_run.get("event"),
+                "head_sha": latest_run.get("head_sha"),
+                "matched_files": matched_files,
+            })
+            continue
+
+        missing_jobs: list[str] = []
+        failed_jobs: list[str] = []
+        skipped_jobs: list[str] = []
+        pending_jobs: list[str] = []
+        for job in required_jobs:
+            check = checks_by_run_job.get((run_id, job))
+            if check is None:
+                missing_jobs.append(job)
+                continue
+            check_wf = str(check.get("workflowName") or "").strip()
+            if check_wf and wf_name and check_wf != wf_name:
+                missing_jobs.append(job)
+                continue
+            check_status = str(check.get("status") or "").upper()
+            check_conclusion = str(check.get("conclusion") or "").upper()
+            if check_status != "COMPLETED" or not check_conclusion:
+                pending_jobs.append(job)
+            elif check_conclusion in _FAILURE_CONCLUSIONS:
+                failed_jobs.append(job)
+            elif check_conclusion != "SUCCESS":
+                skipped_jobs.append(job)
+
+        if failed_jobs:
+            any_failed = True
+            detail = f"Required workflow '{wf_name}' run {run_id} has failed/cancelled jobs: {', '.join(failed_jobs)}."
+            record_block("job_failed", detail)
+            wf_status = "failure"
+            wf_reason = "job_failed"
+        elif pending_jobs:
+            any_active = True
+            detail = f"Required workflow '{wf_name}' run {run_id} has pending jobs: {', '.join(pending_jobs)}."
+            record_block("job_pending", detail)
+            wf_status = "running"
+            wf_reason = "job_pending"
+        elif missing_jobs:
+            detail = f"Required workflow '{wf_name}' run {run_id} is missing required jobs: {', '.join(missing_jobs)}."
+            record_block("missing_required_jobs", detail)
+            wf_status = "missing_jobs"
+            wf_reason = "missing_required_jobs"
+        elif skipped_jobs:
+            detail = f"Required workflow '{wf_name}' run {run_id} has non-SUCCESS jobs: {', '.join(skipped_jobs)}."
+            record_block("job_skipped_or_neutral", detail)
+            wf_status = "skipped"
+            wf_reason = "job_skipped_or_neutral"
+        else:
+            wf_status = "success"
+            wf_reason = "all_required_jobs_succeeded"
+
+        workflow_results.append({
+            "workflow": wf_name,
+            "path": wf_path,
+            "required": True,
+            "status": wf_status,
+            "reason": wf_reason,
+            "run_id": run_id,
+            "run_url": run_url,
+            "event": latest_run.get("event"),
+            "head_sha": latest_run.get("head_sha"),
+            "matched_files": matched_files,
+            "required_jobs": required_jobs,
+            "missing_jobs": missing_jobs,
+            "failed_jobs": failed_jobs,
+            "skipped_jobs": skipped_jobs,
+            "pending_jobs": pending_jobs,
+        })
+
+    required_workflows_satisfied = all_satisfied
+    effective_obs = (
+        observation if "workflowRuns" in observation else {**observation, "workflowRuns": raw_runs}
+    )
+    rollup_provenance_failed = False
+    try:
+        latest_workflow_checks(effective_obs)
+    except (ValueError, TypeError) as exc:
+        rollup_provenance_failed = True
+        record_block(
+            "check_rollup_provenance_incomplete",
+            f"PR #{number} check rollup provenance is incomplete: {exc}",
+        )
+
+    rollup_status, rollup_url = candidate_ci_status(effective_obs)
+    if rollup_status in {"failure", "merge_conflict", "closed"}:
+        any_failed = True
+        record_block(f"check_rollup_{rollup_status}", f"PR #{number} check rollup reported {rollup_status}.")
+        ci_run_url = ci_run_url or rollup_url
+    elif rollup_status != "success":
+        record_block(
+            f"check_rollup_{rollup_status}",
+            f"PR #{number} check rollup is {rollup_status} (expected success).",
+        )
+        ci_run_url = ci_run_url or rollup_url
+
+    if all_satisfied and not first_reason:
+        first_reason = "all_required_workflows_succeeded"
+        first_detail = f"All required full-CI workflows succeeded for {candidate_sha[:12]}."
+
+    has_unpassable = any(
+        item.get("required") and item.get("status") in _UNPASSABLE_COMPLETED_WORKFLOW_STATUSES
+        for item in workflow_results
+    )
+
+    return {
+        "satisfied": all_satisfied,
+        "required_workflows_satisfied": required_workflows_satisfied,
+        "failed": any_failed,
+        "has_active_required_run": any_active,
+        "has_unpassable_required_workflow": has_unpassable,
+        "lookup_failed": rollup_provenance_failed,
+        "workflow_runs_verified": True,
+        "rollup_provenance_failed": rollup_provenance_failed,
+        "rollup_status": rollup_status,
+        "candidate_sha": candidate_sha,
+        "pr": number,
+        "reason": first_reason,
+        "detail": first_detail,
+        "ci_run_url": ci_run_url or rollup_url,
+        "workflows": workflow_results,
+    }
+
+
+def _add_full_ci_label(repo: str, number: int, label: str) -> None:
+    try:
+        run_gh(["pr", "edit", str(number), "--repo", repo, "--add-label", label])
+    except GitHubBusError as exc:
+        match = _MISSING_LABEL_RE.search(str(exc))
+        if not match or match.group(1) != label:
+            raise
+        run_gh([
+            "label", "create", label, "--repo", repo,
+            "--description", "Trigger full CI gate after review approval",
+            "--color", "0e8a16",
+        ])
+        run_gh(["pr", "edit", str(number), "--repo", repo, "--add-label", label])
+
+
+def _preserved_trigger_fields(existing: dict[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key in (
+        "operation_key",
+        "had_stale_label",
+        "dispatched_at",
+        "unobserved_recovery_attempts",
+        "required_workflows",
+        "observed_workflows",
+        "missing_workflows",
+    ):
+        if key in existing:
+            fields[key] = existing[key]
+    return fields
+
+
+_INVALID_OBSERVATION_GATE_REASONS = frozenset(
+    {
+        "missing_candidate_sha",
+        "pr_not_open",
+        "head_sha_mismatch",
+        "base_branch_mismatch",
+        "merge_conflict",
+    }
+)
+
+
+def _full_ci_operation_key(
+    config: dict[str, Any], repo: str, number: int, candidate_sha: str
+) -> str:
+    trigger_cfg = full_ci_gate_settings(config)["trigger"]
+    return f"{repo}#pr-{number}:{candidate_sha}:{trigger_cfg['method']}:{trigger_cfg['label']}"
+
+
+def _extract_observed_required_workflows(gate: dict[str, Any]) -> dict[str, Any]:
+    if (
+        not isinstance(gate, dict)
+        or str(gate.get("reason") or "") in _INVALID_OBSERVATION_GATE_REASONS
+        or (gate.get("lookup_failed") and not gate.get("workflow_runs_verified"))
+    ):
+        return {}
+    observed: dict[str, Any] = {}
+    for item in gate.get("workflows") or []:
+        if not isinstance(item, dict) or not item.get("required"):
+            continue
+        if item.get("status") == "missing":
+            continue
+        wf_name = str(item.get("workflow") or "").strip()
+        run_id = item.get("run_id")
+        if wf_name and run_id is not None:
+            observed[wf_name] = run_id
+    return observed
+
+
+def _same_full_ci_operation(
+    record: dict[str, Any] | None,
+    *,
+    repo: str,
+    number: int,
+    candidate_sha: str,
+    operation_key: str,
+) -> bool:
+    if not isinstance(record, dict) or not record:
+        return False
+    if record.get("candidate_sha") != candidate_sha:
+        return False
+    if record.get("pr") is not None and record.get("pr") != number:
+        return False
+    if record.get("repo") is not None and record.get("repo") != repo:
+        return False
+    if record.get("operation_key") and record.get("operation_key") != operation_key:
+        return False
+    return True
+
+
+def _load_prior_observed_workflows(
+    entry: dict[str, Any],
+    *,
+    repo: str,
+    number: int,
+    candidate_sha: str,
+    operation_key: str,
+    required_workflow_set: set[str] | None = None,
+) -> dict[str, Any]:
+    prior: dict[str, Any] = {}
+    sources = (
+        ("full_ci_trigger", "observed_workflows"),
+        ("full_ci_observed", "workflows"),
+    )
+    for entry_key, map_key in sources:
+        record = entry.get(entry_key)
+        if not _same_full_ci_operation(
+            record,
+            repo=repo,
+            number=number,
+            candidate_sha=candidate_sha,
+            operation_key=operation_key,
+        ):
+            continue
+        wf_map = record.get(map_key)
+        if not isinstance(wf_map, dict):
+            continue
+        for wf_key, wf_run_id in wf_map.items():
+            wf_name = str(wf_key or "").strip()
+            if not wf_name or wf_run_id is None:
+                continue
+            if required_workflow_set is not None and wf_name not in required_workflow_set:
+                continue
+            prior[wf_name] = wf_run_id
+    return prior
+
+
+def _record_full_ci_observed_workflows(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    repo: str,
+    number: int,
+    candidate_sha: str,
+    gate: dict[str, Any],
+    sync_trigger: bool = True,
+) -> bool:
+    current_observed = _extract_observed_required_workflows(gate)
+    if not current_observed:
+        return False
+    operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
+    required_items = [
+        item for item in (gate.get("workflows") or []) if isinstance(item, dict) and item.get("required")
+    ]
+    required_names = [
+        str(item.get("workflow") or "").strip()
+        for item in required_items
+        if str(item.get("workflow") or "").strip()
+    ]
+    required_set = set(required_names)
+    prior_observed = _load_prior_observed_workflows(
+        entry,
+        repo=repo,
+        number=number,
+        candidate_sha=candidate_sha,
+        operation_key=operation_key,
+        required_workflow_set=required_set or None,
+    )
+    merged_observed = {**prior_observed, **current_observed}
+    changed = False
+    existing_obs = entry.get("full_ci_observed")
+    same_obs = _same_full_ci_operation(
+        existing_obs,
+        repo=repo,
+        number=number,
+        candidate_sha=candidate_sha,
+        operation_key=operation_key,
+    )
+    if not same_obs or (existing_obs or {}).get("workflows") != merged_observed:
+        entry["full_ci_observed"] = {
+            "repo": repo,
+            "pr": number,
+            "candidate_sha": candidate_sha,
+            "operation_key": operation_key,
+            "workflows": merged_observed,
+            "updated_at": _iso_now_dt().isoformat().replace("+00:00", "Z"),
+        }
+        changed = True
+    if sync_trigger:
+        existing_trigger = entry.get("full_ci_trigger")
+        if _same_full_ci_operation(
+            existing_trigger,
+            repo=repo,
+            number=number,
+            candidate_sha=candidate_sha,
+            operation_key=operation_key,
+        ) and str(existing_trigger.get("state") or "") in {
+            "triggered",
+            "dispatching",
+            "unknown",
+            "removing_stale_label",
+        }:
+            missing_names = [
+                str(item.get("workflow") or "").strip()
+                for item in required_items
+                if item.get("status") == "missing" and str(item.get("workflow") or "").strip()
+            ]
+            if (
+                existing_trigger.get("observed_workflows") != merged_observed
+                or (required_names and existing_trigger.get("required_workflows") != required_names)
+                or existing_trigger.get("missing_workflows") != missing_names
+            ):
+                entry["full_ci_trigger"] = {
+                    **existing_trigger,
+                    "required_workflows": required_names,
+                    "observed_workflows": merged_observed,
+                    "missing_workflows": missing_names,
+                }
+                changed = True
+    if changed:
+        _persist_bus_state_if_configured(config, bus_state)
+    return changed
+
+
+def _record_full_ci_trigger_retry(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    entry: dict[str, Any],
+    task_id: str,
+    number: int,
+    candidate_sha: str,
+    *,
+    method: str,
+    label: str,
+    error: str,
+    backoff_schedule: list[int],
+    state: str = "retry_pending",
+    outcome: str = "failed",
+    operation_key: str = "",
+    extra_fields: dict[str, Any] | None = None,
+    increment_attempts: bool = True,
+) -> None:
+    previous = entry.get("full_ci_trigger") or {}
+    same_sha = (
+        previous.get("candidate_sha") == candidate_sha
+        and (previous.get("pr") is None or previous.get("pr") == number)
+        and (
+            not operation_key
+            or not previous.get("operation_key")
+            or previous.get("operation_key") == operation_key
+        )
+    )
+    prev_attempts = int(previous.get("attempts") or 0) if same_sha else 0
+    attempts = (prev_attempts + 1) if increment_attempts else max(1, prev_attempts)
+    schedule = [max(1, int(v)) for v in (backoff_schedule or [30, 60, 120, 300])]
+    delay = schedule[min(max(attempts - 1, 0), len(schedule) - 1)]
+    now = _iso_now_dt()
+    payload: dict[str, Any] = {
+        **(extra_fields or {}),
+        "candidate_sha": candidate_sha,
+        "pr": number,
+        "method": method,
+        "label": label,
+        "state": state,
+        "attempts": attempts,
+        "last_attempt_at": now.isoformat().replace("+00:00", "Z"),
+        "next_retry_at": (now + timedelta(seconds=delay)).isoformat().replace("+00:00", "Z"),
+        "last_error": trim_text(error, 400),
+    }
+    if operation_key:
+        payload["operation_key"] = operation_key
+    entry["full_ci_trigger"] = payload
+    write_activity_log(
+        config,
+        {
+            "type": "candidate_full_ci_trigger_failed",
+            "task_id": task_id,
+            "candidate_sha": candidate_sha,
+            "github_pr": number,
+            "attempt": attempts,
+            "state": state,
+            "outcome": outcome,
+            "operation_key": payload.get("operation_key", ""),
+            "retry_after_seconds": delay,
+            "message": trim_text(
+                f"Full-CI trigger attempt {attempts} ({state}/{outcome}) for {candidate_sha[:12]}: {error}",
+                600,
+            ),
+        },
+    )
+    _persist_bus_state_if_configured(config, bus_state)
+
+
+def trigger_candidate_full_ci(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    repo: str,
+) -> bool:
+    """Trigger full CI at most once per approved candidate SHA with durable intent recovery."""
+    gate_cfg = full_ci_gate_settings(config)
+    trigger_cfg = gate_cfg["trigger"]
+    if not gate_cfg["enabled"] or not trigger_cfg["enabled"]:
+        return False
+    method = trigger_cfg["method"]
+    label = trigger_cfg["label"]
+    backoff_schedule = trigger_cfg["retry_backoff_seconds"]
+    run_appearance_timeout = int(trigger_cfg["run_appearance_timeout_seconds"])
+    max_unobserved_retries = int(trigger_cfg["max_unobserved_retries"])
+    changed = False
+    for task in status.get("tasks", []):
+        if task.get("status") != "integrating":
+            continue
+        if task.get("mutates_canonical") is False or task.get("merge_sha"):
+            continue
+        candidate_sha = str(task.get("candidate_sha") or "").strip()
+        if not candidate_sha or candidate_sha == "not_applicable":
+            continue
+        if task.get("reviewed_sha") != candidate_sha:
+            continue
+        number = candidate_pr_for_task(config, bus_state, repo, task)
+        if not number:
+            continue
+        task_id = str(task.get("id") or "")
+        entry = task_bus_entry(bus_state, task_id)
+        existing = entry.get("full_ci_trigger") or {}
+        operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
+        same_operation = _same_full_ci_operation(
+            existing,
+            repo=repo,
+            number=number,
+            candidate_sha=candidate_sha,
+            operation_key=operation_key,
+        )
+        same_sha = same_operation
+        existing_state = str(existing.get("state") or "") if same_operation else ""
+        if existing_state in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES:
+            continue
+        if existing_state in {"retry_pending", "unknown", "removing_stale_label"}:
+            next_retry_at = _parse_iso(existing.get("next_retry_at"))
+            if next_retry_at and _iso_now_dt() < next_retry_at:
+                continue
+
+        try:
+            observation = candidate_pr_observation(repo, number)
+        except GitHubBusError as exc:
+            if existing_state in {"triggered", "dispatching"}:
+                continue
+            if existing_state in {"unknown", "removing_stale_label"}:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                    state=existing_state, outcome="unknown", operation_key=operation_key,
+                    extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                )
+            else:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                    state="retry_pending", outcome="failed", operation_key=operation_key,
+                )
+            changed = True
+            continue
+
+        if str(observation.get("state") or "").upper() != "OPEN":
+            continue
+        if str(observation.get("headRefOid") or "") != candidate_sha:
+            continue
+
+        gate = evaluate_full_ci_gate(
+            config, repo, number, candidate_sha, observation,
+            candidate_branch=str(task.get("candidate_branch") or ""),
+        )
+        entry["full_ci_gate"] = gate
+        _log_full_ci_gate_evaluation(config, entry, task_id, number, gate)
+
+        expected_base = str(default_branch(config) or "").strip()
+        if (
+            not expected_base
+            or str(observation.get("baseRefName") or "").strip() != expected_base
+            or gate.get("reason") in {"base_branch_mismatch", "pr_not_open", "head_sha_mismatch", "merge_conflict"}
+        ):
+            continue
+
+        if gate["lookup_failed"] and not gate.get("workflow_runs_verified"):
+            if existing_state in {"triggered", "dispatching"}:
+                continue
+            if existing_state in {"unknown", "removing_stale_label"}:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+                    state=existing_state, outcome="unknown", operation_key=operation_key,
+                    extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                )
+            else:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+                    state="retry_pending", outcome="failed", operation_key=operation_key,
+                )
+            changed = True
+            continue
+
+        required_items = [item for item in (gate.get("workflows") or []) if item.get("required")]
+        required_workflow_names = [str(item.get("workflow") or "") for item in required_items]
+        required_workflow_set = set(required_workflow_names)
+        current_observed_workflows = _extract_observed_required_workflows(gate)
+        prior_observed_workflows = _load_prior_observed_workflows(
+            entry,
+            repo=repo,
+            number=number,
+            candidate_sha=candidate_sha,
+            operation_key=operation_key,
+            required_workflow_set=required_workflow_set,
+        )
+        merged_observed_workflows = {
+            **prior_observed_workflows,
+            **current_observed_workflows,
+        }
+        if current_observed_workflows:
+            obs_changed = _record_full_ci_observed_workflows(
+                config,
+                bus_state,
+                entry,
+                repo=repo,
+                number=number,
+                candidate_sha=candidate_sha,
+                gate=gate,
+                sync_trigger=False,
+            )
+            changed = changed or obs_changed
+        missing_workflows = [
+            str(item.get("workflow") or "")
+            for item in required_items
+            if item.get("status") == "missing"
+        ]
+        all_required_observed = not missing_workflows
+
+        if gate["satisfied"] or all_required_observed or gate["failed"]:
+            if gate["satisfied"] and existing_state not in {
+                "triggered",
+                "dispatching",
+                "unknown",
+                "removing_stale_label",
+            }:
+                entry["full_ci_trigger"] = {
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": "existing",
+                    "label": label,
+                    "state": "reused_existing",
+                    "required_workflows": required_workflow_names,
+                    "observed_workflows": merged_observed_workflows,
+                    "missing_workflows": [],
+                    "triggered_at": _iso_now_dt().isoformat().replace("+00:00", "Z"),
+                    "attempts": int(existing.get("attempts") or 0) if same_sha else 0,
+                    "last_error": None,
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_reused",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "required_workflows": required_workflow_names,
+                        "observed_workflows": merged_observed_workflows,
+                        "message": f"Reused existing passing full-CI results for approved candidate {candidate_sha[:12]}.",
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            if all_required_observed:
+                now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
+                from_existing = existing_state not in {
+                    "triggered",
+                    "dispatching",
+                    "unknown",
+                    "removing_stale_label",
+                }
+                trigger_payload: dict[str, Any] = {
+                    **({} if from_existing else _preserved_trigger_fields(existing)),
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": "existing" if from_existing else method,
+                    "label": label,
+                    "state": "run_observed",
+                    "required_workflows": required_workflow_names,
+                    "observed_workflows": merged_observed_workflows,
+                    "missing_workflows": [],
+                    "triggered_at": (
+                        now_iso
+                        if from_existing
+                        else (existing.get("triggered_at") or existing.get("dispatched_at") or now_iso)
+                    ),
+                    "run_observed_at": now_iso,
+                    "attempts": (
+                        (int(existing.get("attempts") or 0) if same_sha else 0)
+                        if from_existing
+                        else max(1, int(existing.get("attempts") or 1))
+                    ),
+                    "unobserved_recovery_attempts": (
+                        int(existing.get("unobserved_recovery_attempts") or 0) if same_sha else 0
+                    ),
+                    "last_error": None,
+                }
+                if from_existing:
+                    trigger_payload["reconciled_from"] = (
+                        "existing_running" if gate.get("has_active_required_run") else "existing_observed"
+                    )
+                entry["full_ci_trigger"] = trigger_payload
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_run_observed",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "required_workflows": required_workflow_names,
+                        "observed_workflows": merged_observed_workflows,
+                        "message": f"Observed all required full-CI runs for approved candidate {candidate_sha[:12]}.",
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+            continue
+
+        if merged_observed_workflows:
+            now_dt = _iso_now_dt()
+            now_iso = now_dt.isoformat().replace("+00:00", "Z")
+            if existing_state in {"dispatching", "unknown", "removing_stale_label"}:
+                triggered_at = existing.get("triggered_at") or existing.get("dispatched_at") or now_iso
+                triggered_dt = _parse_iso(triggered_at) or now_dt
+                attempts = max(1, int(existing.get("attempts") or 1))
+                unobserved_retries = int(existing.get("unobserved_recovery_attempts") or 0)
+                entry["full_ci_trigger"] = {
+                    **_preserved_trigger_fields(existing),
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "triggered",
+                    "reconciled_from": existing_state,
+                    "required_workflows": required_workflow_names,
+                    "observed_workflows": merged_observed_workflows,
+                    "missing_workflows": missing_workflows,
+                    "triggered_at": triggered_at,
+                    "run_wait_deadline": (
+                        triggered_dt + timedelta(seconds=run_appearance_timeout)
+                    ).isoformat().replace("+00:00", "Z"),
+                    "attempts": attempts,
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "last_error": None,
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_trigger_reconciled",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "label": label,
+                        "operation_key": operation_key,
+                        "reconciled_from": existing_state,
+                        "attempt": attempts,
+                        "required_workflows": required_workflow_names,
+                        "observed_workflows": merged_observed_workflows,
+                        "missing_workflows": missing_workflows,
+                        "message": (
+                            f"Reconciled full-CI trigger from '{existing_state}' for {candidate_sha[:12]}: "
+                            f"observed {sorted(merged_observed_workflows)}, still waiting for {missing_workflows}."
+                        ),
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            if existing_state in {"", "retry_pending"}:
+                entry["full_ci_trigger"] = {
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "triggered",
+                    "reconciled_from": "existing_partial",
+                    "required_workflows": required_workflow_names,
+                    "observed_workflows": merged_observed_workflows,
+                    "missing_workflows": missing_workflows,
+                    "triggered_at": now_iso,
+                    "run_wait_deadline": (
+                        now_dt + timedelta(seconds=run_appearance_timeout)
+                    ).isoformat().replace("+00:00", "Z"),
+                    "attempts": 0,
+                    "unobserved_recovery_attempts": 0,
+                    "last_error": None,
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_partial_run_observed",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "required_workflows": required_workflow_names,
+                        "observed_workflows": merged_observed_workflows,
+                        "missing_workflows": missing_workflows,
+                        "message": (
+                            f"Observed partial full-CI run(s) for {candidate_sha[:12]}: "
+                            f"observed {sorted(merged_observed_workflows)}, waiting for {missing_workflows}."
+                        ),
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            if existing_state == "triggered":
+                deadline = _parse_iso(existing.get("run_wait_deadline"))
+                if deadline is None:
+                    triggered_dt = _parse_iso(existing.get("triggered_at"))
+                    if triggered_dt is not None:
+                        deadline = triggered_dt + timedelta(seconds=run_appearance_timeout)
+                if (deadline is not None and now_dt < deadline) or gate["lookup_failed"]:
+                    if (
+                        existing.get("observed_workflows") != merged_observed_workflows
+                        or existing.get("missing_workflows") != missing_workflows
+                        or existing.get("required_workflows") != required_workflow_names
+                    ):
+                        entry["full_ci_trigger"] = {
+                            **existing,
+                            "required_workflows": required_workflow_names,
+                            "observed_workflows": merged_observed_workflows,
+                            "missing_workflows": missing_workflows,
+                        }
+                        write_activity_log(
+                            config,
+                            {
+                                "type": "candidate_full_ci_partial_run_observed",
+                                "task_id": task_id,
+                                "candidate_sha": candidate_sha,
+                                "github_pr": number,
+                                "operation_key": operation_key,
+                                "required_workflows": required_workflow_names,
+                                "observed_workflows": merged_observed_workflows,
+                                "missing_workflows": missing_workflows,
+                                "message": (
+                                    f"Updated partial full-CI observation for {candidate_sha[:12]}: "
+                                    f"observed {sorted(merged_observed_workflows)}, waiting for {missing_workflows}."
+                                ),
+                            },
+                        )
+                        _persist_bus_state_if_configured(config, bus_state)
+                        changed = True
+                    continue
+                try:
+                    current_labels = fetch_pr_labels(repo, number)
+                except GitHubBusError:
+                    continue
+                label_present = label in current_labels
+                unobserved_retries = int(existing.get("unobserved_recovery_attempts") or 0)
+                attempts = int(existing.get("attempts") or 0)
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_run_missing",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "label_present": label_present,
+                        "partial_observation": True,
+                        "required_workflows": required_workflow_names,
+                        "observed_workflows": merged_observed_workflows,
+                        "currently_observed_workflows": current_observed_workflows,
+                        "missing_workflows": missing_workflows,
+                        "attempts": attempts,
+                        "unobserved_recovery_attempts": unobserved_retries,
+                        "timeout_seconds": run_appearance_timeout,
+                        "message": (
+                            f"Required full-CI workflow(s) {missing_workflows} still missing for "
+                            f"{candidate_sha[:12]} after {run_appearance_timeout}s "
+                            f"(observed={sorted(merged_observed_workflows)}, "
+                            f"currently_observed={sorted(current_observed_workflows)}, "
+                            f"label_present={label_present})."
+                        ),
+                    },
+                )
+                error = (
+                    f"Required full-CI workflow(s) {missing_workflows} did not appear for "
+                    f"{candidate_sha[:12]} after {run_appearance_timeout}s while "
+                    f"{sorted(merged_observed_workflows)} were already observed "
+                    f"(label_present={label_present}); skipped label re-trigger to avoid "
+                    "re-running already-started workflows."
+                )
+                entry["full_ci_trigger"] = {
+                    **_preserved_trigger_fields(existing),
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "unobserved_timeout",
+                    "required_workflows": required_workflow_names,
+                    "observed_workflows": merged_observed_workflows,
+                    "currently_observed_workflows": current_observed_workflows,
+                    "missing_workflows": missing_workflows,
+                    "partial_timeout": True,
+                    "recovery_skipped_reason": "already_started_workflows_present",
+                    "triggered_at": existing.get("triggered_at"),
+                    "timed_out_at": now_iso,
+                    "label_present": label_present,
+                    "attempts": attempts,
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "last_error": trim_text(error, 400),
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_trigger_unobserved",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "label_present": label_present,
+                        "partial_timeout": True,
+                        "recovery_skipped_reason": "already_started_workflows_present",
+                        "required_workflows": required_workflow_names,
+                        "observed_workflows": merged_observed_workflows,
+                        "currently_observed_workflows": current_observed_workflows,
+                        "missing_workflows": missing_workflows,
+                        "attempts": attempts,
+                        "unobserved_recovery_attempts": unobserved_retries,
+                        "message": trim_text(error, 600),
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            continue
+
+        if gate["lookup_failed"]:
+            if existing_state in {"triggered", "dispatching"}:
+                continue
+            if existing_state in {"unknown", "removing_stale_label"}:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+                    state=existing_state, outcome="unknown", operation_key=operation_key,
+                    extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                )
+            else:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+                    state="retry_pending", outcome="failed", operation_key=operation_key,
+                )
+            changed = True
+            continue
+
+        if method != "label":
+            _record_full_ci_trigger_retry(
+                config, bus_state, entry, task_id, number, candidate_sha,
+                method=method, label=label,
+                error=f"Unsupported full_ci_gate trigger method: {method}",
+                backoff_schedule=backoff_schedule,
+                state="retry_pending", outcome="failed", operation_key=operation_key,
+            )
+            changed = True
+            continue
+
+        labels_fetched = False
+        current_labels: list[str] = []
+        had_stale_label = False
+        unobserved_retries = int(existing.get("unobserved_recovery_attempts") or 0) if same_sha else 0
+        next_attempts = (int(existing.get("attempts") or 0) + 1) if same_sha else 1
+        skip_stale_removal = False
+
+        if existing_state == "triggered":
+            deadline = _parse_iso(existing.get("run_wait_deadline"))
+            if deadline is None:
+                triggered_dt = _parse_iso(existing.get("triggered_at"))
+                if triggered_dt is not None:
+                    deadline = triggered_dt + timedelta(seconds=run_appearance_timeout)
+            if deadline is not None and _iso_now_dt() < deadline:
+                continue
+            try:
+                current_labels = fetch_pr_labels(repo, number)
+            except GitHubBusError:
+                continue
+            labels_fetched = True
+            label_present = label in current_labels
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_full_ci_run_missing",
+                    "task_id": task_id,
+                    "candidate_sha": candidate_sha,
+                    "github_pr": number,
+                    "operation_key": operation_key,
+                    "label_present": label_present,
+                    "attempts": int(existing.get("attempts") or 1),
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "timeout_seconds": run_appearance_timeout,
+                    "message": (
+                        f"Full-CI run still not observed for {candidate_sha[:12]} after "
+                        f"{run_appearance_timeout}s (label_present={label_present})."
+                    ),
+                },
+            )
+            if unobserved_retries >= max_unobserved_retries:
+                now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
+                error = (
+                    f"No required full-CI run appeared for {candidate_sha[:12]} after "
+                    f"{unobserved_retries} recovery attempt(s) (timeout={run_appearance_timeout}s, "
+                    f"label_present={label_present})."
+                )
+                entry["full_ci_trigger"] = {
+                    **_preserved_trigger_fields(existing),
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "unobserved_timeout",
+                    "required_workflows": required_workflow_names,
+                    "observed_workflows": merged_observed_workflows,
+                    "missing_workflows": missing_workflows,
+                    "partial_timeout": False,
+                    "triggered_at": existing.get("triggered_at"),
+                    "timed_out_at": now_iso,
+                    "label_present": label_present,
+                    "attempts": max(1, int(existing.get("attempts") or 1)),
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "last_error": trim_text(error, 400),
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_trigger_unobserved",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "label_present": label_present,
+                        "partial_timeout": False,
+                        "required_workflows": required_workflow_names,
+                        "observed_workflows": merged_observed_workflows,
+                        "missing_workflows": missing_workflows,
+                        "attempts": max(1, int(existing.get("attempts") or 1)),
+                        "unobserved_recovery_attempts": unobserved_retries,
+                        "message": trim_text(error, 600),
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            unobserved_retries += 1
+            next_attempts = max(1, int(existing.get("attempts") or 1)) + 1
+
+        elif existing_state in {"dispatching", "unknown"}:
+            try:
+                current_labels = fetch_pr_labels(repo, number)
+            except GitHubBusError as exc:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                    state="unknown", outcome="unknown", operation_key=operation_key,
+                    extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                )
+                changed = True
+                continue
+            if label in current_labels:
+                dispatched_at = (
+                    existing.get("dispatched_at")
+                    or existing.get("last_attempt_at")
+                    or _iso_now_dt().isoformat().replace("+00:00", "Z")
+                )
+                dispatched_dt = _parse_iso(dispatched_at) or _iso_now_dt()
+                attempts = max(1, int(existing.get("attempts") or 1))
+                entry["full_ci_trigger"] = {
+                    **_preserved_trigger_fields(existing),
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "triggered",
+                    "reconciled_from": existing_state,
+                    "triggered_at": dispatched_at,
+                    "run_wait_deadline": (
+                        dispatched_dt + timedelta(seconds=run_appearance_timeout)
+                    ).isoformat().replace("+00:00", "Z"),
+                    "attempts": attempts,
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "last_error": None,
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_trigger_reconciled",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "label": label,
+                        "operation_key": operation_key,
+                        "reconciled_from": existing_state,
+                        "attempt": attempts,
+                        "message": (
+                            f"Reconciled full-CI trigger from '{existing_state}' for {candidate_sha[:12]}: "
+                            f"label '{label}' is already present on PR #{number}."
+                        ),
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            labels_fetched = True
+            had_stale_label = bool(existing.get("had_stale_label", False))
+            skip_stale_removal = True
+            next_attempts = (
+                (int(existing.get("attempts") or 0) + 1)
+                if existing_state == "unknown"
+                else max(1, int(existing.get("attempts") or 1))
+            )
+
+        if not skip_stale_removal:
+            if not labels_fetched:
+                try:
+                    current_labels = fetch_pr_labels(repo, number)
+                except GitHubBusError as exc:
+                    if existing_state == "removing_stale_label":
+                        _record_full_ci_trigger_retry(
+                            config, bus_state, entry, task_id, number, candidate_sha,
+                            method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                            state="removing_stale_label", outcome="unknown", operation_key=operation_key,
+                            extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                        )
+                    else:
+                        _record_full_ci_trigger_retry(
+                            config, bus_state, entry, task_id, number, candidate_sha,
+                            method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                            state="retry_pending", outcome="failed", operation_key=operation_key,
+                        )
+                    changed = True
+                    continue
+                if existing_state == "removing_stale_label":
+                    next_attempts = max(1, int(existing.get("attempts") or 1))
+
+            if label in current_labels:
+                had_stale_label = True
+                now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
+                entry["full_ci_trigger"] = {
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "removing_stale_label",
+                    "had_stale_label": True,
+                    "last_attempt_at": now_iso,
+                    "attempts": next_attempts,
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "next_retry_at": None,
+                    "last_error": None,
+                }
+                _persist_bus_state_if_configured(config, bus_state)
+                try:
+                    run_gh(["pr", "edit", str(number), "--repo", repo, "--remove-label", label])
+                except GitHubBusError as exc:
+                    _record_full_ci_trigger_retry(
+                        config, bus_state, entry, task_id, number, candidate_sha,
+                        method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                        state="removing_stale_label", outcome="unknown", operation_key=operation_key,
+                        extra_fields={
+                            "had_stale_label": True,
+                            "unobserved_recovery_attempts": unobserved_retries,
+                        },
+                        increment_attempts=False,
+                    )
+                    changed = True
+                    continue
+            elif existing_state == "removing_stale_label":
+                had_stale_label = bool(existing.get("had_stale_label", True))
+
+        now_dt = _iso_now_dt()
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        entry["full_ci_trigger"] = {
+            "operation_key": operation_key,
+            "candidate_sha": candidate_sha,
+            "pr": number,
+            "method": method,
+            "label": label,
+            "state": "dispatching",
+            "had_stale_label": had_stale_label,
+            "dispatched_at": now_iso,
+            "last_attempt_at": now_iso,
+            "attempts": next_attempts,
+            "unobserved_recovery_attempts": unobserved_retries,
+            "last_error": None,
+        }
+        _persist_bus_state_if_configured(config, bus_state)
+
+        try:
+            _add_full_ci_label(repo, number, label)
+        except GitHubBusError as exc:
+            _record_full_ci_trigger_retry(
+                config, bus_state, entry, task_id, number, candidate_sha,
+                method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                state="unknown", outcome="unknown", operation_key=operation_key,
+                extra_fields={
+                    "had_stale_label": had_stale_label,
+                    "dispatched_at": now_iso,
+                    "unobserved_recovery_attempts": unobserved_retries,
+                },
+                increment_attempts=False,
+            )
+            changed = True
+            continue
+
+        done_dt = _iso_now_dt()
+        done_iso = done_dt.isoformat().replace("+00:00", "Z")
+        entry["full_ci_trigger"] = {
+            "operation_key": operation_key,
+            "candidate_sha": candidate_sha,
+            "pr": number,
+            "method": method,
+            "label": label,
+            "state": "triggered",
+            "had_stale_label": had_stale_label,
+            "required_workflows": required_workflow_names,
+            "observed_workflows": merged_observed_workflows,
+            "missing_workflows": missing_workflows,
+            "dispatched_at": now_iso,
+            "triggered_at": done_iso,
+            "run_wait_deadline": (
+                done_dt + timedelta(seconds=run_appearance_timeout)
+            ).isoformat().replace("+00:00", "Z"),
+            "attempts": next_attempts,
+            "unobserved_recovery_attempts": unobserved_retries,
+            "last_error": None,
+        }
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_full_ci_triggered",
+                "task_id": task_id,
+                "candidate_sha": candidate_sha,
+                "github_pr": number,
+                "label": label,
+                "operation_key": operation_key,
+                "attempt": next_attempts,
+                "unobserved_recovery_attempts": unobserved_retries,
+                "message": f"Triggered full CI via label '{label}' for approved candidate {candidate_sha[:12]}.",
+            },
+        )
+        _persist_bus_state_if_configured(config, bus_state)
+        changed = True
+    return changed
+
+
+def _reconcile_unpassable_full_ci(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    entry: dict[str, Any],
+    task_id: str,
+    number: int,
+    candidate_sha: str,
+    gate: dict[str, Any],
+    *,
+    settle_timeout_seconds: int,
+) -> tuple[str, str | None, bool]:
+    """Converge completed-but-unpassable required workflows/jobs to failure after a bounded window."""
+    unpassable_items = [
+        item
+        for item in (gate.get("workflows") or [])
+        if item.get("required") and item.get("status") in _UNPASSABLE_COMPLETED_WORKFLOW_STATUSES
+    ]
+    run_ids = {str(item.get("workflow") or ""): item.get("run_id") for item in unpassable_items}
+    reasons = {str(item.get("workflow") or ""): item.get("reason") for item in unpassable_items}
+    details: list[str] = []
+    for item in unpassable_items:
+        wf_name = str(item.get("workflow") or "")
+        run_id = item.get("run_id")
+        reason = str(item.get("reason") or item.get("status") or "")
+        if reason == "missing_required_jobs":
+            missing_list = ", ".join(str(j) for j in (item.get("missing_jobs") or []))
+            details.append(f"{wf_name} (run {run_id}): missing required jobs [{missing_list}]")
+        elif reason == "job_skipped_or_neutral":
+            skipped_list = ", ".join(str(j) for j in (item.get("skipped_jobs") or []))
+            details.append(f"{wf_name} (run {run_id}): non-SUCCESS required jobs [{skipped_list}]")
+        elif reason in {"workflow_skipped", "workflow_incomplete"}:
+            conclusion = str(item.get("conclusion") or "empty")
+            details.append(
+                f"{wf_name} (run {run_id}): completed with conclusion={conclusion} (expected SUCCESS)"
+            )
+        else:
+            details.append(f"{wf_name} (run {run_id}): {reason}")
+    detail_summary = "; ".join(details)
+    trimmed_error = trim_text(detail_summary, 400)
+
+    existing = entry.get("full_ci_unpassable") or {}
+    same_observation = (
+        existing.get("candidate_sha") == candidate_sha
+        and existing.get("pr") == number
+        and existing.get("run_ids") == run_ids
+    )
+    now_dt = _iso_now_dt()
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    timeout = max(0, int(settle_timeout_seconds))
+
+    if not same_observation:
+        if timeout > 0:
+            deadline_dt = now_dt + timedelta(seconds=timeout)
+            entry["full_ci_unpassable"] = {
+                "candidate_sha": candidate_sha,
+                "pr": number,
+                "run_ids": run_ids,
+                "reasons": reasons,
+                "state": "settling",
+                "first_observed_at": now_iso,
+                "deadline": deadline_dt.isoformat().replace("+00:00", "Z"),
+                "last_error": trimmed_error,
+            }
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_full_ci_unpassable_observed",
+                    "task_id": task_id,
+                    "candidate_sha": candidate_sha,
+                    "github_pr": number,
+                    "run_ids": run_ids,
+                    "reasons": reasons,
+                    "timeout_seconds": timeout,
+                    "message": trim_text(
+                        f"Observed completed-but-unpassable full-CI state on PR #{number} "
+                        f"({candidate_sha[:12]}); waiting up to {timeout}s for delayed backfill: "
+                        f"{detail_summary}.",
+                        600,
+                    ),
+                },
+            )
+            _persist_bus_state_if_configured(config, bus_state)
+            return "queued", None, True
+        first_observed_at = now_iso
+        deadline_iso = now_iso
+    else:
+        deadline = _parse_iso(existing.get("deadline"))
+        if deadline is None:
+            first_dt = _parse_iso(existing.get("first_observed_at"))
+            deadline = (first_dt + timedelta(seconds=timeout)) if first_dt is not None else now_dt
+        if now_dt < deadline:
+            if existing.get("reasons") != reasons or existing.get("last_error") != trimmed_error:
+                entry["full_ci_unpassable"] = {
+                    **existing,
+                    "reasons": reasons,
+                    "last_error": trimmed_error,
+                }
+                _persist_bus_state_if_configured(config, bus_state)
+                return "queued", None, True
+            return "queued", None, False
+        first_observed_at = str(existing.get("first_observed_at") or now_iso)
+        deadline_iso = str(existing.get("deadline") or deadline.isoformat().replace("+00:00", "Z"))
+
+    failure_msg = trim_text(
+        f"Full-CI gate cannot pass on PR #{number} ({candidate_sha[:12]}) after {timeout}s settle window: "
+        f"{detail_summary}.",
+        600,
+    )
+    already_failed = same_observation and existing.get("state") == "failed"
+    entry["full_ci_unpassable"] = {
+        "candidate_sha": candidate_sha,
+        "pr": number,
+        "run_ids": run_ids,
+        "reasons": reasons,
+        "state": "failed",
+        "first_observed_at": first_observed_at,
+        "deadline": deadline_iso,
+        "converged_at": str(existing.get("converged_at") or now_iso) if already_failed else now_iso,
+        "last_error": trimmed_error,
+    }
+    if not already_failed:
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_full_ci_unpassable_failed",
+                "task_id": task_id,
+                "candidate_sha": candidate_sha,
+                "github_pr": number,
+                "run_ids": run_ids,
+                "reasons": reasons,
+                "timeout_seconds": timeout,
+                "message": failure_msg,
+            },
+        )
+        _persist_bus_state_if_configured(config, bus_state)
+    return "failure", failure_msg, not already_failed
+
+
 def reconcile_candidate_lifecycle(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1107,6 +3122,95 @@ def reconcile_candidate_lifecycle(
         for key in ("candidate_head_mismatch", "owner_verification"):
             changed = entry.pop(key, None) is not None or changed
         ci_status, ci_run_url = candidate_ci_status(observation)
+        reconcile_msg = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
+        gate_cfg = full_ci_gate_settings(config)
+        if (
+            gate_cfg["enabled"]
+            and task.get("status") == "integrating"
+            and task.get("reviewed_sha") == candidate_sha
+            and str(observation.get("state") or "").upper() == "OPEN"
+            and ci_status not in {"failure", "merge_conflict", "closed"}
+        ):
+            gate = evaluate_full_ci_gate(
+                config,
+                repo,
+                number,
+                candidate_sha,
+                observation,
+                candidate_branch=str(task.get("candidate_branch") or ""),
+            )
+            entry["full_ci_gate"] = gate
+            _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
+            observed_changed = _record_full_ci_observed_workflows(
+                config,
+                bus_state,
+                entry,
+                repo=repo,
+                number=number,
+                candidate_sha=candidate_sha,
+                gate=gate,
+                sync_trigger=True,
+            )
+            trigger_entry = entry.get("full_ci_trigger") or {}
+            operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
+            unpassable_changed = False
+            if gate["failed"]:
+                ci_status = "failure"
+                if entry.pop("full_ci_unpassable", None) is not None:
+                    _persist_bus_state_if_configured(config, bus_state)
+                    unpassable_changed = True
+            elif gate["satisfied"]:
+                ci_status = "success"
+                if entry.pop("full_ci_unpassable", None) is not None:
+                    _persist_bus_state_if_configured(config, bus_state)
+                    unpassable_changed = True
+            elif gate["lookup_failed"]:
+                ci_status = "running"
+            elif gate["has_active_required_run"] or (
+                ci_status == "running" and not gate["has_unpassable_required_workflow"]
+            ):
+                ci_status = "running"
+                if gate["has_active_required_run"] and entry.pop("full_ci_unpassable", None) is not None:
+                    _persist_bus_state_if_configured(config, bus_state)
+                    unpassable_changed = True
+            elif gate["has_unpassable_required_workflow"]:
+                ci_status, failure_msg, unpassable_changed = _reconcile_unpassable_full_ci(
+                    config,
+                    bus_state,
+                    entry,
+                    str(task.get("id") or ""),
+                    number,
+                    candidate_sha,
+                    gate,
+                    settle_timeout_seconds=int(gate_cfg["unpassable_result_timeout_seconds"]),
+                )
+                if failure_msg:
+                    reconcile_msg = failure_msg
+            elif (
+                _same_full_ci_operation(
+                    trigger_entry,
+                    repo=repo,
+                    number=number,
+                    candidate_sha=candidate_sha,
+                    operation_key=operation_key,
+                )
+                and trigger_entry.get("state") == "unobserved_timeout"
+                and any(
+                    item.get("required") and item.get("status") == "missing"
+                    for item in (gate.get("workflows") or [])
+                )
+            ):
+                ci_status = "failure"
+                reconcile_msg = trim_text(
+                    f"Full-CI required workflow(s) missing after trigger timeout on PR #{number} "
+                    f"({candidate_sha[:12]}): {trigger_entry.get('last_error') or gate.get('detail')}",
+                    600,
+                )
+            else:
+                ci_status = "queued"
+            changed = changed or unpassable_changed or observed_changed
+            if gate.get("ci_run_url"):
+                ci_run_url = gate["ci_run_url"]
         if task.get("status") == "in_progress" and ci_status == "failure":
             # Still failed, whichever run says so: there is no transition to
             # make, and a transaction would overwrite the owner's progress.
@@ -1140,7 +3244,7 @@ def reconcile_candidate_lifecycle(
             config,
             "reconcile-candidate",
             str(task["id"]),
-            f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}.",
+            reconcile_msg,
             actor="Supervisor",
             extra_env=env,
         )
@@ -1213,6 +3317,68 @@ def request_candidate_auto_merge(
             )
             continue
         changed = entry.pop("owner_verification", None) is not None or changed
+        if full_ci_gate_settings(config)["enabled"]:
+            gate = evaluate_full_ci_gate(
+                config,
+                repo,
+                number,
+                candidate_sha,
+                observation,
+                candidate_branch=str(task.get("candidate_branch") or ""),
+            )
+            entry["full_ci_gate"] = gate
+            _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
+            _record_full_ci_observed_workflows(
+                config,
+                bus_state,
+                entry,
+                repo=repo,
+                number=number,
+                candidate_sha=candidate_sha,
+                gate=gate,
+                sync_trigger=True,
+            )
+            if not gate["satisfied"]:
+                defer_key = (candidate_sha, gate["reason"], gate["detail"])
+                if entry.get("auto_merge_deferred_key") != list(defer_key):
+                    entry["auto_merge_deferred_key"] = list(defer_key)
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "candidate_auto_merge_deferred",
+                            "task_id": task.get("id"),
+                            "candidate_sha": candidate_sha,
+                            "reason": gate["reason"],
+                            "message": trim_text(f"Full-CI gate blocked auto-merge: {gate['detail']}", 600),
+                            "github_pr": number,
+                            "full_ci_gate": gate,
+                        },
+                    )
+                continue
+            entry.pop("auto_merge_deferred_key", None)
+        else:
+            expected_base = str(default_branch(config) or "").strip()
+            base_ref = str(observation.get("baseRefName") or "").strip()
+            if not expected_base or base_ref != expected_base:
+                defer_key = (candidate_sha, "base_branch_mismatch", base_ref)
+                if entry.get("auto_merge_deferred_key") != list(defer_key):
+                    entry["auto_merge_deferred_key"] = list(defer_key)
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "candidate_auto_merge_deferred",
+                            "task_id": task.get("id"),
+                            "candidate_sha": candidate_sha,
+                            "reason": "base_branch_mismatch",
+                            "message": (
+                                f"PR #{number} base branch '{base_ref or '-'}' does not match "
+                                f"required base '{expected_base or '-'}'."
+                            ),
+                            "github_pr": number,
+                        },
+                    )
+                continue
+            entry.pop("auto_merge_deferred_key", None)
         # Everything above establishes that the candidate was green on its own
         # head. This asks the question those gates cannot: is it still green on
         # top of the dev it is about to land on?
@@ -1245,15 +3411,15 @@ def request_candidate_auto_merge(
             )
             continue
         entry["auto_merge_candidate_sha"] = candidate_sha
-        write_activity_log(
-            config,
-            {
-                "type": "candidate_auto_merge_requested",
-                "task_id": task.get("id"),
-                "message": f"Requested auto-merge for reviewed, same-SHA candidate {candidate_sha[:12]}.",
-                "github_pr": number,
-            },
-        )
+        merge_log: dict[str, Any] = {
+            "type": "candidate_auto_merge_requested",
+            "task_id": task.get("id"),
+            "message": f"Requested auto-merge for reviewed, same-SHA candidate {candidate_sha[:12]}.",
+            "github_pr": number,
+        }
+        if entry.get("full_ci_gate"):
+            merge_log["full_ci_gate"] = entry["full_ci_gate"]
+        write_activity_log(config, merge_log)
         changed = True
     return changed
 
@@ -1818,6 +3984,8 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         changed = poll_pr_reviews(config, bus_state, status, repo) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
+        status = load_status(config)
+        changed = trigger_candidate_full_ci(config, bus_state, status, repo) or changed
         status = load_status(config)
         changed = request_candidate_auto_merge(config, bus_state, status, repo) or changed
         status = load_status(config)
