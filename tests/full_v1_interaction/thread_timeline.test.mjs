@@ -8,8 +8,8 @@ import assert from 'node:assert/strict';
 import { application } from '../../clients/full_v1/application.mjs';
 import { Interaction } from '../../clients/full_v1/interaction.mjs';
 
-const merchantWrite = { tenant_id: 'A', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
-const merchantReadOnly = { tenant_id: 'A', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read'] };
+const merchantWrite = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
+const merchantReadOnly = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 const deferred = () => {
@@ -104,6 +104,10 @@ function withOwnership(fixture, patch) {
   return { ...fixture, header, events };
 }
 
+// 排隊等待真人接手，epoch 不變。
+const WAITING = { state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' }, human_connected: false,
+  accepted_evidence: null, connected_evidence: null };
+
 function client(handlers, context = merchantWrite) {
   return application(async (path, options) => {
     if (path === '/v1/context') return response(context);
@@ -120,11 +124,56 @@ test('讀取 timeline：固定路徑、無 query，忠實回傳 header/sessions/
   await ui.open({ group: 'thread', id: 't1' });
   assert.equal(ui.state.phase, 'READY');
   assert.deepEqual(ui.state.data, fixture);
-  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+  assert.deepEqual(ui.state.actions, ['release', 'reply', 'transfer']);
   assert.equal(ui.state.version, '5');
   // 無 localStorage／另一份 state：資料直接是伺服器投影本身，不是前端另外重算的摘要。
   assert.equal(ui.state.data.header.source_of_truth, 'SERVER_EVENT_LOG');
   assert.equal(ui.state.data.header.uses_browser_storage, false);
+});
+
+test('可用操作依租約狀態、目前接手者、會話與寫入權限產生，送不出清單以外的操作', async () => {
+  const other = { tenant_id: 'A', id: 'staff-2' }, ai = { tenant_id: 'A', id: 'ai-1' };
+  const quiet = [{ ...timelineFixture().sessions[0], raw_status: 'TRANSFERRING' }];
+  for (const [label, ownership, expected] of [
+    ['等待接手', { ...WAITING, state: 'HUMAN_REQUESTED' }, ['claim']],
+    ['排隊中', WAITING, ['claim']],
+    ['本人已接手', {}, ['release', 'reply']],
+    ['其他人已接手', { owner: other }, []],
+    ['AI 處理中', { state: 'AI_ACTIVE', owner: ai }, []],
+    ['本人已交還', { state: 'AI_RESUME_PENDING' }, []],
+    ['排隊時租約到期', { ...WAITING, state: 'EXPIRED', lease_active: false }, []],
+    ['接手後租約到期', { state: 'EXPIRED', lease_active: false }, []],
+    ['已停用', { state: 'SUSPENDED', lease_active: false }, []],
+    ['已關閉', { state: 'CLOSED', lease_active: false }, []],
+    ['沒有租約', { state: 'UNKNOWN', owner: null, owner_epoch: null, lease_active: false }, []],
+  ]) {
+    for (const [sessions, transfer] of [[timelineFixture().sessions, ['transfer']], [quiet, []]]) {
+      const calls = [];
+      const served = { ...timelineFixture({ sessions }) };
+      served.header = { ...served.header, ownership: { ...served.header.ownership, ...ownership } };
+      const handlers = { '/v1/threads/t1/timeline': () => response(served) };
+      for (const action of ['claim', 'release', 'reply', 'transfer']) {
+        handlers[`/v1/threads/t1/${action}`] = () => { calls.push(action); return response({}); };
+      }
+      for (const [context, actions] of [[merchantWrite, [...expected, ...transfer]], [merchantReadOnly, []]]) {
+        const ui = new Interaction();
+        await ui.connect(client(handlers, context), 'staff');
+        await ui.open({ group: 'thread', id: 't1' });
+        assert.deepEqual(ui.state.actions, actions, label);
+        for (const [action, body] of Object.entries({ claim: { expected_epoch: 3 }, release: { expected_epoch: 3 },
+          reply: { expected_epoch: 3, causation_id: 'e1', text: '回覆' }, transfer: { session_id: 's1' } })) {
+          if (!actions.includes(action)) await assert.rejects(ui.submit(ui.state.token, action, body), /STALE_FORM/, `${label} ${action}`);
+        }
+        assert.deepEqual(calls, [], label);
+      }
+    }
+  }
+  // 沒有登入者識別值時不能當成本人已接手。
+  const { actor_id, ...anonymous } = merchantWrite;
+  const ui = new Interaction();
+  await ui.connect(client({ '/v1/threads/t1/timeline': () => response(timelineFixture()) }, anonymous), 'staff');
+  await ui.open({ group: 'thread', id: 't1' });
+  assert.deepEqual(ui.state.actions, ['transfer']);
 });
 
 test('唯讀能力看得到 timeline 但沒有接手／回覆／轉接操作', async () => {
@@ -158,15 +207,15 @@ test('claim／release／reply／transfer 各自送往固定 action 路徑，欄�
     sent.push({ action, headers: options.headers, body: JSON.parse(options.body) });
     return response({ accepted: true });
   };
+  let served;
   const ui = new Interaction();
   await ui.connect(client({
-    '/v1/threads/t1/timeline': () => response(timelineFixture()),
+    '/v1/threads/t1/timeline': () => response(served),
     '/v1/threads/t1/claim': record('claim'),
     '/v1/threads/t1/release': record('release'),
     '/v1/threads/t1/reply': record('reply'),
     '/v1/threads/t1/transfer': record('transfer'),
   }), 'staff');
-  await ui.open({ group: 'thread', id: 't1' });
 
   for (const [action, body] of [
     ['claim', { expected_epoch: 3 }],
@@ -174,12 +223,13 @@ test('claim／release／reply／transfer 各自送往固定 action 路徑，欄�
     ['reply', { expected_epoch: 3, causation_id: 'e1', text: '已為您查核保留' }],
     ['transfer', { session_id: 's1' }],
   ]) {
+    served = action === 'claim' ? withOwnership(timelineFixture(), WAITING) : timelineFixture();
+    await ui.open({ group: 'thread', id: 't1' });
     await ui.submit(ui.state.token, action, body);
     const call = sent.at(-1);
     assert.equal(call.action, action);
     assert.deepEqual(call.body, body);
     assert.match(call.headers['Idempotency-Key'], /^[0-9a-f-]{36}$/);
-    await ui.refresh();
   }
   assert.deepEqual(sent.map(c => c.action), ['claim', 'release', 'reply', 'transfer']);
   // 四次呼叫的 Idempotency-Key 互不相同；claim/release/reply 在伺服器另需同鍵去重。
@@ -188,17 +238,19 @@ test('claim／release／reply／transfer 各自送往固定 action 路徑，欄�
 
 test('expected_epoch 必須是正整數，非法欄位在送出前即被拒絕、不觸發網路請求', async () => {
   const sent = [];
+  let served = withOwnership(timelineFixture(), WAITING);
   const ui = new Interaction();
   await ui.connect(client({
-    '/v1/threads/t1/timeline': () => response(timelineFixture()),
+    '/v1/threads/t1/timeline': () => response(served),
     '/v1/threads/t1/claim': options => { sent.push(options); return response({ accepted: true }); },
   }), 'staff');
   await ui.open({ group: 'thread', id: 't1' });
-  const { token } = ui.state;
   for (const body of [{ expected_epoch: '3' }, { expected_epoch: 0 }, { expected_epoch: 1.5 }, {}]) {
-    await assert.rejects(ui.submit(token, 'claim', body));
+    await assert.rejects(ui.submit(ui.state.token, 'claim', body), /expected_epoch/);
   }
-  await assert.rejects(ui.submit(token, 'reply', { expected_epoch: 3, causation_id: 'e1' }));
+  served = timelineFixture();
+  await ui.refresh();
+  await assert.rejects(ui.submit(ui.state.token, 'reply', { expected_epoch: 3, causation_id: 'e1' }), /text/);
   assert.equal(sent.length, 0);
 });
 
@@ -344,8 +396,8 @@ test('完整 human_workflow：claim → work.take-over → 真人回覆 → 轉�
         connected_evidence_ref: null, provider_result_ref: null, connected_at: null,
         audio: { playable: false, audio_ref: null, access_status: 'CONSENT_REQUIRED' } },
     ],
-  }, { state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 2, human_connected: false,
-    handoff_attempt: null, accepted_evidence: null, connected_evidence: null });
+  }, { state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 2, human_connected: false,
+    handoff_attempt: { tenant_id: 'A', id: 'attempt-1' }, accepted_evidence: null, connected_evidence: null });
   let sentProposal;
   const ui = new Interaction();
   await ui.connect(client({
@@ -386,7 +438,7 @@ test('完整 human_workflow：claim → work.take-over → 真人回覆 → 轉�
   }), 'staff');
 
   await ui.open({ group: 'thread', id: 't1' });
-  assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+  assert.equal(ui.state.data.header.ownership.state, 'HUMAN_QUEUED');
   assert.deepEqual(ui.state.data.header.active_work, { tenant_id: 'A', id: 'w1' });
   await ui.submit(ui.state.token, 'claim', { expected_epoch: 2 });
   await ui.open({ group: 'work', id: 'w1' });
@@ -464,8 +516,8 @@ test('human_workflow 拒絕非法原因：reply 的 causation_id 若不是合法
 
 test('claim 的 POST 已生效但回應遺失：單次重整只是第一次觀察，仍維持卡住；連續兩次觀察到同一組 owner_epoch／狀態才解除', async () => {
   let served = withOwnership(timelineFixture(),
-    { state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 1, human_connected: false,
-      handoff_attempt: null, accepted_evidence: null, connected_evidence: null });
+    { state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 1, human_connected: false,
+      handoff_attempt: { tenant_id: 'A', id: 'attempt-1' }, accepted_evidence: null, connected_evidence: null });
   const ui = new Interaction();
   await ui.connect(client({
     '/v1/threads/t1/timeline': () => response(served),
@@ -485,7 +537,7 @@ test('claim 的 POST 已生效但回應遺失：單次重整只是第一次觀�
   assert.equal(ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
   assert.equal(ui.state.data.header.ownership.owner_epoch, 2);
   assert.equal(ui.state.pending, undefined);
-  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+  assert.deepEqual(ui.state.actions, ['release', 'reply', 'transfer']);
 });
 
 test('claim 延遲提交：第一次重整看起來完全未套用，但原請求稍後才真正落地；中途不得換鍵重送，最終仍正確歸位為已完成', async () => {
@@ -513,14 +565,14 @@ test('claim 延遲提交：第一次重整看起來完全未套用，但原請�
   assert.equal(ui.state.pending, undefined);
   assert.equal(ui.state.data.header.ownership.state, 'HUMAN_ACTIVE');
   assert.equal(ui.state.data.header.ownership.owner_epoch, 2);
-  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+  assert.deepEqual(ui.state.actions, ['release', 'reply', 'transfer']);
   assert.equal(attempts, 4);
 });
 
 test('claim 他人搶接：epoch 推進到預期形狀但 owner 不是本人——用戶端沒有 actor_id 可比對，無法分辨，仍會歸位為已完成（已知缺口，待 /v1/context 補 actor_id 後修正，見 timeline.md）', async () => {
   let served = withOwnership(timelineFixture(),
-    { state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 1, human_connected: false,
-      handoff_attempt: null, accepted_evidence: null, connected_evidence: null });
+    { state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 1, human_connected: false,
+      handoff_attempt: { tenant_id: 'A', id: 'attempt-1' }, accepted_evidence: null, connected_evidence: null });
   const ui = new Interaction();
   await ui.connect(client({
     '/v1/threads/t1/timeline': () => response(served),
@@ -538,6 +590,8 @@ test('claim 他人搶接：epoch 推進到預期形狀但 owner 不是本人—�
   // owner_epoch／state 的形狀吻合，但實際 owner 是別人。
   assert.equal(ui.state.pending, undefined);
   assert.equal(ui.state.data.header.ownership.owner.id, 'other-staff');
+  // 歸位不代表能代替別人操作：接手者不是本人，不提供回覆與交還。
+  assert.deepEqual(ui.state.actions, ['transfer']);
 });
 
 test('claim 確定未套用（owner_epoch 與租約狀態連續兩次重整都未變）：安全清除 pending；重送同一個 expected_epoch 沿用原本的 Idempotency-Key，不是換一把新的', async () => {
@@ -557,7 +611,7 @@ test('claim 確定未套用（owner_epoch 與租約狀態連續兩次重整都�
   assert.ok(ui.state.pending.unknown);
   await ui.refresh();
   assert.equal(ui.state.pending, undefined);
-  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+  assert.deepEqual(ui.state.actions, ['claim', 'transfer']);
   // 「可以重送」不等於「換一把新鍵重送」：同一份 expected_epoch 重送沿用原鍵，即使剛才那兩次
   // 空查其實都判斷錯了（原請求比兩次重整加起來還慢），伺服器既有的鍵去重也能擋下真正的重複套用。
   await ui.submit(ui.state.token, 'claim', { expected_epoch: 1 });
@@ -586,7 +640,7 @@ test('release 的 POST 已生效但回應遺失：連續兩次重整觀察到同
   assert.equal(ui.state.data.header.ownership.state, 'AI_RESUME_PENDING');
   assert.equal(ui.state.data.header.ownership.owner_epoch, 4);
   assert.equal(ui.state.pending, undefined);
-  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+  assert.deepEqual(ui.state.actions, ['transfer']);
 });
 
 test('release 確定未套用（owner_epoch 與租約狀態連續兩次重整都未變）：安全清除 pending；重送沿用原本的 Idempotency-Key', async () => {
@@ -605,7 +659,7 @@ test('release 確定未套用（owner_epoch 與租約狀態連續兩次重整都
   assert.ok(ui.state.pending.unknown);
   await ui.refresh();
   assert.equal(ui.state.pending, undefined);
-  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+  assert.deepEqual(ui.state.actions, ['release', 'reply', 'transfer']);
   await ui.submit(ui.state.token, 'release', { expected_epoch: 3 });
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
@@ -613,8 +667,8 @@ test('release 確定未套用（owner_epoch 與租約狀態連續兩次重整都
 
 test('claim 連續兩次重整解除卡住之後，就算再重整多次也不改變結論；之後重送沿用原鍵，若原逾時請求其實已經在伺服器套用成功，重送只收到乾淨的 409 衝突，不產生第二筆租約事件', async () => {
   let served = withOwnership(timelineFixture(),
-    { state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 1, human_connected: false,
-      handoff_attempt: null, accepted_evidence: null, connected_evidence: null });
+    { state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 1, human_connected: false,
+      handoff_attempt: { tenant_id: 'A', id: 'attempt-1' }, accepted_evidence: null, connected_evidence: null });
   const applied = new Set();
   const keys = [];
   const ui = new Interaction();
@@ -624,16 +678,12 @@ test('claim 連續兩次重整解除卡住之後，就算再重整多次也不�
       const key = options.headers['Idempotency-Key'];
       keys.push(key);
       if (applied.has(key)) return response({ code: 'THREAD_CONFLICT', detail: '對話狀態或證據不符，請重新讀取' }, 409);
-      applied.add(key);
-      // 原逾時請求其實已經在伺服器套用成功，只是回應遺失——client 完全不知情。
-      served = withOwnership(served, { state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' },
-        owner_epoch: 2, human_connected: true });
       throw new TypeError('network lost, outcome unknown to the client');
     },
   }), 'staff');
   await ui.open({ group: 'thread', id: 't1' });
   await ui.submit(ui.state.token, 'claim', { expected_epoch: 1 });
-  await ui.refresh(); // 第一次：觀察到已套用（weak RESOLVED #1）。
+  await ui.refresh(); // 第一次：看起來未套用（weak CLEARED #1）。
   assert.ok(ui.state.pending.unknown);
   await ui.refresh(); // 第二次：方向一致，解除卡住。
   assert.equal(ui.state.pending, undefined);
@@ -641,12 +691,21 @@ test('claim 連續兩次重整解除卡住之後，就算再重整多次也不�
   await ui.refresh();
   await ui.refresh();
   assert.equal(ui.state.pending, undefined);
-  // 重送沿用原鍵，命中伺服器既有的鍵去重，拿到乾淨的衝突通知，不是另一筆真正的租約事件。
+  // 原逾時請求此刻才在伺服器套用，畫面仍停在接手前。重送沿用原鍵，命中伺服器既有的鍵去重，拿到乾淨的
+  // 衝突通知，不是另一筆真正的租約事件。
+  applied.add(keys[0]);
+  served = withOwnership(served, { state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' },
+    owner_epoch: 2, human_connected: true });
   await ui.submit(ui.state.token, 'claim', { expected_epoch: 1 });
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
   assert.equal(ui.state.phase, 'ERROR');
   assert.equal(ui.state.error.code, 'THREAD_CONFLICT');
+  // 重讀後已經接手，不再提供接手，也送不出去。
+  await ui.refresh();
+  assert.deepEqual(ui.state.actions, ['release', 'reply', 'transfer']);
+  await assert.rejects(ui.submit(ui.state.token, 'claim', { expected_epoch: 2 }), /STALE_FORM/);
+  assert.equal(keys.length, 2);
 });
 
 test('reply 的 POST 已生效但回應遺失：refresh 比對 event_id 是否等於原 Idempotency-Key（即伺服器收據），append-only 的事件一旦出現即時解除，不需要重複確認', async () => {
@@ -706,7 +765,7 @@ test('reply 真的沒有生效時，連續兩次重整都查無對應 event_id�
   assert.ok(ui.state.pending.unknown);
   await ui.refresh();
   assert.equal(ui.state.pending, undefined);
-  assert.deepEqual(ui.state.actions, ['claim', 'release', 'reply', 'transfer']);
+  assert.deepEqual(ui.state.actions, ['release', 'reply', 'transfer']);
   await ui.submit(ui.state.token, 'reply', { expected_epoch: 3, causation_id: 'e1', text: '已查核' });
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
@@ -804,7 +863,7 @@ test('transfer 的鍵只屬於一次轉接：結果不明時再送沿用原鍵�
 });
 
 test('claim 送出中被撤權，直接進入 DENIED，不停留在 Thread 的 pending', async () => {
-  const fixture = timelineFixture();
+  const fixture = withOwnership(timelineFixture(), WAITING);
   const ui = new Interaction();
   await ui.connect(client({
     '/v1/threads/t1/timeline': () => response(fixture),

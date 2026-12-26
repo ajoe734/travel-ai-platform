@@ -48,7 +48,7 @@ function environment() {
 const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 async function flush() { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); }
 
-const TENANT_A = { tenant_id: 'A', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
+const TENANT_A = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
 
 function timelineFixture(overrides = {}) {
   return {
@@ -93,12 +93,18 @@ function timelineFixture(overrides = {}) {
   };
 }
 
+// 只改租約，其他投影不變。
+const leased = (data, ownership) => ({ ...data, header: { ...data.header, ownership: { ...data.header.ownership, ...ownership } } });
+// 排隊等待真人接手。只有這個狀態可以接手（services/conversations/ownership.py 的 transition_lease）。
+const QUEUED = { state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' }, human_connected: false,
+  accepted_evidence: null, connected_evidence: null };
+
 function server({ context = TENANT_A, fixture = timelineFixture() } = {}) {
   let ctx = context;
   let served = fixture;
   const routes = {
     '/v1/threads/t1/timeline': () => json(served),
-    '/v1/threads/t1/claim': () => { served = { ...served, header: { ...served.header, ownership: { ...served.header.ownership, state: 'HUMAN_ACTIVE', owner_epoch: served.header.ownership.owner_epoch + 1 } } }; return json({ accepted: true }); },
+    '/v1/threads/t1/claim': () => { served = { ...served, header: { ...served.header, ownership: { ...served.header.ownership, state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: served.header.ownership.owner_epoch + 1 } } }; return json({ accepted: true }); },
     '/v1/threads/t1/release': () => { served = { ...served, header: { ...served.header, ownership: { ...served.header.ownership, state: 'AI_RESUME_PENDING', owner_epoch: served.header.ownership.owner_epoch + 1, human_connected: false } } }; return json({ accepted: true }); },
     '/v1/threads/t1/reply': options => {
       const key = options.headers['Idempotency-Key'];
@@ -175,7 +181,7 @@ test('分層備註：有 threads:internal 能力時看得到內部事件，沒�
 });
 
 test('claim／reply／transfer／release 按鈕是真的接到 Interaction.submit()，不是只顯示資料（human_workflow）', async () => {
-  const srv = server();
+  const srv = server({ fixture: leased(timelineFixture(), QUEUED) });
   const { x, m } = await openThread(srv);
   x.click('claim');
   await flush();
@@ -199,11 +205,7 @@ test('claim／reply／transfer／release 按鈕是真的接到 Interaction.submi
 });
 
 test('CHECK_ORIGINAL 期間操作面板不給任何操作，只給重新查核；確定結果後才恢復（錯誤復原）', async () => {
-  const aiActiveFixture = timelineFixture({ header: { ...timelineFixture().header, ownership: {
-    state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' }, owner_epoch: 3, human_connected: false,
-    expires_at: '2026-12-22T00:00:00Z', lease_active: true,
-    handoff_attempt: null, accepted_evidence: null, connected_evidence: null, authorizes_execution: false } } });
-  const srv = server({ fixture: aiActiveFixture });
+  const srv = server({ fixture: leased(timelineFixture(), QUEUED) });
   let failClaim = true;
   const originalFetch = srv.fetchSession;
   srv.fetchSession = async (path, options) => {
@@ -360,8 +362,8 @@ test('鍵盤焦點回返：目的頁渲染後才判斷觸發元件是否存在�
 test('有活動 Work 時，claim 按鈕真的會依序完成 claim → work.take-over，release 按鈕真的會依序完成 release → work.return-to-ai，不會停在 AI_RESUME_PENDING（human_workflow）', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
-    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
-      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+    ownership: { ...timelineFixture().header.ownership, state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, accepted_evidence: null, connected_evidence: null } } });
   const srv = server({ fixture });
   let workStatus = 'IN_PROGRESS';
   let returnedProposal;
@@ -699,8 +701,8 @@ test('human_workflow：release 送出後回應遺失（逾時），兩次重整�
 test('human_workflow：claim 送出後已生效但回應遺失（逾時），查核確定生效後呈現確認畫面，真人明確點擊確認才續辦 work.take-over，不重送 claim、不自動送出', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
-    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
-      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+    ownership: { ...timelineFixture().header.ownership, state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, accepted_evidence: null, connected_evidence: null } } });
   const srv = server({ fixture });
   let claimAttempts = 0;
   srv.addRoute('/v1/threads/t1/claim', () => {
@@ -749,8 +751,8 @@ test('human_workflow：claim 送出後已生效但回應遺失（逾時），查
 test('human_workflow：claim 送出後回應遺失（逾時），相同 Case/Work 下別人先接手，兩次重整觀察到的 owner 不同（雖然 owner_epoch／state 轉移形狀相同），不得當作本次 claim 確定生效，不續辦 work.take-over、也不清除查核', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
-    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
-      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+    ownership: { ...timelineFixture().header.ownership, state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, accepted_evidence: null, connected_evidence: null } } });
   const srv = server({ fixture });
   let claimAttempts = 0;
   srv.addRoute('/v1/threads/t1/claim', () => {
@@ -837,8 +839,8 @@ test('human_workflow：release 送出後回應遺失（逾時），owner 先改�
 test('human_workflow：claim 送出後回應遺失（逾時），owner 先改變（A→B）、之後維持穩定在 B（再多重整一次，B→B），仍不得當作本次 claim 確定生效而續辦 work.take-over（同一道理，claim 側對稱案例）', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
-    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
-      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+    ownership: { ...timelineFixture().header.ownership, state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, accepted_evidence: null, connected_evidence: null } } });
   const srv = server({ fixture });
   let claimAttempts = 0;
   srv.addRoute('/v1/threads/t1/claim', () => {
@@ -932,8 +934,8 @@ test('human_workflow：release 送出後回應遺失（逾時），owner 從查�
 test('P0 human_workflow：claim 送出後回應遺失（逾時），owner 從查核一開始就已經是別人且從未變動過，用戶端沒有可比對的錨點，不得自動續辦 work.take-over，只能停在待真人確認的查核畫面', async () => {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
-    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
-      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+    ownership: { ...timelineFixture().header.ownership, state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, accepted_evidence: null, connected_evidence: null } } });
   const srv = server({ fixture });
   srv.addRoute('/v1/threads/t1/claim', () => {
     srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
@@ -981,8 +983,8 @@ test('P0 human_workflow：claim 送出後回應遺失（逾時），owner 從查
 function buildClaimPendingServer() {
   const fixture = timelineFixture({ header: { ...timelineFixture().header,
     active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS',
-    ownership: { ...timelineFixture().header.ownership, state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' },
-      owner_epoch: 2, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null } } });
+    ownership: { ...timelineFixture().header.ownership, state: 'HUMAN_QUEUED', owner: { tenant_id: 'A', id: 'ai-1' },
+      owner_epoch: 2, human_connected: false, accepted_evidence: null, connected_evidence: null } } });
   const srv = server({ fixture });
   srv.addRoute('/v1/threads/t1/claim', () => {
     srv.served = { ...srv.served, header: { ...srv.served.header, ownership: { ...srv.served.header.ownership,
@@ -1604,6 +1606,10 @@ test('human_workflow：release 的 work.return-to-ai（lease-evidence 未部署�
   // 不能讓它在 Interaction 內部留下的查核殘留永久擋住這個 Work 資源之後任何動作（不分哪一種）。
   let takeOverCalls = 0;
   srv.addRoute('/v1/workbench/works/w1/take-over', () => { takeOverCalls += 1; return json({ accepted: true }); });
+  // 旅客再次要求真人並排入佇列後，才有下一次接手。
+  srv.served = leased(srv.served, { ...QUEUED, owner_epoch: srv.served.header.ownership.owner_epoch + 2 });
+  x.click('recheck');
+  await flush();
   x.e('take-over-reason').value = 'new';
   x.click('claim');
   await flush();
@@ -1928,9 +1934,12 @@ test('P0 human_workflow：release 逾時後，伺服器端 lease-evidence 連續
     '原鍵（lease-evidence 已明確查核為 verified:false 的這一筆）未核實，即使弱證據機制自己判定弱 RESOLVED，也禁止自動對 Work 送出寫入');
   assert.equal(x.e('return-summary').value, 'hello', '人工填寫的交還摘要仍須保留，不因弱判定清空而遺失');
 
-  // 同一個 actor 重新操作一次 release（不同的 expected_epoch、不同的 Idempotency-Key）：
+  // 同一個 actor 之後又接手，重新操作一次 release（不同的 expected_epoch、不同的 Idempotency-Key）：
   // 這是一次全新、合法的操作，不得被第一筆未核實的攔阻永久鎖住——這次直接成功（不逾時），
   // 走的是 submit() 的 RECEIVED 分支，不經過 lease-evidence，必須正常續辦 return-to-ai。
+  srv.served = leased(srv.served, { state: 'HUMAN_ACTIVE', owner_epoch: srv.served.header.ownership.owner_epoch + 4 });
+  x.click('recheck');
+  await flush();
   x.click('release');
   await flush();
   assert.equal(releaseAttempts, 2, '第二次操作必須真的送出 release（不同鍵），不是被攔阻而完全不送');
@@ -2367,8 +2376,8 @@ test('P0 access_controls：轉接結果查核（check-transfer）遇到 403 SCOP
 });
 
 test('P0 access_controls：claim 逾時查核（recheck 呼叫 lease-evidence）遇到 401 SESSION_INVALID 必須清除受限資料並要求重新登入，不得停在查核中讓真人以為還在等待', async () => {
-  const fixture = timelineFixture({ header: { ...timelineFixture().header,
-    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } });
+  const fixture = leased(timelineFixture({ header: { ...timelineFixture().header,
+    active_work: { tenant_id: 'A', id: 'w1' }, active_work_status: 'IN_PROGRESS' } }), QUEUED);
   const srv = server({ fixture });
   srv.addRoute('/v1/threads/t1/claim', () => { throw new TypeError('response lost'); });
   srv.addRoute('/v1/threads/t1/lease-evidence', () => json({ code: 'SESSION_INVALID' }, 401));
@@ -2817,7 +2826,7 @@ test('先前 claim 的查核結果不得釋放之後才送出、結果不明的�
   s.srv.addRoute('/v1/threads/t1/lease-evidence', () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503));
   const { x, m } = await openThread(s.srv);
   const press = async act => { x.click(act); await flush(); };
-  s.srv.served = { ...s.srv.served, header: { ...s.srv.served.header, ownership: { ...s.srv.served.header.ownership, state: 'HUMAN_QUEUED' } } };
+  s.srv.served = leased(s.srv.served, QUEUED);
   await press('recheck');
   await press('claim');
   await press('recheck');
@@ -2828,4 +2837,79 @@ test('先前 claim 的查核結果不得釋放之後才送出、結果不明的�
   await press('recheck');
   assert.equal(m.ui.state.pending?.key, s.sent[0].key);
   assert.ok(x.e('threadApp').innerHTML.includes('尚未查到'));
+});
+
+// --- VOICE-E2E-TRAVEL-01-DEV-66：可用操作依租約與登入者產生，重點原位置不再送出 ---
+const inert = (html, id) => new RegExp(`<button id="${id}" aria-disabled="true"`).test(html);
+const live = (html, id) => new RegExp(`<button id="${id}" data-act=`).test(html);
+
+test('接手與交還成立後，同一按鈕留在原位但不能再送出，未送出的輸入與轉接收據都保留', async () => {
+  const srv = server({ fixture: leased(timelineFixture(), QUEUED) });
+  const calls = [];
+  const fetch = srv.fetchSession;
+  srv.fetchSession = (path, options) => { if (options.method === 'POST') calls.push(path.split('/').at(-1)); return fetch(path, options); };
+  const { x, m } = await openThread(srv);
+  const html = () => x.e('threadApp').innerHTML;
+  const shown = () => ['claim-btn', 'release-btn', 'reply-submit'].map(id => live(html(), id) ? id : inert(html(), id) ? '' : assert.fail(id));
+  // 事件處理與畫面看同一份清單：直接呼叫 handle() 也不會送出畫面沒有提供的操作。
+  const again = async act => { await m.handle(act); await flush(); };
+  assert.deepEqual(shown(), ['claim-btn', '', '']);
+  await again('release');
+  await again('reply');
+  x.e('transfer-session').value = 's1';
+  x.click('transfer');
+  await flush();
+  x.e('reply-text').value = '尚未送出的回覆';
+  x.click('claim');
+  await flush();
+  assert.deepEqual(shown(), ['', 'release-btn', 'reply-submit']);
+  assert.ok(html().includes('您已接手，可以回覆或交還。'));
+  await again('claim');
+  assert.deepEqual(calls, ['transfer', 'claim']);
+  assert.ok(html().includes('已送出轉接請求'));
+  x.click('release');
+  await flush();
+  assert.deepEqual(shown(), ['', '', '']);
+  await again('release');
+  await again('claim');
+  assert.deepEqual(calls, ['transfer', 'claim', 'release']);
+  assert.equal(m.ui.state.phase, 'READY');
+  assert.equal(x.e('reply-text').value, '尚未送出的回覆');
+  assert.ok(html().includes('已送出轉接請求'));
+});
+
+test('其他人持有租約或租約到期時說明原因，不提供接手、回覆與交還', async () => {
+  for (const [ownership, reason] of [
+    [{ owner: { tenant_id: 'A', id: 'staff-2' } }, '已由其他人員接手，您不能代為回覆或交還。'],
+    [{ state: 'AI_ACTIVE', owner: { tenant_id: 'A', id: 'ai-1' } }, '目前由 AI 處理，沒有等待接手的要求。'],
+    [{ state: 'AI_RESUME_PENDING' }, '已交還，等待恢復 AI 處理。'],
+    [{ state: 'EXPIRED', lease_active: false }, '目前沒有有效的租約'],
+  ]) {
+    const { x } = await openThread(server({ fixture: leased(timelineFixture(), ownership) }));
+    const html = x.e('threadApp').innerHTML;
+    assert.ok(html.includes(reason), reason);
+    for (const id of ['claim-btn', 'release-btn', 'reply-submit']) assert.ok(inert(html, id), `${reason} ${id}`);
+  }
+});
+
+test('上一通已轉接而同一 Thread 還有另一通時，重點送出轉接不會自動換成另一通', async () => {
+  const [call] = timelineFixture().sessions;
+  const srv = server({ fixture: timelineFixture({ sessions: [call, { ...call, session_id: 's2' }] }) });
+  const sent = [];
+  srv.addRoute('/v1/threads/t1/transfer', options => {
+    const { session_id } = JSON.parse(options.body);
+    sent.push(session_id);
+    srv.served = { ...srv.served, sessions: srv.served.sessions.map(s => s.session_id === session_id ? { ...s, raw_status: 'TRANSFERRING' } : s) };
+    return json({ state: 'REQUESTED', transfer_id: 'tr-1', attempt_id: options.headers['Idempotency-Key'] });
+  });
+  const { x, m } = await openThread(srv);
+  const transfer = async id => { x.e('transfer-session').value = id; x.click('transfer'); await flush(); };
+  assert.ok(!x.e('threadApp').innerHTML.includes('請選擇要轉接的通話'));
+  await transfer('s1');
+  assert.ok(x.e('threadApp').innerHTML.includes('<option value="">請選擇要轉接的通話</option>'));
+  await transfer('');
+  assert.deepEqual(sent, ['s1']);
+  assert.equal(m.ui.state.phase, 'READY');
+  await transfer('s2');
+  assert.deepEqual(sent, ['s1', 's2']);
 });

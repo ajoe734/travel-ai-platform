@@ -11,6 +11,23 @@ function requireAccess(context, kind, capability) {
   }
 }
 
+// 只有這種會話能成為轉接目標，與 services/application/threads.py 的 transfer 相同。
+export const transferable = sessions => (sessions || []).filter(s => s.raw_status === 'ACTIVE' && s.channel_type === 'VOICE');
+
+// 目前狀態與登入者可以提出的 Thread 操作，對照 services/conversations/ownership.py 的 transition_lease()
+// 與 threads.py 的 reply、transfer。畫面與送出都只看這份清單。這裡只避免提出必然被拒的操作，是否成立仍由
+// 伺服器判定。租約到期、停用、結束或不存在時 lease_active 為 false。轉接不需要租約，因此只看會話狀態。
+export function threadActions(context, data) {
+  if (!context.capabilities.includes('workbench:write')) return [];
+  const { state, owner, lease_active } = data.header.ownership ?? {};
+  const mine = text(context.actor_id) && owner?.id === context.actor_id;
+  const actions = [];
+  if (lease_active && ['HUMAN_REQUESTED', 'HUMAN_QUEUED'].includes(state) && !mine) actions.push('claim');
+  if (lease_active && state === 'HUMAN_ACTIVE' && mine) actions.push('release', 'reply');
+  if (transferable(data.sessions).length) actions.push('transfer');
+  return actions;
+}
+
 // fetchSession 必須固定在一次已驗證登入與店家。未接通的領域只能經由注入的 adapter。
 export function application(fetchSession, domains = {}) {
   async function request(path, body, headers = {}) {
@@ -111,8 +128,7 @@ export function application(fetchSession, domains = {}) {
           check(!Object.keys(query).length, 'UNSUPPORTED_FILTER');
           data = await request('threads/' + segment(id) + '/timeline');
           check(data.header?.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
-          if (canWrite) actions = ['claim', 'release', 'reply', 'transfer'];
-          return { data, actions, version: String(data.header.revision), view_state: data.view_state };
+          return { data, actions: threadActions(context, data), version: String(data.header.revision), view_state: data.view_state };
         }
         // 唯讀分支：伺服器既有 _READS（audio／citations／receipts）本卡才接線，用於分層錄音存取、
         // 引用與送達收據呈現；不重算授權，直接轉發同一受管入口的既有唯讀動作。
