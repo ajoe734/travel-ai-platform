@@ -913,159 +913,18 @@ def draft_vertical_config(
     )
 
 
-def normalize_supplied_vertical_draft(
-    config: VerticalConfig,
+def _merge_registered_sources_into_state(
+    applicable_sources: Sequence[Any],
     *,
-    scope: Scope,
-    server_version: str,
-    sources: Sequence[Any] = (),
-    common_work: Sequence[str] = ("faq", "policy", "booking", "payment", "refund"),
-) -> VerticalConfig:
-    """驗證外部送入的自訂業態草案，改由服務端分配版本並核對依據。"""
-    if not isinstance(scope, Scope):
-        raise ValueError("商家範圍錯誤")
-    if not isinstance(config, VerticalConfig):
-        raise ValueError("需要業態設定物件")
-    if config.is_builtin or config.owner_scope != scope:
-        raise PermissionError("業態設定歸屬不符")
-    if config.status != VerticalStatus.DRAFT:
-        raise ValueError("不可由外部直接建立已確認的業態設定，請先建立草案再執行 CONFIRM_VERTICAL")
-    _text(server_version)
-    if server_version.strip() != server_version:
-        raise ValueError("業態版本不合法")
-    common_tuple = tuple(common_work)
-    _names(common_tuple)
-    if not set(common_tuple) <= COMMON_FIELDS:
-        raise ValueError("共通項目包含不合法欄位")
-    for source in sources:
-        if source.scope != scope:
-            raise ValueError("來源不適用於目前商家")
-    applicable_sources = tuple(
-        s for s in sources if getattr(s, "vertical", None) in (None, config.name)
-    )
-
-    conflicts: list[DraftConflict] = list(config.conflicts)
-    seen_conflicts = {(c.field, c.reason, c.evidence_refs) for c in conflicts}
-
-    def add_conflict(field: str, reason: str, evidence_refs: tuple[str, ...], detail: str) -> None:
-        refs = tuple(sorted(set(evidence_refs)))
-        key = (field, reason, refs)
-        if key not in seen_conflicts:
-            seen_conflicts.add(key)
-            conflicts.append(DraftConflict(field, reason, refs, detail))
-
-    kept_basis: list[FieldBasis] = []
-    seen_basis: set[tuple[str, str, BasisSourceKind, str]] = set()
-    for entry in config.basis:
-        if entry.source_kind == BasisSourceKind.BUILTIN_CATALOG:
-            add_conflict(
-                entry.field,
-                "FORBIDDEN_MODEL_FIELD",
-                ("supplied_draft",),
-                "外部草案不可偽稱內建業態依據",
-            )
-            continue
-        if entry.source_kind == BasisSourceKind.REGISTERED_SOURCE:
-            ok, err = _verify_registered_source_evidence(
-                entry.field,
-                entry.category,
-                entry.evidence_ref,
-                applicable_sources,
-                allow_document_for_live=(entry.category == "live"),
-            )
-            if not ok:
-                add_conflict(
-                    entry.field,
-                    "UNVERIFIED_SOURCE_BASIS",
-                    ("supplied_draft",),
-                    f"外部草案宣稱已登記來源 {entry.evidence_ref}，但{err}，未標記為已登記來源",
-                )
-                continue
-        elif entry.source_kind == BasisSourceKind.COMMON_DEFAULT:
-            if entry.field not in COMMON_FIELDS or entry.evidence_ref != "common:v1":
-                add_conflict(
-                    entry.field,
-                    "UNVERIFIED_SOURCE_BASIS",
-                    ("supplied_draft",),
-                    "外部草案不可對非共通項目偽稱共通依據",
-                )
-                continue
-        key = _basis_identity(entry)
-        if key not in seen_basis:
-            seen_basis.add(key)
-            kept_basis.append(entry)
-
-    kept_docs = tuple(
-        f for f in config.document_fields
-        if any(b.field == f and b.category == "document" for b in kept_basis)
-    )
-    kept_live = tuple(
-        f for f in config.live_fields
-        if any(b.field == f and b.category == "live" for b in kept_basis)
-    )
-    kept_clar = tuple(sorted(set(kept_docs) | set(kept_live)))
-    allowed_basis_fields = set(kept_clar) | COMMON_FIELDS
-    final_basis = [b for b in kept_basis if b.field in allowed_basis_fields]
-    seen_final = {_basis_identity(b) for b in final_basis}
-    for field in common_tuple:
-        cb = FieldBasis(
-            field=field,
-            category="live" if field in COMMON_LIVE_FIELDS else "document",
-            source_kind=BasisSourceKind.COMMON_DEFAULT,
-            evidence_ref="common:v1",
-            rationale="平台共通導入項目",
-        )
-        key = _basis_identity(cb)
-        if key not in seen_final:
-            seen_final.add(key)
-            final_basis.append(cb)
-
-    return VerticalConfig(
-        name=config.name,
-        version=server_version,
-        clarification_fields=kept_clar,
-        document_fields=kept_docs,
-        live_fields=kept_live,
-        owner_scope=scope,
-        status=VerticalStatus.DRAFT,
-        capacity_model=config.capacity_model,
-        basis=tuple(final_basis),
-        conflicts=tuple(conflicts),
-        promotion_requires_review=True,
-    )
-
-
-def incorporate_sources_into_draft(
-    config: VerticalConfig,
-    sources: Sequence[Any],
-    *,
-    new_version: str,
-) -> VerticalConfig | None:
-    """將一或多個已登記來源一次併入尚未確認的自訂業態草案；無實質變更時回傳 None。"""
-    if not isinstance(config, VerticalConfig):
-        raise ValueError("需要業態設定物件")
-    if config.status != VerticalStatus.DRAFT:
-        return None
-    applicable: list[Any] = []
-    for source in sources:
-        if source.scope != config.owner_scope:
-            raise ValueError("來源不適用於目前商家")
-        source_vertical = getattr(source, "vertical", None)
-        if source_vertical is not None and source_vertical != config.name:
-            continue
-        applicable.append(source)
-    if not applicable:
-        return None
-    _text(new_version)
-    if new_version.strip() != new_version:
-        raise ValueError("業態版本不合法")
-
-    doc_fields = set(config.document_fields)
-    live_fields = set(config.live_fields)
-    basis_list = list(config.basis)
-    seen_basis = {_basis_identity(b) for b in basis_list}
-    conflicts = list(config.conflicts)
-    seen_conflicts = {(c.field, c.reason, c.evidence_refs) for c in conflicts}
+    doc_fields: set[str],
+    live_fields: set[str],
+    basis_list: list[FieldBasis],
+    seen_basis: set[tuple[str, str, BasisSourceKind, str]],
+    conflicts: list[DraftConflict],
+    seen_conflicts: set[tuple[str, str, tuple[str, ...]]],
+    include_non_read_operations: bool = False,
+) -> bool:
+    """將適用已登記來源的欄位、操作責任、即時限制與衝突併入草案狀態。"""
     changed = False
 
     def add_basis(entry: FieldBasis) -> None:
@@ -1091,9 +950,9 @@ def incorporate_sources_into_draft(
             for c in conflicts
         )
 
-    for source in applicable:
+    for source in applicable_sources:
         for field, raw_category, evidence_ref, rationale in _extract_registered_source_cues(
-            source, include_non_read_operations=False
+            source, include_non_read_operations=include_non_read_operations
         ):
             if raw_category == "document":
                 if field in NEVER_DOCUMENT_FIELDS:
@@ -1163,6 +1022,300 @@ def incorporate_sources_into_draft(
                     evidence_ref=evidence_ref,
                     rationale=rationale,
                 ))
+    return changed
+
+
+def normalize_supplied_vertical_draft(
+    config: VerticalConfig,
+    *,
+    scope: Scope,
+    server_version: str,
+    sources: Sequence[Any] = (),
+    common_work: Sequence[str] = ("faq", "policy", "booking", "payment", "refund"),
+    existing: VerticalConfig | None = None,
+) -> VerticalConfig:
+    """驗證外部送入的自訂業態草案，保留既有權威草案與未決衝突並合併適用已登記來源。"""
+    if not isinstance(scope, Scope):
+        raise ValueError("商家範圍錯誤")
+    if not isinstance(config, VerticalConfig):
+        raise ValueError("需要業態設定物件")
+    if config.is_builtin or config.owner_scope != scope:
+        raise PermissionError("業態設定歸屬不符")
+    if config.status != VerticalStatus.DRAFT:
+        raise ValueError("不可由外部直接建立已確認的業態設定，請先建立草案再執行 CONFIRM_VERTICAL")
+    if existing is not None:
+        if not isinstance(existing, VerticalConfig) or existing.is_builtin or existing.owner_scope != scope or existing.name != config.name:
+            raise PermissionError("業態設定歸屬不符")
+        if existing.status != VerticalStatus.DRAFT:
+            raise ValueError("業態設定已確認，須從權威紀錄取回")
+    _text(server_version)
+    if server_version.strip() != server_version:
+        raise ValueError("業態版本不合法")
+    common_tuple = tuple(common_work)
+    _names(common_tuple)
+    if not set(common_tuple) <= COMMON_FIELDS:
+        raise ValueError("共通項目包含不合法欄位")
+    for source in sources:
+        if source.scope != scope:
+            raise ValueError("來源不適用於目前商家")
+    applicable_sources = tuple(
+        s for s in sources if getattr(s, "vertical", None) in (None, config.name)
+    )
+
+    conflicts: list[DraftConflict] = list(existing.conflicts) if existing is not None else []
+    seen_conflicts = {(c.field, c.reason, c.evidence_refs) for c in conflicts}
+
+    def add_conflict(field: str, reason: str, evidence_refs: tuple[str, ...], detail: str) -> None:
+        refs = tuple(sorted(set(evidence_refs)))
+        key = (field, reason, refs)
+        if key not in seen_conflicts:
+            seen_conflicts.add(key)
+            conflicts.append(DraftConflict(field, reason, refs, detail))
+
+    for c in config.conflicts:
+        add_conflict(c.field, c.reason, c.evidence_refs, c.detail)
+
+    existing_registered_basis_keys = (
+        {_basis_identity(b) for b in existing.basis if b.source_kind == BasisSourceKind.REGISTERED_SOURCE}
+        if existing is not None
+        else set()
+    )
+
+    kept_basis: list[FieldBasis] = []
+    seen_supplied_basis: set[tuple[str, str, BasisSourceKind, str]] = set()
+    for entry in config.basis:
+        if entry.source_kind == BasisSourceKind.BUILTIN_CATALOG:
+            add_conflict(
+                entry.field,
+                "FORBIDDEN_MODEL_FIELD",
+                ("supplied_draft",),
+                "外部草案不可偽稱內建業態依據",
+            )
+            continue
+        if entry.source_kind == BasisSourceKind.REGISTERED_SOURCE:
+            ok, err = _verify_registered_source_evidence(
+                entry.field,
+                entry.category,
+                entry.evidence_ref,
+                applicable_sources,
+                allow_document_for_live=(entry.category == "live"),
+            )
+            if not ok and _basis_identity(entry) not in existing_registered_basis_keys:
+                add_conflict(
+                    entry.field,
+                    "UNVERIFIED_SOURCE_BASIS",
+                    ("supplied_draft",),
+                    f"外部草案宣稱已登記來源 {entry.evidence_ref}，但{err}，未標記為已登記來源",
+                )
+                continue
+        elif entry.source_kind == BasisSourceKind.COMMON_DEFAULT:
+            if entry.field not in COMMON_FIELDS or entry.evidence_ref != "common:v1":
+                add_conflict(
+                    entry.field,
+                    "UNVERIFIED_SOURCE_BASIS",
+                    ("supplied_draft",),
+                    "外部草案不可對非共通項目偽稱共通依據",
+                )
+                continue
+        key = _basis_identity(entry)
+        if key not in seen_supplied_basis:
+            seen_supplied_basis.add(key)
+            kept_basis.append(entry)
+
+    supplied_docs = tuple(
+        f for f in config.document_fields
+        if any(b.field == f and b.category == "document" for b in kept_basis)
+    )
+    supplied_live = tuple(
+        f for f in config.live_fields
+        if any(b.field == f and b.category == "live" for b in kept_basis)
+    )
+    allowed_supplied_fields = set(supplied_docs) | set(supplied_live) | COMMON_FIELDS
+    supplied_kept_basis = [b for b in kept_basis if b.field in allowed_supplied_fields]
+
+    doc_fields = set(existing.document_fields) if existing is not None else set()
+    live_fields = set(existing.live_fields) if existing is not None else set()
+    basis_list: list[FieldBasis] = list(existing.basis) if existing is not None else []
+    seen_basis: set[tuple[str, str, BasisSourceKind, str]] = {_basis_identity(b) for b in basis_list}
+
+    if existing is None:
+        merged_capacity_model = config.capacity_model
+    elif config.capacity_model is None:
+        merged_capacity_model = existing.capacity_model
+    elif existing.capacity_model is None:
+        merged_capacity_model = config.capacity_model
+    elif config.capacity_model == existing.capacity_model:
+        merged_capacity_model = existing.capacity_model
+    else:
+        merged_capacity_model = existing.capacity_model
+        add_conflict(
+            config.name,
+            "CONFLICTING_CAPACITY_MODEL",
+            ("existing_draft", "supplied_draft"),
+            f"外部業態草案容量模型（{config.capacity_model}）與既有權威草案（{existing.capacity_model}）衝突，已保留既有容量模型",
+        )
+
+    def _category_conflict_covered(field: str, supplied_refs: set[str]) -> bool:
+        existing_cat_conflicts = [c for c in conflicts if c.field == field and c.reason == "CONFLICTING_CATEGORY"]
+        if not existing_cat_conflicts:
+            return False
+        if not supplied_refs:
+            return True
+        covered_refs = {r for c in existing_cat_conflicts for r in c.evidence_refs}
+        return supplied_refs <= covered_refs
+
+    for f in sorted(supplied_docs):
+        if f in live_fields:
+            supplied_refs = {b.evidence_ref for b in supplied_kept_basis if b.field == f}
+            if not _category_conflict_covered(f, supplied_refs):
+                ev_refs = tuple(sorted({b.evidence_ref for b in basis_list if b.field == f} | supplied_refs)) or ("supplied_draft",)
+                add_conflict(
+                    f,
+                    "CONFLICTING_CATEGORY",
+                    ev_refs,
+                    "外部業態草案與既有權威草案對欄位分類產生衝突，暫以即時欄位處理",
+                )
+        else:
+            doc_fields.add(f)
+
+    for f in sorted(supplied_live):
+        if f in doc_fields:
+            doc_fields.discard(f)
+            live_fields.add(f)
+            supplied_refs = {b.evidence_ref for b in supplied_kept_basis if b.field == f}
+            if not _category_conflict_covered(f, supplied_refs):
+                ev_refs = tuple(sorted({b.evidence_ref for b in basis_list if b.field == f} | supplied_refs)) or ("supplied_draft",)
+                add_conflict(
+                    f,
+                    "CONFLICTING_CATEGORY",
+                    ev_refs,
+                    "外部業態草案與既有權威草案對欄位分類產生衝突，暫以即時欄位處理",
+                )
+        else:
+            live_fields.add(f)
+
+    for b in supplied_kept_basis:
+        entry = replace(b, category="live") if b.field in live_fields and b.category != "live" else b
+        key = _basis_identity(entry)
+        if key not in seen_basis:
+            seen_basis.add(key)
+            basis_list.append(entry)
+
+    _merge_registered_sources_into_state(
+        applicable_sources,
+        doc_fields=doc_fields,
+        live_fields=live_fields,
+        basis_list=basis_list,
+        seen_basis=seen_basis,
+        conflicts=conflicts,
+        seen_conflicts=seen_conflicts,
+        include_non_read_operations=False,
+    )
+
+    allowed_basis_fields = doc_fields | live_fields | COMMON_FIELDS
+    final_basis: list[FieldBasis] = []
+    seen_final: set[tuple[str, str, BasisSourceKind, str]] = set()
+    for b in basis_list:
+        if b.field not in allowed_basis_fields:
+            continue
+        entry = replace(b, category="live") if b.field in live_fields and b.category != "live" else b
+        key = _basis_identity(entry)
+        if key not in seen_final:
+            seen_final.add(key)
+            final_basis.append(entry)
+    for field in common_tuple:
+        cb = FieldBasis(
+            field=field,
+            category="live" if field in COMMON_LIVE_FIELDS else "document",
+            source_kind=BasisSourceKind.COMMON_DEFAULT,
+            evidence_ref="common:v1",
+            rationale="平台共通導入項目",
+        )
+        key = _basis_identity(cb)
+        if key not in seen_final:
+            seen_final.add(key)
+            final_basis.append(cb)
+
+    sorted_docs = tuple(sorted(doc_fields))
+    sorted_live = tuple(sorted(live_fields))
+    sorted_clar = tuple(sorted(doc_fields | live_fields))
+    final_basis_tuple = tuple(final_basis)
+    final_conflicts_tuple = tuple(conflicts)
+
+    if existing is not None and (
+        sorted_clar,
+        sorted_docs,
+        sorted_live,
+        merged_capacity_model,
+        final_basis_tuple,
+        final_conflicts_tuple,
+    ) == (
+        existing.clarification_fields,
+        existing.document_fields,
+        existing.live_fields,
+        existing.capacity_model,
+        existing.basis,
+        existing.conflicts,
+    ):
+        return existing
+
+    return VerticalConfig(
+        name=config.name,
+        version=server_version,
+        clarification_fields=sorted_clar,
+        document_fields=sorted_docs,
+        live_fields=sorted_live,
+        owner_scope=scope,
+        status=VerticalStatus.DRAFT,
+        capacity_model=merged_capacity_model,
+        basis=final_basis_tuple,
+        conflicts=final_conflicts_tuple,
+        promotion_requires_review=True,
+    )
+
+
+def incorporate_sources_into_draft(
+    config: VerticalConfig,
+    sources: Sequence[Any],
+    *,
+    new_version: str,
+) -> VerticalConfig | None:
+    """將一或多個已登記來源一次併入尚未確認的自訂業態草案；無實質變更時回傳 None。"""
+    if not isinstance(config, VerticalConfig):
+        raise ValueError("需要業態設定物件")
+    if config.status != VerticalStatus.DRAFT:
+        return None
+    applicable: list[Any] = []
+    for source in sources:
+        if source.scope != config.owner_scope:
+            raise ValueError("來源不適用於目前商家")
+        source_vertical = getattr(source, "vertical", None)
+        if source_vertical is not None and source_vertical != config.name:
+            continue
+        applicable.append(source)
+    if not applicable:
+        return None
+    _text(new_version)
+    if new_version.strip() != new_version:
+        raise ValueError("業態版本不合法")
+
+    doc_fields = set(config.document_fields)
+    live_fields = set(config.live_fields)
+    basis_list = list(config.basis)
+    seen_basis = {_basis_identity(b) for b in basis_list}
+    conflicts = list(config.conflicts)
+    seen_conflicts = {(c.field, c.reason, c.evidence_refs) for c in conflicts}
+
+    changed = _merge_registered_sources_into_state(
+        applicable,
+        doc_fields=doc_fields,
+        live_fields=live_fields,
+        basis_list=basis_list,
+        seen_basis=seen_basis,
+        conflicts=conflicts,
+        seen_conflicts=seen_conflicts,
+        include_non_read_operations=False,
+    )
 
     if not changed:
         return None

@@ -3077,5 +3077,419 @@ def test_resend_same_source_idempotent_across_common_live_and_never_document_fie
     assert max(r[2] for r in conn_c.verticals if r[1] == "dive") == 3
 
 
+def test_start_with_vertical_configs_preserves_authority_and_merges_sources():
+    """R9-1 回歸：START 同時帶 vertical_configs 時須保留既有權威草案與未決衝突並合併適用已登記來源。"""
+    scope = Scope("shop", "shop")
+    supplied_instructor = draft_vertical_config(
+        scope=scope, vertical_key="dive", description="教練"
+    ).config.to_dict()
+    supplied_instructor.pop("owner_scope", None)
+
+    def _make_app(api_obj, ctx_obj, tenant="shop"):
+        def onboarding_command(_auth_ctx, payload):
+            action = payload.get("action")
+            channel = payload.get("channel")
+            expected_revision = payload.get("expected_revision")
+            args = payload.get("args", {})
+            try:
+                if action == "RESUME":
+                    return api_obj.resume(ctx_obj, channel)
+                return api_obj.change(ctx_obj, channel, expected_revision, action, **args)
+            except (KeyError, TypeError, ValueError, PermissionError) as exc:
+                raise InvalidApplicationRequest(str(exc)) from exc
+
+        merchant = AuthenticatedContext(
+            tenant, {"actor_kind": "EMPLOYEE", "actor_id": "manager-1"},
+            "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}),
+        )
+        return Application(
+            sessions=StaticSessionResolver({"merchant": merchant}),
+            workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()),
+            onboarding_command=onboarding_command,
+        )
+
+    # 1. 跨渠道重現（直接 API 與 HTTP JSON）：A 建立 v1，B 帶 vertical_configs + sources=[{"ref": "guide"}]
+    for use_http in (False, True):
+        conn = _InMemoryConn()
+        ctx = _FakeCtx("shop", conn=conn)
+        api = Onboarding(
+            {},
+            source_resolver=lambda _ctx, ch: [_src(scope, "guide", fields=("equipment", "price"), channel=ch)],
+        )
+        app = _make_app(api, ctx) if use_http else None
+
+        if use_http:
+            st, _ = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "START", "channel": "A", "expected_revision": 0,
+                "args": {"services": ["dive"]},
+            })
+            assert st == 200
+            st, _ = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "START", "channel": "B", "expected_revision": 0,
+                "args": {
+                    "services": ["dive"],
+                    "sources": [{"ref": "guide"}],
+                    "vertical_configs": [dict(supplied_instructor)],
+                },
+            })
+            assert st == 200
+            st, vb = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "RESUME", "channel": "B", "expected_revision": 0,
+            })
+            assert st == 200
+            st, va = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "RESUME", "channel": "A", "expected_revision": 0,
+            })
+            assert st == 200
+        else:
+            api.change(ctx, "A", 0, "START", services=["dive"])
+            api.change(
+                ctx, "B", 0, "START", services=["dive"],
+                sources=[{"ref": "guide"}], vertical_configs=[dict(supplied_instructor)],
+            )
+            vb = api.resume(ctx, "B")
+            va = api.resume(ctx, "A")
+
+        dive_b = vb["verticals"]["dive"]
+        assert dive_b["version"] == "v2"
+        assert dive_b["status"] == "DRAFT"
+        assert dive_b["document_fields"] == ["equipment", "instructor"]
+        assert dive_b["live_fields"] == ["price"]
+        assert {"equipment", "instructor", "price"} <= set(vb["work"])
+        assert sorted({b["evidence_ref"] for b in vb["work_basis"]["equipment"]}) == ["source:guide@v1"]
+        assert sorted({b["evidence_ref"] for b in vb["work_basis"]["instructor"]}) == ["merchant_description"]
+        assert sorted({b["evidence_ref"] for b in vb["work_basis"]["price"]}) == ["source:guide@v1"]
+        basis_keys = [
+            (b["field"], b["category"], b["source_kind"], b["evidence_ref"]) for b in dive_b["basis"]
+        ]
+        assert len(basis_keys) == len(set(basis_keys))
+        assert [(c["field"], c["reason"], c["evidence_refs"]) for c in dive_b["conflicts"]] == [
+            ("price", "LIVE_FIELD_CANNOT_BE_DOCUMENT", ["source:guide@v1"])
+        ]
+        assert any(q["field"] == "price" and q["reason"] == "CONFLICT" for q in vb["questions_to_ask"])
+        assert "dive" in va["stale_verticals"]
+
+        # 負例：未解衝突拒絕確認，DB 維持 v2 DRAFT
+        if use_http:
+            st, body = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "CONFIRM_VERTICAL", "channel": "B", "expected_revision": 1,
+                "args": {"vertical": "dive", "capacity_model": "TIMESLOT"},
+            })
+            assert st == 400 and body["code"] == "INVALID_REQUEST"
+            assert max(r[2] for r in conn.verticals if r[1] == "dive") == 2
+            st, c_res = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "CONFIRM_VERTICAL", "channel": "B", "expected_revision": 1,
+                "args": {"vertical": "dive", "capacity_model": "TIMESLOT", "resolved_conflicts": ["price"]},
+            })
+            assert st == 200
+            assert c_res["detail"]["version"] == "v3"
+            assert c_res["detail"]["status"] == "CONFIRMED"
+        else:
+            with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+                api.change(ctx, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+            assert max(r[2] for r in conn.verticals if r[1] == "dive") == 2
+            c_res = api.change(
+                ctx, "B", 1, "CONFIRM_VERTICAL",
+                vertical="dive", capacity_model="TIMESLOT", resolved_conflicts=["price"],
+            )
+            assert c_res["detail"]["version"] == "v3"
+            assert c_res["detail"]["status"] == "CONFIRMED"
+
+        vb_conf = api.resume(ctx, "B")["verticals"]["dive"]
+        assert vb_conf["document_fields"] == ["equipment", "instructor"]
+        assert vb_conf["live_fields"] == ["price"]
+        assert vb_conf["conflicts"] == []
+        api.change(ctx, "A", 1, "SYNC_VERTICAL", vertical="dive")
+        va_sync = api.resume(ctx, "A")
+        assert va_sync["verticals"]["dive"]["version"] == "v3"
+        assert va_sync["verticals"]["dive"]["status"] == "CONFIRMED"
+        assert {"equipment", "instructor", "price"} <= set(va_sync["work"])
+        assert "dive" not in va_sync["stale_verticals"]
+
+    # 2. 初建（略過 A）：明示 sources 與省略 sources 自動載入，覆蓋 HTTP JSON 與 PARTIAL 狀態
+    for mode, src_state, use_http in (
+        ("explicit", ReadState.READ, False),
+        ("explicit", ReadState.READ, True),
+        ("auto", ReadState.READ, False),
+        ("explicit", ReadState.PARTIAL, False),
+    ):
+        conn = _InMemoryConn()
+        ctx = _FakeCtx("shop", conn=conn)
+        api = Onboarding(
+            {},
+            source_resolver=lambda _ctx, ch, st=src_state: [
+                _src(scope, "guide", fields=("equipment", "price"), channel=ch, state=st)
+            ],
+        )
+        args = {"services": ["dive"], "vertical_configs": [dict(supplied_instructor)]}
+        if mode == "explicit":
+            args["sources"] = [{"ref": "guide"}]
+
+        if use_http:
+            app = _make_app(api, ctx)
+            st, _ = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "START", "channel": "B", "expected_revision": 0, "args": args,
+            })
+            assert st == 200
+            st, vb = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "RESUME", "channel": "B", "expected_revision": 0,
+            })
+            assert st == 200
+            st, body = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "CONFIRM_VERTICAL", "channel": "B", "expected_revision": 1,
+                "args": {"vertical": "dive", "capacity_model": "TIMESLOT"},
+            })
+            assert st == 400 and body["code"] == "INVALID_REQUEST"
+            st, c_res = _http_call(app, "POST", "/v1/onboarding/commands", body={
+                "action": "CONFIRM_VERTICAL", "channel": "B", "expected_revision": 1,
+                "args": {"vertical": "dive", "capacity_model": "TIMESLOT", "resolved_conflicts": ["price"]},
+            })
+            assert st == 200 and c_res["detail"]["version"] == "v2" and c_res["detail"]["status"] == "CONFIRMED"
+        else:
+            api.change(ctx, "B", 0, "START", **args)
+            vb = api.resume(ctx, "B")
+            with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+                api.change(ctx, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+            c_res = api.change(
+                ctx, "B", 1, "CONFIRM_VERTICAL",
+                vertical="dive", capacity_model="TIMESLOT", resolved_conflicts=["price"],
+            )
+            assert c_res["detail"]["version"] == "v2" and c_res["detail"]["status"] == "CONFIRMED"
+
+        dive_b = vb["verticals"]["dive"]
+        assert dive_b["version"] == "v1"
+        assert dive_b["document_fields"] == ["equipment", "instructor"]
+        assert dive_b["live_fields"] == ["price"]
+        assert [(c["field"], c["reason"], c["evidence_refs"]) for c in dive_b["conflicts"]] == [
+            ("price", "LIVE_FIELD_CANNOT_BE_DOCUMENT", ["source:guide@v1"])
+        ]
+        assert {"equipment", "instructor", "price"} <= set(vb["work"])
+        assert sorted({b["evidence_ref"] for b in vb["work_basis"]["equipment"]}) == ["source:guide@v1"]
+        assert sorted({b["evidence_ref"] for b in vb["work_basis"]["instructor"]}) == ["merchant_description"]
+        assert sorted({b["evidence_ref"] for b in vb["work_basis"]["price"]}) == ["source:guide@v1"]
+
+    # 3. 邊界與對抗情境
+    # 3a. 跨渠道 B 帶 sources=[] 與新 vertical_configs，仍須保留 A 既有欄位、a_only 依據與未決衝突
+    conn_keep = _InMemoryConn()
+    ctx_keep = _FakeCtx("shop", conn=conn_keep)
+    api_keep = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [_src(scope, "guide", fields=("equipment", "price"), channel="A"),
+             _src(scope, "a_only", fields=("safety_gear",), channel="A")]
+            if ch == "A" else []
+        ),
+    )
+    api_keep.change(ctx_keep, "A", 0, "START", services=["dive"])
+    api_keep.change(
+        ctx_keep, "B", 0, "START", services=["dive"],
+        sources=[], vertical_configs=[dict(supplied_instructor)],
+    )
+    vb_keep = api_keep.resume(ctx_keep, "B")
+    assert vb_keep["verticals"]["dive"]["version"] == "v2"
+    assert vb_keep["verticals"]["dive"]["document_fields"] == ["equipment", "instructor", "safety_gear"]
+    assert vb_keep["verticals"]["dive"]["live_fields"] == ["price"]
+    assert sorted({b["evidence_ref"] for b in vb_keep["work_basis"]["safety_gear"]}) == ["source:a_only@v1"]
+    assert any(c["field"] == "price" and c["reason"] == "LIVE_FIELD_CANNOT_BE_DOCUMENT" for c in vb_keep["verticals"]["dive"]["conflicts"])
+
+    # 3b. 跨渠道完全重送既有權威 v1（去掉 owner_scope）：冪等、不升版、不製造 UNVERIFIED_SOURCE_BASIS、A 不 stale
+    conn_echo = _InMemoryConn()
+    ctx_echo = _FakeCtx("shop", conn=conn_echo)
+    api_echo = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [_src(scope, "guide", fields=("equipment", "price"), channel="A")]
+            if ch == "A" else []
+        ),
+    )
+    api_echo.change(ctx_echo, "A", 0, "START", services=["dive"])
+    echo_cfg = dict(api_echo.resume(ctx_echo, "A")["verticals"]["dive"])
+    echo_cfg.pop("owner_scope", None)
+    api_echo.change(ctx_echo, "B", 0, "START", services=["dive"], sources=[], vertical_configs=[echo_cfg])
+    vb_echo = api_echo.resume(ctx_echo, "B")
+    assert vb_echo["verticals"]["dive"]["version"] == "v1"
+    assert max(r[2] for r in conn_echo.verticals if r[1] == "dive") == 1
+    assert not any(c["reason"] == "UNVERIFIED_SOURCE_BASIS" for c in vb_echo["verticals"]["dive"]["conflicts"])
+    assert api_echo.resume(ctx_echo, "A")["stale_verticals"] == {}
+
+    # 3c. 對抗性剝除 conflicts=[] 但保留 price 即時依據：仍由來源補回 LIVE_FIELD_CANNOT_BE_DOCUMENT 並阻擋確認
+    stripped = {
+        "name": "dive",
+        "version": "v1",
+        "clarification_fields": ["price"],
+        "document_fields": [],
+        "live_fields": ["price"],
+        "status": "DRAFT",
+        "capacity_model": None,
+        "basis": [{
+            "field": "price",
+            "category": "live",
+            "source_kind": "REGISTERED_SOURCE",
+            "evidence_ref": "source:guide@v1",
+            "rationale": "已登記來源 guide（READ）包含此欄位",
+        }],
+        "conflicts": [],
+        "promotion_requires_review": True,
+    }
+    conn_strip = _InMemoryConn()
+    ctx_strip = _FakeCtx("shop", conn=conn_strip)
+    api_strip = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: [_src(scope, "guide", fields=("equipment", "price"), channel=ch)],
+    )
+    api_strip.change(ctx_strip, "B", 0, "START", services=["dive"], sources=[{"ref": "guide"}], vertical_configs=[stripped])
+    v_strip = api_strip.resume(ctx_strip, "B")["verticals"]["dive"]
+    assert v_strip["document_fields"] == ["equipment"]
+    assert v_strip["live_fields"] == ["price"]
+    assert any(c["field"] == "price" and c["reason"] == "LIVE_FIELD_CANNOT_BE_DOCUMENT" for c in v_strip["conflicts"])
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api_strip.change(ctx_strip, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+
+    # 3d. 欄位分類衝突（既有 live vs 外部 document；既有 document vs 外部 live）：維持／升為 live 且記 CONFLICTING_CATEGORY
+    conn_cat1 = _InMemoryConn()
+    conn_cat1.accounts.add(("shop", "ops1", "A"))
+    ctx_cat1 = _FakeCtx("shop", conn=conn_cat1)
+    api_cat1 = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [_src(scope, "ops1", operations=("table_availability",), channel="A")]
+            if ch == "A" else []
+        ),
+    )
+    api_cat1.change(ctx_cat1, "A", 0, "START", services=["dive"])
+    supplied_doc_cat = {
+        "name": "dive",
+        "version": "v1",
+        "clarification_fields": ["table_availability"],
+        "document_fields": ["table_availability"],
+        "live_fields": [],
+        "status": "DRAFT",
+        "capacity_model": None,
+        "basis": [{
+            "field": "table_availability",
+            "category": "document",
+            "source_kind": "MERCHANT_DESCRIPTION",
+            "evidence_ref": "merchant_description",
+            "rationale": "商家誤標為文件",
+        }],
+        "conflicts": [],
+        "promotion_requires_review": True,
+    }
+    api_cat1.change(ctx_cat1, "B", 0, "START", services=["dive"], sources=[], vertical_configs=[supplied_doc_cat])
+    v_cat1 = api_cat1.resume(ctx_cat1, "B")["verticals"]["dive"]
+    assert v_cat1["live_fields"] == ["table_availability"]
+    assert v_cat1["document_fields"] == []
+    assert any(c["field"] == "table_availability" and c["reason"] == "CONFLICTING_CATEGORY" for c in v_cat1["conflicts"])
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api_cat1.change(ctx_cat1, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api_cat1.change(ctx_cat1, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT", resolved_conflicts=["table_availability"])
+
+    conn_cat2 = _InMemoryConn()
+    ctx_cat2 = _FakeCtx("shop", conn=conn_cat2)
+    api_cat2 = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [_src(scope, "doc1", fields=("table_availability",), channel="A")]
+            if ch == "A" else []
+        ),
+    )
+    api_cat2.change(ctx_cat2, "A", 0, "START", services=["dive"])
+    supplied_live_cat = {
+        "name": "dive",
+        "version": "v1",
+        "clarification_fields": ["table_availability"],
+        "document_fields": [],
+        "live_fields": ["table_availability"],
+        "status": "DRAFT",
+        "capacity_model": None,
+        "basis": [{
+            "field": "table_availability",
+            "category": "live",
+            "source_kind": "MERCHANT_DESCRIPTION",
+            "evidence_ref": "merchant_description",
+            "rationale": "商家改標為即時",
+        }],
+        "conflicts": [],
+        "promotion_requires_review": True,
+    }
+    api_cat2.change(ctx_cat2, "B", 0, "START", services=["dive"], sources=[], vertical_configs=[supplied_live_cat])
+    v_cat2 = api_cat2.resume(ctx_cat2, "B")["verticals"]["dive"]
+    assert v_cat2["live_fields"] == ["table_availability"]
+    assert v_cat2["document_fields"] == []
+    assert any(c["field"] == "table_availability" and c["reason"] == "CONFLICTING_CATEGORY" for c in v_cat2["conflicts"])
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api_cat2.change(ctx_cat2, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api_cat2.change(ctx_cat2, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT", resolved_conflicts=["table_availability"])
+
+    # 3e. 容量模型衝突：保留既有 TIMESLOT，記 CONFLICTING_CAPACITY_MODEL 於 dive，須解決才可確認
+    conn_cap = _InMemoryConn()
+    ctx_cap = _FakeCtx("shop", conn=conn_cap)
+    api_cap = Onboarding({}, vertical_drafter=lambda **_kw: {"capacity_model": "TIMESLOT", "items": []})
+    api_cap.change(ctx_cap, "A", 0, "START", services=["dive"])
+    assert api_cap.resume(ctx_cap, "A")["verticals"]["dive"]["capacity_model"] == "TIMESLOT"
+    cap_conflict_cfg = dict(supplied_instructor, capacity_model="ROOM_NIGHT")
+    api_cap.change(ctx_cap, "B", 0, "START", services=["dive"], sources=[], vertical_configs=[cap_conflict_cfg])
+    v_cap = api_cap.resume(ctx_cap, "B")["verticals"]["dive"]
+    assert v_cap["capacity_model"] == "TIMESLOT"
+    assert any(c["field"] == "dive" and c["reason"] == "CONFLICTING_CAPACITY_MODEL" for c in v_cap["conflicts"])
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api_cap.change(ctx_cap, "B", 1, "CONFIRM_VERTICAL", vertical="dive")
+    api_cap.change(ctx_cap, "B", 1, "CONFIRM_VERTICAL", vertical="dive", resolved_conflicts=["dive"])
+
+    # 3f. 虛構 REGISTERED_SOURCE 依據：仍記 UNVERIFIED_SOURCE_BASIS 且保留既有權威欄位與衝突
+    conn_fake = _InMemoryConn()
+    ctx_fake = _FakeCtx("shop", conn=conn_fake)
+    api_fake = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: [_src(scope, "guide", fields=("equipment", "price"), channel=ch)],
+    )
+    api_fake.change(ctx_fake, "A", 0, "START", services=["dive"])
+    fake_cfg = {
+        "name": "dive",
+        "version": "v1",
+        "clarification_fields": ["ghost_field"],
+        "document_fields": ["ghost_field"],
+        "live_fields": [],
+        "status": "DRAFT",
+        "capacity_model": None,
+        "basis": [{
+            "field": "ghost_field",
+            "category": "document",
+            "source_kind": "REGISTERED_SOURCE",
+            "evidence_ref": "source:absent@v9",
+            "rationale": "虛構依據",
+        }],
+        "conflicts": [],
+        "promotion_requires_review": True,
+    }
+    api_fake.change(ctx_fake, "B", 0, "START", services=["dive"], sources=[{"ref": "guide"}], vertical_configs=[fake_cfg])
+    v_fake = api_fake.resume(ctx_fake, "B")["verticals"]["dive"]
+    assert v_fake["document_fields"] == ["equipment"]
+    assert v_fake["live_fields"] == ["price"]
+    assert any(c["field"] == "ghost_field" and c["reason"] == "UNVERIFIED_SOURCE_BASIS" for c in v_fake["conflicts"])
+    assert any(c["field"] == "price" and c["reason"] == "LIVE_FIELD_CANNOT_BE_DOCUMENT" for c in v_fake["conflicts"])
+
+    # 3g. 先驗後寫原子性：帶 vertical_configs 且含未知操作責任之 READING 來源 → 拋錯且零寫入
+    conn_atom = _InMemoryConn()
+    conn_atom.accounts.add(("shop", "bad-op-src", "B"))
+    ctx_atom = _FakeCtx("shop", conn=conn_atom)
+    api_atom = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: (
+            [
+                _src(scope, "guide", fields=("equipment", "price"), channel="B"),
+                _src(scope, "bad-op-src", operations=("unknown_op",), channel="B", state=ReadState.READING),
+            ]
+            if ch == "B" else []
+        ),
+    )
+    with pytest.raises(ValueError, match="未知操作責任"):
+        api_atom.change(ctx_atom, "B", 0, "START", services=["dive"], vertical_configs=[dict(supplied_instructor)])
+    assert conn_atom.verticals == []
+    assert conn_atom.revisions == []
+    assert api_atom.resume(ctx_atom, "B")["state"] == "EMPTY"
+
+
+
 
 

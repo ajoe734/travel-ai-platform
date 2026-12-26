@@ -1030,8 +1030,10 @@ class Onboarding:
                             server_version=f"v{version_no}",
                             sources=svc_sources,
                             common_work=common_work,
+                            existing=existing,
                         )
-                        pending_saves.append((version_no, cfg))
+                        if existing is None or cfg != existing:
+                            pending_saves.append((version_no, cfg))
                         custom_configs.append(cfg)
                         drafted_work.extend(cfg.clarification_fields)
                     elif existing is not None:
