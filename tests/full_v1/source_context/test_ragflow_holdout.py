@@ -528,6 +528,47 @@ class TestRagflowHoldout(unittest.TestCase):
         self.assertTrue(report["isolation_metrics"]["cross_tenant_hits"]["zero_leakage"])
         self.assertTrue(report["telemetry_metrics"]["all_available"])
 
+    def test_auto_generated_annotations_are_scored_but_never_eligible(self) -> None:
+        engine = {"release": rh.PINNED_ENGINE_RELEASE, "image_digest": rh.PINNED_ENGINE_IMAGE_DIGEST}
+        annotations, observations = rh.build_synthetic_holdout()
+        observations.update(source_kind="recorded_ragflow", engine=engine)
+        reports = {}
+        for kind in ("synthetic", "human_labeled", "auto_generated"):
+            annotations["source_kind"] = kind
+            reports[kind] = rh.evaluate_holdout(annotations, observations, require_pinned_engine=True)
+        automatic = reports["auto_generated"]
+        self.assertEqual(automatic["data_source"]["annotations_source_kind"], "auto_generated")
+        self.assertTrue(automatic["gate"]["engine_pin_matched"])
+        self.assertFalse(automatic["gate"]["synthetic_only"])
+        # 只有來源類型不同，分數相同。正式資格仍只認 human_labeled。
+        self.assertEqual(
+            {kind: report["gate"]["live_acceptance_eligible"] for kind, report in reports.items()},
+            {"synthetic": False, "human_labeled": True, "auto_generated": False},
+        )
+        for kind in ("synthetic", "human_labeled"):
+            self.assertEqual(
+                reports[kind]["answer_metrics"]["abstention"]["value"],
+                automatic["answer_metrics"]["abstention"]["value"],
+            )
+        # auto_generated 是標註的類型，不是觀測的類型。
+        with self.assertRaises(rh.HoldoutValidationError):
+            rh.parse_observations({**observations, "source_kind": "auto_generated"})
+
+    def test_only_auto_generated_accepts_text_and_other_languages(self) -> None:
+        annotations, _ = rh.build_synthetic_holdout()
+        for field, accepted, rejected in (
+            ("document_type", "text", "spreadsheet"), ("language", "ja", "Japanese language")
+        ):
+            changed = copy.deepcopy(annotations)
+            changed["cases"][0][field] = accepted
+            for kind in ("synthetic", "human_labeled"):
+                with self.assertRaises(rh.HoldoutValidationError):
+                    rh.parse_annotations({**changed, "source_kind": kind})
+            rh.parse_annotations({**changed, "source_kind": "auto_generated"})
+            changed["cases"][0][field] = rejected
+            with self.assertRaises(rh.HoldoutValidationError):
+                rh.parse_annotations({**changed, "source_kind": "auto_generated"})
+
     def test_coverage_counts_only_complete_queries_by_kind(self) -> None:
         ann, obs = rh.build_synthetic_holdout()
         coverage = rh.evaluate_holdout(ann, obs)["coverage"]
