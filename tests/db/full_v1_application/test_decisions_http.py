@@ -118,6 +118,9 @@ def test_expired_or_changed_content_is_refused_and_shown(case, change, monkeypat
     assert status == 409, problem
     assert case.shop.facts() == before and before["decisions"][-1][2:] == ["PENDING", None]
     assert case.card()["status"] == change.upper()
+    case.shop.role("OPERATOR")
+    shown = case.card()
+    assert shown["status"] == change.upper() and not shown["can_decide"], "沒有店長權限時仍要看到實際狀態"
     if change == "expired":
         assert case.shop.pending()[1]["items"] == []
 

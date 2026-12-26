@@ -1,9 +1,9 @@
-"""工作台三套 Node 測試的唯一執行與 TAP 解析。
+"""工作台四套 Node 測試的唯一執行與 TAP 解析。
 
 每套以獨立 Node 程序直接執行測試檔，不用 `node --test`。後者另開子程序回報，沙箱擋下 socket 查詢時
 回報會遺失，只剩一筆以檔名為名的通過，退出碼仍是 0。`--test-isolation=none` 也能避開，但 Node 22 不認得。
 
-這三套都是單層案例，輸出必須逐行符合單層 TAP。多一行、少一行或互相矛盾都拒收，不推測。
+這四套都是單層案例，輸出必須逐行符合單層 TAP。多一行、少一行或互相矛盾都拒收，不推測。
 """
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 # 各套應有的案例數。增刪案例時一併更新，少收集才不會被當成通過。
-CASES = {"interaction": 48, "thread_timeline": 31, "thread_workbench_dom": 96}
+CASES = {"interaction": 48, "thread_timeline": 31, "thread_workbench_dom": 89, "workbench_decisions": 7}
 STATS = ("tests", "suites", "pass", "fail", "cancelled", "skipped", "todo")
 
 

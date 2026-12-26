@@ -31,6 +31,8 @@ def automatic_limit(amount):
 
 
 class OriginalPayment:
+    roles = ("MANAGER",)
+
     def __init__(self, store, url=None, proof=None):
         self.store, self.url, self.proof = store, url, proof
         self.tenant = store["store"]
@@ -44,9 +46,9 @@ class OriginalPayment:
             JOIN store_membership m ON m.tenant_id=o.tenant_id
             JOIN order_attribution a ON (a.tenant_id,a.order_id)=(o.tenant_id,o.id)
             WHERE o.tenant_id=%s AND o.id=%s AND o.case_id=%s AND m.actor_id=%s
-            AND m.store_role='MANAGER' AND a.attribution_kind='DIRECT_CUSTOMER'
+            AND m.store_role=ANY(%s) AND a.attribution_kind='DIRECT_CUSTOMER'
             AND a.source_customer_ref=%s AND o.payment_status='CAPTURED'""",
-            (self.tenant, resource, self.store["case"], actor, CUSTOMER)).fetchone())
+            (self.tenant, resource, self.store["case"], actor, list(self.roles), CUSTOMER)).fetchone())
 
     def current(self, conn, actor, order, operation, option):
         require_traveler(conn, self.store, self.store["work"])
@@ -105,6 +107,11 @@ def preview(conn, store, actor, body):
                 currency=result["plan"]["order"]["currency"])
 
 
+class ReviewedContent(OriginalPayment):
+    """只重算送審內容是否仍相同。能否決定另由 can_decide 核對，沒有店長權限不能說成內容已變更。"""
+    roles = ("MANAGER", "OPERATOR")
+
+
 def approved(conn, source, preview_id, item):
     """店長的同意仍有效。撤回、過期或店長權限已收回都不算。"""
     row = conn.execute("""SELECT id::text,approved_by,verified_actor_ref,clock_timestamp() FROM approval_record
@@ -114,9 +121,9 @@ def approved(conn, source, preview_id, item):
                     conn, tenant_id=source.tenant, approval_id=row[0], now=row[3].isoformat()))
 
 
-def unchanged(conn, source, plan, digest):
+def unchanged(conn, store, plan, digest):
     """以目前的訂單、付款與政策重算，仍與送審內容相同才可決定。"""
-    order = plan["order"]
+    order, source = plan["order"], ReviewedContent(store)
     try:
         current = Aftercare(source, source)._plan(conn, plan["actor"], order["order_id"], order["work_id"],
             plan["operation"], plan["option"], order["complaint_id"], order["payment"]["id"])
@@ -145,7 +152,7 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
         d = repo.get_decision_latest(tenant, preview_id)
 
         def show():
-            return decisions.view(conn, d, lambda: unchanged(conn, source, plan, digest), ACTOR)
+            return decisions.view(conn, d, lambda: unchanged(conn, journey.store, plan, digest), ACTOR)
 
         if step == "challenge":
             if body:
