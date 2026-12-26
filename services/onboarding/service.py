@@ -8,14 +8,43 @@ from services.authorization.repository import PostgresAuthorizationRepository
 from services.organization.effective_scope import ResourceKind
 from services.source_context.model import Question, STATIC
 from services.source_context.service import lookup
-from .progress import Milestone, Progress, ReadState, Scope, Source, _text
-from .readiness import OPERATIONS, evaluate, inspect_operation
+from .progress import Milestone, Progress, ReadState, Scope, Source, _names, _text
+from .readiness import OPERATIONS, evaluate, inspect_operation, inspect_unmapped_live_field
+from .verticals import (
+    BUILTIN_VERTICALS,
+    VerticalConfig,
+    build_platform_promotion_proposal,
+    draft_vertical_config,
+)
 
 
 _PREDICATES = {
     "collection": "collector", "fulfillment": "fulfiller", "notification": "notifier",
     "transfer": "transfer", "meeting": "meeting",
 }
+
+
+def _load_tenant_vertical(ctx, vertical_key):
+    row = ctx.conn.execute("""SELECT version,config FROM onboarding_vertical_config
+        WHERE tenant_id=%s AND vertical_key=%s ORDER BY version DESC LIMIT 1""",
+        (ctx.tenant, vertical_key)).fetchone()
+    if not row:
+        return 0, None
+    version_no, raw = row
+    config = VerticalConfig.from_dict(raw)
+    if config.owner_scope != Scope(ctx.tenant, ctx.tenant):
+        raise PermissionError("業態設定歸屬不符")
+    return version_no, config
+
+
+def _save_tenant_vertical(ctx, version_no, config):
+    expected = Scope(ctx.tenant, ctx.tenant)
+    if config.is_builtin or config.owner_scope != expected:
+        raise PermissionError("業態設定歸屬不符")
+    ctx.conn.execute("""INSERT INTO onboarding_vertical_config
+        (tenant_id,vertical_key,version,status,actor_id,config)
+        VALUES (%s,%s,%s,%s,%s,%s)""",
+        (ctx.tenant, config.name, version_no, config.status.value, ctx.actor, Jsonb(config.to_dict())))
 
 
 def _load(ctx, channel):
@@ -107,11 +136,15 @@ def _view(ctx, progress, data, connectors, authority):
     missing = []
     known = set(dict(progress.confirmations))
     # 店家設定可由已讀取的欄位帶入。對客內容始終以當次 lookup 的結果為準。
+    non_setting_fields = {"faq", "collection", "fulfillment", "notification", "transfer", "meeting"} | progress.live_fields
     for source in progress.sources:
         if source.state in (ReadState.READ, ReadState.PARTIAL):
-            known.update(set(source.fields) - {"faq", "collection", "fulfillment", "notification", "transfer", "meeting"})
+            known.update(set(source.fields) - non_setting_fields)
     for field in progress.work:
         if field not in OPERATIONS:
+            if field in progress.custom_live_fields:
+                operations[field] = inspect_unmapped_live_field(progress, field)
+                continue
             related = [a for a in answers if a["field"] == field]
             if not related and field not in known:
                 missing.append(field)
@@ -133,17 +166,55 @@ def _view(ctx, progress, data, connectors, authority):
         ReadState.MISSING_AUTHORIZATION: "AUTHORIZE", ReadState.PARTIAL: "RETRY_MISSING",
         ReadState.READ: None,
     }[s.state]) for s in progress.sources]
+    draft_conflicts = progress.draft_conflicts
     ready = [k for k, v in operations.items() if v["state"] == "READY"]
     active = [k for k, v in operations.items() if v["state"] == "ACTIVE_SIMULATION"]
     differences = [a for a in answers if a["state"] in ("CLARIFY", "MISSING")]
-    understood = [f for f in progress.work if f not in OPERATIONS and f not in missing
+    understood = [f for f in progress.work if f not in OPERATIONS and f not in progress.custom_live_fields
+                  and f not in missing and f not in draft_conflicts
                   and not any(a["field"] == f for a in differences)]
+    questions_to_ask = []
+    seen_questions = set()
+    for field in missing:
+        if field not in draft_conflicts and field not in seen_questions:
+            seen_questions.add(field)
+            questions_to_ask.append(dict(field=field, reason="MISSING", evidence_refs=[],
+                                         detail="尚未從已登記來源或商家說明取得此項目"))
+    for field, refs in progress.conflicts.items():
+        if field not in seen_questions:
+            seen_questions.add(field)
+            questions_to_ask.append(dict(field=field, reason="CONFLICT", evidence_refs=list(refs),
+                                         detail="多個已登記來源同時宣告此操作責任，請指定唯一來源"))
+    for field, items in draft_conflicts.items():
+        if field not in seen_questions:
+            seen_questions.add(field)
+            ev_refs = sorted({r for c in items for r in c.evidence_refs})
+            questions_to_ask.append(dict(field=field, reason="CONFLICT", evidence_refs=ev_refs,
+                                         detail="；".join(c.detail for c in items)))
+    for a in differences:
+        key = (a["field"], a["service"], a["predicate"])
+        if key not in seen_questions:
+            seen_questions.add(key)
+            questions_to_ask.append(dict(
+                field=a["field"], service=a["service"], predicate=a["predicate"],
+                reason="CONFLICT" if a["state"] == "CLARIFY" else "MISSING",
+                evidence_refs=[c["ref"] for c in a["sources"]],
+                detail="來源內容互相衝突，請確認" if a["state"] == "CLARIFY" else "尚無有效來源回答",
+            ))
+    for op_key, op_row in operations.items():
+        field = op_row["field"]
+        if field in seen_questions:
+            continue
+        if "NO_SOURCE" in op_row["gaps"]:
+            seen_questions.add(field)
+            questions_to_ask.append(dict(field=field, reason="MISSING_LIVE_SOURCE", evidence_refs=[],
+                                         detail="尚未登記可負責此即時／交易項目的來源"))
     cited = {c["ref"] for a in answers for c in a["sources"]}
     steps = {
         Milestone.SCOPE: (list(progress.work), []),
         Milestone.SOURCES: (sorted(cited | {s.ref for s in progress.sources if s.state == ReadState.READ}),
                             [s.ref for s in progress.sources if s.state != ReadState.READ]),
-        Milestone.DIFFERENCES: (understood, missing + list(progress.conflicts)
+        Milestone.DIFFERENCES: (understood, missing + list(progress.conflicts) + list(draft_conflicts)
                                 + [(a["service"], a["predicate"]) for a in differences]),
         Milestone.POLICY: ([k for k, v in operations.items() if v["policy"]],
                            [k for k, v in operations.items() if not v["policy"]]),
@@ -154,15 +225,29 @@ def _view(ctx, progress, data, connectors, authority):
                 channel=progress.applies_to, milestone=progress.milestone, sources=sources,
                 answers=answers, missing=missing, conflicts=progress.conflicts, operations=operations,
                 confirmations=dict(progress.confirmations), rehearsals=progress.rehearsals,
-                responsibilities={k: progress.operation_source(k) for k in progress.work if k in OPERATIONS},
+                responsibilities={k: progress.operation_source(k) for k in progress.work
+                                  if k in OPERATIONS or k in progress.custom_live_fields},
+                verticals={vc.name: vc.to_dict() for vc in progress.vertical_configs},
+                draft_conflicts={k: [c.to_dict() for c in v] for k, v in draft_conflicts.items()},
+                questions_to_ask=questions_to_ask,
                 available=active, ready=ready, visited=data["visited"],
                 milestones={k.value: dict(completed=done, missing=gaps) for k, (done, gaps) in steps.items()})
 
 
 class Onboarding:
-    def __init__(self, connectors, authority=None):
+    def __init__(self, connectors, authority=None, *, vertical_drafter=None):
         self.connectors = connectors
         self.authority = authority
+        self.vertical_drafter = vertical_drafter
+
+    def export_platform_promotion_proposal(self, ctx, channel, vertical_key):
+        revision, progress, _ = _load(ctx, channel)
+        if not revision or progress is None:
+            raise ValueError("尚未建立導入紀錄")
+        config = next((vc for vc in progress.vertical_configs if vc.name == vertical_key), None)
+        if config is None:
+            raise ValueError("找不到指定的自訂業態設定")
+        return build_platform_promotion_proposal(config)
 
     def resume(self, ctx, channel):
         revision, progress, data = _load(ctx, channel)
@@ -181,10 +266,108 @@ class Onboarding:
             raise ValueError("導入版本已變更，請重新載入")
         detail = {}
         if action == "START" and not revision:
-            p = Progress(Scope(ctx.tenant, ctx.tenant), tuple(args["services"]), tuple(args["work"]), channel)
+            services = tuple(args["services"])
+            _names(services)
+            unknown = [s for s in services if s not in BUILTIN_VERTICALS]
+            if not unknown:
+                p = Progress(Scope(ctx.tenant, ctx.tenant), services, tuple(args["work"]), channel)
+            else:
+                scope = Scope(ctx.tenant, ctx.tenant)
+                description = args.get("description", "")
+                initial_sources = tuple(args.get("sources", ()))
+                supplied_raw = args.get("vertical_configs", ())
+                for src in initial_sources:
+                    if not isinstance(src, Source):
+                        raise ValueError("來源格式錯誤")
+                    if src.scope != scope or src.applies_to != channel:
+                        raise ValueError("來源不適用於目前商家或工作範圍")
+                    if src.operations:
+                        _account(ctx, channel, src.ref)
+                supplied_map = {}
+                for raw_cfg in supplied_raw:
+                    cfg = raw_cfg if isinstance(raw_cfg, VerticalConfig) else VerticalConfig.from_dict(raw_cfg)
+                    if cfg.is_builtin or cfg.owner_scope != scope:
+                        raise PermissionError("業態設定歸屬不符")
+                    if cfg.name in supplied_map:
+                        raise ValueError("重複的業態設定")
+                    if cfg.name not in unknown:
+                        raise ValueError("業態設定未包含於服務範圍")
+                    supplied_map[cfg.name] = cfg
+                pending_saves = []
+                custom_configs = []
+                drafted_work = []
+                for svc in unknown:
+                    latest_ver, existing = _load_tenant_vertical(ctx, svc)
+                    if svc in supplied_map:
+                        cfg = supplied_map[svc]
+                        if existing is not None and cfg.version == existing.version:
+                            raise ValueError("業態設定必須使用新版本")
+                        pending_saves.append((latest_ver + 1, cfg))
+                        custom_configs.append(cfg)
+                        drafted_work.extend(cfg.clarification_fields)
+                    elif existing is not None:
+                        custom_configs.append(existing)
+                        drafted_work.extend(existing.clarification_fields)
+                    else:
+                        draft = draft_vertical_config(
+                            scope=scope,
+                            vertical_key=svc,
+                            description=description,
+                            sources=initial_sources,
+                            version="v1",
+                            drafter=self.vertical_drafter,
+                        )
+                        pending_saves.append((1, draft.config))
+                        custom_configs.append(draft.config)
+                        drafted_work.extend(draft.merged_work)
+                if "work" in args and args["work"] is not None:
+                    work = tuple(args["work"])
+                else:
+                    work = tuple(dict.fromkeys(("faq", "policy", "booking", "payment", "refund", *drafted_work)))
+                p = Progress(scope, services, work, channel, vertical_configs=tuple(custom_configs))
+                for src in initial_sources:
+                    if src.operations and not set(src.operations) <= (OPERATIONS.keys() | p.custom_live_fields):
+                        raise ValueError("未知操作責任")
+                    p = p.add_source(src)
+                for version_no, cfg in pending_saves:
+                    _save_tenant_vertical(ctx, version_no, cfg)
+                detail = {
+                    "vertical_drafts": {
+                        vc.name: {
+                            "version": vc.version,
+                            "status": vc.status.value,
+                            "capacity_model": vc.capacity_model,
+                            "conflicts": [c.to_dict() for c in vc.conflicts],
+                        }
+                        for vc in custom_configs
+                    }
+                }
             data = dict(questions=[], policies={}, activations={}, visited=[])
         elif not p:
             raise ValueError("尚未選擇工作")
+        elif action == "CONFIRM_VERTICAL":
+            vertical_key = args["vertical"]
+            current = next((vc for vc in p.vertical_configs if vc.name == vertical_key), None)
+            if current is None:
+                raise ValueError("找不到指定的自訂業態設定")
+            latest_ver, _ = _load_tenant_vertical(ctx, vertical_key)
+            next_ver = latest_ver + 1
+            updated = current.confirm(
+                f"v{next_ver}",
+                capacity_model=args.get("capacity_model"),
+                resolved_conflicts=args.get("resolved_conflicts", ()),
+            )
+            _save_tenant_vertical(ctx, next_ver, updated)
+            p = p.update_vertical(updated)
+            for op_key in list(data["activations"].keys()):
+                if data["activations"][op_key] != "PAUSED":
+                    del data["activations"][op_key]
+            detail = dict(
+                vertical=vertical_key,
+                version=updated.version,
+                status=updated.status.value,
+                capacity_model=updated.capacity_model,
+            )
         elif action == "ADVANCE":
             data["visited"].append(p.milestone.value)
             p = p.advance()
@@ -194,7 +377,7 @@ class Onboarding:
                 raise ValueError("來源格式錯誤")
             if source.operations:
                 _account(ctx, channel, source.ref)
-                if not set(source.operations) <= OPERATIONS.keys():
+                if not set(source.operations) <= (OPERATIONS.keys() | p.custom_live_fields):
                     raise ValueError("未知操作責任")
             old = next((s for s in p.sources if s.ref == source.ref), None)
             if old and source.state != ReadState.READ and old.operations:
@@ -205,7 +388,8 @@ class Onboarding:
         elif action == "UNDERSTAND":
             for field, service, predicate in args["questions"]:
                 _text(service)
-                if (service.strip() == "*" or field not in p.work or field in OPERATIONS or predicate not in STATIC
+                if (service.strip() == "*" or field not in p.work or field in OPERATIONS
+                        or field in p.custom_live_fields or predicate not in STATIC
                         or (field != "faq" and _PREDICATES.get(field) != predicate)):
                     raise ValueError("不適用的來源問題")
                 question = [field, service, predicate]
@@ -215,7 +399,7 @@ class Onboarding:
             p = p.select_source(args["field"], args["account"])
             detail = dict(field=args["field"], account=args["account"])
         elif action == "CONFIRM":
-            if args["field"] in OPERATIONS:
+            if args["field"] in OPERATIONS or args["field"] in p.live_fields:
                 raise ValueError("操作能力不可由文字確認")
             p = p.confirm(args["field"], args["answer_ref"])
         elif action == "REHEARSE" and args.get("operation") == "faq":
@@ -236,6 +420,8 @@ class Onboarding:
             row = view["operations"][key]
             detail = dict(operation=key, account=row["account"], mode="SIMULATION")
             if action == "POLICY":
+                if "UNMAPPED_OPERATION" in row.get("gaps", ()):
+                    raise ValueError("此操作尚未對應正式操作契約")
                 expiry = datetime.fromisoformat(args["expires_at"])
                 if expiry.utcoffset() is None:
                     raise ValueError("政策期限須含時區")

@@ -7,6 +7,7 @@ import psycopg
 import pytest
 
 from connectors.mocks.account import MockAccount
+from connectors.mocks.experience_reservation import ExperienceReservationMock
 from connectors.mocks.pms_nightly import PmsNightlyMock
 from connectors.types import AuthorizationState
 from db.seeds import full_v1 as seed
@@ -244,3 +245,79 @@ def test_understand_resume_and_conflicts(stores):
                 for _, service, predicate in questions:
                     for value in ("甲", "乙"):
                         publish(ctx, a, service, predicate, value, "TABLE", external_ref=predicate + value)
+
+
+def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
+    session, a, b = stores
+    at = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    exp_account = MockAccount(a["store"], a["account"], at)
+    exp = ExperienceReservationMock({}, account=exp_account)
+    api = Onboarding({a["account"]: exp})
+
+    north = session.switch(a["store"])
+    south = session.switch(b["store"])
+    with session.command(north) as ctx:
+        start = api.change(
+            ctx, "OTA", 0, "START",
+            services=["diving_school"],
+            description="提供水肺潛水課程，需要裝備與教練",
+        )
+        assert start["detail"]["vertical_drafts"]["diving_school"]["status"] == "DRAFT"
+        publish(ctx, a, "dive", "description", "含教學裝備", "DOCUMENT", external_ref="dive-faq")
+        api.change(
+            ctx, "OTA", 1, "SOURCE",
+            source=Source(Scope(ctx.tenant, ctx.tenant), a["account"], "v1", at,
+                          "OTA", ReadState.READ, operations=("booking",)),
+        )
+        api.change(
+            ctx, "OTA", 2, "POLICY", operation="booking.create",
+            expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        )
+        draft_view = api.resume(ctx, "OTA")
+        vc_a_dict = draft_view["verticals"]["diving_school"]
+        assert vc_a_dict["version"] == "v1"
+        assert {r["value"] for r in draft_view["answers"]} == {"含教學裝備"}
+        op_draft = draft_view["operations"]["booking.create"]
+        assert "MISSING_CAPACITY_MODEL" in op_draft["gaps"]
+        assert "UNCONFIRMED_VERTICAL_CONFIG" in op_draft["gaps"]
+        with pytest.raises(PermissionError, match="MISSING_CAPACITY_MODEL"):
+            api.change(ctx, "OTA", 3, "ENABLE", operation="booking.create")
+        api.change(ctx, "OTA", 3, "CONFIRM_VERTICAL", vertical="diving_school", capacity_model="TIMESLOT")
+        confirmed_view = api.resume(ctx, "OTA")
+        assert confirmed_view["verticals"]["diving_school"]["version"] == "v2"
+        assert confirmed_view["verticals"]["diving_school"]["status"] == "CONFIRMED"
+        assert confirmed_view["operations"]["booking.create"]["state"] == "READY"
+        api.change(ctx, "OTA", 4, "ENABLE", operation="booking.create")
+        assert api.resume(ctx, "OTA")["available"] == ["booking.create"]
+        proposal = api.export_platform_promotion_proposal(ctx, "OTA", "diving_school")
+        assert proposal["requires_platform_review"] is True
+        assert proposal["sanitized"] is True
+        assert a["store"] not in str(proposal) and a["account"] not in str(proposal)
+        assert "merchant_description" not in str(proposal)
+
+    # 另一租戶在 RLS 下看不到 store A 的業態設定，並取得獨立的 v1 DRAFT。
+    with session.command(south) as ctx:
+        assert ctx.conn.execute("SELECT 1 FROM onboarding_vertical_config").fetchall() == []
+        ctx.conn.execute("SAVEPOINT cross_tenant_insert")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            ctx.conn.execute(
+                """INSERT INTO onboarding_vertical_config
+                   (tenant_id, vertical_key, version, status, actor_id, config)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (a["store"], "diving_school", 99, "DRAFT", ctx.actor, "{}"),
+            )
+        ctx.conn.execute("ROLLBACK TO SAVEPOINT cross_tenant_insert")
+        with pytest.raises(PermissionError):
+            api.change(ctx, "OTA", 0, "START", services=["diving_school"], vertical_configs=[vc_a_dict])
+        api.change(
+            ctx, "OTA", 0, "START",
+            services=["diving_school"],
+            description="提供潛水安全須知",
+        )
+        other_view = api.resume(ctx, "OTA")
+        vc_b = other_view["verticals"]["diving_school"]
+        assert vc_b["version"] == "v1"
+        assert vc_b["status"] == "DRAFT"
+        assert vc_b["owner_scope"]["tenant_id"] == b["store"]
+        assert vc_b["document_fields"] == ["safety_briefing"]
+        assert other_view["available"] == []

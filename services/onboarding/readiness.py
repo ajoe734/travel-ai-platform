@@ -4,6 +4,12 @@ from datetime import datetime
 
 from connectors.types import ConnectorMode, SideEffect
 from .progress import CapabilityObservation, ReadState
+from .verticals import (
+    BUILTIN_VERTICALS,
+    SUPPORTED_CAPACITY_MODELS,
+    TRANSACTION_FIELDS,
+    VerticalStatus,
+)
 
 # 工作欄位決定唯一操作路徑，同一路徑的讀、寫、查核仍分開驗證。
 OPERATIONS = {
@@ -29,10 +35,95 @@ OPERATIONS = {
 _NO_STORE_BINDING_ATTRIBUTE = object()
 
 
+def _vertical_transaction_gaps(progress, field, descriptor=None):
+    """自訂業態未完成容量模型對應、確認或衝突解決時，封鎖交易相關操作。"""
+    custom = getattr(progress, "vertical_configs", ())
+    if not custom:
+        return []
+    custom_live = getattr(progress, "custom_live_fields", frozenset())
+    if field not in TRANSACTION_FIELDS and field not in custom_live:
+        return []
+    gaps = []
+    for vc in custom:
+        if vc.capacity_model not in SUPPORTED_CAPACITY_MODELS and "MISSING_CAPACITY_MODEL" not in gaps:
+            gaps.append("MISSING_CAPACITY_MODEL")
+        if vc.status != VerticalStatus.CONFIRMED and "UNCONFIRMED_VERTICAL_CONFIG" not in gaps:
+            gaps.append("UNCONFIRMED_VERTICAL_CONFIG")
+        if vc.conflicts and "UNRESOLVED_VERTICAL_CONFLICT" not in gaps:
+            gaps.append("UNRESOLVED_VERTICAL_CONFLICT")
+    if descriptor is not None and "MISSING_CAPACITY_MODEL" not in gaps:
+        if field in ("payment", "refund"):
+            if descriptor.inventory_model != "PAYMENT":
+                gaps.append("WRONG_INVENTORY")
+        else:
+            allowed_models = set()
+            for vc in custom:
+                if vc.capacity_model in SUPPORTED_CAPACITY_MODELS:
+                    allowed_models.add(vc.capacity_model)
+                    if vc.capacity_model == "TICKET_RESERVATION" and field in ("issuance", "redemption"):
+                        allowed_models.add("TICKET_USE")
+            for service_name in progress.services:
+                builtin = BUILTIN_VERTICALS.get(service_name)
+                if builtin and builtin.capacity_model:
+                    allowed_models.add(builtin.capacity_model)
+                    if service_name == "lodging":
+                        allowed_models.add("MULTI_ROOM_NIGHT")
+                    elif service_name == "experience":
+                        allowed_models.add("TIMESLOT_SHARED")
+                    elif service_name == "ticket" and field in ("issuance", "redemption"):
+                        allowed_models.add("TICKET_USE")
+            if descriptor.inventory_model not in allowed_models:
+                gaps.append("WRONG_INVENTORY")
+    return gaps
+
+
+def _vertical_next_step(vertical_gaps):
+    if "MISSING_CAPACITY_MODEL" in vertical_gaps:
+        return "MAP_CAPACITY_MODEL"
+    if "UNRESOLVED_VERTICAL_CONFLICT" in vertical_gaps:
+        return "RESOLVE_VERTICAL_CONFLICTS"
+    if "UNCONFIRMED_VERTICAL_CONFIG" in vertical_gaps:
+        return "CONFIRM_VERTICAL_CONFIG"
+    return None
+
+
+def _extend_unique(target, extra):
+    for item in extra:
+        if item not in target:
+            target.append(item)
+
+
+def inspect_unmapped_live_field(progress, field):
+    """自訂即時／交易欄位尚未對應正式操作契約時，維持封鎖並列出缺件。"""
+    if field not in progress.work or field in OPERATIONS:
+        raise ValueError("此欄位不屬於未對應的即時操作")
+    ref = progress.operation_source(field)
+    gaps = list(_vertical_transaction_gaps(progress, field, None))
+    _extend_unique(gaps, ["UNMAPPED_OPERATION"])
+    if not ref:
+        _extend_unique(gaps, ["CONFLICT" if field in progress.conflicts else "NO_SOURCE"])
+    next_step = _vertical_next_step(gaps) or (
+        "SELECT_SOURCE" if field in progress.conflicts else "MAP_OPERATION_CONTRACT"
+    )
+    return dict(
+        field=field,
+        operation=field,
+        account=ref,
+        scope=dict(tenant_id=progress.scope.tenant_id, store_id=progress.scope.merchant_id),
+        mode="SIMULATION",
+        gaps=gaps,
+        next_step=next_step,
+        policy=None,
+        state="BLOCKED",
+    )
+
+
 def inspect_operation(progress, field, operation, connector, now):
     if field not in progress.work or operation not in OPERATIONS.get(field, ()):
         raise ValueError("操作不屬於此工作")
     ref = progress.operation_source(field)
+    vertical_gaps = _vertical_transaction_gaps(progress, field, None)
+    v_next_step = _vertical_next_step(vertical_gaps)
     # `Scope.merchant_id` is the onboarding store boundary.  Keep it in the
     # inspected value rather than letting a same-tenant account be silently
     # reused for another store when an offline result is later replayed.
@@ -41,8 +132,10 @@ def inspect_operation(progress, field, operation, connector, now):
                              store_id=progress.scope.merchant_id),
                   mode="SIMULATION", gaps=[], next_step="ENABLE")
     if not ref:
-        result.update(gaps=["CONFLICT" if field in progress.conflicts else "NO_SOURCE"],
-                      next_step="SELECT_SOURCE" if field in progress.conflicts else "CONNECT")
+        gaps = ["CONFLICT" if field in progress.conflicts else "NO_SOURCE"]
+        _extend_unique(gaps, vertical_gaps)
+        result.update(gaps=gaps,
+                      next_step=v_next_step or ("SELECT_SOURCE" if field in progress.conflicts else "CONNECT"))
         return result
     source = next(s for s in progress.sources if s.ref == ref)
     result["source_version"] = source.version
@@ -64,7 +157,8 @@ def inspect_operation(progress, field, operation, connector, now):
     account = getattr(connector, "account", None)
     if not account:
         gaps.append("UNVERIFIED")
-        result["next_step"] = "VERIFY_ACCOUNT"
+        _extend_unique(gaps, vertical_gaps)
+        result["next_step"] = v_next_step or "VERIFY_ACCOUNT"
         return result
     if (account.tenant_id, account.account_id) != (progress.scope.tenant_id, ref):
         raise PermissionError("帳號歸屬不符")
@@ -102,6 +196,7 @@ def inspect_operation(progress, field, operation, connector, now):
         gaps.append("WRONG_OPERATION")
     if field == "room_availability" and descriptor.inventory_model != "ROOM_NIGHT":
         gaps.append("WRONG_INVENTORY")
+    _extend_unique(gaps, _vertical_transaction_gaps(progress, field, descriptor))
     proof = descriptor.verification
     if (not proof or account.environment not in ("test", "sandbox")
             or proof.production_enabled or not (proof.sandbox_evidence or "").strip()
@@ -116,6 +211,8 @@ def inspect_operation(progress, field, operation, connector, now):
     elif provider_disabled_reason:
         result["next_step"] = ("SELECT_PROVIDER" if not result["provider"]["selected"]
                                else "INJECT_OFFICIAL_ADAPTER")
+    elif v_next_step:
+        result["next_step"] = v_next_step
     elif gaps:
         result["next_step"] = ("AUTHORIZE" if any(g.startswith(("AUTHORIZATION_", "CONSENT_"))
                                or g == "MISSING_AUTHORIZATION" for g in gaps) else "USE_DESIGNATED_SOURCE")
