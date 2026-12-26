@@ -297,11 +297,28 @@ def reader(repo, body, head="import glob, importlib, os, subprocess, sys\nfrom p
     'assert [list((Path(__file__).parents[1] / name).iterdir()) for name in ("docs",)]',
     'assert [os.listdir(f"{name}/") for name in ("docs",)]',
     'assert [p for name in ("docs",) for p in Path(name).iterdir()]',
+    'from glob import glob as find; assert find("**/*.md", recursive=True)',
+    'from os import walk; walker = walk; assert list(walker("."))',
+    'walker = os.walk; assert list(walker("."))',
+    'walker = Path(".").rglob; assert list(walker("*.md"))',
+    'assert [list(names) for names in map(os.listdir, ["docs"])]',
+    'import pkgutil; assert not list(pkgutil.walk_packages(["."]))',
 ])
 def test_listing_from_the_root_or_an_unknown_start_is_always_selected(repo, body):
     reader(repo, body)
     assert repo.chosen("docs/guide.md") == {"test_reader.py"}
     assert "列舉範圍不明的目錄" in repo.plan()["tests"]["tests/test_reader.py"][-1]
+
+
+def test_enumerator_taken_by_name_is_always_selected(repo):
+    reader(repo, 'assert list(getattr(Path("."), "rglob")("*.md"))')
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+    assert "以 getattr 取得列舉或載入函式" in repo.plan()["tests"]["tests/test_reader.py"][-1]
+
+
+def test_module_or_variable_sharing_an_enumerator_name_is_not_a_listing(repo):
+    reader(repo, 'import ast; walk = [glob.escape("x")]; assert walk and list(ast.walk(ast.parse("1"))) and ast.walk')
+    assert repo.chosen("docs/guide.md") == set()
 
 
 @pytest.mark.parametrize("body", [
@@ -336,6 +353,15 @@ def test_listing_a_known_directory_selects_only_for_that_directory(repo, body):
     'assert open("{}/guide.md".format("docs")).read()',
     'assert Path("docs/收據.md").with_name("guide.md").read_text()',
     'assert Path("docs/guide.txt").with_suffix(".md").read_text()',
+    'assert open("docs/guide" + ".md").read()',
+    'assert open("docs" + os.sep + "guide" + ".md").read()',
+    'assert open(str(Path(__file__).parents[1] / "docs" / "guide") + ".md").read()',
+    'assert open(b"docs/guide.md").read()',
+    'assert open(os.path.join(os.path.dirname(__file__), os.pardir, "docs", "guide.md")).read()',
+    'assert open("%(folder)s/guide.md" % {"folder": "docs"}).read()',
+    'assert open("{0}/{1:s}.md".format("docs", "guide")).read()',
+    'assert open("%s/%s.md" % ("docs", "guide")).read()',
+    'assert open("docs/guide.txt".replace(".txt", ".md")).read()',
 ])
 def test_path_built_from_constants_selects_the_reader(repo, body):
     reader(repo, body)

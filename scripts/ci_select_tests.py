@@ -18,7 +18,8 @@ PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-dept
 會列舉儲存庫根目錄或不明目錄、以 git 列檔或動態載入不明模組的測試，讀取範圍無法由字串得知，每次都選。
 前段目錄不明但結尾已知的路徑，視為可能讀取每一個同名檔案或目錄。
 人工讀過原始碼才放寬的引用只有 RUNTIME_LISTINGS 與 TEXT_ONLY 兩張清單。
-執行期才由外部資料組出的路徑，以及 shell 萬用字元或 find 等外部程式自行走訪的檔案仍可能看不到，所以本工具只決定快速檢查跑哪些測試，不取代完整檢查。
+仍可能看不到的引用：執行期才由外部資料組出的路徑、目錄與檔名都由變數得出的路徑，
+以及 shell 萬用字元、find、tar 等外部程式自行走訪的檔案。所以本工具只決定快速檢查跑哪些測試，不取代完整檢查。
 """
 
 from __future__ import annotations
@@ -49,6 +50,8 @@ ISOLATED = ("docs/", "support/unblock/", "tools/development-orchestrator/", "tes
 WILD = "\0"  # 路徑中無法靜態得知的一段
 PATHS = ("Path", "PosixPath", "PurePath", "PurePosixPath")
 ENUMERATE = {"glob", "iglob", "rglob", "iterdir", "walk", "fwalk", "scandir", "listdir", "copytree"}
+WALKERS = {"make_archive", "dircmp", "cmpfiles", "walk_packages", "iter_modules", "glob0", "glob1"}  # 不分析參數，一律視為範圍不明
+OS_PARTS = {"pardir": "..", "curdir": ".", "sep": "/"}
 GIT_LISTING = {"ls-files", "ls-tree", "archive", "grep"}
 LOADERS = {"import_module", "__import__", "importorskip", "run_module"}
 # 逐一讀過原始碼、確認只列舉執行期暫存或證據目錄的運算式。運算式一改就不再相符，回到每次都選。
@@ -139,7 +142,8 @@ class Module:
         self.repo, self.path = repo, path
         self.edges, self.reads, self.opaque = set(), set(), None
         self.named, self.words, self.cases = set(), set(), set()
-        self.called = set()  # 直接呼叫的函式節點，用來分辨 LOADERS 是被呼叫還是被當成值傳走
+        self.listers = set()  # 由標準函式庫直接匯入的列舉函式名稱
+        self.called = set()  # 直接呼叫的函式節點，用來分辨列舉與載入函式是被呼叫還是被當成值傳走
         text = repo.text(path)
         if path.endswith(".py"):
             tree = ast.parse(text, filename=path)
@@ -191,7 +195,7 @@ class Module:
     def _value(self, node, seen=()):
         """把路徑運算式折成 Ref，不明時回傳 None。"""
         if isinstance(node, ast.Constant):
-            return Ref("literal", node.value) if isinstance(node.value, str) else None
+            return Ref("literal", string(node)) if string(node) is not None else None
         if isinstance(node, ast.Name):
             if node.id == "__file__":
                 return Ref("repo", self.path)
@@ -211,7 +215,11 @@ class Module:
                 return join(left, right)
             if isinstance(node.op, ast.Add) and (left or right):
                 return Ref(left.kind if left else "float", (left.text if left else WILD) + (right.text if right else WILD))
+            if isinstance(node.op, ast.Mod) and left:
+                return self._filled(str.__mod__, left, getattr(node.right, "elts", [node.right]), seen)
             return None
+        if isinstance(node, ast.Attribute) and node.attr in OS_PARTS:
+            return Ref("literal", OS_PARTS[node.attr])
         if isinstance(node, ast.Attribute) and node.attr == "parent":
             return up(self._value(node.value, seen), 1)
         if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents"
@@ -225,6 +233,8 @@ class Module:
                 return self._value(node.func.value, seen)
             if name == "dirname" and node.args:
                 return up(self._value(node.args[0], seen), 1)
+            if name in ("format", "replace") and isinstance(node.func, ast.Attribute) and not node.keywords:
+                return self._filled(getattr(str, name), self._value(node.func.value, seen), node.args, seen)
             if name in ("with_name", "with_suffix") and isinstance(node.func, ast.Attribute):
                 return join(up(self._value(node.func.value, seen), 1), None)
             if is_join(node):
@@ -235,6 +245,17 @@ class Module:
                 return value
         return None
 
+    def _filled(self, function, template, args, seen):
+        """參數全是已知字串的 %、format 與 replace 直接算出結果，否則回傳 None，由樣式本身的字串登記。"""
+        values = [self._value(arg, seen) for arg in args]
+        if not template or any(value is None or value.kind != "literal" for value in [template, *values]):
+            return None
+        words = [value.text for value in values]
+        try:
+            return Ref("literal", function(template.text, tuple(words)) if function is str.__mod__ else function(template.text, *words))
+        except (ValueError, TypeError, LookupError, AttributeError):
+            return None
+
     def _visit(self, node):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -242,8 +263,8 @@ class Module:
         elif isinstance(node, ast.ImportFrom):
             self._import_from(node)
         elif isinstance(node, ast.Constant):
-            if isinstance(node.value, str):
-                self._literal(node.value)
+            if string(node) is not None:
+                self._literal(string(node))
             return
         elif isinstance(node, ast.JoinedStr):
             value = self._value(node)
@@ -261,6 +282,10 @@ class Module:
                     elif not isinstance(leaf, ast.Constant) and self._value(leaf) is None:
                         self._visit(leaf)
                 return
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+            value = self._value(node)
+            if value is not None:
+                self._literal(value.text) if value.kind == "literal" else self._path(value)
         elif isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
             value = self._value(node)
             if value is not None and value.kind == "repo":
@@ -300,6 +325,8 @@ class Module:
         self._add(self.repo.module(base, self.path))
         for alias in node.names:
             self._add(self.repo.module(f"{base}.{alias.name}", self.path))
+            if node.module in ("os", "glob", "shutil") and alias.name in ENUMERATE:
+                self.listers.add(alias.name)
             if alias.asname:
                 self._loader(node, alias.name)
 
@@ -307,8 +334,13 @@ class Module:
         self.opaque = self.opaque or f"{self.path}:{node.lineno} {reason}"
 
     def _loader(self, node, name):
+        """列舉或載入函式被改名或當成值傳走時，看不到它的參數。"""
         if name in LOADERS and node not in self.called:
             self._unknown(node, "動態載入不明模組")
+        # glob、walk 等也是常見的模組名或變數名，單獨的名稱只看確實由標準函式庫匯入的。
+        if (name in ENUMERATE and node not in self.called and (not isinstance(node, ast.Name) or name in self.listers)
+                and not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "ast")):
+            self._unknown(node, "列舉範圍不明的目錄")
 
     def _listing(self, node, words):
         # git 列檔若在同一呼叫中只指定庫內目錄，範圍已由該字串登記。另有萬用樣式時仍是整個儲存庫。
@@ -330,6 +362,10 @@ class Module:
                 self._unknown(node, "動態載入不明模組")
         if name in ENUMERATE:
             self._enumerate(node, name)
+        if name in WALKERS:
+            self._unknown(node, "列舉範圍不明的目錄")
+        if name == "getattr" and ENUMERATE.union(LOADERS).intersection(constants(node.args[1:2])):
+            self._unknown(node, "以 getattr 取得列舉或載入函式")
 
     def _enumerate(self, node, name):
         owner = node.func.value if isinstance(node.func, ast.Attribute) else None
@@ -366,7 +402,7 @@ class Module:
 
     def _literal(self, text):
         if self.path.endswith(".py"):
-            text = re.sub(r"%[sdr]|\{\w*\}", WILD, text)  # 執行時才填入的格式欄位
+            text = re.sub(r"%(?:\(\w+\))?[-.\d]*[sdr]|\{\w*(?:![rsa])?(?::[^{}\s]*)?\}", WILD, text)  # 執行時才填入的格式欄位
         # 內嵌程式碼的 import 與 python -m，例如 python -c 的探針。
         for match in re.finditer(r"\bfrom\s+([\w.]+)\s+import\s+\(?([\w,\s]+)|\bimport\s+([\w., ]+)"
                                  r"|(?:\s-m\s+|\b(?:import_module|__import__)\(\s*['\"])([\w.]+)", text):
@@ -396,6 +432,12 @@ def is_case(node):
 
 def called(node):
     return getattr(node.func, "attr", getattr(node.func, "id", None))
+
+
+def string(node):
+    """常數節點的文字。路徑也可以寫成 bytes。"""
+    value = node.value
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else value if isinstance(value, str) else None
 
 
 def constants(nodes):
