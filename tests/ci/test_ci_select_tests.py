@@ -191,6 +191,67 @@ def test_helper_import_ignores_test_functions_that_are_not_used(repo):
     assert "test_uses_helper.py" in repo.chosen("tests/test_base.py")
 
 
+@pytest.mark.parametrize("body", [
+    'sys.path.insert(0, "scripts"); import loader; assert loader',
+    'sys.path.insert(0, str(Path(__file__).parents[1] / "scripts")); from loader import late; assert late',
+    'sys.path.insert(0, "scripts"); assert importlib.import_module("loader")',
+    """subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'scripts'); import loader"], check=True)""",
+])
+def test_import_through_a_directory_added_at_run_time(repo, body):
+    repo.write("scripts/loader.py", "from services.orders import late\n")
+    reader(repo, body)
+    assert repo.chosen("services/orders/late.py") == {"late_test.py", "test_reader.py"}
+
+
+@pytest.mark.parametrize("body", [
+    'subprocess.run(["cp", "-r", "docs", "/tmp/copy"], check=True)',
+    'subprocess.run(["ls"], cwd="docs", check=True)',
+    'command = ["ls", "docs"]; subprocess.run(command, check=True)',
+    'subprocess.run("grep -r x docs", shell=True, check=True)',
+    'os.system("ls docs")',
+])
+def test_directory_given_to_another_program_selects_the_reader(repo, body):
+    reader(repo, body)
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+    repo.base = repo.commit()
+    assert repo.chosen("AGENTS.md") == set()
+
+
+UTIL = "from pathlib import Path\nimport pytest\nVALUES = []\n\ndef register(value):\n    VALUES.append(value)\n    return lambda fn: fn\n"
+
+
+@pytest.mark.parametrize("case", [
+    '@register(Path("docs/guide.md").read_text())\ndef test_registered():\n    pass\n',
+    '@pytest.mark.parametrize("x", [register(Path("docs/guide.md").read_text())])\ndef test_registered(x):\n    pass\n',
+    'def test_registered(x=register(Path("docs/guide.md").read_text())):\n    pass\n',
+    'def test_registered(*, x=register(Path("docs/guide.md").read_text())):\n    pass\n',
+    'def test_registered() -> register(Path("docs/guide.md").read_text()):\n    pass\n',
+    'def test_registered(x: register(Path("docs/guide.md").read_text()) = 1):\n    pass\n',
+    'async def test_registered(x=register(Path("docs/guide.md").read_text())):\n    pass\n',
+    # 裝飾器可能在匯入時就執行函式本體
+    'def run(fn):\n    register(fn())\n    return fn\n\n@run\ndef test_registered():\n    return Path("docs/guide.md").read_text()\n',
+], ids=["decorator", "mark", "default", "keyword-default", "returns", "annotation", "async", "runs-body"])
+def test_work_done_while_defining_a_test_reaches_the_importers(repo, case):
+    repo.write("tests/test_util.py", f"{UTIL}\n{case}")
+    repo.write("tests/test_other.py", "from test_util import VALUES\n\ndef test_other():\n    assert VALUES[0]\n")
+    repo.base = repo.commit()
+    assert repo.chosen("docs/guide.md") == {"test_util.py", "test_other.py"}
+
+
+@pytest.mark.parametrize("body", [
+    'from helper import util\n\ndef test_other():\n    util.test_late()\n',
+    'import test_util\n\ndef test_other():\n    getattr(test_util, "test_late")()\n',
+    'import test_util\n\ndef test_other():\n    [run() for name, run in vars(test_util).items() if name[:4] == "test"]\n',
+    'import test_util\n\ndef test_other():\n    [getattr(test_util, name)() for name in dir(test_util) if name[:4] == "test"]\n',
+], ids=["through-helper", "getattr", "vars", "dir"])
+def test_test_function_run_by_another_test_reaches_it(repo, body):
+    repo.write("tests/test_util.py", 'def test_late():\n    assert open("docs/guide.md").read()\n')
+    repo.write("helper.py", "from tests import test_util as util\n")
+    repo.write("tests/test_other.py", body)
+    repo.base = repo.commit()
+    assert repo.chosen("docs/guide.md") == {"test_util.py", "test_other.py"}
+
+
 def test_import_through_a_directory_pytest_adds_to_the_path(repo):
     """正式模組可經由 pytest 放進 sys.path 的 tests/ 載入測試替身，只由根目錄查找會漏掉。"""
     repo.write("tests/doubles/memory.py", "VALUE = 1\n")
@@ -362,9 +423,82 @@ def test_listing_a_known_directory_selects_only_for_that_directory(repo, body):
     'assert open("{0}/{1:s}.md".format("docs", "guide")).read()',
     'assert open("%s/%s.md" % ("docs", "guide")).read()',
     'assert open("docs/guide.txt".replace(".txt", ".md")).read()',
+    'assert open("{folder}/{name}.md".format(folder="docs", name="guide")).read()',
+    'assert open("%(folder)s/%(name)s.md" % {"folder": "docs", "name": "guide"}).read()',
+    'assert open("docs/guide.txt".removesuffix("txt") + "md").read()',
+    'assert open("DOCS/GUIDE.MD".lower()).read()',
+    'assert open("/".join(["docs", ".".join(["guide", "md"])])).read()',
+    'assert open("docs/guide.md|x".split("|")[0]).read()',
+    'assert open("docs/guide.mdx"[:-1]).read()',
+    'assert open(f"docs/{\'GUIDE\'.lower():s}.md").read()',
+    'assert open(b"docs/guide.txt".decode().replace("txt", "md")).read()',
+    'parts = ("docs", "guide"); assert open("/".join(parts) + ".md").read()',
+    'assert Path("docs/x.md").with_stem("guide").read_text()',
+    'assert open(os.path.splitext("docs/guide.txt")[0] + ".md").read()',
+    'assert open("docs/" + os.path.basename("x/GUIDE.md").lower()).read()',
+    'assert open("docs/" + Path("x/guide.txt").stem + ".md").read()',
+    'assert str(Path(__file__).parents[1] / "docs" / min([open("docs/guide.md").read()]))',
+    'assert (Path(__file__).parents[1] / ("a" + open("docs/guide.md").read())).name',
 ])
 def test_path_built_from_constants_selects_the_reader(repo, body):
     reader(repo, body)
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+
+
+def test_list_that_may_have_been_changed_is_not_treated_as_a_constant(repo):
+    reader(repo, 'parts = ["late"]; parts.insert(0, "services.orders"); assert importlib.import_module(".".join(parts))')
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+    assert "動態載入不明模組" in repo.plan()["tests"]["tests/test_reader.py"][-1]
+
+
+@pytest.mark.parametrize("name", ["user guide.md", "a,b (1)+c.md", "[id]@2~x&y'.md", "100%.md", "{name}.md", "說明（一）、二.md",
+                                  "LICENSE-MIT", "READ ME", ".profile"])
+@pytest.mark.parametrize("body", [
+    "assert open({path!r}).read()",
+    "assert Path({path!r}).read_text()",
+    "assert Path('docs', {name!r}).read_text()",
+    "assert [(Path(top) / {name!r}).read_text() for top in ('docs',)]",
+    "subprocess.run(['cat', {path!r}], check=True)",
+])
+def test_file_name_with_spaces_or_punctuation_selects_only_its_reader(repo, name, body):
+    repo.write(f"docs/{name}", "說明\n")
+    repo.write("tests/test_guide.py", "def test_guide():\n    assert open('docs/guide.md').read()\n")
+    reader(repo, body.format(path=f"docs/{name}", name=name))
+    assert repo.chosen(f"docs/{name}") == {"test_reader.py"}
+    repo.base = repo.commit()
+    assert repo.chosen("docs/guide.md") == {"test_guide.py"}
+
+
+@pytest.mark.parametrize("body", [
+    """subprocess.run("cat 'docs/my runs/user guide.md'", shell=True, check=True)""",
+    """subprocess.run(r"cat docs/my\\ runs/user\\ guide.md", shell=True, check=True)""",
+    'assert [open(f"docs/my runs/{name} guide.md").read() for name in ("user",)]',
+    'assert [open("docs/my runs/%s guide.md" % name).read() for name in ("user",)]',
+    'assert list(Path("docs/my runs").iterdir())',
+    'assert [open("docs/my runs/" + name).read() for name in os.listdir("docs/my runs")]',
+    'subprocess.run(["ls", "docs/my runs"], check=True)',
+    'subprocess.run("ls \'docs/my runs\'", shell=True, check=True)',
+    'subprocess.run(["node", "clients/read.mjs"], check=True)',
+    'import json; assert open(json.load(open("docs/index.json"))["file"]).read()',
+])
+def test_path_with_spaces_inside_a_command_or_another_file_selects_the_reader(repo, body):
+    path = "docs/my runs/user guide.md"
+    repo.write(path, "說明\n")
+    repo.write("docs/index.json", json.dumps({"file": path}))
+    repo.write("clients/read.mjs", f"import fs from 'node:fs';\nfs.readFileSync('{path}');\n")
+    reader(repo, body)
+    assert repo.chosen(path) == {"test_reader.py"}
+
+
+def test_json_with_escaped_characters_selects_the_reader(repo):
+    repo.write("docs/index.json", json.dumps({"file": "docs/收據.md"}))
+    reader(repo, 'import json; assert open(json.load(open("docs/index.json"))["file"]).read()')
+    assert repo.chosen("docs/收據.md") == {"test_receipt.py", "test_reader.py"}
+
+
+def test_unquoted_path_in_a_shell_script_selects_the_reader(repo):
+    repo.write("scripts/show.sh", "#!/bin/sh\ncat docs/guide.md\n")
+    reader(repo, 'subprocess.run(["sh", "scripts/show.sh"], check=True)')
     assert repo.chosen("docs/guide.md") == {"test_reader.py"}
 
 
@@ -419,6 +553,13 @@ def test_every_reader_is_selected_when_another_test_names_the_file_directly(repo
     'subprocess.run(f"{sys.executable} -m helper", shell=True, check=True)',
     'subprocess.run([sys.executable, "-c", "import json, helper"], check=True)',
     """subprocess.run([sys.executable, "-c", "__import__('helper')"], check=True)""",
+    'assert importlib.import_module("hel{}".format("per")).VALUE',
+    'assert __import__("helper_v2".replace("_v2", "")).VALUE',
+    'assert importlib.import_module("hel" + "per").VALUE',
+    'assert importlib.import_module("hel%s" % "per").VALUE',
+    'assert importlib.import_module("".join(["hel", "per"])).VALUE',
+    'name = "HELPER".lower(); assert pytest.importorskip(name).VALUE',
+    'subprocess.run([sys.executable, "-m", "hel{}".format("per")], check=True)',
 ])
 def test_constant_module_name_selects_the_importer(repo, body):
     repo.write("helper.py", "VALUE = 1\n")
@@ -433,6 +574,8 @@ def test_constant_module_name_selects_the_importer(repo, body):
     'assert [__import__(name) for name in sys.argv]',
     'assert [pytest.importorskip(name) for name in sys.argv]',
     'load = importlib.import_module; assert [load(name) for name in sys.argv]',
+    'assert [importlib.import_module("services.{}.late".format(name)) for name in ("orders",)]',
+    'assert [importlib.import_module("services.x.late".replace("x", name)) for name in ("orders",)]',
     'assert importlib.import_module(".late", package="services.orders").VALUE',
     'assert __import__("services.orders", fromlist=["late"]).late.VALUE',
 ])

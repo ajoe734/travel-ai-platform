@@ -18,6 +18,7 @@ PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-dept
 會列舉儲存庫根目錄或不明目錄、以 git 列檔或動態載入不明模組的測試，讀取範圍無法由字串得知，每次都選。
 前段目錄不明但結尾已知的路徑，視為可能讀取每一個同名檔案或目錄。
 人工讀過原始碼才放寬的引用只有 RUNTIME_LISTINGS 與 TEXT_ONLY 兩張清單。
+只由常數組成的字串與路徑運算會直接算出結果。匯入的模組在已知位置找不到時，任何目錄的同名模組都算。
 仍可能看不到的引用：執行期才由外部資料組出的路徑、目錄與檔名都由變數得出的路徑，
 以及 shell 萬用字元、find、tar 等外部程式自行走訪的檔案。所以本工具只決定快速檢查跑哪些測試，不取代完整檢查。
 """
@@ -28,12 +29,13 @@ import argparse
 import ast
 import itertools
 import json
+import operator
 import posixpath
 import re
 import subprocess
 import sys
 from collections import deque
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,11 +50,18 @@ ISOLATED = ("docs/", "support/unblock/", "tools/development-orchestrator/", "tes
             ".github/")
 
 WILD = "\0"  # 路徑中無法靜態得知的一段
+TOKEN = rf"[\w./\-{WILD}]+"  # 內嵌在指令或文字中的路徑。含其他字元的檔名另由完整字串與 Repository.odd 比對
+PATH_PARTS = {"name", "stem", "suffix", "parent", "parents", "parts"}
 PATHS = ("Path", "PosixPath", "PurePath", "PurePosixPath")
 ENUMERATE = {"glob", "iglob", "rglob", "iterdir", "walk", "fwalk", "scandir", "listdir", "copytree"}
 WALKERS = {"make_archive", "dircmp", "cmpfiles", "walk_packages", "iter_modules", "glob0", "glob1"}  # 不分析參數，一律視為範圍不明
 OS_PARTS = {"pardir": "..", "curdir": ".", "sep": "/"}
 GIT_LISTING = {"ls-files", "ls-tree", "archive", "grep"}
+NAMESPACE = {"globals", "vars", "dir", "getmembers", "__dict__", "*"}  # 不指名就取得模組內所有函式
+RUNNERS = {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput", "system", "popen",
+           "create_subprocess_shell"}  # 參數可能是整行 shell 指令
+OPERATORS = {ast.Add: operator.add, ast.Mod: operator.mod, ast.Div: operator.truediv}
+OS_PATH = {"join", "split", "splitext", "basename", "dirname", "normpath"}  # 只處理文字的 os.path 函式
 LOADERS = {"import_module", "__import__", "importorskip", "run_module"}
 # 逐一讀過原始碼、確認只列舉執行期暫存或證據目錄的運算式。運算式一改就不再相符，回到每次都選。
 RUNTIME_LISTINGS = {
@@ -134,8 +143,8 @@ class Module:
     edges 是指名使用的檔案，可能被執行，會再往下追。reads 是以目錄或萬用樣式帶到、或由 JSON 資料提到的檔案，
     只視為被讀取。opaque 是無法得知讀取範圍的原因。
 
-    測試檔常被其他測試當成輔助模組匯入。whole=False 只看匯入時會執行或可被呼叫的部分，不含模組層的
-    test_* 函式。cases 是那些函式的名稱，words 是本檔用到的識別字，供 reach 判斷匯入者是否真的用到它們。
+    測試檔常被其他測試當成輔助模組匯入。whole=False 只看匯入時會執行或可被呼叫的部分，略去模組層 test_*
+    函式的本體。cases 是那些函式的名稱，words 是本檔用到的識別字，供 reach 判斷是否有人真的用到它們。
     """
 
     def __init__(self, repo, path, whole=True):
@@ -143,6 +152,7 @@ class Module:
         self.edges, self.reads, self.opaque = set(), set(), None
         self.named, self.words, self.cases = set(), set(), set()
         self.listers = set()  # 由標準函式庫直接匯入的列舉函式名稱
+        self.known = {}  # 常數運算式的結果，算不出來為 None
         self.called = set()  # 直接呼叫的函式節點，用來分辨列舉與載入函式是被呼叫還是被當成值傳走
         text = repo.text(path)
         if path.endswith(".py"):
@@ -150,20 +160,25 @@ class Module:
             if is_test(path):
                 self.cases = {node.name for node in tree.body if is_case(node)}
             if not whole:
-                tree.body = [node for node in tree.body if not is_case(node)]
+                tree.body = [part for node in tree.body for part in (defining(node) if is_case(node) else [node])]
             self._bind(list(ast.walk(tree)))
             self._visit(tree)
             for parent in ancestors(path):
                 self._add(repo.existing(posixpath.join(parent, "__init__.py")))
         elif path.endswith(".json"):
-            for word in re.findall(r'"((?:[^"\\]|\\.)*)"', text):
-                # 收據內的 pytest 案例名稱與指令、說明文字是紀錄，不是要讀的檔案。
-                if "::" not in word and not re.search(r"\s|\\[nt]", word):
+            for word in re.findall(r'"(?:[^"\\]|\\.)*"', text):
+                word = json.loads(word, strict=False)
+                # 收據內的 pytest 案例名稱與指令、說明文字是紀錄，不是要讀的檔案。整段就是路徑時才算。
+                if re.search(r"\s", word):
+                    self._whole(word)
+                elif "::" not in word:
                     self._literal(word)
             self.reads, self.edges = self.reads | self.edges, set()
         elif path.endswith(SCRIPT_SUFFIXES):
             for match in re.finditer(r"'([^'\n]+)'|\"([^\"\n]+)\"|`([^`]+)`", text):
                 self._literal(re.sub(r"\$\{[^}]*\}", WILD, match[1] or match[2] or match[3]))
+            if path.endswith(".sh"):  # shell 的路徑通常不加引號
+                self._literal(re.sub(r"\$\{[^}]*\}|\$\w+", WILD, text))
             if listing := re.search(r"\b(?:readdir|opendir|glob)(?:Sync)?\(|\bls-files\b|\bfind\s+[./$\"]", text):
                 self.opaque = f"{path}:{text.count(chr(10), 0, listing.start()) + 1} 列舉範圍不明的目錄"
         self.edges.discard(path)
@@ -184,6 +199,8 @@ class Module:
                 self.words.add(node.attr)
             elif isinstance(node, ast.alias):
                 self.words.add(node.name)
+            elif isinstance(node, ast.Constant) and re.fullmatch(r"test\w*", string(node.value) or ""):
+                self.words.add(string(node.value))  # 以 getattr 取得的測試函式
             elif isinstance(node, ast.arg):
                 targets[node.arg] = None
             elif isinstance(node, ast.Assign) and len(node.targets) == 1:
@@ -194,8 +211,9 @@ class Module:
 
     def _value(self, node, seen=()):
         """把路徑運算式折成 Ref，不明時回傳 None。"""
-        if isinstance(node, ast.Constant):
-            return Ref("literal", string(node)) if string(node) is not None else None
+        constant = self._constant(node)
+        if (text := str(constant) if isinstance(constant, PurePosixPath) else string(constant)) is not None:
+            return Ref("literal", text)
         if isinstance(node, ast.Name):
             if node.id == "__file__":
                 return Ref("repo", self.path)
@@ -215,11 +233,7 @@ class Module:
                 return join(left, right)
             if isinstance(node.op, ast.Add) and (left or right):
                 return Ref(left.kind if left else "float", (left.text if left else WILD) + (right.text if right else WILD))
-            if isinstance(node.op, ast.Mod) and left:
-                return self._filled(str.__mod__, left, getattr(node.right, "elts", [node.right]), seen)
             return None
-        if isinstance(node, ast.Attribute) and node.attr in OS_PARTS:
-            return Ref("literal", OS_PARTS[node.attr])
         if isinstance(node, ast.Attribute) and node.attr == "parent":
             return up(self._value(node.value, seen), 1)
         if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents"
@@ -233,9 +247,7 @@ class Module:
                 return self._value(node.func.value, seen)
             if name == "dirname" and node.args:
                 return up(self._value(node.args[0], seen), 1)
-            if name in ("format", "replace") and isinstance(node.func, ast.Attribute) and not node.keywords:
-                return self._filled(getattr(str, name), self._value(node.func.value, seen), node.args, seen)
-            if name in ("with_name", "with_suffix") and isinstance(node.func, ast.Attribute):
+            if name in ("with_name", "with_stem", "with_suffix") and isinstance(node.func, ast.Attribute):
                 return join(up(self._value(node.func.value, seen), 1), None)
             if is_join(node):
                 parts = ([node.func.value] if name == "joinpath" else []) + node.args
@@ -245,26 +257,74 @@ class Module:
                 return value
         return None
 
-    def _filled(self, function, template, args, seen):
-        """參數全是已知字串的 %、format 與 replace 直接算出結果，否則回傳 None，由樣式本身的字串登記。"""
-        values = [self._value(arg, seen) for arg in args]
-        if not template or any(value is None or value.kind != "literal" for value in [template, *values]):
-            return None
-        words = [value.text for value in values]
-        try:
-            return Ref("literal", function(template.text, tuple(words)) if function is str.__mod__ else function(template.text, *words))
-        except (ValueError, TypeError, LookupError, AttributeError):
-            return None
+    def _constant(self, node):
+        """只由常數組成的運算式直接算出結果，不明時回傳 None。"""
+        if node not in self.known:
+            self.known[node] = None  # 名稱互相引用時視為不明
+            try:
+                self.known[node] = self._compute(node)
+            except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError):
+                pass
+        return self.known[node]
+
+    def _compute(self, node):
+        def known(part):
+            if (value := self._constant(part)) is None:
+                raise ValueError
+            return value
+
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            value = self._constant(self.names[node.id])
+            return None if isinstance(value, (list, dict)) else value  # 內容可能在別處被修改
+        if isinstance(node, ast.Attribute):
+            if node.attr in OS_PARTS:
+                return OS_PARTS[node.attr]
+            owner = known(node.value)
+            return getattr(owner, node.attr) if isinstance(owner, PurePosixPath) and node.attr in PATH_PARTS else None
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return (tuple if isinstance(node, ast.Tuple) else list)(map(known, node.elts))
+        if isinstance(node, ast.Dict):
+            return {known(key): known(value) for key, value in zip(node.keys, node.values)}
+        if isinstance(node, ast.JoinedStr):
+            return "".join(map(known, node.values))
+        if isinstance(node, ast.FormattedValue):
+            convert = {115: str, 114: repr, 97: ascii}.get(node.conversion, lambda value: value)
+            return format(convert(known(node.value)), known(node.format_spec) if node.format_spec else "")
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -known(node.operand)
+        if isinstance(node, ast.BinOp):
+            return OPERATORS[type(node.op)](known(node.left), known(node.right))
+        if isinstance(node, ast.Subscript):
+            if isinstance(node.slice, ast.Slice):
+                ends = node.slice.lower, node.slice.upper, node.slice.step
+                return known(node.value)[slice(*(end and known(end) for end in ends))]
+            return known(node.value)[known(node.slice)]
+        if isinstance(node, ast.Call):
+            name, owner = called(node), node.func.value if isinstance(node.func, ast.Attribute) else None
+            if name in PATHS:
+                function = PurePosixPath
+            elif name in ("str", "fspath"):
+                function = str
+            elif name in OS_PATH and getattr(owner, "attr", getattr(owner, "id", None)) in ("path", "posixpath"):
+                function = getattr(posixpath, name)
+            elif owner is not None and isinstance(value := known(owner), (str, bytes, PurePosixPath)):
+                function = getattr(value, name)
+            else:
+                return None
+            return function(*map(known, node.args), **{item.arg: known(item.value) for item in node.keywords})
+        return None
 
     def _visit(self, node):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                self._add(self.repo.module(alias.name, self.path))
+                self._add(self.repo.imported(alias.name, self.path))
         elif isinstance(node, ast.ImportFrom):
             self._import_from(node)
         elif isinstance(node, ast.Constant):
-            if string(node) is not None:
-                self._literal(string(node))
+            if string(node.value) is not None:
+                self._literal(string(node.value))
             return
         elif isinstance(node, ast.JoinedStr):
             value = self._value(node)
@@ -276,11 +336,7 @@ class Module:
             if value is not None:
                 self._path(value)
             if value is not None and value.kind != "literal":
-                for leaf in leaves(node):
-                    if isinstance(leaf, ast.JoinedStr):
-                        self._formatted(leaf)
-                    elif not isinstance(leaf, ast.Constant) and self._value(leaf) is None:
-                        self._visit(leaf)
+                self._unresolved(node)
                 return
         elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
             value = self._value(node)
@@ -288,11 +344,13 @@ class Module:
                 self._literal(value.text) if value.kind == "literal" else self._path(value)
         elif isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
             value = self._value(node)
-            if value is not None and value.kind == "repo":
-                self._path(value)
-                return
             if value is not None:
                 self._path(value)  # 相對路徑以工作目錄起算，pytest 由儲存庫根目錄執行
+                if value.kind == "repo":
+                    self._unresolved(node)
+                    return
+                if value.kind == "literal":
+                    self._literal(value.text)
             if isinstance(node, ast.Call):
                 self._call(node)
             elif isinstance(node, ast.Attribute):
@@ -315,6 +373,16 @@ class Module:
             if isinstance(part, ast.FormattedValue):
                 self._visit(part.value)
 
+    def _unresolved(self, node):
+        """路徑本身已登記，只再看組成它的運算式中算不出來的部分。"""
+        for child in ast.iter_child_nodes(node):
+            if isinstance(node, ast.Call) and child is node.func:
+                child = getattr(child, "value", child)
+            if isinstance(child, ast.expr) and self._value(child) is None:
+                self._visit(child)
+            else:
+                self._unresolved(child)
+
     def _import_from(self, node):
         base = node.module or ""
         if node.level:
@@ -322,9 +390,9 @@ class Module:
             for _ in range(node.level - 1):
                 package = posixpath.dirname(package)
             base = ".".join(part for part in (package.replace("/", "."), base) if part)
-        self._add(self.repo.module(base, self.path))
+        for name in [base, *(f"{base}.{alias.name}" for alias in node.names)]:
+            self._add(self.repo.imported(name, self.path))
         for alias in node.names:
-            self._add(self.repo.module(f"{base}.{alias.name}", self.path))
             if node.module in ("os", "glob", "shutil") and alias.name in ENUMERATE:
                 self.listers.add(alias.name)
             if alias.asname:
@@ -353,10 +421,19 @@ class Module:
     def _call(self, node):
         name = called(node)
         self.called.add(node.func)
+        if name in RUNNERS:
+            # 目錄名稱單獨當成參數，例如 cwd="docs" 與 ["cp", "-r", "docs", ...]。
+            args = [*node.args, *(item.value for item in node.keywords)]
+            args = [self.names.get(arg.id) or arg if isinstance(arg, ast.Name) else arg for arg in args]
+            for word in constants(leaf for arg in args for leaf in getattr(arg, "elts", [arg])):
+                for token in [] if word in self.repo.known else re.findall(TOKEN, word):
+                    self.reads.update(self.repo.under.get(posixpath.normpath(token), ()))
         self._listing(node, constants(leaf for arg in node.args for leaf in getattr(arg, "elts", [arg])))
         if name in LOADERS:
-            # 名稱是常數時，_literal 已登記該模組。相對名稱與 __import__ 的 fromlist 還取決於其他參數。
+            # 相對名稱與 __import__ 的 fromlist 還取決於其他參數。
             value = self._value(node.args[0]) if node.args else None
+            if value is not None and value.kind == "literal" and WILD not in value.text:
+                self._add(self.repo.imported(value.text, self.path))
             if (value is None or value.kind != "literal" or WILD in value.text or value.text.startswith(".")
                     or name == "__import__" and (len(node.args) > 1 or node.keywords)):
                 self._unknown(node, "動態載入不明模組")
@@ -400,20 +477,36 @@ class Module:
         self.named.update(named)
         self.reads.update(listed)
 
+    def _whole(self, text):
+        """整段字串就是含空格或標點的路徑。回傳是否找到。"""
+        if "\n" in text or re.fullmatch(TOKEN, text):
+            return False
+        result = self.repo.literal(text, self.path)
+        self._found(result)
+        return any(result) and WILD not in text
+
     def _literal(self, text):
+        if self._whole(text):
+            return
+        for name, paths in self.repo.odd.items():
+            if name in text or name in text.replace("\\", ""):  # shell 以反斜線跳脫空格
+                self._found(([], paths) if name not in self.repo.by_name else (paths, []))
         if self.path.endswith(".py"):
             text = re.sub(r"%(?:\(\w+\))?[-.\d]*[sdr]|\{\w*(?:![rsa])?(?::[^{}\s]*)?\}", WILD, text)  # 執行時才填入的格式欄位
+            if WILD in text:
+                self._whole(text)
         # 內嵌程式碼的 import 與 python -m，例如 python -c 的探針。
         for match in re.finditer(r"\bfrom\s+([\w.]+)\s+import\s+\(?([\w,\s]+)|\bimport\s+([\w., ]+)"
                                  r"|(?:\s-m\s+|\b(?:import_module|__import__)\(\s*['\"])([\w.]+)", text):
             names = [part.split()[0] for part in (match[2] or match[3] or match[4]).split(",") if part.split()]
             for name in [match[1], *(f"{match[1]}.{name}" for name in names)] if match[1] else names:
-                self._add(self.repo.module(name, self.path))
+                self._add(self.repo.imported(name, self.path))
         if self.path.endswith(".py") and re.fullmatch(r"\w+", text):
             # 單段名稱可能是模組（import_module、importorskip、-m、pytest_plugins）或沒有副檔名的檔案。
             self._add(self.repo.module(text, self.path))
+        if self.path.endswith(".py") and re.fullmatch(r"[\w.\-]+", text):
             self._found((self.repo.ending(text), []))
-        for token in re.findall(rf"[\w./\-{WILD}]+", text):
+        for token in re.findall(TOKEN, text):
             token = token.rstrip(".")
             if "/" in token or re.search(r"\w\.\w", token):
                 self._found(self.repo.literal(token, self.path))
@@ -430,13 +523,22 @@ def is_case(node):
     return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
 
 
+def defining(node):
+    """匯入測試檔時，定義 test_* 函式就會執行的部分。裝飾器可能直接執行函式，只有 pytest.mark 確定不會。"""
+    if not all(ast.unparse(item).startswith("pytest.mark.") for item in node.decorator_list):
+        return [node]
+    args = node.args
+    notes = [arg.annotation for arg in ast.walk(args) if isinstance(arg, ast.arg)]
+    parts = [*node.decorator_list, *args.defaults, *args.kw_defaults, *notes, node.returns]
+    return [ast.copy_location(ast.Expr(part), part) for part in parts if part is not None]
+
+
 def called(node):
     return getattr(node.func, "attr", getattr(node.func, "id", None))
 
 
-def string(node):
-    """常數節點的文字。路徑也可以寫成 bytes。"""
-    value = node.value
+def string(value):
+    """常數的文字，不是文字時回傳 None。路徑也可以寫成 bytes。"""
     return value.decode("utf-8", "replace") if isinstance(value, bytes) else value if isinstance(value, str) else None
 
 
@@ -450,14 +552,6 @@ def is_join(node):
     return (called(node) == "joinpath" or called(node) in PATHS and len(node.args) > 1
             or called(node) == "join" and isinstance(node.func, ast.Attribute)
             and getattr(node.func.value, "attr", None) == "path")
-
-
-def leaves(node):
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        return [*leaves(node.left), *leaves(node.right)]
-    if is_join(node):
-        return [*([node.func.value] if called(node) == "joinpath" else []), *node.args]
-    return [node]
 
 
 def join(left, right):
@@ -493,6 +587,11 @@ class Repository:
             for directory in ancestors(path):
                 self.under.setdefault(directory, []).append(path)
         del self.under[""]
+        self.odd = {}  # 含空格或標點的檔名與目錄名，以及其下的檔案
+        for path in self.files:
+            for part in path.split("/"):
+                if not re.fullmatch(TOKEN, part):
+                    self.odd.setdefault(part, []).append(path)
         self.test_paths = sorted({next(directory for directory in ancestors(path)
                                        if posixpath.join(directory, "__init__.py") not in self.known)
                                   for path in self.tests()} - {""})
@@ -534,6 +633,16 @@ class Repository:
             if found:
                 return found
         return []
+
+    def imported(self, name, source):
+        """確定是匯入的模組名稱。module 找不到時，可能由執行期加入 sys.path 的目錄載入，任何一層的同名模組都算。"""
+        parts = name.split(".")
+        found = self.module(name, source)
+        if found or not parts[0] or parts[0] in sys.stdlib_module_names or parts[0] in self.under:
+            return found
+        return next(filter(None, ([path for end in (".py", "/__init__.py", "/__main__.py")
+                                   for path in self.ending("/".join(parts[:size]) + end)]
+                                  for size in range(len(parts), 0, -1))), [])
 
     def literal(self, token, source):
         """單獨字串：由儲存庫根目錄（前端為引用者目錄）起算的路徑、程式檔名，或模組名稱。回傳值同 match。"""
@@ -582,7 +691,7 @@ class Repository:
 
     def reach(self, test):
         """測試檔用到的所有檔案。回傳 {檔案: 引用它的檔案} 與無法得知範圍的原因。"""
-        parents, opaque = {test: None}, None
+        parents, opaque, words = {test: None}, None, set()
         queue = deque([(test, True)])
         for directory in ancestors(test):
             for path in self.existing(posixpath.join(directory, "conftest.py")):
@@ -593,15 +702,20 @@ class Repository:
             current, whole = queue.popleft()
             module = self.load(current, whole)
             opaque = opaque or module.opaque
+            words |= module.words
             for path in sorted(module.edges):
                 parents.setdefault(path, current)
-                item = (path, not is_test(path) or path in module.named or "*" in module.words
-                        or not self.load(path, False).cases.isdisjoint(module.words | self.load(path, False).words))
+                item = path, not is_test(path) or path in module.named or not NAMESPACE.isdisjoint(module.words)
                 if item not in done and (path, True) not in done:
                     done.add(item)
                     queue.append(item)
             for path in sorted(module.reads):
                 parents.setdefault(path, current)
+            if not queue:  # 測試函式可能經由其他模組被呼叫，名稱要對照所有已走到的檔案
+                used = [(path, True) for path, whole in sorted(done)
+                        if not whole and (path, True) not in done and not self.load(path, False).cases.isdisjoint(words)]
+                done.update(used)
+                queue.extend(used)
         return parents, opaque
 
 
