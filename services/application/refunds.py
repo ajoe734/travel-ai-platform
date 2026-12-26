@@ -20,6 +20,8 @@ from .runtime import ACTOR, CUSTOMER, require_traveler
 
 POLICY = "offline-full-refund-v1"
 CONSENT = "offline-refund"
+# Aftercare.preview 建立例外決策時的選項與說明。店長看說明作決定，送出的是識別，兩者須成對核對。
+OPTIONS = {"APPROVE_EXCEPTION": "同意本次例外", "KEEP_ORIGINAL": "維持原條件"}
 
 
 def automatic_limit(amount):
@@ -117,13 +119,13 @@ def bound(d, plan, digest):
     """決策仍是這份試算的例外決策。
 
     類型、工作、目標版本、雜湊與內容和 Aftercare._proofs 執行前的核對相同，受理時就先擋下，不等到旅客確認之後。
-    另核對 Aftercare.preview 建立決策時的角色與選項，期限不得晚於試算。
+    另核對 Aftercare.preview 建立決策時的角色、選項與說明，期限不得晚於試算。
     """
     order = plan["order"]
     return bool(d["decision_type"] == "AFTERCARE_EXCEPTION" and d["work_id"]["id"] == order["work_id"]
                 and d["target_revision"] == order["revision"] and d["payload_hash"] == digest == payload_hash(plan)
                 and d.get("display_payload") == plan and d["requested_role"] == "MERCHANT"
-                and [o["option_id"] for o in d["options"]] == plan["decision"]["options"]
+                and d["options"] == [dict(option_id=o, description=OPTIONS.get(o)) for o in plan["decision"]["options"]]
                 and is_at_or_before(d["expires_at"], plan["source"]["expires_at"]))
 
 
