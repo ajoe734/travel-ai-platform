@@ -730,11 +730,11 @@ def retrieval_observer(session, selected, retrieval, bank_scope, judge):
         payload, verdict = outcome.to_holdout_retrieval_payload(), EvidenceVerdict("NO_ANSWER")
         if outcome.status == "FOUND":
             citations = outcome.knowledge_result["citations"]
-            try:
-                verdict = judge(request["question"], dict(citations=citations))
-                _apply_verdict(verdict, citations)
-            except Exception:  # noqa: BLE001 - 與正式 search 相同，判定失敗不是拒答，也不是有答案。
-                verdict = EvidenceVerdict("UNKNOWN")
+            # 判定器拋例外或回傳不合法判定（_apply_verdict 拒絕）時不得吞掉，
+            # 交由 measure_bank 列為 incomplete（retryable=True）供重播補測。
+            # 判定器正常回傳的 EvidenceVerdict("UNKNOWN") 屬有效判定，維持現行計分。
+            verdict = judge(request["question"], dict(citations=citations))
+            _apply_verdict(verdict, citations)
         refs = [payload["hits"][n - 1]["ref"] for n in verdict.supports]
         return dict(retrieval=payload, answer=dict(
             abstained=verdict.status == "NO_ANSWER", conflict_detected=verdict.status == "CONFLICT",

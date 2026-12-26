@@ -334,3 +334,51 @@ def test_hook_replay_recovers_incomplete_measurement_without_resending_done_item
         events_after = ctx.conn.execute(
             "SELECT count(*) FROM scope_event WHERE subject=%s", (SCOPE.bank_id(shop.tenant),)).fetchone()[0]
     assert events_after == events_before
+
+
+def test_hook_replay_recovers_judge_failure_without_resending_done_items(merchants):
+    shop, _, _ = merchants
+    shop.select()
+    judge_calls = []
+    failed_once = set()
+
+    def flaky_judge(question, result):
+        assert shop.session.conn.info.transaction_status.name == "IDLE"
+        judge_calls.append(question)
+        if question == "早餐幾點開始？" and "breakfast" not in failed_once:
+            failed_once.add("breakfast")
+            raise TimeoutError("judge timeout")
+        return shop.label(question, result)
+
+    hook = shop.hook(judge=flaky_judge)
+    source, revision, first = shop.add(*BREAKFAST, hook=hook)
+    change = first["index_change"]
+    breakfast, = [i for i in shop.bank().items.values() if (i["kind"], i["topic"]) == ("ANSWERABLE", "breakfast")]
+    assert (first["index_state"], change["status"], change["refresh_status"], change["retryable"]) == (
+        "INDEXED", "INCOMPLETE", "FROZEN", True)
+    assert change["measurement"]["incomplete"] == [breakfast["item_id"]]
+    assert change["measurement"]["errors"] == ["TimeoutError"]
+    assert len(change["measurement"]["measured"]) == len(shop.bank().scorable()) - 1
+    assert breakfast["item_id"] not in change["measurement"]["measured"]
+    assert len(judge_calls) == len(shop.bank().scorable())
+    view_before = shop.view()
+    assert view_before["unreliable"] == [] and view_before["can_answer"] == []
+    assert questions(view_before["not_measured"]) == ["早餐幾點開始？"]
+
+    # 重播（判定器已恢復）：只補測早餐題，已完成題目不重送且不重跑出題。
+    sent_before = len(shop.sent)
+    judge_before = len(judge_calls)
+    asked_before = len(shop.asked)
+    replay = shop.replay_index(source, revision, hook=hook)
+    r_change = replay["index_change"]
+    assert (r_change["status"], r_change["refresh_status"], r_change["retryable"]) == (
+        "MEASURED", "UNCHANGED", False)
+    assert r_change["measurement"]["measured"] == [breakfast["item_id"]]
+    assert r_change["measurement"]["incomplete"] == []
+    assert r_change["measurement"]["errors"] == []
+    assert len(shop.sent) - sent_before == 1
+    assert judge_calls[judge_before:] == ["早餐幾點開始？"]
+    assert len(shop.asked) == asked_before
+    view_after = shop.view()
+    assert questions(view_after["can_answer"]) == ["早餐幾點開始？"]
+    assert view_after["unreliable"] == []

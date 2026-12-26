@@ -1,4 +1,5 @@
 """自動題庫離線測試。同步、對帳、撤回、來源判定、題庫與計分都走正式函式，只模擬資料庫、引擎 HTTP 與模型。"""
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
 from hashlib import sha256
@@ -774,8 +775,9 @@ def test_production_author_and_existing_judge_fit_the_ports(store):
     (lambda *_: EvidenceVerdict("FOUND", (2,)), dict(abstained=False, conflict_detected=False, citations=1, conflict_citations=0)),
     (lambda *_: EvidenceVerdict("CONFLICT", (1, 2)), dict(abstained=False, conflict_detected=True, citations=0, conflict_citations=2)),
     (lambda *_: EvidenceVerdict("NO_ANSWER"), dict(abstained=True, conflict_detected=False, citations=0, conflict_citations=0)),
-    (lambda *_: EvidenceVerdict("FOUND", (9,)), dict(abstained=False, conflict_detected=False, citations=0, conflict_citations=0)),
-    (Mock(side_effect=TimeoutError), dict(abstained=False, conflict_detected=False, citations=0, conflict_citations=0))])
+    (lambda *_: EvidenceVerdict("UNKNOWN"), dict(abstained=False, conflict_detected=False, citations=0, conflict_citations=0)),
+    (lambda *_: EvidenceVerdict("FOUND", (9,)), ValueError),
+    (Mock(side_effect=TimeoutError), TimeoutError)])
 def test_observer_uses_the_formal_connector_outcome(judge, expected):
     mapping = _make_mapping(channel="LINE", store=dict(tenant_id=TENANT_A, id=TENANT_A))
     chunks = [_make_chunk(mapping, chunk_id=f"c-{n}", content=text) for n, text in enumerate(BREAKFAST)]
@@ -786,7 +788,12 @@ def test_observer_uses_the_formal_connector_outcome(judge, expected):
     retrieval = SimpleNamespace(active_mappings=lambda ctx, scope: [mapping.to_dataset_mapping()],
                                 retrieve=connector.retrieve)
     scope = qb.BankScope("LINE", mapping.service_id, mapping.language, mapping.purpose, mapping.visibility)
-    seen = qb.retrieval_observer(session, None, retrieval, scope, judge)(dict(query_id="q", question="幾點？"))
+    observer = qb.retrieval_observer(session, None, retrieval, scope, judge)
+    if isinstance(expected, type) and issubclass(expected, BaseException):
+        with pytest.raises(expected):
+            observer(dict(query_id="q", question="幾點？"))
+        return
+    seen = observer(dict(query_id="q", question="幾點？"))
     answer = seen["answer"]
     assert dict(answer, citations=len(answer["citations"]), conflict_citations=len(answer["conflict_citations"])) == expected
     assert len(seen["retrieval"]["hits"]) == 2
@@ -812,68 +819,112 @@ def test_index_change_hook_requires_authorized_measurement_dependencies(store):
     assert not store.asked and not store.reads and not store.observed
 
 
+def _build_formal_retrieval(
+    store,
+    bank_scope,
+    *,
+    session=None,
+    selected=None,
+    service_id=None,
+    language=None,
+    retrieve_calls=None,
+):
+    def _active_mappings(ctx, target):
+        return [m.to_dataset_mapping() for m in sync.list_indexed_sources(
+            ctx, target, clock=lambda: unit.BASE_TIME)]
+
+    def _retrieve(approved, query):
+        if retrieve_calls is not None:
+            retrieve_calls.append(query)
+        active = sync.list_indexed_sources(
+            unit._FakeCtx(store.db, store.tenant, "MANAGER"), approved, clock=lambda: unit.BASE_TIME
+        )
+        chunks = [
+            _make_chunk(
+                m,
+                chunk_id=f"c-{m.source['id']}-{n}",
+                content=text,
+                document_keyword=m.indexed_document.document_name,
+            )
+            for m in active
+            for n, text in enumerate(store.texts[m.source["id"]].passages)
+        ]
+        connector = _build_connector(FakeMappingStore([active]), FakeTransport(_ok_response(chunks)))
+        return connector.retrieve(approved, query)
+
+    return SimpleNamespace(
+        session=store.session if session is None else session,
+        selected=store.scope if selected is None else selected,
+        service_id=bank_scope.service_id if service_id is None else service_id,
+        language=bank_scope.language if language is None else language,
+        active_mappings=_active_mappings,
+        retrieve=_retrieve,
+    )
+
+
 def test_index_change_hook_wires_retrieval_observer_and_rejects_mismatched_scope(store):
     source = store.record(BREAKFAST, BREAKFAST_FACT)
     store.upload(source)
 
-    def _build_retrieval(bank_scope, *, selected=None, service_id=None, language=None):
-        def _active_mappings(ctx, target):
-            return [m.to_dataset_mapping() for m in sync.list_indexed_sources(
-                ctx, target, clock=lambda: unit.BASE_TIME)]
-
-        def _retrieve(approved, query):
-            active = sync.list_indexed_sources(
-                unit._FakeCtx(store.db, store.tenant, "MANAGER"), approved, clock=lambda: unit.BASE_TIME
-            )
-            chunks = [
-                _make_chunk(m, chunk_id=f"c-{n}", content=text)
-                for m in active
-                for n, text in enumerate(store.texts[m.source["id"]].passages)
-            ]
-            connector = _build_connector(FakeMappingStore([active]), FakeTransport(_ok_response(chunks)))
-            return connector.retrieve(approved, query)
-
-        return SimpleNamespace(
-            session=store.session,
-            selected=store.scope if selected is None else selected,
-            service_id=bank_scope.service_id if service_id is None else service_id,
-            language=bank_scope.language if language is None else language,
-            active_mappings=_active_mappings,
-            retrieve=_retrieve,
-        )
-
+    other_session = unit._FakeStoreSession(store.db, store.case.ctx_a.actor)
     other_scope = (str(uuid4()), store.scope[1])
     for bad_kwargs in (
+        dict(session=other_session),
         dict(selected=other_scope),
         dict(service_id="other-service"),
         dict(language="en"),
     ):
         bad_hook = store.hook(
-            retrieval=lambda bs, kw=bad_kwargs: _build_retrieval(bs, **kw),
+            retrieval=lambda bs, kw=bad_kwargs: _build_formal_retrieval(store, bs, **kw),
             judge=store.label,
         )
         res = store.index(source, on_index_change=bad_hook)
         assert res["index_state"] == "INDEXED" and res["index_change"] is None
         assert res["index_change_error"] == "PermissionError"
         assert not store.asked and not store.reads and not store.observed
+    with pytest.raises(PermissionError, match="工作階段"):
+        qb.retrieval_observer(
+            store.session,
+            store.scope,
+            _build_formal_retrieval(store, SCOPE, session=other_session),
+            SCOPE,
+            store.label,
+        )
 
     # 使用 BankScope -> retrieval 工廠與直接注入 retrieval 物件皆可自動量測且共用同一計分器。
-    factory_hook = store.hook(retrieval=_build_retrieval, judge=store.label)
+    judge_calls, retrieve_calls = [], []
+
+    def tracked_judge(question, result):
+        judge_calls.append(question)
+        return store.label(question, result)
+
+    factory_hook = store.hook(
+        retrieval=lambda bs: _build_formal_retrieval(store, bs, retrieve_calls=retrieve_calls),
+        judge=tracked_judge,
+    )
     indexed = store.index(source, on_index_change=factory_hook)
     change = indexed["index_change"]
     assert (indexed["index_state"], change["status"], change["refresh_status"]) == (
         "INDEXED", "MEASURED", "FROZEN")
     assert [a for a, _, _ in store.db.audits if a.startswith("QUESTION_BANK")] == [
         qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT]
+    assert len(judge_calls) == len(store.bank().scorable()) == 4
+    assert "早餐幾點開始？" in judge_calls
+    assert [r["question"] for r in store.view()["can_answer"]] == ["早餐幾點開始？"]
     report = qb.score_bank(store.bank())
     assert report["data_source"]["annotations_source_kind"] == "auto_generated"
     assert not report["gate"]["live_acceptance_eligible"]
 
-    # 直接注入 retrieval 物件（非工廠）於無變動重播不重複檢索。
-    direct_hook = store.hook(retrieval=_build_retrieval(SCOPE), judge=store.label)
+    # 直接注入 retrieval 物件（非工廠）於無變動重播不重複檢索或判定。
+    judge_before, retrieve_before = len(judge_calls), len(retrieve_calls)
+    direct_hook = store.hook(
+        retrieval=_build_formal_retrieval(store, SCOPE, retrieve_calls=retrieve_calls),
+        judge=tracked_judge,
+    )
     replayed = store.index(source, on_index_change=direct_hook)
     assert replayed["index_change"]["status"] == "UNCHANGED"
     assert replayed["index_change"]["measurement"]["measured"] == []
+    assert len(judge_calls) == judge_before and len(retrieve_calls) == retrieve_before
 
 
 def test_hook_replay_recovers_incomplete_measurement_without_resending_done_items(store):
@@ -1033,3 +1084,202 @@ def test_hook_isolation_and_unapproved_negatives(store):
     assert not report["isolation_metrics"]["cross_tenant_hits"]["zero_leakage"]
     view = store.view()
     assert view["quality"]["status"] == "ISOLATION_FAILED" and not view["can_answer"]
+
+
+def test_hook_replay_recovers_judge_timeout_and_invalid_verdict_without_resending_done_items(store):
+    source = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(source)
+    judge_calls, retrieve_calls = [], []
+    failed_once = set()
+
+    def flaky_judge(question, result):
+        judge_calls.append(question)
+        if question == "早餐幾點開始？" and "timeout" not in failed_once:
+            failed_once.add("timeout")
+            raise TimeoutError("judge timeout")
+        if question == "接駁要多早預約？" and "invalid" not in failed_once:
+            failed_once.add("invalid")
+            return EvidenceVerdict("FOUND", (9,))
+        if question == "要在哪裡集合？":
+            return EvidenceVerdict("UNKNOWN")
+        return store.label(question, result)
+
+    hook = store.hook(
+        retrieval=lambda bs: _build_formal_retrieval(store, bs, retrieve_calls=retrieve_calls),
+        judge=flaky_judge,
+    )
+    first = store.index(source, on_index_change=hook)
+    change = first["index_change"]
+    breakfast, = [i for i in store.items("ANSWERABLE") if i["topic"] == "breakfast"]
+    assert (first["index_state"], change["status"], change["refresh_status"], change["retryable"]) == (
+        "INDEXED", "INCOMPLETE", "FROZEN", True)
+    assert change["measurement"]["incomplete"] == [breakfast["item_id"]]
+    assert change["measurement"]["errors"] == ["TimeoutError"]
+    assert len(change["measurement"]["measured"]) == 3
+    assert len(judge_calls) == 4
+    view_before = store.view()
+    assert view_before["unreliable"] == [] and view_before["can_answer"] == []
+    assert [r["question"] for r in view_before["not_measured"]] == ["早餐幾點開始？"]
+
+    # 重播：只補測早餐題，已完成 3 題不重送。
+    judge_before, retrieve_before = len(judge_calls), len(retrieve_calls)
+    replay = store.index(source, on_index_change=hook)
+    r_change = replay["index_change"]
+    assert (replay["index_state"], r_change["status"], r_change["refresh_status"], r_change["retryable"]) == (
+        "INDEXED", "MEASURED", "UNCHANGED", False)
+    assert r_change["measurement"]["measured"] == [breakfast["item_id"]]
+    assert r_change["measurement"]["incomplete"] == []
+    assert r_change["measurement"]["errors"] == []
+    assert judge_calls[judge_before:] == ["早餐幾點開始？"]
+    assert retrieve_calls[retrieve_before:] == ["早餐幾點開始？"]
+    view_after = store.view()
+    assert [r["question"] for r in view_after["can_answer"]] == ["早餐幾點開始？"]
+    assert view_after["unreliable"] == []
+
+    # 不合法判定（_apply_verdict 拒絕）也不得記為已完成，保留缺件供重播補測。
+    transfer_src = store.record(TRANSFER, TRANSFER_FACT)
+    store.upload(transfer_src)
+    t_first = store.index(transfer_src, on_index_change=hook)
+    t_change = t_first["index_change"]
+    transfer, = [i for i in store.items("ANSWERABLE") if i["topic"] == "transfer"]
+    assert (t_change["status"], t_change["retryable"]) == ("INCOMPLETE", True)
+    assert t_change["measurement"]["incomplete"] == [transfer["item_id"]]
+    assert t_change["measurement"]["errors"] == ["ValueError"]
+    assert "接駁要多早預約？" not in [r["question"] for r in store.view()["unreliable"]]
+    assert "接駁要多早預約？" in [r["question"] for r in store.view()["not_measured"]]
+    judge_before_t, retrieve_before_t = len(judge_calls), len(retrieve_calls)
+    t_replay = store.index(transfer_src, on_index_change=hook)
+    assert (t_replay["index_change"]["status"], t_replay["index_change"]["retryable"]) == ("MEASURED", False)
+    assert t_replay["index_change"]["measurement"]["measured"] == [transfer["item_id"]]
+    assert judge_calls[judge_before_t:] == ["接駁要多早預約？"]
+    assert retrieve_calls[retrieve_before_t:] == ["接駁要多早預約？"]
+    assert "接駁要多早預約？" in [r["question"] for r in store.view()["can_answer"]]
+
+    # 判定器正常回傳 UNKNOWN 是有效判定，照常寫入結果並維持現行計分。
+    meeting_src = store.record(MEETING, MEETING_FACT)
+    store.upload(meeting_src)
+    m_res = store.index(meeting_src, on_index_change=hook)
+    m_change = m_res["index_change"]
+    assert (m_change["status"], m_change["retryable"]) == ("MEASURED", False)
+    assert m_change["measurement"]["incomplete"] == []
+    assert m_change["measurement"]["errors"] == []
+    assert [r["question"] for r in store.view()["unreliable"]] == ["要在哪裡集合？"]
+
+
+def test_hook_replay_recovers_formal_evidence_judge_timeout(store):
+    source = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(source)
+    client = Mock()
+    create = client.with_options.return_value.responses.create
+    create.side_effect = TimeoutError("sdk timeout")
+    judge = EvidenceJudge(client, "judge-model", 5.0)
+    hook = store.hook(retrieval=lambda bs: _build_formal_retrieval(store, bs), judge=judge)
+
+    first = store.index(source, on_index_change=hook)
+    change = first["index_change"]
+    assert (first["index_state"], change["status"], change["refresh_status"], change["retryable"]) == (
+        "INDEXED", "INCOMPLETE", "FROZEN", True)
+    assert change["measurement"]["measured"] == []
+    assert len(change["measurement"]["incomplete"]) == 4
+    assert change["measurement"]["errors"] == ["TimeoutError"]
+    assert create.call_count == 4
+    assert store.bank().results == {}
+
+    def respond(**kwargs):
+        body = json.loads(kwargs["input"])
+        verdict = answer(body["question"], [p["text"] for p in body["passages"]])
+        payload = dict(status=verdict.status)
+        if verdict.status in ("FOUND", "CONFLICT"):
+            payload["supports"] = list(verdict.supports)
+        return SimpleNamespace(status="completed", output_text=json.dumps(dict(verdict=payload)))
+
+    create.side_effect = respond
+    replay = store.index(source, on_index_change=hook)
+    r_change = replay["index_change"]
+    assert (r_change["status"], r_change["refresh_status"], r_change["retryable"]) == (
+        "MEASURED", "UNCHANGED", False)
+    assert len(r_change["measurement"]["measured"]) == 4
+    assert r_change["measurement"]["incomplete"] == []
+    assert r_change["measurement"]["errors"] == []
+    assert create.call_count == 8
+    assert [r["question"] for r in store.view()["can_answer"]] == ["早餐幾點開始？"]
+
+    noop = store.index(source, on_index_change=hook)
+    assert noop["index_change"]["status"] == "UNCHANGED"
+    assert create.call_count == 8
+
+
+class _DirtyAfterCommandSession:
+    """在第 N 次 command() 離開後模擬連線未恢復 IDLE，驗證通知前交易守衛。"""
+
+    def __init__(self, inner, dirty_after_call):
+        self._inner = inner
+        self._dirty_after_call = dirty_after_call
+        self.calls = 0
+
+    @property
+    def conn(self):
+        return self._inner.conn
+
+    @contextmanager
+    def command(self, expected):
+        with self._inner.command(expected) as ctx:
+            yield ctx
+        self.calls += 1
+        if self.calls == self._dirty_after_call:
+            self._inner.conn.in_transaction = True
+            self._inner.conn.info.transaction_status = unit._FakeTxStatus("INTRANS")
+
+
+def test_index_change_notification_rejects_non_idle_session_connection(store):
+    def reset_idle():
+        store.db.in_transaction = False
+        store.db.info.transaction_status = unit._FakeTxStatus("IDLE")
+
+    source = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(source)
+    payload = store.payloads[source]
+    remote = store.case._remote_doc(
+        f"doc-{source}-1", source_id=source, revision=1, source_revision="etag-v1",
+        source_uri=payload.source_uri, source_hash=payload.source_hash, size=payload.content_size, run="DONE",
+        document_name=sync.build_remote_document_name(
+            payload.document_name, store.case._op_key(source_id=source, revision=1)))
+
+    # 1. reconcile_document_index 提交 TX2 後、呼叫 on_index_change 前。
+    cb_index = Mock()
+    dirty_index = _DirtyAfterCommandSession(store.session, dirty_after_call=2)
+    with pytest.raises(RuntimeError, match="未提交資料庫交易"):
+        sync.reconcile_document_index(
+            dirty_index, store.scope, source_id=source, revision=1, now=unit.BASE_TIME,
+            on_index_change=cb_index,
+            ingestion_connector=RagflowIngestionConnector(
+                store.case._boundary(), transport=unit._SyncFakeTransport([unit._sync_ok({"docs": [remote]})])))
+    assert not cb_index.called
+    reset_idle()
+
+    # 2. withdraw_source_document 正常撤回提交 TX2 後、呼叫 on_index_change 前。
+    cb_withdraw = Mock()
+    dirty_withdraw = _DirtyAfterCommandSession(store.session, dirty_after_call=2)
+    with pytest.raises(RuntimeError, match="未提交資料庫交易"):
+        sync.withdraw_source_document(
+            dirty_withdraw, store.scope, source_id=source, revision=1, purpose="guest_terms",
+            reason="synthetic", withdraw_governance=False, on_index_change=cb_withdraw,
+            ingestion_connector=RagflowIngestionConnector(
+                store.case._boundary(),
+                transport=unit._SyncFakeTransport(
+                    [unit._sync_ok({}), unit._sync_ok({}), unit._sync_ok({"docs": []})])))
+    assert not cb_withdraw.called
+    assert store.db.doc_syncs[(store.tenant, source, 1)]["index_state"] == "DELETED"
+    reset_idle()
+
+    # 3. withdraw_source_document ALREADY_DELETED 分支 TX1 後、呼叫 on_index_change 前。
+    cb_already = Mock()
+    dirty_already = _DirtyAfterCommandSession(store.session, dirty_after_call=1)
+    with pytest.raises(RuntimeError, match="未提交資料庫交易"):
+        sync.withdraw_source_document(
+            dirty_already, store.scope, source_id=source, revision=1, purpose="guest_terms",
+            reason="synthetic", withdraw_governance=False, on_index_change=cb_already,
+            ingestion_connector=RagflowIngestionConnector(
+                store.case._boundary(), transport=unit._SyncFakeTransport([])))
+    assert not cb_already.called
+    reset_idle()
