@@ -34,6 +34,32 @@
     "V1-AT-060"
   ],
   "audit_error_count": 0,
+  "template_source_sha": "541bb21d7ce5d81001b1071ba74e2a5a0144d1ca",
+  "case_ast_comparison": {
+    "unchanged_count": 72,
+    "changed": [],
+    "uncomparable": []
+  },
+  "observed_not_reused": [
+    {
+      "id": "V1-AT-047",
+      "case": "tests/full_v1_interaction/test_accessibility_assertions.py::test_mobile",
+      "status": "external_pending",
+      "reason": "non_passed_status:external_pending"
+    },
+    {
+      "id": "V1-AT-059",
+      "case": "tests/full_v1/connectors/test_capabilities.py::test_voice_capabilities_and_receipts",
+      "status": "external_pending",
+      "reason": "non_passed_status:external_pending"
+    },
+    {
+      "id": "V1-AT-060",
+      "case": "tests/full_v1_interaction/test_accessibility_assertions.py::test_keyboard[True]",
+      "status": "external_pending",
+      "reason": "non_passed_status:external_pending"
+    }
+  ],
   "synthetic_external_pending_cases": {
     "V1-AT-047": [
       "PASSED"

@@ -37,6 +37,7 @@ evidence.raw_sha256 核對收據原始位元組，同行 manifest_row_sha256 核
 資料庫、模擬呼叫次數與外部操作證據，不能以此清單判定發布。
 """
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -695,9 +696,74 @@ def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
     }
 
 
+def _parse_case_ast_from_git(rev, case, *, repo_root=ROOT, tree_cache=None):
+    """從指定 git 提交解析單一 pytest 案例函式（支援類別方法），回傳 (ast_dump, error)。"""
+    base_case = case.split("[", 1)[0]
+    parts = base_case.split("::")
+    path, names = parts[0], parts[1:]
+    if not path or not names or any(not name for name in names):
+        return None, "invalid_case_nodeid"
+
+    cache_key = (rev, path)
+    if tree_cache is not None and cache_key in tree_cache:
+        tree, err = tree_cache[cache_key]
+    else:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"{rev}:{path}"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            tree, err = None, "git_show_failed"
+        else:
+            try:
+                source = proc.stdout.decode("utf-8")
+                tree, err = ast.parse(source), None
+            except UnicodeDecodeError:
+                tree, err = None, "decode_error"
+            except (SyntaxError, RecursionError, MemoryError):
+                tree, err = None, "syntax_error"
+        if tree_cache is not None:
+            tree_cache[cache_key] = (tree, err)
+
+    if err is not None:
+        return None, err
+
+    node = tree
+    for name in names:
+        matches = [
+            child for child in getattr(node, "body", [])
+            if getattr(child, "name", None) == name
+        ]
+        if len(matches) != 1:
+            return None, f"symbol_not_unique_or_missing:{name}"
+        node = matches[0]
+    return ast.dump(node), None
+
+
+def compare_case_function_ast(source_sha, target_sha, case, *, repo_root=ROOT, tree_cache=None):
+    """比對模板來源 SHA 與目標 SHA 的主案例函式 AST，回傳 (status, detail)。"""
+    if (not isinstance(source_sha, str) or not re.fullmatch("[0-9a-f]{40}", source_sha)
+            or not isinstance(target_sha, str) or not re.fullmatch("[0-9a-f]{40}", target_sha)):
+        return "uncomparable", "missing_or_invalid_sha"
+    src_dump, src_err = _parse_case_ast_from_git(
+        source_sha, case, repo_root=repo_root, tree_cache=tree_cache
+    )
+    if src_err is not None:
+        return "uncomparable", f"source:{src_err}"
+    dst_dump, dst_err = _parse_case_ast_from_git(
+        target_sha, case, repo_root=repo_root, tree_cache=tree_cache
+    )
+    if dst_err is not None:
+        return "uncomparable", f"target:{dst_err}"
+    if src_dump == dst_dump:
+        return "unchanged", None
+    return "changed", "ast_differs"
+
+
 def collect_evidence(*, sha, template_path, output_dir, unit_raw, db_raw, run_id, run_attempt,
                      unit_job, db_job, repo=None, scenarios_path=None, migration_raw=None,
-                     migration_job=None, rehearsal=False):
+                     migration_job=None, rehearsal=False, template_sha=None, repo_root=ROOT):
     """對指定完整 SHA 依 72 列模板彙整收據並以未修改的 audit() 嚴格稽核。"""
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError("需完整候選 SHA")
@@ -797,6 +863,25 @@ def collect_evidence(*, sha, template_path, output_dir, unit_raw, db_raw, run_id
             "original_log_sha256": hashlib.sha256(migration_raw).hexdigest(),
         }
 
+    if template_sha is not None:
+        if not isinstance(template_sha, str) or not re.fullmatch("[0-9a-f]{40}", template_sha):
+            raise ValueError("template_sha 須為完整 40 碼小寫十六進位 SHA")
+        template_source_sha = template_sha
+    else:
+        candidate_shas = {row.get("candidate_sha") for row in template_rows}
+        only_sha = next(iter(candidate_shas)) if len(candidate_shas) == 1 else None
+        template_source_sha = (
+            only_sha
+            if isinstance(only_sha, str) and re.fullmatch("[0-9a-f]{40}", only_sha)
+            else None
+        )
+
+    ast_tree_cache = {}
+    ast_unchanged_count = 0
+    ast_changed = []
+    ast_uncomparable = []
+    observed_not_reused = []
+
     rows = []
     synthetic_external_pending = {}
     for template in template_rows:
@@ -818,6 +903,43 @@ def collect_evidence(*, sha, template_path, output_dir, unit_raw, db_raw, run_id
         else:
             status = "not_run"
 
+        ast_status, ast_detail = compare_case_function_ast(
+            template_source_sha, sha, case, repo_root=repo_root, tree_cache=ast_tree_cache
+        )
+        if ast_status == "unchanged":
+            ast_unchanged_count += 1
+        elif ast_status == "changed":
+            ast_changed.append({"id": row_id, "case": case, "reason": ast_detail})
+        else:
+            ast_uncomparable.append({"id": row_id, "case": case, "reason": ast_detail})
+
+        if status != "passed":
+            observed = ""
+            observed_not_reused.append({
+                "id": row_id,
+                "case": case,
+                "status": status,
+                "reason": f"non_passed_status:{status}",
+            })
+        elif template.get("status") != "passed":
+            observed = ""
+            observed_not_reused.append({
+                "id": row_id,
+                "case": case,
+                "status": status,
+                "reason": f"template_status_not_passed:{template.get('status')}",
+            })
+        elif ast_status != "unchanged":
+            observed = ""
+            observed_not_reused.append({
+                "id": row_id,
+                "case": case,
+                "status": status,
+                "reason": f"case_ast_{ast_status}:{ast_detail}",
+            })
+        else:
+            observed = template["observed"]
+
         row = {
             "id": row_id,
             "candidate_sha": sha,
@@ -826,7 +948,7 @@ def collect_evidence(*, sha, template_path, output_dir, unit_raw, db_raw, run_id
             "environment": template["environment"],
             "data_source": template["data_source"],
             "expected": template["expected"],
-            "observed": template["observed"],
+            "observed": observed,
             "status": status,
             "receipt": receipt_name,
             "run_id": norm_run_id,
@@ -877,6 +999,13 @@ def collect_evidence(*, sha, template_path, output_dir, unit_raw, db_raw, run_id
         "audit_counts": report["counts"],
         "audit_gap_ids": [gap["id"] for gap in report["gaps"]],
         "audit_error_count": len(report["errors"]),
+        "template_source_sha": template_source_sha,
+        "case_ast_comparison": {
+            "unchanged_count": ast_unchanged_count,
+            "changed": ast_changed,
+            "uncomparable": ast_uncomparable,
+        },
+        "observed_not_reused": observed_not_reused,
         "synthetic_external_pending_cases": synthetic_external_pending,
         "scenario_cases_checked": scenario_checked,
         "scenario_failures": scenario_failures,
@@ -894,6 +1023,8 @@ def collect_main(argv):
     parser.add_argument("--sha", required=True)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--template", type=Path, default=DEFAULT_TEMPLATE)
+    parser.add_argument("--template-sha", default=None)
+    parser.add_argument("--repo-root", type=Path, default=ROOT)
     parser.add_argument("--scenarios", type=Path, default=DEFAULT_SCENARIOS)
     parser.add_argument("--no-scenarios", action="store_true")
     parser.add_argument("--rehearsal", action="store_true")
@@ -937,6 +1068,8 @@ def collect_main(argv):
                 migration_raw=fetched["migration_raw"],
                 migration_job=fetched["migration_job"],
                 rehearsal=args.rehearsal,
+                template_sha=args.template_sha,
+                repo_root=args.repo_root,
             )
         else:
             missing = [
@@ -967,6 +1100,8 @@ def collect_main(argv):
                 migration_raw=migration_raw,
                 migration_job=args.migration_job,
                 rehearsal=args.rehearsal,
+                template_sha=args.template_sha,
+                repo_root=args.repo_root,
             )
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

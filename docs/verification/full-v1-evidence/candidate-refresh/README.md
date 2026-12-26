@@ -83,13 +83,17 @@ python3 scripts/full_v1_evidence.py collect \
 - 透過既有 `read_raw_receipt()` 驗證原始日誌 `actions/checkout` 的 `git log -1 --format=%H` 與 `--sha` 完全相符，否則退出碼 `2` 且不寫出 `rows.json`。
 - 逐行保留所有命中目標案例的結果（**不去重、不濾除失敗／略過／重複行**）。
 - `V1-AT-047`、`V1-AT-059`、`V1-AT-060` 強制保持 `external_pending`，合成案例即使 `PASSED` 也只記在 `collection-summary.json` 的 `synthetic_external_pending_cases`，絕不標為 `passed`。
+- **禁止寫入不實 `observed`（退修【4】修正）**：
+  - 非 `passed` 列（`failed`、`skipped`、`not_run`、`external_pending`）或模板原本非 `passed` 的列，一律輸出 `observed: ""`，**絕不沿用模板成功觀察**，並記入 `collection-summary.json` 的 `observed_not_reused`。
+  - 逐列以 `git show` ＋ `ast.parse`／`ast.dump`（不含註解與行號，支援類別方法）比對模板來源 SHA（可透過 `--template-sha` 指定，或自動取模板唯一 40 碼 `candidate_sha`）與目標 `--sha` 的主案例函式；只要出現差異（`changed`）或無法比對（`uncomparable`，例如淺層 clone 缺提交、函式更名／刪除或模板缺一致 SHA），一律輸出 `observed: ""` 並在 `collection-summary.json` 的 `case_ast_comparison` 與 `observed_not_reused` 明列。未修改的 `audit()` 會以 `missing_observed` 阻擋該列直到人工核對重寫。
+  - 離線測試若需指定測試用 Git 歷史根目錄，可使用 `--repo-root`。
 - 輸出完成後立即回讀磁碟上的 `rows.json`，交由未修改的 `audit()` 嚴格核對並保存 `audit-report.json` 與 `collection-summary.json`。
 
 ### 本次 `a4ef2b2b` 預演收據（僅為預演，非正式驗收）
 
 - 收據目錄：`docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/`
   - [collection-summary.json](./rehearsal-a4ef2b2b/collection-summary.json)（`mode: "rehearsal"`、`not_formal_acceptance: true`）
-  - [rows.json](./rehearsal-a4ef2b2b/rows.json)（72 列）
+  - [rows.json](./rehearsal-a4ef2b2b/rows.json)（72 列；`V1-AT-047`、`V1-AT-059`、`V1-AT-060` 的 `observed` 已留空不沿用模板文字）
   - [unit.json](./rehearsal-a4ef2b2b/unit.json) 與 [db.json](./rehearsal-a4ef2b2b/db.json)（含 `original_log_sha256`）
   - [audit-report.json](./rehearsal-a4ef2b2b/audit-report.json)（未修改 `audit()` 完整輸出）
 - **預演執行結果**：
@@ -98,19 +102,26 @@ python3 scripts/full_v1_evidence.py collect \
   - 統計：`passed: 69`、`failed: 0`、`skipped: 0`、`not_run: 0`、`external_pending: 3`、`errors: []`
   - 缺口僅三項：`V1-AT-047`、`V1-AT-059`、`V1-AT-060`
   - 跨渠道情境案例：`scenario_cases_checked: 31`、`scenario_failures: []`
-  - 主案例函式 AST 比對（`541bb21d` → `a4ef2b2b`）：**0 項差異**
+  - 模板來源 SHA 與主案例函式 AST 比對：`541bb21d7ce5d81001b1071ba74e2a5a0144d1ca` → `a4ef2b2bacd9196437f546ce1ab361eee94d44e3` 為 `unchanged_count: 72`、`changed: []`、`uncomparable: []`；`observed_not_reused` 僅列 `V1-AT-047`、`V1-AT-059`、`V1-AT-060`（`non_passed_status:external_pending`）
 
 ---
 
 ## 4. 手機實測包與隔離連線方案
 
+> [!WARNING]
+> **目前狀態：不可執行（兩項前置工程缺口尚未補齊）。**
+> - 缺口 1：尚無可直接給手機使用的同源工作台執行入口（`scripts/run_full_v1.py serve` 未配置 `threads` 且未掛載 `clients/full_v1/`；`api_server.py` 由測試以 `stdin` 驅動並用隨機埠）。
+> - 缺口 2：手機瀏覽器無法自行注入 `Authorization: Bearer` 標頭，直接登入必停在「登入逾時」（HTTP 401，`SRC-01` 已斷言）。
+> - 兩份文件已寫明缺口由誰補齊、建議做法（隔離測試機本機反代注入合成登入）以及注入後「**凡能連到該網址者皆等同已登入**」的信任邊界。
+
 - **逐步實測包（繁體中文）**：[docs/verification/phone-acceptance/README.md](../../phone-acceptance/README.md)
-  - 第一部分 A1–A13：只用一支實體手機可完成（涵蓋登入、Thread、子頁、中文輸入法、接手連點、回覆、無音訊轉接查核、交還連點、字體放大直橫向、登出與 `V1-AT-047` 缺口紀錄）。
-  - 第二部分 B1–B7：需實體鍵盤／第二裝置（`Tab`/`Shift+Tab`/`Enter`/`Space`、3px 焦點外框與逐層焦點返回、1280px 基準 `200%`/`400%` 縮放、無音訊狀態判讀）。
-  - 第三部分：機型／系統／瀏覽器／截圖 `S01..S13`、`K01..K06`／錄影 `V01..V02` 必回傳清單與去識別收據範本。
+  - 執行前須備妥兩筆獨立測試 Thread（`THREAD_MOBILE_ID`、`THREAD_KEYBOARD_ID`，或由負責人於第二部分前重置重建），並明確寫出 **PBX 轉接結果由測試環境負責人送入**（`RINGING`／`BRIDGED_CONNECTED`／`FAILED`）。
+  - 第一部分 **A01–A30**：只用一支實體手機可完成，每列嚴格單一動作與肉眼可判斷的預期畫面（涵蓋登入、開啟 Thread、三個子頁往返、中文輸入法、接手連點、回覆、無音訊轉接與 PBX 結果查核、交還連點、字體放大直橫向、登出與 `V1-AT-047` 缺口紀錄）。
+  - 第二部分 **B01–B28**：需實體鍵盤／第二裝置，每列嚴格單一動作與肉眼可判斷的焦點／畫面描述（`Tab`/`Shift+Tab`/`Enter`/`Space`、粗深色焦點外框與逐層焦點返回、桌面寬度約 `1280px` 基準 `200%`/`400%` 縮放、無音訊狀態判讀）。
+  - 第三部分：兩項前置確認、雙 Thread 與 PBX 送入紀錄、機型／系統／瀏覽器／截圖 `S01..S13`（含 `S10a`/`S10b`）、`K01..K06`（含 `K03a`/`K03b`）／錄影 `V01..V02` 必回傳清單與去識別收據範本。
 - **隔離連線方案比較**：[docs/verification/phone-acceptance/isolated-connection-options.md](../../phone-acceptance/isolated-connection-options.md)
-  - 比較 Tailscale + `tailscale serve`、獨立熱點 + Caddy/mkcert、Cloudflare Tunnel + Access、GCP LB + IAP 四方案的費用、暴露範圍與關閉方式。
-  - **建議採用方案 A（Tailscale 私有網狀 VPN + `tailscale serve`）**。
+  - 依「反代注入合成登入後凡連入者等同已登入」重寫方案 A（Tailscale + `tailscale serve`）、B（獨享熱點 + Caddy/mkcert）、C（Cloudflare Tunnel + Access）、D（GCP LB + IAP）四方案的費用、暴露範圍與關閉方式。
+  - **前置補齊後建議採用方案 A（Tailscale 私有網狀 VPN + `tailscale serve` + 本機反代注入合成登入，ACL 僅放行單一測試手機節點）**。
   - **本卡沒有部署、沒有啟動伺服器、沒有開隧道、沒有公開任何網址、也沒有產生費用。**
 
 ---
@@ -159,7 +170,7 @@ REVIEWED_SHA="8bef10d9a4e75c0fb0530051f141673f3eb0b48b" \
 
 ### 6.2 七項重新收證清單（全部須對準 `NEW_MERGE_SHA` 重收）
 
-於乾淨的驗證工作樹確認 `tool_dirty: false`，先重跑 72 列收證：
+於乾淨的驗證工作樹確認 `tool_dirty: false`，**並確認本機 git 具備模板來源 SHA（預設 `541bb21d7ce5d81001b1071ba74e2a5a0144d1ca`）與 `NEW_MERGE_SHA` 的物件歷史**（若為淺層 clone，先執行 `git fetch --no-tags --depth=1 origin "$TEMPLATE_SHA" "$NEW_MERGE_SHA"` 以免主案例函式無法比對），先重跑 72 列收證：
 
 ```bash
 python3 scripts/full_v1_evidence.py collect \
@@ -170,7 +181,16 @@ python3 scripts/full_v1_evidence.py collect \
   --output-dir "$EVIDENCE_DIR/full-v1"
 ```
 
-再逐項收齊並以 `python3 scripts/verify_travel_voice.py "$NEW_MERGE_SHA" "$EVIDENCE_DIR/rows.json"` 驗證：
+**比對主案例函式與重寫 `observed`（比照 [release-541bb21/README.md](../release-541bb21/README.md) 的 `V1-AT-058` 既有做法，不可略過）：**
+
+1. 打開 `$EVIDENCE_DIR/full-v1/collection-summary.json`，逐一檢視：
+   - `case_ast_comparison.changed`（模板來源 SHA 與 `NEW_MERGE_SHA` 之間主案例函式 AST 有變動的列）
+   - `case_ast_comparison.uncomparable`（無法從 git 比對或函式更名／刪除的列）
+   - `observed_not_reused`（所有因非 `passed`、AST 差異或無法比對而被強制清空 `observed` 的列）
+2. 凡 `observed` 被清空的列（以及任何實際斷言已變更的 `passed` 列），必須人工開啟 `NEW_MERGE_SHA` 的測試程式碼與對應執行日誌，依實際行為與斷言**重寫 `rows.json` 該列 `observed`**；`failed`／`skipped`／`not_run`／`external_pending` 列不得保留模板成功觀察。
+3. 重寫完成後，再執行未修改的稽核 CLI `python3 scripts/full_v1_evidence.py "$NEW_MERGE_SHA" "$EVIDENCE_DIR/full-v1/rows.json"`，確認沒有 `missing_observed` 或非預期缺口（僅保留待外部收齊項目）。
+
+再逐項收齊並以 `python3 scripts/verify_travel_voice.py "$NEW_MERGE_SHA" "$EVIDENCE_DIR/full-v1/rows.json"` 驗證：
 
 - [ ] **`operational_acceptance_sha`**：固定並關聯 `NEW_MERGE_SHA` 對應的 migration（`0017_conversation_content` 或合併當下最新）、DB、API、worker、UI、channel event、模型、provider/media（DRTS Gateway SHA）、RAGFlow 映像摘要、operation receipts、CI 與執行環境；缺檔、錯版、模擬冒充或漏案必須回報未通過。
 - [ ] **`real_channels`**：取得測試租戶與帳號獨立書面授權後，逐操作（報價、訂位、改期、取消、退款查核、撤權、限流、部分成功）取得 LINE／Web／Email／適用 OTA、PMS、通知與金流權威測試環境收據；禁止真實客戶交易。
@@ -184,23 +204,35 @@ python3 scripts/full_v1_evidence.py collect \
 
 ## 7. 交付品質與驗收對照（`AI_COLLABORATION_GUIDE.md` §0.7）
 
+### 7.1 總體與驗收項對照
+
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
 | 已列出固定版缺陷在新基準的修正 commit 與通過的回歸測試 | 本文第 2 節；對照 `docs/verification/full-v1-evidence/release-867d35bb/README.md` | 固定版 `867d35bb`（`voice_gate_in=False`、run `51956741896` 雙版對照 17 項失敗重現）→ 新基準 `a4ef2b2b`（`voice_gate_in=True`、4 組缺陷修正 commit 全數在內、對應回歸全過） | GitHub Actions run `51956741896`（`validate` `160640675928` = 7507 passed、`db-repository-tests` `160640676304` = 1509 passed、`db-migration-lifecycle` `160640676183` = success） | 皆為合成資料／拋棄式 PG16／模擬；瀏覽器模擬最近一次在 `de08e283`（run `51901869939`），`clients/full_v1/` 未變更但新候選 PR 仍須重跑 |
-| 72 列收證流程可對指定完整 SHA 重跑並附一次預演收據且沒有放寬檢查 | `scripts/full_v1_evidence.py`（新增 `collect` 子命令）；`docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/`；`tests/full_v1/acceptance/test_candidate_refresh_collect.py` | 原無可重跑 CLI → 新增 `collect`（嚴格保留 `read_raw_receipt`、`EXTERNAL_ONLY_IDS` 與未修改 `audit()`）並產出 `a4ef2b2b` 預演收據 | `python3 scripts/full_v1_evidence.py collect --sha a4ef2b2b... --from-github --run-id 51956741896 --run-attempt 1 --rehearsal`（exit 1：`69 passed`、`3 external_pending`、`0 error`、`31/31 scenarios`）；未修改稽核 CLI exit 1 結果相同；本機 pytest／validate 結果見下段 | 僅為預演，不含真實外部收據；不代表正式驗收通過 |
-| 手機實測包逐步可照做並分開列出只用手機可完成與需要其他裝置的步驟 | `docs/verification/phone-acceptance/README.md`（對齊 `clients/full_v1/thread-workbench.html`、`thread-workbench.mjs`） | 文件新建，A1–A13（純手機）與 B1–B7（實體鍵盤／第二裝置）分離，含截圖／錄影／機型／OS／去識別收據範本 | `python3 scripts/validate_repository.py`（連結與完整性核對，結果見本輪 PR） | 尚未實際在實體手機／鍵盤執行（待母卡 `NEW_MERGE_SHA` 後實測） |
-| 手機連線方案列出費用與暴露範圍及關閉方式且沒有實際部署 | `docs/verification/phone-acceptance/isolated-connection-options.md`（對齊 `scripts/run_full_v1.py`、`deploy/ragflow/gcp-topology.json`） | 文件新建，比較方案 A–D 並建議方案 A（Tailscale + `tailscale serve`） | `python3 scripts/validate_repository.py`（結果見本輪 PR）；本輪未部署、未開隧道、未付費 | 費用為公開費率級距估算，非正式報價 |
-| 母卡新候選步驟與七項重新收證清單完整 | 本文第 5、6 節（核對 `ai_status.py` `reopen` 與母卡 `candidate_sha`/`merge_sha` 欄位差異） | 文件新建，涵蓋 `Claude2` `reopen` 指令、`Claude` 建立新候選步驟與 7 個 `required_acceptance` 鍵清單 | `python3 scripts/validate_repository.py`（結果見本輪 PR） | 尚未執行母卡 `reopen` 與新候選建立 |
-| Claude2 已依審查結論執行母卡 reopen 或寫明不執行的原因 | 不由作者執行 | 待 `Claude2` 獨立審查後執行或寫明不執行原因 | 待審查 | 待審查 |
-| 同候選完成 CI 及獨立審查並保留正式驗收界線 | 本 PR 候選與 `ai-status.sh handoff` | 待交審後由 GitHub bus 記錄 hosted CI 並由 `Claude2` 獨審 | 本機檢查（待填入最終結果） | Hosted CI pending、獨審 pending、正式驗收未啟動 |
+| 72 列收證流程可對指定完整 SHA 重跑並附一次預演收據且沒有放寬檢查 | `scripts/full_v1_evidence.py`（`collect` 子命令與 AST／非 `passed` `observed` 保護）；`docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/`；`tests/full_v1/acceptance/test_candidate_refresh_collect.py` | 原無可重跑 CLI → 候選 `2dcefd52` 新增 `collect`（無 `observed` 保護）→ 本輪修正非 `passed` 與 AST 差異／無法比對皆清空 `observed` 並明列；既有 `audit()` 等函式零刪改 | `python3 scripts/full_v1_evidence.py collect --sha a4ef2b2b... --from-github --run-id 51956741896 --run-attempt 1 --rehearsal`（exit 1：`69 passed`、`3 external_pending`、`unchanged_count: 72`、`changed: []`、`uncomparable: []`、`31/31 scenarios`）；未修改稽核 CLI exit 1 結果相同；`test_candidate_refresh_collect.py` 10/10 passed | 僅為預演，不含真實外部收據；不代表正式驗收通過 |
+| 手機實測包逐步可照做並分開列出只用手機可完成與需要其他裝置的步驟 | `docs/verification/phone-acceptance/README.md`（對齊 `clients/full_v1/thread-workbench.html`、`thread-workbench.mjs`、`tests/full_v1_browser/api.spec.mjs`） | 候選 `2dcefd52` 為合併多動作 A1–A13／B1–B7、單 Thread、含 `scrollWidth` 判準 → 本輪拆為單一動作 A01–A30／B01–B28、改肉眼可判斷描述、雙獨立 Thread（含重置備案）、PBX 送入分工與前置缺口警告 | `python3 scripts/validate_repository.py`（exit 0）；`grep -nE 'scrollWidth\|aria-disabled\|#19352f' docs/verification/phone-acceptance/README.md`（零命中） | 前置缺口 1、2 未補齊，目前不可執行；尚未在實體手機／鍵盤實測 |
+| 手機連線方案列出費用與暴露範圍及關閉方式且沒有實際部署 | `docs/verification/phone-acceptance/isolated-connection-options.md`（對齊 `scripts/run_full_v1.py`、`services/application/__main__.py`、`services/application/http.py`、`tests/full_v1_browser/api.spec.mjs`、`api_server.py`） | 候選 `2dcefd52` 未揭露缺口 1（同源入口）與缺口 2（Bearer 標頭注入）→ 本輪明確標示不可執行、由誰補齊、建議做法與「凡連入等同已登入」，重寫方案 A–D 暴露範圍 | `python3 scripts/validate_repository.py`（exit 0）；本輪未部署、未開隧道、未付費 | 費用為公開費率級距估算，非正式報價 |
+| 母卡新候選步驟與七項重新收證清單完整 | 本文第 5、6 節（核對 `ai_status.py` `reopen`、母卡 `candidate_sha`/`merge_sha` 與 `release-541bb21/README.md` 的 AST 重寫步驟） | 候選 `2dcefd52` 缺 6.2 主案例比對與重寫 `observed` 步驟 → 本輪已補齊於 6.2 | `python3 scripts/validate_repository.py`（exit 0） | 尚未執行母卡 `reopen` 與新候選建立 |
+| Claude2 已依審查結論執行母卡 reopen 或寫明不執行的原因 | 不由作者執行 | `Claude2` 於 `2dcefd52` 獨審明確寫明暫不執行 `reopen`，待本卡新候選修妥通過後再執行 | 見 `ai-status.sh show VOICE-E2E-TRAVEL-01-DEV-69`（`claude2-20261226T141737Z-28c09d22`） | 待本輪新候選獨審 |
+| 同候選完成 CI 及獨立審查並保留正式驗收界線 | 本 PR #532 新候選與 `ai-status.sh handoff` | 候選 `2dcefd52` 由 `Claude2` 退修四項 → 本輪完成全部修復並通過本機離線驗證後重交審 | 本機：`test_candidate_refresh_collect.py` 10/10 passed（exit 0）、離線 acceptance 369/369 passed（exit 0）、`rehearsal-a4ef2b2b` collect 與 audit 均 exit 1、`validate_repository.py` / `check_secret_hygiene.py` / `git diff --check` 結果見 7.3 | 新候選 hosted CI pending、獨審 pending、正式驗收未啟動 |
 
-### 本機檢查紀錄
+### 7.2 獨審退修（候選 `2dcefd523e13a02fed6b281d4b794c0fbedabded`，PR #532）逐項修復對照
 
-- `python3 -m pytest tests/full_v1/acceptance/test_candidate_refresh_collect.py -v`：**7 passed**，退出碼 `0`（0.96s，Python 3.12.3／pytest 8.3.4，全離線合成資料與 `rehearsal-a4ef2b2b` 驗證）。
-- `python3 -m pytest tests/full_v1/acceptance --ignore=tests/full_v1/acceptance/test_cross_channel_knowledge.py -v`（前輪完整跑）：359 個既有測試全數通過；本輪修正 `test_candidate_refresh_collect.py` 斷言後另單檔重跑 7/7 通過（合計 366 項通過）。`test_cross_channel_knowledge.py` 因本機系統 Python 未安裝 `psycopg`（`ModuleNotFoundError: No module named 'psycopg'`）無法收集，留待 hosted CI 安裝 `db/requirements.txt` 後完整執行。
-- `python3 scripts/full_v1_evidence.py collect --sha a4ef2b2bacd9196437f546ce1ab361eee94d44e3 --from-github --run-id 51956741896 --run-attempt 1 --rehearsal --output-dir docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b`：退出碼 `1`（預期，`69 passed`、`3 external_pending`、`0 failed/skipped/not_run/errors`、`31/31 scenarios`）。
-- `python3 scripts/full_v1_evidence.py a4ef2b2bacd9196437f546ce1ab361eee94d44e3 docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/rows.json`：退出碼 `1`（預期，`complete: false`，缺口僅 `V1-AT-047`、`V1-AT-059`、`V1-AT-060`）。
-- `python3 scripts/validate_repository.py`：`Repository checks: passed`（12 原始檔、1490 本機文件連結、5 支 JS 腳本），退出碼 `0`。
-- `python3 scripts/check_secret_hygiene.py`：`secret hygiene passed`，退出碼 `0`。
-- `git diff --check`：退出碼 `0`。
+| 退修項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **【1】手機無法登入**（缺同源入口與 Bearer 標頭注入） | `clients/full_v1/thread-workbench.html:53`、`services/application/http.py`（`StaticSessionResolver`）、`tests/full_v1_browser/api.spec.mjs:66,175-180`、`scripts/run_full_v1.py`、`services/application/__main__.py`、`tests/full_v1_browser/api_server.py`；修改 `docs/verification/phone-acceptance/isolated-connection-options.md`、`docs/verification/phone-acceptance/README.md` | 舊版 A2／B2 預期直接登入工作台（實會停在 401「登入逾時」），且未揭露兩項缺口與注入後信任邊界 → 修正版於兩份文件頂部標示「不可執行」，寫明兩項缺口、由誰補、建議做法（隔離機本機反代注入合成登入）與「凡能連到該網址者皆等同已登入」，並重寫方案 A–D 暴露範圍 | 文件內容核對與 `python3 scripts/validate_repository.py`（exit 0） | 兩項前置工程缺口尚未實作（本卡不改產品碼）；未部署、未開隧道、未付費 |
+| **【2】第二部分接不下去**（共用單筆 Thread 與缺 PBX 分工） | `tests/full_v1_browser/api.spec.mjs`（`FLOW-01`）、`tests/full_v1_browser/api_server.py`（`Scenario(voice_case="second")`）；修改 `docs/verification/phone-acceptance/README.md` | 舊版僅要求一筆 `HUMAN_QUEUED` Thread，A9 轉接與 A10 交還後第二部分無法再接手或轉接，也未寫 PBX 結果來源 → 修正版要求 `THREAD_MOBILE_ID`、`THREAD_KEYBOARD_ID` 兩筆獨立 Thread（並附單筆重置備案），寫明 PBX 結果（`RINGING`／`BRIDGED_CONNECTED`／`FAILED`）由測試環境負責人於 A22／B18 前送入 | 文件內容核對與 `python3 scripts/validate_repository.py`（exit 0） | 尚未在真實隔離環境或測試 PBX 實測 |
+| **【3】不是每步一個動作**（含多動作合併列與 `scrollWidth` 判準） | 修改 `docs/verification/phone-acceptance/README.md` | 舊版 A2、A3、A5–A11、B2–B6 含多個動作並出現 `scrollWidth`／`aria-disabled`／`#19352f` → 修正版拆為單一動作 **A01–A30** 與 **B01–B28**（含 `S10a`/`S10b`、`K03a`/`K03b`），全數改用肉眼可判斷的畫面與焦點描述 | `grep -nE 'scrollWidth\|aria-disabled\|#19352f' docs/verification/phone-acceptance/README.md`（零命中）；`python3 scripts/validate_repository.py`（exit 0） | 尚未在實體手機與實體鍵盤實走 |
+| **【4】`collect` 會寫入不實 `observed`**（非 `passed` 與未比對 AST） | 參照 `docs/verification/full-v1-evidence/release-541bb21/README.md`（`V1-AT-058`）；修改 `scripts/full_v1_evidence.py`（新增 `_parse_case_ast_from_git`、`compare_case_function_ast`，更新 `collect_evidence`、`collect_main`）、`tests/full_v1/acceptance/test_candidate_refresh_collect.py`、`rehearsal-a4ef2b2b/`、本文 3 與 6.2 | 舊版把 `V1-AT-004` 改 `FAILED` 仍沿用成功觀察 → 修正版對非 `passed`／模板非 `passed`／AST `changed`／AST `uncomparable` 一律清空 `observed` 並記入 `observed_not_reused` 與 `case_ast_comparison`，由未修改 `audit()` 以 `missing_observed` 阻擋；本文 6.2 補上比對與人工重寫步驟；`test_voice_gate_fixed_vs_dev_baseline` 補淺層 CI 抓取邏輯 | `test_candidate_refresh_collect.py` 10/10 passed（含 `V1-AT-004` FAILED、AST 變更、目標 SHA 無法比對、單一函式遺失四組實測）；`rehearsal-a4ef2b2b` 重跑 `unchanged_count: 72`、`047/059/060` 留空 | `test_cross_channel_knowledge.py` 本機缺 `psycopg`，留待 hosted CI |
+| **順手修：第 7 節「待填入最終結果」** | 修改本文第 7 節 | 舊版表格末列留有「本機檢查（待填入最終結果）」→ 已填入本輪實際命令、退出碼與版本結果 | 見 7.3 本機檢查紀錄 | 新候選 hosted CI 待 handoff 後由 GitHub bus 收錄 |
+
+### 7.3 本機檢查紀錄
+
+- `python3 -m pytest tests/full_v1/acceptance/test_candidate_refresh_collect.py -v`：**10 passed**，退出碼 `0`（4.72s，Python 3.12.3／pytest 8.3.4，含暫存 Git repo 實跑 `git show`＋AST 比對與 `rehearsal-a4ef2b2b` 嚴格驗證）。
+- `python3 -m pytest tests/full_v1/acceptance --ignore=tests/full_v1/acceptance/test_cross_channel_knowledge.py -q`：**369 passed**，退出碼 `0`（43.30s，含雙版 `867d35bb` vs 當前分支工作台反例對照）。`test_cross_channel_knowledge.py` 因本機系統 Python 未安裝 `psycopg`（`ModuleNotFoundError: No module named 'psycopg'`）略過收集，留待 hosted CI 安裝 `db/requirements.txt` 後完整執行。
+- `python3 scripts/full_v1_evidence.py collect --sha a4ef2b2bacd9196437f546ce1ab361eee94d44e3 --from-github --run-id 51956741896 --run-attempt 1 --rehearsal --output-dir docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b`：退出碼 `1`（預期，`69 passed`、`3 external_pending`、`0 failed/skipped/not_run/errors`、`template_source_sha: 541bb21d...`、`case_ast_comparison: unchanged_count=72 / changed=[] / uncomparable=[]`、`observed_not_reused: [V1-AT-047, V1-AT-059, V1-AT-060]`、`31/31 scenarios`）。
+- `python3 scripts/full_v1_evidence.py a4ef2b2bacd9196437f546ce1ab361eee94d44e3 docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/rows.json`：退出碼 `1`（預期，`complete: false`，`counts: {passed: 69, failed: 0, skipped: 0, not_run: 0, external_pending: 3}`，`errors: []`，缺口僅 `V1-AT-047`、`V1-AT-059`、`V1-AT-060`）。
+- `git diff origin/dev -- scripts/full_v1_evidence.py | grep '^-' | grep -v '^---'`：無輸出（確認原有 `audit()`、`check_row()`、`prepare_receipt()`、`read_receipt()`、`read_raw_receipt()`、`read_matrix()` 等函式零刪改）。
+- `grep -nE 'scrollWidth|aria-disabled|#19352f' docs/verification/phone-acceptance/README.md`：無輸出（確認已移除非肉眼判準）。
+- `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check`：全數通過，退出碼 `0`（於本節編輯後重新確認）。
 - **未於本機執行**：`tests/db`（本 VM 無 PostgreSQL 16，交 hosted CI `db-repository-tests`）、`test_cross_channel_knowledge.py`（本機缺 `psycopg`，交 hosted CI `validate`）、`workbench-browser.yml`（本 VM 禁跑 Playwright／server）、實體手機與鍵盤操作、真實渠道與供應商、部署／隧道／付費。
