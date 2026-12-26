@@ -3525,6 +3525,16 @@ def commit_document_index_reconcile_result(
     return result
 
 
+def _notify_index_change(hook: Callable[[dict[str, Any]], Any] | None, result: dict[str, Any]) -> dict[str, Any]:
+    """狀態已提交後才通知。通知失敗不改變索引或撤回結果，只另列原因供呼叫端重試。"""
+    if hook is None:
+        return result
+    try:
+        return {**result, "index_change": hook(dict(result))}
+    except Exception as exc:  # noqa: BLE001 - 通知對象含模型呼叫，例外型別不固定。
+        return {**result, "index_change": None, "index_change_error": type(exc).__name__}
+
+
 def reconcile_document_index(
     session: Any,
     scope: Any,
@@ -3533,8 +3543,13 @@ def reconcile_document_index(
     revision: int,
     ingestion_connector: RagflowIngestionConnector,
     now: datetime | str | None = None,
+    on_index_change: Callable[[dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
-    """三段式對帳遠端 RAGFlow 啟用狀態與來源版本證據；缺失、停用或漂移時禁止引用。"""
+    """三段式對帳遠端 RAGFlow 啟用狀態與來源版本證據；缺失、停用或漂移時禁止引用。
+
+    ``on_index_change`` 只在本次對帳確認 ``INDEXED`` 並提交後呼叫，例如
+    ``question_bank.index_change_hook``。重複對帳會重複通知，接收端須可重播。
+    """
     _require_session_command(session)
     with session.command(scope) as ctx:
         plan = prepare_document_index_reconcile(
@@ -3553,7 +3568,7 @@ def reconcile_document_index(
         result = commit_document_index_reconcile_result(ctx, plan=plan, outcome=outcome)
     if outcome.provenance_mismatch:
         raise PermissionError("遠端 RAGFlow 回傳之 dataset_id 或 document_id 與紀錄不符")
-    return result
+    return _notify_index_change(on_index_change if result["index_state"] == "INDEXED" else None, result)
 
 
 def prepare_source_document_withdrawal(
@@ -4109,8 +4124,12 @@ def withdraw_source_document(
     reason: str,
     ingestion_connector: RagflowIngestionConnector,
     withdraw_governance: bool = True,
+    on_index_change: Callable[[dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
-    """三段式撤回：TX1 立即提交阻擋檢索 → 交易外嚴格對帳與刪除 → TX2 複核身分回寫回執。"""
+    """三段式撤回：TX1 立即提交阻擋檢索 → 交易外嚴格對帳與刪除 → TX2 複核身分回寫回執。
+
+    ``on_index_change`` 在撤回提交後呼叫，不論遠端刪除是否已完成，檢索都已被阻擋。
+    """
     _require_session_command(session)
     with session.command(scope) as ctx:
         plan = prepare_source_document_withdrawal(
@@ -4123,7 +4142,7 @@ def withdraw_source_document(
             withdraw_governance=withdraw_governance,
         )
     if plan.action == "ALREADY_DELETED":
-        return {
+        return _notify_index_change(on_index_change, {
             "source_id": plan.source_id,
             "revision": plan.revision,
             "dataset_id": plan.dataset_id,
@@ -4135,17 +4154,18 @@ def withdraw_source_document(
             "reason": "OK",
             "receipt": None,
             "receipt_ref": plan.existing_receipt,
-        }
+        })
     _assert_session_connection_idle(session)
     outcome = execute_source_document_delete_io(plan, ingestion_connector=ingestion_connector)
     with session.command(scope) as ctx:
-        return commit_source_document_delete_result(
+        result = commit_source_document_delete_result(
             ctx,
             plan=plan,
             outcome=outcome,
             audit_action="RAGFLOW_DOC_WITHDRAW",
             include_revoked=True,
         )
+    return _notify_index_change(on_index_change, result)
 
 
 def retry_pending_delete(
@@ -4725,6 +4745,37 @@ def _resolve_retrieval_endpoint(
     return resolved_cfg, reg_instance, reg_url, reg_cred, None
 
 
+def _credential_not_needed(credential_ref: str) -> str:
+    raise PermissionError("列出來源不需要憑證")
+
+
+def list_indexed_sources(
+    ctx: Any,
+    scope: ServerRetrievalScope,
+    *,
+    instance_id: str | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> list[TrustedSourceMapping]:
+    """列出此範圍現在可檢索的來源：核准、同意、有效期間、索引與版本證據全部成立。零外部 I/O。"""
+    from connectors.ragflow.retrieval import _mapping_scope_and_governance_reasons
+
+    ctx.require("MANAGER")
+    _, instance, base_url, credential_ref, _ = _resolve_retrieval_endpoint(
+        ctx, instance_id=instance_id, config=None, credential_resolver=_credential_not_needed, timeout_seconds=5.0)
+    if instance is None or base_url is None or credential_ref is None:
+        return []
+    store = PostgresRagflowMappingStore(
+        ctx, instance_id=instance, base_url=base_url, credential_ref=credential_ref, clock=clock)
+    now = _now_utc(clock)
+    return [
+        mapping for mapping in store.list_mappings(scope)
+        if not _mapping_scope_and_governance_reasons(mapping, scope, (now,))[0]
+        and mapping.indexed_document is not None
+        and not mapping.is_index_lagging()
+        and not mapping.provenance_mismatch_reasons()
+    ]
+
+
 def knowledge_search(
     ctx: Any,
     *,
@@ -4838,6 +4889,7 @@ __all__ = [
     "execute_source_document_delete_io",
     "execute_source_document_sync_io",
     "knowledge_search",
+    "list_indexed_sources",
     "list_tenant_datasets",
     "prepare_deleted_document_reconcile",
     "prepare_document_index_reconcile",
