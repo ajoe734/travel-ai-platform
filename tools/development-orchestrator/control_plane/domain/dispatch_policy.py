@@ -224,18 +224,22 @@ def external_gate_idle_escalation(
         if resolve_dispatch_target(record, tasks_by_id, policy) is not None:
             return None
         raw = record.raw
-        if raw.get("external_gate"):
+        if (raw.get("external_gate")
+                and record.status in policy.acceptance_statuses | {"blocked"}):
             blocker = "external_gate"
-        elif holds_delivery is not None and holds_delivery(raw):
+        elif (record.status == "blocked"
+              and holds_delivery is not None
+              and holds_delivery(raw)):
             blocker = "blocked_task_holds_delivery"
         else:
             return None
         required = raw.get("required_acceptance")
         evidence = raw.get("acceptance_evidence")
-        recorded = set(evidence) if isinstance(evidence, Mapping) else set()
         missing = [
-            str(item) for item in required
-            if isinstance(item, str) and item.strip() and item not in recorded
+            name for item in required
+            if isinstance(item, str)
+            and (name := item.strip())
+            and not (isinstance(evidence, Mapping) and str(evidence.get(name) or "").strip())
         ] if isinstance(required, (list, tuple)) else []
         affected.append({
             "id": record.id,

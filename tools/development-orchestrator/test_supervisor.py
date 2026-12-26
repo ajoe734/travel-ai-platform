@@ -4866,6 +4866,18 @@ class ExternalGateIdleEscalationTests(unittest.TestCase):
         self.tick()
         self.assertEqual(supervisor.load_event_queue(self.config), [])
 
+    def test_clears_stale_escalation_and_rearms_after_leaving_idle_gate(self) -> None:
+        self.assertTrue(self.tick())
+        self.assertIn("idle_external_gate_escalation", self.state["supervisor"])
+
+        self.card["external_gate"] = False
+        self.assertTrue(self.tick())
+        self.assertNotIn("idle_external_gate_escalation", self.state["supervisor"])
+
+        self.card["external_gate"] = True
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.escalations()), 2)
+
 
 class SupervisorTickContainmentTests(unittest.TestCase):
     """One bad tick must not stop the fleet, and a dead loop must not stay quiet.
