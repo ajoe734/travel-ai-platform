@@ -250,3 +250,62 @@ def test_transfer_uses_its_key_without_a_lease_or_a_second_connection(monkeypatc
     assert (status, result) == (200, dict(state="REQUESTED", transfer_id="tr_remote", attempt_id=key) if accepted
                                 else dict(state="FAILED", attempt_id=key))
     assert requests == [(user.tenant_id, "call", "desk", key)] and connections == [1]
+
+
+@pytest.mark.parametrize("state,owner,expected_epoch,proof,status", [
+    ("HUMAN_QUEUED", "ai", 4, dict(expected_epoch=4), 200),
+    # 沒有認領、別人的認領或前一個 epoch 的認領：沒有接手的依據，不是衝突。
+    ("HUMAN_QUEUED", "ai", 4, None, 403),
+    ("HUMAN_QUEUED", "ai", 4, dict(expected_epoch=4, actor="other"), 403),
+    ("HUMAN_ACTIVE", "me", 4, dict(expected_epoch=3), 403),
+    # 認領證據有效，但本人或其他人已接手、已交還：狀態衝突。
+    ("HUMAN_ACTIVE", "me", 4, dict(expected_epoch=4), 409),
+    ("HUMAN_ACTIVE", "other", 4, dict(expected_epoch=4), 409),
+    ("AI_RESUME_PENDING", "me", 4, dict(expected_epoch=4), 409),
+    # epoch 過期先於證據判定，因此停在舊畫面的重複接手一律是衝突，不會登出。
+    ("HUMAN_ACTIVE", "me", 3, dict(expected_epoch=3), 409),
+    ("HUMAN_ACTIVE", "other", 3, None, 409),
+])
+def test_claim_separates_missing_authority_from_lease_conflicts(monkeypatch, state, owner, expected_epoch, proof, status):
+    """只替代 PG 讀寫與收件匣。事件判定、證據核對與錯誤對應都是正式程式。"""
+    from db.repository import outbox_inbox_repository
+    from db.repository.full_v1 import thread_scope
+    from services.application import threads
+
+    user = app()._sessions.resolve("Bearer merchant")
+
+    def ref(n):
+        return dict(tenant_id=user.tenant_id, id=f"00000000-0000-4000-8000-{n:012}")
+
+    people = dict(me=dict(tenant_id=user.tenant_id, id=user.actor["actor_id"]), other=ref(8), ai=ref(9))
+    thread, attempt, accepted, connected = (dict(tenant_id=user.tenant_id, id=THREAD), ref(2), ref(3), ref(4))
+    held = state in ("HUMAN_ACTIVE", "AI_RESUME_PENDING")
+    lease = dict(schema_version="1.1", tenant_id=user.tenant_id, thread=thread, owner=people[owner], owner_epoch=4,
+                 expires_at=UNTIL, state=state, handoff_attempt=attempt, accepted_evidence=accepted if held else None,
+                 connected_evidence=connected if held else None)
+    written = []
+
+    def claims(conn, context, event):
+        record = proof and dict(thread=thread, attempt=attempt, accepted=accepted, connected=connected, outcome="CLAIMED",
+                                expected_epoch=proof["expected_epoch"], actor=people[proof.get("actor", "me")])
+        return "INBOX", accepted, connected, lambda source, key: record
+
+    monkeypatch.setattr(threads.full_v1, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(threads.repository, "scope", lambda conn: (user.tenant_id, "MOCK"))
+    monkeypatch.setattr(threads.ownership, "locked_lease", lambda conn, thread_id, **kw: dict(lease))
+    monkeypatch.setattr(threads.ownership, "database_now", lambda conn: "2026-12-26T00:00:00+00:00")
+    monkeypatch.setattr(threads.text, "load_text_thread_state", lambda conn, *, thread_id: dict(
+        thread=thread, sessions=[object()]))
+    monkeypatch.setattr(thread_scope, "append_lease", lambda conn, result, **kw: written.append(result["state"]))
+    monkeypatch.setattr(outbox_inbox_repository, "append_next_outbox_event", lambda conn, **kw: written.append(kw["event_type"]))
+    conn = SimpleNamespace(execute=lambda *a: SimpleNamespace(fetchone=lambda: None))
+    target = Application(sessions=app()._sessions, workbench=None, threads=ThreadRuntime(
+        lambda: nullcontext(conn), lambda *_: True, "MOCK", claims=claims))
+    actual, result, _ = call(target, "POST", PATH + "claim", body=dict(expected_epoch=expected_epoch),
+                             headers={"HTTP_IDEMPOTENCY_KEY": THREAD})
+    assert actual == status, result
+    if status == 200:
+        assert result == dict(state="HUMAN_ACTIVE", owner_epoch=5)
+        assert written == ["HUMAN_ACTIVE", "Thread.LeaseEvent"]
+    else:
+        assert result["code"] == {403: "SCOPE_DENIED", 409: "THREAD_CONFLICT"}[status] and written == []

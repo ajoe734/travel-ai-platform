@@ -245,6 +245,9 @@ test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核�
   await press(page, 'claim-btn');
   await expect(app(page)).toContainText('HUMAN_ACTIVE');
   await step('接手', 'claim-btn');
+  // 焦點留在原按鈕。它已不能操作，再按一次不送出，也不會變成交還。
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#claim-btn')).toHaveAttribute('aria-disabled', 'true');
   expect(scenario.posts('take-over')[0].body.reason).toBe('旅客要求改期');
 
   await typeInto(page, 'reply-text', '已為您查核保留');
@@ -257,6 +260,9 @@ test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核�
   await press(page, 'transfer-submit');
   await expect(app(page)).toContainText('尚未接通');
   await step('送出轉接', 'transfer-submit');
+  // 還有另一通電話可轉接。沒有重新選擇前，再按一次不會轉接另一通。
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#transfer-session')).toHaveValue('');
   await press(page, 'check-transfer-btn');
   await expect(app(page)).toContainText('已查核尚未接通');
   await step('查核轉接，尚未接通', 'check-transfer-btn');
@@ -272,6 +278,8 @@ test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核�
   await press(page, 'release-btn');
   await expect(app(page)).toContainText('AI_ACTIVE');
   await step('交還', 'release-btn');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#release-btn')).toHaveAttribute('aria-disabled', 'true');
   await expect(page.locator('#take-over-reason')).toHaveValue('inbox');
   await expect(page.locator('#return-summary')).toHaveValue('');
   await expect(page.locator('#return-unresolved')).toHaveValue('');

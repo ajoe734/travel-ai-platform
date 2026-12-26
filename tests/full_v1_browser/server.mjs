@@ -135,6 +135,8 @@ export class Scenario {
     this.ownership = { state: 'HUMAN_QUEUED', owner: { tenant_id: TENANT, id: ID.ai }, owner_epoch: 2, expires_at: LATER,
       lease_active: true, human_connected: false, handoff_attempt: { tenant_id: TENANT, id: ID.attempt },
       accepted_evidence: null, connected_evidence: null, authorizes_execution: false };
+    // 收件匣只有這次排隊的認領證據，與 api_server.py 的 claims() 相同。
+    this.claimEpoch = this.ownership.owner_epoch;
     this.sessions = [session(ID.text, 'LINE'),
       ...voiceAudio.map((status, i) => session(i ? uid(330 + i) : ID.voice, 'VOICE', { audio: blocked(status) }))];
     this.events = events(this.refs, transcriptAudio);
@@ -199,7 +201,7 @@ export class Scenario {
     if (Object.keys(body).join() !== 'expected_epoch') return INVALID;
     if (body.expected_epoch !== lease.owner_epoch || this.applied.some(a => a.event_id === key)) return CONFLICT;
     if (kind === 'CLAIM') {
-      if (!['HUMAN_REQUESTED', 'HUMAN_QUEUED'].includes(lease.state)) return CONFLICT;
+      if (body.expected_epoch !== this.claimEpoch) return DENIED;
       Object.assign(lease, { state: 'HUMAN_ACTIVE', owner: { tenant_id: TENANT, id: ID.staff }, human_connected: true,
         accepted_evidence: ref(902), connected_evidence: ref(903) });
     } else {

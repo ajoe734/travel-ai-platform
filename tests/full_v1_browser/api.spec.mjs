@@ -628,31 +628,65 @@ test('RACE-01 兩個工作階段搶同一次接手，只有一方成功', async 
   await unchanged(host, facts, '落敗方重新讀取');
 });
 
-test('STATE-01 租約不符的回覆與交還顯示衝突，不登出也不寫入', async ({ open, signIn }) => {
+// 頁面目前提供的租約操作。其餘按鈕留在原位但不能按。
+async function offers(page, ids) {
+  for (const id of ['claim-btn', 'release-btn', 'reply-submit']) {
+    const button = page.locator(`#${id}`);
+    if (ids.includes(id)) await expect(button).toHaveAttribute('data-act');
+    else await expect(button).toHaveAttribute('aria-disabled', 'true');
+  }
+}
+
+test('STATE-01 租約不符的操作頁面不提供，舊畫面或直接送出時由伺服器拒絕，不登出也不寫入', async ({ open, signIn }) => {
   const host = await open();
+  const thread = `/v1/threads/${host.thread}`;
+  // 繞過頁面直接送出，核對伺服器在各種 epoch 與接手者的拒絕。
+  const refused = async (user, action, expected_epoch, status, code, step) => {
+    const before = await host.facts();
+    const body = action === 'reply' ? { expected_epoch, causation_id: host.inbound, text: step } : { expected_epoch };
+    expect(await post(user.page, `${thread}/${action}`, body, randomUUID()), step).toMatchObject(refusal(status, code));
+    await unchanged(host, before, step);
+  };
+  // 畫面開啟後租約才變動，按鈕仍在，由伺服器拒絕後重試回到原 Thread。
+  const stale = async (user, id, step) => {
+    const before = await host.facts();
+    await user.page.click(id);
+    await expect(app(user.page), step).toContainText('THREAD_CONFLICT');
+    expect(user.posts().at(-1).status, step).toBe(409);
+    await unchanged(host, before, step);
+    await user.page.click('#recheck-btn');
+  };
   const colleague = await signIn(host, 'colleague');
   await queued(colleague, host);
-  const conflict = async (user, act, step) => {
-    const before = await host.facts();
-    await user.page.click(act);
-    await expect.soft(app(user.page), step).toContainText('THREAD_CONFLICT', { timeout: 2_000 });
-    expect.soft(user.posts().at(-1).status, step).toBe(409);
-    await unchanged(host, before, step);
-    // 沒有被登出時以重試回到 Thread，否則重新登入，讓後續步驟仍可執行。
-    if (await user.page.locator('#recheck-btn').count()) await user.page.click('#recheck-btn');
-    else await openThread(user.page, host);
-    await expect(user.page.locator('#release-btn')).toBeVisible();
-  };
-  await conflict(colleague, '#release-btn', '尚未接手就交還');
-  await colleague.page.fill('#reply-text', '尚未接手的回覆');
-  await conflict(colleague, '#reply-submit', '尚未接手就回覆');
-  // 另一位員工接手後，畫面仍停在接手前的人不能代為回覆或交還。
-  await claim(await signIn(host, 'staff'), host);
-  await colleague.page.fill('#reply-text', '接手者不是我');
-  await conflict(colleague, '#reply-submit', '以舊 epoch 回覆');
-  await colleague.page.fill('#reply-text', '接手者仍不是我');
-  await conflict(colleague, '#reply-submit', '非接手者回覆');
-  await conflict(colleague, '#release-btn', '非接手者交還');
+  await offers(colleague.page, ['claim-btn']);
+  await refused(colleague, 'release', 3, 409, 'THREAD_CONFLICT', '尚未接手就交還');
+  await refused(colleague, 'reply', 3, 409, 'THREAD_CONFLICT', '尚未接手就回覆');
+
+  const staff = await signIn(host, 'staff'), second = await signIn(host, 'staff');
+  await claim(staff, host);
+  await openThread(second.page, host);
+  await expect(app(second.page)).toContainText('您已接手，可以回覆或交還');
+  await offers(second.page, ['release-btn', 'reply-submit']);
+  // 另一位員工已接手。
+  await stale(colleague, '#claim-btn', '以舊 epoch 接手');
+  await expect(app(colleague.page)).toContainText('已由其他人員接手');
+  await offers(colleague.page, []);
+  await refused(colleague, 'reply', 3, 409, 'THREAD_CONFLICT', '以舊 epoch 回覆');
+  await refused(colleague, 'reply', 4, 409, 'THREAD_CONFLICT', '非接手者回覆');
+  await refused(colleague, 'release', 4, 409, 'THREAD_CONFLICT', '非接手者交還');
+  // epoch 有效但沒有這次認領的證據，仍是拒絕存取，不改成衝突。
+  await refused(colleague, 'claim', 4, 403, 'SCOPE_DENIED', '其他人已接手後沒有證據的接手');
+  await refused(staff, 'claim', 4, 403, 'SCOPE_DENIED', '本人已接手後沒有證據的接手');
+
+  // 接手者本人在別處交還後，仍停在接手中的兩個畫面。
+  expect(await post(staff.page, `${thread}/release`, { expected_epoch: 4 }, randomUUID())).toMatchObject({ status: 200, owner_epoch: 5 });
+  await staff.page.fill('#reply-text', '交還後才送出的回覆');
+  await stale(staff, '#reply-submit', '接手者以舊 epoch 回覆');
+  await stale(second, '#release-btn', '接手者以舊 epoch 交還');
+  for (const { page } of [staff, second]) {
+    await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
+    await offers(page, []);
+  }
 });
 
 // 在頁面的請求送達前，先由同一位員工的另一個工作階段改變租約。
@@ -936,6 +970,7 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
     ['查核轉接缺欄位', `${thread}/transfer-evidence`, { ...transferred, case_id: undefined }],
     ['交還後回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: '已交還' }, randomUUID()],
     ['交還後再交還', `${thread}/release`, { expected_epoch: 6 }, randomUUID()],
+    ['交還後沒有新認領就再接手', `${thread}/claim`, { expected_epoch: 6 }, randomUUID()],
     ['已交還後接手 Work', `/v1/workbench/works/${host.work}/take-over`, { case_id: host.case, reason: 'inbox',
       expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } }],
     ['已交還後再恢復 AI', `/v1/workbench/works/${host.work}/return-to-ai`, { case_id: host.case, ai_proposal: {},
