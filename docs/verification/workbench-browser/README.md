@@ -2,8 +2,8 @@
 
 任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
 `VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）、`VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
-租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）、`VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼）與
-`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控），原卡 `VOICE-E2E-TRAVEL-01`。
+租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）、`VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼）、
+`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）與 `VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出），原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
@@ -17,7 +17,101 @@
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
 
+## 重點原位置與誤登出（DEV-66）
+
+- 接手或交還成立後，在原位置再點三次，仍在原 Thread，該動作只有一筆請求。未送出的回覆與轉接收據都還能使用。
+- 轉接回應中斷後，在原位置再點一下不會登出，仍能以原鍵查到同一次轉接，供應商只受理一次。
+- 頁面只提供目前租約與登入者可以做的操作。撤權仍登出，衝突仍顯示衝突，伺服器沒有修改。
+
+DEV-65 列出的三個缺陷都由本卡修正。
+
+### 修正方式
+
+| 缺陷 | 修正 |
+| --- | --- |
+| 一律提供四種操作 | `application.mjs` 的 `threadActions()` 依租約狀態、接手者、會話與寫入權限產生清單。畫面、事件處理與送出都看這份清單 |
+| 接手的位置換成其他按鈕 | 目前不能做的操作留在原位但不能按（`aria-disabled`），操作區第一行說明原因，輸入欄保留。焦點留在原按鈕 |
+| 結果不明的畫面在原位置出現登出 | `thread-workbench.mjs` 的 `keepPlace()`：重繪後，剛才按下的位置只能是同一個按鈕或沒有按鈕。登出等按鈕會往下移，仍可正常使用 |
+| 同一 Thread 還有另一通電話時，再按一次會轉接另一通 | 上一通已轉接後，下一通須由真人重新選擇。這項由鍵盤案例與 Node 測試核對 |
+
+轉接不需要租約，因此只看通話是否可轉接。真人已接手的案件仍由伺服器拒絕（TRANSFER-OWNED）。
+
+### 修正前後
+
+| 項目 | 基準（只加測試） | 修正後 |
+| --- | --- | --- |
+| 完整 SHA | `00d919fe299369566fcc5ed240dc2f5e6cd1b3d9` | `6421407e48ea01959739531556f1cf594484e3a8` |
+| 執行 | [51892774515](https://github.com/ajoe734/travel-ai-platform/actions/runs/51892774515)，失敗 | [51895788696](https://github.com/ajoe734/travel-ai-platform/actions/runs/51895788696)，成功 |
+| 正式 API 桌面 78 筆，每種瀏覽器 26 | 通過 78、失敗 0、略過 0 | 通過 78、失敗 0、略過 0 |
+| 正式 API 觸控 18 筆，每種瀏覽器 6 | 通過 12、失敗 6、略過 0 | 通過 18、失敗 0、略過 0 |
+| 合成 API 63 筆，每種瀏覽器 21 | 通過 63、失敗 0、略過 0 | 通過 63、失敗 0、略過 0 |
+
+基準的產品碼與起點 `18d894d3606e757fefe86289748ccd96cdf9c959` 相同。候選的執行編號列在 PR。
+
+| 重現 | 基準的實際結果 | 修正後 |
+| --- | --- | --- |
+| 接手成立後重點 | 三種瀏覽器都是 `claim` 200、403，登出 | 三次都落在原按鈕，`claim` 只有一筆 200 |
+| 交還成立後重點 | 三種瀏覽器都是 `release` 200、409，離開 Thread | 三次都落在原按鈕，`release` 只有一筆 200 |
+| 轉接中斷後重點 | **只有 Chromium 重現登出**，自然位置與對準位置都落在登出按鈕 | 三種瀏覽器都落在按鈕以外，以原鍵查到 `REQUESTED` |
+
+- 基準在 Firefox 與 WebKit 的 TOUCH-LATE 失敗是測試座標的問題，不算缺陷重現：頁面捲到底後，送出位置比登出低 6 px。
+  兩者的登出都在 281–327，與轉接按鈕的範圍重疊，但沒有實際點到。
+- 第一個修正版 `0604bcf75dd37776731c95dcc359218f5d3f7e2b` 的
+  [51893362004](https://github.com/ajoe734/travel-ai-platform/actions/runs/51893362004) 為 93／96，三筆失敗也是同一個座標問題。
+  `6421407e` 只改測試，送出位置為 316，落在登出原本的範圍內。登出已移到 364 以下。
+
+### 撤權、他人持有與競爭衝突
+
+`threads.py` 沒有修改。`test_claim_separates_missing_authority_from_lease_conflicts` 以正式的事件判定逐項核對接手：
+
+| 情境 | 回應 | 頁面 |
+| --- | --- | --- |
+| epoch 有效，沒有認領證據、證據屬於他人或前一個 epoch | 403 `SCOPE_DENIED` | 登出 |
+| epoch 有效且有認領證據，但本人或他人已接手、已交還 | 409 `THREAD_CONFLICT` | 顯示衝突，可重試 |
+| epoch 過期，不論證據 | 409 `THREAD_CONFLICT` | 同上 |
+
+- 租約每次變動都會推進 epoch，因此停在舊畫面的重複接手一律是 409，不會登出。基準的 403 來自頁面以新 epoch 再次提出接手，
+  現在頁面不再提供。
+- STATE-01 改寫：頁面不提供不合法的操作，改以舊畫面與直接送出兩種方式核對上表，全部沒有寫入。
+- 登入或據點撤權仍清空畫面並登出（REVOKE-WRITE、REVOKE-READ、REVOKE-SESSION、SCOPE-01，沒有修改）。
+
+### 驗收對照
+
+| 驗收項 | 證據 | 結果 |
+| --- | --- | --- |
+| 接手或交還成立後重點原位置 | TOUCH-AGAIN、KB-01、`thread_workbench_dom.test.mjs` | 通過 |
+| 轉接中斷後重點原位置，以原鍵查核 | TOUCH-LATE、TOUCH-CUT、CUT-TRANSFER | 通過 |
+| 依租約與權限提供操作，保留撤權、衝突與過期 epoch 的拒絕 | `thread_timeline.test.mjs` 的狀態對照、STATE-01、RACE-01、REVOKE 各案例、上節的 pytest | 通過 |
+| 三種瀏覽器觸控 18、桌面 78、合成 63，逐項核對 | 上表的執行，由 `workbench-browser.yml` 逐筆核對，沒有修改工作流程 | 通過 |
+| DOM、應用層與儲存庫驗證 | 下表 | 見下表 |
+| 同一候選的獨立審查與 CI | PR | 交審後執行 |
+
+| 檢查 | 版本 | 結果 |
+| --- | --- | --- |
+| 三套 Node 測試 | 修正後 | 168 項通過、0 失敗、0 略過。新增 4 項。同一組測試在起點的產品碼失敗 13 項 |
+| `pytest tests/full_v1/application/test_threads.py tests/full_v1_interaction` | 修正後，本機 | 920 項通過，退出碼 0 |
+| `python3 scripts/validate_repository.py` | 修正後，本機 | 退出碼 0 |
+| `pytest tests --ignore=tests/db`，完整 | 本機 | **沒有完成**，到 590 秒上限中止，退出碼 124。以 PR 的 Repository validation 為準 |
+
+### 模擬與未執行的範圍
+
+| 範圍 | 狀態 |
+| --- | --- |
+| 正式 `Application`、`ThreadRuntime`、migration 與 PostgreSQL 16 | 已執行，資料庫是拋棄式 |
+| 三種瀏覽器引擎與單指觸控 | 模擬，不是實體手機 |
+| 登入、收件匣認領、供應商、PBX 與連線中斷 | 替身 |
+| 實體手機、輔助科技、真實渠道、實際通話、正式環境與 Google 設計審查 | **未執行**，由原卡 `VOICE-E2E-TRAVEL-01` 驗收 |
+
+### 仍存在的限制
+
+- 真實收件匣沒有認領紀錄時，接手為 403，頁面會登出。這是伺服器的拒絕，沒有改成衝突。
+- 租約停在 `AI_RESUME_PENDING` 而續辦沒有完成時，頁面沒有恢復 AI 的入口。先前按交還也只會得到 409。
+- [時間線消費契約](../../../specs/full_v1/application/timeline.md)仍寫接手可由 `AI_ACTIVE` 直接成立，也仍寫 `/v1/context`
+  沒有 `actor_id`，都與正式程式不符。該檔不在本卡範圍，需另行更正。
+
 ## 窄螢幕觸控與連點（DEV-65）
+
+本節是 DEV-65 當時的結果，保留原文。三個缺陷與 TOUCH-LATE、TOUCH-AGAIN 的內容已由 DEV-66 更新。
 
 - 三種瀏覽器在 320×568 的觸控環境，都能只用觸控完成接手、回覆、轉接查核與交還。
 - 轉接受理後回應中斷，連點四下只有一筆轉接，供應商替身只受理一次。以原鍵查到結果之前，畫面沒有顯示成功。
@@ -545,7 +639,7 @@ NEG-01 至 NEG-04 在基準的失敗全部是焦點掉到 `body`。不重複寫�
 
 焦點樣式除了核對計算樣式，還比較有無樣式時的畫面像素，並以拿掉樣式後量到 0 個變動像素作反向驗證。
 
-三套 Node 測試（DEV-63 為 164 項通過、0 失敗、0 略過）由
+三套 Node 測試（DEV-63 為 164 項，DEV-66 為 168 項通過、0 失敗、0 略過）由
 [test_client.py](../../../tests/full_v1_interaction/test_client.py) 的 `test_node_suite` 執行，任一失敗、略過或
 沒有收集到案例都使 pytest 失敗。同檔的 `test_browser_fixture_matches_projection` 以正式的
 `project_workbench_timeline()` 逐層核對合成 timeline 的欄位。
