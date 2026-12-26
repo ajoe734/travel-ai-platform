@@ -5,6 +5,7 @@
 - 父卡 `CI-FAST-THEN-FULL-20261227` 的兩項前置依賴（`CI-DEDUPE-PUSH-PR-20261227`、`CI-FULL-GATE-DISPATCHER-20261227`）均已 `done` 且合併至 `origin/dev`。最新唯讀覆核時間：`2026-12-26T20:38:25Z`，基線 `origin/dev`：`8f7fbffade90bc0c053c2eb570c1b0ef26b586ca`。
   1. **卡點 1（硬前提，已解除）**：原現役派工器 PID `1462802` 於 `2026-12-26T19:41:19Z` 因 `worker changed during activation` 安全回滾後，主機已於 `2026-12-26T20:12:06.971214+00:00` 完成換版；目前唯一執行中的 `supervisor_runtime.py` 行程 PID `1767416` 已載入 `orchestrator-8817d0f51423e85b2d7dee305d22cb49b625bc70`（含 PR #543 合併提交 `8817d0f51423e85b2d7dee305d22cb49b625bc70`），心跳持續推進至 `2026-12-26T20:38:24Z` 且已實際派工。
   2. **卡點 2（仍未解除，唯一剩餘卡點）**：重疊 `write_scopes` 之子開發卡 `CI-FAST-THEN-FULL-20261227-DEV`（[PR #546](https://github.com/ajoe734/travel-ai-platform/pull/546)，owner `Claude`，reviewer `Codex`）仍為 `in_progress`。最新候選已推至 `6b2c1034a627d872965b1e86f1f52868f2f72986`，但尚未重新交審、尚未獲 `Codex` 同版核准、尚未完成全部 hosted 檢查與合併至 `origin/dev`。在 PR #546 合併前，**不得**提前解除母卡 `CI-FAST-THEN-FULL-20261227` 或平行修改 `scripts/ci_select_tests.py`、`tests/ci/test_ci_select_tests.py`。
+     - **2026-12-26T20:47Z 補記**：PR #546 run `52003627036`（PR 合併結果）三項 jobs 現均已完成並 `SUCCESS`，但 PR #546 仍 `OPEN` 未合併，且 `CI-FAST-THEN-FULL-20261227-DEV` 於 `2026-12-26T20:46:38Z` 遭 `Codex` 第二輪審查退回 `in_progress`，故卡點 2 仍未解除。
 - **原稿接回與推送能力紀錄**：
   - 歷史限制（保留）：原 `Antigravity2` 執行環境位於隔離 `HOME=/home/hsinping_hung_cctech_support_com/.gemini-agy2`，缺少 Git credential helper、SSH key 與 `gh` 登入，導致先前本地提交 `56c730e303f8abc475132772abd6ce8d8e44a396` 無法非互動推送或建立 PR，遂改以 `blocker` 落盤。
   - 本輪接回：`Antigravity` 在分支 `antigravity/ci-fast-then-full-20261227-unblock-manual-unblock` 以 fast-forward 保留原提交 `56c730e303f8abc475132772abd6ce8d8e44a396` 祖先（無 reset、無 rebase、無 force push），確認 `origin/dev` 已在祖先鏈上；並已實測 `gh auth status`（帳號 `ajoe734`，具 `repo`、`workflow` scope）與 `git push --dry-run origin HEAD:refs/heads/antigravity/ci-fast-then-full-20261227-unblock-manual-unblock` 成功，具備實際推送與開 PR 能力。
@@ -43,25 +44,34 @@ Worker 依規定未自行切換 `.artifacts/releases/active`、未呼叫 `releas
 - 任務：`CI-FAST-THEN-FULL-20261227-DEV`（owner `Claude`，reviewer `Codex`，[PR #546](https://github.com/ajoe734/travel-ai-platform/pull/546)）
 - 範圍重疊：`write_scopes` 為 `scripts/ci_select_tests.py` 與 `tests/ci/test_ci_select_tests.py`，與父卡 `CI-FAST-THEN-FULL-20261227` 的 `scripts/`、`tests/ci/` 重疊。本解阻卡未修改該兩檔，不與 `Claude` 產生寫入衝突。
 
-### 候選演進與退修／檢查現況（`2026-12-26T20:38:25Z`）
+### 候選演進與退修／檢查現況（`2026-12-26T20:38:25Z` 快照，附 `2026-12-26T20:47Z` 補記）
 
-| 候選 SHA | 狀態／事件 | 驗證／審查證據 |
-| --- | --- | --- |
-| `b28b9c77d1040dd66410185eef3dd726d0be241b` | `2026-12-26T19:45:26Z` 遭 `Codex` 首輪審查退修（`reopen`） | hosted run `51994022399` 三項通過；退修三項可重現漏選：(1) 根目錄及萬用樣式 `Path(".").rglob("*.md")`、`glob.glob("**/*.md", recursive=True)`；(2) 多參數常數路徑 `Path("docs", "guide.md").read_text()` 且於隔離區被靜默略過；(3) 單段常數模組動態匯入 `importlib.import_module("helper")`（並需同測 `__import__`） |
-| `56c2cc259259155e2a37b3a54c7341fcd58c91d9` | `2026-12-26T20:01:46Z` `progress` | 修正上述三項漏選（根目錄列舉、常數組路徑、常數模組名稱），`tests/ci` 本機 137 件通過 |
-| `6b2c1034a627d872965b1e86f1f52868f2f72986`（目前 PR #546 head） | `2026-12-26T20:26:20Z` `progress`；任務仍為 `in_progress`（`candidate_sha: null`、`reviewed_sha: null`、`ci_status: null`、`merge_sha: null`） | 另補列舉函式別名與常數組字串路徑漏選，`tests/ci` 本機 154 件通過；`Claude` 正執行 6 組選案對照與 20 項變異檢查（隔離複本） |
+| PR head SHA | PR 合併結果、實際檢出 SHA 與 job 來源（`AI_COLLABORATION_GUIDE.md` §5） | 狀態／事件 | 驗證／審查證據 |
+| --- | --- | --- | --- |
+| `b28b9c77d1040dd66410185eef3dd726d0be241b` | `PR 合併結果`（run `51994022399`，`event: "pull_request"`，非直接檢出 head）；PR head：`b28b9c77d1040dd66410185eef3dd726d0be241b`；實際檢出 SHA：`b2c9ae13e55baa3f08726db721c2494f9c226b4d`；job 來源：run `51994022399` `validate` job `160758600929` 日誌 `git log -1 --format=%H`（由 `Codex` 審查 `97cf40b870b6e96d7778f0215179849f4038b143` 查證） | `2026-12-26T19:45:26Z` 遭 `Codex` 首輪審查退修（`reopen`） | hosted run `51994022399`（PR 合併結果）三項通過；退修三項可重現漏選：(1) 根目錄及萬用樣式 `Path(".").rglob("*.md")`、`glob.glob("**/*.md", recursive=True)`；(2) 多參數常數路徑 `Path("docs", "guide.md").read_text()` 且於隔離區被靜默略過；(3) 單段常數模組動態匯入 `importlib.import_module("helper")`（並需同測 `__import__`） |
+| `56c2cc259259155e2a37b3a54c7341fcd58c91d9` | 不適用（僅本機 `tests/ci` 137 件通過，未引用 hosted run） | `2026-12-26T20:01:46Z` `progress` | 修正上述三項漏選（根目錄列舉、常數組路徑、常數模組名稱），`tests/ci` 本機 137 件通過 |
+| `6b2c1034a627d872965b1e86f1f52868f2f72986`（目前 PR #546 head） | `PR 合併結果`（run `52003627036`，`event: "pull_request"`，非直接檢出 head）；PR head：`6b2c1034a627d872965b1e86f1f52868f2f72986`；實際檢出 SHA：`1857179408fb97f6c9c58ef78eed1c8410f5c3c9`；job 來源：run `52003627036` `validate` job `160789520695` 日誌 `git log -1 --format=%H`（由 `Codex` 審查 `97cf40b870b6e96d7778f0215179849f4038b143` 查證） | `2026-12-26T20:38:25Z` 快照：`2026-12-26T20:26:20Z` `progress`；任務仍為 `in_progress`（`candidate_sha: null`、`reviewed_sha: null`、`ci_status: null`、`merge_sha: null`）。`2026-12-26T20:47Z` 補記：`2026-12-26T20:46:38Z` 遭 `Codex` 第二輪審查退回 `in_progress` | `2026-12-26T20:38:25Z` 快照：另補列舉函式別名與常數組字串路徑漏選，`tests/ci` 本機 154 件通過；`Claude` 正執行 6 組選案對照與 20 項變異檢查（隔離複本）。`2026-12-26T20:47Z` 補記：run `52003627036`（PR 合併結果）三項現均 `COMPLETED` / `SUCCESS`，PR #546 仍 `OPEN` 未合併；`Codex` 二輪審查確認首輪三項回歸通過，另指出 3 種漏選（動態 `format`/`replace` 模組名、含空格路徑常數、裝飾器定義時求值跨檔依賴） |
 
 ### PR #546 與 hosted run `52003627036` 即時狀態（`2026-12-26T20:38:25Z`）
 
 - PR 狀態：`OPEN`、`mergedAt: null`、`mergeStateStatus: "UNSTABLE"`、`reviewDecision: ""`、`reviews: []`、`headRefOid: "6b2c1034a627d872965b1e86f1f52868f2f72986"`。
-- Hosted [run 52003627036](https://github.com/ajoe734/travel-ai-platform/actions/runs/52003627036)（`Repository validation`，`event: "pull_request"`，PR 合併結果，對應 `headSha: "6b2c1034a627d872965b1e86f1f52868f2f72986"`，`status: "in_progress"`）：
-  - `db-migration-lifecycle`：`COMPLETED` / `SUCCESS`（`2026-12-26T20:24:22Z` → `2026-12-26T20:24:51Z`）
-  - `db-repository-tests`：`COMPLETED` / `SUCCESS`（`2026-12-26T20:23:52Z` → `2026-12-26T20:36:00Z`）
-  - `validate`：`IN_PROGRESS`（`2026-12-26T20:24:18Z` 啟動，目前步驟 `ENG-09 secret hygiene and unit regression`）
+- Hosted [run 52003627036](https://github.com/ajoe734/travel-ai-platform/actions/runs/52003627036)（`Repository validation`，`event: "pull_request"`，**PR 合併結果**，非直接檢出 head；`PR head SHA: 6b2c1034a627d872965b1e86f1f52868f2f72986`；`實際檢出 SHA: 1857179408fb97f6c9c58ef78eed1c8410f5c3c9`；`job 來源`：run `52003627036` `validate` job `160789520695` 日誌 `git log -1 --format=%H`，由 `Codex` 審查 `97cf40b870b6e96d7778f0215179849f4038b143` 查證；`status: "in_progress"`）：
+  - `db-migration-lifecycle`（job `160789520776`）：`COMPLETED` / `SUCCESS`（`2026-12-26T20:24:22Z` → `2026-12-26T20:24:51Z`）
+  - `db-repository-tests`（job `160789520540`）：`COMPLETED` / `SUCCESS`（`2026-12-26T20:23:52Z` → `2026-12-26T20:36:00Z`）
+  - `validate`（job `160789520695`）：`IN_PROGRESS`（`2026-12-26T20:24:18Z` 啟動，目前步驟 `ENG-09 secret hygiene and unit regression`）
+
+#### 後續覆核補記（`2026-12-26T20:47Z`）
+
+- `gh pr view 546`（GraphQL）覆核：`state: "OPEN"`、`mergedAt: null`、`mergeStateStatus: "CLEAN"`、`headRefOid: "6b2c1034a627d872965b1e86f1f52868f2f72986"`、`updatedAt: "2026-12-26T20:44:39Z"`。
+- Hosted run `52003627036`（**PR 合併結果**，非直接檢出 head；`PR head SHA: 6b2c1034a627d872965b1e86f1f52868f2f72986`；`實際檢出 SHA: 1857179408fb97f6c9c58ef78eed1c8410f5c3c9`；`job 來源`：run `52003627036` `validate` job `160789520695` 日誌 `git log -1 --format=%H`，沿用 `Codex` 審查 `97cf40b870b6e96d7778f0215179849f4038b143` 查證值）三項 jobs 現均為 `COMPLETED` / `SUCCESS`：
+  - `db-migration-lifecycle`（job `160789520776`）：`2026-12-26T20:24:22Z` → `2026-12-26T20:24:51Z`
+  - `db-repository-tests`（job `160789520540`）：`2026-12-26T20:23:52Z` → `2026-12-26T20:36:00Z`
+  - `validate`（job `160789520695`）：`2026-12-26T20:24:18Z` → `2026-12-26T20:40:03Z`
+- `ai-status.sh show CI-FAST-THEN-FULL-20261227-DEV` 覆核：`6b2c1034a627d872965b1e86f1f52868f2f72986` 已於 `2026-12-26T20:46:38Z` 遭 `Codex` 第二輪審查退回 `in_progress`，尚未合併。
 
 ### PR #546 尚缺事項
 
-1. `Claude` 讀完 6 組選案對照、20 項變異檢查（隔離複本）與 run `52003627036` 的 `validate` 結果，更新 PR #546 驗收表（逐項列出退修反例前後對照）。
+1. run `52003627036`（PR 合併結果）三項已成功，但 `Codex` 第二輪審查指出新三項漏選（動態 `format`/`replace` 模組名、含空格路徑常數、裝飾器定義時求值跨檔依賴），尚待 `Claude` 修正、補最小回歸並更新 PR #546 驗收表。
 2. 以 `6b2c1034a627d872965b1e86f1f52868f2f72986`（或後續新修版本）正式 `handoff` 給 `Codex`。
 3. `Codex` 對該候選 SHA 完成獨立複審與核准（`approve`）。
 4. 同 SHA 必要完整檢查全數 `SUCCESS`（派工器依 `#543` 新閘門驗證）。
@@ -76,7 +86,8 @@ Worker 依規定未自行切換 `.artifacts/releases/active`、未呼叫 `releas
 | Diagnose why the dependency-ready parent remains blocked | `.artifacts/releases/active`、`.artifacts/orchestrator-release.json`、`.artifacts/.orchestrator/release-lifecycle.jsonl`、`.orchestrator/supervisor.pid`、`.orchestrator/state-digest.json`、`~/.local/state/development-supervisor/runtime-release.json`、`ai-status.sh show`、PR #546 與 run `52003627036` | 卡點 1 由回滾（PID `1462802` / `42bd8fa5...`）更新為已載入並推進（PID `1767416` / `8817d0f5...`）；卡點 2 維持未解除（PR #546 最新 `6b2c1034...` 尚未交審／複審／合併） | `readlink -f`、`ps -eo`、`git merge-base --is-ancestor`、`ai-status.sh show`、`gh pr view 546`、`gh run view 52003627036` 均唯讀執行成功；覆核時間 `2026-12-26T20:38:25Z`，基線 `origin/dev` `8f7fbffade90bc0c053c2eb570c1b0ef26b586ca` | PR #546 的 `validate` job 與選案對照／變異檢查仍在進行中，未標記通過；未另查 `journalctl` 系統日誌 |
 | Make only the task-scoped change needed to unblock or document the remaining blocker | 僅更新 `support/unblock/CI-FAST-THEN-FULL-20261227/CI-FAST-THEN-FULL-20261227-UNBLOCK-MANUAL-UNBLOCK.md` | 不適用（純文件更新，保留原稿 `56c730e303f8abc475132772abd6ce8d8e44a396` 祖先與歷史回滾紀錄） | 差異檢查、`scripts/validate_repository.py`、`scripts/check_secret_hygiene.py` 詳見下節「靜態驗證與正式提交檢查紀錄」 | 未切換 release、未重啟派工器、未修改選案器／產品碼／workflow／指南 |
 | Produce task-scoped commit/push/PR evidence for any canonical change | 分支 `antigravity/ci-fast-then-full-20261227-unblock-manual-unblock`（祖先含 `56c730e303f8abc475132772abd6ce8d8e44a396` 與 `origin/dev`） | 舊環境 `Antigravity2` 因隔離 `HOME` 無法推送（exit `128`）→ 本環境 `Antigravity` 已驗證 `gh auth status`（`ajoe734`）與 `git push --dry-run` 成功 | 提交後執行普通 non-force `git push`、對 `dev` 建立 PR 並核對本機／遠端／PR head SHA 一致，再以 `handoff` 交 `Codex` 獨審；完整 `CANDIDATE_SHA` 與 PR URL 見 `ai-status.sh show CI-FAST-THEN-FULL-20261227-UNBLOCK-MANUAL-UNBLOCK` | 本文件撰寫當下 hosted CI 與 `Codex` 獨審尚未完成（交審後為 pending，由 GitHub bus 收錄） |
-| Update the parent task with the concrete unblocked next step | 遵循單任務寫入保護，不跨卡改寫母卡 `CI-FAST-THEN-FULL-20261227`；將解除狀態、維持 `blocked` 警示與 5 項接回步驟寫入本檔下節 | 不適用（遵循單卡寫入邊界） | 參見下節「母卡解除阻塞條件與具體接回步驟」；`ai_status.py` 第 1276–1345 行與 `transition_after_merge` 行為已唯讀核對 | PR #546 合併前母卡必須維持 `blocked`（整合本卡時須帶 `PARENT_STATUS=blocked`、`PARENT_WAITING_FOR=Claude`） |
+| `Codex` 審查 `97cf40b870b6e96d7778f0215179849f4038b143` 退修（第 50、57 行缺 PR 合併結果／實際檢出 SHA／job 來源；`transition_after_merge` 參數須顯式傳入） | `AI_COLLABORATION_GUIDE.md` §5、`tools/development-orchestrator/bin/ai_status.py`（`transition_after_merge` 第 753 行、`unblock_parent_resolution_fields` 第 1260–1294 行）與本文件 | `97cf40b8...` 原表與第 57 行區塊引用 PR #546 hosted 結果只列 head，缺實際檢出 SHA `b2c9ae13e55baa3f08726db721c2494f9c226b4d`／`1857179408fb97f6c9c58ef78eed1c8410f5c3c9` 與 job 來源 → 新候選已於原表與第 57 行區塊並列 PR 合併結果、head、實際檢出 SHA 與 job 來源，保留 `2026-12-26T20:38:25Z` 快照與 `2026-12-26T20:47Z` 補記，並明示文件警示不會自動寫入狀態 | `ai-status.sh show`、`gh pr view 546`（GraphQL）、`grep` 查核 `ai_status.py`；本機 `git diff --check`、`python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 均 exit `0` | 本輪 `2026-12-26T20:47:43Z` 呼叫 GitHub REST API（`gh run view`）遇 HTTP 403 rate limit，故兩筆實際檢出 SHA 明確標註沿用 `Codex` 審查 `97cf40b870b6e96d7778f0215179849f4038b143` 自 `validate` 日誌 `git log -1 --format=%H` 查得之值，未重抓 REST 日誌；新候選 hosted CI 與複審為 pending |
+| Update the parent task with the concrete unblocked next step | 遵循單任務寫入保護，不跨卡改寫母卡 `CI-FAST-THEN-FULL-20261227`；將解除狀態、維持 `blocked` 警示與 5 項接回步驟寫入本檔下節 | 不適用（遵循單卡寫入邊界） | 參見下節「母卡解除阻塞條件與具體接回步驟」；`ai_status.py` 的 `transition_after_merge`（第 753 行）與 `unblock_parent_resolution_fields`（第 1260–1294 行）已唯讀核對 | PR #546 合併前母卡必須維持 `blocked`；**文件警示不會自動寫入狀態**，整合本卡時須由執行 `transition_after_merge` 的流程顯式帶入 `PARENT_STATUS=blocked`、`PARENT_WAITING_FOR=Claude` 與 `PARENT_NEXT` |
 
 ## 靜態驗證與正式提交檢查紀錄
 
@@ -85,7 +96,7 @@ Worker 依規定未自行切換 `.artifacts/releases/active`、未呼叫 `releas
 - `git diff --check`：exit `0`（無空白／衝突標記問題；暫存後另以 `git diff --cached --check` 覆核）。
 - `python3 scripts/validate_repository.py`：exit `0`（`Repository checks: passed`，12 原檔、1612 連結、5 JavaScript scripts）。
 - `python3 scripts/check_secret_hygiene.py`：exit `0`（`secret hygiene passed`）。
-- 正式提交與祖先檢查：`git merge-base --is-ancestor 56c730e303f8abc475132772abd6ce8d8e44a396 HEAD`、`git merge-base --is-ancestor origin/dev HEAD`、`git diff --name-only origin/dev...HEAD`（僅本文件）、提交 trailers（`LLM-Agent: Antigravity`、`Task-ID: CI-FAST-THEN-FULL-20261227-UNBLOCK-MANUAL-UNBLOCK`、`Reviewer: Codex`）。實際退出碼與輸出附於 `handoff` 摘要與 PR 說明。
+- 正式提交與祖先檢查：`git merge-base --is-ancestor 97cf40b870b6e96d7778f0215179849f4038b143 HEAD`、`git merge-base --is-ancestor 56c730e303f8abc475132772abd6ce8d8e44a396 HEAD`、`git merge-base --is-ancestor origin/dev HEAD`、`git diff --name-only origin/dev...HEAD`（僅本文件）、提交 trailers（`LLM-Agent: Antigravity`、`Task-ID: CI-FAST-THEN-FULL-20261227-UNBLOCK-MANUAL-UNBLOCK`、`Reviewer: Codex`）。實際退出碼與輸出附於 `handoff` 摘要與 PR 說明。
 
 ## 母卡解除阻塞條件與具體接回步驟
 
@@ -97,9 +108,10 @@ Worker 依規定未自行切換 `.artifacts/releases/active`、未呼叫 `releas
    - `git merge-base --is-ancestor 8817d0f51423e85b2d7dee305d22cb49b625bc70 8817d0f51423e85b2d7dee305d22cb49b625bc70` 退出碼 `0`。
    - `~/.local/state/development-supervisor/runtime-release.json` 顯示 `included: true`、`heartbeat_advancing: true`。
 2. **`CI-FAST-THEN-FULL-20261227-DEV`（PR #546）已合併至 `origin/dev`**：**尚未成立**
-   - 最新候選 `6b2c1034a627d872965b1e86f1f52868f2f72986` 尚在 `in_progress`（run `52003627036` 的 `validate` 執行中），尚未完成複審、核准與合併。
+   - `2026-12-26T20:38:25Z` 快照：最新候選 `6b2c1034a627d872965b1e86f1f52868f2f72986` 尚在 `in_progress`（run `52003627036` 的 `validate` 執行中），尚未完成複審、核准與合併。
+   - `2026-12-26T20:47Z` 補記：run `52003627036`（PR 合併結果）三項 jobs 現均 `COMPLETED` / `SUCCESS`，但 PR #546 仍 `OPEN` 未合併，且 `Codex` 第二輪審查於 `2026-12-26T20:46:38Z` 將 `CI-FAST-THEN-FULL-20261227-DEV` 退回 `in_progress`。
 
-> **整合處置警示**：`tools/development-orchestrator/bin/ai_status.py` 的 `unblock_parent_resolution_fields`（第 1276–1278 行）在 unblock helper 合併且未指定 `PARENT_STATUS`／`resolved_parent_status` 時，預設會將母卡狀態改為 `todo`。因條件 2 尚未成立，**整合本解阻卡時必須明確保留母卡為 `blocked`（`PARENT_STATUS=blocked`、`PARENT_WAITING_FOR=Claude`）**，待 PR #546 合併至 `origin/dev` 並轉 `done` 後，才由 Supervisor 恢復母卡為 `in_progress`／`todo`。
+> **整合處置警示**：`tools/development-orchestrator/bin/ai_status.py` 的 `transition_after_merge`（第 753 行）與 `unblock_parent_resolution_fields`（第 1260–1294 行）在 unblock helper 合併且未指定 `PARENT_STATUS`／`resolved_parent_status` 時，預設會將母卡狀態改為 `todo`。**本文件警示不會自動寫入機器狀態**；因條件 2 尚未成立、母卡仍 `blocked` 等 `Claude`，整合本解阻卡時**必須由執行 `transition_after_merge` 的流程顯式帶入 `PARENT_STATUS=blocked`、`PARENT_WAITING_FOR=Claude` 與 `PARENT_NEXT`**（說明卡點 1 已解、卡點 2 PR #546 仍 `OPEN` 待 `Claude` 修正與 `Codex` 複審合併），待 PR #546 合併至 `origin/dev` 並轉 `done` 後，才由 Supervisor 恢復母卡為 `in_progress`／`todo`。
 
 ### 條件 2 成立後給母卡 owner `Antigravity` 的具體接回步驟
 
