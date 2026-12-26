@@ -21,11 +21,39 @@
 | POST bookings/{新工作}/confirm、approve | 送回 challenge 的 id、revision、payload_hash 和 option。旅客 confirm 選 accept，商家 approve 選 approve。nonce 只放 X-Approval-Nonce。組合僅有旅客對整版同意，按分項核實合成供應，沒有商家批准捷徑。 |
 | POST journeys/{初始工作}/text、call、end、complain | 依序使用 message、空物件、session_id、以及 message 加 category 和 expectation。文字與語音是合成來訊。接管與交還沿用 workbench 工作命令。 |
 | POST journeys/{初始工作}/refund | 商家提供 order_id 與 payment_id，僅合成原單在報價有效期內可試算全退。回 preview_id、amount、currency 及 WAITING_CONSENT。 |
-| POST refunds/{preview_id}/challenge、confirm | 僅旅客。取空物件挑戰後按上述 confirm 格式核對。ACCEPTED 只表示收到同意。售後服務另核對餘額、政策及原收款。成功退款、結算沖回、通知及客訴各有狀態。 |
+| GET decisions | 商家。待決定的訂位與退款，依期限排序，每筆有 kind、id、reason、amount、currency、expires_at。見「商家決定」。 |
+| POST refunds/{preview_id}/challenge、decide | 商家，只適用超出自動退款上限的試算，見「商家決定」。其他試算為 403。 |
+| POST refunds/{preview_id}/challenge、confirm | 旅客。須商家決定的試算，在商家同意前為 409。取空物件挑戰後按上述 confirm 格式核對。ACCEPTED 只表示收到同意。售後服務另核對餘額、政策及原收款。成功退款、結算沖回、通知及客訴各有狀態。 |
 | GET metrics、support、onboarding | 據點四軸指標、復原責任與啟用進度。onboarding 可帶 channel。服務改版經原工作台送審，tick 連結草稿版本至改善提案，未觀察時不得宣稱成效。 |
 
+### 商家決定（VOICE-E2E-TRAVEL-01-DEV-71）
+
+工作台的「必要處理事項」只處理兩種既有決策，沒有另建核准流程。
+
+| 項目 | 訂位 | 退款 |
+|---|---|---|
+| 既有決策 | `BOOKING_APPROVAL`，旅客同意報價後建立 | `AFTERCARE_EXCEPTION`，試算超出自動上限、預算或政策矛盾時建立 |
+| 識別 | 工作識別 | 試算識別 |
+| 讀取 | POST bookings/{work}/challenge | POST refunds/{preview}/challenge |
+| 送出 | POST bookings/{work}/approve | POST refunds/{preview}/decide |
+| 選項 | `approve` | `APPROVE_EXCEPTION`、`KEEP_ORIGINAL` |
+| 成立之後 | 建立一筆訂位任務，由 worker 送出並查核 | 同意後仍須旅客確認，再由售後服務重新核對並執行 |
+
+- 商家的 challenge 回傳 reason、evidence_summary、impact、amount、currency、expires_at、options、work_status 與 status，
+  全部取自批准綁定的內容。金額是最小單位。
+- status 為 `PENDING`、`APPROVED`、`REJECTED`、`EXPIRED`、`CHANGED`、`REVOKED` 或 `SUPERSEDED`。`CHANGED` 表示需求、負責人、
+  訂單、付款或政策已和送審內容不同。不能決定時照樣回 200 並說明狀態，送出則為 409，不寫入。
+- can_decide 只有店長為 true。其他成員送出為 403。
+- 送出內容固定為 id、revision、payload_hash、option，加上 `X-Approval-Nonce` 與 `Idempotency-Key`。原鍵原內容取回原收據，
+  換鍵重送或兩個畫面同時送出只有一筆成立，其餘 409。
+- 訂位只有核准一個選項。不核准就不送出，期限到後失效。旅客原有的取消流程不變。
+- 商家撤回同意或失去店長權限後，尚未送出的退款不會執行。
+- 沒有組裝案件服務的入口，GET decisions 為 422 `CAPABILITY_UNAVAILABLE`，不回空清單。
+- 隔離環境以 `FV1_DEV_REFUND_LIMIT` 設定自動退款上限（最小單位），只能調低。未設定時全額自動核准，與先前相同。serve 與 tick
+  須用同一個值。
+
 無視覺控制器以初始工作開啟 quote、conversation、voice、aftercare 群組。以新工作開啟
-traveler 或 decision，旅客確認退款改用 preview_id 及 `query.purpose=refund`。
+traveler 或 decision，退款改用 preview_id 及 `query.purpose=refund`。待決定清單用 decisions。
 package、plan、outcomes 可查案件與結果。RECEIVED 僅代表 API 受理，重新讀取工作取得查核狀態。
 合成單項確認通知是額外通知，必要通知仍依 completion contract 判定。旅行社組合詢價完成僅代表
 逐段供應已核實，不代表已付款、已出團或整案結案。
