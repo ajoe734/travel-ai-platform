@@ -35,10 +35,12 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
+import threading
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -3525,6 +3527,60 @@ def commit_document_index_reconcile_result(
     return result
 
 
+_INDEX_CHANGE_COORDINATOR_LOCK = threading.RLock()
+_DEFAULT_INDEX_CHANGE_COORDINATOR: Callable[[Any, Any, dict[str, Any]], Any] | None = None
+
+
+def configure_index_change_coordinator(
+    coordinator: Callable[[Any, Any, dict[str, Any]], Any] | None,
+) -> Callable[[Any, Any, dict[str, Any]], Any] | None:
+    """設定全域預設的索引變動協作器（``(session, scope, result) -> Any``），並回傳前一個設定值。"""
+    global _DEFAULT_INDEX_CHANGE_COORDINATOR
+    if coordinator is not None and not callable(coordinator):
+        raise ValueError("index_change_coordinator 必須為可呼叫物件或 None")
+    with _INDEX_CHANGE_COORDINATOR_LOCK:
+        previous = _DEFAULT_INDEX_CHANGE_COORDINATOR
+        _DEFAULT_INDEX_CHANGE_COORDINATOR = coordinator
+        return previous
+
+
+def get_index_change_coordinator() -> Callable[[Any, Any, dict[str, Any]], Any] | None:
+    """取得目前設定的預設索引變動協作器。"""
+    with _INDEX_CHANGE_COORDINATOR_LOCK:
+        return _DEFAULT_INDEX_CHANGE_COORDINATOR
+
+
+@contextmanager
+def use_index_change_coordinator(
+    coordinator: Callable[[Any, Any, dict[str, Any]], Any] | None,
+) -> Iterator[Callable[[Any, Any, dict[str, Any]], Any] | None]:
+    """於目前執行範圍內暫時綁定索引變動協作器，離開時自動還原前一個設定。"""
+    previous = configure_index_change_coordinator(coordinator)
+    try:
+        yield coordinator
+    finally:
+        configure_index_change_coordinator(previous)
+
+
+def _validate_optional_index_change_hook(on_index_change: Callable[[dict[str, Any]], Any] | None) -> None:
+    if on_index_change is not None and not callable(on_index_change):
+        raise ValueError("on_index_change 必須為可呼叫物件")
+
+
+def _resolve_index_change_hook(
+    session: Any,
+    scope: Any,
+    on_index_change: Callable[[dict[str, Any]], Any] | None,
+) -> Callable[[dict[str, Any]], Any] | None:
+    _validate_optional_index_change_hook(on_index_change)
+    if on_index_change is not None:
+        return on_index_change
+    coordinator = get_index_change_coordinator()
+    if coordinator is None:
+        return None
+    return lambda event_result: coordinator(session, scope, dict(event_result))
+
+
 def _notify_index_change(hook: Callable[[dict[str, Any]], Any] | None, result: dict[str, Any]) -> dict[str, Any]:
     """狀態已提交後才通知。通知失敗不改變索引或撤回結果，只另列原因供呼叫端重試。"""
     if hook is None:
@@ -3548,9 +3604,12 @@ def reconcile_document_index(
     """三段式對帳遠端 RAGFlow 啟用狀態與來源版本證據；缺失、停用或漂移時禁止引用。
 
     ``on_index_change`` 只在本次對帳確認 ``INDEXED`` 並提交、連線已恢復 ``IDLE`` 後呼叫，
-    例如 ``question_bank.index_change_hook`` 執行增量更新與量測。重複對帳會重複通知，接收端須可重播。
+    例如 ``question_bank.index_change_hook`` 執行增量更新與量測。若未傳入 ``on_index_change``，
+    會在 TX2 提交且連線恢復 ``IDLE`` 後自動呼叫透過 ``configure_index_change_coordinator`` /
+    ``use_index_change_coordinator`` 設定的協作器。重複對帳會重複通知，接收端須可重播。
     """
     _require_session_command(session)
+    _validate_optional_index_change_hook(on_index_change)
     with session.command(scope) as ctx:
         plan = prepare_document_index_reconcile(
             ctx,
@@ -3568,9 +3627,10 @@ def reconcile_document_index(
         result = commit_document_index_reconcile_result(ctx, plan=plan, outcome=outcome)
     if outcome.provenance_mismatch:
         raise PermissionError("遠端 RAGFlow 回傳之 dataset_id 或 document_id 與紀錄不符")
-    if result["index_state"] == "INDEXED" and on_index_change is not None:
+    effective_hook = _resolve_index_change_hook(session, scope, on_index_change)
+    if result["index_state"] == "INDEXED" and effective_hook is not None:
         _assert_session_connection_idle(session)
-        return _notify_index_change(on_index_change, result)
+        return _notify_index_change(effective_hook, result)
     return result
 
 
@@ -4132,9 +4192,11 @@ def withdraw_source_document(
     """三段式撤回：TX1 立即提交阻擋檢索 → 交易外嚴格對帳與刪除 → TX2 複核身分回寫回執。
 
     ``on_index_change`` 在撤回提交且連線恢復 ``IDLE`` 後呼叫，例如
-    ``question_bank.index_change_hook`` 執行增量更新與量測；不論遠端刪除是否已完成，檢索都已被阻擋。
+    ``question_bank.index_change_hook`` 執行增量更新與量測；若未傳入 ``on_index_change``，
+    會自動呼叫已設定的預設協作器。不論遠端刪除是否已完成，檢索都已被阻擋。
     """
     _require_session_command(session)
+    _validate_optional_index_change_hook(on_index_change)
     with session.command(scope) as ctx:
         plan = prepare_source_document_withdrawal(
             ctx,
@@ -4146,9 +4208,10 @@ def withdraw_source_document(
             withdraw_governance=withdraw_governance,
         )
     if plan.action == "ALREADY_DELETED":
-        if on_index_change is not None:
+        effective_hook = _resolve_index_change_hook(session, scope, on_index_change)
+        if effective_hook is not None:
             _assert_session_connection_idle(session)
-        return _notify_index_change(on_index_change, {
+        return _notify_index_change(effective_hook, {
             "source_id": plan.source_id,
             "revision": plan.revision,
             "dataset_id": plan.dataset_id,
@@ -4171,9 +4234,69 @@ def withdraw_source_document(
             audit_action="RAGFLOW_DOC_WITHDRAW",
             include_revoked=True,
         )
-    if on_index_change is not None:
+    effective_hook = _resolve_index_change_hook(session, scope, on_index_change)
+    if effective_hook is not None:
         _assert_session_connection_idle(session)
-    return _notify_index_change(on_index_change, result)
+    return _notify_index_change(effective_hook, result)
+
+
+def replay_document_index_change(
+    session: Any,
+    scope: Any,
+    *,
+    source_id: str,
+    revision: int,
+    on_index_change: Callable[[dict[str, Any]], Any] | None = None,
+) -> dict[str, Any]:
+    """針對已完成索引或已撤回之來源，於交易外安全重播索引變動通知（預設使用已設定協作器）。"""
+    _require_session_command(session)
+    _validate_optional_index_change_hook(on_index_change)
+    _assert_session_connection_idle(session)
+    clean_source_id = _require_uuid(source_id, "source_id")
+    if type(revision) is not int or revision < 1:
+        raise ValueError("revision 必須為正整數")
+    with session.command(scope) as ctx:
+        ctx.require("MANAGER")
+        row = ctx.conn.execute(
+            """
+            SELECT index_state, revoked_at
+            FROM ragflow_document_sync
+            WHERE tenant_id = %s AND source_id = %s AND revision = %s
+            """,
+            (ctx.tenant, clean_source_id, revision),
+        ).fetchone()
+        if not row:
+            raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
+        index_state, revoked_at = row
+    _assert_session_connection_idle(session)
+    if index_state not in ("INDEXED", "WITHDRAW_PENDING", "DELETED") and revoked_at is None:
+        return {
+            "source_id": clean_source_id,
+            "revision": revision,
+            "index_state": index_state,
+            "index_change": None,
+            "status": "NOT_ELIGIBLE",
+            "retryable": False,
+        }
+    effective_hook = _resolve_index_change_hook(session, scope, on_index_change)
+    if effective_hook is None:
+        return {
+            "source_id": clean_source_id,
+            "revision": revision,
+            "index_state": index_state,
+            "index_change": None,
+            "status": "NO_COORDINATOR",
+            "retryable": False,
+        }
+    _assert_session_connection_idle(session)
+    return _notify_index_change(
+        effective_hook,
+        {
+            "source_id": clean_source_id,
+            "revision": revision,
+            "index_state": index_state,
+        },
+    )
 
 
 def retry_pending_delete(
@@ -4891,11 +5014,13 @@ __all__ = [
     "commit_document_index_reconcile_result",
     "commit_source_document_delete_result",
     "commit_source_document_sync_result",
+    "configure_index_change_coordinator",
     "create_ingestion_connector",
     "execute_deleted_document_reconcile_io",
     "execute_document_index_reconcile_io",
     "execute_source_document_delete_io",
     "execute_source_document_sync_io",
+    "get_index_change_coordinator",
     "knowledge_search",
     "list_indexed_sources",
     "list_tenant_datasets",
@@ -4908,8 +5033,10 @@ __all__ = [
     "reconcile_document_index",
     "reconcile_tenant_credential_refs",
     "register_tenant_dataset",
+    "replay_document_index_change",
     "retry_pending_delete",
     "rotate_tenant_credential_ref",
     "sync_source_document",
+    "use_index_change_coordinator",
     "withdraw_source_document",
 ]

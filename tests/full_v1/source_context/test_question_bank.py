@@ -64,6 +64,9 @@ class Database(unit._FakeDb):
             row = self.doc_syncs.get((tenant, source, revision))
             return unit._FakeCursor([(self.source_versions[(tenant, source, latest)]["usage"],
                                       bool(row and row["revoked_at"]))])
+        if norm.startswith("SELECT INDEX_STATE, REVOKED_AT FROM RAGFLOW_DOCUMENT_SYNC"):
+            row = self.doc_syncs.get(tuple(params))
+            return unit._FakeCursor([(row["index_state"], row["revoked_at"])] if row else [])
         if norm.startswith("SELECT CHANNEL, SERVICE_ID, LANGUAGE"):
             row = self.doc_syncs.get(tuple(params))
             return unit._FakeCursor([tuple(row[k] for k in (
@@ -1283,3 +1286,69 @@ def test_index_change_notification_rejects_non_idle_session_connection(store):
                 store.case._boundary(), transport=unit._SyncFakeTransport([])))
     assert not cb_already.called
     reset_idle()
+
+
+def test_configured_index_change_coordinator_runs_on_formal_reconcile_withdraw_and_replay(store):
+    source = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(source)
+
+    # 未設定協作器前 replay_document_index_change 對 PENDING 回 NOT_ELIGIBLE。
+    pending = sync.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
+    assert pending["status"] == "NOT_ELIGIBLE" and pending["index_change"] is None
+
+    # 非法 on_index_change 在任何 I/O 前即拒絕。
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.reconcile_document_index(
+            store.session, store.scope, source_id=source, revision=1, now=unit.BASE_TIME,
+            on_index_change="not-callable",
+            ingestion_connector=RagflowIngestionConnector(
+                store.case._boundary(), transport=unit._SyncFakeTransport([])))
+
+    calls = []
+    hook = store.hook()
+
+    def coordinator(session, scope, event_result):
+        assert session is store.session and scope is store.scope
+        assert store.db.info.transaction_status.name == "IDLE"
+        calls.append(dict(event_result))
+        return hook(event_result)
+
+    with sync.use_index_change_coordinator(coordinator):
+        # 正式 reconcile_document_index 未傳 on_index_change -> 自動呼叫協作器完成 FREEZE + MEASURE。
+        indexed = store.index(source)
+        assert indexed["index_state"] == "INDEXED"
+        assert indexed["index_change"]["status"] == "MEASURED"
+        assert indexed["index_change"]["refresh_status"] == "FROZEN"
+        assert len(calls) == 1
+
+        # 顯式傳入 on_index_change 會覆蓋預設協作器。
+        explicit_calls = []
+        override = store.index(source, on_index_change=lambda r: explicit_calls.append(r) or {"status": "OVERRIDE"})
+        assert override["index_change"] == {"status": "OVERRIDE"}
+        assert len(explicit_calls) == 1 and len(calls) == 1
+
+        # 正式 replay_document_index_change 未傳 on_index_change -> 自動重播協作器。
+        replayed = sync.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
+        assert replayed["index_change"]["status"] == "UNCHANGED"
+        assert len(calls) == 2
+
+        # 非 IDLE 交易狀態必須拒絕 replay_document_index_change。
+        store.db.in_transaction = True
+        store.db.info.transaction_status = unit._FakeTxStatus("INTRANS")
+        try:
+            with pytest.raises(RuntimeError, match="未提交資料庫交易"):
+                sync.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
+        finally:
+            store.db.in_transaction = False
+            store.db.info.transaction_status = unit._FakeTxStatus("IDLE")
+
+        # 正式 withdraw_source_document 未傳 on_index_change -> 自動呼叫協作器。
+        withdrawn = store.withdraw(source)
+        assert withdrawn["index_state"] == "WITHDRAW_PENDING"
+        assert withdrawn["index_change"]["status"] == "MEASURED"
+        assert len(calls) == 3
+
+        # 確認離開範圍後預設協作器已還原；replay 回 NO_COORDINATOR。
+    assert sync.get_index_change_coordinator() is None
+    no_coord = sync.replay_document_index_change(store.session, store.scope, source_id=source, revision=1)
+    assert no_coord["status"] == "NO_COORDINATOR" and no_coord["index_change"] is None

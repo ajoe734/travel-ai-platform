@@ -12,7 +12,8 @@
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 import csv
 from dataclasses import dataclass
 from hashlib import sha256
@@ -360,6 +361,7 @@ def load_vertical_business(
     *,
     channel: str,
     vertical_key: str | None = None,
+    source_id: str | None = None,
     topic_labels: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """從當前租戶的導入紀錄與權威業態設定讀取 ``question_bank`` 的 ``business`` 定義。"""
@@ -369,9 +371,19 @@ def load_vertical_business(
     if not revision or progress is None:
         raise ValueError("尚未建立導入紀錄")
     if vertical_key is None:
-        if len(progress.services) != 1:
-            raise ValueError("多業態導入須明確指定 vertical_key")
-        target_vertical = progress.services[0]
+        if len(progress.services) == 1:
+            target_vertical = progress.services[0]
+        else:
+            matched = None
+            if isinstance(source_id, str) and source_id.strip():
+                matched = next(
+                    (s.vertical for s in progress.sources if s.ref == source_id and s.vertical is not None),
+                    None,
+                )
+            if matched is not None and matched in progress.services:
+                target_vertical = matched
+            else:
+                raise ValueError("多業態導入須明確指定 vertical_key")
     else:
         if not isinstance(vertical_key, str) or vertical_key not in progress.services:
             raise ValueError("指定業態不屬於此導入渠道的服務範圍")
@@ -431,26 +443,39 @@ class OnboardingQuestionBank:
     instance_id: str | None = None
     clock: Callable[[], Any] | None = None
     topic_labels: Mapping[str, str] | None = None
+    retrieval_factory: Callable[[Any, Any, qb.BankScope], Any] | None = None
+    observe_factory: Callable[[Any, Any, qb.BankScope], Callable[[dict[str, Any]], dict[str, Any]]] | None = None
+    vertical_resolver: Callable[[Any, Mapping[str, Any]], str | None] | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.read_text):
             raise ValueError("read_text 必須為可呼叫物件")
         if not callable(self.author) or not callable(self.label):
             raise ValueError("author 與 label 必須為可呼叫物件")
+        if self.vertical_resolver is not None and not callable(self.vertical_resolver):
+            raise ValueError("vertical_resolver 必須為可呼叫物件")
         if self.author is self.label or self.author == self.label:
             raise ValueError("出題與標註須為兩次獨立判定")
         author_model = _distinct_model_name(self.author)
         label_model = _distinct_model_name(self.label)
         if author_model is not None and label_model is not None and author_model == label_model:
             raise ValueError("出題與標註須使用不同模型")
-        if self.observe is not None:
-            if self.retrieval is not None or self.judge is not None:
+        if self.observe is not None and self.observe_factory is not None:
+            raise ValueError("observe 與 observe_factory 不可同時提供")
+        has_observe = self.observe is not None or self.observe_factory is not None
+        if has_observe:
+            if self.retrieval is not None or self.retrieval_factory is not None or self.judge is not None:
                 raise ValueError("observe 與 retrieval/judge 不可同時提供")
-            if not callable(self.observe):
+            effective_observe = self.observe if self.observe is not None else self.observe_factory
+            if not callable(effective_observe):
                 raise ValueError("observe 必須為可呼叫物件")
         else:
-            if self.retrieval is None:
+            if self.retrieval is not None and self.retrieval_factory is not None:
+                raise ValueError("retrieval 與 retrieval_factory 不可同時提供")
+            if self.retrieval is None and self.retrieval_factory is None:
                 raise ValueError("必須注入 observe，或注入 retrieval 與 judge")
+            if self.retrieval_factory is not None and not callable(self.retrieval_factory):
+                raise ValueError("retrieval_factory 必須為可呼叫物件")
             effective_judge = self.label if self.judge is None else self.judge
             if not callable(effective_judge):
                 raise ValueError("judge 必須為可呼叫物件")
@@ -468,6 +493,139 @@ class OnboardingQuestionBank:
             engine=self.engine,
             require_pinned_engine=False,
         )
+
+    def _build_hook_for_context(
+        self,
+        session: Any,
+        scope: Any,
+        *,
+        business: dict[str, Any],
+        bank_scope: qb.BankScope,
+        run_id: Any = None,
+    ) -> Callable[[dict[str, Any]], Any]:
+        resolved_observe = (
+            self.observe_factory(session, scope, bank_scope)
+            if self.observe_factory is not None
+            else self.observe
+        )
+        resolved_retrieval = (
+            (lambda bs: self.retrieval_factory(session, scope, bs))
+            if self.retrieval_factory is not None
+            else self.retrieval
+        )
+        effective_judge = (
+            None
+            if resolved_observe is not None
+            else (self.label if self.judge is None else self.judge)
+        )
+        return qb.index_change_hook(
+            session,
+            scope,
+            business=business,
+            read_text=self.read_text,
+            author=self.author,
+            label=self.label,
+            observe=resolved_observe,
+            retrieval=resolved_retrieval,
+            judge=effective_judge,
+            run_id=run_id,
+            source_kind=self.source_kind,
+            engine=self.engine,
+            instance_id=self.instance_id,
+            clock=self.clock,
+        )
+
+    def handle_index_change(
+        self,
+        session: Any,
+        scope: Any,
+        result: Mapping[str, Any],
+        *,
+        channel: str | None = None,
+        vertical_key: str | None = None,
+        run_id: Any = None,
+    ) -> dict[str, Any]:
+        """處理來自正式 ``ragflow_sync`` 入口的索引／撤回／重播事件（於交易外執行）。"""
+        from services.onboarding import service as onboarding_service
+
+        sync._require_session_command(session)
+        sync._assert_session_connection_idle(session)
+        if not isinstance(result, Mapping):
+            raise ValueError("result 必須為 Mapping")
+        source_id = _require_non_empty(result.get("source_id"), "source_id")
+        revision = result.get("revision")
+        if type(revision) is not int or revision < 1:
+            raise ValueError("revision 必須為正整數")
+        if channel is not None and (not isinstance(channel, str) or channel not in SUPPORTED_CHANNELS):
+            raise ValueError(f"不支援的檢索渠道：{channel}")
+        onboarding_missing = False
+        business: dict[str, Any] | None = None
+        with session.command(scope) as ctx:
+            ctx.require("MANAGER")
+            row = ctx.conn.execute(
+                """SELECT channel, service_id, language, purpose, visibility, index_state, revoked_at
+                   FROM ragflow_document_sync
+                   WHERE tenant_id = %s AND source_id = %s AND revision = %s""",
+                (ctx.tenant, source_id, revision),
+            ).fetchone()
+            if not row:
+                raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
+            sync_channel, service_id, language, purpose, visibility, _index_state, _revoked_at = row
+            if channel is not None and sync_channel != channel:
+                raise PermissionError("來源索引渠道與導入渠道不符")
+            ob_rev, progress, _ = onboarding_service._load(ctx, sync_channel)
+            if not ob_rev or progress is None:
+                if channel is None:
+                    onboarding_missing = True
+                else:
+                    raise ValueError("尚未建立導入紀錄")
+            else:
+                resolved_vertical_key = vertical_key
+                if resolved_vertical_key is None and self.vertical_resolver is not None:
+                    resolved_vertical_key = self.vertical_resolver(
+                        ctx,
+                        {
+                            "tenant_id": ctx.tenant,
+                            "channel": sync_channel,
+                            "source_id": source_id,
+                            "revision": revision,
+                            "service_id": service_id,
+                            "language": language,
+                            "purpose": purpose,
+                            "visibility": visibility,
+                        },
+                    )
+                business = load_vertical_business(
+                    ctx,
+                    channel=sync_channel,
+                    vertical_key=resolved_vertical_key,
+                    source_id=source_id,
+                    topic_labels=self.topic_labels,
+                )
+        sync._assert_session_connection_idle(session)
+        if onboarding_missing:
+            return {
+                "status": "ONBOARDING_NOT_STARTED",
+                "bank_id": None,
+                "retryable": True,
+                "refresh_status": None,
+                "measurement": None,
+            }
+        assert business is not None
+        bank_scope = qb.BankScope(sync_channel, service_id, language, purpose, visibility)
+        hook = self._build_hook_for_context(
+            session, scope, business=business, bank_scope=bank_scope, run_id=run_id
+        )
+        return hook(dict(result))
+
+    def __call__(self, session: Any, scope: Any, result: Mapping[str, Any]) -> dict[str, Any]:
+        return self.handle_index_change(session, scope, result)
+
+    @contextmanager
+    def bind_source_pipeline(self) -> Iterator[OnboardingQuestionBank]:
+        """將此協作器綁定至 ``ragflow_sync`` 正式入口，離開範圍時自動還原。"""
+        with sync.use_index_change_coordinator(self):
+            yield self
 
     def _prepare_source_hook(
         self,
@@ -488,36 +646,44 @@ class OnboardingQuestionBank:
         if type(revision) is not int or revision < 1:
             raise ValueError("revision 必須為正整數")
         with session.command(scope) as ctx:
-            business = load_vertical_business(
-                ctx, channel=channel, vertical_key=vertical_key, topic_labels=self.topic_labels
-            )
+            ctx.require("MANAGER")
             row = ctx.conn.execute(
-                """SELECT channel, index_state, revoked_at FROM ragflow_document_sync
+                """SELECT channel, service_id, language, purpose, visibility, index_state, revoked_at
+                   FROM ragflow_document_sync
                    WHERE tenant_id = %s AND source_id = %s AND revision = %s""",
                 (ctx.tenant, source_id, revision),
             ).fetchone()
             if not row:
                 raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
-            sync_channel, index_state, revoked_at = row
+            sync_channel, service_id, language, purpose, visibility, index_state, revoked_at = row
             if sync_channel != channel:
                 raise PermissionError("來源索引渠道與導入渠道不符")
+            resolved_vertical_key = vertical_key
+            if resolved_vertical_key is None and self.vertical_resolver is not None:
+                resolved_vertical_key = self.vertical_resolver(
+                    ctx,
+                    {
+                        "tenant_id": ctx.tenant,
+                        "channel": sync_channel,
+                        "source_id": source_id,
+                        "revision": revision,
+                        "service_id": service_id,
+                        "language": language,
+                        "purpose": purpose,
+                        "visibility": visibility,
+                    },
+                )
+            business = load_vertical_business(
+                ctx,
+                channel=channel,
+                vertical_key=resolved_vertical_key,
+                source_id=source_id,
+                topic_labels=self.topic_labels,
+            )
         sync._assert_session_connection_idle(session)
-        effective_judge = None if self.observe is not None else (self.label if self.judge is None else self.judge)
-        hook = qb.index_change_hook(
-            session,
-            scope,
-            business=business,
-            read_text=self.read_text,
-            author=self.author,
-            label=self.label,
-            observe=self.observe,
-            retrieval=self.retrieval,
-            judge=effective_judge,
-            run_id=run_id,
-            source_kind=self.source_kind,
-            engine=self.engine,
-            instance_id=self.instance_id,
-            clock=self.clock,
+        bank_scope = qb.BankScope(sync_channel, service_id, language, purpose, visibility)
+        hook = self._build_hook_for_context(
+            session, scope, business=business, bank_scope=bank_scope, run_id=run_id
         )
         return hook, index_state, revoked_at
 
@@ -593,21 +759,14 @@ class OnboardingQuestionBank:
         run_id: Any = None,
     ) -> dict[str, Any]:
         """針對已完成索引或已撤回的來源安全重播題庫更新與量測缺件。"""
-        hook, index_state, revoked_at = self._prepare_source_hook(
+        hook, _, _ = self._prepare_source_hook(
             session, scope, channel=channel, source_id=source_id, revision=revision,
             vertical_key=vertical_key, run_id=run_id,
         )
-        if index_state not in ("INDEXED", "WITHDRAW_PENDING", "DELETED") and revoked_at is None:
-            return {
-                "source_id": source_id,
-                "revision": revision,
-                "index_state": index_state,
-                "index_change": None,
-                "status": "NOT_ELIGIBLE",
-                "retryable": False,
-            }
-        return sync._notify_index_change(hook, {
-            "source_id": source_id,
-            "revision": revision,
-            "index_state": index_state,
-        })
+        return sync.replay_document_index_change(
+            session,
+            scope,
+            source_id=source_id,
+            revision=revision,
+            on_index_change=hook,
+        )

@@ -938,11 +938,166 @@ def _view(ctx, progress, data, connectors, authority):
 
 
 class Onboarding:
-    def __init__(self, connectors, authority=None, *, vertical_drafter=None, source_resolver=None):
+    def __init__(
+        self,
+        connectors,
+        authority=None,
+        *,
+        vertical_drafter=None,
+        source_resolver=None,
+        question_bank=None,
+    ):
+        from .question_bank import OnboardingQuestionBank
+
+        if question_bank is not None and not isinstance(question_bank, OnboardingQuestionBank):
+            raise ValueError("question_bank 必須為 OnboardingQuestionBank 實例")
         self.connectors = connectors
         self.authority = authority
         self.vertical_drafter = vertical_drafter
         self.source_resolver = source_resolver
+        self.question_bank = question_bank
+
+    def _require_question_bank(self):
+        if self.question_bank is None:
+            raise ValueError("尚未設定 question_bank")
+        return self.question_bank
+
+    def bind_source_pipeline(self):
+        """將此 ``Onboarding`` 持有的 ``question_bank`` 綁定至 ``ragflow_sync`` 正式入口。"""
+        return self._require_question_bank().bind_source_pipeline()
+
+    def reconcile_source_index(
+        self,
+        session,
+        scope,
+        *,
+        channel,
+        source_id,
+        revision,
+        ingestion_connector,
+        vertical_key=None,
+        now=None,
+        run_id=None,
+    ):
+        return self._require_question_bank().reconcile_source(
+            session,
+            scope,
+            channel=channel,
+            source_id=source_id,
+            revision=revision,
+            ingestion_connector=ingestion_connector,
+            vertical_key=vertical_key,
+            now=now,
+            run_id=run_id,
+        )
+
+    def withdraw_source_index(
+        self,
+        session,
+        scope,
+        *,
+        channel,
+        source_id,
+        revision,
+        purpose,
+        reason,
+        ingestion_connector,
+        vertical_key=None,
+        withdraw_governance=True,
+        run_id=None,
+    ):
+        return self._require_question_bank().withdraw_source(
+            session,
+            scope,
+            channel=channel,
+            source_id=source_id,
+            revision=revision,
+            purpose=purpose,
+            reason=reason,
+            ingestion_connector=ingestion_connector,
+            vertical_key=vertical_key,
+            withdraw_governance=withdraw_governance,
+            run_id=run_id,
+        )
+
+    def replay_question_bank(
+        self,
+        session,
+        scope,
+        *,
+        channel,
+        source_id,
+        revision,
+        vertical_key=None,
+        run_id=None,
+    ):
+        return self._require_question_bank().replay_source_change(
+            session,
+            scope,
+            channel=channel,
+            source_id=source_id,
+            revision=revision,
+            vertical_key=vertical_key,
+            run_id=run_id,
+        )
+
+    def change_with_question_bank(
+        self,
+        session,
+        scope,
+        channel,
+        expected_revision,
+        action,
+        *,
+        vertical_key=None,
+        run_id=None,
+        **args,
+    ):
+        """在交易內完成導入命令，於交易外自動刷新該渠道既有題庫。"""
+        from services.source_context import ragflow_sync as sync
+
+        sync._require_session_command(session)
+        sync._assert_session_connection_idle(session)
+        with session.command(scope) as ctx:
+            result = self.change(ctx, channel, expected_revision, action, **args)
+        sync._assert_session_connection_idle(session)
+        if self.question_bank is None or action not in (
+            "START", "SOURCE", "CONFIRM_VERTICAL", "SYNC_VERTICAL",
+        ):
+            return result
+        targets = []
+        seen_scopes = set()
+        with session.command(scope) as ctx:
+            ctx.require("MANAGER")
+            rows = ctx.conn.execute(
+                """SELECT source_id, revision, service_id, language, purpose, visibility
+                   FROM ragflow_document_sync
+                   WHERE tenant_id = %s AND channel = %s
+                     AND (index_state IN ('INDEXED', 'WITHDRAW_PENDING', 'DELETED')
+                          OR revoked_at IS NOT NULL)
+                   ORDER BY revision DESC, source_id ASC""",
+                (ctx.tenant, channel),
+            ).fetchall()
+            for row_source_id, row_revision, service_id, language, purpose, visibility in rows:
+                scope_key = (service_id, language, purpose, visibility)
+                if scope_key in seen_scopes:
+                    continue
+                seen_scopes.add(scope_key)
+                targets.append((str(row_source_id), int(row_revision)))
+        sync._assert_session_connection_idle(session)
+        refreshes = [
+            self.question_bank.replay_source_change(
+                session,
+                scope,
+                channel=channel,
+                source_id=sid,
+                revision=rev,
+                vertical_key=vertical_key,
+                run_id=run_id,
+            )
+            for sid, rev in targets
+        ]
+        return {**result, "question_bank_refresh": refreshes}
 
     def export_platform_promotion_proposal(self, ctx, channel, vertical_key):
         revision, progress, _ = _load(ctx, channel)
