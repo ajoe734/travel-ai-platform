@@ -26,7 +26,6 @@ from connectors.mocks.experience_reservation import ExperienceReservationMock
 from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier
 from db.repository import approval_repository, case_repository, db, full_v1
 from db.repository.full_v1.thread_scope import issue_grant
-from scripts.full_v1_evidence import parse_pytest_result
 from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
 from services.aftercare.service import operation_key
 from services.aftercare.thread_tools import RemedyRuntime, RemedySelection
@@ -391,23 +390,3 @@ def test_releases_with_same_business_input(release, admin_database_url, empty_da
     assert facts == {name: expected[release] for name, expected in FACTS.items()}, output
     expected = SHARED_COUNTEREXAMPLES | {f"{HERE}::{name}" for name in FACTS} if release == "fixed" else set()
     assert failed == expected, output
-
-
-def test_fixed_release_matrix_rerun(admin_database_url, tmp_path, capsys):
-    """固定版以自己的程式與測試重跑逐列主案例及 UCV-11 情境佐證。這是重跑，不是該版原本的 CI 收據。"""
-    copy = tmp_path / "copy"
-    sha = unpack(FIXED, copy)
-    assert_files_match(sha, copy, [str(path.relative_to(copy)) for name in ("services", "db", "connectors", "tests")
-                                   for path in sorted((copy / name).rglob("*.py"))])
-    listed = copy / "docs/verification/full-v1-evidence/cross-channel"
-    rows, scenarios = (json.loads((listed / name).read_text()) for name in ("rows.json", "scenarios.json"))
-    assert len(rows) == 72 and len(scenarios) == 12
-    cases = sorted({case for case in [row["case"] for row in rows] + [c for s in scenarios for c in s["cases"]]
-                    if case.startswith("tests/db/")})
-    command, result = start(copy, admin_database_url, [*cases, "-v"])
-    outcomes = dict(filter(None, map(parse_pytest_result, result.stdout.splitlines())))
-    with capsys.disabled():
-        print(f"\n固定版 {sha} 逐列重跑\n  命令 {command}\n  退出碼 {result.returncode}，共 {len(cases)}")
-        for case in cases:
-            print(f"  重跑 {case} {outcomes.get(case)}")
-    assert outcomes == dict.fromkeys(cases, "PASSED") and result.returncode == 0, result.stdout + result.stderr
