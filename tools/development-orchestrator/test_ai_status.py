@@ -1994,3 +1994,133 @@ class BoundedContinuationSpecValidationTests(unittest.TestCase):
             with self.subTest(label=label):
                 with self.assertRaises(SystemExit):
                     self._assign_state("SELF-01", bad_meta)
+
+    def test_assign_preserves_commas_via_json_list_env_vars(self) -> None:
+        state = {"tasks": [], "handoffs": [], "blockers": [], "agents": [], "archived_task_ids": []}
+        env = {
+            "AI_NAME": "Supervisor",
+            "TASK_TITLE": "Comma task",
+            "TASK_ACCEPTANCE_JSON": json.dumps(["Check a,b"]),
+            "TASK_ARTIFACTS_JSON": json.dumps(["docs/a,b.md"]),
+            "TASK_DEPENDS_ON_JSON": json.dumps([]),
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ai_status, "append_log"):
+            ai_status.command_assign(state, ["COMMA-01", "Codex", "Claude"])
+        task = state["tasks"][0]
+        self.assertEqual(task["acceptance"], ["Check a,b"])
+        self.assertEqual(task["artifacts"], ["docs/a,b.md"])
+        self.assertEqual(task["depends_on"], [])
+
+        for bad_json in ('"not-a-list"', "[1, 2]", "{}"):
+            with self.subTest(bad_json=bad_json):
+                bad_state = {"tasks": [], "handoffs": [], "blockers": [], "agents": [], "archived_task_ids": []}
+                bad_env = {
+                    "AI_NAME": "Supervisor",
+                    "TASK_TITLE": "Bad comma task",
+                    "TASK_ACCEPTANCE_JSON": bad_json,
+                }
+                with (
+                    mock.patch.dict(os.environ, bad_env, clear=False),
+                    mock.patch.object(ai_status, "append_log"),
+                    self.assertRaises(SystemExit),
+                ):
+                    ai_status.command_assign(bad_state, ["BAD-COMMA-01", "Codex", "Claude"])
+
+    def test_create_bounded_continuation_is_create_only_and_revalidates_latest_board(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        child_id = continuation_task_id("PARENT-01", "gap-A")
+
+        def make_state(gaps: list[dict], *, extra_tasks: list[dict] | None = None, archived: list[str] | None = None) -> dict:
+            parent = {
+                "id": "PARENT-01",
+                "title": "Parent task",
+                "phase": "Integration",
+                "status": "acceptance",
+                "owner": "Codex",
+                "reviewer": "Antigravity",
+                "external_gate": True,
+                "depends_on": [],
+                "continuation_gaps": gaps,
+            }
+            return {
+                "tasks": [parent, *(extra_tasks or [])],
+                "handoffs": [],
+                "blockers": [],
+                "agents": [],
+                "archived_task_ids": list(archived or []),
+            }
+
+        def call_create(state: dict, *, actor: str = "Supervisor", max_consecutive: int = 3, history: dict | None = None):
+            env = {
+                "AI_NAME": actor,
+                "TASK_CONTINUATION_CONTEXT_JSON": json.dumps(
+                    {
+                        "parent_id": "PARENT-01",
+                        "gap_id": "gap-A",
+                        "max_consecutive_tasks": max_consecutive,
+                        "persisted_history": history or {},
+                    }
+                ),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ai_status, "append_log"):
+                return ai_status.command_create_bounded_continuation(state, [child_id, "Antigravity", "Codex"])
+
+        eligible_gaps = [
+            {
+                "id": "gap-A",
+                "title": "Comma gap",
+                "status": "open",
+                "requires_external": False,
+                "acceptance": ["Check a,b"],
+                "artifacts": ["docs/a,b.md"],
+            }
+        ]
+
+        # Requires Supervisor actor.
+        with self.assertRaises(SystemExit):
+            call_create(make_state(eligible_gaps), actor="Codex")
+
+        # Creates losslessly when latest board is eligible.
+        ok_state = make_state(eligible_gaps)
+        payload = call_create(ok_state)
+        self.assertEqual(payload["task_id"], child_id)
+        created = {t["id"]: t for t in ok_state["tasks"]}[child_id]
+        self.assertEqual(created["acceptance"], ["Check a,b"])
+        self.assertEqual(created["artifacts"], ["docs/a,b.md"])
+        self.assertEqual(created["continuation_parent"], "PARENT-01")
+        self.assertEqual(created["continuation_gap_id"], "gap-A")
+
+        # Refuses to overwrite existing task.
+        existing_task = {"id": child_id, "status": "backlog", "title": "Original", "owner": "Codex", "reviewer": "Claude"}
+        dup_state = make_state(eligible_gaps, extra_tasks=[existing_task])
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(dup_state)
+        self.assertEqual({t["id"]: t for t in dup_state["tasks"]}[child_id]["title"], "Original")
+
+        # Refuses archived task ID.
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(make_state(eligible_gaps, archived=[child_id]))
+
+        # Refuses when latest board marks gap requires_external=True.
+        ext_gaps = [{**eligible_gaps[0], "requires_external": True}]
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(make_state(ext_gaps))
+
+        # Refuses when another open child exists.
+        other_child = {
+            "id": continuation_task_id("PARENT-01", "gap-B"),
+            "status": "backlog",
+            "owner": "Antigravity",
+            "reviewer": "Codex",
+            "auto_generated": True,
+            "continuation_parent": "PARENT-01",
+            "continuation_gap_id": "gap-B",
+        }
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(make_state(eligible_gaps, extra_tasks=[other_child]))
+
+        # Refuses when max_consecutive_tasks is reached.
+        history = {"PARENT-01": {"created_task_ids": ["PARENT-01-CONT-OLD-000000"]}}
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(make_state(eligible_gaps), max_consecutive=1, history=history)

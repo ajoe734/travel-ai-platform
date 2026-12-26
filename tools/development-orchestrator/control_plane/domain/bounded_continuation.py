@@ -240,10 +240,6 @@ def _assess_parent(
         child for child in live_children
         if str(child.get("status") or "").strip().lower() not in TERMINAL_TASK_STATUSES
     ]
-    done_children = [
-        child for child in live_children
-        if str(child.get("status") or "").strip().lower() == "done"
-    ]
     archived_children_ids = {cid for cid in archived_task_ids if cid.startswith(prefix)}
 
     raw_created = persisted_parent.get("created_task_ids")
@@ -258,11 +254,15 @@ def _assess_parent(
         if isinstance(gid, str) and gid.strip() and isinstance(tid, str) and tid.strip()
     } if isinstance(raw_gap_map, Mapping) else {}
 
+    last_task_id = str(persisted_parent.get("last_task_id") or "").strip()
+    last_gap_id = str(persisted_parent.get("last_gap_id") or "").strip()
+
     observed_auto_ids = (
         {str(child.get("id") or "").strip() for child in live_children if str(child.get("id") or "").strip()}
         | archived_children_ids
         | persisted_created_ids
         | set(persisted_gap_to_task.values())
+        | ({last_task_id} if last_task_id else set())
     )
     consecutive_count = len(observed_auto_ids)
 
@@ -300,34 +300,86 @@ def _assess_parent(
         )
 
     # 5. No-progress guard (must run BEFORE selecting the next gap)
-    done_by_gap: dict[str, str] = {}
-    done_ids: set[str] = set()
-    for child in done_children:
-        cid = str(child.get("id") or "").strip()
-        if cid:
-            done_ids.add(cid)
-        gid = str(child.get("continuation_gap_id") or "").strip()
-        if gid and cid:
-            done_by_gap[gid] = cid
+    # Require explicit status=="done" evidence on the parent for every prior
+    # continuation record (live terminal including superseded, archived, and
+    # persisted history). Removing a gap or superseding a child is not progress.
+    done_gap_ids = {gap.id for gap in gaps if gap.status == "done"}
+    done_gap_task_ids = {continuation_task_id(parent_id, gap_id) for gap_id in done_gap_ids}
+    all_gaps_by_task_id = {continuation_task_id(parent_id, gap.id): gap.id for gap in gaps}
+    verified_done_task_ids: set[str] = set(done_gap_task_ids)
 
-    for gap in open_gaps:
-        expected_id = continuation_task_id(parent_id, gap.id)
-        finished_id: str | None = None
-        if gap.id in done_by_gap:
-            finished_id = done_by_gap[gap.id]
-        elif expected_id in done_ids or expected_id in archived_task_ids:
-            finished_id = expected_id
-        else:
-            persisted_tid = persisted_gap_to_task.get(gap.id)
-            if persisted_tid and (persisted_tid in done_ids or persisted_tid in archived_task_ids):
-                finished_id = persisted_tid
-        if finished_id is not None:
+    for child in sorted(live_children, key=lambda item: str(item.get("id") or "").strip()):
+        cid = str(child.get("id") or "").strip()
+        gid = str(child.get("continuation_gap_id") or "").strip() or all_gaps_by_task_id.get(cid, "")
+        if gid:
+            if gid not in done_gap_ids:
+                return None, ParentContinuationAssessment(
+                    parent_id=parent_id,
+                    decision="stop",
+                    reason="gap_no_progress",
+                    gap_id=gid,
+                    task_id=cid or None,
+                    consecutive_count=consecutive_count,
+                    max_consecutive_tasks=effective_cap,
+                )
+            if cid:
+                verified_done_task_ids.add(cid)
+        elif cid and cid not in verified_done_task_ids:
             return None, ParentContinuationAssessment(
                 parent_id=parent_id,
                 decision="stop",
                 reason="gap_no_progress",
-                gap_id=gap.id,
-                task_id=finished_id,
+                gap_id=None,
+                task_id=cid,
+                consecutive_count=consecutive_count,
+                max_consecutive_tasks=effective_cap,
+            )
+
+    for gid, tid in sorted(persisted_gap_to_task.items()):
+        if gid not in done_gap_ids:
+            return None, ParentContinuationAssessment(
+                parent_id=parent_id,
+                decision="stop",
+                reason="gap_no_progress",
+                gap_id=gid,
+                task_id=tid,
+                consecutive_count=consecutive_count,
+                max_consecutive_tasks=effective_cap,
+            )
+        verified_done_task_ids.add(tid)
+
+    if last_gap_id:
+        if last_gap_id not in done_gap_ids:
+            return None, ParentContinuationAssessment(
+                parent_id=parent_id,
+                decision="stop",
+                reason="gap_no_progress",
+                gap_id=last_gap_id,
+                task_id=last_task_id or None,
+                consecutive_count=consecutive_count,
+                max_consecutive_tasks=effective_cap,
+            )
+        if last_task_id:
+            verified_done_task_ids.add(last_task_id)
+    elif last_task_id and last_task_id not in verified_done_task_ids:
+        return None, ParentContinuationAssessment(
+            parent_id=parent_id,
+            decision="stop",
+            reason="gap_no_progress",
+            gap_id=all_gaps_by_task_id.get(last_task_id),
+            task_id=last_task_id,
+            consecutive_count=consecutive_count,
+            max_consecutive_tasks=effective_cap,
+        )
+
+    for tid in sorted(archived_children_ids | persisted_created_ids):
+        if tid not in verified_done_task_ids:
+            return None, ParentContinuationAssessment(
+                parent_id=parent_id,
+                decision="stop",
+                reason="gap_no_progress",
+                gap_id=all_gaps_by_task_id.get(tid),
+                task_id=tid,
                 consecutive_count=consecutive_count,
                 max_consecutive_tasks=effective_cap,
             )

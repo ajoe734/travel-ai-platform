@@ -40,13 +40,21 @@ from control_plane.infra.review_source import task_is_dispatch_eligible_for_agen
 from control_plane.domain.task_records import validate_task_eligibility
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.bounded_continuation import (  # noqa: E402
+    build_continuation_task_spec,
+    continuation_task_id,
+    plan_bounded_continuation,
     validate_continuation_gaps,
     validate_continuation_metadata,
 )
 from control_plane.domain.dispatch_policy import (
+    ReadyDispatchPolicy,
     acceptance_review_snapshot,
     dependencies_satisfied,
+    external_gate_idle_escalation,
     pending_acceptance_review,
+)
+from control_plane.usecases.chair_review_policy import (  # noqa: E402
+    blocked_task_holds_delivery,
 )
 from control_plane.domain.unblock_resolution import (  # noqa: E402
     MERGED_RUNTIME_ACCEPTANCE_READY,
@@ -1125,6 +1133,21 @@ def parse_csv_env(name: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def parse_str_list_env(json_name: str, csv_name: str) -> list[str]:
+    if json_name in os.environ:
+        raw = os.environ[json_name].strip()
+        if not raw:
+            return []
+        try:
+            decoded = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"{json_name} must decode to a JSON list of strings: {exc}") from exc
+        if not isinstance(decoded, list) or any(not isinstance(item, str) for item in decoded):
+            raise SystemExit(f"{json_name} must decode to a JSON list of strings")
+        return [item.strip() for item in decoded if item.strip()]
+    return parse_csv_env(csv_name)
+
+
 def parse_delimited_env(name: str, delimiter: str = "||") -> list[str]:
     value = os.environ.get(name, "").strip()
     if not value:
@@ -1942,9 +1965,9 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             "owner": owner,
             "reviewer": reviewer,
             "status": "backlog",
-            "depends_on": parse_csv_env("TASK_DEPENDS_ON"),
-            "artifacts": parse_csv_env("TASK_ARTIFACTS"),
-            "acceptance": parse_csv_env("TASK_ACCEPTANCE"),
+            "depends_on": parse_str_list_env("TASK_DEPENDS_ON_JSON", "TASK_DEPENDS_ON"),
+            "artifacts": parse_str_list_env("TASK_ARTIFACTS_JSON", "TASK_ARTIFACTS"),
+            "acceptance": parse_str_list_env("TASK_ACCEPTANCE_JSON", "TASK_ACCEPTANCE"),
             "next": "Assignment created",
             "last_update": timestamp,
             "candidate_lifecycle_version": 1,
@@ -1962,13 +1985,13 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             task["title"] = title
         if summary_zh:
             task["summary_zh"] = summary_zh
-        for env_name, field_name in (
-            ("TASK_DEPENDS_ON", "depends_on"),
-            ("TASK_ARTIFACTS", "artifacts"),
-            ("TASK_ACCEPTANCE", "acceptance"),
+        for json_name, csv_name, field_name in (
+            ("TASK_DEPENDS_ON_JSON", "TASK_DEPENDS_ON", "depends_on"),
+            ("TASK_ARTIFACTS_JSON", "TASK_ARTIFACTS", "artifacts"),
+            ("TASK_ACCEPTANCE_JSON", "TASK_ACCEPTANCE", "acceptance"),
         ):
-            if env_name in os.environ:
-                task[field_name] = parse_csv_env(env_name)
+            if json_name in os.environ or csv_name in os.environ:
+                task[field_name] = parse_str_list_env(json_name, csv_name)
         if metadata:
             task.update(metadata)
         task["last_update"] = timestamp
@@ -1990,6 +2013,135 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
             "message": f"Assigned {task_id} to {owner} with reviewer {reviewer}",
         }
     )
+
+
+def command_create_bounded_continuation(state: dict[str, Any], args: list[str]) -> dict[str, Any]:
+    """Create-only continuation writer that re-verifies the latest locked board."""
+    if len(args) < 3:
+        raise SystemExit("Usage: create-bounded-continuation <task-id> <owner> <reviewer>")
+    actor = current_actor()
+    if actor != "Supervisor":
+        raise SystemExit("Only Supervisor can create a bounded continuation task")
+    task_id = args[0].strip()
+    if not task_id:
+        raise SystemExit("Continuation task id must be non-empty")
+    owner, reviewer = canonical_agent_name(args[1]), canonical_agent_name(args[2])
+    ensure_agent(owner)
+    ensure_agent(reviewer)
+    if owner == reviewer:
+        raise SystemExit("Reviewer cannot equal owner")
+
+    context = parse_json_env("TASK_CONTINUATION_CONTEXT_JSON")
+    parent_id = context.get("parent_id")
+    gap_id = context.get("gap_id")
+    if not isinstance(parent_id, str) or not parent_id.strip():
+        raise SystemExit("TASK_CONTINUATION_CONTEXT_JSON.parent_id must be a non-empty string")
+    if not isinstance(gap_id, str) or not gap_id.strip():
+        raise SystemExit("TASK_CONTINUATION_CONTEXT_JSON.gap_id must be a non-empty string")
+    parent_id = parent_id.strip()
+    gap_id = gap_id.strip()
+    if continuation_task_id(parent_id, gap_id) != task_id:
+        raise SystemExit(
+            f"Stale bounded continuation snapshot: task id {task_id} does not match {parent_id}/{gap_id}"
+        )
+
+    max_consecutive_tasks = context.get("max_consecutive_tasks")
+    if (
+        not isinstance(max_consecutive_tasks, int)
+        or isinstance(max_consecutive_tasks, bool)
+        or max_consecutive_tasks <= 0
+    ):
+        raise SystemExit("TASK_CONTINUATION_CONTEXT_JSON.max_consecutive_tasks must be a positive integer")
+
+    persisted_history = context.get("persisted_history")
+    if persisted_history is None:
+        persisted_history = {}
+    elif not isinstance(persisted_history, dict):
+        raise SystemExit("TASK_CONTINUATION_CONTEXT_JSON.persisted_history must be an object")
+
+    raw_policy = context.get("ready_dispatch_policy")
+    if raw_policy is not None and not isinstance(raw_policy, dict):
+        raise SystemExit("TASK_CONTINUATION_CONTEXT_JSON.ready_dispatch_policy must be an object")
+    policy = ReadyDispatchPolicy.from_config({"supervisor": {"ready_dispatch": raw_policy or {}}})
+
+    if get_task(state, task_id) is not None:
+        raise SystemExit(f"Stale bounded continuation snapshot: task already exists: {task_id}")
+    archived_ids = _archived_ids(state)
+    if task_id in archived_ids:
+        raise SystemExit(f"Stale bounded continuation snapshot: task already archived: {task_id}")
+
+    latest_tasks = [t for t in (state.get("tasks") or []) if isinstance(t, dict)]
+    latest_task_map = {str(t.get("id") or "").strip(): t for t in latest_tasks if str(t.get("id") or "").strip()}
+    latest_idle_summary = external_gate_idle_escalation(
+        latest_tasks,
+        latest_task_map,
+        policy,
+        holds_delivery=blocked_task_holds_delivery,
+    )
+    if latest_idle_summary is None:
+        raise SystemExit("Stale bounded continuation snapshot: board is no longer idle on external_gate")
+
+    latest_plan = plan_bounded_continuation(
+        latest_idle_summary,
+        latest_tasks,
+        latest_task_map,
+        archived_task_ids=archived_ids,
+        persisted_history=persisted_history,
+        max_consecutive_tasks=max_consecutive_tasks,
+    )
+    latest_candidate = latest_plan.candidate
+    if latest_candidate is None:
+        reasons = ", ".join(f"{item.parent_id}:{item.reason}" for item in latest_plan.assessments) or "no_candidate"
+        raise SystemExit(f"Stale bounded continuation snapshot: no eligible candidate ({reasons})")
+    if (
+        latest_candidate.parent_id != parent_id
+        or latest_candidate.gap.id != gap_id
+        or latest_candidate.task_id != task_id
+    ):
+        raise SystemExit(
+            f"Stale bounded continuation snapshot: candidate changed to "
+            f"{latest_candidate.parent_id}/{latest_candidate.gap.id}"
+        )
+
+    latest_parent = latest_task_map[parent_id]
+    spec = build_continuation_task_spec(latest_parent, latest_candidate)
+    timestamp = iso_now()
+    task = {
+        "id": spec["task_id"],
+        "title": spec["title"],
+        "summary_zh": spec["summary_zh"],
+        "phase": spec["phase"],
+        "owner": owner,
+        "reviewer": reviewer,
+        "status": "backlog",
+        "depends_on": list(spec["depends_on"]),
+        "artifacts": list(spec["artifacts"]),
+        "acceptance": list(spec["acceptance"]),
+        "next": "Assignment created",
+        "last_update": timestamp,
+        "candidate_lifecycle_version": 1,
+    }
+    task.update(spec["metadata"])
+    validate_task_spec(task)
+    validate_task_eligibility(task)
+    state["tasks"].append(task)
+    get_agent(state, owner)
+    append_log(
+        {
+            "ts": timestamp,
+            "agent": actor,
+            "type": "assign",
+            "task_id": task["id"],
+            "message": f"Assigned bounded continuation {task['id']} to {owner} with reviewer {reviewer}",
+        }
+    )
+    return {
+        "task_id": task["id"],
+        "parent_id": parent_id,
+        "gap_id": gap_id,
+        "gap_title": latest_candidate.gap.title,
+        "consecutive_count": latest_candidate.consecutive_count + 1,
+    }
 
 
 def command_reassign(state: dict[str, Any], args: list[str]) -> None:
@@ -3116,6 +3268,7 @@ def _command_runtime() -> TaskBoardCommandRuntime:
         },
         mutation_commands={
         "assign": command_assign,
+        "create-bounded-continuation": command_create_bounded_continuation,
         "reassign": command_reassign,
         "resume-blocked": command_resume_blocked,
         "start": command_start,

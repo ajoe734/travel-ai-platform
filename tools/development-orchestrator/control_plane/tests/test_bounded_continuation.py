@@ -298,6 +298,96 @@ class BoundedContinuationDomainTests(unittest.TestCase):
         self.assertIsNone(re.search(r"-DEV(-\d+)?$", id_a))
         self.assertIsNone(re.search(r"-DEV(-\d+)?$", id_b))
 
+    def test_stops_on_no_progress_when_prior_gap_removed_or_child_superseded_but_allows_explicit_done(self) -> None:
+        child_a_id = bounded_continuation.continuation_task_id("PARENT-01", "gap-A")
+
+        # Case 1: live done child A, parent removes gap-A and leaves gap-B open.
+        parent_removed = _parent_task(continuation_gaps=[_gap("gap-B", status="open", requires_external=False)])
+        child_a_done = {
+            "id": child_a_id,
+            "status": "done",
+            "owner": "Antigravity",
+            "reviewer": "Codex",
+            "auto_generated": True,
+            "continuation_parent": "PARENT-01",
+            "continuation_gap_id": "gap-A",
+        }
+        plan_removed_live = bounded_continuation.plan_bounded_continuation(
+            _idle_summary(),
+            [parent_removed, child_a_done],
+            {parent_removed["id"]: parent_removed, child_a_id: child_a_done},
+        )
+        self.assertIsNone(plan_removed_live.candidate)
+        self.assertEqual(plan_removed_live.assessments[0].decision, "stop")
+        self.assertEqual(plan_removed_live.assessments[0].reason, "gap_no_progress")
+        self.assertEqual(plan_removed_live.assessments[0].gap_id, "gap-A")
+        self.assertEqual(plan_removed_live.assessments[0].task_id, child_a_id)
+
+        # Case 2: archived child_a_id, empty persisted_history=None, parent removes gap-A and leaves gap-B open.
+        plan_removed_archived = bounded_continuation.plan_bounded_continuation(
+            _idle_summary(),
+            [parent_removed],
+            {parent_removed["id"]: parent_removed},
+            archived_task_ids={child_a_id},
+            persisted_history=None,
+        )
+        self.assertIsNone(plan_removed_archived.candidate)
+        self.assertEqual(plan_removed_archived.assessments[0].decision, "stop")
+        self.assertEqual(plan_removed_archived.assessments[0].reason, "gap_no_progress")
+        self.assertEqual(plan_removed_archived.assessments[0].task_id, child_a_id)
+
+        # Case 3: live superseded child A while gap-A remains open and gap-B open.
+        parent_open_both = _parent_task(
+            continuation_gaps=[
+                _gap("gap-A", status="open", requires_external=False),
+                _gap("gap-B", status="open", requires_external=False),
+            ]
+        )
+        child_a_superseded = {
+            "id": child_a_id,
+            "status": "superseded",
+            "owner": "Antigravity",
+            "reviewer": "Codex",
+            "auto_generated": True,
+            "continuation_parent": "PARENT-01",
+            "continuation_gap_id": "gap-A",
+        }
+        plan_superseded = bounded_continuation.plan_bounded_continuation(
+            _idle_summary(),
+            [parent_open_both, child_a_superseded],
+            {parent_open_both["id"]: parent_open_both, child_a_id: child_a_superseded},
+        )
+        self.assertIsNone(plan_superseded.candidate)
+        self.assertEqual(plan_superseded.assessments[0].decision, "stop")
+        self.assertEqual(plan_superseded.assessments[0].reason, "gap_no_progress")
+        self.assertEqual(plan_superseded.assessments[0].gap_id, "gap-A")
+        self.assertEqual(plan_superseded.assessments[0].task_id, child_a_id)
+
+        # Case 4 (positive): explicit done for gap-A allows advancing to gap-B for both live done and archived child.
+        parent_explicit_done = _parent_task(
+            continuation_gaps=[
+                _gap("gap-A", status="done", requires_external=False),
+                _gap("gap-B", status="open", requires_external=False),
+            ]
+        )
+        plan_pos_live = bounded_continuation.plan_bounded_continuation(
+            _idle_summary(),
+            [parent_explicit_done, child_a_done],
+            {parent_explicit_done["id"]: parent_explicit_done, child_a_id: child_a_done},
+        )
+        self.assertIsNotNone(plan_pos_live.candidate)
+        self.assertEqual(plan_pos_live.candidate.gap.id, "gap-B")
+
+        plan_pos_archived = bounded_continuation.plan_bounded_continuation(
+            _idle_summary(),
+            [parent_explicit_done],
+            {parent_explicit_done["id"]: parent_explicit_done},
+            archived_task_ids={child_a_id},
+            persisted_history=None,
+        )
+        self.assertIsNotNone(plan_pos_archived.candidate)
+        self.assertEqual(plan_pos_archived.candidate.gap.id, "gap-B")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9177,30 +9177,39 @@ def maybe_create_bounded_continuation_task(
         ]
         return False, report
 
-    spec = build_continuation_task_spec(parent, candidate)
+    policy = ReadyDispatchPolicy.from_config(config)
     result = run_task_board_command(
         config,
-        "assign",
-        [spec["task_id"], owner, reviewer],
+        "create-bounded-continuation",
+        [candidate.task_id, owner, reviewer],
         environ={
             "AI_NAME": "Supervisor",
-            "TASK_PHASE": spec["phase"],
-            "TASK_TITLE": spec["title"],
-            "TASK_SUMMARY_ZH": spec["summary_zh"],
-            "TASK_DEPENDS_ON": ",".join(spec["depends_on"]),
-            "TASK_ARTIFACTS": ",".join(spec["artifacts"]),
-            "TASK_ACCEPTANCE": ",".join(spec["acceptance"]),
-            "TASK_METADATA_JSON": json.dumps(spec["metadata"], ensure_ascii=False),
+            "TASK_CONTINUATION_CONTEXT_JSON": json.dumps(
+                {
+                    "parent_id": candidate.parent_id,
+                    "gap_id": candidate.gap.id,
+                    "max_consecutive_tasks": max_consecutive,
+                    "persisted_history": persisted_parents,
+                    "ready_dispatch_policy": policy.as_mapping(),
+                },
+                ensure_ascii=False,
+            ),
         },
     )
     if not result.ok:
+        failure_reason = (
+            "stale_snapshot"
+            if result.error.startswith("Stale bounded continuation snapshot:")
+            else "creation_failed"
+        )
         write_activity_log(
             config,
             {
                 "type": "bounded_continuation_create_failed",
                 "parent_task_id": candidate.parent_id,
-                "continuation_task_id": spec["task_id"],
+                "continuation_task_id": candidate.task_id,
                 "gap_id": candidate.gap.id,
+                "reason": failure_reason,
                 "message": result.error,
             },
         )
@@ -9208,7 +9217,7 @@ def maybe_create_bounded_continuation_task(
             {
                 **item.to_mapping(),
                 "decision": "stop",
-                "reason": "creation_failed",
+                "reason": failure_reason,
             }
             if item.parent_id == candidate.parent_id and item.decision == "continue"
             else item.to_mapping()
@@ -9216,23 +9225,28 @@ def maybe_create_bounded_continuation_task(
         ]
         return False, report
 
+    payload = result.payload if isinstance(result.payload, dict) else {}
+    created_task_id = str(payload.get("task_id") or candidate.task_id)
+    gap_title = str(payload.get("gap_title") or candidate.gap.title)
+    consecutive_count = int(payload.get("consecutive_count") or (candidate.consecutive_count + 1))
+
     now = utc_now()
     bc_state = supervisor_state.setdefault("bounded_continuation", {})
     parents_registry = bc_state.setdefault("parents", {})
     parent_record = parents_registry.setdefault(candidate.parent_id, {})
     created_ids = list(parent_record.get("created_task_ids") or [])
-    if spec["task_id"] not in created_ids:
-        created_ids.append(spec["task_id"])
+    if created_task_id not in created_ids:
+        created_ids.append(created_task_id)
     parent_record["created_task_ids"] = created_ids
     gaps_registry = parent_record.setdefault("gaps", {})
-    gaps_registry[candidate.gap.id] = spec["task_id"]
+    gaps_registry[candidate.gap.id] = created_task_id
     parent_record["last_created_at"] = now
-    parent_record["last_task_id"] = spec["task_id"]
+    parent_record["last_task_id"] = created_task_id
     parent_record["last_gap_id"] = candidate.gap.id
 
     reloaded_status = load_status(config)
     reloaded_task_map = task_index_from_status(config, reloaded_status)
-    created_task = reloaded_task_map.get(spec["task_id"])
+    created_task = reloaded_task_map.get(created_task_id)
     if created_task is not None:
         schema = {
             "task_id_field": "id",
@@ -9245,7 +9259,7 @@ def maybe_create_bounded_continuation_task(
             **(config.get("schema") or {}),
         }
         state.setdefault("watcher", {}).setdefault("task_snapshots", {})[
-            spec["task_id"]
+            created_task_id
         ] = snapshot_task(created_task, schema)
 
     supervisor_state.pop("idle_external_gate_escalation", None)
@@ -9254,16 +9268,16 @@ def maybe_create_bounded_continuation_task(
         {
             "type": "bounded_continuation_task_created",
             "parent_task_id": candidate.parent_id,
-            "continuation_task_id": spec["task_id"],
+            "continuation_task_id": created_task_id,
             "gap_id": candidate.gap.id,
-            "gap_title": candidate.gap.title,
+            "gap_title": gap_title,
             "owner": owner,
             "reviewer": reviewer,
-            "consecutive_count": candidate.consecutive_count + 1,
+            "consecutive_count": consecutive_count,
             "max_consecutive_tasks": max_consecutive,
             "message": (
-                f"Supervisor created bounded continuation task {spec['task_id']} "
-                f"for parent {candidate.parent_id} gap {candidate.gap.id} ({candidate.gap.title})"
+                f"Supervisor created bounded continuation task {created_task_id} "
+                f"for parent {candidate.parent_id} gap {candidate.gap.id} ({gap_title})"
             ),
         },
     )
@@ -9673,9 +9687,16 @@ def dispatch_ready_tasks(
             idle_summary,
             provider_report,
         )
+    stale_snapshot_retry = bool(
+        continuation_report
+        and any(
+            item.get("reason") == "stale_snapshot"
+            for item in (continuation_report.get("assessments") or [])
+        )
+    )
     if continuation_created:
         changed = True
-    else:
+    elif not stale_snapshot_retry:
         changed = record_external_gate_idle_escalation(
             config,
             state,
