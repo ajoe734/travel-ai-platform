@@ -7,7 +7,7 @@ from uuid import UUID, uuid4, uuid5
 
 from db.repository import case_repository, conversation_repository, outbox_inbox_repository, voice_repository
 from services.conversations import ownership
-from services.conversations.transfer_evidence import read_transfer_attempt_evidence
+from services.conversations.transfer_evidence import read_transfer_attempt_evidence, read_unlinked_dispatch
 from services.ops.canary import CanaryClosed, canary_open
 from services.voice.booking import booking_confirmation
 from services.voice.gateway import NativeTurn
@@ -76,19 +76,49 @@ class GatewayStore:
             self._lock(conn, route)
             yield conn, self.voice
 
-    def link_transfer(self, conn, route, local, request):
+    def prepare_transfer(self, conn, route, destination, attempt_id=None):
+        """外呼前先保存完整操作，須由呼叫端提交後才可呼叫供應商。無人值班時沒有外呼，回傳 None。"""
+        local = self.voice.request_transfer(conn, **route.local(), destination_ref=destination,
+                                            transfer_id=attempt_id)
+        b = route.binding
         status, = conn.execute("SELECT status FROM voice_transfer WHERE tenant_id=%s AND session_id=%s AND id=%s",
-                               (route.binding.tenant_id, route.session_id, local)).fetchone()
+                               (b.tenant_id, route.session_id, local)).fetchone()
         if status == "FAILED":  # VoiceService has already retained the off-duty followup.
             return None
-        remote = request()
+        operation = dict(route.gateway(), local=local, destination=destination, target_queue="travel:" + destination,
+                         owner_epoch=route.owner_epoch, admission_epoch=route.admission_epoch,
+                         identity_grant_id=route.identity_grant_id)
         outbox_inbox_repository.append_next_outbox_event(
-            conn, tenant_id=route.binding.tenant_id, event_id=str(uuid5(UUID(route.session_id), remote.transfer_id)),
+            conn, tenant_id=b.tenant_id, event_id=str(uuid5(UUID(route.session_id), "dispatch:" + local)),
+            aggregate_type="VoiceGatewayTransfer", aggregate_id=route.session_id,
+            event_type="VoiceGateway.TransferDispatching", schema_version="1.0", payload=operation,
+            occurred_at=ownership.database_now(conn), correlation_id=b.thread_id)
+        return operation
+
+    def unlinked_transfer(self, conn, route, attempt_id=None):
+        return read_unlinked_dispatch(conn, **route.local(), transfer_id=attempt_id)
+
+    def link_transfer(self, conn, route, operation, remote):
+        """記錄供應商對這筆操作的受理編號。重複落帳不再寫入，內容不符或已有其他對應時拒絕。"""
+        b = route.binding
+        if (any(getattr(remote, k) != v for k, v in route.gateway().items())
+                or remote.target_queue != operation["target_queue"]):
+            raise PermissionError("foreign transfer result")
+        payload = dict(local=operation["local"], transfer_id=remote.transfer_id)
+        known = conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s
+               AND aggregate_type='VoiceGatewayTransfer' AND event_type='VoiceGateway.TransferRequested'
+               AND (payload->>'local'=%s OR payload->>'transfer_id'=%s)""",
+            (b.tenant_id, route.session_id, *payload.values())).fetchall()
+        if known == [(payload,)]:
+            return
+        if known or self.unlinked_transfer(conn, route, operation["local"]) != operation:
+            raise PermissionError("ambiguous transfer mapping")
+        outbox_inbox_repository.append_next_outbox_event(
+            conn, tenant_id=b.tenant_id, event_id=str(uuid5(UUID(route.session_id), remote.transfer_id)),
             aggregate_type="VoiceGatewayTransfer", aggregate_id=route.session_id,
             event_type="VoiceGateway.TransferRequested", schema_version="1.0",
-            payload=dict(local=local, transfer_id=remote.transfer_id), occurred_at=remote.occurred_at,
-            correlation_id=route.binding.thread_id)
-        return remote
+            payload=payload, occurred_at=remote.occurred_at, correlation_id=b.thread_id)
 
     def attempt_evidence(self, conn, route, transfer_id):
         """唯讀解析遠端 transfer_id 並回傳該筆本地轉接的完整持久化狀態

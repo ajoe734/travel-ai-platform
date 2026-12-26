@@ -53,14 +53,42 @@ def read_transfer_attempt_evidence(
     conn: psycopg.Connection, *, tenant_id: str, thread_id: str, case_id: str,
     session_id: str, transfer_id: str,
 ) -> TransferAttemptEvidence | None:
-    """查核單次轉接。歸屬不符、找不到或接通證據有矛盾時一律回傳 None。"""
+    """查核單次轉接。歸屬不符、找不到、供應商是否受理不明或接通證據有矛盾時一律回傳 None。"""
     scope = (thread_id, case_id, session_id)
     if any(not isinstance(key, str) or _uuid(key) != key for key in scope):
         raise ValueError("thread_id, case_id and session_id must be lowercase UUID strings")
     status, connection = _read_attempt(conn, tenant_id, transfer_id, scope)
-    if status is None:
+    if status is None or status == "REQUESTED" and read_unlinked_dispatch(
+            conn, tenant_id=tenant_id, session_id=session_id, transfer_id=transfer_id):
         return None
     return TransferAttemptEvidence(transfer_id, status, connection if connection.verified else None)
+
+
+def read_unlinked_dispatch(
+    conn: psycopg.Connection, *, tenant_id: str, session_id: str, transfer_id: str | None = None,
+) -> dict[str, Any] | None:
+    """已提交外呼意圖、但還沒有供應商編號的轉接，回傳當時提交的完整操作。
+
+    可能尚未送達、還在處理，或已受理而結果沒有落帳。本地無從分辨，只能以原鍵向供應商查核。
+    沒有意圖事件的轉接不在此列，沿用原有狀態。
+    """
+    _require_tenant_transaction(conn, tenant_id)
+    rows = conn.execute(
+        """SELECT d.payload FROM voice_transfer t
+           JOIN outbox_event d ON (d.tenant_id,d.aggregate_id)=(t.tenant_id,t.session_id)
+                AND d.aggregate_type='VoiceGatewayTransfer'
+                AND d.event_type='VoiceGateway.TransferDispatching' AND d.payload->>'local'=t.id::text
+           WHERE t.tenant_id=%s AND t.session_id=%s AND t.status='REQUESTED'
+             AND (%s::uuid IS NULL OR t.id=%s) AND NOT EXISTS (
+                 SELECT 1 FROM outbox_event m WHERE (m.tenant_id,m.aggregate_id)=(t.tenant_id,t.session_id)
+                 AND m.aggregate_type='VoiceGatewayTransfer'
+                 AND m.event_type='VoiceGateway.TransferRequested' AND m.payload->>'local'=t.id::text)
+           LIMIT 2""",
+        (tenant_id, session_id, transfer_id, transfer_id),
+    ).fetchall()
+    if len(rows) > 1:
+        raise PermissionError("ambiguous transfer dispatch")
+    return rows[0][0] if rows else None
 
 
 def read_transfer_connection_evidence(

@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 import time
 from typing import Callable
 
+from connectors.voice_gateway.errors import HandoffIsolationError
 from connectors.voice_gateway.types import (
     CatalogRegistration, ControlOwner, SessionState, ToolExecutionResult, ToolOutcome,
     TransportKind, VerificationTier, TransferState, RecordingDecision, RecordingProofKind,
@@ -11,6 +12,7 @@ from connectors.voice_gateway.types import (
 from services.conversations.agent import run_turn
 from services.execution.travel_tools import gateway_tools
 from services.ops.canary import CanaryClosed
+from .errors import VoiceStateConflict
 from .thread_binding import TrustedVoiceBinding
 
 
@@ -236,27 +238,53 @@ class TravelGateway:
         return applied
 
     def request_transfer(self, tenant_id, provider_ref, destination, *, attempt_id=None):
-        """attempt_id 是發起端的鍵，直接成為本地轉接的識別值。用過的鍵在呼叫供應商前就被拒絕。"""
-        route, _ = self._current(tenant_id, provider_ref)
+        """attempt_id 是發起端的鍵，直接成為本地轉接的識別值。用過的鍵在呼叫供應商前就被拒絕。
+
+        先提交完整操作，再於交易外呼叫供應商，最後另開交易落帳。每把鍵只有提交它的這一次會外呼。
+        """
+        route, record = self._current(tenant_id, provider_ref)
         self._require_projected(tenant_id, provider_ref)
-        called = False
-
-        def request():
-            nonlocal called
-            called = True
-            return self.boundary.request_transfer(**route.gateway(), target_queue="travel:" + destination)
-
+        if record.state is not SessionState.ACTIVE:
+            raise VoiceStateConflict("gateway session is not active")
+        with self.store.control(route) as (conn, _):
+            operation = self.store.prepare_transfer(conn, route, destination, attempt_id)
+        if operation is None:
+            return None
         try:
-            with self.store.control(route) as (conn, voice):
-                local = voice.request_transfer(conn, **route.local(), destination_ref=destination,
-                                               transfer_id=attempt_id)
-                return self.store.link_transfer(conn, route, local, request)
+            try:
+                remote = self.boundary.request_transfer(
+                    **route.gateway(), target_queue=operation["target_queue"], operation_key=operation["local"])
+            except HandoffIsolationError as exc:
+                if exc.code not in ("SESSION_CLOSED", "SESSION_DISCONNECTED"):
+                    raise
+                # 已受理的鍵會先回原紀錄，所以這兩種拒絕代表沒有受理。保留跟催，不留下未決轉接。
+                with self.store.control(route) as (conn, voice):
+                    voice.apply_transfer_result(conn, tenant_id=tenant_id, transfer_id=operation["local"],
+                                                status="FAILED")
+                return None
+            with self.store.control(route) as (conn, _):
+                self.store.link_transfer(conn, route, operation, remote)
         except Exception as exc:
-            if not called:
-                raise
-            # 供應商可能已受理，本地交易卻沒有提交，之後的拒絕也可能是因為先前那次已受理。
-            # 兩者都不能當成確定未送出。
+            # 供應商可能已受理，不能當成確定未送出，也不能再送。以 reconcile_transfer 查核。
             raise ConnectionError("transfer outcome unknown") from exc
+        return remote
+
+    def reconcile_transfer(self, tenant_id, provider_ref, attempt_id=None):
+        """以原鍵向供應商查核沒有落帳的轉接，查到才補記，絕不重送。回傳是否補記。
+
+        沒有查到不代表沒有受理，轉接維持不明。省略 attempt_id 時查核這通電話唯一未決的那一筆。
+        """
+        route = self._resolve(tenant_id, provider_ref)
+        with self.store.control(route) as (conn, _):
+            operation = self.store.unlinked_transfer(conn, route, attempt_id)
+        if operation is None:
+            return False
+        remote = self.boundary.get_transfer_by_operation(**route.gateway(), operation_key=operation["local"])
+        if remote is None:
+            return False
+        with self.store.control(route) as (conn, _):
+            self.store.link_transfer(conn, route, operation, remote)
+        return True
 
     def transfer_result(self, tenant_id, provider_ref, transfer_id, state, *, connected_ref=None):
         route, _ = self._current(tenant_id, provider_ref)
@@ -265,6 +293,8 @@ class TravelGateway:
                   TransferState.FAILED_NO_AGENT: "FAILED", TransferState.CANCELLED: "FAILED"}[state]
         if (state is TransferState.BRIDGED_CONNECTED) != bool(connected_ref):
             raise ValueError("connected evidence mismatch")
+        # 供應商的回報可能早於受理結果落帳。
+        self.reconcile_transfer(tenant_id, provider_ref)
         with self.store.control(route) as (conn, voice):
             local = self.store.transfer_id(conn, route, transfer_id)
             voice.apply_transfer_result(conn, tenant_id=tenant_id, transfer_id=local, status=status,
