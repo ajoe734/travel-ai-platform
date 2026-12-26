@@ -50,16 +50,18 @@ def _forge_transfer_requested(conn, *, tenant_id, session_id, thread_id,
 
 def test_transfer_id_resolves_same_local_attempt_and_status(call):
     """正常查核：遠端 transfer_id 從唯一的正式入口（attempt_evidence）唯讀解析出
-    同一筆本地轉接及其目前持久化狀態；transfer_id() 回傳的字串須與該入口一致。"""
+    同一筆本地轉接及其目前持久化狀態；transfer_id() 回傳的字串須與該入口一致，
+    也就是發起端指定的鍵。"""
     gateway, route = call
     args = (route.binding.tenant_id, route.binding.provider_ref)
-    transfer = gateway.request_transfer(*args, "desk")
+    key = uid()
+    transfer = gateway.request_transfer(*args, "desk", attempt_id=key)
     gateway.transfer_result(*args, transfer.transfer_id, TransferState.RINGING)
     with gateway.store.control(route) as (conn, _):
         evidence = gateway.store.attempt_evidence(conn, route, transfer.transfer_id)
         assert evidence.status == "RINGING" and evidence.connection is None
         local = gateway.store.transfer_id(conn, route, transfer.transfer_id)
-        assert local == evidence.transfer_id
+        assert local == evidence.transfer_id == key
 
 
 def test_transfer_id_repeat_lookup_has_no_side_effect(call):

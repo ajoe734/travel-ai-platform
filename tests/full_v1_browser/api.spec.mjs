@@ -226,7 +226,9 @@ test('FLOW-01 接手、回覆、轉接查核、交還，逐步核對資料庫', 
   await expect(page.locator('#transfer-submit')).toHaveCount(0);
   await expect.soft(voice).toContainText('轉接中', { timeout: 1_000 });
   const attempt = async () => only((await host.facts()).transfers);
-  const [transferId] = await attempt();
+  const requested = only(posts('transfer')), transferId = requested.key;
+  expect(transferId).toMatch(UUID);
+  expect(await requested.response.json()).toMatchObject({ state: 'REQUESTED', attempt_id: transferId });
   expect(await attempt()).toEqual([transferId, 'REQUESTED', 'TRANSFERRING']);
   await page.click('#check-transfer-btn');
   await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
@@ -420,21 +422,166 @@ test('CUT-RETURN 恢復 AI 提交後中斷，重讀原 Thread 確認', async ({ 
   await unchanged(host, after, '查核');
 });
 
-test('CUT-TRANSFER 轉接提交後中斷，反覆查核也不重送', async ({ open, signIn }) => {
+// 送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。
+async function transferUnknown({ page, posts }, host) {
+  await queued({ page }, host);
+  await page.click('#transfer-submit');
+  await expect(app(page)).toContainText('上一個操作的結果尚未確認，請勿重新送出');
+  const { key, body, path } = only(posts('transfer'));
+  expect(key).toMatch(UUID);
+  return { key, body, path, evidence: { case_id: host.voice_case, session_id: host.voice, attempt_id: key } };
+}
+
+// 結果不明時，畫面不得顯示成功、失敗、衝突或確定未送出，也沒有其他可寫操作。
+async function staysUnknown(page) {
+  await expect(app(page)).toContainText('尚未查到這次轉接的紀錄');
+  await expect(app(page)).not.toContainText(/已查核|轉接失敗|已送出轉接|THREAD_CONFLICT|CHANNEL_UNAVAILABLE|未送出/);
+  await expect(page.locator('#actions-panel button')).toHaveCount(0);
+}
+
+test('CUT-TRANSFER 轉接提交後中斷，以原鍵查到實際狀態並恢復操作', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await host.send('cut', { action: 'transfer' });
+  const { key, body, path, evidence } = await transferUnknown(user, host);
+  const after = await host.facts();
+  expect(after.transfers).toEqual([[key, 'REQUESTED', 'TRANSFERRING']]);
+  await page.click('#recheck-btn');
+  await expect(app(page)).toContainText('上次轉接結果：已查核尚未接通（REQUESTED）');
+  await expect(app(page)).not.toContainText('transfer_id');
+  const checked = only(posts('transfer-evidence'));
+  expect([checked.path, checked.body]).toEqual([`/v1/threads/${host.thread}/transfer-evidence`, evidence]);
+  await unchanged(host, after, '查核');
+  // 晚到的原請求與其他範圍的查核都不改變結果。
+  expect(await post(page, path, body, key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
+  for (const change of [{ case_id: host.case }, { session_id: host.line }, { attempt_id: randomUUID() }]) {
+    expect(await post(page, checked.path, { ...evidence, ...change })).toMatchObject({ status: null, connected: false });
+  }
+  const south = await signIn(host, 'south');
+  expect(await post(south.page, checked.path, evidence)).toMatchObject(refusal(403, 'SCOPE_DENIED'));
+  await unchanged(host, after, '晚到的原請求與他人查核');
+  // 其他操作已恢復，轉接可繼續查核到接通。
+  await page.click('#claim-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+  await host.send('pbx', { state: 'RINGING' });
+  await host.send('pbx', { state: 'BRIDGED_CONNECTED' });
+  await page.click('#check-transfer-btn');
+  await expect(app(page)).toContainText('上次轉接結果：已查核接通');
+  expect((await host.facts()).transfers).toEqual([[key, 'CONNECTED', 'CLOSED']]);
+  // 頁面只送出一次，另一次是上面模擬的晚到請求。
+  expect(posts('transfer')).toHaveLength(2);
+  expect(await host.send('provider')).toBe(1);
+});
+
+test('LOST-TRANSFER 轉接沒有送達，顯示尚未查到並由真人決定以同一鍵再送', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await page.route('**/transfer', route => route.abort(), { times: 1 });
+  const { key, body, path, evidence } = await transferUnknown(user, host);
+  const before = await host.facts();
+  expect(before.transfers).toEqual([]);
+  for (let i = 0; i < 3; i++) {
+    await redraw(page, () => page.click('#recheck-btn'));
+    await staysUnknown(page);
+  }
+  expect(posts('transfer-evidence').map(c => c.body)).toEqual(Array(3).fill(evidence));
+  expect(posts('transfer')).toHaveLength(1);
+  await unchanged(host, before, '反覆查核');
+  await page.click('#resend-transfer-btn');
+  await expect(app(page)).toContainText('已送出轉接請求');
+  await expect(page.locator('#claim-btn')).toBeVisible();
+  const second = posts('transfer')[1];
+  expect(posts('transfer')).toHaveLength(2);
+  expect([second.key, second.body, second.status]).toEqual([key, body, 200]);
+  const done = await host.facts();
+  expect(done.transfers).toEqual([[key, 'REQUESTED', 'TRANSFERRING']]);
+  // 原請求晚到時由資料庫擋下。
+  expect(await post(page, path, body, key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
+  await unchanged(host, done, '晚到的原請求');
+  expect(await host.send('provider')).toBe(1);
+});
+
+test('LATE-TRANSFER 再送前原請求已晚到，先以原鍵查到結果而不顯示衝突', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await page.route('**/transfer', route => route.abort(), { times: 1 });
+  const { key, body, path } = await transferUnknown(user, host);
+  await page.click('#recheck-btn');
+  await staysUnknown(page);
+  expect(await post(page, path, body, key)).toMatchObject({ status: 200, attempt_id: key });
+  const arrived = await host.facts();
+  await page.click('#resend-transfer-btn');
+  await expect(app(page)).toContainText('上次轉接結果：已查核尚未接通（REQUESTED）');
+  await expect(app(page)).not.toContainText('THREAD_CONFLICT');
+  expect(posts('transfer').map(c => [c.key, c.status])).toEqual([[key, undefined], [key, 200], [key, 409]]);
+  await unchanged(host, arrived, '被拒的再送');
+  expect(await host.send('provider')).toBe(1);
+});
+
+test('RETRY-TRANSFER 查核為 FAILED 後再次轉接使用新鍵並成立', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await host.send('cut', { action: 'transfer' });
+  const { key, body, path } = await transferUnknown(user, host);
+  await host.send('pbx', { state: 'FAILED_NO_AGENT' });
+  await page.click('#recheck-btn');
+  await expect(app(page)).toContainText('上次轉接結果：已查核未接通（失敗）');
+  const failed = await host.facts();
+  expect(failed.transfers).toEqual([[key, 'FAILED', 'ACTIVE']]);
+  // 通話已回到 ACTIVE，晚到的原請求仍被同一把鍵擋下。
+  expect(await post(page, path, body, key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
+  await unchanged(host, failed, '失敗後晚到的原請求');
+  await page.click('#transfer-submit');
+  await expect(app(page)).toContainText('已送出轉接請求');
+  const again = posts('transfer').at(-1);
+  expect(again.key).toMatch(UUID);
+  expect(again.key).not.toBe(key);
+  expect((await host.facts()).transfers).toEqual([[key, 'FAILED', 'TRANSFERRING'], [again.key, 'REQUESTED', 'TRANSFERRING']]);
+  expect(await host.send('provider')).toBe(2);
+});
+
+test('HALF-TRANSFER 供應商已受理但本地沒有提交，結果維持不明且不造成第二次轉接', async ({ open, signIn }) => {
   const host = await open();
   const user = await signIn(host, 'staff');
   const { page, posts } = user;
   await queued(user, host);
-  await host.send('cut', { action: 'transfer' });
+  const before = await host.facts();
+  await host.send('lose_commit');
   await page.click('#transfer-submit');
   await expect(app(page)).toContainText('上一個操作的結果尚未確認，請勿重新送出');
-  const after = await host.facts();
-  expect(only(after.transfers).slice(1)).toEqual(['REQUESTED', 'TRANSFERRING']);
-  for (let i = 0; i < 3; i++) await redraw(page, () => page.click('#recheck-btn'));
-  await expect(app(page)).toContainText('目前身分或狀態沒有可操作的項目');
-  await expect(page.locator('#actions-panel button')).toHaveCount(0);
-  expect(posts().map(c => c.action)).toEqual(['transfer']);
-  await unchanged(host, after, '反覆查核');
+  await page.click('#recheck-btn');
+  await staysUnknown(page);
+  for (let i = 0; i < 2; i++) {
+    await redraw(page, () => page.click('#resend-transfer-btn'));
+    await staysUnknown(page);
+  }
+  const sent = posts('transfer');
+  expect(sent.map(c => c.status)).toEqual([503, 503, 503]);
+  expect(new Set(sent.map(c => c.key)).size).toBe(1);
+  await unchanged(host, before, '沒有提交的轉接');
+  expect(await host.send('provider')).toBe(1);
+});
+
+test('DOUBT-TRANSFER 轉接紀錄互相矛盾，查核與再送都維持尚未查到', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await host.send('cut', { action: 'transfer' });
+  const { key } = await transferUnknown(user, host);
+  await host.send('contradict', { transfer: key });
+  const before = await host.facts();
+  await page.click('#recheck-btn');
+  await staysUnknown(page);
+  await redraw(page, () => page.click('#resend-transfer-btn'));
+  await staysUnknown(page);
+  expect(posts('transfer').map(c => c.key)).toEqual([key, key]);
+  expect(posts('transfer')[1].status).toBe(409);
+  await unchanged(host, before, '查核與再送');
+  expect(await host.send('provider')).toBe(1);
 });
 
 test('RACE-01 兩個工作階段搶同一次接手，只有一方成功', async ({ open, signIn }) => {
@@ -708,7 +855,7 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
   const scenario = new Scenario();
   const server = await startServer(scenario);
   const claimKey = sent.find(c => c.action === 'claim').key, replyKey = sent.find(c => c.action === 'reply').key;
-  const swap = { [host.thread]: ID.thread, [host.case]: ID.case, [host.work]: ID.work, [host.attempt]: ID.attempt,
+  const swap = { [host.thread]: ID.thread, [host.case]: ID.case, [host.voice_case]: ID.voiceCase, [host.work]: ID.work, [host.attempt]: ID.attempt,
     [host.inbound]: ID.inbound, [host.voice]: scenario.sessions.find(s => s.channel_type === 'VOICE').session_id };
   const translate = value => value === undefined ? undefined : JSON.parse(Object.entries(swap)
     .reduce((text, [from, to]) => text.replaceAll(from, to), JSON.stringify(value)));
@@ -725,21 +872,18 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
     const voice = sessions?.find(s => s.channel_type === 'VOICE');
     return header && [header.ownership.state, header.ownership.human_connected, voice.raw_status, voice.connection_status].join();
   };
-  let transferAttempt;
   const compare = async (label, formal, method, path, key, body) => {
     const copy = shift(body);
-    if (copy?.attempt_id && label === 'transfer-evidence') copy.attempt_id = transferAttempt;
     const response = await fetch(server.url + translate(path), { method, body: copy && JSON.stringify(copy),
       headers: key ? { 'Idempotency-Key': key } : {} });
     const json = await response.json();
-    if (label === 'transfer') transferAttempt = json.attempt_id;
     return [...['status', 'content-type', 'x-trace-id'].flatMap(name => {
       const values = [formal[name], name === 'status' ? response.status : response.headers.get(name)];
       const [a, b] = name === 'x-trace-id' ? values.map(value => UUID.test(value)) : values;
       return a === b ? [] : [`${label} ${name}：正式 ${a}，合成 ${b}`];
     }), ...(states(formal.json) === states(json) ? [] : [`${label} 狀態：正式 ${states(formal.json)}，合成 ${states(json)}`]),
-    // 錯誤代碼與查核結論的值也要相同。
-    ...['code', 'verified'].flatMap(name => formal.json[name] === json[name] ? [] :
+    // 錯誤代碼、查核結論與轉接的鍵也要相同。
+    ...['code', 'verified', 'connected', 'attempt_id'].flatMap(name => formal.json[name] === json[name] ? [] :
       [`${label} ${name}：正式 ${formal.json[name]}，合成 ${json[name]}`]),
     // work_events 以 Work 識別值為鍵，先換成合成伺服器的識別值再比對。
     ...differences(translate(formal.json), json, label)];
@@ -750,6 +894,8 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
       method, path, key, body));
   }
   const thread = `/v1/threads/${host.thread}`;
+  const { key: transferKey } = sent.find(c => c.action === 'transfer');
+  const transferred = { case_id: host.voice_case, session_id: host.voice, attempt_id: transferKey };
   const takeover = { case_id: host.case, work_id: host.work, attempt_id: host.attempt, owner_epoch: 4 };
   for (const [label, path, body, key] of [
     ['查核併入 Work', `${thread}/takeover-evidence`, takeover],
@@ -760,8 +906,14 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
     ['重送 reply', `${thread}/reply`, { expected_epoch: 4, causation_id: host.inbound, text: '比對欄位' }, replyKey],
     ['非標準 UUID 的鍵', `${thread}/claim`, { expected_epoch: 6 }, 'not-a-uuid'],
     ['空白回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: ' ' }, replyKey],
-    ['轉接中再轉接', `${thread}/transfer`, { session_id: host.voice }],
-    ['轉接未知會話', `${thread}/transfer`, { session_id: randomUUID() }],
+    ['轉接中再轉接', `${thread}/transfer`, { session_id: host.voice }, randomUUID()],
+    ['重送 transfer', `${thread}/transfer`, { session_id: host.voice }, transferKey],
+    ['轉接缺少鍵', `${thread}/transfer`, { session_id: host.voice }],
+    ['轉接使用非標準 UUID 的鍵', `${thread}/transfer`, { session_id: host.voice }, 'not-a-uuid'],
+    ['轉接未知會話', `${thread}/transfer`, { session_id: randomUUID() }, randomUUID()],
+    ['查核未知的轉接', `${thread}/transfer-evidence`, { ...transferred, attempt_id: randomUUID() }],
+    ['以別的 Case 查核轉接', `${thread}/transfer-evidence`, { ...transferred, case_id: host.case }],
+    ['查核轉接缺欄位', `${thread}/transfer-evidence`, { ...transferred, case_id: undefined }],
     ['交還後回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: '已交還' }, randomUUID()],
     ['交還後再交還', `${thread}/release`, { expected_epoch: 6 }, randomUUID()],
     ['已交還後接手 Work', `/v1/workbench/works/${host.work}/take-over`, { case_id: host.case, reason: 'inbox',

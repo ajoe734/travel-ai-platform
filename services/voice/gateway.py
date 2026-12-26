@@ -235,13 +235,28 @@ class TravelGateway:
             raise
         return applied
 
-    def request_transfer(self, tenant_id, provider_ref, destination):
+    def request_transfer(self, tenant_id, provider_ref, destination, *, attempt_id=None):
+        """attempt_id 是發起端的鍵，直接成為本地轉接的識別值。用過的鍵在呼叫供應商前就被拒絕。"""
         route, _ = self._current(tenant_id, provider_ref)
         self._require_projected(tenant_id, provider_ref)
-        with self.store.control(route) as (conn, voice):
-            local = voice.request_transfer(conn, **route.local(), destination_ref=destination)
-            return self.store.link_transfer(conn, route, local, lambda: self.boundary.request_transfer(
-                **route.gateway(), target_queue="travel:" + destination))
+        called = False
+
+        def request():
+            nonlocal called
+            called = True
+            return self.boundary.request_transfer(**route.gateway(), target_queue="travel:" + destination)
+
+        try:
+            with self.store.control(route) as (conn, voice):
+                local = voice.request_transfer(conn, **route.local(), destination_ref=destination,
+                                               transfer_id=attempt_id)
+                return self.store.link_transfer(conn, route, local, request)
+        except Exception as exc:
+            if not called:
+                raise
+            # 供應商可能已受理，本地交易卻沒有提交，之後的拒絕也可能是因為先前那次已受理。
+            # 兩者都不能當成確定未送出。
+            raise ConnectionError("transfer outcome unknown") from exc
 
     def transfer_result(self, tenant_id, provider_ref, transfer_id, state, *, connected_ref=None):
         route, _ = self._current(tenant_id, provider_ref)

@@ -45,17 +45,13 @@ function decisionInfo(value) {
 //   機制本身，是 Interaction#lastAttempt：重送同一份內容時沿用同一把 Idempotency-Key，即使原
 //   逾時請求其實稍後才真正落地，伺服器既有的鍵去重（claim／release 的 'replayed event'、reply 的
 //   'duplicate reply'，均為 409）也只會讓重送拿到一個乾淨的衝突通知，不會造成兩筆真正的事件。
-// - undefined：維持既有 verify/reconcile 攔阻——transfer 永遠回傳 undefined。
+// - undefined：維持既有 verify/reconcile 攔阻——transfer 永遠回傳 undefined，時間線沒有逐次轉接的證據。
 //   sessions[].connection_status 只反映「目前是否接通」，不區分這是轉接前就存在的既有接通，
 //   還是本次轉接造成的結果（services/conversations/timeline_projection.py 的 connection_evidences
 //   是逐 session、不是逐次轉接嘗試），用它來判斷「這次轉接是否成功」會在暖轉接（轉接一個本來就
-//   已接通的 session）時把轉接前既有的接通誤判為本次轉接的證據。查明只能到「沒有可歸因於這次
-//   嘗試的收據」為止，維持卡住，不得只靠猜測解除。transfer-evidence（services/application/
-//   threads.py 新增，核對逐次轉接嘗試本身，不是 session 目前是否接通）已接通，但只在
-//   thread-workbench.mjs 以真人明確點擊「查核轉接結果」時呼叫，不是這裡被動解除——transfer
-//   本身沒有 Idempotency-Key 可重送（services/application/threads.py 的 _COMMANDS["transfer"]
-//   不要求 key），重送語意與 claim／release／reply 不同，這個函式繼續維持卡住，交由畫面另外
-//   呈現查核結果，不在這裡自動解除 #pending。
+//   已接通的 session）時把轉接前既有的接通誤判為本次轉接的證據。改由 thread-workbench.mjs 在
+//   真人按下重新查核後，以原鍵呼叫 transfer-evidence 核對那一次轉接，查到才呼叫 forget()，
+//   查不到時只能由真人以 resend() 再送。
 function threadReconciliation(pending, data) {
   const ownership = data?.header?.ownership;
   if (!ownership) return undefined;
@@ -128,7 +124,7 @@ export class Interaction {
   #history = [];
   #drafts = new Map();
   #pending = new Map();
-  // thread 的 claim／release／reply／transfer 送出逾時後，若畫面判定（無論對或錯）原請求
+  // thread 的 claim／release／reply 送出逾時後，若畫面判定（無論對或錯）原請求
   // 「看起來還沒套用」而允許重送，重送仍可能剛好追上原逾時請求稍後才真正落地——這是
   // threadReconciliation／confirmWeak 本身承認無法排除的殘留機率（見該函式註解），不能靠
   // 加大確認次數徹底消除（任何有限次數的重整都無法排除「原請求比這些重整全部加起來還慢」）。
@@ -159,6 +155,9 @@ export class Interaction {
   //   主動選擇要再說一次同樣的話／再做一次同樣的操作，是全新的意圖，必須換一把新鍵讓伺服器
   //   當成新事件，不能被誤判成「原請求的重送」而沿用舊鍵、被伺服器的鍵去重擋成 409 或合併成
   //   同一筆事件。只有確定為 CLEARED（弱證據、不能排除原請求晚到）才繼續保留這把鍵不淘汰。
+  //
+  // transfer 不放在這裡。它的 body 只有 session_id，前一次查明為 FAILED 後，對同一通話再次轉接
+  // 是新的意圖，沿用舊鍵會一直得到 409。結果不明時原鍵留在 #pending，直到查明才移除。
   #lastAttempt = new Map();
   #approval;
   #serial = 0;
@@ -282,9 +281,35 @@ export class Interaction {
   // - 已經由別的管道確定這次動作的結果（takeover-evidence，或重讀原 Thread）。
   // - 真人在尚未查到原請求後決定再送，而且伺服器保證同一份租約只成立一次（take-over）。
   // 其他情況呼叫會戳破 CHECK_ORIGINAL 本身要擋的安全網。
-  forget(route) {
+  // 有 key 時只釋放那一筆。同一個 Thread 上較晚送出、結果仍不明的操作不受影響。
+  forget(route, key) {
     check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
-    this.#pending.delete(JSON.stringify([...this.#session.identity, route.group, route.id]));
+    const resource = JSON.stringify([...this.#session.identity, route.group, route.id]);
+    if (key === undefined || this.#pending.get(resource)?.key === key) this.#pending.delete(resource);
+  }
+
+  // 真人決定再送結果不明的轉接。鍵與內容都取自原請求，伺服器只會成立一筆。只有成功才解除：
+  // 被拒可能正是因為原請求已經成立，因此任何失敗都維持結果不明，由呼叫端以原鍵查核。
+  async resend(token) {
+    const { route, data, version, pending } = this.#state;
+    check(token === this.#serial && data && pending?.unknown && pending.action === 'transfer', 'STALE_FORM');
+    const { api, context } = this.#session;
+    const { action, key, body } = pending;
+    const resource = this.#resource();
+    const current = ++this.#serial;
+    this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending: { action, key, body } };
+    try {
+      const receipt = copy(await api.command(context, copy(route), { action, body, version, key }));
+      check(object(receipt), 'INVALID_RESPONSE');
+      this.#pending.delete(resource);
+      if (current !== this.#serial) return;
+      ++this.#serial;
+      this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };
+    } catch (error) {
+      if (current !== this.#serial && !(context === this.#session?.context && sessionError(error))) return;
+      this.#fail(error);
+      if (this.#session) Object.assign(this.#state, { phase: 'CHECK_ORIGINAL', pending });
+    }
   }
 
   // 讓沒有經過 Interaction 自己路由的外部唯讀查核呼叫（lease-evidence／transfer-evidence，
@@ -390,12 +415,13 @@ export class Interaction {
     // 重送同一個 thread 動作、同一份內容時沿用上一次用過的 Idempotency-Key（見 #lastAttempt
     // 宣告處的說明），讓伺服器既有的鍵去重擋下任何可能的重複效果；動作或內容一變就是新的
     // 意圖，換發新鍵。鍵依 (resource, action, body) 存放，不是只記「最近一次」——插入另一種
-    // 動作、或插入同一動作但不同內容的另一次送出，都不會蓋掉這份內容自己的記憶。
+    // 動作、或插入同一動作但不同內容的另一次送出，都不會蓋掉這份內容自己的記憶。transfer 除外。
     const attemptKey = JSON.stringify([resource, action, body]);
-    const remembered = route.group === 'thread' ? this.#lastAttempt.get(attemptKey) : undefined;
+    const reusable = route.group === 'thread' && action !== 'transfer';
+    const remembered = reusable ? this.#lastAttempt.get(attemptKey) : undefined;
     const key = remembered ? remembered.key : crypto.randomUUID();
     const command = { action, body, version, key };
-    if (route.group === 'thread') this.#lastAttempt.set(attemptKey, { key });
+    if (reusable) this.#lastAttempt.set(attemptKey, { key });
     const pending = { action, key: command.key, body };
     this.#pending.set(resource, pending);
     const current = ++this.#serial;

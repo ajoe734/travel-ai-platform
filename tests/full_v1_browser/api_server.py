@@ -26,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import psycopg  # noqa: E402
-from psycopg import sql  # noqa: E402
 
 from connectors.messaging import (  # noqa: E402
     ChannelOptIn, SignedTextWebhookVerifier, TextChannelAdapter, WebhookAccountConfig, default_text_capabilities,
@@ -47,6 +46,9 @@ from services.voice.thread_binding import TrustedVoiceBinding  # noqa: E402
 from services.workbench.repository import PostgresWorkbenchRepository  # noqa: E402
 from services.workbench.service import WorkbenchService  # noqa: E402
 from tests.db import conftest as database  # noqa: E402
+from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E402
+    contradict, provider_requests, tenant_tables,
+)
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
@@ -116,10 +118,14 @@ class Scenario:
         def transaction(_):
             with self.connect() as fresh, full_v1.store_transaction(fresh, **store):
                 yield fresh
+                if self.commit_lost:
+                    self.commit_lost = False
+                    raise psycopg.OperationalError("connection lost before commit")
 
-        self.binding, self.transfer = binding, None
+        self.binding, self.transfer, self.commit_lost = binding, None, False
         self.gateway = connected(GatewayStore(voice=voice, transaction=transaction, agent_options=None,
                                               segment=None), route)
+        self.accepted = provider_requests(self.gateway)
 
         adapter = TextChannelAdapter(
             tenant_id=tenant, account_id=account, environment="MOCK", channel_type="LINE", producer="line-fixture",
@@ -247,6 +253,19 @@ class Scenario:
             self.binding.tenant_id, self.binding.provider_ref, self.transfer, state,
             connected_ref=uid() if state is TransferState.BRIDGED_CONNECTED else None)
 
+    def lose_commit(self):
+        """下一次 Gateway 交易在供應商受理後提交失敗。"""
+        self.commit_lost = True
+
+    def contradict(self, transfer):
+        """讓這次轉接的紀錄與接通事件互相矛盾。"""
+        with psycopg.connect(self.admin) as admin:
+            contradict(admin, tenant_id=self.ids["tenant"], session_id=self.ids["voice"], transfer_id=transfer)
+
+    def provider(self):
+        """供應商端實際受理的轉接次數。"""
+        return len(self.accepted)
+
     def revoke_session(self, token):
         self.sessions.revoke(token)
 
@@ -299,19 +318,8 @@ class Scenario:
                                AND event_type='Conversation.CustomerReplyRequested' ORDER BY sequence""", tenant),
                 transfers=rows("""SELECT t.id::text,t.status,s.status FROM voice_transfer t JOIN voice_session s
                                   ON (s.tenant_id,s.id)=(t.tenant_id,t.session_id) WHERE t.tenant_id=%s
-                                  ORDER BY t.created_at""", tenant),
-                fingerprint={})
-            tables = conn.execute(
-                """SELECT c.table_name FROM information_schema.columns c JOIN information_schema.tables t
-                   USING (table_schema,table_name) WHERE c.table_schema='public' AND c.column_name='tenant_id'
-                   AND t.table_type='BASE TABLE' ORDER BY 1""").fetchall()
-            for table, in tables:
-                count, digest = conn.execute(sql.SQL(
-                    """SELECT count(*),md5(coalesce(string_agg(md5(t::text),'' ORDER BY md5(t::text)),''))
-                       FROM {} t WHERE tenant_id::text=ANY(%s)""").format(sql.Identifier(table)),
-                    (self.tenants,)).fetchone()
-                result["fingerprint"][table] = f"{count}:{digest}"
-        return result
+                                  ORDER BY t.created_at""", tenant))
+        return dict(result, fingerprint=tenant_tables(self.admin, self.tenants))
 
 
 class Server(ThreadingMixIn, WSGIServer):
@@ -326,7 +334,8 @@ class Handler(WSGIRequestHandler):
         pass
 
 
-COMMANDS = ("cut", "together", "pbx", "revoke_session", "revoke_membership", "calls", "database", "facts")
+COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
+            "revoke_membership", "calls", "database", "facts")
 
 
 def main():

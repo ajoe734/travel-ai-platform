@@ -24,7 +24,7 @@ const ref = n => ({ tenant_id: TENANT, id: uid(n) });
 export const ID = {
   tenant: TENANT, thread: uid(4), case: uid(2), voiceCase: uid(5), work: uid(73), task: uid(74), staff: uid(53), ai: uid(52),
   traveler: uid(51), attempt: uid(901), text: uid(31), voice: uid(33), inbound: uid(41), transcript: uid(42),
-  aiReply: uid(43), humanReply: uid(45), delivery: uid(46), receipt: uid(48), transferAttempt: uid(960),
+  aiReply: uid(43), humanReply: uid(45), delivery: uid(46), receipt: uid(48),
 };
 const AT = '2026-12-20T11:00:00Z';
 const LATER = '2026-12-20T12:00:00Z';
@@ -129,6 +129,7 @@ export class Scenario {
     this.faults = {};
     this.applied = [];
     this.takeovers = [];
+    this.transfers = [];
     this.transferStatuses = ['REQUESTED', 'CONNECTED'];
     this.refs = long ? LONG : { business_key: `booking:create:${uid(75)}`, external_ref: 'msg-ext-1', transfer_id: 'pbx-transfer-1' };
     this.ownership = { state: 'HUMAN_QUEUED', owner: { tenant_id: TENANT, id: ID.ai }, owner_epoch: 2, expires_at: LATER,
@@ -212,7 +213,7 @@ export class Scenario {
   }
 
   #command(action, body, key) {
-    if (['claim', 'release', 'reply'].includes(action) && !KEY.test(key)) return INVALID;
+    if (['claim', 'release', 'reply', 'transfer'].includes(action) && !KEY.test(key)) return INVALID;
     if (action === 'claim' || action === 'release') return this.#lease(action === 'claim' ? 'CLAIM' : 'RETURN', body, key);
     if (action === 'reply') {
       if (Object.keys(body).sort().join() !== 'causation_id,expected_epoch,text' || !body.text.trim()) return INVALID;
@@ -223,11 +224,13 @@ export class Scenario {
       return ok({ event_id: key, status: 'QUEUED' });
     }
     if (action === 'transfer') {
+      if (Object.keys(body).join() !== 'session_id') return INVALID;
       const voice = this.sessions.find(s => s.session_id === body.session_id && s.channel_type === 'VOICE');
       if (!voice) return DENIED;
-      if (voice.raw_status !== 'ACTIVE') return CONFLICT;
-      this.called = Object.assign(voice, { raw_status: 'TRANSFERRING', connection_status: 'TRANSFERRING' });
-      return ok({ state: 'REQUESTED', transfer_id: this.refs.transfer_id, attempt_id: ID.transferAttempt });
+      if (voice.raw_status !== 'ACTIVE' || this.transfers.some(t => t.attempt_id === key)) return CONFLICT;
+      Object.assign(voice, { raw_status: 'TRANSFERRING', connection_status: 'TRANSFERRING' });
+      this.transfers.push({ attempt_id: key, session_id: voice.session_id, case_id: voice.case.id });
+      return ok({ state: 'REQUESTED', transfer_id: this.refs.transfer_id, attempt_id: key });
     }
     if (action === 'lease-evidence') {
       const hit = this.applied.find(a => ['event_id', 'kind', 'attempt_id', 'expected_epoch'].every(k => a[k] === body[k]));
@@ -239,13 +242,17 @@ export class Scenario {
       return ok({ verified: this.takeovers.some(t => fields.every(k => t[k] === body[k])) });
     }
     if (action === 'transfer-evidence') {
-      if (body.attempt_id !== ID.transferAttempt) return ok({ status: null, connected: false, connected_at: null });
+      const fields = ['attempt_id', 'case_id', 'session_id'];
+      if (Object.keys(body).sort().join() !== fields.join()) return INVALID;
+      if (!this.transfers.some(t => fields.every(k => t[k] === body[k]))) {
+        return ok({ status: null, connected: false, connected_at: null });
+      }
       const status = this.transferStatuses.length > 1 ? this.transferStatuses.shift() : this.transferStatuses[0];
       const connected = status === 'CONNECTED';
       // 接通後原 AI 通話結束，接通證據留在會話上，不代表目前仍在通話。
       if (connected) {
-        Object.assign(this.called, { raw_status: 'CLOSED', connection_status: 'CLOSED', connected_at: AT,
-          connected_evidence_ref: { tenant_id: TENANT, id: ID.transferAttempt }, provider_result_ref: 'pbx-bridge-1' });
+        Object.assign(this.sessions.find(s => s.session_id === body.session_id), { raw_status: 'CLOSED', connection_status: 'CLOSED', connected_at: AT,
+          connected_evidence_ref: { tenant_id: TENANT, id: body.attempt_id }, provider_result_ref: 'pbx-bridge-1' });
       }
       return ok({ status, connected, connected_at: connected ? AT : null });
     }

@@ -209,6 +209,49 @@ def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     assert changes == [1, "desk"]
 
 
+def test_transfer_outcome_is_unknown_once_the_provider_was_called(native, monkeypatch):
+    """本地交易在供應商受理後失敗，或供應商因先前那次而拒絕，都不能回報成確定未送出。"""
+    from contextlib import contextmanager
+    from connectors.voice_gateway.errors import HandoffIsolationError
+    from services.voice.errors import VoiceStateConflict
+
+    gw, store, route = native
+    args = route.binding.tenant_id, route.binding.provider_ref
+    keys, failure = [], {}
+
+    class Voice:
+        def request_transfer(self, conn, *, transfer_id, **kwargs):
+            keys.append(transfer_id)
+            if "before" in failure:
+                raise failure["before"]
+            return transfer_id
+
+    @contextmanager
+    def control(route):
+        yield None, Voice()
+        if "commit" in failure:
+            raise failure["commit"]
+
+    monkeypatch.setattr(store, "control", control, raising=False)
+    monkeypatch.setattr(store, "link_transfer", lambda conn, route, local, request: request(), raising=False)
+    key = uid()
+    failure["before"] = VoiceStateConflict("voice transfer already requested")
+    with pytest.raises(VoiceStateConflict):
+        gw.request_transfer(*args, "desk", attempt_id=key)
+    assert gw.boundary.get_session(**route.gateway()).state is SessionState.ACTIVE
+    # 確實呼叫過供應商之後，即使原因屬於狀態衝突也不能原樣拋出。
+    failure = dict(commit=VoiceStateConflict("private"))
+    with pytest.raises(ConnectionError, match="transfer outcome unknown"):
+        gw.request_transfer(*args, "desk", attempt_id=key)
+    assert gw.boundary.get_session(**route.gateway()).state is SessionState.TRANSFERRING
+    failure = {}
+    with pytest.raises(ConnectionError) as refused:
+        gw.request_transfer(*args, "desk", attempt_id=key)
+    assert isinstance(refused.value.__cause__, HandoffIsolationError)
+    assert refused.value.__cause__.code == "TRANSFER_ALREADY_PENDING"
+    assert keys == [key] * 3
+
+
 @pytest.mark.parametrize("decision", ["GRANTED", "DECLINED"])
 def test_recording_commit_failure_disables_retention_but_keeps_call(native, monkeypatch, decision):
     from contextlib import contextmanager

@@ -313,18 +313,22 @@ class VoiceService:
         except LookupError as exc: raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
 
-    def request_transfer(self, conn: Any, *, tenant_id: str, session_id: str, destination_ref: str) -> str:
+    def request_transfer(self, conn: Any, *, tenant_id: str, session_id: str, destination_ref: str,
+                         transfer_id: str | None = None) -> str:
+        """transfer_id 由發起端指定時即為這次轉接的鍵，重複使用是狀態衝突。"""
         if destination_ref not in self.transfer_destinations:
             raise TransferDestinationRejected("transfer requires ACTIVE session and configured destination")
         self._check_live_session(conn, tenant_id, session_id)
-        transfer_id = _id()
+        transfer_id = transfer_id or _id()
         with conn.transaction():
             try:
-                voice_repository.create_transfer_from_active(conn, tenant_id=tenant_id, transfer_id=transfer_id, session_id=session_id, destination_ref=destination_ref)
+                created = voice_repository.create_transfer_from_active(conn, tenant_id=tenant_id, transfer_id=transfer_id, session_id=session_id, destination_ref=destination_ref)
             except RuntimeError as exc:
                 if voice_repository.get_session(conn, tenant_id=tenant_id, session_id=session_id) is None:
                     raise VoiceSessionNotFound("voice session not found") from exc
                 raise TransferDestinationRejected(str(exc)) from exc
+            if not created:
+                raise VoiceStateConflict("voice transfer already requested")
             if self._on_duty is not None and self._on_duty(tenant_id, destination_ref) is not True:
                 self._transfer_result(conn, tenant_id, transfer_id, "FAILED", None, "NO_ON_DUTY")
         return transfer_id

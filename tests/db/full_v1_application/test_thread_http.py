@@ -531,9 +531,10 @@ def test_transfer_uses_bound_live_session(conn, stores, app_database_url):
                             voice=lambda *_: (gateway, "desk"))
     app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None, threads=runtime)
     path = f"/v1/threads/{thread}/transfer"
-    assert call(app, "POST", path, body=dict(session_id=uid()))[0] == 403
-    status, result, _ = call(app, "POST", path, body=dict(session_id=sid))
-    assert status == 200 and result["state"] == "REQUESTED"
+    key = {"HTTP_IDEMPOTENCY_KEY": uid()}
+    assert call(app, "POST", path, body=dict(session_id=uid()), headers=key)[0] == 403
+    status, result, _ = call(app, "POST", path, body=dict(session_id=sid), headers=key)
+    assert (status, result["state"], result["attempt_id"]) == (200, "REQUESTED", key["HTTP_IDEMPOTENCY_KEY"])
     gateway.transfer_result(tenant, binding.provider_ref, result["transfer_id"], TransferState.RINGING)
     with transaction(None):
         assert conn.execute("SELECT status FROM voice_transfer WHERE tenant_id=%s AND session_id=%s",
@@ -544,6 +545,7 @@ def test_transfer_uses_bound_live_session(conn, stores, app_database_url):
                             TransferState.BRIDGED_CONNECTED, connected_ref=bridge)
     with transaction(None):
         latest = gateway.store.transfer_id(conn, route, result["transfer_id"])
+        assert latest == result["attempt_id"]
         # 模擬同一通話交還前的舊紀錄。只有新轉接具備可驗證的完整 outbox 證據。
         conn.execute("""INSERT INTO voice_transfer
             (tenant_id,id,session_id,destination_ref,status,provider_result_ref,created_at,updated_at)

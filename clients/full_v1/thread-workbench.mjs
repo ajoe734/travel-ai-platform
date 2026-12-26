@@ -26,7 +26,7 @@
 // services.conversations.transfer_evidence.read_transfer_attempt_evidence 與
 // services.conversations.work_takeover_evidence.read_work_takeover_evidence。這裡用
 // api.command() 直接呼叫（不經過 Interaction.submit()／#pending——這些動作本身是唯讀
-// 查核，不是會寫入或觸發操作的命令），在 recheck／轉接收據兩處作為「以其他管道獨立確定
+// 查核，不是會寫入或觸發操作的命令），在 recheck 作為「以其他管道獨立確定
 // 結果」後呼叫 Interaction.forget() 的依據（見 interaction.mjs forget() 的既有說明）；
 // 失敗或未查核到時完全不影響既有流程，繼續交由 interaction.mjs 既有的弱證據查核與人工
 // 確認收尾，不是取代、是補一條更快、更可信的確認管道。
@@ -144,21 +144,24 @@ function transferable(sessions) {
 // read_transfer_attempt_evidence）逐次核對這一次轉接嘗試（以 attempt_id 本身，不是
 // session 目前是否接通）得到；未查核過，或查核後仍是 UNKNOWN，都只能顯示剛送出時的
 // REQUESTED／FAILED，不能把 session 當下的連線狀態冒充成這次轉接的結果。transfer_id
-// （provider 端遠端編號）只用來給真人對照顯示，不是查核用的鍵。
+// （provider 端遠端編號）只用來給真人對照顯示，不是查核用的鍵。回應中斷後以原鍵查回的收據
+// 沒有這個編號，不顯示。
 function renderTransferReceipt(receipt) {
   if (!receipt) return '';
+  const remote = receipt.transfer_id ? `transfer_id ${esc(receipt.transfer_id)}` : '';
+  const only = remote && `（${remote}）`, also = remote && `，${remote}`;
   // checkError：上一次點擊「查核轉接結果」遇到暫時性失敗（逾時／5xx／網路，不是 401/403——
   // 那會直接清空整筆 receipt，見 handle() 的 check-transfer 分支），不是查核後確定的結果，
   // 維持原本顯示的同時明確提示可以重試，不冒充成功或失敗。
   const retryHint = receipt.checkError ? '<p class="notice" role="alert">上次查核暫時失敗，請重試。</p>' : '';
   if (receipt.evidence) {
     const { status, connected } = receipt.evidence;
-    if (connected) return `${retryHint}<p class="muted">上次轉接結果：已查核接通（transfer_id ${esc(receipt.transfer_id)}）</p>`;
-    if (status === 'FAILED') return `${retryHint}<p class="muted">上次轉接結果：已查核未接通（失敗，transfer_id ${esc(receipt.transfer_id)}）</p>`;
-    if (status) return `${retryHint}<p class="muted">上次轉接結果：已查核尚未接通（${esc(status)}，transfer_id ${esc(receipt.transfer_id)}）
+    if (connected) return `${retryHint}<p class="muted">上次轉接結果：已查核接通${only}</p>`;
+    if (status === 'FAILED') return `${retryHint}<p class="muted">上次轉接結果：已查核未接通（失敗${also}）</p>`;
+    if (status) return `${retryHint}<p class="muted">上次轉接結果：已查核尚未接通（${esc(status)}${also}）
       <button data-act="check-transfer" id="check-transfer-btn">重新查核轉接結果</button></p>`;
   }
-  const label = receipt.state === 'REQUESTED' ? `已送出轉接請求（transfer_id ${esc(receipt.transfer_id)}），尚未接通` :
+  const label = receipt.state === 'REQUESTED' ? `已送出轉接請求${only}，尚未接通` :
     receipt.state === 'FAILED' ? '轉接失敗，渠道未能提出轉接' : esc(receipt.state);
   const action = receipt.state === 'REQUESTED'
     ? '<button data-act="check-transfer" id="check-transfer-btn">查核轉接結果</button>' : '';
@@ -242,7 +245,21 @@ function renderWorkCheck(continuation) {
   <button data-act="logout" id="logout-btn">登出</button>`;
 }
 
-function renderThread(state, lastTransferReceipt, pendingConfirmation, continuationRevokedNotice) {
+// Thread 上的操作結果不明。轉接另有以原鍵查核的結果：只有明確「尚未查到」才提供再次送出，而且一定
+// 由真人按下。查核成功時不會停在這裡。
+const TRANSFER_CHECK = {
+  NOT_FOUND: '尚未查到這次轉接的紀錄。請求可能沒有送達，也可能還在處理中，或紀錄有待核對。',
+  FAILED: '轉接查核暫時失敗，請稍後重新查核。',
+};
+function renderUnresolved(pending, transferCheck) {
+  const check = transferCheck?.key === pending.key ? transferCheck.outcome : undefined;
+  return `<div class="notice" role="alert">${TRANSFER_CHECK[check] || '上一個操作的結果尚未確認，請勿重新送出。'}<button data-act="recheck" id="recheck-btn">重新查核</button></div>
+  ${check === 'NOT_FOUND' ? `
+  <p class="muted">再次送出會使用原本的識別碼與同一通話，原請求已經成立時伺服器會拒絕，不會轉接兩次。</p>
+  <button data-act="resend-transfer" id="resend-transfer-btn">再次送出轉接</button>` : ''}`;
+}
+
+function renderThread(state, lastTransferReceipt, pendingConfirmation, continuationRevokedNotice, transferCheck) {
   const { data, actions, pending, error } = state;
   // 送出失敗的當下（#fail()）Interaction 還沒有機會重新讀取投影，此時 state.data 還不存在——
   // 這不是「資料遺失」，是「原本就還沒查到最新結果」，必須先讓真人查核，不能假裝畫面仍完整。
@@ -263,7 +280,7 @@ function renderThread(state, lastTransferReceipt, pendingConfirmation, continuat
   const transferTargets = transferable(data.sessions);
   return `
   <h2 id="thread-heading" tabindex="-1">Thread ${esc(h.thread?.id)}</h2>
-  ${stuck ? `<div class="notice" role="alert">上一個操作的結果尚未確認，請勿重新送出。<button data-act="recheck" id="recheck-btn">重新查核</button></div>` : ''}
+  ${stuck ? renderUnresolved(pending, transferCheck) : ''}
   ${continuationRevokedNotice ? `<div class="notice" role="alert">${esc(continuationRevokedNotice)}</div>` : ''}
   ${renderContinuationConfirmation(pendingConfirmation)}
   <section class="card">
@@ -465,6 +482,8 @@ export function mount(doc, fetchSession, domains) {
   let focusedToken;
   // Thread 鍵 → 上次轉接收據；見 transferReceiptKey() 的隔離說明。
   const transferReceipts = new Map();
+  // 結果不明的轉接最近一次查核：{ key, outcome }。鍵與內容仍以 Interaction 的 #pending 為準。
+  let transferCheck;
 
   // render() 會換掉整個畫面，原本有焦點的元件隨之消失，瀏覽器會把焦點丟回 body。依序還原：
   // 返回時的觸發元件、開啟畫面時指定的入口、重繪前的同一個元件，都不在就落到畫面標題。
@@ -495,7 +514,8 @@ export function mount(doc, fetchSession, domains) {
     // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
     // 下一個登入或不同租戶的畫面；見 transferReceiptKey() 的隔離說明。
     if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) {
-      transferReceipts.clear(); pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
+      transferReceipts.clear(); transferCheck = undefined;
+      pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
     }
     const focused = doc.activeElement?.id;
     const thread = state.route?.group === 'thread' && state.data
@@ -528,7 +548,7 @@ export function mount(doc, fetchSession, domains) {
           pendingWorkContinuation = undefined;
         }
       }
-      root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)), pendingConfirmation, continuationRevokedNotice);
+      root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)), pendingConfirmation, continuationRevokedNotice, transferCheck);
     }
     else root.innerHTML = renderHome(state);
     for (const [id, value] of inputs) {
@@ -799,6 +819,37 @@ export function mount(doc, fetchSession, domains) {
     } finally { continuation.sending = false; }
   }
 
+  // transfer-evidence 核對的 case_id 範圍是 session 自己的 case（services/conversations/
+  // timeline_projection.py 的 session.case），不是 Thread 當下的 active_case：同一個 Thread 可能有
+  // 多個 Case，也可能沒有活動 Case。
+  const caseOf = (data, session_id) => data?.sessions?.find(s => s.session_id === session_id)?.case?.id;
+  const transferEvidence = (context, threadId, { caseId, sessionId, attempt_id }) =>
+    api.command(context, { group: 'thread', id: threadId }, { action: 'transfer-evidence',
+      body: { case_id: caseId, session_id: sessionId, attempt_id } });
+
+  // 重讀 Thread 後，仍結果不明的轉接以原鍵查核。鍵與會話取自 Interaction 保留的原請求，案件取自
+  // 剛重讀的同一會話。查到就留下收據並釋放卡住的操作，查不到或查核失敗都維持結果不明。
+  async function checkTransfer() {
+    const { route, context, token, data, pending } = ui.state;
+    if (route?.group !== 'thread' || !data || !pending?.unknown || pending.action !== 'transfer') return;
+    const receipt = { state: 'REQUESTED', attempt_id: pending.key, sessionId: pending.body.session_id,
+      caseId: caseOf(data, pending.body.session_id) };
+    let evidence, failure;
+    if (receipt.caseId) { // 沒有案件就沒有完整的查核範圍，不能宣稱查過。
+      try { evidence = await transferEvidence(context, route.id, receipt); } catch (error) { failure = error; }
+    }
+    // 查核期間登出、切店、離開或重新整理都會換掉 token，晚到的結果不套用。
+    if (ui.state.token !== token || (failure && ui.invalidateOn(failure))) return;
+    if (!evidence?.status) {
+      transferCheck = { key: pending.key, outcome: evidence?.status === null ? 'NOT_FOUND' : 'FAILED' };
+      return;
+    }
+    transferCheck = undefined;
+    transferReceipts.set(transferReceiptKey(context, route.id), { ...receipt, evidence });
+    ui.forget(route, pending.key);
+    await ui.refresh();
+  }
+
   // recheck 確定了卡住的 claim／release 到底有沒有生效之後，若正好有一筆等待續辦的 Work，
   // 依查核結果決定續辦或放棄（放棄不是遺失——是這次 claim／release 確定沒有生效，使用者
   // 本來就可以、也應該重新操作，下一次送出會設定一筆新的 continuation）。
@@ -944,7 +995,7 @@ export function mount(doc, fetchSession, domains) {
           // recheck 可再試，期間 maybeContinueWork() 改走人工確認而不是自動續辦（見該函式的
           // 說明）。
         } else if (result.outcome === 'VERIFIED') {
-          ui.forget({ group: 'thread', id: threadId });
+          ui.forget({ group: 'thread', id: threadId }, attempt.key);
           pendingLeaseAttempt = undefined;
         } else if (result.outcome === 'NO_CHANNEL') {
           // 只有呼叫端自己缺少查核所需欄位（event_id／kind／attempt／expected_epoch 不足，見
@@ -960,8 +1011,24 @@ export function mount(doc, fetchSession, domains) {
         }
       }
       await ui.refresh();
+      await checkTransfer();
       await maybeContinueWork();
     });
+    // 尚未查到原轉接時，真人決定以原鍵再送一次。被拒或回應又中斷時先重讀並以原鍵查核，不直接
+    // 顯示成衝突：最可能的原因就是原請求已經成立。
+    if (act === 'resend-transfer') {
+      const { token, route, data, pending } = ui.state;
+      if (!pending?.unknown || transferCheck?.key !== pending.key || transferCheck.outcome !== 'NOT_FOUND') return;
+      const sessionId = pending.body.session_id, caseId = caseOf(data, sessionId);
+      return guarded(async () => {
+        await ui.resend(token);
+        const { phase, context, receipt } = ui.state;
+        if (phase === 'RECEIVED') transferReceipts.set(transferReceiptKey(context, route.id), { ...receipt, caseId, sessionId });
+        else if (phase !== 'CHECK_ORIGINAL') return;
+        await ui.refresh();
+        await checkTransfer();
+      });
+    }
     // claim 側弱證據確定生效之後、release 在 lease-evidence 未查到 verified:true 時，都交由
     // 真人明確確認才真的送出 work.take-over／return-to-ai（見 maybeContinueWork() 的說明）——
     // 不是這裡另外猜一個核對條件。CONFIRM_ACTIONS／ABANDON_ACTIONS 把這組資料集中成單一
@@ -1111,15 +1178,7 @@ export function mount(doc, fetchSession, domains) {
     if (act === 'transfer') {
       const threadId = ui.state.route.id;
       const session_id = field('transfer-session').value;
-      // transfer-evidence 核對的 case_id 範圍是這個 session 自己的 case（services/
-      // conversations/timeline_projection.py 的 session.case，services/application/
-      // threads.py:201-215 的轉接授權與 read_transfer_attempt_evidence 的查核範圍都是按
-      // session 本身核對，不是 Thread 當下的 active_case）；兩者可能是不同的 Case（例如
-      // 這個 Thread 同時有多個 Case，或目前沒有任何活動 Case），用 header.active_case 會
-      // 在沒有活動 Case 時整個不送查核、或在活動 Case 換成別的 Case 時送出錯的 case_id，
-      // 兩種都查不到這次轉接真正的證據。
-      const session = (ui.state.data?.sessions || []).find(s => s.session_id === session_id);
-      const case_id = session?.case?.id;
+      const case_id = caseOf(ui.state.data, session_id);
       return guarded(async () => {
         await ui.submit(ui.state.token, 'transfer', { session_id });
         // ui.state.phase === 'RECEIVED' 已確保這不是一個因為中途身分切換而被 Interaction
@@ -1134,12 +1193,11 @@ export function mount(doc, fetchSession, domains) {
         }
       });
     }
-    // transfer-evidence 核對的是 attempt_id（"transfer" 動作回應新增的本地值），不是同一個
-    // 回應裡顯示給真人看的 transfer_id（provider 端遠端編號，兩者是不同的識別空間，見
-    // services/application/threads.py 的 transfer 分支）；也不混用 sessions[].connection_status
+    // transfer-evidence 核對的是 attempt_id（送出轉接時的 Idempotency-Key），不是同一個回應裡
+    // 顯示給真人看的 transfer_id（provider 端遠端編號，兩者是不同的識別空間）；也不混用 sessions[].connection_status
     // （逐 session、可能是轉接前既有的接通）。查核結果只更新畫面顯示，不影響任何 Interaction
-    // 的 #pending／CHECK_ORIGINAL 狀態——送出轉接的那次 submit 本身若已經是 RECEIVED，不會卡
-    // 在查核中。
+    // 的 #pending／CHECK_ORIGINAL 狀態——有收據就代表那次轉接已經確定送出，結果不明的由
+    // checkTransfer() 處理。
     if (act === 'check-transfer') {
       const threadId = ui.state.route.id;
       const context = ui.state.context;
@@ -1148,10 +1206,7 @@ export function mount(doc, fetchSession, domains) {
       if (!receipt?.attempt_id || !receipt.caseId || !receipt.sessionId) return;
       return guarded(async () => {
         let evidence, failure;
-        try {
-          evidence = await api.command(context, { group: 'thread', id: threadId }, { action: 'transfer-evidence',
-            body: { case_id: receipt.caseId, session_id: receipt.sessionId, attempt_id: receipt.attempt_id } });
-        } catch (error) { failure = error; }
+        try { evidence = await transferEvidence(context, threadId, receipt); } catch (error) { failure = error; }
         // 查核期間身分或 Thread 已經換過（晚到回應），這次結果不屬於目前畫面，不套用。
         if (transferReceiptKey(ui.state.context, ui.state.route?.id) !== key) return;
         if (failure) {
