@@ -388,6 +388,74 @@ class BoundedContinuationDomainTests(unittest.TestCase):
         self.assertIsNotNone(plan_pos_archived.candidate)
         self.assertEqual(plan_pos_archived.candidate.gap.id, "gap-B")
 
+    def test_rejects_ambiguous_duplicate_gap_ids_in_both_orders_and_allows_single_valid_gap(self) -> None:
+        for order in ((False, True), (True, False)):
+            with self.subTest(order=order):
+                parent = _parent_task(
+                    continuation_gaps=[
+                        {"id": "A", "title": "A", "status": "open", "requires_external": v}
+                        for v in order
+                    ]
+                )
+                self.assertEqual(bounded_continuation.parse_structured_gaps(parent), ((), True))
+                plan = bounded_continuation.plan_bounded_continuation(
+                    _idle_summary(),
+                    [parent],
+                    {parent["id"]: parent},
+                )
+                self.assertIsNone(plan.candidate)
+                self.assertEqual(plan.assessments[0].decision, "stop")
+                self.assertEqual(plan.assessments[0].reason, "no_structured_gaps")
+
+        malformed_sibling_cases = [
+            (
+                "duplicate_with_invalid_requires_external",
+                [
+                    {"id": "A", "title": "A", "status": "open", "requires_external": False},
+                    {"id": "A", "title": "A", "status": "open", "requires_external": "true"},
+                ],
+            ),
+            (
+                "valid_with_invalid_sibling",
+                [
+                    {"id": "A", "title": "A", "status": "open", "requires_external": False},
+                    {"id": "B", "title": "B", "status": "invalid", "requires_external": False},
+                ],
+            ),
+        ]
+        for label, gaps in malformed_sibling_cases:
+            with self.subTest(label=label):
+                parent = _parent_task(continuation_gaps=gaps)
+                self.assertEqual(bounded_continuation.parse_structured_gaps(parent), ((), True))
+                plan = bounded_continuation.plan_bounded_continuation(
+                    _idle_summary(),
+                    [parent],
+                    {parent["id"]: parent},
+                )
+                self.assertIsNone(plan.candidate)
+                self.assertEqual(plan.assessments[0].decision, "stop")
+                self.assertEqual(plan.assessments[0].reason, "no_structured_gaps")
+
+        parent_ok = _parent_task(
+            continuation_gaps=[{"id": "A", "title": "A", "status": "open", "requires_external": False}]
+        )
+        parsed_gaps, had_invalid = bounded_continuation.parse_structured_gaps(parent_ok)
+        self.assertFalse(had_invalid)
+        self.assertEqual(len(parsed_gaps), 1)
+        plan_ok = bounded_continuation.plan_bounded_continuation(
+            _idle_summary(),
+            [parent_ok],
+            {parent_ok["id"]: parent_ok},
+        )
+        self.assertIsNotNone(plan_ok.candidate)
+        self.assertEqual(plan_ok.candidate.gap.id, "A")
+        self.assertEqual(
+            plan_ok.candidate.task_id,
+            bounded_continuation.continuation_task_id("PARENT-01", "A"),
+        )
+        self.assertEqual(plan_ok.assessments[0].decision, "continue")
+        self.assertEqual(plan_ok.assessments[0].reason, "eligible_gap")
+
 
 if __name__ == "__main__":
     unittest.main()

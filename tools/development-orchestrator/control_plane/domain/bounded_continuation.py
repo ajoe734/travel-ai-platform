@@ -174,7 +174,11 @@ def validate_continuation_metadata(task: Mapping[str, Any]) -> None:
 
 
 def parse_structured_gaps(task: Mapping[str, Any]) -> tuple[tuple[ContinuationGap, ...], bool]:
-    """Fail-closed parser for continuation_gaps; never parses free text."""
+    """Fail-closed parser for continuation_gaps; never parses free text.
+
+    Any malformed entry or duplicate gap id invalidates the whole field so
+    ambiguous or conflicting gap definitions can never produce a candidate.
+    """
     raw_gaps = task.get("continuation_gaps")
     if raw_gaps is None:
         return (), False
@@ -182,19 +186,16 @@ def parse_structured_gaps(task: Mapping[str, Any]) -> tuple[tuple[ContinuationGa
         return (), True
     parsed: list[ContinuationGap] = []
     seen_ids: set[str] = set()
-    had_invalid = False
     for index, item in enumerate(raw_gaps):
         try:
             gap = _parse_gap_item(item, index)
         except ValueError:
-            had_invalid = True
-            continue
+            return (), True
         if gap.id in seen_ids:
-            had_invalid = True
-            continue
+            return (), True
         seen_ids.add(gap.id)
         parsed.append(gap)
-    return tuple(parsed), had_invalid
+    return tuple(parsed), False
 
 
 def _is_auto_generated_parent(raw: Mapping[str, Any]) -> bool:
@@ -279,8 +280,8 @@ def _assess_parent(
         )
 
     # 4. Structured gaps guard
-    gaps, _had_invalid = parse_structured_gaps(parent_raw)
-    if not gaps:
+    gaps, had_invalid = parse_structured_gaps(parent_raw)
+    if had_invalid or not gaps:
         return None, ParentContinuationAssessment(
             parent_id=parent_id,
             decision="stop",

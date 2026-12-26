@@ -2124,3 +2124,57 @@ class BoundedContinuationSpecValidationTests(unittest.TestCase):
         history = {"PARENT-01": {"created_task_ids": ["PARENT-01-CONT-OLD-000000"]}}
         with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
             call_create(make_state(eligible_gaps), max_consecutive=1, history=history)
+
+    def test_create_bounded_continuation_rejects_duplicate_conflicting_gap_ids_on_latest_board(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        child_id = continuation_task_id("PARENT-01", "A")
+
+        def make_state(gaps: list[dict]) -> dict:
+            parent = {
+                "id": "PARENT-01",
+                "title": "Parent task",
+                "phase": "Integration",
+                "status": "acceptance",
+                "owner": "Codex",
+                "reviewer": "Antigravity",
+                "external_gate": True,
+                "depends_on": [],
+                "continuation_gaps": gaps,
+            }
+            return {
+                "tasks": [parent],
+                "handoffs": [],
+                "blockers": [],
+                "agents": [],
+                "archived_task_ids": [],
+            }
+
+        def call_create(state: dict):
+            env = {
+                "AI_NAME": "Supervisor",
+                "TASK_CONTINUATION_CONTEXT_JSON": json.dumps(
+                    {
+                        "parent_id": "PARENT-01",
+                        "gap_id": "A",
+                        "max_consecutive_tasks": 3,
+                        "persisted_history": {},
+                    }
+                ),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ai_status, "append_log"):
+                return ai_status.command_create_bounded_continuation(state, [child_id, "Antigravity", "Codex"])
+
+        for order in ((False, True), (True, False)):
+            with self.subTest(order=order):
+                state = make_state(
+                    [{"id": "A", "title": "A", "status": "open", "requires_external": v} for v in order]
+                )
+                with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+                    call_create(state)
+                self.assertEqual([t["id"] for t in state["tasks"]], ["PARENT-01"])
+
+        ok_state = make_state([{"id": "A", "title": "A", "status": "open", "requires_external": False}])
+        payload = call_create(ok_state)
+        self.assertEqual(payload["task_id"], child_id)
+        self.assertEqual({t["id"] for t in ok_state["tasks"]}, {"PARENT-01", child_id})
