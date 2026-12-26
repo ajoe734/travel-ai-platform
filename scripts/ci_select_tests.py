@@ -55,6 +55,11 @@ RUNTIME_LISTINGS = {
     ("scripts/ragflow_live_measurement.py", "state.evidence"),
 }
 SCRIPT_SUFFIXES = (".mjs", ".cjs", ".js", ".html", ".sh")
+# 逐一讀過原始碼、確認只把 .py 當文字解析而不執行的引用，不再追該檔的 import。它本身有變更時照選。
+TEXT_ONLY = {
+    ("scripts/verify_travel_voice.py", "services/voice/gateway_store.py"),  # voice_gate_in 以 git 取出後 ast.parse
+    ("tests/voice_evidence_test.py", "services/voice/gateway_store.py"),  # read_text 後寫入隔離儲存庫
+}
 
 
 class Refused(Exception):
@@ -75,7 +80,7 @@ class Ref(NamedTuple):
 
 
 def git(root, *args):
-    result = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(root), *args], capture_output=True)
+    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
     if result.returncode:
         raise ValueError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} 失敗")
     return result.stdout.decode("utf-8", "surrogateescape")
@@ -132,46 +137,48 @@ class Module:
         text = repo.text(path)
         if path.endswith(".py"):
             tree = ast.parse(text, filename=path)
-            self._bind(tree)
             if is_test(path):
                 self.cases = {node.name for node in tree.body if is_case(node)}
             if not whole:
                 tree.body = [node for node in tree.body if not is_case(node)]
-            for node in ast.walk(tree):
-                self.words.update(getattr(node, field) for field in ("id", "attr", "name")
-                                  if isinstance(getattr(node, field, None), str))
+            self._bind(list(ast.walk(tree)))
             self._visit(tree)
             for parent in ancestors(path):
                 self._add(repo.existing(posixpath.join(parent, "__init__.py")))
-        elif path.endswith((".json", *SCRIPT_SUFFIXES)):
-            for match in re.finditer(r"'([^'\n]+)'|\"([^\"\n]+)\"|`([^`]+)`", text):
-                word = match[1] or match[2] or match[3]
-                # 收據 JSON 內的 pytest 案例名稱是紀錄，不是要讀的檔案。
-                if not (path.endswith(".json") and "::" in word):
-                    self._literal(re.sub(r"\$\{[^}]*\}", WILD, word))
-        if path.endswith(".json"):
+        elif path.endswith(".json"):
+            for word in re.findall(r'"((?:[^"\\]|\\.)*)"', text):
+                # 收據內的 pytest 案例名稱與指令、說明文字是紀錄，不是要讀的檔案。
+                if "::" not in word and not re.search(r"\s|\\[nt]", word):
+                    self._literal(word)
             self.reads, self.edges = self.reads | self.edges, set()
+        elif path.endswith(SCRIPT_SUFFIXES):
+            for match in re.finditer(r"'([^'\n]+)'|\"([^\"\n]+)\"|`([^`]+)`", text):
+                self._literal(re.sub(r"\$\{[^}]*\}", WILD, match[1] or match[2] or match[3]))
         self.edges.discard(path)
         self.reads -= self.edges | {path}
 
     def _add(self, paths):
         self.edges.update(paths)
 
-    # 名稱在整個檔案只綁定一次才採用它的值，否則視為不明。
-    def _bind(self, tree):
-        self.names = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                self.names[node.id] = None if node.id in self.names else node
+    def _bind(self, nodes):
+        """收集識別字，以及整個檔案只綁定一次的名稱的值。綁定多次或作為參數的名稱視為不明。"""
+        targets, values = {}, {}
+        for node in nodes:
+            if isinstance(node, ast.Name):
+                self.words.add(node.id)
+                if isinstance(node.ctx, ast.Store):
+                    targets[node.id] = None if node.id in targets else node
+            elif isinstance(node, ast.Attribute):
+                self.words.add(node.attr)
+            elif isinstance(node, ast.alias):
+                self.words.add(node.name)
             elif isinstance(node, ast.arg):
-                self.names[node.arg] = None
-        values = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                targets[node.arg] = None
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1:
                 values[node.targets[0]] = node.value
-            elif isinstance(node, ast.AnnAssign) and node.value and isinstance(node.target, ast.Name):
+            elif isinstance(node, ast.AnnAssign):
                 values[node.target] = node.value
-        self.names = {name: values.get(target) for name, target in self.names.items()}
+        self.names = {name: values.get(target) for name, target in targets.items()}
 
     def _value(self, node, seen=()):
         """把路徑運算式折成 Ref，不明時回傳 None。"""
@@ -307,6 +314,9 @@ class Module:
 
     def _found(self, result):
         named, listed = result
+        text_only = {path for path in named if (self.path, path) in TEXT_ONLY}
+        named = set(named) - text_only
+        self.reads.update(text_only)
         self.edges.update(named)
         self.named.update(named)
         self.reads.update(listed)
@@ -386,7 +396,10 @@ class Repository:
             for directory in ancestors(path):
                 self.under.setdefault(directory, []).append(path)
         del self.under[""]
-        self.modules, self.matches = {}, {}
+        self.test_paths = sorted({next(directory for directory in ancestors(path)
+                                       if posixpath.join(directory, "__init__.py") not in self.known)
+                                  for path in self.tests()} - {""})
+        self.modules, self.matches, self.from_tests = {}, {}, {}
 
     def text(self, path):
         return (self.root / path).read_text(encoding="utf-8", errors="replace")
@@ -403,14 +416,23 @@ class Repository:
         return self.modules[path, whole]
 
     def module(self, name, source):
-        """模組名稱對應的檔案。依序由儲存庫根目錄及引用者各層目錄查找，並涵蓋沿途套件的 __init__.py。"""
+        """模組名稱可能對應的檔案，涵蓋沿途套件的 __init__.py。
+
+        依序由儲存庫根目錄及引用者各層目錄查找。pytest 另把每個測試檔所在目錄放進 sys.path，
+        任何模組都可能由那裡載入，所以一併列入。
+        """
         parts = [part for part in name.split(".") if part]
-        for base in dict.fromkeys(["", *ancestors(source)]):
-            for size in range(len(parts), 0, -1):
-                stem = posixpath.join(base, *parts[:size])
-                found = self.existing(stem + ".py", stem + "/__init__.py", stem + "/__main__.py")
-                if found:
-                    return found
+        near = next(filter(None, (self._module(base, parts) for base in ["", *ancestors(source)])), [])
+        if name not in self.from_tests:
+            self.from_tests[name] = {path for base in self.test_paths for path in self._module(base, parts)}
+        return self.from_tests[name].union(near)
+
+    def _module(self, base, parts):
+        for size in range(len(parts), 0, -1):
+            stem = posixpath.join(base, *parts[:size])
+            found = self.existing(stem + ".py", stem + "/__init__.py", stem + "/__main__.py")
+            if found:
+                return found
         return []
 
     def literal(self, token, source):

@@ -1,5 +1,7 @@
 """選案器回歸。隔離儲存庫驗證規則，最後對照本庫的實際收集結果與已知引用。"""
+import ast
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,7 +17,6 @@ FILES = {
     "AGENTS.md": "規則\n",
     "docs/guide.md": "說明\n",
     "docs/收據.md": "會被測試讀取\n",
-    "docs/runs/one.json": "{}\n",
     "db/requirements.txt": "pytest\n",
     "db/migrations/0001_base.up.sql": "SELECT 1;\n",
     "specs/shared/order.schema.json": "{}\n",
@@ -175,6 +176,42 @@ def test_added_test_is_always_selected(repo, path):
     assert repo.plan()["tests"][path] == [f"測試檔本身有變更：{path}"]
 
 
+def test_helper_import_ignores_test_functions_that_are_not_used(repo):
+    """從另一個測試檔匯入輔助函式，不必承擔那個檔案裡其他測試的依賴；匯入測試函式本身就要。"""
+    repo.write("tests/test_base.py", "def build():\n    return 1\n\ndef test_late():\n"
+                                     "    from services.orders.late import VALUE\n    assert VALUE\n")
+    repo.write("tests/test_uses_helper.py", "from tests.test_base import build\n\ndef test_x():\n    assert build()\n")
+    repo.write("tests/test_uses_case.py", "from tests.test_base import test_late\n")
+    repo.write("tests/test_uses_module.py", "import tests.test_base as base\n\ndef test_x():\n    base.test_late()\n")
+    repo.write("tests/test_uses_star.py", "from tests.test_base import *\n")
+    repo.base = repo.commit()
+    assert repo.chosen("services/orders/late.py") == {
+        "late_test.py", "test_base.py", "test_uses_case.py", "test_uses_module.py", "test_uses_star.py"}
+    repo.base = repo.commit()
+    assert "test_uses_helper.py" in repo.chosen("tests/test_base.py")
+
+
+def test_import_through_a_directory_pytest_adds_to_the_path(repo):
+    """正式模組可經由 pytest 放進 sys.path 的 tests/ 載入測試替身，只由根目錄查找會漏掉。"""
+    repo.write("tests/doubles/memory.py", "VALUE = 1\n")
+    repo.write("services/money.py", "def add(a, b):\n    from doubles.memory import VALUE\n    return a + b * VALUE\n")
+    repo.base = repo.commit()
+    assert "test_money.py" in repo.chosen("tests/doubles/memory.py")
+
+
+def test_receipt_json_follows_file_names_but_not_recorded_cases(repo):
+    repo.write("docs/runs/one.json", json.dumps({
+        "log": "docs/runs/one.txt", "case": "tests/db/test_store.py::test_store", "command": "pytest tests/db -v"}))
+    repo.write("docs/runs/one.txt", "passed\n")
+    repo.write("tests/unit/test_receipt.py", "import json\nfrom pathlib import Path\nROOT = Path(__file__).parents[2]\n\n"
+               "def test_receipt():\n    row = json.loads((ROOT / 'docs/runs/one.json').read_text())\n"
+               "    assert (ROOT / row['log']).read_text()\n")
+    repo.base = repo.commit()
+    assert repo.chosen("docs/runs/one.txt") == {"test_receipt.py"}
+    repo.base = repo.commit()
+    assert repo.chosen("tests/db/test_store.py") == set()
+
+
 def test_new_file_that_shadows_an_import_selects_the_importer(repo):
     repo.write("tests/unit/test_client.py", "import calendar\n\ndef test_x():\n    assert calendar\n")
     repo.base = repo.commit()
@@ -326,15 +363,123 @@ def test_run_falls_back_to_the_full_command(repo):
     assert collected == {path for path in FILES if ci.is_test(path)}
 
 
+# 收集期間記錄每次 import 與開檔，連同當時堆疊上的庫內檔案。放在獨立程序，不影響本次測試。
+RECORDER = """
+import builtins, json, os, sys
+ROOT, OUT = os.environ["CI_SELECT_ROOT"] + os.sep, os.environ["CI_SELECT_OUT"]
+real, rows, busy = builtins.__import__, set(), []
+
+def inside(path):
+    return isinstance(path, str) and path.startswith(ROOT) and "__pycache__" not in path
+
+def record(kind, paths):
+    frame, stack = sys._getframe(2), []
+    while frame:
+        if inside(frame.f_code.co_filename):
+            stack.append(frame.f_code.co_filename[len(ROOT):])
+            if kind == "import":
+                break
+        frame = frame.f_back
+    if stack:
+        rows.update((kind, path[len(ROOT):], tuple(dict.fromkeys(stack))) for path in paths if inside(path))
+
+def importing(name, globals=None, locals=None, fromlist=(), level=0):
+    module = real(name, globals, locals, fromlist, level)
+    base = module.__name__ if fromlist or level else name
+    names = [base, *(f"{base}.{item}" for item in fromlist or ())]
+    record("import", [getattr(sys.modules.get(item), "__file__", None) for item in names])
+    return module
+
+def opening(event, args):
+    if event == "open" and not busy and isinstance(args[0], (str, os.PathLike)):
+        busy.append(1)
+        try:
+            record("open", [os.path.abspath(args[0])])
+        finally:
+            busy.pop()
+
+builtins.__import__ = importing
+sys.addaudithook(opening)
+
+def pytest_unconfigure():
+    with open(OUT, "w", encoding="utf-8") as file:
+        json.dump(sorted(rows), file)
+"""
+
+
 @pytest.fixture(scope="module")
 def current():
     return ci.Repository(ci.ROOT)
 
 
-def test_candidates_match_the_current_collection(current):
+@pytest.fixture(scope="module")
+def collection(tmp_path_factory):
+    """以現行完整命令收集本庫一次。回傳收集到的檔案，以及收集期間實際的 import 與開檔。"""
+    folder = tmp_path_factory.mktemp("recorder")
+    (folder / "ci_select_recorder.py").write_text(RECORDER, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(folder), "PYTHONDONTWRITEBYTECODE": "1",
+           "CI_SELECT_ROOT": str(ci.ROOT), "CI_SELECT_OUT": str(folder / "rows.json")}
+    result = subprocess.run([sys.executable, "-m", "pytest", *ci.FULL_ARGS, "--collect-only", "-q",
+                             "-p", "no:cacheprovider", "-p", "ci_select_recorder"],
+                            cwd=ci.ROOT, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    files = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
+    return files, json.loads((folder / "rows.json").read_text(encoding="utf-8"))
+
+
+def test_candidates_match_the_current_collection(current, collection):
     """候選檔與現行完整命令實際收集到的檔案必須相同，否則新增測試會漏選。"""
-    result = subprocess.run([sys.executable, "-m", "pytest", *ci.FULL_ARGS, "--collect-only", "-q", "-p", "no:cacheprovider"],
-                            cwd=ci.ROOT, capture_output=True, text=True)
-    assert result.returncode == 0, result.stdout[-2000:]
-    collected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
-    assert set(current.tests()) == collected & current.known
+    files, _ = collection
+    assert set(current.tests()) == files & current.known
+    assert len(files) > 200
+
+
+def test_static_references_cover_what_the_current_collection_used(current, collection):
+    """收集期間實際發生的引用都要在靜態引用裡，漏一項就表示該檔有變更時會漏選測試。"""
+    _, rows = collection
+    seen = {"import": 0, "open": 0}
+    reached, missed = {}, []
+    for kind, path, stack in rows:
+        if path not in current.known or path in stack or stack[-1] not in current.known:
+            continue
+        seen[kind] += 1
+        # import 記錄直接引用者。開檔的堆疊最外層是正在收集的測試檔，中間可經由其他模組或 JSON 索引。
+        source = stack[-1]
+        if kind == "open" and source not in reached:
+            reached[source] = current.reach(source)[0]
+        if path not in (current.load(source).edges if kind == "import" else reached[source]):
+            missed.append((kind, path, stack))
+    assert not missed, "\n".join(map(str, missed))
+    assert seen["import"] > 1000 and seen["open"] > 20, seen
+
+
+@pytest.mark.parametrize("changed, included, excluded", [
+    ("services/billing/export.py", "tests/full_v1/billing/", "tests/voice_evidence_test.py"),
+    ("scripts/verify_travel_voice.py", "tests/test_travel_voice_quote_evidence.py", "tests/full_v1/billing/"),
+    ("clients/full_v1/thread-workbench.mjs", "tests/full_v1_interaction/test_client.py",
+     "tests/test_travel_voice_quote_evidence.py"),
+    ("tests/fixtures/ragflow_live/judge-cases.json", "tests/test_evidence_judge_measurement.py", "tests/full_v1/billing/"),
+    ("tools/development-orchestrator/common.py", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py"),
+    ("AGENTS.md", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py"),
+])
+def test_selection_on_the_current_repository(current, changed, included, excluded):
+    full, selected = ci.select(current, [ci.Change("M", changed, "100644")])
+    assert full == []
+    assert any(path.startswith(included) for path in selected)
+    assert not any(path.startswith(excluded) for path in selected)
+
+
+@pytest.mark.parametrize("path, target", sorted(ci.RUNTIME_LISTINGS))
+def test_reviewed_listing_still_exists(current, path, target):
+    """已人工確認的列舉若改名或移除，清單也要跟著刪，不留下沒有對象的例外。"""
+    assert path in current.known
+    calls = [node for node in ast.walk(ast.parse(current.text(path))) if isinstance(node, ast.Call)]
+    assert any(ci.called(call) in ci.ENUMERATE and isinstance(call.func, ast.Attribute)
+               and ast.unparse(call.func.value) == target for call in calls)
+
+
+@pytest.mark.parametrize("source, path", sorted(ci.TEXT_ONLY))
+def test_reviewed_text_reference_is_still_selected_but_not_imported(current, source, path):
+    """已人工確認只當文字解析的檔案：本身有變更仍要選到。引用者若改成 import，就不再是文字引用。"""
+    module = current.load(source)
+    assert path in module.reads and path not in module.edges
