@@ -6927,7 +6927,7 @@ def build_chair_review_message(
         "可直接參考 repo 內範本：\n"
         f"- Markdown template: `{CHAIRMAN_REPORT_TEMPLATE_PATH.resolve()}`\n"
         f"- JSON template: `{CHAIRMAN_JSON_TEMPLATE_PATH.resolve()}`\n\n"
-        "JSON 必須完整符合以下 schema：\n"
+        "JSON 須符合以下 schema，只有 `approval_triage` 可省略 `provider_actions`：\n"
         "{\n"
         '  "version": 1,\n'
         '  "decision": "operational_review",\n'
@@ -6968,7 +6968,7 @@ def build_chair_review_message(
         "- `provider_actions` 目前只允許 `pause` / `clear_pause`，只針對 exact lane 生效；暫停原因必須具體；不要重複 pause 已在 Provider lane pauses 列出的 lane，除非你要改變其狀態。\n"
         "- 若 Chair review reason 是 `approval_triage`，Pending approvals 不可只評論；每一個 pending approval 都必須在 `approval_actions` 中明確 `allow` 或 `deny`，並寫具體 reason。\n"
         "- `approval_actions` 必須使用 `decision` 欄位，不要用 `action`；格式是 `{\"approval_id\":\"...\",\"decision\":\"allow|deny\",\"reason\":\"...\"}`。\n"
-        "- `approval_triage` 只處理 approval；不要輸出 `provider_actions`。Provider 狀態放在 recommended_focus，等 `provider_health_triage` 再改 lane。\n"
+        "- `approval_triage` 只處理 approval，`provider_actions` 可省略（視為 []）或填 []，不得包含任何動作。其他審查必須提供此陣列。Provider 狀態放在 recommended_focus，等 `provider_health_triage` 再改 lane。\n"
         "- `recommended_focus` 只保留監看、待外部條件、或目前無法由 machine truth 直接執行的事項；已經能執行的 follow-up 一律寫進 action arrays。\n"
         "- `Agent`/subagent approval 只有在 prompt 明確是 read-only explore/review、無修改/無祕密/無破壞性操作時才可 allow；否則 deny，不要留空。\n"
         "- approval allow 只能放行 read-only、focused test、scoped validation，或 branch/upstream 清楚的普通 non-force `git push`。\n"
@@ -7343,10 +7343,8 @@ def normalize_chair_review_payload_for_reason(
     if not isinstance(payload, dict):
         return payload
     normalized = dict(payload)
-    if reason == "approval_triage" and normalized.get("provider_actions"):
-        # Approval triage must not mutate provider state, but a noisy chairman
-        # response should not block safe approval decisions from being applied.
-        normalized["provider_actions"] = []
+    if reason == "approval_triage":
+        normalized.setdefault("provider_actions", [])
     return normalized
 
 
