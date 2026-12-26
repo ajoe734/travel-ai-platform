@@ -62,6 +62,8 @@ DEFAULT_FULL_CI_GATE: dict[str, Any] = {
         "method": "label",
         "label": "ci-full",
         "retry_backoff_seconds": [30, 60, 120, 300],
+        "run_appearance_timeout_seconds": 120,
+        "max_unobserved_retries": 1,
     },
     "workflows": [
         {
@@ -91,7 +93,9 @@ DEFAULT_FULL_CI_GATE: dict[str, Any] = {
 _FAILURE_CONCLUSIONS = frozenset(
     {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 )
-_FULL_CI_GATE_TERMINAL_TRIGGER_STATES = frozenset({"triggered", "reused_existing"})
+_FULL_CI_GATE_TERMINAL_TRIGGER_STATES = frozenset(
+    {"reused_existing", "run_observed", "unobserved_timeout"}
+)
 
 
 def full_ci_gate_settings(config: dict[str, Any]) -> dict[str, Any]:
@@ -106,6 +110,24 @@ def full_ci_gate_settings(config: dict[str, Any]) -> dict[str, Any]:
         "retry_backoff_seconds": list(
             override_trigger.get("retry_backoff_seconds")
             or default_trigger["retry_backoff_seconds"]
+        ),
+        "run_appearance_timeout_seconds": max(
+            1,
+            int(
+                override_trigger.get(
+                    "run_appearance_timeout_seconds",
+                    default_trigger["run_appearance_timeout_seconds"],
+                )
+            ),
+        ),
+        "max_unobserved_retries": max(
+            0,
+            int(
+                override_trigger.get(
+                    "max_unobserved_retries",
+                    default_trigger["max_unobserved_retries"],
+                )
+            ),
         ),
     }
     workflows = override.get("workflows")
@@ -1285,9 +1307,11 @@ def _full_ci_gate_signature(gate: dict[str, Any]) -> str:
         {
             "candidate_sha": gate.get("candidate_sha"),
             "satisfied": gate.get("satisfied"),
+            "required_workflows_satisfied": gate.get("required_workflows_satisfied"),
             "failed": gate.get("failed"),
             "has_active_required_run": gate.get("has_active_required_run"),
             "lookup_failed": gate.get("lookup_failed"),
+            "rollup_status": gate.get("rollup_status"),
             "reason": gate.get("reason"),
             "workflows": [
                 {
@@ -1348,9 +1372,11 @@ def evaluate_full_ci_gate(
     gate_cfg = full_ci_gate_settings(config)
     base: dict[str, Any] = {
         "satisfied": False,
+        "required_workflows_satisfied": False,
         "failed": False,
         "has_active_required_run": False,
         "lookup_failed": False,
+        "rollup_status": "",
         "candidate_sha": candidate_sha,
         "pr": number,
         "reason": "",
@@ -1369,6 +1395,14 @@ def evaluate_full_ci_gate(
             **base,
             "reason": "head_sha_mismatch",
             "detail": f"PR #{number} head {head_oid[:12] or '-'} does not match candidate {candidate_sha[:12]}.",
+        }
+    expected_base = str(default_branch(config) or "").strip()
+    base_ref = str(observation.get("baseRefName") or "").strip()
+    if not expected_base or base_ref != expected_base:
+        return {
+            **base,
+            "reason": "base_branch_mismatch",
+            "detail": f"PR #{number} base branch '{base_ref or '-'}' does not match required base '{expected_base or '-'}'.",
         }
     if str(observation.get("mergeStateStatus") or "").upper() == "DIRTY":
         return {**base, "failed": True, "reason": "merge_conflict", "detail": f"PR #{number} has merge conflicts."}
@@ -1452,7 +1486,6 @@ def evaluate_full_ci_gate(
             "detail": "statusCheckRollup is not a list.",
         }
     checks_by_run_job = _latest_checks_by_run_job(checks)
-    observed_run_ids = {action_run_id(c) for c in checks if isinstance(c, dict)} - {None}
 
     workflow_results: list[dict[str, Any]] = []
     all_satisfied = True
@@ -1506,14 +1539,23 @@ def evaluate_full_ci_gate(
             if not created:
                 continue
             prs = run.get("pull_requests")
-            if not isinstance(prs, list) or any(
-                not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs
+            if (
+                not isinstance(prs, list)
+                or not prs
+                or any(
+                    not isinstance(pr, dict) or not isinstance(pr.get("number"), int)
+                    for pr in prs
+                )
             ):
                 continue
-            pr_numbers = [pr["number"] for pr in prs]
-            if pr_numbers and number not in pr_numbers:
+            matching_prs = [pr for pr in prs if pr["number"] == number]
+            if not matching_prs:
                 continue
-            if not pr_numbers and run["id"] not in observed_run_ids:
+            if not any(
+                isinstance(pr.get("base"), dict)
+                and str(pr["base"].get("ref") or "").strip() == expected_base
+                for pr in matching_prs
+            ):
                 continue
             matching_runs.append(run)
 
@@ -1662,10 +1704,30 @@ def evaluate_full_ci_gate(
             "pending_jobs": pending_jobs,
         })
 
-    rollup_status, rollup_url = candidate_ci_status(observation)
+    required_workflows_satisfied = all_satisfied
+    effective_obs = (
+        observation if "workflowRuns" in observation else {**observation, "workflowRuns": raw_runs}
+    )
+    rollup_provenance_failed = False
+    try:
+        latest_workflow_checks(effective_obs)
+    except (ValueError, TypeError) as exc:
+        rollup_provenance_failed = True
+        record_block(
+            "check_rollup_provenance_incomplete",
+            f"PR #{number} check rollup provenance is incomplete: {exc}",
+        )
+
+    rollup_status, rollup_url = candidate_ci_status(effective_obs)
     if rollup_status in {"failure", "merge_conflict", "closed"}:
         any_failed = True
         record_block(f"check_rollup_{rollup_status}", f"PR #{number} check rollup reported {rollup_status}.")
+        ci_run_url = ci_run_url or rollup_url
+    elif rollup_status != "success":
+        record_block(
+            f"check_rollup_{rollup_status}",
+            f"PR #{number} check rollup is {rollup_status} (expected success).",
+        )
         ci_run_url = ci_run_url or rollup_url
 
     if all_satisfied and not first_reason:
@@ -1674,9 +1736,11 @@ def evaluate_full_ci_gate(
 
     return {
         "satisfied": all_satisfied,
+        "required_workflows_satisfied": required_workflows_satisfied,
         "failed": any_failed,
         "has_active_required_run": any_active,
-        "lookup_failed": False,
+        "lookup_failed": rollup_provenance_failed,
+        "rollup_status": rollup_status,
         "candidate_sha": candidate_sha,
         "pr": number,
         "reason": first_reason,
@@ -1684,6 +1748,29 @@ def evaluate_full_ci_gate(
         "ci_run_url": ci_run_url or rollup_url,
         "workflows": workflow_results,
     }
+
+
+def _add_full_ci_label(repo: str, number: int, label: str) -> None:
+    try:
+        run_gh(["pr", "edit", str(number), "--repo", repo, "--add-label", label])
+    except GitHubBusError as exc:
+        match = _MISSING_LABEL_RE.search(str(exc))
+        if not match or match.group(1) != label:
+            raise
+        run_gh([
+            "label", "create", label, "--repo", repo,
+            "--description", "Trigger full CI gate after review approval",
+            "--color", "0e8a16",
+        ])
+        run_gh(["pr", "edit", str(number), "--repo", repo, "--add-label", label])
+
+
+def _preserved_trigger_fields(existing: dict[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key in ("operation_key", "had_stale_label", "dispatched_at", "unobserved_recovery_attempts"):
+        if key in existing:
+            fields[key] = existing[key]
+    return fields
 
 
 def _record_full_ci_trigger_retry(
@@ -1698,23 +1785,34 @@ def _record_full_ci_trigger_retry(
     label: str,
     error: str,
     backoff_schedule: list[int],
+    state: str = "retry_pending",
+    outcome: str = "failed",
+    operation_key: str = "",
+    extra_fields: dict[str, Any] | None = None,
+    increment_attempts: bool = True,
 ) -> None:
     previous = entry.get("full_ci_trigger") or {}
-    attempts = (int(previous.get("attempts") or 0) + 1) if previous.get("candidate_sha") == candidate_sha else 1
+    same_sha = previous.get("candidate_sha") == candidate_sha
+    prev_attempts = int(previous.get("attempts") or 0) if same_sha else 0
+    attempts = (prev_attempts + 1) if increment_attempts else max(1, prev_attempts)
     schedule = [max(1, int(v)) for v in (backoff_schedule or [30, 60, 120, 300])]
-    delay = schedule[min(attempts - 1, len(schedule) - 1)]
+    delay = schedule[min(max(attempts - 1, 0), len(schedule) - 1)]
     now = _iso_now_dt()
-    entry["full_ci_trigger"] = {
+    payload: dict[str, Any] = {
+        **(extra_fields or {}),
         "candidate_sha": candidate_sha,
         "pr": number,
         "method": method,
         "label": label,
-        "state": "retry_pending",
+        "state": state,
         "attempts": attempts,
         "last_attempt_at": now.isoformat().replace("+00:00", "Z"),
         "next_retry_at": (now + timedelta(seconds=delay)).isoformat().replace("+00:00", "Z"),
         "last_error": trim_text(error, 400),
     }
+    if operation_key:
+        payload["operation_key"] = operation_key
+    entry["full_ci_trigger"] = payload
     write_activity_log(
         config,
         {
@@ -1723,8 +1821,14 @@ def _record_full_ci_trigger_retry(
             "candidate_sha": candidate_sha,
             "github_pr": number,
             "attempt": attempts,
+            "state": state,
+            "outcome": outcome,
+            "operation_key": payload.get("operation_key", ""),
             "retry_after_seconds": delay,
-            "message": trim_text(f"Full-CI trigger attempt {attempts} failed for {candidate_sha[:12]}: {error}", 600),
+            "message": trim_text(
+                f"Full-CI trigger attempt {attempts} ({state}/{outcome}) for {candidate_sha[:12]}: {error}",
+                600,
+            ),
         },
     )
     _persist_bus_state_if_configured(config, bus_state)
@@ -1736,7 +1840,7 @@ def trigger_candidate_full_ci(
     status: dict[str, Any],
     repo: str,
 ) -> bool:
-    """Trigger full CI at most once per approved candidate SHA."""
+    """Trigger full CI at most once per approved candidate SHA with durable intent recovery."""
     gate_cfg = full_ci_gate_settings(config)
     trigger_cfg = gate_cfg["trigger"]
     if not gate_cfg["enabled"] or not trigger_cfg["enabled"]:
@@ -1744,6 +1848,8 @@ def trigger_candidate_full_ci(
     method = trigger_cfg["method"]
     label = trigger_cfg["label"]
     backoff_schedule = trigger_cfg["retry_backoff_seconds"]
+    run_appearance_timeout = int(trigger_cfg["run_appearance_timeout_seconds"])
+    max_unobserved_retries = int(trigger_cfg["max_unobserved_retries"])
     changed = False
     for task in status.get("tasks", []):
         if task.get("status") != "integrating":
@@ -1761,21 +1867,34 @@ def trigger_candidate_full_ci(
         task_id = str(task.get("id") or "")
         entry = task_bus_entry(bus_state, task_id)
         existing = entry.get("full_ci_trigger") or {}
-        if existing.get("candidate_sha") == candidate_sha:
-            if existing.get("state") in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES:
+        same_sha = existing.get("candidate_sha") == candidate_sha
+        existing_state = str(existing.get("state") or "") if same_sha else ""
+        operation_key = f"{repo}#pr-{number}:{candidate_sha}:{method}:{label}"
+        if existing_state in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES:
+            continue
+        if existing_state in {"retry_pending", "unknown", "removing_stale_label"}:
+            next_retry_at = _parse_iso(existing.get("next_retry_at"))
+            if next_retry_at and _iso_now_dt() < next_retry_at:
                 continue
-            if existing.get("state") == "retry_pending":
-                next_retry_at = _parse_iso(existing.get("next_retry_at"))
-                if next_retry_at and _iso_now_dt() < next_retry_at:
-                    continue
 
         try:
             observation = candidate_pr_observation(repo, number)
         except GitHubBusError as exc:
-            _record_full_ci_trigger_retry(
-                config, bus_state, entry, task_id, number, candidate_sha,
-                method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
-            )
+            if existing_state in {"triggered", "dispatching"}:
+                continue
+            if existing_state in {"unknown", "removing_stale_label"}:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                    state=existing_state, outcome="unknown", operation_key=operation_key,
+                    extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                )
+            else:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                    state="retry_pending", outcome="failed", operation_key=operation_key,
+                )
             changed = True
             continue
 
@@ -1791,40 +1910,94 @@ def trigger_candidate_full_ci(
         entry["full_ci_gate"] = gate
         _log_full_ci_gate_evaluation(config, entry, task_id, number, gate)
 
+        expected_base = str(default_branch(config) or "").strip()
+        if (
+            not expected_base
+            or str(observation.get("baseRefName") or "").strip() != expected_base
+            or gate.get("reason") in {"base_branch_mismatch", "pr_not_open", "head_sha_mismatch", "merge_conflict"}
+        ):
+            continue
+
         if gate["lookup_failed"]:
-            _record_full_ci_trigger_retry(
-                config, bus_state, entry, task_id, number, candidate_sha,
-                method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
-            )
+            if existing_state in {"triggered", "dispatching"}:
+                continue
+            if existing_state in {"unknown", "removing_stale_label"}:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+                    state=existing_state, outcome="unknown", operation_key=operation_key,
+                    extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                )
+            else:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+                    state="retry_pending", outcome="failed", operation_key=operation_key,
+                )
             changed = True
             continue
 
-        if gate["satisfied"]:
-            entry["full_ci_trigger"] = {
-                "candidate_sha": candidate_sha,
-                "pr": number,
-                "method": "existing",
-                "label": label,
-                "state": "reused_existing",
-                "triggered_at": utc_now(),
-                "attempts": int(existing.get("attempts") or 0) if existing.get("candidate_sha") == candidate_sha else 0,
-                "last_error": None,
-            }
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_full_ci_reused",
-                    "task_id": task_id,
+        if (
+            gate["satisfied"]
+            or gate["failed"]
+            or gate["has_active_required_run"]
+            or gate.get("required_workflows_satisfied")
+        ):
+            if existing_state in {"triggered", "dispatching", "unknown", "removing_stale_label"}:
+                now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
+                entry["full_ci_trigger"] = {
+                    **_preserved_trigger_fields(existing),
+                    "operation_key": operation_key,
                     "candidate_sha": candidate_sha,
-                    "github_pr": number,
-                    "message": f"Reused existing passing full-CI results for approved candidate {candidate_sha[:12]}.",
-                },
-            )
-            _persist_bus_state_if_configured(config, bus_state)
-            changed = True
-            continue
-
-        if gate["failed"] or gate["has_active_required_run"]:
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "run_observed",
+                    "triggered_at": existing.get("triggered_at") or existing.get("dispatched_at") or now_iso,
+                    "run_observed_at": now_iso,
+                    "attempts": max(1, int(existing.get("attempts") or 1)),
+                    "unobserved_recovery_attempts": int(existing.get("unobserved_recovery_attempts") or 0),
+                    "last_error": None,
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_run_observed",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "message": f"Observed required full-CI run for approved candidate {candidate_sha[:12]}.",
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            if gate["satisfied"]:
+                entry["full_ci_trigger"] = {
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": "existing",
+                    "label": label,
+                    "state": "reused_existing",
+                    "triggered_at": _iso_now_dt().isoformat().replace("+00:00", "Z"),
+                    "attempts": int(existing.get("attempts") or 0) if same_sha else 0,
+                    "last_error": None,
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_reused",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "message": f"Reused existing passing full-CI results for approved candidate {candidate_sha[:12]}.",
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
             continue
 
         if method != "label":
@@ -1833,43 +2006,269 @@ def trigger_candidate_full_ci(
                 method=method, label=label,
                 error=f"Unsupported full_ci_gate trigger method: {method}",
                 backoff_schedule=backoff_schedule,
+                state="retry_pending", outcome="failed", operation_key=operation_key,
             )
             changed = True
             continue
 
-        try:
-            current_labels = fetch_pr_labels(repo, number)
-            if label in current_labels:
-                run_gh(["pr", "edit", str(number), "--repo", repo, "--remove-label", label])
+        labels_fetched = False
+        current_labels: list[str] = []
+        had_stale_label = False
+        unobserved_retries = int(existing.get("unobserved_recovery_attempts") or 0) if same_sha else 0
+        next_attempts = (int(existing.get("attempts") or 0) + 1) if same_sha else 1
+        skip_stale_removal = False
+
+        if existing_state == "triggered":
+            deadline = _parse_iso(existing.get("run_wait_deadline"))
+            if deadline is None:
+                triggered_dt = _parse_iso(existing.get("triggered_at"))
+                if triggered_dt is not None:
+                    deadline = triggered_dt + timedelta(seconds=run_appearance_timeout)
+            if deadline is not None and _iso_now_dt() < deadline:
+                continue
             try:
-                run_gh(["pr", "edit", str(number), "--repo", repo, "--add-label", label])
+                current_labels = fetch_pr_labels(repo, number)
+            except GitHubBusError:
+                continue
+            labels_fetched = True
+            label_present = label in current_labels
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_full_ci_run_missing",
+                    "task_id": task_id,
+                    "candidate_sha": candidate_sha,
+                    "github_pr": number,
+                    "operation_key": operation_key,
+                    "label_present": label_present,
+                    "attempts": int(existing.get("attempts") or 1),
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "timeout_seconds": run_appearance_timeout,
+                    "message": (
+                        f"Full-CI run still not observed for {candidate_sha[:12]} after "
+                        f"{run_appearance_timeout}s (label_present={label_present})."
+                    ),
+                },
+            )
+            if unobserved_retries >= max_unobserved_retries:
+                now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
+                error = (
+                    f"No required full-CI run appeared for {candidate_sha[:12]} after "
+                    f"{unobserved_retries} recovery attempt(s) (timeout={run_appearance_timeout}s, "
+                    f"label_present={label_present})."
+                )
+                entry["full_ci_trigger"] = {
+                    **_preserved_trigger_fields(existing),
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "unobserved_timeout",
+                    "triggered_at": existing.get("triggered_at"),
+                    "timed_out_at": now_iso,
+                    "label_present": label_present,
+                    "attempts": max(1, int(existing.get("attempts") or 1)),
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "last_error": trim_text(error, 400),
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_trigger_unobserved",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "label_present": label_present,
+                        "attempts": max(1, int(existing.get("attempts") or 1)),
+                        "unobserved_recovery_attempts": unobserved_retries,
+                        "message": trim_text(error, 600),
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            unobserved_retries += 1
+            next_attempts = max(1, int(existing.get("attempts") or 1)) + 1
+
+        elif existing_state in {"dispatching", "unknown"}:
+            try:
+                current_labels = fetch_pr_labels(repo, number)
             except GitHubBusError as exc:
-                match = _MISSING_LABEL_RE.search(str(exc))
-                if not match or match.group(1) != label:
-                    raise
-                run_gh([
-                    "label", "create", label, "--repo", repo,
-                    "--description", "Trigger full CI gate after review approval",
-                    "--color", "0e8a16",
-                ])
-                run_gh(["pr", "edit", str(number), "--repo", repo, "--add-label", label])
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                    state="unknown", outcome="unknown", operation_key=operation_key,
+                    extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                )
+                changed = True
+                continue
+            if label in current_labels:
+                dispatched_at = (
+                    existing.get("dispatched_at")
+                    or existing.get("last_attempt_at")
+                    or _iso_now_dt().isoformat().replace("+00:00", "Z")
+                )
+                dispatched_dt = _parse_iso(dispatched_at) or _iso_now_dt()
+                attempts = max(1, int(existing.get("attempts") or 1))
+                entry["full_ci_trigger"] = {
+                    **_preserved_trigger_fields(existing),
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "triggered",
+                    "reconciled_from": existing_state,
+                    "triggered_at": dispatched_at,
+                    "run_wait_deadline": (
+                        dispatched_dt + timedelta(seconds=run_appearance_timeout)
+                    ).isoformat().replace("+00:00", "Z"),
+                    "attempts": attempts,
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "last_error": None,
+                }
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_trigger_reconciled",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "label": label,
+                        "operation_key": operation_key,
+                        "reconciled_from": existing_state,
+                        "attempt": attempts,
+                        "message": (
+                            f"Reconciled full-CI trigger from '{existing_state}' for {candidate_sha[:12]}: "
+                            f"label '{label}' is already present on PR #{number}."
+                        ),
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            labels_fetched = True
+            had_stale_label = bool(existing.get("had_stale_label", False))
+            skip_stale_removal = True
+            next_attempts = (
+                (int(existing.get("attempts") or 0) + 1)
+                if existing_state == "unknown"
+                else max(1, int(existing.get("attempts") or 1))
+            )
+
+        if not skip_stale_removal:
+            if not labels_fetched:
+                try:
+                    current_labels = fetch_pr_labels(repo, number)
+                except GitHubBusError as exc:
+                    if existing_state == "removing_stale_label":
+                        _record_full_ci_trigger_retry(
+                            config, bus_state, entry, task_id, number, candidate_sha,
+                            method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                            state="removing_stale_label", outcome="unknown", operation_key=operation_key,
+                            extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                        )
+                    else:
+                        _record_full_ci_trigger_retry(
+                            config, bus_state, entry, task_id, number, candidate_sha,
+                            method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                            state="retry_pending", outcome="failed", operation_key=operation_key,
+                        )
+                    changed = True
+                    continue
+                if existing_state == "removing_stale_label":
+                    next_attempts = max(1, int(existing.get("attempts") or 1))
+
+            if label in current_labels:
+                had_stale_label = True
+                now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
+                entry["full_ci_trigger"] = {
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": method,
+                    "label": label,
+                    "state": "removing_stale_label",
+                    "had_stale_label": True,
+                    "last_attempt_at": now_iso,
+                    "attempts": next_attempts,
+                    "unobserved_recovery_attempts": unobserved_retries,
+                    "next_retry_at": None,
+                    "last_error": None,
+                }
+                _persist_bus_state_if_configured(config, bus_state)
+                try:
+                    run_gh(["pr", "edit", str(number), "--repo", repo, "--remove-label", label])
+                except GitHubBusError as exc:
+                    _record_full_ci_trigger_retry(
+                        config, bus_state, entry, task_id, number, candidate_sha,
+                        method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                        state="removing_stale_label", outcome="unknown", operation_key=operation_key,
+                        extra_fields={
+                            "had_stale_label": True,
+                            "unobserved_recovery_attempts": unobserved_retries,
+                        },
+                        increment_attempts=False,
+                    )
+                    changed = True
+                    continue
+            elif existing_state == "removing_stale_label":
+                had_stale_label = bool(existing.get("had_stale_label", True))
+
+        now_dt = _iso_now_dt()
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        entry["full_ci_trigger"] = {
+            "operation_key": operation_key,
+            "candidate_sha": candidate_sha,
+            "pr": number,
+            "method": method,
+            "label": label,
+            "state": "dispatching",
+            "had_stale_label": had_stale_label,
+            "dispatched_at": now_iso,
+            "last_attempt_at": now_iso,
+            "attempts": next_attempts,
+            "unobserved_recovery_attempts": unobserved_retries,
+            "last_error": None,
+        }
+        _persist_bus_state_if_configured(config, bus_state)
+
+        try:
+            _add_full_ci_label(repo, number, label)
         except GitHubBusError as exc:
             _record_full_ci_trigger_retry(
                 config, bus_state, entry, task_id, number, candidate_sha,
                 method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+                state="unknown", outcome="unknown", operation_key=operation_key,
+                extra_fields={
+                    "had_stale_label": had_stale_label,
+                    "dispatched_at": now_iso,
+                    "unobserved_recovery_attempts": unobserved_retries,
+                },
+                increment_attempts=False,
             )
             changed = True
             continue
 
-        attempts = (int(existing.get("attempts") or 0) + 1) if existing.get("candidate_sha") == candidate_sha else 1
+        done_dt = _iso_now_dt()
+        done_iso = done_dt.isoformat().replace("+00:00", "Z")
         entry["full_ci_trigger"] = {
+            "operation_key": operation_key,
             "candidate_sha": candidate_sha,
             "pr": number,
             "method": method,
             "label": label,
             "state": "triggered",
-            "triggered_at": utc_now(),
-            "attempts": attempts,
+            "had_stale_label": had_stale_label,
+            "dispatched_at": now_iso,
+            "triggered_at": done_iso,
+            "run_wait_deadline": (
+                done_dt + timedelta(seconds=run_appearance_timeout)
+            ).isoformat().replace("+00:00", "Z"),
+            "attempts": next_attempts,
+            "unobserved_recovery_attempts": unobserved_retries,
             "last_error": None,
         }
         write_activity_log(
@@ -1880,7 +2279,9 @@ def trigger_candidate_full_ci(
                 "candidate_sha": candidate_sha,
                 "github_pr": number,
                 "label": label,
-                "attempt": attempts,
+                "operation_key": operation_key,
+                "attempt": next_attempts,
+                "unobserved_recovery_attempts": unobserved_retries,
                 "message": f"Triggered full CI via label '{label}' for approved candidate {candidate_sha[:12]}.",
             },
         )
@@ -1964,7 +2365,7 @@ def reconcile_candidate_lifecycle(
                 ci_status = "failure"
             elif gate["satisfied"]:
                 ci_status = "success"
-            elif gate["has_active_required_run"] or ci_status == "running":
+            elif gate["lookup_failed"] or gate["has_active_required_run"] or ci_status == "running":
                 ci_status = "running"
             else:
                 ci_status = "queued"
@@ -2101,6 +2502,29 @@ def request_candidate_auto_merge(
                             "message": trim_text(f"Full-CI gate blocked auto-merge: {gate['detail']}", 600),
                             "github_pr": number,
                             "full_ci_gate": gate,
+                        },
+                    )
+                continue
+            entry.pop("auto_merge_deferred_key", None)
+        else:
+            expected_base = str(default_branch(config) or "").strip()
+            base_ref = str(observation.get("baseRefName") or "").strip()
+            if not expected_base or base_ref != expected_base:
+                defer_key = (candidate_sha, "base_branch_mismatch", base_ref)
+                if entry.get("auto_merge_deferred_key") != list(defer_key):
+                    entry["auto_merge_deferred_key"] = list(defer_key)
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "candidate_auto_merge_deferred",
+                            "task_id": task.get("id"),
+                            "candidate_sha": candidate_sha,
+                            "reason": "base_branch_mismatch",
+                            "message": (
+                                f"PR #{number} base branch '{base_ref or '-'}' does not match "
+                                f"required base '{expected_base or '-'}'."
+                            ),
+                            "github_pr": number,
                         },
                     )
                 continue

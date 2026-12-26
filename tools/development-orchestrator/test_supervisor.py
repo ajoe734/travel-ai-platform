@@ -3264,7 +3264,7 @@ class CandidateDriftDispatchTests(unittest.TestCase):
             "id": 777, "workflow_id": 100, "name": "Repository validation",
             "path": ".github/workflows/repository-validation.yml", "event": "pull_request",
             "head_branch": self.task["candidate_branch"], "head_sha": self.old,
-            "pull_requests": [{"number": 24}], "created_at": "2026-12-27T01:00:00Z",
+            "pull_requests": [{"number": 24, "base": {"ref": "dev"}}], "created_at": "2026-12-27T01:00:00Z",
             "status": "completed", "conclusion": "success", "html_url": run_url,
         }]
         self.obs["statusCheckRollup"] = [
