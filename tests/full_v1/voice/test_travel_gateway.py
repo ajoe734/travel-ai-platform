@@ -1,5 +1,5 @@
 """Synthetic transport. The PG projection/authorization snapshot is supplied by the fixture."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import threading
@@ -12,12 +12,14 @@ import pytest
 from connectors.ragflow import RagflowConfig, UrllibRagflowTransport, default_read_capability
 from connectors.voice_gateway import VoiceGatewayBoundary
 from connectors.voice_gateway.boundary import CatalogIsolationError
+from connectors.voice_gateway.errors import HandoffIsolationError
 from connectors.voice_gateway.types import (
     MediaEventEnvelope, TransportKind, VerificationTier, media_event_payload_hash, SessionState,
 )
 from services.conversations import agent
 from services.conversations.context import ScopedReceipt
 from services.ops.canary import CanaryClosed, CanaryRegistry, ChannelFlag
+from services.voice.errors import VoiceStateConflict
 from services.voice.gateway import NativeTurn, TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore, playback_reference, Segment
 from services.voice.thread_binding import TrustedVoiceBinding
@@ -186,15 +188,16 @@ def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     changes = []
 
     class Voice:
-        def request_transfer(self, conn, **kwargs):
-            changes.append(kwargs["destination_ref"])
-            return "local"
-
         def interrupt_for_correction(self, conn, **kwargs):
             changes.append(kwargs["expected_demand_revision"])
 
+    def prepare(conn, route, destination, attempt_id):
+        changes.append(destination)
+        return dict(local="local", target_queue="travel:" + destination)
+
     monkeypatch.setattr(store, "control", lambda _: nullcontext((None, Voice())), raising=False)
-    monkeypatch.setattr(store, "link_transfer", lambda conn, route, local, request: request(), raising=False)
+    monkeypatch.setattr(store, "prepare_transfer", prepare, raising=False)
+    monkeypatch.setattr(store, "link_transfer", lambda *_: None, raising=False)
     with pytest.raises(PermissionError, match="pending media projection"):
         gw.request_transfer(*args, "desk")
     correction = dict(generation=1, demand_revision=1, resume_count=0)
@@ -209,47 +212,101 @@ def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     assert changes == [1, "desk"]
 
 
-def test_transfer_outcome_is_unknown_once_the_provider_was_called(native, monkeypatch):
-    """本地交易在供應商受理後失敗，或供應商因先前那次而拒絕，都不能回報成確定未送出。"""
-    from contextlib import contextmanager
-    from connectors.voice_gateway.errors import HandoffIsolationError
-    from services.voice.errors import VoiceStateConflict
+class Transfers:
+    """只替代 PG 讀寫。open 記錄交易是否進行中，failure 在指定的第幾次提交失敗。"""
 
-    gw, store, route = native
-    args = route.binding.tenant_id, route.binding.provider_ref
-    keys, failure = [], {}
-
-    class Voice:
-        def request_transfer(self, conn, *, transfer_id, **kwargs):
-            keys.append(transfer_id)
-            if "before" in failure:
-                raise failure["before"]
-            return transfer_id
+    def __init__(self, store, monkeypatch):
+        self.operation = self.linked = None
+        self.open, self.commits, self.failure, self.failed = False, 0, {}, []
+        for name in ("control", "prepare_transfer", "unlinked_transfer", "link_transfer"):
+            monkeypatch.setattr(store, name, getattr(self, name), raising=False)
 
     @contextmanager
-    def control(route):
-        yield None, Voice()
-        if "commit" in failure:
-            raise failure["commit"]
+    def control(self, route):
+        self.open, saved = True, (self.operation, self.linked)
+        try:
+            yield None, self
+            self.commits += 1
+            if self.commits in self.failure:
+                self.operation, self.linked = saved
+                raise self.failure[self.commits]
+        finally:
+            self.open = False
 
-    monkeypatch.setattr(store, "control", control, raising=False)
-    monkeypatch.setattr(store, "link_transfer", lambda conn, route, local, request: request(), raising=False)
+    def prepare_transfer(self, conn, route, destination, attempt_id):
+        if self.operation:
+            raise VoiceStateConflict("voice transfer already requested")
+        self.operation = dict(local=attempt_id, target_queue="travel:" + destination)
+        return self.operation
+
+    def unlinked_transfer(self, conn, route, attempt_id=None):
+        return None if self.linked or not self.operation else self.operation
+
+    def link_transfer(self, conn, route, operation, remote):
+        self.linked = operation["local"], remote.transfer_id
+
+    def apply_transfer_result(self, conn, **result):
+        self.failed.append(result)
+
+
+def test_transfer_is_requested_once_between_two_commits(native, monkeypatch):
+    """意圖提交後才呼叫供應商，且不在交易內。結果沒有落帳時不明，只能以原鍵查核補回。"""
+    gw, store, route = native
+    args = route.binding.tenant_id, route.binding.provider_ref
+    pg, sent, request = Transfers(store, monkeypatch), [], gw.boundary.request_transfer
+
+    def record(**kwargs):
+        assert not pg.open and pg.operation, "供應商請求只能在意圖提交之後、交易之外發出"
+        sent.append(kwargs["operation_key"])
+        return request(**kwargs)
+
+    monkeypatch.setattr(gw.boundary, "request_transfer", record)
     key = uid()
-    failure["before"] = VoiceStateConflict("voice transfer already requested")
-    with pytest.raises(VoiceStateConflict):
+    pg.failure = {1: ConnectionError("commit lost")}
+    with pytest.raises(ConnectionError, match="commit lost"):
         gw.request_transfer(*args, "desk", attempt_id=key)
-    assert gw.boundary.get_session(**route.gateway()).state is SessionState.ACTIVE
+    assert sent == [] and gw.boundary.get_session(**route.gateway()).state is SessionState.ACTIVE
+    assert not gw.reconcile_transfer(*args, key)
+
     # 確實呼叫過供應商之後，即使原因屬於狀態衝突也不能原樣拋出。
-    failure = dict(commit=VoiceStateConflict("private"))
+    pg.failure = {pg.commits + 2: VoiceStateConflict("private")}
     with pytest.raises(ConnectionError, match="transfer outcome unknown"):
         gw.request_transfer(*args, "desk", attempt_id=key)
-    assert gw.boundary.get_session(**route.gateway()).state is SessionState.TRANSFERRING
-    failure = {}
-    with pytest.raises(ConnectionError) as refused:
+    assert sent == [key] and pg.linked is None
+    with pytest.raises(VoiceStateConflict):
         gw.request_transfer(*args, "desk", attempt_id=key)
-    assert isinstance(refused.value.__cause__, HandoffIsolationError)
-    assert refused.value.__cause__.code == "TRANSFER_ALREADY_PENDING"
-    assert keys == [key] * 3
+    assert gw.reconcile_transfer(*args, key) and pg.linked[0] == key
+    assert not gw.reconcile_transfer(*args, key) and sent == [key]
+
+
+def test_missing_provider_record_stays_unknown(native, monkeypatch):
+    gw, store, route = native
+    args = route.binding.tenant_id, route.binding.provider_ref
+    pg = Transfers(store, monkeypatch)
+    pg.operation = dict(local=uid(), target_queue="travel:desk")
+    monkeypatch.setattr(gw.boundary, "request_transfer", lambda **_: pytest.fail("transfer sent again"))
+    assert not gw.reconcile_transfer(*args)
+    assert pg.linked is None and pg.failed == []
+
+
+@pytest.mark.parametrize("code,known", [("SESSION_DISCONNECTED", True), ("SESSION_CLOSED", True),
+                                        ("TRANSFER_ALREADY_PENDING", False), ("TRANSFER_KEY_CONFLICT", False)])
+def test_only_a_definite_refusal_is_a_failure(native, monkeypatch, code, known):
+    gw, store, route = native
+    args = route.binding.tenant_id, route.binding.provider_ref
+    pg, key = Transfers(store, monkeypatch), uid()
+
+    def refuse(**_):
+        raise HandoffIsolationError(code, "refused")
+
+    monkeypatch.setattr(gw.boundary, "request_transfer", refuse)
+    if known:
+        assert gw.request_transfer(*args, "desk", attempt_id=key) is None
+    else:
+        with pytest.raises(ConnectionError, match="transfer outcome unknown"):
+            gw.request_transfer(*args, "desk", attempt_id=key)
+    assert pg.failed == ([dict(tenant_id=args[0], transfer_id=key, status="FAILED")] if known else [])
+    assert pg.linked is None
 
 
 @pytest.mark.parametrize("decision", ["GRANTED", "DECLINED"])
