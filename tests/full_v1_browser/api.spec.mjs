@@ -1049,14 +1049,14 @@ async function center(page, id) {
   return [x + width / 2, y + height / 2];
 }
 
-// 捲動到按鈕中心盡量靠近視窗的指定高度，回傳實際座標。
-async function centerAt(page, id, y) {
+// 捲動到按鈕盡量靠近視窗的指定高度，回傳按鈕內最接近該高度的座標。頁尾附近可能捲不到中心對齊。
+async function pointAt(page, id, y) {
   await page.locator(`#${id}`).evaluate((el, target) => {
     const { top, height } = el.getBoundingClientRect();
     window.scrollBy(0, top + height / 2 - target);
   }, y);
   const box = await page.locator(`#${id}`).boundingBox();
-  return [box.x + box.width / 2, box.y + box.height / 2];
+  return [box.x + box.width / 2, Math.min(Math.max(y, box.y + 6), box.y + box.height - 6)];
 }
 
 // 等到所有請求都有結果，而且一段時間內沒有新的請求。
@@ -1314,7 +1314,7 @@ test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出
     const { page } = user;
     await host.send('cut', { action: 'transfer' });
     await tapThread(user, host);
-    const [x, y] = await centerAt(page, 'transfer-submit', target);
+    const [x, y] = await pointAt(page, 'transfer-submit', target);
     touched(await touches(page, () => page.touchscreen.tap(x, y)), 'transfer-submit');
     await expect(app(page)).toContainText('上一個操作的結果尚未確認');
     const { y: top, height } = await page.locator('#logout-btn').boundingBox();
@@ -1330,7 +1330,7 @@ test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出
       await tap(page, 'logout-btn');
       await expect(page.locator('#login-btn')).toBeVisible();
     } else {
-      expect(Math.abs(y - target), '轉接按鈕應能移到登出的位置').toBeLessThan(height / 2);
+      expect(Math.abs(y - target), '送出位置應在登出的範圍內').toBeLessThan(height / 2);
       await stillQueryable(user, host, landed, label);
     }
     expect(await host.send('provider')).toBe(1);
