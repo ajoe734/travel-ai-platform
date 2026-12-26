@@ -158,6 +158,10 @@ def test_same_scale_when_currency_moves_between_items():
     assert state.changed == {"pass", "ride"}
     assert state.delta_minor == {"TWD": 2200, "JPY": -2200}
     assert state.required_consent.content_hash == request_hash(second)
+    reconsented = detail(second, rows, NOW, LEAD, previous=first, consent_hash=request_hash(second))[0]
+    assert reconsented.changed == {"pass", "ride"}
+    assert reconsented.delta_minor == {"TWD": 2200, "JPY": -2200}
+    assert reconsented.required_consent is None
 
 
 def test_contact_unknown_lookup_hold_and_disruption():

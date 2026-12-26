@@ -111,29 +111,31 @@ Antigravity 獨審候選 `b377e13b77f744e8ec89b690f492488cc3d7e83b`。本輪行�
 - 已同意但過期的組合維持 RUNNING，由商家處理，本版不自動取消。
 - 僅為 DB 層與合成來源證據，不登錄為 `real_channels` 或其他外部驗收。接回位置為原卡的組合報價開發證據。
 
-## FV1-UI-TRAVELER 組合報價跨版量尺核對
+## 組合報價跨版量尺核對（FV1-UI-TRAVELER-DEV）
 
-依 [UI-08 與 J-09](../../../docs/ux/google-design-specification.md) 的分項改版與差額要求，基線為
-`32a9357c670dee577fb4a366e71c9bc1d43f3dd7`。本次檢查發現，當交通從日圓改為台幣、票券從台幣改為日圓時，
-原本按分項比對量尺會漏掉跨分項的日圓金額。兩個日圓金額若採不同量尺，直接用 1,400 減 3,600 會誤報差額 −2,200。
+本節記錄 `FV1-UI-TRAVELER-DEV`（原卡 `FV1-UI-TRAVELER`，UI-08／J-09）接回 Codex 本地草稿 `b095606a5e9dcf4d55ac91e0c602893b6bd1dcb1`（基準 `32a9357c670dee577fb4a366e71c9bc1d43f3dd7`）的契約與驗證證據。依 [UI-08 與 J-09](../../../docs/ux/google-design-specification.md) 的分項改版與差額要求，當交通從日圓（3,600）改為台幣、票券從台幣改為日圓（1,400）時，原本逐分項比對量尺會漏掉跨分項的日圓金額；若兩個日圓金額採不同量尺，直接用 1,400 減 3,600 會誤報差額 −2,200。
 
-[QuoteCatalog](../../../services/fulfillment/quote_availability.py) 依指定來源提供每項的 `currency` 和 `currency_scale_ref`。
-[service._issue](../../../services/agency/service.py) 經 [compose](../../../services/agency/package.py) 產生報價後，
-才寫入分項快照與決策。`process` 也會直接從工作歷史重建兩版，呼叫 `detail`。
-兩條路徑共用 `_check_currency_scales`，在計算 `totals_minor` 或交給
-[aggregate_itinerary](../../../services/agency/itinerary_state.py) 計算 `delta_minor` 前，要求同一幣別在本版及前版所有分項的量尺一致。
-衝突時拒絕合計與改版比較，須取得可比較的正式報價，不推算換算比例或改寫舊快照。
+### 契約與呼叫端核對
 
-| [回歸案例](../../../tests/full_v1/agency/test_package.py) | 基線 | 修正後 |
-| --- | --- | --- |
-| `test_reject_mixed_scales_when_currency_moves_between_items` | 不同量尺仍產生新版 | 簽發前拒絕 |
-| `test_reject_mixed_scales_when_replaying_historical_quotes` | 有效前版雜湊仍可帶入錯誤差額 | 重播時拒絕比較 |
-| `test_same_scale_when_currency_moves_between_items` | 通過 | 保留 TWD +2,200 與 JPY −2,200，仍需新版同意 |
-| `test_reject_mixed_scales_in_one_quote_or_on_the_same_item` | 通過 | 同版不同分項、同項不同版的量尺衝突均拒絕 |
+- [QuoteCatalog](../../../services/fulfillment/quote_availability.py) 依指定來源提供每項的 `currency` 與 `currency_scale_ref`。
+- [package.py](../../../services/agency/package.py) 刪除原單項量尺檢查，改由 `compose` 與 `detail` 共用 `_check_currency_scales`；在計算 `totals_minor` 或交給 [aggregate_itinerary](../../../services/agency/itinerary_state.py) 計算 `delta_minor` 前，要求同一幣別在本版及前版所有分項的 `currency_scale_ref` 均為非空字串且完全一致。衝突、缺漏或空白時拒絕合計與改版比較，不顯示虛假差額，不推算換算比例，亦不改寫舊快照。
+- 呼叫端核對：[service.py](../../../services/agency/service.py) 的 `_issue` 經 `compose` 簽發報價、`process` 經 `detail` 重播兩版歷史，兩者自動沿用 `_check_currency_scales`；`services/application/offers.py` 僅匯入 `Requirement` 與 `inquiry_board`（不受影響）；`tests/db/full_v1_agency/test_package_demand_revision.py` 僅 monkeypatch `service.compose`（不受影響）；無其他呼叫端或測試依賴舊錯誤字串「同幣別計量單位不一致」或「不可跨類別或量尺比較」。
 
-Python 3.12.3、pytest 8.3.4，僅合成供應讀值與行程狀態。
+### §0.7 驗收證據
 
-- 對基線快照套用同一份測試，`python3 -m pytest -q tests/full_v1/agency/test_package.py -k scale` 退出 1，2 失敗、2 通過。修正後退出 0，4 通過。兩次各有 10 項未選取。
-- `python3 -m pytest -q tests/full_v1/agency tests/full_v1/booking` 退出 0，335 通過，11 項既有 `jsonschema.RefResolver` 棄用警告。
-- `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 與 `git diff --check` 均退出 0。
-- 本節只涵蓋報價與重播邏輯。未執行 PostgreSQL、瀏覽器、真實供應商、部署或 hosted CI，旅客介面接線與整卡驗收仍待原任務處理。
+本機使用 `/tmp/cifast-venv/bin/python`（Python 3.12.3、pytest 8.3.4、psycopg 3.2.3）與系統 `python3`（靜態檢查），僅使用合成供應讀值與行程狀態。最終候選 SHA、PR 與同版 hosted CI 結果記於 PR 與 handoff。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. 採正式 `compose` 及 `detail` 重現跨版換項誤算與歷史不相容重播；舊版失敗、新版拒絕且不顯示虛假差額 | `services/agency/package.py`（`_check_currency_scales`、`compose`、`detail`）；`services/agency/service.py`（`_issue`、`process`）；`tests/full_v1/agency/test_package.py`（`test_reject_mixed_scales_when_currency_moves_between_items`、`test_reject_mixed_scales_when_replaying_historical_quotes`） | 基線 `32a9357c` 套用同一份測試，兩案例均未拋出 `ValueError`（退出 1，2 失敗、2 通過）。接回 `b095606a` 並補防缺漏／空白量尺後，簽發與重播皆拋出 `ValueError("同幣別量尺不一致")` | 基線：`PYTHONPATH=. /tmp/cifast-venv/bin/python -m pytest -q <scratch>/repro_test_package.py -k scale` → 退出 `1`（2 failed, 2 passed, 10 deselected, 2 warnings）。修正後：`/tmp/cifast-venv/bin/python -m pytest -q tests/full_v1/agency/test_package.py -k scale` → 退出 `0`（4 passed, 10 deselected） | 僅單元與合成讀值；PostgreSQL、瀏覽器與真實供應商待另驗 |
+| 2. 保留同幣同量尺跨項換位、各原幣分列、原版同意失效與重新同意；驗同項異量尺與單版衝突 | `services/agency/package.py`（`_check_currency_scales`、`compose`、`detail`）；`tests/full_v1/agency/test_package.py`（`test_same_scale_when_currency_moves_between_items`、`test_reject_mixed_scales_in_one_quote_or_on_the_same_item`） | 基線與修正後均通過同量尺換位（TWD 15000→17200、JPY 3600→1400；差額 TWD +2200、JPY −2200）、原版同意失效（`required_consent` 指向新版）、重新同意（`required_consent is None`）及單版／同項異量尺拒絕 | `/tmp/cifast-venv/bin/python -m pytest -q tests/full_v1/agency/test_package.py` → 退出 `0`（14 passed） | 未新增獨立 DB／UI 互動測試，旅客介面與整卡驗收仍屬原卡 `FV1-UI-TRAVELER` |
+| 3. 沿用 `package.py` 同一量尺判斷；旅行社與訂位回歸、契約、靜態檢查及同版完整 CI 與異家獨審 | `services/agency/package.py`、`specs/full_v1/agency/acceptance.md`、`tests/full_v1/agency/test_package.py` | 單一 `_check_currency_scales` 供 `compose`／`detail` 共用；全部本機回歸與靜態檢查通過 | 見下方本機命令清單；完整 CI（`ci-full`）待 `Claude` 核准後對同 SHA 觸發 | `tests/db/full_v1_agency` 因缺少 `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` 略過；未執行瀏覽器、部署、真實交易或外部通知 |
+
+### 本機驗證紀錄（修正版）
+
+- `/tmp/cifast-venv/bin/python -m pytest -q tests/full_v1/agency/test_package.py -k scale` → 退出 `0`，`4 passed, 10 deselected`（含既有 `jsonschema.RefResolver` 棄用警告）。
+- `/tmp/cifast-venv/bin/python -m pytest -q tests/full_v1/agency/test_package.py` → 退出 `0`，`14 passed`。
+- `/tmp/cifast-venv/bin/python -m pytest -q tests/full_v1/agency tests/full_v1/booking` → 退出 `0`，`335 passed`（11 項既有 `jsonschema.RefResolver` 棄用警告）。
+- `/tmp/cifast-venv/bin/python -m pytest -q tests/db/full_v1_agency -rs` → 退出 `0`，因本機缺少 `ENG02_ADMIN_DATABASE_URL` 或 `DATABASE_URL` 全數略過（待同版 hosted CI 執行 PostgreSQL 16 驗證）。
+- `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`python3 scripts/full_v1_inventory.py`、`git diff --check origin/dev..HEAD` → 均退出 `0`。
+- 本機未啟動開發伺服器、瀏覽器或 Docker Compose，未執行真實供應商交易、外部通知或部署；旅客介面接線、UI-08／J-09 瀏覽器驗證與整卡外部驗收仍由原卡 `FV1-UI-TRAVELER` 承接。

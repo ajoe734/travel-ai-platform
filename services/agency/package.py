@@ -82,8 +82,12 @@ def _check_currency_scales(lines, previous):
     for version in (lines, previous["lines"] if previous else {}):
         for row in version.values():
             offer = row["offer"]
-            currency, scale = offer["currency"], offer["currency_scale_ref"]
-            if scales.setdefault(currency, scale) != scale:
+            currency, scale = offer["currency"], offer.get("currency_scale_ref")
+            if (
+                not isinstance(scale, str)
+                or not scale.strip()
+                or scales.setdefault(currency, scale) != scale
+            ):
                 raise ValueError("同幣別量尺不一致")
 
 
