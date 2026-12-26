@@ -1431,6 +1431,8 @@ def evaluate_full_ci_gate(
         "has_active_required_run": False,
         "has_unpassable_required_workflow": False,
         "lookup_failed": False,
+        "workflow_runs_verified": False,
+        "rollup_provenance_failed": False,
         "rollup_status": "",
         "candidate_sha": candidate_sha,
         "pr": number,
@@ -1859,6 +1861,8 @@ def evaluate_full_ci_gate(
         "has_active_required_run": any_active,
         "has_unpassable_required_workflow": has_unpassable,
         "lookup_failed": rollup_provenance_failed,
+        "workflow_runs_verified": True,
+        "rollup_provenance_failed": rollup_provenance_failed,
         "rollup_status": rollup_status,
         "candidate_sha": candidate_sha,
         "pr": number,
@@ -1921,8 +1925,8 @@ def _full_ci_operation_key(
 def _extract_observed_required_workflows(gate: dict[str, Any]) -> dict[str, Any]:
     if (
         not isinstance(gate, dict)
-        or gate.get("lookup_failed")
         or str(gate.get("reason") or "") in _INVALID_OBSERVATION_GATE_REASONS
+        or (gate.get("lookup_failed") and not gate.get("workflow_runs_verified"))
     ):
         return {}
     observed: dict[str, Any] = {}
@@ -2103,10 +2107,14 @@ def _record_full_ci_trigger_retry(
     increment_attempts: bool = True,
 ) -> None:
     previous = entry.get("full_ci_trigger") or {}
-    same_sha = previous.get("candidate_sha") == candidate_sha and (
-        not operation_key
-        or not previous.get("operation_key")
-        or previous.get("operation_key") == operation_key
+    same_sha = (
+        previous.get("candidate_sha") == candidate_sha
+        and (previous.get("pr") is None or previous.get("pr") == number)
+        and (
+            not operation_key
+            or not previous.get("operation_key")
+            or previous.get("operation_key") == operation_key
+        )
     )
     prev_attempts = int(previous.get("attempts") or 0) if same_sha else 0
     attempts = (prev_attempts + 1) if increment_attempts else max(1, prev_attempts)
@@ -2240,7 +2248,7 @@ def trigger_candidate_full_ci(
         ):
             continue
 
-        if gate["lookup_failed"]:
+        if gate["lookup_failed"] and not gate.get("workflow_runs_verified"):
             if existing_state in {"triggered", "dispatching"}:
                 continue
             if existing_state in {"unknown", "removing_stale_label"}:
@@ -2276,7 +2284,7 @@ def trigger_candidate_full_ci(
             **current_observed_workflows,
         }
         if current_observed_workflows:
-            _record_full_ci_observed_workflows(
+            obs_changed = _record_full_ci_observed_workflows(
                 config,
                 bus_state,
                 entry,
@@ -2286,6 +2294,7 @@ def trigger_candidate_full_ci(
                 gate=gate,
                 sync_trigger=False,
             )
+            changed = changed or obs_changed
         missing_workflows = [
             str(item.get("workflow") or "")
             for item in required_items
@@ -2484,7 +2493,7 @@ def trigger_candidate_full_ci(
                     triggered_dt = _parse_iso(existing.get("triggered_at"))
                     if triggered_dt is not None:
                         deadline = triggered_dt + timedelta(seconds=run_appearance_timeout)
-                if deadline is not None and now_dt < deadline:
+                if (deadline is not None and now_dt < deadline) or gate["lookup_failed"]:
                     if (
                         existing.get("observed_workflows") != merged_observed_workflows
                         or existing.get("missing_workflows") != missing_workflows
@@ -2600,6 +2609,25 @@ def trigger_candidate_full_ci(
                 _persist_bus_state_if_configured(config, bus_state)
                 changed = True
                 continue
+            continue
+
+        if gate["lookup_failed"]:
+            if existing_state in {"triggered", "dispatching"}:
+                continue
+            if existing_state in {"unknown", "removing_stale_label"}:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+                    state=existing_state, outcome="unknown", operation_key=operation_key,
+                    extra_fields=_preserved_trigger_fields(existing), increment_attempts=False,
+                )
+            else:
+                _record_full_ci_trigger_retry(
+                    config, bus_state, entry, task_id, number, candidate_sha,
+                    method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+                    state="retry_pending", outcome="failed", operation_key=operation_key,
+                )
+            changed = True
             continue
 
         if method != "label":
@@ -3124,6 +3152,7 @@ def reconcile_candidate_lifecycle(
                 sync_trigger=True,
             )
             trigger_entry = entry.get("full_ci_trigger") or {}
+            operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
             unpassable_changed = False
             if gate["failed"]:
                 ci_status = "failure"
@@ -3158,7 +3187,13 @@ def reconcile_candidate_lifecycle(
                 if failure_msg:
                     reconcile_msg = failure_msg
             elif (
-                trigger_entry.get("candidate_sha") == candidate_sha
+                _same_full_ci_operation(
+                    trigger_entry,
+                    repo=repo,
+                    number=number,
+                    candidate_sha=candidate_sha,
+                    operation_key=operation_key,
+                )
                 and trigger_entry.get("state") == "unobserved_timeout"
                 and any(
                     item.get("required") and item.get("status") == "missing"

@@ -4156,3 +4156,365 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
                     now_box[0] += timedelta(seconds=125)
                     self.assertTrue(github_bus.trigger_candidate_full_ci(cfg, reloaded, {"tasks": [task]}, self.REPO))
                     self.assertEqual(ops, ["add:ci-full", "remove:ci-full", "add:ci-full"])
+
+    def test_unrelated_check_missing_metadata_preserves_verified_required_run_without_retrigger(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        def make_fake_gh(labels: list[str], ops: list[str]):
+            def fake_run_gh(args: list[str]):
+                if args[:2] == ["pr", "view"] and "labels" in args:
+                    return subprocess.CompletedProcess(
+                        args, 0, json.dumps({"labels": [{"name": n} for n in labels]}), ""
+                    )
+                if "--add-label" in args:
+                    lbl = args[args.index("--add-label") + 1]
+                    ops.append(f"add:{lbl}")
+                    if lbl not in labels:
+                        labels.append(lbl)
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                if "--remove-label" in args:
+                    lbl = args[args.index("--remove-label") + 1]
+                    ops.append(f"remove:{lbl}")
+                    if lbl in labels:
+                        labels.remove(lbl)
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                self.fail(f"Unexpected run_gh call: {args}")
+
+            return fake_run_gh
+
+        missing_check = self._check(
+            301, "Fast validation", "fast", status="IN_PROGRESS", conclusion=None
+        )
+        obs_empty = self._full_obs(workflowRuns=[], statusCheckRollup=[])
+        obs_t10 = self._full_obs(
+            rv_run_updates={"status": "in_progress", "conclusion": None},
+            rv_jobs=(),
+            extra_checks=[missing_check],
+        )
+
+        # Subcase 1: Exact Codex F1 probe (reconcile -> trigger per tick with JSON roundtrip + restart + merge block).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(bus_state_path=root / "bus.json", activity_log_path=root / "log.jsonl")
+            now_box = [datetime(2026, 12, 27, 1, 0, 0, tzinfo=timezone.utc)]
+            labels: list[str] = []
+            ops: list[str] = []
+            bs = github_bus.load_bus_state(cfg)
+            task = self._task(ci_status="queued")
+            with (
+                mock.patch.object(github_bus, "_iso_now_dt", side_effect=lambda: now_box[0]),
+                mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+                mock.patch.object(github_bus, "run_gh", side_effect=make_fake_gh(labels, ops)),
+                mock.patch.object(github_bus, "run_ai_status") as ras,
+            ):
+                # T0: empty observation -> add ci-full once
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_empty):
+                    github_bus.reconcile_candidate_lifecycle(cfg, bs, {"tasks": [task]}, self.REPO)
+                    github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO)
+                self.assertEqual(ops, ["add:ci-full"])
+                bs = json.loads(json.dumps(bs))
+
+                # T+10: RV 101 running (verified), unrelated check 301 missing metadata -> lookup_failed=True
+                now_box[0] += timedelta(seconds=10)
+                ras.reset_mock()
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_t10):
+                    github_bus.reconcile_candidate_lifecycle(cfg, bs, {"tasks": [task]}, self.REPO)
+                    entry = bs["tasks"]["FULL-GATE-001"]
+                    self.assertTrue(entry["full_ci_gate"]["lookup_failed"])
+                    self.assertTrue(entry["full_ci_gate"]["workflow_runs_verified"])
+                    self.assertTrue(entry["full_ci_gate"]["rollup_provenance_failed"])
+                    self.assertEqual(
+                        entry["full_ci_observed"]["workflows"], {"Repository validation": 101}
+                    )
+                    self.assertEqual(
+                        entry["full_ci_trigger"]["observed_workflows"],
+                        {"Repository validation": 101},
+                    )
+                    ras.assert_called_once()
+                    self.assertEqual(
+                        ras.call_args.kwargs.get("extra_env", {}).get("CANDIDATE_CI_STATUS"),
+                        "running",
+                    )
+                    github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO)
+                entry = bs["tasks"]["FULL-GATE-001"]
+                self.assertEqual(entry["full_ci_trigger"]["state"], "run_observed")
+                self.assertEqual(
+                    entry["full_ci_trigger"]["observed_workflows"],
+                    {"Repository validation": 101},
+                )
+                self.assertEqual(ops, ["add:ci-full"])
+
+                # Merge gate must remain blocked while rollup provenance is incomplete.
+                changed, merge_gh, _ = self._try_auto_merge(obs_t10, bus_state=bs)
+                self.assertFalse(changed)
+                merge_gh.assert_not_called()
+
+                # JSON roundtrip + disk reload
+                bs = json.loads(json.dumps(bs))
+                reloaded = github_bus.load_bus_state(cfg)
+
+                # T+610: empty observation, label still present -> must NOT remove/add
+                now_box[0] += timedelta(seconds=600)
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_empty):
+                    github_bus.reconcile_candidate_lifecycle(cfg, bs, {"tasks": [task]}, self.REPO)
+                    github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO)
+                    github_bus.reconcile_candidate_lifecycle(cfg, reloaded, {"tasks": [task]}, self.REPO)
+                    github_bus.trigger_candidate_full_ci(cfg, reloaded, {"tasks": [task]}, self.REPO)
+                self.assertEqual(bs["tasks"]["FULL-GATE-001"]["full_ci_trigger"]["state"], "run_observed")
+                self.assertEqual(reloaded["tasks"]["FULL-GATE-001"]["full_ci_trigger"]["state"], "run_observed")
+                self.assertEqual(ops, ["add:ci-full"])
+
+        # Subcase 2: Reconcile-only partial observation (RV running + WB missing + check 301 missing metadata).
+        obs_partial_empty = self._full_obs(
+            changed_files=["services/x.py"], workflowRuns=[], statusCheckRollup=[]
+        )
+        obs_partial_missing_meta = self._full_obs(
+            changed_files=["services/x.py"],
+            rv_run_updates={"status": "in_progress", "conclusion": None},
+            rv_jobs=(),
+            extra_checks=[missing_check],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(bus_state_path=root / "bus.json", activity_log_path=root / "log.jsonl")
+            now_box = [datetime(2026, 12, 27, 1, 0, 0, tzinfo=timezone.utc)]
+            labels = []
+            ops = []
+            bs = github_bus.load_bus_state(cfg)
+            task = self._task(ci_status="queued")
+            with (
+                mock.patch.object(github_bus, "_iso_now_dt", side_effect=lambda: now_box[0]),
+                mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+                mock.patch.object(github_bus, "run_gh", side_effect=make_fake_gh(labels, ops)),
+                mock.patch.object(github_bus, "run_ai_status") as ras,
+            ):
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_partial_empty):
+                    self.assertTrue(github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO))
+                self.assertEqual(ops, ["add:ci-full"])
+                now_box[0] += timedelta(seconds=10)
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_partial_missing_meta):
+                    self.assertTrue(github_bus.reconcile_candidate_lifecycle(cfg, bs, {"tasks": [task]}, self.REPO))
+                entry = bs["tasks"]["FULL-GATE-001"]
+                self.assertEqual(entry["full_ci_observed"]["workflows"], {"Repository validation": 101})
+                self.assertEqual(entry["full_ci_trigger"]["observed_workflows"], {"Repository validation": 101})
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_partial_empty):
+                    self.assertTrue(github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO))
+                self.assertEqual(ops, ["add:ci-full"])
+                reloaded = github_bus.load_bus_state(cfg)
+                now_box[0] += timedelta(seconds=600)
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_partial_empty):
+                    self.assertTrue(github_bus.trigger_candidate_full_ci(cfg, reloaded, {"tasks": [task]}, self.REPO))
+                trig = reloaded["tasks"]["FULL-GATE-001"]["full_ci_trigger"]
+                self.assertEqual(trig["state"], "unobserved_timeout")
+                self.assertTrue(trig["partial_timeout"])
+                self.assertEqual(trig["observed_workflows"], {"Repository validation": 101})
+                self.assertEqual(ops, ["add:ci-full"])
+                ras.reset_mock()
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_partial_empty):
+                    self.assertTrue(github_bus.reconcile_candidate_lifecycle(cfg, reloaded, {"tasks": [task]}, self.REPO))
+                ras.assert_called_once()
+                self.assertEqual(
+                    ras.call_args.kwargs.get("extra_env", {}).get("CANDIDATE_CI_STATUS"),
+                    "failure",
+                )
+
+        # Subcase 3: Initial trigger sees RV 101 running + check 301 missing metadata -> persists run_observed across restart.
+        obs_rv_success_missing_meta = self._full_obs(extra_checks=[missing_check])
+        obs_all_green = self._full_obs(
+            extra_checks=[self._check(301, "Fast validation", "fast", status="COMPLETED", conclusion="SUCCESS")],
+            extra_runs=[
+                self._run(
+                    301,
+                    "Fast validation",
+                    ".github/workflows/fast.yml",
+                    workflow_id=300,
+                    status="completed",
+                    conclusion="success",
+                )
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(bus_state_path=root / "bus.json", activity_log_path=root / "log.jsonl")
+            now_box = [datetime(2026, 12, 27, 1, 0, 0, tzinfo=timezone.utc)]
+            labels = ["ci-full"]
+            ops = []
+            bs = github_bus.load_bus_state(cfg)
+            task = self._task(ci_status="queued")
+            with (
+                mock.patch.object(github_bus, "_iso_now_dt", side_effect=lambda: now_box[0]),
+                mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+                mock.patch.object(github_bus, "run_gh", side_effect=make_fake_gh(labels, ops)),
+            ):
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_t10):
+                    self.assertTrue(github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO))
+                self.assertEqual(ops, [])
+                entry = bs["tasks"]["FULL-GATE-001"]
+                self.assertEqual(entry["full_ci_trigger"]["state"], "run_observed")
+                self.assertEqual(entry["full_ci_observed"]["workflows"], {"Repository validation": 101})
+                reloaded = github_bus.load_bus_state(cfg)
+                now_box[0] += timedelta(seconds=10)
+                with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_empty):
+                    self.assertFalse(github_bus.trigger_candidate_full_ci(cfg, reloaded, {"tasks": [task]}, self.REPO))
+                self.assertEqual(ops, [])
+            changed, merge_gh, _ = self._try_auto_merge(obs_rv_success_missing_meta, bus_state=reloaded)
+            self.assertFalse(changed)
+            merge_gh.assert_not_called()
+            changed, merge_gh, _ = self._try_auto_merge(obs_all_green, bus_state=reloaded)
+            self.assertTrue(changed)
+            merge_gh.assert_called_once()
+
+        # Subcase 4: Identity-mismatched run under missing-metadata check 301 is NOT accepted;
+        # never-seen bounded retry still runs once then times out.
+        mismatch_cases = (
+            ("wrong_head_sha", self._full_obs(rv_run_updates={"head_sha": self.OLD_SHA, "status": "in_progress", "conclusion": None}, rv_jobs=(), extra_checks=[missing_check])),
+            ("missing_path", self._full_obs(workflowRuns=[self._run(101, "Repository validation", "", status="in_progress", conclusion=None)], statusCheckRollup=[missing_check])),
+            ("wrong_base_ref", self._full_obs(rv_run_updates={"pull_requests": [{"number": self.PR_NUMBER, "base": {"ref": "main"}}], "status": "in_progress", "conclusion": None}, rv_jobs=(), extra_checks=[missing_check])),
+        )
+        for label, bad_obs in mismatch_cases:
+            with self.subTest(mismatch=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = self._config(bus_state_path=root / "bus.json", activity_log_path=root / "log.jsonl")
+                now_box = [datetime(2026, 12, 27, 1, 0, 0, tzinfo=timezone.utc)]
+                labels = []
+                ops = []
+                bs = github_bus.load_bus_state(cfg)
+                task = self._task(ci_status="queued")
+                with (
+                    mock.patch.object(github_bus, "_iso_now_dt", side_effect=lambda: now_box[0]),
+                    mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+                    mock.patch.object(github_bus, "run_gh", side_effect=make_fake_gh(labels, ops)),
+                    mock.patch.object(github_bus, "run_ai_status"),
+                ):
+                    with mock.patch.object(github_bus, "candidate_pr_observation", return_value=bad_obs):
+                        github_bus.reconcile_candidate_lifecycle(cfg, bs, {"tasks": [task]}, self.REPO)
+                        github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO)
+                    entry = bs["tasks"]["FULL-GATE-001"]
+                    self.assertNotIn("full_ci_observed", entry, label)
+                    self.assertEqual((entry.get("full_ci_trigger") or {}).get("state"), "retry_pending", label)
+                    self.assertEqual(ops, [], label)
+                    # Once lookup clears to empty, normal bounded retry executes once then times out.
+                    now_box[0] += timedelta(seconds=35)
+                    with mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_empty):
+                        self.assertTrue(github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO))
+                        self.assertEqual(ops, ["add:ci-full"], label)
+                        now_box[0] += timedelta(seconds=125)
+                        self.assertTrue(github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO))
+                        self.assertEqual(ops, ["add:ci-full", "remove:ci-full", "add:ci-full"], label)
+                        now_box[0] += timedelta(seconds=125)
+                        self.assertTrue(github_bus.trigger_candidate_full_ci(cfg, bs, {"tasks": [task]}, self.REPO))
+                        trig = bs["tasks"]["FULL-GATE-001"]["full_ci_trigger"]
+                        self.assertEqual(trig["state"], "unobserved_timeout", label)
+                        self.assertFalse(trig["partial_timeout"], label)
+
+    def test_old_pr_unobserved_timeout_does_not_fail_new_pr_with_same_sha(self) -> None:
+        def make_fake_gh(labels: list[str], ops: list[str]):
+            def fake_run_gh(args: list[str]):
+                if args[:2] == ["pr", "view"] and "labels" in args:
+                    return subprocess.CompletedProcess(
+                        args, 0, json.dumps({"labels": [{"name": n} for n in labels]}), ""
+                    )
+                if "--add-label" in args:
+                    lbl = args[args.index("--add-label") + 1]
+                    ops.append(f"add:{lbl}")
+                    if lbl not in labels:
+                        labels.append(lbl)
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                if "--remove-label" in args:
+                    lbl = args[args.index("--remove-label") + 1]
+                    ops.append(f"remove:{lbl}")
+                    if lbl in labels:
+                        labels.remove(lbl)
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                self.fail(f"Unexpected run_gh call: {args}")
+
+            return fake_run_gh
+
+        obs_empty = self._full_obs(workflowRuns=[], statusCheckRollup=[])
+
+        # Subcase 1: Exact Codex F2 probe (PR 542 timeout must not fail PR 543 with same SHA).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(bus_state_path=root / "bus.json", activity_log_path=root / "log.jsonl")
+            bs = {
+                "tasks": {
+                    "FULL-GATE-001": {
+                        "full_ci_trigger": {
+                            "candidate_sha": self.SHA,
+                            "pr": 542,
+                            "operation_key": github_bus._full_ci_operation_key(cfg, self.REPO, 542, self.SHA),
+                            "state": "unobserved_timeout",
+                            "last_error": "old PR 542",
+                        }
+                    }
+                }
+            }
+            labels: list[str] = []
+            ops: list[str] = []
+            with (
+                mock.patch.object(github_bus, "candidate_pr_for_task", return_value=543),
+                mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_empty),
+                mock.patch.object(github_bus, "run_gh", side_effect=make_fake_gh(labels, ops)),
+                mock.patch.object(github_bus, "run_ai_status") as ras,
+            ):
+                github_bus.reconcile_candidate_lifecycle(
+                    cfg, bs, {"tasks": [self._task(ci_status="queued")]}, self.REPO
+                )
+                ras.assert_not_called()
+
+                github_bus.reconcile_candidate_lifecycle(
+                    cfg, bs, {"tasks": [self._task(ci_status="running")]}, self.REPO
+                )
+                ras.assert_called_once()
+                self.assertEqual(
+                    ras.call_args.kwargs.get("extra_env", {}).get("CANDIDATE_CI_STATUS"),
+                    "queued",
+                )
+
+                self.assertTrue(
+                    github_bus.trigger_candidate_full_ci(
+                        cfg, bs, {"tasks": [self._task(ci_status="queued")]}, self.REPO
+                    )
+                )
+                self.assertEqual(ops, ["add:ci-full"])
+                trig = bs["tasks"]["FULL-GATE-001"]["full_ci_trigger"]
+                self.assertEqual(trig["pr"], 543)
+                self.assertEqual(trig["state"], "triggered")
+                self.assertEqual(
+                    trig["operation_key"],
+                    github_bus._full_ci_operation_key(cfg, self.REPO, 543, self.SHA),
+                )
+
+        # Subcase 2: Same PR 543 genuine unobserved_timeout still fails reconcile.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._config(bus_state_path=root / "bus.json", activity_log_path=root / "log.jsonl")
+            bs = {
+                "tasks": {
+                    "FULL-GATE-001": {
+                        "full_ci_trigger": {
+                            "candidate_sha": self.SHA,
+                            "pr": 543,
+                            "operation_key": github_bus._full_ci_operation_key(cfg, self.REPO, 543, self.SHA),
+                            "state": "unobserved_timeout",
+                            "last_error": "PR 543 timed out",
+                        }
+                    }
+                }
+            }
+            with (
+                mock.patch.object(github_bus, "candidate_pr_for_task", return_value=543),
+                mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs_empty),
+                mock.patch.object(github_bus, "run_ai_status") as ras,
+            ):
+                github_bus.reconcile_candidate_lifecycle(
+                    cfg, bs, {"tasks": [self._task(ci_status="queued")]}, self.REPO
+                )
+                ras.assert_called_once()
+                self.assertEqual(
+                    ras.call_args.kwargs.get("extra_env", {}).get("CANDIDATE_CI_STATUS"),
+                    "failure",
+                )
+                msg = ras.call_args.args[3]
+                self.assertIn("PR #543", msg)
+                self.assertIn("PR 543 timed out", msg)
