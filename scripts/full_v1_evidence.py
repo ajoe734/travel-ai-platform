@@ -42,12 +42,19 @@ import json
 import math
 import re
 import shlex
+import subprocess
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md"
 INDEX = ROOT / "docs/verification/full-v1-traceability.json"
+DEFAULT_TEMPLATE = ROOT / "docs/verification/full-v1-evidence/release-541bb21/rows.json"
+DEFAULT_SCENARIOS = ROOT / "docs/verification/full-v1-evidence/cross-channel/scenarios.json"
+DEFAULT_REPO = "ajoe734/travel-ai-platform"
+DEFAULT_WORKFLOW = "repository-validation.yml"
+EXTERNAL_ONLY_IDS = frozenset({"V1-AT-047", "V1-AT-059", "V1-AT-060"})
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 DEVICE_EVIDENCE = {
     "V1-AT-047": ("mobile_device",),
@@ -556,7 +563,420 @@ def audit(rows, sha, directory, matrix):
             "raw_receipts": list(raw_receipts.values())}
 
 
+def extract_log_lines(log_text, target_cases):
+    """保留所有命中 target_cases 的 pytest 結果行，不去重、不濾除失敗或略過。"""
+    matched = []
+    for line in log_text.splitlines():
+        outcome = parse_pytest_result(line)
+        if outcome and outcome[0] in target_cases:
+            matched.append(line.rstrip())
+    return "\n".join(matched)
+
+
+def build_receipt_from_raw(raw_bytes, sha, binding, target_cases):
+    """由原始 CI 日誌建立精簡 JSON 收據，沿用 read_raw_receipt 的檢出 SHA 嚴格驗證。"""
+    data = read_raw_receipt(raw_bytes, binding)
+    if data.get("candidate_sha") != sha:
+        raise ValueError("receipt_sha_mismatch")
+    results = defaultdict(list)
+    for line in data["log"].splitlines():
+        outcome = parse_pytest_result(line)
+        if outcome:
+            case, result = outcome
+            results[case].append(result)
+    raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    receipt = {
+        "candidate_sha": sha,
+        "run_id": binding["run_id"],
+        "job": binding["job"],
+        "run_attempt": int(binding["run_attempt"]),
+        "original_log_sha256": raw_sha256,
+        "log": extract_log_lines(data["log"], target_cases),
+    }
+    return receipt, results, raw_sha256
+
+
+def _write_json(path, payload):
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _gh_api(endpoint, *, raw=False):
+    cmd = ["gh", "api"]
+    if raw:
+        cmd.append("--allow-escape-sequences")
+    cmd.append(endpoint)
+    result = subprocess.run(cmd, capture_output=True, check=False)
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip() or f"gh api {endpoint} failed"
+        raise ValueError(detail)
+    return result.stdout if raw else json.loads(result.stdout.decode("utf-8"))
+
+
+def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
+    """唯讀取得指定完整 SHA 的 GitHub Actions 原始日誌。"""
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("需完整候選 SHA")
+    if not present(repo) or not present(workflow):
+        raise ValueError("缺少 repo 或 workflow")
+    repo = repo.strip()
+    workflow = workflow.strip()
+
+    if run_id is None:
+        runs_doc = _gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=20")
+        candidates = [
+            run for run in runs_doc.get("workflow_runs", [])
+            if run.get("head_sha") == sha
+            and run.get("status") == "completed"
+            and run.get("conclusion") == "success"
+        ]
+        if not candidates:
+            raise ValueError(f"找不到 {sha} 成功完成的 {workflow} run")
+        candidates.sort(
+            key=lambda run: (
+                run.get("event") == "push" and run.get("head_branch") == "dev",
+                run.get("event") == "push",
+                run.get("created_at") or "",
+                run.get("id") or 0,
+            ),
+            reverse=True,
+        )
+        info = candidates[0]
+        run_id = str(info["id"])
+    else:
+        norm_run_id = normalize_binding_field("run_id", str(run_id))
+        if norm_run_id is None:
+            raise ValueError("無效的 run_id")
+        run_id = norm_run_id
+        info = _gh_api(f"repos/{repo}/actions/runs/{run_id}")
+        if info.get("head_sha") != sha:
+            raise ValueError(f"run {run_id} 的 head_sha 不符 {sha}")
+        if info.get("conclusion") != "success":
+            raise ValueError(f"run {run_id} 尚未成功完成（conclusion={info.get('conclusion')}）")
+
+    if run_attempt is None:
+        attempt = normalize_binding_field("run_attempt", info.get("run_attempt"))
+    else:
+        attempt = normalize_binding_field("run_attempt", run_attempt)
+    if attempt is None:
+        raise ValueError("無效的 run_attempt")
+
+    jobs_doc = _gh_api(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    jobs = jobs_doc.get("jobs", [])
+
+    def pick_job(name, *, required=True):
+        matched = [job for job in jobs if job.get("name") == name and job.get("conclusion") == "success"]
+        if not matched:
+            if required:
+                raise ValueError(f"run {run_id} attempt {attempt} 找不到成功的 job: {name}")
+            return None
+        if len(matched) != 1:
+            raise ValueError(f"run {run_id} attempt {attempt} 有多個成功的 job: {name}")
+        return matched[0]
+
+    unit_job = pick_job("validate", required=True)
+    db_job = pick_job("db-repository-tests", required=True)
+    migration_job = pick_job("db-migration-lifecycle", required=False)
+
+    unit_raw = _gh_api(f"repos/{repo}/actions/jobs/{unit_job['id']}/logs", raw=True)
+    db_raw = _gh_api(f"repos/{repo}/actions/jobs/{db_job['id']}/logs", raw=True)
+    migration_raw = (
+        _gh_api(f"repos/{repo}/actions/jobs/{migration_job['id']}/logs", raw=True)
+        if migration_job is not None else None
+    )
+    return {
+        "run_id": run_id,
+        "run_attempt": int(attempt),
+        "unit_job": str(unit_job["id"]),
+        "unit_raw": unit_raw,
+        "db_job": str(db_job["id"]),
+        "db_raw": db_raw,
+        "migration_job": str(migration_job["id"]) if migration_job is not None else None,
+        "migration_raw": migration_raw,
+    }
+
+
+def collect_evidence(*, sha, template_path, output_dir, unit_raw, db_raw, run_id, run_attempt,
+                     unit_job, db_job, repo=None, scenarios_path=None, migration_raw=None,
+                     migration_job=None, rehearsal=False):
+    """對指定完整 SHA 依 72 列模板彙整收據並以未修改的 audit() 嚴格稽核。"""
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise ValueError("需完整候選 SHA")
+    norm_run_id = normalize_binding_field("run_id", run_id)
+    norm_attempt = normalize_binding_field("run_attempt", run_attempt)
+    norm_unit_job = normalize_binding_field("job", unit_job)
+    norm_db_job = normalize_binding_field("job", db_job)
+    if any(value is None for value in (norm_run_id, norm_attempt, norm_unit_job, norm_db_job)):
+        raise ValueError("run_id、run_attempt、unit_job 與 db_job 均須為有效值")
+    if norm_unit_job == norm_db_job:
+        raise ValueError("unit_job 與 db_job 不得相同")
+
+    matrix = read_matrix(require_index=True)
+    template_rows = parse_evidence_json(Path(template_path).read_bytes())
+    if not isinstance(template_rows, list) or len(template_rows) != len(matrix):
+        raise ValueError("模板須包含完整 72 列")
+
+    seen_ids = set()
+    seen_cases = set()
+    unit_cases = set()
+    db_cases = set()
+    for row in template_rows:
+        if not isinstance(row, dict):
+            raise ValueError("模板列須為物件")
+        row_id = row.get("id")
+        if not present(row_id) or row_id not in matrix or row_id in seen_ids:
+            raise ValueError(f"模板編號無效或重複: {row_id}")
+        seen_ids.add(row_id)
+        case = row.get("case")
+        if not present(case) or case in seen_cases:
+            raise ValueError(f"模板案例無效或重複: {case}")
+        seen_cases.add(case)
+        receipt_name = row.get("receipt")
+        if receipt_name == "unit.json":
+            unit_cases.add(case)
+        elif receipt_name == "db.json":
+            db_cases.add(case)
+        else:
+            raise ValueError(f"模板收據檔名須為 unit.json 或 db.json: {row_id}")
+        if row.get("expected") != matrix[row_id]["expected"]:
+            raise ValueError(f"模板 expected 與現行矩陣不符: {row_id}")
+    if seen_ids != set(matrix):
+        raise ValueError("模板編號未完整涵蓋 72 列")
+
+    unit_binding = {"run_id": norm_run_id, "run_attempt": norm_attempt, "job": norm_unit_job}
+    db_binding = {"run_id": norm_run_id, "run_attempt": norm_attempt, "job": norm_db_job}
+
+    scenarios = None
+    scenario_case_list = []
+    if scenarios_path is not None and Path(scenarios_path).exists():
+        scenarios = parse_evidence_json(Path(scenarios_path).read_bytes())
+        if not isinstance(scenarios, list):
+            raise ValueError("scenarios 清單須為 JSON 陣列")
+        # 先解析原始日誌中的完整結果，將每個情境案例歸入對應 job 的目標集合。
+        unit_probe = read_raw_receipt(unit_raw, unit_binding)
+        db_probe = read_raw_receipt(db_raw, db_binding)
+        if unit_probe.get("candidate_sha") != sha or db_probe.get("candidate_sha") != sha:
+            raise ValueError("receipt_sha_mismatch")
+        unit_present = {
+            outcome[0]
+            for line in unit_probe["log"].splitlines()
+            if (outcome := parse_pytest_result(line)) is not None
+        }
+        db_present = {
+            outcome[0]
+            for line in db_probe["log"].splitlines()
+            if (outcome := parse_pytest_result(line)) is not None
+        }
+        for entry in scenarios:
+            if not isinstance(entry, dict) or not isinstance(entry.get("cases"), list):
+                raise ValueError("scenarios 項目缺少 cases 陣列")
+            for case in entry["cases"]:
+                if not present(case):
+                    raise ValueError("scenarios 案例名稱不得為空")
+                scenario_case_list.append(case)
+                if case in unit_present:
+                    unit_cases.add(case)
+                elif case in db_present:
+                    db_cases.add(case)
+                else:
+                    db_cases.add(case)
+
+    unit_receipt, unit_results, unit_sha256 = build_receipt_from_raw(unit_raw, sha, unit_binding, unit_cases)
+    db_receipt, db_results, db_sha256 = build_receipt_from_raw(db_raw, sha, db_binding, db_cases)
+
+    migration_info = None
+    if migration_raw is not None:
+        norm_migration_job = normalize_binding_field("job", migration_job)
+        if norm_migration_job is None:
+            raise ValueError("提供 migration 日誌時須指定有效的 migration_job")
+        migration_binding = {"run_id": norm_run_id, "run_attempt": norm_attempt, "job": norm_migration_job}
+        migration_data = read_raw_receipt(migration_raw, migration_binding)
+        if migration_data.get("candidate_sha") != sha:
+            raise ValueError("receipt_sha_mismatch")
+        migration_info = {
+            "job": norm_migration_job,
+            "original_log_sha256": hashlib.sha256(migration_raw).hexdigest(),
+        }
+
+    rows = []
+    synthetic_external_pending = {}
+    for template in template_rows:
+        receipt_name = template["receipt"]
+        job_id = norm_unit_job if receipt_name == "unit.json" else norm_db_job
+        results_map = unit_results if receipt_name == "unit.json" else db_results
+        case = template["case"]
+        outcomes = list(results_map.get(case, []))
+        row_id = template["id"]
+        if row_id in EXTERNAL_ONLY_IDS:
+            status = "external_pending"
+            synthetic_external_pending[row_id] = outcomes
+        elif outcomes == ["PASSED"]:
+            status = "passed"
+        elif outcomes in (["SKIPPED"], ["XFAIL"]):
+            status = "skipped"
+        elif len(outcomes) == 1 and outcomes[0] in ("FAILED", "ERROR", "XPASS"):
+            status = "failed"
+        else:
+            status = "not_run"
+
+        row = {
+            "id": row_id,
+            "candidate_sha": sha,
+            "case": case,
+            "entry": template["entry"],
+            "environment": template["environment"],
+            "data_source": template["data_source"],
+            "expected": template["expected"],
+            "observed": template["observed"],
+            "status": status,
+            "receipt": receipt_name,
+            "run_id": norm_run_id,
+            "run_attempt": int(norm_attempt),
+            "job": job_id,
+        }
+        if "command" in template and present(template.get("command")):
+            row["command"] = template["command"]
+        if present(repo):
+            row["artifact"] = f"https://github.com/{repo.strip()}/actions/runs/{norm_run_id}/job/{job_id}"
+        rows.append(row)
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(out_dir / "unit.json", unit_receipt)
+    _write_json(out_dir / "db.json", db_receipt)
+    _write_json(out_dir / "rows.json", rows)
+
+    loaded_rows = parse_evidence_json((out_dir / "rows.json").read_bytes())
+    report = audit(loaded_rows, sha, out_dir, matrix)
+
+    scenario_failures = []
+    if scenarios is not None:
+        unique_scenario_cases = list(dict.fromkeys(scenario_case_list))
+        for case in unique_scenario_cases:
+            combined = list(unit_results.get(case, [])) + list(db_results.get(case, []))
+            if combined != ["PASSED"]:
+                scenario_failures.append({"case": case, "outcomes": combined})
+        scenario_checked = len(unique_scenario_cases)
+    else:
+        scenario_checked = 0
+
+    jobs_summary = {
+        "validate": {"job": norm_unit_job, "receipt": "unit.json", "original_log_sha256": unit_sha256},
+        "db-repository-tests": {"job": norm_db_job, "receipt": "db.json", "original_log_sha256": db_sha256},
+    }
+    if migration_info is not None:
+        jobs_summary["db-migration-lifecycle"] = migration_info
+
+    summary = {
+        "mode": "rehearsal" if rehearsal else "candidate_collection",
+        "not_formal_acceptance": True,
+        "candidate_sha": sha,
+        "run_id": norm_run_id,
+        "run_attempt": int(norm_attempt),
+        "jobs": jobs_summary,
+        "audit_complete": report["complete"],
+        "audit_counts": report["counts"],
+        "audit_gap_ids": [gap["id"] for gap in report["gaps"]],
+        "audit_error_count": len(report["errors"]),
+        "synthetic_external_pending_cases": synthetic_external_pending,
+        "scenario_cases_checked": scenario_checked,
+        "scenario_failures": scenario_failures,
+    }
+    _write_json(out_dir / "audit-report.json", report)
+    _write_json(out_dir / "collection-summary.json", summary)
+    return report, summary
+
+
+def collect_main(argv):
+    parser = argparse.ArgumentParser(
+        prog="full_v1_evidence.py collect",
+        description="對指定完整 SHA 彙整 72 列收據並執行嚴格稽核（不放寬任何條件）。",
+    )
+    parser.add_argument("--sha", required=True)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--template", type=Path, default=DEFAULT_TEMPLATE)
+    parser.add_argument("--scenarios", type=Path, default=DEFAULT_SCENARIOS)
+    parser.add_argument("--no-scenarios", action="store_true")
+    parser.add_argument("--rehearsal", action="store_true")
+    parser.add_argument("--from-github", action="store_true")
+    parser.add_argument("--repo", default=DEFAULT_REPO)
+    parser.add_argument("--workflow", default=DEFAULT_WORKFLOW)
+    parser.add_argument("--run-id")
+    parser.add_argument("--run-attempt")
+    parser.add_argument("--unit-log", type=Path)
+    parser.add_argument("--db-log", type=Path)
+    parser.add_argument("--unit-job")
+    parser.add_argument("--db-job")
+    parser.add_argument("--migration-log", type=Path)
+    parser.add_argument("--migration-job")
+    args = parser.parse_args(argv)
+
+    try:
+        scenarios_path = None if args.no_scenarios else args.scenarios
+        if args.from_github:
+            if any(path is not None for path in (args.unit_log, args.db_log, args.migration_log)):
+                raise ValueError("--from-github 不可與本機日誌參數混用")
+            fetched = fetch_github_ci_logs(
+                sha=args.sha,
+                repo=args.repo,
+                workflow=args.workflow,
+                run_id=args.run_id,
+                run_attempt=args.run_attempt,
+            )
+            report, summary = collect_evidence(
+                sha=args.sha,
+                template_path=args.template,
+                output_dir=args.output_dir,
+                unit_raw=fetched["unit_raw"],
+                db_raw=fetched["db_raw"],
+                run_id=fetched["run_id"],
+                run_attempt=fetched["run_attempt"],
+                unit_job=fetched["unit_job"],
+                db_job=fetched["db_job"],
+                repo=args.repo,
+                scenarios_path=scenarios_path,
+                migration_raw=fetched["migration_raw"],
+                migration_job=fetched["migration_job"],
+                rehearsal=args.rehearsal,
+            )
+        else:
+            missing = [
+                name for name, value in (
+                    ("--unit-log", args.unit_log),
+                    ("--db-log", args.db_log),
+                    ("--run-id", args.run_id),
+                    ("--run-attempt", args.run_attempt),
+                    ("--unit-job", args.unit_job),
+                    ("--db-job", args.db_job),
+                ) if value is None
+            ]
+            if missing:
+                raise ValueError(f"離線模式缺少必要參數: {', '.join(missing)}")
+            migration_raw = args.migration_log.read_bytes() if args.migration_log is not None else None
+            report, summary = collect_evidence(
+                sha=args.sha,
+                template_path=args.template,
+                output_dir=args.output_dir,
+                unit_raw=args.unit_log.read_bytes(),
+                db_raw=args.db_log.read_bytes(),
+                run_id=args.run_id,
+                run_attempt=args.run_attempt,
+                unit_job=args.unit_job,
+                db_job=args.db_job,
+                repo=args.repo,
+                scenarios_path=scenarios_path,
+                migration_raw=migration_raw,
+                migration_job=args.migration_job,
+                rehearsal=args.rehearsal,
+            )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if report["complete"] else 1
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "collect":
+        return collect_main(sys.argv[2:])
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("sha")
