@@ -7,6 +7,7 @@ test_releases_with_same_business_input 把兩版各放入隔離副本，在副�
 
 固定版的失敗是保留的反例。登入、渠道、媒體與供應商都是合成，不是真實電話或外部收據。
 """
+from copy import copy
 from datetime import datetime, timezone
 import inspect
 import json
@@ -23,7 +24,9 @@ from psycopg import sql
 import pytest
 
 from connectors.mocks.experience_reservation import ExperienceReservationMock
-from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier
+from connectors.voice_gateway.types import (
+    RecordingDecision, RecordingProofKind, TransferState, TransportKind, VerificationTier,
+)
 from db.repository import approval_repository, case_repository, db, full_v1
 from db.repository.full_v1.thread_scope import issue_grant
 from scripts.full_v1_recovery import SyntheticBookingAuthority, synthetic_booking_expiry
@@ -69,6 +72,8 @@ SELF_MANAGED = (
     BOOKING + "::test_stale_quote_cannot_be_accepted", BOOKING + "::test_stale_task_is_cancelled_before_first_dispatch",
     BOOKING + "::test_current_quote_books_once", BOOKING + "::test_same_confirmation_key_replays_after_revision",
     PACKAGE + "::test_stale_package_cannot_be_confirmed", PACKAGE + "::test_current_package_completes",
+    PACKAGE + "::test_fully_supplied_stale_package_is_not_completed_or_promised",
+    PACKAGE + "::test_revision_before_completion_keeps_work_open",
     "tests/db/full_v1_recovery/test_canary_rollout_recovery_drill.py",
     "tests/db/full_v1_recovery/test_owner_lease_restore.py",
     "tests/db/full_v1_recovery/test_owner_lease_expiry_restore.py")
@@ -83,6 +88,8 @@ SHARED_COUNTEREXAMPLES = {
     f"{BOOKING}::test_stale_quote_cannot_be_accepted[before_approval]",
     f"{BOOKING}::test_stale_task_is_cancelled_before_first_dispatch",
     f"{PACKAGE}::test_stale_package_cannot_be_confirmed",
+    f"{PACKAGE}::test_fully_supplied_stale_package_is_not_completed_or_promised",
+    f"{PACKAGE}::test_revision_before_completion_keeps_work_open",
 }
 # probe 的實際結果。固定版欄位就是要保留的反例。
 FACTS = {
@@ -102,7 +109,10 @@ FACTS = {
     "probe_package_confirmed_before_revision": dict(
         fixed=dict(inquiries=1), current=dict(inquiries=0)),
     "probe_old_quote_confirmed_by_new_voice_turn": dict(
-        fixed=dict(confirmed=True, consents=1), current=dict(confirmed=False, consents=0)),
+        fixed=dict(confirmed=True, consents=1, booked=2), current=dict(confirmed=False, consents=0, booked=0)),
+    "probe_gateway_proposal_with_old_quote": dict(
+        fixed=dict(accepted=True, refusal=None),
+        current=dict(accepted=False, refusal="unverified booking confirmation")),
 }
 SELF_MANAGED_PROBES = ("probe_old_booking_quote_never_reaches_supplier", "probe_package_requested_before_revision",
                        "probe_package_confirmed_before_revision")
@@ -267,47 +277,92 @@ def probe_package_confirmed_before_revision(package_shop, record_property):
     check(record_property, inquiries=len(package_shop.inquiries()))
 
 
-def probe_old_quote_confirmed_by_new_voice_turn(conn, tenant_a, phone, record_property):
-    """改需求後的新通話回合覆誦舊報價。通話證據都屬新版本，只有報價是舊的。"""
-    _, scope, case = phone
-    connector = ExperienceReservationMock({SESSION_ID: 10}, account=account(tenant_a))
+def old_quote_readback(conn, tenant, case, session, customer):
+    """需求第 1 版接單，改為第 2 版後由新通話回合覆誦舊報價。通話證據都屬新版本，只有報價是舊的。"""
+    connector = ExperienceReservationMock({SESSION_ID: 10}, account=account(tenant))
     terms = dict(shared=[], service_date="2027-01-10", timezone="Asia/Taipei")
-    catalog = catalog_for(tenant_a, connector, SESSION_ID, terms=terms)
-    fulfillment = FulfillmentService(connector, catalog=catalog)
-    # 只有現行版接收此參數。兩版都在需求第 1 版接單。
+    catalog = catalog_for(tenant, connector, SESSION_ID, terms=terms)
+    accept = FulfillmentService(connector, catalog=catalog).accept_order
+    # 只有現行版接收此參數。
     revision = "expected_demand_revision"
-    quoted = {revision: 1} if revision in inspect.signature(fulfillment.accept_order).parameters else {}
+    quoted = {revision: 1} if revision in inspect.signature(accept).parameters else {}
+    result = accept(conn, tenant_id=tenant, case_id=case, product_id=SESSION_ID, party_size=2, principal=customer,
+                    decision_expires_at=synthetic_booking_expiry(catalog), now=NOW, **quoted)
+    assert case_repository.revise_demand(conn, tenant_id=tenant, case_id=case) == 2
+    quote, decision = result["quote"], result["decision_id"]
+    shown = approval_repository.get_decision_request(conn, tenant_id=tenant, decision_id=decision)["display_payload"]
+    proof = BookingAttestation(
+        tenant, case, session, 1, 2, 0, quote_target(quote), "read", "answer", "EXPLICIT_ACCEPT", 1,
+        quote["expires_at"], decision, shown["confirmation_target_hash"], datetime.now(timezone.utc))
+    voice = VoiceService(consent_verifier=lambda *_: proof, media_policy_lookup=lambda *_: MediaPolicy(live=True))
+    segment = dict(status="CONFIRMED", quote_id=quote["id"], confirmation_ref="answer",
+                   confirmed_fields=dict(service_date=terms["service_date"], timezone=terms["timezone"], party_size=2,
+                                         amount_minor_units=200000, currency="TWD"))
+    return SimpleNamespace(connector=connector, catalog=catalog, result=result, decision=decision, voice=voice,
+                           segment=segment)
+
+
+def probe_old_quote_confirmed_by_new_voice_turn(conn, tenant_a, phone, app_database_url, record_property):
+    """新通話回合確認舊報價，能確認就繼續記錄同意、核准與派送。"""
+    _, scope, case = phone
+    customer = dict(actor_kind="CUSTOMER", actor_id=str(uuid4()))
     with db.tenant_transaction(conn, tenant_a):
-        result = fulfillment.accept_order(
-            conn, tenant_id=tenant_a, case_id=case["id"], product_id=SESSION_ID, party_size=2,
-            principal=dict(actor_kind="CUSTOMER", actor_id=str(uuid4())),
-            decision_expires_at=synthetic_booking_expiry(catalog), now=NOW, **quoted)
-        assert case_repository.revise_demand(conn, tenant_id=tenant_a, case_id=case["id"]) == 2
-        quote, decision = result["quote"], result["decision_id"]
-        shown = approval_repository.get_decision_request(conn, tenant_id=tenant_a, decision_id=decision)["display_payload"]
-        proof = BookingAttestation(
-            tenant_a, case["id"], scope["session_id"], 1, 2, 0, quote_target(quote), "read", "answer", "EXPLICIT_ACCEPT",
-            1, quote["expires_at"], decision, shown["confirmation_target_hash"], datetime.now(timezone.utc))
-        voice = VoiceService(consent_verifier=lambda *_: proof, media_policy_lookup=lambda *_: MediaPolicy(live=True))
-        turn = voice.record_turn(
-            conn, **scope, status="CONFIRMED", expected_owner_revision=0, expected_demand_revision=2,
-            quote_id=quote["id"], confirmation_ref="answer",
-            confirmed_fields=dict(service_date=terms["service_date"], timezone=terms["timezone"], party_size=2,
-                                  amount_minor_units=200000, currency="TWD"))
+        old = old_quote_readback(conn, tenant_a, case["id"], scope["session_id"], customer)
+        turn = old.voice.record_turn(conn, **scope, **old.segment, expected_owner_revision=0,
+                                     expected_demand_revision=2)
 
     class Authority(SyntheticBookingAuthority):
+        connection = conn
+
         def confirmation(self, tenant, evidence_ref):
-            return booking_confirmation(conn, voice, tenant_id=tenant, session_id=scope["session_id"],
-                                        decision_id=decision, evidence_ref=evidence_ref)
+            return booking_confirmation(self.connection, old.voice, tenant_id=tenant, session_id=scope["session_id"],
+                                        decision_id=old.decision, evidence_ref=evidence_ref)
 
     with db.tenant_transaction(conn, tenant_a):
-        confirmed = Authority.confirmation(None, tenant_a, turn) is not None
+        confirmed = booking_confirmation(conn, old.voice, tenant_id=tenant_a, session_id=scope["session_id"],
+                                         decision_id=old.decision, evidence_ref=turn) is not None
     if confirmed:
         with db.tenant_transaction(conn, tenant_a):
-            Authority(conn, tenant_a, result, turn)
+            authority = Authority(conn, tenant_a, old.result, turn)
+
+        def factory(connection, _):
+            bound = copy(authority)
+            bound.connection = connection
+            return bound
+
+        fulfillment = FulfillmentService(old.connector, catalog=old.catalog, authority_factory=factory,
+                                         worker_connection_factory=lambda: db.connect(app_database_url))
+        with db.tenant_transaction(conn, tenant_a):
+            approved = fulfillment.approve_consent(
+                conn, tenant_id=tenant_a, work_id=old.result["work"]["id"], decision_id=old.decision,
+                expected_revision=1, selected_option_id="approve", approved_by=customer, verified_actor_ref=turn,
+                scope_manifest=[{"item_id": "booking", "operation": "booking.create"}], approved_at=NOW, now=NOW)
+        fulfillment.dispatch_booking(conn, tenant_id=tenant_a, task_id=approved["task"]["id"], holder="voice", now=NOW)
     with db.tenant_transaction(conn, tenant_a):
         consents, = conn.execute("SELECT count(*) FROM customer_consent WHERE tenant_id=%s", (tenant_a,)).fetchone()
-    check(record_property, confirmed=confirmed, consents=consents)
+    check(record_property, confirmed=confirmed, consents=consents,
+          booked=old.connector.query_availability(SESSION_ID)["booked"])
+
+
+def probe_gateway_proposal_with_old_quote(gateway_call, record_property):
+    """語音閘道在改版後的新回合，以舊報價提出訂位。"""
+    gateway, route = gateway_call
+    store, args, key = gateway.store, (route.binding.tenant_id, route.binding.provider_ref), "booking:revised:1"
+    with store.transaction(route) as tx:
+        old = old_quote_readback(tx, args[0], route.binding.case_id, route.session_id,
+                                 dict(actor_kind="CUSTOMER", actor_id=route.subject_id))
+    store.voice = old.voice
+    store.segment = lambda *_: Segment("zh-TW", 1, transcript_ref="unretained", decision_id=old.decision,
+                                       business_key=key, **old.segment)
+    gateway.notice(*args, notice_ref="travel:notice", played_ref="played")
+    gateway.recording(*args, decision=RecordingDecision.DECLINED, proof=RecordingProofKind.DTMF)
+    send(gateway, route, 1, "input_transcript", text="not retained")
+    try:
+        accepted = store.turn(route, "item", 1, key, "booking.propose").decision_id == old.decision
+        refusal = None
+    except PermissionError as exc:
+        accepted, refusal = False, str(exc)
+    check(record_property, accepted=accepted, refusal=refusal)
 
 
 def probe_loaded_modules(record_property):
@@ -332,18 +387,18 @@ def empty_database(admin_database_url):
         admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
-def start(copy, database_url, options):
+def start(checkout, database_url, options):
     """在副本內啟動該版的 pytest，不沿用外層的 pytest 設定與匯入路徑。"""
     command = [sys.executable, "-m", "pytest", *options, "-p", "no:cacheprovider"]
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_") and k != "PYTHONPATH"}
     env.update(ENG02_ADMIN_DATABASE_URL=database_url, PYTHONDONTWRITEBYTECODE="1")
-    result = subprocess.run(command, cwd=copy, env=env, capture_output=True, text=True, timeout=600)
+    result = subprocess.run(command, cwd=checkout, env=env, capture_output=True, text=True, timeout=600)
     return " ".join(command[1:]), result
 
 
-def run(copy, database_url, cases, report):
+def run(checkout, database_url, cases, report):
     """回傳退出碼、命令與每個案例的結果。"""
-    command, result = start(copy, database_url, [
+    command, result = start(checkout, database_url, [
         *cases, "-q", "-o", "python_functions=test_* probe_*", "-o", "junit_family=xunit1", f"--junitxml={report}"])
     assert report.exists(), result.stdout + result.stderr
     outcomes = {}
@@ -358,10 +413,10 @@ def run(copy, database_url, cases, report):
 
 @pytest.mark.parametrize("release", ["fixed", "current"])
 def test_releases_with_same_business_input(release, admin_database_url, empty_database, tmp_path, capsys):
-    copy = tmp_path / "copy"
-    sha = unpack(FIXED if release == "fixed" else "HEAD", copy)
+    checkout = tmp_path / "copy"
+    sha = unpack(FIXED if release == "fixed" else "HEAD", checkout)
     for path in (*SHARED, HERE, "tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py"):
-        (copy / path).write_bytes((ROOT / path).read_bytes())
+        (checkout / path).write_bytes((ROOT / path).read_bytes())
 
     def own(names):
         return [f"{HERE}::{name}" for name in (*names, "probe_loaded_modules")]
@@ -370,9 +425,9 @@ def test_releases_with_same_business_input(release, admin_database_url, empty_da
              (admin_database_url, [*SELF_MANAGED, *own(SELF_MANAGED_PROBES)]))
     failed, facts, output = set(), {}, ""
     for index, (database, cases) in enumerate(plans):
-        code, command, outcomes, text = run(copy, database, cases, tmp_path / f"{index}.xml")
+        code, command, outcomes, text = run(checkout, database, cases, tmp_path / f"{index}.xml")
         modules = outcomes[f"{HERE}::probe_loaded_modules"].properties["modules"]
-        assert_files_match(sha, copy, modules)
+        assert_files_match(sha, checkout, modules)
         statuses = [outcome.status for outcome in outcomes.values()]
         counts = {status: statuses.count(status) for status in ("passed", "failure", "error", "skipped")}
         with capsys.disabled():
