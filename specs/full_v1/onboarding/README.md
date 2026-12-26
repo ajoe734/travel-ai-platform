@@ -1,6 +1,6 @@
 # FV1-ONBOARD 既有資料導入與驗收
 
-基線為第一版 [導入里程碑](../../../docs/architecture/travel-ai-operating-heart/02-guided-onboarding.md)、[逐屏互動 §4](../../../docs/architecture/travel-ai-operating-heart/13-full-v1-uiux.md) 及 [J-01 驗收](../../../docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)。本次 v1 新增後端命令與可恢復快照，沿用既有 Progress、來源治理及連接器。UI-01、02、19、20 消費以下投影，本次範圍不含前端。
+基線為第一版 [導入里程碑](../../../docs/architecture/travel-ai-operating-heart/02-guided-onboarding.md)、[逐屏互動 §4](../../../docs/architecture/travel-ai-operating-heart/13-full-v1-uiux.md) 及 [J-01 驗收](../../../docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)。本次 v1 新增後端命令與可恢復快照，沿用既有 Progress、來源治理及連接器。UI-01、02、19、20 消費以下投影，本次範圍不含前端。動態業態設定契約、硬編碼盤點與驗收紀錄見 [動態業態設定與盤點](dynamic-vertical.md)。
 
 ## 呼叫契約
 
