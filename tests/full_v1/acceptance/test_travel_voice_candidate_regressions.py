@@ -2,6 +2,7 @@
 
 固定版的失敗是保留的反例，不是待修的測試。這裡使用 Node 的最小 DOM 替身，不是瀏覽器或實機。
 """
+from collections import Counter
 import hashlib
 import io
 from pathlib import Path
@@ -16,6 +17,10 @@ ROOT = Path(__file__).resolve().parents[3]
 FIXED = "867d35bb051211f51088048266e9557c6a30ea83"
 SUITES = ("thread_workbench_dom", "thread_timeline")
 CLIENT = "clients/full_v1/"
+ASSERTION = ("ERR_ASSERTION", "AssertionError")
+# 固定版的 35 項失敗。兩項 TypeError 是固定版沒有該函式，不是業務斷言，不當作反例。
+FIXED_FAILURES = {"thread_workbench_dom": {ASSERTION: 23, ("ERR_TEST_FAILURE", "TypeError"): 1},
+                  "thread_timeline": {ASSERTION: 10, ("ERR_TEST_FAILURE", "TypeError"): 1}}
 # 固定版必須因業務斷言失敗、現行版必須通過的案例，以名稱開頭辨識。
 COUNTEREXAMPLES = (
     "human_workflow：交還續辦 work.return-to-ai 送出中再按一次交還",
@@ -56,45 +61,50 @@ def assert_files_match(sha, copy, paths):
         assert hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == expected[path], path
 
 
-def run_suite(copy, suite):
-    """回傳退出碼、各計數，以及失敗案例名稱與錯誤代碼。"""
-    result = subprocess.run(["node", "--test", "--test-reporter=tap", f"tests/full_v1_interaction/{suite}.test.mjs"],
-                            cwd=copy, capture_output=True, text=True, timeout=120)
-    counts = {key: int(value) for key, value in re.findall(
-        r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", result.stdout, re.M)}
-    assert counts and counts["cancelled"] == counts["skipped"] == counts["todo"] == 0, result.stdout + result.stderr
-    failures = {name.replace("\\#", "#"): re.search(r"^  code: '(\w+)'$", body, re.M)[1] for name, body in
-                re.findall(r"^not ok \d+ - (.*?)\n  ---\n(.*?)^  \.\.\.$", result.stdout, re.M | re.S)}
-    assert len(failures) == counts["fail"]
-    names = [name for _, name in re.findall(r"^(not )?ok \d+ - (.*)$", result.stdout, re.M)]
-    return result.returncode, counts, failures, names
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory):
+    """兩版各自實跑。測試檔取自同一個 HEAD，只有受測的用戶端不同。"""
+    # 資料庫對照會把本檔單獨放進沒有 node_tap 的固定版副本載入，所以不在檔案開頭匯入。
+    from tests.full_v1_interaction.node_tap import run_suite, suite_path
+
+    found = {}
+    for revision in (FIXED, "HEAD"):
+        copy = tmp_path_factory.mktemp("candidate")
+        sha = unpack(revision, copy)
+        client = [str(p.relative_to(copy)) for p in sorted((copy / CLIENT).iterdir())]
+        assert_files_match(sha, copy, client)
+        for suite in SUITES:
+            (copy / suite_path(suite)).write_bytes(git("show", f"HEAD:{suite_path(suite)}"))
+        assert_files_match("HEAD", copy, [suite_path(suite) for suite in SUITES])
+        found[revision] = sha, {suite: run_suite(suite, copy) for suite in SUITES}
+    return found
 
 
 @pytest.mark.parametrize("revision", [FIXED, "HEAD"], ids=["fixed", "current"])
-def test_workbench_counterexamples(revision, tmp_path, capsys):
-    sha = unpack(revision, tmp_path)
-    client = [str(p.relative_to(tmp_path)) for p in sorted((tmp_path / CLIENT).iterdir())]
-    assert_files_match(sha, tmp_path, client)
-    for suite in SUITES:
-        name = f"tests/full_v1_interaction/{suite}.test.mjs"
-        (tmp_path / name).write_bytes((ROOT / name).read_bytes())
-    runs = {suite: run_suite(tmp_path, suite) for suite in SUITES}
+def test_workbench_counterexamples(revision, runs, capsys):
+    sha, suites = runs[revision]
+    node = subprocess.run(["node", "--version"], check=True, capture_output=True, text=True).stdout.strip()
     with capsys.disabled():
-        for suite, (code, counts, failures, _) in runs.items():
-            print(f"\n受測 {sha} {suite}：退出碼 {code}，{counts}")
-            for name, reason in failures.items():
+        for suite, run in suites.items():
+            print(f"\n受測 {sha} {suite}：Node {node}，退出碼 {run.returncode}，{run.counts}")
+            for name, reason in run.failures.items():
                 print(f"  失敗 {reason} {name}")
 
-    failures = {name: reason for run in runs.values() for name, reason in run[2].items()}
-    names = [name for run in runs.values() for name in run[3]]
+    failures = {name: reason for run in suites.values() for name, reason in run.failures.items()}
+    names = [name for run in suites.values() for name in run.names]
     for case in COUNTEREXAMPLES:
         assert sum(name.startswith(case) for name in names) == 1, case
     if revision == FIXED:
-        assert all(run[0] == 1 and run[1]["pass"] for run in runs.values())
+        assert {suite: Counter(run.failures.values()) for suite, run in suites.items()} == FIXED_FAILURES
         for case in COUNTEREXAMPLES:
-            assert [reason for name, reason in failures.items() if name.startswith(case)] == ["ERR_ASSERTION"], case
+            assert [reason for name, reason in failures.items() if name.startswith(case)] == [ASSERTION], case
     else:
-        assert failures == {} and all(run[0] == 0 for run in runs.values())
+        assert failures == {}
+
+
+def test_both_revisions_ran_the_same_cases(runs):
+    for suite in SUITES:
+        assert runs[FIXED][1][suite].names == runs["HEAD"][1][suite].names
 
 
 def test_historical_chromium_baseline_used_the_fixed_pages(tmp_path):

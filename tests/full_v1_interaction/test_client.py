@@ -1,13 +1,13 @@
 """直接傳遞 fetch 內容至 FV1-APP WSGI 函式，沿用記憶體 repository，無網路服務。"""
 import json
 from pathlib import Path
-import re
 import subprocess
 
 import pytest
 
 from tests.full_v1.application.test_http_entrypoint import app, call, proposal
 from tests.full_v1.workbench import test_timeline_projection as projected
+from tests.full_v1_interaction.node_tap import CASES, run_suite
 
 
 HERE = Path(__file__).parent
@@ -34,17 +34,13 @@ def test_application_client():
                 proc.kill()
 
 
-@pytest.mark.parametrize("suite", ["interaction", "thread_timeline", "thread_workbench_dom"])
+@pytest.mark.parametrize("suite", CASES)
 def test_node_suite(suite, capsys):
-    """三套 Node 測試的唯一入口。失敗、略過、待辦或沒有收集到案例都算失敗。"""
-    result = subprocess.run(["node", "--test", "--test-reporter=tap", HERE / f"{suite}.test.mjs"],
-                            capture_output=True, text=True, timeout=60)
-    counts = {key: int(value) for key, value in re.findall(
-        r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$", result.stdout, re.M)}
+    """三套 Node 測試的現行版入口。案例全數收集且全部通過才算通過。"""
+    run = run_suite(suite)
     with capsys.disabled():
-        print(f"\n{suite}: {counts}")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert counts["tests"] > 1 and counts["pass"] == counts["tests"], result.stdout
+        print(f"\n{suite}: {run.counts}")
+    assert run.failures == {}
 
 
 def _assert_same_shape(actual, expected, path):
