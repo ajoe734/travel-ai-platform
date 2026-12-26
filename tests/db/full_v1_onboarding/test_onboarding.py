@@ -255,7 +255,6 @@ def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
     api = Onboarding({a["account"]: exp})
 
     north = session.switch(a["store"])
-    south = session.switch(b["store"])
     with session.command(north) as ctx:
         start = api.change(
             ctx, "OTA", 0, "START",
@@ -301,6 +300,7 @@ def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
         assert "merchant_description" not in str(proposal)
 
     # 另一租戶在 RLS 下看不到 store A 的業態設定，並取得獨立的 v1 DRAFT。
+    south = session.switch(b["store"])
     with session.command(south) as ctx:
         assert ctx.conn.execute("SELECT 1 FROM onboarding_vertical_config").fetchall() == []
         ctx.conn.execute("SAVEPOINT cross_tenant_insert")
@@ -326,3 +326,5 @@ def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
         assert vc_b["owner_scope"]["tenant_id"] == b["store"]
         assert vc_b["document_fields"] == ["safety_briefing"]
         assert other_view["available"] == []
+    with pytest.raises(PermissionError), session.command(north):
+        pass
