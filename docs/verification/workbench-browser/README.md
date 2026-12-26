@@ -42,11 +42,19 @@
 | [51868062302](https://github.com/ajoe734/travel-ai-platform/actions/runs/51868062302) | 起點，原有案例 | 資料庫 1493、其他 7436 項通過。原案例斷言的就是缺陷：供應商受理一次，本地零筆，查核一直沒有結果 |
 | [51869947346](https://github.com/ajoe734/travel-ai-platform/actions/runs/51869947346) | `766f59892bef4b3baa67ae3014418514a1f0be75`，只加測試 | **資料庫工作由本卡取消，不是完整回歸。** 取消前三個故障與另外四個新案例為 `FAILED`，原有七項通過。其他測試通過 7434、失敗 8，失敗原因是舊碼沒有新介面，不算缺陷重現 |
 | [51869960254](https://github.com/ajoe734/travel-ai-platform/actions/runs/51869960254) | 產品提交 | 資料庫 1506、其他 7442 項通過，沒有失敗或略過 |
-| [51869960253](https://github.com/ajoe734/travel-ai-platform/actions/runs/51869960253) | 產品提交，瀏覽器 | 合成 API 63／63。正式 API 75／78，三筆失敗都是各瀏覽器的 HALF-TRANSFER |
+| [51869947283](https://github.com/ajoe734/travel-ai-platform/actions/runs/51869947283) | `766f59892bef4b3baa67ae3014418514a1f0be75`，產品碼與起點相同，瀏覽器 | 合成 API 63／63，正式 API 78／78。舊版 HALF-TRANSFER 斷言的就是缺陷：供應商受理一次、本地零筆，再送兩次都是 503 |
+| [51869960253](https://github.com/ajoe734/travel-ai-platform/actions/runs/51869960253)、[51872247495](https://github.com/ajoe734/travel-ai-platform/actions/runs/51872247495) | 產品提交與 `ef41f63770caa9916cfccb454750cc10d1f4729f`，瀏覽器，案例未改 | 合成 API 63／63。正式 API 75／78，三筆失敗都是各瀏覽器的舊版 HALF-TRANSFER |
+| [51875980607](https://github.com/ajoe734/travel-ai-platform/actions/runs/51875980607) | `60fba4fff5bc49571adbd2906dd5dbec909c9f19`，改寫案例，產品碼與 `ef41f637` 相同，瀏覽器 | 合成 API 63／63，正式 API 78／78，三種瀏覽器各 21 與 26 筆，沒有失敗、略過或漏跑 |
+| [51875980546](https://github.com/ajoe734/travel-ai-platform/actions/runs/51875980546) | 同上 | 資料庫 1507、其他 7442 項通過，沒有失敗或略過 |
 
 - 取消的原因：舊碼在交易內外呼，`test_provider_report_may_precede_the_result_record` 於同一執行緒另開交易等同一把鎖而
   無限等待。案例已加上 5 秒的鎖等待上限。
-- HALF-TRANSFER 斷言的是舊行為：提交失敗後再送兩次都是 503。新行為的再送會成立，因此案例必須改寫。
+- HALF-TRANSFER 已改寫，編號不變，工作流程與必要清單沒有修改。改寫後的案例沒有在舊產品碼上執行。測試主機原本不論供應商
+  是否受理都讓下一次交易失敗，現在改用資料庫測試的 `lose_commit()`，分成兩段：
+  - `INTENT`：外呼前提交失敗。供應商受理 0 次，查核不寫入。真人以同一鍵再送後成立，供應商受理 1 次，晚到的原請求為 409。
+  - `RESULT`：供應商受理後落帳失敗。以原鍵查核補回唯一一筆對應，晚到的原請求為 409 且不寫入，之後響鈴與接通入帳，
+    供應商始終只受理 1 次。
+- PBX 結果的替身改用供應商實際受理的編號，不再依賴回應內容，因此回應遺失時也能回報。
 
 ### 驗收對照
 
@@ -60,7 +68,21 @@
 | 並行、重播、回應中斷與程序重建不重複外呼 | `voice_repository.create_transfer_from_active()`，沒有修改 | `test_same_key_in_parallel_creates_one_attempt`、`test_intent_committed_but_unconfirmed_is_never_dispatched`、`test_restart_never_repeats_an_accepted_transfer` |
 | 他店、其他通話、其他目的地與撤權都拒絕 | `transfer_evidence.py`、`GatewayStore._lock()` | `test_key_is_bound_to_its_destination`、`test_revoked_call_can_neither_send_nor_settle`、`test_revoked_call_never_reaches_the_provider`、`test_transfer_key_cannot_move_to_another_call` |
 | 接通、交還、停寫與失聯 | 同上 | `test_transfer_after_handback`、`test_stopped_channel_still_settles_and_blocks_rollback`、`test_caller_hangs_up_before_the_result_is_recorded`。`test_gateway_handback_atomicity.py`、`test_travel_gateway_pg.py` 與 `test_canary_thread_gate.py` 沒有修改斷言 |
+| 三種瀏覽器從正式頁面核對上述兩處提交失敗 | `api_server.py` 的 `lose_commit()` 與 `pbx()` | `api.spec.mjs` 的 HALF-TRANSFER。CUT、LOST、LATE、RETRY、DOUBT-TRANSFER 沒有修改 |
 | 移除交易內外呼 | `gateway.py` 的 `request_transfer()` 是 `boundary.request_transfer` 唯一的產品呼叫端，`threads.py` 是 `TravelGateway.request_transfer` 唯一的產品呼叫端 | `test_transfer_is_requested_once_between_two_commits`（`test_travel_gateway.py`） |
+
+### 模擬與未執行的範圍
+
+| 範圍 | 狀態 |
+| --- | --- |
+| 正式 HTTP 入口、`ThreadRuntime`、`TravelGateway`、`GatewayStore`、migration 與 PostgreSQL 16 | 已執行正式程式，資料庫是拋棄式 |
+| Chromium、Firefox、WebKit 引擎 | 已在 Linux 主機執行，不是 Safari 或實機 |
+| 登入、供應商受理與查詢、PBX 響鈴與接通、連線中斷 | 模擬。「接通」是測試主機送入的結果，沒有實際通話 |
+| 真實供應商以原鍵去重與查詢 | **未執行** |
+| 真實電話或 WebRTC 媒體的轉接、接通、掛斷與錄音 | **未執行** |
+| 實機、輔助科技與正式環境 | **未執行** |
+
+未執行的項目由原卡 `VOICE-E2E-TRAVEL-01` 驗收，本卡的結果不能代替。
 
 ### 原卡版本的補跑
 
