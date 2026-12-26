@@ -569,6 +569,52 @@ class TestRagflowHoldout(unittest.TestCase):
             with self.assertRaises(rh.HoldoutValidationError):
                 rh.parse_annotations({**changed, "source_kind": "auto_generated"})
 
+    def test_cli_auto_generated_scores_with_pinned_engine_but_never_live_eligible(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            annotations, observations = rh.build_synthetic_holdout()
+            annotations["source_kind"] = "auto_generated"
+            annotations["cases"][0]["language"] = "ja"
+            annotations["cases"][0]["document_type"] = "text"
+            observations.update(
+                source_kind="recorded_ragflow",
+                engine={"release": rh.PINNED_ENGINE_RELEASE, "image_digest": rh.PINNED_ENGINE_IMAGE_DIGEST},
+            )
+            ann_path = out_dir / "annotations.json"
+            obs_path = out_dir / "observations.json"
+            ann_path.write_text(json.dumps(annotations), encoding="utf-8")
+            obs_path.write_text(json.dumps(observations), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(CLI_SCRIPT), "evaluate",
+                    "--annotations", str(ann_path), "--observations", str(obs_path), "--ks", "1,3,5",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertTrue(report["gate"]["passed"])
+            self.assertTrue(report["gate"]["engine_pin_matched"])
+            self.assertFalse(report["gate"]["synthetic_only"])
+            self.assertFalse(report["gate"]["live_acceptance_eligible"])
+            self.assertEqual(report["data_source"]["annotations_source_kind"], "auto_generated")
+            self.assertEqual(report["coverage"]["language"]["ja"], 1)
+            self.assertEqual(report["coverage"]["document_type"]["text"], 1)
+
+            bad_obs = copy.deepcopy(observations)
+            bad_obs["source_kind"] = "auto_generated"
+            bad_obs_path = out_dir / "observations-bad.json"
+            bad_obs_path.write_text(json.dumps(bad_obs), encoding="utf-8")
+            bad_proc = subprocess.run(
+                [
+                    sys.executable, str(CLI_SCRIPT), "evaluate",
+                    "--annotations", str(ann_path), "--observations", str(bad_obs_path),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(bad_proc.returncode, 2, msg=bad_proc.stdout + bad_proc.stderr)
+            self.assertEqual(json.loads(bad_proc.stdout)["gate"]["status"], "invalid")
+
     def test_coverage_counts_only_complete_queries_by_kind(self) -> None:
         ann, obs = rh.build_synthetic_holdout()
         coverage = rh.evaluate_holdout(ann, obs)["coverage"]

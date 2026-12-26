@@ -1,8 +1,9 @@
 # 自動知識題庫契約與驗收紀錄
 
-- 開發任務：`FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV`，Owner `Claude`，Reviewer `Codex2`。
+- 開發任務：
+  - `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV`，Owner `Claude`，Reviewer `Codex2`（基準 `dev` `fbf1fc78671b928ec47a43bc12aa4d9c22d473d4`，已合併為 `#540`）。
+  - `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2`，Owner `Antigravity`，Reviewer `Claude`（基準 `origin/dev` `3d625232c1334d99f6c896541c11f76731c9d045`，接續 `#540`）。
 - 原卡：`FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`。原卡的交付、相依與外部驗收不變，接回位置見[第 9 節](#9-交回原卡)。
-- 基準：`dev` `fbf1fc78671b928ec47a43bc12aa4d9c22d473d4`。
 - 程式：[question_bank.py](../../../services/source_context/question_bank.py)、[ragflow_sync.py](../../../services/source_context/ragflow_sync.py)、[ragflow_holdout.py](../../../scripts/ragflow_holdout.py)。
 - 正式驗收方案比較：[question-bank-acceptance-options.md](question-bank-acceptance-options.md)，待使用者決定。
 
@@ -10,17 +11,19 @@
 
 ## 1. 流程
 
-1. `reconcile_document_index` 確認 `INDEXED` 並提交後，或 `withdraw_source_document` 提交後，呼叫選用的 `on_index_change`。`question_bank.index_change_hook` 可直接作為此參數。
-2. `refresh_bank` 比對目前來源與上次凍結的狀態。沒有變動就結束，不呼叫模型。
-3. 平台依登記事實決定題型、主題與依據，出題者只寫問句。
-4. 盲標者只收到問句與全部片段，獨立判定。兩者一致才計分。
-5. 題目、答案與依據寫入 `QUESTION_BANK_FREEZE`。
-6. `measure_bank` 先寫入 `QUESTION_BANK_MEASURE_START`，才送出第一次檢索。
+1. `reconcile_document_index` 確認 `INDEXED` 並提交後，或 `withdraw_source_document` 提交後，先確認連線已恢復 `IDLE`，再呼叫選用的 `on_index_change`。`question_bank.index_change_hook` 是單一受控入口，將增量更新與自動量測串成同一流程。
+2. 呼叫端建立 `index_change_hook` 時必須注入已授權的量測依賴：`observe`，或同時注入 `retrieval`（可為 `RegisteredRetrieval` 物件或依 `BankScope` 回傳檢索物件的工廠）與 `judge`（經由 `retrieval_observer` 串接）。`index_change_hook` 在建立時即驗證 `business`、`author != label`、量測依賴、`run_id` 以及 `source_kind`/`engine` 契約，並在出題前驗證 `retrieval` 的 `session`、`selected`（租戶範圍）、`service_id` 與 `language` 與目標 `BankScope` 一致。
+3. 執行時先確認 `MANAGER` 權限與 `ragflow_document_sync` 紀錄，再呼叫 `refresh_bank` 比對目前來源與上次凍結狀態。
+4. 平台依登記事實決定題型、主題與依據，出題者只寫問句；盲標者只收到問句與全部片段，獨立判定，兩者一致才計分。
+5. 題目、答案與依據寫入不可改寫的 `QUESTION_BANK_FREEZE`。
+6. 若 `refresh_bank` 結果為 `FROZEN` 或 `UNCHANGED`，隨即呼叫 `measure_bank`：先提交 `QUESTION_BANK_MEASURE_START`，才送出第一次檢索，完成後寫回 `QUESTION_BANK_MEASURE_RESULT`。`retrieval_observer` 遇檢索失敗、判定器拋例外或 `_apply_verdict` 拒絕不合法判定時不產生 `answer`（不得吞錯轉成 `UNKNOWN`），由 `measure_bank` 記錄例外類型於 `errors` 並保留於 `incomplete`（`status: "INCOMPLETE"`、`retryable: true`），重播只補測缺件且已完成項目不會重複檢索；判定器正常回傳的 `EvidenceVerdict("UNKNOWN")` 屬有效判定，照常寫入量測結果。
 7. `merchant_projection` 產生商家看得到的結果。
+
+`index_change_hook` 回傳摘要含 `status`、`bank_id`、`retryable`、`refresh_status` 與 `measurement`（`status`、`run_id`、`measured`、`incomplete`、`errors`、`retryable`；若 `refresh_bank` 回 `STALE` / `SOURCE_TEXT_UNAVAILABLE` / `MODEL_FAILED` / `NO_ELIGIBLE_SOURCE` 則 `measurement` 為 `null`）。無變動且全部題目已量測時，`status` 與 `measurement.status` 皆為 `UNCHANGED`，`measured` 為空，不新增 `scope_event` 也不重複檢索。
 
 模型、讀取原文與檢索都在資料庫交易之外執行。寫回前重新核對來源與題庫版本，不符就回 `STALE`，不寫入。
 
-`on_index_change` 失敗不改變索引或撤回結果，另以 `index_change_error` 列出例外類型。沒有掛上通知的變動也不會漏掉，`measure_bank` 會回 `REFRESH_REQUIRED` 並停止檢索。
+`on_index_change` 失敗不改變索引或撤回結果，另以 `index_change_error` 列出例外類型（不洩漏例外訊息）。沒有掛上通知的變動也不會漏掉，`measure_bank` 會回 `REFRESH_REQUIRED` 並停止檢索。
 
 ## 2. 哪些來源可以出題
 
@@ -75,7 +78,7 @@
 - 只有 `auto_generated` 可使用 `text` 格式與其他語言標籤。`synthetic` 與 `human_labeled` 的允許值不變。
 - `live_acceptance_eligible` 的條件沒有改動，仍須 `human_labeled`、`recorded_ragflow` 與固定映像三項同時成立。
 
-引擎的片段識別含隨機值，無法事先標註，因此以文件版本為單位計分，與既有實機量測相同。尚未量測的題目列為缺測，不從分母移除。`UNKNOWN` 不算拒答。
+引擎的片段識別含隨機值，無法事先標註，因此以文件版本為單位計分，與既有實機量測相同。尚未量測的題目列為缺測，不從分母移除。判定器正常回傳的 `UNKNOWN` 屬有效判定且不算拒答；判定器拋例外或不合法判定（`_apply_verdict` 拒絕）則不寫入 `QUESTION_BANK_MEASURE_RESULT`，由 `measure_bank` 列為 `incomplete`（`retryable: true`）供重播補測。
 
 多份文件都有答案時，盲標列出的每一份都要被引用才算答對。這可能低估可回答的題數，不會高估。
 
@@ -119,19 +122,55 @@
 | 全部非 DB 與 DB 回歸 | 由 hosted CI 執行，候選的 run 記於 PR |
 | 真實模型、真實 RAGFlow、真實商家文件 | 未執行，不在本卡範圍 |
 
+### `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2` 驗收對照
+
+- 基線：`origin/dev` `3d625232c1334d99f6c896541c11f76731c9d045`（接續 `#540`）。備註：執行期間 `origin/dev` 另有與本卡無關之文件 PR `#531`（`da3c54e7`）前進，未觸及本卡檔案。
+- 修正前重現：在未改動任何產品碼前，於 `tests/full_v1/source_context/test_question_bank.py` 對 `test_only_approved_and_indexed_sources_trigger_generation` 與 `test_withdrawal_only_retests_related_questions_and_replays` 移除測試端手動 `store.measure()` 並直接斷言量測事件與檢索次數；執行 `python3 -m pytest tests/full_v1/source_context/test_question_bank.py -k "test_only_approved_and_indexed_sources_trigger_generation or test_withdrawal_only_retests_related_questions_and_replays" -v` 回傳退出碼 `1`（2 failed, 46 deselected），兩例皆為 `AssertionError: assert ['QUESTION_BANK_FREEZE'] == ['QUESTION_BANK_FREEZE', 'QUESTION_BANK_MEASURE_START', 'QUESTION_BANK_MEASURE_RESULT']`。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. 索引完成及來源撤回正式入口自動觸發量測 | `ragflow_sync.py`（`reconcile_document_index`、`withdraw_source_document` 呼叫 `_assert_session_connection_idle` 後通知）、`question_bank.py`（`index_change_hook`、`retrieval_observer`）；單元 `test_only_approved_and_indexed_sources_trigger_generation`、`test_withdrawal_only_retests_related_questions_and_replays`、`test_index_change_hook_wires_retrieval_observer_and_rejects_mismatched_scope`；PG `test_index_revision_and_withdrawal_only_retest_affected_questions`、`test_freeze_order_is_recorded_by_the_database` | 基準 `3d625232`：兩測試皆僅見 `QUESTION_BANK_FREEZE`（退出碼 `1`）。修正版：同一 hook 自動完成 `FREEZE → MEASURE_START → MEASURE_RESULT`，不需測試端手動量測，並直接斷言量測事件、受影響題目 ID 與檢索次數 | Python 3.12.3 / pytest 8.3.4；本機單元與 holdout 測試退出碼 `0`（結果見下表） | 本 VM 無 PostgreSQL 16 與 `psycopg`，PG 測試由 hosted CI `db-repository-tests` 實跑 |
+| 2. 凍結後自動量測受影響題目且無變動重播不重複檢索 | `question_bank.py`（`index_change_hook` 串接 `refresh_bank` → `measure_bank`）；單元 `test_only_approved_and_indexed_sources_trigger_generation`、`test_adding_a_source_only_retests_related_questions`、`test_revision_only_retests_related_questions`、`test_withdrawal_only_retests_related_questions_and_replays`、`test_lagging_index_suspends_without_relabeling`；PG 同名回歸 | 新增、改版、撤回只自動重測受影響題目，暫停恢復沿用原結果，無變動重播回 `UNCHANGED` 且零檢索、零新增 `scope_event` | 同上 | 本機為模擬資料庫／引擎／模型，非真實 RAGFlow |
+| 3. 量測中斷或來源再次變動時保留可重試缺件並拒絕過期結果 | `question_bank.py`（`index_change_hook`、`measure_bank`、`retrieval_observer`）；單元 `test_hook_replay_recovers_incomplete_measurement_without_resending_done_items`、`test_hook_replay_recovers_judge_timeout_and_invalid_verdict_without_resending_done_items`、`test_hook_replay_recovers_formal_evidence_judge_timeout`、`test_observer_uses_the_formal_connector_outcome`、`test_hook_disagreement_excludes_item_from_automatic_measurement`、`test_hook_concurrent_change_during_refresh_or_measure_returns_stale`；PG `test_hook_replay_recovers_incomplete_measurement_without_resending_done_items`、`test_hook_replay_recovers_judge_failure_without_resending_done_items` | 索引與撤回路徑單題檢索失敗回 `INCOMPLETE`（`retryable: true`）；`7eab1e08` 判定器逾時／不合法判定原吞錯為 `UNKNOWN` 並誤記 `MEASURED`，修正後均回 `INCOMPLETE`（`retryable: true`）且 `errors` 含例外類型，重播只補測缺件且已完成項目不重送；並行撤回回 `STALE` 且不寫入 `FREEZE` 或 `MEASURE_RESULT` | 同上 | PG 重播測試待 hosted CI `db-repository-tests` |
+| 4. 未核准來源與跨租戶資料不得進入出題或量測且原文洩漏為零 | `question_bank.py`（`index_change_hook`、`retrieval_observer` 事前驗證 `MANAGER`、`session`、`selected`、`service_id`、`language`）；單元 `test_index_change_hook_requires_authorized_measurement_dependencies`、`test_hook_isolation_and_unapproved_negatives`；PG `test_bank_is_isolated_immutable_and_has_no_source_text` | 未核准／未同意來源不觸發出題或檢索；跨租戶 `retrieval` 或 `SourceText` 在出題前以 `PermissionError` 拒絕且原文與對方資訊洩漏為零 | 同上 | 真實多租戶 RAGFlow 服務未測 |
+| 5. 評測契約完整列出 `auto_generated` 並驗證其不具正式驗收資格 | [ragflow-holdout.md](ragflow-holdout.md) §1、§2.2、§2.3、§3.5、§5；`test_ragflow_holdout.py::test_cli_auto_generated_scores_with_pinned_engine_but_never_live_eligible`、`test_question_bank.py::test_changing_engine_retests_everything_and_never_mixes_results` | 正式 CLI 接收 `auto_generated`（含 `ja`、`text`）與固定映像 `recorded_ragflow` 可計分但 `live_acceptance_eligible: false`；`observations.source_kind: "auto_generated"` 以退出碼 `2` 拒收；正式收證工具回 `invalid_holdout_source` / `invalid_holdout_gate` | `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` 退出碼 `0`（22 tests） | 正式驗收門檻與 `scripts/ragflow_holdout.py` 未修改 |
+| 6. 單元及隔離 PostgreSQL 回歸、同候選 CI 與獨立審查 | `tests/full_v1/source_context/`、`tests/db/full_v1_source_context/test_question_bank.py`、`scripts/validate_repository.py` | 本機靜態／單元／holdout 回歸全過；PG16 回歸與 `Claude` 獨立審查依同候選 SHA 記於 PR | 詳見下方檢查摘要與 PR CI 狀態 | 依 VM 限制不啟動本機 PostgreSQL / Docker Compose |
+
+#### 首輪退修（PR #541 `7eab1e08` → 續修候選）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| F1［阻擋，驗收 3］判定器失敗被記成已完成量測 | `question_bank.py` `retrieval_observer`（移除 `except Exception: verdict = EvidenceVerdict("UNKNOWN")`）；`test_question_bank.py` `test_observer_uses_the_formal_connector_outcome`、`test_hook_replay_recovers_judge_timeout_and_invalid_verdict_without_resending_done_items`、`test_hook_replay_recovers_formal_evidence_judge_timeout`；PG `test_hook_replay_recovers_judge_failure_without_resending_done_items`；本文件 §1、§6、驗收表第 3 列 | `7eab1e08` 重現：定向 pytest 退出碼 `1`（4 failed, 4 passed；`supports=(9,)` 未拋 `ValueError`、`TimeoutError` 未拋出、兩 hook 測試皆誤回 `MEASURED`/`retryable=False`）。修正後：同一命令退出碼 `0`（8 passed）；逾時與不合法判定皆回 `INCOMPLETE`/`retryable=True`、`errors` 含例外類型、重播只補缺件；正常 `UNKNOWN` 維持有效判定 | Python 3.12.3 / pytest 8.3.4；`python3 -m pytest tests/full_v1/source_context/test_question_bank.py -k "test_observer_uses_the_formal_connector_outcome or test_hook_replay_recovers_judge_timeout_and_invalid_verdict_without_resending_done_items or test_hook_replay_recovers_formal_evidence_judge_timeout" -v`（修正前退出碼 `1` → 修正後退出碼 `0`） | PG `test_hook_replay_recovers_judge_failure_without_resending_done_items` 本機僅 `py_compile`，待 hosted CI `db-repository-tests` 實跑 |
+| F2［必要］`test_index_change_hook_wires_retrieval_observer_and_rejects_mismatched_scope` 正向段未執行判定器 | `test_question_bank.py` 抽出 `_build_formal_retrieval`，將 `_make_chunk` 明確帶入 `document_keyword=m.indexed_document.document_name`，並以 `judge_calls`、`retrieve_calls` 斷言正向判定與重播零重複 | `7eab1e08`：預設 `checkin-policy.pdf` 使引用遭剔除，`judge` 0 次。修正後：`len(judge_calls) == 4`、含「早餐幾點開始？」且該題進入 `can_answer`；無變動重播 `judge_calls` 與 `retrieve_calls` 皆零增加 | Python 3.12.3 / pytest 8.3.4；`test_question_bank.py` 58 passed（退出碼 `0`） | 模擬引擎 HTTP 與模型，非真實 RAGFlow |
+| F3［非阻擋］補齊連線 idle 與 session 不符拒絕案例 | `test_question_bank.py` `test_index_change_hook_wires_retrieval_observer_and_rejects_mismatched_scope` 新增 `session=other_session` 拒絕案例（含直呼 `retrieval_observer`）；新增 `test_index_change_notification_rejects_non_idle_session_connection`（涵蓋 `ragflow_sync.py` 3 處 `_assert_session_connection_idle`：`reconcile_document_index` TX2 後、`withdraw_source_document` 正常撤回 TX2 後、`ALREADY_DELETED` TX1 後） | 修正前缺少對應負例測試。修正後：4 個負例皆以 `PermissionError`／`RuntimeError` 拒絕且不呼叫 callback／不出題檢索 | Python 3.12.3 / pytest 8.3.4；`test_question_bank.py` 58 passed（退出碼 `0`） | 未更動 `ragflow_sync.py` 既有守衛程式 |
+
+### `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2` 執行紀錄
+
+| 檢查 | 區分 | 結果 |
+| --- | --- | --- |
+| 修正前重現 `test_only_approved_and_indexed_sources_trigger_generation`、`test_withdrawal_only_retests_related_questions_and_replays` | 本機模擬（基線 `3d625232`） | 退出碼 `1`，2 failed（缺 `QUESTION_BANK_MEASURE_START`、`QUESTION_BANK_MEASURE_RESULT`） |
+| 退修前重現 F1（判定器逾時、不合法判定、正式 `EvidenceJudge` 逾時） | 本機模擬（候選 `7eab1e08`） | 退出碼 `1`，4 failed / 4 passed（誤吞錯為 `UNKNOWN` 並記成 `MEASURED`） |
+| `python3 -m pytest tests/full_v1/source_context/test_question_bank.py -v` | 本機模擬單元回歸 | 58 passed，退出碼 `0` |
+| `python3 -m pytest tests/full_v1/source_context/ --ignore=...test_evidence_judge.py --ignore=...test_knowledge.py -q` | 本機模擬單元回歸 | 250 passed，退出碼 `0`（`test_evidence_judge.py`、`test_knowledge.py` 與 `tests/test_ragflow_live_measurement.py` 因本機未安裝 `psycopg` 由 hosted CI `validate` 實跑） |
+| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` | 本機模擬與正式 CLI | 22 passed，退出碼 `0` |
+| `python3 -m py_compile`（含 `tests/db/full_v1_source_context/test_question_bank.py`） | 本機語法檢查 | 退出碼 `0` |
+| `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`python3 scripts/full_v1_inventory.py` | 本機靜態檢查 | 退出碼 `0` |
+| `tests/db/full_v1_source_context/test_question_bank.py`（PostgreSQL 16，6 例） | hosted CI `db-repository-tests` | 本機未執行（無本機 PG / `psycopg`）；由 PR hosted CI 實跑並核對同候選 SHA |
+| 真實模型、真實 RAGFlow、onboarding 整體接線 | 外部／母卡範圍 | 未執行，由母卡 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 承接 |
+
 ## 9. 交回原卡
 
-原卡在 `FV1-ONBOARD-DYNAMIC-VERTICAL-20261226` 完成後接續：
+原卡 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 在 `FV1-ONBOARD-DYNAMIC-VERTICAL-20261226` 完成後接續：
 
 1. 把該卡的業態設定轉成第 3 節的格式，只傳入可由文件回答的主題。
-2. 在 onboarding 的對帳與撤回呼叫加上 `on_index_change=index_change_hook(...)`。
+2. 在 onboarding 的 `reconcile_document_index` 與 `withdraw_source_document` 呼叫統一傳入 `on_index_change=index_change_hook(session, scope, business=..., read_text=..., author=..., label=..., retrieval=..., judge=..., run_id=...)`；`retrieval` 可直接注入已授權的 `RegisteredRetrieval` 或依 `BankScope` 回傳 `RegisteredRetrieval` 的工廠，無須另外手動呼叫 `measure_bank`。
 3. 提供 `read_text`，從已核准快照取出文字。片段要包含登記事實的摘錄，否則會列為 `FACT_NOT_IN_TEXT`。
-4. 注入已核准的模型：`QuestionAuthor` 出題，另一個模型的 `EvidenceJudge` 盲標。盲標模型不宜與線上判定相同，否則兩邊的共同錯誤不會被發現。
-5. 以 `retrieval_observer` 接正式檢索，並補導入流程的整體驗證。
+4. 注入已核准的模型：`QuestionAuthor` 出題，另一個模型的 `EvidenceJudge` 盲標與量測判定（建議與線上判定區隔）。
+5. 補導入流程的整體驗證與失敗重播接線（當 `index_change["retryable"]` 為 `true` 或 `index_change_error` 出現時重播即可補齊缺件，已完成項目不重送）。
 
 已知限制：
 
 - 同主題以登記事實的 `predicate` 判斷。沒有登記為事實的新內容，只會重判沒有答案題與撤回題。
 - 盲標一次送出該範圍的全部片段，沒有分批。文件很多時可能超過模型上限，會列為缺口而不是截斷。
 - `scope_event` 不可刪除，因此撤回後問句仍會保留在稽核紀錄中，但不含原文。若需要到期清除，須另建資料表與遷移，這超出本卡的寫入範圍。
-- [ragflow-holdout.md](ragflow-holdout.md) 第 2.2 節尚未列出 `auto_generated`，該檔不在本卡的寫入範圍。在它更新前，以本文件第 6 節為準。
+- [ragflow-holdout.md](ragflow-holdout.md) 已於 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2` 同步列出 `auto_generated` 及其正式驗收排除規則。

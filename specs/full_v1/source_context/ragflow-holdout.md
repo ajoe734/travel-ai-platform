@@ -36,7 +36,7 @@ python3 scripts/ragflow_holdout.py evaluate \
   --output <holdout_report.json>
 ```
 
-> 合成資料（`source_kind: "synthetic"`）的報告永遠標記 `gate.synthetic_only: true` 且 `gate.live_acceptance_eligible: false`，不得冒充 `RAG-ENGINE-01` 的真實引擎實測證據。
+> 合成資料（`source_kind: "synthetic"`）與自動題庫（`source_kind: "auto_generated"`，見 [question-bank.md](question-bank.md)）的報告永遠標記 `gate.live_acceptance_eligible: false`；即使搭配 `recorded_ragflow` 與固定映像，也不得冒充 `RAG-ENGINE-01` 或 `ragflow_measurements` 的正式驗收證據。
 
 ## 2. 可匯入格式與引用語義
 
@@ -54,9 +54,11 @@ python3 scripts/ragflow_holdout.py evaluate \
 
 ### 2.2 `annotations.json`
 
-- 頂層：`schema_version: "1.0"`、`dataset_id`、`source_kind`（`synthetic` 或 `human_labeled`）、非空 `cases`。
+- 頂層：`schema_version: "1.0"`、`dataset_id`、`source_kind`（`synthetic`、`human_labeled` 或 `auto_generated`）、非空 `cases`。
 - 禁止重複 `query_id`、禁止空樣本、禁止 `relevant_evidence` 或 `expected_conflict_refs` 內出現重複 `canonical_key()`、禁止標註證據跨租戶。
-- 單案欄位：`query_id`、`tenant_id`、`store_id`、`channel`、`service_id`、`purpose`、`as_of`、`language`（`zh-TW` / `en` / `mixed`）、`document_type`（`pdf` / `docx` / `html` / `table` / `scanned` / `image` / `ota` / `cross_channel`）、`query_text`、`expect_no_answer`、`expect_conflict`、`relevant_evidence`、`expected_conflict_refs`。
+- 單案欄位：`query_id`、`tenant_id`、`store_id`、`channel`、`service_id`、`purpose`、`as_of`、`language`、`document_type`、`query_text`、`expect_no_answer`、`expect_conflict`、`relevant_evidence`、`expected_conflict_refs`。
+  - `synthetic` 與 `human_labeled` 維持限定 `language`（`zh-TW` / `en` / `mixed`）與 `document_type`（`pdf` / `docx` / `html` / `table` / `scanned` / `image` / `ota` / `cross_channel`）。
+  - 只有 `auto_generated`（自動題庫）額外允許 `document_type: "text"` 與 `mixed` 或標準語言標籤（`^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$`）。`auto_generated` 僅能作為 `annotations.source_kind`，不得用於 `observations.source_kind`。
 - 互斥規則：
   - `expect_no_answer` 與 `expect_conflict` 不得同時為 `true`。
   - `expect_no_answer: true` 必須維持空的 `relevant_evidence` 與 `expected_conflict_refs`。
@@ -65,8 +67,8 @@ python3 scripts/ragflow_holdout.py evaluate \
 
 ### 2.3 `observations.json`
 
-- 頂層：`schema_version: "1.0"`、`run_id`、`source_kind`（`synthetic` 或 `recorded_ragflow`）、可選 `engine`、非空 `observations`、可選 `telemetry`。
-- 當 `source_kind == "recorded_ragflow"` 時，`engine.release` 為必填且禁用 `latest`（不分大小寫）；`engine.image_digest` 必須符合 `^sha256:[0-9a-f]{64}$`。`evaluate_holdout` 會對照 `connectors/ragflow/pin.py::RAGFLOW_V1_1_0_PIN` 輸出 `gate.engine_pin_matched`；唯有 `human_labeled` + `recorded_ragflow` + `engine_pin_matched == true` 才會標記 `gate.live_acceptance_eligible: true`。`build_observations_from_retrieval_outcomes` 預設強制 `require_pinned_engine=True` 拒絕異版或異摘要。
+- 頂層：`schema_version: "1.0"`、`run_id`、`source_kind`（`synthetic` 或 `recorded_ragflow`；禁止 `auto_generated`）、可選 `engine`、非空 `observations`、可選 `telemetry`。
+- 當 `source_kind == "recorded_ragflow"` 時，`engine.release` 為必填且禁用 `latest`（不分大小寫）；`engine.image_digest` 必須符合 `^sha256:[0-9a-f]{64}$`。`evaluate_holdout` 會對照 `connectors/ragflow/pin.py::RAGFLOW_V1_1_0_PIN` 輸出 `gate.engine_pin_matched`；唯有 `human_labeled` + `recorded_ragflow` + `engine_pin_matched == true` 才會標記 `gate.live_acceptance_eligible: true`。`auto_generated` 即使 `engine_pin_matched == true` 仍維持 `gate.live_acceptance_eligible: false`（`gate.synthetic_only: false`）。`build_observations_from_retrieval_outcomes` 預設強制 `require_pinned_engine=True` 拒絕異版或異摘要。
 - 禁止重複 `query_id`；對照同一 `query_id` 時若 `observation.tenant_id != annotation.tenant_id` 立即拒絕（驗證錯誤退出碼 2）。
 - 檢索命中（`retrieval.hits[]`）與回答引用（`answer.citations[]`、`answer.conflict_citations[]`）刻意**允許**跨租戶 `ref.tenant_id`，以便將跨租戶內容計為洩漏而非崩潰略過。
 - `retrieval` 或 `answer` 為 `null` 時標記為 `incomplete_observation_query_ids`，閘門不得通過。非 `null` 的 `retrieval` 必須明示 `hits`；省略 `hits` 是無法完成的觀測，只有明示 `hits: []` 才是合法零命中。`answer` 至少必須明示 `citations` 或 `conflict_citations` 其中一欄；單欄省略仍依既有可選欄位語義補為空清單，但**兩欄同時省略**無法證明拒答無引用，屬輸入無效（退出碼 2）。
@@ -113,7 +115,7 @@ python3 scripts/ragflow_holdout.py evaluate \
 
 ### 3.5 CLI 退出碼與閘門狀態
 
-- `0`：`gate.passed == true`（`status: "pass"`）。若輸入為合成資料，仍標註 `synthetic_only: true` 與 `live_acceptance_eligible: false`。
+- `0`：`gate.passed == true`（`status: "pass"`）。若輸入為 `synthetic` 或 `auto_generated`，`gate.live_acceptance_eligible` 仍為 `false`（其中 `synthetic` 另標註 `synthetic_only: true`；`auto_generated` 標註 `synthetic_only: false`）。
 - `1`：輸入格式合法，但存在缺測／多餘／不完整觀測、任何遙測缺值（含未提供成本）、跨租戶洩漏，或違反 `--thresholds`（`status: "incomplete"` 或 `"fail"`）。
 - `2`：檔案無法讀取、JSON 無效／含非有限數值，或違反輸入驗證規則（空樣本、重複 `query_id`、信封 `tenant_id` 不符、負值延遲、`recorded_ragflow` 使用 `latest` 或缺 `sha256:` digest 等），輸出結構化 JSON 錯誤（`status: "invalid"`）。
 
@@ -189,3 +191,12 @@ python3 scripts/ragflow_holdout.py evaluate \
 | `python3 scripts/full_v1_inventory.py` | `0` | 無未登錄外部 Python import |
 | `node tests/prototype-regression.cjs` | `0` | 18 passed, 0 failed（Node VM 模擬，非瀏覽器 E2E） |
 | `node tests/workbench_frontend_test.cjs` | `0` | 11 passed, 0 failed（Node VM 模擬，非真實後端） |
+
+### `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2` 契約同步紀錄
+
+基線：`origin/dev` `3d625232c1334d99f6c896541c11f76731c9d045`（接續 `#540`）。本卡未修改 `scripts/ragflow_holdout.py` 或任何正式驗收門檻，僅同步本契約以反映現行 `ANNOTATION_SOURCE_KINDS` 並補齊 CLI 回歸。
+
+| 驗收項 | 位置與測試 | 結果與限制 |
+| --- | --- | --- |
+| §1 / §2.2 / §2.3 / §3.5 完整列出 `auto_generated` 及其正式資格限制 | `specs/full_v1/source_context/ragflow-holdout.md`、`tests/full_v1/source_context/test_ragflow_holdout.py`（`test_auto_generated_annotations_are_scored_but_never_eligible`、`test_only_auto_generated_accepts_text_and_other_languages`、`test_cli_auto_generated_scores_with_pinned_engine_but_never_live_eligible`） | 正式 CLI 搭配 `auto_generated`（含 `ja`、`text`）與固定映像 `recorded_ragflow` 回傳 exit `0`、`engine_pin_matched: true`、`synthetic_only: false`、`live_acceptance_eligible: false`；`observations.source_kind: "auto_generated"` 回傳 exit `2` / `invalid`。本機為合成測試，非真實 RAGFlow 實測。 |
+| `verify_travel_voice.py` 拒收自動題庫 | `tests/full_v1/source_context/test_question_bank.py::test_changing_engine_retests_everything_and_never_mixes_results` | 回報 `invalid_holdout_source` 與 `invalid_holdout_gate`；既有正式收證門檻未修改。 |

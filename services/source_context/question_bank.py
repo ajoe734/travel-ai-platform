@@ -514,20 +514,112 @@ def _name(model):
     return str(getattr(model, "model", None) or getattr(model, "__name__", type(model).__name__))
 
 
-def index_change_hook(session, scope, **options):
-    """供 ``ragflow_sync`` 的 ``on_index_change``：索引完成或撤回提交後更新該來源所屬的題庫。"""
-    def refresh(result):
+def index_change_hook(
+    session,
+    scope,
+    *,
+    business,
+    read_text,
+    author,
+    label,
+    observe=None,
+    retrieval=None,
+    judge=None,
+    run_id=None,
+    source_kind="synthetic",
+    engine=None,
+    instance_id=None,
+    clock=None,
+):
+    """供 ``ragflow_sync`` 的 ``on_index_change``：索引完成或撤回提交後，依單一受控流程增量更新並自動量測題庫。
+
+    呼叫端必須注入已授權的 ``observe``，或同時注入 ``retrieval`` 與 ``judge`` 經由
+    ``retrieval_observer`` 檢索與判定。``retrieval`` 也可為依 ``BankScope`` 回傳檢索物件的函式。
+    重播時只補齊尚未完成量測的現行題目，不會重複送出已完成項目或另建計分路徑。
+    """
+    business = _business(business)
+    if author == label:
+        raise ValueError("出題與標註須為兩次獨立判定")
+    if observe is not None:
+        if retrieval is not None or judge is not None:
+            raise ValueError("observe 與 retrieval/judge 不可同時提供")
+        if not callable(observe):
+            raise ValueError("observe 必須為可呼叫物件")
+    else:
+        if retrieval is None or judge is None:
+            raise ValueError("必須注入 observe，或同時注入 retrieval 與 judge")
+        if not callable(judge):
+            raise ValueError("judge 必須為可呼叫物件")
+        if not callable(retrieval) and not (
+            callable(getattr(retrieval, "active_mappings", None))
+            and callable(getattr(retrieval, "retrieve", None))
+        ):
+            raise ValueError("retrieval 必須提供 active_mappings 與 retrieve，或為依 BankScope 回傳檢索物件的函式")
+    if run_id is not None and not callable(run_id) and (not isinstance(run_id, str) or not run_id.strip()):
+        raise ValueError("run_id 必須為非空字串或可呼叫物件")
+    sample_id = str(uuid5(NAMESPACE_URL, "index-change-hook-validate"))
+    holdout.build_observations_from_retrieval_outcomes(
+        run_id if isinstance(run_id, str) else "validate",
+        [holdout.build_observation_entry_from_retrieval(sample_id, sample_id, None)],
+        source_kind=source_kind,
+        engine=engine,
+        require_pinned_engine=False,
+    )
+
+    def handle(result):
         with session.command(scope) as ctx:
+            ctx.require("MANAGER")
             row = ctx.conn.execute(
                 """SELECT channel, service_id, language, purpose, visibility FROM ragflow_document_sync
                    WHERE tenant_id = %s AND source_id = %s AND revision = %s""",
                 (ctx.tenant, result["source_id"], result["revision"])).fetchone()
         if not row:
             raise PermissionError("找不到指定的 ragflow_document_sync 紀錄")
-        outcome = refresh_bank(session, scope, BankScope(*row), **options)
-        return {k: outcome[k] for k in ("status", "bank_id", "retryable")}
+        bank_scope = BankScope(*row)
+        if observe is not None:
+            observer = observe
+        else:
+            resolved_retrieval = retrieval(bank_scope) if callable(retrieval) else retrieval
+            observer = retrieval_observer(session, scope, resolved_retrieval, bank_scope, judge)
+        refreshed = refresh_bank(
+            session, scope, bank_scope,
+            business=business, read_text=read_text, author=author, label=label,
+            instance_id=instance_id, clock=clock,
+        )
+        if refreshed["status"] not in ("FROZEN", "UNCHANGED"):
+            return dict(
+                status=refreshed["status"],
+                bank_id=refreshed["bank_id"],
+                retryable=refreshed["retryable"],
+                refresh_status=refreshed["status"],
+                measurement=None,
+            )
+        resolved_run_id = (
+            run_id(dict(result), bank_scope)
+            if callable(run_id)
+            else run_id
+            if run_id is not None
+            else f"question-bank:{refreshed['bank_id']}:{result['source_id']}:r{result['revision']}"
+        )
+        measured = measure_bank(
+            session, scope, bank_scope,
+            observe=observer, run_id=resolved_run_id,
+            source_kind=source_kind, engine=engine,
+            instance_id=instance_id, clock=clock,
+        )
+        measurement = {
+            k: measured[k] for k in ("status", "run_id", "measured", "incomplete", "errors", "retryable")
+        }
+        overall = refreshed["status"] if measured["status"] == "UNCHANGED" else measured["status"]
+        return dict(
+            status=overall,
+            bank_id=refreshed["bank_id"],
+            retryable=bool(refreshed["retryable"] or measured["retryable"]),
+            refresh_status=refreshed["status"],
+            measurement=measurement,
+        )
 
-    return refresh
+    return handle
 
 
 # --- 量測與計分 ---------------------------------------------------------------
@@ -612,8 +704,24 @@ def measure_bank(session, scope, bank_scope, *, observe, run_id, source_kind="sy
 
 def retrieval_observer(session, selected, retrieval, bank_scope, judge):
     """以正式 ``RegisteredRetrieval`` 與內容判定器回答一題。HTTP 與模型都在交易外。"""
+    if not callable(judge):
+        raise ValueError("judge 必須為可呼叫物件")
+    if not (callable(getattr(retrieval, "active_mappings", None)) and callable(getattr(retrieval, "retrieve", None))):
+        raise ValueError("retrieval 必須提供 active_mappings 與 retrieve")
+    if getattr(retrieval, "session", None) is not None and retrieval.session is not session:
+        raise PermissionError("檢索依賴的連線與題庫工作階段不符")
+    if getattr(retrieval, "selected", None) is not None and retrieval.selected != selected:
+        raise PermissionError("檢索依賴的租戶範圍與題庫範圍不符")
+    for attr in ("service_id", "language"):
+        if getattr(retrieval, attr, None) is not None and getattr(retrieval, attr) != getattr(bank_scope, attr):
+            raise PermissionError("檢索依賴的服務或語言與題庫範圍不符")
+
     def observe(request):
         with session.command(selected) as ctx:
+            if hasattr(ctx, "require"):
+                ctx.require("MANAGER")
+            elif getattr(ctx, "role", None) != "MANAGER":
+                raise PermissionError("需要 MANAGER 權限")
             target = bank_scope.retrieval(ctx)
             mappings = retrieval.active_mappings(ctx, target)
         outcome = retrieval.retrieve(_ApprovedScope(**vars(target), mappings=mappings), request["question"])
@@ -622,11 +730,11 @@ def retrieval_observer(session, selected, retrieval, bank_scope, judge):
         payload, verdict = outcome.to_holdout_retrieval_payload(), EvidenceVerdict("NO_ANSWER")
         if outcome.status == "FOUND":
             citations = outcome.knowledge_result["citations"]
-            try:
-                verdict = judge(request["question"], dict(citations=citations))
-                _apply_verdict(verdict, citations)
-            except Exception:  # noqa: BLE001 - 與正式 search 相同，判定失敗不是拒答，也不是有答案。
-                verdict = EvidenceVerdict("UNKNOWN")
+            # 判定器拋例外或回傳不合法判定（_apply_verdict 拒絕）時不得吞掉，
+            # 交由 measure_bank 列為 incomplete（retryable=True）供重播補測。
+            # 判定器正常回傳的 EvidenceVerdict("UNKNOWN") 屬有效判定，維持現行計分。
+            verdict = judge(request["question"], dict(citations=citations))
+            _apply_verdict(verdict, citations)
         refs = [payload["hits"][n - 1]["ref"] for n in verdict.supports]
         return dict(retrieval=payload, answer=dict(
             abstained=verdict.status == "NO_ANSWER", conflict_detected=verdict.status == "CONFLICT",
