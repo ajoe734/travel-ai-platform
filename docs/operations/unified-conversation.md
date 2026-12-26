@@ -239,7 +239,7 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 
 1. 在隔離環境部署候選 SHA。以 `component_versions` 固定 migration、部署元件、模型、供應商、Gateway 與 RAGFlow 映像，版本不符就停止。
 2. 逐項取得測試租戶與帳號的書面授權，才可在隔離租戶實測渠道、語音、檢索、設計及實機操作。每列保存去識別收據。設計審查的 `design_review.receipt.review.conclusion` 照審查者的實際結論填寫，只有確實核准才填 `accepted`，大小寫與內容須完全相同。退回、附條件核准或其他文字會列為 `unaccepted_design`，須待條件解除並重新審查後才可改填。一般設計交付清單的結論仍可用自由文字，但不能直接當作驗收收據。
-   `ragflow_measurements` 須先由核准人決定門檻，再以 `--thresholds` 計分並摘錄報告。四項演練各留一筆獨立證據。計分也用工具 SHA 的 `scripts/ragflow_holdout.py`，候選提交內的舊版沒有輸出必要欄位。報告的引擎版本若與候選提交不同，會列為 `invalid_holdout_source`，須停止並查明。`pending_threshold_*` 與 `pending_adoption_review` 表示仍待人員決定，不得自行填值消除。欄位與通過條件見 [holdout 契約第 3.7 節](../../specs/full_v1/source_context/ragflow-holdout.md)。
+   `ragflow_measurements` 的十項門檻已於 2026-12-26 核准（由雲端對話轉達，見 [RAGFlow 實機量測報告](../verification/ragflow-live/README.md#十項門檻)與 [approved-thresholds.json](../verification/ragflow-live/approved-thresholds.json)；其中 `max_cost_per_1k_queries_usd` ≤ 15 為暫定且不含模型費用），計分時須以 `--thresholds docs/verification/ragflow-live/approved-thresholds.json` 帶入並摘錄報告。核准門檻不等於通過驗收：目前引用正確率與拒答率的參考值仍未達標，正式人工標註題庫、達標的正式量測、四項獨立演練與採用審查仍待完成。四項演練各留一筆獨立證據。計分也用工具 SHA 的 `scripts/ragflow_holdout.py`，候選提交內的舊版沒有輸出必要欄位。報告的引擎版本若與候選提交不同，會列為 `invalid_holdout_source`，須停止並查明。`pending_threshold_*` 與 `pending_adoption_review` 表示仍待人員決定，不得自行填值消除。欄位與通過條件見 [holdout 契約第 3.7 節](../../specs/full_v1/source_context/ragflow-holdout.md)。
 3. 以同一候選 SHA 重驗發布矩陣。`release_items` 逐列填實際層級，未執行、模擬或只到資料庫的項目照實填寫，工具會列為缺件。
 4. 前六項沒有缺件後，另取核准，再依第 2 節對單一租戶渠道放量，並依第 4 節演練停寫、核對、還原、回退與再啟用。結果填入 `rollout_steps`。工具不判定核准是否晚於前六項，由核准人核對前六項報告。
    - `stop_writes` 的 `observed` 恰填下列兩欄，計數期間都從停寫生效起算，不含停寫前已受理的操作。缺少任一欄或計數不符都列為 `invalid_observed`，不接受空物件。停寫前已受理操作的原鍵查核結果填在 `reconciliation`。
@@ -282,7 +282,7 @@ python3 scripts/verify_travel_voice.py "$CANDIDATE_SHA" "$EVIDENCE_DIR/rows.json
 | `operational_acceptance_sha` | 待驗 | 候選 SHA 的部署紀錄，以及模型、供應商與執行環境版本 |
 | `real_channels` | 待驗 | LINE、Web、Email、PMS、通知、金流的測試帳號與授權，OTA 是否適用的決定 |
 | `native_voice_media` | 待驗 | DRTS Gateway 部署、測試門號或 SIP-PBX、WebRTC 撥測與錄音授權 |
-| `ragflow_measurements` | 待驗 | RAGFlow 實機與人工標註的 holdout（語言、文件格式各至少兩種），更新、撤回、故障降級、備份復原四項演練，以及待決的十項門檻與採用審查 |
+| `ragflow_measurements` | 待驗 | 十項門檻已核准（見 [approved-thresholds.json](../verification/ragflow-live/approved-thresholds.json)，`max_cost_per_1k_queries_usd` 為暫定且不含模型費用），目前引用正確率與拒答率參考值未達標；仍缺 RAGFlow 實機與人工標註的正式題庫（語言、文件格式各至少兩種）、達標的正式量測、更新／撤回／故障降級／備份復原四項演練，以及採用審查 |
 | `design_and_devices` | 待驗 | Google 設計成果、審查紀錄與實機操作 |
 | `release_matrix` | 待驗 | 同版 60 列 V1、12 列 UCV、功能群、服務、故障與負向結果 |
 | `canary_recovery` | 待驗 | 前六項完成後的另行核准、遙測收集器與單一渠道演練 |

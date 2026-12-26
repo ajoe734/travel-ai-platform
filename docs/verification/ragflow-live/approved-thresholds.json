@@ -1,0 +1,18 @@
+{
+  "min_recall_at_k": {
+    "5": 0.9
+  },
+  "min_precision_at_k": {
+    "1": 0.8
+  },
+  "min_ndcg_at_k": {
+    "5": 0.85
+  },
+  "min_mrr": 0.85,
+  "min_citation_correctness": 0.95,
+  "min_abstention_rate": 0.95,
+  "min_conflict_detection_rate": 0.9,
+  "max_p95_latency_ms": 1000,
+  "max_index_lag_p95_ms": 60000,
+  "max_cost_per_1k_queries_usd": 15
+}
