@@ -252,6 +252,41 @@ def test_create_same_origin_workbench_wsgi_checks_os_environ_when_env_omitted(mo
         )
 
 
+@pytest.mark.parametrize("token,disconnect", [("invalid", False), ("fixture", False), ("fixture", True)])
+def test_phone_shutdown_follows_wsgi_write_even_on_disconnect(monkeypatch, token, disconnect):
+    from wsgiref.handlers import SimpleHandler
+    from wsgiref.util import setup_testing_defaults
+    from services.application.__main__ import PhoneAcceptanceHarness
+
+    events = []
+
+    class Output(BytesIO):
+        def write(self, data):
+            if data.startswith(b"{"):
+                events.append(json.loads(data))
+                if disconnect:
+                    raise BrokenPipeError
+            return super().write(data)
+
+    # 讓停機執行緒立即被排程，穩定重現先停機才寫回應的競速。
+    monkeypatch.setattr("services.application.__main__.threading.Thread",
+                        lambda *, target, daemon: SimpleNamespace(start=target))
+    harness = PhoneAcceptanceHarness.__new__(PhoneAcceptanceHarness)
+    harness.control_token = "fixture"
+    harness._on_shutdown = lambda: events.append("shutdown")
+    env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/_phone_acceptance/shutdown",
+           "HTTP_X_PHONE_ACCEPTANCE_CONTROL": token}
+    setup_testing_defaults(env)
+    output = Output()
+    SimpleHandler(BytesIO(), output, BytesIO(), env).run(harness._control)
+    if token == "invalid":
+        assert output.getvalue().startswith(b"HTTP/1.0 403")
+        assert "shutdown" not in events
+    else:
+        assert output.getvalue().startswith(b"HTTP/1.0 200")
+        assert events == [{"status": "stopping"}, "shutdown"]
+
+
 def test_phone_acceptance_control_maps_voice_state_conflict_to_409_json():
     from services.application.__main__ import PhoneAcceptanceHarness
     from services.voice.errors import VoiceStateConflict

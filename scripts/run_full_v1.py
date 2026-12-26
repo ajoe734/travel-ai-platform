@@ -571,7 +571,7 @@ def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, st
         require(bool(admin_pw), "使用 --drop-db 需要 FV1_DEV_ADMIN_PASSWORD")
 
     pid = state.get("pid")
-    shutdown_sent = False
+    exit_timeout = 10.0
     try:
         _loopback_request(
             state["port"],
@@ -580,13 +580,15 @@ def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, st
             control_token=state["control_token"],
             timeout=5,
         )
-        shutdown_sent = True
-    except OSError:
+    except http.client.IncompleteRead:
+        # 停機時回應可能截斷。不要重送，照常查核原程序與埠。
         pass
+    except OSError:
+        exit_timeout = 0.5
 
     is_same = lambda: _is_expected_phone_acceptance_process(pid, state)
     if isinstance(pid, int) and is_same():
-        exited = _wait_for_exit(pid, timeout=10.0 if shutdown_sent else 0.5, is_same_process=is_same)
+        exited = _wait_for_exit(pid, timeout=exit_timeout, is_same_process=is_same)
         if not exited and is_same():
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -615,8 +617,7 @@ def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, st
         )
         _drop_disposable_db(admin, state["db_name"])
         dropped_db = True
-    if state_file.is_file():
-        state_file.unlink()
+    state_file.unlink(missing_ok=True)
     return {
         "status": "stopped",
         "host": state["host"],
