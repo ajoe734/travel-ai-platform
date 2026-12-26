@@ -1,11 +1,19 @@
 name: Repository validation
 
+# 功能分支只由 PR 觸發（草稿 PR 相同），每個版本跑一份。dev 與 main 的每個 push 各跑一份，供合併版收證。
 on:
   push:
+    branches: [dev, main]
   pull_request:
 
 permissions:
   contents: read
+
+# 同一 PR 的新版本取消舊版本。push 以 run_id 各自成組：若共用一組，即使不取消執行中的工作，
+# 排隊中的舊執行仍會被新的取代，該次合併就沒有 CI 紀錄。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate:
@@ -15,6 +23,15 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
         with:
           persist-credentials: false
+      # PR 執行檢出的是與 base 合併後的提交，GitHub 記錄的 head_sha 則是分支 head，兩者不同。
+      - &tested-commit
+        name: Show event, checked-out SHA and PR head SHA
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "事件：$GITHUB_EVENT_NAME"
+          echo "實際檢出 SHA：$(git rev-parse HEAD)"
+          echo "PR head SHA：${PR_HEAD_SHA:-不適用}"
       - name: Validate original files, links and prototype syntax
         run: python3 scripts/validate_repository.py
       - name: Check prototype state transitions in Node VM
@@ -56,6 +73,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
         with:
           persist-credentials: false
+      - *tested-commit
       - name: Install db/ dependencies
         run: |
           python3 -m venv .venv
@@ -123,6 +141,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
         with:
           persist-credentials: false
+      - *tested-commit
       - name: Install db/ dependencies
         run: |
           python3 -m venv .venv

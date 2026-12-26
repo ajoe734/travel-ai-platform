@@ -172,6 +172,16 @@ because its specifications and task packets are already accepted.
 - The reviewer approves that exact `REVIEWED_SHA` without editing the candidate.
 - The GitHub bus records matching candidate CI and merge. Never call `done` directly.
 
+### Repository validation 的觸發
+
+- 功能分支只由 PR 觸發，只推送分支不會有 CI。交接前需要 hosted 結果時，先開草稿 PR：
+  `gh pr create --draft --base dev`。草稿 PR 跑同一套檢查。PR 與 base 有衝突時 GitHub 不會執行，先解衝突。
+- 同一 PR 推送新版本會取消舊版本的執行。不要重跑舊版本，它會反過來取消目前版本。
+- dev 與 main 的每個 push 都各自跑完，不會互相取消。
+- PR 執行測的是分支與 base 合併後的提交，GitHub 的 `head_sha` 仍是分支 head。引用時寫「PR 合併結果」，
+  並附日誌中的「實際檢出 SHA」與「PR head SHA」，不可寫成直接檢出 head 的結果。
+- 需要直接檢出指定 SHA 的正式收證，使用合併後 dev 的 push 執行與 merge SHA。
+
 ## 6. Status Commands
 
 ```bash
