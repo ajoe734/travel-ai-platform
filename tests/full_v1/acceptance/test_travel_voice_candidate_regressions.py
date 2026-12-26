@@ -5,14 +5,14 @@
 from collections import Counter
 import hashlib
 import io
+from pathlib import Path
 import re
 import subprocess
 import tarfile
 
 import pytest
 
-from tests.full_v1_interaction.node_tap import ROOT, run_suite, suite_path
-
+ROOT = Path(__file__).resolve().parents[3]
 # 原卡 VOICE-E2E-TRAVEL-01 的固定驗收版，不得改成其他版本。
 FIXED = "867d35bb051211f51088048266e9557c6a30ea83"
 SUITES = ("thread_workbench_dom", "thread_timeline")
@@ -64,6 +64,9 @@ def assert_files_match(sha, copy, paths):
 @pytest.fixture(scope="module")
 def runs(tmp_path_factory):
     """兩版各自實跑。測試檔取自同一個 HEAD，只有受測的用戶端不同。"""
+    # 資料庫對照會把本檔單獨放進沒有 node_tap 的固定版副本載入，所以不在檔案開頭匯入。
+    from tests.full_v1_interaction.node_tap import run_suite, suite_path
+
     found = {}
     for revision in (FIXED, "HEAD"):
         copy = tmp_path_factory.mktemp("candidate")
