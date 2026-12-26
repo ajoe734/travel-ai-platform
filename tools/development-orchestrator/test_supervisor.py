@@ -16,7 +16,7 @@ from unittest import mock
 
 from adapters.base import DeliveryResult
 from control_plane.runtime import supervisor_runtime as supervisor
-from orchestrator_test_support import EvidenceOutputIsolation
+from orchestrator_test_support import DispatchEnvironmentIsolation, EvidenceOutputIsolation
 from common import load_rotation_cooldowns
 from worker_tree_guard import _worker_tree_guard_matches, worker_tree_guard_settings
 
@@ -4877,6 +4877,550 @@ class ExternalGateIdleEscalationTests(unittest.TestCase):
         self.card["external_gate"] = True
         self.assertTrue(self.tick())
         self.assertEqual(len(self.escalations()), 2)
+
+
+class BoundedContinuationTests(DispatchEnvironmentIsolation, unittest.TestCase):
+    """Bounded auto-continuation creates at most one child task for structured self-completable gaps."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.status_file = self.root / "ai-status.json"
+        self.config = {
+            "paths": {
+                "status_file": str(self.status_file),
+                "event_queue": str(self.root / "events.jsonl"),
+                "activity_log": str(self.root / "activity.jsonl"),
+                "state_file": str(self.root / "state.json"),
+            },
+            "agents": {
+                "antigravity": {"id": "antigravity", "display_name": "Antigravity", "provider": "antigravity"},
+                "codex": {"id": "codex", "display_name": "Codex", "provider": "codex"},
+            },
+            "providers": {},
+            "supervisor": {
+                "bounded_continuation": {
+                    "enabled": True,
+                    "max_consecutive_tasks": 3,
+                }
+            },
+        }
+        self.state = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+
+    def _write_board(self, tasks: list[dict], *, archived_task_ids: list[str] | None = None) -> None:
+        payload = {
+            "sprint": "test-sprint",
+            "objective": "Test bounded continuation",
+            "tasks": tasks,
+            "handoffs": [],
+            "blockers": [],
+            "agents": [],
+            "archived_task_ids": list(archived_task_ids or []),
+        }
+        self.status_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _read_board(self) -> dict:
+        return json.loads(self.status_file.read_text(encoding="utf-8"))
+
+    def _parent(self, **overrides) -> dict:
+        parent = {
+            "id": "PARENT-01",
+            "title": "Held parent task",
+            "phase": "Integration",
+            "status": "acceptance",
+            "owner": "Codex",
+            "reviewer": "Antigravity",
+            "external_gate": True,
+            "depends_on": [],
+            "next": "Waiting on external credential approval",
+            "required_acceptance": ["real_channels"],
+            "acceptance_evidence": {},
+            "write_scopes": ["tests/sample/"],
+        }
+        parent.update(overrides)
+        return parent
+
+    def _activity_events(self, event_type: str) -> list[dict]:
+        path = Path(self.config["paths"]["activity_log"])
+        if not path.exists():
+            return []
+        return [
+            entry for entry in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+            if entry.get("type") == event_type
+        ]
+
+    def _tick(self, *, config: dict | None = None, state: dict | None = None) -> bool:
+        return supervisor.dispatch_ready_tasks(
+            config if config is not None else self.config,
+            state if state is not None else self.state,
+            provider_report={},
+        )
+
+    def test_disabled_by_default_escalates_and_creates_no_task(self) -> None:
+        example_config = json.loads(
+            (Path(__file__).resolve().parent / "config" / "config.example.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(example_config["supervisor"]["bounded_continuation"]["enabled"])
+
+        default_config = {k: v for k, v in self.config.items() if k != "supervisor"}
+        parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-1", "title": "Add isolated unit check", "status": "open", "requires_external": False},
+            ]
+        )
+        self._write_board([parent])
+
+        self.assertTrue(self._tick(config=default_config))
+        board = self._read_board()
+        self.assertEqual([t["id"] for t in board["tasks"]], ["PARENT-01"])
+        self.assertEqual(supervisor.load_event_queue(default_config), [])
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 1)
+        self.assertEqual(self._activity_events("bounded_continuation_task_created"), [])
+
+    def test_enabled_creates_one_continuation_task_and_keeps_external_gate_undispatched(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-ext", "title": "Carrier account sign-off", "status": "open", "requires_external": True},
+                {"id": "gap-1", "title": "Add timeout unit test", "status": "open", "requires_external": False},
+                {"id": "gap-2", "title": "Add retry unit test", "status": "open", "requires_external": False},
+            ]
+        )
+        self._write_board([parent])
+
+        expected_id = continuation_task_id("PARENT-01", "gap-1")
+        self.assertTrue(self._tick())
+        board = self._read_board()
+        tasks_by_id = {t["id"]: t for t in board["tasks"]}
+        self.assertEqual(set(tasks_by_id), {"PARENT-01", expected_id})
+        child = tasks_by_id[expected_id]
+        self.assertTrue(child["auto_generated"])
+        self.assertEqual(child["continuation_parent"], "PARENT-01")
+        self.assertEqual(child["continuation_gap_id"], "gap-1")
+        self.assertTrue(child["mutates_canonical"])
+        self.assertFalse(child["external_gate"])
+        self.assertNotEqual(child["owner"], child["reviewer"])
+        self.assertEqual(child["owner"], "Antigravity")
+        self.assertEqual(len(self._activity_events("bounded_continuation_task_created")), 1)
+        self.assertNotIn("idle_external_gate_escalation", self.state.get("supervisor", {}))
+
+        # Tick 2 dispatches ONLY the child continuation task and does NOT open gap-2.
+        self._tick()
+        board_after = self._read_board()
+        self.assertEqual({t["id"] for t in board_after["tasks"]}, {"PARENT-01", expected_id})
+        queued = supervisor.load_event_queue(self.config)
+        self.assertTrue(all(ev.get("task_id") == expected_id for ev in queued))
+        self.assertFalse(any(ev.get("task_id") == "PARENT-01" for ev in queued))
+
+    def test_no_structured_gaps_or_only_external_gaps_escalates_without_creating_task(self) -> None:
+        # Case 1: free-text next without continuation_gaps
+        self._write_board([self._parent(next="Still need to add tests for X")])
+        self.assertTrue(self._tick())
+        self.assertEqual([t["id"] for t in self._read_board()["tasks"]], ["PARENT-01"])
+        supervisor.save_runtime_state(self.config, self.state)
+        digest = json.loads((self.root / "state-digest.json").read_text(encoding="utf-8"))
+        esc = digest["supervisor"]["idle_external_gate_escalation"]
+        self.assertEqual(esc["bounded_continuation"]["assessments"][0]["reason"], "no_structured_gaps")
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 1)
+
+        # Case 2: only requires_external=True open gaps remain
+        self._write_board([
+            self._parent(
+                continuation_gaps=[
+                    {"id": "gap-ext", "title": "Real carrier credentials", "status": "open", "requires_external": True},
+                ]
+            )
+        ])
+        self.assertTrue(self._tick())
+        self.assertEqual([t["id"] for t in self._read_board()["tasks"]], ["PARENT-01"])
+        supervisor.save_runtime_state(self.config, self.state)
+        digest2 = json.loads((self.root / "state-digest.json").read_text(encoding="utf-8"))
+        esc2 = digest2["supervisor"]["idle_external_gate_escalation"]
+        self.assertEqual(esc2["bounded_continuation"]["assessments"][0]["reason"], "only_external_gaps_remaining")
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 2)
+
+    def test_no_progress_after_continuation_done_stops_and_escalates(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-1", "title": "Add timeout unit test", "status": "open", "requires_external": False},
+                {"id": "gap-2", "title": "Add retry unit test", "status": "open", "requires_external": False},
+            ]
+        )
+        self._write_board([parent])
+        self.assertTrue(self._tick())
+        child_id = continuation_task_id("PARENT-01", "gap-1")
+
+        board = self._read_board()
+        for task in board["tasks"]:
+            if task["id"] == child_id:
+                task["status"] = "done"
+        self._write_board(board["tasks"])
+
+        self.assertTrue(self._tick())
+        board_after = self._read_board()
+        self.assertEqual({t["id"] for t in board_after["tasks"]}, {"PARENT-01", child_id})
+        esc = self.state["supervisor"]["idle_external_gate_escalation"]
+        self.assertEqual(esc["bounded_continuation"]["assessments"][0]["reason"], "gap_no_progress")
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 1)
+
+        # Repeated idle tick must stay deduped.
+        self.assertFalse(self._tick())
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 1)
+
+    def test_consecutive_cap_and_restart_idempotency(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        self.config["supervisor"]["bounded_continuation"]["max_consecutive_tasks"] = 2
+        parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-1", "title": "Gap 1", "status": "open", "requires_external": False},
+                {"id": "gap-2", "title": "Gap 2", "status": "open", "requires_external": False},
+                {"id": "gap-3", "title": "Gap 3", "status": "open", "requires_external": False},
+            ]
+        )
+        self._write_board([parent])
+
+        # Tick 1 creates gap-1; save + reload runtime state (restart) does not duplicate while open.
+        self.assertTrue(self._tick())
+        child1_id = continuation_task_id("PARENT-01", "gap-1")
+        supervisor.save_runtime_state(self.config, self.state)
+        reloaded = supervisor.load_runtime_state(self.config)
+        self._tick(state=reloaded)
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child1_id})
+
+        # Complete child 1 and mark gap-1 done -> creates gap-2.
+        board = self._read_board()
+        for task in board["tasks"]:
+            if task["id"] == child1_id:
+                task["status"] = "done"
+            if task["id"] == "PARENT-01":
+                task["continuation_gaps"][0]["status"] = "done"
+        self._write_board(board["tasks"])
+        self.assertTrue(self._tick(state=reloaded))
+        child2_id = continuation_task_id("PARENT-01", "gap-2")
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child1_id, child2_id})
+
+        # Complete child 2, mark gap-2 done, archive child 1, wipe runtime state -> hits cap, no gap-3.
+        board = self._read_board()
+        remaining = []
+        for task in board["tasks"]:
+            if task["id"] == child1_id:
+                continue
+            if task["id"] == child2_id:
+                task["status"] = "done"
+            if task["id"] == "PARENT-01":
+                task["continuation_gaps"][1]["status"] = "done"
+            remaining.append(task)
+        self._write_board(remaining, archived_task_ids=[child1_id])
+        fresh_state = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+
+        self.assertTrue(self._tick(state=fresh_state))
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child2_id})
+        esc = fresh_state["supervisor"]["idle_external_gate_escalation"]
+        self.assertEqual(esc["bounded_continuation"]["assessments"][0]["reason"], "consecutive_limit_reached")
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 1)
+
+    def test_external_gate_dispatch_eligibility_unchanged(self) -> None:
+        from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, resolve_dispatch_target
+
+        parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-1", "title": "Gap 1", "status": "open", "requires_external": False},
+            ]
+        )
+        decision = resolve_dispatch_target(parent, {parent["id"]: parent}, ReadyDispatchPolicy.from_config(self.config))
+        self.assertIsNone(decision)
+        self._write_board([parent])
+        self._tick()
+        queued = supervisor.load_event_queue(self.config)
+        self.assertFalse(any(ev.get("task_id") == "PARENT-01" for ev in queued))
+
+    def test_no_progress_when_gap_removed_archived_or_superseded_stops_and_escalates(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        child_a_id = continuation_task_id("PARENT-01", "gap-A")
+        child_b_id = continuation_task_id("PARENT-01", "gap-B")
+
+        # Sub-scenario 1a: child A done, parent removes gap-A instead of marking done -> stop & escalate, no gap-B.
+        parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-A", "title": "Gap A", "status": "open", "requires_external": False},
+                {"id": "gap-B", "title": "Gap B", "status": "open", "requires_external": False},
+            ]
+        )
+        state_1a = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+        self._write_board([parent])
+        self.assertTrue(self._tick(state=state_1a))
+        board = self._read_board()
+        for task in board["tasks"]:
+            if task["id"] == child_a_id:
+                task["status"] = "done"
+            if task["id"] == "PARENT-01":
+                task["continuation_gaps"] = [
+                    {"id": "gap-B", "title": "Gap B", "status": "open", "requires_external": False},
+                ]
+        self._write_board(board["tasks"])
+        self.assertTrue(self._tick(state=state_1a))
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child_a_id})
+        esc_1a = state_1a["supervisor"]["idle_external_gate_escalation"]
+        self.assertEqual(esc_1a["bounded_continuation"]["assessments"][0]["reason"], "gap_no_progress")
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 1)
+
+        # Sub-scenario 1b: child A archived, empty runtime state, parent removed gap-A -> stop & escalate, no gap-B.
+        parent_removed = self._parent(
+            continuation_gaps=[
+                {"id": "gap-B", "title": "Gap B", "status": "open", "requires_external": False},
+            ]
+        )
+        state_1b = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+        self._write_board([parent_removed], archived_task_ids=[child_a_id])
+        self.assertTrue(self._tick(state=state_1b))
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01"})
+        esc_1b = state_1b["supervisor"]["idle_external_gate_escalation"]
+        self.assertEqual(esc_1b["bounded_continuation"]["assessments"][0]["reason"], "gap_no_progress")
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 2)
+
+        # Sub-scenario 1c: child A superseded while gap-A remains open -> stop & escalate, no gap-B.
+        state_1c = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+        self._write_board([parent])
+        self.assertTrue(self._tick(state=state_1c))
+        board = self._read_board()
+        for task in board["tasks"]:
+            if task["id"] == child_a_id:
+                task["status"] = "superseded"
+        self._write_board(board["tasks"])
+        self.assertTrue(self._tick(state=state_1c))
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child_a_id})
+        esc_1c = state_1c["supervisor"]["idle_external_gate_escalation"]
+        self.assertEqual(esc_1c["bounded_continuation"]["assessments"][0]["reason"], "gap_no_progress")
+        self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), 3)
+
+        # Sub-scenario 1d (positive): explicit done for gap-A allows creating child B (live done and archived).
+        parent_done_a = self._parent(
+            continuation_gaps=[
+                {"id": "gap-A", "title": "Gap A", "status": "done", "requires_external": False},
+                {"id": "gap-B", "title": "Gap B", "status": "open", "requires_external": False},
+            ]
+        )
+        board = self._read_board()
+        for task in board["tasks"]:
+            if task["id"] == child_a_id:
+                task["status"] = "done"
+            if task["id"] == "PARENT-01":
+                task["continuation_gaps"] = parent_done_a["continuation_gaps"]
+        self._write_board(board["tasks"])
+        self.assertTrue(self._tick(state=state_1c))
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child_a_id, child_b_id})
+
+        state_1d_arch = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+        self._write_board([parent_done_a], archived_task_ids=[child_a_id])
+        self.assertTrue(self._tick(state=state_1d_arch))
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child_b_id})
+
+    def test_stale_snapshot_cannot_bypass_external_requirement_or_single_open_limit(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+        from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, external_gate_idle_escalation
+        from control_plane.usecases.chair_review_policy import blocked_task_holds_delivery
+
+        child_a_id = continuation_task_id("PARENT-01", "gap-A")
+        child_b_id = continuation_task_id("PARENT-01", "gap-B")
+        policy = ReadyDispatchPolicy.from_config(self.config)
+
+        # Interleaving 2a: stale snapshot thinks gap-A is requires_external=False, on-disk board flips it to True.
+        parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-A", "title": "Gap A", "status": "open", "requires_external": False},
+                {"id": "gap-B", "title": "Gap B", "status": "open", "requires_external": False},
+            ]
+        )
+        self._write_board([parent])
+        old_status = supervisor.load_status(self.config)
+        old_tasks = old_status["tasks"]
+        old_task_map = supervisor.task_index_from_status(self.config, old_status)
+        old_idle = external_gate_idle_escalation(
+            old_tasks,
+            old_task_map,
+            policy,
+            holds_delivery=blocked_task_holds_delivery,
+        )
+        self.assertIsNotNone(old_idle)
+
+        updated_parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-A", "title": "Gap A", "status": "open", "requires_external": True},
+                {"id": "gap-B", "title": "Gap B", "status": "open", "requires_external": False},
+            ]
+        )
+        self._write_board([updated_parent])
+
+        created, report = supervisor.maybe_create_bounded_continuation_task(
+            self.config,
+            self.state,
+            old_status,
+            old_tasks,
+            old_task_map,
+            old_idle,
+            {},
+        )
+        self.assertFalse(created)
+        self.assertIsNotNone(report)
+        self.assertEqual(report["assessments"][0]["reason"], "stale_snapshot")
+        self.assertEqual([t["id"] for t in self._read_board()["tasks"]], ["PARENT-01"])
+        self.assertFalse(self.state.get("supervisor", {}).get("bounded_continuation"))
+
+        # Fresh tick sees the latest board and creates child_B (not child_A).
+        self.assertTrue(self._tick())
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child_b_id})
+
+        # Interleaving 2b: save stale snapshot (A before B), reverse board to B before A and tick to open B,
+        # then replay stale snapshot -> must NOT also open A.
+        self._write_board([parent])
+        old_status_2b = supervisor.load_status(self.config)
+        old_tasks_2b = old_status_2b["tasks"]
+        old_task_map_2b = supervisor.task_index_from_status(self.config, old_status_2b)
+        old_idle_2b = external_gate_idle_escalation(
+            old_tasks_2b,
+            old_task_map_2b,
+            policy,
+            holds_delivery=blocked_task_holds_delivery,
+        )
+        reversed_parent = self._parent(
+            continuation_gaps=[
+                {"id": "gap-B", "title": "Gap B", "status": "open", "requires_external": False},
+                {"id": "gap-A", "title": "Gap A", "status": "open", "requires_external": False},
+            ]
+        )
+        self._write_board([reversed_parent])
+        self.assertTrue(self._tick(state={"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}))
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child_b_id})
+
+        fresh_state = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+        created_2b, report_2b = supervisor.maybe_create_bounded_continuation_task(
+            self.config,
+            fresh_state,
+            old_status_2b,
+            old_tasks_2b,
+            old_task_map_2b,
+            old_idle_2b,
+            {},
+        )
+        self.assertFalse(created_2b)
+        self.assertIsNotNone(report_2b)
+        self.assertEqual(report_2b["assessments"][0]["reason"], "stale_snapshot")
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", child_b_id})
+        self.assertNotIn(child_a_id, {t["id"] for t in self._read_board()["tasks"]})
+
+    def test_preserves_commas_in_gap_acceptance_and_artifacts(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        parent = self._parent(
+            continuation_gaps=[
+                {
+                    "id": "gap-comma",
+                    "title": "Handle commas in lists",
+                    "status": "open",
+                    "requires_external": False,
+                    "acceptance": ["Check a,b", "Verify x, y"],
+                    "artifacts": ["docs/a,b.md", "reports/r,1.json"],
+                }
+            ]
+        )
+        self._write_board([parent])
+        self.assertTrue(self._tick())
+        child_id = continuation_task_id("PARENT-01", "gap-comma")
+        tasks_by_id = {t["id"]: t for t in self._read_board()["tasks"]}
+        child = tasks_by_id[child_id]
+        self.assertEqual(child["acceptance"], ["Check a,b", "Verify x, y"])
+        self.assertEqual(child["artifacts"], ["docs/a,b.md", "reports/r,1.json"])
+
+    def test_conflicting_duplicate_gap_ids_rejected_in_both_orders_and_in_locked_revalidation(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+        from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, external_gate_idle_escalation
+        from control_plane.usecases.chair_review_policy import blocked_task_holds_delivery
+
+        expected_child_id = continuation_task_id("PARENT-01", "A")
+
+        # Sub-cases 1 & 2: both duplicate orders via _tick must reject and escalate without creating a child.
+        for idx, order in enumerate(((False, True), (True, False)), start=1):
+            with self.subTest(phase="tick", order=order):
+                state = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+                self._write_board([
+                    self._parent(
+                        continuation_gaps=[
+                            {"id": "A", "title": "A", "status": "open", "requires_external": v}
+                            for v in order
+                        ]
+                    )
+                ])
+                self.assertTrue(self._tick(state=state))
+                self.assertEqual([t["id"] for t in self._read_board()["tasks"]], ["PARENT-01"])
+                self.assertEqual(
+                    state["supervisor"]["idle_external_gate_escalation"]["bounded_continuation"]["assessments"][0]["reason"],
+                    "no_structured_gaps",
+                )
+                self.assertEqual(len(self._activity_events("external_gate_idle_escalated")), idx)
+
+        # Sub-case 3: locked revalidation when snapshot changes from valid (False,) to conflicting duplicates.
+        policy = ReadyDispatchPolicy.from_config(self.config)
+        for order in ((False, True), (True, False)):
+            with self.subTest(phase="locked_revalidation", order=order):
+                self._write_board([
+                    self._parent(
+                        continuation_gaps=[
+                            {"id": "A", "title": "A", "status": "open", "requires_external": False}
+                        ]
+                    )
+                ])
+                old_status = supervisor.load_status(self.config)
+                old_tasks = old_status["tasks"]
+                old_task_map = supervisor.task_index_from_status(self.config, old_status)
+                old_idle = external_gate_idle_escalation(
+                    old_tasks,
+                    old_task_map,
+                    policy,
+                    holds_delivery=blocked_task_holds_delivery,
+                )
+                self.assertIsNotNone(old_idle)
+
+                self._write_board([
+                    self._parent(
+                        continuation_gaps=[
+                            {"id": "A", "title": "A", "status": "open", "requires_external": v}
+                            for v in order
+                        ]
+                    )
+                ])
+                stale_state = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+                created, report = supervisor.maybe_create_bounded_continuation_task(
+                    self.config,
+                    stale_state,
+                    old_status,
+                    old_tasks,
+                    old_task_map,
+                    old_idle,
+                    {},
+                )
+                self.assertFalse(created)
+                self.assertIsNotNone(report)
+                self.assertEqual(report["assessments"][0]["reason"], "stale_snapshot")
+                self.assertEqual([t["id"] for t in self._read_board()["tasks"]], ["PARENT-01"])
+                self.assertFalse(stale_state.get("supervisor", {}).get("bounded_continuation"))
+
+        # Sub-case 4: positive single valid entry (False,) still creates the continuation task.
+        pos_state = {"queue": {"events": {}}, "workers": {}, "seen_event_keys": {}}
+        self._write_board([
+            self._parent(
+                continuation_gaps=[
+                    {"id": "A", "title": "A", "status": "open", "requires_external": False}
+                ]
+            )
+        ])
+        self.assertTrue(self._tick(state=pos_state))
+        self.assertEqual({t["id"] for t in self._read_board()["tasks"]}, {"PARENT-01", expected_child_id})
+        self.assertNotIn("idle_external_gate_escalation", pos_state.get("supervisor", {}))
 
 
 class SupervisorTickContainmentTests(unittest.TestCase):

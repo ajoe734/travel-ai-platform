@@ -1934,3 +1934,247 @@ class DashboardMirrorRemovalTests(unittest.TestCase):
                 ai_status.sync_dashboard()
 
             self.assertTrue(asset.exists(), "sync removed a dashboard asset")
+
+
+class BoundedContinuationSpecValidationTests(unittest.TestCase):
+    def _assign_state(self, task_id: str, metadata: dict) -> dict:
+        state = {"tasks": [], "handoffs": [], "blockers": [], "agents": [], "archived_task_ids": []}
+        env = {
+            "AI_NAME": "Supervisor",
+            "TASK_TITLE": f"Task {task_id}",
+            "TASK_METADATA_JSON": json.dumps(metadata),
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ai_status, "append_log"):
+            ai_status.command_assign(state, [task_id, "Codex", "Claude"])
+        return state
+
+    def test_accepts_valid_structured_continuation_gaps(self) -> None:
+        gaps = [
+            {"id": "gap-1", "title": "Add unit regression", "status": "open", "requires_external": False},
+            {"id": "gap-ext", "title": "Real carrier sign-off", "status": "open", "requires_external": True},
+        ]
+        state = self._assign_state("PARENT-01", {"continuation_gaps": gaps})
+        self.assertEqual(state["tasks"][0]["continuation_gaps"], gaps)
+
+    def test_rejects_malformed_continuation_gaps(self) -> None:
+        bad_payloads = [
+            "free text gap",
+            [{"title": "Missing id", "status": "open", "requires_external": False}],
+            [{"id": "gap-1", "title": "Duplicate", "status": "open", "requires_external": False},
+             {"id": "gap-1", "title": "Duplicate 2", "status": "done", "requires_external": False}],
+            [{"id": "gap-1", "title": "Bad status", "status": "pending", "requires_external": False}],
+            [{"id": "gap-1", "title": "Missing bool", "status": "open"}],
+            [{"id": "gap-1", "title": "String bool", "status": "open", "requires_external": "false"}],
+            [{"id": "gap-1", "title": "Int bool", "status": "open", "requires_external": 0}],
+        ]
+        for index, payload in enumerate(bad_payloads):
+            with self.subTest(index=index, payload=payload):
+                with self.assertRaises(SystemExit):
+                    self._assign_state(f"BAD-{index}", {"continuation_gaps": payload})
+
+    def test_validates_continuation_metadata_pair_and_self_parent(self) -> None:
+        state = self._assign_state(
+            "PARENT-01-CONT-GAP-1-ABCDEF",
+            {
+                "auto_generated": True,
+                "continuation_parent": "PARENT-01",
+                "continuation_gap_id": "gap-1",
+            },
+        )
+        task = state["tasks"][0]
+        self.assertTrue(task["auto_generated"])
+        self.assertEqual(task["continuation_parent"], "PARENT-01")
+        self.assertEqual(task["continuation_gap_id"], "gap-1")
+
+        for label, bad_meta in (
+            ("missing_gap_id", {"auto_generated": True, "continuation_parent": "PARENT-01"}),
+            ("missing_parent", {"auto_generated": True, "continuation_gap_id": "gap-1"}),
+            ("self_parent", {"auto_generated": True, "continuation_parent": "SELF-01", "continuation_gap_id": "gap-1"}),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(SystemExit):
+                    self._assign_state("SELF-01", bad_meta)
+
+    def test_assign_preserves_commas_via_json_list_env_vars(self) -> None:
+        state = {"tasks": [], "handoffs": [], "blockers": [], "agents": [], "archived_task_ids": []}
+        env = {
+            "AI_NAME": "Supervisor",
+            "TASK_TITLE": "Comma task",
+            "TASK_ACCEPTANCE_JSON": json.dumps(["Check a,b"]),
+            "TASK_ARTIFACTS_JSON": json.dumps(["docs/a,b.md"]),
+            "TASK_DEPENDS_ON_JSON": json.dumps([]),
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ai_status, "append_log"):
+            ai_status.command_assign(state, ["COMMA-01", "Codex", "Claude"])
+        task = state["tasks"][0]
+        self.assertEqual(task["acceptance"], ["Check a,b"])
+        self.assertEqual(task["artifacts"], ["docs/a,b.md"])
+        self.assertEqual(task["depends_on"], [])
+
+        for bad_json in ('"not-a-list"', "[1, 2]", "{}"):
+            with self.subTest(bad_json=bad_json):
+                bad_state = {"tasks": [], "handoffs": [], "blockers": [], "agents": [], "archived_task_ids": []}
+                bad_env = {
+                    "AI_NAME": "Supervisor",
+                    "TASK_TITLE": "Bad comma task",
+                    "TASK_ACCEPTANCE_JSON": bad_json,
+                }
+                with (
+                    mock.patch.dict(os.environ, bad_env, clear=False),
+                    mock.patch.object(ai_status, "append_log"),
+                    self.assertRaises(SystemExit),
+                ):
+                    ai_status.command_assign(bad_state, ["BAD-COMMA-01", "Codex", "Claude"])
+
+    def test_create_bounded_continuation_is_create_only_and_revalidates_latest_board(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        child_id = continuation_task_id("PARENT-01", "gap-A")
+
+        def make_state(gaps: list[dict], *, extra_tasks: list[dict] | None = None, archived: list[str] | None = None) -> dict:
+            parent = {
+                "id": "PARENT-01",
+                "title": "Parent task",
+                "phase": "Integration",
+                "status": "acceptance",
+                "owner": "Codex",
+                "reviewer": "Antigravity",
+                "external_gate": True,
+                "depends_on": [],
+                "continuation_gaps": gaps,
+            }
+            return {
+                "tasks": [parent, *(extra_tasks or [])],
+                "handoffs": [],
+                "blockers": [],
+                "agents": [],
+                "archived_task_ids": list(archived or []),
+            }
+
+        def call_create(state: dict, *, actor: str = "Supervisor", max_consecutive: int = 3, history: dict | None = None):
+            env = {
+                "AI_NAME": actor,
+                "TASK_CONTINUATION_CONTEXT_JSON": json.dumps(
+                    {
+                        "parent_id": "PARENT-01",
+                        "gap_id": "gap-A",
+                        "max_consecutive_tasks": max_consecutive,
+                        "persisted_history": history or {},
+                    }
+                ),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ai_status, "append_log"):
+                return ai_status.command_create_bounded_continuation(state, [child_id, "Antigravity", "Codex"])
+
+        eligible_gaps = [
+            {
+                "id": "gap-A",
+                "title": "Comma gap",
+                "status": "open",
+                "requires_external": False,
+                "acceptance": ["Check a,b"],
+                "artifacts": ["docs/a,b.md"],
+            }
+        ]
+
+        # Requires Supervisor actor.
+        with self.assertRaises(SystemExit):
+            call_create(make_state(eligible_gaps), actor="Codex")
+
+        # Creates losslessly when latest board is eligible.
+        ok_state = make_state(eligible_gaps)
+        payload = call_create(ok_state)
+        self.assertEqual(payload["task_id"], child_id)
+        created = {t["id"]: t for t in ok_state["tasks"]}[child_id]
+        self.assertEqual(created["acceptance"], ["Check a,b"])
+        self.assertEqual(created["artifacts"], ["docs/a,b.md"])
+        self.assertEqual(created["continuation_parent"], "PARENT-01")
+        self.assertEqual(created["continuation_gap_id"], "gap-A")
+
+        # Refuses to overwrite existing task.
+        existing_task = {"id": child_id, "status": "backlog", "title": "Original", "owner": "Codex", "reviewer": "Claude"}
+        dup_state = make_state(eligible_gaps, extra_tasks=[existing_task])
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(dup_state)
+        self.assertEqual({t["id"]: t for t in dup_state["tasks"]}[child_id]["title"], "Original")
+
+        # Refuses archived task ID.
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(make_state(eligible_gaps, archived=[child_id]))
+
+        # Refuses when latest board marks gap requires_external=True.
+        ext_gaps = [{**eligible_gaps[0], "requires_external": True}]
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(make_state(ext_gaps))
+
+        # Refuses when another open child exists.
+        other_child = {
+            "id": continuation_task_id("PARENT-01", "gap-B"),
+            "status": "backlog",
+            "owner": "Antigravity",
+            "reviewer": "Codex",
+            "auto_generated": True,
+            "continuation_parent": "PARENT-01",
+            "continuation_gap_id": "gap-B",
+        }
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(make_state(eligible_gaps, extra_tasks=[other_child]))
+
+        # Refuses when max_consecutive_tasks is reached.
+        history = {"PARENT-01": {"created_task_ids": ["PARENT-01-CONT-OLD-000000"]}}
+        with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+            call_create(make_state(eligible_gaps), max_consecutive=1, history=history)
+
+    def test_create_bounded_continuation_rejects_duplicate_conflicting_gap_ids_on_latest_board(self) -> None:
+        from control_plane.domain.bounded_continuation import continuation_task_id
+
+        child_id = continuation_task_id("PARENT-01", "A")
+
+        def make_state(gaps: list[dict]) -> dict:
+            parent = {
+                "id": "PARENT-01",
+                "title": "Parent task",
+                "phase": "Integration",
+                "status": "acceptance",
+                "owner": "Codex",
+                "reviewer": "Antigravity",
+                "external_gate": True,
+                "depends_on": [],
+                "continuation_gaps": gaps,
+            }
+            return {
+                "tasks": [parent],
+                "handoffs": [],
+                "blockers": [],
+                "agents": [],
+                "archived_task_ids": [],
+            }
+
+        def call_create(state: dict):
+            env = {
+                "AI_NAME": "Supervisor",
+                "TASK_CONTINUATION_CONTEXT_JSON": json.dumps(
+                    {
+                        "parent_id": "PARENT-01",
+                        "gap_id": "A",
+                        "max_consecutive_tasks": 3,
+                        "persisted_history": {},
+                    }
+                ),
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ai_status, "append_log"):
+                return ai_status.command_create_bounded_continuation(state, [child_id, "Antigravity", "Codex"])
+
+        for order in ((False, True), (True, False)):
+            with self.subTest(order=order):
+                state = make_state(
+                    [{"id": "A", "title": "A", "status": "open", "requires_external": v} for v in order]
+                )
+                with self.assertRaisesRegex(SystemExit, "Stale bounded continuation snapshot"):
+                    call_create(state)
+                self.assertEqual([t["id"] for t in state["tasks"]], ["PARENT-01"])
+
+        ok_state = make_state([{"id": "A", "title": "A", "status": "open", "requires_external": False}])
+        payload = call_create(ok_state)
+        self.assertEqual(payload["task_id"], child_id)
+        self.assertEqual({t["id"] for t in ok_state["tasks"]}, {"PARENT-01", child_id})
