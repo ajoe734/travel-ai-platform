@@ -86,7 +86,7 @@ class Store:
         self.case, self.db, self.tenant = case, case.db, case.tenant_a
         self.session, self.scope = case.session_a, case.scope_a
         self.texts, self.payloads = {}, {}
-        self.asked, self.labelled, self.reads = [], [], []
+        self.asked, self.labelled, self.reads, self.observed = [], [], [], []
         self.questions = dict(QUESTIONS)
 
     def record(self, passages, *facts, source=None, revision=1, document_type="html"):
@@ -132,10 +132,10 @@ class Store:
             ingestion_connector=RagflowIngestionConnector(case._boundary(), transport=unit._SyncFakeTransport(
                 [unit._sync_ok({"docs": [remote]})])), **options)
 
-    def add(self, passages, *facts, revision=1, **options):
+    def add(self, passages, *facts, revision=1, on_index_change=None, **options):
         source = self.record(passages, *facts, revision=revision, **options)
         self.upload(source, revision)
-        assert self.index(source, revision)["index_state"] == "INDEXED"
+        assert self.index(source, revision, on_index_change=on_index_change)["index_state"] == "INDEXED"
         return source
 
     def withdraw(self, source, revision=1, **options):
@@ -166,6 +166,16 @@ class Store:
         return dict(dict(business=BUSINESS, read_text=self.read_text, author=self.author, label=self.label,
                          clock=lambda: unit.BASE_TIME), **changes)
 
+    def hook(self, **changes):
+        opts = self.options()
+        for key in ("business", "read_text", "author", "label", "instance_id", "clock"):
+            if key in changes:
+                opts[key] = changes.pop(key)
+        if not any(key in changes for key in ("observe", "retrieval", "judge")):
+            changes["observe"] = self.observe
+        changes.setdefault("run_id", "synthetic-run")
+        return qb.index_change_hook(self.session, self.scope, **opts, **changes)
+
     def refresh(self, **changes):
         return qb.refresh_bank(self.session, self.scope, SCOPE, **self.options(**changes))
 
@@ -179,6 +189,7 @@ class Store:
     def observe(self, request):
         """假檢索：片段與引用都來自目前可檢索的來源。"""
         assert set(request) == {"query_id", "question"} and self.db.info.transaction_status.name == "IDLE"
+        self.observed.append(request["query_id"])
         with self.session.command(self.scope) as ctx:
             mappings = sync.list_indexed_sources(ctx, SCOPE.retrieval(ctx), clock=lambda: unit.BASE_TIME)
         passages = [(p, dict(tenant_id=self.tenant, source_id=m.source["id"], revision=m.revision,
@@ -216,21 +227,40 @@ def store():
 
 def test_only_approved_and_indexed_sources_trigger_generation(store):
     source = store.record(BREAKFAST, BREAKFAST_FACT)
-    hook = qb.index_change_hook(store.session, store.scope, **store.options())
+    hook = store.hook()
     assert store.refresh()["status"] == "NO_ELIGIBLE_SOURCE"
     store.upload(source)
     assert store.refresh()["status"] == "NO_ELIGIBLE_SOURCE"
     # 解析中的對帳不通知，索引完成才通知。
     assert "index_change" not in store.index(source, run="RUNNING", on_index_change=hook)
-    assert not store.asked and not store.reads
+    assert not store.asked and not store.reads and not store.observed
     result = store.index(source, on_index_change=hook)
-    assert (result["index_state"], result["index_change"]["status"]) == ("INDEXED", "FROZEN")
+    change = result["index_change"]
+    assert (result["index_state"], change["status"], change["refresh_status"]) == (
+        "INDEXED", "MEASURED", "FROZEN")
+    assert change["measurement"]["status"] == "MEASURED" and not change["retryable"]
     item, = store.items("ANSWERABLE")
     basis, = item["basis"]
     assert item["tenant_id"] == store.tenant and item["status"] == "SCORABLE"
     assert (basis["source_id"], basis["revision"], basis["source_revision"]) == (source, 1, "etag-v1")
     assert basis["source_hash"] == store.payloads[source].source_hash and basis["fragment_ref"] == "doc:1"
     assert basis["passages"] == [sha256(BREAKFAST[0].encode()).hexdigest()]
+    scorable_ids = {i["item_id"] for i in store.bank().scorable()}
+    assert [a for a, _, _ in store.db.audits if a.startswith("QUESTION_BANK")] == [
+        qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT]
+    assert set(change["measurement"]["measured"]) == scorable_ids
+    assert set(store.bank().results) == scorable_ids
+    assert set(store.observed) == scorable_ids and len(store.observed) == len(scorable_ids)
+    assert [r["question"] for r in store.view()["can_answer"]] == ["早餐幾點開始？"]
+    # 無變動重播不再呼叫模型或檢索。
+    qb_events = [a for a, _, _ in store.db.audits if a.startswith("QUESTION_BANK")]
+    calls = (len(store.asked), len(store.labelled), len(store.observed))
+    replayed = store.index(source, on_index_change=hook)
+    assert (replayed["index_change"]["status"], replayed["index_change"]["refresh_status"],
+            replayed["index_change"]["measurement"]["status"]) == ("UNCHANGED", "UNCHANGED", "UNCHANGED")
+    assert replayed["index_change"]["measurement"]["measured"] == []
+    assert calls == (len(store.asked), len(store.labelled), len(store.observed))
+    assert [a for a, _, _ in store.db.audits if a.startswith("QUESTION_BANK")] == qb_events
 
 
 @pytest.mark.parametrize("block", ["revoked_approval", "no_consent", "unconfirmed", "expired"])
@@ -368,29 +398,32 @@ def _by_topic(store):
 
 
 def test_adding_a_source_only_retests_related_questions(store):
-    store.add(BREAKFAST, BREAKFAST_FACT)
-    store.refresh()
-    store.measure()
+    hook = store.hook()
+    store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=hook)
     before = _by_topic(store)
     added = store.add(TRANSFER, TRANSFER_FACT)
-    assert store.measure()["status"] == "REFRESH_REQUIRED"  # 題庫未更新前不得檢索。
+    assert store.measure()["status"] == "REFRESH_REQUIRED"  # 未掛 hook 的變動在題庫更新前不得檢索。
     store.asked.clear()
-    store.refresh()
+    observed_start = len(store.observed)
+    reconciled = store.index(added, on_index_change=hook)
+    assert (reconciled["index_change"]["status"], reconciled["index_change"]["refresh_status"]) == (
+        "MEASURED", "FROZEN")
     after = _by_topic(store)
     kept = {k for k in before if before[k] == after.get(k)}
     assert kept == {k for k in before if k[0] in ("ANSWERABLE", "MALICIOUS")}
     # 接駁已有資料，缺資料題退場。集合地點的「沒有答案」須重新核對。
     assert ("NO_ANSWER", "transfer", "") in before and ("NO_ANSWER", "transfer", "") not in after
     assert {(r["kind"], r["topic"]) for r in store.asked} == {("ANSWERABLE", "接駁"), ("MALICIOUS", None)}
-    assert set(store.measure()["measured"]) == {v for k, v in after.items() if k not in kept}
+    affected = {v for k, v in after.items() if k not in kept}
+    assert set(reconciled["index_change"]["measurement"]["measured"]) == affected
+    assert set(store.observed[observed_start:]) == affected
     assert ("MALICIOUS", "*", added) in after
 
 
 def test_revision_only_retests_related_questions(store):
-    source = store.add(BREAKFAST, BREAKFAST_FACT)
-    store.add(TRANSFER, TRANSFER_FACT)
-    store.refresh()
-    store.measure()
+    hook = store.hook()
+    source = store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=hook)
+    store.add(TRANSFER, TRANSFER_FACT, on_index_change=hook)
     before = _by_topic(store)
     updated = "早餐供應時間為 08:00 至 11:00。"
     store.record((updated,), ("breakfast", "08:00 至 11:00", updated), source=source, revision=2)
@@ -398,41 +431,64 @@ def test_revision_only_retests_related_questions(store):
     assert store.refresh()["retired"] == [] and not store.items("WITHDRAWN")
     assert "早餐幾點開始？" not in [r["question"] for r in store.view()["can_answer"]]
     store.upload(source, 2)
-    store.index(source, 2)
-    store.refresh()
+    observed_start = len(store.observed)
+    reconciled = store.index(source, 2, on_index_change=hook)
+    assert (reconciled["index_change"]["status"], reconciled["index_change"]["refresh_status"]) == (
+        "MEASURED", "FROZEN")
     after = _by_topic(store)
     assert before[("ANSWERABLE", "transfer", "")] == after[("ANSWERABLE", "transfer", "")]
     assert before[("ANSWERABLE", "breakfast", "")] != after[("ANSWERABLE", "breakfast", "")]
     breakfast, = [i for i in store.items("ANSWERABLE") if i["topic"] == "breakfast"]
     assert breakfast["basis"][0]["revision"] == 2 and not store.items("WITHDRAWN")
-    measured = store.measure()["measured"]
+    measured = reconciled["index_change"]["measurement"]["measured"]
     assert breakfast["item_id"] in measured and after[("ANSWERABLE", "transfer", "")] not in measured
+    assert breakfast["item_id"] in store.observed[observed_start:]
+    assert after[("ANSWERABLE", "transfer", "")] not in store.observed[observed_start:]
 
 
 def test_withdrawal_only_retests_related_questions_and_replays(store):
-    store.add(BREAKFAST, BREAKFAST_FACT)
-    source = store.add(TRANSFER, TRANSFER_FACT)
-    store.refresh()
-    store.measure()
+    hook = store.hook()
+    store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=hook)
+    source = store.add(TRANSFER, TRANSFER_FACT, on_index_change=hook)
     before = _by_topic(store)
-    hook = qb.index_change_hook(store.session, store.scope, **store.options())
+    prior_results = set(store.bank().results)
+    audit_start = len(store.db.audits)
+    observed_start = len(store.observed)
     result = store.withdraw(source, on_index_change=hook)
     # 遠端刪除失敗不影響題庫，檢索在撤回提交時就已被阻擋。
-    assert (result["index_state"], result["index_change"]["status"]) == ("WITHDRAW_PENDING", "FROZEN")
+    change = result["index_change"]
+    assert (result["index_state"], change["status"], change["refresh_status"]) == (
+        "WITHDRAW_PENDING", "MEASURED", "FROZEN")
     after = _by_topic(store)
     for key in (("ANSWERABLE", "breakfast", ""), ("NO_ANSWER", "meeting", "")):
         assert before[key] == after[key]
     assert ("ANSWERABLE", "transfer", "") not in after and ("MALICIOUS", "*", source) not in after
-    events = len(store.db.audits)
-    assert store.refresh()["status"] == "UNCHANGED" and len(store.db.audits) == events
     withdrawn, = store.items("WITHDRAWN")
-    measured = store.measure()["measured"]
-    assert withdrawn["item_id"] in measured and before[("ANSWERABLE", "breakfast", "")] not in measured
+    new_actions = [a for a, _, _ in store.db.audits[audit_start:] if a.startswith("QUESTION_BANK")]
+    # 已曾以完全相同依據量測過的 NO_ANSWER 題沿用既有結果，不重複檢索。
+    expected_measured = {
+        v for v in after.values()
+        if v not in prior_results and store.bank().items[v]["status"] == "SCORABLE"
+    }
+    assert new_actions == [qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT]
+    assert withdrawn["item_id"] in change["measurement"]["measured"]
+    assert set(change["measurement"]["measured"]) == expected_measured
+    assert set(store.observed[observed_start:]) == expected_measured
+    assert before[("ANSWERABLE", "breakfast", "")] not in store.observed[observed_start:]
     assert "接駁要多早預約？" not in [r["question"] for r in store.view()["can_answer"]]
     assert {"topic": "接駁"} in store.view()["missing"]
+    # 無變動重播不再呼叫模型、不新增事件、不重複檢索。
+    qb_events = [a for a, _, _ in store.db.audits if a.startswith("QUESTION_BANK")]
+    observed_before_replay = len(store.observed)
+    asked_before_replay = len(store.asked)
+    replayed = store.withdraw(source, on_index_change=hook)
+    assert (replayed["index_change"]["status"], replayed["index_change"]["refresh_status"],
+            replayed["index_change"]["measurement"]["status"]) == ("UNCHANGED", "UNCHANGED", "UNCHANGED")
+    assert replayed["index_change"]["measurement"]["measured"] == []
+    assert len(store.observed) == observed_before_replay and len(store.asked) == asked_before_replay
+    assert [a for a, _, _ in store.db.audits if a.startswith("QUESTION_BANK")] == qb_events
     # 內容由新來源恢復後，撤回題退場。
-    store.add(TRANSFER, TRANSFER_FACT)
-    store.refresh()
+    store.add(TRANSFER, TRANSFER_FACT, on_index_change=hook)
     assert not store.items("WITHDRAWN")
 
 
@@ -447,10 +503,9 @@ def test_withdrawing_the_last_source_needs_no_model(store):
 
 
 def test_lagging_index_suspends_without_relabeling(store):
-    source = store.add(BREAKFAST, BREAKFAST_FACT)
-    store.add(TRANSFER, TRANSFER_FACT)
-    store.refresh()
-    store.measure()
+    hook = store.hook()
+    source = store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=hook)
+    store.add(TRANSFER, TRANSFER_FACT, on_index_change=hook)
     before = store.items()
     row = store.db.doc_syncs[(store.tenant, source, 1)]
     indexed = dict(row)
@@ -459,8 +514,13 @@ def test_lagging_index_suspends_without_relabeling(store):
     store.refresh()
     assert store.items() == before
     row.update(indexed)
-    store.refresh()
-    assert store.items() == before and store.measure()["status"] == "UNCHANGED"
+    observed_before = len(store.observed)
+    recovered = store.index(source, on_index_change=hook)
+    assert recovered["index_change"]["refresh_status"] == "FROZEN"
+    assert recovered["index_change"]["measurement"]["status"] == "UNCHANGED"
+    assert recovered["index_change"]["measurement"]["measured"] == []
+    assert len(store.observed) == observed_before
+    assert store.items() == before
     assert "早餐幾點開始？" in [r["question"] for r in store.view()["can_answer"]]
 
 
@@ -730,3 +790,246 @@ def test_observer_uses_the_formal_connector_outcome(judge, expected):
     answer = seen["answer"]
     assert dict(answer, citations=len(answer["citations"]), conflict_citations=len(answer["conflict_citations"])) == expected
     assert len(seen["retrieval"]["hits"]) == 2
+
+
+def test_index_change_hook_requires_authorized_measurement_dependencies(store):
+    fake_retrieval = SimpleNamespace(active_mappings=lambda ctx, scope: [], retrieve=Mock())
+    for bad in (
+        dict(),
+        dict(retrieval=fake_retrieval),
+        dict(judge=store.label),
+        dict(observe=store.observe, retrieval=fake_retrieval, judge=store.label),
+        dict(observe="not-callable"),
+        dict(retrieval="not-retrieval", judge=store.label),
+        dict(retrieval=fake_retrieval, judge="not-callable"),
+        dict(observe=store.observe, run_id="   "),
+    ):
+        with pytest.raises(ValueError):
+            qb.index_change_hook(store.session, store.scope, **store.options(), **bad)
+    with pytest.raises(holdout.HoldoutValidationError):
+        store.hook(source_kind="recorded_ragflow", engine=dict(
+            release="latest", image_digest=holdout.PINNED_ENGINE_IMAGE_DIGEST))
+    assert not store.asked and not store.reads and not store.observed
+
+
+def test_index_change_hook_wires_retrieval_observer_and_rejects_mismatched_scope(store):
+    source = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(source)
+
+    def _build_retrieval(bank_scope, *, selected=None, service_id=None, language=None):
+        def _active_mappings(ctx, target):
+            return [m.to_dataset_mapping() for m in sync.list_indexed_sources(
+                ctx, target, clock=lambda: unit.BASE_TIME)]
+
+        def _retrieve(approved, query):
+            active = sync.list_indexed_sources(
+                unit._FakeCtx(store.db, store.tenant, "MANAGER"), approved, clock=lambda: unit.BASE_TIME
+            )
+            chunks = [
+                _make_chunk(m, chunk_id=f"c-{n}", content=text)
+                for m in active
+                for n, text in enumerate(store.texts[m.source["id"]].passages)
+            ]
+            connector = _build_connector(FakeMappingStore([active]), FakeTransport(_ok_response(chunks)))
+            return connector.retrieve(approved, query)
+
+        return SimpleNamespace(
+            session=store.session,
+            selected=store.scope if selected is None else selected,
+            service_id=bank_scope.service_id if service_id is None else service_id,
+            language=bank_scope.language if language is None else language,
+            active_mappings=_active_mappings,
+            retrieve=_retrieve,
+        )
+
+    other_scope = (str(uuid4()), store.scope[1])
+    for bad_kwargs in (
+        dict(selected=other_scope),
+        dict(service_id="other-service"),
+        dict(language="en"),
+    ):
+        bad_hook = store.hook(
+            retrieval=lambda bs, kw=bad_kwargs: _build_retrieval(bs, **kw),
+            judge=store.label,
+        )
+        res = store.index(source, on_index_change=bad_hook)
+        assert res["index_state"] == "INDEXED" and res["index_change"] is None
+        assert res["index_change_error"] == "PermissionError"
+        assert not store.asked and not store.reads and not store.observed
+
+    # 使用 BankScope -> retrieval 工廠與直接注入 retrieval 物件皆可自動量測且共用同一計分器。
+    factory_hook = store.hook(retrieval=_build_retrieval, judge=store.label)
+    indexed = store.index(source, on_index_change=factory_hook)
+    change = indexed["index_change"]
+    assert (indexed["index_state"], change["status"], change["refresh_status"]) == (
+        "INDEXED", "MEASURED", "FROZEN")
+    assert [a for a, _, _ in store.db.audits if a.startswith("QUESTION_BANK")] == [
+        qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT]
+    report = qb.score_bank(store.bank())
+    assert report["data_source"]["annotations_source_kind"] == "auto_generated"
+    assert not report["gate"]["live_acceptance_eligible"]
+
+    # 直接注入 retrieval 物件（非工廠）於無變動重播不重複檢索。
+    direct_hook = store.hook(retrieval=_build_retrieval(SCOPE), judge=store.label)
+    replayed = store.index(source, on_index_change=direct_hook)
+    assert replayed["index_change"]["status"] == "UNCHANGED"
+    assert replayed["index_change"]["measurement"]["measured"] == []
+
+
+def test_hook_replay_recovers_incomplete_measurement_without_resending_done_items(store):
+    source = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(source)
+    failed_once = {}
+
+    def flaky_observe(request):
+        qid = request["query_id"]
+        if not failed_once:
+            failed_once["first"] = qid
+            raise TimeoutError("transient")
+        if qid == failed_once.get("second"):
+            failed_once["second_done"] = True
+            return {}
+        return store.observe(request)
+
+    hook = store.hook(observe=flaky_observe)
+    first = store.index(source, on_index_change=hook)
+    change = first["index_change"]
+    assert (first["index_state"], change["status"], change["refresh_status"], change["retryable"]) == (
+        "INDEXED", "INCOMPLETE", "FROZEN", True)
+    failed_id = failed_once["first"]
+    assert change["measurement"]["incomplete"] == [failed_id]
+    assert change["measurement"]["errors"] == ["TimeoutError"]
+    assert failed_id not in change["measurement"]["measured"]
+    assert set(store.bank().results) == set(change["measurement"]["measured"])
+
+    # 重播：只補測先前失敗的待測題目，已完成題目不得重送，且不重新呼叫模型出題。
+    asked_before = len(store.asked)
+    labelled_before = len(store.labelled)
+    observed_before = len(store.observed)
+    second = store.index(source, on_index_change=hook)
+    schange = second["index_change"]
+    assert (second["index_state"], schange["status"], schange["refresh_status"], schange["retryable"]) == (
+        "INDEXED", "MEASURED", "UNCHANGED", False)
+    assert schange["measurement"]["measured"] == [failed_id]
+    assert schange["measurement"]["incomplete"] == []
+    assert store.observed[observed_before:] == [failed_id]
+    assert len(store.asked) == asked_before and len(store.labelled) == labelled_before
+
+    # 撤回路徑部分失敗（回傳 {} 表示 UNKNOWN）後重播亦只補測缺件。
+    other = store.add(TRANSFER, TRANSFER_FACT, on_index_change=store.hook())
+    w_calls = []
+
+    def flaky_withdraw_observe(request):
+        w_calls.append(request["query_id"])
+        if len(w_calls) == 1:
+            return {}
+        return store.observe(request)
+
+    w_hook = store.hook(observe=flaky_withdraw_observe)
+    w_first = store.withdraw(other, on_index_change=w_hook)
+    w_change = w_first["index_change"]
+    assert (w_first["index_state"], w_change["status"], w_change["retryable"]) == (
+        "WITHDRAW_PENDING", "INCOMPLETE", True)
+    w_missing = w_change["measurement"]["incomplete"]
+    assert len(w_missing) == 1
+    observed_before_w = len(store.observed)
+    w_replay = store.withdraw(other, on_index_change=w_hook)
+    assert (w_replay["index_change"]["status"], w_replay["index_change"]["refresh_status"],
+            w_replay["index_change"]["retryable"]) == ("MEASURED", "UNCHANGED", False)
+    assert w_replay["index_change"]["measurement"]["measured"] == w_missing
+    assert store.observed[observed_before_w:] == w_missing
+
+
+def test_hook_disagreement_excludes_item_from_automatic_measurement(store):
+    source = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(source)
+
+    def disagree_label(question, result):
+        if question.startswith("早餐"):
+            return EvidenceVerdict("NO_ANSWER")
+        return store.label(question, result)
+
+    result = store.index(source, on_index_change=store.hook(label=disagree_label))
+    change = result["index_change"]
+    assert (result["index_state"], change["status"]) == ("INDEXED", "MEASURED")
+    excluded, = [i for i in store.items("ANSWERABLE") if i["topic"] == "breakfast"]
+    assert (excluded["status"], excluded["reason"]) == ("EXCLUDED", "LABELED_NO_ANSWER")
+    assert excluded["item_id"] not in change["measurement"]["measured"]
+    assert excluded["item_id"] not in store.observed
+    assert any(q["question_id"] == excluded["item_id"] for q in store.view()["questions"])
+
+
+def test_hook_concurrent_change_during_refresh_or_measure_returns_stale(store):
+    first = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(first)
+
+    def withdraw_during_label(question, result):
+        if store.db.doc_syncs[(store.tenant, first, 1)]["revoked_at"] is None:
+            store.withdraw(first)
+        return store.label(question, result)
+
+    stale_refresh = store.index(first, on_index_change=store.hook(label=withdraw_during_label))
+    assert stale_refresh["index_state"] == "INDEXED"
+    assert stale_refresh["index_change"]["status"] == "STALE"
+    assert stale_refresh["index_change"]["measurement"] is None
+    assert stale_refresh["index_change"]["retryable"] is True
+    assert not [a for a, _, _ in store.db.audits if a == qb.FREEZE]
+    assert not store.observed
+
+    second = store.record(TRANSFER, TRANSFER_FACT)
+    store.upload(second)
+
+    def withdraw_during_observe(request):
+        if store.db.doc_syncs[(store.tenant, second, 1)]["revoked_at"] is None:
+            store.withdraw(second)
+        return store.observe(request)
+
+    stale_measure = store.index(second, on_index_change=store.hook(observe=withdraw_during_observe))
+    assert stale_measure["index_state"] == "INDEXED"
+    m_change = stale_measure["index_change"]
+    assert (m_change["status"], m_change["refresh_status"], m_change["measurement"]["status"], m_change["retryable"]) == (
+        "STALE", "FROZEN", "STALE", True)
+    assert not [a for a, _, _ in store.db.audits if a == qb.MEASURE_RESULT]
+    assert not store.bank().results
+
+
+def test_hook_isolation_and_unapproved_negatives(store):
+    # 未核准／未同意來源不得進入出題或量測。
+    unapproved = store.record(BREAKFAST, BREAKFAST_FACT)
+    hook = store.hook()
+    assert store.refresh()["status"] == "NO_ELIGIBLE_SOURCE"
+    assert not store.asked and not store.observed
+    store.upload(unapproved)
+    store.db.consents[(store.tenant, unapproved, 1)]["allow_derivation"] = False
+    store.index(unapproved, on_index_change=hook)
+    assert not store.asked and not store.observed
+
+    # 跨租戶 SourceText 在 hook 內拒絕且不洩漏細節。
+    source = store.record(TRANSFER, TRANSFER_FACT)
+    store.upload(source)
+    valid_text = store.texts[source]
+    store.texts[source] = qb.SourceText(**{**vars(valid_text), "tenant_id": str(uuid4())})
+    bad = store.index(source, on_index_change=hook)
+    assert bad["index_state"] == "INDEXED" and bad["index_change"] is None
+    assert bad["index_change_error"] == "PermissionError"
+    assert not store.asked and not store.observed
+    store.texts[source] = valid_text
+
+    # 檢索命中跨租戶文件時仍遮蔽對方資訊並標記隔離失敗。
+    clean = store.record(BREAKFAST, BREAKFAST_FACT)
+    store.upload(clean)
+    foreign = dict(tenant_id=str(uuid4()), source_id=str(uuid4()), revision=1, source_revision="secret-rev",
+                   external_ref="gs://south/secret.pdf", fragment_ref="secret chunk")
+
+    def leaking_observe(request):
+        seen = store.observe(request)
+        seen["retrieval"]["hits"].append(dict(ref=foreign, rank=99))
+        return seen
+
+    store.index(clean, on_index_change=store.hook(observe=leaking_observe))
+    stored = json.dumps([d for _, _, d in store.db.audits], ensure_ascii=False)
+    assert not any(str(v) in stored for k, v in foreign.items() if k != "revision")
+    report = qb.score_bank(store.bank())
+    assert not report["isolation_metrics"]["cross_tenant_hits"]["zero_leakage"]
+    view = store.view()
+    assert view["quality"]["status"] == "ISOLATION_FAILED" and not view["can_answer"]

@@ -3547,8 +3547,8 @@ def reconcile_document_index(
 ) -> dict[str, Any]:
     """三段式對帳遠端 RAGFlow 啟用狀態與來源版本證據；缺失、停用或漂移時禁止引用。
 
-    ``on_index_change`` 只在本次對帳確認 ``INDEXED`` 並提交後呼叫，例如
-    ``question_bank.index_change_hook``。重複對帳會重複通知，接收端須可重播。
+    ``on_index_change`` 只在本次對帳確認 ``INDEXED`` 並提交、連線已恢復 ``IDLE`` 後呼叫，
+    例如 ``question_bank.index_change_hook`` 執行增量更新與量測。重複對帳會重複通知，接收端須可重播。
     """
     _require_session_command(session)
     with session.command(scope) as ctx:
@@ -3568,7 +3568,10 @@ def reconcile_document_index(
         result = commit_document_index_reconcile_result(ctx, plan=plan, outcome=outcome)
     if outcome.provenance_mismatch:
         raise PermissionError("遠端 RAGFlow 回傳之 dataset_id 或 document_id 與紀錄不符")
-    return _notify_index_change(on_index_change if result["index_state"] == "INDEXED" else None, result)
+    if result["index_state"] == "INDEXED" and on_index_change is not None:
+        _assert_session_connection_idle(session)
+        return _notify_index_change(on_index_change, result)
+    return result
 
 
 def prepare_source_document_withdrawal(
@@ -4128,7 +4131,8 @@ def withdraw_source_document(
 ) -> dict[str, Any]:
     """三段式撤回：TX1 立即提交阻擋檢索 → 交易外嚴格對帳與刪除 → TX2 複核身分回寫回執。
 
-    ``on_index_change`` 在撤回提交後呼叫，不論遠端刪除是否已完成，檢索都已被阻擋。
+    ``on_index_change`` 在撤回提交且連線恢復 ``IDLE`` 後呼叫，例如
+    ``question_bank.index_change_hook`` 執行增量更新與量測；不論遠端刪除是否已完成，檢索都已被阻擋。
     """
     _require_session_command(session)
     with session.command(scope) as ctx:
@@ -4142,6 +4146,8 @@ def withdraw_source_document(
             withdraw_governance=withdraw_governance,
         )
     if plan.action == "ALREADY_DELETED":
+        if on_index_change is not None:
+            _assert_session_connection_idle(session)
         return _notify_index_change(on_index_change, {
             "source_id": plan.source_id,
             "revision": plan.revision,
@@ -4165,6 +4171,8 @@ def withdraw_source_document(
             audit_action="RAGFLOW_DOC_WITHDRAW",
             include_revoked=True,
         )
+    if on_index_change is not None:
+        _assert_session_connection_idle(session)
     return _notify_index_change(on_index_change, result)
 
 
