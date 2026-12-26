@@ -13,6 +13,8 @@ over this guide on product, scope and external-boundary questions.
 Trunk: task branches open PRs to `dev`; `main` is promoted from `dev`
 by a human. See `docs/ops/branch-strategy.md`.
 
+**其他專案的主機：** 你可能可以登入其他專案的主機。`ssh` 過去之前，先讀 `AGENTS.md` 的「其他專案的主機」：只能讀取，要改動就到對方的看板開卡。
+
 ## 0.5 Machine Truth Discipline
 
 The dashboard and supervisor are only allowed to speak from machine truth.
