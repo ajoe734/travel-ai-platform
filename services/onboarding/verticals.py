@@ -478,6 +478,31 @@ def _extract_description_items(description: str) -> list[dict[str, Any]]:
     return items
 
 
+def _verify_registered_source_evidence(
+    field: str,
+    category: str,
+    evidence_ref: str,
+    sources: Sequence[Any],
+    *,
+    allow_document_for_live: bool = False,
+) -> tuple[bool, str | None]:
+    """核對已登記來源的引用、版本與欄位是否確實存在且可用。"""
+    matched = [s for s in sources if f"source:{s.ref}@{s.version}" == evidence_ref]
+    if not matched:
+        return False, "找不到相符的已登記來源或版本"
+    for source in matched:
+        state_val = source.state.value if isinstance(source.state, Enum) else source.state
+        if category == "document":
+            if state_val in ("READ", "PARTIAL") and field in source.fields:
+                return True, None
+        elif category == "live":
+            if field in source.operations or (
+                allow_document_for_live and state_val in ("READ", "PARTIAL") and field in source.fields
+            ):
+                return True, None
+    return False, "已登記來源不含此欄位或尚未成功讀取"
+
+
 def draft_vertical_config(
     *,
     scope: Scope,
@@ -508,6 +533,9 @@ def draft_vertical_config(
     for source in sources:
         if source.scope != scope:
             raise ValueError("來源不適用於目前商家")
+    applicable_sources = tuple(
+        s for s in sources if getattr(s, "vertical", None) in (None, vertical_key)
+    )
 
     candidates: dict[str, set[str]] = {}
     field_basis: list[FieldBasis] = []
@@ -549,7 +577,7 @@ def draft_vertical_config(
 
     # 1. Registered sources (only READ / PARTIAL contribute known field cues; operations are always live).
     read_states = {"READ", "PARTIAL"}
-    for source in sources:
+    for source in applicable_sources:
         state_val = source.state.value if isinstance(source.state, Enum) else source.state
         evidence_ref = f"source:{source.ref}@{source.version}"
         if state_val in read_states:
@@ -577,7 +605,7 @@ def draft_vertical_config(
     # 2. Drafter (fake/real model) or deterministic description cue extractor.
     proposed_capacity: str | None = None
     if drafter is not None:
-        output = drafter(vertical_key=vertical_key, description=description, sources=tuple(sources))
+        output = drafter(vertical_key=vertical_key, description=description, sources=applicable_sources)
         if not isinstance(output, Mapping):
             raise ValueError("業態草案產生器必須回傳物件")
         forbidden_present = sorted(_FORBIDDEN_DRAFTER_KEYS & set(output.keys()))
@@ -639,7 +667,46 @@ def draft_vertical_config(
                         f"不合法的依據來源類型：{raw_kind!r}",
                     )
                     continue
-            record_candidate(f.strip(), str(cat) if cat is not None else "", kind, ev.strip(), rat.strip())
+            cat_str = str(cat) if cat is not None else ""
+            if kind == BasisSourceKind.REGISTERED_SOURCE:
+                if cat_str not in ("document", "live"):
+                    add_conflict(
+                        f.strip(),
+                        "INVALID_CATEGORY",
+                        (ev.strip(),),
+                        f"不合法的分類：{cat_str}",
+                    )
+                    continue
+                ok, err = _verify_registered_source_evidence(
+                    f.strip(), cat_str, ev.strip(), applicable_sources
+                )
+                if not ok:
+                    add_conflict(
+                        f.strip(),
+                        "UNVERIFIED_SOURCE_BASIS",
+                        ("model_draft",),
+                        f"模型草案宣稱已登記來源 {ev.strip()}，但{err}，未標記為已登記來源",
+                    )
+                    continue
+            elif kind == BasisSourceKind.COMMON_DEFAULT:
+                if f.strip() not in COMMON_FIELDS or ev.strip() != "common:v1":
+                    add_conflict(
+                        f.strip(),
+                        "UNVERIFIED_SOURCE_BASIS",
+                        ("model_draft",),
+                        "模型草案不可對非共通項目偽稱共通依據",
+                    )
+                    continue
+            elif kind == BasisSourceKind.MERCHANT_DESCRIPTION:
+                if not description.strip():
+                    add_conflict(
+                        f.strip(),
+                        "UNVERIFIED_SOURCE_BASIS",
+                        ("model_draft",),
+                        "模型草案宣稱商家說明依據，但未提供商家說明，未自動採用",
+                    )
+                    continue
+            record_candidate(f.strip(), cat_str, kind, ev.strip(), rat.strip())
         for raw_conflict in output.get("conflicts", ()):
             if not isinstance(raw_conflict, Mapping):
                 continue
@@ -739,7 +806,7 @@ def draft_vertical_config(
     all_live = BUILTIN_LIVE_FIELDS | live_set
     readable_fields: set[str] = set()
     op_sources: dict[str, list[str]] = {}
-    for source in sources:
+    for source in applicable_sources:
         state_val = source.state.value if isinstance(source.state, Enum) else source.state
         if state_val in read_states:
             readable_fields.update(source.fields)
@@ -814,6 +881,126 @@ def draft_vertical_config(
     )
 
 
+def normalize_supplied_vertical_draft(
+    config: VerticalConfig,
+    *,
+    scope: Scope,
+    server_version: str,
+    sources: Sequence[Any] = (),
+    common_work: Sequence[str] = ("faq", "policy", "booking", "payment", "refund"),
+) -> VerticalConfig:
+    """驗證外部送入的自訂業態草案，改由服務端分配版本並核對依據。"""
+    if not isinstance(scope, Scope):
+        raise ValueError("商家範圍錯誤")
+    if not isinstance(config, VerticalConfig):
+        raise ValueError("需要業態設定物件")
+    if config.is_builtin or config.owner_scope != scope:
+        raise PermissionError("業態設定歸屬不符")
+    if config.status != VerticalStatus.DRAFT:
+        raise ValueError("不可由外部直接建立已確認的業態設定，請先建立草案再執行 CONFIRM_VERTICAL")
+    _text(server_version)
+    if server_version.strip() != server_version:
+        raise ValueError("業態版本不合法")
+    common_tuple = tuple(common_work)
+    _names(common_tuple)
+    if not set(common_tuple) <= COMMON_FIELDS:
+        raise ValueError("共通項目包含不合法欄位")
+    for source in sources:
+        if source.scope != scope:
+            raise ValueError("來源不適用於目前商家")
+    applicable_sources = tuple(
+        s for s in sources if getattr(s, "vertical", None) in (None, config.name)
+    )
+
+    conflicts: list[DraftConflict] = list(config.conflicts)
+    seen_conflicts = {(c.field, c.reason, c.evidence_refs) for c in conflicts}
+
+    def add_conflict(field: str, reason: str, evidence_refs: tuple[str, ...], detail: str) -> None:
+        refs = tuple(sorted(set(evidence_refs)))
+        key = (field, reason, refs)
+        if key not in seen_conflicts:
+            seen_conflicts.add(key)
+            conflicts.append(DraftConflict(field, reason, refs, detail))
+
+    kept_basis: list[FieldBasis] = []
+    seen_basis: set[FieldBasis] = set()
+    for entry in config.basis:
+        if entry.source_kind == BasisSourceKind.BUILTIN_CATALOG:
+            add_conflict(
+                entry.field,
+                "FORBIDDEN_MODEL_FIELD",
+                ("supplied_draft",),
+                "外部草案不可偽稱內建業態依據",
+            )
+            continue
+        if entry.source_kind == BasisSourceKind.REGISTERED_SOURCE:
+            ok, err = _verify_registered_source_evidence(
+                entry.field,
+                entry.category,
+                entry.evidence_ref,
+                applicable_sources,
+                allow_document_for_live=(entry.category == "live"),
+            )
+            if not ok:
+                add_conflict(
+                    entry.field,
+                    "UNVERIFIED_SOURCE_BASIS",
+                    ("supplied_draft",),
+                    f"外部草案宣稱已登記來源 {entry.evidence_ref}，但{err}，未標記為已登記來源",
+                )
+                continue
+        elif entry.source_kind == BasisSourceKind.COMMON_DEFAULT:
+            if entry.field not in COMMON_FIELDS or entry.evidence_ref != "common:v1":
+                add_conflict(
+                    entry.field,
+                    "UNVERIFIED_SOURCE_BASIS",
+                    ("supplied_draft",),
+                    "外部草案不可對非共通項目偽稱共通依據",
+                )
+                continue
+        if entry not in seen_basis:
+            seen_basis.add(entry)
+            kept_basis.append(entry)
+
+    kept_docs = tuple(
+        f for f in config.document_fields
+        if any(b.field == f and b.category == "document" for b in kept_basis)
+    )
+    kept_live = tuple(
+        f for f in config.live_fields
+        if any(b.field == f and b.category == "live" for b in kept_basis)
+    )
+    kept_clar = tuple(sorted(set(kept_docs) | set(kept_live)))
+    allowed_basis_fields = set(kept_clar) | COMMON_FIELDS
+    final_basis = [b for b in kept_basis if b.field in allowed_basis_fields]
+    seen_final = set(final_basis)
+    for field in common_tuple:
+        cb = FieldBasis(
+            field=field,
+            category="live" if field in COMMON_LIVE_FIELDS else "document",
+            source_kind=BasisSourceKind.COMMON_DEFAULT,
+            evidence_ref="common:v1",
+            rationale="平台共通導入項目",
+        )
+        if cb not in seen_final:
+            seen_final.add(cb)
+            final_basis.append(cb)
+
+    return VerticalConfig(
+        name=config.name,
+        version=server_version,
+        clarification_fields=kept_clar,
+        document_fields=kept_docs,
+        live_fields=kept_live,
+        owner_scope=scope,
+        status=VerticalStatus.DRAFT,
+        capacity_model=config.capacity_model,
+        basis=tuple(final_basis),
+        conflicts=tuple(conflicts),
+        promotion_requires_review=True,
+    )
+
+
 def incorporate_source_into_draft(
     config: VerticalConfig,
     source: Any,
@@ -827,6 +1014,9 @@ def incorporate_source_into_draft(
         return None
     if source.scope != config.owner_scope:
         raise ValueError("來源不適用於目前商家")
+    source_vertical = getattr(source, "vertical", None)
+    if source_vertical is not None and source_vertical != config.name:
+        return None
     _text(new_version)
     if new_version.strip() != new_version:
         raise ValueError("業態版本不合法")

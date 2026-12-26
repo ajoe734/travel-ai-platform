@@ -288,8 +288,16 @@ def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
         confirmed_view = api.resume(ctx, "OTA")
         assert confirmed_view["verticals"]["diving_school"]["version"] == "v2"
         assert confirmed_view["verticals"]["diving_school"]["status"] == "CONFIRMED"
-        assert confirmed_view["operations"]["booking.create"]["state"] == "READY"
-        api.change(ctx, "OTA", 4, "ENABLE", operation="booking.create")
+        assert confirmed_view["operations"]["booking.create"]["state"] == "BLOCKED"
+        assert "MISSING_POLICY" in confirmed_view["operations"]["booking.create"]["gaps"]
+        with pytest.raises(PermissionError, match="MISSING_POLICY"):
+            api.change(ctx, "OTA", 4, "ENABLE", operation="booking.create")
+        api.change(
+            ctx, "OTA", 4, "POLICY", operation="booking.create",
+            expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        )
+        assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "READY"
+        api.change(ctx, "OTA", 5, "ENABLE", operation="booking.create")
         assert api.resume(ctx, "OTA")["available"] == ["booking.create"]
         proposal = api.export_platform_promotion_proposal(ctx, "OTA", "diving_school")
         assert proposal["requires_platform_review"] is True

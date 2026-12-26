@@ -1,4 +1,5 @@
 """依工作逐項計算可用性。此模組不送出操作，也不簽發執行授權。"""
+from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime
 
@@ -80,6 +81,17 @@ def _resolve_target_vertical(progress, field, *, source=None, vertical=None):
     return None, candidates, [], config_by_name
 
 
+def resolve_operation_vertical(progress, field, *, source=None, vertical=None):
+    """回傳操作目前唯一對應的業態與設定版本；未唯一對應時回傳 (None, None)。"""
+    target, _, _, config_by_name = _resolve_target_vertical(
+        progress, field, source=source, vertical=vertical
+    )
+    if target is None:
+        return None, None
+    cfg = config_by_name.get(target)
+    return target, (cfg.version if cfg is not None else None)
+
+
 def _vertical_transaction_gaps(progress, field, descriptor=None, *, source=None, vertical=None):
     """自訂業態未完成容量模型對應、確認、衝突解決或混合業態綁定時，封鎖交易相關操作。"""
     custom = getattr(progress, "vertical_configs", ())
@@ -102,7 +114,7 @@ def _vertical_transaction_gaps(progress, field, descriptor=None, *, source=None,
             gaps.append("UNCONFIRMED_VERTICAL_CONFIG")
         if vc.conflicts and "UNRESOLVED_VERTICAL_CONFLICT" not in gaps:
             gaps.append("UNRESOLVED_VERTICAL_CONFLICT")
-    if target is None and "WRONG_VERTICAL_BINDING" not in gaps and field not in ("payment", "refund"):
+    if target is None and "WRONG_VERTICAL_BINDING" not in gaps:
         gaps.append("MISSING_VERTICAL_BINDING")
     if descriptor is not None:
         if field in ("payment", "refund"):
@@ -144,6 +156,9 @@ def inspect_unmapped_live_field(progress, field, *, vertical=None):
         raise ValueError("此欄位不屬於未對應的即時操作")
     ref = progress.operation_source(field)
     source = next((s for s in progress.sources if s.ref == ref), None) if ref else None
+    target_vertical, target_vertical_version = resolve_operation_vertical(
+        progress, field, source=source, vertical=vertical
+    )
     gaps = list(_vertical_transaction_gaps(progress, field, None, source=source, vertical=vertical))
     _extend_unique(gaps, ["UNMAPPED_OPERATION"])
     if not ref:
@@ -155,6 +170,8 @@ def inspect_unmapped_live_field(progress, field, *, vertical=None):
         field=field,
         operation=field,
         account=ref,
+        vertical=target_vertical,
+        vertical_version=target_vertical_version,
         scope=dict(tenant_id=progress.scope.tenant_id, store_id=progress.scope.merchant_id),
         mode="SIMULATION",
         gaps=gaps,
@@ -169,12 +186,16 @@ def inspect_operation(progress, field, operation, connector, now, *, vertical=No
         raise ValueError("操作不屬於此工作")
     ref = progress.operation_source(field)
     source = next((s for s in progress.sources if s.ref == ref), None) if ref else None
+    target_vertical, target_vertical_version = resolve_operation_vertical(
+        progress, field, source=source, vertical=vertical
+    )
     vertical_gaps = _vertical_transaction_gaps(progress, field, None, source=source, vertical=vertical)
     v_next_step = _vertical_next_step(vertical_gaps)
     # `Scope.merchant_id` is the onboarding store boundary.  Keep it in the
     # inspected value rather than letting a same-tenant account be silently
     # reused for another store when an offline result is later replayed.
     result = dict(field=field, operation=operation, account=ref,
+                  vertical=target_vertical, vertical_version=target_vertical_version,
                   scope=dict(tenant_id=progress.scope.tenant_id,
                              store_id=progress.scope.merchant_id),
                   mode="SIMULATION", gaps=[], next_step="ENABLE")
@@ -267,13 +288,19 @@ def inspect_operation(progress, field, operation, connector, now, *, vertical=No
 
 
 def evaluate(item, policy, activation):
-    """只在版本、帳號、證據和政策均相符時保留啟用狀態。"""
-    row = dict(item, policy=policy, gaps=list(item["gaps"]))
+    """只在版本、帳號、業態、證據和政策均相符時保留啟用狀態。"""
+    effective_policy = policy
+    if isinstance(policy, Mapping):
+        if "vertical" in policy and policy.get("vertical") != item.get("vertical"):
+            effective_policy = None
+        elif "vertical_version" in policy and policy.get("vertical_version") != item.get("vertical_version"):
+            effective_policy = None
+    row = dict(item, policy=effective_policy, gaps=list(item["gaps"]))
     # Onboarding is an offline rehearsal only.  A receipt from it must never
     # become an activation token for a production account.
     if item.get("mode") != "SIMULATION" or item.get("environment") not in ("test", "sandbox"):
         row["gaps"].append("SIMULATION_ONLY")
-    if not policy:
+    if not effective_policy:
         row["gaps"].append("MISSING_POLICY")
         if not item["gaps"]:
             row["next_step"] = "SET_POLICY"
@@ -281,7 +308,7 @@ def evaluate(item, policy, activation):
         row["state"] = "BLOCKED"
     elif activation == "PAUSED":
         row.update(state="PAUSED", next_step="RESUME")
-    elif activation == dict(item=item, policy=policy):
+    elif activation == dict(item=item, policy=effective_policy):
         row.update(state="ACTIVE_SIMULATION", next_step="PAUSE")
     else:
         row["state"] = "READY"

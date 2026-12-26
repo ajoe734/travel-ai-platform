@@ -11,18 +11,29 @@ from services.organization.effective_scope import ResourceKind
 from services.source_context.model import Question, STATIC
 from services.source_context.service import lookup
 from .progress import Milestone, Progress, ReadState, Scope, Source, _names, _text
-from .readiness import OPERATIONS, evaluate, inspect_operation, inspect_unmapped_live_field
+from .readiness import (
+    OPERATIONS,
+    evaluate,
+    inspect_operation,
+    inspect_unmapped_live_field,
+    resolve_operation_vertical,
+)
 from .verticals import (
     BUILTIN_VERTICALS,
     COMMON_FIELDS,
     COMMON_LIVE_FIELDS,
+    _VERTICAL_CONFIG_KEYS,
     BasisSourceKind,
     VerticalConfig,
     VerticalStatus,
     build_platform_promotion_proposal,
     draft_vertical_config,
     incorporate_source_into_draft,
+    normalize_supplied_vertical_draft,
 )
+
+
+_OP_TO_FIELD = {op_key: field for field, op_keys in OPERATIONS.items() for op_key in op_keys}
 
 
 _PREDICATES = {
@@ -279,25 +290,99 @@ def _grant(ctx, authority, channel, item):
     return matches[0] if len(matches) == 1 else None
 
 
+def _parse_supplied_vertical_config(raw_cfg, scope: Scope) -> VerticalConfig:
+    if isinstance(raw_cfg, VerticalConfig):
+        if raw_cfg.is_builtin or raw_cfg.owner_scope != scope:
+            raise PermissionError("業態設定歸屬不符")
+        if raw_cfg.status != VerticalStatus.DRAFT:
+            raise ValueError("不可由外部直接建立已確認的業態設定，請先建立草案再執行 CONFIRM_VERTICAL")
+        return raw_cfg
+    if isinstance(raw_cfg, Mapping):
+        if set(raw_cfg.keys()) - _VERTICAL_CONFIG_KEYS:
+            raise ValueError("業態設定結構錯誤")
+        owner_raw = raw_cfg.get("owner_scope")
+        if owner_raw is not None:
+            if (not isinstance(owner_raw, Mapping)
+                    or set(owner_raw.keys()) != {"tenant_id", "merchant_id"}
+                    or owner_raw["tenant_id"] != scope.tenant_id
+                    or owner_raw["merchant_id"] != scope.merchant_id):
+                raise PermissionError("業態設定歸屬不符")
+        raw_status = raw_cfg.get("status", VerticalStatus.DRAFT.value)
+        if raw_status == VerticalStatus.BUILTIN.value:
+            raise PermissionError("業態設定歸屬不符")
+        if raw_status != VerticalStatus.DRAFT.value:
+            raise ValueError("不可由外部直接建立已確認的業態設定，請先建立草案再執行 CONFIRM_VERTICAL")
+        normalized = {
+            "name": raw_cfg.get("name"),
+            "version": raw_cfg.get("version") or "v1",
+            "clarification_fields": raw_cfg.get("clarification_fields"),
+            "document_fields": raw_cfg.get("document_fields"),
+            "live_fields": raw_cfg.get("live_fields"),
+            "owner_scope": {"tenant_id": scope.tenant_id, "merchant_id": scope.merchant_id},
+            "status": VerticalStatus.DRAFT.value,
+            "capacity_model": raw_cfg.get("capacity_model", None),
+            "basis": raw_cfg.get("basis"),
+            "conflicts": raw_cfg.get("conflicts", []),
+            "promotion_requires_review": raw_cfg.get("promotion_requires_review", True),
+        }
+        return VerticalConfig.from_dict(normalized)
+    raise ValueError("業態設定結構錯誤")
+
+
+def _prune_stale_bindings(progress: Progress, data: dict) -> None:
+    """來源、帳號、有效業態或設定版本變更時清除舊的政策與啟用綁定。"""
+    source_by_ref = {s.ref: s for s in progress.sources}
+    for key, binding in list(data["activations"].items()):
+        if binding == "PAUSED":
+            continue
+        item = binding["item"]
+        field = item["field"]
+        ref = progress.operation_source(field)
+        source = source_by_ref.get(ref) if ref else None
+        target_vertical, target_version = resolve_operation_vertical(progress, field, source=source)
+        if (ref != item["account"]
+                or source is None
+                or source.version != item["source_version"]
+                or target_vertical != item.get("vertical")
+                or target_version != item.get("vertical_version")):
+            del data["activations"][key]
+    for key, policy in list(data["policies"].items()):
+        if not policy:
+            continue
+        field = _OP_TO_FIELD.get(key)
+        if field is None:
+            continue
+        ref = progress.operation_source(field)
+        source = source_by_ref.get(ref) if ref else None
+        target_vertical, target_version = resolve_operation_vertical(progress, field, source=source)
+        if (policy.get("account") != ref
+                or policy.get("vertical") != target_vertical
+                or policy.get("vertical_version") != target_version):
+            del data["policies"][key]
+
+
 def _view(ctx, progress, data, connectors, authority):
     now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
     answers = _answers(ctx, progress, data["questions"], now)
     operations = {}
     missing = []
-    known = set(dict(progress.confirmations))
-    # 店家設定可由已讀取的欄位帶入。對客內容始終以當次 lookup 的結果為準。
-    non_setting_fields = {"faq", "collection", "fulfillment", "notification", "transfer", "meeting"} | progress.live_fields
-    for source in progress.sources:
-        if source.state in (ReadState.READ, ReadState.PARTIAL):
-            known.update(set(source.fields) - non_setting_fields)
+    missing_verticals = {}
+    # 店家設定可由適用業態的已讀取欄位帶入。對客內容始終以當次 lookup 的結果為準。
+    non_setting_fields = frozenset(
+        {"faq", "collection", "fulfillment", "notification", "transfer", "meeting"}
+    ) | progress.live_fields
     for field in progress.work:
         if field not in OPERATIONS:
             if field in progress.custom_live_fields:
                 operations[field] = inspect_unmapped_live_field(progress, field)
                 continue
             related = [a for a in answers if a["field"] == field]
-            if not related and field not in known:
+            uncovered = progress.uncovered_document_verticals(
+                field, non_setting_fields=non_setting_fields
+            )
+            if not related and uncovered:
                 missing.append(field)
+                missing_verticals[field] = uncovered
             continue
         ref = progress.operation_source(field)
         if ref:
@@ -307,7 +392,10 @@ def _view(ctx, progress, data, connectors, authority):
             policy = data["policies"].get(key)
             if policy is None:
                 policy = _grant(ctx, authority, progress.applies_to, item)
-            elif (policy.get("account") != ref or not policy.get("expires_at")
+            elif (policy.get("account") != ref
+                  or policy.get("vertical") != item.get("vertical")
+                  or policy.get("vertical_version") != item.get("vertical_version")
+                  or not policy.get("expires_at")
                   or datetime.fromisoformat(policy["expires_at"]) <= now):
                 policy = None
             operations[key] = evaluate(item, policy, data["activations"].get(key))
@@ -328,8 +416,14 @@ def _view(ctx, progress, data, connectors, authority):
     for field in missing:
         if field not in draft_conflicts and field not in seen_questions:
             seen_questions.add(field)
-            questions_to_ask.append(dict(field=field, reason="MISSING", evidence_refs=[],
-                                         detail="尚未從已登記來源或商家說明取得此項目"))
+            uncovered = missing_verticals.get(field, ())
+            detail_msg = "尚未從已登記來源或商家說明取得此項目"
+            if uncovered and len(progress.services) > 1:
+                detail_msg = f"尚未從適用業態（{'、'.join(uncovered)}）的已登記來源或商家說明取得此項目"
+            entry = dict(field=field, reason="MISSING", evidence_refs=[], detail=detail_msg)
+            if uncovered and len(progress.services) > 1:
+                entry["verticals"] = list(uncovered)
+            questions_to_ask.append(entry)
     for field, refs in progress.conflicts.items():
         if field not in seen_questions:
             seen_questions.add(field)
@@ -399,6 +493,16 @@ def _view(ctx, progress, data, connectors, authority):
                 rationale="平台共通導入項目",
             ))
         work_basis[field] = entries
+    stale_verticals = {}
+    for vc in progress.vertical_configs:
+        _, latest_cfg = _load_tenant_vertical(ctx, vc.name)
+        if latest_cfg is not None and (latest_cfg.version != vc.version or latest_cfg != vc):
+            stale_verticals[vc.name] = dict(
+                channel_version=vc.version,
+                latest_version=latest_cfg.version,
+                latest_status=latest_cfg.status.value,
+                next_step="SYNC_VERTICAL",
+            )
     return dict(scope=asdict(progress.scope), organization=ctx.scope.principal.org_id,
                 services=progress.services, work=progress.work,
                 channel=progress.applies_to, milestone=progress.milestone, sources=sources,
@@ -407,6 +511,7 @@ def _view(ctx, progress, data, connectors, authority):
                 responsibilities={k: progress.operation_source(k) for k in progress.work
                                   if k in OPERATIONS or k in progress.custom_live_fields},
                 verticals={vc.name: vc.to_dict() for vc in progress.vertical_configs},
+                stale_verticals=stale_verticals,
                 work_basis=work_basis,
                 draft_conflicts={k: [c.to_dict() for c in v] for k, v in draft_conflicts.items()},
                 questions_to_ask=questions_to_ask,
@@ -473,9 +578,7 @@ class Onboarding:
                     initial_sources = tuple(registry.values())
                 supplied_map = {}
                 for raw_cfg in supplied_raw:
-                    cfg = raw_cfg if isinstance(raw_cfg, VerticalConfig) else VerticalConfig.from_dict(raw_cfg)
-                    if cfg.is_builtin or cfg.owner_scope != scope:
-                        raise PermissionError("業態設定歸屬不符")
+                    cfg = _parse_supplied_vertical_config(raw_cfg, scope)
                     if cfg.name in supplied_map:
                         raise ValueError("重複的業態設定")
                     if cfg.name not in unknown:
@@ -492,21 +595,28 @@ class Onboarding:
                 drafted_work = []
                 for svc in unknown:
                     latest_ver, existing = _load_tenant_vertical(ctx, svc)
+                    svc_sources = tuple(
+                        src for src in initial_sources
+                        if src.vertical is None or src.vertical == svc
+                    )
                     if svc in supplied_map:
-                        cfg = supplied_map[svc]
-                        if existing is not None and cfg.version == existing.version:
-                            raise ValueError("業態設定必須使用新版本")
-                        pending_saves.append((latest_ver + 1, cfg))
+                        if existing is not None and existing.status == VerticalStatus.CONFIRMED:
+                            raise ValueError("業態設定已確認，須從權威紀錄取回")
+                        version_no = latest_ver + 1
+                        cfg = normalize_supplied_vertical_draft(
+                            supplied_map[svc],
+                            scope=scope,
+                            server_version=f"v{version_no}",
+                            sources=svc_sources,
+                            common_work=common_work,
+                        )
+                        pending_saves.append((version_no, cfg))
                         custom_configs.append(cfg)
                         drafted_work.extend(cfg.clarification_fields)
                     elif existing is not None:
                         custom_configs.append(existing)
                         drafted_work.extend(existing.clarification_fields)
                     else:
-                        svc_sources = tuple(
-                            src for src in initial_sources
-                            if src.vertical is None or src.vertical == svc
-                        )
                         draft = draft_vertical_config(
                             scope=scope,
                             vertical_key=svc,
@@ -549,7 +659,18 @@ class Onboarding:
             current = next((vc for vc in p.vertical_configs if vc.name == vertical_key), None)
             if current is None:
                 raise ValueError("找不到指定的自訂業態設定")
-            latest_ver, _ = _load_tenant_vertical(ctx, vertical_key)
+            latest_ver, latest_cfg = _load_tenant_vertical(ctx, vertical_key)
+            if latest_cfg is None:
+                raise ValueError("找不到指定的自訂業態設定")
+            expected_vertical_version = args.get("expected_vertical_version")
+            if expected_vertical_version is not None and (
+                not isinstance(expected_vertical_version, str)
+                or expected_vertical_version != current.version
+                or expected_vertical_version != latest_cfg.version
+            ):
+                raise ValueError("業態設定版本已變更，請先同步最新業態設定")
+            if current.version != latest_cfg.version or current != latest_cfg:
+                raise ValueError("業態設定版本已變更，請先同步最新業態設定")
             next_ver = latest_ver + 1
             updated = current.confirm(
                 f"v{next_ver}",
@@ -558,15 +679,34 @@ class Onboarding:
             )
             _save_tenant_vertical(ctx, next_ver, updated)
             p = p.update_vertical(updated)
-            for op_key in list(data["activations"].keys()):
-                if data["activations"][op_key] != "PAUSED":
-                    del data["activations"][op_key]
             detail = dict(
                 vertical=vertical_key,
                 version=updated.version,
                 status=updated.status.value,
                 capacity_model=updated.capacity_model,
             )
+        elif action == "SYNC_VERTICAL":
+            vertical_key = args.get("vertical")
+            if vertical_key is not None:
+                target = next((vc for vc in p.vertical_configs if vc.name == vertical_key), None)
+                if target is None:
+                    raise ValueError("找不到指定的自訂業態設定")
+                targets = [target]
+            else:
+                targets = list(p.vertical_configs)
+            synced = {}
+            for vc in targets:
+                _, latest_cfg = _load_tenant_vertical(ctx, vc.name)
+                if latest_cfg is None:
+                    raise ValueError("找不到指定的自訂業態設定")
+                if latest_cfg != vc:
+                    p = p.update_vertical(latest_cfg, add_work=latest_cfg.clarification_fields)
+                    synced[vc.name] = dict(
+                        from_version=vc.version,
+                        to_version=latest_cfg.version,
+                        status=latest_cfg.status.value,
+                    )
+            detail = dict(synced=synced)
         elif action == "ADVANCE":
             data["visited"].append(p.milestone.value)
             p = p.advance()
@@ -577,11 +717,15 @@ class Onboarding:
                 ctx, channel, args["source"], registry=registry,
                 connectors=self.connectors, allowed_services=p.services,
             )
-            draft_vcs = [vc for vc in p.vertical_configs if vc.status == VerticalStatus.DRAFT]
+            authoritative_drafts = []
+            for vc in p.vertical_configs:
+                latest_ver, latest_cfg = _load_tenant_vertical(ctx, vc.name)
+                if latest_cfg is not None and latest_cfg.status == VerticalStatus.DRAFT:
+                    authoritative_drafts.append((vc, latest_ver, latest_cfg))
             if source.vertical is not None:
-                target_drafts = [vc for vc in draft_vcs if vc.name == source.vertical]
-            elif len(draft_vcs) == 1:
-                target_drafts = draft_vcs
+                target_drafts = [item for item in authoritative_drafts if item[0].name == source.vertical]
+            elif len(authoritative_drafts) == 1:
+                target_drafts = authoritative_drafts
             else:
                 target_drafts = []
             if source.operations:
@@ -591,9 +735,10 @@ class Onboarding:
                 # 重試失敗不能移除既有責任，否則可能錯切至同步帳號。
                 source = replace(source, operations=old.operations)
             pending_vertical_saves = []
-            for vc in target_drafts:
-                latest_ver, _ = _load_tenant_vertical(ctx, vc.name)
-                updated = incorporate_source_into_draft(vc, source, new_version=f"v{latest_ver + 1}")
+            for vc, latest_ver, latest_cfg in target_drafts:
+                updated = incorporate_source_into_draft(
+                    latest_cfg, source, new_version=f"v{latest_ver + 1}"
+                )
                 if updated is not None:
                     pending_vertical_saves.append((latest_ver + 1, updated))
                     p = p.update_vertical(updated, add_work=updated.clarification_fields)
@@ -645,7 +790,13 @@ class Onboarding:
                     raise ValueError("政策期限須含時區")
                 if not row["account"] or expiry <= ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]:
                     raise ValueError("缺少指定來源或政策已過期")
-                data["policies"][key] = dict(detail, version=revision+1, expires_at=expiry.isoformat())
+                data["policies"][key] = dict(
+                    detail,
+                    vertical=row.get("vertical"),
+                    vertical_version=row.get("vertical_version"),
+                    version=revision+1,
+                    expires_at=expiry.isoformat(),
+                )
                 data["activations"].pop(key, None)
             elif action == "WITHDRAW":
                 data["policies"][key] = {}
@@ -665,15 +816,8 @@ class Onboarding:
                 detail.update(verification=row["verification"], policy=row["policy"])
         else:
             raise ValueError("未知導入命令或已建立")
-        if action in ("SOURCE", "SELECT"):
-            for key, binding in list(data["activations"].items()):
-                if binding == "PAUSED":
-                    continue
-                item = binding["item"]
-                ref = p.operation_source(item["field"])
-                if ref != item["account"] or any(
-                        s.ref == ref and s.version != item["source_version"] for s in p.sources):
-                    del data["activations"][key]
+        if action in ("SOURCE", "SELECT", "CONFIRM_VERTICAL", "SYNC_VERTICAL"):
+            _prune_stale_bindings(p, data)
         snapshot = dict(data, progress=p.snapshot())
         ctx.conn.execute("""INSERT INTO onboarding_revision
             (tenant_id,channel,revision,actor_id,action,detail,snapshot)

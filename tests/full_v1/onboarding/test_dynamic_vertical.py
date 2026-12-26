@@ -1031,3 +1031,450 @@ def test_late_source_rejects_unknown_operation_on_non_read_state():
     assert after_retry["revision"] == 3
     assert after_retry["verticals"]["dive"]["version"] == "v2"
     assert after_retry["sources"][0]["operations"] == ("boat_dispatch",)
+
+
+def test_rebind_vertical_invalidates_policy_and_activation_while_same_binding_persists():
+    """Codex R2-1 regression: 業態改綁須清除舊政策與啟用綁定並重新判定；原綁定不變可保留。"""
+    tenant = "tenant-rebind"
+    scope = Scope(tenant, tenant)
+    conn = _InMemoryConn()
+    conn.accounts.add((tenant, "exp", "OTA"))
+    ctx = _FakeCtx(tenant, conn=conn)
+    exp = ExperienceReservationMock({}, account=MockAccount(tenant, "exp", AT))
+    api = Onboarding({"exp": exp})
+
+    api.change(ctx, "OTA", 0, "START", services=["dive", "experience"], work=["booking"])
+    api.change(ctx, "OTA", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api.change(
+        ctx, "OTA", 2, "SOURCE",
+        source=_src(scope, "exp", operations=("booking",), version="v1", vertical="experience"),
+    )
+    api.change(ctx, "OTA", 3, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api.change(ctx, "OTA", 4, "ENABLE", operation="booking.create")
+    before = api.resume(ctx, "OTA")["operations"]["booking.create"]
+    assert before["state"] == "ACTIVE_SIMULATION"
+    assert before["vertical"] == "experience"
+    assert before["vertical_version"] == "builtin-v1"
+    exp_policy = before["policy"]
+    exp_activation = {"item": {k: v for k, v in before.items() if k not in ("policy", "state")}, "policy": exp_policy}
+    exp_activation["item"]["next_step"] = "ENABLE"
+
+    # 相同綁定重送不影響既有啟用狀態。
+    api.change(
+        ctx, "OTA", 5, "SOURCE",
+        source=_src(scope, "exp", operations=("booking",), version="v1", vertical="experience"),
+    )
+    assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+
+    # 只把來源業態改綁為 dive（同 ref、同 version）→ 舊政策與啟用必須清除。
+    api.change(
+        ctx, "OTA", 6, "SOURCE",
+        source=_src(scope, "exp", operations=("booking",), version="v1", vertical="dive"),
+    )
+    after = api.resume(ctx, "OTA")["operations"]["booking.create"]
+    assert after["vertical"] == "dive"
+    assert after["vertical_version"] == "v2"
+    assert after["state"] == "BLOCKED"
+    assert "MISSING_POLICY" in after["gaps"]
+    assert after["policy"] is None
+
+    # 直接以 evaluate 沿用舊業態政策與啟用物件亦須阻擋。
+    dive_item = {k: v for k, v in after.items() if k not in ("policy", "state")}
+    dive_item["next_step"] = "ENABLE"
+    replayed = evaluate(dive_item, exp_policy, exp_activation)
+    assert replayed["state"] == "BLOCKED"
+    assert "MISSING_POLICY" in replayed["gaps"]
+
+    # 重新針對 dive@v2 簽發政策並啟用可恢復 ACTIVE_SIMULATION。
+    api.change(ctx, "OTA", 7, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "READY"
+    api.change(ctx, "OTA", 8, "ENABLE", operation="booking.create")
+    reactivated = api.resume(ctx, "OTA")["operations"]["booking.create"]
+    assert reactivated["state"] == "ACTIVE_SIMULATION"
+    assert reactivated["vertical"] == "dive"
+    assert reactivated["vertical_version"] == "v2"
+
+
+def test_mixed_vertical_payment_and_refund_require_vertical_binding():
+    """Codex R2-2 regression: 混合業態下 payment/refund 共用欄位亦須綁定目標業態。"""
+    scope = Scope("t-pay", "t-pay")
+    dive_draft = draft_vertical_config(scope=scope, vertical_key="dive").config
+    dive_confirmed = dive_draft.confirm("v2", capacity_model="TIMESLOT")
+    pay = PaymentMock(MockAccount("t-pay", "pay", AT))
+
+    # 未綁定來源 → payment.capture 與 refund.create 皆 BLOCKED/MISSING_VERTICAL_BINDING
+    p_unbound = Progress(scope, ("dive", "lodging"), ("payment", "refund"), "OTA", vertical_configs=(dive_confirmed,)).add_source(
+        _src(scope, "pay", operations=("payment", "refund"), state=ReadState.READ)
+    )
+    for field, op in (("payment", "payment.capture"), ("refund", "refund.create")):
+        res = evaluate(inspect_operation(p_unbound, field, op, pay, NOW), {"version": 1}, None)
+        assert res["state"] == "BLOCKED"
+        assert "MISSING_VERTICAL_BINDING" in res["gaps"]
+        assert res["next_step"] == "BIND_VERTICAL_SERVICE"
+
+    # 指定合法業態（dive 已確認 / lodging 內建）→ READY
+    for target in ("dive", "lodging"):
+        p_bound = Progress(scope, ("dive", "lodging"), ("payment", "refund"), "OTA", vertical_configs=(dive_confirmed,)).add_source(
+            _src(scope, "pay", operations=("payment", "refund"), state=ReadState.READ, vertical=target)
+        )
+        for field, op in (("payment", "payment.capture"), ("refund", "refund.create")):
+            res = evaluate(inspect_operation(p_bound, field, op, pay, NOW), {"version": 1}, None)
+            assert res["state"] == "READY"
+            assert res["gaps"] == []
+            assert res["vertical"] == target
+
+    # dive 尚為 DRAFT 時：綁定 lodging 可 READY，綁定 dive 仍 BLOCKED
+    p_draft_lodging = Progress(scope, ("dive", "lodging"), ("payment", "refund"), "OTA", vertical_configs=(dive_draft,)).add_source(
+        _src(scope, "pay", operations=("payment", "refund"), state=ReadState.READ, vertical="lodging")
+    )
+    assert evaluate(inspect_operation(p_draft_lodging, "payment", "payment.capture", pay, NOW), {"version": 1}, None)["state"] == "READY"
+    p_draft_dive = Progress(scope, ("dive", "lodging"), ("payment", "refund"), "OTA", vertical_configs=(dive_draft,)).add_source(
+        _src(scope, "pay", operations=("payment", "refund"), state=ReadState.READ, vertical="dive")
+    )
+    r_draft_dive = evaluate(inspect_operation(p_draft_dive, "payment", "payment.capture", pay, NOW), {"version": 1}, None)
+    assert r_draft_dive["state"] == "BLOCKED"
+    assert {"MISSING_CAPACITY_MODEL", "UNCONFIRMED_VERTICAL_CONFIG"} <= set(r_draft_dive["gaps"])
+
+    # 錯綁拒絕（來源與呼叫端業態衝突，或非本工作業態）
+    p_lodging = Progress(scope, ("dive", "lodging"), ("payment", "refund"), "OTA", vertical_configs=(dive_confirmed,)).add_source(
+        _src(scope, "pay", operations=("payment", "refund"), state=ReadState.READ, vertical="lodging")
+    )
+    r_wrong = evaluate(inspect_operation(p_lodging, "payment", "payment.capture", pay, NOW, vertical="dive"), {"version": 1}, None)
+    assert r_wrong["state"] == "BLOCKED"
+    assert "WRONG_VERTICAL_BINDING" in r_wrong["gaps"]
+    assert r_wrong["next_step"] == "BIND_VERTICAL_SERVICE"
+    with pytest.raises(ValueError, match="指定業態不屬於此工作"):
+        inspect_operation(p_lodging, "refund", "refund.create", pay, NOW, vertical="ticket")
+
+
+def test_cross_channel_stale_vertical_confirm_rejected_and_late_source_preserves_newer_fields():
+    """Codex R2-3 regression: 跨渠道過期確認須拒絕並提供 SYNC_VERTICAL 重載；後補來源不得覆蓋較新內容或已確認設定。"""
+    tenant = "tenant-sync"
+    scope = Scope(tenant, tenant)
+    conn = _InMemoryConn()
+    ctx = _FakeCtx(tenant, conn=conn)
+    api = Onboarding({})
+
+    api.change(ctx, "A", 0, "START", services=["dive"])
+    api.change(ctx, "B", 0, "START", services=["dive"])
+    api.change(ctx, "A", 1, "SOURCE", source=_src(scope, "doc-a", fields=("safety_briefing",), channel="A"))
+
+    # B 的渠道快照仍停在 v1，resume 須標示 stale_verticals 與 SYNC_VERTICAL
+    view_b = api.resume(ctx, "B")
+    assert view_b["stale_verticals"]["dive"] == {
+        "channel_version": "v1",
+        "latest_version": "v2",
+        "latest_status": "DRAFT",
+        "next_step": "SYNC_VERTICAL",
+    }
+
+    # B 以舊快照直接確認遭拒絕，資料庫仍維持 v2 DRAFT 且保留 safety_briefing
+    with pytest.raises(ValueError, match="業態設定版本已變更，請先同步最新業態設定"):
+        api.change(ctx, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    assert max(conn.verticals, key=lambda r: r[2])[2] == 2
+    assert max(conn.verticals, key=lambda r: r[2])[3] == "DRAFT"
+
+    # B 後補來源 equipment 須基於權威 v2 合併成 v3，保留 safety_briefing
+    api.change(ctx, "B", 1, "SOURCE", source=_src(scope, "doc-b", fields=("equipment",), channel="B"))
+    view_b_after_src = api.resume(ctx, "B")
+    assert view_b_after_src["verticals"]["dive"]["version"] == "v3"
+    assert set(view_b_after_src["verticals"]["dive"]["document_fields"]) == {"equipment", "safety_briefing"}
+    assert "safety_briefing" in view_b_after_src["work"]
+
+    # D 從 v1 開始後，經 SYNC_VERTICAL 重載至 v3，再確認成 v4 CONFIRMED（指定錯誤 expected_vertical_version 亦會被拒）
+    api.change(ctx, "D", 0, "START", services=["dive"])
+    # A 亦先停在 v2，驗證 SYNC_VERTICAL 重載路徑
+    assert api.resume(ctx, "A")["stale_verticals"]["dive"]["latest_version"] == "v3"
+    sync_res = api.change(ctx, "A", 2, "SYNC_VERTICAL", vertical="dive")
+    assert sync_res["detail"]["synced"]["dive"] == {
+        "from_version": "v2",
+        "to_version": "v3",
+        "status": "DRAFT",
+    }
+    with pytest.raises(ValueError, match="業態設定版本已變更，請先同步最新業態設定"):
+        api.change(ctx, "A", 3, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT", expected_vertical_version="v2")
+    confirm_res = api.change(ctx, "A", 3, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT", expected_vertical_version="v3")
+    assert confirm_res["detail"]["version"] == "v4"
+    assert confirm_res["detail"]["status"] == "CONFIRMED"
+
+    # C START 讀到已確認設定保留兩欄位
+    api.change(ctx, "C", 0, "START", services=["dive"])
+    vc_c = api.resume(ctx, "C")["verticals"]["dive"]
+    assert vc_c["version"] == "v4"
+    assert vc_c["status"] == "CONFIRMED"
+    assert set(vc_c["document_fields"]) == {"equipment", "safety_briefing"}
+
+    # B 仍停在 v3 DRAFT 時後補來源 certification，不得降級或覆蓋權威 v4 CONFIRMED
+    api.change(ctx, "B", 2, "SOURCE", source=_src(scope, "doc-late", fields=("certification",), channel="B"))
+    latest_row = max(conn.verticals, key=lambda r: r[2])
+    assert latest_row[2] == 4
+    assert latest_row[3] == "CONFIRMED"
+    assert set(latest_row[5].obj["document_fields"]) == {"equipment", "safety_briefing"}
+
+
+def test_start_vertical_configs_server_draft_version_and_http_cases():
+    """Codex R2-4 regression: START 外部新設定須由服務端建立 DRAFT、分配一致版本並驗證依據；覆蓋 HTTP 正反例。"""
+    tenant = "tenant-start-cfg"
+    scope = Scope(tenant, tenant)
+    conn = _InMemoryConn()
+    ctx = _FakeCtx(tenant, conn=conn)
+    api = Onboarding({})
+
+    # 1. 空租戶直接傳入 CONFIRMED 設定 → 拒絕且零寫入
+    pre_confirmed = draft_vertical_config(scope=scope, vertical_key="dive").config.confirm(
+        "v2", capacity_model="TIMESLOT"
+    ).to_dict()
+    with pytest.raises(ValueError, match="不可由外部直接建立已確認的業態設定"):
+        api.change(ctx, "OTA", 0, "START", services=["dive"], vertical_configs=[pre_confirmed])
+    assert conn.verticals == []
+    assert conn.revisions == []
+
+    # 2. HTTP 入口驗證正反例
+    registered_doc = _src(scope, "doc-eq", fields=("equipment",), version="v1", state=ReadState.READ)
+    api_http = Onboarding({}, source_resolver=lambda _ctx, ch: (registered_doc,) if ch == "OTA" else ())
+
+    def onboarding_command(_auth_ctx, payload):
+        action = payload.get("action")
+        channel = payload.get("channel")
+        expected_revision = payload.get("expected_revision")
+        args = payload.get("args", {})
+        try:
+            if action == "RESUME":
+                return api_http.resume(ctx, channel)
+            return api_http.change(ctx, channel, expected_revision, action, **args)
+        except (KeyError, TypeError, ValueError, PermissionError) as exc:
+            raise InvalidApplicationRequest(str(exc)) from exc
+
+    merchant = AuthenticatedContext(
+        tenant, {"actor_kind": "EMPLOYEE", "actor_id": "manager-1"},
+        "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}),
+    )
+    app = Application(
+        sessions=StaticSessionResolver({"merchant": merchant}),
+        workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()),
+        onboarding_command=onboarding_command,
+    )
+
+    # HTTP 反例 (a)：CONFIRMED 狀態
+    bad_confirmed = dict(pre_confirmed)
+    bad_confirmed.pop("owner_scope", None)
+    st, body = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "START", "channel": "OTA", "expected_revision": 0,
+        "args": {"services": ["dive"], "vertical_configs": [bad_confirmed]},
+    })
+    assert st == 400 and body["code"] == "INVALID_REQUEST"
+
+    # HTTP 反例 (b)：帶 owner_scope (含 tenant_id) → UNTRUSTED_CONTEXT_CLAIM
+    st, body = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "START", "channel": "OTA", "expected_revision": 0,
+        "args": {"services": ["dive"], "vertical_configs": [pre_confirmed]},
+    })
+    assert st == 400 and body["code"] == "UNTRUSTED_CONTEXT_CLAIM"
+
+    # HTTP 正例：送入 DRAFT（故意標記 version=v9，且含一筆已驗證來源與一筆虛構來源）
+    supplied_draft = {
+        "name": "dive",
+        "version": "v9",
+        "clarification_fields": ["equipment", "ghost_field"],
+        "document_fields": ["equipment", "ghost_field"],
+        "live_fields": [],
+        "status": "DRAFT",
+        "capacity_model": None,
+        "basis": [
+            {
+                "field": "equipment",
+                "category": "document",
+                "source_kind": "REGISTERED_SOURCE",
+                "evidence_ref": "source:doc-eq@v1",
+                "rationale": "已登記來源欄位",
+            },
+            {
+                "field": "ghost_field",
+                "category": "document",
+                "source_kind": "REGISTERED_SOURCE",
+                "evidence_ref": "source:absent@v9",
+                "rationale": "虛構依據",
+            },
+        ],
+        "conflicts": [],
+        "promotion_requires_review": True,
+    }
+    st, res = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "START", "channel": "OTA", "expected_revision": 0,
+        "args": {"services": ["dive"], "sources": [{"ref": "doc-eq"}], "vertical_configs": [supplied_draft]},
+    })
+    assert st == 200 and res["revision"] == 1
+    st, view = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "RESUME", "channel": "OTA", "expected_revision": 0,
+    })
+    assert st == 200
+    vc = view["verticals"]["dive"]
+    assert vc["status"] == "DRAFT"
+    assert vc["version"] == "v1"
+    assert conn.verticals[0][2] == 1
+    assert vc["document_fields"] == ["equipment"]
+    assert "ghost_field" not in vc["document_fields"]
+    assert any(c["field"] == "ghost_field" and c["reason"] == "UNVERIFIED_SOURCE_BASIS" for c in vc["conflicts"])
+
+    # 隨後 CONFIRM_VERTICAL 順暢升版成 v2 CONFIRMED（表版本 2，不撞版）
+    st, c_res = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "CONFIRM_VERTICAL", "channel": "OTA", "expected_revision": 1,
+        "args": {"vertical": "dive", "capacity_model": "TIMESLOT", "resolved_conflicts": ["ghost_field"]},
+    })
+    assert st == 200
+    assert c_res["detail"]["version"] == "v2"
+    assert c_res["detail"]["status"] == "CONFIRMED"
+    assert max(conn.verticals, key=lambda r: r[2])[2] == 2
+
+    # 既存權威確認設定不可再以外部 vertical_configs 覆蓋，且不帶 vertical_configs 時會自權威紀錄取回
+    st, body = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "START", "channel": "DIRECT", "expected_revision": 0,
+        "args": {"services": ["dive"], "vertical_configs": [supplied_draft]},
+    })
+    assert st == 400 and body["code"] == "INVALID_REQUEST"
+    st, _ = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "START", "channel": "DIRECT", "expected_revision": 0,
+        "args": {"services": ["dive"]},
+    })
+    assert st == 200
+    st, direct_view = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "RESUME", "channel": "DIRECT", "expected_revision": 0,
+    })
+    assert st == 200
+    assert direct_view["verticals"]["dive"]["version"] == "v2"
+    assert direct_view["verticals"]["dive"]["status"] == "CONFIRMED"
+
+
+def test_view_questions_to_ask_evaluates_known_fields_per_target_vertical():
+    """Codex R2-5 regression: _view 須按目標業態判定 known/missing，不得合併他業態專屬來源。"""
+    tenant = "tenant-known"
+    scope = Scope(tenant, tenant)
+
+    # 情境一：dive + lodging，僅 lodging 綁定 equipment → dive 仍有 equipment 缺口必須詢問
+    ctx1 = _FakeCtx(tenant)
+    api1 = Onboarding({})
+    api1.change(
+        ctx1, "OTA", 0, "START",
+        services=["dive", "lodging"],
+        description="裝備",
+        sources=[_src(scope, "lodging-doc", fields=("equipment",), vertical="lodging")],
+    )
+    v1 = api1.resume(ctx1, "OTA")
+    assert v1["verticals"]["dive"]["document_fields"] == ["equipment"]
+    assert "equipment" in v1["missing"]
+    asked1 = {q["field"]: q for q in v1["questions_to_ask"]}
+    assert asked1["equipment"]["reason"] == "MISSING"
+    assert asked1["equipment"]["verticals"] == ["dive"]
+
+    # 補上 dive 綁定來源後，equipment 才從 missing 與 questions_to_ask 移除
+    api1.change(
+        ctx1, "OTA", 1, "SOURCE",
+        source=_src(scope, "dive-doc", fields=("equipment",), vertical="dive"),
+    )
+    v1_ok = api1.resume(ctx1, "OTA")
+    assert "equipment" not in v1_ok["missing"]
+    assert "equipment" not in {q["field"] for q in v1_ok["questions_to_ask"]}
+
+    # 情境二：同名欄位同時屬於兩個業態（dive + experience 皆有 equipment）
+    ctx2 = _FakeCtx(tenant)
+    api2 = Onboarding({})
+    api2.change(
+        ctx2, "OTA", 0, "START",
+        services=["dive", "experience"],
+        description="裝備",
+        sources=[_src(scope, "exp-doc", fields=("equipment",), vertical="experience")],
+    )
+    v2 = api2.resume(ctx2, "OTA")
+    assert "equipment" in v2["missing"]
+    asked2 = {q["field"]: q for q in v2["questions_to_ask"]}
+    assert asked2["equipment"]["verticals"] == ["dive"]
+
+    api2.change(
+        ctx2, "OTA", 1, "SOURCE",
+        source=_src(scope, "dive-doc", fields=("equipment",), vertical="dive"),
+    )
+    v2_ok = api2.resume(ctx2, "OTA")
+    assert "equipment" not in v2_ok["missing"]
+    assert "equipment" not in {q["field"] for q in v2_ok["questions_to_ask"]}
+
+    # 情境三：未指定 vertical 的共用來源可同時滿足兩業態
+    ctx3 = _FakeCtx(tenant)
+    api3 = Onboarding({})
+    api3.change(
+        ctx3, "OTA", 0, "START",
+        services=["dive", "experience"],
+        description="裝備",
+        sources=[_src(scope, "shared-doc", fields=("equipment",), vertical=None)],
+    )
+    v3 = api3.resume(ctx3, "OTA")
+    assert "equipment" not in v3["missing"]
+    assert "equipment" not in {q["field"] for q in v3["questions_to_ask"]}
+
+
+def test_drafter_registered_source_basis_requires_verified_source_version_and_field():
+    """Codex R2-6 regression: draft_vertical_config 須核對來源、版本與欄位，虛構依據不得標為已登記。"""
+    scope = Scope("tenant-ev", "tenant-ev")
+
+    def make_drafter(item):
+        return lambda *, vertical_key, description, sources: {"items": [item]}
+
+    # 1. Codex 原始重現：無來源卻宣稱 source:absent@v9
+    d_absent = draft_vertical_config(
+        scope=scope,
+        vertical_key="dive",
+        sources=(),
+        drafter=make_drafter({
+            "field": "equipment",
+            "category": "document",
+            "source_kind": "REGISTERED_SOURCE",
+            "evidence_ref": "source:absent@v9",
+            "rationale": "test",
+        }),
+    )
+    assert "equipment" not in d_absent.config.document_fields
+    assert not any(b.field == "equipment" and b.source_kind == BasisSourceKind.REGISTERED_SOURCE for b in d_absent.config.basis)
+    assert any(c.field == "equipment" and c.reason == "UNVERIFIED_SOURCE_BASIS" for c in d_absent.config.conflicts)
+    assert {q.field: q.reason for q in d_absent.questions_to_ask}["equipment"] == "CONFLICT"
+
+    # 2. 其他缺證反例：錯版本、缺欄位、非 READ/PARTIAL、錯業態綁定、live 宣稱純文件來源
+    doc_v1 = _src(scope, "doc", fields=("equipment",), version="v1", state=ReadState.READ)
+    failed_doc = _src(scope, "fdoc", fields=("instructor",), version="v1", state=ReadState.READ_FAILED)
+    lodging_doc = _src(scope, "ldoc", fields=("safety_briefing",), version="v1", state=ReadState.READ, vertical="lodging")
+    bad_cases = [
+        ((doc_v1,), {"field": "certification", "category": "document", "source_kind": "REGISTERED_SOURCE", "evidence_ref": "source:doc@v9", "rationale": "錯版本"}),
+        ((doc_v1,), {"field": "certification", "category": "document", "source_kind": "REGISTERED_SOURCE", "evidence_ref": "source:doc@v1", "rationale": "缺欄位"}),
+        ((failed_doc,), {"field": "instructor", "category": "document", "source_kind": "REGISTERED_SOURCE", "evidence_ref": "source:fdoc@v1", "rationale": "讀取失敗"}),
+        ((lodging_doc,), {"field": "safety_briefing", "category": "document", "source_kind": "REGISTERED_SOURCE", "evidence_ref": "source:ldoc@v1", "rationale": "他業態來源"}),
+        ((doc_v1,), {"field": "live_slot", "category": "live", "source_kind": "REGISTERED_SOURCE", "evidence_ref": "source:doc@v1", "rationale": "無操作責任"}),
+    ]
+    for srcs, item in bad_cases:
+        res = draft_vertical_config(scope=scope, vertical_key="dive", sources=srcs, drafter=make_drafter(item))
+        assert item["field"] not in res.config.clarification_fields
+        assert not any(
+            b.field == item["field"] and b.source_kind == BasisSourceKind.REGISTERED_SOURCE
+            for b in res.config.basis
+        )
+        assert any(c.field == item["field"] and c.reason == "UNVERIFIED_SOURCE_BASIS" for c in res.config.conflicts)
+
+    # 3. 合法正例：來源、版本、欄位與狀態皆相符（READ / PARTIAL / operations）
+    partial_doc = _src(scope, "pdoc", fields=("instructor",), version="v2", state=ReadState.PARTIAL)
+    op_src = _src(scope, "ops", operations=("boat_dispatch",), version="v3", state=ReadState.READ)
+    d_ok = draft_vertical_config(
+        scope=scope,
+        vertical_key="dive",
+        sources=(doc_v1, partial_doc, op_src),
+        drafter=lambda *, vertical_key, description, sources: {
+            "items": [
+                {"field": "equipment", "category": "document", "source_kind": "REGISTERED_SOURCE", "evidence_ref": "source:doc@v1", "rationale": "合法 READ"},
+                {"field": "instructor", "category": "document", "source_kind": "REGISTERED_SOURCE", "evidence_ref": "source:pdoc@v2", "rationale": "合法 PARTIAL"},
+                {"field": "boat_dispatch", "category": "live", "source_kind": "REGISTERED_SOURCE", "evidence_ref": "source:ops@v3", "rationale": "合法 operation"},
+            ]
+        },
+    )
+    assert d_ok.config.conflicts == ()
+    assert set(d_ok.config.document_fields) == {"equipment", "instructor"}
+    assert d_ok.config.live_fields == ("boat_dispatch",)
+    basis_refs = {(b.field, b.category, b.source_kind, b.evidence_ref) for b in d_ok.config.basis}
+    assert ("equipment", "document", BasisSourceKind.REGISTERED_SOURCE, "source:doc@v1") in basis_refs
+    assert ("instructor", "document", BasisSourceKind.REGISTERED_SOURCE, "source:pdoc@v2") in basis_refs
+    assert ("boat_dispatch", "live", BasisSourceKind.REGISTERED_SOURCE, "source:ops@v3") in basis_refs

@@ -276,12 +276,42 @@ class Progress:
     def gaps(self) -> dict[str, tuple[str, ...]]:
         return {s.ref: s.gaps for s in self.sources if s.gaps}
 
+    def uncovered_document_verticals(
+        self,
+        field: str,
+        *,
+        non_setting_fields: frozenset[str] = frozenset(),
+    ) -> tuple[str, ...]:
+        """依適用業態判定文件／設定欄位尚未被來源涵蓋的業態。"""
+        if field in dict(self.confirmations):
+            return ()
+        config_by_name = {
+            svc: BUILTIN_VERTICALS[svc] for svc in self.services if svc in BUILTIN_VERTICALS
+        }
+        for vc in self.vertical_configs:
+            config_by_name[vc.name] = vc
+        if field in COMMON_FIELDS:
+            targets = self.services
+        else:
+            matched = tuple(
+                svc for svc in self.services
+                if svc in config_by_name and field in config_by_name[svc].clarification_fields
+            )
+            targets = matched if matched else self.services
+        if field in non_setting_fields:
+            return targets
+        covered: set[str] = set()
+        for s in self.sources:
+            if s.state not in (ReadState.READ, ReadState.PARTIAL) or field not in s.fields:
+                continue
+            if s.vertical is None:
+                covered.update(targets)
+            elif s.vertical in targets:
+                covered.add(s.vertical)
+        return tuple(svc for svc in targets if svc not in covered)
+
     @property
     def pending(self) -> tuple[str, ...]:
-        known = set(dict(self.confirmations))
-        for s in self.sources:
-            if s.state in (ReadState.READ, ReadState.PARTIAL):
-                known.update(s.fields)
         live = self.live_fields
         draft_conflicts = self.draft_conflicts
         missing = []
@@ -291,17 +321,14 @@ class Progress:
             elif key in live or self._candidates(key):
                 if self.operation_source(key) is None:
                     missing.append(key)
-            elif key not in known:
+            elif self.uncovered_document_verticals(key):
                 missing.append(key)
         return tuple(missing)
 
     @property
     def faq_prepared(self) -> bool:
         return "faq" in self.work and "faq" not in self.pending and (
-            "faq" in dict(self.confirmations) or any(
-                "faq" in s.fields and s.state in (ReadState.READ, ReadState.PARTIAL)
-                for s in self.sources
-            )
+            "faq" in dict(self.confirmations) or not self.uncovered_document_verticals("faq")
         )
 
     def snapshot(self) -> str:
