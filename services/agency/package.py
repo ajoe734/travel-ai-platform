@@ -76,6 +76,21 @@ def alternatives(catalog, tenant, candidates, party, now, deadline, kind):
             yield option
 
 
+def _check_currency_scales(lines, previous):
+    # 分項換幣後，同一幣別的加減項可能分屬兩版不同分項。
+    scales = {}
+    for version in (lines, previous["lines"] if previous else {}):
+        for row in version.values():
+            offer = row["offer"]
+            currency, scale = offer["currency"], offer.get("currency_scale_ref")
+            if (
+                not isinstance(scale, str)
+                or not scale.strip()
+                or scales.setdefault(currency, scale) != scale
+            ):
+                raise ValueError("同幣別量尺不一致")
+
+
 def compose(catalog, scope: Scope, case_id, requirements, party, now, deadline,
             *, demand_revision, policy_ref, reason, previous=None):
     if type(demand_revision) is not int:
@@ -86,8 +101,6 @@ def compose(catalog, scope: Scope, case_id, requirements, party, now, deadline,
     if previous and (previous["binding"] != binding or previous["lines"].keys() != requirements.keys()):
         raise ValueError("不同報價鏈")
     lines = {}
-    totals = defaultdict(int)
-    scales = {}
     board = inquiry_board(catalog, scope.tenant_id, requirements, party, now, deadline)
     for item, requirement in sorted(requirements.items()):
         if not item.strip() or set(requirement.depends_on) - (requirements.keys() - {item}):
@@ -95,18 +108,14 @@ def compose(catalog, scope: Scope, case_id, requirements, party, now, deadline,
         if board[item]["status"] != "QUOTED":
             raise Unavailable(f"{item} {board[item]['status']}")
         row = board[item]["line"]
-        offer = row["offer"]
-        currency, scale = offer["currency"], offer["currency_scale_ref"]
-        if scales.setdefault(currency, scale) != scale:
-            raise ValueError("同幣別計量單位不一致")
-        if previous:
-            old = previous["lines"][item]["offer"]
-            if old["kind"] != offer["kind"] or (
-                old["currency"] == currency and old["currency_scale_ref"] != scale
-            ):
-                raise ValueError("不可跨類別或量尺比較")
-        totals[currency] += int(offer["total_amount_minor_units"])
+        if previous and previous["lines"][item]["offer"]["kind"] != row["offer"]["kind"]:
+            raise ValueError("不可跨類別比較")
         lines[item] = row
+    _check_currency_scales(lines, previous)
+    totals = defaultdict(int)
+    for row in lines.values():
+        offer = row["offer"]
+        totals[offer["currency"]] += int(offer["total_amount_minor_units"])
     expiry = min((r["offer"]["expires_at"] for r in lines.values()), key=parse_timestamp)
     return dict(binding=binding, demand_revision=demand_revision,
                 revision=previous["revision"] + 1 if previous else 1,
@@ -142,10 +151,11 @@ def impacts(package, item):
 
 
 def detail(package, results, now, lead: timedelta, *, previous=None, consent_hash=None, existing=()):
-    current = quotation(package)
-    instant = parse_timestamp(now)
     if package["previous_hash"] != (request_hash(previous) if previous else None):
         raise ValueError("缺少正確前版")
+    _check_currency_scales(package["lines"], previous)
+    current = quotation(package)
+    instant = parse_timestamp(now)
     rows = []
     origins = {}
     for item, line in package["lines"].items():
