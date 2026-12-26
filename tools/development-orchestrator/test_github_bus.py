@@ -2493,3 +2493,66 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             run_gh.assert_not_called()
             task = json.loads(board_path.read_text())["tasks"][0]
             self.assertEqual((task["status"], task["ci_status"]), ("in_progress", "failure"))
+
+    def test_approved_candidate_ci_failure_is_not_auto_recovered(self) -> None:
+        handoff = {
+            "owner": "Antigravity",
+            "reviewer": "Codex",
+            "candidate_sha": self.SHA,
+            "candidate_branch": self.BRANCH,
+            "candidate_generation": "gen-1",
+        }
+        base_task = self._task(
+            status="in_progress",
+            ci_status="failure",
+            reviewed_sha=self.SHA,
+            candidate_sha=self.SHA,
+            candidate_branch=self.BRANCH,
+            candidate_generation="gen-1",
+            candidate_review_handoff=handoff,
+        )
+        self.assertFalse(github_bus.awaiting_ci_recovery(base_task))
+
+        cases = (
+            (
+                "fast_only",
+                {
+                    "url": f"https://github.com/{self.REPO}/pull/{self.PR_NUMBER}",
+                    "state": "OPEN",
+                    "headRefName": self.BRANCH,
+                    "headRefOid": self.SHA,
+                    "mergeStateStatus": "CLEAN",
+                    "mergeCommit": None,
+                    "statusCheckRollup": [self._check(301, "Fast validation", "fast-validate")],
+                    "workflowRuns": [
+                        self._run(301, "Fast validation", ".github/workflows/fast-validation.yml", workflow_id=300)
+                    ],
+                    "changedFiles": ["tools/development-orchestrator/github_bus.py"],
+                },
+            ),
+            (
+                "skipped_job",
+                self._full_obs(job_overrides={"db-repository-tests": {"conclusion": "SKIPPED"}}),
+            ),
+            (
+                "lookup_failed",
+                self._full_obs(workflowRunLookupFailed=True),
+            ),
+            (
+                "full_ci_passed",
+                self._full_obs(),
+            ),
+        )
+        for label, obs in cases:
+            with self.subTest(case=label):
+                with (
+                    mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+                    mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs),
+                    mock.patch.object(github_bus, "write_activity_log"),
+                    mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+                ):
+                    changed = github_bus.reconcile_candidate_lifecycle(
+                        self._config(), {"tasks": {}}, {"tasks": [dict(base_task)]}, self.REPO
+                    )
+                self.assertFalse(changed, label)
+                run_ai_status.assert_not_called()

@@ -33,7 +33,7 @@
 | 現行 workflow 支援 | 本 repo 目前未設 `labeled` 型別，加上標籤不會造成重複執行（相容） | 本 repo 目前的 `repository-validation.yml` 與 `workbench-browser.yml` 皆未宣告 `workflow_dispatch` |
 | 權限需求 | 既有 `gh pr edit --add-label` / `gh label create` 即可完成 | 需額外 `actions: write` / workflow dispatch 權限 |
 
-**結論**：採用 `ci-full` PR label 作為預設觸發方式（`trigger.method = "label", trigger.label = "ci-full"`）。
+**結論**：採用 `ci-full` PR label 作為預設觸發方式（`trigger.method = "label", trigger.label = "ci-full"`）。若高風險改動需要在核准前手動預先觸發完整檢查，同樣是在該 PR 加上 `ci-full` 標籤（觸發 `pull_request` / `labeled`，測到與 `dev` 合併後的結果）。
 
 ### 單次觸發、重啟不重複與失敗重試（`trigger_candidate_full_ci`）
 
@@ -56,14 +56,33 @@
 
 未綁定 `ai-status.json` 看板任務卡的 PR **不會經過派工器**，且目前 `dev` 沒有分支保護。因此這類 PR 合併前**必須手動對該 PR 與 `dev` 的合併結果執行完整檢查，並確認所有必要工作皆為 `SUCCESS`**，不得只憑快速檢查手動合併。
 
+## 4.5 實機探測與相容性紀錄
+
+1. **PR #543（`e2a98bdebf6e1405e4b2e9d2110ef990dc86811f`）唯讀 `evaluate_full_ci_gate` 探測**：
+   - `Repository validation` run `51984440399`（`event: pull_request`）：`required: true`、`status: running`、`reason: workflow_running`（`db-migration-lifecycle` job `160728161589` `COMPLETED` / `SUCCESS`，`db-repository-tests` `IN_PROGRESS`，`validate` `QUEUED`）。
+   - `Workbench browser`：`required: false`、`status: not_required`、`reason: no_matching_paths`、`checked_files_count: 10`。
+   - 判定結果：`satisfied: false`、`has_active_required_run: true`、`lookup_failed: false`。
+2. **GitHub REST API HTTP 403 rate-limit fail-closed 實機觀察（`2026-12-26T17:47:42Z`）**：
+   - 對 PR #543 呼叫 `candidate_pr_observation` + `evaluate_full_ci_gate` 時遭遇 REST API HTTP 403。
+   - 回傳 `satisfied: false`、`lookup_failed: true`、`reason: workflow_run_lookup_failed`，如預期阻擋合併（fail-closed）。
+3. **PR #542（`d3e61b11fa0f314b1913fe12ede25066a0b6f3a5`，合成 `OPEN` 狀態）現行流程相容性探測**：
+   - `Repository validation` run `51976847574`：`required: true`、`status: success`、`reason: all_required_jobs_succeeded`（3/3 jobs `SUCCESS`）。
+   - `Workbench browser` run `51976847579`：`required: true`、`matched_files: [".github/workflows/workbench-browser.yml"]`、`status: success`、`reason: all_required_jobs_succeeded`（2/2 jobs `SUCCESS`）。
+   - PR 合併檢出 SHA：`31dd34d086d1b5abbe41d313549e70f15ca6b797` vs PR head SHA：`d3e61b11fa0f314b1913fe12ede25066a0b6f3a5`。
+   - 判定結果：`satisfied: true`、`reason: all_required_workflows_succeeded`。
+4. **PR #543 實機 `ci-full` label 觸發相容性探測**：
+   - `gh pr edit 543 --repo ajoe734/travel-ai-platform --add-label ci-full` 成功掛上 `ci-full` 標籤（`color: 0e8a16`）。
+   - 查詢 `actions/runs?head_sha=e2a98bdebf6e1405e4b2e9d2110ef990dc86811f` 仍僅有原本的 run `51984440399`，未重複觸發新執行（與現行 `on: pull_request:` 未宣告 `labeled` 相容）。
+   - 測試後以 `gh pr edit 543 --repo ajoe734/travel-ai-platform --remove-label ci-full` 清除標籤，確認 `labels: []`。
+
 ## 5. §0.7 驗證證據表
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| 只過快速檢查／沒觸發／略過／neutral／取消／缺工作／版本或事件或 PR 不符／查詢失敗都不會合併 | `tools/development-orchestrator/github_bus.py` (`evaluate_full_ci_gate`, `reconcile_candidate_lifecycle`, `request_candidate_auto_merge`)、`tools/development-orchestrator/test_github_bus.py` (`FullCiGateAndTriggerTests`) | 舊版（`42bd8fa5`）：`Ran 10 tests` → `FAILED (failures=19, errors=2)` (exit 1) → 修正版：10/10 通過 (exit 0) | `env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools/development-orchestrator python3 -m unittest test_github_bus.FullCiGateAndTriggerTests -v` | 待 Step 6.3 填入最終 candidate SHA |
-| 核准後同一 SHA 只觸發一次、重啟不重複、沿用既有成功、失敗退避重試與紀錄 | `tools/development-orchestrator/github_bus.py` (`trigger_candidate_full_ci`, `save_bus_state`, `_record_full_ci_trigger_retry`)、`test_github_bus.py` | 含重啟重載、stale label 移除重加、缺 label 建立、失敗退避重試與 `candidate_full_ci_reused` 測試全數通過 | `env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools/development-orchestrator python3 -m unittest discover -s tools/development-orchestrator -p 'test_*.py' -q` → `Ran 1387 tests in 36.482s - OK` (exit 0) | 實機 workflow 的 `labeled` 觸發由後續 `CI-FAST-THEN-FULL-20261227` 驗證 |
-| 核准後推新版本使核准與舊完整檢查失效 | `tools/development-orchestrator/test_github_bus.py` (`test_full_lifecycle_repush_invalidates_old_approval_and_full_ci`)、`test_ai_status.py` (`test_new_handoff_or_head_drift_after_approval_invalidates_review_and_full_ci`) | 完整流程驗證 v1 核准後推 v2 會阻擋合併與觸發，重新 handoff 清除 `reviewed_sha`/`ci_*`；通過 | 同上 `Ran 1387 tests - OK` (exit 0) | 無 |
-| 交審與核准不需等待完整檢查且規則與提示一致 | `tools/development-orchestrator/templates/wakeup.txt`, `templates/github_review_pr.md`, `AI_COLLABORATION_GUIDE.md`, `SUPERVISOR_OPERATING_MODEL.md`, `test_ai_status.py`, `test_supervisor.py` | `handoff`/`approve` 在無 CI/`queued`/`running` 狀態皆成功；`review_ready_dispatch` 不等待 `ci_status`；prompt 文案一致性測試與 `validate_repository.py` 通過 | `Ran 1387 tests - OK`、`Ran 115 tests - OK`、`python3 scripts/validate_repository.py`（12 原檔、1576 連結、5 JS，exit 0）、`python3 scripts/check_secret_hygiene.py`（exit 0） | 無 |
-| 與現行流程相容並附實際執行紀錄 | 本 PR 的 GitHub Actions `Repository validation` 實際執行、`evaluate_full_ci_gate` 唯讀 probe、本 PR 實測 `ci-full` label 觸發探測 | 待 Step 6.2 補齊 PR URL、run ID、實際檢出 SHA、PR head SHA 與 `Workbench browser` `not_required` 紀錄 | 待 Step 6.2 補齊 | `dev` 尚未啟用分支保護（已知限制） |
-| 派工器既有測試全數通過且未放寬斷言 | `test_github_bus.py`（僅補齊 4 個既有 test mock 的完整 CI fixture；`test_supervisor.py` 僅補齊還原 head 合併測試的完整 CI fixture 與 `/actions/runs?` mock，斷言未放寬） | 全套 orchestrator + control-plane 通過 | `Ran 1387 tests in 36.482s - OK` (exit 0)；`control_plane/tests`: `Ran 115 tests in 1.225s - OK` (exit 0) | 無 |
-| 由不同模型家族對同一 SHA 獨立審查且完整 CI 通過 | Owner: `Antigravity`；Reviewer: `Codex` | 待 handoff 後由 `Codex` 獨立審查與 GitHub Actions 完成 | 待交接 | 待審查與 CI |
+| 只過快速檢查／沒觸發／略過／neutral／取消／缺工作／版本或事件或 PR 不符／查詢失敗都不會合併 | `tools/development-orchestrator/github_bus.py` (`evaluate_full_ci_gate`, `reconcile_candidate_lifecycle`, `request_candidate_auto_merge`)、`tools/development-orchestrator/test_github_bus.py` (`FullCiGateAndTriggerTests`) | 舊版（`42bd8fa5`）：`FAILED (failures=19, errors=2)` (exit 1) → 修正版：19/19 通過 (exit 0) | `env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools/development-orchestrator python3 -m unittest test_github_bus.FullCiGateAndTriggerTests -v` (exit 0) | 無 |
+| 核准後同一 SHA 只觸發一次、重啟不重複、沿用既有成功、失敗退避重試與紀錄 | `tools/development-orchestrator/github_bus.py` (`trigger_candidate_full_ci`, `save_bus_state`, `_record_full_ci_trigger_retry`)、`test_github_bus.py` | 含重啟重載、stale label 移除重加、缺 label 建立、失敗退避重試、`candidate_full_ci_reused` 及已核准失敗後不自動恢復測試全數通過 | `env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=tools/development-orchestrator python3 -m unittest discover -s tools/development-orchestrator -p 'test_*.py' -q` → `Ran 1388 tests - OK` (exit 0) | 實機 workflow 的 `labeled` 觸發由後續 `CI-FAST-THEN-FULL-20261227` 驗證 |
+| 核准後推新版本使核准與舊完整檢查失效 | `tools/development-orchestrator/test_github_bus.py` (`test_full_lifecycle_repush_invalidates_old_approval_and_full_ci`, `test_approved_candidate_ci_failure_is_not_auto_recovered`)、`test_ai_status.py` (`test_new_handoff_or_head_drift_after_approval_invalidates_review_and_full_ci`) | 完整流程驗證 v1 核准後推 v2 阻擋合併與觸發、重新 handoff 清除 `reviewed_sha`/`ci_*`；已核准失敗候選（`reviewed_sha` 已設）確認 `awaiting_ci_recovery` 為 `False` 且不會被自動恢復；通過 | 同上 `Ran 1388 tests - OK` (exit 0) | 無 |
+| 交審與核准不需等待完整檢查且規則與提示一致 | `tools/development-orchestrator/templates/wakeup.txt`, `templates/github_review_pr.md`, `AI_COLLABORATION_GUIDE.md`, `SUPERVISOR_OPERATING_MODEL.md`, `test_ai_status.py`, `test_supervisor.py` | `handoff`/`approve` 在無 CI/`queued`/`running` 狀態皆成功；`review_ready_dispatch` 不等待 `ci_status`；prompt 文案一致性測試與 `validate_repository.py` 通過 | `Ran 1388 tests - OK`、`Ran 115 tests - OK`、`python3 scripts/validate_repository.py`（12 原檔、1576 連結、5 JS，exit 0）、`python3 scripts/check_secret_hygiene.py`（exit 0） | 無 |
+| 與現行流程相容並附實際執行紀錄 | §4.5 實機紀錄：PR #543 `evaluate_full_ci_gate` + HTTP 403 fail-closed + `ci-full` label 不重複觸發、PR #542 合成 `OPEN` 相容探測（run `51976847574` / `51976847579`） | 實機探測全部符合預期：`not_required` 明確記錄、HTTP 403 fail-closed、PR #542 5/5 通過、`ci-full` label 未重複觸發 | 見 §4.5 | `dev` 尚未啟用分支保護（已知限制）；最終 candidate SHA 的 hosted `Repository validation` 交審時為 pending，由 GitHub bus 收錄 |
+| 派工器既有測試全數通過且未放寬斷言 | `test_github_bus.py`（補齊 4 個既有 test mock 的完整 CI fixture 並新增 `test_approved_candidate_ci_failure_is_not_auto_recovered`）、`test_supervisor.py`（補齊還原 head 合併測試的完整 CI fixture 與 `/actions/runs?` mock，斷言未放寬） | 全套 orchestrator + control-plane 通過 | `Ran 1388 tests - OK` (exit 0)；`control_plane/tests`: `Ran 115 tests - OK` (exit 0) | 無 |
+| 由不同模型家族對同一 SHA 獨立審查且完整 CI 通過 | Owner: `Antigravity`；Reviewer: `Codex` | 交接給 `Codex` 獨立審查；最終 candidate SHA 的 hosted CI pending，依規則交審不等待完整檢查 | PR #543 | 待 `Codex` 審查與 GitHub bus 收錄最終 SHA 完整 CI |
