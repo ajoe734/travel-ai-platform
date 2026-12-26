@@ -2467,3 +2467,193 @@ def test_shared_customer_service_scope_and_builtin_shared_transaction_binding(mo
     ):
         assert evaluate(valid_cs_item, bad_policy, None)["state"] == "BLOCKED"
 
+
+def test_source_applicability_autoload_and_shared_late_source_merge():
+    """Codex R6-1 & R6-2 regression: START 自動載入來源業態篩選與共用後補 SOURCE 合併至所有適用草案。"""
+    # --- R6-1: START 省略 sources 時僅自動載入共用與本次服務適用來源；明示不適用來源仍拒絕 ---
+    scope = Scope("shop", "shop")
+    src_a = _src(scope, "a", fields=("equipment",), vertical="dive")
+    src_b = _src(scope, "b", fields=("rooms",), vertical="lodging")
+    src_shared = _src(scope, "shared-doc", fields=("safety_briefing",))
+    src_c = _src(scope, "c", fields=("pickup",), vertical="transport")
+    registry = [src_a, src_b, src_shared, src_c]
+
+    api_r61 = Onboarding({}, source_resolver=lambda *_: registry)
+    ctx_r61 = _FakeCtx("shop")
+    api_r61.change(ctx_r61, "OTA", 0, "START", services=["dive"])
+    view_r61 = api_r61.resume(ctx_r61, "OTA")
+    assert {x["ref"] for x in view_r61["sources"]} == {"a", "shared-doc"}
+    assert set(view_r61["verticals"]["dive"]["document_fields"]) == {"equipment", "safety_briefing"}
+    assert "rooms" not in view_r61["verticals"]["dive"]["document_fields"]
+    assert "pickup" not in view_r61["verticals"]["dive"]["document_fields"]
+    assert {"equipment", "safety_briefing"} <= set(view_r61["work"])
+    assert "rooms" not in view_r61["work"]
+    assert any(e["evidence_ref"] == "source:a@v1" for e in view_r61["work_basis"]["equipment"])
+    assert any(e["evidence_ref"] == "source:shared-doc@v1" for e in view_r61["work_basis"]["safety_briefing"])
+    all_basis_refs = {e["evidence_ref"] for entries in view_r61["work_basis"].values() for e in entries}
+    assert "source:b@v1" not in all_basis_refs
+    assert "source:c@v1" not in all_basis_refs
+    asked_r61 = {q["field"] for q in view_r61["questions_to_ask"]}
+    assert "equipment" not in asked_r61
+    assert "safety_briefing" not in asked_r61
+    assert "rooms" not in asked_r61
+
+    # 明示不適用來源仍必須拒絕
+    for bad_sources in (
+        ["b"],
+        [{"ref": "b"}],
+        [{"ref": "b", "vertical": "lodging"}],
+        ["a", "b"],
+        [src_b],
+    ):
+        with pytest.raises(ValueError, match="來源業態不適用於目前服務"):
+            api_r61.change(_FakeCtx("shop"), "OTA", 0, "START", services=["dive"], sources=bad_sources)
+
+    with pytest.raises(ValueError, match="來源業態與已登記設定不符"):
+        api_r61.change(_FakeCtx("shop"), "OTA", 0, "START", services=["dive"], sources=[{"ref": "b", "vertical": "dive"}])
+
+    for bad_late in ("b", {"ref": "b"}):
+        with pytest.raises(ValueError, match="來源業態不適用於目前服務"):
+            api_r61.change(ctx_r61, "OTA", 1, "SOURCE", source=bad_late)
+
+    # 混合服務自動載入 a、b、shared-doc，跳過 c；dive 草案不混入 lodging 專屬欄位 rooms
+    ctx_mix = _FakeCtx("shop")
+    api_r61.change(ctx_mix, "OTA", 0, "START", services=["dive", "lodging"])
+    view_mix = api_r61.resume(ctx_mix, "OTA")
+    assert {x["ref"] for x in view_mix["sources"]} == {"a", "b", "shared-doc"}
+    assert set(view_mix["verticals"]["dive"]["document_fields"]) == {"equipment", "safety_briefing"}
+    assert "rooms" not in view_mix["verticals"]["dive"]["document_fields"]
+
+    # --- R6-2: 共用後補 SOURCE 應與 START 一致合併至各適用權威 DRAFT 並升版、保留依據 ---
+    guide = _src(scope, "guide", fields=("equipment",))
+    dive_note = _src(scope, "dive-note", fields=("safety_briefing",), vertical="dive")
+    shared_opt = _src(scope, "shared-opt", fields=("gear_list",))
+    reg_r62 = [guide, dive_note, shared_opt]
+    api_r62 = Onboarding({}, source_resolver=lambda *_: reg_r62)
+
+    # 對照組：START 帶入 guide
+    ctx_start = _FakeCtx("shop")
+    api_r62.change(ctx_start, "OTA", 0, "START", services=["dive", "kayak"], sources=["guide"])
+    v_start = api_r62.resume(ctx_start, "OTA")
+    for vk in ("dive", "kayak"):
+        assert v_start["verticals"][vk]["version"] == "v1"
+        assert v_start["verticals"][vk]["document_fields"] == ["equipment"]
+    assert "equipment" in v_start["work"]
+    assert any(e["evidence_ref"] == "source:guide@v1" for e in v_start["work_basis"]["equipment"])
+
+    # 主案例：START 省略 guide 後再 SOURCE 補進共用文件，兩份 DRAFT 皆升版至 v2 並保留依據
+    ctx_late = _FakeCtx("shop")
+    api_r62.change(ctx_late, "OTA", 0, "START", services=["dive", "kayak"], sources=[])
+    api_r62.change(ctx_late, "OTA", 1, "SOURCE", source="guide")
+    v_late = api_r62.resume(ctx_late, "OTA")
+    assert [x["ref"] for x in v_late["sources"]] == ["guide"]
+    for vk in ("dive", "kayak"):
+        assert v_late["verticals"][vk]["version"] == "v2"
+        assert v_late["verticals"][vk]["document_fields"] == ["equipment"]
+        assert any(
+            b["field"] == "equipment" and b["evidence_ref"] == "source:guide@v1"
+            for b in v_late["verticals"][vk]["basis"]
+        )
+    assert "equipment" in v_late["work"]
+    assert any(e["evidence_ref"] == "source:guide@v1" for e in v_late["work_basis"]["equipment"])
+    assert "equipment" not in {q["field"] for q in v_late["questions_to_ask"]}
+
+    # 重送相同共用 SOURCE 為冪等（維持 v2）
+    api_r62.change(ctx_late, "OTA", 2, "SOURCE", source="guide")
+    v_idem = api_r62.resume(ctx_late, "OTA")
+    assert v_idem["verticals"]["dive"]["version"] == "v2"
+    assert v_idem["verticals"]["kayak"]["version"] == "v2"
+
+    # 跨渠道權威合併：A 渠道先對 dive 新增 safety_briefing (v2)，B 渠道再送共用 guide -> dive v3 同時保留兩者，kayak v2 含 equipment
+    conn_xch = _InMemoryConn()
+    ctx_xch = _FakeCtx("shop", conn=conn_xch)
+    api_xch = Onboarding(
+        {},
+        source_resolver=lambda _ctx, ch: [
+            _src(scope, "guide", fields=("equipment",), channel=ch),
+            _src(scope, "dive-note", fields=("safety_briefing",), vertical="dive", channel=ch),
+        ],
+    )
+    api_xch.change(ctx_xch, "OTA", 0, "START", services=["dive", "kayak"], sources=[])
+    api_xch.change(ctx_xch, "DIRECT", 0, "START", services=["dive", "kayak"], sources=[])
+    api_xch.change(ctx_xch, "OTA", 1, "SOURCE", source="dive-note")
+    api_xch.change(ctx_xch, "DIRECT", 1, "SOURCE", source="guide")
+    v_xch = api_xch.resume(ctx_xch, "DIRECT")
+    assert v_xch["verticals"]["dive"]["version"] == "v3"
+    assert set(v_xch["verticals"]["dive"]["document_fields"]) == {"safety_briefing", "equipment"}
+    assert v_xch["verticals"]["kayak"]["version"] == "v2"
+    assert v_xch["verticals"]["kayak"]["document_fields"] == ["equipment"]
+
+    # 明綁單一業態來源（預綁與 JSON 傳入 vertical）只更新指定業態
+    ctx_bound = _FakeCtx("shop")
+    api_r62.change(ctx_bound, "OTA", 0, "START", services=["dive", "kayak"], sources=[])
+    api_r62.change(ctx_bound, "OTA", 1, "SOURCE", source="dive-note")
+    api_r62.change(ctx_bound, "OTA", 2, "SOURCE", source={"ref": "shared-opt", "vertical": "dive"})
+    v_bound = api_r62.resume(ctx_bound, "OTA")
+    assert v_bound["verticals"]["dive"]["version"] == "v3"
+    assert set(v_bound["verticals"]["dive"]["document_fields"]) == {"safety_briefing", "gear_list"}
+    assert v_bound["verticals"]["kayak"]["version"] == "v1"
+    assert v_bound["verticals"]["kayak"]["document_fields"] == []
+
+    # CONFIRMED 設定不受共用後補 SOURCE 變更，僅更新仍為 DRAFT 的適用業態
+    ctx_conf = _FakeCtx("shop")
+    api_r62.change(ctx_conf, "OTA", 0, "START", services=["dive", "kayak"], sources=[])
+    api_r62.change(ctx_conf, "OTA", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api_r62.change(ctx_conf, "OTA", 2, "SOURCE", source="guide")
+    v_conf = api_r62.resume(ctx_conf, "OTA")
+    assert v_conf["verticals"]["dive"]["status"] == "CONFIRMED"
+    assert v_conf["verticals"]["dive"]["version"] == "v2"
+    assert v_conf["verticals"]["dive"]["document_fields"] == []
+    assert v_conf["verticals"]["kayak"]["status"] == "DRAFT"
+    assert v_conf["verticals"]["kayak"]["version"] == "v2"
+    assert v_conf["verticals"]["kayak"]["document_fields"] == ["equipment"]
+    assert any(
+        b["field"] == "equipment" and b["evidence_ref"] == "source:guide@v1"
+        for b in v_conf["verticals"]["kayak"]["basis"]
+    )
+
+    # 共用交易仍須唯一綁定（booking 與 payment）
+    tx_tenant = "shop-tx"
+    tx_scope = Scope(tx_tenant, tx_tenant)
+    tx_conn = _InMemoryConn()
+    tx_conn.accounts.add((tx_tenant, "acc-exp", "OTA"))
+    tx_conn.accounts.add((tx_tenant, "acc-pay", "OTA"))
+    tx_ctx = _FakeCtx(tx_tenant, conn=tx_conn)
+    tx_api = Onboarding({
+        "acc-exp": ExperienceReservationMock({}, account=MockAccount(tx_tenant, "acc-exp", AT)),
+        "acc-pay": PaymentMock(MockAccount(tx_tenant, "acc-pay", AT)),
+    })
+    tx_api.change(tx_ctx, "OTA", 0, "START", services=["dive", "kayak"], work=["booking", "payment"])
+    tx_api.change(tx_ctx, "OTA", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    tx_api.change(tx_ctx, "OTA", 2, "CONFIRM_VERTICAL", vertical="kayak", capacity_model="TIMESLOT")
+    tx_api.change(tx_ctx, "OTA", 3, "SOURCE", source=_src(tx_scope, "acc-exp", operations=("booking",)))
+    tx_api.change(tx_ctx, "OTA", 4, "SOURCE", source=_src(tx_scope, "acc-pay", operations=("payment",)))
+    tx_view = tx_api.resume(tx_ctx, "OTA")
+    for op_key in ("booking.create", "payment.capture"):
+        row = tx_view["operations"][op_key]
+        assert row["state"] == "BLOCKED"
+        assert "MISSING_VERTICAL_BINDING" in row["gaps"]
+        assert row["next_step"] == "BIND_VERTICAL_SERVICE"
+        with pytest.raises(ValueError, match="明確綁定適用業態"):
+            tx_api.change(tx_ctx, "OTA", 5, "POLICY", operation=op_key, expires_at="2030-01-01T00:00:00Z")
+        with pytest.raises(PermissionError):
+            tx_api.change(tx_ctx, "OTA", 5, "ENABLE", operation=op_key)
+
+    # 明確綁定單一業態 dive 後即可簽發政策並啟用
+    tx_api.change(
+        tx_ctx, "OTA", 5, "SOURCE",
+        source=_src(tx_scope, "acc-exp", operations=("booking",), vertical="dive"),
+    )
+    tx_api.change(
+        tx_ctx, "OTA", 6, "SOURCE",
+        source=_src(tx_scope, "acc-pay", operations=("payment",), vertical="dive"),
+    )
+    tx_api.change(tx_ctx, "OTA", 7, "POLICY", operation="booking.create", expires_at="2030-01-01T00:00:00Z")
+    tx_api.change(tx_ctx, "OTA", 8, "ENABLE", operation="booking.create")
+    tx_api.change(tx_ctx, "OTA", 9, "POLICY", operation="payment.capture", expires_at="2030-01-01T00:00:00Z")
+    tx_api.change(tx_ctx, "OTA", 10, "ENABLE", operation="payment.capture")
+    tx_final = tx_api.resume(tx_ctx, "OTA")
+    assert tx_final["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+    assert tx_final["operations"]["payment.capture"]["state"] == "ACTIVE_SIMULATION"
+
+

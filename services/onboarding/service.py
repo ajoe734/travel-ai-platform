@@ -234,6 +234,10 @@ def _resolve_source_input(ctx, channel, raw, *, registry, connectors, allowed_se
             raise ValueError("來源業態與已登記設定不符")
         if authoritative.vertical is None:
             authoritative = replace(authoritative, vertical=requested_vertical)
+    if (allowed_services is not None
+            and authoritative.vertical is not None
+            and authoritative.vertical not in allowed_services):
+        raise ValueError("來源業態不適用於目前服務")
     return authoritative
 
 
@@ -988,7 +992,10 @@ class Onboarding:
                         for raw in raw_sources
                     )
                 else:
-                    initial_sources = tuple(registry.values())
+                    initial_sources = tuple(
+                        src for src in registry.values()
+                        if src.vertical is None or src.vertical in services
+                    )
                 supplied_map = {}
                 for raw_cfg in supplied_raw:
                     cfg = _parse_supplied_vertical_config(raw_cfg, scope)
@@ -1137,10 +1144,8 @@ class Onboarding:
                     authoritative_drafts.append((vc, latest_ver, latest_cfg))
             if source.vertical is not None:
                 target_drafts = [item for item in authoritative_drafts if item[0].name == source.vertical]
-            elif len(authoritative_drafts) == 1:
-                target_drafts = authoritative_drafts
             else:
-                target_drafts = []
+                target_drafts = authoritative_drafts
             if source.operations:
                 _account(ctx, channel, source.ref)
             old = next((s for s in p.sources if s.ref == source.ref), None)
