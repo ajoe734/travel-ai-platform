@@ -97,14 +97,17 @@ reviewer 唯讀核對候選。這些要求是既有流程的工作規則，不�
 | 原 finding 編號或觸發情境／既有 acceptance key | 路徑、symbol、正式契約 | 舊／新 SHA 的實際結果；文件核對可標不適用 | 本機結果或 hosted run／job／artifact；pass／fail／skip 分列 | 所需環境或外部交付；不填假通過 |
 
 - owner 核對本機完整 SHA、已推送遠端分支與 PR head 一致後，才以既有 `handoff`
-  鎖候選。候選交審後保持不變；後續修正須走原退修／新候選流程，保留發布歷史。
-- 已啟動且屬本輪必要檢查的結果須讀完再交接；由 handoff 才觸發的 hosted CI
-  可列 pending，由原 GitHub bus 收錄結果，不建立相互等待的前置條件。
-  CI 與 reviewer 最終結論須對應該候選；merge SHA 另記，不能冒充 candidate SHA。
-- reviewer 逐項核對實際差異與證據，包含前輪已修項的回歸，並對新候選重新確認
-  finding 是否仍存在。任務摘要、worker 終端 SUCCESS、commit 數量或舊 SHA 的綠燈
-  都不是完成證據。報告任務則核對指定絕對路徑、內容 hash 及 handoff generation，
-  沿既有 noncanonical lifecycle，不製造空 commit／PR。
+  鎖候選。快速檢查通過即可交審，不必等待完整檢查；候選交審後保持不變，
+  後續修正須走原退修／新候選流程，保留發布歷史。
+- 本輪啟動的本機與快速檢查結果須讀完再交接；核准後才觸發的完整檢查可列
+  pending，由派工器在核准後對同一 SHA 觸發並由原 GitHub bus 收錄結果，不建立
+  相互等待的前置條件。CI 與 reviewer 最終結論須對應該候選；merge SHA 另記，
+  不能冒充 candidate SHA。
+- reviewer 逐項核對實際差異與證據（包含前輪已修項的回歸），不需等待完整檢查
+  即可核准；核准後若完整檢查失敗，任務退回 owner 修正並重新交審。任務摘要、
+  worker 終端 SUCCESS、commit 數量或舊 SHA 的綠燈都不是完成證據。報告任務則
+  核對指定絕對路徑、內容 hash 及 handoff generation，沿既有 noncanonical
+  lifecycle，不製造空 commit／PR。
 
 ### 同一缺陷連續兩輪退修
 
@@ -167,9 +170,14 @@ because its specifications and task packets are already accepted.
 - Follow the single [candidate lifecycle](tools/development-orchestrator/skills/candidate-lifecycle.md):
   `backlog/todo -> in_progress -> review -> integrating -> acceptance -> done`.
 - The owner verifies and pushes the task commit, then supplies the full `CANDIDATE_SHA`,
-  `CANDIDATE_BRANCH` and PR reference to `handoff`.
+  `CANDIDATE_BRANCH` and PR reference to `handoff` once fast checks pass (do not wait for full CI).
 - Commit body trailers: `LLM-Agent: <lane>`, `Task-ID: <task-id>`, `Reviewer: <reviewer>`.
-- The reviewer approves that exact `REVIEWED_SHA` without editing the candidate.
+- The reviewer approves that exact `REVIEWED_SHA` without editing the candidate and without waiting for full CI.
+- After same-SHA approval, the GitHub bus triggers full CI once (label `ci-full`) for the locked SHA.
+  Auto-merge requires every required full-CI workflow and job to complete with `SUCCESS` for that exact SHA;
+  skipped, neutral, cancelled, missing, mismatched, or lookup-failed results never merge.
+- If full CI fails after approval, the task returns to `in_progress` for its owner to fix, push a new SHA,
+  and re-handoff (which invalidates the prior approval and full-CI result and requires fresh review).
 - The GitHub bus records matching candidate CI and merge. Never call `done` directly.
 
 ### Repository validation 與 Workbench browser 的觸發
@@ -177,6 +185,13 @@ because its specifications and task packets are already accepted.
 - 功能分支只由 PR 觸發，只推送分支不會有 CI。交接前需要 hosted 結果時，先開草稿 PR：
   `gh pr create --draft --base dev`。草稿 PR 跑同一套檢查。
   Workbench browser 另須符合流程檔的 `paths`。PR 與 base 有衝突時 GitHub 不會執行，先解衝突。
+- 審查前快速檢查通過即可交審，審查者不需等待完整檢查即可核准。核准後由派工器對該 SHA 加上 `ci-full`
+  標籤觸發一次完整檢查（同一 SHA 重啟或重複輪詢不會重複觸發；已有同 SHA 完整成功結果時直接沿用）。
+- 完整檢查合併門檻由 `tools/development-orchestrator/github_bus.py` 的明確清單把關：
+  `Repository validation`（`validate`、`db-migration-lifecycle`、`db-repository-tests`）與符合 `paths` 時的
+  `Workbench browser`（`workbench-browser`、`workbench-api-browser`）全部須為 `COMPLETED` + `SUCCESS`。
+  只過快速檢查、略過、neutral、取消、缺工作、事件或版本不符、或查詢失敗時都不會合併。
+- 未綁定看板任務卡的 PR 不會經過派工器，且 `dev` 沒有分支保護；合併前必須手動對該 PR 與 `dev` 的合併結果執行完整檢查並確認全數 `SUCCESS`，不得只憑快速檢查手動合併。
 - 同一 PR 推送新版本會取消舊版本的執行。不要重跑舊版本，它會反過來取消目前版本。
 - dev 與 main 的每個 push 都各自跑完，不會互相取消。Workbench browser 同樣只看 `paths`。
 - PR 執行測的是分支與 base 合併後的提交，GitHub 的 `head_sha` 仍是分支 head。引用時寫「PR 合併結果」，

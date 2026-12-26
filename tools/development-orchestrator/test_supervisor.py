@@ -3041,6 +3041,8 @@ class CandidateDriftDispatchTests(unittest.TestCase):
                         "docs/verification/oss/FV1-REUSE.md", "tests/full_v1/inventory/test_inventory.py")]}
         if "/reviews?" in args[-1]:
             return getattr(self, "reviews", [])
+        if args[0] == "api" and "/actions/runs?" in args[1]:
+            return [{"workflow_runs": self.obs.get("workflowRuns", [])}]
         self.fail(args)
 
     def tick(self):
@@ -3256,6 +3258,20 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         with mock.patch.dict(self.task, write_scopes=["other"]):
             self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
         self.obs["headRefOid"] = self.old
+        run_url = f"https://github.com/{self.repo}/actions/runs/777"
+        self.obs["changedFiles"] = ["docs/verification/oss/FV1-REUSE.md"]
+        self.obs["workflowRuns"] = [{
+            "id": 777, "workflow_id": 100, "name": "Repository validation",
+            "path": ".github/workflows/repository-validation.yml", "event": "pull_request",
+            "head_branch": self.task["candidate_branch"], "head_sha": self.old,
+            "pull_requests": [{"number": 24}], "created_at": "2026-12-27T01:00:00Z",
+            "status": "completed", "conclusion": "success", "html_url": run_url,
+        }]
+        self.obs["statusCheckRollup"] = [
+            {"workflowName": "Repository validation", "name": job, "status": "COMPLETED",
+             "conclusion": "SUCCESS", "startedAt": "2026-12-27T01:00:05Z", "detailsUrl": f"{run_url}/job/{i}"}
+            for i, job in enumerate(("validate", "db-migration-lifecycle", "db-repository-tests"), 1)
+        ]
         with (mock.patch.object(self.bus, "integrates_cleanly_with_dev", return_value=(True, "")),
               mock.patch.object(self.bus, "run_gh") as gh):
             self.tick()
@@ -5837,6 +5853,68 @@ class AntigravityLanePreferenceTests(EvidenceOutputIsolation, unittest.TestCase)
         self.assertIsNotNone(released_plan)
         self.assertEqual(released_plan["claim_agent"], "Antigravity")
         self.assertEqual(released_plan["new_owner"], "Antigravity")
+
+
+class FullCiPromptAndReviewDispatchTests(unittest.TestCase):
+    def test_review_dispatch_does_not_wait_for_ci_success(self) -> None:
+        from control_plane.domain.dispatch_policy import ReadyDispatchPolicy, resolve_dispatch_target
+
+        task = {
+            "id": "REVIEW-NO-WAIT",
+            "status": "review",
+            "owner": "Antigravity",
+            "reviewer": "Codex",
+            "candidate_sha": "a" * 40,
+            "candidate_branch": "antigravity/review-no-wait",
+            "ci_status": "queued",
+            "mutates_canonical": True,
+        }
+        decision = resolve_dispatch_target(
+            task,
+            {"REVIEW-NO-WAIT": task},
+            policy=ReadyDispatchPolicy(),
+        )
+        self.assertIsNotNone(decision)
+        self.assertEqual(decision.task_id, "REVIEW-NO-WAIT")
+        self.assertEqual(decision.target_agent, "Codex")
+        self.assertEqual(decision.reason.value, "review_ready_dispatch")
+
+    def test_wakeup_prompt_aligns_fast_handoff_and_post_approval_full_ci(self) -> None:
+        import watch_events
+
+        config = {
+            "agents": {
+                "antigravity": {
+                    "id": "antigravity",
+                    "display_name": "Antigravity",
+                    "provider": "antigravity",
+                    "wake_template": "tools/development-orchestrator/templates/wakeup.txt",
+                },
+                "codex": {
+                    "id": "codex",
+                    "display_name": "Codex",
+                    "provider": "codex",
+                    "wake_template": "tools/development-orchestrator/templates/wakeup.txt",
+                },
+            },
+            "branch_strategy": {"tracks": {"backend": "dev"}, "default_track": "backend"},
+        }
+        owner_event = {
+            "task_id": "FULL-CI-PROMPT-001",
+            "reason": "owned_in_progress_dispatch",
+            "task": {"id": "FULL-CI-PROMPT-001", "mutates_canonical": True},
+        }
+        reviewer_event = {
+            "task_id": "FULL-CI-PROMPT-001",
+            "reason": "review_ready_dispatch",
+            "task": {"id": "FULL-CI-PROMPT-001", "mutates_canonical": True, "candidate_sha": "a" * 40},
+        }
+        with mock.patch.object(watch_events, "selected_shared_files", return_value=[]):
+            owner_msg = watch_events.render_wakeup_message(config, owner_event, "antigravity")
+            reviewer_msg = watch_events.render_wakeup_message(config, reviewer_event, "codex")
+        self.assertIn("不必等待完整檢查", owner_msg)
+        self.assertIn("不需等待完整檢查", reviewer_msg)
+        self.assertIn("完整檢查失敗時會退回 owner", reviewer_msg)
 
 
 if __name__ == "__main__":

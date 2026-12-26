@@ -122,6 +122,55 @@
     "auto_merge": {
       "enabled": true
     },
+    "full_ci_gate": {
+      "enabled": true,
+      "trigger": {
+        "enabled": true,
+        "method": "label",
+        "label": "ci-full",
+        "retry_backoff_seconds": [30, 60, 120, 300]
+      },
+      "workflows": [
+        {
+          "workflow": "Repository validation",
+          "path": ".github/workflows/repository-validation.yml",
+          "allowed_events": ["pull_request"],
+          "required_jobs": [
+            "validate",
+            "db-migration-lifecycle",
+            "db-repository-tests"
+          ],
+          "required": true
+        },
+        {
+          "workflow": "Workbench browser",
+          "path": ".github/workflows/workbench-browser.yml",
+          "allowed_events": ["pull_request"],
+          "required_jobs": [
+            "workbench-browser",
+            "workbench-api-browser"
+          ],
+          "required": false,
+          "paths": [
+            "clients/full_v1/**",
+            "tests/full_v1_browser/**",
+            ".github/workflows/workbench-browser.yml",
+            "services/**",
+            "scripts/run_full_v1.py",
+            "db/**",
+            "connectors/**",
+            "specs/full_v1/shared/**",
+            "tests/db/conftest.py",
+            "tests/db/full_v1_acceptance/test_transfer_attempt_http.py",
+            "tests/db/full_v1_application/test_thread_http.py",
+            "tests/db/full_v1_conversations/test_text_channels_pg.py",
+            "tests/db/full_v1_execution/test_thread_lease.py",
+            "tests/db/full_v1_schema/test_thread.py",
+            "tests/db/full_v1_voice/test_travel_gateway_pg.py"
+          ]
+        }
+      ]
+    },
     "close_resolved_issues": true,
     "labels": {
       "review": ["pantheon-bus", "pantheon-review"],
