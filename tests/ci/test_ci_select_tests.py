@@ -275,6 +275,149 @@ def test_dynamic_import_and_unknown_directory_are_always_selected(repo):
     assert repo.chosen("docs/guide.md") == {"test_plugin.py", "test_walk.py"}
 
 
+def reader(repo, body, head="import glob, importlib, os, subprocess, sys\nfrom pathlib import Path\nimport pytest\n"):
+    """新增一個只在測試函式內讀取的測試檔。該檔執行期間才讀，收集階段的對照看不到。"""
+    repo.write("tests/test_reader.py", f"{head}\ndef test_reader():\n    {body}\n")
+    repo.base = repo.commit()
+
+
+@pytest.mark.parametrize("body", [
+    'assert all(p.read_text() for p in Path(".").rglob("*.md"))',
+    'assert all(open(p).read() for p in glob.glob("**/*.md", recursive=True))',
+    'assert list(Path("./docs/..").rglob("*.md"))',
+    'assert list(Path("docs").glob("../*/*.md"))',
+    'assert glob.glob("*/guide.md")',
+    'assert glob.glob("*.md", root_dir="docs")',
+    'assert list(glob.iglob("**/*.md", recursive=True))',
+    'assert glob.glob(os.path.join(os.path.dirname(__file__), "..", "**", "*.md"), recursive=True)',
+    'assert glob.glob(str(Path(__file__).parents[1] / "**" / "*.md"), recursive=True)',
+    'assert glob.glob(f"{Path(__file__).parents[1]}/**/*.md", recursive=True)',
+    'assert list(os.walk("."))',
+    'assert os.listdir("..")',
+    'assert [list((Path(__file__).parents[1] / name).iterdir()) for name in ("docs",)]',
+    'assert [os.listdir(f"{name}/") for name in ("docs",)]',
+    'assert [p for name in ("docs",) for p in Path(name).iterdir()]',
+])
+def test_listing_from_the_root_or_an_unknown_start_is_always_selected(repo, body):
+    reader(repo, body)
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+    assert "列舉範圍不明的目錄" in repo.plan()["tests"]["tests/test_reader.py"][-1]
+
+
+@pytest.mark.parametrize("body", [
+    'assert list(Path("docs").rglob("*.md"))',
+    'assert glob.glob("docs/*.md")',
+    'assert glob.glob("docs/**/*.md", recursive=True)',
+    'assert glob.glob(str(Path(__file__).parents[1] / "docs" / "*.md"))',
+    'assert glob.glob(os.path.join("docs", "*.md"))',
+    'assert os.listdir(Path("docs", "."))',
+    'assert list(Path("docs/none.txt").parent.iterdir())',
+])
+def test_listing_a_known_directory_selects_only_for_that_directory(repo, body):
+    reader(repo, body)
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+    repo.base = repo.commit()
+    assert repo.chosen("AGENTS.md") == set()
+
+
+@pytest.mark.parametrize("body", [
+    'assert Path("docs", "guide.md").read_text()',
+    'assert Path("docs").joinpath("guide.md").read_text()',
+    'assert Path(Path("docs"), "guide.md").read_text()',
+    'assert Path(Path(__file__).parents[1], "docs", "guide.md").read_text()',
+    'assert Path(*("docs", "guide.md")).read_text()',
+    'assert Path("docs", *["guide.md"]).read_text()',
+    'assert open(os.path.join("docs", "guide.md")).read()',
+    'assert open("/".join(["docs", "guide.md"])).read()',
+    'assert [Path(folder, "guide.md").read_text() for folder in ("docs",)]',
+    'assert [Path(folder, name).read_text() for folder, name in [("docs", "guide.md")]]',
+    'assert [open(f"{folder}/guide.md").read() for folder in ("docs",)]',
+    'assert [open("%s/guide.md" % folder).read() for folder in ("docs",)]',
+    'assert open("{}/guide.md".format("docs")).read()',
+    'assert Path("docs/收據.md").with_name("guide.md").read_text()',
+    'assert Path("docs/guide.txt").with_suffix(".md").read_text()',
+])
+def test_path_built_from_constants_selects_the_reader(repo, body):
+    reader(repo, body)
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+
+
+@pytest.mark.parametrize("body", [
+    'assert [list((Path(top) / "runs").iterdir()) for top in ("docs",)]',
+    'assert [os.listdir(os.path.join(top, "runs")) for top in ("docs",)]',
+    'assert [os.listdir(f"{top}/runs") for top in ("docs",)]',
+    'assert [(Path(top) / "runs" / name).read_text() for top, name in [("docs", "1" + ".txt")]]',
+])
+def test_known_directory_below_an_unknown_start_selects_the_reader(repo, body):
+    repo.write("docs/runs/0.txt", "x\n")
+    reader(repo, body)
+    assert repo.chosen("docs/runs/1.txt") == {"test_reader.py"}
+    repo.base = repo.commit()
+    assert repo.chosen("docs/guide.md") == set()
+
+
+@pytest.mark.parametrize("body", [
+    'command = ["git", "ls-files"]; assert subprocess.check_output(command)',
+    'assert subprocess.check_output("git -c core.quotepath=off ls-files", shell=True)',
+    'assert subprocess.check_output(["git", "ls-files", "docs/", "*.sql"])',
+    'subprocess.run(["node", "clients/list.mjs"], check=True)',
+])
+def test_listing_through_another_program_is_always_selected(repo, body):
+    repo.write("clients/list.mjs", "import fs from 'node:fs';\nfs.readdirSync(process.cwd());\n")
+    reader(repo, body)
+    assert repo.chosen("db/migrations/0001_base.up.sql") == {"test_migrations.py", "test_reader.py"}
+    assert repo.plan()["tests"]["tests/test_reader.py"][-1].startswith("每次都選：")
+
+
+def test_every_reader_is_selected_when_another_test_names_the_file_directly(repo):
+    """不在隔離區的檔案只要有一個直接引用者，就不會落入「查不到引用」的擴測，漏掉其他讀取者便沒有補救。"""
+    schema = "specs/shared/order.schema.json"
+    repo.write("tests/test_tree.py", "from pathlib import Path\n\ndef test_tree():\n"
+                                     "    assert all(p.read_text() for p in Path('.').rglob('*.json'))\n")
+    repo.write("tests/test_glob.py", "import glob\n\ndef test_glob():\n"
+                                     "    assert all(open(p).read() for p in glob.glob('**/*.json', recursive=True))\n")
+    reader(repo, 'assert Path("specs", "shared", "order.schema.json").read_text()')
+    assert repo.chosen(schema) == {"test_schema.py", "test_tree.py", "test_glob.py", "test_reader.py"}
+    assert repo.plan()["tests"]["tests/test_reader.py"] == [f"引用：tests/test_reader.py -> {schema}"]
+    repo.base = repo.commit()
+    assert repo.chosen("docs/收據.md") == {"test_receipt.py", "test_tree.py", "test_glob.py"}
+
+
+@pytest.mark.parametrize("body", [
+    'assert importlib.import_module("helper").VALUE',
+    'assert __import__("helper").VALUE',
+    'name = "helper"; assert importlib.import_module(name).VALUE',
+    'load = importlib.import_module; assert load("helper").VALUE',
+    'assert pytest.importorskip("helper").VALUE',
+    'subprocess.run([sys.executable, "-m", "helper"], check=True)',
+    'subprocess.run(f"{sys.executable} -m helper", shell=True, check=True)',
+    'subprocess.run([sys.executable, "-c", "import json, helper"], check=True)',
+    """subprocess.run([sys.executable, "-c", "__import__('helper')"], check=True)""",
+])
+def test_constant_module_name_selects_the_importer(repo, body):
+    repo.write("helper.py", "VALUE = 1\n")
+    repo.write("tests/test_direct.py", "import helper\n\ndef test_direct():\n    assert helper.VALUE\n")
+    reader(repo, body)
+    repo.write("helper.py", "VALUE = 0\n")
+    assert repo.chosen("helper.py") == {"test_direct.py", "test_reader.py"}
+
+
+@pytest.mark.parametrize("body", [
+    'assert [importlib.import_module(name) for name in sys.argv]',
+    'assert [__import__(name) for name in sys.argv]',
+    'assert [pytest.importorskip(name) for name in sys.argv]',
+    'load = importlib.import_module; assert [load(name) for name in sys.argv]',
+    'assert importlib.import_module(".late", package="services.orders").VALUE',
+    'assert __import__("services.orders", fromlist=["late"]).late.VALUE',
+])
+def test_module_name_that_cannot_be_resolved_is_always_selected(repo, body):
+    reader(repo, body)
+    assert "test_reader.py" in repo.chosen("services/orders/late.py")
+    repo.base = repo.commit()
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+    assert "動態載入不明模組" in repo.plan()["tests"]["tests/test_reader.py"][-1]
+
+
 @pytest.mark.parametrize("base", ["f" * 40, "no-such-branch", "", "--output=x"])
 def test_missing_base_runs_everything(repo, base):
     assert_full(ci.plan(repo.root, base, "HEAD"), "取不到")

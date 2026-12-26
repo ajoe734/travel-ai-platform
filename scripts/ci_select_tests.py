@@ -15,15 +15,17 @@ PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-dept
 拒絕執行（退出碼 2，標準輸出空白）：讀不到 Git 版本、head 不是目前檢出的提交、已追蹤檔案有未提交的修改。
 
 影響範圍由靜態引用推得：Python import（含函式內）、套件 __init__.py、模組名稱，以及程式與 JSON 內的路徑字串。
-會列舉不明目錄、以 git 列檔或動態載入不明模組的測試，讀取範圍無法由字串得知，每次都選。
+會列舉儲存庫根目錄或不明目錄、以 git 列檔或動態載入不明模組的測試，讀取範圍無法由字串得知，每次都選。
+前段目錄不明但結尾已知的路徑，視為可能讀取每一個同名檔案或目錄。
 人工讀過原始碼才放寬的引用只有 RUNTIME_LISTINGS 與 TEXT_ONLY 兩張清單。
-執行期才由外部資料組出的路徑仍可能看不到，所以本工具只決定快速檢查跑哪些測試，不取代完整檢查。
+執行期才由外部資料組出的路徑，以及 shell 萬用字元或 find 等外部程式自行走訪的檔案仍可能看不到，所以本工具只決定快速檢查跑哪些測試，不取代完整檢查。
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import itertools
 import json
 import posixpath
 import re
@@ -45,8 +47,10 @@ ISOLATED = ("docs/", "support/unblock/", "tools/development-orchestrator/", "tes
             ".github/")
 
 WILD = "\0"  # 路徑中無法靜態得知的一段
-ENUMERATE = {"glob", "rglob", "iterdir", "walk", "scandir", "listdir"}
-GIT_LISTING = {"ls-files", "ls-tree", "archive"}
+PATHS = ("Path", "PosixPath", "PurePath", "PurePosixPath")
+ENUMERATE = {"glob", "iglob", "rglob", "iterdir", "walk", "fwalk", "scandir", "listdir", "copytree"}
+GIT_LISTING = {"ls-files", "ls-tree", "archive", "grep"}
+LOADERS = {"import_module", "__import__", "importorskip", "run_module"}
 # 逐一讀過原始碼、確認只列舉執行期暫存或證據目錄的運算式。運算式一改就不再相符，回到每次都選。
 RUNTIME_LISTINGS = {
     ("tests/voice_evidence_test.py", "path.parent"),  # bundle(tmp_path) 寫出的清單所在目錄
@@ -135,6 +139,7 @@ class Module:
         self.repo, self.path = repo, path
         self.edges, self.reads, self.opaque = set(), set(), None
         self.named, self.words, self.cases = set(), set(), set()
+        self.called = set()  # 直接呼叫的函式節點，用來分辨 LOADERS 是被呼叫還是被當成值傳走
         text = repo.text(path)
         if path.endswith(".py"):
             tree = ast.parse(text, filename=path)
@@ -155,6 +160,8 @@ class Module:
         elif path.endswith(SCRIPT_SUFFIXES):
             for match in re.finditer(r"'([^'\n]+)'|\"([^\"\n]+)\"|`([^`]+)`", text):
                 self._literal(re.sub(r"\$\{[^}]*\}", WILD, match[1] or match[2] or match[3]))
+            if listing := re.search(r"\b(?:readdir|opendir|glob)(?:Sync)?\(|\bls-files\b|\bfind\s+[./$\"]", text):
+                self.opaque = f"{path}:{text.count(chr(10), 0, listing.start()) + 1} 列舉範圍不明的目錄"
         self.edges.discard(path)
         self.reads -= self.edges | {path}
 
@@ -212,7 +219,7 @@ class Module:
             return up(self._value(node.value.value, seen), node.slice.value + 1)
         if isinstance(node, ast.Call):
             name = called(node)
-            if name in ("Path", "PurePath", "PurePosixPath", "str", "fspath", "abspath", "realpath") and len(node.args) == 1:
+            if name in (*PATHS, "str", "fspath", "abspath", "realpath") and len(node.args) == 1:
                 return self._value(node.args[0], seen)
             if name in ("resolve", "absolute", "as_posix") and isinstance(node.func, ast.Attribute):
                 return self._value(node.func.value, seen)
@@ -245,8 +252,9 @@ class Module:
             return
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) or is_join(node):
             value = self._value(node)
-            if value is not None and value.kind != "literal":
+            if value is not None:
                 self._path(value)
+            if value is not None and value.kind != "literal":
                 for leaf in leaves(node):
                     if isinstance(leaf, ast.JoinedStr):
                         self._formatted(leaf)
@@ -258,10 +266,18 @@ class Module:
             if value is not None and value.kind == "repo":
                 self._path(value)
                 return
+            if value is not None:
+                self._path(value)  # 相對路徑以工作目錄起算，pytest 由儲存庫根目錄執行
             if isinstance(node, ast.Call):
                 self._call(node)
-                if called(node) == "Path" and value is not None:
-                    self._path(value)  # 相對於工作目錄，pytest 由儲存庫根目錄執行
+            elif isinstance(node, ast.Attribute):
+                self._loader(node, node.attr)
+        elif isinstance(node, ast.Name):
+            self._loader(node, node.id)
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            words = constants(node.elts)
+            if "git" in words:
+                self._listing(node, words)
         body = getattr(node, "body", None)
         docstring = body[0] if (isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
                                 and ast.get_docstring(node, clean=False) is not None) else None
@@ -284,34 +300,60 @@ class Module:
         self._add(self.repo.module(base, self.path))
         for alias in node.names:
             self._add(self.repo.module(f"{base}.{alias.name}", self.path))
+            if alias.asname:
+                self._loader(node, alias.name)
+
+    def _unknown(self, node, reason):
+        self.opaque = self.opaque or f"{self.path}:{node.lineno} {reason}"
+
+    def _loader(self, node, name):
+        if name in LOADERS and node not in self.called:
+            self._unknown(node, "動態載入不明模組")
+
+    def _listing(self, node, words):
+        # git 列檔若在同一呼叫中只指定庫內目錄，範圍已由該字串登記。另有萬用樣式時仍是整個儲存庫。
+        shell = [part for word in words for command in re.findall(r"\bgit\s([^|;&]*)", word) for part in command.split()]
+        for listing in sorted(GIT_LISTING.intersection(words + shell)):
+            if (not any("/" in word and word.strip("/") in self.repo.under for word in words)
+                    or any("*" in word for word in words)):
+                self._unknown(node, f"以 git {listing} 列出檔案")
 
     def _call(self, node):
         name = called(node)
-        # git 列檔若在同一呼叫中指定庫內目錄，範圍已由該字串登記。
-        words = [leaf.value for arg in node.args for leaf in getattr(arg, "elts", [arg])
-                 if isinstance(leaf, ast.Constant) and isinstance(leaf.value, str)]
-        for listing in GIT_LISTING.intersection(words):
-            if not any("/" in word and word.strip("/") in self.repo.under for word in words):
-                self.opaque = self.opaque or f"{self.path}:{node.lineno} 以 git {listing} 列出檔案"
-        if name in ("import_module", "__import__") and not (node.args and isinstance(node.args[0], ast.Constant)):
-            self.opaque = self.opaque or f"{self.path}:{node.lineno} 動態載入不明模組"
-        if name not in ENUMERATE:
-            return
+        self.called.add(node.func)
+        self._listing(node, constants(leaf for arg in node.args for leaf in getattr(arg, "elts", [arg])))
+        if name in LOADERS:
+            # 名稱是常數時，_literal 已登記該模組。相對名稱與 __import__ 的 fromlist 還取決於其他參數。
+            value = self._value(node.args[0]) if node.args else None
+            if (value is None or value.kind != "literal" or WILD in value.text or value.text.startswith(".")
+                    or name == "__import__" and (len(node.args) > 1 or node.keywords)):
+                self._unknown(node, "動態載入不明模組")
+        if name in ENUMERATE:
+            self._enumerate(node, name)
+
+    def _enumerate(self, node, name):
         owner = node.func.value if isinstance(node.func, ast.Attribute) else None
         if isinstance(owner, ast.Name) and owner.id == "ast":
             return
-        target = (node.args[0] if node.args else None) if owner is None or (
-            isinstance(owner, ast.Name) and owner.id in ("os", "glob")) else owner
+        function = owner is None or isinstance(owner, ast.Name) and owner.id in ("os", "glob", "shutil")
+        target = (node.args[0] if node.args else None) if function else owner
         value = self._value(target) if target is not None else None
         if value is None and target is not None and (self.path, ast.unparse(target)) in RUNTIME_LISTINGS:
             return
-        if value is None or value.kind == "repo" and value.text.strip(WILD + "/") == "":
-            self.opaque = self.opaque or f"{self.path}:{node.lineno} 列舉範圍不明的目錄"
-        else:
-            self._path(value._replace(kind="repo") if value.kind == "literal" else value)
+        if function and value is not None and name in ("glob", "iglob"):
+            # 萬用字元之前的固定目錄才是列舉範圍。
+            fixed = itertools.takewhile(lambda part: not re.search(r"[*?\[]", part), value.text.split("/"))
+            value = value._replace(text="/".join(fixed))
+        outside = (any(keyword.arg in ("root_dir", "dir_fd") for keyword in node.keywords)
+                   or not function and any(".." in word for word in constants(node.args)))
+        if value is None or outside or not self._path(value):
+            self._unknown(node, "列舉範圍不明的目錄")
 
     def _path(self, ref):
-        self._found(self.repo.match(ref))
+        """登記路徑。無法界定範圍時回傳 False。"""
+        found = self.repo.match(ref)
+        self._found(found or ([], []))
+        return found is not None
 
     def _found(self, result):
         named, listed = result
@@ -323,11 +365,18 @@ class Module:
         self.reads.update(listed)
 
     def _literal(self, text):
-        # 內嵌程式碼的 import，例如 python -c 的探針。
-        for match in re.finditer(r"\bfrom\s+([\w.]+)\s+import\s+([\w, ]+)|\bimport\s+([\w.]+)", text):
-            for name in ([match[3]] if match[3] else [match[1]] + [
-                    f"{match[1]}.{part.split()[0]}" for part in match[2].split(",") if part.split()]):
+        if self.path.endswith(".py"):
+            text = re.sub(r"%[sdr]|\{\w*\}", WILD, text)  # 執行時才填入的格式欄位
+        # 內嵌程式碼的 import 與 python -m，例如 python -c 的探針。
+        for match in re.finditer(r"\bfrom\s+([\w.]+)\s+import\s+\(?([\w,\s]+)|\bimport\s+([\w., ]+)"
+                                 r"|(?:\s-m\s+|\b(?:import_module|__import__)\(\s*['\"])([\w.]+)", text):
+            names = [part.split()[0] for part in (match[2] or match[3] or match[4]).split(",") if part.split()]
+            for name in [match[1], *(f"{match[1]}.{name}" for name in names)] if match[1] else names:
                 self._add(self.repo.module(name, self.path))
+        if self.path.endswith(".py") and re.fullmatch(r"\w+", text):
+            # 單段名稱可能是模組（import_module、importorskip、-m、pytest_plugins）或沒有副檔名的檔案。
+            self._add(self.repo.module(text, self.path))
+            self._found((self.repo.ending(text), []))
         for token in re.findall(rf"[\w./\-{WILD}]+", text):
             token = token.rstrip(".")
             if "/" in token or re.search(r"\w\.\w", token):
@@ -349,11 +398,16 @@ def called(node):
     return getattr(node.func, "attr", getattr(node.func, "id", None))
 
 
+def constants(nodes):
+    return [node.value for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+
+
 def is_join(node):
     if not isinstance(node, ast.Call) or not node.args:
         return False
-    return called(node) == "joinpath" or (called(node) == "join" and isinstance(node.func, ast.Attribute)
-                                          and getattr(node.func.value, "attr", None) == "path")
+    return (called(node) == "joinpath" or called(node) in PATHS and len(node.args) > 1
+            or called(node) == "join" and isinstance(node.func, ast.Attribute)
+            and getattr(node.func.value, "attr", None) == "path")
 
 
 def leaves(node):
@@ -400,7 +454,7 @@ class Repository:
         self.test_paths = sorted({next(directory for directory in ancestors(path)
                                        if posixpath.join(directory, "__init__.py") not in self.known)
                                   for path in self.tests()} - {""})
-        self.modules, self.matches, self.from_tests = {}, {}, {}
+        self.modules, self.matches, self.names, self.from_tests = {}, {}, {}, {}
 
     def text(self, path):
         return (self.root / path).read_text(encoding="utf-8", errors="replace")
@@ -422,11 +476,14 @@ class Repository:
         依序由儲存庫根目錄及引用者各層目錄查找。pytest 另把每個測試檔所在目錄放進 sys.path，
         任何模組都可能由那裡載入，所以一併列入。
         """
-        parts = [part for part in name.split(".") if part]
-        near = next(filter(None, (self._module(base, parts) for base in ["", *ancestors(source)])), [])
-        if name not in self.from_tests:
-            self.from_tests[name] = {path for base in self.test_paths for path in self._module(base, parts)}
-        return self.from_tests[name].union(near)
+        key = name, posixpath.dirname(source)
+        if key not in self.names:
+            parts = [part for part in name.split(".") if part]
+            near = next(filter(None, (self._module(base, parts) for base in ["", *ancestors(source)])), [])
+            if name not in self.from_tests:
+                self.from_tests[name] = {path for base in self.test_paths for path in self._module(base, parts)}
+            self.names[key] = self.from_tests[name].union(near)
+        return self.names[key]
 
     def _module(self, base, parts):
         for size in range(len(parts), 0, -1):
@@ -442,33 +499,44 @@ class Repository:
         # Python 的相對路徑以工作目錄起算，前端模組以引用者所在目錄起算。
         relative = path if source.endswith(".py") else posixpath.normpath(posixpath.join(posixpath.dirname(source), token))
         if WILD in token:
-            return self.match(Ref("literal", relative))
+            return self.match(Ref("literal", relative)) or ([], [])
         named = set(self.existing(relative, path))
-        if path.endswith((".py", *SCRIPT_SUFFIXES)):
-            named.update(item for item in self.by_name.get(posixpath.basename(path), ())
-                         if item.endswith("/" + path.lstrip("./")))
+        if source.endswith(".py") or path.endswith((".py", *SCRIPT_SUFFIXES)):
+            named.update(self.ending(path))
         listed = [*self.under.get(path, ()), *self.under.get(relative, ())] if "/" in token else []
-        if not named and not listed and re.fullmatch(r"\w+(\.\w+)+", token):
+        if not listed and re.fullmatch(r"\w+(\.\w+)+", token):
             named.update(self.module(token, source))
         return named, listed
 
+    def ending(self, path):
+        """前段目錄不明，但結尾的檔名已知：每一個同名檔案都可能被讀取。"""
+        path = re.sub(r"^(\.{0,2}/)+", "", path)
+        return [item for item in self.by_name.get(posixpath.basename(path), ()) if f"/{item}".endswith(f"/{path}")]
+
     def match(self, ref):
-        """由儲存庫根目錄比對路徑樣式，分成指名的檔案與所在目錄被提到的檔案。沒有已知字元時不提供資訊。"""
-        text = ref.text.replace(WILD, "\1")
-        text = posixpath.normpath(text.strip("/")) if text.strip("/") else ""
-        if ref.kind == "temp" or not re.search(r"\w", text) or text.startswith(".."):
+        """由儲存庫根目錄比對路徑樣式，分成指名的檔案與所在目錄被提到的檔案。前段不明時比對任何一層目錄。
+
+        樣式是儲存庫根目錄、在庫外或沒有已知的路徑段時回傳 None，表示無法界定範圍。
+        """
+        if ref.kind == "temp":
             return [], []
+        text, anywhere = ref.text.replace(WILD, "\1").strip("/"), ref.kind == "float"
         if ref.kind != "repo" and "/" not in text.partition("\1")[0] and "\1" in text:
-            return [], []  # 例如 f"{key}.json"，前段的目錄才決定讀哪裡，已在該處登記
-        if "\1" not in text:
-            code = self.literal(text, "")[0] if ref.kind == "float" and text.endswith((".py", *SCRIPT_SUFFIXES)) else []
-            return [*self.existing(text), *code], self.under.get(text, [])
-        if text not in self.matches:
-            pattern = re.compile(".*".join(re.escape(part) for part in re.split("\1+", text)) + "(/.*)?", re.S)
-            found = [match for path in self.files if (match := pattern.fullmatch(path))]
-            self.matches[text] = ([match[0] for match in found if match[1] is None],
-                                  [match[0] for match in found if match[1] is not None])
-        return self.matches[text]
+            # 例如 f"{key}.json"：不完整的第一段不提供資訊，由其後的路徑段比對。
+            text, anywhere = text.rpartition("\1")[2].partition("/")[2], True
+        text = posixpath.normpath(text) if text else ""
+        if not re.search(r"\w", text) or text.startswith(".."):
+            return None
+        if not anywhere and "\1" not in text:
+            return self.existing(text), self.under.get(text, [])
+        if (text, anywhere) not in self.matches:
+            parts = re.split("\1+", text)
+            pattern = re.compile(("(?:.*/)?" if anywhere else "") + ".*".join(map(re.escape, parts)) + "(/.*)?", re.S)
+            longest = max(parts, key=len)  # 先用子字串排除大部分檔案
+            found = [match for path in self.files if longest in path and (match := pattern.fullmatch(path))]
+            self.matches[text, anywhere] = ([match[0] for match in found if match[1] is None],
+                                            [match[0] for match in found if match[1] is not None])
+        return self.matches[text, anywhere]
 
     def reach(self, test):
         """測試檔用到的所有檔案。回傳 {檔案: 引用它的檔案} 與無法得知範圍的原因。"""
