@@ -39,6 +39,10 @@ from control_plane.usecases.task_board_commands import (  # noqa: E402
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
 from control_plane.domain.task_records import validate_task_eligibility
 from control_plane.domain.handoff_context import validate_next_text
+from control_plane.domain.bounded_continuation import (  # noqa: E402
+    validate_continuation_gaps,
+    validate_continuation_metadata,
+)
 from control_plane.domain.dispatch_policy import (
     acceptance_review_snapshot,
     dependencies_satisfied,
@@ -652,6 +656,11 @@ def validate_task_spec(task: dict[str, Any]) -> None:
         raise SystemExit(
             f"Documentation task {task_id} edits canonical artifacts and cannot set mutates_canonical=false"
         )
+    try:
+        validate_continuation_gaps(task)
+        validate_continuation_metadata(task)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid continuation contract for {task_id}: {exc}") from exc
 
 
 def validate_acceptance_evidence(task: dict[str, Any], evidence: dict[str, Any]) -> None:
@@ -1151,6 +1160,8 @@ def task_metadata_from_env() -> dict[str, Any]:
         "task_class": os.environ.get("TASK_CLASS", "").strip() or None,
         "helper_parent": os.environ.get("TASK_HELPER_PARENT", "").strip() or None,
         "helper_kind": os.environ.get("TASK_HELPER_KIND", "").strip() or None,
+        "continuation_parent": os.environ.get("TASK_CONTINUATION_PARENT", "").strip() or None,
+        "continuation_gap_id": os.environ.get("TASK_CONTINUATION_GAP_ID", "").strip() or None,
         "auto_created_by": os.environ.get("TASK_AUTO_CREATED_BY", "").strip() or None,
     }
     for key, value in explicit_fields.items():

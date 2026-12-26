@@ -31,6 +31,10 @@ from adapters import build_adapter
 from approval_queue import prune_stale_approvals, resolve_approval
 from adapters.base import DeliveryRequest
 from branch_routing import route_task
+from control_plane.domain.bounded_continuation import (
+    build_continuation_task_spec,
+    plan_bounded_continuation,
+)
 from control_plane.domain.dispatch_policy import (
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
@@ -9044,12 +9048,238 @@ def record_review_skips(
             pass
 
 
+def bounded_continuation_settings(config: dict[str, Any]) -> dict[str, Any]:
+    raw = (config.get("supervisor") or {}).get("bounded_continuation")
+    if not isinstance(raw, dict):
+        return {"enabled": False, "max_consecutive_tasks": 3}
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        enabled = False
+    raw_cap = raw.get("max_consecutive_tasks", 3)
+    if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
+        max_consecutive = raw_cap
+    else:
+        max_consecutive = 0
+    return {"enabled": enabled, "max_consecutive_tasks": max_consecutive}
+
+
+def _archived_task_id_set(status: dict[str, Any]) -> set[str]:
+    archived_task_ids = status.get("archived_task_ids", []) or []
+    if isinstance(archived_task_ids, dict):
+        return {str(task_id).strip() for task_id, present in archived_task_ids.items() if present and str(task_id).strip()}
+    if isinstance(archived_task_ids, (list, tuple, set)):
+        return {str(task_id).strip() for task_id in archived_task_ids if str(task_id).strip()}
+    return set()
+
+
+def maybe_create_bounded_continuation_task(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    status: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    task_map: dict[str, dict[str, Any]],
+    idle_summary: dict[str, Any] | None,
+    provider_report: dict[str, Any],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Create at most one continuation task for an idle held parent's structured gap.
+
+    Returns ``(created, continuation_report)``. When disabled or when the board
+    is not in the shared idle external-gate state, returns ``(False, None)`` so
+    the caller emits the unchanged escalation payload. ``continuation_report``
+    intentionally omits timestamps so escalation signature dedupe stays stable.
+    """
+    settings = bounded_continuation_settings(config)
+    if not settings["enabled"] or idle_summary is None:
+        return False, None
+
+    supervisor_state = state.setdefault("supervisor", {})
+    bc_state = supervisor_state.get("bounded_continuation")
+    if not isinstance(bc_state, dict):
+        bc_state = {}
+    persisted_parents = bc_state.get("parents") if isinstance(bc_state.get("parents"), dict) else {}
+    max_consecutive = int(settings["max_consecutive_tasks"])
+
+    plan = plan_bounded_continuation(
+        idle_summary,
+        tasks,
+        task_map,
+        archived_task_ids=_archived_task_id_set(status),
+        persisted_history=persisted_parents,
+        max_consecutive_tasks=max_consecutive,
+    )
+    report: dict[str, Any] = {
+        "enabled": True,
+        "max_consecutive_tasks": max_consecutive,
+        "assessments": [item.to_mapping() for item in plan.assessments],
+    }
+    candidate = plan.candidate
+    if candidate is None:
+        return False, report
+
+    parent = task_map.get(candidate.parent_id)
+    if parent is None:
+        return False, report
+
+    parent_owner = str(parent.get("owner") or "").strip()
+    parent_reviewer = str(parent.get("reviewer") or "").strip()
+    owner = chair_unblock_agent(
+        config,
+        state,
+        provider_report,
+        [
+            candidate.gap.owner or "",
+            "Antigravity",
+            "Antigravity2",
+            parent_owner,
+            "Codex",
+            "Codex2",
+            "Claude2",
+            "Claude",
+            "Gemini2",
+            "Gemini",
+            "Copilot",
+        ],
+        exclude=set(),
+    )
+    reviewer = (
+        chair_unblock_agent(
+            config,
+            state,
+            provider_report,
+            [
+                candidate.gap.reviewer or "",
+                "Antigravity2",
+                "Antigravity",
+                parent_reviewer,
+                "Codex2",
+                "Codex",
+                "Claude2",
+                "Claude",
+                "Gemini2",
+                "Gemini",
+                "Copilot",
+            ],
+            exclude={owner},
+        )
+        if owner is not None
+        else None
+    )
+    if owner is None or reviewer is None:
+        report["assessments"] = [
+            {
+                **item.to_mapping(),
+                "decision": "stop",
+                "reason": "no_eligible_lanes",
+            }
+            if item.parent_id == candidate.parent_id and item.decision == "continue"
+            else item.to_mapping()
+            for item in plan.assessments
+        ]
+        return False, report
+
+    spec = build_continuation_task_spec(parent, candidate)
+    result = run_task_board_command(
+        config,
+        "assign",
+        [spec["task_id"], owner, reviewer],
+        environ={
+            "AI_NAME": "Supervisor",
+            "TASK_PHASE": spec["phase"],
+            "TASK_TITLE": spec["title"],
+            "TASK_SUMMARY_ZH": spec["summary_zh"],
+            "TASK_DEPENDS_ON": ",".join(spec["depends_on"]),
+            "TASK_ARTIFACTS": ",".join(spec["artifacts"]),
+            "TASK_ACCEPTANCE": ",".join(spec["acceptance"]),
+            "TASK_METADATA_JSON": json.dumps(spec["metadata"], ensure_ascii=False),
+        },
+    )
+    if not result.ok:
+        write_activity_log(
+            config,
+            {
+                "type": "bounded_continuation_create_failed",
+                "parent_task_id": candidate.parent_id,
+                "continuation_task_id": spec["task_id"],
+                "gap_id": candidate.gap.id,
+                "message": result.error,
+            },
+        )
+        report["assessments"] = [
+            {
+                **item.to_mapping(),
+                "decision": "stop",
+                "reason": "creation_failed",
+            }
+            if item.parent_id == candidate.parent_id and item.decision == "continue"
+            else item.to_mapping()
+            for item in plan.assessments
+        ]
+        return False, report
+
+    now = utc_now()
+    bc_state = supervisor_state.setdefault("bounded_continuation", {})
+    parents_registry = bc_state.setdefault("parents", {})
+    parent_record = parents_registry.setdefault(candidate.parent_id, {})
+    created_ids = list(parent_record.get("created_task_ids") or [])
+    if spec["task_id"] not in created_ids:
+        created_ids.append(spec["task_id"])
+    parent_record["created_task_ids"] = created_ids
+    gaps_registry = parent_record.setdefault("gaps", {})
+    gaps_registry[candidate.gap.id] = spec["task_id"]
+    parent_record["last_created_at"] = now
+    parent_record["last_task_id"] = spec["task_id"]
+    parent_record["last_gap_id"] = candidate.gap.id
+
+    reloaded_status = load_status(config)
+    reloaded_task_map = task_index_from_status(config, reloaded_status)
+    created_task = reloaded_task_map.get(spec["task_id"])
+    if created_task is not None:
+        schema = {
+            "task_id_field": "id",
+            "status_field": "status",
+            "assignee_field": "owner",
+            "reviewer_field": "reviewer",
+            "artifacts_field": "artifacts",
+            "next_field": "next",
+            "last_update_field": "last_update",
+            **(config.get("schema") or {}),
+        }
+        state.setdefault("watcher", {}).setdefault("task_snapshots", {})[
+            spec["task_id"]
+        ] = snapshot_task(created_task, schema)
+
+    supervisor_state.pop("idle_external_gate_escalation", None)
+    write_activity_log(
+        config,
+        {
+            "type": "bounded_continuation_task_created",
+            "parent_task_id": candidate.parent_id,
+            "continuation_task_id": spec["task_id"],
+            "gap_id": candidate.gap.id,
+            "gap_title": candidate.gap.title,
+            "owner": owner,
+            "reviewer": reviewer,
+            "consecutive_count": candidate.consecutive_count + 1,
+            "max_consecutive_tasks": max_consecutive,
+            "message": (
+                f"Supervisor created bounded continuation task {spec['task_id']} "
+                f"for parent {candidate.parent_id} gap {candidate.gap.id} ({candidate.gap.title})"
+            ),
+        },
+    )
+    return True, None
+
+
 def record_external_gate_idle_escalation(
     config: dict[str, Any],
     state: dict[str, Any],
     tasks: list[dict[str, Any]],
     task_map: dict[str, dict[str, Any]],
     policy: ReadyDispatchPolicy,
+    *,
+    summary: dict[str, Any] | None = None,
+    summary_computed: bool = False,
+    continuation_report: dict[str, Any] | None = None,
 ) -> bool:
     """Surface a board that is idle only because it needs a human decision.
 
@@ -9058,12 +9288,13 @@ def record_external_gate_idle_escalation(
     Keeping the active escalation under ``supervisor`` also makes it visible in
     the existing bounded state digest consumed by the chair and dashboard.
     """
-    summary = external_gate_idle_escalation(
-        tasks,
-        task_map,
-        policy,
-        holds_delivery=blocked_task_holds_delivery,
-    )
+    if not summary_computed:
+        summary = external_gate_idle_escalation(
+            tasks,
+            task_map,
+            policy,
+            holds_delivery=blocked_task_holds_delivery,
+        )
     supervisor_state = state.setdefault("supervisor", {})
     previous = supervisor_state.get("idle_external_gate_escalation")
     if summary is None:
@@ -9072,11 +9303,15 @@ def record_external_gate_idle_escalation(
         supervisor_state.pop("idle_external_gate_escalation", None)
         return True
 
-    signature = external_gate_idle_escalation_signature(summary)
+    payload = dict(summary)
+    if continuation_report is not None:
+        payload["bounded_continuation"] = continuation_report
+
+    signature = external_gate_idle_escalation_signature(payload)
     if isinstance(previous, dict) and previous.get("signature") == signature:
         return False
     escalation = {
-        **summary,
+        **payload,
         "signature": signature,
         "escalated_at": utc_now(),
         "human_decision_required": True,
@@ -9088,13 +9323,22 @@ def record_external_gate_idle_escalation(
         f"{task['id']}: {task['blocking_reason'] or task['blocker']}"
         for task in summary["affected_tasks"]
     )
+    continuation_note = ""
+    if continuation_report is not None:
+        assessment_notes = "; ".join(
+            f"{item['parent_id']}: {item['reason']}"
+            + (f" ({item['gap_id']})" if item.get("gap_id") else "")
+            for item in (continuation_report.get("assessments") or [])
+        )
+        if assessment_notes:
+            continuation_note = f" Continuation stopped: {assessment_notes}."
     write_activity_log(
         config,
         {
             "type": "external_gate_idle_escalated",
             "message": (
                 "Human decision required: no task is dispatchable and all remaining work is held "
-                f"by {reasons}. Affected tasks: {task_ids}. Details: {details}"
+                f"by {reasons}. Affected tasks: {task_ids}. Details: {details}{continuation_note}"
             ),
             **escalation,
         },
@@ -9411,13 +9655,37 @@ def dispatch_ready_tasks(
         for task in tasks
         if is_review_card(task) and str(task[task_id_field]) not in dispatched_task_ids
     })
-    changed = record_external_gate_idle_escalation(
-        config,
-        state,
+    idle_summary = external_gate_idle_escalation(
         tasks,
         task_map,
         domain_policy,
-    ) or changed
+        holds_delivery=blocked_task_holds_delivery,
+    )
+    continuation_created = False
+    continuation_report: dict[str, Any] | None = None
+    if idle_summary is not None:
+        continuation_created, continuation_report = maybe_create_bounded_continuation_task(
+            config,
+            state,
+            status,
+            tasks,
+            task_map,
+            idle_summary,
+            provider_report,
+        )
+    if continuation_created:
+        changed = True
+    else:
+        changed = record_external_gate_idle_escalation(
+            config,
+            state,
+            tasks,
+            task_map,
+            domain_policy,
+            summary=idle_summary,
+            summary_computed=True,
+            continuation_report=continuation_report,
+        ) or changed
     return changed
 
 

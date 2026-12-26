@@ -16,7 +16,7 @@ from unittest import mock
 
 from adapters.base import DeliveryResult
 from control_plane.runtime import supervisor_runtime as supervisor
-from orchestrator_test_support import EvidenceOutputIsolation
+from orchestrator_test_support import DispatchEnvironmentIsolation, EvidenceOutputIsolation
 from common import load_rotation_cooldowns
 from worker_tree_guard import _worker_tree_guard_matches, worker_tree_guard_settings
 
@@ -4879,10 +4879,11 @@ class ExternalGateIdleEscalationTests(unittest.TestCase):
         self.assertEqual(len(self.escalations()), 2)
 
 
-class BoundedContinuationTests(unittest.TestCase):
+class BoundedContinuationTests(DispatchEnvironmentIsolation, unittest.TestCase):
     """Bounded auto-continuation creates at most one child task for structured self-completable gaps."""
 
     def setUp(self) -> None:
+        super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.status_file = self.root / "ai-status.json"
         self.config = {
@@ -4908,6 +4909,8 @@ class BoundedContinuationTests(unittest.TestCase):
 
     def _write_board(self, tasks: list[dict], *, archived_task_ids: list[str] | None = None) -> None:
         payload = {
+            "sprint": "test-sprint",
+            "objective": "Test bounded continuation",
             "tasks": tasks,
             "handoffs": [],
             "blockers": [],
