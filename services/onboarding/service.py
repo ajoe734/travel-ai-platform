@@ -266,9 +266,60 @@ def _answers(ctx, progress, questions, now):
     return rows
 
 
-def _grant(ctx, authority, channel, item):
+def _extract_grant_vertical_binding(payload, limits):
+    """核對 AUTHORITY_GRANT 所涵蓋的業態與版本綁定。
+
+    回傳 (status, vertical, vertical_version)，status 為 BOUND / UNBOUND / INVALID。
+    approved_payload（display_payload）為正式 schema 允許的綁定載體；
+    若 manifest_items 亦夾帶業態欄位，須完整且一致，否則 fail closed。
+    """
+    if not isinstance(payload, Mapping):
+        return "INVALID", None, None
+    p_has_v = "vertical" in payload
+    p_has_vv = "vertical_version" in payload
+    if p_has_v != p_has_vv:
+        return "INVALID", None, None
+    if p_has_v:
+        p_v = payload.get("vertical")
+        p_vv = payload.get("vertical_version")
+        if (not isinstance(p_v, str) or not p_v.strip()
+                or not isinstance(p_vv, str) or not p_vv.strip()):
+            return "INVALID", None, None
+        payload_binding = (p_v, p_vv)
+    else:
+        payload_binding = None
+
+    manifest_binding = None
+    if any(isinstance(m, Mapping) and ("vertical" in m or "vertical_version" in m) for m in limits):
+        seen = set()
+        for m in limits:
+            if not isinstance(m, Mapping):
+                return "INVALID", None, None
+            m_v = m.get("vertical")
+            m_vv = m.get("vertical_version")
+            if ("vertical" not in m or "vertical_version" not in m
+                    or not isinstance(m_v, str) or not m_v.strip()
+                    or not isinstance(m_vv, str) or not m_vv.strip()):
+                return "INVALID", None, None
+            seen.add((m_v, m_vv))
+        if len(seen) != 1:
+            return "INVALID", None, None
+        manifest_binding = next(iter(seen))
+
+    if payload_binding is not None and manifest_binding is not None and payload_binding != manifest_binding:
+        return "INVALID", None, None
+    binding = payload_binding if payload_binding is not None else manifest_binding
+    if binding is not None:
+        return "BOUND", binding[0], binding[1]
+    return "UNBOUND", None, None
+
+
+def _grant(ctx, authority, channel, item, *, progress=None):
     if authority is None or not item["account"]:
         return None
+    has_item_vertical = "vertical" in item or "vertical_version" in item
+    target_vertical = item.get("vertical")
+    target_version = item.get("vertical_version")
     repo = PostgresAuthorizationRepository(ctx.conn, tenant_id=ctx.tenant, authority=authority)
     matches = []
     for key, in ctx.conn.execute("""SELECT a.id FROM approval_record a JOIN decision_request d
@@ -282,11 +333,50 @@ def _grant(ctx, authority, channel, item):
                     or payload.get("resource_scope") != "TENANT_TARGET_TYPE"):
                 continue
             limits = payload["manifest_items"]
-            if limits and all((m.get("account"), m.get("channel"), m.get("operation")) ==
-                              (item["account"], channel, item["operation"]) for m in limits):
-                matches.append(dict(grant=str(key), version=payload["service_or_policy_version"],
-                                    expires_at=grant["expiry"], remaining=grant["budget_remaining"],
-                                    limits=limits, purpose=payload["purpose"]))
+            if not (limits and all(isinstance(m, Mapping) and (m.get("account"), m.get("channel"), m.get("operation")) ==
+                                   (item["account"], channel, item["operation"]) for m in limits)):
+                continue
+            binding_status, g_v, g_vv = _extract_grant_vertical_binding(payload, limits)
+            if binding_status == "INVALID":
+                continue
+            if binding_status == "BOUND":
+                if (target_vertical is None or target_version is None
+                        or (g_v, g_vv) != (target_vertical, target_version)):
+                    continue
+                matches.append(dict(
+                    grant=str(key),
+                    version=payload["service_or_policy_version"],
+                    expires_at=grant["expiry"],
+                    remaining=grant["budget_remaining"],
+                    limits=limits,
+                    purpose=payload["purpose"],
+                    vertical=g_v,
+                    vertical_version=g_vv,
+                ))
+            else:
+                if progress is not None:
+                    field = item.get("field") or _OP_TO_FIELD.get(item["operation"])
+                    legacy = _legacy_builtin_vertical_binding(progress, field) if field else None
+                    allowed_unbound = legacy is not None and (target_vertical, target_version) == legacy
+                elif has_item_vertical:
+                    allowed_unbound = (
+                        isinstance(target_vertical, str)
+                        and target_vertical in BUILTIN_VERTICALS
+                        and target_version == BUILTIN_VERTICALS[target_vertical].version
+                    )
+                else:
+                    allowed_unbound = True
+                if not allowed_unbound:
+                    continue
+                # 不得用當前業態或版本補簽未綁定的舊 grant。
+                matches.append(dict(
+                    grant=str(key),
+                    version=payload["service_or_policy_version"],
+                    expires_at=grant["expiry"],
+                    remaining=grant["budget_remaining"],
+                    limits=limits,
+                    purpose=payload["purpose"],
+                ))
     return matches[0] if len(matches) == 1 else None
 
 
@@ -419,16 +509,30 @@ def _prune_stale_bindings(
         norm_binding = _normalize_legacy_activation(progress, field, binding, target_vertical, target_version)
         norm_item = norm_binding["item"] if isinstance(norm_binding, Mapping) else item
         norm_policy = norm_binding.get("policy") if isinstance(norm_binding, Mapping) else None
-        policy_mismatch = (
-            isinstance(norm_policy, Mapping)
-            and "grant" not in norm_policy
-            and (
-                "vertical" not in norm_policy
-                or "vertical_version" not in norm_policy
-                or norm_policy.get("vertical") != target_vertical
-                or norm_policy.get("vertical_version") != target_version
-            )
-        )
+        policy_mismatch = False
+        if isinstance(norm_policy, Mapping):
+            if "grant" in norm_policy:
+                has_v = "vertical" in norm_policy
+                has_vv = "vertical_version" in norm_policy
+                if has_v or has_vv:
+                    policy_mismatch = (
+                        not has_v
+                        or not has_vv
+                        or target_vertical is None
+                        or target_version is None
+                        or norm_policy.get("vertical") != target_vertical
+                        or norm_policy.get("vertical_version") != target_version
+                    )
+                else:
+                    legacy = _legacy_builtin_vertical_binding(progress, field)
+                    policy_mismatch = legacy is None or (target_vertical, target_version) != legacy
+            else:
+                policy_mismatch = (
+                    "vertical" not in norm_policy
+                    or "vertical_version" not in norm_policy
+                    or norm_policy.get("vertical") != target_vertical
+                    or norm_policy.get("vertical_version") != target_version
+                )
         if (target_vertical in stale
                 or ref != norm_item["account"]
                 or source is None
@@ -505,7 +609,7 @@ def _view(ctx, progress, data, connectors, authority):
             if is_stale:
                 policy = None
             elif raw_policy is None:
-                policy = _grant(ctx, authority, progress.applies_to, item)
+                policy = _grant(ctx, authority, progress.applies_to, item, progress=progress)
             else:
                 candidate = _normalize_legacy_policy(
                     progress, field, raw_policy, item.get("vertical"), item.get("vertical_version")

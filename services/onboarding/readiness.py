@@ -354,10 +354,24 @@ def evaluate(item, policy, activation):
     """只在版本、帳號、業態、證據和政策均相符時保留啟用狀態。"""
     effective_policy = policy
     if isinstance(policy, Mapping):
-        if "vertical" in policy and policy.get("vertical") != item.get("vertical"):
-            effective_policy = None
-        elif "vertical_version" in policy and policy.get("vertical_version") != item.get("vertical_version"):
-            effective_policy = None
+        has_v = "vertical" in policy
+        has_vv = "vertical_version" in policy
+        item_v = item.get("vertical")
+        item_vv = item.get("vertical_version")
+        if has_v or has_vv:
+            if (not has_v or not has_vv
+                    or item_v is None or item_vv is None
+                    or policy.get("vertical") != item_v
+                    or policy.get("vertical_version") != item_vv):
+                effective_policy = None
+        elif "grant" in policy:
+            is_builtin_target = (
+                isinstance(item_v, str)
+                and item_v in BUILTIN_VERTICALS
+                and item_vv == BUILTIN_VERTICALS[item_v].version
+            )
+            if not is_builtin_target:
+                effective_policy = None
     row = dict(item, policy=effective_policy, gaps=list(item["gaps"]))
     # Onboarding is an offline rehearsal only.  A receipt from it must never
     # become an activation token for a production account.

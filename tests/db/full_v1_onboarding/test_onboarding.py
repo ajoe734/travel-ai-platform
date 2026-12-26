@@ -149,7 +149,7 @@ def test_source_retries_keep_known_settings_and_distinct_next_steps(stores):
         assert view["milestones"]["DIFFERENCES"]["completed"] == ["check_in"]
 
 
-def approve_availability(ctx, store, authority, kind, scope):
+def approve_availability(ctx, store, authority, kind, scope, *, vertical=None, vertical_version=None):
     tenant = ctx.tenant
     repo = PostgresAuthorizationRepository(ctx.conn, tenant_id=tenant, authority=authority)
     auth = AuthorizationService(repo)
@@ -169,6 +169,10 @@ def approve_availability(ctx, store, authority, kind, scope):
                    approval_option_id="approve", manifest_items=[item], max_uses=2, principal_kind=kind)
     if scope:
         payload["resource_scope"] = scope
+    if vertical is not None:
+        payload["vertical"] = vertical
+    if vertical_version is not None:
+        payload["vertical_version"] = vertical_version
     decision, nonce = auth.create_decision(
         tenant_id=tenant, work_id=work, decision_type="AUTHORITY_GRANT",
         options=[dict(option_id="approve", description="批准")], display_payload=payload,
@@ -335,3 +339,53 @@ def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
         assert other_view["available"] == []
     with pytest.raises(PermissionError), session.command(north):
         pass
+
+
+def test_custom_vertical_auto_policy_requires_matching_vertical_grant(stores):
+    session, a, _ = stores
+    scope = session.switch(a["store"])
+    at = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    account = MockAccount(a["store"], a["account"], at)
+    authority = Sources()
+    api = Onboarding({a["account"]: PmsNightlyMock({}, account=account)}, authority)
+    key = "availability.read"
+    with session.command(scope) as ctx:
+        authority.employee = dict(actor_kind="EMPLOYEE", actor_id=ctx.actor)
+        approve_availability(ctx, a, authority, "AI_AGENT", "TENANT_TARGET_TYPE")
+        src_v1 = Source(
+            Scope(ctx.tenant, ctx.tenant), a["account"], "v1", at, "OTA",
+            ReadState.READ, operations=("room_availability",), vertical="villa",
+        )
+        api.change(ctx, "OTA", 0, "START", services=["villa"], work=["room_availability"], sources=[src_v1])
+        api.change(ctx, "OTA", 1, "CONFIRM_VERTICAL", vertical="villa", capacity_model="ROOM_NIGHT")
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        assert row["state"] == "BLOCKED"
+        assert row["policy"] is None and "MISSING_POLICY" in row["gaps"]
+        with pytest.raises(PermissionError, match="MISSING_POLICY"):
+            api.change(ctx, "OTA", 2, "ENABLE", operation=key)
+        grant_v2 = approve_availability(
+            ctx, a, authority, "AI_AGENT", "TENANT_TARGET_TYPE",
+            vertical="villa", vertical_version="v2",
+        )
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        assert row["state"] == "READY" and row["policy"]["grant"] == grant_v2
+        api.change(ctx, "OTA", 2, "ENABLE", operation=key)
+        assert api.resume(ctx, "OTA")["available"] == [key]
+        api.change(ctx, "OTA", 3, "CONFIRM_VERTICAL", vertical="villa", capacity_model="ROOM_NIGHT")
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        assert row["state"] == "BLOCKED"
+        assert row["policy"] is None and "MISSING_POLICY" in row["gaps"]
+        with pytest.raises(PermissionError, match="MISSING_POLICY"):
+            api.change(ctx, "OTA", 4, "ENABLE", operation=key)
+        grant_v3 = approve_availability(
+            ctx, a, authority, "AI_AGENT", "TENANT_TARGET_TYPE",
+            vertical="villa", vertical_version="v3",
+        )
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        assert row["state"] == "READY" and row["policy"]["grant"] == grant_v3
+        api.change(ctx, "OTA", 4, "ENABLE", operation=key)
+        assert api.resume(ctx, "OTA")["available"] == [key]

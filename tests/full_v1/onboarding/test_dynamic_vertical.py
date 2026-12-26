@@ -76,6 +76,7 @@ class _InMemoryConn:
         self.verticals: list[tuple] = []
         self.accounts: set[tuple[str, str, str]] = set()
         self.context_sources: list[dict] = []
+        self.grant_ids_by_op: dict[tuple[str, str], list[str]] = {}
 
     def execute(self, sql: str, params=()):
         normalized = " ".join(sql.split())
@@ -104,6 +105,9 @@ class _InMemoryConn:
         if "SELECT 1 FROM source_account" in normalized:
             tenant, ref, channel = params
             return _FakeResult((1,) if (tenant, ref, channel) in self.accounts else None)
+        if "SELECT a.id FROM approval_record" in normalized:
+            tenant, op = params
+            return _FakeResult(rows=[(gid,) for gid in self.grant_ids_by_op.get((tenant, op), ())])
         if "SELECT DISTINCT f.service,f.predicate" in normalized:
             return _FakeResult(rows=[])
         if "SELECT v.id,v.source_revision,v.revision,v.observed_at,f.predicate" in normalized:
@@ -1752,3 +1756,355 @@ def test_legacy_builtin_revision_snapshot_compatibility_and_strict_rejections():
     none_op = api_none.resume(ctx_none, "OTA")["operations"]["booking.create"]
     assert none_op["state"] == "BLOCKED"
     assert "MISSING_POLICY" in none_op["gaps"]
+
+
+def test_auto_policy_grant_requires_vertical_and_version_binding(monkeypatch):
+    """Codex R4-1 regression: 自動政策 _grant 與 evaluate 須核對批准所涵蓋的業態與版本，不得補簽舊 grant。"""
+    from services.authorization import canonical_json, schema_validation
+    from services.onboarding import service
+
+    grants: dict[str, dict] = {}
+    monkeypatch.setattr(
+        service.PostgresAuthorizationRepository,
+        "get_grant",
+        lambda self, tenant, key: grants.get(key),
+    )
+
+    def _make_grant(account, channel, operation, purpose, *, vertical=None, vertical_version=None,
+                    extra_payload=None, manifest_override=None):
+        manifest_items = (
+            manifest_override
+            if manifest_override is not None
+            else [{"account": account, "channel": channel, "operation": operation}]
+        )
+        payload = {
+            "principal_kind": "AI_AGENT",
+            "resource_scope": "TENANT_TARGET_TYPE",
+            "service_or_policy_version": "v1",
+            "manifest_items": manifest_items,
+            "purpose": purpose,
+        }
+        if vertical is not None:
+            payload["vertical"] = vertical
+        if vertical_version is not None:
+            payload["vertical_version"] = vertical_version
+        if extra_payload:
+            payload.update(extra_payload)
+        return {
+            "payload": payload,
+            "budget_remaining": 2,
+            "expiry": "2030-01-01T00:00:00Z",
+        }
+
+    # 1. 業態改綁（[villa, experience], booking.create, ExperienceReservationMock）
+    tenant_rb = "tenant-r4-rebind"
+    scope_rb = Scope(tenant_rb, tenant_rb)
+    conn_rb = _InMemoryConn()
+    conn_rb.accounts.add((tenant_rb, "exp", "OTA"))
+    conn_rb.grant_ids_by_op[(tenant_rb, "booking.create")] = ["grant-exp-unbound"]
+    grants["grant-exp-unbound"] = _make_grant("exp", "OTA", "booking.create", "BOOKING")
+    ctx_rb = _FakeCtx(tenant_rb, conn=conn_rb)
+    api_rb = Onboarding(
+        {"exp": ExperienceReservationMock({}, account=MockAccount(tenant_rb, "exp", AT))},
+        object(),
+    )
+
+    api_rb.change(ctx_rb, "OTA", 0, "START", services=["villa", "experience"], work=["booking"])
+    api_rb.change(ctx_rb, "OTA", 1, "CONFIRM_VERTICAL", vertical="villa", capacity_model="TIMESLOT")
+    api_rb.change(
+        ctx_rb, "OTA", 2, "SOURCE",
+        source=_src(scope_rb, "exp", operations=("booking",), version="v1", vertical="experience"),
+    )
+    # 混合自訂導入：未綁業態的舊 grant 不得套用於 experience，亦不得套用於改綁後的 villa
+    unbound_exp = api_rb.resume(ctx_rb, "OTA")["operations"]["booking.create"]
+    assert unbound_exp["state"] == "BLOCKED"
+    assert unbound_exp["policy"] is None
+    assert "MISSING_POLICY" in unbound_exp["gaps"]
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_rb.change(ctx_rb, "OTA", 3, "ENABLE", operation="booking.create")
+
+    api_rb.change(
+        ctx_rb, "OTA", 3, "SOURCE",
+        source=_src(scope_rb, "exp", operations=("booking",), version="v1", vertical="villa"),
+    )
+    unbound_villa = api_rb.resume(ctx_rb, "OTA")["operations"]["booking.create"]
+    assert unbound_villa["state"] == "BLOCKED"
+    assert unbound_villa["policy"] is None
+    assert "MISSING_POLICY" in unbound_villa["gaps"]
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_rb.change(ctx_rb, "OTA", 4, "ENABLE", operation="booking.create")
+
+    # 改綁回 experience 並提供綁定 (experience, builtin-v1) 的 grant → 正例啟用
+    api_rb.change(
+        ctx_rb, "OTA", 4, "SOURCE",
+        source=_src(scope_rb, "exp", operations=("booking",), version="v1", vertical="experience"),
+    )
+    conn_rb.grant_ids_by_op[(tenant_rb, "booking.create")] = ["grant-exp-bound"]
+    grants["grant-exp-bound"] = _make_grant(
+        "exp", "OTA", "booking.create", "BOOKING",
+        vertical="experience", vertical_version="builtin-v1",
+    )
+    ready_exp = api_rb.resume(ctx_rb, "OTA")["operations"]["booking.create"]
+    assert ready_exp["state"] == "READY"
+    assert ready_exp["policy"]["grant"] == "grant-exp-bound"
+    assert ready_exp["policy"]["vertical"] == "experience"
+    assert ready_exp["policy"]["vertical_version"] == "builtin-v1"
+    api_rb.change(ctx_rb, "OTA", 5, "ENABLE", operation="booking.create")
+    assert api_rb.resume(ctx_rb, "OTA")["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+
+    # 同帳號版本 SOURCE 改綁至 villa → 舊綁定立即失效，拒絕 ENABLE
+    api_rb.change(
+        ctx_rb, "OTA", 6, "SOURCE",
+        source=_src(scope_rb, "exp", operations=("booking",), version="v1", vertical="villa"),
+    )
+    blocked_after_rebind = api_rb.resume(ctx_rb, "OTA")["operations"]["booking.create"]
+    assert blocked_after_rebind["state"] == "BLOCKED"
+    assert blocked_after_rebind["policy"] is None
+    assert "MISSING_POLICY" in blocked_after_rebind["gaps"]
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_rb.change(ctx_rb, "OTA", 7, "ENABLE", operation="booking.create")
+
+    # 重新簽發涵蓋 (villa, v2) 的 grant → 正例重新啟用
+    conn_rb.grant_ids_by_op[(tenant_rb, "booking.create")] = ["grant-villa-v2"]
+    grants["grant-villa-v2"] = _make_grant(
+        "exp", "OTA", "booking.create", "BOOKING",
+        vertical="villa", vertical_version="v2",
+    )
+    ready_villa = api_rb.resume(ctx_rb, "OTA")["operations"]["booking.create"]
+    assert ready_villa["state"] == "READY"
+    assert ready_villa["policy"]["grant"] == "grant-villa-v2"
+    api_rb.change(ctx_rb, "OTA", 7, "ENABLE", operation="booking.create")
+    assert api_rb.resume(ctx_rb, "OTA")["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+
+    # 2. 同容量模型升版（villa, room_availability, PmsNightlyMock）
+    tenant_up = "tenant-r4-upgrade"
+    scope_up = Scope(tenant_up, tenant_up)
+    conn_up = _InMemoryConn()
+    conn_up.accounts.add((tenant_up, "pms", "OTA"))
+    conn_up.grant_ids_by_op[(tenant_up, "availability.read")] = ["grant-pms-unbound"]
+    grants["grant-pms-unbound"] = _make_grant("pms", "OTA", "availability.read", "AVAILABILITY")
+    ctx_up = _FakeCtx(tenant_up, conn=conn_up)
+    api_up = Onboarding(
+        {"pms": PmsNightlyMock({}, account=MockAccount(tenant_up, "pms", AT))},
+        object(),
+    )
+    src_pms_v1 = _src(scope_up, "pms", operations=("room_availability",), version="v1", vertical="villa")
+    api_up.change(ctx_up, "OTA", 0, "START", services=["villa"], work=["room_availability"], sources=[src_pms_v1])
+    api_up.change(ctx_up, "OTA", 1, "CONFIRM_VERTICAL", vertical="villa", capacity_model="ROOM_NIGHT")
+    api_up.change(ctx_up, "OTA", 2, "SOURCE", source=src_pms_v1)
+    op_up_v2_unbound = api_up.resume(ctx_up, "OTA")["operations"]["availability.read"]
+    assert op_up_v2_unbound["state"] == "BLOCKED"
+    assert op_up_v2_unbound["policy"] is None
+    assert "MISSING_POLICY" in op_up_v2_unbound["gaps"]
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_up.change(ctx_up, "OTA", 3, "ENABLE", operation="availability.read")
+
+    # 綁定 (villa, v2) 的 grant 可啟用；同模型升版至 v3 後立即阻擋
+    conn_up.grant_ids_by_op[(tenant_up, "availability.read")] = ["grant-pms-v2"]
+    grants["grant-pms-v2"] = _make_grant(
+        "pms", "OTA", "availability.read", "AVAILABILITY",
+        vertical="villa", vertical_version="v2",
+    )
+    assert api_up.resume(ctx_up, "OTA")["operations"]["availability.read"]["state"] == "READY"
+    api_up.change(ctx_up, "OTA", 3, "ENABLE", operation="availability.read")
+    assert api_up.resume(ctx_up, "OTA")["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+
+    api_up.change(ctx_up, "OTA", 4, "CONFIRM_VERTICAL", vertical="villa", capacity_model="ROOM_NIGHT")
+    op_up_v3_stale = api_up.resume(ctx_up, "OTA")["operations"]["availability.read"]
+    assert op_up_v3_stale["state"] == "BLOCKED"
+    assert op_up_v3_stale["policy"] is None
+    assert "MISSING_POLICY" in op_up_v3_stale["gaps"]
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_up.change(ctx_up, "OTA", 5, "ENABLE", operation="availability.read")
+
+    # 改用未綁業態 grant 仍不得用於 v3
+    conn_up.grant_ids_by_op[(tenant_up, "availability.read")] = ["grant-pms-unbound"]
+    assert api_up.resume(ctx_up, "OTA")["operations"]["availability.read"]["state"] == "BLOCKED"
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_up.change(ctx_up, "OTA", 5, "ENABLE", operation="availability.read")
+
+    # 重新授權 (villa, v3) → 正例恢復 ACTIVE_SIMULATION
+    conn_up.grant_ids_by_op[(tenant_up, "availability.read")] = ["grant-pms-v3"]
+    grants["grant-pms-v3"] = _make_grant(
+        "pms", "OTA", "availability.read", "AVAILABILITY",
+        vertical="villa", vertical_version="v3",
+    )
+    assert api_up.resume(ctx_up, "OTA")["operations"]["availability.read"]["state"] == "READY"
+    api_up.change(ctx_up, "OTA", 5, "ENABLE", operation="availability.read")
+    assert api_up.resume(ctx_up, "OTA")["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+
+    # 3. 跨渠道 SYNC_VERTICAL（OTA 停在 v2，LINE 同模型升版至 v3）
+    tenant_sync = "tenant-r4-sync"
+    scope_sync = Scope(tenant_sync, tenant_sync)
+    conn_sync = _InMemoryConn()
+    conn_sync.accounts.add((tenant_sync, "pms", "OTA"))
+    conn_sync.grant_ids_by_op[(tenant_sync, "availability.read")] = ["grant-sync-v2"]
+    grants["grant-sync-v2"] = _make_grant(
+        "pms", "OTA", "availability.read", "AVAILABILITY",
+        vertical="villa", vertical_version="v2",
+    )
+    ctx_sync = _FakeCtx(tenant_sync, conn=conn_sync)
+    api_sync = Onboarding(
+        {"pms": PmsNightlyMock({}, account=MockAccount(tenant_sync, "pms", AT))},
+        object(),
+    )
+    src_sync = _src(scope_sync, "pms", operations=("room_availability",), version="v1", vertical="villa")
+    api_sync.change(ctx_sync, "OTA", 0, "START", services=["villa"], work=["room_availability"], sources=[src_sync])
+    api_sync.change(ctx_sync, "OTA", 1, "CONFIRM_VERTICAL", vertical="villa", capacity_model="ROOM_NIGHT")
+    api_sync.change(ctx_sync, "OTA", 2, "SOURCE", source=src_sync)
+    api_sync.change(ctx_sync, "OTA", 3, "ENABLE", operation="availability.read")
+    assert api_sync.resume(ctx_sync, "OTA")["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+
+    api_sync.change(ctx_sync, "LINE", 0, "START", services=["villa"], work=["room_availability"])
+    api_sync.change(ctx_sync, "LINE", 1, "CONFIRM_VERTICAL", vertical="villa", capacity_model="ROOM_NIGHT")
+
+    before_sync = api_sync.resume(ctx_sync, "OTA")["operations"]["availability.read"]
+    assert before_sync["state"] == "BLOCKED"
+    assert before_sync["policy"] is None
+    assert {"STALE_VERTICAL_CONFIG", "MISSING_POLICY"} <= set(before_sync["gaps"])
+    with pytest.raises(PermissionError, match="STALE_VERTICAL_CONFIG"):
+        api_sync.change(ctx_sync, "OTA", 4, "ENABLE", operation="availability.read")
+
+    api_sync.change(ctx_sync, "OTA", 4, "SYNC_VERTICAL", vertical="villa")
+    after_sync_view = api_sync.resume(ctx_sync, "OTA")
+    assert after_sync_view["stale_verticals"] == {}
+    after_sync = after_sync_view["operations"]["availability.read"]
+    assert after_sync["state"] == "BLOCKED"
+    assert after_sync["policy"] is None
+    assert "MISSING_POLICY" in after_sync["gaps"]
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_sync.change(ctx_sync, "OTA", 5, "ENABLE", operation="availability.read")
+
+    # 同步後換成未綁業態 grant 仍遭拒；換成綁定 (villa, v3) grant 可啟用
+    conn_sync.grant_ids_by_op[(tenant_sync, "availability.read")] = ["grant-sync-unbound"]
+    grants["grant-sync-unbound"] = _make_grant("pms", "OTA", "availability.read", "AVAILABILITY")
+    assert api_sync.resume(ctx_sync, "OTA")["operations"]["availability.read"]["state"] == "BLOCKED"
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_sync.change(ctx_sync, "OTA", 5, "ENABLE", operation="availability.read")
+
+    conn_sync.grant_ids_by_op[(tenant_sync, "availability.read")] = ["grant-sync-v3"]
+    grants["grant-sync-v3"] = _make_grant(
+        "pms", "OTA", "availability.read", "AVAILABILITY",
+        vertical="villa", vertical_version="v3",
+    )
+    assert api_sync.resume(ctx_sync, "OTA")["operations"]["availability.read"]["state"] == "READY"
+    api_sync.change(ctx_sync, "OTA", 5, "ENABLE", operation="availability.read")
+    assert api_sync.resume(ctx_sync, "OTA")["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+
+    # 4. 純內建相容性（比照 test_auto_policy_and_withdraw）：單一 lodging 不補簽舊 grant，多內建歧義拒絕
+    tenant_bi = "tenant-r4-builtin"
+    scope_bi = Scope(tenant_bi, tenant_bi)
+    conn_bi = _InMemoryConn()
+    conn_bi.accounts.add((tenant_bi, "pms", "OTA"))
+    conn_bi.grant_ids_by_op[(tenant_bi, "availability.read")] = ["grant-bi-unbound"]
+    grants["grant-bi-unbound"] = _make_grant("pms", "OTA", "availability.read", "AVAILABILITY")
+    ctx_bi = _FakeCtx(tenant_bi, conn=conn_bi)
+    api_bi = Onboarding(
+        {"pms": PmsNightlyMock({}, account=MockAccount(tenant_bi, "pms", AT))},
+        object(),
+    )
+    api_bi.change(ctx_bi, "OTA", 0, "START", services=["lodging"], work=["room_availability"])
+    api_bi.change(
+        ctx_bi, "OTA", 1, "SOURCE",
+        source=_src(scope_bi, "pms", operations=("room_availability",), version="v1"),
+    )
+    bi_row = api_bi.resume(ctx_bi, "OTA")["operations"]["availability.read"]
+    assert bi_row["state"] == "READY"
+    assert bi_row["policy"]["grant"] == "grant-bi-unbound"
+    assert "vertical" not in bi_row["policy"] and "vertical_version" not in bi_row["policy"]
+    api_bi.change(ctx_bi, "OTA", 2, "ENABLE", operation="availability.read")
+    assert api_bi.resume(ctx_bi, "OTA")["available"] == ["availability.read"]
+    # 重送相同 SOURCE 仍保留純內建相容啟用
+    api_bi.change(
+        ctx_bi, "OTA", 3, "SOURCE",
+        source=_src(scope_bi, "pms", operations=("room_availability",), version="v1"),
+    )
+    assert api_bi.resume(ctx_bi, "OTA")["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+    api_bi.change(ctx_bi, "OTA", 4, "WITHDRAW", operation="availability.read")
+    withdrawn = api_bi.resume(ctx_bi, "OTA")["operations"]["availability.read"]
+    assert withdrawn["policy"] is None and withdrawn["state"] == "BLOCKED"
+    with pytest.raises(PermissionError, match="MISSING_POLICY"):
+        api_bi.change(ctx_bi, "OTA", 5, "ENABLE", operation="availability.read")
+
+    # 多內建歧義共用欄位 booking：未綁業態 grant 一律阻擋
+    tenant_amb = "tenant-r4-builtin-amb"
+    scope_amb = Scope(tenant_amb, tenant_amb)
+    conn_amb = _InMemoryConn()
+    conn_amb.accounts.add((tenant_amb, "exp", "OTA"))
+    conn_amb.grant_ids_by_op[(tenant_amb, "booking.create")] = ["grant-amb-unbound"]
+    grants["grant-amb-unbound"] = _make_grant("exp", "OTA", "booking.create", "BOOKING")
+    ctx_amb = _FakeCtx(tenant_amb, conn=conn_amb)
+    api_amb = Onboarding(
+        {"exp": ExperienceReservationMock({}, account=MockAccount(tenant_amb, "exp", AT))},
+        object(),
+    )
+    api_amb.change(ctx_amb, "OTA", 0, "START", services=["lodging", "experience"], work=["booking"])
+    api_amb.change(
+        ctx_amb, "OTA", 1, "SOURCE",
+        source=_src(scope_amb, "exp", operations=("booking",), version="v1", vertical="experience"),
+    )
+    amb_row = api_amb.resume(ctx_amb, "OTA")["operations"]["booking.create"]
+    assert amb_row["state"] == "BLOCKED"
+    assert amb_row["policy"] is None
+    assert "MISSING_POLICY" in amb_row["gaps"]
+
+    # 5. evaluate() 與 _grant() 邊界 + 正式 JSON Schema 核對
+    base_item = {
+        "field": "booking", "operation": "booking.create", "account": "exp",
+        "mode": "SIMULATION", "environment": "sandbox", "gaps": [], "next_step": "ENABLE",
+    }
+    unbound_grant_policy = {"grant": "g1", "version": "v1", "purpose": "BOOKING"}
+    assert evaluate(dict(base_item, vertical="villa", vertical_version="v2"), unbound_grant_policy, None)["state"] == "BLOCKED"
+    assert evaluate(dict(base_item, vertical=None, vertical_version=None), unbound_grant_policy, None)["state"] == "BLOCKED"
+    assert evaluate(dict(base_item, vertical="lodging", vertical_version="builtin-v1"), {"grant": "g1", "vertical": "lodging"}, None)["state"] == "BLOCKED"
+    assert evaluate(dict(base_item, vertical="lodging", vertical_version="builtin-v1"), {"grant": "g1", "vertical_version": "builtin-v1"}, None)["state"] == "BLOCKED"
+    assert evaluate(dict(base_item, vertical="lodging", vertical_version="builtin-v1"), {"grant": "g1", "vertical": "experience", "vertical_version": "builtin-v1"}, None)["state"] == "BLOCKED"
+    assert evaluate(dict(base_item, vertical="lodging", vertical_version="builtin-v1"), unbound_grant_policy, None)["state"] == "READY"
+
+    item_villa = dict(account="exp", operation="booking.create", field="booking", vertical="villa", vertical_version="v2")
+    conn_edge = _InMemoryConn()
+    conn_edge.grant_ids_by_op[(tenant_rb, "booking.create")] = ["g-edge"]
+    ctx_edge = _FakeCtx(tenant_rb, conn=conn_edge)
+    for bad_grant in (
+        _make_grant("exp", "OTA", "booking.create", "BOOKING", vertical="villa"),
+        _make_grant("exp", "OTA", "booking.create", "BOOKING", extra_payload={"vertical": None, "vertical_version": None}),
+        _make_grant(
+            "exp", "OTA", "booking.create", "BOOKING",
+            vertical="villa", vertical_version="v2",
+            manifest_override=[{"account": "exp", "channel": "OTA", "operation": "booking.create", "vertical": "villa", "vertical_version": "v3"}],
+        ),
+    ):
+        grants["g-edge"] = bad_grant
+        assert service._grant(ctx_edge, object(), "OTA", item_villa) is None
+
+    # 正式 DecisionRequest schema 接受 display_payload.vertical 與 display_payload.vertical_version
+    schema_tenant = "11111111-1111-4111-8111-111111111111"
+    target = {"tenant_id": schema_tenant, "id": "22222222-2222-4222-8222-222222222222"}
+    work = {"tenant_id": schema_tenant, "id": "33333333-3333-4333-8333-333333333333"}
+    manifest_item = {
+        "item_id": "availability", "operation": "availability.read", "purpose": "AVAILABILITY",
+        "account": "pms", "channel": "OTA", "resource_ref": target,
+        "resource_revision": 1, "expires_at": "2030-01-01T00:00:00Z",
+    }
+    display_payload = {
+        "schema_version": "1.0",
+        "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
+        "tenant_id": schema_tenant, "work_id": work, "work_revision": 1, "owner_revision": 0,
+        "target_type": "ORDER", "target_id": target, "target_revision": 1,
+        "root_business_key": "policy:r4", "service_or_policy_version": "v1",
+        "operation": "availability.read", "purpose": "AVAILABILITY", "expires_at": "2030-01-01T00:00:00Z",
+        "data_purpose": "查房", "customer_impact": "唯讀", "required_consent_refs": [],
+        "approval_option_id": "approve", "manifest_items": [manifest_item], "max_uses": 2,
+        "principal_kind": "AI_AGENT", "resource_scope": "TENANT_TARGET_TYPE",
+        "vertical": "villa", "vertical_version": "v2",
+    }
+    schema_validation.validate("DecisionRequest", {
+        "tenant_id": schema_tenant, "id": "44444444-4444-4444-8444-444444444444", "work_id": work,
+        "decision_type": "AUTHORITY_GRANT", "revision": 1, "status": "PENDING",
+        "options": [{"option_id": "approve", "description": "批准"}],
+        "payload_hash": canonical_json.payload_hash(display_payload),
+        "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
+        "display_payload": display_payload,
+        "target_revision": 1, "expires_at": "2030-01-01T00:00:00Z",
+        "requested_role": "EMPLOYEE", "created_at": AT,
+    })
