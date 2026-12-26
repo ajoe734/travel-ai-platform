@@ -247,6 +247,10 @@ async function submitted({ page, sent, posts }, host, kind) {
   for (const value of [card.reason, card.evidence_summary, card.impact, `${card.amount} ${card.currency}`, card.payload_hash]) {
     await expect(app(page)).toContainText(value);
   }
+  if (kind === 'refund') {
+    expect(Number(card.discretionary)).toBeLessThan(Number(card.amount));
+    await expect(page.locator('#threadApp dt:text-is("需裁量額") + dd')).toHaveText(`${card.discretionary} ${card.currency}（最小單位）`);
+  }
   return command;
 }
 

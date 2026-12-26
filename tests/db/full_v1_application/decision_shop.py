@@ -4,7 +4,9 @@
 """
 import psycopg
 
+from db.repository import approval_repository, db
 from services.application import booking, receipts, refunds
+from services.authorization.repository import PostgresAuthorizationRepository
 from tests.db.full_v1_application.test_application_postgres import _call
 from tests.db.full_v1_booking.test_demand_revision import MERCHANT, TRAVELER, Shop
 
@@ -62,8 +64,21 @@ class DecisionShop(Shop):
             conn.execute("SET session_replication_role = replica")
             assert conn.execute(query, args).rowcount
 
-    def expire(self, decision):
-        self.forge("UPDATE decision_request SET expires_at=now()-interval '1 second' WHERE id::text=%s", decision)
+    def expire(self, decision, after="-1 second"):
+        self.forge("UPDATE decision_request SET expires_at=clock_timestamp()+%s::interval WHERE id::text=%s", after, decision)
+
+    def redecide(self, preview, **changes):
+        """以正式 repository 結束原決策，再以同一識別建立第二版。未列出的欄位與第一版相同。回傳第二版的確認。"""
+        with db.connect(self.url) as conn, self.transaction(conn):
+            first = approval_repository.get_decision_request(conn, tenant_id=self.tenant, decision_id=preview)
+            approval_repository.reject_decision(conn, tenant_id=self.tenant, decision_id=preview, reviewed_revision=1,
+                                                selected_option_id="KEEP_ORIGINAL")
+            kept = ("work_id", "decision_type", "options", "payload_hash", "target_revision", "expires_at",
+                    "requested_role", "display_payload")
+            approval_repository.create_decision_request(conn, tenant_id=self.tenant, decision_id=preview, revision=2,
+                                                        **{**{k: first[k] for k in kept}, **changes})
+            return PostgresAuthorizationRepository(conn, tenant_id=self.tenant, authority=None).issue_nonce(
+                self.tenant, preview, 2, first["payload_hash"])
 
     def role(self, value):
         self.forge("UPDATE store_membership SET store_role=%s WHERE tenant_id=%s", value, self.tenant)

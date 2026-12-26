@@ -130,8 +130,8 @@ class Desk {
     const common = { revision: 1, work_id: ID.work, status: 'PENDING', selected_option_id: null, decided_by: null,
       can_decide: true, currency: 'TWD', expires_at: '2099-12-20T12:00:00Z' };
     this.cards = {
-      [DECISION.refund]: { ...common, kind: 'refund', id: DECISION.refund, payload_hash: 'c'.repeat(64), amount: '3600', work_status: 'RUNNING',
-        reason: '退款 3600 TWD（最小單位）超出自動退款上限 1000 TWD（最小單位），超出部分需要商家決定。',
+      [DECISION.refund]: { ...common, kind: 'refund', id: DECISION.refund, payload_hash: 'c'.repeat(64), amount: '3600', discretionary: '2600', work_status: 'RUNNING',
+        reason: '退款 3600 TWD（最小單位）超出自動退款上限 1000 TWD（最小單位），其中 2600 TWD（最小單位）需要商家裁量。',
         evidence_summary: `原訂單 ${uid(1003)}，已收 3600 TWD（最小單位），已退 0 TWD（最小單位），處理中 0 TWD（最小單位）。票券未使用。適用政策 offline-full-refund-v1。`,
         impact: '同意後仍須旅客確認，才會退回原付款途徑。維持原條件就不會退這筆款項。',
         options: [{ option_id: 'APPROVE_EXCEPTION', description: '同意本次例外' }, { option_id: 'KEEP_ORIGINAL', description: '維持原條件' }] },

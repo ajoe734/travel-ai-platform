@@ -41,7 +41,7 @@ function server({ context = TENANT_A } = {}) {
 
 const DECISIONS = {
   w9: { kind: 'booking', id: 'd1', work_id: 'w9', options: [{ option_id: 'approve', description: '核准這份訂位' }] },
-  p1: { kind: 'refund', id: 'p1', work_id: 'w1', options: [{ option_id: 'APPROVE_EXCEPTION', description: '同意本次例外' },
+  p1: { kind: 'refund', id: 'p1', work_id: 'w1', discretionary: '2600', options: [{ option_id: 'APPROVE_EXCEPTION', description: '同意本次例外' },
     { option_id: 'KEEP_ORIGINAL', description: '維持原條件' }] },
 };
 
@@ -92,6 +92,19 @@ test('必要處理事項列出訂位與退款，開啟後看得到原因、證�
   }
   assert.ok(d.x.e('decision-heading').focused);
   assert.ok(!d.html().includes(' checked'), '不得預選任何決定');
+});
+
+test('退款另列需裁量額，與總額分開。訂位沒有這一欄，退款缺少時不提供決定', async () => {
+  const d = await openDecisions();
+  await d.open('p1');
+  assert.match(d.html(), /<dt>金額<\/dt><dd>3600 TWD/);
+  assert.match(d.html(), /<dt>需裁量額<\/dt><dd>2600 TWD/);
+  const booking = await openDecisions();
+  await booking.open('w9');
+  assert.ok(booking.html().includes('id="choose-btn"') && !booking.html().includes('需裁量額'));
+  const missing = await openDecisions({ change: { discretionary: undefined } });
+  await missing.open('p1');
+  assert.ok(missing.html().includes('INVALID_DECISION') && !missing.html().includes('id="choose-btn"'));
 });
 
 test('決定綁定畫面上的版本與確認，成立後顯示結果，不宣稱外部已完成', async () => {

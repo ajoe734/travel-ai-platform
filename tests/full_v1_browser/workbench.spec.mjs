@@ -215,6 +215,9 @@ async function showsCard(page, scenario, kind) {
   for (const value of [card.reason, card.evidence_summary, card.impact, `${card.amount} ${card.currency}`, card.payload_hash,
     ...card.options.map(o => o.description)]) await expect(app(page)).toContainText(value);
   await expect(page.locator('#threadApp dd time')).toBeVisible();
+  // 退款總額與需裁量額是兩個數字，分開列出。
+  await expect(page.locator('#threadApp dt', { hasText: '需裁量額' })).toHaveCount(kind === 'refund' ? 1 : 0);
+  if (kind === 'refund') await expect(page.locator('#threadApp dt:text-is("需裁量額") + dd')).toHaveText(`${card.discretionary} ${card.currency}（最小單位）`);
 }
 
 // 在目前的寬度或縮放下檢查清單、兩種決定與結果的重排，並完成兩筆決定。
