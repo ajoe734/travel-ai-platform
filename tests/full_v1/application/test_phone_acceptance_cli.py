@@ -1,0 +1,481 @@
+"""以獨立程序與純標準庫驗證手機實測隔離入口 CLI、回環隔離與正式模式拒絕。
+
+此測試不匯入 psycopg，可在沒有資料庫或瀏覽器的 VM 直接執行；
+WSGI／PostgreSQL 整合與 Playwright 瀏覽器實跑由 hosted CI 執行。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = ROOT / "scripts/run_full_v1.py"
+BASE_ENV = dict(
+    FV1_DEV_DB="fv1_dev_0123456789abcdef",
+    FV1_DEV_PORT="5432",
+    FV1_DEV_APP_PASSWORD="app-fixture-password",
+    FV1_PROVIDER_MODE="offline",
+)
+
+
+def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-S", str(SCRIPT), "phone-acceptance", *args],
+        env=BASE_ENV if env is None else env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def test_phone_acceptance_configuration_accepts_loopback_fixed_port():
+    from scripts.run_full_v1 import phone_acceptance_configuration
+
+    cfg = phone_acceptance_configuration(
+        BASE_ENV,
+        host="127.0.0.1",
+        port=8090,
+        lease_hours=4,
+        store="north",
+        create_db=False,
+    )
+    assert cfg["host"] == "127.0.0.1"
+    assert cfg["port"] == 8090
+    assert cfg["lease_hours"] == 4
+    assert cfg["store"] == "north"
+    assert cfg["app"]["host"] == cfg["app"]["hostaddr"] == "127.0.0.1"
+    assert cfg["app"]["dbname"] == BASE_ENV["FV1_DEV_DB"]
+    assert cfg["app"]["user"] == BASE_ENV["FV1_DEV_DB"] + "_app"
+    assert cfg["admin"] is None
+
+
+def test_phone_acceptance_configuration_create_db_generates_isolated_db():
+    from scripts.run_full_v1 import phone_acceptance_configuration
+
+    env = {"FV1_DEV_PORT": "5432", "FV1_DEV_ADMIN_PASSWORD": "admin-fixture-password"}
+    cfg = phone_acceptance_configuration(
+        env,
+        host="127.0.0.1",
+        port=8091,
+        lease_hours=6,
+        store="south",
+        create_db=True,
+    )
+    assert cfg["app"]["dbname"].startswith("fv1_dev_")
+    assert cfg["app"]["user"] == cfg["app"]["dbname"] + "_app"
+    assert cfg["admin"]["user"] == "postgres"
+    assert cfg["admin"]["password"] == "admin-fixture-password"
+    assert cfg["app"]["password"] != cfg["admin"]["password"]
+
+
+@pytest.mark.parametrize("bad_host", ["0.0.0.0", "localhost", "::1", "192.0.2.1", ""])
+def test_phone_acceptance_configuration_rejects_non_loopback_host(bad_host: str):
+    from scripts.run_full_v1 import StartupError, phone_acceptance_configuration
+
+    with pytest.raises(StartupError, match="127.0.0.1"):
+        phone_acceptance_configuration(BASE_ENV, host=bad_host, port=8090)
+
+
+@pytest.mark.parametrize("bad_port", [0, -1, 65536, 70000])
+def test_phone_acceptance_configuration_rejects_invalid_port(bad_port: int):
+    from scripts.run_full_v1 import StartupError, phone_acceptance_configuration
+
+    with pytest.raises(StartupError, match="port|埠"):
+        phone_acceptance_configuration(BASE_ENV, host="127.0.0.1", port=bad_port)
+
+
+@pytest.mark.parametrize("bad_hours", [0, -2, 25, 100])
+def test_phone_acceptance_configuration_rejects_invalid_lease_hours(bad_hours: int):
+    from scripts.run_full_v1 import StartupError, phone_acceptance_configuration
+
+    with pytest.raises(StartupError, match="lease|租約"):
+        phone_acceptance_configuration(BASE_ENV, host="127.0.0.1", port=8090, lease_hours=bad_hours)
+
+
+@pytest.mark.parametrize(
+    "overrides,expected",
+    [
+        ({"ENVIRONMENT": "production"}, "正式模式"),
+        ({"APP_ENV": "prod"}, "正式模式"),
+        ({"TRAVEL_ENV": "PRODUCTION"}, "正式模式"),
+        ({"FV1_ENVIRONMENT": "production"}, "正式模式"),
+        ({"NODE_ENV": "production"}, "正式模式"),
+        ({"FV1_MODE": "production"}, "正式模式"),
+        ({"APP_ENV": "staging"}, "正式模式"),
+        ({"FV1_PROVIDER_MODE": "live"}, "offline"),
+        ({"DATABASE_URL": "postgresql://example.invalid/prod"}, "DATABASE_URL"),
+        ({"PGHOST": "192.0.2.1"}, "PG"),
+    ],
+)
+def test_phone_acceptance_start_refuses_production_and_shared_env_before_io(
+    overrides: dict[str, str], expected: str
+):
+    result = _run_cli("start", "--port", "8090", env={**BASE_ENV, **overrides})
+    assert result.returncode == 1
+    assert expected in result.stderr
+    assert not result.stdout
+    assert "fixture-password" not in result.stderr
+
+
+@pytest.mark.parametrize("bad_host", ["0.0.0.0", "localhost", "::1", "192.0.2.1"])
+def test_phone_acceptance_start_cli_rejects_non_loopback_host(bad_host: str):
+    result = _run_cli("start", "--host", bad_host, "--port", "8090")
+    assert result.returncode == 1
+    assert "127.0.0.1" in result.stderr
+    assert not result.stdout
+
+
+def test_phone_acceptance_pbx_cli_rejects_invalid_state_before_io():
+    result = _run_cli("pbx", "--thread", "mobile", "--state", "BOGUS", "--port", "8090")
+    assert result.returncode == 1
+    assert "state" in result.stderr or "狀態" in result.stderr
+    assert not result.stdout
+
+
+def test_phone_acceptance_subcommand_help_and_unknown_action():
+    help_result = _run_cli("--help")
+    assert help_result.returncode == 0
+    for action in ("start", "status", "reset", "pbx", "stop"):
+        assert action in help_result.stdout
+
+    unknown = _run_cli("nope")
+    assert unknown.returncode == 2
+
+
+def test_offline_loopback_only_audit_hook_blocks_external_and_allows_loopback():
+    probe = """
+import socket, sys
+from scripts.run_full_v1 import offline_loopback_only, StartupError
+
+sys.addaudithook(offline_loopback_only)
+
+for blocked in (
+    lambda: socket.getaddrinfo("supplier.invalid", 443),
+    lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("127.0.0.1", 9)),
+    lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(("192.0.2.1", 443)),
+    lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM).bind(("0.0.0.0", 0)),
+    lambda: socket.socket(socket.AF_INET6, socket.SOCK_STREAM).bind(("::1", 0)),
+):
+    try:
+        blocked()
+    except StartupError:
+        continue
+    raise AssertionError("blocked operation was unexpectedly allowed")
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        cli.connect(("127.0.0.1", port))
+        conn, _ = srv.accept()
+        conn.close()
+    finally:
+        cli.close()
+finally:
+    srv.close()
+"""
+    subprocess.run([sys.executable, "-c", probe], cwd=ROOT, check=True, timeout=5)
+
+
+def test_phone_acceptance_stop_drop_db_requires_admin_password_and_preserves_state_file(tmp_path: Path, monkeypatch):
+    import json
+    from scripts import run_full_v1 as rf
+
+    state_file = tmp_path / "state.json"
+    state_data = {
+        "pid": 4242,
+        "pid_start_ticks": "12345",
+        "pid_cmdline": [sys.executable, str(SCRIPT), "phone-acceptance", "_serve", "--port", "18999"],
+        "host": "127.0.0.1",
+        "port": 18999,
+        "db_name": BASE_ENV["FV1_DEV_DB"],
+        "pg_port": "5432",
+        "created_db": True,
+        "control_token": "tok",
+    }
+    state_file.write_text(json.dumps(state_data), encoding="utf-8")
+
+    # 子程序 CLI 驗證
+    cli_result = _run_cli("stop", "--drop-db", "--port", "18999", "--state-file", str(state_file), env={})
+    assert cli_result.returncode == 1
+    assert "FV1_DEV_ADMIN_PASSWORD" in cli_result.stderr
+    assert not cli_result.stdout
+    assert state_file.is_file()
+
+    # 直接呼叫驗證在送出 shutdown、kill、drop 之前就失敗且保留狀態檔
+    calls: list[str] = []
+    monkeypatch.setattr(rf, "_loopback_request", lambda *a, **k: calls.append("shutdown"))
+    monkeypatch.setattr(rf.os, "kill", lambda *a, **k: calls.append("kill"))
+    monkeypatch.setattr(rf, "_drop_disposable_db", lambda *a, **k: calls.append("drop"))
+    with pytest.raises(rf.StartupError, match="FV1_DEV_ADMIN_PASSWORD"):
+        rf._stop_phone_acceptance(state_file, drop_db=True, env={})
+    assert calls == []
+    assert state_file.is_file()
+
+
+def test_phone_acceptance_stop_without_drop_db_allows_pause_without_admin_password(tmp_path: Path, monkeypatch):
+    import json
+    from scripts import run_full_v1 as rf
+
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps({
+            "pid": 4242,
+            "pid_start_ticks": "12345",
+            "host": "127.0.0.1",
+            "port": 18999,
+            "db_name": BASE_ENV["FV1_DEV_DB"],
+            "pg_port": "5432",
+            "created_db": True,
+            "control_token": "tok",
+        }),
+        encoding="utf-8",
+    )
+    drops: list[tuple] = []
+    monkeypatch.setattr(rf, "_loopback_request", lambda *a, **k: (200, {"status": "stopping"}))
+    monkeypatch.setattr(rf, "_is_expected_phone_acceptance_process", lambda *a, **k: False)
+    monkeypatch.setattr(rf, "_port_open", lambda _port: False)
+    monkeypatch.setattr(rf, "_drop_disposable_db", lambda *a, **k: drops.append(a))
+
+    result = rf._stop_phone_acceptance(state_file, drop_db=False, env={})
+    assert result["status"] == "stopped"
+    assert result["dropped_db"] is False
+    assert drops == []
+    assert not state_file.exists()
+
+
+@pytest.mark.parametrize(
+    "state_extra,current_identity",
+    [
+        # 無關程序 cmdline
+        (
+            {"pid_start_ticks": "12345", "pid_cmdline": [sys.executable, str(SCRIPT), "phone-acceptance", "_serve", "--port", "18998"]},
+            {"start_ticks": "12345", "cmdline": ["/usr/bin/sleep", "999"]},
+        ),
+        # PID 被重用：start_ticks 不符
+        (
+            {"pid_start_ticks": "12345", "pid_cmdline": [sys.executable, str(SCRIPT), "phone-acceptance", "_serve", "--port", "18998"]},
+            {"start_ticks": "99999", "cmdline": [sys.executable, str(SCRIPT), "phone-acceptance", "_serve", "--port", "18998"]},
+        ),
+        # 舊狀態檔缺少 pid_start_ticks：fail-closed 不送訊號
+        (
+            {},
+            {"start_ticks": "12345", "cmdline": [sys.executable, str(SCRIPT), "phone-acceptance", "_serve", "--port", "18998"]},
+        ),
+    ],
+)
+def test_phone_acceptance_stop_refuses_to_signal_unrelated_or_reused_pid(
+    tmp_path: Path, monkeypatch, state_extra: dict, current_identity: dict
+):
+    import json
+    from scripts import run_full_v1 as rf
+
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps({
+            "pid": 4242,
+            "host": "127.0.0.1",
+            "port": 18998,
+            "db_name": BASE_ENV["FV1_DEV_DB"],
+            "pg_port": "5432",
+            "created_db": False,
+            "control_token": "tok",
+            **state_extra,
+        }),
+        encoding="utf-8",
+    )
+    kills: list[tuple] = []
+    monkeypatch.setattr(rf, "_loopback_request", lambda *a, **k: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
+    monkeypatch.setattr(rf, "_read_process_identity", lambda _pid: current_identity)
+    monkeypatch.setattr(rf, "_wait_for_exit", lambda *a, **k: False)
+    monkeypatch.setattr(rf, "_port_open", lambda _port: False)
+    monkeypatch.setattr(rf.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+
+    result = rf._stop_phone_acceptance(state_file, drop_db=False, env={})
+    assert result["status"] == "stopped"
+    assert kills == []
+
+
+def test_phone_acceptance_stop_signals_verified_matching_process_when_control_unavailable(tmp_path: Path, monkeypatch):
+    import json
+    import signal
+    from scripts import run_full_v1 as rf
+
+    expected_cmd = [sys.executable, str(SCRIPT), "phone-acceptance", "_serve", "--port", "18998"]
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps({
+            "pid": 4242,
+            "pid_start_ticks": "54321",
+            "pid_cmdline": expected_cmd,
+            "host": "127.0.0.1",
+            "port": 18998,
+            "db_name": BASE_ENV["FV1_DEV_DB"],
+            "pg_port": "5432",
+            "created_db": False,
+            "control_token": "tok",
+        }),
+        encoding="utf-8",
+    )
+    kills: list[tuple] = []
+    monkeypatch.setattr(rf, "_loopback_request", lambda *a, **k: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
+    monkeypatch.setattr(rf, "_read_process_identity", lambda _pid: {"start_ticks": "54321", "cmdline": expected_cmd})
+    monkeypatch.setattr(rf, "_wait_for_exit", lambda *a, **k: False)
+    monkeypatch.setattr(rf, "_port_open", lambda _port: False)
+    monkeypatch.setattr(rf.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+
+    result = rf._stop_phone_acceptance(state_file, drop_db=False, env={})
+    assert result["status"] == "stopped"
+    assert kills == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+
+
+def _make_start_args(port: int, *, create_db: bool, state_file: Path):
+    import argparse
+
+    return argparse.Namespace(
+        host="127.0.0.1",
+        port=port,
+        lease_hours=4,
+        store="north",
+        create_db=create_db,
+        foreground=False,
+        no_synthetic_login=False,
+        state_file=str(state_file),
+    )
+
+
+class _FakeChild:
+    def __init__(self, pid: int, ready_line: str = "", stderr_text: str = ""):
+        import io
+
+        self.pid = pid
+        self.stdout = io.StringIO(ready_line)
+        self.stderr = io.StringIO(stderr_text)
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return 0 if (self.terminated or self.killed) else None
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def test_phone_acceptance_start_create_db_bootstrap_failure_drops_only_newly_created_db(tmp_path: Path, monkeypatch):
+    from scripts import run_full_v1 as rf
+
+    state_file = tmp_path / "state.json"
+    drops: list[tuple] = []
+    monkeypatch.setattr(rf, "_port_open", lambda _port: False)
+    monkeypatch.setattr(rf, "_create_disposable_db", lambda _admin, _app: {"created_db": True, "created_role": True})
+    monkeypatch.setattr(rf, "bootstrap", lambda _admin, _app: (_ for _ in ()).throw(rf.StartupError("bootstrap boom")))
+    monkeypatch.setattr(rf, "_drop_disposable_db", lambda admin, db_name, drop_role=True: drops.append((db_name, drop_role)))
+
+    env = {"FV1_DEV_PORT": "5432", "FV1_DEV_ADMIN_PASSWORD": "secret-admin-fixture", "FV1_PROVIDER_MODE": "offline"}
+    with pytest.raises(rf.StartupError, match="bootstrap boom"):
+        rf._start_phone_acceptance(_make_start_args(18997, create_db=True, state_file=state_file), state_file=state_file, env=env)
+    assert len(drops) == 1
+    assert drops[0][0].startswith("fv1_dev_")
+    assert drops[0][1] is True
+
+
+def test_phone_acceptance_start_create_db_healthcheck_failure_terminates_child_and_drops_created_db(
+    tmp_path: Path, monkeypatch
+):
+    import json
+    from scripts import run_full_v1 as rf
+
+    state_file = tmp_path / "state.json"
+    child = _FakeChild(
+        pid=7777,
+        ready_line='{"status":"running","port":18996,"url":"http://127.0.0.1:18996/thread-workbench.html"}\n',
+    )
+    drops: list[tuple] = []
+
+    def fake_popen(*_a, **_k):
+        state_file.write_text(json.dumps({"pid": 7777}), encoding="utf-8")
+        return child
+
+    monkeypatch.setattr(rf, "_port_open", lambda _port: False)
+    monkeypatch.setattr(rf, "_create_disposable_db", lambda _admin, _app: {"created_db": True, "created_role": True})
+    monkeypatch.setattr(rf, "bootstrap", lambda _admin, _app: None)
+    monkeypatch.setattr(rf.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(rf, "_loopback_request", lambda *a, **k: (500, {"error": "unhealthy"}))
+    monkeypatch.setattr(rf, "_drop_disposable_db", lambda admin, db_name, drop_role=True: drops.append((db_name, drop_role)))
+
+    env = {"FV1_DEV_PORT": "5432", "FV1_DEV_ADMIN_PASSWORD": "secret-admin-fixture", "FV1_PROVIDER_MODE": "offline"}
+    with pytest.raises(rf.StartupError, match="健康檢查失敗"):
+        rf._start_phone_acceptance(_make_start_args(18996, create_db=True, state_file=state_file), state_file=state_file, env=env)
+    assert child.terminated is True
+    assert not state_file.exists()
+    assert len(drops) == 1
+    assert drops[0][1] is True
+
+
+def test_phone_acceptance_start_preexisting_db_failure_terminates_child_without_dropping_db(
+    tmp_path: Path, monkeypatch
+):
+    from scripts import run_full_v1 as rf
+
+    state_file = tmp_path / "state.json"
+    child = _FakeChild(
+        pid=8888,
+        ready_line='{"status":"running","port":18995,"url":"http://127.0.0.1:18995/thread-workbench.html"}\n',
+    )
+    drops: list[tuple] = []
+    monkeypatch.setattr(rf, "_port_open", lambda _port: False)
+    monkeypatch.setattr(rf, "_create_disposable_db", lambda _admin, _app: {"created_db": False, "created_role": False})
+    monkeypatch.setattr(rf, "bootstrap", lambda _admin, _app: None)
+    monkeypatch.setattr(rf.subprocess, "Popen", lambda *_a, **_k: child)
+    monkeypatch.setattr(rf, "_loopback_request", lambda *a, **k: (500, {"error": "unhealthy"}))
+    monkeypatch.setattr(rf, "_drop_disposable_db", lambda *a, **k: drops.append(a))
+
+    env = {
+        "FV1_DEV_DB": BASE_ENV["FV1_DEV_DB"],
+        "FV1_DEV_PORT": "5432",
+        "FV1_DEV_ADMIN_PASSWORD": "secret-admin-fixture",
+        "FV1_DEV_APP_PASSWORD": "secret-app-fixture",
+        "FV1_PROVIDER_MODE": "offline",
+    }
+    with pytest.raises(rf.StartupError, match="健康檢查失敗"):
+        rf._start_phone_acceptance(_make_start_args(18995, create_db=True, state_file=state_file), state_file=state_file, env=env)
+    assert child.terminated is True
+    assert drops == []
+
+
+def test_phone_acceptance_start_cleanup_failure_reports_db_name_without_leaking_passwords(tmp_path: Path, monkeypatch):
+    from scripts import run_full_v1 as rf
+
+    state_file = tmp_path / "state.json"
+    created_name = "fv1_dev_deadbeefcafebabe"
+    monkeypatch.setattr(rf, "_port_open", lambda _port: False)
+    monkeypatch.setattr(rf, "_create_disposable_db", lambda _admin, _app: {"created_db": True, "created_role": True})
+    monkeypatch.setattr(rf, "bootstrap", lambda _admin, _app: (_ for _ in ()).throw(rf.StartupError("bootstrap boom")))
+    monkeypatch.setattr(rf, "_drop_disposable_db", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("drop failed")))
+
+    env = {
+        "FV1_DEV_DB": created_name,
+        "FV1_DEV_PORT": "5432",
+        "FV1_DEV_ADMIN_PASSWORD": "secret-admin-fixture",
+        "FV1_DEV_APP_PASSWORD": "secret-app-fixture",
+        "FV1_PROVIDER_MODE": "offline",
+    }
+    with pytest.raises(rf.StartupError) as exc_info:
+        rf._start_phone_acceptance(_make_start_args(18994, create_db=True, state_file=state_file), state_file=state_file, env=env)
+    message = str(exc_info.value)
+    assert created_name in message
+    assert "bootstrap boom" in message
+    assert "secret-admin-fixture" not in message
+    assert "secret-app-fixture" not in message

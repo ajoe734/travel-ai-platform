@@ -1,36 +1,27 @@
 # 手機實測隔離連線方案比較
 
 > [!CAUTION]
-> **目前狀態：不可執行（兩項前置工程缺口尚未補齊）。**
-> 依現行原始碼直接對手機開放工作台，手機瀏覽器**無法登入，必停在「登入逾時」（HTTP 401）**，且目前**沒有可直接給手機使用的同源工作台執行入口**。下方「現行原始碼依據與兩項尚未補齊的前置缺口」所列缺口未補齊並對準 `NEW_MERGE_SHA` 之前，**禁止啟動手機實測**。
+> **目前狀態：兩項本機隔離入口缺口已於 `scripts/run_full_v1.py phone-acceptance` 補齊（僅綁 `127.0.0.1`），但尚未取得人員授權建立對手機的私人連線，也尚未登錄任何實機證據。**
+> 若在未啟用合成登入（`--no-synthetic-login`）時開啟工作台，瀏覽器仍必停在「登入逾時」（HTTP 401）。下方連線方案僅供人員後續決定是否開放私人連線至手機時評估使用。
 >
 > **本文件僅提供方案比較與建議，不包含任何實際部署、啟動服務、開啟隧道、公開網址或產生費用。**
-> 實際建置須在母卡 `VOICE-E2E-TRAVEL-01` 產生新候選（`NEW_MERGE_SHA`）、補齊下列前置缺口並取得負責人明確授權後，才可在隔離測試主機執行。禁止在 orchestrator／worker VM 啟動產品伺服器、Docker Compose 或 Playwright。
+> 實際建置須在母卡 `VOICE-E2E-TRAVEL-01` 產生新候選（`NEW_MERGE_SHA`）並取得負責人明確授權後，才可在隔離測試主機執行。禁止在 orchestrator／worker VM 啟動產品伺服器、Docker Compose 或 Playwright。
 
-## 現行原始碼依據與兩項尚未補齊的前置缺口
+## 現行原始碼依據與兩項前置缺口處理狀態（DEV-70 已補齊本機 `127.0.0.1` 入口）
 
 依現行原始碼，工作台頁面 [thread-workbench.html](../../../clients/full_v1/thread-workbench.html) 第 53 行以同源 `fetch(path, options)` 呼叫 `/v1/*`，因此靜態頁面與 `/v1/*` 必須位於**同一來源**；後端入口為 [services/application/http.py](../../../services/application/http.py) 的 `Application` 搭配 PostgreSQL 16（migration `0001..0017`）。
 
-在實際讓實體手機連上並操作之前，存在以下**兩項尚未補齊的前置缺口**（均不得略過）：
+`VOICE-E2E-TRAVEL-01-DEV-70` 已補齊以下兩項本機隔離入口缺口（見 [dev-70-evidence.md](./dev-70-evidence.md)），僅限 `127.0.0.1` 隔離測試環境使用，**未開通任何對外連線**：
 
-### 缺口 1：尚無可直接給手機使用的同源工作台執行入口
+### 缺口 1（已補齊）：同源工作台執行入口
 
-- **原始碼依據**：
-  - [scripts/run_full_v1.py](../../../scripts/run_full_v1.py) 的 `serve` 呼叫 [services/application/__main__.py](../../../services/application/__main__.py) 的 `create_dev_application()`，目前只監聽 `127.0.0.1:8080` 提供部分 `/v1/*` 端點，**沒有配置 `threads`（`ThreadRuntime`）**，也**沒有掛載 `clients/full_v1/` 靜態檔案**，並封鎖對外 socket 連線。
-  - CI 的 [api_server.py](../../../tests/full_v1_browser/api_server.py) 雖同時提供 `clients/full_v1/` 與正式 `Application`＋`ThreadRuntime`，但它是**由 Playwright 測試程序以 `stdin` JSON 指令驅動**，且每次啟動綁定隨機埠（`127.0.0.1:0`），無法直接作為給手機使用的常駐測試服務。
-- **由誰補齊**：平台後端／測試環境工程負責人，於母卡新候選（`NEW_MERGE_SHA`）或另行核准的前置工程任務中補齊。
-- **建議做法**：在隔離測試機提供專用的同源啟動入口，固定綁定 `127.0.0.1:<固定埠>`，同時提供 `clients/full_v1/` 靜態檔案與掛載 `ThreadRuntime` 的正式 `Application`＋全新拋棄式 PostgreSQL 16；並附上兩筆獨立測試 Thread（`THREAD_MOBILE_ID`、`THREAD_KEYBOARD_ID`，兩筆租約 `expires_at` 均須涵蓋整段實測時間——到期後 `lease_active=false` 不能接手、回覆或交還）的建立／重置命令與 PBX 轉接結果送入方式（禁止連接正式資料庫或填入真實第三方憑證）。
+- **既有狀況**：[scripts/run_full_v1.py](../../../scripts/run_full_v1.py) 原本的 `serve` 未配置 `threads` 也未掛載 `clients/full_v1/`，而 CI 的 [api_server.py](../../../tests/full_v1_browser/api_server.py) 由 Playwright 以 `stdin` 驅動並綁隨機埠。
+- **DEV-70 補齊內容**：新增 `python3 scripts/run_full_v1.py phone-acceptance {start,status,reset,pbx,stop}` 與 [services/application/__main__.py](../../../services/application/__main__.py) 的 `create_same_origin_workbench_wsgi`、`PhoneAcceptanceHarness`，固定綁定 `127.0.0.1:<port>`，同時提供 `clients/full_v1/` 靜態檔與正式 `Application`＋`ThreadRuntime`＋拋棄式 PostgreSQL 16，內建兩筆獨立 Thread（預設 4 小時租約）、重置、PBX 結果送入與完整關閉。
 
-### 缺口 2：手機瀏覽器無法自行注入 `Authorization: Bearer` 標頭，登入必停在「登入逾時」
+### 缺口 2（已補齊，正式模式拒絕）：測試入口注入 `Authorization: Bearer` 合成登入
 
-- **原始碼依據**：
-  - [thread-workbench.html](../../../clients/full_v1/thread-workbench.html) 第 53 行的 `fetch(path, options)` **不帶任何認證憑證**。
-  - [services/application/http.py](../../../services/application/http.py) 的 `StaticSessionResolver.resolve()` **只接受 `Authorization: Bearer <token>` 標頭**（未帶標頭一律回傳 `None` → HTTP `401`）。
-  - CI 的瀏覽器測試能登入，是因為 [api.spec.mjs](../../../tests/full_v1_browser/api.spec.mjs) 第 66 行由 Playwright 的 `extraHTTPHeaders` 在瀏覽器 context 層級注入 `Authorization: Bearer <token>`。
-  - `SRC-01`（同檔第 175–180 行）已直接斷言：未注入標頭時呼叫登入會收到 `401 application/problem+json`，畫面顯示**「登入逾時」**。
-  - 一般實體手機瀏覽器（iOS Safari、Android Chrome）無法自行設定固定 `Authorization` 請求標頭。
-- **由誰補齊**：測試環境建置負責人／部署認證邊界負責人。
-- **建議做法**：僅限**隔離測試機**的本機反向代理（與 `tailscale serve` 或 Caddy／Ingress 串接，對後端只連 `127.0.0.1`），僅對 `/v1/*` 路徑注入單一合成測試帳號的 `Authorization: Bearer <合成測試 token>` 標頭（或由平台先完成正式部署端登入／Session Cookie 邊界）。**嚴禁**將 token 寫死在 `clients/full_v1/` 前端程式碼內或提交到 repository。
+- **既有狀況**：[thread-workbench.html](../../../clients/full_v1/thread-workbench.html) 第 53 行的 `fetch` 不帶憑證，[services/application/http.py](../../../services/application/http.py) 的 `StaticSessionResolver` 只認 `Authorization: Bearer`；未注入時回 `401`（「登入逾時」）。
+- **DEV-70 補齊內容**：由 `SameOriginWorkbenchWSGI` 僅在明確允許、非正式環境變數、`ThreadRuntime.environment == "MOCK"`、`StaticSessionResolver`、`bind_host == "127.0.0.1"` 與 `FV1_PROVIDER_MODE == "offline"` 全部成立時，對未帶 `Authorization` 的 `/v1/*` 請求注入合成測試帳號憑證；正式模式與 `--no-synthetic-login` 一律拒絕，前端程式碼仍不含任何憑證。
 
 > [!WARNING]
 > **注入合成登入後的信任邊界（必讀）**
@@ -131,7 +122,7 @@
 
 ## 建議結論
 
-1. **在前置缺口 1 與缺口 2 補齊之前，四種方案皆不可執行手機實測。**
+1. **兩項本機隔離入口缺口已於 `VOICE-E2E-TRAVEL-01-DEV-70` 補齊（僅綁 `127.0.0.1`）；在取得人員授權並對準 `NEW_MERGE_SHA` 之前，仍不得開放對手機的私人連線。**
 2. 前置補齊後，**本次 `V1-AT-047` 與 `V1-AT-060` 手機實測建議採用方案 A（Tailscale 私有網狀 VPN + `tailscale serve` HTTPS + 本機反代注入合成登入）**：免費、零公網暴露、免裝自簽 CA、ACL 可精確鎖定指定測試手機節點（第二部分採選項 A1 於測試機本機執行，或採選項 A2 僅多加單一指定第二測試裝置節點），且關閉與雙端驗證步驟單純可稽核。
 3. 若測試者與測試機身處同一現場且不願安裝 VPN App，改採**方案 B（獨享私密熱點 + Caddy／mkcert）**；採選項 B2 讓第二裝置連入時，測後務必**從手機與所有曾安裝測試 CA 的第二裝置逐一移除測試 CA**。
 4. 待未來進入完整雲端整合、真實渠道 Webhook 或 RAGFlow 實機階段（參考 [gcp-topology.json](../../../deploy/ragflow/gcp-topology.json)），再另行提出預算與授權申請評估**方案 D**。
