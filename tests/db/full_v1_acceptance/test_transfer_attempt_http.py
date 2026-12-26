@@ -27,7 +27,7 @@ from services.voice.gateway import TravelGateway
 from services.voice.thread_binding import TrustedVoiceBinding
 from tests.db.full_v1_application.test_thread_http import login
 from tests.db.full_v1_schema.test_thread import END, grant, inbound, ref, room, stores, uid
-from tests.db.full_v1_voice.test_travel_gateway_pg import call
+from tests.db.full_v1_voice.test_travel_gateway_pg import call, send
 from tests.full_v1.application.test_http_entrypoint import call as http
 
 
@@ -625,6 +625,20 @@ def test_restart_never_repeats_an_accepted_transfer(desk):
     assert desk.transfer(key) == CONFLICT
     assert desk.evidence(key) == (200, "REQUESTED")
     assert desk.links() == [(key, remote)] and desk.accepted == [remote]
+
+
+def test_caller_hangs_up_before_the_result_is_recorded(desk):
+    """通話已關閉，仍可以原鍵補回受理結果，供應商回報的失敗才能入帳並建立跟催。"""
+    key, remote = _unresolved(desk, "RESULT")
+    assert send(desk.gateway, desk.route, 1, "ended")["status"] == "ok"
+    assert desk.links() == []
+    assert desk.evidence(key) == (200, "REQUESTED") and desk.links() == [(key, remote)]
+    desk.result(remote, TransferState.FAILED_NO_AGENT)
+    assert desk.evidence(key) == (200, "FAILED") and desk.accepted == [remote]
+    with desk.transaction(None) as conn:
+        assert voice_repository.get_session(conn, **desk.route.local())["status"] == "CLOSED"
+        assert conn.execute("SELECT work_type FROM work WHERE id=%s", (key,)).fetchone() == (
+            "VOICE_TRANSFER_FOLLOWUP",)
 
 
 def test_provider_report_may_precede_the_result_record(desk):

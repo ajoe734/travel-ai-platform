@@ -838,7 +838,9 @@ UCV-AT-002、005、007～010）補上真人在同一工作台接手、文字回�
 `transfer` 只接受 `session_id`；目的地由伺服器既有語音路由決定，用戶端沒有任何欄位可指定去向，
 多餘欄位由伺服器既定地回 `INVALID_REQUEST`（`_COMMANDS["transfer"]={"session_id"}` 的集合比對），
 用戶端不吞掉此錯誤，原樣呈現為 `ERROR` 階段。`transfer` 必須帶標準 UUID 的 `Idempotency-Key`，該鍵就是
-`voice_transfer.id` 與回應的 `attempt_id`，重複使用回 409。
+`voice_transfer.id` 與回應的 `attempt_id`，重複使用回 409。伺服器先提交這把鍵的完整操作，再於交易外呼叫供應商，
+每把鍵最多外呼一次。結果沒有落帳時由 `transfer-evidence` 以原鍵向供應商查核並補記，見
+[時間線消費契約](../../specs/full_v1/application/timeline.md)「提交與外呼的順序」。
 
 **有活動 Work 時，`claim`／`release` 之間必須插入既有 `groups.work` 的 `take-over`**（修訂：先前
 版本本節遺漏此步驟）。`work.return-to-ai` 要求 Case `current_owner` 已是本人 `EMPLOYEE` 且存在
