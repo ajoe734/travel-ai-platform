@@ -1,0 +1,76 @@
+{
+  "mode": "rehearsal",
+  "not_formal_acceptance": true,
+  "candidate_sha": "a4ef2b2bacd9196437f546ce1ab361eee94d44e3",
+  "run_id": "51956741896",
+  "run_attempt": 1,
+  "jobs": {
+    "validate": {
+      "job": "160640675928",
+      "receipt": "unit.json",
+      "original_log_sha256": "b79f5bc1064475f0b8ac57da41f5ffdb9224029aa895afbca3cb30e8eac8eaf8"
+    },
+    "db-repository-tests": {
+      "job": "160640676304",
+      "receipt": "db.json",
+      "original_log_sha256": "38cbdabab5627625ea177278e1d6434df788f6f9f71adf20240ba05e587a2ca8"
+    },
+    "db-migration-lifecycle": {
+      "job": "160640676183",
+      "original_log_sha256": "6fb336de59518c4bd7ba6a9dc2bd15ea462c06c32b0e0a12578105ddc95ea45a"
+    }
+  },
+  "audit_complete": false,
+  "audit_counts": {
+    "passed": 69,
+    "failed": 0,
+    "skipped": 0,
+    "not_run": 0,
+    "external_pending": 3
+  },
+  "audit_gap_ids": [
+    "V1-AT-047",
+    "V1-AT-059",
+    "V1-AT-060"
+  ],
+  "audit_error_count": 0,
+  "template_source_sha": "541bb21d7ce5d81001b1071ba74e2a5a0144d1ca",
+  "case_ast_comparison": {
+    "unchanged_count": 72,
+    "changed": [],
+    "uncomparable": []
+  },
+  "observed_not_reused": [
+    {
+      "id": "V1-AT-047",
+      "case": "tests/full_v1_interaction/test_accessibility_assertions.py::test_mobile",
+      "status": "external_pending",
+      "reason": "non_passed_status:external_pending"
+    },
+    {
+      "id": "V1-AT-059",
+      "case": "tests/full_v1/connectors/test_capabilities.py::test_voice_capabilities_and_receipts",
+      "status": "external_pending",
+      "reason": "non_passed_status:external_pending"
+    },
+    {
+      "id": "V1-AT-060",
+      "case": "tests/full_v1_interaction/test_accessibility_assertions.py::test_keyboard[True]",
+      "status": "external_pending",
+      "reason": "non_passed_status:external_pending"
+    }
+  ],
+  "synthetic_external_pending_cases": {
+    "V1-AT-047": [
+      "PASSED"
+    ],
+    "V1-AT-059": [
+      "PASSED"
+    ],
+    "V1-AT-060": [
+      "PASSED"
+    ]
+  },
+  "scenario_cases_checked": 31,
+  "scenario_failures": []
+}
