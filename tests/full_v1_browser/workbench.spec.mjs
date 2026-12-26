@@ -8,7 +8,7 @@
 // 3. 焦點不得掉到 body，也不得停在沒有可見焦點樣式的元件。
 import { createHash } from 'node:crypto';
 import { expect, test as base } from '@playwright/test';
-import { AUDIO_STATUSES, DENIED, ID, LONG, Scenario, UNAVAILABLE, clientFile, startServer } from './server.mjs';
+import { AUDIO_STATUSES, DECISION, DENIED, ID, LONG, Scenario, UNAVAILABLE, clientFile, startServer } from './server.mjs';
 
 const PAGE = '/thread-workbench.html';
 
@@ -195,6 +195,48 @@ async function openThread(page) {
 }
 
 const app = page => page.locator('#threadApp');
+
+// -- 必要處理事項 -----------------------------------------------------------
+// 決定案例併入既有編號，工作流程的必要清單不變。
+
+async function openDecision(page, kind) {
+  await expect(page.locator('#open-decisions-btn, #decisions-heading')).toBeVisible();
+  if (await page.locator('#open-decisions-btn').count()) await page.click('#open-decisions-btn');
+  await page.click(`#open-decision-${DECISION[kind]}`);
+  await expect(page.locator('#decision-heading')).toBeVisible();
+}
+
+const decided = (page, text) => expect(page.locator('#decision-status')).toContainText(text);
+const choices = scenario => scenario.posts().filter(c => ['approve', 'decide'].includes(c.action));
+
+// 畫面要看得到批准綁定的完整內容，不必回桌機或另開頁面。
+async function showsCard(page, scenario, kind) {
+  const card = scenario.desk.cards[DECISION[kind]];
+  for (const value of [card.reason, card.evidence_summary, card.impact, `${card.amount} ${card.currency}`, card.payload_hash,
+    ...card.options.map(o => o.description)]) await expect(app(page)).toContainText(value);
+  await expect(page.locator('#threadApp dd time')).toBeVisible();
+}
+
+// 在目前的寬度或縮放下檢查清單、兩種決定與結果的重排，並完成兩筆決定。
+async function decidesReflowed(page, scenario, testInfo) {
+  await page.click('#open-decisions-btn');
+  await expect(page.locator('#decisions-list li')).toHaveCount(2);
+  await reflows(page, testInfo, '必要處理事項');
+  for (const [kind, option, result] of [['refund', 1, '已拒絕'], ['booking', 0, '已同意']]) {
+    await openDecision(page, kind);
+    await showsCard(page, scenario, kind);
+    await reflows(page, testInfo, `${kind} 決定`);
+    await page.click(`label[for="decision-option-${option}"]`);
+    await expect(page.locator('#choose-btn')).toBeVisible();
+    await page.click('#choose-btn');
+    await decided(page, result);
+    await reflows(page, testInfo, `${kind} 結果`);
+    await page.click('#back-btn');
+    await expect(page.locator('#decisions-heading')).toBeVisible();
+  }
+  await expect(page.locator('#decisions-empty')).toBeVisible();
+  expect(scenario.desk.accepted).toEqual([['refund', 'KEEP_ORIGINAL'], ['booking', 'approve']]);
+}
 const gate = () => { let open; const wait = new Promise(resolve => { open = resolve; }); return { wait, open }; };
 
 test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page, open, browser }, testInfo) => {
@@ -221,7 +263,7 @@ test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page
   expect(await page.evaluate(async () => (await fetch('/README.md')).status)).toBe(404);
 });
 
-test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核、交還與返回', async ({ page, open, lens }) => {
+test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核、交還與返回，以及退款與訂位決定', async ({ page, open, lens }) => {
   const scenario = await open();
   const step = async (name, id) => { await focusIs(page, id, name); if (await active(page) !== 'body') await focusPainted(page, lens, name); };
 
@@ -289,6 +331,53 @@ test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核�
   await expect(page.locator('#thread-id-input')).toBeVisible();
   await step('返回', 'open-thread-btn');
   expect(scenario.writes().map(c => c.action)).toEqual(['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai']);
+
+  await press(page, 'open-decisions-btn');
+  await expect(page.locator('#decisions-list li')).toHaveCount(2);
+  await step('開啟必要處理事項', 'decisions-heading');
+  await press(page, `open-decision-${DECISION.refund}`);
+  await expect(page.locator('#choose-btn')).toBeVisible();
+  await step('開啟退款決定', 'decision-heading');
+  await showsCard(page, scenario, 'refund');
+  // 沒有預選，不選就送出不成立，焦點留在原按鈕。
+  await press(page, 'choose-btn');
+  await expect(page.locator('#decision-notice')).toContainText('請先選擇一項決定');
+  await step('尚未選擇就送出', 'choose-btn');
+  expect(choices(scenario)).toEqual([]);
+  await tabTo(page, 'decision-option-0');
+  await page.keyboard.press('Space');
+  await expect(page.locator('#decision-option-0')).toBeChecked();
+  await step('選擇決定', 'decision-option-0');
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#decision-option-1')).toBeChecked();
+  await page.keyboard.press('ArrowUp');
+  await expect(page.locator('#decision-option-0')).toBeChecked();
+  await press(page, 'choose-btn');
+  await decided(page, '已同意');
+  await expect(app(page)).toContainText('同意本次例外（由您決定）');
+  await expect(app(page)).toContainText('退款仍須旅客確認');
+  await step('退款決定成立', 'decision-heading');
+  await press(page, 'back-btn');
+  await expect(page.locator('#decisions-list li')).toHaveCount(1);
+  await step('已決定的一筆離開清單', 'decisions-heading');
+  await press(page, `open-decision-${DECISION.booking}`);
+  await expect(page.locator('#choose-btn')).toBeVisible();
+  // 還沒決定就返回，焦點回到觸發的按鈕。
+  await press(page, 'back-btn');
+  await expect(page.locator('#decisions-list li')).toHaveCount(1);
+  await step('沒有決定就返回', `open-decision-${DECISION.booking}`);
+  await page.keyboard.press('Enter');
+  await tabTo(page, 'decision-option-0');
+  await page.keyboard.press('Space');
+  await press(page, 'choose-btn', 'Space');
+  await decided(page, '已同意');
+  await expect(app(page)).toContainText('仍以供應商的查核結果為準');
+  await press(page, 'back-btn');
+  await expect(page.locator('#decisions-empty')).toBeVisible();
+  await press(page, 'back-btn');
+  await expect(page.locator('#thread-id-input')).toBeVisible();
+  await step('返回工作台', 'open-decisions-btn');
+  expect(scenario.desk.accepted).toEqual([['refund', 'APPROVE_EXCEPTION'], ['booking', 'approve']]);
 });
 
 test('FOCUS-01 讀取中移到回覆欄輸入，重繪後焦點與未送出的文字都保留', async ({ page, open }) => {
@@ -363,7 +452,7 @@ async function claimThenConfirm(page, scenario, beforeConfirm) {
 const LONG_CASE = { long: true, voiceAudio: ['CONSENT_REQUIRED', 'DENIED'], transcriptAudio: ['REDACTED'] };
 
 for (const width of [320, 390, 1280]) {
-  test(`RWD-${width} 寬 ${width} CSS px 沒有水平捲動、裁切或遮擋，含長識別碼與長 business_key`, async ({ page, open }, testInfo) => {
+  test(`RWD-${width} 寬 ${width} CSS px 沒有水平捲動、裁切或遮擋，含長識別碼與長 business_key，並完成兩筆決定`, async ({ page, open }, testInfo) => {
     await page.setViewportSize({ width, height: 800 });
     const scenario = await open(LONG_CASE);
     await reflows(page, testInfo, '登入');
@@ -389,6 +478,8 @@ for (const width of [320, 390, 1280]) {
     await page.click('#thread-refresh-btn');
     await expect(app(page)).toContainText('CHANNEL_UNAVAILABLE');
     await reflows(page, testInfo, '讀取失敗');
+    await page.click('#back-btn');
+    await decidesReflowed(page, scenario, testInfo);
   });
 }
 
@@ -396,7 +487,7 @@ for (const width of [320, 390, 1280]) {
 for (const [zoom, viewport] of [[100, { width: 1280, height: 1024 }], [200, { width: 640, height: 512 }], [400, { width: 320, height: 256 }]]) {
   test.describe(() => {
     test.use({ viewport, deviceScaleFactor: zoom / 100 });
-    test(`ZOOM-${zoom} 等效 ${zoom}% 縮放下可檢閱並完成接手確認`, async ({ page, open, lens }, testInfo) => {
+    test(`ZOOM-${zoom} 等效 ${zoom}% 縮放下可檢閱並完成接手確認與兩筆決定`, async ({ page, open, lens }, testInfo) => {
       const scenario = await open(LONG_CASE);
       expect(await page.evaluate(() => [innerWidth, innerHeight, devicePixelRatio])).toEqual([viewport.width, viewport.height, zoom / 100]);
       await openThread(page);
@@ -409,6 +500,8 @@ for (const [zoom, viewport] of [[100, { width: 1280, height: 1024 }], [200, { wi
         await expect(page.locator('#confirm-take-over-btn')).toBeInViewport({ ratio: 1 });
         await focusPainted(page, lens, '確認接手按鈕');
       });
+      await page.click('#back-btn');
+      await decidesReflowed(page, scenario, testInfo);
     });
   });
 }
@@ -445,7 +538,7 @@ test('AUDIO-02 逐字稿自己的錄音狀態也有可見原因', async ({ page,
   }
 });
 
-test('AUDIO-03 不需音訊即可完成轉接查核與回覆', async ({ page, open }) => {
+test('AUDIO-03 不需音訊即可完成轉接查核、回覆與兩筆決定', async ({ page, open }) => {
   await page.addInitScript(() => {
     window.audioUse = [];
     HTMLMediaElement.prototype.play = async function () { window.audioUse.push('play'); };
@@ -463,11 +556,21 @@ test('AUDIO-03 不需音訊即可完成轉接查核與回覆', async ({ page, op
   await expect(app(page)).toContainText('尚未確認，不得顯示為已送出');
   await expect(page.locator('li.event')).toHaveCount(7);
   expect(scenario.posts('reply')).toHaveLength(1);
+  await page.click('#back-btn');
+  for (const kind of ['refund', 'booking']) {
+    await openDecision(page, kind);
+    await showsCard(page, scenario, kind);
+    await page.check('#decision-option-0');
+    await page.click('#choose-btn');
+    await decided(page, '已同意');
+    await page.click('#back-btn');
+  }
+  expect(scenario.desk.accepted).toHaveLength(2);
   expect(await page.locator('audio,video').count()).toBe(0);
   expect(await page.evaluate(() => window.audioUse)).toEqual([]);
 });
 
-test('NEG-01 回覆結果不明：只能查核，查到原事件後不重送', async ({ page, open }) => {
+test('NEG-01 回覆或決定結果不明：只能查核，查到原結果後不重送', async ({ page, open }) => {
   const scenario = await open();
   await openThread(page);
   await page.click('#claim-btn');
@@ -486,6 +589,30 @@ test('NEG-01 回覆結果不明：只能查核，查到原事件後不重送', a
   await focusIs(page, 'thread-heading', '查核完成');
   expect(scenario.posts('reply')).toHaveLength(1);
   expect(scenario.writes()).toHaveLength(before + 1);
+
+  // 決定已成立但回應中斷，查核後直接顯示原決定。沒有送達的那一筆仍待決定，由真人重新選擇。
+  await page.click('#back-btn');
+  for (const [kind, apply] of [['refund', true], ['booking', false]]) {
+    const action = kind === 'refund' ? 'decide' : 'approve';
+    await openDecision(page, kind);
+    await page.check('#decision-option-0');
+    scenario.fault(action, { apply, cut: true });
+    await press(page, 'choose-btn');
+    await expect(app(page)).toContainText('這次決定的結果尚未確認，請勿重新送出');
+    await focusIs(page, 'decision-heading', `${kind} 決定結果不明`);
+    await expect(page.locator('#threadApp button')).toHaveText(['重新查核', '返回', '登出']);
+    await press(page, 'recheck-btn');
+    if (!apply) {
+      await expect(page.locator('#decision-notice')).toContainText('沒有查到上次送出的決定');
+      expect(scenario.posts(action)).toHaveLength(1);
+      await page.check('#decision-option-0');
+      await press(page, 'choose-btn');
+    }
+    await decided(page, '已同意');
+    expect(scenario.posts(action)).toHaveLength(apply ? 1 : 2);
+    await page.click('#back-btn');
+  }
+  expect(scenario.desk.accepted).toEqual([['refund', 'APPROVE_EXCEPTION'], ['booking', 'approve']]);
 });
 
 test('NEG-02 轉接回應中斷：重新查核以原鍵查到狀態並恢復操作，不重送', async ({ page, open }) => {
@@ -536,9 +663,22 @@ test('NEG-03 撤權：寫入或讀取被拒後清空受限資料，不再送出'
     await expect(page.locator('#login-btn')).toBeVisible();
     expect(scenario.writes()).toHaveLength(before + (when === '寫入' ? 1 : 0));
   }
+  // 停在決定畫面時撤權：這次決定不成立，原因、證據與金額都不留在畫面。
+  const scenario = await open();
+  await login(page);
+  await openDecision(page, 'refund');
+  await page.check('#decision-option-0');
+  scenario.revoked = true;
+  await press(page, 'choose-btn');
+  await expect(app(page)).toContainText('工作階段已被收回');
+  await focusIs(page, 'home-heading', '決定時被撤權');
+  const { id, payload_hash, reason, evidence_summary } = scenario.desk.cards[DECISION.refund];
+  const html = await page.content();
+  for (const value of [id, payload_hash, reason, evidence_summary]) expect(html.includes(value)).toBe(false);
+  expect(scenario.desk.accepted).toEqual([]);
 });
 
-test('NEG-04 讀取失敗：顯示原因並可重試，已完成的寫入不重送', async ({ page, open }) => {
+test('NEG-04 讀取失敗可重試，已完成的寫入不重送。過期、內容變更或他人已處理的決定被拒並顯示目前狀態', async ({ page, open }) => {
   const scenario = await open();
   await openThread(page);
   await page.click('#claim-btn');
@@ -559,6 +699,22 @@ test('NEG-04 讀取失敗：顯示原因並可重試，已完成的寫入不重�
   await focusIs(page, 'thread-heading', '重試成功');
   expect(scenario.posts('reply')).toHaveLength(1);
   expect(scenario.writes()).toHaveLength(before + 1);
+
+  for (const [status, label, reason] of [['EXPIRED', '已過期', '決策已過期'], ['CHANGED', '內容已變更', '內容已變更'], ['REJECTED', '已拒絕', '決策已處理']]) {
+    const late = await open();
+    await login(page);
+    await openDecision(page, 'refund');
+    await page.check('#decision-option-0');
+    Object.assign(late.desk.cards[DECISION.refund], { status, ...(status === 'REJECTED' ? { selected_option_id: 'KEEP_ORIGINAL', decided_by: ID.colleague } : {}) });
+    await press(page, 'choose-btn');
+    await expect(page.locator('#decision-notice')).toContainText(`這次決定沒有成立：${reason}`);
+    await decided(page, label);
+    await expect(page.locator('#choose-btn')).toHaveCount(0);
+    await focusIs(page, 'decision-heading', `${label} 的決定被拒`);
+    if (status === 'REJECTED') await expect(app(page)).toContainText('維持原條件');
+    expect(late.desk.accepted).toEqual([]);
+    expect(choices(late)).toHaveLength(1);
+  }
 });
 
 test('NEG-05 送出中連按不重複寫入', async ({ page, open }) => {
@@ -575,6 +731,18 @@ test('NEG-05 送出中連按不重複寫入', async ({ page, open }) => {
   release();
   await expect(page.locator('li.event')).toHaveCount(7);
   expect(scenario.posts('reply')).toHaveLength(1);
+  await page.click('#back-btn');
+  await openDecision(page, 'booking');
+  await page.check('#decision-option-0');
+  const held = gate();
+  scenario.fault('approve', { gate: held.wait });
+  await tabTo(page, 'choose-btn');
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Enter');
+  await expect.poll(() => scenario.posts('approve').length).toBe(1);
+  held.open();
+  await decided(page, '已同意');
+  expect(scenario.posts('approve')).toHaveLength(1);
+  expect(scenario.desk.accepted).toEqual([['booking', 'approve']]);
 });
 
 test('NEG-06 併入 Work 結果不明：查核失敗與尚未查到都保留原因，只有真人能再送', async ({ page, open }) => {

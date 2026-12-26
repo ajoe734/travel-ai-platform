@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { expect, test as base } from '@playwright/test';
-import { ID, Scenario, clientFile, startServer } from './server.mjs';
+import { DECISION, ID, Scenario, clientFile, startServer } from './server.mjs';
 
 const HOST = fileURLToPath(new URL('./api_server.py', import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -49,6 +49,14 @@ const test = base.extend({
     for (const host of hosts) {
       // 每個案例結束時的資料庫紀錄留在結果檔，摘要由工作流程列出。
       const { fingerprint, ...facts } = await host.facts();
+      if (facts.decisions) {
+        testInfo.annotations.push({ type: 'database', description: `決定 ${facts.decisions.map(d => d.slice(1).join(' ')).join('、')}，` +
+          `批准 ${facts.approvals.length}、訂位任務 ${facts.tasks}、退款 ${facts.refunds.join('、') || '零筆'}` });
+        await testInfo.attach('decisions.json', { body: JSON.stringify(facts, null, 1), contentType: 'application/json' });
+        const log = await host.close();
+        if (log.trim()) await testInfo.attach('api_server.log', { body: log, contentType: 'text/plain' });
+        continue;
+      }
       const [epoch, state] = facts.leases.at(-1), [kind, , revision] = facts.case;
       const claims = facts.lease_events.filter(([event]) => event === 'CLAIM').length;
       testInfo.annotations.push({ type: 'database', description: `epoch ${epoch} ${state}，案件 ${kind} 版次 ${revision}，` +
@@ -155,6 +163,49 @@ async function cleared(page, host, extra = []) {
   expect([left.stored, left.cookie]).toEqual([0, '']);
 }
 
+// -- 必要處理事項 -----------------------------------------------------------
+// 由正式組裝建立一筆待核准訂位與一筆超出自動上限的退款，登入者是店長。案例併入既有編號，必要清單不變。
+
+const deciding = { refund: ['decide', 'APPROVE_EXCEPTION'], booking: ['approve', 'approve'] };
+
+async function decisions({ open, signIn }) {
+  const host = await open({ kind: 'decisions' });
+  const user = await signIn(host, 'dev-merchant');
+  await login(user.page);
+  await user.page.click('#open-decisions-btn');
+  await expect(user.page.locator('#decisions-list li')).toHaveCount(2);
+  return { host, user };
+}
+
+async function openDecision({ page }, host, kind) {
+  await page.click(`#open-decision-${host[kind]}`);
+  await expect(page.locator('#choose-btn')).toBeVisible();
+}
+
+// 目前這筆決定在資料庫的狀態與選項，以及批准筆數。
+async function decisionFacts(host, kind) {
+  const { decisions: rows, approvals } = await host.facts();
+  const [id, , status, option] = rows.filter(([, type]) => type === { booking: 'BOOKING_APPROVAL', refund: 'AFTERCARE_EXCEPTION' }[kind]).at(-1);
+  return { status, option, approvals: approvals.filter(decision => decision === id).length };
+}
+
+const undecided = { status: 'PENDING', option: null, approvals: 0 };
+
+// 畫面內容與正式 API 回應逐項相同，批准送出的就是這個版本。
+async function submitted({ page, sent, posts }, host, kind) {
+  const [action, option] = deciding[kind];
+  const command = only(posts(action));
+  const card = await sent.filter(c => c.action === 'challenge' && c.path.includes(host[kind])).at(0).response.json();
+  expect(command.path).toBe(`/v1/${kind}s/${host[kind]}/${action}`);
+  expect(command.key).toMatch(UUID);
+  expect(command.body).toEqual({ id: card.id, revision: card.revision, payload_hash: card.payload_hash, option });
+  expect(await decisionFacts(host, kind)).toEqual({ status: 'APPROVED', option, approvals: 1 });
+  for (const value of [card.reason, card.evidence_summary, card.impact, `${card.amount} ${card.currency}`, card.payload_hash]) {
+    await expect(app(page)).toContainText(value);
+  }
+  return command;
+}
+
 const kinds = facts => facts.lease_events.map(([kind]) => kind);
 const only = list => { expect(list).toHaveLength(1); return list[0]; };
 
@@ -180,7 +231,7 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   expect((await context.request.allHeaders()).authorization).toBeUndefined();
 });
 
-test('FLOW-01 接手、回覆、轉接查核、交還，逐步核對資料庫', async ({ open, signIn }) => {
+test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決定，逐步核對資料庫', async ({ open, signIn }) => {
   const host = await open();
   const user = await signIn(host, 'staff');
   const { page, posts } = user;
@@ -266,9 +317,29 @@ test('FLOW-01 接手、回覆、轉接查核、交還，逐步核對資料庫', 
     ['release', 200], ['return-to-ai', 200]]);
   await page.click('#back-btn');
   await expect(page.locator('#thread-id-input')).toBeVisible();
+
+  await test.step('退款與訂位決定', async () => {
+    const { host: shop, user: manager } = await decisions({ open, signIn });
+    const before = await shop.facts();
+    for (const kind of ['refund', 'booking']) {
+      await openDecision(manager, shop, kind);
+      expect(await decisionFacts(shop, kind)).toEqual(undecided);
+      await manager.page.check('#decision-option-0');
+      await manager.page.click('#choose-btn');
+      await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+      await submitted(manager, shop, kind);
+      await manager.page.click('#back-btn');
+      await expect(manager.page.locator(`#open-decision-${shop[kind]}`)).toHaveCount(0);
+    }
+    await expect(manager.page.locator('#decisions-empty')).toBeVisible();
+    // 商家同意不等於已退款。旅客確認後才執行，而且只退一次。
+    expect(await shop.facts()).toMatchObject({ tasks: before.tasks + 1, refunds: [] });
+    expect(await shop.send('finish_refund')).toBe(200);
+    expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+  });
 });
 
-test('CUT-REPLY 回覆提交後中斷，只查核原操作', async ({ open, signIn }) => {
+test('CUT-REPLY 回覆或決定提交後中斷，只查核原操作', async ({ open, signIn }) => {
   const host = await open();
   const user = await signIn(host, 'staff');
   const { page, posts } = user;
@@ -288,6 +359,25 @@ test('CUT-REPLY 回覆提交後中斷，只查核原操作', async ({ open, sign
   // 以原鍵重送同一內容，伺服器拒絕而不產生第二筆。
   expect(await post(page, `/v1/threads/${host.thread}/reply`, body, key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
   await unchanged(host, after, '查核與原鍵重送');
+
+  await test.step('決定提交後中斷', async () => {
+    const { host: shop, user: manager } = await decisions({ open, signIn });
+    for (const kind of ['refund', 'booking']) {
+      await openDecision(manager, shop, kind);
+      await manager.page.check('#decision-option-0');
+      await shop.send('cut', { action: deciding[kind][0] });
+      await manager.page.click('#choose-btn');
+      await expect(app(manager.page)).toContainText('這次決定的結果尚未確認，請勿重新送出');
+      const recorded = await shop.facts();
+      await manager.page.click('#recheck-btn');
+      await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+      const command = await submitted(manager, shop, kind);
+      // 沒有頁面取得的確認，直接重送同一內容也不成立。
+      expect(await post(manager.page, command.path, command.body, randomUUID())).toMatchObject({ status: 400 });
+      expect(await shop.facts()).toEqual(recorded);
+      await manager.page.click('#back-btn');
+    }
+  });
 });
 
 test('CUT-CLAIM 接手提交後中斷，查核原鍵並確認後才續辦', async ({ open, signIn }) => {
@@ -637,7 +727,7 @@ async function offers(page, ids) {
   }
 }
 
-test('STATE-01 租約不符的操作頁面不提供，舊畫面或直接送出時由伺服器拒絕，不登出也不寫入', async ({ open, signIn }) => {
+test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒絕，不登出也不寫入', async ({ open, signIn }) => {
   const host = await open();
   const thread = `/v1/threads/${host.thread}`;
   // 繞過頁面直接送出，核對伺服器在各種 epoch 與接手者的拒絕。
@@ -687,6 +777,46 @@ test('STATE-01 租約不符的操作頁面不提供，舊畫面或直接送出�
     await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
     await offers(page, []);
   }
+
+  await test.step('開啟後才過期、變更或由另一個畫面處理的決定', async () => {
+    const { host: shop, user: manager } = await decisions({ open, signIn });
+    const other = await signIn(shop, 'dev-merchant');
+    await login(other.page);
+    await other.page.click('#open-decisions-btn');
+    // 每一輪先在兩個畫面開啟，再改變狀態，最後由舊畫面送出。
+    const late = async (kind, change, label) => {
+      const { page, posts } = manager;
+      await openDecision(manager, shop, kind);
+      await page.check('#decision-option-0');
+      await change();
+      const expected = await shop.facts();
+      await page.click('#choose-btn');
+      await expect(page.locator('#decision-notice'), label).toContainText('這次決定沒有成立');
+      await expect(page.locator('#decision-status'), label).toContainText(label);
+      await expect(page.locator('#choose-btn')).toHaveCount(0);
+      expect(posts(deciding[kind][0]).at(-1).status, label).toBe(409);
+      expect(await shop.facts(), label).toEqual(expected);
+      await page.click('#back-btn');
+      await expect(page.locator('#decisions-heading')).toBeVisible();
+    };
+    await late('booking', () => shop.send('revise'), '內容已變更');
+    await late('refund', async () => {
+      await openDecision(other, shop, 'refund');
+      await other.page.check('#decision-option-1');
+      await other.page.click('#choose-btn');
+      await expect(other.page.locator('#decision-status')).toContainText('已拒絕');
+    }, '已拒絕');
+    expect(await shop.send('finish_refund')).toBe(409);
+    expect((await shop.facts()).refunds).toEqual([]);
+    const { host: expiring, user: slow } = await decisions({ open, signIn });
+    await openDecision(slow, expiring, 'refund');
+    await slow.page.check('#decision-option-0');
+    await expiring.send('expire', { decision: expiring.refund });
+    await slow.page.click('#choose-btn');
+    await expect(slow.page.locator('#decision-notice')).toContainText('決策已過期');
+    await expect(slow.page.locator('#decision-status')).toContainText('已過期');
+    expect(await decisionFacts(expiring, 'refund')).toEqual(undecided);
+  });
 });
 
 // 在頁面的請求送達前，先由同一位員工的另一個工作階段改變租約。
@@ -814,6 +944,21 @@ for (const when of ['寫入', '讀取']) {
     await expect(app(page)).toContainText('工作階段已被收回');
     await cleared(page, host);
     await unchanged(host, before, '撤權後');
+
+    await test.step('停在決定畫面時撤權', async () => {
+      const { host: shop, user: manager } = await decisions({ open, signIn });
+      await openDecision(manager, shop, 'refund');
+      const card = await manager.posts('challenge').at(-1).response.json();
+      await manager.page.check('#decision-option-0');
+      await shop.send('revoke_membership');
+      const pending = await shop.facts();
+      await manager.page.click(when === '寫入' ? '#choose-btn' : '#decision-refresh-btn');
+      await expect(app(manager.page)).toContainText('工作階段已被收回');
+      expect(manager.sent.at(-1)).toMatchObject({ action: when === '寫入' ? 'decide' : 'challenge', status: 403 });
+      await cleared(manager.page, shop, [card.reason, card.evidence_summary, card.payload_hash]);
+      expect(await shop.facts()).toEqual(pending);
+      expect(await decisionFacts(shop, 'refund')).toEqual(undecided);
+    });
   });
 }
 
@@ -983,6 +1128,33 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
     found.push(...await compare(label, { status: response.status(), ...response.headers(), json: await response.json() },
       'POST', path, key, body));
   }
+  // 決定的清單、內容、收據與已處理狀態。quote 與 quote_id 沿用旅客確認的欄位，頁面不使用，不列入比對。
+  const { host: shop, user: manager } = await decisions({ open, signIn });
+  for (const kind of ['refund', 'booking']) {
+    await openDecision(manager, shop, kind);
+    await manager.page.check('#decision-option-0');
+    await manager.page.click('#choose-btn');
+    await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+    await manager.page.click('#back-btn');
+  }
+  await expect(manager.page.locator('#decisions-empty')).toBeVisible();
+  const decide = async (method, path, headers = {}, body) => (await fetch(server.url + path, { method, headers, body: body && JSON.stringify(body) })).json();
+  const formal = async (action, part, at = 0) => {
+    const { quote, quote_id, ...json } = await manager.sent.filter(c => c.action === action && c.path.includes(part)).at(at).response.json();
+    return json;
+  };
+  const listed = await decide('GET', '/v1/decisions');
+  found.push(...differences((await formal('decisions', '')).items[0], listed.items[0], 'decisions.items'));
+  for (const kind of ['refund', 'booking']) {
+    const path = `/v1/${kind}s/${DECISION[kind]}`, [action, option] = deciding[kind];
+    const { nonce, ...card } = await decide('POST', `${path}/challenge`, {}, {});
+    found.push(...differences(await formal('challenge', shop[kind]), { ...card, nonce }, `${kind}.challenge`));
+    const receipt = await decide('POST', `${path}/${action}`, { 'Idempotency-Key': randomUUID(), 'X-Approval-Nonce': nonce },
+      { id: card.id, revision: card.revision, payload_hash: card.payload_hash, option });
+    const accepted = await formal(action, shop[kind]);
+    found.push(...differences(accepted, receipt, `${kind}.${action}`), ...(accepted.status === receipt.status ? [] : [`${kind} 收據狀態不同`]));
+    found.push(...differences(await formal('challenge', shop[kind], -1), await decide('POST', `${path}/challenge`, {}, {}), `${kind} 已處理`));
+  }
   await server.close();
   expect([...new Set(found)]).toEqual([]);
 });
@@ -1148,7 +1320,7 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
   }
 });
 
-test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {
+test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決定，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {
   const host = await open();
   const user = await signIn(host, 'staff');
   const { page, posts } = user;
@@ -1183,6 +1355,32 @@ test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還，每次寫
     transfers: [[key, 'CONNECTED', 'CLOSED']], links: [[key]] });
   expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
   expect(await host.send('provider')).toBe(1);
+
+  await test.step('退款與訂位決定', async () => {
+    const shop = await open({ kind: 'decisions' });
+    const manager = await signIn(shop, 'dev-merchant');
+    const { page: phone, posts: sentBy } = manager;
+    await watchTouch(phone);
+    await type(phone, 'login-owner', 'staff');
+    await tap(phone, 'login-btn');
+    await tap(phone, 'open-decisions-btn');
+    await expect(phone.locator('#decisions-list li')).toHaveCount(2);
+    for (const kind of ['refund', 'booking']) {
+      await tap(phone, `open-decision-${shop[kind]}`);
+      await expect(phone.locator('#choose-btn')).toBeVisible();
+      expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+      await phone.tap('#decision-option-0');
+      await expect(phone.locator('#decision-option-0')).toBeChecked();
+      await tapRapidly(manager, 'choose-btn', deciding[kind][0]);
+      await expect(phone.locator('#decision-status')).toContainText('已同意');
+      await submitted(manager, shop, kind);
+      await tap(phone, 'back-btn');
+    }
+    await expect(phone.locator('#decisions-empty')).toBeVisible();
+    expect(sentBy().map(c => c.action).filter(action => action !== 'challenge')).toEqual(['decide', 'approve']);
+    expect(await shop.send('finish_refund')).toBe(200);
+    expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+  });
 });
 
 // 連點送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。

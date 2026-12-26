@@ -7,6 +7,7 @@
 // - claim／release／reply／transfer 與三個 -evidence 查核：
 //   services/application/threads.py 的 ThreadRuntime.workbench() 與 reply()。
 // - context 與錯誤格式：services/application/http.py。
+// - decisions、bookings 與 refunds 的 challenge、approve、decide：services/application/decisions.py、booking.py、refunds.py。
 // - work status、take-over、return-to-ai：services/workbench/service.py、services/execution/engine.py。
 // api.spec.mjs 的 SHAPE-01 以同一組動作逐項比對正式 API 的狀態碼、標頭與欄位，不一致時失敗。
 import { randomUUID } from 'node:crypto';
@@ -22,7 +23,7 @@ const uid = n => `7c9e6679-7425-40de-944b-${String(n).padStart(12, '0')}`;
 export const TENANT = uid(1);
 const ref = n => ({ tenant_id: TENANT, id: uid(n) });
 export const ID = {
-  tenant: TENANT, thread: uid(4), case: uid(2), voiceCase: uid(5), work: uid(73), task: uid(74), staff: uid(53), ai: uid(52),
+  tenant: TENANT, thread: uid(4), case: uid(2), voiceCase: uid(5), work: uid(73), task: uid(74), staff: uid(53), colleague: uid(56), ai: uid(52),
   traveler: uid(51), attempt: uid(901), text: uid(31), voice: uid(33), inbound: uid(41), transcript: uid(42),
   aiReply: uid(43), humanReply: uid(45), delivery: uid(46), receipt: uid(48),
 };
@@ -115,11 +116,69 @@ export const DENIED = problem(403, 'SCOPE_DENIED', '目前身分沒有此工作�
 export const UNAVAILABLE = problem(503, 'CHANNEL_UNAVAILABLE', '渠道暫時不可用，請先查核收據');
 const CONFLICT = problem(409, 'THREAD_CONFLICT', '對話狀態或證據不符，請重新讀取');
 const LEASE_CONFLICT = problem(409, 'VERSION_CONFLICT', '租約已變動，請重新讀取');
+const DECISION_CONFLICT = detail => problem(409, 'VERSION_CONFLICT', detail);
 const INVALID = problem(400, 'INVALID_REQUEST', '對話命令欄位不符');
 const NOT_FOUND = problem(404, 'RESOURCE_NOT_FOUND', '找不到資源或目前無權存取');
 const ok = json => ({ status: 200, json });
 // 正式 API 只接受小寫標準 UUID 作為冪等鍵。
 const KEY = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+// 待商家決定的一筆訂位與一筆退款。欄位對照 services/application/decisions.py 的 view() 與 pending()。
+export const DECISION = { booking: uid(1001), refund: uid(1002) };
+class Desk {
+  constructor() {
+    const common = { revision: 1, work_id: ID.work, status: 'PENDING', selected_option_id: null, decided_by: null,
+      can_decide: true, currency: 'TWD', expires_at: '2099-12-20T12:00:00Z' };
+    this.cards = {
+      [DECISION.refund]: { ...common, kind: 'refund', id: DECISION.refund, payload_hash: 'c'.repeat(64), amount: '3600', work_status: 'RUNNING',
+        reason: '退款 3600 TWD（最小單位）超出自動退款上限 1000 TWD（最小單位），超出部分需要商家決定。',
+        evidence_summary: `原訂單 ${uid(1003)}，已收 3600 TWD（最小單位），已退 0 TWD（最小單位），處理中 0 TWD（最小單位）。票券未使用。適用政策 offline-full-refund-v1。`,
+        impact: '同意後仍須旅客確認，才會退回原付款途徑。維持原條件就不會退這筆款項。',
+        options: [{ option_id: 'APPROVE_EXCEPTION', description: '同意本次例外' }, { option_id: 'KEEP_ORIGINAL', description: '維持原條件' }] },
+      [DECISION.booking]: { ...common, kind: 'booking', id: uid(1004), work_id: DECISION.booking, payload_hash: 'd'.repeat(64), amount: '3600',
+        work_status: 'WAITING_DECISION', reason: '旅客已同意這份報價，向供應商訂位需要商家核准。',
+        evidence_summary: `體驗，2 人，單價 1800 TWD（最小單位）。價格於 ${AT}、名額於 ${AT} 向來源查得。旅客同意紀錄 ${uid(1005)}。`,
+        impact: '核准後才會向供應商送出訂位，訂位確認後依報價條件收款。逾期未決定就不會送出。',
+        options: [{ option_id: 'approve', description: '核准這份訂位' }] },
+    };
+    this.nonces = new Map();
+    this.receipts = new Map();
+    this.accepted = []; // 實際成立的決定。
+  }
+
+  respond(method, group, id, action, { key, nonce, body }) {
+    if (group === 'decisions') {
+      const items = Object.entries(this.cards).filter(([, card]) => card.status === 'PENDING')
+        .map(([key, { kind, reason, amount, currency, expires_at }]) => ({ id: key, kind, reason, amount, currency, expires_at }));
+      return method === 'GET' ? ok({ items, view_state: items.length ? 'READY' : 'EMPTY' }) : NOT_FOUND;
+    }
+    const card = this.cards[id];
+    if (method !== 'POST' || card?.kind + 's' !== group) return NOT_FOUND;
+    if (action === 'challenge') {
+      if (card.status !== 'PENDING' || !card.can_decide) return ok(card);
+      const issued = randomUUID();
+      this.nonces.set(issued, card.id);
+      return ok({ ...card, nonce: issued });
+    }
+    if (action !== (group === 'bookings' ? 'approve' : 'decide')) return NOT_FOUND;
+    if (!nonce || !key || Object.keys(body).sort().join() !== 'id,option,payload_hash,revision') return INVALID;
+    const request = JSON.stringify([id, body, nonce]), saved = this.receipts.get(key);
+    if (saved) return saved.request === request ? ok(saved.receipt) : LEASE_CONFLICT;
+    if (!card.can_decide) return DENIED;
+    if (body.id !== card.id || body.revision !== card.revision || body.payload_hash !== card.payload_hash) return DECISION_CONFLICT('決策內容已改變');
+    if (card.status !== 'PENDING') return DECISION_CONFLICT({ EXPIRED: '決策已過期', CHANGED: '內容已變更' }[card.status] ?? '決策已處理');
+    if (!card.options.some(o => o.option_id === body.option)) return INVALID;
+    if (this.nonces.get(nonce) !== card.id) return DECISION_CONFLICT('確認已失效');
+    this.nonces.delete(nonce);
+    const kept = body.option === 'KEEP_ORIGINAL';
+    Object.assign(card, { status: kept ? 'REJECTED' : 'APPROVED', selected_option_id: body.option, decided_by: ID.staff });
+    const receipt = group === 'bookings' ? { status: 'RUNNING', work_id: id, task_id: uid(1006) }
+      : { status: kept ? 'KEPT_ORIGINAL' : 'WAITING_CONSENT', preview_id: id };
+    this.receipts.set(key, { request, receipt });
+    this.accepted.push([card.kind, body.option]);
+    return ok(receipt);
+  }
+}
 
 // 每個案例各有一份獨立狀態。calls 記錄瀏覽器實際送達的請求，供案例核對寫入次數。
 export class Scenario {
@@ -140,6 +199,7 @@ export class Scenario {
     this.sessions = [session(ID.text, 'LINE'),
       ...voiceAudio.map((status, i) => session(i ? uid(330 + i) : ID.voice, 'VOICE', { audio: blocked(status) }))];
     this.events = events(this.refs, transcriptAudio);
+    this.desk = new Desk();
   }
 
   // 下一次命中 action 時改變回應。apply=true 代表伺服器已生效，只有回應沒有正常送達。
@@ -151,8 +211,8 @@ export class Scenario {
     return this.calls.filter(c => c.method === 'POST' && (action === undefined || c.action === action));
   }
 
-  // 會改變狀態的寫入，不含唯讀查核。
-  writes() { return this.posts().filter(c => !c.action.endsWith('-evidence')); }
+  // 會改變狀態的寫入，不含唯讀查核與讀取決定內容。
+  writes() { return this.posts().filter(c => !c.action.endsWith('-evidence') && c.action !== 'challenge'); }
 
   timeline() {
     const epoch = this.ownership.owner_epoch;
@@ -293,12 +353,14 @@ export class Scenario {
     return LEASE_CONFLICT;
   }
 
-  respond(method, path, key, body) {
+  respond(method, path, key, body, nonce) {
     if (this.revoked) return DENIED;
     if (method === 'GET' && path === '/v1/context') {
       return ok({ tenant_id: TENANT, subject_kind: 'MERCHANT_USER', actor_id: ID.staff,
         capabilities: ['threads:internal', 'threads:pii', 'threads:restricted', 'threads:transcript', 'workbench:read', 'workbench:write'] });
     }
+    const decision = path.match(/^\/v1\/(?:(decisions)|(bookings|refunds)\/([^/]+)\/([^/]+))$/);
+    if (decision) return this.desk.respond(method, decision[1] ?? decision[2], decision[3], decision[4], { key, nonce, body });
     const [, group, id, action] = path.match(/^\/v1\/(threads|workbench\/works)\/([^/]+)\/([^/]+)$/) ?? [];
     if (group === 'threads' && id === ID.thread) {
       return method === 'GET' ? this.#read(action) : this.#command(action, body, key);
@@ -307,18 +369,18 @@ export class Scenario {
     return NOT_FOUND;
   }
 
-  async handle(method, path, key, body) {
+  async handle(method, path, key, body, nonce) {
     const action = path.split('/').at(-1);
     this.calls.push({ method, path, action, key, body });
     const fault = this.faults[action];
     if (fault) {
       delete this.faults[action];
-      if (fault.apply) this.respond(method, path, key, body);
+      if (fault.apply) this.respond(method, path, key, body, nonce);
       await fault.gate;
       if (fault.cut) return { cut: true };
       if (fault.response) return fault.response;
     }
-    return this.respond(method, path, key, body);
+    return this.respond(method, path, key, body, nonce);
   }
 }
 
@@ -335,7 +397,8 @@ export async function startServer(scenario) {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined;
-    const result = await scenario.handle(request.method, pathname, request.headers['idempotency-key'], body);
+    const result = await scenario.handle(request.method, pathname, request.headers['idempotency-key'], body,
+      request.headers['x-approval-nonce']);
     // 不重用連線，避免瀏覽器把閒置連線中斷當成可自行重送的請求。
     response.setHeader('Connection', 'close');
     const trace = randomUUID();

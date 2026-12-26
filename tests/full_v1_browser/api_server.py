@@ -49,9 +49,11 @@ from tests.db import conftest as database  # noqa: E402
 from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E402
     contradict, lose_commit, provider_requests, tenant_tables,
 )
+from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop  # noqa: E402
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
+from tests.db.full_v1_integration.test_dev_bootstrap import launch, mark, sandbox  # noqa: E402
 from tests.db.full_v1_schema.test_thread import END, START, VERIFIED, grant, ref, room, stores, uid  # noqa: E402
 from tests.db.full_v1_voice.test_travel_gateway_pg import connected  # noqa: E402
 from tests.full_v1.application.test_http_entrypoint import call  # noqa: E402
@@ -319,6 +321,54 @@ class Scenario:
         return dict(result, fingerprint=tenant_tables(self.admin, self.tenants))
 
 
+class DecisionScenario(Scenario):
+    """待商家決定的一筆訂位與一筆超出自動上限的退款。
+
+    沿用 scripts/run_full_v1.py 建立的隔離據點與 create_dev_application() 的正式組裝，登入者是店長。
+    瀏覽器請求、中斷與查核指令沿用 Scenario。
+    """
+
+    def __init__(self):
+        cluster = database.ADMIN_DATABASE_URL
+        if urlsplit(cluster or "").hostname not in ("localhost", "127.0.0.1"):
+            raise SystemExit("只能使用本機的拋棄式 PostgreSQL")
+        os.environ["FV1_DEV_REFUND_LIMIT"] = str(LIMIT)
+        # 角色由整個叢集共用，與另一種情境共用同一把鎖。
+        with psycopg.connect(cluster, autocommit=True) as gate:
+            gate.execute("SELECT pg_advisory_lock(61)")
+            env, admin, application = inspect.unwrap(sandbox)()
+            with psycopg.connect(**admin) as conn:
+                mark(conn, admin["dbname"])
+            launch(env)
+        self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
+        self.shop = shop = DecisionShop(admin, application)
+        self.app_url, self.sessions = shop.url, shop.application._sessions
+        self.staff = self.sessions.resolve("Bearer dev-merchant").actor["actor_id"]
+        self.apps = {self.staff: shop.application}
+        refund = shop.refund()
+        self.ids = dict(tenant=shop.tenant, staff=self.staff, booking=shop.booking(), refund=refund)
+
+    def expire(self, decision):
+        self.shop.expire(decision)
+
+    def revise(self):
+        """旅客改需求，原報價不再適用。"""
+        return self.shop.revise()
+
+    def revoke_membership(self):
+        self.shop.leave()
+
+    def finish_refund(self):
+        """旅客確認後由 worker 執行兩輪，回傳旅客收到的狀態碼。"""
+        status, _ = self.shop.traveler_refund(self.ids["refund"])
+        self.shop.refund_worker()
+        self.shop.refund_worker()
+        return status
+
+    def facts(self):
+        return self.shop.facts()
+
+
 class Server(ThreadingMixIn, WSGIServer):
     daemon_threads = True
 
@@ -332,7 +382,7 @@ class Handler(WSGIRequestHandler):
 
 
 COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
-            "revoke_membership", "calls", "database", "facts")
+            "revoke_membership", "calls", "database", "facts", "expire", "revise", "finish_refund")
 
 
 def main():
@@ -345,7 +395,8 @@ def main():
             command = json.loads(line)
             name = command.pop("op")
             if name == "open":
-                scenario = Scenario(**command)
+                kind = dict(thread=Scenario, decisions=DecisionScenario)[command.pop("kind", "thread")]
+                scenario = kind(**command)
                 server = Server(("127.0.0.1", 0), Handler)
                 server.set_app(scenario)
                 Thread(target=server.serve_forever, daemon=True).start()
