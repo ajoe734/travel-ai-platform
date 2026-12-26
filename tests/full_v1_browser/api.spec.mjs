@@ -955,14 +955,14 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
 // 以下為窄螢幕觸控案例，由 playwright.api.config.mjs 的 -touch 專案執行。觸控由瀏覽器自動化介面送出，
 // 不是手指操作實體螢幕。
 
-// 記錄瀏覽器實際派送的事件。id 是落點所在的按鈕，落在按鈕以外時為空字串。
+// 記錄瀏覽器實際派送的事件。id 是落點所在的按鈕（含目前不能操作的按鈕），落在按鈕以外時為空字串。
 async function watchTouch(page) {
   await page.evaluate(() => {
     window.touchLog = [];
     for (const type of ['touchstart', 'touchend', 'pointerdown', 'click']) {
       document.addEventListener(type, event => window.touchLog.push({ type, trusted: event.isTrusted,
         pointer: event.pointerType, fingers: event.changedTouches?.length,
-        id: event.target.closest('[data-act]')?.id ?? '' }), { capture: true, passive: true });
+        id: event.target.closest('button')?.id ?? '' }), { capture: true, passive: true });
     }
   });
 }
@@ -1012,6 +1012,16 @@ async function center(page, id) {
   await page.locator(`#${id}`).scrollIntoViewIfNeeded();
   const { x, y, width, height } = await page.locator(`#${id}`).boundingBox();
   return [x + width / 2, y + height / 2];
+}
+
+// 捲動到按鈕中心盡量靠近視窗的指定高度，回傳實際座標。
+async function centerAt(page, id, y) {
+  await page.locator(`#${id}`).evaluate((el, target) => {
+    const { top, height } = el.getBoundingClientRect();
+    window.scrollBy(0, top + height / 2 - target);
+  }, y);
+  const box = await page.locator(`#${id}`).boundingBox();
+  return [box.x + box.width / 2, box.y + box.height / 2];
 }
 
 // 等到所有請求都有結果，而且一段時間內沒有新的請求。
@@ -1206,8 +1216,21 @@ test('TOUCH-LOST 轉接沒有送達，連點查核不重送，連點再次送出
   expect(await host.send('provider')).toBe(1);
 });
 
+// 轉接結果不明的畫面上，晚到的一下不得落在任何按鈕，仍在原登入，並能以原鍵查到同一次轉接。
+async function stillQueryable({ page, posts }, host, landed, label) {
+  expect.soft(landed, `${label}：不得落在按鈕上`).toBe('');
+  await expect.soft(page.locator('#login-btn'), `${label}：不得登出`).toHaveCount(0, { timeout: 1_000 });
+  if (await page.locator('#login-btn').count()) return; // 已登出就沒有原鍵可查，上一行已記為失敗。
+  const { key } = only(posts('transfer'));
+  if (await page.locator('#recheck-btn').count()) await page.tap('#recheck-btn');
+  await expect(app(page), label).toContainText('上次轉接結果：已查核尚未接通（REQUESTED）');
+  expect(only(posts('transfer-evidence')).body, label)
+    .toEqual({ case_id: host.voice_case, session_id: host.voice, attempt_id: key });
+  expect((await host.facts()).transfers, label).toEqual([[key, 'REQUESTED', 'TRANSFERRING']]);
+}
+
 // 連點的最後一下可能晚於重繪，落在同一位置的新畫面上。落點與多送出的請求寫入結果檔。
-test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出第二筆寫入', async ({ open, signIn }, testInfo) => {
+test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出第二筆寫入，結果不明時不登出', async ({ open, signIn }, testInfo) => {
   for (const [label, id, action, done, setup] of [
     ['回覆', 'reply-submit', 'reply', '尚未確認，不得顯示為已送出', 'claim'],
     ['轉接', 'transfer-submit', 'transfer', '已送出轉接請求'],
@@ -1237,38 +1260,94 @@ test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出
     // 落在文字或標籤上時不一定有 click，因此只等 touchend。
     const late = await touches(page, () => page.touchscreen.tap(x, y), 1, 'touchend');
     await quiet(user);
+    const landed = late.find(e => e.type === 'touchstart').id;
     const extra = posts().slice(sent).filter(c => WRITES.includes(c.action));
-    testInfo.annotations.push({ type: 'late', description: `${label}：重繪後落在 ${late.find(e => e.type === 'touchstart').id || '按鈕以外'}，` +
+    testInfo.annotations.push({ type: 'late', description: `${label}：重繪後落在 ${landed || '按鈕以外'}，` +
       `多送出 ${extra.map(c => `${c.action} ${c.status}`).join('、') || '零筆'}` });
     expect.soft(extra.map(c => [c.action, c.status]), label).toEqual([]);
     expect.soft((await host.facts()).fingerprint, label).toEqual(before.fingerprint);
     expect.soft(await host.send('provider'), label).toBe(accepted);
+    if (setup === 'cut') await stillQueryable(user, host, landed, label);
+  }
+
+  // 自然落點隨版面而變。先在遠離其他按鈕的位置送出，量出結果不明畫面的登出位置，再讓轉接按鈕落在同一
+  // 高度送出，三種瀏覽器都核對最不利的位置。
+  let target = 540;
+  for (const label of ['遠離登出', '對準登出']) {
+    const host = await open();
+    const user = await signIn(host, 'staff');
+    const { page } = user;
+    await host.send('cut', { action: 'transfer' });
+    await tapThread(user, host);
+    const [x, y] = await centerAt(page, 'transfer-submit', target);
+    touched(await touches(page, () => page.touchscreen.tap(x, y)), 'transfer-submit');
+    await expect(app(page)).toContainText('上一個操作的結果尚未確認');
+    const { y: top, height } = await page.locator('#logout-btn').boundingBox();
+    const late = await touches(page, () => page.touchscreen.tap(x, y), 1, 'touchend');
+    await quiet(user);
+    const landed = late.find(e => e.type === 'touchstart').id;
+    testInfo.annotations.push({ type: 'late', description: `轉接後中斷，${label}：送出位置 ${Math.round(y)}，` +
+      `登出位置 ${Math.round(top)}–${Math.round(top + height)}，重繪後落在 ${landed || '按鈕以外'}` });
+    if (label === '遠離登出') {
+      target = top + height / 2;
+      expect(landed).toBe('');
+      // 登出仍是明確可用的入口。
+      await tap(page, 'logout-btn');
+      await expect(page.locator('#login-btn')).toBeVisible();
+    } else {
+      expect(Math.abs(y - target), '轉接按鈕應能移到登出的位置').toBeLessThan(height / 2);
+      await stillQueryable(user, host, landed, label);
+    }
+    expect(await host.send('provider')).toBe(1);
   }
 });
 
-// 這個案例核對的是目前的缺陷，修正後會失敗，屆時改為畫面維持在原 Thread。成因與需要的修改路徑見
-// docs/verification/workbench-browser/README.md 的 DEV-65。
-test('TOUCH-AGAIN 已知缺陷：接手或交還成立後再點仍在的同一按鈕會離開 Thread，資料庫不變', async ({ open, signIn }, testInfo) => {
-  for (const [action, done, status, shown] of [
-    ['claim', 'HUMAN_ACTIVE　epoch 4', 403, '工作階段已被收回'],
-    ['release', 'AI_ACTIVE　epoch 6', 409, 'THREAD_CONFLICT'],
+test('TOUCH-AGAIN 接手或交還成立後重點原位置，仍在原 Thread 且該動作只有一筆請求', async ({ open, signIn }, testInfo) => {
+  const opened = {};
+  for (const [action, done, flow] of [
+    ['claim', 'HUMAN_ACTIVE　epoch 4', ['transfer', 'claim', 'take-over']],
+    ['release', 'AI_ACTIVE　epoch 6', ['transfer', 'claim', 'take-over', 'release', 'return-to-ai']],
   ]) {
     const host = await open();
-    const user = await signIn(host, 'staff');
+    const user = opened[action] = await signIn(host, 'staff');
     const { page, posts } = user;
     await tapThread(user, host);
+    await tap(page, 'transfer-submit');
+    await expect(app(page)).toContainText('已送出轉接請求');
     if (action === 'release') {
       await tap(page, 'claim-btn');
       await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
     }
-    await tap(page, `${action}-btn`);
+    await type(page, 'reply-text', '尚未送出的回覆');
+    const [x, y] = await center(page, `${action}-btn`);
+    touched(await touches(page, () => page.touchscreen.tap(x, y)), `${action}-btn`);
     await expect(app(page)).toContainText(done);
     const before = await host.facts();
-    await tap(page, `${action}-btn`);
-    await expect(app(page)).toContainText(shown);
-    await expect(page.locator('#actions-panel')).toHaveCount(0);
-    expect(posts(action).map(c => c.status)).toEqual([200, status]);
-    testInfo.annotations.push({ type: 'defect', description: `${action} 成立後再點一次為 ${status}，畫面顯示「${shown}」` });
-    await unchanged(host, before, `${action} 再點一次`);
+    const landed = [];
+    for (let i = 0; i < 3; i++) {
+      const late = await touches(page, () => page.touchscreen.tap(x, y), 1, 'touchend');
+      await quiet(user);
+      landed.push(late.find(e => e.type === 'touchstart').id || '按鈕以外');
+    }
+    testInfo.annotations.push({ type: 'again', description: `${action} 成立後重點三次，落在 ${landed.join('、')}，` +
+      `${action} 的回應為 ${posts(action).map(c => c.status).join('、')}` });
+    expect.soft(posts(action).map(c => c.status), `${action} 只有一筆請求`).toEqual([200]);
+    expect.soft(writes(posts), `${action} 後不得有其他寫入`).toEqual(flow);
+    const stays = { timeout: 1_000 };
+    await expect.soft(page.locator('#thread-heading'), `${action} 後仍在原 Thread`).toContainText(host.thread, stays);
+    await expect.soft(app(page), action).toContainText(done, stays);
+    await expect.soft(app(page), action).not.toContainText(/THREAD_CONFLICT|SCOPE_DENIED|已被收回|登入逾時/, stays);
+    await expect.soft(page.locator('#reply-text'), `${action} 後保留未送出的輸入`).toHaveValue('尚未送出的回覆', stays);
+    await expect.soft(app(page), `${action} 後保留轉接收據`).toContainText('已送出轉接請求', stays);
+    await unchanged(host, before, `${action} 重點原位置`);
+  }
+  // 保留下來的輸入與收據都還能繼續使用。
+  const { page, posts } = opened.claim;
+  await tap(page, 'reply-submit');
+  await expect(page.locator('li.event')).toHaveCount(2);
+  expect(only(posts('reply'))).toMatchObject({ status: 200, body: { expected_epoch: 4, text: '尚未送出的回覆' } });
+  for (const user of Object.values(opened)) {
+    await tap(user.page, 'check-transfer-btn');
+    await expect(app(user.page)).toContainText('已查核尚未接通（REQUESTED');
   }
 });
