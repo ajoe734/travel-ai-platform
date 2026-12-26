@@ -8,7 +8,7 @@ import pytest
 
 from db.repository import full_v1, insight_repository as assets
 from db.seeds import full_v1 as seed
-from services.organization.context import StoreSession, change_member
+from services.organization.context import StoreSession, change_member, recover_expired
 from services.organization.effective_scope import ResourceKind
 from services.authorization.errors import AuthorizationError
 
@@ -76,6 +76,38 @@ def test_switch_revoke_takeover(stores, conn):
         assert ctx.bind(ResourceKind.QUERY, a["case"])
         with pytest.raises(PermissionError):
             ctx.bind(ResourceKind.TOOL_ACCOUNT, a["account"])
+
+
+def test_recover_in_place_downgrade_only_in_affected_store(stores, conn, admin_database_url):
+    manager, a, b, login = stores
+    member = StoreSession(conn, organization_id=manager.org, actor_id=uuid4())
+    for store in (a, b):
+        with manager.command(manager.switch(store["store"])) as ctx:
+            change_member(ctx, member.actor, role="OPERATOR", login=login)
+            full_v1.take_over(conn, tenant_id=ctx.tenant, case_id=store["case"], work_id=store["work"],
+                              owner=dict(actor_kind="EMPLOYEE", actor_id=member.actor))
+    old = member.switch(a["store"])
+    # 管理端就地降權，不會經過 change_member 追加撤權紀錄或立即交接。
+    with psycopg.connect(admin_database_url) as admin:
+        assert admin.execute("""UPDATE store_membership SET store_role='VIEWER'
+            WHERE tenant_id=%s AND actor_id=%s""", (a["store"], member.actor)).rowcount == 1
+    with pytest.raises(PermissionError), member.command(old):
+        pytest.fail()
+    with member.command(member.switch(a["store"])) as ctx:
+        with pytest.raises(PermissionError):
+            ctx.bind(ResourceKind.TOOL_ACCOUNT, a["account"])
+        with pytest.raises(PermissionError):
+            recover_expired(ctx)
+
+    for store, transferred in ((a, [a["work"]]), (b, [])):
+        with manager.command(manager.switch(store["store"])) as ctx:
+            assert recover_expired(ctx) == transferred
+            assert recover_expired(ctx) == []
+            expected = [("EXECUTION", member.actor), ("REPLY", member.actor)]
+            if transferred:
+                expected.extend([("EXECUTION", manager.actor), ("REPLY", manager.actor)])
+            assert conn.execute("""SELECT scope, actor_id::text FROM ownership
+                WHERE case_id=%s ORDER BY owner_revision, scope""", (store["case"],)).fetchall() == expected
 
 
 def test_consent_export_withdrawal(stores):
@@ -226,7 +258,7 @@ def test_deadlines(stores, conn):
 
     manager, a, _, login = stores
     scope = manager.switch(a["store"])
-    from services.organization.context import recover_expired, roster
+    from services.organization.context import roster
     former = str(uuid4())
     with manager.command(scope) as ctx:
         ticket = issue_ticket(ctx, a, login, str(uuid4()), seconds=1)

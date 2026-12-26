@@ -1,8 +1,10 @@
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
 from services.authorization.errors import AuthorizationError
+from services.organization import context
 from services.organization.effective_scope import (
     Principal, Resource, ResourceKind, Scope, effective_scope, resolve_resource,
 )
@@ -71,3 +73,23 @@ def test_resource_location_and_kind():
         resolve_resource(OWNER, A, ResourceKind.FILE, file)
     with pytest.raises(AuthorizationError):
         resolve_resource(OWNER, A, ResourceKind.TOOL_ACCOUNT, replace(file, location_id="A"))
+
+
+def test_recover_members_without_active_execution_grant(monkeypatch):
+    conn = Mock()
+    conn.execute.side_effect = [Mock(), [
+        ("downgraded", "VIEWER", None, True),
+        ("expired", "OPERATOR", None, False),
+        ("revoked", "MANAGER", None, False),
+        ("revoked", "VIEWER", None, True),
+        ("manager", "OPERATOR", None, False),
+        ("manager", "MANAGER", None, True),
+        ("operator", "VIEWER", None, True),
+        ("operator", "OPERATOR", None, True),
+    ]]
+    manager = context.ExecutionContext(conn, A, "MANAGER")
+    monkeypatch.setattr(context, "_take_pending", lambda ctx, target: [target])
+    assert context.recover_expired(manager) == ["downgraded", "expired", "revoked"]
+    for role in ("VIEWER", "OPERATOR"):
+        with pytest.raises(PermissionError):
+            context.recover_expired(replace(manager, role=role))

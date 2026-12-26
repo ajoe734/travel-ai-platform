@@ -33,6 +33,12 @@
 4. UI-21 的 VIEWER 能讀取一般資料，OPERATOR 另能取草稿、工具帳號及有權衍生或行銷的資料。MANAGER 管理成員、同意、匯出和支援。change_member 未指定角色表示撤權，降為唯讀或撤權由操作主管接手。只變更對應的回覆或執行責任，保留 Work.principal 與原操作鍵。到期由主管維運流程呼叫 recover_expired，可重跑。roster 包含歷史資格，依 active 顯示有效成員。
 5. UI-22 透過 AuthorizationService 的 SUPPORT_ACCESS 決策，指定 support-v1、support.inspect、CONNECTION_DIAGNOSTICS、支援人員 subject、SOURCE_ACCOUNT 目標及唯一 inspect 項目。channel 為 SUPPORT，account 為已驗證的支援登入名。批准主管用 authorize_support 建立一次性票券。支援入口每次從認證取得 actor，分別提交 ENTER、INSPECT、EXIT。僅回傳指定帳號渠道與最近檢查時間。撤回或逾期後仍允許 EXIT，禁止重入。主管從 scope_event 依票券及 seq 讀取稽核。
 
+### UI-21／J-15 成員失去執行權時的交接
+
+依 [V1-AT-043](../../../docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md)，主管執行 `recover_expired` 時，依本店名冊逐人核對。成員只要仍有一筆有效的 MANAGER 或 OPERATOR 資格，就保留責任。管理端直接把唯一資格改為 VIEWER 時，即使名冊沒有失效紀錄，也由本店主管接續該人仍負責的未完 Work 與開啟中 Case 的回覆。VIEWER 維持唯讀，其他店的資格與責任不受影響。重跑依最新歸屬判定，避免重複交接。
+
+基線 `32a9357c` 的 `recover_expired` 漏掉只有有效 VIEWER 的成員。將本次測試套到基線執行 `python3 -m pytest -q tests/full_v1/organization/ -k recover`，舊版失敗（退出碼 1），修正後通過（退出碼 0）。此案例模擬名冊查詢與交接寫入，只驗成員篩選及主管權限。跨店、舊工作階段失效、回覆與執行歸屬及重跑由 `tests/db/full_v1_organization/test_lifecycle.py` 的 `test_recover_in_place_downgrade_only_in_affected_store` 在正式 schema 驗證，本輪未執行 PostgreSQL。
+
 ### 資料用途
 
 `services/data_governance/access.py` 的 consent 由主管從已查證的同意證據登記，綁定來源版本、用途、允許期限及 LEGAL 或 BUSINESS 保存依據。來源內文不可成為控制參數。檢索、衍生和匯出各次分別呼叫 access 的 READ、DERIVE、EXPORT。後兩者須明確開放。匯出內容為該版本的來源識別與片段參考，無外部檔案傳輸。withdraw 追加 HISTORICAL_ONLY，連既有 current_source 也停止返回。新版本須取得新的同意。evidence 只回傳指定保存依據的證據參考與期限。期限控制可讀性，底層不可變歷史及外部原件的實體清除未在本卡執行。marketing_asset 僅在來源、祖先、掃描、權利人、批准、用途、渠道、語言和時間符合時提供素材參考。
