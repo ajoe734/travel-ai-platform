@@ -47,7 +47,7 @@ from services.workbench.repository import PostgresWorkbenchRepository  # noqa: E
 from services.workbench.service import WorkbenchService  # noqa: E402
 from tests.db import conftest as database  # noqa: E402
 from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E402
-    contradict, provider_requests, tenant_tables,
+    contradict, lose_commit, provider_requests, tenant_tables,
 )
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
@@ -118,11 +118,8 @@ class Scenario:
         def transaction(_):
             with self.connect() as fresh, full_v1.store_transaction(fresh, **store):
                 yield fresh
-                if self.commit_lost:
-                    self.commit_lost = False
-                    raise psycopg.OperationalError("connection lost before commit")
 
-        self.binding, self.transfer, self.commit_lost = binding, None, False
+        self.binding = binding
         self.gateway = connected(GatewayStore(voice=voice, transaction=transaction, agent_options=None,
                                               segment=None), route)
         self.accepted = provider_requests(self.gateway)
@@ -228,8 +225,6 @@ class Scenario:
                                      trace=dict(sent["headers"])["X-Trace-Id"]))
             cut = action in self.faults
             self.faults.discard(action)
-        if action == "transfer" and sent["status"].startswith("200"):
-            self.transfer = json.loads(body)["transfer_id"]
         start_response(sent["status"], sent["headers"])
         return self.truncated(body) if cut else [body]
 
@@ -250,12 +245,12 @@ class Scenario:
     def pbx(self, state):
         state = TransferState[state]
         self.gateway.transfer_result(
-            self.binding.tenant_id, self.binding.provider_ref, self.transfer, state,
+            self.binding.tenant_id, self.binding.provider_ref, self.accepted[-1], state,
             connected_ref=uid() if state is TransferState.BRIDGED_CONNECTED else None)
 
-    def lose_commit(self):
-        """下一次 Gateway 交易在供應商受理後提交失敗。"""
-        self.commit_lost = True
+    def lose_commit(self, stage):
+        """INTENT 是呼叫供應商之前的提交失敗，RESULT 是供應商受理後的提交失敗。"""
+        lose_commit(self.gateway, self.accepted, stage)
 
     def contradict(self, transfer):
         """讓這次轉接的紀錄與接通事件互相矛盾。"""
@@ -318,7 +313,9 @@ class Scenario:
                                AND event_type='Conversation.CustomerReplyRequested' ORDER BY sequence""", tenant),
                 transfers=rows("""SELECT t.id::text,t.status,s.status FROM voice_transfer t JOIN voice_session s
                                   ON (s.tenant_id,s.id)=(t.tenant_id,t.session_id) WHERE t.tenant_id=%s
-                                  ORDER BY t.created_at""", tenant))
+                                  ORDER BY t.created_at""", tenant),
+                links=rows("""SELECT payload->>'local' FROM outbox_event WHERE tenant_id=%s
+                              AND event_type='VoiceGateway.TransferRequested' ORDER BY sequence""", tenant))
         return dict(result, fingerprint=tenant_tables(self.admin, self.tenants))
 
 
