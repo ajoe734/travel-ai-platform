@@ -159,7 +159,7 @@ def test_mixed_change_is_the_union_with_a_reason_for_every_path(repo):
         "引用：tests/unit/test_tool.py -> scripts/tool.py", "引用：tests/unit/test_tool.py -> services/money.py"]
     assert result["tests"]["tests/test_order.py"] == [
         "引用：tests/test_order.py -> services/orders/__init__.py -> services/orders/model.py -> services/money.py"]
-    assert result["tests"][ALWAYS] == [f"每次都選：{ALWAYS} 以 git ls-files 列出檔案"]
+    assert result["tests"][ALWAYS] == [f"每次都選：{ALWAYS}:4 以 git ls-files 列出檔案"]
 
 
 def test_same_change_gives_the_same_plan(repo):
