@@ -3,6 +3,7 @@
 只讀既有 decision_request。確認 nonce、核准、拒絕與執行前核對仍由 booking 與 refunds 的原流程處理。
 """
 from services.authorization.temporal import is_at_or_before
+from services.workbench.errors import VersionConflictError
 
 KINDS = {"BOOKING_APPROVAL": "booking", "AFTERCARE_EXCEPTION": "refund"}
 SERVICES = dict(lodging="住宿", transport="交通", experience="體驗", ticket="票券", travel_service="旅行服務")
@@ -97,3 +98,14 @@ def view(conn, decision, shown, unchanged, actor):
         work_id=decision["work_id"]["id"], work_status=work, status=status, expires_at=decision["expires_at"],
         options=decision["options"], selected_option_id=decision.get("selected_option_id"),
         decided_by=(decided_by or {}).get("actor_id"), can_decide=is_manager(conn, tenant, actor))
+
+
+def require_open(shown, body, changed):
+    """送出與畫面用同一個判定：店長、目前版本、仍待決定。changed 說明內容變更後該怎麼做。"""
+    if not shown["can_decide"]:
+        raise PermissionError
+    binding = {k: shown[k] for k in ("id", "revision", "payload_hash")}
+    if type(body["revision"]) is not int or {k: body[k] for k in binding} != binding:
+        raise VersionConflictError("決策內容已改變")
+    if shown["status"] != "PENDING":
+        raise VersionConflictError({"EXPIRED": "決策已過期", "CHANGED": changed}.get(shown["status"], "決策已處理"))

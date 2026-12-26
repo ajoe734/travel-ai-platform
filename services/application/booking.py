@@ -4,8 +4,10 @@ from uuid import uuid4
 
 from db.repository import approval_repository, db, full_v1
 from services.authorization.canonical_json import payload_hash
+from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.service import AuthorizationService
+from services.authorization.temporal import is_at_or_before
 from services.fulfillment.booking_authority import booking_demand_is_current, lock_booking_owner
 from services.fulfillment.errors import WorkPhaseMismatchError
 from services.fulfillment.service import FulfillmentService, _booking_snapshot
@@ -20,6 +22,8 @@ from .runtime import ACTOR, CUSTOMER, require_traveler
 EMPLOYEE = dict(actor_kind="EMPLOYEE", actor_id=ACTOR)
 TRAVELER = dict(actor_kind="CUSTOMER", actor_id=CUSTOMER)
 VERIFIED = "session:" + ACTOR
+# 旅客同意後建立商家決策的選項與說明。店長看說明作決定，送出的是識別，兩者須成對核對。
+OPTIONS = [dict(option_id="approve", description="核准這份訂位")]
 
 
 class BookingAuthority:
@@ -64,9 +68,32 @@ class BookingAuthority:
                 and resource_id == self.confirmed["merchant_decision"] and verified_ref == VERIFIED
                 and decisions.is_manager(self.conn, tenant, ACTOR))
 
-    def unchanged(self):
-        """報價仍屬於目前的需求與負責人，工作仍在等這個決定。"""
+    def bound(self, d):
+        """商家決策仍是旅客同意的這份報價。版本取自目前的決策，同內容的新版可以決定，任何一項不同就不行。"""
         p = self.target
+        return (d["decision_type"] == "BOOKING_APPROVAL" and d["work_id"] == p["work_id"]
+                and d["target_revision"] == p["target_revision"] and d["payload_hash"] == payload_hash(p)
+                and d.get("display_payload") == p and d["requested_role"] == "EMPLOYEE" and d["options"] == OPTIONS
+                and is_at_or_before(d["expires_at"], p["expires_at"]))
+
+    def consented(self):
+        """旅客同意的仍是目前這一版報價。同意紀錄與執行授權簽發時用同一個核對。"""
+        quote, now = self.decision, self.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        seen = self.repo.peek_nonce(self.confirmed["evidence"]["confirmation_nonce_id"])
+        if (quote["status"] != "PENDING" or not seen or seen["decision_id"] != quote["id"]
+                or seen["revision"] != quote["revision"] or seen["payload_hash"] != quote["payload_hash"]):
+            return False
+        try:
+            self.repo._consent(self.target, ref(self.tenant, self.target["case_id"]), now)
+        except AuthorizationError:
+            return False
+        return True
+
+    def unchanged(self, d):
+        """決策與旅客同意仍屬同一份報價，報價仍屬於目前的需求與負責人，工作仍在等這個決定。"""
+        p = self.target
+        if not self.bound(d) or not self.consented():
+            return False
         try:
             lock_booking_owner(self.conn, self.tenant, p["case_id"], p.get("owner_revision"), p.get("demand_revision"))
         except WorkPhaseMismatchError:
@@ -74,33 +101,34 @@ class BookingAuthority:
         return bool(self.conn.execute("SELECT 1 FROM work WHERE tenant_id=%s AND id=%s AND status='WAITING_DECISION'",
                                       (self.tenant, p["work_id"]["id"])).fetchone())
 
-    def challenge(self, customer):
-        d = self.decision
-        if customer:
-            if self.confirmed:
-                raise VersionConflictError("已收到旅客同意")
-        elif self.confirmed:
-            d = self.repo.get_decision_latest(self.tenant, self.confirmed["merchant_decision"])
-        else:
+    def review(self):
+        """目前的商家決策，以及畫面內容與實際狀態。開啟與送出用同一個判定。"""
+        if not self.confirmed:
             raise VersionConflictError("仍待旅客確認")
-        shown = {}
+        d = self.repo.get_decision_latest(self.tenant, self.confirmed["merchant_decision"])
+        shown = decisions.view(self.conn, d, decisions.content("BOOKING_APPROVAL", self.target),
+                               lambda: self.unchanged(d), ACTOR)
+        return d, dict(shown, quote_id=self.target["quote_id"], quote=self.target["quote"])
+
+    def challenge(self, customer):
         if not customer:
-            # 商家要看得到為什麼不能再決定，已處理時回傳目前狀態而不是錯誤。沒有 nonce 就不能送出。
-            content = decisions.content(d["decision_type"], d["display_payload"])
-            shown = decisions.view(self.conn, d, content, self.unchanged, ACTOR)
-            if d["status"] != "PENDING":
-                return dict(shown, quote_id=self.target["quote_id"], quote=self.target["quote"])
-        elif d["status"] != "PENDING":
+            # 商家要看得到為什麼不能再決定，因此不能決定時回傳目前狀態而不是錯誤。沒有 nonce 就不能送出。
+            d, shown = self.review()
+            if shown["status"] == "PENDING" and shown["can_decide"]:
+                shown["nonce"] = self.repo.issue_nonce(self.tenant, d["id"], d["revision"], d["payload_hash"])
+            return shown
+        d, quote = self.decision, self.target["quote"]
+        if self.confirmed:
+            raise VersionConflictError("已收到旅客同意")
+        if d["status"] != "PENDING":
             raise VersionConflictError("決策已處理")
-        quote = self.target["quote"]
-        if customer:
-            public = {k: quote[k] for k in ("product_id", "kind", "party_size", "units", "unit_price_minor_units",
-                                           "total_amount_minor_units", "currency", "currency_scale_ref", "expires_at")}
-            terms = {k: v for k, v in quote["terms"].items() if k != "payment"}
-            quote = dict(public, terms=terms, payment_route=quote["terms"]["payment"]["route"])
+        public = {k: quote[k] for k in ("product_id", "kind", "party_size", "units", "unit_price_minor_units",
+                                       "total_amount_minor_units", "currency", "currency_scale_ref", "expires_at")}
+        terms = {k: v for k, v in quote["terms"].items() if k != "payment"}
         nonce = self.repo.issue_nonce(self.tenant, d["id"], d["revision"], d["payload_hash"])
-        return dict(shown, id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"],
-                    quote_id=self.target["quote_id"], quote=quote, nonce=nonce,
+        return dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"],
+                    quote_id=self.target["quote_id"], nonce=nonce,
+                    quote=dict(public, terms=terms, payment_route=quote["terms"]["payment"]["route"]),
                     expires_at=d["expires_at"], work_id=self.target["work_id"]["id"])
 
     def confirm(self, nonce, now):
@@ -121,16 +149,17 @@ class BookingAuthority:
         p["required_consent_refs"] = [ref(self.tenant, consent["id"])]
         decision, _ = self.service.create_decision(
             tenant_id=self.tenant, work_id=p["work_id"], decision_type="BOOKING_APPROVAL",
-            options=[dict(option_id="approve", description="核准這份訂位")], display_payload=p,
+            options=OPTIONS, display_payload=p,
             target_revision=p["target_revision"], expires_at=p["expires_at"], requested_role="EMPLOYEE", created_at=now)
         self.confirmed.update(consent=consent["id"], merchant_decision=decision["id"])
         self.repo.put_idempotency(self.tenant, d["id"], "offline-consent", "1", d["payload_hash"], self.confirmed)
         return dict(status="WAITING_DECISION", work_id=p["work_id"]["id"], decision_id=decision["id"])
 
-    def approve(self, nonce, key, now, url):
+    def approve(self, d, nonce, key, now, url):
+        """d 是同一交易與鎖內核對過的商家決策。旅客報價的版本另由 self.decision 提供，兩者各自改版。"""
         p = self.target
         approval = self.service.approve_decision(
-            tenant_id=self.tenant, decision_id=self.confirmed["merchant_decision"], expected_revision=1,
+            tenant_id=self.tenant, decision_id=d["id"], expected_revision=d["revision"],
             selected_option_id="approve", nonce_id=nonce, approved_by=EMPLOYEE, verified_actor_ref=VERIFIED,
             scope_manifest=p["manifest_items"], approved_at=now, idempotency_key=key)
         result = fulfillment(url, self.store, p).approve_consent(
@@ -138,6 +167,9 @@ class BookingAuthority:
             expected_revision=self.decision["revision"], selected_option_id="approve", approved_by=TRAVELER,
             verified_actor_ref=self.confirmed["evidence"]["evidence_ref"], merchant_approval_id=approval["id"],
             scope_manifest=[{"item_id": "booking", "operation": "booking.create"}], approved_at=now, now=now)
+        # 寫入時也可能等候決策列的鎖。寫入後再核對期限，逾期就整筆回滾。
+        if decisions.expired(self.conn, d):
+            raise VersionConflictError("決策已過期")
         return dict(status=result["work"]["status"], work_id=result["work"]["id"], task_id=result["task"]["id"])
 
 
@@ -183,14 +215,16 @@ def command(repository, url, store, context, work, action, body, nonce, key):
             if saved["request_hash"] != digest:
                 raise VersionConflictError("同一請求識別內容不一致")
             return saved["result_ref"]
-        if not customer and not auth.confirmed:
-            raise VersionConflictError("仍待旅客確認")
-        d = auth.decision if customer else auth.repo.get_decision_latest(tenant, auth.confirmed["merchant_decision"])
+        if customer:
+            d = auth.decision
+        else:
+            d, shown = auth.review()
+            decisions.require_open(shown, body, "報價、需求或旅客同意已變更，須重新報價")
         if (type(body["revision"]) is not int or body != dict(id=d["id"], revision=d["revision"],
                 payload_hash=d["payload_hash"], option="accept" if customer else "approve")):
             raise VersionConflictError("決策內容已改變")
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
-        result = auth.confirm(nonce, now) if customer else auth.approve(nonce, key, now, url)
+        result = auth.confirm(nonce, now) if customer else auth.approve(d, nonce, key, now, url)
         auth.repo.put_idempotency(tenant, actor, "offline-review", key, digest, result)
         return result
 

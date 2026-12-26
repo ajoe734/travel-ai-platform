@@ -75,6 +75,33 @@ def test_refund_option_text_must_match_what_the_option_does(descriptions, expect
                  plan, digest) is expected
 
 
+APPROVE_BOOKING = dict(option_id="approve", description="核准這份訂位")
+
+
+@pytest.mark.parametrize("changes,expected", [
+    (dict(), True),
+    (dict(revision=2), True),  # 版本不是固定值，內容相同的新版仍可決定。
+    (dict(expires_at="2099-12-20T11:00:00+00:00"), True),
+    (dict(expires_at="2099-12-20T13:00:00+00:00"), False),
+    (dict(decision_type="AUTHORITY_GRANT"), False),
+    (dict(work_id=dict(tenant_id="store", id="work-2")), False),
+    (dict(target_revision=2), False),
+    (dict(payload_hash="0" * 64), False),
+    (dict(display_payload=dict(quote="other")), False),
+    (dict(requested_role="CUSTOMER"), False),
+    (dict(options=[dict(APPROVE_BOOKING, description="不核准")]), False),
+    (dict(options=[APPROVE_BOOKING, dict(option_id="decline", description="不核准")]), False),
+])
+def test_booking_decision_is_bound_to_the_confirmed_quote_not_to_a_revision(changes, expected):
+    from services.application.booking import BookingAuthority
+    work, deadline = dict(tenant_id="store", id="work-1"), "2099-12-20T12:00:00+00:00"
+    target = dict(work_id=work, target_revision=1, expires_at=deadline, quote="quote-1")
+    decision = dict(decision_type="BOOKING_APPROVAL", revision=1, work_id=work, target_revision=1, expires_at=deadline,
+                    payload_hash=payload_hash(target), display_payload=target, requested_role="EMPLOYEE",
+                    options=[APPROVE_BOOKING])
+    assert BookingAuthority.bound(SimpleNamespace(target=target), {**decision, **changes}) is expected
+
+
 @pytest.mark.parametrize("value,expected", [(None, 3600), ("1000", 1000), ("9000", 3600)])
 def test_refund_limit_can_only_be_lowered(monkeypatch, value, expected):
     from services.application.refunds import automatic_limit

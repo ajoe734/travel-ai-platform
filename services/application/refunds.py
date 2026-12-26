@@ -192,14 +192,7 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
                 raise VersionConflictError("同一請求識別內容不一致")
             return saved["result_ref"]
         shown = show()
-        if not shown["can_decide"]:
-            raise PermissionError
-        binding = dict(id=preview_id, revision=d["revision"], payload_hash=digest)
-        if type(body["revision"]) is not int or {k: body[k] for k in binding} != binding:
-            raise VersionConflictError("決策內容已改變")
-        if shown["status"] != "PENDING":
-            raise VersionConflictError({"EXPIRED": "決策已過期", "CHANGED": "訂單、付款或政策已變更，須重新試算"}
-                                       .get(shown["status"], "決策已處理"))
+        decisions.require_open(shown, body, "訂單、付款或政策已變更，須重新試算")
         option = next((o for o in d["options"] if o["option_id"] == body["option"]), None)
         if not option:
             raise InvalidApplicationRequest("沒有這個決策選項")
