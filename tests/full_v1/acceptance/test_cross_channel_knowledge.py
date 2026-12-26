@@ -303,6 +303,10 @@ def test_text_and_voice_report_the_same_verdict(monkeypatch, verdict, kept):
     (("停車場在地下一樓。", "早餐於一樓供應。"), ("SAME",), "NO_ANSWER", []),
     (("入住時間為下午三點。", "入住時間為下午五點。"),
      ("DIFFERENT", (1, "入住時間為下午三點。"), (2, "入住時間為下午五點。")), "CONFLICT", []),
+    # 中文問題對英文片段，以及兩種語言的片段互相矛盾。
+    (("Parking is on level B1.", "Check-in starts at 3 pm."), ("SAME", (2, "Check-in starts at 3 pm.")), "FOUND", [2]),
+    (("入住時間為下午三點。", "Check-in starts at 5 pm."),
+     ("DIFFERENT", (1, "入住時間為下午三點。"), (2, "Check-in starts at 5 pm.")), "CONFLICT", []),
     # 模型給出片段沒有寫的原句，兩個渠道都不得回覆確定答案。
     (("停車場在地下一樓。", "早餐於一樓供應。"), ("SAME", (1, "入住時間為下午三點。")), "UNKNOWN", []),
 ])
@@ -333,6 +337,34 @@ def test_text_and_voice_share_the_formal_judge(monkeypatch, texts, output, statu
              c["mapping"]["source_hash"]) for c in citations]
     assert sent["LINE"] == sent["VOICE"] and results["LINE"] == results["VOICE"]
     assert (results["LINE"][0], [c[0] for c in results["LINE"][1]]) == (status, [texts[n - 1] for n in kept])
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withdrawn):
+    """片段已送出判定後才撤回。模型仍回有答案，兩個渠道都不得採用。"""
+    results = {}
+    for channel in ("LINE", "VOICE"):
+        mapping = _make_mapping(channel=channel)
+        chunk = _make_chunk(mapping)
+        connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response([chunk])))
+        access, client = _access(mapping, channel=channel), Mock()
+
+        def reply(**_):
+            access.link["revoked_at"] = access.now if withdrawn else None
+            return SimpleNamespace(status="completed", output_text=json.dumps(
+                judge_output("FOUND", [1], [chunk["content"]])))
+
+        create = client.with_options.return_value.responses.create
+        create.side_effect = reply
+        args = access, connector, EvidenceJudge(client, "synthetic", 5.0)
+        if channel == "VOICE":
+            result = _voice_result(*args)
+            results[channel] = result["status"], len(result["citations"])
+        else:
+            result, written = _text_turn(monkeypatch, *args)
+            results[channel] = result["status"], sum(len(items) for _, items in written)
+        create.assert_called_once()
+    assert results == dict.fromkeys(("LINE", "VOICE"), ("UNKNOWN", 0) if withdrawn else ("FOUND", 1))
 
 
 def test_text_reports_no_answer_when_nothing_is_retrieved(monkeypatch):
