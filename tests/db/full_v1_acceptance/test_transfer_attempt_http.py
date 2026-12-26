@@ -318,6 +318,8 @@ def desk(call, stores, app_database_url, admin_database_url):
     @contextmanager
     def transaction(_):
         with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
+            # 若產品在外呼期間持鎖，案例應失敗而不是一直等待。
+            fresh.execute("SET LOCAL lock_timeout='5s'")
             yield fresh
 
     gateway.store.transaction = transaction

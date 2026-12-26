@@ -2,7 +2,8 @@
 
 任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
 `VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）、`VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
-租約衝突）與 `VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送），原卡 `VOICE-E2E-TRAVEL-01`。
+租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）與 `VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼），
+原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
@@ -16,7 +17,66 @@
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
 
+## 轉接先提交再外呼（DEV-64）
+
+- 轉接現在先提交完整操作，再於交易外呼叫供應商。提交失敗時供應商受理零次，同一鍵可以由真人再送。
+- 供應商已受理而結果沒有落帳時，以原鍵查核就能補回唯一的對應，之後的響鈴、接通與失敗都能入帳。
+- 供應商沒有紀錄時維持尚未查到。同一鍵不會外呼第二次，程序重建後也一樣。
+
+供應商、WebRTC、PBX 結果與登入都是合成資料，沒有真實媒體、撥號或交易。Gateway 邊界是程序內的契約實作，**真實供應商是否能
+以原鍵去重與查詢尚未核實**。契約與各中斷位置的結果見[時間線消費契約](../../../specs/full_v1/application/timeline.md)的
+「提交與外呼的順序」。
+
+### 修正前後
+
+三個故障都從正式 HTTP 入口注入，使用 PostgreSQL 16 與正式 migration。
+
+| 故障位置 | 起點 `4ed354e3f727a912db01eee615df98748397363e` | 產品提交 `326cfa9c6bb19ff41d726f702e82568bf2e13af7` |
+| --- | --- | --- |
+| 首次提交前 | 失敗。供應商在提交前就已受理 | 供應商受理 0 次，租戶資料不變，同一鍵再送成立 |
+| 供應商已受理，回應遺失 | 失敗。本地沒有任何紀錄 | 查核補回 `REQUESTED`，之後 `RINGING`、`FAILED` 入帳 |
+| 供應商已受理，落帳提交失敗 | 失敗。本地沒有任何紀錄 | 同上 |
+
+| 執行 | 版本 | 結果 |
+| --- | --- | --- |
+| [51868062302](https://github.com/ajoe734/travel-ai-platform/actions/runs/51868062302) | 起點，原有案例 | 資料庫 1493、其他 7436 項通過。原案例斷言的就是缺陷：供應商受理一次，本地零筆，查核一直沒有結果 |
+| [51869947346](https://github.com/ajoe734/travel-ai-platform/actions/runs/51869947346) | `766f59892bef4b3baa67ae3014418514a1f0be75`，只加測試 | **資料庫工作由本卡取消，不是完整回歸。** 取消前三個故障與另外四個新案例為 `FAILED`，原有七項通過。其他測試通過 7434、失敗 8，失敗原因是舊碼沒有新介面，不算缺陷重現 |
+| [51869960254](https://github.com/ajoe734/travel-ai-platform/actions/runs/51869960254) | 產品提交 | 資料庫 1506、其他 7442 項通過，沒有失敗或略過 |
+| [51869960253](https://github.com/ajoe734/travel-ai-platform/actions/runs/51869960253) | 產品提交，瀏覽器 | 合成 API 63／63。正式 API 75／78，三筆失敗都是各瀏覽器的 HALF-TRANSFER |
+
+- 取消的原因：舊碼在交易內外呼，`test_provider_report_may_precede_the_result_record` 於同一執行緒另開交易等同一把鎖而
+  無限等待。案例已加上 5 秒的鎖等待上限。
+- HALF-TRANSFER 斷言的是舊行為：提交失敗後再送兩次都是 503。新行為的再送會成立，因此案例必須改寫。
+
+### 驗收對照
+
+以下案例沒有另外註明時，都在 `tests/db/full_v1_acceptance/test_transfer_attempt_http.py`。
+
+| 驗收項 | 原始碼位置 | 證據 |
+| --- | --- | --- |
+| 正式 HTTP 入口重現並保存前後結果 | 上表 | `test_provider_accepted_but_local_commit_failed` 的三種故障 |
+| 外呼前已提交租戶、通話、目的地與原鍵 | `gateway_store.py` 的 `prepare_transfer()` | `test_operation_is_durable_before_provider_io` 在供應商端以另一條連線讀到完整操作，外呼期間沒有持鎖 |
+| 以原鍵查核並補回唯一對應，證據不足維持不明 | `gateway.py` 的 `reconcile_transfer()`、`gateway_store.py` 的 `link_transfer()`、`threads.py` 的 `transfer_evidence()` | `test_only_an_authoritative_provider_answer_resolves_unknown`、`test_provider_result_is_linked_once_and_only_to_its_operation`（`test_gateway_transfer_resolution.py`） |
+| 並行、重播、回應中斷與程序重建不重複外呼 | `voice_repository.create_transfer_from_active()`，沒有修改 | `test_same_key_in_parallel_creates_one_attempt`、`test_intent_committed_but_unconfirmed_is_never_dispatched`、`test_restart_never_repeats_an_accepted_transfer` |
+| 他店、其他通話、其他目的地與撤權都拒絕 | `transfer_evidence.py`、`GatewayStore._lock()` | `test_key_is_bound_to_its_destination`、`test_revoked_call_can_neither_send_nor_settle`、`test_revoked_call_never_reaches_the_provider`、`test_transfer_key_cannot_move_to_another_call` |
+| 接通、交還、停寫與失聯 | 同上 | `test_transfer_after_handback`、`test_stopped_channel_still_settles_and_blocks_rollback`、`test_caller_hangs_up_before_the_result_is_recorded`。`test_gateway_handback_atomicity.py`、`test_travel_gateway_pg.py` 與 `test_canary_thread_gate.py` 沒有修改斷言 |
+| 移除交易內外呼 | `gateway.py` 的 `request_transfer()` 是 `boundary.request_transfer` 唯一的產品呼叫端，`threads.py` 是 `TravelGateway.request_transfer` 唯一的產品呼叫端 | `test_transfer_is_requested_once_between_two_commits`（`test_travel_gateway.py`） |
+
+### 原卡版本的補跑
+
+原卡候選 `867d35bb051211f51088048266e9557c6a30ea83` 不含本卡修正，以下結果只屬於該版本：
+
+| 項目 | 環境 | 結果 |
+| --- | --- | --- |
+| 先前缺 `psycopg` 而無法收集的 `test_cross_channel_knowledge.py`、`source_context/test_knowledge.py`、`test_travel_tools.py` | `git archive` 的隔離副本，Python 3.12、psycopg 3.2.3，不需資料庫 | 66 項通過，退出碼 0 |
+| 知識、RAGFlow 與收據檢核的相關測試，含上列三檔 | 同上 | 797 項通過，退出碼 0 |
+| `pytest tests/db -v` | 該 SHA 既有的 [51232252442](https://github.com/ajoe734/travel-ai-platform/actions/runs/51232252442)，PostgreSQL 16。本卡讀取日誌，沒有重跑 | 1350 項通過，沒有失敗或略過 |
+| `pytest tests --ignore=tests/db -v` | 同一次執行 | 6482 項通過，沒有失敗或略過 |
+
 ## 轉接的查核與再送（DEV-63）
+
+本節是 DEV-63 當時的結果。HALF-TRANSFER 描述的提交順序已由 DEV-64 取代。
+
 
 - 轉接的回應中斷後，三種瀏覽器按一次重新查核就能看到這次轉接的實際狀態，並恢復其他操作。轉接只送出一次。
 - 請求沒有送達時顯示尚未查到，反覆查核不會重送。真人按下再次送出後使用同一把鍵，資料庫只有一筆轉接，
