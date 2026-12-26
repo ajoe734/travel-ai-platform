@@ -45,8 +45,12 @@ PURPOSES = frozenset(
     }
 )
 USAGES = frozenset({"ACTIVE", "HISTORICAL_ONLY"})
-ANNOTATION_SOURCE_KINDS = frozenset({"synthetic", "human_labeled"})
+# auto_generated 是自動題庫（services/source_context/question_bank.py）。正式驗收資格只認 human_labeled。
+ANNOTATION_SOURCE_KINDS = frozenset({"synthetic", "human_labeled", "auto_generated"})
 OBSERVATION_SOURCE_KINDS = frozenset({"synthetic", "recorded_ragflow"})
+# 自動題庫依商家實際來源出題，可含純文字與其他語言。其他來源類型仍只接受 LANGUAGES 與 DOCUMENT_TYPES。
+AUTO_DOCUMENT_TYPES = DOCUMENT_TYPES | {"text"}
+AUTO_LANGUAGE_RE = re.compile(r"^(mixed|[a-z]{2,3}(-[A-Za-z0-9]{2,8})*)$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SYNTHETIC_NS = "https://example.invalid/ragflow-holdout/"
 # The nDCG gain is calculated as ``2**relevance - 1``. Scores use a per-query
@@ -495,9 +499,17 @@ def parse_annotations(data: Any) -> AnnotationDataset:
         service_id = _require_non_empty_str(obj.get("service_id"), f"{pfx}.service_id")
         purpose = _require_enum(obj.get("purpose"), f"{pfx}.purpose", PURPOSES)
         as_of = _require_iso_timestamp(obj.get("as_of"), f"{pfx}.as_of")
-        language = _require_enum(obj.get("language"), f"{pfx}.language", LANGUAGES)
+        automatic = source_kind == "auto_generated"
+        if automatic:
+            language = _require_non_empty_str(obj.get("language"), f"{pfx}.language")
+            if not AUTO_LANGUAGE_RE.fullmatch(language):
+                raise HoldoutValidationError(f"{pfx}.language must be a language tag, got {language!r}")
+        else:
+            language = _require_enum(obj.get("language"), f"{pfx}.language", LANGUAGES)
         document_type = _require_enum(
-            obj.get("document_type"), f"{pfx}.document_type", DOCUMENT_TYPES
+            obj.get("document_type"),
+            f"{pfx}.document_type",
+            AUTO_DOCUMENT_TYPES if automatic else DOCUMENT_TYPES,
         )
         query_text = _require_non_empty_str(obj.get("query_text"), f"{pfx}.query_text")
         expect_no_answer = _require_bool(obj.get("expect_no_answer"), f"{pfx}.expect_no_answer")

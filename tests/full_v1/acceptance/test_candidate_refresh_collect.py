@@ -568,3 +568,56 @@ def test_voice_gate_fixed_vs_dev_baseline():
     _ensure_commit_present(DEV_BASELINE_SHA)
     assert voice_verifier.voice_gate_in(FIXED_SHA) is False
     assert voice_verifier.voice_gate_in(DEV_BASELINE_SHA) is True
+
+
+def _github(monkeypatch, runs, checked_out):
+    """只替換 gh 的回應。檢出 SHA 由 checked_out 依 run id 決定，與 head_sha 分開。"""
+    def api(endpoint, *, raw=False):
+        path = endpoint.split("/actions/", 1)[1]
+        if path.startswith("workflows/"):
+            return {"workflow_runs": runs}
+        parts = path.split("/")
+        if parts[0] == "jobs":
+            return _make_raw_ci_log(checked_out[int(parts[1]) // 10], ["tests/x.py::t PASSED"])
+        run, = [r for r in runs if str(r["id"]) == parts[1]]
+        if len(parts) == 2:
+            return run
+        return {"jobs": [{"id": run["id"] * 10 + n, "name": name, "conclusion": "success"}
+                         for n, name in enumerate(("validate", "db-repository-tests"))]}
+
+    monkeypatch.setattr(evidence, "_gh_api", api)
+
+
+def _run(number, event, branch, **changes):
+    return {"id": number, "event": event, "head_branch": branch, "head_sha": SYNTHETIC_SHA, "run_attempt": 1,
+            "status": "completed", "conclusion": "success", "created_at": f"2026-12-27T00:0{number}:00Z", **changes}
+
+
+def _fetch(**options):
+    return evidence.fetch_github_ci_logs(
+        sha=SYNTHETIC_SHA, repo=evidence.DEFAULT_REPO, workflow=evidence.DEFAULT_WORKFLOW, **options)
+
+
+def test_fetch_picks_dev_push_over_newer_pr_run(monkeypatch):
+    runs = [_run(3, "pull_request", "dev"), _run(2, "push", "main"), _run(1, "push", "dev")]
+    _github(monkeypatch, runs, {1: SYNTHETIC_SHA, 2: SYNTHETIC_SHA, 3: OTHER_SHA})
+    fetched = _fetch()
+    assert fetched["run_id"] == "1"
+    data = evidence.read_raw_receipt(
+        fetched["unit_raw"], {"run_id": "1", "run_attempt": 1, "job": fetched["unit_job"]})
+    assert data["candidate_sha"] == SYNTHETIC_SHA
+
+
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
+@pytest.mark.parametrize("options", [{}, {"run_id": "1"}])
+def test_fetch_never_uses_pr_run_as_head_result(monkeypatch, event, options):
+    # head_sha 與候選相同，實際檢出的卻是合併提交。
+    _github(monkeypatch, [_run(1, event, "claude/task")], {1: OTHER_SHA})
+    with pytest.raises(ValueError, match="PR 執行"):
+        _fetch(**options)
+
+
+def test_fetch_reports_missing_success_before_pr_runs(monkeypatch):
+    _github(monkeypatch, [_run(1, "push", "dev", conclusion="cancelled")], {1: SYNTHETIC_SHA})
+    with pytest.raises(ValueError, match="找不到"):
+        _fetch()

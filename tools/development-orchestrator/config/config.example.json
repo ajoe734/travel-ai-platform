@@ -54,6 +54,10 @@
       "protected_idle_hours": 72,
       "pytest_idle_hours": 24,
       "pytest_keep_runs": 3
+    },
+    "bounded_continuation": {
+      "enabled": false,
+      "max_consecutive_tasks": 3
     }
   },
   "worker_retry": {
