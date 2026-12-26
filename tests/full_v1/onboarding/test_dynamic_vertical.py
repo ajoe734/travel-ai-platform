@@ -1478,3 +1478,277 @@ def test_drafter_registered_source_basis_requires_verified_source_version_and_fi
     assert ("equipment", "document", BasisSourceKind.REGISTERED_SOURCE, "source:doc@v1") in basis_refs
     assert ("instructor", "document", BasisSourceKind.REGISTERED_SOURCE, "source:pdoc@v2") in basis_refs
     assert ("boat_dispatch", "live", BasisSourceKind.REGISTERED_SOURCE, "source:ops@v3") in basis_refs
+
+
+def test_stale_vertical_immediately_blocks_operations_and_preserves_unchanged_verticals():
+    """Codex R3-1 regression: 跨渠道業態升版後，交易判定前核對權威版本並立即失效受影響舊綁定與阻擋啟用。"""
+    # 情境一：Codex 原始重現路徑（TIMESLOT v2 → ROOM_NIGHT v3），含同步前後與重新授權正例
+    tenant = "tenant-r3-stale"
+    scope = Scope(tenant, tenant)
+    conn = _InMemoryConn()
+    conn.accounts.add((tenant, "exp", "OTA"))
+    conn.accounts.add((tenant, "pms", "OTA"))
+    ctx = _FakeCtx(tenant, conn=conn)
+    exp = ExperienceReservationMock({}, account=MockAccount(tenant, "exp", AT))
+    pms = PmsNightlyMock({}, account=MockAccount(tenant, "pms", AT))
+    api = Onboarding({"exp": exp, "pms": pms})
+
+    api.change(ctx, "OTA", 0, "START", services=["dive"], work=["booking"])
+    api.change(ctx, "OTA", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api.change(ctx, "OTA", 2, "SOURCE", source=_src(scope, "exp", operations=("booking",), version="v1"))
+    api.change(ctx, "OTA", 3, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api.change(ctx, "OTA", 4, "ENABLE", operation="booking.create")
+    assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+
+    api.change(ctx, "B", 0, "START", services=["dive"], work=["booking"])
+    api.change(ctx, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="ROOM_NIGHT")
+
+    stale_view = api.resume(ctx, "OTA")
+    assert stale_view["stale_verticals"]["dive"] == {
+        "channel_version": "v2",
+        "latest_version": "v3",
+        "latest_status": "CONFIRMED",
+        "next_step": "SYNC_VERTICAL",
+    }
+    assert stale_view["available"] == []
+    stale_op = stale_view["operations"]["booking.create"]
+    assert stale_op["state"] == "BLOCKED"
+    assert stale_op["policy"] is None
+    assert {"STALE_VERTICAL_CONFIG", "WRONG_INVENTORY", "MISSING_POLICY"} <= set(stale_op["gaps"])
+    assert stale_op["next_step"] == "SYNC_VERTICAL"
+    with pytest.raises(PermissionError, match="STALE_VERTICAL_CONFIG"):
+        api.change(ctx, "OTA", 5, "ENABLE", operation="booking.create")
+    with pytest.raises(ValueError, match="業態設定版本已變更，請先同步最新業態設定"):
+        api.change(ctx, "OTA", 5, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+
+    api.change(ctx, "OTA", 5, "SYNC_VERTICAL", vertical="dive")
+    synced_view = api.resume(ctx, "OTA")
+    assert synced_view["stale_verticals"] == {}
+    synced_op = synced_view["operations"]["booking.create"]
+    assert synced_op["state"] == "BLOCKED"
+    assert "STALE_VERTICAL_CONFIG" not in synced_op["gaps"]
+    assert {"WRONG_INVENTORY", "MISSING_POLICY"} <= set(synced_op["gaps"])
+    assert synced_op["policy"] is None
+
+    # 改綁符合 ROOM_NIGHT 之來源並重新簽發政策與啟用 → 恢復 ACTIVE_SIMULATION
+    api.change(ctx, "OTA", 6, "SOURCE", source=_src(scope, "pms", operations=("booking",), version="v1"))
+    api.change(ctx, "OTA", 7, "SELECT", field="booking", account="pms")
+    api.change(ctx, "OTA", 8, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api.change(ctx, "OTA", 9, "ENABLE", operation="booking.create")
+    reactivated = api.resume(ctx, "OTA")["operations"]["booking.create"]
+    assert reactivated["state"] == "ACTIVE_SIMULATION"
+    assert reactivated["vertical"] == "dive"
+    assert reactivated["vertical_version"] == "v3"
+
+    # 情境二：同容量模型但升版（TIMESLOT v2 → TIMESLOT v3），同步前仍不可沿用舊政策
+    tenant_same = "tenant-r3-same-model"
+    scope_same = Scope(tenant_same, tenant_same)
+    conn_same = _InMemoryConn()
+    conn_same.accounts.add((tenant_same, "exp", "OTA"))
+    ctx_same = _FakeCtx(tenant_same, conn=conn_same)
+    exp_same = ExperienceReservationMock({}, account=MockAccount(tenant_same, "exp", AT))
+    api_same = Onboarding({"exp": exp_same})
+
+    api_same.change(ctx_same, "OTA", 0, "START", services=["dive"], work=["booking"])
+    api_same.change(ctx_same, "OTA", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api_same.change(ctx_same, "OTA", 2, "SOURCE", source=_src(scope_same, "exp", operations=("booking",), version="v1"))
+    api_same.change(ctx_same, "OTA", 3, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api_same.change(ctx_same, "OTA", 4, "ENABLE", operation="booking.create")
+    api_same.change(ctx_same, "B", 0, "START", services=["dive"], work=["booking"])
+    api_same.change(ctx_same, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+
+    same_stale = api_same.resume(ctx_same, "OTA")["operations"]["booking.create"]
+    assert same_stale["state"] == "BLOCKED"
+    assert same_stale["policy"] is None
+    assert {"STALE_VERTICAL_CONFIG", "MISSING_POLICY"} <= set(same_stale["gaps"])
+    assert same_stale["next_step"] == "SYNC_VERTICAL"
+    api_same.change(ctx_same, "OTA", 5, "SYNC_VERTICAL", vertical="dive")
+    same_synced = api_same.resume(ctx_same, "OTA")["operations"]["booking.create"]
+    assert same_synced["state"] == "BLOCKED"
+    assert "MISSING_POLICY" in same_synced["gaps"]
+    api_same.change(ctx_same, "OTA", 6, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api_same.change(ctx_same, "OTA", 7, "ENABLE", operation="booking.create")
+    assert api_same.resume(ctx_same, "OTA")["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+
+    # 情境三：同渠道未變動業態在同步前後皆不受波及
+    tenant_mix = "tenant-r3-mixed"
+    scope_mix = Scope(tenant_mix, tenant_mix)
+    conn_mix = _InMemoryConn()
+    conn_mix.accounts.add((tenant_mix, "exp", "OTA"))
+    conn_mix.accounts.add((tenant_mix, "pms", "OTA"))
+    ctx_mix = _FakeCtx(tenant_mix, conn=conn_mix)
+    api_mix = Onboarding({
+        "exp": ExperienceReservationMock({}, account=MockAccount(tenant_mix, "exp", AT)),
+        "pms": PmsNightlyMock({}, account=MockAccount(tenant_mix, "pms", AT)),
+    })
+
+    api_mix.change(ctx_mix, "OTA", 0, "START", services=["dive", "lodging"], work=["booking", "room_availability"])
+    api_mix.change(ctx_mix, "OTA", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api_mix.change(ctx_mix, "OTA", 2, "SOURCE", source=_src(scope_mix, "exp", operations=("booking",), version="v1", vertical="dive"))
+    api_mix.change(ctx_mix, "OTA", 3, "SOURCE", source=_src(scope_mix, "pms", operations=("room_availability",), version="v1", vertical="lodging"))
+    api_mix.change(ctx_mix, "OTA", 4, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api_mix.change(ctx_mix, "OTA", 5, "ENABLE", operation="booking.create")
+    api_mix.change(ctx_mix, "OTA", 6, "POLICY", operation="availability.read", expires_at="2027-01-01T00:00:00Z")
+    api_mix.change(ctx_mix, "OTA", 7, "ENABLE", operation="availability.read")
+
+    api_mix.change(ctx_mix, "B", 0, "START", services=["dive"], work=["booking"])
+    api_mix.change(ctx_mix, "B", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="ROOM_NIGHT")
+
+    mix_before = api_mix.resume(ctx_mix, "OTA")
+    assert mix_before["operations"]["booking.create"]["state"] == "BLOCKED"
+    assert "STALE_VERTICAL_CONFIG" in mix_before["operations"]["booking.create"]["gaps"]
+    assert mix_before["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+    assert mix_before["operations"]["availability.read"]["gaps"] == []
+
+    api_mix.change(ctx_mix, "OTA", 8, "SYNC_VERTICAL", vertical="dive")
+    mix_after = api_mix.resume(ctx_mix, "OTA")
+    assert mix_after["operations"]["booking.create"]["state"] == "BLOCKED"
+    assert {"WRONG_INVENTORY", "MISSING_POLICY"} <= set(mix_after["operations"]["booking.create"]["gaps"])
+    assert mix_after["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+    assert mix_after["operations"]["availability.read"]["gaps"] == []
+
+
+def test_legacy_builtin_revision_snapshot_compatibility_and_strict_rejections():
+    """Codex R3-2 regression: 僅限可無歧義還原的純內建歷史快照兼容舊政策與啟用；保留自訂、歧義、顯式 None 與改綁拒絕。"""
+
+    def _strip_vertical_keys(conn, op_key):
+        snap = conn.revisions[-1][6].obj
+        for target in (
+            snap["policies"][op_key],
+            snap["activations"][op_key]["policy"],
+            snap["activations"][op_key]["item"],
+        ):
+            target.pop("vertical", None)
+            target.pop("vertical_version", None)
+
+    # 1. 單一內建 experience：resume 與相同 SOURCE 重送皆維持 ACTIVE_SIMULATION
+    tenant = "tenant-r3-legacy"
+    scope = Scope(tenant, tenant)
+    conn = _InMemoryConn()
+    conn.accounts.add((tenant, "exp", "OTA"))
+    conn.accounts.add((tenant, "exp2", "OTA"))
+    ctx = _FakeCtx(tenant, conn=conn)
+    api = Onboarding({
+        "exp": ExperienceReservationMock({}, account=MockAccount(tenant, "exp", AT)),
+        "exp2": ExperienceReservationMock({}, account=MockAccount(tenant, "exp2", AT)),
+    })
+
+    api.change(ctx, "OTA", 0, "START", services=["experience"], work=["booking"])
+    api.change(ctx, "OTA", 1, "SOURCE", source=_src(scope, "exp", operations=("booking",), version="v1"))
+    api.change(ctx, "OTA", 2, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api.change(ctx, "OTA", 3, "ENABLE", operation="booking.create")
+    assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+
+    _strip_vertical_keys(conn, "booking.create")
+    resumed = api.resume(ctx, "OTA")
+    op = resumed["operations"]["booking.create"]
+    assert op["state"] == "ACTIVE_SIMULATION"
+    assert op["gaps"] == []
+    assert op["vertical"] == "experience"
+    assert op["vertical_version"] == "builtin-v1"
+    assert resumed["available"] == ["booking.create"]
+
+    # 重送相同 SOURCE（_prune_stale_bindings 不可誤刪相容舊綁定）
+    api.change(ctx, "OTA", 4, "SOURCE", source=_src(scope, "exp", operations=("booking",), version="v1"))
+    assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+
+    # 來源升版 v2：清除啟用但保留舊政策（READY），重新 ENABLE 恢復 ACTIVE_SIMULATION
+    api.change(ctx, "OTA", 5, "SOURCE", source=_src(scope, "exp", operations=("booking",), version="v2"))
+    assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "READY"
+    api.change(ctx, "OTA", 6, "ENABLE", operation="booking.create")
+    assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "ACTIVE_SIMULATION"
+
+    # 切換帳號：清除政策與啟用
+    api.change(ctx, "OTA", 7, "SOURCE", source=_src(scope, "exp2", operations=("booking",), version="v1"))
+    api.change(ctx, "OTA", 8, "SELECT", field="booking", account="exp2")
+    switched = api.resume(ctx, "OTA")["operations"]["booking.create"]
+    assert switched["state"] == "BLOCKED"
+    assert "MISSING_POLICY" in switched["gaps"]
+
+    # 2. 多內建可無歧義還原正例：room_availability 僅屬 lodging
+    tenant_mb = "tenant-r3-legacy-mb"
+    scope_mb = Scope(tenant_mb, tenant_mb)
+    conn_mb = _InMemoryConn()
+    conn_mb.accounts.add((tenant_mb, "pms", "OTA"))
+    ctx_mb = _FakeCtx(tenant_mb, conn=conn_mb)
+    api_mb = Onboarding({"pms": PmsNightlyMock({}, account=MockAccount(tenant_mb, "pms", AT))})
+    api_mb.change(ctx_mb, "OTA", 0, "START", services=["lodging", "experience"], work=["room_availability"])
+    api_mb.change(ctx_mb, "OTA", 1, "SOURCE", source=_src(scope_mb, "pms", operations=("room_availability",), version="v1"))
+    api_mb.change(ctx_mb, "OTA", 2, "POLICY", operation="availability.read", expires_at="2027-01-01T00:00:00Z")
+    api_mb.change(ctx_mb, "OTA", 3, "ENABLE", operation="availability.read")
+    _strip_vertical_keys(conn_mb, "availability.read")
+    assert api_mb.resume(ctx_mb, "OTA")["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+    api_mb.change(ctx_mb, "OTA", 4, "SOURCE", source=_src(scope_mb, "pms", operations=("room_availability",), version="v1"))
+    assert api_mb.resume(ctx_mb, "OTA")["operations"]["availability.read"]["state"] == "ACTIVE_SIMULATION"
+
+    # 3. 嚴格拒絕反例：(a) 多內建歧義共用欄位 booking
+    tenant_amb = "tenant-r3-amb"
+    scope_amb = Scope(tenant_amb, tenant_amb)
+    conn_amb = _InMemoryConn()
+    conn_amb.accounts.add((tenant_amb, "exp", "OTA"))
+    ctx_amb = _FakeCtx(tenant_amb, conn=conn_amb)
+    api_amb = Onboarding({"exp": ExperienceReservationMock({}, account=MockAccount(tenant_amb, "exp", AT))})
+    api_amb.change(ctx_amb, "OTA", 0, "START", services=["lodging", "experience"], work=["booking"])
+    api_amb.change(ctx_amb, "OTA", 1, "SOURCE", source=_src(scope_amb, "exp", operations=("booking",), version="v1", vertical="experience"))
+    api_amb.change(ctx_amb, "OTA", 2, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api_amb.change(ctx_amb, "OTA", 3, "ENABLE", operation="booking.create")
+    _strip_vertical_keys(conn_amb, "booking.create")
+    amb_op = api_amb.resume(ctx_amb, "OTA")["operations"]["booking.create"]
+    assert amb_op["state"] == "BLOCKED"
+    assert "MISSING_POLICY" in amb_op["gaps"]
+    api_amb.change(ctx_amb, "OTA", 4, "SOURCE", source=_src(scope_amb, "exp", operations=("booking",), version="v1", vertical="experience"))
+    assert conn_amb.revisions[-1][6].obj["policies"] == {}
+    assert conn_amb.revisions[-1][6].obj["activations"] == {}
+
+    # 3(b). 自訂業態與混合業態快照缺鍵 → 嚴格拒絕並清除
+    for label, services, src_vertical, confirm_dive in (
+        ("custom", ["dive"], None, True),
+        ("mixed", ["dive", "experience"], "experience", True),
+    ):
+        t_c = f"tenant-r3-{label}"
+        s_c = Scope(t_c, t_c)
+        c_conn = _InMemoryConn()
+        c_conn.accounts.add((t_c, "exp", "OTA"))
+        c_ctx = _FakeCtx(t_c, conn=c_conn)
+        c_api = Onboarding({"exp": ExperienceReservationMock({}, account=MockAccount(t_c, "exp", AT))})
+        c_api.change(c_ctx, "OTA", 0, "START", services=services, work=["booking"])
+        rev = 1
+        if confirm_dive:
+            c_api.change(c_ctx, "OTA", rev, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+            rev += 1
+        c_api.change(c_ctx, "OTA", rev, "SOURCE", source=_src(s_c, "exp", operations=("booking",), version="v1", vertical=src_vertical))
+        rev += 1
+        c_api.change(c_ctx, "OTA", rev, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+        rev += 1
+        c_api.change(c_ctx, "OTA", rev, "ENABLE", operation="booking.create")
+        rev += 1
+        _strip_vertical_keys(c_conn, "booking.create")
+        c_op = c_api.resume(c_ctx, "OTA")["operations"]["booking.create"]
+        assert c_op["state"] == "BLOCKED"
+        assert "MISSING_POLICY" in c_op["gaps"]
+        c_api.change(c_ctx, "OTA", rev, "SOURCE", source=_src(s_c, "exp", operations=("booking",), version="v1", vertical=src_vertical))
+        assert c_conn.revisions[-1][6].obj["policies"] == {}
+        assert c_conn.revisions[-1][6].obj["activations"] == {}
+
+    # 3(c). 純內建快照明確寫入 None（非缺鍵）→ 嚴格拒絕
+    tenant_none = "tenant-r3-explicit-none"
+    scope_none = Scope(tenant_none, tenant_none)
+    conn_none = _InMemoryConn()
+    conn_none.accounts.add((tenant_none, "exp", "OTA"))
+    ctx_none = _FakeCtx(tenant_none, conn=conn_none)
+    api_none = Onboarding({"exp": ExperienceReservationMock({}, account=MockAccount(tenant_none, "exp", AT))})
+    api_none.change(ctx_none, "OTA", 0, "START", services=["experience"], work=["booking"])
+    api_none.change(ctx_none, "OTA", 1, "SOURCE", source=_src(scope_none, "exp", operations=("booking",), version="v1"))
+    api_none.change(ctx_none, "OTA", 2, "POLICY", operation="booking.create", expires_at="2027-01-01T00:00:00Z")
+    api_none.change(ctx_none, "OTA", 3, "ENABLE", operation="booking.create")
+    snap_none = conn_none.revisions[-1][6].obj
+    for target in (
+        snap_none["policies"]["booking.create"],
+        snap_none["activations"]["booking.create"]["policy"],
+        snap_none["activations"]["booking.create"]["item"],
+    ):
+        target["vertical"] = None
+        target["vertical_version"] = None
+    none_op = api_none.resume(ctx_none, "OTA")["operations"]["booking.create"]
+    assert none_op["state"] == "BLOCKED"
+    assert "MISSING_POLICY" in none_op["gaps"]

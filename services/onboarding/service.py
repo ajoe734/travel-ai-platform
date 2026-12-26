@@ -329,8 +329,82 @@ def _parse_supplied_vertical_config(raw_cfg, scope: Scope) -> VerticalConfig:
     raise ValueError("業態設定結構錯誤")
 
 
-def _prune_stale_bindings(progress: Progress, data: dict) -> None:
-    """來源、帳號、有效業態或設定版本變更時清除舊的政策與啟用綁定。"""
+def _load_vertical_authority(ctx, progress: Progress):
+    authoritative_verticals = {}
+    stale_verticals = {}
+    for vc in progress.vertical_configs:
+        _, latest_cfg = _load_tenant_vertical(ctx, vc.name)
+        if latest_cfg is None:
+            continue
+        authoritative_verticals[vc.name] = latest_cfg
+        if latest_cfg.version != vc.version or latest_cfg != vc:
+            stale_verticals[vc.name] = dict(
+                channel_version=vc.version,
+                latest_version=latest_cfg.version,
+                latest_status=latest_cfg.status.value,
+                next_step="SYNC_VERTICAL",
+            )
+    return authoritative_verticals, stale_verticals
+
+
+def _legacy_builtin_vertical_binding(progress: Progress, field: str) -> tuple[str, str] | None:
+    """僅對純內建且可無歧義歸屬單一內建業態的歷史快照允許還原缺漏鍵。"""
+    if progress.vertical_configs or not all(svc in BUILTIN_VERTICALS for svc in progress.services):
+        return None
+    target, version = resolve_operation_vertical(progress, field)
+    if target in BUILTIN_VERTICALS and version == BUILTIN_VERTICALS[target].version:
+        return target, version
+    return None
+
+
+def _is_legacy_key_absent(mapping) -> bool:
+    return isinstance(mapping, Mapping) and "vertical" not in mapping and "vertical_version" not in mapping
+
+
+def _normalize_legacy_policy(progress: Progress, field: str, raw_policy, target_vertical, target_version):
+    if not isinstance(raw_policy, Mapping) or not raw_policy or "grant" in raw_policy:
+        return raw_policy
+    if not _is_legacy_key_absent(raw_policy):
+        return raw_policy
+    legacy = _legacy_builtin_vertical_binding(progress, field)
+    if legacy is not None and (target_vertical, target_version) == legacy:
+        return dict(raw_policy, vertical=legacy[0], vertical_version=legacy[1])
+    return raw_policy
+
+
+def _normalize_legacy_activation(progress: Progress, field: str, raw_activation, target_vertical, target_version):
+    if not isinstance(raw_activation, Mapping) or not isinstance(raw_activation.get("item"), Mapping):
+        return raw_activation
+    legacy = _legacy_builtin_vertical_binding(progress, field)
+    if legacy is None or (target_vertical, target_version) != legacy:
+        return raw_activation
+    act_item = raw_activation["item"]
+    act_policy = raw_activation.get("policy")
+    new_item = (
+        dict(act_item, vertical=legacy[0], vertical_version=legacy[1])
+        if _is_legacy_key_absent(act_item)
+        else act_item
+    )
+    new_policy = (
+        dict(act_policy, vertical=legacy[0], vertical_version=legacy[1])
+        if (isinstance(act_policy, Mapping) and act_policy and "grant" not in act_policy
+            and _is_legacy_key_absent(act_policy))
+        else act_policy
+    )
+    if new_item is act_item and new_policy is act_policy:
+        return raw_activation
+    return dict(raw_activation, item=new_item, policy=new_policy)
+
+
+def _prune_stale_bindings(
+    progress: Progress,
+    data: dict,
+    *,
+    authoritative_verticals=None,
+    stale_verticals=None,
+) -> None:
+    """來源、帳號、有效業態或設定版本變更（或過期）時清除舊的政策與啟用綁定。"""
+    stale = stale_verticals or {}
     source_by_ref = {s.ref: s for s in progress.sources}
     for key, binding in list(data["activations"].items()):
         if binding == "PAUSED":
@@ -339,12 +413,31 @@ def _prune_stale_bindings(progress: Progress, data: dict) -> None:
         field = item["field"]
         ref = progress.operation_source(field)
         source = source_by_ref.get(ref) if ref else None
-        target_vertical, target_version = resolve_operation_vertical(progress, field, source=source)
-        if (ref != item["account"]
+        target_vertical, target_version = resolve_operation_vertical(
+            progress, field, source=source, authoritative_verticals=authoritative_verticals
+        )
+        norm_binding = _normalize_legacy_activation(progress, field, binding, target_vertical, target_version)
+        norm_item = norm_binding["item"] if isinstance(norm_binding, Mapping) else item
+        norm_policy = norm_binding.get("policy") if isinstance(norm_binding, Mapping) else None
+        policy_mismatch = (
+            isinstance(norm_policy, Mapping)
+            and "grant" not in norm_policy
+            and (
+                "vertical" not in norm_policy
+                or "vertical_version" not in norm_policy
+                or norm_policy.get("vertical") != target_vertical
+                or norm_policy.get("vertical_version") != target_version
+            )
+        )
+        if (target_vertical in stale
+                or ref != norm_item["account"]
                 or source is None
-                or source.version != item["source_version"]
-                or target_vertical != item.get("vertical")
-                or target_version != item.get("vertical_version")):
+                or source.version != norm_item["source_version"]
+                or "vertical" not in norm_item
+                or "vertical_version" not in norm_item
+                or target_vertical != norm_item.get("vertical")
+                or target_version != norm_item.get("vertical_version")
+                or policy_mismatch):
             del data["activations"][key]
     for key, policy in list(data["policies"].items()):
         if not policy:
@@ -354,15 +447,22 @@ def _prune_stale_bindings(progress: Progress, data: dict) -> None:
             continue
         ref = progress.operation_source(field)
         source = source_by_ref.get(ref) if ref else None
-        target_vertical, target_version = resolve_operation_vertical(progress, field, source=source)
-        if (policy.get("account") != ref
-                or policy.get("vertical") != target_vertical
-                or policy.get("vertical_version") != target_version):
+        target_vertical, target_version = resolve_operation_vertical(
+            progress, field, source=source, authoritative_verticals=authoritative_verticals
+        )
+        norm_policy = _normalize_legacy_policy(progress, field, policy, target_vertical, target_version)
+        if (target_vertical in stale
+                or "vertical" not in norm_policy
+                or "vertical_version" not in norm_policy
+                or norm_policy.get("account") != ref
+                or norm_policy.get("vertical") != target_vertical
+                or norm_policy.get("vertical_version") != target_version):
             del data["policies"][key]
 
 
 def _view(ctx, progress, data, connectors, authority):
     now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    authoritative_verticals, stale_verticals = _load_vertical_authority(ctx, progress)
     answers = _answers(ctx, progress, data["questions"], now)
     operations = {}
     missing = []
@@ -374,7 +474,11 @@ def _view(ctx, progress, data, connectors, authority):
     for field in progress.work:
         if field not in OPERATIONS:
             if field in progress.custom_live_fields:
-                operations[field] = inspect_unmapped_live_field(progress, field)
+                operations[field] = inspect_unmapped_live_field(
+                    progress, field,
+                    authoritative_verticals=authoritative_verticals,
+                    stale_verticals=stale_verticals,
+                )
                 continue
             related = [a for a in answers if a["field"] == field]
             uncovered = progress.uncovered_document_verticals(
@@ -388,17 +492,41 @@ def _view(ctx, progress, data, connectors, authority):
         if ref:
             _account(ctx, progress.applies_to, ref)
         for key in OPERATIONS[field]:
-            item = inspect_operation(progress, field, key, connectors.get(ref), now)
-            policy = data["policies"].get(key)
-            if policy is None:
-                policy = _grant(ctx, authority, progress.applies_to, item)
-            elif (policy.get("account") != ref
-                  or policy.get("vertical") != item.get("vertical")
-                  or policy.get("vertical_version") != item.get("vertical_version")
-                  or not policy.get("expires_at")
-                  or datetime.fromisoformat(policy["expires_at"]) <= now):
+            item = inspect_operation(
+                progress, field, key, connectors.get(ref), now,
+                authoritative_verticals=authoritative_verticals,
+                stale_verticals=stale_verticals,
+            )
+            is_stale = (
+                item.get("vertical") in stale_verticals
+                or "STALE_VERTICAL_CONFIG" in item["gaps"]
+            )
+            raw_policy = data["policies"].get(key)
+            if is_stale:
                 policy = None
-            operations[key] = evaluate(item, policy, data["activations"].get(key))
+            elif raw_policy is None:
+                policy = _grant(ctx, authority, progress.applies_to, item)
+            else:
+                candidate = _normalize_legacy_policy(
+                    progress, field, raw_policy, item.get("vertical"), item.get("vertical_version")
+                )
+                if (not isinstance(candidate, Mapping)
+                        or not candidate
+                        or "vertical" not in candidate
+                        or "vertical_version" not in candidate
+                        or candidate.get("account") != ref
+                        or candidate.get("vertical") != item.get("vertical")
+                        or candidate.get("vertical_version") != item.get("vertical_version")
+                        or not candidate.get("expires_at")
+                        or datetime.fromisoformat(candidate["expires_at"]) <= now):
+                    policy = None
+                else:
+                    policy = candidate
+            activation = _normalize_legacy_activation(
+                progress, field, data["activations"].get(key),
+                item.get("vertical"), item.get("vertical_version"),
+            )
+            operations[key] = evaluate(item, policy, activation)
     sources = [dict(asdict(s), next_step={
         ReadState.READING: "WAIT", ReadState.READ_FAILED: "RETRY",
         ReadState.MISSING_AUTHORIZATION: "AUTHORIZE", ReadState.PARTIAL: "RETRY_MISSING",
@@ -493,16 +621,6 @@ def _view(ctx, progress, data, connectors, authority):
                 rationale="平台共通導入項目",
             ))
         work_basis[field] = entries
-    stale_verticals = {}
-    for vc in progress.vertical_configs:
-        _, latest_cfg = _load_tenant_vertical(ctx, vc.name)
-        if latest_cfg is not None and (latest_cfg.version != vc.version or latest_cfg != vc):
-            stale_verticals[vc.name] = dict(
-                channel_version=vc.version,
-                latest_version=latest_cfg.version,
-                latest_status=latest_cfg.status.value,
-                next_step="SYNC_VERTICAL",
-            )
     return dict(scope=asdict(progress.scope), organization=ctx.scope.principal.org_id,
                 services=progress.services, work=progress.work,
                 channel=progress.applies_to, milestone=progress.milestone, sources=sources,
@@ -783,6 +901,8 @@ class Onboarding:
             row = view["operations"][key]
             detail = dict(operation=key, account=row["account"], mode="SIMULATION")
             if action == "POLICY":
+                if "STALE_VERTICAL_CONFIG" in row.get("gaps", ()):
+                    raise ValueError("業態設定版本已變更，請先同步最新業態設定")
                 if "UNMAPPED_OPERATION" in row.get("gaps", ()):
                     raise ValueError("此操作尚未對應正式操作契約")
                 expiry = datetime.fromisoformat(args["expires_at"])
@@ -817,7 +937,12 @@ class Onboarding:
         else:
             raise ValueError("未知導入命令或已建立")
         if action in ("SOURCE", "SELECT", "CONFIRM_VERTICAL", "SYNC_VERTICAL"):
-            _prune_stale_bindings(p, data)
+            auth_verticals, stale_verticals = _load_vertical_authority(ctx, p)
+            _prune_stale_bindings(
+                p, data,
+                authoritative_verticals=auth_verticals,
+                stale_verticals=stale_verticals,
+            )
         snapshot = dict(data, progress=p.snapshot())
         ctx.conn.execute("""INSERT INTO onboarding_revision
             (tenant_id,channel,revision,actor_id,action,detail,snapshot)

@@ -52,7 +52,7 @@ def _vertical_allowed_models(service_name, config_by_name, field):
     return allowed
 
 
-def _resolve_target_vertical(progress, field, *, source=None, vertical=None):
+def _resolve_target_vertical(progress, field, *, source=None, vertical=None, authoritative_verticals=None):
     if vertical is not None and (not isinstance(vertical, str) or vertical not in progress.services):
         raise ValueError("指定業態不屬於此工作")
     config_by_name = {
@@ -60,6 +60,10 @@ def _resolve_target_vertical(progress, field, *, source=None, vertical=None):
     }
     for vc in getattr(progress, "vertical_configs", ()):
         config_by_name[vc.name] = vc
+    if authoritative_verticals:
+        for svc, vc in authoritative_verticals.items():
+            if svc in progress.services:
+                config_by_name[svc] = vc
     if field in COMMON_FIELDS:
         candidates = tuple(progress.services)
     else:
@@ -81,10 +85,11 @@ def _resolve_target_vertical(progress, field, *, source=None, vertical=None):
     return None, candidates, [], config_by_name
 
 
-def resolve_operation_vertical(progress, field, *, source=None, vertical=None):
+def resolve_operation_vertical(progress, field, *, source=None, vertical=None, authoritative_verticals=None):
     """回傳操作目前唯一對應的業態與設定版本；未唯一對應時回傳 (None, None)。"""
     target, _, _, config_by_name = _resolve_target_vertical(
-        progress, field, source=source, vertical=vertical
+        progress, field, source=source, vertical=vertical,
+        authoritative_verticals=authoritative_verticals,
     )
     if target is None:
         return None, None
@@ -92,18 +97,40 @@ def resolve_operation_vertical(progress, field, *, source=None, vertical=None):
     return target, (cfg.version if cfg is not None else None)
 
 
-def _vertical_transaction_gaps(progress, field, descriptor=None, *, source=None, vertical=None):
-    """自訂業態未完成容量模型對應、確認、衝突解決或混合業態綁定時，封鎖交易相關操作。"""
+def _vertical_transaction_gaps(
+    progress,
+    field,
+    descriptor=None,
+    *,
+    source=None,
+    vertical=None,
+    authoritative_verticals=None,
+    stale_verticals=None,
+):
+    """自訂業態未完成容量模型對應、確認、衝突解決、過期未同步或混合業態綁定時，封鎖交易相關操作。"""
     custom = getattr(progress, "vertical_configs", ())
-    if not custom and vertical is None and getattr(source, "vertical", None) is None:
-        return []
-    custom_live = getattr(progress, "custom_live_fields", frozenset())
-    if field not in TRANSACTION_FIELDS and field not in custom_live:
+    if (not custom and not authoritative_verticals and not stale_verticals
+            and vertical is None and getattr(source, "vertical", None) is None):
         return []
     target, candidates, binding_gaps, config_by_name = _resolve_target_vertical(
-        progress, field, source=source, vertical=vertical
+        progress, field, source=source, vertical=vertical,
+        authoritative_verticals=authoritative_verticals,
     )
-    gaps = list(binding_gaps)
+    stale_gaps = (
+        ["STALE_VERTICAL_CONFIG"]
+        if (stale_verticals and any(svc in stale_verticals for svc in candidates))
+        else []
+    )
+    custom_live = set(getattr(progress, "custom_live_fields", frozenset()))
+    if authoritative_verticals:
+        for svc, vc in authoritative_verticals.items():
+            if svc in progress.services:
+                custom_live.update(vc.live_fields)
+    if field not in TRANSACTION_FIELDS and field not in custom_live:
+        return stale_gaps
+    gaps = []
+    _extend_unique(gaps, stale_gaps)
+    _extend_unique(gaps, binding_gaps)
     for svc in candidates:
         vc = config_by_name.get(svc)
         if vc is None or vc.is_builtin:
@@ -133,6 +160,8 @@ def _vertical_transaction_gaps(progress, field, descriptor=None, *, source=None,
 
 
 def _vertical_next_step(vertical_gaps):
+    if "STALE_VERTICAL_CONFIG" in vertical_gaps:
+        return "SYNC_VERTICAL"
     if "MISSING_CAPACITY_MODEL" in vertical_gaps:
         return "MAP_CAPACITY_MODEL"
     if "UNRESOLVED_VERTICAL_CONFLICT" in vertical_gaps:
@@ -150,16 +179,28 @@ def _extend_unique(target, extra):
             target.append(item)
 
 
-def inspect_unmapped_live_field(progress, field, *, vertical=None):
+def inspect_unmapped_live_field(
+    progress,
+    field,
+    *,
+    vertical=None,
+    authoritative_verticals=None,
+    stale_verticals=None,
+):
     """自訂即時／交易欄位尚未對應正式操作契約時，維持封鎖並列出缺件。"""
     if field not in progress.work or field in OPERATIONS:
         raise ValueError("此欄位不屬於未對應的即時操作")
     ref = progress.operation_source(field)
     source = next((s for s in progress.sources if s.ref == ref), None) if ref else None
     target_vertical, target_vertical_version = resolve_operation_vertical(
-        progress, field, source=source, vertical=vertical
+        progress, field, source=source, vertical=vertical,
+        authoritative_verticals=authoritative_verticals,
     )
-    gaps = list(_vertical_transaction_gaps(progress, field, None, source=source, vertical=vertical))
+    gaps = list(_vertical_transaction_gaps(
+        progress, field, None, source=source, vertical=vertical,
+        authoritative_verticals=authoritative_verticals,
+        stale_verticals=stale_verticals,
+    ))
     _extend_unique(gaps, ["UNMAPPED_OPERATION"])
     if not ref:
         _extend_unique(gaps, ["CONFLICT" if field in progress.conflicts else "NO_SOURCE"])
@@ -181,15 +222,30 @@ def inspect_unmapped_live_field(progress, field, *, vertical=None):
     )
 
 
-def inspect_operation(progress, field, operation, connector, now, *, vertical=None):
+def inspect_operation(
+    progress,
+    field,
+    operation,
+    connector,
+    now,
+    *,
+    vertical=None,
+    authoritative_verticals=None,
+    stale_verticals=None,
+):
     if field not in progress.work or operation not in OPERATIONS.get(field, ()):
         raise ValueError("操作不屬於此工作")
     ref = progress.operation_source(field)
     source = next((s for s in progress.sources if s.ref == ref), None) if ref else None
     target_vertical, target_vertical_version = resolve_operation_vertical(
-        progress, field, source=source, vertical=vertical
+        progress, field, source=source, vertical=vertical,
+        authoritative_verticals=authoritative_verticals,
     )
-    vertical_gaps = _vertical_transaction_gaps(progress, field, None, source=source, vertical=vertical)
+    vertical_gaps = _vertical_transaction_gaps(
+        progress, field, None, source=source, vertical=vertical,
+        authoritative_verticals=authoritative_verticals,
+        stale_verticals=stale_verticals,
+    )
     v_next_step = _vertical_next_step(vertical_gaps)
     # `Scope.merchant_id` is the onboarding store boundary.  Keep it in the
     # inspected value rather than letting a same-tenant account be silently
@@ -263,7 +319,14 @@ def inspect_operation(progress, field, operation, connector, now, *, vertical=No
         gaps.append("WRONG_OPERATION")
     if field == "room_availability" and descriptor.inventory_model != "ROOM_NIGHT":
         gaps.append("WRONG_INVENTORY")
-    _extend_unique(gaps, _vertical_transaction_gaps(progress, field, descriptor, source=source, vertical=vertical))
+    _extend_unique(
+        gaps,
+        _vertical_transaction_gaps(
+            progress, field, descriptor, source=source, vertical=vertical,
+            authoritative_verticals=authoritative_verticals,
+            stale_verticals=stale_verticals,
+        ),
+    )
     v_next_step = _vertical_next_step(gaps)
     proof = descriptor.verification
     if (not proof or account.environment not in ("test", "sandbox")
