@@ -57,6 +57,7 @@ DEFAULT_WORKBENCH_BROWSER_PATHS = (
 )
 DEFAULT_FULL_CI_GATE: dict[str, Any] = {
     "enabled": True,
+    "unpassable_result_timeout_seconds": 60,
     "trigger": {
         "enabled": True,
         "method": "label",
@@ -92,6 +93,9 @@ DEFAULT_FULL_CI_GATE: dict[str, Any] = {
 }
 _FAILURE_CONCLUSIONS = frozenset(
     {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+)
+_UNPASSABLE_COMPLETED_WORKFLOW_STATUSES = frozenset(
+    {"skipped", "incomplete", "missing_jobs"}
 )
 _FULL_CI_GATE_TERMINAL_TRIGGER_STATES = frozenset(
     {"reused_existing", "run_observed", "unobserved_timeout"}
@@ -143,6 +147,15 @@ def full_ci_gate_settings(config: dict[str, Any]) -> dict[str, Any]:
         ]
     return {
         "enabled": bool(override.get("enabled", DEFAULT_FULL_CI_GATE["enabled"])),
+        "unpassable_result_timeout_seconds": max(
+            0,
+            int(
+                override.get(
+                    "unpassable_result_timeout_seconds",
+                    DEFAULT_FULL_CI_GATE["unpassable_result_timeout_seconds"],
+                )
+            ),
+        ),
         "trigger": trigger,
         "workflows": workflows,
     }
@@ -337,6 +350,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("last_issue_hash"),
                 entry.get("full_ci_trigger"),
                 entry.get("full_ci_gate"),
+                entry.get("full_ci_unpassable"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -1348,6 +1362,7 @@ def _full_ci_gate_signature(gate: dict[str, Any]) -> str:
             "required_workflows_satisfied": gate.get("required_workflows_satisfied"),
             "failed": gate.get("failed"),
             "has_active_required_run": gate.get("has_active_required_run"),
+            "has_unpassable_required_workflow": gate.get("has_unpassable_required_workflow"),
             "lookup_failed": gate.get("lookup_failed"),
             "rollup_status": gate.get("rollup_status"),
             "reason": gate.get("reason"),
@@ -1413,6 +1428,7 @@ def evaluate_full_ci_gate(
         "required_workflows_satisfied": False,
         "failed": False,
         "has_active_required_run": False,
+        "has_unpassable_required_workflow": False,
         "lookup_failed": False,
         "rollup_status": "",
         "candidate_sha": candidate_sha,
@@ -1830,11 +1846,17 @@ def evaluate_full_ci_gate(
         first_reason = "all_required_workflows_succeeded"
         first_detail = f"All required full-CI workflows succeeded for {candidate_sha[:12]}."
 
+    has_unpassable = any(
+        item.get("required") and item.get("status") in _UNPASSABLE_COMPLETED_WORKFLOW_STATUSES
+        for item in workflow_results
+    )
+
     return {
         "satisfied": all_satisfied,
         "required_workflows_satisfied": required_workflows_satisfied,
         "failed": any_failed,
         "has_active_required_run": any_active,
+        "has_unpassable_required_workflow": has_unpassable,
         "lookup_failed": rollup_provenance_failed,
         "rollup_status": rollup_status,
         "candidate_sha": candidate_sha,
@@ -2041,12 +2063,27 @@ def trigger_candidate_full_ci(
             changed = True
             continue
 
+        same_operation = same_sha and (
+            not existing.get("operation_key") or existing.get("operation_key") == operation_key
+        )
+        prior_observed_workflows: dict[str, Any] = {}
+        if same_operation and isinstance(existing.get("observed_workflows"), dict):
+            for wf_key, wf_run_id in existing["observed_workflows"].items():
+                wf_name_str = str(wf_key or "").strip()
+                if wf_name_str and wf_run_id is not None:
+                    prior_observed_workflows[wf_name_str] = wf_run_id
+
         required_items = [item for item in (gate.get("workflows") or []) if item.get("required")]
         required_workflow_names = [str(item.get("workflow") or "") for item in required_items]
-        observed_workflow_runs = {
+        required_workflow_set = set(required_workflow_names)
+        current_observed_workflows = {
             str(item.get("workflow") or ""): item.get("run_id")
             for item in required_items
             if item.get("status") != "missing"
+        }
+        merged_observed_workflows = {
+            **{k: v for k, v in prior_observed_workflows.items() if k in required_workflow_set},
+            **current_observed_workflows,
         }
         missing_workflows = [
             str(item.get("workflow") or "")
@@ -2072,7 +2109,7 @@ def trigger_candidate_full_ci(
                     "label": label,
                     "state": "run_observed",
                     "required_workflows": required_workflow_names,
-                    "observed_workflows": observed_workflow_runs,
+                    "observed_workflows": merged_observed_workflows,
                     "missing_workflows": [],
                     "triggered_at": existing.get("triggered_at") or existing.get("dispatched_at") or now_iso,
                     "run_observed_at": now_iso,
@@ -2089,7 +2126,7 @@ def trigger_candidate_full_ci(
                         "github_pr": number,
                         "operation_key": operation_key,
                         "required_workflows": required_workflow_names,
-                        "observed_workflows": observed_workflow_runs,
+                        "observed_workflows": merged_observed_workflows,
                         "message": f"Observed all required full-CI runs for approved candidate {candidate_sha[:12]}.",
                     },
                 )
@@ -2105,7 +2142,7 @@ def trigger_candidate_full_ci(
                     "label": label,
                     "state": "reused_existing",
                     "required_workflows": required_workflow_names,
-                    "observed_workflows": observed_workflow_runs,
+                    "observed_workflows": merged_observed_workflows,
                     "missing_workflows": [],
                     "triggered_at": _iso_now_dt().isoformat().replace("+00:00", "Z"),
                     "attempts": int(existing.get("attempts") or 0) if same_sha else 0,
@@ -2120,7 +2157,7 @@ def trigger_candidate_full_ci(
                         "github_pr": number,
                         "operation_key": operation_key,
                         "required_workflows": required_workflow_names,
-                        "observed_workflows": observed_workflow_runs,
+                        "observed_workflows": merged_observed_workflows,
                         "message": f"Reused existing passing full-CI results for approved candidate {candidate_sha[:12]}.",
                     },
                 )
@@ -2128,7 +2165,7 @@ def trigger_candidate_full_ci(
                 changed = True
             continue
 
-        if observed_workflow_runs:
+        if merged_observed_workflows:
             now_dt = _iso_now_dt()
             now_iso = now_dt.isoformat().replace("+00:00", "Z")
             if existing_state in {"dispatching", "unknown", "removing_stale_label"}:
@@ -2146,7 +2183,7 @@ def trigger_candidate_full_ci(
                     "state": "triggered",
                     "reconciled_from": existing_state,
                     "required_workflows": required_workflow_names,
-                    "observed_workflows": observed_workflow_runs,
+                    "observed_workflows": merged_observed_workflows,
                     "missing_workflows": missing_workflows,
                     "triggered_at": triggered_at,
                     "run_wait_deadline": (
@@ -2168,11 +2205,11 @@ def trigger_candidate_full_ci(
                         "reconciled_from": existing_state,
                         "attempt": attempts,
                         "required_workflows": required_workflow_names,
-                        "observed_workflows": observed_workflow_runs,
+                        "observed_workflows": merged_observed_workflows,
                         "missing_workflows": missing_workflows,
                         "message": (
                             f"Reconciled full-CI trigger from '{existing_state}' for {candidate_sha[:12]}: "
-                            f"observed {sorted(observed_workflow_runs)}, still waiting for {missing_workflows}."
+                            f"observed {sorted(merged_observed_workflows)}, still waiting for {missing_workflows}."
                         ),
                     },
                 )
@@ -2189,7 +2226,7 @@ def trigger_candidate_full_ci(
                     "state": "triggered",
                     "reconciled_from": "existing_partial",
                     "required_workflows": required_workflow_names,
-                    "observed_workflows": observed_workflow_runs,
+                    "observed_workflows": merged_observed_workflows,
                     "missing_workflows": missing_workflows,
                     "triggered_at": now_iso,
                     "run_wait_deadline": (
@@ -2208,11 +2245,11 @@ def trigger_candidate_full_ci(
                         "github_pr": number,
                         "operation_key": operation_key,
                         "required_workflows": required_workflow_names,
-                        "observed_workflows": observed_workflow_runs,
+                        "observed_workflows": merged_observed_workflows,
                         "missing_workflows": missing_workflows,
                         "message": (
                             f"Observed partial full-CI run(s) for {candidate_sha[:12]}: "
-                            f"observed {sorted(observed_workflow_runs)}, waiting for {missing_workflows}."
+                            f"observed {sorted(merged_observed_workflows)}, waiting for {missing_workflows}."
                         ),
                     },
                 )
@@ -2227,14 +2264,14 @@ def trigger_candidate_full_ci(
                         deadline = triggered_dt + timedelta(seconds=run_appearance_timeout)
                 if deadline is not None and now_dt < deadline:
                     if (
-                        existing.get("observed_workflows") != observed_workflow_runs
+                        existing.get("observed_workflows") != merged_observed_workflows
                         or existing.get("missing_workflows") != missing_workflows
                         or existing.get("required_workflows") != required_workflow_names
                     ):
                         entry["full_ci_trigger"] = {
                             **existing,
                             "required_workflows": required_workflow_names,
-                            "observed_workflows": observed_workflow_runs,
+                            "observed_workflows": merged_observed_workflows,
                             "missing_workflows": missing_workflows,
                         }
                         write_activity_log(
@@ -2246,11 +2283,11 @@ def trigger_candidate_full_ci(
                                 "github_pr": number,
                                 "operation_key": operation_key,
                                 "required_workflows": required_workflow_names,
-                                "observed_workflows": observed_workflow_runs,
+                                "observed_workflows": merged_observed_workflows,
                                 "missing_workflows": missing_workflows,
                                 "message": (
                                     f"Updated partial full-CI observation for {candidate_sha[:12]}: "
-                                    f"observed {sorted(observed_workflow_runs)}, waiting for {missing_workflows}."
+                                    f"observed {sorted(merged_observed_workflows)}, waiting for {missing_workflows}."
                                 ),
                             },
                         )
@@ -2275,7 +2312,8 @@ def trigger_candidate_full_ci(
                         "label_present": label_present,
                         "partial_observation": True,
                         "required_workflows": required_workflow_names,
-                        "observed_workflows": observed_workflow_runs,
+                        "observed_workflows": merged_observed_workflows,
+                        "currently_observed_workflows": current_observed_workflows,
                         "missing_workflows": missing_workflows,
                         "attempts": attempts,
                         "unobserved_recovery_attempts": unobserved_retries,
@@ -2283,14 +2321,16 @@ def trigger_candidate_full_ci(
                         "message": (
                             f"Required full-CI workflow(s) {missing_workflows} still missing for "
                             f"{candidate_sha[:12]} after {run_appearance_timeout}s "
-                            f"(observed={sorted(observed_workflow_runs)}, label_present={label_present})."
+                            f"(observed={sorted(merged_observed_workflows)}, "
+                            f"currently_observed={sorted(current_observed_workflows)}, "
+                            f"label_present={label_present})."
                         ),
                     },
                 )
                 error = (
                     f"Required full-CI workflow(s) {missing_workflows} did not appear for "
                     f"{candidate_sha[:12]} after {run_appearance_timeout}s while "
-                    f"{sorted(observed_workflow_runs)} were already observed "
+                    f"{sorted(merged_observed_workflows)} were already observed "
                     f"(label_present={label_present}); skipped label re-trigger to avoid "
                     "re-running already-started workflows."
                 )
@@ -2303,7 +2343,8 @@ def trigger_candidate_full_ci(
                     "label": label,
                     "state": "unobserved_timeout",
                     "required_workflows": required_workflow_names,
-                    "observed_workflows": observed_workflow_runs,
+                    "observed_workflows": merged_observed_workflows,
+                    "currently_observed_workflows": current_observed_workflows,
                     "missing_workflows": missing_workflows,
                     "partial_timeout": True,
                     "recovery_skipped_reason": "already_started_workflows_present",
@@ -2326,7 +2367,8 @@ def trigger_candidate_full_ci(
                         "partial_timeout": True,
                         "recovery_skipped_reason": "already_started_workflows_present",
                         "required_workflows": required_workflow_names,
-                        "observed_workflows": observed_workflow_runs,
+                        "observed_workflows": merged_observed_workflows,
+                        "currently_observed_workflows": current_observed_workflows,
                         "missing_workflows": missing_workflows,
                         "attempts": attempts,
                         "unobserved_recovery_attempts": unobserved_retries,
@@ -2336,6 +2378,7 @@ def trigger_candidate_full_ci(
                 _persist_bus_state_if_configured(config, bus_state)
                 changed = True
                 continue
+            continue
 
         if method != "label":
             _record_full_ci_trigger_retry(
@@ -2403,7 +2446,7 @@ def trigger_candidate_full_ci(
                     "label": label,
                     "state": "unobserved_timeout",
                     "required_workflows": required_workflow_names,
-                    "observed_workflows": observed_workflow_runs,
+                    "observed_workflows": merged_observed_workflows,
                     "missing_workflows": missing_workflows,
                     "partial_timeout": False,
                     "triggered_at": existing.get("triggered_at"),
@@ -2424,7 +2467,7 @@ def trigger_candidate_full_ci(
                         "label_present": label_present,
                         "partial_timeout": False,
                         "required_workflows": required_workflow_names,
-                        "observed_workflows": observed_workflow_runs,
+                        "observed_workflows": merged_observed_workflows,
                         "missing_workflows": missing_workflows,
                         "attempts": max(1, int(existing.get("attempts") or 1)),
                         "unobserved_recovery_attempts": unobserved_retries,
@@ -2608,7 +2651,7 @@ def trigger_candidate_full_ci(
             "state": "triggered",
             "had_stale_label": had_stale_label,
             "required_workflows": required_workflow_names,
-            "observed_workflows": observed_workflow_runs,
+            "observed_workflows": merged_observed_workflows,
             "missing_workflows": missing_workflows,
             "dispatched_at": now_iso,
             "triggered_at": done_iso,
@@ -2636,6 +2679,144 @@ def trigger_candidate_full_ci(
         _persist_bus_state_if_configured(config, bus_state)
         changed = True
     return changed
+
+
+def _reconcile_unpassable_full_ci(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    entry: dict[str, Any],
+    task_id: str,
+    number: int,
+    candidate_sha: str,
+    gate: dict[str, Any],
+    *,
+    settle_timeout_seconds: int,
+) -> tuple[str, str | None, bool]:
+    """Converge completed-but-unpassable required workflows/jobs to failure after a bounded window."""
+    unpassable_items = [
+        item
+        for item in (gate.get("workflows") or [])
+        if item.get("required") and item.get("status") in _UNPASSABLE_COMPLETED_WORKFLOW_STATUSES
+    ]
+    run_ids = {str(item.get("workflow") or ""): item.get("run_id") for item in unpassable_items}
+    reasons = {str(item.get("workflow") or ""): item.get("reason") for item in unpassable_items}
+    details: list[str] = []
+    for item in unpassable_items:
+        wf_name = str(item.get("workflow") or "")
+        run_id = item.get("run_id")
+        reason = str(item.get("reason") or item.get("status") or "")
+        if reason == "missing_required_jobs":
+            missing_list = ", ".join(str(j) for j in (item.get("missing_jobs") or []))
+            details.append(f"{wf_name} (run {run_id}): missing required jobs [{missing_list}]")
+        elif reason == "job_skipped_or_neutral":
+            skipped_list = ", ".join(str(j) for j in (item.get("skipped_jobs") or []))
+            details.append(f"{wf_name} (run {run_id}): non-SUCCESS required jobs [{skipped_list}]")
+        elif reason in {"workflow_skipped", "workflow_incomplete"}:
+            conclusion = str(item.get("conclusion") or "empty")
+            details.append(
+                f"{wf_name} (run {run_id}): completed with conclusion={conclusion} (expected SUCCESS)"
+            )
+        else:
+            details.append(f"{wf_name} (run {run_id}): {reason}")
+    detail_summary = "; ".join(details)
+    trimmed_error = trim_text(detail_summary, 400)
+
+    existing = entry.get("full_ci_unpassable") or {}
+    same_observation = (
+        existing.get("candidate_sha") == candidate_sha
+        and existing.get("pr") == number
+        and existing.get("run_ids") == run_ids
+    )
+    now_dt = _iso_now_dt()
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    timeout = max(0, int(settle_timeout_seconds))
+
+    if not same_observation:
+        if timeout > 0:
+            deadline_dt = now_dt + timedelta(seconds=timeout)
+            entry["full_ci_unpassable"] = {
+                "candidate_sha": candidate_sha,
+                "pr": number,
+                "run_ids": run_ids,
+                "reasons": reasons,
+                "state": "settling",
+                "first_observed_at": now_iso,
+                "deadline": deadline_dt.isoformat().replace("+00:00", "Z"),
+                "last_error": trimmed_error,
+            }
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_full_ci_unpassable_observed",
+                    "task_id": task_id,
+                    "candidate_sha": candidate_sha,
+                    "github_pr": number,
+                    "run_ids": run_ids,
+                    "reasons": reasons,
+                    "timeout_seconds": timeout,
+                    "message": trim_text(
+                        f"Observed completed-but-unpassable full-CI state on PR #{number} "
+                        f"({candidate_sha[:12]}); waiting up to {timeout}s for delayed backfill: "
+                        f"{detail_summary}.",
+                        600,
+                    ),
+                },
+            )
+            _persist_bus_state_if_configured(config, bus_state)
+            return "queued", None, True
+        first_observed_at = now_iso
+        deadline_iso = now_iso
+    else:
+        deadline = _parse_iso(existing.get("deadline"))
+        if deadline is None:
+            first_dt = _parse_iso(existing.get("first_observed_at"))
+            deadline = (first_dt + timedelta(seconds=timeout)) if first_dt is not None else now_dt
+        if now_dt < deadline:
+            if existing.get("reasons") != reasons or existing.get("last_error") != trimmed_error:
+                entry["full_ci_unpassable"] = {
+                    **existing,
+                    "reasons": reasons,
+                    "last_error": trimmed_error,
+                }
+                _persist_bus_state_if_configured(config, bus_state)
+                return "queued", None, True
+            return "queued", None, False
+        first_observed_at = str(existing.get("first_observed_at") or now_iso)
+        deadline_iso = str(existing.get("deadline") or deadline.isoformat().replace("+00:00", "Z"))
+
+    failure_msg = trim_text(
+        f"Full-CI gate cannot pass on PR #{number} ({candidate_sha[:12]}) after {timeout}s settle window: "
+        f"{detail_summary}.",
+        600,
+    )
+    already_failed = same_observation and existing.get("state") == "failed"
+    entry["full_ci_unpassable"] = {
+        "candidate_sha": candidate_sha,
+        "pr": number,
+        "run_ids": run_ids,
+        "reasons": reasons,
+        "state": "failed",
+        "first_observed_at": first_observed_at,
+        "deadline": deadline_iso,
+        "converged_at": str(existing.get("converged_at") or now_iso) if already_failed else now_iso,
+        "last_error": trimmed_error,
+    }
+    if not already_failed:
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_full_ci_unpassable_failed",
+                "task_id": task_id,
+                "candidate_sha": candidate_sha,
+                "github_pr": number,
+                "run_ids": run_ids,
+                "reasons": reasons,
+                "timeout_seconds": timeout,
+                "message": failure_msg,
+            },
+        )
+        _persist_bus_state_if_configured(config, bus_state)
+    return "failure", failure_msg, not already_failed
 
 
 def reconcile_candidate_lifecycle(
@@ -2711,12 +2892,39 @@ def reconcile_candidate_lifecycle(
             entry["full_ci_gate"] = gate
             _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
             trigger_entry = entry.get("full_ci_trigger") or {}
+            unpassable_changed = False
             if gate["failed"]:
                 ci_status = "failure"
+                if entry.pop("full_ci_unpassable", None) is not None:
+                    _persist_bus_state_if_configured(config, bus_state)
+                    unpassable_changed = True
             elif gate["satisfied"]:
                 ci_status = "success"
-            elif gate["lookup_failed"] or gate["has_active_required_run"] or ci_status == "running":
+                if entry.pop("full_ci_unpassable", None) is not None:
+                    _persist_bus_state_if_configured(config, bus_state)
+                    unpassable_changed = True
+            elif gate["lookup_failed"]:
                 ci_status = "running"
+            elif gate["has_active_required_run"] or (
+                ci_status == "running" and not gate["has_unpassable_required_workflow"]
+            ):
+                ci_status = "running"
+                if gate["has_active_required_run"] and entry.pop("full_ci_unpassable", None) is not None:
+                    _persist_bus_state_if_configured(config, bus_state)
+                    unpassable_changed = True
+            elif gate["has_unpassable_required_workflow"]:
+                ci_status, failure_msg, unpassable_changed = _reconcile_unpassable_full_ci(
+                    config,
+                    bus_state,
+                    entry,
+                    str(task.get("id") or ""),
+                    number,
+                    candidate_sha,
+                    gate,
+                    settle_timeout_seconds=int(gate_cfg["unpassable_result_timeout_seconds"]),
+                )
+                if failure_msg:
+                    reconcile_msg = failure_msg
             elif (
                 trigger_entry.get("candidate_sha") == candidate_sha
                 and trigger_entry.get("state") == "unobserved_timeout"
@@ -2733,6 +2941,7 @@ def reconcile_candidate_lifecycle(
                 )
             else:
                 ci_status = "queued"
+            changed = changed or unpassable_changed
             if gate.get("ci_run_url"):
                 ci_run_url = gate["ci_run_url"]
         if task.get("status") == "in_progress" and ci_status == "failure":

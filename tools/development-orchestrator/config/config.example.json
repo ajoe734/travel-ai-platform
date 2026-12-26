@@ -124,6 +124,7 @@
     },
     "full_ci_gate": {
       "enabled": true,
+      "unpassable_result_timeout_seconds": 60,
       "trigger": {
         "enabled": true,
         "method": "label",
