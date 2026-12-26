@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from services.aftercare.decision import apply_policy
+from services.authorization.canonical_json import payload_hash
 from tests.full_v1.application.test_http_entrypoint import app, call
 
 
@@ -52,6 +53,26 @@ def test_refund_reason_comes_from_the_reviewed_policy_result(policy, texts, disc
     assert (shown["amount"], shown["currency"]) == ("3600", "TWD")
     assert "已收 3600 TWD（最小單位）" in shown["evidence_summary"] and "票券未使用" in shown["evidence_summary"]
     assert "旅客確認" in shown["impact"]
+
+
+@pytest.mark.parametrize("descriptions,expected", [
+    (("同意本次例外", "維持原條件"), True),
+    (("維持原條件", "同意本次例外"), False),
+    (("同意本次例外", "同意本次例外"), False),
+    (("同意本次例外", None), False),
+])
+def test_refund_option_text_must_match_what_the_option_does(descriptions, expected):
+    """店長看說明作決定，送出的是識別。兩者配對不同就不是原決策，識別與順序相同也不算。"""
+    from services.application.refunds import bound
+    plan, deadline = refund_payload(), "2099-12-20T12:00:00+00:00"
+    plan["order"].update(work_id="work-1", revision=1)
+    plan["source"].update(expires_at=deadline)
+    digest = payload_hash(plan)
+    options = [dict(option_id=o, description=text) if text else dict(option_id=o)
+               for o, text in zip(("APPROVE_EXCEPTION", "KEEP_ORIGINAL"), descriptions)]
+    assert bound(dict(decision_type="AFTERCARE_EXCEPTION", work_id=dict(id="work-1"), target_revision=1, payload_hash=digest,
+                      display_payload=plan, requested_role="MERCHANT", expires_at=deadline, options=options),
+                 plan, digest) is expected
 
 
 @pytest.mark.parametrize("value,expected", [(None, 3600), ("1000", 1000), ("9000", 3600)])

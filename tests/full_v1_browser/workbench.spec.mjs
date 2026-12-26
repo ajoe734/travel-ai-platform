@@ -225,11 +225,11 @@ async function decidesReflowed(page, scenario, testInfo) {
   await page.click('#open-decisions-btn');
   await expect(page.locator('#decisions-list li')).toHaveCount(2);
   await reflows(page, testInfo, '必要處理事項');
-  for (const [kind, option, result] of [['refund', 1, '已拒絕'], ['booking', 0, '已同意']]) {
+  for (const [kind, option, result] of [['refund', '維持原條件', '已拒絕'], ['booking', '核准這份訂位', '已同意']]) {
     await openDecision(page, kind);
     await showsCard(page, scenario, kind);
     await reflows(page, testInfo, `${kind} 決定`);
-    await page.click(`label[for="decision-option-${option}"]`);
+    await page.locator('label.choice', { hasText: option }).click();
     await expect(page.locator('#choose-btn')).toBeVisible();
     await page.click('#choose-btn');
     await decided(page, result);

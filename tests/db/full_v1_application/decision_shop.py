@@ -80,6 +80,12 @@ class DecisionShop(Shop):
             return PostgresAuthorizationRepository(conn, tenant_id=self.tenant, authority=None).issue_nonce(
                 self.tenant, preview, 2, first["payload_hash"])
 
+    def swapped(self, preview):
+        """選項識別與順序不變，只把兩個選項的說明對調。"""
+        (options,), = self.rows("""SELECT options FROM decision_request WHERE tenant_id=%s AND id::text=%s
+                                   ORDER BY revision LIMIT 1""", preview)
+        return dict(options=[dict(o, description=other["description"]) for o, other in zip(options, reversed(options))])
+
     def role(self, value):
         self.forge("UPDATE store_membership SET store_role=%s WHERE tenant_id=%s", value, self.tenant)
 

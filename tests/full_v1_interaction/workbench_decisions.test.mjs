@@ -127,6 +127,21 @@ test('決定綁定畫面上的版本與確認，成立後顯示結果，不宣�
   }
 });
 
+test('依畫面上的說明選擇，送出的就是該說明的選項，結果也顯示同一句說明', async () => {
+  // 換過順序仍要成立，不能靠位置猜。
+  for (const options of [DECISIONS.p1.options, [...DECISIONS.p1.options].reverse()]) {
+    for (const [text, option] of [['同意本次例外', 'APPROVE_EXCEPTION'], ['維持原條件', 'KEEP_ORIGINAL']]) {
+      const d = await openDecisions({ change: { options } });
+      await d.open('p1');
+      const labels = [...d.html().matchAll(/<label class="choice" for="decision-option-(\d)"><input [^>]*id="decision-option-(\d)">([^<]*)<\/label>/g)];
+      assert.deepEqual(labels.map(([, target, input]) => [target, input]), [['0', '0'], ['1', '1']]);
+      await d.choose(Number(labels.find(([, , , shown]) => shown === text)[1]));
+      assert.deepEqual(d.sent.map(({ body }) => body.option), [option]);
+      assert.ok(d.html().includes(`決定內容：${text}（由您決定）`));
+    }
+  }
+});
+
 test('沒有選擇不送出，送出中再按只算一次', async () => {
   const d = await openDecisions();
   await d.open('p1');

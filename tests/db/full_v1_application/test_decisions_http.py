@@ -70,8 +70,9 @@ def test_pending_list_and_card_show_reason_evidence_impact_amount_and_deadline(c
     amount, = case.shop.rows("""SELECT total_amount_minor_units::text,total_currency FROM order_record
                                 WHERE tenant_id=%s ORDER BY created_at DESC LIMIT 1""")
     assert (card["amount"], card["currency"]) == amount
-    options = [o["option_id"] for o in card["options"]]
-    assert options == (["approve"] if case.kind == "booking" else [APPROVE, KEEP])
+    options = [(o["option_id"], o["description"]) for o in card["options"]]
+    assert options == ([("approve", "核准這份訂位")] if case.kind == "booking" else
+                       [(APPROVE, "同意本次例外"), (KEEP, "維持原條件")])
     if case.kind == "refund":
         assert f"自動退款上限 {LIMIT} " in card["reason"]
         # 總額與超出上限、真正需要裁量的部分是兩個數字，清單與決定畫面都要看得到。
@@ -148,6 +149,8 @@ def second_version(shop, preview, change):
     if change == "payload":
         changed = dict(plan, difference="1")
         return dict(display_payload=changed, payload_hash=payload_hash(changed))
+    if change == "swapped":
+        return shop.swapped(preview)
     return dict(
         same={}, target=dict(target_revision=plan["order"]["revision"] + 1), type=dict(decision_type="AUTHORITY_GRANT"),
         role=dict(requested_role="CUSTOMER"), deadline=dict(expires_at=expires_at.replace(year=2100)),
@@ -155,7 +158,8 @@ def second_version(shop, preview, change):
 
 
 @pytest.mark.parametrize("option", [APPROVE, KEEP])
-@pytest.mark.parametrize("change", ["same", "work", "target", "type", "payload", "role", "deadline", "options"])
+@pytest.mark.parametrize("change", ["same", "work", "target", "type", "payload", "role", "deadline", "options",
+                                    "swapped"])
 def test_refund_decision_must_still_belong_to_the_preview(shop, change, option):
     case = Case(shop, "refund")
     card = case.card()
@@ -174,7 +178,7 @@ def test_refund_decision_must_still_belong_to_the_preview(shop, change, option):
         WHERE d.tenant_id=%s AND d.id::text=%s AND d.revision=2""", case.id) == [("PENDING", None, 0)]
 
 
-@pytest.mark.parametrize("change", ["work", "target", "type"])
+@pytest.mark.parametrize("change", ["work", "target", "type", "swapped"])
 def test_traveler_cannot_continue_from_an_unrelated_approval(shop, change):
     """核准紀錄本身有效，但決策已不屬於這份試算。不得收下旅客確認後才在執行時失敗。"""
     case = Case(shop, "refund")
@@ -189,6 +193,8 @@ def test_traveler_cannot_continue_from_an_unrelated_approval(shop, change):
     status, problem = shop.traveler_refund(case.id)
     assert status == 409, problem
     assert (shop.refund_worker(), shop.facts()["refunds"]) == (0, [])
+    if change == "swapped":
+        return  # 售後服務只核對選項識別，說明由受理端與 worker 送出前的核對擋下。
     # 受理時的核對與售後服務執行前的核對對同一筆決策結論相同，兩邊不會各自放寬。
     source = OriginalPayment(shop.store, shop.url)
     with db.connect(shop.url) as conn:

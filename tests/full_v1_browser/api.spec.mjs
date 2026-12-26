@@ -233,6 +233,9 @@ async function decisionFacts(host, kind) {
   return { status, option, approvals: approvals.filter(decision => decision === id).length };
 }
 
+// 依畫面上的說明選擇，不依位置。
+const optionFor = (page, text) => page.locator('label.choice', { hasText: text });
+
 const undecided = { status: 'PENDING', option: null, approvals: 0 };
 
 // 畫面內容與正式 API 回應逐項相同，批准送出的就是這個版本。
@@ -372,7 +375,7 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     for (const kind of ['refund', 'booking']) {
       await openDecision(manager, shop, kind);
       expect(await decisionFacts(shop, kind)).toEqual(undecided);
-      await manager.page.check('#decision-option-0');
+      await optionFor(manager.page, kind === 'refund' ? '同意本次例外' : '核准這份訂位').click();
       await manager.page.click('#choose-btn');
       await expect(manager.page.locator('#decision-status')).toContainText('已同意');
       await submitted(manager, shop, kind);
@@ -850,9 +853,11 @@ test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒�
     await late('booking', () => shop.send('revise'), '內容已變更');
     await late('refund', async () => {
       await openDecision(other, shop, 'refund');
-      await other.page.check('#decision-option-1');
+      await optionFor(other.page, '維持原條件').click();
       await other.page.click('#choose-btn');
       await expect(other.page.locator('#decision-status')).toContainText('已拒絕');
+      await expect(app(other.page)).toContainText('決定內容：維持原條件（由您決定）');
+      expect(await decisionFacts(shop, 'refund')).toEqual({ ...undecided, status: 'REJECTED', option: 'KEEP_ORIGINAL' });
     }, '已拒絕');
     expect(await shop.send('finish_refund')).toBe(409);
     expect((await shop.facts()).refunds).toEqual([]);
@@ -864,6 +869,25 @@ test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒�
     await expect(slow.page.locator('#decision-notice')).toContainText('決策已過期');
     await expect(slow.page.locator('#decision-status')).toContainText('已過期');
     expect(await decisionFacts(expiring, 'refund')).toEqual(undecided);
+    // 新版只把兩個選項的說明對調。舊畫面送不出去，重新開啟也不提供選項。
+    const { host: swapped, user: reader } = await decisions({ open, signIn });
+    await openDecision(reader, swapped, 'refund');
+    await optionFor(reader.page, '維持原條件').click();
+    await swapped.send('swap', { decision: swapped.refund });
+    const recorded = await swapped.facts();
+    await reader.page.click('#choose-btn');
+    await expect(reader.page.locator('#decision-notice')).toContainText('這次決定沒有成立');
+    for (const again of [false, true]) {
+      if (again) {
+        await reader.page.click('#back-btn');
+        await reader.page.click(`#open-decision-${swapped.refund}`);
+      }
+      await expect(reader.page.locator('#decision-status')).toContainText('內容已變更');
+      await expect(reader.page.locator('#decision-panel, #choose-btn')).toHaveCount(0);
+    }
+    expect(only(reader.posts('decide')).status).toBe(409);
+    expect(await swapped.facts()).toEqual(recorded);
+    expect(await decisionFacts(swapped, 'refund')).toEqual(undecided);
   });
 });
 
