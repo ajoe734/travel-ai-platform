@@ -110,3 +110,30 @@ Antigravity 獨審候選 `b377e13b77f744e8ec89b690f492488cc3d7e83b`。本輪行�
 - 部署前的受理事件沒有版本，下一輪會取消並要求重新報價。未確認的舊組合回 409，已同意的舊組合不再詢價。不需要 migration。
 - 已同意但過期的組合維持 RUNNING，由商家處理，本版不自動取消。
 - 僅為 DB 層與合成來源證據，不登錄為 `real_channels` 或其他外部驗收。接回位置為原卡的組合報價開發證據。
+
+## FV1-UI-TRAVELER 組合報價跨版量尺核對
+
+依 [UI-08 與 J-09](../../../docs/ux/google-design-specification.md) 的分項改版與差額要求，基線為
+`32a9357c670dee577fb4a366e71c9bc1d43f3dd7`。本次檢查發現，當交通從日圓改為台幣、票券從台幣改為日圓時，
+原本按分項比對量尺會漏掉跨分項的日圓金額。兩個日圓金額若採不同量尺，直接用 1,400 減 3,600 會誤報差額 −2,200。
+
+[QuoteCatalog](../../../services/fulfillment/quote_availability.py) 依指定來源提供每項的 `currency` 和 `currency_scale_ref`。
+[service._issue](../../../services/agency/service.py) 經 [compose](../../../services/agency/package.py) 產生報價後，
+才寫入分項快照與決策。`process` 也會直接從工作歷史重建兩版，呼叫 `detail`。
+兩條路徑共用 `_check_currency_scales`，在計算 `totals_minor` 或交給
+[aggregate_itinerary](../../../services/agency/itinerary_state.py) 計算 `delta_minor` 前，要求同一幣別在本版及前版所有分項的量尺一致。
+衝突時拒絕合計與改版比較，須取得可比較的正式報價，不推算換算比例或改寫舊快照。
+
+| [回歸案例](../../../tests/full_v1/agency/test_package.py) | 基線 | 修正後 |
+| --- | --- | --- |
+| `test_reject_mixed_scales_when_currency_moves_between_items` | 不同量尺仍產生新版 | 簽發前拒絕 |
+| `test_reject_mixed_scales_when_replaying_historical_quotes` | 有效前版雜湊仍可帶入錯誤差額 | 重播時拒絕比較 |
+| `test_same_scale_when_currency_moves_between_items` | 通過 | 保留 TWD +2,200 與 JPY −2,200，仍需新版同意 |
+| `test_reject_mixed_scales_in_one_quote_or_on_the_same_item` | 通過 | 同版不同分項、同項不同版的量尺衝突均拒絕 |
+
+Python 3.12.3、pytest 8.3.4，僅合成供應讀值與行程狀態。
+
+- 對基線快照套用同一份測試，`python3 -m pytest -q tests/full_v1/agency/test_package.py -k scale` 退出 1，2 失敗、2 通過。修正後退出 0，4 通過。兩次各有 10 項未選取。
+- `python3 -m pytest -q tests/full_v1/agency tests/full_v1/booking` 退出 0，335 通過，11 項既有 `jsonschema.RefResolver` 棄用警告。
+- `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 與 `git diff --check` 均退出 0。
+- 本節只涵蓋報價與重播邏輯。未執行 PostgreSQL、瀏覽器、真實供應商、部署或 hosted CI，旅客介面接線與整卡驗收仍待原任務處理。
