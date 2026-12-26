@@ -40,6 +40,7 @@ from connectors.voice_gateway.boundary import (
     VoiceGatewayBoundary,
     default_development_capabilities,
 )
+from connectors.voice_gateway.errors import HandoffIsolationError
 from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier
 from db.repository import (
     case_repository,
@@ -58,6 +59,7 @@ from services.insights import build_store_sources_for_context, build_four_axis_o
 from services.insights.improvement_metrics import calculate_observations
 from services.onboarding.service import Onboarding
 from services.organization.context import StoreSession
+from services.voice.errors import VoiceStateConflict
 from services.voice.gateway import TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore
 from services.voice.service import VoiceService
@@ -327,7 +329,7 @@ def create_same_origin_workbench_wsgi(
         if allow_synthetic_login is not True:
             raise ValueError("未明確啟用 allow_synthetic_login，拒絕注入合成登入")
         require_non_production_environment(
-            env or {},
+            os.environ if env is None else env,
             environment=environment,
             provider_mode=provider_mode,
             bind_host=bind_host,
@@ -396,8 +398,9 @@ class PhoneAcceptanceHarness:
             raise ValueError("store_label 必須為 north 或 south")
         if type(lease_hours) is not int or not 1 <= lease_hours <= 24:
             raise ValueError("lease_hours 必須介於 1 與 24 之間")
+        resolved_env = os.environ if env is None else env
         require_non_production_environment(
-            env or {},
+            resolved_env,
             environment="MOCK",
             provider_mode=provider_mode,
             bind_host=bind_host,
@@ -462,7 +465,7 @@ class PhoneAcceptanceHarness:
             allow_synthetic_login=self.allow_synthetic_login,
             bind_host=bind_host,
             provider_mode=provider_mode,
-            env=env,
+            env=resolved_env,
             control_handler=self._control,
         )
         self.reset()
@@ -1055,6 +1058,12 @@ class PhoneAcceptanceHarness:
             return self._json_response(start_response, 404, {"error": "未知控制端點"})
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             return self._json_response(start_response, 400, {"error": str(exc)})
+        except (VoiceStateConflict, HandoffIsolationError) as exc:
+            return self._json_response(start_response, 409, {"error": str(exc)})
+        except PermissionError as exc:
+            return self._json_response(start_response, 403, {"error": str(exc)})
+        except Exception as exc:
+            return self._json_response(start_response, 500, {"error": f"控制端處理失敗 ({type(exc).__name__})"})
 
 
 if __name__ == "__main__":

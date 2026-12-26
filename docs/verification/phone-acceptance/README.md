@@ -45,8 +45,10 @@ FV1_DEV_PORT=5432 FV1_DEV_ADMIN_PASSWORD='<隔離PG管理密碼>' \
 # 查詢狀態（回傳 url、thread_mobile_id、thread_keyboard_id、expires_at）
 python3 scripts/run_full_v1.py phone-acceptance status --port 8090
 
-# 送入 PBX 轉接結果（RINGING / BRIDGED_CONNECTED / FAILED_NO_AGENT）
+# 送入 PBX 轉接結果（接通須依序送 RINGING → BRIDGED_CONNECTED；失敗可由 REQUESTED 或 RINGING 直接送 FAILED_NO_AGENT）
+python3 scripts/run_full_v1.py phone-acceptance pbx --thread mobile --state RINGING --port 8090
 python3 scripts/run_full_v1.py phone-acceptance pbx --thread mobile --state BRIDGED_CONNECTED --port 8090
+python3 scripts/run_full_v1.py phone-acceptance pbx --thread keyboard --state RINGING --port 8090
 python3 scripts/run_full_v1.py phone-acceptance pbx --thread keyboard --state BRIDGED_CONNECTED --port 8090
 
 # 重置兩筆全新實測 Thread（更新租約期限涵蓋整段實測）
@@ -131,7 +133,7 @@ FV1_DEV_ADMIN_PASSWORD='<隔離PG管理密碼>' \
 | A22 | 檢視「轉接的 session」欄位，確認已選取可轉接的 `VOICE` Session | 欄位顯示狀態為 `ACTIVE` 的語音 session 編號，「送出轉接」按鈕為深綠可按樣式 | 錄影 `V01` |
 | A23 | 點「送出轉接」按鈕 | 畫面顯示「已送出轉接請求…尚未接通」與「查核轉接結果」按鈕；全程不靠聲音即可判讀 | 截圖 `S10a`＋錄影 `V01` |
 | A24 | 點「查核轉接結果」按鈕 | 畫面顯示「已查核尚未接通（REQUESTED…）」與「重新查核轉接結果」按鈕 | 錄影 `V01` |
-| A25 | **通知測試環境負責人送入 PBX 轉接結果**（接通送 `BRIDGED_CONNECTED`，失敗送 `FAILED_NO_AGENT`） | 工作台畫面維持顯示「已查核尚未接通（REQUESTED…）」與「重新查核轉接結果」按鈕 | 錄影 `V01` |
+| A25 | **通知測試環境負責人送入 PBX 轉接結果**（接通須先送 `RINGING` 再送 `BRIDGED_CONNECTED`；失敗可直接送 `FAILED_NO_AGENT`） | 工作台畫面維持顯示「已查核尚未接通（REQUESTED…）」與「重新查核轉接結果」按鈕 | 錄影 `V01` |
 | A26 | **等待測試環境負責人回覆確認 PBX 轉接結果已送入** | 收到負責人已送入的確認；工作台未自動跳轉或報錯，仍顯示「重新查核轉接結果」按鈕 | 錄影 `V01` |
 | A27 | 點「重新查核轉接結果」按鈕 | 畫面文字更新為實際查核結果（例如「已查核接通」或「已查核未接通（失敗）」），全程不靠聲音即可判讀 | 截圖 `S10b`＋錄影 `V01` |
 | A28 | 在「交還給 AI 的摘要」欄位輸入摘要文字（例如：`已協助回覆並完成轉接查核`） | 欄位正確顯示輸入文字 | 錄影 `V01` |
@@ -186,7 +188,7 @@ FV1_DEV_ADMIN_PASSWORD='<隔離PG管理密碼>' \
 | B18 | 「回覆內容」輸入框 | 按一次 `Tab` 移到「送出回覆」按鈕後按 `Enter` | 事件清單新增該筆回覆，顯示「尚未確認，不得顯示為已送出」或伺服器實際狀態；「回覆內容」清空；焦點外框留在「送出回覆」按鈕上 | 錄影 `V02` |
 | B19 | 「送出回覆」按鈕 | 連續按 `Tab`（2 次，經「轉接的 session」下拉選單）移到「送出轉接」按鈕後按 `Enter` | 畫面顯示「已送出轉接請求…尚未接通」與「查核轉接結果」按鈕；單一可轉接語音 session 時原「送出轉接」按鈕移除，焦點外框自動退回 `Thread <id>` 標題（若有多筆可轉接語音 session，焦點會留在「送出轉接」按鈕） | 錄影 `V02` |
 | B20 | `Thread <id>` 標題（多筆可轉接語音 session 時為「送出轉接」按鈕） | 連續按 `Tab`（自標題起算 12 次；自「送出轉接」按鈕起算 1 次）移到「查核轉接結果」按鈕後按 `Enter` | 畫面顯示「已查核尚未接通（REQUESTED…）」，原按鈕文字更新為「重新查核轉接結果」且**焦點外框仍留在該按鈕上** | 錄影 `V02` |
-| B21 | 「重新查核轉接結果」按鈕 | **通知測試環境負責人送入 PBX 轉接結果**（接通送 `BRIDGED_CONNECTED`，失敗送 `FAILED_NO_AGENT`） | 工作台畫面維持不變，焦點外框仍停在「重新查核轉接結果」按鈕上 | 錄影 `V02` |
+| B21 | 「重新查核轉接結果」按鈕 | **通知測試環境負責人送入 PBX 轉接結果**（接通須先送 `RINGING` 再送 `BRIDGED_CONNECTED`；失敗可直接送 `FAILED_NO_AGENT`） | 工作台畫面維持不變，焦點外框仍停在「重新查核轉接結果」按鈕上 | 錄影 `V02` |
 | B22 | 「重新查核轉接結果」按鈕 | **等待測試環境負責人回覆確認 PBX 轉接結果已送入** | 收到負責人已送入的確認；工作台未自動跳轉或報錯，焦點外框仍停在「重新查核轉接結果」按鈕上 | 錄影 `V02` |
 | B23 | 「重新查核轉接結果」按鈕 | **不按 `Tab`**，直接在焦點所在的「重新查核轉接結果」按鈕按 `Enter` | 畫面文字更新為實際查核結果（例如「已查核接通」或「已查核未接通（失敗）」），按鈕移除後焦點外框自動退回 `Thread <id>` 標題，未遺失到空白處 | 截圖 `K03a`＋錄影 `V02` |
 | B24 | `Thread <id>` 標題 | 連續按 `Tab`（7 次，依序經三個子頁按鈕→「接手」→「接手原因」→「交還」）移到「交還給 AI 的摘要」欄位並輸入摘要文字（例如：`已協助回覆並完成轉接查核`） | 輸入框外框清楚可見，並顯示輸入文字 | 錄影 `V02` |

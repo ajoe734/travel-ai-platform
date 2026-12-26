@@ -1583,6 +1583,15 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
     expect(await activeId(page)).toBe('check-transfer-btn');
 
+    const pbxRinging = await phoneCli(
+      ['pbx', '--thread', 'keyboard', '--state', 'RINGING', '--port', String(port), '--state-file', stateFile],
+      baseEnv,
+    );
+    expect(pbxRinging.code, pbxRinging.stderr).toBe(0);
+    await page.keyboard.press('Enter');
+    await expect(app(page)).toContainText('已查核尚未接通（RINGING');
+    expect(await activeId(page)).toBe('check-transfer-btn');
+
     const pbx = await phoneCli(
       ['pbx', '--thread', 'keyboard', '--state', 'BRIDGED_CONNECTED', '--port', String(port), '--state-file', stateFile],
       baseEnv,
@@ -1661,6 +1670,7 @@ test('TOUCH-PHONE 手機觸控視窗以單一指令啟動隔離入口並走完�
   const stateFile = join(testInfo.outputDir, 'phone-acceptance-touch.json');
   const dbName = `fv1_dev_${randomBytes(8).toString('hex')}`;
   const appPassword = randomBytes(16).toString('hex');
+  const adminPassword = phoneAdminPassword();
   const baseEnv = phoneDbEnv({ FV1_DEV_DB: dbName, FV1_DEV_APP_PASSWORD: appPassword });
   const createEnv = { ...baseEnv, FV1_DEV_ADMIN_PASSWORD: adminPassword };
 
@@ -1680,8 +1690,8 @@ test('TOUCH-PHONE 手機觸控視窗以單一指令啟動隔離入口並走完�
 
     context = await browser.newContext();
     const page = await context.newPage();
-    await watchTouch(page);
     await page.goto(info.url);
+    await watchTouch(page);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
     // A01–A05：登入並開啟 THREAD_MOBILE_ID
@@ -1705,10 +1715,8 @@ test('TOUCH-PHONE 手機觸控視窗以單一指令啟動隔離入口並走完�
     }
 
     // A15–A17：清除預填 inbox、輸入中文接手原因、接手並原位連點兩下
-    await page.tap('#take-over-reason');
     await page.locator('#take-over-reason').fill('');
-    await page.keyboard.insertText('旅客要求改期');
-    await expect(page.locator('#take-over-reason')).toHaveValue('旅客要求改期');
+    await type(page, 'take-over-reason', '旅客要求改期');
     const [claimX, claimY] = await center(page, 'claim-btn');
     await page.touchscreen.tap(claimX, claimY);
     await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
@@ -1727,6 +1735,13 @@ test('TOUCH-PHONE 手機觸控視窗以單一指令啟動隔離入口並走完�
     await expect(app(page)).toContainText('已送出轉接請求');
     await tap(page, 'check-transfer-btn');
     await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
+    const pbxRinging = await phoneCli(
+      ['pbx', '--thread', 'mobile', '--state', 'RINGING', '--port', String(port), '--state-file', stateFile],
+      baseEnv,
+    );
+    expect(pbxRinging.code, pbxRinging.stderr).toBe(0);
+    await tap(page, 'check-transfer-btn');
+    await expect(app(page)).toContainText('已查核尚未接通（RINGING');
     const pbx = await phoneCli(
       ['pbx', '--thread', 'mobile', '--state', 'BRIDGED_CONNECTED', '--port', String(port), '--state-file', stateFile],
       baseEnv,

@@ -189,25 +189,53 @@ def _public_snapshot(snapshot: dict) -> dict:
     return {k: v for k, v in snapshot.items() if k != "control_token"}
 
 
-def _create_disposable_db(admin: dict, app: dict) -> None:
+def _create_disposable_db(admin: dict, app: dict) -> dict:
     import psycopg
     from psycopg import sql
 
     role = sql.Identifier(app["user"])
     dbname = sql.Identifier(app["dbname"])
+    created_role = False
+    created_db = False
     with psycopg.connect(**dict(admin, dbname="postgres"), autocommit=True) as conn:
-        if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname='app_role'").fetchone():
-            conn.execute("CREATE ROLE app_role NOLOGIN NOINHERIT")
-        if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (app["user"],)).fetchone():
-            conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                role, sql.Literal(app["password"])))
-            conn.execute(sql.SQL("GRANT app_role TO {}").format(role))
-        if not conn.execute("SELECT 1 FROM pg_database WHERE datname=%s", (app["dbname"],)).fetchone():
-            conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(dbname))
-            conn.execute(sql.SQL("COMMENT ON DATABASE {} IS {}").format(dbname, sql.Literal(MARKER)))
+        try:
+            if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname='app_role'").fetchone():
+                conn.execute("CREATE ROLE app_role NOLOGIN NOINHERIT")
+            if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (app["user"],)).fetchone():
+                conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    role, sql.Literal(app["password"])))
+                conn.execute(sql.SQL("GRANT app_role TO {}").format(role))
+                created_role = True
+            if not conn.execute("SELECT 1 FROM pg_database WHERE datname=%s", (app["dbname"],)).fetchone():
+                conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(dbname))
+                created_db = True
+                conn.execute(sql.SQL("COMMENT ON DATABASE {} IS {}").format(dbname, sql.Literal(MARKER)))
+        except Exception:
+            if created_db:
+                try:
+                    conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(dbname))
+                except Exception:
+                    pass
+            if created_role:
+                try:
+                    conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(role))
+                except Exception:
+                    pass
+            raise
+    return {"created_db": created_db, "created_role": created_role}
 
 
-def _drop_disposable_db(admin: dict, db_name: str) -> None:
+def _drop_disposable_role(admin: dict, role_name: str) -> None:
+    import psycopg
+    from psycopg import sql
+
+    require(re.fullmatch(r"fv1_dev_[0-9a-f]{16}_app", role_name), "拒絕刪除無效角色名稱")
+    with psycopg.connect(**dict(admin, dbname="postgres"), autocommit=True) as conn:
+        if conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role_name,)).fetchone():
+            conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role_name)))
+
+
+def _drop_disposable_db(admin: dict, db_name: str, *, drop_role: bool = True) -> None:
     import psycopg
     from psycopg import sql
 
@@ -226,7 +254,7 @@ def _drop_disposable_db(admin: dict, db_name: str) -> None:
                 (db_name,),
             )
             conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(db_name)))
-        if conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role_name,)).fetchone():
+        if drop_role and conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role_name,)).fetchone():
             conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role_name)))
 
 
@@ -272,18 +300,127 @@ def _port_open(port: int) -> bool:
         sock.close()
 
 
-def _wait_for_exit(pid: int, timeout: float = 10.0) -> bool:
+def _read_process_identity(pid: int) -> dict | None:
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    proc_dir = Path("/proc") / str(pid)
+    try:
+        raw_cmdline = (proc_dir / "cmdline").read_bytes()
+        stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat_text.rsplit(")", 1)[1].split()
+        start_ticks = fields[19]
+    except (OSError, IndexError, ValueError):
+        return None
+    cmdline = [part.decode("utf-8", errors="replace") for part in raw_cmdline.split(b"\x00") if part]
+    if not cmdline or not start_ticks:
+        return None
+    return {"cmdline": cmdline, "start_ticks": start_ticks}
+
+
+def _is_expected_phone_acceptance_process(pid: int, state: dict) -> bool:
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    expected_start = state.get("pid_start_ticks")
+    if not isinstance(expected_start, str) or not expected_start:
+        return False
+    current = _read_process_identity(pid)
+    if current is None or current["start_ticks"] != expected_start:
+        return False
+    cmdline = current["cmdline"]
+    has_script = any(Path(arg).name == "run_full_v1.py" for arg in cmdline)
+    if not has_script or "phone-acceptance" not in cmdline:
+        return False
+    if "_serve" not in cmdline and "start" not in cmdline:
+        return False
+    if "--port" in cmdline:
+        port_idx = cmdline.index("--port")
+        if port_idx + 1 >= len(cmdline) or cmdline[port_idx + 1] != str(state.get("port")):
+            return False
+    expected_cmdline = state.get("pid_cmdline")
+    if isinstance(expected_cmdline, list) and expected_cmdline and cmdline != expected_cmdline:
+        return False
+    return True
+
+
+def _wait_for_exit(pid: int, timeout: float = 10.0, *, is_same_process=None) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
+        if is_same_process is not None and not is_same_process():
+            return True
         time.sleep(0.1)
     return False
 
 
-def _serve_phone_acceptance(cfg: dict, *, allow_synthetic_login: bool, created_db: bool) -> int:
+def _terminate_child_process(proc) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def _cleanup_failed_start(cfg: dict, proc, created_resources: dict) -> str | None:
+    _terminate_child_process(proc)
+    state_file: Path = cfg["state_file"]
+    if proc is not None and state_file.is_file():
+        try:
+            recorded = json.loads(state_file.read_text(encoding="utf-8"))
+            if recorded.get("pid") == proc.pid:
+                state_file.unlink()
+        except (OSError, json.JSONDecodeError):
+            pass
+    db_name = cfg["app"]["dbname"]
+    if created_resources.get("created_db"):
+        try:
+            _drop_disposable_db(
+                cfg["admin"],
+                db_name,
+                drop_role=bool(created_resources.get("created_role")),
+            )
+            return None
+        except Exception as cleanup_exc:
+            return (
+                f"新建資料庫 {db_name} 自動清理失敗 ({type(cleanup_exc).__name__})，"
+                f"請手動刪除資料庫 {db_name} 與對應角色 {cfg['app']['user']}"
+            )
+    if created_resources.get("created_role"):
+        try:
+            _drop_disposable_role(cfg["admin"], cfg["app"]["user"])
+            return None
+        except Exception as cleanup_exc:
+            return (
+                f"新建角色 {cfg['app']['user']} 自動清理失敗 ({type(cleanup_exc).__name__})，"
+                f"請手動刪除角色 {cfg['app']['user']}"
+            )
+    return None
+
+
+def _serve_phone_acceptance(
+    cfg: dict,
+    *,
+    allow_synthetic_login: bool,
+    created_db: bool,
+    detach_stdio: bool = False,
+) -> int:
     from socketserver import TCPServer, ThreadingMixIn
     from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
     from psycopg.conninfo import make_conninfo
@@ -337,8 +474,11 @@ def _serve_phone_acceptance(cfg: dict, *, allow_synthetic_login: bool, created_d
         server_holder["server"] = server
         server.set_app(harness.wsgi)
         snapshot = harness.snapshot()
+        proc_identity = _read_process_identity(os.getpid())
         state_payload = {
             "pid": os.getpid(),
+            "pid_start_ticks": proc_identity["start_ticks"] if proc_identity else None,
+            "pid_cmdline": proc_identity["cmdline"] if proc_identity else None,
             "host": cfg["host"],
             "port": cfg["port"],
             "url": snapshot["url"],
@@ -361,6 +501,13 @@ def _serve_phone_acceptance(cfg: dict, *, allow_synthetic_login: bool, created_d
         signal.signal(signal.SIGTERM, _handle_signal)
         signal.signal(signal.SIGINT, _handle_signal)
         print(json.dumps(_public_snapshot(snapshot), ensure_ascii=False), flush=True)
+        if detach_stdio:
+            devnull_fd = os.open(os.devnull, os.O_RDWR)
+            try:
+                os.dup2(devnull_fd, 1)
+                os.dup2(devnull_fd, 2)
+            finally:
+                os.close(devnull_fd)
         try:
             server.serve_forever()
         finally:
@@ -415,6 +562,171 @@ def _phone_acceptance_parser() -> argparse.ArgumentParser:
     add_common(stop_cmd)
     stop_cmd.add_argument("--drop-db", action="store_true")
     return parser
+
+
+def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, str]) -> dict:
+    state = _read_state_file(state_file)
+    admin_pw = env.get("FV1_DEV_ADMIN_PASSWORD")
+    if drop_db:
+        require(bool(admin_pw), "使用 --drop-db 需要 FV1_DEV_ADMIN_PASSWORD")
+
+    pid = state.get("pid")
+    shutdown_sent = False
+    try:
+        _loopback_request(
+            state["port"],
+            "POST",
+            "/_phone_acceptance/shutdown",
+            control_token=state["control_token"],
+            timeout=5,
+        )
+        shutdown_sent = True
+    except OSError:
+        pass
+
+    is_same = lambda: _is_expected_phone_acceptance_process(pid, state)
+    if isinstance(pid, int) and is_same():
+        exited = _wait_for_exit(pid, timeout=10.0 if shutdown_sent else 0.5, is_same_process=is_same)
+        if not exited and is_same():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            if not _wait_for_exit(pid, timeout=3.0, is_same_process=is_same) and is_same():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                _wait_for_exit(pid, timeout=2.0, is_same_process=is_same)
+    require(not _port_open(state["port"]), f"埠 {state['port']} 尚未釋放")
+
+    dropped_db = False
+    if (state.get("created_db") or drop_db) and admin_pw:
+        admin = dict(
+            host="127.0.0.1",
+            hostaddr="127.0.0.1",
+            port=str(state["pg_port"]),
+            dbname="postgres",
+            user="postgres",
+            password=admin_pw,
+            connect_timeout=5,
+            sslmode="disable",
+            gssencmode="disable",
+        )
+        _drop_disposable_db(admin, state["db_name"])
+        dropped_db = True
+    if state_file.is_file():
+        state_file.unlink()
+    return {
+        "status": "stopped",
+        "host": state["host"],
+        "port": state["port"],
+        "db_name": state["db_name"],
+        "dropped_db": dropped_db,
+    }
+
+
+def _start_phone_acceptance(args, *, state_file: Path, env: dict[str, str]) -> tuple[int, dict | None]:
+    cfg = phone_acceptance_configuration(
+        env,
+        host=args.host,
+        port=args.port,
+        lease_hours=args.lease_hours,
+        store=args.store,
+        create_db=args.create_db,
+        state_file=str(state_file),
+    )
+    require(not _port_open(cfg["port"]), f"埠 {cfg['port']} 已被佔用")
+    created_resources = {"created_db": False, "created_role": False}
+    proc = None
+    try:
+        if cfg["create_db"]:
+            created_resources = _create_disposable_db(cfg["admin"], cfg["app"])
+            bootstrap(cfg["admin"], cfg["app"])
+        elif _db_needs_bootstrap(cfg["app"]):
+            require(cfg["admin"] is not None, "資料庫尚未初始化，需要 FV1_DEV_ADMIN_PASSWORD")
+            bootstrap(cfg["admin"], cfg["app"])
+
+        if args.foreground:
+            return (
+                _serve_phone_acceptance(
+                    cfg,
+                    allow_synthetic_login=not args.no_synthetic_login,
+                    created_db=bool(created_resources.get("created_db")),
+                    detach_stdio=False,
+                ),
+                None,
+            )
+
+        child_env = {
+            "PATH": env.get("PATH", ""),
+            "FV1_PROVIDER_MODE": "offline",
+            "FV1_DEV_DB": cfg["app"]["dbname"],
+            "FV1_DEV_PORT": str(cfg["app"]["port"]),
+            "FV1_DEV_APP_PASSWORD": cfg["app"]["password"],
+            "FV1_DEV_STORE": cfg["store"],
+        }
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "phone-acceptance",
+            "_serve",
+            "--host", cfg["host"],
+            "--port", str(cfg["port"]),
+            "--lease-hours", str(cfg["lease_hours"]),
+            "--store", cfg["store"],
+            "--state-file", str(cfg["state_file"]),
+        ]
+        if created_resources.get("created_db"):
+            cmd.append("--created-db")
+        if args.no_synthetic_login:
+            cmd.append("--no-synthetic-login")
+
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        ready_line = ""
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if proc.stdout is not None:
+                ready_line = proc.stdout.readline()
+                if ready_line:
+                    break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        if not ready_line:
+            stderr_out = proc.stderr.read() if proc.stderr else ""
+            raise StartupError(f"隔離工作台啟動失敗：{stderr_out.strip() or '未收到就緒訊息'}")
+
+        health_status, _ = _loopback_request(cfg["port"], "GET", "/healthz", timeout=5)
+        require(health_status == 200, f"健康檢查失敗：HTTP {health_status}")
+        payload = json.loads(ready_line)
+        payload["pid"] = proc.pid
+        payload["db_name"] = cfg["app"]["dbname"]
+        payload["created_db"] = bool(created_resources.get("created_db"))
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        return 0, payload
+    except BaseException as exc:
+        cleanup_note = _cleanup_failed_start(cfg, proc, created_resources)
+        if cleanup_note:
+            if isinstance(exc, StartupError):
+                raise StartupError(f"{exc}；{cleanup_note}") from exc
+            raise StartupError(
+                f"手機實測隔離入口失敗 ({type(exc).__name__})；{cleanup_note}"
+            ) from exc
+        raise
 
 
 def _phone_acceptance_main(argv: list[str]) -> int:
@@ -477,55 +789,8 @@ def _phone_acceptance_main(argv: list[str]) -> int:
             return 0
 
         if action == "stop":
-            state = _read_state_file(state_file)
-            pid = state.get("pid")
-            try:
-                _loopback_request(
-                    state["port"],
-                    "POST",
-                    "/_phone_acceptance/shutdown",
-                    control_token=state["control_token"],
-                    timeout=5,
-                )
-            except OSError:
-                pass
-            if isinstance(pid, int) and not _wait_for_exit(pid, timeout=10.0):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                if not _wait_for_exit(pid, timeout=3.0):
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    _wait_for_exit(pid, timeout=2.0)
-            require(not _port_open(state["port"]), f"埠 {state['port']} 尚未釋放")
-
-            dropped_db = False
-            if (state.get("created_db") or args.drop_db) and os.environ.get("FV1_DEV_ADMIN_PASSWORD"):
-                admin = dict(
-                    host="127.0.0.1",
-                    hostaddr="127.0.0.1",
-                    port=str(state["pg_port"]),
-                    dbname="postgres",
-                    user="postgres",
-                    password=os.environ["FV1_DEV_ADMIN_PASSWORD"],
-                    connect_timeout=5,
-                    sslmode="disable",
-                    gssencmode="disable",
-                )
-                _drop_disposable_db(admin, state["db_name"])
-                dropped_db = True
-            if state_file.is_file():
-                state_file.unlink()
-            print(json.dumps({
-                "status": "stopped",
-                "host": state["host"],
-                "port": state["port"],
-                "db_name": state["db_name"],
-                "dropped_db": dropped_db,
-            }, ensure_ascii=False))
+            result = _stop_phone_acceptance(state_file, drop_db=args.drop_db, env=os.environ)
+            print(json.dumps(result, ensure_ascii=False))
             return 0
 
         if action == "_serve":
@@ -542,94 +807,14 @@ def _phone_acceptance_main(argv: list[str]) -> int:
                 cfg,
                 allow_synthetic_login=not args.no_synthetic_login,
                 created_db=bool(args.created_db),
+                detach_stdio=True,
             )
 
         # action == "start"
-        cfg = phone_acceptance_configuration(
-            os.environ,
-            host=args.host,
-            port=args.port,
-            lease_hours=args.lease_hours,
-            store=args.store,
-            create_db=args.create_db,
-            state_file=str(state_file),
-        )
-        require(not _port_open(cfg["port"]), f"埠 {cfg['port']} 已被佔用")
-        if cfg["create_db"]:
-            _create_disposable_db(cfg["admin"], cfg["app"])
-            bootstrap(cfg["admin"], cfg["app"])
-        elif _db_needs_bootstrap(cfg["app"]):
-            require(cfg["admin"] is not None, "資料庫尚未初始化，需要 FV1_DEV_ADMIN_PASSWORD")
-            bootstrap(cfg["admin"], cfg["app"])
-
-        if args.foreground:
-            return _serve_phone_acceptance(
-                cfg,
-                allow_synthetic_login=not args.no_synthetic_login,
-                created_db=cfg["create_db"],
-            )
-
-        child_env = {
-            "PATH": os.environ.get("PATH", ""),
-            "FV1_PROVIDER_MODE": "offline",
-            "FV1_DEV_DB": cfg["app"]["dbname"],
-            "FV1_DEV_PORT": str(cfg["app"]["port"]),
-            "FV1_DEV_APP_PASSWORD": cfg["app"]["password"],
-            "FV1_DEV_STORE": cfg["store"],
-        }
-        cmd = [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "phone-acceptance",
-            "_serve",
-            "--host", cfg["host"],
-            "--port", str(cfg["port"]),
-            "--lease-hours", str(cfg["lease_hours"]),
-            "--store", cfg["store"],
-            "--state-file", str(cfg["state_file"]),
-        ]
-        if cfg["create_db"]:
-            cmd.append("--created-db")
-        if args.no_synthetic_login:
-            cmd.append("--no-synthetic-login")
-
-        proc = subprocess.Popen(
-            cmd,
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        ready_line = ""
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            if proc.stdout is not None:
-                ready_line = proc.stdout.readline()
-                if ready_line:
-                    break
-            if proc.poll() is not None:
-                break
-            time.sleep(0.1)
-        if not ready_line:
-            stderr_out = proc.stderr.read() if proc.stderr else ""
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            raise StartupError(f"隔離工作台啟動失敗：{stderr_out.strip() or '未收到就緒訊息'}")
-
-        health_status, _ = _loopback_request(cfg["port"], "GET", "/healthz", timeout=5)
-        require(health_status == 200, f"健康檢查失敗：HTTP {health_status}")
-        payload = json.loads(ready_line)
-        payload["pid"] = proc.pid
-        payload["db_name"] = cfg["app"]["dbname"]
-        payload["created_db"] = cfg["create_db"]
-        print(json.dumps(_public_snapshot(payload), ensure_ascii=False))
-        return 0
+        code, payload = _start_phone_acceptance(args, state_file=state_file, env=os.environ)
+        if payload is not None:
+            print(json.dumps(_public_snapshot(payload), ensure_ascii=False))
+        return code
     except StartupError as exc:
         print(exc, file=sys.stderr)
     except ImportError:

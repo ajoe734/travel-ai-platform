@@ -238,3 +238,42 @@ def test_production_application_and_unsafe_options_reject_synthetic_login():
             synthetic_login_token="phone-staff",
             allow_synthetic_login=True,
         )
+
+
+def test_create_same_origin_workbench_wsgi_checks_os_environ_when_env_omitted(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    app, _ = _mock_application()
+    with pytest.raises(ValueError, match="正式模式"):
+        create_same_origin_workbench_wsgi(
+            application=app,
+            client_dir=CLIENT_DIR,
+            synthetic_login_token="phone-staff",
+            allow_synthetic_login=True,
+        )
+
+
+def test_phone_acceptance_control_maps_voice_state_conflict_to_409_json():
+    from services.application.__main__ import PhoneAcceptanceHarness
+    from services.voice.errors import VoiceStateConflict
+
+    stub = SimpleNamespace(
+        control_token="ctrl-token",
+        _json_response=PhoneAcceptanceHarness._json_response,
+        deliver_pbx=lambda *_a, **_k: (_ for _ in ()).throw(VoiceStateConflict("invalid transfer/session transition")),
+    )
+    body = json.dumps({"thread": "keyboard", "state": "BRIDGED_CONNECTED"}).encode("utf-8")
+    environ = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/_phone_acceptance/pbx",
+        "CONTENT_LENGTH": str(len(body)),
+        "HTTP_X_PHONE_ACCEPTANCE_CONTROL": "ctrl-token",
+        "wsgi.input": BytesIO(body),
+    }
+    captured: dict = {}
+    raw = b"".join(
+        PhoneAcceptanceHarness._control(
+            stub, environ, lambda status, headers: captured.update(status=status, headers=dict(headers))
+        )
+    )
+    assert captured["status"] == "409 Conflict"
+    assert json.loads(raw) == {"error": "invalid transfer/session transition"}
