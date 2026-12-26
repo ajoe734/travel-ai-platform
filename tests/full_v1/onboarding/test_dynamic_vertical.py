@@ -1,7 +1,9 @@
 """FV1-ONBOARD-DYNAMIC-VERTICAL-20261226: 未知業態動態導入與邊界測試。"""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from io import BytesIO
 import json
+from wsgiref.util import setup_testing_defaults
 
 import pytest
 
@@ -14,6 +16,12 @@ from connectors.types import (
     MerchantConsentState,
     OperationalAvailability,
     SupportLevel,
+)
+from services.application.http import (
+    Application,
+    AuthenticatedContext,
+    InvalidApplicationRequest,
+    StaticSessionResolver,
 )
 from services.onboarding.progress import (
     Milestone,
@@ -36,6 +44,8 @@ from services.onboarding.verticals import (
     build_platform_promotion_proposal,
     draft_vertical_config,
 )
+from services.workbench.service import WorkbenchService
+from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
 
 AT = "2026-12-26T10:00:00Z"
 NOW = datetime.fromisoformat(AT)
@@ -65,6 +75,7 @@ class _InMemoryConn:
         self.revisions: list[tuple] = []
         self.verticals: list[tuple] = []
         self.accounts: set[tuple[str, str, str]] = set()
+        self.context_sources: list[dict] = []
 
     def execute(self, sql: str, params=()):
         normalized = " ".join(sql.split())
@@ -95,6 +106,27 @@ class _InMemoryConn:
             return _FakeResult((1,) if (tenant, ref, channel) in self.accounts else None)
         if "SELECT DISTINCT f.service,f.predicate" in normalized:
             return _FakeResult(rows=[])
+        if "SELECT v.id,v.source_revision,v.revision,v.observed_at,f.predicate" in normalized:
+            tenant, channel, account_channel, now_a, now_b = params
+            rows = []
+            for row in self.context_sources:
+                if (
+                    row["tenant_id"] == tenant
+                    and row["channel"] in ("*", channel)
+                    and row.get("account_channel", channel) in ("*", account_channel)
+                    and row.get("confirmed", True)
+                    and row.get("usage", "ACTIVE") == "ACTIVE"
+                    and row.get("purpose", "guest_terms") == "guest_terms"
+                    and row.get("case_id") is None
+                ):
+                    rows.append((
+                        row["source_id"],
+                        row["source_revision"],
+                        row["revision"],
+                        row["observed_at"],
+                        row["predicate"],
+                    ))
+            return _FakeResult(rows=rows)
         if "FROM context_fact f JOIN source_version v" in normalized:
             return _FakeResult(rows=[])
         if "SELECT revision,recorded_at,detail" in normalized:
@@ -137,8 +169,17 @@ class _FakeCtx:
         return _FakeResource(ref)
 
 
-def _src(scope: Scope, ref: str, fields=(), operations=(), state=ReadState.READ, channel="OTA", version="v1"):
-    return Source(scope, ref, version, AT, channel, state, tuple(fields), tuple(operations))
+def _src(
+    scope: Scope,
+    ref: str,
+    fields=(),
+    operations=(),
+    state=ReadState.READ,
+    channel="OTA",
+    version="v1",
+    vertical: str | None = None,
+):
+    return Source(scope, ref, version, AT, channel, state, tuple(fields), tuple(operations), vertical=vertical)
 
 
 def _resume_progress(progress: Progress) -> Progress:
@@ -444,8 +485,9 @@ def test_versioned_tenant_isolation_and_cross_tenant_rejection():
     assert proposal["requires_platform_review"] is True
     assert proposal["platform_approved"] is False
     assert proposal["sanitized"] is True
+    assert proposal["vertical_key"] == "REDACTED_CUSTOM_VERTICAL"
     serialized = json.dumps(proposal, ensure_ascii=False)
-    for secret_term in ("tenant-a", "merchant_description", "owner_scope", "evidence_ref", "rationale"):
+    for secret_term in ("tenant-a", "diving_school", "merchant_description", "owner_scope", "evidence_ref", "rationale"):
         assert secret_term not in serialized
 
 
@@ -609,3 +651,340 @@ def test_builtin_verticals_and_legacy_v1_snapshot_unchanged():
     assert Progress.restore(snap, scope) == p
     with pytest.raises(ValueError, match="內建業態名稱不可覆寫"):
         draft_vertical_config(scope=scope, vertical_key="lodging")
+
+
+def _http_call(app: Application, method: str, path: str, *, body: dict | None = None, token: str = "merchant"):
+    raw = b"" if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+    env = {
+        "REQUEST_METHOD": method,
+        "PATH_INFO": path,
+        "CONTENT_LENGTH": str(len(raw)),
+        "CONTENT_TYPE": "application/json",
+        "wsgi.input": BytesIO(raw),
+    }
+    setup_testing_defaults(env)
+    env["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+    captured = {}
+    payload = b"".join(app(env, lambda status, headers: captured.update(status=status, headers=headers)))
+    return int(captured["status"].split()[0]), json.loads(payload.decode("utf-8"))
+
+
+def test_mixed_vertical_capacity_model_requires_vertical_binding():
+    """Codex F1 regression: 混合業態不得以聯集放行錯誤容量模型，須明確綁定業態。"""
+    scope = Scope("t1", "t1")
+    draft = draft_vertical_config(scope=scope, vertical_key="dive")
+    dive_confirmed = draft.config.confirm("v2", capacity_model="TIMESLOT")
+    pms_account = MockAccount("t1", "acc-pms", AT)
+    exp_account = MockAccount("t1", "acc-exp", AT)
+    pms = PmsNightlyMock({}, account=pms_account)
+    exp = ExperienceReservationMock({}, account=exp_account)
+
+    # 單一自訂業態 dive (TIMESLOT) 配 PMS (ROOM_NIGHT) → WRONG_INVENTORY / BLOCKED
+    p_solo = Progress(scope, ("dive",), ("booking",), "OTA", vertical_configs=(dive_confirmed,)).add_source(
+        _src(scope, "acc-pms", operations=("booking",))
+    )
+    r_solo = evaluate(inspect_operation(p_solo, "booking", "booking.create", pms, NOW), {"version": 1}, None)
+    assert "WRONG_INVENTORY" in r_solo["gaps"]
+    assert r_solo["state"] == "BLOCKED"
+
+    # 混合業態 (dive, lodging) + 未綁定來源 → MISSING_VERTICAL_BINDING / BLOCKED
+    p_unbound = Progress(scope, ("dive", "lodging"), ("booking", "room_availability"), "OTA", vertical_configs=(dive_confirmed,)).add_source(
+        _src(scope, "acc-pms", operations=("booking", "room_availability"))
+    )
+    r_unbound_item = inspect_operation(p_unbound, "booking", "booking.create", pms, NOW)
+    r_unbound = evaluate(r_unbound_item, {"version": 1}, None)
+    assert "MISSING_VERTICAL_BINDING" in r_unbound["gaps"]
+    assert r_unbound["state"] == "BLOCKED"
+    assert r_unbound["next_step"] == "BIND_VERTICAL_SERVICE"
+
+    # room_availability 僅屬 lodging，未綁定仍可唯獨歸屬 lodging → READY
+    r_room = evaluate(inspect_operation(p_unbound, "room_availability", "availability.read", pms, NOW), {"version": 1}, None)
+    assert r_room["gaps"] == []
+    assert r_room["state"] == "READY"
+
+    # 明確綁定 lodging + PMS (ROOM_NIGHT) → READY；綁定 lodging + EXP (TIMESLOT, 同帳號) → WRONG_INVENTORY
+    p_lodging = Progress(scope, ("dive", "lodging"), ("booking",), "OTA", vertical_configs=(dive_confirmed,)).add_source(
+        _src(scope, "acc-pms", operations=("booking",), vertical="lodging")
+    )
+    r_lodging_ok = evaluate(inspect_operation(p_lodging, "booking", "booking.create", pms, NOW), {"version": 1}, None)
+    assert r_lodging_ok["gaps"] == []
+    assert r_lodging_ok["state"] == "READY"
+    exp_on_pms = ExperienceReservationMock({}, account=pms_account)
+    r_lodging_wrong = evaluate(inspect_operation(p_lodging, "booking", "booking.create", exp_on_pms, NOW), {"version": 1}, None)
+    assert "WRONG_INVENTORY" in r_lodging_wrong["gaps"]
+    assert r_lodging_wrong["state"] == "BLOCKED"
+
+    # 明確綁定 dive + EXP (TIMESLOT) → READY；綁定 dive + PMS (ROOM_NIGHT, 同帳號) → WRONG_INVENTORY
+    p_dive = Progress(scope, ("dive", "lodging"), ("booking",), "OTA", vertical_configs=(dive_confirmed,)).add_source(
+        _src(scope, "acc-exp", operations=("booking",), vertical="dive")
+    )
+    r_dive_ok = evaluate(inspect_operation(p_dive, "booking", "booking.create", exp, NOW), {"version": 1}, None)
+    assert r_dive_ok["gaps"] == []
+    assert r_dive_ok["state"] == "READY"
+    pms_on_exp = PmsNightlyMock({}, account=exp_account)
+    r_dive_wrong = evaluate(inspect_operation(p_dive, "booking", "booking.create", pms_on_exp, NOW), {"version": 1}, None)
+    assert "WRONG_INVENTORY" in r_dive_wrong["gaps"]
+    assert r_dive_wrong["state"] == "BLOCKED"
+
+    # source.vertical 與呼叫端 vertical 衝突 → WRONG_VERTICAL_BINDING / BLOCKED
+    r_conflict = evaluate(inspect_operation(p_lodging, "booking", "booking.create", pms, NOW, vertical="dive"), {"version": 1}, None)
+    assert "WRONG_VERTICAL_BINDING" in r_conflict["gaps"]
+    assert r_conflict["state"] == "BLOCKED"
+    assert r_conflict["next_step"] == "BIND_VERTICAL_SERVICE"
+
+    # dive 尚為 DRAFT 時：明確綁定 lodging 的 PMS 可 READY，未綁定或綁定 dive 仍 BLOCKED
+    p_draft_lodging = Progress(scope, ("dive", "lodging"), ("booking",), "OTA", vertical_configs=(draft.config,)).add_source(
+        _src(scope, "acc-pms", operations=("booking",), vertical="lodging")
+    )
+    assert evaluate(inspect_operation(p_draft_lodging, "booking", "booking.create", pms, NOW), {"version": 1}, None)["state"] == "READY"
+    p_draft_unbound = Progress(scope, ("dive", "lodging"), ("booking",), "OTA", vertical_configs=(draft.config,)).add_source(
+        _src(scope, "acc-pms", operations=("booking",))
+    )
+    r_draft_unbound = evaluate(inspect_operation(p_draft_unbound, "booking", "booking.create", pms, NOW), {"version": 1}, None)
+    assert {"MISSING_CAPACITY_MODEL", "UNCONFIRMED_VERTICAL_CONFIG", "MISSING_VERTICAL_BINDING"} <= set(r_draft_unbound["gaps"])
+    assert r_draft_unbound["state"] == "BLOCKED"
+
+    # 快照保留 source.vertical；未設定時省略該鍵維持舊格式相容
+    _resume_progress(p_lodging)
+    snap_unbound = json.loads(p_unbound.snapshot())
+    assert all("vertical" not in s for s in snap_unbound["sources"])
+    snap_lodging = json.loads(p_lodging.snapshot())
+    assert snap_lodging["sources"][0]["vertical"] == "lodging"
+
+
+def test_promotion_proposal_redacts_all_free_text_fields():
+    """Codex F2 regression: 平台提案不得帶出任意業態名稱、自由文字版本或自訂欄名。"""
+    scope = Scope("tenant-secret", "tenant-secret")
+    vc = draft_vertical_config(
+        scope=scope,
+        vertical_key="合成商家甲專用課程",
+        version="合成商家甲內部版",
+        sources=(
+            _src(
+                scope,
+                "doc-secret",
+                fields=("合成商家甲內部規則", "equipment"),
+                operations=("合成商家甲即時名額",),
+                state=ReadState.READ,
+            ),
+        ),
+    ).config
+    proposal = build_platform_promotion_proposal(vc)
+    assert proposal["requires_platform_review"] is True
+    assert proposal["platform_approved"] is False
+    assert proposal["sanitized"] is True
+    assert proposal["vertical_key"] == "REDACTED_CUSTOM_VERTICAL"
+    assert proposal["source_version"] == "REDACTED_VERSION"
+    assert "equipment" in proposal["document_fields"]
+    assert "custom_document_field_1" in proposal["document_fields"]
+    assert "custom_live_field_1" in proposal["live_fields"]
+    assert set(proposal["redacted_attributes"]) == {"vertical_key", "source_version", "custom_fields"}
+    serialized = json.dumps(proposal, ensure_ascii=False)
+    for forbidden in (
+        "合成商家甲專用課程",
+        "合成商家甲內部規則",
+        "合成商家甲即時名額",
+        "合成商家甲內部版",
+        "tenant-secret",
+        "doc-secret",
+        "evidence_ref",
+        "rationale",
+    ):
+        assert forbidden not in serialized
+
+    # 標準版本號 v2 保留；經 Onboarding.export_platform_promotion_proposal 出口亦同樣去識別化
+    ctx = _FakeCtx("tenant-a")
+    api = Onboarding({})
+    src = _src(Scope("tenant-a", "tenant-a"), "doc-1", fields=("合成商家甲內部規則",), state=ReadState.READ)
+    api.change(ctx, "OTA", 0, "START", services=["合成商家甲專用課程"], sources=[src])
+    api.change(ctx, "OTA", 1, "CONFIRM_VERTICAL", vertical="合成商家甲專用課程", capacity_model="TIMESLOT")
+    exported = api.export_platform_promotion_proposal(ctx, "OTA", "合成商家甲專用課程")
+    assert exported["source_version"] == "v2"
+    assert exported["vertical_key"] == "REDACTED_CUSTOM_VERTICAL"
+    exported_json = json.dumps(exported, ensure_ascii=False)
+    assert "合成商家甲專用課程" not in exported_json
+    assert "合成商家甲內部規則" not in exported_json
+    assert "tenant-a" not in exported_json
+
+
+def test_json_entrypoint_authoritative_sources_and_late_source_updates():
+    """Codex F3 regression: 實際 HTTP JSON 入口、權威來源解析、防客端偽造與後補 SOURCE 更新草案。"""
+    tenant = "tenant-json"
+    scope = Scope(tenant, tenant)
+    conn = _InMemoryConn()
+    conn.accounts.add((tenant, "acc-exp", "OTA"))
+    conn.context_sources.append({
+        "tenant_id": tenant,
+        "source_id": "ctx-doc-1",
+        "source_revision": "rev-1",
+        "revision": 1,
+        "observed_at": NOW,
+        "channel": "OTA",
+        "predicate": "equipment",
+    })
+    ctx = _FakeCtx(tenant, conn=conn)
+    exp = ExperienceReservationMock({}, account=MockAccount(tenant, "acc-exp", AT))
+    registered_unauth = _src(scope, "unauth-doc", fields=(), state=ReadState.MISSING_AUTHORIZATION)
+    registered_late = _src(scope, "late-doc", fields=("safety_briefing",), state=ReadState.READ)
+    registered_failed = _src(scope, "failed-doc", fields=("should_not_appear",), state=ReadState.READ_FAILED)
+
+    def resolver(_ctx, channel):
+        return (registered_unauth, registered_late, registered_failed) if channel == "OTA" else ()
+
+    api = Onboarding({"acc-exp": exp}, source_resolver=resolver)
+
+    def onboarding_command(_auth_ctx, payload):
+        action = payload.get("action")
+        channel = payload.get("channel")
+        expected_revision = payload.get("expected_revision")
+        args = payload.get("args", {})
+        try:
+            if action == "RESUME":
+                return api.resume(ctx, channel)
+            return api.change(ctx, channel, expected_revision, action, **args)
+        except (KeyError, TypeError, ValueError, PermissionError) as exc:
+            raise InvalidApplicationRequest(str(exc)) from exc
+
+    merchant = AuthenticatedContext(
+        tenant, {"actor_kind": "EMPLOYEE", "actor_id": "manager-1"},
+        "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}),
+    )
+    app = Application(
+        sessions=StaticSessionResolver({"merchant": merchant}),
+        workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()),
+        onboarding_command=onboarding_command,
+    )
+
+    # 1. HTTP 入口會阻擋帶 scope 的請求（UNTRUSTED_CONTEXT_CLAIM）；移除 scope 後仍不得信任客端自報 state/fields
+    raw_with_scope = json.loads(json.dumps(asdict(registered_unauth)))
+    blocked_status, blocked_body = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "START", "channel": "OTA", "expected_revision": 0,
+        "args": {"services": ["dive"], "sources": [raw_with_scope]},
+    })
+    assert blocked_status == 400 and blocked_body["code"] == "UNTRUSTED_CONTEXT_CLAIM"
+
+    spoofed_json = json.loads(json.dumps(asdict(registered_unauth)))
+    spoofed_json.pop("scope", None)
+    spoofed_json["state"] = "READ"
+    spoofed_json["fields"] = ["spoofed_field"]
+    status, res = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "START", "channel": "OTA", "expected_revision": 0,
+        "args": {"services": ["dive"], "sources": [spoofed_json]},
+    })
+    assert status == 200 and res["revision"] == 1
+    status, view = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "RESUME", "channel": "OTA", "expected_revision": 0,
+    })
+    assert status == 200
+    assert view["sources"][0]["state"] == "MISSING_AUTHORIZATION"
+    assert "spoofed_field" not in view["verticals"]["dive"]["document_fields"]
+
+    # 2. 不適用來源（未登記、跨渠道、跨租戶）皆遭拒絕
+    for bad_source in (
+        {"ref": "unknown-ref"},
+        {"ref": "late-doc", "applies_to": "DIRECT"},
+    ):
+        err_status, err_body = _http_call(app, "POST", "/v1/onboarding/commands", body={
+            "action": "SOURCE", "channel": "OTA", "expected_revision": 1,
+            "args": {"source": bad_source},
+        })
+        assert err_status == 400 and err_body["code"] == "INVALID_REQUEST"
+    with pytest.raises(ValueError, match="來源不適用於目前商家或工作範圍"):
+        api.change(ctx, "OTA", 1, "SOURCE", source={
+            "ref": "late-doc", "scope": {"tenant_id": "other-tenant", "merchant_id": "other-tenant"},
+        })
+
+    # 3. 後補失敗狀態 SOURCE 不得寫入 document_fields
+    status, _ = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "SOURCE", "channel": "OTA", "expected_revision": 1,
+        "args": {"source": {"ref": "failed-doc", "state": "READ", "fields": ["should_not_appear"]}},
+    })
+    assert status == 200
+    view = api.resume(ctx, "OTA")
+    assert "should_not_appear" not in view["verticals"]["dive"]["document_fields"]
+
+    # 4. 後補合法 JSON 來源（db context_fact 與 resolver READ）更新 dive DRAFT
+    status, _ = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "SOURCE", "channel": "OTA", "expected_revision": 2,
+        "args": {"source": {"ref": "ctx-doc-1"}},
+    })
+    assert status == 200
+    late_json = json.loads(json.dumps(asdict(registered_late)))
+    late_json.pop("scope", None)
+    status, _ = _http_call(app, "POST", "/v1/onboarding/commands", body={
+        "action": "SOURCE", "channel": "OTA", "expected_revision": 3,
+        "args": {"source": late_json},
+    })
+    assert status == 200
+    view = api.resume(ctx, "OTA")
+    assert {"equipment", "safety_briefing"} <= set(view["verticals"]["dive"]["document_fields"])
+    assert {"equipment", "safety_briefing"} <= set(view["work"])
+    basis_by_field = {b["field"]: b for b in view["verticals"]["dive"]["basis"]}
+    assert basis_by_field["equipment"]["source_kind"] == BasisSourceKind.REGISTERED_SOURCE.value
+    assert basis_by_field["safety_briefing"]["source_kind"] == BasisSourceKind.REGISTERED_SOURCE.value
+
+    # 4b. 直接以 Codex 重現形式 json.loads(json.dumps(asdict(src))) 呼叫 api.change START 亦可正確解析已登記來源
+    ctx_direct = _FakeCtx(tenant, conn=_InMemoryConn())
+    api_direct = Onboarding({}, source_resolver=resolver)
+    direct_res = api_direct.change(
+        ctx_direct, "OTA", 0, "START", services=["dive"],
+        sources=[json.loads(json.dumps(asdict(registered_late)))],
+    )
+    assert direct_res["revision"] == 1
+    assert api_direct.resume(ctx_direct, "OTA")["verticals"]["dive"]["document_fields"] == ["safety_briefing"]
+
+    # 5. START 省略 sources 時會自動帶入 DB 已登記來源
+    ctx_auto = _FakeCtx(tenant, conn=_InMemoryConn())
+    ctx_auto.conn.context_sources.append({
+        "tenant_id": tenant, "source_id": "auto-doc", "source_revision": "r1",
+        "revision": 1, "observed_at": NOW, "channel": "OTA", "predicate": "instructor",
+    })
+    api_auto = Onboarding({})
+    api_auto.change(ctx_auto, "OTA", 0, "START", services=["dive"])
+    auto_view = api_auto.resume(ctx_auto, "OTA")
+    assert auto_view["verticals"]["dive"]["document_fields"] == ["instructor"]
+
+    # 6. Python SOURCE 直接後補 READ equipment 亦更新 DRAFT；CONFIRM 後不再異動 CONFIRMED 設定
+    ctx_py = _FakeCtx(tenant)
+    api_py = Onboarding({})
+    api_py.change(ctx_py, "OTA", 0, "START", services=["dive"])
+    api_py.change(ctx_py, "OTA", 1, "SOURCE", source=_src(scope, "py-doc", fields=("equipment",), state=ReadState.READ))
+    v_py = api_py.resume(ctx_py, "OTA")
+    assert v_py["verticals"]["dive"]["document_fields"] == ["equipment"]
+    assert "equipment" in v_py["work"]
+    api_py.change(ctx_py, "OTA", 2, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    ver_after_confirm = api_py.resume(ctx_py, "OTA")["verticals"]["dive"]["version"]
+    api_py.change(ctx_py, "OTA", 3, "SOURCE", source=_src(scope, "py-doc-2", fields=("certification",), state=ReadState.READ))
+    v_after_confirm = api_py.resume(ctx_py, "OTA")
+    assert v_after_confirm["verticals"]["dive"]["version"] == ver_after_confirm
+    assert "certification" not in v_after_confirm["verticals"]["dive"]["document_fields"]
+
+
+def test_merged_basis_preserved_in_resume_and_snapshot_restore():
+    """Codex F4 regression: START 與 snapshot/restore 及 CONFIRM 後保留 merged_basis。"""
+    scope = Scope("tenant-basis", "tenant-basis")
+    ctx = _FakeCtx("tenant-basis")
+    api = Onboarding({})
+    api.change(ctx, "OTA", 0, "START", services=["dive"])
+    view = api.resume(ctx, "OTA")
+    expected_common = {"faq", "policy", "booking", "payment", "refund"}
+    assert set(view["work"]) == expected_common
+    basis = view["verticals"]["dive"]["basis"]
+    basis_map = {b["field"]: b for b in basis}
+    assert set(basis_map.keys()) == expected_common
+    for field in expected_common:
+        assert basis_map[field]["source_kind"] == BasisSourceKind.COMMON_DEFAULT.value
+        assert basis_map[field]["evidence_ref"] == "common:v1"
+        assert basis_map[field]["rationale"]
+        assert view["work_basis"][field]
+
+    # snapshot / restore 完整保留 merged_basis
+    vc = VerticalConfig.from_dict(view["verticals"]["dive"])
+    p = Progress(scope, ("dive",), tuple(view["work"]), "OTA", vertical_configs=(vc,))
+    restored = _resume_progress(p)
+    assert {b.field for b in restored.vertical_configs[0].basis} == expected_common
+
+    # CONFIRM_VERTICAL 後依然保留 merged_basis
+    api.change(ctx, "OTA", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    confirmed_view = api.resume(ctx, "OTA")
+    assert {b["field"] for b in confirmed_view["verticals"]["dive"]["basis"]} == expected_common

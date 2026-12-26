@@ -57,6 +57,8 @@ class _MinimalConn:
         if "INSERT INTO onboarding_vertical_config" in normalized:
             self.verticals.append(params)
             return _FakeResult(None)
+        if "FROM context_fact f JOIN source_version v" in normalized:
+            return _FakeResult(rows=[])
         if "SELECT clock_timestamp()" in normalized:
             return _FakeResult((_NOW,))
         raise AssertionError(f"Unexpected SQL in minimal conn: {normalized}")

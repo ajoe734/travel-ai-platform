@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
+import re
 from typing import Any, Callable, Mapping, Sequence
 
 
@@ -440,6 +441,17 @@ _DESCRIPTION_CUES: tuple[tuple[tuple[str, ...], str, str, str], ...] = (
 )
 
 
+_CANONICAL_VERSION_RE = re.compile(r"^v[1-9]\d*$")
+
+TRUSTED_SHARED_FIELDS: frozenset[str] = frozenset(
+    COMMON_FIELDS
+    | NEVER_DOCUMENT_FIELDS
+    | TRANSACTION_FIELDS
+    | {f for vc in BUILTIN_VERTICALS.values() for f in vc.clarification_fields}
+    | {cue[1] for cue in _DESCRIPTION_CUES}
+)
+
+
 @dataclass(frozen=True)
 class VerticalDraftResult:
     config: VerticalConfig
@@ -690,21 +702,7 @@ def draft_vertical_config(
             seen_basis.add(b)
             dedup_basis.append(b)
 
-    config = VerticalConfig(
-        name=vertical_key,
-        version=version,
-        clarification_fields=clar_fields,
-        document_fields=tuple(doc_fields),
-        live_fields=tuple(live_fields),
-        owner_scope=scope,
-        status=VerticalStatus.DRAFT,
-        capacity_model=proposed_capacity,
-        basis=tuple(dedup_basis),
-        conflicts=tuple(conflicts),
-        promotion_requires_review=True,
-    )
-
-    # 4. Merge with common work items and keep per-item basis.
+    # 4. Merge with common work items and keep per-item basis on the config itself.
     merged_work = tuple(dict.fromkeys((*common_tuple, *clar_fields)))
     common_basis = [
         FieldBasis(
@@ -722,6 +720,20 @@ def draft_vertical_config(
             seen_basis.add(cb)
             merged_basis_list.append(cb)
     merged_basis = tuple(merged_basis_list)
+
+    config = VerticalConfig(
+        name=vertical_key,
+        version=version,
+        clarification_fields=clar_fields,
+        document_fields=tuple(doc_fields),
+        live_fields=tuple(live_fields),
+        owner_scope=scope,
+        status=VerticalStatus.DRAFT,
+        capacity_model=proposed_capacity,
+        basis=merged_basis,
+        conflicts=tuple(conflicts),
+        promotion_requires_review=True,
+    )
 
     # 5. Compute covered vs missing/conflicting questions (ask ONLY missing or conflicting items).
     all_live = BUILTIN_LIVE_FIELDS | live_set
@@ -802,28 +814,212 @@ def draft_vertical_config(
     )
 
 
+def incorporate_source_into_draft(
+    config: VerticalConfig,
+    source: Any,
+    *,
+    new_version: str,
+) -> VerticalConfig | None:
+    """將後補的已登記來源併入尚未確認的自訂業態草案；無實質變更時回傳 None。"""
+    if not isinstance(config, VerticalConfig):
+        raise ValueError("需要業態設定物件")
+    if config.status != VerticalStatus.DRAFT:
+        return None
+    if source.scope != config.owner_scope:
+        raise ValueError("來源不適用於目前商家")
+    _text(new_version)
+    if new_version.strip() != new_version:
+        raise ValueError("業態版本不合法")
+
+    state_val = source.state.value if isinstance(source.state, Enum) else source.state
+    evidence_ref = f"source:{source.ref}@{source.version}"
+    doc_fields = set(config.document_fields)
+    live_fields = set(config.live_fields)
+    basis_list = list(config.basis)
+    seen_basis = set(basis_list)
+    conflicts = list(config.conflicts)
+    seen_conflicts = {(c.field, c.reason, c.evidence_refs) for c in conflicts}
+    changed = False
+
+    def add_basis(entry: FieldBasis) -> None:
+        nonlocal changed
+        if entry not in seen_basis:
+            seen_basis.add(entry)
+            basis_list.append(entry)
+            changed = True
+
+    def add_conflict(field: str, reason: str, evidence_refs: tuple[str, ...], detail: str) -> None:
+        nonlocal changed
+        refs = tuple(sorted(set(evidence_refs)))
+        key = (field, reason, refs)
+        if key not in seen_conflicts:
+            seen_conflicts.add(key)
+            conflicts.append(DraftConflict(field, reason, refs, detail))
+            changed = True
+
+    if state_val in ("READ", "PARTIAL"):
+        for raw_field in source.fields:
+            if not isinstance(raw_field, str) or not raw_field.strip():
+                continue
+            field = raw_field.strip()
+            if field == "*":
+                continue
+            if field in NEVER_DOCUMENT_FIELDS:
+                add_conflict(
+                    field,
+                    "LIVE_FIELD_CANNOT_BE_DOCUMENT",
+                    (evidence_ref,),
+                    "即時或交易欄位不可降級為文件回答，已保留為即時欄位",
+                )
+                if field not in COMMON_FIELDS and field not in live_fields:
+                    doc_fields.discard(field)
+                    live_fields.add(field)
+                    changed = True
+                add_basis(FieldBasis(
+                    field=field,
+                    category="live",
+                    source_kind=BasisSourceKind.REGISTERED_SOURCE,
+                    evidence_ref=evidence_ref,
+                    rationale=f"已登記來源 {source.ref}（{state_val}）包含此即時欄位",
+                ))
+                continue
+            if field in COMMON_FIELDS:
+                continue
+            if field in live_fields:
+                add_conflict(
+                    field,
+                    "CONFLICTING_CATEGORY",
+                    tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == field)})),
+                    "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
+                )
+                add_basis(FieldBasis(
+                    field=field,
+                    category="live",
+                    source_kind=BasisSourceKind.REGISTERED_SOURCE,
+                    evidence_ref=evidence_ref,
+                    rationale=f"已登記來源 {source.ref}（{state_val}）包含此欄位",
+                ))
+                continue
+            if field not in doc_fields:
+                doc_fields.add(field)
+                changed = True
+            add_basis(FieldBasis(
+                field=field,
+                category="document",
+                source_kind=BasisSourceKind.REGISTERED_SOURCE,
+                evidence_ref=evidence_ref,
+                rationale=f"已登記來源 {source.ref}（{state_val}）包含此欄位",
+            ))
+
+    for raw_op in source.operations:
+        if not isinstance(raw_op, str) or not raw_op.strip():
+            continue
+        op = raw_op.strip()
+        if op == "*" or op in COMMON_FIELDS:
+            continue
+        if op in doc_fields:
+            doc_fields.discard(op)
+            live_fields.add(op)
+            add_conflict(
+                op,
+                "CONFLICTING_CATEGORY",
+                tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == op)})),
+                "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
+            )
+            changed = True
+        elif op not in live_fields:
+            live_fields.add(op)
+            changed = True
+        add_basis(FieldBasis(
+            field=op,
+            category="live",
+            source_kind=BasisSourceKind.REGISTERED_SOURCE,
+            evidence_ref=evidence_ref,
+            rationale=f"已登記來源 {source.ref} 宣告操作責任",
+        ))
+
+    if not changed:
+        return None
+    if new_version == config.version:
+        raise ValueError("更新草案後必須建立新版本")
+
+    normalized_basis: list[FieldBasis] = []
+    seen_norm: set[FieldBasis] = set()
+    for b in basis_list:
+        entry = replace(b, category="live") if b.field in live_fields and b.category != "live" else b
+        if entry not in seen_norm:
+            seen_norm.add(entry)
+            normalized_basis.append(entry)
+
+    sorted_docs = tuple(sorted(doc_fields))
+    sorted_live = tuple(sorted(live_fields))
+    return VerticalConfig(
+        name=config.name,
+        version=new_version,
+        clarification_fields=tuple(sorted(doc_fields | live_fields)),
+        document_fields=sorted_docs,
+        live_fields=sorted_live,
+        owner_scope=config.owner_scope,
+        status=VerticalStatus.DRAFT,
+        capacity_model=config.capacity_model,
+        basis=tuple(normalized_basis),
+        conflicts=tuple(conflicts),
+        promotion_requires_review=True,
+    )
+
+
 def build_platform_promotion_proposal(config: VerticalConfig) -> dict[str, Any]:
-    """產生去識別化的平台共用設定審查提案，不包含任何商家或來源私密資訊。"""
+    """產生去識別化的平台共用設定審查提案，僅保留可信共用詞彙或匿名代號。"""
     if not isinstance(config, VerticalConfig):
         raise ValueError("需要業態設定物件")
     if config.is_builtin:
         raise ValueError("內建業態已屬於全平台共用設定")
+
+    redacted_attributes = ["vertical_key"]
+    if _CANONICAL_VERSION_RE.fullmatch(config.version):
+        source_version = config.version
+    else:
+        source_version = "REDACTED_VERSION"
+        redacted_attributes.append("source_version")
+
+    field_map: dict[str, str] = {}
+    doc_idx = 0
+    for field in sorted(config.document_fields):
+        if field in TRUSTED_SHARED_FIELDS:
+            field_map[field] = field
+        else:
+            doc_idx += 1
+            field_map[field] = f"custom_document_field_{doc_idx}"
+    live_idx = 0
+    for field in sorted(config.live_fields):
+        if field in TRUSTED_SHARED_FIELDS:
+            field_map[field] = field
+        else:
+            live_idx += 1
+            field_map[field] = f"custom_live_field_{live_idx}"
+    if doc_idx or live_idx:
+        redacted_attributes.append("custom_fields")
+
+    sanitized_docs = sorted(field_map[f] for f in config.document_fields)
+    sanitized_live = sorted(field_map[f] for f in config.live_fields)
+    sanitized_clar = sorted(set(sanitized_docs) | set(sanitized_live))
     summary: list[dict[str, Any]] = []
-    for field in config.clarification_fields:
+    for field in sorted(config.clarification_fields):
         matching = [b for b in config.basis if b.field == field]
         summary.append({
-            "field": field,
+            "field": field_map[field],
             "category": "live" if field in config.live_fields else "document",
             "source_kinds": sorted({b.source_kind.value for b in matching}),
         })
     return {
-        "vertical_key": config.name,
-        "source_version": config.version,
-        "clarification_fields": list(config.clarification_fields),
-        "document_fields": list(config.document_fields),
-        "live_fields": list(config.live_fields),
+        "vertical_key": "REDACTED_CUSTOM_VERTICAL",
+        "source_version": source_version,
+        "clarification_fields": sanitized_clar,
+        "document_fields": sanitized_docs,
+        "live_fields": sanitized_live,
         "capacity_model": config.capacity_model,
         "basis_summary": summary,
+        "redacted_attributes": redacted_attributes,
         "requires_platform_review": True,
         "platform_approved": False,
         "sanitized": True,

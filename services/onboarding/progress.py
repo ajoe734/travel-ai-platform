@@ -9,6 +9,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
+from typing import Sequence
 
 from connectors.types import (
     AuthorizationState, CapabilityDescriptor, MerchantConsentState,
@@ -89,6 +90,7 @@ class Source:
     operations: tuple[str, ...] = ()  # 由來源責任契約提供，不能從文件內容推論
     capability: CapabilityObservation | None = None
     reason: str | None = None
+    vertical: str | None = None
 
     def __post_init__(self):
         _text(self.ref, self.version, self.observed_at, self.applies_to)
@@ -100,6 +102,10 @@ class Source:
         _names(self.operations)
         if self.reason is not None:
             _text(self.reason)
+        if self.vertical is not None:
+            _text(self.vertical)
+            if self.vertical.strip() != self.vertical or self.vertical == "*":
+                raise ValueError("來源業態名稱不合法")
         if self.capability is not None and not isinstance(self.capability, CapabilityObservation):
             raise ValueError("能力觀察格式錯誤")
 
@@ -172,6 +178,8 @@ class Progress:
         for s in self.sources:
             if s.scope != self.scope or s.applies_to != self.applies_to:
                 raise ValueError("來源不適用於目前商家或工作範圍")
+            if s.vertical is not None and s.vertical not in self.services:
+                raise ValueError("來源業態不適用於目前服務")
         _names(tuple(s.ref for s in self.sources))
         for pairs in (self.confirmations, self.selections):
             if not isinstance(pairs, tuple) or any(not isinstance(pair, tuple) for pair in pairs):
@@ -203,7 +211,7 @@ class Progress:
                 grouped.setdefault(conflict.field, []).append(conflict)
         return {k: tuple(v) for k, v in grouped.items()}
 
-    def update_vertical(self, config: VerticalConfig) -> Progress:
+    def update_vertical(self, config: VerticalConfig, *, add_work: Sequence[str] = ()) -> Progress:
         if not isinstance(config, VerticalConfig) or config.is_builtin:
             raise ValueError("需要有效的自訂業態設定")
         if config.owner_scope != self.scope or config.name not in self.services:
@@ -211,7 +219,8 @@ class Progress:
         updated = tuple(config if vc.name == config.name else vc for vc in self.vertical_configs)
         if all(vc.name != config.name for vc in updated):
             updated = (*updated, config)
-        return replace(self, vertical_configs=updated)
+        new_work = tuple(dict.fromkeys((*self.work, *add_work))) if add_work else self.work
+        return replace(self, vertical_configs=updated, work=new_work)
 
     def advance(self) -> Progress:
         """移動導入畫面，允許略過缺項；不代表授權或正式完成。"""
@@ -297,6 +306,9 @@ class Progress:
 
     def snapshot(self) -> str:
         payload = asdict(self)
+        for item in payload["sources"]:
+            if item.get("vertical") is None:
+                item.pop("vertical", None)
         if not self.vertical_configs:
             payload.pop("vertical_configs", None)
         else:

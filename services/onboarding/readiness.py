@@ -6,6 +6,7 @@ from connectors.types import ConnectorMode, SideEffect
 from .progress import CapabilityObservation, ReadState
 from .verticals import (
     BUILTIN_VERTICALS,
+    COMMON_FIELDS,
     SUPPORTED_CAPACITY_MODELS,
     TRANSACTION_FIELDS,
     VerticalStatus,
@@ -35,44 +36,86 @@ OPERATIONS = {
 _NO_STORE_BINDING_ATTRIBUTE = object()
 
 
-def _vertical_transaction_gaps(progress, field, descriptor=None):
-    """自訂業態未完成容量模型對應、確認或衝突解決時，封鎖交易相關操作。"""
+def _vertical_allowed_models(service_name, config_by_name, field):
+    allowed = set()
+    cfg = config_by_name.get(service_name)
+    if cfg is None or cfg.capacity_model not in SUPPORTED_CAPACITY_MODELS:
+        return allowed
+    allowed.add(cfg.capacity_model)
+    if service_name == "lodging":
+        allowed.add("MULTI_ROOM_NIGHT")
+    elif service_name == "experience":
+        allowed.add("TIMESLOT_SHARED")
+    elif cfg.capacity_model == "TICKET_RESERVATION" and field in ("issuance", "redemption"):
+        allowed.add("TICKET_USE")
+    return allowed
+
+
+def _resolve_target_vertical(progress, field, *, source=None, vertical=None):
+    if vertical is not None and (not isinstance(vertical, str) or vertical not in progress.services):
+        raise ValueError("指定業態不屬於此工作")
+    config_by_name = {
+        svc: BUILTIN_VERTICALS[svc] for svc in progress.services if svc in BUILTIN_VERTICALS
+    }
+    for vc in getattr(progress, "vertical_configs", ()):
+        config_by_name[vc.name] = vc
+    if field in COMMON_FIELDS:
+        candidates = tuple(progress.services)
+    else:
+        matched = tuple(
+            svc for svc in progress.services
+            if svc in config_by_name and field in config_by_name[svc].clarification_fields
+        )
+        candidates = matched if matched else tuple(progress.services)
+    source_vertical = getattr(source, "vertical", None)
+    if source_vertical is not None and vertical is not None and source_vertical != vertical:
+        return None, candidates, ["WRONG_VERTICAL_BINDING"], config_by_name
+    explicit = vertical if vertical is not None else source_vertical
+    if explicit is not None:
+        if explicit not in candidates:
+            return None, candidates, ["WRONG_VERTICAL_BINDING"], config_by_name
+        return explicit, (explicit,), [], config_by_name
+    if len(candidates) == 1:
+        return candidates[0], candidates, [], config_by_name
+    return None, candidates, [], config_by_name
+
+
+def _vertical_transaction_gaps(progress, field, descriptor=None, *, source=None, vertical=None):
+    """自訂業態未完成容量模型對應、確認、衝突解決或混合業態綁定時，封鎖交易相關操作。"""
     custom = getattr(progress, "vertical_configs", ())
-    if not custom:
+    if not custom and vertical is None and getattr(source, "vertical", None) is None:
         return []
     custom_live = getattr(progress, "custom_live_fields", frozenset())
     if field not in TRANSACTION_FIELDS and field not in custom_live:
         return []
-    gaps = []
-    for vc in custom:
+    target, candidates, binding_gaps, config_by_name = _resolve_target_vertical(
+        progress, field, source=source, vertical=vertical
+    )
+    gaps = list(binding_gaps)
+    for svc in candidates:
+        vc = config_by_name.get(svc)
+        if vc is None or vc.is_builtin:
+            continue
         if vc.capacity_model not in SUPPORTED_CAPACITY_MODELS and "MISSING_CAPACITY_MODEL" not in gaps:
             gaps.append("MISSING_CAPACITY_MODEL")
         if vc.status != VerticalStatus.CONFIRMED and "UNCONFIRMED_VERTICAL_CONFIG" not in gaps:
             gaps.append("UNCONFIRMED_VERTICAL_CONFIG")
         if vc.conflicts and "UNRESOLVED_VERTICAL_CONFLICT" not in gaps:
             gaps.append("UNRESOLVED_VERTICAL_CONFLICT")
-    if descriptor is not None and "MISSING_CAPACITY_MODEL" not in gaps:
+    if target is None and "WRONG_VERTICAL_BINDING" not in gaps and field not in ("payment", "refund"):
+        gaps.append("MISSING_VERTICAL_BINDING")
+    if descriptor is not None:
         if field in ("payment", "refund"):
-            if descriptor.inventory_model != "PAYMENT":
+            if "MISSING_CAPACITY_MODEL" not in gaps and descriptor.inventory_model != "PAYMENT":
                 gaps.append("WRONG_INVENTORY")
-        else:
-            allowed_models = set()
-            for vc in custom:
-                if vc.capacity_model in SUPPORTED_CAPACITY_MODELS:
-                    allowed_models.add(vc.capacity_model)
-                    if vc.capacity_model == "TICKET_RESERVATION" and field in ("issuance", "redemption"):
-                        allowed_models.add("TICKET_USE")
-            for service_name in progress.services:
-                builtin = BUILTIN_VERTICALS.get(service_name)
-                if builtin and builtin.capacity_model:
-                    allowed_models.add(builtin.capacity_model)
-                    if service_name == "lodging":
-                        allowed_models.add("MULTI_ROOM_NIGHT")
-                    elif service_name == "experience":
-                        allowed_models.add("TIMESLOT_SHARED")
-                    elif service_name == "ticket" and field in ("issuance", "redemption"):
-                        allowed_models.add("TICKET_USE")
-            if descriptor.inventory_model not in allowed_models:
+        elif target is not None:
+            if "MISSING_CAPACITY_MODEL" not in gaps:
+                allowed = _vertical_allowed_models(target, config_by_name, field)
+                if descriptor.inventory_model not in allowed:
+                    gaps.append("WRONG_INVENTORY")
+        elif "MISSING_CAPACITY_MODEL" not in gaps:
+            union_allowed = set().union(*(_vertical_allowed_models(svc, config_by_name, field) for svc in candidates))
+            if descriptor.inventory_model not in union_allowed:
                 gaps.append("WRONG_INVENTORY")
     return gaps
 
@@ -84,6 +127,8 @@ def _vertical_next_step(vertical_gaps):
         return "RESOLVE_VERTICAL_CONFLICTS"
     if "UNCONFIRMED_VERTICAL_CONFIG" in vertical_gaps:
         return "CONFIRM_VERTICAL_CONFIG"
+    if "WRONG_VERTICAL_BINDING" in vertical_gaps or "MISSING_VERTICAL_BINDING" in vertical_gaps:
+        return "BIND_VERTICAL_SERVICE"
     return None
 
 
@@ -93,12 +138,13 @@ def _extend_unique(target, extra):
             target.append(item)
 
 
-def inspect_unmapped_live_field(progress, field):
+def inspect_unmapped_live_field(progress, field, *, vertical=None):
     """自訂即時／交易欄位尚未對應正式操作契約時，維持封鎖並列出缺件。"""
     if field not in progress.work or field in OPERATIONS:
         raise ValueError("此欄位不屬於未對應的即時操作")
     ref = progress.operation_source(field)
-    gaps = list(_vertical_transaction_gaps(progress, field, None))
+    source = next((s for s in progress.sources if s.ref == ref), None) if ref else None
+    gaps = list(_vertical_transaction_gaps(progress, field, None, source=source, vertical=vertical))
     _extend_unique(gaps, ["UNMAPPED_OPERATION"])
     if not ref:
         _extend_unique(gaps, ["CONFLICT" if field in progress.conflicts else "NO_SOURCE"])
@@ -118,11 +164,12 @@ def inspect_unmapped_live_field(progress, field):
     )
 
 
-def inspect_operation(progress, field, operation, connector, now):
+def inspect_operation(progress, field, operation, connector, now, *, vertical=None):
     if field not in progress.work or operation not in OPERATIONS.get(field, ()):
         raise ValueError("操作不屬於此工作")
     ref = progress.operation_source(field)
-    vertical_gaps = _vertical_transaction_gaps(progress, field, None)
+    source = next((s for s in progress.sources if s.ref == ref), None) if ref else None
+    vertical_gaps = _vertical_transaction_gaps(progress, field, None, source=source, vertical=vertical)
     v_next_step = _vertical_next_step(vertical_gaps)
     # `Scope.merchant_id` is the onboarding store boundary.  Keep it in the
     # inspected value rather than letting a same-tenant account be silently
@@ -137,7 +184,6 @@ def inspect_operation(progress, field, operation, connector, now):
         result.update(gaps=gaps,
                       next_step=v_next_step or ("SELECT_SOURCE" if field in progress.conflicts else "CONNECT"))
         return result
-    source = next(s for s in progress.sources if s.ref == ref)
     result["source_version"] = source.version
     gaps = result["gaps"]
     provider_status = getattr(connector, "provider_status", None)
@@ -196,7 +242,8 @@ def inspect_operation(progress, field, operation, connector, now):
         gaps.append("WRONG_OPERATION")
     if field == "room_availability" and descriptor.inventory_model != "ROOM_NIGHT":
         gaps.append("WRONG_INVENTORY")
-    _extend_unique(gaps, _vertical_transaction_gaps(progress, field, descriptor))
+    _extend_unique(gaps, _vertical_transaction_gaps(progress, field, descriptor, source=source, vertical=vertical))
+    v_next_step = _vertical_next_step(gaps)
     proof = descriptor.verification
     if (not proof or account.environment not in ("test", "sandbox")
             or proof.production_enabled or not (proof.sandbox_evidence or "").strip()

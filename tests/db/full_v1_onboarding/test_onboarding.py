@@ -276,6 +276,9 @@ def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
         draft_view = api.resume(ctx, "OTA")
         vc_a_dict = draft_view["verticals"]["diving_school"]
         assert vc_a_dict["version"] == "v1"
+        assert {"faq", "policy", "booking", "payment", "refund", "equipment", "instructor"} <= {
+            b["field"] for b in vc_a_dict["basis"]
+        }
         assert {r["value"] for r in draft_view["answers"]} == {"含教學裝備"}
         op_draft = draft_view["operations"]["booking.create"]
         assert "MISSING_CAPACITY_MODEL" in op_draft["gaps"]
@@ -292,6 +295,8 @@ def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
         proposal = api.export_platform_promotion_proposal(ctx, "OTA", "diving_school")
         assert proposal["requires_platform_review"] is True
         assert proposal["sanitized"] is True
+        assert proposal["vertical_key"] == "REDACTED_CUSTOM_VERTICAL"
+        assert "diving_school" not in str(proposal)
         assert a["store"] not in str(proposal) and a["account"] not in str(proposal)
         assert "merchant_description" not in str(proposal)
 
