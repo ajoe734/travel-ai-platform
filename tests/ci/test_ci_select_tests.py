@@ -364,6 +364,7 @@ def reader(repo, body, head="import glob, importlib, os, subprocess, sys\nfrom p
     'walker = Path(".").rglob; assert list(walker("*.md"))',
     'assert [list(names) for names in map(os.listdir, ["docs"])]',
     'import pkgutil; assert not list(pkgutil.walk_packages(["."]))',
+    'from shutil import make_archive as pack; pack("/tmp/x", "tar", ".")',
 ])
 def test_listing_from_the_root_or_an_unknown_start_is_always_selected(repo, body):
     reader(repo, body)
@@ -374,7 +375,7 @@ def test_listing_from_the_root_or_an_unknown_start_is_always_selected(repo, body
 def test_enumerator_taken_by_name_is_always_selected(repo):
     reader(repo, 'assert list(getattr(Path("."), "rglob")("*.md"))')
     assert repo.chosen("docs/guide.md") == {"test_reader.py"}
-    assert "以 getattr 取得列舉或載入函式" in repo.plan()["tests"]["tests/test_reader.py"][-1]
+    assert "以名稱取得列舉或載入函式" in repo.plan()["tests"]["tests/test_reader.py"][-1]
 
 
 def test_module_or_variable_sharing_an_enumerator_name_is_not_a_listing(repo):
@@ -573,6 +574,8 @@ def test_every_reader_is_selected_when_another_test_names_the_file_directly(repo
     'assert importlib.import_module("".join(["hel", "per"])).VALUE',
     'name = "HELPER".lower(); assert pytest.importorskip(name).VALUE',
     'subprocess.run([sys.executable, "-m", "hel{}".format("per")], check=True)',
+    'subprocess.run([sys.executable, "-mpytest", "-phelper"], check=True)',
+    'subprocess.run("pytest -p helper", shell=True, check=True)',
 ])
 def test_constant_module_name_selects_the_importer(repo, body):
     repo.write("helper.py", "VALUE = 1\n")
@@ -598,6 +601,241 @@ def test_module_name_that_cannot_be_resolved_is_always_selected(repo, body):
     repo.base = repo.commit()
     assert repo.chosen("docs/guide.md") == {"test_reader.py"}
     assert "動態載入不明模組" in repo.plan()["tests"]["tests/test_reader.py"][-1]
+
+
+HELPER = "VALUE = {}\nif __name__ == '__main__':\n    assert VALUE == 1\n"
+HIDDEN = {}  # {寫法: (編號, 變更檔)}，由 hidden_cases 登記
+
+
+def hidden_cases(changed, bodies):
+    """登記一組只能由寫法看出引用的讀取者。changed 是它在執行時才會用到的檔案。"""
+    for body in bodies:
+        HIDDEN[body] = len(HIDDEN), changed
+    return pytest.mark.parametrize("body", bodies)
+
+
+@pytest.fixture(scope="module")
+def hidden(tmp_path_factory):
+    """把 HIDDEN 每個寫法寫成一個測試檔，用 pytest 實際執行，再依序只變更 helper.py 與 docs/guide.md 各選一次。
+
+    helper.py 已有 test_util.py 直接引用，docs/ 在隔離區，都不會因為查不到引用而擴測，漏選就沒有補救。
+    回傳 {寫法: 選案理由}，漏選時是空清單。每個寫法都先確認變更前通過、變更後失敗，才算真的有引用。
+    執行期才知道的名稱由環境變數傳入。
+    """
+    repo = Repo(tmp_path_factory.mktemp("hidden"))
+    repo.write("helper.py", HELPER.format(1))
+    repo.write("runner.py", "def run(module, name):\n    return getattr(module, name)()\n\n"
+                            "def every(module):\n    return [value() for name, value in vars(module).items() if name[:5] == 'test_']\n")
+    repo.write("scripts/module.sh", 'python3 -m "$1"\n')
+    repo.write("scripts/code.sh", """python3 -c "assert __import__('hel' + 'per').VALUE == 1"\n""")
+    repo.write("packer.py", "def pack(archive, name):\n    archive.add(name)\n")
+    repo.write("tests/test_util.py", "def test_late():\n    import helper\n    assert helper.VALUE == 1\n")
+    paths = {body: f"tests/test_hidden_{number}.py" for body, (number, _) in HIDDEN.items()}
+    for body, path in paths.items():
+        repo.write(path, "import importlib, io, operator, os, pkgutil, subprocess, sys, tarfile\n"
+                         f"from pathlib import Path\n\ndef test_hidden():\n    {body}\n")
+
+    def outcomes(word):
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-v", "--tb=short", *paths.values()],
+            cwd=repo.root, capture_output=True, text=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "MODULE": "helper", "CASE": "test_late", "FOLDER": "docs",
+                 "CODE": "import helper; assert helper.VALUE == 1"})
+        wrong = [body for body, path in paths.items() if f"{path}::test_hidden {word}" not in result.stdout]
+        assert not wrong, f"不是 {word}：{wrong}\n{result.stdout[-6000:]}{result.stderr[-2000:]}"
+
+    repo.base = repo.commit()
+    outcomes("PASSED")
+    plans = {}
+    for changed, text in [("helper.py", HELPER.format(222)), ("docs/guide.md", "changed text\n")]:
+        base = repo.git("rev-parse", "HEAD")
+        repo.write(changed, text)
+        repo.commit()
+        plans[changed] = repo.plan(base)
+        assert plans[changed]["mode"] == "selected", plans[changed]["full_reasons"]
+    outcomes("FAILED")
+    return {body: plans[changed]["tests"].get(paths[body], []) for body, (_, changed) in HIDDEN.items()}
+
+
+@hidden_cases("helper.py", [
+    'subprocess.run([sys.executable, "-mhelper"], check=True)',
+    'subprocess.run([sys.executable, "-Bmhelper"], check=True)',
+    'subprocess.run([sys.executable, "-Bm", "helper"], check=True)',
+    'subprocess.run([sys.executable, "-mhel" + "per"], check=True)',
+    'subprocess.run([sys.executable, "-m" + "helper"], check=True)',
+    'subprocess.run(f"{sys.executable} -mhelper", shell=True, check=True)',
+    'subprocess.run(f"{sys.executable} -Bm helper", shell=True, check=True)',
+    """subprocess.run(f"{sys.executable} -m 'helper'", shell=True, check=True)""",
+    'assert os.system(sys.executable + " -mhelper") == 0',
+    'assert os.system("cd . && python3 -Bsmhelper") == 0',
+    'assert os.spawnl(os.P_WAIT, sys.executable, "python", "-mhelper") == 0',
+])
+def test_module_run_with_the_switch_and_name_joined(hidden, body):
+    assert [reason.partition(" -> ")[2] for reason in hidden[body]] == ["helper.py"]
+
+
+@hidden_cases("helper.py", [
+    'name = os.environ["MODULE"]; subprocess.run([sys.executable, "-m", name], check=True)',
+    'name = os.environ["MODULE"]; subprocess.run([sys.executable, "-m" + name], check=True)',
+    'name = os.environ["MODULE"]; subprocess.run([sys.executable, f"-Bm{name}"], check=True)',
+    'name = os.environ["MODULE"]; subprocess.run(f"{sys.executable} -m {name}", shell=True, check=True)',
+    'name = os.environ["MODULE"]; subprocess.run([sys.executable, "-m", *[name]], check=True)',
+    'name = os.environ["MODULE"]; subprocess.run([sys.executable, "-m"] + [name], check=True)',
+    'cmd = [sys.executable]; cmd.append("-m"); cmd.append(os.environ["MODULE"]); subprocess.run(cmd, check=True)',
+    'subprocess.run((sys.executable + " -m " + os.environ["MODULE"]).split(), check=True)',
+    """subprocess.run('python3 -m "$MODULE"', shell=True, check=True)""",
+    'subprocess.run(["sh", "scripts/module.sh", os.environ["MODULE"]], check=True)',
+])
+def test_module_run_by_an_unknown_name_is_always_selected(hidden, body):
+    assert "動態載入不明模組" in hidden[body][-1]
+
+
+@hidden_cases("helper.py", [
+    'assert pkgutil.resolve_name("helper:VALUE") == 1',
+    'assert pkgutil.resolve_name("helper.VALUE") == 1',
+    'assert pkgutil.resolve_name("helper").VALUE == 1',
+    'assert pkgutil.resolve_name("hel" + "per:VALUE") == 1',
+    'name = "VALUE"; assert pkgutil.resolve_name(f"helper:{name}") == 1',
+    'from pkgutil import resolve_name; assert resolve_name("helper:VALUE") == 1',
+    'from pkgutil import resolve_name as find; assert find("helper:VALUE") == 1',
+    'pkgutil.resolve_name("test_util:test_late")()',
+    'pkgutil.resolve_name("test_util:" + "test_" + "late")()',
+    'name = os.environ["CASE"][5:]; pkgutil.resolve_name(f"test_util:test_{name}")()',
+    'name = os.environ["MODULE"]; assert pkgutil.resolve_name(name).VALUE == 1',
+    'name = os.environ["MODULE"]; assert pkgutil.resolve_name(f"{name}:VALUE") == 1',
+    'assert pkgutil.resolve_name(name="helper:VALUE") == 1',
+    'import pydoc; assert pydoc.locate("hel" + "per.VALUE") == 1',
+    'import pydoc; assert pydoc.locate(os.environ["MODULE"]).VALUE == 1',
+    'from unittest import mock; name = os.environ["MODULE"]; p = mock.patch(name + ".VALUE", 0); p.start(); old = p.temp_original; p.stop(); assert old == 1',
+])
+def test_object_loaded_by_its_full_name(hidden, body):
+    assert hidden[body]
+
+
+def test_object_name_known_only_after_the_colon_follows_the_module(repo):
+    """模組已知時只追那個模組，不必每次都選。"""
+    reader(repo, 'import pkgutil; assert [pkgutil.resolve_name(f"services.orders.late:{name}") for name in ("VALUE",)]')
+    assert repo.chosen("services/orders/late.py") == {"late_test.py", "test_reader.py"}
+    repo.base = repo.commit()
+    assert repo.chosen("docs/guide.md") == set()
+
+
+@hidden_cases("helper.py", [
+    'import test_util; getattr(test_util, "te" + "st_late")()',
+    'import test_util; name = "late"; getattr(test_util, f"test_{name}")()',
+    'import test_util; getattr(test_util, "test_{}".format("late"))()',
+    'import test_util; name = os.environ["CASE"]; getattr(test_util, name)()',
+    'import test_util; name = os.environ["CASE"][5:]; getattr(test_util, "test_" + name)()',
+    'import test_util; [getattr(test_util, name)() for name in ("test_" + "late",)]',
+    'import test_util; get = getattr; get(test_util, "te" + "st_late")()',
+    'import test_util; list(map(getattr, [test_util], ["te" + "st_late"]))[0]()',
+    'import test_util; operator.attrgetter("te" + "st_late")(test_util)()',
+    'import test_util; name = os.environ["CASE"]; operator.attrgetter(name)(test_util)()',
+    'import test_util; operator.methodcaller("te" + "st_late")(test_util)',
+    'import test_util; test_util.__getattribute__("te" + "st_late")()',
+    'import test_util; import runner; runner.run(test_util, "te" + "st_late")',
+    'import test_util; import runner; runner.run(test_util, os.environ["CASE"])',
+    'import test_util; import runner; runner.every(test_util)',
+    'from tests import test_util as util; getattr(util, os.environ["CASE"])()',
+    'getattr(importlib.import_module("test_util"), os.environ["CASE"])()',
+    'subprocess.run([sys.executable, "-c", "import sys; sys.path[:0] = [\'tests\']; import test_util; test_util.test_late()"], check=True)',
+])
+def test_test_function_taken_by_a_computed_name(hidden, body):
+    assert hidden[body]
+
+
+def test_known_attribute_name_does_not_reach_other_test_functions(repo):
+    """取得的名稱算得出來且不是測試函式時，不必承擔那個檔案其他測試的依賴。"""
+    repo.write("tests/test_util.py", "def build():\n    return 1\n\ndef test_late():\n"
+                                     "    from services.orders.late import VALUE\n    assert VALUE\n")
+    reader(repo, 'import test_util; assert getattr(test_util, "bui" + "ld")()')
+    assert repo.chosen("services/orders/late.py") == {"late_test.py", "test_util.py"}
+
+
+@pytest.mark.parametrize("body", [
+    'assert list(getattr(Path("."), "rg" + "lob")("*.md"))',
+    'assert [getattr(os, name)(".") for name in ("listdir",)]',
+    'assert [getattr(Path("."), name)("*.md") for name in ("rglob",)]',
+    'assert vars(os)["list" + "dir"](".")',
+])
+def test_enumerator_taken_by_a_computed_name_is_always_selected(repo, body):
+    reader(repo, body)
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+
+
+ARCHIVE = ('with tarfile.open(fileobj=io.BytesIO(), mode="w") as t: {}; '
+           'assert sum(m.size for m in t.getmembers()) == 7 + len("會被測試讀取\\n".encode())')
+
+
+@hidden_cases("docs/guide.md", [ARCHIVE.format(add) for add in (
+    't.add("docs")',
+    't.add(name="docs")',
+    't.add("do" + "cs")',
+    't.add("./docs/")',
+    't.add(str(Path("docs")))',
+    't.add(Path(__file__).parents[1] / "docs")',
+    '[t.add(name) for name in ("docs",)]',
+    'add = t.add; add("docs")',
+    'list(map(t.add, ["docs"]))',
+    'os.chdir("docs"); t.add("."); os.chdir("..")',
+    'import packer; packer.pack(t, "docs")',
+    'import packer; packer.pack(t, os.environ["FOLDER"])',
+    't.add(arcname="x", name="docs")',
+    'tarfile.TarFile.add(t, "docs")',
+)])
+def test_directory_added_to_an_archive_selects_the_reader(hidden, body):
+    assert hidden[body]
+
+
+def test_archive_of_a_known_directory_selects_only_for_that_directory(repo):
+    reader(repo, 'import io, tarfile; tarfile.open(fileobj=io.BytesIO(), mode="w").add("docs"); seen = set(); seen.add')
+    repo.write("tests/test_packed.py", "import io, tarfile\n\ndef test_packed(tmp_path):\n"
+                                       "    tarfile.open(fileobj=io.BytesIO(), mode='w').add(tmp_path / 'x')\n")
+    repo.base = repo.commit()
+    assert repo.chosen("db/migrations/0001_base.up.sql") == {"test_migrations.py", "test_reader.py"}
+
+
+@hidden_cases("helper.py", [
+    'assert eval("__import__(\'hel\' + \'per\').VALUE") == 1',
+    'code = "__import__(\'hel\' + \'per\').VALUE"; assert eval(code) == 1',
+    'name = os.environ["MODULE"]; assert eval("__import__(name).VALUE") == 1',
+    'name = os.environ["MODULE"]; assert eval(f"__import__({name!r}).VALUE") == 1',
+    'space = {}; exec("import hel" + "per as h", space); assert space["h"].VALUE == 1',
+    'space = {}; name = os.environ["MODULE"]; exec("import " + name + " as h", space); assert space["h"].VALUE == 1',
+    'space = {}; exec(compile("import hel" + "per as h", "x", "exec"), space); assert space["h"].VALUE == 1',
+    'run = eval; assert run("__import__(\'hel\' + \'per\').VALUE") == 1',
+    'import builtins; assert builtins.eval("__import__(\'hel\' + \'per\').VALUE") == 1',
+    'import builtins; assert getattr(builtins, "ev" + "al")("__import__(\'hel\' + \'per\').VALUE") == 1',
+    'import test_util; eval("test_" + "util.test_" + "late()")',
+    """subprocess.run([sys.executable, "-c", "assert __import__('hel' + 'per').VALUE == 1"], check=True)""",
+    """subprocess.run([sys.executable, "-c", "import importlib as i; assert i.import_module('hel' + 'per').VALUE == 1"], check=True)""",
+    """subprocess.run([sys.executable, "-c", "eval(\\"__import__('hel' + 'per').VALUE == 1 or 1 / 0\\")"], check=True)""",
+    """subprocess.run(sys.executable + ''' -c "assert __import__('hel' + 'per').VALUE == 1"''', shell=True, check=True)""",
+    """name = os.environ["MODULE"]; subprocess.run([sys.executable, "-c", f"import {name} as h; assert h.VALUE == 1"], check=True)""",
+    """name = os.environ["MODULE"]; subprocess.run([sys.executable, "-c", f"from {name} import VALUE; assert VALUE == 1"], check=True)""",
+    'subprocess.run([sys.executable, "-c", os.environ["CODE"]], check=True)',
+    """subprocess.run('python3 -c "$CODE"', shell=True, check=True)""",
+    'subprocess.run(["sh", "scripts/code.sh"], check=True)',
+])
+def test_code_run_from_a_string_selects_the_caller(hidden, body):
+    assert hidden[body]
+
+
+@pytest.mark.parametrize("body", [
+    'seen = set(); [seen.add(name) for name in sys.argv]; add = seen.add; add(1)',
+    'import re; assert re.compile("x") and "evaluate (x) from the list"',
+    'assert [getattr(self, name) for self, name in [(1, "real")]]',
+    'subprocess.run(["git", "commit", "-m", os.environ["CASE"]])',
+    'subprocess.run(f"git commit -m {os.environ[\'CASE\']}", shell=True)',
+    'assert [flag for flag in ("--http_port", "-m") if flag in sys.argv]',
+    'import argparse; argparse.ArgumentParser().add_argument("-m", dest=os.sep)',
+    'subprocess.run(["git", "add", "."])',
+    'subprocess.run([sys.executable, "-c", "print(1)"])',
+])
+def test_similar_names_are_not_treated_as_dynamic(repo, body):
+    """集合的 add、git 的 -m 等同名寫法不得變成每次都選，否則快速檢查沒有意義。"""
+    reader(repo, body)
+    assert repo.chosen("docs/guide.md") == set()
 
 
 @pytest.mark.parametrize("base", ["f" * 40, "no-such-branch", "", "--output=x"])
