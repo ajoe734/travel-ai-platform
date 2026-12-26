@@ -325,8 +325,7 @@ def launch_improvement_work(
             objective=objective,
             completion_contract_version="improvement-v1",
             completion_conditions=[
-                {"condition_id": "execution_verified", "required": True, "satisfied": False},
-                {"condition_id": "observation_recorded", "required": False, "satisfied": False},
+                {"condition_id": "execution_verified", "description": "各分項具有已驗證的執行證據", "satisfied": False},
             ],
             principal=principal,
             status="RUNNING",
@@ -597,20 +596,7 @@ def launch_improvement_work(
                 work_id=work_id,
                 expected_revision=work["revision"],
                 new_status="WAITING_DECISION",
-                waiting_decision={
-                    "decision_id": decision["id"],
-                    "decision_revision": decision["revision"],
-                    "reason": decision_reason,
-                    "requested_role": "EMPLOYEE",
-                    "expires_at": expires_at,
-                    "prepared_summary": {
-                        "proposal_id": proposal["id"],
-                        "proposal_revision": proposal["revision"],
-                        "missing_material_count": len(missing_material),
-                        "cost_impact": cost_impact,
-                        "shared_resource_impact": shared_resource_impact,
-                    },
-                },
+                waiting_decision={"decision_ref": {"tenant_id": tenant_id, "id": decision["id"]}},
             )
             work_repository.append_work_event(
                 conn,
@@ -622,6 +608,13 @@ def launch_improvement_work(
                     "proposal_id": proposal["id"],
                     "decision_id": decision["id"],
                     "reason": decision_reason,
+                    "decision_revision": decision["revision"],
+                    "requested_role": "EMPLOYEE",
+                    "expires_at": expires_at,
+                    "proposal_revision": proposal["revision"],
+                    "missing_material_count": len(missing_material),
+                    "cost_impact": cost_impact,
+                    "shared_resource_impact": shared_resource_impact,
                 },
                 occurred_at=now,
             )

@@ -4,6 +4,13 @@
 
 本模組只在既有 `services/insights/`、`db/repository/insight_repository.py`、`specs/full_v1/improvement/`、`tests/full_v1/improvement/`、`tests/db/full_v1_improvement/` 內擴充，未修改 migration 或既有 `_result_hash`、`observation_window` 及 `DEV-1`～`DEV-17` 契約。
 
+## 工作台接回 v1.1
+
+基線 `25f64f29`。改善工作沿用 Work 的 `completion_conditions` 檢驗分項執行證據，
+成效由獨立觀察期記錄，執行完成不能推論成效。等待決定時以 `waiting_decision.decision_ref`
+指向同店決策，原因、版本與成本摘要留在 `improvement.decision_requested` 事件。
+直接授權綁定目前工作版本，需核准時則綁定經過等待與核准兩次異動後的執行版本。
+
 ## 接回邊界與模組
 
 | 模組 | 職責 | 主要入口 |

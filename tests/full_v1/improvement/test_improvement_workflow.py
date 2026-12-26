@@ -656,14 +656,19 @@ def test_refund_and_snapshot_gaps_survive_dedupe_in_both_source_orders():
 
 @pytest.mark.parametrize("commercial", (False, True))
 def test_improvement_card_binds_the_revision_after_waiting_and_approval(monkeypatch, commercial):
+    from uuid import uuid4
+
     from services.insights import StoreImprovementAuthority, workflow
+    from services.workbench.repository import _work_to_wire
+    from services.workbench.schema_validation import validate_work
 
     db = MagicMock()
     db.execute.return_value.fetchone.return_value = (4,)
     authority = StoreImprovementAuthority()
     auth = Mock()
     auth.try_issue_policy_covered_authorization.return_value = None
-    auth.create_decision.return_value = (dict(id="decision", revision=1), "nonce")
+    store, case, decision = str(uuid4()), str(uuid4()), str(uuid4())
+    auth.create_decision.return_value = (dict(id=decision, revision=1), "nonce")
     monkeypatch.setattr(workflow.repo, "lock_launch_idempotency", Mock(return_value=None))
     monkeypatch.setattr(workflow.repo, "record_launch_idempotency", Mock())
     monkeypatch.setattr(workflow.repo, "verify_proposal_evidence_refs", Mock())
@@ -673,13 +678,13 @@ def test_improvement_card_binds_the_revision_after_waiting_and_approval(monkeypa
     monkeypatch.setattr(workflow.work_repository, "update_work_status", Mock(return_value=dict(revision=2)))
     svc = InsightService()
     monkeypatch.setattr(svc, "propose_change", Mock(return_value=dict(id="proposal", revision=1)))
-    target = dict(tenant_id="store", id="service")
+    target = dict(tenant_id=store, id=str(uuid4()))
     expiry = "2027-01-01T00:00:00Z"
     result = svc.launch_improvement_work(
-        db, tenant_id="store", case_id="case", business_key="plan", objective="說明上車地點",
+        db, tenant_id=store, case_id=case, business_key="plan", objective="說明上車地點",
         insight_id=None, evidence_refs=[dict(ref="pickup")], hypothesis_refs=[], required_material=[],
         content_diff=dict(description="北門"), cost_impact=dict(estimate="unknown"),
-        shared_resource_impact=dict(guide="共同集合"), principal=dict(actor_kind="AI_AGENT"),
+        shared_resource_impact=dict(guide="共同集合"), principal=dict(actor_kind="AI_AGENT", actor_id=str(uuid4())),
         operation="publication.update", purpose="CONTENT_UPDATE", data_purpose="channel_update",
         target_type="SERVICE", target_id=target, target_revision=1, service_or_policy_version="v1",
         manifest_items=[dict(item_id="route", operation="publication.update", purpose="CONTENT_UPDATE",
@@ -689,7 +694,13 @@ def test_improvement_card_binds_the_revision_after_waiting_and_approval(monkeypa
     payload = auth.create_decision.call_args.kwargs["display_payload"]
     assert payload["work_revision"] == result["work"]["revision"] + 1
     assert payload["owner_revision"] == 4
-    assert authority.current("store", payload["work_id"]["id"], "plan") == payload
+    assert authority.current(store, payload["work_id"]["id"], "plan") == payload
+    created = workflow.work_repository.create_work.call_args.kwargs
+    waiting = workflow.work_repository.update_work_status.call_args.kwargs["waiting_decision"]
+    wire = _work_to_wire(dict(created, id=created["work_id"], revision=2, status="WAITING_DECISION",
+                              waiting_decision=waiting, created_at=expiry, updated_at=expiry))
+    validate_work(wire)
+    assert wire["waiting_decision"]["decision_ref"] == {"tenant_id": store, "id": decision}
     assert not result["execution_tasks"] and result["confirmation_nonce"] == "nonce"
     assert auth.try_issue_policy_covered_authorization.call_count == (0 if commercial else 1)
 
