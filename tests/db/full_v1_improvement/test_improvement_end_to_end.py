@@ -339,6 +339,7 @@ def test_policy_covered_work_vs_commercial_decision_and_idempotency(stores):
         )
         assert first["mode"] == "POLICY_AUTHORIZED"
         assert first["work"]["status"] == "RUNNING"
+        assert auth_source.current(t_a, first["work"]["id"], "imp:pickup-1")["work_revision"] == first["work"]["revision"]
         assert first["authorization"]["grant_refs"]
         assert first["execution_tasks"][0]["authorization_use_id"] == first["authorization_use"]["id"]
 
@@ -371,6 +372,7 @@ def test_policy_covered_work_vs_commercial_decision_and_idempotency(stores):
         assert commercial["decision_reason"] == "COMMERCIAL_COMMITMENT_CHANGE"
         assert commercial["work"]["status"] == "WAITING_DECISION"
         assert commercial["decision"]["status"] == "PENDING"
+        assert commercial["decision"]["display_payload"]["work_revision"] == commercial["work"]["revision"] + 1
         assert commercial["authorization"] is None
         assert commercial["execution_tasks"] == []
         assert commercial["missing_material"] == req_mat
@@ -384,6 +386,7 @@ def test_policy_covered_work_vs_commercial_decision_and_idempotency(stores):
         assert exhausted["mode"] == "REQUIRES_DECISION"
         assert exhausted["decision_reason"] == "OUTSIDE_STANDING_POLICY"
         assert exhausted["work"]["status"] == "WAITING_DECISION"
+        assert exhausted["decision"]["display_payload"]["work_revision"] == exhausted["work"]["revision"] + 1
 
 
 def test_followup_revision_defer_publication_and_effect_review(stores):

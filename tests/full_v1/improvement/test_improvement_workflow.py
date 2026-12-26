@@ -1,6 +1,6 @@
 """Unit tests for source snapshot builders and workflow validation guards."""
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
@@ -652,6 +652,46 @@ def test_refund_and_snapshot_gaps_survive_dedupe_in_both_source_orders():
     assert all(item["coverage"]["complete"] is True for item in clean.values())
     assert all(item["coverage"]["missing_refund_allocations"] == 0 for item in clean.values())
     assert all(item["coverage"]["unreconciled_order_snapshots"] == 0 for item in clean.values())
+
+
+@pytest.mark.parametrize("commercial", (False, True))
+def test_improvement_card_binds_the_revision_after_waiting_and_approval(monkeypatch, commercial):
+    from services.insights import StoreImprovementAuthority, workflow
+
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = (4,)
+    authority = StoreImprovementAuthority()
+    auth = Mock()
+    auth.try_issue_policy_covered_authorization.return_value = None
+    auth.create_decision.return_value = (dict(id="decision", revision=1), "nonce")
+    monkeypatch.setattr(workflow.repo, "lock_launch_idempotency", Mock(return_value=None))
+    monkeypatch.setattr(workflow.repo, "record_launch_idempotency", Mock())
+    monkeypatch.setattr(workflow.repo, "verify_proposal_evidence_refs", Mock())
+    for method in ("create_work_plan", "create_work_context", "append_work_event"):
+        monkeypatch.setattr(workflow.work_repository, method, Mock())
+    monkeypatch.setattr(workflow.work_repository, "create_work", Mock(return_value=dict(revision=1)))
+    monkeypatch.setattr(workflow.work_repository, "update_work_status", Mock(return_value=dict(revision=2)))
+    svc = InsightService()
+    monkeypatch.setattr(svc, "propose_change", Mock(return_value=dict(id="proposal", revision=1)))
+    target = dict(tenant_id="store", id="service")
+    expiry = "2027-01-01T00:00:00Z"
+    result = svc.launch_improvement_work(
+        db, tenant_id="store", case_id="case", business_key="plan", objective="說明上車地點",
+        insight_id=None, evidence_refs=[dict(ref="pickup")], hypothesis_refs=[], required_material=[],
+        content_diff=dict(description="北門"), cost_impact=dict(estimate="unknown"),
+        shared_resource_impact=dict(guide="共同集合"), principal=dict(actor_kind="AI_AGENT"),
+        operation="publication.update", purpose="CONTENT_UPDATE", data_purpose="channel_update",
+        target_type="SERVICE", target_id=target, target_revision=1, service_or_policy_version="v1",
+        manifest_items=[dict(item_id="route", operation="publication.update", purpose="CONTENT_UPDATE",
+            resource_ref=target, resource_revision=1, expires_at=expiry)],
+        expires_at=expiry, now="2026-12-01T00:00:00Z", customer_impact="提醒集合地點",
+        commercial_commitment_change=commercial, authorization_service=auth, authority=authority)
+    payload = auth.create_decision.call_args.kwargs["display_payload"]
+    assert payload["work_revision"] == result["work"]["revision"] + 1
+    assert payload["owner_revision"] == 4
+    assert authority.current("store", payload["work_id"]["id"], "plan") == payload
+    assert not result["execution_tasks"] and result["confirmation_nonce"] == "nonce"
+    assert auth.try_issue_policy_covered_authorization.call_count == (0 if commercial else 1)
 
 
 def test_workflow_validation_guards_fail_before_db_access():

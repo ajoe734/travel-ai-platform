@@ -428,15 +428,15 @@ def launch_improvement_work(
         if subject is not None:
             display_payload["subject"] = subject
 
-        if authority is not None and callable(getattr(authority, "register_payload", None)):
-            authority.register_payload(tenant_id, work_id, business_key, display_payload)
-
+        register_payload = getattr(authority, "register_payload", None)
         auth = None
         if (
             not commercial_commitment_change
             and not missing_material
             and authorization_service is not None
         ):
+            if callable(register_payload):
+                register_payload(tenant_id, work_id, business_key, display_payload)
             auth = authorization_service.try_issue_policy_covered_authorization(
                 tenant_id=tenant_id,
                 work_id={"tenant_id": tenant_id, "id": work_id},
@@ -545,6 +545,11 @@ def launch_improvement_work(
             )
         else:
             mode = "REQUIRES_DECISION"
+            # 進入 WAITING_DECISION 及核准後回到 RUNNING 各增加一次版本。
+            # 同一批准與執行授權必須核對核准後的版本，不能沿用首次查政策的版本。
+            display_payload = dict(display_payload, work_revision=work["revision"] + 2)
+            if callable(register_payload):
+                register_payload(tenant_id, work_id, business_key, display_payload)
             if commercial_commitment_change:
                 decision_reason = "COMMERCIAL_COMMITMENT_CHANGE"
             elif missing_material:
