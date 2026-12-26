@@ -219,6 +219,45 @@ def test_phone_acceptance_stop_drop_db_requires_admin_password_and_preserves_sta
     assert state_file.is_file()
 
 
+@pytest.mark.parametrize("port_busy", [False, True])
+def test_phone_stop_verifies_exit_and_port_after_truncated_response(tmp_path, monkeypatch, port_busy):
+    from http.client import IncompleteRead
+    from unittest.mock import ANY, Mock
+    from scripts import run_full_v1 as rf
+
+    env = {"FV1_DEV_ADMIN_PASSWORD": "fixture"}
+    state = tmp_path / "phone.json"
+    rf._write_state_file(state, dict(pid=42, host="127.0.0.1", port=18999, control_token="fixture",
+                                     db_name=BASE_ENV["FV1_DEV_DB"], pg_port=5432, created_db=True))
+    shutdown = Mock(side_effect=IncompleteRead(b'{"st', 18))
+    identity = Mock(return_value=True)
+    wait = Mock(return_value=True)
+    port = Mock(return_value=port_busy)
+    drop = Mock()
+    monkeypatch.setattr(rf, "_loopback_request", shutdown)
+    monkeypatch.setattr(rf, "_is_expected_phone_acceptance_process", identity)
+    monkeypatch.setattr(rf, "_wait_for_exit", wait)
+    monkeypatch.setattr(rf, "_port_open", port)
+    monkeypatch.setattr(rf, "_drop_disposable_db", drop)
+    monkeypatch.setattr(rf.os, "kill", lambda *_: pytest.fail("已退出的程序不應收到訊號"))
+
+    if port_busy:
+        with pytest.raises(rf.StartupError, match="尚未釋放"):
+            rf._stop_phone_acceptance(state, drop_db=True, env=env)
+        drop.assert_not_called()
+        assert state.exists()
+    else:
+        result = rf._stop_phone_acceptance(state, drop_db=True, env=env)
+        assert result["status"] == "stopped" and result["dropped_db"]
+        drop.assert_called_once()
+        assert drop.call_args.args[1] == BASE_ENV["FV1_DEV_DB"]
+        assert not state.exists()
+    shutdown.assert_called_once_with(18999, "POST", "/_phone_acceptance/shutdown", control_token="fixture", timeout=5)
+    identity.assert_called_once_with(42, ANY)
+    wait.assert_called_once_with(42, timeout=10.0, is_same_process=ANY)
+    port.assert_called_once_with(18999)
+
+
 def test_phone_acceptance_stop_without_drop_db_allows_pause_without_admin_password(tmp_path: Path, monkeypatch):
     import json
     from scripts import run_full_v1 as rf
