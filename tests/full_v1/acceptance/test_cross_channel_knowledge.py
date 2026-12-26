@@ -52,6 +52,13 @@ def accept_all(_query, result, *, deadline=None):
     return EvidenceVerdict("FOUND", tuple(range(1, len(result["citations"]) + 1)))
 
 
+def judge_output(status, supports, texts):
+    """正式判定器輸出格式的合成回應，會推導出指定的判定。原句取自該片段。"""
+    listed = supports or ([1] if status == "UNKNOWN" else [])  # 沒有列出答案就是 NO_ANSWER
+    return dict(answers=[dict(n=n, quote=texts[n - 1], answer="合成答案") for n in listed],
+                agreement=dict(CONFLICT="DIFFERENT", UNKNOWN="UNSURE").get(status, "SAME"))
+
+
 def _for_tenant(value, tenant_id):
     if isinstance(value, dict):
         return {key: tenant_id if key == "tenant_id" else _for_tenant(item, tenant_id)

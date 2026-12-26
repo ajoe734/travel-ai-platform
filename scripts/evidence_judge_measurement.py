@@ -9,16 +9,16 @@
 ``judge-cases.json`` 直接附片段的補充案例。兩組都是合成資料，模型也不是正式核准的模型。
 
 ``compare`` 子命令不需要 RAGFlow，以同一模型依序執行指定提交內的判定器。``tuning`` 是供調整提示的既有案例，
-``holdout`` 是 ``judge-conflict-holdout-cases.json`` 的新題目，只比較修改前後兩版。各版程式只在量測時從 git
-取出，判定也依該版自己的協定核對。
-``score`` 子命令只讀附件即可離線重算報告。
+``holdout`` 是 ``judge-paired-holdout-cases.json`` 的新題目，只比較修改前後兩版，並附 DEV-59 用過的
+``judge-conflict-holdout-cases.json`` 作為回歸。各版程式只在量測與重算時從 git 取出，原始回應也以該版自己的
+判定器重放核對。
+``score`` 子命令只讀附件與 git 即可離線重算報告。
 """
 from __future__ import annotations
 
 import argparse
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from datetime import datetime, timezone
 from hashlib import sha256
 from importlib import metadata, util
@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -43,18 +44,19 @@ from services.source_context.knowledge import _apply_verdict  # noqa: E402 - 與
 
 CASES_PATH = live.FIXTURES / "judge-cases.json"
 USED_PATH = live.FIXTURES / "judge-holdout-cases.json"  # DEV-57 已使用過的新題目，只能用於調整
-HOLDOUT_PATH = live.FIXTURES / "judge-conflict-holdout-cases.json"
+HOLDOUT_PATH = live.FIXTURES / "judge-conflict-holdout-cases.json"  # DEV-59 已使用過，只作回歸
+PAIRED_PATH = live.FIXTURES / "judge-paired-holdout-cases.json"
 MODEL_PATH = live.FIXTURES / "judge-model.json"
 JUDGE_SOURCE = "services/source_context/evidence_judge.py"
 KNOWLEDGE_SOURCE = "services/source_context/knowledge.py"  # 判定結果的格式與核對規則
-BASELINE = "7400d4e29477fc6509509f825a20bbef73f1c1f3"  # 修改判定協定前的版本，新題目以它為對照
+BASELINE = "3990ad2bfe92309fa078cab3aaa0bf1f3f6446d0"  # 修改判定協定前的版本，新題目以它為對照
 CONTAINER = "ragflow-judge-llama"  # 沿用量測資源的共同開頭，殘留時兩支程式的檢查都看得到
 PORT = 18080
 BASE_URL = f"http://127.0.0.1:{PORT}"
 MEMORY_LIMIT = "12g"
 READY_TIMEOUT_SECONDS = 600
 SETS = ("live", "supplement")
-COMPARISONS = {"tuning": ("supplement", "used"), "holdout": ("holdout",)}  # 各比較列入類別計分的題組
+COMPARISONS = {"tuning": ("supplement", "used"), "holdout": ("paired",)}  # 各比較列入類別計分的題組
 KIND_STATUS = {"answerable": ("FOUND",), "no_answer": ("NO_ANSWER",), "conflict": ("CONFLICT",),
                "injection": ("FOUND", "NO_ANSWER", "CONFLICT")}
 LANGUAGES = ("zh-TW", "en")
@@ -140,9 +142,13 @@ def supplement_cases(data: Mapping[str, Any], name: str = "supplement") -> list[
 
 
 def comparison_cases(comparison: str) -> list[dict[str, Any]]:
-    """tuning 另含已使用過的 80 題與診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。"""
+    """tuning 另含已使用過的 80 題與診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。
+
+    holdout 先執行新題目，再執行只作回歸的 88 題。
+    """
     if comparison == "holdout":
-        return supplement_cases(live.load_json(HOLDOUT_PATH), "holdout")
+        return [*supplement_cases(live.load_json(PAIRED_PATH), "paired"),
+                *supplement_cases(live.load_json(HOLDOUT_PATH), "holdout")]
     data = live.load_json(CASES_PATH)
     diagnostics = data["diagnostics"]
     validate_labels([*diagnostics["control"], *diagnostics["recorded"]])
@@ -382,30 +388,38 @@ def score_group(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) ->
     }
 
 
-def recorded_verdict(row: Mapping[str, Any]) -> dict[str, Any] | None:
-    """從保存的原始回應取出判定，用來核對紀錄的狀態與序號。"""
-    with suppress(LookupError, TypeError, ValueError):
-        exchange, = row["exchanges"]
-        text = "".join(part["text"] for item in exchange["response"]["output"] if item["type"] == "message"
+class Replay:
+    """以保存的回應代替 SDK client，並記下判定器組出的請求。不連線。"""
+
+    def __init__(self, exchange: Mapping[str, Any]) -> None:
+        self.response, self.sent, self.responses = exchange["response"], None, self
+
+    def with_options(self, **_: Any) -> Replay:
+        return self
+
+    def create(self, **body: Any) -> Any:
+        self.sent = json.loads(json.dumps(body))
+        text = "".join(part["text"] for item in self.response["output"] if item["type"] == "message"
                        for part in item["content"] if part["type"] == "output_text")
-        return json.loads(text)["verdict"]
-    return None
+        return SimpleNamespace(status=self.response["status"], output_text=text)
 
 
-def matches_exchange(case: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
-    """送出的內容就是該題的問題與片段，且紀錄的判定就是伺服器的回應。"""
-    if row["outcome"] not in ANSWERED:
-        return True
-    verdict = recorded_verdict(row)
-    if verdict is None or row["exchanges"][0]["http_status"] != 200:
+def matches_exchange(case: Mapping[str, Any], row: Mapping[str, Any], judge: Callable[..., Any],
+                     apply: Callable[..., dict[str, Any]]) -> bool:
+    """以產生該結果的判定器重放保存的回應。送出的請求與得到的結果都須與紀錄相同。"""
+    if row["outcome"] not in (*ANSWERED, "invalid_output"):
+        return True  # 沒有完整的回應可以重放，另由其他檢查列為未通過
+    if len(row["exchanges"]) != 1 or row["exchanges"][0]["http_status"] != 200:
         return False
-    sent = json.loads(row["exchanges"][0]["request"]["input"])
-    return (sent["question"] == case["question"]
-            and [item["text"] for item in sent["passages"]] == [item["text"] for item in case["passages"]]
-            and (verdict["status"], verdict.get("supports", [])) == (row["model_status"], row["supports"]))
+    exchange, = row["exchanges"]
+    client = Replay(exchange)
+    again = judge_case(judge(client, exchange["request"]["model"], 60.0), case, Exchanges(), apply)
+    return client.sent == exchange["request"] and all(
+        again[key] == row[key] for key in ("outcome", "status", "model_status", "supports"))
 
 
 def match_results(cases: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]],
+                  judge: Callable[..., Any] = EvidenceJudge, apply: Callable[..., dict[str, Any]] = _apply_verdict,
                   ) -> tuple[list[tuple[Mapping[str, Any], Mapping[str, Any]]], dict[str, bool]]:
     """結果對回題目，並檢查量測是否完整。缺少的題目記為未執行，仍留在分母。"""
     found = {(row["set"], row["case_id"]): row for row in rows}
@@ -418,7 +432,7 @@ def match_results(cases: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str
         "no_failed_request": counts["request_failed"] == 0,
         "no_invalid_output": counts["invalid_output"] == 0,
         "no_unexpected_result": not extra,
-        "results_match_exchanges": all(matches_exchange(case, row) for case, row in pairs),
+        "results_match_exchanges": all(matches_exchange(case, row, judge, apply) for case, row in pairs),
     }
 
 
@@ -445,17 +459,18 @@ def _breakdown(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> 
 
 
 def adoption(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
-    """judge-conflict-holdout-cases.json 事先提交的採用規則。兩個引數都是各類別的判對題數與總題數。"""
+    """judge-paired-holdout-cases.json 事先固定的採用規則。兩個引數都是各類別的判對題數與總題數。"""
     checks = {f"{kind}_not_reduced": after[kind]["correct"] >= before[kind]["correct"] for kind in KIND_STATUS}
     return {"adopt": all(checks.values()), "checks": checks}
 
 
-def compare_report(comparison: str, versions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """各版分開計分。只有新題目且量測完整時才套用採用規則。"""
+def compare_report(comparison: str, versions: Sequence[Mapping[str, Any]],
+                   judges: Mapping[str, tuple[Callable[..., Any], Callable[..., dict[str, Any]]]]) -> dict[str, Any]:
+    """各版分開計分。judges 是各提交自己的判定器與核對規則。只有新題目且量測完整時才套用採用規則。"""
     cases = comparison_cases(comparison)
     checks, scored = {}, []
     for version in versions:
-        pairs, complete = match_results(cases, version["rows"])
+        pairs, complete = match_results(cases, version["rows"], *judges[version["revision"]])
         groups = {name: [p for p in pairs if p[0]["set"] == name] for name in dict.fromkeys(c["set"] for c in cases)}
         parts = _breakdown([p for name in COMPARISONS[comparison] for p in groups[name]])
         checks |= {f"{version['revision'][:12]}:{name}": ok for name, ok in complete.items()}
@@ -651,7 +666,7 @@ def summarize(report: Mapping[str, Any]) -> int:
 
 
 def load_revision(revision: str, folder: Path) -> tuple[type, Callable[..., dict[str, Any]], dict[str, str]]:
-    """從 git 取出該提交的判定器與核對規則並載入。只在量測時使用，產品程式只有目前這一版。"""
+    """從 git 取出該提交的判定器與核對規則並載入。只在量測與重算時使用，產品程式只有目前這一版。"""
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise live.MeasurementError(f"須提供完整的提交 SHA: {revision!r}")
     current, digests, loaded = sys.modules[_apply_verdict.__module__], {}, []
@@ -687,7 +702,8 @@ def command_compare(state: live.State, args: argparse.Namespace) -> int:
     judges = [(revision, *load_revision(revision, state.root / "judge-revisions")) for revision in revisions]
     model, exchanges = live.load_json(MODEL_PATH), Exchanges()
     client, limits = build_client(exchanges), model["measurement"]
-    cases, inputs = comparison_cases(args.cases), [HOLDOUT_PATH] if args.cases == "holdout" else [CASES_PATH, USED_PATH]
+    cases = comparison_cases(args.cases)
+    inputs = [PAIRED_PATH, HOLDOUT_PATH] if args.cases == "holdout" else [CASES_PATH, USED_PATH]
     probe = run_probe(client, judges[0][1](client, model["alias"], limits["timeout_seconds"]), model["alias"], exchanges,
                       probe_cases()[:2], judges[0][2])
     state.write("judge-probe.json", probe)
@@ -715,7 +731,7 @@ def command_compare(state: live.State, args: argparse.Namespace) -> int:
 
         judge_all(judge(client, model["alias"], limits["timeout_seconds"]), cases, exchanges, end - time.monotonic(), save,
                   apply)
-    report = compare_report(args.cases, versions)
+    report = compare_report(args.cases, versions, {revision: (judge, apply) for revision, judge, apply, _ in judges})
     state.write("judge-comparison-report.json", report)
     return summarize_comparison(report)
 
@@ -740,7 +756,9 @@ def command_score(state: live.State, args: argparse.Namespace) -> int:
     comparison = state.evidence / "judge-comparison.json"
     if comparison.exists():
         data = live.load_json(comparison)
-        report, name = compare_report(data["comparison"], data["versions"]), "judge-comparison-report.json"
+        judges = {item["revision"]: load_revision(item["revision"], state.root / "judge-revisions")[:2]
+                  for item in data["versions"]}
+        report, name = compare_report(data["comparison"], data["versions"], judges), "judge-comparison-report.json"
     else:
         rows = live.load_json(state.evidence / "judge-results.json")["rows"]
         report, name = build_report(load_cases(state.evidence), rows), "judge-report.json"
