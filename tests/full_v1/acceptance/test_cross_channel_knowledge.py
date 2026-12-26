@@ -6,7 +6,9 @@ RAGFlow HTTP transport 與其輸入資料是合成的。它不是實際 RAGFlow 
 """
 from contextlib import nullcontext
 from datetime import datetime
+import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -20,6 +22,7 @@ from services.application.thread_channels import KnowledgeRoute
 from services.conversations import agent, knowledge
 from services.conversations.knowledge import KnowledgeAccess, search
 from services.fulfillment.quote_availability import Product, Source, read_inventory, read_offer
+from services.source_context.evidence_judge import EvidenceJudge
 from services.source_context.knowledge import EvidenceVerdict
 from services.source_context.model import Question, resolve
 from tests.full_v1.application.test_http_entrypoint import call
@@ -286,6 +289,43 @@ def test_text_and_voice_report_the_same_verdict(monkeypatch, verdict, kept):
                         else dict(status=body["status"], tool="knowledge.search"))
         results[channel] = body["status"], [c["chunk"] for _, items in written for c in items]
     assert results == dict.fromkeys(("LINE", "VOICE"), (verdict[0], kept))
+
+
+@pytest.mark.parametrize("texts,output,status,kept", [
+    (("停車場在地下一樓。", "入住時間為下午三點。"), ("SAME", (2, "入住時間為下午三點。")), "FOUND", [2]),
+    (("停車場在地下一樓。", "早餐於一樓供應。"), ("SAME",), "NO_ANSWER", []),
+    (("入住時間為下午三點。", "入住時間為下午五點。"),
+     ("DIFFERENT", (1, "入住時間為下午三點。"), (2, "入住時間為下午五點。")), "CONFLICT", []),
+    # 模型給出片段沒有寫的原句，兩個渠道都不得回覆確定答案。
+    (("停車場在地下一樓。", "早餐於一樓供應。"), ("SAME", (1, "入住時間為下午三點。")), "UNKNOWN", []),
+])
+def test_text_and_voice_share_the_formal_judge(monkeypatch, texts, output, status, kept):
+    """兩個渠道以同一版資料走正式 EvidenceJudge，只有模型 client 為替身。送出的請求與採用的引用都須相同。"""
+    agreement, *listed = output
+    reply = json.dumps(dict(answers=[dict(n=n, quote=quote, answer="合成答案") for n, quote in listed],
+                            agreement=agreement))
+    results, sent = {}, {}
+    for channel in ("LINE", "VOICE"):
+        mapping = _make_mapping(channel=channel)
+        chunks = [_make_chunk(mapping, chunk_id=f"c-{i}", content=text) for i, text in enumerate(texts)]
+        connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response(chunks)))
+        client = Mock()
+        create = client.with_options.return_value.responses.create
+        create.return_value = SimpleNamespace(status="completed", output_text=reply)
+        args = _access(mapping, channel=channel), connector, EvidenceJudge(client, "synthetic", 5.0)
+        if channel == "VOICE":
+            result = _voice_result(*args)
+            citations = result["citations"]
+        else:
+            result, written = _text_turn(monkeypatch, *args)
+            citations = [c for _, items in written for c in items]
+        create.assert_called_once()
+        sent[channel] = create.call_args.kwargs
+        results[channel] = result["status"], [
+            (c["chunk"], c["chunk_hash"], c["citation"], c["mapping"]["source"], c["mapping"]["source_revision"],
+             c["mapping"]["source_hash"]) for c in citations]
+    assert sent["LINE"] == sent["VOICE"] and results["LINE"] == results["VOICE"]
+    assert (results["LINE"][0], [c[0] for c in results["LINE"][1]]) == (status, [texts[n - 1] for n in kept])
 
 
 def test_text_reports_no_answer_when_nothing_is_retrieved(monkeypatch):
