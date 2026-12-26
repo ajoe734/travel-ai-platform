@@ -503,6 +503,49 @@ def _verify_registered_source_evidence(
     return False, "已登記來源不含此欄位或尚未成功讀取"
 
 
+def _basis_identity(entry: FieldBasis) -> tuple[str, str, BasisSourceKind, str]:
+    return (entry.field, entry.category, entry.source_kind, entry.evidence_ref)
+
+
+def _extract_registered_source_cues(
+    source: Any,
+    *,
+    include_non_read_operations: bool,
+) -> tuple[tuple[str, str, str, str], ...]:
+    state_val = source.state.value if isinstance(source.state, Enum) else source.state
+    is_readable = state_val in ("READ", "PARTIAL")
+    if not is_readable and not include_non_read_operations:
+        return ()
+    evidence_ref = f"source:{source.ref}@{source.version}"
+    cues: list[tuple[str, str, str, str]] = []
+    if is_readable:
+        for raw_field in source.fields:
+            if not isinstance(raw_field, str) or not raw_field.strip():
+                continue
+            field = raw_field.strip()
+            if field == "*" or field in COMMON_FIELDS:
+                continue
+            cues.append((
+                field,
+                "document",
+                evidence_ref,
+                f"已登記來源 {source.ref}（{state_val}）包含此欄位",
+            ))
+    for raw_op in source.operations:
+        if not isinstance(raw_op, str) or not raw_op.strip():
+            continue
+        op = raw_op.strip()
+        if op == "*" or op in COMMON_FIELDS:
+            continue
+        cues.append((
+            op,
+            "live",
+            evidence_ref,
+            f"已登記來源 {source.ref} 宣告操作責任",
+        ))
+    return tuple(cues)
+
+
 def draft_vertical_config(
     *,
     scope: Scope,
@@ -578,28 +621,15 @@ def draft_vertical_config(
     # 1. Registered sources (only READ / PARTIAL contribute known field cues; operations are always live).
     read_states = {"READ", "PARTIAL"}
     for source in applicable_sources:
-        state_val = source.state.value if isinstance(source.state, Enum) else source.state
-        evidence_ref = f"source:{source.ref}@{source.version}"
-        if state_val in read_states:
-            for field in source.fields:
-                if field in COMMON_FIELDS:
-                    continue
-                record_candidate(
-                    field,
-                    "document",
-                    BasisSourceKind.REGISTERED_SOURCE,
-                    evidence_ref,
-                    f"已登記來源 {source.ref}（{state_val}）包含此欄位",
-                )
-        for op in source.operations:
-            if op in COMMON_FIELDS:
-                continue
+        for field, category, evidence_ref, rationale in _extract_registered_source_cues(
+            source, include_non_read_operations=True
+        ):
             record_candidate(
-                op,
-                "live",
+                field,
+                category,
                 BasisSourceKind.REGISTERED_SOURCE,
                 evidence_ref,
-                f"已登記來源 {source.ref} 宣告操作責任",
+                rationale,
             )
 
     # 2. Drafter (fake/real model) or deterministic description cue extractor.
@@ -763,10 +793,11 @@ def draft_vertical_config(
                 config_basis.append(b)
     # Deduplicate while preserving order.
     dedup_basis: list[FieldBasis] = []
-    seen_basis: set[FieldBasis] = set()
+    seen_basis: set[tuple[str, str, BasisSourceKind, str]] = set()
     for b in config_basis:
-        if b not in seen_basis:
-            seen_basis.add(b)
+        key = _basis_identity(b)
+        if key not in seen_basis:
+            seen_basis.add(key)
             dedup_basis.append(b)
 
     # 4. Merge with common work items and keep per-item basis on the config itself.
@@ -783,8 +814,9 @@ def draft_vertical_config(
     ]
     merged_basis_list = list(dedup_basis)
     for cb in common_basis:
-        if cb not in seen_basis:
-            seen_basis.add(cb)
+        key = _basis_identity(cb)
+        if key not in seen_basis:
+            seen_basis.add(key)
             merged_basis_list.append(cb)
     merged_basis = tuple(merged_basis_list)
 
@@ -923,7 +955,7 @@ def normalize_supplied_vertical_draft(
             conflicts.append(DraftConflict(field, reason, refs, detail))
 
     kept_basis: list[FieldBasis] = []
-    seen_basis: set[FieldBasis] = set()
+    seen_basis: set[tuple[str, str, BasisSourceKind, str]] = set()
     for entry in config.basis:
         if entry.source_kind == BasisSourceKind.BUILTIN_CATALOG:
             add_conflict(
@@ -958,8 +990,9 @@ def normalize_supplied_vertical_draft(
                     "外部草案不可對非共通項目偽稱共通依據",
                 )
                 continue
-        if entry not in seen_basis:
-            seen_basis.add(entry)
+        key = _basis_identity(entry)
+        if key not in seen_basis:
+            seen_basis.add(key)
             kept_basis.append(entry)
 
     kept_docs = tuple(
@@ -973,7 +1006,7 @@ def normalize_supplied_vertical_draft(
     kept_clar = tuple(sorted(set(kept_docs) | set(kept_live)))
     allowed_basis_fields = set(kept_clar) | COMMON_FIELDS
     final_basis = [b for b in kept_basis if b.field in allowed_basis_fields]
-    seen_final = set(final_basis)
+    seen_final = {_basis_identity(b) for b in final_basis}
     for field in common_tuple:
         cb = FieldBasis(
             field=field,
@@ -982,8 +1015,9 @@ def normalize_supplied_vertical_draft(
             evidence_ref="common:v1",
             rationale="平台共通導入項目",
         )
-        if cb not in seen_final:
-            seen_final.add(cb)
+        key = _basis_identity(cb)
+        if key not in seen_final:
+            seen_final.add(key)
             final_basis.append(cb)
 
     return VerticalConfig(
@@ -1029,15 +1063,16 @@ def incorporate_sources_into_draft(
     doc_fields = set(config.document_fields)
     live_fields = set(config.live_fields)
     basis_list = list(config.basis)
-    seen_basis = set(basis_list)
+    seen_basis = {_basis_identity(b) for b in basis_list}
     conflicts = list(config.conflicts)
     seen_conflicts = {(c.field, c.reason, c.evidence_refs) for c in conflicts}
     changed = False
 
     def add_basis(entry: FieldBasis) -> None:
         nonlocal changed
-        if entry not in seen_basis:
-            seen_basis.add(entry)
+        key = _basis_identity(entry)
+        if key not in seen_basis:
+            seen_basis.add(key)
             basis_list.append(entry)
             changed = True
 
@@ -1050,27 +1085,75 @@ def incorporate_sources_into_draft(
             conflicts.append(DraftConflict(field, reason, refs, detail))
             changed = True
 
-    for source in applicable:
-        state_val = source.state.value if isinstance(source.state, Enum) else source.state
-        if state_val not in ("READ", "PARTIAL"):
-            continue
-        evidence_ref = f"source:{source.ref}@{source.version}"
+    def has_category_conflict(field: str, evidence_ref: str) -> bool:
+        return any(
+            c.field == field and c.reason == "CONFLICTING_CATEGORY" and evidence_ref in c.evidence_refs
+            for c in conflicts
+        )
 
-        for raw_field in source.fields:
-            if not isinstance(raw_field, str) or not raw_field.strip():
-                continue
-            field = raw_field.strip()
-            if field == "*":
-                continue
-            if field in NEVER_DOCUMENT_FIELDS:
-                add_conflict(
-                    field,
-                    "LIVE_FIELD_CANNOT_BE_DOCUMENT",
-                    (evidence_ref,),
-                    "即時或交易欄位不可降級為文件回答，已保留為即時欄位",
-                )
-                if field not in COMMON_FIELDS and field not in live_fields:
+    for source in applicable:
+        for field, raw_category, evidence_ref, rationale in _extract_registered_source_cues(
+            source, include_non_read_operations=False
+        ):
+            if raw_category == "document":
+                if field in NEVER_DOCUMENT_FIELDS:
+                    add_conflict(
+                        field,
+                        "LIVE_FIELD_CANNOT_BE_DOCUMENT",
+                        (evidence_ref,),
+                        "即時或交易欄位不可降級為文件回答，已保留為即時欄位",
+                    )
+                    if field not in live_fields:
+                        doc_fields.discard(field)
+                        live_fields.add(field)
+                        changed = True
+                    add_basis(FieldBasis(
+                        field=field,
+                        category="live",
+                        source_kind=BasisSourceKind.REGISTERED_SOURCE,
+                        evidence_ref=evidence_ref,
+                        rationale=rationale,
+                    ))
+                    continue
+                if field in live_fields:
+                    if not has_category_conflict(field, evidence_ref):
+                        add_conflict(
+                            field,
+                            "CONFLICTING_CATEGORY",
+                            tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == field)})),
+                            "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
+                        )
+                    add_basis(FieldBasis(
+                        field=field,
+                        category="live",
+                        source_kind=BasisSourceKind.REGISTERED_SOURCE,
+                        evidence_ref=evidence_ref,
+                        rationale=rationale,
+                    ))
+                    continue
+                if field not in doc_fields:
+                    doc_fields.add(field)
+                    changed = True
+                add_basis(FieldBasis(
+                    field=field,
+                    category="document",
+                    source_kind=BasisSourceKind.REGISTERED_SOURCE,
+                    evidence_ref=evidence_ref,
+                    rationale=rationale,
+                ))
+            else:
+                if field in doc_fields:
                     doc_fields.discard(field)
+                    live_fields.add(field)
+                    if not has_category_conflict(field, evidence_ref):
+                        add_conflict(
+                            field,
+                            "CONFLICTING_CATEGORY",
+                            tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == field)})),
+                            "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
+                        )
+                    changed = True
+                elif field not in live_fields:
                     live_fields.add(field)
                     changed = True
                 add_basis(FieldBasis(
@@ -1078,63 +1161,8 @@ def incorporate_sources_into_draft(
                     category="live",
                     source_kind=BasisSourceKind.REGISTERED_SOURCE,
                     evidence_ref=evidence_ref,
-                    rationale=f"已登記來源 {source.ref}（{state_val}）包含此即時欄位",
+                    rationale=rationale,
                 ))
-                continue
-            if field in COMMON_FIELDS:
-                continue
-            if field in live_fields:
-                add_conflict(
-                    field,
-                    "CONFLICTING_CATEGORY",
-                    tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == field)})),
-                    "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
-                )
-                add_basis(FieldBasis(
-                    field=field,
-                    category="live",
-                    source_kind=BasisSourceKind.REGISTERED_SOURCE,
-                    evidence_ref=evidence_ref,
-                    rationale=f"已登記來源 {source.ref}（{state_val}）包含此欄位",
-                ))
-                continue
-            if field not in doc_fields:
-                doc_fields.add(field)
-                changed = True
-            add_basis(FieldBasis(
-                field=field,
-                category="document",
-                source_kind=BasisSourceKind.REGISTERED_SOURCE,
-                evidence_ref=evidence_ref,
-                rationale=f"已登記來源 {source.ref}（{state_val}）包含此欄位",
-            ))
-
-        for raw_op in source.operations:
-            if not isinstance(raw_op, str) or not raw_op.strip():
-                continue
-            op = raw_op.strip()
-            if op == "*" or op in COMMON_FIELDS:
-                continue
-            if op in doc_fields:
-                doc_fields.discard(op)
-                live_fields.add(op)
-                add_conflict(
-                    op,
-                    "CONFLICTING_CATEGORY",
-                    tuple(sorted({evidence_ref, *(b.evidence_ref for b in basis_list if b.field == op)})),
-                    "不同來源對欄位應由文件回答或即時查詢產生衝突，暫以即時欄位處理",
-                )
-                changed = True
-            elif op not in live_fields:
-                live_fields.add(op)
-                changed = True
-            add_basis(FieldBasis(
-                field=op,
-                category="live",
-                source_kind=BasisSourceKind.REGISTERED_SOURCE,
-                evidence_ref=evidence_ref,
-                rationale=f"已登記來源 {source.ref} 宣告操作責任",
-            ))
 
     if not changed:
         return None
@@ -1142,11 +1170,12 @@ def incorporate_sources_into_draft(
         raise ValueError("更新草案後必須建立新版本")
 
     normalized_basis: list[FieldBasis] = []
-    seen_norm: set[FieldBasis] = set()
+    seen_norm: set[tuple[str, str, BasisSourceKind, str]] = set()
     for b in basis_list:
         entry = replace(b, category="live") if b.field in live_fields and b.category != "live" else b
-        if entry not in seen_norm:
-            seen_norm.add(entry)
+        key = _basis_identity(entry)
+        if key not in seen_norm:
+            seen_norm.add(key)
             normalized_basis.append(entry)
 
     sorted_docs = tuple(sorted(doc_fields))

@@ -2890,4 +2890,192 @@ def test_cross_channel_start_merges_sources_into_existing_draft():
     assert api_atom.resume(ctx_atom, "B")["state"] == "EMPTY"
 
 
+def test_resend_same_source_idempotent_across_common_live_and_never_document_fields():
+    """R8-1 回歸：重送同版 READ/PARTIAL 來源不升版、不製造假衝突或重複依據，並保留 price 即時限制與真正新增升版。"""
+    scope = Scope("shop", "shop")
+
+    # 1. 共通即時欄位（booking/payment/refund）、非文件即時欄位（price/inventory）與對照欄位（equipment）
+    #    覆蓋兩入口（跨渠道 B START、同渠道 A SOURCE）× 狀態（READ、PARTIAL 及 PARTIAL→READ）
+    for initial_state, resend_state in (
+        (ReadState.READ, ReadState.READ),
+        (ReadState.PARTIAL, ReadState.PARTIAL),
+        (ReadState.PARTIAL, ReadState.READ),
+    ):
+        for field in ("booking", "payment", "refund", "price", "inventory", "equipment"):
+            # Path 1: 跨渠道 B START
+            conn_b = _InMemoryConn()
+            ctx_b = _FakeCtx("shop", conn=conn_b)
+            api_b = Onboarding(
+                {},
+                source_resolver=lambda _ctx, ch, f=field, st_a=initial_state, st_b=resend_state: [
+                    _src(scope, "guide", fields=(f,), channel=ch, state=(st_a if ch == "A" else st_b))
+                ],
+            )
+            api_b.change(ctx_b, "A", 0, "START", services=["dive"])
+            va0 = api_b.resume(ctx_b, "A")
+            d0 = va0["verticals"]["dive"]
+            if field in ("booking", "payment", "refund"):
+                assert d0["conflicts"] == [], (initial_state, resend_state, field)
+                assert all(q["reason"] != "CONFLICT" for q in va0["questions_to_ask"] if q["field"] == field)
+            elif field in ("price", "inventory"):
+                assert field in d0["live_fields"] and field not in d0["document_fields"]
+                assert [(c["field"], c["reason"], c["evidence_refs"]) for c in d0["conflicts"]] == [
+                    (field, "LIVE_FIELD_CANNOT_BE_DOCUMENT", ["source:guide@v1"])
+                ]
+                assert len([b for b in d0["basis"] if b["field"] == field and b["evidence_ref"] == "source:guide@v1"]) == 1
+            else:
+                assert field in d0["document_fields"]
+                assert d0["conflicts"] == []
+
+            api_b.change(ctx_b, "B", 0, "START", services=["dive"])
+            vb = api_b.resume(ctx_b, "B")
+            va1 = api_b.resume(ctx_b, "A")
+            assert vb["verticals"]["dive"]["version"] == "v1", (initial_state, resend_state, field)
+            assert vb["verticals"]["dive"]["conflicts"] == d0["conflicts"], (initial_state, resend_state, field)
+            assert vb["verticals"]["dive"]["basis"] == d0["basis"], (initial_state, resend_state, field)
+            assert vb["questions_to_ask"] == va0["questions_to_ask"], (initial_state, resend_state, field)
+            assert max(r[2] for r in conn_b.verticals if r[1] == "dive") == 1
+            assert va1["stale_verticals"] == {}, (initial_state, resend_state, field)
+
+            confirm_kwargs = {"vertical": "dive", "capacity_model": "TIMESLOT"}
+            if d0["conflicts"]:
+                confirm_kwargs["resolved_conflicts"] = [c["field"] for c in d0["conflicts"]]
+            api_b.change(ctx_b, "A", 1, "CONFIRM_VERTICAL", **confirm_kwargs)
+            va_conf = api_b.resume(ctx_b, "A")["verticals"]["dive"]
+            assert (va_conf["version"], va_conf["status"]) == ("v2", "CONFIRMED")
+
+            # Path 2: 同渠道 A SOURCE
+            conn_s = _InMemoryConn()
+            ctx_s = _FakeCtx("shop", conn=conn_s)
+            source_calls = {"n": 0}
+
+            def _resolve_s(_ctx, ch, f=field, st_a=initial_state, st_b=resend_state, sc=source_calls):
+                sc["n"] += 1
+                st = st_a if sc["n"] == 1 else st_b
+                return [_src(scope, "guide", fields=(f,), channel=ch, state=st)]
+
+            api_s = Onboarding({}, source_resolver=_resolve_s)
+            api_s.change(ctx_s, "A", 0, "START", services=["dive"])
+            vs0 = api_s.resume(ctx_s, "A")
+            api_s.change(ctx_s, "A", 1, "SOURCE", source="guide")
+            vs1 = api_s.resume(ctx_s, "A")
+            assert vs1["verticals"]["dive"]["version"] == "v1", (initial_state, resend_state, field)
+            assert vs1["verticals"]["dive"]["conflicts"] == vs0["verticals"]["dive"]["conflicts"]
+            assert vs1["verticals"]["dive"]["basis"] == vs0["verticals"]["dive"]["basis"]
+            assert vs1["questions_to_ask"] == vs0["questions_to_ask"]
+            assert max(r[2] for r in conn_s.verticals if r[1] == "dive") == 1
+
+    # 2. 保留 price 即時限制：初始無來源 → 首次帶入 price 升版為 v2 並標即時衝突；再重送同版維持 v2
+    for entry in ("cross_start", "same_source"):
+        for state in (ReadState.READ, ReadState.PARTIAL):
+            conn_p = _InMemoryConn()
+            ctx_p = _FakeCtx("shop", conn=conn_p)
+            phase = {"has_guide": entry == "cross_start"}
+
+            def _resolve_p(_ctx, ch, st=state, ph=phase, ent=entry):
+                if ent == "cross_start":
+                    return [_src(scope, "guide", fields=("price",), channel=ch, state=st)] if ch == "B" else []
+                return [_src(scope, "guide", fields=("price",), channel=ch, state=st)] if ph["has_guide"] else []
+
+            api_p = Onboarding({}, source_resolver=_resolve_p)
+            api_p.change(ctx_p, "A", 0, "START", services=["dive"])
+            assert api_p.resume(ctx_p, "A")["verticals"]["dive"]["version"] == "v1"
+            if entry == "cross_start":
+                api_p.change(ctx_p, "B", 0, "START", services=["dive"])
+                vp = api_p.resume(ctx_p, "B")["verticals"]["dive"]
+                api_p.change(ctx_p, "B", 1, "SOURCE", source="guide")
+                vp_idem = api_p.resume(ctx_p, "B")["verticals"]["dive"]
+            else:
+                phase["has_guide"] = True
+                api_p.change(ctx_p, "A", 1, "SOURCE", source="guide")
+                vp = api_p.resume(ctx_p, "A")["verticals"]["dive"]
+                api_p.change(ctx_p, "A", 2, "SOURCE", source="guide")
+                vp_idem = api_p.resume(ctx_p, "A")["verticals"]["dive"]
+            assert vp["version"] == "v2"
+            assert "price" in vp["live_fields"] and "price" not in vp["document_fields"]
+            assert [(c["field"], c["reason"], c["evidence_refs"]) for c in vp["conflicts"]] == [
+                ("price", "LIVE_FIELD_CANNOT_BE_DOCUMENT", ["source:guide@v1"])
+            ]
+            assert vp_idem["version"] == "v2"
+            assert vp_idem["conflicts"] == vp["conflicts"]
+            assert vp_idem["basis"] == vp["basis"]
+            assert max(r[2] for r in conn_p.verticals if r[1] == "dive") == 2
+
+    # 3. 真正新增來源（不同 ref 或新版本）或不同一般欄位仍正常升版，跨渠道 A 標示 stale
+    for label, new_ref, new_ver, new_fields in (
+        ("new_price_ref", "guide2", "v1", ("price",)),
+        ("new_price_ver", "guide", "v2", ("price",)),
+        ("new_doc_field", "guide2", "v1", ("gear_list",)),
+    ):
+        for entry in ("cross_start", "same_source"):
+            conn_n = _InMemoryConn()
+            ctx_n = _FakeCtx("shop", conn=conn_n)
+            added = {"on": False}
+
+            def _resolve_n(_ctx, ch, nr=new_ref, nv=new_ver, nf=new_fields, ent=entry, ad=added):
+                if ent == "cross_start":
+                    if ch == "A":
+                        return [_src(scope, "guide", fields=("price",), version="v1", channel="A")]
+                    return [_src(scope, nr, fields=nf, version=nv, channel="B")]
+                if not ad["on"]:
+                    return [_src(scope, "guide", fields=("price",), version="v1", channel="A")]
+                return [_src(scope, nr, fields=nf, version=nv, channel="A")]
+
+            api_n = Onboarding({}, source_resolver=_resolve_n)
+            api_n.change(ctx_n, "A", 0, "START", services=["dive"])
+            if entry == "cross_start":
+                api_n.change(ctx_n, "B", 0, "START", services=["dive"])
+                vn = api_n.resume(ctx_n, "B")["verticals"]["dive"]
+                assert "dive" in api_n.resume(ctx_n, "A")["stale_verticals"], (label, entry)
+            else:
+                added["on"] = True
+                api_n.change(ctx_n, "A", 1, "SOURCE", source=new_ref)
+                vn = api_n.resume(ctx_n, "A")["verticals"]["dive"]
+            assert vn["version"] == "v2", (label, entry)
+            if "price" in new_fields:
+                assert "price" in vn["live_fields"] and "price" not in vn["document_fields"]
+                assert any(
+                    c["field"] == "price" and c["evidence_refs"] == [f"source:{new_ref}@{new_ver}"]
+                    for c in vn["conflicts"]
+                )
+                assert any(
+                    b["field"] == "price" and b["evidence_ref"] == f"source:{new_ref}@{new_ver}"
+                    for b in vn["basis"]
+                )
+            else:
+                assert "gear_list" in vn["document_fields"]
+                assert any(
+                    b["field"] == "gear_list" and b["evidence_ref"] == f"source:{new_ref}@{new_ver}"
+                    for b in vn["basis"]
+                )
+            assert max(r[2] for r in conn_n.verticals if r[1] == "dive") == 2
+
+    # 4. CONFLICTING_CATEGORY 重送冪等：已有 doc1+ops1 衝突並再新增 ops2 後，重送 doc1 不重複建衝突或升版
+    conn_c = _InMemoryConn()
+    conn_c.accounts.add(("shop", "ops1", "A"))
+    conn_c.accounts.add(("shop", "ops2", "A"))
+    ctx_c = _FakeCtx("shop", conn=conn_c)
+    src_map = {
+        "doc1": _src(scope, "doc1", fields=("table_availability",), version="v1", channel="A"),
+        "ops1": _src(scope, "ops1", operations=("table_availability",), version="v1", channel="A"),
+        "ops2": _src(scope, "ops2", operations=("table_availability",), version="v1", channel="A"),
+    }
+    api_c = Onboarding({}, source_resolver=lambda _ctx, ch: list(src_map.values()) if ch == "A" else [])
+    api_c.change(ctx_c, "A", 0, "START", services=["dive"], sources=["doc1"])
+    api_c.change(ctx_c, "A", 1, "SOURCE", source="ops1")
+    vc1 = api_c.resume(ctx_c, "A")["verticals"]["dive"]
+    assert vc1["version"] == "v2"
+    assert len([c for c in vc1["conflicts"] if c["reason"] == "CONFLICTING_CATEGORY"]) == 1
+    api_c.change(ctx_c, "A", 2, "SOURCE", source="ops2")
+    vc2 = api_c.resume(ctx_c, "A")["verticals"]["dive"]
+    assert vc2["version"] == "v3"
+    api_c.change(ctx_c, "A", 3, "SOURCE", source="doc1")
+    vc3 = api_c.resume(ctx_c, "A")["verticals"]["dive"]
+    assert vc3["version"] == "v3"
+    assert vc3["conflicts"] == vc2["conflicts"]
+    assert vc3["basis"] == vc2["basis"]
+    assert max(r[2] for r in conn_c.verticals if r[1] == "dive") == 3
+
+
+
 
