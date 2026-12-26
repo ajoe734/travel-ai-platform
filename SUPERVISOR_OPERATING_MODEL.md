@@ -153,10 +153,14 @@ Canonical implementation tasks have one lifecycle and one state writer:
 `backlog/todo -> in_progress -> review -> integrating -> acceptance -> done`
 
 - Owners may make ordinary checkpoint commits while a task is `in_progress`; those commits never start the full gate.
-- `handoff` locks `candidate_sha` and `candidate_branch`. A reviewer only reviews that SHA and cannot commit, rebase, or push.
-- A changed PR head invalidates the candidate, review and CI evidence, and returns the task to its owner.
+- `handoff` locks `candidate_sha` and `candidate_branch` once fast checks pass; owners do not wait for full CI. A reviewer only reviews that SHA, does not wait for full CI before `approve`, and cannot commit, rebase, or push.
+- A changed PR head or a new `handoff` invalidates the candidate, review and full-CI evidence, and returns the task to its owner/fresh review.
 - GitHub bus is the only CI/PR/merge reconciler. It records `reviewed_sha`, `ci_sha`, `ci_status`, `ci_run_url`, `pr_url`, and `merge_sha` through the canonical status transaction.
-- Auto-merge is allowed only when review and green CI both name the locked candidate SHA. It targets `dev` and uses normal GitHub protections.
+- After same-SHA approval, GitHub bus triggers full CI at most once per locked SHA (via the `ci-full` label; persisted across restarts, reusing existing passing full-CI results, and retrying failures with backoff and activity-log records).
+- Auto-merge is allowed only when review matches the locked candidate SHA AND the explicit full-CI manifest passes (`Repository validation` required jobs plus `Workbench browser` when PR changed files match its `paths`, every required job `COMPLETED` + `SUCCESS` for the matching `pull_request` event and SHA). Fast-check-only, skipped, neutral, cancelled, missing, mismatched, or lookup-failed results never merge.
+- If full CI fails after approval, the task returns to `in_progress` for its owner to repair, push a new SHA, and re-handoff for fresh review.
+- PRs not bound to a task board card bypass the dispatcher (and `dev` has no branch protection), so operators must manually run and verify full CI on the merge with `dev` before merging.
+- Auto-merge targets `dev` and uses normal GitHub protections.
 - `acceptance` records only the task's explicit required evidence. `done` is derived after merge and all required acceptance keys are present; workers never write `done` directly.
 - On its first reconcile tick, the supervisor detects any task without `candidate_lifecycle_version=1` and runs the one-way canonical migration. New tasks are created at version 1, so this never becomes a recurring sync job.
 

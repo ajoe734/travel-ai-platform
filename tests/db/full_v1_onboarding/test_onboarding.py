@@ -7,6 +7,7 @@ import psycopg
 import pytest
 
 from connectors.mocks.account import MockAccount
+from connectors.mocks.experience_reservation import ExperienceReservationMock
 from connectors.mocks.pms_nightly import PmsNightlyMock
 from connectors.types import AuthorizationState
 from db.seeds import full_v1 as seed
@@ -148,7 +149,7 @@ def test_source_retries_keep_known_settings_and_distinct_next_steps(stores):
         assert view["milestones"]["DIFFERENCES"]["completed"] == ["check_in"]
 
 
-def approve_availability(ctx, store, authority, kind, scope):
+def approve_availability(ctx, store, authority, kind, scope, *, vertical=None, vertical_version=None):
     tenant = ctx.tenant
     repo = PostgresAuthorizationRepository(ctx.conn, tenant_id=tenant, authority=authority)
     auth = AuthorizationService(repo)
@@ -168,6 +169,10 @@ def approve_availability(ctx, store, authority, kind, scope):
                    approval_option_id="approve", manifest_items=[item], max_uses=2, principal_kind=kind)
     if scope:
         payload["resource_scope"] = scope
+    if vertical is not None:
+        payload["vertical"] = vertical
+    if vertical_version is not None:
+        payload["vertical_version"] = vertical_version
     decision, nonce = auth.create_decision(
         tenant_id=tenant, work_id=work, decision_type="AUTHORITY_GRANT",
         options=[dict(option_id="approve", description="批准")], display_payload=payload,
@@ -244,3 +249,143 @@ def test_understand_resume_and_conflicts(stores):
                 for _, service, predicate in questions:
                     for value in ("甲", "乙"):
                         publish(ctx, a, service, predicate, value, "TABLE", external_ref=predicate + value)
+
+
+def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
+    session, a, b = stores
+    at = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    exp_account = MockAccount(a["store"], a["account"], at)
+    exp = ExperienceReservationMock({}, account=exp_account)
+    api = Onboarding({a["account"]: exp})
+
+    north = session.switch(a["store"])
+    with session.command(north) as ctx:
+        start = api.change(
+            ctx, "OTA", 0, "START",
+            services=["diving_school"],
+            description="提供水肺潛水課程，需要裝備與教練",
+        )
+        assert start["detail"]["vertical_drafts"]["diving_school"]["status"] == "DRAFT"
+        publish(ctx, a, "dive", "description", "含教學裝備", "DOCUMENT", external_ref="dive-faq")
+        api.change(
+            ctx, "OTA", 1, "SOURCE",
+            source=Source(Scope(ctx.tenant, ctx.tenant), a["account"], "v1", at,
+                          "OTA", ReadState.READ, operations=("booking",)),
+        )
+        api.change(
+            ctx, "OTA", 2, "POLICY", operation="booking.create",
+            expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        )
+        draft_view = api.resume(ctx, "OTA")
+        vc_a_dict = draft_view["verticals"]["diving_school"]
+        assert vc_a_dict["version"] == "v1"
+        assert {"faq", "policy", "booking", "payment", "refund", "equipment", "instructor"} <= {
+            b["field"] for b in vc_a_dict["basis"]
+        }
+        assert {r["value"] for r in draft_view["answers"]} == {"含教學裝備"}
+        op_draft = draft_view["operations"]["booking.create"]
+        assert "MISSING_CAPACITY_MODEL" in op_draft["gaps"]
+        assert "UNCONFIRMED_VERTICAL_CONFIG" in op_draft["gaps"]
+        with pytest.raises(PermissionError, match="MISSING_CAPACITY_MODEL"):
+            api.change(ctx, "OTA", 3, "ENABLE", operation="booking.create")
+        api.change(ctx, "OTA", 3, "CONFIRM_VERTICAL", vertical="diving_school", capacity_model="TIMESLOT")
+        confirmed_view = api.resume(ctx, "OTA")
+        assert confirmed_view["verticals"]["diving_school"]["version"] == "v2"
+        assert confirmed_view["verticals"]["diving_school"]["status"] == "CONFIRMED"
+        assert confirmed_view["operations"]["booking.create"]["state"] == "BLOCKED"
+        assert "MISSING_POLICY" in confirmed_view["operations"]["booking.create"]["gaps"]
+        with pytest.raises(PermissionError, match="MISSING_POLICY"):
+            api.change(ctx, "OTA", 4, "ENABLE", operation="booking.create")
+        api.change(
+            ctx, "OTA", 4, "POLICY", operation="booking.create",
+            expires_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        )
+        assert api.resume(ctx, "OTA")["operations"]["booking.create"]["state"] == "READY"
+        api.change(ctx, "OTA", 5, "ENABLE", operation="booking.create")
+        assert api.resume(ctx, "OTA")["available"] == ["booking.create"]
+        proposal = api.export_platform_promotion_proposal(ctx, "OTA", "diving_school")
+        assert proposal["requires_platform_review"] is True
+        assert proposal["sanitized"] is True
+        assert proposal["vertical_key"] == "REDACTED_CUSTOM_VERTICAL"
+        assert "diving_school" not in str(proposal)
+        assert a["store"] not in str(proposal) and a["account"] not in str(proposal)
+        assert "merchant_description" not in str(proposal)
+
+    # 另一租戶在 RLS 下看不到 store A 的業態設定，並取得獨立的 v1 DRAFT。
+    south = session.switch(b["store"])
+    with session.command(south) as ctx:
+        assert ctx.conn.execute("SELECT 1 FROM onboarding_vertical_config").fetchall() == []
+        conn = ctx.conn
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"), conn.transaction():
+            conn.execute(
+                """INSERT INTO onboarding_vertical_config
+                   (tenant_id, vertical_key, version, status, actor_id, config)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (a["store"], "diving_school", 99, "DRAFT", ctx.actor, "{}"),
+            )
+        with pytest.raises(PermissionError):
+            api.change(ctx, "OTA", 0, "START", services=["diving_school"], vertical_configs=[vc_a_dict])
+        api.change(
+            ctx, "OTA", 0, "START",
+            services=["diving_school"],
+            description="提供潛水安全須知",
+        )
+        other_view = api.resume(ctx, "OTA")
+        vc_b = other_view["verticals"]["diving_school"]
+        assert vc_b["version"] == "v1"
+        assert vc_b["status"] == "DRAFT"
+        assert vc_b["owner_scope"]["tenant_id"] == b["store"]
+        assert vc_b["document_fields"] == ["safety_briefing"]
+        assert other_view["available"] == []
+    with pytest.raises(PermissionError), session.command(north):
+        pass
+
+
+def test_custom_vertical_auto_policy_requires_matching_vertical_grant(stores):
+    session, a, _ = stores
+    scope = session.switch(a["store"])
+    at = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    account = MockAccount(a["store"], a["account"], at)
+    authority = Sources()
+    api = Onboarding({a["account"]: PmsNightlyMock({}, account=account)}, authority)
+    key = "availability.read"
+    with session.command(scope) as ctx:
+        authority.employee = dict(actor_kind="EMPLOYEE", actor_id=ctx.actor)
+        approve_availability(ctx, a, authority, "AI_AGENT", "TENANT_TARGET_TYPE")
+        src_v1 = Source(
+            Scope(ctx.tenant, ctx.tenant), a["account"], "v1", at, "OTA",
+            ReadState.READ, operations=("room_availability",), vertical="villa",
+        )
+        api.change(ctx, "OTA", 0, "START", services=["villa"], work=["room_availability"], sources=[src_v1])
+        api.change(ctx, "OTA", 1, "CONFIRM_VERTICAL", vertical="villa", capacity_model="ROOM_NIGHT")
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        assert row["state"] == "BLOCKED"
+        assert row["policy"] is None and "MISSING_POLICY" in row["gaps"]
+        with pytest.raises(PermissionError, match="MISSING_POLICY"):
+            api.change(ctx, "OTA", 2, "ENABLE", operation=key)
+        grant_v2 = approve_availability(
+            ctx, a, authority, "AI_AGENT", "TENANT_TARGET_TYPE",
+            vertical="villa", vertical_version="v2",
+        )
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        assert row["state"] == "READY" and row["policy"]["grant"] == grant_v2
+        api.change(ctx, "OTA", 2, "ENABLE", operation=key)
+        assert api.resume(ctx, "OTA")["available"] == [key]
+        api.change(ctx, "OTA", 3, "CONFIRM_VERTICAL", vertical="villa", capacity_model="ROOM_NIGHT")
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        assert row["state"] == "BLOCKED"
+        assert row["policy"] is None and "MISSING_POLICY" in row["gaps"]
+        with pytest.raises(PermissionError, match="MISSING_POLICY"):
+            api.change(ctx, "OTA", 4, "ENABLE", operation=key)
+        grant_v3 = approve_availability(
+            ctx, a, authority, "AI_AGENT", "TENANT_TARGET_TYPE",
+            vertical="villa", vertical_version="v3",
+        )
+    with session.command(scope) as ctx:
+        row = api.resume(ctx, "OTA")["operations"][key]
+        assert row["state"] == "READY" and row["policy"]["grant"] == grant_v3
+        api.change(ctx, "OTA", 4, "ENABLE", operation=key)
+        assert api.resume(ctx, "OTA")["available"] == [key]
