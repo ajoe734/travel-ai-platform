@@ -3,14 +3,58 @@
 // 登入由瀏覽器 context 的 Authorization 標頭注入，頁面本身沒有憑證。範圍與替身見
 // docs/verification/workbench-browser/README.md。
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { expect, test as base } from '@playwright/test';
 import { ID, Scenario, clientFile, startServer } from './server.mjs';
 
 const HOST = fileURLToPath(new URL('./api_server.py', import.meta.url));
+const RUN_FULL_V1 = fileURLToPath(new URL('../../scripts/run_full_v1.py', import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const PHONE_PORTS = {
+  chromium: 18090,
+  firefox: 18100,
+  webkit: 18110,
+  'chromium-touch': 18120,
+  'firefox-touch': 18130,
+  'webkit-touch': 18140,
+};
+
+function phoneDbEnv(extra = {}) {
+  const adminUrl = process.env.ENG02_ADMIN_DATABASE_URL;
+  if (!adminUrl) throw new Error('只能使用本機的拋棄式 PostgreSQL（缺少 ENG02_ADMIN_DATABASE_URL）');
+  const parsed = new URL(adminUrl);
+  if (!['localhost', '127.0.0.1'].includes(parsed.hostname)) {
+    throw new Error('只能使用本機的拋棄式 PostgreSQL');
+  }
+  return {
+    PATH: process.env.PATH ?? '',
+    FV1_PROVIDER_MODE: 'offline',
+    FV1_DEV_PORT: parsed.port || '5432',
+    ...extra,
+  };
+}
+
+function phoneAdminPassword() {
+  return decodeURIComponent(new URL(process.env.ENG02_ADMIN_DATABASE_URL).password);
+}
+
+function phoneCli(args, env) {
+  return new Promise(resolve => {
+    const child = spawn(process.env.PYTHON ?? 'python3', [RUN_FULL_V1, 'phone-acceptance', ...args], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('close', code => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+  });
+}
 
 async function startHost(options) {
   const child = spawn(process.env.PYTHON ?? 'python3', [HOST], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -1384,5 +1428,345 @@ test('TOUCH-AGAIN 接手或交還成立後重點原位置，仍在原 Thread 且
   for (const user of Object.values(opened)) {
     await tap(user.page, 'check-transfer-btn');
     await expect(app(user.page)).toContainText('已查核尚未接通（REQUESTED');
+  }
+});
+
+// 使用 scripts/run_full_v1.py phone-acceptance 的單一指令啟動固定埠同源工作台。
+// 不注入 Playwright extraHTTPHeaders；結果只屬於瀏覽器引擎模擬，不是實機證據。
+test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登入與鍵盤實測包流程', async ({ browser }, testInfo) => {
+  const port = PHONE_PORTS[testInfo.project.name];
+  expect(port, `未設定專案埠：${testInfo.project.name}`).toBeTruthy();
+  mkdirSync(testInfo.outputDir, { recursive: true });
+  const stateFile = join(testInfo.outputDir, 'phone-acceptance.json');
+  const dbName = `fv1_dev_${randomBytes(8).toString('hex')}`;
+  const appPassword = randomBytes(16).toString('hex');
+  const adminPassword = phoneAdminPassword();
+  const baseEnv = phoneDbEnv({ FV1_DEV_DB: dbName, FV1_DEV_APP_PASSWORD: appPassword });
+  const createEnv = { ...baseEnv, FV1_DEV_ADMIN_PASSWORD: adminPassword };
+
+  const activeId = page => page.evaluate(() => (document.activeElement === document.body ? 'body' : document.activeElement.id));
+  const tabTimes = async (page, count, key = 'Tab') => {
+    for (let i = 0; i < count; i++) await page.keyboard.press(key);
+  };
+
+  let created = false;
+  let context;
+  try {
+    // 正式模式與非回環綁定必須在啟動前就被拒絕。
+    const prodRefused = await phoneCli(['start', '--port', String(port), '--state-file', stateFile],
+      { ...baseEnv, ENVIRONMENT: 'production' });
+    expect(prodRefused.code).toBe(1);
+    expect(prodRefused.stderr).toContain('正式模式');
+
+    const hostRefused = await phoneCli(['start', '--host', '0.0.0.0', '--port', String(port), '--state-file', stateFile],
+      baseEnv);
+    expect(hostRefused.code).toBe(1);
+    expect(hostRefused.stderr).toContain('127.0.0.1');
+
+    // 未啟用合成登入時，不帶額外標頭的瀏覽器登入必停在 401「登入逾時」（重現缺口 2）。
+    const noInjectStart = await phoneCli(
+      ['start', '--create-db', '--no-synthetic-login', '--port', String(port), '--lease-hours', '4', '--state-file', stateFile],
+      createEnv,
+    );
+    expect(noInjectStart.code, noInjectStart.stderr).toBe(0);
+    created = true;
+    const noInjectInfo = JSON.parse(noInjectStart.stdout);
+    expect(noInjectInfo.host).toBe('127.0.0.1');
+    expect(noInjectInfo.port).toBe(port);
+    expect(noInjectInfo.synthetic_login_enabled).toBe(false);
+
+    context = await browser.newContext();
+    const unauthPage = await context.newPage();
+    await unauthPage.goto(noInjectInfo.url);
+    await unauthPage.fill('#login-owner', 'phone-staff');
+    const unauthorized = unauthPage.waitForResponse(res => res.url().endsWith('/v1/context'));
+    await unauthPage.click('#login-btn');
+    expect((await unauthorized).status()).toBe(401);
+    await expect(app(unauthPage)).toContainText('登入逾時');
+    await context.close();
+    context = undefined;
+
+    const pauseStop = await phoneCli(['stop', '--port', String(port), '--state-file', stateFile], baseEnv);
+    expect(pauseStop.code, pauseStop.stderr).toBe(0);
+    expect(JSON.parse(pauseStop.stdout).dropped_db).toBe(false);
+
+    // 同一顆已初始化拋棄式資料庫不需管理員密碼即可啟動合成登入入口。
+    const started = await phoneCli(
+      ['start', '--port', String(port), '--lease-hours', '4', '--state-file', stateFile],
+      baseEnv,
+    );
+    expect(started.code, started.stderr).toBe(0);
+    const info = JSON.parse(started.stdout);
+    expect(info.host).toBe('127.0.0.1');
+    expect(info.port).toBe(port);
+    expect(info.synthetic_login_enabled).toBe(true);
+    expect(info.thread_mobile_id).toMatch(UUID);
+    expect(info.thread_keyboard_id).toMatch(UUID);
+    expect(info.thread_mobile_id).not.toBe(info.thread_keyboard_id);
+    expect(Date.parse(info.expires_at) - Date.now()).toBeGreaterThan(3 * 60 * 60 * 1000);
+
+    const status = await phoneCli(['status', '--port', String(port), '--state-file', stateFile], baseEnv);
+    expect(status.code, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout).thread_keyboard_id).toBe(info.thread_keyboard_id);
+
+    // 依手機實測包第二部分（B01–B41）全程只用鍵盤操作，無 extraHTTPHeaders。
+    context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await context.newPage();
+    await page.goto(info.url);
+    await tabTimes(page, 1);
+    expect(await activeId(page)).toBe('login-owner');
+    await page.keyboard.type('phone-staff');
+    await tabTimes(page, 1);
+    expect(await activeId(page)).toBe('login-btn');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#home-heading')).toHaveText('工作台');
+    expect(await activeId(page)).toBe('home-heading');
+
+    await tabTimes(page, 1);
+    expect(await activeId(page)).toBe('thread-id-input');
+    await page.keyboard.type(info.thread_keyboard_id);
+    await tabTimes(page, 1);
+    expect(await activeId(page)).toBe('open-thread-btn');
+    await page.keyboard.press('Space');
+    await expect(page.locator('#thread-heading')).toContainText(info.thread_keyboard_id);
+    await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 3');
+    expect(await activeId(page)).toBe('thread-heading');
+
+    for (const [btn, heading] of [
+      ['view-citations-btn', 'citations-heading'],
+      ['view-receipts-btn', 'receipts-heading'],
+      ['view-audio-btn', 'audio-heading'],
+    ]) {
+      await tabTimes(page, 1);
+      expect(await activeId(page)).toBe(btn);
+      await page.keyboard.press('Enter');
+      await expect(page.locator(`#${heading}`)).toBeVisible();
+      expect(await activeId(page)).toBe(heading);
+      await tabTimes(page, 1);
+      expect(await activeId(page)).toBe('back-btn');
+      await page.keyboard.press('Enter');
+      await expect(page.locator('#thread-heading')).toBeVisible();
+      expect(await activeId(page)).toBe(btn);
+    }
+
+    await tabTimes(page, 1);
+    expect(await activeId(page)).toBe('claim-btn');
+    await page.keyboard.press('Enter');
+    await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+    expect(await activeId(page)).toBe('claim-btn');
+    await page.keyboard.press('Enter');
+    await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+
+    await tabTimes(page, 6);
+    expect(await activeId(page)).toBe('reply-text');
+    await page.keyboard.insertText('已為您查核保留');
+    await tabTimes(page, 1, 'Shift+Tab');
+    expect(await activeId(page)).toBe('reply-causation');
+    await tabTimes(page, 1);
+    expect(await activeId(page)).toBe('reply-text');
+    await expect(page.locator('#reply-text')).toHaveValue('已為您查核保留');
+    await tabTimes(page, 1);
+    expect(await activeId(page)).toBe('reply-submit');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('li.event')).toHaveCount(2);
+    await expect(page.locator('#reply-text')).toHaveValue('');
+
+    await tabTimes(page, 2);
+    expect(await activeId(page)).toBe('transfer-submit');
+    await page.keyboard.press('Enter');
+    await expect(app(page)).toContainText('已送出轉接請求');
+    expect(await activeId(page)).toBe('thread-heading');
+
+    await tabTimes(page, 12);
+    expect(await activeId(page)).toBe('check-transfer-btn');
+    await page.keyboard.press('Enter');
+    await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
+    expect(await activeId(page)).toBe('check-transfer-btn');
+
+    const pbx = await phoneCli(
+      ['pbx', '--thread', 'keyboard', '--state', 'BRIDGED_CONNECTED', '--port', String(port), '--state-file', stateFile],
+      baseEnv,
+    );
+    expect(pbx.code, pbx.stderr).toBe(0);
+    await page.keyboard.press('Enter');
+    await expect(app(page)).toContainText('已查核接通');
+    expect(await activeId(page)).toBe('thread-heading');
+
+    await tabTimes(page, 7);
+    expect(await activeId(page)).toBe('return-summary');
+    await page.keyboard.insertText('已協助回覆並完成轉接查核');
+    await tabTimes(page, 1);
+    expect(await activeId(page)).toBe('return-unresolved');
+    await page.keyboard.insertText('確認車次');
+    await tabTimes(page, 2, 'Shift+Tab');
+    expect(await activeId(page)).toBe('release-btn');
+    await page.keyboard.press('Enter');
+    await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+    expect(await activeId(page)).toBe('release-btn');
+
+    await tabTimes(page, 7);
+    expect(await activeId(page)).toBe('back-btn');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#home-heading')).toHaveText('工作台');
+    expect(await activeId(page)).toBe('open-thread-btn');
+
+    // B29–B41 視窗寬度與無音訊文字替代核對。
+    await tabTimes(page, 1, 'Shift+Tab');
+    expect(await activeId(page)).toBe('thread-id-input');
+    await page.keyboard.type(info.thread_keyboard_id);
+    await tabTimes(page, 1);
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#thread-heading')).toContainText(info.thread_keyboard_id);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await expect(app(page)).toContainText('目前也沒有可呈現的文字替代內容');
+
+    // 重置資料後應拿到全新的 Thread 與涵蓋整段實測的租約期限。
+    const reset = await phoneCli(['reset', '--port', String(port), '--state-file', stateFile], baseEnv);
+    expect(reset.code, reset.stderr).toBe(0);
+    const resetInfo = JSON.parse(reset.stdout);
+    expect(resetInfo.thread_mobile_id).not.toBe(info.thread_mobile_id);
+    expect(resetInfo.thread_keyboard_id).not.toBe(info.thread_keyboard_id);
+    expect(Date.parse(resetInfo.expires_at) - Date.now()).toBeGreaterThan(3 * 60 * 60 * 1000);
+    await page.goto(info.url);
+    await page.fill('#login-owner', 'phone-staff');
+    await page.click('#login-btn');
+    await page.fill('#thread-id-input', resetInfo.thread_keyboard_id);
+    await page.click('#open-thread-btn');
+    await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 3');
+
+    testInfo.annotations.push({
+      type: 'simulation_only',
+      description: '瀏覽器引擎模擬（非實機證據，不得填入 device_test 或 PHYSICAL_DEVICE_SOURCES）',
+    });
+  } finally {
+    if (context) await context.close();
+    const stopped = await phoneCli(
+      ['stop', ...(created ? ['--drop-db'] : []), '--port', String(port), '--state-file', stateFile],
+      createEnv,
+    );
+    if (created) {
+      expect(stopped.code, stopped.stderr).toBe(0);
+      expect(JSON.parse(stopped.stdout).dropped_db).toBe(true);
+      const afterStatus = await phoneCli(['status', '--port', String(port), '--state-file', stateFile], baseEnv);
+      expect(afterStatus.code).not.toBe(0);
+      await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
+    }
+  }
+});
+
+test('TOUCH-PHONE 手機觸控視窗以單一指令啟動隔離入口並走完手機實測包 A01–A39 核心操作', async ({ browser }, testInfo) => {
+  const port = PHONE_PORTS[testInfo.project.name];
+  expect(port, `未設定專案埠：${testInfo.project.name}`).toBeTruthy();
+  mkdirSync(testInfo.outputDir, { recursive: true });
+  const stateFile = join(testInfo.outputDir, 'phone-acceptance-touch.json');
+  const dbName = `fv1_dev_${randomBytes(8).toString('hex')}`;
+  const appPassword = randomBytes(16).toString('hex');
+  const baseEnv = phoneDbEnv({ FV1_DEV_DB: dbName, FV1_DEV_APP_PASSWORD: appPassword });
+  const createEnv = { ...baseEnv, FV1_DEV_ADMIN_PASSWORD: adminPassword };
+
+  let created = false;
+  let context;
+  try {
+    const started = await phoneCli(
+      ['start', '--create-db', '--port', String(port), '--lease-hours', '4', '--state-file', stateFile],
+      createEnv,
+    );
+    expect(started.code, started.stderr).toBe(0);
+    created = true;
+    const info = JSON.parse(started.stdout);
+    expect(info.host).toBe('127.0.0.1');
+    expect(info.port).toBe(port);
+    expect(Date.parse(info.expires_at) - Date.now()).toBeGreaterThan(3 * 60 * 60 * 1000);
+
+    context = await browser.newContext();
+    const page = await context.newPage();
+    await watchTouch(page);
+    await page.goto(info.url);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    // A01–A05：登入並開啟 THREAD_MOBILE_ID
+    await type(page, 'login-owner', 'phone-staff');
+    await tap(page, 'login-btn');
+    await type(page, 'thread-id-input', info.thread_mobile_id);
+    await tap(page, 'open-thread-btn');
+    await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 3');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    // A07–A12：三個子頁檢視與返回
+    for (const [btn, heading] of [
+      ['view-citations-btn', 'citations-heading'],
+      ['view-receipts-btn', 'receipts-heading'],
+      ['view-audio-btn', 'audio-heading'],
+    ]) {
+      await tap(page, btn);
+      await expect(page.locator(`#${heading}`)).toBeVisible();
+      await tap(page, 'back-btn');
+      await expect(page.locator('#thread-heading')).toBeVisible();
+    }
+
+    // A15–A17：清除預填 inbox、輸入中文接手原因、接手並原位連點兩下
+    await page.tap('#take-over-reason');
+    await page.locator('#take-over-reason').fill('');
+    await page.keyboard.insertText('旅客要求改期');
+    await expect(page.locator('#take-over-reason')).toHaveValue('旅客要求改期');
+    const [claimX, claimY] = await center(page, 'claim-btn');
+    await page.touchscreen.tap(claimX, claimY);
+    await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+    await page.touchscreen.tap(claimX, claimY);
+    await page.touchscreen.tap(claimX, claimY);
+    await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+
+    // A20–A21：回覆
+    await type(page, 'reply-text', '已為您查核保留');
+    await tap(page, 'reply-submit');
+    await expect(page.locator('li.event')).toHaveCount(2);
+    await expect(page.locator('#reply-text')).toHaveValue('');
+
+    // A23–A27：轉接、查核、控制端送入 PBX 結果、重新查核
+    await tap(page, 'transfer-submit');
+    await expect(app(page)).toContainText('已送出轉接請求');
+    await tap(page, 'check-transfer-btn');
+    await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
+    const pbx = await phoneCli(
+      ['pbx', '--thread', 'mobile', '--state', 'BRIDGED_CONNECTED', '--port', String(port), '--state-file', stateFile],
+      baseEnv,
+    );
+    expect(pbx.code, pbx.stderr).toBe(0);
+    await tap(page, 'check-transfer-btn');
+    await expect(app(page)).toContainText('已查核接通');
+
+    // A28–A31：交還並原位再點一下
+    await type(page, 'return-summary', '已協助回覆並完成轉接查核');
+    await type(page, 'return-unresolved', '確認車次');
+    await page.keyboard.press('Enter');
+    await page.keyboard.insertText('寄送新票');
+    await expect(page.locator('#return-unresolved')).toHaveValue('確認車次\n寄送新票');
+    const [releaseX, releaseY] = await center(page, 'release-btn');
+    await page.touchscreen.tap(releaseX, releaseY);
+    await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+    await page.touchscreen.tap(releaseX, releaseY);
+    await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+
+    // A39：登出清空畫面與瀏覽器儲存
+    await tap(page, 'logout-btn');
+    await expect(page.locator('#login-btn')).toBeVisible();
+    expect(await page.evaluate(() => ({
+      stored: localStorage.length + sessionStorage.length,
+      cookie: document.cookie,
+      owner: document.getElementById('login-owner')?.value ?? '',
+    }))).toEqual({ stored: 0, cookie: '', owner: '' });
+    expect(await page.locator('#threadApp').innerHTML()).not.toContain(info.thread_mobile_id);
+
+    testInfo.annotations.push({
+      type: 'simulation_only',
+      description: '窄螢幕觸控瀏覽器引擎模擬（非實機證據，不得填入 device_test 或 PHYSICAL_DEVICE_SOURCES）',
+    });
+  } finally {
+    if (context) await context.close();
+    if (created) {
+      const stopped = await phoneCli(['stop', '--drop-db', '--port', String(port), '--state-file', stateFile], createEnv);
+      expect(stopped.code, stopped.stderr).toBe(0);
+      expect(JSON.parse(stopped.stdout).dropped_db).toBe(true);
+    }
   }
 });

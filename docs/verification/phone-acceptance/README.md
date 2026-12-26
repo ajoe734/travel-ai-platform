@@ -1,8 +1,9 @@
 # 手機實測包：`V1-AT-047` 與 `V1-AT-060`
 
 > [!CAUTION]
-> **目前狀態：不可執行（兩項前置工程缺口尚未補齊）。**
-> 依現行程式碼，手機瀏覽器直接開啟工作台並點登入**必停在「登入逾時」（HTTP 401）**，且目前**沒有可直接給手機使用的同源工作台執行入口**。請先確認下方「執行前準備 → 兩項前置缺口」已由負責人補齊並通過查驗，**前置未完成前不得開始執行 A01 或 B01**。
+> **目前狀態：兩項前置隔離工程入口已於 `scripts/run_full_v1.py phone-acceptance` 實作（僅綁定 `127.0.0.1`），但尚未登錄任何實體手機實測證據。**
+> 實際讓實體手機連入隔離測試機前，仍須由人員另行依[隔離連線方案比較](./isolated-connection-options.md)決定並核准私人連線方式；**本實測包不對外開放、不開隧道、不安裝連線服務、不產生費用、不放入真實資料**。
+> 若在未啟用測試用合成登入（`--no-synthetic-login`）的情況下直接開啟工作台，瀏覽器仍會停在「登入逾時」（HTTP 401）。
 
 本文件供測試人員以實體手機與實體鍵盤／第二裝置執行 `VOICE-E2E-TRAVEL-01` 的實機驗收操作，對應：
 
@@ -27,11 +28,37 @@
 
 ## 執行前準備
 
-### 前置缺口確認（兩項均未勾選前，本實測包不可執行）
+### 前置缺口確認（兩項本機隔離入口已補齊；實際手機連線與實機收證仍待人工安排）
 
-- [ ] **缺口 1（同源工作台執行入口）已補齊**：[scripts/run_full_v1.py](../../../scripts/run_full_v1.py) 的 `serve` 尚未配置 `threads` 也未掛載 `clients/full_v1/` 靜態檔，而 [api_server.py](../../../tests/full_v1_browser/api_server.py) 由 Playwright 以 `stdin` 驅動且綁定隨機埠。需由**平台後端／測試環境工程負責人**在隔離測試機提供綁定 `127.0.0.1` 固定埠的同源入口（掛載 `clients/full_v1/`、正式 `Application`＋`ThreadRuntime`＋拋棄式 PostgreSQL 16，版本號為 `NEW_MERGE_SHA`）。
-- [ ] **缺口 2（`Authorization: Bearer` 認證標頭注入）已補齊**：[thread-workbench.html](../../../clients/full_v1/thread-workbench.html) 第 53 行的 `fetch` 不帶憑證，[services/application/http.py](../../../services/application/http.py) 的 `StaticSessionResolver` 只認 `Authorization: Bearer`。CI 是靠 [api.spec.mjs](../../../tests/full_v1_browser/api.spec.mjs) 第 66 行 Playwright `extraHTTPHeaders` 注入，`SRC-01`（同檔第 175–180 行）已斷言未注入時回 `401`（「登入逾時」）。需由**測試環境建置負責人／部署認證邊界負責人**在隔離測試機的本機反向代理對 `/v1/*` 注入合成測試帳號的 `Authorization: Bearer` 標頭（或完成正式部署端登入邊界）。
-  - **安全提醒**：一旦由反向代理注入合成登入，**任何能連到該測試網址者都不需密碼，等同已登入並持有該合成帳號權限**；請務必依[隔離連線方案比較](./isolated-connection-options.md)嚴格鎖定存取邊界（建議方案 A：Tailscale ACL 僅放行指定測試手機節點；第二部分若改用另一台桌機／筆電則最多加入該單一指定第二裝置節點，或直接於測試機本機執行）。
+- [x] **缺口 1（同源工作台執行入口）已補齊（`127.0.0.1` 隔離測試入口）**：已於 [scripts/run_full_v1.py](../../../scripts/run_full_v1.py) 新增 `phone-acceptance` 子指令，並於 [services/application/__main__.py](../../../services/application/__main__.py) 新增 `create_same_origin_workbench_wsgi` 與 `PhoneAcceptanceHarness`。單一指令即可綁定 `127.0.0.1` 固定埠（預設 `8090`），同時提供 `clients/full_v1/` 靜態檔與正式 `Application`＋`ThreadRuntime`＋拋棄式 PostgreSQL 16，並備妥兩筆獨立測試 Thread（`thread_mobile_id`、`thread_keyboard_id`）及預設 4 小時租約。
+- [x] **缺口 2（測試入口合成登入注入）已補齊（正式模式嚴格拒絕）**：`SameOriginWorkbenchWSGI` 僅在隔離測試入口明確允許（`allow_synthetic_login=True`）、`ThreadRuntime.environment == "MOCK"`、`StaticSessionResolver`、`bind_host == "127.0.0.1"`、`FV1_PROVIDER_MODE == "offline"` 且無正式／預發布環境變數時，才對未帶 `Authorization` 標頭的 `/v1/*` 請求注入合成測試帳號憑證（`phone-staff`）。**正式模式、`--no-synthetic-login` 或無效明確憑證一律拒絕**；前端 `clients/full_v1/` 未寫死任何憑證。
+  - **安全提醒**：一旦啟用測試入口合成登入注入，**任何能連到該測試網址者都不需密碼，等同已登入並持有該合成帳號權限**；本機入口只綁 `127.0.0.1`，不對外開放。若人員後續決定讓實體手機連入，請務必依[隔離連線方案比較](./isolated-connection-options.md)嚴格鎖定存取邊界。
+  - **證據界線**：本卡 `PHONE-ENTRY` 與 `TOUCH-PHONE` 的 Playwright 驗證僅屬**瀏覽器引擎模擬**，**不是**實機證據，也不得填入 `device_test` 或 `PHYSICAL_DEVICE_SOURCES`；詳細紀錄見 [dev-70-evidence.md](./dev-70-evidence.md)。
+
+### 本機隔離測試入口指令（僅限允許啟動服務之隔離測試機，只綁 `127.0.0.1`）
+
+```bash
+# 啟動（建立拋棄式 PostgreSQL 資料庫、初始化遷移與兩筆 4 小時租約 Thread，只綁 127.0.0.1:8090）
+FV1_DEV_PORT=5432 FV1_DEV_ADMIN_PASSWORD='<隔離PG管理密碼>' \
+  python3 scripts/run_full_v1.py phone-acceptance start --create-db --port 8090 --lease-hours 4
+
+# 查詢狀態（回傳 url、thread_mobile_id、thread_keyboard_id、expires_at）
+python3 scripts/run_full_v1.py phone-acceptance status --port 8090
+
+# 送入 PBX 轉接結果（RINGING / BRIDGED_CONNECTED / FAILED_NO_AGENT）
+python3 scripts/run_full_v1.py phone-acceptance pbx --thread mobile --state BRIDGED_CONNECTED --port 8090
+python3 scripts/run_full_v1.py phone-acceptance pbx --thread keyboard --state BRIDGED_CONNECTED --port 8090
+
+# 重置兩筆全新實測 Thread（更新租約期限涵蓋整段實測）
+python3 scripts/run_full_v1.py phone-acceptance reset --port 8090
+
+# 完整關閉並刪除本次建立的拋棄式資料庫
+FV1_DEV_ADMIN_PASSWORD='<隔離PG管理密碼>' \
+  python3 scripts/run_full_v1.py phone-acceptance stop --port 8090 --drop-db
+```
+
+> 若要重現修正前缺口 2（未注入憑證時停在「登入逾時」），可在 `start` 加上 `--no-synthetic-login`。
+> 啟動後在服務子程序內只保留 `app_role` 非管理員密碼，不保留管理員密碼；且 `offline_loopback_only` 稽核鉤子會封鎖 DNS 與所有非 `127.0.0.1` socket 連線／綁定。
 
 ### 蘋果裝置（macOS／iOS）鍵盤與縮放前置設定
 
@@ -61,10 +88,10 @@
      - 含一筆狀態為 **`RUNNING`** 的活動 **`Work`**
      - **租約有效期限 `expires_at` 須涵蓋整段測試時間**（建議至少比預計完成時間多留 30–60 分鐘餘裕）。依 [timeline_projection.py](../../../services/conversations/timeline_projection.py) 第 501–503 行與 [thread-workbench.mjs](../../../clients/full_v1/thread-workbench.mjs) 第 129 行，租約到期後（`lease_active=false`）操作區會顯示「目前沒有有效的租約，不能接手、回覆或交還。」，無法執行 `claim`、`reply` 或 `release`。
    - **為何不可共用同一筆**：依 [api.spec.mjs](../../../tests/full_v1_browser/api.spec.mjs) 的 `FLOW-01` 實測流程，第一部分執行轉接後通話會進入 `TRANSFERRING` 或 `CLOSED`（不再出現在可轉接清單），執行交還後租約會回到 `AI_ACTIVE`（無法再按「接手（claim）」）。
-   - **單筆重置備案**：若隔離環境一次只能提供一筆 Thread，則第一部分完成後、**開始第二部分 B01 之前**，須由**測試環境負責人**重置拋棄式資料庫，重新建立一筆符合上述五個條件（含涵蓋整段第二部分的 `expires_at`）的全新測試 Thread。
+   - **單筆重置備案**：若需要重新開始任一部分，由**測試環境負責人**執行 `python3 scripts/run_full_v1.py phone-acceptance reset --port 8090` 重建全新 `thread_mobile_id` 與 `thread_keyboard_id`（預設租約期限為執行當下起算 4 小時，亦可於啟動時以 `--lease-hours` 調整）。
 4. **PBX 轉接結果由誰送入**：
    - 工作台點按「送出轉接」後，伺服器只會記錄 `REQUESTED`（尚未接通）；畫面本身不會自動變成接通或失敗。
-   - 後續的 **`RINGING`** 與 **`BRIDGED_CONNECTED`**（或失敗時送入 **`FAILED_NO_AGENT`**；控制介面依 `api_server.py` 的 `TransferState[state]` 受理，`FAILED` 是畫面查核後的狀態）結果，必須由**測試環境負責人（透過隔離測試主機的控制介面，或真實測試 PBX／SIP 系統）**依下表指定時機送入。測試人員在 **A25–A27** 與 **B21–B23** 依序執行通知、等待負責人確認送入、再重新查核轉接結果。
+   - 後續的 **`RINGING`** 與 **`BRIDGED_CONNECTED`**（或失敗時送入 **`FAILED_NO_AGENT`**）結果，由**測試環境負責人執行 `python3 scripts/run_full_v1.py phone-acceptance pbx --thread <mobile|keyboard> --state <狀態> --port 8090`（或使用真實測試 PBX／SIP 系統）**依下表指定時機送入。測試人員在 **A25–A27** 與 **B21–B23** 依序執行通知、等待負責人確認送入、再重新查核轉接結果。
 5. **靜音與隱私**：
    - 全程將手機與電腦**設為靜音／關閉媒體音量**（同時驗證無音訊環境）。
    - 開始螢幕錄影前開啟勿擾模式，避免個人通知、通訊軟體預覽或個資入鏡。
@@ -81,7 +108,7 @@
 | 步驟 | 單一動作 | 預期畫面（肉眼可判斷） | 必附證據 |
 | --- | --- | --- | --- |
 | A01 | 在手機瀏覽器開啟負責人提供的隔離工作台網址 | 顯示「登入」標題、「使用者」輸入框、「登入」按鈕；左右滑動沒有橫向捲動條，文字與按鈕不超出螢幕右邊界 | 截圖 `S01` |
-| A02 | 在「使用者」輸入框輸入負責人提供的合成測試帳號名稱 | 輸入框顯示剛輸入的帳號文字，畫面不跳動 | — |
+| A02 | 在「使用者」輸入框輸入負責人提供的合成測試帳號名稱（隔離入口預設為 `phone-staff`） | 輸入框顯示剛輸入的帳號文字，畫面不跳動 | — |
 | A03 | 點「登入」按鈕 | 進入「工作台」畫面，顯示「Thread ID」、「切換店家（租戶 id）」與「登出」按鈕（若停在「登入逾時」，代表前置缺口 2 未完成，請立即停止回報） | 截圖 `S02` |
 | A04 | 在「Thread ID」輸入框輸入 **`THREAD_MOBILE_ID`** | 輸入框完整顯示 `THREAD_MOBILE_ID` | — |
 | A05 | 點「開啟 Thread」按鈕 | 進入 `Thread <id>` 畫面，頂部資訊卡顯示租戶、環境、身分查核、`Owner`、狀態為 `HUMAN_QUEUED`、`epoch`、接通狀態、活動 Case 與 Work；長文字自動換行，沒有橫向捲動條 | 截圖 `S03` |
