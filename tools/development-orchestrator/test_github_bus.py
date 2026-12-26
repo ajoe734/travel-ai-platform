@@ -386,6 +386,35 @@ class CandidateCiRecoveryPollingTests(DispatchEnvironmentIsolation, unittest.Tes
         self.assertEqual(self.log_types().count("github_candidate_head_mismatch"), 1)
         self.assertNotIn("candidate_invalidated", self.log_types())
 
+    def test_superseded_head_cancellation_never_fails_either_candidate(self) -> None:
+        """A newer PR version cancels the older run; only the current head's PR run counts."""
+        self.tick("running")
+        old = self.sha
+        before = self.task()
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                 "commit", "-q", "--allow-empty", "--no-verify", "-m", "next version")
+        self.sha = self.git("rev-parse", "HEAD")
+        self.pr["headRefOid"] = self.sha
+        self.tick("running", run_id=51506462999)
+        # The old candidate waits for a new handoff instead of being failed.
+        self.assertEqual({**self.task(), "last_update": None}, {**before, "last_update": None})
+        self.assertEqual(self.log_types().count("github_candidate_head_mismatch"), 1)
+
+        self.command("start", "Replacing the candidate", actor="Claude2")
+        self.command("handoff", "Antigravity2", "New version", actor="Claude2",
+                     CANDIDATE_SHA=self.sha, CANDIDATE_BRANCH=self.BRANCH, PR_URL=self.PR_URL)
+        # Even if GitHub returns the cancelled old-head run too, it is not this candidate's.
+        cancelled = {**self.workflow, "id": 51506462896, "head_sha": old, "status": "completed", "conclusion": "cancelled"}
+        for ci in ("running", "success"):
+            self.observe(ci, run_id=51506462999)
+            current = self.workflow
+            with mock.patch.object(github_bus, "run_gh", side_effect=lambda args: (
+                    subprocess.CompletedProcess(args, 0, json.dumps([{"workflow_runs": [cancelled, current]}]), "")
+                    if args[0] == "api" and "/actions/runs?" in args[1] else self.github(args))):
+                self.tick()
+            task = self.task()
+            self.assertEqual((task["status"], task["ci_status"], task["ci_sha"]), ("review", ci, self.sha))
+
     def test_closed_or_conflicting_pr_needs_owner_repair(self) -> None:
         for observed, ci in (({"state": "CLOSED"}, "closed"), ({"mergeStateStatus": "DIRTY"}, "merge_conflict")):
             with self.subTest(ci=ci):
@@ -1414,6 +1443,19 @@ class WorkflowRunProvenanceTests(unittest.TestCase):
         observation["statusCheckRollup"] = [self.check(1, "unit")]
         observation["workflowRuns"][0] = self.run_record(1)
         self.assertEqual(github_bus.candidate_ci_status(observation)[0], "running")
+
+    def test_cancelled_run_waits_for_a_replacement_without_jobs(self):
+        # Reopening a PR starts a second run for the same head. Until its jobs
+        # exist, the rollup shows only the cancelled run's jobs.
+        observation = self.observation()
+        observation["statusCheckRollup"] = [self.check(1, name, conclusion="CANCELLED") for name in ("validate", "db")]
+        for status, conclusion, expected in (("queued", None, "running"), ("completed", "success", "success")):
+            with self.subTest(status=status):
+                observation["workflowRuns"][1] = self.run_record(2, status=status, conclusion=conclusion)
+                self.assertEqual(github_bus.candidate_ci_status(observation)[0], expected)
+        # A cancellation nothing replaced is still a failure.
+        observation["workflowRuns"].pop()
+        self.assertEqual(github_bus.candidate_ci_status(observation)[0], "failure")
 
     def test_unobserved_new_run_failure_is_not_masked(self):
         observation = self.observation()

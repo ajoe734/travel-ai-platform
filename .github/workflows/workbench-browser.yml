@@ -4,8 +4,10 @@ name: Workbench browser
 # - workbench-browser：/v1 為合成回應，核對版面、鍵盤與錯誤畫面。
 # - workbench-api-browser：/v1 由正式 Application 與拋棄式 PostgreSQL 16 處理，核對寫入結果。
 # 不使用 secrets。結果是瀏覽器引擎模擬，不是 Safari 或實機證據，見 docs/verification/workbench-browser/README.md。
+# 功能分支只由 PR 觸發（草稿 PR 相同），每個版本跑一份。dev 與 main 的每個 push 各跑一份。兩者都只看下列 paths。
 on:
   push:
+    branches: [dev, main]
     paths: &paths
       - clients/full_v1/**
       - tests/full_v1_browser/**
@@ -29,6 +31,11 @@ on:
 permissions:
   contents: read
 
+# 同一 PR 的新版本取消舊版本。push 以 run_id 各自成組，理由同 repository-validation.yml。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   workbench-browser:
     runs-on: ubuntu-24.04
@@ -49,6 +56,15 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
         with:
           persist-credentials: false
+      # PR 執行檢出的是與 base 合併後的提交，GitHub 記錄的 head_sha 則是分支 head，兩者不同。
+      - &tested-commit
+        name: Show event, checked-out SHA and PR head SHA
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "事件：$GITHUB_EVENT_NAME"
+          echo "實際檢出 SHA：$(git rev-parse HEAD)"
+          echo "PR head SHA：${PR_HEAD_SHA:-不適用}"
       - &browsers
         name: Install pinned Playwright and browsers
         run: |
@@ -194,6 +210,7 @@ jobs:
       REQUIRED_TOUCH_CASES: TOUCH-ENV TOUCH-FLOW TOUCH-CUT TOUCH-LOST TOUCH-LATE TOUCH-AGAIN TOUCH-PHONE
     steps:
       - *checkout
+      - *tested-commit
       - *browsers
       - *gate
       - name: Install database dependencies

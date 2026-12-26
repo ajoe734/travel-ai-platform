@@ -55,6 +55,8 @@ DEFAULT_TEMPLATE = ROOT / "docs/verification/full-v1-evidence/release-541bb21/ro
 DEFAULT_SCENARIOS = ROOT / "docs/verification/full-v1-evidence/cross-channel/scenarios.json"
 DEFAULT_REPO = "ajoe734/travel-ai-platform"
 DEFAULT_WORKFLOW = "repository-validation.yml"
+# 這些事件的 head_sha 是分支 head，實際檢出的卻是與 base 合併後的提交或 base。
+PR_EVENTS = ("pull_request", "pull_request_target")
 EXTERNAL_ONLY_IDS = frozenset({"V1-AT-047", "V1-AT-059", "V1-AT-060"})
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 DEVICE_EVIDENCE = {
@@ -614,7 +616,9 @@ def _gh_api(endpoint, *, raw=False):
 
 
 def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
-    """唯讀取得指定完整 SHA 的 GitHub Actions 原始日誌。"""
+    """唯讀取得指定完整 SHA 的 GitHub Actions 原始日誌。
+
+    PR 執行沒有直接檢出 head_sha，不能當成該 SHA 的結果，因此不採用。"""
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError("需完整候選 SHA")
     if not present(repo) or not present(workflow):
@@ -632,6 +636,9 @@ def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
         ]
         if not candidates:
             raise ValueError(f"找不到 {sha} 成功完成的 {workflow} run")
+        candidates = [run for run in candidates if run.get("event") not in PR_EVENTS]
+        if not candidates:
+            raise ValueError(f"{sha} 只有 PR 執行，檢出的不是這個 SHA。請改用合併後 dev 的 SHA")
         candidates.sort(
             key=lambda run: (
                 run.get("event") == "push" and run.get("head_branch") == "dev",
@@ -651,6 +658,8 @@ def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
         info = _gh_api(f"repos/{repo}/actions/runs/{run_id}")
         if info.get("head_sha") != sha:
             raise ValueError(f"run {run_id} 的 head_sha 不符 {sha}")
+        if info.get("event") in PR_EVENTS:
+            raise ValueError(f"run {run_id} 是 PR 執行，檢出的不是 {sha}。請改用合併後 dev 的 SHA")
         if info.get("conclusion") != "success":
             raise ValueError(f"run {run_id} 尚未成功完成（conclusion={info.get('conclusion')}）")
 
