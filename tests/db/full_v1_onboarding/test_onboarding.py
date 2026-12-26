@@ -303,15 +303,14 @@ def test_dynamic_vertical_onboarding_and_cross_tenant_isolation(stores):
     south = session.switch(b["store"])
     with session.command(south) as ctx:
         assert ctx.conn.execute("SELECT 1 FROM onboarding_vertical_config").fetchall() == []
-        ctx.conn.execute("SAVEPOINT cross_tenant_insert")
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            ctx.conn.execute(
+        conn = ctx.conn
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"), conn.transaction():
+            conn.execute(
                 """INSERT INTO onboarding_vertical_config
                    (tenant_id, vertical_key, version, status, actor_id, config)
                    VALUES (%s, %s, %s, %s, %s, %s)""",
                 (a["store"], "diving_school", 99, "DRAFT", ctx.actor, "{}"),
             )
-        ctx.conn.execute("ROLLBACK TO SAVEPOINT cross_tenant_insert")
         with pytest.raises(PermissionError):
             api.change(ctx, "OTA", 0, "START", services=["diving_school"], vertical_configs=[vc_a_dict])
         api.change(
