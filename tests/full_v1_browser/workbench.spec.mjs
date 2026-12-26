@@ -344,8 +344,10 @@ test('KB-01 只用鍵盤完成登入、開啟、接手、回覆、轉接查核�
   await expect(page.locator('#decision-notice')).toContainText('請先選擇一項決定');
   await step('尚未選擇就送出', 'choose-btn');
   expect(choices(scenario)).toEqual([]);
-  await tabTo(page, 'decision-option-0');
-  await page.keyboard.press('Space');
+  // 往回進入還沒選擇的群組，停在哪一項由瀏覽器決定。Chromium 與 WebKit 到不了第一項，之後一律以方向鍵移動。
+  await page.keyboard.press('Shift+Tab');
+  expect(await active(page)).toMatch(/^decision-option-[01]$/);
+  await page.keyboard.press(await active(page) === 'decision-option-0' ? 'Space' : 'ArrowUp');
   await expect(page.locator('#decision-option-0')).toBeChecked();
   await step('選擇決定', 'decision-option-0');
   await page.keyboard.press('ArrowDown');
