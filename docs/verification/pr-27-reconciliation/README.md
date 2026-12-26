@@ -8,11 +8,11 @@
 
 | 項目 | 固定版本／位置 | 說明 |
 | --- | --- | --- |
-| 工作分支基線（`HEAD` base） | `de79d6ed`（PR #526） | 本工作樹由 `origin/dev` `de79d6ed` 建立。複核退修期間 `origin/dev` 前進至 `865f94ab`（PR #527–#529、#533），僅改動 `tools/development-orchestrator/` 與 `support/unblock/DOC-PR27-RECONCILE-20261226/`，不影響 `docs/`、`specs/` 或任何 ADR 檔案 |
+| 工作分支基線（`HEAD` base） | `de79d6ed`（PR #526） | 本工作樹由 `origin/dev` `de79d6ed` 建立。後續 `origin/dev` 前進至 `532e0c73`（PR #527–#529、#533–#535），僅改動 `tools/development-orchestrator/`、`support/unblock/DOC-PR27-RECONCILE-20261226/`、`docs/operations/unified-conversation.md`、`docs/verification/ragflow-live/` 與 `AGENTS.md`，未影響 PR #27 的 18 個變更檔、`specs/`、`CANONICAL_DOCUMENT_MAP.md`、`docs/architecture/oss-inventory/README.md`、`.github/pull_request_template.md` 或任何 `docs/adr/` 檔案 |
 | PR #27 分支與 head | `origin/codex/oss-adoption-specification` / `20d55580c830a55f6616b92825ba7850fe0ca8d8` | Draft PR，共 25 個 commits，變更 18 檔（`8` 新增 `A`、`10` 修改 `M`，`+1396 / -156`） |
 | 共同祖先（merge-base） | `06d487cb9944cb23a52bc35e0ec949a3c37529d0`（PR #22） | PR #27 與現行 `dev` 均自此提交分叉 |
 | 母卡 | `VOICE-E2E-TRAVEL-01` | 現行狀態 `acceptance`、`external_gate: true`、`source_pr: 27`、`source_sha: 20d55580...`、`merge_sha: 867d35bb051211f51088048266e9557c6a30ea83`（PR #471）；本任務未更動母卡任何欄位 |
-| ADR 分支掃描範圍 | 本機與 `origin/*` 共 991 個 refs | 以 `git ls-tree --name-only <ref> docs/adr/` 逐一清點；除 `origin/codex/oss-adoption-specification` 外無其他分支含 `0008`–`0011` |
+| ADR 分支掃描範圍 | 本機與 `origin/*` 共 1008 個 refs | 以 `git ls-tree --name-only <ref> docs/adr/` 逐一清點；除 `origin/codex/oss-adoption-specification` 外無其他分支含 `0008`–`0011` |
 
 ### 關鍵前置發現：清單外尚有第 8 份未合併新增檔
 
@@ -82,7 +82,7 @@
 | 15 | `docs/adr/0007-oss-reuse-boundaries.md` | `A`；PR #27 L1–L33（**亦屬任務清單 7 份未合併文件之一**） | `dev` 已有 [0007-canonical-inbound-conversation-projection.md](../../adr/0007-canonical-inbound-conversation-projection.md)（L1–L71，PR #336 `2d7dda5d`） | **ADR 編號硬衝突（0007 撞號）**；且 PR #27 L9 引用 PR #24 舊提交 `ff117fff`，L17 指向 PR 版第 15 章（L54–L66）的逐項證據以取代 `ADR 0006` 70／85 分門檻，但現行 `dev` [15-oss-first-architecture.md](../../architecture/travel-ai-operating-heart/15-oss-first-architecture.md#L119) L119 與 [ADR 0006](../../adr/0006-full-v1-dependency-selection.md#L47) L47 仍明訂 70／85 分門檻；另 [oss-inventory/README.md](../../architecture/oss-inventory/README.md#L3) L3、[L21–L25](../../architecture/oss-inventory/README.md#L21-L25) 與 [.github/pull_request_template.md](../../../.github/pull_request_template.md#L23) L23 仍以舊草稿號「ADR 0007」註記版本差異 |
 | 16 | `docs/adr/README.md` | `M`；PR #27 L12、L16–L17（14 → 17 行） | [docs/adr/README.md](../../adr/README.md) L12（14 → 15 行，PR #336 `2d7dda5d`） | **同位置行級衝突**：雙方都在 L12 插入各自不同的 `0007` 列；此外 PR #27 L16–L17 把 `0008`/`0009` 誤置於表格後註解句 L14 之後破壞 Markdown 表格；且 `dev` 現行表格漏列已合併的 [0006-full-v1-dependency-selection.md](../../adr/0006-full-v1-dependency-selection.md) |
 | 17 | `docs/project/current-decisions.md` | `M`；PR #27 L18、L48–L62（L46–L47 為空行，45 → 62 行） | [current-decisions.md](../../project/current-decisions.md#L37-L53)（45 → 63 行，PR #336 `2d7dda5d`） | **語意／編號與時間序衝突**：PR #27 L18 將 `ADR 0007` 指向 `0007-oss-reuse-boundaries.md`，與 `dev` L53 指向 `0007-canonical-inbound-conversation-projection.md` 衝突；且 `dev` 已在 L37–L53 新增 2026-12-21 節，PR #27 在檔尾 L48–L62 追加 2026-12-18 與 2026-12-20 兩節 |
-| 18 | `docs/architecture/travel-ai-operating-heart/15-oss-first-architecture.md` | `M`；PR #27 L1–L88 全面重寫（162 → 88 行） | [15-oss-first-architecture.md](../../architecture/travel-ai-operating-heart/15-oss-first-architecture.md)（L1–L162 未改），但 `dev` 已合併 PR #24（`a316b07d`，`ADR 0006`）與 PR #283（`3ced2a1f`，`oss-inventory/README.md`） | **治理狀態與門檻衝突**：PR #27 L76–L80 仍以「待合併」引用 PR #24 舊 SHA `ff117fff`（L76）並指向撞號 `ADR 0007` 取代總分門檻（L79），L54–L66（L56）則取消 70／85 分門檻改列逐項證據。現行 `dev` 本章 L119 與 [ADR 0006](../../adr/0006-full-v1-dependency-selection.md#L47) L47 仍明訂 70／85 分門檻；若直接覆寫會刪除原 §3 候選表（`dev` L31–L62）與 §10 官方參考（`dev` L145–L162），並與 [oss-inventory/README.md](../../architecture/oss-inventory/README.md#L21-L25) 所述「草稿 ADR 0007 尚未併入 dev、不能宣稱已生效」衝突 |
+| 18 | `docs/architecture/travel-ai-operating-heart/15-oss-first-architecture.md` | `M`；PR #27 L1–L88 全面重寫（162 → 88 行） | [15-oss-first-architecture.md](../../architecture/travel-ai-operating-heart/15-oss-first-architecture.md)（L1–L162 未改），但 `dev` 已合併 PR #24（`a316b07d`，`ADR 0006`）與 PR #283（`3ced2a1f`，`oss-inventory/README.md`） | **治理狀態與門檻衝突**：PR #27 L76–L80 仍以「待合併」引用 PR #24 舊 SHA `ff117fff`（L76）並指向撞號 `ADR 0007` 取代總分門檻（L79），L54–L66（L56）則取消 70／85 分門檻改列逐項證據。現行 `dev` 本章 L119 與 [ADR 0006](../../adr/0006-full-v1-dependency-selection.md#L47) L47 仍明訂 70／85 分門檻；若直接覆寫會刪除原 §3 候選表（`dev` L31–L61）與 §10 官方參考（`dev` L145–L162），並與 [oss-inventory/README.md](../../architecture/oss-inventory/README.md#L21-L25) 所述「草稿 ADR 0007 尚未併入 dev、不能宣稱已生效」衝突 |
 
 ---
 
@@ -90,15 +90,15 @@
 
 ### 3.1 全庫 ADR 編號衝突核查結果
 
-查核 `git for-each-ref` 共 991 個本機與 `origin/*` refs，並檢查 `ai-status.sh list` 中 `backlog`、`todo`、`in_progress`、`review`、`integrating`、`blocked` 所有活躍任務：
+查核 `git for-each-ref` 共 1008 個本機與 `origin/*` refs，並檢查 `ai-status.sh list` 中 `backlog`、`todo`、`in_progress`、`review`、`integrating`、`blocked` 所有活躍任務：
 
-| ADR 編號 | `dev` 現況 | 其他 990 個 refs 佔用 | 結論 |
+| ADR 編號 | `dev` 現況 | 其他 1007 個 refs 佔用 | 結論 |
 | --- | --- | --- | --- |
-| `0001`–`0003` | `0001`–`0003` 既有檔案（990 refs） | 無新衝突 | 保留 |
+| `0001`–`0003` | `0001`–`0003` 既有檔案（1007 refs） | 無新衝突 | 保留 |
 | `0004` | 索引映射至 `docs/architecture/travel-ai-operating-heart/0001-design-basis.md` | 無獨立 `docs/adr/0004-*.md` | 保留 |
-| `0005` | `0005-specification-first-google-design.md`（951 refs） | 無衝突 | 保留 |
-| `0006` | `0006-full-v1-dependency-selection.md`（562 refs，PR #24） | **漏列於 `docs/adr/README.md`** | 保留並於接回時補列索引 |
-| `0007` | `0007-canonical-inbound-conversation-projection.md`（357 refs，PR #336） | `origin/codex/oss-adoption-specification` 存在撞號檔 `0007-oss-reuse-boundaries.md`（1 ref） | 保留 `dev` 現有 `0007`；PR #27 版本必須改號 |
+| `0005` | `0005-specification-first-google-design.md`（968 refs） | 無衝突 | 保留 |
+| `0006` | `0006-full-v1-dependency-selection.md`（579 refs，PR #24） | **漏列於 `docs/adr/README.md`** | 保留並於接回時補列索引 |
+| `0007` | `0007-canonical-inbound-conversation-projection.md`（374 refs，PR #336） | `origin/codex/oss-adoption-specification` 存在撞號檔 `0007-oss-reuse-boundaries.md`（1 ref） | 保留 `dev` 現有 `0007`；PR #27 版本必須改號 |
 | `0008` | 不存在 | 僅 PR #27 分支存在 `0008-drts-voice-and-ragflow-adoption.md`（1 ref） | **無外部衝突** |
 | `0009` | 不存在 | 僅 PR #27 分支存在 `0009-unified-text-voice-conversation.md`（1 ref） | **無外部衝突** |
 | `0010` | 不存在 | 0 refs | **空號，可安全指派** |
@@ -157,7 +157,7 @@
 
 - **路徑一：未同步時保留原門檻、延後生效。** 若接回 PR 僅匯入 8 檔而不修訂第 15 章與 `ADR 0006`，則 `ADR 0010` L17 必須標註「門檻取代條款暫緩生效」，現行 `dev` 第 15 章 L119 與 `ADR 0006` L47 的 70／85 分門檻維持不變（同時繼續執行清冊 L3 與 PR 範本之逐項證據填報要求）。待後續另開修訂 PR 同步下述第 1、2 項後，取代條款始生效。
 - **路徑二：即刻取代門檻之強制生效前提（同一 PR 缺一不可，非可選項）。**
-  1. `docs/architecture/travel-ai-operating-heart/15-oss-first-architecture.md` 必要增量修訂（**不採 PR #27 全檔覆寫**，保留原 §3 候選表 L31–L62 與 §10 官方參考 L145–L162）：增補 PR #27 §5（L54–L66）之七項逐項證據要求，並於 §7（L107–L119）加註明確取代條款，明定 L119 的 70／85 分門檻由逐項證據與 `ADR 0010` 取代。
+  1. `docs/architecture/travel-ai-operating-heart/15-oss-first-architecture.md` 必要增量修訂（**不採 PR #27 全檔覆寫**，保留原 §3 候選表 L31–L61 與 §10 官方參考 L145–L162）：增補 PR #27 §5（L54–L66）之七項逐項證據要求，並於 §7（L107–L119）加註明確取代條款，明定 L119 的 70／85 分門檻由逐項證據與 `ADR 0010` 取代。
   2. `docs/adr/0006-full-v1-dependency-selection.md`（L3、L47）加註明確取代條款（`Superseded-by ADR 0010`）：僅明文廢止 L47 的 70／85 分數門檻，保留基線盤點、同口徑成本比較與退出思路。
   3. `docs/architecture/oss-inventory/README.md`（L3、L21–L25）清整舊草稿號並同步門檻狀態：將文內指涉 PR #27 草稿的 `ADR 0007` 改指 `ADR 0010（原 PR #27 草稿 ADR 0007）`，並明確標示已由 `ADR 0010` 與第 15 章增量修訂取代 `ADR 0006` L47 門檻。
   4. `.github/pull_request_template.md`（L23）清整舊草稿號：將「`含 ADR 0007 為草稿時的版本差異`」改指 `ADR 0010（原 PR #27 草稿 ADR 0007）`，並同步說明是否已取代 `ADR 0006` L47 門檻。
@@ -261,10 +261,10 @@ PR #27 reconciliation and bring-back plan: `docs/verification/pr-27-reconciliati
 - `evidence_refs`（共 7 筆，全部前綴為 `20d55580c830a55f6616b92825ba7850fe0ca8d8:`）：
   1. `docs/collaboration/unified-conversation-implementation-tasks.md`（**清單外第 8 份未合併檔**）
   2. `docs/architecture/travel-ai-operating-heart/18-unified-text-voice-conversation-architecture.md`
-  3. `docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md`（屬類別一，原檔 L133+ 未同步）
+  3. `docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md`（屬類別一，原檔 L135+ 未同步）
   4. `docs/architecture/travel-ai-operating-heart/16-oss-adoption-and-integration.md`
   5. `docs/architecture/travel-ai-operating-heart/17-cross-project-reuse-and-progress-audit.md`
-  6. `docs/collaboration/backlog.md`（屬類別一，原檔 L254+ 未同步）
+  6. `docs/collaboration/backlog.md`（屬類別一，原檔 L256+ 未同步）
   7. `docs/ux/google-design-specification.md`（屬類別二，§13.1 未同步）
 
 ### 5.2 兩種處置對比
@@ -289,7 +289,7 @@ PR #27 reconciliation and bring-back plan: `docs/verification/pr-27-reconciliati
 - 狀態：草案（Draft），尚未寫入 `docs/adr/`，待使用者裁決與獨立複核
 - 日期：2026-12-26
 - 基線（Baseline）：
-  - `origin/dev`：`de79d6ed`（PR #526）；比對與退修期間前進至 `865f94ab`（PR #527–#529、#533，未涉文件／ADR）
+  - `origin/dev`：`de79d6ed`（PR #526）；比對與接續期間前進至 `532e0c73`（PR #527–#529、#533–#535，未涉 PR #27 的 18 個變更檔、`specs/`、`CANONICAL_DOCUMENT_MAP.md`、`oss-inventory/README.md`、`.github/pull_request_template.md` 或任何 `docs/adr/` 檔案）
   - PR #27 merge-base：`06d487cb9944cb23a52bc35e0ec949a3c37529d0`（PR #22）
   - PR #27 draft head：`20d55580c830a55f6616b92825ba7850fe0ca8d8`（`origin/codex/oss-adoption-specification`）
 
@@ -312,7 +312,7 @@ PR #27 為唯一仍具參考價值之未合併舊 draft PR，包含 18 個變更
 ## 決策與取捨
 
 1. **保留 `dev` 已合併 `ADR 0007` 不改號。** `0007-canonical-inbound-conversation-projection.md` 已被程式與已合併文件引用，維持原號。
-2. **ADR 重新編號採方案 B：** `0008-drts-voice-and-ragflow-adoption.md` 與 `0009-unified-text-voice-conversation.md` 經 991 個 refs 核查零外部衝突且與 `dev` 既有引用一致，予以沿用；撞號之 PR #27 `0007-oss-reuse-boundaries.md` 改編為 `0010-oss-reuse-boundaries.md`；本案決策編為 `0011`。不採方案 A（全數順移），以避免 `dev` 既有 `ADR 0008`/`0009` 裸號引用發生同號換題。
+2. **ADR 重新編號採方案 B：** `0008-drts-voice-and-ragflow-adoption.md` 與 `0009-unified-text-voice-conversation.md` 經 1008 個 refs 核查零外部衝突且與 `dev` 既有引用一致，予以沿用；撞號之 PR #27 `0007-oss-reuse-boundaries.md` 改編為 `0010-oss-reuse-boundaries.md`；本案決策編為 `0011`。不採方案 A（全數順移），以避免 `dev` 既有 `ADR 0008`/`0009` 裸號引用發生同號換題。
 3. **採選擇性匯入與歷史快照加註，不直接合併或 cherry-pick PR #27。** 直接合併會覆蓋 `docs/adr/README.md`、`docs/project/current-decisions.md` 與 `15-oss-first-architecture.md` 之 `dev` 演進，並帶入過時 PR #24 狀態。第 17 章與 `oss-adoption-specification.md` 接回時須加顯著歷史快照聲明並指向現行校正入口（`pr27-reuse.md`、`FV1-REUSE-GATE.md`）。
 4. **70／85 分門檻取代之生效前提與舊草稿號清整。** `20d55580:docs/adr/0007-oss-reuse-boundaries.md` L17 指向 PR 版第 15 章（L54–L66）的逐項證據要求，而現行 `dev` 第 15 章 L119 與 `ADR 0006` L47 仍明訂 70／85 分門檻。因此：
    - **未同步時保留原門檻、延後生效（路徑一）：** 若接回 PR 不修訂 `dev` 第 15 章與 `ADR 0006`，`ADR 0010` L17 必須標註「門檻取代條款暫緩生效」，保留 `dev` 第 15 章 L119 與 `ADR 0006` L47 原門檻（並維持清冊 L3 與 PR 範本的逐項證據填報要求）。
@@ -348,13 +348,13 @@ PR #27 為唯一仍具參考價值之未合併舊 draft PR，包含 18 個變更
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
-| Codex 退修（`cf0835d18481b9abcfa849015f16c303f0601c81`）Finding ①：引證失準與全表行號重核 | `20d55580:docs/collaboration/backlog.md`（L256–L328，含 L258／L260／L262／L267／L277／L304／L306）、`20d55580:docs/architecture/travel-ai-operating-heart/15-oss-first-architecture.md`（L54–L66、L76–L80）及 PR #27 其餘變更檔；修改本檔 §1、§2（#1／#2／#10–#15／#17／#18）、§4.1–§4.2 | 舊候選 `cf0835d1` L47 誤引 `backlog.md` 空行 L268／L278／L305 並誤述 PR #24「待合併」，L85 誤將第 15 章 PR #24／ADR 0007 標為 L64–L68，另有增補段起行含空行 → 修正版逐檔以 `git show 20d55580:<path> \| nl -ba` 與 `HEAD` 重核全表行號與敘述，消除空行與錯行引證 | `git show 20d55580:<path> \| nl -ba` 與 Python 全表空行／引文核對腳本 exit 0；本機 `git diff --check`、`validate_repository.py`、`check_secret_hygiene.py` exit 0（詳下方驗收列） | 純文件引證核對，不涉及程式執行或外部服務 |
+| Codex 退修（`cf0835d18481b9abcfa849015f16c303f0601c81`）Finding ①：引證失準與全表行號重核 | `20d55580:docs/collaboration/backlog.md`（L256–L328，含 L258／L260／L262／L267／L277／L304／L306）、`20d55580:docs/architecture/travel-ai-operating-heart/15-oss-first-architecture.md`（L54–L66、L76–L80）、`dev` `15-oss-first-architecture.md`（L31–L61）、§5.1（L135+／L256+）及 PR #27 其餘變更檔；修改本檔 §1、§2（#1／#2／#10–#15／#17／#18）、§3.3、§4.1–§4.2、§5.1 | 舊候選 `cf0835d1` L47 誤引 `backlog.md` 空行 L268／L278／L305 並誤述 PR #24「待合併」，L85 誤將第 15 章 PR #24／ADR 0007 標為 L64–L68，另有增補段起行含空行 → `0fe0d466` 已修正上述引證；本次由 `Antigravity` 在 `0fe0d4664bb1c08cdc5d0938d2f742c5540acda1` 上逐檔重驗 18 份分類與引證，另修正殘留空行區間（`15-oss-first-architecture.md` `dev` §3 L31–L61，原 L62 為空行；§5.1 L135+ 與 L256+） | `git show 20d55580:<path> \| nl -ba` 與 Python 全表空行／引文斷言腳本 exit 0；本機 `git diff --check`、`validate_repository.py`、`check_secret_hygiene.py` exit 0（詳下方驗收列） | 純文件引證核對，不涉及程式執行或外部服務 |
 | Codex 退修（`cf0835d18481b9abcfa849015f16c303f0601c81`）Finding ②：70／85 門檻取代前提與舊草稿號清整 | `20d55580:docs/adr/0007-oss-reuse-boundaries.md` L17、`dev` `15-oss-first-architecture.md` L119、`docs/adr/0006-full-v1-dependency-selection.md` L47、`docs/architecture/oss-inventory/README.md` L3／L21–L25、`.github/pull_request_template.md` L23；修改本檔 §2.3（#15／#18）、§3.3、§4.1、§6 | 舊候選 `cf0835d1` L127／L152／L315／L319 提議接回 `ADR 0010` 時取代門檻卻把第 15 章列為可選，且未涵蓋清冊 L21–L25 與 PR 範本 L23 之舊草稿號 `ADR 0007` → 修正版於 §3.3 與 §6 明定路徑一（未同步第 15 章／`ADR 0006` 時保留原門檻並延後生效）與路徑二（將第 15 章增量修訂、`ADR 0006` L47 取代條款、清冊 L21–L25 與 PR 範本 L23 舊草稿號清整列為強制生效前提） | 靜態比對 `git show 20d55580:docs/adr/0007-oss-reuse-boundaries.md`、`HEAD:docs/adr/0006-full-v1-dependency-selection.md`、`HEAD:docs/architecture/oss-inventory/README.md`、`HEAD:.github/pull_request_template.md` exit 0；`git diff --name-status de79d6ed` 僅 `A docs/verification/pr-27-reconciliation/README.md` | 僅規劃接回方案與草案，未實改任何既有 canonical 文件 |
-| PR #27 18 檔逐檔分類為已進入 `dev`、僅存於 #27、與 `dev` 衝突三類，附路徑與行號 | `git diff --name-status 06d487cb..20d55580`（18 檔）與 `origin/dev` 比對；見本文件 §2（類別一 2 檔＋類別二 12 檔＋類別三 4 檔＝18 檔） | 文件盤點（不適用舊版行為重現）→ 已逐檔列明 PR #27 與 `dev` 行號及對應後續 PR | `git diff --name-status` / `git diff --stat` / `git log` 比對 `06d487cb`、`20d55580`、`de79d6ed`，exit 0；證據見本文件 §2 | 未透過 `gh` 查詢即時 PR 狀態（本 VM 未登入 `gh`），僅依本機 fetch 之 Git refs 查證 |
-| 七份僅存於 #27 的文件有可執行接回方案，含 ADR 重編號對照表且確認新號不衝突 | 本文件 §3.1–§3.3；另揭露第 8 份必要伴隨檔 `unified-conversation-implementation-tasks.md` | 不適用 → `git ls-tree` 掃描 991 個本機與遠端 refs，確認 `0008`/`0009`/`0010`/`0011` 零外部衝突 | Python 掃描 991 個 refs 與 `ai-status.sh list --status` 全狀態活躍任務，exit 0；證據見本文件 §3.1–§3.2 | 本任務僅提出方案，實際接回須另開實作卡與 PR 並待使用者決策 |
+| PR #27 18 檔逐檔分類為已進入 `dev`、僅存於 #27、與 `dev` 衝突三類，附路徑與行號 | `git diff --name-status 06d487cb..20d55580`（18 檔）與 `origin/dev` 比對；見本文件 §2（類別一 2 檔＋類別二 12 檔＋類別三 4 檔＝18 檔） | 文件盤點（不適用舊版行為重現）→ 已逐檔列明 PR #27 與 `dev` 行號及對應後續 PR | `git diff --name-status` / `git diff --stat` / `git log` 比對 `06d487cb`、`20d55580`、`de79d6ed`、`532e0c73`，以及 `gh pr view 27` 即時核對（`OPEN`、`isDraft: true`、`headRefOid: 20d55580c830a55f6616b92825ba7850fe0ca8d8`、25 commits、18 檔、`+1396/-156`），皆 exit 0；證據見本文件 §2 | 純靜態盤點與 Git／PR 元資料查證，不代表已執行接回 |
+| 七份僅存於 #27 的文件有可執行接回方案，含 ADR 重編號對照表且確認新號不衝突 | 本文件 §3.1–§3.3；另揭露第 8 份必要伴隨檔 `unified-conversation-implementation-tasks.md` | 不適用 → `git ls-tree` 掃描 1008 個本機與遠端 refs，確認 `0008`/`0009`/`0010`/`0011` 零外部衝突 | Python 掃描 1008 個 refs 與 `ai-status.sh list --status` 全狀態活躍任務，exit 0；證據見本文件 §3.1–§3.2 | 本任務僅提出方案，實際接回須另開實作卡與 PR 並待使用者決策 |
 | 索引補列方式涵蓋 `docs/adr/README.md`、architecture README 與 `CANONICAL_DOCUMENT_MAP.md` | 本文件 §4.1–§4.3（同時涵蓋 `CANONICAL_DOCUMENT_MAP.md` 委派主索引 `docs/README.md` 及補回漏列之 `ADR 0006`） | 不適用 → 提供可直接套用之 Markdown 區塊（置於程式碼區塊避免假斷鏈） | 逐檔讀取現行 [docs/adr/README.md](../../adr/README.md)、[architecture README](../../architecture/travel-ai-operating-heart/README.md)、[CANONICAL_DOCUMENT_MAP.md](../../../CANONICAL_DOCUMENT_MAP.md)、[docs/README.md](../../README.md) | 補列內容尚未寫入上述既有 canonical 檔（符合本任務界線） |
 | 母卡 `task_spec_ref` 與 `evidence_refs` 兩種處置的影響與風險寫明，且未更動母卡欄位 | 本文件 §5.1–§5.2 | 不適用 → 已完整列出 `VOICE-E2E-TRAVEL-01` 全部相關欄位並對比固定 SHA 與改指 `dev`（浮動／固定 merge SHA）兩案 | `ai-status.sh show VOICE-E2E-TRAVEL-01` 唯讀核對，未對母卡執行任何寫入命令 | 永久歸檔 tag（如 `archive/pr-27-20d55580`）尚未建立，列為後續選擇 |
 | 附一份記錄版本身分與取捨的 ADR 草案，標明基線、版本與差異 | 本文件 §6（擬議 `ADR 0011` 完整草案） | 不適用 → 已明列基線、四類版本身分、決策取捨、70／85 門檻生效前提與 PR #27 差異表 | 依 `AGENTS.md` 與現行 ADR 格式靜態核對 | 草案僅嵌於本文件，尚未寫入 `docs/adr/` |
 | 沒有合併、關閉或刪除 PR #27 與其分支，沒有改動既有 canonical 文件 | 本工作樹相對基線 `de79d6ed` 僅新增 `docs/verification/pr-27-reconciliation/README.md` | 不適用 → `git diff --name-status de79d6ed` 僅 `A docs/verification/pr-27-reconciliation/README.md` | `git status -sb`、`git diff --name-status de79d6ed`、`git rev-parse origin/codex/oss-adoption-specification`（仍為 `20d55580c830a55f6616b92825ba7850fe0ca8d8`） | 本次修正版 candidate SHA 綁定於提交／handoff，不自引用於檔內 |
-| `python3 scripts/validate_repository.py` 通過 | [`scripts/validate_repository.py`](../../../scripts/validate_repository.py) | 舊候選 `cf0835d1` 通過（1504 links、同 SHA CI success）→ 本次修訂後於交接前重驗 exit 0 | 本機 Linux、Python 3：`git diff --check`、`python3 scripts/validate_repository.py`（`Local documentation links checked: 1510`、`Original files verified: 12`、`JavaScript scripts checked: 5`，exit 0）與 `python3 scripts/check_secret_hygiene.py`（`secret hygiene passed`，exit 0） | 不驗證資料庫、瀏覽器、後端、外部供應商或正式部署 |
-| 由作者以外的人對同一 SHA 獨立複核且 CI 通過後合併 `dev` | 交接給指定 reviewer `Codex`（PR [#531](https://github.com/ajoe734/travel-ai-platform/pull/531)） | 舊候選 `cf0835d1` 經 `Codex` 退修（兩項 finding 已修）→ 待新 SHA 推送更新 PR #531 後由 `Codex` 複核 | 前輪 `cf0835d1` 同 SHA CI success；新 SHA 待推送與 hosted CI 收錄結果 | 若本 worker 環境無 GitHub push 認證，將於 machine truth 記錄 `blocker` 待具權限代理推送更新 PR #531 |
+| `python3 scripts/validate_repository.py` 通過 | [`scripts/validate_repository.py`](../../../scripts/validate_repository.py) | 舊候選 `cf0835d1` 通過（1504 links、同 SHA CI success）→ 本次修訂後於交接前重驗 exit 0 | 本機 Linux、Python 3：`git diff --check`、`python3 scripts/validate_repository.py`（`Local documentation links checked: 1510`、`Original files verified: 12`、`JavaScript scripts checked: 5`，exit 0）、`python3 scripts/check_secret_hygiene.py`（`secret hygiene passed`，exit 0）及 Python 全部引證斷言腳本 exit 0 | 不驗證資料庫、瀏覽器、後端、外部供應商或正式部署 |
+| 由作者以外的人對同一 SHA 獨立複核且 CI 通過後合併 `dev` | 交接給現行指定 reviewer `Claude`（PR [#531](https://github.com/ajoe734/travel-ai-platform/pull/531)，base `dev`，分支 `antigravity2/doc-pr27-reconcile-20261226`） | 歷史紀錄：前輪候選 `cf0835d1`（同 SHA CI `success`）經 `Codex` 退修兩項 finding，`Antigravity2` 於本機提交 `0fe0d4664bb1c08cdc5d0938d2f742c5540acda1`；本次由現行負責人 `Antigravity` 接續保留兩筆提交並補齊重驗，推送最新完整 SHA 至 PR #531 後交 `Claude` 複核 | 前輪 `cf0835d1` 同 SHA CI `success`；最新 SHA 由 `Claude` 經原生資格核查後一次列完全部問題，同版獨審及 GitHub bus 收錄 hosted CI 通過後才交整合器 | 實際推送與交接結果記錄於 machine truth `handoff`／`PR #531` |
