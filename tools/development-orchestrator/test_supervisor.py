@@ -4899,5 +4899,329 @@ class SupervisorTickContainmentTests(unittest.TestCase):
         self.assertEqual(code, 128 + 15)
 
 
+class AntigravityLanePreferenceTests(EvidenceOutputIsolation, unittest.TestCase):
+    """Ensure Antigravity and Antigravity2 are first-class preferred candidates."""
+
+    ALL_LANES = (
+        "Antigravity",
+        "Antigravity2",
+        "Claude",
+        "Claude2",
+        "Codex",
+        "Codex2",
+        "Gemini",
+        "Gemini2",
+        "Copilot",
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.status_file = self.root / "ai-status.json"
+        self.status_file.write_text('{"agents": [], "tasks": []}\n', encoding="utf-8")
+        self.rotation_file = self.root / "antigravity-rotation.json"
+        self.config: dict = {
+            "paths": {
+                "status_file": str(self.status_file),
+                "antigravity_rotation": str(self.rotation_file),
+            },
+            "agents": {
+                name.lower(): {
+                    "id": name.lower(),
+                    "display_name": name,
+                    "provider": name.lower(),
+                    "adapter": "antigravity" if name in {"Antigravity", "Antigravity2"} else name.lower(),
+                }
+                for name in self.ALL_LANES
+            },
+            "providers": {
+                key: {
+                    "antigravity": {
+                        "cli": "agy",
+                        "model_rotation": {
+                            "enabled": True,
+                            "primary": "",
+                            "fallback": "Claude Sonnet 4.6 (Thinking)",
+                            "cooldown_seconds": 900,
+                        },
+                    }
+                }
+                for key in ("antigravity", "antigravity2")
+            },
+        }
+
+    def _provider_report(self, *, auth_ready_map: dict[str, bool] | None = None) -> dict:
+        overrides = auth_ready_map or {}
+        return {
+            "providers": {
+                name.lower(): {"auth_ready": overrides.get(name, True)}
+                for name in self.ALL_LANES
+            }
+        }
+
+    def _pause_entry(self, lane_name: str, *, kind: str = "auth") -> dict:
+        return {
+            "schema": 3,
+            "scope": "lane",
+            "lane_id": lane_name.lower(),
+            "kind": kind,
+            "reason": f"{lane_name} unavailable",
+            "paused_at": "2026-12-26T00:00:00Z",
+            "resume_at": None if kind == "auth" else 9999999999,
+        }
+
+    def _reassign(
+        self,
+        *,
+        owner: str,
+        reviewer: str,
+        state: dict,
+        provider_report: dict,
+        config: dict | None = None,
+    ) -> tuple[str | None, dict | None]:
+        status = {
+            "tasks": [
+                {
+                    "id": "ORCH-AGY-TEST-1",
+                    "status": "in_progress",
+                    "owner": owner,
+                    "reviewer": reviewer,
+                }
+            ]
+        }
+        worker = {
+            "task_id": "ORCH-AGY-TEST-1",
+            "agent_id": owner.lower(),
+            "provider": owner.lower(),
+            "retry_count": 5,
+            "run_id": f"{owner.lower()}-run-1",
+        }
+        with (
+            mock.patch.object(supervisor, "load_status", return_value=status),
+            mock.patch.object(supervisor, "persist_task_reassignment", return_value=True) as persist,
+            mock.patch.object(supervisor, "write_activity_log"),
+        ):
+            reassigned_to = supervisor.maybe_reassign_task_after_worker_failure(
+                config or self.config,
+                worker,
+                "401 Unauthorized",
+                terminal=True,
+                state=state,
+                provider_report=provider_report,
+            )
+        kwargs = persist.call_args.kwargs if persist.called else None
+        return reassigned_to, kwargs
+
+    def test_default_owner_fallbacks_include_antigravity_keys_and_preference_order(self) -> None:
+        fallbacks = supervisor.worker_reassignment_settings({})["owner_fallbacks"]
+        self.assertIn("Antigravity", fallbacks)
+        self.assertIn("Antigravity2", fallbacks)
+        self.assertEqual(fallbacks["Antigravity"][0], "Antigravity2")
+        self.assertEqual(fallbacks["Antigravity2"][0], "Antigravity")
+        for key in ("Claude", "Claude2", "Gemini", "Gemini2", "Codex", "Codex2", "Copilot"):
+            self.assertEqual(fallbacks[key][:2], ["Antigravity", "Antigravity2"], key)
+        for key in self.ALL_LANES:
+            values = fallbacks[key]
+            expected = set(self.ALL_LANES) - {key}
+            self.assertEqual(len(values), len(set(values)), f"duplicates in {key}: {values}")
+            self.assertEqual(set(values), expected, f"unexpected members in {key}: {values}")
+            self.assertNotIn("Qwen", values)
+            self.assertNotIn("Grok", values)
+
+    def test_reassignment_picks_healthy_antigravity_when_other_lanes_unavailable(self) -> None:
+        state = {
+            "provider_pauses": {
+                "claude2": self._pause_entry("Claude2", kind="auth"),
+                "codex2": self._pause_entry("Codex2", kind="quota"),
+            }
+        }
+        report = self._provider_report(
+            auth_ready_map={
+                "Claude2": False,
+                "Codex": False,
+                "Codex2": False,
+                "Gemini": False,
+                "Gemini2": False,
+                "Copilot": False,
+                "Antigravity": True,
+                "Antigravity2": True,
+            }
+        )
+        reassigned_to, kwargs = self._reassign(
+            owner="Claude", reviewer="Codex", state=state, provider_report=report
+        )
+        self.assertEqual(reassigned_to, "Antigravity")
+        self.assertIsNotNone(kwargs)
+        self.assertEqual(kwargs["new_owner"], "Antigravity")
+        self.assertEqual(kwargs["new_reviewer"], "Antigravity2")
+        self.assertNotEqual(kwargs["new_owner"], kwargs["new_reviewer"])
+
+        # When both Codex2 and Antigravity are healthy, Antigravity is preferred ahead of Codex2.
+        reassigned_to, kwargs = self._reassign(
+            owner="Claude",
+            reviewer="Codex",
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(),
+        )
+        self.assertEqual(reassigned_to, "Antigravity")
+        self.assertIsNotNone(kwargs)
+        self.assertEqual(kwargs["new_owner"], "Antigravity")
+        self.assertEqual(kwargs["new_reviewer"], "Codex")
+
+    def test_reassignment_from_antigravity_and_antigravity2_owners(self) -> None:
+        reassigned_to, kwargs = self._reassign(
+            owner="Antigravity",
+            reviewer="Codex",
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(),
+        )
+        self.assertEqual(reassigned_to, "Antigravity2")
+        self.assertIsNotNone(kwargs)
+        self.assertEqual(kwargs["new_owner"], "Antigravity2")
+        self.assertEqual(kwargs["new_reviewer"], "Codex")
+
+        reassigned_to, kwargs = self._reassign(
+            owner="Antigravity2",
+            reviewer="Codex",
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(),
+        )
+        self.assertEqual(reassigned_to, "Antigravity")
+        self.assertIsNotNone(kwargs)
+        self.assertEqual(kwargs["new_owner"], "Antigravity")
+        self.assertEqual(kwargs["new_reviewer"], "Codex")
+
+    def test_reassignment_enforces_owner_not_reviewer_paused_auth_ready_and_fallback_to_existing_lanes(self) -> None:
+        # Never pick current reviewer as new owner.
+        reassigned_to, kwargs = self._reassign(
+            owner="Claude",
+            reviewer="Antigravity",
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(),
+        )
+        self.assertEqual(reassigned_to, "Antigravity2")
+        self.assertIsNotNone(kwargs)
+        self.assertNotEqual(kwargs["new_owner"], kwargs["new_reviewer"])
+
+        # Skip paused Antigravity lane.
+        reassigned_to, kwargs = self._reassign(
+            owner="Claude",
+            reviewer="Codex",
+            state={"provider_pauses": {"antigravity": self._pause_entry("Antigravity", kind="quota")}},
+            provider_report=self._provider_report(),
+        )
+        self.assertEqual(reassigned_to, "Antigravity2")
+
+        # Skip auth_ready=False Antigravity lane.
+        reassigned_to, kwargs = self._reassign(
+            owner="Claude",
+            reviewer="Codex",
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(auth_ready_map={"Antigravity": False}),
+        )
+        self.assertEqual(reassigned_to, "Antigravity2")
+
+        # Existing lanes remain reachable when both Agy lanes are unavailable.
+        reassigned_to, kwargs = self._reassign(
+            owner="Claude",
+            reviewer="Codex",
+            state={
+                "provider_pauses": {
+                    "antigravity": self._pause_entry("Antigravity", kind="auth"),
+                }
+            },
+            provider_report=self._provider_report(auth_ready_map={"Antigravity2": False}),
+        )
+        self.assertEqual(reassigned_to, "Claude2")
+        self.assertIsNotNone(kwargs)
+        self.assertEqual(kwargs["new_owner"], "Claude2")
+        self.assertEqual(kwargs["new_reviewer"], "Codex")
+
+    def test_reassignment_respects_antigravity_model_rotation_cooldown(self) -> None:
+        from common import record_rotation_cooldown
+
+        future = datetime.now(timezone.utc).timestamp() + 3600
+
+        # Only primary (gemini) cooling on Antigravity -> fallback (claude) warm, still selectable.
+        record_rotation_cooldown(self.config, "antigravity", "gemini", future)
+        reassigned_to, _ = self._reassign(
+            owner="Claude",
+            reviewer="Codex",
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(),
+        )
+        self.assertEqual(reassigned_to, "Antigravity")
+
+        # Both pools cooling on Antigravity -> skipped, picks Antigravity2.
+        record_rotation_cooldown(self.config, "antigravity", "claude", future)
+        reassigned_to, _ = self._reassign(
+            owner="Claude",
+            reviewer="Codex",
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(),
+        )
+        self.assertEqual(reassigned_to, "Antigravity2")
+
+        # Both pools cooling on both Antigravity and Antigravity2 -> falls back to existing lane.
+        record_rotation_cooldown(self.config, "antigravity2", "gemini", future)
+        record_rotation_cooldown(self.config, "antigravity2", "claude", future)
+        reassigned_to, kwargs = self._reassign(
+            owner="Claude",
+            reviewer="Codex",
+            state={"provider_pauses": {}},
+            provider_report=self._provider_report(),
+        )
+        self.assertEqual(reassigned_to, "Claude2")
+        self.assertIsNotNone(kwargs)
+        self.assertEqual(kwargs["new_owner"], "Claude2")
+
+    def test_external_gate_task_remains_ineligible_for_proactive_claim_by_antigravity(self) -> None:
+        task = {
+            "id": "EXT-GATE-001",
+            "status": "acceptance",
+            "owner": "Claude",
+            "reviewer": "Codex",
+            "depends_on": [],
+            "merge_sha": "abc123",
+            "external_gate": True,
+        }
+        helper_settings = {
+            "enabled": True,
+            "task_statuses": ["backlog", "todo", "in_progress", "review", "acceptance"],
+            "availability_first": True,
+            "allow_any_idle_lane": True,
+            "require_assigned_agent_busy": True,
+        }
+        plan = supervisor.proactive_claim_plan_for_idle_agent(
+            self.config,
+            task=task,
+            task_map={task["id"]: task},
+            idle_agent_name="Antigravity",
+            idle_agent_names=["Antigravity", "Antigravity2"],
+            agent_loads={"Claude": [0]},
+            helper_settings=helper_settings,
+            state={"provider_pauses": {}},
+        )
+        self.assertIsNone(plan)
+
+        # Positive control: releasing external_gate restores eligibility for Antigravity.
+        task["external_gate"] = False
+        released_plan = supervisor.proactive_claim_plan_for_idle_agent(
+            self.config,
+            task=task,
+            task_map={task["id"]: task},
+            idle_agent_name="Antigravity",
+            idle_agent_names=["Antigravity", "Antigravity2"],
+            agent_loads={"Claude": [0]},
+            helper_settings=helper_settings,
+            state={"provider_pauses": {}},
+        )
+        self.assertIsNotNone(released_plan)
+        self.assertEqual(released_plan["claim_agent"], "Antigravity")
+        self.assertEqual(released_plan["new_owner"], "Antigravity")
+
+
 if __name__ == "__main__":
     unittest.main()
