@@ -687,6 +687,15 @@ def _apply_description_or_drafter(
     return proposed_capacity
 
 
+def _capacity_model_conflict_refs(
+    retained_model: str,
+    incoming_source: str,
+    proposed_model: str,
+) -> tuple[str, str]:
+    """為容量模型衝突產生不受 existing 狀態影響、且能區分不同來源與衝突模型的穩定依據。"""
+    return (f"capacity_model:{retained_model}", f"{incoming_source}:{proposed_model}")
+
+
 def _merge_description_into_state(
     *,
     vertical_key: str,
@@ -700,7 +709,6 @@ def _merge_description_into_state(
     conflicts: list[DraftConflict],
     seen_conflicts: set[tuple[str, str, tuple[str, ...]]],
     capacity_model: str | None,
-    capacity_conflict_existing_ref: str,
 ) -> tuple[bool, str | None]:
     """將非空商家說明或注入 drafter 併入既有 DRAFT 狀態，保守保留即時分類與既有容量模型。"""
     if not isinstance(description, str):
@@ -810,7 +818,7 @@ def _merge_description_into_state(
             add_conflict(
                 vertical_key,
                 "CONFLICTING_CAPACITY_MODEL",
-                (capacity_conflict_existing_ref, "model_draft"),
+                _capacity_model_conflict_refs(capacity_model, "model_draft", proposed_capacity),
                 f"模型草案容量模型（{proposed_capacity}）與既有設定（{capacity_model}）衝突，已保留既有容量模型",
             )
     return changed, capacity_model
@@ -1305,7 +1313,7 @@ def normalize_supplied_vertical_draft(
         add_conflict(
             config.name,
             "CONFLICTING_CAPACITY_MODEL",
-            ("existing_draft", "supplied_draft"),
+            _capacity_model_conflict_refs(existing.capacity_model, "supplied_draft", config.capacity_model),
             f"外部業態草案容量模型（{config.capacity_model}）與既有權威草案（{existing.capacity_model}）衝突，已保留既有容量模型",
         )
 
@@ -1378,7 +1386,6 @@ def normalize_supplied_vertical_draft(
         conflicts=conflicts,
         seen_conflicts=seen_conflicts,
         capacity_model=merged_capacity_model,
-        capacity_conflict_existing_ref="existing_draft" if existing is not None else "supplied_draft",
     )
 
     allowed_basis_fields = doc_fields | live_fields | COMMON_FIELDS
@@ -1501,7 +1508,6 @@ def incorporate_sources_into_draft(
         conflicts=conflicts,
         seen_conflicts=seen_conflicts,
         capacity_model=config.capacity_model,
-        capacity_conflict_existing_ref="existing_draft",
     )
     changed = changed or desc_changed
 

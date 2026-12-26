@@ -3740,3 +3740,195 @@ def test_start_description_merges_in_draft_paths_and_blocks_unresolved_conflicts
         assert api_bad.resume(ctx_bad, "B")["state"] == "EMPTY"
 
 
+def test_capacity_model_conflict_evidence_stable_on_resend_and_detects_real_changes():
+    """Codex R11-1 regression: 相同容量模型衝突跨渠道重送（有無 supplied）不產生重複衝突或假升版，保留真實衝突變更與升版。"""
+    scope = Scope("shop", "shop")
+    base_deposit = draft_vertical_config(
+        scope=scope, vertical_key="bistro", description="押金"
+    ).config.to_dict()
+    cfg_timeslot = dict(base_deposit, capacity_model="TIMESLOT")
+    cfg_room = dict(base_deposit, capacity_model="ROOM_NIGHT")
+    cfg_ticket = dict(base_deposit, capacity_model="TICKET_RESERVATION")
+
+    # 1. Codex R11-1 最小重現（A/B/C 皆帶 vertical_configs）
+    ctx1 = _FakeCtx("shop")
+    api1 = Onboarding({}, vertical_drafter=lambda **_kw: dict(capacity_model="ROOM_NIGHT", items=[]))
+    for ch in ("A", "B", "C"):
+        api1.change(ctx1, ch, 0, "START", services=["bistro"], description="住宿", vertical_configs=[dict(cfg_timeslot)])
+        v = api1.resume(ctx1, ch)["verticals"]["bistro"]
+        assert v["version"] == "v1"
+        assert v["capacity_model"] == "TIMESLOT"
+        assert [(c["field"], c["reason"], c["evidence_refs"]) for c in v["conflicts"]] == [
+            ("bistro", "CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "model_draft:ROOM_NIGHT"])
+        ]
+    assert len(ctx1.conn.verticals) == 1
+    assert api1.resume(ctx1, "A")["stale_verticals"] == {}
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api1.change(ctx1, "A", 1, "CONFIRM_VERTICAL", vertical="bistro", capacity_model="TIMESLOT")
+    confirmed1 = api1.change(
+        ctx1, "A", 1, "CONFIRM_VERTICAL",
+        vertical="bistro", resolved_conflicts=["bistro"], capacity_model="TIMESLOT",
+    )
+    assert confirmed1["detail"]["version"] == "v2"
+    assert confirmed1["detail"]["status"] == "CONFIRMED"
+    assert confirmed1["detail"]["capacity_model"] == "TIMESLOT"
+    assert api1.resume(ctx1, "A")["verticals"]["bistro"]["conflicts"] == []
+
+    # 2a. 有 supplied 建立後，無 supplied 與再帶 supplied 跨渠道重送皆維持 v1 且僅 1 筆衝突
+    ctx2a = _FakeCtx("shop")
+    api2a = Onboarding({}, vertical_drafter=lambda **_kw: dict(capacity_model="ROOM_NIGHT", items=[]))
+    api2a.change(ctx2a, "A", 0, "START", services=["bistro"], description="住宿", vertical_configs=[dict(cfg_timeslot)])
+    api2a.change(ctx2a, "B", 0, "START", services=["bistro"], description="住宿")
+    api2a.change(ctx2a, "C", 0, "START", services=["bistro"], description="住宿", vertical_configs=[dict(cfg_timeslot)])
+    for ch in ("A", "B", "C"):
+        v = api2a.resume(ctx2a, ch)["verticals"]["bistro"]
+        assert v["version"] == "v1"
+        assert [(c["reason"], c["evidence_refs"]) for c in v["conflicts"]] == [
+            ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "model_draft:ROOM_NIGHT"])
+        ]
+    assert len(ctx2a.conn.verticals) == 1
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api2a.change(ctx2a, "A", 1, "CONFIRM_VERTICAL", vertical="bistro", capacity_model="TIMESLOT")
+    assert api2a.change(
+        ctx2a, "A", 1, "CONFIRM_VERTICAL",
+        vertical="bistro", resolved_conflicts=["bistro"], capacity_model="TIMESLOT",
+    )["detail"]["version"] == "v2"
+
+    # 2b. 反向順序：無 supplied 建立 TIMESLOT 後，無 supplied 觸發衝突升 v2，再無 supplied / 有 supplied 重送皆冪等 v2
+    def drafter_2b(*, vertical_key, description, sources):
+        if "住宿" in description:
+            return {"capacity_model": "ROOM_NIGHT", "items": []}
+        return {
+            "capacity_model": "TIMESLOT",
+            "items": [{
+                "field": "deposit",
+                "category": "document",
+                "source_kind": "MERCHANT_DESCRIPTION",
+                "evidence_ref": "merchant_description",
+                "rationale": "商家說明提及押金規則",
+            }],
+        }
+
+    ctx2b = _FakeCtx("shop")
+    api2b = Onboarding({}, vertical_drafter=drafter_2b)
+    api2b.change(ctx2b, "A", 0, "START", services=["bistro"], description="押金")
+    api2b.change(ctx2b, "B", 0, "START", services=["bistro"], description="住宿")
+    api2b.change(ctx2b, "C", 0, "START", services=["bistro"], description="住宿")
+    api2b.change(ctx2b, "D", 0, "START", services=["bistro"], description="住宿", vertical_configs=[dict(cfg_timeslot)])
+    for ch in ("B", "C", "D"):
+        v = api2b.resume(ctx2b, ch)["verticals"]["bistro"]
+        assert v["version"] == "v2"
+        assert [(c["reason"], c["evidence_refs"]) for c in v["conflicts"]] == [
+            ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "model_draft:ROOM_NIGHT"])
+        ]
+    assert len(ctx2b.conn.verticals) == 2
+
+    # 3. 真實變更：模型改提另一種衝突容量模型（ROOM_NIGHT -> TICKET_RESERVATION），有無 supplied 皆升版並區分兩筆衝突
+    def drafter_change(*, vertical_key, description, sources):
+        return {
+            "capacity_model": "TICKET_RESERVATION" if "門票" in description else "ROOM_NIGHT",
+            "items": [],
+        }
+
+    for label, with_supplied_b in (("no_supplied", False), ("with_supplied", True)):
+        ctx3 = _FakeCtx("shop")
+        api3 = Onboarding({}, vertical_drafter=drafter_change)
+        api3.change(ctx3, "A", 0, "START", services=["bistro"], description="住宿", vertical_configs=[dict(cfg_timeslot)])
+        b_kwargs = dict(services=["bistro"], description="門票")
+        if with_supplied_b:
+            b_kwargs["vertical_configs"] = [dict(cfg_timeslot)]
+        api3.change(ctx3, "B", 0, "START", **b_kwargs)
+        v3b = api3.resume(ctx3, "B")["verticals"]["bistro"]
+        assert v3b["version"] == "v2", label
+        assert v3b["capacity_model"] == "TIMESLOT", label
+        assert [(c["reason"], c["evidence_refs"]) for c in v3b["conflicts"]] == [
+            ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "model_draft:ROOM_NIGHT"]),
+            ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "model_draft:TICKET_RESERVATION"]),
+        ], label
+        # 重送同門票衝突冪等
+        api3.change(ctx3, "C", 0, "START", **b_kwargs)
+        assert api3.resume(ctx3, "C")["verticals"]["bistro"]["version"] == "v2", label
+        assert len(api3.resume(ctx3, "C")["verticals"]["bistro"]["conflicts"]) == 2, label
+        # A 確實過期，同步後方可解決衝突並確認為 v3
+        assert api3.resume(ctx3, "A")["stale_verticals"]["bistro"]["latest_version"] == "v2", label
+        with pytest.raises(ValueError, match="業態設定版本已變更"):
+            api3.change(ctx3, "A", 1, "CONFIRM_VERTICAL", vertical="bistro", resolved_conflicts=["bistro"], capacity_model="TIMESLOT")
+        api3.change(ctx3, "A", 1, "SYNC_VERTICAL", vertical="bistro")
+        assert api3.change(
+            ctx3, "A", 2, "CONFIRM_VERTICAL",
+            vertical="bistro", resolved_conflicts=["bistro"], capacity_model="TIMESLOT",
+        )["detail"]["version"] == "v3", label
+
+    # 4. 真實變更：supplied_draft 衝突、重送冪等、改提新 supplied 模型與不同來源（model_draft）
+    ctx4 = _FakeCtx("shop")
+    api4 = Onboarding({}, vertical_drafter=lambda **_kw: dict(capacity_model="ROOM_NIGHT", items=[]))
+    api4.change(ctx4, "A", 0, "START", services=["bistro"], description="", vertical_configs=[dict(cfg_timeslot)])
+    assert api4.resume(ctx4, "A")["verticals"]["bistro"]["version"] == "v1"
+    assert api4.resume(ctx4, "A")["verticals"]["bistro"]["conflicts"] == []
+
+    api4.change(ctx4, "B", 0, "START", services=["bistro"], description="", vertical_configs=[dict(cfg_room)])
+    v4b = api4.resume(ctx4, "B")["verticals"]["bistro"]
+    assert v4b["version"] == "v2"
+    assert [(c["reason"], c["evidence_refs"]) for c in v4b["conflicts"]] == [
+        ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "supplied_draft:ROOM_NIGHT"])
+    ]
+    # C 重送相同 supplied ROOM_NIGHT 冪等
+    api4.change(ctx4, "C", 0, "START", services=["bistro"], description="", vertical_configs=[dict(cfg_room)])
+    assert api4.resume(ctx4, "C")["verticals"]["bistro"]["version"] == "v2"
+    assert len(api4.resume(ctx4, "C")["verticals"]["bistro"]["conflicts"]) == 1
+
+    # D 送 supplied TICKET_RESERVATION → 真實新增衝突升 v3
+    api4.change(ctx4, "D", 0, "START", services=["bistro"], description="", vertical_configs=[dict(cfg_ticket)])
+    v4d = api4.resume(ctx4, "D")["verticals"]["bistro"]
+    assert v4d["version"] == "v3"
+    assert [(c["reason"], c["evidence_refs"]) for c in v4d["conflicts"]] == [
+        ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "supplied_draft:ROOM_NIGHT"]),
+        ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "supplied_draft:TICKET_RESERVATION"]),
+    ]
+
+    # E 來自不同來源 model_draft（同為 ROOM_NIGHT）→ 記第三筆衝突升 v4；F 重送冪等
+    api4.change(ctx4, "E", 0, "START", services=["bistro"], description="住宿")
+    v4e = api4.resume(ctx4, "E")["verticals"]["bistro"]
+    assert v4e["version"] == "v4"
+    assert [(c["reason"], c["evidence_refs"]) for c in v4e["conflicts"]] == [
+        ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "supplied_draft:ROOM_NIGHT"]),
+        ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "supplied_draft:TICKET_RESERVATION"]),
+        ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "model_draft:ROOM_NIGHT"]),
+    ]
+    api4.change(ctx4, "F", 0, "START", services=["bistro"], description="住宿")
+    assert api4.resume(ctx4, "F")["verticals"]["bistro"]["version"] == "v4"
+    assert len(api4.resume(ctx4, "F")["verticals"]["bistro"]["conflicts"]) == 3
+
+    with pytest.raises(ValueError, match="尚有未解決的草案衝突"):
+        api4.change(ctx4, "E", 1, "CONFIRM_VERTICAL", vertical="bistro", capacity_model="TIMESLOT")
+    assert api4.change(
+        ctx4, "E", 1, "CONFIRM_VERTICAL",
+        vertical="bistro", resolved_conflicts=["bistro"], capacity_model="TIMESLOT",
+    )["detail"]["version"] == "v5"
+
+    # 5. 同容量模型衝突但新增了新欄位時仍須升版並保留單一衝突
+    def drafter_new_field(*, vertical_key, description, sources):
+        items = []
+        if "包廂" in description:
+            items.append({
+                "field": "private_room",
+                "category": "document",
+                "source_kind": "MERCHANT_DESCRIPTION",
+                "evidence_ref": "merchant_description",
+                "rationale": "商家說明提及包廂",
+            })
+        return {"capacity_model": "ROOM_NIGHT", "items": items}
+
+    ctx5 = _FakeCtx("shop")
+    api5 = Onboarding({}, vertical_drafter=drafter_new_field)
+    api5.change(ctx5, "A", 0, "START", services=["bistro"], description="住宿", vertical_configs=[dict(cfg_timeslot)])
+    api5.change(ctx5, "B", 0, "START", services=["bistro"], description="包廂")
+    v5b = api5.resume(ctx5, "B")["verticals"]["bistro"]
+    assert v5b["version"] == "v2"
+    assert v5b["document_fields"] == ["deposit", "private_room"]
+    assert [(c["reason"], c["evidence_refs"]) for c in v5b["conflicts"]] == [
+        ("CONFLICTING_CAPACITY_MODEL", ["capacity_model:TIMESLOT", "model_draft:ROOM_NIGHT"])
+    ]
+
+
+
