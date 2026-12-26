@@ -79,13 +79,45 @@ def test_switch_revoke_takeover(stores, conn):
 
 
 def test_recover_in_place_downgrade_only_in_affected_store(stores, conn, admin_database_url):
+    from db.repository import work_repository
+
     manager, a, b, login = stores
     member = StoreSession(conn, organization_id=manager.org, actor_id=uuid4())
+    active_op = StoreSession(conn, organization_id=manager.org, actor_id=uuid4())
+    done_work, cancelled_work, peer_work = str(uuid4()), str(uuid4()), str(uuid4())
     for store in (a, b):
         with manager.command(manager.switch(store["store"])) as ctx:
             change_member(ctx, member.actor, role="OPERATOR", login=login)
             full_v1.take_over(conn, tenant_id=ctx.tenant, case_id=store["case"], work_id=store["work"],
                               owner=dict(actor_kind="EMPLOYEE", actor_id=member.actor))
+            if store is a:
+                change_member(ctx, active_op.actor, role="OPERATOR", login=login)
+                work_repository.create_work(
+                    conn, tenant_id=ctx.tenant, work_id=done_work, case_id=a["case"],
+                    work_type="BOOKING", objective="已結束工作", completion_contract_version="v1",
+                    completion_conditions=[], principal=dict(actor_kind="EMPLOYEE", actor_id=member.actor),
+                    status="RUNNING",
+                )
+                work_repository.update_work_status(
+                    conn, tenant_id=ctx.tenant, work_id=done_work, expected_revision=1,
+                    new_status="COMPLETED", completion_record={"completed_at": "2026-12-26T00:00:00Z"},
+                )
+                work_repository.create_work(
+                    conn, tenant_id=ctx.tenant, work_id=cancelled_work, case_id=a["case"],
+                    work_type="BOOKING", objective="已取消工作", completion_contract_version="v1",
+                    completion_conditions=[], principal=dict(actor_kind="EMPLOYEE", actor_id=member.actor),
+                    status="RUNNING",
+                )
+                work_repository.update_work_status(
+                    conn, tenant_id=ctx.tenant, work_id=cancelled_work, expected_revision=1,
+                    new_status="CANCELLED", cancellation={"reason": "synthetic"},
+                )
+                work_repository.create_work(
+                    conn, tenant_id=ctx.tenant, work_id=peer_work, case_id=a["case"],
+                    work_type="BOOKING", objective="同店有效操作員工作", completion_contract_version="v1",
+                    completion_conditions=[], principal=dict(actor_kind="EMPLOYEE", actor_id=active_op.actor),
+                    status="RUNNING",
+                )
     old = member.switch(a["store"])
     # 管理端就地降權，不會經過 change_member 追加撤權紀錄或立即交接。
     with psycopg.connect(admin_database_url) as admin:
@@ -108,6 +140,20 @@ def test_recover_in_place_downgrade_only_in_affected_store(stores, conn, admin_d
                 expected.extend([("EXECUTION", manager.actor), ("REPLY", manager.actor)])
             assert conn.execute("""SELECT scope, actor_id::text FROM ownership
                 WHERE case_id=%s ORDER BY owner_revision, scope""", (store["case"],)).fetchall() == expected
+            expected_owner = manager.actor if transferred else member.actor
+            assert conn.execute("SELECT current_owner FROM case_record WHERE id=%s",
+                                (store["case"],)).fetchone()[0] == {
+                "actor_kind": "EMPLOYEE", "actor_id": expected_owner
+            }
+            if store is a:
+                assert conn.execute("""SELECT count(*) FROM ownership
+                    WHERE work_id = ANY(%s)""", ([done_work, cancelled_work, peer_work],)).fetchone()[0] == 0
+                assert conn.execute("SELECT principal, status FROM work WHERE id=%s",
+                                    (a["work"],)).fetchone() == ({}, "RUNNING")
+                events = conn.execute("""SELECT action, subject::text, detail FROM scope_event
+                    WHERE action IN ('REASSIGN', 'REASSIGN_REPLY') ORDER BY seq""").fetchall()
+                assert ("REASSIGN", a["work"], {"previous": member.actor}) in events
+                assert ("REASSIGN_REPLY", a["case"], {"previous": member.actor}) in events
 
 
 def test_consent_export_withdrawal(stores):
@@ -260,6 +306,7 @@ def test_deadlines(stores, conn):
     scope = manager.switch(a["store"])
     from services.organization.context import roster
     former = str(uuid4())
+    former_session = StoreSession(conn, organization_id=manager.org, actor_id=former)
     with manager.command(scope) as ctx:
         ticket = issue_ticket(ctx, a, login, str(uuid4()), seconds=1)
         change_member(ctx, former, role="OPERATOR", login=login,
@@ -274,12 +321,17 @@ def test_deadlines(stores, conn):
         assert data.access(ctx, a["version"], "QUOTE", use="DERIVE")
         with pytest.raises(PermissionError):
             data.access(ctx, a["version"], "QUOTE", use="EXPORT")
+    expired_scope = former_session.switch(a["store"])
     support_action(conn, **ticket, action="ENTER")
     with conn.transaction():
         conn.execute("SELECT pg_sleep(1.05)")
     with pytest.raises(PermissionError):
         support_action(conn, **ticket, action="INSPECT")
     support_action(conn, **ticket, action="EXIT")
+    with pytest.raises(PermissionError), former_session.command(expired_scope):
+        pytest.fail()
+    with pytest.raises(PermissionError):
+        former_session.switch(a["store"])
     with manager.command(scope) as ctx:
         assert recover_expired(ctx) == [a["work"]]
         assert recover_expired(ctx) == []

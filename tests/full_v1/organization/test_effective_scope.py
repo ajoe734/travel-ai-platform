@@ -88,8 +88,22 @@ def test_recover_members_without_active_execution_grant(monkeypatch):
         ("operator", "OPERATOR", None, True),
     ]]
     manager = context.ExecutionContext(conn, A, "MANAGER")
-    monkeypatch.setattr(context, "_take_pending", lambda ctx, target: [target])
+    taken = []
+
+    def fake_take(ctx, target):
+        taken.append(target)
+        return [target]
+
+    monkeypatch.setattr(context, "_take_pending", fake_take)
     assert context.recover_expired(manager) == ["downgraded", "expired", "revoked"]
+    assert taken == ["downgraded", "expired", "revoked"]
     for role in ("VIEWER", "OPERATOR"):
         with pytest.raises(PermissionError):
             context.recover_expired(replace(manager, role=role))
+    stale_conn = Mock()
+    stale_conn.execute.return_value.fetchone.return_value = None
+    with pytest.raises(PermissionError):
+        context.recover_expired(context.ExecutionContext(stale_conn, A, "MANAGER"))
+    with pytest.raises(PermissionError):
+        context.recover_expired(context.ExecutionContext(None, A, "MANAGER"))
+    assert taken == ["downgraded", "expired", "revoked"]
