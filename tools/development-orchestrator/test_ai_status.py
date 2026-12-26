@@ -1934,3 +1934,63 @@ class DashboardMirrorRemovalTests(unittest.TestCase):
                 ai_status.sync_dashboard()
 
             self.assertTrue(asset.exists(), "sync removed a dashboard asset")
+
+
+class BoundedContinuationSpecValidationTests(unittest.TestCase):
+    def _assign_state(self, task_id: str, metadata: dict) -> dict:
+        state = {"tasks": [], "handoffs": [], "blockers": [], "agents": [], "archived_task_ids": []}
+        env = {
+            "AI_NAME": "Supervisor",
+            "TASK_TITLE": f"Task {task_id}",
+            "TASK_METADATA_JSON": json.dumps(metadata),
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(ai_status, "append_log"):
+            ai_status.command_assign(state, [task_id, "Codex", "Claude"])
+        return state
+
+    def test_accepts_valid_structured_continuation_gaps(self) -> None:
+        gaps = [
+            {"id": "gap-1", "title": "Add unit regression", "status": "open", "requires_external": False},
+            {"id": "gap-ext", "title": "Real carrier sign-off", "status": "open", "requires_external": True},
+        ]
+        state = self._assign_state("PARENT-01", {"continuation_gaps": gaps})
+        self.assertEqual(state["tasks"][0]["continuation_gaps"], gaps)
+
+    def test_rejects_malformed_continuation_gaps(self) -> None:
+        bad_payloads = [
+            "free text gap",
+            [{"title": "Missing id", "status": "open", "requires_external": False}],
+            [{"id": "gap-1", "title": "Duplicate", "status": "open", "requires_external": False},
+             {"id": "gap-1", "title": "Duplicate 2", "status": "done", "requires_external": False}],
+            [{"id": "gap-1", "title": "Bad status", "status": "pending", "requires_external": False}],
+            [{"id": "gap-1", "title": "Missing bool", "status": "open"}],
+            [{"id": "gap-1", "title": "String bool", "status": "open", "requires_external": "false"}],
+            [{"id": "gap-1", "title": "Int bool", "status": "open", "requires_external": 0}],
+        ]
+        for index, payload in enumerate(bad_payloads):
+            with self.subTest(index=index, payload=payload):
+                with self.assertRaises(SystemExit):
+                    self._assign_state(f"BAD-{index}", {"continuation_gaps": payload})
+
+    def test_validates_continuation_metadata_pair_and_self_parent(self) -> None:
+        state = self._assign_state(
+            "PARENT-01-CONT-GAP-1-ABCDEF",
+            {
+                "auto_generated": True,
+                "continuation_parent": "PARENT-01",
+                "continuation_gap_id": "gap-1",
+            },
+        )
+        task = state["tasks"][0]
+        self.assertTrue(task["auto_generated"])
+        self.assertEqual(task["continuation_parent"], "PARENT-01")
+        self.assertEqual(task["continuation_gap_id"], "gap-1")
+
+        for label, bad_meta in (
+            ("missing_gap_id", {"auto_generated": True, "continuation_parent": "PARENT-01"}),
+            ("missing_parent", {"auto_generated": True, "continuation_gap_id": "gap-1"}),
+            ("self_parent", {"auto_generated": True, "continuation_parent": "SELF-01", "continuation_gap_id": "gap-1"}),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(SystemExit):
+                    self._assign_state("SELF-01", bad_meta)
