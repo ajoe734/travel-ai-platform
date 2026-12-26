@@ -122,6 +122,42 @@ class CandidateDispatchPolicyTest(unittest.TestCase):
         self.assertIsNotNone(decision)
         self.assertEqual(decision.reason, DispatchReason.OWNED_IN_PROGRESS)
 
+    def test_summarizes_only_an_idle_board_held_by_external_delivery_gates(self) -> None:
+        held = self.task(
+            "acceptance",
+            external_gate=True,
+            required_acceptance=["hosted CI", "merchant sign-off"],
+            acceptance_evidence={"merchant sign-off": "recorded"},
+            waiting_for="hosted environment",
+        )
+        summary = dispatch_policy.external_gate_idle_escalation(
+            [held], {held["id"]: held}, self.policy,
+        )
+
+        self.assertEqual(summary, {
+            "affected_tasks": [{
+                "id": "TASK-001",
+                "status": "acceptance",
+                "blocker": "external_gate",
+                "blocking_reason": "hosted environment",
+                "missing_required_acceptance": ["hosted CI"],
+            }],
+            "reason_categories": ["external_gate"],
+        })
+
+    def test_idle_gate_summary_rejects_any_dispatchable_or_unclassified_task(self) -> None:
+        held = self.task("acceptance", external_gate=True)
+        ready = self.task("todo")
+        ready["id"] = "TASK-002"
+        self.assertIsNone(dispatch_policy.external_gate_idle_escalation(
+            [held, ready], {held["id"]: held, ready["id"]: ready}, self.policy,
+        ))
+        blocked = self.task("blocked")
+        blocked["id"] = "TASK-003"
+        self.assertIsNone(dispatch_policy.external_gate_idle_escalation(
+            [held, blocked], {held["id"]: held, blocked["id"]: blocked}, self.policy,
+        ))
+
     def test_integrating_done_and_blocked_never_dispatch_workers(self) -> None:
         for status in ("integrating", "done", "blocked"):
             with self.subTest(status=status):
