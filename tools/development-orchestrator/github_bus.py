@@ -350,6 +350,7 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("last_issue_hash"),
                 entry.get("full_ci_trigger"),
                 entry.get("full_ci_gate"),
+                entry.get("full_ci_observed"),
                 entry.get("full_ci_unpassable"),
             )
         ):
@@ -1899,6 +1900,190 @@ def _preserved_trigger_fields(existing: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
+_INVALID_OBSERVATION_GATE_REASONS = frozenset(
+    {
+        "missing_candidate_sha",
+        "pr_not_open",
+        "head_sha_mismatch",
+        "base_branch_mismatch",
+        "merge_conflict",
+    }
+)
+
+
+def _full_ci_operation_key(
+    config: dict[str, Any], repo: str, number: int, candidate_sha: str
+) -> str:
+    trigger_cfg = full_ci_gate_settings(config)["trigger"]
+    return f"{repo}#pr-{number}:{candidate_sha}:{trigger_cfg['method']}:{trigger_cfg['label']}"
+
+
+def _extract_observed_required_workflows(gate: dict[str, Any]) -> dict[str, Any]:
+    if (
+        not isinstance(gate, dict)
+        or gate.get("lookup_failed")
+        or str(gate.get("reason") or "") in _INVALID_OBSERVATION_GATE_REASONS
+    ):
+        return {}
+    observed: dict[str, Any] = {}
+    for item in gate.get("workflows") or []:
+        if not isinstance(item, dict) or not item.get("required"):
+            continue
+        if item.get("status") == "missing":
+            continue
+        wf_name = str(item.get("workflow") or "").strip()
+        run_id = item.get("run_id")
+        if wf_name and run_id is not None:
+            observed[wf_name] = run_id
+    return observed
+
+
+def _same_full_ci_operation(
+    record: dict[str, Any] | None,
+    *,
+    repo: str,
+    number: int,
+    candidate_sha: str,
+    operation_key: str,
+) -> bool:
+    if not isinstance(record, dict) or not record:
+        return False
+    if record.get("candidate_sha") != candidate_sha:
+        return False
+    if record.get("pr") is not None and record.get("pr") != number:
+        return False
+    if record.get("repo") is not None and record.get("repo") != repo:
+        return False
+    if record.get("operation_key") and record.get("operation_key") != operation_key:
+        return False
+    return True
+
+
+def _load_prior_observed_workflows(
+    entry: dict[str, Any],
+    *,
+    repo: str,
+    number: int,
+    candidate_sha: str,
+    operation_key: str,
+    required_workflow_set: set[str] | None = None,
+) -> dict[str, Any]:
+    prior: dict[str, Any] = {}
+    sources = (
+        ("full_ci_trigger", "observed_workflows"),
+        ("full_ci_observed", "workflows"),
+    )
+    for entry_key, map_key in sources:
+        record = entry.get(entry_key)
+        if not _same_full_ci_operation(
+            record,
+            repo=repo,
+            number=number,
+            candidate_sha=candidate_sha,
+            operation_key=operation_key,
+        ):
+            continue
+        wf_map = record.get(map_key)
+        if not isinstance(wf_map, dict):
+            continue
+        for wf_key, wf_run_id in wf_map.items():
+            wf_name = str(wf_key or "").strip()
+            if not wf_name or wf_run_id is None:
+                continue
+            if required_workflow_set is not None and wf_name not in required_workflow_set:
+                continue
+            prior[wf_name] = wf_run_id
+    return prior
+
+
+def _record_full_ci_observed_workflows(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    repo: str,
+    number: int,
+    candidate_sha: str,
+    gate: dict[str, Any],
+    sync_trigger: bool = True,
+) -> bool:
+    current_observed = _extract_observed_required_workflows(gate)
+    if not current_observed:
+        return False
+    operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
+    required_items = [
+        item for item in (gate.get("workflows") or []) if isinstance(item, dict) and item.get("required")
+    ]
+    required_names = [
+        str(item.get("workflow") or "").strip()
+        for item in required_items
+        if str(item.get("workflow") or "").strip()
+    ]
+    required_set = set(required_names)
+    prior_observed = _load_prior_observed_workflows(
+        entry,
+        repo=repo,
+        number=number,
+        candidate_sha=candidate_sha,
+        operation_key=operation_key,
+        required_workflow_set=required_set or None,
+    )
+    merged_observed = {**prior_observed, **current_observed}
+    changed = False
+    existing_obs = entry.get("full_ci_observed")
+    same_obs = _same_full_ci_operation(
+        existing_obs,
+        repo=repo,
+        number=number,
+        candidate_sha=candidate_sha,
+        operation_key=operation_key,
+    )
+    if not same_obs or (existing_obs or {}).get("workflows") != merged_observed:
+        entry["full_ci_observed"] = {
+            "repo": repo,
+            "pr": number,
+            "candidate_sha": candidate_sha,
+            "operation_key": operation_key,
+            "workflows": merged_observed,
+            "updated_at": _iso_now_dt().isoformat().replace("+00:00", "Z"),
+        }
+        changed = True
+    if sync_trigger:
+        existing_trigger = entry.get("full_ci_trigger")
+        if _same_full_ci_operation(
+            existing_trigger,
+            repo=repo,
+            number=number,
+            candidate_sha=candidate_sha,
+            operation_key=operation_key,
+        ) and str(existing_trigger.get("state") or "") in {
+            "triggered",
+            "dispatching",
+            "unknown",
+            "removing_stale_label",
+        }:
+            missing_names = [
+                str(item.get("workflow") or "").strip()
+                for item in required_items
+                if item.get("status") == "missing" and str(item.get("workflow") or "").strip()
+            ]
+            if (
+                existing_trigger.get("observed_workflows") != merged_observed
+                or (required_names and existing_trigger.get("required_workflows") != required_names)
+                or existing_trigger.get("missing_workflows") != missing_names
+            ):
+                entry["full_ci_trigger"] = {
+                    **existing_trigger,
+                    "required_workflows": required_names,
+                    "observed_workflows": merged_observed,
+                    "missing_workflows": missing_names,
+                }
+                changed = True
+    if changed:
+        _persist_bus_state_if_configured(config, bus_state)
+    return changed
+
+
 def _record_full_ci_trigger_retry(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1918,7 +2103,11 @@ def _record_full_ci_trigger_retry(
     increment_attempts: bool = True,
 ) -> None:
     previous = entry.get("full_ci_trigger") or {}
-    same_sha = previous.get("candidate_sha") == candidate_sha
+    same_sha = previous.get("candidate_sha") == candidate_sha and (
+        not operation_key
+        or not previous.get("operation_key")
+        or previous.get("operation_key") == operation_key
+    )
     prev_attempts = int(previous.get("attempts") or 0) if same_sha else 0
     attempts = (prev_attempts + 1) if increment_attempts else max(1, prev_attempts)
     schedule = [max(1, int(v)) for v in (backoff_schedule or [30, 60, 120, 300])]
@@ -1993,9 +2182,16 @@ def trigger_candidate_full_ci(
         task_id = str(task.get("id") or "")
         entry = task_bus_entry(bus_state, task_id)
         existing = entry.get("full_ci_trigger") or {}
-        same_sha = existing.get("candidate_sha") == candidate_sha
-        existing_state = str(existing.get("state") or "") if same_sha else ""
-        operation_key = f"{repo}#pr-{number}:{candidate_sha}:{method}:{label}"
+        operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
+        same_operation = _same_full_ci_operation(
+            existing,
+            repo=repo,
+            number=number,
+            candidate_sha=candidate_sha,
+            operation_key=operation_key,
+        )
+        same_sha = same_operation
+        existing_state = str(existing.get("state") or "") if same_operation else ""
         if existing_state in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES:
             continue
         if existing_state in {"retry_pending", "unknown", "removing_stale_label"}:
@@ -2063,28 +2259,33 @@ def trigger_candidate_full_ci(
             changed = True
             continue
 
-        same_operation = same_sha and (
-            not existing.get("operation_key") or existing.get("operation_key") == operation_key
-        )
-        prior_observed_workflows: dict[str, Any] = {}
-        if same_operation and isinstance(existing.get("observed_workflows"), dict):
-            for wf_key, wf_run_id in existing["observed_workflows"].items():
-                wf_name_str = str(wf_key or "").strip()
-                if wf_name_str and wf_run_id is not None:
-                    prior_observed_workflows[wf_name_str] = wf_run_id
-
         required_items = [item for item in (gate.get("workflows") or []) if item.get("required")]
         required_workflow_names = [str(item.get("workflow") or "") for item in required_items]
         required_workflow_set = set(required_workflow_names)
-        current_observed_workflows = {
-            str(item.get("workflow") or ""): item.get("run_id")
-            for item in required_items
-            if item.get("status") != "missing"
-        }
+        current_observed_workflows = _extract_observed_required_workflows(gate)
+        prior_observed_workflows = _load_prior_observed_workflows(
+            entry,
+            repo=repo,
+            number=number,
+            candidate_sha=candidate_sha,
+            operation_key=operation_key,
+            required_workflow_set=required_workflow_set,
+        )
         merged_observed_workflows = {
-            **{k: v for k, v in prior_observed_workflows.items() if k in required_workflow_set},
+            **prior_observed_workflows,
             **current_observed_workflows,
         }
+        if current_observed_workflows:
+            _record_full_ci_observed_workflows(
+                config,
+                bus_state,
+                entry,
+                repo=repo,
+                number=number,
+                candidate_sha=candidate_sha,
+                gate=gate,
+                sync_trigger=False,
+            )
         missing_workflows = [
             str(item.get("workflow") or "")
             for item in required_items
@@ -2093,47 +2294,12 @@ def trigger_candidate_full_ci(
         all_required_observed = not missing_workflows
 
         if gate["satisfied"] or all_required_observed or gate["failed"]:
-            if all_required_observed and existing_state in {
+            if gate["satisfied"] and existing_state not in {
                 "triggered",
                 "dispatching",
                 "unknown",
                 "removing_stale_label",
             }:
-                now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
-                entry["full_ci_trigger"] = {
-                    **_preserved_trigger_fields(existing),
-                    "operation_key": operation_key,
-                    "candidate_sha": candidate_sha,
-                    "pr": number,
-                    "method": method,
-                    "label": label,
-                    "state": "run_observed",
-                    "required_workflows": required_workflow_names,
-                    "observed_workflows": merged_observed_workflows,
-                    "missing_workflows": [],
-                    "triggered_at": existing.get("triggered_at") or existing.get("dispatched_at") or now_iso,
-                    "run_observed_at": now_iso,
-                    "attempts": max(1, int(existing.get("attempts") or 1)),
-                    "unobserved_recovery_attempts": int(existing.get("unobserved_recovery_attempts") or 0),
-                    "last_error": None,
-                }
-                write_activity_log(
-                    config,
-                    {
-                        "type": "candidate_full_ci_run_observed",
-                        "task_id": task_id,
-                        "candidate_sha": candidate_sha,
-                        "github_pr": number,
-                        "operation_key": operation_key,
-                        "required_workflows": required_workflow_names,
-                        "observed_workflows": merged_observed_workflows,
-                        "message": f"Observed all required full-CI runs for approved candidate {candidate_sha[:12]}.",
-                    },
-                )
-                _persist_bus_state_if_configured(config, bus_state)
-                changed = True
-                continue
-            if gate["satisfied"]:
                 entry["full_ci_trigger"] = {
                     "operation_key": operation_key,
                     "candidate_sha": candidate_sha,
@@ -2159,6 +2325,62 @@ def trigger_candidate_full_ci(
                         "required_workflows": required_workflow_names,
                         "observed_workflows": merged_observed_workflows,
                         "message": f"Reused existing passing full-CI results for approved candidate {candidate_sha[:12]}.",
+                    },
+                )
+                _persist_bus_state_if_configured(config, bus_state)
+                changed = True
+                continue
+            if all_required_observed:
+                now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
+                from_existing = existing_state not in {
+                    "triggered",
+                    "dispatching",
+                    "unknown",
+                    "removing_stale_label",
+                }
+                trigger_payload: dict[str, Any] = {
+                    **({} if from_existing else _preserved_trigger_fields(existing)),
+                    "operation_key": operation_key,
+                    "candidate_sha": candidate_sha,
+                    "pr": number,
+                    "method": "existing" if from_existing else method,
+                    "label": label,
+                    "state": "run_observed",
+                    "required_workflows": required_workflow_names,
+                    "observed_workflows": merged_observed_workflows,
+                    "missing_workflows": [],
+                    "triggered_at": (
+                        now_iso
+                        if from_existing
+                        else (existing.get("triggered_at") or existing.get("dispatched_at") or now_iso)
+                    ),
+                    "run_observed_at": now_iso,
+                    "attempts": (
+                        (int(existing.get("attempts") or 0) if same_sha else 0)
+                        if from_existing
+                        else max(1, int(existing.get("attempts") or 1))
+                    ),
+                    "unobserved_recovery_attempts": (
+                        int(existing.get("unobserved_recovery_attempts") or 0) if same_sha else 0
+                    ),
+                    "last_error": None,
+                }
+                if from_existing:
+                    trigger_payload["reconciled_from"] = (
+                        "existing_running" if gate.get("has_active_required_run") else "existing_observed"
+                    )
+                entry["full_ci_trigger"] = trigger_payload
+                write_activity_log(
+                    config,
+                    {
+                        "type": "candidate_full_ci_run_observed",
+                        "task_id": task_id,
+                        "candidate_sha": candidate_sha,
+                        "github_pr": number,
+                        "operation_key": operation_key,
+                        "required_workflows": required_workflow_names,
+                        "observed_workflows": merged_observed_workflows,
+                        "message": f"Observed all required full-CI runs for approved candidate {candidate_sha[:12]}.",
                     },
                 )
                 _persist_bus_state_if_configured(config, bus_state)
@@ -2891,6 +3113,16 @@ def reconcile_candidate_lifecycle(
             )
             entry["full_ci_gate"] = gate
             _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
+            observed_changed = _record_full_ci_observed_workflows(
+                config,
+                bus_state,
+                entry,
+                repo=repo,
+                number=number,
+                candidate_sha=candidate_sha,
+                gate=gate,
+                sync_trigger=True,
+            )
             trigger_entry = entry.get("full_ci_trigger") or {}
             unpassable_changed = False
             if gate["failed"]:
@@ -2941,7 +3173,7 @@ def reconcile_candidate_lifecycle(
                 )
             else:
                 ci_status = "queued"
-            changed = changed or unpassable_changed
+            changed = changed or unpassable_changed or observed_changed
             if gate.get("ci_run_url"):
                 ci_run_url = gate["ci_run_url"]
         if task.get("status") == "in_progress" and ci_status == "failure":
@@ -3061,6 +3293,16 @@ def request_candidate_auto_merge(
             )
             entry["full_ci_gate"] = gate
             _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
+            _record_full_ci_observed_workflows(
+                config,
+                bus_state,
+                entry,
+                repo=repo,
+                number=number,
+                candidate_sha=candidate_sha,
+                gate=gate,
+                sync_trigger=True,
+            )
             if not gate["satisfied"]:
                 defer_key = (candidate_sha, gate["reason"], gate["detail"])
                 if entry.get("auto_merge_deferred_key") != list(defer_key):
