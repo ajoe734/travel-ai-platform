@@ -440,7 +440,9 @@ def test_static_references_cover_what_the_current_collection_used(current, colle
     seen = {"import": 0, "open": 0}
     reached, missed = {}, []
     for kind, path, stack in rows:
-        if path not in current.known or path in stack or stack[-1] not in current.known:
+        # CI 的 .venv 在儲存庫目錄內，套件檔案不受追蹤，不算本庫的引用者。
+        stack = [source for source in stack if source in current.known]
+        if path not in current.known or path in stack or not stack:
             continue
         seen[kind] += 1
         # import 記錄直接引用者。開檔的堆疊最外層是正在收集的測試檔，中間可經由其他模組或 JSON 索引。
