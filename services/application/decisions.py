@@ -33,11 +33,13 @@ def content(decision_type, payload):
     def money(value):
         return f"{value} {currency}（最小單位）"
 
+    limit = f"自動退款上限 {money(rule['limit'])}"
     reason = {
-        "OVER_LIMIT": f"退款 {money(rule['total'])}超出自動退款上限 {money(rule['limit'])}，超出部分需要商家決定。",
-        "OVER_BUDGET": f"退款 {money(rule['total'])}超出剩餘的退款預算 {money(rule.get('budget_remaining'))}，需要商家決定。",
-    }.get(rule["reason"], "適用的退款政策互相矛盾，不能自動處理，需要商家決定。")
-    return dict(kind=kind, amount=str(source["amount"]), currency=currency, reason=reason,
+        "OVER_LIMIT": f"退款 {money(rule['total'])}超出{limit}",
+        "OVER_BUDGET": f"退款 {money(rule['total'])}超出剩餘的退款預算 {money(rule.get('budget_remaining'))}，{limit}",
+    }.get(rule["reason"], f"適用的退款政策互相矛盾，不能自動處理。退款 {money(rule['total'])}，{limit}")
+    return dict(kind=kind, amount=str(source["amount"]), currency=currency, discretionary=rule["discretionary"],
+        reason=f"{reason}，其中 {money(rule['discretionary'])}需要商家裁量。",
         evidence_summary=(f"原訂單 {order['order_id']}，已收 {money(payment['captured'])}，"
             f"已退 {money(payment['refunded'])}，處理中 {money(payment['reserved'])}。"
             f"票券{TICKETS.get(source['ticket']['state'], '狀態待查')}。適用政策 {source['policy_version']}。"),
@@ -65,14 +67,18 @@ def pending(journey, context):
     return dict(items=items, view_state="READY" if items else "EMPTY")
 
 
-def view(conn, decision, unchanged, actor):
-    """畫面內容與目前狀態。已處理、過期或內容已變更時照樣回傳，讓畫面說明為什麼不能再決定。"""
+def expired(conn, decision):
+    """以資料庫目前時間核對期限。須在取得所有需要的鎖之後才呼叫，等鎖的時間才會算進去。"""
+    return is_at_or_before(decision["expires_at"], conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat())
+
+
+def view(conn, decision, shown, unchanged, actor):
+    """畫面內容與目前狀態。shown 是 content() 的結果。已處理、過期或內容已變更時照樣回傳，讓畫面說明為什麼不能再決定。"""
     tenant, status = decision["tenant_id"], decision["status"]
-    now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
     decided_by = None
     if status == "PENDING":
-        status = ("EXPIRED" if is_at_or_before(decision["expires_at"], now)
-                  else "PENDING" if unchanged() else "CHANGED")
+        same = unchanged()  # 會等候訂單或預算的鎖，因此先核對內容，再核對期限。
+        status = "EXPIRED" if expired(conn, decision) else "PENDING" if same else "CHANGED"
     elif status == "APPROVED":
         decided_by, revoked = conn.execute("""SELECT a.approved_by,EXISTS (SELECT FROM approval_revocation r
             WHERE (r.tenant_id,r.approval_id)=(a.tenant_id,a.id) AND r.effective_at<=clock_timestamp())
@@ -86,7 +92,7 @@ def view(conn, decision, unchanged, actor):
         decided_by = row and row[0]
     work = conn.execute("SELECT status FROM work WHERE tenant_id=%s AND id=%s",
                         (tenant, decision["work_id"]["id"])).fetchone()[0]
-    return dict(content(decision["decision_type"], decision["display_payload"]),
+    return dict(shown,
         id=decision["id"], revision=decision["revision"], payload_hash=decision["payload_hash"],
         work_id=decision["work_id"]["id"], work_status=work, status=status, expires_at=decision["expires_at"],
         options=decision["options"], selected_option_id=decision.get("selected_option_id"),

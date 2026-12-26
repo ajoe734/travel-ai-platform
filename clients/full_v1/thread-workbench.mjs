@@ -425,7 +425,7 @@ const DECISION_NEXT = {
   booking: '決定已記錄。訂位是否成立仍以供應商的查核結果為準。',
   refund: '決定已記錄。退款仍須旅客確認，款項是否退回以原付款渠道的查核結果為準。',
 };
-const amountOf = d => `${esc(d.amount)} ${esc(d.currency)}（最小單位）`;
+const amountOf = (d, value = d.amount) => `${esc(value)} ${esc(d.currency)}（最小單位）`;
 const deadline = value => `<time datetime="${esc(value)}">${esc(new Date(value).toLocaleString('zh-TW', { year: 'numeric',
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short' }))}</time>`;
 
@@ -470,6 +470,7 @@ function renderDecision(state, notice) {
       <dt>證據摘要</dt><dd>${esc(d.evidence_summary)}</dd>
       <dt>影響</dt><dd>${esc(d.impact)}</dd>
       <dt>金額</dt><dd>${amountOf(d)}</dd>
+      ${d.kind === 'refund' ? `<dt>需裁量額</dt><dd>${amountOf(d, d.discretionary)}</dd>` : ''}
       <dt>期限</dt><dd>${deadline(d.expires_at)}</dd>
       <dt>工作</dt><dd>${esc(d.work_id)}（${esc(d.work_status)}）</dd>
     </dl>

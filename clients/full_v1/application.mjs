@@ -82,6 +82,7 @@ export function application(fetchSession, domains = {}) {
           check((query.purpose === 'refund' ? card.id : card.work_id) === id && text(card.id) && text(card.status) &&
             text(card.payload_hash) && Number.isSafeInteger(card.revision) && text(card.reason) &&
             text(card.evidence_summary) && text(card.impact) && text(card.amount) && text(card.currency) &&
+            (query.purpose !== 'refund' || text(card.discretionary)) &&
             Number.isFinite(Date.parse(card.expires_at)), 'INVALID_DECISION');
           const open = card.status === 'PENDING' && card.can_decide === true;
           check(!open || text(nonce), 'INVALID_DECISION');

@@ -9,6 +9,7 @@ from services.aftercare.decision import apply_policy
 from services.aftercare.service import Aftercare, budget
 from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository, ref
+from services.authorization.temporal import is_at_or_before
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 from . import decisions
 from .booking import EMPLOYEE, TRAVELER, VERIFIED
@@ -112,11 +113,29 @@ class ReviewedContent(OriginalPayment):
     roles = ("MANAGER", "OPERATOR")
 
 
-def approved(conn, source, preview_id, item):
-    """店長的同意仍有效。撤回、過期或店長權限已收回都不算。"""
+def bound(d, plan, digest):
+    """決策仍是這份試算的例外決策。
+
+    類型、工作、目標版本、雜湊與內容和 Aftercare._proofs 執行前的核對相同，受理時就先擋下，不等到旅客確認之後。
+    另核對 Aftercare.preview 建立決策時的角色與選項，期限不得晚於試算。
+    """
+    order = plan["order"]
+    return bool(d["decision_type"] == "AFTERCARE_EXCEPTION" and d["work_id"]["id"] == order["work_id"]
+                and d["target_revision"] == order["revision"] and d["payload_hash"] == digest == payload_hash(plan)
+                and d.get("display_payload") == plan and d["requested_role"] == "MERCHANT"
+                and [o["option_id"] for o in d["options"]] == plan["decision"]["options"]
+                and is_at_or_before(d["expires_at"], plan["source"]["expires_at"]))
+
+
+def approved(conn, source, preview_id, plan, digest):
+    """店長對這份試算的同意仍有效。決策已不屬於這份試算、撤回、過期或店長權限已收回都不算。"""
+    d = PostgresAuthorizationRepository(conn, tenant_id=source.tenant, authority=source).get_decision_latest(
+        source.tenant, preview_id)
     row = conn.execute("""SELECT id::text,approved_by,verified_actor_ref,clock_timestamp() FROM approval_record
-        WHERE tenant_id=%s AND decision_id=%s""", (source.tenant, preview_id)).fetchone()
-    return bool(row and source.permits(conn, row[1], "retain_approval", (row[2], preview_id, item))
+        WHERE tenant_id=%s AND decision_id=%s AND reviewed_revision=%s""",
+        (source.tenant, preview_id, d["revision"])).fetchone()
+    return bool(row and bound(d, plan, digest)
+                and source.permits(conn, row[1], "retain_approval", (row[2], preview_id, plan["source"]["item"]))
                 and approval_repository.approval_is_effective(
                     conn, tenant_id=source.tenant, approval_id=row[0], now=row[3].isoformat()))
 
@@ -152,7 +171,8 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
         d = repo.get_decision_latest(tenant, preview_id)
 
         def show():
-            return decisions.view(conn, d, lambda: unchanged(conn, journey.store, plan, digest), ACTOR)
+            return decisions.view(conn, d, decisions.content("AFTERCARE_EXCEPTION", plan),
+                                  lambda: bound(d, plan, digest) and unchanged(conn, journey.store, plan, digest), ACTOR)
 
         if step == "challenge":
             if body:
@@ -187,20 +207,23 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
             raise VersionConflictError("確認已失效")
         decided = dict(tenant_id=tenant, decision_id=preview_id, reviewed_revision=d["revision"],
                        selected_option_id=option["option_id"])
-        if option["option_id"] == "APPROVE_EXCEPTION":
-            now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
-            try:
+        try:
+            if option["option_id"] == "APPROVE_EXCEPTION":
+                now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
                 approval_repository.approve_decision(conn, **decided, approval_id=str(uuid4()), approved_by=EMPLOYEE,
                     verified_actor_ref=VERIFIED, approved_payload=plan, payload_hash=digest,
                     policy_version=plan["source"]["policy_version"], approved_at=now,
                     scope_manifest=[{"item_id": plan["source"]["item"]}], expires_at=plan["source"]["expires_at"])
-            except VersionConflict as exc:
-                raise VersionConflictError("決策已過期") from exc
-            status = "WAITING_CONSENT"
-        else:
-            approval_repository.reject_decision(conn, **decided)
-            repo.put_rejection_reason(tenant, preview_id, d["revision"], option["description"], EMPLOYEE)
-            status = "KEPT_ORIGINAL"
+                status = "WAITING_CONSENT"
+            else:
+                approval_repository.reject_decision(conn, **decided)
+                repo.put_rejection_reason(tenant, preview_id, d["revision"], option["description"], EMPLOYEE)
+                status = "KEPT_ORIGINAL"
+        except VersionConflict as exc:
+            raise VersionConflictError("決策已過期或已處理") from exc
+        # 寫入時也可能等候決策列的鎖。兩個選項都在寫入後再核對期限，逾期就整筆回滾。
+        if decisions.expired(conn, d):
+            raise VersionConflictError("決策已過期")
         result = dict(status=status, preview_id=preview_id)
         repo.put_idempotency(tenant, ACTOR, "offline-review", key, request, result)
         return result
@@ -228,7 +251,7 @@ def traveler(journey, context, preview_id, step, body, nonce, key):
             return dict(preview_id=preview_id, status="ACCEPTED")
         if saved or now >= datetime.fromisoformat(terms["expires_at"]) or payload_hash(plan) != digest:
             raise VersionConflictError("試算已失效或已同意")
-        if plan["decision"] and not approved(conn, source, preview_id, terms["item"]):
+        if plan["decision"] and not approved(conn, source, preview_id, plan, digest):
             raise VersionConflictError("仍待商家決定")
         if step == "challenge" and not body:
             return dict(**binding, expires_at=terms["expires_at"], order_id=order["order_id"],
@@ -254,7 +277,7 @@ def consume(url, store):
     tenant = store["store"]
     with db.connect(url) as conn:
         with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ACTOR):
-            rows = conn.execute("""SELECT p.id::text,i.response_snapshot,a.id::text,p.preview_payload
+            rows = conn.execute("""SELECT p.id::text,i.response_snapshot,a.id::text,p.preview_payload,p.payload_hash
                 FROM remedy_preview p
                 JOIN idempotency_key_record i ON i.tenant_id=p.tenant_id AND i.idempotency_key=p.id::text
                 LEFT JOIN remedy_action a ON a.tenant_id=p.tenant_id AND a.preview_id=p.id
@@ -263,8 +286,8 @@ def consume(url, store):
                 OR a.state IN ('SUBMITTED','PENDING','UNKNOWN')) ORDER BY p.id""",
                 (tenant, store["case"], store["work"], POLICY, CUSTOMER, "authorization." + CONSENT)).fetchall()
             # 旅客同意之後，店長的同意可能已撤回或失效。這些試算不送出，已送出的仍以原鍵查核。
-            rows = [(pid, proof, action) for pid, proof, action, plan in rows if action or not plan["decision"]
-                    or approved(conn, OriginalPayment(store), pid, plan["source"]["item"])]
+            rows = [(pid, proof, action) for pid, proof, action, plan, digest in rows if action or not plan["decision"]
+                    or approved(conn, OriginalPayment(store), pid, plan, digest)]
         with conn.transaction():
             conn.execute("SELECT set_config('app.actor_id',%s,false)", (ACTOR,))
         for pid, proof, action in rows:

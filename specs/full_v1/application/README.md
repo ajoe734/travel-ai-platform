@@ -40,9 +40,12 @@
 | 成立之後 | 建立一筆訂位任務，由 worker 送出並查核 | 同意後仍須旅客確認，再由售後服務重新核對並執行 |
 
 - 商家的 challenge 回傳 reason、evidence_summary、impact、amount、currency、expires_at、options、work_status 與 status，
-  全部取自批准綁定的內容。金額是最小單位。
+  全部取自批准綁定的內容。金額是最小單位。退款另有 discretionary（需裁量額），取自售後政策計算的結果，與總額 amount 分開顯示。
 - status 為 `PENDING`、`APPROVED`、`REJECTED`、`EXPIRED`、`CHANGED`、`REVOKED` 或 `SUPERSEDED`。`CHANGED` 表示需求、負責人、
   訂單、付款或政策已和送審內容不同。不能決定時照樣回 200 並說明狀態，送出則為 409，不寫入。
+- 退款決策必須仍屬於這份試算：類型、工作、目標版本、內容、雜湊、送審角色與選項相同，期限不晚於試算。同一識別的新版決策
+  只要有一項不同就是 `CHANGED`，兩個選項都不受理，也不給確認。前五項與售後服務執行前的核對相同，旅客確認前與 worker 送出前也會再核對。
+- 期限以取得訂單、預算與決策的鎖之後的資料庫時間為準。等候期間到期時，兩個選項都是 409，整筆回滾。
 - can_decide 只有店長為 true。其他成員送出為 403。
 - 送出內容固定為 id、revision、payload_hash、option，加上 `X-Approval-Nonce` 與 `Idempotency-Key`。原鍵原內容取回原收據，
   換鍵重送或兩個畫面同時送出只有一筆成立，其餘 409。

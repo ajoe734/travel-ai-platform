@@ -86,7 +86,8 @@ class BookingAuthority:
         shown = {}
         if not customer:
             # 商家要看得到為什麼不能再決定，已處理時回傳目前狀態而不是錯誤。沒有 nonce 就不能送出。
-            shown = decisions.view(self.conn, d, self.unchanged, ACTOR)
+            content = decisions.content(d["decision_type"], d["display_payload"])
+            shown = decisions.view(self.conn, d, content, self.unchanged, ACTOR)
             if d["status"] != "PENDING":
                 return dict(shown, quote_id=self.target["quote_id"], quote=self.target["quote"])
         elif d["status"] != "PENDING":

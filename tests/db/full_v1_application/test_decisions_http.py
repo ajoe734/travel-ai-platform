@@ -7,7 +7,10 @@ import psycopg
 import pytest
 
 from db.repository import approval_repository, db
+from services.aftercare.service import Aftercare
 from services.application.booking import EMPLOYEE, VERIFIED
+from services.application.refunds import OriginalPayment
+from services.application.runtime import ACTOR
 from services.authorization.canonical_json import payload_hash
 from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop
 from tests.db.full_v1_booking.test_demand_revision import wait_until_blocking
@@ -186,6 +189,13 @@ def test_traveler_cannot_continue_from_an_unrelated_approval(shop, change):
     status, problem = shop.traveler_refund(case.id)
     assert status == 409, problem
     assert (shop.refund_worker(), shop.facts()["refunds"]) == (0, [])
+    # 受理時的核對與售後服務執行前的核對對同一筆決策結論相同，兩邊不會各自放寬。
+    source = OriginalPayment(shop.store, shop.url)
+    with db.connect(shop.url) as conn:
+        with conn.transaction():
+            conn.execute("SELECT set_config('app.actor_id',%s,false)", (ACTOR,))
+        with pytest.raises(ValueError, match="例外決策不符"):
+            Aftercare(source, source).execute(conn, tenant_id=shop.tenant, actor=ACTOR, preview=case.id)
 
 
 @pytest.mark.parametrize("lock,option", [("budget", APPROVE), ("budget", KEEP), ("budget", None),
