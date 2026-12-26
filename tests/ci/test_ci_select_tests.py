@@ -405,6 +405,7 @@ def test_listing_a_known_directory_selects_only_for_that_directory(repo, body):
     'assert Path(Path(__file__).parents[1], "docs", "guide.md").read_text()',
     'assert Path(*("docs", "guide.md")).read_text()',
     'assert Path("docs", *["guide.md"]).read_text()',
+    'assert [Path(Path(__file__).parents[1], "docs", stem + ".md").read_text() for stem in ("guide",)]',
     'assert open(os.path.join("docs", "guide.md")).read()',
     'assert open("/".join(["docs", "guide.md"])).read()',
     'assert [Path(folder, "guide.md").read_text() for folder in ("docs",)]',
@@ -488,6 +489,18 @@ def test_path_with_spaces_inside_a_command_or_another_file_selects_the_reader(re
     repo.write("clients/read.mjs", f"import fs from 'node:fs';\nfs.readFileSync('{path}');\n")
     reader(repo, body)
     assert repo.chosen(path) == {"test_reader.py"}
+
+
+@pytest.mark.parametrize("body", [
+    'assert [open(f"docs/user {name}.md").read() for name in ("guide",)]',
+    'assert [open("docs/user %s.md" % name).read() for name in ("guide",)]',
+    'assert [open("docs/user {}.md".format(name)).read() for name in ("guide",)]',
+    'assert [open("docs/user " + name + ".md").read() for name in ("guide",)]',
+])
+def test_partly_known_file_name_with_spaces_selects_the_reader(repo, body):
+    repo.write("docs/user guide.md", "說明\n")
+    reader(repo, body)
+    assert repo.chosen("docs/user guide.md") == {"test_reader.py"}
 
 
 def test_json_with_escaped_characters_selects_the_reader(repo):
