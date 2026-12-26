@@ -18,6 +18,8 @@ body{margin:0;background:var(--paper);color:var(--text);font-family:system-ui,-a
 button,input,textarea,select{font:inherit;font-size:1rem}
 :focus-visible{outline:3px solid var(--ink);outline-offset:2px}
 button{cursor:pointer;border:0;background:var(--green);color:#fff;border-radius:0.5rem;padding:0.6rem 1rem;min-height:2.5rem;margin:0.25rem 0.25rem 0.25rem 0}
+/* 目前不能做的操作留在原位，只換外觀。可聚焦，原因寫在操作區第一行。 */
+button[aria-disabled=true]{background:#edf0ec;color:var(--muted);cursor:not-allowed}
 h2{font-size:1.4rem;color:var(--ink)}
 h3{font-size:1rem;color:var(--ink)}
 .shell{max-width:48rem;margin:auto;padding:1.5rem 1rem}

@@ -30,7 +30,7 @@
 // 結果」後呼叫 Interaction.forget() 的依據（見 interaction.mjs forget() 的既有說明）；
 // 失敗或未查核到時完全不影響既有流程，繼續交由 interaction.mjs 既有的弱證據查核與人工
 // 確認收尾，不是取代、是補一條更快、更可信的確認管道。
-import { application } from './application.mjs';
+import { application, transferable } from './application.mjs';
 import { Interaction } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -133,11 +133,14 @@ function inboundOptions(events) {
     .join('');
 }
 
-// 只有 raw_status === 'ACTIVE' 且屬於 VOICE 渠道的 session 才是 services/application/threads.py
-// 既有轉接判定真正會接受的目標（其餘一律 PermissionError）；下拉選單只列出這些，避免讓使用者
-// 選到一個送出後必然被拒絕的選項。
-function transferable(sessions) {
-  return (sessions || []).filter(s => s.raw_status === 'ACTIVE' && s.channel_type === 'VOICE');
+// 目前的租約為什麼可以或不可以接手、回覆與交還。只說明狀態，能否操作一律看 actions。
+function leaseNote(context, ownership) {
+  if (!ownership?.lease_active) return '目前沒有有效的租約，不能接手、回覆或交還。';
+  if (ownership.state === 'HUMAN_ACTIVE') {
+    return ownership.owner?.id === context.actor_id ? '您已接手，可以回覆或交還。' : '已由其他人員接手，您不能代為回覆或交還。';
+  }
+  return { AI_ACTIVE: '目前由 AI 處理，沒有等待接手的要求。', HUMAN_REQUESTED: '等待真人接手，接手後才能回覆或交還。',
+    HUMAN_QUEUED: '等待真人接手，接手後才能回覆或交還。', AI_RESUME_PENDING: '已交還，等待恢復 AI 處理。' }[ownership.state] ?? '';
 }
 
 // evidence 由 /v1/threads/{id}/transfer-evidence（services.conversations.transfer_evidence.
@@ -274,10 +277,16 @@ function renderThread(state, lastTransferReceipt, pendingConfirmation, continuat
     <button data-act="logout" id="logout-btn">登出</button>`;
   }
   const h = data.header;
-  const can = a => actions.includes(a);
   const stuck = pending?.unknown;
+  const writable = !pending && state.context.capabilities.includes('workbench:write');
+  // 目前不能做的操作留在原位但不能按，欄位也保留。否則接手成立後交還會移到接手的位置，連點的下一下就會
+  // 送出交還。用 aria-disabled 而不是 disabled，焦點才能留在剛才操作的按鈕。
+  const button = (act, id, label) => `<button id="${id}" ${actions.includes(act)
+    ? `data-act="${act}"` : 'aria-disabled="true" aria-describedby="lease-note"'}>${label}</button>`;
   const activeWork = h.active_work;
   const transferTargets = transferable(data.sessions);
+  // 上次轉接的通話已不在清單時，由真人重新選擇，不自動換成另一通電話。
+  const chooseTarget = lastTransferReceipt && !transferTargets.some(s => s.session_id === lastTransferReceipt.sessionId);
   return `
   <h2 id="thread-heading" tabindex="-1">Thread ${esc(h.thread?.id)}</h2>
   ${stuck ? renderUnresolved(pending, transferCheck) : ''}
@@ -307,40 +316,37 @@ function renderThread(state, lastTransferReceipt, pendingConfirmation, continuat
   </section>
   <section class="card" id="actions-panel">
     <h3>操作</h3>
-    ${can('claim') ? `
+    ${writable ? `
+      <p id="lease-note" class="muted">${leaseNote(state.context, h.ownership)}</p>
       <div class="row">
-        <button data-act="claim" id="claim-btn">接手（claim）</button>
+        ${button('claim', 'claim-btn', '接手（claim）')}
         ${activeWork ? `
           <label for="take-over-reason">接手後併入既有 Work（work.take-over）的原因</label>
           <input id="take-over-reason" value="inbox">` : ''}
-      </div>` : ''}
-    ${can('release') ? `
+      </div>
       <div class="row">
-        <button data-act="release" id="release-btn">交還（release）</button>
+        ${button('release', 'release-btn', '交還（release）')}
         ${activeWork ? `
           <label for="return-summary">交還給 AI 的摘要（work.return-to-ai 的 ai_proposal.summary）</label>
           <textarea id="return-summary" rows="2"></textarea>
           <label for="return-unresolved">尚未完成的事項（每行一項）</label>
           <textarea id="return-unresolved" rows="2"></textarea>` : ''}
-      </div>` : ''}
-    ${can('reply') ? `
+      </div>
       <div class="row">
         <label for="reply-causation">回覆對象（旅客訊息）</label>
         <select id="reply-causation">${inboundOptions(data.events)}</select>
         <label for="reply-text">回覆內容</label>
         <textarea id="reply-text" rows="2"></textarea>
-        <button data-act="reply" id="reply-submit">送出回覆</button>
-      </div>` : ''}
-    ${can('transfer') ? `
+        ${button('reply', 'reply-submit', '送出回覆')}
+      </div>
       <div class="row">
         <label for="transfer-session">轉接的 session（僅列可轉接：ACTIVE 的語音渠道）</label>
         ${transferTargets.length
-          ? `<select id="transfer-session">${transferTargets.map(s => `<option value="${esc(s.session_id)}">${esc(s.session_id)}</option>`).join('')}</select>
+          ? `<select id="transfer-session">${chooseTarget ? '<option value="">請選擇要轉接的通話</option>' : ''}${transferTargets.map(s => `<option value="${esc(s.session_id)}">${esc(s.session_id)}</option>`).join('')}</select>
              <button data-act="transfer" id="transfer-submit">送出轉接</button>`
           : '<p class="muted">目前沒有可轉接的語音 session。</p>'}
         ${renderTransferReceipt(lastTransferReceipt)}
-      </div>` : ''}
-    ${!can('claim') && !can('release') && !can('reply') && !can('transfer') ? '<p class="muted">目前身分或狀態沒有可操作的項目。</p>' : ''}
+      </div>` : '<p class="muted">目前身分或狀態沒有可操作的項目。</p>'}
   </section>
   <button data-act="recheck" id="thread-refresh-btn">重新整理</button>
   <button data-act="back" id="back-btn">返回</button>
@@ -498,6 +504,26 @@ export function mount(doc, fetchSession, domains) {
     if (id) field(id).focus();
   }
 
+  // 重繪後，剛才按下的位置（before）只能是同一個按鈕或沒有按鈕，連點的下一下才不會按到登出或另一個寫入。
+  // 同一個按鈕還在就捲回原位，否則把蓋到這個位置的按鈕往下移。焦點已移到別處時不捲動。
+  let pressed;
+  function keepPlace(before) {
+    const { innerHeight } = doc.defaultView;
+    if (before.bottom <= 0 || before.top >= innerHeight) return;
+    const same = field(pressed), active = doc.activeElement;
+    if (same && (active === same || active === doc.body)) {
+      doc.defaultView.scrollBy(0, same.getBoundingClientRect().top - before.top);
+    }
+    for (const el of root.querySelectorAll('button')) {
+      const box = el.getBoundingClientRect();
+      if (el === same || box.bottom <= before.top || box.top >= before.bottom ||
+          box.right <= before.left || box.left >= before.right) continue;
+      const margin = parseFloat(doc.defaultView.getComputedStyle(el).marginTop);
+      el.style.marginTop = `${margin + before.bottom - box.top + 8}px`;
+      return; // 之後的按鈕隨版面一起下移。
+    }
+  }
+
   // 同一個 Thread 畫面重繪時保留還沒送出的輸入，讀取期間打的字不會消失。伺服器已接受的內容由
   // accepted() 先還原成預設值，不會被當成未送出的輸入留下。
   let shownThread;
@@ -518,6 +544,7 @@ export function mount(doc, fetchSession, domains) {
       pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
     }
     const focused = doc.activeElement?.id;
+    const before = pressed && field(pressed)?.getBoundingClientRect();
     const thread = state.route?.group === 'thread' && state.data
       ? JSON.stringify([state.context.tenant_id, state.context.subject_kind, threadId]) : undefined;
     const inputs = thread && thread === shownThread ? THREAD_INPUTS.map(id => [id, field(id)?.value]) : [];
@@ -541,7 +568,7 @@ export function mount(doc, fetchSession, domains) {
       // Thread——見 continuationRevokedNoticeFor() 旁的說明。
       let pendingConfirmation, continuationRevokedNotice;
       if (pendingWorkContinuation?.awaitingConfirmation && pendingWorkContinuation.threadId === threadId) {
-        if (continuationStillPending(pendingWorkContinuation, state.data?.header, state.context, state.actions)) {
+        if (continuationStillPending(pendingWorkContinuation, state)) {
           pendingConfirmation = pendingWorkContinuation;
         } else {
           continuationRevokedNotice = continuationRevokedNoticeFor(pendingWorkContinuation.act);
@@ -560,6 +587,7 @@ export function mount(doc, fetchSession, domains) {
       if (el.value !== value) el.value = initial;
     }
     focusAfterRender(focused);
+    if (before) keepPlace(before);
   }
 
   async function guarded(action) {
@@ -682,14 +710,15 @@ export function mount(doc, fetchSession, domains) {
   // confirmedOwnerId 比，不是跟 priorOwnerId 比——claim 本來就該換成新 owner，release 應用後
   // confirmedOwnerId 必然等於 priorOwnerId，見 continuationApplied() 的 release 分支）、epoch
   // 與狀態（必須仍是這個動作對應的目標狀態且 epoch 仍是 fromEpoch+1，不能是又被別的操作推進
-  // 過的新轉移）、以及權限（actions 仍包含這個動作本身，涵蓋撤權或範圍被收回的情形）。任何
-  // 一項不符，一律視為這筆確認已經失效，由呼叫端撤銷並提示真人，不自動送出、也不把舊人工資訊
-  // 套到新的 Work 上。
-  function continuationStillPending(continuation, header, context, actions) {
+  // 過的新轉移）、以及寫入權限（actions 只列出下一步可做的操作，成立後不再包含這個動作本身，因此
+  // 直接看登入的權限，並且沒有另一筆未完成的操作）。任何一項不符，一律視為這筆確認已經失效，由
+  // 呼叫端撤銷並提示真人，不自動送出、也不把舊人工資訊套到新的 Work 上。
+  function continuationStillPending(continuation, { data, context, pending }) {
+    const header = data?.header;
     if (!continuation?.awaitingConfirmation) return false;
     if (!sameIdentity(continuation, context)) return false;
     if (!continuationCurrent(continuation, header)) return false;
-    if (!(actions || []).includes(continuation.act)) return false;
+    if (pending || !context.capabilities.includes('workbench:write')) return false;
     const ownership = header?.ownership;
     const target = continuation.act === 'claim' ? 'HUMAN_ACTIVE' : 'AI_RESUME_PENDING';
     return !!ownership && ownership.owner?.id === continuation.confirmedOwnerId &&
@@ -1066,7 +1095,7 @@ export function mount(doc, fetchSession, domains) {
         // 換掉或清空，交給那些既有路徑自己的收尾邏輯處理，不送出一個可能已經過期的 continuation。
         if (pendingWorkContinuation !== continuation) return;
         continuation.confirming = false;
-        if (continuationStillPending(continuation, ui.state.data?.header, ui.state.context, ui.state.actions)) {
+        if (continuationStillPending(continuation, ui.state)) {
           await continueWork(continuation);
         }
       });
@@ -1225,7 +1254,7 @@ export function mount(doc, fetchSession, domains) {
   doc.addEventListener('click', e => {
     const el = e.target.closest ? e.target.closest('[data-act]') : null;
     const act = el ? el.dataset.act : e.target.dataset?.act;
-    if (act) { e.preventDefault?.(); handle(act); }
+    if (act) { e.preventDefault?.(); pressed = el?.id; handle(act); }
   });
 
   render();
