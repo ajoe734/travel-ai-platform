@@ -257,6 +257,32 @@ async function submitted({ page, sent, posts }, host, kind) {
   return command;
 }
 
+// 開啟後商家決策換成內容相同的第二版。舊畫面送不出去，重新開啟後照常核准，只成立一筆批准與一筆任務。
+async function approveSecondVersion({ page, posts }, host, press) {
+  await press(`open-decision-${host.booking}`);
+  await expect(app(page)).toContainText('內容版本 1');
+  await press('decision-option-0');
+  const [decision] = (await host.facts()).decisions.filter(([, type]) => type === 'BOOKING_APPROVAL').at(-1);
+  await host.send('renew', { decision });
+  const before = await host.facts();
+  await press('choose-btn');
+  await expect(page.locator('#decision-notice')).toContainText('這次決定沒有成立');
+  await expect(app(page)).toContainText('內容版本 2');
+  expect(await host.facts()).toEqual(before);
+  await press('back-btn');
+  await press(`open-decision-${host.booking}`);
+  await expect(page.locator('#decision-status')).toContainText('等待決定');
+  await expect(app(page)).toContainText('內容版本 2');
+  await press('decision-option-0');
+  await press('choose-btn');
+  await expect(page.locator('#decision-status')).toContainText('已同意');
+  expect(posts('approve').map(c => [c.status, c.body.id, c.body.revision, c.body.option]))
+    .toEqual([[409, decision, 1, 'approve'], [200, decision, 2, 'approve']]);
+  expect(await decisionFacts(host, 'booking')).toEqual({ status: 'APPROVED', option: 'approve', approvals: 1 });
+  const after = await host.facts();
+  expect([after.approvals.length, after.tasks]).toEqual([before.approvals.length + 1, before.tasks + 1]);
+}
+
 const kinds = facts => facts.lease_events.map(([kind]) => kind);
 const only = list => { expect(list).toHaveLength(1); return list[0]; };
 
@@ -888,6 +914,8 @@ test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒�
     expect(only(reader.posts('decide')).status).toBe(409);
     expect(await swapped.facts()).toEqual(recorded);
     expect(await decisionFacts(swapped, 'refund')).toEqual(undecided);
+    await reader.page.click('#back-btn');
+    await approveSecondVersion(reader, swapped, id => reader.page.click(`#${id}`));
   });
 });
 
@@ -1452,6 +1480,20 @@ test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決
     expect(sentBy().map(c => c.action).filter(action => action !== 'challenge')).toEqual(['decide', 'approve']);
     expect(await shop.send('finish_refund')).toBe(200);
     expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+  });
+
+  await test.step('訂位決策換成相同內容的第二版', async () => {
+    const shop = await open({ kind: 'decisions' });
+    const manager = await signIn(shop, 'dev-merchant');
+    const { page: phone } = manager;
+    await watchTouch(phone);
+    await type(phone, 'login-owner', 'staff');
+    await tap(phone, 'login-btn');
+    await tap(phone, 'open-decisions-btn');
+    await approveSecondVersion(manager, shop, id => id === 'decision-option-0' ? phone.tap(`#${id}`) : tap(phone, id));
+    expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await test.info().attach('TOUCH-FLOW-booking-v2-320.png',
+      { body: await phone.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png' });
   });
 });
 

@@ -355,6 +355,10 @@ class DecisionScenario(Scenario):
         """同一份退款換成第二版決策，只把兩個選項的說明對調。"""
         self.shop.redecide(decision, **self.shop.swapped(decision))
 
+    def renew(self, decision):
+        """同一筆待決定的內容換成第二版決策，各欄位與第一版相同。"""
+        self.shop.redecide(decision)
+
     def revise(self):
         """旅客改需求，原報價不再適用。"""
         return self.shop.revise()
@@ -386,7 +390,7 @@ class Handler(WSGIRequestHandler):
 
 
 COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
-            "revoke_membership", "calls", "database", "facts", "expire", "revise", "swap",
+            "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
             "finish_refund")
 
 

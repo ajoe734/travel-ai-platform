@@ -67,18 +67,18 @@ class DecisionShop(Shop):
     def expire(self, decision, after="-1 second"):
         self.forge("UPDATE decision_request SET expires_at=clock_timestamp()+%s::interval WHERE id::text=%s", after, decision)
 
-    def redecide(self, preview, **changes):
+    def redecide(self, decision, **changes):
         """以正式 repository 結束原決策，再以同一識別建立第二版。未列出的欄位與第一版相同。回傳第二版的確認。"""
         with db.connect(self.url) as conn, self.transaction(conn):
-            first = approval_repository.get_decision_request(conn, tenant_id=self.tenant, decision_id=preview)
-            approval_repository.reject_decision(conn, tenant_id=self.tenant, decision_id=preview, reviewed_revision=1,
-                                                selected_option_id="KEEP_ORIGINAL")
+            repo = PostgresAuthorizationRepository(conn, tenant_id=self.tenant, authority=None)
+            first = approval_repository.get_decision_request(conn, tenant_id=self.tenant, decision_id=decision)
+            repo.update_decision_status(self.tenant, decision, first["revision"], "SUPERSEDED")
             kept = ("work_id", "decision_type", "options", "payload_hash", "target_revision", "expires_at",
                     "requested_role", "display_payload")
-            approval_repository.create_decision_request(conn, tenant_id=self.tenant, decision_id=preview, revision=2,
-                                                        **{**{k: first[k] for k in kept}, **changes})
-            return PostgresAuthorizationRepository(conn, tenant_id=self.tenant, authority=None).issue_nonce(
-                self.tenant, preview, 2, first["payload_hash"])
+            second = {**{k: first[k] for k in kept}, **changes}
+            approval_repository.create_decision_request(conn, tenant_id=self.tenant, decision_id=decision,
+                                                        revision=first["revision"] + 1, **second)
+            return repo.issue_nonce(self.tenant, decision, first["revision"] + 1, second["payload_hash"])
 
     def swapped(self, preview):
         """選項識別與順序不變，只把兩個選項的說明對調。"""
