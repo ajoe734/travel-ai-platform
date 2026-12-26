@@ -951,3 +951,296 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
   await server.close();
   expect([...new Set(found)]).toEqual([]);
 });
+
+// 以下為窄螢幕觸控案例，由 playwright.api.config.mjs 的 -touch 專案執行。觸控由瀏覽器自動化介面送出，
+// 不是手指操作實體螢幕。
+
+// 記錄瀏覽器實際派送的事件。id 是落點所在的按鈕，落在按鈕以外時為空字串。
+async function watchTouch(page) {
+  await page.evaluate(() => {
+    window.touchLog = [];
+    for (const type of ['touchstart', 'touchend', 'pointerdown', 'click']) {
+      document.addEventListener(type, event => window.touchLog.push({ type, trusted: event.isTrusted,
+        pointer: event.pointerType, fingers: event.changedTouches?.length,
+        id: event.target.closest('[data-act]')?.id ?? '' }), { capture: true, passive: true });
+    }
+  });
+}
+
+// 執行 act 並等到 count 次觸控都產生 click，回傳這段期間的事件。
+async function touches(page, act, count = 1) {
+  const from = await page.evaluate(() => window.touchLog.length);
+  const log = () => page.evaluate(start => window.touchLog.slice(start), from);
+  await act();
+  await expect.poll(async () => (await log()).filter(e => e.type === 'click').length, { message: '觸控應產生 click' }).toBe(count);
+  return log();
+}
+
+// 每次觸控都是瀏覽器派送的單指 touchstart、touchend 與 click，而且都落在指定按鈕。
+function touched(events, id, count = 1) {
+  for (const type of ['touchstart', 'touchend', 'click']) {
+    expect(events.filter(e => e.type === type).map(e => [e.id, e.trusted, e.fingers ?? 1]), `${id} ${type}`)
+      .toEqual(Array(count).fill([id, true, 1]));
+  }
+}
+
+async function tap(page, id, options) {
+  const events = await touches(page, () => page.tap(`#${id}`, options));
+  touched(events, id);
+  return events;
+}
+
+async function type(page, id, value) {
+  await page.tap(`#${id}`);
+  await expect(page.locator(`#${id}`)).toBeFocused();
+  await page.keyboard.insertText(value);
+  await expect(page.locator(`#${id}`)).toHaveValue(value);
+}
+
+async function tapThread(user, host) {
+  const { page } = user;
+  await watchTouch(page);
+  await type(page, 'login-owner', 'staff');
+  await tap(page, 'login-btn');
+  await type(page, 'thread-id-input', host.thread);
+  await tap(page, 'open-thread-btn');
+  await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 3');
+}
+
+// 按鈕中心在目前視窗的座標。
+async function center(page, id) {
+  await page.locator(`#${id}`).scrollIntoViewIfNeeded();
+  const { x, y, width, height } = await page.locator(`#${id}`).boundingBox();
+  return [x + width / 2, y + height / 2];
+}
+
+// 等到所有請求都有結果，而且一段時間內沒有新的請求。
+async function quiet({ page, sent }) {
+  await expect.poll(async () => {
+    const before = sent.length;
+    await page.waitForTimeout(150);
+    return sent.length === before && sent.every(c => c.status || c.request.failure());
+  }, { message: '請求應全部結束' }).toBe(true);
+}
+
+// 請求先停在瀏覽器，連點全部落在同一個按鈕之後才一起放行，因此每一下都發生在結果回來之前。
+// 頁面若多送出請求，會一併放行並留在 sent 與資料庫。
+async function tapRapidly(user, id, action, first = route => route.continue()) {
+  const { page } = user;
+  let release, seen = 0;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(url => url.pathname.endsWith(`/${action}`), async route => {
+    const act = seen++ ? r => r.continue() : first;
+    await held;
+    await act(route);
+  });
+  const [x, y] = await center(page, id);
+  const events = await touches(page, async () => {
+    for (let i = 0; i < 4; i++) await page.touchscreen.tap(x, y);
+  }, 4);
+  touched(events, id, 4);
+  await expect.poll(() => seen).toBeGreaterThan(0);
+  release();
+  await quiet(user);
+}
+
+const WRITES = ['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai'];
+const writes = posts => posts().map(c => c.action).filter(action => WRITES.includes(action));
+
+// 沒有確認之前，畫面不得出現已送出、接通或失敗的結論。
+const unconfirmed = page => expect(app(page)).not.toContainText(/已查核|轉接失敗|已送出轉接|未送出/);
+
+test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', async ({ browser, open, signIn }, testInfo) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page } = user;
+  const name = browser.browserType().name();
+  expect(testInfo.project.name).toBe(`${name}-touch`);
+  const environment = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, scale: devicePixelRatio,
+    touch: 'ontouchstart' in window, points: navigator.maxTouchPoints, coarse: matchMedia('(pointer: coarse)').matches }));
+  testInfo.annotations.push({ type: 'browser', description: `${name} ${browser.version()} ${JSON.stringify(environment)}` });
+  expect(environment).toMatchObject({ width: 320, height: 568, scale: 2, touch: true });
+  await tapThread(user, host);
+
+  // 觸控與滑鼠由事件分辨得出來，沒有啟用觸控的環境不能 tap。
+  const describe = events => events.map(e => `${e.type}${e.pointer ? `(${e.pointer})` : ''}`).join(' ');
+  let finger, mouse;
+  await redraw(page, async () => { finger = await tap(page, 'thread-refresh-btn'); });
+  await redraw(page, async () => { mouse = await touches(page, () => page.click('#thread-refresh-btn')); });
+  testInfo.annotations.push({ type: 'tap', description: describe(finger) }, { type: 'mouse', description: describe(mouse) });
+  expect(mouse.filter(e => e.type.startsWith('touch'))).toEqual([]);
+  const desktop = await browser.newContext({ hasTouch: false, isMobile: false });
+  await expect((await desktop.newPage()).tap('body')).rejects.toThrow('does not support tap');
+  await desktop.close();
+  // Firefox 支援 isMobile 之後這裡會失敗，屆時矩陣要一併更新。
+  if (name === 'firefox') await expect(browser.newContext({ isMobile: true })).rejects.toThrow('isMobile');
+
+  // 每個按鈕都能完整捲入畫面，寬高至少 24 px，中心與四邊內側都點得到自己。
+  await tap(page, 'transfer-submit');
+  await expect(app(page)).toContainText('已送出轉接請求');
+  await tap(page, 'claim-btn');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+  const sizes = [];
+  for (const button of await page.locator('[data-act]').all()) {
+    await button.scrollIntoViewIfNeeded();
+    const { id, box, hits } = await button.evaluate(el => {
+      const { left, top, right, bottom, width, height } = el.getBoundingClientRect();
+      const [x, y] = [left + width / 2, top + height / 2];
+      return { id: el.id, box: { left, top, right, bottom, width, height },
+        hits: [[x, y], [left + 3, y], [right - 3, y], [x, top + 3], [x, bottom - 3]].map(p => document.elementFromPoint(...p) === el) };
+    });
+    expect(hits, `${id} 的中心與四邊`).toEqual(Array(5).fill(true));
+    expect(Math.min(box.left, box.top, 320 - box.right, 568 - box.bottom), `${id} 應完整在畫面內`).toBeGreaterThanOrEqual(0);
+    expect(Math.min(box.width, box.height), `${id} 的寬高`).toBeGreaterThanOrEqual(24);
+    sizes.push([Math.round(box.height), Math.round(box.width), id]);
+  }
+  expect(sizes.map(([, , id]) => id)).toEqual(expect.arrayContaining(['release-btn', 'reply-submit', 'check-transfer-btn', 'thread-refresh-btn']));
+  const [height, width, id] = sizes.sort((a, b) => a[0] - b[0])[0];
+  testInfo.annotations.push({ type: 'target', description: `${sizes.length} 個按鈕，最矮 ${id} ${width}x${height}` });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  const { width: w, height: h } = await page.locator('#thread-refresh-btn').boundingBox();
+  for (const position of [{ x: 3, y: h / 2 }, { x: w - 3, y: h / 2 }, { x: w / 2, y: 3 }, { x: w / 2, y: h - 3 }]) {
+    await redraw(page, () => tap(page, 'thread-refresh-btn', { position }));
+  }
+});
+
+test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await tapThread(user, host);
+  await tapRapidly(user, 'claim-btn', 'claim');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+  await type(page, 'reply-text', '已為您查核保留');
+  await tapRapidly(user, 'reply-submit', 'reply');
+  await expect(page.locator('li.event')).toHaveCount(2);
+  await tapRapidly(user, 'transfer-submit', 'transfer');
+  await expect(app(page)).toContainText('已送出轉接請求');
+  await expect(app(page)).toContainText('尚未接通');
+  const reply = only(posts('reply')), { key, body } = only(posts('transfer'));
+  expect(key).toMatch(UUID);
+  expect(body).toEqual({ session_id: host.voice });
+  for (const [state, text] of [[null, '尚未接通（REQUESTED'], ['RINGING', '尚未接通（RINGING'], ['BRIDGED_CONNECTED', '接通']]) {
+    if (state) await host.send('pbx', { state });
+    await tapRapidly(user, 'check-transfer-btn', 'transfer-evidence');
+    await expect(app(page)).toContainText(`已查核${text}`);
+  }
+  for (const { body: checked } of posts('transfer-evidence')) {
+    expect(checked).toEqual({ case_id: host.voice_case, session_id: host.voice, attempt_id: key });
+  }
+  await type(page, 'return-summary', '已改期，待系統確認');
+  await tapRapidly(user, 'release-btn', 'release');
+  await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+  expect(writes(posts)).toEqual(['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai']);
+  expect(posts().every(c => c.status === 200)).toBe(true);
+  const facts = await host.facts();
+  expect(facts).toMatchObject({ case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
+    replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]], queued: [[reply.key, 4, '已為您查核保留', true]],
+    transfers: [[key, 'CONNECTED', 'CLOSED']], links: [[key]] });
+  expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
+  expect(await host.send('provider')).toBe(1);
+});
+
+// 連點送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。
+async function tapTransferUnknown(user, host, first) {
+  const { page, posts } = user;
+  await tapThread(user, host);
+  await tapRapidly(user, 'transfer-submit', 'transfer', first);
+  await expect(app(page)).toContainText('上一個操作的結果尚未確認，請勿重新送出');
+  await unconfirmed(page);
+  const { key, body, path } = only(posts('transfer'));
+  expect(key).toMatch(UUID);
+  return { key, body, path, evidence: { case_id: host.voice_case, session_id: host.voice, attempt_id: key } };
+}
+
+test('TOUCH-CUT 轉接受理後回應中斷，連點只受理一次，以原鍵查核到接通', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  await host.send('cut', { action: 'transfer' });
+  const { key, body, path, evidence } = await tapTransferUnknown(user, host);
+  const after = await host.facts();
+  expect(after).toMatchObject({ transfers: [[key, 'REQUESTED', 'TRANSFERRING']], links: [[key]] });
+  expect(await host.send('provider')).toBe(1);
+  await tapRapidly(user, 'recheck-btn', 'timeline');
+  await expect(app(page)).toContainText('上次轉接結果：已查核尚未接通（REQUESTED）');
+  const checks = posts('transfer-evidence');
+  expect(checks.length).toBeGreaterThan(0);
+  for (const check of checks) expect([check.path, check.body]).toEqual([`/v1/threads/${host.thread}/transfer-evidence`, evidence]);
+  expect(posts('transfer')).toHaveLength(1);
+  await unchanged(host, after, '連點查核');
+  // 晚到的原請求由同一把鍵擋下。
+  expect(await post(page, path, body, key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
+  await unchanged(host, after, '晚到的原請求');
+  // 其他操作已恢復，仍以觸控接手並查核到接通。
+  await tapRapidly(user, 'claim-btn', 'claim');
+  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+  await host.send('pbx', { state: 'RINGING' });
+  await host.send('pbx', { state: 'BRIDGED_CONNECTED' });
+  await tap(page, 'check-transfer-btn');
+  await expect(app(page)).toContainText('上次轉接結果：已查核接通');
+  expect(await host.facts()).toMatchObject({ transfers: [[key, 'CONNECTED', 'CLOSED']], links: [[key]],
+    work_events: [['work.taken_over', 1]] });
+  expect(posts('transfer').map(c => c.key)).toEqual([key, key]);
+  expect(await host.send('provider')).toBe(1);
+});
+
+test('TOUCH-LOST 轉接沒有送達，連點查核不重送，連點再次送出也只受理一次', async ({ open, signIn }) => {
+  const host = await open();
+  const user = await signIn(host, 'staff');
+  const { page, posts } = user;
+  const { key, body, path } = await tapTransferUnknown(user, host, route => route.abort());
+  const before = await host.facts();
+  expect(before.transfers).toEqual([]);
+  await redraw(page, () => tapRapidly(user, 'recheck-btn', 'timeline'));
+  await staysUnknown(page);
+  expect(posts('transfer')).toHaveLength(1);
+  await unchanged(host, before, '連點查核');
+  expect(await host.send('provider')).toBe(0);
+  await tapRapidly(user, 'resend-transfer-btn', 'transfer');
+  await expect(app(page)).toContainText('已送出轉接請求');
+  expect(posts('transfer').map(c => [c.key, c.body, c.status])).toEqual([[key, body, undefined], [key, body, 200]]);
+  const done = await host.facts();
+  expect(done).toMatchObject({ transfers: [[key, 'REQUESTED', 'TRANSFERRING']], links: [[key]] });
+  expect(await post(page, path, body, key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
+  await unchanged(host, done, '晚到的原請求');
+  expect(await host.send('provider')).toBe(1);
+});
+
+// 連點的最後一下可能晚於重繪，落在同一位置的新畫面上。
+test('TOUCH-LATE 重繪後在同一位置再點一下，不觸發另一個寫入', async ({ open, signIn }, testInfo) => {
+  for (const [label, id, action, done, setup] of [
+    ['接手', 'claim-btn', 'claim', 'HUMAN_ACTIVE　epoch 4'],
+    ['回覆', 'reply-submit', 'reply', '尚未確認，不得顯示為已送出', 'claim'],
+    ['轉接', 'transfer-submit', 'transfer', '已送出轉接請求'],
+    ['轉接後中斷', 'transfer-submit', 'transfer', '上一個操作的結果尚未確認', 'cut'],
+    ['轉接未送達後查核', 'recheck-btn', undefined, '尚未查到這次轉接的紀錄', 'lost'],
+    ['再次送出轉接', 'resend-transfer-btn', 'transfer', '已送出轉接請求', 'missing'],
+    ['交還', 'release-btn', 'release', 'AI_ACTIVE　epoch 6', 'claim'],
+  ]) {
+    const host = await open();
+    const user = await signIn(host, 'staff');
+    const { page, posts } = user;
+    if (setup === 'cut') await host.send('cut', { action: 'transfer' });
+    if (['lost', 'missing'].includes(setup)) await tapTransferUnknown(user, host, route => route.abort());
+    else await tapThread(user, host);
+    if (setup === 'missing') {
+      await tap(page, 'recheck-btn');
+      await staysUnknown(page);
+    }
+    if (setup === 'claim') {
+      await tap(page, 'claim-btn');
+      await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+    }
+    if (action === 'reply') await type(page, 'reply-text', '只送一次');
+    const [x, y] = await center(page, id);
+    touched(await touches(page, () => page.touchscreen.tap(x, y)), id);
+    await expect(app(page)).toContainText(done);
+    const sent = writes(posts), before = await host.facts();
+    const late = await touches(page, () => page.touchscreen.tap(x, y));
+    await quiet(user);
+    testInfo.annotations.push({ type: 'late', description: `${label}：重繪後落在 ${late.at(-1).id || '按鈕以外'}` });
+    expect.soft(writes(posts), label).toEqual(sent);
+    expect.soft((await host.facts()).fingerprint, label).toEqual(before.fingerprint);
+  }
+});
