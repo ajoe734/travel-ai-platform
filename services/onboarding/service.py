@@ -953,6 +953,49 @@ class Onboarding:
             raise ValueError("找不到指定的自訂業態設定")
         return build_platform_promotion_proposal(config)
 
+    def question_bank_projection(
+        self,
+        ctx,
+        channel,
+        *,
+        service_id,
+        language,
+        vertical_key=None,
+        purpose="POLICY",
+        visibility="traveler_visible",
+        thresholds=None,
+        telemetry=None,
+        instance_id=None,
+        clock=None,
+        topic_labels=None,
+    ):
+        from connectors.ragflow import SUPPORTED_CHANNELS
+        from services.source_context import question_bank as qb
+        from .question_bank import load_vertical_business
+
+        if not isinstance(channel, str) or channel not in SUPPORTED_CHANNELS:
+            raise ValueError(f"不支援的檢索渠道：{channel}")
+        _text(service_id, language)
+        business = load_vertical_business(
+            ctx, channel=channel, vertical_key=vertical_key, topic_labels=topic_labels
+        )
+        bank_scope = qb.BankScope(
+            channel=channel,
+            service_id=service_id,
+            language=language,
+            purpose=purpose,
+            visibility=visibility,
+        )
+        return qb.merchant_projection(
+            ctx,
+            bank_scope,
+            thresholds=thresholds,
+            telemetry=telemetry,
+            instance_id=instance_id,
+            clock=clock,
+            business=business,
+        )
+
     def resume(self, ctx, channel):
         revision, progress, data = _load(ctx, channel)
         if not revision:
