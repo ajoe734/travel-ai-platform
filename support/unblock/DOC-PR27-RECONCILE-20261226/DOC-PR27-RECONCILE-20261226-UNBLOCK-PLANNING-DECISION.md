@@ -16,5 +16,5 @@
 | --- | --- | --- | --- | --- |
 | 判定阻礙、範圍與後續決定 | 父卡 next、報告 §2–6 | 缺推送認證，保留原稿與決策權 | `gh pr view 27 --json state,isDraft,headRefOid,changedFiles` 回傳 OPEN、true、上述來源與 18 檔，exit 0 | 接回待使用者決定 |
 | 發布父卡原提交 | #531，base dev | 遠端無分支，普通推送後三方 SHA 一致 | `git diff --name-status origin/dev...cf0835d1` 僅新增報告，`git push`、`git ls-remote`、`gh pr view 531 --json headRefOid,baseRefName` 均 exit 0 | 原作者交審及 CI |
-| 更新父卡 | 父卡 next | 已寫入恢復與交審步驟 | `ai-status.sh note` 及 `show` 回讀，exit 0 | 恢復由 Supervisor 或解除任務生命週期處理 |
+| 更新父卡 | 父卡 next、本卡交接 | 原推送障礙已排除，恢復步驟見上文 | `ai-status.sh note` 遭拒（Dispatched worker cannot mutate a different task），`show` 回讀仍為 blocked。release 的 `ai_status.py` 中 `command_handoff` 僅寫本卡，`transition_after_merge` 完成時呼叫 `apply_unblock_parent_resolution` | 待 Supervisor 恢復或本卡完成後自動回填，尚未直接更新父卡 |
 | 本任務文件與發布 | 本檔及本卡 handoff | 新增決定紀錄，無舊版行為 | `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --cached --check` 均 exit 0 | 本卡提交、遠端與 PR head 核對結果隨 handoff 記錄，待 Codex2 審查及 CI |
