@@ -4793,6 +4793,18 @@ class ReviewDispatchSkipTests(unittest.TestCase):
             cursors.append(self.state["ready_dispatcher"]["next_agent_cursor"])
         # Restarting from the first lane every tick would drain A2 before B1.
         self.assertEqual([e["task_id"] for e in self.queued()], ["A1", "B1", "A2"])
+        self.assertEqual(cursors, [1, 0, 1, 1])
+
+    def test_receipts_are_dropped_only_for_tasks_off_the_board(self) -> None:
+        receipt = {"generation": "g1", "keys": ["k1"]}
+        self.state["ready_dispatcher"] = {"owner_verifications": {
+            "DEV-29": receipt, "FINISHED": receipt, "ARCHIVED": receipt}}
+        board = [self.card, {**self.card, "id": "FINISHED", "status": "done"}]
+        for tasks, kept in (([], {"DEV-29", "FINISHED", "ARCHIVED"}), (board, {"DEV-29", "FINISHED"})):
+            self.tasks = tasks
+            self.tick()
+            self.assertEqual(self.state["ready_dispatcher"]["owner_verifications"],
+                             dict.fromkeys(kept, receipt))
 
 
 class ExternalGateIdleEscalationTests(unittest.TestCase):
@@ -4838,6 +4850,10 @@ class ExternalGateIdleEscalationTests(unittest.TestCase):
             "blocking_reason": "hosted environment", "missing_required_acceptance": ["hosted CI"],
         }])
         self.assertEqual(len(self.escalations()), 1)
+        supervisor.save_runtime_state(self.config, self.state)
+        digest = json.loads((self.root / "state-digest.json").read_text())
+        self.assertEqual(digest["supervisor"]["idle_external_gate_escalation"]["signature"],
+                         escalation["signature"])
         self.assertFalse(self.tick())
         self.assertEqual(len(self.escalations()), 1)
 
@@ -4849,18 +4865,6 @@ class ExternalGateIdleEscalationTests(unittest.TestCase):
     def test_external_gate_does_not_become_dispatchable(self) -> None:
         self.tick()
         self.assertEqual(supervisor.load_event_queue(self.config), [])
-        self.assertEqual(cursors, [1, 0, 1, 1])
-
-    def test_receipts_are_dropped_only_for_tasks_off_the_board(self) -> None:
-        receipt = {"generation": "g1", "keys": ["k1"]}
-        self.state["ready_dispatcher"] = {"owner_verifications": {
-            "DEV-29": receipt, "FINISHED": receipt, "ARCHIVED": receipt}}
-        board = [self.card, {**self.card, "id": "FINISHED", "status": "done"}]
-        for tasks, kept in (([], {"DEV-29", "FINISHED", "ARCHIVED"}), (board, {"DEV-29", "FINISHED"})):
-            self.tasks = tasks
-            self.tick()
-            self.assertEqual(self.state["ready_dispatcher"]["owner_verifications"],
-                             dict.fromkeys(kept, receipt))
 
 
 class SupervisorTickContainmentTests(unittest.TestCase):

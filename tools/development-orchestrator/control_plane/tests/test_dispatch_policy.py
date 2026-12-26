@@ -158,6 +158,15 @@ class CandidateDispatchPolicyTest(unittest.TestCase):
             [held, blocked], {held["id"]: held, blocked["id"]: blocked}, self.policy,
         ))
 
+    def test_idle_gate_summary_includes_existing_delivery_hold_classification(self) -> None:
+        held = self.task("blocked", task_class="release", mutates_canonical=False)
+        summary = dispatch_policy.external_gate_idle_escalation(
+            [held], {held["id"]: held}, self.policy,
+            holds_delivery=lambda task: task.get("task_class") == "release" and task.get("mutates_canonical") is False,
+        )
+        self.assertEqual(summary["reason_categories"], ["blocked_task_holds_delivery"])
+        self.assertEqual(summary["affected_tasks"][0]["blocker"], "blocked_task_holds_delivery")
+
     def test_integrating_done_and_blocked_never_dispatch_workers(self) -> None:
         for status in ("integrating", "done", "blocked"):
             with self.subTest(status=status):

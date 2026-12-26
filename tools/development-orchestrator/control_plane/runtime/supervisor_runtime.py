@@ -34,6 +34,8 @@ from branch_routing import route_task
 from control_plane.domain.dispatch_policy import (
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
+    external_gate_idle_escalation,
+    external_gate_idle_escalation_signature,
     material_task_fingerprint,
     pending_acceptance_review,
     resolve_dispatch_target as resolve_domain_dispatch_target,
@@ -9016,6 +9018,64 @@ def record_review_skips(
             pass
 
 
+def record_external_gate_idle_escalation(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    task_map: dict[str, dict[str, Any]],
+    policy: ReadyDispatchPolicy,
+) -> bool:
+    """Surface a board that is idle only because it needs a human decision.
+
+    This is reporting-only. It neither changes dispatch eligibility nor creates
+    work: the normal domain decision remains the authority for all dispatches.
+    Keeping the active escalation under ``supervisor`` also makes it visible in
+    the existing bounded state digest consumed by the chair and dashboard.
+    """
+    summary = external_gate_idle_escalation(
+        tasks,
+        task_map,
+        policy,
+        holds_delivery=blocked_task_holds_delivery,
+    )
+    supervisor_state = state.setdefault("supervisor", {})
+    previous = supervisor_state.get("idle_external_gate_escalation")
+    if summary is None:
+        if previous is None:
+            return False
+        supervisor_state.pop("idle_external_gate_escalation", None)
+        return True
+
+    signature = external_gate_idle_escalation_signature(summary)
+    if isinstance(previous, dict) and previous.get("signature") == signature:
+        return False
+    escalation = {
+        **summary,
+        "signature": signature,
+        "escalated_at": utc_now(),
+        "human_decision_required": True,
+    }
+    supervisor_state["idle_external_gate_escalation"] = escalation
+    task_ids = ", ".join(str(task["id"]) for task in summary["affected_tasks"])
+    reasons = ", ".join(summary["reason_categories"])
+    details = "; ".join(
+        f"{task['id']}: {task['blocking_reason'] or task['blocker']}"
+        for task in summary["affected_tasks"]
+    )
+    write_activity_log(
+        config,
+        {
+            "type": "external_gate_idle_escalated",
+            "message": (
+                "Human decision required: no task is dispatchable and all remaining work is held "
+                f"by {reasons}. Affected tasks: {task_ids}. Details: {details}"
+            ),
+            **escalation,
+        },
+    )
+    return True
+
+
 def dispatch_ready_tasks(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -9325,6 +9385,13 @@ def dispatch_ready_tasks(
         for task in tasks
         if is_review_card(task) and str(task[task_id_field]) not in dispatched_task_ids
     })
+    changed = record_external_gate_idle_escalation(
+        config,
+        state,
+        tasks,
+        task_map,
+        domain_policy,
+    ) or changed
     return changed
 
 
