@@ -38,6 +38,192 @@ from watch_events import render_wakeup_message
 
 COMMENT_MARKER = "<!-- pantheon-bus -->"
 MAX_PROCESSED_IDS = 2000
+DEFAULT_WORKBENCH_BROWSER_PATHS = (
+    "clients/full_v1/**",
+    "tests/full_v1_browser/**",
+    ".github/workflows/workbench-browser.yml",
+    "services/**",
+    "scripts/run_full_v1.py",
+    "db/**",
+    "connectors/**",
+    "specs/full_v1/shared/**",
+    "tests/db/conftest.py",
+    "tests/db/full_v1_acceptance/test_transfer_attempt_http.py",
+    "tests/db/full_v1_application/test_thread_http.py",
+    "tests/db/full_v1_conversations/test_text_channels_pg.py",
+    "tests/db/full_v1_execution/test_thread_lease.py",
+    "tests/db/full_v1_schema/test_thread.py",
+    "tests/db/full_v1_voice/test_travel_gateway_pg.py",
+)
+DEFAULT_FULL_CI_GATE: dict[str, Any] = {
+    "enabled": True,
+    "trigger": {
+        "enabled": True,
+        "method": "label",
+        "label": "ci-full",
+        "retry_backoff_seconds": [30, 60, 120, 300],
+    },
+    "workflows": [
+        {
+            "workflow": "Repository validation",
+            "path": ".github/workflows/repository-validation.yml",
+            "allowed_events": ["pull_request"],
+            "required_jobs": [
+                "validate",
+                "db-migration-lifecycle",
+                "db-repository-tests",
+            ],
+            "required": True,
+        },
+        {
+            "workflow": "Workbench browser",
+            "path": ".github/workflows/workbench-browser.yml",
+            "allowed_events": ["pull_request"],
+            "required_jobs": [
+                "workbench-browser",
+                "workbench-api-browser",
+            ],
+            "required": False,
+            "paths": list(DEFAULT_WORKBENCH_BROWSER_PATHS),
+        },
+    ],
+}
+_FAILURE_CONCLUSIONS = frozenset(
+    {"FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+)
+_FULL_CI_GATE_TERMINAL_TRIGGER_STATES = frozenset({"triggered", "reused_existing"})
+
+
+def full_ci_gate_settings(config: dict[str, Any]) -> dict[str, Any]:
+    bus_cfg = config.get("github_bus", {}) or {}
+    override = bus_cfg.get("full_ci_gate") or {}
+    default_trigger = DEFAULT_FULL_CI_GATE["trigger"]
+    override_trigger = override.get("trigger") or {}
+    trigger = {
+        "enabled": bool(override_trigger.get("enabled", default_trigger["enabled"])),
+        "method": str(override_trigger.get("method") or default_trigger["method"]),
+        "label": str(override_trigger.get("label") or default_trigger["label"]),
+        "retry_backoff_seconds": list(
+            override_trigger.get("retry_backoff_seconds")
+            or default_trigger["retry_backoff_seconds"]
+        ),
+    }
+    workflows = override.get("workflows")
+    if not isinstance(workflows, list) or not workflows:
+        workflows = [
+            {
+                **item,
+                "allowed_events": list(item["allowed_events"]),
+                "required_jobs": list(item["required_jobs"]),
+                **({"paths": list(item["paths"])} if "paths" in item else {}),
+            }
+            for item in DEFAULT_FULL_CI_GATE["workflows"]
+        ]
+    return {
+        "enabled": bool(override.get("enabled", DEFAULT_FULL_CI_GATE["enabled"])),
+        "trigger": trigger,
+        "workflows": workflows,
+    }
+
+
+def _compile_github_path_pattern(pattern: str) -> re.Pattern[str]:
+    normalized = str(pattern or "").strip().lstrip("./")
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(normalized)
+    while idx < length:
+        if normalized.startswith("**/", idx):
+            parts.append("(?:.*/)?")
+            idx += 3
+        elif normalized.startswith("/**", idx) and idx + 3 == length:
+            parts.append("/.*")
+            idx += 3
+        elif normalized.startswith("**", idx):
+            parts.append(".*")
+            idx += 2
+        elif normalized[idx] == "*":
+            parts.append("[^/]*")
+            idx += 1
+        elif normalized[idx] == "?":
+            parts.append("[^/]")
+            idx += 1
+        else:
+            parts.append(re.escape(normalized[idx]))
+            idx += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def github_path_matches(file_path: str, pattern: str) -> bool:
+    candidate = str(file_path or "").strip().lstrip("./")
+    if not candidate or not pattern:
+        return False
+    return bool(_compile_github_path_pattern(pattern).fullmatch(candidate))
+
+
+def matching_workflow_paths(changed_files: list[str], patterns: list[str]) -> list[str]:
+    matched: list[str] = []
+    for file_path in changed_files:
+        if any(github_path_matches(file_path, pattern) for pattern in patterns):
+            matched.append(file_path)
+    return matched
+
+
+def fetch_pr_changed_files(repo: str, number: int) -> list[str]:
+    payload = gh_json([
+        "api",
+        f"repos/{repo}/pulls/{number}/files?per_page=100",
+        "--paginate",
+        "--slurp",
+    ])
+    pages = payload if isinstance(payload, list) else []
+    if not pages:
+        raise GitHubBusError(f"GitHub did not return changed files for PR #{number}")
+    if all(isinstance(item, dict) for item in pages):
+        pages = [pages]
+    files: list[str] = []
+    seen: set[str] = set()
+    for page in pages:
+        if not isinstance(page, list):
+            raise GitHubBusError(f"Invalid changed files page for PR #{number}")
+        for item in page:
+            if not isinstance(item, dict) or not isinstance(item.get("filename"), str):
+                raise GitHubBusError(f"Invalid changed file entry for PR #{number}")
+            for key in ("filename", "previous_filename"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip() and value not in seen:
+                    seen.add(value)
+                    files.append(value)
+    return files
+
+
+def fetch_head_workflow_runs(repo: str, head_sha: str) -> list[dict[str, Any]]:
+    payload = gh_json([
+        "api",
+        f"repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100",
+        "--paginate",
+        "--slurp",
+    ])
+    pages = payload if isinstance(payload, list) else [payload]
+    if not pages or any(
+        not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list)
+        for page in pages
+    ):
+        raise GitHubBusError("GitHub did not return workflow run metadata")
+    return [run for page in pages for run in page["workflow_runs"]]
+
+
+def fetch_pr_labels(repo: str, number: int) -> list[str]:
+    payload = gh_json(["pr", "view", str(number), "--repo", repo, "--json", "labels"])
+    if not isinstance(payload, dict) or not isinstance(payload.get("labels"), list):
+        raise GitHubBusError(f"GitHub did not return labels for PR #{number}")
+    names: list[str] = []
+    for item in payload["labels"]:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            names.append(item["name"])
+        elif isinstance(item, str):
+            names.append(item)
+    return names
 
 
 class GitHubBusError(RuntimeError):
@@ -87,6 +273,8 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
                 entry.get("ops_issue"),
                 entry.get("last_review_hash"),
                 entry.get("last_issue_hash"),
+                entry.get("full_ci_trigger"),
+                entry.get("full_ci_gate"),
             )
         ):
             pruned_tasks[task_id] = entry
@@ -96,6 +284,11 @@ def save_bus_state(config: dict[str, Any], state: dict[str, Any]) -> None:
     state["processed_comment_ids"] = state.get("processed_comment_ids", [])[-MAX_PROCESSED_IDS:]
     state["processed_webhook_deliveries"] = state.get("processed_webhook_deliveries", [])[-MAX_PROCESSED_IDS:]
     write_json(config_path(config, "github_bus_state"), state)
+
+
+def _persist_bus_state_if_configured(config: dict[str, Any], state: dict[str, Any]) -> None:
+    if (config.get("paths") or {}).get("github_bus_state"):
+        save_bus_state(config, state)
 
 
 def trim_text(value: str | None, limit: int = 400) -> str:
@@ -1054,6 +1247,648 @@ def awaiting_ci_recovery(task: dict[str, Any]) -> bool:
     )
 
 
+def _workflow_matches_spec(run: dict[str, Any], spec: dict[str, Any]) -> bool:
+    expected_path = str(spec.get("path") or "").strip()
+    expected_name = str(spec.get("workflow") or "").strip()
+    run_path = str(run.get("path") or "").strip()
+    run_name = str(run.get("name") or "").strip()
+    if run_path and run_name:
+        return (not expected_path or run_path == expected_path) and (
+            not expected_name or run_name == expected_name
+        )
+    if run_path and expected_path:
+        return run_path == expected_path
+    if run_name and expected_name:
+        return run_name == expected_name
+    return False
+
+
+def _latest_checks_by_run_job(checks: list[Any]) -> dict[tuple[int, str], dict[str, Any]]:
+    latest: dict[tuple[int, str], dict[str, Any]] = {}
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        run_id = action_run_id(check)
+        job_name = str(check.get("name") or "").strip()
+        if run_id is None or not job_name:
+            continue
+        key = (run_id, job_name)
+        started = str(check.get("startedAt") or "")
+        existing = latest.get(key)
+        if existing is None or started >= str(existing.get("startedAt") or ""):
+            latest[key] = check
+    return latest
+
+
+def _full_ci_gate_signature(gate: dict[str, Any]) -> str:
+    return json.dumps(
+        {
+            "candidate_sha": gate.get("candidate_sha"),
+            "satisfied": gate.get("satisfied"),
+            "failed": gate.get("failed"),
+            "has_active_required_run": gate.get("has_active_required_run"),
+            "lookup_failed": gate.get("lookup_failed"),
+            "reason": gate.get("reason"),
+            "workflows": [
+                {
+                    "workflow": item.get("workflow"),
+                    "required": item.get("required"),
+                    "status": item.get("status"),
+                    "reason": item.get("reason"),
+                    "run_id": item.get("run_id"),
+                    "missing_jobs": item.get("missing_jobs"),
+                    "failed_jobs": item.get("failed_jobs"),
+                    "skipped_jobs": item.get("skipped_jobs"),
+                    "pending_jobs": item.get("pending_jobs"),
+                }
+                for item in (gate.get("workflows") or [])
+            ],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+
+
+def _log_full_ci_gate_evaluation(
+    config: dict[str, Any],
+    entry: dict[str, Any],
+    task_id: str | None,
+    number: int,
+    gate: dict[str, Any],
+) -> None:
+    sig = _full_ci_gate_signature(gate)
+    if entry.get("last_full_ci_gate_signature") == sig:
+        return
+    entry["last_full_ci_gate_signature"] = sig
+    write_activity_log(
+        config,
+        {
+            "type": "candidate_full_ci_evaluated",
+            "task_id": task_id,
+            "candidate_sha": gate.get("candidate_sha"),
+            "github_pr": number,
+            "satisfied": gate.get("satisfied"),
+            "reason": gate.get("reason"),
+            "message": trim_text(str(gate.get("detail") or gate.get("reason") or ""), 600),
+            "workflows": gate.get("workflows") or [],
+        },
+    )
+
+
+def evaluate_full_ci_gate(
+    config: dict[str, Any],
+    repo: str,
+    number: int,
+    candidate_sha: str,
+    observation: dict[str, Any],
+    *,
+    candidate_branch: str = "",
+) -> dict[str, Any]:
+    """Verify every required full-CI workflow and job is COMPLETED+SUCCESS for this SHA."""
+    gate_cfg = full_ci_gate_settings(config)
+    base: dict[str, Any] = {
+        "satisfied": False,
+        "failed": False,
+        "has_active_required_run": False,
+        "lookup_failed": False,
+        "candidate_sha": candidate_sha,
+        "pr": number,
+        "reason": "",
+        "detail": "",
+        "ci_run_url": "",
+        "workflows": [],
+    }
+    if not candidate_sha or candidate_sha == "not_applicable":
+        return {**base, "reason": "missing_candidate_sha", "detail": "Candidate SHA is missing."}
+    state = str(observation.get("state") or "").upper()
+    if state != "OPEN":
+        return {**base, "failed": state != "MERGED", "reason": "pr_not_open", "detail": f"PR #{number} state is {state or 'unknown'}."}
+    head_oid = str(observation.get("headRefOid") or "")
+    if head_oid != candidate_sha:
+        return {
+            **base,
+            "reason": "head_sha_mismatch",
+            "detail": f"PR #{number} head {head_oid[:12] or '-'} does not match candidate {candidate_sha[:12]}.",
+        }
+    if str(observation.get("mergeStateStatus") or "").upper() == "DIRTY":
+        return {**base, "failed": True, "reason": "merge_conflict", "detail": f"PR #{number} has merge conflicts."}
+    if observation.get("workflowRunLookupFailed"):
+        return {
+            **base,
+            "lookup_failed": True,
+            "reason": "workflow_run_lookup_failed",
+            "detail": "Workflow run provenance lookup failed.",
+        }
+
+    raw_runs = observation.get("workflowRuns")
+    if raw_runs is None:
+        try:
+            raw_runs = fetch_head_workflow_runs(repo, candidate_sha)
+        except GitHubBusError as exc:
+            return {
+                **base,
+                "lookup_failed": True,
+                "reason": "workflow_run_lookup_failed",
+                "detail": trim_text(f"Workflow run lookup failed: {exc}", 400),
+            }
+    if not isinstance(raw_runs, list):
+        return {
+            **base,
+            "lookup_failed": True,
+            "reason": "workflow_run_lookup_invalid",
+            "detail": "Workflow run metadata is not a list.",
+        }
+    runs_by_id: dict[int, dict[str, Any]] = {}
+    for row in raw_runs:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+            return {
+                **base,
+                "lookup_failed": True,
+                "reason": "workflow_run_lookup_invalid",
+                "detail": "Workflow run metadata contains an invalid entry.",
+            }
+        existing = runs_by_id.get(row["id"])
+        if existing is not None and existing != row:
+            return {
+                **base,
+                "lookup_failed": True,
+                "reason": "workflow_run_conflict",
+                "detail": f"Conflicting snapshots for workflow run {row['id']}.",
+            }
+        runs_by_id[row["id"]] = row
+
+    workflows_cfg = gate_cfg["workflows"]
+    needs_changed_files = any(bool(spec.get("paths")) for spec in workflows_cfg)
+    changed_files: list[str] = []
+    if needs_changed_files:
+        raw_files = observation.get("changedFiles")
+        if raw_files is None:
+            try:
+                changed_files = fetch_pr_changed_files(repo, number)
+            except GitHubBusError as exc:
+                return {
+                    **base,
+                    "lookup_failed": True,
+                    "reason": "pr_files_lookup_failed",
+                    "detail": trim_text(f"PR changed files lookup failed: {exc}", 400),
+                }
+        elif isinstance(raw_files, list) and all(isinstance(item, str) for item in raw_files):
+            changed_files = list(raw_files)
+        else:
+            return {
+                **base,
+                "lookup_failed": True,
+                "reason": "pr_files_lookup_invalid",
+                "detail": "PR changedFiles metadata is invalid.",
+            }
+
+    expected_branch = str(candidate_branch or observation.get("headRefName") or "").strip()
+    checks = observation.get("statusCheckRollup") or []
+    if not isinstance(checks, list):
+        return {
+            **base,
+            "lookup_failed": True,
+            "reason": "status_checks_invalid",
+            "detail": "statusCheckRollup is not a list.",
+        }
+    checks_by_run_job = _latest_checks_by_run_job(checks)
+    observed_run_ids = {action_run_id(c) for c in checks if isinstance(c, dict)} - {None}
+
+    workflow_results: list[dict[str, Any]] = []
+    all_satisfied = True
+    any_failed = False
+    any_active = False
+    first_reason = ""
+    first_detail = ""
+    ci_run_url = ""
+
+    def record_block(reason: str, detail: str) -> None:
+        nonlocal all_satisfied, first_reason, first_detail
+        all_satisfied = False
+        if not first_reason:
+            first_reason = reason
+            first_detail = detail
+
+    for spec in workflows_cfg:
+        wf_name = str(spec.get("workflow") or "").strip()
+        wf_path = str(spec.get("path") or "").strip()
+        allowed_events = {str(ev).strip() for ev in (spec.get("allowed_events") or ["pull_request"])}
+        required_jobs = [str(job).strip() for job in (spec.get("required_jobs") or []) if str(job).strip()]
+        patterns = list(spec.get("paths") or [])
+
+        if patterns:
+            matched_files = matching_workflow_paths(changed_files, patterns)
+            if not matched_files:
+                workflow_results.append({
+                    "workflow": wf_name,
+                    "path": wf_path,
+                    "required": False,
+                    "status": "not_required",
+                    "reason": "no_matching_paths",
+                    "checked_files_count": len(changed_files),
+                    "matched_files": [],
+                })
+                continue
+        else:
+            matched_files = []
+
+        matching_runs: list[dict[str, Any]] = []
+        for run in runs_by_id.values():
+            if not _workflow_matches_spec(run, spec):
+                continue
+            if run.get("head_sha") != candidate_sha:
+                continue
+            if expected_branch and run.get("head_branch") != expected_branch:
+                continue
+            if str(run.get("event") or "") not in allowed_events:
+                continue
+            created = _parse_iso(run.get("created_at"))
+            if not created:
+                continue
+            prs = run.get("pull_requests")
+            if not isinstance(prs, list) or any(
+                not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs
+            ):
+                continue
+            pr_numbers = [pr["number"] for pr in prs]
+            if pr_numbers and number not in pr_numbers:
+                continue
+            if not pr_numbers and run["id"] not in observed_run_ids:
+                continue
+            matching_runs.append(run)
+
+        if not matching_runs:
+            detail = f"Required workflow '{wf_name}' has no matching {sorted(allowed_events)} run for {candidate_sha[:12]}."
+            record_block("missing_workflow_run", detail)
+            workflow_results.append({
+                "workflow": wf_name,
+                "path": wf_path,
+                "required": True,
+                "status": "missing",
+                "reason": "missing_workflow_run",
+                "matched_files": matched_files,
+                "required_jobs": required_jobs,
+                "missing_jobs": required_jobs,
+            })
+            continue
+
+        latest_run = max(matching_runs, key=lambda r: (_parse_iso(r["created_at"]), r["id"]))
+        run_id = latest_run["id"]
+        run_url = str(latest_run.get("html_url") or "")
+        ci_run_url = ci_run_url or run_url
+        run_status = str(latest_run.get("status") or "").upper()
+        run_conclusion = str(latest_run.get("conclusion") or "").upper()
+
+        if run_status != "COMPLETED":
+            any_active = True
+            detail = f"Required workflow '{wf_name}' run {run_id} is {run_status or 'pending'}."
+            record_block("workflow_running", detail)
+            workflow_results.append({
+                "workflow": wf_name,
+                "path": wf_path,
+                "required": True,
+                "status": "running",
+                "reason": "workflow_running",
+                "run_id": run_id,
+                "run_url": run_url,
+                "event": latest_run.get("event"),
+                "head_sha": latest_run.get("head_sha"),
+                "matched_files": matched_files,
+            })
+            continue
+
+        if run_conclusion in _FAILURE_CONCLUSIONS:
+            any_failed = True
+            reason = "workflow_cancelled" if run_conclusion == "CANCELLED" else "workflow_failed"
+            detail = f"Required workflow '{wf_name}' run {run_id} completed with {run_conclusion}."
+            record_block(reason, detail)
+            workflow_results.append({
+                "workflow": wf_name,
+                "path": wf_path,
+                "required": True,
+                "status": "cancelled" if run_conclusion == "CANCELLED" else "failure",
+                "reason": reason,
+                "run_id": run_id,
+                "run_url": run_url,
+                "conclusion": run_conclusion,
+                "event": latest_run.get("event"),
+                "head_sha": latest_run.get("head_sha"),
+                "matched_files": matched_files,
+            })
+            continue
+
+        if run_conclusion != "SUCCESS":
+            reason = "workflow_skipped" if run_conclusion in {"SKIPPED", "NEUTRAL"} else "workflow_incomplete"
+            detail = f"Required workflow '{wf_name}' run {run_id} completed with {run_conclusion or 'empty'} (expected SUCCESS)."
+            record_block(reason, detail)
+            workflow_results.append({
+                "workflow": wf_name,
+                "path": wf_path,
+                "required": True,
+                "status": "skipped" if run_conclusion in {"SKIPPED", "NEUTRAL"} else "incomplete",
+                "reason": reason,
+                "run_id": run_id,
+                "run_url": run_url,
+                "conclusion": run_conclusion,
+                "event": latest_run.get("event"),
+                "head_sha": latest_run.get("head_sha"),
+                "matched_files": matched_files,
+            })
+            continue
+
+        missing_jobs: list[str] = []
+        failed_jobs: list[str] = []
+        skipped_jobs: list[str] = []
+        pending_jobs: list[str] = []
+        for job in required_jobs:
+            check = checks_by_run_job.get((run_id, job))
+            if check is None:
+                missing_jobs.append(job)
+                continue
+            check_wf = str(check.get("workflowName") or "").strip()
+            if check_wf and wf_name and check_wf != wf_name:
+                missing_jobs.append(job)
+                continue
+            check_status = str(check.get("status") or "").upper()
+            check_conclusion = str(check.get("conclusion") or "").upper()
+            if check_status != "COMPLETED" or not check_conclusion:
+                pending_jobs.append(job)
+            elif check_conclusion in _FAILURE_CONCLUSIONS:
+                failed_jobs.append(job)
+            elif check_conclusion != "SUCCESS":
+                skipped_jobs.append(job)
+
+        if failed_jobs:
+            any_failed = True
+            detail = f"Required workflow '{wf_name}' run {run_id} has failed/cancelled jobs: {', '.join(failed_jobs)}."
+            record_block("job_failed", detail)
+            wf_status = "failure"
+            wf_reason = "job_failed"
+        elif pending_jobs:
+            any_active = True
+            detail = f"Required workflow '{wf_name}' run {run_id} has pending jobs: {', '.join(pending_jobs)}."
+            record_block("job_pending", detail)
+            wf_status = "running"
+            wf_reason = "job_pending"
+        elif missing_jobs:
+            detail = f"Required workflow '{wf_name}' run {run_id} is missing required jobs: {', '.join(missing_jobs)}."
+            record_block("missing_required_jobs", detail)
+            wf_status = "missing_jobs"
+            wf_reason = "missing_required_jobs"
+        elif skipped_jobs:
+            detail = f"Required workflow '{wf_name}' run {run_id} has non-SUCCESS jobs: {', '.join(skipped_jobs)}."
+            record_block("job_skipped_or_neutral", detail)
+            wf_status = "skipped"
+            wf_reason = "job_skipped_or_neutral"
+        else:
+            wf_status = "success"
+            wf_reason = "all_required_jobs_succeeded"
+
+        workflow_results.append({
+            "workflow": wf_name,
+            "path": wf_path,
+            "required": True,
+            "status": wf_status,
+            "reason": wf_reason,
+            "run_id": run_id,
+            "run_url": run_url,
+            "event": latest_run.get("event"),
+            "head_sha": latest_run.get("head_sha"),
+            "matched_files": matched_files,
+            "required_jobs": required_jobs,
+            "missing_jobs": missing_jobs,
+            "failed_jobs": failed_jobs,
+            "skipped_jobs": skipped_jobs,
+            "pending_jobs": pending_jobs,
+        })
+
+    rollup_status, rollup_url = candidate_ci_status(observation)
+    if rollup_status in {"failure", "merge_conflict", "closed"}:
+        any_failed = True
+        record_block(f"check_rollup_{rollup_status}", f"PR #{number} check rollup reported {rollup_status}.")
+        ci_run_url = ci_run_url or rollup_url
+
+    if all_satisfied and not first_reason:
+        first_reason = "all_required_workflows_succeeded"
+        first_detail = f"All required full-CI workflows succeeded for {candidate_sha[:12]}."
+
+    return {
+        "satisfied": all_satisfied,
+        "failed": any_failed,
+        "has_active_required_run": any_active,
+        "lookup_failed": False,
+        "candidate_sha": candidate_sha,
+        "pr": number,
+        "reason": first_reason,
+        "detail": first_detail,
+        "ci_run_url": ci_run_url or rollup_url,
+        "workflows": workflow_results,
+    }
+
+
+def _record_full_ci_trigger_retry(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    entry: dict[str, Any],
+    task_id: str,
+    number: int,
+    candidate_sha: str,
+    *,
+    method: str,
+    label: str,
+    error: str,
+    backoff_schedule: list[int],
+) -> None:
+    previous = entry.get("full_ci_trigger") or {}
+    attempts = (int(previous.get("attempts") or 0) + 1) if previous.get("candidate_sha") == candidate_sha else 1
+    schedule = [max(1, int(v)) for v in (backoff_schedule or [30, 60, 120, 300])]
+    delay = schedule[min(attempts - 1, len(schedule) - 1)]
+    now = _iso_now_dt()
+    entry["full_ci_trigger"] = {
+        "candidate_sha": candidate_sha,
+        "pr": number,
+        "method": method,
+        "label": label,
+        "state": "retry_pending",
+        "attempts": attempts,
+        "last_attempt_at": now.isoformat().replace("+00:00", "Z"),
+        "next_retry_at": (now + timedelta(seconds=delay)).isoformat().replace("+00:00", "Z"),
+        "last_error": trim_text(error, 400),
+    }
+    write_activity_log(
+        config,
+        {
+            "type": "candidate_full_ci_trigger_failed",
+            "task_id": task_id,
+            "candidate_sha": candidate_sha,
+            "github_pr": number,
+            "attempt": attempts,
+            "retry_after_seconds": delay,
+            "message": trim_text(f"Full-CI trigger attempt {attempts} failed for {candidate_sha[:12]}: {error}", 600),
+        },
+    )
+    _persist_bus_state_if_configured(config, bus_state)
+
+
+def trigger_candidate_full_ci(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    status: dict[str, Any],
+    repo: str,
+) -> bool:
+    """Trigger full CI at most once per approved candidate SHA."""
+    gate_cfg = full_ci_gate_settings(config)
+    trigger_cfg = gate_cfg["trigger"]
+    if not gate_cfg["enabled"] or not trigger_cfg["enabled"]:
+        return False
+    method = trigger_cfg["method"]
+    label = trigger_cfg["label"]
+    backoff_schedule = trigger_cfg["retry_backoff_seconds"]
+    changed = False
+    for task in status.get("tasks", []):
+        if task.get("status") != "integrating":
+            continue
+        if task.get("mutates_canonical") is False or task.get("merge_sha"):
+            continue
+        candidate_sha = str(task.get("candidate_sha") or "").strip()
+        if not candidate_sha or candidate_sha == "not_applicable":
+            continue
+        if task.get("reviewed_sha") != candidate_sha:
+            continue
+        number = candidate_pr_for_task(config, bus_state, repo, task)
+        if not number:
+            continue
+        task_id = str(task.get("id") or "")
+        entry = task_bus_entry(bus_state, task_id)
+        existing = entry.get("full_ci_trigger") or {}
+        if existing.get("candidate_sha") == candidate_sha:
+            if existing.get("state") in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES:
+                continue
+            if existing.get("state") == "retry_pending":
+                next_retry_at = _parse_iso(existing.get("next_retry_at"))
+                if next_retry_at and _iso_now_dt() < next_retry_at:
+                    continue
+
+        try:
+            observation = candidate_pr_observation(repo, number)
+        except GitHubBusError as exc:
+            _record_full_ci_trigger_retry(
+                config, bus_state, entry, task_id, number, candidate_sha,
+                method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+            )
+            changed = True
+            continue
+
+        if str(observation.get("state") or "").upper() != "OPEN":
+            continue
+        if str(observation.get("headRefOid") or "") != candidate_sha:
+            continue
+
+        gate = evaluate_full_ci_gate(
+            config, repo, number, candidate_sha, observation,
+            candidate_branch=str(task.get("candidate_branch") or ""),
+        )
+        entry["full_ci_gate"] = gate
+        _log_full_ci_gate_evaluation(config, entry, task_id, number, gate)
+
+        if gate["lookup_failed"]:
+            _record_full_ci_trigger_retry(
+                config, bus_state, entry, task_id, number, candidate_sha,
+                method=method, label=label, error=gate["detail"], backoff_schedule=backoff_schedule,
+            )
+            changed = True
+            continue
+
+        if gate["satisfied"]:
+            entry["full_ci_trigger"] = {
+                "candidate_sha": candidate_sha,
+                "pr": number,
+                "method": "existing",
+                "label": label,
+                "state": "reused_existing",
+                "triggered_at": utc_now(),
+                "attempts": int(existing.get("attempts") or 0) if existing.get("candidate_sha") == candidate_sha else 0,
+                "last_error": None,
+            }
+            write_activity_log(
+                config,
+                {
+                    "type": "candidate_full_ci_reused",
+                    "task_id": task_id,
+                    "candidate_sha": candidate_sha,
+                    "github_pr": number,
+                    "message": f"Reused existing passing full-CI results for approved candidate {candidate_sha[:12]}.",
+                },
+            )
+            _persist_bus_state_if_configured(config, bus_state)
+            changed = True
+            continue
+
+        if gate["failed"] or gate["has_active_required_run"]:
+            continue
+
+        if method != "label":
+            _record_full_ci_trigger_retry(
+                config, bus_state, entry, task_id, number, candidate_sha,
+                method=method, label=label,
+                error=f"Unsupported full_ci_gate trigger method: {method}",
+                backoff_schedule=backoff_schedule,
+            )
+            changed = True
+            continue
+
+        try:
+            current_labels = fetch_pr_labels(repo, number)
+            if label in current_labels:
+                run_gh(["pr", "edit", str(number), "--repo", repo, "--remove-label", label])
+            try:
+                run_gh(["pr", "edit", str(number), "--repo", repo, "--add-label", label])
+            except GitHubBusError as exc:
+                match = _MISSING_LABEL_RE.search(str(exc))
+                if not match or match.group(1) != label:
+                    raise
+                run_gh([
+                    "label", "create", label, "--repo", repo,
+                    "--description", "Trigger full CI gate after review approval",
+                    "--color", "0e8a16",
+                ])
+                run_gh(["pr", "edit", str(number), "--repo", repo, "--add-label", label])
+        except GitHubBusError as exc:
+            _record_full_ci_trigger_retry(
+                config, bus_state, entry, task_id, number, candidate_sha,
+                method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
+            )
+            changed = True
+            continue
+
+        attempts = (int(existing.get("attempts") or 0) + 1) if existing.get("candidate_sha") == candidate_sha else 1
+        entry["full_ci_trigger"] = {
+            "candidate_sha": candidate_sha,
+            "pr": number,
+            "method": method,
+            "label": label,
+            "state": "triggered",
+            "triggered_at": utc_now(),
+            "attempts": attempts,
+            "last_error": None,
+        }
+        write_activity_log(
+            config,
+            {
+                "type": "candidate_full_ci_triggered",
+                "task_id": task_id,
+                "candidate_sha": candidate_sha,
+                "github_pr": number,
+                "label": label,
+                "attempt": attempts,
+                "message": f"Triggered full CI via label '{label}' for approved candidate {candidate_sha[:12]}.",
+            },
+        )
+        _persist_bus_state_if_configured(config, bus_state)
+        changed = True
+    return changed
+
+
 def reconcile_candidate_lifecycle(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -1107,6 +1942,34 @@ def reconcile_candidate_lifecycle(
         for key in ("candidate_head_mismatch", "owner_verification"):
             changed = entry.pop(key, None) is not None or changed
         ci_status, ci_run_url = candidate_ci_status(observation)
+        gate_cfg = full_ci_gate_settings(config)
+        if (
+            gate_cfg["enabled"]
+            and task.get("status") == "integrating"
+            and task.get("reviewed_sha") == candidate_sha
+            and str(observation.get("state") or "").upper() == "OPEN"
+            and ci_status not in {"failure", "merge_conflict", "closed"}
+        ):
+            gate = evaluate_full_ci_gate(
+                config,
+                repo,
+                number,
+                candidate_sha,
+                observation,
+                candidate_branch=str(task.get("candidate_branch") or ""),
+            )
+            entry["full_ci_gate"] = gate
+            _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
+            if gate["failed"]:
+                ci_status = "failure"
+            elif gate["satisfied"]:
+                ci_status = "success"
+            elif gate["has_active_required_run"] or ci_status == "running":
+                ci_status = "running"
+            else:
+                ci_status = "queued"
+            if gate.get("ci_run_url"):
+                ci_run_url = gate["ci_run_url"]
         if task.get("status") == "in_progress" and ci_status == "failure":
             # Still failed, whichever run says so: there is no transition to
             # make, and a transaction would overwrite the owner's progress.
@@ -1213,6 +2076,35 @@ def request_candidate_auto_merge(
             )
             continue
         changed = entry.pop("owner_verification", None) is not None or changed
+        if full_ci_gate_settings(config)["enabled"]:
+            gate = evaluate_full_ci_gate(
+                config,
+                repo,
+                number,
+                candidate_sha,
+                observation,
+                candidate_branch=str(task.get("candidate_branch") or ""),
+            )
+            entry["full_ci_gate"] = gate
+            _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
+            if not gate["satisfied"]:
+                defer_key = (candidate_sha, gate["reason"], gate["detail"])
+                if entry.get("auto_merge_deferred_key") != list(defer_key):
+                    entry["auto_merge_deferred_key"] = list(defer_key)
+                    write_activity_log(
+                        config,
+                        {
+                            "type": "candidate_auto_merge_deferred",
+                            "task_id": task.get("id"),
+                            "candidate_sha": candidate_sha,
+                            "reason": gate["reason"],
+                            "message": trim_text(f"Full-CI gate blocked auto-merge: {gate['detail']}", 600),
+                            "github_pr": number,
+                            "full_ci_gate": gate,
+                        },
+                    )
+                continue
+            entry.pop("auto_merge_deferred_key", None)
         # Everything above establishes that the candidate was green on its own
         # head. This asks the question those gates cannot: is it still green on
         # top of the dev it is about to land on?
@@ -1245,15 +2137,15 @@ def request_candidate_auto_merge(
             )
             continue
         entry["auto_merge_candidate_sha"] = candidate_sha
-        write_activity_log(
-            config,
-            {
-                "type": "candidate_auto_merge_requested",
-                "task_id": task.get("id"),
-                "message": f"Requested auto-merge for reviewed, same-SHA candidate {candidate_sha[:12]}.",
-                "github_pr": number,
-            },
-        )
+        merge_log: dict[str, Any] = {
+            "type": "candidate_auto_merge_requested",
+            "task_id": task.get("id"),
+            "message": f"Requested auto-merge for reviewed, same-SHA candidate {candidate_sha[:12]}.",
+            "github_pr": number,
+        }
+        if entry.get("full_ci_gate"):
+            merge_log["full_ci_gate"] = entry["full_ci_gate"]
+        write_activity_log(config, merge_log)
         changed = True
     return changed
 
@@ -1818,6 +2710,8 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         changed = poll_pr_reviews(config, bus_state, status, repo) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
+        status = load_status(config)
+        changed = trigger_candidate_full_ci(config, bus_state, status, repo) or changed
         status = load_status(config)
         changed = request_candidate_auto_merge(config, bus_state, status, repo) or changed
         status = load_status(config)
