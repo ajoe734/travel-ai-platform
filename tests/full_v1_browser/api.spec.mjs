@@ -544,26 +544,46 @@ test('RETRY-TRANSFER 查核為 FAILED 後再次轉接使用新鍵並成立', asy
   expect(await host.send('provider')).toBe(2);
 });
 
-test('HALF-TRANSFER 供應商已受理但本地沒有提交，結果維持不明且不造成第二次轉接', async ({ open, signIn }) => {
-  const host = await open();
-  const user = await signIn(host, 'staff');
+test('HALF-TRANSFER 提交失敗時供應商零受理，受理後沒有落帳則以原鍵查回', async ({ open, signIn }) => {
+  // 呼叫供應商之前就提交失敗：沒有送出，真人再送才成立。
+  const early = await open();
+  const first = await signIn(early, 'staff');
+  const before = await early.facts();
+  await early.send('lose_commit', { stage: 'INTENT' });
+  const lost = await transferUnknown(first, early);
+  await first.page.click('#recheck-btn');
+  await staysUnknown(first.page);
+  await unchanged(early, before, '沒有提交的意圖');
+  expect(await early.send('provider')).toBe(0);
+  await first.page.click('#resend-transfer-btn');
+  await expect(app(first.page)).toContainText('已送出轉接請求');
+  expect(first.posts('transfer').map(c => [c.key, c.status])).toEqual([[lost.key, 503], [lost.key, 200]]);
+  const sent = await early.facts();
+  expect(sent).toMatchObject({ transfers: [[lost.key, 'REQUESTED', 'TRANSFERRING']], links: [[lost.key]] });
+  expect(await post(first.page, lost.path, lost.body, lost.key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
+  await unchanged(early, sent, '晚到的原請求');
+  expect(await early.send('provider')).toBe(1);
+
+  // 供應商已受理，只有結果沒有落帳：查核補回結果，不再送出。
+  const late = await open();
+  const user = await signIn(late, 'staff');
   const { page, posts } = user;
-  await queued(user, host);
-  const before = await host.facts();
-  await host.send('lose_commit');
-  await page.click('#transfer-submit');
-  await expect(app(page)).toContainText('上一個操作的結果尚未確認，請勿重新送出');
+  await late.send('lose_commit', { stage: 'RESULT' });
+  const { key, body, path } = await transferUnknown(user, late);
+  expect(await late.facts()).toMatchObject({ transfers: [[key, 'REQUESTED', 'TRANSFERRING']], links: [] });
   await page.click('#recheck-btn');
-  await staysUnknown(page);
-  for (let i = 0; i < 2; i++) {
-    await redraw(page, () => page.click('#resend-transfer-btn'));
-    await staysUnknown(page);
-  }
-  const sent = posts('transfer');
-  expect(sent.map(c => c.status)).toEqual([503, 503, 503]);
-  expect(new Set(sent.map(c => c.key)).size).toBe(1);
-  await unchanged(host, before, '沒有提交的轉接');
-  expect(await host.send('provider')).toBe(1);
+  await expect(app(page)).toContainText('上次轉接結果：已查核尚未接通（REQUESTED）');
+  const settled = await late.facts();
+  expect(settled.links).toEqual([[key]]);
+  expect(await post(page, path, body, key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
+  await unchanged(late, settled, '晚到的原請求');
+  await late.send('pbx', { state: 'RINGING' });
+  await late.send('pbx', { state: 'BRIDGED_CONNECTED' });
+  await page.click('#check-transfer-btn');
+  await expect(app(page)).toContainText('上次轉接結果：已查核接通');
+  expect(await late.facts()).toMatchObject({ transfers: [[key, 'CONNECTED', 'CLOSED']], links: [[key]] });
+  expect(posts('transfer').map(c => c.status)).toEqual([503, 409]);
+  expect(await late.send('provider')).toBe(1);
 });
 
 test('DOUBT-TRANSFER 轉接紀錄互相矛盾，查核與再送都維持尚未查到', async ({ open, signIn }) => {

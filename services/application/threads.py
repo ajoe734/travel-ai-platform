@@ -42,7 +42,8 @@ _COMMANDS = {
     # 唯讀核對：attempt_id 就是送出那次 transfer 的 Idempotency-Key，回應中斷後也能查核，不是
     # provider 端的 transfer_id。由伺服器依 services.conversations.transfer_evidence.
     # read_transfer_attempt_evidence 逐筆核對該次轉接嘗試本身的狀態與接通證據，不把「session
-    # 目前是否接通」（可能是轉接前既有的接通）當成這次轉接嘗試的結果。
+    # 目前是否接通」（可能是轉接前既有的接通）當成這次轉接嘗試的結果。供應商是否受理不明時會以
+    # 原鍵向供應商查詢，查到才補記受理編號。不發起、也不重送轉接。
     "transfer-evidence": {"case_id", "session_id", "attempt_id"},
     # 唯讀核對：本人先前送出的 work.take-over 是否已生效，見
     # services.conversations.work_takeover_evidence。欄位與 take-over 的 expected_lease 同值，
@@ -194,6 +195,8 @@ class ThreadRuntime:
             yield conn
 
     def workbench(self, context, thread, action, body, key):
+        if action == "transfer-evidence":
+            return self.transfer_evidence(context, thread, **body)
         with self.transaction(context, thread, action) as conn:
             lease = ownership.locked_lease(conn, thread, required=action in _LEASED)
             history = text.load_text_thread_state(conn, thread_id=thread)
@@ -234,15 +237,6 @@ class ThreadRuntime:
                     event_id=body["event_id"], kind=body["kind"], attempt=attempt,
                     expected_epoch=body["expected_epoch"])
                 return dict(verified=evidence.verified, state=evidence.state, resulting_epoch=evidence.resulting_epoch)
-            if action == "transfer-evidence":
-                from services.conversations.transfer_evidence import read_transfer_attempt_evidence
-                attempt = read_transfer_attempt_evidence(conn, tenant_id=context.tenant_id, thread_id=thread,
-                    case_id=body["case_id"], session_id=body["session_id"], transfer_id=body["attempt_id"])
-                if attempt is None:
-                    return dict(status=None, connected=False, connected_at=None)
-                connected = attempt.connection is not None and attempt.connection.verified
-                return dict(status=attempt.status, connected=connected,
-                    connected_at=attempt.connection.connected_at if connected else None)
             if action == "takeover-evidence":
                 from services.conversations.work_takeover_evidence import read_work_takeover_evidence
                 return dict(verified=read_work_takeover_evidence(conn, tenant_id=context.tenant_id,
@@ -276,6 +270,44 @@ class ThreadRuntime:
             return dict(state="FAILED", attempt_id=key)
         # transfer_id 是 provider 端編號，attempt_id 是 voice_transfer 的主鍵，兩者不可互換。
         return dict(state="REQUESTED", transfer_id=transfer.transfer_id, attempt_id=key)
+
+    def transfer_evidence(self, context, thread, *, case_id, session_id, attempt_id):
+        """以原鍵查核。供應商是否受理不明時，在交易外向供應商查詢，補記後重讀，絕不重送。"""
+        from connectors.voice_gateway.errors import VoiceGatewayError
+        from services.conversations.transfer_evidence import read_transfer_attempt_evidence, read_unlinked_dispatch
+
+        def read():
+            with self.transaction(context, thread, "transfer-evidence") as conn:
+                ownership.locked_lease(conn, thread, required=False)
+                history = text.load_text_thread_state(conn, thread_id=thread)
+                if not history["sessions"]:
+                    raise PermissionError
+                attempt = read_transfer_attempt_evidence(conn, tenant_id=context.tenant_id, thread_id=thread,
+                    case_id=case_id, session_id=session_id, transfer_id=attempt_id)
+                session = next((s for s in history["sessions"] if s["session"]["id"] == session_id
+                                and (s.get("case") or {}).get("id") == case_id), None)
+                if (attempt or not session or self.voice is None or not read_unlinked_dispatch(
+                        conn, tenant_id=context.tenant_id, session_id=session_id, transfer_id=attempt_id)):
+                    return attempt, None
+                route = self.voice(conn, context, session)
+                if not route or (self.environment == "PRODUCTION" and (not self.provider_allowed or
+                        self.provider_allowed(conn, context, "transfer-evidence", route) is not True)):
+                    return None, None
+                return None, (route[0], session["provider_session_ref"])
+
+        attempt, provider = read()
+        if provider:
+            gateway, call = provider
+            try:
+                if gateway.reconcile_transfer(context.tenant_id, call, attempt_id):
+                    attempt, _ = read()
+            except (PermissionError, VoiceGatewayError):
+                pass  # 通話授權已失效或供應商不再持有這通電話，沒有權威結果，維持不明。
+        if attempt is None:
+            return dict(status=None, connected=False, connected_at=None)
+        connected = attempt.connection is not None and attempt.connection.verified
+        return dict(status=attempt.status, connected=connected,
+            connected_at=attempt.connection.connected_at if connected else None)
 
     def project(self, conn, context, history, lease, action):
         caps = context.capabilities

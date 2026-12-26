@@ -522,6 +522,10 @@ class VoiceGatewayBoundary(Connector):
         self._operations: dict[tuple[str, str, str], _OperationAlias] = {}
         self._dispatch_lock = threading.Lock()
         self._in_flight_keys: set[tuple[str, str, str, str, str]] = set()
+        # (tenant, catalog, operation key) -> (session, queue, transfer id). In-memory like every
+        # other receipt here: a restarted boundary has no answer, which never means "not accepted".
+        self._transfer_operations: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+        self._transfer_lock = threading.Lock()
         self._callbacks: list[CallbackRecord] = []
         self._callback_delivery_failures: list[dict[str, Any]] = []
 
@@ -2325,10 +2329,67 @@ class VoiceGatewayBoundary(Connector):
         catalog_id: str,
         voice_session_id: str,
         target_queue: str,
+        operation_key: str | None = None,
         now: datetime | None = None,
     ) -> TransferRecord:
+        """With ``operation_key`` an accepted request is never repeated: the same key returns the
+        original transfer in its current state, and any other session or queue is refused."""
+        _validate_optional_nonblank_id(operation_key, "operation_key")
         slot = self._require_session(tenant_id, catalog_id, voice_session_id)
-        catalog = self._catalogs[catalog_id]
+        current = now or _utc_now()
+        with self._transfer_lock:
+            if operation_key is not None:
+                accepted = self._transfer_by_operation(slot, operation_key, target_queue)
+                if accepted is not None:
+                    return accepted
+            record = self._accept_transfer(slot, target_queue, current)
+            if operation_key is not None:
+                self._transfer_operations[tenant_id, catalog_id, operation_key] = (
+                    voice_session_id, target_queue, record.transfer_id)
+        self._emit_callback(
+            slot=slot,
+            event_type="transfer_requested",
+            correlation_ref=record.transfer_id,
+            payload={"target_queue": target_queue, "state": TransferState.REQUESTED.value},
+            now=current,
+        )
+        return record
+
+    def get_transfer_by_operation(
+        self,
+        *,
+        tenant_id: str,
+        catalog_id: str,
+        voice_session_id: str,
+        operation_key: str,
+    ) -> TransferRecord | None:
+        """Read-only lookup of the transfer accepted under ``operation_key``.
+
+        ``None`` only says this boundary holds no mapping. It may have restarted or the request may
+        still be on its way, so callers must keep the outcome UNKNOWN and must not resend.
+        """
+        if operation_key is None:
+            raise ValueError("operation_key is required")
+        _validate_optional_nonblank_id(operation_key, "operation_key")
+        slot = self._require_session(tenant_id, catalog_id, voice_session_id)
+        with self._transfer_lock:
+            return self._transfer_by_operation(slot, operation_key)
+
+    def _transfer_by_operation(
+        self, slot: _SessionSlot, operation_key: str, target_queue: str | None = None
+    ) -> TransferRecord | None:
+        found = self._transfer_operations.get((slot.record.tenant_id, slot.record.catalog_id, operation_key))
+        if found is None:
+            return None
+        session_id, queue, transfer_id = found
+        if session_id != slot.record.voice_session_id or target_queue not in (None, queue):
+            raise HandoffIsolationError(
+                "TRANSFER_KEY_CONFLICT", "operation_key already belongs to a different transfer")
+        return slot.transfers[transfer_id]
+
+    def _accept_transfer(self, slot: _SessionSlot, target_queue: str, current: datetime) -> TransferRecord:
+        voice_session_id = slot.record.voice_session_id
+        catalog = self._catalogs[slot.record.catalog_id]
         expected_prefix = f"{catalog.registration.transfer_queue_namespace}:"
         if not target_queue.startswith(expected_prefix):
             raise HandoffIsolationError(
@@ -2350,12 +2411,11 @@ class VoiceGatewayBoundary(Connector):
                 "TRANSFER_ALREADY_PENDING",
                 f"session {voice_session_id} already has a pending transfer ({slot.active_transfer_id})",
             )
-        current = now or _utc_now()
         transfer_id = f"tr_{uuid4().hex}"
         record = TransferRecord(
             transfer_id=transfer_id,
-            tenant_id=tenant_id,
-            catalog_id=catalog_id,
+            tenant_id=slot.record.tenant_id,
+            catalog_id=slot.record.catalog_id,
             voice_session_id=voice_session_id,
             target_queue=target_queue,
             state=TransferState.REQUESTED,
@@ -2371,13 +2431,6 @@ class VoiceGatewayBoundary(Connector):
             slot.record,
             state=SessionState.TRANSFERRING,
             session_version=slot.record.session_version + 1,
-        )
-        self._emit_callback(
-            slot=slot,
-            event_type="transfer_requested",
-            correlation_ref=transfer_id,
-            payload={"target_queue": target_queue, "state": TransferState.REQUESTED.value},
-            now=current,
         )
         return record
 

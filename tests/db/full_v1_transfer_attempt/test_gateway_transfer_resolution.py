@@ -241,3 +241,37 @@ def test_transfer_id_rejects_contradictory_mapping_for_same_remote(call):
             gateway.store.transfer_id(conn, route, next_transfer.transfer_id)
         with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
             gateway.store.attempt_evidence(conn, route, next_transfer.transfer_id)
+
+
+def test_provider_result_is_linked_once_and_only_to_its_operation(call):
+    """落帳核對供應商回傳的範圍。相同結果重複落帳不再寫入，換編號或換操作都拒絕。"""
+    gateway, route = call
+    b, key = route.binding, uid()
+    args = b.tenant_id, b.provider_ref
+    remote = gateway.request_transfer(*args, "desk", attempt_id=key)
+    store = gateway.store
+
+    def events(conn):
+        return conn.execute("""SELECT event_type,payload->>'local' FROM outbox_event WHERE tenant_id=%s
+                               AND aggregate_type='VoiceGatewayTransfer' ORDER BY sequence""",
+                            (b.tenant_id,)).fetchall()
+
+    with store.control(route) as (conn, _):
+        operation = dict(route.gateway(), local=key, destination="desk", target_queue="travel:desk",
+                         owner_epoch=1, admission_epoch=1, identity_grant_id=route.identity_grant_id)
+        before = events(conn)
+        assert before == [("VoiceGateway.TransferDispatching", key), ("VoiceGateway.TransferRequested", key)]
+        assert store.unlinked_transfer(conn, route) is None
+        store.link_transfer(conn, route, operation, remote)
+        for change in (dict(tenant_id=uid()), dict(catalog_id="other"), dict(voice_session_id=uid()),
+                       dict(target_queue="travel:other")):
+            with pytest.raises(PermissionError, match="foreign transfer result"):
+                store.link_transfer(conn, route, operation, replace(remote, **change))
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            store.link_transfer(conn, route, operation, replace(remote, transfer_id="tr_other"))
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            store.link_transfer(conn, route, dict(operation, local=uid()), remote)
+        # 沒有提交過的操作不能憑供應商結果補出映射。
+        with pytest.raises(PermissionError, match="ambiguous transfer mapping"):
+            store.link_transfer(conn, route, dict(operation, local=uid()), replace(remote, transfer_id="tr_new"))
+        assert events(conn) == before

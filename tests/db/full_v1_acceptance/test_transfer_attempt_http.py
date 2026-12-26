@@ -6,13 +6,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import psycopg
 from psycopg import sql
 import pytest
 
+from connectors.voice_gateway.boundary import VoiceGatewayBoundary
 from connectors.voice_gateway.types import SessionState, TransferState
 from db.repository import case_repository, conversation_repository, db, full_v1, outbox_inbox_repository, voice_repository
 from db.repository.full_v1.thread_scope import append_lease
@@ -20,11 +21,13 @@ from services.application.http import Application, StaticSessionResolver
 from services.application.threads import ThreadRuntime
 from services.conversations.ownership import LeaseEvent, apply_thread_event
 from services.conversations.transfer_evidence import read_transfer_attempt_evidence
+from services.ops.canary import CanaryRegistry, ChannelFlag, assess_rollback_readiness, measure_unresolved
 from services.voice.errors import VoiceStateConflict
+from services.voice.gateway import TravelGateway
 from services.voice.thread_binding import TrustedVoiceBinding
 from tests.db.full_v1_application.test_thread_http import login
 from tests.db.full_v1_schema.test_thread import END, grant, inbound, ref, room, stores, uid
-from tests.db.full_v1_voice.test_travel_gateway_pg import call
+from tests.db.full_v1_voice.test_travel_gateway_pg import call, send
 from tests.full_v1.application.test_http_entrypoint import call as http
 
 
@@ -54,6 +57,36 @@ def provider_requests(gateway):
 
     gateway.boundary.request_transfer = record
     return accepted
+
+
+def lose_commit(gateway, accepted, stage):
+    """讓一次 Gateway 交易在提交前失聯並回滾，之後恢復。
+
+    INTENT 是下一次交易。RESULT 是供應商受理後第一個結束的交易。兩者都不假設產品分成幾次交易。
+    """
+    transaction, before = gateway.store.transaction, len(accepted)
+
+    @contextmanager
+    def lost(route):
+        with transaction(route) as conn:
+            yield conn
+            if stage == "INTENT" or len(accepted) > before:
+                gateway.store.transaction = transaction
+                raise psycopg.OperationalError("connection lost before commit")
+
+    gateway.store.transaction = lost
+
+
+def lose_response(gateway):
+    """供應商已受理，回應在送達前中斷一次。"""
+    request = gateway.boundary.request_transfer
+
+    def lost(**kwargs):
+        gateway.boundary.request_transfer = request
+        request(**kwargs)
+        raise TimeoutError("response lost")
+
+    gateway.boundary.request_transfer = lost
 
 
 def contradict(conn, *, tenant_id, session_id, transfer_id):
@@ -152,7 +185,8 @@ def test_transfer_after_handback(call, stores, app_database_url, outcome):
             assert {key: (state, provider) for key, state, provider in rows} == expected
             mappings = conn.execute(
                 """SELECT correlation_id::text,payload FROM outbox_event WHERE tenant_id=%s
-                   AND aggregate_type='VoiceGatewayTransfer' AND aggregate_id=%s ORDER BY sequence""",
+                   AND aggregate_type='VoiceGatewayTransfer' AND aggregate_id=%s
+                   AND event_type='VoiceGateway.TransferRequested' ORDER BY sequence""",
                 (tenant, sid)).fetchall()
             assert mappings == [(b.thread_id, dict(local=v, transfer_id=k)) for k, v in links.items()]
             events = conn.execute(
@@ -284,14 +318,19 @@ def desk(call, stores, app_database_url, admin_database_url):
     @contextmanager
     def transaction(_):
         with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
+            # 若產品在外呼期間持鎖，案例應失敗而不是一直等待。
+            fresh.execute("SET LOCAL lock_timeout='5s'")
             yield fresh
 
     gateway.store.transaction = transaction
-    app = Application(sessions=sessions, workbench=None, threads=ThreadRuntime(
-        lambda: db.connect(app_database_url), lambda *_: True, "MOCK", voice=lambda *_: (gateway, "desk")))
+    runtime = ThreadRuntime(lambda: db.connect(app_database_url), lambda *_: True, "MOCK",
+                            voice=lambda *_: (state.gateway, state.destination))
+
+    def configure(**change):
+        state.app = Application(sessions=sessions, workbench=None, threads=replace(runtime, **change))
 
     def post(action, body, key=None, *, thread=b.thread_id, token="merchant"):
-        status, result, _ = http(app, "POST", f"/v1/threads/{thread}/{action}", token=token, body=body,
+        status, result, _ = http(state.app, "POST", f"/v1/threads/{thread}/{action}", token=token, body=body,
                                  headers={} if key is None else {"HTTP_IDEMPOTENCY_KEY": key})
         return status, result
 
@@ -309,15 +348,31 @@ def desk(call, stores, app_database_url, admin_database_url):
         with psycopg.connect(admin_database_url) as admin:
             return dict(admin.execute("SELECT id::text,status FROM voice_transfer WHERE tenant_id=%s", (tenant,)).fetchall())
 
-    return SimpleNamespace(
-        gateway=gateway, route=route, x=x, actor=actor, others=others, second=second, transfer=transfer,
+    def links():
+        with psycopg.connect(admin_database_url) as admin:
+            return [tuple(row) for row in admin.execute(
+                """SELECT payload->>'local',payload->>'transfer_id' FROM outbox_event WHERE tenant_id=%s
+                   AND event_type='VoiceGateway.TransferRequested' ORDER BY sequence""", (tenant,)).fetchall()]
+
+    def expire_grant():
+        with psycopg.connect(admin_database_url) as admin:
+            # 授權只可新增。僅在測試中略過觸發器，模擬時間已過期限。
+            admin.execute("SET session_replication_role = replica")
+            assert admin.execute("UPDATE session_grant SET expires_at=clock_timestamp() WHERE id=%s",
+                                 (route.identity_grant_id,)).rowcount == 1
+
+    state = SimpleNamespace(
+        destination="desk", configure=configure, links=links, expire_grant=expire_grant, gateway=gateway, route=route, x=x, actor=actor, others=others, second=second, transfer=transfer,
         evidence=evidence, rows=rows, accepted=provider_requests(gateway), transaction=transaction,
         written=lambda: tenant_tables(admin_database_url, [tenant, stores[1]["store"]]),
-        result=lambda remote, state: gateway.transfer_result(tenant, b.provider_ref, remote, state))
+        result=lambda remote, outcome: gateway.transfer_result(tenant, b.provider_ref, remote, outcome))
+    configure()
+    return state
 
 
 CONFLICT = 409, "THREAD_CONFLICT"
 NOT_FOUND = 200, None
+UNAVAILABLE = 503, "CHANNEL_UNAVAILABLE"
 
 
 def _late_request_is_rejected(desk, key, **scope):
@@ -419,30 +474,262 @@ def test_contradictory_evidence_stays_unknown(desk):
     _late_request_is_rejected(desk, key)
 
 
-def test_provider_accepted_but_local_commit_failed(desk):
-    """供應商請求在資料庫交易內發出，提交失敗時供應商已受理、本地沒有紀錄。
+def _unresolved(desk, stage="RESPONSE"):
+    """供應商已受理一次，本地只有已提交的意圖。回傳原鍵與供應商編號。"""
+    if stage == "RESPONSE":
+        lose_response(desk.gateway)
+    else:
+        lose_commit(desk.gateway, desk.accepted, stage)
+    key = uid()
+    assert desk.transfer(key) == UNAVAILABLE
+    remote, = desk.accepted
+    assert desk.rows() == {key: "REQUESTED"} and desk.links() == []
+    return key, remote
 
-    重現方式：request_transfer 使用的交易在離開時失敗並回滾。結果必須維持不明，再送也不得造成
-    第二次供應商轉接。目前靠 Gateway 拒絕同一通話的第二個未決轉接達成，因此這通電話在供應商端
-    結束前都不能再轉接，須先查證供應商結果。
-    """
-    before = desk.written()
 
+@pytest.mark.parametrize("stage", ["INTENT", "RESPONSE", "RESULT"])
+def test_provider_accepted_but_local_commit_failed(desk, stage):
+    """依序在首次提交前、供應商已受理但回應遺失、結果寫入提交前注入故障，全程走正式 HTTP 入口。"""
+    if stage == "INTENT":
+        before, key = desk.written(), uid()
+        lose_commit(desk.gateway, desk.accepted, stage)
+        assert desk.transfer(key) == UNAVAILABLE
+        assert desk.accepted == [] and desk.written() == before
+        assert desk.gateway.boundary.get_session(**desk.route.gateway()).state is SessionState.ACTIVE
+        assert desk.evidence(key) == NOT_FOUND
+        # 確定沒有送出，同一鍵可以由真人再送。
+        assert desk.transfer(key) == (200, key)
+        assert desk.links() == [(key, desk.accepted[0])] and len(desk.accepted) == 1
+        return
+
+    key, remote = _unresolved(desk, stage)
+    for attempt in (key, uid()):
+        _late_request_is_rejected(desk, attempt)
+    assert desk.evidence(key) == (200, "REQUESTED")
+    assert desk.links() == [(key, remote)]
+    settled = desk.written()
+    assert desk.evidence(key) == (200, "REQUESTED") and desk.written() == settled
+    # 補回映射後，供應商編號可以繼續入帳，通話也能再次轉接。
+    for outcome, status in ((TransferState.RINGING, "RINGING"), (TransferState.FAILED_NO_AGENT, "FAILED")):
+        desk.result(remote, outcome)
+        assert desk.evidence(key) == (200, status)
+    _late_request_is_rejected(desk, key)
+    again = uid()
+    assert desk.transfer(again) == (200, again)
+    assert desk.accepted[0] == remote and len(desk.accepted) == 2
+
+
+def test_operation_is_durable_before_provider_io(desk, admin_database_url):
+    """供應商端收到請求時，完整操作已提交，也沒有交易或鎖仍被持有。"""
+    b, key, seen = desk.route.binding, uid(), []
+    request = desk.gateway.boundary.request_transfer
+    arrived, proceed = Event(), Event()
+
+    def slow(**kwargs):
+        with psycopg.connect(admin_database_url) as admin:
+            seen.extend(admin.execute(
+                """SELECT t.id::text,t.session_id::text,t.destination_ref,t.status,e.payload FROM voice_transfer t
+                   JOIN outbox_event e ON (e.tenant_id,e.aggregate_id)=(t.tenant_id,t.session_id)
+                   WHERE t.tenant_id=%s AND e.event_type='VoiceGateway.TransferDispatching'""",
+                (b.tenant_id,)).fetchall())
+        seen.append(kwargs)
+        arrived.set()
+        assert proceed.wait(20)
+        return request(**kwargs)
+
+    desk.gateway.boundary.request_transfer = slow
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(desk.transfer, key)
+        try:
+            assert arrived.wait(20)
+            # 這些請求都要鎖同一個 Thread，能完成就代表外呼期間沒有持鎖。
+            assert desk.evidence(key) == NOT_FOUND
+            _late_request_is_rejected(desk, key)
+            _late_request_is_rejected(desk, uid())
+        finally:
+            proceed.set()
+        assert first.result(20) == (200, key)
+    (local, session, destination, status, operation), sent = seen
+    assert (local, session, destination, status) == (key, desk.route.session_id, "desk", "REQUESTED")
+    assert operation == dict(desk.route.gateway(), local=key, destination="desk", target_queue="travel:desk",
+                             owner_epoch=1, admission_epoch=1, identity_grant_id=desk.route.identity_grant_id)
+    assert sent == dict(desk.route.gateway(), target_queue="travel:desk", operation_key=key)
+    assert desk.links() == [(key, desk.accepted[0])] and len(desk.accepted) == 1
+
+
+def test_intent_committed_but_unconfirmed_is_never_dispatched(desk):
+    """意圖已提交，只是提交回應遺失。本地無法分辨是否已外呼，因此不送出也不宣告結果。"""
     @contextmanager
-    def lost(route):
+    def unconfirmed(route):
         with desk.transaction(route) as conn:
             yield conn
-            raise psycopg.OperationalError("connection lost before commit")
+        raise psycopg.OperationalError("commit acknowledgement lost")
 
-    desk.gateway.store.transaction = lost
+    desk.gateway.store.transaction = unconfirmed
     key = uid()
-    unknown = 503, "CHANNEL_UNAVAILABLE"
-    assert desk.transfer(key) == unknown
+    assert desk.transfer(key) == UNAVAILABLE
     desk.gateway.store.transaction = desk.transaction
-    assert len(desk.accepted) == 1
-    assert desk.gateway.boundary.get_session(**desk.route.gateway()).state is SessionState.TRANSFERRING
-    for attempt in (key, key, uid()):
+    before = desk.written()
+    assert desk.rows() == {key: "REQUESTED"} and desk.accepted == []
+    assert desk.evidence(key) == NOT_FOUND
+    _late_request_is_rejected(desk, key)
+    assert desk.written() == before and desk.accepted == []
+
+
+def test_only_an_authoritative_provider_answer_resolves_unknown(desk, admin_database_url):
+    key, remote = _unresolved(desk)
+    boundary, before = desk.gateway.boundary, desk.written()
+    lookup = boundary.get_transfer_by_operation
+    record = lookup(**desk.route.gateway(), operation_key=key)
+
+    def unavailable(**_):
+        raise ConnectionError("provider unavailable")
+
+    for answer in (None, replace(record, target_queue="travel:other"), replace(record, tenant_id=uid()),
+                   replace(record, voice_session_id=uid()), replace(record, catalog_id="other")):
+        boundary.get_transfer_by_operation = lambda **_: answer
+        assert desk.evidence(key) == NOT_FOUND, answer
+        _late_request_is_rejected(desk, key)
+    boundary.get_transfer_by_operation = unavailable
+    assert desk.evidence(key) == UNAVAILABLE
+    assert desk.written() == before and desk.accepted == [remote]
+
+    # 錯誤範圍與沒有權限的登入者連供應商都不會查。
+    boundary.get_transfer_by_operation = lambda **_: pytest.fail("unexpected provider lookup")
+    (_, beside, second), (elsewhere, far, _) = desk.others
+    for change in (dict(case_id=second), dict(session_id=beside), dict(case_id=second, session_id=beside),
+                   dict(thread=elsewhere), dict(thread=elsewhere, session_id=far), dict(attempt_id=uid())):
+        assert desk.evidence(key, **change) == NOT_FOUND, change
+    for token in ("other", "reader"):
+        assert desk.evidence(key, token=token) == (403, "SCOPE_DENIED")
+    assert desk.written() == before
+
+    boundary.get_transfer_by_operation = lookup
+    assert desk.evidence(key) == (200, "REQUESTED") and desk.links() == [(key, remote)]
+    assert desk.accepted == [remote]
+
+
+def test_restart_never_repeats_an_accepted_transfer(desk):
+    """程序重建後記憶體的未決轉接全部消失，只靠資料庫擋下重送。"""
+    key, remote = _unresolved(desk)
+    original, before = desk.gateway, desk.written()
+    b = desk.route.binding
+    desk.gateway = TravelGateway(VoiceGatewayBoundary(), tenants=[b.tenant_id], resolve=lambda *_: desk.route,
+                                 store=original.store)
+    desk.gateway.boundary.request_transfer = lambda **_: pytest.fail("transfer sent again")
+    for attempt in (key, uid()):
         assert desk.evidence(attempt) == NOT_FOUND
-        assert desk.transfer(attempt) == unknown
-    assert desk.rows() == {} and desk.written() == before
-    assert len(desk.accepted) == 1
+        assert desk.transfer(attempt) == CONFLICT
+    assert desk.written() == before
+    # 供應商仍保有原紀錄時，只有轉接層重建也能以原鍵補回。
+    original._routes.clear()
+    desk.gateway = original
+    assert desk.transfer(key) == CONFLICT
+    assert desk.evidence(key) == (200, "REQUESTED")
+    assert desk.links() == [(key, remote)] and desk.accepted == [remote]
+
+
+def test_caller_hangs_up_before_the_result_is_recorded(desk):
+    """通話已關閉，仍可以原鍵補回受理結果，供應商回報的失敗才能入帳並建立跟催。"""
+    key, remote = _unresolved(desk, "RESULT")
+    assert send(desk.gateway, desk.route, 1, "ended")["status"] == "ok"
+    assert desk.links() == []
+    assert desk.evidence(key) == (200, "REQUESTED") and desk.links() == [(key, remote)]
+    desk.result(remote, TransferState.FAILED_NO_AGENT)
+    assert desk.evidence(key) == (200, "FAILED") and desk.accepted == [remote]
+    with desk.transaction(None) as conn:
+        assert voice_repository.get_session(conn, **desk.route.local())["status"] == "CLOSED"
+        assert conn.execute("SELECT work_type FROM work WHERE id=%s", (key,)).fetchone() == (
+            "VOICE_TRANSFER_FOLLOWUP",)
+
+
+def test_provider_report_may_precede_the_result_record(desk):
+    """供應商先回報響鈴，受理結果才落帳。映射只有一筆，狀態不倒退。"""
+    request, key = desk.gateway.boundary.request_transfer, uid()
+
+    def early(**kwargs):
+        transfer = request(**kwargs)
+        desk.result(transfer.transfer_id, TransferState.RINGING)
+        return transfer
+
+    desk.gateway.boundary.request_transfer = early
+    assert desk.transfer(key) == (200, key)
+    assert desk.rows() == {key: "RINGING"} and desk.links() == [(key, desk.accepted[0])]
+    assert desk.evidence(key) == (200, "RINGING")
+
+
+def test_key_is_bound_to_its_destination(desk):
+    desk.gateway.store.voice.transfer_destinations.add("night")
+    key, remote = _unresolved(desk)
+    desk.destination = "night"
+    _late_request_is_rejected(desk, key)
+    assert desk.evidence(key) == (200, "REQUESTED") and desk.links() == [(key, remote)]
+    desk.result(remote, TransferState.FAILED_NO_AGENT)
+    _late_request_is_rejected(desk, key)
+    assert desk.rows() == {key: "FAILED"}
+
+
+def test_revoked_call_can_neither_send_nor_settle(desk):
+    key, remote = _unresolved(desk)
+    before = desk.written()
+    desk.expire_grant()
+    changed = desk.written()
+    assert {table for table in before if before[table] != changed[table]} == {"session_grant"}
+    assert desk.evidence(key) == NOT_FOUND
+    _late_request_is_rejected(desk, key)
+    with pytest.raises(PermissionError, match="expired or revoked"):
+        desk.gateway.reconcile_transfer(desk.route.binding.tenant_id, desk.route.binding.provider_ref, key)
+    with pytest.raises(PermissionError, match="expired or revoked"):
+        desk.result(remote, TransferState.FAILED_NO_AGENT)
+    assert desk.written() == changed and desk.accepted == [remote]
+
+
+def test_revoked_call_never_reaches_the_provider(desk):
+    desk.expire_grant()
+    before = desk.written()
+    assert desk.transfer(uid()) == (403, "SCOPE_DENIED")
+    assert desk.written() == before and desk.accepted == []
+
+
+def test_provider_refusal_for_lost_media_is_a_failure_with_followup(desk):
+    """預檢後媒體才中斷。這把鍵確定沒有受理，不留下永遠未決的轉接。"""
+    boundary, key = desk.gateway.boundary, uid()
+    request = boundary.request_transfer
+
+    def dropped(**kwargs):
+        boundary.disconnect_session(**desk.route.gateway())
+        return request(**kwargs)
+
+    boundary.request_transfer = dropped
+    assert desk.transfer(key) == (200, key)
+    assert desk.rows() == {key: "FAILED"} and desk.accepted == [] and desk.links() == []
+    assert desk.evidence(key) == (200, "FAILED")
+    with desk.transaction(None) as conn:
+        assert voice_repository.get_session(conn, **desk.route.local())["status"] == "ACTIVE"
+        assert conn.execute("SELECT work_type FROM work WHERE id=%s", (key,)).fetchone() == (
+            "VOICE_TRANSFER_FOLLOWUP",)
+    # 已知媒體中斷時不寫入意圖。
+    _late_request_is_rejected(desk, uid())
+
+
+def test_stopped_channel_still_settles_and_blocks_rollback(desk):
+    """停寫只擋新的轉接。結果不明的轉接仍可查核，查明並結束前不得回退。"""
+    key, remote = _unresolved(desk)
+    b = desk.route.binding
+    flag = ChannelFlag(b.tenant_id, "VOICE", "MOCK", mode="STOPPED", single_owner=True)
+    desk.configure(canary=lambda: CanaryRegistry([flag]))
+
+    def rollback():
+        with desk.transaction(None) as conn:
+            found = measure_unresolved(conn, tenant_id=b.tenant_id)
+        return found.pending, found.unknown, assess_rollback_readiness(
+            flag, unresolved=found, schema_compatible=True, external_committed=False).action
+
+    assert rollback() == (1, 0, "BLOCKED")
+    assert desk.evidence(key) == (200, "REQUESTED") and desk.links() == [(key, remote)]
+    assert rollback() == (1, 0, "BLOCKED")
+    desk.result(remote, TransferState.FAILED_NO_AGENT)
+    before = desk.written()
+    assert desk.transfer(uid()) == (422, "CAPABILITY_UNAVAILABLE")
+    assert desk.written() == before and desk.accepted == [remote]
+    assert rollback() == (0, 0, "ROLLBACK_READY")

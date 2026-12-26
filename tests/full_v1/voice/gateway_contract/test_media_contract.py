@@ -17,6 +17,7 @@ from connectors.voice_gateway import (
     MEDIA_EVENT_VERSION,
     CatalogRegistration,
     ControlOwner,
+    HandoffIsolationError,
     MediaContractError,
     MediaEventEnvelope,
     OperationConflictError,
@@ -4862,6 +4863,79 @@ class MediaContractTest(unittest.TestCase):
             ).operation_ref,
             r_unk["result"]["operation_ref"],
         )
+
+
+    def test_transfer_operation_key_is_accepted_once_and_can_be_looked_up(self) -> None:
+        """The key returns the original transfer. A missing mapping is never reported as a refusal."""
+        scope = dict(tenant_id=TENANT, catalog_id=CAT, voice_session_id="sess-media-1")
+        queue = f"{self.gw._catalogs[CAT].registration.transfer_queue_namespace}:desk"
+        key = str(UUID(int=901))
+        self.assertIsNone(self.gw.get_transfer_by_operation(**scope, operation_key=key))
+
+        barrier, results = threading.Barrier(2), []
+
+        def send() -> None:
+            barrier.wait()
+            results.append(self.gw.request_transfer(**scope, target_queue=queue, operation_key=key))
+
+        threads = [threading.Thread(target=send) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
+        accepted = results[0]
+        self.assertEqual(
+            [cb.correlation_ref for cb in self.gw.list_callbacks(**scope) if cb.event_type == "transfer_requested"],
+            [accepted.transfer_id],
+        )
+        self.assertEqual(self.gw.get_transfer_by_operation(**scope, operation_key=key), accepted)
+
+        other = dict(scope, voice_session_id="sess-media-2")
+        grant = self.gw.admit_session(
+            **other,
+            conversation_thread_id=str(UUID(int=306)),
+            case_id=str(UUID(int=307)),
+            transport=TransportKind.PBX_ARI_EXTERNAL_MEDIA,
+            admission_epoch=1,
+            verification_tier=VerificationTier.LOOPBACK_SIMULATION,
+        )
+        self.gw.connect_media(
+            grant_token=grant.grant_token,
+            **other,
+            media_start_payload={
+                "connection_id": "conn-m2",
+                "channel": "PJSIP/loopback-2",
+                "format": "alaw",
+                "optimal_frame_size": 160,
+                "ptime_ms": 20,
+            },
+        )
+        for call in (
+            lambda: self.gw.request_transfer(**other, target_queue=queue, operation_key=key),
+            lambda: self.gw.request_transfer(**scope, target_queue=queue + "-night", operation_key=key),
+            lambda: self.gw.get_transfer_by_operation(**other, operation_key=key),
+        ):
+            with self.assertRaises(HandoffIsolationError) as conflict:
+                call()
+            self.assertEqual(conflict.exception.code, "TRANSFER_KEY_CONFLICT")
+        with self.assertRaises(HandoffIsolationError) as pending:
+            self.gw.request_transfer(**scope, target_queue=queue, operation_key=str(UUID(int=902)))
+        self.assertEqual(pending.exception.code, "TRANSFER_ALREADY_PENDING")
+        self.assertIsNone(self.gw.get_transfer_by_operation(**scope, operation_key=str(UUID(int=902))))
+        for bad in (None, "", " "):
+            with self.assertRaises(ValueError):
+                self.gw.get_transfer_by_operation(**scope, operation_key=bad)
+
+        # The original key keeps answering after the transfer ended and after the media closed.
+        ended = self.gw.apply_transfer_result(
+            **scope, transfer_id=accepted.transfer_id, state=TransferState.FAILED_NO_AGENT)
+        self.gw.disconnect_session(**scope)
+        self.assertEqual(self.gw.request_transfer(**scope, target_queue=queue, operation_key=key), ended)
+        with self.assertRaises(HandoffIsolationError) as lost:
+            self.gw.request_transfer(**scope, target_queue=queue, operation_key=str(UUID(int=903)))
+        self.assertEqual(lost.exception.code, "SESSION_DISCONNECTED")
 
 
 if __name__ == "__main__":
