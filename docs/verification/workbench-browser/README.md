@@ -112,11 +112,52 @@
 `PHONE-ENTRY` 的原始錯誤被收尾步驟蓋掉，同一原因是推測。該檔不在本卡範圍，沒有修改，這兩筆仍可能偶發失敗。
 交審候選的執行編號與筆數列在 PR。
 
+### 第二次退修：候選 `c4aa8a79`（Codex）
+
+退款選項的說明可以和實際決定相反。`refunds.bound()` 只核對選項識別，第二版決策把兩個說明對調時仍視為原決策。
+店長選「維持原條件」，送出的是 `APPROVE_EXCEPTION`，會記成同意例外。
+
+`refunds.bound()` 改為核對識別、說明與順序，須和 `Aftercare.preview` 建立決策時相同。開啟、兩種決定、旅客確認與
+worker 送出前都使用這個函式。
+
+基準 `248272c9d2da5e6be5094da679b7fbee6e3e36c1` 只在被退的候選上加測試，產品碼相同。修正版是
+`33e50e205459618d37b3094930e4c25c5e5909df`，產品碼修正在 `8a5ce0bc9a29f09e304c5f33d9c167c2b04138a2`。
+
+| 只對調說明的情境 | 基準 | 修正版 |
+| --- | --- | --- |
+| 開啟並送出，`test_refund_decision_must_still_belong_to_the_preview[swapped-*]`，兩個選項各一筆 | 2 筆失敗。同意回 `WAITING_CONSENT`，維持原條件回 `KEPT_ORIGINAL` | 2 筆通過。畫面為 `CHANGED`、沒有確認、送出 409、沒有寫入 |
+| 已有這一版的同意，旅客再確認，`test_traveler_cannot_continue_from_an_unrelated_approval[swapped]` | 失敗，旅客收到 `ACCEPTED` | 通過，旅客為 409，沒有退款 |
+| 說明對調、重複或缺少，`test_refund_option_text_must_match_what_the_option_does` | 3 筆失敗，都視為原決策。正確配對的一筆通過 | 4 筆通過 |
+| 畫面，STATE-01 | 三種瀏覽器都失敗，換版後仍顯示「等待決定」 | 三種瀏覽器都通過，顯示「內容已變更」且沒有選項，重新開啟也相同 |
+
+- 對照組在兩版都通過：內容完全相同的第二版決策，兩個選項都能決定。
+- 畫面程式沒有修改，它一直送出說明旁的那個選項。新增的 Node 案例核對說明、送出值與結果文字一致，選項換過順序也成立，兩版都通過。
+  瀏覽器案例也改為依說明選擇，不再依位置。
+- 說明文字目前在 `Aftercare.preview` 與 `refunds.OPTIONS` 各寫一份，原因同上節，`services/aftercare/` 不在本卡範圍。
+  只改其中一邊時，正常的退款決定會變成 `CHANGED` 而不受理，對照組會失敗。
+- `Aftercare._proofs` 只核對選項識別，不核對說明。這個情境由受理、旅客確認與 worker 送出前的核對擋下。
+
+| 執行 | 基準 `248272c9` | 修正版 `33e50e20` |
+| --- | --- | --- |
+| Repository validation | [52003987569](https://github.com/ajoe734/travel-ai-platform/actions/runs/52003987569)，失敗 | [52006803548](https://github.com/ajoe734/travel-ai-platform/actions/runs/52006803548)，成功 |
+| 資料庫測試 | 通過 1562、失敗 3 | 通過 1565、失敗 0 |
+| 其他 pytest | 通過 7688、失敗 4 | 通過 7692、失敗 0 |
+| 瀏覽器 | [52003987638](https://github.com/ajoe734/travel-ai-platform/actions/runs/52003987638)，失敗 | [52006803530](https://github.com/ajoe734/travel-ai-platform/actions/runs/52006803530)，成功 |
+| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 98、失敗 4、略過 0 | 通過 102、失敗 0、略過 0 |
+
+基準的失敗有兩筆不是這項缺陷：
+
+- 其他 pytest 的第 4 筆是 Node 案例數登記仍為 9，實際 10 筆都通過。`33e50e20` 已更新登記。
+- 正式 API 的第 4 筆是 Firefox 觸控 `TOUCH-PHONE`，停止命令回報 `IncompleteRead`，與上節記錄的偶發失敗相同，不在本卡範圍。
+
+交審的候選只在 `33e50e20` 之後加入本節，執行編號列在 PR。
+
 ### 驗收對照
 
 | 驗收項 | 證據 | 結果 |
 | --- | --- | --- |
-| 手機寬度看原因與證據摘要，完成兩種決定，附修正前後 | RWD-320、RWD-390、TOUCH-FLOW、FLOW-01 與上表 | 通過 |
+| 手機寬度看原因與證據摘要，完成兩種決定，附修正前後 | RWD-320、RWD-390、TOUCH-FLOW、FLOW-01 與上列各表 | 通過 |
 | 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_refund_decision_must_still_belong_to_the_preview`、`test_refund_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide` | 通過 |
 | 重複送出只受理一次 | TOUCH-FLOW、CUT-REPLY、NEG-01、NEG-05。`test_parallel_submissions_accept_only_one`、`test_decision_is_recorded_once_and_replay_returns_the_same_receipt` | 通過 |
 | 鍵盤、縮放與無音訊，三種瀏覽器 | KB-01、ZOOM-100、200、400、AUDIO-03 | 通過 |
