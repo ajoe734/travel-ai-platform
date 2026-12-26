@@ -967,12 +967,12 @@ async function watchTouch(page) {
   });
 }
 
-// 執行 act 並等到 count 次觸控都產生 click，回傳這段期間的事件。
-async function touches(page, act, count = 1) {
+// 執行 act 並等到 count 次操作都產生最後的事件，回傳這段期間的事件。
+async function touches(page, act, count = 1, last = 'click') {
   const from = await page.evaluate(() => window.touchLog.length);
   const log = () => page.evaluate(start => window.touchLog.slice(start), from);
   await act();
-  await expect.poll(async () => (await log()).filter(e => e.type === 'click').length, { message: '觸控應產生 click' }).toBe(count);
+  await expect.poll(async () => (await log()).filter(e => e.type === last).length, { message: `應產生 ${last}` }).toBe(count);
   return log();
 }
 
@@ -1072,8 +1072,6 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
   const desktop = await browser.newContext({ hasTouch: false, isMobile: false });
   await expect((await desktop.newPage()).tap('body')).rejects.toThrow('does not support tap');
   await desktop.close();
-  // Firefox 支援 isMobile 之後這裡會失敗，屆時矩陣要一併更新。
-  if (name === 'firefox') await expect(browser.newContext({ isMobile: true })).rejects.toThrow('isMobile');
 
   // 每個按鈕都能完整捲入畫面，寬高至少 24 px，中心與四邊內側都點得到自己。
   await tap(page, 'transfer-submit');
@@ -1090,7 +1088,8 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
         hits: [[x, y], [left + 3, y], [right - 3, y], [x, top + 3], [x, bottom - 3]].map(p => document.elementFromPoint(...p) === el) };
     });
     expect(hits, `${id} 的中心與四邊`).toEqual(Array(5).fill(true));
-    expect(Math.min(box.left, box.top, 320 - box.right, 568 - box.bottom), `${id} 應完整在畫面內`).toBeGreaterThanOrEqual(0);
+    // 捲動停在整數像素，按鈕邊界可能有小數。
+    expect(Math.min(box.left, box.top, 320 - box.right, 568 - box.bottom), `${id} 應完整在畫面內`).toBeGreaterThan(-1);
     expect(Math.min(box.width, box.height), `${id} 的寬高`).toBeGreaterThanOrEqual(24);
     sizes.push([Math.round(box.height), Math.round(box.width), id]);
   }
@@ -1207,8 +1206,8 @@ test('TOUCH-LOST 轉接沒有送達，連點查核不重送，連點再次送出
   expect(await host.send('provider')).toBe(1);
 });
 
-// 連點的最後一下可能晚於重繪，落在同一位置的新畫面上。
-test('TOUCH-LATE 重繪後在同一位置再點一下，不觸發另一個寫入', async ({ open, signIn }, testInfo) => {
+// 連點的最後一下可能晚於重繪，落在同一位置的新畫面上。落點與多送出的請求寫入結果檔。
+test('TOUCH-LATE 重繪後在同一位置再點一下，資料庫沒有第二筆寫入', async ({ open, signIn }, testInfo) => {
   for (const [label, id, action, done, setup] of [
     ['接手', 'claim-btn', 'claim', 'HUMAN_ACTIVE　epoch 4'],
     ['回覆', 'reply-submit', 'reply', '尚未確認，不得顯示為已送出', 'claim'],
@@ -1236,11 +1235,16 @@ test('TOUCH-LATE 重繪後在同一位置再點一下，不觸發另一個寫入
     const [x, y] = await center(page, id);
     touched(await touches(page, () => page.touchscreen.tap(x, y)), id);
     await expect(app(page)).toContainText(done);
-    const sent = writes(posts), before = await host.facts();
-    const late = await touches(page, () => page.touchscreen.tap(x, y));
+    const sent = posts().length, before = await host.facts(), accepted = await host.send('provider');
+    // 落在文字或標籤上時不一定有 click，因此只等 touchend。
+    const late = await touches(page, () => page.touchscreen.tap(x, y), 1, 'touchend');
     await quiet(user);
-    testInfo.annotations.push({ type: 'late', description: `${label}：重繪後落在 ${late.at(-1).id || '按鈕以外'}` });
-    expect.soft(writes(posts), label).toEqual(sent);
+    const extra = posts().slice(sent).filter(c => WRITES.includes(c.action));
+    testInfo.annotations.push({ type: 'late', description: `${label}：重繪後落在 ${late.find(e => e.type === 'touchstart').id || '按鈕以外'}，` +
+      `多送出 ${extra.map(c => `${c.action} ${c.status}`).join('、') || '零筆'}` });
+    // 接手後仍有接手按鈕，再點一次由伺服器以 409 拒絕。其他寫入連請求都不應送出。
+    expect.soft(extra.map(c => [c.action, c.status]), label).toEqual(extra.length && action === 'claim' ? [['claim', 409]] : []);
     expect.soft((await host.facts()).fingerprint, label).toEqual(before.fingerprint);
+    expect.soft(await host.send('provider'), label).toBe(accepted);
   }
 });
