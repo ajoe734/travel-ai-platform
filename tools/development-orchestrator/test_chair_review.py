@@ -6437,6 +6437,36 @@ class ExistingApprovalSuccessCooldownFairnessTests(unittest.TestCase):
 
     # Tests --------------------------------------------------------------
 
+    def test_provider_actions_omitted_for_approval_is_recorded_as_empty(self) -> None:
+        self.dispatch_approval()
+        payload = self.payload("approval_triage")
+        del payload["provider_actions"]
+        self.assertTrue(self.complete(payload))
+        chair = self.state["chair_review"]
+        self.assertEqual(chair["failure_streak"], 0)
+        self.assertEqual(chair["last_decision"]["provider_actions"], [])
+        self.assertEqual(self.pending, [])
+
+    def test_provider_actions_nonempty_invalidates_approval_before_application(self) -> None:
+        self.dispatch_approval()
+        pending = list(self.pending)
+        payload = self.payload("approval_triage")
+        payload["provider_actions"] = [{"agent": "Claude", "action": "clear_pause"}]
+        self.assertIsNone(supervisor.validate_chair_review_payload(payload))
+        self.assertTrue(self.complete(payload))
+        self.assertEqual(self.state["chair_review"]["failure_streak"], 1)
+        self.assertEqual(self.pending, pending)
+
+    def test_provider_actions_required_outside_approval_triage(self) -> None:
+        for reason in ("provider_health_triage", "operational_review"):
+            with self.subTest(reason=reason):
+                payload = self.payload(reason)
+                self.assertIsNone(supervisor.validate_chair_review_payload(payload))
+                del payload["provider_actions"]
+                normalized = supervisor.normalize_chair_review_payload_for_reason(payload, reason=reason)
+                self.assertEqual(supervisor.validate_chair_review_payload(normalized),
+                                 "missing keys: provider_actions")
+
     def test_existing_approval_success_preserves_due_blocked_cadence_and_original_failure_priority_controls(self) -> None:
         status_bytes = self.status_path.read_bytes()
         records = supervisor.dependency_ready_blocked_task_records(self.config, supervisor.load_status(self.config))
