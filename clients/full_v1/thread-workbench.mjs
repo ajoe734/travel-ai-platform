@@ -493,14 +493,14 @@ function renderHome(state) {
   <h2 id="home-heading" tabindex="-1">工作台</h2>
   ${state.switchError ? `<div class="notice" role="alert">切店失敗，已保留原店家資料（${esc(state.switchError)}）。</div>` : ''}
   <section class="card">
-    <h3>必要處理事項</h3>
-    <p class="muted">等待您決定的訂位與退款。</p>
-    <button data-act="open-decisions" id="open-decisions-btn">查看必要處理事項</button>
-  </section>
-  <section class="card">
     <label for="thread-id-input">Thread ID</label>
     <input id="thread-id-input">
     <button data-act="open-thread" id="open-thread-btn">開啟 Thread</button>
+  </section>
+  <section class="card">
+    <h3>必要處理事項</h3>
+    <p class="muted">等待您決定的訂位與退款。</p>
+    <button data-act="open-decisions" id="open-decisions-btn">查看必要處理事項</button>
   </section>
   <section class="card">
     <label for="switch-tenant-input">切換店家（租戶 id）</label>

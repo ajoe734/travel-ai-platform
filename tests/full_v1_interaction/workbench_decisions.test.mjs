@@ -203,3 +203,14 @@ test('入口沒有接通決定服務時顯示原因，不當成沒有待辦', as
   assert.ok(x.e('threadApp').innerHTML.includes('尚未接通訂位與退款決定'));
   assert.ok(!x.e('threadApp').innerHTML.includes('目前沒有需要您決定'));
 });
+
+test('首頁標題之後先到 Thread ID，必要處理事項在開啟 Thread 之後，不改變手機實測包 B05 與 B06 的按鍵次數', async () => {
+  const srv = server();
+  const x = environment();
+  mount(x.doc, (path, options) => srv.fetchSession(path, options));
+  x.e('login-owner').value = 'staff';
+  x.click('login');
+  await flush();
+  const controls = [...x.e('threadApp').innerHTML.matchAll(/<(?:input|button)\b[^>]*? id="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(controls.slice(0, 3), ['thread-id-input', 'open-thread-btn', 'open-decisions-btn']);
+});
