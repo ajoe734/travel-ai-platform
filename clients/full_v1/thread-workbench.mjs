@@ -430,7 +430,7 @@ const deadline = value => `<time datetime="${esc(value)}">${esc(new Date(value).
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short' }))}</time>`;
 
 function renderDecisions(state) {
-  const { items } = state.data;
+  const { items, unavailable } = state.data;
   const writable = state.context.capabilities.includes('workbench:write');
   return `
   <h2 id="decisions-heading" tabindex="-1">必要處理事項</h2>
@@ -439,7 +439,8 @@ function renderDecisions(state) {
     <p>${esc(d.reason)}</p>
     <p class="muted">期限 ${deadline(d.expires_at)}</p>
     ${writable ? `<button data-act="open-decision" data-item="${esc(d.id)}" id="open-decision-${esc(d.id)}">查看並決定${DECISION_KIND[d.kind] ?? ''}</button>` : ''}
-  </li>`).join('')}</ul></section>` : '<p id="decisions-empty">目前沒有需要您決定的訂位或退款。</p>'}
+  </li>`).join('')}</ul></section>` : unavailable ? '' : '<p id="decisions-empty">目前沒有需要您決定的訂位或退款。</p>'}
+  ${unavailable ? `<p class="notice" id="decisions-unavailable">${items.length ? '另' : ''}有 ${esc(String(unavailable))} 筆的原報價或試算無法核對，不能在這裡決定。須重新報價或重新試算。</p>` : ''}
   ${items.length && !writable ? '<p class="muted">目前身分只能查看，不能決定。</p>' : ''}
   <button data-act="recheck" id="decisions-refresh-btn">重新整理</button>
   <button data-act="back" id="back-btn">返回</button>

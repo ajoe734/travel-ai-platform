@@ -127,7 +127,8 @@ def second_version(shop, decision, change):
     if change == "swapped":
         return shop.swapped(decision)
     return dict(
-        same={}, missing=dict(display_payload=None), target=dict(target_revision=target + 1), type=dict(decision_type="AUTHORITY_GRANT"),
+        same={}, missing=dict(display_payload=None), target=dict(target_revision=target + 1),
+        type=dict(decision_type="AUTHORITY_GRANT"),
         role=dict(requested_role="CUSTOMER"), deadline=dict(expires_at=expires_at.replace(year=2100)),
         options=dict(options=[*options, dict(option_id="WAIVE", description="WAIVE")]),
         text=dict(options=[dict(options[0], description="不核准")]))[change]

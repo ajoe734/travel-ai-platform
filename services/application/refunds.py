@@ -34,8 +34,6 @@ def automatic_limit(amount):
 
 
 class OriginalPayment:
-    roles = ("MANAGER",)
-
     def __init__(self, store, url=None, proof=None):
         self.store, self.url, self.proof = store, url, proof
         self.tenant = store["store"]
@@ -43,15 +41,16 @@ class OriginalPayment:
     def permits(self, conn, actor, purpose, resource):
         if purpose == "retain_approval":
             return actor == EMPLOYEE and resource[0] == VERIFIED and decisions.is_manager(conn, self.tenant, ACTOR)
-        if actor != ACTOR or purpose != "REFUND":
-            return False
+        return (actor == ACTOR and purpose == "REFUND" and decisions.is_manager(conn, self.tenant, actor)
+                and self.refundable(conn, resource))
+
+    def refundable(self, conn, order):
+        """原單屬於本案的直客，且已收款。"""
         return bool(conn.execute("""SELECT 1 FROM order_record o
-            JOIN store_membership m ON m.tenant_id=o.tenant_id
             JOIN order_attribution a ON (a.tenant_id,a.order_id)=(o.tenant_id,o.id)
-            WHERE o.tenant_id=%s AND o.id=%s AND o.case_id=%s AND m.actor_id=%s
-            AND m.store_role=ANY(%s) AND a.attribution_kind='DIRECT_CUSTOMER'
+            WHERE o.tenant_id=%s AND o.id=%s AND o.case_id=%s AND a.attribution_kind='DIRECT_CUSTOMER'
             AND a.source_customer_ref=%s AND o.payment_status='CAPTURED'""",
-            (self.tenant, resource, self.store["case"], actor, list(self.roles), CUSTOMER)).fetchone())
+            (self.tenant, order, self.store["case"], CUSTOMER)).fetchone())
 
     def current(self, conn, actor, order, operation, option):
         require_traveler(conn, self.store, self.store["work"])
@@ -111,8 +110,10 @@ def preview(conn, store, actor, body):
 
 
 class ReviewedContent(OriginalPayment):
-    """只重算送審內容是否仍相同。能否決定另由 can_decide 核對，沒有店長權限不能說成內容已變更。"""
-    roles = ("MANAGER", "OPERATOR")
+    """只重算送審內容是否仍相同，不看店內角色，也不用於執行。能不能看與能不能決定由 decisions.view 核對。"""
+
+    def permits(self, conn, actor, purpose, resource):
+        return actor == ACTOR and purpose == "REFUND" and self.refundable(conn, resource)
 
 
 def bound(d, plan, digest):
@@ -173,7 +174,8 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
         d = repo.get_decision_latest(tenant, preview_id)
 
         def show():
-            return decisions.view(conn, d, decisions.content("AFTERCARE_EXCEPTION", plan),
+            return decisions.view(conn, d, plan["order"]["work_id"],
+                                  lambda matched: decisions.content("AFTERCARE_EXCEPTION", plan, matched),
                                   lambda: bound(d, plan, digest) and unchanged(conn, journey.store, plan, digest), ACTOR)
 
         if step == "challenge":
@@ -192,7 +194,7 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
                 raise VersionConflictError("同一請求識別內容不一致")
             return saved["result_ref"]
         shown = show()
-        decisions.require_open(shown, body, "訂單、付款或政策已變更，須重新試算")
+        decisions.require_open(shown, body)
         option = next((o for o in d["options"] if o["option_id"] == body["option"]), None)
         if not option:
             raise InvalidApplicationRequest("沒有這個決策選項")
