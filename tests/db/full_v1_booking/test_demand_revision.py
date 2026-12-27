@@ -181,7 +181,10 @@ def test_acceptance_waits_for_uncommitted_revision(shop, confirmed):
 @pytest.mark.parametrize("value", [None, "1", True], ids=["missing", "text", "boolean"])
 @pytest.mark.parametrize("stage", ["confirm", "approve", "dispatch"])
 def test_unusable_recorded_revision_requires_new_quote(shop, monkeypatch, stage, value):
-    """重建舊版留下的決策。前面階段略過新檢查，只驗證受測階段，且案件版本沒有變動。"""
+    """重建舊版留下的決策。前面階段略過新檢查，只驗證受測階段，且案件版本沒有變動。
+
+    商家開啟決定時也核對需求版本，舊的確認因此須在略過期間取得，之後的開啟、送出與派送都走正式核對。
+    """
     create = approval_repository.create_decision_request
 
     def legacy(conn, **row):
@@ -200,9 +203,11 @@ def test_unusable_recorded_revision_requires_new_quote(shop, monkeypatch, stage,
     lock = fulfillment_service.lock_booking_owner
     with monkeypatch.context() as old:
         old.setattr(booking, "booking_demand_is_current", lambda *args: True)
-        old.setattr(fulfillment_service, "lock_booking_owner", lambda *args: lock(*args[:4], 1))
+        for module in (booking, fulfillment_service):
+            old.setattr(module, "lock_booking_owner", lambda *args: lock(*args[:4], 1))
         earlier = {"confirm": (), "approve": (TRAVELER,), "dispatch": (TRAVELER, MERCHANT)}[stage]
         passed = shop.resolve(work, *earlier)
+        submit = shop.challenge(work, MERCHANT) if stage == "approve" else None
     before = shop.ledgers()
     if stage == "dispatch":
         with pytest.raises(WorkPhaseMismatchError, match=STALE):
@@ -210,9 +215,15 @@ def test_unusable_recorded_revision_requires_new_quote(shop, monkeypatch, stage,
         assert (shop.task(passed["task_id"])["status"], shop.work_status(work)) == ("CANCELLED", "CANCELLED")
         assert shop.ledgers() - before == Counter(approval_revocation=1)
     else:
-        status, problem = shop.challenge(work, TRAVELER if stage == "confirm" else MERCHANT)()
+        if stage == "approve":
+            status, card = _call(shop.application, f"/v1/bookings/{work}/challenge", MERCHANT[1], method="POST", body={})
+            assert (status, card["status"]) == (200, "CHANGED") and "nonce" not in card
+        else:
+            submit = shop.challenge(work, TRAVELER)
+        status, problem = submit()
         assert status == 409, problem
         assert shop.ledgers() == before
+        assert shop.work_status(work) == "WAITING_DECISION"
     assert shop.dispatch() == shop.supplier_writes() == 0
 
 

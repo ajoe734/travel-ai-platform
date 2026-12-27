@@ -36,7 +36,7 @@ def test_application_client():
 
 @pytest.mark.parametrize("suite", CASES)
 def test_node_suite(suite, capsys):
-    """三套 Node 測試的現行版入口。案例全數收集且全部通過才算通過。"""
+    """四套 Node 測試的現行版入口。案例全數收集且全部通過才算通過。"""
     run = run_suite(suite)
     with capsys.disabled():
         print(f"\n{suite}: {run.counts}")

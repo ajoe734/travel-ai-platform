@@ -3,7 +3,8 @@
 任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
 `VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）、`VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
 租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）、`VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼）、
-`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）與 `VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出），原卡 `VOICE-E2E-TRAVEL-01`。
+`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）、`VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出）與
+`VOICE-E2E-TRAVEL-01-DEV-71`（訂位與退款決定），原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
@@ -16,6 +17,316 @@
 這份結果不是實機、輔助科技、正式環境、真實渠道或 Google 設計審查，**不得登錄為 `real_channels`、
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
+
+## 必要處理事項與訂位、退款決定（DEV-71）
+
+- 商家在 320 px 寬的手機畫面可看到待決定的訂位與退款，閱讀原因、證據摘要、影響、金額與期限後選擇決定。
+- 送出內容綁定畫面上的版本。過期、內容變更、他人已處理或撤權時，伺服器拒絕且不寫入，畫面顯示目前狀態。
+- 連點四下、四個請求同時送出或回應中斷後查核，都只成立一筆決定。
+- **畫面待設計審查。** 視覺稿尚未交付，沿用 Thread 畫面的樣式。
+
+### 沿用的核准流程
+
+| 決定 | 既有決策 | 送出後 |
+| --- | --- | --- |
+| 訂位 | `BOOKING_APPROVAL`，旅客同意報價後建立。讀取與核准沿用 `bookings/{work}/challenge`、`approve` | 建立一筆訂位任務，由 worker 送出並查核 |
+| 退款 | `AFTERCARE_EXCEPTION`，試算超出自動退款上限時由售後服務建立。先前沒有入口可以決定 | 仍須旅客確認，再由售後服務重新核對並執行 |
+
+- 核准、拒絕、確認 nonce、冪等與撤回都呼叫既有的 `approval_repository` 與 `PostgresAuthorizationRepository`，
+  沒有新增資料表或核准規則。`services/application/decisions.py` 只負責讀取與投影。
+- 新增的入口是 `GET /v1/decisions` 與 `POST /v1/refunds/{preview}/decide`，契約見
+  [應用層說明](../../../specs/full_v1/application/README.md)。
+- 訂位只有核准一個選項，與既有決策相同。不核准就不送出，到期失效。
+
+### 修正前後
+
+新案例併入既有編號，必要清單與工作流程沒有修改。
+
+| 項目 | 基準（只加測試） | 產品碼 |
+| --- | --- | --- |
+| 完整 SHA | `a7df2dbb3614d271cbcfa4fac07d4aea5d69c2fe` | `903359b8accbae0f91c1341b4161efbf4238323b` |
+| 瀏覽器執行 | [51970069307](https://github.com/ajoe734/travel-ai-platform/actions/runs/51970069307)，失敗 | [51978454341](https://github.com/ajoe734/travel-ai-platform/actions/runs/51978454341)，成功 |
+| 合成 API 63 筆 | 通過 27、失敗 36、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 桌面 78 筆 | 通過 60、失敗 18、略過 0 | 通過 78、失敗 0、略過 0 |
+| 正式 API 觸控 18 筆 | 通過 15、失敗 3、略過 0 | 通過 18、失敗 0、略過 0 |
+| Repository validation | [51970069397](https://github.com/ajoe734/travel-ai-platform/actions/runs/51970069397)，失敗。資料庫測試 1511 通過、19 失敗，失敗都在 `test_decisions_http.py` | [51978454322](https://github.com/ajoe734/travel-ai-platform/actions/runs/51978454322)，成功。資料庫測試 1530 通過，其他 pytest 7534 通過，都是 0 失敗 |
+| 決定的 Node 測試 7 筆，本機 | 通過 0、失敗 7 | 通過 7、失敗 0 |
+
+- 上表的執行都早於本分支合併 `origin/dev`。交審的候選在 `903359b8` 之後加入本節、把 `origin/dev` 的 `42bd8fa5` 合併進本分支，並調整首頁順序，見下段。
+  候選的執行編號與筆數列在 PR。
+- 基準的產品碼與起點 `2926671d` 相同。基準的瀏覽器失敗案例在三種瀏覽器一致：合成的 KB-01、RWD、ZOOM、AUDIO-03、
+  NEG-01、03、04、05，以及正式 API 的 FLOW-01、CUT-REPLY、STATE-01、REVOKE-WRITE、REVOKE-READ、SHAPE-01、TOUCH-FLOW。
+- 基準的 `validate` 停在套件盤點，因為新測試引用了當時還不存在的模組，沒有執行到後面的測試，不列為行為重現。
+
+本分支合併 `origin/dev` 後的調整（候選尚未進入 dev）：DEV-70 的 `PHONE-ENTRY` 與手機實測包 B05、B06 規定，首頁標題後按一次 Tab 到「Thread ID」，再按一次到
+「開啟 Thread」。「必要處理事項」原本排在最前面，合併後會多出一次 Tab。現在移到「開啟 Thread」之後，實測包的步驟不變。
+新增一筆 Node 案例核對順序，本機在合併後、調整前的 `5b203ac0` 失敗，調整後通過，這套共 8 筆。
+
+先前的產品碼有四項失敗，都已處理。前三項出自 `10d2d337bceb3d05b513a7d597364149750e1c79`，第四項出自
+`f080cd7ee80216c3772876f3cd84173759e35d3d`：
+
+| 失敗 | 原因 | 處理 |
+| --- | --- | --- |
+| `test_revoked_or_unauthorized_actor_cannot_decide[refund]` | **產品缺陷。** 重算退款內容時沿用店長的執行權限，一般成員看到的是「內容已變更」。送出仍為 403 | 重算只比對內容，能否決定另由店長權限判斷。過期與變更情境也補上一般成員的核對 |
+| 固定版反例 `test_workbench_counterexamples[fixed]` | 7 個新的 Node 案例放在會於固定版重跑的測試檔，改變了固定版的失敗數。固定版沒有這個功能，不算反例 | 改放獨立的 `workbench_decisions.test.mjs`，原檔還原 |
+| KB-01，Chromium 與 WebKit（61／63） | 測試假設往回 Tab 會到第一個選項。群組還沒選擇時，這兩種瀏覽器到不了第一項 | 只改測試，進入群組後以方向鍵移動。[執行紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/51970089632) |
+| KB-01，WebKit（62／63） | **產品缺陷。** 以方向鍵移動選項後，焦點樣式的變動像素為 0，看不到停在哪一項 | 單選鈕在 `:focus` 時一律畫出外框。[執行紀錄](https://github.com/ajoe734/travel-ai-platform/actions/runs/51976071561) |
+
+### 退修：候選 `8442205b`（Codex）
+
+基準 `3a27862edc9a3ed80823a8aef28fca1c4a44d7b3` 只在被退的候選上加測試，產品碼相同。修正版是
+`a9e377a5c1c4b780f99ebe478bce697ae1dba696`。兩者都由 PR 執行，資料庫是 hosted 的 PostgreSQL 16。
+下表的測試除另註明外都在 `tests/db/full_v1_application/test_decisions_http.py`，經正式 HTTP 入口送出。
+
+| 退修項目 | 修改 | 基準 | 修正版 |
+| --- | --- | --- | --- |
+| 1. 決策已不屬於原試算仍受理 | `refunds.bound()` 核對類型、工作、目標版本、雜湊、內容、送審角色、選項與期限。開啟、兩種決定、旅客確認與 worker 送出前都使用 | `test_refund_decision_must_still_belong_to_the_preview` 七種不符各兩個選項，14 筆失敗。工作、目標版本、角色、期限與選項不符時，同意回 `WAITING_CONSENT`，維持原條件回 `KEPT_ORIGINAL`。內容不符時同意已被 repository 拒絕，但畫面仍可決定，維持原條件會成立。類型不符時伺服器出錯 | 14 筆通過。畫面為 `CHANGED`、沒有確認、送出 409、沒有寫入 |
+| 1 的後續。已有不符的同意時，旅客仍可確認 | `refunds.approved()` 只認目前版本的批准，並核對同一組條件 | `test_traveler_cannot_continue_from_an_unrelated_approval` 3 筆失敗，旅客收到 `ACCEPTED` | 3 筆通過，旅客為 409，沒有退款。測試另確認售後服務對同一筆也拒絕 |
+| 2. 等鎖跨過期限仍受理 | `decisions.view()` 先核對內容再取時間。`refunds.merchant()` 兩個選項寫入後都再核對期限，逾期整筆回滾 | `test_refund_deadline_reached_while_waiting_for_a_lock_is_refused` 5 筆中 4 筆失敗。等預算鎖時維持原條件成立，開啟畫面仍給確認。等決策列的鎖時兩個選項都成立 | 5 筆通過，都是 409、沒有寫入，重讀為 `EXPIRED` |
+| 3. 沒有顯示需裁量額 | `decisions.content()` 回傳 `discretionary` 並寫進原因，畫面另列「需裁量額」。退款回應缺少這一欄時不提供決定 | `test_pending_list_and_card_show_reason_evidence_impact_amount_and_deadline[refund]`、`test_refund_reason_comes_from_the_reviewed_policy_result` 4 筆與 Node 1 筆失敗 | 全部通過。總額 3600、需裁量 2600 分開顯示，也涵蓋超出預算、兩個限制都超出與政策矛盾 |
+
+- 對照組在兩版都通過：內容完全相同的第二版決策可以照常決定（2 筆），等預算鎖後同意在舊版已會拒絕（1 筆）。
+- 等鎖的案例由另一交易持有鎖，確認請求在期限前已開始等候，期限過後才放開。期限由管理連線改為 5 秒後。
+- 核准流程沒有第二套。`bound()` 的類型、工作、目標版本、雜湊與內容條件和 `Aftercare._proofs` 相同，但目前是兩處各寫一份，
+  因為 `services/aftercare/` 不在本卡的修改範圍。抽成同一個函式須由 Supervisor 擴大範圍。
+- 訂位的等鎖情境當時沒有案例。第三次退修已證實有同樣的缺口並修正，見該節。
+
+| 執行 | 基準 `3a27862e` | 修正版 `a9e377a5` |
+| --- | --- | --- |
+| Repository validation | [51991470850](https://github.com/ajoe734/travel-ai-platform/actions/runs/51991470850)，失敗 | [51994679886](https://github.com/ajoe734/travel-ai-platform/actions/runs/51994679886)，成功 |
+| 資料庫測試 | 通過 1538、失敗 22 | 通過 1560、失敗 0 |
+| 其他 pytest | 通過 7653、失敗 5 | 通過 7658、失敗 0 |
+| 瀏覽器 | [51991470778](https://github.com/ajoe734/travel-ai-platform/actions/runs/51991470778)，失敗 | [51994679885](https://github.com/ajoe734/travel-ai-platform/actions/runs/51994679885)，失敗，見下 |
+| 合成 API 63 筆 | 通過 39、失敗 24、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 89、失敗 13、略過 0 | 通過 101、失敗 1、略過 0 |
+
+瀏覽器基準的失敗中，合成 24 筆與正式 12 筆是新增的需裁量額核對，三種瀏覽器一致。另外兩筆與本卡的修改無關，兩版各一筆：
+
+| 失敗 | 錯誤 |
+| --- | --- |
+| 基準，Firefox `PHONE-ENTRY` | 收尾的停止命令找不到狀態檔 |
+| 修正版，WebKit 觸控 `TOUCH-PHONE` | 停止命令回報 `IncompleteRead` |
+
+兩筆都停在 DEV-70 的 `phone-acceptance stop`。伺服器可能在關閉請求的回應送完之前就結束，而 `scripts/run_full_v1.py` 的
+`_stop_phone_acceptance` 只處理 `OSError`，沒有處理 `IncompleteRead`。`TOUCH-PHONE` 的錯誤直接符合這個原因。
+`PHONE-ENTRY` 的原始錯誤被收尾步驟蓋掉，同一原因是推測。該檔不在本卡範圍，沒有修改，這兩筆仍可能偶發失敗。
+交審候選的執行編號與筆數列在 PR。
+
+### 第二次退修：候選 `c4aa8a79`（Codex）
+
+退款選項的說明可以和實際決定相反。`refunds.bound()` 只核對選項識別，第二版決策把兩個說明對調時仍視為原決策。
+店長選「維持原條件」，送出的是 `APPROVE_EXCEPTION`，會記成同意例外。
+
+`refunds.bound()` 改為核對識別、說明與順序，須和 `Aftercare.preview` 建立決策時相同。開啟、兩種決定、旅客確認與
+worker 送出前都使用這個函式。
+
+基準 `248272c9d2da5e6be5094da679b7fbee6e3e36c1` 只在被退的候選上加測試，產品碼相同。修正版是
+`33e50e205459618d37b3094930e4c25c5e5909df`，產品碼修正在 `8a5ce0bc9a29f09e304c5f33d9c167c2b04138a2`。
+
+| 只對調說明的情境 | 基準 | 修正版 |
+| --- | --- | --- |
+| 開啟並送出，`test_refund_decision_must_still_belong_to_the_preview[swapped-*]`，兩個選項各一筆 | 2 筆失敗。同意回 `WAITING_CONSENT`，維持原條件回 `KEPT_ORIGINAL` | 2 筆通過。畫面為 `CHANGED`、沒有確認、送出 409、沒有寫入 |
+| 已有這一版的同意，旅客再確認，`test_traveler_cannot_continue_from_an_unrelated_approval[swapped]` | 失敗，旅客收到 `ACCEPTED` | 通過，旅客為 409，沒有退款 |
+| 說明對調、重複或缺少，`test_refund_option_text_must_match_what_the_option_does` | 3 筆失敗，都視為原決策。正確配對的一筆通過 | 4 筆通過 |
+| 畫面，STATE-01 | 三種瀏覽器都失敗，換版後仍顯示「等待決定」 | 三種瀏覽器都通過，顯示「內容已變更」且沒有選項，重新開啟也相同 |
+
+- 對照組在兩版都通過：內容完全相同的第二版決策，兩個選項都能決定。
+- 畫面程式沒有修改，它一直送出說明旁的那個選項。新增的 Node 案例核對說明、送出值與結果文字一致，選項換過順序也成立，兩版都通過。
+  瀏覽器案例也改為依說明選擇，不再依位置。
+- 說明文字目前在 `Aftercare.preview` 與 `refunds.OPTIONS` 各寫一份，原因同上節，`services/aftercare/` 不在本卡範圍。
+  只改其中一邊時，正常的退款決定會變成 `CHANGED` 而不受理，對照組會失敗。
+- `Aftercare._proofs` 只核對選項識別，不核對說明。這個情境由受理、旅客確認與 worker 送出前的核對擋下。
+
+| 執行 | 基準 `248272c9` | 修正版 `33e50e20` |
+| --- | --- | --- |
+| Repository validation | [52003987569](https://github.com/ajoe734/travel-ai-platform/actions/runs/52003987569)，失敗 | [52006803548](https://github.com/ajoe734/travel-ai-platform/actions/runs/52006803548)，成功 |
+| 資料庫測試 | 通過 1562、失敗 3 | 通過 1565、失敗 0 |
+| 其他 pytest | 通過 7688、失敗 4 | 通過 7692、失敗 0 |
+| 瀏覽器 | [52003987638](https://github.com/ajoe734/travel-ai-platform/actions/runs/52003987638)，失敗 | [52006803530](https://github.com/ajoe734/travel-ai-platform/actions/runs/52006803530)，成功 |
+| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 98、失敗 4、略過 0 | 通過 102、失敗 0、略過 0 |
+
+基準的失敗有兩筆不是這項缺陷：
+
+- 其他 pytest 的第 4 筆是 Node 案例數登記仍為 9，實際 10 筆都通過。`33e50e20` 已更新登記。
+- 正式 API 的第 4 筆是 Firefox 觸控 `TOUCH-PHONE`，停止命令回報 `IncompleteRead`，與上節記錄的偶發失敗相同，不在本卡範圍。
+
+交審的候選只在 `33e50e20` 之後加入本節，執行編號列在 PR。
+
+### 第三次退修：候選 `9252e4c3`（Codex）
+
+訂位決策換成第二版後無法完成。開啟時讀的是最新版，核准卻固定用第一版，畫面一直提供送不出去的決定。
+開啟時也沒有核對新版是否仍屬於旅客同意的報價，只移除固定版本會誤批。
+
+- 開啟與送出共用 `BookingAuthority.review()`。`bound()` 核對類型、工作、目標版本、雜湊、內容、送審角色、選項識別與說明、期限，
+  `consented()` 核對旅客同意的報價版本與同意紀錄。不符時畫面為 `CHANGED`、不給確認、送出 409。
+- 核准使用同一交易與鎖內核對過的商家決策版本，再交給原有的 `approve_decision`。旅客報價的版本分開傳遞。
+- 寫入後再核對一次期限，逾期整筆回滾。只有可以決定的店長才拿得到確認。
+
+基準 `e50b58e3b01c18773341c5f3048a4fe0da63b443` 只加測試，產品碼與被退的候選相同。修正版是
+`2169531a08944678b5c24443a3d706db200f10ad`，產品碼修正在 `980cd9ac3ac0bc0d3c66342c39074965a855f1ee`。
+測試都在 `test_decisions_http.py`，經正式 HTTP 入口送出。
+
+| 情境 | 基準 | 修正版 |
+| --- | --- | --- |
+| 內容相同的第二版，`test_same_content_second_version_is_decided_once[booking]` | 失敗。舊卡已拒絕，重開後四個送出都是 409 `AUTHORIZATION_STALE` | 通過。舊卡 409，重開後四個送出只成立一筆，批准記在第二版 |
+| 第二版有一處不符，`test_booking_decision_must_still_belong_to_the_confirmed_quote` 8 筆 | 8 筆失敗。7 筆仍顯示可決定並給確認，類型不符時伺服器出錯 | 7 筆通過。類型不符的 1 筆因測試錯誤失敗，見下方說明 |
+| 旅客同意不符，`test_booking_needs_the_original_traveler_consent` 3 筆 | 3 筆失敗。報價換版時核准成立。同意紀錄不符時送出為 403，沒有顯示 `CHANGED` | 3 筆通過 |
+| 等鎖跨過期限，`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused` 3 筆 | 3 筆失敗。等案件鎖或決策列的鎖後核准都成立，開啟畫面仍給確認 | 3 筆通過 |
+| 過期、需求變更或沒有店長權限時仍給確認，`test_expired_or_changed_content_is_refused_and_shown[booking-*]`、`test_revoked_or_unauthorized_actor_cannot_decide[booking]` | 3 筆失敗，送出仍會拒絕 | 3 筆通過 |
+| 畫面，STATE-01 與 TOUCH-FLOW | 三種瀏覽器都失敗，第二版送出後仍顯示「等待決定」 | 三種瀏覽器都通過，第二版核准一次並建立一筆訂位任務 |
+
+第一次退修節原本寫訂位沒有等鎖缺口，並不正確。上表的等鎖案例在基準可以核准成立，已更正該節並一併修正。
+
+基準另有 1 筆 `test_same_content_second_version_is_decided_once[refund]` 失敗，不是產品缺陷。測試輔助 `facts()` 沒有比對決策版本，
+兩版決策的一筆核准被算成兩筆，`2169531a` 已修正。
+
+| 執行 | 基準 `e50b58e3` | 修正版 `2169531a` |
+| --- | --- | --- |
+| Repository validation | [52021472489](https://github.com/ajoe734/travel-ai-platform/actions/runs/52021472489)，失敗 | [52040070504](https://github.com/ajoe734/travel-ai-platform/actions/runs/52040070504)，失敗，7 筆的原因見下方 |
+| 資料庫測試 | 通過 1563、失敗 19 | 通過 1575、失敗 7 |
+| 其他 pytest | 通過 7702、失敗 0 | 通過 7746、失敗 0 |
+| 瀏覽器 | [52021472498](https://github.com/ajoe734/travel-ai-platform/actions/runs/52021472498)，失敗 | [52040070488](https://github.com/ajoe734/travel-ai-platform/actions/runs/52040070488)，成功 |
+| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 96、失敗 6、略過 0 | 通過 102、失敗 0、略過 0 |
+
+兩次執行測的都是 PR 合併結果。修正版的實際檢出 SHA 是 `948fcff558607aa3f360544d28d0162a94e5b4e9`。
+
+修正版資料庫測試的 7 筆失敗：
+
+- `test_booking_decision_must_still_belong_to_the_confirmed_quote[type]` 1 筆是測試錯誤。`CHANGED`、不給確認、409 與沒有寫入都已核對成立，
+  失敗的是最後確認第二版仍待決定的檢查。`facts()` 只列訂位與退款決策，讀不到改了類型的第二版。
+  現在依識別直接查兩個版本。
+- `tests/db/full_v1_booking/test_demand_revision.py` 的 `test_unusable_recorded_revision_requires_new_quote` 6 筆，approve 與 dispatch
+  階段各 3 筆，都是 `KeyError: 'nonce'`。這個案例先略過新檢查，重建舊版留下的決策。商家開啟決定時現在也核對需求版本，
+  案例沒有略過這一處，所以取不到舊的確認。Supervisor 已將該檔加入本卡範圍。
+
+兩處都只改測試，本卡的產品碼與 `2169531a` 相同，另合併了 dev 的其他變更。第二處調整後的案例如下：
+
+| 階段 | 略過新檢查期間 | 恢復正式核對後 |
+| --- | --- | --- |
+| confirm | 只建立報價 | 旅客送出 409，沒有寫入 |
+| approve | 旅客確認，商家取得舊的確認 | 重開為 `CHANGED`、不給確認。舊確認送出 409，沒有寫入，工作仍待決定 |
+| dispatch | 旅客確認，商家核准 | 派送被拒，任務與工作取消，只多一筆撤銷，供應商沒有寫入 |
+
+這 7 筆在交審候選的結果列在 [PR #544](https://github.com/ajoe734/travel-ai-platform/pull/544)，寫入本節時尚未執行。
+
+### 第四次退修：候選 `2c7beff2`（Codex）
+
+基準 `ccceef7fe508791c21a71cb834d1231e0d7d01ca` 只加測試，產品碼與被退的候選 `2c7beff277159afa4ce1e6edf3dc4326f8f12b3f` 相同。
+修正版是 `24f9982a9423a86088b5fe2973adad36d9a82b35`。資料庫案例都在 `test_decisions_http.py`，經正式 HTTP 入口送出。
+第二版決策由 `decision_shop.py` 的 `redecide` 建立，內容有變時一併重算 `payload_hash`。
+
+三項的共同原因是畫面取自決策目前的版本。決策失配時，內容、工作與狀態都跟著錯。修正如下：
+
+- 清單與畫面改取自來源：訂位是旅客同意的報價，退款是試算。識別、工作、工作狀態、金額與原因都不再取自失配的版本。
+- 失配時的原因改為已變更，不說旅客已同意或仍可裁量。清單與畫面用同一句。
+- 店內角色和內容分開核對。重算退款內容不看角色。沒有任何有效角色為 403，只有店長拿得到確認。執行退款仍只認店長。
+
+| 退修項目 | 測試 | 基準 | 修正版 |
+| --- | --- | --- | --- |
+| 1. 一筆改版訂位使整個清單無法開啟 | `test_one_mismatched_version_leaves_the_rest_of_the_list_usable`，訂位與退款各三種：缺少原因所依據的項目、只剩無關內容、沒有內容 | 6 筆失敗。訂位三種分別為 `IndexError`、`KeyError`、`TypeError`。退款缺少裁量內容時為 `TypeError`，另兩種從清單消失 | 6 筆通過。清單 200、兩筆都在，失配的顯示已變更、沒有確認，新舊確認都 409、沒有寫入。另一筆照常完成 |
+| 2. 換工作後看不到已變更 | `test_booking_decision_must_still_belong_to_the_confirmed_quote[work]`、`test_refund_decision_must_still_belong_to_the_preview[work-*]` | 3 筆失敗，`work_id` 是另一個工作 | 3 筆通過。工作、狀態與金額都是原來那一筆，`CHANGED`、沒有確認、409 |
+| 2 的畫面。舊畫面送出後重讀、從清單重開 | STATE-01，訂位換到其他工作與缺少同意紀錄各一輪 | 三種瀏覽器都失敗，換工作後送出，沒有顯示拒絕原因 | 三種瀏覽器都通過，顯示「內容已變更」、沒有選項、沒有寫入，同一份清單的退款照常完成 |
+| 3. 只改為 VIEWER 就顯示已變更 | `test_store_role_limits_who_decides_not_what_is_shown`，依次為店長、OPERATOR、VIEWER、店長 | 退款失敗在 VIEWER。訂位通過 | 2 筆通過。狀態都是 `PENDING`、內容相同，只有店長拿得到確認，其他角色送出 403 |
+
+同一原因的其他情境一併處理：
+
+| 情境 | 基準 | 修正版 |
+| --- | --- | --- |
+| 其餘不符的第二版，以及旅客同意不符。清單仍說旅客已同意或需要裁量，類型不符的從清單消失 | `test_booking_decision_must_still_belong_to_the_confirmed_quote` 另 7 筆、`test_booking_needs_the_original_traveler_consent` 3 筆、`test_refund_decision_must_still_belong_to_the_preview` 另 14 筆失敗 | 24 筆都通過 |
+| 旅客身分在同意後撤回，`test_revoked_traveler_identity_is_shown_as_changed` | 訂位失敗，清單仍說旅客已同意。退款通過 | 2 筆通過，都是 `CHANGED`、409、沒有寫入 |
+| 原報價本身無法核對，`test_unverifiable_quote_is_counted_without_blocking_the_list` | 2 筆失敗，清單沒有標示有一筆無法核對 | 2 筆通過，回報 `unavailable` 為 1，退款照常完成 |
+| 核對途中失去所有店內角色，`test_view_is_refused_without_any_store_role` | 失敗，當時的函式沒有這項參數，不算行為重現 | 通過，拒絕檢視 |
+
+- 前端的識別檢查沒有放寬。Node 案例確認回應的工作與開啟的不同時仍是 `INVALID_DECISION`。「訂位送出被拒後重讀與從清單重開」這一筆
+  在基準就通過，因為錯在伺服器回傳的工作。
+- 前端只加一項：清單回報 `unavailable` 時顯示筆數，不說目前沒有待辦。
+- 訂位的商家入口原本先核對旅客身分，撤回後開啟會是 403，畫面當成商家登入失效。現在顯示已變更。旅客入口與派送的核對不變。
+- 清單不等鎖。需求、訂單或付款有變但決策本身相符時，清單仍列原來的原因，開啟後才顯示已變更。
+
+| 執行 | 基準 `ccceef7f` | 修正版 `24f9982a` |
+| --- | --- | --- |
+| Repository validation | [52059123739](https://github.com/ajoe734/travel-ai-platform/actions/runs/52059123739)，失敗 | [52061131548](https://github.com/ajoe734/travel-ai-platform/actions/runs/52061131548)，成功 |
+| 資料庫測試 | 通過 1561、失敗 37 | 通過 1598、失敗 0 |
+| 其他 pytest | 通過 7747、失敗 3 | 通過 7750、失敗 0 |
+| 瀏覽器 | [52059123509](https://github.com/ajoe734/travel-ai-platform/actions/runs/52059123509)，失敗 | [52061131445](https://github.com/ajoe734/travel-ai-platform/actions/runs/52061131445)，成功 |
+| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 99、失敗 3、略過 0 | 通過 102、失敗 0、略過 0 |
+| 實際檢出的合併版 | `7ca5a2ceccf3af228e0b8fab7afce0fa4f72d4fb` | `fb5d489973dd50248a2bca114819f0a68b169db3` |
+
+- 三種瀏覽器在基準都停在換工作的那一輪，缺少同意紀錄的一輪沒有執行到。後者在基準的行為以資料庫案例為準。
+- 基準其他 pytest 的 3 筆是新增的兩個單元案例與 `workbench_decisions` 這套 Node 測試，前兩筆只因函式還沒有新參數而失敗。
+- 交審的候選只在 `24f9982a` 之後加入本節，執行編號列在 [PR #544](https://github.com/ajoe734/travel-ai-platform/pull/544)。
+
+### 第五次退修：候選 `15afddb0`（Codex）
+
+基準 `304e917f8d980a7dc8b58920a85aa73d2c09a5b3` 只加測試，產品碼與被退的候選 `15afddb035176480d4b3c8cb86b04560e5fce578` 相同。
+資料庫案例都在 `test_decisions_http.py`，經正式 HTTP 入口送出。
+
+- **報價換版。** `BookingAuthority` 供商家使用時，內容改取自旅客按下同意時的那一版，以當時的確認紀錄核對版本與雜湊。
+  是否仍是目前版本另由 `consented()` 核對。那一版對不上紀錄時為 409 `VERSION_CONFLICT`，說明無法核對。屬於別人時仍是 403。
+- **已處理的決策。** `decisions.view` 先核對決策是否屬於這份報價或試算，再看狀態。不屬於時一律為 `CHANGED`，不帶選項、所選項目與決定人。
+  是否仍可執行只在待決定時核對。前端也只在已同意、已拒絕或已撤回時顯示決定內容。
+- **資格到期。** 取得授權鎖之後與投影最後都重新核對資格。資料庫的據點限制拒絕寫入時，`member_tx` 重新開啟交易核對：
+  資格已失效為 403，資格仍在就照原樣拋出，不會蓋掉資料庫授權設定錯誤。
+
+修正版在本機只跑過不需資料庫與瀏覽器的測試。資料庫與瀏覽器的結果以交審候選為準，列在
+[PR #544](https://github.com/ajoe734/travel-ai-platform/pull/544)，寫入本節時尚未執行。
+
+| 退修項目 | 測試 | 基準 | 修正版應有的結果 |
+| --- | --- | --- | --- |
+| 1. 開卡後報價換版 | `test_card_opened_before_the_quote_was_reissued_keeps_the_consented_quote` 6 筆：內容相同、金額、工作、內容、旅客、類型 | 4 筆失敗。金額顯示成未同意的那一版，工作與旅客不同時為 403，內容不同時為 `KeyError`。內容相同與類型不同時通過 | 舊卡 409，重讀為 `CHANGED`，金額與內容仍是旅客同意的那一版，沒有確認也沒有寫入。另一筆退款照常完成 |
+| 1. 報價改指同案另一筆訂位 | `test_quote_moved_to_another_booking_does_not_block_that_booking` | 失敗，403 | 原訂位為 `CHANGED`、409，另一筆照常核准 |
+| 1. 旅客同意的那一版無法核對 | `test_unverifiable_quote_is_named_without_blocking_the_rest` 3 筆：內容、改寫、缺少確認紀錄 | 3 筆失敗。內容不同時為 `KeyError`，另兩筆只說已變更 | 送出與重讀都是 409 並說明無法核對。清單計入 `unavailable`，另一筆照常完成 |
+| 1. 真正的越權 | `test_quote_consented_by_someone_else_is_still_refused` | 通過 | 仍是 403 |
+| 2. 已處理的決策不屬於原內容 | `test_decided_refund_of_another_version_is_not_shown_as_the_original` 8 筆、`test_approved_booking_of_another_version_is_not_shown_as_the_original` 4 筆 | 12 筆都失敗，顯示不屬於原內容的決定與決定人 | `CHANGED`，沒有選項、所選項目、決定人與確認。舊卡 409，旅客不能接續，沒有退款或派送 |
+| 2 的畫面與 1 的畫面 | STATE-01：第二版另外取得同意後重讀，以及訂位報價換成不同金額 | 三種瀏覽器都失敗，仍顯示「已同意」。停在這一步，報價換版的一輪沒有執行到 | 顯示「內容已變更」，沒有決定內容與下一步，金額仍是 3600 |
+| 3. 等鎖期間資格到期 | `test_membership_expiring_while_waiting_for_a_lock_is_refused` 13 筆，退款與訂位分別等預算、案件、決策列與授權鎖 | 13 筆都失敗。6 筆 `TypeError`，3 筆 `InsufficientPrivilege`，4 筆 404 | 403，回應不含受限內容，沒有確認或決定寫入。恢復資格後同一張卡仍可決定 |
+
+`test_database_refusal_is_a_lost_membership_only_when_it_is_gone` 是修正時加入的單元案例，基準沒有。
+
+| 執行 | 基準 `304e917f` |
+| --- | --- |
+| Repository validation | [52069677373](https://github.com/ajoe734/travel-ai-platform/actions/runs/52069677373)，失敗 |
+| 資料庫測試 | 通過 1625、失敗 33 |
+| 其他 pytest | 通過 7807、失敗 17 |
+| 瀏覽器 | [52069677385](https://github.com/ajoe734/travel-ai-platform/actions/runs/52069677385)，失敗 |
+| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 99、失敗 3、略過 0 |
+| 實際檢出的合併版 | `0b1fee75d135fef1e9f20857483094f3bd0f820c`，由 `304e917f` 與 dev `80612611` 合併 |
+
+- 資料庫的 33 筆失敗就是上表各列的合計，沒有其他失敗。
+- 其他 pytest 的 17 筆不算行為重現。16 筆是單元案例使用了基準沒有的參數。1 筆是 `workbench_decisions` 的案例數由 12 增為 14，
+  基準的登記數還沒更新。
+
+### 驗收對照
+
+| 驗收項 | 證據 | 結果 |
+| --- | --- | --- |
+| 手機寬度看原因與證據摘要，完成兩種決定，附修正前後 | RWD-320、RWD-390、TOUCH-FLOW、FLOW-01 與上列各表 | 通過 |
+| 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_refund_decision_must_still_belong_to_the_preview`、`test_refund_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_booking_decision_must_still_belong_to_the_confirmed_quote`、`test_booking_needs_the_original_traveler_consent`、`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_unusable_recorded_revision_requires_new_quote`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide`、`test_one_mismatched_version_leaves_the_rest_of_the_list_usable`、`test_store_role_limits_who_decides_not_what_is_shown`、`test_revoked_traveler_identity_is_shown_as_changed` | 通過。第五次退修的案例見該節，結果列在 PR |
+| 重複送出只受理一次 | TOUCH-FLOW、CUT-REPLY、NEG-01、NEG-05。`test_parallel_submissions_accept_only_one`、`test_decision_is_recorded_once_and_replay_returns_the_same_receipt` | 通過 |
+| 鍵盤、縮放與無音訊，三種瀏覽器 | KB-01、ZOOM-100、200、400、AUDIO-03 | 通過 |
+| 沿用既有核准流程 | 上節。`test_approved_refund_still_needs_the_traveler_and_runs_once`、`test_withdrawn_authority_stops_the_refund_after_traveler_consent`、`test_automatic_refund_keeps_the_original_flow` | 通過 |
+| 同一候選的 CI 與獨立審查 | PR | 交審後執行 |
+
+### 模擬與未執行的範圍
+
+| 範圍 | 狀態 |
+| --- | --- |
+| 正式 `Application`、核准與售後服務、migration 與 PostgreSQL 16 | 已執行，資料庫是拋棄式 |
+| 供應商、收款與退款 | 合成，沒有真實付款、退款或訂位 |
+| 期限經過、撤權與角色異動 | 由管理連線改寫紀錄模擬 |
+| 手機寬度、觸控與縮放 | 瀏覽器模擬，不是實體手機 |
+| 實體手機、輔助科技、真實渠道、正式環境與 Google 設計審查 | **未執行**，由原卡 `VOICE-E2E-TRAVEL-01` 驗收。本節不得登錄為 V1-AT-047 或 V1-AT-060 |
+
+### 仍存在的限制
+
+- 退款要超出自動上限才需要決定。隔離環境須以 `FV1_DEV_REFUND_LIMIT` 調低上限，實機測試前 serve 與 tick 都要設定同一個值。
+- 沒有組裝案件服務的入口，清單顯示尚未接通，不會顯示成沒有待辦。DEV-70 的 `phone-acceptance` 也沒有組裝，
+  因此實體手機目前**還不能**用它驗證訂位與退款決定，須先在該入口接上案件服務與待決定的合成資料。
+- 金額以最小單位顯示，與既有畫面相同，沒有換算。
 
 ## 重點原位置與誤登出（DEV-66）
 
