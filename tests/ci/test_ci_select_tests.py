@@ -1289,10 +1289,17 @@ def test_module_with_the_same_name_in_another_directory_selects_the_reader(repo,
     assert "test_reader.py" in repo.chosen(changed)
 
 
-def test_module_loaded_from_the_working_directory_is_followed(repo):
-    """cwd 裡的程式不只會被讀取，還會執行，它用到的檔案也要追。"""
+@pytest.mark.parametrize("body", [
+    'subprocess.run([sys.executable, "-c", "import page"], cwd="scripts", check=True)',
+    'subprocess.run(["env", "-C", "scripts", "python3", "-m", "page"], check=True)',
+])
+@pytest.mark.parametrize("twin", [{}, {"page.py": "TEXT = ''\n"}])
+def test_module_loaded_from_the_working_directory_is_followed(repo, body, twin):
+    """工作目錄裡的程式不只會被讀取，還會執行，它用到的檔案也要追，根目錄有同名模組時也一樣。"""
+    for path, text in twin.items():
+        repo.write(path, text)
     repo.write("scripts/page.py", "from pathlib import Path\nTEXT = (Path(__file__).parents[1] / 'docs/guide.md').read_text()\n")
-    reader(repo, 'subprocess.run([sys.executable, "-c", "import page"], cwd="scripts", check=True)')
+    reader(repo, body)
     assert repo.chosen("docs/guide.md") == {"test_reader.py"}
 
 
