@@ -169,12 +169,12 @@ worker 送出前都使用這個函式。
 
 | 情境 | 基準 | 修正版 |
 | --- | --- | --- |
-| 內容相同的第二版，`test_same_content_second_version_is_decided_once[booking]` | 失敗。舊卡已拒絕，重開後四個送出都是 409 `AUTHORIZATION_STALE` | 待 hosted 結果 |
-| 第二版有一處不符，`test_booking_decision_must_still_belong_to_the_confirmed_quote` 8 筆 | 8 筆失敗。7 筆仍顯示可決定並給確認，類型不符時伺服器出錯 | 待 hosted 結果 |
-| 旅客同意不符，`test_booking_needs_the_original_traveler_consent` 3 筆 | 3 筆失敗。報價換版時核准成立。同意紀錄不符時送出為 403，沒有顯示 `CHANGED` | 待 hosted 結果 |
-| 等鎖跨過期限，`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused` 3 筆 | 3 筆失敗。等案件鎖或決策列的鎖後核准都成立，開啟畫面仍給確認 | 待 hosted 結果 |
-| 過期、需求變更或沒有店長權限時仍給確認，`test_expired_or_changed_content_is_refused_and_shown[booking-*]`、`test_revoked_or_unauthorized_actor_cannot_decide[booking]` | 3 筆失敗，送出仍會拒絕 | 待 hosted 結果 |
-| 畫面，STATE-01 與 TOUCH-FLOW | 三種瀏覽器都失敗，第二版送出後仍顯示「等待決定」 | 待 hosted 結果 |
+| 內容相同的第二版，`test_same_content_second_version_is_decided_once[booking]` | 失敗。舊卡已拒絕，重開後四個送出都是 409 `AUTHORIZATION_STALE` | 通過。舊卡 409，重開後四個送出只成立一筆，批准記在第二版 |
+| 第二版有一處不符，`test_booking_decision_must_still_belong_to_the_confirmed_quote` 8 筆 | 8 筆失敗。7 筆仍顯示可決定並給確認，類型不符時伺服器出錯 | 7 筆通過。類型不符的 1 筆由測試錯誤造成失敗，見下方說明 |
+| 旅客同意不符，`test_booking_needs_the_original_traveler_consent` 3 筆 | 3 筆失敗。報價換版時核准成立。同意紀錄不符時送出為 403，沒有顯示 `CHANGED` | 3 筆通過 |
+| 等鎖跨過期限，`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused` 3 筆 | 3 筆失敗。等案件鎖或決策列的鎖後核准都成立，開啟畫面仍給確認 | 3 筆通過 |
+| 過期、需求變更或沒有店長權限時仍給確認，`test_expired_or_changed_content_is_refused_and_shown[booking-*]`、`test_revoked_or_unauthorized_actor_cannot_decide[booking]` | 3 筆失敗，送出仍會拒絕 | 3 筆通過 |
+| 畫面，STATE-01 與 TOUCH-FLOW | 三種瀏覽器都失敗，第二版送出後仍顯示「等待決定」 | 三種瀏覽器都通過，第二版核准一次並建立一筆訂位任務 |
 
 第一次退修節原本寫訂位沒有等鎖缺口，並不正確。上表的等鎖案例在基準可以核准成立，已更正該節並一併修正。
 
@@ -183,15 +183,23 @@ worker 送出前都使用這個函式。
 
 | 執行 | 基準 `e50b58e3` | 修正版 `2169531a` |
 | --- | --- | --- |
-| Repository validation | [52021472489](https://github.com/ajoe734/travel-ai-platform/actions/runs/52021472489)，失敗 | [52040070504](https://github.com/ajoe734/travel-ai-platform/actions/runs/52040070504)，待結果 |
-| 資料庫測試 | 通過 1563、失敗 19 | 待結果 |
-| 其他 pytest | 通過 7702、失敗 0 | 待結果 |
-| 瀏覽器 | [52021472498](https://github.com/ajoe734/travel-ai-platform/actions/runs/52021472498)，失敗 | [52040070488](https://github.com/ajoe734/travel-ai-platform/actions/runs/52040070488)，待結果 |
-| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 | 待結果 |
-| 正式 API 102 筆 | 通過 96、失敗 6、略過 0 | 待結果 |
+| Repository validation | [52021472489](https://github.com/ajoe734/travel-ai-platform/actions/runs/52021472489)，失敗 | [52040070504](https://github.com/ajoe734/travel-ai-platform/actions/runs/52040070504)，失敗，7 筆的原因見下方 |
+| 資料庫測試 | 通過 1563、失敗 19 | 通過 1575、失敗 7 |
+| 其他 pytest | 通過 7702、失敗 0 | 通過 7746、失敗 0 |
+| 瀏覽器 | [52021472498](https://github.com/ajoe734/travel-ai-platform/actions/runs/52021472498)，失敗 | [52040070488](https://github.com/ajoe734/travel-ai-platform/actions/runs/52040070488)，成功 |
+| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 96、失敗 6、略過 0 | 通過 102、失敗 0、略過 0 |
 
-`tests/db/full_v1_booking/test_demand_revision.py` 的 `test_unusable_recorded_revision_requires_new_quote`，approve 與 dispatch 階段共 6 筆，
-假設需求版本不可用時商家仍拿得到確認，與本節的規則相反，預期在修正版失敗。該檔不在本卡範圍，須由 Supervisor 核定後調整。
+兩次執行測的都是 PR 合併結果。修正版的實際檢出 SHA 是 `948fcff558607aa3f360544d28d0162a94e5b4e9`。
+
+修正版資料庫測試的 7 筆失敗：
+
+- `test_booking_decision_must_still_belong_to_the_confirmed_quote[type]` 1 筆是測試錯誤。`CHANGED`、不給確認、409 與沒有寫入都已核對成立，
+  失敗的是最後確認第二版仍待決定的檢查。`facts()` 只列訂位與退款決策，讀不到改了類型的第二版。
+  現在依識別直接查兩個版本，**尚待下一次 hosted 執行確認**。
+- `tests/db/full_v1_booking/test_demand_revision.py` 的 `test_unusable_recorded_revision_requires_new_quote` 6 筆，approve 與 dispatch
+  階段各 3 筆，都是 `KeyError: 'nonce'`。測試假設需求版本不可用時商家仍拿得到確認，與本節的規則相反。
+  該檔不在本卡範圍，**須由 Supervisor 核定後調整，未改前不能交審**。
 
 ### 驗收對照
 

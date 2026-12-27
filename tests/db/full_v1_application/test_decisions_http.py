@@ -208,7 +208,11 @@ def test_booking_decision_must_still_belong_to_the_confirmed_quote(shop, change)
     # 確認由正式 repository 另外簽發，內容也照目前版本填寫，擋下送出的只剩綁定核對。
     status, result = case.send(dict(shown, nonce=nonce))
     assert status == 409, result
-    assert shop.facts() == before and before["decisions"][-1][2:] == ["PENDING", None]
+    assert shop.facts() == before
+    # facts() 只列訂位與退款的決策，類型不符的第二版不在其中，因此依識別直接查。
+    assert shop.rows("""SELECT revision,status,selected_option_id FROM decision_request
+        WHERE tenant_id=%s AND id::text=%s ORDER BY revision""", card["id"]) == [
+            (1, "SUPERSEDED", None), (2, "PENDING", None)]
     assert shop.dispatch() == shop.supplier_writes() == 0
 
 
