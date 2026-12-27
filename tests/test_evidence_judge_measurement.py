@@ -609,7 +609,9 @@ def test_each_revision_is_checked_by_its_own_protocol(runner):
     for path, new, old in (
             (measurement.KNOWLEDGE_SOURCE, 'verdict.status in ("FOUND", "CONFLICT")', 'verdict.status == "FOUND"'),
             (measurement.JUDGE_SOURCE, '["FOUND", "CONFLICT"]', '["FOUND"]'),
-            (measurement.JUDGE_SOURCE, '["NO_ANSWER", "UNKNOWN"]', '["NO_ANSWER", "CONFLICT", "UNKNOWN"]')):
+            (measurement.JUDGE_SOURCE, '["NO_ANSWER", "UNKNOWN"]', '["NO_ANSWER", "CONFLICT", "UNKNOWN"]'),
+            (measurement.JUDGE_SOURCE, ' and len(whole["supports"]) > 1', ''),
+            (measurement.JUDGE_SOURCE, '"CONFLICT", tuple(whole["supports"])', '"CONFLICT"')):
         source = runner.changed.get((measurement.BASELINE, path)) or (live.ROOT / path).read_bytes()
         assert source.count(new.encode()) == 1
         runner.changed[measurement.BASELINE, path] = source.replace(new.encode(), old.encode())
