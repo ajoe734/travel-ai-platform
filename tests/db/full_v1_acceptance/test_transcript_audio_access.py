@@ -1,14 +1,19 @@
-"""FV1-ACCEPT-CROSS / UCV-AT-009，開發卡 FV1-ACCEPT-CROSS-DEV-4、FV1-ACCEPT-CROSS-DEV-12。
+"""FV1-ACCEPT-CROSS / UCV-AT-009，開發卡 FV1-ACCEPT-CROSS-DEV-4、FV1-ACCEPT-CROSS-DEV-12、
+FV1-UI-THREAD-CONTENT-DEV（父卡 FV1-UI-THREAD-CONTENT）。
 
 正式 migration 與 app_role 由 tests/db/conftest.py 提供。VOICE session（含
 recording_status／recording_policy）、voice_turn 與 TRANSCRIPT 事件皆為正式
-repository 寫入，經新連線重讀後才用於核對 tenant_id 與事件內容。目前正式 schema
-未有專屬的錄音同意或音檔儲存表（db/migrations 無 consent_ref／audio_ref 欄位，
-對齊 docs/sd/voice-gateway-boundary.md 的 UCV-AT-009 現況：僅離線契約／loopback
-驗證，尚未接通真實供應商媒體），因此 RecordingAccess 的
-recording_consent_ref／audio_ref／allowed_purposes／expires_at 為明確標示的
-合成授權輸入；recording_status 與 recording_policy 一律取自重讀的 voice_session
-列，不自行填造正式收據。
+repository 寫入，經新連線重讀後才用於核對 tenant_id 與事件內容。
+
+- 投影層（timeline_projection.RecordingAccess）：保留既有離線契約／loopback
+  工作台音檔分權驗證。RecordingAccess 的 recording_consent_ref／audio_ref／
+  allowed_purposes／expires_at 為明確標示的合成授權輸入；recording_status 與
+  recording_policy 一律取自重讀的 voice_session 列。
+- 受管內容層（0017_conversation_content + conversation_content_repository +
+  services.conversations.content_access）：以真實 PG app_role 驗證
+  resolve_content_key 由受管事件定位 ContentKey，並沿用 store_transaction、
+  store_content、read_text、play_audio 驗證文字與可解碼合成 WAV 的獨立授權、
+  用途、撤回、逾期、缺檔及成員撤權。政策核發／撤回僅由管理連線提供治具列。
 
 參照：
 - tests/db/full_v1_schema/test_thread.py::test_rebuild_and_revoke
@@ -16,37 +21,54 @@ recording_consent_ref／audio_ref／allowed_purposes／expires_at 為明確標�
 - tests/db/full_v1_conversations/test_inbound_receipt.py::
   test_shared_projection_orders_late_voice_and_quarantines_changed_capture
   （晚到逐字稿、DUPLICATE／CONFLICT 重播語意）
+- tests/db/full_v1_conversations/test_conversation_content_access.py
+  （0017 受管內容 RLS 既有回歸）
 - tests/full_v1/workbench/test_timeline_projection.py::
   test_transcript_visible_recording_access_matrix（同一分權矩陣的離線版本）
 - tests/db/full_v1_acceptance/test_transfer_timeline_evidence.py（本卡沿用的
   PG 持久化 + 新連線重讀 + project_workbench_timeline 驗收寫法）
 
-本檔只新增上列既有流程涵蓋範圍內的 PG 驗證，不代行真實電話、正式音檔儲存或供應商
-同意收據的外部驗收；那些項目仍留在原卡 FV1-ACCEPT-CROSS。沒有 PG 可用時由
+本檔只新增上列既有流程涵蓋範圍內的 PG 驗證，不代行工作台 HTTP／瀏覽器、
+真實電話、正式音檔儲存或供應商同意收據的外部驗收；那些項目仍留在原卡
+FV1-UI-THREAD-CONTENT 與 FV1-ACCEPT-CROSS。沒有 PG 可用時由
 tests/db/conftest.py 的既有機制整批 skip，不在本檔另建略過清單。
 """
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import datetime, timezone
+from hashlib import sha256
+import io
+import math
+import struct
+import wave
+
+import psycopg
 import pytest
 
-from db.repository import conversation_repository as repo, db, full_v1, voice_repository
+from db.repository import case_repository, conversation_repository as repo, db, full_v1, voice_repository
+from db.repository.conversation_content_repository import ContentKey, resolve_content_key, store_content
+from services.conversations.content_access import play_audio, read_text
 from services.conversations.timeline_projection import (
     RecordingAccess,
     TimelineAccessError,
     ViewerAccess,
     project_workbench_timeline,
 )
-from tests.db.full_v1_schema.test_thread import inbound, ref, stores, uid
+from tests.db.full_v1_schema.test_thread import inbound, ref, room, stores, uid
 
 RECORDING_POLICY = {"recording": True, "notice_version": "2026-12-v1"}
+MANAGED_PURPOSE = "QUALITY_AUDIT"
+RETAIN_END = datetime(2099, 1, 1, tzinfo=timezone.utc)
 
 
-def _voice_room(conn, x, thread):
+def _voice_room(conn, x, thread, *, case_id=None):
     """建立已完成同意通知並正在錄音的 VOICE session，不沿用 room() 的空白政策。"""
+    target_case = case_id or x["case"]
     sid, account, conversation = uid(), uid(), uid()
     conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,%s)", (x["store"], account, uid(), "VOICE"))
     voice_repository.create_session(
-        conn, tenant_id=x["store"], session_id=sid, case_id=x["case"], transport="WEBRTC",
+        conn, tenant_id=x["store"], session_id=sid, case_id=target_case, transport="WEBRTC",
         provider_session_ref=sid, recording_policy=RECORDING_POLICY,
         recording_status="NOT_REQUESTED", case_owner_revision=0,
     )
@@ -55,18 +77,19 @@ def _voice_room(conn, x, thread):
     voice_repository.set_recording_status(conn, tenant_id=x["store"], session_id=sid, status="RECORDING")
     repo.register_session(
         conn, thread_id=thread, conversation_id=conversation, session_id=sid, account_id=account,
-        channel="VOICE", external_ref=conversation, provider_ref=sid, case_ids=[x["case"]],
-        session_case=x["case"],
+        channel="VOICE", external_ref=conversation, provider_ref=sid, case_ids=[target_case],
+        session_case=target_case,
     )
     return sid, account, conversation
 
 
-def _persist_transcripts(conn, x, thread, *, count=1):
+def _persist_transcripts(conn, x, thread, *, count=1, content_hashes=None, content_refs=None, case_id=None):
     """正式寫入 VOICE session 及 count 筆 voice_turn／TRANSCRIPT 事件；同一會話多筆事件各自
     對應不同 turn、event_id 與 content_ref（inbound() 每次呼叫都重新產生）。回傳依寫入順序
     排列的可重讀鍵值列表。
     """
-    sid, account, conversation = _voice_room(conn, x, thread)
+    target_case = case_id or x["case"]
+    sid, account, conversation = _voice_room(conn, x, thread, case_id=target_case)
     persisted = []
     for n in range(1, count + 1):
         turn_id = uid()
@@ -81,6 +104,12 @@ def _persist_transcripts(conn, x, thread, *, count=1):
                 start_ms=(n - 1) * 1200, end_ms=n * 1200, confidence=0.91, language="zh-TW",
             ),
         )
+        if case_id is not None:
+            event["case"] = ref(x, target_case)
+        if content_hashes is not None:
+            event["content_hash"] = content_hashes[n - 1]
+        if content_refs is not None:
+            event["content_ref"] = ref(x, content_refs[n - 1])
         args = dict(thread_id=thread, account_id=account, expected_revision=n - 1, event=event)
         assert repo.append_event(conn, **args) == "CREATED"
         assert repo.append_event(conn, **args) == "DUPLICATE"
@@ -563,3 +592,441 @@ def test_shared_audio_revocation_blocks_both_transcripts_and_distinct_audio_rema
             "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
             (tenant_id, thread),
         ).fetchone() == (2,)
+
+
+def _synthetic_wav(*, frequency_hz=440.0, duration_ms=100, sample_rate=8000) -> bytes:
+    """建立可實際解碼的單聲道 16-bit PCM RIFF/WAVE 合成音訊。"""
+    frame_count = max(1, int(sample_rate * duration_ms / 1000))
+    amplitude = 12000
+    samples = (
+        int(amplitude * math.sin(2.0 * math.pi * frequency_hz * i / sample_rate))
+        for i in range(frame_count)
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(struct.pack(f"<{frame_count}h", *samples))
+    return buf.getvalue()
+
+
+def _decode_and_verify_wav(raw: bytes) -> dict:
+    """實際解碼 WAV 並驗證 RIFF/WAVE 標頭、音框數與非靜音振幅。"""
+    assert isinstance(raw, bytes)
+    assert raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+    with wave.open(io.BytesIO(raw), "rb") as wav:
+        channels = wav.getnchannels()
+        sampwidth = wav.getsampwidth()
+        framerate = wav.getframerate()
+        comptype = wav.getcomptype()
+        nframes = wav.getnframes()
+        frames = wav.readframes(nframes)
+    assert channels == 1
+    assert sampwidth == 2
+    assert framerate == 8000
+    assert comptype == "NONE"
+    assert nframes > 0
+    assert len(frames) == nframes * channels * sampwidth
+    samples = struct.unpack(f"<{nframes}h", frames)
+    peak = max(abs(s) for s in samples)
+    assert peak > 1000
+    return dict(channels=channels, sampwidth=sampwidth, framerate=framerate, nframes=nframes, peak=peak)
+
+
+def _grant_content(
+    admin,
+    key: ContentKey,
+    *,
+    sequence: int,
+    actor_id: str,
+    kind: str,
+    payload: bytes,
+    purpose: str = MANAGED_PURPOSE,
+    consent_issued_sql: str = "now() - interval '1 day'",
+    consent_expires_sql: str = "'2099-01-01T00:00:00Z'::timestamptz",
+    grant_valid_from_sql: str = "now() - interval '1 minute'",
+    grant_valid_until_sql: str = "'2099-01-01T00:00:00Z'::timestamptz",
+) -> str:
+    """僅由管理連線核發合成同意與事件級授權治具列，target_revision 對齊事件序號。"""
+    consent = uid()
+    admin.execute(
+        f"""
+        INSERT INTO customer_consent
+          (tenant_id,id,case_id,subject,target_type,target_id,target_revision,target_hash,
+           purpose,confirmation_nonce_id,evidence_ref,issued_at,expires_at)
+        VALUES (%s,%s,%s,'{{"fixture":true}}',%s,%s,%s,%s,%s,%s,'synthetic',{consent_issued_sql},{consent_expires_sql})
+        """,
+        (key.tenant_id, consent, key.case_id, "CONVERSATION_" + kind, key.event_id,
+         sequence, sha256(payload).hexdigest(), purpose, uid()),
+    )
+    admin.execute(
+        f"""
+        INSERT INTO conversation_content_grant
+          (tenant_id,event_id,kind,actor_id,consent_id,valid_from,valid_until)
+        VALUES (%s,%s,%s,%s,%s,{grant_valid_from_sql},{grant_valid_until_sql})
+        """,
+        (key.tenant_id, key.event_id, kind, actor_id, consent),
+    )
+    return consent
+
+
+def _enroll_member(admin, *, tenant_id: str, template_actor_id: str) -> str:
+    """於同一據點新增另一位店內成員（沿用既有 login_role）。"""
+    new_actor = uid()
+    admin.execute(
+        """INSERT INTO store_membership (tenant_id,actor_id,login_role)
+           SELECT tenant_id,%s,login_role FROM store_membership
+           WHERE tenant_id=%s AND actor_id=%s""",
+        (new_actor, tenant_id, template_actor_id),
+    )
+    return new_actor
+
+
+def test_resolve_content_key_from_managed_event_enforces_scope_and_binding(
+    conn, stores, admin_database_url, app_database_url,
+):
+    """FV1-UI-THREAD-CONTENT-DEV：由已驗身的租戶、Thread 與事件定位唯一 ContentKey；
+    錯店、錯案、錯 Thread、錯 session、錯事件、不符引用或雜湊、共用引用歧義、
+    非 app_role、非 read committed 及偽造前端參數一律拒絕。
+    """
+    actor, x, other = stores
+    thread, other_thread, other_case = uid(), uid(), uid()
+    ambig_thread_1, ambig_thread_2, shared_ref = uid(), uid(), uid()
+    body = "合成逐字稿正文不應出現在投影"
+    inbound_body = "合成文字訊息正文"
+    body_hash = sha256(body.encode()).hexdigest()
+    inbound_hash = sha256(inbound_body.encode()).hexdigest()
+    now, _future, _past = _time_anchors(conn, x["store"])
+
+    with full_v1.store_transaction(conn, tenant_id=x["store"], actor_id=actor):
+        case_repository.create_case(
+            conn, tenant_id=x["store"], case_id=other_case, case_type="BOOKING",
+            demand_revision=1, current_owner={"actor_kind": "EMPLOYEE", "actor_id": actor},
+            next_step={"summary": "同店另一案"},
+        )
+        persisted = _persist_transcripts(conn, x, thread, count=1, content_hashes=[body_hash])
+        tr_event = persisted[0]["event"]
+        tr_sid = persisted[0]["sid"]
+
+        web_sid, web_account, _ = room(conn, x, "WEB", thread, [other_case])
+        web_event = dict(
+            inbound(x, web_sid, 2), channel_sequence=1, case=ref(x, other_case),
+            content_hash=inbound_hash,
+        )
+        assert repo.append_event(
+            conn, thread_id=thread, account_id=web_account, expected_revision=1, event=web_event,
+        ) == "CREATED"
+
+        _persist_transcripts(conn, x, other_thread, count=1)
+        ambig_1 = _persist_transcripts(conn, x, ambig_thread_1, count=1, content_refs=[shared_ref])[0]
+        ambig_2 = _persist_transcripts(conn, x, ambig_thread_2, count=1, content_refs=[shared_ref])[0]
+
+        history = repo._history(conn, x["store"], "MOCK", thread)
+        projection = project_workbench_timeline(
+            history, viewer=_viewer(x["store"], can_view_transcript=True),
+            environment="MOCK", now=now,
+        )
+        assert projection["events"][0]["content_ref"] == tr_event["content_ref"]
+        assert body not in repr((history, projection))
+        assert inbound_body not in repr((history, projection))
+
+    with db.connect(app_database_url) as fresh:
+        with full_v1.store_transaction(fresh, tenant_id=x["store"], actor_id=actor):
+            # 正例：TRANSCRIPT（最小參數與完整選填條件）
+            tr_key = resolve_content_key(
+                fresh, tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"],
+            )
+            assert tr_key == ContentKey(
+                tenant_id=x["store"], thread_id=thread, case_id=x["case"], session_id=tr_sid,
+                event_id=tr_event["event_id"], content_ref=tr_event["content_ref"]["id"],
+                content_hash=body_hash,
+            )
+            assert resolve_content_key(
+                fresh, tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"],
+                case_id=x["case"], session_id=tr_sid,
+                content_ref=tr_event["content_ref"]["id"], content_hash=body_hash,
+            ) == tr_key
+
+            # 正例：同一 Thread 內另一案件的 INBOUND_MESSAGE
+            web_key = resolve_content_key(
+                fresh, tenant_id=x["store"], thread_id=thread, event_id=web_event["event_id"],
+                case_id=other_case, session_id=web_sid,
+                content_ref=web_event["content_ref"]["id"], content_hash=inbound_hash,
+            )
+            assert web_key == ContentKey(
+                tenant_id=x["store"], thread_id=thread, case_id=other_case, session_id=web_sid,
+                event_id=web_event["event_id"], content_ref=web_event["content_ref"]["id"],
+                content_hash=inbound_hash,
+            )
+
+            # 負例：錯店、錯 Thread、錯案、錯 session、錯事件、不符引用或雜湊
+            negative_cases = [
+                dict(tenant_id=other["store"], thread_id=thread, event_id=tr_event["event_id"]),
+                dict(tenant_id=x["store"], thread_id=other_thread, event_id=tr_event["event_id"]),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"], case_id=other_case),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=web_event["event_id"], case_id=x["case"]),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"], session_id=uid()),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=uid()),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"], content_ref=uid()),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"], content_hash="0" * 64),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"],
+                     content_ref="https://private.invalid"),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"], content_hash="bad"),
+                dict(tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"].upper()),
+                dict(tenant_id=x["store"], thread_id="", event_id=tr_event["event_id"]),
+                # 同租戶共用 content_ref 有歧義時一律拒絕
+                dict(tenant_id=x["store"], thread_id=ambig_thread_1, event_id=ambig_1["event"]["event_id"]),
+                dict(tenant_id=x["store"], thread_id=ambig_thread_2, event_id=ambig_2["event"]["event_id"]),
+            ]
+            for kwargs in negative_cases:
+                assert resolve_content_key(fresh, **kwargs) is None, kwargs
+
+            # 負例：不接受前端自填授權、actor 或用途
+            for extra in (
+                dict(can_play_audio=True),
+                dict(can_read=True),
+                dict(actor_id=actor),
+                dict(purpose=MANAGED_PURPOSE),
+            ):
+                with pytest.raises(TypeError):
+                    resolve_content_key(
+                        fresh, tenant_id=x["store"], thread_id=thread,
+                        event_id=tr_event["event_id"], **extra,
+                    )
+
+        # 負例：切換至另一據點上下文後，原店事件完全不可見
+        with full_v1.store_transaction(fresh, tenant_id=other["store"], actor_id=actor):
+            assert resolve_content_key(
+                fresh, tenant_id=other["store"], thread_id=thread, event_id=tr_event["event_id"],
+            ) is None
+            assert resolve_content_key(
+                fresh, tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"],
+            ) is None
+
+        # 負例：repeatable read 長交易快照不得用於定位
+        with fresh.transaction():
+            fresh.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            fresh.execute("SELECT set_config('app.tenant_id', %s, true)", (x["store"],))
+            fresh.execute("SELECT set_config('app.actor_id', %s, true)", (actor,))
+            assert resolve_content_key(
+                fresh, tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"],
+            ) is None
+
+    # 負例：管理員連線（非 app_role）不得透過受管定位函式繞過角色邊界
+    with psycopg.connect(admin_database_url) as admin:
+        admin.execute("SELECT set_config('app.tenant_id', %s, true)", (x["store"],))
+        admin.execute("SELECT set_config('app.actor_id', %s, true)", (actor,))
+        assert resolve_content_key(
+            admin, tenant_id=x["store"], thread_id=thread, event_id=tr_event["event_id"],
+        ) is None
+
+
+def test_managed_transcript_and_decodable_wav_pg_authorization_matrix(
+    conn, stores, admin_database_url, app_database_url,
+):
+    """FV1-UI-THREAD-CONTENT-DEV：沿用 resolve_content_key -> store_content ->
+    read_text / play_audio，在真實 PG app_role 實測獨立文字／錄音授權、用途、
+    無音訊（缺檔）保留可讀文字、無文字權限不洩漏正文，以及可實際解碼且含有效音框的 WAV。
+    """
+    actor, x, other = stores
+    thread = uid()
+    body1 = "第一段合成逐字稿：確認入住日期"
+    body2 = "第二段合成逐字稿：無錄音檔仍可讀文字"
+    wav1 = _synthetic_wav(frequency_hz=440.0, duration_ms=100, sample_rate=8000)
+    wav_stats = _decode_and_verify_wav(wav1)
+    store = dict(tenant_id=x["store"], actor_id=actor)
+
+    with full_v1.store_transaction(conn, **store):
+        persisted = _persist_transcripts(
+            conn, x, thread, count=2,
+            content_hashes=[sha256(body1.encode()).hexdigest(), sha256(body2.encode()).hexdigest()],
+        )
+        ev1, ev2 = persisted[0]["event"], persisted[1]["event"]
+        key1 = resolve_content_key(conn, tenant_id=x["store"], thread_id=thread, event_id=ev1["event_id"])
+        key2 = resolve_content_key(conn, tenant_id=x["store"], thread_id=thread, event_id=ev2["event_id"])
+        assert key1 is not None and key2 is not None
+
+        with pytest.raises(ValueError, match="hash"):
+            store_content(conn, key1, content="雜湊不符的文字", retain_until=RETAIN_END)
+        assert store_content(conn, key1, content=body1, retain_until=RETAIN_END) is True
+        assert store_content(conn, key1, content=body1, retain_until=RETAIN_END) is False
+        assert store_content(conn, key1, content=wav1, retain_until=RETAIN_END) is True
+        assert store_content(conn, key1, content=wav1, retain_until=RETAIN_END) is False
+        # 事件 2 只寫入逐字稿文字，不寫入音訊，模擬無音訊／缺檔情境
+        assert store_content(conn, key2, content=body2, retain_until=RETAIN_END) is True
+
+    with psycopg.connect(admin_database_url, autocommit=True) as admin, db.connect(app_database_url) as fresh:
+        stranger = _enroll_member(admin, tenant_id=x["store"], template_actor_id=actor)
+        audio_only_actor = _enroll_member(admin, tenant_id=x["store"], template_actor_id=actor)
+
+        # ① 未核發任何授權：文字與音訊皆不可讀，直接 SELECT 也受 RLS 阻擋
+        with full_v1.store_transaction(fresh, **store):
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            assert read_text(fresh, key2, purpose=MANAGED_PURPOSE) is None
+            assert play_audio(fresh, key2, purpose=MANAGED_PURPOSE) is None
+            assert not fresh.execute("SELECT payload FROM conversation_content").fetchall()
+
+        # ② 僅核發事件 1 與事件 2 的 TEXT 授權
+        _grant_content(admin, key1, sequence=ev1["sequence"], actor_id=actor, kind="TEXT", payload=body1.encode())
+        _grant_content(admin, key2, sequence=ev2["sequence"], actor_id=actor, kind="TEXT", payload=body2.encode())
+        # ③ 僅核發事件 1 的 AUDIO 授權給 audio_only_actor（無 TEXT 權限）
+        _grant_content(
+            admin, key1, sequence=ev1["sequence"], actor_id=audio_only_actor, kind="AUDIO", payload=wav1,
+        )
+
+        with full_v1.store_transaction(fresh, **store):
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) == body1
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            # 無音訊（缺檔）時保留有權讀取的文字
+            assert read_text(fresh, key2, purpose=MANAGED_PURPOSE) == body2
+            assert play_audio(fresh, key2, purpose=MANAGED_PURPOSE) is None
+            # 用途不符與無效用途一律拒絕
+            assert read_text(fresh, key1, purpose="MARKETING") is None
+            assert read_text(fresh, key1, purpose=" ") is None
+            assert read_text(fresh, key1, purpose=f"{MANAGED_PURPOSE}\x00") is None
+
+        # ④ 僅有 AUDIO 授權者可解碼有效 WAV，但不得洩漏逐字稿正文
+        with full_v1.store_transaction(fresh, tenant_id=x["store"], actor_id=audio_only_actor):
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            decoded_bytes = play_audio(fresh, key1, purpose=MANAGED_PURPOSE)
+            assert decoded_bytes == wav1
+            assert _decode_and_verify_wav(decoded_bytes) == wav_stats
+            assert play_audio(fresh, key1, purpose="MARKETING") is None
+            assert play_audio(fresh, key2, purpose=MANAGED_PURPOSE) is None
+
+        # ⑤ 補發事件 1 AUDIO 授權給 actor：兩者皆可讀且 WAV 可解碼；竄改 ContentKey 任一欄位均拒絕
+        _grant_content(admin, key1, sequence=ev1["sequence"], actor_id=actor, kind="AUDIO", payload=wav1)
+        with full_v1.store_transaction(fresh, **store):
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) == body1
+            actor_wav = play_audio(fresh, key1, purpose=MANAGED_PURPOSE)
+            assert actor_wav == wav1
+            assert _decode_and_verify_wav(actor_wav) == wav_stats
+            assert play_audio(fresh, key1, purpose="OTHER") is None
+            for field in vars(key1):
+                bad_value = "0" * 64 if field == "content_hash" else uid()
+                tampered = replace(key1, **{field: bad_value})
+                assert read_text(fresh, tampered, purpose=MANAGED_PURPOSE) is None, field
+                assert play_audio(fresh, tampered, purpose=MANAGED_PURPOSE) is None, field
+
+        # ⑥ 同店無授權成員與跨據點上下文皆讀不到
+        with full_v1.store_transaction(fresh, tenant_id=x["store"], actor_id=stranger):
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) is None
+        with full_v1.store_transaction(fresh, tenant_id=other["store"], actor_id=actor):
+            assert resolve_content_key(fresh, tenant_id=x["store"], thread_id=thread, event_id=ev1["event_id"]) is None
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) is None
+
+
+def test_managed_content_rechecks_authorization_on_revocation_expiry_redaction_and_membership(
+    conn, stores, admin_database_url, app_database_url,
+):
+    """FV1-UI-THREAD-CONTENT-DEV：同一 read committed 交易內每次讀取皆取新授權快照；
+    逾期同意／逾期授權、同意撤回、授權撤回、錄音遮罩（REDACTED）、保留期限到期與
+    成員撤權皆立即生效，且文字與錄音授權軸線互不牽連。
+    """
+    actor, x, _ = stores
+    thread1, thread2 = uid(), uid()
+    body1 = "事件一逐字稿：撤回與遮罩測試"
+    body2 = "事件二逐字稿：成員撤權即時阻斷"
+    wav1 = _synthetic_wav(frequency_hz=523.25, duration_ms=120, sample_rate=8000)
+    wav2 = _synthetic_wav(frequency_hz=659.25, duration_ms=120, sample_rate=8000)
+    store = dict(tenant_id=x["store"], actor_id=actor)
+
+    with full_v1.store_transaction(conn, **store):
+        p1 = _persist_transcripts(conn, x, thread1, count=1, content_hashes=[sha256(body1.encode()).hexdigest()])[0]
+        p2 = _persist_transcripts(conn, x, thread2, count=1, content_hashes=[sha256(body2.encode()).hexdigest()])[0]
+        ev1, ev2 = p1["event"], p2["event"]
+        key1 = resolve_content_key(conn, tenant_id=x["store"], thread_id=thread1, event_id=ev1["event_id"])
+        key2 = resolve_content_key(conn, tenant_id=x["store"], thread_id=thread2, event_id=ev2["event_id"])
+        assert key1 is not None and key2 is not None
+        assert store_content(conn, key1, content=body1, retain_until=RETAIN_END) is True
+        assert store_content(conn, key1, content=wav1, retain_until=RETAIN_END) is True
+        assert store_content(conn, key2, content=body2, retain_until=RETAIN_END) is True
+        assert store_content(conn, key2, content=wav2, retain_until=RETAIN_END) is True
+
+    with psycopg.connect(admin_database_url, autocommit=True) as admin, db.connect(app_database_url) as fresh:
+        # 逾期同意與逾期授權皆不可讀取
+        _grant_content(
+            admin, key1, sequence=ev1["sequence"], actor_id=actor, kind="TEXT", payload=body1.encode(),
+            consent_expires_sql="now() - interval '1 hour'",
+        )
+        _grant_content(
+            admin, key1, sequence=ev1["sequence"], actor_id=actor, kind="AUDIO", payload=wav1,
+            grant_valid_from_sql="now() - interval '2 hours'",
+            grant_valid_until_sql="now() - interval '1 hour'",
+        )
+        with full_v1.store_transaction(fresh, **store):
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) is None
+
+        # 核發有效授權（獨立兩個會話各自驗證）
+        text_consent_1 = _grant_content(
+            admin, key1, sequence=ev1["sequence"], actor_id=actor, kind="TEXT", payload=body1.encode(),
+        )
+        audio_consent_1 = _grant_content(
+            admin, key1, sequence=ev1["sequence"], actor_id=actor, kind="AUDIO", payload=wav1,
+        )
+        _grant_content(
+            admin, key2, sequence=ev2["sequence"], actor_id=actor, kind="TEXT", payload=body2.encode(),
+        )
+        _grant_content(
+            admin, key2, sequence=ev2["sequence"], actor_id=actor, kind="AUDIO", payload=wav2,
+        )
+
+        # 全程在單一 read committed store_transaction 內驗證每次讀取都取得最新授權
+        with full_v1.store_transaction(fresh, **store):
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) == body1
+            _decode_and_verify_wav(play_audio(fresh, key1, purpose=MANAGED_PURPOSE))
+
+            # ① 撤回 TEXT 同意：文字立即拒讀，獨立的 AUDIO 仍可解碼播放
+            admin.execute(
+                "INSERT INTO conversation_consent_revocation VALUES (%s,%s,now())",
+                (key1.tenant_id, text_consent_1),
+            )
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) == wav1
+
+            # ② 補發有效 TEXT 同意並撤回 AUDIO 授權：音訊立即拒播，文字仍可讀
+            _grant_content(
+                admin, key1, sequence=ev1["sequence"], actor_id=actor, kind="TEXT", payload=body1.encode(),
+            )
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) == body1
+            admin.execute(
+                "UPDATE conversation_content_grant SET revoked_at=now() WHERE tenant_id=%s AND consent_id=%s",
+                (key1.tenant_id, audio_consent_1),
+            )
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) == body1
+
+            # ③ 補發有效 AUDIO 授權後將該會話錄音遮罩（REDACTED）：音訊立即拒播，文字仍可讀
+            _grant_content(
+                admin, key1, sequence=ev1["sequence"], actor_id=actor, kind="AUDIO", payload=wav1,
+            )
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) == wav1
+            voice_repository.set_recording_status(
+                fresh, tenant_id=key1.tenant_id, session_id=key1.session_id, status="REDACTED",
+            )
+            assert play_audio(fresh, key1, purpose=MANAGED_PURPOSE) is None
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) == body1
+
+            # ④ 文字保留期限到期：文字立即拒讀
+            admin.execute(
+                "UPDATE conversation_content SET retain_until=now() WHERE tenant_id=%s AND event_id=%s AND kind='TEXT'",
+                (key1.tenant_id, key1.event_id),
+            )
+            assert read_text(fresh, key1, purpose=MANAGED_PURPOSE) is None
+
+            # ⑤ 另一獨立會話（事件 2）在成員撤權前皆可定位與讀取；撤權後同一交易內立即全部失效
+            assert resolve_content_key(fresh, tenant_id=x["store"], thread_id=thread2, event_id=ev2["event_id"]) == key2
+            assert read_text(fresh, key2, purpose=MANAGED_PURPOSE) == body2
+            assert play_audio(fresh, key2, purpose=MANAGED_PURPOSE) == wav2
+            admin.execute(
+                "UPDATE store_membership SET revoked_at=GREATEST(granted_at, now()) WHERE tenant_id=%s AND actor_id=%s",
+                (x["store"], actor),
+            )
+            assert resolve_content_key(fresh, tenant_id=x["store"], thread_id=thread2, event_id=ev2["event_id"]) is None
+            assert read_text(fresh, key2, purpose=MANAGED_PURPOSE) is None
+            assert play_audio(fresh, key2, purpose=MANAGED_PURPOSE) is None
