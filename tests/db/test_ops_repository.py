@@ -1,12 +1,52 @@
 """ENG-09 hosted-PostgreSQL verification for RLS operational projections."""
 from __future__ import annotations
 
+from datetime import timedelta
 import hashlib
 import json
+from types import SimpleNamespace
 import uuid
 
+import pytest
+
 from db.repository import approval_repository, db as repo_db, execution_repository, ops_repository, outbox_inbox_repository, publication_repository, work_repository
+from services.application import journey
 from services.authorization import canonical_json
+from services.ops.canary import ChannelFlag, UnresolvedOperations, assess_rollback_readiness, measure_unresolved
+from services.ops.recovery import incident_report
+from services.ops.telemetry import RuntimeTelemetryCounters, collect_tenant_telemetry
+from tests.db.full_v1_aftercare.test_application import approve, balance, setup as refund_setup
+from tests.db.full_v1_aftercare.test_remedy_notification_concurrency import _remedy_action
+
+__all__ = ["refund_setup"]
+
+_BACKLOG_COLUMNS = {
+    "tenant_id", "work_id", "task_id", "operation", "status", "deadline",
+    "next_run_at", "lease_until", "schedule", "due_at", "refund", "notification",
+}
+_DELIVERY_EVIDENCE_CASES = [
+    (None, "UNKNOWN"),
+    ("null", "UNKNOWN"),
+    ("{}", "UNKNOWN"),
+    ("true", "UNKNOWN"),
+    ("1", "UNKNOWN"),
+    ('"receipt"', "UNKNOWN"),
+    ('["receipt"]', "UNKNOWN"),
+    ('{"receipt":"verified"}', "DELIVERED"),
+]
+
+
+def _stopped_flag(tenant_id: str) -> ChannelFlag:
+    return ChannelFlag(tenant_id, "LINE", "MOCK", mode="STOPPED", single_owner=True, policy_version="v2")
+
+
+def _assess_rollback(tenant_id: str, unresolved: UnresolvedOperations):
+    return assess_rollback_readiness(
+        _stopped_flag(tenant_id),
+        unresolved=unresolved,
+        schema_compatible=True,
+        external_committed=False,
+    )
 
 
 def _hash(value: str) -> str:
@@ -155,3 +195,307 @@ def test_alerts_cover_each_class_and_use_tenant_scoped_ref_json(conn, tenant_a, 
     assert not isolated["overdue_reconciliation"] and not isolated["expired_execution_lease"]
     assert not isolated["authorization_blockers"] and not isolated["inbox_exceptions"] and not isolated["stuck_publications"]
     assert isolated["outbox_backlog"][0]["count"] == 0
+
+
+def _create_remedy_task(conn, tenant_id, case_factory, work_factory, payment_chain_factory,
+                        *, operation, task_status, remedy_state, mismatch=None):
+    """Create a real remedy_action + execution_task pair under the formal schema."""
+    action = _remedy_action(conn, tenant_id, case_factory, work_factory, payment_chain_factory)
+    other_work = work_factory(tenant_id, case_factory(tenant_id)) if mismatch == "work_id" else None
+    with repo_db.tenant_transaction(conn, tenant_id):
+        work_id, action_key = conn.execute(
+            "SELECT work_id::text, business_key FROM remedy_action WHERE tenant_id=%s AND id=%s",
+            (tenant_id, action),
+        ).fetchone()
+        task_key = f"other:{action_key}" if mismatch == "business_key" else action_key
+        execution_repository.create_execution_task(
+            conn, tenant_id=tenant_id, work_id=work_id, task_id=action, operation=operation,
+            kind="ACTION", business_key=task_key, request_hash=_hash(action), request_snapshot={},
+            postcondition_version="1", postcondition={"verified": True},
+        )
+        execution_repository.update_task_status(
+            conn, tenant_id=tenant_id, task_id=action, expected_revision=1, new_status=task_status,
+        )
+        if mismatch == "root_task_id":
+            assert conn.execute(
+                "UPDATE remedy_action SET state=%s, root_task_id=NULL WHERE tenant_id=%s AND id=%s",
+                (remedy_state, tenant_id, action),
+            ).rowcount == 1
+        elif mismatch == "work_id":
+            assert conn.execute(
+                "UPDATE remedy_action SET state=%s, root_task_id=%s, work_id=%s WHERE tenant_id=%s AND id=%s",
+                (remedy_state, action, other_work, tenant_id, action),
+            ).rowcount == 1
+        else:
+            assert conn.execute(
+                "UPDATE remedy_action SET state=%s, root_task_id=%s WHERE tenant_id=%s AND id=%s",
+                (remedy_state, action, tenant_id, action),
+            ).rowcount == 1
+    return action, work_id
+
+
+@pytest.mark.parametrize("refund, task_status", [("SUCCEEDED", "DONE"), ("FAILED", "FAILED")])
+def test_aftercare_refund_result_notification_evidence_and_rollback_readiness(
+    conn, tenant_a, tenant_b, refund_setup, refund, task_status,
+):
+    """Formal PG verification for missing/invalid/wrong-key aftercare result notifications."""
+    source, service, args, _ = refund_setup
+    source.replies = [refund]
+    action = service.execute(conn, **approve(conn, tenant_a, refund_setup))["id"]
+    key = "result:" + action
+    with repo_db.tenant_transaction(conn, tenant_a):
+        def check(notice: str):
+            rows = ops_repository.recovery_backlog(conn, tenant_id=tenant_a)
+            found = measure_unresolved(conn, tenant_id=tenant_a)
+            assessment = _assess_rollback(tenant_a, found)
+            if notice == "DELIVERED":
+                assert rows == []
+                assert found == UnresolvedOperations(pending=0, unknown=0, in_flight=0)
+                assert assessment.action == "ROLLBACK_READY" and assessment.blockers == ()
+                return
+            item, = rows
+            assert set(item) == _BACKLOG_COLUMNS
+            assert "evidence" not in item and "business_key" not in item
+            assert (
+                item["tenant_id"], item["work_id"], item["task_id"], item["operation"],
+                item["status"], item["refund"], item["notification"],
+            ) == (tenant_a, args["work_id"], action, "aftercare.refund", task_status, refund, notice)
+            if notice == "PENDING":
+                assert found == UnresolvedOperations(pending=1, unknown=0, in_flight=0)
+                assert assessment.action == "BLOCKED" and assessment.blockers == ("PENDING",)
+            elif notice == "FAILED":
+                assert found == UnresolvedOperations(pending=0, unknown=0, in_flight=1)
+                assert assessment.action == "BLOCKED" and assessment.blockers == ("IN_FLIGHT",)
+            else:
+                assert notice == "UNKNOWN"
+                assert found == UnresolvedOperations(pending=0, unknown=1, in_flight=0)
+                assert assessment.action == "BLOCKED" and assessment.blockers == ("UNKNOWN",)
+
+        check("PENDING")
+        assert ops_repository.recovery_backlog(conn, tenant_id=tenant_b) == []
+
+        assert conn.execute(
+            """UPDATE remedy_notification SET state='FAILED', evidence='{"error":"delivery_failed"}'::jsonb
+               WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+            (tenant_a, action, key),
+        ).rowcount == 1
+        check("FAILED")
+
+        # Fixed contract expectations covering SQL NULL, JSON null, empty object, scalars, array, and non-empty object.
+        for encoded, expected in _DELIVERY_EVIDENCE_CASES:
+            assert conn.execute(
+                """UPDATE remedy_notification SET state='DELIVERED', evidence=%s::jsonb
+                   WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+                (encoded, tenant_a, action, key),
+            ).rowcount == 1
+            check(expected)
+
+        # Mutate to wrong key while keeping the valid non-empty object evidence from the last iteration.
+        assert conn.execute(
+            """UPDATE remedy_notification SET business_key=%s
+               WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+            ("other:" + action, tenant_a, action, key),
+        ).rowcount == 1
+        check("UNKNOWN")
+        check("UNKNOWN")
+
+        # Read compatibility checks: telemetry, recovery, journey.
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0] + timedelta(seconds=1)
+        snap = collect_tenant_telemetry(
+            conn, tenant_id=tenant_a, now=now, task_ids=(), runtime=RuntimeTelemetryCounters(),
+        )
+        assert snap.operations.initial_dispatches == 1
+        assert snap.operations.additional_dispatches == 0
+        assert all(r.unreadable_reason is None for r in snap.reconciliations)
+
+        ctx = SimpleNamespace(conn=conn, tenant=tenant_a, require=lambda *roles: None)
+        r_item, = incident_report(
+            ctx, source_account=source.connector, environment="MOCK", source_kind="refund",
+        )
+        assert (
+            r_item["task_id"], r_item["status"], r_item["refund"],
+            r_item["notification"], r_item["matched_source"],
+        ) == (action, task_status, refund, "UNKNOWN", False)
+        assert "evidence" not in r_item and "business_key" not in r_item
+
+        j_item, = journey.trace(conn, tenant_a, args["work_id"])["recovery"]
+        assert (j_item["task_id"], j_item["status"], j_item["refund"], j_item["notification"]) == (
+            action, task_status, refund, "UNKNOWN",
+        )
+        assert "evidence" not in j_item and "business_key" not in j_item
+
+        assert conn.execute(
+            "SELECT count(*) FROM execution_attempt WHERE tenant_id=%s AND task_id=%s",
+            (tenant_a, action),
+        ).fetchone() == (1,)
+
+    # Verify cross-tenant RLS isolation while tenant_a's wrong-key UNKNOWN state is committed.
+    with repo_db.tenant_transaction(conn, tenant_b):
+        assert ops_repository.recovery_backlog(conn, tenant_id=tenant_b) == []
+        assert ops_repository.recovery_backlog(conn, tenant_id=tenant_a) == []
+        other_found = measure_unresolved(conn, tenant_id=tenant_b)
+        assert other_found == UnresolvedOperations(pending=0, unknown=0, in_flight=0)
+        assert _assess_rollback(tenant_b, other_found).action == "ROLLBACK_READY"
+
+    # Repair the business_key back to result:<action> with valid DELIVERED evidence and confirm blocker clears.
+    with repo_db.tenant_transaction(conn, tenant_a):
+        assert conn.execute(
+            """UPDATE remedy_notification SET business_key=%s
+               WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+            (key, tenant_a, action, "other:" + action),
+        ).rowcount == 1
+        assert ops_repository.recovery_backlog(conn, tenant_id=tenant_a) == []
+        repaired = measure_unresolved(conn, tenant_id=tenant_a)
+        assert repaired == UnresolvedOperations(pending=0, unknown=0, in_flight=0)
+        assert _assess_rollback(tenant_a, repaired).action == "ROLLBACK_READY"
+        assert journey.trace(conn, tenant_a, args["work_id"])["recovery"] == []
+
+    assert balance(conn, tenant_a, args) == (0, 60 if refund == "SUCCEEDED" else 0)
+    assert [method for method, _ in source.calls] == ["submit"]
+
+
+@pytest.mark.parametrize("operation, task_status, remedy_state, mismatch, expected_notification", [
+    ("aftercare.credit_grant", "DONE", "SUCCEEDED", None, "UNKNOWN"),
+    ("aftercare.credit_grant", "FAILED", "FAILED", None, "UNKNOWN"),
+    ("aftercare.credit_grant", "WAITING", "PENDING", None, None),
+    ("aftercare.credit_grant", "CANCELLED", "CANCELLED", None, "ABSENT"),
+    ("credit.grant", "DONE", "SUCCEEDED", None, "ABSENT"),
+    ("aftercare.credit_grant", "DONE", "SUCCEEDED", "root_task_id", "ABSENT"),
+    ("aftercare.credit_grant", "DONE", "SUCCEEDED", "work_id", "ABSENT"),
+    ("aftercare.credit_grant", "DONE", "SUCCEEDED", "business_key", "ABSENT"),
+])
+def test_absent_notice_scope_controls_and_binding_keys(
+    conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+    operation, task_status, remedy_state, mismatch, expected_notification,
+):
+    action, work_id = _create_remedy_task(
+        conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+        operation=operation, task_status=task_status, remedy_state=remedy_state, mismatch=mismatch,
+    )
+    with repo_db.tenant_transaction(conn, tenant_a):
+        rows = ops_repository.recovery_backlog(conn, tenant_id=tenant_a)
+        found = measure_unresolved(conn, tenant_id=tenant_a)
+        assessment = _assess_rollback(tenant_a, found)
+        if expected_notification == "ABSENT":
+            assert rows == []
+            assert found == UnresolvedOperations(pending=0, unknown=0, in_flight=0)
+            assert assessment.action == "ROLLBACK_READY"
+            return
+
+        item, = rows
+        assert set(item) == _BACKLOG_COLUMNS
+        assert (item["tenant_id"], item["work_id"], item["task_id"], item["operation"],
+                item["status"], item["notification"]) == (
+            tenant_a, work_id, action, operation, task_status, expected_notification,
+        )
+        if expected_notification == "UNKNOWN":
+            assert found == UnresolvedOperations(pending=0, unknown=1, in_flight=0)
+            assert assessment.action == "BLOCKED" and assessment.blockers == ("UNKNOWN",)
+            conn.execute(
+                """INSERT INTO remedy_notification
+                       (tenant_id, id, remedy_action_id, business_key, state, evidence)
+                   VALUES (%s, %s, %s, %s, 'DELIVERED', '{"receipt":"verified"}'::jsonb)""",
+                (tenant_a, str(uuid.uuid4()), action, "result:" + action),
+            )
+            assert ops_repository.recovery_backlog(conn, tenant_id=tenant_a) == []
+            repaired = measure_unresolved(conn, tenant_id=tenant_a)
+            assert repaired == UnresolvedOperations(pending=0, unknown=0, in_flight=0)
+            assert _assess_rollback(tenant_a, repaired).action == "ROLLBACK_READY"
+        else:
+            assert expected_notification is None
+            assert found == UnresolvedOperations(pending=1, unknown=0, in_flight=0)
+            assert assessment.action == "BLOCKED" and assessment.blockers == ("PENDING",)
+
+
+def test_recovery_backlog_mixed_states_and_repair_delta(
+    conn, tenant_a, case_factory, work_factory, payment_chain_factory, refund_setup,
+):
+    source, service, args, _ = refund_setup
+    source.replies = ["SUCCEEDED"]
+    refund_action = service.execute(conn, **approve(conn, tenant_a, refund_setup))["id"]
+    with repo_db.tenant_transaction(conn, tenant_a):
+        assert conn.execute(
+            """UPDATE remedy_notification SET state='DELIVERED', evidence='{}'::jsonb
+               WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+            (tenant_a, refund_action, "result:" + refund_action),
+        ).rowcount == 1
+
+    missing_failed, _ = _create_remedy_task(
+        conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+        operation="aftercare.credit_grant", task_status="FAILED", remedy_state="FAILED",
+    )
+    pending_notice, _ = _create_remedy_task(
+        conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+        operation="aftercare.credit_grant", task_status="DONE", remedy_state="SUCCEEDED",
+    )
+    failed_notice, _ = _create_remedy_task(
+        conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+        operation="aftercare.cancel", task_status="DONE", remedy_state="SUCCEEDED",
+    )
+    in_flight_aftercare, _ = _create_remedy_task(
+        conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+        operation="aftercare.credit_grant", task_status="WAITING", remedy_state="PENDING",
+    )
+    in_flight_other = _task(conn, tenant_a, work_factory(tenant_a, case_factory(tenant_a)), status="EXECUTING")
+
+    with repo_db.tenant_transaction(conn, tenant_a):
+        conn.execute(
+            """INSERT INTO remedy_notification
+                   (tenant_id, id, remedy_action_id, business_key, state, evidence)
+               VALUES (%s, %s, %s, %s, 'PENDING', '{}'::jsonb)""",
+            (tenant_a, str(uuid.uuid4()), pending_notice, "result:" + pending_notice),
+        )
+        conn.execute(
+            """INSERT INTO remedy_notification
+                   (tenant_id, id, remedy_action_id, business_key, state, evidence)
+               VALUES (%s, %s, %s, %s, 'FAILED', '{"error":"delivery_failed"}'::jsonb)""",
+            (tenant_a, str(uuid.uuid4()), failed_notice, "result:" + failed_notice),
+        )
+
+        rows = ops_repository.recovery_backlog(conn, tenant_id=tenant_a)
+        assert all(set(item) == _BACKLOG_COLUMNS and "evidence" not in item and "business_key" not in item for item in rows)
+        by_task = {item["task_id"]: (item["status"], item["refund"], item["notification"]) for item in rows}
+        assert by_task == {
+            refund_action: ("DONE", "SUCCEEDED", "UNKNOWN"),
+            missing_failed: ("FAILED", None, "UNKNOWN"),
+            pending_notice: ("DONE", None, "PENDING"),
+            failed_notice: ("DONE", None, "FAILED"),
+            in_flight_aftercare: ("WAITING", None, None),
+            in_flight_other: ("EXECUTING", None, None),
+        }
+        found = measure_unresolved(conn, tenant_id=tenant_a)
+        assert found == UnresolvedOperations(pending=2, unknown=2, in_flight=2)
+        assessment = _assess_rollback(tenant_a, found)
+        assert assessment.action == "BLOCKED" and assessment.blockers == ("PENDING", "UNKNOWN", "IN_FLIGHT")
+
+        # Repair row #1: unknown drops 2 -> 1, row #2 remains UNKNOWN.
+        assert conn.execute(
+            """UPDATE remedy_notification SET evidence='{"receipt":"verified"}'::jsonb
+               WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+            (tenant_a, refund_action, "result:" + refund_action),
+        ).rowcount == 1
+        after_first = ops_repository.recovery_backlog(conn, tenant_id=tenant_a)
+        assert refund_action not in {item["task_id"] for item in after_first}
+        assert {item["task_id"]: item["notification"] for item in after_first}[missing_failed] == "UNKNOWN"
+        found_first = measure_unresolved(conn, tenant_id=tenant_a)
+        assert found_first == UnresolvedOperations(pending=2, unknown=1, in_flight=2)
+        assert "UNKNOWN" in _assess_rollback(tenant_a, found_first).blockers
+
+        # Repair row #2: unknown drops 1 -> 0, UNKNOWN blocker clears while PENDING/IN_FLIGHT remain.
+        conn.execute(
+            """INSERT INTO remedy_notification
+                   (tenant_id, id, remedy_action_id, business_key, state, evidence)
+               VALUES (%s, %s, %s, %s, 'DELIVERED', '{"receipt":"verified"}'::jsonb)""",
+            (tenant_a, str(uuid.uuid4()), missing_failed, "result:" + missing_failed),
+        )
+        after_second = ops_repository.recovery_backlog(conn, tenant_id=tenant_a)
+        assert missing_failed not in {item["task_id"] for item in after_second}
+        found_second = measure_unresolved(conn, tenant_id=tenant_a)
+        assert found_second == UnresolvedOperations(pending=2, unknown=0, in_flight=2)
+        assessment_second = _assess_rollback(tenant_a, found_second)
+        assert assessment_second.action == "BLOCKED"
+        assert "UNKNOWN" not in assessment_second.blockers
+        assert assessment_second.blockers == ("PENDING", "IN_FLIGHT")
+
+    assert balance(conn, tenant_a, args) == (0, 60)
+    assert [method for method, _ in source.calls] == ["submit"]
