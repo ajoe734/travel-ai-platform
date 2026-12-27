@@ -39,6 +39,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -379,6 +380,20 @@ def _unsafe_root(root: Path, protected: Iterable[Path]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _PytestRepoContext:
+    pytest_of_dir: Path
+    pytest_run_dir: Path
+    run_num: int
+    latest_run_num: int
+    run_link: Path
+    case_dir: Path
+    case_prefix: str
+    case_num: int
+    latest_case_num: int
+    case_link: Path
+
+
 class Sweep:
     def __init__(
         self,
@@ -439,10 +454,10 @@ class Sweep:
             start = text.find(path, end)
         return False
 
-    def in_use(self, name: str) -> bool:
+    def in_use(self, name: str, *, fresh: bool = False) -> bool:
         """Whether a live process refers to `name`, judged on data at most 30s old."""
         taken, text = self._busy
-        if time.monotonic() - taken >= 30.0:
+        if fresh or time.monotonic() - taken >= 30.0:
             text = "\0".join([*self._process_texts(), *self._registered_worktrees()])
             self._busy = (time.monotonic(), text)
         return self.refers_to(text, name)
@@ -607,6 +622,38 @@ class Sweep:
         return self._repo_identity_cache
 
     @staticmethod
+    def _resolve_pytest_current_symlink(
+        parent: Path,
+        link_name: str,
+        expected_prefix: str,
+        min_index: int,
+        uid: int,
+    ) -> tuple[Path, int] | None:
+        """Verify a `make_numbered_dir` `<prefix>current` symlink owned by `uid`."""
+        link = parent / link_name
+        try:
+            link_info = link.lstat()
+            if not stat.S_ISLNK(link_info.st_mode) or link_info.st_uid != uid:
+                return None
+            raw_target = os.readlink(link)
+            target = (parent / raw_target).resolve(strict=False)
+            if target.parent != parent.resolve():
+                return None
+            match = re.fullmatch(re.escape(expected_prefix) + r"(\d+)", target.name)
+            if match is None or int(match.group(1)) < min_index:
+                return None
+            target_info = target.lstat()
+        except OSError:
+            return None
+        if (
+            stat.S_ISDIR(target_info.st_mode)
+            and not stat.S_ISLNK(target_info.st_mode)
+            and target_info.st_uid == uid
+        ):
+            return link, int(match.group(1))
+        return None
+
+    @staticmethod
     def _valid_pytest_current_symlink(
         parent: Path,
         link_name: str,
@@ -615,29 +662,10 @@ class Sweep:
         uid: int,
     ) -> bool:
         """Verify a `make_numbered_dir` `<prefix>current` symlink owned by `uid`."""
-        link = parent / link_name
-        try:
-            link_info = link.lstat()
-            if not stat.S_ISLNK(link_info.st_mode) or link_info.st_uid != uid:
-                return False
-            raw_target = os.readlink(link)
-            target = (parent / raw_target).resolve(strict=False)
-            if target.parent != parent.resolve():
-                return False
-            match = re.fullmatch(re.escape(expected_prefix) + r"(\d+)", target.name)
-            if match is None or int(match.group(1)) < min_index:
-                return False
-            target_info = target.lstat()
-        except OSError:
-            return False
-        return (
-            stat.S_ISDIR(target_info.st_mode)
-            and not stat.S_ISLNK(target_info.st_mode)
-            and target_info.st_uid == uid
-        )
+        return Sweep._resolve_pytest_current_symlink(parent, link_name, expected_prefix, min_index, uid) is not None
 
-    def _pytest_run_root(self, entry: Path, git_entry: Path) -> Path | None:
-        """Return the enclosing `pytest-<n>` dir when `git_entry` sits inside one.
+    def _pytest_repo_context(self, entry: Path, git_entry: Path) -> _PytestRepoContext | None:
+        """Return pytest layout & symlink provenance context for `git_entry`.
 
         Accepts only real directories owned by `self.uid` (no `.git` files, no
         symlinks anywhere between `git_entry` and `entry`) AND verifiable
@@ -697,35 +725,161 @@ class Sweep:
             return None
         if stat.S_ISLNK(pof_info.st_mode) or not stat.S_ISDIR(pof_info.st_mode) or pof_info.st_uid != self.uid:
             return None
-        if not self._valid_pytest_current_symlink(pytest_of_dir, "pytest-current", "pytest-", run_num, self.uid):
+        run_resolved = self._resolve_pytest_current_symlink(
+            pytest_of_dir, "pytest-current", "pytest-", run_num, self.uid
+        )
+        if run_resolved is None:
             return None
+        run_link, latest_run_num = run_resolved
         rel_to_run = checkout.relative_to(pytest_run_dir).parts
         if len(rel_to_run) < 1:
             return None
         case_dir_name = rel_to_run[0]
+        case_dir = pytest_run_dir / case_dir_name
         # Try candidate prefix lengths descending (handles function names ending in digits).
         for split_idx in range(min(30, len(case_dir_name) - 1), 0, -1):
             suffix = case_dir_name[split_idx:]
             prefix = case_dir_name[:split_idx]
             if suffix.isdigit() and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix):
-                if self._valid_pytest_current_symlink(
-                    pytest_run_dir, f"{prefix}current", prefix, int(suffix), self.uid
-                ):
-                    return pytest_run_dir
+                case_num = int(suffix)
+                case_resolved = self._resolve_pytest_current_symlink(
+                    pytest_run_dir, f"{prefix}current", prefix, case_num, self.uid
+                )
+                if case_resolved is not None:
+                    case_link, latest_case_num = case_resolved
+                    return _PytestRepoContext(
+                        pytest_of_dir=pytest_of_dir,
+                        pytest_run_dir=pytest_run_dir,
+                        run_num=run_num,
+                        latest_run_num=latest_run_num,
+                        run_link=run_link,
+                        case_dir=case_dir,
+                        case_prefix=prefix,
+                        case_num=case_num,
+                        latest_case_num=latest_case_num,
+                        case_link=case_link,
+                    )
         return None
+
+    def _pytest_run_root(self, entry: Path, git_entry: Path) -> Path | None:
+        ctx = self._pytest_repo_context(entry, git_entry)
+        return ctx.pytest_run_dir if ctx is not None else None
+
+    def _verify_pytest_repo_provenance(self, ctx: _PytestRepoContext, checkout: Path, git_entry: Path) -> bool:
+        """Bind an individual git repo to the enclosing pytest run/case lifecycle window."""
+        head_path = git_entry / "HEAD"
+        config_path_file = git_entry / "config"
+        objects_path = git_entry / "objects"
+        try:
+            run_link_st = ctx.run_link.lstat()
+            case_link_st = ctx.case_link.lstat()
+            case_dir_st = ctx.case_dir.lstat()
+            checkout_st = checkout.lstat()
+            git_st = git_entry.lstat()
+            head_st = head_path.lstat()
+            config_st = config_path_file.lstat()
+            objects_st = objects_path.lstat()
+            if (
+                not stat.S_ISREG(head_st.st_mode)
+                or head_st.st_uid != self.uid
+                or not stat.S_ISREG(config_st.st_mode)
+                or config_st.st_uid != self.uid
+                or not stat.S_ISDIR(objects_st.st_mode)
+                or objects_st.st_uid != self.uid
+            ):
+                return False
+            intermediate_stats: list[os.stat_result] = []
+            node = checkout.parent
+            while node != ctx.case_dir:
+                if node == node.parent or ctx.case_dir not in node.parents:
+                    return False
+                intermediate_stats.append(node.lstat())
+                node = node.parent
+        except OSError:
+            return False
+
+        core_stats = (checkout_st, git_st, head_st, config_st, objects_st)
+
+        # Check 1: Run lifecycle bound via pytest-current.
+        if ctx.run_num == ctx.latest_run_num:
+            run_start_ns = min(run_link_st.st_mtime_ns, run_link_st.st_ctime_ns)
+            if any(st.st_mtime_ns < run_start_ns or st.st_ctime_ns < run_start_ns for st in core_stats):
+                return False
+        else:
+            later_run_ns = run_link_st.st_ctime_ns
+            if case_dir_st.st_mtime_ns > later_run_ns or case_dir_st.st_ctime_ns > later_run_ns:
+                return False
+            if any(st.st_mtime_ns > later_run_ns or st.st_ctime_ns > later_run_ns for st in core_stats):
+                return False
+
+        # Check 2: Case lifecycle window via <prefix>current.
+        if ctx.case_num == ctx.latest_case_num:
+            case_start_ns = min(case_link_st.st_mtime_ns, case_link_st.st_ctime_ns)
+            if any(st.st_mtime_ns < case_start_ns or st.st_ctime_ns < case_start_ns for st in core_stats):
+                return False
+        else:
+            later_case_ns = case_link_st.st_ctime_ns
+            if case_dir_st.st_mtime_ns > later_case_ns or case_dir_st.st_ctime_ns > later_case_ns:
+                return False
+            if any(
+                st.st_mtime_ns > later_case_ns or st.st_ctime_ns > later_case_ns
+                for st in (*intermediate_stats, *core_stats)
+            ):
+                return False
+
+        # Check 3: Reject renamed / cp -a'd repo trees (ctime > mtime).
+        for st in (checkout_st, git_st, *intermediate_stats):
+            if st.st_ctime_ns != st.st_mtime_ns:
+                return False
+        return True
+
+    @staticmethod
+    def _is_internal_pytest_remote_url(value: str, checkout: Path, resolved_run_dir: Path) -> bool:
+        if not value or "://" in value:
+            return False
+        # Reject SCP-style remote syntax such as user@host:path.
+        colon = value.find(":")
+        slash = value.find("/")
+        if colon >= 0 and (slash < 0 or colon < slash):
+            return False
+        target = (checkout / value).resolve(strict=False)
+        return resolved_run_dir in target.parents
+
+    def _git_dir_has_only_owned_non_symlinks(self, git_entry: Path) -> bool:
+        pending = [git_entry]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as it:
+                    for child in it:
+                        info = child.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(info.st_mode) or info.st_uid != self.uid:
+                            return False
+                        if stat.S_ISDIR(info.st_mode):
+                            pending.append(Path(child.path))
+            except OSError:
+                return False
+        return True
 
     def is_pytest_fixture_git(self, git_entry: Path, entry: Path) -> bool:
         """True only when `git_entry` is provably an isolated pytest-created repo.
 
-        Fail-closed: any doubt (missing pytest provenance symlinks, symlinks,
+        Fail-closed: any doubt (missing pytest provenance symlinks, repo
+        timestamps outside pytest run/case lifecycle, symlinks inside `.git`,
         `.git` files, worktrees, modules, alternates, shallow/grafted/replace/
-        promisor state, remote outside the pytest run dir, config includes,
-        shared root or reachable commit with the project repo, or unreadable
-        git state) returns False.
+        promisor state, remote/insteadOf outside the pytest run dir, config
+        includes, shared root or reachable/reflog/object commit with the
+        project repo, or unreadable git state) returns False.
         """
-        pytest_run_dir = self._pytest_run_root(entry, git_entry)
-        if pytest_run_dir is None:
+        ctx = self._pytest_repo_context(entry, git_entry)
+        if ctx is None:
             return False
+        checkout = git_entry.parent
+        if not self._verify_pytest_repo_provenance(ctx, checkout, git_entry):
+            return False
+        if not self._git_dir_has_only_owned_non_symlinks(git_entry):
+            return False
+        pytest_run_dir = ctx.pytest_run_dir
         if (
             os.path.lexists(git_entry / "commondir")
             or os.path.lexists(git_entry / "shallow")
@@ -774,7 +928,6 @@ class Sweep:
                     return False
                 if any(line.strip() and not line.strip().startswith("#") for line in lines):
                     return False
-        checkout = git_entry.parent
         env = self._clean_git_env(ceiling=checkout.parent)
         try:
             rev = subprocess.run(
@@ -816,20 +969,46 @@ class Sweep:
             value = value.strip() if sep else ""
             if key in ("core.worktree", "include.path", "extensions.partialclone") or key.startswith("includeif."):
                 return False
+            if key.startswith("url.") and (key.endswith(".insteadof") or key.endswith(".pushinsteadof")):
+                return False
             if key.startswith("submodule.") and key.endswith(".url"):
                 return False
             if key.startswith("remote.") and key.endswith(".promisor"):
                 return False
             if key.startswith("remote.") and (key.endswith(".url") or key.endswith(".pushurl")):
-                if not value or "://" in value:
+                if not self._is_internal_pytest_remote_url(value, checkout, resolved_run_dir):
                     return False
-                # Reject SCP-style remote syntax such as user@host:path.
-                colon = value.find(":")
-                slash = value.find("/")
-                if colon >= 0 and (slash < 0 or colon < slash):
+        # Verify effective fetch and push URLs (covers global/system insteadOf & pushInsteadOf).
+        try:
+            remotes_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout), "remote"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if remotes_res.returncode != 0:
+            return False
+        for remote_name in (line.strip() for line in remotes_res.stdout.splitlines() if line.strip()):
+            for url_args in (
+                ["remote", "get-url", "--all", remote_name],
+                ["remote", "get-url", "--push", "--all", remote_name],
+            ):
+                try:
+                    url_res = subprocess.run(
+                        ["git", "--no-optional-locks", "-C", str(checkout), *url_args],
+                        capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+                    )
+                except (OSError, subprocess.SubprocessError):
                     return False
-                target = (checkout / value).resolve(strict=False)
-                if resolved_run_dir not in target.parents:
+                if url_res.returncode != 0:
+                    return False
+                resolved_urls = [line.strip() for line in url_res.stdout.splitlines() if line.strip()]
+                if not resolved_urls:
+                    return False
+                if any(
+                    not self._is_internal_pytest_remote_url(url, checkout, resolved_run_dir)
+                    for url in resolved_urls
+                ):
                     return False
         try:
             replace_refs = subprocess.run(
@@ -858,7 +1037,7 @@ class Sweep:
             has_head = False
         else:
             return False
-        rev_args = ["--all", "HEAD"] if has_head else ["--all"]
+        rev_args = ["--all", "--reflog", "HEAD"] if has_head else ["--all", "--reflog"]
         try:
             cand_roots_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(checkout), "rev-list", "--max-parents=0", *rev_args],
@@ -876,11 +1055,25 @@ class Sweep:
                 ["git", "--no-optional-locks", "-C", str(checkout), "rev-list", "--max-count=10001", *rev_args],
                 capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
             )
+            all_objects_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout),
+                 "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
         except (OSError, subprocess.SubprocessError):
             return False
-        if cand_commits_res.returncode != 0:
+        if cand_commits_res.returncode != 0 or all_objects_res.returncode != 0:
             return False
-        candidate_commits = [line.strip() for line in cand_commits_res.stdout.splitlines() if line.strip()]
+        commit_set: dict[str, None] = {}
+        for line in cand_commits_res.stdout.splitlines():
+            sha = line.strip()
+            if sha:
+                commit_set[sha] = None
+        for line in all_objects_res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == "commit":
+                commit_set[parts[0]] = None
+        candidate_commits = list(commit_set.keys())
         if len(candidate_commits) > 10000:
             return False
         if candidate_commits:
@@ -1063,7 +1256,7 @@ class Sweep:
                 except OSError as exc:
                     self.errors.append(f"{name}: not archived: {exc}"[:240])
                     return self.keep("archive_failed")
-        reason = "in_use" if self.in_use(name) else None
+        reason = "in_use" if self.in_use(name, fresh=True) else None
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:
             reason = "changed"

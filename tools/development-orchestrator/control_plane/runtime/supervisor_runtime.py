@@ -5,6 +5,7 @@ import argparse
 import atexit
 import hashlib
 import json
+import math
 import os
 import socket
 import random
@@ -144,9 +145,11 @@ from control_plane.infra.artifact_retention import (
 )
 from control_plane.infra.scratch_cleanup import maintain_scratch_cleanup
 from control_plane.infra.worktree_maintenance import (
+    GIB_BYTES,
     _disk_guard_path,
     _disk_guard_should_cleanup,
     _prune_worktree_archive,
+    _snapshot_free_below_min_gb,
     cleanup_inactive_worker_worktrees,
     disk_guard_settings,
     disk_usage_snapshot,
@@ -329,13 +332,16 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
 
 def _disk_guard_threshold_reason(snapshot: dict[str, Any], settings: dict[str, Any]) -> str | None:
     usage_percent = float(snapshot.get("usage_percent") or 0.0)
-    free_gb = float(snapshot.get("free_gb") or 0.0)
+    display_free_gb = float(snapshot.get("free_gb") or 0.0)
     block_percent = float(settings.get("block_dispatch_usage_percent", 85.0))
     min_free_gb = float(settings.get("min_free_gb", 5.0))
-    if usage_percent >= block_percent or free_gb < min_free_gb:
+    free_below = _snapshot_free_below_min_gb(snapshot, min_free_gb)
+    if usage_percent >= block_percent or free_below:
+        if free_below and snapshot.get("free_bytes") is not None and display_free_gb >= min_free_gb:
+            display_free_gb = math.floor((float(snapshot["free_bytes"]) / GIB_BYTES) * 100.0) / 100.0
         return (
             f"disk usage {usage_percent:.2f}% >= {block_percent:.2f}% "
-            f"or free {free_gb:.2f}GB < {min_free_gb:.2f}GB"
+            f"or free {display_free_gb:.2f}GB < {min_free_gb:.2f}GB"
         )
     return None
 
@@ -422,18 +428,25 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
         retention_result = prune_runtime_artifacts(config, state)
         if int(retention_result.get("removed") or 0) > 0:
             record["last_artifact_retention"] = retention_result
-            write_activity_log(
-                config,
-                {
-                    "type": "runtime_artifact_retention",
-                    "message": (
-                        f"Aged out {retention_result['removed']} run artifact(s), "
-                        f"freeing {retention_result['bytes'] / (1024 * 1024):.1f} MB"
-                    ),
-                    "directories": retention_result.get("directories"),
-                    "errors": retention_result.get("errors"),
-                },
-            )
+            try:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "runtime_artifact_retention",
+                        "message": (
+                            f"Aged out {retention_result['removed']} run artifact(s), "
+                            f"freeing {retention_result['bytes'] / (1024 * 1024):.1f} MB"
+                        ),
+                        "directories": retention_result.get("directories"),
+                        "errors": retention_result.get("errors"),
+                    },
+                )
+            except OSError as exc:
+                record["last_log_error"] = f"runtime_artifact_retention: {exc}"[:240]
+                console_log(
+                    f"disk guard: unable to write runtime_artifact_retention log: {exc}",
+                    quiet=SUPERVISOR_LOG_QUIET,
+                )
         release_prune = prune_stale_releases(config, disk_guard_settings(config))
         if int(release_prune.get("removed") or 0) > 0 or release_prune.get("ok") is False:
             record["last_release_prune"] = release_prune
@@ -462,8 +475,6 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
         notify_cooldown = max(1.0, float(settings.get("notification_cooldown_seconds", 300.0)))
         if (not before_blocked) or last_notified is None or (now - last_notified).total_seconds() >= notify_cooldown:
             active_workers = _active_worker_count(state)
-            record["last_notified_at"] = utc_now()
-            changed = True
             try:
                 write_activity_log(
                     config,
@@ -482,14 +493,33 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                         "active_workers": active_workers,
                     },
                 )
-            except OSError:
-                pass
+            except OSError as exc:
+                record["last_notification_error"] = f"{type(exc).__name__}: {exc}"[:240]
+                record["last_notification_failed_at"] = utc_now()
+                changed = True
+                console_log(
+                    f"disk guard: unable to write dispatch_blocked notification: {exc}",
+                    quiet=SUPERVISOR_LOG_QUIET,
+                )
+            else:
+                record["last_notified_at"] = utc_now()
+                record.pop("last_notification_error", None)
+                record.pop("last_notification_failed_at", None)
+                changed = True
     elif before_blocked:
         record.pop("blocked_since", None)
+        record.pop("last_notification_error", None)
+        record.pop("last_notification_failed_at", None)
         record.pop("last_dispatch_block_by_source", None)
         record.pop("last_dispatch_block_source", None)
         record.pop("last_dispatch_block_reason", None)
         record.pop("last_dispatch_block_log_at", None)
+        record.pop("last_dispatch_block_log_error", None)
+        for event_record in ((state.get("queue") or {}).get("events") or {}).values():
+            if isinstance(event_record, dict) and event_record.get("deferred_reason") == "disk_guard":
+                event_record.pop("last_deferred_log_at", None)
+                event_record.pop("last_deferred_log_message", None)
+                event_record.pop("last_deferred_log_error", None)
         changed = True
         try:
             write_activity_log(
@@ -507,8 +537,12 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                     "min_free_gb": min_free_gb,
                 },
             )
-        except OSError:
-            pass
+        except OSError as exc:
+            record["last_log_error"] = f"disk_guard_dispatch_resumed: {exc}"[:240]
+            console_log(
+                f"disk guard: unable to write dispatch_resumed log: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
 
     warn_percent = float(settings.get("warn_usage_percent", 80.0))
     if cleanup_result and (
@@ -542,8 +576,12 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                     "free_gb": free_gb,
                 },
             )
-        except OSError:
-            pass
+        except OSError as exc:
+            record["last_log_error"] = f"disk_guard_worktree_prune: {exc}"[:240]
+            console_log(
+                f"disk guard: unable to write worktree_prune log: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
     if dispatch_blocked or usage_percent >= warn_percent:
         console_log(
             (
@@ -658,11 +696,6 @@ def note_dispatch_blocked_by_disk_guard(config: dict[str, Any], state: dict[str,
         and (datetime.now(timezone.utc) - last_at).total_seconds() < cooldown_seconds
     ):
         return False
-    by_source[source] = {"reason": reason, "at": now}
-    # Preserve top-level fields for compatibility with existing callers/tests.
-    guard["last_dispatch_block_source"] = source
-    guard["last_dispatch_block_reason"] = reason
-    guard["last_dispatch_block_log_at"] = now
     try:
         write_activity_log(
             config,
@@ -674,8 +707,19 @@ def note_dispatch_blocked_by_disk_guard(config: dict[str, Any], state: dict[str,
                 "free_gb": guard.get("free_gb"),
             },
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        guard["last_dispatch_block_log_error"] = f"{type(exc).__name__}: {exc}"[:240]
+        console_log(
+            f"dispatch blocked by disk guard ({source}): {reason} (log write failed: {exc})",
+            quiet=SUPERVISOR_LOG_QUIET,
+        )
+        return True
+    by_source[source] = {"reason": reason, "at": now}
+    # Preserve top-level fields for compatibility with existing callers/tests.
+    guard["last_dispatch_block_source"] = source
+    guard["last_dispatch_block_reason"] = reason
+    guard["last_dispatch_block_log_at"] = now
+    guard.pop("last_dispatch_block_log_error", None)
     console_log(f"dispatch blocked by disk guard ({source}): {reason}", quiet=SUPERVISOR_LOG_QUIET)
     return True
 
@@ -691,11 +735,23 @@ def mark_dispatch_deferred_by_disk_guard(
 ) -> bool:
     reason = str((state.get("disk_guard") or {}).get("reason") or "disk guard blocked dispatch")
     now = utc_now()
-    changed = record.get("status") != "queued" or record.get("deferred_reason") != "disk_guard"
-    record["status"] = "queued"
-    record["deferred_reason"] = "disk_guard"
-    record["last_deferred_at"] = now
-    record["last_deferred_message"] = reason
+    cooldown_seconds = max(1.0, float(disk_guard_settings(config).get("notification_cooldown_seconds", 300.0)))
+    state_changed = record.get("status") != "queued" or record.get("deferred_reason") != "disk_guard"
+    if state_changed:
+        record["status"] = "queued"
+        record["deferred_reason"] = "disk_guard"
+        record["last_deferred_at"] = now
+        record["last_deferred_message"] = reason
+    prev_message = record.get("last_deferred_log_message")
+    last_logged_at = parse_runtime_timestamp(record.get("last_deferred_log_at"))
+    should_log = (
+        state_changed
+        or prev_message != reason
+        or last_logged_at is None
+        or (datetime.now(timezone.utc) - last_logged_at).total_seconds() >= cooldown_seconds
+    )
+    if not should_log:
+        return state_changed
     try:
         write_activity_log(
             config,
@@ -709,9 +765,19 @@ def mark_dispatch_deferred_by_disk_guard(
                 "free_gb": (state.get("disk_guard") or {}).get("free_gb"),
             },
         )
-    except OSError:
-        pass
-    return changed
+    except OSError as exc:
+        record["last_deferred_log_error"] = f"{type(exc).__name__}: {exc}"[:240]
+        console_log(
+            f"dispatch deferred by disk guard ({event_id or task_id}): {reason} (log write failed: {exc})",
+            quiet=SUPERVISOR_LOG_QUIET,
+        )
+        return True
+    record["last_deferred_at"] = now
+    record["last_deferred_message"] = reason
+    record["last_deferred_log_at"] = now
+    record["last_deferred_log_message"] = reason
+    record.pop("last_deferred_log_error", None)
+    return True
 
 
 def supervisor_shutdown_reason(signum: int) -> str:

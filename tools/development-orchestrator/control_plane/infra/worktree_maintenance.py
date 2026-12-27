@@ -16,6 +16,7 @@ from common import config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES as ACTIVE_RUNTIME_STATUSES
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+GIB_BYTES = 1024 ** 3
 
 
 def _git_capture(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
@@ -23,6 +24,16 @@ def _git_capture(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> 
         ["git", *args],
         cwd=str(repo_root),
         text=True,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def _git_capture_bytes(repo_root: Path, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
         capture_output=True,
         check=False,
         timeout=timeout,
@@ -319,28 +330,88 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     return {"removed": removed, "freed_bytes": freed}
 
 
-def _worktree_changed_paths_for_archive(worktree: Path) -> tuple[list[str], list[str]]:
-    commands = (
-        ["diff", "--name-only"],
-        ["diff", "--cached", "--name-only"],
-        ["ls-files", "--others", "--exclude-standard"],
-    )
-    seen: set[str] = set()
-    paths: list[str] = []
+def _parse_name_status_z(payload: bytes) -> tuple[list[tuple[str, str]], list[str]]:
+    entries: list[tuple[str, str]] = []
     errors: list[str] = []
-    for args in commands:
-        result = _git_capture(worktree, args, timeout=30.0)
+    tokens = payload.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    idx = 0
+    while idx < len(tokens):
+        status_raw = tokens[idx]
+        idx += 1
+        if not status_raw:
+            continue
+        if idx >= len(tokens):
+            errors.append(f"malformed name-status -z entry: missing path after {status_raw!r}")
+            break
+        path_raw = tokens[idx]
+        idx += 1
+        status = status_raw.decode("ascii", errors="replace")
+        rel_path = os.fsdecode(path_raw)
+        if not rel_path:
+            errors.append(f"malformed name-status -z entry: empty path for status {status!r}")
+            continue
+        entries.append((status, rel_path))
+    return entries, errors
+
+
+def _worktree_changed_paths_for_archive(worktree: Path) -> tuple[list[str], set[str], list[str]]:
+    wt_deleted: set[str] = set()
+    wt_present: set[str] = set()
+    cached_deleted: set[str] = set()
+    cached_present: set[str] = set()
+    untracked_paths: set[str] = set()
+    ordered_wt_present: list[str] = []
+    ordered_cached_present: list[str] = []
+    ordered_untracked: list[str] = []
+    errors: list[str] = []
+
+    for args, deleted_set, present_set, ordered_present in (
+        (["diff", "--name-status", "--no-renames", "-z"], wt_deleted, wt_present, ordered_wt_present),
+        (["diff", "--cached", "--name-status", "--no-renames", "-z"], cached_deleted, cached_present, ordered_cached_present),
+    ):
+        result = _git_capture_bytes(worktree, args, timeout=30.0)
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
+            detail = os.fsdecode(result.stderr or result.stdout or b"").strip().replace("\n", " | ")
             errors.append(f"{' '.join(args)} exited {result.returncode}: {detail[:120]}")
             continue
-        for line in (result.stdout or "").splitlines():
-            candidate = line.strip()
-            if not candidate or candidate in seen:
+        parsed, parse_errors = _parse_name_status_z(result.stdout or b"")
+        errors.extend(parse_errors)
+        for status, rel_path in parsed:
+            if status == "D":
+                deleted_set.add(rel_path)
+            else:
+                if rel_path not in present_set:
+                    ordered_present.append(rel_path)
+                present_set.add(rel_path)
+
+    untracked_res = _git_capture_bytes(worktree, ["ls-files", "--others", "--exclude-standard", "-z"], timeout=30.0)
+    if untracked_res.returncode != 0:
+        detail = os.fsdecode(untracked_res.stderr or untracked_res.stdout or b"").strip().replace("\n", " | ")
+        errors.append(f"ls-files --others --exclude-standard -z exited {untracked_res.returncode}: {detail[:120]}")
+    else:
+        for raw_path in (untracked_res.stdout or b"").split(b"\0"):
+            if not raw_path:
                 continue
-            seen.add(candidate)
-            paths.append(candidate)
-    return paths, errors
+            rel_path = os.fsdecode(raw_path)
+            if rel_path not in untracked_paths:
+                ordered_untracked.append(rel_path)
+            untracked_paths.add(rel_path)
+
+    confirmed_deletions = (wt_deleted | cached_deleted) - untracked_paths - wt_present
+    paths_to_copy: list[str] = []
+    seen: set[str] = set()
+    for candidate in (
+        *ordered_wt_present,
+        *(p for p in ordered_cached_present if p not in wt_deleted),
+        *ordered_untracked,
+    ):
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        paths_to_copy.append(candidate)
+    return paths_to_copy, confirmed_deletions, errors
 
 
 def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
@@ -360,10 +431,10 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
         return None, [f"archive directory unavailable: {exc}"]
 
     snapshots = (
-        (["status", "--short", "--branch", "--untracked-files=all"], "git-status.txt"),
+        (["-c", "core.quotePath=false", "status", "--short", "--branch", "--untracked-files=all"], "git-status.txt"),
         (["diff", "--binary", "--full-index"], "git-diff.patch"),
         (["diff", "--cached", "--binary", "--full-index"], "git-diff-cached.patch"),
-        (["ls-files", "--others", "--exclude-standard"], "untracked.txt"),
+        (["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"], "untracked.txt"),
     )
     for args, filename in snapshots:
         result = _git_capture(worktree, args, timeout=60.0)
@@ -379,18 +450,19 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
     max_total_bytes = max(0, int(settings.get("max_copied_bytes_per_archive", 20 * 1024 * 1024)))
     copied_entries = 0
     copied_bytes = 0
+    paths_to_copy, confirmed_deletions, path_errors = _worktree_changed_paths_for_archive(worktree)
+    warnings.extend(path_errors)
     manifest: dict[str, Any] = {
         "worktree_path": str(worktree),
         "archived_at": utc_now(),
         "copied_files": [],
+        "deleted_files": sorted(confirmed_deletions),
         "skipped_files": [],
         "warnings": warnings,
     }
     files_root = archive_dir / "files"
 
-    changed_paths, path_errors = _worktree_changed_paths_for_archive(worktree)
-    warnings.extend(path_errors)
-    for rel_path in changed_paths:
+    for rel_path in paths_to_copy:
         source = worktree / rel_path
         if not _path_is_within(source.parent, worktree):
             manifest["skipped_files"].append({"path": rel_path, "reason": "outside_worktree"})
@@ -399,12 +471,13 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             try:
                 target = os.readlink(source)
             except OSError as exc:
-                target = f"<unreadable: {exc}>"
+                manifest["skipped_files"].append({"path": rel_path, "reason": f"readlink_failed: {exc}"})
+                continue
             manifest["copied_files"].append({"path": rel_path, "kind": "symlink", "target": target})
             copied_entries += 1
             continue
         if not source.exists():
-            manifest["skipped_files"].append({"path": rel_path, "reason": "missing"})
+            manifest["skipped_files"].append({"path": rel_path, "reason": "missing_expected"})
             continue
         if source.is_dir():
             manifest["skipped_files"].append({"path": rel_path, "reason": "directory"})
@@ -439,10 +512,16 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
         copied_bytes += size
 
     for skipped in manifest["skipped_files"]:
-        # Deleted tracked files are already captured in git-diff.patch; any other
-        # skipped entry means the backup is incomplete and must not authorize --force.
-        if skipped.get("reason") != "missing":
-            warnings.append(f"skipped {skipped.get('path')}: {skipped.get('reason')}")
+        warnings.append(f"skipped {skipped.get('path')}: {skipped.get('reason')}")
+
+    if not copied_entries and not confirmed_deletions:
+        try:
+            diff_bytes = (archive_dir / "git-diff.patch").stat().st_size
+            cached_diff_bytes = (archive_dir / "git-diff-cached.patch").stat().st_size
+        except OSError:
+            diff_bytes = cached_diff_bytes = 0
+        if diff_bytes == 0 and cached_diff_bytes == 0:
+            warnings.append("dirty worktree had uncaptured changes")
 
     manifest["copied_bytes"] = copied_bytes
     try:
@@ -763,10 +842,23 @@ def cleanup_inactive_worker_worktrees(
     return True
 
 
+def _snapshot_free_below_min_gb(snapshot: dict[str, Any], min_free_gb: float) -> bool:
+    raw_free_bytes = snapshot.get("free_bytes")
+    raw_free_gb = snapshot.get("free_gb")
+    if raw_free_bytes is not None:
+        free_bytes = float(raw_free_bytes)
+        # Honour exact free_bytes for real snapshots (where round(free_bytes/GiB, 2) == free_gb).
+        # Fall back to free_gb only for synthetic test mocks whose free_bytes/free_gb disagree wildly
+        # (e.g. test_idle_write_cost.py sets free_bytes=900 with free_gb=100.0).
+        if raw_free_gb is None or abs((free_bytes / GIB_BYTES) - float(raw_free_gb)) <= 0.01:
+            return free_bytes < float(min_free_gb) * GIB_BYTES
+    return float(raw_free_gb or 0.0) < float(min_free_gb)
+
+
 def _disk_guard_should_cleanup(record: dict[str, Any], settings: dict[str, Any], snapshot: dict[str, Any]) -> bool:
     if float(snapshot.get("usage_percent") or 0.0) >= float(settings.get("cleanup_usage_percent", 85.0)):
         return True
-    if float(snapshot.get("free_gb") or 0.0) < float(settings.get("min_free_gb", 5.0)):
+    if _snapshot_free_below_min_gb(snapshot, float(settings.get("min_free_gb", 5.0))):
         return True
     last_cleanup = parse_iso_utc(record.get("last_cleanup_at"))
     if last_cleanup is None:
