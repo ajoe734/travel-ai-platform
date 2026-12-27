@@ -606,10 +606,14 @@ def test_module_name_that_cannot_be_resolved_is_always_selected(repo, body):
     assert "動態載入不明模組" in repo.plan()["tests"]["tests/test_reader.py"][-1]
 
 
-def test_entry_point_notation_selects_the_module(repo):
+@pytest.mark.parametrize("name, changed", [("services.orders.late", "services/orders/late.py"), ("helper", "helper.py")])
+def test_entry_point_notation_selects_the_module(repo, name, changed):
     """模組與物件以冒號相連的名稱常交給第三方套件載入，看不到載入的呼叫。"""
-    reader(repo, 'from some_server import serve; serve("services.orders.late:VALUE")')
-    assert repo.chosen("services/orders/late.py") == {"late_test.py", "test_reader.py"}
+    repo.write("helper.py", "VALUE = 1\n")
+    repo.write("tests/late_test.py", "def test_late():\n    import helper\n    from services.orders import late\n"
+                                     "    assert helper.VALUE == late.VALUE\n")
+    reader(repo, f'from some_server import serve; serve("{name}:VALUE")')
+    assert repo.chosen(changed) == {"late_test.py", "test_reader.py"}
 
 
 HELPER = "VALUE = {}\nif __name__ == '__main__':\n    assert VALUE == 1\n"
