@@ -1199,6 +1199,7 @@ def test_origin_that_takes_too_long_to_trace_is_always_selected(repo, monkeypatc
 
 SHADOW = {"loader.py": "VALUE = 99\n", "scripts/loader.py": "import deep\nVALUE = 1\n", "scripts/deep.py": "VALUE = 1\n",
           "scripts/calendar.py": "VALUE = 1\n", "adds_path.py": "import sys\nsys.path.insert(0, 'scripts')\n",
+          "adds_cwd.py": "import subprocess\ndef execute(command, folder):\n    subprocess.run(command, cwd=folder, check=True)\n",
           "middle.py": "import loader\n"}
 
 
@@ -1229,6 +1230,11 @@ def shadowed(repo, body):
     ('subprocess.run([sys.executable, "-c", "import loader"], cwd="scripts", check=True)', "scripts/deep.py"),
     ('subprocess.run([sys.executable, "-m", "loader"], cwd="scripts", check=True)', "scripts/deep.py"),
     ('os.chdir("scripts"); subprocess.run([sys.executable, "-c", "import loader"], check=True)', "scripts/deep.py"),
+    ('subprocess.run([sys.executable, "-c", "import loader"], cwd=os.environ["FOLDER"], check=True)', "scripts/loader.py"),
+    ('subprocess.run([sys.executable, "-m", "loader"], cwd=Path(os.environ["FOLDER"]).resolve(), check=True)', "scripts/deep.py"),
+    ('import adds_cwd; adds_cwd.execute([sys.executable, "-m", "loader"], os.environ["FOLDER"])', "scripts/loader.py"),
+    ('subprocess.run("cd $FOLDER && python3 -m loader", shell=True, check=True)', "scripts/loader.py"),
+    ('subprocess.run(["bash", "-c", f"cd {os.environ[\'FOLDER\']}; python3 -m loader"], check=True)', "scripts/deep.py"),
     ('subprocess.run([sys.executable, "-c", "import loader"], env={**os.environ, "PYTHONPATH": "scripts"}, check=True)', "scripts/deep.py"),
 ])
 def test_module_with_the_same_name_in_another_directory_selects_the_reader(repo, body, changed):
@@ -1237,10 +1243,20 @@ def test_module_with_the_same_name_in_another_directory_selects_the_reader(repo,
     assert "test_reader.py" in repo.chosen(changed)
 
 
+def test_module_loaded_from_the_working_directory_is_followed(repo):
+    """cwd 裡的程式不只會被讀取，還會執行，它用到的檔案也要追。"""
+    repo.write("scripts/page.py", "from pathlib import Path\nTEXT = (Path(__file__).parents[1] / 'docs/guide.md').read_text()\n")
+    reader(repo, 'subprocess.run([sys.executable, "-c", "import page"], cwd="scripts", check=True)')
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+
+
 @pytest.mark.parametrize("body", [
     'import loader; assert loader.VALUE == 99',
     'sys.path.insert(0, str(Path(__file__).parents[1])); import loader; assert loader.VALUE == 99',
     'sys.path.insert(0, "docs"); import loader; assert loader.VALUE == 99',
+    'subprocess.run([sys.executable, "-c", "import loader"], cwd=None, check=True)',
+    'subprocess.run([sys.executable, "-c", "import loader"], cwd=Path(__file__).parents[1], check=True)',
+    'subprocess.run("cd docs && python3 -m loader", shell=True, check=True)',
 ])
 def test_module_with_the_same_name_that_cannot_be_loaded_is_left_out(repo, body):
     shadowed(repo, body)

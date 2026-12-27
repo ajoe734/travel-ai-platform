@@ -116,6 +116,7 @@ FILE_ARGUMENT = {**dict.fromkeys((*READERS, "open", "FileIO", "copyfile", "copy"
 SWITCH = r"-[bBdEiIOPqRsSuvx]*m"  # python 的 -m，可與其他單字母選項及模組名稱連寫
 CODE = SWITCH[:-1] + "c"  # python 的 -c，寫法同上
 TESTERS = ("pytest", "py.test", "unittest")
+CHANGE_DIRECTORY = re.compile(rf"(?:^|[\s;&|(])(?:cd|pushd)\s+[^\s;&|]*[{WILD}$`]")  # shell 指令換到執行時才知道的目錄
 # 文字內的程式碼或指令載入了算不出名稱的模組。整段不是合法 Python 時（例如內嵌在 shell 指令）用它判斷。
 DYNAMIC = re.compile(rf"\b(?:{'|'.join(sorted(LOADERS))})\((?!\s*(['\"])[\w.:]+\1\s*\))|\b(?:eval|exec)\("
                      rf"|\bimport\s+[\w., ]*{WILD}|\bfrom\s+[\w.]*{WILD}[\w.{WILD}]*\s+import\b")
@@ -524,9 +525,12 @@ class Module:
     def _module(self, name):
         found = self.repo.imported(name, self.path)
         self._add(found)
+        self._shadow(name)
+        return found
+
+    def _shadow(self, name):
         for base, paths in self.repo.elsewhere(name).items():
             self.shadows.setdefault(base, set()).update(paths)
-        return found
 
     def _escapes(self, bound):
         """以 bound 這個名稱匯入的模組是否可能被別的函式取出不指名的屬性。沒有單一名稱時一律視為可能。"""
@@ -590,6 +594,10 @@ class Module:
                     if token in self.repo.under:
                         self.reads.update(self.repo.under[token])
                         self.bases.add(token)  # 可能是 cwd，python -c 與 -m 會由那裡載入模組
+            for item in node.keywords:
+                if (item.arg == "cwd" and "git" not in words[:1] and ast.unparse(item.value) != "None"
+                        and (self.path, ast.unparse(item.value)) not in RUNTIME_LISTINGS):
+                    self._base(self._value(item.value))
         self._listing(node, constants(leaf for arg in node.args for leaf in getattr(arg, "elts", [arg])))
         self._switch(node, node.args)
         stdin = next((item.value for item in node.keywords if item.arg == "input"), None)
@@ -693,6 +701,9 @@ class Module:
         words = [string(self._constant(item)) for item in items]
         if "git" in words or "commit" in words or isinstance(node, ast.Call) and called(node) == "add_argument":
             return
+        for before, word in zip(words, words[1:]):
+            if word and re.fullmatch(SWITCH, before or ""):
+                self._shadow(word)
         if len(words) > 1 and None not in words and "python" not in " ".join(words):
             return  # 全由常數組成又沒有直譯器，例如旗標名稱的清單
         python = self._python(items)
@@ -750,7 +761,7 @@ class Module:
         return any(result) and WILD not in text
 
     def _literal(self, text):
-        if "PYTHONPATH" in text:
+        if "PYTHONPATH" in text or CHANGE_DIRECTORY.search(text):
             self.bases.add(WILD)
         if self._whole(text):
             return
@@ -1785,11 +1796,6 @@ class Repository:
             for directory in ancestors(path):
                 self.under.setdefault(directory, []).append(path)
         del self.under[""]
-        self.homes = {}  # 每個模組或套件名稱所在的目錄
-        for path in self.files:
-            if path.endswith(".py"):
-                for part in [path[:-3], *ancestors(path)][:-1]:
-                    self.homes.setdefault(posixpath.basename(part), set()).add(posixpath.dirname(part))
         self.homes = {}  # 每個模組或套件名稱所在的目錄
         for path in self.files:
             for part in [path[:-3], *ancestors(path)][:-1] if path.endswith(".py") else []:
