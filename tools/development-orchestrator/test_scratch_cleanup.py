@@ -889,6 +889,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         git(case_dir, "clone", "-q", "--depth=1", f"file://{self.repo}", str(dest))
         git(dest, "remote", "remove", "origin")
         (dest / "untracked.txt").write_text("local work", encoding="utf-8")
+        scratch.write_pytest_fixture_git_provenance(case_dir.parent)
 
         for apply_flag in (False, True):
             with self.subTest(apply=apply_flag):
@@ -919,6 +920,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                 cd = self._make_pytest_case_dir(rd, "test_case", case_num=0)
                 repo = self._init_fixture_repo(cd / "repo")
                 mutate(repo)
+                scratch.write_pytest_fixture_git_provenance(cd.parent)
                 report = self.sweep(hours=7, state=st)
                 self.assertEqual(report["removed"], 0, report)
                 self.assertEqual(report["kept"], {"unsaved_git": 1}, report)
@@ -930,6 +932,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         rd, st = self._ended_run("shallow-project-worker")
         cd = self._make_pytest_case_dir(rd, "test_case", case_num=0)
         self._init_fixture_repo(cd / "repo")
+        scratch.write_pytest_fixture_git_provenance(cd.parent)
         self.offset = 7 * 3600.0
         sweep = scratch.Sweep(
             scratch.scratch_cleanup_settings(self.config),
@@ -997,6 +1000,8 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                 case_dir = self._make_pytest_case_dir(run_dir, f"test_{label.replace('-', '_')}_", case_num=0)
                 run_dir_root = case_dir.parent
                 builder(run_dir, run_dir_root, case_dir)
+                if label in {"remote_project", "remote_project_worktree", "shared_root_commit", "external_worktree"}:
+                    scratch.write_pytest_fixture_git_provenance(run_dir_root)
                 report = self.sweep(hours=hours, state=state, pytest_keep_runs=0)
                 self.assertEqual(report["removed"], 0, f"{label}: {report}")
                 self.assertIn(expected_reason, report["kept"], f"{label}: {report}")
@@ -1118,6 +1123,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         run_dir = scratch.apply_run_scratch_env({}, self.config, "active-worker")
         assert run_dir is not None
         self._init_fixture_repo(run_dir / pytest_base / "pytest-0" / "test_a" / "repo")
+        scratch.write_pytest_fixture_git_provenance(run_dir / pytest_base / "pytest-0")
         report = self.sweep(hours=999, state={"workers": {"active-worker": {"status": "running"}}})
         self.assertEqual(report["kept"], {"active_run": 1})
         self.assertTrue(run_dir.exists())
@@ -1126,6 +1132,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         # in_use
         run_dir, state = self._ended_run("inuse-worker")
         repo_path = self._init_fixture_repo(run_dir / pytest_base / "pytest-0" / "test_a" / "repo")
+        scratch.write_pytest_fixture_git_provenance(run_dir / pytest_base / "pytest-0")
         process = self.proc / "4242"
         process.mkdir()
         (process / "cwd").symlink_to(repo_path)
@@ -1139,6 +1146,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         # open_task
         run_dir, state = self._ended_run("opentask-worker")
         repo_path = self._init_fixture_repo(run_dir / pytest_base / "pytest-0" / "test_a" / "repo")
+        scratch.write_pytest_fixture_git_provenance(run_dir / pytest_base / "pytest-0")
         self.offset = 9999 * 3600.0
         sweep = scratch.Sweep(
             scratch.scratch_cleanup_settings(self.config),
@@ -1367,6 +1375,8 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                 case_dir = self._make_pytest_case_dir(run_dir, f"test_{label}_", case_num=0)
                 repo = case_dir / "repo"
                 builder(case_dir, repo)
+                if label in {"insteadof", "push_insteadof", "orphan_reflog"}:
+                    scratch.write_pytest_fixture_git_provenance(case_dir.parent)
                 for apply_flag in (False, True):
                     with self.subTest(apply=apply_flag):
                         self.offset = 7 * 3600.0
@@ -1584,6 +1594,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         project_head = git(self.repo, "rev-parse", "HEAD").strip()
         remote_head = git(repo, "ls-remote", "origin", "HEAD").split()[0]
         self.assertEqual(remote_head, project_head)
+        scratch.write_pytest_fixture_git_provenance(case_dir.parent)
 
         for apply_flag in (False, True):
             with self.subTest(apply=apply_flag):
@@ -1869,6 +1880,104 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                     self.assertEqual(report["kept"].get("active_run"), 1, report)
                 elif scenario == "unreadable_board_mid_sweep":
                     self.assertTrue(report["kept"].get("open_task_unreadable"), report)
+
+    def test_a_mid_session_manual_repo_and_commit_after_case_finish_are_kept(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        for mode in ("move_manual_repo", "commit_only_copy"):
+            with self.subTest(mode=mode):
+                run_dir, state = self._ended_run(f"round5-a-{mode}")
+                ext_manual = self.repo.parent / f"manual-ext-{mode}"
+                if mode == "move_manual_repo":
+                    ext_manual.mkdir(parents=True, exist_ok=True)
+                    git(ext_manual, "init", "-q", "-b", "main")
+                    (ext_manual / "draft.md").write_text("manual draft\n", encoding="utf-8")
+                    git(ext_manual, "add", "draft.md")
+                    git(ext_manual, "commit", "-q", "-m", "manual commit")
+                    (ext_manual / "local.txt").write_text("manual local copy\n", encoding="utf-8")
+
+                runner_code = (
+                    "import pathlib, pytest, subprocess, sys\n"
+                    "run_dir = pathlib.Path(sys.argv[1])\n"
+                    "pytest_of = sys.argv[2]\n"
+                    "mode = sys.argv[3]\n"
+                    "ext_manual = pathlib.Path(sys.argv[4])\n"
+                    "target = sys.argv[5]\n"
+                    "fired = [False]\n"
+                    "class _PauseAfterFirstTest:\n"
+                    "    @staticmethod\n"
+                    "    def pytest_runtest_logfinish(nodeid, location):\n"
+                    "        if fired[0] or 'test_unreadable_candidate_never_falls_back_to_tool_tree' not in nodeid:\n"
+                    "            return\n"
+                    "        fired[0] = True\n"
+                    "        case_dir = run_dir / pytest_of / 'pytest-0' / 'test_unreadable_candidate_neve0'\n"
+                    "        assert case_dir.is_dir(), f'missing case dir {case_dir}'\n"
+                    "        if mode == 'move_manual_repo':\n"
+                    "            ext_manual.rename(case_dir / 'manual-backup')\n"
+                    "        else:\n"
+                    "            orig_repo = case_dir / 'repo'\n"
+                    "            assert orig_repo.is_dir(), f'missing repo dir {orig_repo}'\n"
+                    "            (orig_repo / 'only-copy.md').write_text('manual post-case commit\\n', encoding='utf-8')\n"
+                    "            subprocess.run(['git', '-C', str(orig_repo), 'add', 'only-copy.md'], check=True)\n"
+                    "            subprocess.run(['git', '-C', str(orig_repo), 'commit', '-q', '-m', 'post-case manual commit'], check=True)\n"
+                    "rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_PauseAfterFirstTest()])\n"
+                    "assert rc == 0 and fired[0], (rc, fired)\n"
+                )
+                env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+                env.pop("PYTEST_DEBUG_TEMPROOT", None)
+                proc = subprocess.run(
+                    [sys.executable, "-c", runner_code, str(run_dir), pytest_of_name, mode, str(ext_manual), pytest_target],
+                    env=env,
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+                case_dir = run_dir / pytest_of_name / "pytest-0" / "test_unreadable_candidate_neve0"
+                target_file = (
+                    case_dir / "manual-backup" / "local.txt"
+                    if mode == "move_manual_repo"
+                    else case_dir / "repo" / "only-copy.md"
+                )
+                expected_content = (
+                    "manual local copy\n" if mode == "move_manual_repo" else "manual post-case commit\n"
+                )
+                self.assertTrue(target_file.exists())
+
+                for apply_flag in (False, True):
+                    with self.subTest(apply=apply_flag):
+                        self.offset = 7 * 3600.0
+                        sweep = scratch.Sweep(
+                            scratch.scratch_cleanup_settings(self.config),
+                            repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                        )
+                        report = sweep.run()
+                        self.assertEqual((report["removed"], report["archived"]), (0, 0), report)
+                        self.assertEqual(report["kept"], {"unsaved_git": 1}, report)
+                        self.assertFalse(any("pytest_fixture_git" in item for item in sweep.entries), sweep.entries)
+                        self.assertTrue(target_file.exists())
+                        self.assertEqual(target_file.read_text(encoding="utf-8"), expected_content)
+
+                # Past protected_idle_hours, normal archive-and-remove preserves the post-case manual file.
+                archived_report = self.sweep(hours=100, state=state, apply=True)
+                self.assertEqual((archived_report["removed"], archived_report["archived"]), (1, 1), archived_report)
+                self.assertFalse(run_dir.exists())
+                rel_member = str(target_file.relative_to(self.root))
+                found = False
+                for arc in self.archived():
+                    with tarfile.open(arc, "r:gz") as tar:
+                        if rel_member in set(tar.getnames()):
+                            self.assertEqual(tar.extractfile(rel_member).read(), expected_content.encode("utf-8"))
+                            found = True
+                            break
+                self.assertTrue(found, f"missing archived {rel_member} in {self.archived()}")
 
 
 if __name__ == "__main__":

@@ -2,11 +2,13 @@
 
 The development orchestrator's scratch cleanup tool must never delete a real
 manual git repository or post-exit commit just because it sits under a
-`pytest-of-<user>/pytest-<n>` directory. At session finish, this hook walks
-only the active pytest session's own `basetemp` (without following symlinks,
-never touching repository files, and never calling `getbasetemp()` if no
-`tmp_path` was allocated), computes content/state digests for each isolated
-git repository it finds, and writes `.pytest-fixture-git-provenance.json`.
+`pytest-of-<user>/pytest-<n>` directory. At each test case's teardown (before
+`pytest_runtest_logfinish`), this hook inspects only that case's own `tmp_path`
+/ `tmpdir` (without following symlinks, never touching repository files, and
+never calling `getbasetemp()` if no `tmp_path` was allocated) and freezes
+per-repo content/state digests in memory. At session finish, it ONLY writes
+those already-frozen proofs to `.pytest-fixture-git-provenance.json` without
+rescanning `basetemp`.
 
 No raw file contents, environment variables, remote URLs, or credentials are
 written into the manifest.
@@ -38,7 +40,8 @@ _GIT_ENV_STRIP = {
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 }
-_SESSION_DIRS_KEY = pytest.StashKey[set[Path]]()
+_ATTESTED_REPOS_KEY = pytest.StashKey[dict[str, dict[str, Any]]]()
+_SEALED_CASE_DIRS_KEY = pytest.StashKey[set[Path]]()
 
 
 def _clean_git_env(ceiling: Path) -> dict[str, str]:
@@ -223,10 +226,13 @@ def _compute_repo_proof(checkout: Path, git_dir: Path, uid: int) -> dict[str, An
     }
 
 
-def _write_provenance_manifest(basetemp: Path, uid: int, allowed_roots: set[Path] | None = None) -> None:
-    basetemp_st = basetemp.lstat()
+def _scan_case_dir_for_repo_proofs(
+    case_dir: Path,
+    basetemp: Path,
+    uid: int,
+) -> dict[str, dict[str, Any]]:
     repos: dict[str, dict[str, Any]] = {}
-    pending = [basetemp]
+    pending = [case_dir]
     while pending:
         directory = pending.pop()
         try:
@@ -240,13 +246,6 @@ def _write_provenance_manifest(basetemp: Path, uid: int, allowed_roots: set[Path
                         if not stat.S_ISDIR(info.st_mode):
                             continue
                         checkout = child_path.parent
-                        if allowed_roots is not None:
-                            checkout_resolved = checkout.resolve(strict=False)
-                            if not any(
-                                checkout_resolved == root or root in checkout_resolved.parents
-                                for root in allowed_roots
-                            ):
-                                continue
                         proof = _compute_repo_proof(checkout, child_path, uid)
                         if proof is not None:
                             rel_key = checkout.relative_to(basetemp).as_posix()
@@ -256,15 +255,24 @@ def _write_provenance_manifest(basetemp: Path, uid: int, allowed_roots: set[Path
                         pending.append(child_path)
         except OSError:
             continue
-    if not repos:
+    return repos
+
+
+def _write_provenance_manifest(
+    basetemp: Path,
+    uid: int,
+    attested_repos: dict[str, dict[str, Any]],
+) -> None:
+    if not attested_repos:
         return
+    basetemp_st = basetemp.lstat()
     manifest = {
         "version": PROVENANCE_VERSION,
         "uid": uid,
         "basetemp_dev": basetemp_st.st_dev,
         "basetemp_ino": basetemp_st.st_ino,
         "recorded_at_ns": time.time_ns(),
-        "repos": dict(sorted(repos.items())),
+        "repos": dict(sorted(attested_repos.items())),
     }
     target = basetemp / PROVENANCE_FILENAME
     payload = json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
@@ -284,20 +292,48 @@ def _write_provenance_manifest(basetemp: Path, uid: int, allowed_roots: set[Path
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.stash[_SESSION_DIRS_KEY] = set()
+    config.stash[_ATTESTED_REPOS_KEY] = {}
+    config.stash[_SEALED_CASE_DIRS_KEY] = set()
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_teardown(item: pytest.Item) -> Any:
     yield
     try:
-        session_dirs = item.config.stash.get(_SESSION_DIRS_KEY, None)
-        if session_dirs is None:
+        attested_repos = item.config.stash.get(_ATTESTED_REPOS_KEY, None)
+        sealed_dirs = item.config.stash.get(_SEALED_CASE_DIRS_KEY, None)
+        if attested_repos is None or sealed_dirs is None:
             return
+        factory = getattr(item.config, "_tmp_path_factory", None)
+        basetemp = getattr(factory, "_basetemp", None)
+        if basetemp is None:
+            return
+        basetemp_path = Path(basetemp)
+        uid = os.getuid()
+        if not _valid_basetemp(basetemp_path, uid):
+            return
+        basetemp_resolved = basetemp_path.resolve(strict=False)
         funcargs = getattr(item, "funcargs", None) or {}
-        raw_tmp = funcargs.get("tmp_path")
-        if raw_tmp is not None:
-            session_dirs.add(Path(raw_tmp).resolve(strict=False))
+        for arg_name in ("tmp_path", "tmpdir"):
+            raw_tmp = funcargs.get(arg_name)
+            if raw_tmp is None:
+                continue
+            case_dir = Path(str(raw_tmp))
+            try:
+                info = case_dir.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != uid:
+                continue
+            case_resolved = case_dir.resolve(strict=False)
+            if case_resolved == basetemp_resolved or basetemp_resolved not in case_resolved.parents:
+                continue
+            if case_resolved in sealed_dirs:
+                continue
+            sealed_dirs.add(case_resolved)
+            for rel_key, proof in _scan_case_dir_for_repo_proofs(case_dir, basetemp_path, uid).items():
+                if rel_key not in attested_repos:
+                    attested_repos[rel_key] = proof
     except Exception:
         pass
 
@@ -313,8 +349,9 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         uid = os.getuid()
         if not _valid_basetemp(basetemp_path, uid):
             return
-        session_dirs = session.config.stash.get(_SESSION_DIRS_KEY, None)
-        allowed = session_dirs if session_dirs else None
-        _write_provenance_manifest(basetemp_path, uid, allowed_roots=allowed)
+        attested_repos = session.config.stash.get(_ATTESTED_REPOS_KEY, None)
+        if not attested_repos:
+            return
+        _write_provenance_manifest(basetemp_path, uid, attested_repos)
     except Exception:
         pass

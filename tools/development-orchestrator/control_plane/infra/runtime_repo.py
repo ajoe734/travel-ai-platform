@@ -184,6 +184,29 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
 ACTIVE_QUEUE_STATUSES = ACTIVE_WORKER_STATUSES
 
 
+def is_deferred_rotation_queue_event(
+    record: dict[str, Any],
+    related_workers: list[dict[str, Any]],
+) -> bool:
+    """Whether a queued event is awaiting a disk-guard-deferred rotation redispatch."""
+    if str(record.get("status") or "") != "queued" or not related_workers:
+        return False
+    if any(is_active_worker(worker) for worker in related_workers):
+        return False
+    if any(
+        str(worker.get("status") or "") in {"completed", "failed", "reassigned"}
+        for worker in related_workers
+    ):
+        return False
+    allowed_prior = {"retried", "rotated", "superseded", "interrupted"}
+    if not all(str(worker.get("status") or "") in allowed_prior for worker in related_workers):
+        return False
+    return any(
+        str(worker.get("status") or "") == "rotated" and not worker.get("rotation_redispatch_run_id")
+        for worker in related_workers
+    )
+
+
 def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, Any]]) -> None:
     valid_event_ids = [event.get("event_id") for event in queued_events if event.get("event_id")]
     queue = state.setdefault("queue", {})
@@ -208,13 +231,7 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
             if latest.get("last_error"):
                 record["error"] = latest.get("last_error")
             continue
-        if (
-            record.get("status") == "queued"
-            and all(
-                worker.get("status") == "rotated" and not worker.get("rotation_redispatch_run_id")
-                for worker in related
-            )
-        ):
+        if is_deferred_rotation_queue_event(record, related):
             continue
         record["status"] = "completed"
         record["processed_at"] = latest.get("last_event_at")

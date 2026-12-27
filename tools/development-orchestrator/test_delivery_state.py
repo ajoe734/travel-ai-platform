@@ -192,8 +192,11 @@ class DeliveryStateTests(unittest.TestCase):
             self.assertNotIn("last_approval_id", self.worker)
             self.assertEqual(self.worker["deferred_action"], "approval-1")
 
-            # Direct resume_claude_worker under low disk must also refuse to spawn.
-            self.assertIsNone(supervisor.resume_claude_worker(self.config, self.worker, self.report, approval=approval))
+            # Direct resume_claude_worker under low disk must also refuse to spawn with explicit deferral.
+            deferred_res = supervisor.resume_claude_worker(self.config, self.worker, self.report, approval=approval)
+            self.assertIsInstance(deferred_res, dict)
+            self.assertTrue(deferred_res.get("deferred"), deferred_res)
+            self.assertEqual(deferred_res.get("reason"), "disk_guard:blocked", deferred_res)
             spawn.assert_not_called()
 
             # Live waiting_approval worker under low disk is NOT interrupted.
@@ -256,6 +259,92 @@ class DeliveryStateTests(unittest.TestCase):
             spawn.assert_called_once()
             self.assertEqual(self.worker["status"], "running")
             self.assertEqual(self.worker["last_approval_id"], "approval-1")
+
+    def test_h1_transient_disk_drop_during_resume_does_not_consume_approval_or_log_failure(self):
+        import json
+        import types
+
+        gib = 1024 ** 3
+        total = 16 * gib
+        root = Path(self.directory.name)
+        activity_log = root / "ai-activity-log.jsonl"
+        activity_log.write_text("", encoding="utf-8")
+        self.config["paths"].update({
+            "state_file": str(root / "state.json"),
+            "activity_log": str(activity_log),
+        })
+        self.config["supervisor"]["disk_guard"] = {"enabled": True, "min_free_gb": 5.0}
+        self.state["disk_guard"] = {"dispatch_blocked": False}
+        approval = {"approval_id": "approval-1", "decision": "allow"}
+        fake_proc = mock.Mock(pid=4321)
+
+        seq = [
+            5 * gib + 4096,  # outer check in handle_worker_approval_state -> ok
+            5 * gib - 4096,  # inner launch check inside resume_claude_worker -> blocked
+            5 * gib + 4096,  # recovery / accidental caller re-probe -> ok
+        ]
+        calls = [0]
+
+        def fake_disk_usage(_path):
+            idx = min(calls[0], len(seq) - 1)
+            calls[0] += 1
+            free = seq[idx]
+            return types.SimpleNamespace(total=total, used=total - free, free=free)
+
+        with (
+            mock.patch("shutil.disk_usage", side_effect=fake_disk_usage),
+            mock.patch.object(supervisor, "command_exists", return_value="/usr/bin/claude"),
+            mock.patch.object(supervisor, "apply_worker_unit_env", return_value=None),
+            mock.patch.object(supervisor, "spawn_background_process", return_value=(fake_proc, None)) as spawn,
+            mock.patch.object(supervisor, "background_process_pid", return_value=4321),
+        ):
+            r1 = supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[approval], alive=False,
+            )
+            r2 = supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[approval], alive=False,
+            )
+
+        self.assertEqual(r1, (True, True))
+        self.assertEqual(r2[0], True)
+        spawn.assert_not_called()
+        self.assertNotIn("last_approval_id", self.worker)
+        self.assertEqual(self.worker["status"], "suspended_approval")
+        self.assertTrue(self.state["disk_guard"]["dispatch_blocked"])
+        events = [json.loads(line) for line in activity_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        types_seen = [e.get("type") for e in events]
+        self.assertNotIn("worker_resumed", types_seen, events)
+        self.assertNotIn("worker_failed", types_seen, events)
+
+        # Once maintain_disk_guard clears the block on sustained recovery, resume spawns exactly once.
+        ok_usage = types.SimpleNamespace(total=total, used=total - (5 * gib + 4096), free=5 * gib + 4096)
+        self.state["disk_guard"]["last_check_at"] = "2026-01-01T00:00:00Z"
+        with (
+            mock.patch("shutil.disk_usage", return_value=ok_usage),
+            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+            mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+            mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+            mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+            mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+            mock.patch.object(supervisor, "command_exists", return_value="/usr/bin/claude"),
+            mock.patch.object(supervisor, "apply_worker_unit_env", return_value=None),
+            mock.patch.object(supervisor, "spawn_background_process", return_value=(fake_proc, None)) as spawn,
+            mock.patch.object(supervisor, "background_process_pid", return_value=4321),
+        ):
+            supervisor.maintain_disk_guard(self.config, self.state)
+            self.assertFalse(self.state["disk_guard"]["dispatch_blocked"])
+            res_ok = supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[approval], alive=False,
+            )
+            res_dup = supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[approval], alive=False,
+            )
+        self.assertEqual(res_ok, (True, True))
+        self.assertEqual(res_dup[0], False)
+        spawn.assert_called_once()
+        self.assertEqual(self.worker["status"], "running")
+        self.assertEqual(self.worker["last_approval_id"], "approval-1")
 
 
 if __name__ == "__main__":

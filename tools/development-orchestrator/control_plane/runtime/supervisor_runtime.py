@@ -124,6 +124,7 @@ from control_plane.infra.queue_repo import (
 )
 from control_plane.infra.runtime_repo import (
     clear_dispatch_pause,
+    is_deferred_rotation_queue_event,
     load_runtime_state,
     queue_event_record,
     save_runtime_state,
@@ -436,8 +437,14 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
         resolved_cleanup_settings = worktree_cleanup_settings(config, worktree_overrides or None)
         if resolved_cleanup_settings.get("enabled", True):
             try:
-                archive_prune = _prune_worktree_archive(resolved_cleanup_settings)
-                if int(archive_prune.get("removed") or 0) > 0:
+                archive_prune = _prune_worktree_archive(
+                    resolved_cleanup_settings, config=config, state=state
+                )
+                if (
+                    int(archive_prune.get("removed") or 0) > 0
+                    or int(archive_prune.get("skipped") or 0) > 0
+                    or archive_prune.get("errors")
+                ):
                     record["last_archive_prune"] = archive_prune
             except Exception as exc:
                 record["last_archive_prune_error"] = f"{type(exc).__name__}: {exc}"[:240]
@@ -2886,6 +2893,13 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 receipt = receipts[event["task_id"]] = {"generation": generation, "keys": []}
             receipt["keys"].append(event["event_key"])
         now = utc_now()
+        for prev_worker in state.get("workers", {}).values():
+            if (
+                prev_worker.get("queue_event_id") == event_id
+                and prev_worker.get("status") == "rotated"
+                and not prev_worker.get("rotation_redispatch_run_id")
+            ):
+                prev_worker["rotation_redispatch_run_id"] = outcome
         record.update(attempt_count=next_attempt, last_attempt_at=now, processed_at=now,
                       run_id=outcome, status=_queue_worker_status(state["workers"][outcome]))
         record.pop("error", None)
@@ -5405,8 +5419,14 @@ def resume_claude_worker(
     )
     metadata = worker.get("metadata") if isinstance(worker.get("metadata"), dict) else {}
     worker_unit = apply_worker_unit_env(env, config, worker["run_id"], metadata)
-    if _final_disk_guard_blocks_launch(config):
-        return None
+    guard_probe: dict[str, Any] = {}
+    if _final_disk_guard_blocks_launch(config, guard_probe):
+        return {
+            "resumed": False,
+            "deferred": True,
+            "reason": "disk_guard:blocked",
+            "disk_guard": dict(guard_probe.get("disk_guard") or {}),
+        }
     process, _ = spawn_background_process(
         command,
         cwd=config_path(config, "status_file").parents[0],
@@ -5823,12 +5843,20 @@ def handle_worker_approval_state(
             # Only an exited, resumable session needs a replacement process.
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
                 resumed = resume_claude_worker(config, worker, provider_report, approval=latest)
-                if resumed is None and _final_disk_guard_blocks_launch(config, state, source="approval_resume"):
+                if isinstance(resumed, dict) and resumed.get("deferred"):
                     if prev_approval_id is None:
                         worker.pop("last_approval_id", None)
                     else:
                         worker["last_approval_id"] = prev_approval_id
                     worker["status"] = "suspended_approval"
+                    probe_guard = resumed.get("disk_guard")
+                    if isinstance(probe_guard, dict) and probe_guard:
+                        guard = state.setdefault("disk_guard", {})
+                        existing_blocked_since = guard.get("blocked_since")
+                        guard.update(probe_guard)
+                        if existing_blocked_since:
+                            guard["blocked_since"] = existing_blocked_since
+                        note_dispatch_blocked_by_disk_guard(config, state, "approval_resume")
                     return True, True
                 write_activity_log(
                     config,
@@ -6286,6 +6314,8 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
         if not workers:
             continue
         if any(worker.get("status") in active_statuses for worker in workers):
+            continue
+        if is_deferred_rotation_queue_event(record, workers):
             continue
         latest = sorted(workers, key=lambda item: item.get("last_event_at") or "", reverse=True)[0]
         next_status = "failed" if any(worker.get("status") == "failed" for worker in workers) else "completed"

@@ -217,6 +217,141 @@ def _load_open_task_texts(config: dict[str, Any]) -> tuple[tuple[str, ...] | Non
         return None, f"unreadable status_file: {exc}"[:240]
 
 
+def _safe_process_reference_texts(proc: Path = Path("/proc")) -> tuple[list[str] | None, str | None]:
+    try:
+        with os.scandir(proc) as it:
+            for _entry in it:
+                break
+    except OSError as exc:
+        return None, f"process query failed: {exc}"[:240]
+    return process_reference_texts(proc), None
+
+
+def _path_reference_candidates(
+    path: Path,
+    repo_root: Path | None = None,
+    raw_path: str = "",
+) -> set[str]:
+    candidates = {str(path)}
+    try:
+        candidates.add(str(path.resolve()))
+    except OSError:
+        pass
+    raw_candidates = [path]
+    if raw_path:
+        candidates.add(raw_path)
+        raw_obj = Path(raw_path)
+        raw_candidates.append(raw_obj)
+        try:
+            candidates.add(str(raw_obj.expanduser().resolve()))
+        except OSError:
+            pass
+    if repo_root is not None:
+        roots = {repo_root}
+        try:
+            roots.add(repo_root.resolve())
+        except OSError:
+            pass
+        for item in raw_candidates:
+            for base in roots:
+                try:
+                    rel = item.relative_to(base)
+                except ValueError:
+                    continue
+                rel_posix = rel.as_posix()
+                if rel_posix and rel_posix != ".":
+                    candidates.add(rel_posix)
+                    candidates.add(f"./{rel_posix}")
+    return candidates
+
+
+def _path_overlaps_active_root(
+    path: Path,
+    active_root: Path,
+    repo_root: Path | None = None,
+) -> bool:
+    if _path_is_within(active_root, path):
+        return True
+    if repo_root is not None:
+        try:
+            if active_root.resolve() == repo_root.resolve():
+                return False
+        except OSError:
+            return True
+    return _path_is_within(path, active_root)
+
+
+def _live_path_protection_reason(
+    path: Path,
+    *,
+    repo_root: Path | None = None,
+    raw_path: str = "",
+    config: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+    active_roots: set[str] | None = None,
+    active_run_names: set[str] | tuple[str, ...] | None = None,
+    active_scratch_roots: set[Path] | tuple[Path, ...] | None = None,
+    open_texts: tuple[str, ...] | None = None,
+    process_texts: list[str] | None = None,
+    fresh: bool = False,
+    proc: Path = Path("/proc"),
+) -> str | None:
+    eff_active_roots = active_roots
+    eff_run_names = active_run_names
+    eff_scratch_roots = active_scratch_roots
+    if state is not None and (fresh or eff_active_roots is None):
+        eff_active_roots = active_worker_workspace_roots(state)
+    if state is not None and (fresh or eff_run_names is None):
+        eff_run_names = active_worker_scratch_run_names(state)
+    if state is not None and config is not None and (fresh or eff_scratch_roots is None):
+        eff_scratch_roots = active_worker_scratch_roots(config, state)
+
+    if eff_active_roots:
+        for raw_active in eff_active_roots:
+            if _path_overlaps_active_root(path, Path(raw_active), repo_root):
+                return "active worker workspace"
+    if eff_run_names:
+        parts = set(path.parts)
+        if raw_path:
+            parts.update(Path(raw_path).parts)
+        if parts & set(eff_run_names):
+            return "active worker scratch run"
+    if eff_scratch_roots:
+        for sroot in eff_scratch_roots:
+            if _path_is_within(path, sroot) or _path_is_within(sroot, path):
+                return "active worker scratch run"
+
+    eff_open_texts = open_texts
+    if config is not None and (fresh or eff_open_texts is None):
+        eff_open_texts, board_err = _load_open_task_texts(config)
+        if board_err is not None or eff_open_texts is None:
+            return f"query failed: {board_err or 'unreadable status_file'}"
+    if eff_open_texts:
+        candidates = _path_reference_candidates(path, repo_root, raw_path)
+        if any(path_referenced_in_text(text, cand) for text in eff_open_texts for cand in candidates):
+            return "open task reference"
+
+    eff_proc_texts = process_texts
+    if fresh or eff_proc_texts is None:
+        eff_proc_texts, proc_err = _safe_process_reference_texts(proc)
+        if proc_err is not None or eff_proc_texts is None:
+            return f"query failed: {proc_err or 'process query failed'}"
+    proc_candidates = {str(path)}
+    try:
+        proc_candidates.add(str(path.resolve()))
+    except OSError:
+        pass
+    if raw_path:
+        proc_candidates.add(raw_path)
+    if any(
+        path_referenced_in_text(text, cand)
+        for text in eff_proc_texts
+        for cand in proc_candidates
+    ):
+        return "in use by live process"
+    return None
+
+
 def _worktree_in_use(
     path: Path,
     raw_path: str = "",
@@ -224,7 +359,12 @@ def _worktree_in_use(
     process_texts: list[str] | None = None,
     proc: Path = Path("/proc"),
 ) -> bool:
-    texts = process_reference_texts(proc) if process_texts is None else process_texts
+    if process_texts is None:
+        texts, err = _safe_process_reference_texts(proc)
+        if err is not None or texts is None:
+            return True
+    else:
+        texts = process_texts
     candidates = {str(path)}
     if raw_path:
         candidates.add(raw_path)
@@ -235,10 +375,14 @@ def _worktree_in_use(
     )
 
 
-def _registered_worktrees(repo_root: Path) -> list[dict[str, Any]]:
-    result = _git_capture(repo_root, ["worktree", "list", "--porcelain"], timeout=30.0)
+def _registered_worktrees_checked(repo_root: Path) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        result = _git_capture(repo_root, ["worktree", "list", "--porcelain"], timeout=30.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git worktree list failed: {exc}"[:240]
     if result.returncode != 0:
-        return []
+        detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
+        return None, f"git worktree list exited {result.returncode}: {detail[:180]}"
     records: list[dict[str, Any]] = []
     current: dict[str, Any] = {}
     for line in (result.stdout or "").splitlines():
@@ -255,7 +399,46 @@ def _registered_worktrees(repo_root: Path) -> list[dict[str, Any]]:
             current["locked_reason"] = line[len("locked"):].strip() or None
     if current:
         records.append(current)
-    return records
+    return records, None
+
+
+def _registered_worktrees(repo_root: Path) -> list[dict[str, Any]]:
+    records, _err = _registered_worktrees_checked(repo_root)
+    return records or []
+
+
+def _contains_nested_git_worktree_or_repo(worktree: Path, repo_root: Path) -> str | None:
+    resolved_wt = worktree.resolve()
+    records, err = _registered_worktrees_checked(repo_root)
+    if err is not None or records is None:
+        return f"query failed: {err or 'git worktree list failed'}"
+    for record in records:
+        other_raw = str(record.get("path") or "").strip()
+        if not other_raw:
+            continue
+        other_path = Path(other_raw).expanduser().resolve()
+        if other_path != resolved_wt and _path_is_within(other_path, resolved_wt):
+            return "contains nested registered worktree"
+    pending = [worktree]
+    own_git = worktree / ".git"
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                for child in it:
+                    child_path = Path(child.path)
+                    if child_path == own_git:
+                        continue
+                    if child.name == ".git":
+                        return "contains nested git repository or worktree"
+                    info = child.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                        if child.name == "node_modules":
+                            continue
+                        pending.append(child_path)
+        except OSError as exc:
+            return f"nested worktree scan failed: {exc}"[:240]
+    return None
 
 
 GIT_INITIALIZING_LOCK_REASON = "initializing"
@@ -335,19 +518,24 @@ def _worktree_archive_root(settings: dict[str, Any]) -> Path:
     return root.resolve()
 
 
-def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
-    """Keep the dirty-worktree archive bounded.
-
-    Each disk-guard cleanup archives dirty worktrees into a timestamped subdir
-    under the archive root, but nothing ever removed those subdirs, so the
-    archive grew without limit (observed at 90GB) and eventually filled the
-    disk — which trips the disk guard and blocks ALL dispatch. The archived
-    snapshots are only a best-effort recovery aid (the real work lives on the
-    pushed branches/PRs), so we cap them by age then by total size.
-    """
+def _prune_worktree_archive(
+    settings: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+    proc: Path = Path("/proc"),
+) -> dict[str, Any]:
+    """Keep the dirty-worktree archive bounded while protecting live/referenced backups."""
+    raw_value = settings.get("archive_root")
+    if raw_value:
+        raw_root = Path(str(raw_value)).expanduser()
+    else:
+        raw_root = Path(tempfile.gettempdir()) / f"{REPO_ROOT.name}-worktree-archive"
+    if not raw_root.is_absolute():
+        raw_root = Path(tempfile.gettempdir()) / raw_root
     root = _worktree_archive_root(settings)
     if not root.exists():
-        return {"removed": 0, "freed_bytes": 0}
+        return {"removed": 0, "freed_bytes": 0, "skipped": 0}
     retention_days = max(0.0, float(settings.get("archive_retention_days", 1.0) or 0.0))
     max_total_bytes = max(0, int(settings.get("archive_max_total_bytes", 2 * 1024 * 1024 * 1024) or 0))
 
@@ -361,25 +549,71 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
                     pass
         return total
 
-    entries: list[tuple[Path, float, int]] = []
     try:
         children = list(root.iterdir())
-    except OSError:
-        return {"removed": 0, "freed_bytes": 0}
+    except OSError as exc:
+        return {"removed": 0, "freed_bytes": 0, "skipped": 0, "errors": [f"archive root unreadable: {exc}"[:240]]}
+
+    repo_root: Path | None = None
+    errors: list[str] = []
+    if config is not None:
+        try:
+            repo_root = config_path(config, "status_file").parent.resolve()
+        except KeyError:
+            return {"removed": 0, "freed_bytes": 0, "skipped": len(children), "errors": ["missing status_file path"]}
+        _open_texts, board_err = _load_open_task_texts(config)
+        if board_err is not None or _open_texts is None:
+            return {
+                "removed": 0,
+                "freed_bytes": 0,
+                "skipped": len(children),
+                "errors": [board_err or "unreadable status_file"],
+            }
+    _proc_texts, proc_err = _safe_process_reference_texts(proc)
+    if proc_err is not None or _proc_texts is None:
+        return {
+            "removed": 0,
+            "freed_bytes": 0,
+            "skipped": len(children),
+            "errors": [proc_err or "process query failed"],
+        }
+
+    entries: list[tuple[Path, float, int]] = []
     for child in children:
         try:
-            mtime = child.stat().st_mtime
+            st = child.lstat()
         except OSError:
             continue
-        entries.append((child, mtime, _dir_size(child)))
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        entries.append((child, st.st_mtime, _dir_size(child)))
+
+    def _is_protected(child: Path) -> str | None:
+        return _live_path_protection_reason(
+            child,
+            repo_root=repo_root,
+            raw_path=str(raw_root / child.name),
+            config=config,
+            state=state,
+            fresh=True,
+            proc=proc,
+        )
 
     removed = 0
     freed = 0
+    skipped = 0
     now = time.time()
     cutoff = now - retention_days * 86400.0
     survivors: list[tuple[Path, float, int]] = []
     for child, mtime, size in entries:
         if retention_days > 0 and mtime < cutoff:
+            reason = _is_protected(child)
+            if reason is not None:
+                skipped += 1
+                if reason.startswith("query failed:") and len(errors) < 10:
+                    errors.append(f"{child.name}: {reason}"[:240])
+                survivors.append((child, mtime, size))
+                continue
             shutil.rmtree(child, ignore_errors=True)
             removed += 1
             freed += size
@@ -392,11 +626,20 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
         for child, _mtime, size in survivors:
             if total <= max_total_bytes:
                 break
+            reason = _is_protected(child)
+            if reason is not None:
+                skipped += 1
+                if reason.startswith("query failed:") and len(errors) < 10:
+                    errors.append(f"{child.name}: {reason}"[:240])
+                continue
             shutil.rmtree(child, ignore_errors=True)
             removed += 1
             freed += size
             total -= size
-    return {"removed": removed, "freed_bytes": freed}
+    result: dict[str, Any] = {"removed": removed, "freed_bytes": freed, "skipped": skipped}
+    if errors:
+        result["errors"] = errors
+    return result
 
 
 def _parse_name_status_z(payload: bytes) -> tuple[list[tuple[str, str]], list[str]]:
@@ -874,7 +1117,34 @@ def _cleanup_registered_worktree(
     *,
     raw_path: str = "",
     config: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    nested_reason = _contains_nested_git_worktree_or_repo(worktree, repo_root)
+    if nested_reason is not None:
+        return {
+            "removed": False,
+            "archived": None,
+            "skipped": True,
+            "warning": f"skipped worktree: {nested_reason}",
+            "error": None,
+        }
+    pre_reason = _live_path_protection_reason(
+        worktree,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        config=config,
+        state=state,
+        fresh=True,
+    )
+    if pre_reason is not None:
+        return {
+            "removed": False,
+            "archived": None,
+            "skipped": True,
+            "warning": f"skipped protected worktree: {pre_reason}",
+            "error": None,
+        }
+
     status = _git_capture_bytes(worktree, ["status", "--porcelain", "--untracked-files=all"], timeout=30.0)
     if status.returncode != 0:
         message = os.fsdecode(status.stderr or status.stdout or b"").strip().replace("\n", " | ")
@@ -900,40 +1170,34 @@ def _cleanup_registered_worktree(
             "error": f"dirty worktree preserved because archive failed: {detail}"[:240],
         }
 
-    # Fresh open-task reference check immediately before removing the worktree.
-    if config is not None:
-        fresh_open_texts, board_err = _load_open_task_texts(config)
-        if board_err is not None or fresh_open_texts is None:
-            if archive_dir is not None:
-                shutil.rmtree(archive_dir, ignore_errors=True)
-            return {
-                "removed": False,
-                "archived": None,
-                "skipped": True,
-                "warning": f"skipped worktree: {board_err or 'unreadable status_file'}",
-                "error": None,
-            }
-        candidates = _worktree_reference_candidates(worktree, repo_root, raw_path)
-        if any(path_referenced_in_text(text, cand) for text in fresh_open_texts for cand in candidates):
-            if archive_dir is not None:
-                shutil.rmtree(archive_dir, ignore_errors=True)
-            return {
-                "removed": False,
-                "archived": None,
-                "skipped": True,
-                "warning": "skipped open-task-referenced worktree",
-                "error": None,
-            }
-
-    # Fresh in-use check immediately before removing the worktree.
-    if _worktree_in_use(worktree, raw_path, process_texts=None):
+    # Fresh nested-worktree and live protection checks immediately before removing.
+    nested_reason = _contains_nested_git_worktree_or_repo(worktree, repo_root)
+    if nested_reason is not None:
         if archive_dir is not None:
             shutil.rmtree(archive_dir, ignore_errors=True)
         return {
             "removed": False,
             "archived": None,
             "skipped": True,
-            "warning": "skipped in-use worktree",
+            "warning": f"skipped worktree: {nested_reason}",
+            "error": None,
+        }
+    post_reason = _live_path_protection_reason(
+        worktree,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        config=config,
+        state=state,
+        fresh=True,
+    )
+    if post_reason is not None:
+        if archive_dir is not None:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+        return {
+            "removed": False,
+            "archived": None,
+            "skipped": True,
+            "warning": f"skipped protected worktree: {post_reason}",
             "error": None,
         }
 
@@ -996,25 +1260,7 @@ SESSION_CLAIM_FILENAME = ".orchestrator-session"
 
 
 def _worktree_reference_candidates(path: Path, repo_root: Path, raw_path: str = "") -> set[str]:
-    candidates = {str(path)}
-    if raw_path:
-        candidates.add(raw_path)
-    roots = {repo_root}
-    try:
-        roots.add(repo_root.resolve())
-    except OSError:
-        pass
-    for item in [path, *([Path(raw_path)] if raw_path else [])]:
-        for base in roots:
-            try:
-                rel = item.relative_to(base)
-            except ValueError:
-                continue
-            rel_posix = rel.as_posix()
-            if rel_posix and rel_posix != ".":
-                candidates.add(rel_posix)
-                candidates.add(f"./{rel_posix}")
-    return candidates
+    return _path_reference_candidates(path, repo_root, raw_path)
 
 
 def _protected_worktree(
@@ -1027,60 +1273,30 @@ def _protected_worktree(
     open_texts: tuple[str, ...] = (),
     process_texts: list[str] | None = None,
     raw_path: str = "",
+    other_worktree_paths: Iterable[Path] = (),
 ) -> str | None:
-    """Why this worktree must not be reclaimed, or None if it may be.
-
-    Reclamation used to ask "is this under .artifacts/worktrees/auto?" and skip
-    everything else. Workers create review and verification worktrees wherever
-    they happen to be standing -- .artifacts/worktrees/review/,
-    .artifacts/review-tmp/, /tmp/<task>-review -- so of 86 registered worktrees
-    exactly one was in scope, and 80 could never be reclaimed at all.
-
-    Asking the inverse question covers every one of them without enumerating
-    paths that the next ad-hoc location would escape anyway. git already knows
-    where every worktree is; the only thing worth writing down is which ones
-    are load-bearing.
-
-    The protected set stays small because removal is not destructive to
-    history: `git worktree remove` keeps the branch and its commits, so only
-    uncommitted work is at stake, and that is archived before removal.
-    """
+    """Why this worktree must not be reclaimed, or None if it may be."""
     if path == repo_root:
         return "canonical checkout"
-    if str(path) in active_roots:
-        return "active worker workspace"
-    # The supervisor executes from a release worktree. Removing one pulls the
-    # code out from under the running process.
-    if _path_is_within(path, repo_root / ".artifacts" / "releases"):
+    releases_root = repo_root / ".artifacts" / "releases"
+    if _path_is_within(path, releases_root) or _path_is_within(releases_root, path):
         return "release snapshot"
-    # Nothing here knew that a session -- a person, or an agent working
-    # interactively -- can be standing in a worktree. Only dispatched workers
-    # register a workspace, so any tree an interactive session opened was
-    # reclaimed out from under it, which left the canonical checkout as the
-    # only place such a session could safely work. That is precisely how four
-    # sessions ended up sharing one working tree and moving each other's HEAD.
-    #
-    # The claim is a file the session writes in the tree it is using, so the
-    # answer stays with the thing being protected rather than in a list here
-    # that the next location would escape. Removing the file gives the tree
-    # back; the sweep needs no further knowledge of who claimed it.
     if (path / SESSION_CLAIM_FILENAME).exists():
         return "claimed by a session"
-    if active_run_names:
-        parts = set(path.parts)
-        if raw_path:
-            parts.update(Path(raw_path).parts)
-        if parts & set(active_run_names):
-            return "active worker scratch run"
-    if any(_path_is_within(path, sroot) for sroot in active_scratch_roots):
-        return "active worker scratch run"
-    if open_texts:
-        candidates = _worktree_reference_candidates(path, repo_root, raw_path)
-        if any(path_referenced_in_text(text, cand) for text in open_texts for cand in candidates):
-            return "open task reference"
-    if process_texts is not None and _worktree_in_use(path, raw_path, process_texts=process_texts):
-        return "in use by live process"
-    return None
+    for other in other_worktree_paths:
+        if other != path and _path_is_within(other, path):
+            return "contains nested registered worktree"
+    return _live_path_protection_reason(
+        path,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        active_roots=active_roots,
+        active_run_names=active_run_names,
+        active_scratch_roots=active_scratch_roots,
+        open_texts=open_texts,
+        process_texts=process_texts,
+        fresh=False,
+    )
 
 
 def _cleanup_registered_worker_worktrees(
@@ -1136,6 +1352,28 @@ def _cleanup_registered_worker_worktrees(
             "unlocked": 0,
             "errors": [board_err or "unreadable status_file"],
         }
+    process_texts, proc_err = _safe_process_reference_texts()
+    if proc_err is not None or process_texts is None:
+        return {
+            "checked": 0,
+            "removed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "archived": 0,
+            "unlocked": 0,
+            "errors": [proc_err or "process query failed"],
+        }
+    records, wt_err = _registered_worktrees_checked(repo_root)
+    if wt_err is not None or records is None:
+        return {
+            "checked": 0,
+            "removed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "archived": 0,
+            "unlocked": 0,
+            "errors": [wt_err or "git worktree list failed"],
+        }
 
     cutoff = None
     if respect_retention:
@@ -1146,12 +1384,26 @@ def _cleanup_registered_worker_worktrees(
     active_roots = active_worker_workspace_roots(state)
     active_run_names = active_worker_scratch_run_names(state)
     active_scratch_roots = active_worker_scratch_roots(config, state)
-    process_texts = process_reference_texts()
     checked = removed = skipped = failed = archived = unlocked = 0
     errors: list[str] = []
     warnings: list[str] = []
 
-    for record in sorted(_registered_worktrees(repo_root), key=lambda item: str(item.get("path") or "")):
+    remaining_worktree_paths: set[Path] = {
+        Path(str(item.get("path") or "").strip()).expanduser().resolve()
+        for item in records
+        if str(item.get("path") or "").strip()
+    }
+    ordered_records = sorted(
+        records,
+        key=lambda item: (
+            -len(Path(str(item.get("path") or "").strip()).expanduser().resolve().parts)
+            if str(item.get("path") or "").strip()
+            else 0,
+            str(item.get("path") or ""),
+        ),
+    )
+
+    for record in ordered_records:
         if max_removed and removed >= max_removed:
             break
         raw_path = str(record.get("path") or "").strip()
@@ -1168,6 +1420,7 @@ def _cleanup_registered_worker_worktrees(
                 open_texts=open_texts,
                 process_texts=process_texts,
                 raw_path=raw_path,
+                other_worktree_paths=remaining_worktree_paths,
             )
             is not None
         ):
@@ -1203,7 +1456,7 @@ def _cleanup_registered_worker_worktrees(
             continue
         try:
             outcome = _cleanup_registered_worktree(
-                repo_root, path, cleanup_settings, raw_path=raw_path, config=config
+                repo_root, path, cleanup_settings, raw_path=raw_path, config=config, state=state
             )
         except Exception as exc:
             failed += 1
@@ -1217,6 +1470,7 @@ def _cleanup_registered_worker_worktrees(
                 warnings.append(f"{path}: {warning}")
             continue
         if outcome.get("removed"):
+            remaining_worktree_paths.discard(path)
             removed += 1
             if outcome.get("archived"):
                 archived += 1
