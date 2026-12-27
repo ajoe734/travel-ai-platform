@@ -1113,7 +1113,13 @@ def _non_full_run(run: dict[str, Any]) -> str:
                     for item in DEFAULT_FULL_CI_GATE["workflows"]
                 )
             )
-            if is_run_name or is_legacy_title:
+            # Dynamic run names do not carry the static workflow title, so
+            # keep the configured path as their workflow identity fence too.
+            # Otherwise an unrelated workflow can suppress a failed fast run.
+            if (is_run_name and any(
+                run.get("path") == item["path"]
+                for item in DEFAULT_FULL_CI_GATE["workflows"]
+            )) or is_legacy_title:
                 return kind
     return ""
 
@@ -1366,14 +1372,16 @@ def _cancelled_full_ci_retry(task: dict[str, Any], entry: dict[str, Any]) -> boo
     candidate_sha = str(task.get("candidate_sha") or "").strip()
     handoff = task.get("candidate_review_handoff") or {}
     trigger = entry.get("full_ci_trigger") or {}
+    trigger_candidate_sha = str(trigger.get("candidate_sha") or "")
     required = [item for item in workflows if isinstance(item, dict) and item.get("required")]
     has_cancelled = any(item.get("status") == "cancelled" for item in required)
     benign_gate = has_cancelled and all(
-        item.get("status") in {"cancelled", "missing"} for item in required
+        item.get("status") in {"success", "cancelled", "missing"} for item in required
     )
     benign_timeout = (
         bool(required)
         and trigger.get("state") == "unobserved_timeout"
+        and trigger_candidate_sha == candidate_sha
         and gate.get("candidate_sha") == candidate_sha
         and all(item.get("status") == "missing" for item in required)
     )
@@ -1388,7 +1396,12 @@ def _cancelled_full_ci_retry(task: dict[str, Any], entry: dict[str, Any]) -> boo
         # An explicit owner start clears this retained handoff.  It is then a
         # new repair round, not permission to resurrect the old candidate.
         and isinstance(handoff, dict)
+        and handoff.get("owner") == task.get("owner")
         and handoff.get("candidate_sha") == candidate_sha
+        and handoff.get("candidate_branch") == task.get("candidate_branch")
+        and handoff.get("candidate_generation") == task.get("candidate_generation")
+        and bool(handoff.get("reviewer"))
+        and handoff.get("reviewer") != handoff.get("owner")
         and (benign_gate or benign_timeout)
     )
 
@@ -3210,13 +3223,16 @@ def reconcile_candidate_lifecycle(
         entry = task_bus_entry(bus_state, str(task["id"]))
         for key in ("candidate_head_mismatch", "owner_verification"):
             changed = entry.pop(key, None) is not None or changed
-        # A merge conflict or closed PR was already returned to the owner and
-        # invalidated its handoff where appropriate.  A stale cancelled run
-        # from an otherwise unrelated workflow observation must not rewrite
-        # that terminal repair reason to an ordinary CI failure.
-        if task.get("ci_status") in {"merge_conflict", "closed"}:
-            continue
         ci_status, ci_run_url = candidate_ci_status(observation)
+        # Preserve a previously recorded terminal repair reason against a
+        # later stale CI observation, but never use that old value to suppress
+        # a newly observed merge conflict/closure: the latter must traverse
+        # reconcile-candidate so it clears the frozen handoff.
+        if (
+            task.get("ci_status") in {"merge_conflict", "closed"}
+            and ci_status not in {"merge_conflict", "closed"}
+        ):
+            continue
         reconcile_msg = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
         gate_cfg = full_ci_gate_settings(config)
         if (
@@ -3225,6 +3241,7 @@ def reconcile_candidate_lifecycle(
                 (
                     task.get("status") == "integrating"
                     and task.get("reviewed_sha") == candidate_sha
+                    and ci_status not in {"merge_conflict", "closed"}
                 )
                 or retrying_cancelled_full_ci
             )
@@ -3238,18 +3255,27 @@ def reconcile_candidate_lifecycle(
                 observation,
                 candidate_branch=str(task.get("candidate_branch") or ""),
             )
-            entry["full_ci_gate"] = gate
-            _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
-            observed_changed = _record_full_ci_observed_workflows(
-                config,
-                bus_state,
-                entry,
-                repo=repo,
-                number=number,
-                candidate_sha=candidate_sha,
-                gate=gate,
-                sync_trigger=True,
+            # A cancelled/timeout retry is permitted only because this entry
+            # retains the prior benign evidence.  Intermediate polls must not
+            # replace it: doing so would make the eventual all-green poll look
+            # like an ordinary failed candidate and permanently lose recovery.
+            retain_retry_snapshot = retrying_cancelled_full_ci and not (
+                gate["satisfied"] or gate["failed"]
             )
+            observed_changed = False
+            if not retain_retry_snapshot:
+                entry["full_ci_gate"] = gate
+                _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
+                observed_changed = _record_full_ci_observed_workflows(
+                    config,
+                    bus_state,
+                    entry,
+                    repo=repo,
+                    number=number,
+                    candidate_sha=candidate_sha,
+                    gate=gate,
+                    sync_trigger=True,
+                )
             trigger_entry = entry.get("full_ci_trigger") or {}
             operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
             unpassable_changed = False

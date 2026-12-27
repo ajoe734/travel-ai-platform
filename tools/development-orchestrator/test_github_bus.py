@@ -2974,6 +2974,15 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
                 rv_run_updates={"head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}"},
                 wb_run_updates={"head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}"},
             )
+            # A later poll can observe only one new run in progress.  It is
+            # not new failure evidence and must retain the cancelled snapshot
+            # that authorizes the eventual same-SHA recovery.
+            in_progress = self._full_obs(
+                include_wb=True, changed_files=["services/api/main.py"], headRefOid=sha,
+                rv_run_updates={"head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}",
+                                "status": "in_progress", "conclusion": None},
+                wb_run_updates={"head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}"},
+            )
             observation = cancelled
             merges: list[str] = []
 
@@ -2993,6 +3002,11 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
                 self.assertEqual((board_task()["status"], board_task()["ci_status"]), ("in_progress", "failure"))
                 self.assertEqual(state["tasks"]["CANCELLED-E2E"]["full_ci_gate"]["workflows"][0]["status"], "cancelled")
 
+                observation = in_progress
+                github_bus.reconcile_candidate_lifecycle(config, state, github_bus.load_status(config), self.REPO)
+                self.assertEqual((board_task()["status"], board_task()["ci_status"]), ("in_progress", "failure"))
+                self.assertEqual(state["tasks"]["CANCELLED-E2E"]["full_ci_gate"]["workflows"][0]["status"], "cancelled")
+
                 observation = full_success
                 github_bus.reconcile_candidate_lifecycle(config, state, github_bus.load_status(config), self.REPO)
                 self.assertEqual((board_task()["status"], board_task()["ci_status"]), ("integrating", "success"))
@@ -3002,7 +3016,10 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             self.assertEqual(merges, [sha])
 
     def test_cancelled_retry_refuses_real_failure_incomplete_or_changed_candidate(self) -> None:
-        handoff = {"candidate_sha": self.SHA, "candidate_branch": self.BRANCH, "candidate_generation": "gen-1"}
+        handoff = {
+            "owner": "Antigravity", "reviewer": "Codex", "candidate_sha": self.SHA,
+            "candidate_branch": self.BRANCH, "candidate_generation": "gen-1",
+        }
         task = self._task(status="in_progress", ci_status="failure", candidate_generation="gen-1", candidate_review_handoff=handoff)
         base_gate = {"candidate_sha": self.SHA, "workflows": [
             {"required": True, "status": "cancelled"}, {"required": True, "status": "cancelled"},
@@ -3024,13 +3041,16 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
                 reconcile.assert_not_called()
 
     def test_unobserved_timeout_with_only_missing_workflows_can_reconcile_same_sha_success(self) -> None:
-        handoff = {"candidate_sha": self.SHA, "candidate_branch": self.BRANCH, "candidate_generation": "gen-1"}
+        handoff = {
+            "owner": "Antigravity", "reviewer": "Codex", "candidate_sha": self.SHA,
+            "candidate_branch": self.BRANCH, "candidate_generation": "gen-1",
+        }
         task = self._task(status="in_progress", ci_status="failure", candidate_generation="gen-1", candidate_review_handoff=handoff)
         state = {"tasks": {"FULL-GATE-001": {
             "full_ci_gate": {"candidate_sha": self.SHA, "workflows": [
                 {"required": True, "status": "missing"}, {"required": True, "status": "missing"},
             ]},
-            "full_ci_trigger": {"state": "unobserved_timeout"},
+            "full_ci_trigger": {"state": "unobserved_timeout", "candidate_sha": self.SHA},
         }}}
         with (
             mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
@@ -3041,12 +3061,88 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             self.assertTrue(github_bus.reconcile_candidate_lifecycle(self._config(), state, {"tasks": [task]}, self.REPO))
         self.assertEqual(reconcile.call_args.kwargs["extra_env"]["CANDIDATE_CI_STATUS"], "success")
 
+    def test_cancelled_retry_requires_complete_handoff_and_allows_success_plus_cancelled(self) -> None:
+        handoff = {
+            "owner": "Antigravity", "reviewer": "Codex", "candidate_sha": self.SHA,
+            "candidate_branch": self.BRANCH, "candidate_generation": "gen-1",
+        }
+        task = self._task(
+            status="in_progress", ci_status="failure", candidate_generation="gen-1",
+            candidate_review_handoff=handoff,
+        )
+        entry = {"full_ci_gate": {"candidate_sha": self.SHA, "workflows": [
+            {"required": True, "status": "success"}, {"required": True, "status": "cancelled"},
+        ]}}
+        self.assertTrue(github_bus._cancelled_full_ci_retry(task, entry))
+        for key, value in (("owner", "Other"), ("candidate_branch", "other"),
+                           ("candidate_generation", "other"), ("reviewer", "Antigravity")):
+            with self.subTest(handoff_field=key):
+                invalid = dict(handoff)
+                invalid[key] = value
+                self.assertFalse(github_bus._cancelled_full_ci_retry(
+                    {**task, "candidate_review_handoff": invalid}, entry,
+                ))
+        timeout_entry = {
+            "full_ci_gate": {"candidate_sha": self.SHA, "workflows": [
+                {"required": True, "status": "missing"}, {"required": True, "status": "missing"},
+            ]},
+            "full_ci_trigger": {"state": "unobserved_timeout"},
+        }
+        self.assertFalse(github_bus._cancelled_full_ci_retry(task, timeout_entry))
+
+    def test_new_dirty_observation_uses_board_transaction_and_clears_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            board_path = root / "ai-status.json"
+            config = self._config(
+                bus_state_path=root / "github-bus-state.json",
+                activity_log_path=root / "events.jsonl",
+                status_file=board_path,
+            )
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run([
+                "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                "commit", "-q", "--allow-empty", "--no-verify", "-m", "candidate",
+            ], cwd=root, check=True)
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+            pr_url = f"https://github.com/{self.REPO}/pull/{self.PR_NUMBER}"
+            board_path.write_text(json.dumps({"sprint": "test", "objective": "dirty", "handoffs": [], "blockers": [], "tasks": [{
+                "id": "DIRTY-E2E", "title": "Dirty", "phase": "Tooling", "status": "in_progress",
+                "owner": "Antigravity", "reviewer": "Codex", "depends_on": [], "artifacts": [], "next": "working",
+                "last_update": "2026-12-27T01:00:00Z", "mutates_canonical": True, "candidate_lifecycle_version": 1,
+            }]}))
+            for command, actor, args, env in (
+                ("handoff", "Antigravity", ["DIRTY-E2E", "Codex", "ready"],
+                 {"CANDIDATE_SHA": sha, "CANDIDATE_BRANCH": self.BRANCH, "PR_URL": pr_url}),
+                ("approve", "Codex", ["DIRTY-E2E", "same SHA"], {"REVIEWED_SHA": sha}),
+            ):
+                result = run_task_board_command(config, command, args, environ={"AI_NAME": actor, **env})
+                self.assertTrue(result.ok, result.error)
+            dirty = self._full_obs(headRefOid=sha, mergeStateStatus="DIRTY")
+            dirty["url"] = pr_url
+            with (
+                mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+                mock.patch.object(github_bus, "candidate_pr_observation", return_value=dirty),
+            ):
+                state = github_bus.load_bus_state(config)
+                self.assertTrue(github_bus.reconcile_candidate_lifecycle(config, state, github_bus.load_status(config), self.REPO))
+            task = json.loads(board_path.read_text())["tasks"][0]
+            self.assertEqual((task["status"], task["ci_status"]), ("in_progress", "merge_conflict"))
+            self.assertIsNone(task["candidate_review_handoff"])
+
     def test_dynamic_run_name_identity_accepts_only_same_pr_head_forms(self) -> None:
         spec = github_bus.DEFAULT_FULL_CI_GATE["workflows"][0]
         for label in ("pr-full", "pr-fast", "pr-label-only"):
             run = self._run(101, f"{label} {self.SHA}", self.RV_PATH, display_title=f"{label} {self.SHA}")
             with self.subTest(label=label):
                 self.assertTrue(github_bus._workflow_matches_spec(run, spec))
+        self.assertEqual(
+            github_bus._non_full_run(self._run(
+                101, f"pr-fast {self.SHA}", ".github/workflows/other.yml",
+                display_title=f"pr-fast {self.SHA}",
+            )),
+            "",
+        )
         for name in ("", f"pr-full {self.OLD_SHA}", f"pr-other {self.SHA}"):
             run = self._run(101, name, self.RV_PATH, display_title=name)
             with self.subTest(name=name):
