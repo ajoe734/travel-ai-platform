@@ -54,7 +54,7 @@ class FakeModel:
         sent = json.loads(body["input"])
         self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
         if "passage" in sent:
-            status, text = "completed", json.dumps({"quote": "", "asked": "", "about": "", "same": "YES"})
+            status, text = "completed", json.dumps({"asked": "", "about": "", "same": "YES"})
         else:
             answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
             if isinstance(answer, Exception):

@@ -90,7 +90,7 @@ def consistent(status, supports):
             return judge_reviews([(item["text"], f"答案 {item['n'] if status == 'CONFLICT' else ''}")
                                   if item["n"] in (supports or ()) else ("", "") for item in sent["passages"]],
                                  status, supports)
-        return dict(quote=sent["passage"], asked="", about="", same="YES")
+        return dict(asked="", about="", same="YES")
     return reply
 
 
@@ -411,7 +411,7 @@ def test_recorded_judgements_through_both_channels(monkeypatch, channel, questio
     步驟 3 以替身回答相符，因此這裡只驗步驟 1、2 與程式核對，不驗步驟 3 的模型品質。
     """
     outputs = dict(evidence_verdict_1_1=judge_output(*first), evidence_reviews_1_0=judge_reviews(facts, *second),
-                   evidence_subject_1_0=dict(quote="", asked="", about="", same="YES"))
+                   evidence_subject_1_0=dict(asked="", about="", same="YES"))
     mapping = _make_mapping(channel=channel)
     chunks = [_make_chunk(mapping, chunk_id=f"c-{i}", content=text) for i, text in enumerate(texts)]
     connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response(chunks)))

@@ -22,7 +22,7 @@ TEXTS = ("停車場在地下一樓。", "入住時間為下午三點。")
 
 
 STEPS = ("evidence_verdict_1_1", "evidence_reviews_1_0", "evidence_subject_1_0")
-SUBJECT = dict(quote="", asked="", about="", same="YES")
+SUBJECT = dict(asked="", about="", same="YES")
 
 
 def steps(first, second=None, third=SUBJECT):
