@@ -272,6 +272,10 @@ def test_wrong_key_result_notification_blocks_progress_and_resolution(conn, tena
         assert remedy_repository.resolution_blockers(
             conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=3,
         ) == [result["id"]]
+        with pytest.raises(ValueError, match="通知不存在"):
+            delivery_receipt(conn, result["id"], dict(
+                key=target["key"], tenant_id=tenant_a, evidence="channel", verified=True, state="DELIVERED",
+            ))
 
 
 @pytest.mark.parametrize("bad_json", [None, "{}", "true", '"receipt"', '["receipt"]'])
@@ -313,6 +317,10 @@ def test_invalid_delivery_evidence_blocks_resolution_and_repairs_via_receipt(con
         assert remedy_repository.resolution_blockers(
             conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=3,
         ) == [result["id"]]
+        with pytest.raises(ValueError, match="通知不存在"):
+            delivery_receipt(conn, result["id"], dict(
+                key=target["key"], tenant_id=tenant_a, evidence="channel", verified=True, state="DELIVERED",
+            ))
         for late_state in ("FAILED", "PENDING"):
             delivery_receipt(conn, result["id"], dict(
                 key=key, tenant_id=tenant_a, evidence="late", verified=True, state=late_state,
@@ -704,6 +712,14 @@ def test_missing_result_notification_row_blocks_progress_and_resolution(
             conn, tenant_id=tenant_b, complaint_id=cid, expected_revision=2,
         )
     with db.tenant_transaction(conn, tenant_a):
+        with pytest.raises(ValueError, match="通知不存在"):
+            delivery_receipt(conn, action_id, dict(
+                key="result:" + action_id, tenant_id=tenant_a, evidence="channel", verified=True, state="DELIVERED",
+            ))
+        assert conn.execute(
+            "SELECT count(*) FROM remedy_notification WHERE tenant_id=%s AND remedy_action_id=%s",
+            (tenant_a, action_id),
+        ).fetchone()[0] == 0
         remedy_repository.record_remedy_notification(
             conn, tenant_id=tenant_a, notification_id=uid(), remedy_action_id=action_id,
             business_key="result:" + action_id, state="DELIVERED", evidence={"receipt": "delivered"},
@@ -751,7 +767,9 @@ def test_failed_complaint_refund_still_waits_for_result_delivery(conn, tenant_a,
             reason="旅客補件", evidence="新憑證", request_id=uid(), unresolved_items=["複查"], due_at=due) == 4
 
 
-def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(conn, tenant_a, setup, monkeypatch):
+def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(
+    conn, tenant_a, tenant_b, setup, monkeypatch,
+):
     from psycopg.types.json import Jsonb
     from db.repository import execution_repository
     from services.aftercare.decision import apply_policy, evaluate
@@ -760,6 +778,19 @@ def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(
     from services.authorization.errors import AuthorizationError
 
     source, service, args, case = setup
+
+    def tenant_counts():
+        with db.tenant_transaction(conn, tenant_a):
+            return conn.execute("""SELECT
+                (SELECT count(*) FROM remedy_action WHERE tenant_id=%(store)s),
+                (SELECT count(*) FROM customer_consent WHERE tenant_id=%(store)s),
+                (SELECT count(*) FROM refund WHERE tenant_id=%(store)s),
+                (SELECT count(*) FROM outbox_event WHERE tenant_id=%(store)s),
+                (SELECT count(*) FROM execution_attempt WHERE tenant_id=%(store)s),
+                (SELECT count(*) FROM credit_ledger_entry WHERE tenant_id=%(store)s)""",
+                dict(store=tenant_a)).fetchone()
+
+    baseline_counts = tenant_counts()
 
     # 1. 缺少 decision_request 列
     with db.tenant_transaction(conn, tenant_a):
@@ -792,6 +823,7 @@ def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(
     with pytest.raises(ValueError, match="例外決策不符或尚未批准"):
         service.execute(conn, tenant_id=tenant_a, actor=source.actor, preview=missing_preview)
     assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
+    assert tenant_counts() == baseline_counts
 
     # 2. 缺少確認證據
     source.changes.pop("limit", None)
@@ -803,17 +835,26 @@ def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(
     with db.tenant_transaction(conn, tenant_a):
         assert conn.execute("SELECT count(*) FROM remedy_action WHERE tenant_id=%s", (tenant_a,)).fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM customer_consent WHERE tenant_id=%s", (tenant_a,)).fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM refund WHERE tenant_id=%s", (tenant_a,)).fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM credit_ledger_entry WHERE tenant_id=%s", (tenant_a,)).fetchone()[0] == 0
     assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
     source.confirmation = orig_confirmation
 
-    # 3. 更換操作人或同一操作人失去權限。
-    with pytest.raises(ValueError, match="無權操作"):
-        service.execute(conn, **dict(request, actor=uid()))
+    # 3. 另一位有訂單權限的操作人仍須重新試算，原操作人失去權限及跨店執行皆須拒絕。
+    with monkeypatch.context() as changed:
+        other = uid()
+        changed.setattr(source, "actor", other)
+        assert source.permits(conn, other, "REFUND", args["order_id"])
+        with pytest.raises(ValueError, match="無權操作"):
+            service.execute(conn, **dict(request, actor=other))
     with monkeypatch.context() as denied:
         denied.setattr(source, "permits", lambda *args: False)
         with pytest.raises(ValueError, match="無權操作"):
             service.execute(conn, **request)
+    with pytest.raises(ValueError, match="無試算"):
+        service.execute(conn, **dict(request, tenant_id=tenant_b))
     assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
+    assert tenant_counts() == baseline_counts
 
     # 4. 派送租約不可用：整筆交易回滾，無供應商寫入
     preview = source.approved
@@ -827,16 +868,26 @@ def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(
             postcondition_version="1", postcondition={"verified": True},
         )
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
-        execution_repository.claim_new_task_for_dispatch(
+        held = execution_repository.claim_new_task_for_dispatch(
             conn, tenant_id=tenant_a, task_id=busy_task, holder="other-worker",
             now=now.isoformat(), lease_until=(now + timedelta(minutes=5)).isoformat(),
         )
-    monkeypatch.setattr(service, "_action_id", lambda: busy_task)
-    with pytest.raises(ValueError, match="操作已被領取或內容不符"):
-        service.execute(conn, **request)
-    monkeypatch.undo()
+        assert held and held["lease_holder"] == "other-worker"
+    with monkeypatch.context() as occupied:
+        occupied.setattr(service, "_action_id", lambda: busy_task)
+        with pytest.raises(ValueError, match="操作已被領取或內容不符"):
+            service.execute(conn, **request)
     with db.tenant_transaction(conn, tenant_a):
-        assert conn.execute("SELECT count(*) FROM remedy_action WHERE tenant_id=%s", (tenant_a,)).fetchone()[0] == 0
+        assert conn.execute("""SELECT status,lease_holder,lease_fence_token,lease_until
+            FROM execution_task WHERE tenant_id=%s AND id=%s""", (tenant_a, busy_task)).fetchone() == (
+                "EXECUTING", "other-worker", held["lease_fence_token"], held["lease_until"])
+        assert conn.execute("""SELECT
+            (SELECT count(*) FROM remedy_action WHERE tenant_id=%(store)s AND id=%(task)s),
+            (SELECT count(*) FROM customer_consent WHERE tenant_id=%(store)s AND target_id=%(preview)s),
+            (SELECT count(*) FROM refund WHERE tenant_id=%(store)s AND remedy_action_id=%(task)s),
+            (SELECT count(*) FROM outbox_event WHERE tenant_id=%(store)s AND aggregate_id=%(task)s),
+            (SELECT count(*) FROM execution_attempt WHERE tenant_id=%(store)s AND task_id=%(task)s)""",
+            dict(store=tenant_a, task=busy_task, preview=request["preview"])).fetchone() == (0, 0, 0, 0, 0)
     assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
 
     # 5. 查核租約不可用：不呼叫 lookup 也不新增 attempt
@@ -867,3 +918,26 @@ def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(
         )
     assert service.reconcile(conn, tenant_id=tenant_a, action=action)["state"] == "SUCCEEDED"
     assert [m for m, _ in source.calls] == ["submit", "lookup"]
+
+    # 6. 過期原單版本：拒絕執行，無新增供應商呼叫或帳本寫入
+    source.item = uid()
+    stale_request = approve(conn, tenant_a, setup)
+    with db.tenant_transaction(conn, tenant_a):
+        conn.execute(
+            "UPDATE order_record SET revision=revision+1 WHERE tenant_id=%s AND id=%s",
+            (tenant_a, args["order_id"]),
+        )
+    with pytest.raises(ValueError, match="試算已變，需重新確認"):
+        service.execute(conn, **stale_request)
+    assert len(source.calls) == 2 and balance(conn, tenant_a, args) == (0, 60)
+    with db.tenant_transaction(conn, tenant_a):
+        assert conn.execute(
+            "SELECT count(*) FROM remedy_action WHERE tenant_id=%s AND preview_id=%s",
+            (tenant_a, stale_request["preview"]),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT count(*) FROM refund WHERE tenant_id=%s", (tenant_a,),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT count(*) FROM credit_ledger_entry WHERE tenant_id=%s", (tenant_a,),
+        ).fetchone()[0] == 0

@@ -99,6 +99,7 @@ def test_legacy_delivered_without_valid_evidence_only_repairs_on_verified_delive
     conn = Mock()
     tenant_id, action = str(uuid4()), str(uuid4())
     key = "result:" + action
+    current = [legacy_evidence]
 
     def execute(sql, params=None):
         cursor = Mock()
@@ -109,10 +110,11 @@ def test_legacy_delivered_without_valid_evidence_only_repairs_on_verified_delive
         elif "INSERT INTO remedy_notification" in sql:
             cursor.fetchone.return_value = None
         elif "SELECT remedy_action_id, state, evidence" in sql:
-            cursor.fetchone.return_value = (action, "DELIVERED", legacy_evidence)
+            cursor.fetchone.return_value = (action, "DELIVERED", current[0])
         elif "SELECT remedy_action_id, state" in sql:
             cursor.fetchone.return_value = (action, "DELIVERED")
         elif "UPDATE remedy_notification" in sql:
+            current[0] = json.loads(params[1])
             cursor.fetchone.return_value = None
         else:
             pytest.fail(f"未預期的查詢: {sql}")
@@ -134,6 +136,31 @@ def test_legacy_delivered_without_valid_evidence_only_repairs_on_verified_delive
     stored = json.loads(updates[0].args[1][1])
     assert isinstance(stored, dict) and stored["evidence"] == "channel-repair"
     assert stored["verified"] is True and stored["state"] == "DELIVERED"
+
+    # 首次有效證據寫入後，後續送達或遲到非送達回執不得覆寫。
+    for subsequent_state, proof in (
+        ("DELIVERED", "channel-second"),
+        ("FAILED", "late-after"),
+        ("PENDING", "late-after"),
+    ):
+        service.delivery_receipt(conn, action, dict(
+            key=key, tenant_id=tenant_id, evidence=proof, verified=True, state=subsequent_state,
+        ))
+    assert [query for query in conn.execute.call_args_list if "UPDATE remedy_notification" in query.args[0]] == updates
+    assert current[0] == stored
+
+
+@pytest.mark.parametrize("verified, evidence", [(False, "channel"), (True, "")])
+def test_delivery_receipt_rejects_unverified_or_empty_evidence(verified, evidence):
+    conn = Mock()
+    tenant_id, action = str(uuid4()), str(uuid4())
+    conn.execute.return_value.fetchone.return_value = (tenant_id, "read committed")
+    with pytest.raises(ValueError, match="通知回執不符"):
+        service.delivery_receipt(conn, action, dict(
+            key="result:" + action, tenant_id=tenant_id, evidence=evidence,
+            verified=verified, state="DELIVERED",
+        ))
+    assert not any("remedy_notification" in query.args[0] for query in conn.execute.call_args_list)
 
 
 @pytest.mark.parametrize("notice, evidence, projected", [

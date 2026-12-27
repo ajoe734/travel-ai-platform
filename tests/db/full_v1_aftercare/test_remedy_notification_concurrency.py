@@ -333,6 +333,30 @@ def test_uncommitted_delivery_receipt_blocks_resolution_until_commit_or_rollback
             resolution_reason="跨店結案", unresolved_items=[], customer_responded=True,
         )
 
+    with db.tenant_transaction(conn, tenant_a):
+        final_complaint = conn.execute(
+            "SELECT status, revision FROM complaint WHERE tenant_id=%s AND id=%s",
+            (tenant_a, complaint_id),
+        ).fetchone()
+        complaint_events = conn.execute(
+            """SELECT count(*) FROM outbox_event
+                WHERE tenant_id=%s AND aggregate_type='Complaint' AND aggregate_id=%s""",
+            (tenant_a, complaint_id),
+        ).fetchone()[0]
+        ledger_counts = conn.execute(
+            """SELECT
+                (SELECT count(*) FROM refund WHERE tenant_id=%(store)s),
+                (SELECT count(*) FROM credit_ledger_entry WHERE tenant_id=%(store)s)""",
+            dict(store=tenant_a),
+        ).fetchone()
+        if commit:
+            assert final_complaint == ("RESOLVED", 2)
+            assert complaint_events == 1
+        else:
+            assert final_complaint == ("RESOLVING", 1)
+            assert complaint_events == 0
+        assert ledger_counts == (0, 0)
+
 
 def test_legacy_delivered_without_evidence_repairs_once_and_ignores_late_non_delivery(
     conn, tenant_a, case_factory, work_factory, payment_chain_factory,
