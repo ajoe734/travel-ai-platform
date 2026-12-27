@@ -1,6 +1,6 @@
-# FV1-IMPROVEMENT-DEV-2 觀察期契約 v1
+# FV1-UI-OPERATIONS-DEV-3 觀察期控制契約 v1.1
 
-本卡接續 FV1-IMPROVEMENT 與 #39（82ac9ffa4bf408d3dcb36333296d4e9ed4ca8715）。母卡在商家提案討論及期滿查核時呼叫 [InsightService](../../../services/insights/service.py)。沿用已驗證的租戶交易、授權操作者、可信時鐘與受控來源。來源整合端須提供可按 ref、version、updated_at 回查的兩期快照。依 migration 0014，一個據點對應一個 tenant。正式渠道、政策、發布、帳務及對外驗收留在母卡。
+本卡接續 FV1-IMPROVEMENT 與 #39（82ac9ffa4bf408d3dcb36333296d4e9ed4ca8715）。母卡在商家提案討論及期滿查核時呼叫 [InsightService](../../../services/insights/service.py)。沿用已驗證的租戶交易、授權操作者、可信時鐘與受控來源。來源整合端須提供可按 ref、version、updated_at 回查的兩期快照。依 migration 0014，一個據點對應一個 tenant；控制入口只接受有 organization 的據點及 UUID 字串 actor_id，無 organization 的舊 tenant 不能使用控制。PostgreSQL 案例建立同 organization 的兩店與同一 actor 的 store_membership，且控制、讀取、評估、重連與並發交易均以 `full_v1.store_transaction` 帶入 tenant 與 actor。正式渠道、政策、發布、帳務及對外驗收留在母卡。
 
 ## 寫入及重驗
 
@@ -9,6 +9,32 @@
 3. 逐指標經 record_observation 寫入 operating_insight。只按同指標、單位、幣別比較兩期分子與分母。coverage 分列 source_failed、disconnected、insufficient_sample、partial、promotion，可並存。成功快照早於該期截止時另列 stale_sources 與 partial。空白或失敗不補零。causality 固定為 not_established，差異不代表因果收益。
 4. [repository](../../../db/repository/insight_repository.py) 用 tenant、case、work 聯結並鎖定提案，與 revise_proposal 序列化。依 0010 至 0012 的複合外鍵、RLS 與不可變觸發器，在同一交易追加 merchant_discussion_message。以租戶、提案、版本、事件種類產生固定 UUID。保留 improvement-window-v1 給專用入口。DECISION 存設定，FACT 存結果 ID、摘要及查核時間，source_refs 指向結果與雜湊。一般討論或獨立洞察不能替換索引。未新增或更新 Work。
 5. get_observation_window 指定 revision 查歷史，DEFERRED 可讀理由，RECORDED 可讀當次結果與來源。RECORDED 只代表已記錄，含查詢失敗。相同計算摘要重播讀回原列，同版不同結果拒絕。修訂沿用 revise_proposal 的狀態限制及版本檢查，拒絕舊版寫入。觀察不授予批准、不結案。
+
+## v1.1 可停止或延長追蹤
+
+延長只增加觀察迄日，原提案、決定、revision、基準期間、Work 與執行狀態均不改寫。
+控制事件在同一提案列鎖下依 `control:{sequence}` 追加；它必須帶回 tenant、proposal、case、work、revision、操作者、原決定雜湊及日期。錯誤關聯、舊 revision、過期 sequence、跨租戶與已記錄結果均拒絕。相同 `sequence` 的完整重送明定為拒絕（`OBSERVATION_VERSION_CONFLICT`）；呼叫端以 proposal、revision 及 sequence 查回已持久化的控制，而不得推定寫入成功。
+
+`control_observation(conn, *, tenant_id, proposal_id, expected_revision, case_id, work_id, actor_id, control, sequence, now, end=None)` 是正式領域入口。它只信任受管 application/store transaction 已由驗證登入內容設定的 `app.actor_id`，並要求其與 `actor_id` 完全相等；缺少或不符時回 `OBSERVATION_ACTOR_UNAUTHORIZED`，不查詢提案也不寫入。工作台尚未接入此方法（本卡 write scope 不含 application/client）；母卡 FV1-UI-OPERATIONS 應在 merchant `workbench:write` 授權後，以可信時鐘及 session actor 呼叫。這不替代 UI-13／14／15／22、V1-AT-038、桌面及窄屏鍵盤、正式 API 與實機驗收。
+
+控制歷史逐筆驗證 `tenant_id`、proposal/case/work/revision、sequence、event UUID、`plan_hash`、非空 actor、帶時區的 `changed_at` 與日期。任何不完整或錯置控制讀回 `OBSERVATION_LINEAGE_INVALID`；EXTEND 必須晚於目前迄日，STOP 必須帶目前迄日。舊版曾只有 set/evaluate/get，故無可延長或停止的正式方法；此為重現的功能缺口，不是遺失附件。
+
+`control_observation` 的控制專用錯誤碼完整如下：輸入 control／sequence／STOP 的 end 不合法為 `INVALID_OBSERVATION_CONTROL`；空白或 application actor 不同為 `OBSERVATION_ACTOR_UNAUTHORIZED`；now 無法解析、持久控制歷史不完整或錯置為 `OBSERVATION_LINEAGE_INVALID`；提案不存在為 `PROPOSAL_NOT_FOUND`；revision 不符為 `PROPOSAL_VERSION_CONFLICT`；case/work 不符為 `OBSERVATION_SCOPE_MISMATCH`；尚未設定 OBSERVE 為 `OBSERVATION_NOT_SCHEDULED`；已 STOP 或已有結果為 `OBSERVATION_CLOSED`；過期 sequence 為 `OBSERVATION_VERSION_CONFLICT`；EXTEND 日期不合法、未晚於目前迄日或已 DUE 為 `INVALID_OBSERVATION_WINDOW`。這些碼僅描述本方法的領域拒絕，不取代 application 的 merchant `workbench:write` 授權判定。
+
+延長後基準仍使用原起訖；當兩段長度不同，效果檢視標示 `period_length_changed`、不可比較，且不產生虛假的增減值。STOP 只停止後續來源計算，讀回 `STOPPED`；它不改寫既有 Work、發布、交易、費用或原決定。
+
+| 本卡驗收 | 正式位置與本輪證據 | 結果與限制 |
+| --- | --- | --- |
+| Acceptance 1：延長／停止持久化並讀回原決定與最新控制 | `InsightService.control_observation`、`get_observation_window`、`test_observation_result_integrity.py` | 單元測試實際延長→期滿→讀回兩期與 original decision；PG 重讀以 organization／UUID actor 的 store transaction 執行，待同 SHA hosted。 |
+| Acceptance 2：並發、版本、關聯、actor 與 tenant 拒絕 | `control_observation`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元涵蓋 actor／scope／序號／日期；DB 綁定、同 actor 跨店拒絕、獨立連線競爭及 rollback 都走正式 store transaction，待同 SHA hosted PostgreSQL 執行。 |
+| Acceptance 3：延長不漂移基準且不可比較 | `observation_window.boundaries`、`build_effect_review`、`test_observation_result_integrity.py`、`test_planning_and_review.py` | 單元實際寫入兩期起訖，延長後 delta/count_delta 為空並帶 `period_length_changed`。 |
+| Acceptance 4：停止零計算且不改寫既有資料 | `evaluate_observation_window`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元以來源計算 fail probe 驗 STOP；PG 案例以正式 payment chain、approval/service version/publication 與 operational cost 建立各一筆非空資料，完整 JSON 列（含 work.updated_at、金額）控制前後相等，且重讀原 DECISION 本文；本機未設 PG URL，待同 SHA hosted 執行。 |
+| Acceptance 5：隔離 PostgreSQL 控制、重播與並發 | `test_observation_binding.py` | 兩店／同 actor 的正式 RLS context 覆蓋控制、重播、讀回、跨店與並發；VM 未設 PostgreSQL URL，須由同 SHA hosted workflow 實跑。 |
+| Acceptance 6：同 SHA CI 與異家獨立審查 | candidate lifecycle／本表 | 非本機可宣告通過項；交審後由 Claude review 和 hosted CI 取得。 |
+| 不等長比較與既有改善回歸 | `build_effect_review`、`test_planning_and_review.py` | 延長結果標示 `period_length_changed` 並回傳空 delta；前輪同範圍以 Python 3.12 / pytest 8.3.4 重跑為 543 passed，本輪增加控制變異案例後須以候選 SHA 重跑。 |
+| 回傳列、重播、歷史讀回與不改寫既有資料 | `insight_repository._insert_one`、`test_observed_fact_source.py`、`test_observation_binding.py` | INSERT 未取回資料列即拒絕；控制只追加 discussion，既有 Work／decision 不更新。正式 PG 結果待同 SHA hosted CI，未列作本機已通過。 |
+
+草稿取捨：比對 `e9a67d8c` 時採其延長／STOP 的領域行為與拒絕案例，不採其 application/store 寫入點，避免越過本卡 write scope 並維持工作台接入由母卡處理；`c2b40f70` 的回傳列檢核由本候選新增的 `_insert_one` 及來源測試承接，其餘寫入點不需要；`94c00df1` 是觀測時間挑選的獨立修訂，未納入本控制契約，避免無關行為改動。
 
 ## 驗收紀錄
 

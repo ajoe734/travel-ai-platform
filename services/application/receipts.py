@@ -112,7 +112,7 @@ class Delivery:
 
 
 def collect(url, store):
-    from .booking import fulfillment
+    from .reservation_source import ReservationSource
     tenant = store["store"]
     with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ACTOR):
         tasks = conn.execute("""SELECT t.id::text,t.request_snapshot FROM execution_task t
@@ -124,7 +124,10 @@ def collect(url, store):
     for task, snapshot in tasks:
         now = datetime.now(timezone.utc).isoformat()
         provider = OfflinePayment(url, tenant, now)
-        service = fulfillment(url, store, snapshot, payment_provider=provider)
+        service = FulfillmentService(
+            ReservationSource(url, store, snapshot["quote"], snapshot["root_business_key"]),
+            payment_provider=provider, delivery=Delivery(store), worker_actor_id=ACTOR,
+            worker_connection_factory=lambda: db.connect(url))
         with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ACTOR):
             handoff = service.payment_handoff(conn, tenant_id=tenant, task_id=task)
         # 只在隔離合成收款端產生原交易，應用仍須經原鍵查核，不能相信返回畫面。

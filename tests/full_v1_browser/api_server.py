@@ -30,12 +30,14 @@ import psycopg  # noqa: E402
 from connectors.messaging import (  # noqa: E402
     ChannelOptIn, SignedTextWebhookVerifier, TextChannelAdapter, WebhookAccountConfig, default_text_capabilities,
 )
+from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock  # noqa: E402
 from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier  # noqa: E402
 from db.repository import db, full_v1  # noqa: E402
 from db.repository.outbox_inbox_repository import append_next_outbox_event  # noqa: E402
-from services.application.http import Application, StaticSessionResolver  # noqa: E402
+from services.application.__main__ import workbench_assets  # noqa: E402
+from services.application.http import StaticSessionResolver  # noqa: E402
 from services.application.thread_channels import SignedTextRoute  # noqa: E402
-from services.application.threads import ThreadRuntime  # noqa: E402
+from services.application.threads import ThreadRuntime, create_application  # noqa: E402
 from services.conversations.ingress import ChannelAccount  # noqa: E402
 from services.conversations.ownership import apply_thread_event  # noqa: E402
 from services.conversations.text import TextThreadBinding  # noqa: E402
@@ -44,21 +46,20 @@ from services.voice.gateway_store import GatewayStore  # noqa: E402
 from services.voice.service import VoiceService  # noqa: E402
 from services.voice.thread_binding import TrustedVoiceBinding  # noqa: E402
 from services.workbench.repository import PostgresWorkbenchRepository  # noqa: E402
-from services.workbench.service import WorkbenchService  # noqa: E402
 from tests.db import conftest as database  # noqa: E402
 from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E402
     contradict, lose_commit, provider_requests, tenant_tables,
 )
+from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, second_version  # noqa: E402
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
+from tests.db.full_v1_integration.test_dev_bootstrap import launch, mark, sandbox  # noqa: E402
 from tests.db.full_v1_schema.test_thread import END, START, VERIFIED, grant, ref, room, stores, uid  # noqa: E402
 from tests.db.full_v1_voice.test_travel_gateway_pg import connected  # noqa: E402
 from tests.full_v1.application.test_http_entrypoint import call  # noqa: E402
 
-CLIENT = ROOT / "clients/full_v1"
-TYPES = {".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8"}
-FILES = {f"/{path.name}": path for path in CLIENT.iterdir() if path.suffix in TYPES}
+ASSETS = workbench_assets()
 VIEW = {"threads:internal", "threads:restricted", "threads:pii"}
 
 
@@ -178,9 +179,10 @@ class Scenario:
                                 evidence=evidence, replies=replies, voice=lambda *_: (self.gateway, "desk"))
         self.ai = lease["owner"]["id"]
         # PostgresWorkbenchRepository 綁定單一登入者，與正式組裝相同，每位員工各有一份 Application。
-        self.apps = {employee: Application(
-            sessions=self.sessions, threads=runtime,
-            workbench=WorkbenchService(PostgresWorkbenchRepository(self.connect, actor_id=employee)),
+        self.apps = {employee: create_application(
+            sessions=self.sessions, threads=runtime, environment="MOCK",
+            repository=PostgresWorkbenchRepository(self.connect, actor_id=employee),
+            connector=OtaDelayedPublicationMock(),
             source_reader=lambda *_: {"price": 1800}, ai_owner=dict(actor_kind="AI_AGENT", actor_id=self.ai))
             for employee in (self.staff, self.colleague)}
 
@@ -205,13 +207,7 @@ class Scenario:
     def __call__(self, environ, start_response):
         path = environ["PATH_INFO"]
         if not path.startswith("/v1/"):
-            file = FILES.get(path) if environ["REQUEST_METHOD"] == "GET" else None
-            body = file.read_bytes() if file else b""
-            headers = [("Content-Length", str(len(body))), ("Cache-Control", "no-store")]
-            if file:
-                headers.append(("Content-Type", TYPES[file.suffix]))
-            start_response("200 OK" if file else "404 Not Found", headers)
-            return [body]
+            return ASSETS(environ, start_response)
         action = path.rsplit("/", 1)[-1]
         barrier = self.barriers.get(action)
         if barrier:
@@ -319,6 +315,78 @@ class Scenario:
         return dict(result, fingerprint=tenant_tables(self.admin, self.tenants))
 
 
+class DecisionScenario(Scenario):
+    """待商家決定的一筆訂位與一筆超出自動上限的退款。
+
+    沿用 scripts/run_full_v1.py 建立的隔離據點與 create_dev_application() 的正式組裝，登入者是店長。
+    瀏覽器請求、中斷與查核指令沿用 Scenario。
+    """
+
+    def __init__(self):
+        cluster = database.ADMIN_DATABASE_URL
+        if urlsplit(cluster or "").hostname not in ("localhost", "127.0.0.1"):
+            raise SystemExit("只能使用本機的拋棄式 PostgreSQL")
+        os.environ["FV1_DEV_REFUND_LIMIT"] = str(LIMIT)
+        # 角色由整個叢集共用，與另一種情境共用同一把鎖。
+        with psycopg.connect(cluster, autocommit=True) as gate:
+            gate.execute("SELECT pg_advisory_lock(61)")
+            env, admin, application = inspect.unwrap(sandbox)()
+            with psycopg.connect(**admin) as conn:
+                mark(conn, admin["dbname"])
+            launch(env)
+        self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
+        self.shop = shop = DecisionShop(admin, application)
+        self.app_url, self.sessions = shop.url, shop.application._sessions
+        self.staff = self.sessions.resolve("Bearer dev-merchant").actor["actor_id"]
+        self.apps = {self.staff: shop.application}
+        refund = shop.refund()
+        self.ids = dict(tenant=shop.tenant, staff=self.staff, booking=shop.booking(), refund=refund)
+
+    def expire(self, decision):
+        self.shop.expire(decision)
+
+    def swap(self, decision):
+        """同一份退款換成第二版決策，只把兩個選項的說明對調。"""
+        self.shop.redecide(decision, **self.shop.swapped(decision))
+
+    def move(self, decision):
+        """同一筆決定換成第二版，只改成屬於同案的另一個工作。"""
+        self.shop.redecide(decision, **second_version(self.shop, decision, "work"))
+
+    def strip(self, decision):
+        """同一筆決定換成第二版，內容缺少原因所依據的項目，雜湊依新內容重算。"""
+        self.shop.redecide(decision, **second_version(self.shop, decision, "source"))
+
+    def requote(self, decision):
+        """旅客同意後報價本身換成第二版，兩人改成一人，金額也不同。商家決策 decision 不變。"""
+        self.shop.requote(self.ids["booking"])
+
+    def settle(self, decision):
+        """目前版本另由正式 repository 同意，不經工作台。"""
+        self.shop.settle(decision, "APPROVE_EXCEPTION")
+
+    def renew(self, decision):
+        """同一筆待決定的內容換成第二版決策，各欄位與第一版相同。"""
+        self.shop.redecide(decision)
+
+    def revise(self):
+        """旅客改需求，原報價不再適用。"""
+        return self.shop.revise()
+
+    def revoke_membership(self):
+        self.shop.leave()
+
+    def finish_refund(self):
+        """旅客確認後由 worker 執行兩輪，回傳旅客收到的狀態碼。"""
+        status, _ = self.shop.traveler_refund(self.ids["refund"])
+        self.shop.refund_worker()
+        self.shop.refund_worker()
+        return status
+
+    def facts(self):
+        return self.shop.facts()
+
+
 class Server(ThreadingMixIn, WSGIServer):
     daemon_threads = True
 
@@ -332,7 +400,8 @@ class Handler(WSGIRequestHandler):
 
 
 COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
-            "revoke_membership", "calls", "database", "facts")
+            "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
+            "move", "strip", "requote", "settle", "finish_refund")
 
 
 def main():
@@ -345,7 +414,8 @@ def main():
             command = json.loads(line)
             name = command.pop("op")
             if name == "open":
-                scenario = Scenario(**command)
+                kind = dict(thread=Scenario, decisions=DecisionScenario)[command.pop("kind", "thread")]
+                scenario = kind(**command)
                 server = Server(("127.0.0.1", 0), Handler)
                 server.set_app(scenario)
                 Thread(target=server.serve_forever, daemon=True).start()

@@ -305,9 +305,11 @@ def operation_window(conn, *, tenant_id, bucket, window, limit):
 
 def recovery_backlog(conn, *, tenant_id):
     """商家維運用的責任清單，無法歸到來源的工作也保留。"""
+    # 在 JOIN 排除缺少非空 JSON 物件證據的送達列，避免把整店歷史送達證據讀進維運清單。
+    # 原任務和退款狀態仍由各自的來源提供。
     result = conn.execute(f"""
         SELECT t.tenant_id,t.work_id,t.id,t.operation,t.status,t.deadline,t.next_run_at,
-               t.lease_until,s.state,s.due_at,r.state,coalesce(n.status,m.state)
+               t.lease_until,s.state,s.due_at,r.state,coalesce(n.status,m.state),a.state
         FROM execution_task t
         LEFT JOIN operation_schedule s ON (s.tenant_id,s.work_id,s.task_id)=(t.tenant_id,t.work_id,t.id)
         LEFT JOIN refund r ON {_REFUND_BINDING}
@@ -315,12 +317,19 @@ def recovery_backlog(conn, *, tenant_id):
             (t.tenant_id,t.id,t.id,t.work_id,t.business_key) AND t.operation LIKE 'aftercare.%%'
         LEFT JOIN remedy_notification m ON (m.tenant_id,m.remedy_action_id)=(a.tenant_id,a.id)
             AND m.business_key='result:' || a.id::text
+            AND (m.state<>'DELIVERED' OR (jsonb_typeof(m.evidence)='object' AND m.evidence<>'{{}}'::jsonb))
         LEFT JOIN notification_condition n ON (n.tenant_id,n.work_id,n.business_key)=
             (t.tenant_id,t.work_id,t.business_key) AND t.operation=%s
         WHERE t.tenant_id=%s AND t.kind='ACTION'
           AND (t.status NOT IN ('DONE','FAILED','CANCELLED') OR m.state IN ('PENDING','FAILED')
+               OR (a.state IN ('SUCCEEDED','FAILED') AND m.state IS NULL)
                OR n.status IN ('QUEUED','ACCEPTED','UNKNOWN','FAILED'))
         ORDER BY t.deadline,t.id
     """, (NOTIFICATION_OPERATION, tenant_id))
-    return _rows(["tenant_id", "work_id", "task_id", "operation", "status", "deadline",
-                  "next_run_at", "lease_until", "schedule", "due_at", "refund", "notification"], result)
+    items = _rows(["tenant_id", "work_id", "task_id", "operation", "status", "deadline",
+                   "next_run_at", "lease_until", "schedule", "due_at", "refund", "notification",
+                   "remedy_state"], result)
+    for item in items:
+        if item.pop("remedy_state", None) in ("SUCCEEDED", "FAILED") and item["notification"] is None:
+            item["notification"] = "UNKNOWN"
+    return items

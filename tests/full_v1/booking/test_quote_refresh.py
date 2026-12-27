@@ -110,3 +110,86 @@ def test_refresh_cannot_change_consent(pending_booking, monkeypatch, stage, chan
     execution.claim_new_task_for_dispatch.assert_not_called()
     execution.record_attempt.assert_not_called()
     connector.create_booking.assert_not_called()
+
+
+@pytest.mark.parametrize("account_environment,expected", [
+    ("production", "PRODUCTION"), ("PRODUCTION", "PRODUCTION"), ("sandbox", "SANDBOX"),
+    ("test", "MOCK"), ("MOCK", "MOCK"),
+])
+def test_booking_evidence_and_inbox_use_connector_environment(
+        pending_booking, monkeypatch, account_environment, expected):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    svc, conn, connector, execution, task, _ = approve(pending_booking, monkeypatch)
+    account_id = connector.account.account_id
+    connector.account = SimpleNamespace(tenant_id=TENANT, account_id=account_id, environment=account_environment)
+    inbox = Mock(return_value=SimpleNamespace(outcome=service.outbox_inbox_repository.InboxOutcome.DUPLICATE, row=None))
+    monkeypatch.setattr(service.outbox_inbox_repository, "record_inbound_event", inbox)
+    svc.process_booking_webhook(conn, tenant_id=TENANT, event_id="id", source_event_id="event",
+                                producer="receipt", outcome="CONFIRMED", external_ref="ref",
+                                task_id=task["id"], now=SENT_AT)
+    execution.update_task_status.return_value = dict(task, status="DONE")
+    monkeypatch.setattr(svc, "_verify_booking", Mock())
+    svc._complete_booking(conn, tenant_id=TENANT, work_id=task["work_id"], task=task, external_ref="ref",
+                          evidence_ref="proof", now=SENT_AT, fence_token=1)
+    evidence = service.work_repository.create_completion_evidence.call_args.kwargs
+    assert (inbox.call_args.kwargs["connector_account_id"], inbox.call_args.kwargs["environment"]) == (
+        account_id, expected)
+    assert (evidence["source_account"], evidence["environment"]) == (account_id, expected)
+
+
+@pytest.mark.parametrize("environment", [None, "", "live", " production", 1])
+def test_unrecognized_booking_environment_rejected_before_side_effects(pending_booking, monkeypatch, environment):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    svc, conn, connector, execution, task, _ = approve(pending_booking, monkeypatch)
+    connector.account = SimpleNamespace(tenant_id=TENANT, account_id=connector.account.account_id,
+                                        environment=environment)
+    inbox = Mock()
+    monkeypatch.setattr(service.outbox_inbox_repository, "record_inbound_event", inbox)
+    args = dict(tenant_id=TENANT, task_id=task["id"], now=SENT_AT)
+    with pytest.raises(WorkPhaseMismatchError, match="environment"):
+        svc.dispatch_booking(conn, **args, holder="worker")
+    execution.get_execution_task.return_value = dict(task, status="UNKNOWN")
+    with pytest.raises(WorkPhaseMismatchError, match="environment"):
+        svc.reconcile_booking(conn, **args, holder="worker")
+    with pytest.raises(WorkPhaseMismatchError, match="environment"):
+        svc.process_booking_webhook(conn, **args, event_id="id", source_event_id="event",
+                                    producer="receipt", outcome="CONFIRMED", external_ref="ref")
+    connector.create_booking.assert_not_called()
+    execution.claim_new_task_for_dispatch.assert_not_called()
+    execution.record_attempt.assert_not_called()
+    execution.acquire_lease.assert_not_called()
+    connector.lookup_booking.assert_not_called()
+    inbox.assert_not_called()
+
+
+@pytest.mark.parametrize("environment", ["sandbox", "test"])
+def test_offline_reservation_lookup_keeps_prior_provider_reference(monkeypatch, environment):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from connectors.idempotency import request_hash
+    from connectors.mocks.account import MockAccount
+    from db.seeds.full_v1 import DEFAULT, ids
+    from services.application import reservation_source as provider
+
+    store = ids(DEFAULT, "north")
+    tenant, key = store["store"], "original-key"
+    quote = dict(kind="experience", inventory_source=dict(observed_at=SENT_AT))
+    account = MockAccount(tenant, store["account"], SENT_AT, environment=environment)
+    original = account.reference("booking.create", key)
+    conn = Mock()
+    monkeypatch.setattr(provider.db, "connect", lambda url: nullcontext(conn))
+    monkeypatch.setattr(provider.full_v1, "store_transaction", lambda *a, **kw: nullcontext())
+    row = dict(reference=original, observed_at=SENT_AT)
+    conn.execute.return_value.fetchone.return_value = request_hash(quote), row
+    connector = provider.ReservationSource("unused", store, quote, key)
+    assert connector.lookup_booking(tenant, key).external_reference == original
+    query, args = conn.execute.call_args.args
+    assert query.startswith("SELECT") and args == (tenant, store["account"], "offline.provider.booking", key)
+    row["reference"] = account.reference("booking.create", "different-key")
+    with pytest.raises(PermissionError):
+        connector.lookup_booking(tenant, key)
