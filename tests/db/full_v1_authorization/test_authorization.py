@@ -276,3 +276,50 @@ def test_conflicting_grants_and_explicit_grant_do_not_bypass_policy(scenario):
         src.svc.issue_execution_authorization(**src.issue, grant_refs=[ref(t, key)])
     with pytest.raises(AuthorizationError):
         src.svc.issue_execution_authorization(**src.issue, approval_refs=[ref(t, key)])
+
+
+def test_paused_standing_rule_blocks_use_and_dispatch_until_resumed(conn, tenant_a, scenario):
+    src = scenario
+    t, p = tenant_a, src.payload
+    consent(src)
+    key = approve(src, grant=True)
+    auth = src.svc.try_issue_policy_covered_authorization(**src.issue)
+    assert auth is not None
+    with db.tenant_transaction(conn, t):
+        task = execution_repository.create_execution_task(
+            conn, tenant_id=t, task_id=uid(), work_id=p["work_id"]["id"],
+            kind="ACTION", operation=p["operation"], business_key=p["root_business_key"],
+            request_hash=payload_hash(p), request_snapshot=p, postcondition_version="v1", postcondition={},
+        )
+    gate = dict(tenant_id=t, authorization_id=auth["id"], now=src.issue["now"])
+    use_args = dict(gate, root_task_id=ref(t, task["id"]), root_business_key=p["root_business_key"],
+                    request_hash=payload_hash(p), used_at=src.issue["now"])
+
+    paused = src.svc.pause_standing_rule(
+        tenant_id=t, approval_id=key, paused_by=src.employee, reason="暫停檢查",
+        expected_sequence=0, idempotency_key=uid(), verified_actor_ref="identity:1",
+    )
+    assert paused["status"] == "PAUSED"
+    assert paused["affected_authorizations"] == [
+        {"authorization_id": auth["id"], "outcome": "NOT_YET_DISPATCHED_BLOCKED"}
+    ]
+    assert not src.svc.is_approval_effective(tenant_id=t, approval_id=key, at=datetime.now(timezone.utc).isoformat())
+    with pytest.raises(AuthorizationError) as exc:
+        src.svc.consume_authorization_use(**use_args)
+    assert exc.value.code == "AUTHORIZATION_REVOKED"
+    with pytest.raises(AuthorizationError) as exc:
+        src.svc.precheck_before_dispatch(**gate)
+    assert exc.value.code == "AUTHORIZATION_REVOKED"
+    with pytest.raises(AuthorizationError) as exc:
+        src.svc.mark_dispatched(**gate)
+    assert exc.value.code == "AUTHORIZATION_REVOKED"
+
+    resumed = src.svc.resume_standing_rule(
+        tenant_id=t, approval_id=key, resumed_by=src.employee, reason="恢復執行",
+        expected_sequence=1, expected_policy_version="returns-v1",
+        idempotency_key=uid(), verified_actor_ref="identity:1",
+    )
+    assert resumed["status"] == "ACTIVE"
+    src.svc.consume_authorization_use(**use_args)
+    src.svc.precheck_before_dispatch(**gate)
+    src.svc.mark_dispatched(**gate)
