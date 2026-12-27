@@ -10509,6 +10509,453 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                             self.assertEqual(len(restored), 1, restored)
                             self.assertEqual(restored[0].read_text(encoding="utf-8"), "unique draft content\n")
 
+    def test_b_worktree_cleanup_preserves_late_write_during_4th_board_read_both_entries(self) -> None:
+        import time
+        from control_plane.infra import worktree_maintenance
+
+        for entrypoint in ("prune_stale", "release_inactive"):
+            for scenario in (
+                "overwrite_same_length_during_4th_board_read",
+                "create_late_file_during_4th_board_read",
+                "no_concurrent_write_control",
+            ):
+                with self.subTest(wm_entry=entrypoint, scenario=scenario):
+                    with tempfile.TemporaryDirectory(prefix="wm-b-4th-") as tmpdir:
+                        base = Path(tmpdir).resolve()
+                        root = base / "repo"
+                        root.mkdir(parents=True, exist_ok=True)
+                        _git(root, "init", "-q", "-b", "dev")
+                        _git(root, "config", "user.email", "test@example.com")
+                        _git(root, "config", "user.name", "Test User")
+                        (root / "README.md").write_text("seed\n", encoding="utf-8")
+                        _git(root, "add", "README.md")
+                        _git(root, "commit", "-q", "-m", "init")
+
+                        wt = base / "wt"
+                        _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
+                        draft = wt / "draft.txt"
+                        draft.write_text("first", encoding="utf-8")
+                        old = time.time() - 4 * 86400
+                        os.utime(wt, (old, old))
+
+                        archive_root = base / "ext-archive"
+                        (root / "ai-status.json").write_text('{"tasks":[]}\n', encoding="utf-8")
+                        # Omit supervisor.disk_guard to match the reproduced configuration.
+                        cfg = {
+                            "paths": {
+                                "status_file": str(root / "ai-status.json"),
+                                "activity_log": str(root / "ai-activity-log.jsonl"),
+                                "state_file": str(root / ".orchestrator/state.json"),
+                            },
+                            "branch_strategy": {
+                                "worker_worktrees": {"enabled": True, "root": ".artifacts/worktrees/auto"},
+                            },
+                        }
+                        settings = {
+                            "worktree_retention_days": 3,
+                            "max_worktrees_removed_per_tick": 20,
+                            "archive_root": str(archive_root),
+                        }
+
+                        orig_load = worktree_maintenance._load_open_task_texts
+                        calls = {"n": 0}
+
+                        def wrapped_load(c: dict):
+                            calls["n"] += 1
+                            if calls["n"] == 4:
+                                if scenario == "overwrite_same_length_during_4th_board_read":
+                                    draft.write_text("final", encoding="utf-8")
+                                elif scenario == "create_late_file_during_4th_board_read":
+                                    (wt / "late.txt").write_text("final", encoding="utf-8")
+                            return orig_load(c)
+
+                        with mock.patch.object(worktree_maintenance, "_load_open_task_texts", side_effect=wrapped_load):
+                            if entrypoint == "prune_stale":
+                                res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings)
+                            else:
+                                res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings)
+
+                        leftover_staging = list(base.glob(".orch-wt-removing-*"))
+                        self.assertEqual(leftover_staging, [], (entrypoint, scenario, leftover_staging))
+
+                        if scenario == "no_concurrent_write_control":
+                            self.assertEqual(
+                                (res["removed"], res["archived"], res["failed"]),
+                                (1, 1, 0),
+                                (entrypoint, scenario, res),
+                            )
+                            self.assertFalse(wt.exists(), (entrypoint, scenario, res))
+                            restored = list(archive_root.glob("*/files/draft.txt"))
+                            self.assertEqual(len(restored), 1, restored)
+                            self.assertEqual(restored[0].read_text(encoding="utf-8"), "first")
+                        else:
+                            self.assertGreaterEqual(calls["n"], 4, (entrypoint, scenario, calls, res))
+                            self.assertEqual(
+                                (res["removed"], res["archived"], res["failed"]),
+                                (0, 0, 1),
+                                (entrypoint, scenario, res),
+                            )
+                            self.assertTrue(wt.exists(), (entrypoint, scenario, res))
+                            if scenario == "overwrite_same_length_during_4th_board_read":
+                                self.assertEqual(draft.read_text(encoding="utf-8"), "final", (entrypoint, scenario, res))
+                            else:
+                                self.assertEqual(draft.read_text(encoding="utf-8"), "first", (entrypoint, scenario, res))
+                                self.assertEqual((wt / "late.txt").read_text(encoding="utf-8"), "final", (entrypoint, scenario, res))
+                            leftover_bundles = list(archive_root.iterdir()) if archive_root.exists() else []
+                            self.assertEqual(leftover_bundles, [], (entrypoint, scenario, leftover_bundles))
+
+    def test_p_worktree_cleanup_preserves_newly_opened_file_during_2nd_head_check_both_entries(self) -> None:
+        import time
+        from control_plane.infra import scratch_cleanup, worktree_maintenance
+
+        for entrypoint in ("prune_stale", "release_inactive"):
+            with self.subTest(wm_entry=entrypoint):
+                with tempfile.TemporaryDirectory(prefix="wm-p-head-") as tmpdir:
+                    base = Path(tmpdir).resolve()
+                    root = base / "repo"
+                    root.mkdir(parents=True, exist_ok=True)
+                    _git(root, "init", "-q", "-b", "dev")
+                    _git(root, "config", "user.email", "test@example.com")
+                    _git(root, "config", "user.name", "Test User")
+                    (root / "README.md").write_text("seed\n", encoding="utf-8")
+                    _git(root, "add", "README.md")
+                    _git(root, "commit", "-q", "-m", "init")
+
+                    wt = base / "wt"
+                    _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
+                    draft = wt / "draft.txt"
+                    draft.write_text("first", encoding="utf-8")
+                    old = time.time() - 4 * 86400
+                    os.utime(wt, (old, old))
+
+                    archive_root = base / "ext-archive"
+                    (root / "ai-status.json").write_text('{"tasks":[]}\n', encoding="utf-8")
+                    cfg = {
+                        "paths": {
+                            "status_file": str(root / "ai-status.json"),
+                            "activity_log": str(root / "ai-activity-log.jsonl"),
+                            "state_file": str(root / ".orchestrator/state.json"),
+                        },
+                        "branch_strategy": {
+                            "worker_worktrees": {"enabled": True, "root": ".artifacts/worktrees/auto"},
+                        },
+                    }
+                    settings = {
+                        "worktree_retention_days": 3,
+                        "max_worktrees_removed_per_tick": 20,
+                        "archive_root": str(archive_root),
+                    }
+                    iso_proc = base / "iso-proc"
+                    iso_proc.mkdir()
+                    (iso_proc / str(os.getpid())).symlink_to("/proc/self")
+                    (iso_proc / "net").symlink_to("/proc/net")
+
+                    orig_head = worktree_maintenance._worktree_head_unreachable_reason
+                    calls = {"n": 0}
+                    held: list = []
+
+                    def wrapped_head(rr: Path, w: Path):
+                        calls["n"] += 1
+                        if calls["n"] == 2:
+                            handle = open(draft, "r", encoding="utf-8")
+                            held.append(handle)
+                        return orig_head(rr, w)
+
+                    try:
+                        with mock.patch.object(worktree_maintenance, "_worktree_head_unreachable_reason", side_effect=wrapped_head):
+                            if entrypoint == "prune_stale":
+                                res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings, proc=iso_proc)
+                            else:
+                                res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings, proc=iso_proc)
+
+                        self.assertGreaterEqual(calls["n"], 2, (entrypoint, calls, res))
+                        self.assertEqual(len(held), 1, (entrypoint, calls, res))
+                        proc_refs = scratch_cleanup.process_reference_texts(iso_proc)
+                        self.assertTrue(any(str(draft) in t for t in proc_refs), (entrypoint, str(draft)))
+                        self.assertEqual((res["removed"], res["archived"], res["failed"]), (0, 0, 0), (entrypoint, res))
+                        self.assertGreaterEqual(res["skipped"], 1, (entrypoint, res))
+                        self.assertTrue(draft.exists(), (entrypoint, res))
+                        fd_target = os.readlink(f"/proc/self/fd/{held[0].fileno()}")
+                        self.assertNotIn("(deleted)", fd_target, (entrypoint, fd_target))
+                        leftover_bundles = list(archive_root.iterdir()) if archive_root.exists() else []
+                        self.assertEqual(leftover_bundles, [], (entrypoint, leftover_bundles))
+                        leftover_staging = list(base.glob(".orch-wt-removing-*"))
+                        self.assertEqual(leftover_staging, [], (entrypoint, leftover_staging))
+                    finally:
+                        for handle in held:
+                            handle.close()
+
+                    # Positive control: closing the file handle allows cleanup to proceed.
+                    if entrypoint == "prune_stale":
+                        res_after = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings, proc=iso_proc)
+                    else:
+                        res_after = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings, proc=iso_proc)
+                    self.assertEqual((res_after["removed"], res_after["archived"], res_after["failed"]), (1, 1, 0), (entrypoint, res_after))
+                    self.assertFalse(wt.exists(), (entrypoint, res_after))
+                    restored = list(archive_root.glob("*/files/draft.txt"))
+                    self.assertEqual(len(restored), 1, restored)
+                    self.assertEqual(restored[0].read_text(encoding="utf-8"), "first")
+
+    def test_bp_worktree_cleanup_real_concurrent_inotify_late_open_and_write(self) -> None:
+        import ctypes
+        import select
+        import struct
+        import sys
+        import threading
+        import time
+        from control_plane.infra import worktree_maintenance
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("inotify is Linux-only")
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        IN_CLOSE_NOWRITE = 0x00000010
+        IN_NONBLOCK = 0x00000800
+        IN_CLOEXEC = 0x00080000
+
+        for entrypoint in ("prune_stale", "release_inactive"):
+            for mode in ("open_on_3rd", "overwrite_on_4th", "create_on_4th"):
+                with self.subTest(wm_entry=entrypoint, mode=mode):
+                    with tempfile.TemporaryDirectory(prefix="wm-bp-ino-") as tmpdir:
+                        base = Path(tmpdir).resolve()
+                        root = base / "repo"
+                        root.mkdir(parents=True, exist_ok=True)
+                        _git(root, "init", "-q", "-b", "dev")
+                        _git(root, "config", "user.email", "test@example.com")
+                        _git(root, "config", "user.name", "Test User")
+                        (root / "README.md").write_text("seed\n", encoding="utf-8")
+                        _git(root, "add", "README.md")
+                        _git(root, "commit", "-q", "-m", "init")
+
+                        wt = base / "wt"
+                        _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
+                        draft = wt / "draft.txt"
+                        draft.write_text("first", encoding="utf-8")
+                        old = time.time() - 4 * 86400
+                        os.utime(wt, (old, old))
+
+                        archive_root = base / "ext-archive"
+                        status_path = root / "ai-status.json"
+                        board = {
+                            "tasks": [
+                                {
+                                    "id": "TASK-UNRELATED",
+                                    "status": "review",
+                                    "artifacts": [f"docs/results/report-{i}.txt" for i in range(250)],
+                                }
+                            ]
+                        }
+                        status_path.write_text(json.dumps(board), encoding="utf-8")
+                        cfg = {
+                            "paths": {
+                                "status_file": str(status_path),
+                                "activity_log": str(root / "ai-activity-log.jsonl"),
+                                "state_file": str(root / ".orchestrator/state.json"),
+                            },
+                            "branch_strategy": {
+                                "worker_worktrees": {"enabled": True, "root": ".artifacts/worktrees/auto"},
+                            },
+                        }
+                        settings = {
+                            "worktree_retention_days": 3,
+                            "max_worktrees_removed_per_tick": 20,
+                            "archive_root": str(archive_root),
+                        }
+                        iso_proc = base / "iso-proc"
+                        iso_proc.mkdir()
+                        (iso_proc / str(os.getpid())).symlink_to("/proc/self")
+                        (iso_proc / "net").symlink_to("/proc/net")
+
+                        in_fd = libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+                        self.assertGreaterEqual(in_fd, 0)
+                        wd = libc.inotify_add_watch(in_fd, os.fsencode(status_path), IN_CLOSE_NOWRITE)
+                        self.assertGreaterEqual(wd, 0)
+
+                        target_read = 3 if mode == "open_on_3rd" else 4
+                        stop_evt = threading.Event()
+                        done_evt = threading.Event()
+                        held: list = []
+                        info: dict = {"reads": 0, "acted": False, "error": None}
+
+                        def watcher() -> None:
+                            try:
+                                while not stop_evt.is_set() and not info["acted"]:
+                                    readable, _, _ = select.select([in_fd], [], [], 0.05)
+                                    if not readable:
+                                        continue
+                                    data = os.read(in_fd, 4096)
+                                    pos = 0
+                                    while pos + 16 <= len(data):
+                                        _wd, mask, _cookie, name_len = struct.unpack_from("iIII", data, pos)
+                                        pos += 16 + name_len
+                                        if mask & IN_CLOSE_NOWRITE:
+                                            info["reads"] += 1
+                                            if info["reads"] == target_read:
+                                                if mode == "open_on_3rd":
+                                                    held.append(open(draft, "r", encoding="utf-8"))
+                                                elif mode == "overwrite_on_4th":
+                                                    draft.write_text("final", encoding="utf-8")
+                                                else:
+                                                    (wt / "late.txt").write_text("final", encoding="utf-8")
+                                                info["acted"] = True
+                                                break
+                            except Exception as exc:
+                                info["error"] = exc
+                            finally:
+                                done_evt.set()
+
+                        thread = threading.Thread(target=watcher, daemon=True)
+                        thread.start()
+                        try:
+                            if entrypoint == "prune_stale":
+                                res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings, proc=iso_proc)
+                            else:
+                                res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings, proc=iso_proc)
+                            stop_evt.set()
+                            thread.join(timeout=5)
+                            self.assertIsNone(info["error"], info)
+                            self.assertTrue(info["acted"], (entrypoint, mode, info, res))
+                            self.assertEqual(res["removed"], 0, (entrypoint, mode, info, res))
+                            self.assertTrue(wt.exists(), (entrypoint, mode, info, res))
+                            leftover_staging = list(base.glob(".orch-wt-removing-*"))
+                            self.assertEqual(leftover_staging, [], (entrypoint, mode, leftover_staging))
+                            if mode == "open_on_3rd":
+                                self.assertEqual(len(held), 1)
+                                fd_target = os.readlink(f"/proc/self/fd/{held[0].fileno()}")
+                                self.assertNotIn("(deleted)", fd_target, (entrypoint, mode, fd_target))
+                            elif mode == "overwrite_on_4th":
+                                self.assertEqual(draft.read_text(encoding="utf-8"), "final", (entrypoint, mode, res))
+                            else:
+                                self.assertEqual((wt / "late.txt").read_text(encoding="utf-8"), "final", (entrypoint, mode, res))
+                        finally:
+                            stop_evt.set()
+                            thread.join(timeout=5)
+                            for handle in held:
+                                handle.close()
+                            os.close(in_fd)
+
+                        if mode == "open_on_3rd":
+                            if entrypoint == "prune_stale":
+                                res_after = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings, proc=iso_proc)
+                            else:
+                                res_after = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings, proc=iso_proc)
+                            self.assertEqual((res_after["removed"], res_after["archived"], res_after["failed"]), (1, 1, 0), (entrypoint, mode, res_after))
+
+    def test_d_artifact_and_release_retention_protect_symlink_aliases_and_prune_siblings(self) -> None:
+        import time
+        from control_plane.infra import artifact_retention
+
+        for alias_mode in ("abs_symlink", "rel_symlink", "bare_symlink", "rel_dotdot_real", "direct_real", "done_task"):
+            with self.subTest(alias_mode=alias_mode):
+                with tempfile.TemporaryDirectory(prefix="ar-d-alias-") as tmpdir:
+                    base = Path(tmpdir).resolve()
+                    root = base / "repo"
+                    root.mkdir(parents=True, exist_ok=True)
+                    _git(root, "init", "-q", "-b", "dev")
+                    _git(root, "config", "user.email", "test@example.com")
+                    _git(root, "config", "user.name", "Test User")
+                    (root / "README.md").write_text("seed\n", encoding="utf-8")
+                    _git(root, "add", "README.md")
+                    _git(root, "commit", "-q", "-m", "init")
+
+                    orch = root / ".orchestrator"
+                    logs_dir = orch / "logs"
+                    logs_dir.mkdir(parents=True, exist_ok=True)
+                    only_log = logs_dir / "only.log"
+                    other_log = logs_dir / "other.log"
+                    only_log.write_text("only log\n", encoding="utf-8")
+                    other_log.write_text("other log\n", encoding="utf-8")
+                    old_log_ts = time.time() - 21 * 86400
+                    os.utime(only_log, (old_log_ts, old_log_ts))
+                    os.utime(other_log, (old_log_ts, old_log_ts))
+
+                    artifact_root = root / ".artifacts"
+                    releases_dir = artifact_root / "releases"
+                    releases_dir.mkdir(parents=True, exist_ok=True)
+                    rels: list[Path] = []
+                    now_ts = time.time()
+                    for idx, age_days in enumerate((5, 4, 3, 2), start=1):
+                        rel = releases_dir / f"orchestrator-rel{idx}"
+                        _git(root, "worktree", "add", "-q", "--detach", str(rel), "dev")
+                        stamp = now_ts - age_days * 86400
+                        os.utime(rel, (stamp, stamp))
+                        rels.append(rel)
+                    oldest = rels[0]
+
+                    links_dir = root / "links"
+                    links_dir.mkdir(parents=True, exist_ok=True)
+                    rel_link_abs = links_dir / "rel-readme"
+                    rel_link_abs.symlink_to(oldest / "README.md")
+                    log_link_abs = links_dir / "only-log"
+                    log_link_abs.symlink_to(only_log)
+                    bare_rel_link = root / "bare-rel-readme"
+                    bare_rel_link.symlink_to(oldest / "README.md")
+                    bare_log_link = root / "bare-only-log"
+                    bare_log_link.symlink_to(only_log)
+
+                    if alias_mode == "abs_symlink":
+                        task_status = "review"
+                        artifacts = [str(rel_link_abs), str(log_link_abs)]
+                        expect_protect = True
+                    elif alias_mode == "rel_symlink":
+                        task_status = "review"
+                        artifacts = ["links/rel-readme", "links/only-log"]
+                        expect_protect = True
+                    elif alias_mode == "bare_symlink":
+                        task_status = "review"
+                        artifacts = ["bare-rel-readme", "bare-only-log"]
+                        expect_protect = True
+                    elif alias_mode == "rel_dotdot_real":
+                        task_status = "review"
+                        # Path traverses a sibling dir using `..` to reach the real paths.
+                        artifacts = [
+                            "links/../.artifacts/releases/orchestrator-rel1/README.md",
+                            "links/../.orchestrator/logs/only.log",
+                        ]
+                        expect_protect = True
+                    elif alias_mode == "direct_real":
+                        task_status = "review"
+                        artifacts = [str(oldest / "README.md"), str(only_log)]
+                        expect_protect = True
+                    else:
+                        task_status = "done"
+                        artifacts = [str(rel_link_abs), str(log_link_abs)]
+                        expect_protect = False
+
+                    status_path = root / "ai-status.json"
+                    status_path.write_text(
+                        json.dumps({"tasks": [{"id": "TASK-AR-D", "status": task_status, "artifacts": artifacts}]}),
+                        encoding="utf-8",
+                    )
+                    config = {
+                        "paths": {
+                            "state_file": str(orch / "state.json"),
+                            "status_file": str(status_path),
+                        }
+                    }
+
+                    with mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}):
+                        rel_res = artifact_retention.prune_stale_releases(config, {}, state={})
+                        log_res = artifact_retention.prune_runtime_artifacts(
+                            config, {}, {"worker_log_retention_days": 3.0}
+                        )
+
+                    self.assertTrue(rel_res.get("ok"), (alias_mode, rel_res))
+                    self.assertFalse(other_log.exists(), (alias_mode, log_res))
+                    if expect_protect:
+                        self.assertEqual(rel_res["removed"], 0, (alias_mode, rel_res))
+                        self.assertGreaterEqual(rel_res["skipped_protected"], 1, (alias_mode, rel_res))
+                        self.assertTrue(oldest.exists(), (alias_mode, rel_res))
+                        self.assertEqual(log_res["directories"]["logs"]["removed"], 1, (alias_mode, log_res))
+                        self.assertGreaterEqual(
+                            log_res["directories"]["logs"]["skipped_referenced"], 1, (alias_mode, log_res)
+                        )
+                        self.assertTrue(only_log.exists(), (alias_mode, log_res))
+                    else:
+                        self.assertEqual(rel_res["removed"], 1, (alias_mode, rel_res))
+                        self.assertFalse(oldest.exists(), (alias_mode, rel_res))
+                        self.assertEqual(log_res["directories"]["logs"]["removed"], 2, (alias_mode, log_res))
+                        self.assertFalse(only_log.exists(), (alias_mode, log_res))
+
 
 if __name__ == "__main__":
     unittest.main()

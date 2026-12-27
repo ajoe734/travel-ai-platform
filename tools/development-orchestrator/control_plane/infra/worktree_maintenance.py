@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -20,6 +21,8 @@ from control_plane.infra.scratch_cleanup import (
     open_task_texts,
     path_referenced_in_text,
     process_reference_texts,
+    resolve_referenced_paths,
+    resolved_paths_reference_target,
     run_scratch_dir,
     socket_in_use_reason,
 )
@@ -266,55 +269,6 @@ def _path_reference_candidates(
     return candidates
 
 
-_ABS_PATH_TOKEN_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s\"'`(\[「（，、；：:]))(?:/[^\s\"'`()\[\]<>「」（），、；：:。！？]+)"
-)
-_REL_PATH_TOKEN_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s\"'`(\[「（，、；：:]))(?:\.{0,2}/)?[A-Za-z0-9._-]+(?:/[^\s\"'`()\[\]<>「」（），、；：:。！？]+)+"
-)
-_URL_SPAN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
-
-
-def _is_too_broad_ancestor(candidate: Path, repo_resolved: Path | None) -> bool:
-    if candidate == Path(candidate.anchor):
-        return True
-    broad_roots: list[Path] = []
-    for raw in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
-        try:
-            broad_roots.append(Path(raw).resolve(strict=False))
-        except OSError:
-            pass
-    try:
-        broad_roots.append(Path.home().resolve(strict=False))
-    except OSError:
-        pass
-    for root in broad_roots:
-        if candidate == root or _path_is_within_resolved(root, candidate):
-            return True
-    if repo_resolved is not None and (
-        candidate == repo_resolved or _path_is_within_resolved(repo_resolved, candidate)
-    ):
-        return True
-    return False
-
-
-def _extract_path_tokens_from_text(text: str) -> Iterable[str]:
-    stripped = text.strip()
-    if stripped and "\n" not in stripped and "/" in stripped and "://" not in stripped:
-        if "*" not in stripped and "?" not in stripped:
-            yield stripped
-    cleaned = _URL_SPAN_RE.sub(" ", text)
-    for pattern in (_ABS_PATH_TOKEN_RE, _REL_PATH_TOKEN_RE):
-        for match in pattern.finditer(cleaned):
-            token = match.group(0)
-            if "*" in token or "?" in token:
-                continue
-            yield token
-            trimmed = token.rstrip(".,;:!?)'\"`]")
-            if trimmed != token and "/" in trimmed:
-                yield trimmed
-
-
 def _open_task_references_path(
     open_texts: tuple[str, ...],
     path: Path,
@@ -325,52 +279,20 @@ def _open_task_references_path(
     candidates = _path_reference_candidates(path, repo_root, raw_path)
     if any(path_referenced_in_text(text, cand) for text in open_texts for cand in candidates):
         return True
-    target_resolved_set: set[Path] = set()
-    try:
-        target_resolved_set.add(path.resolve(strict=False))
-    except OSError:
-        target_resolved_set.add(path)
+    base_roots = (repo_root,) if repo_root is not None else ()
+    resolved_refs = resolve_referenced_paths(open_texts, base_roots=base_roots)
+    if not resolved_refs:
+        return False
+    targets = [path]
     if raw_path:
-        try:
-            target_resolved_set.add(Path(raw_path).expanduser().resolve(strict=False))
-        except OSError:
-            pass
-    repo_resolved: Path | None = None
-    if repo_root is not None:
-        try:
-            repo_resolved = repo_root.resolve(strict=False)
-        except OSError:
-            repo_resolved = repo_root
-    seen_tokens: set[str] = set()
-    for text in open_texts:
-        if "/" not in text:
-            continue
-        for token in _extract_path_tokens_from_text(text):
-            if token in seen_tokens:
-                continue
-            seen_tokens.add(token)
-            if token.startswith("/"):
-                ref_path = Path(token)
-            elif token.startswith("~/"):
-                ref_path = Path(token).expanduser()
-            elif repo_root is not None:
-                ref_path = repo_root / token
-            else:
-                continue
-            try:
-                ref_resolved = ref_path.resolve(strict=False)
-            except OSError:
-                continue
-            for target_res in target_resolved_set:
-                if _path_is_within_resolved(ref_resolved, target_res):
-                    return True
-                if (
-                    not _is_too_broad_ancestor(ref_resolved, repo_resolved)
-                    and ref_resolved.is_dir()
-                    and _path_is_within_resolved(target_res, ref_resolved)
-                ):
-                    return True
-    return False
+        targets.append(Path(raw_path).expanduser())
+    forbidden = (repo_root,) if repo_root is not None else ()
+    return resolved_paths_reference_target(
+        resolved_refs,
+        targets,
+        match_ancestors=True,
+        forbidden_ancestor_roots=forbidden,
+    )
 
 
 def _path_overlaps_active_root(
@@ -1597,6 +1519,50 @@ def _worktree_head_unreachable_reason(repo_root: Path, worktree: Path) -> str | 
     return None
 
 
+def _path_stat_fp(path: Path | None) -> tuple[tuple[int, int, int, int, int] | None, str | None]:
+    if path is None:
+        return None, None
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"unreadable metadata file {path.name}: {exc}"[:240]
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size), None
+
+
+def _remove_tree_safe(path: Path) -> None:
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+        return
+
+    def retry(function: Any, failed: str, exc: BaseException) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        try:
+            root_str = str(path)
+            for target in (os.path.dirname(failed), failed):
+                if (
+                    (target == root_str or target.startswith(root_str + os.sep))
+                    and os.path.isdir(target)
+                    and not os.path.islink(target)
+                ):
+                    os.chmod(target, 0o700)
+            if function in (os.unlink, os.rmdir):
+                function(failed)
+            else:
+                shutil.rmtree(failed, ignore_errors=True)
+        except OSError:
+            pass
+
+    shutil.rmtree(str(path), onexc=retry)
+
+
+def _worktree_is_locked_on_disk(repo_root: Path, worktree: Path) -> bool:
+    admin = _worktree_admin_dir(repo_root, worktree)
+    return admin is not None and os.path.lexists(admin / "locked")
+
+
 def _cleanup_registered_worktree(
     repo_root: Path,
     worktree: Path,
@@ -1837,7 +1803,52 @@ def _cleanup_registered_worktree(
 
     # Phase 3: Fast final metadata barrier (no extra /proc or socket scans) so
     # board, active-state, and session-claim mutations during Phase 2 are also
-    # caught immediately before `git worktree remove`.
+    # caught immediately before quarantine.
+    status_path: Path | None = None
+    state_path: Path | None = None
+    if config is not None:
+        paths_cfg = config.get("paths") if isinstance(config.get("paths"), dict) else {}
+        if paths_cfg.get("status_file"):
+            try:
+                status_path = config_path(config, "status_file")
+            except KeyError as exc:
+                _drop_stale_archive()
+                return {
+                    "removed": False,
+                    "archived": None,
+                    "warning": None,
+                    "error": f"worktree preserved: query failed: unreadable status_file: {exc}"[:240],
+                }
+        if paths_cfg.get("state_file"):
+            try:
+                state_path = config_path(config, "state_file")
+            except KeyError as exc:
+                _drop_stale_archive()
+                return {
+                    "removed": False,
+                    "archived": None,
+                    "warning": None,
+                    "error": f"worktree preserved: query failed: unreadable state_file: {exc}"[:240],
+                }
+    pre_p3_status_fp, pre_p3_status_err = _path_stat_fp(status_path)
+    if pre_p3_status_err is not None:
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"worktree preserved: query failed: {pre_p3_status_err}"[:240],
+        }
+    pre_p3_state_fp, pre_p3_state_err = _path_stat_fp(state_path)
+    if pre_p3_state_err is not None:
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"worktree preserved: query failed: {pre_p3_state_err}"[:240],
+        }
+
     final_release_reason = _release_root_protection_reason(worktree, repo_root)
     if final_release_reason is not None:
         _drop_stale_archive()
@@ -1883,34 +1894,287 @@ def _cleanup_registered_worktree(
             "error": None,
         }
 
-    # Phase 4: Execute removal.
-
-    command = ["worktree", "remove"]
     force_remove = allow_unarchived_force or (
         should_archive and archive_complete and allow_force_after_archive
     )
-    if dirty and force_remove:
-        command.append("--force")
-    command.append(str(worktree))
-    result = _git_capture_bytes(repo_root, command, timeout=60.0)
-    if result.returncode != 0:
-        message = os.fsdecode(result.stderr or result.stdout or b"").strip().replace("\n", " | ")
-        if warnings:
-            message = f"{message} | archive: {' | '.join(warnings[:2])}"
+    if dirty and not force_remove:
         return {
             "removed": False,
             "archived": str(archive_dir) if archive_dir else None,
             "warning": None,
-            "error": message[:240],
+            "error": "dirty worktree preserved because force removal is disabled",
         }
 
-    warning_message = " | ".join(warnings[:2])[:240] if warnings else None
-    return {
-        "removed": True,
-        "archived": str(archive_dir) if archive_dir else None,
-        "warning": warning_message,
-        "error": None,
-    }
+    # Phase 4: Atomically quarantine the worktree out of its live path, verify
+    # the quarantined tree matches the archive and has no live users or new
+    # metadata references, then remove the quarantined tree and unregister.
+    try:
+        wt_st = worktree.lstat()
+    except OSError as exc:
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"worktree preserved: cannot stat worktree: {exc}"[:240],
+        }
+    if stat.S_ISLNK(wt_st.st_mode) or not stat.S_ISDIR(wt_st.st_mode):
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": "worktree preserved: target is not a real directory",
+        }
+    wt_id = (wt_st.st_dev, wt_st.st_ino)
+    pre_q_overlap = _archive_overlap_reason(worktree, settings, archive_dir=archive_dir)
+    if pre_q_overlap is not None:
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"worktree preserved: {pre_q_overlap}"[:240],
+        }
+
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", worktree.name).strip("-") or "worktree"
+    staging = worktree.parent / (
+        f".orch-wt-removing-{slug}-{os.getpid()}-{time.time_ns()}-{secrets.token_hex(4)}"
+    )
+    if os.path.lexists(staging):
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": "worktree preserved: staging path collision",
+        }
+    staging_overlap = _archive_overlap_reason(staging, settings, archive_dir=archive_dir)
+    if staging_overlap is not None:
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"worktree preserved: {staging_overlap}"[:240],
+        }
+
+    try:
+        os.rename(worktree, staging)
+    except OSError as exc:
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"cannot quarantine worktree before removal: {exc}"[:240],
+        }
+
+    quarantined = True
+
+    def _restore_quarantined() -> str | None:
+        nonlocal quarantined
+        if not quarantined:
+            return None
+        if os.path.lexists(worktree):
+            return f"worktree path recreated while quarantined; preserved at {staging}"[:200]
+        try:
+            os.rename(staging, worktree)
+            quarantined = False
+            return None
+        except OSError as exc:
+            return f"failed to restore quarantined worktree at {staging}: {exc}"[:200]
+
+    def _abort_quarantined(
+        *,
+        skipped: bool = False,
+        warning: str | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        restore_err = _restore_quarantined()
+        _drop_stale_archive()
+        if restore_err is not None:
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": (f"{error or warning or 'worktree preserved'} | {restore_err}")[:240],
+            }
+        return {
+            "removed": False,
+            "archived": None,
+            "skipped": skipped,
+            "warning": warning,
+            "error": error[:240] if error else None,
+        }
+
+    def _live_proc_or_socket_barrier() -> tuple[str | None, bool]:
+        """Return (reason, is_error) if either worktree or staging is in use."""
+        proc_texts, proc_err = _safe_process_reference_texts(proc)
+        if proc_err is not None or proc_texts is None:
+            return f"worktree preserved: query failed: {proc_err or 'process query failed'}", True
+        proc_candidates = {str(worktree), str(staging)}
+        try:
+            proc_candidates.add(str(worktree.resolve(strict=False)))
+        except OSError:
+            pass
+        try:
+            proc_candidates.add(str(staging.resolve(strict=False)))
+        except OSError:
+            pass
+        if raw_path:
+            proc_candidates.add(raw_path)
+        if any(
+            path_referenced_in_text(text, cand)
+            for text in proc_texts
+            for cand in proc_candidates
+        ):
+            return "in use by live process", False
+        sock_reason, sock_err = socket_in_use_reason(staging, proc=proc)
+        if sock_reason == "proc_unreadable":
+            return f"worktree preserved: query failed: {sock_err or 'cannot inspect bound unix sockets'}", True
+        if sock_reason is not None:
+            return "in use by bound unix socket", False
+        return None, False
+
+    try:
+        staging_st = staging.lstat()
+        if (
+            stat.S_ISLNK(staging_st.st_mode)
+            or not stat.S_ISDIR(staging_st.st_mode)
+            or (staging_st.st_dev, staging_st.st_ino) != wt_id
+        ):
+            return _abort_quarantined(error="worktree identity changed during quarantine; preserved original")
+
+        # Barrier A: Post-quarantine session claim, live process, and unix socket check.
+        q_claim = _session_claim_protection_reason(staging)
+        if q_claim is not None:
+            if q_claim.startswith("query failed:"):
+                return _abort_quarantined(error=f"worktree preserved: {q_claim}")
+            return _abort_quarantined(skipped=True, warning=f"skipped protected worktree: {q_claim}")
+
+        use_reason, use_is_err = _live_proc_or_socket_barrier()
+        if use_reason is not None:
+            if use_is_err:
+                return _abort_quarantined(error=use_reason)
+            return _abort_quarantined(skipped=True, warning=f"skipped protected worktree: {use_reason}")
+
+        # Barrier B: Frozen content and git integrity verification on quarantined staging dir.
+        if _worktree_is_locked_on_disk(repo_root, staging):
+            return _abort_quarantined(skipped=True, warning="skipped protected worktree: locked")
+
+        q_nested = _contains_nested_git_worktree_or_repo(staging, repo_root)
+        if q_nested is not None:
+            if q_nested.startswith("query failed:"):
+                return _abort_quarantined(error=f"worktree preserved: {q_nested}")
+            return _abort_quarantined(skipped=True, warning=f"skipped worktree: {q_nested}")
+
+        if not allow_unarchived_force:
+            q_unreachable = _worktree_head_unreachable_reason(repo_root, staging)
+            if q_unreachable is not None:
+                return _abort_quarantined(error=f"worktree preserved before removal: {q_unreachable}")
+
+        q_hidden_paths, _q_ls_files_v_raw, q_hidden_err = _worktree_hidden_index_entries(staging)
+        if q_hidden_err is not None or (q_hidden_paths and not allow_unarchived_force):
+            detail = (
+                q_hidden_err
+                if q_hidden_err is not None
+                else f"assume-unchanged/skip-worktree entries: {', '.join(q_hidden_paths[:5])}"
+            )
+            return _abort_quarantined(error=f"dirty worktree preserved before removal: {detail}")
+
+        if archive_dir is not None and archive_snapshot is not None:
+            current_fp, fp_errors = _capture_worktree_state_fingerprint(staging)
+            if fp_errors or current_fp is None or current_fp != archive_snapshot["fingerprint"]:
+                return _abort_quarantined(error="dirty worktree changed before removal; preserved original")
+            mismatch = _verify_archived_files_match_worktree(
+                staging,
+                archive_dir,
+                archive_snapshot["manifest"],
+                archive_snapshot["paths_to_copy"],
+                archive_snapshot["confirmed_deletions"],
+            )
+            if mismatch:
+                return _abort_quarantined(error=f"dirty worktree changed before removal: {mismatch[0]}")
+            for target_check in (worktree, staging):
+                q_overlap = _archive_overlap_reason(target_check, settings, archive_dir=archive_dir)
+                if q_overlap is not None:
+                    return _abort_quarantined(error=f"worktree preserved: {q_overlap}")
+        elif not dirty and not allow_unarchived_force:
+            q_status = _git_capture_bytes(staging, ["status", "--porcelain", "--untracked-files=all"], timeout=30.0)
+            if q_status.returncode != 0 or (q_status.stdout or b"").strip():
+                return _abort_quarantined(error="worktree changed before removal; preserved original")
+
+        # Barrier C: Post-quarantine session claim, metadata change detection, and final live-use barrier.
+        q_claim_final = _session_claim_protection_reason(staging)
+        if q_claim_final is not None:
+            if q_claim_final.startswith("query failed:"):
+                return _abort_quarantined(error=f"worktree preserved: {q_claim_final}")
+            return _abort_quarantined(skipped=True, warning=f"skipped protected worktree: {q_claim_final}")
+
+        cur_status_fp, cur_status_err = _path_stat_fp(status_path)
+        cur_state_fp, cur_state_err = _path_stat_fp(state_path)
+        if cur_status_err is not None or cur_state_err is not None:
+            detail = cur_status_err or cur_state_err or "metadata unreadable"
+            return _abort_quarantined(error=f"worktree preserved: query failed: {detail}")
+        if cur_status_fp != pre_p3_status_fp or cur_state_fp != pre_p3_state_fp:
+            for meta_target, meta_raw in ((worktree, raw_path), (staging, "")):
+                q_meta = _live_metadata_protection_reason(
+                    meta_target,
+                    repo_root=repo_root,
+                    raw_path=meta_raw,
+                    config=config,
+                    state=state,
+                    fresh=True,
+                    check_session_claim=True,
+                )
+                if q_meta is not None:
+                    if q_meta.startswith("query failed:"):
+                        return _abort_quarantined(error=f"worktree preserved: {q_meta}")
+                    return _abort_quarantined(skipped=True, warning=f"skipped protected worktree: {q_meta}")
+
+        final_use_reason, final_use_is_err = _live_proc_or_socket_barrier()
+        if final_use_reason is not None:
+            if final_use_is_err:
+                return _abort_quarantined(error=final_use_reason)
+            return _abort_quarantined(skipped=True, warning=f"skipped protected worktree: {final_use_reason}")
+
+        # Delete quarantined directory and unregister worktree metadata.
+        _remove_tree_safe(staging)
+        if os.path.lexists(staging):
+            return {
+                "removed": False,
+                "archived": str(archive_dir) if archive_dir else None,
+                "warning": None,
+                "error": f"worktree staging directory not fully removed: {staging}"[:240],
+            }
+        quarantined = False
+
+        if not os.path.lexists(worktree):
+            result = _git_capture_bytes(repo_root, ["worktree", "remove", str(worktree)], timeout=60.0)
+        else:
+            # Original path was recreated concurrently; do not touch it.
+            result = _git_capture_bytes(repo_root, ["worktree", "prune"], timeout=30.0)
+        if result.returncode != 0:
+            message = os.fsdecode(result.stderr or result.stdout or b"").strip().replace("\n", " | ")
+            if warnings:
+                message = f"{message} | archive: {' | '.join(warnings[:2])}"
+            return {
+                "removed": False,
+                "archived": str(archive_dir) if archive_dir else None,
+                "warning": None,
+                "error": message[:240],
+            }
+
+        warning_message = " | ".join(warnings[:2])[:240] if warnings else None
+        return {
+            "removed": True,
+            "archived": str(archive_dir) if archive_dir else None,
+            "warning": warning_message,
+            "error": None,
+        }
+    except Exception as exc:
+        return _abort_quarantined(error=f"worktree removal exception: {type(exc).__name__}: {exc}")
 
 
 SESSION_CLAIM_FILENAME = ".orchestrator-session"

@@ -33,6 +33,8 @@ from control_plane.infra.scratch_cleanup import (
     open_task_texts,
     path_referenced_in_text,
     process_reference_texts,
+    resolve_referenced_paths,
+    resolved_paths_reference_target,
     socket_in_use_reason,
 )
 from control_plane.infra.worktree_maintenance import (
@@ -281,6 +283,7 @@ def _protected(
     proc_texts: list[str] | tuple[str, ...] = (),
     repo_root: Path | None = None,
     target_root: Path | None = None,
+    resolved_refs: set[Path] | None = None,
 ) -> bool:
     candidates = _path_candidates(path, repo_root)
     if any(candidate in referenced for candidate in candidates):
@@ -321,6 +324,21 @@ def _protected(
             for candidate in proc_dir_candidates
         ):
             return True
+    base_roots = (repo_root,) if repo_root is not None else ()
+    if resolved_refs is not None:
+        eff_resolved = resolved_refs
+    elif referenced or open_texts:
+        eff_resolved = resolve_referenced_paths((*referenced, *open_texts), base_roots=base_roots)
+    else:
+        eff_resolved = set()
+    if eff_resolved and resolved_paths_reference_target(
+        eff_resolved,
+        (path,),
+        match_ancestors=(target_root is not None),
+        ancestor_within=target_root,
+        forbidden_ancestor_roots=base_roots,
+    ):
+        return True
     return False
 
 
@@ -566,7 +584,8 @@ def prune_runtime_artifacts(
                     errors.append(refresh_err)
                     aborted = True
                     break
-                if status_fp != prev_fp and _protected(
+                # Always re-check with freshly resolved symlinks right before unlink.
+                if _protected(
                     path,
                     referenced,
                     open_texts=open_texts,
@@ -666,6 +685,15 @@ def _release_is_protected(
     proc_candidates = _path_candidates(release_path, None)
     if proc_texts and any(path_referenced_in_text(text, cand) for text in proc_texts for cand in proc_candidates):
         return True
+    if state_refs or open_texts:
+        base_roots = (repo_root, artifact_root)
+        resolved_refs = resolve_referenced_paths((*state_refs, *open_texts), base_roots=base_roots)
+        if resolved_refs and resolved_paths_reference_target(
+            resolved_refs,
+            (release_path,),
+            match_ancestors=False,
+        ):
+            return True
     return False
 
 
@@ -1183,20 +1211,39 @@ def _prune_empty_dirs(
                         pending.append(child_path)
         except OSError:
             continue
+    base_roots = (repo_root,) if repo_root is not None else ()
+    resolved_refs = (
+        resolve_referenced_paths((*referenced, *open_texts), base_roots=base_roots)
+        if (referenced or open_texts)
+        else set()
+    )
     for path in sorted(subdirs, key=lambda item: len(item.parts), reverse=True):
         dir_cands = _ancestor_dir_candidates(path / "_", root, repo_root)
         proc_dir_cands = _ancestor_dir_candidates(path / "_", root, None)
-        if any(
-            _dir_referenced_in_text(text, cand)
-            for texts in (referenced, open_texts)
-            for text in texts
-            for cand in dir_cands
-        ) or (
-            proc_texts
-            and any(
+        if (
+            any(
                 _dir_referenced_in_text(text, cand)
-                for text in proc_texts
-                for cand in proc_dir_cands
+                for texts in (referenced, open_texts)
+                for text in texts
+                for cand in dir_cands
+            )
+            or (
+                proc_texts
+                and any(
+                    _dir_referenced_in_text(text, cand)
+                    for text in proc_texts
+                    for cand in proc_dir_cands
+                )
+            )
+            or (
+                resolved_refs
+                and resolved_paths_reference_target(
+                    resolved_refs,
+                    (path,),
+                    match_ancestors=True,
+                    ancestor_within=root,
+                    forbidden_ancestor_roots=base_roots,
+                )
             )
         ):
             continue

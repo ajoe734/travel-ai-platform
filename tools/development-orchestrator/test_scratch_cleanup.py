@@ -3586,6 +3586,277 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
             self.assertEqual(len(manifest["repos"]), 7, sorted(manifest["repos"]))
             scratch.Sweep._remove(run_dir)
 
+    def test_d_open_task_symlink_and_relative_aliases_protect_pytest_scratch_entry(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        def build_run_with_extra_repo(label: str, *, with_extra: bool) -> tuple[Path, Path | None]:
+            run_dir, _state = self._ended_run(label)
+            if with_extra:
+                runner_code = (
+                    "import json, pytest, subprocess, sys\n"
+                    "target = sys.argv[1]\n"
+                    "st = {'fired': False, 'res_dir': None}\n"
+                    "class _ExtraRepoHook:\n"
+                    "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                    "    def pytest_runtest_call(self, item):\n"
+                    "        if not st['fired']:\n"
+                    "            st['fired'] = True\n"
+                    "            tp = item.funcargs['tmp_path']\n"
+                    "            res = tp / 'results'\n"
+                    "            subprocess.run(['git', 'init', '-q', str(res)], check=True)\n"
+                    "            (res / 'only-copy.txt').write_text('unique evidence\\n', encoding='utf-8')\n"
+                    "            st['res_dir'] = str(res)\n"
+                    "        yield\n"
+                    "rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_ExtraRepoHook()])\n"
+                    "assert rc == 0 and st['fired'] and st['res_dir'], (rc, st)\n"
+                    "print('R12D_RES:' + json.dumps(st))\n"
+                )
+            else:
+                runner_code = (
+                    "import pytest, sys\n"
+                    "rc = pytest.main(['-q', '-p', 'no:cacheprovider', sys.argv[1]])\n"
+                    "assert rc == 0, rc\n"
+                )
+            env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+            for k in ("PYTEST_DEBUG_TEMPROOT", "GIT_TEMPLATE_DIR", "GIT_CONFIG_GLOBAL"):
+                env.pop(k, None)
+            proc = subprocess.run(
+                [sys.executable, "-c", runner_code, pytest_target],
+                env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+            if not with_extra:
+                return run_dir, None
+            line = [ln for ln in proc.stdout.splitlines() if ln.startswith("R12D_RES:")][-1]
+            return run_dir, Path(json.loads(line.split("R12D_RES:", 1)[1])["res_dir"])
+
+        run_dir, results_dir = build_run_with_extra_repo("r12-d-alias-target", with_extra=True)
+        assert results_dir is not None
+        basetemp = run_dir / pytest_of_name / "pytest-0"
+        manifest = json.loads((basetemp / scratch.PYTEST_PROVENANCE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest["repos"]), 8, sorted(manifest["repos"]))
+
+        evidence_link = self.repo / "evidence"
+        if evidence_link.is_symlink() or evidence_link.exists():
+            evidence_link.unlink()
+        evidence_link.symlink_to(results_dir)
+        self.assertTrue(os.path.samefile(evidence_link / "only-copy.txt", results_dir / "only-copy.txt"))
+
+        rel_real = os.path.relpath(results_dir / "only-copy.txt", self.repo)
+        status_path = self.repo / "ai-status.json"
+        state_path = self.repo / ".orchestrator" / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text('{"workers":{}}\n', encoding="utf-8")
+
+        cases = (
+            ("real_abs", str(results_dir / "only-copy.txt"), False),
+            ("sym_abs", str(evidence_link / "only-copy.txt"), True),
+            ("sym_rel", "evidence/only-copy.txt", True),
+            ("real_rel", rel_real, True),
+        )
+        try:
+            self.offset = 7 * 3600.0
+            for label, artifact, run_apply in cases:
+                with self.subTest(alias_case=label):
+                    sibling_dir, _ = build_run_with_extra_repo(f"r12-d-sib-{label}", with_extra=False)
+                    board = {
+                        "tasks": [
+                            {"id": f"TASK-D-{label}", "status": "in_progress", "artifacts": [artifact]},
+                        ]
+                    }
+                    status_text = json.dumps(board)
+                    status_path.write_text(status_text, encoding="utf-8")
+                    flags = (False, True) if run_apply else (False,)
+                    for apply_flag in flags:
+                        sw = scratch.Sweep(
+                            scratch.scratch_cleanup_settings(self.config),
+                            repo_root=self.repo,
+                            state={"workers": {}},
+                            state_file=state_path,
+                            status_file=status_path,
+                            documents=(status_text,),
+                            open_documents=scratch.open_task_texts(board),
+                            apply=apply_flag,
+                            proc=self.proc,
+                        )
+                        rep = sw.run()
+                        # Unrelated sibling ended run must still be eligible/removed; target kept.
+                        self.assertEqual(rep["kept"].get("open_task"), 1, (label, apply_flag, rep))
+                        self.assertEqual(rep["removed"], 1, (label, apply_flag, rep))
+                        self.assertEqual(rep["archived"], 0, (label, apply_flag, rep))
+                        self.assertTrue((results_dir / "only-copy.txt").exists(), (label, apply_flag, rep))
+                        if apply_flag:
+                            self.assertFalse(sibling_dir.exists(), (label, rep))
+                            sibling_dir, _ = build_run_with_extra_repo(f"r12-d-sib-{label}-b", with_extra=False)
+                    if sibling_dir.exists():
+                        scratch.Sweep._remove(sibling_dir)
+
+            # Positive control: when the task is done and past protected_idle_hours, entry can be removed.
+            with self.subTest(alias_case="done_task_control"):
+                done_board = {
+                    "tasks": [
+                        {"id": "TASK-D-DONE", "status": "done", "artifacts": [str(evidence_link / "only-copy.txt")]},
+                    ]
+                }
+                done_text = json.dumps(done_board)
+                status_path.write_text(done_text, encoding="utf-8")
+                self.offset = 80 * 3600.0
+                sw_done = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo,
+                    state={"workers": {}},
+                    state_file=state_path,
+                    status_file=status_path,
+                    documents=(done_text,),
+                    open_documents=scratch.open_task_texts(done_board),
+                    apply=False,
+                    proc=self.proc,
+                )
+                rep_done = sw_done.run()
+                self.assertEqual((rep_done["removed"], rep_done["archived"]), (1, 0), rep_done)
+        finally:
+            if evidence_link.is_symlink():
+                evidence_link.unlink()
+            if run_dir.exists():
+                scratch.Sweep._remove(run_dir)
+
+    def test_a_relative_git_config_global_positional_target_existing_and_nonexistent_not_attested(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        for scenario in ("nonexistent_targets", "existing_targets"):
+            with self.subTest(scenario=scenario):
+                run_dir, state = self._ended_run(f"r12-a-pos-{scenario}")
+                ext_tpl = self.repo.parent / f"r12-ext-tpl-{scenario}"
+                hooks_dir = ext_tpl / "hooks"
+                hooks_dir.mkdir(parents=True, exist_ok=True)
+                special_hook = hooks_dir / "special"
+                special_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                special_hook.chmod(0o755)
+                global_cfg = self.repo.parent / f"r12-global-{scenario}.gitconfig"
+                global_cfg.write_text(f"[init]\n\ttemplateDir = {ext_tpl}\n", encoding="utf-8")
+
+                precreate = scenario == "existing_targets"
+                runner_code = (
+                    "import json, os, pytest, subprocess, sys\n"
+                    "target, global_cfg, precreate_s = sys.argv[1:4]\n"
+                    "precreate = precreate_s == '1'\n"
+                    "st = {'fired': False, 'copied': {}, 'rcs': {}}\n"
+                    "class _PosRelCfgHook:\n"
+                    "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                    "    def pytest_runtest_call(self, item):\n"
+                    "        if not st['fired']:\n"
+                    "            st['fired'] = True\n"
+                    "            tp = item.funcargs['tmp_path']\n"
+                    "            for nm, cmd in (\n"
+                    "                ('r', ['git', 'init', '-q', 'r']),\n"
+                    "                ('s', ['git', '-C', str(tp), 'init', '-q', 's']),\n"
+                    "            ):\n"
+                    "                d = tp / nm\n"
+                    "                if precreate:\n"
+                    "                    d.mkdir(parents=True, exist_ok=True)\n"
+                    "                env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.path.relpath(global_cfg, d)}\n"
+                    "                rc = subprocess.run(cmd, cwd=tp, env=env, check=False).returncode\n"
+                    "                st['rcs'][nm] = rc\n"
+                    "                st['copied'][nm] = (d / '.git' / 'hooks' / 'special').exists()\n"
+                    "                (d / 'local.txt').write_text(f'sole {nm}\\n', encoding='utf-8')\n"
+                    "        yield\n"
+                    "pytest_rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_PosRelCfgHook()])\n"
+                    "assert pytest_rc == 0 and st['fired'], (pytest_rc, st)\n"
+                    "print('R12A_POS:' + json.dumps(st))\n"
+                )
+                env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+                for k in ("PYTEST_DEBUG_TEMPROOT", "GIT_TEMPLATE_DIR", "GIT_CONFIG_GLOBAL"):
+                    env.pop(k, None)
+                proc = subprocess.run(
+                    [sys.executable, "-c", runner_code, pytest_target, str(global_cfg), "1" if precreate else "0"],
+                    env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+                line = [ln for ln in proc.stdout.splitlines() if ln.startswith("R12A_POS:")][-1]
+                st = json.loads(line.split("R12A_POS:", 1)[1])
+                self.assertEqual(st["rcs"], {"r": 0, "s": 0}, st)
+                # Verify native `git init` behavior is preserved:
+                # - existing target dir chdirs into target before reading config -> copies hook
+                # - nonexistent target dir reads config relative to tp (parent) -> does not copy hook
+                expected_copied = {"r": precreate, "s": precreate}
+                self.assertEqual(st["copied"], expected_copied, st)
+
+                basetemp = run_dir / pytest_of_name / "pytest-0"
+                case_dir = basetemp / "test_unreadable_candidate_neve0"
+                manifest = json.loads((basetemp / scratch.PYTEST_PROVENANCE_FILENAME).read_text(encoding="utf-8"))
+                self.assertEqual(len(manifest["repos"]), 7, sorted(manifest["repos"]))
+                for repo_name in ("r", "s"):
+                    self.assertTrue((case_dir / repo_name / "local.txt").exists(), repo_name)
+
+                self.offset = 7 * 3600.0
+                for apply_flag in (False, True):
+                    sw = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                    )
+                    rep = sw.run()
+                    self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (scenario, apply_flag, rep))
+                    self.assertEqual(rep["kept"], {"unsaved_git": 1}, (scenario, apply_flag, rep))
+                    for repo_name in ("r", "s"):
+                        self.assertTrue((case_dir / repo_name / "local.txt").exists(), (scenario, apply_flag, repo_name))
+                scratch.Sweep._remove(run_dir)
+
+        with self.subTest(scenario="nonexistent_positional_malformed_relative_cfg_not_precreated"):
+            run_dir, _state = self._ended_run("r12-a-pos-nopre")
+            global_cfg = self.repo.parent / "r12-global-malformed.gitconfig"
+            global_cfg.write_text("[init\n\ttemplateDir = /nonexistent-template\n", encoding="utf-8")
+            runner_code = (
+                "import json, os, pytest, subprocess, sys\n"
+                "target, global_cfg = sys.argv[1:3]\n"
+                "st = {'fired': False}\n"
+                "class _NoPreHook:\n"
+                "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                "    def pytest_runtest_call(self, item):\n"
+                "        if not st['fired']:\n"
+                "            st['fired'] = True\n"
+                "            tp = item.funcargs['tmp_path']\n"
+                "            missing = tp / 'never-precreate'\n"
+                "            env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.path.relpath(global_cfg, tp)}\n"
+                "            rc = subprocess.run(['git', 'init', '-q', 'never-precreate'], cwd=tp, env=env, check=False).returncode\n"
+                "            st['rc'] = rc\n"
+                "            st['exists'] = missing.exists()\n"
+                "            st['git_exists'] = (missing / '.git').exists()\n"
+                "        yield\n"
+                "pytest_rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_NoPreHook()])\n"
+                "assert pytest_rc == 0 and st['fired'], (pytest_rc, st)\n"
+                "print('R12A_NOPRE:' + json.dumps(st))\n"
+            )
+            env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+            for k in ("PYTEST_DEBUG_TEMPROOT", "GIT_TEMPLATE_DIR", "GIT_CONFIG_GLOBAL"):
+                env.pop(k, None)
+            proc = subprocess.run(
+                [sys.executable, "-c", runner_code, pytest_target, str(global_cfg)],
+                env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+            line = [ln for ln in proc.stdout.splitlines() if ln.startswith("R12A_NOPRE:")][-1]
+            st = json.loads(line.split("R12A_NOPRE:", 1)[1])
+            self.assertNotEqual(st["rc"], 0, st)
+            self.assertFalse(st["exists"], st)
+            self.assertFalse(st["git_exists"], st)
+            basetemp = run_dir / pytest_of_name / "pytest-0"
+            manifest = json.loads((basetemp / scratch.PYTEST_PROVENANCE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["repos"]), 7, sorted(manifest["repos"]))
+            scratch.Sweep._remove(run_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

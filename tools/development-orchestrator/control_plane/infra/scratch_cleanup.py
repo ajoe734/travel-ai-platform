@@ -384,6 +384,167 @@ def _unsafe_root(root: Path, protected: Iterable[Path]) -> str | None:
     return None
 
 
+_ABS_PATH_TOKEN_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'`(\[「（，、；：:]))(?:/[^\s\"'`()\[\]<>「」（），、；：:。！？]+)"
+)
+_REL_PATH_TOKEN_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'`(\[「（，、；：:]))(?:\.{0,2}/)?[A-Za-z0-9._-]+(?:/[^\s\"'`()\[\]<>「」（），、；：:。！？]+)+"
+)
+_URL_SPAN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+
+
+def path_is_within_resolved(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def is_too_broad_ancestor(candidate: Path, *, forbidden_roots: Iterable[Path] = ()) -> bool:
+    if candidate == Path(candidate.anchor):
+        return True
+    broad_roots: list[Path] = []
+    for raw in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
+        try:
+            broad_roots.append(Path(raw).resolve(strict=False))
+        except OSError:
+            pass
+    try:
+        broad_roots.append(Path.home().resolve(strict=False))
+    except OSError:
+        pass
+    for root in forbidden_roots:
+        try:
+            broad_roots.append(root.resolve(strict=False))
+        except OSError:
+            broad_roots.append(root)
+    for root in broad_roots:
+        if candidate == root or path_is_within_resolved(root, candidate):
+            return True
+    return False
+
+
+def extract_path_tokens_from_text(text: str, *, allow_bare_name: bool = True) -> Iterable[str]:
+    stripped = text.strip()
+    if stripped and "\n" not in stripped and "://" not in stripped and "*" not in stripped and "?" not in stripped:
+        if "/" in stripped:
+            yield stripped
+        if (
+            allow_bare_name
+            and stripped not in (".", "..")
+            and not any(ch.isspace() for ch in stripped)
+        ):
+            yield stripped
+    cleaned = _URL_SPAN_RE.sub(" ", text)
+    for pattern in (_ABS_PATH_TOKEN_RE, _REL_PATH_TOKEN_RE):
+        for match in pattern.finditer(cleaned):
+            token = match.group(0)
+            if "*" in token or "?" in token:
+                continue
+            yield token
+            trimmed = token.rstrip(".,;:!?)'\"`]")
+            if trimmed != token and "/" in trimmed:
+                yield trimmed
+
+
+def resolve_referenced_paths(
+    texts: Iterable[str],
+    *,
+    base_roots: Iterable[Path] = (),
+    allow_bare_name: bool = True,
+) -> set[Path]:
+    resolved: set[Path] = set()
+    bases: list[Path] = []
+    seen_bases: set[str] = set()
+    for base in base_roots:
+        base_str = str(base)
+        if base_str not in seen_bases:
+            seen_bases.add(base_str)
+            bases.append(base)
+        try:
+            base_res = base.resolve(strict=False)
+        except (OSError, RuntimeError):
+            continue
+        base_res_str = str(base_res)
+        if base_res_str not in seen_bases:
+            seen_bases.add(base_res_str)
+            bases.append(base_res)
+
+    seen_tokens: set[str] = set()
+    for text in texts:
+        if not text:
+            continue
+        for token in extract_path_tokens_from_text(text, allow_bare_name=allow_bare_name):
+            if token in seen_tokens:
+                continue
+            seen_tokens.add(token)
+            if token.startswith("/"):
+                try:
+                    resolved.add(Path(token).resolve(strict=False))
+                except (OSError, RuntimeError):
+                    continue
+            elif token.startswith("~/"):
+                try:
+                    resolved.add(Path(token).expanduser().resolve(strict=False))
+                except (OSError, RuntimeError):
+                    continue
+            elif bases:
+                is_bare = "/" not in token
+                for base in bases:
+                    candidate = base / token
+                    if is_bare:
+                        try:
+                            if not os.path.lexists(candidate):
+                                continue
+                        except OSError:
+                            continue
+                    try:
+                        resolved.add(candidate.resolve(strict=False))
+                    except (OSError, RuntimeError):
+                        continue
+    return resolved
+
+
+def resolved_paths_reference_target(
+    resolved_refs: Iterable[Path],
+    target_paths: Iterable[Path],
+    *,
+    match_ancestors: bool = True,
+    ancestor_within: Path | None = None,
+    forbidden_ancestor_roots: Iterable[Path] = (),
+) -> bool:
+    target_resolved_set: set[Path] = set()
+    for target in target_paths:
+        try:
+            target_resolved_set.add(target.resolve(strict=False))
+        except (OSError, RuntimeError):
+            target_resolved_set.add(target)
+    if not target_resolved_set:
+        return False
+    ancestor_limit: Path | None = None
+    if ancestor_within is not None:
+        try:
+            ancestor_limit = ancestor_within.resolve(strict=False)
+        except (OSError, RuntimeError):
+            ancestor_limit = ancestor_within
+    for ref_res in resolved_refs:
+        for target_res in target_resolved_set:
+            if path_is_within_resolved(ref_res, target_res):
+                return True
+            if match_ancestors:
+                if ancestor_limit is not None and not path_is_within_resolved(ref_res, ancestor_limit):
+                    continue
+                if is_too_broad_ancestor(ref_res, forbidden_roots=forbidden_ancestor_roots):
+                    continue
+                try:
+                    if ref_res.is_dir() and path_is_within_resolved(target_res, ref_res):
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
 def path_referenced_in_text(text: str, path_str: str) -> bool:
     """Whether `text` holds `path_str` on a path-safe boundary."""
     if not path_str:
@@ -1100,17 +1261,66 @@ class Sweep:
 
     # -- evidence that something still needs an entry
 
-    def refers_to(self, text: str, name: str) -> bool:
-        """Whether `text` holds the path of `name`, which is relative to the root.
+    def _reference_base_roots(self) -> tuple[Path, ...]:
+        roots: list[Path] = [self.repo_root]
+        try:
+            resolved = self.repo_root.resolve(strict=False)
+            if resolved != self.repo_root:
+                roots.append(resolved)
+        except (OSError, RuntimeError):
+            pass
+        return tuple(roots)
 
-        Looks for the known name instead of parsing names out of the text: the
-        board is written in Chinese, where "。" or "（" follows a path directly.
-        """
+    def _entry_target_paths(self, name: str) -> tuple[Path, ...]:
+        targets = [self.root / name]
+        if str(self._raw_root) != str(self.root):
+            targets.append(self._raw_root / name)
+        return tuple(targets)
+
+    def _forbidden_ancestor_roots(self) -> tuple[Path, ...]:
+        return (self.repo_root, self.root, self._raw_root)
+
+    def _literal_refers_to(self, text: str, name: str) -> bool:
         if path_referenced_in_text(text, f"{self.root}/{name}"):
             return True
         if str(self._raw_root) != str(self.root):
             return path_referenced_in_text(text, f"{self._raw_root}/{name}")
         return False
+
+    def refers_to(self, text: str, name: str, *, resolve_aliases: bool = True) -> bool:
+        """Whether `text` holds the path (or alias) of `name`, which is relative to the root.
+
+        Looks for the known name instead of parsing names out of the text: the
+        board is written in Chinese, where "。" or "（" follows a path directly.
+        Also resolves symlink and repo-relative aliases when `resolve_aliases` is True.
+        """
+        if self._literal_refers_to(text, name):
+            return True
+        if not resolve_aliases or not text:
+            return False
+        resolved_refs = resolve_referenced_paths((text,), base_roots=self._reference_base_roots())
+        if not resolved_refs:
+            return False
+        return resolved_paths_reference_target(
+            resolved_refs,
+            self._entry_target_paths(name),
+            match_ancestors=True,
+            forbidden_ancestor_roots=self._forbidden_ancestor_roots(),
+        )
+
+    def _texts_refer_to(self, texts: Iterable[str], name: str) -> bool:
+        materialized = tuple(texts)
+        if any(self._literal_refers_to(text, name) for text in materialized):
+            return True
+        resolved_refs = resolve_referenced_paths(materialized, base_roots=self._reference_base_roots())
+        if not resolved_refs:
+            return False
+        return resolved_paths_reference_target(
+            resolved_refs,
+            self._entry_target_paths(name),
+            match_ancestors=True,
+            forbidden_ancestor_roots=self._forbidden_ancestor_roots(),
+        )
 
     @staticmethod
     def _pid_is_alive(pid: Any) -> bool:
@@ -1170,9 +1380,9 @@ class Sweep:
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.errors.append(f"{name}: unreadable status_file: {exc}"[:240])
                 return "open_task_unreadable"
-            if any(self.refers_to(text, name) for text in fresh_open):
+            if self._texts_refer_to(fresh_open, name):
                 return "open_task"
-            if protected and self.refers_to(status_text, name):
+            if protected and self.refers_to(status_text, name, resolve_aliases=True):
                 return "mentioned"
         if self.state_file is not None:
             try:
@@ -1185,7 +1395,7 @@ class Sweep:
                 return "state_unreadable"
             if self._state_protects_entry(fresh_state, name):
                 return "active_run"
-            if protected and self.refers_to(state_text, name):
+            if protected and self.refers_to(state_text, name, resolve_aliases=True):
                 return "mentioned"
         return None
 
@@ -1200,7 +1410,7 @@ class Sweep:
                 return "proc_unreadable"
             text = "\0".join([*proc_texts, *self._registered_worktrees()])
             self._busy = (time.monotonic(), text)
-        return "in_use" if self.refers_to(text, name) else None
+        return "in_use" if self.refers_to(text, name, resolve_aliases=False) else None
 
     def in_use(self, name: str, *, fresh: bool = False) -> bool:
         """Whether a live process refers to `name`, judged on data at most 30s old."""
@@ -2020,7 +2230,7 @@ class Sweep:
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""
         now = time.time()
-        if any(self.refers_to(text, name) for text in self.open_documents):
+        if self._texts_refer_to(self.open_documents, name):
             return self.keep("open_task")
         live_reason = self._refresh_live_protection(name, protected=False)
         if live_reason:
@@ -2042,7 +2252,7 @@ class Sweep:
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
         protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
-        if protected and any(self.refers_to(text, name) for text in self.documents):
+        if protected and self._texts_refer_to(self.documents, name):
             return self.keep("mentioned")
         live_reason = self._refresh_live_protection(name, protected=protected)
         if live_reason:
@@ -2093,6 +2303,8 @@ class Sweep:
         # socket, and full-tree scans, immediately before logging/removal.
         if reason is None:
             reason = self._refresh_live_protection(name, protected=protected)
+        if reason is None and self.status_file is None and self._texts_refer_to(self.open_documents, name):
+            reason = "open_task"
         if reason:
             if archive:
                 archive.unlink()  # The original stays, so this is a stale duplicate.

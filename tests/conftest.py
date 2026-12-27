@@ -275,6 +275,27 @@ def _cleanup_precreated_git_dirs(git_dir: Path, created_dirs: list[Path]) -> Non
             pass
 
 
+def _has_relative_config_env(effective_env: Mapping[Any, Any]) -> bool:
+    """True when any Git config location env var depends on the active cwd."""
+    home_val = effective_env.get("HOME")
+    home_str = os.fsdecode(home_val) if home_val is not None else ""
+    if home_str != "" and not os.path.isabs(home_str):
+        return True
+    for var in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"):
+        raw = effective_env.get(var)
+        if raw is None:
+            continue
+        val = os.fsdecode(raw)
+        if val == "" or os.path.isabs(val):
+            continue
+        if val == "~" or val.startswith("~/"):
+            if home_str == "" or not os.path.isabs(home_str):
+                return True
+        else:
+            return True
+    return False
+
+
 def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, ...] | None:
     if not _ACTIVE_CONFIG_STACK:
         return None
@@ -336,6 +357,18 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
             return None
         if not _effective_git_config_is_safe(git_cmd, effective_cwd, effective_env):
             return None
+        if target_resolved != effective_cwd:
+            if os.path.lexists(target_resolved):
+                pre_st = target_resolved.lstat()
+                if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISDIR(pre_st.st_mode) or pre_st.st_uid != uid:
+                    return None
+                if not _effective_git_config_is_safe(git_cmd, target_resolved, effective_env):
+                    return None
+            elif _has_relative_config_env(effective_env):
+                # Do not pre-create target_resolved when config env paths are relative:
+                # Git resolves relative config paths against cwd when target is absent
+                # and against target after chdir when target already exists.
+                return None
         git_dir = target_resolved / ".git"
         if os.path.lexists(git_dir):
             return None
