@@ -116,7 +116,8 @@ FILE_ARGUMENT = {**dict.fromkeys((*READERS, "open", "FileIO", "copyfile", "copy"
 SWITCH = r"-[bBdEiIOPqRsSuvx]*m"  # python 的 -m，可與其他單字母選項及模組名稱連寫
 CODE = SWITCH[:-1] + "c"  # python 的 -c，寫法同上
 TESTERS = ("pytest", "py.test", "unittest")
-CHANGE_DIRECTORY = re.compile(rf"(?:^|[\s;&|(])(?:cd|pushd)\s+[^\s;&|]*[{WILD}$`]")  # shell 指令換到執行時才知道的目錄
+# shell 指令換到哪個目錄。
+CHANGE_DIRECTORY = re.compile(r"(?:^|[\s;&|({`'\"])(?:(?:cd|pushd)\s|env\s(?:[^;&|\n]*?\s)?(?:-C|--chdir[=\s]))\s*(?:-[-\w]*\s+)*['\"]?([^\s;&|)'\"]+)")
 # 文字內的程式碼或指令載入了算不出名稱的模組。整段不是合法 Python 時（例如內嵌在 shell 指令）用它判斷。
 DYNAMIC = re.compile(rf"\b(?:{'|'.join(sorted(LOADERS))})\((?!\s*(['\"])[\w.:]+\1\s*\))|\b(?:eval|exec)\("
                      rf"|\bimport\s+[\w., ]*{WILD}|\bfrom\s+[\w.]*{WILD}[\w.{WILD}]*\s+import\b")
@@ -595,6 +596,8 @@ class Module:
                         self.reads.update(self.repo.under[token])
                         self.bases.add(token)  # 可能是 cwd，python -c 與 -m 會由那裡載入模組
             for item in node.keywords:
+                if item.arg is None:
+                    self.bases.add(WILD)  # cwd 可能在展開的字典裡
                 if (item.arg == "cwd" and "git" not in words[:1] and ast.unparse(item.value) != "None"
                         and (self.path, ast.unparse(item.value)) not in RUNTIME_LISTINGS):
                     self._base(self._value(item.value))
@@ -761,8 +764,13 @@ class Module:
         return any(result) and WILD not in text
 
     def _literal(self, text):
-        if "PYTHONPATH" in text or CHANGE_DIRECTORY.search(text):
+        if "PYTHONPATH" in text:
             self.bases.add(WILD)
+        for target in CHANGE_DIRECTORY.findall(text):
+            if re.search(f"[{WILD}$`]", target):
+                self.bases.add(WILD)
+            else:  # 前面可能已經換過目錄，結尾相同的都算
+                self.bases.update(path for path in self.repo.under if f"/{path}".endswith("/" + posixpath.normpath(target).strip("/")))
         if self._whole(text):
             return
         for name, paths in self.repo.odd.items():
@@ -836,17 +844,16 @@ class Module:
 class Unknown(NamedTuple):
     """證明不了讀取範圍的來源。同時有好幾種時取 level 最高的。"""
     level: int  # 3 以上確定是檔案位置或外部資料。以下可能只是普通文字，直接拿去開檔才算，當成外部程式的參數不算
-    whole: bool  # 整組環境變數，取出的每一項都由外部決定
     reason: str
 
 
-PIECE = Unknown(0, False, "檔案位置由片段拼成")
-WALK = Unknown(3, False, "執行的外部程式會走訪範圍不明的目錄")
-RAW = Unknown(2, False, "檔案位置由另一個檔案的內容決定")  # 確定不是 JSON
-CONTENT = Unknown(1, False, "檔案位置由另一個檔案的內容決定")  # JSON 以外的格式不會登記其中的字串
-OUTPUT = Unknown(2, False, "檔案位置由外部程式的輸出決定")
-GIT = Unknown(1, False, "檔案位置由 Git 的輸出決定")  # 列檔另由 Module._listing 判斷，其餘多為提交編號
-OUTER = Unknown(4, False, "檔案位置由外部資料決定")
+PIECE = Unknown(0, "檔案位置由片段拼成")
+WALK = Unknown(3, "執行的外部程式會走訪範圍不明的目錄")
+RAW = Unknown(2, "檔案位置由另一個檔案的內容決定")  # 確定不是 JSON
+CONTENT = Unknown(1, "檔案位置由另一個檔案的內容決定")  # JSON 以外的格式不會登記其中的字串
+OUTPUT = Unknown(2, "檔案位置由外部程式的輸出決定")
+GIT = Unknown(1, "檔案位置由 Git 的輸出決定")  # 列檔另由 Module._listing 判斷，其餘多為提交編號
+OUTER = Unknown(4, "檔案位置由外部資料決定")
 
 
 class Param(NamedTuple):
@@ -1325,7 +1332,7 @@ class Trace:
         state = self.origin(flow, owner)
         self.path = path
         loose = [] if name is None else [self.origin(*item) for item in self.named("keyed", name)]
-        return OUTER if isinstance(state, Unknown) and state.whole else self.merge([state, *loose])
+        return self.merge([state, *loose])
 
     def _cut(self, state):
         """只取路徑的一部分，或接上別的文字。文字裡面沒有以名稱存放的內容。"""
@@ -1360,8 +1367,6 @@ class Trace:
         return PIECE._replace(level=3) if "/" in text or re.search(r"\.\w+$", text) else PIECE
 
     def _attribute(self, flow, node):
-        if node.attr in ("environ", "environb"):
-            return OUTER._replace(whole=True)
         if node.attr == "argv" and not is_test(flow.module.path):
             return self._argv(flow.module.path)
         if node.attr in OUTSIDE:

@@ -1238,7 +1238,8 @@ def test_origin_that_takes_too_long_to_trace_is_always_selected(repo, monkeypatc
 SHADOW = {"loader.py": "VALUE = 99\n", "scripts/loader.py": "import deep\nVALUE = 1\n", "scripts/deep.py": "VALUE = 1\n",
           "scripts/calendar.py": "VALUE = 1\n", "adds_path.py": "import sys\nsys.path.insert(0, 'scripts')\n",
           "adds_cwd.py": "import subprocess\ndef execute(command, folder):\n    subprocess.run(command, cwd=folder, check=True)\n",
-          "middle.py": "import loader\n"}
+          "middle.py": "import loader\n", "scripts/inner/loader.py": "VALUE = 1\n", "scripts/inside.sh": "cd scripts\npython3 -m loader\n",
+          "shell.py": "import subprocess\ndef execute(command):\n    subprocess.run(command, shell=True, check=True)\n"}
 
 
 def shadowed(repo, body):
@@ -1274,6 +1275,13 @@ def shadowed(repo, body):
     ('subprocess.run("cd $FOLDER && python3 -m loader", shell=True, check=True)', "scripts/loader.py"),
     ('subprocess.run(["bash", "-c", f"cd {os.environ[\'FOLDER\']}; python3 -m loader"], check=True)', "scripts/deep.py"),
     ('subprocess.run([sys.executable, "-c", "import loader"], env={**os.environ, "PYTHONPATH": "scripts"}, check=True)', "scripts/deep.py"),
+    ('subprocess.run(["env", "-C", "scripts", "python3", "-m", "loader"], check=True)', "scripts/deep.py"),
+    ('import shell; shell.execute("cd scripts && python3 -m loader")', "scripts/deep.py"),
+    ("""import shell; shell.execute("bash -c 'cd -P \\"scripts\\"; python3 -m loader'")""", "scripts/deep.py"),
+    ('import shell; shell.execute("cd scripts && cd inner && python3 -m loader")', "scripts/inner/loader.py"),
+    ('import shell; shell.execute("env -C scripts python3 -m loader")', "scripts/deep.py"),
+    ('subprocess.run(["bash", "scripts/inside.sh"], check=True)', "scripts/deep.py"),
+    ('options = {"cwd": "scripts"}; subprocess.run([sys.executable, "-m", "loader"], check=True, **options)', "scripts/deep.py"),
 ])
 def test_module_with_the_same_name_in_another_directory_selects_the_reader(repo, body, changed):
     """執行期改了 sys.path 時，根目錄的同名模組不能遮住真正載入的檔案。"""
@@ -1295,6 +1303,8 @@ def test_module_loaded_from_the_working_directory_is_followed(repo):
     'subprocess.run([sys.executable, "-c", "import loader"], cwd=None, check=True)',
     'subprocess.run([sys.executable, "-c", "import loader"], cwd=Path(__file__).parents[1], check=True)',
     'subprocess.run("cd docs && python3 -m loader", shell=True, check=True)',
+    'import shell; shell.execute("cd docs && python3 -m loader")',
+    'import shell; shell.execute("cd /tmp && python3 -m loader")',
 ])
 def test_module_with_the_same_name_that_cannot_be_loaded_is_left_out(repo, body):
     shadowed(repo, body)
