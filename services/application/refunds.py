@@ -160,8 +160,9 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
     source = OriginalPayment(journey.store)
     if tenant != source.tenant or dict(context.actor) != EMPLOYEE:
         raise PermissionError
-    with journey.repository.short_tx(tenant) as conn:
+    with decisions.membership_enforced(), journey.repository.short_tx(tenant) as conn:
         approval_repository.lock_authority(conn, tenant)
+        decisions.require_member(conn, tenant, ACTOR)
         row = conn.execute("""SELECT preview_payload,payload_hash FROM remedy_preview
             WHERE tenant_id=%s AND id::text=%s AND case_id=%s AND work_id=%s AND policy_version=%s""",
             (tenant, preview_id, journey.store["case"], journey.store["work"], POLICY)).fetchone()
@@ -176,7 +177,7 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
         def show():
             return decisions.view(conn, d, plan["order"]["work_id"],
                                   lambda matched: decisions.content("AFTERCARE_EXCEPTION", plan, matched),
-                                  lambda: bound(d, plan, digest) and unchanged(conn, journey.store, plan, digest), ACTOR)
+                                  bound(d, plan, digest), lambda: unchanged(conn, journey.store, plan, digest), ACTOR)
 
         if step == "challenge":
             if body:

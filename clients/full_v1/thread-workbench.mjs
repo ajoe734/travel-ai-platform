@@ -457,7 +457,9 @@ function renderDecision(state, notice) {
     <button data-act="logout" id="logout-btn">登出</button>`;
   }
   const kind = DECISION_KIND[d.kind] ?? '';
-  const chosen = d.options?.find(o => o.option_id === d.selected_option_id);
+  // 其他狀態的決策不屬於這份內容，所選的選項不是這一筆的決定。
+  const chosen = ['APPROVED', 'REJECTED', 'REVOKED'].includes(d.status) &&
+    d.options?.find(o => o.option_id === d.selected_option_id);
   const pending = d.status === 'PENDING';
   return `
   <h2 id="decision-heading" tabindex="-1">${kind}決定</h2>

@@ -2,9 +2,13 @@
 
 只讀既有 decision_request。確認 nonce、核准、拒絕與執行前核對仍由 booking 與 refunds 的原流程處理。
 """
+from contextlib import contextmanager
+
+from psycopg.errors import InsufficientPrivilege
+
 from services.authorization.repository import PostgresAuthorizationRepository
 from services.authorization.temporal import is_at_or_before
-from services.workbench.errors import VersionConflictError
+from services.workbench.errors import VersionConflictError, WorkbenchError
 
 KINDS = {"BOOKING_APPROVAL": "booking", "AFTERCARE_EXCEPTION": "refund"}
 SERVICES = dict(lodging="住宿", transport="交通", experience="體驗", ticket="票券", travel_service="旅行服務")
@@ -17,6 +21,23 @@ def store_roles(conn, tenant, actor):
     """目前有效的店內角色。沒有任何角色就沒有檢視權，只有店長可以決定。"""
     return {role for role, in conn.execute("""SELECT store_role FROM store_membership WHERE tenant_id=%s
         AND actor_id=%s""", (tenant, actor)).fetchall()}
+
+
+def require_member(conn, tenant, actor):
+    """等鎖之後重新核對。資格到期後所有資料列都查不到，先核對才不會誤報成查無此筆。"""
+    roles = store_roles(conn, tenant, actor)
+    if not roles:
+        raise PermissionError
+    return roles
+
+
+@contextmanager
+def membership_enforced():
+    """寫入前等鎖時資格也可能到期。資料庫的據點限制會拒絕寫入，整筆回滾後視為沒有權限。"""
+    try:
+        yield
+    except InsufficientPrivilege as exc:
+        raise PermissionError("據點資格已失效") from exc
 
 
 def is_manager(conn, tenant, actor):
@@ -69,6 +90,7 @@ def pending(journey, context):
     """
     from .booking import BookingAuthority
     from .refunds import POLICY, bound
+    from .runtime import ACTOR
     tenant, store = context.tenant_id, journey.store
     if tenant != store["store"]:
         raise PermissionError
@@ -107,13 +129,14 @@ def pending(journey, context):
             for decision, expires_at, *source in rows:
                 try:
                     found = project(decision, *source)
-                except (LookupError, TypeError, ValueError, PermissionError):
+                except (LookupError, TypeError, ValueError, PermissionError, WorkbenchError):
                     unavailable += 1
                     continue
                 if found:
                     key, shown = found
                     items.append(dict(id=key, expires_at=expires_at,
                                       **{k: shown[k] for k in ("kind", "reason", "amount", "currency")}))
+        require_member(conn, tenant, ACTOR)
     items.sort(key=lambda item: (item["expires_at"], item["id"]))
     return dict(items=items, view_state="READY" if items or unavailable else "EMPTY",
                 **(dict(unavailable=unavailable) if unavailable else {}))
@@ -124,36 +147,42 @@ def expired(conn, decision):
     return is_at_or_before(decision["expires_at"], conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat())
 
 
-def view(conn, decision, work, describe, unchanged, actor):
+def view(conn, decision, work, describe, bound, unchanged, actor):
     """畫面內容與目前狀態。已處理、過期或內容已變更時照樣回傳，讓畫面說明為什麼不能再決定。
 
     work 是報價或試算所屬的工作，describe(matched) 是同一來源的 content()。兩者不取自決策，失配時才不會連到別的工作。
+    bound 是決策仍屬於這個來源，不論處理與否都要成立，否則不顯示它的狀態、選項與決定人。
+    unchanged() 是待決定的內容仍可執行，只在尚未處理時核對。
     店內角色只決定能不能看與能不能決定，不影響內容是否變更。
     """
     tenant, status = decision["tenant_id"], decision["status"]
-    decided_by = None
-    if status == "PENDING":
+    row = None
+    if not bound:
+        status = "CHANGED"
+    elif status == "PENDING":
         same = unchanged()  # 會等候訂單或預算的鎖，因此先核對內容，再核對期限。
         status = "EXPIRED" if expired(conn, decision) else "PENDING" if same else "CHANGED"
     elif status == "APPROVED":
-        decided_by, revoked = conn.execute("""SELECT a.approved_by,EXISTS (SELECT FROM approval_revocation r
+        row = conn.execute("""SELECT a.approved_by,EXISTS (SELECT FROM approval_revocation r
             WHERE (r.tenant_id,r.approval_id)=(a.tenant_id,a.id) AND r.effective_at<=clock_timestamp())
             FROM approval_record a WHERE a.tenant_id=%s AND a.decision_id=%s AND a.reviewed_revision=%s""",
             (tenant, decision["id"], decision["revision"])).fetchone()
-        status = "REVOKED" if revoked else status
+        status = "REVOKED" if row and row[1] else status
     elif status == "REJECTED":
         row = conn.execute("""SELECT response_snapshot->'rejected_by' FROM idempotency_key_record
             WHERE tenant_id=%s AND actor_id=%s AND operation='authorization.rejection' AND idempotency_key=%s""",
             (tenant, decision["id"], str(decision["revision"]))).fetchone()
-        decided_by = row and row[0]
-    work_status = conn.execute("SELECT status FROM work WHERE tenant_id=%s AND id=%s", (tenant, work)).fetchone()[0]
-    roles = store_roles(conn, tenant, actor)
-    if not roles:
+    found = conn.execute("SELECT status FROM work WHERE tenant_id=%s AND id=%s", (tenant, work)).fetchone()
+    # 最後才核對資格。此時仍有效，前面查不到的資料列就不是因為資格到期。
+    roles = require_member(conn, tenant, actor)
+    if not found:
         raise PermissionError
+    decided_by = row and row[0]
     return dict(describe(status != "CHANGED"),
         id=decision["id"], revision=decision["revision"], payload_hash=decision["payload_hash"],
-        work_id=work, work_status=work_status, status=status, expires_at=decision["expires_at"],
-        options=decision["options"], selected_option_id=decision.get("selected_option_id"),
+        work_id=work, work_status=found[0], status=status, expires_at=decision["expires_at"],
+        options=decision["options"] if bound else [],
+        selected_option_id=decision.get("selected_option_id") if bound else None,
         decided_by=(decided_by or {}).get("actor_id"), can_decide="MANAGER" in roles)
 
 
