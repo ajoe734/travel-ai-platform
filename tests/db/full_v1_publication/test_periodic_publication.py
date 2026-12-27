@@ -62,8 +62,13 @@ class Channel(OtaDelayedPublicationMock):
         return result
 
 
-def make_due(session, scope, tenant, tid, now):
+def make_due(session, scope, tenant, tid, now=None):
     with session.command(scope) as ctx:
+        # 排程與 task 的到期值必須同時前移。若案例未指定時刻，從同一
+        # PostgreSQL clock 取得基準，避免 Python / DB 時鐘差讓 due_channels
+        # 看見到期、但領取仍把 task 視為尚未到期。
+        if now is None:
+            now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0] - timedelta(seconds=1)
         state, _, _ = repo.schedule_row(ctx.conn, tenant, tid)
         repo.advance_schedule(ctx.conn, tenant, tid, state, now)
         task = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=tid)
@@ -457,10 +462,9 @@ def test_post_claim_work_conflict_commits_lease_release_without_mutating_publica
     with session.command(scope) as ctx:
         ctx.conn.execute("UPDATE channel_publication SET updated_at=clock_timestamp()-interval '6 minutes' WHERE tenant_id=%s AND id=%s",
                          (tenant, publication_id))
-        # 同一個 PostgreSQL clock 產生 due_at，避免 Python 與資料庫時鐘競態讓
-        # run_due 把本次 recovery 當 WAIT；仍由正式 run_due 選取和領取。
-        ctx.conn.execute("UPDATE operation_schedule SET due_at=clock_timestamp()-interval '1 minute' "
-                         "WHERE tenant_id=%s AND task_id=%s", (tenant, task_id))
+    # 以正式 repository 同時推進 operation_schedule 與 execution_task，並以
+    # 同一 PostgreSQL clock 產生明確已到期值，讓 run_due 的 recovery 真正領取。
+    make_due(session, scope, tenant, task_id)
     resumed = run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
     assert resumed["items"][0]["task_id"] == task_id
     assert channel.calls == (([] if injection == "after_claim" else [("write", business_key)]) + [("read", business_key)])
