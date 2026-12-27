@@ -103,7 +103,8 @@ class DecisionShop(Shop):
                 FROM decision_request d WHERE d.tenant_id=%s
                 AND d.decision_type IN ('BOOKING_APPROVAL','AFTERCARE_EXCEPTION') ORDER BY d.created_at,d.id""")],
             approvals=[r[0] for r in rows("""SELECT a.decision_id::text FROM approval_record a
-                JOIN decision_request d ON (d.tenant_id,d.id)=(a.tenant_id,a.decision_id) WHERE a.tenant_id=%s
+                JOIN decision_request d ON (d.tenant_id,d.id,d.revision)=(a.tenant_id,a.decision_id,a.reviewed_revision)
+                WHERE a.tenant_id=%s
                 AND d.decision_type IN ('BOOKING_APPROVAL','AFTERCARE_EXCEPTION') ORDER BY a.created_at,a.id""")],
             tasks=rows("""SELECT count(*) FROM execution_task WHERE tenant_id=%s
                 AND operation='booking.create'""")[0][0],
