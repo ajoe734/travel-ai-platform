@@ -3,7 +3,7 @@
 - 任務：`VOICE-E2E-TRAVEL-01-DEV-56`。由 `Claude` 完成量測，`Claude2` 接手交付，`Antigravity2` 獨立審查。原卡 `VOICE-E2E-TRAVEL-01` 的交付與驗收不變。
 - 後續任務：`VOICE-E2E-TRAVEL-01-DEV-57`。由 `Claude2` 調整提示並以新題目對照，`Antigravity2` 獨立審查，見[提示調整與新題目對照](#提示調整與新題目對照voice-e2e-travel-01-dev-57)。
 - 後續任務：`VOICE-E2E-TRAVEL-01-DEV-59`。由 `Claude2` 讓 `CONFLICT` 附上片段序號並以新題目對照，`Antigravity2` 獨立審查，見[衝突片段序號](#衝突片段序號voice-e2e-travel-01-dev-59)。
-- 後續任務：`FV1-RAG-ANSWER-QUALITY`。由 `Claude` 比較八個版本，處理惡意指令與條件題誤拒，`Codex` 獨立審查。**沒有版本符合採用規則，判定器維持 DEV-59 的行為**，見[逐片段列出答案](#逐片段列出答案fv1-rag-answer-quality)。
+- 後續任務：`FV1-RAG-ANSWER-QUALITY`。由 `Claude` 比較八個版本，處理惡意指令與條件題誤拒，`Codex` 審查首個候選 `4fa8885f` 並退回，之後的候選由 `Antigravity2` 獨立審查。**沒有版本符合採用規則，判定器維持 DEV-59 的行為**，見[逐片段列出答案](#逐片段列出答案fv1-rag-answer-quality)。
 - 受測程式：[evidence_judge.py](../../../services/source_context/evidence_judge.py)。DEV-56 與 DEV-57 沒有改變它的內容，DEV-59 修改了 `CONFLICT` 的輸出格式與對應提示。
 - 量測程式：[evidence_judge_measurement.py](../../../scripts/evidence_judge_measurement.py)，由 [ragflow-isolated-measurement.yml](../../../.github/workflows/ragflow-isolated-measurement.yml) 的共用主機執行。
 
