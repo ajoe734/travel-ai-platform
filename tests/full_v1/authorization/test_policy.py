@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 
 from services.authorization.errors import AuthorizationError
-from services.authorization.policy import covers, validate_evidence
+from services.authorization.policy import Authority, covers, validate_evidence
 
 
 @pytest.fixture
@@ -28,6 +28,21 @@ def test_explicit_consent_only(consent, method):
             validate_evidence(dict(proof, readback_hash="old"), consent, now)
     with pytest.raises(AuthorizationError):
         validate_evidence(proof, consent, consent["expires_at"])
+
+
+def test_confirmation_only_cannot_approve_or_dispatch(consent):
+    class GuestEvidence(Authority):
+        def confirmation(self, tenant, evidence_ref):
+            if (tenant, evidence_ref) == (consent["tenant_id"], consent["evidence_ref"]):
+                return consent
+
+    authority = GuestEvidence()
+    assert authority.confirmation("tenant", "protected") == consent
+    assert authority.confirmation("another", "protected") is None
+    assert authority.confirmation("tenant", "another") is None
+    assert authority.current("tenant", "work", "key") is None
+    for action in ("approve_decision", "retain_approval", "execute"):
+        assert not authority.permits("tenant", consent["subject"], action, "protected", "quote")
 
 
 def test_policy_caps_total_and_currency():

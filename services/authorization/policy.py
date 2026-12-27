@@ -10,9 +10,15 @@ from .temporal import is_at_or_before, parse_timestamp
 class Authority(Protocol):
     """由受信任的身分、資源與確認服務提供。不可從模型參數建立。"""
 
-    def permits(self, tenant, actor, action, verified_ref, resource_id) -> bool: ...
-    def current(self, tenant, work_id, root_business_key) -> dict: ...
-    def confirmation(self, tenant, evidence_ref) -> dict: ...
+    # 僅供查回報價或確認的實作繼承此契約，只能提供其明確覆寫的權限。
+    def permits(self, tenant, actor, action, verified_ref, resource_id) -> bool:
+        return False
+
+    def current(self, tenant, work_id, root_business_key) -> dict | None:
+        return None
+
+    def confirmation(self, tenant, evidence_ref) -> dict | None:
+        return None
 
 
 def require(condition):

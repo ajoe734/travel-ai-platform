@@ -251,7 +251,8 @@ class InMemoryAuthorizationRepository:
 
     # -- Confirmation nonce (SD §1: only a trusted UI/voice confirmation endpoint issues these) --
 
-    def issue_nonce(self, tenant_id: str, decision_id: str, revision: int, payload_hash: str) -> str:
+    def issue_nonce(self, tenant_id: str, decision_id: str, revision: int, payload_hash: str, *,
+                    actor_id: str | None = None) -> str:
         with self._master_lock:
             self._nonce_seq += 1
             nonce_id = f"nonce-{self._nonce_seq}"
@@ -262,6 +263,8 @@ class InMemoryAuthorizationRepository:
                 "payload_hash": payload_hash,
                 "consumed": False,
             }
+            if actor_id is not None:
+                self._nonces[nonce_id]["actor_id"] = actor_id
             return nonce_id
 
     def peek_nonce(self, nonce_id: str) -> dict[str, Any] | None:

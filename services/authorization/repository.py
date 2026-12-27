@@ -43,10 +43,12 @@ def wire(row, *refs):
 
 
 class PostgresAuthorizationRepository:
-    def __init__(self, conn, *, tenant_id, authority: Authority):
+    def __init__(self, conn, *, tenant_id, authority: Authority, nonce_actor_id=None):
         self.conn = conn
         self.tenant = tenant_id
         self.authority = authority
+        # 工作台只允許原登入員工使用該次確認。其餘既有流程沿用租戶範圍。
+        self.nonce_actor_id = nonce_actor_id if nonce_actor_id is not None else tenant_id
 
     @contextmanager
     def command(self, name, args):
@@ -97,6 +99,8 @@ class PostgresAuthorizationRepository:
 
     def update_decision_status(self, tenant, key, revision, status, selected=None):
         if status == "REJECTED":
+            if not isinstance(selected, str) or not selected:
+                raise version_conflict("缺少拒絕選項")
             approvals.reject_decision(self.conn, tenant_id=tenant, decision_id=key,
                                       reviewed_revision=revision, selected_option_id=selected)
         elif status not in ("EXPIRED", "SUPERSEDED") or not self.conn.execute(
@@ -125,21 +129,21 @@ class PostgresAuthorizationRepository:
 
     def issue_nonce(self, tenant, key, revision, digest):
         nonce = str(uuid4())
-        self.put_idempotency(tenant, tenant, "nonce", payload_hash(nonce), digest,
+        self.put_idempotency(tenant, self.nonce_actor_id, "nonce", payload_hash(nonce), digest,
                              dict(tenant_id=tenant, decision_id=key, revision=revision, payload_hash=digest))
         return nonce
 
     def peek_nonce(self, nonce):
         key = payload_hash(nonce)
-        record = self.get_idempotency(self.tenant, self.tenant, "nonce", key)
+        record = self.get_idempotency(self.tenant, self.nonce_actor_id, "nonce", key)
         if record:
             return dict(record["result_ref"], consumed=bool(
-                self.get_idempotency(self.tenant, self.tenant, "confirmed", key)))
+                self.get_idempotency(self.tenant, self.nonce_actor_id, "confirmed", key)))
 
     def consume_nonce(self, nonce):
         record = self.peek_nonce(nonce)
         if record and not record["consumed"]:
-            self.put_idempotency(self.tenant, self.tenant, "confirmed", payload_hash(nonce),
+            self.put_idempotency(self.tenant, self.nonce_actor_id, "confirmed", payload_hash(nonce),
                                  record["payload_hash"], record)
             return record
 
@@ -248,6 +252,8 @@ class PostgresAuthorizationRepository:
         if not row:
             raise authorization_stale("Work 不可執行")
         p = self.authority.current(self.tenant, work["id"], root)
+        if p is None:
+            raise authorization_stale("找不到目前的授權範圍")
         require(p and p["tenant_id"] == self.tenant and p["work_id"] == work
                 and p["root_business_key"] == root and p["work_revision"] == row[2]
                 and p["owner_revision"] == row[3] and p["target_id"]["tenant_id"] == self.tenant
