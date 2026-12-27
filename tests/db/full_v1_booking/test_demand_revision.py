@@ -75,7 +75,7 @@ class Shop:
         return result
 
     def dispatch(self):
-        return booking.dispatch(self.url, self.store)
+        return self.application._booking.dispatch(self.tenant)
 
     def supplier_writes(self):
         return self.rows("""SELECT count(*) FROM idempotency_key_record

@@ -173,3 +173,43 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
 `work.take-over` 與 `work.return-to-ai` 送達前租約已變動、已到期，或案件已由真人接手時回 409
 `VERSION_CONFLICT`，不寫入。同一份租約只能併入一次，相同請求並行或晚到時，後到者也是 409。缺少權限、
 據點撤權與不在本店的案件為 403，他店的 Work 為 404。
+
+## FV1-APP-SINGLE-ENTRY 統一組裝與受管能力 v1.2
+
+基線 `54087340`（含 DEV-71 `288ae60e`）。`services.application.threads.create_application` 為
+受管（`environment="PRODUCTION"`）與隔離演練（`environment="MOCK"`）的唯一組裝入口；
+`services/application/__main__.py`（`create_dev_application` 與 `PhoneAcceptanceHarness`）、
+`scripts/run_full_v1.py` 及 `tests/full_v1_browser/api_server.py` 均委派至同一工廠與共用
+`workbench_assets()`。
+
+- **受管能力組裝**：`create_application` 依注入參數組裝 `Booking`（`booking_source`）、
+  `Refunds`（`refund_source`）、`TravelerWork`（`traveler_binding`）與 `StoreServices`
+  （`organization_id`、`onboarding`、`onboarding_dispatcher`、`reporting`）及
+  `read_notifications`。未組裝之受管路由（導入、詢價、訂退確認、決定清單、報表、支援）一律回傳
+  `422 CAPABILITY_UNAVAILABLE`，不退回 `404` 亦不以固定 `200` 替代。
+- **隔離邊界**：`environment="PRODUCTION"` 拒絕 `StaticSessionResolver`、離線連接器、
+  `journeys:offline`、`journey`、`booking`、`refunds`、`inbound_event` 與
+  `mock_traveler_authorization`。`environment="MOCK"` 經 `require_non_production_environment`
+  檢查回環綁定、`offline` 及無正式／預發布環境變數。
+- **決定清單（延續 DEV-71 與 `3c538a64`）**：`GET /v1/decisions` 逐筆先核對原工作的檢視權
+  （無權項目略過且不計數），再從旅客確認收據（`BookingAuthority(..., merchant_review=True)`）或
+  原 `remedy_preview` 投影。來源損壞計入 `unavailable`；渠道暫停（`422 CAPABILITY_UNAVAILABLE`）
+  僅對獲准的該筆計入 `paused`，其他決定照常讀取；`503` 及其他 HTTP 錯誤原樣回傳。
+- **受管背景工作（`Application.run_worker`）**：取代原 `run_thread_worker`。每次喚醒均重新解析
+  `authorization` 並驗證 `workbench:read`、`workbench:write` 與資源授權；支援五種 `operation`：
+  - `turn`（需 `thread_id`、`session_id`）
+  - `publication`（需 `work_id`，驗證 `require_store_session` 與 `publication.tick` 授權）
+  - `booking`（無額外識別，委派 `Booking.dispatch`）
+  - `payment-lookup`（無額外識別，委派 `Booking.reconcile_payments`）
+  - `refund`（無額外識別，委派 `Refunds.consume`）
+  非 `turn` 操作要求 `EMPLOYEE`、`session_id` 且不得含 `journeys:offline`。
+- **導入服務唯一建構點（題庫接線介面）**：
+  `services/application/store.py:build_onboarding_runtime(onboarding, *, environment, source_dispatcher=None)`
+  為唯一建構點，由 `create_application(..., onboarding=..., onboarding_dispatcher=...)` 呼叫。
+  題庫母卡合併本卡後，須注入已綁定 `onboarding.source_dispatcher` 且
+  `dispatcher.index_change_coordinator is onboarding.question_bank`、具備
+  `change_with_question_bank` 的協作器。協作器尚未接上時（`dispatcher is None`）：
+  `SOURCE`、`SOURCE_REPLAY`、`SOURCE_WITHDRAW`、`REPLAY_SOURCE`、`WITHDRAW_SOURCE` 及含
+  `args.sources` 的 `START` 一律回傳 `422 CAPABILITY_UNAVAILABLE`，絕不靜默略過；
+  其餘導入命令（`RESUME`、不含 `sources` 的 `START` 等）仍透過 `StoreSession` 正常讀寫。
+  已掛載受管派送器時，缺少 `session_id` 或含 `journeys:offline` 的合成登入不得執行寫入。

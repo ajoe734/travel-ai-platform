@@ -53,3 +53,11 @@ QuoteCatalog.matches_snapshot 先以原決策期限和當次時間重新執行 q
 [候選 ec8b3f50 的隔離工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/50087525421/job/154424567200) 在 seed_synthetic_operations 發生 TypeError，退出 1，215 通過、1 失敗、0 略過。合入 #88 的 `d43d912` 後，scripts/full_v1_recovery.py 以 _booking_catalog 接入指定來源，移除接單舊參數。本卡未改動還原程式或訂位批准邏輯。
 
 合併版 `3f600944a97b7faebd84d130452ef1f61d1d384a` 執行 `python -m pytest -q tests/full_v1/booking tests/full_v1/ops/test_recovery_quote_contract.py tests/connector_contract_test.py`，167 通過、0 略過。前述本機 fulfillment 資料庫命令仍為 0 通過、19 略過，`python3 scripts/validate_repository.py` 通過，三項均退出 0。最終文件版的隔離資料庫與還原演練結果以 PR #91 同版 CI 及本卡 handoff 為準。
+
+## FV1-APP-SINGLE-ENTRY 受管詢價、訂位與背景查核 v1.2
+
+基線 `54087340`。受管與隔離演練共用 `services/application/booking.py:Booking` 及
+`services/application/offers.py` 的 `BookingRoute`、`refresh`：每次報價、確認、核准與首次派送前
+均於交易外重新讀取指定來源，並在短交易內重核案件、帳號、需求版本、期限及授權快照。
+已送出的 `EXECUTING`／`WAITING`／`UNKNOWN` 與 `payment-lookup` 改由 `Application.run_worker`
+依原業務鍵查核，不因報價過期或來源變更而重送。

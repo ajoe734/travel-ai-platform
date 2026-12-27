@@ -205,8 +205,9 @@ TWD 的第二筆有效時間合法但業務鍵、用量、金額、幣別尺度�
 `journeys:offline`。受管 host 改由 `services.application.threads.create_application`
 注入登入解析器、PostgresWorkbenchRepository、正式 connector 和 ThreadRuntime。
 未配置的路由明示不可用，不啟動離線服務補位。HTTP 與 worker 都必須有自己的當次有效登入。
-背景作業呼叫 `Application.run_thread_worker(authorization, thread_id, session_id)`，
-排程只保存關聯 ID，不保存登入憑證。撤權後停止該次操作。
+背景作業呼叫 `Application.run_worker(authorization, operation, ...)`，
+支援 `turn`（`thread_id`、`session_id`）、`publication`（`work_id`）、`booking`、`payment-lookup` 與 `refund` 五種命令，
+排程只保存關聯 ID，不保存登入憑證。撤權後停止該次操作；失聯後重新執行同一命令沿原業務鍵查回。
 
 VM 可用 `python3 -m pytest tests/full_v1/application tests/full_v1/integration -q`。
 完整 PG 測試使用 Repository validation 的 db-repository-tests，以 app_role、正式 migration

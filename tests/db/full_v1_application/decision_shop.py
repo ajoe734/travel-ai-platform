@@ -7,7 +7,8 @@ from uuid import uuid4
 import psycopg
 
 from db.repository import approval_repository, db
-from services.application import booking, receipts, refunds
+from services.application import receipts
+from services.application.runtime import EMPLOYEE, VERIFIED
 from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository
 from tests.db.full_v1_application.test_application_postgres import _call
@@ -36,7 +37,7 @@ class DecisionShop(Shop):
         """已訂位並收款的訂單。"""
         order = self.book(key)
         self.resolve(order["work_id"], TRAVELER, MERCHANT)
-        booking.dispatch(self.url, self.store)
+        self.application._booking.dispatch(self.tenant)
         receipts.collect(self.url, self.store)
         (payment,), = self.rows("""SELECT id::text FROM payment WHERE tenant_id=%s AND order_id::text=%s""",
                                 order["order_id"])
@@ -59,7 +60,7 @@ class DecisionShop(Shop):
                          X_APPROVAL_NONCE=card["nonce"], IDEMPOTENCY_KEY="traveler-" + preview)
 
     def refund_worker(self):
-        return refunds.consume(self.url, self.store)
+        return self.application._refunds.consume(self.tenant)
 
     def settle(self, decision, option):
         """以正式 repository 處理目前版本，略過應用入口的核對。維持原條件是拒絕，其餘是同意。"""
@@ -70,12 +71,12 @@ class DecisionShop(Shop):
             if option == "KEEP_ORIGINAL":
                 approval_repository.reject_decision(conn, **decided)
                 PostgresAuthorizationRepository(conn, tenant_id=self.tenant, authority=None).put_rejection_reason(
-                    self.tenant, decision, d["revision"], "維持原條件", booking.EMPLOYEE)
+                    self.tenant, decision, d["revision"], "維持原條件", EMPLOYEE)
                 return
             now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
             refund = "source" in plan
-            approval_repository.approve_decision(conn, **decided, approval_id=str(uuid4()), approved_by=booking.EMPLOYEE,
-                verified_actor_ref=booking.VERIFIED, approved_payload=plan, payload_hash=d["payload_hash"], approved_at=now,
+            approval_repository.approve_decision(conn, **decided, approval_id=str(uuid4()), approved_by=EMPLOYEE,
+                verified_actor_ref=VERIFIED, approved_payload=plan, payload_hash=d["payload_hash"], approved_at=now,
                 policy_version=plan["source"]["policy_version"] if refund else plan["service_or_policy_version"],
                 scope_manifest=[{"item_id": plan["source"]["item"]}] if refund else plan["manifest_items"],
                 expires_at=plan["source"]["expires_at"] if refund else plan["expires_at"])

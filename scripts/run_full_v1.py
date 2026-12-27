@@ -15,6 +15,21 @@ import tempfile
 import threading
 import time
 from uuid import UUID, uuid5
+from socketserver import TCPServer, ThreadingMixIn
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+
+class _LoopbackServer(WSGIServer):
+    def server_bind(self):
+        # HTTPServer.server_bind 會做反向 DNS。此入口固定在同機數字位址。
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+        self.setup_environ()
+
+
+class _LocalThreadedServer(ThreadingMixIn, _LoopbackServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "FV1-INTEGRATE-DEV-2 disposable"
@@ -421,8 +436,6 @@ def _serve_phone_acceptance(
     created_db: bool,
     detach_stdio: bool = False,
 ) -> int:
-    from socketserver import TCPServer, ThreadingMixIn
-    from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
     from psycopg.conninfo import make_conninfo
     from services.application.__main__ import PhoneAcceptanceHarness
     from services.application.runtime import prepare
@@ -432,15 +445,6 @@ def _serve_phone_acceptance(
     _verify_runtime_db(app)
     url = make_conninfo(**app)
     prepare(url, cfg["store"])
-
-    class LocalThreadedServer(ThreadingMixIn, WSGIServer):
-        allow_reuse_address = True
-        daemon_threads = True
-
-        def server_bind(self):
-            TCPServer.server_bind(self)
-            self.server_name, self.server_port = self.server_address
-            self.setup_environ()
 
     class QuietHandler(WSGIRequestHandler):
         def address_string(self):
@@ -470,7 +474,7 @@ def _serve_phone_acceptance(
         on_shutdown=trigger_shutdown,
     )
     state_file: Path = cfg["state_file"]
-    with LocalThreadedServer((cfg["host"], cfg["port"]), QuietHandler) as server:
+    with _LocalThreadedServer((cfg["host"], cfg["port"]), QuietHandler) as server:
         server_holder["server"] = server
         server.set_app(harness.wsgi)
         snapshot = harness.snapshot()
@@ -1012,28 +1016,22 @@ def runtime(app, mode, label):
     application = create_dev_application(url, store_label=label)
     if mode == "tick":
         from services.application.packages import consume, follow_up
-        from services.application.booking import dispatch
         from services.application.receipts import collect
         from services.application.runtime import ACTOR
+
+        booking, refunds = application._booking, application._refunds
+        if booking is None:
+            raise StartupError("tick 缺少預訂服務")
+        if refunds is None:
+            raise StartupError("tick 缺少退款服務")
         count = consume(url, store, ACTOR, "TWD" if label == "north" else "JPY")
         follow_up(url, store)
-        bookings = dispatch(url, store)
+        bookings = booking.dispatch(store["store"])
         payments = collect(url, store)
-        from services.application import refunds
-        refunds_checked = refunds.consume(url, store)
+        refunds_checked = refunds.consume(store["store"])
         return dict(tick(application._workbench._repo, application._workbench, store["store"]),
                     refunds_checked=refunds_checked, agency_requests=count, bookings_checked=bookings, payments_checked=payments)
-    from socketserver import TCPServer
-    from wsgiref.simple_server import make_server, WSGIServer
-
-    class LocalServer(WSGIServer):
-        def server_bind(self):
-            # HTTPServer.server_bind 會做反向 DNS。此入口固定在同機數字位址。
-            TCPServer.server_bind(self)
-            self.server_name, self.server_port = self.server_address
-            self.setup_environ()
-
-    with make_server("127.0.0.1", 8080, application, server_class=LocalServer) as server:
+    with make_server("127.0.0.1", 8080, application, server_class=_LoopbackServer) as server:
         print(json.dumps(dict(mode="offline", work_id=store["work"], store=label)), flush=True)
         server.serve_forever()
 
