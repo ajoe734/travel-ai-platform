@@ -17,7 +17,7 @@ PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-dept
 影響範圍由靜態引用推得：Python import（含函式內）、套件 __init__.py、模組名稱，以及程式與 JSON 內的路徑字串。
 會列舉儲存庫根目錄或不明目錄、以 git 列檔或動態載入不明模組的測試，讀取範圍無法由字串得知，每次都選。
 前段目錄不明但結尾已知的路徑，視為可能讀取每一個同名檔案或目錄。
-人工讀過原始碼才放寬的只有 RUNTIME_LISTINGS、TEXT_ONLY 與 LIMITED_ARGUMENTS 三張清單。
+人工讀過原始碼才放寬的只有 RUNTIME_LISTINGS、LIMITED_ARGUMENTS、TEMPORARY_ONLY 與 TEXT_ONLY 四張清單。
 只由常數組成的字串與路徑運算會直接算出結果。匯入的模組在已知位置找不到時，任何目錄的同名模組都算；
 測試或它用到的程式改了 sys.path 或工作目錄時，那些目錄裡的同名模組也算，即使根目錄已經有一個。
 執行 eval、exec，以算不出來的名稱載入模組、執行 python -m 與 python -c，或以子程序執行整批測試，也每次都選。
@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import ast
 import functools
+import hashlib
 import itertools
 import json
 import operator
@@ -105,7 +106,7 @@ SPECIAL_METHODS = {"__call__", "__getitem__", "__getattr__", "__iter__", "__next
 TEMPORARY = {"mkdtemp", "mkstemp", "mktemp", "gettempdir", "TemporaryDirectory", "NamedTemporaryFile", "TemporaryFile"}
 FIXTURES = {"tmp_path", "tmpdir", "tmp_path_factory", "tmpdir_factory"}
 CUTS = {"replace", "removeprefix", "removesuffix", "split", "rsplit", "partition", "rpartition", "splitlines", "format", "join",
-        "lower", "upper", "with_suffix", "with_stem", "splitext", "basename", "group", "translate", "relative_to"}
+        "lower", "upper", "with_suffix", "with_stem", "splitext", "basename", "group", "groups", "translate", "relative_to"}
 READERS = {"read_text", "read_bytes"}
 METHODS = {*READERS, "open", "stat", "lstat", "exists", "is_file", "is_dir"}  # 路徑物件自己的方法
 # 讀取、複製或執行檔案的函式，以及檔案位置是第幾個參數。
@@ -136,6 +137,12 @@ RUNTIME_LISTINGS = {
 # 逐一讀過原始碼、確認傳給外部程式前已限定為固定選項的參數，不可能是檔案位置。
 LIMITED_ARGUMENTS = {
     ("scripts/run_full_v1.py", "cfg['store']"),  # phone_acceptance_configuration 以 require 限定為 north 或 south
+}
+# 讀過全文、確認自己只走訪與讀取執行期暫存目錄的檔案，以及當時內容的 SHA-256。內容一改就不再相符，回到每次都選。
+# 它的 import 與指名的檔案照追，本身有變更時照常處理。
+TEMPORARY_ONLY = {
+    # 記錄測試在 pytest 暫存目錄內建立的 Git 倉庫。包裝 subprocess 只轉交原參數，指令在呼叫端分析
+    "tests/conftest.py": "8d562fe6d885c1200b10a15c4734eb67a5c1aedcc494703129368b0466cb30ec",
 }
 SCRIPT_SUFFIXES = (".mjs", ".cjs", ".js", ".html", ".sh")
 # 逐一讀過原始碼、確認只把 .py 當文字解析而不執行的引用，不再追該檔的 import。它本身有變更時照選。
@@ -245,6 +252,8 @@ class Module:
             self.flows.append(Flow(self, tree))
             for parent in ancestors(path):
                 self._add(repo.existing(posixpath.join(parent, "__init__.py")))
+            if path in TEMPORARY_ONLY and repo.digest(path) == TEMPORARY_ONLY[path]:
+                self.opaque, self.adds, self.flows = None, None, []
         elif path.endswith(".json"):
             for word in re.findall(r'"(?:[^"\\]|\\.)*"', text):
                 word = json.loads(word, strict=False)
@@ -1488,6 +1497,26 @@ class Trace:
             if isinstance(item, Imported) and item.name:
                 name = item.name
         given = [*node.args, *(item.value for item in node.keywords)]
+        targets = self._targets(flow, node)
+        state = self._standard(flow, node, name, owner, given)
+        if state is not NotImplemented:  # 庫內也有同名函式時，兩種都可能
+            return self.merge([state, self._returned(targets)])
+        if targets:
+            return self._returned(targets)
+        if isinstance(node.func, ast.Name) and found and not any(isinstance(item, Imported) for item in found) or not name:
+            targets = self._indirect(any(node in other.dynamic for other in self.flows))
+            return self.merge([self._returned(targets), self.origin(flow, node.func), self.each(flow, given)])
+        if objects := self.named("special", name):  # 建立的物件之後可能以特殊方法產生檔案位置
+            return self.merge([self._returned(objects), self._whole(flow, given)])
+        copied = name in ("copy", "deepcopy", "MappingProxyType")
+        state = self.each(flow, [owner, *given]) if copied else self._whole(flow, [owner, *given])
+        # 不認得的標準函式庫或第三方函式可能把文字換成另一個檔名，例如解碼。
+        text = name in ("chr", "bytes", "bytearray", "reduce", "accumulate") or flow.library(node) and name not in KEEPS and any(
+            self.origin(flow, item) == PLAIN for item in given)
+        return self._cut(state) if text and not self._keyed() else state
+
+    def _standard(self, flow, node, name, owner, given):
+        """以名稱辨認標準函式庫函式與內建型別方法的結果。不認得時回傳 NotImplemented。"""
         if name in TEMPORARY:
             return TEMP
         if name in NAMELESS:
@@ -1517,6 +1546,8 @@ class Trace:
         if name in ("with_name",) and given:
             return self._join([self.origin(flow, owner), self.each(flow, given)])
         if owner is not None and not library and (name in CUTS or name.endswith("strip") and given):
+            if self._keyed():
+                return None  # 結果是文字，裡面沒有以名稱存放的內容
             state, extra = self._cut(self.origin(flow, owner)), self.each(flow, given)
             return max(extra, state) if isinstance(state, Unknown) and isinstance(extra, Unknown) else state
         if name in ("parse_args", "parse_known_args"):
@@ -1525,20 +1556,7 @@ class Trace:
             return self._content(flow, node.args[0] if (owner is None or library) and node.args else owner)
         if name == "dict":
             return self.merge([self.each(flow, node.args), self._entries(flow, [(item.arg, item.value) for item in node.keywords])])
-        targets = self._targets(flow, node)
-        if targets:
-            return self._returned(targets)
-        if isinstance(node.func, ast.Name) and found and not any(isinstance(item, Imported) for item in found) or not name:
-            targets = self._indirect(any(node in other.dynamic for other in self.flows))
-            return self.merge([self._returned(targets), self.origin(flow, node.func), self.each(flow, given)])
-        if objects := self.named("special", name):  # 建立的物件之後可能以特殊方法產生檔案位置
-            return self.merge([self._returned(objects), self._whole(flow, given)])
-        copied = name in ("copy", "deepcopy", "MappingProxyType")
-        state = self.each(flow, [owner, *given]) if copied else self._whole(flow, [owner, *given])
-        # 不認得的標準函式庫或第三方函式可能把文字換成另一個檔名，例如解碼。
-        text = name in ("chr", "bytes", "bytearray", "reduce", "accumulate") or library and name not in KEEPS and any(
-            self.origin(flow, item) == PLAIN for item in given)
-        return self._cut(state) if text and not self._keyed() else state
+        return NotImplemented
 
     def _param(self, flow, param):
         node, name = param
@@ -1817,6 +1835,9 @@ class Repository:
 
     def text(self, path):
         return (self.root / path).read_text(encoding="utf-8", errors="replace")
+
+    def digest(self, path):
+        return hashlib.sha256((self.root / path).read_bytes()).hexdigest()
 
     def existing(self, *paths):
         return [path for path in paths if path in self.known]

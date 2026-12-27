@@ -706,6 +706,18 @@ class Source:
     def __exit__(self, *error):
         pass
 """,
+    "splits.py": """import os
+
+class Place:
+    def split(self):
+        return {"file": os.environ["GUIDE"]}
+
+    def get(self, name):
+        return os.environ["GUIDE"]
+
+    def digest(self):
+        return os.environ["GUIDE"]
+""",
     "laters.py": """LATER = None
 
 def later():
@@ -1086,6 +1098,9 @@ def test_file_name_put_together_from_parts_selects_the_reader(hidden, body):
     'from types import SimpleNamespace; n = SimpleNamespace(path=os.environ["GUIDE"]); assert open(n.path).read()SAYS',
     'import outside; name = outside.guide; assert open(name()).read()SAYS',
     'import tables; assert open(tables.TABLE["guide"]()).read()SAYS',
+    'import splits; assert open(splits.Place().split()["file"]).read()SAYS',
+    'import splits; assert open(splits.Place().get("x")).read()SAYS',
+    'import splits; assert open(splits.Place().digest()).read()SAYS',
     'import outside; assert open(getattr(outside, "guide")()).read()SAYS',
     'import sources; assert open(sources.Source()()).read()SAYS',
     'import sources; assert open(sources.Source()["GUIDE"]).read()SAYS',
@@ -1181,6 +1196,8 @@ def test_code_run_through_a_renamed_builtins_module_selects_the_caller(hidden, b
     'assert [open(name).read() for name in ("docs/guide.md", "docs/收據.md")]',
     'assert [path.read_text() for path in sorted(Path("docs").glob("*.md"))]',
     'c = {"token": os.environ.get("TOKEN"), "file": "docs/guide.md"}; assert open(c["file"]).read()',
+    'import re; n = re.match("(.*)", os.environ.get("TOKEN", "")).groups()[0]; c = {}; '
+    'c.setdefault(n, {"name": n})["file"] = "docs/guide.md"; assert open(c[n]["file"]).read()',
     'import json; assert open(json.load(open("deploy/index.json"))["file"]).read()',
     'import reads; assert reads.read("docs/guide.md")',
     'import reads; reads.execute(["cat", "docs/guide.md"])',
@@ -1215,6 +1232,23 @@ def test_temporary_location_or_unrelated_outside_data_is_not_always_selected(rep
                "for name in ('x',):\n    assert not (args.manifest.parent / f'{name}.json').exists()\n")
     reader(repo, "import tempfile; " + body)
     assert repo.chosen("AGENTS.md") == set()
+
+
+def test_reviewed_file_is_trusted_only_while_its_content_is_the_same(repo, monkeypatch):
+    text = ("import os, subprocess\nfrom services import unused\n\ndef pytest_configure(config):\n"
+            "    for item in os.scandir(config.folder):\n        open(item.path).read()\n"
+            "    subprocess.run(['git', '-C', config.folder, 'ls-files'])\n")
+    repo.write("tests/conftest.py", text)
+    repo.base = repo.commit()
+    everyone = {Path(path).name for path in ci.Repository(repo.root).tests()} - {Path(ALWAYS).name}
+    assert repo.chosen("docs/收據.md") == everyone
+    monkeypatch.setitem(ci.TEMPORARY_ONLY, "tests/conftest.py", ci.Repository(repo.root).digest("tests/conftest.py"))
+    assert repo.chosen("docs/收據.md") == {"test_receipt.py"}
+    assert repo.chosen("docs/收據.md", "services/unused.py") == everyone, "它的 import 仍要追"
+    repo.edit("tests/conftest.py")
+    assert_full(repo.plan(), "共用依賴")
+    repo.base = repo.commit()
+    assert repo.chosen("docs/收據.md") == everyone, "內容改過就不再相符"
 
 
 @pytest.mark.parametrize("path, text", [
@@ -1604,6 +1638,12 @@ def test_reviewed_text_reference_is_still_selected_but_not_imported(current, sou
     """已人工確認只當文字解析的檔案：本身有變更仍要選到。引用者若改成 import，就不再是文字引用。"""
     module = current.load(source)
     assert path in module.reads and path not in module.edges
+
+
+@pytest.mark.parametrize("path", sorted(ci.TEMPORARY_ONLY))
+def test_reviewed_file_is_unchanged(current, path):
+    assert current.digest(path) == ci.TEMPORARY_ONLY[path], (
+        f"{path} 改過了，選案會退回幾乎每個測試都選。請重讀全文，確認它仍只走訪與讀取暫存目錄，再更新 TEMPORARY_ONLY")
 
 
 @pytest.mark.parametrize("path, value", sorted(ci.LIMITED_ARGUMENTS))
