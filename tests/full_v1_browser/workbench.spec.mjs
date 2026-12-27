@@ -454,6 +454,36 @@ async function claimThenConfirm(page, scenario, beforeConfirm) {
   expect(scenario.writes().map(c => c.action)).toEqual(['claim', 'take-over']);
 }
 
+// 同一套 RWD 工作台在各寬度以既有合成 API 進行選店，核對瀏覽器實際送出的內容與焦點。
+async function switchStoreReflowed(page, scenario, testInfo) {
+  const option = { label: '山海旅宿', tenant_id: 'B', selection_id: 'b'.repeat(32) };
+  const first = { tenant_id: 'A', actor_id: ID.staff, subject_kind: 'MERCHANT_USER', login_ref: 'c'.repeat(32),
+    capabilities: ['workbench:read', 'workbench:write'], available_views: [],
+    store_snapshot: 'a'.repeat(64), store_label: '海行旅行社', store_choices: [option] };
+  const second = { ...first, tenant_id: option.tenant_id, store_label: option.label,
+    capabilities: ['workbench:read'], available_views: [], store_snapshot: 'b'.repeat(64), store_choices: [] };
+  await page.reload();
+  scenario.fault('context', { response: { status: 200, json: first } });
+  await login(page);
+  await press(page, 'switch-store-btn');
+  await focusIs(page, 'store-choice', '尚未選店');
+  await page.selectOption('#store-choice', option.selection_id);
+  await reflows(page, testInfo, '選店');
+  scenario.fault('context', { response: { status: 200, json: second } });
+  scenario.fault('home', { response: { status: 200, json: { items: [] } } });
+  const switching = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/v1/context'));
+  const reading = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/v1/workbench/home'));
+  await press(page, 'switch-store-btn');
+  await expect(app(page)).toContainText('店家 山海旅宿');
+  await focusIs(page, 'home-heading', '切換店家');
+  const post = await switching;
+  expect(post.postDataJSON()).toEqual({ selection_id: option.selection_id });
+  expect(post.headers()['x-store-snapshot']).toBe(first.store_snapshot);
+  expect((await reading).headers()['x-store-snapshot']).toBe(second.store_snapshot);
+  await expect(page.locator('#switch-store-btn, #open-proposal-btn')).toHaveCount(0);
+  await reflows(page, testInfo, '切換後工作台');
+}
+
 const LONG_CASE = { long: true, voiceAudio: ['CONSENT_REQUIRED', 'DENIED'], transcriptAudio: ['REDACTED'] };
 
 for (const width of [320, 390, 1280]) {
@@ -485,6 +515,7 @@ for (const width of [320, 390, 1280]) {
     await reflows(page, testInfo, '讀取失敗');
     await page.click('#back-btn');
     await decidesReflowed(page, scenario, testInfo);
+    await switchStoreReflowed(page, scenario, testInfo);
   });
 }
 

@@ -286,6 +286,59 @@ async function approveSecondVersion({ page, posts }, host, press) {
 const kinds = facts => facts.lease_events.map(([kind]) => kind);
 const only = list => { expect(list).toHaveLength(1); return list[0]; };
 
+// 沿用同一位員工的正式工作台與既有營運案件。草稿階段只有讀取，不應送出任何文字。
+async function reviewProposalDraft({ page, sent, posts }, touch) {
+  const start = sent.length;
+  const press = id => touch ? tap(page, id) : page.locator('#' + id).press('Enter');
+  const intent = '只調整集合說明，原價格與接送條件待查。';
+  await press('open-works-btn');
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-heading')).toBeFocused();
+  if (touch) await type(page, 'proposal-intent', intent);
+  else {
+    await page.keyboard.press('Tab');
+    await expect(page.locator('#proposal-intent')).toBeFocused();
+    await page.keyboard.insertText(intent);
+  }
+  await expect(page.locator('#proposal-next')).toContainText(/案件.*發布內容.*金額/);
+  await press('back-btn');
+  await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-intent')).toHaveValue(intent);
+  await expect(page.locator('#proposal-merchant')).toHaveValue('');
+  await expect(page.locator('#proposal-amount')).toHaveValue('');
+  expect(sent.slice(start).every(call => call.method === 'GET' && !decodeURIComponent(call.request.url()).includes(intent))).toBe(true);
+  expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
+  if (touch) {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    return;
+  }
+  const content = '午後茶席請提早十分鐘到正門集合。';
+  const id = await page.locator('#proposal-case option').filter({ hasText: '服務改版需求' }).getAttribute('value');
+  await page.selectOption('#proposal-case', id);
+  for (const [key, value] of Object.entries({
+    due: '2099-01-01T12:00', name: '午後茶席', merchant: content, amount: '68000', currency: 'TWD', scale: 'twd-v1',
+    duration: '60', capacity: '4', times: '平日 14:00', note: '中文導覽',
+  })) await page.fill('#proposal-' + key, value);
+  await page.locator('#proposal-WEB').press('Space');
+  await expect(page.locator('#proposal-scope')).toContainText(/服務改版需求.*午後茶席.*WEB/);
+  await expect(page.locator('#proposal-next')).toContainText(/建立工作.*素材.*核准/);
+  await press('propose-btn');
+  await expect(page.locator('#work-heading')).toBeFocused();
+  await expect(app(page)).toContainText('補齊發布素材');
+  const request = only(posts('works'));
+  expect(request.status).toBe(201);
+  expect(request.body).toMatchObject({ case_id: id, merchant_text: content, fields: { content, channels: ['WEB'] } });
+  expect(JSON.stringify(request.body)).not.toContain(intent);
+  const work = await request.response.json();
+  expect(work.status).toBe('WAITING_INPUT');
+  expect(sent.at(-1).path).toBe(`/v1/workbench/works/${work.id}/status`);
+  await press('back-btn');
+  await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-intent')).toHaveValue('');
+}
+
 test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', async ({ browser, open, signIn }, testInfo) => {
   const host = await open();
   const { page, sent } = await signIn(host);
@@ -395,6 +448,7 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
   await page.click('#back-btn');
   await expect(page.locator('#thread-id-input')).toBeVisible();
 
+  await test.step('鍵盤續填交代草稿，只有正式發布內容進入工作', () => reviewProposalDraft(user, false));
   await test.step('退款與訂位決定', async () => {
     const { host: shop, user: manager } = await decisions({ open, signIn });
     const before = await shop.facts();
@@ -1464,6 +1518,8 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
   for (const position of [{ x: 3, y: h / 2 }, { x: w - 3, y: h / 2 }, { x: w / 2, y: 3 }, { x: w / 2, y: h - 3 }]) {
     await redraw(page, () => tap(page, 'thread-refresh-btn', { position }));
   }
+  await tap(page, 'back-btn');
+  await test.step('窄螢幕觸控暫存與恢復交代原文', () => reviewProposalDraft(user, true));
 });
 
 test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決定，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {
