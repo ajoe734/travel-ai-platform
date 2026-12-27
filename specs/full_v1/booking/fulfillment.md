@@ -10,6 +10,10 @@
 4. [booking_provider](../../../services/fulfillment/booking_provider.py) 依已核對的業態選擇寫入及查核。單房 PMS 按入住至退房前逐晚寫入，交通以 transport.reserve 按座位或車輛原單位寫入並用同操作查核，單場次沿用 create_booking。多房、共同資源、票券保留、旅遊組合分別要求 MULTI_ROOM_NIGHT、TIMESLOT_SHARED、TICKET_RESERVATION、SUPPLIER_CONFIRMATION。這些接入端須支援 booking.create 的 quote 欄位、冪等與 booking.lookup，實作 `reserve_quote(tenant, key, quote, now)` 原子接受完整條件及 `lookup_booking(tenant, key)`。禁止拆寫、先核銷或拿單場次冒充共同保留。供應商須拒絕已失效或不可滿足的條件。未提供相應能力時停在待確認。
 5. PENDING 保存外部引用及查核 token，任務 WAITING。連線中斷或 UNKNOWN 先查原鍵。查詢失聯不推翻已受理證據。訂單及證據保存原帳號及正式引用。通知沿用原有計畫、補送及必要送達條件。
 
+訂位完成需明列 `booking_confirmed` 且所有完成條件已滿足。供應已確認但條件缺漏時，
+保留原分項成功與證據，工作留在 `VERIFYING`。後到的通知回執與補建通知計畫沿用同一判定。
+通知須能連回原工作、任務及收件事件。缺件時先查核，不以新的通知或供應操作取代。
+
 ## 原金流接續
 
 需要預付的指定方案將 payment 放在 terms 中，包含 account_id、environment（sandbox、test 或 production）、route、link_ref（核准的安全接續引用，禁止卡號、驗證碼或憑證）。不含 payment 的舊單沿用原完成條件。組裝端向 FulfillmentService 注入對應 payment_provider。服務方法由已驗證租戶的內部工作者使用。
