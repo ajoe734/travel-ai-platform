@@ -17,6 +17,7 @@ from services.workbench.errors import (
     CrossTenantReferenceRejectedError,
     DecisionNotPendingError,
     InvalidServiceRevisionFieldError,
+    MissingRequiredInputError,
     WorkNotFoundError,
     WorkPhaseMismatchError,
 )
@@ -526,6 +527,42 @@ class RightsConfirmationIsPerAsset(unittest.TestCase):
     previously confirmed rights_confirmed=True must not silently carry over
     to a different, later-supplied asset_ref, and a submit_missing_input
     call must not accept contradictory or empty asset fields."""
+
+    def test_invalid_material_cannot_change_work_or_create_a_decision(self) -> None:
+        service = _new_service()
+        work = service.propose_service_revision(
+            TENANT, CASE_ID, MERCHANT, now="2026-11-27T01:00:00Z", due_at="2026-11-28T01:00:00Z",
+            merchant_text=MERCHANT_TEXT, fields=_valid_fields(),
+        )
+        work_id = work["id"]
+        draft = service._repo.get_draft(TENANT, work_id)
+        for fields in (
+            {"asset_ref": "card", "rights_confirmed": "false"},
+            {"asset_ref": "card", "rights_confirmed": 1},
+            {"asset_ref": "card", "rights_confirmed": None},
+            {"asset_waived": "false"},
+            {"asset_waived": 1},
+            {"asset_ref": "card", "asset_waived": 0},
+            {"asset_ref": " \t　", "rights_confirmed": True},
+            {"asset_ref": ["card"], "rights_confirmed": True},
+            {"rights_confirmed": True},
+            {},
+        ):
+            with self.subTest(fields=fields):
+                with self.assertRaises(InvalidServiceRevisionFieldError):
+                    service.submit_missing_input(TENANT, work_id, now="2026-11-27T01:05:00Z", **fields)
+                self.assertEqual(service._repo.get_work(TENANT, work_id), work)
+                self.assertEqual(service._repo.get_draft(TENANT, work_id), draft)
+                with self.assertRaises(MissingRequiredInputError):
+                    service.request_decision(
+                        TENANT, work_id, now="2026-11-27T01:06:00Z", expires_at="2026-11-28T01:06:00Z"
+                    )
+
+    def test_decision_schema_rejects_blank_or_waived_asset_references(self) -> None:
+        for fields in ({"asset_ref": " \t　"}, {"asset_ref": "card", "asset_waived": True}):
+            with self.subTest(fields=fields):
+                revision = _valid_fields(rights_confirmed=True, **fields)
+                self.assertFalse(schema_validation.SERVICE_REVISION_VALIDATOR.is_valid(revision))
 
     def test_replacing_the_asset_resets_rights_confirmation(self) -> None:
         service = _new_service()
