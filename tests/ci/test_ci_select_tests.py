@@ -617,46 +617,75 @@ def test_entry_point_notation_selects_the_module(repo, name, changed):
 
 
 HELPER = "VALUE = {}\nif __name__ == '__main__':\n    assert VALUE == 1\n"
-READS = """import os, subprocess
-from dataclasses import dataclass
-from typing import NamedTuple
-
-def read(path):
+# 每種寫法各用一個檔案。放在一起時，其中一種讓匯入者必選，就看不出其他寫法有沒有被追到。
+READS = {
+    "reads.py": """def read(path):
     return open(path).read()
-
-def both(folder, name):
-    return open(f"{folder}/{name}.md").read()
 
 def rest(*args, **words):
     return read(*args, **words)
 
 def lines(path):
     yield read(path)
+""",
+    "joins.py": """def both(folder, name):
+    return open(f"{folder}/{name}.md").read()
+""",
+    "outside.py": """import os
+DEFAULT = os.environ.get("GUIDE", "")
+
+def guide():
+    return os.environ["GUIDE"]
+""",
+    "tables.py": """import os
+
+def read(path):
+    return open(path).read()
 
 def guide():
     return os.environ["GUIDE"]
 
+TABLE = {"read": read, "guide": guide}
+""",
+    "shells.py": """import subprocess
+
 def execute(command, cwd=None):
     subprocess.run(command, cwd=cwd, shell=isinstance(command, str), check=True)
-
-class Reader:
+""",
+    "readers.py": """class Reader:
     def __init__(self, path):
         self.path = path
 
     @property
     def text(self):
-        return read(self.path)
+        return open(self.path).read()
+""",
+    "properties.py": """import os
+
+class Place:
+    @property
+    def path(self):
+        return os.environ["GUIDE"]
+
+def make():
+    return Place()
+""",
+    "records.py": """from dataclasses import dataclass
 
 @dataclass
 class Record:
     path: str
 
     def text(self):
-        return read(self.path)
+        return open(self.path).read()
+""",
+    "pairs.py": """from typing import NamedTuple
 
 class Pair(NamedTuple):
     name: str
     path: str
+""",
+    "sources.py": """import os
 
 class Source:
     def __call__(self):
@@ -676,14 +705,13 @@ class Source:
 
     def __exit__(self, *error):
         pass
-
-DEFAULT = os.environ.get("GUIDE", "")
-TABLE = {"read": read, "guide": guide}
-LATER = None
+""",
+    "laters.py": """LATER = None
 
 def later():
     return open(LATER).read()
-"""
+""",
+}
 HIDDEN = {}  # {寫法: (編號, 變更檔)}，由 hidden_cases 登記
 
 
@@ -709,7 +737,8 @@ def hidden(tmp_path_factory):
     repo.write("scripts/module.sh", 'python3 -m "$1"\n')
     repo.write("scripts/code.sh", """python3 -c "assert __import__('hel' + 'per').VALUE == 1"\n""")
     repo.write("deploy/guides.txt", "docs/guide.md\n")
-    repo.write("reads.py", READS)
+    for path, text in READS.items():
+        repo.write(path, text)
     repo.write("scripts/show.py", "import argparse\nparser = argparse.ArgumentParser()\nparser.add_argument('file')\n"
                                   "assert open(parser.parse_args().file).read() == '說明\\n'\n")
     repo.write("scripts/grep.sh", 'grep -q 說明 "$FOLDER/$FILE"\n')
@@ -1032,18 +1061,19 @@ def test_file_name_put_together_from_parts_selects_the_reader(hidden, body):
 
 @hidden_cases("docs/guide.md", [body.replace("SAYS", SAYS) for body in [
     'import reads; assert reads.read(os.environ["GUIDE"])SAYS',
-    'import reads; assert reads.both("docs", "guide")SAYS',
+    'import joins; assert joins.both("docs", "guide")SAYS',
     'import reads; assert reads.rest(os.environ["GUIDE"])SAYS',
     'import reads; assert reads.rest(path=os.environ["GUIDE"])SAYS',
     'import reads; assert next(reads.lines(os.environ["GUIDE"]))SAYS',
-    'import reads; assert open(reads.guide()).read()SAYS',
-    'import reads; assert open(reads.DEFAULT).read()SAYS',
-    'from reads import DEFAULT; assert open(DEFAULT).read()SAYS',
-    'import reads; assert reads.Reader(os.environ["GUIDE"]).textSAYS',
-    'import reads; r = reads.Reader(None); r.path = os.environ["GUIDE"]; assert r.textSAYS',
-    'import reads; assert reads.Record(os.environ["GUIDE"]).text()SAYS',
-    'import reads; assert open(reads.Pair("x", os.environ["GUIDE"]).path).read()SAYS',
-    'import reads; assert reads.TABLE["read"](os.environ["GUIDE"])SAYS',
+    'import outside; assert open(outside.guide()).read()SAYS',
+    'import outside; assert open(outside.DEFAULT).read()SAYS',
+    'from outside import DEFAULT; assert open(DEFAULT).read()SAYS',
+    'import readers; assert readers.Reader(os.environ["GUIDE"]).textSAYS',
+    'import readers; r = readers.Reader(None); r.path = os.environ["GUIDE"]; assert r.textSAYS',
+    'import properties; place = properties.make(); assert open(place.path).read()SAYS',
+    'import records; assert records.Record(os.environ["GUIDE"]).text()SAYS',
+    'import pairs; assert open(pairs.Pair("x", os.environ["GUIDE"]).path).read()SAYS',
+    'import tables; assert tables.TABLE["read"](os.environ["GUIDE"])SAYS',
     'import reads; assert getattr(reads, "read")(os.environ["GUIDE"])SAYS',
     'import reads; assert getattr(reads, os.environ["GET"])(os.environ["GUIDE"])SAYS',
     'import reads; assert list(map(reads.read, [os.environ["GUIDE"]]))[0]SAYS',
@@ -1052,26 +1082,34 @@ def test_file_name_put_together_from_parts_selects_the_reader(hidden, body):
     'assert (lambda path=str(os.environ["GUIDE"]): open(path).read())()SAYS',
     'assert [read(os.environ["GUIDE"]) for read in (lambda path: open(path).read(),)][0]SAYS',
     'from types import SimpleNamespace; n = SimpleNamespace(path=os.environ["GUIDE"]); assert open(n.path).read()SAYS',
-    'import reads; name = reads.guide; assert open(name()).read()SAYS',
-    'import reads; assert open(reads.TABLE["guide"]()).read()SAYS',
-    'import reads; assert open(getattr(reads, "guide")()).read()SAYS',
-    'import reads; assert open(reads.Source()()).read()SAYS',
-    'import reads; assert open(reads.Source()["GUIDE"]).read()SAYS',
-    'import reads; assert [open(name).read() for name in reads.Source()][0]SAYS',
-    'import reads; assert open(str(reads.Source())).read()SAYS',
-    'import reads\n    with reads.Source() as name: assert open(name).read()SAYS',
-    'import reads; reads.LATER = os.environ["GUIDE"]; assert reads.later()SAYS',
-    'import reads; setattr(reads, "LATER", os.environ["GUIDE"]); assert reads.later()SAYS',
+    'import outside; name = outside.guide; assert open(name()).read()SAYS',
+    'import tables; assert open(tables.TABLE["guide"]()).read()SAYS',
+    'import outside; assert open(getattr(outside, "guide")()).read()SAYS',
+    'import sources; assert open(sources.Source()()).read()SAYS',
+    'import sources; assert open(sources.Source()["GUIDE"]).read()SAYS',
+    'import sources; assert [open(name).read() for name in sources.Source()][0]SAYS',
+    'import sources; assert open(str(sources.Source())).read()SAYS',
+    'import sources\n    with sources.Source() as name: assert open(name).read()SAYS',
+    'import laters; laters.LATER = os.environ["GUIDE"]; assert laters.later()SAYS',
+    'import laters; setattr(laters, "LATER", os.environ["GUIDE"]); assert laters.later()SAYS',
     'import queue; q = queue.Queue(); q.put(os.environ["GUIDE"]); assert open(q.get()).read()SAYS',
     'match os.environ["GUIDE"]:\n        case name: assert open(name).read()SAYS',
     'try: raise ValueError(os.environ["GUIDE"])\n    except ValueError as error: assert open(str(error)).read()SAYS',
     'from concurrent.futures import ThreadPoolExecutor as Pool; import reads; '
     'assert Pool().submit(reads.read, os.environ["GUIDE"]).result()SAYS',
-    'import reads; reads.execute(["find", ".", "-name", "guide.md", "-size", "+8c", "-exec", "false", "{}", "+"])',
-    """import reads; reads.execute("grep -rq --include='*.md' 說明 .")""",
+    'import shells; shells.execute(["find", ".", "-name", "guide.md", "-size", "+8c", "-exec", "false", "{}", "+"])',
+    """import shells; shells.execute("grep -rq --include='*.md' 說明 .")""",
 ]])
 def test_location_handed_to_another_function_selects_the_reader(hidden, body):
     assert hidden[body]
+
+
+@pytest.mark.parametrize("path", READS)
+def test_helper_that_is_only_imported_does_not_hide_a_missed_selection(repo, path):
+    """上面的案例必須因為交出去的位置而選中，不是因為匯入的檔案本身。joins.py 自己拼檔名，唯一的例外。"""
+    repo.write(path, READS[path])
+    reader(repo, f"import {path[:-3]} as helper; assert helper")
+    assert repo.chosen("docs/guide.md") == ({"test_reader.py"} if path == "joins.py" else set())
 
 
 @hidden_cases("docs/guide.md", [
