@@ -457,9 +457,10 @@ def test_post_claim_work_conflict_commits_lease_release_without_mutating_publica
     with session.command(scope) as ctx:
         ctx.conn.execute("UPDATE channel_publication SET updated_at=clock_timestamp()-interval '6 minutes' WHERE tenant_id=%s AND id=%s",
                          (tenant, publication_id))
-    # due_channels 使用 PostgreSQL 的 clock_timestamp()；以明確已到期的值
-    # 驅動正式 run_due，避免把 Python 與資料庫時鐘的微小差異誤當成查回。
-    make_due(session, scope, tenant, task_id, datetime.now(timezone.utc)-timedelta(seconds=1))
+        # 同一個 PostgreSQL clock 產生 due_at，避免 Python 與資料庫時鐘競態讓
+        # run_due 把本次 recovery 當 WAIT；仍由正式 run_due 選取和領取。
+        ctx.conn.execute("UPDATE operation_schedule SET due_at=clock_timestamp()-interval '1 minute' "
+                         "WHERE tenant_id=%s AND task_id=%s", (tenant, task_id))
     resumed = run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
     assert resumed["items"][0]["task_id"] == task_id
     assert channel.calls == (([] if injection == "after_claim" else [("write", business_key)]) + [("read", business_key)])
