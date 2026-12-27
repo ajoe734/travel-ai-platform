@@ -1,28 +1,40 @@
 name: Repository validation
 
-# 功能分支只由 PR 觸發（草稿 PR 相同），每個版本跑一份。dev 與 main 的每個 push 各跑一份，供合併版收證。
+# 快速與完整沿用同一流程。派工器依 run-name 及 head SHA 區分，無關標籤不佔用 runner。
+run-name: >-
+  ${{ github.event_name == 'push' && format('Push {0}', github.sha) ||
+      format('{0} {1}', github.event.action != 'labeled' && 'pr-fast' ||
+        github.event.label.name == 'ci-full' && 'pr-full' || 'pr-label-only',
+        github.event.pull_request.head.sha) }}
 on:
   push:
     branches: [dev, main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
 
-# 同一 PR 的新版本取消舊版本。push 以 run_id 各自成組：若共用一組，即使不取消執行中的工作，
-# 排隊中的舊執行仍會被新的取代，該次合併就沒有 CI 紀錄。
+# 快速、完整分組，提早手動要求完整驗證不會取消快速檢查。每次 push 各自保留。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' &&
+        format('fast-{0}', github.event.pull_request.number) ||
+        github.event.label.name == 'ci-full' && format('full-{0}', github.event.pull_request.number) ||
+        format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci-full'
+    name: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && 'validate-fast' || 'validate' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && 2 || 1 }}
       # PR 執行檢出的是與 base 合併後的提交，GitHub 記錄的 head_sha 則是分支 head，兩者不同。
       - &tested-commit
         name: Show event, checked-out SHA and PR head SHA
@@ -45,14 +57,23 @@ jobs:
         run: |
           python3 scripts/full_v1_inventory.py
           python3 -m unittest discover -s tests/full_v1/inventory -v
-      - name: ENG-09 secret hygiene and unit regression
+      - name: ENG-09 secret hygiene
         run: |
           python3 scripts/eng09_preflight.py --env-file .env.example --example
           python3 scripts/check_secret_hygiene.py
+      - name: Select affected tests from the PR merge base
+        if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+        run: |
+          python3 scripts/ci_select_tests.py --base HEAD^1 --run -v
+          node tests/workbench_frontend_test.cjs
+      - name: Full unit regression
+        if: &full github.event_name == 'push' || (github.event.action == 'labeled' && github.event.label.name == 'ci-full')
+        run: |
           python3 -m pytest tests --ignore=tests/db -v
           node tests/workbench_frontend_test.cjs
 
   db-migration-lifecycle:
+    if: *full
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -121,6 +142,7 @@ jobs:
           echo "::endgroup::"
 
   db-repository-tests:
+    if: *full
     runs-on: ubuntu-24.04
     services:
       postgres:
