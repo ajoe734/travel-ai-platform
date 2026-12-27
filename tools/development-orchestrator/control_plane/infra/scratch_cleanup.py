@@ -50,7 +50,7 @@ from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 RUN_DIR_PREFIX = "orch-"
 RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
 PYTEST_PROVENANCE_FILENAME = ".pytest-fixture-git-provenance.json"
-PYTEST_PROVENANCE_VERSION = 1
+PYTEST_PROVENANCE_VERSION = 2
 
 # Owned by something else: the desktop, the login session, an agent CLI's live
 # session store, or the worktree maintenance in this package.
@@ -396,6 +396,45 @@ def path_referenced_in_text(text: str, path_str: str) -> bool:
     return False
 
 
+def _pid_still_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _check_proc_read_error(
+    entry_path: Path,
+    exc: OSError,
+    *,
+    same_uid: bool,
+    pid: int,
+    my_uid: int,
+) -> None:
+    """Raise when inspecting a live same-UID process fails (except kernel non-dumpable guards)."""
+    if exc.errno in (errno.ENOENT, errno.ESRCH):
+        return
+    if not same_uid or not _pid_still_exists(pid):
+        return
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        try:
+            entry_st = entry_path.lstat()
+        except OSError:
+            pass
+        else:
+            if entry_st.st_uid != my_uid:
+                return
+    raise OSError(
+        exc.errno or errno.EIO,
+        f"cannot inspect live process {pid} ({entry_path.name}): {exc.strerror or exc}",
+    ) from exc
+
+
 def process_reference_texts(proc: Path = Path("/proc")) -> list[str]:
     """Collect path-bearing strings from live processes under `proc`."""
     texts: list[str] = []
@@ -404,26 +443,39 @@ def process_reference_texts(proc: Path = Path("/proc")) -> list[str]:
         texts.append(os.fsdecode((proc / "net" / "unix").read_bytes()))
     except OSError:
         pass
+    my_uid = os.getuid()
     own = str(os.getpid())
     processes = list(proc.iterdir())
     for process in processes:
-        if not process.name.isdigit() or process.name == own:
+        if not process.name.isdigit():
             continue
-        for name in ("cmdline", "environ"):
-            try:
-                texts.append(os.fsdecode((process / name).read_bytes()))
-            except OSError:
-                pass
-        links = [process / "cwd", process / "exe"]
+        pid = int(process.name)
         try:
-            links.extend((process / "fd").iterdir())
-        except OSError:
-            pass
+            proc_st = process.stat()
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            raise
+        same_uid = proc_st.st_uid == my_uid
+        is_own = process.name == own
+        if not is_own:
+            for name in ("cmdline", "environ"):
+                entry = process / name
+                try:
+                    texts.append(os.fsdecode(entry.read_bytes()))
+                except OSError as exc:
+                    _check_proc_read_error(entry, exc, same_uid=same_uid, pid=pid, my_uid=my_uid)
+        links = [process / "cwd", process / "exe"]
+        fd_dir = process / "fd"
+        try:
+            links.extend(fd_dir.iterdir())
+        except OSError as exc:
+            _check_proc_read_error(fd_dir, exc, same_uid=same_uid, pid=pid, my_uid=my_uid)
         for link in links:
             try:
                 texts.append(os.readlink(link))
-            except OSError:
-                pass
+            except OSError as exc:
+                _check_proc_read_error(link, exc, same_uid=same_uid, pid=pid, my_uid=my_uid)
     return texts
 
 
@@ -648,8 +700,13 @@ def compute_pytest_git_repo_proof(
     }
 
 
-def write_pytest_fixture_git_provenance(basetemp: Path, *, uid: int | None = None) -> Path | None:
-    """Write `.pytest-fixture-git-provenance.json` for repos under `basetemp`."""
+def write_pytest_fixture_git_provenance(
+    basetemp: Path,
+    *,
+    uid: int | None = None,
+    case_created_ns: int | None = None,
+) -> Path | None:
+    """Write v2 `.pytest-fixture-git-provenance.json` for repos under `basetemp`."""
     owner_uid = os.getuid() if uid is None else uid
     basetemp_st = basetemp.lstat()
     repos: dict[str, dict[str, Any]] = {}
@@ -667,8 +724,27 @@ def write_pytest_fixture_git_provenance(basetemp: Path, *, uid: int | None = Non
                         if not stat.S_ISDIR(info.st_mode):
                             continue
                         checkout = child_path.parent
+                        rel_parts = checkout.relative_to(basetemp).parts
+                        if case_created_ns is not None:
+                            effective_case_ns = case_created_ns
+                        elif rel_parts:
+                            try:
+                                case_st = (basetemp / rel_parts[0]).lstat()
+                            except OSError:
+                                continue
+                            effective_case_ns = min(case_st.st_ctime_ns, case_st.st_mtime_ns)
+                        else:
+                            continue
+                        if not _git_dir_timestamps_at_least(child_path, effective_case_ns, owner_uid):
+                            continue
                         proof = compute_pytest_git_repo_proof(checkout, child_path, uid=owner_uid)
                         if proof is not None:
+                            proof["case_created_ns"] = effective_case_ns
+                            proof["init_checkout_dev"] = proof["checkout_dev"]
+                            proof["init_checkout_ino"] = proof["checkout_ino"]
+                            proof["init_git_dir_dev"] = proof["git_dir_dev"]
+                            proof["init_git_dir_ino"] = proof["git_dir_ino"]
+                            proof["init_recorded_ns"] = max(effective_case_ns, time.time_ns())
                             rel_key = checkout.relative_to(basetemp).as_posix()
                             repos[rel_key] = proof
                         continue
@@ -678,12 +754,16 @@ def write_pytest_fixture_git_provenance(basetemp: Path, *, uid: int | None = Non
             continue
     if not repos:
         return None
+    recorded_at_ns = max(
+        time.time_ns(),
+        max((int(p["init_recorded_ns"]) for p in repos.values()), default=0),
+    )
     manifest = {
         "version": PYTEST_PROVENANCE_VERSION,
         "uid": owner_uid,
         "basetemp_dev": basetemp_st.st_dev,
         "basetemp_ino": basetemp_st.st_ino,
-        "recorded_at_ns": time.time_ns(),
+        "recorded_at_ns": recorded_at_ns,
         "repos": dict(sorted(repos.items())),
     }
     target = basetemp / PYTEST_PROVENANCE_FILENAME
@@ -1155,12 +1235,16 @@ class Sweep:
                 and prov_st.st_uid == self.uid
             ):
                 data = json.loads(prov_path.read_text(encoding="utf-8"))
+                recorded_at_ns = data.get("recorded_at_ns") if isinstance(data, dict) else None
                 if (
                     isinstance(data, dict)
                     and data.get("version") == PYTEST_PROVENANCE_VERSION
                     and data.get("uid") == self.uid
                     and data.get("basetemp_dev") == basetemp_st.st_dev
                     and data.get("basetemp_ino") == basetemp_st.st_ino
+                    and isinstance(recorded_at_ns, int)
+                    and not isinstance(recorded_at_ns, bool)
+                    and recorded_at_ns > 0
                     and isinstance(data.get("repos"), dict)
                 ):
                     manifest = data
@@ -1193,6 +1277,12 @@ class Sweep:
             "checkout_ino",
             "git_dir_dev",
             "git_dir_ino",
+            "init_checkout_dev",
+            "init_checkout_ino",
+            "init_git_dir_dev",
+            "init_git_dir_ino",
+            "case_created_ns",
+            "init_recorded_ns",
             "head_sha",
             "refs_digest",
             "objects_digest",
@@ -1203,19 +1293,44 @@ class Sweep:
         )
         if any(key not in attested for key in required_keys):
             return False
-        if "case_created_ns" in attested:
-            case_created_ns = attested["case_created_ns"]
-            if (
-                not isinstance(case_created_ns, int)
-                or isinstance(case_created_ns, bool)
-                or case_created_ns <= 0
-                or not _git_dir_timestamps_at_least(git_entry, case_created_ns, self.uid)
-            ):
-                return False
+        case_created_ns = attested["case_created_ns"]
+        init_recorded_ns = attested["init_recorded_ns"]
+        recorded_at_ns = manifest["recorded_at_ns"]
+        if (
+            not isinstance(case_created_ns, int)
+            or isinstance(case_created_ns, bool)
+            or case_created_ns <= 0
+            or not isinstance(init_recorded_ns, int)
+            or isinstance(init_recorded_ns, bool)
+            or init_recorded_ns <= 0
+            or not (case_created_ns <= init_recorded_ns <= recorded_at_ns)
+            or not _git_dir_timestamps_at_least(git_entry, case_created_ns, self.uid)
+        ):
+            return False
         current = compute_pytest_git_repo_proof(checkout, git_entry, uid=self.uid)
         if current is None:
             return False
-        return all(current[key] == attested[key] for key in required_keys)
+        digest_and_id_keys = (
+            "checkout_dev",
+            "checkout_ino",
+            "git_dir_dev",
+            "git_dir_ino",
+            "head_sha",
+            "refs_digest",
+            "objects_digest",
+            "index_digest",
+            "status_digest",
+            "git_config_digest",
+            "worktree_digest",
+        )
+        if not all(current[key] == attested[key] for key in digest_and_id_keys):
+            return False
+        return (
+            attested["init_checkout_dev"] == attested["checkout_dev"] == current["checkout_dev"]
+            and attested["init_checkout_ino"] == attested["checkout_ino"] == current["checkout_ino"]
+            and attested["init_git_dir_dev"] == attested["git_dir_dev"] == current["git_dir_dev"]
+            and attested["init_git_dir_ino"] == attested["git_dir_ino"] == current["git_dir_ino"]
+        )
 
     @staticmethod
     def _is_synthetic_test_email(email: str) -> bool:

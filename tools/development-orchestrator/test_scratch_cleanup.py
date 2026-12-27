@@ -2138,6 +2138,264 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         self.assertEqual(after_report["errors"], [], after_report)
         self.assertFalse(run_dir.exists())
 
+    def test_a_trylast_hookwrapper_external_repo_swap_is_not_attested(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+        run_dir, state = self._ended_run("round7-a-trylast-swap")
+        ext_manual = self.repo.parent / "manual-ext-r7-swap"
+        moved_aside = self.repo.parent / "moved-orig-r7-swap"
+
+        runner_code = (
+            "import os, pathlib, pytest, subprocess, sys\n"
+            "run_dir = pathlib.Path(sys.argv[1])\n"
+            "pytest_of = sys.argv[2]\n"
+            "ext_manual = pathlib.Path(sys.argv[3])\n"
+            "moved_aside = pathlib.Path(sys.argv[4])\n"
+            "target = sys.argv[5]\n"
+            "state = {'fired': False, 'old_ino': None, 'new_ino': None}\n"
+            "class _SwapOnCallExit:\n"
+            "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+            "    def pytest_runtest_call(self, item):\n"
+            "        yield\n"
+            "        if state['fired']:\n"
+            "            return\n"
+            "        state['fired'] = True\n"
+            "        case_dir = run_dir / pytest_of / 'pytest-0' / 'test_unreadable_candidate_neve0'\n"
+            "        orig_repo = case_dir / 'repo'\n"
+            "        assert orig_repo.is_dir(), f'missing orig repo {orig_repo}'\n"
+            "        state['old_ino'] = orig_repo.lstat().st_ino\n"
+            "        ext_manual.mkdir(parents=True, exist_ok=True)\n"
+            "        subprocess.run(['git', '-C', str(ext_manual), 'init', '-q', '-b', 'main'], check=True)\n"
+            "        (ext_manual / 'draft.md').write_text('external draft\\n', encoding='utf-8')\n"
+            "        subprocess.run(['git', '-C', str(ext_manual), 'add', 'draft.md'], check=True)\n"
+            "        subprocess.run(\n"
+            "            ['git', '-C', str(ext_manual), '-c', 'user.name=ext', '-c', 'user.email=ext@example.invalid',\n"
+            "             'commit', '-q', '-m', 'external commit'],\n"
+            "            check=True,\n"
+            "        )\n"
+            "        (ext_manual / 'local.txt').write_text('external sole copy\\n', encoding='utf-8')\n"
+            "        orig_repo.rename(moved_aside)\n"
+            "        ext_manual.rename(orig_repo)\n"
+            "        state['new_ino'] = orig_repo.lstat().st_ino\n"
+            "rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_SwapOnCallExit()])\n"
+            "assert rc == 0 and state['fired'], (rc, state)\n"
+            "assert state['old_ino'] != state['new_ino'], state\n"
+            "print(f'SWAP_INOS old={state[\"old_ino\"]} new={state[\"new_ino\"]}')\n"
+        )
+        env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+        env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", runner_code, str(run_dir), pytest_of_name, str(ext_manual), str(moved_aside), pytest_target],
+            env=env,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("SWAP_INOS", proc.stdout, proc.stdout + proc.stderr)
+        target_file = run_dir / pytest_of_name / "pytest-0" / "test_unreadable_candidate_neve0" / "repo" / "local.txt"
+        self.assertTrue(target_file.exists())
+
+        for apply_flag in (False, True):
+            with self.subTest(apply=apply_flag):
+                self.offset = 7 * 3600.0
+                sweep = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                )
+                report = sweep.run()
+                self.assertEqual((report["removed"], report["archived"]), (0, 0), report)
+                self.assertEqual(report["kept"], {"unsaved_git": 1}, report)
+                self.assertFalse(any("pytest_fixture_git" in item for item in sweep.entries), sweep.entries)
+                self.assertTrue(target_file.exists())
+                self.assertEqual(target_file.read_text(encoding="utf-8"), "external sole copy\n")
+
+        # Past protected_idle_hours, normal archive-and-remove preserves local.txt.
+        archived_report = self.sweep(hours=100, state=state, apply=True)
+        self.assertEqual((archived_report["removed"], archived_report["archived"]), (1, 1), archived_report)
+        rel_member = str(target_file.relative_to(self.root))
+        found = False
+        for arc in self.archived():
+            with tarfile.open(arc, "r:gz") as tar:
+                if rel_member in set(tar.getnames()):
+                    self.assertEqual(tar.extractfile(rel_member).read(), b"external sole copy\n")
+                    found = True
+                    break
+        self.assertTrue(found, f"missing archived {rel_member} in {self.archived()}")
+
+    def test_a_legacy_v1_proof_without_case_created_ns_is_rejected(self) -> None:
+        run_dir, state = self._ended_run("round7-a-legacy-v1")
+        case_dir = self._make_pytest_case_dir(run_dir, "test_unreadable_candidate_neve", case_num=0)
+        pytest_0 = case_dir.parent
+        repo = case_dir / "repo"
+        self._init_fixture_repo(repo)
+        (repo / "local.txt").write_text("older external repo\n", encoding="utf-8")
+
+        # Make the repo timestamps older than the case dir (simulating pre-existing external repo).
+        older = time.time() - 7200.0
+        for p in [repo, repo / ".git", *list((repo / ".git").rglob("*"))]:
+            try:
+                os.utime(p, (older, older), follow_symlinks=False)
+            except OSError:
+                pass
+
+        basetemp_st = pytest_0.lstat()
+        proof = scratch.compute_pytest_git_repo_proof(repo, repo / ".git")
+        self.assertIsNotNone(proof)
+        rel_key = repo.relative_to(pytest_0).as_posix()
+
+        manifests = {
+            "v1_without_case_created_ns": {
+                "version": 1,
+                "uid": os.getuid(),
+                "basetemp_dev": basetemp_st.st_dev,
+                "basetemp_ino": basetemp_st.st_ino,
+                "recorded_at_ns": time.time_ns(),
+                "repos": {rel_key: dict(proof)},
+            },
+            "v2_missing_case_created_ns": {
+                "version": 2,
+                "uid": os.getuid(),
+                "basetemp_dev": basetemp_st.st_dev,
+                "basetemp_ino": basetemp_st.st_ino,
+                "recorded_at_ns": time.time_ns(),
+                "repos": {
+                    rel_key: {
+                        **proof,
+                        "init_checkout_dev": proof["checkout_dev"],
+                        "init_checkout_ino": proof["checkout_ino"],
+                        "init_git_dir_dev": proof["git_dir_dev"],
+                        "init_git_dir_ino": proof["git_dir_ino"],
+                        "init_recorded_ns": time.time_ns(),
+                    }
+                },
+            },
+            "v2_mismatched_init_ino": {
+                "version": 2,
+                "uid": os.getuid(),
+                "basetemp_dev": basetemp_st.st_dev,
+                "basetemp_ino": basetemp_st.st_ino,
+                "recorded_at_ns": time.time_ns(),
+                "repos": {
+                    rel_key: {
+                        **proof,
+                        "case_created_ns": int(older * 1e9) - 1000,
+                        "init_checkout_dev": proof["checkout_dev"],
+                        "init_checkout_ino": proof["checkout_ino"] + 1,
+                        "init_git_dir_dev": proof["git_dir_dev"],
+                        "init_git_dir_ino": proof["git_dir_ino"],
+                        "init_recorded_ns": time.time_ns(),
+                    }
+                },
+            },
+        }
+        prov_path = pytest_0 / scratch.PYTEST_PROVENANCE_FILENAME
+        for label, manifest in manifests.items():
+            prov_path.write_text(json.dumps(manifest), encoding="utf-8")
+            for apply_flag in (False, True):
+                with self.subTest(manifest=label, apply=apply_flag):
+                    self.offset = 7 * 3600.0
+                    sweep = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                    )
+                    report = sweep.run()
+                    self.assertEqual((report["removed"], report["archived"]), (0, 0), report)
+                    self.assertEqual(report["kept"], {"unsaved_git": 1}, report)
+                    self.assertTrue((repo / "local.txt").exists())
+
+    def test_p_chmod_000_single_pid_dir_preserves_real_pytest_repos_and_reports_error(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        run_dir, state = self._ended_run("round7-p-single-pid")
+        env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+        env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", pytest_target],
+            env=env,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+        first_repo = (
+            run_dir / f"pytest-of-{getpass.getuser()}" / "pytest-0" / "test_unreadable_candidate_neve0" / "repo"
+        )
+        self.assertTrue(first_repo.is_dir(), first_repo)
+
+        iso_proc = self.repo.parent / "iso-proc-p-single"
+        iso_proc.mkdir(parents=True, exist_ok=True)
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            cwd=str(first_repo),
+            stdin=subprocess.PIPE,
+        )
+        pid_dir = iso_proc / str(child.pid)
+        pid_fd_dir = pid_dir / "fd"
+        self.addCleanup(lambda: pid_dir.exists() and pid_dir.chmod(0o700))
+        try:
+            pid_fd_dir.mkdir(parents=True, exist_ok=True)
+            (pid_dir / "cwd").symlink_to(first_repo)
+            (pid_dir / "exe").symlink_to(f"/proc/{child.pid}/exe")
+            (pid_fd_dir / "0").symlink_to(f"/proc/{child.pid}/fd/0")
+            self.offset = 7 * 3600.0
+
+            # Readable single PID dir detects live child via cwd symlink.
+            readable = scratch.Sweep(
+                scratch.scratch_cleanup_settings(self.config),
+                repo_root=self.repo, state=state, apply=False, proc=iso_proc,
+            )
+            readable_rep = readable.run()
+            self.assertEqual((readable_rep["removed"], readable_rep["archived"]), (0, 0), readable_rep)
+            self.assertEqual(readable_rep["kept"], {"in_use": 1}, readable_rep)
+            self.assertEqual(readable_rep["errors"], [], readable_rep)
+
+            # chmod 000 ONLY the live child's PID dir (iso_proc root stays 0700 listable).
+            pid_dir.chmod(0o000)
+            for apply_flag in (False, True):
+                with self.subTest(apply=apply_flag):
+                    sw = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=iso_proc,
+                    )
+                    rep = sw.run()
+                    self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                    self.assertTrue(rep["errors"], f"expected single-PID query error: {rep}")
+                    self.assertEqual(rep["kept"], {"proc_unreadable": 1}, rep)
+                    self.assertTrue(first_repo.exists())
+                    self.assertNotIn("(deleted)", os.readlink(f"/proc/{child.pid}/cwd"))
+        finally:
+            pid_dir.chmod(0o700)
+            if child.stdin is not None:
+                child.stdin.close()
+            child.terminate()
+            child.wait(timeout=5)
+
+        # Positive control: once the child exits, even a leftover PID dir does not block cleanup.
+        pid_dir.chmod(0o000)
+        try:
+            after_sw = scratch.Sweep(
+                scratch.scratch_cleanup_settings(self.config),
+                repo_root=self.repo, state=state, apply=True, proc=iso_proc,
+            )
+            after_rep = after_sw.run()
+            self.assertEqual((after_rep["removed"], after_rep["archived"]), (1, 0), after_rep)
+            self.assertEqual(after_rep["errors"], [], after_rep)
+            self.assertFalse(run_dir.exists())
+        finally:
+            pid_dir.chmod(0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import getpass
 import hashlib
+import inspect
 import json
 import os
 import re
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 
 PROVENANCE_FILENAME = ".pytest-fixture-git-provenance.json"
-PROVENANCE_VERSION = 1
+PROVENANCE_VERSION = 2
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _GIT_ENV_STRIP = {
     "GIT_DIR",
@@ -44,9 +44,13 @@ _GIT_ENV_STRIP = {
 _ATTESTED_REPOS_KEY = pytest.StashKey[dict[str, dict[str, Any]]]()
 _SEALED_CASE_DIRS_KEY = pytest.StashKey[set[Path]]()
 _CASE_START_NS_KEY = pytest.StashKey[dict[Path, int]]()
-_CREATED_GIT_REPOS_KEY = pytest.StashKey[set[Path]]()
+_CREATED_GIT_REPOS_KEY = pytest.StashKey[dict[Path, dict[str, int]]]()
 _ACTIVE_CONFIG_STACK: list[pytest.Config] = []
-_AUDIT_HOOK_INSTALLED = False
+_POPEN_HOOK_INSTALLED = False
+_ORIG_POPEN_INIT = subprocess.Popen.__init__
+_ORIG_POPEN_WAIT = subprocess.Popen.wait
+_ORIG_POPEN_POLL = subprocess.Popen.poll
+_POPEN_INIT_SIG = inspect.signature(_ORIG_POPEN_INIT)
 
 
 def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> Path | None:
@@ -120,29 +124,129 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> Path | N
     return target.resolve(strict=False)
 
 
-def _audit_git_init(event: str, args: tuple[Any, ...]) -> None:
-    if event != "subprocess.Popen" or not _ACTIVE_CONFIG_STACK:
-        return
+def _ancestors_owned_non_symlinks(path: Path, stop_dir: Path, uid: int, *, require_exist: bool) -> bool:
+    """Verify every ancestor from `path` up to `stop_dir` (inclusive) is a real dir owned by `uid`."""
+    node = path
+    while True:
+        try:
+            st = node.lstat()
+        except FileNotFoundError:
+            if require_exist or node == stop_dir:
+                return False
+            parent = node.parent
+            if parent == node:
+                return False
+            node = parent
+            continue
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            return False
+        if node == stop_dir:
+            return True
+        parent = node.parent
+        if parent == node:
+            return False
+        node = parent
+
+
+def _prepare_git_init_watch(args: Any, kwargs: dict[str, Any], pargs: tuple[Any, ...]) -> tuple[Any, ...] | None:
+    if not _ACTIVE_CONFIG_STACK:
+        return None
     try:
-        executable, cmd_args, cwd = args[0], args[1], args[2]
-        target_resolved = _parse_git_init_target(executable, cmd_args, cwd)
+        bound = _POPEN_INIT_SIG.bind_partial(None, args, *pargs, **kwargs)
+        if bound.arguments.get("shell"):
+            return None
+        executable = bound.arguments.get("executable")
+        cwd = bound.arguments.get("cwd")
+        target_resolved = _parse_git_init_target(executable, args, cwd)
         if target_resolved is None:
-            return
+            return None
         config = _ACTIVE_CONFIG_STACK[-1]
         factory = getattr(config, "_tmp_path_factory", None)
         basetemp = getattr(factory, "_basetemp", None)
         if basetemp is None:
-            return
+            return None
         basetemp_resolved = Path(basetemp).resolve(strict=False)
         if basetemp_resolved not in target_resolved.parents:
-            return
+            return None
+        uid = os.getuid()
+        if not _ancestors_owned_non_symlinks(target_resolved, basetemp_resolved, uid, require_exist=False):
+            return None
         if os.path.lexists(target_resolved / ".git"):
+            return None
+        pre_checkout_id: tuple[int, int] | None = None
+        try:
+            pre_st = target_resolved.lstat()
+            if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISDIR(pre_st.st_mode) or pre_st.st_uid != uid:
+                return None
+            pre_checkout_id = (pre_st.st_dev, pre_st.st_ino)
+        except FileNotFoundError:
+            pre_checkout_id = None
+        return (config, basetemp_resolved, target_resolved, pre_checkout_id, uid)
+    except Exception:
+        return None
+
+
+def _finalize_git_init_watch(proc: subprocess.Popen[Any]) -> None:
+    watch = getattr(proc, "_orch_git_init_watch", None)
+    if watch is None or proc.returncode is None:
+        return
+    proc._orch_git_init_watch = None
+    if proc.returncode != 0:
+        return
+    try:
+        config, basetemp_resolved, target_resolved, pre_checkout_id, uid = watch
+        git_dir = target_resolved / ".git"
+        if not _ancestors_owned_non_symlinks(git_dir, basetemp_resolved, uid, require_exist=True):
+            return
+        if os.path.lexists(git_dir / "commondir"):
+            return
+        checkout_st = target_resolved.lstat()
+        git_st = git_dir.lstat()
+        if (
+            stat.S_ISLNK(checkout_st.st_mode)
+            or not stat.S_ISDIR(checkout_st.st_mode)
+            or checkout_st.st_uid != uid
+            or stat.S_ISLNK(git_st.st_mode)
+            or not stat.S_ISDIR(git_st.st_mode)
+            or git_st.st_uid != uid
+        ):
+            return
+        if pre_checkout_id is not None and (checkout_st.st_dev, checkout_st.st_ino) != pre_checkout_id:
             return
         created = config.stash.get(_CREATED_GIT_REPOS_KEY, None)
-        if created is not None:
-            created.add(target_resolved)
+        if created is None:
+            return
+        if target_resolved in created:
+            return
+        init_recorded_ns = max(time.time_ns(), git_st.st_ctime_ns, git_st.st_mtime_ns)
+        created[target_resolved] = {
+            "checkout_dev": checkout_st.st_dev,
+            "checkout_ino": checkout_st.st_ino,
+            "git_dir_dev": git_st.st_dev,
+            "git_dir_ino": git_st.st_ino,
+            "init_recorded_ns": init_recorded_ns,
+        }
     except Exception:
         return
+
+
+def _wrapped_popen_init(self: subprocess.Popen[Any], args: Any, *pargs: Any, **kwargs: Any) -> None:
+    self._orch_git_init_watch = _prepare_git_init_watch(args, kwargs, pargs)
+    _ORIG_POPEN_INIT(self, args, *pargs, **kwargs)
+
+
+def _wrapped_popen_wait(self: subprocess.Popen[Any], timeout: float | None = None) -> int:
+    rc = _ORIG_POPEN_WAIT(self, timeout=timeout)
+    _finalize_git_init_watch(self)
+    return rc
+
+
+def _wrapped_popen_poll(self: subprocess.Popen[Any]) -> int | None:
+    rc = _ORIG_POPEN_POLL(self)
+    _finalize_git_init_watch(self)
+    return rc
 
 
 def _git_dir_created_after(git_dir: Path, min_ns: int, uid: int) -> bool:
@@ -367,7 +471,7 @@ def _scan_case_dir_for_repo_proofs(
     uid: int,
     *,
     case_start_ns: int,
-    created_repos: set[Path],
+    created_repos: dict[Path, dict[str, int]],
 ) -> dict[str, dict[str, Any]]:
     repos: dict[str, dict[str, Any]] = {}
     pending = [case_dir]
@@ -384,13 +488,26 @@ def _scan_case_dir_for_repo_proofs(
                         if not stat.S_ISDIR(info.st_mode):
                             continue
                         checkout = child_path.parent
-                        if checkout.resolve(strict=False) not in created_repos:
+                        init_rec = created_repos.get(checkout.resolve(strict=False))
+                        if init_rec is None:
                             continue
                         if not _git_dir_created_after(child_path, case_start_ns, uid):
                             continue
                         proof = _compute_repo_proof(checkout, child_path, uid)
                         if proof is not None:
+                            if (
+                                proof["checkout_dev"] != init_rec["checkout_dev"]
+                                or proof["checkout_ino"] != init_rec["checkout_ino"]
+                                or proof["git_dir_dev"] != init_rec["git_dir_dev"]
+                                or proof["git_dir_ino"] != init_rec["git_dir_ino"]
+                            ):
+                                continue
                             proof["case_created_ns"] = case_start_ns
+                            proof["init_checkout_dev"] = init_rec["checkout_dev"]
+                            proof["init_checkout_ino"] = init_rec["checkout_ino"]
+                            proof["init_git_dir_dev"] = init_rec["git_dir_dev"]
+                            proof["init_git_dir_ino"] = init_rec["git_dir_ino"]
+                            proof["init_recorded_ns"] = max(case_start_ns, init_rec["init_recorded_ns"])
                             rel_key = checkout.relative_to(basetemp).as_posix()
                             repos[rel_key] = proof
                         continue
@@ -409,12 +526,16 @@ def _write_provenance_manifest(
     if not attested_repos:
         return
     basetemp_st = basetemp.lstat()
+    recorded_at_ns = max(
+        time.time_ns(),
+        max((int(p["init_recorded_ns"]) for p in attested_repos.values()), default=0),
+    )
     manifest = {
         "version": PROVENANCE_VERSION,
         "uid": uid,
         "basetemp_dev": basetemp_st.st_dev,
         "basetemp_ino": basetemp_st.st_ino,
-        "recorded_at_ns": time.time_ns(),
+        "recorded_at_ns": recorded_at_ns,
         "repos": dict(sorted(attested_repos.items())),
     }
     target = basetemp / PROVENANCE_FILENAME
@@ -486,14 +607,16 @@ def _seal_item_case_dirs(item: pytest.Item) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    global _AUDIT_HOOK_INSTALLED
+    global _POPEN_HOOK_INSTALLED
     config.stash[_ATTESTED_REPOS_KEY] = {}
     config.stash[_SEALED_CASE_DIRS_KEY] = set()
     config.stash[_CASE_START_NS_KEY] = {}
-    config.stash[_CREATED_GIT_REPOS_KEY] = set()
-    if not _AUDIT_HOOK_INSTALLED:
-        sys.addaudithook(_audit_git_init)
-        _AUDIT_HOOK_INSTALLED = True
+    config.stash[_CREATED_GIT_REPOS_KEY] = {}
+    if not _POPEN_HOOK_INSTALLED:
+        subprocess.Popen.__init__ = _wrapped_popen_init  # type: ignore[method-assign]
+        subprocess.Popen.wait = _wrapped_popen_wait  # type: ignore[method-assign]
+        subprocess.Popen.poll = _wrapped_popen_poll  # type: ignore[method-assign]
+        _POPEN_HOOK_INSTALLED = True
 
 
 @pytest.hookimpl(hookwrapper=True)

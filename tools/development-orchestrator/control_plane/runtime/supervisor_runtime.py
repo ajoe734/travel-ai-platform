@@ -488,8 +488,12 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                     quiet=SUPERVISOR_LOG_QUIET,
                 )
         try:
-            release_prune = prune_stale_releases(config, disk_guard_settings(config))
-            if int(release_prune.get("removed") or 0) > 0 or release_prune.get("ok") is False:
+            release_prune = prune_stale_releases(config, disk_guard_settings(config), state=state)
+            if (
+                int(release_prune.get("removed") or 0) > 0
+                or release_prune.get("ok") is False
+                or int(release_prune.get("skipped_protected") or 0) > 0
+            ):
                 record["last_release_prune"] = release_prune
         except Exception as exc:
             record["last_release_prune_error"] = f"{type(exc).__name__}: {exc}"[:240]
@@ -2453,6 +2457,68 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
     )
 
 
+def _clear_deferred_worker_fields(worker: dict[str, Any]) -> None:
+    for key in (
+        "deferred_delivery_mode",
+        "deferred_reason",
+        "deferred_failure_kind",
+        "deferred_failure_summary",
+        "deferred_evidence_ref",
+        "deferred_fallback_reason",
+        "next_retry_at",
+    ):
+        worker.pop(key, None)
+
+
+def _task_dispatch_obsolete_reason(
+    config: dict[str, Any],
+    request: DeliveryRequest,
+    current_task: dict[str, Any] | None,
+    *,
+    agent_display_name: str,
+) -> str | None:
+    """Return a reason when a queued/retried dispatch request is no longer valid."""
+    snapshot_task = (request.metadata or {}).get("task") if isinstance(request.metadata, dict) else {}
+    if not isinstance(snapshot_task, dict):
+        snapshot_task = {}
+    if current_task is None:
+        return (
+            "dispatch_acceptance_review_changed"
+            if snapshot_task.get("acceptance_review_request") is not None
+            else "dispatch_task_missing"
+        )
+    done_statuses = {
+        str(value).strip().lower()
+        for value in ready_dispatch_settings(config).get("dependency_done_statuses", ["done"])
+    }
+    task_status = str(current_task.get("status") or "").strip().lower()
+    if task_status in done_statuses:
+        return "dispatch_task_done"
+    role = task_role_for_dispatch_reason(request.reason)
+    has_owner_verification = bool(snapshot_task.get("owner_verification"))
+    if role:
+        if (
+            not has_owner_verification
+            and request.reason in {"owned_ready_dispatch", "owned_in_progress_dispatch"}
+            and task_status in {"review", "integrating", "acceptance", "blocked"}
+        ):
+            return "dispatch_task_state_changed"
+        if request.reason == "review_ready_dispatch" and task_status not in {"review", "acceptance"}:
+            return "dispatch_task_state_changed"
+        if request.reason == "acceptance_ready_dispatch" and task_status != "acceptance":
+            return "dispatch_task_state_changed"
+        if current_task.get(role) != agent_display_name or not task_is_dispatch_eligible_for_agent(
+            current_task, agent_display_name, role
+        ):
+            return "dispatch_role_contract_changed"
+        if role == "reviewer" and any(
+            snapshot_task.get(key) != current_task.get(key)
+            for key in ("candidate_sha", "candidate_generation")
+        ):
+            return "dispatch_candidate_changed"
+    return None
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -2492,15 +2558,13 @@ def start_worker_for_request(
         task_map = task_index_from_status(config, load_status(config))
         task = task_map.get(request.task_id)
         snapshot_task = request_metadata.get("task") or {}
-        if task is None and snapshot_task.get("acceptance_review_request") is not None:
-            return False, "dispatch_acceptance_review_changed", None
+        target = display_name_for(config, agent["id"])
+        obsolete_reason = _task_dispatch_obsolete_reason(
+            config, request, task, agent_display_name=target
+        )
+        if obsolete_reason is not None:
+            return False, obsolete_reason, None
         if task is not None:
-            target = display_name_for(config, agent["id"])
-            if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
-                return False, "dispatch_role_contract_changed", None
-            if role == "reviewer" and any(snapshot_task.get(key) != task.get(key)
-                                          for key in ("candidate_sha", "candidate_generation")):
-                return False, "dispatch_candidate_changed", None
             review_request = snapshot_task.get("acceptance_review_request")
             if role == "owner" and request.reason == "acceptance_ready_dispatch" and task.get("acceptance_review_request") is not None:
                 decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
@@ -2526,7 +2590,17 @@ def start_worker_for_request(
         config, state, source="worker_start"
     ):
         return False, "disk_guard:blocked", None
-    admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
+    admission_state = state
+    if parent_run_id:
+        workers_map = state.get("workers")
+        if isinstance(workers_map, dict) and parent_run_id in workers_map:
+            admission_state = {
+                **state,
+                "workers": {
+                    rid: w for rid, w in workers_map.items() if rid != parent_run_id
+                },
+            }
+    admission = resource_admission_decision(config, admission_state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
         queue_record = queue_status(state, event_id_for_log) if event_id_for_log else {}
@@ -5323,6 +5397,7 @@ def retry_due_workers(
         if request is None:
             worker["status"] = "failed"
             worker["last_event_at"] = utc_now()
+            _clear_deferred_worker_fields(worker)
             write_activity_log(
                 config,
                 {
@@ -5335,6 +5410,64 @@ def retry_due_workers(
             )
             changed = True
             continue
+        queue_container = state.get("queue")
+        queue_events_map = queue_container.get("events") if isinstance(queue_container, dict) else None
+        if queue_event_id and isinstance(queue_events_map, dict):
+            event_record = queue_events_map.get(queue_event_id)
+            event_status = (
+                str(event_record.get("status") or "").strip().lower()
+                if isinstance(event_record, dict)
+                else ""
+            )
+            if not isinstance(event_record, dict) or event_status in {
+                "completed",
+                "failed",
+                "done",
+                "superseded",
+                "cancelled",
+            }:
+                worker["status"] = "superseded"
+                worker["last_event_at"] = utc_now()
+                worker["last_error"] = "Retry suppressed because its queue event is missing or already finalized."
+                _clear_deferred_worker_fields(worker)
+                write_activity_log(
+                    config,
+                    {
+                        "type": "worker_superseded",
+                        "provider": worker.get("provider"),
+                        "task_id": worker.get("task_id"),
+                        "message": worker["last_error"],
+                        "worker_run_id": worker.get("run_id"),
+                    },
+                )
+                changed = True
+                continue
+        status_file_raw = str((config.get("paths") or {}).get("status_file") or "")
+        if request.task_id and status_file_raw and status_file_raw != os.devnull:
+            task_map = task_index_from_status(config, load_status(config))
+            agent = agent_config_for(config, request.agent_id)
+            target = display_name_for(config, agent["id"])
+            obsolete_reason = _task_dispatch_obsolete_reason(
+                config, request, task_map.get(request.task_id), agent_display_name=target
+            )
+            if obsolete_reason is not None:
+                worker["status"] = "superseded"
+                worker["last_event_at"] = utc_now()
+                worker["last_error"] = f"Retry suppressed because task state changed ({obsolete_reason})."
+                _clear_deferred_worker_fields(worker)
+                finalize_queue_event_record(config, state, worker, "completed", worker["last_error"])
+                write_activity_log(
+                    config,
+                    {
+                        "type": "worker_superseded",
+                        "provider": worker.get("provider"),
+                        "task_id": worker.get("task_id"),
+                        "message": worker["last_error"],
+                        "worker_run_id": worker.get("run_id"),
+                    },
+                )
+                changed = True
+                continue
         is_deferred_file_inbox = worker.get("deferred_delivery_mode") == "file_inbox"
         if is_deferred_file_inbox:
             existing_fallback = existing_file_inbox_fallback_run_id(
@@ -5346,16 +5479,7 @@ def retry_due_workers(
                 worker["status"] = "fallback"
                 worker["fallback_run_id"] = existing_fallback
                 worker["last_event_at"] = utc_now()
-                for key in (
-                    "deferred_delivery_mode",
-                    "deferred_reason",
-                    "deferred_failure_kind",
-                    "deferred_failure_summary",
-                    "deferred_evidence_ref",
-                    "deferred_fallback_reason",
-                    "next_retry_at",
-                ):
-                    worker.pop(key, None)
+                _clear_deferred_worker_fields(worker)
                 changed = True
                 continue
             ok, outcome, _ = start_worker_for_request(
@@ -5385,16 +5509,7 @@ def retry_due_workers(
                     summary=str(worker.get("deferred_failure_summary") or worker.get("last_error_summary") or ""),
                     raw_ref=worker.get("deferred_evidence_ref") or worker.get("last_evidence_ref"),
                 )
-                for key in (
-                    "deferred_delivery_mode",
-                    "deferred_reason",
-                    "deferred_failure_kind",
-                    "deferred_failure_summary",
-                    "deferred_evidence_ref",
-                    "deferred_fallback_reason",
-                    "next_retry_at",
-                ):
-                    worker.pop(key, None)
+                _clear_deferred_worker_fields(worker)
             elif str(outcome or "").startswith(("resource_admission:", "disk_guard:")):
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
                 worker["status"] = "retry_backoff"
@@ -5405,20 +5520,27 @@ def retry_due_workers(
                     worker["deferred_reason"] = "disk_guard"
                 else:
                     worker.pop("deferred_reason", None)
+            elif str(outcome or "").startswith("dispatch_"):
+                worker["status"] = "superseded"
+                worker["last_event_at"] = utc_now()
+                worker["last_error"] = str(outcome)
+                _clear_deferred_worker_fields(worker)
+                finalize_queue_event_record(config, state, worker, "completed", str(outcome))
+                write_activity_log(
+                    config,
+                    {
+                        "type": "worker_superseded",
+                        "provider": worker.get("provider"),
+                        "task_id": worker.get("task_id"),
+                        "message": str(outcome),
+                        "worker_run_id": worker.get("run_id"),
+                    },
+                )
             else:
                 worker["status"] = "failed"
                 worker["last_event_at"] = utc_now()
                 worker["last_error"] = outcome
-                for key in (
-                    "deferred_delivery_mode",
-                    "deferred_reason",
-                    "deferred_failure_kind",
-                    "deferred_failure_summary",
-                    "deferred_evidence_ref",
-                    "deferred_fallback_reason",
-                    "next_retry_at",
-                ):
-                    worker.pop(key, None)
+                _clear_deferred_worker_fields(worker)
             changed = True
             continue
         ok, outcome, _ = start_worker_for_request(
@@ -5439,22 +5561,37 @@ def retry_due_workers(
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
             worker.pop("deferred_reason", None)
-        else:
-            if str(outcome or "").startswith(("resource_admission:", "disk_guard:")):
-                delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
-                worker["status"] = "retry_backoff"
-                worker["next_retry_at"] = (
-                    datetime.now(timezone.utc) + timedelta(seconds=delay)
-                ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-                if str(outcome or "").startswith("disk_guard:"):
-                    worker["deferred_reason"] = "disk_guard"
-                else:
-                    worker.pop("deferred_reason", None)
+        elif str(outcome or "").startswith(("resource_admission:", "disk_guard:")):
+            delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+            worker["status"] = "retry_backoff"
+            worker["next_retry_at"] = (
+                datetime.now(timezone.utc) + timedelta(seconds=delay)
+            ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            if str(outcome or "").startswith("disk_guard:"):
+                worker["deferred_reason"] = "disk_guard"
             else:
-                worker["status"] = "failed"
-                worker["last_event_at"] = utc_now()
-                worker["last_error"] = outcome
                 worker.pop("deferred_reason", None)
+        elif str(outcome or "").startswith("dispatch_"):
+            worker["status"] = "superseded"
+            worker["last_event_at"] = utc_now()
+            worker["last_error"] = str(outcome)
+            _clear_deferred_worker_fields(worker)
+            finalize_queue_event_record(config, state, worker, "completed", str(outcome))
+            write_activity_log(
+                config,
+                {
+                    "type": "worker_superseded",
+                    "provider": worker.get("provider"),
+                    "task_id": worker.get("task_id"),
+                    "message": str(outcome),
+                    "worker_run_id": worker.get("run_id"),
+                },
+            )
+        else:
+            worker["status"] = "failed"
+            worker["last_event_at"] = utc_now()
+            worker["last_error"] = outcome
+            worker.pop("deferred_reason", None)
         changed = True
     return changed
 
@@ -9189,7 +9326,11 @@ def refresh_chair_review_state(
     now = utc_now()
 
     current_pending_approvals = pending_approval_items(safe_load_approval_state(config))
-    if str(active.get("reason") or "") != "approval_triage" and current_pending_approvals:
+    if (
+        str(active.get("reason") or "") != "approval_triage"
+        and current_pending_approvals
+        and not disk_guard_dispatch_blocked(config, state)
+    ):
         message = "Chair review preempted because pending approvals require immediate approval_triage."
         if active_worker is not None:
             terminate_worker_pid(active_worker.get("pid"))

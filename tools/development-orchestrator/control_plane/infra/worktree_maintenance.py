@@ -440,8 +440,6 @@ def _contains_nested_git_worktree_or_repo(worktree: Path, repo_root: Path) -> st
                     return "contains nested git repository or worktree"
                 info = child.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-                    if child.name == "node_modules":
-                        continue
                     pending.append(child_path)
         except OSError as exc:
             return f"nested worktree scan failed: {exc}"[:240]
@@ -1041,6 +1039,7 @@ def _archive_dirty_worktree(
         warnings.extend(path_errors)
         manifest: dict[str, Any] = {
             "worktree_path": str(worktree),
+            "head_sha": initial_fingerprint["head"].decode("ascii", errors="replace"),
             "archived_at": utc_now(),
             "copied_files": [],
             "deleted_files": sorted(confirmed_deletions),
@@ -1147,6 +1146,30 @@ def _archive_dirty_worktree(
         return None, [f"archive exception: {type(exc).__name__}: {exc}"[:240]], None
 
 
+def _worktree_head_unreachable_reason(repo_root: Path, worktree: Path) -> str | None:
+    """Return a reason when removing `worktree` could strand its HEAD commit."""
+    try:
+        head_res = _git_capture(worktree, ["--no-optional-locks", "rev-parse", "--verify", "HEAD"], timeout=30.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"cannot resolve worktree HEAD: {exc}"[:180]
+    if head_res.returncode != 0 or not (head_res.stdout or "").strip():
+        return "cannot resolve worktree HEAD"
+    head_sha = (head_res.stdout or "").strip()
+    try:
+        refs_res = _git_capture(
+            repo_root,
+            ["--no-optional-locks", "for-each-ref", "--count=1", "--contains", head_sha],
+            timeout=30.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"failed to check ref reachability for HEAD {head_sha[:12]}: {exc}"[:180]
+    if refs_res.returncode != 0:
+        return f"failed to check ref reachability for HEAD {head_sha[:12]}"
+    if not (refs_res.stdout or "").strip():
+        return f"detached HEAD commit {head_sha[:12]} is not reachable from any ref"
+    return None
+
+
 def _cleanup_registered_worktree(
     repo_root: Path,
     worktree: Path,
@@ -1155,6 +1178,7 @@ def _cleanup_registered_worktree(
     raw_path: str = "",
     config: dict[str, Any] | None = None,
     state: dict[str, Any] | None = None,
+    proc: Path = Path("/proc"),
 ) -> dict[str, Any]:
     nested_reason = _contains_nested_git_worktree_or_repo(worktree, repo_root)
     if nested_reason is not None:
@@ -1172,6 +1196,7 @@ def _cleanup_registered_worktree(
         config=config,
         state=state,
         fresh=True,
+        proc=proc,
     )
     if pre_reason is not None:
         return {
@@ -1191,6 +1216,15 @@ def _cleanup_registered_worktree(
     should_archive = bool(settings.get("archive_dirty_worktrees", True))
     allow_unarchived_force = bool(settings.get("remove_dirty_worktrees", False))
     allow_force_after_archive = bool(settings.get("force_remove_dirty_worktrees_after_archive", True))
+    if not allow_unarchived_force:
+        unreachable_reason = _worktree_head_unreachable_reason(repo_root, worktree)
+        if unreachable_reason is not None:
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": f"worktree preserved: {unreachable_reason}"[:240],
+            }
     hidden_paths, _ls_files_v_raw, hidden_err = _worktree_hidden_index_entries(worktree)
     if hidden_err is not None:
         return {
@@ -1244,6 +1278,7 @@ def _cleanup_registered_worktree(
         config=config,
         state=state,
         fresh=True,
+        proc=proc,
     )
     if post_reason is not None:
         if archive_dir is not None:
@@ -1255,6 +1290,19 @@ def _cleanup_registered_worktree(
             "warning": f"skipped protected worktree: {post_reason}",
             "error": None,
         }
+
+    # Re-check HEAD ref reachability immediately before removal.
+    if not allow_unarchived_force:
+        post_unreachable = _worktree_head_unreachable_reason(repo_root, worktree)
+        if post_unreachable is not None:
+            if archive_dir is not None:
+                shutil.rmtree(archive_dir, ignore_errors=True)
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": f"worktree preserved before removal: {post_unreachable}"[:240],
+            }
 
     # Re-check hidden index flags immediately before removal (covers clean worktrees too).
     post_hidden_paths, _post_ls_files_v_raw, post_hidden_err = _worktree_hidden_index_entries(worktree)
@@ -1377,6 +1425,7 @@ def _cleanup_registered_worker_worktrees(
     settings: dict[str, Any] | None,
     *,
     respect_retention: bool,
+    proc: Path = Path("/proc"),
 ) -> dict[str, Any]:
     try:
         repo_root = config_path(config, "status_file").parent.resolve()
@@ -1424,7 +1473,7 @@ def _cleanup_registered_worker_worktrees(
             "unlocked": 0,
             "errors": [board_err or "unreadable status_file"],
         }
-    process_texts, proc_err = _safe_process_reference_texts()
+    process_texts, proc_err = _safe_process_reference_texts(proc)
     if proc_err is not None or process_texts is None:
         return {
             "checked": 0,
@@ -1528,7 +1577,13 @@ def _cleanup_registered_worker_worktrees(
             continue
         try:
             outcome = _cleanup_registered_worktree(
-                repo_root, path, cleanup_settings, raw_path=raw_path, config=config, state=state
+                repo_root,
+                path,
+                cleanup_settings,
+                raw_path=raw_path,
+                config=config,
+                state=state,
+                proc=proc,
             )
         except Exception as exc:
             failed += 1
@@ -1577,12 +1632,15 @@ def prune_stale_worker_worktrees(
     config: dict[str, Any],
     state: dict[str, Any],
     settings: dict[str, Any] | None,
+    *,
+    proc: Path = Path("/proc"),
 ) -> dict[str, Any]:
     return _cleanup_registered_worker_worktrees(
         config,
         state,
         settings,
         respect_retention=True,
+        proc=proc,
     )
 
 
@@ -1590,18 +1648,23 @@ def release_inactive_worker_worktrees(
     config: dict[str, Any],
     state: dict[str, Any],
     settings: dict[str, Any] | None = None,
+    *,
+    proc: Path = Path("/proc"),
 ) -> dict[str, Any]:
     return _cleanup_registered_worker_worktrees(
         config,
         state,
         settings,
         respect_retention=False,
+        proc=proc,
     )
 
 
 def cleanup_inactive_worker_worktrees(
     config: dict[str, Any],
     state: dict[str, Any],
+    *,
+    proc: Path = Path("/proc"),
 ) -> bool:
     """Run inactive-worktree cleanup as throttled maintenance, not per poll."""
     settings = worktree_cleanup_settings(config)
@@ -1617,7 +1680,7 @@ def cleanup_inactive_worker_worktrees(
     maintenance["last_attempt_at"] = now.replace(microsecond=0).isoformat().replace(
         "+00:00", "Z"
     )
-    cleanup_result = release_inactive_worker_worktrees(config, state, settings)
+    cleanup_result = release_inactive_worker_worktrees(config, state, settings, proc=proc)
     maintenance["last_result"] = cleanup_result
     unlocked = int(cleanup_result.get("unlocked") or 0)
     failed = int(cleanup_result.get("failed") or 0)
