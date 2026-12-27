@@ -9,14 +9,14 @@
 ## 接收與套用
 
 - 呼叫端在租戶交易內使用接收路由已綁定的連接器。方法簽名不變。
-  `_booking_account_id` 核對連接器租戶及帳號 UUID。事件內容、producer 和外部編號都不能指定帳號。
+  `booking_account` 核對連接器租戶及帳號 UUID。事件內容、producer 和外部編號都不能指定帳號。
   現有呼叫端在 `tests/db/test_fulfillment_workflow.py` 和
   `tests/db/full_v1_booking/test_booking_operation_isolation.py`，已更新跨租戶拒絕預期。
 - 訂位根任務先以 `_assert_booking_binding` 從不可變批准重建請求，核對 manifest、雜湊、
   完成條件與 `_require_booking_source` 的庫存帳號。錯置時拋出 `WorkPhaseMismatchError`，
   不占用任何帳號的事件 ID。既有訂位沿用歷史批准查證，不重新派送。
 - `db/migrations/0005_idempotency_outbox_inbox.up.sql` 的唯一鍵依序包含 tenant_id、
-  connector_account_id、environment、producer、source_event_id。沿用 MOCK 環境和
+  connector_account_id、environment、producer、source_event_id。環境取自帳號，收件沿用
   `outbox_inbox_repository.record_inbound_event`。舊 NULL 帳號列無可靠歸屬，不回填或跨帳號取用。
   非訂位、找不到的任務及已終止的合法回調只留收件紀錄。同鍵不同內容由原 repository 隔離。
 - 僅 WAITING／UNKNOWN 可取租約。競租失敗保留 RECEIVED，重播沿用原 inbox ID。
@@ -48,3 +48,11 @@ GitHub Actions 使用隔離 PostgreSQL 16、正式 migration 與 app_role。
 [同輪驗證](https://github.com/ajoe734/travel-ai-platform/actions/runs/50163654110)
 的 migration 升降及重建、`python3 scripts/validate_repository.py`、
 `python3 -m pytest tests --ignore=tests/db -v` 均退出 0，非 DB 1571 過、307 警告。
+
+## FV1-APP-SINGLE-ENTRY v1.1 的訂位環境
+
+基線 `9252e4c3`。派送、原鍵查核、回調與完成證據共用 `booking_account`。
+依 ProviderAccount 與資料庫環境列舉，production、sandbox、test 分別記為
+PRODUCTION、SANDBOX、MOCK，亦接受已正規化的列舉。隔離 ReservationSource 明確使用 test。
+未識別環境拒絕首次派送、查核與收件。既有證據及歷史冪等鍵不重寫。
+[test_quote_refresh](../../../tests/full_v1/booking/test_quote_refresh.py) 使用替身核對三種環境與拒絕時點。

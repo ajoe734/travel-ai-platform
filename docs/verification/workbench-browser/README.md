@@ -82,7 +82,7 @@
 | --- | --- | --- | --- |
 | 1. 決策已不屬於原試算仍受理 | `refunds.bound()` 核對類型、工作、目標版本、雜湊、內容、送審角色、選項與期限。開啟、兩種決定、旅客確認與 worker 送出前都使用 | `test_refund_decision_must_still_belong_to_the_preview` 七種不符各兩個選項，14 筆失敗。工作、目標版本、角色、期限與選項不符時，同意回 `WAITING_CONSENT`，維持原條件回 `KEPT_ORIGINAL`。內容不符時同意已被 repository 拒絕，但畫面仍可決定，維持原條件會成立。類型不符時伺服器出錯 | 14 筆通過。畫面為 `CHANGED`、沒有確認、送出 409、沒有寫入 |
 | 1 的後續。已有不符的同意時，旅客仍可確認 | `refunds.approved()` 只認目前版本的批准，並核對同一組條件 | `test_traveler_cannot_continue_from_an_unrelated_approval` 3 筆失敗，旅客收到 `ACCEPTED` | 3 筆通過，旅客為 409，沒有退款。測試另確認售後服務對同一筆也拒絕 |
-| 2. 等鎖跨過期限仍受理 | `decisions.view()` 先核對內容再取時間。`refunds.merchant()` 兩個選項寫入後都再核對期限，逾期整筆回滾 | `test_refund_deadline_reached_while_waiting_for_a_lock_is_refused` 5 筆中 4 筆失敗。等預算鎖時維持原條件成立，開啟畫面仍給確認。等決策列的鎖時兩個選項都成立 | 5 筆通過，都是 409、沒有寫入，重讀為 `EXPIRED` |
+| 2. 等鎖跨過期限仍受理 | `decisions.view()` 先核對內容再取時間。`refunds.merchant()`（現行由 `services/application/refunds.py:Refunds.__call__` 經 `_Review.merchant()` 承接）兩個選項寫入後都再核對期限，逾期整筆回滾 | `test_refund_deadline_reached_while_waiting_for_a_lock_is_refused` 5 筆中 4 筆失敗。等預算鎖時維持原條件成立，開啟畫面仍給確認。等決策列的鎖時兩個選項都成立 | 5 筆通過，都是 409、沒有寫入，重讀為 `EXPIRED` |
 | 3. 沒有顯示需裁量額 | `decisions.content()` 回傳 `discretionary` 並寫進原因，畫面另列「需裁量額」。退款回應缺少這一欄時不提供決定 | `test_pending_list_and_card_show_reason_evidence_impact_amount_and_deadline[refund]`、`test_refund_reason_comes_from_the_reviewed_policy_result` 4 筆與 Node 1 筆失敗 | 全部通過。總額 3600、需裁量 2600 分開顯示，也涵蓋超出預算、兩個限制都超出與政策矛盾 |
 
 - 對照組在兩版都通過：內容完全相同的第二版決策可以照常決定（2 筆），等預算鎖後同意在舊版已會拒絕（1 筆）。

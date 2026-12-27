@@ -597,24 +597,98 @@ def _production_account(connector):
     return isinstance(environment, str) and environment.upper() == "PRODUCTION"
 
 
-def create_application(*, sessions, repository, connector, threads, source_reader=None, ai_owner=None):
-    """正式組裝不載入 dev bootstrap、合成帳號或離線 provider。"""
+def create_application(*, sessions, repository, connector, threads, source_reader=None, ai_owner=None,
+                       organization_id=None, onboarding=None, onboarding_dispatcher=None,
+                       environment="PRODUCTION",
+                       traveler_binding=None, mock_traveler_authorization=None,
+                       booking_source=None, refund_source=None, reporting=None,
+                       booking=None, refunds=None, journey=None, inbound_event=None):
+    """沿用同一應用入口。預設要求受管登入，只有明確的隔離環境才能載入合成依賴。"""
+    from collections.abc import Mapping
+    from datetime import datetime
+    from functools import partial
     from services.workbench.service import WorkbenchService
     from services.workbench.repository import PostgresWorkbenchRepository
-    if (isinstance(sessions, StaticSessionResolver) or not callable(getattr(sessions, "resolve", None))
-            or threads.environment != "PRODUCTION" or not callable(threads.authorize)
-            or not callable(threads.provider_allowed) or not isinstance(repository, PostgresWorkbenchRepository)
-            or not repository._actor_id or not connector or not _production_account(connector)):
+    from .booking import Booking
+    from .refunds import Refunds
+    from .store import StoreServices, read_notifications
+    from .traveler import TravelerWork, project_work
+
+    if (not isinstance(repository, PostgresWorkbenchRepository) or not repository._actor_id
+            or not connector or not callable(getattr(sessions, "resolve", None))):
         raise ValueError("需要正式登入與對話授權")
+    if environment == "MOCK":
+        import os
+        from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
+        from .__main__ import require_non_production_environment
+
+        require_non_production_environment(os.environ, environment=environment, provider_mode="offline",
+                                           bind_host="127.0.0.1")
+        if (not isinstance(sessions, StaticSessionResolver) or not isinstance(connector, OtaDelayedPublicationMock)
+                or _production_account(connector)
+                or (threads is not None and getattr(threads, "environment", None) != "MOCK")):
+            raise ValueError("隔離組裝需要合成登入與測試依賴")
+    elif (environment != "PRODUCTION" or isinstance(sessions, StaticSessionResolver)
+          or not _production_account(connector) or getattr(threads, "environment", None) != "PRODUCTION"
+          or not callable(getattr(threads, "authorize", None)) or not callable(getattr(threads, "provider_allowed", None))
+          or any(dep is not None for dep in (journey, booking, refunds, inbound_event, mock_traveler_authorization))):
+        raise ValueError("需要正式登入與對話授權")
+
+    if booking_source is not None or refund_source is not None:
+        if (not callable(traveler_binding) or not threads or not callable(threads.authorize)
+                or any(dep is not None for dep in (journey, booking, refunds, mock_traveler_authorization))):
+            raise ValueError("訂退需要受管來源、對話與逐次核對的旅客目錄")
+        if booking_source is not None:
+            booking = Booking(repository, threads, booking_source, partial(traveler_binding, purpose="BOOK"))
+        if refund_source is not None:
+            refunds = Refunds(repository, threads, refund_source, partial(traveler_binding, purpose="REFUND"))
+    traveler_capabilities = {"traveler:work:read"}
+    if booking is not None:
+        traveler_capabilities.add("traveler:booking:confirm")
+    if refunds is not None:
+        traveler_capabilities.add("traveler:refund:confirm")
+
+    traveler_work = None
+    if traveler_binding is not None:
+        if not callable(traveler_binding) or mock_traveler_authorization is not None:
+            raise ValueError("旅客工作需要單一授權目錄")
+        traveler_work = TravelerWork(repository, partial(traveler_binding, purpose="traveler:work:read"), environment)
+    elif mock_traveler_authorization is not None:
+        if not callable(mock_traveler_authorization):
+            raise ValueError("隔離旅客授權必須可查核")
+        traveler_work = partial(project_work, repository, mock_traveler_authorization)
+
+    store = None
+    if any(item is not None for item in (onboarding, onboarding_dispatcher, organization_id, reporting)):
+        if not organization_id:
+            raise ValueError("導入需要組織與導入服務")
+        store = StoreServices(repository, organization_id, onboarding, reporting,
+                              environment=environment, source_dispatcher=onboarding_dispatcher)
 
     class BoundSessions:
         def resolve(self, authorization):
             context = sessions.resolve(authorization)
             if context is None:
                 return None
-            if context.actor["actor_id"] != repository._actor_id or "journeys:offline" in context.capabilities:
+            if context.expires_at is not None:
+                try:
+                    if _time(context.expires_at) <= datetime.now(timezone.utc):
+                        return None
+                except (TypeError, ValueError):
+                    return None
+            if context.subject_kind == "TRAVELER":
+                # 旅客不能借用據點成員的操作權。投影逐次以當前 session 查核工作和原單。
+                if (traveler_binding is None or not context.session_id or context.actor["actor_kind"] != "CUSTOMER"
+                        or not context.capabilities or not context.capabilities <= traveler_capabilities):
+                    raise PermissionError
+            elif context.actor["actor_id"] != repository._actor_id or "journeys:offline" in context.capabilities:
                 raise PermissionError
             return context
 
-    return Application(sessions=BoundSessions(), workbench=WorkbenchService(repository, connector),
-                       threads=threads, source_reader=source_reader, ai_owner=ai_owner)
+    return Application(sessions=BoundSessions() if environment == "PRODUCTION" else sessions,
+                       workbench=WorkbenchService(repository, connector), threads=threads,
+                       source_reader=source_reader, ai_owner=ai_owner,
+                       onboarding_command=store.onboard if store else None,
+                       traveler_work=traveler_work, booking=booking, refunds=refunds, journey=journey,
+                       store=store, store_view=store.view if store else None,
+                       inbound_event=inbound_event, notification_center=partial(read_notifications, repository))

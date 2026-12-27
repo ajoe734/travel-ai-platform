@@ -7,10 +7,9 @@ from services.insights.workflow import review_improvement_effect
 from connectors.idempotency import request_hash
 from services.fulfillment.service import FulfillmentService
 from services.fulfillment.quote_availability import Unavailable
-from services.workbench.errors import WorkNotFoundError
-from . import channels, packages
-from .http import InvalidApplicationRequest
-from .offers import KINDS, inquire, offers
+from services.workbench.errors import VersionConflictError, WorkNotFoundError
+from .http import InvalidApplicationRequest, _HttpError
+from .offers import KINDS, inquire, offers, refresh
 
 
 def trace(conn, tenant, work_id):
@@ -104,8 +103,8 @@ def trace(conn, tenant, work_id):
 
 
 class Journey:
-    def __init__(self, repository, store, currency, customer):
-        self.repository, self.store, self.currency, self.customer = repository, store, currency, customer
+    def __init__(self, repository, store):
+        self.repository, self.store = repository, store
 
     def overview(self, context):
         # 合作渠道僅能讀取工作識別與狀態，不能從列表取得商家決策或內部證據。
@@ -137,59 +136,137 @@ class Journey:
                 return dict(trace(conn, tenant, work_id), synthetic_intake=work_id == self.store["work"])
             if work_id != self.store["work"]:
                 raise WorkNotFoundError("非合成行程")
-            if action in ("book", "inquire"):
-                if set(body) != {"requirements", "party_size"} or body["requirements"] not in (*KINDS, "agency"):
-                    raise InvalidApplicationRequest("需要指定方案及人數")
-                kind, party = body["requirements"], body["party_size"]
-                if type(party) is not int or not 1 <= party <= 100:
-                    raise InvalidApplicationRequest("人數必須為 1 至 100")
-            row = conn.execute("""SELECT c.id,c.owner_revision,c.demand_revision,clock_timestamp() FROM work w
-                                  JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
-                                  WHERE w.tenant_id=%s AND w.id=%s AND c.id=%s AND c.status='OPEN'
-                                  AND w.status='RUNNING' FOR UPDATE OF c""",
-                               (tenant, work_id, self.store["case"])).fetchone()
-            if not row:
-                raise WorkNotFoundError("無可接續案件")
-            case, revision, demand_revision, now = row
-            if action == "inquire":
-                return inquire(self.store, now, self.currency, kind, party)
-            if not key.strip() or len(key) > 128:
-                raise InvalidApplicationRequest("寫入需要 Idempotency-Key")
-            binding = (tenant, actor, "dev.journey." + action, key)
-            digest = request_hash(dict(work_id=work_id, body=body))
-            prior = conn.execute("""SELECT request_hash,response_snapshot FROM idempotency_key_record
-                                    WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s""",
-                                 binding).fetchone()
+            if action not in {"call", "end", "text", "complain"}:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
+            _, _, _, _, now = _open(conn, tenant, work_id, self.store["case"])
+            binding, digest, prior = _request(conn, tenant, actor, "dev.journey." + action, work_id, body, key)
             if prior:
-                if prior[0] != digest:
-                    raise InvalidApplicationRequest("同一請求識別內容不一致")
-                return prior[1]
-            if action == "refund":
-                from .refunds import preview
-                receipt = preview(conn, self.store, actor, body)
-            else:
-                receipt = channels.apply(conn, self.store, context, action, body, key, now)
-            if action == "book" and kind == "agency":
-                if inquire(self.store, now, self.currency, kind, party)["status"] != "QUOTED":
-                    raise InvalidApplicationRequest("組合無法報價")
-                receipt = packages.enqueue(conn, self.store, self.customer, party, now, demand_revision)
-            elif action == "book":
-                catalog, _, expiry = offers(self.store, now, self.currency)
-                try:
-                    result = FulfillmentService(None, catalog=catalog).accept_order(
-                        conn, tenant_id=tenant, case_id=str(case), product_id=kind, party_size=party,
-                        principal=dict(self.customer), decision_expires_at=expiry, now=now.isoformat(),
-                        expected_owner_revision=revision, expected_demand_revision=demand_revision)
-                except Unavailable as exc:
-                    raise InvalidApplicationRequest(str(exc)) from exc
-                receipt = dict(work_id=str(result["work"]["id"]), status=result["work"]["status"],
-                               order_id=str(result["order"]["id"]), decision_id=result["decision_id"],
-                               quote_id=str(result["quote"]["id"]))
-                billing_repository.record_order_attribution(
-                    conn, tenant_id=tenant, order_id=receipt["order_id"], attribution_kind="DIRECT_CUSTOMER",
-                    source_channel="DIRECT", source_customer_ref=self.customer["actor_id"],
-                    evidence={"case_id": str(case), "quote_id": receipt["quote_id"]}, attributed_at=now.isoformat())
-            conn.execute("""INSERT INTO idempotency_key_record
-                            (tenant_id,actor_id,operation,idempotency_key,request_hash,response_snapshot)
-                            VALUES (%s,%s,%s,%s,%s,%s)""", (*binding, digest, json.dumps(receipt)))
-            return receipt
+                return prior
+            from .channels import apply
+            receipt = apply(conn, self.store, context, action, body, key, now)
+            return _save(conn, binding, digest, receipt)
+
+
+def _open(conn, tenant, work, case=None):
+    row = conn.execute("""SELECT c.id::text,c.owner_revision,c.demand_revision,w.principal,clock_timestamp()
+        FROM work w JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
+        WHERE w.tenant_id=%s AND w.id=%s AND c.status='OPEN' AND w.status='RUNNING'
+        FOR UPDATE OF c,w""", (tenant, work)).fetchone()
+    if not row or (case is not None and case != row[0]):
+        raise WorkNotFoundError("無可接續案件")
+    return row
+
+
+def _request(conn, tenant, actor, operation, work, body, key):
+    if not key.strip() or len(key) > 128:
+        raise InvalidApplicationRequest("寫入需要 Idempotency-Key")
+    binding = tenant, actor, operation, key
+    digest = request_hash(dict(work_id=work, body=body))
+    # 同一請求鍵可能同時指向兩個不同案件，案件列鎖本身無法排除此競爭。
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("journey:" + request_hash(binding),))
+    prior = conn.execute("""SELECT request_hash,response_snapshot FROM idempotency_key_record
+        WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s""", binding).fetchone()
+    if prior and prior[0] != digest:
+        raise InvalidApplicationRequest("同一請求識別內容不一致")
+    return binding, digest, prior and prior[1]
+
+
+def _save(conn, binding, digest, receipt):
+    conn.execute("""INSERT INTO idempotency_key_record
+        (tenant_id,actor_id,operation,idempotency_key,request_hash,response_snapshot)
+        VALUES (%s,%s,%s,%s,%s,%s)""", (*binding, digest, json.dumps(receipt)))
+    return receipt
+
+
+def intake(booking, context, work, action, body, key):
+    tenant, actor, store = context.tenant_id, context.actor["actor_id"], booking.store
+    if (action not in ("book", "inquire") or set(body) != {"requirements", "party_size"}
+            or not isinstance(body["requirements"], str) or not body["requirements"].strip()
+            or len(body["requirements"]) > 128):
+        raise InvalidApplicationRequest("需要指定方案及人數")
+    product, party = body["requirements"], body["party_size"]
+    if type(party) is not int or not 1 <= party <= 100:
+        raise InvalidApplicationRequest("人數必須為 1 至 100")
+    if store and product not in (*KINDS, "agency"):
+        raise InvalidApplicationRequest("需要指定方案及人數")
+    if not store and product == "agency":
+        raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "須使用已指派的確切方案")
+    if store and work != store["work"]:
+        raise WorkNotFoundError("非合成行程")
+
+    def current(conn):
+        booking.authorize(conn, context, work, action)
+        case, owner, demand, principal, now = _open(conn, tenant, work, store and store["case"])
+        if store:
+            from .runtime import TRAVELER, require_traveler
+            require_traveler(conn, store, work)
+            principal = TRAVELER
+        return (case, owner, demand, principal), now
+
+    def resolve(conn):
+        route = booking.route(conn, context, work, action, product, party)
+        channel = booking.link(conn, context, route.binding, action, work, case, principal, work)
+        if route.attribution_kind not in {"DIRECT_CUSTOMER", "CHANNEL_CUSTOMER", "ORIGINAL_CUSTOMER"}:
+            raise PermissionError
+        return route, channel
+
+    def verify(conn):
+        if current(conn)[0] != original:
+            raise VersionConflictError("案件已改變，須重新詢價")
+        return resolve(conn)[0]
+
+    def request(conn):
+        if action == "book":
+            operation = "dev.journey.book" if store else "journey.book"
+            return _request(conn, tenant, actor, operation, work, body, key)
+        return None, None, None
+
+    def submit(conn, now, catalog, requirements, deadline, attribution, channel, binding, digest):
+        board = inquire(catalog, tenant, requirements, party, now.isoformat(), deadline)
+        if action == "inquire":
+            return board
+        if board["status"] != "QUOTED":
+            raise InvalidApplicationRequest("無法依指定來源報價")
+        if product == "agency":
+            from .packages import enqueue
+            receipt = enqueue(conn, store, principal, party, now, demand)
+        else:
+            result = FulfillmentService(None, catalog=catalog).accept_order(
+                conn, tenant_id=tenant, case_id=case, product_id=product, party_size=party,
+                principal=dict(principal), decision_expires_at=board["expires_at"], now=now.isoformat(),
+                expected_owner_revision=owner, expected_demand_revision=demand)
+            receipt = dict(work_id=str(result["work"]["id"]), status=result["work"]["status"],
+                           order_id=str(result["order"]["id"]), decision_id=result["decision_id"],
+                           quote_id=str(result["quote"]["id"]))
+            billing_repository.record_order_attribution(
+                conn, tenant_id=tenant, order_id=receipt["order_id"], attribution_kind=attribution,
+                source_channel=channel, source_customer_ref=principal["actor_id"],
+                evidence={"case_id": case, "quote_id": receipt["quote_id"]}, attributed_at=now.isoformat())
+        return _save(conn, binding, digest, receipt)
+
+    with booking.repository.short_tx(tenant) as conn:
+        original, now = current(conn)
+        case, owner, demand, principal = original
+        if not store:
+            route, channel = resolve(conn)
+        binding, digest, prior = request(conn)
+        if prior:
+            return prior
+        if store:
+            catalog, requirements, deadline = offers(store, now, booking.source.currency)
+            selected = requirements if product == "agency" else {product: requirements[product]}
+            return submit(conn, now, catalog, selected, deadline, "DIRECT_CUSTOMER", "DIRECT", binding, digest)
+
+    try:
+        catalog, before = refresh(booking.repository, tenant, route, verify)
+        with booking.repository.short_tx(tenant) as conn:
+            if verify(conn).snapshot(tenant) != before:
+                raise VersionConflictError("來源已改變，須重新詢價")
+            binding, digest, prior = request(conn)
+            if prior:
+                return prior
+            now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+            return submit(conn, now, catalog, {product: route.requirement}, route.request.decision_expiry,
+                          route.attribution_kind, channel, binding, digest)
+    except Unavailable as exc:
+        raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "指定來源暫時無法報價") from exc

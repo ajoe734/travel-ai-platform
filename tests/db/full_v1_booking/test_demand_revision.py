@@ -75,6 +75,8 @@ class Shop:
         return result
 
     def dispatch(self):
+        if hasattr(self.application._booking, "dispatch"):
+            return self.application._booking.dispatch(self.tenant)
         return booking.dispatch(self.url, self.store)
 
     def supplier_writes(self):
