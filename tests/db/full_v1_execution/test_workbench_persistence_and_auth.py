@@ -178,6 +178,7 @@ def test_workbench_restart_persistence_fv1_auth_and_io_outside_tx(
         tasks = execution_repository.list_tasks_for_work(check_conn, tenant_id=tenant_a, work_id=work["id"])
         group_task = next(t for t in tasks if t["kind"] == "GROUP")
         assert group_task["request_hash"] == canonical_json.payload_hash(group_task["request_snapshot"])
+        assert group_task["request_hash"] == persisted_decision["payload_hash"]
         assert group_task["authorization_use_id"] is not None
         for child in (t for t in tasks if t["kind"] == "ACTION"):
             assert child["request_hash"] == canonical_json.payload_hash(child["request_snapshot"])
