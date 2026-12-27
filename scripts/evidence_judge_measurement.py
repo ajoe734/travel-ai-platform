@@ -406,14 +406,17 @@ class Replay:
 
 def matches_exchange(case: Mapping[str, Any], row: Mapping[str, Any], judge: Callable[..., Any],
                      apply: Callable[..., dict[str, Any]]) -> bool:
-    """以產生該結果的判定器重放保存的回應。送出的請求與得到的結果都須與紀錄相同。"""
+    """以產生該結果的判定器與固定的量測模型重放保存的回應。送出的請求與得到的結果都須與紀錄相同。"""
+    model = live.load_json(MODEL_PATH)["alias"]
+    if any(exchange["request"]["model"] != model for exchange in row["exchanges"]):
+        return False  # 逾時或失敗的請求也須送往固定的模型
     if row["outcome"] not in (*ANSWERED, "invalid_output"):
         return True  # 沒有完整的回應可以重放，另由其他檢查列為未通過
     if len(row["exchanges"]) != 1 or row["exchanges"][0]["http_status"] != 200:
         return False
     exchange, = row["exchanges"]
     client = Replay(exchange)
-    again = judge_case(judge(client, exchange["request"]["model"], 60.0), case, Exchanges(), apply)
+    again = judge_case(judge(client, model, 60.0), case, Exchanges(), apply)
     return client.sent == exchange["request"] and all(
         again[key] == row[key] for key in ("outcome", "status", "model_status", "supports"))
 
@@ -535,6 +538,29 @@ def run_probe(client: Any, judge: Callable[..., Any], model: str, exchanges: Exc
 # --- 子命令 -------------------------------------------------------------------
 
 
+def pinned_header(paths: Sequence[Path]) -> dict[str, Any]:
+    """附件表頭中由固定檔與題目決定的欄位。量測時寫入，重算時核對。"""
+    model = live.load_json(MODEL_PATH)
+    return {
+        "sdk": {item["name"]: item["version"] for item in model["sdk"]["packages"] if item["name"] == "openai"},
+        "model": model["alias"], **{key: model["measurement"][key] for key in ("timeout_seconds", "budget_seconds")},
+        "inputs_sha256": {path.name: sha256(path.read_bytes()).hexdigest() for path in (*paths, MODEL_PATH)},
+    }
+
+
+def comparison_inputs(comparison: str) -> list[Path]:
+    return [PAIRED_PATH, HOLDOUT_PATH] if comparison == "holdout" else [CASES_PATH, USED_PATH]
+
+
+LIVE_INPUTS = (live.CORPUS_PATH, live.ANNOTATIONS_PATH, CASES_PATH, ROOT / JUDGE_SOURCE, ROOT / KNOWLEDGE_SOURCE)
+
+
+def check_header(data: Mapping[str, Any], paths: Sequence[Path]) -> None:
+    wrong = [key for key, value in pinned_header(paths).items() if data.get(key) != value]
+    if wrong:
+        raise live.MeasurementError(f"附件表頭與固定設定不符: {wrong}")
+
+
 def _judge(model: Mapping[str, Any], exchanges: Exchanges) -> tuple[Any, EvidenceJudge]:
     client = build_client(exchanges)
     return client, EvidenceJudge(client, model["alias"], model["measurement"]["timeout_seconds"])
@@ -640,11 +666,8 @@ def command_judge(state: live.State, args: argparse.Namespace) -> int:
     cases = load_cases(state.evidence, os.environ["MEASUREMENT_RUN_ID"])
     header = {
         "scope": SCOPE_NOTE, "run_id": os.environ["MEASUREMENT_RUN_ID"], "started_at": datetime.now(timezone.utc).isoformat(),
-        "commit_sha": os.environ.get("GITHUB_SHA"), "sdk": {"openai": metadata.version("openai")},
-        "model": model["alias"], **{key: model["measurement"][key] for key in ("timeout_seconds", "budget_seconds")},
-        "inputs_sha256": {path.name: sha256(path.read_bytes()).hexdigest() for path in (
-            live.CORPUS_PATH, live.ANNOTATIONS_PATH, CASES_PATH, MODEL_PATH,
-            ROOT / JUDGE_SOURCE, ROOT / KNOWLEDGE_SOURCE)},
+        "commit_sha": os.environ.get("GITHUB_SHA"), **pinned_header(LIVE_INPUTS),
+        "sdk": {"openai": metadata.version("openai")},
     }
 
     def save(rows: list[dict[str, Any]]) -> None:
@@ -703,7 +726,6 @@ def command_compare(state: live.State, args: argparse.Namespace) -> int:
     model, exchanges = live.load_json(MODEL_PATH), Exchanges()
     client, limits = build_client(exchanges), model["measurement"]
     cases = comparison_cases(args.cases)
-    inputs = [PAIRED_PATH, HOLDOUT_PATH] if args.cases == "holdout" else [CASES_PATH, USED_PATH]
     probe = run_probe(client, judges[0][1](client, model["alias"], limits["timeout_seconds"]), model["alias"], exchanges,
                       probe_cases()[:2], judges[0][2])
     state.write("judge-probe.json", probe)
@@ -714,10 +736,7 @@ def command_compare(state: live.State, args: argparse.Namespace) -> int:
     header = {
         "scope": SCOPE_NOTE, "comparison": args.cases, "run_id": os.environ["MEASUREMENT_RUN_ID"],
         "started_at": datetime.now(timezone.utc).isoformat(), "commit_sha": os.environ.get("GITHUB_SHA"),
-        "sdk": {"openai": metadata.version("openai")}, "model": model["alias"],
-        **{key: limits[key] for key in ("timeout_seconds", "budget_seconds")},
-        "inputs_sha256": {path.name: sha256(path.read_bytes()).hexdigest()
-                          for path in (*inputs, MODEL_PATH)},
+        **pinned_header(comparison_inputs(args.cases)), "sdk": {"openai": metadata.version("openai")},
     }
     end = time.monotonic() + limits["budget_seconds"]
     for revision, judge, apply, digests in judges:
@@ -752,16 +771,18 @@ def summarize_comparison(report: Mapping[str, Any]) -> int:
 
 
 def command_score(state: live.State, args: argparse.Namespace) -> int:
-    """離線重算。與附件內的報告不同時失敗。"""
+    """離線重算。表頭與固定設定不符，或與附件內的報告不同時失敗。"""
     comparison = state.evidence / "judge-comparison.json"
     if comparison.exists():
         data = live.load_json(comparison)
+        check_header(data, comparison_inputs(data["comparison"]))
         judges = {item["revision"]: load_revision(item["revision"], state.root / "judge-revisions")[:2]
                   for item in data["versions"]}
         report, name = compare_report(data["comparison"], data["versions"], judges), "judge-comparison-report.json"
     else:
-        rows = live.load_json(state.evidence / "judge-results.json")["rows"]
-        report, name = build_report(load_cases(state.evidence), rows), "judge-report.json"
+        data = live.load_json(state.evidence / "judge-results.json")
+        check_header(data, LIVE_INPUTS)
+        report, name = build_report(load_cases(state.evidence), data["rows"]), "judge-report.json"
     same = report == live.load_json(state.evidence / name)
     print(f"與附件報告{'相同' if same else '不同'}", flush=True)
     return (summarize_comparison if comparison.exists() else summarize)(report) or int(not same)

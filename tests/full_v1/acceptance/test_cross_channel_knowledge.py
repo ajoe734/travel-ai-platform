@@ -54,10 +54,10 @@ def accept_all(_query, result, *, deadline=None):
 
 def judge_output(status, supports, texts):
     """正式判定器輸出格式的合成回應。列出的片段以全文為事實，矛盾時各片段的答案不同。"""
-    reviews = {str(n): dict(fact=text, answer=f"答案 {n}" if status == "CONFLICT" else "答案") if n in supports
+    reviews = {str(n): dict(fact=text, answer=f"答案 {n}" if status == "CONFLICT" else "答案") if n in (supports or ())
                else dict(fact="", answer="") for n, text in enumerate(texts, 1)}
     return dict(reviews=reviews, verdict=dict(status=status, **(
-        dict(supports=list(supports)) if status in ("FOUND", "CONFLICT") else {})))
+        dict(supports=list(supports)) if status in ("FOUND", "CONFLICT") and supports is not None else {})))
 
 
 def _for_tenant(value, tenant_id):

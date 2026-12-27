@@ -11,9 +11,11 @@ import pytest
 from scripts import evidence_judge_measurement as measurement
 from scripts import ragflow_live_measurement as live
 from services.source_context.evidence_judge import EvidenceJudge
+from tests.full_v1.acceptance.test_cross_channel_knowledge import judge_output
 
 RUN_ID = "gh-1-1"
 CURRENT = (EvidenceJudge, measurement._apply_verdict)
+MODEL = live.load_json(measurement.MODEL_PATH)["alias"]
 WORKFLOW = live.ROOT / ".github/workflows/ragflow-isolated-measurement.yml"
 
 
@@ -53,12 +55,15 @@ class FakeModel:
         answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
         # 限制輸出的伺服器只能回傳該版 schema 允許的欄位，舊協定的 CONFLICT 因此沒有序號。
         if (isinstance(answer, dict) and answer["status"] == "CONFLICT"
-                and Draft202012Validator(body["text"]["format"]["schema"]).is_valid({"verdict": {"status": "CONFLICT"}})):
+                and Draft202012Validator(body["text"]["format"]["schema"]["properties"]["verdict"]).is_valid(
+                    {"status": "CONFLICT"})):
             answer = {"status": "CONFLICT"}
         self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
         if isinstance(answer, Exception):
             raise answer
-        status, text = answer if isinstance(answer, tuple) else ("completed", json.dumps({"verdict": answer}))
+        status, text = answer if isinstance(answer, tuple) else (
+            "completed", json.dumps(judge_output(answer["status"], answer.get("supports"),
+                                                 [item["text"] for item in sent["passages"]])))
         payload = {"status": status, "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}
         self.exchanges.response(SimpleNamespace(read=lambda: None, status_code=200, text=json.dumps(payload)))
         return SimpleNamespace(status=status, output_text=text)
@@ -66,7 +71,7 @@ class FakeModel:
 
 def judged(cases, answers=None, *, budget=1000.0):
     model = FakeModel(cases, answers)
-    return measurement.judge_all(EvidenceJudge(model, "fake", 5.0), cases, model.exchanges, budget, lambda rows: None)
+    return measurement.judge_all(EvidenceJudge(model, MODEL, 5.0), cases, model.exchanges, budget, lambda rows: None)
 
 
 @pytest.fixture
@@ -359,7 +364,7 @@ def test_budget_leaves_the_rest_not_executed(cases, monkeypatch):
     clock = [0.0]
     monkeypatch.setattr("time.monotonic", lambda: clock[0])
     model = FakeModel(cases)
-    judge = EvidenceJudge(model, "fake", 5.0)
+    judge = EvidenceJudge(model, MODEL, 5.0)
 
     def slow(*args, **kwargs):
         clock[0] += 3.0
@@ -408,7 +413,12 @@ def _change_status(row):
 
 
 def _change_response(row):
-    row["exchanges"][0]["response"]["output"][0]["content"][0]["text"] = '{"verdict":{"status":"UNKNOWN"}}'
+    row["exchanges"][0]["response"]["output"][0]["content"][0]["text"] = json.dumps(
+        judge_output("UNKNOWN", (), ["片段"] * 3))
+
+
+def _change_model(row):
+    row["exchanges"][0]["request"]["model"] = "different-model"
 
 
 def _change_supports(row):
@@ -432,7 +442,7 @@ def _change_request(row):
 
 @pytest.mark.parametrize("change", [
     _change_status, _change_supports, _hide_valid_answer, _change_response, _change_request, _change_instructions,
-    lambda row: row["exchanges"].clear(),
+    _change_model, lambda row: row["exchanges"].clear(),
     lambda row: row["exchanges"].append(row["exchanges"][0]), lambda row: row["exchanges"][0].update(http_status=500)])
 def test_results_must_match_the_recorded_exchange(cases, change):
     rows = judged(cases)
@@ -440,9 +450,17 @@ def test_results_must_match_the_recorded_exchange(cases, change):
     assert "results_match_exchanges" in failed(measurement.build_report(cases, rows))
 
 
+@pytest.mark.parametrize("answer", [APITimeoutError("timed out"), APIError("500")])
+def test_failed_requests_must_also_use_the_pinned_model(cases, answer):
+    rows = judged(cases, {"zh-ans-01": answer})
+    assert "results_match_exchanges" not in failed(measurement.build_report(cases, rows))
+    _change_model(next(row for row in rows if row["case_id"] == "zh-ans-01"))
+    assert "results_match_exchanges" in failed(measurement.build_report(cases, rows))
+
+
 def test_each_case_is_sent_once_by_the_official_judge(cases):
     model = FakeModel(cases)
-    rows = measurement.judge_all(EvidenceJudge(model, "fake", 5.0), cases, model.exchanges, 1000.0, lambda rows: None)
+    rows = measurement.judge_all(EvidenceJudge(model, MODEL, 5.0), cases, model.exchanges, 1000.0, lambda rows: None)
     assert len(model.options) == len(cases) == 86 and all(item["max_retries"] == 0 for item in model.options)
     request = rows[0]["exchanges"][0]["request"]
     assert request["text"]["format"]["strict"] is True and request["store"] is False
@@ -453,7 +471,8 @@ def test_report_can_be_recomputed_from_the_evidence(tmp_path, inputs, cases, mon
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     rows = judged(cases)
-    for name, value in (("observations", observations), ("retrieval-hits", hits), ("judge-results", {"rows": rows}),
+    for name, value in (("observations", observations), ("retrieval-hits", hits),
+                        ("judge-results", {**measurement.pinned_header(measurement.LIVE_INPUTS), "rows": rows}),
                         ("judge-report", measurement.build_report(cases, rows))):
         (evidence / f"{name}.json").write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
     command = ["score", "--state-dir", str(tmp_path / "state"), "--evidence-dir", str(evidence)]
@@ -526,7 +545,7 @@ def runner(tmp_path, monkeypatch):
     monkeypatch.setenv("MEASUREMENT_RUN_ID", RUN_ID)
     monkeypatch.setattr(live, "require_hosted_runner", lambda: None)
     monkeypatch.setattr(measurement, "run_probe", lambda *_: {"result": "passed", "checks": {}})
-    monkeypatch.setattr(measurement.metadata, "version", lambda name: "0")
+    monkeypatch.setattr(measurement.metadata, "version", measurement.pinned_header(())["sdk"].__getitem__)
     monkeypatch.setattr(measurement.subprocess, "run", git)
     return SimpleNamespace(run=run, shown=shown, changed=changed, evidence=tmp_path / "e",
                            score=lambda: measurement.main(["score", "--state-dir", str(tmp_path / "s"),
@@ -546,6 +565,23 @@ def test_compare_runs_each_revision_and_can_be_recomputed(runner):
     data["versions"][1]["rows"][0]["status"] = "UNKNOWN"
     (runner.evidence / "judge-comparison.json").write_text(json.dumps(data), encoding="utf-8")
     assert runner.score() == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda data: data.update(model="different-model"), lambda data: data.pop("model"),
+    lambda data: data.update(timeout_seconds=1), lambda data: data["sdk"].update(openai="0"),
+    lambda data: data["inputs_sha256"].update({measurement.MODEL_PATH.name: "0" * 64}),
+    lambda data: _change_model(data["versions"][0]["rows"][0])])
+def test_recomputing_requires_the_pinned_model(runner, capsys, change):
+    """只換模型時，其餘內容與報告都相同，重算仍須失敗。"""
+    assert runner.run("tuning", OTHER) == 0 and runner.score() == 0
+    data = live.load_json(runner.evidence / "judge-comparison.json")
+    change(data)
+    (runner.evidence / "judge-comparison.json").write_text(json.dumps(data), encoding="utf-8")
+    capsys.readouterr()
+    assert runner.score() == 1
+    shown = capsys.readouterr()
+    assert "附件表頭" in shown.err or "results_match_exchanges" in shown.out
 
 
 def test_each_revision_is_checked_by_its_own_protocol(runner):
