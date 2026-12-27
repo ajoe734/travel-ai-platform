@@ -658,8 +658,31 @@ class Pair(NamedTuple):
     name: str
     path: str
 
+class Source:
+    def __call__(self):
+        return os.environ["GUIDE"]
+
+    def __getitem__(self, name):
+        return os.environ[name]
+
+    def __iter__(self):
+        yield os.environ["GUIDE"]
+
+    def __str__(self):
+        return os.environ["GUIDE"]
+
+    def __enter__(self):
+        return os.environ["GUIDE"]
+
+    def __exit__(self, *error):
+        pass
+
 DEFAULT = os.environ.get("GUIDE", "")
-TABLE = {"read": read}
+TABLE = {"read": read, "guide": guide}
+LATER = None
+
+def later():
+    return open(LATER).read()
 """
 HIDDEN = {}  # {寫法: (編號, 變更檔)}，由 hidden_cases 登記
 
@@ -1029,6 +1052,21 @@ def test_file_name_put_together_from_parts_selects_the_reader(hidden, body):
     'assert (lambda path=str(os.environ["GUIDE"]): open(path).read())()SAYS',
     'assert [read(os.environ["GUIDE"]) for read in (lambda path: open(path).read(),)][0]SAYS',
     'from types import SimpleNamespace; n = SimpleNamespace(path=os.environ["GUIDE"]); assert open(n.path).read()SAYS',
+    'import reads; name = reads.guide; assert open(name()).read()SAYS',
+    'import reads; assert open(reads.TABLE["guide"]()).read()SAYS',
+    'import reads; assert open(getattr(reads, "guide")()).read()SAYS',
+    'import reads; assert open(reads.Source()()).read()SAYS',
+    'import reads; assert open(reads.Source()["GUIDE"]).read()SAYS',
+    'import reads; assert [open(name).read() for name in reads.Source()][0]SAYS',
+    'import reads; assert open(str(reads.Source())).read()SAYS',
+    'import reads\n    with reads.Source() as name: assert open(name).read()SAYS',
+    'import reads; reads.LATER = os.environ["GUIDE"]; assert reads.later()SAYS',
+    'import reads; setattr(reads, "LATER", os.environ["GUIDE"]); assert reads.later()SAYS',
+    'import queue; q = queue.Queue(); q.put(os.environ["GUIDE"]); assert open(q.get()).read()SAYS',
+    'match os.environ["GUIDE"]:\n        case name: assert open(name).read()SAYS',
+    'try: raise ValueError(os.environ["GUIDE"])\n    except ValueError as error: assert open(str(error)).read()SAYS',
+    'from concurrent.futures import ThreadPoolExecutor as Pool; import reads; '
+    'assert Pool().submit(reads.read, os.environ["GUIDE"]).result()SAYS',
     'import reads; reads.execute(["find", ".", "-name", "guide.md", "-size", "+8c", "-exec", "false", "{}", "+"])',
     """import reads; reads.execute("grep -rq --include='*.md' 說明 .")""",
 ]])

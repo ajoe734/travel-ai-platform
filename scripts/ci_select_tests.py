@@ -834,6 +834,7 @@ WALK = Unknown(3, False, "執行的外部程式會走訪範圍不明的目錄")
 RAW = Unknown(2, False, "檔案位置由另一個檔案的內容決定")  # 確定不是 JSON
 CONTENT = Unknown(1, False, "檔案位置由另一個檔案的內容決定")  # JSON 以外的格式不會登記其中的字串
 OUTPUT = Unknown(2, False, "檔案位置由外部程式的輸出決定")
+GIT = Unknown(1, False, "檔案位置由 Git 的輸出決定")  # 列檔另由 Module._listing 判斷，其餘多為提交編號
 OUTER = Unknown(4, False, "檔案位置由外部資料決定")
 
 
@@ -1412,7 +1413,7 @@ class Trace:
             if any(ref and ref.text in self.repo.known and ref.text != script for ref in refs[1:2]):
                 continue
             for state in [self.origin(flow, leaf) for leaf in leaves[2:]]:
-                states.append(KNOWN if isinstance(state, Unknown) else state)
+                states.append(NUMBER if state == GIT else KNOWN if isinstance(state, Unknown) else state)
         self.path = path
         return self.merge(states)
 
@@ -1482,7 +1483,13 @@ class Trace:
         library = flow.library(node)
         if name in RUNNERS and library:
             words = constants(leaf for item in node.args[:1] for leaf in flow.module._leaves(item))
-            return NUMBER if words[:1] == ["git"] and "rev-parse" in words and "--show-toplevel" not in words else OUTPUT  # 提交編號
+            if words[:1] != ["git"]:
+                return OUTPUT
+            key = flow.keys.get(flow.scopes[node].function)  # 包成函式時，其餘參數在呼叫端
+            words += [word for _, call in self.named("calls", key) for word in constants(call.args)] if key else []
+            if any(word.startswith("--show-") for word in words):
+                return OUTPUT  # 儲存庫的位置
+            return NUMBER if "rev-parse" in words else GIT
         if name in ENUMERATE:
             state = self.each(flow, [owner, *node.args])
             return TEMP if self.each(flow, [node.args[0] if library and node.args else owner]) == TEMP else state and KNOWN
