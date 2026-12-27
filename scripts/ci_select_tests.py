@@ -79,6 +79,7 @@ SNIPPETS = {"timeit", "runsource", "runcode"}  # 執行第一個參數的程式�
 SPECIAL = ENUMERATE | WALKERS | LOADERS | EVALUATE
 LIBRARIES = {"os", "glob", "shutil", "pkgutil", "importlib", "runpy", "builtins"}  # 有上列函式的標準模組
 KNOWN, TEMP, JSON = "known", "temp", "json"  # Trace 可以證明的來源：範圍已登記、暫存目錄、JSON 內的字串
+PENDING = object()  # 正在計算
 OUTSIDE = {"environ", "environb", "getenv", "getenvb", "argv", "stdin", "input", "urlopen"}  # 內容由外部決定
 VARIABLE = "\1"  # shell 指令中由環境變數決定的部分
 WALKING = {"find", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ls", "tree", "du", "tar", "zip", "cp", "rsync", "diff", "cat"}  # 會讀取檔案的常用程式
@@ -1092,8 +1093,10 @@ class Trace:
     由外部資料得到，或目錄與檔名都由片段拼成時，就證明不了。
     """
 
-    def __init__(self, repo, flows):
+    def __init__(self, repo, flows, handed):
+        self.handed = handed  # 可能以模組物件交給別的函式的檔案
         self.repo, self.flows, self.states, self.tables = repo, flows, {}, {}
+        self.before, self.cycles = {}, {}  # 上一輪的結果，以及這一輪互相引用時先採用的值
         self.bare = False  # 只看字典本身由哪裡來，不含以固定名稱放進去的內容
 
     def reason(self):
@@ -1105,6 +1108,14 @@ class Trace:
             sys.setrecursionlimit(limit)
 
     def _reason(self):
+        while True:
+            self.states, self.tables, self.cycles = {}, {key: value for key, value in self.tables.items() if key[0] != "argv"}, {}
+            reason = self._scan()
+            if all(self.states[key] == value for key, value in self.cycles.items()):
+                return reason
+            self.before = self.states  # 互相引用的來源要用上一輪的結果再算，直到不再改變
+
+    def _scan(self):
         for flow in self.flows:
             for kind, node, targets in flow.sinks:
                 if kind == "text":  # 交給別的函式執行的指令，不知道會在哪個目錄執行
@@ -1134,8 +1145,11 @@ class Trace:
     def origin(self, flow, node):
         key = flow, node, self.bare
         if key not in self.states:
-            self.states[key] = None  # 互相引用時由另一端決定
+            self.states[key] = PENDING
             self.states[key] = self._origin(flow, node)
+        elif self.states[key] is PENDING:
+            self.cycles[key] = self.before.get(key)
+            return self.cycles[key]
         return self.states[key]
 
     def each(self, flow, nodes):
@@ -1222,6 +1236,8 @@ class Trace:
         return state if state == TEMP or isinstance(state, Unknown) else PIECE
 
     def _join(self, states):
+        if states[0] is None:  # 沒有任何來源，或互相引用時還沒算出
+            return None
         return TEMP if TEMP in (states[0], states[-1]) else self.merge(states)
 
     def _text(self, flow, parts, ref):
@@ -1239,7 +1255,7 @@ class Trace:
         if node.attr in ("environ", "environb"):
             return OUTER._replace(whole=True)
         if node.attr == "argv" and not is_test(flow.module.path):
-            return self._argv()
+            return self._argv(flow.module.path)
         if node.attr in OUTSIDE:
             return OUTER
         if node.attr == "__file__":
@@ -1268,24 +1284,26 @@ class Trace:
                                            for owner, names in flow.fields.items() if name in names]
         return self.tables["fields", name]
 
-    def _argv(self):
+    def _argv(self, script):
         """腳本的命令列參數，由執行它的指令決定。每個參數本身另由 command 檢查，這裡只看是否可能是庫內的位置。"""
-        if "argv" not in self.tables:
-            self.tables["argv"], found = None, []
-            for flow in self.flows:
-                for kind, node, _ in flow.sinks:
-                    leaves = [leaf for item in node.args for leaf in flow.module._leaves(item)] if kind == "command" else []
-                    for leaf in leaves[2:] if flow.module._python(leaves[:1]) else []:
-                        ref, state = flow.ref(leaf), self.origin(flow, leaf)
-                        named = ref is None or ref.kind != "literal" or any(self.repo.match(ref) or [ref.text])
-                        if state == TEMP or state in (KNOWN, JSON) and named:
-                            found.append(state)
-            self.tables["argv"] = self.merge(found)
-        return self.tables["argv"]
+        if ("argv", script) not in self.tables:
+            self.tables["argv", script], found = None, []
+            for flow, node in [(flow, node) for flow in self.flows for kind, node, _ in flow.sinks if kind == "command"]:
+                leaves = [leaf for item in node.args for leaf in flow.module._leaves(item)]
+                refs = [flow.ref(leaf) for leaf in leaves]
+                if not flow.module._python(leaves[:1]) or any(ref and ref.text in self.repo.known and ref.text != script for ref in refs[1:2]):
+                    continue
+                for leaf, ref in zip(leaves[2:], refs[2:]):
+                    state = self.origin(flow, leaf)
+                    named = ref is None or ref.kind != "literal" or any(self.repo.match(ref) or [ref.text])
+                    if state == TEMP or state in (KNOWN, JSON) and named:
+                        found.append(state)
+            self.tables["argv", script] = self.merge(found)
+        return self.tables["argv", script]
 
     def _imported(self, flow, item):
         if not item.name or not item.inside:
-            return (self._argv() if item.name == "argv" and not is_test(flow.module.path)
+            return (self._argv(flow.module.path) if item.name == "argv" and not is_test(flow.module.path)
                     else OUTER if item.name in OUTSIDE else None)
         return self.merge([self.origin(other, value) for other, value in self.named("top", item.name)
                            if not isinstance(value, Imported)])
@@ -1299,8 +1317,10 @@ class Trace:
             if flow is other and found is None:
                 return function not in other.methods
             return any(item.inside if isinstance(item, Imported) else item is function for item in found or ())
-        owner = node.value if isinstance(node, ast.Attribute) else None
-        return function in other.methods or getattr(owner, "id", None) not in ("self", "cls")
+        if function in other.methods or other.module.path in self.handed or not isinstance(node, ast.Attribute):
+            return True
+        # 模組沒有交給別人時，只能由匯入的名稱取用。
+        return any(isinstance(item, Imported) for item in flow.scopes[node].find(_root_name(node.value)) or ())
 
     def _targets(self, flow, node):
         """呼叫可能執行的庫內函式。"""
@@ -1342,8 +1362,8 @@ class Trace:
             return self._join([self.origin(flow, owner), self.each(flow, given)])
         if name in CUTS and owner is not None and not library:
             return self._cut(self.origin(flow, owner))
-        if name in ("parse_args", "parse_known_args") and not given:
-            return self._argv()
+        if name in ("parse_args", "parse_known_args"):
+            return self.each(flow, given) if given else self._argv(flow.module.path)
         if name == "dict":
             return self.merge([self.each(flow, [*node.args, *(item.value for item in node.keywords if item.arg is None)]),
                                self._fixed(flow, [item.value for item in node.keywords if item.arg])])
@@ -1385,7 +1405,7 @@ class Trace:
         if any(self._reaches(other, item, flow, node) for other, item in self.named("loose", key or node)):
             for other in self.flows:
                 states += [self._given(other, call, name, index, names, args) for call in other.indirect]
-        return self.merge(states)
+        return self.merge(states) if states else KNOWN  # 看不到誰呼叫
 
     def _given(self, flow, call, name, index, names, args):
         """呼叫時交給某個參數的內容。"""
@@ -1437,14 +1457,22 @@ class Trace:
         script = python
         for before, word, leaf in zip(["", *words], words, leaves):
             state = self.origin(flow, leaf)
-            if (before or "").startswith("-") and re.fullmatch(f"{CODE}|{SWITCH}", before):  # 由 Module._switch 判斷
+            if re.fullmatch(f"{CODE}|{SWITCH}", before or ""):  # 由 Module._switch 判斷
                 script = False
+                continue
+            if re.fullmatch(r"--(?:[a-z]+-)*(?:port|host|timeout)", before or ""):  # 這些選項的值不是檔案
                 continue
             first = script and leaf is not leaves[0] and not (word or "").startswith("-")
             script = script and not first
             if isinstance(state, Unknown) and (first or state.level > OUTPUT.level):
                 return state
         return None
+
+
+def _root_name(node):
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return getattr(node, "id", None)
 
 
 def fits(call, function):
@@ -1748,7 +1776,7 @@ class Repository:
         opaque = opaque or (adds if tar else None)
         whole = {path for path, whole in done if whole}
         return parents, opaque or Trace(self, [flow for path, full in sorted(done) if full or path not in whole
-                                               for flow in self.load(path, full).flows]).reason()
+                                               for flow in self.load(path, full).flows], handed).reason()
 
 
 def chain(parents, path):
