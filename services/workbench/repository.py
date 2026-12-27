@@ -14,8 +14,21 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
-from services.execution import engine
+from services.authorization.errors import unverified_approval_rejected
+from services.execution import engine, policy
 from services.execution.worker import PostgresExecutionStorage
+
+from .errors import (
+    AuthorizationStaleError,
+    InvalidServiceRevisionFieldError,
+    WorkNotFoundError,
+    WorkPhaseMismatchError,
+)
+
+
+def can_stop(role, actor, principal, scheduled):
+    """店長管理排程。一般員工僅能停止自己交代且無發布排程的工作。"""
+    return role == "MANAGER" or (role == "OPERATOR" and principal == actor and not scheduled)
 
 
 def _iso(value: Any) -> str | None:
@@ -267,7 +280,12 @@ class PostgresWorkbenchRepository:
         from services.authorization.service import AuthorizationService
 
         return AuthorizationService(
-            PostgresAuthorizationRepository(conn, tenant_id=tenant_id, authority=self.build_authority(conn, tenant_id))
+            PostgresAuthorizationRepository(
+                conn,
+                tenant_id=tenant_id,
+                authority=self.build_authority(conn, tenant_id),
+                nonce_actor_id=self._actor_id,
+            )
         )
 
     def as_execution_storage(self) -> PostgresExecutionStorage:
@@ -304,6 +322,41 @@ class PostgresWorkbenchRepository:
                 escalations = work_repository.list_escalations_for_work(conn, tenant_id=tenant_id, work_id=wid)
                 out.append(_work_to_wire(row, tasks=tasks, evidence=evidence, escalations=escalations))
             return out
+
+    def _store_role(self, conn, tenant_id: str, actor: dict[str, Any]) -> str | None:
+        if (not self._actor_id or actor.get("actor_kind") != "EMPLOYEE"
+                or actor.get("actor_id") != self._actor_id):
+            raise PermissionError
+        # RLS 核對登入、據點、期限和撤權。未安裝組織擴充時沒有 store_role。
+        row = conn.execute(
+            """SELECT to_jsonb(m)->>'store_role' FROM store_membership m
+               WHERE m.tenant_id=%s AND m.actor_id=%s ORDER BY m.granted_at DESC LIMIT 1""",
+            (tenant_id, self._actor_id),
+        ).fetchone()
+        return row[0] if row else None
+
+    def work_control_role(self, tenant_id: str, actor: dict[str, Any]) -> str | None:
+        with self.short_tx(tenant_id) as conn:
+            return self._store_role(conn, tenant_id, actor)
+
+    def _require_proposal_writer(self, conn, tenant_id: str, actor: dict[str, Any]) -> None:
+        if self._store_role(conn, tenant_id, actor) not in ("OPERATOR", "MANAGER"):
+            raise PermissionError
+
+    def list_proposal_cases(self, tenant_id: str, actor: dict[str, Any]) -> list[dict[str, str]]:
+        with self.short_tx(tenant_id) as conn:
+            self._require_proposal_writer(conn, tenant_id, actor)
+            # 工作台沒有 Thread 擬稿時的 reply_binding，與 proposal_fence 的條件一致。
+            rows = conn.execute(
+                """SELECT c.id::text, COALESCE(NULLIF(btrim(c.next_step->>'summary'),''), c.case_type)
+                   FROM case_record c WHERE c.tenant_id=%s AND c.status='OPEN'
+                   AND NOT EXISTS (
+                       SELECT FROM thread_case tc JOIN reply_lease l USING (tenant_id,thread_id)
+                       WHERE tc.tenant_id=c.tenant_id AND tc.case_id=c.id)
+                   ORDER BY c.updated_at DESC,c.id""",
+                (tenant_id,),
+            ).fetchall()
+            return [dict(case_id=case_id, label=label) for case_id, label in rows]
 
     def get_case(self, tenant_id: str, case_id: str) -> dict[str, Any] | None:
         from db.repository import case_repository
@@ -420,10 +473,18 @@ class PostgresWorkbenchRepository:
         now: str,
         reply_binding: dict | None = None,
     ) -> dict[str, Any]:
-        from db.repository import outbox_inbox_repository, work_repository
+        from db.repository import approval_repository, case_repository, outbox_inbox_repository, work_repository
 
         with self.short_tx(tenant_id) as conn:
+            # 與核准路徑同序鎖定授權及 Thread，取得案件鎖後才重驗目前的角色與期限。
+            approval_repository.lock_authority(conn, tenant_id)
             work_repository.proposal_fence(conn, tenant_id, case_id, reply_binding)
+            case = case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id, for_update=True)
+            if not case or case["status"] != "OPEN":
+                raise PermissionError
+            self._require_proposal_writer(conn, tenant_id, principal)
+            if not conn.execute("SELECT %s::timestamptz > clock_timestamp()", (waiting_input["due_at"],)).fetchone()[0]:
+                raise InvalidServiceRevisionFieldError("補件期限須晚於目前時間")
             row = work_repository.create_work(
                 conn,
                 tenant_id=tenant_id,
@@ -514,11 +575,14 @@ class PostgresWorkbenchRepository:
         decision: dict[str, Any],
         now: str,
         issue_auth_nonce: bool = False,
+        actor: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         from db.repository import approval_repository, outbox_inbox_repository, work_repository
 
         with self.short_tx(tenant_id) as conn:
             approval_repository.lock_authority(conn, tenant_id)
+            if actor is not None:
+                self._require_proposal_writer(conn, tenant_id, actor)
             work_repository.check_work_fence(conn, tenant_id, work_id)
             nonce_id: str | None = None
             if issue_auth_nonce:
@@ -587,6 +651,39 @@ class PostgresWorkbenchRepository:
             )
             return _work_to_wire(work_row), created_decision, nonce_id
 
+    def _review_digest(self, conn, tenant_id, work_id, work_revision, decision_id, revision, actor):
+        """持有授權鎖後，再查核當前成員、工作和最新決定，不能延長原決定的期限。"""
+        from db.repository import work_repository
+
+        self._require_proposal_writer(conn, tenant_id, actor)
+        work_repository.check_work_fence(conn, tenant_id, work_id)
+        row = conn.execute(
+            """SELECT w.revision, w.waiting_decision, d.revision, d.status, d.payload_hash,
+                      d.expires_at > clock_timestamp()
+               FROM work w JOIN decision_request d ON d.tenant_id=w.tenant_id AND d.work_id=w.id
+               WHERE w.tenant_id=%s AND w.id=%s AND w.status='WAITING_DECISION'
+                 AND w.work_type='SERVICE_REVISION' AND d.id=%s
+               ORDER BY d.revision DESC LIMIT 1 FOR UPDATE OF w,d""",
+            (tenant_id, work_id, decision_id),
+        ).fetchone()
+        if (not row or row[0] != work_revision or (row[1] or {}).get("decision_ref") != _ref(tenant_id, decision_id)
+                or row[2] != revision or row[3] != "PENDING" or not row[5]):
+            raise AuthorizationStaleError("工作或決定已變更或過期")
+        return row[4]
+
+    def reissue_decision_nonce(self, tenant_id, work, decision, actor):
+        from db.repository import approval_repository
+
+        with self.short_tx(tenant_id) as conn:
+            approval_repository.lock_authority(conn, tenant_id)
+            digest = self._review_digest(
+                conn, tenant_id, work["id"], work["revision"], decision["id"], decision["revision"], actor
+            )
+            if digest != decision["payload_hash"]:
+                raise AuthorizationStaleError("決定內容已變更")
+            repo = self.build_auth_service(conn, tenant_id).repository
+            return repo.issue_nonce(tenant_id, decision["id"], decision["revision"], digest)
+
     def reject_decision_and_cancel(
         self,
         *,
@@ -598,14 +695,23 @@ class PostgresWorkbenchRepository:
         selected_option_id: str,
         now: str,
         rejected_by: dict[str, Any] | None = None,
+        nonce_id: str | None = None,
         reason: str = "merchant did not approve the proposed service revision",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         from db.repository import approval_repository, outbox_inbox_repository, work_repository
 
         with self.short_tx(tenant_id) as conn:
-            if rejected_by is not None and idempotency_key:
+            if rejected_by is not None:
+                approval_repository.lock_authority(conn, tenant_id)
+                digest = self._review_digest(
+                    conn, tenant_id, work_id, expected_work_revision, decision_id, reviewed_revision, rejected_by
+                )
                 auth_svc = self.build_auth_service(conn, tenant_id)
+                record = auth_svc.repository.consume_nonce(nonce_id) if nonce_id else None
+                if (not record or record["tenant_id"] != tenant_id or record["decision_id"] != decision_id
+                        or record["revision"] != reviewed_revision or record["payload_hash"] != digest):
+                    raise unverified_approval_rejected("無法核對這次服務改版決定的確認")
                 auth_svc.reject_decision(
                     tenant_id=tenant_id,
                     decision_id=decision_id,
@@ -613,7 +719,7 @@ class PostgresWorkbenchRepository:
                     selected_option_id=selected_option_id,
                     rejected_by=rejected_by,
                     reason=reason,
-                    idempotency_key=idempotency_key,
+                    idempotency_key=idempotency_key or f"reject:{decision_id}:{reviewed_revision}",
                 )
             else:
                 approval_repository.reject_decision(
@@ -677,11 +783,15 @@ class PostgresWorkbenchRepository:
         with self.short_tx(tenant_id) as conn:
             from db.repository import approval_repository
             approval_repository.lock_authority(conn, tenant_id)
-            work_repository.check_work_fence(conn, tenant_id, work_id)
             display_payload = decision["display_payload"]
             use_fv1_auth = nonce_id is not None and approved_by is not None
             auth_context = None
             if use_fv1_auth:
+                digest = self._review_digest(
+                    conn, tenant_id, work_id, expected_work_revision, decision["id"], decision["revision"], approved_by
+                )
+                if digest != decision["payload_hash"]:
+                    raise AuthorizationStaleError("決定內容已變更")
                 auth_id = authorization_id or str(uuid.uuid4())
                 auth_context = {"execution_authorization_id": _ref(tenant_id, auth_id)}
                 auth_svc = self.build_auth_service(conn, tenant_id)
@@ -701,6 +811,7 @@ class PostgresWorkbenchRepository:
                 )
             else:
                 # 兼容既有六參數呼叫，直接轉移 decision_request 為 APPROVED。
+                work_repository.check_work_fence(conn, tenant_id, work_id)
                 conn.execute(
                     """
                     UPDATE decision_request
@@ -810,8 +921,33 @@ class PostgresWorkbenchRepository:
 
     # -- Work / Execution control operations (delegate to engine.py) -------
 
-    def stop_work(self, tenant_id: str, work_id: str, *, reason: str, now: str) -> dict[str, Any]:
+    def stop_work(self, tenant_id: str, work_id: str, *, reason: str, now: str, actor=None) -> dict[str, Any]:
+        from db.repository import approval_repository, execution_repository, work_repository
+
+        if actor is None:
+            actor = dict(actor_kind="EMPLOYEE", actor_id=self._actor_id)
         with self.short_tx(tenant_id) as conn:
+            approval_repository.lock_authority(conn, tenant_id)
+            # 與排程控制序列化。等候工作鎖後重讀任務、最新角色和停止事件。
+            if not conn.execute(
+                "SELECT 1 FROM work WHERE tenant_id=%s AND id=%s FOR UPDATE",
+                (tenant_id, work_id),
+            ).fetchone():
+                raise WorkNotFoundError("找不到工作")
+            work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+            tasks = execution_repository.list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
+            scheduled = any("publication_id" in task["request_snapshot"] for task in tasks)
+            if not can_stop(self._store_role(conn, tenant_id, actor), actor, work["principal"], scheduled):
+                raise PermissionError
+            prior = work_repository.list_work_events(
+                conn, tenant_id=tenant_id, work_id=work_id, event_type="work.stop_requested"
+            )
+            if prior:
+                pending = policy.plan_stop(engine.tasks_as_dicts(tasks)).reconcile
+                return dict(cancelled=prior[-1]["payload"]["cancelled"], reconcile=list(pending),
+                            work=_work_to_wire(work))
+            if work["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+                raise WorkPhaseMismatchError("已結束的工作無法停止")
             res = engine.stop_work(conn, tenant_id=tenant_id, work_id=work_id, reason=reason, now=now)
             return {
                 "cancelled": res["cancelled"],

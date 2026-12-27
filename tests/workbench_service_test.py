@@ -52,8 +52,14 @@ def _valid_fields(**overrides) -> dict:
     return fields
 
 
+def _new_repository() -> InMemoryWorkbenchRepository:
+    repository = InMemoryWorkbenchRepository(strict_cases=True)
+    repository.seed_case(TENANT, CASE_ID["id"])
+    return repository
+
+
 def _new_service() -> WorkbenchService:
-    return WorkbenchService(repository=InMemoryWorkbenchRepository())
+    return WorkbenchService(repository=_new_repository())
 
 
 def _propose_and_approve(service: WorkbenchService, channels=("WEB", "PARTNER")) -> tuple[dict, dict]:
@@ -154,7 +160,7 @@ class InvalidFieldsRejectedByBackend(unittest.TestCase):
 
 class PublicationChannelProjection(unittest.TestCase):
     def setUp(self) -> None:
-        self.repo = InMemoryWorkbenchRepository()
+        self.repo = _new_repository()
         self.service = WorkbenchService(repository=self.repo)
         work, _ = _propose_and_approve(self.service, channels=("WEB",))
         self.work_id = work["id"]
@@ -235,7 +241,7 @@ class RefreshResumesWork(unittest.TestCase):
     """backlog ENG-06: 刷新可恢復工作."""
 
     def test_a_fresh_service_bound_to_the_same_store_reads_identical_state(self) -> None:
-        shared_repo = InMemoryWorkbenchRepository()
+        shared_repo = _new_repository()
         service = WorkbenchService(repository=shared_repo)
         work, _ = _propose_and_approve(service)
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
@@ -251,7 +257,7 @@ class RefreshResumesWork(unittest.TestCase):
         self.assertTrue(any(atts for atts in after["attempts"].values()))
 
     def test_home_view_after_refresh_still_shows_the_decision_card_pending(self) -> None:
-        shared_repo = InMemoryWorkbenchRepository()
+        shared_repo = _new_repository()
         service = WorkbenchService(repository=shared_repo)
         fields = _valid_fields()
         work = service.propose_service_revision(
@@ -522,6 +528,65 @@ class TenantAndApprovalTimingGuards(unittest.TestCase):
             )
         work = service.get_work_status(TENANT, work["id"])
         self.assertEqual(work["status"], "WAITING_DECISION")
+
+    def test_proposing_against_unknown_case_is_rejected_when_strict(self) -> None:
+        service = _new_service()
+        unknown_case = {"tenant_id": TENANT, "id": "00000000-0000-4000-8000-000000000077"}
+        with self.assertRaises(PermissionError):
+            service.propose_service_revision(
+                TENANT, unknown_case, MERCHANT, now="2026-11-27T01:00:00Z", due_at="2026-11-28T01:00:00Z",
+                merchant_text=MERCHANT_TEXT, fields=_valid_fields(),
+            )
+        self.assertEqual(service._repo.list_works(TENANT), [])
+
+    def test_proposing_with_past_due_at_or_non_employee_is_rejected(self) -> None:
+        service = _new_service()
+        with self.assertRaises(InvalidServiceRevisionFieldError):
+            service.propose_service_revision(
+                TENANT, CASE_ID, MERCHANT, now="2026-11-27T01:00:00Z", due_at="2026-11-27T00:59:00Z",
+                merchant_text=MERCHANT_TEXT, fields=_valid_fields(),
+            )
+        with self.assertRaises(PermissionError):
+            service.propose_service_revision(
+                TENANT, CASE_ID, {"actor_kind": "PARTNER", "actor_id": MERCHANT["actor_id"]},
+                now="2026-11-27T01:00:00Z", due_at="2026-11-28T01:00:00Z",
+                merchant_text=MERCHANT_TEXT, fields=_valid_fields(),
+            )
+
+    def test_reissued_decision_nonce_binds_actor_and_single_use(self) -> None:
+        service = _new_service()
+        work = service.propose_service_revision(
+            TENANT, CASE_ID, MERCHANT, now="2026-11-27T01:00:00Z", due_at="2026-11-28T01:00:00Z",
+            merchant_text=MERCHANT_TEXT, fields=_valid_fields(),
+        )
+        service.submit_missing_input(TENANT, work["id"], now="2026-11-27T01:05:00Z", asset_waived=True)
+        work, decision, first_nonce = service.request_decision_with_nonce(
+            TENANT, work["id"], now="2026-11-27T01:06:00Z", expires_at="2026-11-28T01:06:00Z", actor=MERCHANT,
+        )
+        self.assertIsNotNone(first_nonce)
+        binding = {
+            "decision_id": decision["id"],
+            "if_match_revision": decision["revision"],
+            "if_match_payload_hash": decision["payload_hash"],
+        }
+        other_actor = {"actor_kind": "EMPLOYEE", "actor_id": "00000000-0000-4000-8000-000000000088"}
+        _, reissued, second_nonce = service.request_decision_with_nonce(
+            TENANT, work["id"], now="2026-11-27T01:07:00Z", expires_at="2026-11-28T01:06:00Z",
+            actor=other_actor, binding=binding,
+        )
+        self.assertEqual(reissued["id"], decision["id"])
+        with self.assertRaises(Exception):
+            service.submit_decision(
+                TENANT, decision["id"], now="2026-11-27T01:08:00Z", selected_option_id="defer",
+                if_match_revision=decision["revision"], if_match_payload_hash=decision["payload_hash"],
+                approved_by=MERCHANT, nonce_id=second_nonce,
+            )
+        cancelled = service.submit_decision(
+            TENANT, decision["id"], now="2026-11-27T01:08:00Z", selected_option_id="defer",
+            if_match_revision=decision["revision"], if_match_payload_hash=decision["payload_hash"],
+            approved_by=other_actor, nonce_id=second_nonce,
+        )
+        self.assertEqual(cancelled["status"], "CANCELLED")
 
 
 class ExecutionPhaseGuards(unittest.TestCase):

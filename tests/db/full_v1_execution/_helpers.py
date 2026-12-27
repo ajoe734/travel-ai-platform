@@ -96,6 +96,24 @@ def record_publication_capability(
     )
 
 
+def grant_proposal_operator(admin_database_url: str, *, tenant_id: str, actor_id: str) -> None:
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        admin.execute(
+            "UPDATE store_membership SET store_role='OPERATOR' WHERE tenant_id=%s AND actor_id=%s",
+            (tenant_id, actor_id),
+        )
+
+
+def create_store_case(app_database_url: str, *, tenant_id: str, actor_id: str) -> str:
+    from db.repository import case_repository
+
+    case_id = str(uuid.uuid4())
+    with db.connect(app_database_url) as conn:
+        with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+            case_repository.create_case(conn, tenant_id=tenant_id, case_id=case_id, case_type="SERVICE_REVISION")
+    return case_id
+
+
 def setup_store(
     admin_database_url: str,
     app_database_url: str,
@@ -103,6 +121,7 @@ def setup_store(
     actor_id: uuid.UUID | None = None,
     channel: str = "OTA",
     extra_accounts: tuple[str, ...] = (),
+    proposal_operator: bool = True,
 ) -> dict[str, Any]:
     namespace = uuid.uuid4()
     actor = actor_id or uuid.uuid4()
@@ -114,6 +133,8 @@ def setup_store(
         seed.enroll(admin, namespace, actor, login)
     north = seed.ids(namespace, "north")
     south = seed.ids(namespace, "south")
+    if proposal_operator:
+        grant_proposal_operator(admin_database_url, tenant_id=str(north["store"]), actor_id=str(actor))
     with db.connect(app_database_url) as setup_conn:
         with full_v1.store_transaction(setup_conn, tenant_id=north["store"], actor_id=actor):
             setup_conn.execute(
