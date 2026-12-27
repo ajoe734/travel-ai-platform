@@ -202,6 +202,11 @@ def test_control_and_evaluation_races_use_distinct_app_role_connections(
     with tenant_transaction(conn, tenant_a):
         assert conn.execute("SELECT count(*) FROM merchant_discussion_message WHERE proposal_id=%s", (proposal["id"],)).fetchone() == (2,)
         assert svc.get_observation_window(conn, **key, revision=1, now=NOW)["plan"]["sequence"] == winner["sequence"] == 1
+    with repo_db.connect(app_database_url) as reread:
+        with tenant_transaction(reread, tenant_a):
+            reread_view = InsightService().get_observation_window(reread, **key, revision=1, now=NOW)
+            assert reread_view["plan"]["end"] == "2026-01-04"
+            assert reread_view["plan"]["original_end"] == WINDOW["end"].isoformat()
 
     # A STOP and a DUE evaluation contend through the same formal binding lock;
     # the evaluator must observe STOPPED and never calculate sources.
