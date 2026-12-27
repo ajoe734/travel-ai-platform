@@ -380,6 +380,54 @@ def _unsafe_root(root: Path, protected: Iterable[Path]) -> str | None:
     return None
 
 
+def path_referenced_in_text(text: str, path_str: str) -> bool:
+    """Whether `text` holds `path_str` on a path-safe boundary."""
+    if not path_str:
+        return False
+    start = text.find(path_str)
+    while start >= 0:
+        end = start + len(path_str)
+        after = text[end:end + 1]
+        if not (after.isascii() and (after.isalnum() or after in ("_", "-"))):
+            return True
+        start = text.find(path_str, end)
+    return False
+
+
+def process_reference_texts(proc: Path = Path("/proc")) -> list[str]:
+    """Collect path-bearing strings from live processes under `proc`."""
+    texts: list[str] = []
+    try:
+        # The descriptor of a bound socket does not show its path.
+        texts.append(os.fsdecode((proc / "net" / "unix").read_bytes()))
+    except OSError:
+        pass
+    own = str(os.getpid())
+    try:
+        processes = list(proc.iterdir())
+    except OSError:
+        return texts
+    for process in processes:
+        if not process.name.isdigit() or process.name == own:
+            continue
+        for name in ("cmdline", "environ"):
+            try:
+                texts.append(os.fsdecode((process / name).read_bytes()))
+            except OSError:
+                pass
+        links = [process / "cwd", process / "exe"]
+        try:
+            links.extend((process / "fd").iterdir())
+        except OSError:
+            pass
+        for link in links:
+            try:
+                texts.append(os.readlink(link))
+            except OSError:
+                pass
+    return texts
+
+
 @dataclass(frozen=True)
 class _PytestRepoContext:
     pytest_of_dir: Path
@@ -425,6 +473,28 @@ class Sweep:
             if isinstance(worker, dict)
             and str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES
         }
+        self.ended_run_end_ns: dict[str, int] = {}
+        for run_id, worker in (state.get("workers") or {}).items():
+            if not isinstance(worker, dict):
+                continue
+            if str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES:
+                continue
+            end_dt = None
+            for field in ("finished_at", "completed_at", "ended_at", "last_event_at"):
+                raw_ts = worker.get(field)
+                if raw_ts:
+                    parsed = parse_iso_utc(str(raw_ts))
+                    if parsed is not None:
+                        end_dt = parsed
+                        break
+            if end_dt is None:
+                continue
+            # +1s tolerance for second-level ISO-8601 truncation.
+            end_ns = int(end_dt.timestamp() * 1_000_000_000) + 1_000_000_000
+            run_name = run_scratch_dir(self.root, run_id).name
+            prev_ns = self.ended_run_end_ns.get(run_name)
+            if prev_ns is None or end_ns > prev_ns:
+                self.ended_run_end_ns[run_name] = end_ns
         self._busy: tuple[float, str] = (float("-inf"), "")
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
@@ -444,15 +514,7 @@ class Sweep:
         Looks for the known name instead of parsing names out of the text: the
         board is written in Chinese, where "。" or "（" follows a path directly.
         """
-        path = f"{self.root}/{name}"
-        start = text.find(path)
-        while start >= 0:
-            end = start + len(path)
-            after = text[end:end + 1]
-            if not (after.isascii() and (after.isalnum() or after in ("_", "-"))):
-                return True
-            start = text.find(path, end)
-        return False
+        return path_referenced_in_text(text, f"{self.root}/{name}")
 
     def in_use(self, name: str, *, fresh: bool = False) -> bool:
         """Whether a live process refers to `name`, judged on data at most 30s old."""
@@ -463,30 +525,7 @@ class Sweep:
         return self.refers_to(text, name)
 
     def _process_texts(self) -> Iterable[str]:
-        try:
-            # The descriptor of a bound socket does not show its path.
-            yield os.fsdecode((self.proc / "net" / "unix").read_bytes())
-        except OSError:
-            pass
-        own = str(os.getpid())
-        for process in self.proc.iterdir():
-            if not process.name.isdigit() or process.name == own:
-                continue
-            for name in ("cmdline", "environ"):
-                try:
-                    yield os.fsdecode((process / name).read_bytes())
-                except OSError:
-                    pass
-            links = [process / "cwd", process / "exe"]
-            try:
-                links.extend((process / "fd").iterdir())
-            except OSError:
-                pass
-            for link in links:
-                try:
-                    yield os.readlink(link)
-                except OSError:
-                    pass
+        return process_reference_texts(self.proc)
 
     def _registered_worktrees(self) -> list[str]:
         result = subprocess.run(
@@ -765,8 +804,14 @@ class Sweep:
         ctx = self._pytest_repo_context(entry, git_entry)
         return ctx.pytest_run_dir if ctx is not None else None
 
-    def _verify_pytest_repo_provenance(self, ctx: _PytestRepoContext, checkout: Path, git_entry: Path) -> bool:
-        """Bind an individual git repo to the enclosing pytest run/case lifecycle window."""
+    def _verify_pytest_repo_provenance(
+        self,
+        ctx: _PytestRepoContext,
+        checkout: Path,
+        git_entry: Path,
+        entry: Path,
+    ) -> bool:
+        """Bind an individual git repo and its entire tree to the pytest lifecycle window."""
         head_path = git_entry / "HEAD"
         config_path_file = git_entry / "config"
         objects_path = git_entry / "objects"
@@ -800,13 +845,18 @@ class Sweep:
 
         core_stats = (checkout_st, git_st, head_st, config_st, objects_st)
 
+        min_bounds: list[int] = []
+        max_bounds: list[int] = []
+
         # Check 1: Run lifecycle bound via pytest-current.
         if ctx.run_num == ctx.latest_run_num:
             run_start_ns = min(run_link_st.st_mtime_ns, run_link_st.st_ctime_ns)
+            min_bounds.append(run_start_ns)
             if any(st.st_mtime_ns < run_start_ns or st.st_ctime_ns < run_start_ns for st in core_stats):
                 return False
         else:
             later_run_ns = run_link_st.st_ctime_ns
+            max_bounds.append(later_run_ns)
             if case_dir_st.st_mtime_ns > later_run_ns or case_dir_st.st_ctime_ns > later_run_ns:
                 return False
             if any(st.st_mtime_ns > later_run_ns or st.st_ctime_ns > later_run_ns for st in core_stats):
@@ -815,10 +865,12 @@ class Sweep:
         # Check 2: Case lifecycle window via <prefix>current.
         if ctx.case_num == ctx.latest_case_num:
             case_start_ns = min(case_link_st.st_mtime_ns, case_link_st.st_ctime_ns)
+            min_bounds.append(case_start_ns)
             if any(st.st_mtime_ns < case_start_ns or st.st_ctime_ns < case_start_ns for st in core_stats):
                 return False
         else:
             later_case_ns = case_link_st.st_ctime_ns
+            max_bounds.append(later_case_ns)
             if case_dir_st.st_mtime_ns > later_case_ns or case_dir_st.st_ctime_ns > later_case_ns:
                 return False
             if any(
@@ -827,23 +879,92 @@ class Sweep:
             ):
                 return False
 
+        # Check 2b: Worker terminal end timestamp bound when recorded.
+        worker_end_ns = self.ended_run_end_ns.get(entry.name)
+        if worker_end_ns is not None:
+            max_bounds.append(worker_end_ns)
+
+        min_ns = max(min_bounds) if min_bounds else None
+        max_ns = min(max_bounds) if max_bounds else None
+        if min_ns is not None and max_ns is not None and min_ns > max_ns:
+            return False
+
         # Check 3: Reject renamed / cp -a'd repo trees (ctime > mtime).
         for st in (checkout_st, git_st, *intermediate_stats):
             if st.st_ctime_ns != st.st_mtime_ns:
                 return False
+
+        # Check 4: Walk the entire checkout (working tree + .git) without following symlinks.
+        def _within_window(st: os.stat_result) -> bool:
+            if st.st_uid != self.uid:
+                return False
+            if min_ns is not None and (st.st_mtime_ns < min_ns or st.st_ctime_ns < min_ns):
+                return False
+            if max_ns is not None and (st.st_mtime_ns > max_ns or st.st_ctime_ns > max_ns):
+                return False
+            return True
+
+        if not _within_window(checkout_st):
+            return False
+        pending = [checkout]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as it:
+                    for child in it:
+                        info = child.stat(follow_symlinks=False)
+                        if not _within_window(info):
+                            return False
+                        if stat.S_ISDIR(info.st_mode):
+                            pending.append(Path(child.path))
+            except OSError:
+                return False
         return True
 
     @staticmethod
-    def _is_internal_pytest_remote_url(value: str, checkout: Path, resolved_run_dir: Path) -> bool:
-        if not value or "://" in value:
+    def _is_synthetic_test_email(email: str) -> bool:
+        cleaned = email.strip().lower()
+        local, sep, domain = cleaned.partition("@")
+        if not sep or not local or not domain or "@" in domain:
+            return False
+        if domain in {"example.com", "example.net", "example.org", "example.invalid"}:
+            return True
+        return domain.endswith((".invalid", ".test", ".example"))
+
+    @staticmethod
+    def _split_git_lines_bytes(payload: bytes) -> list[bytes]:
+        if payload.endswith(b"\n"):
+            payload = payload[:-1]
+        if not payload:
+            return []
+        return payload.split(b"\n")
+
+    @staticmethod
+    def _is_internal_pytest_remote_url(raw_value: bytes, checkout: Path, resolved_run_dir: Path) -> bool:
+        if not raw_value or b"\0" in raw_value or b"\n" in raw_value or b"\r" in raw_value:
+            return False
+        value = os.fsdecode(raw_value)
+        if "://" in value:
             return False
         # Reject SCP-style remote syntax such as user@host:path.
         colon = value.find(":")
         slash = value.find("/")
         if colon >= 0 and (slash < 0 or colon < slash):
             return False
-        target = (checkout / value).resolve(strict=False)
-        return resolved_run_dir in target.parents
+        candidate_path = checkout / value
+        git_suffix_path = checkout / f"{value}.git"
+        matched_existing = False
+        if os.path.lexists(candidate_path):
+            target = candidate_path.resolve(strict=False)
+            if not target.exists() or resolved_run_dir not in target.parents:
+                return False
+            matched_existing = True
+        if os.path.lexists(git_suffix_path):
+            target_git = git_suffix_path.resolve(strict=False)
+            if not target_git.exists() or resolved_run_dir not in target_git.parents:
+                return False
+            matched_existing = True
+        return matched_existing
 
     def _git_dir_has_only_owned_non_symlinks(self, git_entry: Path) -> bool:
         pending = [git_entry]
@@ -875,7 +996,7 @@ class Sweep:
         if ctx is None:
             return False
         checkout = git_entry.parent
-        if not self._verify_pytest_repo_provenance(ctx, checkout, git_entry):
+        if not self._verify_pytest_repo_provenance(ctx, checkout, git_entry, entry):
             return False
         if not self._git_dir_has_only_owned_non_symlinks(git_entry):
             return False
@@ -934,39 +1055,38 @@ class Sweep:
                 ["git", "--no-optional-locks", "-C", str(checkout),
                  "rev-parse", "--path-format=absolute",
                  "--git-dir", "--git-common-dir", "--show-toplevel", "--is-shallow-repository"],
-                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+                capture_output=True, check=False, timeout=30, env=env,
             )
         except (OSError, subprocess.SubprocessError):
             return False
         if rev.returncode != 0:
             return False
-        rev_lines = [line.strip() for line in rev.stdout.splitlines() if line.strip()]
-        if len(rev_lines) != 4 or rev_lines[3] != "false":
+        rev_lines = self._split_git_lines_bytes(rev.stdout)
+        if len(rev_lines) != 4 or rev_lines[3] != b"false":
             return False
         resolved_git = git_entry.resolve()
         resolved_checkout = checkout.resolve()
         if (
-            Path(rev_lines[0]).resolve(strict=False) != resolved_git
-            or Path(rev_lines[1]).resolve(strict=False) != resolved_git
-            or Path(rev_lines[2]).resolve(strict=False) != resolved_checkout
+            Path(os.fsdecode(rev_lines[0])).resolve(strict=False) != resolved_git
+            or Path(os.fsdecode(rev_lines[1])).resolve(strict=False) != resolved_git
+            or Path(os.fsdecode(rev_lines[2])).resolve(strict=False) != resolved_checkout
         ):
             return False
         try:
             cfg = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(checkout), "config", "--local", "--list", "--null"],
-                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+                capture_output=True, check=False, timeout=30, env=env,
             )
         except (OSError, subprocess.SubprocessError):
             return False
         if cfg.returncode != 0:
             return False
         resolved_run_dir = pytest_run_dir.resolve()
-        for raw_item in cfg.stdout.split("\0"):
+        for raw_item in cfg.stdout.split(b"\0"):
             if not raw_item:
                 continue
-            key, sep, value = raw_item.partition("\n")
-            key = key.strip().lower()
-            value = value.strip() if sep else ""
+            raw_key, sep, raw_value = raw_item.partition(b"\n")
+            key = os.fsdecode(raw_key).lower()
             if key in ("core.worktree", "include.path", "extensions.partialclone") or key.startswith("includeif."):
                 return False
             if key.startswith("url.") and (key.endswith(".insteadof") or key.endswith(".pushinsteadof")):
@@ -976,40 +1096,62 @@ class Sweep:
             if key.startswith("remote.") and key.endswith(".promisor"):
                 return False
             if key.startswith("remote.") and (key.endswith(".url") or key.endswith(".pushurl")):
-                if not self._is_internal_pytest_remote_url(value, checkout, resolved_run_dir):
+                if not sep or not self._is_internal_pytest_remote_url(raw_value, checkout, resolved_run_dir):
                     return False
-        # Verify effective fetch and push URLs (covers global/system insteadOf & pushInsteadOf).
+        # Verify effective fetch and push URLs (covers global/system insteadOf & pushInsteadOf) with raw bytes.
         try:
             remotes_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(checkout), "remote"],
-                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+                capture_output=True, check=False, timeout=30, env=env,
             )
         except (OSError, subprocess.SubprocessError):
             return False
         if remotes_res.returncode != 0:
             return False
-        for remote_name in (line.strip() for line in remotes_res.stdout.splitlines() if line.strip()):
+        for raw_remote_name in self._split_git_lines_bytes(remotes_res.stdout):
+            if not raw_remote_name or b"\0" in raw_remote_name:
+                return False
+            remote_name = os.fsdecode(raw_remote_name)
             for url_args in (
-                ["remote", "get-url", "--all", remote_name],
-                ["remote", "get-url", "--push", "--all", remote_name],
+                ["remote", "get-url", "--all", "--", remote_name],
+                ["remote", "get-url", "--push", "--all", "--", remote_name],
             ):
                 try:
                     url_res = subprocess.run(
                         ["git", "--no-optional-locks", "-C", str(checkout), *url_args],
-                        capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+                        capture_output=True, check=False, timeout=30, env=env,
                     )
                 except (OSError, subprocess.SubprocessError):
                     return False
                 if url_res.returncode != 0:
                     return False
-                resolved_urls = [line.strip() for line in url_res.stdout.splitlines() if line.strip()]
+                resolved_urls = self._split_git_lines_bytes(url_res.stdout)
                 if not resolved_urls:
                     return False
                 if any(
-                    not self._is_internal_pytest_remote_url(url, checkout, resolved_run_dir)
-                    for url in resolved_urls
+                    not self._is_internal_pytest_remote_url(raw_url, checkout, resolved_run_dir)
+                    for raw_url in resolved_urls
                 ):
                     return False
+        # Require clean working tree, clean index, no untracked/ignored files, and no stash.
+        try:
+            status_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout),
+                 "-c", "core.excludesFile=/dev/null",
+                 "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"],
+                capture_output=True, check=False, timeout=30, env=env,
+            )
+            stash_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout),
+                 "rev-parse", "--verify", "--quiet", "refs/stash"],
+                capture_output=True, check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if status_res.returncode != 0 or status_res.stdout != b"":
+            return False
+        if stash_res.returncode != 1:
+            return False
         try:
             replace_refs = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(checkout), "for-each-ref", "--count=1", "refs/replace/"],
@@ -1031,13 +1173,9 @@ class Sweep:
             )
         except (OSError, subprocess.SubprocessError):
             return False
-        if head_res.returncode == 0:
-            has_head = True
-        elif head_res.returncode == 1:
-            has_head = False
-        else:
+        if head_res.returncode != 0:
             return False
-        rev_args = ["--all", "--reflog", "HEAD"] if has_head else ["--all", "--reflog"]
+        rev_args = ["--all", "--reflog", "HEAD"]
         try:
             cand_roots_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(checkout), "rev-list", "--max-parents=0", *rev_args],
@@ -1074,27 +1212,50 @@ class Sweep:
             if len(parts) == 2 and parts[1] == "commit":
                 commit_set[parts[0]] = None
         candidate_commits = list(commit_set.keys())
-        if len(candidate_commits) > 10000:
+        if not candidate_commits or len(candidate_commits) > 10000:
             return False
-        if candidate_commits:
-            try:
-                batch_res = subprocess.run(
-                    ["git", "--no-optional-locks", "-C", str(self.repo_root),
-                     "cat-file", "--batch-check=%(objecttype)"],
-                    input="\n".join(candidate_commits) + "\n",
-                    capture_output=True, text=True, errors="replace", check=False, timeout=30,
-                    env=self._clean_git_env(),
-                )
-            except (OSError, subprocess.SubprocessError):
+        # Require unsigned commits with synthetic test author/committer emails on every commit.
+        try:
+            identity_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout),
+                 "log", "--no-walk", "--stdin", "--format=%ae%x1f%ce%x1f%G?"],
+                input="\n".join(candidate_commits) + "\n",
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if identity_res.returncode != 0:
+            return False
+        identity_lines = identity_res.stdout.splitlines()
+        if len(identity_lines) != len(candidate_commits):
+            return False
+        for line in identity_lines:
+            parts = line.split("\x1f")
+            if len(parts) != 3:
                 return False
-            if batch_res.returncode != 0:
+            author_email, committer_email, sig_status = parts
+            if sig_status != "N":
                 return False
-            batch_lines = [line.strip() for line in batch_res.stdout.splitlines() if line.strip()]
-            if len(batch_lines) != len(candidate_commits):
+            if not self._is_synthetic_test_email(author_email) or not self._is_synthetic_test_email(committer_email):
                 return False
-            for sha, line in zip(candidate_commits, batch_lines):
-                if line != f"{sha} missing":
-                    return False
+        try:
+            batch_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(self.repo_root),
+                 "cat-file", "--batch-check=%(objecttype)"],
+                input="\n".join(candidate_commits) + "\n",
+                capture_output=True, text=True, errors="replace", check=False, timeout=30,
+                env=self._clean_git_env(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if batch_res.returncode != 0:
+            return False
+        batch_lines = [line.strip() for line in batch_res.stdout.splitlines() if line.strip()]
+        if len(batch_lines) != len(candidate_commits):
+            return False
+        for sha, line in zip(candidate_commits, batch_lines):
+            if line != f"{sha} missing":
+                return False
         return True
 
     def _check_archive_space(self, size: int) -> tuple[int, int]:

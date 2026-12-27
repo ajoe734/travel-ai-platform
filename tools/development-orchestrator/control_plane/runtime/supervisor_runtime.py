@@ -413,19 +413,51 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
             ):
                 if key in raw_disk_guard:
                     worktree_overrides[key] = raw_disk_guard[key]
-        cleanup_result = prune_stale_worker_worktrees(config, state, worktree_overrides or None)
+        try:
+            cleanup_result = prune_stale_worker_worktrees(config, state, worktree_overrides or None)
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {exc}"[:240]
+            record["last_cleanup_error"] = err_detail
+            cleanup_result = {
+                "checked": 0,
+                "removed": 0,
+                "skipped": 0,
+                "failed": 1,
+                "archived": 0,
+                "unlocked": 0,
+                "errors": [f"prune_stale_worker_worktrees: {err_detail}"],
+            }
+            console_log(
+                f"disk guard: prune_stale_worker_worktrees failed: {err_detail}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
         # Cleanup archives dirty worktrees; keep that archive bounded so it does
         # not itself fill the disk and perpetuate the dispatch block.
         resolved_cleanup_settings = worktree_cleanup_settings(config, worktree_overrides or None)
         if resolved_cleanup_settings.get("enabled", True):
-            archive_prune = _prune_worktree_archive(resolved_cleanup_settings)
-            if int(archive_prune.get("removed") or 0) > 0:
-                record["last_archive_prune"] = archive_prune
+            try:
+                archive_prune = _prune_worktree_archive(resolved_cleanup_settings)
+                if int(archive_prune.get("removed") or 0) > 0:
+                    record["last_archive_prune"] = archive_prune
+            except Exception as exc:
+                record["last_archive_prune_error"] = f"{type(exc).__name__}: {exc}"[:240]
+                console_log(
+                    f"disk guard: _prune_worktree_archive failed: {exc}",
+                    quiet=SUPERVISOR_LOG_QUIET,
+                )
         # Worktrees were the only thing this sweep reclaimed, so everything else
         # the fleet writes per run grew without a ceiling: 491 MB of worker logs,
         # 7099 chair-review files, 895 worker results, none of it referenced once
         # its run ended. Same cadence, same disk, same sweep.
-        retention_result = prune_runtime_artifacts(config, state)
+        try:
+            retention_result = prune_runtime_artifacts(config, state)
+        except Exception as exc:
+            retention_result = {"removed": 0, "bytes": 0, "errors": [f"{type(exc).__name__}: {exc}"[:240]]}
+            record["last_artifact_retention_error"] = f"{type(exc).__name__}: {exc}"[:240]
+            console_log(
+                f"disk guard: prune_runtime_artifacts failed: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
         if int(retention_result.get("removed") or 0) > 0:
             record["last_artifact_retention"] = retention_result
             try:
@@ -447,9 +479,16 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                     f"disk guard: unable to write runtime_artifact_retention log: {exc}",
                     quiet=SUPERVISOR_LOG_QUIET,
                 )
-        release_prune = prune_stale_releases(config, disk_guard_settings(config))
-        if int(release_prune.get("removed") or 0) > 0 or release_prune.get("ok") is False:
-            record["last_release_prune"] = release_prune
+        try:
+            release_prune = prune_stale_releases(config, disk_guard_settings(config))
+            if int(release_prune.get("removed") or 0) > 0 or release_prune.get("ok") is False:
+                record["last_release_prune"] = release_prune
+        except Exception as exc:
+            record["last_release_prune_error"] = f"{type(exc).__name__}: {exc}"[:240]
+            console_log(
+                f"disk guard: prune_stale_releases failed: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
         record["last_cleanup_at"] = utc_now()
         record["last_cleanup"] = cleanup_result
         changed = True
@@ -470,6 +509,8 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
         changed = True
 
     if dispatch_blocked:
+        if not before_blocked:
+            record.pop("last_notified_at", None)
         record["blocked_since"] = record.get("blocked_since") or utc_now()
         last_notified = parse_runtime_timestamp(str(record.get("last_notified_at") or ""))
         notify_cooldown = max(1.0, float(settings.get("notification_cooldown_seconds", 300.0)))
@@ -508,6 +549,7 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                 changed = True
     elif before_blocked:
         record.pop("blocked_since", None)
+        record.pop("last_notified_at", None)
         record.pop("last_notification_error", None)
         record.pop("last_notification_failed_at", None)
         record.pop("last_dispatch_block_by_source", None)
@@ -516,10 +558,16 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
         record.pop("last_dispatch_block_log_at", None)
         record.pop("last_dispatch_block_log_error", None)
         for event_record in ((state.get("queue") or {}).get("events") or {}).values():
-            if isinstance(event_record, dict) and event_record.get("deferred_reason") == "disk_guard":
+            if isinstance(event_record, dict) and (
+                event_record.get("deferred_reason") == "disk_guard"
+                or event_record.get("blocked_reason") == "disk_guard:blocked"
+            ):
                 event_record.pop("last_deferred_log_at", None)
                 event_record.pop("last_deferred_log_message", None)
                 event_record.pop("last_deferred_log_error", None)
+                event_record.pop("next_retry_at", None)
+                event_record.pop("blocked_reason", None)
+                event_record.pop("deferred_reason", None)
         changed = True
         try:
             write_activity_log(
@@ -666,6 +714,7 @@ def disk_guard_dispatch_blocked(config: dict[str, Any], state: dict[str, Any]) -
     guard = state.setdefault("disk_guard", {})
     guard.update(snapshot)
     guard["dispatch_blocked"] = True
+    guard["blocked_since"] = guard.get("blocked_since") or utc_now()
     guard["reason"] = reason
     guard["last_check_at"] = utc_now()
     return True
@@ -2600,6 +2649,10 @@ def start_worker_for_request(
         )
         return False, reason, None
 
+    if delivery_mode_override != "file_inbox" and disk_guard_dispatch_blocked(config, state):
+        note_dispatch_blocked_by_disk_guard(config, state, "worker_start")
+        return False, "disk_guard:blocked", None
+
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
     result = adapter.deliver(request)
@@ -2781,7 +2834,21 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             event_id_for_log=event_id,
         )
         if not ok:
-            deferred = str(outcome or "").startswith(("resource_admission:", "reviewer_workspace_unavailable:", "disk_guard:"))
+            outcome_text = str(outcome or "")
+            if outcome_text.startswith("disk_guard:"):
+                mark_dispatch_deferred_by_disk_guard(
+                    config,
+                    state,
+                    record,
+                    event_id=event_id,
+                    task_id=event.get("task_id"),
+                    target_agent=event.get("target_display_name") or event.get("target_agent"),
+                )
+                record["error"] = outcome_text
+                record["blocked_reason"] = outcome_text
+                changed = True
+                continue
+            deferred = outcome_text.startswith(("resource_admission:", "reviewer_workspace_unavailable:"))
             record["status"] = "waiting_capacity" if deferred else "failed"
             record["error"] = outcome
             if deferred:

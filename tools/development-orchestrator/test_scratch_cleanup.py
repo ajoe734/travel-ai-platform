@@ -753,7 +753,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         (self.repo / ".orchestrator/state.json").write_text("{}", encoding="utf-8")
         (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
 
-    def _init_fixture_repo(self, path: Path, *, commit: bool = True, untracked: bool = True) -> Path:
+    def _init_fixture_repo(self, path: Path, *, commit: bool = True, untracked: bool = False) -> Path:
         path.mkdir(parents=True, exist_ok=True)
         git(path, "init", "-q", "-b", "main")
         if commit:
@@ -829,8 +829,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
             "    subprocess.run(['git', '-C', str(repo), 'init', '-q', '-b', 'main'], check=True, env=env)\n"
             "    (repo / 'seed.txt').write_text('fixture', encoding='utf-8')\n"
             "    subprocess.run(['git', '-C', str(repo), 'add', 'seed.txt'], check=True, env=env)\n"
-            "    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'seed'], check=True, env=env)\n"
-            "    (repo / 'local.txt').write_text('untracked', encoding='utf-8')\n",
+            "    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'seed'], check=True, env=env)\n",
             encoding="utf-8",
         )
         env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
@@ -1335,7 +1334,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
             git(repo, "config", f"url.{project_abs}.pushInsteadOf", "localproject")
 
         def build_symlink_objects(_cd: Path, repo: Path) -> None:
-            self._init_fixture_repo(repo, commit=False, untracked=True)
+            self._init_fixture_repo(repo, commit=True, untracked=False)
             scratch.Sweep._remove(repo / ".git" / "objects")
             (repo / ".git" / "objects").symlink_to(self.repo / ".git" / "objects")
 
@@ -1348,7 +1347,6 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
             git(repo, "add", "unrelated.txt")
             git(repo, "commit", "-q", "-m", "orphan commit")
             git(repo, "branch", "-D", "main")
-            (repo / "local.txt").write_text("keep me\n", encoding="utf-8")
 
         for label, builder in (
             ("insteadof", build_insteadof),
@@ -1372,7 +1370,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                         self.assertEqual(report["removed"], 0, f"{label} apply={apply_flag}: {report}")
                         self.assertEqual(report["kept"], {"unsaved_git": 1}, f"{label} apply={apply_flag}: {report}")
                         self.assertFalse(any("pytest_fixture_git" in item for item in sweep.entries), sweep.entries)
-                        self.assertTrue((repo / "local.txt").exists())
+                        self.assertTrue((repo / ("unrelated.txt" if label == "orphan_reflog" else "seed.txt")).exists())
                 scratch.Sweep._remove(run_dir)
 
     def test_fixture_becoming_in_use_during_sweep_is_rechecked_and_kept(self) -> None:
@@ -1418,6 +1416,179 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                     scratch.Sweep._remove(run_dir)
                     if old_dir.exists():
                         scratch.Sweep._remove(old_dir)
+
+    def test_post_exit_manual_repo_and_added_files_inside_pytest_case_are_kept(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_args = [
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            str(repo_root / "tests" / "voice_evidence_test.py") + "::test_unreadable_candidate_never_falls_back_to_tool_tree",
+        ]
+
+        # Positive control: pure 7 pytest-created repos are cleaned at +7h.
+        pure_run, pure_state = self._ended_run("pure-voice-evidence-a")
+        pure_env = {**os.environ, "TMPDIR": str(pure_run), "TMP": str(pure_run), "TEMP": str(pure_run)}
+        pure_env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=pure_env, cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("7 passed", proc.stdout)
+        self.offset = 7 * 3600.0
+        pure_preview = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=pure_state, apply=False, proc=self.proc,
+        )
+        pure_report = pure_preview.run()
+        self.assertEqual((pure_report["removed"], pure_report["archived"]), (1, 0), pure_report)
+        self.assertEqual(pure_preview.entries[0].get("pytest_fixture_git"), 7, pure_preview.entries)
+        scratch.Sweep._remove(pure_run)
+
+        # Case 1: manual-backup created directly inside pytest-0/test_unreadable_candidate_neve6 after pytest exits.
+        manual_run, manual_state = self._ended_run("manual-in-case-a")
+        manual_env = {**os.environ, "TMPDIR": str(manual_run), "TMP": str(manual_run), "TEMP": str(manual_run)}
+        manual_env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=manual_env, cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        pytest_of = manual_run / f"pytest-of-{getpass.getuser()}"
+        manual_repo = pytest_of / "pytest-0" / "test_unreadable_candidate_neve6" / "manual-backup"
+        manual_repo.mkdir(parents=True)
+        git(manual_repo, "init", "-q", "-b", "main")
+        (manual_repo / "draft.md").write_text("manual draft\n", encoding="utf-8")
+        git(manual_repo, "add", "draft.md")
+        git(manual_repo, "commit", "-q", "-m", "manual draft")
+        (manual_repo / "notes.txt").write_text("manual untracked\n", encoding="utf-8")
+        for apply_flag in (False, True):
+            with self.subTest(case="manual_backup_dirty", apply=apply_flag):
+                self.offset = 7 * 3600.0
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=manual_state, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, rep)
+                self.assertFalse(any("pytest_fixture_git" in item for item in sw.entries), sw.entries)
+                self.assertTrue((manual_repo / "draft.md").exists())
+                self.assertTrue((manual_repo / "notes.txt").exists())
+        archive_rep = self.sweep(hours=100, state=manual_state, apply=True)
+        self.assertEqual((archive_rep["removed"], archive_rep["archived"]), (1, 1), archive_rep)
+        rel_draft = f"{manual_run.name}/pytest-of-{getpass.getuser()}/pytest-0/test_unreadable_candidate_neve6/manual-backup/draft.md"
+        rel_notes = f"{manual_run.name}/pytest-of-{getpass.getuser()}/pytest-0/test_unreadable_candidate_neve6/manual-backup/notes.txt"
+        self.assertTrue(
+            any(
+                {rel_draft, rel_notes} <= set(tar.getnames())
+                for arc in self.archived()
+                for tar in [tarfile.open(arc, "r:gz")]
+            ),
+            f"missing manual-backup files in {self.archived()}",
+        )
+
+        # Case 2: clean manual-backup with non-synthetic real user email inside pytest case dir.
+        email_run, email_state = self._ended_run("manual-real-email-a")
+        email_env = {**os.environ, "TMPDIR": str(email_run), "TMP": str(email_run), "TEMP": str(email_run)}
+        email_env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=email_env, cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        real_email_repo = (
+            email_run / f"pytest-of-{getpass.getuser()}" / "pytest-0"
+            / "test_unreadable_candidate_neve6" / "manual-real"
+        )
+        real_email_repo.mkdir(parents=True)
+        real_env = {
+            **GIT_ENV,
+            "GIT_AUTHOR_NAME": "Real Owner",
+            "GIT_AUTHOR_EMAIL": "owner@gmail.com",
+            "GIT_COMMITTER_NAME": "Real Owner",
+            "GIT_COMMITTER_EMAIL": "owner@gmail.com",
+        }
+        subprocess.run(["git", "-C", str(real_email_repo), "init", "-q", "-b", "main"], check=True, env=real_env)
+        (real_email_repo / "draft.md").write_text("clean manual\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(real_email_repo), "add", "draft.md"], check=True, env=real_env)
+        subprocess.run(["git", "-C", str(real_email_repo), "commit", "-q", "-m", "manual"], check=True, env=real_env)
+        self.offset = 7 * 3600.0
+        email_sw = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=email_state, apply=False, proc=self.proc,
+        )
+        email_rep = email_sw.run()
+        self.assertEqual((email_rep["removed"], email_rep["archived"]), (0, 0), email_rep)
+        self.assertEqual(email_rep["kept"], {"unsaved_git": 1}, email_rep)
+        scratch.Sweep._remove(email_run)
+
+        # Case 3: post-exit additions directly inside original neve6/repo and neve4/repo/db/migrations.
+        added_run, added_state = self._ended_run("added-files-a")
+        added_env = {**os.environ, "TMPDIR": str(added_run), "TMP": str(added_run), "TEMP": str(added_run)}
+        added_env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=added_env, cwd=str(repo_root), capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        added_pof = added_run / f"pytest-of-{getpass.getuser()}" / "pytest-0"
+        notes_file = added_pof / "test_unreadable_candidate_neve6" / "repo" / "notes.txt"
+        sql_file = added_pof / "test_unreadable_candidate_neve4" / "repo" / "db" / "migrations" / "only-here.sql"
+        notes_file.write_text("added after pytest\n", encoding="utf-8")
+        sql_file.parent.mkdir(parents=True, exist_ok=True)
+        sql_file.write_text("-- only here\n", encoding="utf-8")
+        for apply_flag in (False, True):
+            with self.subTest(case="added_files", apply=apply_flag):
+                self.offset = 7 * 3600.0
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=added_state, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, rep)
+                self.assertFalse(any("pytest_fixture_git" in item for item in sw.entries), sw.entries)
+                self.assertTrue(notes_file.exists())
+                self.assertTrue(sql_file.exists())
+        archive_added = self.sweep(hours=100, state=added_state, apply=True)
+        self.assertEqual((archive_added["removed"], archive_added["archived"]), (1, 1), archive_added)
+        rel_n = f"{added_run.name}/pytest-of-{getpass.getuser()}/pytest-0/test_unreadable_candidate_neve6/repo/notes.txt"
+        rel_s = f"{added_run.name}/pytest-of-{getpass.getuser()}/pytest-0/test_unreadable_candidate_neve4/repo/db/migrations/only-here.sql"
+        found_added = False
+        for arc in self.archived():
+            with tarfile.open(arc, "r:gz") as tar:
+                if {rel_n, rel_s} <= set(tar.getnames()):
+                    found_added = True
+                    break
+        self.assertTrue(found_added, f"missing post-exit added files in {self.archived()}")
+
+        # Case 4: clean synthetic repo created after recorded worker end timestamp.
+        late_run, late_state = self._ended_run("late-after-end-a")
+        late_state["workers"]["late-after-end-a"]["last_event_at"] = "2020-01-01T00:00:00Z"
+        late_case = self._make_pytest_case_dir(late_run, "test_late_case", case_num=0)
+        self._init_fixture_repo(late_case / "repo", commit=True, untracked=False)
+        self.offset = 7 * 3600.0
+        late_sw = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=late_state, apply=False, proc=self.proc,
+        )
+        late_rep = late_sw.run()
+        self.assertEqual((late_rep["removed"], late_rep["archived"]), (0, 0), late_rep)
+        self.assertEqual(late_rep["kept"], {"unsaved_git": 1}, late_rep)
+        scratch.Sweep._remove(late_run)
+
+    def test_remote_with_trailing_space_symlink_to_project_is_kept(self) -> None:
+        run_dir, state = self._ended_run("trailing-space-remote-c")
+        case_dir = self._make_pytest_case_dir(run_dir, "test_space_remote", case_num=0)
+        repo = self._init_fixture_repo(case_dir / "repo", commit=True, untracked=False)
+        link = case_dir / "project "
+        link.symlink_to(self.repo)
+        git(repo, "remote", "add", "origin", "../project ")
+        project_head = git(self.repo, "rev-parse", "HEAD").strip()
+        remote_head = git(repo, "ls-remote", "origin", "HEAD").split()[0]
+        self.assertEqual(remote_head, project_head)
+
+        for apply_flag in (False, True):
+            with self.subTest(apply=apply_flag):
+                self.offset = 7 * 3600.0
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, rep)
+                self.assertFalse(any("pytest_fixture_git" in item for item in sw.entries), sw.entries)
+                self.assertTrue((repo / "seed.txt").exists())
+        scratch.Sweep._remove(run_dir)
 
 
 if __name__ == "__main__":
