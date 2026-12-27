@@ -40,11 +40,17 @@ failure 或有效的動態重現。在 run 52171938542／52115917462 中兩項�
 ```bash
 python3 -c 'import json; from scripts import ci_select_tests as ci; repo=ci.Repository(ci.ROOT); changed=["services/billing/export.py", "tools/development-orchestrator/common.py", "AGENTS.md"]; rows=[]
 for path in changed:
- full, selected=ci.select(repo,[ci.Change("M",path,"100644")]); row=next(item for item in selected if item[0] == "tests/voice_evidence_test.py"); rows.append((path, full, row))
-assert all(not full for _, full, _ in rows); assert all("services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完" in reason for _, _, (_, reason) in rows); print(json.dumps(rows, ensure_ascii=False))'
+ full, selected=ci.select(repo,[ci.Change("M",path,"100644")]); reasons=selected["tests/voice_evidence_test.py"]; rows.append((path, full, reasons))
+assert all(not full for _, full, _ in rows); assert all(any("services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完" in reason for reason in reasons) for _, _, reasons in rows); print(json.dumps(rows, ensure_ascii=False))'
 ```
 
 匯入鏈是：`tests/voice_evidence_test.py -> services/application/offers.py -> services/application/http.py -> services/application/booking.py -> services/application/__main__.py`。
+
+相鄰候選 `129ecd47aafc370073ec008f55d40f563bca1c10`、
+`b3561a75079de3dac612830445723af46017bed7` 與本次候選依序保留在同一支
+PR #589。前兩者的文件 probe 分別缺少完整的驗收對照，及錯把 `selected` 當成
+tuple 序列；本次候選以上述正式回傳型別直接索引並掃描理由清單。本次已原樣實跑該命令並讀取標準輸出；輸出含三個變更路徑各自的
+空 `full` 理由與 `每次都選：services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完`，退出碼為 0。
 
 ## 接回路徑
 
@@ -66,7 +72,7 @@ blocker，避免提前解阻。
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
 | 1. 診斷父卡仍 blocked | 父卡 diff 與 hosted `validate` job。 | PR 合併結果及 dev direct-push 均 3 failed／8,620 passed，證實失敗早於父卡。 | `gh pr view 586 --json ...` 退出碼 0；run 52171938542/job 161328869595（checked-out `de4de010…`、head `eb121ea7…`）；run 52115917462（direct `7c4303f9…`）。 | 未重跑 hosted；DB、瀏覽器、外部整合不是此文件本機驗證。 |
-| 2. 僅作 task-scoped 診斷／文件變更 | 本檔；`scripts/ci_select_tests.py::select` 與三個 assertion。 | 舊檔混同 ERROR 且引暫存 log；新版分列真實 fail／缺環境 ERROR，記錄正式 probe、理由與匯入鏈。 | 上述 `python3 -c` probe 退出碼 0；selector suite 為 3 failed、633 passed、2 errors。 | 本機缺 CI `.venv`；兩個 ERROR 不算通過。未啟動 DB、瀏覽器或外部整合。 |
+| 2. 僅作 task-scoped 診斷／文件變更 | 本檔；`scripts/ci_select_tests.py::select` 與三個 assertion。 | `b3561a75` 的 probe 把 `dict[str, list[str]]` 當 tuple 序列而 `StopIteration`；本次改以測試路徑索引理由清單，再驗證 opaque 理由，並保留真實 fail／缺環境 ERROR 的分列。 | 上述最終 `python3 -c` probe 原樣實跑、讀取標準輸出且退出碼 0；selector suite 為 3 failed、633 passed、2 errors。 | 本機缺 CI `.venv`；兩個 ERROR 不算通過。未啟動 DB、瀏覽器或外部整合。 |
 | 3. task-scoped commit／push／PR 與靜態檢查 | 僅本檔；PR [#589](https://github.com/ajoe734/travel-ai-platform/pull/589)。 | 退修前 `129ecd47aafc370073ec008f55d40f563bca1c10` 缺五項證據；本輪以新 branch HEAD 普通 push 交審，不改寫已發布歷史。 | `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check` 均退出碼 0；提交／push 後以 `git ls-remote` 核對遠端與 PR head。 | PR 更新後的 hosted CI 待平台執行；不可把本機文件檢查當 DB、瀏覽器或外部整合。 |
 | 4. 父卡具體下一步 | 父卡快照：`status=blocked`、`waiting_for=Antigravity2`、`last_update=2026-12-27T21:49:27Z`；`ai_status.py` 兩個 transition symbols。 | 跨卡寫入被 guard 拒絕：`Dispatched worker cannot mutate a different task`；父卡未異動，新版保留有權整合者應做的下一步。 | `AI_NAME=Codex2 .../ai-status.sh show DEV-FIX-9ED733FCA047F00E` 退出碼 0；不直接改 `ai-status.json`。 | 等 #577 merge、hosted CI 與父卡重跑 lifecycle；本 task 無權寫父卡 machine truth。 |
 
