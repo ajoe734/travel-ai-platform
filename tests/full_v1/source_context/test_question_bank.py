@@ -17,6 +17,7 @@ from services.source_context import question_bank as qb
 from services.source_context import ragflow_sync as sync
 from services.source_context.evidence_judge import EvidenceJudge
 from services.source_context.knowledge import EvidenceVerdict
+from tests.full_v1.acceptance.test_cross_channel_knowledge import judge_output
 from tests.full_v1.source_context import test_ragflow_sync_unit as unit
 from tests.full_v1.source_context.test_ragflow_retrieval import (
     TENANT_A, FakeMappingStore, FakeTransport, _build_connector, _make_chunk, _make_mapping, _ok_response,
@@ -759,7 +760,7 @@ def _client(output, status="completed"):
 def test_production_author_and_existing_judge_fit_the_ports(store):
     store.add(BREAKFAST, BREAKFAST_FACT)
     client, create = _client(dict(question=None))
-    judge_client, judged = _client(dict(verdict=dict(status="NO_ANSWER")))
+    judge_client, judged = _client(judge_output("NO_ANSWER", (), ["片段"]))
     result = store.refresh(author=qb.QuestionAuthor(client, "author-model", 5.0),
                            label=EvidenceJudge(judge_client, "label-model", 5.0))
     assert {i["status"] for i in result["items"]} == {"DECLINED"} and not judged.called
@@ -1188,10 +1189,8 @@ def test_hook_replay_recovers_formal_evidence_judge_timeout(store):
     def respond(**kwargs):
         body = json.loads(kwargs["input"])
         verdict = answer(body["question"], [p["text"] for p in body["passages"]])
-        payload = dict(status=verdict.status)
-        if verdict.status in ("FOUND", "CONFLICT"):
-            payload["supports"] = list(verdict.supports)
-        return SimpleNamespace(status="completed", output_text=json.dumps(dict(verdict=payload)))
+        return SimpleNamespace(status="completed", output_text=json.dumps(judge_output(
+            verdict.status, verdict.supports, [p["text"] for p in body["passages"]])))
 
     create.side_effect = respond
     replay = store.index(source, on_index_change=hook)
