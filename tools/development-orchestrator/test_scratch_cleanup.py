@@ -2974,6 +2974,247 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                         self.assertEqual(sw.entries[0].get("pytest_fixture_git"), 9, sw.entries)
                         self.assertFalse(run_dir.exists())
 
+    def test_p_netlink_unavailable_keeps_renamed_reused_and_at_renamed_sockets(self) -> None:
+        scenarios = ("renamed_old_name_reused", "relative_at_renamed")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                run_dir, state = self._ended_run(f"r10-p-{scenario}")
+                case_dir = self._make_pytest_case_dir(run_dir, "test_socket_r10", case_num=0)
+                repo = case_dir / "repo"
+                self._init_fixture_repo(repo)
+                scratch.write_pytest_fixture_git_provenance(case_dir.parent)
+
+                iso_proc = self.repo.parent / f"iso-proc-r10-p-{scenario}"
+                net_dir = iso_proc / "net"
+                net_dir.mkdir(parents=True, exist_ok=True)
+                (iso_proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+
+                def refresh_net() -> str:
+                    table = Path("/proc/net/unix").read_text(encoding="utf-8")
+                    (net_dir / "unix").write_text(table, encoding="utf-8")
+                    return table
+
+                listener1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                listener2: socket.socket | None = None
+                orig_cwd = os.getcwd()
+                sock_path = run_dir / "s"
+                try:
+                    try:
+                        if scenario == "renamed_old_name_reused":
+                            ext_sock = self.repo.parent / f"r10-ext-{os.getpid()}"
+                            ext_sock.unlink(missing_ok=True)
+                            listener1.bind(str(ext_sock))
+                            listener1.listen(1)
+                            ext_sock.rename(sock_path)
+                            # Reuse the exact bind-time pathname with a second active listener.
+                            listener2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            listener2.bind(str(ext_sock))
+                            listener2.listen(1)
+                        else:
+                            try:
+                                os.chdir(run_dir)
+                                listener1.bind("@sock")
+                                listener1.listen(1)
+                                os.rename("@sock", "s")
+                            finally:
+                                os.chdir(orig_cwd)
+
+                        # Confirm listener1 is still live and reachable via run_dir/s.
+                        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        try:
+                            os.chdir(run_dir)
+                            client.connect("s")
+                            accepted, _ = listener1.accept()
+                            accepted.close()
+                        finally:
+                            os.chdir(orig_cwd)
+                            client.close()
+
+                        refresh_net()
+                        self.offset = 7 * 3600.0
+
+                        # When NETLINK_SOCK_DIAG is unavailable, fail closed (keep as in_use).
+                        with mock.patch.object(scratch, "_bound_unix_vfs_ids", return_value=None):
+                            for apply_flag in (False, True):
+                                sw = scratch.Sweep(
+                                    scratch.scratch_cleanup_settings(self.config),
+                                    repo_root=self.repo, state=state, apply=apply_flag, proc=iso_proc,
+                                )
+                                rep = sw.run()
+                                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (scenario, apply_flag, rep))
+                                self.assertEqual(rep["kept"], {"in_use": 1}, (scenario, apply_flag, rep))
+                                self.assertEqual(rep["errors"], [], (scenario, apply_flag, rep))
+                                self.assertTrue(sock_path.exists(), (scenario, apply_flag, sock_path))
+
+                        # With normal netlink, both scenarios are also kept as in_use.
+                        sw_nl = scratch.Sweep(
+                            scratch.scratch_cleanup_settings(self.config),
+                            repo_root=self.repo, state=state, apply=False, proc=iso_proc,
+                        )
+                        rep_nl = sw_nl.run()
+                        self.assertEqual((rep_nl["removed"], rep_nl["archived"]), (0, 0), (scenario, rep_nl))
+                        self.assertEqual(rep_nl["kept"], {"in_use": 1}, (scenario, rep_nl))
+                        self.assertEqual(rep_nl["errors"], [], (scenario, rep_nl))
+                    finally:
+                        os.chdir(orig_cwd)
+                        listener1.close()
+                        if listener2 is not None:
+                            listener2.close()
+
+                    # Positive control: after closing listeners, the attested repo can be cleaned.
+                    refresh_net()
+                    sw_after = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=True, proc=iso_proc,
+                    )
+                    rep_after = sw_after.run()
+                    self.assertEqual((rep_after["removed"], rep_after["archived"]), (1, 0), (scenario, rep_after))
+                    self.assertEqual(rep_after["errors"], [], (scenario, rep_after))
+                    self.assertFalse(run_dir.exists(), (scenario, run_dir))
+                finally:
+                    if run_dir.exists():
+                        scratch.Sweep._remove(run_dir)
+
+    def test_a_external_template_config_abbrev_and_child_umask_semantics(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        with self.subTest(scenario="external_template_variants"):
+            run_dir, state = self._ended_run("r10-a-template-variants")
+            ext_tpl = self.repo.parent / "r10-ext-tpl"
+            hooks_dir = ext_tpl / "hooks"
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            special_hook = hooks_dir / "special"
+            special_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            special_hook.chmod(0o755)
+            global_cfg = self.repo.parent / "r10-global.gitconfig"
+            global_cfg.write_text(f"[init]\n\ttemplateDir = {ext_tpl}\n", encoding="utf-8")
+
+            runner_code = (
+                "import os, pathlib, pytest, subprocess, sys\n"
+                "target, ext_tpl, global_cfg = sys.argv[1:4]\n"
+                "state = {'fired': False, 'copied': {}, 'rcs': {}}\n"
+                "class _InitHook:\n"
+                "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                "    def pytest_runtest_call(self, item):\n"
+                "        if not state['fired']:\n"
+                "            state['fired'] = True\n"
+                "            tp = item.funcargs['tmp_path']\n"
+                "            r1 = tp / 'cfg-global-repo'\n"
+                "            r2 = tp / 'config-env-repo'\n"
+                "            r3 = tp / 'abbrev-templ-repo'\n"
+                "            for r in (r1, r2, r3):\n"
+                "                r.mkdir(parents=True, exist_ok=True)\n"
+                "            env1 = {**os.environ, 'GIT_CONFIG_GLOBAL': global_cfg}\n"
+                "            rc1 = subprocess.run(['git', '-C', str(r1), 'init', '-q'], env=env1, check=False).returncode\n"
+                "            env2 = {**os.environ, 'TPL': ext_tpl}\n"
+                "            rc2 = subprocess.run(['git', '--config-env=init.templateDir=TPL', '-C', str(r2), 'init', '-q'], env=env2, check=False).returncode\n"
+                "            rc3 = subprocess.run(['git', '-C', str(r3), 'init', '-q', f'--templ={ext_tpl}'], check=False).returncode\n"
+                "            state['rcs'] = {'global': rc1, 'config_env': rc2, 'abbrev': rc3}\n"
+                "            for name, r in (('global', r1), ('config_env', r2), ('abbrev', r3)):\n"
+                "                state['copied'][name] = (r / '.git' / 'hooks' / 'special').exists()\n"
+                "                (r / 'local.txt').write_text(f'sole {name}\\n', encoding='utf-8')\n"
+                "        yield\n"
+                "pytest_rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_InitHook()])\n"
+                "assert pytest_rc == 0 and state['fired'], (pytest_rc, state)\n"
+                "assert state['rcs'] == {'global': 0, 'config_env': 0, 'abbrev': 0}, state\n"
+                "assert all(state['copied'].values()), state\n"
+                "print('R10A_TPL_OK', repr(state))\n"
+            )
+            env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+            for k in ("PYTEST_DEBUG_TEMPROOT", "GIT_TEMPLATE_DIR", "GIT_CONFIG_GLOBAL"):
+                env.pop(k, None)
+            proc = subprocess.run(
+                [sys.executable, "-c", runner_code, pytest_target, str(ext_tpl), str(global_cfg)],
+                env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+            self.assertIn("R10A_TPL_OK", proc.stdout, proc.stdout + proc.stderr)
+
+            basetemp = run_dir / pytest_of_name / "pytest-0"
+            case_dir = basetemp / "test_unreadable_candidate_neve0"
+            manifest = json.loads((basetemp / scratch.PYTEST_PROVENANCE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["repos"]), 7, sorted(manifest["repos"]))
+            for repo_name in ("cfg-global-repo", "config-env-repo", "abbrev-templ-repo"):
+                self.assertTrue((case_dir / repo_name / "local.txt").exists(), repo_name)
+                self.assertTrue((case_dir / repo_name / ".git" / "hooks" / "special").exists(), repo_name)
+
+            self.offset = 7 * 3600.0
+            for apply_flag in (False, True):
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (apply_flag, rep))
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, (apply_flag, rep))
+                for repo_name in ("cfg-global-repo", "config-env-repo", "abbrev-templ-repo"):
+                    self.assertTrue((case_dir / repo_name / "local.txt").exists(), (apply_flag, repo_name))
+            scratch.Sweep._remove(run_dir)
+
+        with self.subTest(scenario="child_umask_preserved"):
+            run_dir, state = self._ended_run("r10-a-child-umask")
+            runner_code = (
+                "import json, os, pathlib, pytest, stat, subprocess, sys\n"
+                "target = sys.argv[1]\n"
+                "state = {'fired': False, 'modes': {}}\n"
+                "class _UmaskHook:\n"
+                "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                "    def pytest_runtest_call(self, item):\n"
+                "        if not state['fired']:\n"
+                "            state['fired'] = True\n"
+                "            tp = item.funcargs['tmp_path']\n"
+                "            old_umask = os.umask(0o022)\n"
+                "            try:\n"
+                "                p_run = tp / 'u-run'\n"
+                "                p_call = tp / 'u-call'\n"
+                "                p_popen = tp / 'u-popen'\n"
+                "                rc1 = subprocess.run(['git', 'init', '-q', str(p_run)], umask=0o077, check=False).returncode\n"
+                "                rc2 = subprocess.call(['git', 'init', '-q', str(p_call)], umask=0o077)\n"
+                "                proc = subprocess.Popen(['git', 'init', '-q', str(p_popen)], umask=0o077)\n"
+                "                rc3 = proc.wait()\n"
+                "                assert (rc1, rc2, rc3) == (0, 0, 0), (rc1, rc2, rc3)\n"
+                "                for name, p in (('run', p_run), ('call', p_call), ('popen', p_popen)):\n"
+                "                    state['modes'][name] = {\n"
+                "                        'checkout': oct(stat.S_IMODE(p.lstat().st_mode)),\n"
+                "                        'git': oct(stat.S_IMODE((p / '.git').lstat().st_mode)),\n"
+                "                    }\n"
+                "            finally:\n"
+                "                os.umask(old_umask)\n"
+                "        yield\n"
+                "pytest_rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_UmaskHook()])\n"
+                "assert pytest_rc == 0 and state['fired'], (pytest_rc, state)\n"
+                "print('R10A_UMASK ' + json.dumps(state['modes'], sort_keys=True))\n"
+            )
+            env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+            env.pop("PYTEST_DEBUG_TEMPROOT", None)
+            proc = subprocess.run(
+                [sys.executable, "-c", runner_code, pytest_target],
+                env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+            mode_line = [ln for ln in proc.stdout.splitlines() if ln.startswith("R10A_UMASK ")]
+            self.assertEqual(len(mode_line), 1, proc.stdout + proc.stderr)
+            modes = json.loads(mode_line[0][len("R10A_UMASK "):])
+            self.assertEqual(
+                modes["run"], modes["popen"], f"subprocess.run altered umask semantics: {modes}"
+            )
+            self.assertEqual(
+                modes["call"], modes["popen"], f"subprocess.call altered umask semantics: {modes}"
+            )
+            self.assertEqual(modes["popen"], {"checkout": "0o700", "git": "0o700"}, modes)
+
+            basetemp = run_dir / pytest_of_name / "pytest-0"
+            manifest = json.loads((basetemp / scratch.PYTEST_PROVENANCE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["repos"]), 7, sorted(manifest["repos"]))
+            scratch.Sweep._remove(run_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

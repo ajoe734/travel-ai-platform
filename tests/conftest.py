@@ -21,6 +21,7 @@ import inspect
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -52,23 +53,52 @@ _ORIG_CALL = subprocess.call
 _RUN_SIG = inspect.signature(_ORIG_RUN)
 _CALL_SIG = inspect.signature(_ORIG_CALL)
 _POPEN_SIG = inspect.signature(subprocess.Popen)
-_NONEMPTY_ENV_UNSAFE = {"GIT_TEMPLATE_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
+_NONEMPTY_ENV_UNSAFE = {"GIT_TEMPLATE_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG"}
+_UNSAFE_GIT_CONFIG_KEYS = {"core.bare", "core.worktree", "init.templatedir", "core.hookspath", "include.path"}
+_SAFE_GLOBAL_FLAGS = {
+    "--no-pager",
+    "--no-replace-objects",
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+}
+_SAFE_INIT_FLAGS = {"-q", "--quiet"}
+_SAFE_INIT_VALUE_PREFIXES = ("--initial-branch=", "--object-format=", "--ref-format=")
+_SAFE_INIT_VALUE_FLAGS = {"-b", "--initial-branch", "--object-format", "--ref-format"}
+_REAL_GIT = shutil.which("git")
 _SUBPROCESS_HOOK_INSTALLED = False
 
 
-def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Path, bool] | None:
+def _is_unsafe_config_key(cfg_key: str) -> bool:
+    key = cfg_key.strip().lower()
+    if not key:
+        return True
+    if key in _UNSAFE_GIT_CONFIG_KEYS or key.startswith("includeif."):
+        return True
+    if key.startswith("url.") and (key.endswith(".insteadof") or key.endswith(".pushinsteadof")):
+        return True
+    return False
+
+
+def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Path, bool, str] | None:
     if not isinstance(cmd_args, (list, tuple)) or not cmd_args:
         return None
     try:
         tokens = [os.fsdecode(os.fspath(tok)) for tok in cmd_args]
-        exec_name = Path(os.fsdecode(os.fspath(executable))).name if executable is not None else ""
+        exec_str = os.fsdecode(os.fspath(executable)) if executable is not None else ""
+        exec_name = Path(exec_str).name if executable is not None else ""
     except (TypeError, OSError):
         return None
     if executable is not None:
         if exec_name != "git":
             return None
-    elif Path(tokens[0]).name != "git":
-        return None
+        git_cmd = exec_str
+    else:
+        if Path(tokens[0]).name != "git":
+            return None
+        git_cmd = tokens[0]
     try:
         if cwd is not None:
             base_dir = Path(os.fsdecode(os.fspath(cwd)))
@@ -79,8 +109,6 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Pa
     except (TypeError, OSError):
         return None
 
-    unsafe_config_keys = {"core.bare", "core.worktree", "init.templatedir", "core.hookspath", "include.path"}
-    global_with_value = {"--namespace", "--super-prefix", "--config-env", "--exec-path"}
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
@@ -99,35 +127,31 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Pa
             idx += 1
             continue
         if tok == "-c":
-            if idx + 1 >= len(tokens):
+            if idx + 1 >= len(tokens) or "=" not in tokens[idx + 1]:
                 return None
-            cfg_key = tokens[idx + 1].partition("=")[0].strip().lower()
-            if cfg_key in unsafe_config_keys or cfg_key.startswith("includeif."):
+            cfg_key = tokens[idx + 1].partition("=")[0]
+            if _is_unsafe_config_key(cfg_key):
                 return None
             idx += 2
             continue
         if tok.startswith("-c") and len(tok) > 2:
-            cfg_key = tok[2:].partition("=")[0].strip().lower()
-            if cfg_key in unsafe_config_keys or cfg_key.startswith("includeif."):
+            expr = tok[2:]
+            if "=" not in expr or _is_unsafe_config_key(expr.partition("=")[0]):
                 return None
             idx += 1
             continue
-        if tok in {"--bare", "--git-dir", "--work-tree"} or tok.startswith(("--git-dir=", "--work-tree=")):
-            return None
-        if tok in global_with_value:
-            if idx + 1 >= len(tokens):
-                return None
-            idx += 2
+        if tok in _SAFE_GLOBAL_FLAGS:
+            idx += 1
             continue
+        # Strict allowlist: reject unknown flags, abbreviations, --config-env,
+        # --git-dir, --work-tree, --exec-path, --namespace, --bare, etc.
         if tok.startswith("-"):
-            idx += 1
-            continue
+            return None
         break
     if idx >= len(tokens) or tokens[idx] != "init":
         return None
     idx += 1
 
-    init_with_value = {"-b", "--initial-branch", "--object-format", "--ref-format"}
     seen_double_dash = False
     target: Path | None = None
     while idx < len(tokens):
@@ -137,19 +161,21 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Pa
                 seen_double_dash = True
                 idx += 1
                 continue
-            if (
-                tok in {"--bare", "--separate-git-dir", "--template"}
-                or tok.startswith(("--separate-git-dir=", "--template="))
-            ):
-                return None
-            if tok in init_with_value:
+            if tok in _SAFE_INIT_FLAGS:
+                idx += 1
+                continue
+            if tok in _SAFE_INIT_VALUE_FLAGS:
                 if idx + 1 >= len(tokens):
                     return None
                 idx += 2
                 continue
-            if tok.startswith("-"):
+            if (tok.startswith("-b") and len(tok) > 2) or tok.startswith(_SAFE_INIT_VALUE_PREFIXES):
                 idx += 1
                 continue
+            # Strict allowlist: reject --template, --templ=..., --bare,
+            # --separate-git-dir, --shared, and any unknown flag/abbreviation.
+            if tok.startswith("-"):
+                return None
         if target is not None:
             return None
         target = base_dir / tok
@@ -157,7 +183,44 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Pa
     has_positional_target = target is not None
     if target is None:
         target = base_dir
-    return target.resolve(strict=False), has_positional_target
+    return target.resolve(strict=False), has_positional_target, git_cmd
+
+
+def _effective_git_config_is_safe(
+    git_cmd: str,
+    basetemp_resolved: Path,
+    effective_env: Mapping[Any, Any],
+) -> bool:
+    if not _REAL_GIT:
+        return False
+    try:
+        probe_env = {os.fsdecode(k): os.fsdecode(v) for k, v in effective_env.items()}
+        resolved_git = shutil.which(git_cmd, path=probe_env.get("PATH", os.defpath))
+        if not resolved_git:
+            return False
+        if Path(resolved_git).resolve(strict=False) != Path(_REAL_GIT).resolve(strict=False):
+            return False
+        probe_env["GIT_CEILING_DIRECTORIES"] = str(basetemp_resolved.parent)
+        res = _ORIG_RUN(
+            [_REAL_GIT, "--no-optional-locks", "config", "--list", "--null", "--includes"],
+            cwd=str(basetemp_resolved),
+            env=probe_env,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, TypeError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+    for raw_item in res.stdout.split(b"\0"):
+        if not raw_item:
+            continue
+        raw_key, _sep, _raw_val = raw_item.partition(b"\n")
+        key = os.fsdecode(raw_key).strip().lower()
+        if key in _UNSAFE_GIT_CONFIG_KEYS or key.startswith("includeif."):
+            return False
+    return True
 
 
 def _ancestors_owned_non_symlinks(path: Path, stop_dir: Path, uid: int, *, require_exist: bool) -> bool:
@@ -211,7 +274,16 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
             return None
         popen_bound = _POPEN_SIG.bind_partial(*popenargs, **popen_kwargs)
         args = popen_bound.arguments.get("args")
-        if popen_bound.arguments.get("shell") or popen_bound.arguments.get("user") is not None:
+        if (
+            popen_bound.arguments.get("shell")
+            or popen_bound.arguments.get("user") is not None
+            or popen_bound.arguments.get("group") is not None
+            or popen_bound.arguments.get("extra_groups") is not None
+            or popen_bound.arguments.get("preexec_fn") is not None
+        ):
+            return None
+        umask_arg = popen_bound.arguments.get("umask", -1)
+        if umask_arg is not None and umask_arg != -1:
             return None
         env = popen_bound.arguments.get("env")
         if env is not None:
@@ -231,7 +303,7 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
         parsed = _parse_git_init_target(executable, args, cwd)
         if parsed is None:
             return None
-        target_resolved, has_positional_target = parsed
+        target_resolved, has_positional_target, git_cmd = parsed
         config = _ACTIVE_CONFIG_STACK[-1]
         created = config.stash.get(_CREATED_GIT_REPOS_KEY, None)
         if created is None or target_resolved in created:
@@ -247,6 +319,8 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
         if not _ancestors_owned_non_symlinks(
             target_resolved, basetemp_resolved, uid, require_exist=not has_positional_target
         ):
+            return None
+        if not _effective_git_config_is_safe(git_cmd, basetemp_resolved, effective_env):
             return None
         git_dir = target_resolved / ".git"
         if os.path.lexists(git_dir):

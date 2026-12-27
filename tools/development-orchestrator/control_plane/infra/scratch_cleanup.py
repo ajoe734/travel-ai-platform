@@ -940,6 +940,99 @@ def _bound_unix_vfs_ids() -> set[tuple[int, int]] | None:
                 pass
 
 
+def _find_socket_entries(path: Path) -> tuple[list[tuple[Path, os.stat_result]], str | None]:
+    sockets: list[tuple[Path, os.stat_result]] = []
+    try:
+        root_st = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return sockets, None
+    except OSError as exc:
+        return sockets, f"cannot scan sockets under {path}: {exc}"[:240]
+    if stat.S_ISSOCK(root_st.st_mode):
+        sockets.append((path, root_st))
+        return sockets, None
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        return sockets, None
+    pending = [path]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                for child in it:
+                    try:
+                        info = child.stat(follow_symlinks=False)
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EACCES, errno.EPERM):
+                            return sockets, f"cannot scan sockets under {child.path}: {exc}"[:240]
+                        continue
+                    if stat.S_ISSOCK(info.st_mode):
+                        sockets.append((Path(child.path), info))
+                    elif stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                        pending.append(Path(child.path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                return sockets, f"cannot scan sockets under {directory}: {exc}"[:240]
+            continue
+    return sockets, None
+
+
+def socket_in_use_reason(path: Path, *, proc: Path = Path("/proc")) -> tuple[str | None, str | None]:
+    """Return `(reason, error)` if any AF_UNIX socket under `path` may be bound."""
+    sockets, scan_err = _find_socket_entries(path)
+    if scan_err is not None:
+        return "proc_unreadable", scan_err
+    if not sockets:
+        return None, None
+    unix_table = proc / "net" / "unix"
+    try:
+        table = os.fsdecode(unix_table.read_bytes())
+    except OSError as exc:
+        return "proc_unreadable", f"cannot inspect bound unix sockets: {exc}"[:240]
+    sock_paths: set[str] = set()
+    sock_ids: set[tuple[int, int]] = set()
+    sock_vfs_ids: set[tuple[int, int]] = set()
+    for sock_path, sock_st in sockets:
+        sock_paths.add(str(sock_path))
+        sock_paths.add(str(sock_path.resolve(strict=False)))
+        sock_ids.add((sock_st.st_dev, sock_st.st_ino))
+        sock_vfs_ids.add((sock_st.st_dev, sock_st.st_ino & 0xFFFFFFFF))
+    bound_vfs_ids = _bound_unix_vfs_ids()
+    # Without NETLINK_SOCK_DIAG VFS identities, /proc/net/unix cannot rule out
+    # renamed sockets whose old name was reused or relative @-prefixed binds
+    # renamed to another name. Fail closed.
+    if bound_vfs_ids is None:
+        return "in_use", None
+    if sock_vfs_ids & bound_vfs_ids:
+        return "in_use", None
+    lines = table.splitlines()
+    for line in lines[1:]:
+        parts = line.split(None, 7)
+        if len(parts) < 8:
+            continue
+        raw_path = parts[7].rstrip("\r\n")
+        if not raw_path:
+            continue
+        if raw_path.startswith("@"):
+            if any(p == raw_path or p.endswith("/" + raw_path) for p in sock_paths):
+                return "in_use", None
+            continue
+        if not raw_path.startswith("/"):
+            return "in_use", None
+        if raw_path in sock_paths:
+            return "in_use", None
+        try:
+            target_st = os.lstat(raw_path)
+        except (FileNotFoundError, NotADirectoryError, OSError):
+            continue
+        if (target_st.st_dev, target_st.st_ino) in sock_ids:
+            return "in_use", None
+    return None, None
+
+
 class Sweep:
     def __init__(
         self,
@@ -1898,86 +1991,14 @@ class Sweep:
 
     @staticmethod
     def _find_socket_entries(path: Path) -> list[tuple[Path, os.stat_result]]:
-        sockets: list[tuple[Path, os.stat_result]] = []
-        try:
-            root_st = path.lstat()
-        except OSError:
-            return sockets
-        if stat.S_ISSOCK(root_st.st_mode):
-            sockets.append((path, root_st))
-            return sockets
-        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
-            return sockets
-        pending = [path]
-        while pending:
-            directory = pending.pop()
-            try:
-                with os.scandir(directory) as it:
-                    for child in it:
-                        try:
-                            info = child.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        if stat.S_ISSOCK(info.st_mode):
-                            sockets.append((Path(child.path), info))
-                        elif stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-                            pending.append(Path(child.path))
-            except OSError:
-                continue
+        sockets, _err = _find_socket_entries(path)
         return sockets
 
     def _socket_in_use_reason(self, path: Path, name: str) -> str | None:
-        sockets = self._find_socket_entries(path)
-        if not sockets:
-            return None
-        unix_table = self.proc / "net" / "unix"
-        try:
-            table = os.fsdecode(unix_table.read_bytes())
-        except OSError as exc:
-            self.errors.append(f"{name}: cannot inspect bound unix sockets: {exc}"[:240])
-            return "proc_unreadable"
-        sock_paths: set[str] = set()
-        sock_ids: set[tuple[int, int]] = set()
-        sock_vfs_ids: set[tuple[int, int]] = set()
-        for sock_path, sock_st in sockets:
-            sock_paths.add(str(sock_path))
-            sock_paths.add(str(sock_path.resolve(strict=False)))
-            sock_ids.add((sock_st.st_dev, sock_st.st_ino))
-            sock_vfs_ids.add((sock_st.st_dev, sock_st.st_ino & 0xFFFFFFFF))
-        bound_vfs_ids = _bound_unix_vfs_ids()
-        if bound_vfs_ids is not None and (sock_vfs_ids & bound_vfs_ids):
-            return "in_use"
-        lines = table.splitlines()
-        for line in lines[1:]:
-            parts = line.split(None, 7)
-            if len(parts) < 8:
-                continue
-            raw_path = parts[7].rstrip("\r\n")
-            if not raw_path:
-                continue
-            if raw_path.startswith("@"):
-                if any(p == raw_path or p.endswith("/" + raw_path) for p in sock_paths):
-                    return "in_use"
-                if bound_vfs_ids is None and any(sock_path.name.startswith("@") for sock_path, _ in sockets):
-                    return "in_use"
-                continue
-            if not raw_path.startswith("/"):
-                return "in_use"
-            if raw_path in sock_paths:
-                return "in_use"
-            try:
-                target_st = os.lstat(raw_path)
-            except (FileNotFoundError, NotADirectoryError):
-                if bound_vfs_ids is None:
-                    return "in_use"
-                continue
-            except OSError:
-                continue
-            if bound_vfs_ids is None and not stat.S_ISSOCK(target_st.st_mode):
-                return "in_use"
-            if (target_st.st_dev, target_st.st_ino) in sock_ids:
-                return "in_use"
-        return None
+        reason, err = socket_in_use_reason(path, proc=self.proc)
+        if err is not None:
+            self.errors.append(f"{name}: {err}"[:240])
+        return reason
 
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""

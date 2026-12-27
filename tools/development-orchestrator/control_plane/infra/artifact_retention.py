@@ -33,6 +33,7 @@ from control_plane.infra.scratch_cleanup import (
     open_task_texts,
     path_referenced_in_text,
     process_reference_texts,
+    socket_in_use_reason,
 )
 from control_plane.infra.worktree_maintenance import (
     _contains_nested_git_worktree_or_repo,
@@ -973,6 +974,19 @@ def prune_stale_releases(
             ):
                 skipped_protected.append(rel_name)
                 continue
+            sock_reason, sock_err = socket_in_use_reason(release_path, proc=proc)
+            if sock_reason == "proc_unreadable":
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": sock_err or "cannot inspect bound unix sockets",
+                }
+            if sock_reason is not None:
+                skipped_protected.append(rel_name)
+                continue
 
             wt_records, wt_err = _registered_worktrees_checked(repo_root)
             if wt_err is not None or wt_records is None:
@@ -1013,7 +1027,35 @@ def prune_stale_releases(
                 skipped_protected.append(rel_name)
                 continue
 
-            prev_fp = status_fp
+            # Re-check live usage, bound sockets, session claim, board, and state
+            # immediately before removing the release worktree.
+            if os.path.lexists(release_path / ".orchestrator-session"):
+                skipped_protected.append(rel_name)
+                continue
+            try:
+                proc_texts = process_reference_texts(proc)
+            except OSError as exc:
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": f"process query failed: {exc}"[:240],
+                }
+            sock_reason, sock_err = socket_in_use_reason(release_path, proc=proc)
+            if sock_reason == "proc_unreadable":
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": sock_err or "cannot inspect bound unix sockets",
+                }
+            if sock_reason is not None:
+                skipped_protected.append(rel_name)
+                continue
             open_texts, status_path, status_fp, refresh_err = _refresh_status_if_changed(
                 status_path, status_fp, open_texts, default_status_path
             )
@@ -1026,7 +1068,29 @@ def prune_stale_releases(
                     "skipped_protected": len(skipped_protected),
                     "error": refresh_err,
                 }
-            if status_fp != prev_fp and _release_is_protected(
+            if state is None and os.path.lexists(state_file):
+                try:
+                    loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                    if not isinstance(loaded, dict):
+                        return {
+                            "enabled": True,
+                            "ok": False,
+                            "removed": len(removed),
+                            "releases": removed[:10],
+                            "skipped_protected": len(skipped_protected),
+                            "error": "unreadable state_file: not a JSON object",
+                        }
+                    state_refs = _protected_state_refs(loaded)
+                except (OSError, ValueError, TypeError) as exc:
+                    return {
+                        "enabled": True,
+                        "ok": False,
+                        "removed": len(removed),
+                        "releases": removed[:10],
+                        "skipped_protected": len(skipped_protected),
+                        "error": f"unreadable state_file: {exc}"[:240],
+                    }
+            if _release_is_protected(
                 release_path,
                 repo_root=open_repo_root,
                 artifact_root=artifact_root,
