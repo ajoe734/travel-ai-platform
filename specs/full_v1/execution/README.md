@@ -4,6 +4,15 @@
 
 本文件依 [AI_COLLABORATION_GUIDE.md §0.7](../../../AI_COLLABORATION_GUIDE.md) 記錄實作依據、本機驗證與待 hosted CI（PostgreSQL 16）執行之項目。
 
+## FV1-UI-MERCHANT-DEV-3 排程授權隔離
+
+此修正承接原卡 `FV1-UI-MERCHANT` 的執行層缺口，不包含其持續規則預覽、暫停、撤回 UI 或外部驗收。`evaluate_due_schedules` 使用唯讀 `lock_rows=False` 路徑，透過 `AuthorizationService.is_execution_authorization_reference_effective` 與實際派送的 `mark_dispatched` 共用 approval/grant 的有效性判定；查詢不建立 AuthorizationUse、不扣用量也不寫授權紀錄。
+
+| 驗收觸發 | 實作與可重跑證據 | 本機結果與限制 |
+| --- | --- | --- |
+| 中間一筆在閘道通過後才被拒絕 | `ExecutionWorker.dispatch_task` 將 `AuthorizationError` 限縮於授權記錄／claim savepoint；回滾後只寫該 Work 的 `execution.schedule_blocked` 並回 `BLOCKED_AUTHORIZATION`。`tests/full_v1/execution/test_schedule_authorization_isolation.py` 以三個不同 Work／授權替身驗證兩筆繼續派送，中間一筆零 attempt、零 lease、零渠道寫入，且直接派送及非授權例外仍拋出。 | `/tmp/venv/bin/python -m pytest -q tests/full_v1/execution tests/full_v1/authorization tests/authorization_service_test.py`：217 passed。外部渠道為 `OtaDelayedPublicationMock`。 |
+| 持續規則暫停、撤回、到期、範圍不符與跨租戶 | 既有 `tests/full_v1/authorization/test_standing_rules.py` 覆蓋正式 `pause_standing_rule`/`resume_standing_rule`/`revoke_approval` 生命週期；排程閘道不再直接以 `approval_is_effective` 代替 grant 判定。 | 本 VM 未提供 PostgreSQL 連線，隔離 `tests/db/full_v1_execution/` 與新增排程—持續規則端對端案例待同 SHA 的 hosted `db-repository-tests`；未宣稱已本機實跑。 |
+
 ## 驗收與證據對照表
 
 | 驗收項 / V1-AT | 原始碼依據與修改位置 | 舊版問題 → 修正後行為 | 命令、結果與證據位置 | 未驗項與具體限制 |
