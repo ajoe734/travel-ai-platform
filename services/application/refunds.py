@@ -160,7 +160,7 @@ def merchant(journey, context, preview_id, step, body, nonce, key):
     source = OriginalPayment(journey.store)
     if tenant != source.tenant or dict(context.actor) != EMPLOYEE:
         raise PermissionError
-    with decisions.membership_enforced(), journey.repository.short_tx(tenant) as conn:
+    with decisions.member_tx(journey.repository, tenant) as conn:
         approval_repository.lock_authority(conn, tenant)
         decisions.require_member(conn, tenant, ACTOR)
         row = conn.execute("""SELECT preview_payload,payload_hash FROM remedy_preview

@@ -32,12 +32,17 @@ def require_member(conn, tenant, actor):
 
 
 @contextmanager
-def membership_enforced():
-    """寫入前等鎖時資格也可能到期。資料庫的據點限制會拒絕寫入，整筆回滾後視為沒有權限。"""
+def member_tx(repository, tenant):
+    """決定所用的交易。寫入前等鎖時資格也可能到期，資料庫的據點限制會拒絕寫入，整筆回滾。
+
+    此時重新開啟交易核對資格：已失效由 short_tx 拒絕，資格仍在就是資料庫授權設定錯誤，照原樣拋出。
+    """
     try:
-        yield
-    except InsufficientPrivilege as exc:
-        raise PermissionError("據點資格已失效") from exc
+        with repository.short_tx(tenant) as conn:
+            yield conn
+    except InsufficientPrivilege:
+        with repository.short_tx(tenant):
+            raise
 
 
 def is_manager(conn, tenant, actor):

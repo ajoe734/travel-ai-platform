@@ -93,6 +93,27 @@ def test_view_is_refused_without_any_store_role(status, visible):
         decisions.view(SimpleNamespace(execute=execute), decision, "work-1", lambda matched: {}, True, lambda: True, "actor-1")
 
 
+@pytest.mark.parametrize("member", [True, False])
+def test_database_refusal_is_a_lost_membership_only_when_it_is_gone(member):
+    """寫入被據點限制拒絕時重新核對資格。資格仍在就是資料庫授權設定錯誤，不得蓋成沒有權限。"""
+    from contextlib import contextmanager
+    from psycopg.errors import InsufficientPrivilege
+    from services.application import decisions
+    opened = []
+
+    @contextmanager
+    def short_tx(tenant):
+        opened.append(tenant)
+        if len(opened) > 1 and not member:
+            raise PermissionError("store access denied")
+        yield "conn"
+
+    with pytest.raises(InsufficientPrivilege if member else PermissionError):
+        with decisions.member_tx(SimpleNamespace(short_tx=short_tx), "store"):
+            raise InsufficientPrivilege
+    assert opened == ["store", "store"]
+
+
 @pytest.mark.parametrize("bound", [True, False])
 @pytest.mark.parametrize("status,shown_as", [("APPROVED", "APPROVED"), ("REVOKED", "REVOKED"), ("REJECTED", "REJECTED"),
                                              ("SUPERSEDED", "SUPERSEDED")])

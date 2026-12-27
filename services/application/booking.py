@@ -210,7 +210,7 @@ def command(repository, url, store, context, work, action, body, nonce, key):
     customer = context.subject_kind == "TRAVELER"
     if tenant != store["store"] or context.actor != (TRAVELER if customer else EMPLOYEE):
         raise PermissionError
-    with decisions.membership_enforced(), repository.short_tx(tenant) as conn:
+    with decisions.member_tx(repository, tenant) as conn:
         approval_repository.lock_authority(conn, tenant)
         if not customer:
             decisions.require_member(conn, tenant, ACTOR)
