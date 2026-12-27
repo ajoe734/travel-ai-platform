@@ -30,7 +30,8 @@
 // 結果」後呼叫 Interaction.forget() 的依據（見 interaction.mjs forget() 的既有說明）；
 // 失敗或未查核到時完全不影響既有流程，繼續交由 interaction.mjs 既有的弱證據查核與人工
 // 確認收尾，不是取代、是補一條更快、更可信的確認管道。
-import { application, transferable } from './application.mjs';
+import { application, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
+import { canMarkNotification, identifier, reportReference, scheduleCommands, validate } from './forms.mjs';
 import { Interaction } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -165,7 +166,7 @@ function renderTransferReceipt(receipt) {
       <button data-act="check-transfer" id="check-transfer-btn">重新查核轉接結果</button></p>`;
   }
   const label = receipt.state === 'REQUESTED' ? `已送出轉接請求${only}，尚未接通` :
-    receipt.state === 'FAILED' ? '轉接失敗，渠道未能提出轉接' : esc(receipt.state);
+    receipt.state === 'FAILED' ? '轉接失敗，未接通' : esc(receipt.state);
   const action = receipt.state === 'REQUESTED'
     ? '<button data-act="check-transfer" id="check-transfer-btn">查核轉接結果</button>' : '';
   return `${retryHint}<p class="muted">上次轉接結果：${label}</p>${action}`;
@@ -175,9 +176,23 @@ function renderTransferReceipt(receipt) {
 // 一格——否則 A 店的轉接結果會在登出換 B 店之後還殘留在畫面上（跨租戶洩漏）。鍵不含
 // session／attempt 是因為畫面本來就只呈現「這個 Thread 上次一次轉接嘗試」的結果，同一把鍵
 // 被下一次嘗試覆寫是預期行為，不是洩漏。
-function transferReceiptKey(context, threadId) {
-  if (!context || !threadId) return undefined;
-  return JSON.stringify([context.tenant_id, context.subject_kind, threadId]);
+function resourceIdentity(context, id) {
+  if (!context || !id) return undefined;
+  return JSON.stringify([context.tenant_id, context.subject_kind, context.actor_id, context.login_ref, context.store_snapshot, id]);
+}
+
+// 工作沿用這次轉接的本地操作鍵。其他通話的接通狀態與供應商編號都不能作為依據。
+function failedTransferWork({ context, data, route, pending }, receipt) {
+  if (pending || route?.group !== 'thread' || !identifier(receipt?.attempt_id) ||
+      receipt.attempt_id !== receipt.localAttempt || receipt.checkError || !receipt.caseId ||
+      data?.header?.tenant_id !== context.tenant_id || data.header.thread?.id !== route.id ||
+      data.header.thread.tenant_id !== context.tenant_id) return;
+  const session = data.sessions?.find(s => s.session_id === receipt.sessionId);
+  if (session?.channel_type !== 'VOICE' || session.case?.id !== receipt.caseId ||
+      session.case.tenant_id !== context.tenant_id) return;
+  const failed = receipt.evidence ? receipt.state === 'REQUESTED' && receipt.evidence.status === 'FAILED' &&
+    receipt.evidence.connected === false && receipt.evidence.connected_at === null : receipt.state === 'FAILED';
+  if (failed) return receipt.attempt_id;
 }
 
 // data.operations（services/conversations/timeline_projection.py:1248，與 data.events 一起
@@ -285,6 +300,7 @@ function renderThread(state, lastTransferReceipt, pendingConfirmation, continuat
     ? `data-act="${act}"` : 'aria-disabled="true" aria-describedby="lease-note"'}>${label}</button>`;
   const activeWork = h.active_work;
   const transferTargets = transferable(data.sessions);
+  const followup = failedTransferWork(state, lastTransferReceipt);
   // 上次轉接的通話已不在清單時，由真人重新選擇，不自動換成另一通電話。
   const chooseTarget = lastTransferReceipt && !transferTargets.some(s => s.session_id === lastTransferReceipt.sessionId);
   return `
@@ -347,6 +363,7 @@ function renderThread(state, lastTransferReceipt, pendingConfirmation, continuat
           : '<p class="muted">目前沒有可轉接的語音 session。</p>'}
         ${renderTransferReceipt(lastTransferReceipt)}
       </div>` : '<p class="muted">目前身分或狀態沒有可操作的項目。</p>'}
+    ${followup ? `<button data-act="open-work" data-item="${esc(followup)}" id="open-work-${esc(followup)}">查看未接通的跟催工作</button>` : ''}
   </section>
   <button data-act="recheck" id="thread-refresh-btn">重新整理</button>
   <button data-act="back" id="back-btn">返回</button>
@@ -426,11 +443,11 @@ const DECISION_NEXT = {
   refund: '決定已記錄。退款仍須旅客確認，款項是否退回以原付款渠道的查核結果為準。',
 };
 const amountOf = (d, value = d.amount) => `${esc(value)} ${esc(d.currency)}（最小單位）`;
-const deadline = value => `<time datetime="${esc(value)}">${esc(new Date(value).toLocaleString('zh-TW', { year: 'numeric',
+const deadline = (value, timeZone) => `<time datetime="${esc(value)}">${esc(new Date(value).toLocaleString('zh-TW', { timeZone, year: 'numeric',
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short' }))}</time>`;
 
 function renderDecisions(state) {
-  const { items, unavailable } = state.data;
+  const { items, unavailable, paused } = state.data;
   const writable = state.context.capabilities.includes('workbench:write');
   return `
   <h2 id="decisions-heading" tabindex="-1">必要處理事項</h2>
@@ -439,12 +456,24 @@ function renderDecisions(state) {
     <p>${esc(d.reason)}</p>
     <p class="muted">期限 ${deadline(d.expires_at)}</p>
     ${writable ? `<button data-act="open-decision" data-item="${esc(d.id)}" id="open-decision-${esc(d.id)}">查看並決定${DECISION_KIND[d.kind] ?? ''}</button>` : ''}
-  </li>`).join('')}</ul></section>` : unavailable ? '' : '<p id="decisions-empty">目前沒有需要您決定的訂位或退款。</p>'}
+  </li>`).join('')}</ul></section>` : unavailable || paused ? '' : '<p id="decisions-empty">目前沒有需要您決定的訂位或退款。</p>'}
   ${unavailable ? `<p class="notice" id="decisions-unavailable">${items.length ? '另' : ''}有 ${esc(String(unavailable))} 筆的原報價或試算無法核對，不能在這裡決定。須重新報價或重新試算。</p>` : ''}
+  ${paused ? `<p class="notice" id="decisions-paused">${items.length || unavailable ? '另' : ''}有 ${esc(String(paused))} 筆因渠道暫停而無法處理。渠道恢復後，請重新整理再查看。</p>` : ''}
   ${items.length && !writable ? '<p class="muted">目前身分只能查看，不能決定。</p>' : ''}
   <button data-act="recheck" id="decisions-refresh-btn">重新整理</button>
   <button data-act="back" id="back-btn">返回</button>
   <button data-act="logout" id="logout-btn">登出</button>`;
+}
+
+function decisionPanel(options, action) {
+  return `
+  <section class="card" id="decision-panel">
+    <fieldset>
+      <legend>請選擇一項決定</legend>
+      ${options.map((o, i) => `<label class="choice" for="decision-option-${i}"><input type="radio" name="decision-option" id="decision-option-${i}">${esc(o.description)}</label>`).join('')}
+    </fieldset>
+    <button data-act="${action}" id="${action}-btn">送出決定</button>
+  </section>`;
 }
 
 function renderDecision(state, notice) {
@@ -479,24 +508,508 @@ function renderDecision(state, notice) {
     </dl>
     <p class="muted">內容版本 ${esc(String(d.revision))}　${esc(d.payload_hash)}</p>
   </section>
-  ${actions.includes('choose') ? `
-  <section class="card" id="decision-panel">
-    <fieldset>
-      <legend>請選擇一項決定</legend>
-      ${d.options.map((o, i) => `<label class="choice" for="decision-option-${i}"><input type="radio" name="decision-option" id="decision-option-${i}">${esc(o.description)}</label>`).join('')}
-    </fieldset>
-    <button data-act="choose" id="choose-btn">送出決定</button>
-  </section>` : pending ? '<p>只有店長可以決定，請交給店長處理。</p>' : ''}
+  ${actions.includes('choose') ? decisionPanel(d.options, 'choose') : pending ? '<p>只有店長可以決定，請交給店長處理。</p>' : ''}
   <button data-act="recheck" id="decision-refresh-btn">重新整理</button>
   <button data-act="back" id="back-btn">返回</button>
   <button data-act="logout" id="logout-btn">登出</button>`;
 }
 
+const WORK_STATUS = {
+  DRAFT: '草稿', WAITING_INPUT: '等待補件', WAITING_DECISION: '等待決定', RUNNING: '執行中',
+  WAITING_EXTERNAL: '等待外部回覆', VERIFYING: '查核中', PARTIAL: '部分完成',
+  COMPLETED: '已完成', FAILED: '未成功', CANCELLED: '已取消',
+};
+const CHANNEL_STATUS = {
+  not_started: '尚未開始', pending: '等待查核', live: '已確認生效', rejected: '未通過', cancelled: '已取消',
+};
+const NOTIFICATION_SLOT = {
+  VOUCHER: '憑證', CONFIRMATION: '訂位確認', PRE_TRIP: '行前提醒', PICKUP: '接送提醒',
+  FOLLOW_UP: '後續提醒', CHANGE: '變更通知', CANCELLATION: '取消通知',
+};
+const NOTIFICATION_STATUS = {
+  PENDING: '尚未派送', UNKNOWN: '送達結果未知', ACCEPTED: '已受理，尚未確認送達', FAILED: '派送失敗', DELIVERED: '已送達',
+};
+const NOTIFICATION_NEXT = {
+  NONE: '無待辦', SCHEDULED: '已排定派送', WAIT: '等待送達回執', RECONCILE: '先查核原派送，請勿重送',
+  SEND: '等候派送', RESEND_NOTIFICATION: '待補送通知', SUPERSEDED: '已由新版本取代', REVIEW_ALTERNATIVE: '需要人工檢視替代方式',
+};
+
+const NOTICE_WRITES = { 'mark-read': '標為本人已讀', snooze: '暫緩本人提醒至預定派送時間' };
+
+function renderNotifications({ phase, data, context, route, actions, pending, canRetry }) {
+  const items = data?.items ?? [];
+  const personal = items.length > 0 && items.every(n => n.attention);
+  const unread = items.filter(n => n.attention?.state === 'UNREAD').length;
+  return `
+  <h2 id="notifications-heading" tabindex="-1">工作通知</h2>
+  <p class="muted">店家 ${esc(context.tenant_id)}　工作 ${esc(route.id)}</p>
+  ${phase === 'UNAVAILABLE' ? '<p role="alert">目前無法讀取通知，請稍後重新查核。</p>' :
+    phase === 'EMPTY' ? '<p>此工作目前沒有通知。</p>' :
+    `<p>送達與已讀分開記錄。請開啟原工作查看處理結果。</p>
+    ${personal ? `<p role="status">本人未讀 ${unread} 則。個人註記不會改變派送時間、收件人回執或工作進度。</p>` : ''}
+    ${pending?.unknown ? `<p role="alert">上次個人註記結果尚未確認，請核對最新提醒。</p>
+      ${canRetry ? '<button data-act="resend-attention" id="resend-attention-btn">重試原註記</button>' : ''}` : ''}
+    <ul>${items.map(n => `<li class="card">
+      <h3>${esc(NOTIFICATION_SLOT[n.slot] ?? n.slot)}　${n.required ? '必要通知' : '一般通知'}</h3>
+      ${n.due_at ? `<p>預定派送時間 ${deadline(n.due_at)}</p>` : ''}
+      <p><span class="badge">${esc(NOTIFICATION_STATUS[n.status])}</span>　收件人回執　${n.read ? '已讀' : '未讀'}</p>
+      <p>派送 ${Object.keys(n.attempts).length} 次，回執 ${Object.keys(n.receipts).length} 筆</p>
+      ${n.unlinked?.length || n.quarantined?.length ? '<p>部分回執尚待核對。</p>' : ''}
+      <p>後續處理　${esc(NOTIFICATION_NEXT[n.next_action] ?? n.next_action)}</p>
+      ${n.attention ? `<p>${n.attention.state === 'SNOOZED' ? '本人暫緩至 ' + deadline(n.attention.until) :
+        n.attention.state === 'READ' ? '本人已讀' : '本人未讀'}</p>
+      ${Object.entries(NOTICE_WRITES).filter(([act]) => actions.includes(act) && canMarkNotification(data, act,
+        { notification_id: n.notification_id, if_match_version: n.attention.version })).map(([act, label]) =>
+        `<button data-act="${act}" data-item="${esc(n.notification_id)}" id="${act}-${esc(n.notification_id)}">${label}</button>`).join('')}` : ''}
+      <button data-act="open-notified-work" data-item="${esc(n.notification_id)}" id="open-notified-work-${esc(n.notification_id)}"
+        aria-label="從${esc(NOTIFICATION_SLOT[n.slot] ?? n.slot)}查看原工作">查看原工作</button>
+    </li>`).join('')}</ul>`}
+  <button data-act="recheck" id="recheck-btn">重新查核</button>
+  <button data-act="back" id="back-btn">返回工作詳情</button>
+  <button data-act="logout" id="logout-btn">登出</button>`;
+}
+
+function workStatus(work) {
+  if (work.status === 'COMPLETED' && (work.completed === false || work.view_state === 'PARTIAL')) return '仍有項目待核對';
+  const missing = work.waiting_input?.missing_fields ?? work.missing_fields;
+  if (work.work_type === 'SERVICE_REVISION' && work.status === 'WAITING_INPUT' && missing?.length === 0) {
+    return '補件已齊，等待送審';
+  }
+  return WORK_STATUS[work.status] ?? work.status;
+}
+
+const TASK_STATUS = {
+  NEW: '尚未開始', VALIDATING: '檢查中', READY: '待執行', EXECUTING: '執行中', WAITING: '已受理，等待外部處理',
+  VERIFYING: '驗證中', UNKNOWN: '結果未知，先查核原操作', DONE: '已核對', FAILED: '未成功',
+  CANCELLED: '已取消', PARTIAL: '部分完成',
+};
+const TASK_OPERATION = {
+  'publication.update': '發布變更', 'publication.read': '查核發布', 'notification.send': '派送通知',
+  'booking.create': '建立訂位', 'booking.cancel': '取消訂位', 'refund.create': '原路退款',
+};
+const ATTEMPT_KIND = { DISPATCH: '送出', RECONCILE: '查回', VERIFY: '驗證' };
+const OUTCOME = { SUCCEEDED: '成功', FAILED: '未成功', UNKNOWN: '結果未知', PENDING: '已受理，等待外部處理' };
+const ACTOR = { AI_AGENT: '助理', EMPLOYEE: '商家人員', HUMAN_MERCHANT: '商家人員', SYSTEM: '系統', CUSTOMER: '旅客', PARTNER: '合作渠道' };
+const ENVIRONMENT = { SANDBOX: '測試環境', MOCK: '模擬環境', PRODUCTION: '正式環境' };
+const actorLabel = actor => esc(ACTOR[actor?.actor_kind] ?? actor?.actor_kind ?? '尚未指定');
+
+function channelProgress(data) {
+  const channels = Object.entries(data?.channels ?? {});
+  if (!channels.length) return '';
+  const verified = channels.filter(([, status]) => status === 'live').length;
+  return `<p>渠道 ${verified}/${channels.length} 已核對生效</p>
+    <ul>${channels.map(([channel, status]) =>
+      `<li>${esc(channel)}　${esc(CHANNEL_STATUS[status] ?? status)}</li>`).join('')}</ul>`;
+}
+
+const CONTROL_LABEL = { ACTIVE: '已啟用', PAUSED: '已暫停', STOPPED: '已停止' };
+const CONTROL_ACTION = { ACTIVE: '恢復排程', PAUSED: '暫停排程', STOPPED: '停止排程（無法恢復）',
+  REPORT_MANUAL: '回報已在原系統處理' };
+const PATCH_LABEL = { title: '標題', description: '說明', listed: '上下架', sales_terms: '銷售條件', assets: '素材摘要' };
+const SCHEDULE_STATE = {
+  SCHEDULED: '已排定', PENDING: '等待外部回覆', UNKNOWN: '結果未知', CANCELLED: '已取消',
+  SENT: '已送出', DONE: '本次已完成',
+};
+
+function renderManual(m) {
+  if (!m) return '';
+  if (m.state === 'SOURCE_REQUIRED') return '<p>尚未取得可核實的原渠道識別，請先核對來源。</p>';
+  if (m.state === 'RESTRICTED') return '<p>原渠道的授權或批准條件已改變，請重新核對。</p>';
+  const label = { MANUAL_REQUIRED: '請由有權人員在原系統處理', AWAITING_VERIFICATION: '已收到人工回報，待渠道查回',
+    VERIFIED: '原渠道已獨立核對', DIFFERENT: '原渠道現況與批准內容不同，請核對差異' };
+  return `<h4>${label[m.state]}</h4>
+    <p>原系統識別 ${esc(m.source)}　${esc(ENVIRONMENT[m.environment])}　帳號 ${esc(m.connector_account_id)}</p>
+    <p>服務 ${esc(m.service_id)}　核准版本 ${esc(m.target_version)}　期限 ${deadline(m.expires_at)}</p>
+    <dl>${Object.entries(m.target).map(([k, value]) =>
+      `<dt>${PATCH_LABEL[k]}</dt><dd>${k === 'listed' ? (value ? '上架' : '下架') :
+        esc(k === 'assets' ? value.join('、') : value)}</dd>`).join('')}</dl>
+    <p>${esc(m.verification)}</p>
+    ${m.report ? `<p>人工證據 ${esc(m.report.ref)}　回報時間 ${deadline(m.report.reported_at)}</p>` : ''}
+    ${m.readback ? `<p>渠道查回證據 ${esc(m.readback.id)}　驗證時間 ${deadline(m.readback.verified_at)}</p>` : ''}`;
+}
+
+function renderPeriod(rule) {
+  const action = { DISPATCH: '核對批准後發布', CHECK: '查核原渠道', RECONCILE: '查回已送出的操作' };
+  const outcome = { LIVE: '已核對生效', MATCH: '與批准內容相符', DIFFERENT: '與批准內容不同',
+    UNVERIFIED: '缺少可驗證結果', BLOCKED: '執行受阻', PENDING: '等待渠道審核', UNKNOWN: '結果未知', FAILED: '已確認失敗' };
+  const { source, timezone, interval_seconds: seconds, last_result: last } = rule;
+  const frequency = seconds % 3600 === 0 ? `${seconds / 3600} 小時` :
+    seconds % 60 === 0 ? `${seconds / 60} 分鐘` : `${seconds} 秒`;
+  return `<p>${rule.mode === 'UPDATE' ? '發布一次，生效後持續查核' : '僅查核原渠道'}　每 ${frequency}　
+    ${rule.notify === 'EXCEPTIONS' ? '異常時通知' : '彙入摘要'}</p>
+    <p>${source ? `系統來源 ${esc(source.id)}　來源版本 ${source.revision}` : '原批准或來源待核對'}　核准版本 ${rule.target_version}</p>
+    <p>時區 ${esc(timezone)}　規則期限 ${deadline(rule.expires_at, timezone)}</p>
+    ${rule.next_action ? `<p>下次預定${action[rule.next_action]}　${deadline(rule.next_at, timezone)}</p>` :
+      '<p>目前沒有下一次預定動作。</p>'}
+    ${last ? `<p>最近結果　${action[last.action]}　${outcome[last.outcome]}　${deadline(last.at, timezone)}</p>` :
+      '<p>尚無執行結果。</p>'}`;
+}
+
+function renderSchedule(task, actions) {
+  const s = task.schedule;
+  if (!s) return '';
+  const id = esc(task.task_id);
+  const allowed = actions.includes('schedule') ? scheduleCommands(task) : [];
+  return `<p>排程${esc(CONTROL_LABEL[s.control] ?? s.control)}　${esc(SCHEDULE_STATE[s.schedule_state] ?? s.schedule_state)}</p>
+    ${s.rule ? renderPeriod(s.rule) : s.due_at ? `<p>${s.control === 'ACTIVE' && s.schedule_state === 'SCHEDULED' ? '下次預定時間' : '原定時間'} ${deadline(s.due_at)}</p>` : ''}
+    ${s.reconcile ? '<p>已送出的操作仍須查核。</p>' : ''}
+    ${renderManual(s.manual)}
+    ${allowed.length ? `<label for="schedule-command-${id}">${esc(task.channel)} 排程操作</label>
+      <select id="schedule-command-${id}"><option value="">請選擇操作</option>
+        ${allowed.map(command => `<option value="${command}">${CONTROL_ACTION[command]}</option>`).join('')}
+      </select>
+      ${allowed.includes('REPORT_MANUAL') ? `<label for="schedule-evidence-${id}">回報時填寫原系統證據識別</label>
+        <input id="schedule-evidence-${id}" maxlength="128" autocomplete="off">
+        <p class="muted">只留下人工證據，仍待渠道獨立查回。請勿輸入網址、憑證或客戶資料。</p>` : ''}
+      ${allowed.some(c => c !== 'REPORT_MANUAL') ? '<p class="muted">只影響後續觸發。恢復後仍須重新核對發布條件。</p>' : ''}
+      <button data-act="schedule" data-item="${id}" id="schedule-${id}">確認${esc(task.channel)}排程操作</button>` : ''}`;
+}
+
+function renderProgress(data, actions) {
+  const wait = data.waiting_external, partial = data.partial_summary;
+  const record = data.completion_record;
+  const evidence = data.completion_evidence ?? data.evidence ?? [];
+  const tasks = new Map((data.tasks ?? []).map(task => [task.id, task]));
+  for (const task of data.publication_tasks ?? []) tasks.set(task.task_id, { ...tasks.get(task.task_id), ...task });
+  for (const [id, attempts] of Object.entries(data.attempts ?? {})) {
+    if (attempts.length && !tasks.has(id)) tasks.set(id, {});
+  }
+  const taskName = id => {
+    const task = tasks.get(id);
+    if (!task?.operation) return `分項 ${esc(id)}`;
+    return [task.channel, TASK_OPERATION[task.operation] ?? task.operation].filter(Boolean).map(esc).join('　');
+  };
+  const actor = wait?.responsible ?? data.waiting_input?.requested_from ?? data.owner;
+  const matchingTasks = states => [...tasks].filter(([id, t]) => states.includes(t.status) &&
+    !data.reconcile?.includes(id) && !t.schedule?.reconcile).map(([id]) => taskName(id));
+  const unsent = matchingTasks(['NEW', 'VALIDATING', 'READY']);
+  const done = matchingTasks(['DONE']);
+  const progress = `
+    ${actor ? `<p>接續處理　${actorLabel(actor)}</p>` : ''}
+    ${wait ? `<p class="notice">${wait.waiting_reason === 'RESULT_UNKNOWN' ? '外部結果未知，請先查核原操作，勿重送。' :
+      '外部已受理，等待處理結果。'}${wait.next_check_at ? `下次查核 ${deadline(wait.next_check_at)}` : ''}</p>` : ''}
+    ${partial ? `<p>截至 ${deadline(partial.as_of)}，已完成 ${partial.completed_items.map(esc).join('、')}</p>
+      <ul>${partial.incomplete_items.map(item => `<li>${esc(item.item)} 尚未完成，${esc(item.reason)}
+        ${item.follow_up_work_ref ? `　後續工作 ${esc(item.follow_up_work_ref.id)}` : ''}</li>`).join('')}</ul>` : ''}
+    ${data.failure ? `<p>未成功原因　${esc(data.failure.reason)}</p>` : ''}
+    ${data.cancellation ? `<p>取消原因　${esc(data.cancellation.reason)}</p>` : ''}
+    ${data.stop_requested ? '<p class="notice">已記錄停止要求。已生效的變更保留，已送出的操作繼續查核。</p>' : ''}
+    ${actions.includes('stop') && unsent.length ? `<p>未送出，停止時將取消　${unsent.join('、')}</p>` : ''}
+    ${data.reconcile?.length ? `<p>已送出，仍須查核　${data.reconcile.map(taskName).join('、')}</p>` : ''}
+    ${actions.includes('stop') && done.length ? `<p>已完成，停止後保留　${done.join('、')}</p>` : ''}
+    ${(data.escalations ?? []).map(e => `<p>${e.status === 'RESOLVED' ? '已處理' : '需要人工處理'}　${esc(e.reason)}
+      （${actorLabel(e.owner)}，期限 ${deadline(e.due_at)}）</p>`).join('')}
+    ${tasks.size ? `<h3>分項進度</h3><ul>${[...tasks].map(([id, task]) => {
+      const observations = task.observations ?? (data.attempts?.[id] ?? []).flatMap(a =>
+        (a.observations.length ? a.observations : [{}]).map(o => ({ ...o, attempt_kind: a.attempt_kind,
+          attempt_no: a.attempt_no, started_at: a.started_at })));
+      return `<li><strong>${taskName(id)}</strong>　${esc(TASK_STATUS[task.status] ?? task.status)}
+        ${renderSchedule(task, actions)}
+        ${observations.length ? `<ol>${observations.map(o => `<li>第 ${esc(o.attempt_no)} 次
+          ${esc(ATTEMPT_KIND[o.attempt_kind] ?? o.attempt_kind)}
+          ${o.started_at ? deadline(o.started_at) : ''}
+          ${o.outcome ? `　${esc(OUTCOME[o.outcome] ?? o.outcome)}` : '尚無回覆'}
+          ${o.observed_at ? `　觀測 ${deadline(o.observed_at)}` : ''}</li>`).join('')}</ol>` : ''}
+      </li>`;
+    }).join('')}</ul>` : ''}
+    ${evidence.length ? `<h3>查核證據</h3><ul>${evidence.map(e => `<li>
+      ${e.task_id ? taskName(e.task_id.id ?? e.task_id) : '整件工作'}　
+      ${e.evidence_type === 'CHANNEL_PUBLICATION_READBACK' ? '渠道發布查回' : esc(e.evidence_type)}
+      ${esc(ENVIRONMENT[e.environment] ?? e.environment)}
+      ${e.source_revision ? `來源版本 ${esc(e.source_revision)}` : ''}
+      ${e.observed_at ? `觀測 ${deadline(e.observed_at)}` : ''}
+      ${e.verified_at ? `驗證 ${deadline(e.verified_at)}` : ''}
+      <p class="muted">證據 ${esc(e.id)}${record?.evidence_refs.some(ref => ref.id === e.id) ? '　已列入完成紀錄' : ''}</p>
+    </li>`).join('')}</ul>` : ''}
+    ${record ? `<p>完成時間 ${deadline(record.completed_at)}　驗證版本 ${esc(record.verifier_version)}</p>` : ''}`;
+  return progress.trim() ? `<section class="card">${progress}</section>` : '';
+}
+
+function canOpenProposal({ route, data, context }) {
+  return ['home', 'works', 'search'].includes(route?.group) && !route.draftId && !!data?.items &&
+    context.subject_kind === 'MERCHANT_USER' && context.capabilities.includes('workbench:write');
+}
+
+const WORK_KIND = { BOOKING: '訂位', SERVICE_REVISION: '服務改版', IMPROVEMENT: '改善', VOICE_TRANSFER_FOLLOWUP: '語音轉接跟催' };
+const searchField = k => ({ q: 'work-query', work_type: 'work-type' }[k] ?? 'work-' + k.replace('_', '-'));
+
+function searchFilters(query) {
+  return Object.entries(WORK_SEARCH).map(([k, label]) => {
+    const id = searchField(k), value = query[k] ?? '';
+    const title = `<label for="${id}">${k === 'q' ? '搜尋' : ''}${label}</label>`;
+    if (k === 'status' || k === 'work_type') {
+      const labels = k === 'status' ? WORK_STATUS : WORK_KIND;
+      return title + `<select id="${id}"><option value="">全部</option>${Object.entries(labels).map(([code, name]) =>
+        `<option value="${code}"${value === code ? ' selected' : ''}>${name}</option>`).join('')}</select>`;
+    }
+    return title + `<input type="${k === 'date' ? 'date' : 'search'}" id="${id}" value="${esc(value)}" autocomplete="off">`;
+  }).join('');
+}
+
+function renderWorks(state) {
+  const { route, data, context } = state;
+  return `
+  <h2 id="works-heading" tabindex="-1">工作清單</h2>
+  <p class="muted">店家 ${esc(context.tenant_id)}</p>
+  ${canOpenProposal(state) ? '<button data-act="open-proposal" id="open-proposal-btn">交代服務改版</button>' : ''}
+  <section class="card">
+    ${searchFilters(route.query ?? {})}
+    <p class="muted">渠道與原訂單號須完整相符，可輸入供應商訂單號或訂單識別。</p>
+    <button data-act="search-works" id="search-works-btn">搜尋</button>
+    ${data.items.length ? `<ul>${data.items.map(w => `<li>
+      <h3>${esc(w.objective)}</h3>
+      <p><span class="badge">${esc(workStatus(w))}</span>　${esc(w.work_id)}</p>
+      ${w.matched_by ? `<p>${esc(WORK_KIND[w.work_type] ?? w.work_type)}　符合${Object.keys(WORK_SEARCH)
+        .filter(k => w.matched_by.includes(k)).map(k => WORK_SEARCH[k]).join('、')}</p>
+        ${w.updated_at ? `<p>更新於 ${deadline(w.updated_at)}　渠道 ${esc(w.channels?.join('、') || '尚無紀錄')}</p>` : ''}` : ''}
+      ${w.work_status?.work_id === w.work_id ? channelProgress(w.work_status) : ''}
+      <button data-act="open-work" data-item="${esc(w.work_id)}" id="open-work-${esc(w.work_id)}"
+        aria-label="查看工作 ${esc(w.objective || w.work_id)}">查看工作</button>
+    </li>`).join('')}</ul>` : `<p>${route.group === 'search' ? '沒有符合的工作。' : '目前沒有工作。'}</p>`}
+    ${data.next_cursor ? '<button data-act="next-works" id="next-works-btn">下一頁</button>' : ''}
+  </section>
+  ${route.group === 'home' ? '' : `<button data-act="back" id="back-btn">返回</button>
+  <button data-act="logout" id="logout-btn">登出</button>`}`;
+}
+
+const PROPOSAL_DRAFT = 'service-revision';
+const PROPOSAL_REQUIRED = {
+  case: '案件', due: '補件期限', name: '服務名稱', merchant: '發布內容', amount: '金額', currency: '幣別',
+  scale: '幣別量尺參考', duration: '服務時間', capacity: '人數上限', times: '可用時段', note: '現場說明',
+};
+const PROPOSAL_FIELDS = ['intent', ...Object.keys(PROPOSAL_REQUIRED)];
+const PROPOSAL_CHANNELS = ['WEB', 'PARTNER'];
+const PROPOSAL_ERRORS = {
+  case_id: '請選擇目前可用的案件。', due_at: '請填寫晚於現在的補件期限。',
+  name: '請填寫 1 至 200 字的服務名稱。', content: '請填寫 10 至 4,000 字的發布原文。',
+  price: '請核對最小單位金額（正整數）、三碼大寫幣別與幣別量尺參考。',
+  capacity: '請填寫 1 至 8 人的整數人數。', duration_minutes: '請填寫 15 至 300 分鐘的整數時間。',
+  available_times: '請填寫 1 至 200 字的可用時段。', onsite_note: '請填寫 1 至 200 字的現場說明。',
+  channels: '請選擇至少一個發布渠道。',
+};
+
+// 交代只留在 Interaction 草稿。既有服務要求 merchant_text 與對外發布內容逐字相同。
+function proposalBody(d) {
+  const due = new Date(d.due);
+  return { case_id: d.case, due_at: due.getTime() > Date.now() ? due.toISOString() : '', merchant_text: d.merchant,
+    fields: { name: d.name, content: d.merchant,
+      price: { amount_minor_units: d.amount, currency: d.currency, currency_scale_ref: d.scale },
+      duration_minutes: Number(d.duration), capacity: Number(d.capacity), available_times: d.times,
+      onsite_note: d.note, channels: d.channels } };
+}
+
+const proposalError = code => PROPOSAL_ERRORS[code === 'merchant_text' ? 'content' : code] ?? '請核對送出內容。';
+
+function proposalNext(draft) {
+  const missing = Object.keys(PROPOSAL_REQUIRED).filter(key => !draft[key].trim()).map(key => PROPOSAL_REQUIRED[key]);
+  if (!draft.channels.length) missing.push('發布渠道');
+  if (missing.length) return '下一步請補上' + missing.join('、') + '。';
+  try {
+    validate('home', 'propose', proposalBody(draft));
+  } catch (error) {
+    return proposalError(error.code);
+  }
+  return '下一步可建立工作，補齊素材與使用權或選擇不使用素材，再核對改版內容並決定是否核准。';
+}
+
+function renderProposal(state) {
+  const { data, actions, pending, context } = state;
+  const form = actions.includes('propose');
+  return `
+  <h2 id="proposal-heading" tabindex="-1">交代服務改版</h2>
+  <p class="muted">店家 ${esc(context.tenant_id)}</p>
+  ${pending ? `<p role="alert" class="notice">建立工作的結果尚未確認。請查核工作清單，請勿重新送出。</p>
+    ${data?.items ? renderWorks(state) : ''}` : !form ?
+    '<p role="status">目前沒有可交代的案件。請確認這家店有可用的未結案件，且您有權處理。</p>' : `
+  <section class="card">
+    <label for="proposal-intent">交代原文（選填，僅供自己整理改版需求）</label>
+    <textarea id="proposal-intent" rows="3" autocomplete="off" aria-describedby="proposal-privacy"
+      placeholder="想調整哪一項服務？有哪些條件要保留？"></textarea>
+    <p class="muted" id="proposal-privacy">原文不會送出、寫入工作或用作發布內容，也不代表核准。
+      草稿只暫存於此分頁，限同一帳號與店家續填。換案、建立成功、登出、撤權或重新載入頁面就會清除。</p>
+    <h3>本次改版範圍</h3>
+    <p id="proposal-scope"></p>
+    <p id="proposal-next" role="status"></p>
+  </section>
+  <section class="card">
+    <h3>要發布的服務內容</h3>
+    <label for="proposal-case">既有案件（更換案件會清除已填內容）</label>
+    <select id="proposal-case"><option value="">請選擇案件</option>${data.available_cases.map(c =>
+      `<option value="${esc(c.case_id)}">${esc(c.label)}（${esc(c.case_id)}）</option>`).join('')}</select>
+    <label for="proposal-due">補件期限（裝置當地時間）</label>
+    <input type="datetime-local" id="proposal-due">
+    <label for="proposal-name">服務名稱</label>
+    <input id="proposal-name">
+    <label for="proposal-merchant">發布原文（核准後供旅客查看，10 至 4,000 字）</label>
+    <textarea id="proposal-merchant" rows="4"></textarea>
+  </section>
+  <section class="card">
+    <h3>價格與服務條件</h3>
+    <p>請依定價與預約系統填寫已確認的資料。每個渠道都要查回核准版本已生效，工作才算完成。</p>
+    <label for="proposal-amount">金額（幣別最小單位，正整數）</label>
+    <input id="proposal-amount" inputmode="numeric">
+    <label for="proposal-currency">幣別（三碼大寫）</label>
+    <input id="proposal-currency">
+    <label for="proposal-scale">幣別量尺參考（由定價系統提供）</label>
+    <input id="proposal-scale">
+    <label for="proposal-duration">服務時間（15 至 300 分鐘）</label>
+    <input type="number" min="15" max="300" id="proposal-duration">
+    <label for="proposal-capacity">人數上限（1 至 8 人）</label>
+    <input type="number" min="1" max="8" id="proposal-capacity">
+    <label for="proposal-times">可用時段</label>
+    <input id="proposal-times">
+    <label for="proposal-note">現場說明</label>
+    <input id="proposal-note">
+    <fieldset><legend>發布渠道</legend>
+      ${PROPOSAL_CHANNELS.map(c => `<label class="choice"><input type="checkbox" id="proposal-${c}">${c}</label>`).join('')}
+    </fieldset>
+    <p id="work-error" role="alert" tabindex="-1"></p>
+    <button data-act="propose" id="propose-btn">建立工作並補件</button>
+  </section>`}
+  ${!form ? '<button data-act="recheck" id="recheck-btn">重新查核</button>' : ''}
+  <button data-act="back" id="back-btn">返回工作清單${form ? '（保留草稿）' : ''}</button>
+  <button data-act="logout" id="logout-btn">登出</button>`;
+}
+
+function renderRevisionDecision(d, canSubmit, canReview = false) {
+  const p = d.display_payload;
+  const expired = d.status === 'PENDING' && Date.parse(d.expires_at) <= Date.now();
+  return `
+  <section class="card">
+    <h3>服務變更決定</h3>
+    <p>${esc(DECISION_STATUS[expired ? 'EXPIRED' : d.status] ?? d.status)}</p>
+    <dl>
+      <dt>發布內容</dt><dd>${esc(p.content)}</dd>
+      <dt>影響</dt><dd>${esc(p.customer_impact)}</dd>
+      ${p.price ? `<dt>價格</dt><dd>${amountOf(p.price, p.price.amount_minor_units)}　${esc(p.price.currency_scale_ref)}</dd>` : ''}
+      ${p.available_times ? `<dt>時段、長度及人數</dt><dd>${esc(p.available_times)}，${esc(p.duration_minutes)} 分鐘，最多 ${esc(p.capacity)} 人</dd>` : ''}
+      ${p.onsite_note ? `<dt>現場說明</dt><dd>${esc(p.onsite_note)}</dd>` : ''}
+      <dt>素材</dt><dd>${p.asset_waived ? '本次不使用素材' : esc(p.asset_ref)}</dd>
+      <dt>期限</dt><dd>${deadline(d.expires_at)}</dd>
+    </dl>
+    <p class="muted">內容版本 ${esc(d.revision)}　${esc(d.payload_hash)}</p>
+    ${!canSubmit && !expired ? '<p>目前為唯讀摘要。需要重新核對這一版內容才能送出決定。</p>' : ''}
+    ${canReview && !expired ? '<button data-act="request-decision" id="request-decision-btn">重新核對這一版</button>' : ''}
+  </section>
+  ${canSubmit && !expired ? decisionPanel(d.options, 'submit') : ''}`;
+}
+
+function renderTransferFollowup(context, route, data) {
+  const info = data?.transfer_followup;
+  if (data?.work_type !== 'VOICE_TRANSFER_FOLLOWUP' || info?.tenant_id !== context.tenant_id ||
+      info.work_id !== route.id || !info.case_id || info.case_id !== data.case_id || !info.session_id ||
+      !Array.isArray(data.voice) || (route.source === 'thread' &&
+        (route.transferCase !== info.case_id || route.transferSession !== info.session_id))) return;
+  const session = data.voice.find(s => s?.id === info.session_id);
+  const reason = { NO_ON_DUTY: '當時無人值班', TRANSFER_FAILED: '轉接失敗，未接通' };
+  const plan = { IN_SESSION_ONLY: '僅限原通話', CALLBACK: '曾安排回電', MESSAGE: '曾安排訊息回覆' };
+  const next = {
+    ORIGINAL_CALL: '先確認原通話仍在進行，只能在原通話內回覆。',
+    WAIT_FOR_RECONTACT: '原通話目前無法回覆，請等旅客重新接續或取得新授權。',
+    RECHECK_PERMISSION: '聯絡前須重新核對現任負責人、政策、授權期限及撤回狀態。',
+    EXPIRED: '原聯絡授權已過期，須重新核對責任與政策並取得新授權。',
+    RECHECK_CASE: '原案或責任版本已變更或無法確認，須重新核對目前負責人、案件及聯絡授權。',
+  };
+  if (!['ACTIVE', 'CLOSED', 'TRANSFERRING', 'DISCONNECTED', 'CONNECTING'].includes(session?.status) ||
+      !Object.keys(reason).includes(info.reason) || !Object.keys(plan).includes(info.mode) ||
+      !Object.keys(next).includes(info.next_action) ||
+      !['EMPLOYEE', 'AI_AGENT', 'HUMAN_MERCHANT', 'SYSTEM'].includes(info.responsible_kind)) return;
+  const allowed = ['RECHECK_CASE'];
+  if (info.mode === 'IN_SESSION_ONLY') {
+    if (data.status === 'RUNNING') allowed.push(session.status === 'ACTIVE' ? 'ORIGINAL_CALL' : 'WAIT_FOR_RECONTACT');
+  } else {
+    allowed.push('EXPIRED');
+    if (data.status === 'RUNNING') allowed.push('RECHECK_PERMISSION');
+  }
+  if (!allowed.includes(info.next_action)) return;
+  return `<section class="card">
+    <h3>語音轉接跟催</h3>
+    <p>${reason[info.reason]}。原負責人　${ACTOR[info.responsible_kind]}</p>
+    <p>當時的回覆安排　${plan[info.mode]}。安排本身無法證明已接通或送達。</p>
+    <p>下一步　${next[info.next_action]}</p>
+    <p class="muted">此頁僅供查閱，無法據此聯絡旅客。完成跟催須有原案回覆送達證據。</p>
+  </section>`;
+}
+
+function renderWork({ actions, context, data, pending, route }) {
+  const followup = renderTransferFollowup(context, route, data);
+  if (!followup && (route.source === 'thread' || data?.work_type === 'VOICE_TRANSFER_FOLLOWUP')) {
+    return `<h2 id="work-heading" tabindex="-1">語音轉接跟催</h2>
+      <p role="alert">無法核實原轉接、通話或回覆安排，請重新查核。請勿據此聯絡旅客。</p>
+      <button data-act="recheck" id="recheck-btn">重新查核</button>
+      <button data-act="back" id="back-btn">返回</button><button data-act="logout" id="logout-btn">登出</button>`;
+  }
+  const preview = actions.includes('submit');
+  const card = revisionCard(context, route.id, data);
+  const review = actions.includes('request-decision');
+  return `
+  <h2 id="work-heading" tabindex="-1">工作詳情</h2>
+  <p class="muted">店家 ${esc(context.tenant_id)}　工作 ${esc(route.id)}</p>
+  ${pending ? '<p class="notice" role="alert">上次操作的結果尚未確認。請查核原工作，請勿重新送出。</p>' : ''}
+  <p role="alert" id="work-error" tabindex="-1"></p>
+  ${data && !preview ? `<section class="card">
+    <h3>${esc(data.objective)}</h3>
+    <p><span class="badge">${esc(workStatus(data))}</span></p>
+    ${data.case_id ? `<p class="muted">案件 ${esc(data.case_id)}</p>` : ''}
+    ${channelProgress(data)}
+    ${data.waiting_input?.due_at ? `<p>補件期限 ${deadline(data.waiting_input.due_at)}</p>` : ''}
+    ${route.source === 'notification' ? '' : '<button data-act="open-notifications" id="open-notifications-btn">查看工作通知</button>'}
+  </section>${followup ?? ''}${renderProgress(data, actions)}` : ''}
+  ${actions.includes('input') ? `<section class="card">
+    <h3>補齊發布素材</h3>
+    <label for="work-asset-ref">素材參考</label>
+    <input id="work-asset-ref" value="${esc(data.waiting_input.asset_ref)}">
+    <label class="choice"><input type="checkbox" id="work-rights-confirmed">已確認上述素材的使用權</label>
+    <label class="choice"><input type="checkbox" id="work-asset-waived">本次改版不使用素材</label>
+    <button data-act="input" id="work-input-btn">送出補件</button>
+  </section>` : ''}
+  ${review && data.status === 'WAITING_INPUT' ? `<section class="card">
+    <h3>建立服務變更決定</h3>
+    <label for="work-expires-at">決定期限（裝置當地時間）</label>
+    <input type="datetime-local" id="work-expires-at">
+    <button data-act="request-decision" id="request-decision-btn">建立決定並核對內容</button>
+  </section>` : ''}
+  ${preview ? renderRevisionDecision(data, true) : card ? renderRevisionDecision(card, false, review) : ''}
+  ${!card && data?.work_type === 'SERVICE_REVISION' && data.status === 'WAITING_DECISION' ?
+    '<p role="alert">目前無法核對這份決定與工作的關聯，請重新查核。</p>' : ''}
+  ${actions.includes('stop') ? `<section class="card">
+    <h3>停止後續工作</h3>
+    <p>只取消未送出的部分。已送出的操作繼續查核，已完成的結果不會撤銷。已成立的訂位不會取消。</p>
+    <label for="stop-reason">停止原因</label>
+    <input id="stop-reason" required>
+    <button data-act="stop" id="stop-btn">確認停止後續工作</button>
+  </section>` : ''}
+  ${!context.capabilities.includes('workbench:write') ? '<p>目前身分只能查看工作。</p>' : ''}
+  ${preview ? '<p class="muted">離開後需重新核對這一版。</p>' : '<button data-act="recheck" id="recheck-btn">重新查核</button>'}
+  <button data-act="back" id="back-btn">${route.source === 'notification' ? '返回工作通知' :
+    route.source === 'work' ? '返回原工作' : route.source === 'thread' ? '返回原對話' : '返回工作清單'}</button>
+  <button data-act="logout" id="logout-btn">登出</button>`;
+}
+
+function renderStoreSwitch(context) {
+  if (!context.actor_id) return '';
+  const choices = context.store_choices;
+  if (choices?.length === 0) return '<p class="muted">目前只有此店可用。</p>';
+  return `<section class="card">
+    ${choices ? `<label for="store-choice">切換店家</label>
+      <select id="store-choice"><option value="">請選擇店家</option>${choices.map(row =>
+        `<option value="${esc(row.selection_id)}">${esc(row.label)}</option>`).join('')}</select>` :
+      `<label for="switch-tenant-input">請先在登入系統切換店家，再輸入目的店代碼核對</label>
+      <input id="switch-tenant-input" autocomplete="off">`}
+    <p id="switch-error" role="alert"></p>
+    <button data-act="switch-store" id="switch-store-btn">${choices ? '切換店家' : '重新核對店家'}</button>
+  </section>`;
+}
+
 function renderHome(state) {
+  const canRead = state.context?.subject_kind === 'MERCHANT_USER' && state.context.capabilities.includes('workbench:read');
   return `
   <h2 id="home-heading" tabindex="-1">工作台</h2>
-  ${state.switchError ? `<div class="notice" role="alert">切店失敗，已保留原店家資料（${esc(state.switchError)}）。</div>` : ''}
-  <section class="card">
+  <p class="muted">店家 ${esc(state.context?.store_label ?? state.context?.tenant_id)}
+    ${state.context?.actor_id ? `　使用者 ${esc(state.context.actor_id)}` : ''}</p>
+  ${state.switchError ? `<div class="notice" role="alert">切店失敗，已重新核對原店權限。${state.switchError === 'VERSION_CONFLICT' ?
+    '選店清單已更新，請重新選擇。' : `（${esc(state.switchError)}）`}</div>` : ''}
+  ${canRead ? `<section class="card">
     <label for="thread-id-input">Thread ID</label>
     <input id="thread-id-input">
     <button data-act="open-thread" id="open-thread-btn">開啟 Thread</button>
@@ -506,11 +1019,8 @@ function renderHome(state) {
     <p class="muted">等待您決定的訂位與退款。</p>
     <button data-act="open-decisions" id="open-decisions-btn">查看必要處理事項</button>
   </section>
-  <section class="card">
-    <label for="switch-tenant-input">切換店家（租戶 id）</label>
-    <input id="switch-tenant-input">
-    <button data-act="switch-store" id="switch-store-btn">切換</button>
-  </section>
+  ${state.route.group === 'home' && state.data?.items ? renderWorks(state) : '<button data-act="open-works" id="open-works-btn">查看工作清單</button>'}
+  ${renderStoreSwitch(state.context)}` : '<p>目前身分無法使用商家工作台。</p>'}
   <button data-act="logout" id="logout-btn">登出</button>
   `;
 }
@@ -526,17 +1036,25 @@ function renderLogin(message) {
 }
 
 function renderError(state) {
+  const work = state.route?.group === 'work';
+  const detail = state.error?.detail || (work && state.error?.code === 'VERSION_CONFLICT' ?
+    '工作或排程已更新，請重新查核目前狀態。' : '');
   return `
   <h2 id="home-heading" tabindex="-1">發生錯誤</h2>
-  <p class="notice" role="alert">${esc(state.error?.code)}：${esc(state.error?.detail || '')}</p>
-  <button data-act="recheck" id="recheck-btn">重試</button>
+  <p class="notice" role="alert">${state.route?.group === 'link' ? '此工作連結無法使用，請返回原畫面重新查核。' :
+    state.route?.group === 'notifications' ? (state.error?.code === 'VERSION_CONFLICT' ?
+      '通知內容已變更，請重新查核再註記。' : '通知讀取失敗，請重新查核。') :
+    esc(state.error?.code) + '：' + esc(detail)}</p>
+  <button data-act="recheck" id="recheck-btn">${work ? '重新查核' : '重試'}</button>
   <button data-act="back" id="back-btn">返回</button>
   <button data-act="logout" id="logout-btn">登出</button>
   `;
 }
 
-const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose'];
-const HEADINGS = ['home-heading', 'decisions-heading', 'decision-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
+const WORK_WRITES = ['propose', 'input', 'request-decision', 'submit', 'stop', 'schedule'];
+const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', ...WORK_WRITES, ...Object.keys(NOTICE_WRITES)];
+const HEADINGS = ['home-heading', 'decisions-heading', 'decision-heading', 'proposal-heading', 'works-heading', 'work-heading',
+  'notifications-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
 const THREAD_INPUTS = ['take-over-reason', 'return-summary', 'return-unresolved', 'reply-causation', 'reply-text', 'transfer-session'];
 const THREAD_SUBVIEWS = { threadCitations: renderCitations, threadReceipts: renderReceipts, threadAudio: renderAudio };
 
@@ -570,11 +1088,11 @@ export function mount(doc, fetchSession, domains) {
   let returnTrigger;
   // 已套用過 Interaction 指定焦點的那次讀取。同一次讀取之後的重繪不再把焦點拉回標題。
   let focusedToken;
-  // Thread 鍵 → 上次轉接收據；見 transferReceiptKey() 的隔離說明。
+  // Thread 鍵 → 上次轉接收據；見 resourceIdentity() 的隔離說明。
   const transferReceipts = new Map();
   // 結果不明的轉接最近一次查核：{ key, outcome }。鍵與內容仍以 Interaction 的 #pending 為準。
   let transferCheck;
-  // 決定畫面的說明：上次送出為什麼沒有成立，{ id, text }。只屬於那一筆，離開後不保留。
+  // 決定畫面的說明與查核只屬於原登入、店家和決定。
   let decisionNotice;
   // 送出後結果不明的那一筆決定。讀取失敗或離開再回來時，仍要說明原請求有沒有成立。
   let unknownDecision;
@@ -626,30 +1144,46 @@ export function mount(doc, fetchSession, domains) {
     const state = ui.state;
     const threadId = state.route?.id;
     // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
-    // 下一個登入或不同租戶的畫面；見 transferReceiptKey() 的隔離說明。
+    // 下一個登入或不同租戶的畫面；見 resourceIdentity() 的隔離說明。
     if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) {
       transferReceipts.clear(); transferCheck = undefined; decisionNotice = unknownDecision = undefined;
       pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
     }
     const focused = doc.activeElement?.id;
+    const continuation = pendingWorkContinuation && onWork(pendingWorkContinuation) ? pendingWorkContinuation : undefined;
     const before = pressed && field(pressed)?.getBoundingClientRect();
     const thread = state.route?.group === 'thread' && state.data
-      ? JSON.stringify([state.context.tenant_id, state.context.subject_kind, threadId]) : undefined;
+      ? resourceIdentity(state.context, threadId) : undefined;
     const inputs = thread && thread === shownThread ? THREAD_INPUTS.map(id => [id, field(id)?.value]) : [];
     shownThread = thread;
     if (state.phase === 'SIGNED_OUT') root.innerHTML = renderLogin();
     else if (state.phase === 'EXPIRED') root.innerHTML = renderLogin('登入逾時，請重新登入。');
+    else if (state.phase === 'ERROR' && !state.context) root.innerHTML = renderLogin('無法確認登入狀態，請重新登入。');
     else if (state.phase === 'DENIED') root.innerHTML = renderLogin('目前身分沒有這個範圍的存取權，或工作階段已被收回，請重新登入。');
-    else if (state.phase === 'LOADING') root.innerHTML = '<p id="home-heading">讀取中…</p>';
+    else if (state.phase === 'LOADING') root.innerHTML = state.switching ?
+      '<p id="home-heading" tabindex="-1" role="status">店家切換中…</p><button data-act="logout" id="logout-btn">登出</button>' :
+      '<p id="home-heading">讀取中…</p>';
     // claim→work.take-over、release→work.return-to-ai 這段串接途中暫時離開 thread 路由、
-    // 停在 work 路由；這個最小工作台沒有獨立的 work 畫面，結果不明時至少要有查核與登出的出口，
-    // 不能悄悄落到下面的首頁分支讓使用者以為剛才的操作已經結束。送出當下是 CHECK_ORIGINAL，
+    // 停在 work 路由。接手與交還的結果不明時繼續保留原查核畫面，服務改版則查核原工作。
+    // 送出當下是 CHECK_ORIGINAL，
     // 重整後是 READY 加 pending.unknown，重整失敗則是 ERROR，三種都要留在這個查核畫面。
-    else if (state.route?.group === 'work' && (state.phase === 'CHECK_ORIGINAL' || state.pending?.unknown ||
-        pendingWorkContinuation?.unknown)) root.innerHTML = renderWorkCheck(pendingWorkContinuation);
+    else if (state.route?.group === 'work' && !WORK_WRITES.includes(state.pending?.action) &&
+        (state.phase === 'CHECK_ORIGINAL' || state.pending?.unknown || continuation?.unknown)) {
+      root.innerHTML = renderWorkCheck(continuation);
+    }
     else if (state.phase === 'ERROR') root.innerHTML = renderError(state);
+    else if (state.route?.group === 'home' && state.route.draftId === PROPOSAL_DRAFT) {
+      root.innerHTML = renderProposal(state);
+      if (state.actions.includes('propose')) restoreProposal(state);
+    }
+    else if (['works', 'search'].includes(state.route?.group)) root.innerHTML = renderWorks(state);
+    else if (state.route?.group === 'notifications') root.innerHTML = renderNotifications(state);
+    else if (state.route?.group === 'work') root.innerHTML = renderWork(state);
     else if (state.route?.group === 'decisions') root.innerHTML = renderDecisions(state);
-    else if (state.route?.group === 'decision') root.innerHTML = renderDecision(state, decisionNotice?.id === threadId ? decisionNotice.text : undefined);
+    else if (state.route?.group === 'decision') {
+      const notice = decisionNotice?.identity === resourceIdentity(state.context, threadId) ? decisionNotice?.text : undefined;
+      root.innerHTML = renderDecision(state, notice);
+    }
     else if (THREAD_SUBVIEWS[state.route?.group]) root.innerHTML = THREAD_SUBVIEWS[state.route.group](state, threadId);
     else if (state.route?.group === 'thread') {
       // 不論這次 render() 是怎麼被觸發的（recheck、子頁返回、或任何其他重整），只要還有一筆
@@ -665,7 +1199,7 @@ export function mount(doc, fetchSession, domains) {
           pendingWorkContinuation = undefined;
         }
       }
-      root.innerHTML = renderThread(state, transferReceipts.get(transferReceiptKey(state.context, threadId)), pendingConfirmation, continuationRevokedNotice, transferCheck);
+      root.innerHTML = renderThread(state, transferReceipts.get(resourceIdentity(state.context, threadId)), pendingConfirmation, continuationRevokedNotice, transferCheck);
     }
     else root.innerHTML = renderHome(state);
     for (const [id, value] of inputs) {
@@ -709,7 +1243,7 @@ export function mount(doc, fetchSession, domains) {
   let pendingWorkContinuation;
 
   function sameIdentity(continuation, context) {
-    return !!context && context.tenant_id === continuation.tenantId && context.subject_kind === continuation.subjectKind;
+    return !!context && continuation.identity === resourceIdentity(context, continuation.threadId);
   }
 
   // claim／release 送出後逾時（CHECK_ORIGINAL）記住原本那次送出使用的 event_id（Idempotency-
@@ -951,7 +1485,7 @@ export function mount(doc, fetchSession, domains) {
   async function checkTransfer() {
     const { route, context, token, data, pending } = ui.state;
     if (route?.group !== 'thread' || !data || !pending?.unknown || pending.action !== 'transfer') return;
-    const receipt = { state: 'REQUESTED', attempt_id: pending.key, sessionId: pending.body.session_id,
+    const receipt = { state: 'REQUESTED', attempt_id: pending.key, localAttempt: pending.key, sessionId: pending.body.session_id,
       caseId: caseOf(data, pending.body.session_id) };
     let evidence, failure;
     if (receipt.caseId) { // 沒有案件就沒有完整的查核範圍，不能宣稱查過。
@@ -964,7 +1498,7 @@ export function mount(doc, fetchSession, domains) {
       return;
     }
     transferCheck = undefined;
-    transferReceipts.set(transferReceiptKey(context, route.id), { ...receipt, evidence });
+    transferReceipts.set(resourceIdentity(context, route.id), { ...receipt, evidence });
     ui.forget(route, pending.key);
     await ui.refresh();
   }
@@ -1051,22 +1585,132 @@ export function mount(doc, fetchSession, domains) {
   // 讀取決定。先前送出的結果不明而這筆仍待決定時，說明原請求沒有成立，由真人重新選擇。
   async function readDecision(id, load) {
     decisionNotice = undefined;
+    const identity = resourceIdentity(ui.state.context, id);
     await load();
-    const { route, phase, data } = ui.state;
-    if (unknownDecision !== id || route?.group !== 'decision' || route.id !== id || phase !== 'READY') return;
+    const { route, phase, data, context } = ui.state;
+    if (unknownDecision !== identity || route?.group !== 'decision' || phase !== 'READY' ||
+        resourceIdentity(context, route.id) !== identity) return;
     unknownDecision = undefined;
     if (data.status === 'PENDING') {
-      decisionNotice = { id, text: '沒有查到上次送出的決定，這筆仍在等待決定。請重新選擇，只有先到的一筆會成立。' };
+      decisionNotice = { identity, text: '沒有查到上次送出的決定，這筆仍在等待決定。請重新選擇，只有先到的一筆會成立。' };
     }
+  }
+
+  const selectedOption = data => data.options.find((_, i) => field(`decision-option-${i}`)?.checked);
+
+  function proposalDraft() {
+    const draft = Object.fromEntries(PROPOSAL_FIELDS.map(key => [key, field(`proposal-${key}`).value]));
+    draft.channels = PROPOSAL_CHANNELS.filter(c => field(`proposal-${c}`).checked);
+    return draft;
+  }
+
+  function showProposalScope({ data, context }, draft) {
+    const selected = data.available_cases.find(c => c.case_id === draft.case);
+    const scope = [`店家 ${context.tenant_id}`, selected ? `${selected.label}（${selected.case_id}）` : '尚未選擇案件',
+      draft.name.trim() || '尚未填寫服務名稱', draft.channels.join('、') || '尚未選擇渠道'];
+    field('proposal-scope').textContent = scope.join('　');
+    const next = field('proposal-next'), message = proposalNext(draft);
+    if (next.textContent !== message) next.textContent = message;
+    field('work-error').textContent = '';
+  }
+
+  function restoreProposal(state) {
+    const draft = ui.draft('propose') ?? {};
+    for (const key of PROPOSAL_FIELDS) field(`proposal-${key}`).value = draft[key] ?? '';
+    for (const c of PROPOSAL_CHANNELS) field(`proposal-${c}`).checked = !!draft.channels?.includes(c);
+    showProposalScope(state, proposalDraft());
+  }
+
+  async function submitWork(action, item) {
+    const { data, route, token } = ui.state;
+    if (action === 'propose' ? route.draftId !== PROPOSAL_DRAFT : route.group !== 'work') return;
+    const warn = message => {
+      const notice = field('work-error');
+      notice.textContent = message;
+      notice.focus();
+    };
+    let body;
+    if (action === 'propose') {
+      body = proposalBody(proposalDraft());
+    } else if (action === 'stop') {
+      const reason = field('stop-reason').value.trim();
+      if (!reason) return warn('請提供停止工作的原因。');
+      body = { reason };
+    } else if (action === 'schedule') {
+      const task = data.publication_tasks.find(t => t.task_id === item);
+      const command = field(`schedule-command-${item}`)?.value;
+      if (!scheduleCommands(task).includes(command)) return warn('請選擇目前可用的排程異動。');
+      body = { task_id: item, command, expected_control: task.schedule.control, expected_sequence: task.schedule.sequence };
+      if (command === 'REPORT_MANUAL') {
+        const ref = field(`schedule-evidence-${item}`)?.value.trim();
+        if (!reportReference(ref)) return warn('請輸入原系統的證據識別，限 128 字以內，不接受網址。');
+        Object.assign(body, { evidence_ref: ref, if_match_version: task.schedule.manual.version });
+      }
+    } else if (action === 'input') {
+      const asset_ref = field('work-asset-ref').value;
+      const rights_confirmed = field('work-rights-confirmed').checked === true;
+      const waived = field('work-asset-waived').checked;
+      if (waived && (asset_ref || rights_confirmed)) return warn('不使用素材時，請清空參考並取消勾選使用權。');
+      if (!waived && !asset_ref.trim()) return warn('請提供素材參考，或選擇本次不使用素材。');
+      body = waived ? { asset_waived: true } : { asset_ref, rights_confirmed };
+    } else if (action === 'request-decision' && data.status === 'WAITING_DECISION') {
+      if (!(Date.parse(data.decision_card.expires_at) > Date.now())) return warn('決定已過期，請重新查核。');
+      body = { expires_at: data.decision_card.expires_at };
+    } else if (action === 'request-decision') {
+      const expires = new Date(field('work-expires-at').value);
+      if (!(expires.getTime() > Date.now())) return warn('請填寫晚於現在的決定期限。');
+      body = { expires_at: expires.toISOString() };
+    } else {
+      const option = selectedOption(data);
+      if (!option) return warn('請先選擇一項決定，再送出。');
+      body = { selected_option_id: option.option_id };
+    }
+    try {
+      await ui.submit(token, action, body);
+    } catch (error) {
+      // Forms 在送出前拒絕欄位時保留輸入與原畫面。HTTP 失敗由 Interaction 的狀態顯示。
+      if (token === ui.state.token) warn(proposalError(error.code));
+      return;
+    }
+    return guarded(async () => {
+      const state = ui.state;
+      if (['stop', 'schedule'].includes(action) && state.phase === 'CHECK_ORIGINAL' &&
+          state.route?.group === 'work' && state.route.id === route.id) return ui.refresh();
+      if (state.phase !== 'RECEIVED') return;
+      // 建立後直接以原編號重讀，返回時回到來源清單，不能回到已交代的表單。
+      if (action === 'propose' && state.route.draftId === PROPOSAL_DRAFT) {
+        await ui.open({ group: 'work', id: state.receipt.id, caseId: body.case_id },
+          { entry: 'work-heading', trigger: 'open-proposal-btn', fallback: 'works-heading' }, { replace: true });
+      } else if (state.route.group === 'work' && state.route.id === route.id) await ui.refresh();
+    });
   }
 
   async function handle(act, item) {
     // 送出或讀取期間畫面仍是舊的，按鈕還按得到。此時的寫入不成立，直接忽略：若照常往下走，
     // claim／release 會先覆寫還在進行的續辦記憶，續辦結果不明時就再也查核不回來。
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
+    if (ui.state.phase === 'SUBMITTING' && (WORK_WRITES.includes(ui.state.pending?.action) ||
+        Object.hasOwn(NOTICE_WRITES, ui.state.pending?.action)) && act !== 'logout') return;
     if (act === 'login') return guarded(() => ui.connect(api, field('login-owner').value));
     if (act === 'logout') return guarded(async () => ui.logout());
-    if (act === 'switch-store') return guarded(() => ui.switchStore(api, field('switch-tenant-input').value));
+    if (act === 'switch-store') {
+      const { context, route } = ui.state;
+      if (!['workspace', 'home'].includes(route?.group) || route.draftId || context?.subject_kind !== 'MERCHANT_USER') return;
+      const choices = context.store_choices;
+      const input = field(choices ? 'store-choice' : 'switch-tenant-input');
+      if (!input) return;
+      const destination = input.value.trim();
+      if (!destination || (choices && !choices.some(row => row.selection_id === destination))) {
+        field('switch-error').textContent = choices ? '請先選擇店家。' : '請輸入要核對的店家代碼。';
+        return input.focus();
+      }
+      return guarded(async () => {
+        const switching = ui.switchStore(api, destination);
+        render();
+        await switching;
+        if (['home', 'workspace'].includes(ui.state.route?.group)) returnTrigger = 'home-heading';
+      });
+    }
     if (act === 'open-thread') {
       const id = field('thread-id-input').value;
       return guarded(() => ui.open({ group: 'thread', id },
@@ -1076,6 +1720,74 @@ export function mount(doc, fetchSession, domains) {
       return guarded(() => ui.open({ group: 'decisions' },
         { entry: 'decisions-heading', trigger: 'open-decisions-btn', fallback: 'home-heading' }));
     }
+    if (act === 'open-works') {
+      return guarded(() => ui.open({ group: 'works' },
+        { entry: 'works-heading', trigger: 'open-works-btn', fallback: 'home-heading' }));
+    }
+    if (act === 'open-proposal' && canOpenProposal(ui.state)) {
+      return guarded(() => ui.open({ group: 'home', draftId: PROPOSAL_DRAFT },
+        { entry: 'proposal-heading', trigger: 'open-proposal-btn', fallback: 'works-heading' }));
+    }
+    if (act === 'search-works' || act === 'next-works') {
+      const { route, data } = ui.state;
+      if (!['home', 'works', 'search'].includes(route?.group)) return;
+      const next = act === 'next-works';
+      if (next && !data?.next_cursor) return;
+      const query = next ? { ...route.query } : Object.fromEntries(Object.keys(WORK_SEARCH).map(k =>
+        [k, field(searchField(k))?.value?.trim()]).filter(([, value]) => value));
+      if (next) query.cursor = data.next_cursor;
+      const searching = Object.keys(WORK_SEARCH).some(k => query[k]);
+      return guarded(() => ui.open({ group: searching ? 'search' : 'works', query },
+        { entry: 'works-heading', trigger: `${act}-btn`, fallback: 'work-query' }));
+    }
+    if (act === 'open-work') {
+      const { route, data } = ui.state;
+      if (route?.group === 'thread') {
+        const receipt = transferReceipts.get(resourceIdentity(ui.state.context, route.id));
+        if (!item || failedTransferWork(ui.state, receipt) !== item) return;
+        return guarded(() => ui.open({ group: 'work', id: item, source: 'thread',
+          transferCase: receipt.caseId, transferSession: receipt.sessionId },
+        { entry: 'work-heading', trigger: `open-work-${item}`, fallback: 'thread-heading' }));
+      }
+      if (!['home', 'works', 'search'].includes(route?.group) || !data?.items?.some(w => w.work_id === item)) return;
+      return guarded(() => ui.open({ group: 'work', id: item },
+        { entry: 'work-heading', trigger: `open-work-${item}`, fallback: 'works-heading' }));
+    }
+    if (Object.hasOwn(NOTICE_WRITES, act) || act === 'resend-attention') {
+      const { route, token, canRetry, data, context } = ui.state;
+      if (route?.group !== 'notifications' || data?.work_id !== route.id) return;
+      const note = data.items?.find(n => n.notification_id === item);
+      const retry = act === 'resend-attention';
+      if (retry ? !canRetry : !note?.attention?.available_actions.includes(act)) return;
+      return guarded(async () => {
+        if (retry) await ui.resend(token);
+        else await ui.submit(token, act, { notification_id: item, if_match_version: note.attention.version });
+        const next = ui.state;
+        if (next.route?.group === route.group && next.route.id === route.id &&
+            next.context?.tenant_id === context.tenant_id && next.context?.actor_id === context.actor_id &&
+            next.context?.login_ref === context.login_ref &&
+            ['RECEIVED', 'CHECK_ORIGINAL'].includes(next.phase)) await ui.refresh();
+      });
+    }
+    if (act === 'open-notifications') {
+      const { route, data } = ui.state;
+      if (route?.group !== 'work' || route.source === 'notification' || data?.work_id !== route.id) return;
+      return guarded(() => ui.open({ group: 'notifications', id: route.id },
+        { entry: 'notifications-heading', trigger: 'open-notifications-btn', fallback: 'work-heading' }));
+    }
+    if (act === 'open-notified-work') {
+      const { route, data } = ui.state;
+      if (route?.group !== 'notifications' || data?.work_id !== route.id ||
+          !data.items?.some(n => n.notification_id === item)) return;
+      return guarded(() => ui.open({ group: 'link', id: route.id, query: { source: 'notification' } },
+        { entry: 'work-heading', trigger: `open-notified-work-${item}`, fallback: 'notifications-heading' }));
+    }
+    if (act === 'recheck' && ['notifications', 'link'].includes(ui.state.route?.group)) return guarded(() => ui.refresh());
+    if (WORK_WRITES.includes(act)) return submitWork(act, item);
+    if (act === 'recheck' && ui.state.route?.group === 'work' &&
+        (!pendingWorkContinuation || !onWork(pendingWorkContinuation))) {
+      return guarded(() => ui.refresh());
+    }
     if (act === 'open-decision') {
       const decision = ui.state.data?.items?.find(d => d.id === item);
       if (ui.state.route?.group !== 'decisions' || !decision) return;
@@ -1084,10 +1796,11 @@ export function mount(doc, fetchSession, domains) {
         { entry: 'decision-heading', trigger: `open-decision-${decision.id}`, fallback: 'decisions-heading' })));
     }
     if (act === 'choose') {
-      const { token, data, route } = ui.state;
-      const option = data.options.find((_, i) => field(`decision-option-${i}`)?.checked);
+      const { token, data, route, context } = ui.state;
+      const identity = resourceIdentity(context, route.id);
+      const option = selectedOption(data);
       if (!option) {
-        decisionNotice = { id: route.id, text: '請先選擇一項決定，再送出。' };
+        decisionNotice = { identity, text: '請先選擇一項決定，再送出。' };
         return render();
       }
       return guarded(async () => {
@@ -1095,12 +1808,12 @@ export function mount(doc, fetchSession, domains) {
         let refusal;
         // 畫面停留期間到期時不送出，一樣重讀目前狀態。
         try { await ui.submit(token, 'choose', { option_id: option.option_id }); } catch (error) { refusal = error; }
-        if (ui.state.route?.group !== 'decision' || ui.state.route.id !== route.id) return;
-        if (ui.state.phase === 'CHECK_ORIGINAL') { unknownDecision = route.id; return; } // 由真人重新查核。
+        if (ui.state.route?.group !== 'decision' || resourceIdentity(ui.state.context, ui.state.route.id) !== identity) return;
+        if (ui.state.phase === 'CHECK_ORIGINAL') { unknownDecision = identity; return; } // 由真人重新查核。
         if (ui.state.phase === 'ERROR') refusal = ui.state.error;
         await ui.refresh();
         if (refusal && ui.state.phase === 'READY') {
-          decisionNotice = { id: route.id, text: `這次決定沒有成立：${refusal.detail || '這份內容已不能送出'}。以下是目前狀態。` };
+          decisionNotice = { identity, text: `這次決定沒有成立：${refusal.detail || '這份內容已不能送出'}。以下是目前狀態。` };
         }
       });
     }
@@ -1189,7 +1902,8 @@ export function mount(doc, fetchSession, domains) {
       return guarded(async () => {
         await ui.resend(token);
         const { phase, context, receipt } = ui.state;
-        if (phase === 'RECEIVED') transferReceipts.set(transferReceiptKey(context, route.id), { ...receipt, caseId, sessionId });
+        if (phase === 'RECEIVED') transferReceipts.set(resourceIdentity(context, route.id),
+          { ...receipt, caseId, sessionId, localAttempt: pending.key });
         else if (phase !== 'CHECK_ORIGINAL') return;
         await ui.refresh();
         await checkTransfer();
@@ -1266,8 +1980,8 @@ export function mount(doc, fetchSession, domains) {
       const attempt = header?.ownership?.handoff_attempt;
       return guarded(async () => {
         pendingWorkContinuation = activeWork ? { threadId, act: 'claim', fromEpoch: expected_epoch, workId: activeWork.id,
-          caseId: activeCase.id, reason, attempt, tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
-        pendingLeaseAttempt = { threadId, attempt, tenantId: context?.tenant_id, subjectKind: context?.subject_kind };
+          caseId: activeCase.id, reason, attempt, identity: resourceIdentity(context, threadId) } : undefined;
+        pendingLeaseAttempt = { threadId, attempt, identity: resourceIdentity(context, threadId) };
         await ui.submit(ui.state.token, 'claim', { expected_epoch });
         if (ui.state.phase === 'RECEIVED') {
           accepted({ 'take-over-reason': reason });
@@ -1306,9 +2020,9 @@ export function mount(doc, fetchSession, domains) {
         pendingWorkContinuation = activeWork ? { threadId, act: 'release', fromEpoch: expected_epoch, workId: activeWork.id,
           caseId: activeCase.id, proposal: { summary, unresolved }, priorOwnerId: header?.ownership?.owner?.id,
           attempt: header?.ownership?.handoff_attempt,
-          tenantId: context?.tenant_id, subjectKind: context?.subject_kind } : undefined;
+          identity: resourceIdentity(context, threadId) } : undefined;
         pendingLeaseAttempt = { threadId, attempt: header?.ownership?.handoff_attempt,
-          tenantId: context?.tenant_id, subjectKind: context?.subject_kind };
+          identity: resourceIdentity(context, threadId) };
         await ui.submit(ui.state.token, 'release', { expected_epoch });
         if (ui.state.phase === 'RECEIVED') {
           accepted({ 'return-summary': summary, 'return-unresolved': unresolvedText });
@@ -1346,15 +2060,17 @@ export function mount(doc, fetchSession, domains) {
       const session_id = field('transfer-session').value;
       const case_id = caseOf(ui.state.data, session_id);
       return guarded(async () => {
-        await ui.submit(ui.state.token, 'transfer', { session_id });
+        const sent = ui.submit(ui.state.token, 'transfer', { session_id });
+        const localAttempt = ui.state.pending?.key;
+        await sent;
         // ui.state.phase === 'RECEIVED' 已確保這不是一個因為中途身分切換而被 Interaction
         // 自己放棄（序號不符）的晚到回應——見 interaction.mjs submit() 的 serial 比對；此時
         // state.context／route.id 必然仍是送出當下的那個身分與 Thread，用它們算出的鍵不會
         // 把這次收據寫到別的租戶或別的 Thread 格子裡。多記住 case_id／session_id，之後才能
         // 用 transfer-evidence 依這一次嘗試本身（不是 session 目前連線狀態）查核結果。
         if (ui.state.phase === 'RECEIVED') {
-          transferReceipts.set(transferReceiptKey(ui.state.context, threadId),
-            { ...ui.state.receipt, caseId: case_id, sessionId: session_id });
+          transferReceipts.set(resourceIdentity(ui.state.context, threadId),
+            { ...ui.state.receipt, caseId: case_id, sessionId: session_id, localAttempt });
           await ui.refresh();
         }
       });
@@ -1367,14 +2083,14 @@ export function mount(doc, fetchSession, domains) {
     if (act === 'check-transfer') {
       const threadId = ui.state.route.id;
       const context = ui.state.context;
-      const key = transferReceiptKey(context, threadId);
+      const key = resourceIdentity(context, threadId);
       const receipt = transferReceipts.get(key);
       if (!receipt?.attempt_id || !receipt.caseId || !receipt.sessionId) return;
       return guarded(async () => {
         let evidence, failure;
         try { evidence = await transferEvidence(context, threadId, receipt); } catch (error) { failure = error; }
         // 查核期間身分或 Thread 已經換過（晚到回應），這次結果不屬於目前畫面，不套用。
-        if (transferReceiptKey(ui.state.context, ui.state.route?.id) !== key) return;
+        if (resourceIdentity(ui.state.context, ui.state.route?.id) !== key) return;
         if (failure) {
           // 401/403：清除受限資料並停止續辦（含這筆殘留的轉接收據，見 render() 身分終止時
           // 清空 transferReceipts 的既有處理）。其餘（逾時／5xx／網路）暫時性失敗，標記
@@ -1388,10 +2104,25 @@ export function mount(doc, fetchSession, domains) {
     }
   }
 
+  doc.addEventListener('input', e => {
+    if (e.target.id === 'work-asset-ref') field('work-rights-confirmed').checked = false;
+    if (e.target.id?.startsWith('proposal-') && ui.state.route?.draftId === PROPOSAL_DRAFT && ui.state.actions.includes('propose')) {
+      const previous = ui.draft('propose')?.case;
+      if (e.target.id === 'proposal-case' && previous && previous !== e.target.value) {
+        ui.edit(ui.state.token, 'propose', { case: e.target.value });
+        restoreProposal(ui.state);
+        return;
+      }
+      const draft = proposalDraft();
+      ui.edit(ui.state.token, 'propose', draft);
+      showProposalScope(ui.state, draft);
+    }
+  });
+
   doc.addEventListener('click', e => {
     const el = e.target.closest ? e.target.closest('[data-act]') : null;
     const act = el ? el.dataset.act : e.target.dataset?.act;
-    if (act) { e.preventDefault?.(); pressed = el?.id; handle(act, el?.dataset.item); }
+    if (act) { e.preventDefault?.(); pressed = el?.id; return handle(act, el?.dataset.item); }
   });
 
   render();

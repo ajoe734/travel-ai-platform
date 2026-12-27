@@ -1,4 +1,4 @@
-import { check, groups, object, text, validate } from './forms.mjs';
+import { canMarkNotification, check, groups, object, scheduleCommands, text, validate } from './forms.mjs';
 
 const copy = structuredClone;
 const sessionError = error => [401, 403].includes(error.status) ||
@@ -107,6 +107,24 @@ function decisionReconciliation(data) {
   return data.status === 'PENDING' ? 'CLEARED' : 'RESOLVED';
 }
 
+// 停止紀錄與控制事件序號都由伺服器提供。序號前進後，舊畫面已不能再套用，
+// 只顯示讀回的狀態，不推論上次變動出自誰。序號沒變時保留原請求，禁止重送。
+function workReconciliation(pending, data) {
+  if (pending.action === 'stop' && data?.stop_requested === true) return 'RESOLVED';
+  if (pending.action !== 'schedule') return;
+  const { task_id, expected_sequence } = pending.body;
+  const task = data?.publication_tasks?.find(t => t.task_id === task_id);
+  if (pending.body.command === 'REPORT_MANUAL' && task?.schedule) {
+    const manual = task.schedule.manual;
+    if (manual?.report?.ref === pending.body.evidence_ref) return 'RESOLVED';
+    if (manual?.version !== pending.body.if_match_version || !scheduleCommands(task).includes('REPORT_MANUAL')) {
+      return 'CLEARED';
+    }
+  }
+  if (data?.stop_requested === true || (Number.isSafeInteger(task?.schedule?.sequence) &&
+    task.schedule.sequence > expected_sequence)) return 'RESOLVED';
+}
+
 function projection(group, result, context) {
   const { data, actions, view_state = 'READY', version } = result;
   check(['READY', 'EMPTY', 'PARTIAL', 'UNAVAILABLE'].includes(view_state) &&
@@ -183,22 +201,24 @@ export class Interaction {
 
   // 身分真正終止（使用者主動登出，或伺服器撤權）才清空重送記憶；switchStore／connect 走的
   // #reset() 不清——見 #lastAttempt 宣告處的說明，否則會戳破重送安全網。
-  logout() {
+  #endSession(phase) {
     this.#drafts.clear();
     this.#lastAttempt.clear();
-    this.#reset('SIGNED_OUT');
+    this.#reset(phase);
+  }
+
+  logout() {
+    this.#endSession('SIGNED_OUT');
   }
 
   revoke() {
-    this.#drafts.clear();
-    this.#lastAttempt.clear();
-    this.#reset('DENIED');
+    this.#endSession('DENIED');
   }
 
   #activate(api, owner, context) {
     check(text(context.tenant_id) && ['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) &&
       Array.isArray(context.capabilities), 'INVALID_CONTEXT');
-    this.#session = { api, context, identity: [owner, context.tenant_id, context.subject_kind] };
+    this.#session = { api, context, identity: [owner, context.tenant_id, context.subject_kind, context.actor_id, context.login_ref] };
   }
 
   async connect(api, owner) {
@@ -216,52 +236,76 @@ export class Interaction {
   }
 
   // 同一使用者切店。原連線仍須通過驗證才可回復，不回填先前的畫面快照。
-  async switchStore(api, tenant) {
+  async switchStore(api, destination) {
     const original = this.#session;
-    check(original?.context.subject_kind === 'MERCHANT_USER' && text(tenant), 'INVALID_STORE');
-    const [owner, previous] = original.identity;
+    check(original?.context.subject_kind === 'MERCHANT_USER' && text(destination), 'INVALID_STORE');
+    const { context } = original;
+    const [owner, previous, subject, actor, login] = original.identity;
+    const managed = context.store_choices !== undefined;
+    const choice = context.store_choices?.find(row => row.selection_id === destination);
+    if (managed) check(choice && api === original.api, 'INVALID_STORE');
+    const tenant = managed ? choice.tenant_id : destination;
+    const sameActor = user => text(actor) && user?.subject_kind === subject && user.actor_id === actor &&
+      user.login_ref === login;
+    const readable = user => Array.isArray(user.capabilities) && user.capabilities.includes('workbench:read');
+    const selected = user => sameActor(user) && user.tenant_id === tenant && readable(user) &&
+      (!managed || (text(user.store_snapshot) && user.store_snapshot !== context.store_snapshot));
+    const showHome = user => {
+      this.#activate(api, owner, user);
+      return this.open({ group: 'home' });
+    };
     const route = this.#state.route;
     this.#reset('LOADING');
+    this.#state.switching = true;
     const token = this.#serial;
     try {
-      const next = copy(await api.context());
+      // 外部已選店的代碼只用於比對，不傳給伺服器。
+      const next = copy(await (managed ? api.context(context, destination) : api.context()));
       if (token !== this.#serial) return;
-      check(next.tenant_id === tenant && next.subject_kind === 'MERCHANT_USER', 'STORE_MISMATCH');
-      check(next.capabilities?.includes('workbench:read'), 'SCOPE_DENIED');
-      this.#activate(api, owner, next);
-      await this.open({ group: 'home' });
+      if (selected(next)) return showHome(next);
+      if (managed || !sameActor(next)) return this.revoke();
+      // 外部登入仍是同一人，目的店未開通讀取權時只能重新查核原店。
+      throw { code: next.tenant_id === tenant ? 'STORE_UNAVAILABLE' : 'STORE_MISMATCH' };
     } catch (error) {
       if (token !== this.#serial) return;
+      if (sessionError(error)) return this.#fail(error);
       try {
         const current = copy(await original.api.context());
         if (token !== this.#serial) return;
-        check(current.tenant_id === previous && current.subject_kind === 'MERCHANT_USER', 'SCOPE_DENIED');
+        // POST 回應遺失只查一次。登入端已確認目標店與新快照才可進入，禁止重送及恢復舊頁。
+        if (managed && (!error.status || error.status >= 500 || error.status === 408)) {
+          return selected(current) ? showHome(current) : this.revoke();
+        }
+        check(sameActor(current) && current.tenant_id === previous && readable(current) &&
+          current.store_snapshot === context.store_snapshot, 'SCOPE_DENIED');
         this.#activate(original.api, owner, current);
         const reload = this.open(route);
         const loading = this.#serial;
         await reload;
         if (loading === this.#serial) this.#state.switchError = error.code ?? 'STORE_UNAVAILABLE';
       } catch (failure) {
-        if (token === this.#serial) this.#fail(failure);
+        if (token !== this.#serial) return;
+        if (sessionError(failure)) return this.#fail(failure);
+        this.revoke();
       }
     }
   }
 
   #fail(error) {
-    if (error.status === 401 || error.code === 'SESSION_INVALID') return this.#reset('EXPIRED');
+    if (error.status === 401 || error.code === 'SESSION_INVALID') return this.#endSession('EXPIRED');
     if (error.status === 403 || error.code === 'SCOPE_DENIED') return this.revoke();
     this.#approval = undefined;
     this.#state = { route: this.#state.route, phase: 'ERROR', actions: [],
       error: { code: error.code ?? 'NETWORK', detail: error.detail, trace_id: error.trace_id, retryable: error.retryable } };
   }
 
-  open(route, focus) {
+  open(route, focus, { replace = false } = {}) {
     check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
     if (scoped.has(route.group) || route.id !== undefined) check(text(route.id), 'id');
     if (route.draftId !== undefined) check(text(route.draftId), 'draftId');
     if (focus) check(list([focus.entry, focus.trigger, focus.fallback]) &&
       new Set([focus.entry, focus.trigger, focus.fallback]).size === 3, 'focus');
-    if (this.#state.route) this.#history.push(copy({ route: this.#state.route, focus }));
+    if (this.#state.route && !replace) this.#history.push(copy({ route: this.#state.route, focus }));
     return this.#load(copy(route), focus?.entry);
   }
 
@@ -298,8 +342,11 @@ export class Interaction {
   // 真人決定再送結果不明的轉接。鍵與內容都取自原請求，伺服器只會成立一筆。只有成功才解除：
   // 被拒可能正是因為原請求已經成立，因此任何失敗都維持結果不明，由呼叫端以原鍵查核。
   async resend(token) {
-    const { route, data, version, pending } = this.#state;
-    check(token === this.#serial && data && pending?.unknown && pending.action === 'transfer', 'STALE_FORM');
+    const { route, data, version, pending, canRetry } = this.#state;
+    const notification = route?.group === 'notifications' && pending &&
+      canMarkNotification(data, pending.action, pending.body);
+    check(token === this.#serial && data && pending?.unknown &&
+      (pending.action === 'transfer' || (canRetry && notification)), 'STALE_FORM');
     const { api, context } = this.#session;
     const { action, key, body } = pending;
     const resource = this.#resource();
@@ -339,14 +386,41 @@ export class Interaction {
     try {
       const result = copy(await api.read(context, copy(route)));
       if (token !== this.#serial) return;
+      // 深連結只解析一次。後續重查、補件及逾時保護都沿用同一工作的狀態與鍵。
+      if (route.group === 'link') {
+        check(result.data?.work_id === route.id, 'INVALID_RESPONSE');
+        route = { group: 'work', id: route.id, source: route.query?.source };
+      }
       const view = projection(route.group, result, context);
       if (result.confirmation) this.#approval = result.confirmation;
       this.#state = { route, focus, ...view };
+      // 案件失效或已無交代權限時清掉該店的草稿。空清單也必須處理，不能等表單再次出現。
+      if (route.group === 'home' && route.draftId) {
+        const key = this.#draftKey('propose');
+        const draft = this.#drafts.get(key);
+        if (draft && (!view.actions.includes('propose') ||
+            (draft.case && !view.data.available_cases?.some(c => c.case_id === draft.case)))) this.#drafts.delete(key);
+      }
       const resource = this.#resource();
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
+        if (route.group === 'notifications') {
+          if (!view.actions.includes(pending.action) || !canMarkNotification(view.data, pending.action, pending.body)) {
+            this.#pending.delete(resource);
+            return;
+          }
+          this.#state.canRetry = true;
+        }
+        // 補件已齊或同一工作已有決定時，下一步是由商家主動核對，不能重送原補件或建立第二份決定。
+        if (route.group === 'work' && view.data?.work_type === 'SERVICE_REVISION' &&
+            view.actions.includes('request-decision') && (pending.action === 'input' ||
+              (pending.action === 'request-decision' && view.data.status === 'WAITING_DECISION'))) {
+          this.#pending.delete(resource);
+          return;
+        }
         const outcome = result.resolved_key === pending.key ? 'RESOLVED' :
           route.group === 'thread' ? threadReconciliation(pending, result.data) :
+          route.group === 'work' ? workReconciliation(pending, result.data) :
           route.group === 'decision' ? decisionReconciliation(result.data) : undefined;
         if (outcome === 'RESOLVED') {
           this.#pending.delete(resource);
@@ -406,6 +480,29 @@ export class Interaction {
     check(token === this.#serial && actions.includes(action), 'STALE_FORM');
     const body = copy(fields);
     validate(route.group, action, body);
+    if (route.group === 'notifications') check(canMarkNotification(data, action, body), 'STALE_FORM');
+    if (action === 'schedule') {
+      const task = data.publication_tasks?.find(t => t.task_id === body.task_id);
+      check(scheduleCommands(task).includes(body.command) && task.schedule.control === body.expected_control &&
+        task.schedule.sequence === body.expected_sequence && (body.command !== 'REPORT_MANUAL' ||
+          task.schedule.manual.version === body.if_match_version), 'STALE_SCHEDULE');
+    }
+    if (action === 'onboard') {
+      check(String(body.expected_revision) === version && body.channel === (route.query?.channel ?? 'DIRECT'), 'STALE_FORM');
+    }
+    if (action === 'propose') {
+      check(data.available_cases?.some(c => c.case_id === body.case_id), 'case_id');
+      check(Date.parse(body.due_at) > Date.now(), 'due_at');
+    }
+    if (action === 'request-decision') {
+      check(Date.parse(body.expires_at) > Date.now(), 'EXPIRED_DECISION');
+      if (data.status === 'WAITING_DECISION') {
+        const card = data.decision_card;
+        check(card && body.expires_at === card.expires_at, 'STALE_DECISION');
+        Object.assign(body, { decision_id: card.decision_id, if_match_revision: card.revision,
+          if_match_payload_hash: card.payload_hash });
+      }
+    }
     if (action === 'consent' || action === 'accept') {
       check(body.quote === data.quote, 'STALE_QUOTE');
       if (data.expires_at) check(Date.parse(data.expires_at) > Date.now(), 'EXPIRED_QUOTE');
@@ -438,25 +535,39 @@ export class Interaction {
       const receipt = copy(await api.command(context, copy(route), command, this.#approval));
       check(object(receipt), 'INVALID_RESPONSE');
       if (previous) this.#pending.set(resource, previous);
+      else if (route.group === 'work' && data.work_id === route.id && ['schedule', 'stop'].includes(action)) {
+        // 一律查回原工作。若緊接的讀取仍是舊版，不能再用它發起同一項異動。
+        this.#pending.set(resource, { ...pending, unknown: true });
+      }
       else this.#pending.delete(resource);
       // 這次送出直接成功、完全沒有經過 CHECK_ORIGINAL——確定發生過，淘汰這把鍵（見 #lastAttempt
       // 宣告處的說明），下一次送出同樣內容是全新的意圖。
       this.#lastAttempt.delete(attemptKey);
       if (current !== this.#serial) return;
-      ++this.#serial;
       if (action === 'request-decision') {
-        const { decision: d, approval_nonce_id: nonce } = receipt;
+        const { decision: d, work, approval_nonce_id: nonce } = receipt;
+        const sameWork = ref => ref?.id === route.id && ref.tenant_id === context.tenant_id;
+        const ref = work?.waiting_decision?.decision_ref;
+        const payload = d?.display_payload;
         check(text(nonce) && text(d?.id) && d.tenant_id === context.tenant_id &&
-          d.work_id?.id === route.id && d.work_id.tenant_id === context.tenant_id &&
-          Number.isSafeInteger(d.revision) && text(d.payload_hash) && text(d.expires_at), 'INVALID_DECISION');
-        const info = decisionInfo({ ...d, reason: d.display_payload.customer_impact,
-          evidence_summary: d.display_payload.content });
+          (!body.decision_id || (d.id === body.decision_id && d.revision === body.if_match_revision &&
+            d.payload_hash === body.if_match_payload_hash)) &&
+          sameWork(work) && work.status === 'WAITING_DECISION' && ref?.tenant_id === context.tenant_id && ref.id === d.id &&
+          sameWork(d.work_id) && sameWork(payload?.work_id) && list(payload.channels) &&
+          text(payload.price?.currency) && text(payload.price.currency_scale_ref) && text(payload.price.amount_minor_units) &&
+          (payload.asset_waived === true ? !payload.asset_ref : text(payload.asset_ref) && payload.rights_confirmed === true) &&
+          d.decision_type === 'SERVICE_REVISION_APPROVAL' && d.status === 'PENDING' &&
+          Number.isSafeInteger(d.revision) && d.revision > 0 && text(d.payload_hash) &&
+          Date.parse(d.expires_at) === Date.parse(body.expires_at),
+          'INVALID_DECISION');
+        const info = decisionInfo({ ...d, reason: payload.customer_impact, evidence_summary: payload.content });
         this.#approval = { decision: d, nonce };
         this.#state = { route, data: info, version: d.revision, phase: 'READY', actions: ['submit'] };
       } else {
         this.#approval = undefined;
         this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };
       }
+      ++this.#serial;
       this.#drafts.delete(draft);
     } catch (error) {
       const unknown = !error.status || error.status >= 500 || error.status === 408;
