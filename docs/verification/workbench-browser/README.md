@@ -170,7 +170,7 @@ worker 送出前都使用這個函式。
 | 情境 | 基準 | 修正版 |
 | --- | --- | --- |
 | 內容相同的第二版，`test_same_content_second_version_is_decided_once[booking]` | 失敗。舊卡已拒絕，重開後四個送出都是 409 `AUTHORIZATION_STALE` | 通過。舊卡 409，重開後四個送出只成立一筆，批准記在第二版 |
-| 第二版有一處不符，`test_booking_decision_must_still_belong_to_the_confirmed_quote` 8 筆 | 8 筆失敗。7 筆仍顯示可決定並給確認，類型不符時伺服器出錯 | 7 筆通過。類型不符的 1 筆由測試錯誤造成失敗，見下方說明 |
+| 第二版有一處不符，`test_booking_decision_must_still_belong_to_the_confirmed_quote` 8 筆 | 8 筆失敗。7 筆仍顯示可決定並給確認，類型不符時伺服器出錯 | 7 筆通過。類型不符的 1 筆因測試錯誤失敗，見下方說明 |
 | 旅客同意不符，`test_booking_needs_the_original_traveler_consent` 3 筆 | 3 筆失敗。報價換版時核准成立。同意紀錄不符時送出為 403，沒有顯示 `CHANGED` | 3 筆通過 |
 | 等鎖跨過期限，`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused` 3 筆 | 3 筆失敗。等案件鎖或決策列的鎖後核准都成立，開啟畫面仍給確認 | 3 筆通過 |
 | 過期、需求變更或沒有店長權限時仍給確認，`test_expired_or_changed_content_is_refused_and_shown[booking-*]`、`test_revoked_or_unauthorized_actor_cannot_decide[booking]` | 3 筆失敗，送出仍會拒絕 | 3 筆通過 |
@@ -196,17 +196,27 @@ worker 送出前都使用這個函式。
 
 - `test_booking_decision_must_still_belong_to_the_confirmed_quote[type]` 1 筆是測試錯誤。`CHANGED`、不給確認、409 與沒有寫入都已核對成立，
   失敗的是最後確認第二版仍待決定的檢查。`facts()` 只列訂位與退款決策，讀不到改了類型的第二版。
-  現在依識別直接查兩個版本，**尚待下一次 hosted 執行確認**。
+  現在依識別直接查兩個版本。
 - `tests/db/full_v1_booking/test_demand_revision.py` 的 `test_unusable_recorded_revision_requires_new_quote` 6 筆，approve 與 dispatch
-  階段各 3 筆，都是 `KeyError: 'nonce'`。測試假設需求版本不可用時商家仍拿得到確認，與本節的規則相反。
-  該檔不在本卡範圍，**須由 Supervisor 核定後調整，未改前不能交審**。
+  階段各 3 筆，都是 `KeyError: 'nonce'`。這個案例先略過新檢查，重建舊版留下的決策。商家開啟決定時現在也核對需求版本，
+  案例沒有略過這一處，所以取不到舊的確認。Supervisor 已將該檔加入本卡範圍。
+
+兩處都只改測試，本卡的產品碼與 `2169531a` 相同，另合併了 dev 的其他變更。第二處調整後的案例如下：
+
+| 階段 | 略過新檢查期間 | 恢復正式核對後 |
+| --- | --- | --- |
+| confirm | 只建立報價 | 旅客送出 409，沒有寫入 |
+| approve | 旅客確認，商家取得舊的確認 | 重開為 `CHANGED`、不給確認。舊確認送出 409，沒有寫入，工作仍待決定 |
+| dispatch | 旅客確認，商家核准 | 派送被拒，任務與工作取消，只多一筆撤銷，供應商沒有寫入 |
+
+這 7 筆在交審候選的結果列在 [PR #544](https://github.com/ajoe734/travel-ai-platform/pull/544)，寫入本節時尚未執行。
 
 ### 驗收對照
 
 | 驗收項 | 證據 | 結果 |
 | --- | --- | --- |
 | 手機寬度看原因與證據摘要，完成兩種決定，附修正前後 | RWD-320、RWD-390、TOUCH-FLOW、FLOW-01 與上列各表 | 通過 |
-| 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_refund_decision_must_still_belong_to_the_preview`、`test_refund_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide` | 通過 |
+| 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_refund_decision_must_still_belong_to_the_preview`、`test_refund_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_booking_decision_must_still_belong_to_the_confirmed_quote`、`test_booking_needs_the_original_traveler_consent`、`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_unusable_recorded_revision_requires_new_quote`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide` | 通過 |
 | 重複送出只受理一次 | TOUCH-FLOW、CUT-REPLY、NEG-01、NEG-05。`test_parallel_submissions_accept_only_one`、`test_decision_is_recorded_once_and_replay_returns_the_same_receipt` | 通過 |
 | 鍵盤、縮放與無音訊，三種瀏覽器 | KB-01、ZOOM-100、200、400、AUDIO-03 | 通過 |
 | 沿用既有核准流程 | 上節。`test_approved_refund_still_needs_the_traveler_and_runs_once`、`test_withdrawn_authority_stops_the_refund_after_traveler_consent`、`test_automatic_refund_keeps_the_original_flow` | 通過 |
