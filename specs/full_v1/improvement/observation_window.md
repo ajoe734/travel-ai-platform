@@ -10,6 +10,13 @@
 4. [repository](../../../db/repository/insight_repository.py) 用 tenant、case、work 聯結並鎖定提案，與 revise_proposal 序列化。依 0010 至 0012 的複合外鍵、RLS 與不可變觸發器，在同一交易追加 merchant_discussion_message。以租戶、提案、版本、事件種類產生固定 UUID。保留 improvement-window-v1 給專用入口。DECISION 存設定，FACT 存結果 ID、摘要及查核時間，source_refs 指向結果與雜湊。一般討論或獨立洞察不能替換索引。未新增或更新 Work。
 5. get_observation_window 指定 revision 查歷史，DEFERRED 可讀理由，RECORDED 可讀當次結果與來源。RECORDED 只代表已記錄，含查詢失敗。相同計算摘要重播讀回原列，同版不同結果拒絕。修訂沿用 revise_proposal 的狀態限制及版本檢查，拒絕舊版寫入。觀察不授予批准、不結案。
 
+## v1.1 可停止或延長追蹤
+
+延長只增加觀察迄日，原提案、決定、revision、基準期間、Work 與執行狀態均不改寫。
+控制事件在同一提案列鎖下依 `control:{sequence}` 追加；它必須帶回 tenant、proposal、case、work、revision、操作者、原決定雜湊及日期。錯誤關聯、舊 revision、過期 sequence、跨租戶與已記錄結果均拒絕。
+
+延長後基準仍使用原起訖；當兩段長度不同，效果檢視標示 `period_length_changed`、不可比較，且不產生虛假的增減值。STOP 只停止後續來源計算，讀回 `STOPPED`；它不改寫既有 Work、發布、交易、費用或原決定。
+
 ## 驗收紀錄
 
 基線 f8b0400d2b8968a79de9824c503e456d284bfddf。Python probe 使用 tests/full_v1/improvement/test_improvement_metrics.py 的 query、OTA、replace，僅替換 repo.create_insight 以回傳寫入參數。對 query(replace(OTA, status="failed"))[0] 連續三次呼叫 record_observation，取得三個不同 ID 與相同 b5fb59e5 開頭的雜湊，退出 0。舊入口不收時鐘或提案版本，無法重現覆蓋既有提案結果。query(replace(OTA, tenant_id="foreign")) 回空列，沒有證據顯示舊外鍵容許越租戶寫入。

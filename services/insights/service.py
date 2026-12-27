@@ -93,6 +93,26 @@ def _append_event(conn, binding, kind, body, refs):
                            body=body, source_refs=refs)
 
 
+def _tracking_plan(conn, binding, plan):
+    """Overlay only the latest immutable control; the original decision remains intact."""
+    event = repo.latest_observation_control(conn, binding)
+    if event is None:
+        return plan
+    key, change = event
+    sequence = change.get("sequence")
+    if (type(sequence) is not int or sequence < 1
+            or key != ow.event_id(binding, f"control:{sequence}")
+            or change.get("control") not in ("EXTEND", "STOP")
+            or any(change.get(field) != binding[field] for field in
+                   ("tenant_id", "proposal_id", "case_id", "work_id", "revision"))
+            or change.get("plan_hash") != canonical_json.payload_hash(plan)):
+        raise InsightError("OBSERVATION_LINEAGE_INVALID")
+    current = dict(plan, original_end=plan["end"], end=change["end"], sequence=sequence,
+                   control=change["control"])
+    ow.boundaries(current)
+    return current
+
+
 def _result_hash(item):
     # 單筆查詢結果排除歸屬與假說，整批事件摘要則包含三者。
     fields = ("query_version", "metric_key", "period_start", "period_end", "numerator",
@@ -103,7 +123,7 @@ def _result_hash(item):
 def _read_results(conn, plan, event):
     rows = repo.observation_results(conn, plan, event.get("ids"))
     zone = ow.source_zone(plan["timezone"])
-    days = ow._boundaries(date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"]), zone)
+    days = ow.boundaries(plan)
     before, start, end = ow.local_cutoffs(days, zone)
     periods = {"baseline": (before, start), "observation": (start, end)}
     items = []
@@ -158,6 +178,46 @@ class InsightService:
                 _append_event(conn, binding, "decision", body, [])
             return body
 
+    def control_observation(self, conn, *, tenant_id, proposal_id, expected_revision, case_id, work_id,
+                            actor_id, control, sequence, now, end=None):
+        """Append an EXTEND or STOP control to an unsettled observation window."""
+        if (control not in ("EXTEND", "STOP") or type(sequence) is not int or sequence < 0
+                or not isinstance(actor_id, str) or not actor_id.strip()
+                or (control == "STOP" and end is not None)):
+            raise InsightError("INVALID_OBSERVATION_CONTROL")
+        with conn.transaction():
+            binding = _binding(conn, tenant_id, proposal_id, expected_revision)
+            if (case_id, work_id) != (binding["case_id"], binding["work_id"]):
+                raise InsightError("OBSERVATION_SCOPE_MISMATCH")
+            original = _event(conn, binding, "decision")
+            if not original or original.get("decision") != "OBSERVE":
+                raise InsightError("OBSERVATION_NOT_SCHEDULED")
+            current = _tracking_plan(conn, binding, original)
+            if current.get("control") == "STOP" or _event(conn, binding, "result"):
+                raise InsightError("OBSERVATION_CLOSED")
+            if sequence != current.get("sequence", 0):
+                raise InsightError("OBSERVATION_VERSION_CONFLICT")
+            if control == "EXTEND":
+                try:
+                    if (not isinstance(end, str) or date.fromisoformat(end).isoformat() != end
+                            or end <= current["end"]):
+                        raise ValueError
+                    updated = dict(original, end=end, original_end=original["end"])
+                    ow.boundaries(updated)
+                    if ow.phase(updated, now) == "DUE":
+                        raise ValueError
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise InsightError("INVALID_OBSERVATION_WINDOW") from exc
+            else:
+                end = current["end"]
+            body = dict(binding, schema="improvement-window-v1", actor_id=actor_id, control=control,
+                        sequence=sequence + 1, end=end, changed_at=now,
+                        plan_hash=canonical_json.payload_hash(original))
+            repo.append_discussion(conn, tenant_id=tenant_id, proposal_id=proposal_id,
+                message_id=ow.event_id(binding, f"control:{sequence + 1}"), speaker="MERCHANT",
+                message_kind="DECISION", body=body, source_refs=[])
+            return body
+
     def evaluate_observation_window(self, conn, *, tenant_id, proposal_id, expected_revision,
                                     now, sources):
         with conn.transaction():
@@ -165,6 +225,7 @@ class InsightService:
             plan = _event(conn, binding, "decision")
             if not plan or plan["decision"] != "OBSERVE":
                 raise InsightError("OBSERVATION_NOT_SCHEDULED")
+            plan = _tracking_plan(conn, binding, plan)
             state = ow.phase(plan, now)
             if state != "DUE":
                 return {"plan": plan, "state": state, "results": []}
@@ -188,6 +249,8 @@ class InsightService:
             plan = _event(conn, binding, "decision")
             if not plan:
                 raise InsightError("OBSERVATION_NOT_SCHEDULED")
+            if plan["decision"] == "OBSERVE":
+                plan = _tracking_plan(conn, binding, plan)
             result = _event(conn, binding, "result")
             if result:
                 return _read_results(conn, plan, result)

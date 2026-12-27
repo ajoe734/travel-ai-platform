@@ -1,5 +1,5 @@
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -31,6 +31,13 @@ def test_invalid_source_prevents_write(observation, facts):
         with pytest.raises(InsightError, match="^OBSERVED_FACT_SOURCE_REQUIRED$"):
             InsightService().record_observation(None, **observation)
         write.assert_not_called()
+
+
+def test_observation_write_requires_returned_repository_row(observation):
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = None
+    with pytest.raises(RuntimeError, match="^INSERT_RESULT_MISSING$"):
+        InsightService().record_observation(conn, **observation)
 
 
 def test_source_preserved_in_result_hash(observation):
