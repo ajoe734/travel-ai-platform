@@ -1397,13 +1397,29 @@ def _default_schedule_auth_check(
         if snapshot["service_or_policy_version"] not in policy_versions:
             return False, False
 
+    # 排程評估是唯讀，但不能另行複製持續規則的有效性規則。授權服務會同時
+    # 判定 pause/revoke/expiry 與 approver 的現況權限；後續真正派送仍在同一
+    # 授權服務的 mark_dispatched 前再次檢查。
+    from services.authorization.repository import PostgresAuthorizationRepository
+    from services.authorization.service import AuthorizationService
+    from services.workbench.repository import WorkbenchAuthority
+
+    authorization_service = AuthorizationService(
+        PostgresAuthorizationRepository(
+            conn, tenant_id=tenant_id, authority=WorkbenchAuthority(conn, tenant_id)
+        )
+    )
     for ref in approval_list:
         ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
-        if ref_id is None or not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=ref_id, now=as_of):
+        if ref_id is None or not authorization_service.is_execution_authorization_reference_effective(
+            tenant_id=tenant_id, reference_id=ref_id, now=as_of, grant=False
+        ):
             return False, True
     for ref in grant_list:
         ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
-        if ref_id is None or not r["approval"].approval_is_effective(conn, tenant_id=tenant_id, approval_id=ref_id, now=as_of):
+        if ref_id is None or not authorization_service.is_execution_authorization_reference_effective(
+            tenant_id=tenant_id, reference_id=ref_id, now=as_of, grant=True
+        ):
             return False, True
 
     if approval_list:

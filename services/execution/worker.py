@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterable, Iterator
 from unittest.mock import NonCallableMock
 
 from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
+from services.authorization.errors import AuthorizationError
 
 from . import engine, policy
 
@@ -707,40 +708,70 @@ class ExecutionWorker:
                     class _RollbackClaim(Exception):
                         pass
 
-                    if hasattr(conn, "transaction"):
-                        try:
-                            with conn.transaction():
-                                self._storage.mark_dispatched_authorization(
-                                    conn, tenant_id=tenant_id, work=work, task=task, now=now
-                                )
-                                claimed = self._storage.claim_unsent_task_for_dispatch(
-                                    conn,
-                                    tenant_id=tenant_id,
-                                    task_id=task_id,
-                                    holder=holder,
-                                    now=now,
-                                    lease_until=_add_seconds(now, self._lease_seconds),
-                                    expected_owner_revision=expected_owner_rev,
-                                    as_of=effective_as_of,
-                                )
-                                if claimed is None:
-                                    raise _RollbackClaim()
-                        except _RollbackClaim:
-                            claimed = None
-                    else:
-                        self._storage.mark_dispatched_authorization(
-                            conn, tenant_id=tenant_id, work=work, task=task, now=now
-                        )
-                        claimed = self._storage.claim_unsent_task_for_dispatch(
+                    authorization_error = None
+
+                    try:
+                        if hasattr(conn, "transaction"):
+                            try:
+                                with conn.transaction():
+                                    self._storage.mark_dispatched_authorization(
+                                        conn, tenant_id=tenant_id, work=work, task=task, now=now
+                                    )
+                                    claimed = self._storage.claim_unsent_task_for_dispatch(
+                                        conn,
+                                        tenant_id=tenant_id,
+                                        task_id=task_id,
+                                        holder=holder,
+                                        now=now,
+                                        lease_until=_add_seconds(now, self._lease_seconds),
+                                        expected_owner_revision=expected_owner_rev,
+                                        as_of=effective_as_of,
+                                    )
+                                    if claimed is None:
+                                        raise _RollbackClaim()
+                            except _RollbackClaim:
+                                claimed = None
+                        else:
+                            self._storage.mark_dispatched_authorization(
+                                conn, tenant_id=tenant_id, work=work, task=task, now=now
+                            )
+                            claimed = self._storage.claim_unsent_task_for_dispatch(
+                                conn,
+                                tenant_id=tenant_id,
+                                task_id=task_id,
+                                holder=holder,
+                                now=now,
+                                lease_until=_add_seconds(now, self._lease_seconds),
+                                expected_owner_revision=expected_owner_rev,
+                                as_of=effective_as_of,
+                            )
+                    except AuthorizationError as error:
+                        if raise_on_auth_error:
+                            raise
+                        authorization_error = error
+
+                    if authorization_error is not None:
+                        reasons = ("AUTHORIZATION_INVALID",)
+                        self._storage.append_work_event(
                             conn,
                             tenant_id=tenant_id,
-                            task_id=task_id,
-                            holder=holder,
-                            now=now,
-                            lease_until=_add_seconds(now, self._lease_seconds),
-                            expected_owner_revision=expected_owner_rev,
-                            as_of=effective_as_of,
+                            work_id=work_id,
+                            event_type="execution.schedule_blocked",
+                            payload={
+                                "task_id": task_id,
+                                "business_key": task["business_key"],
+                                "action": "BLOCK",
+                                "reasons": list(reasons),
+                            },
+                            occurred_at=effective_as_of,
                         )
+                        return {
+                            "task": task,
+                            "outcome": "BLOCKED_AUTHORIZATION",
+                            "action": "BLOCK",
+                            "reasons": reasons,
+                        }
+
                     if claimed is None:
                         current = self._storage.get_task(conn, tenant_id=tenant_id, task_id=task_id)
                         if current is not None and current["status"] == "CANCELLED":

@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from . import canonical_json, schema_validation
 from .errors import (
+    AuthorizationError,
     actor_role_mismatch,
     authorization_revoked,
     authorization_scope_mismatch,
@@ -614,6 +615,24 @@ class AuthorizationService:
             self._require_approval_effective(tenant_id, ref["id"], now, for_issue=False)
         for ref in authorization.get("grant_refs", []):
             self._require_grant_effective(tenant_id, ref["id"], now, for_issue=False)
+
+    def is_execution_authorization_reference_effective(
+        self, *, tenant_id: str, reference_id: str, now: str, grant: bool
+    ) -> bool:
+        """唯讀投影單筆 ExecutionAuthorization 參照在 ``now`` 是否仍可用。
+
+        排程預覽不能消耗額度或寫入 AuthorizationUse，但必須與簽發、消耗及
+        派送前重查採用同一條持續規則生命週期判定（暫停、撤回、到期與
+        approver 權限）。呼叫端將 ``False`` 視為 fail-closed。
+        """
+        try:
+            if grant:
+                self._require_grant_effective(tenant_id, reference_id, now, for_issue=False)
+            else:
+                self._require_approval_effective(tenant_id, reference_id, now, for_issue=False)
+        except AuthorizationError:
+            return False
+        return True
 
     @_command
     def consume_authorization_use(
