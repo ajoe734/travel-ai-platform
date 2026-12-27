@@ -317,6 +317,36 @@ def tree_contents(path: Path) -> dict[str, tuple[Any, ...]]:
     return contents
 
 
+def _entry_archive_bytes(kind: str, file_size: int = 0) -> int:
+    return 4096 + (file_size if kind == "file" else 0)
+
+
+def _archive_contents_bytes(contents: dict[str, tuple[Any, ...]]) -> int:
+    return sum(_entry_archive_bytes(entry[0], entry[2] if entry[0] == "file" else 0) for entry in contents.values())
+
+
+def _estimate_archive_source_bytes(path: Path) -> int:
+    """Estimate logical archive source bytes matching `archive()` without hashing files."""
+    total = 0
+    pending = [path]
+    while pending:
+        item = pending.pop()
+        info = item.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            total += _entry_archive_bytes("directory")
+            with os.scandir(item) as children:
+                pending.extend(Path(child.path) for child in children)
+        elif stat.S_ISREG(info.st_mode):
+            total += _entry_archive_bytes("file", info.st_size)
+        elif stat.S_ISLNK(info.st_mode):
+            total += _entry_archive_bytes("symlink")
+        elif stat.S_ISFIFO(info.st_mode):
+            total += _entry_archive_bytes("fifo")
+        elif not stat.S_ISSOCK(info.st_mode):  # A socket without its process is nothing.
+            raise OSError(f"cannot archive the special file {item.relative_to(path)}")
+    return total
+
+
 def borrows_objects(path: Path, contents: Iterable[str]) -> bool:
     for key in contents:
         if not key.endswith("objects/info/alternates"):
@@ -541,7 +571,8 @@ class Sweep:
     def _repo_identity(self) -> tuple[set[str] | None, Path | None]:
         """Return (root commits, common git dir) for the canonical project repo.
 
-        Cached per Sweep. Fails closed as (None, None) if git cannot answer.
+        Cached per Sweep. Fails closed as (None, None) if git cannot answer
+        or if the canonical repository is shallow / grafted.
         """
         if self._repo_identity_cache is not None:
             return self._repo_identity_cache
@@ -549,7 +580,7 @@ class Sweep:
         try:
             common_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(self.repo_root),
-                 "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                 "rev-parse", "--path-format=absolute", "--git-common-dir", "--is-shallow-repository"],
                 capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
             )
             roots_res = subprocess.run(
@@ -563,19 +594,55 @@ class Sweep:
         if common_res.returncode != 0 or roots_res.returncode != 0:
             self._repo_identity_cache = (None, None)
             return self._repo_identity_cache
-        common_text = common_res.stdout.strip()
-        if not common_text:
+        common_lines = [line.strip() for line in common_res.stdout.splitlines() if line.strip()]
+        if len(common_lines) != 2 or common_lines[1] != "false":
+            self._repo_identity_cache = (None, None)
+            return self._repo_identity_cache
+        common_dir = Path(common_lines[0]).resolve(strict=False)
+        if os.path.lexists(common_dir / "shallow") or os.path.lexists(common_dir / "info" / "grafts"):
             self._repo_identity_cache = (None, None)
             return self._repo_identity_cache
         root_commits = {line.strip() for line in roots_res.stdout.splitlines() if line.strip()}
-        self._repo_identity_cache = (root_commits, Path(common_text).resolve(strict=False))
+        self._repo_identity_cache = (root_commits, common_dir)
         return self._repo_identity_cache
+
+    @staticmethod
+    def _valid_pytest_current_symlink(
+        parent: Path,
+        link_name: str,
+        expected_prefix: str,
+        min_index: int,
+        uid: int,
+    ) -> bool:
+        """Verify a `make_numbered_dir` `<prefix>current` symlink owned by `uid`."""
+        link = parent / link_name
+        try:
+            link_info = link.lstat()
+            if not stat.S_ISLNK(link_info.st_mode) or link_info.st_uid != uid:
+                return False
+            raw_target = os.readlink(link)
+            target = (parent / raw_target).resolve(strict=False)
+            if target.parent != parent.resolve():
+                return False
+            match = re.fullmatch(re.escape(expected_prefix) + r"(\d+)", target.name)
+            if match is None or int(match.group(1)) < min_index:
+                return False
+            target_info = target.lstat()
+        except OSError:
+            return False
+        return (
+            stat.S_ISDIR(target_info.st_mode)
+            and not stat.S_ISLNK(target_info.st_mode)
+            and target_info.st_uid == uid
+        )
 
     def _pytest_run_root(self, entry: Path, git_entry: Path) -> Path | None:
         """Return the enclosing `pytest-<n>` dir when `git_entry` sits inside one.
 
-        Accepts only real directories (no `.git` files, no symlinks anywhere
-        between `git_entry` and `entry`). Bare repos are rejected.
+        Accepts only real directories owned by `self.uid` (no `.git` files, no
+        symlinks anywhere between `git_entry` and `entry`) AND verifiable
+        pytest `make_numbered_dir` markers (`pytest-current` and
+        `<case_prefix>current` symlinks). Bare repos are rejected.
         """
         if git_entry.name != ".git":
             return None
@@ -589,7 +656,7 @@ class Sweep:
                 info = node.lstat()
             except OSError:
                 return None
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != self.uid:
                 return None
             if node == entry:
                 break
@@ -599,42 +666,103 @@ class Sweep:
             node = parent
         pytest_base = f"pytest-of-{getpass.getuser()}"
         checkout = git_entry.parent
+        pytest_of_dir: Path | None = None
+        pytest_run_dir: Path | None = None
+        run_num: int | None = None
         # Case A: top-level `<root>/pytest-of-<user>/pytest-<n>`
-        if entry.parent == self.root / pytest_base and re.fullmatch(r"pytest-\d+", entry.name):
-            if checkout == entry or entry not in checkout.parents:
-                return None
-            return entry
+        if entry.parent == self.root / pytest_base:
+            match_run = re.fullmatch(r"pytest-(\d+)", entry.name)
+            if match_run is not None and checkout != entry and entry in checkout.parents:
+                pytest_of_dir = entry.parent
+                pytest_run_dir = entry
+                run_num = int(match_run.group(1))
         # Case B: ended worker run dir `<root>/orch-<hex>/pytest-of-<user>/pytest-<n>/...`
-        if (
+        elif (
             entry.parent == self.root
             and RUN_DIR_PATTERN.fullmatch(entry.name)
             and entry.name not in self.active_runs
         ):
             rel = checkout.relative_to(entry).parts
-            if len(rel) >= 3 and rel[0] == pytest_base and re.fullmatch(r"pytest-\d+", rel[1]):
-                return entry / rel[0] / rel[1]
+            if len(rel) >= 3 and rel[0] == pytest_base:
+                match_run = re.fullmatch(r"pytest-(\d+)", rel[1])
+                if match_run is not None:
+                    pytest_of_dir = entry / rel[0]
+                    pytest_run_dir = pytest_of_dir / rel[1]
+                    run_num = int(match_run.group(1))
+        if pytest_of_dir is None or pytest_run_dir is None or run_num is None:
+            return None
+        try:
+            pof_info = pytest_of_dir.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(pof_info.st_mode) or not stat.S_ISDIR(pof_info.st_mode) or pof_info.st_uid != self.uid:
+            return None
+        if not self._valid_pytest_current_symlink(pytest_of_dir, "pytest-current", "pytest-", run_num, self.uid):
+            return None
+        rel_to_run = checkout.relative_to(pytest_run_dir).parts
+        if len(rel_to_run) < 1:
+            return None
+        case_dir_name = rel_to_run[0]
+        # Try candidate prefix lengths descending (handles function names ending in digits).
+        for split_idx in range(min(30, len(case_dir_name) - 1), 0, -1):
+            suffix = case_dir_name[split_idx:]
+            prefix = case_dir_name[:split_idx]
+            if suffix.isdigit() and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix):
+                if self._valid_pytest_current_symlink(
+                    pytest_run_dir, f"{prefix}current", prefix, int(suffix), self.uid
+                ):
+                    return pytest_run_dir
         return None
 
     def is_pytest_fixture_git(self, git_entry: Path, entry: Path) -> bool:
         """True only when `git_entry` is provably an isolated pytest-created repo.
 
-        Fail-closed: any doubt (symlinks, `.git` files, worktrees, modules,
-        alternates, remote outside the pytest run dir, config includes, shared
-        root commit with the project repo, or unreadable git state) returns False.
+        Fail-closed: any doubt (missing pytest provenance symlinks, symlinks,
+        `.git` files, worktrees, modules, alternates, shallow/grafted/replace/
+        promisor state, remote outside the pytest run dir, config includes,
+        shared root or reachable commit with the project repo, or unreadable
+        git state) returns False.
         """
         pytest_run_dir = self._pytest_run_root(entry, git_entry)
         if pytest_run_dir is None:
             return False
-        if os.path.lexists(git_entry / "commondir"):
+        if (
+            os.path.lexists(git_entry / "commondir")
+            or os.path.lexists(git_entry / "shallow")
+            or os.path.lexists(git_entry / "info" / "grafts")
+        ):
             return False
         for subdir in ("worktrees", "modules"):
             target = git_entry / subdir
             if os.path.lexists(target):
                 try:
-                    if target.is_symlink() or any(os.scandir(target)):
+                    if target.is_symlink():
                         return False
+                    with os.scandir(target) as it:
+                        if any(it):
+                            return False
                 except OSError:
                     return False
+        replace_dir = git_entry / "refs" / "replace"
+        if os.path.lexists(replace_dir):
+            try:
+                if replace_dir.is_symlink() or not replace_dir.is_dir():
+                    return False
+                with os.scandir(replace_dir) as it:
+                    if any(it):
+                        return False
+            except OSError:
+                return False
+        pack_dir = git_entry / "objects" / "pack"
+        if os.path.lexists(pack_dir):
+            try:
+                if pack_dir.is_symlink() or not pack_dir.is_dir():
+                    return False
+                with os.scandir(pack_dir) as it:
+                    if any(child.name.endswith(".promisor") for child in it):
+                        return False
+            except OSError:
+                return False
         for alt_name in ("alternates", "http-alternates"):
             alt = git_entry / "objects" / "info" / alt_name
             if os.path.lexists(alt):
@@ -651,7 +779,8 @@ class Sweep:
         try:
             rev = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(checkout),
-                 "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"],
+                 "rev-parse", "--path-format=absolute",
+                 "--git-dir", "--git-common-dir", "--show-toplevel", "--is-shallow-repository"],
                 capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
             )
         except (OSError, subprocess.SubprocessError):
@@ -659,7 +788,7 @@ class Sweep:
         if rev.returncode != 0:
             return False
         rev_lines = [line.strip() for line in rev.stdout.splitlines() if line.strip()]
-        if len(rev_lines) != 3:
+        if len(rev_lines) != 4 or rev_lines[3] != "false":
             return False
         resolved_git = git_entry.resolve()
         resolved_checkout = checkout.resolve()
@@ -685,9 +814,11 @@ class Sweep:
             key, sep, value = raw_item.partition("\n")
             key = key.strip().lower()
             value = value.strip() if sep else ""
-            if key in ("core.worktree", "include.path") or key.startswith("includeif."):
+            if key in ("core.worktree", "include.path", "extensions.partialclone") or key.startswith("includeif."):
                 return False
             if key.startswith("submodule.") and key.endswith(".url"):
+                return False
+            if key.startswith("remote.") and key.endswith(".promisor"):
                 return False
             if key.startswith("remote.") and (key.endswith(".url") or key.endswith(".pushurl")):
                 if not value or "://" in value:
@@ -700,14 +831,37 @@ class Sweep:
                 target = (checkout / value).resolve(strict=False)
                 if resolved_run_dir not in target.parents:
                     return False
+        try:
+            replace_refs = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout), "for-each-ref", "--count=1", "refs/replace/"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if replace_refs.returncode != 0 or replace_refs.stdout.strip():
+            return False
         project_roots, project_common_dir = self._repo_identity()
         if project_roots is None or project_common_dir is None:
             return False
         if resolved_git == project_common_dir:
             return False
         try:
+            head_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout), "rev-parse", "--verify", "--quiet", "HEAD"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if head_res.returncode == 0:
+            has_head = True
+        elif head_res.returncode == 1:
+            has_head = False
+        else:
+            return False
+        rev_args = ["--all", "HEAD"] if has_head else ["--all"]
+        try:
             cand_roots_res = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(checkout), "rev-list", "--max-parents=0", "--all"],
+                ["git", "--no-optional-locks", "-C", str(checkout), "rev-list", "--max-parents=0", *rev_args],
                 capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
             )
         except (OSError, subprocess.SubprocessError):
@@ -717,6 +871,37 @@ class Sweep:
         candidate_roots = {line.strip() for line in cand_roots_res.stdout.splitlines() if line.strip()}
         if candidate_roots & project_roots:
             return False
+        try:
+            cand_commits_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout), "rev-list", "--max-count=10001", *rev_args],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if cand_commits_res.returncode != 0:
+            return False
+        candidate_commits = [line.strip() for line in cand_commits_res.stdout.splitlines() if line.strip()]
+        if len(candidate_commits) > 10000:
+            return False
+        if candidate_commits:
+            try:
+                batch_res = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", str(self.repo_root),
+                     "cat-file", "--batch-check=%(objecttype)"],
+                    input="\n".join(candidate_commits) + "\n",
+                    capture_output=True, text=True, errors="replace", check=False, timeout=30,
+                    env=self._clean_git_env(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                return False
+            if batch_res.returncode != 0:
+                return False
+            batch_lines = [line.strip() for line in batch_res.stdout.splitlines() if line.strip()]
+            if len(batch_lines) != len(candidate_commits):
+                return False
+            for sha, line in zip(candidate_commits, batch_lines):
+                if line != f"{sha} missing":
+                    return False
         return True
 
     def _check_archive_space(self, size: int) -> tuple[int, int]:
@@ -781,7 +966,7 @@ class Sweep:
         if borrows_objects(path, contents):
             raise BorrowedObjects(name)
         # The archive and the copy unpacked from it exist side by side.
-        size = sum(4096 + (entry[2] if entry[0] == "file" else 0) for entry in contents.values())
+        size = _archive_contents_bytes(contents)
         needed, free = self._check_archive_space(size)
         try:
             self.archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -870,12 +1055,14 @@ class Sweep:
                 self._busy = (float("-inf"), "")  # That took a while; look again.
             elif self.archive_root is not None:
                 try:
-                    self._check_archive_space(size)
+                    archive_source_bytes = _estimate_archive_source_bytes(path)
+                    self._check_archive_space(archive_source_bytes)
                 except InsufficientArchiveSpace as exc:
                     self._record_archive_space_shortage(name, exc)
                     return self.keep("archive_failed")
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self.errors.append(f"{name}: not archived: {exc}"[:240])
+                    return self.keep("archive_failed")
         reason = "in_use" if self.in_use(name) else None
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:

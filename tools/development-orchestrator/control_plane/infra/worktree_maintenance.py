@@ -79,9 +79,13 @@ def disk_guard_settings(config: dict[str, Any]) -> dict[str, Any]:
 def worktree_cleanup_settings(config: dict[str, Any], overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     supervisor_settings = config.get("supervisor", {}) if isinstance(config.get("supervisor"), dict) else {}
     raw = supervisor_settings.get("worker_workspace_cleanup")
+    explicitly_disabled = isinstance(raw, dict) and "enabled" in raw and not bool(raw["enabled"])
     settings = dict(raw) if isinstance(raw, dict) else {}
     if isinstance(overrides, dict):
         settings.update(overrides)
+    if explicitly_disabled:
+        # An explicit opt-out must never be overridden by disk_guard defaults or tuning overrides.
+        settings["enabled"] = False
     settings.setdefault("enabled", True)
     settings.setdefault("archive_dirty_worktrees", True)
     settings.setdefault("force_remove_dirty_worktrees_after_archive", True)
@@ -315,7 +319,7 @@ def _prune_worktree_archive(settings: dict[str, Any]) -> dict[str, Any]:
     return {"removed": removed, "freed_bytes": freed}
 
 
-def _worktree_changed_paths_for_archive(worktree: Path) -> list[str]:
+def _worktree_changed_paths_for_archive(worktree: Path) -> tuple[list[str], list[str]]:
     commands = (
         ["diff", "--name-only"],
         ["diff", "--cached", "--name-only"],
@@ -323,9 +327,12 @@ def _worktree_changed_paths_for_archive(worktree: Path) -> list[str]:
     )
     seen: set[str] = set()
     paths: list[str] = []
+    errors: list[str] = []
     for args in commands:
         result = _git_capture(worktree, args, timeout=30.0)
         if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip().replace("\n", " | ")
+            errors.append(f"{' '.join(args)} exited {result.returncode}: {detail[:120]}")
             continue
         for line in (result.stdout or "").splitlines():
             candidate = line.strip()
@@ -333,7 +340,7 @@ def _worktree_changed_paths_for_archive(worktree: Path) -> list[str]:
                 continue
             seen.add(candidate)
             paths.append(candidate)
-    return paths
+    return paths, errors
 
 
 def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
@@ -381,7 +388,9 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
     }
     files_root = archive_dir / "files"
 
-    for rel_path in _worktree_changed_paths_for_archive(worktree):
+    changed_paths, path_errors = _worktree_changed_paths_for_archive(worktree)
+    warnings.extend(path_errors)
+    for rel_path in changed_paths:
         source = worktree / rel_path
         if not _path_is_within(source.parent, worktree):
             manifest["skipped_files"].append({"path": rel_path, "reason": "outside_worktree"})
@@ -429,6 +438,12 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
         copied_entries += 1
         copied_bytes += size
 
+    for skipped in manifest["skipped_files"]:
+        # Deleted tracked files are already captured in git-diff.patch; any other
+        # skipped entry means the backup is incomplete and must not authorize --force.
+        if skipped.get("reason") != "missing":
+            warnings.append(f"skipped {skipped.get('path')}: {skipped.get('reason')}")
+
     manifest["copied_bytes"] = copied_bytes
     try:
         (archive_dir / "manifest.json").write_text(
@@ -437,6 +452,9 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
         )
     except OSError as exc:
         warnings.append(f"manifest.json: {exc}")
+    if warnings:
+        shutil.rmtree(archive_dir, ignore_errors=True)
+        return None, warnings
     return archive_dir, warnings
 
 
@@ -451,15 +469,27 @@ def _cleanup_registered_worktree(
         return {"removed": False, "archived": None, "warning": None, "error": message[:240]}
 
     dirty = bool((status.stdout or "").strip())
+    should_archive = bool(settings.get("archive_dirty_worktrees", True))
+    allow_unarchived_force = bool(settings.get("remove_dirty_worktrees", False))
+    allow_force_after_archive = bool(settings.get("force_remove_dirty_worktrees_after_archive", True))
     archive_dir: Path | None = None
     warnings: list[str] = []
-    if dirty and bool(settings.get("archive_dirty_worktrees", True)):
+    if dirty and should_archive:
         archive_dir, warnings = _archive_dirty_worktree(worktree, settings)
 
+    archive_complete = archive_dir is not None and not warnings
+    if dirty and should_archive and not archive_complete and not allow_unarchived_force:
+        detail = " | ".join(warnings[:3]) if warnings else "dirty worktree archive incomplete"
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"dirty worktree preserved because archive failed: {detail}"[:240],
+        }
+
     command = ["worktree", "remove"]
-    force_remove = bool(
-        settings.get("force_remove_dirty_worktrees_after_archive", True)
-        or settings.get("remove_dirty_worktrees", False)
+    force_remove = allow_unarchived_force or (
+        should_archive and archive_complete and allow_force_after_archive
     )
     if dirty and force_remove:
         command.append("--force")
@@ -700,7 +730,8 @@ def cleanup_inactive_worker_worktrees(
     cleanup_result = release_inactive_worker_worktrees(config, state, settings)
     maintenance["last_result"] = cleanup_result
     unlocked = int(cleanup_result.get("unlocked") or 0)
-    if int(cleanup_result.get("removed") or 0) > 0 or unlocked > 0:
+    failed = int(cleanup_result.get("failed") or 0)
+    if int(cleanup_result.get("removed") or 0) > 0 or unlocked > 0 or failed > 0:
         archived = int(cleanup_result.get("archived") or 0)
         message = f"Released {cleanup_result.get('removed')} inactive auto worktree(s)"
         if archived > 0:
@@ -710,22 +741,25 @@ def cleanup_inactive_worker_worktrees(
                 f"; reclaimed {unlocked} worktree(s) stranded by an interrupted "
                 "`git worktree add`"
             )
-        if int(cleanup_result.get("failed") or 0) > 0:
-            message += f"; {cleanup_result.get('failed')} cleanup failure(s) remain"
-        write_activity_log(
-            config,
-            {
-                "type": "worker_workspace_cleanup",
-                "message": message,
-                "checked": cleanup_result.get("checked"),
-                "removed": cleanup_result.get("removed"),
-                "skipped": cleanup_result.get("skipped"),
-                "failed": cleanup_result.get("failed"),
-                "archived": cleanup_result.get("archived"),
-                "unlocked": cleanup_result.get("unlocked"),
-                "errors": cleanup_result.get("errors"),
-            },
-        )
+        if failed > 0:
+            message += f"; {failed} cleanup failure(s) remain"
+        try:
+            write_activity_log(
+                config,
+                {
+                    "type": "worker_workspace_cleanup",
+                    "message": message,
+                    "checked": cleanup_result.get("checked"),
+                    "removed": cleanup_result.get("removed"),
+                    "skipped": cleanup_result.get("skipped"),
+                    "failed": cleanup_result.get("failed"),
+                    "archived": cleanup_result.get("archived"),
+                    "unlocked": cleanup_result.get("unlocked"),
+                    "errors": cleanup_result.get("errors"),
+                },
+            )
+        except OSError:
+            pass
     return True
 
 

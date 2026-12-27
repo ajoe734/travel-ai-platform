@@ -6128,6 +6128,151 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertTrue(any(e.get("type") == "disk_guard_dispatch_resumed" for e in events))
 
+    def test_disk_guard_respects_disabled_cleanup_and_preserves_dirty_worktree_on_archive_failure(self) -> None:
+        import errno
+        import time
+
+        for label, cleanup_enabled, fail_mode in (
+            ("disabled_mkdir_enospc", False, "mkdir"),
+            ("enabled_mkdir_enospc", True, "mkdir"),
+            ("enabled_partial_copy_enospc", True, "copy2"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                base = Path(tmpdir).resolve()
+                root = base / "repo"
+                archive_root = base / "archive"
+                root.mkdir()
+                _git(root, "init", "-q", "-b", "dev")
+                _git(root, "config", "user.email", "test@example.com")
+                _git(root, "config", "user.name", "Test User")
+                (root / "README.md").write_text("seed\n", encoding="utf-8")
+                _git(root, "add", "README.md")
+                _git(root, "commit", "-q", "-m", "init")
+                (root / "ai-status.json").write_text('{"tasks":[]}\n', encoding="utf-8")
+
+                dirty = root / ".artifacts/worktrees/auto/codex-old-dirty"
+                _git(root, "worktree", "add", "-q", "-b", "codex/old-dirty", str(dirty), "dev")
+                untracked = dirty / "scratch.txt"
+                untracked.write_text("only copy\n", encoding="utf-8")
+                old = time.time() - 4 * 86400
+                os.utime(dirty, (old, old))
+
+                config = {
+                    "paths": {
+                        "status_file": str(root / "ai-status.json"),
+                        "activity_log": str(root / "ai-activity-log.jsonl"),
+                        "state_file": str(root / ".orchestrator/state.json"),
+                    },
+                    "branch_strategy": {
+                        "worker_worktrees": {
+                            "enabled": True,
+                            "root": ".artifacts/worktrees/auto",
+                        }
+                    },
+                    "supervisor": {
+                        "worker_workspace_cleanup": {
+                            "enabled": cleanup_enabled,
+                            "archive_root": str(archive_root),
+                        }
+                    },
+                }
+                state: dict = {}
+                low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+                real_mkdir = Path.mkdir
+
+                def failing_mkdir(path_self: Path, *args, **kwargs):
+                    if path_self == archive_root.resolve():
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return real_mkdir(path_self, *args, **kwargs)
+
+                mkdir_patch = (
+                    mock.patch.object(Path, "mkdir", failing_mkdir)
+                    if fail_mode == "mkdir"
+                    else mock.patch.object(shutil, "copy2", side_effect=OSError(errno.ENOSPC, "No space left on device"))
+                )
+                with (
+                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                    mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                    mkdir_patch,
+                ):
+                    supervisor.maintain_disk_guard(config, state)
+
+                self.assertTrue(state["disk_guard"]["dispatch_blocked"])
+                last_cleanup = state["disk_guard"]["last_cleanup"]
+                self.assertEqual(last_cleanup["removed"], 0, last_cleanup)
+                self.assertEqual(last_cleanup["archived"], 0, last_cleanup)
+                self.assertTrue(dirty.exists())
+                self.assertTrue(untracked.exists())
+                self.assertEqual(untracked.read_text(encoding="utf-8"), "only copy\n")
+
+                if not cleanup_enabled:
+                    self.assertEqual(last_cleanup["failed"], 0, last_cleanup)
+                    self.assertEqual(last_cleanup["errors"], ["worker workspace cleanup disabled"])
+                    self.assertFalse(archive_root.exists())
+                else:
+                    self.assertEqual(last_cleanup["failed"], 1, last_cleanup)
+                    joined_errors = " ".join(last_cleanup["errors"])
+                    self.assertIn("archive", joined_errors.lower())
+                    self.assertIn("no space left on device", joined_errors.lower())
+                    log_path = root / "ai-activity-log.jsonl"
+                    events = [
+                        json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()
+                    ]
+                    prune_events = [e for e in events if e.get("type") == "disk_guard_worktree_prune"]
+                    self.assertEqual(len(prune_events), 1, events)
+                    self.assertEqual(prune_events[0]["failed"], 1)
+                    if fail_mode == "copy2":
+                        self.assertEqual(list(archive_root.iterdir()), [])
+
+    def test_disk_guard_deduplicates_dispatch_blocked_logs_per_source_across_ticks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config = self._runtime_config(root, disk_guard={"enabled": True, "notification_cooldown_seconds": 300.0})
+            (root / "ai-status.json").write_text('{"tasks":[]}\n', encoding="utf-8")
+            state: dict = {
+                "disk_guard": {
+                    "dispatch_blocked": True,
+                    "reason": "free disk space 2.00GB < 5.00GB",
+                    "usage_percent": 70.0,
+                    "free_gb": 2.0,
+                }
+            }
+
+            results = []
+            for _ in range(3):
+                results.append((
+                    supervisor.queue_chair_review(config, state, {"tasks": []}, {}),
+                    supervisor.dispatch_ready_tasks(config, state),
+                ))
+
+            self.assertEqual(results, [(True, True), (False, False), (False, False)])
+            log_path = root / "ai-activity-log.jsonl"
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            blocked = [e for e in events if e.get("type") == "dispatch_blocked_disk_guard"]
+            self.assertEqual(len(blocked), 2, blocked)
+            self.assertEqual([e.get("source") for e in blocked], ["chair_review", "ready_dispatcher"])
+
+            # After cooldown expires, each source logs once more.
+            expired_at = (datetime.now(timezone.utc) - timedelta(seconds=301)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            for entry in state["disk_guard"]["last_dispatch_block_by_source"].values():
+                entry["at"] = expired_at
+            self.assertTrue(supervisor.queue_chair_review(config, state, {"tasks": []}, {}))
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state))
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            blocked = [e for e in events if e.get("type") == "dispatch_blocked_disk_guard"]
+            self.assertEqual(len(blocked), 4, blocked)
+
+            # A new reason logs immediately without waiting for cooldown.
+            state["disk_guard"]["reason"] = "disk usage 95.00% >= 85.00%"
+            self.assertTrue(supervisor.queue_chair_review(config, state, {"tasks": []}, {}))
+            self.assertTrue(supervisor.dispatch_ready_tasks(config, state))
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            blocked = [e for e in events if e.get("type") == "dispatch_blocked_disk_guard"]
+            self.assertEqual(len(blocked), 6, blocked)
+
 
 if __name__ == "__main__":
     unittest.main()

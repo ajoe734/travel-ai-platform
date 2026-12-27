@@ -388,12 +388,33 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
 
     cleanup_result: dict[str, Any] | None = None
     if _disk_guard_should_cleanup(record, settings, snapshot):
-        cleanup_result = prune_stale_worker_worktrees(config, state, settings)
+        # Decouple disk_guard (dispatch blocking) from worktree deletion authorization:
+        # never forward disk_guard's default `enabled` into worker_workspace_cleanup.
+        raw_disk_guard = (
+            (config.get("supervisor") or {}).get("disk_guard")
+            if isinstance(config.get("supervisor"), dict)
+            else None
+        )
+        worktree_overrides: dict[str, Any] = {}
+        if isinstance(raw_disk_guard, dict):
+            for key in (
+                "worktree_retention_days",
+                "max_worktrees_removed_per_tick",
+                "remove_dirty_worktrees",
+                "archive_dirty_worktrees",
+                "force_remove_dirty_worktrees_after_archive",
+                "archive_root",
+            ):
+                if key in raw_disk_guard:
+                    worktree_overrides[key] = raw_disk_guard[key]
+        cleanup_result = prune_stale_worker_worktrees(config, state, worktree_overrides or None)
         # Cleanup archives dirty worktrees; keep that archive bounded so it does
         # not itself fill the disk and perpetuate the dispatch block.
-        archive_prune = _prune_worktree_archive(worktree_cleanup_settings(config))
-        if int(archive_prune.get("removed") or 0) > 0:
-            record["last_archive_prune"] = archive_prune
+        resolved_cleanup_settings = worktree_cleanup_settings(config, worktree_overrides or None)
+        if resolved_cleanup_settings.get("enabled", True):
+            archive_prune = _prune_worktree_archive(resolved_cleanup_settings)
+            if int(archive_prune.get("removed") or 0) > 0:
+                record["last_archive_prune"] = archive_prune
         # Worktrees were the only thing this sweep reclaimed, so everything else
         # the fleet writes per run grew without a ceiling: 491 MB of worker logs,
         # 7099 chair-review files, 895 worker results, none of it referenced once
@@ -465,6 +486,10 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                 pass
     elif before_blocked:
         record.pop("blocked_since", None)
+        record.pop("last_dispatch_block_by_source", None)
+        record.pop("last_dispatch_block_source", None)
+        record.pop("last_dispatch_block_reason", None)
+        record.pop("last_dispatch_block_log_at", None)
         changed = True
         try:
             write_activity_log(
@@ -486,11 +511,20 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
             pass
 
     warn_percent = float(settings.get("warn_usage_percent", 80.0))
-    if cleanup_result and int(cleanup_result.get("removed") or 0) > 0:
+    if cleanup_result and (
+        int(cleanup_result.get("removed") or 0) > 0
+        or int(cleanup_result.get("failed") or 0) > 0
+    ):
         archived = int(cleanup_result.get("archived") or 0)
+        failed = int(cleanup_result.get("failed") or 0)
         message = f"Pruned {cleanup_result.get('removed')} stale auto worktree(s)"
         if archived > 0:
             message += f" after archiving {archived} dirty worktree(s)"
+        if failed > 0:
+            detail = "; ".join(str(item) for item in (cleanup_result.get("errors") or [])[:2])
+            message += f"; {failed} cleanup failure(s) preserved"
+            if detail:
+                message += f" ({detail})"
         message += f"; disk usage now {usage_percent:.2f}% with {free_gb:.2f}GB free."
         try:
             write_activity_log(
@@ -605,15 +639,27 @@ def note_dispatch_blocked_by_disk_guard(config: dict[str, Any], state: dict[str,
     guard = state.setdefault("disk_guard", {})
     reason = str(guard.get("reason") or "disk guard blocked dispatch")
     now = utc_now()
-    last_at = parse_runtime_timestamp(guard.get("last_dispatch_block_log_at"))
-    cooldown_seconds = 300.0
+    cooldown_seconds = max(1.0, float(disk_guard_settings(config).get("notification_cooldown_seconds", 300.0)))
+    by_source = guard.get("last_dispatch_block_by_source")
+    if not isinstance(by_source, dict):
+        by_source = {}
+        guard["last_dispatch_block_by_source"] = by_source
+    prev = by_source.get(source)
+    if prev is None and guard.get("last_dispatch_block_source") == source:
+        prev = {
+            "reason": guard.get("last_dispatch_block_reason"),
+            "at": guard.get("last_dispatch_block_log_at"),
+        }
+    last_at = parse_runtime_timestamp(prev.get("at")) if isinstance(prev, dict) else None
     if (
-        guard.get("last_dispatch_block_source") == source
-        and guard.get("last_dispatch_block_reason") == reason
+        isinstance(prev, dict)
+        and prev.get("reason") == reason
         and last_at is not None
         and (datetime.now(timezone.utc) - last_at).total_seconds() < cooldown_seconds
     ):
         return False
+    by_source[source] = {"reason": reason, "at": now}
+    # Preserve top-level fields for compatibility with existing callers/tests.
     guard["last_dispatch_block_source"] = source
     guard["last_dispatch_block_reason"] = reason
     guard["last_dispatch_block_log_at"] = now
