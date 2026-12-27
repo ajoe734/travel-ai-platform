@@ -1,6 +1,7 @@
 """以正式來源、批准、ExecutionTask 及排程重啟，僅渠道和政策端點採模擬。"""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import time
 from uuid import uuid4
 from unittest.mock import Mock
 
@@ -392,6 +393,10 @@ def test_post_claim_work_conflict_commits_lease_release_without_mutating_publica
     session, store, _ = stores
     tenant, work, account = store["store"], store["work"], store["account"]
     scope, now, service_id = session.switch(tenant), datetime.now(timezone.utc), str(uuid4())
+    # 正式 schema 的 set_updated_at trigger 不接受手動回填過去時間。縮短
+    # worker 的 lease 時窗後等待它自然過期，仍由正式 row timestamp、
+    # repository 與 run_due 走 recovery，不以替代 SQL 偽造 stale row。
+    monkeypatch.setattr(publication_worker, "LEASE", timedelta(milliseconds=100))
     with session.command(scope) as ctx:
         source = put(ctx, store, [fact("舊版", service=service_id, channel="OTA", predicate="description",
             valid_from=now-timedelta(days=1), valid_to=now+timedelta(days=1))], kind="SYSTEM")
@@ -459,9 +464,7 @@ def test_post_claim_work_conflict_commits_lease_release_without_mutating_publica
         assert actual == expected and task["lease_holder"] is None and task["lease_until"] is None
 
     phase["missing"] = False
-    with session.command(scope) as ctx:
-        ctx.conn.execute("UPDATE channel_publication SET updated_at=clock_timestamp()-interval '6 minutes' WHERE tenant_id=%s AND id=%s",
-                         (tenant, publication_id))
+    time.sleep(0.15)
     # 以正式 repository 同時推進 operation_schedule 與 execution_task，並以
     # 同一 PostgreSQL clock 產生明確已到期值，讓 run_due 的 recovery 真正領取。
     make_due(session, scope, tenant, task_id)
