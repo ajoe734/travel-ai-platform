@@ -606,6 +606,12 @@ def test_module_name_that_cannot_be_resolved_is_always_selected(repo, body):
     assert "動態載入不明模組" in repo.plan()["tests"]["tests/test_reader.py"][-1]
 
 
+def test_entry_point_notation_selects_the_module(repo):
+    """模組與物件以冒號相連的名稱常交給第三方套件載入，看不到載入的呼叫。"""
+    reader(repo, 'from some_server import serve; serve("services.orders.late:VALUE")')
+    assert repo.chosen("services/orders/late.py") == {"late_test.py", "test_reader.py"}
+
+
 HELPER = "VALUE = {}\nif __name__ == '__main__':\n    assert VALUE == 1\n"
 HIDDEN = {}  # {寫法: (編號, 變更檔)}，由 hidden_cases 登記
 
@@ -627,8 +633,8 @@ def hidden(tmp_path_factory):
     """
     repo = Repo(tmp_path_factory.mktemp("hidden"))
     repo.write("helper.py", HELPER.format(1))
-    repo.write("runner.py", "def run(module, name):\n    return getattr(module, name)()\n\n"
-                            "def every(module):\n    return [value() for name, value in vars(module).items() if name[:5] == 'test_']\n")
+    repo.write("runner.py", "def run(module, name):\n    return getattr(module, name)()\n")
+    repo.write("lister.py", "def every(module):\n    return [value() for name, value in vars(module).items() if name[:5] == 'test_']\n")
     repo.write("scripts/module.sh", 'python3 -m "$1"\n')
     repo.write("scripts/code.sh", """python3 -c "assert __import__('hel' + 'per').VALUE == 1"\n""")
     repo.write("packer.py", "def pack(archive, name):\n    archive.add(name)\n")
@@ -642,7 +648,7 @@ def hidden(tmp_path_factory):
         result = subprocess.run(
             [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-v", "--tb=short", *paths.values()],
             cwd=repo.root, capture_output=True, text=True,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "MODULE": "helper", "CASE": "test_late", "FOLDER": "docs",
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "MODULE": "helper", "CASE": "test_late", "FOLDER": "docs", "FILE": "guide.md",
                  "CODE": "import helper; assert helper.VALUE == 1"})
         wrong = [body for body, path in paths.items() if f"{path}::test_hidden {word}" not in result.stdout]
         assert not wrong, f"不是 {word}：{wrong}\n{result.stdout[-6000:]}{result.stderr[-2000:]}"
@@ -738,13 +744,14 @@ def test_object_name_known_only_after_the_colon_follows_the_module(repo):
     'import test_util; [getattr(test_util, name)() for name in ("test_" + "late",)]',
     'import test_util; get = getattr; get(test_util, "te" + "st_late")()',
     'import test_util; list(map(getattr, [test_util], ["te" + "st_late"]))[0]()',
+    'import test_util; get = getattr; get(test_util, os.environ["CASE"])()',
     'import test_util; operator.attrgetter("te" + "st_late")(test_util)()',
     'import test_util; name = os.environ["CASE"]; operator.attrgetter(name)(test_util)()',
     'import test_util; operator.methodcaller("te" + "st_late")(test_util)',
     'import test_util; test_util.__getattribute__("te" + "st_late")()',
     'import test_util; import runner; runner.run(test_util, "te" + "st_late")',
     'import test_util; import runner; runner.run(test_util, os.environ["CASE"])',
-    'import test_util; import runner; runner.every(test_util)',
+    'import test_util; import lister; lister.every(test_util)',
     'from tests import test_util as util; getattr(util, os.environ["CASE"])()',
     'import test_util; module = test_util; getattr(module, os.environ["CASE"])()',
     'import test_util; self = test_util; getattr(self, os.environ["CASE"])()',
@@ -829,6 +836,11 @@ def test_archive_of_a_known_directory_selects_only_for_that_directory(repo):
     'space = {}; name = os.environ["MODULE"]; exec("import " + name + " as h", space); assert space["h"].VALUE == 1',
     'space = {}; exec(compile("import hel" + "per as h", "x", "exec"), space); assert space["h"].VALUE == 1',
     'run = eval; assert run("__import__(\'hel\' + \'per\').VALUE") == 1',
+    'eval(os.environ["CODE"].partition(";")[2].replace("assert", "").replace("helper", "__import__(\'hel\' + \'per\')") + " or 1 / 0")',
+    'exec(os.environ["CODE"])',
+    'exec(compile(os.environ["CODE"], "x", "exec"))',
+    'list(map(exec, [os.environ["CODE"]]))',
+    'space = __builtins__; space["ex" + "ec"](os.environ["CODE"])',
     'import builtins; assert builtins.eval("__import__(\'hel\' + \'per\').VALUE") == 1',
     'import builtins; assert getattr(builtins, "ev" + "al")("__import__(\'hel\' + \'per\').VALUE") == 1',
     'import test_util; eval("test_" + "util.test_" + "late()")',
@@ -877,7 +889,8 @@ def test_running_a_whole_test_directory_is_always_selected(hidden, body):
     'cmd = ["grep", "-rq", "說明"]; cmd += ["docs"]; subprocess.run(cmd, check=True)',
     'cmd = ["grep", "-rq", "說明"]; subprocess.run(cmd + ["docs"], check=True)',
     'cmd = ["grep", "-rq", "說明"]; subprocess.run([*cmd, *["docs"]], check=True)',
-    'assert os.spawnlp(os.P_WAIT, "grep", "grep", "-rq", "說明", "docs") == 0',
+    'assert os.spawnlp(os.P_WAIT, "egrep", "egrep", "-rq", "說明", "docs") == 0',
+    'os.chdir("docs"); text = open(os.environ["FILE"]).read(); os.chdir(".."); assert text == "說明\\n"',
 ])
 def test_directory_given_to_a_program_selects_the_reader(hidden, body):
     assert hidden[body]
