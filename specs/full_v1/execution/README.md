@@ -6,27 +6,27 @@
 
 ## FV1-UI-MERCHANT-DEV-3 排程授權隔離
 
-### 2026-12-27 退修中的定位與證據（候選 `36e17a54` 之後）
+### 2026-12-27 第二輪退修定位與證據（`2cd9547b` 之後）
 
-本輪先針對 review 的 F2--F4 界線修正，尚未交審。`36e17a54` 的
-`_default_schedule_auth_check` 自行建立 `WorkbenchAuthority`，因此沒有帶入
-`PostgresExecutionStorage.authorization_factory` 的 `permits_cb`／`authority_factory`；它也只
-逐筆檢查 grant 的生命週期，沒有呼叫派送時的 `validate_issue`／`find_covering_grant`／`covers`。
-晚到拒絕則只寫 work event，沒有 outbox 或 escalation。
+本輪承接 reviewer 的 R1--R5。`preview_recheck` 原本把 `auth["work_id"]` 的 dict
+傳給 `authority.current`，正式 GROUP + child 排程會在 psycopg 參數轉換時拋
+`ProgrammingError`；現在唯讀及寫入路徑共用 `_task`／`_child`，只差是否取列鎖、建立
+item binding。完整 ExecutionAuthorization 的 issue/use/root/child 預檢只從
+`validate_dispatch_preconditions` 啟用；publication worker 保留原本只檢查其 approval
+資料的相容路徑，因它可合法地沒有 ExecutionAuthorization issue/use。
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與結果 | 未驗項／限制 |
 | --- | --- | --- | --- | --- |
-| F2/F3：排程閘道與派送採不同 authority、grant scope 規則重複 | `services/execution/engine.py::_default_schedule_auth_check` 改接收相容的 optional `authorization_factory`；`PostgresExecutionStorage` 將實際派送用 factory 同時傳進 `evaluate_due_schedules`。`services/authorization/service.py::is_execution_authorization_effective` 與 `repository.py::preview_recheck` 是唯讀完整入口。 | 舊 `8817d0f5` 靜態路徑固定新建 `WorkbenchAuthority(conn, tenant_id)`、grant 僅比 `operation`（上方舊碼摘錄）；修正版經注入的同一 authority，執行 approval/grant 有效性、`validate_issue`、唯一 covering grant 與 `covers`。預覽不取寫入列鎖、不寫 `AuthorizationUse`／item binding。 | `/tmp/venv/bin/python -B -m pytest -q tests/full_v1/execution/test_schedule_authorization_isolation.py tests/full_v1/authorization/test_standing_rules.py tests/authorization_service_test.py`：86 passed；PG 新案例見下一列。 | 本 VM 無 DB URL，舊 SHA 的 PostgreSQL 動態重現及修正版 PG 實跑均待相同候選 hosted `db-repository-tests`；靜態舊碼不是動態通過宣告。 |
-| F4：閘道後晚到授權拒絕的 downstream 紀錄 | `services/execution/engine.py::record_schedule_blocked` 成為 gate 與 TX1 late rejection 的共同路徑；`PostgresExecutionStorage.record_schedule_blocked` 接用它。 | 舊版 `worker.py` 只 `append_work_event`；修正版同時建立 work event、outbox，並在提供 owner 時 idempotent escalation。 | 同上；`tests/db/full_v1_execution/test_standing_rule_schedule.py` 收集為 1 skipped。 | 現有記憶體替身沒有 outbox/escalation repository，保留其最小 event assertion；PG 正式 assert 待補。 |
-| F1/F4：正式 grant 排程、晚到 PAUSE 與恢復 | `tests/db/full_v1_execution/test_standing_rule_schedule.py::test_real_pause_after_gate_blocks_only_one_due_grant_schedule_in_pg` 以 `AuthorizationService`／`PostgresAuthorizationRepository` 建 `AUTHORITY_GRANT`、三個 Work／ExecutionAuthorization／AuthorizationUse。 | 舊 `8817d0f5` 的 `ExecutionWorker.dispatch_task` savepoint 外沒有接住 `AuthorizationError`；以現有三筆 due schedule minimal fixture 呼叫舊版 `run_due_schedules` 的實際結果為 `OLD_REPRO=AuthorizationError:UNVERIFIED_APPROVAL_REJECTED: standing rule paused after schedule gate`（exit 1，迴圈在中間筆中斷）。新案在唯讀 gate 後由第二個已提交連線執行正式 `pause_standing_rule`，中間項 BLOCK、兩側 DISPATCH，且 resume 後以原 `business_key` 派送一次。 | 舊 SHA probe：`/tmp/venv/bin/python -B -c ...`（exit 1，暫存 detached worktree，已移除）；修正版單元：`/tmp/venv/bin/python -B -m pytest -q tests/full_v1/execution/test_schedule_authorization_isolation.py`（2 passed）。PG 檔：2 skipped（本機無 DB URL）；`python3 -m py_compile tests/db/full_v1_execution/test_standing_rule_schedule.py` exit 0。 | 需 hosted `db-repository-tests` 實跑同 SHA 正式 PostgreSQL 路徑；舊 SHA PG 動態 probe 受同一 DB 限制，以上舊版重現是正式 `run_due_schedules` 的記憶體儲存／外部 mock 邊界，非 PG 宣告。 |
-| F1/F2：撤回、到期、範圍漂移、cross-tenant 都須在排程入口拒絕 | `test_due_grant_schedules_fail_closed_for_revoke_expiry_scope_and_cross_tenant_ref` 以四筆獨立 `AUTHORITY_GRANT` Work／Authorization／AuthorizationUse 建 due schedules；撤回使用正式 `revoke_approval`。scope case 透過 authority 的當前 payload 漂移觸發 `preview_recheck`；cross-tenant case 將 Work 的授權 ref 指向另一 tenant。 | 修正版預期四筆均由 `run_due_schedules` 回 `BLOCK`，零 connector call／attempt／lease，`operation_schedule` 留 `SCHEDULED`，每個 authorization 的既有 `AuthorizationUse` 仍只一筆，並有 `execution.schedule_blocked`。這直接覆蓋舊 gate 未使用 shared covers/recheck 的缺口。 | 同上 PG pytest 已收集但 2 skipped；由 hosted `db-repository-tests` 對候選 SHA 實跑。 | 本機沒有 `DATABASE_URL`／`ENG02_ADMIN_DATABASE_URL`，不能把收集或 skip 稱為 PostgreSQL 通過；撤回或到期無法 resume，暫停→恢復原操作鍵的正向案例仍由前列負責。 |
+| R1/R3：預覽與派送共用完整授權重驗 | `services/authorization/repository.py::_task/_child/recheck/preview_recheck`；`services/authorization/service.py::is_execution_authorization_effective`。 | 舊 preview child 呼叫把 dict 當 SQL 參數；且未核對 root/child owner revision、use hash 與 item binding。修正版重用同一組 root/child 查核；唯讀不鎖列、不寫 use 或 binding。 | `/tmp/venv/bin/python -B -m pytest -q tests/full_v1/execution/test_schedule_authorization_isolation.py tests/full_v1/authorization/test_standing_rules.py tests/authorization_service_test.py`：86 passed。 | 本機無 PostgreSQL URL；R1 的正式 adapter probe 與 PG 實跑待 hosted `db-repository-tests`。 |
+| R2：publication 相容 | `services/execution/engine.py::_default_schedule_auth_check` 的 `full_execution_recheck` 僅由 `validate_dispatch_preconditions` 設為 true。 | publication 可以有 approval ref、但沒有 issue/use；修正版不再把它誤判 `EXECUTION_AUTHORIZATION_INVALID`。 | `/tmp/venv/bin/python -B -m pytest -q tests/db/full_v1_publication/test_periodic_publication.py`：30 skipped（缺 DB URL）；與上列合跑為 86 passed、30 skipped。 | hosted PostgreSQL 回歸待同 SHA。 |
+| R4：正式 grant GROUP + child、暫停與拒絕 | `tests/db/full_v1_execution/test_standing_rule_schedule.py`。每筆建立獨立 service/policy version 的 `AUTHORITY_GRANT`、GROUP root、ACTION child、ExecutionAuthorization、AuthorizationUse 與 schedule。 | 晚到 PAUSE 在 gate 後、mark 前、同一 TX1 正式 `pause_standing_rule`；中間筆 BLOCK、兩側 DISPATCH，恢復後同一 child business key 只派送一次。預先 paused/revoked/expired/scope/cross-tenant 五筆都先由 `evaluate_due_schedules` BLOCK，再由 `run_due_schedules` BLOCK，核對零渠道/attempt/lease，use 不增加、schedule 留 SCHEDULED、事件存在。 | `/tmp/venv/bin/python -B -m pytest -q tests/db/full_v1_execution/test_standing_rule_schedule.py`：2 skipped（缺 DB URL）；`python3 -m py_compile tests/db/full_v1_execution/test_standing_rule_schedule.py`：exit 0。 | hosted `db-repository-tests` 必須對候選 SHA 實跑；不得將 skip 視為 PG 通過。 |
 
 此修正承接原卡 `FV1-UI-MERCHANT` 的執行層缺口，不包含其持續規則預覽、暫停、撤回 UI 或外部驗收。`evaluate_due_schedules` 使用唯讀 `lock_rows=False` 路徑，透過 `AuthorizationService.is_execution_authorization_effective` 與實際派送的 `mark_dispatched` 共用 approval/grant 的有效性判定；查詢不建立 AuthorizationUse、不扣用量也不寫授權紀錄。
 
 | 驗收觸發 | 實作與可重跑證據 | 本機結果與限制 |
 | --- | --- | --- |
 | 中間一筆在閘道通過後才被拒絕 | `ExecutionWorker.dispatch_task` 將 `AuthorizationError` 限縮於授權記錄／claim savepoint；回滾後只寫該 Work 的 `execution.schedule_blocked` 並回 `BLOCKED_AUTHORIZATION`。`tests/full_v1/execution/test_schedule_authorization_isolation.py` 以三個不同 Work／授權替身驗證兩筆繼續派送，中間一筆零 attempt、零 lease、零渠道寫入，且直接派送及非授權例外仍拋出。 | `/tmp/venv/bin/python -m pytest -q tests/full_v1/execution tests/full_v1/authorization tests/authorization_service_test.py`：217 passed。外部渠道為 `OtaDelayedPublicationMock`。 |
-| 持續規則生命週期與範圍 | PG 案例使用正式 `pause_standing_rule`／`resume_standing_rule` 與 `revoke_approval`；三筆暫停案例驗證晚到拒絕與原鍵恢復，另四筆 due schedules 驗證撤回、到期、scope 漂移、cross-tenant ref 均在閘道拒絕。所有拒絕均核對零渠道／attempt／lease、`SCHEDULED` 狀態、事件，且既有 `AuthorizationUse` 不增。 | 本 VM 未提供 PostgreSQL 連線，兩個案例由 pytest 收集後 skip；待同 SHA hosted `db-repository-tests` 實跑，不能宣稱 PG 已通過。 |
+| 持續規則生命週期與範圍 | PG 案例使用正式 `pause_standing_rule`／`resume_standing_rule` 與 `revoke_approval`；每筆各自持有 rule，並以 GROUP + ACTION child 走正式排程入口。晚到案例還核對 outbox 和 escalation。 | 本 VM 未提供 PostgreSQL 連線，兩個案例由 pytest 收集後 skip；待同 SHA hosted `db-repository-tests` 實跑，不能宣稱 PG 已通過。 |
 
 ## 驗收與證據對照表
 
