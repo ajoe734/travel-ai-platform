@@ -1,6 +1,6 @@
 """短交易領取、交易外條件寫入或查回、以原 fence 保存結果。"""
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from connectors.errors import CapabilityUnavailableError
@@ -180,11 +180,17 @@ def _owned(ctx, claim):
 
 def _perform(session, scope, claim, connector, authorize):
     with session.command(scope) as ctx:
-        task, row, control, state, now = _owned(ctx, claim)
-        tenant, plan = ctx.tenant, task["request_snapshot"]
-        if task["lease_until"] <= now:
-            raise PublicationError("STALE_ATTEMPT")
+        # _owned reloads through schedule.load.  A Work can disappear or no
+        # longer match after TX1 claimed the lease, so this reload belongs in
+        # the same guard boundary as the later capability/policy checks.
+        # Otherwise the exception escapes before tick reaches _save and the
+        # claimed lease remains held until expiry.
+        now = datetime.now(timezone.utc)
         try:
+            task, row, control, state, now = _owned(ctx, claim)
+            tenant, plan = ctx.tenant, task["request_snapshot"]
+            if task["lease_until"] <= now:
+                raise PublicationError("STALE_ATTEMPT")
             if claim.action != "RECONCILE" and control != "ACTIVE":
                 raise PublicationError("SCHEDULE_INACTIVE")
             _gate(ctx, task, row, now, connector, claim.action, authorize)
@@ -204,7 +210,20 @@ def _perform(session, scope, claim, connector, authorize):
 
 
 def _save(ctx, claim, result):
-    task, row, control, state, now = _owned(ctx, claim)
+    try:
+        task, row, control, state, now = _owned(ctx, claim)
+    except PublicationError as exc:
+        if str(exc) != "SCHEDULE_CONFLICT":
+            raise
+        # TX2 must not turn an unverified Work into a channel observation,
+        # event or schedule transition.  The stable task/fence is sufficient
+        # to release only this claimant.  If the connector replied before
+        # this reload found the conflict, the persisted DISPATCHING/SENT
+        # state remains: after the Work is restored it is reconciled with the
+        # original business key rather than replaying the write.
+        tasks.release_lease(ctx.conn, tenant_id=ctx.tenant, task_id=claim.task_id,
+                            fence_token=claim.fence)
+        return
     plan, tenant, conn = task["request_snapshot"], ctx.tenant, ctx.conn
     key = dict(tenant_id=tenant, task_id=task["id"], fence_token=claim.fence)
     if (isinstance(result, Failed) and result.code == "PUBLICATION_GUARD_REJECTED"

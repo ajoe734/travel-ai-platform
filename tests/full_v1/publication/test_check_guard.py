@@ -6,8 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from connectors.types import Failed, SideEffectDisposition
+from connectors.types import Failed, SideEffectDisposition, Succeeded
 from services.publication import schedule, worker
+from services.publication.plan import next_action
 
 
 def test_guard_rejection_is_not_a_channel_observation(monkeypatch):
@@ -51,22 +52,48 @@ def test_register_rejects_missing_cross_tenant_or_wrong_original_work(monkeypatc
     existing.assert_not_called()
 
 
-@pytest.mark.parametrize("action", ["DISPATCH", "CHECK", "RECONCILE"])
+def test_register_replay_checks_original_work_before_returning_existing_task(monkeypatch):
+    ctx = SimpleNamespace(conn=Mock(), tenant="tenant", require=Mock())
+    row = {"id": "publication", "service_id": "service", "business_key": "publication:work:ota", "channel": "OTA",
+           "connector_account_id": "account", "environment": "MOCK", "desired_version": 2,
+           "content": {"publication_sources": {"work_id": "work"}, "eng11_proposal": {"asset_uses": []},
+                       "channel_changes": {"OTA": {"account": "account", "environment": "MOCK",
+                           "external_ref": "source", "if_match": "1", "contract_version": "v1",
+                           "api_product_version": "mock-v1", "patch": {"description": "新版"},
+                           "mode": "UPDATE", "notify": "SUMMARY", "interval_seconds": 60,
+                           "due_at": "2000-01-01T00:00:00+00:00",
+                           "expires_at": "2999-01-01T00:00:00+00:00"}}}}
+    existing = {"id": "original-task", "work_id": "work",
+                "request_hash": schedule.payload_hash(schedule.target(row))}
+    monkeypatch.setattr(schedule.repo, "get_publication_service_version", Mock(return_value=row))
+    monkeypatch.setattr(schedule.works, "get_work", Mock(return_value={"tenant_id": "tenant", "id": "work"}))
+    lookup = Mock(return_value=existing)
+    monkeypatch.setattr(schedule.tasks, "get_execution_task_by_business_key", lookup)
+
+    assert schedule.register(ctx, "publication") == "original-task"
+    lookup.assert_called_once_with(ctx.conn, tenant_id="tenant", operation="publication.update",
+                                   business_key="publication:work:ota")
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    ("NOT_STARTED", "DISPATCH"), ("LIVE", "CHECK"), ("UNKNOWN", "RECONCILE"),
+])
 @pytest.mark.parametrize("work", [None, {"tenant_id": "other", "id": "work"},
                                   {"tenant_id": "tenant", "id": "other"}])
-def test_claim_rejects_invalid_original_work_before_channel_or_schedule_mutation(monkeypatch, action, work):
+def test_claim_uses_formal_action_then_rejects_invalid_original_work(monkeypatch, status, expected, work):
     now = datetime.now(timezone.utc)
     ctx = SimpleNamespace(conn=Mock(), tenant="tenant", actor="user", scope=SimpleNamespace(revision=1))
     plan = {"contract_version": "v1", "expires_at": "2999-01-01T00:00:00+00:00",
             "due_at": "2000-01-01T00:00:00+00:00", "interval_seconds": 60, "mode": "UPDATE"}
     task = {"id": "task", "work_id": "work", "status": "EXECUTING", "lease_until": None,
             "request_snapshot": plan, "owner_revision": 1, "request_hash": "hash"}
-    row = {"id": "publication", "status": "LIVE", "revision": 1, "channel": "OTA",
+    row = {"id": "publication", "status": status, "revision": 1, "channel": "OTA",
            "connector_account_id": "account", "environment": "MOCK", "failure_reason": None}
     connector = SimpleNamespace(account=SimpleNamespace(tenant_id="tenant"), ensure_capability=Mock())
     authorize, events, advanced = Mock(return_value=True), Mock(), Mock()
     monkeypatch.setattr(worker, "load", lambda *_: (task, row, "ACTIVE", "SENT", now, now))
-    monkeypatch.setattr(worker, "next_action", lambda *_: action)
+    action = Mock(wraps=next_action)
+    monkeypatch.setattr(worker, "next_action", action)
     monkeypatch.setattr(worker.works, "get_work", Mock(return_value=work))
     monkeypatch.setattr(worker, "event", events)
     monkeypatch.setattr(worker.repo, "advance_schedule", advanced)
@@ -78,26 +105,27 @@ def test_claim_rejects_invalid_original_work_before_channel_or_schedule_mutation
     authorize.assert_not_called()
     events.assert_not_called()
     advanced.assert_not_called()
+    action.assert_called_once()
+    assert next_action(*action.call_args.args) == expected
 
 
-def test_post_claim_schedule_conflict_only_releases_lease(monkeypatch):
+def test_post_claim_schedule_conflict_from_formal_reload_only_releases_lease(monkeypatch):
     now = datetime.now(timezone.utc)
-    ctx = SimpleNamespace(conn=Mock(), tenant="tenant", actor="user", scope=SimpleNamespace(revision=1))
+    ctx = SimpleNamespace(conn=Mock(), tenant="tenant", actor="user", scope=SimpleNamespace(revision=1), require=Mock())
     claim = worker.Claim("task", "attempt", 1, "CHECK", None, None)
-    task = {"id": "task", "work_id": "work", "status": "VERIFYING", "revision": 1,
-            "lease_fence_token": 1, "lease_holder": "owner",
-            "request_snapshot": {"notify": "EXCEPTIONS", "interval_seconds": 60, "patch": {}}}
-    row = {"status": "LIVE", "failure_reason": None, "submitted_version": 2}
-    monkeypatch.setattr(worker, "load", lambda *_: (task, row, "ACTIVE", "SENT", now, now))
+    session = SimpleNamespace(command=lambda _: nullcontext(ctx))
+    monkeypatch.setattr(worker, "_claim", Mock(return_value=claim))
+    monkeypatch.setattr(worker, "load", Mock(side_effect=worker.PublicationError("SCHEDULE_CONFLICT")))
+    monkeypatch.setattr(schedule, "load", Mock(side_effect=worker.PublicationError("SCHEDULE_CONFLICT")))
     released, events, observations, advanced = Mock(), Mock(), Mock(), Mock()
     monkeypatch.setattr(worker.tasks, "release_lease", released)
     monkeypatch.setattr(worker, "event", events)
     monkeypatch.setattr(worker.tasks, "append_observation", observations)
     monkeypatch.setattr(worker.repo, "advance_schedule", advanced)
 
-    rejected = Failed("PUBLICATION_GUARD_REJECTED", "SCHEDULE_CONFLICT", False,
-                      SideEffectDisposition.NOT_APPLIED, (), now.isoformat())
-    worker._save(ctx, claim, rejected)
+    connector = SimpleNamespace(read_channel=Mock())
+    with pytest.raises(worker.PublicationError, match="SCHEDULE_CONFLICT"):
+        worker.tick(session, ctx.scope, "task", connector, authorize=Mock(return_value=True))
 
     released.assert_called_once()
     events.assert_not_called()
@@ -105,35 +133,42 @@ def test_post_claim_schedule_conflict_only_releases_lease(monkeypatch):
     advanced.assert_not_called()
 
 
-@pytest.mark.parametrize("entry", ["tick", "run_due"])
-def test_formal_schedule_entries_reject_missing_work_before_channel_io(monkeypatch, entry):
+def test_save_conflict_after_channel_reply_only_releases_fence(monkeypatch):
+    now = datetime.now(timezone.utc)
+    ctx = SimpleNamespace(conn=Mock(), tenant="tenant")
+    claim = worker.Claim("task", "attempt", 7, "DISPATCH", None, None)
+    monkeypatch.setattr(worker, "load", Mock(side_effect=worker.PublicationError("SCHEDULE_CONFLICT")))
+    released, events, observations, advanced = Mock(), Mock(), Mock(), Mock()
+    monkeypatch.setattr(worker.tasks, "release_lease", released)
+    monkeypatch.setattr(worker, "event", events)
+    monkeypatch.setattr(worker.tasks, "append_observation", observations)
+    monkeypatch.setattr(worker.repo, "advance_schedule", advanced)
+
+    worker._save(ctx, claim, Succeeded("source", {}, ("channel:receipt",), now.isoformat(), "2"))
+
+    released.assert_called_once_with(ctx.conn, tenant_id="tenant", task_id="task", fence_token=7)
+    events.assert_not_called()
+    observations.assert_not_called()
+    advanced.assert_not_called()
+
+
+def test_formal_run_due_rejects_missing_work_before_resolver_or_channel_io(monkeypatch):
     now = datetime.now(timezone.utc)
     ctx = SimpleNamespace(conn=Mock(), tenant="tenant", actor="user", scope=SimpleNamespace(revision=1),
                           require=Mock())
     session = SimpleNamespace(command=lambda _: nullcontext(ctx))
-    plan = {"contract_version": "v1", "expires_at": "2999-01-01T00:00:00+00:00",
-            "due_at": "2000-01-01T00:00:00+00:00", "interval_seconds": 60, "mode": "UPDATE"}
-    task = {"id": "task", "work_id": "work", "status": "EXECUTING", "lease_until": None,
-            "request_snapshot": plan, "owner_revision": 1, "request_hash": "hash"}
-    row = {"id": "publication", "status": "LIVE", "revision": 1, "channel": "OTA",
-           "connector_account_id": "account", "environment": "MOCK", "failure_reason": None}
-    connector = SimpleNamespace(account=SimpleNamespace(tenant_id="tenant"), ensure_capability=Mock())
-    resolver, authorize = Mock(return_value=connector), Mock(return_value=True)
-    monkeypatch.setattr(worker, "load", lambda *_: (task, row, "ACTIVE", "SENT", now, now))
-    monkeypatch.setattr(worker, "next_action", lambda *_: "CHECK")
-    monkeypatch.setattr(worker.works, "get_work", Mock(return_value=None))
+    task = {"id": "task", "work_id": "work", "operation": "publication.update"}
+    resolver, authorize = Mock(), Mock(return_value=True)
+    monkeypatch.setattr(schedule.approval_repository, "lock_authority", Mock())
+    monkeypatch.setattr(schedule.tasks, "get_execution_task", Mock(return_value=task))
+    monkeypatch.setattr(schedule.works, "get_work", Mock(return_value=None))
     monkeypatch.setattr(worker.repo, "due_channels", Mock(return_value=["task"]))
 
     with pytest.raises(worker.PublicationError, match="SCHEDULE_CONFLICT"):
-        if entry == "tick":
-            worker.tick(session, ctx.scope, "task", connector, authorize=authorize)
-        else:
-            worker.run_due(session, ctx.scope, "work", resolver, authorize=authorize)
+        worker.run_due(session, ctx.scope, "work", resolver, authorize=authorize)
 
-    connector.ensure_capability.assert_not_called()
     authorize.assert_not_called()
-    if entry == "run_due":
-        resolver.assert_called_once_with("tenant", "OTA", "account", "MOCK")
+    resolver.assert_not_called()
 
 
 def test_perform_conflict_after_claim_does_not_call_channel(monkeypatch):
@@ -141,12 +176,8 @@ def test_perform_conflict_after_claim_does_not_call_channel(monkeypatch):
     ctx = SimpleNamespace(conn=Mock(), tenant="tenant", actor="user", scope=SimpleNamespace(revision=1))
     session = SimpleNamespace(command=lambda _: nullcontext(ctx))
     claim = worker.Claim("task", "attempt", 1, "CHECK", None, None)
-    task = {"id": "task", "work_id": "work", "lease_until": now.replace(year=2999),
-            "request_snapshot": {"contract_version": "v1"}}
-    row = {"id": "publication"}
     connector = SimpleNamespace(read_channel=Mock())
-    monkeypatch.setattr(worker, "_owned", lambda *_: (task, row, "ACTIVE", "SENT", now))
-    monkeypatch.setattr(worker, "current_work", Mock(side_effect=worker.PublicationError("SCHEDULE_CONFLICT")))
+    monkeypatch.setattr(worker, "load", Mock(side_effect=worker.PublicationError("SCHEDULE_CONFLICT")))
 
     result = worker._perform(session, ctx.scope, claim, connector, Mock(return_value=True))
 
