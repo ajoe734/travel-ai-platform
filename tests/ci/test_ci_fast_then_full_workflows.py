@@ -9,6 +9,23 @@ def read(relative_path: str) -> str:
     return (ROOT / relative_path).read_text(encoding="utf-8")
 
 
+def test_labeled_full_rerun_never_cancels_the_same_head() -> None:
+    """Regression for a007: a second ci-full label must preserve the first full run."""
+    expected = (
+        "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}"
+    )
+    for relative_path in (
+        ".github/workflows/repository-validation.yml",
+        ".github/workflows/workbench-browser.yml",
+    ):
+        workflow = read(relative_path)
+        assert expected in workflow
+        # The head-SHA full group keeps stale heads separate. The labeled-event
+        # condition above is what prevents a second label for this same group
+        # from cancelling the existing full run.
+        assert "format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)" in workflow
+
+
 def test_repository_validation_keeps_fast_and_full_paths_distinct() -> None:
     workflow = read(".github/workflows/repository-validation.yml")
 

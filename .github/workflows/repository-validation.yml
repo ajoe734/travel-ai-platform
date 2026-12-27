@@ -18,15 +18,17 @@ permissions:
   # 仍由 GitHub 降為唯讀，該情境會記錄限制而不嘗試取消。
   actions: write
 
-# 快速與完整使用不同群組，手動完整驗證不會取消快速檢查；完整群組另綁 head SHA，
-# 所以 synchronize 的取消工作不能和同 SHA 的 pr-full 互相取消。每次 push 各自保留。
+# 快速與完整使用不同群組，手動完整驗證不會取消快速檢查；完整群組另綁 head SHA。
+# `ci-full` 標籤事件不可取消相同 SHA 的既有完整 run：重複標籤會保留既有 run 並排隊，
+# 而派工器的 operation key 才是同 SHA 只觸發一次完整驗證的權威去重。每次 push 各自保留。
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' &&
         format('fast-{0}', github.event.pull_request.number) ||
         github.event.label.name == 'ci-full' && format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
         format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # 僅 PR 更新取消舊快速檢查；不可由第二個 ci-full 標籤取消同 SHA 的完整檢查。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
 
 jobs:
   # workflow-level fast 群組只取消舊 fast。新版 head 對舊 full 的 supersession 由 API

@@ -40,13 +40,15 @@ permissions:
   # 仍由 GitHub 降為唯讀，該情境會記錄限制而不嘗試取消。
   actions: write
 
-# 無關標籤不占用完整驗證的併發群組。完整群組綁 PR head SHA，避免 synchronize 的取消
-# 工作與同 SHA 的 pr-full 互相取消；新版 head 的舊 full 改由精確 API 取消。每次 push 各自保留。
+# 無關標籤不占用完整驗證的併發群組。完整群組綁 PR head SHA；第二個 ci-full 標籤
+# 不可取消同 SHA 的既有完整 run。派工器的 operation key 是同 SHA 只觸發一次完整驗證的
+# 權威去重；新版 head 的舊 full 改由精確 API 取消。每次 push 各自保留。
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event.label.name == 'ci-full' &&
         format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # synchronize cancel-only run 不影響 full；ci-full 重複標籤也不取消同 SHA full。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
 
 jobs:
   # synchronize 不符合兩個 browser job 的 if。它以 API 精確選出同一 workflow、pr-full、
