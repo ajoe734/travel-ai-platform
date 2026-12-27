@@ -7,7 +7,7 @@ import pytest
 
 from db.seeds.full_v1 import DEFAULT, ids
 from services.application.__main__ import create_dev_application
-from services.application.offers import KINDS, inquire
+from services.application.offers import KINDS, inquire, offers
 
 
 @pytest.mark.parametrize("label,currency", [("north", "TWD"), ("south", "JPY")])
@@ -15,7 +15,9 @@ from services.application.offers import KINDS, inquire
 def test_quotes_are_not_confirmations(label, currency, product):
     store = ids(DEFAULT, label)
     now = datetime(2026, 12, 20, tzinfo=timezone.utc)
-    result = inquire(store, now, currency, product, 2)
+    catalog, requirements, deadline = offers(store, now, currency)
+    selected = requirements if product == "agency" else {product: requirements[product]}
+    result = inquire(catalog, store["store"], selected, 2, now.isoformat(), deadline)
     assert result["status"] == "QUOTED"
     assert set(result["items"]) == (set(KINDS) if product == "agency" else {product})
     for kind, row in result["items"].items():
@@ -23,7 +25,7 @@ def test_quotes_are_not_confirmations(label, currency, product):
         assert offer["kind"] == kind and offer["currency"] == currency
         assert offer["inventory_source"]["account"] == {"tenant_id": store["store"], "id": store["account"]}
         assert offer["price_evidence"]
-    unavailable = inquire(store, now, currency, product, 3)
+    unavailable = inquire(catalog, store["store"], selected, 3, now.isoformat(), deadline)
     assert unavailable["status"] == "UNAVAILABLE"
     assert all(item["status"] == "SOLD_OUT" and item["owner"] for item in unavailable["items"].values())
 

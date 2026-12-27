@@ -5,7 +5,6 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 import hashlib
 import hmac
 from http import HTTPStatus
@@ -18,13 +17,15 @@ import threading
 from types import SimpleNamespace
 from uuid import uuid4, uuid5
 
-from . import booking
+from .booking import Booking
+from .refunds import Refunds
 from db.seeds import full_v1 as seed
 from .journey import Journey
 from .provider import OfflinePublication
 from .runtime import require_traveler
+from .store import ReportingScope
 from .thread_channels import SignedTextRoute
-from .threads import ThreadRuntime
+from .threads import ThreadRuntime, create_application
 
 from connectors.messaging import (
     ChannelOptIn,
@@ -49,24 +50,17 @@ from db.repository import (
     full_v1,
 )
 from db.repository.full_v1 import thread_scope
-from db.repository.ops_repository import recovery_backlog
 from db.repository.outbox_inbox_repository import append_next_outbox_event
 from services.conversations.ingress import ChannelAccount
 from services.conversations.ownership import LeaseEvent, apply_thread_event
 from services.conversations.text import TextThreadBinding
-from services.delivery.service import notification_center
-from services.insights import build_store_sources_for_context, build_four_axis_overview
-from services.insights.improvement_metrics import calculate_observations
 from services.onboarding.service import Onboarding
-from services.organization.context import StoreSession
 from services.voice.errors import VoiceStateConflict
 from services.voice.gateway import TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore
 from services.voice.service import VoiceService
 from services.voice.thread_binding import TrustedVoiceBinding
-from services.workbench.errors import WorkNotFoundError
 from services.workbench.repository import PostgresWorkbenchRepository
-from services.workbench.service import WorkbenchService
 
 from .http import Application, AuthenticatedContext, InvalidApplicationRequest, StaticSessionResolver
 
@@ -95,44 +89,7 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
     no_scope = AuthenticatedContext(None, merchant.actor, "MERCHANT_USER", frozenset({"workbench:read"}))
     repository = PostgresWorkbenchRepository(lambda: db.connect(database_url), actor_id=merchant.actor["actor_id"])
     connector = OfflinePublication(database_url, store) if store_label else OtaDelayedPublicationMock()
-    workbench = WorkbenchService(repository=repository, connector=connector)
-
-    def store_view(context, group):
-        with db.connect(database_url) as conn:
-            session = StoreSession(conn, organization_id=organization, actor_id=context.actor["actor_id"])
-            with session.command(session.switch(context.tenant_id)) as command:
-                command.require("MANAGER", "OPERATOR")
-                if group == "support":
-                    return {"items": recovery_backlog(command.conn, tenant_id=command.tenant)}
-                now = command.conn.execute("SELECT clock_timestamp()").fetchone()[0]
-                sources = build_store_sources_for_context(
-                    command, timezone="UTC", as_of=now.isoformat(), version="db-v1",
-                    required_cost_kinds=("fulfillment",))
-                end = now.date() + timedelta(days=1)
-                start = end - timedelta(days=30)
-                observations = calculate_observations(sources, tenant_id=command.tenant, store_id=command.tenant,
-                    case_id=store["case"], start=start, end=end)
-                return dict(build_four_axis_overview(observations), start=start.isoformat(),
-                            end=end.isoformat(), timezone="UTC", as_of=now.isoformat())
-
-    def onboarding_command(context: AuthenticatedContext, payload: dict) -> dict:
-        # StoreSession rechecks membership and establishes RLS from the verified actor.
-        if not isinstance(payload, dict):
-            raise InvalidApplicationRequest("導入命令必須是物件")
-        action, channel, revision, args = (payload.get("action"), payload.get("channel"),
-                                            payload.get("expected_revision"), payload.get("args", {}))
-        if not isinstance(action, str) or not action.strip() or not isinstance(channel, str) or not channel.strip() or type(revision) is not int or not isinstance(args, dict):
-            raise InvalidApplicationRequest("action、channel、expected_revision 與 args 必須完整且型別正確")
-        with db.connect(database_url) as conn:
-            session = StoreSession(conn, organization_id=organization, actor_id=context.actor["actor_id"])
-            scope = session.switch(context.tenant_id)
-            with session.command(scope) as command:
-                try:
-                    if action == "RESUME":
-                        return Onboarding({}).resume(command, channel)
-                    return Onboarding({}).change(command, channel, revision, action, **args)
-                except (KeyError, TypeError, ValueError) as exc:
-                    raise InvalidApplicationRequest(str(exc)) from exc
+    holder: dict[str, Application] = {}
 
     def inbound_event(tenant_id: str, payload: dict) -> dict:
         # This endpoint is a narrowly validated execution-result webhook.
@@ -148,46 +105,40 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
         } or any(not isinstance(payload.get(key), str) or not payload[key].strip() for key in required):
             raise InvalidApplicationRequest("收件 webhook 欄位不完整或格式無效")
         try:
-            return workbench.process_inbound_event(tenant_id=tenant_id, **payload)
+            return holder["app"]._workbench.process_inbound_event(tenant_id=tenant_id, **payload)
         except (KeyError, TypeError, ValueError) as exc:
             raise InvalidApplicationRequest(str(exc)) from exc
 
-    def notifications(tenant_id: str, work_id: str) -> list[dict]:
-        with repository.short_tx(tenant_id) as conn:
-            return notification_center(conn, tenant_id=tenant_id, work_id=work_id)
-
-    def traveler_work(context: AuthenticatedContext, work_id: str) -> dict:
-        # Reading the merchant-safe status first would disclose a merchant's
-        # work to every traveler in the tenant.  Verify the durable principal
-        # from the repository before constructing any projection.
-        work = repository.get_work(context.tenant_id, work_id)
-        if work is None or work.get("principal") != dict(context.actor) or context.actor.get("actor_kind") != "CUSTOMER":
-            raise WorkNotFoundError("旅客不可存取此工作")
+    def authorize_traveler(conn, context, work, _order_id):
+        if conversation_repository.scope(conn) != (tenant, "MOCK") or context != traveler:
+            raise PermissionError
         if store_label:
-            with repository.short_tx(context.tenant_id) as conn:
-                require_traveler(conn, store, work_id)
-                row = conn.execute("""SELECT o.id::text FROM work_context x JOIN order_record o
-                    ON (o.tenant_id,o.id)=(x.target_tenant_id,x.target_id) WHERE x.tenant_id=%s
-                    AND x.work_id=%s AND x.ref_kind='ORDER' AND o.case_id=%s""",
-                    (context.tenant_id, work_id, work["case_id"]["id"])).fetchone()
-            return dict(status=work["status"], order_ref=row[0] if row else None, next_step="請依通知接續")
-        return {"status": work["status"], "order_ref": work_id, "next_step": "請依通知接續"}
+            require_traveler(conn, store, work["id"])
+        return True
 
     def source_reader(context: AuthenticatedContext, work_id: str) -> dict:
         if journey:
             return {"work": journey(context, work_id, "trace", {}, "")}
-        return {"work": workbench.get_work_status(context.tenant_id, work_id)}
+        return {"work": holder["app"]._workbench.get_work_status(context.tenant_id, work_id)}
 
-    journey = None
+    journey = bookings = refunds = None
     if store_label:
-        journey = Journey(repository, store, "TWD" if store_label == "north" else "JPY", traveler.actor)
-    return Application(booking=partial(booking.command, repository, database_url, store) if store_label else None,
-                       journey=journey, store_view=store_view if store_label else None, sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
-                                                        "dev-traveler": traveler, "dev-no-scope": no_scope}),
-                       workbench=workbench, traveler_work=traveler_work, source_reader=source_reader,
-                       ai_owner={"actor_kind": "AI_AGENT", "actor_id": "00000000-0000-4000-8000-000000000005"},
-                       onboarding_command=onboarding_command, inbound_event=None if store_label else inbound_event,
-                       notification_center=notifications)
+        journey = Journey(repository, store)
+        bookings = Booking.development(repository, database_url, store, "TWD" if store_label == "north" else "JPY")
+        refunds = Refunds.development(repository, database_url, store)
+    application = create_application(
+        environment="MOCK", threads=None, repository=repository, connector=connector,
+        sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
+                                        "dev-traveler": traveler, "dev-no-scope": no_scope}),
+        organization_id=organization, onboarding=Onboarding(connectors={}),
+        booking=bookings, refunds=refunds, journey=journey,
+        reporting={tenant: ReportingScope(store["case"], "UTC")} if store_label else None,
+        mock_traveler_authorization=authorize_traveler, source_reader=source_reader,
+        ai_owner={"actor_kind": "AI_AGENT", "actor_id": "00000000-0000-4000-8000-000000000005"},
+        inbound_event=None if store_label else inbound_event,
+    )
+    holder["app"] = application
+    return application
 
 
 PRODUCTION_ENV_KEYS = (
@@ -240,6 +191,36 @@ def require_non_production_environment(
             raise ValueError(f"正式模式禁止啟用合成登入注入：{key}={value}")
 
 
+def workbench_assets(client_dir: Path | None = None):
+    """手機演練與瀏覽器測試共用同一份工作台檔案清單與回應。"""
+    root_dir = client_dir or (Path(__file__).resolve().parents[2] / "clients/full_v1")
+    if not root_dir.is_dir():
+        raise ValueError(f"找不到工作台靜態目錄：{root_dir}")
+    files = {
+        f"/{path.name}": path
+        for path in root_dir.iterdir()
+        if path.is_file() and path.suffix in _STATIC_TYPES
+    }
+
+    def respond(environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        get = environ.get("REQUEST_METHOD") == "GET"
+        if get and path == "/":
+            start_response("302 Found", [("Location", "/thread-workbench.html"),
+                                        ("Content-Length", "0"), ("Cache-Control", "no-store")])
+            return [b""]
+        target = files.get(path) if get else None
+        if target is None:
+            start_response("404 Not Found", [("Content-Length", "0"), ("Cache-Control", "no-store")])
+            return [b""]
+        body = target.read_bytes()
+        start_response("200 OK", [("Content-Type", _STATIC_TYPES[target.suffix]),
+                                  ("Content-Length", str(len(body))), ("Cache-Control", "no-store")])
+        return [body]
+
+    return respond
+
+
 class SameOriginWorkbenchWSGI:
     """同源工作台 WSGI 入口：提供 clients/full_v1 靜態檔並將 /v1/* 交給正式 Application。
 
@@ -252,50 +233,23 @@ class SameOriginWorkbenchWSGI:
         self,
         *,
         application: Application,
-        files: Mapping[str, Path],
+        client_dir: Path | None = None,
         synthetic_login_token: str | None = None,
         control_handler: Callable | None = None,
     ) -> None:
         self._application = application
-        self._files = dict(files)
+        self._assets = workbench_assets(client_dir)
         self._synthetic_login_token = synthetic_login_token
         self._control_handler = control_handler
 
     def __call__(self, environ: Mapping[str, object], start_response: Callable[..., object]):
         path = str(environ.get("PATH_INFO", ""))
-        method = str(environ.get("REQUEST_METHOD", "GET"))
         if self._control_handler is not None and path.startswith("/_phone_acceptance/"):
             return self._control_handler(environ, start_response)
         if path == "/healthz":
             return self._application(environ, start_response)
-        if path == "/" and method == "GET":
-            start_response(
-                "302 Found",
-                [
-                    ("Location", "/thread-workbench.html"),
-                    ("Content-Length", "0"),
-                    ("Cache-Control", "no-store"),
-                ],
-            )
-            return [b""]
         if not path.startswith("/v1/"):
-            target = self._files.get(path) if method == "GET" else None
-            if target is None:
-                start_response(
-                    "404 Not Found",
-                    [("Content-Length", "0"), ("Cache-Control", "no-store")],
-                )
-                return [b""]
-            body = target.read_bytes()
-            start_response(
-                "200 OK",
-                [
-                    ("Content-Type", _STATIC_TYPES[target.suffix]),
-                    ("Content-Length", str(len(body))),
-                    ("Cache-Control", "no-store"),
-                ],
-            )
-            return [body]
+            return self._assets(environ, start_response)
         if self._synthetic_login_token is not None and not environ.get("HTTP_AUTHORIZATION"):
             forwarded = dict(environ)
             forwarded["HTTP_AUTHORIZATION"] = f"Bearer {self._synthetic_login_token}"
@@ -338,17 +292,9 @@ def create_same_origin_workbench_wsgi(
             raise ValueError("正式登入解析器禁止啟用合成登入注入")
         if application._sessions.resolve(f"Bearer {synthetic_login_token}") is None:
             raise ValueError("合成登入 token 不存在或已失效")
-    root_dir = client_dir or (Path(__file__).resolve().parents[2] / "clients/full_v1")
-    if not root_dir.is_dir():
-        raise ValueError(f"找不到工作台靜態目錄：{root_dir}")
-    files = {
-        f"/{path.name}": path
-        for path in root_dir.iterdir()
-        if path.is_file() and path.suffix in _STATIC_TYPES
-    }
     return SameOriginWorkbenchWSGI(
         application=application,
-        files=files,
+        client_dir=client_dir,
         synthetic_login_token=synthetic_login_token,
         control_handler=control_handler,
     )
@@ -452,10 +398,12 @@ class PhoneAcceptanceHarness:
             voice=self._voice,
         )
         repository = PostgresWorkbenchRepository(self._connect, actor_id=self.actor_id)
-        self.application = Application(
+        self.application = create_application(
+            environment="MOCK",
             sessions=self.sessions,
             threads=self.runtime,
-            workbench=WorkbenchService(repository=repository),
+            repository=repository,
+            connector=OtaDelayedPublicationMock(),
             source_reader=lambda *_: {"price": 1800},
             ai_owner={"actor_kind": "AI_AGENT", "actor_id": self.ai_actor_id},
         )

@@ -30,12 +30,14 @@ import psycopg  # noqa: E402
 from connectors.messaging import (  # noqa: E402
     ChannelOptIn, SignedTextWebhookVerifier, TextChannelAdapter, WebhookAccountConfig, default_text_capabilities,
 )
+from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock  # noqa: E402
 from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier  # noqa: E402
 from db.repository import db, full_v1  # noqa: E402
 from db.repository.outbox_inbox_repository import append_next_outbox_event  # noqa: E402
-from services.application.http import Application, StaticSessionResolver  # noqa: E402
+from services.application.__main__ import workbench_assets  # noqa: E402
+from services.application.http import StaticSessionResolver  # noqa: E402
 from services.application.thread_channels import SignedTextRoute  # noqa: E402
-from services.application.threads import ThreadRuntime  # noqa: E402
+from services.application.threads import ThreadRuntime, create_application  # noqa: E402
 from services.conversations.ingress import ChannelAccount  # noqa: E402
 from services.conversations.ownership import apply_thread_event  # noqa: E402
 from services.conversations.text import TextThreadBinding  # noqa: E402
@@ -44,7 +46,6 @@ from services.voice.gateway_store import GatewayStore  # noqa: E402
 from services.voice.service import VoiceService  # noqa: E402
 from services.voice.thread_binding import TrustedVoiceBinding  # noqa: E402
 from services.workbench.repository import PostgresWorkbenchRepository  # noqa: E402
-from services.workbench.service import WorkbenchService  # noqa: E402
 from tests.db import conftest as database  # noqa: E402
 from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E402
     contradict, lose_commit, provider_requests, tenant_tables,
@@ -58,9 +59,7 @@ from tests.db.full_v1_schema.test_thread import END, START, VERIFIED, grant, ref
 from tests.db.full_v1_voice.test_travel_gateway_pg import connected  # noqa: E402
 from tests.full_v1.application.test_http_entrypoint import call  # noqa: E402
 
-CLIENT = ROOT / "clients/full_v1"
-TYPES = {".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8"}
-FILES = {f"/{path.name}": path for path in CLIENT.iterdir() if path.suffix in TYPES}
+ASSETS = workbench_assets()
 VIEW = {"threads:internal", "threads:restricted", "threads:pii"}
 
 
@@ -180,9 +179,10 @@ class Scenario:
                                 evidence=evidence, replies=replies, voice=lambda *_: (self.gateway, "desk"))
         self.ai = lease["owner"]["id"]
         # PostgresWorkbenchRepository 綁定單一登入者，與正式組裝相同，每位員工各有一份 Application。
-        self.apps = {employee: Application(
-            sessions=self.sessions, threads=runtime,
-            workbench=WorkbenchService(PostgresWorkbenchRepository(self.connect, actor_id=employee)),
+        self.apps = {employee: create_application(
+            sessions=self.sessions, threads=runtime, environment="MOCK",
+            repository=PostgresWorkbenchRepository(self.connect, actor_id=employee),
+            connector=OtaDelayedPublicationMock(),
             source_reader=lambda *_: {"price": 1800}, ai_owner=dict(actor_kind="AI_AGENT", actor_id=self.ai))
             for employee in (self.staff, self.colleague)}
 
@@ -207,13 +207,7 @@ class Scenario:
     def __call__(self, environ, start_response):
         path = environ["PATH_INFO"]
         if not path.startswith("/v1/"):
-            file = FILES.get(path) if environ["REQUEST_METHOD"] == "GET" else None
-            body = file.read_bytes() if file else b""
-            headers = [("Content-Length", str(len(body))), ("Cache-Control", "no-store")]
-            if file:
-                headers.append(("Content-Type", TYPES[file.suffix]))
-            start_response("200 OK" if file else "404 Not Found", headers)
-            return [body]
+            return ASSETS(environ, start_response)
         action = path.rsplit("/", 1)[-1]
         barrier = self.barriers.get(action)
         if barrier:

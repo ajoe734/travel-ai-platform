@@ -2,13 +2,17 @@
 
 只讀既有 decision_request。確認 nonce、核准、拒絕與執行前核對仍由 booking 與 refunds 的原流程處理。
 """
+from collections import Counter
 from contextlib import contextmanager
 
 from psycopg.errors import InsufficientPrivilege
 
-from services.authorization.repository import PostgresAuthorizationRepository
+from db.repository import approval_repository
+from services.authorization.canonical_json import payload_hash
+from services.authorization.errors import AuthorizationError
+from services.authorization.repository import wire
 from services.authorization.temporal import is_at_or_before
-from services.workbench.errors import VersionConflictError, WorkbenchError
+from services.workbench.errors import VersionConflictError, WorkNotFoundError
 
 KINDS = {"BOOKING_APPROVAL": "booking", "AFTERCARE_EXCEPTION": "refund"}
 SERVICES = dict(lodging="住宿", transport="交通", experience="體驗", ticket="票券", travel_service="旅行服務")
@@ -58,13 +62,14 @@ def content(decision_type, payload, matched=True):
     if kind == "booking":
         quote = payload["quote"]
         currency = quote["currency"]
+        payment = "訂位確認後依報價條件收款。" if quote.get("terms", {}).get("payment") else ""
         return dict(kind=kind, amount=str(quote["total_amount_minor_units"]), currency=currency,
             reason="旅客已同意這份報價，向供應商訂位需要商家核准。" if matched else CHANGED[kind] + "。",
             evidence_summary=(f"{SERVICES.get(quote['kind'], quote['kind'])}，{quote['party_size']} 人，"
                 f"單價 {quote['unit_price_minor_units']} {currency}（最小單位）。"
                 f"價格於 {quote['price_source']['observed_at']}、名額於 {quote['inventory_source']['observed_at']} 向來源查得。"
                 f"旅客同意紀錄 {payload['required_consent_refs'][0]['id']}{'' if matched else '，不能用於這份決定'}。"),
-            impact="核准後才會向供應商送出訂位，訂位確認後依報價條件收款。逾期未決定就不會送出。" if matched else
+            impact=f"核准後才會向供應商送出訂位。{payment}逾期未決定就不會送出。" if matched else
                    "這筆決定不會向供應商送出訂位。")
     order, source, rule = payload["order"], payload["source"], payload["decision"]
     payment, currency = order["payment"], order["currency"]
@@ -86,65 +91,74 @@ def content(decision_type, payload, matched=True):
                "這筆決定不會退回款項。")
 
 
-def pending(journey, context):
-    """尚未處理、未到期的決定，期限近的在前。
+def pending(context, booking, refunds):
+    """逐筆核對來源工作的檢視權，再從旅客確認收據或原試算投影，不以新版決策決定工作、金額或路由。
 
-    以決定的來源為準：訂位是旅客同意的報價，退款是試算。識別、工作、金額與原因都取自來源，不取自決策目前的版本，
-    因此失配的一筆只會說明已變更，仍連到原來的工作。這裡不等鎖，需求、訂單與付款是否仍相同由開啟時的 view 核對。
-    來源本身已無法核對時沒有可信的內容可以顯示，只回報筆數，不影響其他項目。
+    找不到授權的工作時不揭露筆數。已授權但來源損壞時只計入 unavailable，渠道暫停只計入 paused（3c538a64）。
+    清單不取案件鎖或簽發 nonce，需求、訂單與付款於開啟時才在鎖內重查。
     """
     from .booking import BookingAuthority
-    from .refunds import POLICY, bound
-    from .runtime import ACTOR
-    tenant, store = context.tenant_id, journey.store
-    if tenant != store["store"]:
-        raise PermissionError
-    items, unavailable = [], 0
-    with journey.repository.short_tx(tenant) as conn:
-        bookings = conn.execute("""SELECT DISTINCT ON (d.id) d.id::text,d.expires_at,q.work_id::text
-            FROM decision_request q JOIN work w ON (w.tenant_id,w.id)=(q.tenant_id,q.work_id)
-            JOIN idempotency_key_record i ON (i.tenant_id,i.actor_id)=(q.tenant_id,q.id)
-                AND i.operation='authorization.offline-consent' AND i.idempotency_key='1'
-            JOIN decision_request d ON d.tenant_id=i.tenant_id
-                AND d.id=(i.response_snapshot->>'merchant_decision')::uuid
-            WHERE q.tenant_id=%s AND w.case_id=%s AND q.decision_type='BOOKING_QUOTE_APPROVAL'
-            AND w.work_type='BOOKING' AND w.status NOT IN ('COMPLETED','FAILED','CANCELLED')
-            AND d.status='PENDING' AND d.expires_at>clock_timestamp()
-            ORDER BY d.id,q.revision""", (tenant, store["case"])).fetchall()
-        previews = conn.execute("""SELECT d.id::text,d.expires_at,p.preview_payload,p.payload_hash
-            FROM remedy_preview p JOIN work w ON (w.tenant_id,w.id)=(p.tenant_id,p.work_id)
-            JOIN decision_request d ON (d.tenant_id,d.id)=(p.tenant_id,p.id)
-            WHERE p.tenant_id=%s AND p.case_id=%s AND p.work_id=%s AND p.policy_version=%s
-            AND w.status NOT IN ('COMPLETED','FAILED','CANCELLED')
-            AND d.status='PENDING' AND d.expires_at>clock_timestamp()""",
-            (tenant, store["case"], store["work"], POLICY)).fetchall()
+    from .http import _HttpError, require_store_session
+    from .refunds import bound
 
-        def booking(decision, work):
-            auth = BookingAuthority(conn, store, work, merchant=True)
+    service = booking or refunds
+    tenant, store, repository = context.tenant_id, service.store, service.repository
+    if ((store and tenant != store["store"])
+            or any(item.repository is not repository or item.store != store for item in (booking, refunds) if item)):
+        raise PermissionError
+    items = []
+    counts: Counter[str] = Counter()
+    with member_tx(repository, tenant) as conn:
+        environment = booking.environment if booking else refunds.threads.environment
+        require_store_session(conn, context, repository, environment, write=False, development=bool(store),
+                              allow_viewer=True)
+
+        def quote(decision, work):
+            auth = BookingAuthority(conn, booking, context, work, merchant_review=True)
             if not auth.confirmed or auth.confirmed["merchant_decision"] != decision:
                 return None  # 同一工作已改用較新的報價，這筆舊決策沒有入口可以開啟。
             d = auth.repo.get_decision_latest(tenant, decision)
+            if not d or d["status"] != "PENDING":
+                return None
             return work, content("BOOKING_APPROVAL", auth.target, matched=auth.bound(d) and auth.consented())
 
-        def refund(decision, plan, digest):
-            d = PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=None).get_decision_latest(tenant, decision)
-            return decision, content("AFTERCARE_EXCEPTION", plan, matched=bound(d, plan, digest))
+        def preview(decision, work, case, plan, digest):
+            order = plan["order"]
+            if (not plan["decision"] or payload_hash(plan) != digest
+                    or (order["tenant_id"], order["case_id"], order["work_id"]) != (tenant, case, work)):
+                raise ValueError("試算與原工作不符")
+            row = approval_repository.get_decision_request(conn, tenant_id=tenant, decision_id=decision)
+            if not row or row["status"] != "PENDING":
+                return None
+            return decision, content("AFTERCARE_EXCEPTION", plan, matched=bound(wire(row, "work_id"), plan, digest))
 
-        for project, rows in ((booking, bookings), (refund, previews)):
-            for decision, expires_at, *source in rows:
+        for current_service, action, project in ((booking, "decisions", quote), (refunds, "read", preview)):
+            if not current_service:
+                continue
+            for decision, expires_at, work, *source in current_service.pending_decisions(conn, tenant):
                 try:
-                    found = project(decision, *source)
-                except (LookupError, TypeError, ValueError, PermissionError, WorkbenchError):
-                    unavailable += 1
+                    current_service.authorize(conn, context, work, action)
+                except (PermissionError, WorkNotFoundError):
+                    continue
+                try:
+                    found = project(decision, work, *source)
+                except _HttpError as exc:
+                    if (exc.status, exc.code) != (422, "CAPABILITY_UNAVAILABLE"):
+                        raise
+                    # 只略過已授權、目前未開放操作的項目。渠道恢復後重讀原報價即可。
+                    counts["paused"] += 1
+                    continue
+                except (LookupError, TypeError, ValueError, PermissionError, WorkNotFoundError,
+                        VersionConflictError, AuthorizationError):
+                    counts["unavailable"] += 1
                     continue
                 if found:
                     key, shown = found
                     items.append(dict(id=key, expires_at=expires_at,
                                       **{k: shown[k] for k in ("kind", "reason", "amount", "currency")}))
-        require_member(conn, tenant, ACTOR)
+        require_member(conn, tenant, context.actor["actor_id"])
     items.sort(key=lambda item: (item["expires_at"], item["id"]))
-    return dict(items=items, view_state="READY" if items or unavailable else "EMPTY",
-                **(dict(unavailable=unavailable) if unavailable else {}))
+    return dict(items=items, view_state="READY" if items or counts else "EMPTY", **counts)
 
 
 def expired(conn, decision):

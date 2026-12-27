@@ -11,6 +11,9 @@ from services.delivery.service import due_notifications, review
 CONTRACT = "offline-results-v1"
 ACTOR = str(uuid5(seed.DEFAULT, "dev-actor"))
 CUSTOMER = "00000000-0000-4000-8000-000000000004"
+EMPLOYEE = dict(actor_kind="EMPLOYEE", actor_id=ACTOR)
+TRAVELER = dict(actor_kind="CUSTOMER", actor_id=CUSTOMER)
+VERIFIED = "session:" + ACTOR
 
 
 def identity(store):

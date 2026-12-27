@@ -7,8 +7,7 @@ from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.service import AuthorizationService
 from services.workbench.errors import VersionConflictError
-from .booking import TRAVELER
-from .runtime import identity, require_traveler
+from .runtime import TRAVELER, identity, require_traveler
 
 
 class PackageConsent:

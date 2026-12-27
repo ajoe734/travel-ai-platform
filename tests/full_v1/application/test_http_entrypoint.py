@@ -103,6 +103,8 @@ def test_deep_link_expiry_revocation_and_cross_tenant_reads_are_isolated():
 def test_traveler_projection_cannot_expose_merchant_internal_fields():
     status, view, _ = call(app(), "GET", "/v1/traveler/works/booking-1", token="traveler")
     assert status == 200 and view == {"status": "WAITING_EXTERNAL", "customer_message": "正在向供應商確認", "order_ref": "booking-1"}
+    for suffix, body in (("?order_id=another", None), ("", {"session_id": "another"})):
+        assert call(app(), "GET", "/v1/traveler/works/booking-1" + suffix, token="traveler", body=body)[0] == 400
 
 
 def test_health_context_and_subject_boundaries_are_explicit():
@@ -226,15 +228,28 @@ def test_adapter_validation_errors_are_problem_responses_without_global_valueerr
 
 
 def test_dev_traveler_projection_requires_matching_customer_principal(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from uuid import uuid4
+    from db.repository import work_repository
+
     target = create_dev_application("postgresql://unused@127.0.0.1:1/unused")
     repository = target._workbench._repo
-    merchant_work = {"id": "merchant-work", "status": "WAITING_INPUT", "principal": ACTOR}
-    traveler_actor = {"actor_kind": "CUSTOMER", "actor_id": "00000000-0000-4000-8000-000000000004"}
-    traveler_work = {"id": "traveler-work", "status": "WAITING_EXTERNAL", "principal": traveler_actor}
-    monkeypatch.setattr(repository, "get_work", lambda _tenant, work_id: merchant_work if work_id == "merchant-work" else traveler_work)
-    assert call(target, "GET", "/v1/traveler/works/merchant-work", token="dev-traveler")[1]["code"] == "WORK_NOT_FOUND"
-    status, view, _ = call(target, "GET", "/v1/traveler/works/traveler-work", token="dev-traveler")
-    assert status == 200 and view == {"status": "WAITING_EXTERNAL", "order_ref": "traveler-work", "next_step": "請依通知接續"}
+    traveler = target._sessions.resolve("Bearer dev-traveler")
+    work = dict(id=str(uuid4()), case_id=str(uuid4()), tenant_id=traveler.tenant_id,
+                status="WAITING_EXTERNAL", principal=ACTOR)
+    path = "/v1/traveler/works/" + work["id"]
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = []
+    conn.execute.return_value.fetchone.return_value = (traveler.tenant_id, "MOCK")
+    monkeypatch.setattr(repository, "short_tx", lambda tenant: nullcontext(conn))
+    monkeypatch.setattr(work_repository, "get_work", Mock(return_value=work))
+    assert call(target, "GET", path, token="dev-traveler")[1]["code"] == "WORK_NOT_FOUND"
+    work["principal"] = traveler.actor
+    status, view, _ = call(target, "GET", path, token="dev-traveler")
+    assert status == 200 and view == {"status": "WAITING_EXTERNAL", "order_ref": None, "next_step": "請依通知接續"}
+    conn.execute.return_value.fetchone.return_value = (traveler.tenant_id, "PRODUCTION")
+    assert call(target, "GET", path, token="dev-traveler")[0] == 403
 
 
 class _RouteContractWorkbench:

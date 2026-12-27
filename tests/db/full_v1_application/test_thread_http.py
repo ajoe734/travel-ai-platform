@@ -325,7 +325,7 @@ def test_voice_reschedule_timeout_then_line_worker(conn, stores, app_database_ur
         assert status == 200 and initial["status"] == "UNKNOWN"
     with db.connect(app_database_url) as fresh:
         app = build(fresh)
-        final = app.run_thread_worker("Bearer merchant", thread, line["session"]["id"])
+        final = app.run_worker("Bearer merchant", "turn", thread_id=thread, session_id=line["session"]["id"])
         assert final["status"] == "SUCCEEDED"
         assert call(app, "POST", path, body=dict(session_id=line["session"]["id"]))[:2] == (200, final)
         with full_v1.store_transaction(fresh, tenant_id=tenant, actor_id=actor):
@@ -435,7 +435,7 @@ def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_ur
     voice = bindings["VOICE"]["session"]["id"]
     status, result, _ = call(app, "POST", path + "turn", body=dict(session_id=voice))
     assert status == 200 and result["quote"]["total_amount_minor_units"] == "600"
-    assert app.run_thread_worker("Bearer merchant", thread, sid) == dict(status="DELIVERED", event_id=reply)
+    assert app.run_worker("Bearer merchant", "turn", thread_id=thread, session_id=sid) == dict(status="DELIVERED", event_id=reply)
     assert seen[0] == seen[1] and len(seen[0]) == 1
     assert supplier.quote.call_count == stock.query_availability.call_count == 2
     assert sent == [reply]

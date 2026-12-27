@@ -40,7 +40,7 @@
 
 | 原狀 | 處理 |
 | --- | --- |
-| `CanaryGate` 只由測試建立，`http.py` 只攔截它的例外，正式入口沒有實際閘門 | 閘門併入 [ThreadRuntime](../../services/application/threads.py)，由 `Application` 的對話入口與 `run_thread_worker` 共用。刪除 `canary_gate.py` |
+| `CanaryGate` 只由測試建立，`http.py` 只攔截它的例外，正式入口沒有實際閘門 | 閘門併入 [ThreadRuntime](../../services/application/threads.py)，由 `Application` 的對話入口與 `run_thread_worker`（現行由 `Application.run_worker(..., operation="turn")` 承接）共用。刪除 `canary_gate.py` |
 | 回退判定重寫了計數與識別碼規則 | 與 [retirement.py](../../services/ops/retirement.py) 共用 `count_blockers`、`is_identifier` |
 | 回退計數由呼叫端填入 | `measure_unresolved` 由資料庫讀取，範圍見第 4 節 |
 | 跨店觀測自成一種日誌格式 | 改為與其他 `*_metrics.py` 相同的結構日誌，統一由 `TelemetryHandler` 轉成 OTel 格式 |
@@ -107,7 +107,7 @@
 
 部署端呼叫 `TelemetryHandler(export).attach()`，把既有觀測日誌、請求 span 與交易收據紀錄交給收集器。本卡只產生 OTel 相容結構，沒有內建網路匯出，也沒有接上任何收集器。
 
-- `/v1/threads/*` 每次請求輸出一個 span，`trace_id` 是回應標頭 `X-Trace-Id` 去掉連字號，期間的日誌共用同一 trace。背景 `run_thread_worker` 有自己的 trace。
+- `/v1/threads/*` 每次請求輸出一個 span，`trace_id` 是回應標頭 `X-Trace-Id` 去掉連字號，期間的日誌共用同一 trace。背景 `Application.run_worker`（含 `operation="turn"` 等五種受管工作）有自己的 trace。
 - `canary_gate` 帶 `thread_id`、`channel_session_id`，並在已知時帶 `case_id`、`event_id`、`owner_epoch`。交易收據提交後的 `conversation_operation` 帶齊六個關聯欄位，`operation_ref` 與語音閘道一致，使用收據識別碼。
 - 輸出一律再經 [logging.py](../../services/ops/logging.py) 白名單，值只接受單一識別碼。憑證、個資、音檔、錄音、逐字稿、提示詞與模型原文以 `[REDACTED]` 取代，未列入的欄位捨棄。路徑上只有標準 UUID 與已知動作會進入 span。
 - 計數只涵蓋本程序，`drain(tenant_id)` 取走一個觀測窗口。多副本須由收集器彙總。`export_failures` 大於零表示觀測有缺口，不可用來證明零流量。INFO 日誌不是耐久稽核。

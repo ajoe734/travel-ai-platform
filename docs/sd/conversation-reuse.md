@@ -4,15 +4,15 @@ FV1-REUSE-DELTA／UCV-01，2026-12-21。基線為 Travel dev `7ef5679842779f15f3
 
 ## 從請求到持久資料
 
-沿 `services/application/__main__.py:create_dev_application` 的注入追查。店別設定才接上 Journey。HTTP 入口為 `services/application/http.py:Application._dispatch`，讀取列表和單筆另走 `_rows → Journey.overview` 和 `_work → trace`。這是離線組合，沒有正式 LINE 或電信入口。
+沿 `services/application/__main__.py:create_dev_application`（現行統一委派 `services/application/threads.py:create_application`）的注入追查。店別設定才接上 Journey。HTTP 入口為 `services/application/http.py:Application._dispatch`，讀取列表和單筆另走 `_rows → Journey.overview` 和 `_work → trace`。這是離線組合，沒有正式 LINE 或電信入口。
 
 |入口與呼叫端|實際寫入、讀取與拒絕條件|接續決策|
 |---|---|---|
 |`/v1/journeys/{work_id}/{action}` → `services/application/journey.py:Journey.__call__` → `channels.py:apply`|同店 RUNNING Work 連 OPEN Case，`FOR UPDATE OF c`。寫入以 actor、dev.journey.action、Idempotency-Key 查 request_hash 與 response_snapshot，同鍵異內容拒絕。伺服器用 `runtime.py:identity` 綁 DIRECT 合成 Subject。text、call、book 先驗 current_view。text、call、end、complain 以 `work_repository.append_work_event` 記 journey.*，correlation_id 為 Case ID。|保留可重播 fixture。正式入口由渠道驗簽後取帳號與主體，不接受訊息自報的身分或同意。|
 |text → `services/conversations/inbound.py:receive_inbound_message`|offline.direct／MOCK，channel_identity_id 作 connector_account_id。校驗 receipt 和雜湊後由 `db/repository/outbox_inbox_repository.py:record_inbound_event` 鎖查，異內容衝突隔離，PROCESSED 重送回 DUPLICATE，RECEIVED 可續。新收件 resolve 後 mark_inbox_processed，外層 apply 要求 continuation。|收件成功不等於已回覆。另存 Thread 事件及渠道 delivery receipt，跨 producer 的相同業務效果仍須共用 operation key。|
 |`services/conversations/durable.py:PersistentIdentityResolver.resolve`，另見 `runtime.require_traveler`|由 Subject 找伺服器提供的 IdentityIds，逐 tenant、link、case、conversation、channel_identity、subject 查最高 revision，須 VERIFIED 且 proof 相符。核 OPEN Case、case_conversation，再投影未取消 order_record 與 work。讀取本身無鎖。append_verified_identity／revoke_identity 先鎖 Case。|保留歷史。UCV-03 補挑戰、時效、撤銷後輸出重驗與錯連拆分。電話、姓名和信箱無法單獨證明同一人。|
-|book／complain／refund|book 在 apply 僅檢身分，回 Journey 走 packages.enqueue 或 FulfillmentService.accept_order，帶入 owner 版次的單品接單與組合分流。complain 經 IntakeAuthority → Complaints.intake，refund 先走 refunds.preview。另有 `services/application/booking.py:command` 的批准流程。|沿用訂單及原付款途徑，不能由語音 tool 另送。Complaint 有獨立結案條件，預覽、Credit 或補償均不證明退款或客訴結案。|
-|POST `/v1/conversations/inbound` → create_dev_application 內 inbound_event → `services/workbench/{service,repository}.py:process_inbound_event` → `services/execution/engine.py:process_inbound_event`|必填 task_id、event_id、source_event_id、producer、outcome、now。執行結果經短交易對帳，HTTP 202 僅代表接受。|保留結果 webhook，遷移命名時維持相容路由。不可在此直接灌入旅客文字或當成第二個訊息消費者。|
+|book／complain／refund|book 在 apply 僅檢身分，回 Journey 走 packages.enqueue 或 FulfillmentService.accept_order，帶入 owner 版次的單品接單與組合分流（現行 `book`／`inquire` 已移出 `channels.apply` 與 `Journey`，統一經 `services/application/booking.py:Booking.intake` → `services/application/journey.py:intake`）。complain 經 IntakeAuthority → Complaints.intake，refund 先走 refunds.preview（現行改為 `services/application/refunds.py:Refunds.preview`）。另有 `services/application/booking.py:command`（現行改為 `services/application/booking.py:Booking.__call__`）的批准流程。|沿用訂單及原付款途徑，不能由語音 tool 另送。Complaint 有獨立結案條件，預覽、Credit 或補償均不證明退款或客訴結案。|
+|POST `/v1/conversations/inbound` → create_dev_application 內 inbound_event（現行經 `create_application` 注入） → `services/workbench/{service,repository}.py:process_inbound_event` → `services/execution/engine.py:process_inbound_event`|必填 task_id、event_id、source_event_id、producer、outcome、now。執行結果經短交易對帳，HTTP 202 僅代表接受。|保留結果 webhook，遷移命名時維持相容路由。不可在此直接灌入旅客文字或當成第二個訊息消費者。|
 
 ### 回覆和執行的競爭點
 
