@@ -86,12 +86,19 @@ def test_quote_covers_required_demand_revision():
         quote(params)
 
 
+def _set_currency(catalog, item, currency, scale_ref):
+    catalog.products[TENANT, item] = replace(catalog.products[TENANT, item],
+                                             currency=currency, scale_ref=scale_ref)
+    price = catalog.readings[TENANT, item, "PRICE"]
+    revision = str(int(price.data["revision"]) + 1)
+    price.data.update(currency=currency, revision=revision)
+    price.ref["source_revision"] = revision
+
+
 def test_separate_currencies_and_alternatives_fail_closed():
     params = inputs()
     catalog = params["catalog"]
-    catalog.products[TENANT, "ride"] = replace(catalog.products[TENANT, "ride"],
-                                               currency="JPY", scale_ref="iso-JPY")
-    catalog.readings[TENANT, "ride", "PRICE"].data["currency"] = "JPY"
+    _set_currency(catalog, "ride", "JPY", "iso-JPY")
     package = quote(params)
     assert package["totals_minor"] == {"TWD": 15000, "JPY": 3600}
     assert package["lines"]["ride"]["detail"]["service_at"] == "2027-03-01T11:00:00+08:00"
@@ -100,6 +107,61 @@ def test_separate_currencies_and_alternatives_fail_closed():
     assert list(alternatives(catalog, TENANT, choices, 1, NOW, END, "transport")) == [package["lines"]["ride"]]
     assert not list(alternatives(catalog, str(uuid4()), choices, 1, NOW, END, "transport"))
     assert not list(alternatives(catalog, TENANT, choices, 1, END, END, "transport"))
+
+
+def _move_jpy_to_ticket(scale_ref):
+    params = inputs()
+    catalog = params["catalog"]
+    _set_currency(catalog, "ride", "JPY", "iso-JPY")
+    first = quote(params)
+    _set_currency(catalog, "ride", "TWD", "iso-TWD")
+    _set_currency(catalog, "pass", "JPY", scale_ref)
+    return first, params
+
+
+def test_reject_mixed_scales_in_one_quote_or_on_the_same_item():
+    params = inputs()
+    catalog = params["catalog"]
+    _set_currency(catalog, "ride", "TWD", "iso-TWD-v2")
+    with pytest.raises(ValueError, match="計量單位|量尺"):
+        quote(params)
+
+    params["requirements"] = {"ride": params["requirements"]["ride"]}
+    first = quote(params)
+    _set_currency(catalog, "ride", "TWD", "iso-TWD-v3")
+    with pytest.raises(ValueError, match="量尺"):
+        quote(params, previous=first)
+
+
+def test_reject_mixed_scales_when_currency_moves_between_items():
+    first, params = _move_jpy_to_ticket("iso-JPY-v2")
+    with pytest.raises(ValueError, match="量尺"):
+        quote(params, previous=first)
+
+
+def test_reject_mixed_scales_when_replaying_historical_quotes():
+    first, params = _move_jpy_to_ticket("iso-JPY-v2")
+    # 模擬舊版已簽發的兩份報價。每版內部的量尺一致，前版雜湊也正確。
+    second = dict(quote(params), revision=2, previous_hash=request_hash(first))
+    rows = {k: dict(status="REQUESTED", revision=1, operation=k) for k in second["lines"]}
+    with pytest.raises(ValueError, match="量尺"):
+        detail(second, rows, NOW, LEAD, previous=first)
+
+
+def test_same_scale_when_currency_moves_between_items():
+    first, params = _move_jpy_to_ticket("iso-JPY")
+    second = quote(params, previous=first)
+    assert first["totals_minor"] == {"TWD": 15000, "JPY": 3600}
+    assert second["totals_minor"] == {"TWD": 17200, "JPY": 1400}
+    rows = {k: dict(status="REQUESTED", revision=1, operation=k) for k in second["lines"]}
+    state = detail(second, rows, NOW, LEAD, previous=first, consent_hash=request_hash(first))[0]
+    assert state.changed == {"pass", "ride"}
+    assert state.delta_minor == {"TWD": 2200, "JPY": -2200}
+    assert state.required_consent.content_hash == request_hash(second)
+    reconsented = detail(second, rows, NOW, LEAD, previous=first, consent_hash=request_hash(second))[0]
+    assert reconsented.changed == {"pass", "ride"}
+    assert reconsented.delta_minor == {"TWD": 2200, "JPY": -2200}
+    assert reconsented.required_consent is None
 
 
 def test_contact_unknown_lookup_hold_and_disruption():

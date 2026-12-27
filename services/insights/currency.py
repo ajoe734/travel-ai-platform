@@ -1,7 +1,9 @@
 """Verified FX conversion and cross-currency comparison for FV1-IMPROVEMENT.
 
 Never sums raw amounts across different currencies or currency scales without
-an explicit, non-expired, unambiguous ``FxRate`` backed by a ``source_ref``.
+an explicit, unambiguous ``FxRate`` backed by a ``source_ref`` and proven
+active at an explicit ``as_of``.  A group whose amounts or orders lack a
+currency or scale blocks the converted total instead of being left out of it.
 Observations in different source timezones are always presented separately.
 """
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import json
 import re
 from typing import Any, Iterable
 
@@ -16,6 +19,7 @@ from services.authorization.temporal import parse_timestamp
 
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _MONETARY_METRICS = frozenset({"refund_adjusted_revenue", "known_cost_contribution"})
+_AMOUNT_FIELDS = ("value", "revenue", "refund", "known_cost", "estimated_cost")
 
 
 @dataclass(frozen=True)
@@ -65,18 +69,22 @@ def _select_active_rates(
     target_currency: str,
     target_scale_ref: str,
     as_of: str | None,
-) -> tuple[dict[tuple[str, str], tuple[FxRate, Decimal]], set[tuple[str, str]]]:
+) -> tuple[dict[tuple[str, str], tuple[FxRate, Decimal]], set[tuple[str, str]], set[tuple[str, str]]]:
+    """Return usable, ambiguous and undatable pairs; without ``as_of`` no rate is usable."""
     cutoff = parse_timestamp(as_of) if as_of is not None else None
     candidates: dict[tuple[str, str], list[tuple[FxRate, Decimal]]] = defaultdict(list)
+    missing_as_of: set[tuple[str, str]] = set()
     for fx in fx_rates:
         multiplier, effective, expires = _validate_fx_rate(fx)
         if (fx.to_currency, fx.to_scale_ref) != (target_currency, target_scale_ref):
             continue
-        if cutoff is not None:
-            if effective > cutoff:
-                continue
-            if expires is not None and cutoff >= expires:
-                continue
+        if cutoff is None:
+            missing_as_of.add((fx.from_currency, fx.from_scale_ref))
+            continue
+        if effective > cutoff:
+            continue
+        if expires is not None and cutoff >= expires:
+            continue
         candidates[(fx.from_currency, fx.from_scale_ref)].append((fx, multiplier))
 
     selected: dict[tuple[str, str], tuple[FxRate, Decimal]] = {}
@@ -86,7 +94,7 @@ def _select_active_rates(
             selected[pair] = items[0]
         else:
             ambiguous.add(pair)
-    return selected, ambiguous
+    return selected, ambiguous, missing_as_of
 
 
 def _native_entry(item: dict[str, Any]) -> dict[str, Any]:
@@ -109,6 +117,20 @@ def _native_entry(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _has_unit(group: dict[str, Any]) -> bool:
+    return all(
+        isinstance(group[key], str) and group[key].strip()
+        for key in ("currency", "currency_scale_ref")
+    )
+
+
+def _has_orders_or_amounts(group: dict[str, Any]) -> bool:
+    """Empty periods and unpriced cost gaps have no amount that needs a unit."""
+    return bool(group["denominator_orders"] or group["population"]) or any(
+        group["numerator"].get(key) is not None for key in _AMOUNT_FIELDS
+    )
+
+
 def summarize_currency_comparison(
     observations: Iterable[dict[str, Any]],
     *,
@@ -120,7 +142,8 @@ def summarize_currency_comparison(
     """Compare Revenue/Profit observations with verified FX basis or keep separate.
 
     Never merges observations from different timezones or different currencies
-    without an explicit, unique, active ``FxRate``.
+    without an explicit, unique ``FxRate`` active at ``as_of``.  Omitting
+    ``as_of`` keeps every pair that needs a rate separate.
     """
     if (target_currency is None) != (target_scale_ref is None):
         raise ValueError("target_currency and target_scale_ref must be provided together")
@@ -133,8 +156,9 @@ def summarize_currency_comparison(
     # Always validate supplied FX rates even when target_currency is omitted.
     active_rates: dict[tuple[str, str], tuple[FxRate, Decimal]] = {}
     ambiguous_global: set[tuple[str, str]] = set()
+    missing_as_of_global: set[tuple[str, str]] = set()
     if target_currency is not None and target_scale_ref is not None:
-        active_rates, ambiguous_global = _select_active_rates(
+        active_rates, ambiguous_global, missing_as_of_global = _select_active_rates(
             rate_list,
             target_currency=target_currency,
             target_scale_ref=target_scale_ref,
@@ -155,19 +179,25 @@ def summarize_currency_comparison(
     buckets: list[dict[str, Any]] = []
     for (metric_key, tz), items in sorted(grouped.items()):
         native_groups = [_native_entry(item) for item in items]
-        native_groups.sort(key=lambda g: (g["currency"] or "", g["currency_scale_ref"] or ""))
+        native_groups.sort(key=lambda g: (
+            g["currency"] or "", g["currency_scale_ref"] or "",
+            json.dumps(g, sort_keys=True, default=str),
+        ))
         missing_fx_pairs: list[dict[str, str]] = []
         ambiguous_fx_pairs: list[dict[str, str]] = []
+        missing_as_of_fx_pairs: list[dict[str, str]] = []
         fx_basis: list[dict[str, Any]] = []
         converted_total: dict[str, Any] | None = None
 
-        non_null_groups = [
-            g for g in native_groups
-            if g["currency"] is not None and g["currency_scale_ref"] is not None
+        unit_groups = [g for g in native_groups if _has_unit(g)]
+        missing_unit_groups = [
+            {key: g[key] for key in (
+                "currency", "currency_scale_ref", "denominator_orders", "covered", "population")}
+            for g in native_groups if not _has_unit(g) and _has_orders_or_amounts(g)
         ]
-        if target_currency is not None and target_scale_ref is not None and non_null_groups:
+        if target_currency is not None and target_scale_ref is not None and unit_groups:
             resolved: list[tuple[dict[str, Any], Decimal]] = []
-            for group in non_null_groups:
+            for group in unit_groups:
                 pair = (group["currency"], group["currency_scale_ref"])
                 if pair == (target_currency, target_scale_ref):
                     resolved.append((group, Decimal("1")))
@@ -183,6 +213,8 @@ def summarize_currency_comparison(
                     })
                 elif pair in ambiguous_global:
                     ambiguous_fx_pairs.append({"currency": pair[0], "currency_scale_ref": pair[1]})
+                elif pair in missing_as_of_global:
+                    missing_as_of_fx_pairs.append({"currency": pair[0], "currency_scale_ref": pair[1]})
                 elif pair in active_rates:
                     fx, multiplier = active_rates[pair]
                     resolved.append((group, multiplier))
@@ -199,9 +231,11 @@ def summarize_currency_comparison(
                 else:
                     missing_fx_pairs.append({"currency": pair[0], "currency_scale_ref": pair[1]})
 
-            if not missing_fx_pairs and not ambiguous_fx_pairs:
+            if not (missing_unit_groups or missing_fx_pairs or ambiguous_fx_pairs or missing_as_of_fx_pairs):
+                # Groups without a unit that reach here hold no order or amount,
+                # but their cost gaps and source failures still qualify the total.
                 missing_costs: Counter[str] = Counter()
-                for group, _ in resolved:
+                for group in native_groups:
                     missing_costs.update(group["missing_costs"])
                 has_missing_value = any(group["value"] is None for group, _ in resolved)
                 if has_missing_value:
@@ -223,7 +257,10 @@ def summarize_currency_comparison(
                     "unrounded_minor_units": unrounded,
                     "fx_basis": fx_basis,
                     "denominator_orders": sum(group["denominator_orders"] for group, _ in resolved),
-                    "partial": any(group["partial"] or group["source_failed"] or group["disconnected"] for group, _ in resolved),
+                    "partial": any(
+                        group["partial"] or group["source_failed"] or group["disconnected"]
+                        for group in native_groups
+                    ),
                     "missing_costs": dict(sorted(missing_costs.items())),
                     "metric_label": (
                         "known_cost_contribution"
@@ -241,6 +278,8 @@ def summarize_currency_comparison(
             "converted_total": converted_total,
             "missing_fx_pairs": missing_fx_pairs,
             "ambiguous_fx_pairs": ambiguous_fx_pairs,
+            "missing_as_of_fx_pairs": missing_as_of_fx_pairs,
+            "missing_unit_groups": missing_unit_groups,
         })
 
     return {
