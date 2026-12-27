@@ -617,6 +617,50 @@ def test_entry_point_notation_selects_the_module(repo, name, changed):
 
 
 HELPER = "VALUE = {}\nif __name__ == '__main__':\n    assert VALUE == 1\n"
+READS = """import os, subprocess
+from dataclasses import dataclass
+from typing import NamedTuple
+
+def read(path):
+    return open(path).read()
+
+def both(folder, name):
+    return open(f"{folder}/{name}.md").read()
+
+def rest(*args, **words):
+    return read(*args, **words)
+
+def lines(path):
+    yield read(path)
+
+def guide():
+    return os.environ["GUIDE"]
+
+def execute(command, cwd=None):
+    subprocess.run(command, cwd=cwd, shell=isinstance(command, str), check=True)
+
+class Reader:
+    def __init__(self, path):
+        self.path = path
+
+    @property
+    def text(self):
+        return read(self.path)
+
+@dataclass
+class Record:
+    path: str
+
+    def text(self):
+        return read(self.path)
+
+class Pair(NamedTuple):
+    name: str
+    path: str
+
+DEFAULT = os.environ.get("GUIDE", "")
+TABLE = {"read": read}
+"""
 HIDDEN = {}  # {寫法: (編號, 變更檔)}，由 hidden_cases 登記
 
 
@@ -641,6 +685,12 @@ def hidden(tmp_path_factory):
     repo.write("lister.py", "def every(module):\n    return [value() for name, value in vars(module).items() if name[:5] == 'test_']\n")
     repo.write("scripts/module.sh", 'python3 -m "$1"\n')
     repo.write("scripts/code.sh", """python3 -c "assert __import__('hel' + 'per').VALUE == 1"\n""")
+    repo.write("deploy/guides.txt", "docs/guide.md\n")
+    repo.write("reads.py", READS)
+    repo.write("scripts/show.py", "import argparse\nparser = argparse.ArgumentParser()\nparser.add_argument('file')\n"
+                                  "assert open(parser.parse_args().file).read() == '說明\\n'\n")
+    repo.write("scripts/grep.sh", 'grep -q 說明 "$FOLDER/$FILE"\n')
+    repo.write("scripts/walk.sh", "grep -rq --include='*.md' 說明 .\n")
     repo.write("packer.py", "def pack(archive, name):\n    archive.add(name)\n")
     repo.write("tests/test_util.py", "def test_late():\n    import helper\n    assert helper.VALUE == 1\n")
     paths = {body: f"tests/test_hidden_{number}.py" for body, (number, _) in HIDDEN.items()}
@@ -653,7 +703,8 @@ def hidden(tmp_path_factory):
             [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-v", "--tb=short", *paths.values()],
             cwd=repo.root, capture_output=True, text=True,
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "MODULE": "helper", "CASE": "test_late", "FOLDER": "docs", "FILE": "guide.md",
-                 "CODE": "import helper; assert helper.VALUE == 1"})
+                 "CODE": "import helper; assert helper.VALUE == 1", "EXPR": "__import__('helper').VALUE",
+                 "GUIDE": "docs/guide.md", "GUIDES": "docs/guide.md\n", "CONFIG": '{"file": "docs/guide.md"}', "GET": "read"})
         wrong = [body for body, path in paths.items() if f"{path}::test_hidden {word}" not in result.stdout]
         assert not wrong, f"不是 {word}：{wrong}\n{result.stdout[-6000:]}{result.stderr[-2000:]}"
 
@@ -900,6 +951,262 @@ def test_directory_given_to_a_program_selects_the_reader(hidden, body):
     assert hidden[body]
 
 
+SAYS = ' == "說明\\n"'
+
+
+@hidden_cases("docs/guide.md", [body.replace("SAYS", SAYS) for body in [
+    'assert Path(os.environ["FOLDER"], os.environ["FILE"]).read_text()SAYS',
+    'assert open(os.path.join(os.environ["FOLDER"], os.environ["FILE"])).read()SAYS',
+    'assert (Path.cwd() / os.environ["FOLDER"] / os.environ["FILE"]).read_text()SAYS',
+    'name = os.getenv("GUIDE"); assert open(name).read()SAYS',
+    'from os import environ as env; assert open(env.get("GUIDE")).read()SAYS',
+    'env = dict(os.environ); assert open(env["GUIDE"]).read()SAYS',
+    'c = {"file": os.environ["GUIDE"]}; assert open(c["file"]).read()SAYS',
+    'c = {}; c.setdefault("a", {})["b"] = os.environ["GUIDE"]; assert open(c["a"]["b"]).read()SAYS',
+    'c = {os.environ["GUIDE"]: 1}; assert [open(name).read() for name in c][0]SAYS',
+    'names = []; names.append(os.environ["GUIDE"]); assert open(names[0]).read()SAYS',
+    'import json; assert open(json.loads(os.environ["CONFIG"])["file"]).read()SAYS',
+    'assert open(open("deploy/guides.txt").read().strip()).read()SAYS',
+    'assert [open(line.strip()).read() for line in open("deploy/guides.txt")][0]SAYS',
+    'assert open(subprocess.check_output(["printenv", "GUIDE"], text=True).strip()).read()SAYS',
+    'assert open(os.path.expandvars("$FOLDER/$FILE")).read()SAYS',
+    'assert list(map(open, [os.environ["GUIDE"]]))[0].read()SAYS',
+    'show = open; assert show(os.environ["GUIDE"]).read()SAYS',
+    'assert Path.read_text(Path(os.environ["GUIDE"]))SAYS',
+    'text = Path(os.environ["GUIDE"]).read_text; assert text()SAYS',
+    'assert getattr(Path(os.environ["GUIDE"]), "read_text")()SAYS',
+    'assert Path(os.environ["GUIDE"]).stat().st_size == 7',
+    'assert os.path.getsize(os.environ["GUIDE"]) == 7',
+    'import linecache; assert linecache.getline(os.environ["GUIDE"], 1)SAYS',
+    'import shutil, tempfile; assert open(shutil.copy(os.environ["GUIDE"], tempfile.mkdtemp())).read()SAYS',
+    'subprocess.run(["grep", "-q", "說明", os.environ["GUIDE"]], check=True)',
+    'run = subprocess.run; run(["grep", "-q", "說明", os.environ["GUIDE"]], check=True)',
+    'subprocess.run(\'grep -q 說明 "$FOLDER/$FILE"\', shell=True, check=True)',
+    'subprocess.run(["xargs", "grep", "-q", "說明"], input=os.environ["GUIDES"], text=True, check=True)',
+    'subprocess.run([sys.executable, "scripts/show.py", os.environ["GUIDE"]], check=True)',
+    'subprocess.run(["sh", "scripts/grep.sh"], check=True)',
+]])
+def test_file_named_by_outside_data_selects_the_reader(hidden, body):
+    assert hidden[body]
+
+
+@hidden_cases("docs/guide.md", [body.replace("SAYS", SAYS) for body in [
+    'assert all(Path(f"{folder}/{stem}.md").read_text()SAYS for folder, stem in [("docs", "guide")])',
+    'assert all(open(f"{folder}/{stem}.md").read()SAYS for folder, stem in [("docs", "guide")])',
+    'assert all(open("%s/%s.md" % pair).read()SAYS for pair in [("docs", "guide")])',
+    'assert all(open("{}/{}.md".format(*pair)).read()SAYS for pair in [("docs", "guide")])',
+    'assert all(open(folder + "/" + stem + ".md").read()SAYS for folder, stem in [("docs", "guide")])',
+    'assert all(open("/".join([folder, stem + ".md"])).read()SAYS for folder, stem in [("docs", "guide")])',
+    'assert all((Path(folder) / (stem + ".md")).read_text()SAYS for folder, stem in [("docs", "guide")])',
+    'assert all(Path(folder, stem).with_suffix(".md").read_text()SAYS for folder, stem in [("docs", "guide")])',
+    'assert all(open(name[::-1]).read()SAYS for name in ["dm.ediug/scod"])',
+    'import base64; assert open(base64.b64decode("ZG9jcy9ndWlkZS5tZA==")).read()SAYS',
+    'assert all(open(name.replace("x", "g")).read()SAYS for name in ["docs/xuide.md"])',
+]])
+def test_file_name_put_together_from_parts_selects_the_reader(hidden, body):
+    assert hidden[body]
+
+
+@hidden_cases("docs/guide.md", [body.replace("SAYS", SAYS) for body in [
+    'import reads; assert reads.read(os.environ["GUIDE"])SAYS',
+    'import reads; assert reads.both("docs", "guide")SAYS',
+    'import reads; assert reads.rest(os.environ["GUIDE"])SAYS',
+    'import reads; assert reads.rest(path=os.environ["GUIDE"])SAYS',
+    'import reads; assert next(reads.lines(os.environ["GUIDE"]))SAYS',
+    'import reads; assert open(reads.guide()).read()SAYS',
+    'import reads; assert open(reads.DEFAULT).read()SAYS',
+    'from reads import DEFAULT; assert open(DEFAULT).read()SAYS',
+    'import reads; assert reads.Reader(os.environ["GUIDE"]).textSAYS',
+    'import reads; r = reads.Reader(None); r.path = os.environ["GUIDE"]; assert r.textSAYS',
+    'import reads; assert reads.Record(os.environ["GUIDE"]).text()SAYS',
+    'import reads; assert open(reads.Pair("x", os.environ["GUIDE"]).path).read()SAYS',
+    'import reads; assert reads.TABLE["read"](os.environ["GUIDE"])SAYS',
+    'import reads; assert getattr(reads, "read")(os.environ["GUIDE"])SAYS',
+    'import reads; assert getattr(reads, os.environ["GET"])(os.environ["GUIDE"])SAYS',
+    'import reads; assert list(map(reads.read, [os.environ["GUIDE"]]))[0]SAYS',
+    'from functools import partial; import reads; assert partial(reads.read, os.environ["GUIDE"])()SAYS',
+    'assert (lambda path: open(path).read())(os.environ["GUIDE"])SAYS',
+    'assert [read(os.environ["GUIDE"]) for read in (lambda path: open(path).read(),)][0]SAYS',
+    'from types import SimpleNamespace; n = SimpleNamespace(path=os.environ["GUIDE"]); assert open(n.path).read()SAYS',
+    'import reads; reads.execute(["find", ".", "-name", "guide.md", "-size", "+8c", "-exec", "false", "{}", "+"])',
+    """import reads; reads.execute("grep -rq --include='*.md' 說明 .")""",
+]])
+def test_location_handed_to_another_function_selects_the_reader(hidden, body):
+    assert hidden[body]
+
+
+@hidden_cases("docs/guide.md", [
+    'assert not subprocess.check_output(["find", ".", "-name", "*.md", "-size", "13c"])',
+    'assert not subprocess.check_output(["find", "-name", "*.md", "-size", "13c"])',
+    'assert not subprocess.check_output("find . -name \'*.md\' -size 13c", shell=True)',
+    'assert not subprocess.check_output("find . -name *.md -size 13c".split())',
+    'assert not subprocess.check_output(["find", str(Path(__file__).parents[1]), "-name", "*.md", "-size", "13c"])',
+    'assert not subprocess.check_output(["find", os.getcwd(), "-name", "*.md", "-size", "13c"])',
+    'assert not subprocess.check_output(["find", ".", "-name", "*.md", "-size", "13c"], cwd=None)',
+    'assert not subprocess.check_output(["find", ".", "-name", "*.md", "-size", "13c"], cwd=Path(__file__).parents[1])',
+    'cmd = ["find"]; cmd.append("."); cmd += ["-name", "*.md", "-size", "13c"]; assert not subprocess.check_output(cmd)',
+    'assert not subprocess.check_output(["env", "LC_ALL=C", "find", ".", "-name", "*.md", "-size", "13c"])',
+    'assert not subprocess.check_output(["sh", "-c", "find . -name \'*.md\' -size 13c"])',
+    "subprocess.run(\"grep -rq --include='*.md' 說明 .\", shell=True, check=True)",
+    "subprocess.run(\"grep -rq --include='*.md' 說明\", shell=True, check=True)",
+    'subprocess.run(["grep", "-rq", "--include=*.md", "說明"], check=True)',
+    'subprocess.run("grep -q 說明 */guide.md", shell=True, check=True)',
+    'assert os.system("cat */guide.md | grep -q 說明") == 0',
+    'subprocess.run(["sh", "scripts/walk.sh"], check=True)',
+])
+def test_program_walking_from_the_root_is_always_selected(hidden, body):
+    assert hidden[body][-1].startswith("每次都選：")
+
+
+@hidden_cases("helper.py", ['p = os.environ["MODULE"] + ".py"; ' + body for body in [
+    'import runpy; assert runpy.run_path(p)["VALUE"] == 1',
+    'from runpy import run_path as run; assert run(p)["VALUE"] == 1',
+    'import importlib.util as u; s = u.spec_from_file_location("t", p); m = u.module_from_spec(s); s.loader.exec_module(m); assert m.VALUE == 1',
+    'from importlib.machinery import SourceFileLoader; assert SourceFileLoader("t", p).load_module().VALUE == 1',
+    'subprocess.run([sys.executable, p], check=True)',
+    'subprocess.run([sys.executable, "-B", p], check=True)',
+    'subprocess.run(["python3", p], check=True)',
+    'subprocess.run(f"{sys.executable} {p}", shell=True, check=True)',
+    'subprocess.run(\'python3 "$MODULE.py"\', shell=True, check=True)',
+]] + ['import runpy; assert all(runpy.run_path(f"{name}.py")["VALUE"] == 1 for name in ("helper",))'])
+def test_script_found_by_an_unresolved_path_selects_the_caller(hidden, body):
+    assert hidden[body]
+
+
+@hidden_cases("helper.py", [
+    'import builtins as b; b.exec(os.environ["CODE"])',
+    'import builtins as b; assert b.eval(os.environ["EXPR"]) == 1',
+    'from builtins import exec as run; run(os.environ["CODE"])',
+    'import builtins as b; run = b.exec; run(os.environ["CODE"])',
+    'import builtins as b; c = b; c.exec(os.environ["CODE"])',
+    'b = __import__("builtins"); b.exec(os.environ["CODE"])',
+    'b = sys.modules["builtins"]; assert b.eval(os.environ["EXPR"]) == 1',
+    'import builtins as b; getattr(b, "ex" + "ec")(os.environ["CODE"])',
+    'import builtins as b; vars(b)["exec"](os.environ["CODE"])',
+    'import builtins as b; assert b.__import__(os.environ["MODULE"]).VALUE == 1',
+])
+def test_code_run_through_a_renamed_builtins_module_selects_the_caller(hidden, body):
+    assert hidden[body]
+
+
+@pytest.mark.parametrize("body", [
+    'subprocess.run(["find", "docs", "-name", "*.md"], check=True)',
+    'subprocess.run(["find", Path(__file__).parents[1] / "docs"], check=True)',
+    'subprocess.run(["find", "."], cwd=Path(__file__).parents[1] / "docs", check=True)',
+    'subprocess.run("grep -rq --include=\'*.md\' 說明 docs", shell=True, check=True)',
+    'subprocess.run("cat docs/*.md", shell=True, check=True)',
+    'subprocess.run(["sh", "-c", "find docs"], check=True)',
+    'assert [Path("docs", f"{name}.md").read_text() for name in ("guide",)]',
+    'assert [open(name).read() for name in ("docs/guide.md", "docs/收據.md")]',
+    'assert [path.read_text() for path in sorted(Path("docs").glob("*.md"))]',
+    'c = {"token": os.environ.get("TOKEN"), "file": "docs/guide.md"}; assert open(c["file"]).read()',
+    'import json; assert open(json.load(open("deploy/index.json"))["file"]).read()',
+    'import reads; assert reads.read("docs/guide.md")',
+    'import reads; reads.execute(["cat", "docs/guide.md"])',
+])
+def test_location_that_can_be_resolved_selects_only_for_that_location(repo, body):
+    repo.write("deploy/index.json", '{"file": "docs/guide.md"}\n')
+    repo.write("reads.py", READS.replace('os.environ["GUIDE"]', '"docs/guide.md"').replace('os.environ.get("GUIDE", "")', '""'))
+    reader(repo, body)
+    assert "test_reader.py" in repo.chosen("docs/guide.md")
+    repo.base = repo.commit()
+    assert repo.chosen("AGENTS.md") == set()
+
+
+@pytest.mark.parametrize("body", [
+    'subprocess.run(["find", "."], cwd=tempfile.mkdtemp(), check=True)',
+    'folder = tempfile.mkdtemp(); subprocess.run("ls; cat *.md", shell=True, cwd=folder)',
+    'folder = Path(tempfile.mkdtemp()); assert not [p for a, b in [("docs", "guide")] if (p := folder / f"{a}/{b}.md").exists()]',
+    'folder = tempfile.mkdtemp(); assert not [name for name in ("guide",) if os.path.exists(f"{folder}/{name}.md")]',
+    'import store; assert store.load(Path(tempfile.mkdtemp()), "a") is None',
+    'path = Path(tempfile.mkdtemp()) / "m.json"; path.write_text("{}"); subprocess.run([sys.executable, "scripts/check.py", str(path)], check=True)',
+    'subprocess.run(["git", "commit", "-m", os.environ.get("CASE", "")])',
+    'subprocess.run([sys.executable, "scripts/tool.py"], env={**os.environ, "A": "1"}, check=True)',
+    'subprocess.run([sys.executable, "scripts/tool.py", "--port", os.environ.get("PORT", "1")], check=True)',
+    'assert int(os.environ.get("PORT", "1")) and "find the file ." != "cat"',
+])
+def test_temporary_location_or_unrelated_outside_data_is_not_always_selected(repo, body):
+    """讀檔位置證明得出在暫存目錄，或環境變數沒有用來找檔案時，不必每次都選。"""
+    repo.write("store.py", "def load(folder, name):\n    path = folder / f'{name}.json'\n    return path.read_text() if path.exists() else None\n")
+    repo.write("scripts/check.py", "import argparse\nfrom pathlib import Path\nparser = argparse.ArgumentParser()\n"
+               "parser.add_argument('manifest', type=Path)\nargs = parser.parse_args()\nassert args.manifest.read_text()\n"
+               "for name in ('x',):\n    assert not (args.manifest.parent / f'{name}.json').exists()\n")
+    reader(repo, "import tempfile; " + body)
+    assert repo.chosen("AGENTS.md") == set()
+
+
+@pytest.mark.parametrize("path, text", [
+    ("clients/read.mjs", "import fs from 'node:fs';\nfs.readFileSync(process.env.FILE);\n"),
+    ("clients/read.mjs", "import fs from 'node:fs';\nfs.readFileSync(`${process.env.FOLDER}/${process.env.FILE}`);\n"),
+    ("clients/read.mjs", "const name = process.env.MODULE;\nawait import(name);\n"),
+    ("clients/read.mjs", "import { spawn } from 'node:child_process';\nspawn('find', ['.']);\n"),
+    ("scripts/read.sh", "cat $FILE\n"),
+    ("scripts/read.sh", "for path in *.md; do cat $path; done\n"),
+    ("scripts/read.sh", "tar cf - . | wc -c\n"),
+])
+def test_unresolved_location_in_another_language_is_always_selected(repo, path, text):
+    repo.write(path, text)
+    reader(repo, f'subprocess.run(["node", "{path}"], check=True)')
+    assert repo.chosen("docs/guide.md") == {"test_reader.py"}
+
+
+def test_origin_that_takes_too_long_to_trace_is_always_selected(repo, monkeypatch):
+    reader(repo, 'show = lambda path: open(path).read(); assert show("docs/guide.md")')
+    assert repo.chosen("AGENTS.md") == set()
+    monkeypatch.setattr(ci, "TRACE_LIMIT", 1)
+    assert "追蹤不完" in repo.plan()["tests"]["tests/test_reader.py"][-1]
+
+
+SHADOW = {"loader.py": "VALUE = 99\n", "scripts/loader.py": "import deep\nVALUE = 1\n", "scripts/deep.py": "VALUE = 1\n",
+          "scripts/calendar.py": "VALUE = 1\n", "adds_path.py": "import sys\nsys.path.insert(0, 'scripts')\n",
+          "middle.py": "import loader\n"}
+
+
+def shadowed(repo, body):
+    for path, text in SHADOW.items():
+        repo.write(path, text)
+    repo.write("tests/test_direct.py", "from scripts import calendar, loader\n\ndef test_direct():\n    assert isinstance(loader.VALUE, int)\n")
+    reader(repo, body)
+
+
+@pytest.mark.parametrize("body, changed", [
+    ('sys.path.insert(0, "scripts"); import loader; assert loader.VALUE == 1', "scripts/loader.py"),
+    ('sys.path.insert(0, "scripts"); import loader; assert loader.VALUE == 1', "scripts/deep.py"),
+    ('sys.path.insert(0, "scripts"); import loader; assert loader.VALUE == 1', "loader.py"),
+    ('sys.path.insert(0, "scripts"); import calendar; assert calendar', "scripts/calendar.py"),
+    ('sys.path.insert(0, "scripts"); import middle', "scripts/loader.py"),
+    ('sys.path.insert(0, "scripts"); assert importlib.import_module("loader")', "scripts/loader.py"),
+    ('sys.path.insert(0, os.environ["FOLDER"]); import loader', "scripts/loader.py"),
+    ('sys.path[:0] = ["scripts"]; import loader', "scripts/loader.py"),
+    ('sys.path = ["scripts", *sys.path]; import loader', "scripts/loader.py"),
+    ('sys.path.extend(["scripts"]); import loader', "scripts/loader.py"),
+    ('path = sys.path; path.insert(0, "scripts"); import loader', "scripts/loader.py"),
+    ('import sys as s; s.path.insert(0, "scripts"); import loader', "scripts/loader.py"),
+    ('from sys import path; path.insert(0, "scripts"); import loader', "scripts/loader.py"),
+    ('getattr(sys, "path").insert(0, "scripts"); import loader', "scripts/loader.py"),
+    ('import site; site.addsitedir("scripts"); import loader', "scripts/loader.py"),
+    ('import adds_path; import loader', "scripts/loader.py"),
+    ('subprocess.run([sys.executable, "-c", "import loader"], cwd="scripts", check=True)', "scripts/deep.py"),
+    ('subprocess.run([sys.executable, "-m", "loader"], cwd="scripts", check=True)', "scripts/deep.py"),
+    ('os.chdir("scripts"); subprocess.run([sys.executable, "-c", "import loader"], check=True)', "scripts/deep.py"),
+    ('subprocess.run([sys.executable, "-c", "import loader"], env={**os.environ, "PYTHONPATH": "scripts"}, check=True)', "scripts/deep.py"),
+])
+def test_module_with_the_same_name_in_another_directory_selects_the_reader(repo, body, changed):
+    """執行期改了 sys.path 時，根目錄的同名模組不能遮住真正載入的檔案。"""
+    shadowed(repo, body)
+    assert "test_reader.py" in repo.chosen(changed)
+
+
+@pytest.mark.parametrize("body", [
+    'import loader; assert loader.VALUE == 99',
+    'sys.path.insert(0, str(Path(__file__).parents[1])); import loader; assert loader.VALUE == 99',
+    'sys.path.insert(0, "docs"); import loader; assert loader.VALUE == 99',
+])
+def test_module_with_the_same_name_that_cannot_be_loaded_is_left_out(repo, body):
+    shadowed(repo, body)
+    assert repo.chosen("scripts/loader.py") == {"test_direct.py"}
+
+
 @pytest.mark.parametrize("body", [
     'seen = set(); [seen.add(name) for name in sys.argv]; add = seen.add; add(1)',
     'import re; assert re.compile("x") and "evaluate (x) from the list"',
@@ -999,6 +1306,57 @@ def test_run_executes_only_the_selection_and_keeps_the_exit_code(repo):
     repo.write("tests/late_test.py", "def test_late():\n    assert False\n")
     repo.commit()
     assert run_cli(repo, "--run", "-q").returncode == 1
+
+
+OLD, NEW = "說明\n", "changed text\n"
+READ = 'assert {} == "說明\\n"'
+
+
+@pytest.mark.parametrize("changed, text, bodies", [
+    ("docs/guide.md", NEW, [
+        READ.format('Path(os.environ["FOLDER"], os.environ["FILE"]).read_text()'),
+        READ.format('open(os.path.join(os.environ["FOLDER"], os.environ["FILE"])).read()'),
+        'assert all(Path(f"{folder}/{stem}.md").read_text() == "說明\\n" for folder, stem in [("docs", "guide")])',
+        'assert all(open(f"{folder}/{stem}.md").read() == "說明\\n" for folder, stem in [("docs", "guide")])',
+        'assert not subprocess.check_output(["find", ".", "-name", "*.md", "-size", "13c"])',
+        "subprocess.run(\"grep -rq --include='*.md' 說明 .\", shell=True, check=True)"]),
+    ("helper.py", HELPER.format(222), [
+        'import runpy; assert runpy.run_path(os.environ["MODULE"] + ".py")["VALUE"] == 1',
+        'import importlib.util as u; s = u.spec_from_file_location("t", os.environ["MODULE"] + ".py"); '
+        'm = u.module_from_spec(s); s.loader.exec_module(m); assert m.VALUE == 1',
+        'subprocess.run([sys.executable, os.environ["MODULE"] + ".py"], check=True)',
+        'import builtins as b; b.exec(os.environ["CODE"])',
+        'import builtins as b; assert b.eval(os.environ["EXPR"]) == 1']),
+    ("scripts/loader.py", "VALUE = 222\n", ['sys.path.insert(0, "scripts"); import loader; assert loader.VALUE == 1']),
+], ids=["unresolved-read", "unresolved-script", "shadowed-module"])
+def test_quick_run_fails_on_everything_the_full_run_fails_on(repo, monkeypatch, changed, text, bodies):
+    """同一個變更下，快速檢查與完整非資料庫測試都實際執行一次，失敗的測試檔必須相同。"""
+    for name, value in {"FOLDER": "docs", "FILE": "guide.md", "MODULE": "helper", "EXPR": "__import__('helper').VALUE",
+                        "CODE": "import helper; assert helper.VALUE == 1", "PYTHONDONTWRITEBYTECODE": "1"}.items():
+        monkeypatch.setenv(name, value)
+    repo.write("helper.py", HELPER.format(1))
+    repo.write("loader.py", "VALUE = 99\n")
+    repo.write("scripts/loader.py", "VALUE = 1\n")
+    repo.write("tests/test_direct.py", "import helper\nfrom scripts import loader\n\ndef test_direct():\n"
+                                       "    assert isinstance(helper.VALUE + loader.VALUE, int)\n")
+    for number, body in enumerate(bodies):
+        repo.write(f"tests/test_reader{number}.py", "import os, subprocess, sys\nfrom pathlib import Path\n\n"
+                                                    f"def test_reader():\n    {body}\n")
+    repo.base = repo.commit()
+    options = ["-p", "no:cacheprovider", "-q", "--tb=no", "-rf"]
+
+    def failed(result):
+        return {line.split()[1].split("::")[0] for line in result.stdout.splitlines() if line.startswith("FAILED ")}
+
+    def full():
+        return subprocess.run([sys.executable, "-m", "pytest", *ci.FULL_ARGS, *options], cwd=repo.root, capture_output=True, text=True)
+
+    assert full().returncode == 0
+    repo.write(changed, text)
+    repo.commit()
+    complete, quick = full(), run_cli(repo, "--run", *options)
+    assert failed(complete) == {f"tests/test_reader{number}.py" for number in range(len(bodies))}, complete.stdout
+    assert quick.returncode == complete.returncode == 1 and failed(quick) == failed(complete), quick.stdout + quick.stderr
 
 
 def test_run_falls_back_to_the_full_command(repo):
@@ -1131,3 +1489,10 @@ def test_reviewed_text_reference_is_still_selected_but_not_imported(current, sou
     """已人工確認只當文字解析的檔案：本身有變更仍要選到。引用者若改成 import，就不再是文字引用。"""
     module = current.load(source)
     assert path in module.reads and path not in module.edges
+
+
+@pytest.mark.parametrize("path, value", sorted(ci.LIMITED_ARGUMENTS))
+def test_reviewed_argument_still_exists(current, path, value):
+    """已人工確認只能是固定選項的參數若改名或移除，清單也要跟著刪。"""
+    assert path in current.known
+    assert any(ast.unparse(node) == value for node in ast.walk(ast.parse(current.text(path))) if isinstance(node, ast.Subscript))
