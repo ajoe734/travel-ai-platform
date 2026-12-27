@@ -589,7 +589,9 @@ def test_failed_complaint_refund_still_waits_for_result_delivery(conn, tenant_a,
             complaints.transition(conn, **close)
         delivery_receipt(conn, result["id"], dict(key=target["key"], tenant_id=tenant_a,
             evidence="channel", verified=True, state="DELIVERED"))
-        assert service.progress(conn, actor=source.actor, action=result["id"])["complete"] is True
+        progress = service.progress(conn, actor=source.actor, action=result["id"])
+        assert progress["state"] == "FAILED" and progress["delivery"] == "DELIVERED"
+        assert progress["complete"] is False
         assert complaints.transition(conn, **close) == 3
         assert complaints.transition(conn, **base, operation="REOPEN", expected_revision=3,
             reason="旅客補件", evidence="新憑證", request_id=uid(), unresolved_items=["複查"], due_at=due) == 4
