@@ -271,12 +271,41 @@ worker 送出前都使用這個函式。
 - **資格到期。** 取得授權鎖之後與投影最後都重新核對資格。資料庫的據點限制拒絕寫入時，`member_tx` 重新開啟交易核對：
   資格已失效為 403，資格仍在就照原樣拋出，不會蓋掉資料庫授權設定錯誤。
 
+修正版在本機只跑過不需資料庫與瀏覽器的測試。資料庫與瀏覽器的結果以交審候選為準，列在
+[PR #544](https://github.com/ajoe734/travel-ai-platform/pull/544)，寫入本節時尚未執行。
+
+| 退修項目 | 測試 | 基準 | 修正版應有的結果 |
+| --- | --- | --- | --- |
+| 1. 開卡後報價換版 | `test_card_opened_before_the_quote_was_reissued_keeps_the_consented_quote` 6 筆：內容相同、金額、工作、內容、旅客、類型 | 4 筆失敗。金額顯示成未同意的那一版，工作與旅客不同時為 403，內容不同時為 `KeyError`。內容相同與類型不同時通過 | 舊卡 409，重讀為 `CHANGED`，金額與內容仍是旅客同意的那一版，沒有確認也沒有寫入。另一筆退款照常完成 |
+| 1. 報價改指同案另一筆訂位 | `test_quote_moved_to_another_booking_does_not_block_that_booking` | 失敗，403 | 原訂位為 `CHANGED`、409，另一筆照常核准 |
+| 1. 旅客同意的那一版無法核對 | `test_unverifiable_quote_is_named_without_blocking_the_rest` 3 筆：內容、改寫、缺少確認紀錄 | 3 筆失敗。內容不同時為 `KeyError`，另兩筆只說已變更 | 送出與重讀都是 409 並說明無法核對。清單計入 `unavailable`，另一筆照常完成 |
+| 1. 真正的越權 | `test_quote_consented_by_someone_else_is_still_refused` | 通過 | 仍是 403 |
+| 2. 已處理的決策不屬於原內容 | `test_decided_refund_of_another_version_is_not_shown_as_the_original` 8 筆、`test_approved_booking_of_another_version_is_not_shown_as_the_original` 4 筆 | 12 筆都失敗，顯示不屬於原內容的決定與決定人 | `CHANGED`，沒有選項、所選項目、決定人與確認。舊卡 409，旅客不能接續，沒有退款或派送 |
+| 2 的畫面與 1 的畫面 | STATE-01：第二版另外取得同意後重讀，以及訂位報價換成不同金額 | 三種瀏覽器都失敗，仍顯示「已同意」。停在這一步，報價換版的一輪沒有執行到 | 顯示「內容已變更」，沒有決定內容與下一步，金額仍是 3600 |
+| 3. 等鎖期間資格到期 | `test_membership_expiring_while_waiting_for_a_lock_is_refused` 13 筆，退款與訂位分別等預算、案件、決策列與授權鎖 | 13 筆都失敗。6 筆 `TypeError`，3 筆 `InsufficientPrivilege`，4 筆 404 | 403，回應不含受限內容，沒有確認或決定寫入。恢復資格後同一張卡仍可決定 |
+
+`test_database_refusal_is_a_lost_membership_only_when_it_is_gone` 是修正時加入的單元案例，基準沒有。
+
+| 執行 | 基準 `304e917f` |
+| --- | --- |
+| Repository validation | [52069677373](https://github.com/ajoe734/travel-ai-platform/actions/runs/52069677373)，失敗 |
+| 資料庫測試 | 通過 1625、失敗 33 |
+| 其他 pytest | 通過 7807、失敗 17 |
+| 瀏覽器 | [52069677385](https://github.com/ajoe734/travel-ai-platform/actions/runs/52069677385)，失敗 |
+| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 |
+| 正式 API 102 筆 | 通過 99、失敗 3、略過 0 |
+| 實際檢出的合併版 | `0b1fee75d135fef1e9f20857483094f3bd0f820c`，由 `304e917f` 與 dev `80612611` 合併 |
+
+- 資料庫的 33 筆失敗就是上表各列的合計，沒有其他失敗。
+- 其他 pytest 的 17 筆不算行為重現。16 筆是單元案例使用了基準沒有的參數。1 筆是 `workbench_decisions` 的案例數由 12 增為 14，
+  基準的登記數還沒更新。
+
 ### 驗收對照
 
 | 驗收項 | 證據 | 結果 |
 | --- | --- | --- |
 | 手機寬度看原因與證據摘要，完成兩種決定，附修正前後 | RWD-320、RWD-390、TOUCH-FLOW、FLOW-01 與上列各表 | 通過 |
-| 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_refund_decision_must_still_belong_to_the_preview`、`test_refund_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_booking_decision_must_still_belong_to_the_confirmed_quote`、`test_booking_needs_the_original_traveler_consent`、`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_unusable_recorded_revision_requires_new_quote`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide`、`test_one_mismatched_version_leaves_the_rest_of_the_list_usable`、`test_store_role_limits_who_decides_not_what_is_shown`、`test_revoked_traveler_identity_is_shown_as_changed` | 通過 |
+| 綁定版本，過期、撤權或內容變更時拒絕 | STATE-01、REVOKE-WRITE、REVOKE-READ、NEG-03、NEG-04。`test_expired_or_changed_content_is_refused_and_shown`、`test_refund_decision_must_still_belong_to_the_preview`、`test_refund_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_booking_decision_must_still_belong_to_the_confirmed_quote`、`test_booking_needs_the_original_traveler_consent`、`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused`、`test_unusable_recorded_revision_requires_new_quote`、`test_wrong_binding_or_confirmation_is_refused`、`test_revoked_or_unauthorized_actor_cannot_decide`、`test_one_mismatched_version_leaves_the_rest_of_the_list_usable`、`test_store_role_limits_who_decides_not_what_is_shown`、`test_revoked_traveler_identity_is_shown_as_changed` | 通過。第五次退修的案例見該節，結果列在 PR |
 | 重複送出只受理一次 | TOUCH-FLOW、CUT-REPLY、NEG-01、NEG-05。`test_parallel_submissions_accept_only_one`、`test_decision_is_recorded_once_and_replay_returns_the_same_receipt` | 通過 |
 | 鍵盤、縮放與無音訊，三種瀏覽器 | KB-01、ZOOM-100、200、400、AUDIO-03 | 通過 |
 | 沿用既有核准流程 | 上節。`test_approved_refund_still_needs_the_traveler_and_runs_once`、`test_withdrawn_authority_stops_the_refund_after_traveler_consent`、`test_automatic_refund_keeps_the_original_flow` | 通過 |
