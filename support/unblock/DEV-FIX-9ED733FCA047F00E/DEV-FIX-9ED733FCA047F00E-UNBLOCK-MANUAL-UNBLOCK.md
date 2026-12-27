@@ -1,66 +1,76 @@
-# DEV-FIX-9ED733FCA047F00E unblock diagnosis
+# DEV-FIX-9ED733FCA047F00E 解阻診斷
 
-Date: 2026-12-28
+日期：2026-12-28
 
-## Result
+## 結論與修正邊界
 
-The dependency-ready parent remains blocked by a real hosted CI failure, not by
-the cancelled-run reconciliation defect that its candidate repairs.
+父卡 `DEV-FIX-9ED733FCA047F00E` 必須維持 `blocked`：它遇到實際 hosted CI
+失敗，不是父卡候選欲修正的 cancelled-run reconciliation 缺陷。
 
-- Parent candidate: `eb121ea7cbfb4e90e7144ba6c989f677e37300cf`
-- Parent PR: [#586](https://github.com/ajoe734/travel-ai-platform/pull/586)
-- Hosted run: [52171938542](https://github.com/ajoe734/travel-ai-platform/actions/runs/52171938542)
-- Failed check: `Repository validation / validate`
-- Failed command in the check: `python3 -m pytest tests --ignore=tests/db -v`
+- 父卡 PR [#586](https://github.com/ajoe734/travel-ai-platform/pull/586) 的 head 為 `eb121ea7cbfb4e90e7144ba6c989f677e37300cf`。
+- [run 52171938542](https://github.com/ajoe734/travel-ai-platform/actions/runs/52171938542) 的 event 是 `pull_request`，故以下是 **PR 合併結果**，不是直接檢出 PR head 的結果。`validate` job `161328869595` 的 `Show event, checked-out SHA and PR head SHA` 顯示實際檢出 `de4de0102927c06ac48350549bb4ade6ec076beb`、PR head `eb121ea7…`。
+- 該 job 執行 `python3 -m pytest tests --ignore=tests/db -v`，結果為 3 failed、8,620 passed；DB jobs 成功。
+- `dev` direct-push [run 52115917462](https://github.com/ajoe734/travel-ai-platform/actions/runs/52115917462) 直接檢出 `7c4303f98e0927f2c5c78de315c23c4196b2bc0a`，也為 3 failed、8,620 passed，故問題已在父卡 base 存在。
 
-The check reports three failures, all in the fast-test selector's new
-repository-wide assertion:
+`git diff --name-only 7c4303f9..eb121ea7` 僅列出
+`tools/development-orchestrator/github_bus.py` 與
+`tools/development-orchestrator/test_github_bus.py`，未含
+`scripts/ci_select_tests.py` 或 `tests/ci/test_ci_select_tests.py`。本 task 因此只保存
+可稽核診斷；不改 selector、不改寫父卡歷史，也不手動覆蓋 PR #586 的 failure。
 
-1. `tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository[services/billing/export.py-...]`
-2. `tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository[tools/development-orchestrator/common.py-...]`
-3. `tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository[AGENTS.md-...]`
+## 真正 failure、本機 ERROR 與最小定位
 
-Each is an assertion that the selection must *exclude*
-`tests/voice_evidence_test.py`. The assertion is false for the current
-repository graph.
+hosted 的三個 failure 都是
+`test_selection_on_the_current_repository` 對 `services/billing/export.py`、
+`tools/development-orchestrator/common.py`、`AGENTS.md` 錯誤要求排除
+`tests/voice_evidence_test.py`。
 
-## Scope attribution
+在 `7c4303f9` 以本機 `/usr/bin/python3` 執行
+`python3 -m pytest tests/ci/test_ci_select_tests.py -q`，結果為 **3 failed、633 passed、2 errors**。
+三個 failed 是上述 selector assertion；兩個 ERROR 是
+`test_candidates_match_the_current_collection` 與
+`test_static_references_cover_what_the_current_collection_used` 的 setup。它們因本機缺
+CI `.venv` 套件，collection fixture 報 94 個 collection errors；它們不是 hosted
+failure 或有效的動態重現。在 run 52171938542／52115917462 中兩項均通過。
 
-`git diff --name-only 7c4303f9..eb121ea7` shows that the parent candidate only
-changes:
+以下可重跑 probe 直接呼叫正式 `Repository`／`select`，退出碼 0；三個路徑每次均
+選入 `tests/voice_evidence_test.py`，理由均為
+`services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完`：
 
-- `tools/development-orchestrator/github_bus.py`
-- `tools/development-orchestrator/test_github_bus.py`
+```bash
+python3 -c 'import json; from scripts import ci_select_tests as ci; repo=ci.Repository(ci.ROOT); changed=["services/billing/export.py", "tools/development-orchestrator/common.py", "AGENTS.md"]; rows=[]
+for path in changed:
+ full, selected=ci.select(repo,[ci.Change("M",path,"100644")]); row=next(item for item in selected if item[0] == "tests/voice_evidence_test.py"); rows.append((path, full, row))
+assert all(not full for _, full, _ in rows); assert all("services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完" in reason for _, _, (_, reason) in rows); print(json.dumps(rows, ensure_ascii=False))'
+```
 
-It does not change `scripts/ci_select_tests.py` or
-`tests/ci/test_ci_select_tests.py`. Those selector files entered the parent
-base in `7c4303f9` (`CI-FAST-THEN-FULL-20261227-DEV`, PR #546). Therefore this
-task must not patch the selector or rewrite parent candidate history merely to
-make #586 green.
+匯入鏈是：`tests/voice_evidence_test.py -> services/application/offers.py -> services/application/http.py -> services/application/booking.py -> services/application/__main__.py`。
 
-## Verification evidence
+## 接回路徑
 
-| Finding / acceptance | Evidence and result | Command / source |
-| --- | --- | --- |
-| Determine why parent is blocked | #586 is open, approved for `eb121ea7`, but its required `validate` job is `FAILURE`; DB jobs are successful. | `gh pr view 586 --json ...`; hosted run 52171938542 |
-| Classify failure | Hosted log records the three selector assertion failures above; 8,620 other tests passed. | `gh run view 52171938542 --log-failed` |
-| Exclude parent diff as cause | Parent diff excludes both selector files. | `git diff --name-only 7c4303f9..eb121ea7` |
-| Current-base reproduction | `python3 -m pytest tests/ci/test_ci_select_tests.py -q` at `7c4303f9` failed. Its cache records the same three cases as hosted CI plus two broader collection-coverage assertions. This confirms the problem is present in the parent base; the additional local assertions are not claimed as hosted failures. | Local, no service/browser/DB started; `.pytest_cache/v/cache/lastfailed` |
-| Exact selector cause | All three changed paths select `tests/voice_evidence_test.py` because `services/application/__main__.py:197` is conservatively marked “source location too complex to trace”, so the selector includes it every time. | Static probe, exit 0; `/tmp/dev-fix-9ed-selector-probe.log` (ephemeral local evidence) |
+不要重開 selector 卡或交給已於 2026-12-27 13:32:48Z 完成的
+`CI-FAST-THEN-FULL-20261227-DEV`／PR #546。現役
+`CI-FAST-THEN-FULL-20261227`（owner `Codex2`、reviewer `Antigravity`、PR
+[#577](https://github.com/ajoe734/travel-ai-platform/pull/577)）已直接更新三個 assertion；
+唯讀查詢時其 head 是 `11f658f5ab7199160a06b674466d1193c5d5d18f`。根因是 PR #572
+`f1ac4169` 變更 `services/application/__main__.py` 後，PR #546 沿用舊綠燈基線。
 
-## Concrete next step for the parent
+先等待 PR #577 合併 `dev`，再讓父卡候選走新的 review/CI lifecycle；此前不得
+override #586。整合本 helper 時，`transition_after_merge` 經由
+`unblock_parent_resolution_fields` 預設會把父卡設為 `todo`；整合者必須顯式傳
+`PARENT_STATUS=blocked`、`PARENT_WAITING_FOR` 與 `PARENT_NEXT`，以保留等待 #577 的
+blocker，避免提前解阻。
 
-The parent must stay blocked; it cannot be merged or used to repair the
-original task until required hosted CI is green. Assign the selector regression
-to the owner of `CI-FAST-THEN-FULL-20261227-DEV` / PR #546 (or create a
-dedicated `scripts/ci_select_tests.py` repair task). That repair must first
-prove whether `tests/voice_evidence_test.py` is genuinely reachable from each
-of the three changed paths, then either correct the selector graph or correct
-the three over-strict exclusions with regression coverage. After its merge,
-re-run or update the parent candidate through a fresh review/CI lifecycle;
-do not manually override the #586 failure.
+## 驗收與證據對照
 
-## Limits
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. 診斷父卡仍 blocked | 父卡 diff 與 hosted `validate` job。 | PR 合併結果及 dev direct-push 均 3 failed／8,620 passed，證實失敗早於父卡。 | `gh pr view 586 --json ...` 退出碼 0；run 52171938542/job 161328869595（checked-out `de4de010…`、head `eb121ea7…`）；run 52115917462（direct `7c4303f9…`）。 | 未重跑 hosted；DB、瀏覽器、外部整合不是此文件本機驗證。 |
+| 2. 僅作 task-scoped 診斷／文件變更 | 本檔；`scripts/ci_select_tests.py::select` 與三個 assertion。 | 舊檔混同 ERROR 且引暫存 log；新版分列真實 fail／缺環境 ERROR，記錄正式 probe、理由與匯入鏈。 | 上述 `python3 -c` probe 退出碼 0；selector suite 為 3 failed、633 passed、2 errors。 | 本機缺 CI `.venv`；兩個 ERROR 不算通過。未啟動 DB、瀏覽器或外部整合。 |
+| 3. task-scoped commit／push／PR 與靜態檢查 | 僅本檔；PR [#589](https://github.com/ajoe734/travel-ai-platform/pull/589)。 | 退修前 `129ecd47aafc370073ec008f55d40f563bca1c10` 缺五項證據；本輪以新 branch HEAD 普通 push 交審，不改寫已發布歷史。 | `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check` 均退出碼 0；提交／push 後以 `git ls-remote` 核對遠端與 PR head。 | PR 更新後的 hosted CI 待平台執行；不可把本機文件檢查當 DB、瀏覽器或外部整合。 |
+| 4. 父卡具體下一步 | 父卡快照：`status=blocked`、`waiting_for=Antigravity2`、`last_update=2026-12-27T21:49:27Z`；`ai_status.py` 兩個 transition symbols。 | 跨卡寫入被 guard 拒絕：`Dispatched worker cannot mutate a different task`；父卡未異動，新版保留有權整合者應做的下一步。 | `AI_NAME=Codex2 .../ai-status.sh show DEV-FIX-9ED733FCA047F00E` 退出碼 0；不直接改 `ai-status.json`。 | 等 #577 merge、hosted CI 與父卡重跑 lifecycle；本 task 無權寫父卡 machine truth。 |
 
-This helper task changes only this diagnosis artifact. It does not alter the
-parent branch, hosted CI, the active release, or task-board state files.
+## 限制
+
+本 helper 只修改此 artifact，不變更父卡分支、hosted CI、active release 或 task-board
+state files。hosted CI、DB、瀏覽器及外部整合均未在此宣稱通過。
