@@ -1,4 +1,7 @@
 """Workflow contract: PR updates are fast; only ci-full starts the full jobs."""
+import json
+import re
+import subprocess
 from pathlib import Path
 
 
@@ -7,6 +10,38 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def read(relative_path: str) -> str:
     return (ROOT / relative_path).read_text(encoding="utf-8")
+
+
+def stale_full_ids_from_workflow(workflow: str, workflow_path: str) -> list[str]:
+    """Execute the jq program embedded in the cancel-only workflow job."""
+    match = re.search(
+        r'jq -r --arg workflow_path "\$WORKFLOW_PATH" --arg head "\$CURRENT_HEAD_SHA" '
+        r'--argjson pr "\$PR_NUMBER" \'\n(.*?)\' >> "\$stale_runs"',
+        workflow,
+        re.DOTALL,
+    )
+    assert match, "cancel-stale-full jq program must remain executable by this test"
+    api_response = {
+        "workflow_runs": [
+            # GitHub's real API shape when workflow `run-name` is set: both
+            # names are the display title rather than workflow `name:`.
+            {"id": 101, "name": "pr-full old-head", "display_title": "pr-full old-head", "path": workflow_path, "pull_requests": [{"number": 577}], "head_sha": "old-head"},
+            {"id": 102, "name": "pr-full current-head", "display_title": "pr-full current-head", "path": workflow_path, "pull_requests": [{"number": 577}], "head_sha": "current-head"},
+            {"id": 103, "name": "pr-fast old-head", "display_title": "pr-fast old-head", "path": workflow_path, "pull_requests": [{"number": 577}], "head_sha": "old-head"},
+            {"id": 104, "name": "pr-label-only old-head", "display_title": "pr-label-only old-head", "path": workflow_path, "pull_requests": [{"number": 577}], "head_sha": "old-head"},
+            {"id": 105, "name": "pr-full old-head", "display_title": "pr-full old-head", "path": ".github/workflows/other.yml", "pull_requests": [{"number": 577}], "head_sha": "old-head"},
+            {"id": 106, "name": "pr-full old-head", "display_title": "pr-full old-head", "path": workflow_path, "pull_requests": [{"number": 42}], "head_sha": "old-head"},
+            {"id": 107, "name": "pr-full old-head", "display_title": "Push old-head", "path": workflow_path, "pull_requests": [], "head_sha": "old-head"},
+        ]
+    }
+    result = subprocess.run(
+        ["jq", "-r", "--arg", "workflow_path", workflow_path, "--arg", "head", "current-head", "--argjson", "pr", "577", match.group(1)],
+        input=json.dumps(api_response),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return result.stdout.splitlines()
 
 
 def test_labeled_full_rerun_never_cancels_the_same_head() -> None:
@@ -52,11 +87,14 @@ def test_pr_update_cancels_only_an_older_full_head_without_a_shared_group() -> N
     assert "concurrency:" not in cancellation_job
     assert "actions: write" in workflow
     assert "Fork PR token is read-only; cannot cancel older full runs." in cancellation_job
+    assert "WORKFLOW_PATH: .github/workflows/repository-validation.yml" in cancellation_job
+    assert "select(.path == $workflow_path)" in cancellation_job
     assert "select(.pull_requests | any(.number == $pr))" in cancellation_job
     assert "select(.head_sha != $head)" in cancellation_job
     assert "-X POST" in cancellation_job
     assert "format('fast-{0}', github.event.pull_request.number)" in workflow
     assert "format('full-{0}', github.event.pull_request.number)" not in workflow
+    assert stale_full_ids_from_workflow(workflow, ".github/workflows/repository-validation.yml") == ["101"]
 
 
 def test_workbench_browser_cancels_stale_full_on_update_but_only_runs_browsers_for_pr_full() -> None:
@@ -70,6 +108,8 @@ def test_workbench_browser_cancels_stale_full_on_update_but_only_runs_browsers_f
     assert "concurrency:" not in cancellation_job
     assert "actions: write" in workflow
     assert "Fork PR token is read-only; cannot cancel older full runs." in cancellation_job
+    assert "WORKFLOW_PATH: .github/workflows/workbench-browser.yml" in cancellation_job
+    assert "select(.path == $workflow_path)" in cancellation_job
     assert "select(.pull_requests | any(.number == $pr))" in cancellation_job
     assert "select(.head_sha != $head)" in cancellation_job
     assert "-X POST" in cancellation_job
@@ -78,3 +118,4 @@ def test_workbench_browser_cancels_stale_full_on_update_but_only_runs_browsers_f
     assert "branches: [dev, main]" in workflow
     assert "clients/full_v1/**" in workflow
     assert "tests/full_v1_browser/**" in workflow
+    assert stale_full_ids_from_workflow(workflow, ".github/workflows/workbench-browser.yml") == ["101"]
