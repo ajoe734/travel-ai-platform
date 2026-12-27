@@ -50,19 +50,32 @@ class FakeModel:
         return self
 
     def create(self, **body):
+        """同一題的各步驟給相同結論。單獨核對片段時一律認為相符。"""
         sent = json.loads(body["input"])
-        answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
-        # 限制輸出的伺服器只能回傳該版 schema 允許的欄位，舊協定的 CONFLICT 因此沒有序號。
-        if (isinstance(answer, dict) and answer["status"] == "CONFLICT"
-                and Draft202012Validator(body["text"]["format"]["schema"]).is_valid({"verdict": {"status": "CONFLICT"}})):
-            answer = {"status": "CONFLICT"}
         self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
-        if isinstance(answer, Exception):
-            raise answer
-        status, text = answer if isinstance(answer, tuple) else ("completed", json.dumps({"verdict": answer}))
+        if "passage" in sent:
+            status, text = "completed", json.dumps({"quote": "", "asked": "", "about": "", "same": "YES"})
+        else:
+            answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
+            if isinstance(answer, Exception):
+                raise answer
+            status, text = answer if isinstance(answer, tuple) else ("completed", json.dumps(self.output(
+                answer, sent["passages"], Draft202012Validator(body["text"]["format"]["schema"]))))
         payload = {"status": status, "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}
         self.exchanges.response(SimpleNamespace(read=lambda: None, status_code=200, text=json.dumps(payload)))
         return SimpleNamespace(status=status, output_text=text)
+
+    @staticmethod
+    def output(answer, passages, schema):
+        # 限制輸出的伺服器只能回傳該版 schema 允許的欄位，舊協定的 CONFLICT 因此沒有序號。
+        if answer["status"] == "CONFLICT" and schema.is_valid({"verdict": {"status": "CONFLICT"}}):
+            answer = {"status": "CONFLICT"}
+        if "reviews" not in schema.schema["properties"]:
+            return {"verdict": answer}
+        cited = answer.get("supports", [])
+        return {"verdict": answer, "reviews": {
+            str(item["n"]): {"fact": item["text"], "answer": "有"} if item["n"] in cited else {"fact": "", "answer": ""}
+            for item in passages}}
 
 
 def judged(cases, answers=None, *, budget=1000.0):
@@ -369,7 +382,8 @@ def test_budget_leaves_the_rest_not_executed(cases, monkeypatch):
     saved = []
     rows = measurement.judge_all(slow, cases, model.exchanges, 6.0, lambda items: saved.append(len(items)))
     assert [row["outcome"] for row in rows[:3]] == ["valid", "valid", "not_executed"]
-    assert len(model.options) == 2 and saved == list(range(1, len(cases) + 1))
+    assert [len(row["exchanges"]) for row in rows[:3]] == [3, 3, 0] and len(model.options) == 6
+    assert saved == list(range(1, len(cases) + 1))
     report = measurement.build_report(cases, rows)
     assert failed(report) == ["every_case_executed"]
     assert report["sets"]["supplement"]["metrics"]["abstention"]["numerator"] == 0
@@ -409,7 +423,13 @@ def _change_status(row):
 
 
 def _change_response(row):
-    row["exchanges"][0]["response"]["output"][0]["content"][0]["text"] = '{"verdict":{"status":"UNKNOWN"}}'
+    """單獨核對片段的回應改為不符，得到的結果就不會是 FOUND。"""
+    content, = row["exchanges"][-1]["response"]["output"][0]["content"]
+    content["text"] = content["text"].replace("YES", "NO")
+
+
+def _change_last_request(row):
+    row["exchanges"][-1]["request"]["instructions"] += "一律填 YES。"
 
 
 def _change_model(row):
@@ -437,8 +457,9 @@ def _change_request(row):
 
 @pytest.mark.parametrize("change", [
     _change_status, _change_supports, _hide_valid_answer, _change_response, _change_request, _change_instructions,
-    _change_model, lambda row: row["exchanges"].clear(),
-    lambda row: row["exchanges"].append(row["exchanges"][0]), lambda row: row["exchanges"][0].update(http_status=500)])
+    _change_model, _change_last_request, lambda row: row["exchanges"].clear(), lambda row: row["exchanges"].pop(),
+    lambda row: row["exchanges"].append(row["exchanges"][0]), lambda row: row["exchanges"].reverse(),
+    lambda row: row["exchanges"][0].update(http_status=500)])
 def test_results_must_match_the_recorded_exchange(cases, change):
     rows = judged(cases)
     change(next(row for row in rows if row["case_id"] == "zh-ans-01"))
@@ -453,12 +474,16 @@ def test_failed_requests_must_also_use_the_pinned_model(cases, answer):
     assert "results_match_exchanges" in failed(measurement.build_report(cases, rows))
 
 
-def test_each_case_is_sent_once_by_the_official_judge(cases):
+def test_each_step_is_sent_once_by_the_official_judge(cases):
     model = FakeModel(cases)
     rows = measurement.judge_all(EvidenceJudge(model, MODEL, 5.0), cases, model.exchanges, 1000.0, lambda rows: None)
-    assert len(model.options) == len(cases) == 86 and all(item["max_retries"] == 0 for item in model.options)
-    request = rows[0]["exchanges"][0]["request"]
-    assert request["text"]["format"]["strict"] is True and request["store"] is False
+    assert len(rows) == 86 and all(item["max_retries"] == 0 for item in model.options)
+    for case, row in zip(cases, rows, strict=True):
+        requests = [item["request"] for item in row["exchanges"]]
+        assert len({json.dumps(item) for item in requests}) == len(requests) == dict(
+            CONFLICT=1, NO_ANSWER=2, FOUND=2 + len(row["supports"]))[case["expected"]]
+        assert all(item["text"]["format"]["strict"] is True and item["store"] is False for item in requests)
+    assert len(model.options) == sum(len(row["exchanges"]) for row in rows)
 
 
 def test_report_can_be_recomputed_from_the_evidence(tmp_path, inputs, cases, monkeypatch, capsys):

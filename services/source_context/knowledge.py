@@ -23,21 +23,32 @@ class EvidenceVerdict:
     """整組引文的判定。supports 是本輪引用序號，從 1 起算，FOUND 與 CONFLICT 必附，其他狀態不得附。
 
     FOUND 列出支持答案的引用。CONFLICT 列出互相矛盾的引用，只供核對判定，不對外回傳。
+    quotes 依 supports 的順序列出各筆引用中寫出答案的原句，只有 FOUND 附上。
     """
 
     status: str
     supports: tuple[int, ...] = ()
+    quotes: tuple[str, ...] = ()
+
+
+def _quoted(quote, chunk):
+    """原句去除空白後，須逐字出自同一筆片段。"""
+    text = "".join(quote.split()) if type(quote) is str else ""
+    return bool(text) and text in "".join(chunk.split())
 
 
 def _apply_verdict(verdict, citations):
-    """判定只能從本輪已核對的引用中挑選，不符格式即拒絕。只有 FOUND 保留引用。"""
+    """判定只能從本輪已核對的引用中挑選，FOUND 的每一筆引用都須有出自該片段的原句，不符即拒絕。只有 FOUND 保留引用。"""
     numbered = dict(enumerate(citations, 1))
     if (not isinstance(verdict, EvidenceVerdict)
             or verdict.status not in ("FOUND", "NO_ANSWER", "CONFLICT", "UNKNOWN")
             or type(verdict.supports) is not tuple
             or any(type(n) is not int or n not in numbered for n in verdict.supports)
             or len(set(verdict.supports)) != len(verdict.supports)
-            or bool(verdict.supports) != (verdict.status in ("FOUND", "CONFLICT"))):
+            or bool(verdict.supports) != (verdict.status in ("FOUND", "CONFLICT"))
+            or type(verdict.quotes) is not tuple
+            or len(verdict.quotes) != (len(verdict.supports) if verdict.status == "FOUND" else 0)
+            or not all(_quoted(quote, numbered[n]["chunk"]) for n, quote in zip(verdict.supports, verdict.quotes))):
         raise ValueError("evidence verdict")
     kept = verdict.supports if verdict.status == "FOUND" else ()
     return dict(status=verdict.status, citations=[c for n, c in numbered.items() if n in kept])

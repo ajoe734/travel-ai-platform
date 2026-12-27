@@ -10,6 +10,7 @@ from jsonschema import ValidationError
 
 from services.conversations.knowledge import KnowledgeAccess, search
 from services.source_context.knowledge import EvidenceVerdict
+from tests.full_v1.acceptance.test_cross_channel_knowledge import found
 from services.source_context.model import LIVE
 from tests.full_v1.contracts.test_thread_scope import (
     BASE, BINDING, END, LEASE, LINK, NOW, START, TENANT, ref,
@@ -27,7 +28,7 @@ def judge_known_text(query, result):
     """只認得本檔的早餐條款，其他內容或標籤都不採用。"""
     citations = result["citations"]
     known = all(c["chunk"] == TEXT and c["citation"] == "早餐 §1" for c in citations)
-    return EvidenceVerdict("FOUND", tuple(range(1, len(citations) + 1))) if known else EvidenceVerdict("UNKNOWN")
+    return found(result, *range(1, len(citations) + 1)) if known else EvidenceVerdict("UNKNOWN")
 
 
 class KnowledgeTest(unittest.TestCase):
@@ -170,7 +171,7 @@ class KnowledgeTest(unittest.TestCase):
         items = self.three_citations()
         for supports, kept in (((2,), [items[1]]), ((3, 2), items[1:]), ((1, 2, 3), items)):
             with self.subTest(supports=supports):
-                self.judge.side_effect = lambda *_: EvidenceVerdict("FOUND", supports)
+                self.judge.side_effect = lambda _, result: found(result, *supports)
                 self.assertEqual(self.run_search(), dict(BASE, status="FOUND", citations=kept))
         # 互相矛盾的片段序號只供核對判定，不能變成對外的引用。
         for status, supports in (("NO_ANSWER", ()), ("CONFLICT", (1, 3)), ("CONFLICT", (2,)), ("UNKNOWN", ())):
@@ -182,11 +183,28 @@ class KnowledgeTest(unittest.TestCase):
         self.three_citations()
         numbers = ((), (0,), (4,), (-1,), (2, 2), (True,), (1.0,), ("1",), [1], None)
         for verdict in (True, None, "FOUND", dict(status="FOUND", supports=(1,)), ("FOUND", (1,)),
-                        *(EvidenceVerdict(status, item) for status in ("FOUND", "CONFLICT") for item in numbers),
+                        *(EvidenceVerdict("CONFLICT", item) for item in numbers),
+                        *(EvidenceVerdict("FOUND", item, (TEXT,) * len(item or ())) for item in numbers),
                         EvidenceVerdict("found", (1,)), EvidenceVerdict(None), EvidenceVerdict(["FOUND"], (1,)),
                         EvidenceVerdict("NO_ANSWER", (1,)), EvidenceVerdict("UNKNOWN", (1,))):
             with self.subTest(verdict=verdict):
                 self.judge.side_effect = lambda *_: verdict
+                self.assert_unknown()
+
+    def test_answer_must_be_quoted_from_the_cited_passage(self):
+        """序號合法還不夠。原句缺漏、出自別的片段或不是片段的文字時，不得成為引用。"""
+        items = self.three_citations()
+        for quotes in ((TEXT,), (" 早餐 七點\n開始。",), ("七點",)):
+            with self.subTest(quotes=quotes):
+                self.judge.side_effect = lambda *_: EvidenceVerdict("FOUND", (2,), quotes)
+                self.assertEqual(self.run_search(), dict(BASE, status="FOUND", citations=[items[1]]))
+        for quotes in ((), ("",), (" ",), ("停車免費。",), ("早餐八點開始。",), (TEXT, TEXT), (None,), (7,), [TEXT], TEXT, None):
+            with self.subTest(quotes=quotes):
+                self.judge.side_effect = lambda *_: EvidenceVerdict("FOUND", (2,), quotes)
+                self.assert_unknown()
+        for status, supports in (("CONFLICT", (1, 2)), ("NO_ANSWER", ()), ("UNKNOWN", ())):
+            with self.subTest(status=status):
+                self.judge.side_effect = lambda *_: EvidenceVerdict(status, supports, (TEXT,))
                 self.assert_unknown()
 
     def test_judge_failure_is_unknown_without_a_second_attempt(self):
@@ -205,11 +223,11 @@ class KnowledgeTest(unittest.TestCase):
             result["status"] = "CONFLICT"
             result["citations"][0].update(chunk="改寫", citation="改寫")
             result["citations"].append(dict(result["citations"][0], evidence_ref=ref(88)))
-            return EvidenceVerdict("FOUND", (1,))
+            return EvidenceVerdict("FOUND", (1,), (TEXT,))
 
         self.judge.side_effect = rewrite
         self.assertEqual(self.run_search(), dict(BASE, status="FOUND", citations=[self.item]))
-        self.judge.side_effect = lambda query, result: (rewrite(query, result), EvidenceVerdict("FOUND", (2,)))[1]
+        self.judge.side_effect = lambda query, result: (rewrite(query, result), EvidenceVerdict("FOUND", (2,), (TEXT,)))[1]
         self.assert_unknown()
 
     def test_change_during_judgement_is_never_an_answer(self):
@@ -221,6 +239,8 @@ class KnowledgeTest(unittest.TestCase):
 
                     def withdraw(query, result):
                         self.access.mappings[0] = dict(self.source, **change)
+                        if status == "FOUND":
+                            return found(result, 1)
                         return EvidenceVerdict(status, () if status == "NO_ANSWER" else (1,))
 
                     self.judge.side_effect = withdraw
@@ -228,7 +248,7 @@ class KnowledgeTest(unittest.TestCase):
 
         def revoke(query, result):
             self.access.link["revoked_at"] = NOW
-            return EvidenceVerdict("FOUND", (1,))
+            return found(result, 1)
 
         self.setUp()
         self.judge.side_effect = revoke
