@@ -442,7 +442,7 @@ def test_wait_correction_and_stale_generation(call):
     now = datetime.now(timezone.utc)
     gateway.store.voice._clock = lambda: now
     send(gateway, route, 1, "input_transcript")
-    query = dict(generation=1, demand_revision=1, query_id=uid(), topic="PRICE")
+    query = dict(generation=1, demand_revision=1, query_id=uid(), topic="PRICE", audio_available=True)
     gateway.query_progress(*args, **query, event="STARTED")
     assert gateway.query_progress(*args, **query, event="WAITING") is None
     now += timedelta(seconds=3)
@@ -455,6 +455,34 @@ def test_wait_correction_and_stale_generation(call):
         assert voice_repository.latest_turn(conn, **route.local())["status"] == "SUPERSEDED"
         assert conn.execute("SELECT status FROM voice_playback WHERE id=%s",
                             (wait["playback_id"],)).fetchone() == ("INTERRUPTED",)
+
+
+def test_gateway_wait_without_audio_is_text_only_and_persists_across_rebuild(call):
+    """正式 PG 路徑驗證：兩秒後只寫 VoiceQueryWaiting，絕不建立播放列或事後補播。"""
+    from datetime import datetime, timedelta, timezone
+
+    gateway, route = call
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    now = datetime.now(timezone.utc)
+    gateway.store.voice._clock = lambda: now
+    send(gateway, route, 1, "input_transcript")
+    query = dict(generation=1, demand_revision=1, query_id=uid(), topic="PRICE", audio_available=False)
+    assert gateway.query_progress(*args, **query, event="STARTED") is None
+    now += timedelta(milliseconds=1999)
+    assert gateway.query_progress(*args, **query, event="WAITING") is None
+    now += timedelta(milliseconds=1)
+    wait = gateway.query_progress(*args, **query, event="WAITING")
+    assert wait == dict(text="正在查詢最新報價，請稍候。", speech=None, playback_id=None)
+    assert gateway.query_progress(*args, **query, event="WAITING") is None
+    rebuilt = connected(gateway.store, route)
+    assert rebuilt.query_progress(*args, **dict(query, audio_available=True), event="WAITING") is None
+    with rebuilt.store.control(route) as (conn, _):
+        assert conn.execute("SELECT count(*) FROM voice_playback WHERE tenant_id=%s AND session_id=%s",
+                            route.local().values()).fetchone() == (0,)
+        assert conn.execute("""SELECT event_type FROM outbox_event WHERE tenant_id=%s
+                               AND aggregate_type='VoiceQuery' AND correlation_id=%s ORDER BY sequence""",
+                            (args[0], route.session_id)).fetchall() == [
+                                ("VoiceQueryStarted",), ("VoiceQueryWaiting",)]
 
 
 def test_verified_human_return_requires_fresh_reads(call):

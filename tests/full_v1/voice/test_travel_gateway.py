@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -22,6 +23,7 @@ from services.ops.canary import CanaryClosed, CanaryRegistry, ChannelFlag
 from services.voice.errors import VoiceStateConflict
 from services.voice.gateway import NativeTurn, TravelGateway, VoiceRoute
 from services.voice.gateway_store import GatewayStore, playback_reference, Segment
+from services.voice.service import VoiceService
 from services.voice.thread_binding import TrustedVoiceBinding
 
 
@@ -74,6 +76,59 @@ def native():
     gw.connect(b.tenant_id, b.provider_ref, dict(connection_id="dev", channel="PJSIP/dev", format="ulaw",
                                                 optimal_frame_size=160, ptime_ms=20))
     return gw, store, r
+
+
+@pytest.mark.parametrize("audio_available", [True, False])
+def test_gateway_query_progress_passes_trusted_audio_once(native, monkeypatch, audio_available):
+    """網關是唯一的等待提示入口：無音訊仍寫文字事件，但不得建立播放列。"""
+    from db.repository import outbox_inbox_repository, voice_repository
+
+    gateway, store, route = native
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    voice, conn, enqueue, saved = VoiceService(clock=lambda: now), Mock(), Mock(), []
+    conn.execute.return_value.fetchone.return_value = None
+
+    def save(_conn, **row):
+        saved.append(row)
+        conn.execute.return_value.fetchone.return_value = (
+            row["sequence"], row["event_type"], datetime.fromisoformat(row["occurred_at"]), row["payload"])
+
+    case = dict(owner_revision=1, demand_revision=1, current_owner=dict(actor_kind="AI_AGENT", actor_id=uid()))
+    monkeypatch.setattr(store, "control", lambda _: nullcontext((conn, voice)), raising=False)
+    monkeypatch.setattr(voice_repository, "lock_session_and_case",
+                        lambda *_args, **_kwargs: (dict(status="ACTIVE", case_owner_revision=1), case))
+    monkeypatch.setattr(voice_repository, "resume_count", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(voice_repository, "create_playback", enqueue)
+    monkeypatch.setattr(outbox_inbox_repository, "append_outbox_event", save)
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    query = dict(generation=1, demand_revision=1, query_id="price", topic="PRICE", audio_available=audio_available)
+
+    assert gateway.query_progress(*args, **query, event="STARTED") is None
+    now += timedelta(milliseconds=1999)
+    assert gateway.query_progress(*args, **query, event="WAITING") is None
+    now += timedelta(milliseconds=1)
+    prompt = gateway.query_progress(*args, **query, event="WAITING")
+    text = "正在查詢最新報價，請稍候。"
+    assert prompt == dict(text=text, speech=text if audio_available else None,
+                          playback_id=enqueue.call_args.kwargs["playback_id"] if audio_available else None)
+    assert enqueue.call_count == int(audio_available)
+    # 已消耗的文字等待不可因媒體恢復或 Gateway 重建而補播。
+    assert gateway.query_progress(*args, **dict(query, audio_available=True), event="WAITING") is None
+    rebuilt = TravelGateway(gateway.boundary, tenants=[args[0]], resolve=lambda *_: route, store=store)
+    rebuilt._routes[args] = route
+    assert rebuilt.query_progress(*args, **dict(query, audio_available=True), event="WAITING") is None
+    assert enqueue.call_count == int(audio_available)
+    assert [row["event_type"] for row in saved] == ["VoiceQueryStarted", "VoiceQueryWaiting"]
+    assert saved[-1]["payload"]["playback_id"] == prompt["playback_id"]
+
+
+@pytest.mark.parametrize("value", [0, 1, None, "false"])
+def test_gateway_query_progress_rejects_non_boolean_audio(native, value):
+    gateway, _, route = native
+    with pytest.raises(ValueError, match="audio_available"):
+        gateway.query_progress(route.binding.tenant_id, route.binding.provider_ref, generation=1,
+                               demand_revision=1, query_id="price", event="WAITING", topic="PRICE",
+                               audio_available=value)
 
 
 def test_receipt_survives_barge_in_and_reconnect(native, monkeypatch):
@@ -203,6 +258,9 @@ def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     correction = dict(generation=1, demand_revision=1, resume_count=0)
     with pytest.raises(PermissionError, match="pending media projection"):
         gw.correct(*args, **correction)
+    with pytest.raises(PermissionError, match="pending media projection"):
+        gw.query_progress(*args, generation=1, demand_revision=1, query_id="price", event="WAITING",
+                          topic="PRICE", audio_available=False)
     with pytest.raises(PermissionError, match="pending media projection"):
         gw.transfer_result(*args, "transfer", TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
     assert not changes

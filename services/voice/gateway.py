@@ -317,14 +317,20 @@ class TravelGateway:
         self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch, thread_epoch=epoch)
         return record
 
-    def query_progress(self, tenant_id, provider_ref, *, generation, demand_revision, query_id, event, topic):
+    def query_progress(self, tenant_id, provider_ref, *, generation, demand_revision, query_id, event, topic,
+                       audio_available: bool):
+        """可信媒體端明示當下能否播報；錄音同意與工具參數均不可推定此能力。"""
         route, record = self._current(tenant_id, provider_ref)
+        if type(audio_available) is not bool:
+            raise ValueError("audio_available must be a boolean")
         if (generation != record.connection_generation or record.state is not SessionState.ACTIVE
                 or record.control_owner is not ControlOwner.AI):
             return None
+        self._require_projected(tenant_id, provider_ref)
         with self.store.control(route) as (conn, voice):
             return voice.query_progress(conn, **route.local(), demand_revision=demand_revision,
-                                        query_id=query_id, event=event, topic=topic)
+                                        query_id=query_id, event=event, topic=topic,
+                                        audio_available=audio_available)
 
     def correct(self, tenant_id, provider_ref, *, generation, demand_revision, resume_count):
         """Only a trusted change of intent revises demand. A playback flush alone cannot."""

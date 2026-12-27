@@ -29,6 +29,19 @@ VoiceQueryStarted、VoiceQueryWaiting、VoiceQueryCompleted 採 schema 1，依�
 不寫 voice_turn、音檔或逐字稿。一般播放與提示共用版本、控制者與 ACTIVE 檢查，
 同版本完成可在斷線時收尾。服務重建後仍可去重。
 
+## FV1-RETIRE-DUPLICATES-DEV-3 網關接回
+
+等待提示仍只有 `TravelGateway.query_progress` → `VoiceService.query_progress` →
+`apply_progress` 這一條入口；網關的 `audio_available` 是**必填**的可信媒體狀態，
+不從模型、工具引數或錄音同意推定。網關先拒絕非 `bool` 值，並在寫入前將原值傳遞
+給服務。`False` 到達兩秒門檻時仍只寫一次 `VoiceQueryWaiting`，回傳 text，且
+`speech`、`playback_id` 都是空值，沒有 `voice_playback` 列。此等待已消耗，即使
+後續媒體恢復或 Gateway 重建也不可補播或重複提示。
+
+網關在呼叫前同樣檢查 pending media projection、連線世代、ACTIVE 與 AI 控制權；
+改口、完成、斷線、真人接手或跨租戶不會另造等待提示。渠道實際的起停播與真實媒體
+仍由 DEV-72 與母卡驗收，本卡未部署或撥號。
+
 ## 驗證紀錄
 
 [模擬測試](../../../tests/full_v1/voice/test_query_progress.py)替代資料庫讀寫與時間，
