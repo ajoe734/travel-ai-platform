@@ -52,12 +52,9 @@ def accept_all(_query, result, *, deadline=None):
     return EvidenceVerdict("FOUND", tuple(range(1, len(result["citations"]) + 1)))
 
 
-def judge_output(status, supports, texts):
-    """正式判定器輸出格式的合成回應，會推導出指定的判定。每一筆片段都要核對，事實取自該片段。"""
-    listed = supports or ([1] if status == "UNKNOWN" else [])  # 沒有任何答案就是 NO_ANSWER
-    return dict(reviews={str(n): dict(fact=text, answer="合成答案") if n in listed else dict(fact="", answer="")
-                         for n, text in enumerate(texts, 1)},
-                agreement=dict(CONFLICT="CONTRADICTORY", UNKNOWN="UNSURE").get(status, "COMPATIBLE"))
+def judge_output(status, supports):
+    """正式判定器輸出格式的合成回應。"""
+    return dict(verdict=dict(status=status, **(dict(supports=supports) if supports else {})))
 
 
 def _for_tenant(value, tenant_id):
@@ -309,22 +306,9 @@ def test_text_and_voice_report_the_same_verdict(monkeypatch, verdict, kept):
     (("停車場在地下一樓。", "入住時間另行通知。"), "UNKNOWN", []),
 ])
 def test_text_and_voice_share_the_formal_judge(monkeypatch, texts, status, listed):
-    _check_formal_judge(monkeypatch, texts, judge_output(status, listed, texts), status,
-                        listed if status == "FOUND" else [])
-
-
-@pytest.mark.parametrize("status,listed", [("FOUND", [1]), ("CONFLICT", [1, 2])])
-def test_text_and_voice_reject_a_fact_the_passage_does_not_state(monkeypatch, status, listed):
-    """片段只有停車與早餐，模型卻回報入住時間。兩個渠道都不得回答，也不得附上不相干的引用。"""
-    texts = ("停車場在地下一樓。", "早餐於一樓供應。")
-    output = judge_output(status, listed, texts)
-    output["reviews"]["1"] = dict(fact="入住時間為下午三點。", answer="下午三點")
-    _check_formal_judge(monkeypatch, texts, output, "UNKNOWN", [])
-
-
-def _check_formal_judge(monkeypatch, texts, output, status, kept):
     """兩個渠道以同一版資料走正式 EvidenceJudge，只有模型 client 為替身。送出的請求與採用的引用都須相同。"""
-    reply = json.dumps(output)
+    reply = json.dumps(judge_output(status, listed))
+    kept = listed if status == "FOUND" else []
     results, sent = {}, {}
     for channel in ("LINE", "VOICE"):
         mapping = _make_mapping(channel=channel)
@@ -362,7 +346,7 @@ def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withd
         def reply(**_):
             access.link["revoked_at"] = access.now if withdrawn else None
             return SimpleNamespace(status="completed", output_text=json.dumps(
-                judge_output("FOUND", [1], [chunk["content"]])))
+                judge_output("FOUND", [1])))
 
         create = client.with_options.return_value.responses.create
         create.side_effect = reply

@@ -10,9 +10,7 @@ from jsonschema import ValidationError
 from services.conversations.knowledge import read_tools
 from services.source_context.evidence_judge import EvidenceJudge
 from services.source_context.knowledge import EvidenceVerdict, search_work
-from tests.full_v1.acceptance.test_cross_channel_knowledge import (
-    REQUEST, _access, accept_all, judge_output, judged,
-)
+from tests.full_v1.acceptance.test_cross_channel_knowledge import REQUEST, _access, accept_all, judged
 from tests.full_v1.source_context.test_ragflow_retrieval import (
     FakeMappingStore, FakeTransport, TENANT_A, _build_connector, _make_chunk, _make_mapping, _ok_response,
 )
@@ -151,15 +149,14 @@ def test_deadline_covers_retrieval_and_judgement(monkeypatch, deadline_in, expec
     clock = [1000.0]
     monkeypatch.setattr("time.monotonic", lambda: clock[0])
     mapping = _make_mapping(channel="LINE")
-    chunk = _make_chunk(mapping)
 
     def answer(request):
         clock[0] += 1
-        return _ok_response([chunk])
+        return _ok_response([_make_chunk(mapping)])
 
     client = Mock()
     client.with_options.return_value.responses.create.return_value = SimpleNamespace(
-        status="completed", output_text=json.dumps(judge_output("FOUND", [1], [chunk["content"]])))
+        status="completed", output_text=json.dumps(dict(verdict=dict(status="FOUND", supports=[1]))))
     result = invoke(_access(mapping, channel="LINE"),
                     _build_connector(FakeMappingStore([[mapping]]), FakeTransport(answer)),
                     EvidenceJudge(client, "synthetic", 4.0),
