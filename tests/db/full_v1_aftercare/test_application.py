@@ -917,6 +917,7 @@ def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(
 
     # 6. 過期原單版本：拒絕執行，無新增供應商呼叫或帳本寫入
     source.item = uid()
+    source.changes["amount"] = 20
     stale_request = approve(conn, tenant_a, setup)
     with db.tenant_transaction(conn, tenant_a):
         conn.execute(
