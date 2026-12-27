@@ -416,11 +416,11 @@ def test_schedule_revalidates_source_version_and_owner_and_already_sent(
         old_auth = conn.execute(
             """
             SELECT approval.approved_payload->>'owner_revision'
-            FROM execution_authorization authorization
+            FROM execution_authorization AS execution_auth
             JOIN approval_record approval
-              ON approval.tenant_id = authorization.tenant_id
-             AND approval.id = (authorization.approval_refs->0->>'id')::uuid
-            WHERE authorization.tenant_id = %s AND authorization.work_id = %s
+              ON approval.tenant_id = execution_auth.tenant_id
+             AND approval.id = (execution_auth.approval_refs->0->>'id')::uuid
+            WHERE execution_auth.tenant_id = %s AND execution_auth.work_id = %s
             """,
             (tenant_id, ok_work["id"]),
         ).fetchone()
@@ -428,11 +428,11 @@ def test_schedule_revalidates_source_version_and_owner_and_already_sent(
         replacement_auth = conn.execute(
             """
             SELECT approval.approved_payload->>'owner_revision'
-            FROM execution_authorization authorization
+            FROM execution_authorization AS execution_auth
             JOIN approval_record approval
-              ON approval.tenant_id = authorization.tenant_id
-             AND approval.id = (authorization.approval_refs->0->>'id')::uuid
-            WHERE authorization.tenant_id = %s AND authorization.work_id = %s
+              ON approval.tenant_id = execution_auth.tenant_id
+             AND approval.id = (execution_auth.approval_refs->0->>'id')::uuid
+            WHERE execution_auth.tenant_id = %s AND execution_auth.work_id = %s
             """,
             (tenant_id, replacement_work["id"]),
         ).fetchone()
