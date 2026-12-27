@@ -219,3 +219,49 @@ jsdom／playwright 等），且本次 dispatch 的 VM 限制明示不得啟動�
 後續註記（2026-12-25）：上段是第三輪當時的狀態。`VOICE-E2E-TRAVEL-01-DEV-52` 已依 OSS-02 加入只作測試用的
 Playwright，並在 GitHub 主機完成 Chromium 模擬，`VOICE-E2E-TRAVEL-01-DEV-60` 再加入 Firefox 與 WebKit，
 見[驗證紀錄](../../verification/workbench-browser/README.md)。實機部分沒有改變，仍為 `NOT RUN`。
+
+## 第四輪：FV1-UI-WORKSPACE（單一工作台整合，2026-12-27）
+
+基線：`origin/dev` `7c4303f9`（已含 `FV1-APP-SINGLE-ENTRY` PR #572 `f1ac4169` 與 `FV1-UI-WORKSPACE-DEV`
+PR #561 `4b47701e`）。本輪將 `80612611..d2a406af` 中屬於 `FV1-UI-WORKSPACE` 的尚缺差異整合至單一
+`thread-workbench.html/.mjs`、`application.mjs`、`interaction.mjs`、`forms.mjs` 與後端服務，不納入
+未合併鄰近任務（`merchant`、`operations`、`onboarding`）或 `services/publication/*`（由 PR #568
+負責）。
+
+### 涵蓋範圍對照（UI／J／V1-AT）
+
+| 編號 | 正式路徑與入口 | 驗證方式（本機模擬 vs 雲端 CI） |
+| --- | --- | --- |
+| UI-01 / UI-03 | `clients/full_v1/thread-workbench.html`、`thread-workbench.mjs`（`renderHome`、`renderStoreSwitch`、`renderWorks`、`searchFilters`）＋ `GET`/`POST /v1/context`、`GET /v1/workbench/home`、`GET /v1/search` | 本機：`interaction.test.mjs`（55）、`workbench_decisions.test.mjs`（52）、`test_client.py` 語法；雲端 CI：隔離 PG（`test_store_selection.py`、`test_workspace.py`、`test_client.py`）與 Playwright（`workbench.spec.mjs` 320/390/1280 選店重排） |
+| UI-10 / UI-12 / J-11 | 服務改版交代（`#proposal-intent` 私有草稿與 `#proposal-merchant` 發布原文）、分次補件、換素材、免素材、重開核對、`request-decision` 重驗 nonce、沿用 DEV-71 決定卡與 `3c538a64` 渠道暫停 `#decisions-paused` 橫幅 | 本機：`tests/workbench_service_test.py`（含 `RightsConfirmationIsPerAsset` PR #561 基線 5/5）、`tests/full_v1_application_views/`、`decision-content.test.mjs`（6/6）、`workbench_decisions.test.mjs`；雲端 CI：`test_application_postgres.py`、`api.spec.mjs` `reviewProposalDraft`（鍵盤與窄屏觸控） |
+| UI-11 / J-15 / J-16 | 工作詳情（`renderWork`、`renderProgress`、`renderSchedule`、`renderPeriod`、`renderManual`、`stop`、`schedule`、`REPORT_MANUAL`）與 `GET`/`POST /v1/works/{id}/notifications`（個人 `mark-read`／`snooze` 與收件人回執／完成證據分離） | 本機：`workbench_decisions.test.mjs`、`interaction.test.mjs`；雲端 CI：`test_workspace.py`、`test_notification_center_reconnect.py`、`test_client.py` |
+| UI-23 / J-04 | 語音轉接失敗後以本地操作鍵（`localAttempt`）回到原案唯讀跟催（`VOICE_TRANSFER_FOLLOWUP`，`renderTransferFollowup`），拒顯跨店／換通話／換案／過期／無效動作 | 本機：`workbench_decisions.test.mjs`、`thread_workbench_dom.test.mjs`（89）、`thread_timeline.test.mjs`（31）；雲端 CI：`test_thread_http.py`、`test_workspace.py` |
+| V1-AT-047 / 048 / 060 | 桌面與窄屏（320/390/1280）鍵盤焦點返回（`focusAfterRender`）、切店／登出／401／403 草稿清空、無水平捲動與重排 | 本機：Node DOM-stub 斷言；雲端 CI：Playwright `workbench.spec.mjs`（`switchStoreReflowed`）與 `api.spec.mjs`（`FLOW-01`、`TOUCH-ENV`） |
+
+### 刪改清單與舊新差異（AI_COLLABORATION_GUIDE §0.7）
+
+- **移除／替代**：
+  - `clients/full_v1/thread-workbench.mjs`：移除自由輸入租戶 ID 切店表單（改由受管 `store_choices` 選單或外部已切店核對）、移除舊的 `transferReceiptKey()`（改由包含 `actor_id`、`login_ref`、`store_snapshot` 的 `resourceIdentity()`）、移除重複的未授權商家按鈕顯示。
+  - `clients/full_v1/interaction.mjs`：`#fail()` 在 `401`／`SESSION_INVALID` 時改走 `#endSession('EXPIRED')` 徹底清空草稿與重試記憶（修復原本僅 `#reset` 未清草稿的缺口）；切店／補讀換人或快照不符一律撤回並清資料。
+  - `tests/full_v1_interaction/workbench_decisions.test.mjs`：移除檔內重複的 `environment()` 替身，改共用 `tests/full_v1_interaction/workbench_dom.mjs`；保留 `thread_workbench_dom.test.mjs`（89）與 `thread_timeline.test.mjs`（31）不變動測試數以滿足固定版回歸核對。
+  - `tests/full_v1_application_views/test_work_view_consistency.py`：移除 `warnings.warn`，補上共用摘要／決定卡／`asset_ref` 與無關決定不投影斷言。
+- **既有缺陷核對**：
+  - `df2f5424`／`bb4b7506`（字串 `"false"` 或空白素材不可進入 `WAITING_DECISION`）：已由 PR #561（`4b47701e`）併入 `origin/dev`，本機重驗 `RightsConfirmationIsPerAsset` 5/5 通過，未重套。
+  - `3c538a64`（渠道暫停只影響該筆決定）：後端已隨 `FV1-APP-SINGLE-ENTRY` 併入；本輪補齊 UI `#decisions-paused` 橫幅（引導渠道恢復後重新整理，不誤導重新報價或重新試算）與 DOM 案例。
+  - `aaa084a6`（`publication` 週期與排程後端）：由 `FV1-UI-WORKSPACE-DEV-2` PR #568 負責，本輪未修改任何 `services/publication/*`、`specs/full_v1/publication/*` 或 `tests/*/publication/*` 檔案。
+
+### 驗證結果分層（待 PR 雲端 CI 回填正式 SHA 與 run URL）
+
+- **已執行（本機離線 VM，無 `psycopg`、無 Playwright／Docker）**：
+  - `node --test` 五套：233 pass / 0 fail（`interaction` 55、`thread_timeline` 31、`thread_workbench_dom` 89、`workbench_decisions` 52、`decision-content` 6）。
+  - `PYTHONPATH=. pytest -q tests/workbench_service_test.py tests/full_v1_application_views/`：68 pass。
+  - `PYTHONPATH=. pytest -q tests/full_v1_interaction/test_node_tap.py tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`：57 pass。
+  - 完整靜態與其餘非 DB 檢查結果見 PR 說明與 CI 回填紀錄。
+- **雲端 CI（Draft PR 建立後執行）**：隔離 PostgreSQL 測試（`tests/db/full_v1_application/*`、`tests/full_v1/application/*`、`tests/full_v1_interaction/test_client.py`）與 Playwright `Workbench browser`（`SHAPE-01`、`FLOW-01`、`TOUCH-ENV`、`RWD-320/390/1280`）。
+- **明確列為未驗（NOT RUN）**：
+  - Google Design 正式視覺稿核准與美學審查（本卡僅維持 UX 2.1 可操作互動與語意結構）。
+  - 實體手機裝置與螢幕閱讀器實測。
+  - 真實外部供應商、金流、退款與訊息派送（全數使用 mock）。
+  - `FV1-UI-WORKSPACE-DEV-2` PR #568 尚未合併的發布排程後端更新。
+  - `services/execution/policy.py` 選用已送出任務的停止邊界（非本卡 `write_scopes`）。
+
