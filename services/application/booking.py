@@ -37,7 +37,7 @@ class BookingAuthority:
         self.tenant = tenant = context.tenant_id
         self.repo = PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=self)
         self.service = AuthorizationService(self.repo)
-        rows = conn.execute("""SELECT DISTINCT ON (d.id) d.id::text,w.case_id::text,w.principal,w.revision,
+        rows = conn.execute("""SELECT d.id::text,w.case_id::text,w.principal,w.revision,
             o.id::text,q.id::text,q.content FROM decision_request d
             JOIN work w ON (w.tenant_id,w.id)=(d.tenant_id,d.work_id)
             JOIN work_context x ON (x.tenant_id,x.work_id)=(w.tenant_id,w.id) AND x.ref_kind='ORDER'
@@ -47,8 +47,8 @@ class BookingAuthority:
             JOIN quote_snapshot q ON (q.tenant_id,q.id)=(y.target_tenant_id,y.target_id)
                 AND (q.tenant_id,q.case_id,q.id)=(o.tenant_id,o.case_id,o.quote_id)
             WHERE d.tenant_id=%s AND w.id=%s AND w.work_type='BOOKING'
-                AND d.decision_type='BOOKING_QUOTE_APPROVAL'
-            ORDER BY d.id,d.revision DESC LIMIT 2""", (tenant, work)).fetchall()
+                AND d.decision_type='BOOKING_QUOTE_APPROVAL' AND d.revision=1
+            ORDER BY d.created_at DESC LIMIT 2""", (tenant, work)).fetchall()
         if not rows:
             raise WorkNotFoundError("無此接單報價")
         if len(rows) != 1:
@@ -58,6 +58,8 @@ class BookingAuthority:
             from .runtime import TRAVELER
             if case != booking.store["case"] or subject != TRAVELER:
                 raise PermissionError
+        elif context.subject_kind == "TRAVELER" and subject != dict(context.actor):
+            raise WorkNotFoundError("無此接單報價")
         self.decision = self.repo.get_decision_latest(tenant, decision_id)
         if not self.decision:
             raise WorkNotFoundError("無此接單報價")
@@ -226,12 +228,7 @@ class BookingAuthority:
         if d["status"] != "PENDING":
             raise VersionConflictError("決策已處理")
         deadline = min((d["expires_at"], self.target["expires_at"], quote["expires_at"]), key=parse_timestamp)
-        if decisions.expired(self.conn, dict(expires_at=deadline)):
-            consent_status = "EXPIRED"
-        elif not self.unchanged():
-            consent_status = "UNAVAILABLE"
-        else:
-            consent_status = "PENDING"
+        consent_status = "EXPIRED" if decisions.expired(self.conn, dict(expires_at=deadline)) else "PENDING"
         shown = dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"],
                      quote_id=self.target["quote_id"], consent_status=consent_status,
                      quote=dict(public, terms=terms,
@@ -420,6 +417,8 @@ class Booking:
     def _authority(self, conn, context, work, action):
         self.authorize(conn, context, work, action)
         approval_repository.lock_authority(conn, context.tenant_id)
+        if context.subject_kind != "TRAVELER":
+            decisions.require_member(conn, context.tenant_id, context.actor["actor_id"])
         if self.store:
             package = conn.execute("""SELECT e.payload->>'decision' FROM work_event e JOIN work w
                 ON (w.tenant_id,w.id)=(e.tenant_id,e.work_id) WHERE w.tenant_id=%s AND w.case_id=%s

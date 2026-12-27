@@ -158,15 +158,15 @@ class _Review:
     link_hash: str | None
 
     @property
-    def challenge(self):
-        # 店長和旅客可能恰好看到同版同內容的試算，確認仍不能跨角色、會話或資源授權沿用。
-        return payload_hash([self.context.subject_kind, dict(self.context.actor), self.context.session_id,
+    def traveler_challenge(self):
+        # 旅客確認仍綁定會話與資源授權，避免跨角色、跨會話沿用。
+        return payload_hash(["TRAVELER", dict(self.context.actor), self.context.session_id,
                              self.digest, self.link_hash])
 
-    def consume_nonce(self, repo, nonce, revision):
+    def consume_nonce(self, repo, nonce, revision, expected_hash):
         record = repo.consume_nonce(nonce)
         if (not record or record["decision_id"] != self.preview_id
-                or record["payload_hash"] != self.challenge or record["revision"] != revision):
+                or record["payload_hash"] != expected_hash or record["revision"] != revision):
             raise VersionConflictError("確認已失效")
 
     def merchant(self, step, body, nonce, key):
@@ -190,7 +190,7 @@ class _Review:
                 raise InvalidApplicationRequest("確認請求不接受額外欄位")
             shown = show()
             if shown["status"] == "PENDING" and shown["can_decide"]:
-                shown["nonce"] = repo.issue_nonce(tenant, preview_id, d["revision"], self.challenge)
+                shown["nonce"] = repo.issue_nonce(tenant, preview_id, d["revision"], digest)
             return shown
         if not nonce or not key.strip() or len(key) > 128 or set(body) != {"id", "revision", "payload_hash", "option"}:
             raise InvalidApplicationRequest("缺少決策識別、版本、確認或冪等鍵")
@@ -205,7 +205,7 @@ class _Review:
         option = next((o for o in d["options"] if o["option_id"] == body["option"]), None)
         if not option:
             raise InvalidApplicationRequest("沒有這個決策選項")
-        self.consume_nonce(repo, nonce, d["revision"])
+        self.consume_nonce(repo, nonce, d["revision"], digest)
         decided = dict(tenant_id=tenant, decision_id=preview_id, reviewed_revision=d["revision"],
                        selected_option_id=option["option_id"])
         try:
@@ -252,11 +252,11 @@ class _Review:
         if step == "challenge" and not body:
             return dict(**binding, expires_at=terms["expires_at"], order_id=order["order_id"],
                         amount=terms["amount"], currency=order["currency"],
-                        nonce=repo.issue_nonce(tenant, preview_id, order["revision"], self.challenge))
+                        nonce=repo.issue_nonce(tenant, preview_id, order["revision"], self.traveler_challenge))
         if (step != "confirm" or not nonce or not key.strip() or len(key) > 128
                 or type(body.get("revision")) is not int or body != dict(binding, option="accept")):
             raise InvalidApplicationRequest("缺少完整確認")
-        self.consume_nonce(repo, nonce, order["revision"])
+        self.consume_nonce(repo, nonce, order["revision"], self.traveler_challenge)
         now = clock(conn)
         if now >= datetime.fromisoformat(terms["expires_at"]):
             raise VersionConflictError("試算已失效")
@@ -432,6 +432,8 @@ class Refunds:
         tx = self.repository.short_tx if context.subject_kind == "TRAVELER" else decisions.member_tx
         with tx(tenant) if context.subject_kind == "TRAVELER" else tx(self.repository, tenant) as conn:
             approval_repository.lock_authority(conn, tenant)
+            if context.subject_kind != "TRAVELER":
+                decisions.require_member(conn, tenant, context.actor["actor_id"])
             row = conn.execute("SELECT p.preview_payload,p.payload_hash " + _PREVIEW + " AND p.id::text=%s",
                                (tenant, self.operation, preview_id)).fetchone()
             if not row:
