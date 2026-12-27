@@ -234,6 +234,8 @@ def test_effect_review_all_summary_states_and_attribution_limit():
         )
 
     assert run({"id": "w", "status": "RUNNING", "revision": 1}, obs={"state": "DEFERRED"})["summary_state"] == "DEFERRED"
+    assert run({"id": "w", "status": "COMPLETED", "revision": 1}, evidence=ev, pubs=pub_live,
+               obs={"state": "STOPPED", "results": []})["summary_state"] == "OBSERVATION_STOPPED"
     assert run({"id": "w", "status": "WAITING_DECISION", "revision": 2}, decisions=[{"status": "PENDING"}])["summary_state"] == "AWAITING_DECISION"
     assert run({"id": "w", "status": "RUNNING", "revision": 1}, auths=[{"grant_refs": [{"id": "g1"}]}])["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
     waiting = run({"id": "w", "status": "COMPLETED", "revision": 2}, evidence=ev, pubs=pub_live, obs={"state": "OBSERVING", "results": []})
@@ -341,3 +343,20 @@ def test_effect_review_rate_delta_uses_each_period_denominator(metric_key):
     )["observation"]["comparisons"][0]
     assert zero_comparison["delta"] is None
     assert "zero_denominator" in zero_comparison["caveats"]
+
+
+def test_effect_review_marks_extended_period_not_comparable_without_delta():
+    review = build_effect_review(
+        proposal={"id": "p", "revision": 1, "status": "APPROVED"},
+        work={"id": "w", "status": "COMPLETED", "revision": 1}, tasks=[],
+        evidence=[{"id": "e", "evidence_type": "LIVE", "external_ref": "x",
+                   "verified_at": "2026-01-01T00:00:00Z"}],
+        publications=[], decisions=[], authorizations=[],
+        observation_view={"state": "RECORDED", "results": _pair_results(3, 7),
+                          "plan": {"original_end": "2026-01-03", "end": "2026-01-05"}},
+    )
+    comparison = review["observation"]["comparisons"][0]
+    assert review["summary_state"] == "OBSERVED_NOT_COMPARABLE"
+    assert comparison["delta"] is None and comparison["count_delta"] is None
+    assert comparison["comparable"] is False
+    assert "period_length_changed" in comparison["caveats"]

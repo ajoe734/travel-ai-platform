@@ -7,6 +7,7 @@ from typing import Any
 
 ATTRIBUTION_LIMIT = "OBSERVED_CHANGE_ONLY_NO_CAUSAL_CLAIM"
 _NON_COMPARABLE_CAVEATS = frozenset({
+    "period_length_changed",
     "insufficient_sample",
     "partial_data",
     "source_failed",
@@ -99,6 +100,7 @@ def _build_comparisons(
     results: list[dict[str, Any]],
     *,
     partial_execution: bool,
+    extended: bool = False,
 ) -> list[dict[str, Any]]:
     baseline: dict[tuple[str, str, str | None, str | None], dict[str, Any]] = {}
     observation: dict[tuple[str, str, str | None, str | None], dict[str, Any]] = {}
@@ -150,6 +152,9 @@ def _build_comparisons(
         if (base_row is not None and type(base_denominator) is int and base_denominator == 0
                 or obs_row is not None and type(obs_denominator) is int and obs_denominator == 0):
             caveat_set.add("zero_denominator")
+        if extended:
+            caveat_set.add("period_length_changed")
+            delta, count_delta = None, None
         if partial_execution:
             caveat_set.add("partial_execution")
         caveats = sorted(caveat_set)
@@ -232,13 +237,17 @@ def build_effect_review(
     effective_at = _effective_at(work, evidence, publications)
 
     obs_state = observation_view["state"] if observation_view is not None else "NOT_SCHEDULED"
+    plan = (observation_view or {}).get("plan") or {}
     comparisons = (
-        _build_comparisons(observation_view["results"], partial_execution=partial_execution)
+        _build_comparisons(observation_view["results"], partial_execution=partial_execution,
+                           extended=plan.get("original_end", plan.get("end")) != plan.get("end"))
         if obs_state == "RECORDED" and observation_view is not None
         else []
     )
 
-    if obs_state == "DEFERRED":
+    if obs_state == "STOPPED":
+        summary_state = "OBSERVATION_STOPPED"
+    elif obs_state == "DEFERRED":
         summary_state = "DEFERRED"
     elif auth_mode == "AWAITING_DECISION" or work.get("status") == "WAITING_DECISION":
         summary_state = "AWAITING_DECISION"
