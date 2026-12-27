@@ -949,10 +949,22 @@ class PostgresWorkbenchRepository:
             if work["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
                 raise WorkPhaseMismatchError("已結束的工作無法停止")
             res = engine.stop_work(conn, tenant_id=tenant_id, work_id=work_id, reason=reason, now=now)
+            work_row = res["work"]
+            if work_row["status"] == "RUNNING" and not any(t["kind"] == "ACTION" for t in tasks):
+                obligations = work_repository.list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
+                if not obligations["notifications"] and not obligations["supply_items"]:
+                    work_row = work_repository.update_work_status(
+                        conn,
+                        tenant_id=tenant_id,
+                        work_id=work_id,
+                        expected_revision=work_row["revision"],
+                        new_status="CANCELLED",
+                        cancellation={"reason": "未送出的子項已停止"},
+                    )
             return {
                 "cancelled": res["cancelled"],
                 "reconcile": res["reconcile"],
-                "work": _work_to_wire(res["work"]),
+                "work": _work_to_wire(work_row),
             }
 
     def take_over(

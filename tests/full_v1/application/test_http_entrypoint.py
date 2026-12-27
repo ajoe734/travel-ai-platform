@@ -274,6 +274,9 @@ class _RouteContractWorkbench:
     def get_home_view(self, _tenant):
         return list(self.rows)
 
+    def get_available_cases(self, _tenant, _actor):
+        return []
+
     def get_work_status(self, _tenant, work_id, *, context=None):
         return {"work_id": work_id, "status": work_id.removeprefix("status-")}
 
@@ -367,6 +370,9 @@ def managed_store():
                 return _FakeResult((self.case,) if params == (self.case,) else None)
             if sql == "SELECT clock_timestamp()":
                 return _FakeResult((self.today,))
+            if "FROM execution_task t" in sql and "operation_schedule" in sql:
+                assert params[-1] == TENANT
+                return _FakeResult(rows=self.open_tasks)
             return super().execute(sql, params)
 
     db = Database()

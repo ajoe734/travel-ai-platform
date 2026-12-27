@@ -232,7 +232,14 @@ class Application:
                 span.update(outcome=payload.get("code", "CONFLICT") if status >= 400 else "OK",
                             status="ERROR" if status >= 500 else "OK")
         body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        start_response(f"{status} {HTTPStatus(status).phrase}", [("Content-Type", "application/problem+json" if status >= 400 else "application/json"), ("Content-Length", str(len(body))), ("X-Trace-Id", trace_id)])
+        headers = [
+            ("Content-Type", "application/problem+json" if status >= 400 else "application/json"),
+            ("Content-Length", str(len(body))),
+            ("X-Trace-Id", trace_id),
+            ("Cache-Control", "private, no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ]
+        start_response(f"{status} {HTTPStatus(status).phrase}", headers)
         return [body]
 
     def _respond(self, environ: Mapping[str, Any], trace_id: str, scope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -748,10 +755,11 @@ class Application:
             return 202, dict(self._inbound_event(context.tenant_id, self._body(environ)))
         raise _HttpError(404, "RESOURCE_NOT_FOUND", "找不到資源或目前無權存取")
 
-    def run_worker(self, authorization: str, operation: str, *,
+    def run_worker(self, authorization: str, operation: str, *, store_snapshot: str | None = None,
                    thread_id: str | None = None, session_id: str | None = None, work_id: str | None = None):
         """受管背景工作只接當次登入與原範圍，持久化狀態及操作鍵由原領域重讀。"""
         context = self._context({"HTTP_AUTHORIZATION": authorization})
+        self._check_snapshot(context, store_snapshot)
         self._require(context, "workbench:read", subject=_MERCHANT)
         self._require(context, "workbench:write", subject=_MERCHANT)
         if operation not in ("turn", "publication", "booking", "payment-lookup", "refund"):

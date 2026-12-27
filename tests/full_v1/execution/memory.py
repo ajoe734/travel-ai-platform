@@ -733,6 +733,11 @@ class InMemoryWorkbenchRepository:
         agg = policy.aggregate_children(children, outstanding_obligations=outstanding, stopped=is_stopped)
         target_work_status = agg.work_status
         target_group_status = agg.group_status
+        if (is_stopped and not any(c.get("required", True) for c in children)
+                and not any(c["status"] in policy.SENT_OPEN for c in children)
+                and not outstanding):
+            target_work_status = "CANCELLED"
+            target_group_status = "CANCELLED"
 
         tasks_by_id = {str(t["id"]): t for t in tasks if t["kind"] == "ACTION"}
         valid_evidence: list[dict[str, Any]] = []

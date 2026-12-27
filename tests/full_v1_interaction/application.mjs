@@ -124,6 +124,10 @@ async function exerciseAttention({ work, nid, mode }) {
     return;
   }
   if (mode === 'stale' || mode === 'updated') {
+    if (mode === 'stale') {
+      assert.equal(ui.state.phase, 'ERROR');
+      await x.click('recheck');
+    }
     assert.ok(html().includes('本人未讀 1 則') && html().includes('已受理，尚未確認送達'));
     assert.ok(!html().includes('重試原註記') && !html().includes('data-act="snooze"'));
     return;

@@ -712,9 +712,10 @@ class WorkbenchService:
                 or not {"workbench:read", "workbench:write"} <= context.capabilities
                 or self._repo.work_control_role(context.tenant_id, context.actor) not in roles):
             raise PermissionError
-        if not self._store_session:
+        store_session = self._store_session or getattr(self._store, "session", None)
+        if not store_session:
             raise MissingRequiredInputError("未組裝排程服務")
-        with self._store_session(context) as (session, scope), session.command(scope) as ctx:
+        with store_session(context) as (session, scope), session.command(scope) as ctx:
             ctx.require(*roles)
             if ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]:
                 raise PermissionError
@@ -884,10 +885,11 @@ class WorkbenchService:
             if (writable and not stopped and work["status"] not in {"COMPLETED", "FAILED", "CANCELLED"}
                     and can_stop(role, context.actor, work["principal"], bool(scheduled))):
                 actions.append("stop")
-            if scheduled and self._store_session and role in {"OPERATOR", "MANAGER"}:
+            store_session = self._store_session or getattr(self._store, "session", None)
+            if scheduled and store_session and role in {"OPERATOR", "MANAGER"}:
                 from services.publication import schedule
 
-                with self._store_session(context) as (session, scope), session.command(scope) as ctx:
+                with store_session(context) as (session, scope), session.command(scope) as ctx:
                     if ctx.tenant != tenant or ctx.actor != context.actor["actor_id"]:
                         raise PermissionError
                     zone, can_report = self._schedule_access(ctx, context, work_id)

@@ -669,6 +669,10 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                               threads=threads)
 
     class BoundSessions:
+        def __init__(self):
+            self.store_choices = getattr(sessions, "store_choices", None)
+            self.select_store = getattr(sessions, "select_store", None)
+
         def resolve(self, authorization):
             context = sessions.resolve(authorization)
             if context is None:

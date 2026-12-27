@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -96,22 +98,23 @@ def record_publication_capability(
     )
 
 
-def grant_proposal_operator(admin_database_url: str, *, tenant_id: str, actor_id: str) -> None:
+@contextmanager
+def organization_admin(admin_database_url: str):
+    """瀏覽器與資料庫測試沿用同一把遷移鎖，只在尚未安裝時加入組織擴充。"""
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
-        admin.execute(
-            "UPDATE store_membership SET store_role='OPERATOR' WHERE tenant_id=%s AND actor_id=%s",
+        admin.execute("SELECT pg_advisory_lock(61)")
+        if admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0] is None:
+            admin.execute((Path(__file__).resolve().parents[3] / "services/organization/install.sql").read_text())
+        yield admin
+
+
+def grant_proposal_operator(admin_database_url: str, *, tenant_id: str, actor_id: str) -> None:
+    """只為實際建立提案的測試店員授權。"""
+    with organization_admin(admin_database_url) as admin:
+        assert admin.execute(
+            "UPDATE store_membership SET store_role='OPERATOR' WHERE tenant_id=%s AND actor_id=%s AND revoked_at IS NULL",
             (tenant_id, actor_id),
-        )
-
-
-def create_store_case(app_database_url: str, *, tenant_id: str, actor_id: str) -> str:
-    from db.repository import case_repository
-
-    case_id = str(uuid.uuid4())
-    with db.connect(app_database_url) as conn:
-        with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
-            case_repository.create_case(conn, tenant_id=tenant_id, case_id=case_id, case_type="SERVICE_REVISION")
-    return case_id
+        ).rowcount == 1
 
 
 def setup_store(
