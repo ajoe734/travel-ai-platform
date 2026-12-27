@@ -94,3 +94,89 @@ def covers(policy, payload, principal):
                 return False
             total += int(amount["amount_minor_units"])
     return total <= int(limit["amount"]["amount_minor_units"]) if "amount" in limit else True
+
+
+STANDING_RULE_STATUSES = ("ACTIVE", "PAUSED", "REVOKED", "EXPIRED")
+
+
+def standing_rule_effective_expiry(approval: dict, payload: dict) -> str | None:
+    """回傳批准紀錄與展示內容之間較早的有效期限。"""
+    candidates = [v for v in (approval.get("expires_at"), payload.get("expires_at")) if v is not None]
+    if not candidates:
+        return None
+    return min(candidates, key=parse_timestamp)
+
+
+def standing_rule_status(
+    *,
+    expires_at: str | None,
+    revoked: bool,
+    control_history: list[dict],
+    now: str,
+) -> str:
+    """依不可逆優先序判定持續規則狀態：REVOKED > EXPIRED > PAUSED > ACTIVE。"""
+    if revoked:
+        return "REVOKED"
+    if expires_at is not None and is_at_or_before(expires_at, now):
+        return "EXPIRED"
+    effective_controls = [
+        rec for rec in control_history if is_at_or_before(rec["effective_at"], now)
+    ]
+    effective_controls.sort(key=lambda rec: rec["sequence"])
+    if effective_controls and effective_controls[-1]["action"] == "PAUSE":
+        return "PAUSED"
+    return "ACTIVE"
+
+
+def evaluate_standing_rule_effective(
+    status: str,
+    *,
+    approver_permitted: bool = True,
+    approved_at: str | None = None,
+    now: str | None = None,
+) -> tuple[bool, str | None]:
+    """回傳 ``(effective, reason)`` 供查詢、簽發、消耗與派送共用。"""
+    if status == "REVOKED":
+        return False, "REVOKED"
+    if status == "EXPIRED":
+        return False, "EXPIRED"
+    if status == "PAUSED":
+        return False, "PAUSED"
+    if approved_at is not None and now is not None and not is_at_or_before(approved_at, now):
+        return False, "NOT_YET_EFFECTIVE"
+    if not approver_permitted:
+        return False, "APPROVER_AUTHORITY_REVOKED"
+    return True, None
+
+
+def standing_rules_overlap(payload_a: dict, payload_b: dict) -> bool:
+    """兩條規則的操作、用途、目標類型、主體種類、渠道帳號與資源範圍是否重疊。"""
+    if any(
+        payload_a.get(k) != payload_b.get(k)
+        for k in ("operation", "purpose", "target_type", "principal_kind")
+    ):
+        return False
+    items_a = payload_a.get("manifest_items") or []
+    items_b = payload_b.get("manifest_items") or []
+    if len(items_a) != 1 or len(items_b) != 1:
+        return False
+    item_a, item_b = items_a[0], items_b[0]
+    if any(item_a.get(k) != item_b.get(k) for k in ("channel", "account")):
+        return False
+    if (
+        payload_a.get("resource_scope") == "TENANT_TARGET_TYPE"
+        or payload_b.get("resource_scope") == "TENANT_TARGET_TYPE"
+    ):
+        return True
+    return (
+        item_a.get("resource_ref") == item_b.get("resource_ref")
+        and item_a.get("resource_revision") == item_b.get("resource_revision")
+    )
+
+
+def standing_rules_conflict(payload_a: dict, payload_b: dict) -> bool:
+    """與 find_covering_grant 的歧義鍵一致：同 operation 與同 service_or_policy_version。"""
+    return (
+        payload_a.get("operation") == payload_b.get("operation")
+        and payload_a.get("service_or_policy_version") == payload_b.get("service_or_policy_version")
+    )

@@ -4,17 +4,102 @@ from __future__ import annotations
 import copy
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Any, Iterator
 
+from services.authorization.canonical_json import payload_hash
+from services.authorization.errors import actor_role_mismatch, cross_tenant_rejected
+from services.authorization.policy import (
+    Authority, covers, standing_rule_effective_expiry,
+)
+from services.authorization.repository import (
+    _AUTHORITY_REQUIRED_COMMANDS, _SERVER_NOW_COMMANDS,
+)
 from services.authorization.temporal import is_at_or_before
 
 
 class InMemoryAuthorizationRepository:
+    def _snapshot(self) -> dict[str, Any]:
+        return {
+            "decisions": copy.deepcopy(self._decisions),
+            "approvals": copy.deepcopy(self._approvals),
+            "approval_by_decision_revision": copy.deepcopy(self._approval_by_decision_revision),
+            "revocations": copy.deepcopy(self._revocations),
+            "authorizations": copy.deepcopy(self._authorizations),
+            "authorization_uses": copy.deepcopy(self._authorization_uses),
+            "dispatched_at": copy.deepcopy(self._dispatched_at),
+            "idempotency": copy.deepcopy(self._idempotency),
+            "nonces": copy.deepcopy(self._nonces),
+            "nonce_seq": self._nonce_seq,
+            "grants": copy.deepcopy(self._grants),
+            "rejection_reasons": copy.deepcopy(self._rejection_reasons),
+            "standing_rule_controls": copy.deepcopy(self._standing_rule_controls),
+            "work_cases": copy.deepcopy(self._work_cases),
+        }
+
+    def _restore(self, snap: dict[str, Any]) -> None:
+        self._decisions = snap["decisions"]
+        self._approvals = snap["approvals"]
+        self._approval_by_decision_revision = snap["approval_by_decision_revision"]
+        self._revocations = snap["revocations"]
+        self._authorizations = snap["authorizations"]
+        self._authorization_uses = snap["authorization_uses"]
+        self._dispatched_at = snap["dispatched_at"]
+        self._idempotency = snap["idempotency"]
+        self._nonces = snap["nonces"]
+        self._nonce_seq = snap["nonce_seq"]
+        self._grants = snap["grants"]
+        self._rejection_reasons = snap["rejection_reasons"]
+        self._standing_rule_controls = snap["standing_rule_controls"]
+        self._work_cases = snap["work_cases"]
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        with self._tx_lock:
+            snap = self._snapshot()
+            try:
+                yield
+            except BaseException:
+                self._restore(snap)
+                raise
+
     @contextmanager
     def command(self, name, args):
-        yield
+        tenant = args["tenant_id"]
+        if self.tenant is not None and tenant != self.tenant:
+            raise cross_tenant_rejected("tenant mismatch")
+        with self.transaction():
+            if name in _SERVER_NOW_COMMANDS and args.get("now") is None:
+                args["now"] = datetime.now(timezone.utc).isoformat()
+            if "idempotency_key" in args and (
+                not isinstance(args["idempotency_key"], str) or not args["idempotency_key"].strip()
+            ):
+                raise ValueError("Idempotency-Key 必填")
+            if self.authority is not None:
+                actor_key = _AUTHORITY_REQUIRED_COMMANDS.get(name)
+                if actor_key is not None:
+                    actor = args.get(actor_key)
+                    if not isinstance(actor, dict) or not actor.get("actor_kind") or not actor.get("actor_id"):
+                        raise actor_role_mismatch("未驗證操作者身分")
+                    resource_id = args.get("decision_id") or args.get("approval_id")
+                    if not self.authority.permits(
+                        tenant, actor, name, args.get("verified_actor_ref"), resource_id
+                    ):
+                        raise actor_role_mismatch("未驗證決策權限")
+            yield
 
     def validate_issue(self, auth, now):
+        if self.authority is None:
+            return None
+        work = auth["work_id"]
+        root = auth["root_business_key"]
+        p = self.authority.current(auth["tenant_id"], work["id"], root)
+        if p is None:
+            return None
+        previous = self.get_idempotency(auth["tenant_id"], work["id"], "issue", root)
+        if previous:
+            return self.get_authorization(auth["tenant_id"], previous["result_ref"]["id"])
+        self.put_idempotency(auth["tenant_id"], work["id"], "issue", root, payload_hash(p), {"id": auth["id"]})
         return None
 
     def recheck(self, authorization, now, *, dispatch, child=None):
@@ -23,12 +108,21 @@ class InMemoryAuthorizationRepository:
     def approve(self, approval, selected_option_id):
         stored, created = self.put_approval_if_absent(approval)
         if created:
+            d = self.get_decision_revision(approval["tenant_id"], approval["decision_id"]["id"], approval["reviewed_revision"])
+            if d is not None:
+                self.put_idempotency(
+                    approval["tenant_id"], d["id"], "verified", str(d["revision"]),
+                    d["payload_hash"], {"id": stored["id"]},
+                )
             self.update_decision_status(approval["tenant_id"], approval["decision_id"]["id"],
                                         approval["reviewed_revision"], "APPROVED", selected_option_id)
         return stored, created
 
-    def __init__(self) -> None:
-        self._master_lock = threading.Lock()
+    def __init__(self, *, tenant_id: str | None = None, authority: Authority | None = None) -> None:
+        self.tenant = tenant_id
+        self.authority = authority
+        self._tx_lock = threading.RLock()
+        self._master_lock = threading.RLock()
 
         # (tenant_id, decision_id) -> {revision: DecisionRequest dict}
         self._decisions: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
@@ -68,6 +162,14 @@ class InMemoryAuthorizationRepository:
         # audit sidecar, not a DecisionRequest field (the schema's additionalProperties: false
         # has no "reason" property, so it is never written onto the versioned record itself).
         self._rejection_reasons: dict[tuple[str, str, int], dict[str, Any]] = {}
+
+        # (tenant_id, approval_id) -> [control record dicts ordered by sequence]
+        self._standing_rule_controls: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        # (tenant_id, work_id) -> case_id
+        self._work_cases: dict[tuple[str, str], str] = {}
+
+    def register_work_case(self, tenant_id: str, work_id: str, case_id: str) -> None:
+        self._work_cases[(tenant_id, work_id)] = case_id
 
     # -- DecisionRequest -----------------------------------------------
 
@@ -160,12 +262,118 @@ class InMemoryAuthorizationRepository:
         approval = self.get_approval(tenant_id, approval_id)
         if approval is None:
             return False
+        decision = self.get_decision_revision(tenant_id, approval["decision_id"]["id"], approval["reviewed_revision"])
+        if decision is None or decision["status"] != "APPROVED":
+            return False
+        if decision.get("display_payload") is not None and not is_at_or_before(approval["approved_at"], at):
+            return False
         if approval.get("expires_at") is not None and is_at_or_before(approval["expires_at"], at):
             return False
         for revocation in self.list_revocations(tenant_id, approval_id):
             if is_at_or_before(revocation["effective_at"], at):
                 return False
+        if self.is_standing_rule_paused(tenant_id, approval_id, at=at):
+            return False
         return True
+
+    def list_standing_rule_controls(self, tenant_id: str, approval_id: str) -> list[dict[str, Any]]:
+        rows = self._standing_rule_controls.get((tenant_id, approval_id), [])
+        return [copy.deepcopy(r) for r in sorted(rows, key=lambda r: r["sequence"])]
+
+    def append_standing_rule_control(
+        self, tenant_id: str, approval_id: str, record: dict[str, Any]
+    ) -> dict[str, Any]:
+        key = (tenant_id, approval_id)
+        with self._master_lock:
+            rows = self._standing_rule_controls.setdefault(key, [])
+            if any(r["sequence"] == record["sequence"] for r in rows):
+                raise ValueError(f"duplicate standing rule control sequence {record['sequence']}")
+            rows.append(copy.deepcopy(record))
+        return copy.deepcopy(record)
+
+    def is_standing_rule_paused(self, tenant_id: str, approval_id: str, *, at: str | None = None) -> bool:
+        controls = self.list_standing_rule_controls(tenant_id, approval_id)
+        if at is not None:
+            controls = [c for c in controls if is_at_or_before(c["effective_at"], at)]
+        return bool(controls) and controls[-1]["action"] == "PAUSE"
+
+    def check_approver_retained(self, tenant_id: str, approval: dict[str, Any], decision_id: str) -> bool:
+        if self.authority is None:
+            return True
+        return bool(self.authority.permits(
+            tenant_id, approval["approved_by"], "retain_approval",
+            approval["verified_actor_ref"], decision_id,
+        ))
+
+    def has_grant_or_standing_rule(self, tenant_id: str, key: str) -> bool:
+        if (tenant_id, key) in self._grants:
+            return True
+        approval = self.get_approval(tenant_id, key)
+        if approval is None:
+            return False
+        d = self.get_decision_revision(tenant_id, approval["decision_id"]["id"], approval["reviewed_revision"])
+        return d is not None and d["decision_type"] == "AUTHORITY_GRANT"
+
+    def get_standing_rule_record(
+        self, tenant_id: str, approval_id: str, now: str
+    ) -> dict[str, Any] | None:
+        approval = self.get_approval(tenant_id, approval_id)
+        if approval is None:
+            return None
+        d = self.get_decision_revision(tenant_id, approval["decision_id"]["id"], approval["reviewed_revision"])
+        if d is None or d["decision_type"] != "AUTHORITY_GRANT":
+            return None
+        p = approval["approved_payload"]
+        proof = self.get_idempotency(tenant_id, d["id"], "verified", str(d["revision"]))
+        if (not proof or proof["result_ref"]["id"] != approval_id
+                or proof["request_hash"] != d["payload_hash"]
+                or not p.get("root_business_key") or not approval.get("expires_at")
+                or approval["approved_by"]["actor_kind"] != "EMPLOYEE"
+                or d.get("selected_option_id") != p.get("approval_option_id")
+                or d["payload_hash"] != payload_hash(p) or approval["payload_hash"] != d["payload_hash"]
+                or approval["scope_manifest"] != p["manifest_items"]
+                or approval.get("policy_version") != p["service_or_policy_version"]):
+            return None
+        revs = [r for r in self.list_revocations(tenant_id, approval_id) if is_at_or_before(r["effective_at"], now)]
+        revs.sort(key=lambda r: (r["effective_at"], r.get("created_at", "")))
+        revocation = revs[-1] if revs else None
+        controls = self.list_standing_rule_controls(tenant_id, approval_id)
+        authorizations = []
+        for (t, auth_id), auth in self._authorizations.items():
+            if t != tenant_id:
+                continue
+            if any(ref["id"] == approval_id for ref in auth.get("grant_refs", [])):
+                wid = auth["work_id"]["id"]
+                authorizations.append({
+                    "authorization_id": auth_id,
+                    "work_id": wid,
+                    "case_id": self._work_cases.get((tenant_id, wid), wid),
+                    "root_business_key": auth["root_business_key"],
+                    "issued_at": auth["issued_at"],
+                    "expiry": auth.get("expiry"),
+                    "dispatched": self.is_dispatched(tenant_id, auth_id),
+                })
+        authorizations.sort(key=lambda a: (a["issued_at"], a["authorization_id"]))
+        return {
+            "approval": approval,
+            "decision": d,
+            "payload": p,
+            "revocation": revocation,
+            "control_history": controls,
+            "authorizations": authorizations,
+            "approver_permitted": self.check_approver_retained(tenant_id, approval, d["id"]),
+        }
+
+    def list_standing_rule_records(self, tenant_id: str, now: str) -> list[dict[str, Any]]:
+        out = []
+        for (t, aid), approval in self._approvals.items():
+            if t != tenant_id:
+                continue
+            rec = self.get_standing_rule_record(tenant_id, aid, now)
+            if rec is not None:
+                out.append(rec)
+        out.sort(key=lambda r: (r["approval"]["approved_at"], r["approval"]["id"]), reverse=True)
+        return out
 
     # -- reject_decision reason sidecar -------------------------------------
 
@@ -185,7 +393,8 @@ class InMemoryAuthorizationRepository:
 
     def put_authorization(self, authorization: dict[str, Any]) -> None:
         for key in {r["id"] for r in authorization.get("grant_refs", [])}:
-            self.consume_grant_budget(authorization["tenant_id"], key)
+            if (authorization["tenant_id"], key) in self._grants:
+                self.consume_grant_budget(authorization["tenant_id"], key)
         self._authorizations[(authorization["tenant_id"], authorization["id"])] = copy.deepcopy(authorization)
 
     def get_authorization(self, tenant_id: str, authorization_id: str) -> dict[str, Any] | None:
@@ -197,7 +406,8 @@ class InMemoryAuthorizationRepository:
         for (t, _auth_id), auth in self._authorizations.items():
             if t != tenant_id:
                 continue
-            for ref in auth.get("approval_refs", []):
+            refs = list(auth.get("approval_refs", [])) + list(auth.get("grant_refs", []))
+            for ref in refs:
                 if ref["id"] == approval_id:
                     out.append(copy.deepcopy(auth))
                     break
@@ -284,11 +494,49 @@ class InMemoryAuthorizationRepository:
     def put_grant(self, grant: dict[str, Any]) -> None:
         self._grants[(grant["tenant_id"], grant["id"])] = copy.deepcopy(grant)
 
-    def get_grant(self, tenant_id: str, grant_id: str) -> dict[str, Any] | None:
+    def get_grant(self, tenant_id: str, grant_id: str, *, now: str | None = None) -> dict[str, Any] | None:
         row = self._grants.get((tenant_id, grant_id))
-        return copy.deepcopy(row) if row is not None else None
+        if row is not None:
+            return copy.deepcopy(row)
+        if now is None:
+            now = datetime.now(timezone.utc).isoformat()
+        approval = self.get_approval(tenant_id, grant_id)
+        if approval is None or not self.is_approval_effective(tenant_id, grant_id, now):
+            return None
+        if self.is_standing_rule_paused(tenant_id, grant_id, at=now):
+            return None
+        d = self.get_decision_revision(tenant_id, approval["decision_id"]["id"], approval["reviewed_revision"])
+        if d is None or d["decision_type"] != "AUTHORITY_GRANT":
+            return None
+        p = approval["approved_payload"]
+        proof = self.get_idempotency(tenant_id, d["id"], "verified", str(d["revision"]))
+        if (not proof or proof["result_ref"]["id"] != grant_id
+                or proof["request_hash"] != d["payload_hash"]
+                or not p.get("root_business_key") or not approval.get("expires_at")
+                or approval["approved_by"]["actor_kind"] != "EMPLOYEE"
+                or d.get("selected_option_id") != p.get("approval_option_id")
+                or d["payload_hash"] != payload_hash(p) or approval["payload_hash"] != d["payload_hash"]
+                or approval["scope_manifest"] != p["manifest_items"]
+                or approval.get("policy_version") != p["service_or_policy_version"]
+                or not self.check_approver_retained(tenant_id, approval, d["id"])):
+            return None
+        expiry = standing_rule_effective_expiry(approval, p) or p["expires_at"]
+        count = sum(
+            1 for (t, _aid), auth in self._authorizations.items()
+            if t == tenant_id and any(ref["id"] == grant_id for ref in auth.get("grant_refs", []))
+        )
+        return {
+            "id": grant_id,
+            "expiry": expiry,
+            "capabilities": [p["operation"]],
+            "budget_remaining": p["max_uses"] - count,
+            "payload": p,
+            "paused": False,
+            "revoked": False,
+        }
 
     def find_covering_grant(self, tenant_id: str, capability: str, now: str, **kwargs) -> dict[str, Any] | None:
+        # Legacy stand-in grants (ENG-03 tests)
         for (t, _gid), grant in self._grants.items():
             if t != tenant_id:
                 continue
@@ -301,6 +549,35 @@ class InMemoryAuthorizationRepository:
             if grant.get("budget_remaining") is not None and grant["budget_remaining"] <= 0:
                 continue
             return copy.deepcopy(grant)
+
+        # Standing rules (AUTHORITY_GRANT approvals) with strict conflict check
+        work_id = kwargs.get("work_id")
+        root_business_key = kwargs.get("root_business_key")
+        current = None
+        if self.authority is not None and work_id is not None and root_business_key is not None:
+            current = self.authority.current(tenant_id, work_id["id"], root_business_key)
+        candidates = []
+        for (t, aid) in list(self._approvals.keys()):
+            if t != tenant_id:
+                continue
+            grant = self.get_grant(tenant_id, aid, now=now)
+            if grant is None or capability not in grant.get("capabilities", []):
+                continue
+            if current is not None and grant["payload"]["service_or_policy_version"] != current["service_or_policy_version"]:
+                continue
+            candidates.append(grant)
+        if len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        if current is not None:
+            principal = {"actor_kind": current.get("principal_kind", "AI_AGENT")}
+            if not covers(candidate["payload"], current, principal):
+                return None
+        if candidate["budget_remaining"] > 0 or (
+            work_id is not None and root_business_key is not None
+            and self.get_idempotency(tenant_id, work_id["id"], "issue", root_business_key)
+        ):
+            return candidate
         return None
 
     def consume_grant_budget(self, tenant_id: str, grant_id: str) -> None:

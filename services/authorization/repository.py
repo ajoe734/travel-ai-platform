@@ -14,7 +14,30 @@ from .errors import (actor_role_mismatch, authorization_scope_mismatch, authoriz
 from .temporal import parse_timestamp, is_at_or_before
 from . import schema_validation
 from .errors import policy_approval_required, unverified_approval_rejected
-from .policy import Authority, covers, validate_evidence, require, target_hash, validate_display
+from .policy import (
+    Authority, covers, require, standing_rule_effective_expiry,
+    target_hash, validate_display, validate_evidence,
+)
+
+_AUTHORITY_REQUIRED_COMMANDS = {
+    "approve_decision": "approved_by",
+    "reject_decision": "rejected_by",
+    "revoke_approval": "revoked_by",
+    "pause_standing_rule": "paused_by",
+    "resume_standing_rule": "resumed_by",
+    "list_standing_rules": "actor",
+    "get_standing_rule": "actor",
+    "preview_standing_rule_impact": "actor",
+}
+
+_SERVER_NOW_COMMANDS = {
+    "record_customer_consent",
+    "list_standing_rules",
+    "get_standing_rule",
+    "preview_standing_rule_impact",
+    "pause_standing_rule",
+    "resume_standing_rule",
+}
 
 
 def __getattr__(name):
@@ -58,17 +81,23 @@ class PostgresAuthorizationRepository:
         with db.tenant_transaction(self.conn, tenant):
             approvals.lock_authority(self.conn, tenant)
             now = self.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
-            if name == "record_customer_consent":
+            if name in _SERVER_NOW_COMMANDS or "now" in args:
                 args["now"] = now
-            for field in ("now", "issued_at", "used_at", "approved_at", "created_at"):
+            for field in ("issued_at", "used_at", "approved_at", "created_at"):
                 if field in args:
                     args[field] = now
-            if "idempotency_key" in args and not args["idempotency_key"].strip():
+            if "idempotency_key" in args and (
+                not isinstance(args["idempotency_key"], str) or not args["idempotency_key"].strip()
+            ):
                 raise ValueError("Idempotency-Key 必填")
-            for key in ("approved_by", "rejected_by", "revoked_by"):
-                if key in args and not self.authority.permits(
-                    tenant, args[key], name, args.get("verified_actor_ref"),
-                    args.get("decision_id", args.get("approval_id"))
+            actor_key = _AUTHORITY_REQUIRED_COMMANDS.get(name)
+            if actor_key is not None:
+                actor = args.get(actor_key)
+                if not isinstance(actor, dict) or not actor.get("actor_kind") or not actor.get("actor_id"):
+                    raise actor_role_mismatch("未驗證操作者身分")
+                resource_id = args.get("decision_id") or args.get("approval_id")
+                if not self.authority.permits(
+                    tenant, actor, name, args.get("verified_actor_ref"), resource_id
                 ):
                     raise actor_role_mismatch("未驗證決策權限")
             yield
@@ -176,7 +205,131 @@ class PostgresAuthorizationRepository:
         return wire(row, "decision_id")
 
     def is_approval_effective(self, tenant, key, now):
-        return approvals.approval_is_effective(self.conn, tenant_id=tenant, approval_id=key, now=now)
+        return (
+            approvals.approval_is_effective(self.conn, tenant_id=tenant, approval_id=key, now=now)
+            and not self.is_standing_rule_paused(tenant, key, at=now)
+        )
+
+    def list_standing_rule_controls(self, tenant, approval_id):
+        rows = self.conn.execute(
+            """SELECT response_snapshot FROM idempotency_key_record
+               WHERE tenant_id=%s AND actor_id=%s AND operation='authorization.standing_rule_control'
+               ORDER BY CASE WHEN idempotency_key ~ '^[0-9]+$' THEN idempotency_key::integer END ASC,
+                        idempotency_key ASC""",
+            (tenant, approval_id),
+        ).fetchall()
+        return [dict(row[0]) for row in rows]
+
+    def append_standing_rule_control(self, tenant, approval_id, record):
+        self.put_idempotency(
+            tenant, approval_id, "standing_rule_control", str(record["sequence"]),
+            payload_hash(record), record,
+        )
+        return dict(record)
+
+    def is_standing_rule_paused(self, tenant, approval_id, *, at=None):
+        controls = self.list_standing_rule_controls(tenant, approval_id)
+        if at is not None:
+            controls = [c for c in controls if is_at_or_before(c["effective_at"], at)]
+        return bool(controls) and controls[-1]["action"] == "PAUSE"
+
+    def check_approver_retained(self, tenant, approval, decision_id):
+        return bool(self.authority.permits(
+            tenant, approval["approved_by"], "retain_approval",
+            approval["verified_actor_ref"], decision_id,
+        ))
+
+    def has_grant_or_standing_rule(self, tenant, key):
+        row = self.conn.execute(
+            """SELECT 1 FROM approval_record a
+               JOIN decision_request d
+                 ON (a.tenant_id,a.decision_id,a.reviewed_revision)=(d.tenant_id,d.id,d.revision)
+               WHERE a.tenant_id=%s AND a.id=%s AND d.decision_type='AUTHORITY_GRANT'
+               LIMIT 1""",
+            (tenant, key),
+        ).fetchone()
+        return row is not None
+
+    def get_standing_rule_record(self, tenant, approval_id, now):
+        row = self.conn.execute(
+            """SELECT a.id FROM approval_record a
+               JOIN decision_request d
+                 ON (a.tenant_id,a.decision_id,a.reviewed_revision)=(d.tenant_id,d.id,d.revision)
+               WHERE a.tenant_id=%s AND a.id=%s AND d.decision_type='AUTHORITY_GRANT'""",
+            (tenant, approval_id),
+        ).fetchone()
+        if not row:
+            return None
+        a = self.get_approval(tenant, approval_id)
+        if not a:
+            return None
+        d = self.get_decision_revision(tenant, a["decision_id"]["id"], a["reviewed_revision"])
+        if not d:
+            return None
+        p = a["approved_payload"]
+        proof = self.get_idempotency(tenant, d["id"], "verified", str(d["revision"]))
+        if (not proof or proof["result_ref"]["id"] != approval_id
+                or proof["request_hash"] != d["payload_hash"]
+                or not p.get("root_business_key") or not a.get("expires_at")
+                or a["approved_by"]["actor_kind"] != "EMPLOYEE"
+                or d["selected_option_id"] != p.get("approval_option_id")
+                or d["payload_hash"] != payload_hash(p) or a["payload_hash"] != d["payload_hash"]
+                or a["scope_manifest"] != p["manifest_items"]
+                or a["policy_version"] != p["service_or_policy_version"]):
+            return None
+        rev_row = self.conn.execute(
+            """SELECT to_jsonb(r) FROM approval_revocation r
+               WHERE tenant_id=%s AND approval_id=%s AND effective_at <= %s
+               ORDER BY effective_at DESC, created_at DESC LIMIT 1""",
+            (tenant, approval_id, now),
+        ).fetchone()
+        revocation = wire(rev_row[0], "approval_id") if rev_row else None
+        controls = self.list_standing_rule_controls(tenant, approval_id)
+        auth_rows = self.conn.execute(
+            """SELECT ea.id, ea.work_id, w.case_id, ea.root_business_key, ea.issued_at, ea.expiry
+               FROM execution_authorization ea
+               JOIN work w ON (w.tenant_id, w.id) = (ea.tenant_id, ea.work_id)
+               WHERE ea.tenant_id=%s AND ea.grant_refs @> %s
+               ORDER BY ea.issued_at ASC, ea.id ASC""",
+            (tenant, Jsonb([ref(tenant, approval_id)])),
+        ).fetchall()
+        authorizations = [
+            {
+                "authorization_id": str(r[0]),
+                "work_id": str(r[1]),
+                "case_id": str(r[2]),
+                "root_business_key": r[3],
+                "issued_at": r[4].isoformat() if isinstance(r[4], datetime) else r[4],
+                "expiry": (r[5].isoformat() if isinstance(r[5], datetime) else r[5]) if r[5] is not None else None,
+                "dispatched": self.is_dispatched(tenant, str(r[0])),
+            }
+            for r in auth_rows
+        ]
+        return {
+            "approval": a,
+            "decision": d,
+            "payload": p,
+            "revocation": revocation,
+            "control_history": controls,
+            "authorizations": authorizations,
+            "approver_permitted": self.check_approver_retained(tenant, a, d["id"]),
+        }
+
+    def list_standing_rule_records(self, tenant, now):
+        rows = self.conn.execute(
+            """SELECT a.id FROM approval_record a
+               JOIN decision_request d
+                 ON (a.tenant_id,a.decision_id,a.reviewed_revision)=(d.tenant_id,d.id,d.revision)
+               WHERE a.tenant_id=%s AND d.decision_type='AUTHORITY_GRANT'
+               ORDER BY a.approved_at DESC, a.id ASC""",
+            (tenant,),
+        ).fetchall()
+        out = []
+        for (aid,) in rows:
+            rec = self.get_standing_rule_record(tenant, str(aid), now)
+            if rec is not None:
+                out.append(rec)
+        return out
 
     def put_revocation_if_absent(self, tenant, key, r):
         row = self.conn.execute("""SELECT to_jsonb(r) FROM approval_revocation r
@@ -204,6 +357,8 @@ class PostgresAuthorizationRepository:
         a = self.get_approval(self.tenant, key)
         if not a or not self.is_approval_effective(self.tenant, key, now):
             return None
+        if grant and self.is_standing_rule_paused(self.tenant, key, at=now):
+            return None
         d = self.get_decision_latest(self.tenant, a["decision_id"]["id"])
         p = a["approved_payload"]
         proof = self.get_idempotency(self.tenant, d["id"], "verified", str(d["revision"]))
@@ -220,14 +375,17 @@ class PostgresAuthorizationRepository:
             return None
         return p
 
-    def get_grant(self, tenant, key):
-        now = self.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+    def get_grant(self, tenant, key, *, now=None):
+        if now is None:
+            now = self.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
         p = self._basis(key, now, grant=True)
         if p:
+            a = self.get_approval(tenant, key)
+            expiry = standing_rule_effective_expiry(a, p) or p["expires_at"]
             count = self.conn.execute("""SELECT count(*) FROM execution_authorization
                 WHERE tenant_id=%s AND grant_refs @> %s""", (tenant, Jsonb([ref(tenant, key)]))).fetchone()[0]
-            return dict(id=key, expiry=p["expires_at"], capabilities=[p["operation"]],
-                        budget_remaining=p["max_uses"] - count, payload=p)
+            return dict(id=key, expiry=expiry, capabilities=[p["operation"]],
+                        budget_remaining=p["max_uses"] - count, payload=p, paused=False, revoked=False)
 
     def find_covering_grant(self, tenant, capability, now, *, work_id, root_business_key):
         p, _, principal = self._current(work_id, root_business_key)
@@ -236,7 +394,7 @@ class PostgresAuthorizationRepository:
             ON (a.tenant_id,a.decision_id,a.reviewed_revision)=(d.tenant_id,d.id,d.revision)
             WHERE a.tenant_id=%s AND d.decision_type='AUTHORITY_GRANT'
             AND a.approved_payload->>'operation'=%s""", (tenant, capability)):
-            grant = self.get_grant(tenant, str(row[0]))
+            grant = self.get_grant(tenant, str(row[0]), now=now)
             if grant and grant["payload"]["service_or_policy_version"] == p["service_or_policy_version"]:
                 candidates.append(grant)
         if len(candidates) == 1 and covers(candidates[0]["payload"], p, principal):

@@ -30,3 +30,58 @@
 | 兩執行者競爭及重啟查核 | approval_repository.lock_authority、repository.py 的 put_authorization_use_if_absent | 原版僅程序內鎖。兩條獨立 app_role 連線取得同一 use，關閉後第三條新連線查回相同紀錄及 task 指標 | hosted pytest tests/db -v 退出 0，test_competing_use_and_revocation 兩種依據均通過 | 驗證跨連線持久性，未重啟 PG 主機 |
 | V1-AT-025、026、050、058 政策與旅客接受 | policy.py 的 covers、validate_evidence，repository.py 的 _consent、validate_issue | 原版僅查 capability。標準退款兩個 Work 各取得授權，第三案停下。超額、矛盾、改口、改價、冒用、沉默、OAuth 和模型聲稱被拒 | test_policy.py 及 hosted 的 test_policy_reusable_for_two_works_only、test_consent_and_policy_limits、test_reject_stale_and_replayed_evidence、test_conflicting_grants_and_explicit_grant_do_not_bypass_policy 通過，退出 0 | 文字及語音原件由受信任來源替身提供，未接電信或金流 |
 | 既有入口與回歸 | db/repository/approval_repository.py 的 approval_is_effective | [a314a93](https://github.com/ajoe734/travel-ai-platform/actions/runs/49792651514) 刊登流程沿用較早查詢時間，2 例失敗。限定有展示內容的決策查生效起點後 [d2dc1a5](https://github.com/ajoe734/travel-ai-platform/actions/runs/49792935073) 通過。無展示內容的舊刊登維持原截止及撤回判定 | 本機 python -m pytest tests --ignore=tests/db -q 共 206 通過，python3 scripts/validate_repository.py 與 python3 scripts/check_secret_hygiene.py 均退出 0。VM 無資料庫，初次 PG 3 skip。最終 hosted PG 79 通過，其中本任務 8 項 | 待 Antigravity 獨審。未部署或呼叫真實供應商 |
+
+## 持續授權規則生命週期（FV1-UI-MERCHANT-DEV-2）
+
+基線為 `15a63fa28f13e6a966e294040fa0374c40989754`（`origin/dev`），母卡為 `FV1-UI-MERCHANT`。本版只補齊領域層 `services/authorization/` 與對應測試，不新增資料表或 migration，不修改 `clients/full_v1/`、`services/application/` 或 `services/onboarding/`。
+
+### 儲存與權限設計
+
+- **無新資料表／無 migration**：暫停與恢復控制紀錄採 append-only 方式保存於既有 `idempotency_key_record`（`operation = 'authorization.standing_rule_control'`，`actor_id = approval_id` UUID，`idempotency_key = str(sequence)`，`request_hash = payload_hash(record)`，`response_snapshot = Jsonb(record)`），直接沿用既有 RLS、`forbid_update_delete()` 不可變觸發器及主鍵唯一約束。查詢以數值序號排序（`CASE WHEN idempotency_key ~ '^[0-9]+$' THEN idempotency_key::integer END ASC`）。`approval_record` 永不修改。
+- **統一權限與伺服器時鐘**：`PostgresAuthorizationRepository.command()` 以 `_AUTHORITY_REQUIRED_COMMANDS` 統一對 `approve_decision`、`reject_decision`、`revoke_approval`、`pause_standing_rule`、`resume_standing_rule`、`list_standing_rules`、`get_standing_rule`、`preview_standing_rule_impact` 執行 `Authority.permits(...)` 檢查，欠缺合法操作者結構或無權均拋 `ACTOR_ROLE_MISMATCH`；對 `_SERVER_NOW_COMMANDS` 一律以資料庫 `clock_timestamp()` 覆寫 `now`，防止呼叫端偽造時間。
+- **狀態優先序與統一派送保護**：`services/authorization/policy.py::standing_rule_status` 依 `REVOKED > EXPIRED > PAUSED > ACTIVE` 判定狀態；`evaluate_standing_rule_effective` 另核對生效起點與原批准人 `retain_approval`。`issue_execution_authorization`、`try_issue_policy_covered_authorization`、`consume_authorization_use`、`precheck_before_dispatch`、`mark_dispatched` 共用 `_require_approval_effective` 與 `_require_grant_effective`；暫停、撤回或到期後新動作全部拒絕（`AUTHORIZATION_REVOKED`／`AUTHORIZATION_STALE`），已送出動作依 `revoke_approval` 既有分類標記 `DISPATCHED_PROCEEDS_TO_RECONCILIATION` 並保留 `root_business_key` 供查核。
+
+### 公開方法與錯誤語意
+
+所有方法位於 `services/authorization/service.py::AuthorizationService`：
+
+| 方法 | 用途與回傳重點 | 主要錯誤 |
+|---|---|---|
+| `list_standing_rules(*, tenant_id, actor, now=None, verified_actor_ref=None, status=None, operation=None)` | 列出租戶內所有 `AUTHORITY_GRANT` 規則（可依狀態／操作篩選），每筆含對象、操作、用途、金額與次數上限、`used_count`／`remaining_uses`、效期、政策版本、批准人、狀態、`control_sequence`、`control_history`、`referenced_cases` | `CROSS_TENANT_REFERENCE_REJECTED`、`ACTOR_ROLE_MISMATCH`、`ValueError`（非法 status） |
+| `get_standing_rule(*, tenant_id, approval_id, actor, now=None, verified_actor_ref=None)` | 讀取單筆規則完整投影（含已暫停／已撤回／已到期紀錄） | `CROSS_TENANT_REFERENCE_REJECTED`、`ACTOR_ROLE_MISMATCH` |
+| `preview_standing_rule_impact(*, tenant_id, action, actor, now=None, approval_id=None, candidate_payload=None, expected_policy_version=None, verified_actor_ref=None)` | 支援 `CREATE`／`PAUSE`／`RESUME`／`REVOKE`，**不寫入任何狀態**（`persisted: False`）。回傳 `can_apply`、`blockers`、`overlapping_rules`、`conflicting_rules`、`not_yet_dispatched_authorizations`、`dispatched_authorizations` 與 `auto_coverage`（模擬 `find_covering_grant` 的單筆歧義規則，說明暫停衝突中一筆後哪一條 `approval_id` 會生效） | `CROSS_TENANT_REFERENCE_REJECTED`、`ACTOR_ROLE_MISMATCH`、`ValueError` |
+| `pause_standing_rule(*, tenant_id, approval_id, paused_by, reason, expected_sequence, idempotency_key, now=None, verified_actor_ref=None)` | 附加 `PAUSE` 控制紀錄（不改寫 `approval_record`），回傳 `control`、`status: "PAUSED"`、`resent`、`affected_authorizations`（`NOT_YET_DISPATCHED_BLOCKED` 或 `DISPATCHED_PROCEEDS_TO_RECONCILIATION`）；同鍵同內容重送回 `resent: True` | `CROSS_TENANT_REFERENCE_REJECTED`、`ACTOR_ROLE_MISMATCH`、`VERSION_CONFLICT`、`IDEMPOTENCY_CONFLICT`、`AUTHORIZATION_REVOKED`、`AUTHORIZATION_STALE`、`ValueError` |
+| `resume_standing_rule(*, tenant_id, approval_id, resumed_by, reason, expected_sequence, expected_policy_version, idempotency_key, now=None, verified_actor_ref=None)` | 重新核對操作者權限（限 `EMPLOYEE`）、原批准人 `retain_approval`、撤回狀態、效期、`expected_policy_version`、`expected_sequence` 後附加 `RESUME` 控制紀錄；保留原已使用次數不重設 | 同上（另含原批准人失權 `ACTOR_ROLE_MISMATCH`、版本不符或到期 `AUTHORIZATION_STALE`） |
+
+### Convergence 差異同步與保留原作者
+
+比對 `.artifacts/task-drafts/convergence`（`80612611..d2a406af`）：
+
+- **已採納（提交 `711ea7bb`，保留原作者 `ajoe734 <169176954+ajoe734@users.noreply.github.com>`、`Original-LLM-Agent: Codex`）**：`eab0168b`、`7d0883c0`、`87bdaaf8` 之領域層差異——`Authority` 預設 fail-closed、`PostgresAuthorizationRepository` 選填 `nonce_actor_id`、`REJECTED` 必須帶選項、`_current` 對 `None` 拋 `AUTHORIZATION_STALE`、`memory.py::issue_nonce` 選填 `actor_id`、`test_policy.py::test_confirmation_only_cannot_approve_or_dispatch`。
+- **未採納**：`34f1a2bb` 移除 `repository.py::__getattr__`（`tests/authorization_service_test.py` 與 `tests/eng09_fault_drill_test.py` 不在本卡 `write_scopes`，仍透過該入口匯入 `InMemoryAuthorizationRepository`）；`a004a275`／`bde3f3d6` 的 `services/application/rules.py`（應用層不在本卡範圍）。
+
+### `services/onboarding/service.py` 核對紀錄（交回母卡）
+
+- `services/onboarding/service.py:382` 的 `_grant()` 透過 `PostgresAuthorizationRepository.get_grant(ctx.tenant, str(key))`（向後相容 `now=None` 預設取資料庫 `clock_timestamp()`）讀取持續規則。
+- 因為 `get_grant()` 與 `_basis()` 現在都會排除暫停中規則，暫停規則在導入就緒度判定中會自動 fail closed（不會被視為有效政策或誤判為 `READY`）；且當兩條規則衝突時暫停其中一筆，另一筆會自然成為唯一候選。
+- **後續協調項**：`onboarding` 目前未區分「尚未核准任何規則」與「規則已被暫停」，若母卡 `FV1-UI-MERCHANT` 的 UI-20／導入畫面需要顯示「規則暫停中」提示，請由母卡另行協調修改 `services/onboarding/service.py`。
+
+### 交回母卡 `FV1-UI-MERCHANT` 的 `rules` 操作對應
+
+UI-20、正式 HTTP、瀏覽器與實機驗收仍由母卡 `FV1-UI-MERCHANT` 完成；建議接線對應如下：
+
+- `list`／讀取：`AuthorizationService.list_standing_rules`、`AuthorizationService.get_standing_rule`
+- `preview`：`AuthorizationService.preview_standing_rule_impact`（`CREATE`／`PAUSE`／`RESUME`／`REVOKE`）
+- `save`：沿用既有 `create_decision`／`propose_revision`／`approve_decision`（`decision_type="AUTHORITY_GRANT"`）
+- `pause`：`AuthorizationService.pause_standing_rule`（需 `expected_sequence` 與 `idempotency_key`）
+- `resume`：`AuthorizationService.resume_standing_rule`（需 `expected_sequence`、`expected_policy_version` 與 `idempotency_key`）
+- `withdraw`：沿用既有 `revoke_approval`
+
+### 驗證紀錄（§0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+|---|---|---|---|---|
+| 重現持續規則缺少清單、影響預覽、暫停與恢復 | `services/authorization/service.py`（5 個新方法）、`repository.py`、`policy.py` | 基線 `15a63fa2` probe 回傳缺少 5 個方法（exit 1），`test_standing_rules.py` 6 failed（exit 1）；修正後 `test_standing_rules.py` 與既有授權測試 108 passed（exit 0） | `fv1-ui-operations-dev-venv/bin/python -m pytest tests/full_v1/authorization tests/authorization_service_test.py tests/eng09_fault_drill_test.py -v`（exit 0，108 passed） | 本機 VM 無 PostgreSQL，PG 實跑見 hosted CI |
+| 規則讀取、跨租戶、權限拒絕與衝突預覽零寫入 | `repository.py::_AUTHORITY_REQUIRED_COMMANDS`、`service.py::preview_standing_rule_impact`、`policy.py::standing_rules_conflict` | 新增單元與 PG 案例；無權 `ACTOR_ROLE_MISMATCH`、跨租戶／切店 `CROSS_TENANT_REFERENCE_REJECTED`、預覽零寫入且標明暫停後生效規則 | 同上單元測試（exit 0）；`pytest --collect-only tests/db/full_v1_authorization/test_authorization.py tests/db/full_v1_authorization/test_standing_rule_lifecycle.py -q`（exit 0，15 collected） | PG16 `app_role`／RLS／真實 `clock_timestamp()` 待本 PR hosted `db-repository-tests` 執行確認 |
+| 暫停／恢復、統一派送保護、並發與交易回滾 | `service.py::_require_grant_effective`、`pause_standing_rule`、`resume_standing_rule`、`tests/full_v1/authorization/memory.py` | 暫停阻擋簽發、使用、`precheck_before_dispatch`、`mark_dispatched`；已送出標記查核；恢復重驗權限、原批准人、效期、撤回與政策版；並發與回滾只生效一次 | `fv1-ui-operations-dev-venv/bin/python -m pytest tests/full_v1/execution tests/full_v1/publication tests/full_v1/improvement tests/full_v1/onboarding -q`（exit 0，765 passed） | 未接真實金流、外部渠道或 HTTP／瀏覽器 |
+| 靜態驗證、清冊與密鑰衛生 | 未新增套件或 migration | 全數通過 | `validate_repository.py`、`check_secret_hygiene.py`、`full_v1_inventory.py`、`unittest discover -s tests/full_v1/inventory -v`（12 ok）、`eng09_preflight.py --env-file .env.example --example`（全 exit 0） | 完整 CI（`validate`、`db-migration-lifecycle`、`db-repository-tests`）於 PR 建立後對候選 SHA 執行 |

@@ -23,6 +23,14 @@ from .errors import (
     unverified_approval_rejected,
     version_conflict,
 )
+from .policy import (
+    STANDING_RULE_STATUSES,
+    evaluate_standing_rule_effective,
+    standing_rule_effective_expiry,
+    standing_rule_status,
+    standing_rules_conflict,
+    standing_rules_overlap,
+)
 from .repository import PostgresAuthorizationRepository
 from .temporal import is_at_or_before
 
@@ -470,11 +478,7 @@ class AuthorizationService:
         for ref in approval_refs or []:
             if ref["tenant_id"] != tenant_id:
                 raise cross_tenant_rejected("approval_refs entry belongs to a different tenant")
-            approval = self.repository.get_approval(tenant_id, ref["id"])
-            if approval is None:
-                raise cross_tenant_rejected("approval not found in this tenant")
-            if not self.repository.is_approval_effective(tenant_id, ref["id"], now):
-                raise authorization_revoked(f"approval {ref['id']} has been revoked")
+            approval = self._require_approval_effective(tenant_id, ref["id"], now, for_issue=True)
             scope_by_item_id = {s["item_id"]: s for s in approval["scope_manifest"]}
             for item in manifest:
                 scope_item = scope_by_item_id.get(item["item_id"])
@@ -493,12 +497,7 @@ class AuthorizationService:
         for ref in grant_refs or []:
             if ref["tenant_id"] != tenant_id:
                 raise cross_tenant_rejected("grant_refs entry belongs to a different tenant")
-            grant = self.repository.get_grant(tenant_id, ref["id"])
-            if grant is None:
-                raise cross_tenant_rejected("grant not found in this tenant")
-            if grant.get("revoked") or is_at_or_before(grant["expiry"], now):
-                raise authorization_revoked(f"grant {ref['id']} is revoked or expired")
-
+            grant = self._require_grant_effective(tenant_id, ref["id"], now, for_issue=True)
             grants[ref["id"]] = grant
             covered_capabilities.update(grant.get("capabilities", []))
         if grant_refs:
@@ -583,18 +582,37 @@ class AuthorizationService:
 
     # -- AuthorizationUse + pre-dispatch recheck (SD §5/§6) -----------------------
 
+    def _require_approval_effective(
+        self, tenant_id: str, approval_id: str, now: str, *, for_issue: bool
+    ) -> dict[str, Any] | None:
+        approval = None
+        if for_issue:
+            approval = self.repository.get_approval(tenant_id, approval_id)
+            if approval is None:
+                raise cross_tenant_rejected("approval not found in this tenant")
+        if not self.repository.is_approval_effective(tenant_id, approval_id, now):
+            raise authorization_revoked(f"approval {approval_id} has been revoked, paused, or expired")
+        return approval
+
+    def _require_grant_effective(
+        self, tenant_id: str, grant_id: str, now: str, *, for_issue: bool
+    ) -> dict[str, Any]:
+        grant = self.repository.get_grant(tenant_id, grant_id, now=now)
+        if grant is not None and not grant.get("revoked") and not grant.get("paused") and not is_at_or_before(grant["expiry"], now):
+            return grant
+        if for_issue and not self.repository.has_grant_or_standing_rule(tenant_id, grant_id):
+            raise cross_tenant_rejected("grant not found in this tenant")
+        raise authorization_revoked(
+            f"grant {grant_id} backing this authorization is paused, revoked, expired, or unavailable"
+        )
+
     def _check_authorization_still_valid(self, tenant_id: str, authorization: dict[str, Any], now: str) -> None:
         if authorization.get("expiry") and is_at_or_before(authorization["expiry"], now):
             raise authorization_stale(f"authorization {authorization['id']} expired at {authorization['expiry']}")
         for ref in authorization.get("approval_refs", []):
-            if not self.repository.is_approval_effective(tenant_id, ref["id"], now):
-                raise authorization_revoked(f"approval {ref['id']} backing this authorization has been revoked")
+            self._require_approval_effective(tenant_id, ref["id"], now, for_issue=False)
         for ref in authorization.get("grant_refs", []):
-            grant = self.repository.get_grant(tenant_id, ref["id"])
-            if grant is None or grant.get("revoked") or is_at_or_before(grant["expiry"], now):
-                raise authorization_revoked(
-                    f"grant {ref['id']} backing this authorization is missing, revoked, or expired"
-                )
+            self._require_grant_effective(tenant_id, ref["id"], now, for_issue=False)
 
     @_command
     def consume_authorization_use(
@@ -720,3 +738,499 @@ class AuthorizationService:
                     else:
                         affected.append({"authorization_id": auth_id, "outcome": "NOT_YET_DISPATCHED_BLOCKED"})
         return {"revocation": stored, "resent": not created, "affected_authorizations": affected}
+
+    # -- Standing rules (AUTHORITY_GRANT lifecycle, preview, pause/resume) --------
+
+    def _project_standing_rule(self, record: dict[str, Any], now: str) -> dict[str, Any]:
+        approval = record["approval"]
+        decision = record["decision"]
+        payload = record["payload"]
+        revocation = record["revocation"]
+        controls = record["control_history"]
+        authorizations = record["authorizations"]
+        approver_permitted = bool(record["approver_permitted"])
+
+        expires_at = standing_rule_effective_expiry(approval, payload)
+        status = standing_rule_status(
+            expires_at=expires_at,
+            revoked=revocation is not None,
+            control_history=controls,
+            now=now,
+        )
+        effective, _reason = evaluate_standing_rule_effective(
+            status,
+            approver_permitted=approver_permitted,
+            approved_at=approval.get("approved_at"),
+            now=now,
+        )
+        limit_item = payload["manifest_items"][0]
+        max_uses = payload["max_uses"]
+        used_count = len(authorizations)
+        control_sequence = max((c["sequence"] for c in controls), default=0)
+        return {
+            "approval_id": approval["id"],
+            "decision_id": decision["id"],
+            "reviewed_revision": approval["reviewed_revision"],
+            "tenant_id": approval["tenant_id"],
+            "status": status,
+            "control_sequence": control_sequence,
+            "effective": effective,
+            "approver_authority_valid": approver_permitted,
+            "principal_kind": payload["principal_kind"],
+            "target_type": payload["target_type"],
+            "target_id": payload["target_id"],
+            "target_revision": payload["target_revision"],
+            "resource_scope": payload.get("resource_scope", "RESOURCE_REVISION"),
+            "resource_ref": limit_item.get("resource_ref"),
+            "resource_revision": limit_item.get("resource_revision"),
+            "channel": limit_item.get("channel"),
+            "account": limit_item.get("account"),
+            "operation": payload["operation"],
+            "purpose": payload["purpose"],
+            "data_purpose": payload["data_purpose"],
+            "amount_limit": limit_item.get("amount"),
+            "max_uses": max_uses,
+            "used_count": used_count,
+            "remaining_uses": max(0, max_uses - used_count),
+            "approved_at": approval["approved_at"],
+            "expires_at": expires_at,
+            "policy_version": approval.get("policy_version") or payload["service_or_policy_version"],
+            "approved_by": approval["approved_by"],
+            "verified_actor_ref": approval["verified_actor_ref"],
+            "payload_hash": approval["payload_hash"],
+            "revocation": revocation,
+            "control_history": controls,
+            "referenced_cases": [
+                {
+                    "case_id": auth["case_id"],
+                    "work_id": auth["work_id"],
+                    "authorization_id": auth["authorization_id"],
+                    "root_business_key": auth["root_business_key"],
+                    "issued_at": auth["issued_at"],
+                    "dispatched": auth["dispatched"],
+                }
+                for auth in authorizations
+            ],
+        }
+
+    def _classify_affected_authorizations(
+        self, tenant_id: str, approval_id: str
+    ) -> list[dict[str, Any]]:
+        affected: list[dict[str, Any]] = []
+        for authorization in self.repository.find_authorizations_referencing_approval(tenant_id, approval_id):
+            auth_id = authorization["id"]
+            with self.repository.lock_for(tenant_id, auth_id):
+                if self.repository.is_dispatched(tenant_id, auth_id):
+                    affected.append({
+                        "authorization_id": auth_id,
+                        "outcome": "DISPATCHED_PROCEEDS_TO_RECONCILIATION",
+                    })
+                else:
+                    affected.append({
+                        "authorization_id": auth_id,
+                        "outcome": "NOT_YET_DISPATCHED_BLOCKED",
+                    })
+        return affected
+
+    @_command
+    def list_standing_rules(
+        self,
+        *,
+        tenant_id: str,
+        actor: dict[str, Any],
+        now: str | None = None,
+        verified_actor_ref: str | None = None,
+        status: str | None = None,
+        operation: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if status is not None and status not in STANDING_RULE_STATUSES:
+            raise ValueError(f"status must be one of {STANDING_RULE_STATUSES}")
+        records = self.repository.list_standing_rule_records(tenant_id, now)
+        out = [self._project_standing_rule(rec, now) for rec in records]
+        if status is not None:
+            out = [r for r in out if r["status"] == status]
+        if operation is not None:
+            out = [r for r in out if r["operation"] == operation]
+        return out
+
+    @_command
+    def get_standing_rule(
+        self,
+        *,
+        tenant_id: str,
+        approval_id: str,
+        actor: dict[str, Any],
+        now: str | None = None,
+        verified_actor_ref: str | None = None,
+    ) -> dict[str, Any]:
+        record = self.repository.get_standing_rule_record(tenant_id, approval_id, now)
+        if record is None:
+            raise cross_tenant_rejected("standing rule not found in this tenant")
+        return self._project_standing_rule(record, now)
+
+    def _validate_candidate_standing_rule_payload(self, tenant_id: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("candidate_payload is required for CREATE preview")
+        if payload.get("tenant_id") != tenant_id:
+            raise cross_tenant_rejected("candidate_payload.tenant_id does not match the requesting tenant")
+        _require_same_tenant(tenant_id, payload.get("work_id"), "work_id")
+        _require_same_tenant(tenant_id, payload.get("target_id"), "target_id")
+        _require_same_tenant_refs(tenant_id, payload.get("required_consent_refs"), "required_consent_refs")
+        validate_canonical_payload(payload)
+        items = payload.get("manifest_items")
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            raise ValueError("AUTHORITY_GRANT candidate_payload requires exactly one manifest item object")
+        _require_same_tenant(tenant_id, items[0].get("resource_ref"), "manifest_items[0].resource_ref")
+        if payload.get("required_consent_refs"):
+            raise ValueError("AUTHORITY_GRANT candidate_payload cannot require customer consent refs")
+        if type(payload.get("max_uses")) is not int or payload["max_uses"] <= 0:
+            raise ValueError("AUTHORITY_GRANT candidate_payload.max_uses must be a positive integer")
+        if not payload.get("principal_kind") or not payload.get("target_type"):
+            raise ValueError("AUTHORITY_GRANT candidate_payload requires principal_kind and target_type")
+        return payload
+
+    def _coverage_status(self, rule_ids: list[str]) -> tuple[str, str | None]:
+        if not rule_ids:
+            return "NO_ACTIVE_RULE", None
+        if len(rule_ids) == 1:
+            return "SINGLE_EFFECTIVE_RULE", rule_ids[0]
+        return "BLOCKED_BY_AMBIGUITY", None
+
+    @_command
+    def preview_standing_rule_impact(
+        self,
+        *,
+        tenant_id: str,
+        action: str,
+        actor: dict[str, Any],
+        now: str | None = None,
+        approval_id: str | None = None,
+        candidate_payload: dict[str, Any] | None = None,
+        expected_policy_version: str | None = None,
+        verified_actor_ref: str | None = None,
+    ) -> dict[str, Any]:
+        if action not in ("CREATE", "PAUSE", "RESUME", "REVOKE"):
+            raise ValueError("action must be one of ('CREATE', 'PAUSE', 'RESUME', 'REVOKE')")
+
+        target_record = None
+        target_projected = None
+        if action == "CREATE":
+            target_payload = self._validate_candidate_standing_rule_payload(tenant_id, candidate_payload)
+            target_id = None
+        else:
+            if not approval_id:
+                raise ValueError(f"approval_id is required for {action} preview")
+            target_record = self.repository.get_standing_rule_record(tenant_id, approval_id, now)
+            if target_record is None:
+                raise cross_tenant_rejected("standing rule not found in this tenant")
+            target_payload = target_record["payload"]
+            target_projected = self._project_standing_rule(target_record, now)
+            target_id = approval_id
+
+        all_records = self.repository.list_standing_rule_records(tenant_id, now)
+        others: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for rec in all_records:
+            proj = self._project_standing_rule(rec, now)
+            if target_id is not None and proj["approval_id"] == target_id:
+                continue
+            others.append((rec, proj))
+
+        overlapping_rules = [
+            proj for rec, proj in others
+            if proj["status"] not in ("REVOKED", "EXPIRED")
+            and (
+                standing_rules_conflict(target_payload, rec["payload"])
+                or standing_rules_overlap(target_payload, rec["payload"])
+            )
+        ]
+        conflicting_peers = [
+            (rec, proj) for rec, proj in others
+            if proj["effective"] and standing_rules_conflict(target_payload, rec["payload"])
+        ]
+        conflicting_rules = [proj for _rec, proj in conflicting_peers]
+
+        blockers: list[str] = []
+        if action == "CREATE":
+            if is_at_or_before(target_payload["expires_at"], now):
+                blockers.append("EXPIRED")
+        elif action == "PAUSE":
+            if target_projected["status"] == "REVOKED":
+                blockers.append("REVOKED")
+            elif target_projected["status"] == "EXPIRED":
+                blockers.append("EXPIRED")
+            elif target_projected["status"] == "PAUSED":
+                blockers.append("ALREADY_PAUSED")
+        elif action == "RESUME":
+            if target_projected["status"] == "REVOKED":
+                blockers.append("REVOKED")
+            elif target_projected["status"] == "EXPIRED":
+                blockers.append("EXPIRED")
+            elif target_projected["status"] != "PAUSED":
+                blockers.append("NOT_PAUSED")
+            if not target_projected["approver_authority_valid"]:
+                blockers.append("APPROVER_AUTHORITY_REVOKED")
+            if (
+                expected_policy_version is not None
+                and expected_policy_version != target_projected["policy_version"]
+            ):
+                blockers.append("POLICY_VERSION_MISMATCH")
+        elif action == "REVOKE":
+            if target_projected["status"] == "REVOKED":
+                blockers.append("ALREADY_REVOKED")
+
+        can_apply = not blockers
+
+        # Simulate find_covering_grant ambiguity rule (len(candidates) == 1)
+        peer_ids = [proj["approval_id"] for _rec, proj in conflicting_peers]
+        before_ids = list(peer_ids)
+        if target_projected is not None and target_projected["effective"]:
+            before_ids.append(target_projected["approval_id"])
+
+        after_ids = list(peer_ids)
+        candidate_becomes_effective = False
+        if action == "CREATE":
+            if can_apply:
+                after_ids.append("CANDIDATE")
+                candidate_becomes_effective = True
+        elif action == "RESUME":
+            if can_apply:
+                after_ids.append(target_id)
+        elif action in ("PAUSE", "REVOKE"):
+            pass  # target removed from active set
+        else:
+            after_ids = list(before_ids)
+
+        before_status, before_effective_id = self._coverage_status(before_ids)
+        after_status, after_effective_id = self._coverage_status(after_ids)
+        if after_effective_id == "CANDIDATE":
+            after_effective_id = None
+
+        not_yet_dispatched: list[dict[str, Any]] = []
+        dispatched: list[dict[str, Any]] = []
+
+        if action in ("PAUSE", "REVOKE") and target_record is not None:
+            for auth in target_record["authorizations"]:
+                entry = dict(auth)
+                if auth["dispatched"]:
+                    entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
+                    dispatched.append(entry)
+                else:
+                    entry["outcome"] = "NOT_YET_DISPATCHED_BLOCKED"
+                    not_yet_dispatched.append(entry)
+        elif action == "RESUME" and target_record is not None:
+            target_outcome = (
+                "ELIGIBLE_ON_RESUME"
+                if can_apply and after_status == "SINGLE_EFFECTIVE_RULE"
+                else ("REMAINS_BLOCKED_BY_CONFLICT" if can_apply else "REMAINS_BLOCKED")
+            )
+            for auth in target_record["authorizations"]:
+                entry = dict(auth, outcome=target_outcome)
+                if auth["dispatched"]:
+                    dispatched.append(entry)
+                else:
+                    not_yet_dispatched.append(entry)
+            if can_apply and after_status == "BLOCKED_BY_AMBIGUITY":
+                for rec, _proj in conflicting_peers:
+                    for auth in rec["authorizations"]:
+                        entry = dict(auth)
+                        if auth["dispatched"]:
+                            entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
+                            dispatched.append(entry)
+                        else:
+                            entry["outcome"] = "NOT_YET_DISPATCHED_BLOCKED_BY_CONFLICT"
+                            not_yet_dispatched.append(entry)
+        elif action == "CREATE" and can_apply and after_status == "BLOCKED_BY_AMBIGUITY":
+            for rec, _proj in conflicting_peers:
+                for auth in rec["authorizations"]:
+                    entry = dict(auth)
+                    if auth["dispatched"]:
+                        entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
+                        dispatched.append(entry)
+                    else:
+                        entry["outcome"] = "NOT_YET_DISPATCHED_BLOCKED_BY_CONFLICT"
+                        not_yet_dispatched.append(entry)
+
+        return {
+            "persisted": False,
+            "action": action,
+            "approval_id": target_id,
+            "can_apply": can_apply,
+            "blockers": blockers,
+            "overlapping_rules": overlapping_rules,
+            "conflicting_rules": conflicting_rules,
+            "not_yet_dispatched_authorizations": not_yet_dispatched,
+            "dispatched_authorizations": dispatched,
+            "auto_coverage": {
+                "before_status": before_status,
+                "before_effective_rule_id": before_effective_id,
+                "active_rule_ids_before": before_ids,
+                "after_status": after_status,
+                "after_effective_rule_id": after_effective_id,
+                "candidate_becomes_effective": candidate_becomes_effective,
+                "active_rule_ids_after": after_ids,
+            },
+        }
+
+    @_command
+    def pause_standing_rule(
+        self,
+        *,
+        tenant_id: str,
+        approval_id: str,
+        paused_by: dict[str, Any],
+        reason: str,
+        expected_sequence: int,
+        idempotency_key: str,
+        now: str | None = None,
+        verified_actor_ref: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason is required")
+        if type(expected_sequence) is not int or expected_sequence < 0:
+            raise ValueError("expected_sequence must be a non-negative integer")
+        if paused_by.get("actor_kind") not in ("EMPLOYEE", "SYSTEM"):
+            raise actor_role_mismatch(f"actor_kind {paused_by.get('actor_kind')!r} may not pause a standing rule")
+
+        request_hash = canonical_json.payload_hash(
+            {
+                "approval_id": approval_id,
+                "expected_sequence": expected_sequence,
+                "reason": reason,
+                "verified_actor_ref": verified_actor_ref,
+            }
+        )
+        idem = self.repository.get_idempotency(
+            tenant_id, paused_by["actor_id"], "pause_standing_rule", idempotency_key
+        )
+        if idem is not None:
+            if idem["request_hash"] != request_hash:
+                raise idempotency_conflict("Idempotency-Key reused with different content for pause_standing_rule")
+            return {**idem["result_ref"], "resent": True}
+
+        record = self.repository.get_standing_rule_record(tenant_id, approval_id, now)
+        if record is None:
+            raise cross_tenant_rejected("standing rule not found in this tenant")
+        projected = self._project_standing_rule(record, now)
+        if projected["status"] == "REVOKED":
+            raise authorization_revoked(f"standing rule {approval_id} has been revoked")
+        if projected["status"] == "EXPIRED":
+            raise authorization_stale(f"standing rule {approval_id} has expired")
+        if projected["control_sequence"] != expected_sequence:
+            raise version_conflict(
+                f"standing rule {approval_id} is at control_sequence {projected['control_sequence']}, "
+                f"not {expected_sequence}"
+            )
+        if projected["status"] == "PAUSED":
+            raise version_conflict(f"standing rule {approval_id} is already paused")
+
+        control: dict[str, Any] = {
+            "approval_id": approval_id,
+            "action": "PAUSE",
+            "sequence": projected["control_sequence"] + 1,
+            "actor": paused_by,
+            "verified_actor_ref": verified_actor_ref,
+            "reason": reason,
+            "effective_at": now,
+            "recorded_at": now,
+        }
+        stored_control = self.repository.append_standing_rule_control(tenant_id, approval_id, control)
+        affected = self._classify_affected_authorizations(tenant_id, approval_id)
+        result = {
+            "control": stored_control,
+            "status": "PAUSED",
+            "affected_authorizations": affected,
+        }
+        self.repository.put_idempotency(
+            tenant_id, paused_by["actor_id"], "pause_standing_rule", idempotency_key,
+            request_hash, result,
+        )
+        return {**result, "resent": False}
+
+    @_command
+    def resume_standing_rule(
+        self,
+        *,
+        tenant_id: str,
+        approval_id: str,
+        resumed_by: dict[str, Any],
+        reason: str,
+        expected_sequence: int,
+        expected_policy_version: str,
+        idempotency_key: str,
+        now: str | None = None,
+        verified_actor_ref: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason is required")
+        if not isinstance(expected_policy_version, str) or not expected_policy_version.strip():
+            raise ValueError("expected_policy_version is required")
+        if type(expected_sequence) is not int or expected_sequence < 0:
+            raise ValueError("expected_sequence must be a non-negative integer")
+        if resumed_by.get("actor_kind") != "EMPLOYEE":
+            raise actor_role_mismatch(f"actor_kind {resumed_by.get('actor_kind')!r} may not resume a standing rule")
+
+        request_hash = canonical_json.payload_hash(
+            {
+                "approval_id": approval_id,
+                "expected_sequence": expected_sequence,
+                "expected_policy_version": expected_policy_version,
+                "reason": reason,
+                "verified_actor_ref": verified_actor_ref,
+            }
+        )
+        idem = self.repository.get_idempotency(
+            tenant_id, resumed_by["actor_id"], "resume_standing_rule", idempotency_key
+        )
+        if idem is not None:
+            if idem["request_hash"] != request_hash:
+                raise idempotency_conflict("Idempotency-Key reused with different content for resume_standing_rule")
+            return {**idem["result_ref"], "resent": True}
+
+        record = self.repository.get_standing_rule_record(tenant_id, approval_id, now)
+        if record is None:
+            raise cross_tenant_rejected("standing rule not found in this tenant")
+        if not self.repository.check_approver_retained(tenant_id, record["approval"], record["decision"]["id"]):
+            raise actor_role_mismatch("original approver authority is no longer retained")
+
+        projected = self._project_standing_rule(record, now)
+        if projected["status"] == "REVOKED":
+            raise authorization_revoked(f"standing rule {approval_id} has been revoked and cannot be resumed")
+        if projected["status"] == "EXPIRED":
+            raise authorization_stale(f"standing rule {approval_id} has expired and cannot be resumed")
+        if (
+            expected_policy_version != projected["policy_version"]
+            or expected_policy_version != record["payload"]["service_or_policy_version"]
+        ):
+            raise authorization_stale(
+                f"expected_policy_version {expected_policy_version!r} does not match "
+                f"rule policy_version {projected['policy_version']!r}"
+            )
+        if projected["control_sequence"] != expected_sequence:
+            raise version_conflict(
+                f"standing rule {approval_id} is at control_sequence {projected['control_sequence']}, "
+                f"not {expected_sequence}"
+            )
+        if projected["status"] != "PAUSED":
+            raise version_conflict(f"standing rule {approval_id} is not paused (status={projected['status']})")
+
+        control: dict[str, Any] = {
+            "approval_id": approval_id,
+            "action": "RESUME",
+            "sequence": projected["control_sequence"] + 1,
+            "actor": resumed_by,
+            "verified_actor_ref": verified_actor_ref,
+            "reason": reason,
+            "policy_version": expected_policy_version,
+            "effective_at": now,
+            "recorded_at": now,
+        }
+        stored_control = self.repository.append_standing_rule_control(tenant_id, approval_id, control)
+        result = {
+            "control": stored_control,
+            "status": "ACTIVE",
+        }
+        self.repository.put_idempotency(
+            tenant_id, resumed_by["actor_id"], "resume_standing_rule", idempotency_key,
+            request_hash, result,
+        )
+        return {**result, "resent": False}

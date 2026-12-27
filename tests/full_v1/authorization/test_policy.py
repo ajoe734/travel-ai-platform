@@ -3,7 +3,16 @@ from copy import deepcopy
 import pytest
 
 from services.authorization.errors import AuthorizationError
-from services.authorization.policy import Authority, covers, validate_evidence
+from services.authorization.policy import (
+    Authority,
+    covers,
+    evaluate_standing_rule_effective,
+    standing_rule_effective_expiry,
+    standing_rule_status,
+    standing_rules_conflict,
+    standing_rules_overlap,
+    validate_evidence,
+)
 
 
 @pytest.fixture
@@ -59,3 +68,69 @@ def test_policy_caps_total_and_currency():
     assert covers(policy, current, principal)
     current["manifest_items"][0]["amount"]["currency"] = "USD"
     assert not covers(policy, current, principal)
+
+
+def test_standing_rule_status_precedence_and_historical_boundary():
+    controls = [
+        {"sequence": 1, "action": "PAUSE", "effective_at": "2026-12-01T01:00:00Z"},
+        {"sequence": 2, "action": "RESUME", "effective_at": "2026-12-01T02:00:00Z"},
+        {"sequence": 3, "action": "PAUSE", "effective_at": "2026-12-01T03:00:00Z"},
+    ]
+    expiry = "2026-12-01T04:00:00Z"
+    assert standing_rule_status(expires_at=expiry, revoked=False, control_history=controls, now="2026-12-01T00:30:00Z") == "ACTIVE"
+    assert standing_rule_status(expires_at=expiry, revoked=False, control_history=controls, now="2026-12-01T01:00:00Z") == "PAUSED"
+    assert standing_rule_status(expires_at=expiry, revoked=False, control_history=controls, now="2026-12-01T02:30:00Z") == "ACTIVE"
+    assert standing_rule_status(expires_at=expiry, revoked=False, control_history=controls, now="2026-12-01T03:30:00Z") == "PAUSED"
+    # Expiry overrides PAUSED; REVOKED overrides both EXPIRED and PAUSED
+    assert standing_rule_status(expires_at=expiry, revoked=False, control_history=controls, now=expiry) == "EXPIRED"
+    assert standing_rule_status(expires_at=expiry, revoked=True, control_history=controls, now="2026-12-01T00:30:00Z") == "REVOKED"
+    assert standing_rule_status(expires_at=expiry, revoked=True, control_history=controls, now="2026-12-01T05:00:00Z") == "REVOKED"
+
+    # Unsorted controls still resolve by sequence
+    assert standing_rule_status(
+        expires_at=expiry, revoked=False, control_history=list(reversed(controls)), now="2026-12-01T02:30:00Z"
+    ) == "ACTIVE"
+
+    assert evaluate_standing_rule_effective("ACTIVE") == (True, None)
+    assert evaluate_standing_rule_effective("PAUSED") == (False, "PAUSED")
+    assert evaluate_standing_rule_effective("REVOKED") == (False, "REVOKED")
+    assert evaluate_standing_rule_effective("EXPIRED") == (False, "EXPIRED")
+    assert evaluate_standing_rule_effective("ACTIVE", approver_permitted=False) == (False, "APPROVER_AUTHORITY_REVOKED")
+    assert evaluate_standing_rule_effective(
+        "ACTIVE", approved_at="2026-12-01T01:00:00Z", now="2026-12-01T00:59:59Z"
+    ) == (False, "NOT_YET_EFFECTIVE")
+
+    assert standing_rule_effective_expiry(
+        {"expires_at": "2026-12-01T05:00:00Z"},
+        {"expires_at": "2026-12-01T04:00:00Z"},
+    ) == "2026-12-01T04:00:00Z"
+
+
+def test_standing_rules_overlap_and_conflict():
+    item = {"channel": "psp", "account": "original", "resource_ref": {"tenant_id": "t", "id": "r1"}, "resource_revision": 1}
+    base = {
+        "operation": "refund.create",
+        "purpose": "REFUND",
+        "target_type": "ORDER",
+        "principal_kind": "AI_AGENT",
+        "service_or_policy_version": "returns-v1",
+        "resource_scope": "RESOURCE_REVISION",
+        "manifest_items": [item],
+    }
+    same_resource = deepcopy(base)
+    same_resource["service_or_policy_version"] = "returns-v2"
+    assert standing_rules_overlap(base, same_resource)
+    assert not standing_rules_conflict(base, same_resource)
+
+    diff_resource = deepcopy(base)
+    diff_resource["manifest_items"][0]["resource_ref"] = {"tenant_id": "t", "id": "r2"}
+    assert not standing_rules_overlap(base, diff_resource)
+    assert standing_rules_conflict(base, diff_resource)
+
+    tenant_wide = deepcopy(diff_resource)
+    tenant_wide["resource_scope"] = "TENANT_TARGET_TYPE"
+    assert standing_rules_overlap(base, tenant_wide)
+
+    diff_account = deepcopy(tenant_wide)
+    diff_account["manifest_items"][0]["account"] = "other"
+    assert not standing_rules_overlap(base, diff_account)
