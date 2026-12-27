@@ -210,6 +210,63 @@ def test_extend_requires_end_after_current_window_even_before_due(planned, end):
         service.control_observation(conn, **request, control="EXTEND", sequence=0, end=end)
 
 
+def test_control_refuses_stop_after_results_are_recorded(planned):
+    service, conn, _, events, _ = planned
+    request = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager",
+                   now="2026-01-04T00:00:00Z")
+    service.evaluate_observation_window(conn, **KEY, expected_revision=1,
+                                        now="2026-01-03T00:00:00Z", sources=[SOURCE])
+    with pytest.raises(ValueError, match="OBSERVATION_CLOSED"):
+        service.control_observation(conn, **request, control="STOP", sequence=0)
+    assert len(events) == 2  # immutable decision and result only
+
+
+def test_extend_refuses_a_window_that_is_already_due(planned):
+    service, conn, _, events, _ = planned
+    request = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager",
+                   now="2026-01-09T00:00:00Z")
+    with pytest.raises(ValueError, match="INVALID_OBSERVATION_WINDOW"):
+        service.control_observation(conn, **request, control="EXTEND", sequence=0, end="2026-01-05")
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize("control,sequence,end", [
+    ("PAUSE", 0, None), ("EXTEND", True, "2026-01-05"),
+    ("EXTEND", -1, "2026-01-05"), ("EXTEND", "0", "2026-01-05"),
+    ("STOP", 0, "2026-01-03"),
+])
+def test_control_rejects_invalid_shape_without_writing(planned, control, sequence, end):
+    service, conn, _, events, _ = planned
+    request = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager", now=NOW)
+    with pytest.raises(ValueError, match="INVALID_OBSERVATION_CONTROL"):
+        service.control_observation(conn, **request, control=control, sequence=sequence, end=end)
+    assert len(events) == 1
+
+
+def test_control_history_rejects_independent_sequence_and_event_id_damage(planned):
+    service, conn, binding, events, _ = planned
+    request = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager", now=NOW)
+    service.control_observation(conn, **request, control="EXTEND", sequence=0, end="2026-01-05")
+    control_key = ow.event_id(binding, "control:1")
+    events[control_key]["sequence"] = 2
+    with pytest.raises(ValueError, match="OBSERVATION_LINEAGE_INVALID"):
+        service.get_observation_window(conn, **KEY, revision=1, now=NOW)
+    events[control_key]["sequence"] = 1
+    events[ow.event_id(binding, "control:99")] = events.pop(control_key)
+    with pytest.raises(ValueError, match="OBSERVATION_LINEAGE_INVALID"):
+        service.get_observation_window(conn, **KEY, revision=1, now=NOW)
+
+
+def test_control_history_rejects_extend_after_a_legal_stop(planned):
+    service, conn, binding, events, _ = planned
+    request = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager", now=NOW)
+    stopped = service.control_observation(conn, **request, control="STOP", sequence=0)
+    later = dict(stopped, control="EXTEND", sequence=2, end="2026-01-04", changed_at="2026-01-03T00:00:00Z")
+    events[ow.event_id(binding, "control:2")] = later
+    with pytest.raises(ValueError, match="OBSERVATION_LINEAGE_INVALID"):
+        service.get_observation_window(conn, **KEY, revision=1, now="2026-01-04T00:00:00Z")
+
+
 def test_duplicate_event_id(recorded):
     rows, event, first, read, replay = recorded
     event["ids"].append(event["ids"][0])
