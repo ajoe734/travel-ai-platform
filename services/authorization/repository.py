@@ -395,8 +395,8 @@ class PostgresAuthorizationRepository:
             return dict(id=key, expiry=expiry, capabilities=[p["operation"]],
                         budget_remaining=p["max_uses"] - count, payload=p, paused=False, revoked=False)
 
-    def find_covering_grant(self, tenant, capability, now, *, work_id, root_business_key):
-        p, _, principal = self._current(work_id, root_business_key)
+    def find_covering_grant(self, tenant, capability, now, *, work_id, root_business_key, readonly=False):
+        p, _, principal = self._current(work_id, root_business_key, readonly=readonly)
         candidates = []
         for row in self.conn.execute("""SELECT a.id FROM approval_record a JOIN decision_request d
             ON (a.tenant_id,a.decision_id,a.reviewed_revision)=(d.tenant_id,d.id,d.revision)
@@ -495,7 +495,9 @@ class PostgresAuthorizationRepository:
         for r in auth.get("approval_refs", []):
             require(payload_hash(self._basis(r["id"], now, grant=False)) == payload_hash(p))
         if auth.get("grant_refs"):
-            grant = self.find_covering_grant(self.tenant, p["operation"], now, work_id=work, root_business_key=root)
+            grant = self.find_covering_grant(
+                self.tenant, p["operation"], now, work_id=work, root_business_key=root, readonly=readonly
+            )
             if not grant or auth["grant_refs"] != [ref(self.tenant, grant["id"])]:
                 raise policy_approval_required("政策矛盾、超額或不適用")
         if auth.get("expiry"):
