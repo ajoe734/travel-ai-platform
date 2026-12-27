@@ -137,7 +137,7 @@ def test_changed_preview(conn, tenant_a, setup):
     assert not source.calls
 
 
-def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
+def _open_complaint_credit(conn, tenant_a, setup):
     source, service, args, case = setup
     complaints = Complaints(source)
     cid = uid()
@@ -163,43 +163,60 @@ def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
     with db.tenant_transaction(conn, tenant_a):
         assert complaints.transition(conn, **base, operation="FOLLOW_UP", expected_revision=2,
             unresolved_items=["尚未送達"], customer_responded=False, due_at=due) == 3
-        close = dict(**base, operation="RESOLVE", expected_revision=3, resolution_reason="旅客確認",
-                     unresolved_items=[], customer_responded=True)
+    close = dict(**base, operation="RESOLVE", expected_revision=3, resolution_reason="旅客確認",
+                 unresolved_items=[], customer_responded=True)
+    return complaints, cid, base, result, close, due, first_fact, args
+
+
+def _open_complaint_settled_refund(conn, tenant_a, setup):
+    from db.repository import billing_repository as billing
+    from services.aftercare.service import settle
+    from services.billing.results import digest
+    from services.billing.settlement import settle_capture
+
+    source, service, args, case = setup
+    complaints = Complaints(source)
+    cid = uid()
+    base = dict(actor=source.actor, complaint_id=cid)
+    terms = {"settlement_bps": {"CHANNEL_CUSTOMER": {"PLATFORM_REVENUE": 1200, "CHANNEL_COMMISSION": 700}}}
+    with db.tenant_transaction(conn, tenant_a):
+        complaints.intake(conn, **base, case_id=case, claim="退款通知", category="退款",
+                          expectation="退款並通知", source="TEXT")
+        assert complaints.investigate(conn, **base, expected_revision=1, order_id=args["order_id"],
+            merchant_statement="查核", facts=[], evidence="紀錄") == 2
+        billing.create_contract_version(conn, tenant_id=tenant_a, contract_version_id=uid(),
+            contract_id="original", version=1, terms=terms, terms_hash=digest(terms), currency="TWD",
+            currency_scale_ref="iso4217-minor-unit-2", effective_at="2000-01-01T00:00:00Z")
+        billing.record_order_attribution(conn, tenant_id=tenant_a, order_id=args["order_id"],
+            attribution_kind="CHANNEL_CUSTOMER", source_channel="partner", source_customer_ref=None,
+            evidence={"source": "booking"}, attributed_at="2020-01-01T00:00:00Z")
+        settle_capture(conn, payment_id=args["payment_id"], contract_id="original")
+    args.update(complaint_id=cid)
+    request = approve(conn, tenant_a, setup)
+    source.replies = ["SUCCEEDED"]
+    result = service.execute(conn, **request)
+    assert result["state"] == "SUCCEEDED" and balance(conn, tenant_a, args) == (0, 60)
+    assert len(source.calls) == 1
+    due = datetime.now(timezone.utc) + timedelta(days=1)
+    with db.tenant_transaction(conn, tenant_a):
+        settle(conn, result["id"])
+        assert complaints.transition(conn, **base, operation="FOLLOW_UP", expected_revision=2,
+            unresolved_items=["尚未送達"], customer_responded=False, due_at=due) == 3
+    close = dict(**base, operation="RESOLVE", expected_revision=3, resolution_reason="旅客確認",
+                 unresolved_items=[], customer_responded=True)
+    return complaints, cid, base, request, result, close, due
+
+
+def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
+    source, service, _, _ = setup
+    complaints, cid, base, result, close, due, first_fact, args = _open_complaint_credit(conn, tenant_a, setup)
+    with db.tenant_transaction(conn, tenant_a):
         target = delivery_target(conn, source, source.actor, result["id"])
-        from db.repository import remedy_repository
-        from db.repository.errors import VersionConflict
-        for bad_evidence in (None, {}, True, "receipt", ["receipt"]):
-            with pytest.raises(ValueError, match="evidence"):
-                remedy_repository.record_remedy_notification(
-                    conn, tenant_id=tenant_a, notification_id=uid(), remedy_action_id=result["id"],
-                    business_key=target["key"], state="DELIVERED", evidence=bad_evidence,
-                )
-        # 模擬舊資料缺少必要結果列或送達證據。每次都回滾至原待送通知。
-        for key, proof in [("other:" + result["id"], '{"receipt":"unrelated"}'),
-                           (target["key"], None), (target["key"], '{}'), (target["key"], 'true'),
-                           (target["key"], '"receipt"'), (target["key"], '["receipt"]')]:
-            with conn.transaction(force_rollback=True):
-                assert conn.execute("""UPDATE remedy_notification SET business_key=%s, state='DELIVERED', evidence=%s
-                    WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
-                    (key, proof, tenant_a, result["id"], target["key"])).rowcount == 1
-                progress = service.progress(conn, actor=source.actor, action=result["id"])
-                assert progress["state"] == "SUCCEEDED" and progress["delivery"] is None and not progress["complete"]
-                assert remedy_repository.resolution_blockers(
-                    conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=3,
-                ) == [result["id"]]
-                with pytest.raises(ValueError, match="active remedies"):
-                    complaints.transition(conn, **close)
-                assert conn.execute("""SELECT status,revision,resolution FROM complaint
-                    WHERE tenant_id=%s AND id=%s""", (tenant_a, cid)).fetchone() == ("WAITING_CUSTOMER", 3, None)
-        with pytest.raises(VersionConflict):
-            remedy_repository.resolution_blockers(
-                conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=2,
-            )
         for state in ["FAILED", "DELIVERED"]:
             delivery_receipt(conn, result["id"], dict(key=target["key"], tenant_id=tenant_a,
                 evidence="channel", verified=True, state=state))
             if state == "FAILED":
-                with pytest.raises(ValueError):
+                with pytest.raises(ValueError, match="active remedies"):
                     complaints.transition(conn, **close)
         assert service.progress(conn, actor=source.actor, action=result["id"])["complete"]
         assert complaints.transition(conn, **close) == 4
@@ -219,6 +236,138 @@ def test_complaint_credit_waits_for_delivery(conn, tenant_a, setup):
             dict(tenant_id=tenant_a, id=f) for f in (first_fact, second_fact)]
         assert conn.execute("""SELECT payload->>'order_id' FROM outbox_event
             WHERE aggregate_id=%s AND sequence=7""", (cid,)).fetchone()[0] == args["order_id"]
+
+
+@pytest.mark.parametrize("bad_evidence", [None, {}, True, "receipt", ["receipt"]])
+def test_record_remedy_notification_rejects_invalid_delivery_evidence(conn, tenant_a, setup, bad_evidence):
+    from db.repository import remedy_repository
+
+    source, _, _, _ = setup
+    _, _, _, result, _, _, _, _ = _open_complaint_credit(conn, tenant_a, setup)
+    with db.tenant_transaction(conn, tenant_a):
+        target = delivery_target(conn, source, source.actor, result["id"])
+        with pytest.raises(ValueError, match="evidence"):
+            remedy_repository.record_remedy_notification(
+                conn, tenant_id=tenant_a, notification_id=uid(), remedy_action_id=result["id"],
+                business_key=target["key"], state="DELIVERED", evidence=bad_evidence,
+            )
+
+
+def test_wrong_key_result_notification_blocks_progress_and_resolution(conn, tenant_a, setup):
+    from db.repository import remedy_repository
+
+    source, service, _, _ = setup
+    complaints, cid, _, result, close, _, _, _ = _open_complaint_credit(conn, tenant_a, setup)
+    with db.tenant_transaction(conn, tenant_a):
+        target = delivery_target(conn, source, source.actor, result["id"])
+        assert conn.execute("""UPDATE remedy_notification SET business_key=%s, state='DELIVERED', evidence=%s
+            WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+            ("other:" + result["id"], '{"receipt":"unrelated"}', tenant_a, result["id"], target["key"])).rowcount == 1
+        progress = service.progress(conn, actor=source.actor, action=result["id"])
+        assert progress["state"] == "SUCCEEDED" and progress["delivery"] is None and not progress["complete"]
+        with pytest.raises(ValueError, match="active remedies"):
+            complaints.transition(conn, **close)
+        assert conn.execute("""SELECT status,revision,resolution FROM complaint
+            WHERE tenant_id=%s AND id=%s""", (tenant_a, cid)).fetchone() == ("WAITING_CUSTOMER", 3, None)
+        assert remedy_repository.resolution_blockers(
+            conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=3,
+        ) == [result["id"]]
+
+
+@pytest.mark.parametrize("bad_json", [None, "{}", "true", '"receipt"', '["receipt"]'])
+def test_invalid_delivery_evidence_hides_delivery_in_progress(conn, tenant_a, setup, bad_json):
+    source, service, _, _ = setup
+    _, _, _, result, _, _, _, _ = _open_complaint_credit(conn, tenant_a, setup)
+    with db.tenant_transaction(conn, tenant_a):
+        target = delivery_target(conn, source, source.actor, result["id"])
+        assert conn.execute("""UPDATE remedy_notification SET state='DELIVERED', evidence=%s
+            WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+            (bad_json, tenant_a, result["id"], target["key"])).rowcount == 1
+        progress = service.progress(conn, actor=source.actor, action=result["id"])
+        assert progress["state"] == "SUCCEEDED" and progress["delivery"] is None and not progress["complete"]
+
+
+@pytest.mark.parametrize("bad_json", [None, "{}", "true", '"receipt"', '["receipt"]'])
+def test_invalid_delivery_evidence_blocks_resolution_and_repairs_via_receipt(conn, tenant_a, setup, bad_json):
+    from db.repository import remedy_repository
+
+    source, service, args, _ = setup
+    complaints, cid, base, request, result, close, due = _open_complaint_settled_refund(conn, tenant_a, setup)
+    key = "result:" + result["id"]
+    with db.tenant_transaction(conn, tenant_a):
+        assert conn.execute("""UPDATE remedy_notification SET state='DELIVERED', evidence=%s
+            WHERE tenant_id=%s AND remedy_action_id=%s AND business_key=%s""",
+            (bad_json, tenant_a, result["id"], key)).rowcount == 1
+        original_row = conn.execute(
+            "SELECT state, evidence FROM remedy_notification WHERE tenant_id=%s AND business_key=%s",
+            (tenant_a, key),
+        ).fetchone()
+    with db.tenant_transaction(conn, tenant_a):
+        # 先呼叫舊版也存在的 complaints.transition 與 service.progress，避免新函式遮蔽舊版缺陷。
+        with pytest.raises(ValueError, match="active remedies"):
+            complaints.transition(conn, **close)
+        assert conn.execute("""SELECT status,revision,resolution FROM complaint
+            WHERE tenant_id=%s AND id=%s""", (tenant_a, cid)).fetchone() == ("WAITING_CUSTOMER", 3, None)
+        progress = service.progress(conn, actor=source.actor, action=result["id"])
+        assert progress["state"] == "SUCCEEDED" and progress["delivery"] is None and progress["complete"] is False
+        assert remedy_repository.resolution_blockers(
+            conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=3,
+        ) == [result["id"]]
+        for late_state in ("FAILED", "PENDING"):
+            delivery_receipt(conn, result["id"], dict(
+                key=key, tenant_id=tenant_a, evidence="late", verified=True, state=late_state,
+            ))
+        assert conn.execute(
+            "SELECT state, evidence FROM remedy_notification WHERE tenant_id=%s AND business_key=%s",
+            (tenant_a, key),
+        ).fetchone() == original_row
+        with pytest.raises(ValueError, match="active remedies"):
+            complaints.transition(conn, **close)
+        delivery_receipt(conn, result["id"], dict(
+            key=key, tenant_id=tenant_a, evidence="channel-repair", verified=True, state="DELIVERED",
+        ))
+        repaired_row = conn.execute(
+            "SELECT state, evidence FROM remedy_notification WHERE tenant_id=%s AND business_key=%s",
+            (tenant_a, key),
+        ).fetchone()
+        assert repaired_row[0] == "DELIVERED" and repaired_row[1]["evidence"] == "channel-repair"
+        for subsequent in ("DELIVERED", "FAILED", "PENDING"):
+            delivery_receipt(conn, result["id"], dict(
+                key=key, tenant_id=tenant_a, evidence="channel-second", verified=True, state=subsequent,
+            ))
+        assert conn.execute(
+            "SELECT state, evidence FROM remedy_notification WHERE tenant_id=%s AND business_key=%s",
+            (tenant_a, key),
+        ).fetchone() == repaired_row
+        progress = service.progress(conn, actor=source.actor, action=result["id"])
+        assert progress["state"] == "SUCCEEDED" and progress["delivery"] == "DELIVERED"
+        assert progress["complete"] is True
+        assert remedy_repository.resolution_blockers(
+            conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=3,
+        ) == []
+        assert complaints.transition(conn, **close) == 4
+        assert complaints.transition(conn, **base, operation="REOPEN", expected_revision=4,
+            reason="另有費用", evidence="收據", request_id=uid(), unresolved_items=["複查"], due_at=due) == 5
+    assert service.execute(conn, **request)["id"] == result["id"]
+    assert len(source.calls) == 1 and balance(conn, tenant_a, args) == (0, 60)
+
+
+def test_valid_delivery_evidence_allows_progress_and_resolution(conn, tenant_a, setup):
+    source, service, args, _ = setup
+    complaints, _, base, request, result, close, due = _open_complaint_settled_refund(conn, tenant_a, setup)
+    with db.tenant_transaction(conn, tenant_a):
+        target = delivery_target(conn, source, source.actor, result["id"])
+        delivery_receipt(conn, result["id"], dict(
+            key=target["key"], tenant_id=tenant_a, evidence="channel-verified", verified=True, state="DELIVERED",
+        ))
+        progress = service.progress(conn, actor=source.actor, action=result["id"])
+        assert progress["state"] == "SUCCEEDED" and progress["delivery"] == "DELIVERED"
+        assert progress["complete"] is True
+        assert complaints.transition(conn, **close) == 4
+        assert complaints.transition(conn, **base, operation="REOPEN", expected_revision=4,
+            reason="旅客補件", evidence="收據", request_id=uid(), unresolved_items=["複查"], due_at=due) == 5
+    assert service.execute(conn, **request)["id"] == result["id"]
+    assert len(source.calls) == 1 and balance(conn, tenant_a, args) == (0, 60)
 
 
 @pytest.mark.parametrize("operation", ["RESCHEDULE", "CANCEL", "REMINDER", "IN_TRIP", "RESEND"])
@@ -536,15 +685,20 @@ def test_missing_result_notification_row_blocks_progress_and_resolution(
         ).fetchone()[0] == 0
         progress = service.progress(conn, actor=source.actor, action=action_id)
         assert progress["state"] == action_state and progress["delivery"] is None and not progress["complete"]
-        assert remedy_repository.resolution_blockers(
-            conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=2,
-        ) == [action_id]
         close = dict(actor=source.actor, complaint_id=cid, operation="RESOLVE", expected_revision=2,
                      resolution_reason="已完成", unresolved_items=[], customer_responded=True)
+        # 先直接呼叫舊版也存在的 complaints.transition，避免缺少新函式遮蔽舊版錯誤結案反例。
         with pytest.raises(ValueError, match="active remedies"):
             complaints.transition(conn, **close)
         assert conn.execute("SELECT status,revision FROM complaint WHERE tenant_id=%s AND id=%s",
                             (tenant_a, cid)).fetchone() == ("CHECKING", 2)
+        assert remedy_repository.resolution_blockers(
+            conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=2,
+        ) == [action_id]
+        with pytest.raises(VersionConflict):
+            remedy_repository.resolution_blockers(
+                conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=1,
+            )
     with db.tenant_transaction(conn, tenant_b), pytest.raises(VersionConflict):
         remedy_repository.resolution_blockers(
             conn, tenant_id=tenant_b, complaint_id=cid, expected_revision=2,

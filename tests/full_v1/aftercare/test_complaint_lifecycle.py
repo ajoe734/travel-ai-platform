@@ -1,4 +1,5 @@
 """客訴跟催與明確結案的輸入邊界。"""
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 from uuid import uuid4
@@ -7,6 +8,7 @@ import pytest
 
 from db.repository import remedy_repository
 from services.aftercare import complaint_lifecycle as lifecycle
+from services.aftercare import service
 from services.aftercare.service import Aftercare
 
 NOW = datetime(2026, 12, 17, 12, tzinfo=timezone(timedelta(hours=8)))
@@ -65,13 +67,73 @@ def test_confirmed_delivery_survives_a_late_failure():
     conn = Mock()
     action = str(uuid4())
     args = dict(tenant_id="store", remedy_action_id=action, business_key="result:" + action)
-    conn.execute.return_value.fetchone.side_effect = [("notice",), None, (action, "DELIVERED")]
+    insert_results = iter([("notice",), None, None, None])
+
+    def execute(sql, params=None):
+        cursor = Mock()
+        if "INSERT INTO remedy_notification" in sql:
+            cursor.fetchone.return_value = next(insert_results)
+        elif "SELECT remedy_action_id, state, evidence" in sql:
+            cursor.fetchone.return_value = (action, "DELIVERED", {"receipt": "verified"})
+        elif "SELECT remedy_action_id, state" in sql:
+            cursor.fetchone.return_value = (action, "DELIVERED")
+        else:
+            pytest.fail(f"未預期的查詢: {sql}")
+        return cursor
+
+    conn.execute.side_effect = execute
     remedy_repository.record_remedy_notification(conn, **args, notification_id="notice",
         state="DELIVERED", evidence={"receipt": "verified"})
-    remedy_repository.record_remedy_notification(conn, **args, notification_id="late",
+    remedy_repository.record_remedy_notification(conn, **args, notification_id="late-failed",
         state="FAILED", evidence=None)
-    assert len(conn.execute.call_args_list) == 3
+    remedy_repository.record_remedy_notification(conn, **args, notification_id="late-pending",
+        state="PENDING", evidence=None)
+    remedy_repository.record_remedy_notification(conn, **args, notification_id="second-delivered",
+        state="DELIVERED", evidence={"receipt": "second"})
+    assert len(conn.execute.call_args_list) == 7
     assert not any("UPDATE remedy_notification" in query.args[0] for query in conn.execute.call_args_list)
+
+
+@pytest.mark.parametrize("legacy_evidence", [None, {}, True, "receipt", ["receipt"]])
+def test_legacy_delivered_without_valid_evidence_only_repairs_on_verified_delivery(legacy_evidence):
+    conn = Mock()
+    tenant_id, action = str(uuid4()), str(uuid4())
+    key = "result:" + action
+
+    def execute(sql, params=None):
+        cursor = Mock()
+        if "current_setting" in sql:
+            cursor.fetchone.return_value = (tenant_id, "read committed")
+        elif "SELECT 1 FROM remedy_notification" in sql:
+            cursor.fetchone.return_value = (1,)
+        elif "INSERT INTO remedy_notification" in sql:
+            cursor.fetchone.return_value = None
+        elif "SELECT remedy_action_id, state, evidence" in sql:
+            cursor.fetchone.return_value = (action, "DELIVERED", legacy_evidence)
+        elif "SELECT remedy_action_id, state" in sql:
+            cursor.fetchone.return_value = (action, "DELIVERED")
+        elif "UPDATE remedy_notification" in sql:
+            cursor.fetchone.return_value = None
+        else:
+            pytest.fail(f"未預期的查詢: {sql}")
+        return cursor
+
+    conn.execute.side_effect = execute
+    for late_state in ("FAILED", "PENDING"):
+        service.delivery_receipt(conn, action, dict(
+            key=key, tenant_id=tenant_id, evidence="late", verified=True, state=late_state,
+        ))
+    assert not any("UPDATE remedy_notification" in query.args[0] for query in conn.execute.call_args_list)
+
+    service.delivery_receipt(conn, action, dict(
+        key=key, tenant_id=tenant_id, evidence="channel-repair", verified=True, state="DELIVERED",
+    ))
+    updates = [query for query in conn.execute.call_args_list if "UPDATE remedy_notification" in query.args[0]]
+    assert len(updates) == 1
+    assert updates[0].args[1][0] == "DELIVERED"
+    stored = json.loads(updates[0].args[1][1])
+    assert isinstance(stored, dict) and stored["evidence"] == "channel-repair"
+    assert stored["verified"] is True and stored["state"] == "DELIVERED"
 
 
 @pytest.mark.parametrize("notice, evidence, projected", [
@@ -89,9 +151,18 @@ def test_refund_progress_requires_delivery_evidence_even_after_reversal(notice, 
     conn, authority, provider = Mock(), Mock(), Mock()
     authority.permits.return_value = True
     plan = dict(operation="REFUND", source=dict(owner="support"))
-    conn.execute.return_value.fetchone.side_effect = [
-        (str(uuid4()), "read committed"), ("SUCCEEDED", None, notice, "SUCCEEDED", plan, True, evidence),
-    ]
+
+    def execute(sql, params=None):
+        cursor = Mock()
+        if "current_setting" in sql:
+            cursor.fetchone.return_value = (str(uuid4()), "read committed")
+        elif "n.evidence" in sql:
+            cursor.fetchone.return_value = ("SUCCEEDED", None, notice, "SUCCEEDED", plan, True, evidence)
+        else:
+            cursor.fetchone.return_value = ("SUCCEEDED", None, notice, "SUCCEEDED", plan, True)
+        return cursor
+
+    conn.execute.side_effect = execute
     result = Aftercare(authority, provider).progress(conn, actor="customer", action=str(uuid4()))
     assert result["refund"] == "SUCCEEDED" and result["settlement_reversed"] is True
     assert result["delivery"] == projected and result["complete"] is (projected == "DELIVERED")

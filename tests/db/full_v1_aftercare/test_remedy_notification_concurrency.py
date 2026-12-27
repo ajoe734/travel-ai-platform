@@ -3,14 +3,16 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
 import psycopg
 
-from db.repository import db, remedy_repository
-from db.repository.errors import IdempotencyConflict
+from db.repository import db, execution_repository, remedy_repository
+from db.repository.errors import IdempotencyConflict, VersionConflict
+from services.aftercare.service import delivery_receipt
 
 
 def _variant(value: str, style: str) -> str:
@@ -217,3 +219,158 @@ def test_same_business_key_is_isolated_by_tenant(
         assert conn.execute(
             "SELECT count(*) FROM remedy_notification WHERE business_key='tenant-isolation'",
         ).fetchone()[0] == 1
+
+
+def _complaint_action_with_notice(
+    conn, tenant_id, case_factory, work_factory, payment_chain_factory, *, state="PENDING", evidence=None,
+):
+    case_id = case_factory(tenant_id)
+    work_id = work_factory(tenant_id, case_id)
+    order_id = payment_chain_factory(tenant_id, case_id, 100)["order_id"]
+    complaint_id, preview_id, action_id, notice_id = (str(uuid4()) for _ in range(4))
+    with db.tenant_transaction(conn, tenant_id):
+        conn.execute(
+            """INSERT INTO complaint
+                    (tenant_id, id, case_id, order_id, status, verification_state, requested_outcome)
+                VALUES (%s, %s, %s, %s, 'RESOLVING', 'VERIFIED', '{}'::jsonb)""",
+            (tenant_id, complaint_id, case_id, order_id),
+        )
+        conn.execute(
+            """INSERT INTO remedy_preview
+                    (tenant_id, id, case_id, complaint_id, order_id, work_id, order_revision,
+                     policy_version, payload_hash, preview_payload, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s, 1, 'v1', repeat('a', 64), '{}'::jsonb, %s)""",
+            (tenant_id, preview_id, case_id, complaint_id, order_id, work_id,
+             datetime.now(timezone.utc) + timedelta(days=1)),
+        )
+        execution_repository.create_execution_task(
+            conn, tenant_id=tenant_id, task_id=action_id, work_id=work_id,
+            kind="ACTION", operation="aftercare.credit_grant", business_key="notice-lock:" + action_id,
+            request_hash="a" * 64, request_snapshot={}, postcondition_version="1",
+            postcondition={"verified": True},
+        )
+        conn.execute(
+            """INSERT INTO remedy_action
+                    (tenant_id, id, preview_id, complaint_id, work_id, root_task_id,
+                     selected_item_id, action_type, business_key, authorization_ref, state)
+                VALUES (%s, %s, %s, %s, %s, %s, 'notification', 'CREDIT_GRANT', %s, '{}'::jsonb, 'SUCCEEDED')""",
+            (tenant_id, action_id, preview_id, complaint_id, work_id, action_id, "notice-lock:" + action_id),
+        )
+        conn.execute(
+            """INSERT INTO remedy_notification
+                    (tenant_id, id, remedy_action_id, business_key, state, evidence)
+                VALUES (%s, %s, %s, %s, %s, %s)""",
+            (tenant_id, notice_id, action_id, "result:" + action_id, state,
+             json.dumps(evidence) if evidence is not None else None),
+        )
+    return complaint_id, action_id
+
+
+@pytest.mark.parametrize("initial_state,initial_evidence", [
+    ("PENDING", {"attempt": "PENDING"}),
+    ("DELIVERED", None),
+])
+@pytest.mark.parametrize("commit", [True, False])
+def test_uncommitted_delivery_receipt_blocks_resolution_until_commit_or_rollback(
+    app_database_url, conn, tenant_a, tenant_b, case_factory, work_factory, payment_chain_factory,
+    initial_state, initial_evidence, commit,
+):
+    complaint_id, action_id = _complaint_action_with_notice(
+        conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+        state=initial_state, evidence=initial_evidence,
+    )
+    key = "result:" + action_id
+
+    def resolve_on_other(other):
+        with db.tenant_transaction(other, tenant_a):
+            other.execute("SET LOCAL statement_timeout = '15s'")
+            return remedy_repository.resolve_complaint(
+                other, tenant_id=tenant_a, complaint_id=complaint_id, expected_revision=1,
+                resolution_reason="已送達結案", unresolved_items=[], customer_responded=True,
+            )
+
+    with db.connect(app_database_url) as other, ThreadPoolExecutor(max_workers=1) as pool:
+        assert other.info.backend_pid != conn.info.backend_pid
+        with conn.transaction(force_rollback=not commit):
+            with db.tenant_transaction(conn, tenant_a):
+                delivery_receipt(conn, action_id, dict(
+                    key=key, tenant_id=tenant_a, evidence="channel-verified",
+                    verified=True, state="DELIVERED",
+                ))
+                pending = pool.submit(resolve_on_other, other)
+                _wait_for_block(conn, pending, other)
+                assert not pending.done()
+        if commit:
+            assert pending.result(timeout=20) == 2
+        else:
+            with pytest.raises(ValueError, match="active remedies"):
+                pending.result(timeout=20)
+
+    with db.tenant_transaction(conn, tenant_a):
+        complaint_row = conn.execute(
+            "SELECT status, revision, resolution FROM complaint WHERE tenant_id=%s AND id=%s",
+            (tenant_a, complaint_id),
+        ).fetchone()
+        notice_row = conn.execute(
+            "SELECT state, evidence FROM remedy_notification WHERE tenant_id=%s AND business_key=%s",
+            (tenant_a, key),
+        ).fetchone()
+        if commit:
+            assert complaint_row[0] == "RESOLVED" and complaint_row[1] == 2 and complaint_row[2] is not None
+            assert notice_row[0] == "DELIVERED" and notice_row[1]["evidence"] == "channel-verified"
+            with pytest.raises(VersionConflict):
+                remedy_repository.resolve_complaint(
+                    conn, tenant_id=tenant_a, complaint_id=complaint_id, expected_revision=1,
+                    resolution_reason="舊版重複結案", unresolved_items=[], customer_responded=True,
+                )
+        else:
+            assert complaint_row == ("RESOLVING", 1, None)
+            assert notice_row == (initial_state, initial_evidence)
+
+    with db.tenant_transaction(conn, tenant_b), pytest.raises(VersionConflict):
+        remedy_repository.resolve_complaint(
+            conn, tenant_id=tenant_b, complaint_id=complaint_id, expected_revision=1,
+            resolution_reason="跨店結案", unresolved_items=[], customer_responded=True,
+        )
+
+
+def test_legacy_delivered_without_evidence_repairs_once_and_ignores_late_non_delivery(
+    conn, tenant_a, case_factory, work_factory, payment_chain_factory,
+):
+    action_id = _remedy_action(conn, tenant_a, case_factory, work_factory, payment_chain_factory)
+    key = "result:" + action_id
+    with db.tenant_transaction(conn, tenant_a):
+        conn.execute(
+            """INSERT INTO remedy_notification
+                    (tenant_id, id, remedy_action_id, business_key, state, evidence)
+                VALUES (%s, %s, %s, %s, 'DELIVERED', NULL)""",
+            (tenant_a, str(uuid4()), action_id, key),
+        )
+        for late_state in ("PENDING", "FAILED"):
+            remedy_repository.record_remedy_notification(
+                conn, tenant_id=tenant_a, notification_id=str(uuid4()),
+                remedy_action_id=action_id, business_key=key,
+                state=late_state, evidence={"attempt": late_state},
+            )
+        assert conn.execute(
+            "SELECT state, evidence FROM remedy_notification WHERE tenant_id=%s AND business_key=%s",
+            (tenant_a, key),
+        ).fetchone() == ("DELIVERED", None)
+        remedy_repository.record_remedy_notification(
+            conn, tenant_id=tenant_a, notification_id=str(uuid4()),
+            remedy_action_id=action_id, business_key=key,
+            state="DELIVERED", evidence={"receipt": "first-valid"},
+        )
+        for state, proof in (
+            ("DELIVERED", {"receipt": "second-valid"}),
+            ("FAILED", {"attempt": "late-failed"}),
+            ("PENDING", {"attempt": "late-pending"}),
+        ):
+            remedy_repository.record_remedy_notification(
+                conn, tenant_id=tenant_a, notification_id=str(uuid4()),
+                remedy_action_id=action_id, business_key=key, state=state, evidence=proof,
+            )
+        assert conn.execute(
+            "SELECT state, evidence FROM remedy_notification WHERE tenant_id=%s AND business_key=%s",
+            (tenant_a, key),
+        ).fetchone() == ("DELIVERED", {"receipt": "first-valid"})

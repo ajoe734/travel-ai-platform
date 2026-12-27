@@ -23,28 +23,7 @@ class Authority(Protocol):
     def permits(self, conn, actor, purpose, resource) -> bool: ...
     def current(self, conn, actor, order, operation, option) -> dict: ...
     def consent_ref(self, conn, actor, digest) -> str: ...
-    def confirmation(self, tenant, evidence_ref) -> dict | None: ...
-
-
-class _ConsentAuthority:
-    """共用授權儲存層只能查回本次旅客同意，其他權限明確拒絕。"""
-
-    def __init__(self, source: Authority, tenant: str, evidence_ref: str):
-        self._read = source.confirmation
-        self._scope = tenant, evidence_ref
-
-    def permits(self, tenant, actor, action, verified_ref, resource_id) -> bool:
-        return False
-
-    def current(self, tenant, work_id, root_business_key) -> dict | None:
-        return None
-
-    def confirmation(self, tenant, evidence_ref) -> dict | None:
-        if not isinstance(evidence_ref, str) or not evidence_ref.strip():
-            return None
-        if (tenant, evidence_ref) != self._scope:
-            return None
-        return self._read(tenant, evidence_ref)
+    def confirmation(self, tenant, evidence_ref) -> dict: ...
 
 
 def uid():
@@ -191,12 +170,11 @@ class Aftercare:
         consent = exception = None
         if plan["decision"]:
             decision = approvals.get_decision_request(conn, tenant_id=store, decision_id=preview)
-            if (not decision or decision["work_id"] != order["work_id"]
-                    or decision["target_revision"] != order["revision"]
-                    or decision["decision_type"] != "AFTERCARE_EXCEPTION"
-                    or decision["payload_hash"] != digest or decision["display_payload"] != plan
-                    or decision["selected_option_id"] != "APPROVE_EXCEPTION"):
-                raise ValueError("例外決策不符或尚未批准")
+            check(decision and decision["work_id"] == order["work_id"]
+                  and decision["target_revision"] == order["revision"]
+                  and decision["decision_type"] == "AFTERCARE_EXCEPTION"
+                  and decision["payload_hash"] == digest and decision["display_payload"] == plan
+                  and decision["selected_option_id"] == "APPROVE_EXCEPTION", "例外決策不符或尚未批准")
             row = conn.execute("""SELECT id::text,approved_at,expires_at,approved_by,verified_actor_ref,
                        scope_manifest FROM approval_record
                 WHERE tenant_id=%s AND decision_id=%s AND payload_hash=%s AND policy_version=%s
@@ -204,7 +182,7 @@ class Aftercare:
                 (store, preview, digest, source["policy_version"], decision["revision"], Jsonb(plan))).fetchone()
             check(row and isinstance(row[3], dict) and row[3].get("actor_kind") == "EMPLOYEE"
                   and isinstance(row[3].get("actor_id"), str) and row[3]["actor_id"].strip()
-                  and isinstance(row[4], str) and row[4].strip() and isinstance(row[5], list)
+                  and row[4].strip() and isinstance(row[5], list)
                   and any(isinstance(item, dict) and item.get("item_id") == source["item"] for item in row[5])
                   and self.authority.permits(conn, row[3], "retain_approval",
                                              (row[4], str(UUID(preview)), source["item"])) is True
@@ -213,9 +191,8 @@ class Aftercare:
             exception = dict(kind="MERCHANT", hash=digest, ref=row[0], issued_at=row[1].isoformat(),
                 expires_at=row[2].isoformat() if row[2] else source["expires_at"], accepted=True, revoked=False)
         if plan["operation"] not in MESSAGES:
+            repository = PostgresAuthorizationRepository(conn, tenant_id=store, authority=self.authority)
             ref = self.authority.consent_ref(conn, actor, digest)
-            repository = PostgresAuthorizationRepository(conn, tenant_id=store,
-                authority=_ConsentAuthority(self.authority, store, ref))
             proof = repository.record_consent(ref, now)
             check(proof["case_id"]["id"] == order["case_id"] and proof["subject"] == source["subject"]
                   and proof["target_type"] == "RemedyPreview" and proof["target_id"] == str(UUID(preview))
@@ -318,7 +295,7 @@ class Aftercare:
         check(self.authority.permits(conn, actor, "AFTERCARE_STATUS", action) is True, "無權查閱")
         row = conn.execute("""SELECT a.state,t.next_run_at,n.state,r.state,p.preview_payload,
                     EXISTS (SELECT 1 FROM settlement_entry s WHERE s.tenant_id=a.tenant_id
-                            AND s.refund_id=r.id AND s.entry_kind='GMV' AND s.reversal_of IS NOT NULL), n.evidence
+                            AND s.refund_id=r.id AND s.entry_kind='GMV' AND s.reversal_of IS NOT NULL)
                 FROM remedy_action a JOIN remedy_preview p ON p.tenant_id=a.tenant_id AND p.id=a.preview_id
                 JOIN execution_task t ON t.tenant_id=a.tenant_id AND t.id=a.root_task_id
                 LEFT JOIN remedy_notification n ON n.tenant_id=a.tenant_id AND n.remedy_action_id=a.id
@@ -327,8 +304,7 @@ class Aftercare:
                 WHERE a.tenant_id=%s AND a.id=%s AND t.operation LIKE 'aftercare.%%'""",
                 (tenant(conn), action)).fetchone()
         check(row, "查無操作")
-        state, due, notice, refund, plan, reversed_entry, evidence = row
-        delivery = remedies.result_notification_state(notice, evidence)
+        state, due, delivery, refund, plan, reversed_entry = row
         return dict(id=action, operation=plan["operation"], state=state, refund=refund, delivery=delivery,
                     settlement_reversed=reversed_entry if refund else None,
                     next_run_at=due.isoformat() if due else None, owner=plan["source"]["owner"],
@@ -407,8 +383,8 @@ def claim_attempt(conn, command, lookup):
         task = tasks.acquire_lease(conn, **args, allowed_statuses=("WAITING", "EXECUTING", "UNKNOWN"))
     else:
         task = tasks.claim_new_task_for_dispatch(conn, **args)
-    if not task or task["request_hash"] != command["hash"] or command["hash"] != payload_hash(command["plan"]):
-        raise ValueError("操作已被領取或內容不符")
+    check(task and task["request_hash"] == command["hash"] == payload_hash(command["plan"]),
+          "操作已被領取或內容不符")
     identity = dict(tenant_id=tenant(conn), task_id=command["id"])
     attempt = uid()
     tasks.record_attempt(conn, **identity, attempt_id=attempt,
@@ -515,10 +491,8 @@ def delivery_target(conn, authority, actor, action):
 
 def delivery_receipt(conn, action, receipt):
     """限已驗證的回執 consumer。受理仍未送達。"""
-    check(isinstance(receipt, dict) and receipt.get("key") == "result:" + action
-          and receipt.get("tenant_id") == tenant(conn) and receipt.get("evidence")
-          and receipt.get("verified") is True and receipt.get("state") in ("PENDING", "DELIVERED", "FAILED"),
-          "通知回執不符")
+    check(receipt["key"] == "result:" + action and receipt["tenant_id"] == tenant(conn)
+          and receipt["evidence"] and receipt["verified"] is True, "通知回執不符")
     check(conn.execute("""SELECT 1 FROM remedy_notification WHERE tenant_id=%s
           AND business_key=%s AND remedy_action_id=%s FOR UPDATE""",
           (tenant(conn), receipt["key"], action)).fetchone(), "通知不存在")
