@@ -192,3 +192,134 @@ def test_real_pause_after_gate_blocks_only_one_due_grant_schedule_in_pg(admin_da
     )
     assert any(row["task_id"] == blocked_task["id"] and row["action"] == "DISPATCH" for row in resumed)
     assert submit_calls.count(blocked_task["business_key"]) == 1
+
+
+def test_due_grant_schedules_fail_closed_for_revoke_expiry_scope_and_cross_tenant_ref(
+    admin_database_url, app_database_url,
+):
+    """The readonly schedule gate rejects every stale grant variant before a claim.
+
+    This deliberately uses the same production AuthorizationService commands and
+    PostgreSQL repositories as dispatch.  The scope case changes the authority's
+    current payload after issue (the condition recheck is designed to catch), and
+    the cross-tenant case is a malformed TenantScopedRef at the schedule boundary.
+    """
+    ctx = setup_store(admin_database_url, app_database_url)
+    tenant_id, actor_id, account_id, source_id = (
+        ctx["tenant_id"], ctx["actor"], ctx["account_id"], ctx["source_id"]
+    )
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    dispatch_at = (now_dt + timedelta(seconds=10)).isoformat()
+    observed_at = (now_dt - timedelta(minutes=5)).isoformat()
+    employee = {"actor_kind": "EMPLOYEE", "actor_id": actor_id}
+    authority = _ScheduleAuthority(employee)
+    connector = make_mock_connector(tenant_id, account_id, observed_at)
+    submit_calls: list[str] = []
+    original_submit = connector.submit_publication
+    connector.submit_publication = lambda *a, **kw: (submit_calls.append(a[1]), original_submit(*a, **kw))[1]  # type: ignore[method-assign]
+
+    rows: dict[str, tuple[str, dict, str, dict]] = {}
+    with db.connect(app_database_url) as conn:
+        with full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+            record_publication_capability(conn, tenant_id=tenant_id, account_id=account_id, checked_at=observed_at)
+            svc = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant_id, authority=authority))
+
+            def create_due_grant(label: str, *, expiry: str) -> None:
+                policy_case, policy_work = create_store_case(
+                    app_database_url, tenant_id=tenant_id, actor_id=actor_id
+                ), str(uuid.uuid4())
+                _create_work(conn, tenant_id=tenant_id, case_id=policy_case, work_id=policy_work)
+                target = ref(tenant_id, str(uuid.uuid4()))
+                policy_payload = _payload(
+                    tenant_id=tenant_id, work_id=policy_work, root_key=f"policy:{label}:{uuid.uuid4()}",
+                    account_id=account_id, target=target, expiry=expiry,
+                )
+                policy_payload.update(max_uses=3, principal_kind="AI_AGENT")
+                decision, nonce = svc.create_decision(
+                    tenant_id=tenant_id, work_id=ref(tenant_id, policy_work), decision_type="AUTHORITY_GRANT",
+                    options=[{"option_id": "grant", "description": "routine publication"}],
+                    display_payload=policy_payload, target_revision=1, expires_at=expiry,
+                    requested_role="EMPLOYEE", created_at=now,
+                )
+                grant = svc.approve_decision(
+                    tenant_id=tenant_id, decision_id=decision["id"], expected_revision=1,
+                    selected_option_id="grant", nonce_id=nonce, approved_by=employee,
+                    verified_actor_ref=f"emp:{actor_id}", scope_manifest=policy_payload["manifest_items"],
+                    approved_at=now, idempotency_key=f"grant:{label}:{decision['id']}",
+                    policy_version="publication-v1", expires_at=expiry,
+                )
+                case_id, work_id, task_id = (
+                    create_store_case(app_database_url, tenant_id=tenant_id, actor_id=actor_id),
+                    str(uuid.uuid4()), str(uuid.uuid4()),
+                )
+                root = f"publication:{label}:{uuid.uuid4()}"
+                payload = _payload(
+                    tenant_id=tenant_id, work_id=work_id, root_key=root, account_id=account_id,
+                    target=target, expiry=(now_dt + timedelta(hours=2)).isoformat(),
+                )
+                authority.payloads[(work_id, root)] = payload
+                _create_work(conn, tenant_id=tenant_id, case_id=case_id, work_id=work_id)
+                task = execution_repository.create_execution_task(
+                    conn, tenant_id=tenant_id, task_id=task_id, work_id=work_id, kind="ACTION",
+                    operation="publication.update", business_key=root, request_hash=payload_hash(payload),
+                    request_snapshot=payload, postcondition_version="v1", postcondition={},
+                )
+                auth = svc.try_issue_policy_covered_authorization(
+                    tenant_id=tenant_id, work_id=ref(tenant_id, work_id), root_business_key=root,
+                    capabilities=["publication.update"], manifest=payload["manifest_items"], issued_at=now, now=now,
+                )
+                assert auth is not None and auth["grant_refs"] == [ref(tenant_id, grant["id"])]
+                svc.consume_authorization_use(
+                    tenant_id=tenant_id, authorization_id=auth["id"], root_task_id=ref(tenant_id, task_id),
+                    root_business_key=root, request_hash=payload_hash(payload), used_at=now, now=now,
+                )
+                conn.execute("UPDATE work SET authority_context=%s WHERE tenant_id=%s AND id=%s", (
+                    Jsonb({"execution_authorization_id": ref(tenant_id, auth["id"])}), tenant_id, work_id,
+                ))
+                version_id = str(uuid.uuid4())
+                _record_source_version(conn, tenant_id=tenant_id, account_id=account_id, source_id=source_id,
+                                       version_id=version_id, revision=1, observed_at=observed_at)
+                conn.execute("INSERT INTO operation_schedule VALUES (%s, %s, %s, %s, 1, %s, 'SCHEDULED')",
+                             (tenant_id, work_id, task_id, version_id, now))
+                rows[label] = (work_id, task, grant["id"], auth)
+
+            live_expiry = (now_dt + timedelta(hours=2)).isoformat()
+            create_due_grant("revoked", expiry=live_expiry)
+            create_due_grant("expired", expiry=(now_dt + timedelta(seconds=1)).isoformat())
+            create_due_grant("scope", expiry=live_expiry)
+            create_due_grant("cross-tenant", expiry=live_expiry)
+
+            svc.revoke_approval(
+                tenant_id=tenant_id, approval_id=rows["revoked"][2], revoked_by=employee,
+                reason="merchant withdrew routine publication", effective_at=now, created_at=now,
+            )
+            scope_work, scope_task, _scope_grant, _scope_auth = rows["scope"]
+            changed = authority.payloads[(scope_work, scope_task["business_key"])]
+            changed["manifest_items"][0]["account"] = str(uuid.uuid4())
+            cross_work, _cross_task, _cross_grant, cross_auth = rows["cross-tenant"]
+            conn.execute("UPDATE work SET authority_context=%s WHERE tenant_id=%s AND id=%s", (
+                Jsonb({"execution_authorization_id": ref(ctx["south_tenant_id"], cross_auth["id"])}),
+                tenant_id, cross_work,
+            ))
+
+    def auth_factory(conn, tenant):
+        return AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=authority))
+
+    results = ExecutionWorker(
+        PostgresExecutionStorage(lambda: db.connect(app_database_url), actor_id=actor_id, authorization_factory=auth_factory),
+        connector,
+    ).run_due_schedules(tenant_id, as_of=dispatch_at, holder="schedule-stale-grant", now=dispatch_at)
+    by_task = {item["task_id"]: item for item in results}
+    assert all(by_task[task["id"]]["action"] == "BLOCK" for _work, task, _grant, _auth in rows.values())
+    assert submit_calls == []
+
+    with db.connect(app_database_url) as conn:
+        with db.tenant_transaction(conn, tenant_id):
+            for work_id, task, _grant_id, auth in rows.values():
+                current = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task["id"])
+                assert current["status"] == "NEW" and current["lease_holder"] is None and current["lease_until"] is None
+                assert execution_repository.list_attempts_for_task(conn, tenant_id=tenant_id, task_id=task["id"]) == []
+                assert conn.execute("SELECT state FROM operation_schedule WHERE tenant_id=%s AND task_id=%s", (tenant_id, task["id"])).fetchone()[0] == "SCHEDULED"
+                assert conn.execute("SELECT count(*) FROM authorization_use WHERE tenant_id=%s AND authorization_id=%s", (tenant_id, auth["id"])).fetchone()[0] == 1
+                assert any(event["event_type"] == "execution.schedule_blocked" for event in work_repository.list_work_events(conn, tenant_id=tenant_id, work_id=work_id))
