@@ -613,6 +613,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
     from .refunds import Refunds
     from .store import StoreServices, read_notifications
     from .traveler import TravelerWork, project_work
+    from .workspace import Workspace
 
     if (not isinstance(repository, PostgresWorkbenchRepository) or not repository._actor_id
             or not connector or not callable(getattr(sessions, "resolve", None))):
@@ -663,7 +664,9 @@ def create_application(*, sessions, repository, connector, threads, source_reade
         if not organization_id:
             raise ValueError("導入需要組織與導入服務")
         store = StoreServices(repository, organization_id, onboarding, reporting,
-                              environment=environment, source_dispatcher=onboarding_dispatcher)
+                              environment=environment, source_dispatcher=onboarding_dispatcher,
+                              selected_store=getattr(sessions, "selected_store", None),
+                              threads=threads)
 
     class BoundSessions:
         def resolve(self, authorization):
@@ -685,10 +688,13 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                 raise PermissionError
             return context
 
+    workspace = Workspace(repository, threads, environment)
     return Application(sessions=BoundSessions() if environment == "PRODUCTION" else sessions,
-                       workbench=WorkbenchService(repository, connector), threads=threads,
+                       workbench=WorkbenchService(repository, connector, store=store, threads=threads),
+                       threads=threads,
                        source_reader=source_reader, ai_owner=ai_owner,
                        onboarding_command=store.onboard if store else None,
                        traveler_work=traveler_work, booking=booking, refunds=refunds, journey=journey,
                        store=store, store_view=store.view if store else None,
+                       workspace=workspace,
                        inbound_event=inbound_event, notification_center=partial(read_notifications, repository))

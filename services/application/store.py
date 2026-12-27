@@ -12,7 +12,7 @@ from services.insights import build_store_sources_for_context, build_four_axis_o
 from services.insights.improvement_metrics import calculate_observations, source_zone
 from services.onboarding.service import Onboarding
 from services.organization.context import StoreSession
-from services.organization.effective_scope import ResourceKind
+from services.organization.effective_scope import Principal, ResourceKind, Scope
 from .http import InvalidApplicationRequest, _HttpError
 from .threads import _production_account
 
@@ -78,9 +78,14 @@ def read_notifications(repository, tenant_id, work_id):
 
 class StoreServices:
     def __init__(self, repository, organization_id, onboarding, reporting, *,
-                 environment: str = "PRODUCTION", source_dispatcher=None):
+                 environment: str = "PRODUCTION", source_dispatcher=None,
+                 selected_store=None, threads=None):
         self.repository = repository
         self.environment = environment
+        if selected_store is not None and not callable(selected_store):
+            raise ValueError("須由登入服務提供選店範圍")
+        self.selected_store = selected_store
+        self.threads = threads
         self.organization_id = str(UUID(str(organization_id)))
         self.onboarding, self.dispatcher = build_onboarding_runtime(
             onboarding, environment=environment, source_dispatcher=source_dispatcher,
@@ -95,10 +100,22 @@ class StoreServices:
         self.reporting = dict(reporting)
 
     @contextmanager
-    def _session(self, context):
+    def session(self, context):
         actor = context.actor
         if actor["actor_kind"] != "EMPLOYEE" or actor["actor_id"] != self.repository._actor_id:
             raise PermissionError
+        if self.selected_store is not None and context.subject_kind == "MERCHANT_USER":
+            if not context.session_id:
+                raise PermissionError
+            # 登入服務持有原選店與當次快照。換店或撤權後不能補發原範圍。
+            with self.selected_store(context) as (session, scope):
+                if (not isinstance(session, StoreSession) or not isinstance(scope, Scope)
+                        or session.org != self.organization_id or session.actor != actor["actor_id"]
+                        or scope.principal != Principal(context.tenant_id, session.org, session.actor)
+                        or scope.location_ids != frozenset({context.tenant_id})):
+                    raise PermissionError
+                yield session, scope
+            return
         # switch 和 command 分別在閒置連線開始新交易，重驗組織及成員。
         with self.repository._connection_factory() as conn:
             try:
@@ -107,6 +124,30 @@ class StoreServices:
             except ValueError as exc:
                 raise PermissionError from exc
             yield session, scope
+
+    _session = session
+
+    def available_views(self, context):
+        """只回傳此版本已接通且可讀取的據點功能。清單不構成後續操作的授權。"""
+        if context.subject_kind != "MERCHANT_USER" or "workbench:read" not in context.capabilities:
+            return []
+        try:
+            with self.session(context) as (session, scope), session.command(scope) as command:
+                command.require("MANAGER", "OPERATOR")
+                views = ["support"]
+                if command.role == "MANAGER":
+                    views.append("onboarding")
+                report = self.reporting.get(command.tenant)
+                if report:
+                    try:
+                        command.bind(ResourceKind.QUERY, report.case_id)
+                    except PermissionError:
+                        pass
+                    else:
+                        views.append("metrics")
+                return views
+        except PermissionError:
+            return []
 
     def view(self, context, group):
         with self._session(context) as (session, scope), session.command(scope) as command:
