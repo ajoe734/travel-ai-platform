@@ -75,6 +75,27 @@ def test_refund_option_text_must_match_what_the_option_does(descriptions, expect
                  plan, digest) is expected
 
 
+def test_view_is_refused_without_any_store_role():
+    """核對途中店內身分已收回。沒有任何角色就不能看，不能退回成「不能決定」的畫面。"""
+    from services.application import decisions
+    conn = SimpleNamespace(execute=lambda query, args: SimpleNamespace(
+        fetchone=lambda: ("RUNNING",) if "FROM work " in query else None, fetchall=lambda: []))
+    decision = dict(tenant_id="store", id="d-1", status="SUPERSEDED", revision=1, payload_hash="0" * 64, options=[],
+                    expires_at="2099-12-20T12:00:00+00:00")
+    with pytest.raises(PermissionError):
+        decisions.view(conn, decision, "work-1", lambda matched: {}, lambda: True, "actor-1")
+
+
+def test_mismatched_refund_does_not_claim_it_can_still_be_decided():
+    from services.application.decisions import content
+    plan = refund_payload()
+    shown, changed = content("AFTERCARE_EXCEPTION", plan), content("AFTERCARE_EXCEPTION", plan, matched=False)
+    assert "已變更" in changed["reason"] and "需要商家裁量" not in changed["reason"]
+    assert "不會" in changed["impact"] and "旅客確認" not in changed["impact"]
+    assert {k: changed[k] for k in changed if k not in ("reason", "impact")} == {
+        k: shown[k] for k in shown if k not in ("reason", "impact")}
+
+
 APPROVE_BOOKING = dict(option_id="approve", description="核准這份訂位")
 
 

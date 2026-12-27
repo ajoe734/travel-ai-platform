@@ -172,6 +172,46 @@ test('過期、內容變更或他人已處理時不能送出，被拒後顯示�
   assert.ok(late.html().includes('這次決定沒有成立'));
 });
 
+test('訂位送出被拒後重讀與從清單重開都是原來那一筆，顯示已變更且沒有選項', async () => {
+  const d = await openDecisions();
+  await d.open('w9');
+  d.cards.w9.status = 'CHANGED';
+  // 已變更的決定仍留在清單，與 services/application/decisions.py 的 pending() 相同。
+  d.srv.addRoute('/v1/decisions', () => json({ view_state: 'READY', items: Object.entries(d.cards).map(([id, card]) => ({ ...card, id })) }));
+  await d.choose(0);
+  assert.ok(d.html().includes('這次決定沒有成立'));
+  for (const again of [false, true]) {
+    if (again) {
+      d.x.click('back');
+      await flush();
+      await d.open('w9');
+    }
+    assert.ok(d.html().includes('內容已變更') && d.html().includes('w9（RUNNING）'));
+    assert.ok(!d.html().includes('decision-option-') && !d.html().includes('id="choose-btn"'));
+  }
+  assert.equal(d.sent.length, 1);
+  // 回應的工作和開啟的不是同一筆時仍不採用。
+  d.cards.w9.work_id = 'other';
+  d.x.click('recheck');
+  await flush();
+  assert.ok(d.html().includes('INVALID_DECISION') && !d.html().includes('證據 w9'));
+});
+
+test('有原報價無法核對時說明筆數，不當成沒有待辦，其他項目照常開啟', async () => {
+  const d = await openDecisions();
+  const listed = items => json({ view_state: 'READY', items, unavailable: 2 });
+  d.srv.addRoute('/v1/decisions', () => listed([{ ...d.cards.p1, id: 'p1' }]));
+  d.x.click('recheck');
+  await flush();
+  assert.match(d.html(), /id="decisions-unavailable"[^>]*>另有 2 筆/);
+  await d.open('p1');
+  assert.ok(d.html().includes('id="choose-btn"'));
+  d.srv.addRoute('/v1/decisions', () => listed([]));
+  d.x.click('back');
+  await flush();
+  assert.ok(d.html().includes('有 2 筆') && !d.html().includes('目前沒有需要您決定'));
+});
+
 test('決定的回應中斷：查核到原決定就顯示結果，沒有送達則說明後由真人重新選擇', async () => {
   for (const applied of [true, false]) {
     const d = await openDecisions();

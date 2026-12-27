@@ -10,9 +10,10 @@ from db.repository import approval_repository, db
 from services.aftercare.service import Aftercare
 from services.application.booking import EMPLOYEE, VERIFIED
 from services.application.refunds import OriginalPayment
-from services.application.runtime import ACTOR
+from services.application.runtime import ACTOR, identity
 from services.authorization.canonical_json import payload_hash
-from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop
+from services.conversations.durable import revoke_identity
+from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, second_version
 from tests.db.full_v1_booking.test_demand_revision import wait_until_blocking
 from tests.db.full_v1_integration.test_dev_bootstrap import launch, mark, sandbox  # noqa: F401
 
@@ -50,6 +51,25 @@ class Case:
         body = {**{k: card[k] for k in ("id", "revision", "payload_hash")}, "option": option or self.option, **changes}
         return self.shop.post(self.path + ("approve" if self.kind == "booking" else "decide"), token, body,
                               X_APPROVAL_NONCE=card["nonce"], IDEMPOTENCY_KEY=key)
+
+
+def listed_as_changed(case, card):
+    """失配的決定仍列在原工作或原試算之下，金額取自原內容，不說旅客已同意，也不說仍可裁量。"""
+    status, listed = case.shop.pending()
+    assert status == 200, listed
+    item, = [i for i in listed["items"] if i["id"] == case.id]
+    assert (item["kind"], item["amount"], item["currency"]) == (case.kind, card["amount"], card["currency"])
+    assert "已變更" in item["reason"] and "旅客已同意" not in item["reason"] and "需要商家裁量" not in item["reason"]
+    return item
+
+
+def stays_with_the_original(case, card, shown):
+    """不能決定的畫面仍是原來那一筆。工作與狀態不得換成失配決策所指的另一個工作。"""
+    for key in ("id", "work_id", "work_status", "amount", "currency"):
+        assert shown[key] == card[key], key
+    assert shown["reason"] == listed_as_changed(case, card)["reason"]
+    if case.kind == "refund":
+        assert shown["discretionary"] == card["discretionary"]
 
 
 @pytest.fixture(params=["booking", "refund"])
@@ -133,30 +153,12 @@ def test_expired_or_changed_content_is_refused_and_shown(case, change, monkeypat
     assert case.shop.facts() == before and before["decisions"][-1][2:] == ["PENDING", None]
     shown = case.card()
     assert (shown["status"], "nonce" in shown) == (change.upper(), False)
-    case.shop.role("OPERATOR")
-    shown = case.card()
-    assert shown["status"] == change.upper() and not shown["can_decide"], "沒有店長權限時仍要看到實際狀態"
+    for role in ("OPERATOR", "VIEWER"):
+        case.shop.role(role)
+        shown = case.card()
+        assert shown["status"] == change.upper() and not shown["can_decide"], "沒有店長權限時仍要看到實際狀態"
     if change == "expired":
         assert case.shop.pending()[1]["items"] == []
-
-
-def second_version(shop, decision, change):
-    """同一識別的第二版決策，只有一處與送審內容不符。"""
-    (plan, expires_at, work, target, options), = shop.rows("""SELECT display_payload,expires_at,work_id::text,
-        target_revision,options FROM decision_request WHERE tenant_id=%s AND id::text=%s""", decision)
-    if change == "work":
-        (other,), = shop.rows("SELECT id FROM work WHERE tenant_id=%s AND id::text<>%s LIMIT 1", work)
-        return dict(work_id=other)
-    if change == "payload":
-        changed = dict(plan, difference="1")
-        return dict(display_payload=changed, payload_hash=payload_hash(changed))
-    if change == "swapped":
-        return shop.swapped(decision)
-    return dict(
-        same={}, target=dict(target_revision=target + 1), type=dict(decision_type="AUTHORITY_GRANT"),
-        role=dict(requested_role="CUSTOMER"), deadline=dict(expires_at=expires_at.replace(year=2100)),
-        options=dict(options=[*options, dict(option_id="WAIVE", description="WAIVE")]),
-        text=dict(options=[dict(options[0], description="不核准")]))[change]
 
 
 def test_same_content_second_version_is_decided_once(case):
@@ -205,6 +207,8 @@ def test_booking_decision_must_still_belong_to_the_confirmed_quote(shop, change)
     before = shop.facts()
     status, shown = case.open()
     assert (status, shown.get("status"), "nonce" in shown) == (200, "CHANGED", False), shown
+    stays_with_the_original(case, card, shown)
+    assert shop.post(f"bookings/{shop.store['work']}/challenge")[0] == 404, "不得改由其他工作開啟"
     # 確認由正式 repository 另外簽發，內容也照目前版本填寫，擋下送出的只剩綁定核對。
     status, result = case.send(dict(shown, nonce=nonce))
     assert status == 409, result
@@ -214,6 +218,63 @@ def test_booking_decision_must_still_belong_to_the_confirmed_quote(shop, change)
         WHERE tenant_id=%s AND id::text=%s ORDER BY revision""", card["id"]) == [
             (1, "SUPERSEDED", None), (2, "PENDING", None)]
     assert shop.dispatch() == shop.supplier_writes() == 0
+
+
+@pytest.mark.parametrize("change", ["source", "bare", "missing"])
+def test_one_mismatched_version_leaves_the_rest_of_the_list_usable(case, change):
+    """第二版缺少畫面原因所依據的內容。清單照常開啟，這一筆只能查看，同案的另一筆仍可完成。"""
+    shop = case.shop
+    other = Case(shop, "refund" if case.kind == "booking" else "booking")
+    old, beside = case.card(), other.card()
+    nonce = shop.redecide(old["id"], **second_version(shop, old["id"], change))
+    before = shop.facts()
+    status, listed = shop.pending()
+    assert status == 200 and {i["id"] for i in listed["items"]} == {case.id, other.id}, listed
+    assert "unavailable" not in listed
+    assert next(i for i in listed["items"] if i["id"] == other.id)["reason"] == beside["reason"]
+    shown = case.card()
+    assert (shown["status"], "nonce" in shown) == ("CHANGED", False)
+    stays_with_the_original(case, old, shown)
+    for card in (old, dict(shown, nonce=nonce)):
+        assert case.send(card, key="stale-" + str(card["revision"]))[0] == 409
+    assert shop.facts() == before
+    status, receipt = other.send(other.card(), key="beside")
+    assert status == 200, receipt
+    assert [i["id"] for i in shop.pending()[1]["items"]] == [case.id]
+    decided = {row[0]: row[2] for row in shop.facts()["decisions"] if row[2] != "SUPERSEDED"}
+    assert (decided[beside["id"]], decided[old["id"]]) == ("APPROVED", "PENDING")
+
+
+@pytest.mark.parametrize("change", ["work", "content"])
+def test_unverifiable_quote_is_counted_without_blocking_the_list(shop, change):
+    """原報價本身已無法核對，沒有可信的金額可以顯示。只說明筆數，其他待辦照常處理。"""
+    broken, other = Case(shop, "booking"), Case(shop, "refund")
+    (quote, shown), = shop.rows("""SELECT id::text,display_payload FROM decision_request WHERE tenant_id=%s
+        AND work_id::text=%s AND decision_type='BOOKING_QUOTE_APPROVAL'""", broken.id)
+    changed = dict(shown, work_id=shop.store["work"]) if change == "work" else dict(difference="1")
+    shop.redecide(quote, display_payload=changed, payload_hash=payload_hash(changed))
+    status, listed = shop.pending()
+    assert status == 200, listed
+    assert ([i["id"] for i in listed["items"]], listed["unavailable"]) == ([other.id], 1)
+    assert other.send(other.card())[0] == 200
+    assert shop.pending() == (200, dict(items=[], view_state="READY", unavailable=1))
+
+
+def test_revoked_traveler_identity_is_shown_as_changed(case):
+    """旅客身分在同意後撤回。商家仍看得到這一筆與原因，不能決定，也不會被當成自己的登入失效。"""
+    shop, card = case.shop, case.card()
+    with db.connect(shop.url) as conn, shop.transaction(conn):
+        revoke_identity(conn, tenant_id=shop.tenant, case_id=shop.case, ids=identity(shop.store),
+                        revocation_id=str(uuid4()))
+    before = shop.facts()
+    status, listed = shop.pending()
+    assert status == 200 and [i["id"] for i in listed["items"]] == [case.id], listed
+    if case.kind == "booking":
+        listed_as_changed(case, card)
+    status, shown = case.open()
+    assert (status, shown.get("status"), "nonce" in shown) == (200, "CHANGED", False), shown
+    assert case.send(card)[0] == 409
+    assert shop.facts() == before and before["decisions"][-1][2:] == ["PENDING", None]
 
 
 @pytest.mark.parametrize("change", ["quote", "expiry", "content"])
@@ -234,6 +295,7 @@ def test_booking_needs_the_original_traveler_consent(shop, change):
     assert shop.facts() == before and before["decisions"][-1][2:] == ["PENDING", None]
     shown = case.card()
     assert (shown["status"], "nonce" in shown) == ("CHANGED", False)
+    stays_with_the_original(case, card, shown)
 
 
 @pytest.mark.parametrize("option", [APPROVE, KEEP])
@@ -251,6 +313,7 @@ def test_refund_decision_must_still_belong_to_the_preview(shop, change, option):
         assert (shown["status"], bool(shown.get("nonce")), status) == ("PENDING", True, 200), result
         return
     assert (shown["status"], "nonce" in shown, status) == ("CHANGED", False, 409), result
+    stays_with_the_original(case, card, shown)
     assert shop.facts() == before
     assert shop.rows("""SELECT d.status,d.selected_option_id,(SELECT count(*) FROM approval_record a
         WHERE (a.tenant_id,a.decision_id)=(d.tenant_id,d.id)) FROM decision_request d
@@ -356,6 +419,23 @@ def test_revoked_or_unauthorized_actor_cannot_decide(case):
     assert case.shop.facts() == before and before["decisions"][-1][2:] == ["PENDING", None]
 
 
+def test_store_role_limits_who_decides_not_what_is_shown(case):
+    """同一份內容只換店內角色。狀態與內容不變，只有店長拿得到確認並能送出。"""
+    old, before = case.card(), case.shop.facts()
+    content = {k: v for k, v in old.items() if k not in ("nonce", "can_decide")}
+    for role in ("MANAGER", "OPERATOR", "VIEWER", "MANAGER"):
+        case.shop.role(role)
+        shown, manager = case.card(), role == "MANAGER"
+        assert (shown["status"], shown["can_decide"], "nonce" in shown) == ("PENDING", manager, manager), role
+        assert {k: v for k, v in shown.items() if k not in ("nonce", "can_decide")} == content, role
+        assert [i["id"] for i in case.shop.pending()[1]["items"]] == [case.id], role
+        if not manager:
+            for option in ("approve",) if case.kind == "booking" else (APPROVE, KEEP):
+                assert case.send(old, key=role + option, option=option)[0] == 403, role
+    assert case.shop.facts() == before
+    assert case.send(old)[0] == 200
+
+
 def test_other_store_sees_neither_the_list_nor_the_card(case):
     from services.application.__main__ import create_dev_application
     from tests.db.full_v1_application.test_application_postgres import _call
@@ -390,13 +470,13 @@ def test_keeping_the_original_terms_refunds_nothing(shop):
     assert (shop.refund_worker(), shop.facts()["refunds"], shop.facts()["approvals"]) == (0, [], before)
 
 
-@pytest.mark.parametrize("withdrawn", ["approval", "manager"])
+@pytest.mark.parametrize("withdrawn", ["approval", "OPERATOR", "VIEWER"])
 def test_withdrawn_authority_stops_the_refund_after_traveler_consent(shop, withdrawn):
     case = Case(shop, "refund")
     assert case.send(case.card())[0] == 200
     assert shop.traveler_refund(case.id)[0] == 200
-    if withdrawn == "manager":
-        shop.role("OPERATOR")
+    if withdrawn != "approval":
+        shop.role(withdrawn)
     else:
         shop.forge("""INSERT INTO approval_revocation (tenant_id,id,approval_id,revoked_by,reason,effective_at)
             SELECT tenant_id,gen_random_uuid(),id,approved_by,'商家撤回',clock_timestamp() FROM approval_record

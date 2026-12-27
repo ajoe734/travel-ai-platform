@@ -914,6 +914,38 @@ test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒�
     expect(only(reader.posts('decide')).status).toBe(409);
     expect(await swapped.facts()).toEqual(recorded);
     expect(await decisionFacts(swapped, 'refund')).toEqual(undecided);
+    // 訂位的新版換到同案另一個工作，或缺少原因所依據的內容。舊畫面送出後重讀，以及從清單重開，都仍是原來那一筆。
+    for (const change of ['move', 'strip']) {
+      const { host: moved, user: clerk } = await decisions({ open, signIn });
+      const { page } = clerk;
+      await openDecision(clerk, moved, 'booking');
+      await page.check('#decision-option-0');
+      const [decision] = (await moved.facts()).decisions.filter(([, type]) => type === 'BOOKING_APPROVAL').at(-1);
+      await moved.send(change, { decision });
+      const kept = await moved.facts();
+      await page.click('#choose-btn');
+      await expect(page.locator('#decision-notice'), change).toContainText('這次決定沒有成立');
+      for (const again of [false, true]) {
+        if (again) {
+          await page.click('#back-btn');
+          await expect(page.locator('#decisions-list li'), change).toHaveCount(2);
+          await expect(page.locator('#decisions-list'), change).not.toContainText('旅客已同意');
+          await page.click(`#open-decision-${moved.booking}`);
+        }
+        await expect(page.locator('#decision-status'), change).toContainText('內容已變更');
+        await expect(app(page), change).toContainText(moved.booking);
+        await expect(page.locator('#decision-panel, #choose-btn'), change).toHaveCount(0);
+      }
+      expect(only(clerk.posts('approve')).status, change).toBe(409);
+      expect(await moved.facts(), change).toEqual(kept);
+      // 同一份清單的退款照常完成。
+      await page.click('#back-btn');
+      await openDecision(clerk, moved, 'refund');
+      await optionFor(page, '同意本次例外').click();
+      await page.click('#choose-btn');
+      await expect(page.locator('#decision-status'), change).toContainText('已同意');
+      expect(await decisionFacts(moved, 'refund'), change).toEqual({ status: 'APPROVED', option: 'APPROVE_EXCEPTION', approvals: 1 });
+    }
     await reader.page.click('#back-btn');
     await approveSecondVersion(reader, swapped, id => reader.page.click(`#${id}`));
   });

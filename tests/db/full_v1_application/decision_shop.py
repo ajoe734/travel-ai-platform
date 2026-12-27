@@ -6,6 +6,7 @@ import psycopg
 
 from db.repository import approval_repository, db
 from services.application import booking, receipts, refunds
+from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository
 from tests.db.full_v1_application.test_application_postgres import _call
 from tests.db.full_v1_booking.test_demand_revision import MERCHANT, TRAVELER, Shop
@@ -109,3 +110,24 @@ class DecisionShop(Shop):
             tasks=rows("""SELECT count(*) FROM execution_task WHERE tenant_id=%s
                 AND operation='booking.create'""")[0][0],
             refunds=[r[0] for r in rows("SELECT state FROM refund WHERE tenant_id=%s ORDER BY id")])
+
+
+def second_version(shop, decision, change):
+    """同一識別的第二版決策，只有一處與送審內容不符。"""
+    (plan, expires_at, work, target, options), = shop.rows("""SELECT display_payload,expires_at,work_id::text,
+        target_revision,options FROM decision_request WHERE tenant_id=%s AND id::text=%s""", decision)
+    if change == "work":
+        (other,), = shop.rows("SELECT id FROM work WHERE tenant_id=%s AND id::text<>%s LIMIT 1", work)
+        return dict(work_id=other)
+    if change in ("payload", "source", "bare"):
+        # source 拿掉畫面原因所依據的那一項，bare 只留下無關的內容。雜湊都依新內容重算。
+        changed = dict(payload=dict(plan, difference="1"), bare=dict(difference="1"), source=dict(
+            plan, **(dict(required_consent_refs=[]) if "required_consent_refs" in plan else dict(decision=None))))[change]
+        return dict(display_payload=changed, payload_hash=payload_hash(changed))
+    if change == "swapped":
+        return shop.swapped(decision)
+    return dict(
+        same={}, missing=dict(display_payload=None), target=dict(target_revision=target + 1), type=dict(decision_type="AUTHORITY_GRANT"),
+        role=dict(requested_role="CUSTOMER"), deadline=dict(expires_at=expires_at.replace(year=2100)),
+        options=dict(options=[*options, dict(option_id="WAIVE", description="WAIVE")]),
+        text=dict(options=[dict(options[0], description="不核准")]))[change]

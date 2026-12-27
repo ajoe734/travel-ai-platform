@@ -49,7 +49,7 @@ from tests.db import conftest as database  # noqa: E402
 from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E402
     contradict, lose_commit, provider_requests, tenant_tables,
 )
-from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop  # noqa: E402
+from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, second_version  # noqa: E402
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
@@ -355,6 +355,14 @@ class DecisionScenario(Scenario):
         """同一份退款換成第二版決策，只把兩個選項的說明對調。"""
         self.shop.redecide(decision, **self.shop.swapped(decision))
 
+    def move(self, decision):
+        """同一筆決定換成第二版，只改成屬於同案的另一個工作。"""
+        self.shop.redecide(decision, **second_version(self.shop, decision, "work"))
+
+    def strip(self, decision):
+        """同一筆決定換成第二版，內容缺少原因所依據的項目，雜湊依新內容重算。"""
+        self.shop.redecide(decision, **second_version(self.shop, decision, "source"))
+
     def renew(self, decision):
         """同一筆待決定的內容換成第二版決策，各欄位與第一版相同。"""
         self.shop.redecide(decision)
@@ -391,7 +399,7 @@ class Handler(WSGIRequestHandler):
 
 COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
-            "finish_refund")
+            "move", "strip", "finish_refund")
 
 
 def main():
