@@ -7,6 +7,7 @@ import pytest
 from db.repository import insight_repository as repo
 from services.insights import InsightService, observation_window as ow
 from services.insights.improvement_metrics import Case, Source
+from services.insights.review import _build_comparisons
 
 NOW = "2026-01-02T16:00:00Z"
 KEY = dict(tenant_id="t", proposal_id="p")
@@ -66,14 +67,23 @@ def planned(monkeypatch):
         if body.get("control") and body.get("revision") == binding["revision"]])
     monkeypatch.setattr("services.insights.service._control_actor", lambda *args: None)
     monkeypatch.setattr(repo, "append_discussion", lambda conn, *, message_id, body, **kw: events.setdefault(message_id, body))
-    monkeypatch.setattr(repo, "create_insight", lambda conn, *, insight_id, **item: rows.append(dict(item, id=insight_id)))
+    def insert(conn, *, insight_id, **item):
+        for field in ("period_start", "period_end"):
+            item[field] = datetime.fromisoformat(item[field]).astimezone(timezone.utc)
+        row = dict(item, id=insight_id)
+        rows.append(row)
+        return row
+
+    monkeypatch.setattr(repo, "create_insight", insert)
+    conn.execute.return_value.fetchall.side_effect = lambda: [
+        tuple(row[k] for k in repo._INSIGHT) for row in reversed(rows)]
     service = InsightService()
     service.set_observation_window(conn, **KEY, expected_revision=1, start=date(2026, 1, 2),
                                    end=date(2026, 1, 3), timezone="Asia/Taipei", source_keys=[("case", "crm")])
     return service, conn, binding, events, rows
 
 
-def test_extend_preserves_baseline_and_stop_skips_source_calculation(planned, monkeypatch):
+def test_extend_keeps_original_baseline_and_replays_two_actual_periods(planned):
     service, conn, binding, events, rows = planned
     change = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager", now=NOW)
     original = events[ow.event_id(binding, "decision")]
@@ -81,13 +91,46 @@ def test_extend_preserves_baseline_and_stop_skips_source_calculation(planned, mo
     view = service.get_observation_window(conn, **KEY, revision=1, now=NOW)
     assert original["end"] == "2026-01-03"
     assert view["plan"]["original_end"] == "2026-01-03"
+    written = service.evaluate_observation_window(
+        conn, **KEY, expected_revision=1, now="2026-01-06T00:00:00Z", sources=[SOURCE])
+    assert written == service.get_observation_window(
+        conn, **KEY, revision=1, now="2026-01-06T00:00:00Z")
+    assert [(row["period_start"].date(), row["period_end"].date()) for row in written["results"]] == [
+        (date(2025, 12, 31), date(2026, 1, 1)),
+        (date(2026, 1, 1), date(2026, 1, 4)),
+    ]
+    comparison, = _build_comparisons(written["results"], partial_execution=False, extended=True)
+    assert comparison["delta"] is None
+    assert comparison["count_delta"] is None
+    assert comparison["comparable"] is False
+    assert "period_length_changed" in comparison["caveats"]
+
+
+def test_stop_tracking_preserves_original_decision_and_no_reactivation(planned, monkeypatch):
+    service, conn, binding, events, rows = planned
+    change = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager", now=NOW)
+    original = dict(events[ow.event_id(binding, "decision")])
+    service.control_observation(conn, **change, control="EXTEND", sequence=0, end="2026-01-05")
     service.control_observation(conn, **change, control="STOP", sequence=1)
     monkeypatch.setattr(ow, "observations", lambda *args: pytest.fail("stopped window calculated sources"))
     stopped = service.evaluate_observation_window(conn, **KEY, expected_revision=1,
                                                   now="2026-01-09T00:00:00Z", sources=[SOURCE])
     assert stopped["state"] == "STOPPED" and stopped["results"] == [] and not rows
-    with pytest.raises(ValueError, match="OBSERVATION_(VERSION_CONFLICT|CLOSED)"):
-        service.control_observation(conn, **change, control="EXTEND", sequence=1, end="2026-01-06")
+    assert events[ow.event_id(binding, "decision")] == original
+    with pytest.raises(ValueError, match="OBSERVATION_CLOSED"):
+        service.control_observation(conn, **change, control="EXTEND", sequence=2, end="2026-01-06")
+
+
+def test_stop_skips_source_calculation_before_result(planned, monkeypatch):
+    service, conn, binding, events, rows = planned
+    change = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager", now=NOW)
+    service.control_observation(conn, **change, control="EXTEND", sequence=0, end="2026-01-05")
+    service.control_observation(conn, **change, control="STOP", sequence=1)
+    monkeypatch.setattr(ow, "observations", lambda *args: pytest.fail("stopped window calculated sources"))
+    stopped = service.evaluate_observation_window(conn, **KEY, expected_revision=1,
+                                                  now="2026-01-09T00:00:00Z", sources=[SOURCE])
+    assert stopped["state"] == "STOPPED" and stopped["results"] == [] and not rows
+    assert len(events) == 3
 
 
 def test_control_rejects_stale_or_wrong_proposal_scope(planned):
@@ -111,6 +154,16 @@ def test_control_requires_authenticated_session_actor_before_any_write(monkeypat
     assert conn.execute.call_count == 1
 
 
+@pytest.mark.parametrize("actor_id", [None, "", " "])
+def test_control_rejects_missing_actor_as_unauthorized_before_binding(actor_id):
+    conn = MagicMock()
+    with pytest.raises(ValueError, match="OBSERVATION_ACTOR_UNAUTHORIZED"):
+        InsightService().control_observation(
+            conn, **KEY, expected_revision=1, case_id="c", work_id="w", actor_id=actor_id,
+            control="STOP", sequence=0, now=NOW)
+    assert conn.execute.call_count == 0
+
+
 @pytest.mark.parametrize("damage", [
     lambda event: event.pop("end"),
     lambda event: event.update(end=5),
@@ -120,6 +173,7 @@ def test_control_requires_authenticated_session_actor_before_any_write(monkeypat
     lambda event: event.update(work_id="other"),
     lambda event: event.update(case_id="other"),
     lambda event: event.update(plan_hash="0" * 64),
+    lambda event: event.update(sequence=2),
 ])
 def test_control_history_rejects_malformed_or_misbound_events(planned, damage):
     service, conn, binding, events, _ = planned
@@ -128,6 +182,32 @@ def test_control_history_rejects_malformed_or_misbound_events(planned, damage):
     damage(events[ow.event_id(binding, "control:1")])
     with pytest.raises(ValueError, match="OBSERVATION_LINEAGE_INVALID"):
         service.get_observation_window(conn, **KEY, revision=1, now=NOW)
+
+
+@pytest.mark.parametrize("damage", [
+    lambda first, second: first.update(sequence=2),
+    lambda first, second: second.update(end="2026-01-04"),
+    lambda first, second: second.update(control="EXTEND"),
+])
+def test_control_history_rejects_bad_sequence_stop_end_or_events_after_stop(planned, damage):
+    service, conn, binding, events, _ = planned
+    change = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager", now=NOW)
+    service.control_observation(conn, **change, control="EXTEND", sequence=0, end="2026-01-05")
+    service.control_observation(conn, **change, control="STOP", sequence=1)
+    first = events[ow.event_id(binding, "control:1")]
+    second = events[ow.event_id(binding, "control:2")]
+    damage(first, second)
+    with pytest.raises(ValueError, match="OBSERVATION_LINEAGE_INVALID"):
+        service.get_observation_window(conn, **KEY, revision=1, now=NOW)
+
+
+@pytest.mark.parametrize("end", ["2026-01-03", "2026-01-02"])
+def test_extend_requires_end_after_current_window_even_before_due(planned, end):
+    service, conn, _, _, _ = planned
+    request = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager",
+                   now="2026-01-02T00:00:00Z")
+    with pytest.raises(ValueError, match="INVALID_OBSERVATION_WINDOW"):
+        service.control_observation(conn, **request, control="EXTEND", sequence=0, end=end)
 
 
 def test_duplicate_event_id(recorded):

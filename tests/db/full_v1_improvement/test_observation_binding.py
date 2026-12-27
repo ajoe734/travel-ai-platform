@@ -92,10 +92,14 @@ def test_replay_reread_and_revision(conn, tenant_a, tenant_b, proposal):
             svc.set_observation_window(conn, **v1, **WINDOW, minimum_sample=9)
         early = svc.evaluate_observation_window(conn, **v1, now="2026-01-02T23:59:59Z", sources=[])
         assert early["state"] == "OBSERVING" and early["results"] == []
+        _merchant_context(conn)
+        svc.control_observation(conn, tenant_id=tenant_a, proposal_id=proposal["id"], expected_revision=1,
+                                case_id=proposal["case_id"], work_id=proposal["work_id"], actor_id="manager",
+                                control="EXTEND", sequence=0, end="2026-01-04", now="2026-01-02T00:00:00Z")
         with pytest.raises(ValueError, match="SCOPE_MISMATCH"):
             svc.evaluate_observation_window(conn, **v1, now=NOW, sources=[replace(source, tenant_id=tenant_b)])
         assert conn.execute("SELECT count(*) FROM operating_insight").fetchone() == (0,)
-        first = svc.evaluate_observation_window(conn, **v1, now=NOW, sources=[source])
+        first = svc.evaluate_observation_window(conn, **v1, now="2026-01-04T00:00:00Z", sources=[source])
     with tenant_transaction(conn, tenant_b):
         with pytest.raises(InsightError, match="NOT_FOUND"):
             svc.get_observation_window(conn, tenant_id=tenant_b, proposal_id=proposal["id"], revision=1, now=NOW)
@@ -103,12 +107,12 @@ def test_replay_reread_and_revision(conn, tenant_a, tenant_b, proposal):
             svc.set_observation_window(conn, **v1, **WINDOW)
         assert conn.execute("SELECT count(*) FROM operating_insight").fetchone() == (0,)
     with tenant_transaction(conn, tenant_a):
-        assert InsightService().get_observation_window(conn, **key, revision=1, now=NOW) == first
-        assert svc.evaluate_observation_window(conn, **v1, now=NOW, sources=[source]) == first
+        assert InsightService().get_observation_window(conn, **key, revision=1, now="2026-01-04T00:00:00Z") == first
+        assert svc.evaluate_observation_window(conn, **v1, now="2026-01-04T00:00:00Z", sources=[source]) == first
         failed = replace(source, version="2", status="failed")
         with pytest.raises(InsightError, match="RESULT_CONFLICT"):
-            svc.evaluate_observation_window(conn, **v1, now=NOW, sources=[failed])
-        assert conn.execute("SELECT count(*) FROM merchant_discussion_message").fetchone() == (2,)
+            svc.evaluate_observation_window(conn, **v1, now="2026-01-04T00:00:00Z", sources=[failed])
+        assert conn.execute("SELECT count(*) FROM merchant_discussion_message").fetchone() == (3,)
         assert conn.execute("SELECT count(*) FROM operating_insight").fetchone() == (2,)
         svc.revise_proposal(conn, **v1, **dict(CHANGE, content_diff={"title": "修訂"}))
         v2 = dict(key, expected_revision=2)
@@ -117,8 +121,14 @@ def test_replay_reread_and_revision(conn, tenant_a, tenant_b, proposal):
         with pytest.raises(InsightError, match="VERSION_CONFLICT"):
             svc.evaluate_observation_window(conn, **v1, now=NOW, sources=[source])
     with tenant_transaction(conn, tenant_a):
-        assert svc.get_observation_window(conn, **key, revision=1, now=NOW) == first
+        assert svc.get_observation_window(conn, **key, revision=1, now="2026-01-04T00:00:00Z") == first
         assert svc.get_observation_window(conn, **key, revision=2, now=NOW) == second
+        old_controlled = svc.get_observation_window(conn, **key, revision=1, now="2026-01-02T00:00:00Z")
+        new_uncontrolled = svc.get_observation_window(conn, **key, revision=2, now="2026-01-02T00:00:00Z")
+        assert old_controlled["plan"]["end"] == "2026-01-04"
+        assert old_controlled["plan"]["sequence"] == 1
+        assert new_uncontrolled["plan"]["end"] == WINDOW["end"].isoformat()
+        assert "sequence" not in new_uncontrolled["plan"]
         old, new = first["results"][-1], second["results"][-1]
         assert old["numerator"]["value"] == 1 and new["numerator"]["value"] is None
         assert new["coverage"]["source_failed"] and new["coverage"]["proposal_revision"] == 2
@@ -188,7 +198,7 @@ def test_control_and_evaluation_races_use_distinct_app_role_connections(
     def evaluate(other):
         with tenant_transaction(other, tenant_a):
             return svc.evaluate_observation_window(other, **key, expected_revision=1,
-                                                   now=NOW, sources=[])
+                                                   now="2026-01-05T00:00:00Z", sources=[])
 
     with repo_db.connect(app_database_url) as first, repo_db.connect(app_database_url) as second, \
             ThreadPoolExecutor(max_workers=1) as pool:

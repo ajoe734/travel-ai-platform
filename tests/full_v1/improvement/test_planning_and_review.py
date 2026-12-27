@@ -234,6 +234,8 @@ def test_effect_review_all_summary_states_and_attribution_limit():
         )
 
     assert run({"id": "w", "status": "RUNNING", "revision": 1}, obs={"state": "DEFERRED"})["summary_state"] == "DEFERRED"
+    assert run({"id": "w", "status": "COMPLETED", "revision": 1}, evidence=ev, pubs=pub_live,
+               obs={"state": "STOPPED", "results": []})["summary_state"] == "OBSERVATION_STOPPED"
     assert run({"id": "w", "status": "WAITING_DECISION", "revision": 2}, decisions=[{"status": "PENDING"}])["summary_state"] == "AWAITING_DECISION"
     assert run({"id": "w", "status": "RUNNING", "revision": 1}, auths=[{"grant_refs": [{"id": "g1"}]}])["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
     waiting = run({"id": "w", "status": "COMPLETED", "revision": 2}, evidence=ev, pubs=pub_live, obs={"state": "OBSERVING", "results": []})

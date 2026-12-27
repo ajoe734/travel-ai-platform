@@ -217,8 +217,6 @@ class InsightService:
                 or (control == "STOP" and end is not None)):
             raise InsightError("INVALID_OBSERVATION_CONTROL")
         try:
-            if not isinstance(actor_id, str) or not actor_id.strip():
-                raise ValueError
             parse_timestamp(now)
         except (TypeError, ValueError) as exc:
             raise InsightError("OBSERVATION_LINEAGE_INVALID") from exc

@@ -630,15 +630,6 @@ def observation_event(conn, binding, message_id):
     return row[0] if row else None
 
 
-def latest_observation_control(conn, binding):
-    return conn.execute("""
-        SELECT id::text, body FROM merchant_discussion_message
-        WHERE tenant_id=%s AND proposal_id=%s AND body->>'schema'='improvement-window-v1'
-          AND body->>'revision'=%s AND body ? 'control'
-        ORDER BY sequence DESC LIMIT 1
-        """, (binding["tenant_id"], binding["proposal_id"], str(binding["revision"]))).fetchone()
-
-
 def observation_controls(conn, binding):
     """Return every immutable control for one proposal revision in append order."""
     return conn.execute("""
