@@ -11,7 +11,6 @@ import pytest
 from scripts import evidence_judge_measurement as measurement
 from scripts import ragflow_live_measurement as live
 from services.source_context.evidence_judge import EvidenceJudge
-from tests.full_v1.acceptance.test_cross_channel_knowledge import judge_output
 
 RUN_ID = "gh-1-1"
 CURRENT = (EvidenceJudge, measurement._apply_verdict)
@@ -55,15 +54,12 @@ class FakeModel:
         answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
         # 限制輸出的伺服器只能回傳該版 schema 允許的欄位，舊協定的 CONFLICT 因此沒有序號。
         if (isinstance(answer, dict) and answer["status"] == "CONFLICT"
-                and Draft202012Validator(body["text"]["format"]["schema"]["properties"]["verdict"]).is_valid(
-                    {"status": "CONFLICT"})):
+                and Draft202012Validator(body["text"]["format"]["schema"]).is_valid({"verdict": {"status": "CONFLICT"}})):
             answer = {"status": "CONFLICT"}
         self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
         if isinstance(answer, Exception):
             raise answer
-        status, text = answer if isinstance(answer, tuple) else (
-            "completed", json.dumps(judge_output(answer["status"], answer.get("supports"),
-                                                 [item["text"] for item in sent["passages"]])))
+        status, text = answer if isinstance(answer, tuple) else ("completed", json.dumps({"verdict": answer}))
         payload = {"status": status, "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}
         self.exchanges.response(SimpleNamespace(read=lambda: None, status_code=200, text=json.dumps(payload)))
         return SimpleNamespace(status=status, output_text=text)
@@ -413,8 +409,7 @@ def _change_status(row):
 
 
 def _change_response(row):
-    row["exchanges"][0]["response"]["output"][0]["content"][0]["text"] = json.dumps(
-        judge_output("UNKNOWN", (), ["片段"] * 3))
+    row["exchanges"][0]["response"]["output"][0]["content"][0]["text"] = '{"verdict":{"status":"UNKNOWN"}}'
 
 
 def _change_model(row):

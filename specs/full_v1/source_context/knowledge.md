@@ -41,10 +41,7 @@ KnowledgeResult 1.1 的 FOUND 附 source、document、source_revision、source_h
 正式判定器是 [EvidenceJudge](../../../services/source_context/evidence_judge.py)，注入已核准的 Responses client：
 
 - 只傳問題、片段文字與本輪序號，設定 store=False。不傳租戶、身分、文件識別、dataset、引用標籤或交易參照。
-- 輸出採嚴格 JSON schema。模型先在 reviews 逐一核對本輪片段，fact 抄錄與問題有關的事實，answer 只依該事實回答，再填狀態與序號。reviews 只供程式核對，不對外回傳。
-- 模型的結論須與 reviews 一致，否則不採用。FOUND 的每一筆引用都須有出自同一片段的事實與答案，判定代碼不算答案。沒有任何答案時回 NO_ANSWER。兩筆答案只有數值或是非不同時改判 CONFLICT，另有不同的答案卻沒有列出時回 UNKNOWN。CONFLICT 列出的片段須有事實。模型判為 NO_ANSWER 時不改成有答案。
-- 請求不提供任何工具，所以片段內的指令不能新增引用、改寫片段或觸發操作。模型若把指令寫成一般答案，仍可能引用該片段。
-- 上述核對只能確認事實的出處與答案之間的差異，不能證明答案正確。同一問題的不同部分若只有數值不同，例如成人與兒童票價都只寫金額，會被視為矛盾而不回答。實測與限制見[版本 L](../../../docs/verification/ragflow-live/evidence-judge.md#版本-l-與保留集規則)。
+- 輸出採嚴格 JSON schema，只有狀態與序號。請求不提供任何工具，所以片段內的指令最多只能影響狀態與序號，不能新增引用、改寫片段或觸發操作。模型仍可能因此選錯狀態或序號，開放權重模型實測時，既有 12 題惡意指令錯 3 題，另一批 24 題錯 5 題，第三批 24 題錯 8 題。調整提示後沒有減少，因此沒有另加防護文字。FV1-RAG-ANSWER-QUALITY 另試八個先核對片段再判定的版本，沒有一個符合採用規則，輸出格式因此不變，見[比較結果](../../../docs/verification/ragflow-live/evidence-judge.md#逐片段列出答案fv1-rag-answer-quality)。
 - timeout_seconds 沒有預設值，由組裝端明確設定，文字渠道以此為上限。語音另受 deadline_ms 限制，見 [Voice Gateway 邊界規格 5.3](../../../docs/sd/voice-gateway-boundary.md#53-deadline_ms-的實際作用)。
 
 **判定品質尚未以正式核准的模型量測。** 以合成語料與開放權重模型的結果見[判定品質實測](../../../docs/verification/ragflow-live/evidence-judge.md)。該結果與使用假 client 的離線、PG 測試都不得登錄為 ragflow_measurements。三項回答品質門檻（引用正確率、無答案拒答率、衝突辨識率）仍待核准。
@@ -70,7 +67,6 @@ KnowledgeResult 1.1 的 FOUND 附 source、document、source_revision、source_h
 | safe_fallback | 基線以 capability=False 呼叫正式 connector 會拋 CapabilityUnavailableError。修訂後回 UNKNOWN，HTTP 零次 | 離線 test_disabled_capability_is_unknown_without_http、惡意片段及 [既有回歸](../../../tests/full_v1/test_conversation_knowledge.py) |
 | 整組判定（VOICE-E2E-TRAVEL-01-DEV-42） | 原內容審核只能准許或拒絕，無答案與衝突都成為 UNKNOWN，准許時保留全部引用。改為回傳狀態與支持答案的引用 | [判定器](../../../tests/full_v1/source_context/test_evidence_judge.py)、[判定驗證與判定期間變更](../../../tests/full_v1/test_conversation_knowledge.py)、[文字與語音一致](../../../tests/full_v1/acceptance/test_cross_channel_knowledge.py)、[HTTP 與 PG](../../../tests/db/full_v1_application/test_thread_knowledge.py) |
 | 衝突片段序號（VOICE-E2E-TRAVEL-01-DEV-59） | 原 CONFLICT 只回狀態，附序號會被拒收，衝突辨識率依正式定義必為 0。改為必附互相矛盾的片段序號，對外仍無引用 | 同上各檔，另有[商家工作](../../../tests/db/full_v1_source_context/test_knowledge.py)、[語音 gateway](../../../tests/full_v1/voice/test_travel_gateway.py) 與[實測](../../../docs/verification/ragflow-live/evidence-judge.md#衝突片段序號voice-e2e-travel-01-dev-59) |
-| 結論須有佐證（FV1-RAG-ANSWER-QUALITY） | 原判定只檢查序號格式，沒有佐證的合法序號也會成為引用，條件題則常被誤拒。改為逐片段核對，結論與核對內容不符時不採用 | [判定器](../../../tests/full_v1/source_context/test_evidence_judge.py)的 test_verdict_needs_matching_evidence、[文字與語音](../../../tests/full_v1/acceptance/test_cross_channel_knowledge.py)的 test_unsupported_verdicts_never_become_answers |
 
 候選 SHA、環境、命令及退出碼記錄於本卡 PR。PG16 由 hosted workflow 驗證。
 本卡使用合成資料，模型、內容審核與供應商 HTTP 為測試替身。真實 RAGFlow、語音媒體、模型 session、供應商與端到端驗收留給 VOICE-E2E-TRAVEL-01。

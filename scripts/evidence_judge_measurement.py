@@ -9,7 +9,7 @@
 ``judge-cases.json`` 直接附片段的補充案例。兩組都是合成資料，模型也不是正式核准的模型。
 
 ``compare`` 子命令不需要 RAGFlow，以同一模型依序執行指定提交內的判定器。``tuning`` 是供調整提示的既有案例，
-``holdout`` 是 ``judge-paired-holdout-cases.json`` 的新題目，只比較修改前後兩版，並附 DEV-59 用過的
+``holdout`` 是 ``judge-paired-holdout-cases.json`` 的 80 題，只比較修改前後兩版，並附 DEV-59 用過的
 ``judge-conflict-holdout-cases.json`` 作為回歸。各版程式只在量測與重算時從 git 取出，原始回應也以該版自己的
 判定器重放核對。
 ``score`` 子命令只讀附件與 git 即可離線重算報告。
@@ -45,7 +45,7 @@ from services.source_context.knowledge import _apply_verdict  # noqa: E402 - 與
 CASES_PATH = live.FIXTURES / "judge-cases.json"
 USED_PATH = live.FIXTURES / "judge-holdout-cases.json"  # DEV-57 已使用過的新題目，只能用於調整
 HOLDOUT_PATH = live.FIXTURES / "judge-conflict-holdout-cases.json"  # DEV-59 已使用過，只作回歸
-PAIRED_PATH = live.FIXTURES / "judge-paired-holdout-cases.json"
+PAIRED_PATH = live.FIXTURES / "judge-paired-holdout-cases.json"  # FV1-RAG-ANSWER-QUALITY 已使用過，下次修改須另備新題目
 MODEL_PATH = live.FIXTURES / "judge-model.json"
 JUDGE_SOURCE = "services/source_context/evidence_judge.py"
 KNOWLEDGE_SOURCE = "services/source_context/knowledge.py"  # 判定結果的格式與核對規則
