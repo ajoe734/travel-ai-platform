@@ -1352,6 +1352,7 @@ def _default_schedule_auth_check(
     task: dict[str, Any],
     as_of: str,
     authorization_factory: Callable[[Any, str], Any] | None = None,
+    full_execution_recheck: bool = False,
 ) -> tuple[bool, bool]:
     """Fail-closed 授權與批准內容核對：缺 authorization、跨租戶、過期、撤回或內容不符皆拒絕。"""
     from services.authorization import canonical_json
@@ -1398,20 +1399,22 @@ def _default_schedule_auth_check(
         if snapshot["service_or_policy_version"] not in policy_versions:
             return False, False
 
-    # 排程評估必須和真正派送使用同一 authority（例如注入的 permits_cb）。
-    # 有效性、grant covers、衝突與用量一律由授權模組判定，這裡不再複製。
-    from services.authorization.repository import PostgresAuthorizationRepository
-    from services.authorization.service import AuthorizationService
-    from services.workbench.repository import WorkbenchAuthority
+    if full_execution_recheck:
+        # 只有 ExecutionWorker 的 dispatch precondition 有完整 ExecutionAuthorization
+        # issue/use/task 綁定可供重驗。publication worker 沿用其既有的 approval
+        # 核對：它可合法地沒有 issue/use，不能因此被誤拒。
+        from services.authorization.repository import PostgresAuthorizationRepository
+        from services.authorization.service import AuthorizationService
+        from services.workbench.repository import WorkbenchAuthority
 
-    authorization_service = authorization_factory(conn, tenant_id) if authorization_factory else AuthorizationService(
-        PostgresAuthorizationRepository(conn, tenant_id=tenant_id, authority=WorkbenchAuthority(conn, tenant_id))
-    )
-    if not authorization_service.is_execution_authorization_effective(
-        tenant_id=tenant_id, authorization_id=str(auth_id), now=as_of,
-        child_task_id={"tenant_id": tenant_id, "id": str(task["id"])},
-    ):
-        return False, True
+        authorization_service = authorization_factory(conn, tenant_id) if authorization_factory else AuthorizationService(
+            PostgresAuthorizationRepository(conn, tenant_id=tenant_id, authority=WorkbenchAuthority(conn, tenant_id))
+        )
+        if not authorization_service.is_execution_authorization_effective(
+            tenant_id=tenant_id, authorization_id=str(auth_id), now=as_of,
+            child_task_id={"tenant_id": tenant_id, "id": str(task["id"])},
+        ):
+            return False, True
 
     if approval_list:
         for ref in approval_list:
@@ -1707,6 +1710,7 @@ def validate_dispatch_preconditions(
         auth_ok, hash_ok = _default_schedule_auth_check(
             conn, tenant_id=tenant_id, work=work, task=task, as_of=effective_as_of,
             authorization_factory=authorization_factory,
+            full_execution_recheck=True,
         )
     if capability_checker is not None:
         cap_ok = bool(capability_checker(task, work))

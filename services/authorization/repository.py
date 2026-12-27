@@ -534,15 +534,16 @@ class PostgresAuthorizationRepository:
             WHERE tenant_id=%s AND authorization_id=%s""", (tenant, key)).fetchone()
         return wire(row[0], "authorization_id", "root_task_id") if row else None
 
-    def _task(self, a, use, *, bound):
+    def _task(self, a, use, *, bound, readonly=False):
+        lock = "" if readonly else " FOR UPDATE"
         row = self.conn.execute("""SELECT operation,request_snapshot,kind,authorization_use_id,manifest_item_id,
             owner_revision FROM execution_task WHERE tenant_id=%s AND id=%s AND work_id=%s
             AND parent_task_id IS NULL AND business_key=%s AND request_hash=%s
-            AND status IN ('NEW','VALIDATING','READY','EXECUTING') FOR UPDATE""",
+            AND status IN ('NEW','VALIDATING','READY','EXECUTING')""" + lock,
             (self.tenant, use["root_task_id"]["id"], a["work_id"]["id"], a["root_business_key"],
              use["request_hash"])).fetchone()
         require(row and row[0] in a["capabilities"] and payload_hash(row[1]) == use["request_hash"])
-        p, _, _ = self._current(a["work_id"], a["root_business_key"])
+        p, _, _ = self._current(a["work_id"], a["root_business_key"], readonly=readonly)
         pinned = self.get_idempotency(self.tenant, a["work_id"]["id"], "issue", a["root_business_key"])
         require(row[5] == p["owner_revision"] and use["request_hash"] == pinned["request_hash"] == payload_hash(p))
         items = p["manifest_items"]
@@ -552,27 +553,28 @@ class PostgresAuthorizationRepository:
             require(str(row[3]) == use["id"] and row[4] == item_id)
         else:
             require(row[3] is None and row[4] in (None, item_id))
-        return item_id
+        return item_id, p
 
-    def _child(self, auth, use, child):
+    def _child(self, auth, use, child, *, payload, readonly=False):
+        lock = "" if readonly else " FOR UPDATE"
         row = self.conn.execute("""SELECT operation,request_snapshot,request_hash,authorization_use_id,
                 manifest_item_id,owner_revision FROM execution_task
             WHERE tenant_id=%s AND id=%s AND parent_task_id=%s AND work_id=%s AND kind='ACTION'
-              AND status IN ('NEW','VALIDATING','READY','EXECUTING') FOR UPDATE""",
+              AND status IN ('NEW','VALIDATING','READY','EXECUTING')""" + lock,
             (self.tenant, child["id"], use["root_task_id"]["id"], auth["work_id"]["id"])).fetchone()
         require(row and row[0] in auth["capabilities"] and payload_hash(row[1]) == row[2])
-        p, _, _ = self._current(auth["work_id"], auth["root_business_key"])
-        require(payload_hash(p) == use["request_hash"] and row[5] == p["owner_revision"]
-                and row[2] in {payload_hash(i) for i in p["manifest_items"]})
+        require(payload_hash(payload) == use["request_hash"] and row[5] == payload["owner_revision"]
+                and row[2] in {payload_hash(i) for i in payload["manifest_items"]})
         item = row[1]["item_id"]
         require(row[4] in (None, item) and (row[3] is None or str(row[3]) == use["id"]))
         binding = self.get_idempotency(self.tenant, use["id"], "item", item)
         if binding:
             require(binding["result_ref"] == child and binding["request_hash"] == row[2])
-        else:
+        elif not readonly:
             self.put_idempotency(self.tenant, use["id"], "item", item, row[2], child)
-        self.conn.execute("""UPDATE execution_task SET authorization_use_id=%s,manifest_item_id=%s
-            WHERE tenant_id=%s AND id=%s""", (use["id"], item, self.tenant, child["id"]))
+        if not readonly:
+            self.conn.execute("""UPDATE execution_task SET authorization_use_id=%s,manifest_item_id=%s
+                WHERE tenant_id=%s AND id=%s""", (use["id"], item, self.tenant, child["id"]))
 
     def recheck(self, auth, now, *, dispatch, child=None):
         previous = self.get_idempotency(self.tenant, auth["work_id"]["id"], "issue", auth["root_business_key"])
@@ -582,11 +584,11 @@ class PostgresAuthorizationRepository:
         if dispatch:
             require(use)
         if use:
-            item = self._task(auth, use, bound=True)
+            item, payload = self._task(auth, use, bound=True)
             if dispatch:
                 require((item is None) == (child is not None))
                 if child is not None:
-                    self._child(auth, use, child)
+                    self._child(auth, use, child, payload=payload)
 
     def preview_recheck(self, auth, now, *, child=None):
         """唯讀版派送前重驗，供排程閘道預覽使用。
@@ -599,27 +601,15 @@ class PostgresAuthorizationRepository:
         self.validate_issue(auth, now, readonly=True)
         use = self.get_authorization_use(self.tenant, auth["id"])
         require(use)
-        # _task/_child 在正式派送會取得列鎖並補 item binding。預覽只需確認
-        # 同一 root/use 與子項仍可被該 manifest 涵蓋；實際 TX1 仍會完整重查。
-        root = self.conn.execute("""SELECT operation,request_snapshot,kind,authorization_use_id,manifest_item_id,
-            owner_revision FROM execution_task WHERE tenant_id=%s AND id=%s AND work_id=%s
-            AND parent_task_id IS NULL AND business_key=%s AND request_hash=%s
-            AND status IN ('NEW','VALIDATING','READY','EXECUTING')""",
-            (self.tenant, use["root_task_id"]["id"], auth["work_id"]["id"], auth["root_business_key"], use["request_hash"])).fetchone()
-        require(root and root[0] in auth["capabilities"] and payload_hash(root[1]) == use["request_hash"])
+        # 唯讀路徑重用正式 recheck 的 root/child 邏輯；唯一差異是不加列鎖也不補 binding。
+        item, payload = self._task(auth, use, bound=True, readonly=True)
+        require((item is None) == (child is not None))
         if child is not None:
-            row = self.conn.execute("""SELECT operation,request_snapshot,request_hash,authorization_use_id,
-                manifest_item_id,owner_revision FROM execution_task
-                WHERE tenant_id=%s AND id=%s AND parent_task_id=%s AND work_id=%s AND kind='ACTION'
-                  AND status IN ('NEW','VALIDATING','READY','EXECUTING')""",
-                (self.tenant, child["id"], use["root_task_id"]["id"], auth["work_id"]["id"])).fetchone()
-            require(row and row[0] in auth["capabilities"] and payload_hash(row[1]) == row[2]
-                    and row[2] in {payload_hash(i) for i in self.authority.current(
-                        self.tenant, auth["work_id"], auth["root_business_key"])["manifest_items"]})
+            self._child(auth, use, child, payload=payload, readonly=True)
 
     def put_authorization_use_if_absent(self, tenant, key, use):
         a = self.get_authorization(tenant, key)
-        item = self._task(a, use, bound=False)
+        item, _payload = self._task(a, use, bound=False)
         task = use["root_task_id"]["id"]
         self.conn.execute("""INSERT INTO authorization_use
             (tenant_id,id,authorization_id,root_task_id,root_business_key,request_hash,used_at)
