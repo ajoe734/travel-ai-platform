@@ -478,7 +478,7 @@ def test_gateway_wait_without_audio_is_text_only_and_persists_across_rebuild(cal
     assert rebuilt.query_progress(*args, **dict(query, audio_available=True), event="WAITING") is None
     with rebuilt.store.control(route) as (conn, _):
         assert conn.execute("SELECT count(*) FROM voice_playback WHERE tenant_id=%s AND session_id=%s",
-                            route.local().values()).fetchone() == (0,)
+                            (args[0], route.session_id)).fetchone() == (0,)
         assert conn.execute("""SELECT event_type FROM outbox_event WHERE tenant_id=%s
                                AND aggregate_type='VoiceQuery' AND correlation_id=%s ORDER BY sequence""",
                             (args[0], route.session_id)).fetchall() == [

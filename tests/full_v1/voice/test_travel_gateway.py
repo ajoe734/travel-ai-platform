@@ -114,12 +114,13 @@ def test_gateway_query_progress_passes_trusted_audio_once(native, monkeypatch, a
     assert enqueue.call_count == int(audio_available)
     # 已消耗的文字等待不可因媒體恢復或 Gateway 重建而補播。
     assert gateway.query_progress(*args, **dict(query, audio_available=True), event="WAITING") is None
-    rebuilt = TravelGateway(gateway.boundary, tenants=[args[0]], resolve=lambda *_: route, store=store)
-    rebuilt._routes[args] = route
+    rebuilt = TravelGateway(VoiceGatewayBoundary(), tenants=[args[0]], resolve=lambda *_: route, store=store)
+    rebuilt.connect(*args, dict(connection_id="rebuilt", channel="PJSIP/rebuilt", format="ulaw",
+                                optimal_frame_size=160, ptime_ms=20))
     assert rebuilt.query_progress(*args, **dict(query, audio_available=True), event="WAITING") is None
     assert enqueue.call_count == int(audio_available)
     assert [row["event_type"] for row in saved] == ["VoiceQueryStarted", "VoiceQueryWaiting"]
-    assert saved[-1]["payload"]["playback_id"] == prompt["playback_id"]
+    assert saved[1]["payload"]["playback_id"] == prompt["playback_id"]
 
 
 @pytest.mark.parametrize("value", [0, 1, None, "false"])
@@ -129,6 +130,67 @@ def test_gateway_query_progress_rejects_non_boolean_audio(native, value):
         gateway.query_progress(route.binding.tenant_id, route.binding.provider_ref, generation=1,
                                demand_revision=1, query_id="price", event="WAITING", topic="PRICE",
                                audio_available=value)
+
+
+def test_gateway_query_progress_completion_before_waiting_is_terminal(native, monkeypatch):
+    """完成先到要從 Gateway 寫終態，後到的兩秒計時器不能再提示。"""
+    from db.repository import outbox_inbox_repository, voice_repository
+
+    gateway, store, route = native
+    now, rows = datetime(2026, 12, 21, tzinfo=timezone.utc), {}
+
+    class QueryConn:
+        def execute(self, _sql, params=()):
+            return SimpleNamespace(fetchone=lambda: rows.get(params[1]))
+
+    conn, voice = QueryConn(), VoiceService(clock=lambda: now)
+    case = dict(owner_revision=1, demand_revision=1, current_owner=dict(actor_kind="AI_AGENT", actor_id=uid()))
+
+    def save(_conn, **row):
+        rows[row["aggregate_id"]] = (row["sequence"], row["event_type"],
+                                       datetime.fromisoformat(row["occurred_at"]), row["payload"])
+
+    monkeypatch.setattr(store, "control", lambda _: nullcontext((conn, voice)), raising=False)
+    monkeypatch.setattr(voice_repository, "lock_session_and_case",
+                        lambda *_args, **_kwargs: (dict(status="ACTIVE", case_owner_revision=1), case))
+    monkeypatch.setattr(voice_repository, "resume_count", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(outbox_inbox_repository, "append_outbox_event", save)
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    query = dict(generation=1, demand_revision=1, query_id="completed-first", topic="PRICE", audio_available=False)
+    assert gateway.query_progress(*args, **query, event="STARTED") is None
+    assert gateway.query_progress(*args, **query, event="COMPLETED") is None
+    now += timedelta(seconds=3)
+    assert gateway.query_progress(*args, **query, event="WAITING") is None
+    assert [row[1] for row in rows.values()] == ["VoiceQueryCompleted"]
+
+
+def test_gateway_query_progress_rejects_old_generation_inactive_and_cross_tenant(native):
+    """世代、連線狀態與 tenant 邊界都必須在 Gateway 層阻止等待事件。"""
+    gateway, _, route = native
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    query = dict(demand_revision=1, query_id="price", event="WAITING", topic="PRICE", audio_available=False)
+    gateway.ingest(event(route, 1, "disconnected"))
+    assert gateway.query_progress(*args, generation=1, **query) is None
+    record, _ = gateway.reconnect(*args, challenge_id=uid(), proof="verified")
+    assert record.connection_generation == 2
+    assert gateway.query_progress(*args, generation=1, **query) is None
+    with pytest.raises(PermissionError, match="unverified voice session"):
+        gateway.query_progress(uid(), args[1], generation=2, **query)
+
+
+def test_gateway_query_progress_stays_silent_after_human_takeover(native):
+    from connectors.voice_gateway.types import TransferState
+
+    gateway, store, route = native
+    args = (route.binding.tenant_id, route.binding.provider_ref)
+    remote = gateway.boundary.request_transfer(**route.gateway(), target_queue="travel:desk", operation_key=uid())
+    record = gateway.boundary.apply_transfer_result(
+        **route.gateway(), transfer_id=remote.transfer_id, state=TransferState.BRIDGED_CONNECTED,
+        connected_evidence_ref="bridge")
+    store.route = replace(route, owner_epoch=record.owner_epoch_after)
+    gateway._routes[args] = store.route
+    assert gateway.query_progress(*args, generation=1, demand_revision=1, query_id="price", event="WAITING",
+                                  topic="PRICE", audio_available=False) is None
 
 
 def test_receipt_survives_barge_in_and_reconnect(native, monkeypatch):
