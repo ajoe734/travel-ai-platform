@@ -523,6 +523,88 @@ def _worktree_archive_root(settings: dict[str, Any]) -> Path:
     return root.resolve()
 
 
+_ARCHIVE_BUNDLE_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-.+")
+_ARCHIVE_REQUIRED_FILES = (
+    "manifest.json",
+    "git-status.txt",
+    "git-diff.patch",
+    "git-diff-cached.patch",
+    "untracked.txt",
+)
+
+
+def _is_managed_worktree_archive_bundle(child: Path, root_resolved: Path) -> bool:
+    """True only for verified archive bundles created by `_archive_dirty_worktree`."""
+    try:
+        st = child.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    try:
+        if child.parent.resolve() != root_resolved or not _path_is_within(child, root_resolved):
+            return False
+    except OSError:
+        return False
+    if _ARCHIVE_BUNDLE_NAME_RE.match(child.name) is None:
+        return False
+    for req_name in _ARCHIVE_REQUIRED_FILES:
+        req_path = child / req_name
+        try:
+            req_st = req_path.lstat()
+        except OSError:
+            return False
+        if stat.S_ISLNK(req_st.st_mode) or not stat.S_ISREG(req_st.st_mode):
+            return False
+    files_dir = child / "files"
+    if os.path.lexists(files_dir):
+        try:
+            files_st = files_dir.lstat()
+        except OSError:
+            return False
+        if stat.S_ISLNK(files_st.st_mode) or not stat.S_ISDIR(files_st.st_mode):
+            return False
+    try:
+        manifest = json.loads((child / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    for key in ("worktree_path", "head_sha", "archived_at"):
+        val = manifest.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return False
+    for key in ("copied_files", "deleted_files", "skipped_files", "warnings"):
+        if not isinstance(manifest.get(key), list):
+            return False
+    pending = [child]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                entries = list(it)
+        except OSError:
+            return False
+        names = {entry.name for entry in entries}
+        if {"HEAD", "objects", "refs"} <= names or {"HEAD", "objects", "reftable"} <= names:
+            return False
+        for entry in entries:
+            if entry.name == ".git":
+                return False
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                return False
+            if stat.S_ISLNK(info.st_mode):
+                return False
+            if stat.S_ISDIR(info.st_mode):
+                entry_path = Path(entry.path)
+                if not _path_is_within(entry_path, root_resolved):
+                    return False
+                pending.append(entry_path)
+    return True
+
+
 def _prune_worktree_archive(
     settings: dict[str, Any],
     *,
@@ -538,18 +620,30 @@ def _prune_worktree_archive(
         raw_root = Path(tempfile.gettempdir()) / f"{REPO_ROOT.name}-worktree-archive"
     if not raw_root.is_absolute():
         raw_root = Path(tempfile.gettempdir()) / raw_root
-    root = _worktree_archive_root(settings)
-    if not root.exists():
+    try:
+        raw_st = raw_root.lstat()
+    except FileNotFoundError:
         return {"removed": 0, "freed_bytes": 0, "skipped": 0}
+    except OSError as exc:
+        return {"removed": 0, "freed_bytes": 0, "skipped": 0, "errors": [f"archive root unreadable: {exc}"[:240]]}
+    if stat.S_ISLNK(raw_st.st_mode) or not stat.S_ISDIR(raw_st.st_mode):
+        return {
+            "removed": 0,
+            "freed_bytes": 0,
+            "skipped": 0,
+            "errors": [f"refused symlink or non-directory archive_root: {raw_root}"[:240]],
+        }
+    root = raw_root.resolve()
+    root_id = (raw_st.st_dev, raw_st.st_ino)
     retention_days = max(0.0, float(settings.get("archive_retention_days", 1.0) or 0.0))
     max_total_bytes = max(0, int(settings.get("archive_max_total_bytes", 2 * 1024 * 1024 * 1024) or 0))
 
     def _dir_size(path: Path) -> int:
         total = 0
-        for dirpath, _dirs, files in os.walk(path):
+        for dirpath, _dirs, files in os.walk(path, followlinks=False):
             for name in files:
                 try:
-                    total += os.path.getsize(os.path.join(dirpath, name))
+                    total += os.lstat(os.path.join(dirpath, name)).st_size
                 except OSError:
                     pass
         return total
@@ -583,15 +677,17 @@ def _prune_worktree_archive(
             "errors": [proc_err or "process query failed"],
         }
 
-    entries: list[tuple[Path, float, int]] = []
+    entries: list[tuple[Path, float, int, tuple[int, int]]] = []
+    skipped = 0
     for child in children:
         try:
             st = child.lstat()
         except OSError:
             continue
-        if stat.S_ISLNK(st.st_mode):
+        if not _is_managed_worktree_archive_bundle(child, root):
+            skipped += 1
             continue
-        entries.append((child, st.st_mtime, _dir_size(child)))
+        entries.append((child, st.st_mtime, _dir_size(child), (st.st_dev, st.st_ino)))
 
     def _is_protected(child: Path) -> str | None:
         return _live_path_protection_reason(
@@ -604,31 +700,53 @@ def _prune_worktree_archive(
             proc=proc,
         )
 
+    def _can_remove_now(child: Path, expected_id: tuple[int, int]) -> bool:
+        try:
+            cur_root_st = raw_root.lstat()
+            if (
+                stat.S_ISLNK(cur_root_st.st_mode)
+                or not stat.S_ISDIR(cur_root_st.st_mode)
+                or (cur_root_st.st_dev, cur_root_st.st_ino) != root_id
+            ):
+                return False
+            cur_child_st = child.lstat()
+            if (
+                stat.S_ISLNK(cur_child_st.st_mode)
+                or not stat.S_ISDIR(cur_child_st.st_mode)
+                or (cur_child_st.st_dev, cur_child_st.st_ino) != expected_id
+            ):
+                return False
+        except OSError:
+            return False
+        return _is_managed_worktree_archive_bundle(child, root)
+
     removed = 0
     freed = 0
-    skipped = 0
     now = time.time()
     cutoff = now - retention_days * 86400.0
-    survivors: list[tuple[Path, float, int]] = []
-    for child, mtime, size in entries:
+    survivors: list[tuple[Path, float, int, tuple[int, int]]] = []
+    for child, mtime, size, entry_id in entries:
         if retention_days > 0 and mtime < cutoff:
             reason = _is_protected(child)
             if reason is not None:
                 skipped += 1
                 if reason.startswith("query failed:") and len(errors) < 10:
                     errors.append(f"{child.name}: {reason}"[:240])
-                survivors.append((child, mtime, size))
+                survivors.append((child, mtime, size, entry_id))
+                continue
+            if not _can_remove_now(child, entry_id):
+                skipped += 1
                 continue
             shutil.rmtree(child, ignore_errors=True)
             removed += 1
             freed += size
         else:
-            survivors.append((child, mtime, size))
+            survivors.append((child, mtime, size, entry_id))
 
     if max_total_bytes > 0:
-        total = sum(size for _child, _mtime, size in survivors)
+        total = sum(size for _child, _mtime, size, _entry_id in survivors)
         survivors.sort(key=lambda item: item[1])  # oldest first
-        for child, _mtime, size in survivors:
+        for child, _mtime, size, entry_id in survivors:
             if total <= max_total_bytes:
                 break
             reason = _is_protected(child)
@@ -636,6 +754,9 @@ def _prune_worktree_archive(
                 skipped += 1
                 if reason.startswith("query failed:") and len(errors) < 10:
                     errors.append(f"{child.name}: {reason}"[:240])
+                continue
+            if not _can_remove_now(child, entry_id):
+                skipped += 1
                 continue
             shutil.rmtree(child, ignore_errors=True)
             removed += 1

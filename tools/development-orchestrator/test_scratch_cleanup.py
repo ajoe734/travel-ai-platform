@@ -2396,6 +2396,292 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         finally:
             pid_dir.chmod(0o700)
 
+    def test_a_async_popen_waitid_git_swap_and_new_path_swap_are_not_attested(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        for scenario in ("existing_dir_git_swap", "new_path_whole_swap"):
+            with self.subTest(scenario=scenario):
+                run_dir, state = self._ended_run(f"round8-a-{scenario}")
+                ext_manual = self.repo.parent / f"manual-ext-r8-{scenario}"
+                moved_aside = self.repo.parent / f"moved-orig-r8-{scenario}"
+                runner_code = (
+                    "import os, pathlib, pytest, shutil, subprocess, sys\n"
+                    "run_dir = pathlib.Path(sys.argv[1])\n"
+                    "pytest_of = sys.argv[2]\n"
+                    "ext_manual = pathlib.Path(sys.argv[3])\n"
+                    "moved_aside = pathlib.Path(sys.argv[4])\n"
+                    "target = sys.argv[5]\n"
+                    "scenario = sys.argv[6]\n"
+                    "state = {'fired': False, 'target': None, 'old_git_ino': None, 'new_git_ino': None}\n"
+                    "class _SwapBeforeYield:\n"
+                    "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                    "    def pytest_runtest_call(self, item):\n"
+                    "        if not state['fired']:\n"
+                    "            state['fired'] = True\n"
+                    "            tmp_path = item.funcargs['tmp_path']\n"
+                    "            repo = tmp_path / ('async-repo' if scenario == 'existing_dir_git_swap' else 'new-async-repo')\n"
+                    "            state['target'] = str(repo)\n"
+                    "            if scenario == 'existing_dir_git_swap':\n"
+                    "                repo.mkdir(parents=True, exist_ok=True)\n"
+                    "                p = subprocess.Popen(['git', '-C', str(repo), 'init', '-q'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+                    "            else:\n"
+                    "                p = subprocess.Popen(['git', 'init', '-q', str(repo)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+                    "            info = os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)\n"
+                    "            assert info is not None and info.si_status == 0, info\n"
+                    "            state['old_git_ino'] = (repo / '.git').lstat().st_ino\n"
+                    "            ext_manual.mkdir(parents=True, exist_ok=True)\n"
+                    "            subprocess.run(['git', '-C', str(ext_manual), 'init', '-q', '-b', 'main'], check=True)\n"
+                    "            (ext_manual / 'draft.md').write_text('external draft\\n', encoding='utf-8')\n"
+                    "            subprocess.run(['git', '-C', str(ext_manual), 'add', 'draft.md'], check=True)\n"
+                    "            subprocess.run(\n"
+                    "                ['git', '-C', str(ext_manual), '-c', 'user.name=ext', '-c', 'user.email=ext@example.invalid',\n"
+                    "                 'commit', '-q', '-m', 'external commit'],\n"
+                    "                check=True,\n"
+                    "            )\n"
+                    "            (ext_manual / 'local.txt').write_text('external sole copy\\n', encoding='utf-8')\n"
+                    "            if scenario == 'existing_dir_git_swap':\n"
+                    "                (repo / '.git').rename(moved_aside)\n"
+                    "                for item_p in list(ext_manual.iterdir()):\n"
+                    "                    shutil.move(str(item_p), str(repo / item_p.name))\n"
+                    "            else:\n"
+                    "                repo.rename(moved_aside)\n"
+                    "                ext_manual.rename(repo)\n"
+                    "            state['new_git_ino'] = (repo / '.git').lstat().st_ino\n"
+                    "            rc_wait = p.wait()\n"
+                    "            assert rc_wait == 0, rc_wait\n"
+                    "        yield\n"
+                    "rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_SwapBeforeYield()])\n"
+                    "assert rc == 0 and state['fired'], (rc, state)\n"
+                    "assert state['old_git_ino'] != state['new_git_ino'], state\n"
+                    "print(f'ASYNC_SWAP {state[\"target\"]} {state[\"old_git_ino\"]} {state[\"new_git_ino\"]}')\n"
+                )
+                env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+                env.pop("PYTEST_DEBUG_TEMPROOT", None)
+                proc = subprocess.run(
+                    [sys.executable, "-c", runner_code, str(run_dir), pytest_of_name, str(ext_manual), str(moved_aside), pytest_target, scenario],
+                    env=env,
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+                self.assertIn("ASYNC_SWAP", proc.stdout, proc.stdout + proc.stderr)
+                repo_name = "async-repo" if scenario == "existing_dir_git_swap" else "new-async-repo"
+                target_file = run_dir / pytest_of_name / "pytest-0" / "test_unreadable_candidate_neve0" / repo_name / "local.txt"
+                self.assertTrue(target_file.exists(), target_file)
+
+                for apply_flag in (False, True):
+                    self.offset = 7 * 3600.0
+                    sw = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                    )
+                    rep = sw.run()
+                    self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (scenario, apply_flag, rep))
+                    self.assertEqual(rep["kept"], {"unsaved_git": 1}, (scenario, apply_flag, rep))
+                    self.assertFalse(any("pytest_fixture_git" in item for item in sw.entries), sw.entries)
+                    self.assertTrue(target_file.exists())
+                    self.assertEqual(target_file.read_text(encoding="utf-8"), "external sole copy\n")
+
+                archived_rep = self.sweep(hours=100, state=state, apply=True)
+                self.assertEqual((archived_rep["removed"], archived_rep["archived"]), (1, 1), archived_rep)
+                rel_member = str(target_file.relative_to(self.root))
+                found = False
+                for arc in self.archived():
+                    with tarfile.open(arc, "r:gz") as tar:
+                        if rel_member in set(tar.getnames()):
+                            self.assertEqual(tar.extractfile(rel_member).read(), b"external sole copy\n")
+                            found = True
+                            break
+                self.assertTrue(found, f"missing archived {rel_member}")
+
+        # Positive control: synchronous subprocess.run git init on a brand-new path IS attested.
+        pos_run_dir, pos_state = self._ended_run("round8-a-sync-new-pos")
+        pos_code = (
+            "import pathlib, pytest, subprocess, sys\n"
+            "target = sys.argv[1]\n"
+            "state = {'fired': False}\n"
+            "class _SyncNewRepo:\n"
+            "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+            "    def pytest_runtest_call(self, item):\n"
+            "        if not state['fired']:\n"
+            "            state['fired'] = True\n"
+            "            new_repo = item.funcargs['tmp_path'] / 'sync-new-repo'\n"
+            "            subprocess.run(['git', 'init', '-q', str(new_repo)], check=True)\n"
+            "        yield\n"
+            "rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_SyncNewRepo()])\n"
+            "assert rc == 0 and state['fired'], (rc, state)\n"
+        )
+        pos_env = {**os.environ, "TMPDIR": str(pos_run_dir), "TMP": str(pos_run_dir), "TEMP": str(pos_run_dir)}
+        pos_env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        pos_proc = subprocess.run(
+            [sys.executable, "-c", pos_code, pytest_target],
+            env=pos_env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(pos_proc.returncode, 0, pos_proc.stdout + pos_proc.stderr)
+        self.assertIn("7 passed", pos_proc.stdout, pos_proc.stdout + pos_proc.stderr)
+        self.offset = 7 * 3600.0
+        pos_sw = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=pos_state, apply=True, proc=self.proc,
+        )
+        pos_rep = pos_sw.run()
+        self.assertEqual((pos_rep["removed"], pos_rep["archived"]), (1, 0), pos_rep)
+        self.assertEqual(pos_rep["errors"], [], pos_rep)
+        self.assertEqual(pos_sw.entries[0].get("pytest_fixture_git"), 8, pos_sw.entries)
+        self.assertFalse(pos_run_dir.exists())
+
+    def test_a2_post_exit_git_hook_addition_invalidates_attestation(self) -> None:
+        import stat
+
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+        run_dir, state = self._ended_run("round8-a2-post-exit-hook")
+        env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+        env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", pytest_target],
+            env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+
+        hook_path = run_dir / pytest_of_name / "pytest-0" / "test_unreadable_candidate_neve0" / "repo" / ".git" / "hooks" / "pre-commit"
+        hook_path.parent.mkdir(parents=True, exist_ok=True)
+        hook_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        hook_path.chmod(0o755)
+
+        for apply_flag in (False, True):
+            with self.subTest(apply=apply_flag):
+                self.offset = 7 * 3600.0
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, rep)
+                self.assertTrue(hook_path.exists())
+                self.assertEqual(stat.S_IMODE(hook_path.lstat().st_mode), 0o755)
+
+        archived_rep = self.sweep(hours=100, state=state, apply=True)
+        self.assertEqual((archived_rep["removed"], archived_rep["archived"]), (1, 1), archived_rep)
+        rel_member = str(hook_path.relative_to(self.root))
+        found = False
+        for arc in self.archived():
+            with tarfile.open(arc, "r:gz") as tar:
+                if rel_member in set(tar.getnames()):
+                    self.assertEqual(tar.extractfile(rel_member).read(), b"#!/bin/sh\nexit 0\n")
+                    found = True
+                    break
+        self.assertTrue(found, f"missing archived {rel_member}")
+
+    def test_p_bound_unix_socket_unreadable_net_and_relative_bind_are_kept(self) -> None:
+        run_dir, state = self._ended_run("round8-p-unix-socket")
+        case_dir = self._make_pytest_case_dir(run_dir, "test_socket_case", case_num=0)
+        repo = case_dir / "repo"
+        self._init_fixture_repo(repo)
+        scratch.write_pytest_fixture_git_provenance(case_dir.parent)
+
+        iso_proc = self.repo.parent / "iso-proc-round8-p"
+        net_dir = iso_proc / "net"
+        net_dir.mkdir(parents=True, exist_ok=True)
+        (iso_proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+        self.addCleanup(lambda: net_dir.exists() and net_dir.chmod(0o700))
+
+        def refresh_net() -> str:
+            table = Path("/proc/net/unix").read_text(encoding="utf-8")
+            (net_dir / "unix").write_text(table, encoding="utf-8")
+            return table
+
+        sock_abs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock_rel: socket.socket | None = None
+        orig_cwd = os.getcwd()
+        try:
+            abs_path = run_dir / "s"
+            sock_abs.bind(str(abs_path))
+            sock_abs.listen(1)
+            table_abs = refresh_net()
+            self.assertIn(str(abs_path), table_abs)
+
+            # Readable net/unix protects the bound socket.
+            self.offset = 7 * 3600.0
+            sw_ok = scratch.Sweep(
+                scratch.scratch_cleanup_settings(self.config),
+                repo_root=self.repo, state=state, apply=False, proc=iso_proc,
+            )
+            rep_ok = sw_ok.run()
+            self.assertEqual((rep_ok["removed"], rep_ok["kept"]), (0, {"in_use": 1}), rep_ok)
+
+            # Unreadable net dir must fail closed and report an error.
+            net_dir.chmod(0o000)
+            for apply_flag in (False, True):
+                with self.subTest(mode="unreadable_net", apply=apply_flag):
+                    sw_err = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=iso_proc,
+                    )
+                    rep_err = sw_err.run()
+                    self.assertEqual((rep_err["removed"], rep_err["archived"]), (0, 0), rep_err)
+                    self.assertEqual(rep_err["kept"], {"proc_unreadable": 1}, rep_err)
+                    self.assertTrue(rep_err["errors"], rep_err)
+                    self.assertTrue(abs_path.exists())
+            net_dir.chmod(0o700)
+
+            # Close abs socket, bind a relative-name socket inside run_dir then return to orig_cwd.
+            sock_abs.close()
+            sock_rel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                os.chdir(run_dir)
+                sock_rel.bind("rel_s")
+                sock_rel.listen(1)
+            finally:
+                os.chdir(orig_cwd)
+            rel_path = run_dir / "rel_s"
+            table_rel = refresh_net()
+            self.assertIn("rel_s", table_rel)
+            self.assertNotIn(str(rel_path), table_rel)
+
+            for apply_flag in (False, True):
+                with self.subTest(mode="relative_bind", apply=apply_flag):
+                    sw_rel = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=iso_proc,
+                    )
+                    rep_rel = sw_rel.run()
+                    self.assertEqual((rep_rel["removed"], rep_rel["archived"]), (0, 0), rep_rel)
+                    self.assertEqual(rep_rel["kept"], {"in_use": 1}, rep_rel)
+                    self.assertEqual(rep_rel["errors"], [], rep_rel)
+                    self.assertTrue(rel_path.exists())
+        finally:
+            os.chdir(orig_cwd)
+            net_dir.chmod(0o700)
+            sock_abs.close()
+            if sock_rel is not None:
+                sock_rel.close()
+
+        # Positive control: once sockets are closed, the attested repo can be cleaned.
+        refresh_net()
+        sw_after = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=state, apply=True, proc=iso_proc,
+        )
+        rep_after = sw_after.run()
+        self.assertEqual((rep_after["removed"], rep_after["archived"]), (1, 0), rep_after)
+        self.assertEqual(rep_after["errors"], [], rep_after)
+        self.assertFalse(run_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

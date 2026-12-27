@@ -9033,6 +9033,539 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                         if mutation in ("done", "removed"):
                             self.assertEqual(state["queue"]["events"]["evt-h4b"]["status"], "completed")
 
+    def test_d_artifact_retention_race_consistent_board_and_file_replacement(self) -> None:
+        from control_plane.infra import artifact_retention
+
+        old_ts = datetime.now(timezone.utc).timestamp() - 15 * 86400
+        scenarios = (
+            "swap_board_after_open_task_texts_before_initial_stat",
+            "swap_board_during_second_process_reference_texts",
+            "replace_file_with_fresh_file_during_second_process_reference_texts",
+            "unreferenced_old_control",
+        )
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    root = Path(tmpdir).resolve()
+                    orch = root / ".orchestrator"
+                    report = orch / "chair-reviews" / "run-abc" / "report.md"
+                    report.parent.mkdir(parents=True, exist_ok=True)
+                    report.write_text("old report\n", encoding="utf-8")
+                    os.utime(report, (old_ts, old_ts))
+                    status_path = root / "ai-status.json"
+                    status_path.write_text('{"tasks":[]}\n', encoding="utf-8")
+                    config = {
+                        "paths": {
+                            "state_file": str(orch / "state.json"),
+                            "status_file": str(status_path),
+                        },
+                        "supervisor": {"artifact_retention": {"enabled": True}},
+                    }
+                    rel_ref = str(report.relative_to(root))
+
+                    def swap_board_with_ref() -> None:
+                        tmp = status_path.with_suffix(".tmp")
+                        tmp.write_text(
+                            json.dumps({
+                                "tasks": [
+                                    {"id": "ART-RACE", "status": "in_progress", "artifacts": [rel_ref]}
+                                ]
+                            }),
+                            encoding="utf-8",
+                        )
+                        os.replace(tmp, status_path)
+
+                    def replace_with_fresh_file() -> None:
+                        tmp = report.with_suffix(".tmp")
+                        tmp.write_text("fresh report\n", encoding="utf-8")
+                        os.replace(tmp, report)
+
+                    real_open_task_texts = artifact_retention.open_task_texts
+                    real_proc_texts = artifact_retention.process_reference_texts
+                    open_calls = {"n": 0}
+                    proc_calls = {"n": 0}
+
+                    def wrapped_open_task_texts(board: dict) -> tuple[str, ...]:
+                        result = real_open_task_texts(board)
+                        open_calls["n"] += 1
+                        if scenario == "swap_board_after_open_task_texts_before_initial_stat" and open_calls["n"] == 1:
+                            swap_board_with_ref()
+                        return result
+
+                    def wrapped_proc_texts(proc: Path = Path("/proc")) -> list[str]:
+                        proc_calls["n"] += 1
+                        if proc_calls["n"] == 2:
+                            if scenario == "swap_board_during_second_process_reference_texts":
+                                swap_board_with_ref()
+                            elif scenario == "replace_file_with_fresh_file_during_second_process_reference_texts":
+                                replace_with_fresh_file()
+                        return real_proc_texts(proc)
+
+                    with (
+                        mock.patch.object(artifact_retention, "open_task_texts", side_effect=wrapped_open_task_texts),
+                        mock.patch.object(artifact_retention, "process_reference_texts", side_effect=wrapped_proc_texts),
+                    ):
+                        iso_proc = root / "iso-proc"
+                        iso_proc.mkdir(parents=True, exist_ok=True)
+                        res = artifact_retention.prune_runtime_artifacts(config, {}, proc=iso_proc)
+
+                    self.assertEqual(res.get("errors"), [], (scenario, res))
+                    if scenario == "unreferenced_old_control":
+                        self.assertEqual(res["removed"], 1, (scenario, res))
+                        self.assertFalse(report.exists())
+                    else:
+                        self.assertEqual(res["removed"], 0, (scenario, res))
+                        self.assertTrue(report.exists(), (scenario, res))
+                        if scenario == "replace_file_with_fresh_file_during_second_process_reference_texts":
+                            self.assertEqual(report.read_text(encoding="utf-8"), "fresh report\n")
+
+    def test_br_release_prune_protects_nested_repo_unreachable_head_and_assume_unchanged(self) -> None:
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        now_ts = datetime.now(timezone.utc).timestamp()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir).resolve()
+            root = base / "repo"
+            self._init_git_repo(root)
+            artifact_root = root / ".artifacts"
+            releases_dir = artifact_root / "releases"
+            releases_dir.mkdir(parents=True, exist_ok=True)
+            orch = root / ".orchestrator"
+            orch.mkdir(parents=True, exist_ok=True)
+
+            rels: list[Path] = []
+            for idx, age_days in enumerate((10, 9, 8, 7, 6, 5, 4), start=1):
+                rel = releases_dir / f"orchestrator-rel{idx}"
+                _git(root, "worktree", "add", "-q", "--detach", str(rel), "dev")
+                rels.append(rel)
+
+            rel1, rel2, rel3, rel4 = rels[0], rels[1], rels[2], rels[3]
+            # rel1: ignored node_modules/local independent repo + sole.txt
+            nested = rel1 / "node_modules" / "local"
+            nested.mkdir(parents=True, exist_ok=True)
+            _git(nested, "init", "-q", "-b", "main")
+            (nested / "sole.txt").write_text("sole nested repo copy\n", encoding="utf-8")
+            common_dir = Path(_git(rel1, "rev-parse", "--git-common-dir").stdout.strip())
+            if not common_dir.is_absolute():
+                common_dir = (rel1 / common_dir).resolve()
+            info_exclude = common_dir / "info" / "exclude"
+            info_exclude.parent.mkdir(parents=True, exist_ok=True)
+            info_exclude.write_text("node_modules/\n", encoding="utf-8")
+
+            # rel2: detached commit not reachable from any ref
+            (rel2 / "detached-only.txt").write_text("unique detached commit\n", encoding="utf-8")
+            _git(rel2, "add", "detached-only.txt")
+            _git(rel2, "commit", "-q", "-m", "detached sole commit")
+            detached_sha = _git(rel2, "rev-parse", "HEAD").stdout.strip()
+
+            # rel3: assume-unchanged modified draft
+            _git(rel3, "update-index", "--assume-unchanged", "README.md")
+            (rel3 / "README.md").write_text("sole assume-unchanged draft\n", encoding="utf-8")
+
+            for rel, age_days in zip(rels, (10, 9, 8, 7, 6, 5, 4)):
+                self.assertEqual(_git(rel, "status", "--porcelain").stdout.strip(), "", rel)
+                stamp = now_ts - age_days * 86400
+                os.utime(rel, (stamp, stamp))
+
+            status_path = root / "ai-status.json"
+            status_path.write_text('{"tasks":[]}\n', encoding="utf-8")
+            (root / "ai-activity-log.jsonl").write_text("", encoding="utf-8")
+            config = {
+                "paths": {
+                    "state_file": str(orch / "state.json"),
+                    "status_file": str(status_path),
+                    "activity_log": str(root / "ai-activity-log.jsonl"),
+                },
+            }
+            state: dict = {}
+            with (
+                mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}),
+                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+            ):
+                supervisor.maintain_disk_guard(config, state)
+
+            rp = state["disk_guard"].get("last_release_prune") or {}
+            self.assertTrue(rp.get("ok"), rp)
+            self.assertEqual(rp.get("removed"), 1, rp)
+            self.assertGreaterEqual(int(rp.get("skipped_protected") or 0), 3, rp)
+            self.assertFalse(rel4.exists(), rp)
+            self.assertTrue((nested / "sole.txt").exists(), rp)
+            self.assertEqual(_git(rel2, "rev-parse", "HEAD").stdout.strip(), detached_sha)
+            self.assertEqual((rel3 / "README.md").read_text(encoding="utf-8"), "sole assume-unchanged draft\n")
+            for newer in rels[4:]:
+                self.assertTrue(newer.exists(), rp)
+
+    def test_r2_release_prune_holds_activation_lock_and_protects_newly_activated_release(self) -> None:
+        from control_plane.infra import artifact_retention
+
+        now_ts = datetime.now(timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir).resolve()
+            root = base / "repo"
+            self._init_git_repo(root)
+            artifact_root = root / ".artifacts"
+            releases_dir = artifact_root / "releases"
+            releases_dir.mkdir(parents=True, exist_ok=True)
+            orch = root / ".orchestrator"
+            orch.mkdir(parents=True, exist_ok=True)
+
+            rels: list[Path] = []
+            for idx, age_days in enumerate((8, 7, 6, 5, 4), start=1):
+                rel = releases_dir / f"orchestrator-rel{idx}"
+                _git(root, "worktree", "add", "-q", "--detach", str(rel), "dev")
+                stamp = now_ts - age_days * 86400
+                os.utime(rel, (stamp, stamp))
+                rels.append(rel)
+
+            rel1, rel2, rel5 = rels[0], rels[1], rels[4]
+            active_link = releases_dir / "active"
+            active_link.symlink_to(rel5.name)
+
+            status_path = root / "ai-status.json"
+            status_path.write_text('{"tasks":[]}\n', encoding="utf-8")
+            config = {
+                "paths": {
+                    "state_file": str(orch / "state.json"),
+                    "status_file": str(status_path),
+                },
+            }
+            real_run = artifact_retention.subprocess.run
+            switched = {"done": False}
+
+            def wrapped_run(cmd, *args, **kwargs):
+                res = real_run(cmd, *args, **kwargs)
+                if not switched["done"] and isinstance(cmd, list) and "release-lifecycle.py" in " ".join(str(c) for c in cmd):
+                    switched["done"] = True
+                    tmp_link = releases_dir / ".active.switch.tmp"
+                    tmp_link.symlink_to(rel1.name)
+                    os.replace(tmp_link, active_link)
+                return res
+
+            with (
+                mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}),
+                mock.patch.object(artifact_retention.subprocess, "run", side_effect=wrapped_run),
+            ):
+                rp = artifact_retention.prune_stale_releases(config, {}, state={})
+
+            self.assertTrue(switched["done"])
+            self.assertTrue(rp.get("ok"), rp)
+            self.assertEqual(rp.get("removed"), 1, rp)
+            self.assertTrue(rel1.exists(), rp)
+            self.assertFalse(rel2.exists(), rp)
+            self.assertEqual(active_link.resolve(), rel1.resolve())
+            self.assertTrue((releases_dir / ".activation.lock").exists())
+
+    def test_d2_archive_prune_rejects_unmanaged_repo_and_symlink_archive_root(self) -> None:
+        from control_plane.infra import worktree_maintenance
+
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        two_days_ago = datetime.now(timezone.utc).timestamp() - 2 * 86400
+
+        for prune_mode in ("age", "size"):
+            for scenario in ("unmanaged_independent_repo", "symlink_archive_root"):
+                with self.subTest(prune_mode=prune_mode, scenario=scenario):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        base = Path(tmpdir).resolve()
+                        root = base / "repo"
+                        self._init_git_repo(root)
+                        (root / "ai-status.json").write_text('{"tasks":[]}\n', encoding="utf-8")
+                        real_archive = base / "other" if scenario == "symlink_archive_root" else base / "archive"
+                        wt = root / ".artifacts/worktrees/auto/wt-expired"
+                        _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
+                        (wt / "only-copy.txt").write_text("genuine archive backup\n", encoding="utf-8")
+                        config = self._maintenance_config(root, real_archive)
+                        res = worktree_maintenance.release_inactive_worker_worktrees(config, {"workers": {}}, None)
+                        self.assertEqual((res["removed"], res["archived"]), (1, 1), res)
+                        bundles = list(real_archive.iterdir())
+                        self.assertEqual(len(bundles), 1)
+                        bundle = bundles[0]
+
+                        project = real_archive / "project"
+                        project.mkdir(parents=True, exist_ok=True)
+                        _git(project, "init", "-q", "-b", "main")
+                        only_txt = project / "only.txt"
+                        only_txt.write_text("sole unmanaged\n", encoding="utf-8")
+
+                        if prune_mode == "age":
+                            os.utime(bundle, (two_days_ago, two_days_ago))
+                            os.utime(project, (two_days_ago, two_days_ago))
+                        else:
+                            config["supervisor"]["worker_workspace_cleanup"]["archive_retention_days"] = 30.0
+                            config["supervisor"]["worker_workspace_cleanup"]["archive_max_total_bytes"] = 1
+
+                        if scenario == "symlink_archive_root":
+                            link_root = base / "archive-link"
+                            link_root.symlink_to(real_archive)
+                            config["supervisor"]["worker_workspace_cleanup"]["archive_root"] = str(link_root)
+
+                        state: dict = {}
+                        with (
+                            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                            mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                            mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                            mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                        ):
+                            supervisor.maintain_disk_guard(config, state)
+
+                        prune_rec = state["disk_guard"].get("last_archive_prune") or {"removed": 0}
+                        self.assertTrue(only_txt.exists(), (prune_mode, scenario, prune_rec))
+                        self.assertEqual(only_txt.read_text(encoding="utf-8"), "sole unmanaged\n")
+                        if scenario == "unmanaged_independent_repo":
+                            self.assertEqual(prune_rec.get("removed"), 1, prune_rec)
+                            self.assertGreaterEqual(int(prune_rec.get("skipped") or 0), 1, prune_rec)
+                            self.assertFalse(bundle.exists(), prune_rec)
+                        else:
+                            self.assertEqual(prune_rec.get("removed"), 0, prune_rec)
+                            self.assertTrue(prune_rec.get("errors"), prune_rec)
+                            self.assertTrue(bundle.exists(), prune_rec)
+
+    def test_h4_recovery_skips_obsolete_depends_on_and_external_gate_via_full_dispatch_decision(self) -> None:
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        ok_snap = self._snapshot(free_gb=30.0, usage_percent=50.0)
+
+        cases = (
+            ("in_progress_unsatisfied_depends_on", "in_progress", "owned_in_progress_dispatch"),
+            ("acceptance_external_gate", "acceptance", "acceptance_ready_dispatch"),
+            ("valid_control", "in_progress", "owned_in_progress_dispatch"),
+            ("done_control", "in_progress", "owned_in_progress_dispatch"),
+        )
+        for label, init_status, reason in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    base = Path(tmpdir).resolve()
+                    root = base / "repo"
+                    self._init_git_repo(root)
+                    inbox_dir = root / ".llm-inbox"
+                    activity_log = root / "ai-activity-log.jsonl"
+                    activity_log.write_text("", encoding="utf-8")
+                    status_path = root / "ai-status.json"
+                    active_task = {"id": "TASK-H4D", "status": init_status, "owner": "Codex", "reviewer": "Claude"}
+                    status_path.write_text(json.dumps({"tasks": [active_task]}), encoding="utf-8")
+                    config = {
+                        "paths": {
+                            "status_file": str(status_path),
+                            "activity_log": str(activity_log),
+                            "state_file": str(root / ".orchestrator/state.json"),
+                            "event_queue": str(root / ".orchestrator/event-queue.jsonl"),
+                            "worker_evidence_dir": str(root / ".orchestrator/evidence"),
+                            "inbox_dir": str(inbox_dir),
+                        },
+                        "branch_strategy": {
+                            "worker_worktrees": {"enabled": True, "root": ".artifacts/worktrees/auto"},
+                        },
+                        "supervisor": {
+                            "disk_guard": {"enabled": True, "min_free_gb": 5.0},
+                            "resource_guard": {"enabled": True, "max_total_workers": 1},
+                        },
+                        "worker_retry": {"enabled": True, "max_attempts": 2, "fallback_mode": "file_inbox"},
+                        "ready_dispatcher": {
+                            "max_tasks_per_agent": 1,
+                            "active_worker_statuses": ["running", "manual_pending", "retry_backoff", "fallback"],
+                        },
+                        "providers": {
+                            "codex": {"adapter": "file_inbox", "delivery_mode": "file_inbox", "retry": {"max_attempts": 2, "fallback_mode": "file_inbox"}},
+                        },
+                        "agents": {
+                            "codex": {"id": "codex", "display_name": "Codex", "provider": "codex", "adapter": "file_inbox"},
+                        },
+                    }
+                    worker = {
+                        "run_id": "codex-h4d-1",
+                        "task_id": "TASK-H4D",
+                        "provider": "codex",
+                        "agent_id": "codex",
+                        "status": "running",
+                        "queue_event_id": "evt-h4d",
+                        "attempt_count": 2,
+                        "retry_count": 2,
+                        "request_snapshot": {
+                            "agent_id": "codex",
+                            "provider": "codex",
+                            "delivery_mode": "codex_cli",
+                            "task_id": "TASK-H4D",
+                            "reason": reason,
+                            "message": "Continue TASK-H4D",
+                            "metadata": {"task": dict(active_task)},
+                        },
+                    }
+                    state: dict = {
+                        "workers": {"codex-h4d-1": worker},
+                        "queue": {"events": {"evt-h4d": {"status": "running", "task_id": "TASK-H4D"}}},
+                    }
+                    with (
+                        mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                        mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                        mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                        mock.patch.object(supervisor, "ensure_task_brief", return_value=None),
+                    ):
+                        supervisor.maintain_disk_guard(config, state)
+                        self.assertTrue(state["disk_guard"]["dispatch_blocked"])
+                        handled, changed = supervisor.maybe_trigger_retry_or_fallback(
+                            config, state, {}, worker, "connection timed out",
+                        )
+                        self.assertTrue(handled and changed)
+                        self.assertEqual(worker["status"], "retry_backoff")
+                        self.assertEqual(worker.get("deferred_delivery_mode"), "file_inbox")
+
+                    if label == "in_progress_unsatisfied_depends_on":
+                        mutated = [
+                            {**active_task, "depends_on": ["DEP-OPEN"]},
+                            {"id": "DEP-OPEN", "status": "in_progress", "owner": "Claude", "reviewer": "Codex"},
+                        ]
+                        status_path.write_text(json.dumps({"tasks": mutated}), encoding="utf-8")
+                    elif label == "acceptance_external_gate":
+                        mutated = [{**active_task, "external_gate": "waiting manual signoff"}]
+                        status_path.write_text(json.dumps({"tasks": mutated}), encoding="utf-8")
+                    elif label == "done_control":
+                        mutated = [{**active_task, "status": "done"}]
+                        status_path.write_text(json.dumps({"tasks": mutated}), encoding="utf-8")
+
+                    state["disk_guard"]["last_check_at"] = "2026-01-01T00:00:00Z"
+                    with (
+                        mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                        mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                        mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "disk_usage_snapshot", return_value=ok_snap),
+                        mock.patch.object(supervisor, "ensure_task_brief", return_value=None),
+                        mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}),
+                        mock.patch.object(supervisor, "pid_is_alive", return_value=False),
+                    ):
+                        supervisor.maintain_disk_guard(config, state)
+                        self.assertFalse(state["disk_guard"]["dispatch_blocked"])
+                        for _ in range(3):
+                            if worker.get("status") == "retry_backoff":
+                                worker["next_retry_at"] = "2026-01-01T00:00:00Z"
+                            supervisor.poll_workers(config, state, {})
+
+                    inbox_files = [p for p in inbox_dir.rglob("*") if p.is_file()] if inbox_dir.exists() else []
+                    if label == "valid_control":
+                        self.assertEqual(len(inbox_files), 1, (label, inbox_files, worker))
+                        self.assertEqual(worker["status"], "fallback", (label, worker))
+                    else:
+                        self.assertEqual(len(inbox_files), 0, (label, inbox_files, worker))
+                        self.assertEqual(worker["status"], "superseded", (label, worker))
+
+
+class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
+    def test_h4_owner_verification_retry_excludes_only_parent_and_keeps_other_guards(self) -> None:
+        cases = (
+            "recovers_after_disk_guard_block",
+            "other_active_worker_still_holds",
+            "changed_candidate_supersedes_retry",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                self.setUp()
+                self.state = {"workers": {}, "queue": {"events": {}}}
+                self.queue.reset_mock()
+                self.tick()
+                raw = self.queue.call_args.args[1]
+                event = dict(
+                    raw,
+                    event_id=f"resume-{case}",
+                    event_key=raw["key"],
+                    target_agent="codex",
+                    target_display_name="Codex",
+                    message="核實原候選",
+                    context_files=["AGENTS.md"],
+                    metadata={"task": raw["task"], "mode": "execution"},
+                )
+                root = Path(self.config["paths"]["status_file"]).parent
+                workspace = root / "isolated"
+                run_seq = {"n": 0}
+                adapter = mock.Mock()
+
+                def _deliver(_req):
+                    run_seq["n"] += 1
+                    return DeliveryResult(
+                        ok=True,
+                        adapter="test_sink",
+                        mode="codex",
+                        target="Codex",
+                        auto_delivered=True,
+                        manual_confirmation_required=False,
+                        run_id=f"ver-run-{case}-{run_seq['n']}",
+                    )
+
+                adapter.deliver.side_effect = _deliver
+                with (
+                    mock.patch.object(supervisor, "load_event_queue", return_value=[event]),
+                    mock.patch.object(supervisor, "ensure_task_brief"),
+                    mock.patch.object(
+                        supervisor,
+                        "ensure_execution_workspace",
+                        return_value=(workspace, self.task["candidate_branch"], "dev", "existing_worktree"),
+                    ),
+                    mock.patch.object(supervisor, "write_activity_log"),
+                    mock.patch.object(supervisor, "build_adapter", return_value=adapter),
+                ):
+                    supervisor.process_queue(self.config, self.state, {})
+                    self.assertEqual(adapter.deliver.call_count, 1)
+                    worker = next(iter(self.state["workers"].values()))
+                    supervisor.schedule_worker_retry(
+                        self.config, worker, "transient",
+                    )
+                    self.assertEqual(worker["status"], "retry_backoff")
+                    if case == "other_active_worker_still_holds":
+                        self.state["workers"]["other-active"] = {
+                            "run_id": "other-active",
+                            "task_id": self.task["id"],
+                            "provider": "codex",
+                            "agent_id": "codex",
+                            "status": "running",
+                            "queue_event_id": "evt-other",
+                        }
+                    elif case == "changed_candidate_supersedes_retry":
+                        self.head = self.obs["headRefOid"] = "d" * 40
+                        self.task["candidate_generation"] = "g2"
+                        self.task["candidate_review_handoff"]["candidate_generation"] = "g2"
+                        Path(self.config["paths"]["status_file"]).write_text(
+                            json.dumps({"tasks": [self.task]}), encoding="utf-8",
+                        )
+
+                    # Block once via disk guard, then recover and run retry_due_workers 3 times.
+                    worker["next_retry_at"] = "2026-01-01T00:00:00Z"
+                    with mock.patch.object(supervisor, "_final_disk_guard_blocks_launch", return_value=True):
+                        supervisor.retry_due_workers(
+                            self.config, self.state, {}, datetime.now(timezone.utc),
+                        )
+                    if case == "changed_candidate_supersedes_retry":
+                        self.assertEqual(worker["status"], "superseded")
+                        self.assertEqual(adapter.deliver.call_count, 1)
+                        continue
+                    self.assertEqual(worker["status"], "retry_backoff")
+                    self.assertEqual(adapter.deliver.call_count, 1)
+
+                    with mock.patch.object(supervisor, "_final_disk_guard_blocks_launch", return_value=False):
+                        for _ in range(3):
+                            if worker.get("status") == "retry_backoff":
+                                worker["next_retry_at"] = "2026-01-01T00:00:00Z"
+                            supervisor.retry_due_workers(
+                                self.config, self.state, {}, datetime.now(timezone.utc),
+                            )
+
+                if case == "recovers_after_disk_guard_block":
+                    self.assertEqual(adapter.deliver.call_count, 2, worker)
+                    self.assertEqual(worker["status"], "retried", worker)
+                    new_run = self.state["workers"][worker["superseded_by_run_id"]]
+                    self.assertEqual(new_run["status"], "running", new_run)
+                else:
+                    self.assertEqual(adapter.deliver.call_count, 1, worker)
+                    self.assertEqual(worker["status"], "retry_backoff", worker)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ weaken the gate that SUPERVISOR_OPERATING_MODEL.md describes. It is small
 from __future__ import annotations
 
 import errno
+import fcntl
 import fnmatch
 import json
 import os
@@ -32,6 +33,12 @@ from control_plane.infra.scratch_cleanup import (
     open_task_texts,
     path_referenced_in_text,
     process_reference_texts,
+)
+from control_plane.infra.worktree_maintenance import (
+    _contains_nested_git_worktree_or_repo,
+    _registered_worktrees_checked,
+    _worktree_head_unreachable_reason,
+    _worktree_hidden_index_entries,
 )
 
 
@@ -79,31 +86,73 @@ def referenced_paths(state: dict[str, Any]) -> set[str]:
     return found
 
 
+def _status_fp_from_stat(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _read_open_task_texts_with_fp(
+    status_path: Path,
+) -> tuple[tuple[str, ...], tuple[int, int, int, int, int]]:
+    with status_path.open("rb") as handle:
+        st_before = os.fstat(handle.fileno())
+        raw = handle.read()
+        st_after = os.fstat(handle.fileno())
+    fp_before = _status_fp_from_stat(st_before)
+    if fp_before != _status_fp_from_stat(st_after):
+        raise OSError(errno.EAGAIN, "status_file changed during read")
+    board = json.loads(raw.decode("utf-8"))
+    return open_task_texts(board), fp_before
+
+
 def _load_open_task_texts_for_retention(
     config: dict[str, Any],
     base: Path,
-) -> tuple[tuple[str, ...] | None, Path, str | None, Path | None]:
+) -> tuple[tuple[str, ...] | None, Path, str | None, Path | None, tuple[int, int, int, int, int] | None]:
     paths = config.get("paths") if isinstance(config.get("paths"), dict) else {}
     if paths.get("status_file"):
         try:
             status_path = config_path(config, "status_file")
         except KeyError as exc:
-            return None, base.parent.resolve(strict=False), str(exc)[:240], None
+            return None, base.parent.resolve(strict=False), str(exc)[:240], None, None
         repo_root = status_path.parent.resolve(strict=False)
         try:
-            board = json.loads(status_path.read_text(encoding="utf-8"))
-            return open_task_texts(board), repo_root, None, status_path
+            open_texts, fp = _read_open_task_texts_with_fp(status_path)
+            return open_texts, repo_root, None, status_path, fp
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            return None, repo_root, f"unreadable status_file: {exc}"[:240], status_path
+            return None, repo_root, f"unreadable status_file: {exc}"[:240], status_path, None
     repo_root = base.parent.resolve(strict=False)
     default_status = base.parent / "ai-status.json"
     if os.path.lexists(default_status):
         try:
-            board = json.loads(default_status.read_text(encoding="utf-8"))
-            return open_task_texts(board), repo_root, None, default_status
+            open_texts, fp = _read_open_task_texts_with_fp(default_status)
+            return open_texts, repo_root, None, default_status, fp
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            return None, repo_root, f"unreadable status_file: {exc}"[:240], default_status
-    return (), repo_root, None, None
+            return None, repo_root, f"unreadable status_file: {exc}"[:240], default_status, None
+    return (), repo_root, None, None, None
+
+
+def _refresh_status_if_changed(
+    status_path: Path | None,
+    status_fp: tuple[int, int, int, int, int] | None,
+    open_texts: tuple[str, ...],
+    default_status_path: Path | None,
+) -> tuple[tuple[str, ...], Path | None, tuple[int, int, int, int, int] | None, str | None]:
+    if status_path is None and default_status_path is not None and os.path.lexists(default_status_path):
+        status_path = default_status_path
+        status_fp = None
+    if status_path is None:
+        return open_texts, None, None, None
+    try:
+        current_fp = _status_fp_from_stat(status_path.stat())
+    except OSError as exc:
+        return open_texts, status_path, status_fp, f"unreadable status_file: {exc}"[:240]
+    if current_fp != status_fp:
+        try:
+            fresh_open_texts, fresh_fp = _read_open_task_texts_with_fp(status_path)
+            return fresh_open_texts, status_path, fresh_fp, None
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return open_texts, status_path, status_fp, f"unreadable status_file: {exc}"[:240]
+    return open_texts, status_path, status_fp, None
 
 
 def _path_candidates(path: Path, repo_root: Path | None) -> set[str]:
@@ -338,7 +387,7 @@ def prune_runtime_artifacts(
             "errors": [f"refused symlink or non-directory retention base: {base}"[:240]],
         }
     base_resolved = base.resolve()
-    open_texts, repo_root, board_err, status_path = _load_open_task_texts_for_retention(config, base)
+    open_texts, repo_root, board_err, status_path, status_fp = _load_open_task_texts_for_retention(config, base)
     if board_err is not None or open_texts is None:
         return {
             "enabled": True,
@@ -347,19 +396,7 @@ def prune_runtime_artifacts(
             "directories": empty_dirs,
             "errors": [board_err or "unreadable status_file"],
         }
-    status_fp: tuple[int, int, int, int] | None = None
-    if status_path is not None:
-        try:
-            st = status_path.stat()
-            status_fp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-        except OSError as exc:
-            return {
-                "enabled": True,
-                "removed": 0,
-                "bytes": 0,
-                "directories": empty_dirs,
-                "errors": [f"unreadable status_file: {exc}"[:240]],
-            }
+    default_status_path = base.parent / "ai-status.json"
     try:
         proc_texts = process_reference_texts(proc)
     except OSError as exc:
@@ -386,6 +423,7 @@ def prune_runtime_artifacts(
         removed = kept = skipped_referenced = 0
         freed = 0
         target_root = base / directory
+        target_st: os.stat_result | None = None
         if not aborted:
             try:
                 target_st = target_root.lstat()
@@ -436,26 +474,17 @@ def prune_runtime_artifacts(
                 ):
                     skipped_referenced += 1
                     continue
-                if status_path is not None:
-                    try:
-                        cur_st = status_path.stat()
-                        current_fp = (cur_st.st_mtime_ns, cur_st.st_ctime_ns, cur_st.st_size, cur_st.st_ino)
-                    except OSError as exc:
-                        errors.append(f"unreadable status_file: {exc}"[:240])
-                        aborted = True
-                        break
-                    if current_fp != status_fp:
-                        try:
-                            open_texts = open_task_texts(json.loads(status_path.read_text(encoding="utf-8")))
-                            status_fp = current_fp
-                        except (OSError, ValueError, TypeError, KeyError) as exc:
-                            errors.append(f"unreadable status_file: {exc}"[:240])
-                            aborted = True
-                            break
                 try:
                     proc_texts = process_reference_texts(proc)
                 except OSError as exc:
                     errors.append(f"process query failed: {exc}"[:240])
+                    aborted = True
+                    break
+                open_texts, status_path, status_fp, refresh_err = _refresh_status_if_changed(
+                    status_path, status_fp, open_texts, default_status_path
+                )
+                if refresh_err is not None:
+                    errors.append(refresh_err)
                     aborted = True
                     break
                 if _protected(
@@ -468,7 +497,7 @@ def prune_runtime_artifacts(
                 ):
                     skipped_referenced += 1
                     continue
-                if target_resolved is None:
+                if target_resolved is None or target_st is None:
                     break
                 try:
                     t_recheck = target_root.lstat()
@@ -478,11 +507,36 @@ def prune_runtime_artifacts(
                 if (
                     stat_mod.S_ISLNK(t_recheck.st_mode)
                     or not stat_mod.S_ISDIR(t_recheck.st_mode)
+                    or (t_recheck.st_dev, t_recheck.st_ino) != (target_st.st_dev, target_st.st_ino)
                     or stat_mod.S_ISLNK(p_recheck.st_mode)
                     or not stat_mod.S_ISREG(p_recheck.st_mode)
                     or not _is_within(path, target_resolved)
                 ):
                     errors.append(f"refused unsafe retention unlink: {path}"[:240])
+                    continue
+                if (
+                    _status_fp_from_stat(p_recheck) != _status_fp_from_stat(stat)
+                    or p_recheck.st_mtime > cutoff
+                ):
+                    kept += 1
+                    continue
+                prev_fp = status_fp
+                open_texts, status_path, status_fp, refresh_err = _refresh_status_if_changed(
+                    status_path, status_fp, open_texts, default_status_path
+                )
+                if refresh_err is not None:
+                    errors.append(refresh_err)
+                    aborted = True
+                    break
+                if status_fp != prev_fp and _protected(
+                    path,
+                    referenced,
+                    open_texts=open_texts,
+                    proc_texts=proc_texts,
+                    repo_root=repo_root,
+                    target_root=target_root,
+                ):
+                    skipped_referenced += 1
                     continue
                 try:
                     path.unlink()
@@ -502,13 +556,19 @@ def prune_runtime_artifacts(
         }
 
     if not aborted:
-        _prune_empty_dirs(
-            base / "chair-reviews",
-            referenced=referenced,
-            open_texts=open_texts,
-            proc_texts=proc_texts,
-            repo_root=repo_root,
+        open_texts, status_path, status_fp, refresh_err = _refresh_status_if_changed(
+            status_path, status_fp, open_texts, default_status_path
         )
+        if refresh_err is not None:
+            errors.append(refresh_err)
+        else:
+            _prune_empty_dirs(
+                base / "chair-reviews",
+                referenced=referenced,
+                open_texts=open_texts,
+                proc_texts=proc_texts,
+                repo_root=repo_root,
+            )
 
     return {
         "enabled": True,
@@ -578,6 +638,55 @@ def _append_release_audit(artifact_root: Path, payload: dict[str, Any]) -> None:
         pass
 
 
+def _live_protected_release_names(
+    artifact_root: Path,
+    releases_dir: Path,
+    keep: int,
+) -> tuple[set[str] | None, str | None]:
+    protected: set[str] = set()
+    manifest_path = artifact_root / "orchestrator-release.json"
+    if os.path.lexists(manifest_path):
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            return None, f"unreadable release manifest: {exc}"[:240]
+        if not isinstance(manifest, dict):
+            return None, "unreadable release manifest: not a JSON object"
+        active_name = manifest.get("active")
+        if isinstance(active_name, str) and active_name:
+            protected.add(active_name)
+        previous = manifest.get("previous")
+        if isinstance(previous, list):
+            for name in previous:
+                if isinstance(name, str) and name:
+                    protected.add(name)
+    try:
+        entries = list(releases_dir.iterdir())
+    except OSError as exc:
+        return None, f"unreadable releases_dir: {exc}"[:240]
+    real_dirs: list[tuple[float, str]] = []
+    for entry in entries:
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if stat_mod.S_ISLNK(st.st_mode):
+            try:
+                protected.add(entry.resolve(strict=False).name)
+            except OSError:
+                pass
+            try:
+                protected.add(Path(os.readlink(entry)).name)
+            except OSError:
+                pass
+        elif stat_mod.S_ISDIR(st.st_mode):
+            real_dirs.append((st.st_mtime, entry.name))
+    real_dirs.sort(key=lambda item: item[0], reverse=True)
+    for _mtime, name in real_dirs[:max(0, keep)]:
+        protected.add(name)
+    return protected, None
+
+
 def prune_stale_releases(
     config: dict[str, Any],
     settings: dict[str, Any] | None = None,
@@ -589,9 +698,12 @@ def prune_stale_releases(
 
     bin/release-lifecycle.py already handles manifest/pointer/keep/grace/dirty
     checks and writes a dry-run audit record. Before removing any eligible
-    release, this wrapper independently verifies open task references, active
+    release, this wrapper acquires the release activation lock, re-reads the
+    live manifest/pointers/keep set/age, verifies open task references, active
     worker/runtime state references, live process references (including cwd/fd),
-    and release cleanliness, and fails closed whenever any check cannot run.
+    registered worktree status, nested repos, hidden index flags, reachable
+    HEAD, and full untracked cleanliness, and fails closed whenever any check
+    cannot run.
     """
     resolved = dict(settings or {})
     if not resolved.get("prune_releases", True):
@@ -606,16 +718,10 @@ def prune_stale_releases(
     except KeyError as exc:
         return {"enabled": True, "ok": False, "removed": 0, "error": str(exc)[:240]}
 
-    open_texts, open_repo_root, board_err, status_path = _load_open_task_texts_for_retention(config, base)
+    default_status_path = base.parent / "ai-status.json"
+    open_texts, open_repo_root, board_err, status_path, status_fp = _load_open_task_texts_for_retention(config, base)
     if board_err is not None or open_texts is None:
         return {"enabled": True, "ok": False, "removed": 0, "error": board_err or "unreadable status_file"}
-    status_fp: tuple[int, int, int, int] | None = None
-    if status_path is not None:
-        try:
-            st = status_path.stat()
-            status_fp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-        except OSError as exc:
-            return {"enabled": True, "ok": False, "removed": 0, "error": f"unreadable status_file: {exc}"[:240]}
     try:
         proc_texts = process_reference_texts(proc)
     except OSError as exc:
@@ -683,59 +789,7 @@ def prune_stale_releases(
             continue
         release_path = Path(raw_path)
         try:
-            rel_st = release_path.lstat()
-        except OSError:
-            skipped_protected.append(rel_name)
-            continue
-        if (
-            stat_mod.S_ISLNK(rel_st.st_mode)
-            or not stat_mod.S_ISDIR(rel_st.st_mode)
-            or not _is_within(release_path, releases_dir)
-            or release_path.resolve(strict=False) == releases_dir.resolve(strict=False)
-            or os.path.lexists(release_path / ".orchestrator-session")
-        ):
-            skipped_protected.append(rel_name)
-            continue
-        if _release_is_protected(
-            release_path,
-            repo_root=open_repo_root,
-            artifact_root=artifact_root,
-            state_refs=state_refs,
-            open_texts=open_texts,
-            proc_texts=proc_texts,
-        ):
-            skipped_protected.append(rel_name)
-            continue
-
-        # Re-check live board & process references right before removing.
-        if status_path is not None:
-            try:
-                cur_st = status_path.stat()
-                current_fp = (cur_st.st_mtime_ns, cur_st.st_ctime_ns, cur_st.st_size, cur_st.st_ino)
-            except OSError as exc:
-                return {
-                    "enabled": True,
-                    "ok": False,
-                    "removed": len(removed),
-                    "releases": removed[:10],
-                    "skipped_protected": len(skipped_protected),
-                    "error": f"unreadable status_file: {exc}"[:240],
-                }
-            if current_fp != status_fp:
-                try:
-                    open_texts = open_task_texts(json.loads(status_path.read_text(encoding="utf-8")))
-                    status_fp = current_fp
-                except (OSError, ValueError, TypeError, KeyError) as exc:
-                    return {
-                        "enabled": True,
-                        "ok": False,
-                        "removed": len(removed),
-                        "releases": removed[:10],
-                        "skipped_protected": len(skipped_protected),
-                        "error": f"unreadable status_file: {exc}"[:240],
-                    }
-        try:
-            proc_texts = process_reference_texts(proc)
+            releases_st = releases_dir.lstat()
         except OSError as exc:
             return {
                 "enabled": True,
@@ -743,72 +797,233 @@ def prune_stale_releases(
                 "removed": len(removed),
                 "releases": removed[:10],
                 "skipped_protected": len(skipped_protected),
-                "error": f"process query failed: {exc}"[:240],
+                "error": f"releases_dir unreadable: {exc}"[:240],
             }
-        if _release_is_protected(
-            release_path,
-            repo_root=open_repo_root,
-            artifact_root=artifact_root,
-            state_refs=state_refs,
-            open_texts=open_texts,
-            proc_texts=proc_texts,
-        ):
-            skipped_protected.append(rel_name)
-            continue
-        try:
-            rel_recheck = release_path.lstat()
-        except OSError:
-            skipped_protected.append(rel_name)
-            continue
-        if (
-            stat_mod.S_ISLNK(rel_recheck.st_mode)
-            or not stat_mod.S_ISDIR(rel_recheck.st_mode)
-            or not _is_within(release_path, releases_dir)
-        ):
-            skipped_protected.append(rel_name)
-            continue
-        try:
-            git_status = subprocess.run(
-                ["git", "-C", str(release_path), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-        except (OSError, subprocess.SubprocessError):
-            skipped_protected.append(rel_name)
-            continue
-        if git_status.returncode != 0 or git_status.stdout.strip():
-            skipped_protected.append(rel_name)
-            continue
-        try:
-            rm_res = subprocess.run(
-                ["git", "-C", str(repo_root), "worktree", "remove", str(release_path)],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
+        if stat_mod.S_ISLNK(releases_st.st_mode) or not stat_mod.S_ISDIR(releases_st.st_mode):
             return {
                 "enabled": True,
                 "ok": False,
                 "removed": len(removed),
                 "releases": removed[:10],
                 "skipped_protected": len(skipped_protected),
-                "error": str(exc)[:240],
+                "error": f"refused symlink or non-directory releases_dir: {releases_dir}"[:240],
             }
-        if rm_res.returncode != 0:
-            detail = (rm_res.stderr or rm_res.stdout or "").strip().replace("\n", " | ")
+        lock_path = releases_dir / ".activation.lock"
+        try:
+            lock_ctx = lock_path.open("a+", encoding="utf-8")
+        except OSError as exc:
             return {
                 "enabled": True,
                 "ok": False,
                 "removed": len(removed),
                 "releases": removed[:10],
                 "skipped_protected": len(skipped_protected),
-                "error": f"failed to remove {rel_name}: {detail[:180]}",
+                "error": f"cannot open activation lock: {exc}"[:240],
             }
-        removed.append(rel_name)
+        with lock_ctx as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                releases_recheck = releases_dir.lstat()
+            except OSError as exc:
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": f"releases_dir unreadable: {exc}"[:240],
+                }
+            if (
+                stat_mod.S_ISLNK(releases_recheck.st_mode)
+                or not stat_mod.S_ISDIR(releases_recheck.st_mode)
+                or (releases_recheck.st_dev, releases_recheck.st_ino) != (releases_st.st_dev, releases_st.st_ino)
+            ):
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": "releases_dir changed during prune",
+                }
+            live_protected, prot_err = _live_protected_release_names(artifact_root, releases_dir, keep)
+            if prot_err is not None or live_protected is None:
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": prot_err or "cannot determine protected releases",
+                }
+            if rel_name in live_protected:
+                skipped_protected.append(rel_name)
+                continue
+            try:
+                rel_recheck = release_path.lstat()
+            except OSError:
+                skipped_protected.append(rel_name)
+                continue
+            if (
+                stat_mod.S_ISLNK(rel_recheck.st_mode)
+                or not stat_mod.S_ISDIR(rel_recheck.st_mode)
+                or not _is_within(release_path, releases_dir)
+                or release_path.resolve(strict=False) == releases_dir.resolve(strict=False)
+                or os.path.lexists(release_path / ".orchestrator-session")
+            ):
+                skipped_protected.append(rel_name)
+                continue
+            if max(0.0, time.time() - rel_recheck.st_mtime) < min_age_hours * 3600.0:
+                skipped_protected.append(rel_name)
+                continue
+
+            # Re-check live process, board, and state references under the lock.
+            try:
+                proc_texts = process_reference_texts(proc)
+            except OSError as exc:
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": f"process query failed: {exc}"[:240],
+                }
+            open_texts, status_path, status_fp, refresh_err = _refresh_status_if_changed(
+                status_path, status_fp, open_texts, default_status_path
+            )
+            if refresh_err is not None:
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": refresh_err,
+                }
+            if state is None and os.path.lexists(state_file):
+                try:
+                    loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                    if not isinstance(loaded, dict):
+                        return {
+                            "enabled": True,
+                            "ok": False,
+                            "removed": len(removed),
+                            "releases": removed[:10],
+                            "skipped_protected": len(skipped_protected),
+                            "error": "unreadable state_file: not a JSON object",
+                        }
+                    state_refs = _protected_state_refs(loaded)
+                except (OSError, ValueError, TypeError) as exc:
+                    return {
+                        "enabled": True,
+                        "ok": False,
+                        "removed": len(removed),
+                        "releases": removed[:10],
+                        "skipped_protected": len(skipped_protected),
+                        "error": f"unreadable state_file: {exc}"[:240],
+                    }
+            if _release_is_protected(
+                release_path,
+                repo_root=open_repo_root,
+                artifact_root=artifact_root,
+                state_refs=state_refs,
+                open_texts=open_texts,
+                proc_texts=proc_texts,
+            ):
+                skipped_protected.append(rel_name)
+                continue
+
+            wt_records, wt_err = _registered_worktrees_checked(repo_root)
+            if wt_err is not None or wt_records is None:
+                skipped_protected.append(rel_name)
+                continue
+            rel_resolved = release_path.resolve()
+            registered_paths = {
+                Path(str(rec.get("path") or "")).expanduser().resolve()
+                for rec in wt_records
+                if str(rec.get("path") or "").strip()
+            }
+            if rel_resolved not in registered_paths:
+                skipped_protected.append(rel_name)
+                continue
+
+            if _contains_nested_git_worktree_or_repo(release_path, repo_root) is not None:
+                skipped_protected.append(rel_name)
+                continue
+            hidden_paths, _ls_files_v_raw, hidden_err = _worktree_hidden_index_entries(release_path)
+            if hidden_err is not None or hidden_paths:
+                skipped_protected.append(rel_name)
+                continue
+            if _worktree_head_unreachable_reason(repo_root, release_path) is not None:
+                skipped_protected.append(rel_name)
+                continue
+            try:
+                git_status = subprocess.run(
+                    ["git", "-C", str(release_path), "status", "--porcelain", "--untracked-files=all"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError):
+                skipped_protected.append(rel_name)
+                continue
+            if git_status.returncode != 0 or git_status.stdout.strip():
+                skipped_protected.append(rel_name)
+                continue
+
+            prev_fp = status_fp
+            open_texts, status_path, status_fp, refresh_err = _refresh_status_if_changed(
+                status_path, status_fp, open_texts, default_status_path
+            )
+            if refresh_err is not None:
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": refresh_err,
+                }
+            if status_fp != prev_fp and _release_is_protected(
+                release_path,
+                repo_root=open_repo_root,
+                artifact_root=artifact_root,
+                state_refs=state_refs,
+                open_texts=open_texts,
+                proc_texts=proc_texts,
+            ):
+                skipped_protected.append(rel_name)
+                continue
+            try:
+                rm_res = subprocess.run(
+                    ["git", "-C", str(repo_root), "worktree", "remove", str(release_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": str(exc)[:240],
+                }
+            if rm_res.returncode != 0:
+                detail = (rm_res.stderr or rm_res.stdout or "").strip().replace("\n", " | ")
+                return {
+                    "enabled": True,
+                    "ok": False,
+                    "removed": len(removed),
+                    "releases": removed[:10],
+                    "skipped_protected": len(skipped_protected),
+                    "error": f"failed to remove {rel_name}: {detail[:180]}",
+                }
+            removed.append(rel_name)
 
     if removed or skipped_protected:
         _append_release_audit(

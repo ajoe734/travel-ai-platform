@@ -438,11 +438,22 @@ def _check_proc_read_error(
 def process_reference_texts(proc: Path = Path("/proc")) -> list[str]:
     """Collect path-bearing strings from live processes under `proc`."""
     texts: list[str] = []
+    # The descriptor of a bound socket does not show its path.
+    net_dir = proc / "net"
+    unix_table = net_dir / "unix"
     try:
-        # The descriptor of a bound socket does not show its path.
-        texts.append(os.fsdecode((proc / "net" / "unix").read_bytes()))
-    except OSError:
-        pass
+        texts.append(os.fsdecode(unix_table.read_bytes()))
+    except FileNotFoundError as exc:
+        if proc.resolve(strict=False) == Path("/proc") or os.path.lexists(net_dir):
+            raise OSError(
+                errno.ENOENT,
+                f"cannot inspect bound unix sockets ({unix_table}): {exc.strerror or exc}",
+            ) from exc
+    except OSError as exc:
+        raise OSError(
+            exc.errno or errno.EIO,
+            f"cannot inspect bound unix sockets ({unix_table}): {exc.strerror or exc}",
+        ) from exc
     my_uid = os.getuid()
     own = str(os.getpid())
     processes = list(proc.iterdir())
@@ -612,6 +623,53 @@ def _pytest_worktree_digest(checkout: Path, git_dir: Path, uid: int) -> str | No
     return hasher.hexdigest()
 
 
+def _pytest_git_dir_digest(git_dir: Path, uid: int) -> str | None:
+    try:
+        root_st = git_dir.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != uid:
+        return None
+    entries: list[tuple[bytes, Path, os.stat_result]] = []
+    pending = [git_dir]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                for child in it:
+                    child_path = Path(child.path)
+                    info = child.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode) or info.st_uid != uid:
+                        return None
+                    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                        return None
+                    rel_posix = child_path.relative_to(git_dir).as_posix()
+                    entries.append((os.fsencode(rel_posix), child_path, info))
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(child_path)
+        except OSError:
+            return None
+    entries.sort(key=lambda item: item[0])
+    hasher = hashlib.sha256()
+    hasher.update(b"R\0" + f"{stat.S_IMODE(root_st.st_mode):o}".encode("ascii") + b"\0")
+    for rel_bytes, path, info in entries:
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISREG(info.st_mode):
+            try:
+                with path.open("rb") as handle:
+                    file_digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            except OSError:
+                return None
+            hasher.update(
+                b"F\0" + rel_bytes + b"\0"
+                + f"{mode:o}:{info.st_size}".encode("ascii") + b"\0"
+                + file_digest.encode("ascii") + b"\0"
+            )
+        else:
+            hasher.update(b"D\0" + rel_bytes + b"\0" + f"{mode:o}".encode("ascii") + b"\0")
+    return hasher.hexdigest()
+
+
 def compute_pytest_git_repo_proof(
     checkout: Path,
     git_dir: Path,
@@ -685,6 +743,9 @@ def compute_pytest_git_repo_proof(
     wt_digest = _pytest_worktree_digest(checkout, git_dir, owner_uid)
     if wt_digest is None:
         return None
+    gd_digest = _pytest_git_dir_digest(git_dir, owner_uid)
+    if gd_digest is None:
+        return None
     return {
         "checkout_dev": checkout_st.st_dev,
         "checkout_ino": checkout_st.st_ino,
@@ -696,6 +757,7 @@ def compute_pytest_git_repo_proof(
         "index_digest": hashlib.sha256(index_res.stdout).hexdigest(),
         "status_digest": hashlib.sha256(status_res.stdout).hexdigest(),
         "git_config_digest": hashlib.sha256(config_res.stdout).hexdigest(),
+        "git_dir_digest": gd_digest,
         "worktree_digest": wt_digest,
     }
 
@@ -1289,6 +1351,7 @@ class Sweep:
             "index_digest",
             "status_digest",
             "git_config_digest",
+            "git_dir_digest",
             "worktree_digest",
         )
         if any(key not in attested for key in required_keys):
@@ -1321,6 +1384,7 @@ class Sweep:
             "index_digest",
             "status_digest",
             "git_config_digest",
+            "git_dir_digest",
             "worktree_digest",
         )
         if not all(current[key] == attested[key] for key in digest_and_id_keys):
@@ -1739,6 +1803,72 @@ class Sweep:
     def keep(self, reason: str) -> None:
         self.kept[reason] = self.kept.get(reason, 0) + 1
 
+    @staticmethod
+    def _find_socket_entries(path: Path) -> list[tuple[Path, os.stat_result]]:
+        sockets: list[tuple[Path, os.stat_result]] = []
+        try:
+            root_st = path.lstat()
+        except OSError:
+            return sockets
+        if stat.S_ISSOCK(root_st.st_mode):
+            sockets.append((path, root_st))
+            return sockets
+        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+            return sockets
+        pending = [path]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as it:
+                    for child in it:
+                        try:
+                            info = child.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISSOCK(info.st_mode):
+                            sockets.append((Path(child.path), info))
+                        elif stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                            pending.append(Path(child.path))
+            except OSError:
+                continue
+        return sockets
+
+    def _socket_in_use_reason(self, path: Path, name: str) -> str | None:
+        sockets = self._find_socket_entries(path)
+        if not sockets:
+            return None
+        unix_table = self.proc / "net" / "unix"
+        try:
+            table = os.fsdecode(unix_table.read_bytes())
+        except OSError as exc:
+            self.errors.append(f"{name}: cannot inspect bound unix sockets: {exc}"[:240])
+            return "proc_unreadable"
+        sock_paths: set[str] = set()
+        sock_ids: set[tuple[int, int]] = set()
+        for sock_path, sock_st in sockets:
+            sock_paths.add(str(sock_path))
+            sock_paths.add(str(sock_path.resolve(strict=False)))
+            sock_ids.add((sock_st.st_dev, sock_st.st_ino))
+        lines = table.splitlines()
+        for line in lines[1:]:
+            parts = line.split(None, 7)
+            if len(parts) < 8:
+                continue
+            raw_path = parts[7].rstrip("\r\n")
+            if not raw_path or raw_path.startswith("@"):
+                continue
+            if not raw_path.startswith("/"):
+                return "in_use"
+            if raw_path in sock_paths:
+                return "in_use"
+            try:
+                target_st = os.lstat(raw_path)
+            except OSError:
+                continue
+            if (target_st.st_dev, target_st.st_ino) in sock_ids:
+                return "in_use"
+        return None
+
     def consider(self, path: Path, name: str, idle_hours: float) -> None:
         """Remove `path` when nothing needs it. `name` is relative to the root."""
         now = time.time()
@@ -1758,6 +1888,9 @@ class Sweep:
             return self.keep("recent")
         if mounted:
             return self.keep("mount")
+        sock_reason = self._socket_in_use_reason(path, name)
+        if sock_reason:
+            return self.keep(sock_reason)
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
         protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
@@ -1803,6 +1936,8 @@ class Sweep:
         reason = self._refresh_live_protection(name, protected=protected)
         if reason is None:
             reason = self._in_use_reason(name, fresh=True)
+        if reason is None:
+            reason = self._socket_in_use_reason(path, name)
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:
             reason = "changed"

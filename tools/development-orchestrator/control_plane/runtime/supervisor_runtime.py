@@ -2476,6 +2476,7 @@ def _task_dispatch_obsolete_reason(
     current_task: dict[str, Any] | None,
     *,
     agent_display_name: str,
+    task_map: dict[str, dict[str, Any]] | None = None,
 ) -> str | None:
     """Return a reason when a queued/retried dispatch request is no longer valid."""
     snapshot_task = (request.metadata or {}).get("task") if isinstance(request.metadata, dict) else {}
@@ -2507,6 +2508,45 @@ def _task_dispatch_obsolete_reason(
             return "dispatch_task_state_changed"
         if request.reason == "acceptance_ready_dispatch" and task_status != "acceptance":
             return "dispatch_task_state_changed"
+        if not has_owner_verification and request.reason in TASK_DISPATCH_REASONS:
+            effective_map = (
+                task_map
+                if task_map is not None
+                else {str(current_task.get("id") or request.task_id or ""): current_task}
+            )
+            decision = resolve_domain_dispatch_target(
+                current_task, effective_map, ReadyDispatchPolicy.from_config(config)
+            )
+            if decision is None:
+                return (
+                    "dispatch_acceptance_review_changed"
+                    if request.reason == "acceptance_ready_dispatch"
+                    and snapshot_task.get("acceptance_review_request") is not None
+                    else "dispatch_task_state_changed"
+                )
+            if normalize_agent_id(decision.target_agent) != normalize_agent_id(agent_display_name):
+                return (
+                    "dispatch_acceptance_review_changed"
+                    if request.reason == "acceptance_ready_dispatch"
+                    and (
+                        current_task.get("acceptance_review_request") is not None
+                        or snapshot_task.get("acceptance_review_request") is not None
+                    )
+                    else "dispatch_role_contract_changed"
+                )
+            if request.reason in {"owned_ready_dispatch", "owned_in_progress_dispatch"}:
+                if decision.reason.value not in {"owned_ready_dispatch", "owned_in_progress_dispatch"}:
+                    return "dispatch_task_state_changed"
+            elif decision.reason.value != request.reason:
+                return (
+                    "dispatch_acceptance_review_changed"
+                    if request.reason == "acceptance_ready_dispatch"
+                    and (
+                        current_task.get("acceptance_review_request") is not None
+                        or snapshot_task.get("acceptance_review_request") is not None
+                    )
+                    else "dispatch_task_state_changed"
+                )
         if current_task.get(role) != agent_display_name or not task_is_dispatch_eligible_for_agent(
             current_task, agent_display_name, role
         ):
@@ -2546,7 +2586,7 @@ def start_worker_for_request(
         if (not event or request.reason != event["reason"] or not verification_matches(event, request_metadata["task"])
                 or event["target_agent"] != display_name_for(config, agent["id"])):
             return "dispatch_verification_changed"
-        if (verification_held(config, state, current)
+        if (verification_held(config, state, current, exclude_run_id=parent_run_id)
                 or is_agent_dispatch_paused(config, state, agent["id"], provider_report=provider_report)):
             return "resource_admission:verification_held"
         return None
@@ -2560,7 +2600,7 @@ def start_worker_for_request(
         snapshot_task = request_metadata.get("task") or {}
         target = display_name_for(config, agent["id"])
         obsolete_reason = _task_dispatch_obsolete_reason(
-            config, request, task, agent_display_name=target
+            config, request, task, agent_display_name=target, task_map=task_map
         )
         if obsolete_reason is not None:
             return False, obsolete_reason, None
@@ -2578,8 +2618,9 @@ def start_worker_for_request(
                 if (current_request is None or review_request != current_request or decision is None
                         or decision.reason.value != request.reason or decision.target_agent != target):
                     return False, "dispatch_acceptance_review_changed", None
-                if any(w.get("task_id") == request.task_id and is_active_worker(w)
-                       for w in (state.get("workers") or {}).values()):
+                if any(not (parent_run_id and (rid == parent_run_id or w.get("run_id") == parent_run_id))
+                       and w.get("task_id") == request.task_id and is_active_worker(w)
+                       for rid, w in (state.get("workers") or {}).items()):
                     return False, "dispatch_original_task_active", None
                 acceptance_review_dispatch = True
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
@@ -2710,8 +2751,9 @@ def start_worker_for_request(
                 or current_decision.target_agent != request.metadata["dispatch_agent"]
                 or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, "reviewer")):
             return False, "dispatch_acceptance_review_changed", None
-        if any(w.get("task_id") == request.task_id and is_active_worker(w)
-               for w in (state.get("workers") or {}).values()):
+        if any(not (parent_run_id and (rid == parent_run_id or w.get("run_id") == parent_run_id))
+               and w.get("task_id") == request.task_id and is_active_worker(w)
+               for rid, w in (state.get("workers") or {}).items()):
             return False, "dispatch_original_task_active", None
     if (
         role == "reviewer"
@@ -5448,7 +5490,7 @@ def retry_due_workers(
             agent = agent_config_for(config, request.agent_id)
             target = display_name_for(config, agent["id"])
             obsolete_reason = _task_dispatch_obsolete_reason(
-                config, request, task_map.get(request.task_id), agent_display_name=target
+                config, request, task_map.get(request.task_id), agent_display_name=target, task_map=task_map
             )
             if obsolete_reason is not None:
                 worker["status"] = "superseded"
@@ -9542,12 +9584,17 @@ def owner_verification_event(config, task, task_map, bus=None):
     return event
 
 
-def verification_held(config, state, task):
+def verification_held(config, state, task, *, exclude_run_id: str | None = None):
     task_id = task["id"]
     return (
         any(item.get("task_id") == task_id for item in state.get("dispatch_pauses", []))
         or any(item.get("task_id") == task_id for item in pending_approval_items(safe_load_approval_state(config)))
-        or any(w.get("task_id") == task_id and is_active_worker(w) for w in state.get("workers", {}).values())
+        or any(
+            not (exclude_run_id and (run_id == exclude_run_id or w.get("run_id") == exclude_run_id))
+            and w.get("task_id") == task_id
+            and is_active_worker(w)
+            for run_id, w in state.get("workers", {}).items()
+        )
         or task_waiting_on_chair_reassignment(state, task, reason="owned_in_progress_dispatch", target_agent=task["owner"])
     )
 
