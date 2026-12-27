@@ -32,9 +32,10 @@ def recorded(monkeypatch):
 
     monkeypatch.setattr(repo, "lock_observation_binding", lambda *a, **kw: binding)
     monkeypatch.setattr(repo, "observation_event", lambda conn, binding, key: events.get(key))
-    monkeypatch.setattr(repo, "latest_observation_control", lambda conn, binding: next(
-        ((key, body) for key, body in reversed(tuple(events.items()))
-         if body.get("control") and body.get("revision") == binding["revision"]), None))
+    monkeypatch.setattr(repo, "observation_controls", lambda conn, binding: [
+        (key, body) for key, body in events.items()
+        if body.get("control") and body.get("revision") == binding["revision"]])
+    monkeypatch.setattr("services.insights.service._control_actor", lambda *args: None)
     monkeypatch.setattr(repo, "append_discussion", append)
     monkeypatch.setattr(repo, "create_insight", insert)
     conn.execute.return_value.fetchall.side_effect = lambda: [
@@ -60,9 +61,10 @@ def planned(monkeypatch):
     binding = dict(KEY, case_id="c", work_id="w", revision=1, status="DISCUSSING")
     monkeypatch.setattr(repo, "lock_observation_binding", lambda *a, **kw: binding)
     monkeypatch.setattr(repo, "observation_event", lambda conn, binding, key: events.get(key))
-    monkeypatch.setattr(repo, "latest_observation_control", lambda conn, binding: next(
-        ((key, body) for key, body in reversed(tuple(events.items()))
-         if body.get("control") and body.get("revision") == binding["revision"]), None))
+    monkeypatch.setattr(repo, "observation_controls", lambda conn, binding: [
+        (key, body) for key, body in events.items()
+        if body.get("control") and body.get("revision") == binding["revision"]])
+    monkeypatch.setattr("services.insights.service._control_actor", lambda *args: None)
     monkeypatch.setattr(repo, "append_discussion", lambda conn, *, message_id, body, **kw: events.setdefault(message_id, body))
     monkeypatch.setattr(repo, "create_insight", lambda conn, *, insight_id, **item: rows.append(dict(item, id=insight_id)))
     service = InsightService()
@@ -96,6 +98,36 @@ def test_control_rejects_stale_or_wrong_proposal_scope(planned):
     service.control_observation(conn, **request, control="EXTEND", sequence=0, end="2026-01-04")
     with pytest.raises(ValueError, match="VERSION_CONFLICT"):
         service.control_observation(conn, **request, control="STOP", sequence=0)
+
+
+def test_control_requires_authenticated_session_actor_before_any_write(monkeypatch):
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = ("someone-else",)
+    with pytest.raises(ValueError, match="OBSERVATION_ACTOR_UNAUTHORIZED"):
+        InsightService().control_observation(
+            conn, **KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager",
+            control="STOP", sequence=0, now=NOW)
+    # The rejection precedes the binding lookup and discussion append.
+    assert conn.execute.call_count == 1
+
+
+@pytest.mark.parametrize("damage", [
+    lambda event: event.pop("end"),
+    lambda event: event.update(end=5),
+    lambda event: event.update(end="2026-13-01"),
+    lambda event: event.pop("actor_id"),
+    lambda event: event.pop("changed_at"),
+    lambda event: event.update(work_id="other"),
+    lambda event: event.update(case_id="other"),
+    lambda event: event.update(plan_hash="0" * 64),
+])
+def test_control_history_rejects_malformed_or_misbound_events(planned, damage):
+    service, conn, binding, events, _ = planned
+    change = dict(**KEY, expected_revision=1, case_id="c", work_id="w", actor_id="manager", now=NOW)
+    service.control_observation(conn, **change, control="EXTEND", sequence=0, end="2026-01-05")
+    damage(events[ow.event_id(binding, "control:1")])
+    with pytest.raises(ValueError, match="OBSERVATION_LINEAGE_INVALID"):
+        service.get_observation_window(conn, **KEY, revision=1, now=NOW)
 
 
 def test_duplicate_event_id(recorded):

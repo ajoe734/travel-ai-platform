@@ -13,15 +13,21 @@
 ## v1.1 可停止或延長追蹤
 
 延長只增加觀察迄日，原提案、決定、revision、基準期間、Work 與執行狀態均不改寫。
-控制事件在同一提案列鎖下依 `control:{sequence}` 追加；它必須帶回 tenant、proposal、case、work、revision、操作者、原決定雜湊及日期。錯誤關聯、舊 revision、過期 sequence、跨租戶與已記錄結果均拒絕。
+控制事件在同一提案列鎖下依 `control:{sequence}` 追加；它必須帶回 tenant、proposal、case、work、revision、操作者、原決定雜湊及日期。錯誤關聯、舊 revision、過期 sequence、跨租戶與已記錄結果均拒絕。相同 `sequence` 的完整重送明定為拒絕（`OBSERVATION_VERSION_CONFLICT`）；呼叫端以 proposal、revision 及 sequence 查回已持久化的控制，而不得推定寫入成功。
+
+`control_observation(conn, *, tenant_id, proposal_id, expected_revision, case_id, work_id, actor_id, control, sequence, now, end=None)` 是正式領域入口。它只信任受管 application/store transaction 已由驗證登入內容設定的 `app.actor_id`，並要求其與 `actor_id` 完全相等；缺少或不符時回 `OBSERVATION_ACTOR_UNAUTHORIZED`，不查詢提案也不寫入。工作台尚未接入此方法（本卡 write scope 不含 application/client）；母卡 FV1-UI-OPERATIONS 應在 merchant `workbench:write` 授權後，以可信時鐘及 session actor 呼叫。這不替代 UI-13／14／15／22、V1-AT-038、桌面及窄屏鍵盤、正式 API 與實機驗收。
+
+控制歷史逐筆驗證 `tenant_id`、proposal/case/work/revision、sequence、event UUID、`plan_hash`、非空 actor、帶時區的 `changed_at` 與日期。任何不完整或錯置控制讀回 `OBSERVATION_LINEAGE_INVALID`；EXTEND 必須晚於目前迄日，STOP 必須帶目前迄日。舊版曾只有 set/evaluate/get，故無可延長或停止的正式方法；此為重現的功能缺口，不是遺失附件。
 
 延長後基準仍使用原起訖；當兩段長度不同，效果檢視標示 `period_length_changed`、不可比較，且不產生虛假的增減值。STOP 只停止後續來源計算，讀回 `STOPPED`；它不改寫既有 Work、發布、交易、費用或原決定。
 
 | 本卡驗收 | 正式位置與本輪證據 | 結果與限制 |
 | --- | --- | --- |
-| 延長、停止、過期序號、錯誤關聯與停止零計算 | `InsightService.control_observation`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元測試保留原 decision／baseline，STOP 在呼叫來源前返回；DB 綁定測試已列入 hosted PostgreSQL 驗收。 |
+| 延長、停止、過期序號、錯誤關聯、未授權與停止零計算 | `InsightService.control_observation`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元測試保留原 decision／baseline，STOP 在呼叫來源前返回；DB 綁定、獨立連線競爭及 rollback 已加入，需同 SHA hosted PostgreSQL 執行。 |
 | 不等長比較與既有改善回歸 | `build_effect_review`、`test_planning_and_review.py` | 延長結果標示 `period_length_changed` 並回傳空 delta；`pytest tests/full_v1/improvement tests/insight_service_test.py -q` 為 523 passed。 |
-| 回傳列與靜態契約 | `insight_repository._insert_one`、`test_observed_fact_source.py`、`validate_repository.py` | INSERT 未取回資料列即拒絕；repository validation 通過。正式 PG 並發、RLS 與交易 rollback 仍待同 SHA hosted CI。 |
+| 回傳列、重播、歷史讀回與不改寫既有資料 | `insight_repository._insert_one`、`test_observed_fact_source.py`、`test_observation_binding.py` | INSERT 未取回資料列即拒絕；控制只追加 discussion，既有 Work／decision 不更新。正式 PG 結果待同 SHA hosted CI，未列作本機已通過。 |
+
+草稿取捨：比對 `e9a67d8c` 時採其延長／STOP 的領域行為與拒絕案例，不採其 application/store 寫入點，避免越過本卡 write scope 並維持工作台接入由母卡處理；`c2b40f70` 的回傳列檢核已由既有 `_insert_one`／來源測試覆蓋，其餘寫入點不需要；`94c00df1` 是觀測時間挑選的獨立修訂，未納入本控制契約，避免無關行為改動。
 
 ## 驗收紀錄
 

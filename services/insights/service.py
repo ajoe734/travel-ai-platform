@@ -93,26 +93,55 @@ def _append_event(conn, binding, kind, body, refs):
                            body=body, source_refs=refs)
 
 
+def _control_actor(conn, actor_id):
+    """Bind a merchant control to the actor set by the trusted application transaction.
+
+    ``actor_id`` is retained in the immutable evidence body, but a caller may
+    not choose it.  The application/store boundary establishes
+    ``app.actor_id`` from its authenticated context before invoking this
+    service; a bare repository connection therefore fails closed.
+    """
+    if not isinstance(actor_id, str) or not actor_id.strip():
+        raise InsightError("OBSERVATION_ACTOR_UNAUTHORIZED")
+    row = conn.execute("SELECT current_setting('app.actor_id', true)").fetchone()
+    current = row[0] if row else None
+    if not isinstance(current, str) or current != actor_id:
+        raise InsightError("OBSERVATION_ACTOR_UNAUTHORIZED")
+
+
 def _tracking_plan(conn, binding, plan, now):
     """Overlay only the latest immutable control; the original decision remains intact."""
     # Validate the original decision before querying controls.  This retains the
     # established rejection boundary for malformed timezones and dates.
     ow.phase(plan, now)
-    event = repo.latest_observation_control(conn, binding)
-    if event is None:
-        return plan
-    key, change = event
-    sequence = change.get("sequence")
-    if (type(sequence) is not int or sequence < 1
-            or key != ow.event_id(binding, f"control:{sequence}")
-            or change.get("control") not in ("EXTEND", "STOP")
-            or any(change.get(field) != binding[field] for field in
-                   ("tenant_id", "proposal_id", "case_id", "work_id", "revision"))
-            or change.get("plan_hash") != canonical_json.payload_hash(plan)):
-        raise InsightError("OBSERVATION_LINEAGE_INVALID")
-    current = dict(plan, original_end=plan["end"], end=change["end"], sequence=sequence,
-                   control=change["control"])
-    ow.boundaries(current)
+    current = dict(plan)
+    controls = repo.observation_controls(conn, binding)
+    for expected, event in enumerate(controls, start=1):
+        key, change = event
+        sequence = change.get("sequence")
+        if (type(sequence) is not int or sequence != expected
+                or key != ow.event_id(binding, f"control:{sequence}")
+                or change.get("control") not in ("EXTEND", "STOP")
+                or not isinstance(change.get("actor_id"), str) or not change["actor_id"].strip()
+                or not isinstance(change.get("changed_at"), str)
+                or any(change.get(field) != binding[field] for field in
+                       ("tenant_id", "proposal_id", "case_id", "work_id", "revision"))
+                or change.get("plan_hash") != canonical_json.payload_hash(plan)):
+            raise InsightError("OBSERVATION_LINEAGE_INVALID")
+        try:
+            parse_timestamp(change["changed_at"])
+            if (not isinstance(change.get("end"), str)
+                    or date.fromisoformat(change["end"]).isoformat() != change["end"]
+                    or (change["control"] == "STOP" and change["end"] != current["end"])
+                    or (change["control"] == "EXTEND" and change["end"] <= current["end"])):
+                raise ValueError
+            current = dict(current, original_end=plan["end"], end=change["end"], sequence=sequence,
+                           control=change["control"])
+            ow.boundaries(current)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise InsightError("OBSERVATION_LINEAGE_INVALID") from exc
+        if current["control"] == "STOP" and expected != len(controls):
+            raise InsightError("OBSERVATION_LINEAGE_INVALID")
     return current
 
 
@@ -185,10 +214,16 @@ class InsightService:
                             actor_id, control, sequence, now, end=None):
         """Append an EXTEND or STOP control to an unsettled observation window."""
         if (control not in ("EXTEND", "STOP") or type(sequence) is not int or sequence < 0
-                or not isinstance(actor_id, str) or not actor_id.strip()
                 or (control == "STOP" and end is not None)):
             raise InsightError("INVALID_OBSERVATION_CONTROL")
+        try:
+            if not isinstance(actor_id, str) or not actor_id.strip():
+                raise ValueError
+            parse_timestamp(now)
+        except (TypeError, ValueError) as exc:
+            raise InsightError("OBSERVATION_LINEAGE_INVALID") from exc
         with conn.transaction():
+            _control_actor(conn, actor_id)
             binding = _binding(conn, tenant_id, proposal_id, expected_revision)
             if (case_id, work_id) != (binding["case_id"], binding["work_id"]):
                 raise InsightError("OBSERVATION_SCOPE_MISMATCH")

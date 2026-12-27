@@ -639,6 +639,16 @@ def latest_observation_control(conn, binding):
         """, (binding["tenant_id"], binding["proposal_id"], str(binding["revision"]))).fetchone()
 
 
+def observation_controls(conn, binding):
+    """Return every immutable control for one proposal revision in append order."""
+    return conn.execute("""
+        SELECT id::text, body FROM merchant_discussion_message
+        WHERE tenant_id=%s AND proposal_id=%s AND body->>'schema'='improvement-window-v1'
+          AND body->>'revision'=%s AND body ? 'control'
+        ORDER BY sequence
+        """, (binding["tenant_id"], binding["proposal_id"], str(binding["revision"]))).fetchall()
+
+
 def observation_results(conn, binding, ids):
     if (not isinstance(ids, list) or not ids
             or any(not isinstance(key, str) or not key for key in ids)

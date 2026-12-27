@@ -1,9 +1,12 @@
 """使用正式 migration、app_role 與獨立租戶交易。"""
 from dataclasses import replace
 from datetime import date
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
 
 import pytest
 
+from db.repository import db as repo_db
 from db.repository.db import tenant_transaction
 from services.insights import InsightError, InsightService
 from services.insights.improvement_metrics import Case, Order, Source
@@ -13,6 +16,19 @@ WINDOW = dict(start=date(2026, 1, 2), end=date(2026, 1, 3), timezone="UTC",
               source_keys=[("case", "crm")])
 CHANGE = dict(content_diff={"title": "新版"}, cost_impact={"labor": "1"},
               shared_resource_impact={"guide": "shared"}, required_material=[])
+
+
+def _merchant_context(conn):
+    conn.execute("SELECT set_config('app.actor_id', %s, true)", ("manager",))
+
+
+def _wait_for_block(conn, pid, future):
+    deadline = monotonic() + 5
+    while monotonic() < deadline and not future.done():
+        if conn.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (pid,)).fetchone()[0]:
+            return True
+        sleep(0.01)
+    return False
 
 
 @pytest.fixture
@@ -32,6 +48,13 @@ def test_control_events_keep_original_decision_and_reject_stale_cross_tenant_req
     control = dict(**key, expected_revision=1, case_id=proposal["case_id"], work_id=proposal["work_id"],
                    actor_id="manager", now=NOW)
     with tenant_transaction(conn, tenant_a):
+        _merchant_context(conn)
+        before = {
+            "work": conn.execute("SELECT id::text,status,revision,completion_record FROM work WHERE id=%s", (proposal["work_id"],)).fetchall(),
+            "publication": conn.execute("SELECT id::text,status,revision FROM channel_publication ORDER BY id").fetchall(),
+            "orders": conn.execute("SELECT id::text,status FROM order_record WHERE case_id=%s", (proposal["case_id"],)).fetchall(),
+            "costs": conn.execute("SELECT id::text,cost_status FROM operational_cost_record WHERE case_id=%s", (proposal["case_id"],)).fetchall(),
+        }
         decision = service.set_observation_window(conn, **key, expected_revision=1, **WINDOW)
         service.control_observation(conn, **control, control="EXTEND", sequence=0, end="2026-01-04")
         current = service.get_observation_window(conn, **key, revision=1, now=NOW)
@@ -39,11 +62,20 @@ def test_control_events_keep_original_decision_and_reject_stale_cross_tenant_req
         with pytest.raises(InsightError, match="VERSION_CONFLICT"):
             service.control_observation(conn, **control, control="STOP", sequence=0)
     with tenant_transaction(conn, tenant_b):
+        _merchant_context(conn)
         with pytest.raises(InsightError, match="NOT_FOUND"):
             service.control_observation(conn, **dict(control, tenant_id=tenant_b), control="STOP", sequence=1)
     with tenant_transaction(conn, tenant_a):
+        _merchant_context(conn)
         service.control_observation(conn, **control, control="STOP", sequence=1)
         assert service.get_observation_window(conn, **key, revision=1, now=NOW)["state"] == "STOPPED"
+        after = {
+            "work": conn.execute("SELECT id::text,status,revision,completion_record FROM work WHERE id=%s", (proposal["work_id"],)).fetchall(),
+            "publication": conn.execute("SELECT id::text,status,revision FROM channel_publication ORDER BY id").fetchall(),
+            "orders": conn.execute("SELECT id::text,status FROM order_record WHERE case_id=%s", (proposal["case_id"],)).fetchall(),
+            "costs": conn.execute("SELECT id::text,cost_status FROM operational_cost_record WHERE case_id=%s", (proposal["case_id"],)).fetchall(),
+        }
+        assert after == before
 
 
 def test_replay_reread_and_revision(conn, tenant_a, tenant_b, proposal):
@@ -136,3 +168,67 @@ def test_scale_identity_and_replay(conn, tenant_a, proposal):
         assert svc.get_observation_window(conn, **key, revision=1, now=NOW) == first
         assert conn.execute("SELECT count(*) FROM operating_insight").fetchone() == (8,)
         assert conn.execute("SELECT count(*) FROM merchant_discussion_message").fetchone() == (2,)
+
+
+def test_control_and_evaluation_races_use_distinct_app_role_connections(
+        conn, app_database_url, tenant_a, proposal):
+    """The proposal row lock, not a same-connection call order, serializes controls."""
+    svc = InsightService()
+    key = dict(tenant_id=tenant_a, proposal_id=proposal["id"])
+    control = dict(**key, expected_revision=1, case_id=proposal["case_id"], work_id=proposal["work_id"],
+                   actor_id="manager", now="2026-01-02T00:00:00Z")
+    with tenant_transaction(conn, tenant_a):
+        svc.set_observation_window(conn, **key, expected_revision=1, **WINDOW)
+
+    def stop(other):
+        with tenant_transaction(other, tenant_a):
+            _merchant_context(other)
+            return svc.control_observation(other, **control, control="STOP", sequence=0)
+
+    def evaluate(other):
+        with tenant_transaction(other, tenant_a):
+            return svc.evaluate_observation_window(other, **key, expected_revision=1,
+                                                   now=NOW, sources=[])
+
+    with repo_db.connect(app_database_url) as first, repo_db.connect(app_database_url) as second, \
+            ThreadPoolExecutor(max_workers=1) as pool:
+        with tenant_transaction(first, tenant_a):
+            _merchant_context(first)
+            winner = svc.control_observation(first, **control, control="EXTEND", sequence=0, end="2026-01-04")
+            future = pool.submit(stop, second)
+            assert _wait_for_block(first, second.info.backend_pid, future)
+        with pytest.raises(InsightError, match="OBSERVATION_VERSION_CONFLICT"):
+            future.result(timeout=10)
+    with tenant_transaction(conn, tenant_a):
+        assert conn.execute("SELECT count(*) FROM merchant_discussion_message WHERE proposal_id=%s", (proposal["id"],)).fetchone() == (2,)
+        assert svc.get_observation_window(conn, **key, revision=1, now=NOW)["plan"]["sequence"] == winner["sequence"] == 1
+
+    # A STOP and a DUE evaluation contend through the same formal binding lock;
+    # the evaluator must observe STOPPED and never calculate sources.
+    with repo_db.connect(app_database_url) as stopper, repo_db.connect(app_database_url) as evaluator, \
+            ThreadPoolExecutor(max_workers=1) as pool:
+        with tenant_transaction(stopper, tenant_a):
+            _merchant_context(stopper)
+            stopped = svc.control_observation(stopper, **control, control="STOP", sequence=1)
+            future = pool.submit(evaluate, evaluator)
+            assert _wait_for_block(stopper, evaluator.info.backend_pid, future)
+        assert future.result(timeout=10)["state"] == "STOPPED"
+    assert stopped["sequence"] == 2
+
+
+def test_control_rollback_leaves_no_event_and_same_sequence_is_reusable(conn, tenant_a, proposal):
+    svc = InsightService()
+    key = dict(tenant_id=tenant_a, proposal_id=proposal["id"])
+    request = dict(**key, expected_revision=1, case_id=proposal["case_id"], work_id=proposal["work_id"],
+                   actor_id="manager", control="EXTEND", sequence=0, end="2026-01-04", now="2026-01-02T00:00:00Z")
+    with tenant_transaction(conn, tenant_a):
+        svc.set_observation_window(conn, **key, expected_revision=1, **WINDOW)
+    with pytest.raises(RuntimeError, match="force rollback"):
+        with tenant_transaction(conn, tenant_a):
+            _merchant_context(conn)
+            svc.control_observation(conn, **request)
+            raise RuntimeError("force rollback")
+    with tenant_transaction(conn, tenant_a):
+        _merchant_context(conn)
+        assert conn.execute("SELECT count(*) FROM merchant_discussion_message WHERE proposal_id=%s", (proposal["id"],)).fetchone() == (1,)
+        assert svc.control_observation(conn, **request)["sequence"] == 1
