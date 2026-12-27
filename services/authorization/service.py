@@ -634,6 +634,27 @@ class AuthorizationService:
             return False
         return True
 
+    def is_execution_authorization_effective(
+        self, *, tenant_id: str, authorization_id: str, now: str,
+        child_task_id: dict[str, Any] | None = None,
+    ) -> bool:
+        """排程唯讀閘道與派送前重查共用的完整有效性判定。
+
+        此入口刻意不鎖列、不建立 AuthorizationUse／item binding、不扣持續規則
+        用量；正式 ``mark_dispatched`` 仍在寫入交易內重跑相同規則。
+        """
+        try:
+            if child_task_id is not None:
+                _require_same_tenant(tenant_id, child_task_id, "child_task_id")
+            authorization = self.repository.get_authorization(tenant_id, authorization_id)
+            if authorization is None:
+                return False
+            self._check_authorization_still_valid(tenant_id, authorization, now)
+            self.repository.preview_recheck(authorization, now, child=child_task_id)
+        except AuthorizationError:
+            return False
+        return True
+
     @_command
     def consume_authorization_use(
         self,

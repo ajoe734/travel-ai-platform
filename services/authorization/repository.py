@@ -410,10 +410,10 @@ class PostgresAuthorizationRepository:
                     tenant, work_id["id"], "issue", root_business_key):
                 return candidates[0]
 
-    def _current(self, work, root):
+    def _current(self, work, root, *, readonly=False):
         row = self.conn.execute("""SELECT w.case_id,w.principal,w.revision,c.owner_revision
             FROM work w JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
-            WHERE w.tenant_id=%s AND w.id=%s AND w.status='RUNNING' FOR SHARE OF w,c""",
+            WHERE w.tenant_id=%s AND w.id=%s AND w.status='RUNNING'""" + ("" if readonly else " FOR SHARE OF w,c"),
             (self.tenant, work["id"])).fetchone()
         if not row:
             raise authorization_stale("Work 不可執行")
@@ -471,9 +471,9 @@ class PostgresAuthorizationRepository:
             evidence = self.authority.confirmation(self.tenant, c["evidence_ref"])
             validate_evidence(evidence, c, now)
 
-    def validate_issue(self, auth, now):
+    def validate_issue(self, auth, now, *, readonly=False):
         work, root = auth["work_id"], auth["root_business_key"]
-        p, case, principal = self._current(work, root)
+        p, case, principal = self._current(work, root, readonly=readonly)
         items = p["manifest_items"]
         require(items and payload_hash(items) == auth["manifest_hash"]
                 and [i["item_id"] for i in items] == sorted({i["item_id"] for i in items})
@@ -585,6 +585,35 @@ class PostgresAuthorizationRepository:
                 require((item is None) == (child is not None))
                 if child is not None:
                     self._child(auth, use, child)
+
+    def preview_recheck(self, auth, now, *, child=None):
+        """唯讀版派送前重驗，供排程閘道預覽使用。
+
+        不取得 ``FOR UPDATE``、不建立 item binding，也不寫入 idempotency；但和
+        ``recheck(... dispatch=True)`` 一樣核對目前 Work、授權範圍與持續規則。
+        """
+        previous = self.get_idempotency(self.tenant, auth["work_id"]["id"], "issue", auth["root_business_key"])
+        require(previous and previous["result_ref"]["id"] == auth["id"])
+        self.validate_issue(auth, now, readonly=True)
+        use = self.get_authorization_use(self.tenant, auth["id"])
+        require(use)
+        # _task/_child 在正式派送會取得列鎖並補 item binding。預覽只需確認
+        # 同一 root/use 與子項仍可被該 manifest 涵蓋；實際 TX1 仍會完整重查。
+        root = self.conn.execute("""SELECT operation,request_snapshot,kind,authorization_use_id,manifest_item_id,
+            owner_revision FROM execution_task WHERE tenant_id=%s AND id=%s AND work_id=%s
+            AND parent_task_id IS NULL AND business_key=%s AND request_hash=%s
+            AND status IN ('NEW','VALIDATING','READY','EXECUTING')""",
+            (self.tenant, use["root_task_id"]["id"], auth["work_id"]["id"], auth["root_business_key"], use["request_hash"])).fetchone()
+        require(root and root[0] in auth["capabilities"] and payload_hash(root[1]) == use["request_hash"])
+        if child is not None:
+            row = self.conn.execute("""SELECT operation,request_snapshot,request_hash,authorization_use_id,
+                manifest_item_id,owner_revision FROM execution_task
+                WHERE tenant_id=%s AND id=%s AND parent_task_id=%s AND work_id=%s AND kind='ACTION'
+                  AND status IN ('NEW','VALIDATING','READY','EXECUTING')""",
+                (self.tenant, child["id"], use["root_task_id"]["id"], auth["work_id"]["id"])).fetchone()
+            require(row and row[0] in auth["capabilities"] and payload_hash(row[1]) == row[2]
+                    and row[2] in {payload_hash(i) for i in self.authority.current(
+                        self.tenant, auth["work_id"], auth["root_business_key"])["manifest_items"]})
 
     def put_authorization_use_if_absent(self, tenant, key, use):
         a = self.get_authorization(tenant, key)

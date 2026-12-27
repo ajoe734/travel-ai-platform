@@ -6,6 +6,20 @@
 
 ## FV1-UI-MERCHANT-DEV-3 排程授權隔離
 
+### 2026-12-27 退修中的定位與證據（候選 `36e17a54` 之後）
+
+本輪先針對 review 的 F2--F4 界線修正，尚未交審。`36e17a54` 的
+`_default_schedule_auth_check` 自行建立 `WorkbenchAuthority`，因此沒有帶入
+`PostgresExecutionStorage.authorization_factory` 的 `permits_cb`／`authority_factory`；它也只
+逐筆檢查 grant 的生命週期，沒有呼叫派送時的 `validate_issue`／`find_covering_grant`／`covers`。
+晚到拒絕則只寫 work event，沒有 outbox 或 escalation。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與結果 | 未驗項／限制 |
+| --- | --- | --- | --- | --- |
+| F2/F3：排程閘道與派送採不同 authority、grant scope 規則重複 | `services/execution/engine.py::_default_schedule_auth_check` 改接收相容的 optional `authorization_factory`；`PostgresExecutionStorage` 將實際派送用 factory 同時傳進 `evaluate_due_schedules`。`services/authorization/service.py::is_execution_authorization_effective` 與 `repository.py::preview_recheck` 是唯讀完整入口。 | 舊版靜態路徑為 `WorkbenchAuthority(conn, tenant_id)` + 僅 `operation` 比較；修正版經注入的同一 authority，執行 approval/grant 有效性、`validate_issue`、唯一 covering grant 與 `covers`。預覽不取寫入列鎖、不寫 `AuthorizationUse`／item binding。 | `python3 -m py_compile ...` exit 0；`/tmp/venv/bin/python -m pytest -q tests/full_v1/execution/test_schedule_authorization_isolation.py tests/full_v1/authorization/test_standing_rules.py tests/authorization_service_test.py`：86 passed。 | 正式 PG grant 排程案例（暫停／撤回／到期／scope／cross-tenant、用量零變動）仍須補入此卡測試後交 hosted `db-repository-tests`；目前 PG 檔 1 skipped（本機無 DATABASE_URL）。 |
+| F4：閘道後晚到授權拒絕的 downstream 紀錄 | `services/execution/engine.py::record_schedule_blocked` 成為 gate 與 TX1 late rejection 的共同路徑；`PostgresExecutionStorage.record_schedule_blocked` 接用它。 | 舊版 `worker.py` 只 `append_work_event`；修正版同時建立 work event、outbox，並在提供 owner 時 idempotent escalation。 | 同上；`tests/db/full_v1_execution/test_standing_rule_schedule.py` 收集為 1 skipped。 | 現有記憶體替身沒有 outbox/escalation repository，保留其最小 event assertion；PG 正式 assert 待補。 |
+| F1/F5/F6：正式三筆 grant 排程與舊 SHA 中斷重現 | 尚未宣稱已完成。 | 未執行舊 SHA 的正式 `run_due_schedules` probe；既有測試仍是替身 `mark_dispatched_authorization` raise。 | 未驗。 | 下一修復單元必須以 production repository 建三筆 `AUTHORITY_GRANT` Work／schedule，正式 `pause_standing_rule`／`resume_standing_rule`／`revoke_approval` 觸發，補齊前後輸出、outbox/escalation、UNKNOWN 查原 key 和原 business key 僅一次派送。 |
+
 此修正承接原卡 `FV1-UI-MERCHANT` 的執行層缺口，不包含其持續規則預覽、暫停、撤回 UI 或外部驗收。`evaluate_due_schedules` 使用唯讀 `lock_rows=False` 路徑，透過 `AuthorizationService.is_execution_authorization_reference_effective` 與實際派送的 `mark_dispatched` 共用 approval/grant 的有效性判定；查詢不建立 AuthorizationUse、不扣用量也不寫授權紀錄。
 
 | 驗收觸發 | 實作與可重跑證據 | 本機結果與限制 |
