@@ -363,6 +363,14 @@ class DecisionScenario(Scenario):
         """同一筆決定換成第二版，內容缺少原因所依據的項目，雜湊依新內容重算。"""
         self.shop.redecide(decision, **second_version(self.shop, decision, "source"))
 
+    def requote(self, decision):
+        """旅客同意後報價本身換成第二版，兩人改成一人，金額也不同。商家決策 decision 不變。"""
+        self.shop.requote(self.ids["booking"])
+
+    def settle(self, decision):
+        """目前版本另由正式 repository 同意，不經工作台。"""
+        self.shop.settle(decision, "APPROVE_EXCEPTION")
+
     def renew(self, decision):
         """同一筆待決定的內容換成第二版決策，各欄位與第一版相同。"""
         self.shop.redecide(decision)
@@ -399,7 +407,7 @@ class Handler(WSGIRequestHandler):
 
 COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
-            "move", "strip", "finish_refund")
+            "move", "strip", "requote", "settle", "finish_refund")
 
 
 def main():

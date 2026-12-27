@@ -1,4 +1,5 @@
 """必要處理事項的 HTTP 邊界與畫面內容。不連資料庫，寫入結果由 tests/db/full_v1_application/test_decisions_http.py 核對。"""
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -75,15 +76,45 @@ def test_refund_option_text_must_match_what_the_option_does(descriptions, expect
                  plan, digest) is expected
 
 
-def test_view_is_refused_without_any_store_role():
-    """核對途中店內身分已收回。沒有任何角色就不能看，不能退回成「不能決定」的畫面。"""
+@pytest.mark.parametrize("status", ["PENDING", "APPROVED", "REJECTED", "SUPERSEDED"])
+@pytest.mark.parametrize("visible", [True, False], ids=["work-visible", "nothing-visible"])
+def test_view_is_refused_without_any_store_role(status, visible):
+    """核對途中店內身分已收回。資格到期後資料列也一併查不到，兩種情況都是沒有權限。"""
     from services.application import decisions
-    conn = SimpleNamespace(execute=lambda query, args: SimpleNamespace(
-        fetchone=lambda: ("RUNNING",) if "FROM work " in query else None, fetchall=lambda: []))
-    decision = dict(tenant_id="store", id="d-1", status="SUPERSEDED", revision=1, payload_hash="0" * 64, options=[],
+
+    def execute(query, args=None):
+        row = (datetime.now(timezone.utc),) if "clock_timestamp()" in query and not args else (
+            ("RUNNING",) if visible and "FROM work " in query else None)
+        return SimpleNamespace(fetchone=lambda: row, fetchall=lambda: [])
+
+    decision = dict(tenant_id="store", id="d-1", status=status, revision=1, payload_hash="0" * 64, options=[],
                     expires_at="2099-12-20T12:00:00+00:00")
     with pytest.raises(PermissionError):
-        decisions.view(conn, decision, "work-1", lambda matched: {}, lambda: True, "actor-1")
+        decisions.view(SimpleNamespace(execute=execute), decision, "work-1", lambda matched: {}, True, lambda: True, "actor-1")
+
+
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("status,shown_as", [("APPROVED", "APPROVED"), ("REVOKED", "REVOKED"), ("REJECTED", "REJECTED"),
+                                             ("SUPERSEDED", "SUPERSEDED")])
+def test_decided_view_belongs_to_the_original_only_when_bound(status, shown_as, bound):
+    """已處理的決策仍要屬於這份內容，才能顯示它的狀態、選項與決定人。"""
+    from services.application import decisions
+    actor = dict(actor_kind="EMPLOYEE", actor_id="actor-1")
+
+    def execute(query, args):
+        row = (actor, status == "REVOKED") if "approval_record" in query else (
+            (actor,) if "idempotency_key_record" in query else ("RUNNING",))
+        return SimpleNamespace(fetchone=lambda: row, fetchall=lambda: [("MANAGER",)])
+
+    options = [dict(option_id="KEEP_ORIGINAL", description="維持原條件")]
+    decision = dict(tenant_id="store", id="d-1", status="APPROVED" if status == "REVOKED" else status, revision=2,
+                    payload_hash="0" * 64, options=options, selected_option_id="KEEP_ORIGINAL",
+                    expires_at="2099-12-20T12:00:00+00:00")
+    shown = decisions.view(SimpleNamespace(execute=execute), decision, "work-1", lambda matched: dict(matched=matched),
+                           bound, lambda: pytest.fail("已處理的決定不重算內容"), "actor-1")
+    decided_by = None if status == "SUPERSEDED" else "actor-1"
+    assert (shown["matched"], shown["status"], shown["options"], shown["selected_option_id"], shown["decided_by"]) == (
+        (True, shown_as, options, "KEEP_ORIGINAL", decided_by) if bound else (False, "CHANGED", [], None, None))
 
 
 def test_mismatched_refund_does_not_claim_it_can_still_be_decided():

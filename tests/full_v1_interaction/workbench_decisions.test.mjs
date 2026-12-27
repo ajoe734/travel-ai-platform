@@ -197,6 +197,42 @@ test('訂位送出被拒後重讀與從清單重開都是原來那一筆，顯�
   assert.ok(d.html().includes('INVALID_DECISION') && !d.html().includes('證據 w9'));
 });
 
+test('決策已不屬於原內容時，不把它的選項、決定人或下一步顯示成這一筆的決定', async () => {
+  // 選項說明對調的新版另外取得同意。即使回應仍帶著所選的選項，畫面也只說已變更。
+  const [approve, keep] = DECISIONS.p1.options;
+  const d = await openDecisions();
+  await d.open('p1');
+  Object.assign(d.cards.p1, { status: 'CHANGED', selected_option_id: approve.option_id, decided_by: 'staff-1',
+    options: [{ ...approve, description: keep.description }, { ...keep, description: approve.description }] });
+  d.x.click('recheck');
+  await flush();
+  assert.ok(d.html().includes('內容已變更') && d.html().includes('證據 p1'));
+  for (const claim of ['決定內容', '由您決定', '維持原條件', '同意本次例外', '仍須旅客確認']) assert.ok(!d.html().includes(claim), claim);
+  // 有效的已同意、已拒絕與已撤回仍顯示當時的決定。
+  for (const status of ['APPROVED', 'REJECTED', 'REVOKED']) {
+    Object.assign(d.cards.p1, { status, options: DECISIONS.p1.options });
+    d.x.click('recheck');
+    await flush();
+    assert.ok(d.html().includes('決定內容：同意本次例外（由您決定）'), status);
+  }
+});
+
+test('原報價無法核對時送出與重讀都說明原因，不登出，返回後另一筆照常決定', async () => {
+  const d = await openDecisions();
+  await d.open('w9');
+  const refuse = () => json({ code: 'VERSION_CONFLICT', detail: '旅客同意的報價無法核對，須重新報價' }, 409);
+  d.srv.addRoute('/v1/bookings/w9/challenge', refuse);
+  d.srv.addRoute('/v1/bookings/w9/approve', refuse);
+  await d.choose(0);
+  assert.ok(d.html().includes('旅客同意的報價無法核對，須重新報價'));
+  assert.ok(!d.html().includes('id="login-btn"') && !d.html().includes('證據 w9') && !d.html().includes('id="choose-btn"'));
+  d.x.click('back');
+  await flush();
+  await d.open('p1');
+  await d.choose(0);
+  assert.ok(d.html().includes('已同意'));
+});
+
 test('有原報價無法核對時說明筆數，不當成沒有待辦，其他項目照常開啟', async () => {
   const d = await openDecisions();
   const listed = items => json({ view_state: 'READY', items, unavailable: 2 });

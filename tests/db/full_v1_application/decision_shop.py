@@ -2,6 +2,8 @@
 
 資料庫測試與瀏覽器測試主機共用，不含斷言以外的替身。
 """
+from uuid import uuid4
+
 import psycopg
 
 from db.repository import approval_repository, db
@@ -59,6 +61,36 @@ class DecisionShop(Shop):
     def refund_worker(self):
         return refunds.consume(self.url, self.store)
 
+    def settle(self, decision, option):
+        """以正式 repository 處理目前版本，略過應用入口的核對。維持原條件是拒絕，其餘是同意。"""
+        with db.connect(self.url) as conn, self.transaction(conn):
+            d = approval_repository.get_decision_request(conn, tenant_id=self.tenant, decision_id=decision)
+            plan, decided = d["display_payload"], dict(
+                tenant_id=self.tenant, decision_id=decision, reviewed_revision=d["revision"], selected_option_id=option)
+            if option == "KEEP_ORIGINAL":
+                approval_repository.reject_decision(conn, **decided)
+                PostgresAuthorizationRepository(conn, tenant_id=self.tenant, authority=None).put_rejection_reason(
+                    self.tenant, decision, d["revision"], "維持原條件", booking.EMPLOYEE)
+                return
+            now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+            refund = "source" in plan
+            approval_repository.approve_decision(conn, **decided, approval_id=str(uuid4()), approved_by=booking.EMPLOYEE,
+                verified_actor_ref=booking.VERIFIED, approved_payload=plan, payload_hash=d["payload_hash"], approved_at=now,
+                policy_version=plan["source"]["policy_version"] if refund else plan["service_or_policy_version"],
+                scope_manifest=[{"item_id": plan["source"]["item"]}] if refund else plan["manifest_items"],
+                expires_at=plan["source"]["expires_at"] if refund else plan["expires_at"])
+
+    def quote(self, work):
+        """旅客同意的報價決策識別與第一版內容。"""
+        found, = self.rows("""SELECT id::text,display_payload FROM decision_request WHERE tenant_id=%s
+            AND work_id::text=%s AND decision_type='BOOKING_QUOTE_APPROVAL' AND revision=1""", work)
+        return found
+
+    def requote(self, work, change="amount"):
+        """旅客同意後，報價決策本身換成第二版。內容有變時一併重算雜湊。"""
+        decision, shown = self.quote(work)
+        self.redecide(decision, **quote_version(self, shown, change))
+
     def forge(self, query, *args):
         """以管理連線改寫不可變紀錄，只用來模擬時間經過或權限異動。"""
         with psycopg.connect(**self.admin) as conn:
@@ -93,12 +125,19 @@ class DecisionShop(Shop):
     def leave(self):
         self.forge("UPDATE store_membership SET revoked_at=clock_timestamp() WHERE tenant_id=%s", self.tenant)
 
-    def facts(self):
-        """以管理連線直接查表的決定、批准、執行任務與退款。據點撤權後仍可核對。"""
-        def rows(query):
-            with psycopg.connect(**self.admin) as conn:
-                return conn.execute(query, (self.tenant,)).fetchall()
+    def audit(self, query, *args):
+        """以管理連線查表。據點撤權後仍可核對。"""
+        with psycopg.connect(**self.admin) as conn:
+            return conn.execute(query, (self.tenant, *args)).fetchall()
 
+    def confirmations(self):
+        """已發出與已使用的確認筆數。"""
+        return self.audit("""SELECT operation,count(*) FROM idempotency_key_record WHERE tenant_id=%s
+            AND operation IN ('authorization.nonce','authorization.confirmed') GROUP BY 1 ORDER BY 1""")
+
+    def facts(self):
+        """直接查表的決定、批准、執行任務與退款。"""
+        rows = self.audit
         return dict(
             decisions=[list(r) for r in rows("""SELECT d.id::text,d.decision_type,d.status,d.selected_option_id
                 FROM decision_request d WHERE d.tenant_id=%s
@@ -110,6 +149,20 @@ class DecisionShop(Shop):
             tasks=rows("""SELECT count(*) FROM execution_task WHERE tenant_id=%s
                 AND operation='booking.create'""")[0][0],
             refunds=[r[0] for r in rows("SELECT state FROM refund WHERE tenant_id=%s ORDER BY id")])
+
+
+def quote_version(shop, shown, change):
+    """報價決策的第二版。amount 把兩人改成一人，單價不變。"""
+    if change == "same":
+        return {}
+    if change == "type":
+        return dict(decision_type="AUTHORITY_GRANT")
+    changed = dict(content=lambda: dict(difference="1"), work=lambda: dict(shown, work_id=shop.store["work"]),
+        subject=lambda: dict(shown, subject=dict(shown["subject"], actor_id=str(uuid4()))),
+        amount=lambda: dict(shown, party_size=1, total_amount_minor_units=shown["quote"]["unit_price_minor_units"],
+            quote=dict(shown["quote"], party_size=1, units=1,
+                       total_amount_minor_units=shown["quote"]["unit_price_minor_units"])))[change]()
+    return dict(display_payload=changed, payload_hash=payload_hash(changed))
 
 
 def second_version(shop, decision, change):

@@ -914,8 +914,21 @@ test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒�
     expect(only(reader.posts('decide')).status).toBe(409);
     expect(await swapped.facts()).toEqual(recorded);
     expect(await decisionFacts(swapped, 'refund')).toEqual(undecided);
-    // 訂位的新版換到同案另一個工作，或缺少原因所依據的內容。舊畫面送出後重讀，以及從清單重開，都仍是原來那一筆。
-    for (const change of ['move', 'strip']) {
+    // 這個新版另外取得同意。畫面不得把它的選項、決定人或下一步當成原試算的決定。
+    await swapped.send('settle', { decision: swapped.refund });
+    // 重讀前後的狀態文字相同，先標記舊標題，確定畫面已換過才核對。
+    await reader.page.locator('#decision-heading').evaluate(el => { el.dataset.old = '1'; });
+    await reader.page.click('#decision-refresh-btn');
+    await expect(reader.page.locator('#decision-heading:not([data-old])')).toBeVisible();
+    await expect(reader.page.locator('#decision-status')).toContainText('內容已變更');
+    for (const claim of ['決定內容', '由您決定', '退款仍須旅客確認', '同意本次例外', '維持原條件']) {
+      await expect(app(reader.page), claim).not.toContainText(claim);
+    }
+    expect(await swapped.send('finish_refund')).toBe(409);
+    expect((await swapped.facts()).refunds).toEqual([]);
+    // 訂位的新版換到同案另一個工作，或缺少原因所依據的內容，或旅客同意的報價本身換版且金額不同。
+    // 舊畫面送出後重讀，以及從清單重開，都仍是原來那一筆。
+    for (const change of ['move', 'strip', 'requote']) {
       const { host: moved, user: clerk } = await decisions({ open, signIn });
       const { page } = clerk;
       await openDecision(clerk, moved, 'booking');
@@ -934,6 +947,7 @@ test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒�
         }
         await expect(page.locator('#decision-status'), change).toContainText('內容已變更');
         await expect(app(page), change).toContainText(moved.booking);
+        await expect(app(page), change).toContainText('3600 TWD');
         await expect(page.locator('#decision-panel, #choose-btn'), change).toHaveCount(0);
       }
       expect(only(clerk.posts('approve')).status, change).toBe(409);
