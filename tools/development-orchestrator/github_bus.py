@@ -1093,6 +1093,29 @@ def action_run_id(check: dict[str, Any]) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _non_full_run(run: dict[str, Any]) -> str:
+    """兩個既有流程的快速檢查與無關標籤，仍須納入 PR 整體結果。"""
+    head_sha = run.get("head_sha")
+    if run.get("event") == "pull_request" and isinstance(head_sha, str) and head_sha:
+        for kind in ("pr-fast", "pr-label-only"):
+            if run.get("display_title") == f"{kind} {head_sha}" and any(
+                run.get("path") == item["path"] and run.get("name") == item["workflow"]
+                for item in DEFAULT_FULL_CI_GATE["workflows"]
+            ):
+                return kind
+    return ""
+
+
+def _run_context(run: dict[str, Any], prs: list[dict[str, Any]]) -> tuple[Any, ...]:
+    return (
+        run.get("workflow_id"),
+        run.get("event"),
+        run.get("head_branch"),
+        tuple(sorted(pr["number"] for pr in prs)),
+        _non_full_run(run),
+    )
+
+
 def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list[dict[str, Any]]]:
     """Discard an older run only with matching head and workflow context."""
     checks = observation.get("statusCheckRollup") or []
@@ -1125,7 +1148,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
             raise ValueError("Incomplete workflow context")
         if any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
             raise ValueError("Incomplete pull-request context")
-        context = (run["workflow_id"], run["event"], run["head_branch"], tuple(sorted(pr["number"] for pr in prs)))
+        context = _run_context(run, prs)
         contexts[run_id] = context
         previous = latest.get(context)
         if previous is None or (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
@@ -1141,7 +1164,7 @@ def latest_workflow_checks(observation: dict[str, Any]) -> tuple[list[Any], list
         created = _parse_iso(run.get("created_at"))
         if not created or not isinstance(prs, list) or any(not isinstance(pr, dict) or not isinstance(pr.get("number"), int) for pr in prs):
             raise ValueError("Incomplete newer workflow context")
-        context = (run.get("workflow_id"), run.get("event"), run.get("head_branch"), tuple(sorted(pr["number"] for pr in prs)))
+        context = _run_context(run, prs)
         previous = latest.get(context)
         if previous is not None and (created, run_id) > (_parse_iso(previous["created_at"]), previous["id"]):
             latest[context] = run
@@ -1642,7 +1665,8 @@ def evaluate_full_ci_gate(
 
         matching_runs: list[dict[str, Any]] = []
         for run in runs_by_id.values():
-            if not _workflow_matches_spec(run, spec):
+            # 快速檢查不能證明完整檢查已觸發，也不可取代同版的正式 DB / 瀏覽器結果。
+            if not _workflow_matches_spec(run, spec) or _non_full_run(run):
                 continue
             if run.get("head_sha") != candidate_sha:
                 continue
