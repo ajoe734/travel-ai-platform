@@ -2981,7 +2981,9 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
                 include_wb=True, changed_files=["services/api/main.py"], headRefOid=sha,
                 rv_run_updates={"head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}",
                                 "status": "in_progress", "conclusion": None},
-                wb_run_updates={"head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}"},
+                wb_run_updates={"head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}",
+                                "conclusion": "cancelled"},
+                job_overrides={job: {"conclusion": "CANCELLED"} for job in self.WB_JOBS},
             )
             observation = cancelled
             merges: list[str] = []
@@ -3118,13 +3120,33 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             ):
                 result = run_task_board_command(config, command, args, environ={"AI_NAME": actor, **env})
                 self.assertTrue(result.ok, result.error)
+            cancelled = self._full_obs(
+                include_wb=True, changed_files=["services/api/main.py"], headRefOid=sha,
+                rv_run_updates={
+                    "head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}",
+                    "conclusion": "cancelled",
+                },
+                wb_run_updates={
+                    "head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}",
+                    "conclusion": "cancelled",
+                },
+                job_overrides={
+                    job: {"conclusion": "CANCELLED"}
+                    for job in (*self.RV_JOBS, *self.WB_JOBS)
+                },
+            )
+            cancelled["url"] = pr_url
             dirty = self._full_obs(headRefOid=sha, mergeStateStatus="DIRTY")
             dirty["url"] = pr_url
             with (
                 mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
-                mock.patch.object(github_bus, "candidate_pr_observation", return_value=dirty),
+                mock.patch.object(github_bus, "candidate_pr_observation", side_effect=(cancelled, dirty)),
             ):
                 state = github_bus.load_bus_state(config)
+                self.assertTrue(github_bus.reconcile_candidate_lifecycle(config, state, github_bus.load_status(config), self.REPO))
+                cancelled_task = json.loads(board_path.read_text())["tasks"][0]
+                self.assertEqual((cancelled_task["status"], cancelled_task["ci_status"]), ("in_progress", "failure"))
+                self.assertIsNotNone(cancelled_task["candidate_review_handoff"])
                 self.assertTrue(github_bus.reconcile_candidate_lifecycle(config, state, github_bus.load_status(config), self.REPO))
             task = json.loads(board_path.read_text())["tasks"][0]
             self.assertEqual((task["status"], task["ci_status"]), ("in_progress", "merge_conflict"))

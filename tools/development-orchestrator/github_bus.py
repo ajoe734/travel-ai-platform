@@ -3241,10 +3241,10 @@ def reconcile_candidate_lifecycle(
                 (
                     task.get("status") == "integrating"
                     and task.get("reviewed_sha") == candidate_sha
-                    and ci_status not in {"merge_conflict", "closed"}
                 )
                 or retrying_cancelled_full_ci
             )
+            and ci_status not in {"merge_conflict", "closed"}
             and str(observation.get("state") or "").upper() == "OPEN"
         ):
             gate = evaluate_full_ci_gate(
@@ -3259,8 +3259,14 @@ def reconcile_candidate_lifecycle(
             # retains the prior benign evidence.  Intermediate polls must not
             # replace it: doing so would make the eventual all-green poll look
             # like an ordinary failed candidate and permanently lose recovery.
+            has_real_failure = any(
+                isinstance(item, dict)
+                and item.get("required")
+                and item.get("status") == "failure"
+                for item in (gate.get("workflows") or ())
+            )
             retain_retry_snapshot = retrying_cancelled_full_ci and not (
-                gate["satisfied"] or gate["failed"]
+                gate["satisfied"] or has_real_failure
             )
             observed_changed = False
             if not retain_retry_snapshot:
@@ -3276,6 +3282,15 @@ def reconcile_candidate_lifecycle(
                     gate=gate,
                     sync_trigger=True,
                 )
+            # A cancelled/timeout retry must remain an owner-side failure
+            # until the replacement observation is entirely green.  In
+            # particular, a rollup can still report a cancelled sibling while
+            # another required workflow is running; that is not a fresh real
+            # failure and must neither replace the retained snapshot nor
+            # update unpassable state.
+            if retrying_cancelled_full_ci and not gate["satisfied"]:
+                changed = changed or observed_changed
+                continue
             trigger_entry = entry.get("full_ci_trigger") or {}
             operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
             unpassable_changed = False
@@ -3336,13 +3351,6 @@ def reconcile_candidate_lifecycle(
             changed = changed or unpassable_changed or observed_changed
             if gate.get("ci_run_url"):
                 ci_run_url = gate["ci_run_url"]
-            # A retryable cancelled/timeout failure may become integrating
-            # only after the new observation proves every required workflow
-            # and job succeeded.  Lookup errors, missing jobs, active runs,
-            # skips, and fresh failures must leave the owner's failed state
-            # intact rather than letting reconcile-candidate promote it.
-            if retrying_cancelled_full_ci and not gate["satisfied"]:
-                continue
         if task.get("status") == "in_progress" and ci_status == "failure":
             # Still failed, whichever run says so: there is no transition to
             # make, and a transaction would overwrite the owner's progress.
