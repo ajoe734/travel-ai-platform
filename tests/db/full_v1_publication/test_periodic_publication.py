@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from unittest.mock import Mock
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -286,6 +287,12 @@ class ImmediateChannel(Channel):
         return self.read_channel(tenant, channel, external, now)
 
 
+class ReconcileOnlyChannel(Channel):
+    """允許 Work 恢復後首次以原鍵查回，因為此前可能尚未寫入。"""
+    def lookup_publication(self, tenant, key, now):
+        return self.reconcile(tenant, key, None, now)
+
+
 @pytest.mark.parametrize("stage, expected_action", [
     ("NOT_STARTED", "DISPATCH"), ("LIVE", "CHECK"), ("UNKNOWN", "RECONCILE"),
 ])
@@ -328,6 +335,7 @@ def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_a
     if stage != "NOT_STARTED":
         run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
         make_due(session, scope, tenant, task_id, datetime.now(timezone.utc))
+    calls_before_conflict = list(channel.calls)
 
     def snapshot():
         with session.command(scope) as ctx:
@@ -347,6 +355,8 @@ def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_a
                      "cross_tenant": {"tenant_id": str(uuid4()), "id": work},
                      "wrong_id": {"tenant_id": store["store"], "id": str(uuid4())}}[invalid_kind])
     monkeypatch.setattr(publication_schedule.works, "get_work", lambda *_args, **_kwargs: invalid_work)
+    # 注入位置在正式 load→current_work；它必須在 next_action 前拒絕。
+    # 預期動作以注入前的正式列狀態記錄，而非讓 mock 掩蓋拒絕邊界。
     formal_action = publication_worker.next_action
     action = Mock(wraps=formal_action)
     monkeypatch.setattr(publication_worker, "next_action", action)
@@ -354,19 +364,21 @@ def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_a
     with pytest.raises(PublicationError, match="SCHEDULE_CONFLICT"):
         run_due(session, scope, work, resolver, authorize=lambda *_: True)
     assert snapshot() == before
-    assert action.call_count == 1 and formal_action(*action.call_args.args) == expected_action
+    action.assert_not_called()
     resolver.assert_not_called()
-    assert not channel.calls
+    assert channel.calls == calls_before_conflict
 
     monkeypatch.setattr(publication_schedule.works, "get_work", original_get_work)
     resumed = run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
     assert resumed["items"][0]["task_id"] == task_id
+    action.assert_called_once()
+    assert formal_action(*action.call_args.args) == expected_action
     if stage == "NOT_STARTED":
-        assert channel.calls == [("write", business_key)]
+        assert channel.calls == calls_before_conflict + [("write", business_key)]
     elif stage == "LIVE":
-        assert channel.calls == [("write", business_key)]
+        assert channel.calls == calls_before_conflict
     else:
-        assert channel.calls == [("write", business_key), ("read", business_key)]
+        assert channel.calls == calls_before_conflict + [("read", business_key)]
 
 
 @pytest.mark.parametrize("injection", ["after_claim", "after_reply"])
@@ -378,7 +390,7 @@ def test_post_claim_work_conflict_commits_lease_release_without_mutating_publica
     with session.command(scope) as ctx:
         source = put(ctx, store, [fact("舊版", service=service_id, channel="OTA", predicate="description",
             valid_from=now-timedelta(days=1), valid_to=now+timedelta(days=1))], kind="SYSTEM")
-        channel = Channel(MockAccount(tenant, account, now.isoformat(), environment="test"), "ok", source)
+        channel = ReconcileOnlyChannel(MockAccount(tenant, account, now.isoformat(), environment="test"), "ok", source)
         for operation in ("publication.update", "publication.read"):
             full_v1.record_capability(ctx.conn, tenant_id=tenant, descriptor=channel.describe_capability(operation),
                                       contract_version="v1")
@@ -408,7 +420,7 @@ def test_post_claim_work_conflict_commits_lease_release_without_mutating_publica
         "SELECT work_id,sequence,event_type,payload FROM work_event WHERE tenant_id=%s ORDER BY work_id,sequence",
         "SELECT id,aggregate_type,aggregate_id,sequence,event_type,payload FROM outbox_event WHERE tenant_id=%s ORDER BY id",
     )
-    phase, expected = {"missing": False}, []
+    phase, expected = {"missing": False, "injected": False}, []
     original_get_work, original_record = publication_schedule.works.get_work, tasks.record_attempt
 
     def get_work(conn, *, tenant_id, work_id):
@@ -419,8 +431,9 @@ def test_post_claim_work_conflict_commits_lease_release_without_mutating_publica
     def record_attempt(conn, **kwargs):
         result = original_record(conn, **kwargs)
         expected[:] = [tuple(conn.execute(query, (tenant,)).fetchall()) for query in tables]
-        if injection == "after_claim":
+        if injection == "after_claim" and not phase["injected"]:
             phase["missing"] = True
+            phase["injected"] = True
         return result
 
     monkeypatch.setattr(publication_schedule.works, "get_work", get_work)

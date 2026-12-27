@@ -99,6 +99,31 @@ def test_register_replay_rejects_existing_task_with_different_original_work(monk
         schedule.register(ctx, "publication")
 
 
+@pytest.mark.parametrize("actual_work", [None, {"tenant_id": "other", "id": "work"},
+                                             {"tenant_id": "tenant", "id": "other"}])
+def test_register_replay_rejects_correct_existing_task_when_original_work_no_longer_matches(monkeypatch, actual_work):
+    """既存 task 本身正確時，仍重新核對 repository 讀出的原 Work。"""
+    ctx = SimpleNamespace(conn=Mock(), tenant="tenant", require=Mock())
+    row = {"id": "publication", "service_id": "service", "business_key": "publication:work:ota", "channel": "OTA",
+           "connector_account_id": "account", "environment": "MOCK", "desired_version": 2,
+           "content": {"publication_sources": {"work_id": "work"}, "eng11_proposal": {"asset_uses": []},
+                       "channel_changes": {"OTA": {"account": "account", "environment": "MOCK",
+                           "external_ref": "source", "if_match": "1", "contract_version": "v1",
+                           "api_product_version": "mock-v1", "patch": {"description": "新版"},
+                           "mode": "UPDATE", "notify": "SUMMARY", "interval_seconds": 60,
+                           "due_at": "2000-01-01T00:00:00+00:00",
+                           "expires_at": "2999-01-01T00:00:00+00:00"}}}}
+    monkeypatch.setattr(schedule.repo, "get_publication_service_version", Mock(return_value=row))
+    monkeypatch.setattr(schedule.works, "get_work", Mock(return_value=actual_work))
+    lookup = Mock(return_value={"id": "original-task", "work_id": "work",
+                                "request_hash": schedule.payload_hash(schedule.target(row))})
+    monkeypatch.setattr(schedule.tasks, "get_execution_task_by_business_key", lookup)
+
+    with pytest.raises(worker.PublicationError, match="SCHEDULE_CONFLICT"):
+        schedule.register(ctx, "publication")
+    lookup.assert_not_called()
+
+
 @pytest.mark.parametrize(("status", "expected"), [
     ("NOT_STARTED", "DISPATCH"), ("LIVE", "CHECK"), ("UNKNOWN", "RECONCILE"),
 ])
@@ -114,13 +139,14 @@ def test_claim_uses_formal_action_then_rejects_invalid_original_work(monkeypatch
     row = {"id": "publication", "status": status, "revision": 1, "channel": "OTA",
            "connector_account_id": "account", "environment": "MOCK", "failure_reason": None}
     connector = SimpleNamespace(account=SimpleNamespace(tenant_id="tenant"), ensure_capability=Mock())
-    authorize, events, advanced = Mock(return_value=True), Mock(), Mock()
+    authorize, events, advanced, observations = Mock(return_value=True), Mock(), Mock(), Mock()
     monkeypatch.setattr(worker, "load", lambda *_: (task, row, "ACTIVE", "SENT", now, now))
     action = Mock(wraps=next_action)
     monkeypatch.setattr(worker, "next_action", action)
     monkeypatch.setattr(worker.works, "get_work", Mock(return_value=work))
     monkeypatch.setattr(worker, "event", events)
     monkeypatch.setattr(worker.repo, "advance_schedule", advanced)
+    monkeypatch.setattr(worker.repo, "observe_publication", observations)
 
     with pytest.raises(worker.PublicationError, match="SCHEDULE_CONFLICT"):
         worker._claim(ctx, "task", connector, authorize)
@@ -129,6 +155,7 @@ def test_claim_uses_formal_action_then_rejects_invalid_original_work(monkeypatch
     authorize.assert_not_called()
     events.assert_not_called()
     advanced.assert_not_called()
+    observations.assert_not_called()
     action.assert_called_once()
     assert next_action(*action.call_args.args) == expected
 
