@@ -24,7 +24,7 @@
 | 本卡驗收 | 正式位置與本輪證據 | 結果與限制 |
 | --- | --- | --- |
 | 延長、停止、過期序號、錯誤關聯、未授權與停止零計算 | `InsightService.control_observation`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元測試保留原 decision／baseline，STOP 在呼叫來源前返回；DB 綁定、獨立連線競爭及 rollback 已加入，需同 SHA hosted PostgreSQL 執行。 |
-| 不等長比較與既有改善回歸 | `build_effect_review`、`test_planning_and_review.py` | 延長結果標示 `period_length_changed` 並回傳空 delta；`pytest tests/full_v1/improvement tests/insight_service_test.py -q` 為 523 passed。 |
+| 不等長比較與既有改善回歸 | `build_effect_review`、`test_planning_and_review.py` | 延長結果標示 `period_length_changed` 並回傳空 delta；本候選以 Python 3.12 / pytest 8.3.4 重跑 `pytest tests/full_v1/improvement tests/insight_service_test.py -q` 為 532 passed。 |
 | 回傳列、重播、歷史讀回與不改寫既有資料 | `insight_repository._insert_one`、`test_observed_fact_source.py`、`test_observation_binding.py` | INSERT 未取回資料列即拒絕；控制只追加 discussion，既有 Work／decision 不更新。正式 PG 結果待同 SHA hosted CI，未列作本機已通過。 |
 
 草稿取捨：比對 `e9a67d8c` 時採其延長／STOP 的領域行為與拒絕案例，不採其 application/store 寫入點，避免越過本卡 write scope 並維持工作台接入由母卡處理；`c2b40f70` 的回傳列檢核已由既有 `_insert_one`／來源測試覆蓋，其餘寫入點不需要；`94c00df1` 是觀測時間挑選的獨立修訂，未納入本控制契約，避免無關行為改動。
