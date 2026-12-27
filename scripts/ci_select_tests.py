@@ -116,6 +116,10 @@ RUNTIME_LISTINGS = {
     ("scripts/ragflow_live_measurement.py", "self.root"),  # State 的執行期狀態目錄
     ("scripts/ragflow_live_measurement.py", "state.evidence"),
 }
+# 逐一讀過原始碼、確認傳給外部程式前已限定為固定選項的參數，不可能是檔案位置。
+LIMITED_ARGUMENTS = {
+    ("scripts/run_full_v1.py", "cfg['store']"),  # phone_acceptance_configuration 以 require 限定為 north 或 south
+}
 SCRIPT_SUFFIXES = (".mjs", ".cjs", ".js", ".html", ".sh")
 # 逐一讀過原始碼、確認只把 .py 當文字解析而不執行的引用，不再追該檔的 import。它本身有變更時照選。
 TEXT_ONLY = {
@@ -387,6 +391,9 @@ class Module:
             return format(convert(known(node.value)), known(node.format_spec) if node.format_spec else "")
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             return -known(node.operand)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            left, right = known(node.left), known(node.right)
+            return left * right if isinstance(left, str) and isinstance(right, int) and right < 1000 else None
         if isinstance(node, ast.BinOp):
             return OPERATORS[type(node.op)](known(node.left), known(node.right))
         if isinstance(node, ast.Subscript):
@@ -1270,8 +1277,7 @@ class Trace:
             return self._cut(self.origin(flow, node.value))
         bound = flow.scopes[node].find(getattr(node.value, "id", None)) or () if node in flow.scopes else ()
         preset = self.named("defaults", node.attr)
-        if node.attr in ("parent", "parents", "stdout", "stderr") or any(
-                isinstance(item, ast.Call) and called(item) in ("parse_args", "parse_known_args") for item in bound):
+        if node.attr in ("parent", "parents", "stdout", "stderr") or self._parsed(flow, node.value):
             return self.merge([self.origin(flow, node.value), *(self.origin(*item) for item in preset)])
         found = list(self.named("values", node.attr))
         if any(isinstance(item, Imported) for item in bound):
@@ -1282,6 +1288,25 @@ class Trace:
         for _, name, index in self.fields(node.attr):
             found += [(other, call.args[index]) for other, call in self.named("calls", name) if len(call.args) > index]
         return self.merge([self.origin(*item) for item in found or [(flow, node.value), *preset]])
+
+    def _parsed(self, flow, node, depth=4):
+        """是否為 argparse 的結果，可以經由參數傳給別的函式。它的屬性只來自命令列與預設值，和別的物件同名的屬性無關。"""
+        if isinstance(node, ast.Call):
+            return called(node) in ("parse_args", "parse_known_args")
+        found = flow.scopes[node].find(node.id) if isinstance(node, ast.Name) and depth else None
+        for item in found or ():
+            if isinstance(item, Param):
+                function, name = item
+                names = [arg.arg for arg in function.args.args]
+                calls = [(other, call) for other, call in self.named("calls", flow.keys[function])
+                         if self._reaches(other, call.func, flow, function) and fits(call, function)]
+                if name not in names or not calls or not all(
+                        self._parsed(other, value, depth - 1) for other, call in calls
+                        for value in call.args[names.index(name):names.index(name) + 1] or [None]):
+                    return False
+            elif not self._parsed(flow, item, depth - 1):
+                return False
+        return bool(found)
 
     def fields(self, name):
         """有這個欄位的類別，以及它是第幾個欄位。"""
@@ -1458,6 +1483,8 @@ class Trace:
             return None
         script = python
         for before, word, leaf in zip(["", *words], words, leaves):
+            if (module.path, ast.unparse(leaf)) in LIMITED_ARGUMENTS:
+                continue
             state = self.origin(flow, leaf)
             if re.fullmatch(f"{CODE}|{SWITCH}", before or ""):  # 由 Module._switch 判斷
                 script = False
