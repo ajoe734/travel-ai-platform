@@ -16,6 +16,7 @@ import pytest
 
 from tests.full_v1.authorization.memory import InMemoryAuthorizationRepository
 from services.authorization.errors import AuthorizationError
+from services.authorization.schema_validation import ContractShapeError
 from services.authorization.service import AuthorizationService
 
 TENANT_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -221,6 +222,7 @@ def _issue_for_work(
     amount_minor: str = "80",
     now: str = "2026-12-01T01:00:00Z",
     expires_at: str = "2027-01-01T00:00:00Z",
+    auth_expiry: str | None = None,
 ) -> dict[str, Any] | None:
     payload = _make_rule_payload(
         work_id=work_id,
@@ -232,15 +234,18 @@ def _issue_for_work(
     )
     authority.current_payload = payload
     authority.current_payloads[(work_id, root_key)] = deepcopy(payload)
-    return svc.try_issue_policy_covered_authorization(
-        tenant_id=TENANT_A,
-        work_id=_ref(TENANT_A, work_id),
-        root_business_key=root_key,
-        capabilities=[operation],
-        manifest=payload["manifest_items"],
-        issued_at=now,
-        now=now,
-    )
+    issue_kwargs: dict[str, Any] = {
+        "tenant_id": TENANT_A,
+        "work_id": _ref(TENANT_A, work_id),
+        "root_business_key": root_key,
+        "capabilities": [operation],
+        "manifest": payload["manifest_items"],
+        "issued_at": now,
+        "now": now,
+    }
+    if auth_expiry is not None:
+        issue_kwargs["expiry"] = auth_expiry
+    return svc.try_issue_policy_covered_authorization(**issue_kwargs)
 
 
 def test_list_and_get_standing_rules_return_all_fields_and_separate_statuses():
@@ -1068,3 +1073,146 @@ def test_scheduled_future_revocation_disclosed_in_read_and_preview():
     assert after["status"] == "REVOKED"
     assert after["revocation"]["id"] == rev["revocation"]["id"]
     assert after["scheduled_revocation"] is None
+
+
+def test_preview_marks_expired_undispatched_authorizations_consistently():
+    svc, _repo, authority = _new_env()
+    _d1, rule_1 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=5)
+    auth_expired = _issue_for_work(
+        svc, authority, work_id=WORK_1, root_key="refund:exp-undisp",
+        auth_expiry="2026-12-01T01:30:00Z",
+    )
+    auth_valid = _issue_for_work(
+        svc, authority, work_id=WORK_2, root_key="refund:valid-undisp",
+        auth_expiry="2026-12-01T05:00:00Z",
+    )
+    auth_dispatched = _issue_for_work(
+        svc, authority, work_id=WORK_3, root_key="refund:exp-disp",
+        auth_expiry="2026-12-01T01:30:00Z",
+    )
+    assert auth_expired is not None and auth_valid is not None and auth_dispatched is not None
+    for auth, root_key in (
+        (auth_expired, "refund:exp-undisp"),
+        (auth_valid, "refund:valid-undisp"),
+        (auth_dispatched, "refund:exp-disp"),
+    ):
+        svc.consume_authorization_use(
+            tenant_id=TENANT_A,
+            authorization_id=auth["id"],
+            root_task_id=_ref(TENANT_A, _uid()),
+            root_business_key=root_key,
+            request_hash="f" * 64,
+            used_at="2026-12-01T01:05:00Z",
+            now="2026-12-01T01:05:00Z",
+        )
+    svc.mark_dispatched(
+        tenant_id=TENANT_A, authorization_id=auth_dispatched["id"], now="2026-12-01T01:10:00Z"
+    )
+
+    def _outcomes(res: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+        return (
+            {a["authorization_id"]: a["outcome"] for a in res["not_yet_dispatched_authorizations"]},
+            {a["authorization_id"]: a["outcome"] for a in res["dispatched_authorizations"]},
+        )
+
+    # Check both exact boundary (01:30) and strictly after (03:00)
+    for check_now in ("2026-12-01T01:30:00Z", "2026-12-01T03:00:00Z"):
+        p_create = svc.preview_standing_rule_impact(
+            tenant_id=TENANT_A, action="CREATE",
+            candidate_payload=_make_rule_payload(policy_version="returns-v1"),
+            actor=EMP_1, now=check_now,
+        )
+        undisp, disp = _outcomes(p_create)
+        assert undisp == {
+            auth_expired["id"]: "AUTHORIZATION_EXPIRED",
+            auth_valid["id"]: "NOT_YET_DISPATCHED_BLOCKED_BY_CONFLICT",
+        }
+        assert disp == {auth_dispatched["id"]: "DISPATCHED_PROCEEDS_TO_RECONCILIATION"}
+
+        for action in ("PAUSE", "REVOKE"):
+            p_self = svc.preview_standing_rule_impact(
+                tenant_id=TENANT_A, action=action, approval_id=rule_1["id"],
+                actor=EMP_1, now=check_now,
+            )
+            undisp, disp = _outcomes(p_self)
+            assert undisp == {
+                auth_expired["id"]: "AUTHORIZATION_EXPIRED",
+                auth_valid["id"]: "NOT_YET_DISPATCHED_BLOCKED",
+            }
+            assert disp == {auth_dispatched["id"]: "DISPATCHED_PROCEEDS_TO_RECONCILIATION"}
+
+    _d2, rule_2 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    for action in ("PAUSE", "REVOKE"):
+        p_peer = svc.preview_standing_rule_impact(
+            tenant_id=TENANT_A, action=action, approval_id=rule_2["id"],
+            actor=EMP_1, now="2026-12-01T03:00:00Z",
+        )
+        undisp, disp = _outcomes(p_peer)
+        assert undisp == {
+            auth_expired["id"]: "AUTHORIZATION_EXPIRED",
+            auth_valid["id"]: "NOT_YET_DISPATCHED_UNBLOCKED",
+        }
+        assert disp == {auth_dispatched["id"]: "DISPATCHED_PROCEEDS_TO_RECONCILIATION"}
+
+    # Actual pause of rule_2 confirms expired auth fails with AUTHORIZATION_STALE while valid succeeds
+    svc.pause_standing_rule(
+        tenant_id=TENANT_A, approval_id=rule_2["id"], paused_by=EMP_1,
+        reason="解衝突驗證過期授權", expected_sequence=0, idempotency_key="p-exp-r2",
+        now="2026-12-01T03:00:00Z",
+    )
+    with pytest.raises(AuthorizationError) as exc:
+        svc.mark_dispatched(
+            tenant_id=TENANT_A, authorization_id=auth_expired["id"], now="2026-12-01T03:00:00Z"
+        )
+    assert exc.value.code == "AUTHORIZATION_STALE"
+    svc.precheck_before_dispatch(
+        tenant_id=TENANT_A, authorization_id=auth_valid["id"], now="2026-12-01T03:00:00Z"
+    )
+
+    # RESUME preview of rule_1 without conflict
+    svc.pause_standing_rule(
+        tenant_id=TENANT_A, approval_id=rule_1["id"], paused_by=EMP_1,
+        reason="暫停規則1", expected_sequence=0, idempotency_key="p-exp-r1",
+        now="2026-12-01T03:05:00Z",
+    )
+    p_resume = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="RESUME", approval_id=rule_1["id"],
+        expected_policy_version="returns-v1", actor=EMP_1, now="2026-12-01T03:10:00Z",
+    )
+    undisp, disp = _outcomes(p_resume)
+    assert undisp == {
+        auth_expired["id"]: "AUTHORIZATION_EXPIRED",
+        auth_valid["id"]: "ELIGIBLE_ON_RESUME",
+    }
+    assert disp == {auth_dispatched["id"]: "DISPATCHED_PROCEEDS_TO_RECONCILIATION"}
+
+    # RESUME preview of rule_1 when a conflicting rule_3 is active (including peer's expired auth)
+    _d3, _rule_3 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    p_resume_conflict = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="RESUME", approval_id=rule_1["id"],
+        expected_policy_version="returns-v1", actor=EMP_1, now="2026-12-01T03:10:00Z",
+    )
+    undisp, disp = _outcomes(p_resume_conflict)
+    assert undisp == {
+        auth_expired["id"]: "AUTHORIZATION_EXPIRED",
+        auth_valid["id"]: "REMAINS_BLOCKED_BY_CONFLICT",
+    }
+    assert disp == {auth_dispatched["id"]: "DISPATCHED_PROCEEDS_TO_RECONCILIATION"}
+
+
+def test_create_preview_validates_decision_request_schema():
+    svc, _repo, _authority = _new_env()
+    base = _make_rule_payload(policy_version="returns-v1")
+    for mut in (
+        lambda p: p.__setitem__("work_id", "work-1"),
+        lambda p: p.__setitem__("work_id", {"tenant_id": TENANT_A, "id": "not-a-uuid"}),
+        lambda p: p.__setitem__("target_revision", None),
+        lambda p: p.__setitem__("target_revision", 0),
+    ):
+        cand = deepcopy(base)
+        mut(cand)
+        with pytest.raises(ContractShapeError):
+            svc.preview_standing_rule_impact(
+                tenant_id=TENANT_A, action="CREATE", candidate_payload=cand,
+                actor=EMP_1, now="2026-12-01T01:10:00Z",
+            )

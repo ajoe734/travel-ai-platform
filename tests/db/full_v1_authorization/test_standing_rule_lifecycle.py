@@ -16,6 +16,7 @@ from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import AuthorizationError
 from services.authorization.policy import target_hash
 from services.authorization.repository import PostgresAuthorizationRepository, ref
+from services.authorization.schema_validation import ContractShapeError
 from services.authorization.service import AuthorizationService
 
 
@@ -31,6 +32,8 @@ class Sources:
         self.controllers = {employee["actor_id"]}
         self.retained = {employee["actor_id"]}
         self.evidence = None
+        self.evidences: dict[str, dict] = {}
+        self._evidence_seq = 0
         self.payload = None
         self.current_payloads: dict[tuple[str, str], dict] = {}
 
@@ -52,7 +55,12 @@ class Sources:
         return deepcopy(self.current_payloads.get((work_id, root), self.payload))
 
     def confirmation(self, tenant, evidence_ref):
-        return self.evidence if evidence_ref == "trusted:1" else None
+        ev = self.evidences.get(evidence_ref)
+        if ev is not None:
+            return deepcopy(ev)
+        if self.evidence is not None and evidence_ref == self.evidence.get("evidence_ref"):
+            return deepcopy(self.evidence)
+        return None
 
 
 @pytest.fixture
@@ -116,6 +124,8 @@ def pg_env(conn, tenant_a, case_factory, work_factory):
         "readback_hash": target_hash(p),
         "utterance_ref": "protected:1",
     }
+    src.evidences["trusted:1"] = deepcopy(src.evidence)
+    src._evidence_seq = 1
     src.tenant = t
     src.case_id = case
     src.now = now
@@ -132,9 +142,9 @@ def pg_env(conn, tenant_a, case_factory, work_factory):
     return src
 
 
-def _record_consent(src: Sources) -> None:
+def _record_consent(src: Sources, *, evidence_ref: str = "trusted:1") -> None:
     t = src.tenant
-    c = src.svc.record_customer_consent(tenant_id=t, evidence_ref="trusted:1")
+    c = src.svc.record_customer_consent(tenant_id=t, evidence_ref=evidence_ref)
     src.issue["consent_refs"] = src.payload["required_consent_refs"] = [ref(t, c["id"])]
 
 
@@ -188,7 +198,13 @@ def _approve_rule(
     )
 
 
-def _issue_for_new_work(src: Sources, work_factory, *, policy_version: str = "returns-v1"):
+def _issue_for_new_work(
+    src: Sources,
+    work_factory,
+    *,
+    policy_version: str = "returns-v1",
+    expiry: str | None = None,
+):
     t = src.tenant
     work = ref(t, work_factory(t, src.case_id))
     root = f"refund:{uid()}"
@@ -197,15 +213,23 @@ def _issue_for_new_work(src: Sources, work_factory, *, policy_version: str = "re
         root_business_key=root,
         service_or_policy_version=policy_version,
     )
-    src.evidence.update(
+    src._evidence_seq += 1
+    evidence_ref = f"trusted:{src._evidence_seq}"
+    ev = deepcopy(src.evidence)
+    ev.update(
+        evidence_ref=evidence_ref,
         target_hash=target_hash(src.payload),
         readback_hash=target_hash(src.payload),
         confirmation_nonce_id=uid(),
     )
+    src.evidences[evidence_ref] = ev
     src.issue.update(work_id=work, root_business_key=root)
-    _record_consent(src)
+    _record_consent(src, evidence_ref=evidence_ref)
     src.current_payloads[(work["id"], root)] = deepcopy(src.payload)
-    auth = src.svc.try_issue_policy_covered_authorization(**src.issue)
+    issue_args = dict(src.issue)
+    if expiry is not None:
+        issue_args["expiry"] = expiry
+    auth = src.svc.try_issue_policy_covered_authorization(**issue_args)
     return auth, work, root
 
 
@@ -726,6 +750,20 @@ def test_exhausted_rule_peer_unblock_conflict_dispatch_block_and_scheduled_revoc
             )
         assert exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
 
+    # CREATE preview rejects invalid DecisionRequest shape (matching create_decision)
+    for mut in (
+        lambda p: p.__setitem__("work_id", "work-1"),
+        lambda p: p.__setitem__("target_revision", None),
+    ):
+        cand = deepcopy(payload_x)
+        cand.update(max_uses=2, principal_kind="AI_AGENT", resource_scope="TENANT_TARGET_TYPE", required_consent_refs=[])
+        mut(cand)
+        with pytest.raises(ContractShapeError):
+            src.svc.preview_standing_rule_impact(
+                tenant_id=t, action="CREATE", candidate_payload=cand,
+                actor=src.employee, verified_actor_ref="identity:1",
+            )
+
     # Preview PAUSE and REVOKE rule_2: rule_1 is exhausted, auth_x is unblocked
     for action in ("PAUSE", "REVOKE"):
         prev = src.svc.preview_standing_rule_impact(
@@ -770,3 +808,60 @@ def test_exhausted_rule_peer_unblock_conflict_dispatch_block_and_scheduled_revoc
     assert p_sched["can_apply"] is False
     assert "REVOCATION_ALREADY_SCHEDULED" in p_sched["blockers"]
     assert p_sched["scheduled_revocation"]["id"] == rev["revocation"]["id"]
+
+
+def test_preview_expired_undispatched_authorization_matches_dispatch_stale(conn, pg_env, work_factory):
+    src = pg_env
+    t = src.tenant
+    rule_1 = _approve_rule(src, policy_version="returns-v1", max_uses=3)
+    short_exp = (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat()
+    auth_exp, w_exp, r_exp = _issue_for_new_work(src, work_factory, expiry=short_exp)
+    assert auth_exp is not None
+    payload_exp = deepcopy(src.current_payloads[(w_exp["id"], r_exp)])
+    with db.tenant_transaction(conn, t):
+        task_exp = execution_repository.create_execution_task(
+            conn, tenant_id=t, task_id=uid(), work_id=w_exp["id"], kind="ACTION",
+            operation=payload_exp["operation"], business_key=r_exp,
+            request_hash=payload_hash(payload_exp), request_snapshot=payload_exp,
+            postcondition_version="v1", postcondition={},
+        )
+    src.svc.consume_authorization_use(
+        tenant_id=t, authorization_id=auth_exp["id"], root_task_id=ref(t, task_exp["id"]),
+        root_business_key=r_exp, request_hash=payload_hash(payload_exp),
+        used_at=src.issue["now"], now=src.issue["now"],
+    )
+    rule_2 = _approve_rule(src, policy_version="returns-v1", max_uses=3)
+
+    deadline = datetime.fromisoformat(short_exp)
+    while datetime.now(timezone.utc) <= deadline:
+        time.sleep(0.1)
+    time.sleep(0.15)
+
+    for action in ("PAUSE", "REVOKE"):
+        prev = src.svc.preview_standing_rule_impact(
+            tenant_id=t, action=action, approval_id=rule_2["id"],
+            actor=src.employee, verified_actor_ref="identity:1",
+        )
+        assert [
+            (a["authorization_id"], a["outcome"]) for a in prev["not_yet_dispatched_authorizations"]
+        ] == [(auth_exp["id"], "AUTHORIZATION_EXPIRED")]
+
+    src.svc.pause_standing_rule(
+        tenant_id=t, approval_id=rule_2["id"], paused_by=src.employee,
+        reason="解衝突驗證過期授權", expected_sequence=0, idempotency_key=uid(), verified_actor_ref="identity:1",
+    )
+    with pytest.raises(AuthorizationError) as exc:
+        src.svc.mark_dispatched(tenant_id=t, authorization_id=auth_exp["id"], now=src.issue["now"])
+    assert exc.value.code == "AUTHORIZATION_STALE"
+
+    src.svc.pause_standing_rule(
+        tenant_id=t, approval_id=rule_1["id"], paused_by=src.employee,
+        reason="暫停規則1", expected_sequence=0, idempotency_key=uid(), verified_actor_ref="identity:1",
+    )
+    p_resume = src.svc.preview_standing_rule_impact(
+        tenant_id=t, action="RESUME", approval_id=rule_1["id"],
+        expected_policy_version="returns-v1", actor=src.employee, verified_actor_ref="identity:1",
+    )
+    assert [
+        (a["authorization_id"], a["outcome"]) for a in p_resume["not_yet_dispatched_authorizations"]
+    ] == [(auth_exp["id"], "AUTHORIZATION_EXPIRED")]

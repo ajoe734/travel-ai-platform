@@ -870,7 +870,9 @@ class AuthorizationService:
             raise cross_tenant_rejected("standing rule not found in this tenant")
         return self._project_standing_rule(record, now)
 
-    def _validate_candidate_standing_rule_payload(self, tenant_id: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+    def _validate_candidate_standing_rule_payload(
+        self, tenant_id: str, payload: dict[str, Any] | None, now: str
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError("candidate_payload is required for CREATE preview")
         if payload.get("tenant_id") != tenant_id:
@@ -896,15 +898,22 @@ class AuthorizationService:
         )
         synthetic_decision = {
             "tenant_id": tenant_id,
+            "id": str(uuid.uuid4()),
             "work_id": payload["work_id"],
             "decision_type": "AUTHORITY_GRANT",
+            "revision": 1,
+            "status": "PENDING",
             "options": options,
+            "payload_hash": canonical_json.payload_hash(payload),
+            "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
             "display_payload": payload,
             "target_revision": payload["target_revision"],
             "expires_at": payload["expires_at"],
             "requested_role": "EMPLOYEE",
+            "created_at": now,
         }
         validate_display(synthetic_decision)
+        schema_validation.validate("DecisionRequest", synthetic_decision)
         schema_validation.validate("ManifestItem", payload["manifest_items"][0])
         return payload
 
@@ -940,7 +949,7 @@ class AuthorizationService:
         target_record = None
         target_projected = None
         if action == "CREATE":
-            target_payload = self._validate_candidate_standing_rule_payload(tenant_id, candidate_payload)
+            target_payload = self._validate_candidate_standing_rule_payload(tenant_id, candidate_payload, now)
             target_id = None
         else:
             if not approval_id:
@@ -1045,6 +1054,18 @@ class AuthorizationService:
         not_yet_dispatched: list[dict[str, Any]] = []
         dispatched: list[dict[str, Any]] = []
 
+        def _append_preview_auth(auth: dict[str, Any], undispatched_outcome: str) -> None:
+            entry = dict(auth)
+            if auth["dispatched"]:
+                entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
+                dispatched.append(entry)
+            elif auth.get("expiry") and is_at_or_before(auth["expiry"], now):
+                entry["outcome"] = "AUTHORIZATION_EXPIRED"
+                not_yet_dispatched.append(entry)
+            else:
+                entry["outcome"] = undispatched_outcome
+                not_yet_dispatched.append(entry)
+
         if action in ("PAUSE", "REVOKE") and target_record is not None:
             scheduled_pending = (
                 action == "REVOKE"
@@ -1052,18 +1073,13 @@ class AuthorizationService:
                 and "REVOCATION_ALREADY_SCHEDULED" in blockers
                 and target_projected["status"] == "ACTIVE"
             )
+            target_outcome = (
+                "SCHEDULED_REVOCATION_PENDING"
+                if scheduled_pending
+                else "NOT_YET_DISPATCHED_BLOCKED"
+            )
             for auth in target_record["authorizations"]:
-                entry = dict(auth)
-                if auth["dispatched"]:
-                    entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
-                    dispatched.append(entry)
-                else:
-                    entry["outcome"] = (
-                        "SCHEDULED_REVOCATION_PENDING"
-                        if scheduled_pending
-                        else "NOT_YET_DISPATCHED_BLOCKED"
-                    )
-                    not_yet_dispatched.append(entry)
+                _append_preview_auth(auth, target_outcome)
             if can_apply and target_id in before_ids and before_status == "BLOCKED_BY_AMBIGUITY":
                 peer_undispatched_outcome = (
                     "NOT_YET_DISPATCHED_UNBLOCKED"
@@ -1072,13 +1088,7 @@ class AuthorizationService:
                 )
                 for rec, _proj in conflicting_peers:
                     for auth in rec["authorizations"]:
-                        entry = dict(auth)
-                        if auth["dispatched"]:
-                            entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
-                            dispatched.append(entry)
-                        else:
-                            entry["outcome"] = peer_undispatched_outcome
-                            not_yet_dispatched.append(entry)
+                        _append_preview_auth(auth, peer_undispatched_outcome)
         elif action == "RESUME" and target_record is not None:
             target_undispatched_outcome = (
                 "ELIGIBLE_ON_RESUME"
@@ -1086,33 +1096,15 @@ class AuthorizationService:
                 else ("REMAINS_BLOCKED_BY_CONFLICT" if can_apply else "REMAINS_BLOCKED")
             )
             for auth in target_record["authorizations"]:
-                entry = dict(auth)
-                if auth["dispatched"]:
-                    entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
-                    dispatched.append(entry)
-                else:
-                    entry["outcome"] = target_undispatched_outcome
-                    not_yet_dispatched.append(entry)
+                _append_preview_auth(auth, target_undispatched_outcome)
             if can_apply and after_status == "BLOCKED_BY_AMBIGUITY":
                 for rec, _proj in conflicting_peers:
                     for auth in rec["authorizations"]:
-                        entry = dict(auth)
-                        if auth["dispatched"]:
-                            entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
-                            dispatched.append(entry)
-                        else:
-                            entry["outcome"] = "NOT_YET_DISPATCHED_BLOCKED_BY_CONFLICT"
-                            not_yet_dispatched.append(entry)
+                        _append_preview_auth(auth, "NOT_YET_DISPATCHED_BLOCKED_BY_CONFLICT")
         elif action == "CREATE" and can_apply and after_status == "BLOCKED_BY_AMBIGUITY":
             for rec, _proj in conflicting_peers:
                 for auth in rec["authorizations"]:
-                    entry = dict(auth)
-                    if auth["dispatched"]:
-                        entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
-                        dispatched.append(entry)
-                    else:
-                        entry["outcome"] = "NOT_YET_DISPATCHED_BLOCKED_BY_CONFLICT"
-                        not_yet_dispatched.append(entry)
+                    _append_preview_auth(auth, "NOT_YET_DISPATCHED_BLOCKED_BY_CONFLICT")
 
         return {
             "persisted": False,
