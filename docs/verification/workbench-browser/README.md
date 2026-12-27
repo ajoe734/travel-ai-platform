@@ -89,7 +89,7 @@
 - 等鎖的案例由另一交易持有鎖，確認請求在期限前已開始等候，期限過後才放開。期限由管理連線改為 5 秒後。
 - 核准流程沒有第二套。`bound()` 的類型、工作、目標版本、雜湊與內容條件和 `Aftercare._proofs` 相同，但目前是兩處各寫一份，
   因為 `services/aftercare/` 不在本卡的修改範圍。抽成同一個函式須由 Supervisor 擴大範圍。
-- 訂位沒有同樣的等鎖缺口，這一點只有程式碼依據，沒有新增案例：`approve_consent` 取得案件鎖之後，簽發執行授權時會重取資料庫時間並核對報價期限。
+- 訂位的等鎖情境當時沒有案例。第三次退修已證實有同樣的缺口並修正，見該節。
 
 | 執行 | 基準 `3a27862e` | 修正版 `a9e377a5` |
 | --- | --- | --- |
@@ -152,6 +152,46 @@ worker 送出前都使用這個函式。
 - 正式 API 的第 4 筆是 Firefox 觸控 `TOUCH-PHONE`，停止命令回報 `IncompleteRead`，與上節記錄的偶發失敗相同，不在本卡範圍。
 
 交審的候選只在 `33e50e20` 之後加入本節，執行編號列在 PR。
+
+### 第三次退修：候選 `9252e4c3`（Codex）
+
+訂位決策換成第二版後無法完成。開啟時讀的是最新版，核准卻固定用第一版，畫面一直提供送不出去的決定。
+開啟時也沒有核對新版是否仍屬於旅客同意的報價，只移除固定版本會誤批。
+
+- 開啟與送出共用 `BookingAuthority.review()`。`bound()` 核對類型、工作、目標版本、雜湊、內容、送審角色、選項識別與說明、期限，
+  `consented()` 核對旅客同意的報價版本與同意紀錄。不符時畫面為 `CHANGED`、不給確認、送出 409。
+- 核准使用同一交易與鎖內核對過的商家決策版本，再交給原有的 `approve_decision`。旅客報價的版本分開傳遞。
+- 寫入後再核對一次期限，逾期整筆回滾。只有可以決定的店長才拿得到確認。
+
+基準 `e50b58e3b01c18773341c5f3048a4fe0da63b443` 只加測試，產品碼與被退的候選相同。修正版是
+`2169531a08944678b5c24443a3d706db200f10ad`，產品碼修正在 `980cd9ac3ac0bc0d3c66342c39074965a855f1ee`。
+測試都在 `test_decisions_http.py`，經正式 HTTP 入口送出。
+
+| 情境 | 基準 | 修正版 |
+| --- | --- | --- |
+| 內容相同的第二版，`test_same_content_second_version_is_decided_once[booking]` | 失敗。舊卡已拒絕，重開後四個送出都是 409 `AUTHORIZATION_STALE` | 待 hosted 結果 |
+| 第二版有一處不符，`test_booking_decision_must_still_belong_to_the_confirmed_quote` 8 筆 | 8 筆失敗。7 筆仍顯示可決定並給確認，類型不符時伺服器出錯 | 待 hosted 結果 |
+| 旅客同意不符，`test_booking_needs_the_original_traveler_consent` 3 筆 | 3 筆失敗。報價換版時核准成立。同意紀錄不符時送出為 403，沒有顯示 `CHANGED` | 待 hosted 結果 |
+| 等鎖跨過期限，`test_booking_deadline_reached_while_waiting_for_a_lock_is_refused` 3 筆 | 3 筆失敗。等案件鎖或決策列的鎖後核准都成立，開啟畫面仍給確認 | 待 hosted 結果 |
+| 過期、需求變更或沒有店長權限時仍給確認，`test_expired_or_changed_content_is_refused_and_shown[booking-*]`、`test_revoked_or_unauthorized_actor_cannot_decide[booking]` | 3 筆失敗，送出仍會拒絕 | 待 hosted 結果 |
+| 畫面，STATE-01 與 TOUCH-FLOW | 三種瀏覽器都失敗，第二版送出後仍顯示「等待決定」 | 待 hosted 結果 |
+
+第一次退修節原本寫訂位沒有等鎖缺口，並不正確。上表的等鎖案例在基準可以核准成立，已更正該節並一併修正。
+
+基準另有 1 筆 `test_same_content_second_version_is_decided_once[refund]` 失敗，不是產品缺陷。測試輔助 `facts()` 沒有比對決策版本，
+兩版決策的一筆核准被算成兩筆，`2169531a` 已修正。
+
+| 執行 | 基準 `e50b58e3` | 修正版 `2169531a` |
+| --- | --- | --- |
+| Repository validation | [52021472489](https://github.com/ajoe734/travel-ai-platform/actions/runs/52021472489)，失敗 | [52040070504](https://github.com/ajoe734/travel-ai-platform/actions/runs/52040070504)，待結果 |
+| 資料庫測試 | 通過 1563、失敗 19 | 待結果 |
+| 其他 pytest | 通過 7702、失敗 0 | 待結果 |
+| 瀏覽器 | [52021472498](https://github.com/ajoe734/travel-ai-platform/actions/runs/52021472498)，失敗 | [52040070488](https://github.com/ajoe734/travel-ai-platform/actions/runs/52040070488)，待結果 |
+| 合成 API 63 筆 | 通過 63、失敗 0、略過 0 | 待結果 |
+| 正式 API 102 筆 | 通過 96、失敗 6、略過 0 | 待結果 |
+
+`tests/db/full_v1_booking/test_demand_revision.py` 的 `test_unusable_recorded_revision_requires_new_quote`，approve 與 dispatch 階段共 6 筆，
+假設需求版本不可用時商家仍拿得到確認，與本節的規則相反，預期在修正版失敗。該檔不在本卡範圍，須由 Supervisor 核定後調整。
 
 ### 驗收對照
 
