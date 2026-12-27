@@ -1,6 +1,6 @@
 # FV1-APP-SINGLE-ENTRY 交付與驗證證據
 
-- 基線：`54087340`（`origin/dev`，已含 DEV-71 `288ae60e`）。
+- 基線：`54087340`（`origin/dev`，已含 DEV-71 `288ae60e`），並於續作時正常合併最新 `origin/dev` `c3e2429b`（PR #569 `FV1-RETIRE-DUPLICATES-DEV-2`）。
 - 參考草稿：`/home/hsinping_hung_cctech_support_com/workspace/travel-ai-platform/.artifacts/task-drafts/convergence`（僅取 `FV1-APP-SINGLE-ENTRY` 相關純淨提交，未整批套用，亦未帶入 `FV1-UI-*`、`FV1-RETIRE-DUPLICATES` 或 `services/onboarding/` 檔案）。
 - 限制：本 VM 無本機 PostgreSQL（5432 未監聽），且依規則不啟動產品伺服器、Playwright 或 Docker Compose；資料庫整合與瀏覽器／完整 CI 檢查須由 hosted GitHub Actions 驗證。
 
@@ -58,7 +58,7 @@
 | 新增 | `POST /v1/bookings/{work}/payment-handoff`、`payment-return` | `http.py`、`booking.py`；補齊角色、空 body、回應、拒絕碼與付款狀態於 `specs/full_v1/application/README.md` v1.2 |
 | 修復（F1） | `services/application/refunds.py:Refunds.consume` | 逐案隔離已知單案拒絕例外（保留 `_Withdrawn` 靜默語意與 DB／程式錯誤透傳），最後回報第一個錯誤 |
 | 清理（F3） | `services/application/store.py` | 移除重複 `_production_account`，改自 `services/application/threads.py` 匯入 |
-| 待擴充範圍（F3） | `docs/operations/unified-conversation.md`、`docs/sd/full-v1-application.md`、`docs/sd/conversation-reuse.md`、`specs/full_v1/agency/acceptance.md`、`docs/operations/full-v1-recovery.md`、`docs/verification/workbench-browser/README.md` | 仍指向已刪除符號（`run_thread_worker`、`booking.command`、`booking.dispatch`、`refunds.consume`、`refunds.merchant`），超出目前 `write_scopes`，待 Supervisor 擴充後補改 |
+| 清理（F3，六份核准文件＋既有文件） | `docs/operations/unified-conversation.md`（L43、L110）、`docs/sd/full-v1-application.md`（L52、L105）、`docs/sd/conversation-reuse.md`（L7、L14–15）、`specs/full_v1/agency/acceptance.md`（L69）、`docs/operations/full-v1-recovery.md`（L335、L343–344）、`docs/verification/workbench-browser/README.md`（L85）、`docs/operations/full-v1-dev.md`（L197） | 現行說明改為唯一入口；歷史列保留原文與原 SHA／行號／通過數，另加註現行位置（見 §5 對照表） |
 | 新增測試 | `tests/full_v1/application/test_single_entry_assembly.py`、`test_traveler_work.py`、`test_refund_consume_isolation.py` | 涵蓋受管組裝、導入唯一建構點、五種 worker、決定清單 `paused`／`unavailable`／503 透傳、旅客投影、退款逐案隔離 |
 | 更新 PG 測試 | `tests/db/full_v1_application/test_traveler_work_pg.py`、`test_managed_booking.py`、`test_managed_refund_http.py`、`test_managed_journey.py` | 取自純淨 `bb2b6fb3` 遷移至 `run_worker`，並於 `test_managed_refund_http.py` 新增同店兩案新送件與查核隔離回歸 |
 
@@ -67,11 +67,53 @@
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
 | 受管 factory 422／404 重現與補齊 | `services/application/http.py`、`threads.py` | 見 §1；修正前 6 條 404 → 修正後全部明確 `422` 或授權拒絕 | 本機 Python probe（§1） | PG 實讀寫待 hosted `db-repository-tests` |
-| 唯一組裝與環境隔離 | `threads.py:create_application`、`__main__.py`、`run_full_v1.py`、`api_server.py` | 重複組裝已移轉刪除；`PRODUCTION` 拒收合成依賴 | `validate_repository.py` 退出 0（12 原始檔、1662 連結、5 JS）；`py_compile` 退出 0；`pytest -q tests/full_v1/ --ignore=tests/db` 退出 0（3478 passed, 920 warnings） | 瀏覽器 E2E 待 hosted `workbench-api-browser` |
+| 唯一組裝與環境隔離 | `threads.py:create_application`、`__main__.py`、`run_full_v1.py`、`api_server.py` | 重複組裝已移轉刪除；`PRODUCTION` 拒收合成依賴 | `validate_repository.py` 退出 0（12 原始檔、1662 連結、5 JS）；`check_secret_hygiene.py`、`git diff --check`、`py_compile` 退出 0；完整非 DB `/tmp/venv/bin/python -m pytest -q tests --ignore=tests/db` 退出 0（7886 passed, 1449 warnings, 1411.44s） | PG、migration 與瀏覽器 E2E 本機未實跑，待新 SHA hosted CI 驗證 |
 | 五種背景工作 `run_worker` | `http.py:Application.run_worker` | `run_thread_worker` 已刪除，統一為 5 操作 | `test_single_entry_assembly.py`＋`test_thread_http.py` | PG 重啟無重複寫入待 hosted CI |
 | 決定清單逐筆授權、`paused` 與 DEV-71 保留 | `decisions.py`、`booking.py`、`refunds.py` | 保留 DEV-71 `accepted()`、`bound()`、`member_tx`、`ReviewedContent`，新增 `paused`（`3c538a64`）與 503 透傳 | `test_decisions.py`、`test_single_entry_assembly.py` | PG 競態鎖測試待 hosted `test_decisions_http.py` |
 | 導入唯一建構點與題庫界線 | `store.py:build_onboarding_runtime`、`StoreServices.onboard` | 缺協作器時來源索引／撤回明確 422，合成登入拒絕寫入 | `test_single_entry_assembly.py` | 題庫協作器接線屬題庫母卡後續作業 |
 | 訂位環境綁定與舊收據相容 | `services/fulfillment/service.py:booking_account`、`reservation_source.py` | 未識別環境於副作用前拒絕 | `tests/full_v1/booking/test_quote_refresh.py` | 無真實供應商交易 |
 | F1 退款 worker 單案隔離（退修 `23189bd8`） | `services/application/refunds.py:Refunds.consume`、`tests/full_v1/application/test_refund_consume_isolation.py`、`tests/db/full_v1_application/test_managed_refund_http.py` | 舊版 `23189bd8` probe：查核／新送件於 A 撤權或來源暫停時 3 次皆中止、B 處理 0 次（對照組 3 次）→ 修正版逐案隔離並回報第一個錯誤，B 完成 1 次、A 恢復後以原鍵接續、`_Withdrawn` 靜默、DB／程式錯誤不吞 | `/tmp/venv/bin/python -m pytest -q tests/full_v1/application/test_refund_consume_isolation.py tests/full_v1/application/test_single_entry_assembly.py` 退出 0（40 passed）；全套 `tests/full_v1/ --ignore=tests/db` 退出 0（3500 passed, 920 warnings）；PG 雙案新送件／查核已補碼與 import 檢查 | 本機無 PG16，新增 PG 雙案回歸待 hosted `db-repository-tests` |
 | F2 付款交接／返回路由契約與證據（退修 `23189bd8`） | `specs/full_v1/application/README.md`、`specs/full_v1/application/single-entry-evidence.md` | §1 補列實測：`create_application(unconfigured)` 旅客／商家 `403 SCOPE_DENIED`；`Application(booking=None)` 旅客 `422 CAPABILITY_UNAVAILABLE`、商家 `403`；README 同步受管 `Refunds` 說明 | 本機 probe + `python3 scripts/validate_repository.py` 退出 0（12 原始檔、1662 連結、5 JS） | 完整付款端到端 PG 流程待 hosted `db-repository-tests` |
-| F3 重複邏輯與失效引用（退修 `23189bd8`） | `services/application/store.py`（留 `threads.py:_production_account`） | 重複 `_production_account` 已移除，只剩 `threads.py:595` 一份 | `grep -rn "def _production_account" services/` + `test_single_entry_assembly.py` 退出 0 | 其餘 6 份失效引用文件不在目前 `write_scopes`，已回報阻塞待 Supervisor 擴充後補改 |
+| F3 重複邏輯與失效引用（退修 `23189bd8`） | `services/application/store.py`（留 `threads.py:_production_account`）及六份核准文件＋`docs/operations/full-v1-dev.md` | 重複 `_production_account` 已移除；六份核准文件與 `full-v1-dev.md` 已補齊現行入口註記並保留歷史原文／SHA／通過數；程式與測試零失效呼叫 | `git grep` 反搜確認（§5）；`tests/full_v1/application/`、`tests/full_v1/booking/`、`tests/full_v1/integration/`、`test_recovery_runbook_steps.py`、`test_travel_voice_candidate_regressions.py`（581 passed, 37 warnings）；DB 測試可收集（227 collected）；`validate_repository.py` 退出 0 | 範圍外兩份純文件舊引用已列 §5 交 `FV1-RETIRE-DUPLICATES` 接手 |
+
+## 5. 全倉反向搜尋、舊新對照與範圍外純文件清單
+
+### 5.1 反向搜尋結果
+
+以本卡刪除或改名符號（`run_thread_worker`、`booking.command`、`booking.dispatch`、`booking.fulfillment`、`refunds.preview`、`refunds.consume`、`refunds.merchant`、`refunds.traveler`、`decisions.pending`、`offers.inquire`、`_booking_account_id`、`LocalThreadedServer`、`LocalServer`）執行全倉 `git grep`：
+
+- **程式與測試（`services/`、`scripts/`、`tests/`）**：**零失效呼叫**。
+  - `scripts/run_full_v1.py:30,477` 為重新命名後的 `_LocalThreadedServer`；`L1029,1031` 為 `application._booking.dispatch` 與 `application._refunds.consume`。
+  - `services/application/http.py:477,624,627` 為 `self._refunds.preview`、`self._refunds.consume`、`self._booking.dispatch`。
+  - `tests/db/full_v1_application/decision_shop.py:40,63`、`test_managed_refund_http.py:109`、`tests/db/full_v1_booking/test_demand_revision.py:78` 皆已呼叫 `Booking.dispatch`／`Refunds.consume`。
+  - `tests/full_v1/connectors/test_controlled_provider_adapter.py:258` 為受控 connector 實例方法，與 `services/application/booking.py` 無關。
+  - `tests/db/full_v1_agency/test_package_demand_revision.py` 經 `/tmp/venv/bin/python -m pytest --collect-only` 確認可正常匯入與收集（共 227 項與 `test_demand_revision.py`、`tests/db/full_v1_application/` 一併收集，無 import/語法錯誤）。
+- **六份核准文件與 `docs/operations/full-v1-dev.md`**：僅保留已加註現行唯一入口之歷史紀錄列，現行說明已改寫。
+
+### 5.2 六份核准文件（及範圍內 `full-v1-dev.md`）舊新對照
+
+| 檔案與行號 | 性質 | 舊引用 | 現行唯一入口／註記 |
+| --- | --- | --- | --- |
+| `docs/operations/unified-conversation.md` L43 | 歷史列 | `run_thread_worker` | 保留原文，加註現行由 `Application.run_worker(..., operation="turn")` 承接 |
+| `docs/operations/unified-conversation.md` L110 | 現行說明 | `run_thread_worker` | 改為 `Application.run_worker`（含 `operation="turn"` 等五種受管工作） |
+| `docs/sd/full-v1-application.md` L52 | 歷史列 | `__main__.traveler_work` | 保留原文，加註現行由 `services/application/traveler.py:project_work`／`TravelerWork` 與 `__main__.py:authorize_traveler` 承接 |
+| `docs/sd/full-v1-application.md` L105 | 歷史列 | `run_thread_worker` | 保留原文，加註現行由 `Application.run_worker(..., operation="turn")` 承接 |
+| `docs/sd/conversation-reuse.md` L7、L14–15 | `7ef56798` 基線對照 | `create_dev_application`、`channels.apply` `book`、`refunds.preview`、`booking.py:command`、`inbound_event` | 保留原文，分別加註 `threads.py:create_application`、`booking.py:Booking.intake` → `journey.py:intake`、`refunds.py:Refunds.preview`、`booking.py:Booking.__call__` 及經 `create_application` 注入 |
+| `specs/full_v1/agency/acceptance.md` L69 | 現行契約 | `booking.command` | 改為 `Booking.__call__`（`services/application/booking.py`，經 `_review`） |
+| `docs/operations/full-v1-recovery.md` L335、L343–344 | `8d0fd912` 歷史盤點 | 舊 `http.py`／`__main__.py`／`run_full_v1.py` 行號及 `booking.dispatch`、`refunds.consume` | 保留原文與原行號，加註合併 `c3e2429b` 後實測行號（含 `services/workbench/service.py:521`、`scripts/run_full_v1.py:1017–1033`、`http.py:465–489,585–589,592`、`__main__.py:94–110,124–140`、`threads.py:600`、`runtime.py:90–101`、`receipts.py:114–139`、`fulfillment/service.py:888–893`） |
+| `docs/verification/workbench-browser/README.md` L85 | 歷史列 | `refunds.merchant()` | 保留原文，加註現行由 `services/application/refunds.py:Refunds.__call__` 經 `_Review.merchant()` 承接 |
+| `docs/operations/full-v1-dev.md` L197 | 歷史列 | `refunds.py` 的 `traveler` 和 `consume` | 保留原文，加註現行由 `Refunds.__call__` 經 `_Review.traveler` 與 `Refunds.consume` 承接 |
+
+### 5.3 範圍外純文件舊引用（交 `FV1-RETIRE-DUPLICATES` 接手）
+
+- `specs/full_v1/onboarding/dynamic-vertical.md`：L35（`offers.py#L24-L35` 實際已移至 L100–L115）、L36（`offers.py#L62` 舊 `selected` 分支已隨重構移轉至 `journey.py:intake`）。
+- `support/unblock/FV1-ONBOARD-AUTO-QUESTION-BANK-20261226/FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-UNBLOCK-PLANNING-DECISION.md`：L45、L222–223、L226、L243（歷史規劃決議紀錄，指向舊 `__main__.py` 行號）。
+- 備註：`docs/collaboration/herdr-handoff.md:62` 所引 `create_dev_application` 仍為隔離開發有效入口（委派 `create_application`）。
+
+### 5.4 本機未實跑項目（待新 SHA hosted CI 驗證）
+
+- 本 VM 無 PostgreSQL 16 且受限不得啟動產品伺服器、Playwright 或 Docker Compose，未沿用舊候選結果：
+  - `db-migration-lifecycle`（PostgreSQL 16 migration 升降版）
+  - `db-repository-tests`（`pytest tests/db -v`，含 `test_managed_refund_http.py` 雙案隔離回歸、`test_managed_booking.py`、`test_managed_journey.py`、`test_traveler_work_pg.py`、`test_decisions_http.py`、`test_demand_revision.py`、`test_package_demand_revision.py`）
+  - `workbench-browser`（合成 API 瀏覽器引擎模擬）
+  - `workbench-api-browser`（正式 `Application`＋PostgreSQL 16 瀏覽器引擎模擬）

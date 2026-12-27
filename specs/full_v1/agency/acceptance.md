@@ -66,7 +66,7 @@ Antigravity 獨審候選 `b377e13b77f744e8ec89b690f492488cc3d7e83b`。本輪行�
 | 時點 | 位置 | 版本不符的結果 |
 | --- | --- | --- |
 | 受理後、報價前 | `service._issue`，在 compose 之前 | 拋出 `StaleDemandError`，不產生報價或決策。`packages.consume` 在另一個交易取消 Work、記錄原因並結清原事件，同輪其他請求照常處理 |
-| 旅客確認 | `PackageConsent.confirm`，寫入同意之前 | 409，交易回滾，決策維持 PENDING。同鍵重送由 `booking.command` 先取回原結果 |
+| 旅客確認 | `PackageConsent.confirm`，寫入同意之前 | 409，交易回滾，決策維持 PENDING。同鍵重送由 `Booking.__call__`（`services/application/booking.py`，經 `_review`）先取回原結果 |
 | 首次供應詢價 | `provider.journal` 的 check，與來源紀錄同一交易 | 不建立紀錄，不向供應商送出 |
 | PROMISED 與詢價完成 | `service._consent` | 視為沒有同意。拒絕 PROMISED，Work 不標記完成 |
 
