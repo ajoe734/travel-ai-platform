@@ -35,7 +35,8 @@ def find(question, chunks):
     found = tuple(n for n, text in enumerate(chunks, 1) if word and word in text)
     if not found:
         return EvidenceVerdict("NO_ANSWER")
-    return EvidenceVerdict("FOUND" if len({chunks[n - 1] for n in found}) == 1 else "CONFLICT", found)
+    quotes = tuple(chunks[n - 1] for n in found)
+    return EvidenceVerdict("FOUND", found, quotes) if len(set(quotes)) == 1 else EvidenceVerdict("CONFLICT", found)
 
 
 class Merchant:
@@ -336,7 +337,13 @@ def test_hook_replay_recovers_incomplete_measurement_without_resending_done_item
     assert events_after == events_before
 
 
-def test_hook_replay_recovers_judge_failure_without_resending_done_items(merchants):
+@pytest.mark.parametrize("failure,error", [
+    (TimeoutError("judge timeout"), "TimeoutError"),
+    (EvidenceVerdict("FOUND", (9,), ("早餐供應",)), "ValueError"),  # 本輪沒有這個引用序號
+    (EvidenceVerdict("FOUND", (1,), ("不在片段內的文字",)), "ValueError"),
+    (EvidenceVerdict("FOUND", (1,)), "ValueError"),  # 沒有附上原句
+])
+def test_hook_replay_recovers_judge_failure_without_resending_done_items(merchants, failure, error):
     shop, _, _ = merchants
     shop.select()
     judge_calls = []
@@ -347,7 +354,9 @@ def test_hook_replay_recovers_judge_failure_without_resending_done_items(merchan
         judge_calls.append(question)
         if question == "早餐幾點開始？" and "breakfast" not in failed_once:
             failed_once.add("breakfast")
-            raise TimeoutError("judge timeout")
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
         return shop.label(question, result)
 
     hook = shop.hook(judge=flaky_judge)
@@ -357,7 +366,7 @@ def test_hook_replay_recovers_judge_failure_without_resending_done_items(merchan
     assert (first["index_state"], change["status"], change["refresh_status"], change["retryable"]) == (
         "INDEXED", "INCOMPLETE", "FROZEN", True)
     assert change["measurement"]["incomplete"] == [breakfast["item_id"]]
-    assert change["measurement"]["errors"] == ["TimeoutError"]
+    assert change["measurement"]["errors"] == [error]
     assert len(change["measurement"]["measured"]) == len(shop.bank().scorable()) - 1
     assert breakfast["item_id"] not in change["measurement"]["measured"]
     assert len(judge_calls) == len(shop.bank().scorable())

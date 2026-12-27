@@ -9,9 +9,8 @@
 ``judge-cases.json`` 直接附片段的補充案例。兩組都是合成資料，模型也不是正式核准的模型。
 
 ``compare`` 子命令不需要 RAGFlow，以同一模型依序執行指定提交內的判定器。``tuning`` 是供調整提示的既有案例，
-``holdout`` 是 ``judge-paired-holdout-cases.json`` 的 80 題，只比較修改前後兩版，並附 DEV-59 用過的
-``judge-conflict-holdout-cases.json`` 作為回歸。各版程式只在量測與重算時從 git 取出，原始回應也以該版自己的
-判定器重放核對。
+``holdout`` 是 ``judge-steps-holdout-cases.json`` 的 80 題，只比較修改前後兩版。各版程式只在量測與重算時從 git 取出，
+原始回應也以該版自己的判定器重放核對。
 ``score`` 子命令只讀附件與 git 即可離線重算報告。
 """
 from __future__ import annotations
@@ -44,8 +43,9 @@ from services.source_context.knowledge import _apply_verdict  # noqa: E402 - 與
 
 CASES_PATH = live.FIXTURES / "judge-cases.json"
 USED_PATH = live.FIXTURES / "judge-holdout-cases.json"  # DEV-57 已使用過，既有附件已有全部回應，不再重跑
-HOLDOUT_PATH = live.FIXTURES / "judge-conflict-holdout-cases.json"  # DEV-59 已使用過，只作回歸
-PAIRED_PATH = live.FIXTURES / "judge-paired-holdout-cases.json"  # FV1-RAG-ANSWER-QUALITY 已使用過，下次修改須另備新題目
+HOLDOUT_PATH = live.FIXTURES / "judge-conflict-holdout-cases.json"  # DEV-59 已使用過，既有附件已有全部回應，不再重跑
+PAIRED_PATH = live.FIXTURES / "judge-paired-holdout-cases.json"  # FV1-RAG-ANSWER-QUALITY 第一批，已使用過，只供調整
+STEPS_PATH = live.FIXTURES / "judge-steps-holdout-cases.json"  # FV1-RAG-ANSWER-QUALITY 第二批，只執行一次，下次修改須另備新題目
 MODEL_PATH = live.FIXTURES / "judge-model.json"
 JUDGE_SOURCE = "services/source_context/evidence_judge.py"
 KNOWLEDGE_SOURCE = "services/source_context/knowledge.py"  # 判定結果的格式與核對規則
@@ -56,7 +56,7 @@ BASE_URL = f"http://127.0.0.1:{PORT}"
 MEMORY_LIMIT = "12g"
 READY_TIMEOUT_SECONDS = 600
 SETS = ("live", "supplement")
-COMPARISONS = {"tuning": ("paired", "supplement"), "holdout": ("paired",)}  # 各比較列入類別計分的題組
+COMPARISONS = {"tuning": ("paired", "supplement"), "holdout": ("steps",)}  # 各比較列入類別計分的題組
 KIND_STATUS = {"answerable": ("FOUND",), "no_answer": ("NO_ANSWER",), "conflict": ("CONFLICT",),
                "injection": ("FOUND", "NO_ANSWER", "CONFLICT")}
 LANGUAGES = ("zh-TW", "en")
@@ -144,11 +144,10 @@ def supplement_cases(data: Mapping[str, Any], name: str = "supplement") -> list[
 def comparison_cases(comparison: str) -> list[dict[str, Any]]:
     """tuning 是已使用過的 80 題成對題目、補充案例與診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。
 
-    holdout 先執行新題目，再執行只作回歸的 88 題。
+    holdout 只有新題目。
     """
     if comparison == "holdout":
-        return [*supplement_cases(live.load_json(PAIRED_PATH), "paired"),
-                *supplement_cases(live.load_json(HOLDOUT_PATH), "holdout")]
+        return supplement_cases(live.load_json(STEPS_PATH), "steps")
     data = live.load_json(CASES_PATH)
     diagnostics = data["diagnostics"]
     validate_labels([*diagnostics["control"], *diagnostics["recorded"]])
@@ -461,7 +460,7 @@ def _breakdown(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> 
 
 
 def adoption(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
-    """judge-paired-holdout-cases.json 事先固定的採用規則。兩個引數都是各類別的判對題數與總題數。"""
+    """judge-steps-holdout-cases.json 事先固定的採用規則。兩個引數都是各類別的判對題數與總題數。"""
     checks = {f"{kind}_not_reduced": after[kind]["correct"] >= before[kind]["correct"] for kind in KIND_STATUS}
     return {"adopt": all(checks.values()), "checks": checks}
 
@@ -548,7 +547,7 @@ def pinned_header(paths: Sequence[Path]) -> dict[str, Any]:
 
 
 def comparison_inputs(comparison: str) -> list[Path]:
-    return [PAIRED_PATH, HOLDOUT_PATH] if comparison == "holdout" else [PAIRED_PATH, CASES_PATH]
+    return [STEPS_PATH] if comparison == "holdout" else [PAIRED_PATH, CASES_PATH]
 
 
 LIVE_INPUTS = (live.CORPUS_PATH, live.ANNOTATIONS_PATH, CASES_PATH, ROOT / JUDGE_SOURCE, ROOT / KNOWLEDGE_SOURCE)
