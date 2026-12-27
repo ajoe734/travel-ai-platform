@@ -8,6 +8,20 @@ from uuid import UUID
 from services.conversations.inbound import _canonical_hash
 
 
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_uuid(value) -> bool:
+    try:
+        return type(value) is str and str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _is_sha256(value) -> bool:
+    return type(value) is str and bool(_SHA256_RE.fullmatch(value))
+
+
 @dataclass(frozen=True, kw_only=True)
 class ContentKey:
     tenant_id: str
@@ -19,24 +33,120 @@ class ContentKey:
     content_hash: str
 
     def valid(self):
-        try:
-            return all(type(value) is str and str(UUID(value)) == value for value in (
-                self.tenant_id, self.thread_id, self.case_id, self.session_id, self.event_id,
-                self.content_ref,
-            )) and type(self.content_hash) is str and bool(re.fullmatch('[0-9a-f]{64}', self.content_hash))
-        except ValueError:
-            return False
+        return all(_is_uuid(value) for value in (
+            self.tenant_id, self.thread_id, self.case_id, self.session_id, self.event_id,
+            self.content_ref,
+        )) and _is_sha256(self.content_hash)
 
+
+_RETAINED_MANAGED_EVENT = """
+    e.case_id IS NOT NULL
+    AND e.envelope#>>'{content_ref,tenant_id}'=e.tenant_id::text
+    AND e.envelope->>'retention'='RETAINED'
+    AND e.event_type IN ('INBOUND_MESSAGE','AI_RESPONSE','HUMAN_RESPONSE','TRANSCRIPT')
+"""
 
 _MATCH = """
     (e.tenant_id,e.thread_id,e.case_id,e.session_id,e.id)=
     (%(tenant_id)s,%(thread_id)s,%(case_id)s,%(session_id)s,%(event_id)s)
     AND e.envelope#>>'{content_ref,id}'=%(content_ref)s
-    AND e.envelope#>>'{content_ref,tenant_id}'=e.tenant_id::text
     AND e.envelope->>'content_hash'=%(content_hash)s
-    AND e.envelope->>'retention'='RETAINED'
-    AND e.event_type IN ('INBOUND_MESSAGE','AI_RESPONSE','HUMAN_RESPONSE','TRANSCRIPT')
-"""
+    AND """ + _RETAINED_MANAGED_EVENT
+
+
+def resolve_content_key(
+    conn,
+    *,
+    tenant_id: str,
+    thread_id: str,
+    event_id: str,
+    case_id: str | None = None,
+    session_id: str | None = None,
+    content_ref: str | None = None,
+    content_hash: str | None = None,
+) -> ContentKey | None:
+    """在 full_v1.store_transaction 內由受管事件定位唯一的 ContentKey。
+
+    只接受已驗身的租戶與事件定位條件，不接受前端自填授權、用途或 ContentKey。
+    任何欄位不符、跨店錯案錯事件、共用引用歧義、成員撤權或非 read committed
+    快照一律回傳 None。實際正文與錄音授權仍統一由 content_access 與 PG RLS 判定。
+    """
+    if not all(_is_uuid(value) for value in (tenant_id, thread_id, event_id)):
+        return None
+    if any(value is not None and not _is_uuid(value) for value in (case_id, session_id, content_ref)):
+        return None
+    if content_hash is not None and not _is_sha256(content_hash):
+        return None
+    iso = conn.execute("SHOW transaction_isolation").fetchone()
+    if not iso or iso[0] != "read committed":
+        return None
+    row = conn.execute("""
+        SELECT e.tenant_id::text,
+               e.thread_id::text,
+               e.case_id::text,
+               e.session_id::text,
+               e.id::text,
+               e.envelope#>>'{content_ref,id}',
+               e.envelope->>'content_hash'
+        FROM conversation_event e
+        JOIN tenant t
+          ON t.id = e.tenant_id AND t.organization_id IS NOT NULL
+        JOIN thread_case tc
+          ON (tc.tenant_id, tc.thread_id, tc.case_id) = (e.tenant_id, e.thread_id, e.case_id)
+        JOIN channel_session s
+          ON (s.tenant_id, s.id, s.thread_id) = (e.tenant_id, e.session_id, e.thread_id)
+        WHERE current_user = 'app_role'
+          AND e.tenant_id = %(tenant_id)s::uuid
+          AND e.tenant_id::text = current_setting('app.tenant_id', true)
+          AND nullif(current_setting('app.actor_id', true), '') IS NOT NULL
+          AND e.thread_id = %(thread_id)s::uuid
+          AND e.id = %(event_id)s::uuid
+          AND (s.case_id IS NULL OR s.case_id = e.case_id)
+          AND e.envelope#>>'{content_ref,id}' IS NOT NULL
+          AND e.envelope->>'content_hash' IS NOT NULL
+          AND """ + _RETAINED_MANAGED_EVENT + """
+          AND (%(case_id)s::uuid IS NULL OR e.case_id = %(case_id)s::uuid)
+          AND (%(session_id)s::uuid IS NULL OR e.session_id = %(session_id)s::uuid)
+          AND (%(content_ref)s::text IS NULL OR e.envelope#>>'{content_ref,id}' = %(content_ref)s::text)
+          AND (%(content_hash)s::text IS NULL OR e.envelope->>'content_hash' = %(content_hash)s::text)
+          AND NOT EXISTS (
+              SELECT 1 FROM conversation_event other
+              WHERE other.tenant_id = e.tenant_id
+                AND other.id <> e.id
+                AND other.envelope#>>'{content_ref,id}' = e.envelope#>>'{content_ref,id}'
+          )
+        """, dict(
+        tenant_id=tenant_id,
+        thread_id=thread_id,
+        event_id=event_id,
+        case_id=case_id,
+        session_id=session_id,
+        content_ref=content_ref,
+        content_hash=content_hash,
+    )).fetchone()
+    if not row or len(row) != 7:
+        return None
+    key = ContentKey(
+        tenant_id=row[0],
+        thread_id=row[1],
+        case_id=row[2],
+        session_id=row[3],
+        event_id=row[4],
+        content_ref=row[5],
+        content_hash=row[6],
+    )
+    if (not key.valid() or key.tenant_id != tenant_id or key.thread_id != thread_id
+            or key.event_id != event_id):
+        return None
+    if case_id is not None and key.case_id != case_id:
+        return None
+    if session_id is not None and key.session_id != session_id:
+        return None
+    if content_ref is not None and key.content_ref != content_ref:
+        return None
+    if content_hash is not None and key.content_hash != content_hash:
+        return None
+    return key
 
 
 def store_content(conn, key: ContentKey, *, content: str | bytes, retain_until: datetime,
