@@ -198,6 +198,25 @@ because its specifications and task packets are already accepted.
   並附日誌中的「實際檢出 SHA」與「PR head SHA」，不可寫成直接檢出 head 的結果。
 - 需要直接檢出指定 SHA 的正式收證，使用合併後 dev 的 push 執行與 merge SHA。
 
+#### `CI-FAST-THEN-FULL-20261227` 切換紀錄與還原
+
+此切換以 `ci-full` 的 `pull_request:labeled` 事件區分快速與完整驗證；它依賴現役派工器已
+包含 `CI-FULL-GATE-DISPATCHER-20261227`（release history 的合併提交 `8817d0f5`）才可交審。
+
+| 情境 | 修改前（PR #542 實測） | 切換後 |
+| --- | --- | --- |
+| 一般 PR 更新 | `validate` 約 15 分鐘、`db-repository-tests` 約 13 分鐘，命中 Workbench paths 時兩個 browser jobs 共約 7 分鐘；另有既存 migration job | `validate-fast` 保留文件／原檔、prototype、inventory、secret hygiene 與選案器選出的 unit tests，目標 5 分鐘內；範圍無法安全判定時選案器改跑全部非 DB unit tests。DB 與 browser 完整 jobs 不會以 skipped 冒充通過。 |
+| 核准後，或核准前人工先跑 | 每個 PR 更新直接執行完整組合 | 對同一 PR head 加一次 `ci-full`；`validate` 的完整 unit regression、`db-migration-lifecycle`、`db-repository-tests`，以及 paths 命中時兩個 Workbench jobs，維持原命令與測試清單。派工器以 operation key 防止同 SHA 重送，已有成功結果會沿用。 |
+| `dev`／`main` push 與部署／收證 | 完整檢查 | 不變：push 仍執行原完整 `Repository validation`，Workbench browser 仍依原 paths 執行；本變更沒有取消任何 push、部署或收證觸發。 |
+
+**既有 PR 與還原。** 切換前已在排隊或執行的 runs 不取消；它們保留原本的結果。切換後的開放
+PR 需推送新 head 才會取得新的快速路徑；已核准或已加 `ci-full` 的候選維持原 SHA，直到其完整
+結果收斂。若須還原，先停止對新候選交審並讓已加標籤的候選完成或明確退回 owner，再以一個
+已審查的變更同時還原兩個 workflow 到前一版，並將派工器的 full-CI gate 改回相容模式／停止
+對該版本加 `ci-full`。不可只還原 workflow 而保留 active full-CI gate：它會 fail-closed 地阻擋
+合併，而不是把快速結果當成完整成功。還原後以一個草稿 PR 驗證一般 PR 再次跑完整組合，且
+`dev`、`main` push 的完整 jobs 仍在。
+
 ## 6. Status Commands
 
 ```bash
