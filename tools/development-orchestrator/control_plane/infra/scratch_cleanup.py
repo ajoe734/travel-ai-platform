@@ -489,6 +489,23 @@ def process_reference_texts(proc: Path = Path("/proc")) -> list[str]:
                 texts.append(os.readlink(link))
             except OSError as exc:
                 _check_proc_read_error(link, exc, same_uid=same_uid, pid=pid, my_uid=my_uid)
+        maps_entry = process / "maps"
+        try:
+            maps_raw = maps_entry.read_bytes()
+        except OSError as exc:
+            _check_proc_read_error(maps_entry, exc, same_uid=same_uid, pid=pid, my_uid=my_uid)
+        else:
+            seen_mapped: set[str] = set()
+            for line in os.fsdecode(maps_raw).splitlines():
+                parts = line.split(None, 5)
+                if len(parts) < 6:
+                    continue
+                mapped_path = parts[5]
+                if not mapped_path.startswith("/"):
+                    continue
+                if mapped_path not in seen_mapped:
+                    seen_mapped.add(mapped_path)
+                    texts.append(mapped_path)
     return texts
 
 

@@ -82,7 +82,7 @@ def _is_unsafe_config_key(cfg_key: str) -> bool:
     return False
 
 
-def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Path, bool, str] | None:
+def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Path, Path, bool, str] | None:
     if not isinstance(cmd_args, (list, tuple)) or not cmd_args:
         return None
     try:
@@ -104,8 +104,9 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Pa
             base_dir = Path(os.fsdecode(os.fspath(cwd)))
             if not base_dir.is_dir():
                 return None
+            base_dir = base_dir.resolve(strict=True)
         else:
-            base_dir = Path.cwd()
+            base_dir = Path.cwd().resolve(strict=True)
     except (TypeError, OSError):
         return None
 
@@ -115,14 +116,22 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Pa
         if tok == "-C":
             if idx + 1 >= len(tokens):
                 return None
-            base_dir = base_dir / tokens[idx + 1]
-            if not base_dir.is_dir():
+            try:
+                next_dir = base_dir / tokens[idx + 1]
+                if not next_dir.is_dir():
+                    return None
+                base_dir = next_dir.resolve(strict=True)
+            except OSError:
                 return None
             idx += 2
             continue
         if tok.startswith("-C") and len(tok) > 2:
-            base_dir = base_dir / tok[2:]
-            if not base_dir.is_dir():
+            try:
+                next_dir = base_dir / tok[2:]
+                if not next_dir.is_dir():
+                    return None
+                base_dir = next_dir.resolve(strict=True)
+            except OSError:
                 return None
             idx += 1
             continue
@@ -183,15 +192,15 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Pa
     has_positional_target = target is not None
     if target is None:
         target = base_dir
-    return target.resolve(strict=False), has_positional_target, git_cmd
+    return target.resolve(strict=False), base_dir, has_positional_target, git_cmd
 
 
 def _effective_git_config_is_safe(
     git_cmd: str,
-    basetemp_resolved: Path,
+    effective_cwd: Path,
     effective_env: Mapping[Any, Any],
 ) -> bool:
-    if not _REAL_GIT:
+    if not _REAL_GIT or not effective_cwd.is_dir():
         return False
     try:
         probe_env = {os.fsdecode(k): os.fsdecode(v) for k, v in effective_env.items()}
@@ -200,10 +209,9 @@ def _effective_git_config_is_safe(
             return False
         if Path(resolved_git).resolve(strict=False) != Path(_REAL_GIT).resolve(strict=False):
             return False
-        probe_env["GIT_CEILING_DIRECTORIES"] = str(basetemp_resolved.parent)
         res = _ORIG_RUN(
-            [_REAL_GIT, "--no-optional-locks", "config", "--list", "--null", "--includes"],
-            cwd=str(basetemp_resolved),
+            [_REAL_GIT, "--no-optional-locks", "config", "--list", "--null", "--includes", "--show-scope"],
+            cwd=str(effective_cwd),
             env=probe_env,
             capture_output=True,
             check=False,
@@ -213,12 +221,18 @@ def _effective_git_config_is_safe(
         return False
     if res.returncode != 0:
         return False
-    for raw_item in res.stdout.split(b"\0"):
-        if not raw_item:
+    tokens = res.stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return False
+    for idx in range(0, len(tokens), 2):
+        scope = os.fsdecode(tokens[idx]).strip().lower()
+        if scope in ("local", "worktree"):
             continue
-        raw_key, _sep, _raw_val = raw_item.partition(b"\n")
+        raw_key, _sep, _raw_val = tokens[idx + 1].partition(b"\n")
         key = os.fsdecode(raw_key).strip().lower()
-        if key in _UNSAFE_GIT_CONFIG_KEYS or key.startswith("includeif."):
+        if _is_unsafe_config_key(key):
             return False
     return True
 
@@ -303,7 +317,7 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
         parsed = _parse_git_init_target(executable, args, cwd)
         if parsed is None:
             return None
-        target_resolved, has_positional_target, git_cmd = parsed
+        target_resolved, effective_cwd, has_positional_target, git_cmd = parsed
         config = _ACTIVE_CONFIG_STACK[-1]
         created = config.stash.get(_CREATED_GIT_REPOS_KEY, None)
         if created is None or target_resolved in created:
@@ -320,7 +334,7 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
             target_resolved, basetemp_resolved, uid, require_exist=not has_positional_target
         ):
             return None
-        if not _effective_git_config_is_safe(git_cmd, basetemp_resolved, effective_env):
+        if not _effective_git_config_is_safe(git_cmd, effective_cwd, effective_env):
             return None
         git_dir = target_resolved / ".git"
         if os.path.lexists(git_dir):

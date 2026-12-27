@@ -10283,6 +10283,232 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                             self.assertTrue(res.get("errors"), (entrypoint, scenario, res))
                             self.assertTrue(draft.exists(), (entrypoint, scenario, res))
 
+    def test_b_worktree_cleanup_preserves_late_write_after_archive_during_final_proc_scan(self) -> None:
+        import time
+        from control_plane.infra import worktree_maintenance
+
+        for entrypoint in ("prune_stale", "release_inactive"):
+            for scenario in (
+                "overwrite_same_length_during_3rd_proc_scan",
+                "create_late_file_during_3rd_proc_scan",
+                "no_concurrent_write_control",
+            ):
+                with self.subTest(wm_entry=entrypoint, scenario=scenario):
+                    with tempfile.TemporaryDirectory(prefix="wm-b-late-") as tmpdir:
+                        base = Path(tmpdir).resolve()
+                        root = base / "repo"
+                        root.mkdir(parents=True, exist_ok=True)
+                        _git(root, "init", "-q", "-b", "dev")
+                        _git(root, "config", "user.email", "test@example.com")
+                        _git(root, "config", "user.name", "Test User")
+                        (root / "README.md").write_text("seed\n", encoding="utf-8")
+                        _git(root, "add", "README.md")
+                        _git(root, "commit", "-q", "-m", "init")
+
+                        wt = base / "wt"
+                        _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
+                        draft = wt / "draft.txt"
+                        draft.write_text("first", encoding="utf-8")
+                        old = time.time() - 4 * 86400
+                        os.utime(wt, (old, old))
+
+                        archive_root = base / "ext-archive"
+                        (root / "ai-status.json").write_text('{"tasks":[]}\n', encoding="utf-8")
+                        # Omit supervisor.disk_guard to match the reproduced configuration.
+                        cfg = {
+                            "paths": {
+                                "status_file": str(root / "ai-status.json"),
+                                "activity_log": str(root / "ai-activity-log.jsonl"),
+                                "state_file": str(root / ".orchestrator/state.json"),
+                            },
+                            "branch_strategy": {
+                                "worker_worktrees": {"enabled": True, "root": ".artifacts/worktrees/auto"},
+                            },
+                        }
+                        settings = {
+                            "worktree_retention_days": 3,
+                            "max_worktrees_removed_per_tick": 20,
+                            "archive_root": str(archive_root),
+                        }
+
+                        orig_proc_texts = worktree_maintenance._safe_process_reference_texts
+                        calls = {"n": 0}
+
+                        def wrapped_proc_texts(proc: Path = Path("/proc")):
+                            calls["n"] += 1
+                            if calls["n"] == 3:
+                                if scenario == "overwrite_same_length_during_3rd_proc_scan":
+                                    draft.write_text("final", encoding="utf-8")
+                                elif scenario == "create_late_file_during_3rd_proc_scan":
+                                    (wt / "late.txt").write_text("final", encoding="utf-8")
+                            return orig_proc_texts(proc)
+
+                        with mock.patch.object(
+                            worktree_maintenance, "_safe_process_reference_texts", side_effect=wrapped_proc_texts
+                        ):
+                            if entrypoint == "prune_stale":
+                                res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings)
+                            else:
+                                res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings)
+
+                        if scenario == "no_concurrent_write_control":
+                            self.assertEqual(
+                                (res["removed"], res["archived"], res["failed"]),
+                                (1, 1, 0),
+                                (entrypoint, scenario, res),
+                            )
+                            self.assertFalse(wt.exists(), (entrypoint, scenario, res))
+                            restored = list(archive_root.glob("*/files/draft.txt"))
+                            self.assertEqual(len(restored), 1, restored)
+                            self.assertEqual(restored[0].read_text(encoding="utf-8"), "first")
+                        else:
+                            self.assertGreaterEqual(calls["n"], 3, (entrypoint, scenario, calls, res))
+                            self.assertEqual(
+                                (res["removed"], res["archived"], res["failed"]),
+                                (0, 0, 1),
+                                (entrypoint, scenario, res),
+                            )
+                            self.assertTrue(wt.exists(), (entrypoint, scenario, res))
+                            if scenario == "overwrite_same_length_during_3rd_proc_scan":
+                                self.assertEqual(draft.read_text(encoding="utf-8"), "final", (entrypoint, scenario, res))
+                            else:
+                                self.assertEqual(draft.read_text(encoding="utf-8"), "first", (entrypoint, scenario, res))
+                                self.assertEqual(
+                                    (wt / "late.txt").read_text(encoding="utf-8"),
+                                    "final",
+                                    (entrypoint, scenario, res),
+                                )
+                            leftover_bundles = list(archive_root.iterdir()) if archive_root.exists() else []
+                            self.assertEqual(leftover_bundles, [], (entrypoint, scenario, leftover_bundles))
+
+    def test_d_worktree_cleanup_preserves_open_task_parent_dir_and_symlink_alias(self) -> None:
+        import getpass
+        import time
+        from control_plane.infra import worktree_maintenance
+
+        for entrypoint in ("prune_stale", "release_inactive"):
+            for scenario in (
+                "open_parent_dir_trailing_slash",
+                "open_symlink_alias_file",
+                "open_symlink_alias_parent_dir",
+                "open_direct_real_file_control",
+                "open_sibling_other_control",
+                "done_task_control",
+            ):
+                with self.subTest(wm_entry=entrypoint, scenario=scenario):
+                    with tempfile.TemporaryDirectory(prefix="wm-d-ref-") as tmpdir:
+                        base = Path(tmpdir).resolve()
+                        root = base / "repo"
+                        root.mkdir(parents=True, exist_ok=True)
+                        _git(root, "init", "-q", "-b", "dev")
+                        _git(root, "config", "user.email", "test@example.com")
+                        _git(root, "config", "user.name", "Test User")
+                        (root / "README.md").write_text("seed\n", encoding="utf-8")
+                        _git(root, "add", "README.md")
+                        _git(root, "commit", "-q", "-m", "init")
+
+                        run_dir = base / "orch-1234567890"
+                        pytest_of = run_dir / f"pytest-of-{getpass.getuser()}"
+                        pytest_run = pytest_of / "pytest-0"
+                        case_dir = pytest_run / "test_session0"
+                        case_dir.mkdir(parents=True, exist_ok=True)
+                        run_link = pytest_of / "pytest-current"
+                        run_link.symlink_to(pytest_run)
+                        case_link = pytest_run / "test_sessioncurrent"
+                        case_link.symlink_to(case_dir)
+
+                        wt = case_dir / "wt"
+                        _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
+                        only_copy = wt / "only-copy.txt"
+                        only_copy.write_text("unique draft content\n", encoding="utf-8")
+                        sibling_other = pytest_run / "other"
+                        sibling_other.mkdir(parents=True, exist_ok=True)
+                        (sibling_other / "keep.txt").write_text("other\n", encoding="utf-8")
+                        inner_other = case_dir / "other"
+                        inner_other.mkdir(parents=True, exist_ok=True)
+                        (inner_other / "keep.txt").write_text("inner other\n", encoding="utf-8")
+
+                        alias_file = case_link / "wt" / "only-copy.txt"
+                        self.assertTrue(os.path.samefile(alias_file, only_copy))
+
+                        old = time.time() - 4 * 86400
+                        os.utime(wt, (old, old))
+
+                        if scenario == "open_parent_dir_trailing_slash":
+                            tasks = [{"id": "TASK-D1", "status": "in_progress", "artifacts": [f"{case_dir}/"]}]
+                            expect_keep = True
+                        elif scenario == "open_symlink_alias_file":
+                            tasks = [{"id": "TASK-D2", "status": "in_progress", "artifacts": [str(alias_file)]}]
+                            expect_keep = True
+                        elif scenario == "open_symlink_alias_parent_dir":
+                            tasks = [{"id": "TASK-D3", "status": "in_progress", "artifacts": [f"{case_link}/"]}]
+                            expect_keep = True
+                        elif scenario == "open_direct_real_file_control":
+                            tasks = [{"id": "TASK-D4", "status": "in_progress", "artifacts": [str(only_copy)]}]
+                            expect_keep = True
+                        elif scenario == "open_sibling_other_control":
+                            tasks = [
+                                {
+                                    "id": "TASK-D5",
+                                    "status": "in_progress",
+                                    "artifacts": [f"{sibling_other}/", f"{inner_other}/"],
+                                }
+                            ]
+                            expect_keep = False
+                        else:
+                            tasks = [
+                                {
+                                    "id": "TASK-D6",
+                                    "status": "done",
+                                    "artifacts": [f"{case_dir}/", str(alias_file)],
+                                }
+                            ]
+                            expect_keep = False
+
+                        archive_root = base / "ext-archive"
+                        status_path = root / "ai-status.json"
+                        status_path.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
+                        cfg = {
+                            "paths": {
+                                "status_file": str(status_path),
+                                "activity_log": str(root / "ai-activity-log.jsonl"),
+                                "state_file": str(root / ".orchestrator/state.json"),
+                            },
+                            "branch_strategy": {
+                                "worker_worktrees": {"enabled": True, "root": ".artifacts/worktrees/auto"},
+                            },
+                            "supervisor": {
+                                "disk_guard": {
+                                    "enabled": True,
+                                    "worktree_retention_days": 3,
+                                    "max_worktrees_removed_per_tick": 20,
+                                    "remove_dirty_worktrees": False,
+                                }
+                            },
+                        }
+                        settings = {
+                            "worktree_retention_days": 3,
+                            "max_worktrees_removed_per_tick": 20,
+                            "archive_root": str(archive_root),
+                        }
+
+                        if entrypoint == "prune_stale":
+                            res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings)
+                        else:
+                            res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings)
+
+                        if expect_keep:
+                            self.assertEqual((res["removed"], res["archived"]), (0, 0), (entrypoint, scenario, res))
+                            self.assertTrue(only_copy.exists(), (entrypoint, scenario, res))
+                            leftover_bundles = list(archive_root.iterdir()) if archive_root.exists() else []
+                            self.assertEqual(leftover_bundles, [], (entrypoint, scenario, leftover_bundles))
+                        else:
+                            self.assertEqual((res["removed"], res["archived"]), (1, 1), (entrypoint, scenario, res))
+                            self.assertFalse(wt.exists(), (entrypoint, scenario, res))
+                            restored = list(archive_root.glob("*/files/only-copy.txt"))
+                            self.assertEqual(len(restored), 1, restored)
+                            self.assertEqual(restored[0].read_text(encoding="utf-8"), "unique draft content\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -266,6 +266,113 @@ def _path_reference_candidates(
     return candidates
 
 
+_ABS_PATH_TOKEN_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'`(\[「（，、；：:]))(?:/[^\s\"'`()\[\]<>「」（），、；：:。！？]+)"
+)
+_REL_PATH_TOKEN_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'`(\[「（，、；：:]))(?:\.{0,2}/)?[A-Za-z0-9._-]+(?:/[^\s\"'`()\[\]<>「」（），、；：:。！？]+)+"
+)
+_URL_SPAN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+
+
+def _is_too_broad_ancestor(candidate: Path, repo_resolved: Path | None) -> bool:
+    if candidate == Path(candidate.anchor):
+        return True
+    broad_roots: list[Path] = []
+    for raw in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
+        try:
+            broad_roots.append(Path(raw).resolve(strict=False))
+        except OSError:
+            pass
+    try:
+        broad_roots.append(Path.home().resolve(strict=False))
+    except OSError:
+        pass
+    for root in broad_roots:
+        if candidate == root or _path_is_within_resolved(root, candidate):
+            return True
+    if repo_resolved is not None and (
+        candidate == repo_resolved or _path_is_within_resolved(repo_resolved, candidate)
+    ):
+        return True
+    return False
+
+
+def _extract_path_tokens_from_text(text: str) -> Iterable[str]:
+    stripped = text.strip()
+    if stripped and "\n" not in stripped and "/" in stripped and "://" not in stripped:
+        if "*" not in stripped and "?" not in stripped:
+            yield stripped
+    cleaned = _URL_SPAN_RE.sub(" ", text)
+    for pattern in (_ABS_PATH_TOKEN_RE, _REL_PATH_TOKEN_RE):
+        for match in pattern.finditer(cleaned):
+            token = match.group(0)
+            if "*" in token or "?" in token:
+                continue
+            yield token
+            trimmed = token.rstrip(".,;:!?)'\"`]")
+            if trimmed != token and "/" in trimmed:
+                yield trimmed
+
+
+def _open_task_references_path(
+    open_texts: tuple[str, ...],
+    path: Path,
+    *,
+    repo_root: Path | None = None,
+    raw_path: str = "",
+) -> bool:
+    candidates = _path_reference_candidates(path, repo_root, raw_path)
+    if any(path_referenced_in_text(text, cand) for text in open_texts for cand in candidates):
+        return True
+    target_resolved_set: set[Path] = set()
+    try:
+        target_resolved_set.add(path.resolve(strict=False))
+    except OSError:
+        target_resolved_set.add(path)
+    if raw_path:
+        try:
+            target_resolved_set.add(Path(raw_path).expanduser().resolve(strict=False))
+        except OSError:
+            pass
+    repo_resolved: Path | None = None
+    if repo_root is not None:
+        try:
+            repo_resolved = repo_root.resolve(strict=False)
+        except OSError:
+            repo_resolved = repo_root
+    seen_tokens: set[str] = set()
+    for text in open_texts:
+        if "/" not in text:
+            continue
+        for token in _extract_path_tokens_from_text(text):
+            if token in seen_tokens:
+                continue
+            seen_tokens.add(token)
+            if token.startswith("/"):
+                ref_path = Path(token)
+            elif token.startswith("~/"):
+                ref_path = Path(token).expanduser()
+            elif repo_root is not None:
+                ref_path = repo_root / token
+            else:
+                continue
+            try:
+                ref_resolved = ref_path.resolve(strict=False)
+            except OSError:
+                continue
+            for target_res in target_resolved_set:
+                if _path_is_within_resolved(ref_resolved, target_res):
+                    return True
+                if (
+                    not _is_too_broad_ancestor(ref_resolved, repo_resolved)
+                    and ref_resolved.is_dir()
+                    and _path_is_within_resolved(target_res, ref_resolved)
+                ):
+                    return True
+    return False
+
+
 def _path_overlaps_active_root(
     path: Path,
     active_root: Path,
@@ -362,7 +469,7 @@ def _state_file_active_protection_reason(
     return None
 
 
-def _live_path_protection_reason(
+def _live_metadata_protection_reason(
     path: Path,
     *,
     repo_root: Path | None = None,
@@ -373,39 +480,9 @@ def _live_path_protection_reason(
     active_run_names: set[str] | tuple[str, ...] | None = None,
     active_scratch_roots: set[Path] | tuple[Path, ...] | None = None,
     open_texts: tuple[str, ...] | None = None,
-    process_texts: list[str] | None = None,
     fresh: bool = False,
-    proc: Path = Path("/proc"),
     check_session_claim: bool = False,
 ) -> str | None:
-    # Run expensive external process and socket scans FIRST so the subsequent
-    # session-claim, active-state, and task-board reads reflect mutations made
-    # while those scans were in progress.
-    eff_proc_texts = process_texts
-    if fresh or eff_proc_texts is None:
-        eff_proc_texts, proc_err = _safe_process_reference_texts(proc)
-        if proc_err is not None or eff_proc_texts is None:
-            return f"query failed: {proc_err or 'process query failed'}"
-    proc_candidates = {str(path)}
-    try:
-        proc_candidates.add(str(path.resolve()))
-    except OSError:
-        pass
-    if raw_path:
-        proc_candidates.add(raw_path)
-    if any(
-        path_referenced_in_text(text, cand)
-        for text in eff_proc_texts
-        for cand in proc_candidates
-    ):
-        return "in use by live process"
-
-    sock_reason, sock_err = socket_in_use_reason(path, proc=proc)
-    if sock_reason == "proc_unreadable":
-        return f"query failed: {sock_err or 'cannot inspect bound unix sockets'}"
-    if sock_reason is not None:
-        return "in use by bound unix socket"
-
     if check_session_claim:
         claim_reason = _session_claim_protection_reason(path)
         if claim_reason is not None:
@@ -452,11 +529,70 @@ def _live_path_protection_reason(
         eff_open_texts, board_err = _load_open_task_texts(config)
         if board_err is not None or eff_open_texts is None:
             return f"query failed: {board_err or 'unreadable status_file'}"
-    if eff_open_texts:
-        candidates = _path_reference_candidates(path, repo_root, raw_path)
-        if any(path_referenced_in_text(text, cand) for text in eff_open_texts for cand in candidates):
-            return "open task reference"
+    if eff_open_texts and _open_task_references_path(
+        eff_open_texts, path, repo_root=repo_root, raw_path=raw_path
+    ):
+        return "open task reference"
     return None
+
+
+def _live_path_protection_reason(
+    path: Path,
+    *,
+    repo_root: Path | None = None,
+    raw_path: str = "",
+    config: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+    active_roots: set[str] | None = None,
+    active_run_names: set[str] | tuple[str, ...] | None = None,
+    active_scratch_roots: set[Path] | tuple[Path, ...] | None = None,
+    open_texts: tuple[str, ...] | None = None,
+    process_texts: list[str] | None = None,
+    fresh: bool = False,
+    proc: Path = Path("/proc"),
+    check_session_claim: bool = False,
+) -> str | None:
+    # Run expensive external process and socket scans FIRST so the subsequent
+    # session-claim, active-state, and task-board reads reflect mutations made
+    # while those scans were in progress.
+    eff_proc_texts = process_texts
+    if fresh or eff_proc_texts is None:
+        eff_proc_texts, proc_err = _safe_process_reference_texts(proc)
+        if proc_err is not None or eff_proc_texts is None:
+            return f"query failed: {proc_err or 'process query failed'}"
+    proc_candidates = {str(path)}
+    try:
+        proc_candidates.add(str(path.resolve()))
+    except OSError:
+        pass
+    if raw_path:
+        proc_candidates.add(raw_path)
+    if any(
+        path_referenced_in_text(text, cand)
+        for text in eff_proc_texts
+        for cand in proc_candidates
+    ):
+        return "in use by live process"
+
+    sock_reason, sock_err = socket_in_use_reason(path, proc=proc)
+    if sock_reason == "proc_unreadable":
+        return f"query failed: {sock_err or 'cannot inspect bound unix sockets'}"
+    if sock_reason is not None:
+        return "in use by bound unix socket"
+
+    return _live_metadata_protection_reason(
+        path,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        config=config,
+        state=state,
+        active_roots=active_roots,
+        active_run_names=active_run_names,
+        active_scratch_roots=active_scratch_roots,
+        open_texts=open_texts,
+        fresh=fresh,
+        check_session_claim=check_session_claim,
+    )
 
 
 def _worktree_in_use(
@@ -1109,7 +1245,7 @@ def _verify_archived_files_match_worktree(
                 return [f"archive verification failed: copied symlink mismatch for {rel_path}"]
         elif kind == "file":
             dst = files_root / rel_path
-            if not dst.is_file() or not src.is_file() or _sha256_file(src) != _sha256_file(dst):
+            if src.is_symlink() or not dst.is_file() or not src.is_file() or _sha256_file(src) != _sha256_file(dst):
                 return [f"archive verification failed: copied file mismatch for {rel_path}"]
         else:
             return [f"archive verification failed: unknown archived entry kind {kind!r} for {rel_path}"]
@@ -1587,63 +1723,8 @@ def _cleanup_registered_worktree(
             return
         shutil.rmtree(archive_dir, ignore_errors=True)
 
-    # Re-check HEAD ref reachability before final protection barrier.
-    if not allow_unarchived_force:
-        post_unreachable = _worktree_head_unreachable_reason(repo_root, worktree)
-        if post_unreachable is not None:
-            _drop_stale_archive()
-            return {
-                "removed": False,
-                "archived": None,
-                "warning": None,
-                "error": f"worktree preserved before removal: {post_unreachable}"[:240],
-            }
-
-    # Re-check hidden index flags before final protection barrier (covers clean worktrees too).
-    post_hidden_paths, _post_ls_files_v_raw, post_hidden_err = _worktree_hidden_index_entries(worktree)
-    if post_hidden_err is not None or (post_hidden_paths and not allow_unarchived_force):
-        _drop_stale_archive()
-        detail = (
-            post_hidden_err
-            if post_hidden_err is not None
-            else f"assume-unchanged/skip-worktree entries: {', '.join(post_hidden_paths[:5])}"
-        )
-        return {
-            "removed": False,
-            "archived": None,
-            "warning": None,
-            "error": f"dirty worktree preserved before removal: {detail}"[:240],
-        }
-
-    # Integrity re-check against the verified archive snapshot.
-    if archive_dir is not None and archive_snapshot is not None:
-        current_fp, fp_errors = _capture_worktree_state_fingerprint(worktree)
-        if fp_errors or current_fp is None or current_fp != archive_snapshot["fingerprint"]:
-            _drop_stale_archive()
-            return {
-                "removed": False,
-                "archived": None,
-                "warning": None,
-                "error": "dirty worktree changed before removal; preserved original",
-            }
-        mismatch = _verify_archived_files_match_worktree(
-            worktree,
-            archive_dir,
-            archive_snapshot["manifest"],
-            archive_snapshot["paths_to_copy"],
-            archive_snapshot["confirmed_deletions"],
-        )
-        if mismatch:
-            _drop_stale_archive()
-            return {
-                "removed": False,
-                "archived": None,
-                "warning": None,
-                "error": f"dirty worktree changed before removal: {mismatch[0]}"[:240],
-            }
-
-    # Final protection barrier immediately before `git worktree remove` (AFTER
-    # all expensive git, archive, fingerprint, and verify checks).
+    # Phase 1: Expensive external protection barrier (recursive nested scan,
+    # /proc scan, unix socket scan, plus session-claim/state/board checks).
     release_reason = _release_root_protection_reason(worktree, repo_root)
     if release_reason is not None:
         _drop_stale_archive()
@@ -1699,6 +1780,110 @@ def _cleanup_registered_worktree(
             "warning": f"skipped protected worktree: {post_reason}",
             "error": None,
         }
+
+    # Phase 2: Worktree & archive state integrity re-verification AFTER all
+    # recursive, /proc, and unix socket scans, immediately before removal.
+    if not allow_unarchived_force:
+        post_unreachable = _worktree_head_unreachable_reason(repo_root, worktree)
+        if post_unreachable is not None:
+            _drop_stale_archive()
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": f"worktree preserved before removal: {post_unreachable}"[:240],
+            }
+
+    post_hidden_paths, _post_ls_files_v_raw, post_hidden_err = _worktree_hidden_index_entries(worktree)
+    if post_hidden_err is not None or (post_hidden_paths and not allow_unarchived_force):
+        _drop_stale_archive()
+        detail = (
+            post_hidden_err
+            if post_hidden_err is not None
+            else f"assume-unchanged/skip-worktree entries: {', '.join(post_hidden_paths[:5])}"
+        )
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"dirty worktree preserved before removal: {detail}"[:240],
+        }
+
+    if archive_dir is not None and archive_snapshot is not None:
+        current_fp, fp_errors = _capture_worktree_state_fingerprint(worktree)
+        if fp_errors or current_fp is None or current_fp != archive_snapshot["fingerprint"]:
+            _drop_stale_archive()
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": "dirty worktree changed before removal; preserved original",
+            }
+        mismatch = _verify_archived_files_match_worktree(
+            worktree,
+            archive_dir,
+            archive_snapshot["manifest"],
+            archive_snapshot["paths_to_copy"],
+            archive_snapshot["confirmed_deletions"],
+        )
+        if mismatch:
+            _drop_stale_archive()
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": f"dirty worktree changed before removal: {mismatch[0]}"[:240],
+            }
+
+    # Phase 3: Fast final metadata barrier (no extra /proc or socket scans) so
+    # board, active-state, and session-claim mutations during Phase 2 are also
+    # caught immediately before `git worktree remove`.
+    final_release_reason = _release_root_protection_reason(worktree, repo_root)
+    if final_release_reason is not None:
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "skipped": True,
+            "warning": f"skipped protected worktree: {final_release_reason}",
+            "error": None,
+        }
+    final_meta_overlap = _archive_overlap_reason(worktree, settings, archive_dir=archive_dir)
+    if final_meta_overlap is not None:
+        _drop_stale_archive()
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"worktree preserved: {final_meta_overlap}"[:240],
+        }
+    final_meta_reason = _live_metadata_protection_reason(
+        worktree,
+        repo_root=repo_root,
+        raw_path=raw_path,
+        config=config,
+        state=state,
+        fresh=True,
+        check_session_claim=True,
+    )
+    if final_meta_reason is not None:
+        _drop_stale_archive()
+        if final_meta_reason.startswith("query failed:"):
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": f"worktree preserved: {final_meta_reason}"[:240],
+            }
+        return {
+            "removed": False,
+            "archived": None,
+            "skipped": True,
+            "warning": f"skipped protected worktree: {final_meta_reason}",
+            "error": None,
+        }
+
+    # Phase 4: Execute removal.
 
     command = ["worktree", "remove"]
     force_remove = allow_unarchived_force or (

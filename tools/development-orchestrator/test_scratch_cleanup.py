@@ -3215,6 +3215,377 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
             self.assertEqual(len(manifest["repos"]), 7, sorted(manifest["repos"]))
             scratch.Sweep._remove(run_dir)
 
+    def test_p_loaded_shared_library_in_maps_keeps_in_use_and_query_failure_protects(self) -> None:
+        import _ctypes
+        import shutil
+        from control_plane.infra import worktree_maintenance
+
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        def build_iso_proc(base_proc: Path, pid: int | None) -> None:
+            if base_proc.exists():
+                for child in base_proc.iterdir():
+                    if child.is_symlink() or child.is_file():
+                        child.unlink()
+                    else:
+                        shutil.rmtree(child)
+            base_proc.mkdir(parents=True, exist_ok=True)
+            (base_proc / "net").symlink_to("/proc/net")
+            if pid is not None:
+                (base_proc / str(pid)).symlink_to(f"/proc/{pid}")
+
+        with self.subTest(scenario="mapped_so_in_use_then_released"):
+            run_dir, state = self._ended_run("r11-p-mapped-so")
+            so_src = _ctypes.__file__
+            assert so_src is not None
+            runner_code = (
+                "import pathlib, pytest, shutil, subprocess, sys\n"
+                "target, so_src = sys.argv[1:3]\n"
+                "state = {'fired': False}\n"
+                "class _LibHook:\n"
+                "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                "    def pytest_runtest_call(self, item):\n"
+                "        if not state['fired']:\n"
+                "            state['fired'] = True\n"
+                "            tp = item.funcargs['tmp_path']\n"
+                "            mylib = tp / 'mylib'\n"
+                "            mylib.mkdir(parents=True, exist_ok=True)\n"
+                "            rc = subprocess.run(['git', 'init', '-q', str(mylib)], check=False).returncode\n"
+                "            assert rc == 0, rc\n"
+                "            shutil.copy2(so_src, mylib / 'libfixture.so')\n"
+                "        yield\n"
+                "pytest_rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_LibHook()])\n"
+                "assert pytest_rc == 0 and state['fired'], (pytest_rc, state)\n"
+            )
+            env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+            env.pop("PYTEST_DEBUG_TEMPROOT", None)
+            run_res = subprocess.run(
+                [sys.executable, "-c", runner_code, pytest_target, so_src],
+                env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(run_res.returncode, 0, run_res.stdout + run_res.stderr)
+            self.assertIn("7 passed", run_res.stdout, run_res.stdout + run_res.stderr)
+
+            basetemp = run_dir / pytest_of_name / "pytest-0"
+            case_dir = basetemp / "test_unreadable_candidate_neve0"
+            so_path = case_dir / "mylib" / "libfixture.so"
+            manifest = json.loads((basetemp / scratch.PYTEST_PROVENANCE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest.get("version"), 2, manifest)
+            self.assertEqual(len(manifest["repos"]), 8, sorted(manifest["repos"]))
+
+            child_code = (
+                "import ctypes, sys\n"
+                "so = sys.stdin.readline().strip()\n"
+                "lib = ctypes.CDLL(so)\n"
+                "sys.stdout.write('LOADED\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.stdin.read()\n"
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            iso_proc = self.repo.parent / "r11-p-iso-proc"
+            try:
+                assert child.stdin is not None and child.stdout is not None
+                child.stdin.write(f"{so_path}\n")
+                child.stdin.flush()
+                self.assertEqual(child.stdout.readline().strip(), "LOADED")
+                maps_text = Path(f"/proc/{child.pid}/maps").read_text(encoding="utf-8", errors="replace")
+                self.assertIn(str(so_path), maps_text)
+                fd_targets = []
+                for fd_entry in Path(f"/proc/{child.pid}/fd").iterdir():
+                    try:
+                        fd_targets.append(os.readlink(fd_entry))
+                    except OSError:
+                        pass
+                self.assertFalse(any(str(so_path) in t for t in fd_targets), fd_targets)
+
+                build_iso_proc(iso_proc, child.pid)
+                self.offset = 7 * 3600.0
+                for apply_flag in (False, True):
+                    sw = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=iso_proc,
+                    )
+                    rep = sw.run()
+                    self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (apply_flag, rep))
+                    self.assertEqual(rep["kept"], {"in_use": 1}, (apply_flag, rep))
+                    self.assertEqual(rep["errors"], [], (apply_flag, rep))
+                    self.assertIsNone(child.poll(), "child exited unexpectedly")
+                    maps_after = Path(f"/proc/{child.pid}/maps").read_text(encoding="utf-8", errors="replace")
+                    self.assertIn(str(so_path), maps_after)
+                    self.assertNotIn("(deleted)", maps_after)
+                    self.assertTrue(so_path.exists(), apply_flag)
+            finally:
+                if child.stdin is not None and not child.stdin.closed:
+                    child.stdin.close()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=10)
+                if child.stdout is not None:
+                    child.stdout.close()
+                if child.stderr is not None:
+                    child.stderr.close()
+
+            # Positive control: once the child exits and unmaps libfixture.so, cleanup succeeds.
+            build_iso_proc(iso_proc, None)
+            sw_after = scratch.Sweep(
+                scratch.scratch_cleanup_settings(self.config),
+                repo_root=self.repo, state=state, apply=True, proc=iso_proc,
+            )
+            rep_after = sw_after.run()
+            self.assertEqual((rep_after["removed"], rep_after["archived"]), (1, 0), rep_after)
+            self.assertEqual(rep_after["errors"], [], rep_after)
+            self.assertFalse(run_dir.exists(), run_dir)
+
+        with self.subTest(scenario="maps_unreadable_fails_closed"):
+            run_dir, state = self._ended_run("r11-p-maps-unreadable")
+            self._make_pytest_case_dir(run_dir, "test_maps_err", case_num=0)
+            sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            fake_proc = self.repo.parent / "r11-p-fake-proc"
+            maps_file = fake_proc / str(sleeper.pid) / "maps"
+            try:
+                pid_dir = fake_proc / str(sleeper.pid)
+                (pid_dir / "fd").mkdir(parents=True, exist_ok=True)
+                (fake_proc / "net").symlink_to("/proc/net")
+                (pid_dir / "cmdline").write_bytes(b"python3\0")
+                (pid_dir / "environ").write_bytes(b"")
+                (pid_dir / "cwd").symlink_to("/tmp")
+                (pid_dir / "exe").symlink_to(sys.executable)
+                maps_file.write_text("", encoding="utf-8")
+                os.chmod(maps_file, 0o000)
+
+                self.offset = 7 * 3600.0
+                for apply_flag in (False, True):
+                    sw = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=fake_proc,
+                    )
+                    rep = sw.run()
+                    self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (apply_flag, rep))
+                    self.assertEqual(rep["kept"], {"proc_unreadable": 1}, (apply_flag, rep))
+                    self.assertTrue(
+                        any("maps" in err and "process query failed" in err for err in rep["errors"]),
+                        (apply_flag, rep),
+                    )
+                    self.assertTrue(run_dir.exists(), apply_flag)
+            finally:
+                if maps_file.exists():
+                    os.chmod(maps_file, 0o600)
+                sleeper.terminate()
+                sleeper.wait(timeout=10)
+                if run_dir.exists():
+                    scratch.Sweep._remove(run_dir)
+                if fake_proc.exists():
+                    shutil.rmtree(fake_proc, ignore_errors=True)
+
+        with self.subTest(scenario="worktree_maintenance_protects_mapped_so"):
+            wt_base = self.repo.parent / "r11-p-wm-wt"
+            wt_base.mkdir(parents=True, exist_ok=True)
+            wt_repo = wt_base / "repo"
+            wt_repo.mkdir(parents=True, exist_ok=True)
+            git(wt_repo, "init", "-q", "-b", "dev")
+            (wt_repo / "README.md").write_text("seed\n", encoding="utf-8")
+            git(wt_repo, "add", "README.md")
+            git(wt_repo, "commit", "-q", "-m", "init")
+            wt = wt_base / "wt"
+            git(wt_repo, "worktree", "add", "-q", "--detach", str(wt), "dev")
+            so_src = _ctypes.__file__
+            assert so_src is not None
+            wt_so = wt / "libfixture.so"
+            shutil.copy2(so_src, wt_so)
+            old = time.time() - 4 * 86400
+            os.utime(wt, (old, old))
+            status_path = wt_repo / "ai-status.json"
+            status_path.write_text('{"tasks":[]}\n', encoding="utf-8")
+            wm_cfg = {
+                "paths": {
+                    "status_file": str(status_path),
+                    "activity_log": str(wt_repo / "ai-activity-log.jsonl"),
+                    "state_file": str(wt_repo / ".orchestrator/state.json"),
+                },
+                "branch_strategy": {"worker_worktrees": {"enabled": True, "root": ".artifacts/worktrees/auto"}},
+            }
+            wm_settings = {
+                "worktree_retention_days": 3,
+                "max_worktrees_removed_per_tick": 20,
+                "archive_root": str(wt_base / "archive"),
+            }
+            child_code = (
+                "import ctypes, sys\n"
+                "so = sys.stdin.readline().strip()\n"
+                "lib = ctypes.CDLL(so)\n"
+                "sys.stdout.write('LOADED\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.stdin.read()\n"
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            iso_proc = wt_base / "iso-proc"
+            try:
+                assert child.stdin is not None and child.stdout is not None
+                child.stdin.write(f"{wt_so}\n")
+                child.stdin.flush()
+                self.assertEqual(child.stdout.readline().strip(), "LOADED")
+                build_iso_proc(iso_proc, child.pid)
+                res = worktree_maintenance.prune_stale_worker_worktrees(
+                    wm_cfg, {"workers": {}}, wm_settings, proc=iso_proc
+                )
+                self.assertEqual((res["removed"], res["archived"]), (0, 0), res)
+                self.assertTrue(wt_so.exists(), res)
+            finally:
+                if child.stdin is not None and not child.stdin.closed:
+                    child.stdin.close()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=10)
+                if child.stdout is not None:
+                    child.stdout.close()
+                if child.stderr is not None:
+                    child.stderr.close()
+
+            build_iso_proc(iso_proc, None)
+            res_after = worktree_maintenance.prune_stale_worker_worktrees(
+                wm_cfg, {"workers": {}}, wm_settings, proc=iso_proc
+            )
+            self.assertEqual((res_after["removed"], res_after["archived"]), (1, 1), res_after)
+            self.assertFalse(wt.exists(), res_after)
+
+    def test_a_relative_git_config_global_cwd_and_dash_c_not_attested(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        with self.subTest(scenario="relative_git_config_global_cwd_and_dash_c"):
+            run_dir, state = self._ended_run("r11-a-rel-gitconfig")
+            ext_tpl = self.repo.parent / "r11-ext-tpl"
+            hooks_dir = ext_tpl / "hooks"
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            special_hook = hooks_dir / "special"
+            special_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            special_hook.chmod(0o755)
+            global_cfg = self.repo.parent / "r11-global.gitconfig"
+            global_cfg.write_text(f"[init]\n\ttemplateDir = {ext_tpl}\n", encoding="utf-8")
+
+            runner_code = (
+                "import os, pathlib, pytest, subprocess, sys\n"
+                "target, global_cfg = sys.argv[1:3]\n"
+                "state = {'fired': False, 'copied': {}, 'rcs': {}}\n"
+                "class _RelCfgHook:\n"
+                "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                "    def pytest_runtest_call(self, item):\n"
+                "        if not state['fired']:\n"
+                "            state['fired'] = True\n"
+                "            tp = item.funcargs['tmp_path']\n"
+                "            r_cwd = tp / 'rel-cwd-repo'\n"
+                "            r_dash_c = tp / 'rel-dash-c-repo'\n"
+                "            for r in (r_cwd, r_dash_c):\n"
+                "                r.mkdir(parents=True, exist_ok=True)\n"
+                "            env1 = {**os.environ, 'GIT_CONFIG_GLOBAL': os.path.relpath(global_cfg, r_cwd)}\n"
+                "            rc1 = subprocess.run(['git', 'init', '-q'], cwd=r_cwd, env=env1, check=False).returncode\n"
+                "            env2 = {**os.environ, 'GIT_CONFIG_GLOBAL': os.path.relpath(global_cfg, r_dash_c)}\n"
+                "            rc2 = subprocess.run(['git', '-C', str(r_dash_c), 'init', '-q'], env=env2, check=False).returncode\n"
+                "            state['rcs'] = {'cwd': rc1, 'dash_c': rc2}\n"
+                "            for name, r in (('cwd', r_cwd), ('dash_c', r_dash_c)):\n"
+                "                state['copied'][name] = (r / '.git' / 'hooks' / 'special').exists()\n"
+                "                (r / 'local.txt').write_text(f'sole {name}\\n', encoding='utf-8')\n"
+                "        yield\n"
+                "pytest_rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_RelCfgHook()])\n"
+                "assert pytest_rc == 0 and state['fired'], (pytest_rc, state)\n"
+                "assert state['rcs'] == {'cwd': 0, 'dash_c': 0}, state\n"
+                "assert all(state['copied'].values()), state\n"
+                "print('R11A_REL_OK', repr(state))\n"
+            )
+            env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+            for k in ("PYTEST_DEBUG_TEMPROOT", "GIT_TEMPLATE_DIR", "GIT_CONFIG_GLOBAL"):
+                env.pop(k, None)
+            proc = subprocess.run(
+                [sys.executable, "-c", runner_code, pytest_target, str(global_cfg)],
+                env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+            self.assertIn("R11A_REL_OK", proc.stdout, proc.stdout + proc.stderr)
+
+            basetemp = run_dir / pytest_of_name / "pytest-0"
+            case_dir = basetemp / "test_unreadable_candidate_neve0"
+            manifest = json.loads((basetemp / scratch.PYTEST_PROVENANCE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["repos"]), 7, sorted(manifest["repos"]))
+            for repo_name in ("rel-cwd-repo", "rel-dash-c-repo"):
+                self.assertTrue((case_dir / repo_name / "local.txt").exists(), repo_name)
+                self.assertTrue((case_dir / repo_name / ".git" / "hooks" / "special").exists(), repo_name)
+
+            self.offset = 7 * 3600.0
+            for apply_flag in (False, True):
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (apply_flag, rep))
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, (apply_flag, rep))
+                for repo_name in ("rel-cwd-repo", "rel-dash-c-repo"):
+                    self.assertTrue((case_dir / repo_name / "local.txt").exists(), (apply_flag, repo_name))
+            scratch.Sweep._remove(run_dir)
+
+        with self.subTest(scenario="relative_unsafe_config_does_not_precreate_target_dir"):
+            run_dir, _state = self._ended_run("r11-a-rel-no-precreate")
+            global_cfg = self.repo.parent / "r11-global-precreate.gitconfig"
+            # Malformed relative config makes native `git init` exit nonzero;
+            # conftest must not pre-create the missing target dir or `.git`.
+            global_cfg.write_text("[init\n\ttemplateDir = /nonexistent-template\n", encoding="utf-8")
+            runner_code = (
+                "import os, pathlib, pytest, subprocess, sys\n"
+                "target, global_cfg = sys.argv[1:3]\n"
+                "state = {'fired': False, 'existed_during': None, 'rc': None}\n"
+                "class _NoPrecreateHook:\n"
+                "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                "    def pytest_runtest_call(self, item):\n"
+                "        if not state['fired']:\n"
+                "            state['fired'] = True\n"
+                "            tp = item.funcargs['tmp_path']\n"
+                "            missing_target = tp / 'should-not-precreate'\n"
+                "            env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.path.relpath(global_cfg, tp)}\n"
+                "            rc = subprocess.run(['git', 'init', '-q', str(missing_target)], cwd=tp, env=env, check=False).returncode\n"
+                "            state['rc'] = rc\n"
+                "            state['exists_after'] = missing_target.exists()\n"
+                "            state['git_exists_after'] = (missing_target / '.git').exists()\n"
+                "        yield\n"
+                "pytest_rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_NoPrecreateHook()])\n"
+                "assert pytest_rc == 0 and state['fired'], (pytest_rc, state)\n"
+                "assert state['rc'] != 0 and not state['exists_after'] and not state['git_exists_after'], state\n"
+                "print('R11A_NOPRE_OK', repr(state))\n"
+            )
+            env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+            for k in ("PYTEST_DEBUG_TEMPROOT", "GIT_TEMPLATE_DIR", "GIT_CONFIG_GLOBAL"):
+                env.pop(k, None)
+            proc = subprocess.run(
+                [sys.executable, "-c", runner_code, pytest_target, str(global_cfg)],
+                env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+            self.assertIn("R11A_NOPRE_OK", proc.stdout, proc.stdout + proc.stderr)
+            basetemp = run_dir / pytest_of_name / "pytest-0"
+            manifest = json.loads((basetemp / scratch.PYTEST_PROVENANCE_FILENAME).read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["repos"]), 7, sorted(manifest["repos"]))
+            scratch.Sweep._remove(run_dir)
+
 
 if __name__ == "__main__":
     unittest.main()
