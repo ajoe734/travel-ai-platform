@@ -1052,9 +1052,17 @@ class PhoneAcceptanceHarness:
                 result = self.deliver_pbx(str(data.get("thread", "")), str(data.get("state", "")))
                 return self._json_response(start_response, 200, result)
             if path == "/_phone_acceptance/shutdown" and method == "POST":
-                if self._on_shutdown is not None:
-                    threading.Thread(target=self._on_shutdown, daemon=True).start()
-                return self._json_response(start_response, 200, {"status": "stopping"})
+                response = self._json_response(start_response, 200, {"status": "stopping"})
+
+                def shutdown_after_response():
+                    # WSGI 取出內容後才寫入連線。等待寫完或中斷關閉迭代器，避免程序搶先退出。
+                    try:
+                        yield from response
+                    finally:
+                        if self._on_shutdown is not None:
+                            threading.Thread(target=self._on_shutdown, daemon=True).start()
+
+                return shutdown_after_response()
             return self._json_response(start_response, 404, {"error": "未知控制端點"})
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             return self._json_response(start_response, 400, {"error": str(exc)})

@@ -138,10 +138,11 @@ def roster(ctx):
 
 
 def recover_expired(ctx):
-    """主管接續到期或經管理端直接撤權的工作。重跑依最新 ownership 去重。"""
+    """主管接續本店已無執行權的成員工作。重跑依最新 ownership 去重。"""
     members = roster(ctx)
-    active = {m["actor_id"] for m in members if m["active"] and m["role"] in ("MANAGER", "OPERATOR")}
-    lost = {m["actor_id"] for m in members if not m["active"]} - active
+    executors = {m["actor_id"] for m in members if m["active"] and m["role"] in ("MANAGER", "OPERATOR")}
+    # 管理端可直接降為 VIEWER，名冊未必另有失效紀錄。
+    lost = {m["actor_id"] for m in members} - executors
     return [work for target in sorted(lost) for work in _take_pending(ctx, target)]
 
 
