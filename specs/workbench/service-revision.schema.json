@@ -43,7 +43,7 @@
     },
     "asset_ref": {
       "type": "string",
-      "minLength": 1,
+      "pattern": "\\S",
       "description": "Opaque reference to a stored asset (e.g. an uploaded explanation card); never a raw file or objectURL."
     },
     "asset_waived": {
@@ -62,7 +62,7 @@
       "description": "An asset can only be carried into a decision card once its usage rights are confirmed (UX 2.1 material() gating)."
     },
     {
-      "anyOf": [
+      "oneOf": [
         { "required": ["asset_ref"] },
         { "properties": { "asset_waived": { "const": true } }, "required": ["asset_waived"] }
       ],

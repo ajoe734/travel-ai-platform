@@ -5,6 +5,7 @@ import argparse
 import atexit
 import hashlib
 import json
+import math
 import os
 import socket
 import random
@@ -123,6 +124,7 @@ from control_plane.infra.queue_repo import (
 )
 from control_plane.infra.runtime_repo import (
     clear_dispatch_pause,
+    is_deferred_rotation_queue_event,
     load_runtime_state,
     queue_event_record,
     save_runtime_state,
@@ -144,9 +146,11 @@ from control_plane.infra.artifact_retention import (
 )
 from control_plane.infra.scratch_cleanup import maintain_scratch_cleanup
 from control_plane.infra.worktree_maintenance import (
+    GIB_BYTES,
     _disk_guard_path,
     _disk_guard_should_cleanup,
     _prune_worktree_archive,
+    _snapshot_free_below_min_gb,
     cleanup_inactive_worker_worktrees,
     disk_guard_settings,
     disk_usage_snapshot,
@@ -327,6 +331,30 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
 
 
 
+def _disk_guard_threshold_reason(snapshot: dict[str, Any], settings: dict[str, Any]) -> str | None:
+    usage_percent = float(snapshot.get("usage_percent") or 0.0)
+    display_free_gb = float(snapshot.get("free_gb") or 0.0)
+    block_percent = float(settings.get("block_dispatch_usage_percent", 85.0))
+    min_free_gb = float(settings.get("min_free_gb", 5.0))
+    free_below = _snapshot_free_below_min_gb(snapshot, min_free_gb)
+    if usage_percent >= block_percent or free_below:
+        if free_below and snapshot.get("free_bytes") is not None and display_free_gb >= min_free_gb:
+            display_free_gb = math.floor((float(snapshot["free_bytes"]) / GIB_BYTES) * 100.0) / 100.0
+        return (
+            f"disk usage {usage_percent:.2f}% >= {block_percent:.2f}% "
+            f"or free {display_free_gb:.2f}GB < {min_free_gb:.2f}GB"
+        )
+    return None
+
+
+def _active_worker_count(state: dict[str, Any]) -> int:
+    return sum(
+        1
+        for worker in (state.get("workers") or {}).values()
+        if isinstance(worker, dict) and str(worker.get("status") or "") in ACTIVE_RUNTIME_STATUSES
+    )
+
+
 def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
     resource_changed = maintain_resource_guard(config, state)
     # Has its own switch: reclaiming /tmp must not require opting in to the
@@ -367,34 +395,112 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
 
     cleanup_result: dict[str, Any] | None = None
     if _disk_guard_should_cleanup(record, settings, snapshot):
-        cleanup_result = prune_stale_worker_worktrees(config, state, settings)
+        # Decouple disk_guard (dispatch blocking) from worktree deletion authorization:
+        # never forward disk_guard's default `enabled` into worker_workspace_cleanup.
+        raw_disk_guard = (
+            (config.get("supervisor") or {}).get("disk_guard")
+            if isinstance(config.get("supervisor"), dict)
+            else None
+        )
+        worktree_overrides: dict[str, Any] = {}
+        if isinstance(raw_disk_guard, dict):
+            for key in (
+                "worktree_retention_days",
+                "max_worktrees_removed_per_tick",
+                "remove_dirty_worktrees",
+                "archive_dirty_worktrees",
+                "force_remove_dirty_worktrees_after_archive",
+                "archive_root",
+            ):
+                if key in raw_disk_guard:
+                    worktree_overrides[key] = raw_disk_guard[key]
+        try:
+            cleanup_result = prune_stale_worker_worktrees(config, state, worktree_overrides or None)
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {exc}"[:240]
+            record["last_cleanup_error"] = err_detail
+            cleanup_result = {
+                "checked": 0,
+                "removed": 0,
+                "skipped": 0,
+                "failed": 1,
+                "archived": 0,
+                "unlocked": 0,
+                "errors": [f"prune_stale_worker_worktrees: {err_detail}"],
+            }
+            console_log(
+                f"disk guard: prune_stale_worker_worktrees failed: {err_detail}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
         # Cleanup archives dirty worktrees; keep that archive bounded so it does
         # not itself fill the disk and perpetuate the dispatch block.
-        archive_prune = _prune_worktree_archive(worktree_cleanup_settings(config))
-        if int(archive_prune.get("removed") or 0) > 0:
-            record["last_archive_prune"] = archive_prune
+        resolved_cleanup_settings = worktree_cleanup_settings(config, worktree_overrides or None)
+        if resolved_cleanup_settings.get("enabled", True):
+            try:
+                archive_prune = _prune_worktree_archive(
+                    resolved_cleanup_settings, config=config, state=state
+                )
+                if (
+                    int(archive_prune.get("removed") or 0) > 0
+                    or int(archive_prune.get("skipped") or 0) > 0
+                    or archive_prune.get("errors")
+                ):
+                    record["last_archive_prune"] = archive_prune
+            except Exception as exc:
+                record["last_archive_prune_error"] = f"{type(exc).__name__}: {exc}"[:240]
+                console_log(
+                    f"disk guard: _prune_worktree_archive failed: {exc}",
+                    quiet=SUPERVISOR_LOG_QUIET,
+                )
         # Worktrees were the only thing this sweep reclaimed, so everything else
         # the fleet writes per run grew without a ceiling: 491 MB of worker logs,
         # 7099 chair-review files, 895 worker results, none of it referenced once
         # its run ended. Same cadence, same disk, same sweep.
-        retention_result = prune_runtime_artifacts(config, state)
-        if int(retention_result.get("removed") or 0) > 0:
-            record["last_artifact_retention"] = retention_result
-            write_activity_log(
-                config,
-                {
-                    "type": "runtime_artifact_retention",
-                    "message": (
-                        f"Aged out {retention_result['removed']} run artifact(s), "
-                        f"freeing {retention_result['bytes'] / (1024 * 1024):.1f} MB"
-                    ),
-                    "directories": retention_result.get("directories"),
-                    "errors": retention_result.get("errors"),
-                },
+        try:
+            retention_result = prune_runtime_artifacts(config, state)
+        except Exception as exc:
+            retention_result = {"removed": 0, "bytes": 0, "errors": [f"{type(exc).__name__}: {exc}"[:240]]}
+            record["last_artifact_retention_error"] = f"{type(exc).__name__}: {exc}"[:240]
+            console_log(
+                f"disk guard: prune_runtime_artifacts failed: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
             )
-        release_prune = prune_stale_releases(config, disk_guard_settings(config))
-        if int(release_prune.get("removed") or 0) > 0 or release_prune.get("ok") is False:
-            record["last_release_prune"] = release_prune
+        if int(retention_result.get("removed") or 0) > 0 or retention_result.get("errors"):
+            record["last_artifact_retention"] = retention_result
+        if int(retention_result.get("removed") or 0) > 0:
+            try:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "runtime_artifact_retention",
+                        "message": (
+                            f"Aged out {retention_result['removed']} run artifact(s), "
+                            f"freeing {retention_result['bytes'] / (1024 * 1024):.1f} MB"
+                        ),
+                        "directories": retention_result.get("directories"),
+                        "errors": retention_result.get("errors"),
+                    },
+                )
+            except OSError as exc:
+                record["last_log_error"] = f"runtime_artifact_retention: {exc}"[:240]
+                console_log(
+                    f"disk guard: unable to write runtime_artifact_retention log: {exc}",
+                    quiet=SUPERVISOR_LOG_QUIET,
+                )
+        try:
+            release_prune = prune_stale_releases(config, disk_guard_settings(config), state=state)
+            if (
+                int(release_prune.get("removed") or 0) > 0
+                or release_prune.get("ok") is False
+                or int(release_prune.get("skipped_protected") or 0) > 0
+            ):
+                record["last_release_prune"] = release_prune
+        except Exception as exc:
+            record["last_release_prune_error"] = f"{type(exc).__name__}: {exc}"[:240]
+            console_log(
+                f"disk guard: prune_stale_releases failed: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
         record["last_cleanup_at"] = utc_now()
         record["last_cleanup"] = cleanup_result
         changed = True
@@ -407,22 +513,120 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
     free_gb = float(snapshot.get("free_gb") or 0.0)
     block_percent = float(settings.get("block_dispatch_usage_percent", 85.0))
     min_free_gb = float(settings.get("min_free_gb", 5.0))
-    dispatch_blocked = usage_percent >= block_percent or free_gb < min_free_gb
+    reason = _disk_guard_threshold_reason(snapshot, settings)
+    dispatch_blocked = reason is not None
     record["dispatch_blocked"] = dispatch_blocked
-    record["reason"] = (
-        f"disk usage {usage_percent:.2f}% >= {block_percent:.2f}% or free {free_gb:.2f}GB < {min_free_gb:.2f}GB"
-        if dispatch_blocked
-        else None
-    )
+    record["reason"] = reason
     if before_blocked != dispatch_blocked:
         changed = True
 
+    if dispatch_blocked:
+        if not before_blocked:
+            record.pop("last_notified_at", None)
+        record["blocked_since"] = record.get("blocked_since") or utc_now()
+        last_notified = parse_runtime_timestamp(str(record.get("last_notified_at") or ""))
+        notify_cooldown = max(1.0, float(settings.get("notification_cooldown_seconds", 300.0)))
+        if (not before_blocked) or last_notified is None or (now - last_notified).total_seconds() >= notify_cooldown:
+            active_workers = _active_worker_count(state)
+            try:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "disk_guard_dispatch_blocked",
+                        "message": (
+                            f"Disk guard paused new dispatch ({reason}); "
+                            f"{active_workers} running worker(s) continue uninterrupted."
+                        ),
+                        "path": str(path),
+                        "usage_percent": usage_percent,
+                        "free_gb": free_gb,
+                        "block_dispatch_usage_percent": block_percent,
+                        "min_free_gb": min_free_gb,
+                        "reason": reason,
+                        "active_workers": active_workers,
+                    },
+                )
+            except OSError as exc:
+                record["last_notification_error"] = f"{type(exc).__name__}: {exc}"[:240]
+                record["last_notification_failed_at"] = utc_now()
+                changed = True
+                console_log(
+                    f"disk guard: unable to write dispatch_blocked notification: {exc}",
+                    quiet=SUPERVISOR_LOG_QUIET,
+                )
+            else:
+                record["last_notified_at"] = utc_now()
+                record.pop("last_notification_error", None)
+                record.pop("last_notification_failed_at", None)
+                changed = True
+    elif before_blocked:
+        record.pop("blocked_since", None)
+        record.pop("last_notified_at", None)
+        record.pop("last_notification_error", None)
+        record.pop("last_notification_failed_at", None)
+        record.pop("last_dispatch_block_by_source", None)
+        record.pop("last_dispatch_block_source", None)
+        record.pop("last_dispatch_block_reason", None)
+        record.pop("last_dispatch_block_log_at", None)
+        record.pop("last_dispatch_block_log_error", None)
+        for event_record in ((state.get("queue") or {}).get("events") or {}).values():
+            if isinstance(event_record, dict) and (
+                event_record.get("deferred_reason") == "disk_guard"
+                or event_record.get("blocked_reason") == "disk_guard:blocked"
+            ):
+                event_record.pop("last_deferred_log_at", None)
+                event_record.pop("last_deferred_log_message", None)
+                event_record.pop("last_deferred_log_error", None)
+                event_record.pop("next_retry_at", None)
+                event_record.pop("blocked_reason", None)
+                event_record.pop("deferred_reason", None)
+        for deferred_worker in (state.get("workers") or {}).values():
+            if (
+                isinstance(deferred_worker, dict)
+                and deferred_worker.get("status") == "retry_backoff"
+                and deferred_worker.get("deferred_reason") == "disk_guard"
+            ):
+                deferred_worker["next_retry_at"] = utc_now()
+                deferred_worker.pop("deferred_reason", None)
+        changed = True
+        try:
+            write_activity_log(
+                config,
+                {
+                    "type": "disk_guard_dispatch_resumed",
+                    "message": (
+                        f"Disk guard resumed dispatch: disk usage {usage_percent:.2f}% "
+                        f"with {free_gb:.2f}GB free."
+                    ),
+                    "path": str(path),
+                    "usage_percent": usage_percent,
+                    "free_gb": free_gb,
+                    "block_dispatch_usage_percent": block_percent,
+                    "min_free_gb": min_free_gb,
+                },
+            )
+        except OSError as exc:
+            record["last_log_error"] = f"disk_guard_dispatch_resumed: {exc}"[:240]
+            console_log(
+                f"disk guard: unable to write dispatch_resumed log: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
+
     warn_percent = float(settings.get("warn_usage_percent", 80.0))
-    if cleanup_result and int(cleanup_result.get("removed") or 0) > 0:
+    if cleanup_result and (
+        int(cleanup_result.get("removed") or 0) > 0
+        or int(cleanup_result.get("failed") or 0) > 0
+    ):
         archived = int(cleanup_result.get("archived") or 0)
+        failed = int(cleanup_result.get("failed") or 0)
         message = f"Pruned {cleanup_result.get('removed')} stale auto worktree(s)"
         if archived > 0:
             message += f" after archiving {archived} dirty worktree(s)"
+        if failed > 0:
+            detail = "; ".join(str(item) for item in (cleanup_result.get("errors") or [])[:2])
+            message += f"; {failed} cleanup failure(s) preserved"
+            if detail:
+                message += f" ({detail})"
         message += f"; disk usage now {usage_percent:.2f}% with {free_gb:.2f}GB free."
         try:
             write_activity_log(
@@ -440,8 +644,12 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                     "free_gb": free_gb,
                 },
             )
-        except OSError:
-            pass
+        except OSError as exc:
+            record["last_log_error"] = f"disk_guard_worktree_prune: {exc}"[:240]
+            console_log(
+                f"disk guard: unable to write worktree_prune log: {exc}",
+                quiet=SUPERVISOR_LOG_QUIET,
+            )
     if dispatch_blocked or usage_percent >= warn_percent:
         console_log(
             (
@@ -510,6 +718,20 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
     return changed
 
 
+def _final_disk_guard_blocks_launch(
+    config: dict[str, Any],
+    state: dict[str, Any] | None = None,
+    *,
+    source: str | None = None,
+) -> bool:
+    effective_state = state if isinstance(state, dict) else {}
+    if not disk_guard_dispatch_blocked(config, effective_state):
+        return False
+    if source and isinstance(state, dict):
+        note_dispatch_blocked_by_disk_guard(config, state, source)
+    return True
+
+
 def disk_guard_dispatch_blocked(config: dict[str, Any], state: dict[str, Any]) -> bool:
     settings = disk_guard_settings(config)
     if not settings.get("enabled", False):
@@ -520,10 +742,16 @@ def disk_guard_dispatch_blocked(config: dict[str, Any], state: dict[str, Any]) -
     snapshot = disk_usage_snapshot(_disk_guard_path(config, settings))
     if snapshot is None:
         return False
-    return (
-        float(snapshot.get("usage_percent") or 0.0) >= float(settings.get("block_dispatch_usage_percent", 85.0))
-        or float(snapshot.get("free_gb") or 0.0) < float(settings.get("min_free_gb", 5.0))
-    )
+    reason = _disk_guard_threshold_reason(snapshot, settings)
+    if reason is None:
+        return False
+    guard = state.setdefault("disk_guard", {})
+    guard.update(snapshot)
+    guard["dispatch_blocked"] = True
+    guard["blocked_since"] = guard.get("blocked_since") or utc_now()
+    guard["reason"] = reason
+    guard["last_check_at"] = utc_now()
+    return True
 
 
 def note_dispatch_blocked_by_disk_guard(config: dict[str, Any], state: dict[str, Any], source: str) -> bool:
@@ -532,18 +760,25 @@ def note_dispatch_blocked_by_disk_guard(config: dict[str, Any], state: dict[str,
     guard = state.setdefault("disk_guard", {})
     reason = str(guard.get("reason") or "disk guard blocked dispatch")
     now = utc_now()
-    last_at = parse_runtime_timestamp(guard.get("last_dispatch_block_log_at"))
-    cooldown_seconds = 300.0
+    cooldown_seconds = max(1.0, float(disk_guard_settings(config).get("notification_cooldown_seconds", 300.0)))
+    by_source = guard.get("last_dispatch_block_by_source")
+    if not isinstance(by_source, dict):
+        by_source = {}
+        guard["last_dispatch_block_by_source"] = by_source
+    prev = by_source.get(source)
+    if prev is None and guard.get("last_dispatch_block_source") == source:
+        prev = {
+            "reason": guard.get("last_dispatch_block_reason"),
+            "at": guard.get("last_dispatch_block_log_at"),
+        }
+    last_at = parse_runtime_timestamp(prev.get("at")) if isinstance(prev, dict) else None
     if (
-        guard.get("last_dispatch_block_source") == source
-        and guard.get("last_dispatch_block_reason") == reason
+        isinstance(prev, dict)
+        and prev.get("reason") == reason
         and last_at is not None
         and (datetime.now(timezone.utc) - last_at).total_seconds() < cooldown_seconds
     ):
         return False
-    guard["last_dispatch_block_source"] = source
-    guard["last_dispatch_block_reason"] = reason
-    guard["last_dispatch_block_log_at"] = now
     try:
         write_activity_log(
             config,
@@ -555,8 +790,19 @@ def note_dispatch_blocked_by_disk_guard(config: dict[str, Any], state: dict[str,
                 "free_gb": guard.get("free_gb"),
             },
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        guard["last_dispatch_block_log_error"] = f"{type(exc).__name__}: {exc}"[:240]
+        console_log(
+            f"dispatch blocked by disk guard ({source}): {reason} (log write failed: {exc})",
+            quiet=SUPERVISOR_LOG_QUIET,
+        )
+        return True
+    by_source[source] = {"reason": reason, "at": now}
+    # Preserve top-level fields for compatibility with existing callers/tests.
+    guard["last_dispatch_block_source"] = source
+    guard["last_dispatch_block_reason"] = reason
+    guard["last_dispatch_block_log_at"] = now
+    guard.pop("last_dispatch_block_log_error", None)
     console_log(f"dispatch blocked by disk guard ({source}): {reason}", quiet=SUPERVISOR_LOG_QUIET)
     return True
 
@@ -572,11 +818,23 @@ def mark_dispatch_deferred_by_disk_guard(
 ) -> bool:
     reason = str((state.get("disk_guard") or {}).get("reason") or "disk guard blocked dispatch")
     now = utc_now()
-    changed = record.get("status") != "queued" or record.get("deferred_reason") != "disk_guard"
-    record["status"] = "queued"
-    record["deferred_reason"] = "disk_guard"
-    record["last_deferred_at"] = now
-    record["last_deferred_message"] = reason
+    cooldown_seconds = max(1.0, float(disk_guard_settings(config).get("notification_cooldown_seconds", 300.0)))
+    state_changed = record.get("status") != "queued" or record.get("deferred_reason") != "disk_guard"
+    if state_changed:
+        record["status"] = "queued"
+        record["deferred_reason"] = "disk_guard"
+        record["last_deferred_at"] = now
+        record["last_deferred_message"] = reason
+    prev_message = record.get("last_deferred_log_message")
+    last_logged_at = parse_runtime_timestamp(record.get("last_deferred_log_at"))
+    should_log = (
+        state_changed
+        or prev_message != reason
+        or last_logged_at is None
+        or (datetime.now(timezone.utc) - last_logged_at).total_seconds() >= cooldown_seconds
+    )
+    if not should_log:
+        return state_changed
     try:
         write_activity_log(
             config,
@@ -590,9 +848,19 @@ def mark_dispatch_deferred_by_disk_guard(
                 "free_gb": (state.get("disk_guard") or {}).get("free_gb"),
             },
         )
-    except OSError:
-        pass
-    return changed
+    except OSError as exc:
+        record["last_deferred_log_error"] = f"{type(exc).__name__}: {exc}"[:240]
+        console_log(
+            f"dispatch deferred by disk guard ({event_id or task_id}): {reason} (log write failed: {exc})",
+            quiet=SUPERVISOR_LOG_QUIET,
+        )
+        return True
+    record["last_deferred_at"] = now
+    record["last_deferred_message"] = reason
+    record["last_deferred_log_at"] = now
+    record["last_deferred_log_message"] = reason
+    record.pop("last_deferred_log_error", None)
+    return True
 
 
 def supervisor_shutdown_reason(signum: int) -> str:
@@ -1952,6 +2220,8 @@ def ensure_planning_baton_dispatch(
 ) -> bool:
     if desired_focus_mode_from_status(status) != "planning":
         return False
+    if disk_guard_dispatch_blocked(config, state):
+        return note_dispatch_blocked_by_disk_guard(config, state, "planning_baton")
 
     workspace_value = str(status.get("discussion_workspace") or "").strip()
     discussion_loop = status.get("discussion_loop", {}) if isinstance(status.get("discussion_loop"), dict) else {}
@@ -2187,6 +2457,108 @@ def request_from_snapshot(snapshot: dict[str, Any]) -> DeliveryRequest:
     )
 
 
+def _clear_deferred_worker_fields(worker: dict[str, Any]) -> None:
+    for key in (
+        "deferred_delivery_mode",
+        "deferred_reason",
+        "deferred_failure_kind",
+        "deferred_failure_summary",
+        "deferred_evidence_ref",
+        "deferred_fallback_reason",
+        "next_retry_at",
+    ):
+        worker.pop(key, None)
+
+
+def _task_dispatch_obsolete_reason(
+    config: dict[str, Any],
+    request: DeliveryRequest,
+    current_task: dict[str, Any] | None,
+    *,
+    agent_display_name: str,
+    task_map: dict[str, dict[str, Any]] | None = None,
+) -> str | None:
+    """Return a reason when a queued/retried dispatch request is no longer valid."""
+    snapshot_task = (request.metadata or {}).get("task") if isinstance(request.metadata, dict) else {}
+    if not isinstance(snapshot_task, dict):
+        snapshot_task = {}
+    if current_task is None:
+        return (
+            "dispatch_acceptance_review_changed"
+            if snapshot_task.get("acceptance_review_request") is not None
+            else "dispatch_task_missing"
+        )
+    done_statuses = {
+        str(value).strip().lower()
+        for value in ready_dispatch_settings(config).get("dependency_done_statuses", ["done"])
+    }
+    task_status = str(current_task.get("status") or "").strip().lower()
+    if task_status in done_statuses:
+        return "dispatch_task_done"
+    role = task_role_for_dispatch_reason(request.reason)
+    has_owner_verification = bool(snapshot_task.get("owner_verification"))
+    if role:
+        if (
+            not has_owner_verification
+            and request.reason in {"owned_ready_dispatch", "owned_in_progress_dispatch"}
+            and task_status in {"review", "integrating", "acceptance", "blocked"}
+        ):
+            return "dispatch_task_state_changed"
+        if request.reason == "review_ready_dispatch" and task_status not in {"review", "acceptance"}:
+            return "dispatch_task_state_changed"
+        if request.reason == "acceptance_ready_dispatch" and task_status != "acceptance":
+            return "dispatch_task_state_changed"
+        if not has_owner_verification and request.reason in TASK_DISPATCH_REASONS:
+            effective_map = (
+                task_map
+                if task_map is not None
+                else {str(current_task.get("id") or request.task_id or ""): current_task}
+            )
+            decision = resolve_domain_dispatch_target(
+                current_task, effective_map, ReadyDispatchPolicy.from_config(config)
+            )
+            if decision is None:
+                return (
+                    "dispatch_acceptance_review_changed"
+                    if request.reason == "acceptance_ready_dispatch"
+                    and snapshot_task.get("acceptance_review_request") is not None
+                    else "dispatch_task_state_changed"
+                )
+            if normalize_agent_id(decision.target_agent) != normalize_agent_id(agent_display_name):
+                return (
+                    "dispatch_acceptance_review_changed"
+                    if request.reason == "acceptance_ready_dispatch"
+                    and (
+                        current_task.get("acceptance_review_request") is not None
+                        or snapshot_task.get("acceptance_review_request") is not None
+                    )
+                    else "dispatch_role_contract_changed"
+                )
+            if request.reason in {"owned_ready_dispatch", "owned_in_progress_dispatch"}:
+                if decision.reason.value not in {"owned_ready_dispatch", "owned_in_progress_dispatch"}:
+                    return "dispatch_task_state_changed"
+            elif decision.reason.value != request.reason:
+                return (
+                    "dispatch_acceptance_review_changed"
+                    if request.reason == "acceptance_ready_dispatch"
+                    and (
+                        current_task.get("acceptance_review_request") is not None
+                        or snapshot_task.get("acceptance_review_request") is not None
+                    )
+                    else "dispatch_task_state_changed"
+                )
+        if current_task.get(role) != agent_display_name or not task_is_dispatch_eligible_for_agent(
+            current_task, agent_display_name, role
+        ):
+            return "dispatch_role_contract_changed"
+        if role == "reviewer" and any(
+            snapshot_task.get(key) != current_task.get(key)
+            for key in ("candidate_sha", "candidate_generation")
+        ):
+            return "dispatch_candidate_changed"
+    return None
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -2214,7 +2586,7 @@ def start_worker_for_request(
         if (not event or request.reason != event["reason"] or not verification_matches(event, request_metadata["task"])
                 or event["target_agent"] != display_name_for(config, agent["id"])):
             return "dispatch_verification_changed"
-        if (verification_held(config, state, current)
+        if (verification_held(config, state, current, exclude_run_id=parent_run_id)
                 or is_agent_dispatch_paused(config, state, agent["id"], provider_report=provider_report)):
             return "resource_admission:verification_held"
         return None
@@ -2226,15 +2598,13 @@ def start_worker_for_request(
         task_map = task_index_from_status(config, load_status(config))
         task = task_map.get(request.task_id)
         snapshot_task = request_metadata.get("task") or {}
-        if task is None and snapshot_task.get("acceptance_review_request") is not None:
-            return False, "dispatch_acceptance_review_changed", None
+        target = display_name_for(config, agent["id"])
+        obsolete_reason = _task_dispatch_obsolete_reason(
+            config, request, task, agent_display_name=target, task_map=task_map
+        )
+        if obsolete_reason is not None:
+            return False, obsolete_reason, None
         if task is not None:
-            target = display_name_for(config, agent["id"])
-            if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
-                return False, "dispatch_role_contract_changed", None
-            if role == "reviewer" and any(snapshot_task.get(key) != task.get(key)
-                                          for key in ("candidate_sha", "candidate_generation")):
-                return False, "dispatch_candidate_changed", None
             review_request = snapshot_task.get("acceptance_review_request")
             if role == "owner" and request.reason == "acceptance_ready_dispatch" and task.get("acceptance_review_request") is not None:
                 decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
@@ -2248,15 +2618,30 @@ def start_worker_for_request(
                 if (current_request is None or review_request != current_request or decision is None
                         or decision.reason.value != request.reason or decision.target_agent != target):
                     return False, "dispatch_acceptance_review_changed", None
-                if any(w.get("task_id") == request.task_id and is_active_worker(w)
-                       for w in (state.get("workers") or {}).values()):
+                if any(not (parent_run_id and (rid == parent_run_id or w.get("run_id") == parent_run_id))
+                       and w.get("task_id") == request.task_id and is_active_worker(w)
+                       for rid, w in (state.get("workers") or {}).items()):
                     return False, "dispatch_original_task_active", None
                 acceptance_review_dispatch = True
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
                                      "dispatch_candidate_generation": task.get("candidate_generation") or ""})
-    admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
+    if _final_disk_guard_blocks_launch(
+        config, state, source="worker_start"
+    ):
+        return False, "disk_guard:blocked", None
+    admission_state = state
+    if parent_run_id:
+        workers_map = state.get("workers")
+        if isinstance(workers_map, dict) and parent_run_id in workers_map:
+            admission_state = {
+                **state,
+                "workers": {
+                    rid: w for rid, w in workers_map.items() if rid != parent_run_id
+                },
+            }
+    admission = resource_admission_decision(config, admission_state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
         queue_record = queue_status(state, event_id_for_log) if event_id_for_log else {}
@@ -2354,21 +2739,6 @@ def start_worker_for_request(
             or workspace_source not in {"existing_review_worktree", "created_review_worktree"}
             or task_branch != task_payload.get("candidate_sha")):
         return False, "reviewer_workspace_unavailable:acceptance_review_requires_pinned_workspace", None
-    if acceptance_review_dispatch:
-        # Provisioning can fetch/create a worktree. Revalidate immediately at
-        # delivery so a request resolved/reassigned during that I/O cannot run.
-        current_map = task_index_from_status(config, load_status(config))
-        current_task = current_map.get(request.task_id) or {}
-        current_request = pending_acceptance_review(current_task)
-        current_decision = resolve_domain_dispatch_target(current_task, current_map, ReadyDispatchPolicy.from_config(config))
-        if (current_request is None or current_request != task_payload.get("acceptance_review_request")
-                or current_decision is None or current_decision.reason.value != request.reason
-                or current_decision.target_agent != request.metadata["dispatch_agent"]
-                or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, "reviewer")):
-            return False, "dispatch_acceptance_review_changed", None
-        if any(w.get("task_id") == request.task_id and is_active_worker(w)
-               for w in (state.get("workers") or {}).values()):
-            return False, "dispatch_original_task_active", None
     if (
         role == "reviewer"
         and workspace_source in ("unresolvable_pinned_candidate", "fallback_canonical")
@@ -2409,6 +2779,57 @@ def start_worker_for_request(
             },
         )
         return False, reason, None
+    if request.task_id and role and not verification:
+        # Provisioning can fetch/create a worktree. Revalidate the full
+        # dispatch decision immediately before delivery so any board drift
+        # (depends_on, external_gate, status, role, candidate, acceptance
+        # review) during workspace I/O aborts delivery cleanly.
+        current_map = task_index_from_status(config, load_status(config))
+        current_task = current_map.get(request.task_id)
+        target = display_name_for(config, agent["id"])
+        if acceptance_review_dispatch:
+            current_task_dict = current_task or {}
+            current_request = pending_acceptance_review(current_task_dict)
+            current_decision = resolve_domain_dispatch_target(
+                current_task_dict, current_map, ReadyDispatchPolicy.from_config(config)
+            )
+            if (
+                current_request is None
+                or current_request != task_payload.get("acceptance_review_request")
+                or current_decision is None
+                or current_decision.reason.value != request.reason
+                or current_decision.target_agent != request.metadata["dispatch_agent"]
+                or not task_is_dispatch_eligible_for_agent(current_task_dict, current_decision.target_agent, "reviewer")
+            ):
+                return False, "dispatch_acceptance_review_changed", None
+            if any(
+                not (parent_run_id and (rid == parent_run_id or w.get("run_id") == parent_run_id))
+                and w.get("task_id") == request.task_id
+                and is_active_worker(w)
+                for rid, w in (state.get("workers") or {}).items()
+            ):
+                return False, "dispatch_original_task_active", None
+        obsolete_reason = _task_dispatch_obsolete_reason(
+            config, request, current_task, agent_display_name=target, task_map=current_map
+        )
+        if obsolete_reason is not None:
+            return False, obsolete_reason, None
+        if (
+            current_task is not None
+            and role == "owner"
+            and request.reason == "acceptance_ready_dispatch"
+            and current_task.get("acceptance_review_request") is not None
+        ):
+            decision = resolve_domain_dispatch_target(
+                current_task, current_map, ReadyDispatchPolicy.from_config(config)
+            )
+            if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
+                return False, "dispatch_acceptance_review_changed", None
+
+    if _final_disk_guard_blocks_launch(
+        config, state, source="worker_start"
+    ):
+        return False, "disk_guard:blocked", None
 
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
@@ -2591,7 +3012,21 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             event_id_for_log=event_id,
         )
         if not ok:
-            deferred = str(outcome or "").startswith(("resource_admission:", "reviewer_workspace_unavailable:"))
+            outcome_text = str(outcome or "")
+            if outcome_text.startswith("disk_guard:"):
+                mark_dispatch_deferred_by_disk_guard(
+                    config,
+                    state,
+                    record,
+                    event_id=event_id,
+                    task_id=event.get("task_id"),
+                    target_agent=event.get("target_display_name") or event.get("target_agent"),
+                )
+                record["error"] = outcome_text
+                record["blocked_reason"] = outcome_text
+                changed = True
+                continue
+            deferred = outcome_text.startswith(("resource_admission:", "reviewer_workspace_unavailable:"))
             record["status"] = "waiting_capacity" if deferred else "failed"
             record["error"] = outcome
             if deferred:
@@ -2613,6 +3048,13 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 receipt = receipts[event["task_id"]] = {"generation": generation, "keys": []}
             receipt["keys"].append(event["event_key"])
         now = utc_now()
+        for prev_worker in state.get("workers", {}).values():
+            if (
+                prev_worker.get("queue_event_id") == event_id
+                and prev_worker.get("status") == "rotated"
+                and not prev_worker.get("rotation_redispatch_run_id")
+            ):
+                prev_worker["rotation_redispatch_run_id"] = outcome
         record.update(attempt_count=next_attempt, last_attempt_at=now, processed_at=now,
                       run_id=outcome, status=_queue_worker_status(state["workers"][outcome]))
         record.pop("error", None)
@@ -3094,7 +3536,7 @@ def maybe_rotate_antigravity_lane(
     # spawned 30 identical fallback children off a single queue event (all with
     # attempt_count=2, all parented to the same run) and drove load to 48 on a
     # 12-core box. Once we have redispatched this worker, the rotation is done.
-    if worker.get("rotation_redispatch_run_id"):
+    if worker.get("rotation_redispatch_run_id") or worker.get("status") == "rotated":
         return True
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if not agent_id:
@@ -3167,7 +3609,6 @@ def maybe_rotate_antigravity_lane(
     worker["last_evidence_ref"] = evidence_ref
     worker["status"] = "rotated"
     worker["last_event_at"] = utc_now()
-    finalize_queue_event_record(config, state, worker, "completed")
     ok, outcome, _ = start_worker_for_request(
         config,
         state,
@@ -3185,8 +3626,31 @@ def maybe_rotate_antigravity_lane(
     )
     if ok:
         worker["rotation_redispatch_run_id"] = outcome
+        finalize_queue_event_record(config, state, worker, "completed")
         console_log(
             f"antigravity rotation: {agent_id} {slot}->{other} redispatch run={outcome}",
+            quiet=SUPERVISOR_LOG_QUIET,
+        )
+        return True
+
+    outcome_text = str(outcome or "")
+    if outcome_text.startswith("disk_guard:"):
+        queue_event_id = worker.get("queue_event_id")
+        if queue_event_id:
+            record = queue_status(state, queue_event_id)
+            record.pop("processed_at", None)
+            record.pop("error", None)
+            mark_dispatch_deferred_by_disk_guard(
+                config,
+                state,
+                record,
+                event_id=queue_event_id,
+                task_id=worker.get("task_id"),
+                target_agent=display_name_for(config, agent_id),
+            )
+            record["blocked_reason"] = outcome_text
+        console_log(
+            f"antigravity rotation: {agent_id} {slot}->{other} deferred by disk guard",
             quiet=SUPERVISOR_LOG_QUIET,
         )
         return True
@@ -4661,6 +5125,16 @@ def maybe_trigger_retry_or_fallback(
                 worker["status"] = "fallback"
                 worker["fallback_run_id"] = outcome
                 worker["last_event_at"] = utc_now()
+                for key in (
+                    "deferred_delivery_mode",
+                    "deferred_reason",
+                    "deferred_failure_kind",
+                    "deferred_failure_summary",
+                    "deferred_evidence_ref",
+                    "deferred_fallback_reason",
+                    "next_retry_at",
+                ):
+                    worker.pop(key, None)
                 upsert_worker_dispatch_pause(
                     state,
                     worker,
@@ -4668,6 +5142,20 @@ def maybe_trigger_retry_or_fallback(
                     summary=failure_summary,
                     raw_ref=evidence_ref,
                 )
+                return True, True
+            if str(outcome or "").startswith("disk_guard:"):
+                delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+                worker["status"] = "retry_backoff"
+                worker["deferred_delivery_mode"] = "file_inbox"
+                worker["deferred_reason"] = "disk_guard"
+                worker["deferred_failure_kind"] = failure_kind
+                worker["deferred_failure_summary"] = failure_summary
+                worker["deferred_evidence_ref"] = evidence_ref
+                worker["deferred_fallback_reason"] = reason
+                worker["next_retry_at"] = (
+                    datetime.now(timezone.utc) + timedelta(seconds=delay)
+                ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                worker["last_event_at"] = utc_now()
                 return True, True
     return False, False
 
@@ -4981,6 +5469,7 @@ def retry_due_workers(
         if request is None:
             worker["status"] = "failed"
             worker["last_event_at"] = utc_now()
+            _clear_deferred_worker_fields(worker)
             write_activity_log(
                 config,
                 {
@@ -4991,6 +5480,139 @@ def retry_due_workers(
                     "worker_run_id": worker["run_id"],
                 },
             )
+            changed = True
+            continue
+        queue_container = state.get("queue")
+        queue_events_map = queue_container.get("events") if isinstance(queue_container, dict) else None
+        if queue_event_id and isinstance(queue_events_map, dict):
+            event_record = queue_events_map.get(queue_event_id)
+            event_status = (
+                str(event_record.get("status") or "").strip().lower()
+                if isinstance(event_record, dict)
+                else ""
+            )
+            if not isinstance(event_record, dict) or event_status in {
+                "completed",
+                "failed",
+                "done",
+                "superseded",
+                "cancelled",
+            }:
+                worker["status"] = "superseded"
+                worker["last_event_at"] = utc_now()
+                worker["last_error"] = "Retry suppressed because its queue event is missing or already finalized."
+                _clear_deferred_worker_fields(worker)
+                write_activity_log(
+                    config,
+                    {
+                        "type": "worker_superseded",
+                        "provider": worker.get("provider"),
+                        "task_id": worker.get("task_id"),
+                        "message": worker["last_error"],
+                        "worker_run_id": worker.get("run_id"),
+                    },
+                )
+                changed = True
+                continue
+        status_file_raw = str((config.get("paths") or {}).get("status_file") or "")
+        if request.task_id and status_file_raw and status_file_raw != os.devnull:
+            task_map = task_index_from_status(config, load_status(config))
+            agent = agent_config_for(config, request.agent_id)
+            target = display_name_for(config, agent["id"])
+            obsolete_reason = _task_dispatch_obsolete_reason(
+                config, request, task_map.get(request.task_id), agent_display_name=target, task_map=task_map
+            )
+            if obsolete_reason is not None:
+                worker["status"] = "superseded"
+                worker["last_event_at"] = utc_now()
+                worker["last_error"] = f"Retry suppressed because task state changed ({obsolete_reason})."
+                _clear_deferred_worker_fields(worker)
+                finalize_queue_event_record(config, state, worker, "completed", worker["last_error"])
+                write_activity_log(
+                    config,
+                    {
+                        "type": "worker_superseded",
+                        "provider": worker.get("provider"),
+                        "task_id": worker.get("task_id"),
+                        "message": worker["last_error"],
+                        "worker_run_id": worker.get("run_id"),
+                    },
+                )
+                changed = True
+                continue
+        is_deferred_file_inbox = worker.get("deferred_delivery_mode") == "file_inbox"
+        if is_deferred_file_inbox:
+            existing_fallback = existing_file_inbox_fallback_run_id(
+                state,
+                queue_event_id,
+                exclude_run_id=run_id,
+            )
+            if existing_fallback:
+                worker["status"] = "fallback"
+                worker["fallback_run_id"] = existing_fallback
+                worker["last_event_at"] = utc_now()
+                _clear_deferred_worker_fields(worker)
+                changed = True
+                continue
+            ok, outcome, _ = start_worker_for_request(
+                config,
+                state,
+                provider_report,
+                request,
+                queue_event_id=worker.get("queue_event_id"),
+                attempt_count=int(worker.get("attempt_count", 0)) + 1,
+                event_id_for_log=worker.get("queue_event_id"),
+                parent_run_id=worker["run_id"],
+                delivery_mode_override="file_inbox",
+                activity_type="worker_fallback_started",
+                activity_message=(
+                    "Worker fell back to file inbox after transient failures: "
+                    f"{worker.get('deferred_fallback_reason') or worker.get('last_error') or 'transient failure'}"
+                ),
+            )
+            if ok:
+                worker["status"] = "fallback"
+                worker["fallback_run_id"] = outcome
+                worker["last_event_at"] = utc_now()
+                upsert_worker_dispatch_pause(
+                    state,
+                    worker,
+                    failure_kind=str(worker.get("deferred_failure_kind") or worker.get("last_error_kind") or "transient"),
+                    summary=str(worker.get("deferred_failure_summary") or worker.get("last_error_summary") or ""),
+                    raw_ref=worker.get("deferred_evidence_ref") or worker.get("last_evidence_ref"),
+                )
+                _clear_deferred_worker_fields(worker)
+            elif str(outcome or "").startswith(("resource_admission:", "disk_guard:")):
+                delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+                worker["status"] = "retry_backoff"
+                worker["next_retry_at"] = (
+                    datetime.now(timezone.utc) + timedelta(seconds=delay)
+                ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                if str(outcome or "").startswith("disk_guard:"):
+                    worker["deferred_reason"] = "disk_guard"
+                else:
+                    worker.pop("deferred_reason", None)
+            elif str(outcome or "").startswith("dispatch_"):
+                worker["status"] = "superseded"
+                worker["last_event_at"] = utc_now()
+                worker["last_error"] = str(outcome)
+                _clear_deferred_worker_fields(worker)
+                finalize_queue_event_record(config, state, worker, "completed", str(outcome))
+                write_activity_log(
+                    config,
+                    {
+                        "type": "worker_superseded",
+                        "provider": worker.get("provider"),
+                        "task_id": worker.get("task_id"),
+                        "message": str(outcome),
+                        "worker_run_id": worker.get("run_id"),
+                    },
+                )
+            else:
+                worker["status"] = "failed"
+                worker["last_event_at"] = utc_now()
+                worker["last_error"] = outcome
+                _clear_deferred_worker_fields(worker)
             changed = True
             continue
         ok, outcome, _ = start_worker_for_request(
@@ -5010,17 +5632,38 @@ def retry_due_workers(
             worker["status"] = "retried"
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
-        else:
-            if str(outcome or "").startswith("resource_admission:"):
-                delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
-                worker["status"] = "retry_backoff"
-                worker["next_retry_at"] = (
-                    datetime.now(timezone.utc) + timedelta(seconds=delay)
-                ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            worker.pop("deferred_reason", None)
+        elif str(outcome or "").startswith(("resource_admission:", "disk_guard:")):
+            delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+            worker["status"] = "retry_backoff"
+            worker["next_retry_at"] = (
+                datetime.now(timezone.utc) + timedelta(seconds=delay)
+            ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            if str(outcome or "").startswith("disk_guard:"):
+                worker["deferred_reason"] = "disk_guard"
             else:
-                worker["status"] = "failed"
-                worker["last_event_at"] = utc_now()
-                worker["last_error"] = outcome
+                worker.pop("deferred_reason", None)
+        elif str(outcome or "").startswith("dispatch_"):
+            worker["status"] = "superseded"
+            worker["last_event_at"] = utc_now()
+            worker["last_error"] = str(outcome)
+            _clear_deferred_worker_fields(worker)
+            finalize_queue_event_record(config, state, worker, "completed", str(outcome))
+            write_activity_log(
+                config,
+                {
+                    "type": "worker_superseded",
+                    "provider": worker.get("provider"),
+                    "task_id": worker.get("task_id"),
+                    "message": str(outcome),
+                    "worker_run_id": worker.get("run_id"),
+                },
+            )
+        else:
+            worker["status"] = "failed"
+            worker["last_event_at"] = utc_now()
+            worker["last_error"] = outcome
+            worker.pop("deferred_reason", None)
         changed = True
     return changed
 
@@ -5110,6 +5753,14 @@ def resume_claude_worker(
     )
     metadata = worker.get("metadata") if isinstance(worker.get("metadata"), dict) else {}
     worker_unit = apply_worker_unit_env(env, config, worker["run_id"], metadata)
+    guard_probe: dict[str, Any] = {}
+    if _final_disk_guard_blocks_launch(config, guard_probe):
+        return {
+            "resumed": False,
+            "deferred": True,
+            "reason": "disk_guard:blocked",
+            "disk_guard": dict(guard_probe.get("disk_guard") or {}),
+        }
     process, _ = spawn_background_process(
         command,
         cwd=config_path(config, "status_file").parents[0],
@@ -5478,6 +6129,23 @@ def handle_worker_approval_state(
         latest = resolved[-1]
         if latest.get("approval_id") != worker.get("last_approval_id"):
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
+                # Re-validate approval and task state before consuming the approval
+                # or spawning a replacement process.
+                if latest.get("revoked"):
+                    changed = worker.get("status") != "suspended_approval"
+                    worker["status"] = "suspended_approval"
+                    return True, changed
+                task_id = worker.get("task_id")
+                if task_id:
+                    try:
+                        board = load_status(config)
+                        task_record = task_index_from_status(config, board).get(task_id)
+                    except (OSError, KeyError, ValueError, TypeError):
+                        task_record = None
+                    if task_record is not None and str(task_record.get("status") or "").strip().lower() == "done":
+                        changed = worker.get("status") != "suspended_approval"
+                        worker["status"] = "suspended_approval"
+                        return True, changed
                 # The suspended attempt released its slot. Other work may now
                 # occupy it, so do not consume this approval until a resumed
                 # process can be admitted. Its exact approval/task binding stays
@@ -5496,10 +6164,12 @@ def handle_worker_approval_state(
                     config, state, worker.get("agent_id") or worker.get("provider"),
                     provider_report=provider_report or {"providers": {}},
                 )
-                if not admission.allowed or lane_paused:
-                    changed = worker.get("status") != "suspended_approval"
+                disk_blocked = _final_disk_guard_blocks_launch(config, state, source="approval_resume")
+                if not admission.allowed or lane_paused or disk_blocked:
+                    changed = worker.get("status") != "suspended_approval" or disk_blocked
                     worker["status"] = "suspended_approval"
                     return True, changed
+            prev_approval_id = worker.get("last_approval_id")
             worker["last_approval_id"] = latest.get("approval_id")
             # A live worker consumes the broker's approval itself. Launching a
             # second process can collide with its existing systemd unit and
@@ -5507,6 +6177,21 @@ def handle_worker_approval_state(
             # Only an exited, resumable session needs a replacement process.
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
                 resumed = resume_claude_worker(config, worker, provider_report, approval=latest)
+                if isinstance(resumed, dict) and resumed.get("deferred"):
+                    if prev_approval_id is None:
+                        worker.pop("last_approval_id", None)
+                    else:
+                        worker["last_approval_id"] = prev_approval_id
+                    worker["status"] = "suspended_approval"
+                    probe_guard = resumed.get("disk_guard")
+                    if isinstance(probe_guard, dict) and probe_guard:
+                        guard = state.setdefault("disk_guard", {})
+                        existing_blocked_since = guard.get("blocked_since")
+                        guard.update(probe_guard)
+                        if existing_blocked_since:
+                            guard["blocked_since"] = existing_blocked_since
+                        note_dispatch_blocked_by_disk_guard(config, state, "approval_resume")
+                    return True, True
                 write_activity_log(
                     config,
                     {
@@ -5729,6 +6414,7 @@ def poll_workers(
             worker.get("queue_event_id")
             and current_mode == "execution"
             and worker.get("status") in active_worker_statuses
+            and not disk_guard_dispatch_blocked(config, state)
             and higher_priority_ready_task_exists(config, worker, task_map, state=state, active_statuses=active_worker_statuses)
         )
         supersede_reason = None
@@ -5963,6 +6649,8 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
         if not workers:
             continue
         if any(worker.get("status") in active_statuses for worker in workers):
+            continue
+        if is_deferred_rotation_queue_event(record, workers):
             continue
         latest = sorted(workers, key=lambda item: item.get("last_event_at") or "", reverse=True)[0]
         next_status = "failed" if any(worker.get("status") == "failed" for worker in workers) else "completed"
@@ -7201,6 +7889,8 @@ def queue_chair_review(
     settings = chair_review_settings(config)
     if not settings.get("enabled", True):
         return False
+    if disk_guard_dispatch_blocked(config, state):
+        return note_dispatch_blocked_by_disk_guard(config, state, "chair_review")
     chair_state = state.setdefault("chair_review", {})
     if chair_state.get("active_review"):
         return False
@@ -8708,7 +9398,11 @@ def refresh_chair_review_state(
     now = utc_now()
 
     current_pending_approvals = pending_approval_items(safe_load_approval_state(config))
-    if str(active.get("reason") or "") != "approval_triage" and current_pending_approvals:
+    if (
+        str(active.get("reason") or "") != "approval_triage"
+        and current_pending_approvals
+        and not disk_guard_dispatch_blocked(config, state)
+    ):
         message = "Chair review preempted because pending approvals require immediate approval_triage."
         if active_worker is not None:
             terminate_worker_pid(active_worker.get("pid"))
@@ -8920,12 +9614,17 @@ def owner_verification_event(config, task, task_map, bus=None):
     return event
 
 
-def verification_held(config, state, task):
+def verification_held(config, state, task, *, exclude_run_id: str | None = None):
     task_id = task["id"]
     return (
         any(item.get("task_id") == task_id for item in state.get("dispatch_pauses", []))
         or any(item.get("task_id") == task_id for item in pending_approval_items(safe_load_approval_state(config)))
-        or any(w.get("task_id") == task_id and is_active_worker(w) for w in state.get("workers", {}).values())
+        or any(
+            not (exclude_run_id and (run_id == exclude_run_id or w.get("run_id") == exclude_run_id))
+            and w.get("task_id") == task_id
+            and is_active_worker(w)
+            for run_id, w in state.get("workers", {}).items()
+        )
         or task_waiting_on_chair_reassignment(state, task, reason="owned_in_progress_dispatch", target_agent=task["owner"])
     )
 

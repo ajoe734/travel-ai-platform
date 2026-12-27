@@ -337,14 +337,27 @@ class Application:
         if method == "GET" and parts == ("v1", "context"):
             return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind,
                          "capabilities": sorted(context.capabilities), "actor_id": context.actor["actor_id"]}
+        if method == "GET" and parts == ("v1", "decisions"):
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            if query:
+                raise InvalidApplicationRequest("目前僅提供據點預設範圍")
+            if self._journey is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "這個入口尚未接通訂位與退款決定")
+            from .decisions import pending
+            return 200, pending(self._journey, context)
         if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "refunds")
-                and parts[3] in ("challenge", "confirm") and self._journey):
-            self._require(context, "traveler:refund:confirm", subject="TRAVELER")
+                and parts[3] in ("challenge", "confirm", "decide") and self._journey):
+            decides = parts[3] == "decide" or (parts[3] == "challenge" and context.subject_kind == _MERCHANT)
+            if decides:
+                self._require(context, "workbench:write", subject=_MERCHANT)
+            else:
+                self._require(context, "traveler:refund:confirm", subject="TRAVELER")
             if query:
                 raise InvalidApplicationRequest("不接受額外試算參數")
-            from .refunds import traveler
-            return 200, traveler(self._journey, context, parts[2], parts[3], self._body(environ),
-                                 environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+            from .refunds import merchant, traveler
+            return 200, (merchant if decides else traveler)(
+                self._journey, context, parts[2], parts[3], self._body(environ),
+                environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if (method == "POST" and len(parts) == 4 and parts[:2] == ("v1", "bookings")
                 and parts[3] in ("challenge", "confirm", "approve") and self._booking):
             if context.subject_kind == "TRAVELER" and parts[3] != "approve":

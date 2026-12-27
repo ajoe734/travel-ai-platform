@@ -3,6 +3,7 @@ from datetime import date
 
 import pytest
 
+from services.insights.currency import FxRate
 from services.insights.improvement_metrics import Case, Order, Source, Work, calculate_observations
 from services.insights.observation_window import observations
 from services.insights.planning import (
@@ -57,6 +58,72 @@ def test_overview_distinguishes_empty_failed_disconnected_partial_insufficient_a
         Source("t", "s", "ota", "v1", "2026-01-02T00:00:00Z", "UTC", "order", (order,)),
     ], minimum_sample=3))
     assert small["axes"]["Revenue"]["state"] == "INSUFFICIENT_SAMPLE"
+
+
+def _fx_overview(*, drop_usd_scale=False, usd_costs=None, **kwargs):
+    rows = (
+        Order("o1", "2026-01-01T10:00:00Z", "TWD", 1000, 100, {"commission": 100},
+              verified_order_id="v1", currency_scale_ref="twd-v1"),
+        Order("o2", "2026-01-01T11:00:00Z", "USD", 500, 0, usd_costs or {"commission": 50},
+              verified_order_id="v2", currency_scale_ref="usd-v1"),
+    )
+    obs = _obs([Source("t", "s", "ota", "v1", "2026-01-02T00:00:00Z", "UTC", "order", rows)])
+    for item in obs:
+        if drop_usd_scale and item["numerator"]["currency"] == "USD":
+            item["numerator"]["currency_scale_ref"] = None
+    rate = FxRate("USD", "usd-v1", "TWD", "twd-v1", "32.5", "fx:central-bank:2026-01-01",
+                  "2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z")
+    overview = build_four_axis_overview(
+        obs, target_currency="TWD", target_scale_ref="twd-v1", fx_rates=[rate], **kwargs)
+    totals = {b["metric_key"]: b["converted_total"] for b in overview["currency_comparison"]["buckets"]}
+    return overview, totals["refund_adjusted_revenue"], totals["known_cost_contribution"]
+
+
+def _gap_codes(overview, axis):
+    return [gap["code"] for gap in overview["axes"][axis]["gaps"]]
+
+
+def test_overview_converts_revenue_and_profit_only_with_a_datable_rate():
+    overview, revenue, profit = _fx_overview(as_of="2026-01-02T08:00:00+08:00")
+    assert (revenue["value"], revenue["denominator_orders"], revenue["partial"]) == (17150, 2, False)
+    assert (profit["value"], profit["denominator_orders"], profit["partial"]) == (15425, 2, False)
+    for axis in ("Revenue", "Profit"):
+        assert overview["axes"][axis]["state"] == "READY"
+        assert overview["axes"][axis]["gaps"] == []
+
+    for as_of, code in ((None, "MISSING_FX_AS_OF"), ("2025-12-31T23:59:59Z", "MISSING_FX_RATE"),
+                        ("2026-01-03T00:00:00Z", "MISSING_FX_RATE")):
+        overview, revenue, profit = _fx_overview(as_of=as_of)
+        assert revenue is None and profit is None
+        assert overview["denominator_separation"]["orders"] == 2
+        for axis in ("Revenue", "Profit"):
+            gap, = overview["axes"][axis]["gaps"]
+            assert gap["code"] == code
+            assert gap["pairs"] == [{"currency": "USD", "currency_scale_ref": "usd-v1"}]
+
+
+def test_overview_reports_missing_unit_on_revenue_and_profit_with_original_denominator():
+    overview, revenue, profit = _fx_overview(drop_usd_scale=True, as_of="2026-01-02T00:00:00Z")
+    assert revenue is None and profit is None
+    assert overview["denominator_separation"]["orders"] == 2
+    for axis, metric_key in (("Revenue", "refund_adjusted_revenue"), ("Profit", "known_cost_contribution")):
+        assert overview["axes"][axis]["state"] == "PARTIAL"
+        assert overview["axes"][axis]["gaps"] == [{
+            "code": "MISSING_CURRENCY_UNIT",
+            "metric_key": metric_key,
+            "timezone": "UTC",
+            "groups": [{"currency": "USD", "currency_scale_ref": None,
+                        "denominator_orders": 1, "covered": 1, "population": 1}],
+        }]
+
+
+def test_overview_keeps_partial_cost_total_unknown_after_valid_conversion():
+    overview, revenue, profit = _fx_overview(usd_costs={"commission": None}, as_of="2026-01-02T00:00:00Z")
+    assert revenue["value"] == 17150
+    assert (profit["value"], profit["denominator_orders"], profit["partial"]) == (None, 2, True)
+    assert profit["missing_costs"] == {"commission": 1}
+    assert _gap_codes(overview, "Revenue") == []
+    assert _gap_codes(overview, "Profit") == ["MISSING_COSTS"]
 
 
 def test_option_comparison_tradeoffs_and_cash_savings_evidence_guard():

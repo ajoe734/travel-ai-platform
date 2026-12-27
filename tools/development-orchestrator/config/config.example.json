@@ -40,6 +40,20 @@
       "dispatch_memory_high_bytes": 2684354560,
       "dispatch_pressure_avg10": 60.0
     },
+    "disk_guard": {
+      "enabled": true,
+      "path": ".",
+      "warn_usage_percent": 80.0,
+      "cleanup_usage_percent": 85.0,
+      "block_dispatch_usage_percent": 85.0,
+      "min_free_gb": 5.0,
+      "check_interval_seconds": 30.0,
+      "notification_cooldown_seconds": 300.0,
+      "cleanup_interval_seconds": 3600.0,
+      "worktree_retention_days": 3.0,
+      "max_worktrees_removed_per_tick": 200,
+      "remove_dirty_worktrees": false
+    },
     "worker_workspace_cleanup": {
       "enabled": true,
       "archive_dirty_worktrees": true,
@@ -121,6 +135,58 @@
     "candidate_reconcile_enabled": true,
     "auto_merge": {
       "enabled": true
+    },
+    "full_ci_gate": {
+      "enabled": true,
+      "unpassable_result_timeout_seconds": 60,
+      "trigger": {
+        "enabled": true,
+        "method": "label",
+        "label": "ci-full",
+        "retry_backoff_seconds": [30, 60, 120, 300],
+        "run_appearance_timeout_seconds": 120,
+        "max_unobserved_retries": 1
+      },
+      "workflows": [
+        {
+          "workflow": "Repository validation",
+          "path": ".github/workflows/repository-validation.yml",
+          "allowed_events": ["pull_request"],
+          "required_jobs": [
+            "validate",
+            "db-migration-lifecycle",
+            "db-repository-tests"
+          ],
+          "required": true
+        },
+        {
+          "workflow": "Workbench browser",
+          "path": ".github/workflows/workbench-browser.yml",
+          "allowed_events": ["pull_request"],
+          "required_jobs": [
+            "workbench-browser",
+            "workbench-api-browser"
+          ],
+          "required": false,
+          "paths": [
+            "clients/full_v1/**",
+            "tests/full_v1_browser/**",
+            ".github/workflows/workbench-browser.yml",
+            "services/**",
+            "scripts/run_full_v1.py",
+            "db/**",
+            "connectors/**",
+            "specs/full_v1/shared/**",
+            "tests/db/conftest.py",
+            "tests/db/full_v1_acceptance/test_transfer_attempt_http.py",
+            "tests/db/full_v1_application/test_thread_http.py",
+            "tests/db/full_v1_conversations/test_text_channels_pg.py",
+            "tests/db/full_v1_execution/test_thread_lease.py",
+            "tests/db/full_v1_schema/test_thread.py",
+            "tests/db/full_v1_voice/test_travel_gateway_pg.py"
+          ]
+        }
+      ]
     },
     "close_resolved_issues": true,
     "labels": {

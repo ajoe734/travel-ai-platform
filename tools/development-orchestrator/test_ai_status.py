@@ -428,6 +428,63 @@ class CiRecoveryIndependentReviewTest(unittest.TestCase):
             ai_status.command_record_acceptance(state, [task["id"], "All isolated acceptance controls"])
         self.assertEqual(task["status"], "done")
 
+    def test_handoff_and_approve_do_not_wait_for_full_ci(self) -> None:
+        for ci_status in (None, "queued", "running"):
+            with self.subTest(ci_status=ci_status):
+                state = self.state()
+                task = state["tasks"][0]
+                task.pop("reviewed_sha", None)
+                task.pop("ci_status", None)
+                task.pop("ci_sha", None)
+                task["status"] = "in_progress"
+                with mock.patch.dict(os.environ, {
+                    "AI_NAME": "Claude",
+                    "CANDIDATE_SHA": task["candidate_sha"],
+                    "CANDIDATE_BRANCH": task["candidate_branch"],
+                }, clear=True), mock.patch.object(ai_status, "resolve_full_commit_sha", side_effect=lambda v: v):
+                    ai_status.command_handoff(state, [task["id"], "Claude2", "Fast check passed"])
+                self.assertEqual(task["status"], "review")
+                if ci_status is not None:
+                    task["ci_status"] = ci_status
+                    task["ci_sha"] = task["candidate_sha"]
+                with mock.patch.dict(os.environ, {
+                    "AI_NAME": "Claude2",
+                    "REVIEWED_SHA": task["candidate_sha"],
+                }, clear=True), mock.patch.object(ai_status, "resolve_full_commit_sha", side_effect=lambda v: v):
+                    ai_status.command_approve(state, [task["id"], "Approved without waiting for full CI"])
+                self.assertEqual(task["status"], "integrating")
+                self.assertEqual(task["reviewed_sha"], task["candidate_sha"])
+
+    def test_new_handoff_or_head_drift_after_approval_invalidates_review_and_full_ci(self) -> None:
+        state = self.state()
+        task = state["tasks"][0]
+        old_sha = task["candidate_sha"]
+        new_sha = "d" * 40
+        task.update(status="integrating", reviewed_sha=old_sha, ci_sha=old_sha, ci_status="success", ci_run_url="https://example.invalid/run/1")
+        with mock.patch.dict(os.environ, {
+            "AI_NAME": "Claude",
+            "CANDIDATE_SHA": new_sha,
+            "CANDIDATE_BRANCH": task["candidate_branch"],
+        }, clear=True), mock.patch.object(ai_status, "resolve_full_commit_sha", side_effect=lambda v: v):
+            ai_status.command_handoff(state, [task["id"], "Claude2", "Updated after approval"])
+        self.assertEqual(task["status"], "review")
+        self.assertEqual(task["candidate_sha"], new_sha)
+        for key in ("reviewed_sha", "ci_sha", "ci_status", "ci_run_url"):
+            self.assertNotIn(key, task)
+        with mock.patch.dict(os.environ, {"AI_NAME": "Claude2", "REVIEWED_SHA": old_sha}, clear=True), \
+                mock.patch.object(ai_status, "resolve_full_commit_sha", side_effect=lambda v: v):
+            with self.assertRaisesRegex(SystemExit, "REVIEWED_SHA"):
+                ai_status.command_approve(state, [task["id"], "Stale approval"])
+
+        # Head drift reported by GitHub also invalidates approval and old CI.
+        drift_state = self.state()
+        drift_task = drift_state["tasks"][0]
+        drift_task.update(status="integrating", reviewed_sha=old_sha, ci_sha=old_sha, ci_status="success")
+        self.reconcile(drift_state, "success", CANDIDATE_HEAD_SHA=new_sha)
+        self.assertEqual(drift_task["status"], "in_progress")
+        for key in ("reviewed_sha", "ci_sha", "ci_status", "candidate_sha"):
+            self.assertNotIn(key, drift_task)
+
 
 class StatusCliBoundaryTest(unittest.TestCase):
     def test_release_wrapper_does_not_delegate_to_status_root_code(self) -> None:
