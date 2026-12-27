@@ -215,11 +215,15 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
   `args.sources` 的 `START` 一律回傳 `422 CAPABILITY_UNAVAILABLE`，絕不靜默略過；
   其餘導入命令（`RESUME`、不含 `sources` 的 `START` 等）仍透過 `StoreSession` 正常讀寫。
   已掛載受管派送器時，缺少 `session_id` 或含 `journeys:offline` 的合成登入不得執行寫入。
-- **退款 worker 逐案隔離（`Refunds.consume`）**：與 `Booking.dispatch`、`Booking.reconcile_payments`
-  一致，逐案隔離單案撤權（`PermissionError`）、來源暫停（`_HttpError`）、試算／租約衝突（`ValueError`）、
-  授權／儲存庫拒絕（`AuthorizationError`、`VersionConflict`、`InsufficientRefundBalance`、
-  `RefundRouteMismatch`、`IdempotencyConflict`），同店其餘退款照常查核或送件，最後回報第一個錯誤。
-  未送出新件的 `_Withdrawn` 維持靜默略過且不計 `processed`；資料庫連線錯誤與程式錯誤不吞掉。
+- **背景 worker 逐案隔離（不吞資料庫或程式錯誤，最後回報第一個錯誤）**：
+  - **`Booking.dispatch`**：逐案隔離 `PermissionError`、`_HttpError`、`CapabilityUnavailableError`、
+    `VersionConflictError`、`Unavailable`、`WorkPhaseMismatchError`、`AuthorizationError`、
+    `TaskLeaseContendedError`；同店其餘訂位照常送出或查核，保留原鍵與送出前核對。
+  - **`Booking.reconcile_payments`**：逐案隔離 `PermissionError`、`_HttpError`、`VersionConflictError`、
+    `WorkPhaseMismatchError`、`ValueError`（付款歸屬或路由／狀態衝突）；同店其餘付款照常按原鍵查核。
+  - **`Refunds.consume`**：逐案隔離 `PermissionError`、`_HttpError`、`ValueError`、`AuthorizationError`、
+    `VersionConflict`、`InsufficientRefundBalance`、`RefundRouteMismatch`、`IdempotencyConflict`；
+    同店其餘退款照常查核或送件，未送出新件的 `_Withdrawn` 維持靜默略過且不計 `processed`。
 - **旅客付款交接與返回查核（`POST /v1/bookings/{work}/payment-handoff`、`payment-return`）**：
   - **角色與權限**：僅 `TRAVELER`（`actor_kind=CUSTOMER`）且具 `traveler:booking:confirm`、有效非語音
     `channel_session`。每次均重驗 `check_traveler_binding(purpose=BOOK)` 與原收款戶 `_check_collector`。

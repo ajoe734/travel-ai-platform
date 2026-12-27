@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
 
+from connectors.errors import CapabilityUnavailableError
 from db.repository import approval_repository, conversation_repository, work_repository
 from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import AuthorizationError
@@ -12,7 +13,7 @@ from services.authorization.service import AuthorizationService
 from services.authorization.temporal import is_at_or_before, parse_timestamp
 from services.fulfillment.booking_authority import booking_demand_is_current, lock_booking_owner
 from services.fulfillment import payment
-from services.fulfillment.errors import WorkPhaseMismatchError
+from services.fulfillment.errors import TaskLeaseContendedError, WorkPhaseMismatchError
 from services.fulfillment.quote_availability import Source, Unavailable
 from services.fulfillment.service import FulfillmentService, _booking_snapshot, booking_account
 from services.workbench.errors import WorkNotFoundError, VersionConflictError
@@ -558,10 +559,11 @@ class Booking:
         for (work,) in rows:
             try:
                 self._payment(context, work, "payment-lookup")
-            except (PermissionError, _HttpError, VersionConflictError, WorkPhaseMismatchError) as exc:
+            except (PermissionError, _HttpError, VersionConflictError, WorkPhaseMismatchError, ValueError) as exc:
+                # 各案獨立查核原收款端。單案撤權、來源暫停或付款歸屬／狀態衝突不能擋住同店其他付款查核。
                 if blocked is None:
                     blocked = exc
-        if blocked:
+        if blocked is not None:
             raise blocked
         return len(rows)
 
@@ -704,8 +706,17 @@ class Booking:
         for task, work, status, target in tasks:
             try:
                 self._dispatch_task(context, task, work, status, target)
-            except (PermissionError, _HttpError, VersionConflictError, Unavailable, WorkPhaseMismatchError) as exc:
-                # 各案有自己的短交易與派送授權。單案撤權不能讓其他原單永遠等不到查核。
+            except (
+                PermissionError,
+                _HttpError,
+                VersionConflictError,
+                Unavailable,
+                WorkPhaseMismatchError,
+                AuthorizationError,
+                TaskLeaseContendedError,
+                CapabilityUnavailableError,
+            ) as exc:
+                # 各案有自己的短交易與派送授權。單案撤權、商家批准撤回、渠道能力停用或租約競爭不能擋住同店其他訂位。
                 if blocked is None:
                     blocked = exc
         if blocked is not None:
