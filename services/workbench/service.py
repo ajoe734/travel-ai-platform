@@ -13,9 +13,10 @@ from typing import Any, Callable
 from connectors.base import Connector
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 
+from services.authorization import canonical_json
 from services.execution.worker import ExecutionWorker
 
-from . import canonical_json, schema_validation
+from . import schema_validation
 from .errors import (
     AuthorizationStaleError,
     CrossTenantReferenceRejectedError,
@@ -294,7 +295,7 @@ class WorkbenchService:
                 {"option_id": "defer", "description": "先不核准，維持原服務"},
             ],
             "display_payload": display_payload,
-            "payload_hash": canonical_json.decision_payload_hash(display_payload),
+            "payload_hash": canonical_json.payload_hash(display_payload),
             "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
             "target_revision": work["revision"],
             "expires_at": expires_iso,
@@ -361,7 +362,7 @@ class WorkbenchService:
                 "kind": "GROUP",
                 "operation": "publication.update",
                 "business_key": root_business_key,
-                "request_hash": canonical_json.sha256_hex(display_payload),
+                "request_hash": canonical_json.payload_hash(display_payload),
                 "request_snapshot": dict(display_payload),
                 "status": "EXECUTING",
                 "revision": 1,
@@ -390,7 +391,7 @@ class WorkbenchService:
                     "parent_task_id": _ref(tenant_id, group_task_id),
                     "operation": item["operation"],
                     "business_key": f"publication.update:{work['id']}:{channel.lower()}",
-                    "request_hash": canonical_json.sha256_hex(item),
+                    "request_hash": canonical_json.payload_hash(item),
                     "request_snapshot": dict(item),
                     "status": "NEW",
                     "revision": 1,

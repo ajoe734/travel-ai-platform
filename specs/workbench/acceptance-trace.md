@@ -114,4 +114,12 @@ PR #8 於 2026-11-26 交接審查後，`dev` 併入 ENG-02（#7，`06de29d`：�
   `tests/workbench_frontend_test.cjs` 的 `FakeWorkbenchServer` 是測試替身，不是產品會出貨的第二套實作。
 - `AuthorizationUse`／跨 Work 政策重用（ENG-03 的 `services/authorization`）尚未與本服務整合；本服務核准路徑
   直接消費自己的 `DecisionRequest`，未來接上 ENG-03 時需要再核對兩者的 `tenant_id`/`revision` 語意是否一致。
-- `services/workbench/canonical_json.py` 不是 SD-A-09 要求的跨語言驗證過的正式 canonical encoder。
+- 工作台已不再保留 `services/workbench/canonical_json.py` 轉呼叫；跨語言相容性仍須以 SD-A-09 的共同測例驗證。
+
+## FV1-RETIRE-DUPLICATES-DEV-2：移除 canonical JSON 重複轉呼叫
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、結果與證據位置 | 未驗項與具體限制 |
+|---|---|---|---|---|
+| 正式呼叫端不得透過重複模組計算 canonical hash | `services/workbench/service.py::_request_decision_impl`（DecisionRequest）、`submit_decision`（GROUP 與 ACTION `ExecutionTask`）；舊入口為唯一的 `services/workbench/canonical_json.py` | `origin/dev` 的三個呼叫端分別使用 `decision_payload_hash`、`sha256_hex` 與 `sha256_hex`；修正版三者直接使用 `services.authorization.canonical_json.payload_hash`，舊模組刪除 | `rg -n "workbench\\.canonical_json|from \\.canonical_json|decision_payload_hash|sha256_hex" services/workbench tests/workbench* specs/workbench`；結果應只保留非工作台歷史／測試用途的名稱 | 反向搜尋不等同跨語言認證；SD-A-09 共同測例仍是既有外部驗收 |
+| 相同輸入的決策、群組與分項快照保持同一 hash／版本 | `services/authorization/canonical_json.py::CANONICALIZATION_VERSION,payload_hash`；`tests/workbench_service_test.py::CanonicalSnapshotBindings` | 轉呼叫與共用函式均是同一 encoder，移除轉呼叫不改 bytes、前綴或 SHA-256 結果；新測試直接比較決策、GROUP 和每個 ACTION 的正式 snapshot | `python3 -m unittest tests.workbench_service_test.CanonicalSnapshotBindings tests.workbench_service_test.DecisionLifecycleGuards -v`（本 task 實跑結果在本節更新） | In-memory 測試不取代 PostgreSQL 重啟驗收 |
+| 舊批准仍因內容／版本不一致被拒絕，且重啟讀回保留同一 binding | `tests/workbench_service_test.py::DecisionLifecycleGuards.test_stale_if_match_is_rejected`；`tests/db/full_v1_execution/test_workbench_persistence_and_auth.py::test_workbench_restart_persistence_fv1_auth_and_io_outside_tx` | 前者以舊 hash 提交正式 `WorkbenchService.submit_decision`，必須拋 `AuthorizationStaleError`；後者在全新 repository/service 讀回後重新計算 decision、GROUP 與 ACTION hash | 同上；PG test 依 hosted `db-repository-tests` 執行（本 VM 禁止啟動 PostgreSQL） | 本機沒有 PostgreSQL；hosted CI 與獨立審查仍待 candidate lifecycle |
