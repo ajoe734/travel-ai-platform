@@ -14,12 +14,21 @@ from .errors import IdempotencyConflict, VersionConflict
 from .outbox_inbox_repository import append_outbox_event
 
 
+def result_notification_state(state: str | None, evidence: object) -> str | None:
+    """舊送達列缺少有效格式的證據時，沿用無法確認通知的空值。"""
+    if state == "DELIVERED" and (not isinstance(evidence, dict) or not evidence):
+        return None
+    return state
+
+
 def record_remedy_notification(
     conn: psycopg.Connection, *, tenant_id: str, notification_id: str,
     remedy_action_id: str, business_key: str, state: str, evidence: dict[str, Any] | None,
 ) -> None:
     if state not in ("PENDING", "DELIVERED", "FAILED"):
         raise ValueError("invalid remedy notification state")
+    if result_notification_state(state, evidence) is None:
+        raise ValueError("remedy notification delivery requires evidence")
     inserted = conn.execute(
         """INSERT INTO remedy_notification
                 (tenant_id, id, remedy_action_id, business_key, state, evidence)
@@ -53,6 +62,13 @@ def record_remedy_notification(
         "UPDATE remedy_notification SET state = %s, evidence = %s WHERE tenant_id = %s AND business_key = %s",
         (state, json.dumps(evidence) if evidence is not None else None, tenant_id, business_key),
     )
+
+
+def _now(conn: psycopg.Connection) -> datetime:
+    row = conn.execute("SELECT clock_timestamp()").fetchone()
+    if not row or not isinstance(row[0], datetime) or row[0].utcoffset() is None:
+        raise RuntimeError("database clock unavailable")
+    return row[0]
 
 
 def _lock(conn, tenant_id, complaint_id, expected_revision):
@@ -111,18 +127,34 @@ def _open_actions(conn, tenant_id, complaint_id, expected_revision):
     return _active_actions(conn, tenant_id, complaint_id)
 
 
+def resolution_blockers(conn, *, tenant_id: str, complaint_id: str, expected_revision: int) -> list[str]:
+    """以目前客訴版本鎖定補救、退款與結果通知，供投影及實際結案各自核對。"""
+    actions = _open_actions(conn, tenant_id, complaint_id, expected_revision)
+    # 保留缺少回執的動作。只在子查詢內鎖通知實體，外層仍可讀到沒有通知的補救。
+    rows = conn.execute("""SELECT a.id::text, a.state, t.operation, notice.state, notice.evidence
+        FROM remedy_action a
+        LEFT JOIN execution_task t ON t.tenant_id=a.tenant_id AND t.id=a.root_task_id
+        LEFT JOIN LATERAL (
+            SELECT n.state, n.evidence FROM remedy_notification n
+            WHERE n.tenant_id=a.tenant_id AND n.remedy_action_id=a.id
+              AND n.business_key='result:' || a.id::text FOR UPDATE OF n
+        ) notice ON true
+        WHERE a.tenant_id=%s AND a.complaint_id=%s ORDER BY a.id""", (tenant_id, complaint_id)).fetchall()
+    for key, state, operation, delivery, evidence in rows:
+        # 售後服務在成功和正式失敗時都記錄結果通知。舊補救只核對原有的結果通知。
+        required = state in ("SUCCEEDED", "FAILED") and (operation or "").startswith("aftercare.")
+        if (required or delivery is not None) and result_notification_state(delivery, evidence) != "DELIVERED":
+            actions.append(key)
+    return list(dict.fromkeys(actions))
+
+
 def resolve_complaint(
     conn: psycopg.Connection, *, tenant_id: str, complaint_id: str, expected_revision: int,
     resolution_reason: str, unresolved_items: list[str], customer_responded: bool | None,
 ) -> int:
-    actions = _open_actions(conn, tenant_id, complaint_id, expected_revision)
-    # 售後結果通知是必要條件，不能由空白待辦覆蓋。
-    pending = conn.execute("""SELECT a.id::text FROM remedy_action a
-        JOIN remedy_notification n ON n.tenant_id=a.tenant_id AND n.remedy_action_id=a.id
-        WHERE a.tenant_id=%s AND a.complaint_id=%s AND n.business_key='result:' || a.id::text
-          AND n.state<>'DELIVERED' FOR UPDATE OF n""", (tenant_id, complaint_id)).fetchall()
-    actions.extend(key for key, in pending)
-    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    actions = resolution_blockers(conn, tenant_id=tenant_id, complaint_id=complaint_id,
+                                  expected_revision=expected_revision)
+    now = _now(conn)
     result = lifecycle.resolution(resolution_reason, unresolved_items, customer_responded, actions, now)
     return _record(conn, tenant_id, complaint_id, expected_revision, "RESOLVED",
                    {"resolution": result}, now, result)
@@ -135,7 +167,7 @@ def follow_up_complaint(
     todo = lifecycle.follow_up(unresolved_items, due_at)
     todo["customer_responded"] = lifecycle.response(customer_responded)
     todo["active_actions"] = _open_actions(conn, tenant_id, complaint_id, expected_revision)
-    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    now = _now(conn)
     if due_at <= now:
         raise ValueError("follow-up deadline must be in the future")
     status = "WAITING_CUSTOMER" if customer_responded is False else "RESOLVING"
@@ -169,7 +201,7 @@ def reopen_complaint(
     if verification != "VERIFIED":
         raise ValueError("reopening requires verification")
     actions = _active_actions(conn, tenant_id, complaint_id)
-    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    now = _now(conn)
     if due_at <= now:
         raise ValueError("follow-up deadline must be in the future")
     return _record(conn, tenant_id, complaint_id, revision, "REOPENED",
