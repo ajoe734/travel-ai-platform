@@ -1098,10 +1098,22 @@ def _non_full_run(run: dict[str, Any]) -> str:
     head_sha = run.get("head_sha")
     if run.get("event") == "pull_request" and isinstance(head_sha, str) and head_sha:
         for kind in ("pr-fast", "pr-label-only"):
-            if run.get("display_title") == f"{kind} {head_sha}" and any(
-                run.get("path") == item["path"] and run.get("name") == item["workflow"]
-                for item in DEFAULT_FULL_CI_GATE["workflows"]
-            ):
+            run_name = str(run.get("name") or "").strip()
+            expected_run_name = f"{kind} {head_sha}"
+            # GitHub Actions exposes a workflow-level `run-name` as `name`
+            # (and currently mirrors it in display_title).  Older payloads
+            # used the static workflow name plus only display_title, so keep
+            # that form only when path + static name still identify the
+            # configured workflow.
+            is_run_name = run_name == expected_run_name
+            is_legacy_title = (
+                run.get("display_title") == expected_run_name
+                and any(
+                    run.get("path") == item["path"] and run_name == item["workflow"]
+                    for item in DEFAULT_FULL_CI_GATE["workflows"]
+                )
+            )
+            if is_run_name or is_legacy_title:
                 return kind
     return ""
 
@@ -1347,22 +1359,24 @@ def awaiting_ci_recovery(task: dict[str, Any]) -> bool:
     )
 
 
-def _has_cancelled_full_ci_result(observation: dict[str, Any]) -> bool:
-    """Whether this observation contains a cancelled, non-fast workflow run."""
-    runs = observation.get("workflowRuns") or []
-    return isinstance(runs, list) and any(
-        isinstance(run, dict)
-        and str(run.get("conclusion") or "").upper() == "CANCELLED"
-        and not _non_full_run(run)
-        for run in runs
-    )
-
-
 def _cancelled_full_ci_retry(task: dict[str, Any], entry: dict[str, Any]) -> bool:
-    """Permit only a later observation to replace this candidate's cancelled full CI."""
+    """Whether an unmodified candidate may replace a benign failed CI observation."""
     gate = entry.get("full_ci_gate") or {}
     workflows = gate.get("workflows") or []
     candidate_sha = str(task.get("candidate_sha") or "").strip()
+    handoff = task.get("candidate_review_handoff") or {}
+    trigger = entry.get("full_ci_trigger") or {}
+    required = [item for item in workflows if isinstance(item, dict) and item.get("required")]
+    has_cancelled = any(item.get("status") == "cancelled" for item in required)
+    benign_gate = has_cancelled and all(
+        item.get("status") in {"cancelled", "missing"} for item in required
+    )
+    benign_timeout = (
+        bool(required)
+        and trigger.get("state") == "unobserved_timeout"
+        and gate.get("candidate_sha") == candidate_sha
+        and all(item.get("status") == "missing" for item in required)
+    )
     return (
         task.get("status") == "in_progress"
         and task.get("ci_status") == "failure"
@@ -1371,12 +1385,11 @@ def _cancelled_full_ci_retry(task: dict[str, Any], entry: dict[str, Any]) -> boo
         and task.get("ci_sha") == candidate_sha
         and task.get("reviewed_sha") == candidate_sha
         and gate.get("candidate_sha") == candidate_sha
-        and any(
-            isinstance(item, dict)
-            and item.get("required")
-            and item.get("status") == "cancelled"
-            for item in workflows
-        )
+        # An explicit owner start clears this retained handoff.  It is then a
+        # new repair round, not permission to resurrect the old candidate.
+        and isinstance(handoff, dict)
+        and handoff.get("candidate_sha") == candidate_sha
+        and (benign_gate or benign_timeout)
     )
 
 
@@ -1389,9 +1402,22 @@ def _workflow_matches_spec(run: dict[str, Any], spec: dict[str, Any]) -> bool:
     run_name = str(run.get("name") or "").strip()
     if expected_path and run_path != expected_path:
         return False
-    if expected_name and run_name != expected_name:
+    if not expected_name or not run_name:
+        return not expected_name
+    if run_name == expected_name:
+        return True
+    # A workflow's dynamic GitHub Actions run-name supersedes the static
+    # workflow name in the REST payload.  Keep the path check above and bind
+    # the accepted form to this exact PR head; arbitrary display titles or a
+    # different SHA cannot impersonate a required workflow.
+    head_sha = run.get("head_sha")
+    if run.get("event") != "pull_request" or not isinstance(head_sha, str) or not head_sha:
         return False
-    return True
+    return run_name in {
+        f"pr-full {head_sha}",
+        f"pr-fast {head_sha}",
+        f"pr-label-only {head_sha}",
+    }
 
 
 def _latest_checks_by_run_job(checks: list[Any]) -> dict[tuple[int, str], dict[str, Any]]:
@@ -3184,6 +3210,12 @@ def reconcile_candidate_lifecycle(
         entry = task_bus_entry(bus_state, str(task["id"]))
         for key in ("candidate_head_mismatch", "owner_verification"):
             changed = entry.pop(key, None) is not None or changed
+        # A merge conflict or closed PR was already returned to the owner and
+        # invalidated its handoff where appropriate.  A stale cancelled run
+        # from an otherwise unrelated workflow observation must not rewrite
+        # that terminal repair reason to an ordinary CI failure.
+        if task.get("ci_status") in {"merge_conflict", "closed"}:
+            continue
         ci_status, ci_run_url = candidate_ci_status(observation)
         reconcile_msg = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
         gate_cfg = full_ci_gate_settings(config)
@@ -3193,10 +3225,6 @@ def reconcile_candidate_lifecycle(
                 (
                     task.get("status") == "integrating"
                     and task.get("reviewed_sha") == candidate_sha
-                    and (
-                        ci_status not in {"failure", "merge_conflict", "closed"}
-                        or _has_cancelled_full_ci_result(observation)
-                    )
                 )
                 or retrying_cancelled_full_ci
             )
@@ -3282,6 +3310,13 @@ def reconcile_candidate_lifecycle(
             changed = changed or unpassable_changed or observed_changed
             if gate.get("ci_run_url"):
                 ci_run_url = gate["ci_run_url"]
+            # A retryable cancelled/timeout failure may become integrating
+            # only after the new observation proves every required workflow
+            # and job succeeded.  Lookup errors, missing jobs, active runs,
+            # skips, and fresh failures must leave the owner's failed state
+            # intact rather than letting reconcile-candidate promote it.
+            if retrying_cancelled_full_ci and not gate["satisfied"]:
+                continue
         if task.get("status") == "in_progress" and ci_status == "failure":
             # Still failed, whichever run says so: there is no transition to
             # make, and a transaction would overwrite the owner's progress.
