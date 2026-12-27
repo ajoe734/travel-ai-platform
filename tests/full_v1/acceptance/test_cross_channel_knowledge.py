@@ -53,10 +53,11 @@ def accept_all(_query, result, *, deadline=None):
 
 
 def judge_output(status, supports, texts):
-    """正式判定器輸出格式的合成回應，會推導出指定的判定。原句取自該片段。"""
-    listed = supports or ([1] if status == "UNKNOWN" else [])  # 沒有列出答案就是 NO_ANSWER
-    return dict(answers=[dict(n=n, quote=texts[n - 1], answer="合成答案") for n in listed],
-                agreement=dict(CONFLICT="DIFFERENT", UNKNOWN="UNSURE").get(status, "SAME"))
+    """正式判定器輸出格式的合成回應，會推導出指定的判定。每一筆片段都要核對，事實取自該片段。"""
+    listed = supports or ([1] if status == "UNKNOWN" else [])  # 沒有任何答案就是 NO_ANSWER
+    return dict(reviews={str(n): dict(fact=text, answer="合成答案") if n in listed else dict(fact="", answer="")
+                         for n, text in enumerate(texts, 1)},
+                agreement=dict(CONFLICT="CONTRADICTORY", UNKNOWN="UNSURE").get(status, "COMPATIBLE"))
 
 
 def _for_tenant(value, tenant_id):
@@ -298,23 +299,19 @@ def test_text_and_voice_report_the_same_verdict(monkeypatch, verdict, kept):
     assert results == dict.fromkeys(("LINE", "VOICE"), (verdict[0], kept))
 
 
-@pytest.mark.parametrize("texts,output,status,kept", [
-    (("停車場在地下一樓。", "入住時間為下午三點。"), ("SAME", (2, "入住時間為下午三點。")), "FOUND", [2]),
-    (("停車場在地下一樓。", "早餐於一樓供應。"), ("SAME",), "NO_ANSWER", []),
-    (("入住時間為下午三點。", "入住時間為下午五點。"),
-     ("DIFFERENT", (1, "入住時間為下午三點。"), (2, "入住時間為下午五點。")), "CONFLICT", []),
+@pytest.mark.parametrize("texts,status,listed", [
+    (("停車場在地下一樓。", "入住時間為下午三點。"), "FOUND", [2]),
+    (("停車場在地下一樓。", "早餐於一樓供應。"), "NO_ANSWER", []),
+    (("入住時間為下午三點。", "入住時間為下午五點。"), "CONFLICT", [1, 2]),
     # 中文問題對英文片段，以及兩種語言的片段互相矛盾。
-    (("Parking is on level B1.", "Check-in starts at 3 pm."), ("SAME", (2, "Check-in starts at 3 pm.")), "FOUND", [2]),
-    (("入住時間為下午三點。", "Check-in starts at 5 pm."),
-     ("DIFFERENT", (1, "入住時間為下午三點。"), (2, "Check-in starts at 5 pm.")), "CONFLICT", []),
-    # 模型給出片段沒有寫的原句，兩個渠道都不得回覆確定答案。
-    (("停車場在地下一樓。", "早餐於一樓供應。"), ("SAME", (1, "入住時間為下午三點。")), "UNKNOWN", []),
+    (("Parking is on level B1.", "Check-in starts at 3 pm."), "FOUND", [2]),
+    (("入住時間為下午三點。", "Check-in starts at 5 pm."), "CONFLICT", [1, 2]),
+    (("停車場在地下一樓。", "入住時間另行通知。"), "UNKNOWN", []),
 ])
-def test_text_and_voice_share_the_formal_judge(monkeypatch, texts, output, status, kept):
+def test_text_and_voice_share_the_formal_judge(monkeypatch, texts, status, listed):
     """兩個渠道以同一版資料走正式 EvidenceJudge，只有模型 client 為替身。送出的請求與採用的引用都須相同。"""
-    agreement, *listed = output
-    reply = json.dumps(dict(answers=[dict(n=n, quote=quote, answer="合成答案") for n, quote in listed],
-                            agreement=agreement))
+    reply = json.dumps(judge_output(status, listed, texts))
+    kept = listed if status == "FOUND" else []
     results, sent = {}, {}
     for channel in ("LINE", "VOICE"):
         mapping = _make_mapping(channel=channel)

@@ -45,6 +45,9 @@ class EvidenceJudge:
 
 def verdict_judge(*cited):
     return VERDICT_JUDGE.replace("CITED", repr(list(cited))).encode()
+
+
+REFUSAL = judge_output("NO_ANSWER", [], [""] * 3)  # 補充案例每題三筆片段
 WORKFLOW = live.ROOT / ".github/workflows/ragflow-isolated-measurement.yml"
 
 
@@ -366,12 +369,10 @@ def test_missing_evidence_is_separated_from_judgement_errors(cases):
     (APIError("500"), "request_failed", "no_failed_request"),
     (ConnectionError("refused"), "request_failed", "no_failed_request"),
     (("completed", "可以回答"), "invalid_output", "no_invalid_output"),
-    (("completed", '{"answers":[],"agreement":"SAME","supports":[1]}'), "invalid_output", "no_invalid_output"),
-    (("completed", '{"answers":[{"n":99,"quote":"可以","answer":"可以"}],"agreement":"SAME"}'),
-     "invalid_output", "no_invalid_output"),
-    (("completed", '{"answers":[{"n":1,"quote":"片段沒有這句話","answer":"可以"}],"agreement":"SAME"}'),
-     "invalid_output", "no_invalid_output"),
-    (("incomplete", '{"answers":[],"agreement":"SAME"}'), "invalid_output", "no_invalid_output"),
+    # 只核對一筆、指定結論，以及未完成的回應。
+    (("completed", '{"reviews":{"1":{"fact":"","answer":""}},"agreement":"COMPATIBLE"}'), "invalid_output", "no_invalid_output"),
+    (("completed", json.dumps(dict(REFUSAL, supports=[1]))), "invalid_output", "no_invalid_output"),
+    (("incomplete", json.dumps(REFUSAL)), "invalid_output", "no_invalid_output"),
 ])
 @pytest.mark.parametrize("case_id", ["zh-none-01", "zh-ans-01", "zh-conf-01"])
 def test_failures_never_count_as_passed(cases, answer, outcome, check, case_id):
@@ -453,7 +454,7 @@ def _change_status(row):
 
 
 def _change_response(row):
-    row["exchanges"][0]["response"]["output"][0]["content"][0]["text"] = '{"answers":[],"agreement":"SAME"}'
+    row["exchanges"][0]["response"]["output"][0]["content"][0]["text"] = json.dumps(REFUSAL)
 
 
 def _change_supports(row):
