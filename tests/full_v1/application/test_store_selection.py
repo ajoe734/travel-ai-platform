@@ -176,7 +176,7 @@ def test_selection_rebinds_the_same_login_and_refreshes_authority(stores):
     assert set(option) == {"tenant_id", "label", "selection_id"}
     assert option["tenant_id"] == OTHER and option["label"] == "山海旅宿"
     assert len(option["selection_id"]) == 32 and option["selection_id"] != OTHER
-    assert "settings" in before["available_views"]
+    assert "onboarding" in before["available_views"]
     assert HIDDEN not in str(before) and "他組織門市" not in str(before)
     assert stores.users["Bearer merchant"].session_id not in str(before)
     original = stores.directory.scope
@@ -184,7 +184,7 @@ def test_selection_rebinds_the_same_login_and_refreshes_authority(stores):
     assert status == 200 and after["tenant_id"] == OTHER and after["store_label"] == "山海旅宿"
     assert after["actor_id"] == before["actor_id"] and after["login_ref"] == before["login_ref"]
     assert after["store_snapshot"] != before["store_snapshot"]
-    assert after["available_views"] == ["support", "connection"] and after["capabilities"] == ["workbench:read"]
+    assert after["available_views"] == ["support"] and after["capabilities"] == ["workbench:read"]
     assert context(target) == after
     assert stores.selected == [stores.directory.scope] and stores.directory.scope.revision != original.revision
     with pytest.raises(PermissionError), stores.session.command(original):

@@ -376,8 +376,11 @@ class Application:
         return value
 
     @staticmethod
-    def _query(environ: Mapping[str, Any]) -> dict[str, str]:
-        result = {key: values[-1] for key, values in parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True).items() if values}
+    def _query(environ: Mapping[str, Any], *, unique: bool = False) -> dict[str, str]:
+        fields = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
+        if unique and any(len(values) != 1 for values in fields.values()):
+            raise InvalidApplicationRequest("查詢欄位不可重複")
+        result = {key: values[-1] for key, values in fields.items() if values}
         forbidden = Application._untrusted(result)
         if forbidden:
             raise _HttpError(400, "UNTRUSTED_CONTEXT_CLAIM", f"不得由請求指定 {forbidden}")
@@ -496,7 +499,7 @@ class Application:
             return 200, {"status": "ok"}
         context = self._context(environ)
         scope["tenant_id"] = context.tenant_id
-        query = self._query(environ)
+        query = self._query(environ, unique=parts[:2] in {("v1", "metrics"), ("v1", "support"), ("v1", "search")})
         try:
             if method in ("GET", "POST") and parts == ("v1", "context"):
                 return self._workspace_context(environ, context, method, query)
