@@ -2935,6 +2935,49 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             task = json.loads(board_path.read_text())["tasks"][0]
             self.assertEqual((task["status"], task["ci_status"]), ("in_progress", "failure"))
 
+    def test_later_same_sha_full_ci_success_replaces_recorded_cancelled_failure(self) -> None:
+        """A cancelled required run is retryable; a real failure is not."""
+        task = self._task(ci_status="running")
+        cancelled = self._full_obs(rv_run_updates={"conclusion": "cancelled"})
+        full_success = self._full_obs()
+        bus_state = {"tasks": {}}
+
+        with (
+            mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+            mock.patch.object(github_bus, "write_activity_log"),
+            mock.patch.object(github_bus, "run_ai_status") as run_ai_status,
+        ):
+            with mock.patch.object(github_bus, "candidate_pr_observation", return_value=cancelled):
+                self.assertTrue(
+                    github_bus.reconcile_candidate_lifecycle(
+                        self._config(), bus_state, {"tasks": [task]}, self.REPO
+                    )
+                )
+            self.assertEqual(
+                run_ai_status.call_args.kwargs.get("extra_env", {}).get("CANDIDATE_CI_STATUS"),
+                "failure",
+            )
+            self.assertEqual(
+                bus_state["tasks"]["FULL-GATE-001"]["full_ci_gate"]["workflows"][0]["status"],
+                "cancelled",
+            )
+
+            # Simulate the board transaction produced by the first observation.
+            task.update(status="in_progress", ci_status="failure", ci_sha=self.SHA)
+            run_ai_status.reset_mock()
+            with mock.patch.object(github_bus, "candidate_pr_observation", return_value=full_success):
+                self.assertTrue(
+                    github_bus.reconcile_candidate_lifecycle(
+                        self._config(), bus_state, {"tasks": [task]}, self.REPO
+                    )
+                )
+
+        self.assertEqual(
+            run_ai_status.call_args.kwargs.get("extra_env", {}).get("CANDIDATE_CI_STATUS"),
+            "success",
+        )
+        self.assertTrue(bus_state["tasks"]["FULL-GATE-001"]["full_ci_gate"]["satisfied"])
+
     def test_approved_candidate_ci_failure_is_not_auto_recovered(self) -> None:
         handoff = {
             "owner": "Antigravity",

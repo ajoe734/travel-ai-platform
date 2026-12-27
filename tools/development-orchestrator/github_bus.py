@@ -1347,6 +1347,39 @@ def awaiting_ci_recovery(task: dict[str, Any]) -> bool:
     )
 
 
+def _has_cancelled_full_ci_result(observation: dict[str, Any]) -> bool:
+    """Whether this observation contains a cancelled, non-fast workflow run."""
+    runs = observation.get("workflowRuns") or []
+    return isinstance(runs, list) and any(
+        isinstance(run, dict)
+        and str(run.get("conclusion") or "").upper() == "CANCELLED"
+        and not _non_full_run(run)
+        for run in runs
+    )
+
+
+def _cancelled_full_ci_retry(task: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """Permit only a later observation to replace this candidate's cancelled full CI."""
+    gate = entry.get("full_ci_gate") or {}
+    workflows = gate.get("workflows") or []
+    candidate_sha = str(task.get("candidate_sha") or "").strip()
+    return (
+        task.get("status") == "in_progress"
+        and task.get("ci_status") == "failure"
+        and bool(candidate_sha)
+        and candidate_sha != "not_applicable"
+        and task.get("ci_sha") == candidate_sha
+        and task.get("reviewed_sha") == candidate_sha
+        and gate.get("candidate_sha") == candidate_sha
+        and any(
+            isinstance(item, dict)
+            and item.get("required")
+            and item.get("status") == "cancelled"
+            for item in workflows
+        )
+    )
+
+
 def _workflow_matches_spec(run: dict[str, Any], spec: dict[str, Any]) -> bool:
     expected_path = str(spec.get("path") or "").strip()
     expected_name = str(spec.get("workflow") or "").strip()
@@ -3105,7 +3138,13 @@ def reconcile_candidate_lifecycle(
 
     changed = False
     for task in status.get("tasks", []):
-        if task.get("status") not in {"review", "integrating"} and not awaiting_ci_recovery(task):
+        entry = task_bus_entry(bus_state, str(task.get("id") or ""))
+        retrying_cancelled_full_ci = _cancelled_full_ci_retry(task, entry)
+        if (
+            task.get("status") not in {"review", "integrating"}
+            and not awaiting_ci_recovery(task)
+            and not retrying_cancelled_full_ci
+        ):
             continue
         candidate_sha = str(task.get("candidate_sha") or "").strip()
         if not candidate_sha or candidate_sha == "not_applicable":
@@ -3150,10 +3189,18 @@ def reconcile_candidate_lifecycle(
         gate_cfg = full_ci_gate_settings(config)
         if (
             gate_cfg["enabled"]
-            and task.get("status") == "integrating"
-            and task.get("reviewed_sha") == candidate_sha
+            and (
+                (
+                    task.get("status") == "integrating"
+                    and task.get("reviewed_sha") == candidate_sha
+                    and (
+                        ci_status not in {"failure", "merge_conflict", "closed"}
+                        or _has_cancelled_full_ci_result(observation)
+                    )
+                )
+                or retrying_cancelled_full_ci
+            )
             and str(observation.get("state") or "").upper() == "OPEN"
-            and ci_status not in {"failure", "merge_conflict", "closed"}
         ):
             gate = evaluate_full_ci_gate(
                 config,
