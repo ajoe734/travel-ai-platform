@@ -29,19 +29,26 @@ def require(condition):
 def validate_display(d):
     p = d["display_payload"]
     tenant = d["tenant_id"]
-    items = p["manifest_items"]
-    require(p["work_id"] == d["work_id"] and p["tenant_id"] == tenant
-            and p["target_revision"] == d["target_revision"]
-            and p["expires_at"] == d["expires_at"] and p.get("root_business_key")
-            and p["target_id"]["tenant_id"] == tenant and d["requested_role"] == "EMPLOYEE"
+    items = p.get("manifest_items")
+    require(p.get("work_id") == d["work_id"] and p.get("tenant_id") == tenant
+            and p.get("target_revision") == d["target_revision"]
+            and p.get("expires_at") == d["expires_at"]
+            and isinstance(p.get("root_business_key"), str) and bool(p["root_business_key"].strip())
+            and isinstance(p.get("target_id"), dict) and p["target_id"].get("tenant_id") == tenant
+            and d["requested_role"] == "EMPLOYEE"
             and p.get("approval_option_id") in {o["option_id"] for o in d["options"]}
-            and all(r["tenant_id"] == tenant for r in p["required_consent_refs"]))
-    require(items and all(isinstance(i, dict) for i in items))
+            and isinstance(p.get("required_consent_refs"), list)
+            and all(isinstance(r, dict) and r.get("tenant_id") == tenant for r in p["required_consent_refs"]))
+    require(isinstance(items, list) and items and all(isinstance(i, dict) for i in items))
+    require(all(isinstance(i.get("item_id"), str) and bool(i["item_id"]) for i in items))
     require([i["item_id"] for i in items] == sorted({i["item_id"] for i in items}))
     for item in items:
-        require(item["resource_ref"]["tenant_id"] == tenant and item["resource_revision"] >= 1
-                and item["operation"] == p["operation"] and item["purpose"] == p["purpose"]
-                and item["expires_at"] == p["expires_at"])
+        require(isinstance(item.get("resource_ref"), dict)
+                and item["resource_ref"].get("tenant_id") == tenant
+                and type(item.get("resource_revision")) is int and item["resource_revision"] >= 1
+                and item.get("operation") == p["operation"]
+                and item.get("purpose") == p["purpose"]
+                and item.get("expires_at") == p["expires_at"])
     if d["decision_type"] == "AUTHORITY_GRANT":
         require(len(items) == 1 and not p["required_consent_refs"]
                 and type(p.get("max_uses")) is int and p["max_uses"] > 0

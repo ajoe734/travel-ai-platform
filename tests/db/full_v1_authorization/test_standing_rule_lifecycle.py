@@ -32,6 +32,7 @@ class Sources:
         self.retained = {employee["actor_id"]}
         self.evidence = None
         self.payload = None
+        self.current_payloads: dict[tuple[str, str], dict] = {}
 
     def permits(self, tenant, actor, action, verified_ref, resource_id):
         if action == "execute":
@@ -48,7 +49,7 @@ class Sources:
         return self.active and actor == self.employee
 
     def current(self, tenant, work_id, root):
-        return deepcopy(self.payload)
+        return deepcopy(self.current_payloads.get((work_id, root), self.payload))
 
     def confirmation(self, tenant, evidence_ref):
         return self.evidence if evidence_ref == "trusted:1" else None
@@ -203,6 +204,7 @@ def _issue_for_new_work(src: Sources, work_factory, *, policy_version: str = "re
     )
     src.issue.update(work_id=work, root_business_key=root)
     _record_consent(src)
+    src.current_payloads[(work["id"], root)] = deepcopy(src.payload)
     auth = src.svc.try_issue_policy_covered_authorization(**src.issue)
     return auth, work, root
 
@@ -359,6 +361,9 @@ def test_preview_conflict_resolution_and_zero_writes(conn, pg_env, work_factory)
     )
     assert p_resume["persisted"] is False
     assert p_resume["auto_coverage"]["after_status"] == "BLOCKED_BY_AMBIGUITY"
+    assert [a["outcome"] for a in p_resume["dispatched_authorizations"]] == [
+        "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
+    ]
 
 
 def test_pause_resume_lifecycle_idempotency_policy_version_and_expiry(conn, pg_env):
@@ -667,3 +672,101 @@ def test_transaction_rollback_and_reconnect_readback(conn, app_database_url, pg_
         assert readback["remaining_uses"] == 2
         assert readback["control_history"][0]["reason"] == "回滾後重試"
         assert readback["referenced_cases"][0]["root_business_key"] == root
+
+
+def test_exhausted_rule_peer_unblock_conflict_dispatch_block_and_scheduled_revocation(conn, pg_env, work_factory):
+    src = pg_env
+    t = src.tenant
+    rule_1 = _approve_rule(src, policy_version="returns-v1", max_uses=1)
+    auth_x, wx, rx = _issue_for_new_work(src, work_factory)
+    assert auth_x is not None
+    payload_x = deepcopy(src.current_payloads[(wx["id"], rx)])
+
+    with db.tenant_transaction(conn, t):
+        task_x = execution_repository.create_execution_task(
+            conn, tenant_id=t, task_id=uid(), work_id=wx["id"], kind="ACTION",
+            operation=payload_x["operation"], business_key=rx,
+            request_hash=payload_hash(payload_x), request_snapshot=payload_x,
+            postcondition_version="v1", postcondition={},
+        )
+    # Without AuthorizationUse, mark_dispatched is rejected
+    with pytest.raises(AuthorizationError) as exc:
+        src.svc.mark_dispatched(tenant_id=t, authorization_id=auth_x["id"], now=src.issue["now"])
+    assert exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
+
+    src.svc.consume_authorization_use(
+        tenant_id=t, authorization_id=auth_x["id"], root_task_id=ref(t, task_x["id"]),
+        root_business_key=rx, request_hash=payload_hash(payload_x),
+        used_at=src.issue["now"], now=src.issue["now"],
+    )
+
+    # Conflicting rule_2 blocks precheck and mark_dispatched for auth_x
+    rule_2 = _approve_rule(src, policy_version="returns-v1", max_uses=3)
+    with pytest.raises(AuthorizationError) as exc:
+        src.svc.precheck_before_dispatch(tenant_id=t, authorization_id=auth_x["id"], now=src.issue["now"])
+    assert exc.value.code == "POLICY_APPROVAL_REQUIRED"
+    with pytest.raises(AuthorizationError) as exc:
+        src.svc.mark_dispatched(tenant_id=t, authorization_id=auth_x["id"], now=src.issue["now"])
+    assert exc.value.code == "POLICY_APPROVAL_REQUIRED"
+
+    # CREATE preview rejects validate_display violations with AUTHORIZATION_SCOPE_MISMATCH
+    for mut in (
+        lambda p: p["manifest_items"][0].__setitem__("expires_at", (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()),
+        lambda p: p["manifest_items"][0].__setitem__("operation", "booking.create"),
+        lambda p: p.pop("approval_option_id"),
+        lambda p: p.pop("root_business_key"),
+    ):
+        cand = deepcopy(payload_x)
+        cand.update(max_uses=2, principal_kind="AI_AGENT", resource_scope="TENANT_TARGET_TYPE", required_consent_refs=[])
+        mut(cand)
+        with pytest.raises(AuthorizationError) as exc:
+            src.svc.preview_standing_rule_impact(
+                tenant_id=t, action="CREATE", candidate_payload=cand,
+                actor=src.employee, verified_actor_ref="identity:1",
+            )
+        assert exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
+
+    # Preview PAUSE and REVOKE rule_2: rule_1 is exhausted, auth_x is unblocked
+    for action in ("PAUSE", "REVOKE"):
+        prev = src.svc.preview_standing_rule_impact(
+            tenant_id=t, action=action, approval_id=rule_2["id"],
+            actor=src.employee, verified_actor_ref="identity:1",
+        )
+        assert prev["auto_coverage"]["after_status"] == "SINGLE_RULE_EXHAUSTED"
+        assert prev["auto_coverage"]["after_effective_rule_id"] is None
+        assert prev["auto_coverage"]["after_can_issue_new_actions"] is False
+        assert prev["auto_coverage"]["after_existing_authorizations_can_continue"] is True
+        assert [
+            (a["authorization_id"], a["outcome"]) for a in prev["not_yet_dispatched_authorizations"]
+        ] == [(auth_x["id"], "NOT_YET_DISPATCHED_UNBLOCKED")]
+
+    # Pause rule_2: new work cannot issue, existing auth_x dispatches cleanly
+    src.svc.pause_standing_rule(
+        tenant_id=t, approval_id=rule_2["id"], paused_by=src.employee,
+        reason="只留已用罄規則1", expected_sequence=0, idempotency_key=uid(), verified_actor_ref="identity:1",
+    )
+    new_auth, _wn, _rn = _issue_for_new_work(src, work_factory)
+    assert new_auth is None
+    src.svc.precheck_before_dispatch(tenant_id=t, authorization_id=auth_x["id"], now=src.issue["now"])
+    src.svc.mark_dispatched(tenant_id=t, authorization_id=auth_x["id"], now=src.issue["now"])
+
+    # Future revocation is surfaced in scheduled_revocation and blocks REVOKE preview
+    future_at = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    rev = src.svc.revoke_approval(
+        tenant_id=t, approval_id=rule_2["id"], revoked_by=src.employee,
+        reason="排程撤回", effective_at=future_at, created_at=src.issue["now"],
+    )
+    detail = src.svc.get_standing_rule(
+        tenant_id=t, approval_id=rule_2["id"], actor=src.employee, verified_actor_ref="identity:1"
+    )
+    assert detail["status"] == "PAUSED"
+    assert detail["revocation"] is None
+    assert detail["scheduled_revocation"]["id"] == rev["revocation"]["id"]
+
+    p_sched = src.svc.preview_standing_rule_impact(
+        tenant_id=t, action="REVOKE", approval_id=rule_2["id"],
+        actor=src.employee, verified_actor_ref="identity:1",
+    )
+    assert p_sched["can_apply"] is False
+    assert "REVOCATION_ALREADY_SCHEDULED" in p_sched["blockers"]
+    assert p_sched["scheduled_revocation"]["id"] == rev["revocation"]["id"]

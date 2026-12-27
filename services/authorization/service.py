@@ -30,6 +30,7 @@ from .policy import (
     standing_rule_status,
     standing_rules_conflict,
     standing_rules_overlap,
+    validate_display,
 )
 from .repository import PostgresAuthorizationRepository
 from .temporal import is_at_or_before
@@ -799,6 +800,7 @@ class AuthorizationService:
             "verified_actor_ref": approval["verified_actor_ref"],
             "payload_hash": approval["payload_hash"],
             "revocation": revocation,
+            "scheduled_revocation": record.get("scheduled_revocation"),
             "control_history": controls,
             "referenced_cases": [
                 {
@@ -873,28 +875,51 @@ class AuthorizationService:
             raise ValueError("candidate_payload is required for CREATE preview")
         if payload.get("tenant_id") != tenant_id:
             raise cross_tenant_rejected("candidate_payload.tenant_id does not match the requesting tenant")
-        _require_same_tenant(tenant_id, payload.get("work_id"), "work_id")
-        _require_same_tenant(tenant_id, payload.get("target_id"), "target_id")
-        _require_same_tenant_refs(tenant_id, payload.get("required_consent_refs"), "required_consent_refs")
+        if isinstance(payload.get("work_id"), dict):
+            _require_same_tenant(tenant_id, payload.get("work_id"), "work_id")
+        if isinstance(payload.get("target_id"), dict):
+            _require_same_tenant(tenant_id, payload.get("target_id"), "target_id")
+        if isinstance(payload.get("required_consent_refs"), list):
+            for ref in payload["required_consent_refs"]:
+                if isinstance(ref, dict):
+                    _require_same_tenant(tenant_id, ref, "required_consent_refs")
+        if isinstance(payload.get("manifest_items"), list):
+            for item in payload["manifest_items"]:
+                if isinstance(item, dict) and isinstance(item.get("resource_ref"), dict):
+                    _require_same_tenant(tenant_id, item["resource_ref"], "manifest_items.resource_ref")
         validate_canonical_payload(payload)
-        items = payload.get("manifest_items")
-        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
-            raise ValueError("AUTHORITY_GRANT candidate_payload requires exactly one manifest item object")
-        _require_same_tenant(tenant_id, items[0].get("resource_ref"), "manifest_items[0].resource_ref")
-        if payload.get("required_consent_refs"):
-            raise ValueError("AUTHORITY_GRANT candidate_payload cannot require customer consent refs")
-        if type(payload.get("max_uses")) is not int or payload["max_uses"] <= 0:
-            raise ValueError("AUTHORITY_GRANT candidate_payload.max_uses must be a positive integer")
-        if not payload.get("principal_kind") or not payload.get("target_type"):
-            raise ValueError("AUTHORITY_GRANT candidate_payload requires principal_kind and target_type")
+        approval_option_id = payload.get("approval_option_id")
+        options = (
+            [{"option_id": approval_option_id, "description": "preview"}]
+            if isinstance(approval_option_id, str) and approval_option_id.strip()
+            else []
+        )
+        synthetic_decision = {
+            "tenant_id": tenant_id,
+            "work_id": payload["work_id"],
+            "decision_type": "AUTHORITY_GRANT",
+            "options": options,
+            "display_payload": payload,
+            "target_revision": payload["target_revision"],
+            "expires_at": payload["expires_at"],
+            "requested_role": "EMPLOYEE",
+        }
+        validate_display(synthetic_decision)
+        schema_validation.validate("ManifestItem", payload["manifest_items"][0])
         return payload
 
-    def _coverage_status(self, rule_ids: list[str]) -> tuple[str, str | None]:
-        if not rule_ids:
-            return "NO_ACTIVE_RULE", None
-        if len(rule_ids) == 1:
-            return "SINGLE_EFFECTIVE_RULE", rule_ids[0]
-        return "BLOCKED_BY_AMBIGUITY", None
+    def _coverage_status(
+        self, entries: list[tuple[str, int]]
+    ) -> tuple[str, str | None, bool, bool]:
+        """Return (status, effective_rule_id, can_issue_new_actions, existing_authorizations_can_continue)."""
+        if not entries:
+            return "NO_ACTIVE_RULE", None, False, False
+        if len(entries) == 1:
+            rule_id, remaining_uses = entries[0]
+            if remaining_uses > 0:
+                return "SINGLE_EFFECTIVE_RULE", rule_id, True, True
+            return "SINGLE_RULE_EXHAUSTED", None, False, True
+        return "BLOCKED_BY_AMBIGUITY", None, False, False
 
     @_command
     def preview_standing_rule_impact(
@@ -977,31 +1002,43 @@ class AuthorizationService:
         elif action == "REVOKE":
             if target_projected["status"] == "REVOKED":
                 blockers.append("ALREADY_REVOKED")
+            elif target_projected["scheduled_revocation"] is not None:
+                blockers.append("REVOCATION_ALREADY_SCHEDULED")
 
         can_apply = not blockers
 
-        # Simulate find_covering_grant ambiguity rule (len(candidates) == 1)
-        peer_ids = [proj["approval_id"] for _rec, proj in conflicting_peers]
-        before_ids = list(peer_ids)
+        # Simulate find_covering_grant ambiguity rule (len(candidates) == 1) and remaining_uses
+        peer_entries = [(proj["approval_id"], proj["remaining_uses"]) for _rec, proj in conflicting_peers]
+        before_entries = list(peer_entries)
         if target_projected is not None and target_projected["effective"]:
-            before_ids.append(target_projected["approval_id"])
+            before_entries.append((target_projected["approval_id"], target_projected["remaining_uses"]))
 
-        after_ids = list(peer_ids)
-        candidate_becomes_effective = False
-        if action == "CREATE":
-            if can_apply:
-                after_ids.append("CANDIDATE")
-                candidate_becomes_effective = True
+        if not can_apply:
+            after_entries = list(before_entries)
+        elif action == "CREATE":
+            after_entries = list(peer_entries) + [("CANDIDATE", target_payload["max_uses"])]
         elif action == "RESUME":
-            if can_apply:
-                after_ids.append(target_id)
-        elif action in ("PAUSE", "REVOKE"):
-            pass  # target removed from active set
+            after_entries = list(peer_entries) + [(target_id, target_projected["remaining_uses"])]
         else:
-            after_ids = list(before_ids)
+            after_entries = list(peer_entries)
 
-        before_status, before_effective_id = self._coverage_status(before_ids)
-        after_status, after_effective_id = self._coverage_status(after_ids)
+        before_ids = [rid for rid, _rem in before_entries]
+        after_ids = [rid for rid, _rem in after_entries]
+        (
+            before_status,
+            before_effective_id,
+            before_can_issue,
+            before_existing_can_continue,
+        ) = self._coverage_status(before_entries)
+        (
+            after_status,
+            after_effective_id,
+            after_can_issue,
+            after_existing_can_continue,
+        ) = self._coverage_status(after_entries)
+        candidate_becomes_effective = (
+            action == "CREATE" and can_apply and after_status == "SINGLE_EFFECTIVE_RULE"
+        )
         if after_effective_id == "CANDIDATE":
             after_effective_id = None
 
@@ -1009,25 +1046,52 @@ class AuthorizationService:
         dispatched: list[dict[str, Any]] = []
 
         if action in ("PAUSE", "REVOKE") and target_record is not None:
+            scheduled_pending = (
+                action == "REVOKE"
+                and not can_apply
+                and "REVOCATION_ALREADY_SCHEDULED" in blockers
+                and target_projected["status"] == "ACTIVE"
+            )
             for auth in target_record["authorizations"]:
                 entry = dict(auth)
                 if auth["dispatched"]:
                     entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
                     dispatched.append(entry)
                 else:
-                    entry["outcome"] = "NOT_YET_DISPATCHED_BLOCKED"
+                    entry["outcome"] = (
+                        "SCHEDULED_REVOCATION_PENDING"
+                        if scheduled_pending
+                        else "NOT_YET_DISPATCHED_BLOCKED"
+                    )
                     not_yet_dispatched.append(entry)
+            if can_apply and target_id in before_ids and before_status == "BLOCKED_BY_AMBIGUITY":
+                peer_undispatched_outcome = (
+                    "NOT_YET_DISPATCHED_UNBLOCKED"
+                    if after_existing_can_continue
+                    else "REMAINS_BLOCKED_BY_CONFLICT"
+                )
+                for rec, _proj in conflicting_peers:
+                    for auth in rec["authorizations"]:
+                        entry = dict(auth)
+                        if auth["dispatched"]:
+                            entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
+                            dispatched.append(entry)
+                        else:
+                            entry["outcome"] = peer_undispatched_outcome
+                            not_yet_dispatched.append(entry)
         elif action == "RESUME" and target_record is not None:
-            target_outcome = (
+            target_undispatched_outcome = (
                 "ELIGIBLE_ON_RESUME"
-                if can_apply and after_status == "SINGLE_EFFECTIVE_RULE"
+                if can_apply and after_existing_can_continue
                 else ("REMAINS_BLOCKED_BY_CONFLICT" if can_apply else "REMAINS_BLOCKED")
             )
             for auth in target_record["authorizations"]:
-                entry = dict(auth, outcome=target_outcome)
+                entry = dict(auth)
                 if auth["dispatched"]:
+                    entry["outcome"] = "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
                     dispatched.append(entry)
                 else:
+                    entry["outcome"] = target_undispatched_outcome
                     not_yet_dispatched.append(entry)
             if can_apply and after_status == "BLOCKED_BY_AMBIGUITY":
                 for rec, _proj in conflicting_peers:
@@ -1056,6 +1120,9 @@ class AuthorizationService:
             "approval_id": target_id,
             "can_apply": can_apply,
             "blockers": blockers,
+            "scheduled_revocation": (
+                target_projected["scheduled_revocation"] if target_projected is not None else None
+            ),
             "overlapping_rules": overlapping_rules,
             "conflicting_rules": conflicting_rules,
             "not_yet_dispatched_authorizations": not_yet_dispatched,
@@ -1063,9 +1130,13 @@ class AuthorizationService:
             "auto_coverage": {
                 "before_status": before_status,
                 "before_effective_rule_id": before_effective_id,
+                "before_can_issue_new_actions": before_can_issue,
+                "before_existing_authorizations_can_continue": before_existing_can_continue,
                 "active_rule_ids_before": before_ids,
                 "after_status": after_status,
                 "after_effective_rule_id": after_effective_id,
+                "after_can_issue_new_actions": after_can_issue,
+                "after_existing_authorizations_can_continue": after_existing_can_continue,
                 "candidate_becomes_effective": candidate_becomes_effective,
                 "active_rule_ids_after": after_ids,
             },

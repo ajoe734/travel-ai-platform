@@ -11,6 +11,7 @@ from services.authorization.policy import (
     standing_rule_status,
     standing_rules_conflict,
     standing_rules_overlap,
+    validate_display,
     validate_evidence,
 )
 
@@ -134,3 +135,65 @@ def test_standing_rules_overlap_and_conflict():
     diff_account = deepcopy(tenant_wide)
     diff_account["manifest_items"][0]["account"] = "other"
     assert not standing_rules_overlap(base, diff_account)
+
+
+def test_validate_display_rejects_mismatched_or_missing_fields():
+    tenant = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    work_id = {"tenant_id": tenant, "id": "00000000-0000-4000-8000-000000002001"}
+    target = {"tenant_id": tenant, "id": "00000000-0000-4000-8000-000000009001"}
+    payload = {
+        "schema_version": "1.0",
+        "canonicalization_version": "travel-canonical-json-v1",
+        "tenant_id": tenant,
+        "purpose": "REFUND",
+        "target_type": "ORDER",
+        "target_id": target,
+        "target_revision": 1,
+        "work_id": work_id,
+        "root_business_key": "policy:1",
+        "operation": "refund.create",
+        "service_or_policy_version": "v1",
+        "expires_at": "2027-01-01T00:00:00Z",
+        "data_purpose": "original payment",
+        "manifest_items": [
+            {
+                "item_id": "limit-1",
+                "operation": "refund.create",
+                "purpose": "REFUND",
+                "resource_ref": target,
+                "resource_revision": 1,
+                "expires_at": "2027-01-01T00:00:00Z",
+            }
+        ],
+        "customer_impact": "cap",
+        "required_consent_refs": [],
+        "approval_option_id": "approve",
+        "max_uses": 1,
+        "principal_kind": "AI_AGENT",
+    }
+
+    def _decision(p):
+        opt = p.get("approval_option_id")
+        return {
+            "tenant_id": tenant,
+            "work_id": work_id,
+            "decision_type": "AUTHORITY_GRANT",
+            "options": [{"option_id": opt, "description": "ok"}] if opt else [],
+            "display_payload": p,
+            "target_revision": 1,
+            "expires_at": p["expires_at"],
+            "requested_role": "EMPLOYEE",
+        }
+
+    validate_display(_decision(payload))
+    for mut in (
+        lambda p: p["manifest_items"][0].__setitem__("expires_at", "2028-01-01T00:00:00Z"),
+        lambda p: p["manifest_items"][0].__setitem__("operation", "booking.create"),
+        lambda p: p.pop("approval_option_id"),
+        lambda p: p.pop("root_business_key"),
+    ):
+        bad = deepcopy(payload)
+        mut(bad)
+        with pytest.raises(AuthorizationError) as exc:
+            validate_display(_decision(bad))
+        assert exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"

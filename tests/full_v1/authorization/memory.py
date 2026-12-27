@@ -8,14 +8,23 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from services.authorization.canonical_json import payload_hash
-from services.authorization.errors import actor_role_mismatch, cross_tenant_rejected
+from services.authorization.errors import (
+    actor_role_mismatch,
+    authorization_stale,
+    cross_tenant_rejected,
+    policy_approval_required,
+)
 from services.authorization.policy import (
-    Authority, covers, standing_rule_effective_expiry,
+    Authority,
+    covers,
+    require,
+    standing_rule_effective_expiry,
+    validate_display,
 )
 from services.authorization.repository import (
     _AUTHORITY_REQUIRED_COMMANDS, _SERVER_NOW_COMMANDS,
 )
-from services.authorization.temporal import is_at_or_before
+from services.authorization.temporal import is_at_or_before, parse_timestamp
 
 
 class InMemoryAuthorizationRepository:
@@ -91,19 +100,40 @@ class InMemoryAuthorizationRepository:
     def validate_issue(self, auth, now):
         if self.authority is None:
             return None
+        tenant = auth["tenant_id"]
         work = auth["work_id"]
         root = auth["root_business_key"]
-        p = self.authority.current(auth["tenant_id"], work["id"], root)
+        p = self.authority.current(tenant, work["id"], root)
         if p is None:
-            return None
-        previous = self.get_idempotency(auth["tenant_id"], work["id"], "issue", root)
+            raise authorization_stale("找不到目前的授權範圍")
+        if auth.get("grant_refs"):
+            grant = self.find_covering_grant(tenant, p["operation"], now, work_id=work, root_business_key=root)
+            if not grant or auth["grant_refs"] != [{"tenant_id": tenant, "id": grant["id"]}]:
+                raise policy_approval_required("政策矛盾、超額或不適用")
+        if auth.get("expiry"):
+            require(not is_at_or_before(auth["expiry"], now))
+        previous = self.get_idempotency(tenant, work["id"], "issue", root)
         if previous:
-            return self.get_authorization(auth["tenant_id"], previous["result_ref"]["id"])
-        self.put_idempotency(auth["tenant_id"], work["id"], "issue", root, payload_hash(p), {"id": auth["id"]})
+            require(previous["request_hash"] == payload_hash(p))
+            stored = self.get_authorization(tenant, previous["result_ref"]["id"])
+            require(stored is not None and all(stored.get(k) == auth.get(k) for k in (
+                "approval_refs", "grant_refs", "consent_refs", "manifest_hash", "capabilities")))
+            return stored
+        self.put_idempotency(tenant, work["id"], "issue", root, payload_hash(p), {"id": auth["id"]})
         return None
 
     def recheck(self, authorization, now, *, dispatch, child=None):
-        pass
+        if self.authority is None:
+            return
+        tenant = authorization["tenant_id"]
+        previous = self.get_idempotency(
+            tenant, authorization["work_id"]["id"], "issue", authorization["root_business_key"]
+        )
+        require(previous and previous["result_ref"]["id"] == authorization["id"])
+        self.validate_issue(authorization, now)
+        use = self.get_authorization_use(tenant, authorization["id"])
+        if dispatch:
+            require(use)
 
     def approve(self, approval, selected_option_id):
         stored, created = self.put_approval_if_absent(approval)
@@ -186,6 +216,8 @@ class InMemoryAuthorizationRepository:
         return copy.deepcopy(revisions[revision])
 
     def put_decision(self, decision: dict[str, Any]) -> None:
+        if self.authority is not None:
+            validate_display(decision)
         key = (decision["tenant_id"], decision["id"])
         self._decisions.setdefault(key, {})[decision["revision"]] = copy.deepcopy(decision)
 
@@ -334,9 +366,13 @@ class InMemoryAuthorizationRepository:
                 or approval["scope_manifest"] != p["manifest_items"]
                 or approval.get("policy_version") != p["service_or_policy_version"]):
             return None
-        revs = [r for r in self.list_revocations(tenant_id, approval_id) if is_at_or_before(r["effective_at"], now)]
-        revs.sort(key=lambda r: (r["effective_at"], r.get("created_at", "")))
-        revocation = revs[-1] if revs else None
+        all_revs = self.list_revocations(tenant_id, approval_id)
+        effective_revs = [r for r in all_revs if is_at_or_before(r["effective_at"], now)]
+        effective_revs.sort(key=lambda r: (parse_timestamp(r["effective_at"]), r.get("created_at", "")))
+        revocation = effective_revs[-1] if effective_revs else None
+        future_revs = [r for r in all_revs if not is_at_or_before(r["effective_at"], now)]
+        future_revs.sort(key=lambda r: (parse_timestamp(r["effective_at"]), r.get("created_at", "")))
+        scheduled_revocation = future_revs[0] if future_revs else None
         controls = self.list_standing_rule_controls(tenant_id, approval_id)
         authorizations = []
         for (t, auth_id), auth in self._authorizations.items():
@@ -359,6 +395,7 @@ class InMemoryAuthorizationRepository:
             "decision": d,
             "payload": p,
             "revocation": revocation,
+            "scheduled_revocation": scheduled_revocation,
             "control_history": controls,
             "authorizations": authorizations,
             "approver_permitted": self.check_approver_retained(tenant_id, approval, d["id"]),

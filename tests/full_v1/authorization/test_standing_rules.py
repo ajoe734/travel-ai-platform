@@ -50,6 +50,7 @@ class FakeAuthority:
         self.controllers: set[str] = {EMP_1["actor_id"], EMP_2["actor_id"]}
         self.retained: set[str] = {EMP_1["actor_id"], EMP_2["actor_id"]}
         self.current_payload: dict[str, Any] | None = None
+        self.current_payloads: dict[tuple[str, str], dict[str, Any]] = {}
         self.calls: list[tuple[str, str, str]] = []
 
     def permits(self, tenant: str, actor: dict[str, Any], action: str, verified_ref: str | None, resource_id: Any) -> bool:
@@ -70,9 +71,12 @@ class FakeAuthority:
         return False
 
     def current(self, tenant: str, work_id: str, root_business_key: str) -> dict[str, Any] | None:
-        if tenant != self.tenant_id or self.current_payload is None:
+        if tenant != self.tenant_id:
             return None
-        return deepcopy(self.current_payload)
+        payload = self.current_payloads.get((work_id, root_business_key), self.current_payload)
+        if payload is None:
+            return None
+        return deepcopy(payload)
 
     def confirmation(self, tenant: str, evidence_ref: str) -> dict[str, Any] | None:
         return None
@@ -227,6 +231,7 @@ def _issue_for_work(
         expires_at=expires_at,
     )
     authority.current_payload = payload
+    authority.current_payloads[(work_id, root_key)] = deepcopy(payload)
     return svc.try_issue_policy_covered_authorization(
         tenant_id=TENANT_A,
         work_id=_ref(TENANT_A, work_id),
@@ -447,6 +452,9 @@ def test_preview_conflict_resolution_and_zero_writes():
     assert preview_resume["can_apply"] is True
     assert preview_resume["auto_coverage"]["before_effective_rule_id"] == rule_2["id"]
     assert preview_resume["auto_coverage"]["after_status"] == "BLOCKED_BY_AMBIGUITY"
+    assert [a["outcome"] for a in preview_resume["dispatched_authorizations"]] == [
+        "DISPATCHED_PROCEEDS_TO_RECONCILIATION"
+    ]
 
 
 def test_pause_blocks_all_dispatch_paths_and_resume_preserves_usage():
@@ -642,6 +650,15 @@ def test_concurrency_pause_vs_dispatch_and_resume_once():
     _d, rule = _create_and_approve_rule(svc, max_uses=3)
     auth = _issue_for_work(svc, authority, work_id=WORK_1, root_key="refund:race")
     assert auth is not None
+    svc.consume_authorization_use(
+        tenant_id=TENANT_A,
+        authorization_id=auth["id"],
+        root_task_id=_ref(TENANT_A, _uid()),
+        root_business_key="refund:race",
+        request_hash="b" * 64,
+        used_at="2026-12-01T01:05:00Z",
+        now="2026-12-01T01:05:00Z",
+    )
 
     barrier = Barrier(2)
 
@@ -798,3 +815,256 @@ def test_standing_rule_validation_and_same_key_concurrent_resume():
     with pytest.raises(AuthorizationError) as exc:
         svc.list_standing_rules(tenant_id=TENANT_A, actor={}, now="2026-12-01T01:11:00Z")
     assert exc.value.code == "ACTOR_ROLE_MISMATCH"
+
+
+def test_preview_pause_and_revoke_list_unblocked_peer_authorizations():
+    svc, _repo, authority = _new_env()
+    _d1, rule_1 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    auth_x = _issue_for_work(svc, authority, work_id=WORK_1, root_key="refund:peer-x")
+    assert auth_x is not None
+    _d2, rule_2 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+
+    p_pause = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="PAUSE", approval_id=rule_2["id"],
+        actor=EMP_1, now="2026-12-01T01:10:00Z",
+    )
+    assert p_pause["auto_coverage"]["before_status"] == "BLOCKED_BY_AMBIGUITY"
+    assert p_pause["auto_coverage"]["after_status"] == "SINGLE_EFFECTIVE_RULE"
+    assert p_pause["auto_coverage"]["after_effective_rule_id"] == rule_1["id"]
+    assert p_pause["auto_coverage"]["after_can_issue_new_actions"] is True
+    assert p_pause["auto_coverage"]["after_existing_authorizations_can_continue"] is True
+    assert [
+        (a["authorization_id"], a["outcome"]) for a in p_pause["not_yet_dispatched_authorizations"]
+    ] == [(auth_x["id"], "NOT_YET_DISPATCHED_UNBLOCKED")]
+
+    p_revoke = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="REVOKE", approval_id=rule_2["id"],
+        actor=EMP_1, now="2026-12-01T01:10:00Z",
+    )
+    assert p_revoke["auto_coverage"]["after_status"] == "SINGLE_EFFECTIVE_RULE"
+    assert p_revoke["auto_coverage"]["after_effective_rule_id"] == rule_1["id"]
+    assert [
+        (a["authorization_id"], a["outcome"]) for a in p_revoke["not_yet_dispatched_authorizations"]
+    ] == [(auth_x["id"], "NOT_YET_DISPATCHED_UNBLOCKED")]
+
+    # With a 3rd conflicting rule, pausing rule_2 leaves rule_1's auth blocked by conflict
+    _d3, _rule_3 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    p_pause_3 = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="PAUSE", approval_id=rule_2["id"],
+        actor=EMP_1, now="2026-12-01T01:10:00Z",
+    )
+    assert p_pause_3["auto_coverage"]["after_status"] == "BLOCKED_BY_AMBIGUITY"
+    assert [
+        (a["authorization_id"], a["outcome"]) for a in p_pause_3["not_yet_dispatched_authorizations"]
+    ] == [(auth_x["id"], "REMAINS_BLOCKED_BY_CONFLICT")]
+
+
+def test_preview_exhausted_rule_and_create_candidate_effective_consistency():
+    svc, _repo, authority = _new_env()
+    # CREATE with no conflicting peer -> candidate_becomes_effective=True
+    p_create_ok = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="CREATE",
+        candidate_payload=_make_rule_payload(policy_version="returns-v1"),
+        actor=EMP_1, now="2026-12-01T01:00:00Z",
+    )
+    assert p_create_ok["auto_coverage"]["after_status"] == "SINGLE_EFFECTIVE_RULE"
+    assert p_create_ok["auto_coverage"]["candidate_becomes_effective"] is True
+    assert p_create_ok["auto_coverage"]["after_can_issue_new_actions"] is True
+
+    _d1, rule_1 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=1)
+    auth_x = _issue_for_work(svc, authority, work_id=WORK_1, root_key="refund:exhaust-x")
+    assert auth_x is not None
+    svc.consume_authorization_use(
+        tenant_id=TENANT_A, authorization_id=auth_x["id"],
+        root_task_id=_ref(TENANT_A, _uid()), root_business_key="refund:exhaust-x",
+        request_hash="c" * 64, used_at="2026-12-01T01:02:00Z", now="2026-12-01T01:02:00Z",
+    )
+
+    # CREATE with conflicting peer -> BLOCKED_BY_AMBIGUITY & candidate_becomes_effective=False
+    p_create_conflict = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="CREATE",
+        candidate_payload=_make_rule_payload(policy_version="returns-v1"),
+        actor=EMP_1, now="2026-12-01T01:03:00Z",
+    )
+    assert p_create_conflict["auto_coverage"]["after_status"] == "BLOCKED_BY_AMBIGUITY"
+    assert p_create_conflict["auto_coverage"]["candidate_becomes_effective"] is False
+    assert p_create_conflict["auto_coverage"]["after_can_issue_new_actions"] is False
+
+    _d2, rule_2 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    p_pause = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="PAUSE", approval_id=rule_2["id"],
+        actor=EMP_1, now="2026-12-01T01:05:00Z",
+    )
+    assert p_pause["auto_coverage"]["before_status"] == "BLOCKED_BY_AMBIGUITY"
+    assert p_pause["auto_coverage"]["after_status"] == "SINGLE_RULE_EXHAUSTED"
+    assert p_pause["auto_coverage"]["after_effective_rule_id"] is None
+    assert p_pause["auto_coverage"]["after_can_issue_new_actions"] is False
+    assert p_pause["auto_coverage"]["after_existing_authorizations_can_continue"] is True
+    assert p_pause["auto_coverage"]["active_rule_ids_after"] == [rule_1["id"]]
+    assert [
+        (a["authorization_id"], a["outcome"]) for a in p_pause["not_yet_dispatched_authorizations"]
+    ] == [(auth_x["id"], "NOT_YET_DISPATCHED_UNBLOCKED")]
+
+    # Actually pause rule_2: new issuance fails (returns None), existing auth_x still dispatches
+    svc.pause_standing_rule(
+        tenant_id=TENANT_A, approval_id=rule_2["id"], paused_by=EMP_1,
+        reason="只留已用罄規則1", expected_sequence=0, idempotency_key="p-r2",
+        now="2026-12-01T01:06:00Z",
+    )
+    assert _issue_for_work(svc, authority, work_id=WORK_2, root_key="refund:new-w2", now="2026-12-01T01:07:00Z") is None
+    svc.precheck_before_dispatch(tenant_id=TENANT_A, authorization_id=auth_x["id"], now="2026-12-01T01:07:00Z")
+    svc.mark_dispatched(tenant_id=TENANT_A, authorization_id=auth_x["id"], now="2026-12-01T01:07:00Z")
+
+
+def test_resume_preview_keeps_dispatched_for_reconciliation():
+    svc, _repo, authority = _new_env()
+    _d1, rule_1 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    auth_d = _issue_for_work(svc, authority, work_id=WORK_1, root_key="refund:disp")
+    auth_u = _issue_for_work(svc, authority, work_id=WORK_2, root_key="refund:undisp")
+    assert auth_d is not None and auth_u is not None
+    svc.consume_authorization_use(
+        tenant_id=TENANT_A, authorization_id=auth_d["id"],
+        root_task_id=_ref(TENANT_A, _uid()), root_business_key="refund:disp",
+        request_hash="d" * 64, used_at="2026-12-01T01:01:00Z", now="2026-12-01T01:01:00Z",
+    )
+    svc.mark_dispatched(tenant_id=TENANT_A, authorization_id=auth_d["id"], now="2026-12-01T01:02:00Z")
+    svc.pause_standing_rule(
+        tenant_id=TENANT_A, approval_id=rule_1["id"], paused_by=EMP_1,
+        reason="暫停", expected_sequence=0, idempotency_key="p-res", now="2026-12-01T01:03:00Z",
+    )
+
+    p_resume = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="RESUME", approval_id=rule_1["id"],
+        expected_policy_version="returns-v1", actor=EMP_1, now="2026-12-01T01:05:00Z",
+    )
+    assert [(a["authorization_id"], a["outcome"]) for a in p_resume["dispatched_authorizations"]] == [
+        (auth_d["id"], "DISPATCHED_PROCEEDS_TO_RECONCILIATION")
+    ]
+    assert [(a["authorization_id"], a["outcome"]) for a in p_resume["not_yet_dispatched_authorizations"]] == [
+        (auth_u["id"], "ELIGIBLE_ON_RESUME")
+    ]
+
+    # Even when RESUME is blocked (policy version mismatch), dispatched stays reconciliation
+    p_blocked = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="RESUME", approval_id=rule_1["id"],
+        expected_policy_version="returns-v2", actor=EMP_1, now="2026-12-01T01:05:00Z",
+    )
+    assert p_blocked["can_apply"] is False
+    assert [(a["authorization_id"], a["outcome"]) for a in p_blocked["dispatched_authorizations"]] == [
+        (auth_d["id"], "DISPATCHED_PROCEEDS_TO_RECONCILIATION")
+    ]
+    assert [(a["authorization_id"], a["outcome"]) for a in p_blocked["not_yet_dispatched_authorizations"]] == [
+        (auth_u["id"], "REMAINS_BLOCKED")
+    ]
+
+
+def test_create_preview_shares_validate_display_rules():
+    svc, _repo, _authority = _new_env()
+    base = _make_rule_payload(policy_version="returns-v1")
+    for mut in (
+        lambda p: p["manifest_items"][0].__setitem__("expires_at", "2028-01-01T00:00:00Z"),
+        lambda p: p["manifest_items"][0].__setitem__("operation", "booking.create"),
+        lambda p: p.pop("approval_option_id"),
+        lambda p: p.pop("root_business_key"),
+        lambda p: p["manifest_items"][0].__setitem__("purpose", "OTHER"),
+        lambda p: p["manifest_items"][0].__setitem__("resource_revision", 0),
+    ):
+        cand = deepcopy(base)
+        mut(cand)
+        with pytest.raises(AuthorizationError) as exc:
+            svc.preview_standing_rule_impact(
+                tenant_id=TENANT_A, action="CREATE", candidate_payload=cand,
+                actor=EMP_1, now="2026-12-01T01:10:00Z",
+            )
+        assert exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
+
+
+def test_memory_recheck_enforces_use_and_blocks_conflict_until_paused():
+    svc, repo, authority = _new_env()
+    _d1, rule_1 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    auth_x = _issue_for_work(svc, authority, work_id=WORK_1, root_key="refund:recheck-x")
+    assert auth_x is not None
+
+    # Without AuthorizationUse, precheck and mark_dispatched both fail
+    with pytest.raises(AuthorizationError) as exc:
+        svc.precheck_before_dispatch(tenant_id=TENANT_A, authorization_id=auth_x["id"], now="2026-12-01T01:05:00Z")
+    assert exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
+    with pytest.raises(AuthorizationError) as exc:
+        svc.mark_dispatched(tenant_id=TENANT_A, authorization_id=auth_x["id"], now="2026-12-01T01:05:00Z")
+    assert exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
+    assert repo.is_dispatched(TENANT_A, auth_x["id"]) is False
+
+    svc.consume_authorization_use(
+        tenant_id=TENANT_A, authorization_id=auth_x["id"],
+        root_task_id=_ref(TENANT_A, _uid()), root_business_key="refund:recheck-x",
+        request_hash="e" * 64, used_at="2026-12-01T01:05:00Z", now="2026-12-01T01:05:00Z",
+    )
+
+    # Approving conflicting rule_2 blocks precheck and mark_dispatched
+    _d2, rule_2 = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    with pytest.raises(AuthorizationError) as exc:
+        svc.precheck_before_dispatch(tenant_id=TENANT_A, authorization_id=auth_x["id"], now="2026-12-01T01:06:00Z")
+    assert exc.value.code == "POLICY_APPROVAL_REQUIRED"
+    with pytest.raises(AuthorizationError) as exc:
+        svc.mark_dispatched(tenant_id=TENANT_A, authorization_id=auth_x["id"], now="2026-12-01T01:06:00Z")
+    assert exc.value.code == "POLICY_APPROVAL_REQUIRED"
+    assert repo.is_dispatched(TENANT_A, auth_x["id"]) is False
+
+    # Pausing rule_2 unblocks dispatch
+    svc.pause_standing_rule(
+        tenant_id=TENANT_A, approval_id=rule_2["id"], paused_by=EMP_1,
+        reason="解衝突", expected_sequence=0, idempotency_key="p-unblock", now="2026-12-01T01:07:00Z",
+    )
+    svc.precheck_before_dispatch(tenant_id=TENANT_A, authorization_id=auth_x["id"], now="2026-12-01T01:08:00Z")
+    svc.mark_dispatched(tenant_id=TENANT_A, authorization_id=auth_x["id"], now="2026-12-01T01:08:00Z")
+    assert repo.is_dispatched(TENANT_A, auth_x["id"]) is True
+
+
+def test_scheduled_future_revocation_disclosed_in_read_and_preview():
+    svc, _repo, authority = _new_env()
+    _d1, rule = _create_and_approve_rule(svc, policy_version="returns-v1", max_uses=3)
+    auth_u = _issue_for_work(svc, authority, work_id=WORK_1, root_key="refund:sched")
+    assert auth_u is not None
+
+    future_at = "2026-12-10T00:00:00Z"
+    rev = svc.revoke_approval(
+        tenant_id=TENANT_A, approval_id=rule["id"], revoked_by=EMP_1,
+        reason="排程撤回", effective_at=future_at, created_at="2026-12-01T01:00:00Z",
+    )
+    assert rev["resent"] is False
+
+    detail = svc.get_standing_rule(tenant_id=TENANT_A, approval_id=rule["id"], actor=EMP_1, now="2026-12-01T01:10:00Z")
+    assert detail["status"] == "ACTIVE"
+    assert detail["revocation"] is None
+    assert detail["scheduled_revocation"] is not None
+    assert detail["scheduled_revocation"]["id"] == rev["revocation"]["id"]
+    assert detail["scheduled_revocation"]["effective_at"] == future_at
+
+    listed = svc.list_standing_rules(tenant_id=TENANT_A, actor=EMP_1, now="2026-12-01T01:10:00Z")
+    assert listed[0]["scheduled_revocation"]["id"] == rev["revocation"]["id"]
+
+    p_revoke = svc.preview_standing_rule_impact(
+        tenant_id=TENANT_A, action="REVOKE", approval_id=rule["id"],
+        actor=EMP_1, now="2026-12-01T01:10:00Z",
+    )
+    assert p_revoke["can_apply"] is False
+    assert "REVOCATION_ALREADY_SCHEDULED" in p_revoke["blockers"]
+    assert p_revoke["scheduled_revocation"]["id"] == rev["revocation"]["id"]
+    assert p_revoke["auto_coverage"]["after_status"] == p_revoke["auto_coverage"]["before_status"]
+    assert [(a["authorization_id"], a["outcome"]) for a in p_revoke["not_yet_dispatched_authorizations"]] == [
+        (auth_u["id"], "SCHEDULED_REVOCATION_PENDING")
+    ]
+
+    # Resending an immediate revocation keeps the existing future revocation (first wins)
+    rev_again = svc.revoke_approval(
+        tenant_id=TENANT_A, approval_id=rule["id"], revoked_by=EMP_1,
+        reason="立即撤回", effective_at="2026-12-01T01:10:00Z", created_at="2026-12-01T01:10:00Z",
+    )
+    assert rev_again["resent"] is True
+    assert rev_again["revocation"]["effective_at"] == future_at
+
+    # Once effective_at passes, revocation moves to revocation and scheduled_revocation clears
+    after = svc.get_standing_rule(tenant_id=TENANT_A, approval_id=rule["id"], actor=EMP_1, now="2026-12-10T00:00:00Z")
+    assert after["status"] == "REVOKED"
+    assert after["revocation"]["id"] == rev["revocation"]["id"]
+    assert after["scheduled_revocation"] is None

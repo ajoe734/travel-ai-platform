@@ -284,6 +284,13 @@ class PostgresAuthorizationRepository:
             (tenant, approval_id, now),
         ).fetchone()
         revocation = wire(rev_row[0], "approval_id") if rev_row else None
+        sched_rev_row = self.conn.execute(
+            """SELECT to_jsonb(r) FROM approval_revocation r
+               WHERE tenant_id=%s AND approval_id=%s AND effective_at > %s
+               ORDER BY effective_at ASC, created_at ASC LIMIT 1""",
+            (tenant, approval_id, now),
+        ).fetchone()
+        scheduled_revocation = wire(sched_rev_row[0], "approval_id") if sched_rev_row else None
         controls = self.list_standing_rule_controls(tenant, approval_id)
         auth_rows = self.conn.execute(
             """SELECT ea.id, ea.work_id, w.case_id, ea.root_business_key, ea.issued_at, ea.expiry
@@ -310,6 +317,7 @@ class PostgresAuthorizationRepository:
             "decision": d,
             "payload": p,
             "revocation": revocation,
+            "scheduled_revocation": scheduled_revocation,
             "control_history": controls,
             "authorizations": authorizations,
             "approver_permitted": self.check_approver_retained(tenant, a, d["id"]),
