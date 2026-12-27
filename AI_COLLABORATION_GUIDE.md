@@ -232,6 +232,16 @@ PR 需推送新 head 才會取得新的快速路徑；已核准或已加 `ci-ful
 | 只過快速檢查不會合併 | `github_bus.py` full gate（現役 release `54087340` 已含 `8817d0f5`）；workflow 的 fast/full job guards | fast run 的 `validate-fast` 成功、DB jobs skipped；full gate 要求 `validate`、兩 DB job，paths 命中時兩 browser jobs | `tests/ci/test_ci_fast_then_full_workflows.py` 和前置卡 `FullCiGateAndTriggerTests` 43 項（既有 reviewer 記錄）；PR #577 `52121672848`／`52125200827` | 新候選需經不同家族 review 與相同 SHA full CI，未以 fast success 宣告可合併。 |
 | dev/main、部署與收證不減少／還原 | workflow `push` guards 與本節還原段落 | push 的 full condition 保留；取消 API job 限 PR synchronize，push 不作用。 | workflow contract tests（候選後更新結果） | 未在本 VM 啟動服務、DB 或 browser；由 hosted workflow 收證。 |
 
+**2026-12-28 交接前唯讀確認。** 現役派工器 release `54087340` 的歷史已含
+前置卡合併提交 `8817d0f5`（`git -C <active-release> merge-base --is-ancestor
+8817d0f5 HEAD`，exit `0`）。PR #577 的先前候選 `cbc8df52` 不重跑：其相同
+head 的完整執行已留下 `Repository validation` `52141150670`（`validate`、
+`db-migration-lifecycle`、`db-repository-tests` 皆 `SUCCESS`）與 `Workbench browser`
+`52141150595`（`workbench-browser`、`workbench-api-browser` 皆 `SUCCESS`）。這兩筆
+紀錄確認完整組合未縮減；快速與完整的分鐘數、selected 模式尚未 hosted 實測的限制，以及上述
+還原步驟，均以本節表格為準。這是交接可追溯紀錄，不重送舊 SHA 的 CI，也不變更已核准的
+workflow 或測試邏輯。
+
 ## 6. Status Commands
 
 ```bash
