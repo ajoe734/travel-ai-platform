@@ -24,20 +24,22 @@ def test_repository_validation_keeps_fast_and_full_paths_distinct() -> None:
     assert "branches: [dev, main]" in workflow
 
 
-def test_pr_update_cancellation_claims_the_same_full_group_without_cancelling_fast() -> None:
-    """A synchronize fence shares the full group, while the workflow itself remains fast."""
+def test_pr_update_cancels_only_an_older_full_head_without_a_shared_group() -> None:
+    """The synchronize fence cannot race the same-head full run it is preserving."""
     workflow = read(".github/workflows/repository-validation.yml")
 
-    # This is deliberately a group-relationship assertion, rather than merely proving
-    # that two labels exist: the job group must resolve to the workflow full group.
-    full_group = "format('full-{0}', github.event.pull_request.number)"
-    cancel_group = "group: ${{ github.workflow }}-full-${{ github.event.pull_request.number }}"
+    full_group = "format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)"
     assert full_group in workflow
-    assert cancel_group in workflow
     assert "cancel-stale-full:\n    if: github.event_name == 'pull_request' && github.event.action == 'synchronize'" in workflow
-    assert "cancel-in-progress: true" in workflow
+    cancellation_job = workflow[workflow.index("  cancel-stale-full:") : workflow.index("\n  validate:")]
+    assert "concurrency:" not in cancellation_job
+    assert "actions: write" in workflow
+    assert "Fork PR token is read-only; cannot cancel older full runs." in cancellation_job
+    assert "select(.pull_requests | any(.number == $pr))" in cancellation_job
+    assert "select(.head_sha != $head)" in cancellation_job
+    assert "-X POST" in cancellation_job
     assert "format('fast-{0}', github.event.pull_request.number)" in workflow
-    assert workflow.index("cancel-stale-full:") < workflow.index("  validate:")
+    assert "format('full-{0}', github.event.pull_request.number)" not in workflow
 
 
 def test_workbench_browser_cancels_stale_full_on_update_but_only_runs_browsers_for_pr_full() -> None:
@@ -46,8 +48,14 @@ def test_workbench_browser_cancels_stale_full_on_update_but_only_runs_browsers_f
     assert "types: [synchronize, labeled]" in workflow
     assert "'pr-full'" in workflow
     assert "cancel-stale-full:\n    if: github.event_name == 'pull_request' && github.event.action == 'synchronize'" in workflow
-    assert "group: ${{ github.workflow }}-full-${{ github.event.pull_request.number }}" in workflow
-    assert "cancel-in-progress: true" in workflow
+    assert "format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)" in workflow
+    cancellation_job = workflow[workflow.index("  cancel-stale-full:") : workflow.index("\n  workbench-browser:")]
+    assert "concurrency:" not in cancellation_job
+    assert "actions: write" in workflow
+    assert "Fork PR token is read-only; cannot cancel older full runs." in cancellation_job
+    assert "select(.pull_requests | any(.number == $pr))" in cancellation_job
+    assert "select(.head_sha != $head)" in cancellation_job
+    assert "-X POST" in cancellation_job
     assert "workbench-browser:\n    if: &full" in workflow
     assert "workbench-api-browser:\n    if: *full" in workflow
     assert "branches: [dev, main]" in workflow
