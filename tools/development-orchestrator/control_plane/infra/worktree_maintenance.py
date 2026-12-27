@@ -222,9 +222,9 @@ def _safe_process_reference_texts(proc: Path = Path("/proc")) -> tuple[list[str]
         with os.scandir(proc) as it:
             for _entry in it:
                 break
+        return process_reference_texts(proc), None
     except OSError as exc:
         return None, f"process query failed: {exc}"[:240]
-    return process_reference_texts(proc), None
 
 
 def _path_reference_candidates(
@@ -425,17 +425,24 @@ def _contains_nested_git_worktree_or_repo(worktree: Path, repo_root: Path) -> st
         directory = pending.pop()
         try:
             with os.scandir(directory) as it:
-                for child in it:
-                    child_path = Path(child.path)
-                    if child_path == own_git:
+                children = list(it)
+            child_names = {child.name for child in children}
+            if directory != worktree and directory != own_git and (
+                {"HEAD", "objects", "refs"} <= child_names
+                or {"HEAD", "objects", "reftable"} <= child_names
+            ):
+                return "contains nested bare git repository"
+            for child in children:
+                child_path = Path(child.path)
+                if child_path == own_git:
+                    continue
+                if child.name == ".git":
+                    return "contains nested git repository or worktree"
+                info = child.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                    if child.name == "node_modules":
                         continue
-                    if child.name == ".git":
-                        return "contains nested git repository or worktree"
-                    info = child.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-                        if child.name == "node_modules":
-                            continue
-                        pending.append(child_path)
+                    pending.append(child_path)
         except OSError as exc:
             return f"nested worktree scan failed: {exc}"[:240]
     return None
@@ -739,6 +746,28 @@ def _worktree_changed_paths_for_archive(
     return paths_to_copy, confirmed_deletions, ordered_wt_present, wt_deleted, errors
 
 
+def _worktree_hidden_index_entries(worktree: Path) -> tuple[list[str], bytes | None, str | None]:
+    """Detect tracked paths hidden from git status via assume-unchanged or skip-worktree."""
+    try:
+        result = _git_capture_bytes(worktree, ["--no-optional-locks", "ls-files", "-v", "-z"], timeout=30.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], None, f"ls-files -v -z failed: {exc}"[:240]
+    if result.returncode != 0:
+        detail = os.fsdecode(result.stderr or result.stdout or b"").strip().replace("\n", " | ")
+        return [], None, f"ls-files -v -z exited {result.returncode}: {detail[:180]}"
+    raw = result.stdout or b""
+    hidden_paths: list[str] = []
+    for token in raw.split(b"\0"):
+        if not token:
+            continue
+        if len(token) < 3 or token[1:2] != b" ":
+            return [], None, f"malformed ls-files -v -z entry: {token[:32]!r}"
+        tag = token[:1]
+        if tag in (b"S", b"s") or tag.islower():
+            hidden_paths.append(os.fsdecode(token[2:]))
+    return hidden_paths, raw, None
+
+
 def _capture_worktree_state_fingerprint(
     worktree: Path,
 ) -> tuple[dict[str, Any] | None, list[str]]:
@@ -756,6 +785,13 @@ def _capture_worktree_state_fingerprint(
     )
     if status_res.returncode != 0:
         errors.append("fingerprint: status --porcelain=v1 -z failed")
+    hidden_paths, ls_files_v_raw, hidden_err = _worktree_hidden_index_entries(worktree)
+    if hidden_err is not None:
+        errors.append(f"fingerprint: {hidden_err}")
+    elif hidden_paths:
+        errors.append(
+            f"fingerprint: assume-unchanged/skip-worktree entries cannot be safely archived: {', '.join(hidden_paths[:5])}"
+        )
     paths_to_copy, confirmed_deletions, wt_present, wt_deleted, path_errors = _worktree_changed_paths_for_archive(worktree)
     errors.extend(path_errors)
     if errors:
@@ -765,6 +801,7 @@ def _capture_worktree_state_fingerprint(
             "head": head_res.stdout.strip(),
             "stage": stage_res.stdout,
             "status": status_res.stdout,
+            "ls_files_v": ls_files_v_raw,
             "paths_to_copy": set(paths_to_copy),
             "confirmed_deletions": set(confirmed_deletions),
             "wt_present": set(wt_present),
@@ -1154,6 +1191,24 @@ def _cleanup_registered_worktree(
     should_archive = bool(settings.get("archive_dirty_worktrees", True))
     allow_unarchived_force = bool(settings.get("remove_dirty_worktrees", False))
     allow_force_after_archive = bool(settings.get("force_remove_dirty_worktrees_after_archive", True))
+    hidden_paths, _ls_files_v_raw, hidden_err = _worktree_hidden_index_entries(worktree)
+    if hidden_err is not None:
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"worktree preserved: {hidden_err}"[:240],
+        }
+    if hidden_paths and not allow_unarchived_force:
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": (
+                "dirty worktree preserved because assume-unchanged/skip-worktree entries "
+                f"cannot be safely archived: {', '.join(hidden_paths[:5])}"
+            )[:240],
+        }
     archive_dir: Path | None = None
     archive_snapshot: dict[str, Any] | None = None
     warnings: list[str] = []
@@ -1199,6 +1254,23 @@ def _cleanup_registered_worktree(
             "skipped": True,
             "warning": f"skipped protected worktree: {post_reason}",
             "error": None,
+        }
+
+    # Re-check hidden index flags immediately before removal (covers clean worktrees too).
+    post_hidden_paths, _post_ls_files_v_raw, post_hidden_err = _worktree_hidden_index_entries(worktree)
+    if post_hidden_err is not None or (post_hidden_paths and not allow_unarchived_force):
+        if archive_dir is not None:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+        detail = (
+            post_hidden_err
+            if post_hidden_err is not None
+            else f"assume-unchanged/skip-worktree entries: {', '.join(post_hidden_paths[:5])}"
+        )
+        return {
+            "removed": False,
+            "archived": None,
+            "warning": None,
+            "error": f"dirty worktree preserved before removal: {detail}"[:240],
         }
 
     # Final pre-removal integrity re-check against the verified archive snapshot.

@@ -15,6 +15,7 @@ weaken the gate that SUPERVISOR_OPERATING_MODEL.md describes. It is small
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -22,6 +23,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from common import config_path
+from control_plane.infra.scratch_cleanup import (
+    open_task_texts,
+    path_referenced_in_text,
+    process_reference_texts,
+)
 
 
 # (directory, glob, config key for retention days, default days)
@@ -68,12 +74,88 @@ def referenced_paths(state: dict[str, Any]) -> set[str]:
     return found
 
 
-def _protected(path: Path, referenced: set[str]) -> bool:
-    candidate = str(path)
-    if candidate in referenced:
+def _load_open_task_texts_for_retention(
+    config: dict[str, Any],
+    base: Path,
+) -> tuple[tuple[str, ...] | None, Path, str | None, Path | None]:
+    paths = config.get("paths") if isinstance(config.get("paths"), dict) else {}
+    if paths.get("status_file"):
+        try:
+            status_path = config_path(config, "status_file")
+        except KeyError as exc:
+            return None, base.parent.resolve(strict=False), str(exc)[:240], None
+        repo_root = status_path.parent.resolve(strict=False)
+        try:
+            board = json.loads(status_path.read_text(encoding="utf-8"))
+            return open_task_texts(board), repo_root, None, status_path
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return None, repo_root, f"unreadable status_file: {exc}"[:240], status_path
+    repo_root = base.parent.resolve(strict=False)
+    default_status = base.parent / "ai-status.json"
+    if os.path.lexists(default_status):
+        try:
+            board = json.loads(default_status.read_text(encoding="utf-8"))
+            return open_task_texts(board), repo_root, None, default_status
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return None, repo_root, f"unreadable status_file: {exc}"[:240], default_status
+    return (), repo_root, None, None
+
+
+def _path_candidates(path: Path, repo_root: Path | None) -> set[str]:
+    candidates = {str(path)}
+    try:
+        resolved = path.resolve(strict=False)
+        candidates.add(str(resolved))
+    except OSError:
+        resolved = path
+    if repo_root is not None:
+        roots = {repo_root}
+        try:
+            roots.add(repo_root.resolve(strict=False))
+        except OSError:
+            pass
+        for item in (path, resolved):
+            for root in roots:
+                try:
+                    rel = item.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if rel and rel != ".":
+                    candidates.add(rel)
+                    candidates.add(f"./{rel}")
+    return candidates
+
+
+def _protected(
+    path: Path,
+    referenced: set[str],
+    *,
+    open_texts: tuple[str, ...] = (),
+    proc_texts: list[str] | tuple[str, ...] = (),
+    repo_root: Path | None = None,
+) -> bool:
+    candidates = _path_candidates(path, repo_root)
+    if any(candidate in referenced for candidate in candidates):
         return True
-    resolved = str(path.resolve(strict=False))
-    return resolved in referenced
+    if referenced and any(
+        path_referenced_in_text(text, candidate)
+        for text in referenced
+        for candidate in candidates
+    ):
+        return True
+    if open_texts and any(
+        path_referenced_in_text(text, candidate)
+        for text in open_texts
+        for candidate in candidates
+    ):
+        return True
+    if proc_texts and any(
+        path_referenced_in_text(text, candidate)
+        for text in proc_texts
+        for candidate in candidates
+    ):
+        return True
+    return False
 
 
 def _candidates(root: Path, glob: str) -> Iterable[Path]:
@@ -86,6 +168,8 @@ def prune_runtime_artifacts(
     config: dict[str, Any],
     state: dict[str, Any],
     settings: dict[str, Any] | None = None,
+    *,
+    proc: Path = Path("/proc"),
 ) -> dict[str, Any]:
     """Remove run artifacts older than their retention, keeping referenced ones.
 
@@ -101,6 +185,10 @@ def prune_runtime_artifacts(
     if not resolved.get("enabled", True):
         return {"enabled": False, "removed": 0, "bytes": 0, "directories": {}}
 
+    empty_dirs = {
+        directory: {"removed": 0, "kept": 0, "skipped_referenced": 0, "bytes": 0}
+        for directory, _glob, _key, _default in RETENTION_TARGETS
+    }
     try:
         base = config_path(config, "state_file").parent
     except KeyError as exc:
@@ -108,6 +196,38 @@ def prune_runtime_artifacts(
         # dispatch-safety mechanism; it does not get to fail because a log
         # directory could not be located.
         return {"enabled": True, "removed": 0, "bytes": 0, "directories": {}, "errors": [str(exc)]}
+    open_texts, repo_root, board_err, status_path = _load_open_task_texts_for_retention(config, base)
+    if board_err is not None or open_texts is None:
+        return {
+            "enabled": True,
+            "removed": 0,
+            "bytes": 0,
+            "directories": empty_dirs,
+            "errors": [board_err or "unreadable status_file"],
+        }
+    status_mtime_ns: int | None = None
+    if status_path is not None:
+        try:
+            status_mtime_ns = status_path.stat().st_mtime_ns
+        except OSError as exc:
+            return {
+                "enabled": True,
+                "removed": 0,
+                "bytes": 0,
+                "directories": empty_dirs,
+                "errors": [f"unreadable status_file: {exc}"[:240]],
+            }
+    try:
+        proc_texts = process_reference_texts(proc)
+    except OSError as exc:
+        return {
+            "enabled": True,
+            "removed": 0,
+            "bytes": 0,
+            "directories": empty_dirs,
+            "errors": [f"process query failed: {exc}"[:240]],
+        }
+    proc_taken = time.monotonic()
     referenced = referenced_paths(state)
     budget = max(0, int(resolved.get("max_removed_per_sweep", 5000)))
     now = time.time()
@@ -116,35 +236,84 @@ def prune_runtime_artifacts(
     bytes_total = 0
     directories: dict[str, dict[str, int]] = {}
     errors: list[str] = []
+    aborted = False
 
     for directory, glob, key, _default in RETENTION_TARGETS:
         retention_days = max(0.0, float(resolved.get(key, 0.0)))
         cutoff = now - retention_days * 86400.0
         removed = kept = skipped_referenced = 0
         freed = 0
-        for path in _candidates(base / directory, glob):
-            if removed_total >= budget:
-                break
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            if stat.st_mtime > cutoff:
-                kept += 1
-                continue
-            if _protected(path, referenced):
-                skipped_referenced += 1
-                continue
-            try:
-                path.unlink()
-            except OSError as exc:
-                if len(errors) < 10:
-                    errors.append(f"{path}: {exc}")
-                continue
-            removed += 1
-            removed_total += 1
-            freed += stat.st_size
-            bytes_total += stat.st_size
+        if not aborted:
+            for path in _candidates(base / directory, glob):
+                if removed_total >= budget:
+                    break
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if stat.st_mtime > cutoff:
+                    kept += 1
+                    continue
+                if _protected(
+                    path,
+                    referenced,
+                    open_texts=open_texts,
+                    proc_texts=proc_texts,
+                    repo_root=repo_root,
+                ):
+                    skipped_referenced += 1
+                    continue
+                if status_path is not None:
+                    try:
+                        current_mtime_ns = status_path.stat().st_mtime_ns
+                    except OSError as exc:
+                        errors.append(f"unreadable status_file: {exc}"[:240])
+                        aborted = True
+                        break
+                    if current_mtime_ns != status_mtime_ns:
+                        try:
+                            open_texts = open_task_texts(json.loads(status_path.read_text(encoding="utf-8")))
+                            status_mtime_ns = current_mtime_ns
+                        except (OSError, ValueError, TypeError, KeyError) as exc:
+                            errors.append(f"unreadable status_file: {exc}"[:240])
+                            aborted = True
+                            break
+                        if _protected(
+                            path,
+                            referenced,
+                            open_texts=open_texts,
+                            proc_texts=proc_texts,
+                            repo_root=repo_root,
+                        ):
+                            skipped_referenced += 1
+                            continue
+                if time.monotonic() - proc_taken >= 5.0:
+                    try:
+                        proc_texts = process_reference_texts(proc)
+                    except OSError as exc:
+                        errors.append(f"process query failed: {exc}"[:240])
+                        aborted = True
+                        break
+                    proc_taken = time.monotonic()
+                    if _protected(
+                        path,
+                        referenced,
+                        open_texts=open_texts,
+                        proc_texts=proc_texts,
+                        repo_root=repo_root,
+                    ):
+                        skipped_referenced += 1
+                        continue
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    if len(errors) < 10:
+                        errors.append(f"{path}: {exc}")
+                    continue
+                removed += 1
+                removed_total += 1
+                freed += stat.st_size
+                bytes_total += stat.st_size
         directories[directory] = {
             "removed": removed,
             "kept": kept,
@@ -152,7 +321,8 @@ def prune_runtime_artifacts(
             "bytes": freed,
         }
 
-    _prune_empty_dirs(base / "chair-reviews")
+    if not aborted:
+        _prune_empty_dirs(base / "chair-reviews")
 
     return {
         "enabled": True,

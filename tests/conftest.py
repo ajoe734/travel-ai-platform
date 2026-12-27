@@ -22,6 +22,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -42,6 +43,140 @@ _GIT_ENV_STRIP = {
 }
 _ATTESTED_REPOS_KEY = pytest.StashKey[dict[str, dict[str, Any]]]()
 _SEALED_CASE_DIRS_KEY = pytest.StashKey[set[Path]]()
+_CASE_START_NS_KEY = pytest.StashKey[dict[Path, int]]()
+_CREATED_GIT_REPOS_KEY = pytest.StashKey[set[Path]]()
+_ACTIVE_CONFIG_STACK: list[pytest.Config] = []
+_AUDIT_HOOK_INSTALLED = False
+
+
+def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> Path | None:
+    if not isinstance(cmd_args, (list, tuple)) or not cmd_args:
+        return None
+    try:
+        tokens = [os.fsdecode(os.fspath(tok)) for tok in cmd_args]
+        exec_name = Path(os.fsdecode(os.fspath(executable))).name if executable is not None else ""
+    except (TypeError, OSError):
+        return None
+    if Path(tokens[0]).name != "git" and exec_name != "git":
+        return None
+    try:
+        base_dir = Path(os.fsdecode(os.fspath(cwd))) if cwd is not None else Path.cwd()
+    except (TypeError, OSError):
+        return None
+
+    global_with_value = {"-c", "--namespace", "--super-prefix", "--config-env", "--exec-path"}
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-C":
+            if idx + 1 >= len(tokens):
+                return None
+            base_dir = base_dir / tokens[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            base_dir = base_dir / tok[2:]
+            idx += 1
+            continue
+        if tok in {"--bare", "--git-dir", "--work-tree"} or tok.startswith(("--git-dir=", "--work-tree=")):
+            return None
+        if tok in global_with_value:
+            if idx + 1 >= len(tokens):
+                return None
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens) or tokens[idx] != "init":
+        return None
+    idx += 1
+
+    init_with_value = {"-b", "--initial-branch", "--template", "--object-format", "--ref-format"}
+    seen_double_dash = False
+    target: Path | None = None
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if not seen_double_dash:
+            if tok == "--":
+                seen_double_dash = True
+                idx += 1
+                continue
+            if tok in {"--bare", "--separate-git-dir"} or tok.startswith("--separate-git-dir="):
+                return None
+            if tok in init_with_value:
+                if idx + 1 >= len(tokens):
+                    return None
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+        target = base_dir / tok
+        break
+    if target is None:
+        target = base_dir
+    return target.resolve(strict=False)
+
+
+def _audit_git_init(event: str, args: tuple[Any, ...]) -> None:
+    if event != "subprocess.Popen" or not _ACTIVE_CONFIG_STACK:
+        return
+    try:
+        executable, cmd_args, cwd = args[0], args[1], args[2]
+        target_resolved = _parse_git_init_target(executable, cmd_args, cwd)
+        if target_resolved is None:
+            return
+        config = _ACTIVE_CONFIG_STACK[-1]
+        factory = getattr(config, "_tmp_path_factory", None)
+        basetemp = getattr(factory, "_basetemp", None)
+        if basetemp is None:
+            return
+        basetemp_resolved = Path(basetemp).resolve(strict=False)
+        if basetemp_resolved not in target_resolved.parents:
+            return
+        if os.path.lexists(target_resolved / ".git"):
+            return
+        created = config.stash.get(_CREATED_GIT_REPOS_KEY, None)
+        if created is not None:
+            created.add(target_resolved)
+    except Exception:
+        return
+
+
+def _git_dir_created_after(git_dir: Path, min_ns: int, uid: int) -> bool:
+    pending = [git_dir]
+    try:
+        root_st = git_dir.lstat()
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(root_st.st_mode)
+        or not stat.S_ISDIR(root_st.st_mode)
+        or root_st.st_uid != uid
+        or root_st.st_mtime_ns < min_ns
+        or root_st.st_ctime_ns < min_ns
+    ):
+        return False
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                for child in it:
+                    info = child.stat(follow_symlinks=False)
+                    if (
+                        stat.S_ISLNK(info.st_mode)
+                        or info.st_uid != uid
+                        or info.st_mtime_ns < min_ns
+                        or info.st_ctime_ns < min_ns
+                    ):
+                        return False
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(Path(child.path))
+        except OSError:
+            return False
+    return True
 
 
 def _clean_git_env(ceiling: Path) -> dict[str, str]:
@@ -230,6 +365,9 @@ def _scan_case_dir_for_repo_proofs(
     case_dir: Path,
     basetemp: Path,
     uid: int,
+    *,
+    case_start_ns: int,
+    created_repos: set[Path],
 ) -> dict[str, dict[str, Any]]:
     repos: dict[str, dict[str, Any]] = {}
     pending = [case_dir]
@@ -246,8 +384,13 @@ def _scan_case_dir_for_repo_proofs(
                         if not stat.S_ISDIR(info.st_mode):
                             continue
                         checkout = child_path.parent
+                        if checkout.resolve(strict=False) not in created_repos:
+                            continue
+                        if not _git_dir_created_after(child_path, case_start_ns, uid):
+                            continue
                         proof = _compute_repo_proof(checkout, child_path, uid)
                         if proof is not None:
+                            proof["case_created_ns"] = case_start_ns
                             rel_key = checkout.relative_to(basetemp).as_posix()
                             repos[rel_key] = proof
                         continue
@@ -291,18 +434,13 @@ def _write_provenance_manifest(
             pass
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    config.stash[_ATTESTED_REPOS_KEY] = {}
-    config.stash[_SEALED_CASE_DIRS_KEY] = set()
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_teardown(item: pytest.Item) -> Any:
-    yield
+def _seal_item_case_dirs(item: pytest.Item) -> None:
     try:
         attested_repos = item.config.stash.get(_ATTESTED_REPOS_KEY, None)
         sealed_dirs = item.config.stash.get(_SEALED_CASE_DIRS_KEY, None)
-        if attested_repos is None or sealed_dirs is None:
+        case_starts = item.config.stash.get(_CASE_START_NS_KEY, None)
+        created_repos = item.config.stash.get(_CREATED_GIT_REPOS_KEY, None)
+        if attested_repos is None or sealed_dirs is None or case_starts is None or created_repos is None:
             return
         factory = getattr(item.config, "_tmp_path_factory", None)
         basetemp = getattr(factory, "_basetemp", None)
@@ -330,12 +468,76 @@ def pytest_runtest_teardown(item: pytest.Item) -> Any:
                 continue
             if case_resolved in sealed_dirs:
                 continue
+            case_start_ns = case_starts.get(case_resolved)
+            if case_start_ns is None:
+                continue
             sealed_dirs.add(case_resolved)
-            for rel_key, proof in _scan_case_dir_for_repo_proofs(case_dir, basetemp_path, uid).items():
+            for rel_key, proof in _scan_case_dir_for_repo_proofs(
+                case_dir,
+                basetemp_path,
+                uid,
+                case_start_ns=case_start_ns,
+                created_repos=created_repos,
+            ).items():
                 if rel_key not in attested_repos:
                     attested_repos[rel_key] = proof
     except Exception:
         pass
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    global _AUDIT_HOOK_INSTALLED
+    config.stash[_ATTESTED_REPOS_KEY] = {}
+    config.stash[_SEALED_CASE_DIRS_KEY] = set()
+    config.stash[_CASE_START_NS_KEY] = {}
+    config.stash[_CREATED_GIT_REPOS_KEY] = set()
+    if not _AUDIT_HOOK_INSTALLED:
+        sys.addaudithook(_audit_git_init)
+        _AUDIT_HOOK_INSTALLED = True
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest) -> Any:
+    outcome = yield
+    try:
+        if fixturedef.argname not in ("tmp_path", "tmpdir"):
+            return
+        case_starts = request.config.stash.get(_CASE_START_NS_KEY, None)
+        if case_starts is None:
+            return
+        result = outcome.get_result()
+        case_dir = Path(str(result))
+        case_resolved = case_dir.resolve(strict=False)
+        if case_resolved not in case_starts:
+            st = case_dir.lstat()
+            case_starts[case_resolved] = min(st.st_ctime_ns, st.st_mtime_ns)
+    except Exception:
+        pass
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_setup(item: pytest.Item) -> Any:
+    _ACTIVE_CONFIG_STACK.append(item.config)
+    try:
+        yield
+    finally:
+        _ACTIVE_CONFIG_STACK.pop()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: pytest.Item) -> Any:
+    _ACTIVE_CONFIG_STACK.append(item.config)
+    try:
+        yield
+    finally:
+        _ACTIVE_CONFIG_STACK.pop()
+    _seal_item_case_dirs(item)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Any:
+    yield
+    _seal_item_case_dirs(item)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

@@ -4670,6 +4670,141 @@ class AntigravityModelRotationTests(unittest.TestCase):
                 supervisor.prune_event_queue(cfg, state)
                 self.assertEqual(supervisor.load_event_queue(cfg), [])
 
+    def test_h2_rotation_waiting_capacity_survives_reconcile_rebuild_and_prune(self) -> None:
+        import contextlib
+        from control_plane.infra.runtime_repo import _rebuild_queue_records
+
+        for rebuild_mode in ("reconcile", "rebuild"):
+            with self.subTest(rebuild_mode=rebuild_mode):
+                root = self.rot_file.parent / f"h2-cap-{rebuild_mode}"
+                orch = root / ".orchestrator"
+                orch.mkdir(parents=True, exist_ok=True)
+                (root / "ai-status.json").write_text(
+                    '{"tasks":[{"id":"T-1","status":"in_progress","owner":"Gemini"}]}',
+                    encoding="utf-8",
+                )
+                (root / "ai-activity-log.jsonl").write_text("", encoding="utf-8")
+                cfg = json.loads(json.dumps(self.config))
+                cfg["paths"].update({
+                    "state_file": str(orch / "state.json"),
+                    "status_file": str(root / "ai-status.json"),
+                    "activity_log": str(root / "ai-activity-log.jsonl"),
+                    "event_queue": str(orch / "event-queue.jsonl"),
+                })
+                cfg["supervisor"] = {
+                    "disk_guard": {"enabled": True, "min_free_gb": 5.0},
+                    "resource_guard": {"enabled": True, "worker_memory_hard_bytes": 2 * 1024 ** 3},
+                }
+                cfg["ready_dispatcher"] = {
+                    "enabled": True,
+                    "active_worker_statuses": [
+                        "running", "waiting_approval", "suspended_approval",
+                        "manual_pending", "retry_backoff", "stalled", "fallback",
+                    ],
+                }
+                worker = self._worker(slot="gemini")
+                worker["run_id"] = "gemini-run-1"
+                worker["queue_event_id"] = "evt-1"
+                queue_event = {
+                    "event_id": "evt-1",
+                    "task_id": "T-1",
+                    "target_agent": "gemini",
+                    "target_display_name": "Gemini",
+                    "provider": "gemini",
+                    "reason": "owned_in_progress_dispatch",
+                    "message": "go",
+                    "metadata": {"task": {"id": "T-1", "status": "in_progress", "owner": "Gemini"}},
+                }
+                supervisor.queue_repository(cfg).enqueue(queue_event)
+                req = supervisor.DeliveryRequest(
+                    agent_id="gemini", provider="gemini", delivery_mode="antigravity", message="go", task_id="T-1"
+                )
+                state: dict = {
+                    "workers": {"gemini-run-1": worker},
+                    "queue": {"events": {"evt-1": {"status": "started", "run_id": "gemini-run-1", "attempt_count": 1}}},
+                }
+                low_usage = types.SimpleNamespace(total=60 * 1024 ** 3, used=58 * 1024 ** 3, free=2 * 1024 ** 3)
+                ok_usage = types.SimpleNamespace(total=60 * 1024 ** 3, used=30 * 1024 ** 3, free=30 * 1024 ** 3)
+                adapter = mock.Mock()
+                adapter.deliver.return_value = DeliveryResult(
+                    ok=True,
+                    adapter="test_sink",
+                    mode="antigravity",
+                    target="Gemini",
+                    auto_delivered=True,
+                    manual_confirmation_required=False,
+                    run_id="gemini-run-2",
+                )
+
+                with contextlib.ExitStack() as es:
+                    es.enter_context(mock.patch("shutil.disk_usage", return_value=low_usage))
+                    es.enter_context(mock.patch.object(supervisor, "request_for_worker", return_value=req))
+                    es.enter_context(mock.patch.object(supervisor, "record_worker_evidence", return_value="ev"))
+                    es.enter_context(mock.patch.object(supervisor, "summarize_worker_failure", return_value=("capacity", "hit your limit")))
+                    es.enter_context(mock.patch.object(supervisor, "terminate_worker_pid", return_value=True))
+                    es.enter_context(mock.patch.object(supervisor, "ensure_task_brief", return_value=None))
+                    es.enter_context(mock.patch.object(supervisor, "build_adapter", return_value=adapter))
+                    handled = supervisor.maybe_rotate_antigravity_lane(
+                        cfg, state, {}, worker, {"kind": "capacity"}, "hit your limit", authorized=True
+                    )
+                    self.assertTrue(handled)
+
+                # Recover disk space, apply 3 GiB memory pressure -> waiting_capacity.
+                state["disk_guard"]["last_check_at"] = "2026-01-01T00:00:00Z"
+                state["resource_guard"] = {"worker_memory_current_bytes": 3 * 1024 ** 3}
+                with (
+                    mock.patch("shutil.disk_usage", return_value=ok_usage),
+                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                    mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "ensure_task_brief", return_value=None),
+                    mock.patch.object(supervisor, "build_adapter", return_value=adapter),
+                ):
+                    supervisor.maintain_disk_guard(cfg, state)
+                    supervisor.process_queue(cfg, state, {})
+                    self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "waiting_capacity", state["queue"]["events"])
+                    if rebuild_mode == "reconcile":
+                        supervisor.reconcile_queue_records(cfg, state)
+                    else:
+                        _rebuild_queue_records(state, supervisor.load_event_queue(cfg))
+                    supervisor.prune_event_queue(cfg, state)
+                    self.assertEqual(state["queue"]["events"].get("evt-1", {}).get("status"), "waiting_capacity", state["queue"]["events"])
+                    self.assertEqual([e["event_id"] for e in supervisor.load_event_queue(cfg)], ["evt-1"])
+
+                    # Relieve memory pressure and expire retry timer -> delivered exactly once.
+                    state["resource_guard"]["worker_memory_current_bytes"] = 1 * 1024 ** 3
+                    state["queue"]["events"]["evt-1"]["next_retry_at"] = "2026-01-01T00:00:00Z"
+                    supervisor.process_queue(cfg, state, {})
+                    supervisor.process_queue(cfg, state, {})
+                    self.assertEqual(adapter.deliver.call_count, 1, f"rebuild_mode={rebuild_mode}")
+
+                # Completed redispatch clears the queue event.
+                state["workers"]["gemini-run-2"]["status"] = "completed"
+                state["workers"]["gemini-run-2"]["last_event_at"] = "2026-12-27T01:00:00Z"
+                supervisor.reconcile_queue_records(cfg, state)
+                supervisor.prune_event_queue(cfg, state)
+                self.assertEqual(supervisor.load_event_queue(cfg), [])
+
+                # Done/stale waiting_capacity event is pruned.
+                stale_event = dict(queue_event, event_id="evt-stale-cap")
+                supervisor.queue_repository(cfg).enqueue(stale_event)
+                state["workers"]["gemini-stale-cap"] = {
+                    "run_id": "gemini-stale-cap",
+                    "task_id": "T-1",
+                    "agent_id": "gemini",
+                    "provider": "gemini",
+                    "queue_event_id": "evt-stale-cap",
+                    "status": "rotated",
+                    "last_event_at": "2026-12-27T00:00:00Z",
+                }
+                state["queue"]["events"]["evt-stale-cap"] = {"status": "waiting_capacity", "attempt_count": 1}
+                (root / "ai-status.json").write_text('{"tasks":[{"id":"T-1","status":"done","owner":"Gemini"}]}', encoding="utf-8")
+                supervisor.prune_event_queue(cfg, state)
+                self.assertEqual(supervisor.load_event_queue(cfg), [])
+
 
 class ChairApprovalBoundaryTests(unittest.TestCase):
     """What the chairman may wave through.
@@ -7687,6 +7822,472 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                                     child.stdin.close()
                                 child.terminate()
                                 child.wait(timeout=5)
+
+    def test_b_nested_bare_repo_and_hidden_index_flags_are_preserved(self) -> None:
+        from control_plane.infra import worktree_maintenance
+
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        four_days_ago = datetime.now(timezone.utc).timestamp() - 4 * 86400
+
+        for entrypoint in ("disk_guard", "inactive_cleanup"):
+            for scenario in (
+                "nested_bare_repo",
+                "assume_unchanged_dirty",
+                "assume_unchanged_clean_status",
+                "skip_worktree_dirty",
+                "skip_worktree_clean_status",
+            ):
+                with self.subTest(entrypoint=entrypoint, scenario=scenario):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        base = Path(tmpdir).resolve()
+                        root = base / "repo"
+                        archive_root = base / "archive"
+                        self._init_git_repo(root)
+                        (root / ".gitignore").write_text(".artifacts/\n", encoding="utf-8")
+                        _git(root, "add", ".gitignore")
+                        _git(root, "commit", "-q", "-m", "ignore artifacts")
+                        (root / "ai-status.json").write_text('{"tasks":[]}\n', encoding="utf-8")
+                        wt = root / ".artifacts/worktrees/auto/wt-b"
+                        _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
+                        include_notes = scenario in ("nested_bare_repo", "assume_unchanged_dirty", "skip_worktree_dirty")
+                        if include_notes:
+                            (wt / "notes.txt").write_text("notes backup\n", encoding="utf-8")
+
+                        sole_ref = None
+                        if scenario == "nested_bare_repo":
+                            bare = wt / ".artifacts" / "local.git"
+                            bare.mkdir(parents=True, exist_ok=True)
+                            _git(bare, "init", "--bare", "-q")
+                            src = base / "src"
+                            self._init_git_repo(src)
+                            (src / "sole.txt").write_text("sole commit\n", encoding="utf-8")
+                            _git(src, "add", "sole.txt")
+                            _git(src, "commit", "-q", "-m", "sole")
+                            _git(src, "push", "-q", str(bare), "HEAD:refs/heads/sole")
+                            sole_ref = _git(bare, "rev-parse", "refs/heads/sole").stdout.strip()
+                        elif scenario.startswith("assume_unchanged"):
+                            _git(wt, "update-index", "--assume-unchanged", "README.md")
+                            (wt / "README.md").write_text("sole hidden draft assume-unchanged\n", encoding="utf-8")
+                        else:
+                            _git(wt, "update-index", "--skip-worktree", "README.md")
+                            (wt / "README.md").write_text("sole hidden draft skip-worktree\n", encoding="utf-8")
+
+                        os.utime(wt, (four_days_ago, four_days_ago))
+                        config = self._maintenance_config(root, archive_root)
+                        state: dict = {"workers": {}}
+                        if entrypoint == "disk_guard":
+                            with (
+                                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                            ):
+                                supervisor.maintain_disk_guard(config, state)
+                            res = state["disk_guard"]["last_cleanup"]
+                        else:
+                            worktree_maintenance.cleanup_inactive_worker_worktrees(config, state)
+                            res = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+
+                        self.assertEqual((res["removed"], res["archived"]), (0, 0), res)
+                        self.assertTrue(wt.exists(), f"{entrypoint}/{scenario} deleted {wt}")
+                        if scenario == "nested_bare_repo":
+                            bare = wt / ".artifacts" / "local.git"
+                            self.assertTrue(bare.is_dir())
+                            self.assertEqual(_git(bare, "rev-parse", "refs/heads/sole").stdout.strip(), sole_ref)
+                        elif scenario.startswith("assume_unchanged"):
+                            self.assertEqual((wt / "README.md").read_text(encoding="utf-8"), "sole hidden draft assume-unchanged\n")
+                            self.assertEqual(res["failed"], 1, res)
+                        else:
+                            self.assertEqual((wt / "README.md").read_text(encoding="utf-8"), "sole hidden draft skip-worktree\n")
+                            self.assertEqual(res["failed"], 1, res)
+
+    def test_d_default_artifact_retention_protects_open_tasks_open_fds_and_query_failures(self) -> None:
+        import sys
+        import time
+        from control_plane.infra import artifact_retention
+
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        fifteen_days_ago = datetime.now(timezone.utc).timestamp() - 15 * 86400
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir).resolve()
+            root = base / "repo"
+            orch = root / ".orchestrator"
+            for sub in ("logs", "worker-results", "chair-reviews"):
+                (orch / sub).mkdir(parents=True, exist_ok=True)
+
+            log_ref = orch / "logs" / "task.log"
+            result_ref = orch / "worker-results" / "only-copy.json"
+            held_file = orch / "chair-reviews" / "held.txt"
+            unref_log = orch / "logs" / "unreferenced.log"
+            for fp, text in (
+                (log_ref, "referenced log\n"),
+                (result_ref, '{"sole": true}\n'),
+                (held_file, "open fd file\n"),
+                (unref_log, "unreferenced\n"),
+            ):
+                fp.write_text(text, encoding="utf-8")
+                os.utime(fp, (fifteen_days_ago, fifteen_days_ago))
+
+            rel_result = str(result_ref.relative_to(root))
+            status_path = root / "ai-status.json"
+            status_path.write_text(
+                json.dumps({
+                    "tasks": [
+                        {
+                            "id": "RET-1",
+                            "status": "in_progress",
+                            "next": f"Read {log_ref}",
+                            "artifacts": [rel_result],
+                        }
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            (root / "ai-activity-log.jsonl").write_text("", encoding="utf-8")
+            config = {
+                "paths": {
+                    "state_file": str(orch / "state.json"),
+                    "status_file": str(status_path),
+                    "activity_log": str(root / "ai-activity-log.jsonl"),
+                },
+            }
+
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import sys; f = open(sys.argv[1], 'r'); sys.stdin.read()", str(held_file)],
+                stdin=subprocess.PIPE,
+            )
+            iso_proc = base / "iso-proc-ret"
+            iso_proc.mkdir(parents=True, exist_ok=True)
+            self.addCleanup(lambda: iso_proc.exists() and iso_proc.chmod(0o700))
+            try:
+                # Wait briefly until the child actually holds an open FD to held_file.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    fds = [
+                        os.readlink(p)
+                        for p in (Path("/proc") / str(child.pid) / "fd").iterdir()
+                        if p.is_symlink()
+                    ]
+                    if str(held_file) in fds:
+                        break
+                    time.sleep(0.02)
+
+                # Normal default maintain_disk_guard -> prune_runtime_artifacts: only unreferenced.log removed.
+                state: dict = {}
+                with (
+                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                    mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                ):
+                    supervisor.maintain_disk_guard(config, state)
+
+                ret = state["disk_guard"].get("last_artifact_retention") or {}
+                self.assertEqual(ret.get("removed"), 1, ret)
+                self.assertFalse(unref_log.exists())
+                self.assertTrue(log_ref.exists())
+                self.assertTrue(result_ref.exists())
+                self.assertTrue(held_file.exists())
+                self.assertEqual(ret["directories"]["logs"]["skipped_referenced"], 1, ret)
+                self.assertEqual(ret["directories"]["worker-results"]["skipped_referenced"], 1, ret)
+                self.assertEqual(ret["directories"]["chair-reviews"]["skipped_referenced"], 1, ret)
+                child_fds = [os.readlink(p) for p in (Path("/proc") / str(child.pid) / "fd").iterdir() if p.is_symlink()]
+                self.assertIn(str(held_file), child_fds)
+                self.assertFalse(any("(deleted)" in fd for fd in child_fds), child_fds)
+
+                # Fail-closed when status_file is corrupt or proc is unreadable.
+                unref_log2 = orch / "logs" / "unreferenced2.log"
+                unref_log2.write_text("x\n", encoding="utf-8")
+                os.utime(unref_log2, (fifteen_days_ago, fifteen_days_ago))
+                valid_status = status_path.read_text(encoding="utf-8")
+                status_path.write_text("{corrupt", encoding="utf-8")
+                bad_board = artifact_retention.prune_runtime_artifacts(config, {})
+                self.assertEqual(bad_board["removed"], 0, bad_board)
+                self.assertTrue(bad_board["errors"], bad_board)
+                self.assertTrue(unref_log2.exists())
+                status_path.write_text(valid_status, encoding="utf-8")
+
+                iso_proc.chmod(0o000)
+                bad_proc = artifact_retention.prune_runtime_artifacts(config, {}, proc=iso_proc)
+                iso_proc.chmod(0o700)
+                self.assertEqual(bad_proc["removed"], 0, bad_proc)
+                self.assertTrue(bad_proc["errors"], bad_proc)
+                self.assertTrue(unref_log2.exists())
+            finally:
+                iso_proc.chmod(0o700)
+                if child.stdin is not None:
+                    child.stdin.close()
+                child.terminate()
+                child.wait(timeout=5)
+
+            # After child exits (FD closed), held_file is eligible and pruned.
+            after = artifact_retention.prune_runtime_artifacts(config, {})
+            self.assertFalse(held_file.exists(), after)
+            self.assertTrue(log_ref.exists())
+            self.assertTrue(result_ref.exists())
+
+    def test_h3_disk_guard_suppresses_priority_preemption_until_recovery(self) -> None:
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        ok_snap = self._snapshot(free_gb=30.0, usage_percent=50.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            (root / "ai-activity-log.jsonl").write_text("", encoding="utf-8")
+            (root / "ai-status.json").write_text(
+                json.dumps({
+                    "tasks": [
+                        {"id": "TASK-A", "status": "in_progress", "owner": "Codex", "reviewer": "Claude", "depends_on": []},
+                        {"id": "TASK-B", "status": "review", "owner": "Claude", "reviewer": "Codex", "depends_on": []},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            config = {
+                "paths": {
+                    "status_file": str(root / "ai-status.json"),
+                    "activity_log": str(root / "ai-activity-log.jsonl"),
+                    "state_file": str(root / ".orchestrator/state.json"),
+                    "event_queue": str(root / ".orchestrator/event-queue.jsonl"),
+                },
+                "schema": {
+                    "tasks_path": "tasks",
+                    "task_id_field": "id",
+                    "assignee_field": "owner",
+                    "reviewer_field": "reviewer",
+                },
+                "supervisor": {"stall_after_seconds": 300, "disk_guard": {"enabled": True, "min_free_gb": 5.0}},
+                "ready_dispatcher": {
+                    "active_worker_statuses": [
+                        "running", "started", "waiting_approval", "manual_pending",
+                        "retry_backoff", "suspended_approval", "stalled", "fallback",
+                    ],
+                    "dependency_done_statuses": ["done"],
+                    "dispatch_cooldown_seconds": 300,
+                    "max_tasks_per_agent": 1,
+                },
+                "providers": {},
+                "agents": {
+                    "codex": {"id": "codex", "display_name": "Codex"},
+                    "claude": {"id": "claude", "display_name": "Claude"},
+                },
+            }
+            state: dict = {
+                "queue": {"events": {"evt-a": {"status": "started"}, "evt-dead": {"status": "started"}}},
+                "workers": {
+                    "codex-20260101T000000Z-aaaa": {
+                        "run_id": "codex-20260101T000000Z-aaaa",
+                        "task_id": "TASK-A",
+                        "provider": "codex",
+                        "agent_id": "codex",
+                        "status": "running",
+                        "queue_event_id": "evt-a",
+                        "pid": 12345,
+                        "last_event_at": "2999-01-01T00:00:00Z",
+                        "request_snapshot": {"reason": "owned_in_progress_dispatch"},
+                    },
+                    "claude-20260101T000000Z-dead": {
+                        "run_id": "claude-20260101T000000Z-dead",
+                        "task_id": "TASK-B",
+                        "provider": "claude",
+                        "agent_id": "claude",
+                        "status": "running",
+                        "queue_event_id": "evt-dead",
+                        "pid": 54321,
+                        "last_event_at": "2026-01-01T00:00:00Z",
+                        "request_snapshot": {"reason": "owned_in_progress_dispatch"},
+                    },
+                },
+            }
+
+            with (
+                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+            ):
+                supervisor.maintain_disk_guard(config, state)
+            self.assertTrue(state["disk_guard"]["dispatch_blocked"])
+
+            def fake_alive(pid):
+                return pid == 12345
+
+            with (
+                mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}),
+                mock.patch.object(supervisor, "load_provider_report", return_value={}),
+                mock.patch.object(supervisor, "retry_due_workers", return_value=False),
+                mock.patch.object(supervisor, "pid_is_alive", side_effect=fake_alive),
+                mock.patch.object(supervisor, "terminate_worker_pid") as terminate_mock,
+                mock.patch.object(supervisor, "detect_worker_failure", return_value=None),
+                mock.patch.object(supervisor, "finalize_exited_worker", return_value=True) as finalize_mock,
+            ):
+                supervisor.poll_workers(config, state)
+
+            terminate_mock.assert_not_called()
+            self.assertEqual(state["workers"]["codex-20260101T000000Z-aaaa"]["status"], "running")
+            self.assertEqual(state["queue"]["events"]["evt-a"]["status"], "started")
+            # Dead worker fault/exit handling continues uninterrupted.
+            finalize_mock.assert_called_once()
+            self.assertEqual(finalize_mock.call_args.args[2]["run_id"], "claude-20260101T000000Z-dead")
+
+            # After disk recovery, priority preemption resumes.
+            state["disk_guard"]["last_check_at"] = "2026-01-01T00:00:00Z"
+            state["workers"].pop("claude-20260101T000000Z-dead", None)
+            with (
+                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=ok_snap),
+            ):
+                supervisor.maintain_disk_guard(config, state)
+            self.assertFalse(state["disk_guard"]["dispatch_blocked"])
+
+            with (
+                mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}),
+                mock.patch.object(supervisor, "load_provider_report", return_value={}),
+                mock.patch.object(supervisor, "retry_due_workers", return_value=False),
+                mock.patch.object(supervisor, "pid_is_alive", side_effect=fake_alive),
+                mock.patch.object(supervisor, "terminate_worker_pid") as terminate_mock,
+                mock.patch.object(supervisor, "detect_worker_failure", return_value=None),
+            ):
+                supervisor.poll_workers(config, state)
+
+            terminate_mock.assert_called_once_with(12345)
+            self.assertEqual(state["workers"]["codex-20260101T000000Z-aaaa"]["status"], "superseded")
+            self.assertEqual(state["queue"]["events"]["evt-a"]["status"], "completed")
+
+    def test_h4_file_inbox_fallback_defers_before_worktree_creation_under_disk_guard(self) -> None:
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        ok_snap = self._snapshot(free_gb=30.0, usage_percent=50.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir).resolve()
+            root = base / "repo"
+            self._init_git_repo(root)
+            inbox_dir = root / ".llm-inbox"
+            activity_log = root / "ai-activity-log.jsonl"
+            activity_log.write_text("", encoding="utf-8")
+            status_path = root / "ai-status.json"
+            status_path.write_text(
+                json.dumps({"tasks": [{"id": "TASK-H4", "status": "in_progress", "owner": "Codex", "reviewer": "Claude"}]}),
+                encoding="utf-8",
+            )
+            config = {
+                "paths": {
+                    "status_file": str(status_path),
+                    "activity_log": str(activity_log),
+                    "state_file": str(root / ".orchestrator/state.json"),
+                    "event_queue": str(root / ".orchestrator/event-queue.jsonl"),
+                    "worker_evidence_dir": str(root / ".orchestrator/evidence"),
+                    "inbox_dir": str(inbox_dir),
+                },
+                "branch_strategy": {
+                    "worker_worktrees": {"enabled": True, "root": ".artifacts/worktrees/auto"},
+                },
+                "supervisor": {
+                    "disk_guard": {"enabled": True, "min_free_gb": 5.0},
+                },
+                "worker_retry": {
+                    "enabled": True,
+                    "max_attempts": 2,
+                    "fallback_mode": "file_inbox",
+                },
+                "ready_dispatcher": {
+                    "max_tasks_per_agent": 2,
+                    "active_worker_statuses": ["running", "manual_pending", "retry_backoff", "fallback"],
+                },
+                "providers": {"codex": {"adapter": "file_inbox", "delivery_mode": "file_inbox", "retry": {"max_attempts": 2, "fallback_mode": "file_inbox"}}},
+                "agents": {
+                    "codex": {"id": "codex", "display_name": "Codex", "provider": "codex", "adapter": "file_inbox"},
+                    "claude": {"id": "claude", "display_name": "Claude", "provider": "claude", "adapter": "file_inbox"},
+                },
+            }
+            worker = {
+                "run_id": "codex-h4-1",
+                "task_id": "TASK-H4",
+                "provider": "codex",
+                "agent_id": "codex",
+                "status": "running",
+                "queue_event_id": "evt-h4",
+                "attempt_count": 2,
+                "retry_count": 2,
+                "request_snapshot": {
+                    "agent_id": "codex",
+                    "provider": "codex",
+                    "delivery_mode": "codex_cli",
+                    "task_id": "TASK-H4",
+                    "reason": "owned_in_progress_dispatch",
+                    "message": "Continue TASK-H4",
+                    "metadata": {"task": {"id": "TASK-H4", "status": "in_progress", "owner": "Codex", "reviewer": "Claude"}},
+                },
+            }
+            state: dict = {
+                "workers": {"codex-h4-1": worker},
+                "queue": {"events": {"evt-h4": {"status": "started", "run_id": "codex-h4-1", "attempt_count": 2}}},
+            }
+
+            with (
+                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+            ):
+                supervisor.maintain_disk_guard(config, state)
+            self.assertTrue(state["disk_guard"]["dispatch_blocked"])
+
+            wt_root = root / ".artifacts" / "worktrees" / "auto"
+            with mock.patch.object(supervisor, "ensure_task_brief", return_value=None):
+                handled, changed = supervisor.maybe_trigger_retry_or_fallback(
+                    config, state, {}, worker, "connection timed out"
+                )
+            self.assertTrue(handled and changed)
+            self.assertEqual(worker["status"], "retry_backoff", worker)
+            self.assertEqual(worker.get("deferred_delivery_mode"), "file_inbox", worker)
+            self.assertEqual(list(wt_root.iterdir()) if wt_root.exists() else [], [])
+            inbox_files = list(inbox_dir.rglob("*")) if inbox_dir.exists() else []
+            self.assertEqual([p for p in inbox_files if p.is_file()], [])
+            manual_workers = [w for w in state["workers"].values() if w.get("status") == "manual_pending"]
+            self.assertEqual(manual_workers, [], manual_workers)
+            events = [json.loads(line) for line in activity_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertFalse(any(e.get("type") == "worker_fallback_started" for e in events), events)
+
+            # Recover disk and run retry_due_workers twice -> delivered EXACTLY ONCE.
+            state["disk_guard"]["last_check_at"] = "2026-01-01T00:00:00Z"
+            with (
+                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=ok_snap),
+                mock.patch.object(supervisor, "ensure_task_brief", return_value=None),
+            ):
+                supervisor.maintain_disk_guard(config, state)
+                self.assertFalse(state["disk_guard"]["dispatch_blocked"])
+                now_dt = datetime.now(timezone.utc) + timedelta(seconds=60)
+                supervisor.retry_due_workers(config, state, {}, now_dt)
+                supervisor.retry_due_workers(config, state, {}, now_dt)
+
+            self.assertEqual(worker["status"], "fallback", worker)
+            self.assertEqual(len(list(wt_root.iterdir())), 1)
+            inbox_files = [p for p in inbox_dir.rglob("*") if p.is_file()]
+            self.assertEqual(len(inbox_files), 1, inbox_files)
+            manual_workers = [w for w in state["workers"].values() if w.get("status") == "manual_pending"]
+            self.assertEqual(len(manual_workers), 1, manual_workers)
+            events = [json.loads(line) for line in activity_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            fb_events = [e for e in events if e.get("type") == "worker_fallback_started"]
+            self.assertEqual(len(fb_events), 1, fb_events)
 
 
 if __name__ == "__main__":

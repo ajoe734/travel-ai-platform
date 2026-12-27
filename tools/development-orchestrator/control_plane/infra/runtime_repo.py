@@ -188,8 +188,8 @@ def is_deferred_rotation_queue_event(
     record: dict[str, Any],
     related_workers: list[dict[str, Any]],
 ) -> bool:
-    """Whether a queued event is awaiting a disk-guard-deferred rotation redispatch."""
-    if str(record.get("status") or "") != "queued" or not related_workers:
+    """Whether a queued/waiting_capacity event is awaiting a deferred rotation redispatch."""
+    if str(record.get("status") or "") not in {"queued", "waiting_capacity"} or not related_workers:
         return False
     if any(is_active_worker(worker) for worker in related_workers):
         return False

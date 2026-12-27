@@ -1979,6 +1979,165 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                             break
                 self.assertTrue(found, f"missing archived {rel_member} in {self.archived()}")
 
+    def test_a_external_repo_moved_during_call_or_init_outside_test_is_kept(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        for mode in ("rename_during_call", "external_init_during_call"):
+            with self.subTest(mode=mode):
+                run_dir, state = self._ended_run(f"round6-a-{mode}")
+                ext_manual = self.repo.parent / f"manual-ext-r6-{mode}"
+                if mode == "rename_during_call":
+                    ext_manual.mkdir(parents=True, exist_ok=True)
+                    git(ext_manual, "init", "-q", "-b", "main")
+                    (ext_manual / "draft.md").write_text("manual draft\n", encoding="utf-8")
+                    git(ext_manual, "add", "draft.md")
+                    git(ext_manual, "commit", "-q", "-m", "manual commit")
+                    (ext_manual / "local.txt").write_text("manual local copy\n", encoding="utf-8")
+
+                runner_code = (
+                    "import pathlib, pytest, subprocess, sys\n"
+                    "run_dir = pathlib.Path(sys.argv[1])\n"
+                    "pytest_of = sys.argv[2]\n"
+                    "mode = sys.argv[3]\n"
+                    "ext_manual = pathlib.Path(sys.argv[4])\n"
+                    "target = sys.argv[5]\n"
+                    "fired = [False]\n"
+                    "class _PauseDuringCall:\n"
+                    "    @staticmethod\n"
+                    "    def pytest_runtest_logreport(report):\n"
+                    "        if fired[0] or report.when != 'call':\n"
+                    "            return\n"
+                    "        fired[0] = True\n"
+                    "        case_dir = run_dir / pytest_of / 'pytest-0' / 'test_unreadable_candidate_neve0'\n"
+                    "        assert case_dir.is_dir(), f'missing case dir {case_dir}'\n"
+                    "        dest = case_dir / 'manual-backup'\n"
+                    "        if mode == 'rename_during_call':\n"
+                    "            ext_manual.rename(dest)\n"
+                    "        else:\n"
+                    "            dest.mkdir(parents=True, exist_ok=True)\n"
+                    "            subprocess.run(['git', '-C', str(dest), 'init', '-q', '-b', 'main'], check=True)\n"
+                    "            (dest / 'draft.md').write_text('manual draft\\n', encoding='utf-8')\n"
+                    "            subprocess.run(['git', '-C', str(dest), 'add', 'draft.md'], check=True)\n"
+                    "            subprocess.run(\n"
+                    "                ['git', '-C', str(dest), '-c', 'user.name=m', '-c', 'user.email=m@example.invalid',\n"
+                    "                 'commit', '-q', '-m', 'manual'],\n"
+                    "                check=True,\n"
+                    "            )\n"
+                    "            (dest / 'local.txt').write_text('manual local copy\\n', encoding='utf-8')\n"
+                    "rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_PauseDuringCall()])\n"
+                    "assert rc == 0 and fired[0], (rc, fired)\n"
+                )
+                env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+                env.pop("PYTEST_DEBUG_TEMPROOT", None)
+                proc = subprocess.run(
+                    [sys.executable, "-c", runner_code, str(run_dir), pytest_of_name, mode, str(ext_manual), pytest_target],
+                    env=env,
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+                target_file = (
+                    run_dir / pytest_of_name / "pytest-0" / "test_unreadable_candidate_neve0" / "manual-backup" / "local.txt"
+                )
+                self.assertTrue(target_file.exists())
+
+                for apply_flag in (False, True):
+                    with self.subTest(mode=mode, apply=apply_flag):
+                        self.offset = 7 * 3600.0
+                        sweep = scratch.Sweep(
+                            scratch.scratch_cleanup_settings(self.config),
+                            repo_root=self.repo, state=state, apply=apply_flag, proc=self.proc,
+                        )
+                        report = sweep.run()
+                        self.assertEqual((report["removed"], report["archived"]), (0, 0), report)
+                        self.assertEqual(report["kept"], {"unsaved_git": 1}, report)
+                        self.assertFalse(any("pytest_fixture_git" in item for item in sweep.entries), sweep.entries)
+                        self.assertTrue(target_file.exists())
+                        self.assertEqual(target_file.read_text(encoding="utf-8"), "manual local copy\n")
+
+                archived_report = self.sweep(hours=100, state=state, apply=True)
+                self.assertEqual((archived_report["removed"], archived_report["archived"]), (1, 1), archived_report)
+                rel_member = str(target_file.relative_to(self.root))
+                found = False
+                for arc in self.archived():
+                    with tarfile.open(arc, "r:gz") as tar:
+                        if rel_member in set(tar.getnames()):
+                            self.assertEqual(tar.extractfile(rel_member).read(), b"manual local copy\n")
+                            found = True
+                            break
+                self.assertTrue(found, f"missing archived {rel_member} in {self.archived()}")
+
+    def test_p_unreadable_proc_preserves_fixture_and_reports_error(self) -> None:
+        run_dir, state = self._ended_run("round6-p-proc-unreadable")
+        case_dir = self._make_pytest_case_dir(run_dir, "test_unreadable_candidate_neve", case_num=0)
+        repo = case_dir / "repo"
+        self._init_fixture_repo(repo)
+        scratch.write_pytest_fixture_git_provenance(case_dir.parent)
+
+        iso_proc = self.repo.parent / "iso-proc-p"
+        iso_proc.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: iso_proc.chmod(0o700))
+
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            cwd=str(repo),
+            stdin=subprocess.PIPE,
+        )
+        try:
+            pid_link = iso_proc / str(child.pid)
+            pid_link.symlink_to(f"/proc/{child.pid}")
+            self.offset = 7 * 3600.0
+
+            # Readable isolated /proc detects the live child.
+            readable_sweep = scratch.Sweep(
+                scratch.scratch_cleanup_settings(self.config),
+                repo_root=self.repo, state=state, apply=False, proc=iso_proc,
+            )
+            readable_report = readable_sweep.run()
+            self.assertEqual((readable_report["removed"], readable_report["archived"]), (0, 0), readable_report)
+            self.assertEqual(readable_report["kept"], {"in_use": 1}, readable_report)
+            self.assertEqual(readable_report["errors"], [], readable_report)
+
+            # Unreadable isolated /proc MUST fail closed and report an error (both dry-run and apply).
+            iso_proc.chmod(0o000)
+            for apply_flag in (False, True):
+                with self.subTest(apply=apply_flag):
+                    sw = scratch.Sweep(
+                        scratch.scratch_cleanup_settings(self.config),
+                        repo_root=self.repo, state=state, apply=apply_flag, proc=iso_proc,
+                    )
+                    rep = sw.run()
+                    self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                    self.assertTrue(rep["errors"], f"expected proc query error: {rep}")
+                    self.assertEqual(rep["kept"], {"proc_unreadable": 1}, rep)
+                    self.assertTrue(repo.exists())
+                    child_cwd = os.readlink(f"/proc/{child.pid}/cwd")
+                    self.assertNotIn("(deleted)", child_cwd)
+        finally:
+            iso_proc.chmod(0o700)
+            if child.stdin is not None:
+                child.stdin.close()
+            child.terminate()
+            child.wait(timeout=5)
+
+        # After restoring proc and terminating child, +7h apply removes the attested fixture cleanly.
+        after_sweep = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=state, apply=True, proc=iso_proc,
+        )
+        after_report = after_sweep.run()
+        self.assertEqual((after_report["removed"], after_report["archived"]), (1, 0), after_report)
+        self.assertEqual(after_report["errors"], [], after_report)
+        self.assertFalse(run_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

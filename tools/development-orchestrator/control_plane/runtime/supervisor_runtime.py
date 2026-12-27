@@ -465,8 +465,9 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                 f"disk guard: prune_runtime_artifacts failed: {exc}",
                 quiet=SUPERVISOR_LOG_QUIET,
             )
-        if int(retention_result.get("removed") or 0) > 0:
+        if int(retention_result.get("removed") or 0) > 0 or retention_result.get("errors"):
             record["last_artifact_retention"] = retention_result
+        if int(retention_result.get("removed") or 0) > 0:
             try:
                 write_activity_log(
                     config,
@@ -575,6 +576,14 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
                 event_record.pop("next_retry_at", None)
                 event_record.pop("blocked_reason", None)
                 event_record.pop("deferred_reason", None)
+        for deferred_worker in (state.get("workers") or {}).values():
+            if (
+                isinstance(deferred_worker, dict)
+                and deferred_worker.get("status") == "retry_backoff"
+                and deferred_worker.get("deferred_reason") == "disk_guard"
+            ):
+                deferred_worker["next_retry_at"] = utc_now()
+                deferred_worker.pop("deferred_reason", None)
         changed = True
         try:
             write_activity_log(
@@ -2513,7 +2522,7 @@ def start_worker_for_request(
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
                                      "dispatch_candidate_generation": task.get("candidate_generation") or ""})
-    if delivery_mode_override != "file_inbox" and _final_disk_guard_blocks_launch(
+    if _final_disk_guard_blocks_launch(
         config, state, source="worker_start"
     ):
         return False, "disk_guard:blocked", None
@@ -2671,7 +2680,7 @@ def start_worker_for_request(
         )
         return False, reason, None
 
-    if delivery_mode_override != "file_inbox" and _final_disk_guard_blocks_launch(
+    if _final_disk_guard_blocks_launch(
         config, state, source="worker_start"
     ):
         return False, "disk_guard:blocked", None
@@ -4970,6 +4979,16 @@ def maybe_trigger_retry_or_fallback(
                 worker["status"] = "fallback"
                 worker["fallback_run_id"] = outcome
                 worker["last_event_at"] = utc_now()
+                for key in (
+                    "deferred_delivery_mode",
+                    "deferred_reason",
+                    "deferred_failure_kind",
+                    "deferred_failure_summary",
+                    "deferred_evidence_ref",
+                    "deferred_fallback_reason",
+                    "next_retry_at",
+                ):
+                    worker.pop(key, None)
                 upsert_worker_dispatch_pause(
                     state,
                     worker,
@@ -4977,6 +4996,20 @@ def maybe_trigger_retry_or_fallback(
                     summary=failure_summary,
                     raw_ref=evidence_ref,
                 )
+                return True, True
+            if str(outcome or "").startswith("disk_guard:"):
+                delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+                worker["status"] = "retry_backoff"
+                worker["deferred_delivery_mode"] = "file_inbox"
+                worker["deferred_reason"] = "disk_guard"
+                worker["deferred_failure_kind"] = failure_kind
+                worker["deferred_failure_summary"] = failure_summary
+                worker["deferred_evidence_ref"] = evidence_ref
+                worker["deferred_fallback_reason"] = reason
+                worker["next_retry_at"] = (
+                    datetime.now(timezone.utc) + timedelta(seconds=delay)
+                ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                worker["last_event_at"] = utc_now()
                 return True, True
     return False, False
 
@@ -5302,6 +5335,92 @@ def retry_due_workers(
             )
             changed = True
             continue
+        is_deferred_file_inbox = worker.get("deferred_delivery_mode") == "file_inbox"
+        if is_deferred_file_inbox:
+            existing_fallback = existing_file_inbox_fallback_run_id(
+                state,
+                queue_event_id,
+                exclude_run_id=run_id,
+            )
+            if existing_fallback:
+                worker["status"] = "fallback"
+                worker["fallback_run_id"] = existing_fallback
+                worker["last_event_at"] = utc_now()
+                for key in (
+                    "deferred_delivery_mode",
+                    "deferred_reason",
+                    "deferred_failure_kind",
+                    "deferred_failure_summary",
+                    "deferred_evidence_ref",
+                    "deferred_fallback_reason",
+                    "next_retry_at",
+                ):
+                    worker.pop(key, None)
+                changed = True
+                continue
+            ok, outcome, _ = start_worker_for_request(
+                config,
+                state,
+                provider_report,
+                request,
+                queue_event_id=worker.get("queue_event_id"),
+                attempt_count=int(worker.get("attempt_count", 0)) + 1,
+                event_id_for_log=worker.get("queue_event_id"),
+                parent_run_id=worker["run_id"],
+                delivery_mode_override="file_inbox",
+                activity_type="worker_fallback_started",
+                activity_message=(
+                    "Worker fell back to file inbox after transient failures: "
+                    f"{worker.get('deferred_fallback_reason') or worker.get('last_error') or 'transient failure'}"
+                ),
+            )
+            if ok:
+                worker["status"] = "fallback"
+                worker["fallback_run_id"] = outcome
+                worker["last_event_at"] = utc_now()
+                upsert_worker_dispatch_pause(
+                    state,
+                    worker,
+                    failure_kind=str(worker.get("deferred_failure_kind") or worker.get("last_error_kind") or "transient"),
+                    summary=str(worker.get("deferred_failure_summary") or worker.get("last_error_summary") or ""),
+                    raw_ref=worker.get("deferred_evidence_ref") or worker.get("last_evidence_ref"),
+                )
+                for key in (
+                    "deferred_delivery_mode",
+                    "deferred_reason",
+                    "deferred_failure_kind",
+                    "deferred_failure_summary",
+                    "deferred_evidence_ref",
+                    "deferred_fallback_reason",
+                    "next_retry_at",
+                ):
+                    worker.pop(key, None)
+            elif str(outcome or "").startswith(("resource_admission:", "disk_guard:")):
+                delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+                worker["status"] = "retry_backoff"
+                worker["next_retry_at"] = (
+                    datetime.now(timezone.utc) + timedelta(seconds=delay)
+                ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                if str(outcome or "").startswith("disk_guard:"):
+                    worker["deferred_reason"] = "disk_guard"
+                else:
+                    worker.pop("deferred_reason", None)
+            else:
+                worker["status"] = "failed"
+                worker["last_event_at"] = utc_now()
+                worker["last_error"] = outcome
+                for key in (
+                    "deferred_delivery_mode",
+                    "deferred_reason",
+                    "deferred_failure_kind",
+                    "deferred_failure_summary",
+                    "deferred_evidence_ref",
+                    "deferred_fallback_reason",
+                    "next_retry_at",
+                ):
+                    worker.pop(key, None)
+            changed = True
+            continue
         ok, outcome, _ = start_worker_for_request(
             config,
             state,
@@ -5319,6 +5438,7 @@ def retry_due_workers(
             worker["status"] = "retried"
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
+            worker.pop("deferred_reason", None)
         else:
             if str(outcome or "").startswith(("resource_admission:", "disk_guard:")):
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
@@ -5326,10 +5446,15 @@ def retry_due_workers(
                 worker["next_retry_at"] = (
                     datetime.now(timezone.utc) + timedelta(seconds=delay)
                 ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                if str(outcome or "").startswith("disk_guard:"):
+                    worker["deferred_reason"] = "disk_guard"
+                else:
+                    worker.pop("deferred_reason", None)
             else:
                 worker["status"] = "failed"
                 worker["last_event_at"] = utc_now()
                 worker["last_error"] = outcome
+                worker.pop("deferred_reason", None)
         changed = True
     return changed
 
@@ -6080,6 +6205,7 @@ def poll_workers(
             worker.get("queue_event_id")
             and current_mode == "execution"
             and worker.get("status") in active_worker_statuses
+            and not disk_guard_dispatch_blocked(config, state)
             and higher_priority_ready_task_exists(config, worker, task_map, state=state, active_statuses=active_worker_statuses)
         )
         supersede_reason = None

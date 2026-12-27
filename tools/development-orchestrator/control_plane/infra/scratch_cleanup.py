@@ -405,10 +405,7 @@ def process_reference_texts(proc: Path = Path("/proc")) -> list[str]:
     except OSError:
         pass
     own = str(os.getpid())
-    try:
-        processes = list(proc.iterdir())
-    except OSError:
-        return texts
+    processes = list(proc.iterdir())
     for process in processes:
         if not process.name.isdigit() or process.name == own:
             continue
@@ -460,6 +457,40 @@ def _clean_git_env_for_proof(ceiling: Path | None = None) -> dict[str, str]:
     if ceiling is not None:
         env["GIT_CEILING_DIRECTORIES"] = str(ceiling)
     return env
+
+
+def _git_dir_timestamps_at_least(git_dir: Path, min_ns: int, uid: int) -> bool:
+    try:
+        root_st = git_dir.lstat()
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(root_st.st_mode)
+        or not stat.S_ISDIR(root_st.st_mode)
+        or root_st.st_uid != uid
+        or root_st.st_mtime_ns < min_ns
+        or root_st.st_ctime_ns < min_ns
+    ):
+        return False
+    pending = [git_dir]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                for child in it:
+                    info = child.stat(follow_symlinks=False)
+                    if (
+                        stat.S_ISLNK(info.st_mode)
+                        or info.st_uid != uid
+                        or info.st_mtime_ns < min_ns
+                        or info.st_ctime_ns < min_ns
+                    ):
+                        return False
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(Path(child.path))
+        except OSError:
+            return False
+    return True
 
 
 def _git_dir_only_owned_non_symlinks(git_dir: Path, uid: int) -> bool:
@@ -813,13 +844,22 @@ class Sweep:
                 return "mentioned"
         return None
 
-    def in_use(self, name: str, *, fresh: bool = False) -> bool:
+    def _in_use_reason(self, name: str, *, fresh: bool = False) -> str | None:
         """Whether a live process refers to `name`, judged on data at most 30s old."""
         taken, text = self._busy
         if fresh or time.monotonic() - taken >= 30.0:
-            text = "\0".join([*self._process_texts(), *self._registered_worktrees()])
+            try:
+                proc_texts = list(self._process_texts())
+            except OSError as exc:
+                self.errors.append(f"{name}: process query failed: {exc}"[:240])
+                return "proc_unreadable"
+            text = "\0".join([*proc_texts, *self._registered_worktrees()])
             self._busy = (time.monotonic(), text)
-        return self.refers_to(text, name)
+        return "in_use" if self.refers_to(text, name) else None
+
+    def in_use(self, name: str, *, fresh: bool = False) -> bool:
+        """Whether a live process refers to `name`, judged on data at most 30s old."""
+        return self._in_use_reason(name, fresh=fresh) is not None
 
     def _process_texts(self) -> Iterable[str]:
         return process_reference_texts(self.proc)
@@ -1163,6 +1203,15 @@ class Sweep:
         )
         if any(key not in attested for key in required_keys):
             return False
+        if "case_created_ns" in attested:
+            case_created_ns = attested["case_created_ns"]
+            if (
+                not isinstance(case_created_ns, int)
+                or isinstance(case_created_ns, bool)
+                or case_created_ns <= 0
+                or not _git_dir_timestamps_at_least(git_entry, case_created_ns, self.uid)
+            ):
+                return False
         current = compute_pytest_git_repo_proof(checkout, git_entry, uid=self.uid)
         if current is None:
             return False
@@ -1583,8 +1632,9 @@ class Sweep:
         live_reason = self._refresh_live_protection(name, protected=False)
         if live_reason:
             return self.keep(live_reason)
-        if self.in_use(name):
-            return self.keep("in_use")
+        in_use_reason = self._in_use_reason(name)
+        if in_use_reason:
+            return self.keep(in_use_reason)
         if self.holds_mount(path):
             return self.keep("mount")
         cutoff = now - idle_hours * 3600.0
@@ -1636,8 +1686,8 @@ class Sweep:
                     self.errors.append(f"{name}: not archived: {exc}"[:240])
                     return self.keep("archive_failed")
         reason = self._refresh_live_protection(name, protected=protected)
-        if reason is None and self.in_use(name, fresh=True):
-            reason = "in_use"
+        if reason is None:
+            reason = self._in_use_reason(name, fresh=True)
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:
             reason = "changed"
