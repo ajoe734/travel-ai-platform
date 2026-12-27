@@ -28,7 +28,7 @@
 | Acceptance 1：延長／停止持久化並讀回原決定與最新控制 | `InsightService.control_observation`、`get_observation_window`、`test_observation_result_integrity.py` | 單元測試實際延長→期滿→讀回兩期與 original decision；PG 重讀待同 SHA hosted。 |
 | Acceptance 2：並發、版本、關聯、actor 與 tenant 拒絕 | `control_observation`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元涵蓋 actor／scope／序號／日期；DB 綁定、獨立連線競爭及 rollback 已加入，需同 SHA hosted PostgreSQL 執行。 |
 | Acceptance 3：延長不漂移基準且不可比較 | `observation_window.boundaries`、`build_effect_review`、`test_observation_result_integrity.py`、`test_planning_and_review.py` | 單元實際寫入兩期起訖，延長後 delta/count_delta 為空並帶 `period_length_changed`。 |
-| Acceptance 4：停止零計算且不改寫既有資料 | `evaluate_observation_window`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元以來源計算 fail probe 驗 STOP；PG 快照核對需同 SHA hosted。 |
+| Acceptance 4：停止零計算且不改寫既有資料 | `evaluate_observation_window`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元以來源計算 fail probe 驗 STOP；PG 案例以正式 payment chain、approval/service version/publication 與 operational cost 建立各一筆非空資料，完整 JSON 列（含 work.updated_at、金額）控制前後相等，且重讀原 DECISION 本文；本機未設 PG URL，待同 SHA hosted 執行。 |
 | Acceptance 5：隔離 PostgreSQL 控制、重播與並發 | `test_observation_binding.py` | VM 未設 PostgreSQL URL，DB 目前 skip；須由同 SHA hosted workflow 實跑。 |
 | Acceptance 6：同 SHA CI 與異家獨立審查 | candidate lifecycle／本表 | 非本機可宣告通過項；交審後由 Claude review 和 hosted CI 取得。 |
 | 不等長比較與既有改善回歸 | `build_effect_review`、`test_planning_and_review.py` | 延長結果標示 `period_length_changed` 並回傳空 delta；本候選以 Python 3.12 / pytest 8.3.4 重跑 `pytest tests/full_v1/improvement tests/insight_service_test.py -q` 為 532 passed。 |

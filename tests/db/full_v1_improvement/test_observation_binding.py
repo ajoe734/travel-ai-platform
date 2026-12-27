@@ -1,15 +1,20 @@
 """使用正式 migration、app_role 與獨立租戶交易。"""
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
+from uuid import uuid4
 
 import pytest
 
-from db.repository import db as repo_db
+from db.repository import (approval_repository, billing_repository, db as repo_db,
+                           insight_repository, publication_repository)
 from db.repository.db import tenant_transaction
+from services.authorization import canonical_json
 from services.insights import InsightError, InsightService
 from services.insights.improvement_metrics import Case, Order, Source
+from services.insights import observation_window as ow
+from services.publication import PublicationService
 
 NOW = "2026-01-03T00:00:00Z"
 WINDOW = dict(start=date(2026, 1, 2), end=date(2026, 1, 3), timezone="UTC",
@@ -31,6 +36,57 @@ def _wait_for_block(conn, pid, future):
     return False
 
 
+def _related_records(conn, tenant_id, proposal, payment_chain_factory):
+    """Persist one real order, publication and cost before the control probe."""
+    order = payment_chain_factory(tenant_id, proposal["case_id"], 321)
+    now = datetime.now(timezone.utc)
+    service_id, version_id = str(uuid4()), str(uuid4())
+    decision_id, approval_id = str(uuid4()), str(uuid4())
+    content = {"title": "觀察期不應改寫的發布版本"}
+    payload = {"purpose": "publish service", "service_id": service_id, "version": 1, "content": content}
+    approval_repository.create_decision_request(
+        conn, tenant_id=tenant_id, decision_id=decision_id, revision=1, work_id=proposal["work_id"],
+        decision_type="SERVICE_VERSION_APPROVAL", options=[{"id": "approve"}],
+        payload_hash="0" * 64, target_revision=1,
+        expires_at=(now + timedelta(hours=1)).isoformat(), requested_role="MERCHANT_ADMIN")
+    approval_repository.approve_decision(
+        conn, tenant_id=tenant_id, decision_id=decision_id, reviewed_revision=1,
+        selected_option_id="approve", approval_id=approval_id,
+        approved_by={"actor_kind": "HUMAN_MERCHANT", "actor_id": "merchant"},
+        verified_actor_ref="merchant", approved_payload=payload,
+        payload_hash=canonical_json.payload_hash(payload),
+        scope_manifest=[{"item_id": "observation-publication", "operation": "publication.update",
+                         "resource_ref": {"tenant_id": tenant_id, "id": service_id},
+                         "resource_revision": 1, "channel": "ota", "account": "observation-ota"}],
+        approved_at=now.isoformat(), expires_at=(now + timedelta(hours=1)).isoformat())
+    PublicationService().create_approved_version(
+        conn, tenant_id=tenant_id, service_id=service_id, version=1, content=content,
+        approval_id=approval_id, now=now.isoformat(), version_id=version_id)
+    publication = publication_repository.create_publication(
+        conn, tenant_id=tenant_id, publication_id=str(uuid4()), service_version_id=version_id,
+        channel="ota", connector_account_id="observation-ota", environment="MOCK",
+        business_key=f"observation-publication:{proposal['id']}", desired_version=1)
+    cost = billing_repository.record_operational_cost(
+        conn, tenant_id=tenant_id, cost_id=str(uuid4()), case_id=proposal["case_id"],
+        order_id=order["order_id"], business_key=f"observation-cost:{proposal['id']}",
+        request_hash="a" * 64, cost_kind="MODEL", outcome="SUCCEEDED", cost_status="ACTUAL",
+        manual_remediation=False, quantity="2", unit="token", amount_minor_units=17,
+        currency="TWD", currency_scale_ref="iso4217-TWD", provider_usage_ref=None,
+        occurred_at="2026-01-02T12:00:00Z", evidence={"fixture": "observation-control"})
+    return publication, order, cost
+
+
+def _unchanged_snapshot(conn, tenant_id, proposal, publication, order, cost):
+    rows = {
+        "work": conn.execute("SELECT to_jsonb(w) FROM work w WHERE tenant_id=%s AND id=%s", (tenant_id, proposal["work_id"])).fetchall(),
+        "publication": conn.execute("SELECT to_jsonb(p) FROM channel_publication p WHERE tenant_id=%s AND id=%s", (tenant_id, publication["id"])).fetchall(),
+        "orders": conn.execute("SELECT to_jsonb(o) FROM order_record o WHERE tenant_id=%s AND id=%s", (tenant_id, order["order_id"])).fetchall(),
+        "costs": conn.execute("SELECT to_jsonb(c) FROM operational_cost_record c WHERE tenant_id=%s AND id=%s", (tenant_id, cost["id"])).fetchall(),
+    }
+    assert all(rows.values())
+    return rows
+
+
 @pytest.fixture
 def proposal(conn, tenant_a, case_factory, work_factory):
     case = case_factory(tenant_a)
@@ -42,19 +98,15 @@ def proposal(conn, tenant_a, case_factory, work_factory):
 
 
 def test_control_events_keep_original_decision_and_reject_stale_cross_tenant_requests(
-        conn, tenant_a, tenant_b, proposal):
+        conn, tenant_a, tenant_b, proposal, payment_chain_factory):
     service = InsightService()
     key = dict(tenant_id=tenant_a, proposal_id=proposal["id"])
     control = dict(**key, expected_revision=1, case_id=proposal["case_id"], work_id=proposal["work_id"],
                    actor_id="manager", now=NOW)
     with tenant_transaction(conn, tenant_a):
         _merchant_context(conn)
-        before = {
-            "work": conn.execute("SELECT id::text,status,revision,completion_record FROM work WHERE id=%s", (proposal["work_id"],)).fetchall(),
-            "publication": conn.execute("SELECT id::text,status,revision FROM channel_publication ORDER BY id").fetchall(),
-            "orders": conn.execute("SELECT id::text,status FROM order_record WHERE case_id=%s", (proposal["case_id"],)).fetchall(),
-            "costs": conn.execute("SELECT id::text,cost_status FROM operational_cost_record WHERE case_id=%s", (proposal["case_id"],)).fetchall(),
-        }
+        publication, order, cost = _related_records(conn, tenant_a, proposal, payment_chain_factory)
+        before = _unchanged_snapshot(conn, tenant_a, proposal, publication, order, cost)
         decision = service.set_observation_window(conn, **key, expected_revision=1, **WINDOW)
         service.control_observation(conn, **control, control="EXTEND", sequence=0, end="2026-01-04")
         current = service.get_observation_window(conn, **key, revision=1, now=NOW)
@@ -68,13 +120,12 @@ def test_control_events_keep_original_decision_and_reject_stale_cross_tenant_req
     with tenant_transaction(conn, tenant_a):
         _merchant_context(conn)
         service.control_observation(conn, **control, control="STOP", sequence=1)
-        assert service.get_observation_window(conn, **key, revision=1, now=NOW)["state"] == "STOPPED"
-        after = {
-            "work": conn.execute("SELECT id::text,status,revision,completion_record FROM work WHERE id=%s", (proposal["work_id"],)).fetchall(),
-            "publication": conn.execute("SELECT id::text,status,revision FROM channel_publication ORDER BY id").fetchall(),
-            "orders": conn.execute("SELECT id::text,status FROM order_record WHERE case_id=%s", (proposal["case_id"],)).fetchall(),
-            "costs": conn.execute("SELECT id::text,cost_status FROM operational_cost_record WHERE case_id=%s", (proposal["case_id"],)).fetchall(),
-        }
+        reread = service.get_observation_window(conn, **key, revision=1, now=NOW)
+        assert reread["state"] == "STOPPED"
+        binding = dict(tenant_id=tenant_a, proposal_id=proposal["id"], case_id=proposal["case_id"],
+                       work_id=proposal["work_id"], revision=1)
+        assert insight_repository.observation_event(conn, binding, ow.event_id(binding, "decision")) == decision
+        after = _unchanged_snapshot(conn, tenant_a, proposal, publication, order, cost)
         assert after == before
 
 
