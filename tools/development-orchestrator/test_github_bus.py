@@ -2936,7 +2936,7 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             self.assertEqual((task["status"], task["ci_status"]), ("in_progress", "failure"))
 
     def test_later_same_sha_full_ci_success_replaces_cancelled_failure_through_board_transaction(self) -> None:
-        """The real board path retries only this unchanged cancelled candidate."""
+        """A running replacement plus cancelled sibling retains recovery evidence."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             board_path = root / "ai-status.json"
