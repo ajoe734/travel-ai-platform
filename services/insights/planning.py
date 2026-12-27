@@ -9,7 +9,7 @@ from .currency import FxRate, summarize_currency_comparison
 _AXES = ("Revenue", "Profit", "Operations", "Customer")
 
 
-def _axis_state(items: list[dict[str, Any]]) -> str:
+def _axis_state(items: list[dict[str, Any]], gaps: list[dict[str, Any]]) -> str:
     if not items:
         return "NO_SOURCE"
     coverages = [item["coverage"] for item in items]
@@ -26,7 +26,7 @@ def _axis_state(items: list[dict[str, Any]]) -> str:
     if any(
         cov.get("partial") or cov.get("source_failed") or cov.get("disconnected")
         for cov in coverages
-    ):
+    ) or any(gap["code"] == "MISSING_CURRENCY_UNIT" for gap in gaps):
         return "PARTIAL"
     if any(cov.get("insufficient_sample") for cov in coverages):
         return "INSUFFICIENT_SAMPLE"
@@ -118,6 +118,20 @@ def _axis_gaps(axis: str, items: list[dict[str, Any]], currency_buckets: list[di
                     "timezone": bucket["timezone"],
                     "pairs": bucket["ambiguous_fx_pairs"],
                 })
+            if bucket["missing_as_of_fx_pairs"]:
+                gaps.append({
+                    "code": "MISSING_FX_AS_OF",
+                    "metric_key": bucket["metric_key"],
+                    "timezone": bucket["timezone"],
+                    "pairs": bucket["missing_as_of_fx_pairs"],
+                })
+            if bucket["missing_unit_groups"]:
+                gaps.append({
+                    "code": "MISSING_CURRENCY_UNIT",
+                    "metric_key": bucket["metric_key"],
+                    "timezone": bucket["timezone"],
+                    "groups": bucket["missing_unit_groups"],
+                })
     return gaps
 
 
@@ -147,11 +161,12 @@ def build_four_axis_overview(
     axes: dict[str, dict[str, Any]] = {}
     for axis in _AXES:
         items = by_axis[axis]
+        gaps = _axis_gaps(axis, items, currency_comparison["buckets"])
         axes[axis] = {
-            "state": _axis_state(items),
+            "state": _axis_state(items, gaps),
             "metric_label": "known_cost_contribution" if axis == "Profit" else None,
             "observations": items,
-            "gaps": _axis_gaps(axis, items, currency_comparison["buckets"]),
+            "gaps": gaps,
             "causality": "not_established",
         }
 
