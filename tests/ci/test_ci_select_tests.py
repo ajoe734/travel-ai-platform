@@ -1026,6 +1026,7 @@ def test_file_name_put_together_from_parts_selects_the_reader(hidden, body):
     'import reads; assert list(map(reads.read, [os.environ["GUIDE"]]))[0]SAYS',
     'from functools import partial; import reads; assert partial(reads.read, os.environ["GUIDE"])()SAYS',
     'assert (lambda path: open(path).read())(os.environ["GUIDE"])SAYS',
+    'assert (lambda path=str(os.environ["GUIDE"]): open(path).read())()SAYS',
     'assert [read(os.environ["GUIDE"]) for read in (lambda path: open(path).read(),)][0]SAYS',
     'from types import SimpleNamespace; n = SimpleNamespace(path=os.environ["GUIDE"]); assert open(n.path).read()SAYS',
     'import reads; reads.execute(["find", ".", "-name", "guide.md", "-size", "+8c", "-exec", "false", "{}", "+"])',
@@ -1106,7 +1107,8 @@ def test_code_run_through_a_renamed_builtins_module_selects_the_caller(hidden, b
 ])
 def test_location_that_can_be_resolved_selects_only_for_that_location(repo, body):
     repo.write("deploy/index.json", '{"file": "docs/guide.md"}\n')
-    repo.write("reads.py", READS.replace('os.environ["GUIDE"]', '"docs/guide.md"').replace('os.environ.get("GUIDE", "")', '""'))
+    repo.write("reads.py", "import subprocess\n\ndef read(path):\n    return open(path).read()\n\n"
+                           "def execute(command):\n    subprocess.run(command, check=True)\n")
     reader(repo, body)
     assert "test_reader.py" in repo.chosen("docs/guide.md")
     repo.base = repo.commit()

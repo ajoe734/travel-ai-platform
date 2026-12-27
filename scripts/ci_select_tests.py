@@ -17,19 +17,23 @@ PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-dept
 影響範圍由靜態引用推得：Python import（含函式內）、套件 __init__.py、模組名稱，以及程式與 JSON 內的路徑字串。
 會列舉儲存庫根目錄或不明目錄、以 git 列檔或動態載入不明模組的測試，讀取範圍無法由字串得知，每次都選。
 前段目錄不明但結尾已知的路徑，視為可能讀取每一個同名檔案或目錄。
-人工讀過原始碼才放寬的引用只有 RUNTIME_LISTINGS 與 TEXT_ONLY 兩張清單。
-只由常數組成的字串與路徑運算會直接算出結果。匯入的模組在已知位置找不到時，任何目錄的同名模組都算。
+人工讀過原始碼才放寬的只有 RUNTIME_LISTINGS、TEXT_ONLY 與 LIMITED_ARGUMENTS 三張清單。
+只由常數組成的字串與路徑運算會直接算出結果。匯入的模組在已知位置找不到時，任何目錄的同名模組都算；
+測試或它用到的程式改了 sys.path 或工作目錄時，那些目錄裡的同名模組也算，即使根目錄已經有一個。
 執行 eval、exec，以算不出來的名稱載入模組、執行 python -m 與 python -c，或以子程序執行整批測試，也每次都選。
 字串內的 Python 程式碼以同一套規則分析。
 以名稱取得測試函式時，名稱算得出來就追那個函式，算不出來而且測試模組有交給別的函式時，就追該測試檔的全部函式。
-仍可能看不到的引用：執行期才由外部資料組出的路徑、目錄與檔名都由變數得出的路徑，把目錄名稱交給一般函式，
-以及 shell 萬用字元、find、tar 等外部程式自行走訪的檔案。所以本工具只決定快速檢查跑哪些測試，不取代完整檢查。
+讀檔、執行腳本與外部程式的位置由 Trace 跨檔案追蹤來源。能算出範圍、位於暫存目錄，或檔名整段來自程式或 JSON
+內的字串時才算已知；由環境變數等外部資料決定、由片段拼成、來源太複雜，或外部程式會走訪目前目錄時，每次都選。
+仍可能看不到的引用：第三方套件或外部程式依自己的設定讀取的檔案，例如命令列以外的設定檔與外掛，以及
+用 WALKING 與 FILE_ARGUMENT 沒有列出的程式或函式讀檔。所以本工具只決定快速檢查跑哪些測試，不取代完整檢查。
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import itertools
 import json
 import operator
@@ -79,13 +83,15 @@ SNIPPETS = {"timeit", "runsource", "runcode"}  # 執行第一個參數的程式�
 SPECIAL = ENUMERATE | WALKERS | LOADERS | EVALUATE
 LIBRARIES = {"os", "glob", "shutil", "pkgutil", "importlib", "runpy", "builtins"}  # 有上列函式的標準模組
 ANY = "*"  # 取用字典時算不出來的名稱
-TRACE_LIMIT = 40_000  # 一個測試最多追蹤的項目數，超過就每次都選。以項目數而不是時間計算，結果才能重現
+TRACE_LIMIT = 40_000  # 一個測試檔最多追蹤的步數，超過就每次都選。以步數而不是時間計算，結果才能重現
 # Trace 可以證明的來源：範圍已登記的位置、暫存目錄、JSON 內的字串、對不到庫內檔案的文字、取出一部分也不會是檔名的編號。
 KNOWN, TEMP, JSON, PLAIN, NUMBER = "known", "temp", "json", "plain", "number"
 OUTSIDE = {"environ", "environb", "getenv", "getenvb", "argv", "stdin", "input", "urlopen"}  # 內容由外部決定
 VARIABLE = "\1"  # shell 指令中由環境變數決定的部分
-WALKING = {"find", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ls", "tree", "du", "tar", "zip", "cp", "rsync", "diff", "cat"}  # 會讀取檔案的常用程式
-WRAPPERS = {"env", "sudo", "time", "timeout", "nice", "nohup", "exec", "command", "xargs", "do", "then", "else", "if", "while", "!", "stdbuf"}
+WALKING = {"find", "grep", "egrep", "fgrep", "rg", "ag", "ack", "ls", "tree", "du", "tar", "zip", "cp", "rsync", "diff",
+           "cat"}  # 會讀取檔案的常用程式
+WRAPPERS = {"env", "sudo", "time", "timeout", "nice", "nohup", "exec", "command", "xargs", "do", "then", "else",
+            "if", "while", "!", "stdbuf"}
 QUIET = {"git", "echo", "cd", "printf", "export", "psql", "kill", "test", "[", "set", "local", "return", "exit",
          "case", ":", "mkdir"}  # 參數不是要讀的檔案
 NAMELESS = {"int", "float", "bool", "len", "UUID", "uuid4", "uuid5", "digest", "hexdigest", "isoformat"}  # 結果不會是檔案位置
@@ -93,6 +99,9 @@ KEEPS = {*PATHS, "str", "fspath", "abspath", "realpath", "normpath", "resolve", 
          "strip", "lstrip", "rstrip", "list", "tuple", "set", "frozenset", "sorted", "reversed", "iter", "next", "enumerate", "zip", "min",
          "max", "filter", "chain", "product", "items", "values", "keys", "get", "pop", "popitem", "copy", "deepcopy", "cast", "files",
          "SimpleNamespace", "reader", "DictReader", "joinpath", "commonpath"}  # 回傳值就是原本的內容，不會改寫文字
+FILLS = {"append", "appendleft", "extend", "extendleft", "insert", "add", "update", "setdefault", "put", "put_nowait"}  # 放進容器
+SPECIAL_METHODS = {"__call__", "__getitem__", "__getattr__", "__iter__", "__next__", "__enter__", "__str__", "__fspath__", "__format__",
+                   "__add__", "__radd__", "__truediv__", "__rtruediv__", "__missing__"}  # 不必寫出名稱就會執行，結果可能是檔案位置
 TEMPORARY = {"mkdtemp", "mkstemp", "mktemp", "gettempdir", "TemporaryDirectory", "NamedTemporaryFile", "TemporaryFile"}
 FIXTURES = {"tmp_path", "tmpdir", "tmp_path_factory", "tmpdir_factory"}
 CUTS = {"replace", "removeprefix", "removesuffix", "split", "rsplit", "partition", "rpartition", "splitlines", "format", "join",
@@ -871,7 +880,8 @@ class Flow:
         self.scopes, self.refs = {}, {}
         self.keys = {}  # 函式節點的呼叫名稱。__init__ 以類別名稱呼叫
         self.functions, self.returns, self.fields = {}, {}, {}  # 同名函式、各函式的回傳值、類別的欄位
-        self.methods, self.fixtures = set(), set()
+        self.methods, self.fixtures, self.special = set(), set(), {}  # 特殊方法以類別名稱登記
+        self.patched = {}  # 由別處改寫的模組變數
         self.keyed, self.defaults = {}, {}  # 字典中以固定名稱存放的內容、命令列參數的預設值
         self.calls, self.passed, self.values = {}, {}, {}  # 同名的呼叫、當成參數傳給別的呼叫、同名屬性被指定的內容
         self.dynamic = []  # 以不明的名稱取得函式後的呼叫
@@ -910,7 +920,8 @@ class Flow:
         elif isinstance(target, (ast.Tuple, ast.List)):
             pairs = value.elts if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts) else ()
             for index, item in enumerate(target.elts):
-                self._bind(item, pairs[index] if pairs else Part(value, index) if isinstance(value, ast.Call) and whole else value, scope)
+                part = Part(value, index) if whole and isinstance(value, ast.Call) else value
+                self._bind(item, pairs[index] if pairs else part, scope)
         elif isinstance(target, ast.Starred):
             self._bind(target.value, value, scope)
         else:
@@ -925,6 +936,10 @@ class Flow:
                 value = Keyed(name, value)
         if isinstance(owner, ast.Attribute):
             self.values.setdefault(owner.attr, []).append(value)
+            if any(isinstance(item, Imported) for item in scope.find(_root_name(owner)) or ()):
+                self.patched.setdefault(owner.attr, []).append(value)
+        elif isinstance(owner, ast.Call) and called(owner) in ("globals", "vars", "locals") and isinstance(value, Keyed):
+            self.patched.setdefault(value.name, []).append(value.value)
         elif isinstance(owner, ast.Name):
             found = scope.find(owner.id)
             (scope.names.setdefault(owner.id, []) if found is None else found).append(value)
@@ -945,6 +960,8 @@ class Flow:
                 self.fixtures.add(node)
             if owner and name != "__init__":
                 self.methods.add(node)
+            if owner and name in SPECIAL_METHODS:
+                self.special.setdefault(owner.name, []).append(node)
             inner = Scope(scope.parent if owner else scope, node)
             for arg in ast.walk(node.args):
                 if isinstance(arg, ast.arg):
@@ -953,9 +970,8 @@ class Flow:
                 if not isinstance(parent, (ast.Call, ast.keyword, ast.Assign)):
                     self.loose[node] = [node]
                 self.returns.setdefault(node, []).append(node.body)
-            else:
-                for part in [*node.decorator_list, *node.args.defaults, *filter(None, node.args.kw_defaults)]:
-                    self._walk(part, scope, node)
+            for part in [*getattr(node, "decorator_list", ()), *node.args.defaults, *filter(None, node.args.kw_defaults)]:
+                self._walk(part, scope, node)
         elif isinstance(node, ast.ClassDef):
             inner = Scope(scope, node)
             self.fields[node.name] = [item.target.id for item in node.body
@@ -987,6 +1003,12 @@ class Flow:
             self._bind(node.target, node.iter, scope)
         elif isinstance(node, ast.withitem) and node.optional_vars is not None:
             self._bind(node.optional_vars, node.context_expr, scope)
+        elif isinstance(node, ast.Match):
+            for part in ast.walk(node):
+                if name := getattr(part, "rest", None) or isinstance(part, (ast.MatchAs, ast.MatchStar)) and part.name:
+                    scope.names.setdefault(name, []).append(node.subject)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            scope.names.setdefault(node.name, []).append(PIECE)  # 錯誤訊息可能含有檔案位置
         elif isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom)) and node.value is not None:
             self.returns.setdefault(scope.function, []).append(node.value)
         elif isinstance(node, (ast.List, ast.Tuple)) and node.elts:
@@ -1004,9 +1026,9 @@ class Flow:
             if (getattr(node, "attr", None) in READERS and not (isinstance(parent, ast.Call) and parent.func is node)
                     and getattr(node.value, "id", None) not in PATHS):
                 self.sinks.append(("file", node, [node.value]))
-        done = set(getattr(node, "decorator_list", ())) if inner.function is node and not isinstance(node, ast.ClassDef) else set()
+        done = set()  # 裝飾器與預設參數已在函式之外的範圍走過
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            done |= {*node.args.defaults, *node.args.kw_defaults}
+            done = {*getattr(node, "decorator_list", ()), *node.args.defaults, *node.args.kw_defaults}
         done |= {getattr(node, "annotation", None), getattr(node, "returns", None)}  # 型別註記不是使用
         for child in ast.iter_child_nodes(node):
             for part in ast.iter_child_nodes(child) if isinstance(child, ast.arguments) else [child]:
@@ -1034,12 +1056,12 @@ class Flow:
         if isinstance(node.func, ast.Lambda):
             self.passed.setdefault(node.func, []).append(node)
         if name == "getattr" and len(node.args) > 1 and string(self.module._constant(node.args[1])) in FILE_ARGUMENT:
-            outer = [*parent.args, *(item.value for item in parent.keywords)] if isinstance(parent, ast.Call) and parent.func is node else []
-            self.sinks.append(("file", node, [node.args[0], *outer]))
+            outer = parent if isinstance(parent, ast.Call) and parent.func is node else ast.Call(node, [], [])
+            self.sinks.append(("file", node, [node.args[0], *outer.args, *(item.value for item in outer.keywords)]))
         for item in given:
             self.passed.setdefault(item if isinstance(item, ast.Lambda) else getattr(item, "attr", getattr(item, "id", None)),
                                    []).append(node)
-        if name in ("append", "extend", "insert", "add", "update", "setdefault") and owner is not None:
+        if name in FILLS and owner is not None:
             key = string(self.module._constant(node.args[0])) if name == "setdefault" and len(node.args) > 1 else None
             for item in [Keyed(key, node.args[1])] if key is not None else node.args[name == "setdefault":]:
                 self._fill(owner, item, scope)
@@ -1047,7 +1069,8 @@ class Flow:
                 self._fill(owner, Keyed(item.arg, item.value) if item.arg else item.value, scope)
         if name == "setattr" and len(node.args) > 1:
             attribute = string(self.module._constant(node.args[-2]))
-            self.values.setdefault((attribute or "").rpartition(".")[2], []).append(node.args[-1])
+            for table in (self.values, self.patched):
+                table.setdefault((attribute or "").rpartition(".")[2], []).append(node.args[-1])
         if name and (name[0].isupper() or name == "replace"):
             for item in node.keywords:
                 self.values.setdefault(item.arg, []).append(item.value)
@@ -1085,14 +1108,16 @@ class Flow:
             if name == "read" and not self.module.words.isdisjoint({"configparser", "ConfigParser", "RawConfigParser"}):
                 return node.args
             return [owner] if name in METHODS and not (name == "open" and self._writes(node.args[:1], node)) else []
-        if owner is None and name in ("copy", "move", "parse", "stat", "cmp", "link", "read", "input", "connect", "exists") and not self.library(node):
-            return []
-        if getattr(owner, "id", None) == "ast" or name == "connect" and getattr(owner, "id", None) != "sqlite3" or name == "open" and "O_WRONLY" in ast.unparse(node):
+        if owner is None and name not in ("open", "run_path", *READERS) and not self.library(node):
+            return []  # 沒有匯入的同名函式不是標準函式庫的
+        library = getattr(owner, "id", None)
+        if library == "ast" or name == "connect" and library != "sqlite3" or name == "open" and "O_WRONLY" in ast.unparse(node):
             return []
         if name == "open" and self._writes(node.args[1:2], node):
             return []
         count = FILE_ARGUMENT[name]
-        named = [item.value for item in node.keywords if item.arg in ("file", "path", "path_name", "location", "filename", "src", "name")]
+        named = [item.value for item in node.keywords
+                 if item.arg in ("file", "path", "path_name", "location", "filename", "src", "name")]
         if any(isinstance(item, ast.Starred) for item in node.args):
             return node.args
         return (node.args[count:count + (2 if name == "cmp" else 1)] or named)
@@ -1114,6 +1139,7 @@ class Trace:
                          and flow.module._python([leaf for item in node.args[:1] for leaf in flow.module._leaves(item)][:1])]
         self.handed = handed  # 可能以模組物件交給別的函式的檔案
         self.repo, self.flows, self.states, self.tables = repo, flows, {}, {}
+        self.steps = 0
         self.settled = False  # 所有來源都算完，仍為 None 的就是沒有任何來源
         self.queue, self.waiting, self.users, self.current = deque(), set(), {}, None  # 待重算的項目與每一項的使用者
         self.path = ()  # 正在追蹤的是字典中以這個名稱取出的內容，不是全部的內容。ANY 是名稱不明，只排除字典的鍵
@@ -1140,15 +1166,16 @@ class Trace:
                 return state
             self.settled = not self.queue
             while self.queue:
-                if len(self.states) > TRACE_LIMIT:
+                self.steps += 1
+                if self.steps > TRACE_LIMIT:
                     return PIECE._replace(reason="檔案位置的來源太複雜，追蹤不完")
                 self.current = key = self.queue.popleft()
                 self.waiting.discard(key)
                 self.path = key[2]
                 if (value := self.merge([self.states[key], self._origin(*key[:2])])) != self.states[key]:
                     self.states[key] = value
-                    self.queue.extend(self.users[key] - self.waiting)
-                    self.waiting |= self.users[key]
+                    self.queue.extend(user for user in self.users[key] if user not in self.waiting)
+                    self.waiting.update(self.users[key])
 
     def named(self, table, name):
         """所有檔案中登記在同一個名稱下的項目，連同所在的程式。"""
@@ -1169,17 +1196,19 @@ class Trace:
         """目前已知的來源，還沒算出時為 None。值改變時會重算正在計算的這一項。"""
         key = flow, node, self.path
         if key not in self.states:
-            self.states[key], self.users[key] = None, set()
+            self.states[key], self.users[key] = None, {}
             self.queue.append(key)
             self.waiting.add(key)
         if self.current is not None:
-            self.users[key].add(self.current)
+            self.users[key][self.current] = None  # 以字典保留順序，結果才能重現
         return self.states[key]
 
     def each(self, flow, nodes):
         return self.merge([self.origin(flow, node) for node in nodes if node is not None])
 
     def _origin(self, flow, node):
+        if isinstance(node, Unknown):
+            return node
         if isinstance(node, Param):
             return self._param(flow, node)
         if isinstance(node, Imported):
@@ -1222,7 +1251,10 @@ class Trace:
     def _parts(self, flow, node, ref):
         if isinstance(node, ast.Name):
             found = flow.scopes[node].find(node.id) if node in flow.scopes else None
-            return self.each(flow, found) if found is not None else OUTER if node.id in OUTSIDE else KNOWN
+            patched = [self.origin(*item) for item in self.named("patched", node.id)] if found in (None, flow.top.names.get(node.id)) else []
+            if found is None and not patched:
+                return OUTER if node.id in OUTSIDE else KNOWN
+            return self.merge([self.each(flow, found or ()), *patched])
         if isinstance(node, ast.Attribute):
             return self._attribute(flow, node)
         if isinstance(node, ast.Subscript):
@@ -1236,7 +1268,8 @@ class Trace:
         if isinstance(node, ast.JoinedStr):
             return self._text(flow, [part.value if isinstance(part, ast.FormattedValue) else part for part in node.values], ref)
         if isinstance(node, ast.BinOp):
-            listed = isinstance(node.op, ast.BitOr) or any(isinstance(part, (ast.List, ast.Tuple, ast.ListComp)) for part in (node.left, node.right))
+            listed = isinstance(node.op, ast.BitOr) or any(
+                isinstance(part, (ast.List, ast.Tuple, ast.ListComp)) for part in (node.left, node.right))
             return self.each(flow, [node.left, node.right]) if listed else self._text(flow, [node.left, node.right], ref)
         if isinstance(node, ast.Call):
             return self._call(flow, node, ref)
@@ -1292,7 +1325,9 @@ class Trace:
         if state is None or isinstance(state, Unknown):
             return state
         found = self.repo.match(ref) if (ref := flow.ref(node)) else None
-        return KNOWN if state == TEMP else RAW if found and any(not path.endswith(".json") for part in found for path in part) else CONTENT
+        if state == TEMP:
+            return KNOWN
+        return RAW if found and any(not path.endswith(".json") for part in found for path in part) else CONTENT
 
     def _join(self, states):
         if None in (states[0], states[-1]):  # 還沒算出
@@ -1325,7 +1360,7 @@ class Trace:
             return self._cut(self.origin(flow, node.value))
         bound = flow.scopes[node].find(getattr(node.value, "id", None)) or () if node in flow.scopes else ()
         preset = self.named("defaults", node.attr)
-        if node.attr in ("parent", "parents", "stdout", "stderr") or self._parsed(flow, node.value):
+        if node.attr in ("parent", "parents", "stdout", "stderr") or self._namespace(flow, node.value):
             return self.merge([self.origin(flow, node.value), *(self.origin(*item) for item in preset)])
         found = list(self.named("values", node.attr))
         if any(isinstance(item, Imported) for item in bound):
@@ -1336,6 +1371,11 @@ class Trace:
         for _, name, index in self.fields(node.attr):
             found += [(other, call.args[index]) for other, call in self.named("calls", name) if len(call.args) > index]
         return self.merge([self.origin(*item) for item in found or [(flow, node.value), *preset]])
+
+    def _namespace(self, flow, node):
+        if ("parsed", node) not in self.tables:
+            self.tables["parsed", node] = self._parsed(flow, node)
+        return self.tables["parsed", node]
 
     def _parsed(self, flow, node, depth=4):
         """是否為 argparse 的結果，可以經由參數傳給別的函式。它的屬性只來自命令列與預設值，和別的物件同名的屬性無關。"""
@@ -1401,14 +1441,31 @@ class Trace:
     def _targets(self, flow, node):
         """呼叫可能執行的庫內函式。"""
         name = called(node)
+        if isinstance(node.func, ast.Call) and called(node.func) == "getattr" and len(node.func.args) > 1:
+            name = string(flow.module._constant(node.func.args[1]))
         for item in (flow.scopes[node].find(node.func.id) or ()) if isinstance(node.func, ast.Name) else ():
             name = item.name if isinstance(item, Imported) and item.name else name
         return [] if flow.library(node) else [
             (other, function) for other, function in self.named("functions", name)
             if name not in other.fields and self._reaches(flow, node.func, other, function) and fits(node, function)]
 
+    def _returned(self, targets):
+        return self.merge([self.origin(other, value) for other, function in targets for value in other.returns.get(function, ())])
+
+    def _indirect(self, dynamic):
+        """不以名稱呼叫時可能執行的函式：曾存進變數、容器或當成參數的，以及以不明名稱由模組取得的。"""
+        if ("indirect", dynamic) not in self.tables:
+            self.tables["indirect", dynamic] = [
+                (flow, function) for flow in self.flows for function, key in flow.keys.items()
+                if dynamic and flow.module.path in self.handed or any(
+                    self._reaches(other, item, flow, function) for other, item in self.named("loose", key or function)) or any(
+                    self._reaches(other, item, flow, function) for other, call in self.named("passed", key or function)
+                    for item in [call.func, *call.args, *(word.value for word in call.keywords)]
+                    if getattr(item, "attr", getattr(item, "id", item)) == (key or function))]
+        return self.tables["indirect", dynamic]
+
     def _call(self, flow, node, ref):
-        name, owner = called(node), getattr(node.func, "value", None)
+        name, owner = called(node) or "", getattr(node.func, "value", None)
         found = flow.scopes[node].find(node.func.id) if isinstance(node.func, ast.Name) else None
         for item in found or ():
             if isinstance(item, Imported) and item.name:
@@ -1437,8 +1494,8 @@ class Trace:
         if name in ("with_name",) and given:
             return self._join([self.origin(flow, owner), self.each(flow, given)])
         if owner is not None and not library and (name in CUTS or name.endswith("strip") and given):
-            state = self._cut(self.origin(flow, owner))
-            return self.merge([state, *(item for item in [self.each(flow, given)] if state != TEMP and isinstance(item, Unknown))])
+            state, extra = self._cut(self.origin(flow, owner)), self.each(flow, given)
+            return max(extra, state) if isinstance(state, Unknown) and isinstance(extra, Unknown) else state
         if name in ("parse_args", "parse_known_args"):
             return self.each(flow, given) if given else self._argv(flow.module.path)
         if name == "open" and getattr(owner, "id", None) != "os":
@@ -1447,11 +1504,16 @@ class Trace:
             return self.merge([self.each(flow, node.args), self._entries(flow, [(item.arg, item.value) for item in node.keywords])])
         targets = self._targets(flow, node)
         if targets:
-            return self.merge([self.origin(other, value) for other, function in targets for value in other.returns.get(function, ())])
+            return self._returned(targets)
+        if isinstance(node.func, ast.Name) and found and not any(isinstance(item, Imported) for item in found) or not name:
+            targets = self._indirect(any(node in other.dynamic for other in self.flows))
+            return self.merge([self._returned(targets), self.origin(flow, node.func), self.each(flow, given)])
+        if objects := self.named("special", name):  # 建立的物件之後可能以特殊方法產生檔案位置
+            return self.merge([self._returned(objects), self._whole(flow, given)])
         copied = name in ("copy", "deepcopy", "MappingProxyType")
         state = self.each(flow, [owner, *given]) if copied else self._whole(flow, [owner, *given])
         # 不認得的標準函式庫或第三方函式可能把文字換成另一個檔名，例如解碼。
-        text = name in ("chr", "bytes", "bytearray") or library and name not in KEEPS and any(
+        text = name in ("chr", "bytes", "bytearray", "reduce", "accumulate") or library and name not in KEEPS and any(
             self.origin(flow, item) == PLAIN for item in given)
         return self._cut(state) if text and not self._keyed() else state
 
@@ -1567,6 +1629,7 @@ def _root_name(node):
     return getattr(node, "id", None)
 
 
+@functools.cache
 def fits(call, function):
     """參數個數是否符合。同名但參數對不上的函式不會是呼叫對象。"""
     args = function.args
@@ -1732,7 +1795,7 @@ class Repository:
         self.test_paths = sorted({next(directory for directory in ancestors(path)
                                        if posixpath.join(directory, "__init__.py") not in self.known)
                                   for path in self.tests()} - {""})
-        self.modules, self.matches, self.names, self.from_tests = {}, {}, {}, {}
+        self.modules, self.matches, self.names, self.from_tests, self.reached = {}, {}, {}, {}, {}
 
     def text(self, path):
         return (self.root / path).read_text(encoding="utf-8", errors="replace")
@@ -1830,6 +1893,11 @@ class Repository:
 
     def reach(self, test):
         """測試檔用到的所有檔案。回傳 {檔案: 引用它的檔案} 與無法得知範圍的原因。"""
+        if test not in self.reached:
+            self.reached[test] = self._reach(test)
+        return self.reached[test]
+
+    def _reach(self, test):
         parents, opaque, words, handed, adds, tar = {test: None}, None, set(), set(), None, False
         bases = set()
         queue = deque([(test, True)])
