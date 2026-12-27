@@ -43,6 +43,7 @@
 resolve 依租戶、渠道、帳號、環境取得可信 adapter。authorize(ctx, work, task, operation, now) 是由服務組裝端注入的現行政策與帳號授權查詢，必須回傳布林真值。模型輸出不能提供這兩個函式。寫入前另查 ENG-08 完整批准、Work、Case 所有權、資料庫能力證據、連接器身分、來源與素材。查核使用獨立讀取權限。
 
 1. 在短交易內用 operation_schedule、execution_task 與渠道 CAS 同步領取，寫入 execution_attempt。五分鐘租約到期後，仍在派送中的分項只允許查核。第二個短交易重查 fence、控制狀態、批准與能力，離開交易才呼叫渠道。
+   `register`、`load` 與領取前必須各自確認原 Work 仍屬目前 tenant 且 ID 完全相同；缺失、跨 tenant 或識別不符一律為 `SCHEDULE_CONFLICT`。此衝突在一般渠道拒絕處理前退出：不得呼叫渠道、寫入渠道結果／觀測或推進排程。若已領取後才發現衝突，只釋放該 lease 與保留既有 attempt，不建立渠道結果或新的排程狀態。
 2. submit_conditional(tenant, business_key, channel, external_ref, if_match, patch, version, now) 必須由渠道原子比對版號與套用差異，重播沿用原鍵。人工異動造成不符時回覆有證據的不可重試 NOT_APPLIED。沒有條件寫入能力即拒絕。交易逾時轉 UNKNOWN，透過原 token 或有唯一性保證的業務鍵查回。PENDING 遵守 next_check_at。只有帶證據、可重試且確定未套用的失敗才重新領取。
 3. read_channel(tenant, channel, external_ref, now) 與原 reconcile 使用 Succeeded 查回，external_reference 為原商品識別，source_revision 為目標版號。data 須含 tenant_id、account、environment、channel、content 與 observed_sales_state。上架使用 LIVE_VERIFIED，下架使用 OFFLINE_VERIFIED。只比較本次指定欄位，保留其他渠道差異。工作事件保留分項結果與證據引用，工作完成由統一彙整核對其他既有責任。
 
@@ -57,6 +58,13 @@ outbox，僅攜帶工作、任務與工作事件序號。相同分項、原單�
 缺少本版 prepare、register、run_due 與條件異動介面，舊版無可重跑的相同入口。
 下表對應測試檔位於 tests/full_v1/publication 與 tests/db/full_v1_publication。
 政策端點與渠道 SDK 使用模擬，資料庫測試走正式 migration、app_role、StoreSession 與 repository。
+
+### FV1-UI-WORKSPACE-DEV-2 原 Work 衝突保護
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與證據 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 原 Work 缺失仍進入渠道判定 | `worker._gate` 在舊 `15a63fa2` 對 `RECONCILE` 會先呼叫 connector；`schedule.current_work`、`worker._claim`、`_perform`／`_save` 現統一拒絕 | 舊基線 probe：`get_work=None` 仍接受、connector check 為 1；修正版：`SCHEDULE_CONFLICT`、connector check 為 0。缺失、跨 tenant、錯 ID 均由 17 個 guard cases 覆蓋，DISPATCH／CHECK／RECONCILE 不寫渠道結果或推進排程。 | `/tmp/fv1-publication-before-15a63fa2` 的舊基線 probe；`/tmp/fv1-publication-venv-codex2/bin/python -m pytest -q tests/full_v1/publication/test_check_guard.py`（17 passed） | 外部渠道僅 mock。 |
+| register／正常週期接續與既有授權行為 | `schedule.register`、`load` 先核原 Work，既存任務重播同樣適用；不變更批准與原操作鍵流程 | 本候選的 publication 單測維持通過；正常 PostgreSQL 週期案例待有 `ENG02_ADMIN_DATABASE_URL` 的 CI 執行。 | `/tmp/fv1-publication-venv-codex2/bin/python -m pytest -q tests/full_v1/publication`（123 passed）；`tests/db/full_v1_publication/test_periodic_publication.py`（30 skipped，VM 無隔離 PostgreSQL） | migration／rollback 與完整 CI 交由 hosted workflow；未把 skip 計為通過。 |
 
 | 情境 | 正式位置與修正 | 驗證案例 |
 | --- | --- | --- |

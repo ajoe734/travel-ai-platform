@@ -11,7 +11,7 @@ from services.execution import engine, policy
 from services.execution.worker import _validate_connector_binding
 from .channel_handoff import READ_ONLY
 from .plan import matches, next_action, observed, requested, result_state
-from .schedule import detail, event, load, summary
+from .schedule import current_work, detail, event, load, summary
 from .service import DispatchIntent, PublicationError, PublicationService, _parse_instant, _capability_reason, _scope_matches
 
 LEASE = timedelta(minutes=5)
@@ -59,7 +59,7 @@ def _authorization_task(ctx, work, task, row, now):
 
 def _gate(ctx, task, row, now, connector, action, authorize):
     plan = task["request_snapshot"]
-    work = works.get_work(ctx.conn, tenant_id=ctx.tenant, work_id=task["work_id"])
+    work = current_work(ctx, task["work_id"])
     reasons, _ = _validate_connector_binding(connector, tenant_id=ctx.tenant, task=task,
         reconcile_ctx={"bound_contract_version": plan["contract_version"]})
     if reasons or str(getattr(getattr(connector, "account", None), "tenant_id", None)) != ctx.tenant:
@@ -93,6 +93,7 @@ def _gate(ctx, task, row, now, connector, action, authorize):
                              (ctx.tenant, work["case_id"])).fetchone()
     if not owner or owner[0] != task["owner_revision"]:
         raise PublicationError("OWNER_REVISION_STALE")
+    return work
 
 
 def _claim(ctx, task_id, connector, authorize):
@@ -110,9 +111,12 @@ def _claim(ctx, task_id, connector, authorize):
     lease = dict(key, holder=str(uuid4()), now=now.isoformat(), lease_until=(now+LEASE).isoformat())
     intent = None
     try:
-        _gate(ctx, task, row, now, connector, action, authorize)
+        work = _gate(ctx, task, row, now, connector, action, authorize)
     except (PublicationError, CapabilityUnavailableError) as exc:
         reason = _capability_reason(exc.descriptor) if isinstance(exc, CapabilityUnavailableError) else str(exc)
+        if reason == "SCHEDULE_CONFLICT":
+            # 原 Work 無法確認時不可把衝突誤記為渠道拒絕或延後下一次查核。
+            raise
         if action == "DISPATCH" and row["status"] == "NOT_STARTED":
             repo.observe_publication(conn, tenant_id=tenant, publication_id=row["id"],
                 expected_revision=row["revision"], status="BLOCKED", failure_reason=reason)
@@ -120,7 +124,6 @@ def _claim(ctx, task_id, connector, authorize):
         repo.advance_schedule(conn, tenant, task_id, state, now+timedelta(seconds=plan["interval_seconds"]))
         return None
     if action == "DISPATCH":
-        work = works.get_work(conn, tenant_id=tenant, work_id=task["work_id"])
         # ENG-08 批准的是完整 ServiceVersion。重讀同一交易驗過的批准與請求綁定。
         def approved(current, parent):
             return (parent["id"] == task["work_id"] and current["revision"] == task["revision"],
@@ -204,6 +207,12 @@ def _save(ctx, claim, result):
     task, row, control, state, now = _owned(ctx, claim)
     plan, tenant, conn = task["request_snapshot"], ctx.tenant, ctx.conn
     key = dict(tenant_id=tenant, task_id=task["id"], fence_token=claim.fence)
+    if (isinstance(result, Failed) and result.code == "PUBLICATION_GUARD_REJECTED"
+            and result.message == "SCHEDULE_CONFLICT"):
+        # 領取後才發現原 Work 不存在或不相符時，只解除本次 lease。不得將其
+        # 寫成渠道結果、觀測或排程推進，否則會掩蓋資料歸屬衝突。
+        tasks.release_lease(conn, **key)
+        return
     if (claim.action == "CHECK" and isinstance(result, Failed)
             and result.code == "PUBLICATION_GUARD_REJECTED"):
         # 閘門在渠道 I/O 前拒絕，不建立渠道觀測或異常通知。
