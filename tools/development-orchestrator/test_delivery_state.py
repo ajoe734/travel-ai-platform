@@ -155,6 +155,108 @@ class DeliveryStateTests(unittest.TestCase):
         self.assertEqual(self.worker["status"], "completed")
         finalize.assert_called_once_with(self.config, self.state, self.worker, "completed")
 
+    def test_h1_suspended_approval_does_not_spawn_or_consume_under_disk_guard_and_resumes_once(self):
+        import types
+
+        root = Path(self.directory.name)
+        self.config["paths"].update({
+            "state_file": str(root / "state.json"),
+            "activity_log": str(root / "ai-activity-log.jsonl"),
+        })
+        self.config["supervisor"]["disk_guard"] = {"enabled": True, "min_free_gb": 5.0}
+        self.state["disk_guard"] = {
+            "dispatch_blocked": True,
+            "reason": "free 2.00GB < 5.00GB",
+            "usage_percent": 96.67,
+            "free_gb": 2.0,
+        }
+        approval = {"approval_id": "approval-1", "decision": "allow"}
+        low_usage = types.SimpleNamespace(total=60 * 1024 ** 3, used=58 * 1024 ** 3, free=2 * 1024 ** 3)
+        ok_usage = types.SimpleNamespace(total=60 * 1024 ** 3, used=30 * 1024 ** 3, free=30 * 1024 ** 3)
+        fake_proc = mock.Mock(pid=4321)
+
+        with (
+            mock.patch("shutil.disk_usage", return_value=low_usage),
+            mock.patch.object(supervisor, "command_exists", return_value="/usr/bin/claude"),
+            mock.patch.object(supervisor, "apply_worker_unit_env", return_value=None),
+            mock.patch.object(supervisor, "spawn_background_process", return_value=(fake_proc, None)) as spawn,
+            mock.patch.object(supervisor, "background_process_pid", return_value=4321),
+        ):
+            # Exited suspended_approval under low disk must NOT spawn or consume approval.
+            res = supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[approval], alive=False,
+            )
+            self.assertEqual(res[0], True)
+            spawn.assert_not_called()
+            self.assertEqual(self.worker["status"], "suspended_approval")
+            self.assertNotIn("last_approval_id", self.worker)
+            self.assertEqual(self.worker["deferred_action"], "approval-1")
+
+            # Direct resume_claude_worker under low disk must also refuse to spawn.
+            self.assertIsNone(supervisor.resume_claude_worker(self.config, self.worker, self.report, approval=approval))
+            spawn.assert_not_called()
+
+            # Live waiting_approval worker under low disk is NOT interrupted.
+            live_worker = dict(self.worker, run_id="live-run", status="waiting_approval", pid=9876)
+            supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, live_worker, pending=[], resolved=[approval], alive=True,
+            )
+            spawn.assert_not_called()
+            self.assertEqual(live_worker["last_approval_id"], "approval-1")
+            self.assertEqual(live_worker["status"], "running")
+
+        # Disk recovers, but task is already done -> must NOT resume.
+        self.state["disk_guard"]["dispatch_blocked"] = False
+        (root / "status.json").write_text('{"tasks": [{"id": "HELD", "status": "done"}]}', encoding="utf-8")
+        with (
+            mock.patch("shutil.disk_usage", return_value=ok_usage),
+            mock.patch.object(supervisor, "command_exists", return_value="/usr/bin/claude"),
+            mock.patch.object(supervisor, "apply_worker_unit_env", return_value=None),
+            mock.patch.object(supervisor, "spawn_background_process", return_value=(fake_proc, None)) as spawn,
+            mock.patch.object(supervisor, "background_process_pid", return_value=4321),
+        ):
+            supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[approval], alive=False,
+            )
+            spawn.assert_not_called()
+            self.assertNotIn("last_approval_id", self.worker)
+
+        # Task is active again and approval revoked -> must NOT resume.
+        (root / "status.json").write_text('{"tasks": [{"id": "HELD", "status": "in_progress"}]}', encoding="utf-8")
+        revoked = {"approval_id": "approval-1", "decision": "allow", "revoked": True}
+        with (
+            mock.patch("shutil.disk_usage", return_value=ok_usage),
+            mock.patch.object(supervisor, "command_exists", return_value="/usr/bin/claude"),
+            mock.patch.object(supervisor, "apply_worker_unit_env", return_value=None),
+            mock.patch.object(supervisor, "spawn_background_process", return_value=(fake_proc, None)) as spawn,
+            mock.patch.object(supervisor, "background_process_pid", return_value=4321),
+        ):
+            supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[revoked], alive=False,
+            )
+            spawn.assert_not_called()
+            self.assertNotIn("last_approval_id", self.worker)
+
+        # Disk recovered, valid approval, active task -> resumes EXACTLY ONCE across repeated ticks.
+        with (
+            mock.patch("shutil.disk_usage", return_value=ok_usage),
+            mock.patch.object(supervisor, "command_exists", return_value="/usr/bin/claude"),
+            mock.patch.object(supervisor, "apply_worker_unit_env", return_value=None),
+            mock.patch.object(supervisor, "spawn_background_process", return_value=(fake_proc, None)) as spawn,
+            mock.patch.object(supervisor, "background_process_pid", return_value=4321),
+        ):
+            res1 = supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[approval], alive=False,
+            )
+            res2 = supervisor.handle_worker_approval_state(
+                self.config, self.state, self.report, self.worker, pending=[], resolved=[approval], alive=False,
+            )
+            self.assertEqual(res1, (True, True))
+            self.assertEqual(res2[0], False)
+            spawn.assert_called_once()
+            self.assertEqual(self.worker["status"], "running")
+            self.assertEqual(self.worker["last_approval_id"], "approval-1")
+
 
 if __name__ == "__main__":
     unittest.main()

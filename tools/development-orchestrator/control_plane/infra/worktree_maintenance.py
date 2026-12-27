@@ -12,7 +12,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from common import config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES as ACTIVE_RUNTIME_STATUSES
@@ -435,6 +435,7 @@ def _worktree_changed_paths_for_archive(
     untracked_paths: set[str] = set()
     ordered_wt_present: list[str] = []
     ordered_cached_present: list[str] = []
+    ordered_cached_deleted_still_present: list[str] = []
     ordered_untracked: list[str] = []
     errors: list[str] = []
 
@@ -470,12 +471,22 @@ def _worktree_changed_paths_for_archive(
                 ordered_untracked.append(rel_path)
             untracked_paths.add(rel_path)
 
-    confirmed_deletions = (wt_deleted | cached_deleted) - untracked_paths - wt_present
+    # A path reported as deleted by git (e.g. `git rm --cached` of a file now
+    # covered by `.gitignore`) is only a genuine deletion when it is absent on
+    # disk. If it still exists, treat it as content that must be backed up.
+    confirmed_deletions: set[str] = set()
+    for rel_path in sorted(wt_deleted | cached_deleted):
+        if os.path.lexists(worktree / rel_path):
+            ordered_cached_deleted_still_present.append(rel_path)
+        elif rel_path not in untracked_paths and rel_path not in wt_present:
+            confirmed_deletions.add(rel_path)
+
     paths_to_copy: list[str] = []
     seen: set[str] = set()
     for candidate in (
         *ordered_wt_present,
         *(p for p in ordered_cached_present if p not in wt_deleted),
+        *ordered_cached_deleted_still_present,
         *ordered_untracked,
     ):
         if candidate in seen:
@@ -483,6 +494,75 @@ def _worktree_changed_paths_for_archive(
         seen.add(candidate)
         paths_to_copy.append(candidate)
     return paths_to_copy, confirmed_deletions, ordered_wt_present, wt_deleted, errors
+
+
+def _capture_worktree_state_fingerprint(
+    worktree: Path,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    errors: list[str] = []
+    head_res = _git_capture_bytes(worktree, ["--no-optional-locks", "rev-parse", "--verify", "HEAD"], timeout=30.0)
+    if head_res.returncode != 0:
+        errors.append("fingerprint: HEAD could not be resolved")
+    stage_res = _git_capture_bytes(worktree, ["--no-optional-locks", "ls-files", "--stage", "-z"], timeout=30.0)
+    if stage_res.returncode != 0:
+        errors.append("fingerprint: ls-files --stage -z failed")
+    status_res = _git_capture_bytes(
+        worktree,
+        ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        timeout=30.0,
+    )
+    if status_res.returncode != 0:
+        errors.append("fingerprint: status --porcelain=v1 -z failed")
+    paths_to_copy, confirmed_deletions, wt_present, wt_deleted, path_errors = _worktree_changed_paths_for_archive(worktree)
+    errors.extend(path_errors)
+    if errors:
+        return None, errors
+    return (
+        {
+            "head": head_res.stdout.strip(),
+            "stage": stage_res.stdout,
+            "status": status_res.stdout,
+            "paths_to_copy": set(paths_to_copy),
+            "confirmed_deletions": set(confirmed_deletions),
+            "wt_present": set(wt_present),
+            "wt_deleted": set(wt_deleted),
+        },
+        [],
+    )
+
+
+def _verify_archived_files_match_worktree(
+    worktree: Path,
+    archive_dir: Path,
+    manifest: dict[str, Any],
+    paths_to_copy: Iterable[str] | set[str],
+    confirmed_deletions: set[str],
+) -> list[str]:
+    copied_entries = {
+        str(item.get("path") or ""): item
+        for item in (manifest.get("copied_files") or [])
+        if isinstance(item, dict)
+    }
+    missing_from_manifest = sorted(set(paths_to_copy) - set(copied_entries))
+    if missing_from_manifest:
+        return [f"archive verification failed: missing copied entries {missing_from_manifest[:5]}"]
+    files_root = archive_dir / "files"
+    for rel_path, item in copied_entries.items():
+        kind = item.get("kind")
+        src = worktree / rel_path
+        if kind == "symlink":
+            if not src.is_symlink() or item.get("target") != os.readlink(src):
+                return [f"archive verification failed: copied symlink mismatch for {rel_path}"]
+        elif kind == "file":
+            dst = files_root / rel_path
+            if not dst.is_file() or not src.is_file() or _sha256_file(src) != _sha256_file(dst):
+                return [f"archive verification failed: copied file mismatch for {rel_path}"]
+        else:
+            return [f"archive verification failed: unknown archived entry kind {kind!r} for {rel_path}"]
+    for rel_path in sorted(confirmed_deletions):
+        if os.path.lexists(worktree / rel_path):
+            return [f"archive verification failed: path marked deleted still exists for {rel_path}"]
+    return []
 
 
 def _sha256_file(path: Path) -> str:
@@ -496,6 +576,10 @@ def _verify_dirty_worktree_archive(
     manifest: dict[str, Any],
     wt_present: list[str],
     wt_deleted: set[str],
+    *,
+    initial_fingerprint: dict[str, Any] | None = None,
+    paths_to_copy: list[str] | set[str] = (),
+    confirmed_deletions: set[str] = frozenset(),
 ) -> list[str]:
     """Verify archived patches reproduce exact index and working-tree bytes."""
     verify_warnings: list[str] = []
@@ -604,18 +688,22 @@ def _verify_dirty_worktree_archive(
                 if os.path.lexists(verify_repo / rel_path):
                     return [f"archive verification failed: deleted path still present for {rel_path}"]
 
-        files_root = archive_dir / "files"
-        for item in manifest.get("copied_files") or []:
-            rel_path = str(item.get("path") or "")
-            kind = item.get("kind")
-            src = worktree / rel_path
-            if kind == "symlink":
-                if not src.is_symlink() or item.get("target") != os.readlink(src):
-                    return [f"archive verification failed: copied symlink mismatch for {rel_path}"]
-            elif kind == "file":
-                dst = files_root / rel_path
-                if not dst.is_file() or not src.is_file() or _sha256_file(src) != _sha256_file(dst):
-                    return [f"archive verification failed: copied file mismatch for {rel_path}"]
+        file_errors = _verify_archived_files_match_worktree(
+            worktree,
+            archive_dir,
+            manifest,
+            paths_to_copy,
+            set(confirmed_deletions),
+        )
+        if file_errors:
+            return file_errors
+
+        if initial_fingerprint is not None:
+            current_fp, fp_errors = _capture_worktree_state_fingerprint(worktree)
+            if fp_errors or current_fp is None:
+                return [f"archive verification failed: post-copy re-scan failed: {' | '.join(fp_errors[:2])}"]
+            if current_fp != initial_fingerprint:
+                return ["archive verification failed: worktree changed during archive"]
     except Exception as exc:
         verify_warnings.append(f"archive verification exception: {type(exc).__name__}: {exc}"[:240])
     finally:
@@ -623,13 +711,16 @@ def _verify_dirty_worktree_archive(
     return verify_warnings
 
 
-def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[Path | None, list[str]]:
+def _archive_dirty_worktree(
+    worktree: Path,
+    settings: dict[str, Any],
+) -> tuple[Path | None, list[str], dict[str, Any] | None]:
     warnings: list[str] = []
     archive_root = _worktree_archive_root(settings)
     try:
         archive_root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        return None, [f"archive root unavailable: {exc}"]
+        return None, [f"archive root unavailable: {exc}"], None
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", worktree.name).strip("-") or "worktree"
@@ -637,9 +728,14 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
     try:
         archive_dir.mkdir(parents=True, exist_ok=False)
     except OSError as exc:
-        return None, [f"archive directory unavailable: {exc}"]
+        return None, [f"archive directory unavailable: {exc}"], None
 
     try:
+        initial_fingerprint, fp_errors = _capture_worktree_state_fingerprint(worktree)
+        if fp_errors or initial_fingerprint is None:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+            return None, fp_errors or ["failed to fingerprint worktree"], None
+
         snapshots = (
             (["-c", "core.quotePath=false", "status", "--short", "--branch", "--untracked-files=all"], "git-status.txt", False),
             (["diff", "--binary", "--full-index"], "git-diff.patch", True),
@@ -735,7 +831,18 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
                 warnings.append("dirty worktree had uncaptured changes")
 
         if not warnings:
-            warnings.extend(_verify_dirty_worktree_archive(worktree, archive_dir, manifest, wt_present, wt_deleted))
+            warnings.extend(
+                _verify_dirty_worktree_archive(
+                    worktree,
+                    archive_dir,
+                    manifest,
+                    wt_present,
+                    wt_deleted,
+                    initial_fingerprint=initial_fingerprint,
+                    paths_to_copy=paths_to_copy,
+                    confirmed_deletions=confirmed_deletions,
+                )
+            )
 
         manifest["copied_bytes"] = copied_bytes
         manifest["warnings"] = warnings
@@ -748,11 +855,16 @@ def _archive_dirty_worktree(worktree: Path, settings: dict[str, Any]) -> tuple[P
             warnings.append(f"manifest.json: {exc}")
         if warnings:
             shutil.rmtree(archive_dir, ignore_errors=True)
-            return None, warnings
-        return archive_dir, warnings
+            return None, warnings, None
+        return archive_dir, warnings, {
+            "fingerprint": initial_fingerprint,
+            "manifest": manifest,
+            "paths_to_copy": set(paths_to_copy),
+            "confirmed_deletions": set(confirmed_deletions),
+        }
     except Exception as exc:
         shutil.rmtree(archive_dir, ignore_errors=True)
-        return None, [f"archive exception: {type(exc).__name__}: {exc}"[:240]]
+        return None, [f"archive exception: {type(exc).__name__}: {exc}"[:240]], None
 
 
 def _cleanup_registered_worktree(
@@ -761,6 +873,7 @@ def _cleanup_registered_worktree(
     settings: dict[str, Any],
     *,
     raw_path: str = "",
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     status = _git_capture_bytes(worktree, ["status", "--porcelain", "--untracked-files=all"], timeout=30.0)
     if status.returncode != 0:
@@ -772,9 +885,10 @@ def _cleanup_registered_worktree(
     allow_unarchived_force = bool(settings.get("remove_dirty_worktrees", False))
     allow_force_after_archive = bool(settings.get("force_remove_dirty_worktrees_after_archive", True))
     archive_dir: Path | None = None
+    archive_snapshot: dict[str, Any] | None = None
     warnings: list[str] = []
     if dirty and should_archive:
-        archive_dir, warnings = _archive_dirty_worktree(worktree, settings)
+        archive_dir, warnings, archive_snapshot = _archive_dirty_worktree(worktree, settings)
 
     archive_complete = archive_dir is not None and not warnings
     if dirty and should_archive and not archive_complete and not allow_unarchived_force:
@@ -785,6 +899,31 @@ def _cleanup_registered_worktree(
             "warning": None,
             "error": f"dirty worktree preserved because archive failed: {detail}"[:240],
         }
+
+    # Fresh open-task reference check immediately before removing the worktree.
+    if config is not None:
+        fresh_open_texts, board_err = _load_open_task_texts(config)
+        if board_err is not None or fresh_open_texts is None:
+            if archive_dir is not None:
+                shutil.rmtree(archive_dir, ignore_errors=True)
+            return {
+                "removed": False,
+                "archived": None,
+                "skipped": True,
+                "warning": f"skipped worktree: {board_err or 'unreadable status_file'}",
+                "error": None,
+            }
+        candidates = _worktree_reference_candidates(worktree, repo_root, raw_path)
+        if any(path_referenced_in_text(text, cand) for text in fresh_open_texts for cand in candidates):
+            if archive_dir is not None:
+                shutil.rmtree(archive_dir, ignore_errors=True)
+            return {
+                "removed": False,
+                "archived": None,
+                "skipped": True,
+                "warning": "skipped open-task-referenced worktree",
+                "error": None,
+            }
 
     # Fresh in-use check immediately before removing the worktree.
     if _worktree_in_use(worktree, raw_path, process_texts=None):
@@ -797,6 +936,33 @@ def _cleanup_registered_worktree(
             "warning": "skipped in-use worktree",
             "error": None,
         }
+
+    # Final pre-removal integrity re-check against the verified archive snapshot.
+    if archive_dir is not None and archive_snapshot is not None:
+        current_fp, fp_errors = _capture_worktree_state_fingerprint(worktree)
+        if fp_errors or current_fp is None or current_fp != archive_snapshot["fingerprint"]:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": "dirty worktree changed before removal; preserved original",
+            }
+        mismatch = _verify_archived_files_match_worktree(
+            worktree,
+            archive_dir,
+            archive_snapshot["manifest"],
+            archive_snapshot["paths_to_copy"],
+            archive_snapshot["confirmed_deletions"],
+        )
+        if mismatch:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+            return {
+                "removed": False,
+                "archived": None,
+                "warning": None,
+                "error": f"dirty worktree changed before removal: {mismatch[0]}"[:240],
+            }
 
     command = ["worktree", "remove"]
     force_remove = allow_unarchived_force or (
@@ -827,6 +993,28 @@ def _cleanup_registered_worktree(
 
 
 SESSION_CLAIM_FILENAME = ".orchestrator-session"
+
+
+def _worktree_reference_candidates(path: Path, repo_root: Path, raw_path: str = "") -> set[str]:
+    candidates = {str(path)}
+    if raw_path:
+        candidates.add(raw_path)
+    roots = {repo_root}
+    try:
+        roots.add(repo_root.resolve())
+    except OSError:
+        pass
+    for item in [path, *([Path(raw_path)] if raw_path else [])]:
+        for base in roots:
+            try:
+                rel = item.relative_to(base)
+            except ValueError:
+                continue
+            rel_posix = rel.as_posix()
+            if rel_posix and rel_posix != ".":
+                candidates.add(rel_posix)
+                candidates.add(f"./{rel_posix}")
+    return candidates
 
 
 def _protected_worktree(
@@ -887,9 +1075,7 @@ def _protected_worktree(
     if any(_path_is_within(path, sroot) for sroot in active_scratch_roots):
         return "active worker scratch run"
     if open_texts:
-        candidates = {str(path)}
-        if raw_path:
-            candidates.add(raw_path)
+        candidates = _worktree_reference_candidates(path, repo_root, raw_path)
         if any(path_referenced_in_text(text, cand) for text in open_texts for cand in candidates):
             return "open task reference"
     if process_texts is not None and _worktree_in_use(path, raw_path, process_texts=process_texts):
@@ -1016,7 +1202,9 @@ def _cleanup_registered_worker_worktrees(
             skipped += 1
             continue
         try:
-            outcome = _cleanup_registered_worktree(repo_root, path, cleanup_settings, raw_path=raw_path)
+            outcome = _cleanup_registered_worktree(
+                repo_root, path, cleanup_settings, raw_path=raw_path, config=config
+            )
         except Exception as exc:
             failed += 1
             if len(errors) < 10:

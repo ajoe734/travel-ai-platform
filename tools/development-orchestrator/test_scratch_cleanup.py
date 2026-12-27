@@ -804,6 +804,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         run_dir, state = self._ended_run()
         case_dir = self._make_pytest_case_dir(run_dir, "test_unreadable_candidate_neve", case_num=4)
         self._init_fixture_repo(case_dir / "repo")
+        scratch.write_pytest_fixture_git_provenance(case_dir.parent)
         sibling = run_dir / "claude-123"
         sibling.mkdir()
         (sibling / "notes.txt").write_text("x", encoding="utf-8")
@@ -817,8 +818,14 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         self.assertEqual(self.archived(), [])
 
     def test_real_pytest_subprocess_fixture_repo_is_removed_after_short_retention(self) -> None:
+        import shutil
+
         run_dir, state = self._ended_run("real-pytest-worker")
-        test_file = self.repo.parent / "test_fixture_gen.py"
+        repo_conftest = Path(__file__).resolve().parents[2] / "tests" / "conftest.py"
+        suite_dir = self.repo.parent / "isolated_suite" / "tests"
+        suite_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo_conftest, suite_dir / "conftest.py")
+        test_file = suite_dir / "test_fixture_gen.py"
         test_file.write_text(
             "import subprocess\n"
             "def test_unreadable_candidate_never_falls_back_to_tool_tree(tmp_path):\n"
@@ -852,6 +859,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         )
         old_run = case_dir.parent
         self._init_fixture_repo(case_dir / "repo")
+        scratch.write_pytest_fixture_git_provenance(old_run)
         for number in (2, 3):
             self.entry(f"{pytest_base}/pytest-{number}")
         latest_run = self.root / pytest_base / "pytest-4"
@@ -1381,6 +1389,7 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                 run_dir, state = self._ended_run(f"fixture-in-use-{int(apply_flag)}")
                 case_dir = self._make_pytest_case_dir(run_dir, "test_live", case_num=0)
                 fixture_repo = self._init_fixture_repo(case_dir / "repo")
+                scratch.write_pytest_fixture_git_provenance(case_dir.parent)
                 child_holder: list[subprocess.Popen] = []
                 proc_dir = self.repo.parent / f"proc-live-{int(apply_flag)}"
                 proc_dir.mkdir(exist_ok=True)
@@ -1589,6 +1598,277 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
                 self.assertFalse(any("pytest_fixture_git" in item for item in sw.entries), sw.entries)
                 self.assertTrue((repo / "seed.txt").exists())
         scratch.Sweep._remove(run_dir)
+
+    def test_a1_post_pytest_commit_survives_before_and_after_worker_end_and_prune(self) -> None:
+        from datetime import datetime, timezone
+        from control_plane.infra.runtime_repo import prune_worker_records
+
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_args = [
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            str(repo_root / "tests" / "full_v1" / "acceptance" / "test_candidate_refresh_collect.py")
+            + "::test_collect_builds_72_row_receipts_and_keeps_external_pending_strict",
+        ]
+
+        # Positive control: unmodified 72-row pytest run is cleaned at +7h.
+        pos_run, pos_state = self._ended_run("a1-positive-72")
+        pos_env = {**os.environ, "TMPDIR": str(pos_run), "TMP": str(pos_run), "TEMP": str(pos_run)}
+        pos_env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=pos_env, cwd=str(repo_root), capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("1 passed", proc.stdout)
+        self.offset = 7 * 3600.0
+        pos_preview = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=pos_state, apply=False, proc=self.proc,
+        )
+        pos_preview_rep = pos_preview.run()
+        self.assertEqual((pos_preview_rep["removed"], pos_preview_rep["archived"]), (1, 0), pos_preview_rep)
+        self.assertEqual(pos_preview.entries[0].get("pytest_fixture_git"), 1, pos_preview.entries)
+        pos_apply = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=pos_state, apply=True, proc=self.proc,
+        )
+        pos_apply_rep = pos_apply.run()
+        self.assertEqual((pos_apply_rep["removed"], pos_apply_rep["archived"]), (1, 0), pos_apply_rep)
+        self.assertFalse(pos_run.exists())
+
+        # Sub-case 1: manual commit using repo's test@example.invalid BEFORE finished_at is recorded.
+        run1, state1 = self._ended_run("a1-commit-before-end")
+        env1 = {**os.environ, "TMPDIR": str(run1), "TMP": str(run1), "TEMP": str(run1)}
+        env1.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=env1, cwd=str(repo_root), capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        pytest_of1 = run1 / f"pytest-of-{getpass.getuser()}" / "pytest-0"
+        repo1 = next(pytest_of1.glob("*/repo"))
+        (repo1 / "only-copy.md").write_text("manual outcome before finished_at\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo1), "add", "only-copy.md"], check=True)
+        subprocess.run(["git", "-C", str(repo1), "commit", "-q", "-m", "manual"], check=True)
+        state1["workers"]["a1-commit-before-end"]["finished_at"] = (
+            datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+        for apply_flag in (False, True):
+            with self.subTest(case="before_finished_at", apply=apply_flag):
+                self.offset = 7 * 3600.0
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=state1, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, rep)
+                self.assertFalse(any("pytest_fixture_git" in item for item in sw.entries), sw.entries)
+                self.assertTrue((repo1 / "only-copy.md").exists())
+        arc_rep = self.sweep(hours=100, state=state1, apply=True)
+        self.assertEqual((arc_rep["removed"], arc_rep["archived"]), (1, 1), arc_rep)
+        rel1 = f"{run1.name}/pytest-of-{getpass.getuser()}/pytest-0/{repo1.parent.name}/repo/only-copy.md"
+        self.assertTrue(
+            any(
+                rel1 in set(tar.getnames())
+                for arc in self.archived()
+                for tar in [tarfile.open(arc, "r:gz")]
+            ),
+            f"missing {rel1} in {self.archived()}",
+        )
+
+        # Sub-case 2: completed_at recorded, wait 1.2s, manual commit, prune_worker_records clears worker.
+        run2, state2 = self._ended_run("a1-commit-after-prune")
+        env2 = {**os.environ, "TMPDIR": str(run2), "TMP": str(run2), "TEMP": str(run2)}
+        env2.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=env2, cwd=str(repo_root), capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        pytest_of2 = run2 / f"pytest-of-{getpass.getuser()}" / "pytest-0"
+        repo2 = next(pytest_of2.glob("*/repo"))
+        state2["workers"]["a1-commit-after-prune"]["completed_at"] = (
+            datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+        time.sleep(1.2)
+        (repo2 / "only-copy.md").write_text("manual outcome after completed_at\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo2), "add", "only-copy.md"], check=True)
+        subprocess.run(["git", "-C", str(repo2), "commit", "-q", "-m", "manual"], check=True)
+        prune_worker_records(state2)
+        self.assertEqual(state2["workers"], {})
+        for apply_flag in (False, True):
+            with self.subTest(case="after_prune", apply=apply_flag):
+                self.offset = 7 * 3600.0
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=state2, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, rep)
+                self.assertFalse(any("pytest_fixture_git" in item for item in sw.entries), sw.entries)
+                self.assertTrue((repo2 / "only-copy.md").exists())
+        scratch.Sweep._remove(run2)
+
+        # Negative control: clean synthetic repo with test@example.invalid without attestation is kept.
+        run3, state3 = self._ended_run("a1-unattested-clean")
+        case3 = self._make_pytest_case_dir(run3, "test_unattested_clean", case_num=0)
+        self._init_fixture_repo(case3 / "repo", commit=True, untracked=False)
+        self.offset = 7 * 3600.0
+        sw3 = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=state3, apply=False, proc=self.proc,
+        )
+        rep3 = sw3.run()
+        self.assertEqual((rep3["removed"], rep3["archived"]), (0, 0), rep3)
+        self.assertEqual(rep3["kept"], {"unsaved_git": 1}, rep3)
+        scratch.Sweep._remove(run3)
+
+    def test_a2_mixed_voice_evidence_batch_with_staged_dirty_repo_is_reclaimed_when_attested(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_args = [
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            str(repo_root / "tests" / "voice_evidence_test.py"),
+            "-k", "test_unreadable_candidate_never_falls_back_to_tool_tree or test_report_separates_candidate_and_tool_versions",
+        ]
+        run_dir, state = self._ended_run("a2-voice-batch")
+        env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+        env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("8 passed", proc.stdout)
+
+        pytest_0 = run_dir / f"pytest-of-{getpass.getuser()}" / "pytest-0"
+        prov_path = pytest_0 / ".pytest-fixture-git-provenance.json"
+        self.assertTrue(prov_path.is_file(), f"missing provenance manifest at {prov_path}")
+        prov_text = prov_path.read_text(encoding="utf-8")
+        prov = json.loads(prov_text)
+        self.assertEqual(len(prov.get("repos") or {}), 8, prov)
+        self.assertNotIn("engine-pin", prov_text)
+
+        self.offset = 7 * 3600.0
+        preview = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=state, apply=False, proc=self.proc,
+        )
+        preview_rep = preview.run()
+        self.assertEqual((preview_rep["removed"], preview_rep["archived"]), (1, 0), preview_rep)
+        self.assertEqual(preview.entries[0].get("pytest_fixture_git"), 8, preview.entries)
+        apply_sw = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo, state=state, apply=True, proc=self.proc,
+        )
+        apply_rep = apply_sw.run()
+        self.assertEqual((apply_rep["removed"], apply_rep["archived"]), (1, 0), apply_rep)
+        self.assertFalse(run_dir.exists())
+
+        # Negative control: post-exit mutation inside the intentionally staged repo keeps whole batch.
+        mut_run, mut_state = self._ended_run("a2-voice-batch-mutated")
+        mut_env = {**os.environ, "TMPDIR": str(mut_run), "TMP": str(mut_run), "TEMP": str(mut_run)}
+        mut_env.pop("PYTEST_DEBUG_TEMPROOT", None)
+        proc = subprocess.run(pytest_args, env=mut_env, cwd=str(repo_root), capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        staged_repo = next(
+            (mut_run / f"pytest-of-{getpass.getuser()}" / "pytest-0").glob("test_report_separates_candidat*/repo")
+        )
+        (staged_repo / "late-draft.txt").write_text("unsaved after pytest\n", encoding="utf-8")
+        for apply_flag in (False, True):
+            with self.subTest(apply=apply_flag):
+                self.offset = 7 * 3600.0
+                sw = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=mut_state, apply=apply_flag, proc=self.proc,
+                )
+                rep = sw.run()
+                self.assertEqual((rep["removed"], rep["archived"]), (0, 0), rep)
+                self.assertEqual(rep["kept"], {"unsaved_git": 1}, rep)
+                self.assertTrue((staged_repo / "late-draft.txt").exists())
+        scratch.Sweep._remove(mut_run)
+
+    def test_d2_cli_revalidates_board_state_and_leases_before_second_entry_removal(self) -> None:
+        scenarios = ("new_open_task_card", "new_active_worker_state", "unreadable_board_mid_sweep")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                work = self.repo.parent / f"d2-{scenario}"
+                work.mkdir(parents=True, exist_ok=True)
+                sc_root = work / "scratch"
+                sc_root.mkdir()
+                sc_archives = work / "archives"
+                sc_report = work / "report"
+                sc_state = work / "state.json"
+                sc_status = work / "status.json"
+
+                first = sc_root / "old-first"
+                first.mkdir()
+                (first / "tmp.txt").write_text("old", encoding="utf-8")
+                os.utime(first, (1, 1))
+
+                run_id = f"d2-worker-{scenario}"
+                fixture_run = scratch.run_scratch_dir(sc_root, run_id)
+                case_dir = self._make_pytest_case_dir(fixture_run, "test_d2_case", case_num=0)
+                fixture_repo = self._init_fixture_repo(case_dir / "repo", commit=True, untracked=False)
+                if hasattr(scratch, "write_pytest_fixture_git_provenance"):
+                    scratch.write_pytest_fixture_git_provenance(case_dir.parent)
+
+                sc_state.write_text(
+                    json.dumps({"workers": {run_id: {"status": "completed"}}}),
+                    encoding="utf-8",
+                )
+                sc_status.write_text(json.dumps({"tasks": []}), encoding="utf-8")
+                settings = scratch.scratch_cleanup_settings({
+                    "supervisor": {
+                        "scratch_cleanup": {
+                            "root": str(sc_root),
+                            "archive_root": str(sc_archives),
+                            "archive_min_free_gb": 0,
+                        }
+                    }
+                })
+                hook_code = (
+                    "import json, pathlib, runpy, sys, time\n"
+                    "sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parents[1]))\n"
+                    "from control_plane.infra import scratch_cleanup as sc\n"
+                    "scenario = sys.argv[2]\n"
+                    "status_file = pathlib.Path(sys.argv[3])\n"
+                    "state_file = pathlib.Path(sys.argv[4])\n"
+                    "target_ref = sys.argv[5]\n"
+                    "run_id = sys.argv[6]\n"
+                    "real_time = time.time\n"
+                    "sc.time.time = lambda: real_time() + 30 * 3600.0\n"
+                    "real_append = sc.append_sweep_log\n"
+                    "fired = [False]\n"
+                    "def wrapped_append(report_dir, entry):\n"
+                    "    real_append(report_dir, entry)\n"
+                    "    if not fired[0] and entry.get('name') == 'old-first':\n"
+                    "        fired[0] = True\n"
+                    "        if scenario == 'new_open_task_card':\n"
+                    "            status_file.write_text(json.dumps({'tasks': [{'id': 'D2-NEW', 'status': 'in_progress', 'next': f'Keep {target_ref}'}]}), encoding='utf-8')\n"
+                    "        elif scenario == 'new_active_worker_state':\n"
+                    "            state_file.write_text(json.dumps({'workers': {run_id: {'status': 'running'}}}), encoding='utf-8')\n"
+                    "        elif scenario == 'unreadable_board_mid_sweep':\n"
+                    "            status_file.write_text('{corrupted', encoding='utf-8')\n"
+                    "sc.append_sweep_log = wrapped_append\n"
+                    "sys.argv = [sys.argv[1], *sys.argv[7:]]\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+                )
+                result = subprocess.run(
+                    [
+                        sys.executable, "-c", hook_code,
+                        str(scratch.LAUNCHER), scenario, str(sc_status), str(sc_state),
+                        str(fixture_repo / "seed.txt"), run_id,
+                        "--settings", json.dumps(settings),
+                        "--repo-root", str(self.repo),
+                        "--state-file", str(sc_state),
+                        "--status-file", str(sc_status),
+                        "--report-dir", str(sc_report),
+                        "--apply",
+                    ],
+                    cwd=Path(scratch.__file__).parents[2],
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                report = json.loads((sc_report / "last-report.json").read_text(encoding="utf-8"))
+                self.assertEqual((report["removed"], report["archived"]), (1, 0), report)
+                self.assertFalse(first.exists())
+                self.assertTrue((fixture_repo / "seed.txt").exists(), f"{scenario}: {report}")
+                if scenario == "new_open_task_card":
+                    self.assertEqual(report["kept"].get("open_task"), 1, report)
+                elif scenario == "new_active_worker_state":
+                    self.assertEqual(report["kept"].get("active_run"), 1, report)
+                elif scenario == "unreadable_board_mid_sweep":
+                    self.assertTrue(report["kept"].get("open_task_unreadable"), report)
 
 
 if __name__ == "__main__":

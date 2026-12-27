@@ -49,6 +49,8 @@ from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 
 RUN_DIR_PREFIX = "orch-"
 RUN_DIR_PATTERN = re.compile(r"orch-[0-9a-f]{10}")
+PYTEST_PROVENANCE_FILENAME = ".pytest-fixture-git-provenance.json"
+PYTEST_PROVENANCE_VERSION = 1
 
 # Owned by something else: the desktop, the login session, an agent CLI's live
 # session store, or the worktree maintenance in this package.
@@ -442,6 +444,236 @@ class _PytestRepoContext:
     case_link: Path
 
 
+def _clean_git_env_for_proof(ceiling: Path | None = None) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        }
+    }
+    if ceiling is not None:
+        env["GIT_CEILING_DIRECTORIES"] = str(ceiling)
+    return env
+
+
+def _git_dir_only_owned_non_symlinks(git_dir: Path, uid: int) -> bool:
+    pending = [git_dir]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                for child in it:
+                    info = child.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode) or info.st_uid != uid:
+                        return False
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(Path(child.path))
+        except OSError:
+            return False
+    return True
+
+
+def _pytest_worktree_digest(checkout: Path, git_dir: Path, uid: int) -> str | None:
+    entries: list[tuple[bytes, Path, os.stat_result]] = []
+    pending = [checkout]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                for child in it:
+                    child_path = Path(child.path)
+                    if child_path == git_dir:
+                        continue
+                    info = child.stat(follow_symlinks=False)
+                    if info.st_uid != uid:
+                        return None
+                    rel_posix = child_path.relative_to(checkout).as_posix()
+                    entries.append((os.fsencode(rel_posix), child_path, info))
+                    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                        pending.append(child_path)
+        except OSError:
+            return None
+    entries.sort(key=lambda item: item[0])
+    hasher = hashlib.sha256()
+    for rel_bytes, path, info in entries:
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISREG(info.st_mode):
+            try:
+                with path.open("rb") as handle:
+                    file_digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            except OSError:
+                return None
+            hasher.update(
+                b"F\0" + rel_bytes + b"\0"
+                + f"{mode:o}:{info.st_size}".encode("ascii") + b"\0"
+                + file_digest.encode("ascii") + b"\0"
+            )
+        elif stat.S_ISDIR(info.st_mode):
+            hasher.update(b"D\0" + rel_bytes + b"\0" + f"{mode:o}".encode("ascii") + b"\0")
+        elif stat.S_ISLNK(info.st_mode):
+            try:
+                target_digest = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+            except OSError:
+                return None
+            hasher.update(b"L\0" + rel_bytes + b"\0" + target_digest.encode("ascii") + b"\0")
+        elif stat.S_ISFIFO(info.st_mode):
+            hasher.update(b"P\0" + rel_bytes + b"\0" + f"{mode:o}".encode("ascii") + b"\0")
+        else:
+            return None
+    return hasher.hexdigest()
+
+
+def compute_pytest_git_repo_proof(
+    checkout: Path,
+    git_dir: Path,
+    *,
+    uid: int | None = None,
+) -> dict[str, Any] | None:
+    """Compute exact content/state attestation for one pytest-created git repo."""
+    owner_uid = os.getuid() if uid is None else uid
+    try:
+        checkout_st = checkout.lstat()
+        git_st = git_dir.lstat()
+        if (
+            stat.S_ISLNK(checkout_st.st_mode)
+            or not stat.S_ISDIR(checkout_st.st_mode)
+            or checkout_st.st_uid != owner_uid
+            or stat.S_ISLNK(git_st.st_mode)
+            or not stat.S_ISDIR(git_st.st_mode)
+            or git_st.st_uid != owner_uid
+        ):
+            return None
+        if os.path.lexists(git_dir / "commondir"):
+            return None
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file() or head_file.is_symlink():
+            return None
+        head_bytes = head_file.read_bytes()
+    except OSError:
+        return None
+    if not _git_dir_only_owned_non_symlinks(git_dir, owner_uid):
+        return None
+    env = _clean_git_env_for_proof(ceiling=checkout.parent)
+    try:
+        head_res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(checkout), "rev-parse", "--verify", "--quiet", "HEAD"],
+            capture_output=True, check=False, timeout=30, env=env,
+        )
+        refs_res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(checkout),
+             "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)"],
+            capture_output=True, check=False, timeout=30, env=env,
+        )
+        objects_res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(checkout),
+             "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+            capture_output=True, check=False, timeout=30, env=env,
+        )
+        index_res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(checkout), "ls-files", "--stage", "-z"],
+            capture_output=True, check=False, timeout=30, env=env,
+        )
+        status_res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(checkout),
+             "-c", "core.excludesFile=/dev/null",
+             "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"],
+            capture_output=True, check=False, timeout=30, env=env,
+        )
+        config_res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(checkout), "config", "--local", "--list", "--null"],
+            capture_output=True, check=False, timeout=30, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if any(r.returncode != 0 for r in (refs_res, objects_res, index_res, status_res, config_res)):
+        return None
+    if head_res.returncode == 0:
+        head_sha: str | None = head_res.stdout.strip().decode("ascii", errors="strict")
+    elif head_res.returncode == 1:
+        head_sha = None
+    else:
+        return None
+    wt_digest = _pytest_worktree_digest(checkout, git_dir, owner_uid)
+    if wt_digest is None:
+        return None
+    return {
+        "checkout_dev": checkout_st.st_dev,
+        "checkout_ino": checkout_st.st_ino,
+        "git_dir_dev": git_st.st_dev,
+        "git_dir_ino": git_st.st_ino,
+        "head_sha": head_sha,
+        "refs_digest": hashlib.sha256(head_bytes + b"\0" + refs_res.stdout).hexdigest(),
+        "objects_digest": hashlib.sha256(objects_res.stdout).hexdigest(),
+        "index_digest": hashlib.sha256(index_res.stdout).hexdigest(),
+        "status_digest": hashlib.sha256(status_res.stdout).hexdigest(),
+        "git_config_digest": hashlib.sha256(config_res.stdout).hexdigest(),
+        "worktree_digest": wt_digest,
+    }
+
+
+def write_pytest_fixture_git_provenance(basetemp: Path, *, uid: int | None = None) -> Path | None:
+    """Write `.pytest-fixture-git-provenance.json` for repos under `basetemp`."""
+    owner_uid = os.getuid() if uid is None else uid
+    basetemp_st = basetemp.lstat()
+    repos: dict[str, dict[str, Any]] = {}
+    pending = [basetemp]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as it:
+                for child in it:
+                    child_path = Path(child.path)
+                    info = child.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode) or info.st_uid != owner_uid:
+                        continue
+                    if child.name == ".git":
+                        if not stat.S_ISDIR(info.st_mode):
+                            continue
+                        checkout = child_path.parent
+                        proof = compute_pytest_git_repo_proof(checkout, child_path, uid=owner_uid)
+                        if proof is not None:
+                            rel_key = checkout.relative_to(basetemp).as_posix()
+                            repos[rel_key] = proof
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(child_path)
+        except OSError:
+            continue
+    if not repos:
+        return None
+    manifest = {
+        "version": PYTEST_PROVENANCE_VERSION,
+        "uid": owner_uid,
+        "basetemp_dev": basetemp_st.st_dev,
+        "basetemp_ino": basetemp_st.st_ino,
+        "recorded_at_ns": time.time_ns(),
+        "repos": dict(sorted(repos.items())),
+    }
+    target = basetemp / PYTEST_PROVENANCE_FILENAME
+    payload = json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".pytest-prov-", dir=str(basetemp))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except OSError:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
 class Sweep:
     def __init__(
         self,
@@ -449,6 +681,8 @@ class Sweep:
         *,
         repo_root: Path,
         state: dict[str, Any],
+        state_file: Path | None = None,
+        status_file: Path | None = None,
         documents: Iterable[str] = (),
         open_documents: Iterable[str] = (),
         apply: bool = False,
@@ -456,8 +690,11 @@ class Sweep:
         record: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.settings = settings
-        self.root = Path(settings["root"]).resolve()
+        self._raw_root = Path(settings["root"])
+        self.root = self._raw_root.resolve()
         self.repo_root = repo_root
+        self.state_file = Path(state_file) if state_file is not None else None
+        self.status_file = Path(status_file) if status_file is not None else None
         self.apply = apply
         self.proc = proc
         self.record = record
@@ -473,34 +710,13 @@ class Sweep:
             if isinstance(worker, dict)
             and str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES
         }
-        self.ended_run_end_ns: dict[str, int] = {}
-        for run_id, worker in (state.get("workers") or {}).items():
-            if not isinstance(worker, dict):
-                continue
-            if str(worker.get("status") or "").strip().lower() in ACTIVE_WORKER_STATUSES:
-                continue
-            end_dt = None
-            for field in ("finished_at", "completed_at", "ended_at", "last_event_at"):
-                raw_ts = worker.get(field)
-                if raw_ts:
-                    parsed = parse_iso_utc(str(raw_ts))
-                    if parsed is not None:
-                        end_dt = parsed
-                        break
-            if end_dt is None:
-                continue
-            # +1s tolerance for second-level ISO-8601 truncation.
-            end_ns = int(end_dt.timestamp() * 1_000_000_000) + 1_000_000_000
-            run_name = run_scratch_dir(self.root, run_id).name
-            prev_ns = self.ended_run_end_ns.get(run_name)
-            if prev_ns is None or end_ns > prev_ns:
-                self.ended_run_end_ns[run_name] = end_ns
         self._busy: tuple[float, str] = (float("-inf"), "")
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
         self.archive_space_shortages: list[dict[str, Any]] = []
         self._repo_identity_cache: tuple[set[str] | None, Path | None] | None = None
+        self._pytest_provenance_cache: dict[Path, dict[str, Any] | None] = {}
         self.removed = 0
         self.bytes = 0
         self.archived = 0
@@ -514,7 +730,88 @@ class Sweep:
         Looks for the known name instead of parsing names out of the text: the
         board is written in Chinese, where "。" or "（" follows a path directly.
         """
-        return path_referenced_in_text(text, f"{self.root}/{name}")
+        if path_referenced_in_text(text, f"{self.root}/{name}"):
+            return True
+        if str(self._raw_root) != str(self.root):
+            return path_referenced_in_text(text, f"{self._raw_root}/{name}")
+        return False
+
+    @staticmethod
+    def _pid_is_alive(pid: Any) -> bool:
+        if not pid:
+            return False
+        try:
+            os.kill(int(pid), 0)
+        except (OSError, ValueError, TypeError):
+            return False
+        return True
+
+    def _state_protects_entry(self, state_obj: dict[str, Any], name: str) -> bool:
+        def contains_ref(value: Any) -> bool:
+            if isinstance(value, str):
+                return self.refers_to(value, name)
+            if isinstance(value, dict):
+                return any(contains_ref(k) or contains_ref(v) for k, v in value.items())
+            if isinstance(value, list):
+                return any(contains_ref(item) for item in value)
+            return False
+
+        workers = state_obj.get("workers") or {}
+        if isinstance(workers, dict):
+            for run_id, worker in workers.items():
+                if not isinstance(worker, dict):
+                    continue
+                status = str(worker.get("status") or "").strip().lower()
+                if status in ACTIVE_WORKER_STATUSES or self._pid_is_alive(worker.get("pid")):
+                    if run_scratch_dir(self.root, run_id).name == name:
+                        return True
+                    if contains_ref(worker):
+                        return True
+        for lease_key in ("leases", "worker_leases", "active_leases", "locks"):
+            lease_data = state_obj.get(lease_key)
+            if lease_data and contains_ref(lease_data):
+                return True
+        queue_events = (state_obj.get("queue") or {}).get("events") if isinstance(state_obj.get("queue"), dict) else None
+        if isinstance(queue_events, dict):
+            for record in queue_events.values():
+                if not isinstance(record, dict):
+                    continue
+                if str(record.get("status") or "").strip().lower() in {"completed", "failed", "done"}:
+                    continue
+                if contains_ref(record):
+                    return True
+        return False
+
+    def _refresh_live_protection(self, name: str, *, protected: bool = False) -> str | None:
+        """Re-read board, state, and lease files right before removing an entry."""
+        if (self.root / name / ".orchestrator-session").exists():
+            return "session_claimed"
+        if self.status_file is not None:
+            try:
+                status_text = self.status_file.read_text(encoding="utf-8")
+                board = json.loads(status_text)
+                fresh_open = open_task_texts(board)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self.errors.append(f"{name}: unreadable status_file: {exc}"[:240])
+                return "open_task_unreadable"
+            if any(self.refers_to(text, name) for text in fresh_open):
+                return "open_task"
+            if protected and self.refers_to(status_text, name):
+                return "mentioned"
+        if self.state_file is not None:
+            try:
+                state_text = self.state_file.read_text(encoding="utf-8")
+                fresh_state = json.loads(state_text)
+                if not isinstance(fresh_state, dict):
+                    raise ValueError("runtime state is not a JSON object")
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self.errors.append(f"{name}: unreadable state_file: {exc}"[:240])
+                return "state_unreadable"
+            if self._state_protects_entry(fresh_state, name):
+                return "active_run"
+            if protected and self.refers_to(state_text, name):
+                return "mentioned"
+        return None
 
     def in_use(self, name: str, *, fresh: bool = False) -> bool:
         """Whether a live process refers to `name`, judged on data at most 30s old."""
@@ -804,6 +1101,34 @@ class Sweep:
         ctx = self._pytest_repo_context(entry, git_entry)
         return ctx.pytest_run_dir if ctx is not None else None
 
+    def _load_pytest_provenance(self, pytest_run_dir: Path) -> dict[str, Any] | None:
+        if pytest_run_dir in self._pytest_provenance_cache:
+            return self._pytest_provenance_cache[pytest_run_dir]
+        manifest: dict[str, Any] | None = None
+        prov_path = pytest_run_dir / PYTEST_PROVENANCE_FILENAME
+        try:
+            basetemp_st = pytest_run_dir.lstat()
+            prov_st = prov_path.lstat()
+            if (
+                stat.S_ISREG(prov_st.st_mode)
+                and not stat.S_ISLNK(prov_st.st_mode)
+                and prov_st.st_uid == self.uid
+            ):
+                data = json.loads(prov_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(data, dict)
+                    and data.get("version") == PYTEST_PROVENANCE_VERSION
+                    and data.get("uid") == self.uid
+                    and data.get("basetemp_dev") == basetemp_st.st_dev
+                    and data.get("basetemp_ino") == basetemp_st.st_ino
+                    and isinstance(data.get("repos"), dict)
+                ):
+                    manifest = data
+        except (OSError, ValueError, TypeError):
+            manifest = None
+        self._pytest_provenance_cache[pytest_run_dir] = manifest
+        return manifest
+
     def _verify_pytest_repo_provenance(
         self,
         ctx: _PytestRepoContext,
@@ -811,115 +1136,37 @@ class Sweep:
         git_entry: Path,
         entry: Path,
     ) -> bool:
-        """Bind an individual git repo and its entire tree to the pytest lifecycle window."""
-        head_path = git_entry / "HEAD"
-        config_path_file = git_entry / "config"
-        objects_path = git_entry / "objects"
+        """Require exact per-repo attestation written by pytest session finish."""
+        del entry
+        manifest = self._load_pytest_provenance(ctx.pytest_run_dir)
+        if manifest is None:
+            return False
         try:
-            run_link_st = ctx.run_link.lstat()
-            case_link_st = ctx.case_link.lstat()
-            case_dir_st = ctx.case_dir.lstat()
-            checkout_st = checkout.lstat()
-            git_st = git_entry.lstat()
-            head_st = head_path.lstat()
-            config_st = config_path_file.lstat()
-            objects_st = objects_path.lstat()
-            if (
-                not stat.S_ISREG(head_st.st_mode)
-                or head_st.st_uid != self.uid
-                or not stat.S_ISREG(config_st.st_mode)
-                or config_st.st_uid != self.uid
-                or not stat.S_ISDIR(objects_st.st_mode)
-                or objects_st.st_uid != self.uid
-            ):
-                return False
-            intermediate_stats: list[os.stat_result] = []
-            node = checkout.parent
-            while node != ctx.case_dir:
-                if node == node.parent or ctx.case_dir not in node.parents:
-                    return False
-                intermediate_stats.append(node.lstat())
-                node = node.parent
-        except OSError:
+            rel_key = checkout.relative_to(ctx.pytest_run_dir).as_posix()
+        except ValueError:
             return False
-
-        core_stats = (checkout_st, git_st, head_st, config_st, objects_st)
-
-        min_bounds: list[int] = []
-        max_bounds: list[int] = []
-
-        # Check 1: Run lifecycle bound via pytest-current.
-        if ctx.run_num == ctx.latest_run_num:
-            run_start_ns = min(run_link_st.st_mtime_ns, run_link_st.st_ctime_ns)
-            min_bounds.append(run_start_ns)
-            if any(st.st_mtime_ns < run_start_ns or st.st_ctime_ns < run_start_ns for st in core_stats):
-                return False
-        else:
-            later_run_ns = run_link_st.st_ctime_ns
-            max_bounds.append(later_run_ns)
-            if case_dir_st.st_mtime_ns > later_run_ns or case_dir_st.st_ctime_ns > later_run_ns:
-                return False
-            if any(st.st_mtime_ns > later_run_ns or st.st_ctime_ns > later_run_ns for st in core_stats):
-                return False
-
-        # Check 2: Case lifecycle window via <prefix>current.
-        if ctx.case_num == ctx.latest_case_num:
-            case_start_ns = min(case_link_st.st_mtime_ns, case_link_st.st_ctime_ns)
-            min_bounds.append(case_start_ns)
-            if any(st.st_mtime_ns < case_start_ns or st.st_ctime_ns < case_start_ns for st in core_stats):
-                return False
-        else:
-            later_case_ns = case_link_st.st_ctime_ns
-            max_bounds.append(later_case_ns)
-            if case_dir_st.st_mtime_ns > later_case_ns or case_dir_st.st_ctime_ns > later_case_ns:
-                return False
-            if any(
-                st.st_mtime_ns > later_case_ns or st.st_ctime_ns > later_case_ns
-                for st in (*intermediate_stats, *core_stats)
-            ):
-                return False
-
-        # Check 2b: Worker terminal end timestamp bound when recorded.
-        worker_end_ns = self.ended_run_end_ns.get(entry.name)
-        if worker_end_ns is not None:
-            max_bounds.append(worker_end_ns)
-
-        min_ns = max(min_bounds) if min_bounds else None
-        max_ns = min(max_bounds) if max_bounds else None
-        if min_ns is not None and max_ns is not None and min_ns > max_ns:
+        attested = manifest["repos"].get(rel_key)
+        if not isinstance(attested, dict):
             return False
-
-        # Check 3: Reject renamed / cp -a'd repo trees (ctime > mtime).
-        for st in (checkout_st, git_st, *intermediate_stats):
-            if st.st_ctime_ns != st.st_mtime_ns:
-                return False
-
-        # Check 4: Walk the entire checkout (working tree + .git) without following symlinks.
-        def _within_window(st: os.stat_result) -> bool:
-            if st.st_uid != self.uid:
-                return False
-            if min_ns is not None and (st.st_mtime_ns < min_ns or st.st_ctime_ns < min_ns):
-                return False
-            if max_ns is not None and (st.st_mtime_ns > max_ns or st.st_ctime_ns > max_ns):
-                return False
-            return True
-
-        if not _within_window(checkout_st):
+        required_keys = (
+            "checkout_dev",
+            "checkout_ino",
+            "git_dir_dev",
+            "git_dir_ino",
+            "head_sha",
+            "refs_digest",
+            "objects_digest",
+            "index_digest",
+            "status_digest",
+            "git_config_digest",
+            "worktree_digest",
+        )
+        if any(key not in attested for key in required_keys):
             return False
-        pending = [checkout]
-        while pending:
-            directory = pending.pop()
-            try:
-                with os.scandir(directory) as it:
-                    for child in it:
-                        info = child.stat(follow_symlinks=False)
-                        if not _within_window(info):
-                            return False
-                        if stat.S_ISDIR(info.st_mode):
-                            pending.append(Path(child.path))
-            except OSError:
-                return False
-        return True
+        current = compute_pytest_git_repo_proof(checkout, git_entry, uid=self.uid)
+        if current is None:
+            return False
+        return all(current[key] == attested[key] for key in required_keys)
 
     @staticmethod
     def _is_synthetic_test_email(email: str) -> bool:
@@ -1133,25 +1380,10 @@ class Sweep:
                     for raw_url in resolved_urls
                 ):
                     return False
-        # Require clean working tree, clean index, no untracked/ignored files, and no stash.
-        try:
-            status_res = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(checkout),
-                 "-c", "core.excludesFile=/dev/null",
-                 "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"],
-                capture_output=True, check=False, timeout=30, env=env,
-            )
-            stash_res = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(checkout),
-                 "rev-parse", "--verify", "--quiet", "refs/stash"],
-                capture_output=True, check=False, timeout=30, env=env,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if status_res.returncode != 0 or status_res.stdout != b"":
-            return False
-        if stash_res.returncode != 1:
-            return False
+        # Verify refs/replace empty and project isolation. Note: working-tree
+        # dirtiness, staged changes, untracked/ignored files, and stash are
+        # permitted ONLY when attested verbatim by pytest's session-finish
+        # provenance manifest verified in `_verify_pytest_repo_provenance`.
         try:
             replace_refs = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(checkout), "for-each-ref", "--count=1", "refs/replace/"],
@@ -1173,9 +1405,9 @@ class Sweep:
             )
         except (OSError, subprocess.SubprocessError):
             return False
-        if head_res.returncode != 0:
+        if head_res.returncode not in (0, 1):
             return False
-        rev_args = ["--all", "--reflog", "HEAD"]
+        rev_args = ["--all", "--reflog", *(["HEAD"] if head_res.returncode == 0 else [])]
         try:
             cand_roots_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(checkout), "rev-list", "--max-parents=0", *rev_args],
@@ -1212,32 +1444,12 @@ class Sweep:
             if len(parts) == 2 and parts[1] == "commit":
                 commit_set[parts[0]] = None
         candidate_commits = list(commit_set.keys())
-        if not candidate_commits or len(candidate_commits) > 10000:
+        if len(candidate_commits) > 10000:
             return False
-        # Require unsigned commits with synthetic test author/committer emails on every commit.
-        try:
-            identity_res = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(checkout),
-                 "log", "--no-walk", "--stdin", "--format=%ae%x1f%ce%x1f%G?"],
-                input="\n".join(candidate_commits) + "\n",
-                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if identity_res.returncode != 0:
-            return False
-        identity_lines = identity_res.stdout.splitlines()
-        if len(identity_lines) != len(candidate_commits):
-            return False
-        for line in identity_lines:
-            parts = line.split("\x1f")
-            if len(parts) != 3:
-                return False
-            author_email, committer_email, sig_status = parts
-            if sig_status != "N":
-                return False
-            if not self._is_synthetic_test_email(author_email) or not self._is_synthetic_test_email(committer_email):
-                return False
+        if not candidate_commits:
+            # Unborn repo with zero commits is accepted only if proven identical
+            # to the attested snapshot with head_sha=None.
+            return head_res.returncode == 1
         try:
             batch_res = subprocess.run(
                 ["git", "--no-optional-locks", "-C", str(self.repo_root),
@@ -1368,6 +1580,9 @@ class Sweep:
         now = time.time()
         if any(self.refers_to(text, name) for text in self.open_documents):
             return self.keep("open_task")
+        live_reason = self._refresh_live_protection(name, protected=False)
+        if live_reason:
+            return self.keep(live_reason)
         if self.in_use(name):
             return self.keep("in_use")
         if self.holds_mount(path):
@@ -1383,6 +1598,9 @@ class Sweep:
         protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
         if protected and any(self.refers_to(text, name) for text in self.documents):
             return self.keep("mentioned")
+        live_reason = self._refresh_live_protection(name, protected=protected)
+        if live_reason:
+            return self.keep(live_reason)
         real_repos = [repo for repo in repos if not self.is_pytest_fixture_git(repo, path)]
         pytest_fixture_repos = len(repos) - len(real_repos)
         unsaved = any(self.unsaved_git(repo) for repo in real_repos)
@@ -1417,7 +1635,9 @@ class Sweep:
                 except OSError as exc:
                     self.errors.append(f"{name}: not archived: {exc}"[:240])
                     return self.keep("archive_failed")
-        reason = "in_use" if self.in_use(name, fresh=True) else None
+        reason = self._refresh_live_protection(name, protected=protected)
+        if reason is None and self.in_use(name, fresh=True):
+            reason = "in_use"
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:
             reason = "changed"

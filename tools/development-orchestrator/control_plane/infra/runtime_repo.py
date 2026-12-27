@@ -208,6 +208,14 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
             if latest.get("last_error"):
                 record["error"] = latest.get("last_error")
             continue
+        if (
+            record.get("status") == "queued"
+            and all(
+                worker.get("status") == "rotated" and not worker.get("rotation_redispatch_run_id")
+                for worker in related
+            )
+        ):
+            continue
         record["status"] = "completed"
         record["processed_at"] = latest.get("last_event_at")
 

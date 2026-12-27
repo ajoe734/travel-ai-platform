@@ -698,6 +698,20 @@ def maintain_resource_guard(config: dict[str, Any], state: dict[str, Any]) -> bo
     return changed
 
 
+def _final_disk_guard_blocks_launch(
+    config: dict[str, Any],
+    state: dict[str, Any] | None = None,
+    *,
+    source: str | None = None,
+) -> bool:
+    effective_state = state if isinstance(state, dict) else {}
+    if not disk_guard_dispatch_blocked(config, effective_state):
+        return False
+    if source and isinstance(state, dict):
+        note_dispatch_blocked_by_disk_guard(config, state, source)
+    return True
+
+
 def disk_guard_dispatch_blocked(config: dict[str, Any], state: dict[str, Any]) -> bool:
     settings = disk_guard_settings(config)
     if not settings.get("enabled", False):
@@ -2492,8 +2506,9 @@ def start_worker_for_request(
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
                                      "dispatch_candidate_generation": task.get("candidate_generation") or ""})
-    if delivery_mode_override != "file_inbox" and disk_guard_dispatch_blocked(config, state):
-        note_dispatch_blocked_by_disk_guard(config, state, "worker_start")
+    if delivery_mode_override != "file_inbox" and _final_disk_guard_blocks_launch(
+        config, state, source="worker_start"
+    ):
         return False, "disk_guard:blocked", None
     admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
@@ -2649,8 +2664,9 @@ def start_worker_for_request(
         )
         return False, reason, None
 
-    if delivery_mode_override != "file_inbox" and disk_guard_dispatch_blocked(config, state):
-        note_dispatch_blocked_by_disk_guard(config, state, "worker_start")
+    if delivery_mode_override != "file_inbox" and _final_disk_guard_blocks_launch(
+        config, state, source="worker_start"
+    ):
         return False, "disk_guard:blocked", None
 
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
@@ -3351,7 +3367,7 @@ def maybe_rotate_antigravity_lane(
     # spawned 30 identical fallback children off a single queue event (all with
     # attempt_count=2, all parented to the same run) and drove load to 48 on a
     # 12-core box. Once we have redispatched this worker, the rotation is done.
-    if worker.get("rotation_redispatch_run_id"):
+    if worker.get("rotation_redispatch_run_id") or worker.get("status") == "rotated":
         return True
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if not agent_id:
@@ -3424,7 +3440,6 @@ def maybe_rotate_antigravity_lane(
     worker["last_evidence_ref"] = evidence_ref
     worker["status"] = "rotated"
     worker["last_event_at"] = utc_now()
-    finalize_queue_event_record(config, state, worker, "completed")
     ok, outcome, _ = start_worker_for_request(
         config,
         state,
@@ -3442,8 +3457,31 @@ def maybe_rotate_antigravity_lane(
     )
     if ok:
         worker["rotation_redispatch_run_id"] = outcome
+        finalize_queue_event_record(config, state, worker, "completed")
         console_log(
             f"antigravity rotation: {agent_id} {slot}->{other} redispatch run={outcome}",
+            quiet=SUPERVISOR_LOG_QUIET,
+        )
+        return True
+
+    outcome_text = str(outcome or "")
+    if outcome_text.startswith("disk_guard:"):
+        queue_event_id = worker.get("queue_event_id")
+        if queue_event_id:
+            record = queue_status(state, queue_event_id)
+            record.pop("processed_at", None)
+            record.pop("error", None)
+            mark_dispatch_deferred_by_disk_guard(
+                config,
+                state,
+                record,
+                event_id=queue_event_id,
+                task_id=worker.get("task_id"),
+                target_agent=display_name_for(config, agent_id),
+            )
+            record["blocked_reason"] = outcome_text
+        console_log(
+            f"antigravity rotation: {agent_id} {slot}->{other} deferred by disk guard",
             quiet=SUPERVISOR_LOG_QUIET,
         )
         return True
@@ -5367,6 +5405,8 @@ def resume_claude_worker(
     )
     metadata = worker.get("metadata") if isinstance(worker.get("metadata"), dict) else {}
     worker_unit = apply_worker_unit_env(env, config, worker["run_id"], metadata)
+    if _final_disk_guard_blocks_launch(config):
+        return None
     process, _ = spawn_background_process(
         command,
         cwd=config_path(config, "status_file").parents[0],
@@ -5735,6 +5775,23 @@ def handle_worker_approval_state(
         latest = resolved[-1]
         if latest.get("approval_id") != worker.get("last_approval_id"):
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
+                # Re-validate approval and task state before consuming the approval
+                # or spawning a replacement process.
+                if latest.get("revoked"):
+                    changed = worker.get("status") != "suspended_approval"
+                    worker["status"] = "suspended_approval"
+                    return True, changed
+                task_id = worker.get("task_id")
+                if task_id:
+                    try:
+                        board = load_status(config)
+                        task_record = task_index_from_status(config, board).get(task_id)
+                    except (OSError, KeyError, ValueError, TypeError):
+                        task_record = None
+                    if task_record is not None and str(task_record.get("status") or "").strip().lower() == "done":
+                        changed = worker.get("status") != "suspended_approval"
+                        worker["status"] = "suspended_approval"
+                        return True, changed
                 # The suspended attempt released its slot. Other work may now
                 # occupy it, so do not consume this approval until a resumed
                 # process can be admitted. Its exact approval/task binding stays
@@ -5753,10 +5810,12 @@ def handle_worker_approval_state(
                     config, state, worker.get("agent_id") or worker.get("provider"),
                     provider_report=provider_report or {"providers": {}},
                 )
-                if not admission.allowed or lane_paused:
-                    changed = worker.get("status") != "suspended_approval"
+                disk_blocked = _final_disk_guard_blocks_launch(config, state, source="approval_resume")
+                if not admission.allowed or lane_paused or disk_blocked:
+                    changed = worker.get("status") != "suspended_approval" or disk_blocked
                     worker["status"] = "suspended_approval"
                     return True, changed
+            prev_approval_id = worker.get("last_approval_id")
             worker["last_approval_id"] = latest.get("approval_id")
             # A live worker consumes the broker's approval itself. Launching a
             # second process can collide with its existing systemd unit and
@@ -5764,6 +5823,13 @@ def handle_worker_approval_state(
             # Only an exited, resumable session needs a replacement process.
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
                 resumed = resume_claude_worker(config, worker, provider_report, approval=latest)
+                if resumed is None and _final_disk_guard_blocks_launch(config, state, source="approval_resume"):
+                    if prev_approval_id is None:
+                        worker.pop("last_approval_id", None)
+                    else:
+                        worker["last_approval_id"] = prev_approval_id
+                    worker["status"] = "suspended_approval"
+                    return True, True
                 write_activity_log(
                     config,
                     {

@@ -71,6 +71,8 @@ def main() -> int:
             args.settings,
             repo_root=args.repo_root,
             state=json.loads(state_text),
+            state_file=args.state_file,
+            status_file=args.status_file,
             documents=(state_text, status_text),
             open_documents=open_task_texts(board),
             apply=args.apply,
