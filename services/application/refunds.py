@@ -6,10 +6,16 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4, uuid5
 
 from db.repository import approval_repository, full_v1
-from db.repository.errors import VersionConflict
+from db.repository.errors import (
+    IdempotencyConflict,
+    InsufficientRefundBalance,
+    RefundRouteMismatch,
+    VersionConflict,
+)
 from services.aftercare.decision import apply_policy
 from services.aftercare.service import Aftercare, budget, clock, operation_key
 from services.authorization.canonical_json import payload_hash
+from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.temporal import is_at_or_before
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
@@ -471,17 +477,27 @@ class Refunds:
                   OR a.state IN ('SUBMITTED','PENDING','UNKNOWN')) ORDER BY a.id IS NULL,p.id""",
                 (tenant, "authorization." + self.consent)).fetchall()
         processed = 0
+        blocked = None
         for pid, proof, action, plan in rows:
             with self.repository._connection_factory() as conn:
                 service = _Dispatch(self, context, proof, plan)
-                if action:
-                    service.reconcile(conn, tenant_id=tenant, action=action)
-                else:
-                    try:
-                        service.execute(conn, tenant_id=tenant, actor=plan["actor"], preview=pid)
-                    except _Withdrawn:
-                        continue
+                try:
+                    if action:
+                        service.reconcile(conn, tenant_id=tenant, action=action)
+                    else:
+                        try:
+                            service.execute(conn, tenant_id=tenant, actor=plan["actor"], preview=pid)
+                        except _Withdrawn:
+                            continue
+                except (PermissionError, _HttpError, ValueError, AuthorizationError,
+                        VersionConflict, InsufficientRefundBalance, RefundRouteMismatch, IdempotencyConflict) as exc:
+                    # 各案有自己的短交易與原收款授權。單案撤權、來源暫停或試算／租約衝突不能讓同店其他退款永遠等不到查核。
+                    if blocked is None:
+                        blocked = exc
+                    continue
                 processed += 1
+        if blocked is not None:
+            raise blocked
         return processed
 
 

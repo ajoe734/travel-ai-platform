@@ -14,6 +14,7 @@ from services.onboarding.service import Onboarding
 from services.organization.context import StoreSession
 from services.organization.effective_scope import ResourceKind
 from .http import InvalidApplicationRequest, _HttpError
+from .threads import _production_account
 
 # 需要題庫派送協作器才能執行的來源索引與撤回命令。
 _SOURCE_DISPATCH_ACTIONS = frozenset({
@@ -23,11 +24,6 @@ _UNTRUSTED_ONBOARDING_ARGS = frozenset({
     "organization_id", "actor_id", "run_id", "vertical_key", "question_bank",
     "source_dispatcher", "ingestion_connector", "source_resolver", "authority",
 })
-
-
-def _production_account(connector) -> bool:
-    environment = getattr(getattr(connector, "account", None), "environment", None)
-    return isinstance(environment, str) and environment.upper() == "PRODUCTION"
 
 
 def build_onboarding_runtime(onboarding, *, environment: str, source_dispatcher=None):
