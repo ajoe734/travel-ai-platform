@@ -180,27 +180,56 @@ def _path_candidates(path: Path, repo_root: Path | None) -> set[str]:
     return candidates
 
 
+def _has_relative_leading_boundary(text: str, start: int) -> bool:
+    if start <= 0:
+        return True
+    before = text[start - 1]
+    if before == "/":
+        return False
+    return not (before.isascii() and (before.isalnum() or before in ("_", "-", ".")))
+
+
+def _candidate_referenced_in_text(text: str, candidate: str) -> bool:
+    if not candidate:
+        return False
+    if candidate.startswith("/"):
+        return path_referenced_in_text(text, candidate)
+    start = text.find(candidate)
+    while start >= 0:
+        end = start + len(candidate)
+        after = text[end:end + 1]
+        if _has_relative_leading_boundary(text, start) and not (
+            after.isascii() and (after.isalnum() or after in ("_", "-"))
+        ):
+            return True
+        start = text.find(candidate, end)
+    return False
+
+
 def _dir_referenced_in_text(text: str, dir_str: str) -> bool:
     """True when `text` references directory `dir_str` itself (with optional trailing `/`).
 
     Avoids matching a specific sibling/child file path like `<dir_str>/other.md`
-    as a reference to the whole directory.
+    as a reference to the whole directory, and prevents relative candidates from
+    matching inside an unrelated absolute path.
     """
     normalized = dir_str.rstrip("/")
     if not normalized:
         return False
+    is_abs = normalized.startswith("/")
     start = text.find(normalized)
     while start >= 0:
         end = start + len(normalized)
         after = text[end:end + 1]
-        if after == "/":
-            after2 = text[end + 1:end + 2]
-            if not (after2 and after2.isascii() and (after2.isalnum() or after2 in ("_", "-", "."))):
+        if is_abs or _has_relative_leading_boundary(text, start):
+            if after == "/":
+                after2 = text[end + 1:end + 2]
+                if not (after2 and after2.isascii() and (after2.isalnum() or after2 in ("_", "-", "."))):
+                    return True
+                if after2 == "." and text[end + 2:end + 3] in ("", "/"):
+                    return True
+            elif not (after and after.isascii() and (after.isalnum() or after in ("_", "-", "."))):
                 return True
-            if after2 == "." and text[end + 2:end + 3] in ("", "/"):
-                return True
-        elif not (after and after.isascii() and (after.isalnum() or after in ("_", "-", "."))):
-            return True
         start = text.find(normalized, end)
     return False
 
@@ -256,33 +285,41 @@ def _protected(
     if any(candidate in referenced for candidate in candidates):
         return True
     if referenced and any(
-        path_referenced_in_text(text, candidate)
+        _candidate_referenced_in_text(text, candidate)
         for text in referenced
         for candidate in candidates
     ):
         return True
     if open_texts and any(
-        path_referenced_in_text(text, candidate)
+        _candidate_referenced_in_text(text, candidate)
         for text in open_texts
         for candidate in candidates
     ):
         return True
+    proc_candidates = _path_candidates(path, None)
     if proc_texts and any(
         path_referenced_in_text(text, candidate)
         for text in proc_texts
-        for candidate in candidates
+        for candidate in proc_candidates
     ):
         return True
     if target_root is not None:
         dir_candidates = _ancestor_dir_candidates(path, target_root, repo_root)
         if dir_candidates:
-            for texts in (referenced, open_texts, proc_texts):
+            for texts in (referenced, open_texts):
                 if texts and any(
                     _dir_referenced_in_text(text, candidate)
                     for text in texts
                     for candidate in dir_candidates
                 ):
                     return True
+        proc_dir_candidates = _ancestor_dir_candidates(path, target_root, None)
+        if proc_dir_candidates and proc_texts and any(
+            _dir_referenced_in_text(text, candidate)
+            for text in proc_texts
+            for candidate in proc_dir_candidates
+        ):
+            return True
     return False
 
 
@@ -622,9 +659,12 @@ def _release_is_protected(
     candidates = _path_candidates(release_path, repo_root) | _path_candidates(release_path, artifact_root)
     if any(cand in state_refs for cand in candidates):
         return True
-    for texts in (state_refs, open_texts, proc_texts):
-        if texts and any(path_referenced_in_text(text, cand) for text in texts for cand in candidates):
+    for texts in (state_refs, open_texts):
+        if texts and any(_candidate_referenced_in_text(text, cand) for text in texts for cand in candidates):
             return True
+    proc_candidates = _path_candidates(release_path, None)
+    if proc_texts and any(path_referenced_in_text(text, cand) for text in proc_texts for cand in proc_candidates):
+        return True
     return False
 
 
@@ -771,7 +811,7 @@ def prune_stale_releases(
     if not isinstance(payload, dict) or not isinstance(payload.get("releases"), list):
         return {"enabled": True, "ok": False, "removed": 0, "error": "invalid release-lifecycle output shape"}
 
-    artifact_root = Path(os.environ.get("ORCH_ARTIFACT_ROOT", str(repo_root / ".artifacts"))).resolve()
+    artifact_root = Path(os.environ.get("ORCH_ARTIFACT_ROOT") or str(repo_root / ".artifacts")).resolve()
     releases_dir = artifact_root / "releases"
     removed: list[str] = []
     skipped_protected: list[str] = []
@@ -1081,11 +1121,19 @@ def _prune_empty_dirs(
             continue
     for path in sorted(subdirs, key=lambda item: len(item.parts), reverse=True):
         dir_cands = _ancestor_dir_candidates(path / "_", root, repo_root)
+        proc_dir_cands = _ancestor_dir_candidates(path / "_", root, None)
         if any(
             _dir_referenced_in_text(text, cand)
-            for texts in (referenced, open_texts, proc_texts)
+            for texts in (referenced, open_texts)
             for text in texts
             for cand in dir_cands
+        ) or (
+            proc_texts
+            and any(
+                _dir_referenced_in_text(text, cand)
+                for text in proc_texts
+                for cand in proc_dir_cands
+            )
         ):
             continue
         try:

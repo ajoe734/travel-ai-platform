@@ -1301,6 +1301,15 @@ def _cleanup_registered_worktree(
     state: dict[str, Any] | None = None,
     proc: Path = Path("/proc"),
 ) -> dict[str, Any]:
+    release_reason = _release_root_protection_reason(worktree, repo_root)
+    if release_reason is not None:
+        return {
+            "removed": False,
+            "archived": None,
+            "skipped": True,
+            "warning": f"skipped protected worktree: {release_reason}",
+            "error": None,
+        }
     nested_reason = _contains_nested_git_worktree_or_repo(worktree, repo_root)
     if nested_reason is not None:
         return {
@@ -1381,6 +1390,17 @@ def _cleanup_registered_worktree(
         }
 
     # Fresh nested-worktree and live protection checks immediately before removing.
+    release_reason = _release_root_protection_reason(worktree, repo_root)
+    if release_reason is not None:
+        if archive_dir is not None:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+        return {
+            "removed": False,
+            "archived": None,
+            "skipped": True,
+            "warning": f"skipped protected worktree: {release_reason}",
+            "error": None,
+        }
     nested_reason = _contains_nested_git_worktree_or_repo(worktree, repo_root)
     if nested_reason is not None:
         if archive_dir is not None:
@@ -1504,6 +1524,28 @@ def _worktree_reference_candidates(path: Path, repo_root: Path, raw_path: str = 
     return _path_reference_candidates(path, repo_root, raw_path)
 
 
+def _protected_releases_roots(repo_root: Path) -> tuple[Path, ...]:
+    """Return default and ORCH_ARTIFACT_ROOT-derived releases directories."""
+    roots: list[Path] = []
+    default_root = (repo_root / ".artifacts" / "releases").resolve(strict=False)
+    roots.append(default_root)
+    raw_artifact_root = os.environ.get("ORCH_ARTIFACT_ROOT")
+    if raw_artifact_root and raw_artifact_root.strip():
+        env_root = (
+            Path(raw_artifact_root).expanduser().resolve(strict=False) / "releases"
+        ).resolve(strict=False)
+        if env_root not in roots:
+            roots.append(env_root)
+    return tuple(roots)
+
+
+def _release_root_protection_reason(path: Path, repo_root: Path) -> str | None:
+    for releases_root in _protected_releases_roots(repo_root):
+        if _path_is_within(path, releases_root) or _path_is_within(releases_root, path):
+            return "release snapshot"
+    return None
+
+
 def _protected_worktree(
     path: Path,
     repo_root: Path,
@@ -1519,9 +1561,9 @@ def _protected_worktree(
     """Why this worktree must not be reclaimed, or None if it may be."""
     if path == repo_root:
         return "canonical checkout"
-    releases_root = repo_root / ".artifacts" / "releases"
-    if _path_is_within(path, releases_root) or _path_is_within(releases_root, path):
-        return "release snapshot"
+    release_reason = _release_root_protection_reason(path, repo_root)
+    if release_reason is not None:
+        return release_reason
     if (path / SESSION_CLAIM_FILENAME).exists():
         return "claimed by a session"
     for other in other_worktree_paths:

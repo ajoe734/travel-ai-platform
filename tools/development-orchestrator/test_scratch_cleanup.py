@@ -2682,6 +2682,298 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         self.assertEqual(rep_after["errors"], [], rep_after)
         self.assertFalse(run_dir.exists())
 
+    def test_p_renamed_and_at_prefixed_bound_unix_sockets_are_kept(self) -> None:
+        scenarios = ("renamed_from_outside", "relative_at_prefixed_bind")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                run_dir, state = self._ended_run(f"round9-p-{scenario}")
+                case_dir = self._make_pytest_case_dir(run_dir, "test_socket_r9", case_num=0)
+                repo = case_dir / "repo"
+                self._init_fixture_repo(repo)
+                scratch.write_pytest_fixture_git_provenance(case_dir.parent)
+
+                iso_proc = self.repo.parent / f"iso-proc-r9-p-{scenario}"
+                net_dir = iso_proc / "net"
+                net_dir.mkdir(parents=True, exist_ok=True)
+                (iso_proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+
+                def refresh_net() -> str:
+                    table = Path("/proc/net/unix").read_text(encoding="utf-8")
+                    (net_dir / "unix").write_text(table, encoding="utf-8")
+                    return table
+
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                orig_cwd = os.getcwd()
+                try:
+                    if scenario == "renamed_from_outside":
+                        ext_sock = self.repo.parent / f"ext-sock-orig-{os.getpid()}"
+                        ext_sock.unlink(missing_ok=True)
+                        listener.bind(str(ext_sock))
+                        listener.listen(1)
+                        sock_path = run_dir / "s"
+                        ext_sock.rename(sock_path)
+                    else:
+                        sock_path = run_dir / "@sock"
+                        try:
+                            os.chdir(run_dir)
+                            listener.bind("@sock")
+                            listener.listen(1)
+                        finally:
+                            os.chdir(orig_cwd)
+
+                    # Verify listener is actively reachable at its path inside run_dir.
+                    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        client.connect(str(sock_path))
+                        accepted, _ = listener.accept()
+                        accepted.close()
+                    finally:
+                        client.close()
+
+                    refresh_net()
+                    self.offset = 7 * 3600.0
+                    for apply_flag in (False, True):
+                        sw = scratch.Sweep(
+                            scratch.scratch_cleanup_settings(self.config),
+                            repo_root=self.repo, state=state, apply=apply_flag, proc=iso_proc,
+                        )
+                        rep = sw.run()
+                        self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (scenario, apply_flag, rep))
+                        self.assertEqual(rep["kept"], {"in_use": 1}, (scenario, apply_flag, rep))
+                        self.assertEqual(rep["errors"], [], (scenario, apply_flag, rep))
+                        self.assertTrue(sock_path.exists(), (scenario, apply_flag, sock_path))
+                finally:
+                    os.chdir(orig_cwd)
+                    listener.close()
+
+                # Positive control: after closing the listener, the attested repo can be cleaned.
+                refresh_net()
+                sw_after = scratch.Sweep(
+                    scratch.scratch_cleanup_settings(self.config),
+                    repo_root=self.repo, state=state, apply=True, proc=iso_proc,
+                )
+                rep_after = sw_after.run()
+                self.assertEqual((rep_after["removed"], rep_after["archived"]), (1, 0), (scenario, rep_after))
+                self.assertEqual(rep_after["errors"], [], (scenario, rep_after))
+                self.assertFalse(run_dir.exists(), (scenario, run_dir))
+
+    def test_d_single_entry_rechecks_board_and_state_after_process_scan_before_removal(self) -> None:
+        scenarios = ("mid_scan_new_open_task", "mid_scan_worker_running", "unreferenced_control")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                work = self.repo.parent / f"r9-d-{scenario}"
+                work.mkdir(parents=True, exist_ok=True)
+                sc_root = work / "scratch"
+                sc_root.mkdir()
+                sc_archives = work / "archives"
+                sc_state = work / "state.json"
+                sc_status = work / "status.json"
+
+                run_id = f"r9-d-worker-{scenario}"
+                run_dir = scratch.run_scratch_dir(sc_root, run_id)
+                case_dir = self._make_pytest_case_dir(run_dir, "test_d_r9", case_num=0)
+                repo = self._init_fixture_repo(case_dir / "repo", commit=True, untracked=False)
+                seed = repo / "seed.txt"
+                self.assertTrue(seed.exists())
+                scratch.write_pytest_fixture_git_provenance(case_dir.parent)
+
+                sc_state.write_text(
+                    json.dumps({"workers": {run_id: {"status": "completed"}}}),
+                    encoding="utf-8",
+                )
+                sc_status.write_text(json.dumps({"tasks": []}), encoding="utf-8")
+
+                settings = scratch.scratch_cleanup_settings({
+                    "supervisor": {
+                        "scratch_cleanup": {
+                            "root": str(sc_root),
+                            "archive_root": str(sc_archives),
+                            "archive_min_free_gb": 0,
+                        }
+                    }
+                })
+                self.offset = 7 * 3600.0
+                sw = scratch.Sweep(
+                    settings,
+                    repo_root=self.repo,
+                    state={"workers": {run_id: {"status": "completed"}}},
+                    state_file=sc_state,
+                    status_file=sc_status,
+                    apply=True,
+                    proc=self.proc,
+                )
+                orig_process_texts = sw._process_texts
+                calls = {"n": 0}
+
+                def atomic_replace(target: Path, payload: dict[str, object]) -> None:
+                    tmp = target.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(payload), encoding="utf-8")
+                    os.replace(tmp, target)
+
+                def wrapped_process_texts():
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        if scenario == "mid_scan_new_open_task":
+                            atomic_replace(
+                                sc_status,
+                                {
+                                    "tasks": [
+                                        {
+                                            "id": "TASK-R9-D",
+                                            "status": "in_progress",
+                                            "artifacts": [str(seed)],
+                                        }
+                                    ]
+                                },
+                            )
+                        elif scenario == "mid_scan_worker_running":
+                            atomic_replace(
+                                sc_state,
+                                {"workers": {run_id: {"status": "running"}}},
+                            )
+                    return orig_process_texts()
+
+                sw._process_texts = wrapped_process_texts  # type: ignore[method-assign]
+                rep = sw.run()
+                self.assertGreaterEqual(calls["n"], 2, (scenario, calls, rep))
+                if scenario == "unreferenced_control":
+                    self.assertEqual((rep["removed"], rep["archived"]), (1, 0), (scenario, rep))
+                    self.assertEqual(rep["errors"], [], (scenario, rep))
+                    self.assertFalse(seed.exists())
+                elif scenario == "mid_scan_new_open_task":
+                    self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (scenario, rep))
+                    self.assertEqual(rep["kept"], {"open_task": 1}, (scenario, rep))
+                    self.assertEqual(rep["errors"], [], (scenario, rep))
+                    self.assertTrue(seed.exists())
+                else:
+                    self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (scenario, rep))
+                    self.assertEqual(rep["kept"], {"active_run": 1}, (scenario, rep))
+                    self.assertEqual(rep["errors"], [], (scenario, rep))
+                    self.assertTrue(seed.exists())
+
+    def test_a_subprocess_run_and_call_honor_env_cwd_and_native_git_init_semantics(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        pytest_target = (
+            str(repo_root / "tests" / "voice_evidence_test.py")
+            + "::test_unreadable_candidate_never_falls_back_to_tool_tree"
+        )
+        pytest_of_name = f"pytest-of-{getpass.getuser()}"
+
+        for api_name in ("run", "call"):
+            for scenario in ("explicit_env_template", "inherited_env_template", "missing_c_dir", "valid_cwd_and_new"):
+                with self.subTest(api=api_name, scenario=scenario):
+                    run_dir, state = self._ended_run(f"r9-a-{api_name}-{scenario}")
+                    ext_tpl = self.repo.parent / f"r9-tpl-{api_name}-{scenario}"
+                    hooks_dir = ext_tpl / "hooks"
+                    hooks_dir.mkdir(parents=True, exist_ok=True)
+                    special_hook = hooks_dir / "special"
+                    special_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    special_hook.chmod(0o755)
+
+                    runner_code = (
+                        "import os, pathlib, pytest, subprocess, sys\n"
+                        "target = sys.argv[1]\n"
+                        "api_name = sys.argv[2]\n"
+                        "scenario = sys.argv[3]\n"
+                        "ext_tpl = sys.argv[4]\n"
+                        "state = {'fired': False, 'rc': None, 'missing': None, 'hook_copied': None}\n"
+                        "def invoke(cmd, **kw):\n"
+                        "    if api_name == 'run':\n"
+                        "        return subprocess.run(cmd, **kw).returncode\n"
+                        "    return subprocess.call(cmd, **kw)\n"
+                        "class _InitHook:\n"
+                        "    @pytest.hookimpl(hookwrapper=True, trylast=True)\n"
+                        "    def pytest_runtest_call(self, item):\n"
+                        "        if not state['fired']:\n"
+                        "            state['fired'] = True\n"
+                        "            tp = item.funcargs['tmp_path']\n"
+                        "            if scenario == 'explicit_env_template':\n"
+                        "                repo = tp / 'tpl-repo'\n"
+                        "                repo.mkdir(parents=True, exist_ok=True)\n"
+                        "                env = {**os.environ, 'GIT_TEMPLATE_DIR': ext_tpl}\n"
+                        "                rc = invoke(['git', '-C', str(repo), 'init', '-q'], env=env)\n"
+                        "                state['rc'] = rc\n"
+                        "                state['hook_copied'] = (repo / '.git' / 'hooks' / 'special').exists()\n"
+                        "                (repo / 'local.txt').write_text('sole template copy\\n', encoding='utf-8')\n"
+                        "            elif scenario == 'inherited_env_template':\n"
+                        "                repo = tp / 'inh-repo'\n"
+                        "                repo.mkdir(parents=True, exist_ok=True)\n"
+                        "                old_tpl = os.environ.get('GIT_TEMPLATE_DIR')\n"
+                        "                os.environ['GIT_TEMPLATE_DIR'] = ext_tpl\n"
+                        "                try:\n"
+                        "                    rc = invoke(['git', '-C', str(repo), 'init', '-q'])\n"
+                        "                finally:\n"
+                        "                    if old_tpl is None:\n"
+                        "                        os.environ.pop('GIT_TEMPLATE_DIR', None)\n"
+                        "                    else:\n"
+                        "                        os.environ['GIT_TEMPLATE_DIR'] = old_tpl\n"
+                        "                state['rc'] = rc\n"
+                        "                state['hook_copied'] = (repo / '.git' / 'hooks' / 'special').exists()\n"
+                        "                (repo / 'local.txt').write_text('sole inherited copy\\n', encoding='utf-8')\n"
+                        "            elif scenario == 'missing_c_dir':\n"
+                        "                missing = tp / 'does-not-exist'\n"
+                        "                state['missing'] = str(missing)\n"
+                        "                rc = invoke(['git', '-C', str(missing), 'init', '-q'])\n"
+                        "                state['rc'] = rc\n"
+                        "                assert not missing.exists(), f'created missing dir: {missing}'\n"
+                        "            else:\n"
+                        "                cwd_repo = tp / 'cwd-repo'\n"
+                        "                cwd_repo.mkdir(parents=True, exist_ok=True)\n"
+                        "                rc1 = invoke(['git', 'init', '-q'], cwd=str(cwd_repo))\n"
+                        "                new_repo = tp / 'new-repo'\n"
+                        "                rc2 = invoke(['git', 'init', '-q', str(new_repo)])\n"
+                        "                state['rc'] = (rc1, rc2)\n"
+                        "        yield\n"
+                        "pytest_rc = pytest.main(['-q', '-s', '-p', 'no:cacheprovider', target], plugins=[_InitHook()])\n"
+                        "assert pytest_rc == 0 and state['fired'], (pytest_rc, state)\n"
+                        "print('R9A_STATE', repr(state))\n"
+                    )
+                    env = {**os.environ, "TMPDIR": str(run_dir), "TMP": str(run_dir), "TEMP": str(run_dir)}
+                    env.pop("PYTEST_DEBUG_TEMPROOT", None)
+                    env.pop("GIT_TEMPLATE_DIR", None)
+                    proc = subprocess.run(
+                        [sys.executable, "-c", runner_code, pytest_target, api_name, scenario, str(ext_tpl)],
+                        env=env, cwd=str(repo_root), capture_output=True, text=True, timeout=120,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn("7 passed", proc.stdout, proc.stdout + proc.stderr)
+                    self.assertIn("R9A_STATE", proc.stdout, proc.stdout + proc.stderr)
+
+                    if scenario == "missing_c_dir":
+                        self.assertIn("'rc': 128", proc.stdout, proc.stdout + proc.stderr)
+                        missing_path = run_dir / pytest_of_name / "pytest-0" / "test_unreadable_candidate_neve0" / "does-not-exist"
+                        self.assertFalse(missing_path.exists())
+                        scratch.Sweep._remove(run_dir)
+                        continue
+
+                    if scenario in ("explicit_env_template", "inherited_env_template"):
+                        self.assertIn("'hook_copied': True", proc.stdout, proc.stdout + proc.stderr)
+                        repo_name = "tpl-repo" if scenario == "explicit_env_template" else "inh-repo"
+                        local_file = run_dir / pytest_of_name / "pytest-0" / "test_unreadable_candidate_neve0" / repo_name / "local.txt"
+                        self.assertTrue(local_file.exists(), local_file)
+                        self.offset = 7 * 3600.0
+                        sw = scratch.Sweep(
+                            scratch.scratch_cleanup_settings(self.config),
+                            repo_root=self.repo, state=state, apply=True, proc=self.proc,
+                        )
+                        rep = sw.run()
+                        self.assertEqual((rep["removed"], rep["archived"]), (0, 0), (api_name, scenario, rep))
+                        self.assertEqual(rep["kept"], {"unsaved_git": 1}, (api_name, scenario, rep))
+                        self.assertTrue(local_file.exists())
+                        scratch.Sweep._remove(run_dir)
+                    else:
+                        self.assertIn("'rc': (0, 0)", proc.stdout, proc.stdout + proc.stderr)
+                        self.offset = 7 * 3600.0
+                        sw = scratch.Sweep(
+                            scratch.scratch_cleanup_settings(self.config),
+                            repo_root=self.repo, state=state, apply=True, proc=self.proc,
+                        )
+                        rep = sw.run()
+                        self.assertEqual((rep["removed"], rep["archived"]), (1, 0), (api_name, scenario, rep))
+                        self.assertEqual(rep["errors"], [], (api_name, scenario, rep))
+                        self.assertEqual(sw.entries[0].get("pytest_fixture_git"), 9, sw.entries)
+                        self.assertFalse(run_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

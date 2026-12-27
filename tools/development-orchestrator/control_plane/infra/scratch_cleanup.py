@@ -33,7 +33,9 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -845,6 +847,97 @@ def write_pytest_fixture_git_provenance(
             pass
         raise
     return target
+
+
+def _bound_unix_vfs_ids() -> set[tuple[int, int]] | None:
+    """Query Linux NETLINK_SOCK_DIAG for bound AF_UNIX socket VFS (dev, ino) pairs.
+
+    Unlike `/proc/net/unix` (which preserves stale bind-time pathnames after
+    rename and renders relative `@`-prefixed filenames identically to abstract
+    sockets), UNIX_DIAG_VFS reports the live socket inode's VFS device and inode.
+    Returns None when NETLINK_SOCK_DIAG is unavailable.
+    """
+    netlink_sock_diag = getattr(socket, "NETLINK_SOCK_DIAG", 4)
+    af_netlink = getattr(socket, "AF_NETLINK", None)
+    if af_netlink is None:
+        return None
+    sock_diag_by_family = 20
+    nlm_f_request = 1
+    nlm_f_dump = 0x300
+    nlmsg_done = 3
+    nlmsg_error = 2
+    udiag_show_vfs = 2
+    unix_diag_vfs = 1
+    diag_sock: socket.socket | None = None
+    try:
+        diag_sock = socket.socket(af_netlink, socket.SOCK_RAW, netlink_sock_diag)
+        diag_sock.settimeout(5.0)
+        diag_sock.bind((0, 0))
+        req = struct.pack(
+            "=BBHIIIQQ",
+            socket.AF_UNIX,
+            0,
+            0,
+            0xFFFFFFFF,
+            0,
+            udiag_show_vfs,
+            0,
+            0,
+        )
+        hdr = struct.pack(
+            "=IHHII",
+            16 + len(req),
+            sock_diag_by_family,
+            nlm_f_request | nlm_f_dump,
+            1,
+            0,
+        )
+        diag_sock.sendall(hdr + req)
+        ids: set[tuple[int, int]] = set()
+        done = False
+        while not done:
+            data = diag_sock.recv(65536)
+            if not data:
+                return None
+            off = 0
+            while off + 16 <= len(data):
+                nlmsg_len, nlmsg_type, _nlmsg_flags, _nlmsg_seq, _nlmsg_pid = struct.unpack_from(
+                    "=IHHII", data, off
+                )
+                if nlmsg_len < 16 or off + nlmsg_len > len(data):
+                    return None
+                if nlmsg_type == nlmsg_done:
+                    done = True
+                    break
+                if nlmsg_type == nlmsg_error:
+                    if nlmsg_len < 20:
+                        return None
+                    (err,) = struct.unpack_from("=i", data, off + 16)
+                    if err != 0:
+                        return None
+                    done = True
+                    break
+                attr_off = off + 32
+                end_off = off + nlmsg_len
+                while attr_off + 4 <= end_off:
+                    rta_len, rta_type = struct.unpack_from("=HH", data, attr_off)
+                    if rta_len < 4 or attr_off + rta_len > end_off:
+                        break
+                    if rta_type == unix_diag_vfs and rta_len >= 12:
+                        vfs_ino, vfs_dev = struct.unpack_from("=II", data, attr_off + 4)
+                        dev = os.makedev(vfs_dev >> 20, vfs_dev & 0xFFFFF)
+                        ids.add((dev, vfs_ino))
+                    attr_off += (rta_len + 3) & ~3
+                off += (nlmsg_len + 3) & ~3
+        return ids
+    except (OSError, AttributeError, struct.error):
+        return None
+    finally:
+        if diag_sock is not None:
+            try:
+                diag_sock.close()
+            except OSError:
+                pass
 
 
 class Sweep:
@@ -1845,17 +1938,28 @@ class Sweep:
             return "proc_unreadable"
         sock_paths: set[str] = set()
         sock_ids: set[tuple[int, int]] = set()
+        sock_vfs_ids: set[tuple[int, int]] = set()
         for sock_path, sock_st in sockets:
             sock_paths.add(str(sock_path))
             sock_paths.add(str(sock_path.resolve(strict=False)))
             sock_ids.add((sock_st.st_dev, sock_st.st_ino))
+            sock_vfs_ids.add((sock_st.st_dev, sock_st.st_ino & 0xFFFFFFFF))
+        bound_vfs_ids = _bound_unix_vfs_ids()
+        if bound_vfs_ids is not None and (sock_vfs_ids & bound_vfs_ids):
+            return "in_use"
         lines = table.splitlines()
         for line in lines[1:]:
             parts = line.split(None, 7)
             if len(parts) < 8:
                 continue
             raw_path = parts[7].rstrip("\r\n")
-            if not raw_path or raw_path.startswith("@"):
+            if not raw_path:
+                continue
+            if raw_path.startswith("@"):
+                if any(p == raw_path or p.endswith("/" + raw_path) for p in sock_paths):
+                    return "in_use"
+                if bound_vfs_ids is None and any(sock_path.name.startswith("@") for sock_path, _ in sockets):
+                    return "in_use"
                 continue
             if not raw_path.startswith("/"):
                 return "in_use"
@@ -1863,8 +1967,14 @@ class Sweep:
                 return "in_use"
             try:
                 target_st = os.lstat(raw_path)
+            except (FileNotFoundError, NotADirectoryError):
+                if bound_vfs_ids is None:
+                    return "in_use"
+                continue
             except OSError:
                 continue
+            if bound_vfs_ids is None and not stat.S_ISSOCK(target_st.st_mode):
+                return "in_use"
             if (target_st.st_dev, target_st.st_ino) in sock_ids:
                 return "in_use"
         return None
@@ -1941,6 +2051,10 @@ class Sweep:
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:
             reason = "changed"
+        # Re-read live board, state, and session claims AFTER expensive proc,
+        # socket, and full-tree scans, immediately before logging/removal.
+        if reason is None:
+            reason = self._refresh_live_protection(name, protected=protected)
         if reason:
             if archive:
                 archive.unlink()  # The original stays, so this is a stale duplicate.

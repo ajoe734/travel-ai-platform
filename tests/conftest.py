@@ -25,6 +25,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -50,10 +51,12 @@ _ORIG_RUN = subprocess.run
 _ORIG_CALL = subprocess.call
 _RUN_SIG = inspect.signature(_ORIG_RUN)
 _CALL_SIG = inspect.signature(_ORIG_CALL)
+_POPEN_SIG = inspect.signature(subprocess.Popen)
+_NONEMPTY_ENV_UNSAFE = {"GIT_TEMPLATE_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
 _SUBPROCESS_HOOK_INSTALLED = False
 
 
-def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> Path | None:
+def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> tuple[Path, bool] | None:
     if not isinstance(cmd_args, (list, tuple)) or not cmd_args:
         return None
     try:
@@ -61,10 +64,18 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> Path | N
         exec_name = Path(os.fsdecode(os.fspath(executable))).name if executable is not None else ""
     except (TypeError, OSError):
         return None
-    if Path(tokens[0]).name != "git" and exec_name != "git":
+    if executable is not None:
+        if exec_name != "git":
+            return None
+    elif Path(tokens[0]).name != "git":
         return None
     try:
-        base_dir = Path(os.fsdecode(os.fspath(cwd))) if cwd is not None else Path.cwd()
+        if cwd is not None:
+            base_dir = Path(os.fsdecode(os.fspath(cwd)))
+            if not base_dir.is_dir():
+                return None
+        else:
+            base_dir = Path.cwd()
     except (TypeError, OSError):
         return None
 
@@ -77,23 +88,27 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> Path | N
             if idx + 1 >= len(tokens):
                 return None
             base_dir = base_dir / tokens[idx + 1]
+            if not base_dir.is_dir():
+                return None
             idx += 2
             continue
         if tok.startswith("-C") and len(tok) > 2:
             base_dir = base_dir / tok[2:]
+            if not base_dir.is_dir():
+                return None
             idx += 1
             continue
         if tok == "-c":
             if idx + 1 >= len(tokens):
                 return None
             cfg_key = tokens[idx + 1].partition("=")[0].strip().lower()
-            if cfg_key in unsafe_config_keys:
+            if cfg_key in unsafe_config_keys or cfg_key.startswith("includeif."):
                 return None
             idx += 2
             continue
         if tok.startswith("-c") and len(tok) > 2:
             cfg_key = tok[2:].partition("=")[0].strip().lower()
-            if cfg_key in unsafe_config_keys:
+            if cfg_key in unsafe_config_keys or cfg_key.startswith("includeif."):
                 return None
             idx += 1
             continue
@@ -135,11 +150,14 @@ def _parse_git_init_target(executable: Any, cmd_args: Any, cwd: Any) -> Path | N
             if tok.startswith("-"):
                 idx += 1
                 continue
+        if target is not None:
+            return None
         target = base_dir / tok
-        break
+        idx += 1
+    has_positional_target = target is not None
     if target is None:
         target = base_dir
-    return target.resolve(strict=False)
+    return target.resolve(strict=False), has_positional_target
 
 
 def _ancestors_owned_non_symlinks(path: Path, stop_dir: Path, uid: int, *, require_exist: bool) -> bool:
@@ -186,25 +204,34 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
     created_dirs: list[Path] = []
     git_dir_created: Path | None = None
     try:
-        bound = sig.bind_partial(*pargs, **kwargs)
-        args = bound.arguments.get("args")
-        if args is None and "popenargs" in bound.arguments:
-            popenargs = bound.arguments["popenargs"]
-            if isinstance(popenargs, tuple) and popenargs:
-                args = popenargs[0]
-        if bound.arguments.get("shell"):
+        outer = sig.bind_partial(*pargs, **kwargs)
+        popenargs = outer.arguments.get("popenargs", ())
+        popen_kwargs = outer.arguments.get("kwargs", {})
+        if not isinstance(popen_kwargs, Mapping):
             return None
-        env = bound.arguments.get("env")
+        popen_bound = _POPEN_SIG.bind_partial(*popenargs, **popen_kwargs)
+        args = popen_bound.arguments.get("args")
+        if popen_bound.arguments.get("shell") or popen_bound.arguments.get("user") is not None:
+            return None
+        env = popen_bound.arguments.get("env")
         if env is not None:
-            if not isinstance(env, dict):
+            if not isinstance(env, Mapping):
                 return None
-            if any(k in (_GIT_ENV_STRIP | {"GIT_TEMPLATE_DIR"}) for k in env):
+            effective_env: Mapping[Any, Any] = env
+        else:
+            effective_env = os.environ
+        for raw_key, raw_val in effective_env.items():
+            key = os.fsdecode(raw_key)
+            if key in _GIT_ENV_STRIP:
                 return None
-        executable = bound.arguments.get("executable")
-        cwd = bound.arguments.get("cwd")
-        target_resolved = _parse_git_init_target(executable, args, cwd)
-        if target_resolved is None:
+            if key in _NONEMPTY_ENV_UNSAFE and os.fsdecode(raw_val) != "":
+                return None
+        executable = popen_bound.arguments.get("executable")
+        cwd = popen_bound.arguments.get("cwd")
+        parsed = _parse_git_init_target(executable, args, cwd)
+        if parsed is None:
             return None
+        target_resolved, has_positional_target = parsed
         config = _ACTIVE_CONFIG_STACK[-1]
         created = config.stash.get(_CREATED_GIT_REPOS_KEY, None)
         if created is None or target_resolved in created:
@@ -217,7 +244,9 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
         if basetemp_resolved not in target_resolved.parents:
             return None
         uid = os.getuid()
-        if not _ancestors_owned_non_symlinks(target_resolved, basetemp_resolved, uid, require_exist=False):
+        if not _ancestors_owned_non_symlinks(
+            target_resolved, basetemp_resolved, uid, require_exist=not has_positional_target
+        ):
             return None
         git_dir = target_resolved / ".git"
         if os.path.lexists(git_dir):
@@ -228,6 +257,8 @@ def _prepare_git_init_watch(sig: inspect.Signature, pargs: tuple[Any, ...], kwar
             if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISDIR(pre_st.st_mode) or pre_st.st_uid != uid:
                 return None
         else:
+            if not has_positional_target:
+                return None
             missing: list[Path] = []
             node = target_resolved
             while not os.path.lexists(node):

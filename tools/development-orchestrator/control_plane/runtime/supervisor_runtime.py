@@ -2739,22 +2739,6 @@ def start_worker_for_request(
             or workspace_source not in {"existing_review_worktree", "created_review_worktree"}
             or task_branch != task_payload.get("candidate_sha")):
         return False, "reviewer_workspace_unavailable:acceptance_review_requires_pinned_workspace", None
-    if acceptance_review_dispatch:
-        # Provisioning can fetch/create a worktree. Revalidate immediately at
-        # delivery so a request resolved/reassigned during that I/O cannot run.
-        current_map = task_index_from_status(config, load_status(config))
-        current_task = current_map.get(request.task_id) or {}
-        current_request = pending_acceptance_review(current_task)
-        current_decision = resolve_domain_dispatch_target(current_task, current_map, ReadyDispatchPolicy.from_config(config))
-        if (current_request is None or current_request != task_payload.get("acceptance_review_request")
-                or current_decision is None or current_decision.reason.value != request.reason
-                or current_decision.target_agent != request.metadata["dispatch_agent"]
-                or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, "reviewer")):
-            return False, "dispatch_acceptance_review_changed", None
-        if any(not (parent_run_id and (rid == parent_run_id or w.get("run_id") == parent_run_id))
-               and w.get("task_id") == request.task_id and is_active_worker(w)
-               for rid, w in (state.get("workers") or {}).items()):
-            return False, "dispatch_original_task_active", None
     if (
         role == "reviewer"
         and workspace_source in ("unresolvable_pinned_candidate", "fallback_canonical")
@@ -2795,6 +2779,52 @@ def start_worker_for_request(
             },
         )
         return False, reason, None
+    if request.task_id and role and not verification:
+        # Provisioning can fetch/create a worktree. Revalidate the full
+        # dispatch decision immediately before delivery so any board drift
+        # (depends_on, external_gate, status, role, candidate, acceptance
+        # review) during workspace I/O aborts delivery cleanly.
+        current_map = task_index_from_status(config, load_status(config))
+        current_task = current_map.get(request.task_id)
+        target = display_name_for(config, agent["id"])
+        if acceptance_review_dispatch:
+            current_task_dict = current_task or {}
+            current_request = pending_acceptance_review(current_task_dict)
+            current_decision = resolve_domain_dispatch_target(
+                current_task_dict, current_map, ReadyDispatchPolicy.from_config(config)
+            )
+            if (
+                current_request is None
+                or current_request != task_payload.get("acceptance_review_request")
+                or current_decision is None
+                or current_decision.reason.value != request.reason
+                or current_decision.target_agent != request.metadata["dispatch_agent"]
+                or not task_is_dispatch_eligible_for_agent(current_task_dict, current_decision.target_agent, "reviewer")
+            ):
+                return False, "dispatch_acceptance_review_changed", None
+            if any(
+                not (parent_run_id and (rid == parent_run_id or w.get("run_id") == parent_run_id))
+                and w.get("task_id") == request.task_id
+                and is_active_worker(w)
+                for rid, w in (state.get("workers") or {}).items()
+            ):
+                return False, "dispatch_original_task_active", None
+        obsolete_reason = _task_dispatch_obsolete_reason(
+            config, request, current_task, agent_display_name=target, task_map=current_map
+        )
+        if obsolete_reason is not None:
+            return False, obsolete_reason, None
+        if (
+            current_task is not None
+            and role == "owner"
+            and request.reason == "acceptance_ready_dispatch"
+            and current_task.get("acceptance_review_request") is not None
+        ):
+            decision = resolve_domain_dispatch_target(
+                current_task, current_map, ReadyDispatchPolicy.from_config(config)
+            )
+            if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
+                return False, "dispatch_acceptance_review_changed", None
 
     if _final_disk_guard_blocks_launch(
         config, state, source="worker_start"
