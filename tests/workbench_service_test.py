@@ -9,8 +9,10 @@ ENG-04 connector mock (no re-implemented shadow logic, no database/browser).
 """
 from __future__ import annotations
 
+import importlib
 import unittest
 
+from services.authorization import canonical_json
 from services.workbench import schema_validation
 from services.workbench.errors import (
     AuthorizationStaleError,
@@ -413,6 +415,80 @@ class StoredEntitiesMatchDomainSchemas(unittest.TestCase):
         schema_validation.validate_work(work)
         for task in service._repo.list_tasks_for_work(TENANT, work["id"]):
             schema_validation.validate_execution_task(task)
+
+
+class CanonicalSnapshotBindings(unittest.TestCase):
+    """Decision and task hashes must be those of the shared authorization encoder."""
+
+    def _pending_decision(self) -> tuple[WorkbenchService, dict, dict]:
+        service = _new_service()
+        work = service.propose_service_revision(
+            TENANT, CASE_ID, MERCHANT, now="2026-11-27T01:00:00Z", due_at="2026-11-28T01:00:00Z",
+            merchant_text=MERCHANT_TEXT, fields=_valid_fields(),
+        )
+        service.submit_missing_input(
+            TENANT, work["id"], now="2026-11-27T01:05:00Z", asset_ref="a1", rights_confirmed=True,
+        )
+        _, decision = service.request_decision(
+            TENANT, work["id"], now="2026-11-27T01:06:00Z", expires_at="2026-11-28T01:06:00Z",
+        )
+        return service, work, decision
+
+    def _assert_stale_rejection_has_no_execution(
+        self, service: WorkbenchService, work: dict, decision: dict, *, if_match_revision: int,
+        if_match_payload_hash: str,
+    ) -> None:
+        with self.assertRaises(AuthorizationStaleError):
+            service.submit_decision(
+                TENANT, decision["id"], now="2026-11-27T01:10:00Z", selected_option_id="approve",
+                if_match_revision=if_match_revision, if_match_payload_hash=if_match_payload_hash,
+            )
+        self.assertEqual(service.get_work_status(TENANT, work["id"])["status"], "WAITING_DECISION")
+        self.assertEqual(service._repo.get_decision(TENANT, decision["id"])["status"], "PENDING")
+        self.assertEqual(service._repo.list_tasks_for_work(TENANT, work["id"]), [])
+
+    def test_decision_group_and_children_match_shared_canonical_hashes(self) -> None:
+        service, work, decision = self._pending_decision()
+
+        self.assertEqual(decision["canonicalization_version"], canonical_json.CANONICALIZATION_VERSION)
+        self.assertEqual(decision["payload_hash"], canonical_json.payload_hash(decision["display_payload"]))
+
+        service.submit_decision(
+            TENANT, decision["id"], now="2026-11-27T01:10:00Z", selected_option_id="approve",
+            if_match_revision=decision["revision"], if_match_payload_hash=decision["payload_hash"],
+        )
+        tasks = service._repo.list_tasks_for_work(TENANT, work["id"])
+        group = next(task for task in tasks if task["kind"] == "GROUP")
+        children = [task for task in tasks if task["kind"] == "ACTION"]
+        self.assertEqual(group["request_hash"], canonical_json.payload_hash(group["request_snapshot"]))
+        self.assertEqual(group["request_hash"], decision["payload_hash"])
+        self.assertEqual(len(children), 2)
+        for child in children:
+            self.assertEqual(child["request_hash"], canonical_json.payload_hash(child["request_snapshot"]))
+
+    def test_valid_hash_with_stale_revision_is_rejected_without_creating_tasks(self) -> None:
+        service, work, decision = self._pending_decision()
+
+        self._assert_stale_rejection_has_no_execution(
+            service, work, decision, if_match_revision=decision["revision"] - 1,
+            if_match_payload_hash=decision["payload_hash"],
+        )
+
+    def test_client_modified_display_payload_hash_is_rejected_without_creating_tasks(self) -> None:
+        service, work, decision = self._pending_decision()
+        modified_display_payload = dict(decision["display_payload"])
+        modified_display_payload["content"] = "未重新核准的內容變更"
+        modified_hash = canonical_json.payload_hash(modified_display_payload)
+        self.assertNotEqual(modified_hash, decision["payload_hash"])
+
+        self._assert_stale_rejection_has_no_execution(
+            service, work, decision, if_match_revision=decision["revision"],
+            if_match_payload_hash=modified_hash,
+        )
+
+    def test_retired_workbench_canonical_json_module_cannot_be_imported(self) -> None:
+        with self.assertRaises(ModuleNotFoundError):
+            importlib.import_module("services.workbench.canonical_json")
 
 
 class TenantAndApprovalTimingGuards(unittest.TestCase):
