@@ -737,6 +737,7 @@ def hidden(tmp_path_factory):
     repo.write("scripts/module.sh", 'python3 -m "$1"\n')
     repo.write("scripts/code.sh", """python3 -c "assert __import__('hel' + 'per').VALUE == 1"\n""")
     repo.write("deploy/guides.txt", "docs/guide.md\n")
+    repo.write("deploy/scripts.txt", "helper.py\n")
     for path, text in READS.items():
         repo.write(path, text)
     repo.write("scripts/show.py", "import argparse\nparser = argparse.ArgumentParser()\nparser.add_argument('file')\n"
@@ -1035,6 +1036,7 @@ SAYS = ' == "說明\\n"'
     'run = subprocess.run; run(["grep", "-q", "說明", os.environ["GUIDE"]], check=True)',
     'subprocess.run(\'grep -q 說明 "$FOLDER/$FILE"\', shell=True, check=True)',
     'subprocess.run(["xargs", "grep", "-q", "說明"], input=os.environ["GUIDES"], text=True, check=True)',
+    'assert subprocess.check_output(["xargs", "cat"], input=os.environ["GUIDES"], text=True)SAYS',
     'subprocess.run([sys.executable, "scripts/show.py", os.environ["GUIDE"]], check=True)',
     'subprocess.run(["sh", "scripts/grep.sh"], check=True)',
 ]])
@@ -1124,6 +1126,7 @@ def test_helper_that_is_only_imported_does_not_hide_a_missed_selection(repo, pat
     'cmd = ["find"]; cmd.append("."); cmd += ["-name", "*.md", "-size", "13c"]; assert not subprocess.check_output(cmd)',
     'assert not subprocess.check_output(["env", "LC_ALL=C", "find", ".", "-name", "*.md", "-size", "13c"])',
     'assert not subprocess.check_output(["sh", "-c", "find . -name \'*.md\' -size 13c"])',
+    'assert not subprocess.check_output(["sh", "-c", "find . -path ./docs/guide.md -size 13c"])',
     "subprocess.run(\"grep -rq --include='*.md' 說明 .\", shell=True, check=True)",
     "subprocess.run(\"grep -rq --include='*.md' 說明\", shell=True, check=True)",
     'subprocess.run(["grep", "-rq", "--include=*.md", "說明"], check=True)',
@@ -1145,7 +1148,8 @@ def test_program_walking_from_the_root_is_always_selected(hidden, body):
     'subprocess.run(["python3", p], check=True)',
     'subprocess.run(f"{sys.executable} {p}", shell=True, check=True)',
     'subprocess.run(\'python3 "$MODULE.py"\', shell=True, check=True)',
-]] + ['import runpy; assert all(runpy.run_path(f"{name}.py")["VALUE"] == 1 for name in ("helper",))'])
+]] + ['subprocess.run([sys.executable, open("deploy/scripts.txt").read().strip()], check=True)',
+      'import runpy; assert all(runpy.run_path(f"{name}.py")["VALUE"] == 1 for name in ("helper",))'])
 def test_script_found_by_an_unresolved_path_selects_the_caller(hidden, body):
     assert hidden[body]
 
