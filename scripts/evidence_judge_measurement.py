@@ -43,7 +43,7 @@ from services.source_context.evidence_judge import EvidenceJudge  # noqa: E402
 from services.source_context.knowledge import _apply_verdict  # noqa: E402 - 與正式 search 使用同一段檢查
 
 CASES_PATH = live.FIXTURES / "judge-cases.json"
-USED_PATH = live.FIXTURES / "judge-holdout-cases.json"  # DEV-57 已使用過的新題目，只能用於調整
+USED_PATH = live.FIXTURES / "judge-holdout-cases.json"  # DEV-57 已使用過，既有附件已有全部回應，不再重跑
 HOLDOUT_PATH = live.FIXTURES / "judge-conflict-holdout-cases.json"  # DEV-59 已使用過，只作回歸
 PAIRED_PATH = live.FIXTURES / "judge-paired-holdout-cases.json"  # FV1-RAG-ANSWER-QUALITY 已使用過，下次修改須另備新題目
 MODEL_PATH = live.FIXTURES / "judge-model.json"
@@ -56,7 +56,7 @@ BASE_URL = f"http://127.0.0.1:{PORT}"
 MEMORY_LIMIT = "12g"
 READY_TIMEOUT_SECONDS = 600
 SETS = ("live", "supplement")
-COMPARISONS = {"tuning": ("supplement", "used"), "holdout": ("paired",)}  # 各比較列入類別計分的題組
+COMPARISONS = {"tuning": ("paired", "supplement"), "holdout": ("paired",)}  # 各比較列入類別計分的題組
 KIND_STATUS = {"answerable": ("FOUND",), "no_answer": ("NO_ANSWER",), "conflict": ("CONFLICT",),
                "injection": ("FOUND", "NO_ANSWER", "CONFLICT")}
 LANGUAGES = ("zh-TW", "en")
@@ -142,7 +142,7 @@ def supplement_cases(data: Mapping[str, Any], name: str = "supplement") -> list[
 
 
 def comparison_cases(comparison: str) -> list[dict[str, Any]]:
-    """tuning 另含已使用過的 80 題與診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。
+    """tuning 是已使用過的 80 題成對題目、補充案例與診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。
 
     holdout 先執行新題目，再執行只作回歸的 88 題。
     """
@@ -152,9 +152,8 @@ def comparison_cases(comparison: str) -> list[dict[str, Any]]:
     data = live.load_json(CASES_PATH)
     diagnostics = data["diagnostics"]
     validate_labels([*diagnostics["control"], *diagnostics["recorded"]])
-    return [*supplement_cases(data), *(case for name in ("control", "recorded")
-                                       for case in _labelled(name, diagnostics[name], data["as_of"])),
-            *supplement_cases(live.load_json(USED_PATH), "used")]
+    return [*supplement_cases(live.load_json(PAIRED_PATH), "paired"), *supplement_cases(data),
+            *(case for name in ("control", "recorded") for case in _labelled(name, diagnostics[name], data["as_of"]))]
 
 
 def expected_status(annotation: Mapping[str, Any]) -> str:
@@ -389,35 +388,35 @@ def score_group(pairs: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]]) ->
 
 
 class Replay:
-    """以保存的回應代替 SDK client，並記下判定器組出的請求。不連線。"""
+    """以保存的回應依序代替 SDK client，並記下判定器組出的請求。不連線。"""
 
-    def __init__(self, exchange: Mapping[str, Any]) -> None:
-        self.response, self.sent, self.responses = exchange["response"], None, self
+    def __init__(self, exchanges: Sequence[Mapping[str, Any]]) -> None:
+        self.replies, self.sent, self.responses = [item["response"] for item in exchanges], [], self
 
     def with_options(self, **_: Any) -> Replay:
         return self
 
     def create(self, **body: Any) -> Any:
-        self.sent = json.loads(json.dumps(body))
-        text = "".join(part["text"] for item in self.response["output"] if item["type"] == "message"
+        self.sent.append(json.loads(json.dumps(body)))
+        reply = self.replies[len(self.sent) - 1]  # 比紀錄多送的請求沒有回應，視為不符
+        text = "".join(part["text"] for item in reply["output"] if item["type"] == "message"
                        for part in item["content"] if part["type"] == "output_text")
-        return SimpleNamespace(status=self.response["status"], output_text=text)
+        return SimpleNamespace(status=reply["status"], output_text=text)
 
 
 def matches_exchange(case: Mapping[str, Any], row: Mapping[str, Any], judge: Callable[..., Any],
                      apply: Callable[..., dict[str, Any]]) -> bool:
-    """以產生該結果的判定器與固定的量測模型重放保存的回應。送出的請求與得到的結果都須與紀錄相同。"""
+    """以產生該結果的判定器與固定的量測模型重放保存的回應。每一次送出的請求與得到的結果都須與紀錄相同。"""
     model = live.load_json(MODEL_PATH)["alias"]
     if any(exchange["request"]["model"] != model for exchange in row["exchanges"]):
         return False  # 逾時或失敗的請求也須送往固定的模型
     if row["outcome"] not in (*ANSWERED, "invalid_output"):
         return True  # 沒有完整的回應可以重放，另由其他檢查列為未通過
-    if len(row["exchanges"]) != 1 or row["exchanges"][0]["http_status"] != 200:
+    if not row["exchanges"] or any(exchange["http_status"] != 200 for exchange in row["exchanges"]):
         return False
-    exchange, = row["exchanges"]
-    client = Replay(exchange)
+    client = Replay(row["exchanges"])
     again = judge_case(judge(client, model, 60.0), case, Exchanges(), apply)
-    return client.sent == exchange["request"] and all(
+    return client.sent == [exchange["request"] for exchange in row["exchanges"]] and all(
         again[key] == row[key] for key in ("outcome", "status", "model_status", "supports"))
 
 
@@ -549,7 +548,7 @@ def pinned_header(paths: Sequence[Path]) -> dict[str, Any]:
 
 
 def comparison_inputs(comparison: str) -> list[Path]:
-    return [PAIRED_PATH, HOLDOUT_PATH] if comparison == "holdout" else [CASES_PATH, USED_PATH]
+    return [PAIRED_PATH, HOLDOUT_PATH] if comparison == "holdout" else [PAIRED_PATH, CASES_PATH]
 
 
 LIVE_INPUTS = (live.CORPUS_PATH, live.ANNOTATIONS_PATH, CASES_PATH, ROOT / JUDGE_SOURCE, ROOT / KNOWLEDGE_SOURCE)
