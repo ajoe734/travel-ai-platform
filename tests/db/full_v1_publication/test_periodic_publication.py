@@ -18,6 +18,7 @@ from services.authorization.repository import PostgresAuthorizationRepository
 from services.insights import InsightService
 from services.publication.service import PublicationError, PublicationService
 from services.publication import schedule as publication_schedule
+from services.publication import worker as publication_worker
 from services.publication.schedule import control, follow_order_change, prepare, register, report_manual
 from services.publication.worker import run_due, _claim, _perform, _save
 from services.publication.schedule import detail
@@ -285,9 +286,12 @@ class ImmediateChannel(Channel):
         return self.read_channel(tenant, channel, external, now)
 
 
-@pytest.mark.parametrize("invalid_work", [None, {"tenant_id": "other", "id": "work"},
-                                           {"tenant_id": "tenant", "id": "other"}])
-def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_and_key(stores, monkeypatch, invalid_work):
+@pytest.mark.parametrize("stage, expected_action", [
+    ("NOT_STARTED", "DISPATCH"), ("LIVE", "CHECK"), ("UNKNOWN", "RECONCILE"),
+])
+@pytest.mark.parametrize("invalid_kind", ["missing", "cross_tenant", "wrong_id"])
+def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_and_key(
+        stores, monkeypatch, invalid_kind, stage, expected_action):
     """正式 schema/repository 下，只有 Work 讀取邊界注入衝突。"""
     session, store, _ = stores
     tenant, work, account = store["store"], store["work"], store["account"]
@@ -295,7 +299,9 @@ def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_a
     with session.command(scope) as ctx:
         source = put(ctx, store, [fact("舊版", service=service_id, channel="OTA", predicate="description",
             valid_from=now-timedelta(days=1), valid_to=now+timedelta(days=1))], kind="SYSTEM")
-        channel = ImmediateChannel(MockAccount(tenant, account, now.isoformat(), environment="test"), "ok", source)
+        adapter = ImmediateChannel if stage != "UNKNOWN" else Channel
+        channel = adapter(MockAccount(tenant, account, now.isoformat(), environment="test"),
+                          "timeout" if stage == "UNKNOWN" else "ok", source)
         for operation in ("publication.update", "publication.read"):
             full_v1.record_capability(ctx.conn, tenant_id=tenant, descriptor=channel.describe_capability(operation),
                                       contract_version="v1")
@@ -319,6 +325,10 @@ def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_a
         assert register(ctx, publication_id) == task_id
         business_key = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=task_id)["business_key"]
 
+    if stage != "NOT_STARTED":
+        run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
+        make_due(session, scope, tenant, task_id, datetime.now(timezone.utc))
+
     def snapshot():
         with session.command(scope) as ctx:
             return tuple(tuple(ctx.conn.execute(query, (tenant,)).fetchall()) for query in (
@@ -331,18 +341,113 @@ def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_a
 
     before = snapshot()
     original_get_work = publication_schedule.works.get_work
+    invalid_work = ({"missing": None,
+                     # tenant 及 work 都來自正式 store；cross-tenant 只改 tenant，
+                     # wrong-id 則保留同 tenant，避免由錯 tenant 先短路。
+                     "cross_tenant": {"tenant_id": str(uuid4()), "id": work},
+                     "wrong_id": {"tenant_id": store["store"], "id": str(uuid4())}}[invalid_kind])
     monkeypatch.setattr(publication_schedule.works, "get_work", lambda *_args, **_kwargs: invalid_work)
+    formal_action = publication_worker.next_action
+    action = Mock(wraps=formal_action)
+    monkeypatch.setattr(publication_worker, "next_action", action)
     resolver = Mock(return_value=channel)
     with pytest.raises(PublicationError, match="SCHEDULE_CONFLICT"):
         run_due(session, scope, work, resolver, authorize=lambda *_: True)
     assert snapshot() == before
+    assert action.call_count == 1 and formal_action(*action.call_args.args) == expected_action
     resolver.assert_not_called()
     assert not channel.calls
 
     monkeypatch.setattr(publication_schedule.works, "get_work", original_get_work)
     resumed = run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
     assert resumed["items"][0]["task_id"] == task_id
-    assert channel.calls == [("write", business_key)]
+    if stage == "NOT_STARTED":
+        assert channel.calls == [("write", business_key)]
+    elif stage == "LIVE":
+        assert channel.calls == [("write", business_key)]
+    else:
+        assert channel.calls == [("write", business_key), ("read", business_key)]
+
+
+@pytest.mark.parametrize("injection", ["after_claim", "after_reply"])
+def test_post_claim_work_conflict_commits_lease_release_without_mutating_publication_state(stores, monkeypatch, injection):
+    """TX2 衝突先提交 release；detail 的 reload 不得把它回滾。"""
+    session, store, _ = stores
+    tenant, work, account = store["store"], store["work"], store["account"]
+    scope, now, service_id = session.switch(tenant), datetime.now(timezone.utc), str(uuid4())
+    with session.command(scope) as ctx:
+        source = put(ctx, store, [fact("舊版", service=service_id, channel="OTA", predicate="description",
+            valid_from=now-timedelta(days=1), valid_to=now+timedelta(days=1))], kind="SYSTEM")
+        channel = Channel(MockAccount(tenant, account, now.isoformat(), environment="test"), "ok", source)
+        for operation in ("publication.update", "publication.read"):
+            full_v1.record_capability(ctx.conn, tenant_id=tenant, descriptor=channel.describe_capability(operation),
+                                      contract_version="v1")
+        change = dict(account=account, environment="MOCK", external_ref=source, if_match="1",
+            interval_seconds=60, due_at=now.isoformat(), expires_at=(now+timedelta(hours=1)).isoformat(),
+            contract_version="v1", api_product_version="mock-v1", patch={"description": "新版"},
+            mode="UPDATE", notify="EXCEPTIONS")
+        proposal = InsightService().propose_change(ctx.conn, tenant_id=tenant, case_id=store["case"], work_id=work,
+            insight_id=None, evidence_refs=[{"ref": source}], hypothesis_refs=[],
+            content_diff={"channel_changes": {"OTA": change}}, cost_impact={"labor": "10"},
+            shared_resource_impact={"guide": "shared"}, required_material=[])
+        content = InsightService().approve_proposal_for_service_version(ctx.conn, tenant_id=tenant,
+            proposal_id=proposal["id"], expected_revision=1, now=now.isoformat(), base_content={}, ctx=ctx,
+            service_id=service_id, channels={"OTA": ["description"]})
+        approval, when = _approval(ctx.conn, tenant, work, service_id, 2, content, [("OTA", account)])
+        target = dict(channel="OTA", connector_account_id=account, environment="MOCK")
+        repo.set_channel_access(ctx.conn, tenant_id=tenant, **target, publication_enabled=True, reason=None)
+        publication_id, task_id = next(iter(prepare(ctx, proposal_id=proposal["id"], expected_revision=2,
+            now=when, base_content={}, service_id=service_id, version=2, approval_id=approval,
+            targets=[target], connectors={("OTA", account, "MOCK"): channel})["tasks"].items()))
+        assert register(ctx, publication_id) == task_id
+        business_key = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=task_id)["business_key"]
+
+    tables = (
+        "SELECT id,status,revision,submitted_version,observed_version FROM channel_publication WHERE tenant_id=%s ORDER BY id",
+        "SELECT task_id,state,due_at FROM operation_schedule WHERE tenant_id=%s ORDER BY task_id",
+        "SELECT work_id,sequence,event_type,payload FROM work_event WHERE tenant_id=%s ORDER BY work_id,sequence",
+        "SELECT id,aggregate_type,aggregate_id,sequence,event_type,payload FROM outbox_event WHERE tenant_id=%s ORDER BY id",
+    )
+    phase, expected = {"missing": False}, []
+    original_get_work, original_record = publication_schedule.works.get_work, tasks.record_attempt
+
+    def get_work(conn, *, tenant_id, work_id):
+        if phase["missing"]:
+            return None
+        return original_get_work(conn, tenant_id=tenant_id, work_id=work_id)
+
+    def record_attempt(conn, **kwargs):
+        result = original_record(conn, **kwargs)
+        expected[:] = [tuple(conn.execute(query, (tenant,)).fetchall()) for query in tables]
+        if injection == "after_claim":
+            phase["missing"] = True
+        return result
+
+    monkeypatch.setattr(publication_schedule.works, "get_work", get_work)
+    monkeypatch.setattr(tasks, "record_attempt", record_attempt)
+    if injection == "after_reply":
+        submit = channel.submit_conditional
+        def reply_then_remove(*args):
+            result = submit(*args)
+            phase["missing"] = True
+            return result
+        monkeypatch.setattr(channel, "submit_conditional", reply_then_remove)
+
+    with pytest.raises(PublicationError, match="SCHEDULE_CONFLICT"):
+        run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
+    with session.command(scope) as ctx:
+        actual = [tuple(ctx.conn.execute(query, (tenant,)).fetchall()) for query in tables]
+        task = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=task_id)
+        assert actual == expected and task["lease_holder"] is None and task["lease_until"] is None
+
+    phase["missing"] = False
+    with session.command(scope) as ctx:
+        ctx.conn.execute("UPDATE channel_publication SET updated_at=clock_timestamp()-interval '6 minutes' WHERE tenant_id=%s AND id=%s",
+                         (tenant, publication_id))
+    make_due(session, scope, tenant, task_id, datetime.now(timezone.utc))
+    resumed = run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
+    assert resumed["items"][0]["task_id"] == task_id
+    assert channel.calls == (([] if injection == "after_claim" else [("write", business_key)]) + [("read", business_key)])
 
 
 def test_five_channels_resume_only_two_failed(stores):

@@ -188,9 +188,21 @@ def _perform(session, scope, claim, connector, authorize):
         now = datetime.now(timezone.utc)
         try:
             task, row, control, state, now = _owned(ctx, claim)
-            tenant, plan = ctx.tenant, task["request_snapshot"]
-            if task["lease_until"] <= now:
-                raise PublicationError("STALE_ATTEMPT")
+        except PublicationError as exc:
+            # A Work may disappear after TX1.  Return this one conflict to
+            # tick so it can durably release the already-claimed fence.  Do
+            # not turn any other ownership failure into a normal guard result.
+            if str(exc) != "SCHEDULE_CONFLICT":
+                raise
+            return Failed("PUBLICATION_GUARD_REJECTED", str(exc), False,
+                          SideEffectDisposition.NOT_APPLIED, (), now.isoformat())
+        tenant, plan = ctx.tenant, task["request_snapshot"]
+        # A fence is an ownership boundary, not a policy rejection.  In
+        # particular, an expired dispatch lease must not write BLOCKED or
+        # advance a schedule before the next owner reconciles it.
+        if task["lease_until"] <= now:
+            raise PublicationError("STALE_ATTEMPT")
+        try:
             if claim.action != "RECONCILE" and control != "ACTIVE":
                 raise PublicationError("SCHEDULE_INACTIVE")
             _gate(ctx, task, row, now, connector, claim.action, authorize)
@@ -223,7 +235,7 @@ def _save(ctx, claim, result):
         # original business key rather than replaying the write.
         tasks.release_lease(ctx.conn, tenant_id=ctx.tenant, task_id=claim.task_id,
                             fence_token=claim.fence)
-        return
+        return "SCHEDULE_CONFLICT"
     plan, tenant, conn = task["request_snapshot"], ctx.tenant, ctx.conn
     key = dict(tenant_id=tenant, task_id=task["id"], fence_token=claim.fence)
     if (isinstance(result, Failed) and result.code == "PUBLICATION_GUARD_REJECTED"
@@ -231,7 +243,7 @@ def _save(ctx, claim, result):
         # 領取後才發現原 Work 不存在或不相符時，只解除本次 lease。不得將其
         # 寫成渠道結果、觀測或排程推進，否則會掩蓋資料歸屬衝突。
         tasks.release_lease(conn, **key)
-        return
+        return "SCHEDULE_CONFLICT"
     if (claim.action == "CHECK" and isinstance(result, Failed)
             and result.code == "PUBLICATION_GUARD_REJECTED"):
         # 閘門在渠道 I/O 前拒絕，不建立渠道觀測或異常通知。
@@ -239,7 +251,7 @@ def _save(ctx, claim, result):
               reason=result.message, guard_rejected=True, status=row["status"])
         tasks.release_lease(conn, **key)
         repo.advance_schedule(conn, tenant, task["id"], state, now+timedelta(seconds=plan["interval_seconds"]))
-        return
+        return None
     original = result
     data = observed(result, plan, tenant)
     stale = data is not None and not row["created_at"] <= _parse_instant(result.observed_at) <= now
@@ -290,6 +302,7 @@ def _save(ctx, claim, result):
     tasks.release_lease(conn, **key)
     repo.advance_schedule(conn, tenant, task["id"], state, due)
     engine.aggregate_work(conn, tenant_id=tenant, work_id=task["work_id"], now=now.isoformat())
+    return None
 
 
 def tick(session, scope, task_id, connector, *, authorize):
@@ -299,7 +312,13 @@ def tick(session, scope, task_id, connector, *, authorize):
             return detail(ctx, task_id)
     result = _perform(session, scope, claim, connector, authorize)
     with session.command(scope) as ctx:
-        _save(ctx, claim, result)
+        conflict = _save(ctx, claim, result)
+    # The release transaction must commit before surfacing the conflict.  Do
+    # not call detail in that transaction: detail reloads the original Work
+    # and would roll the release back when that Work is gone.
+    if conflict == "SCHEDULE_CONFLICT":
+        raise PublicationError(conflict)
+    with session.command(scope) as ctx:
         return detail(ctx, task_id)
 
 

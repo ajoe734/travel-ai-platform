@@ -75,6 +75,30 @@ def test_register_replay_checks_original_work_before_returning_existing_task(mon
                                    business_key="publication:work:ota")
 
 
+@pytest.mark.parametrize("existing_work", ["other-work", None])
+def test_register_replay_rejects_existing_task_with_different_original_work(monkeypatch, existing_work):
+    """既存 business key 也不能跳過原 Work 的同一性核對。"""
+    ctx = SimpleNamespace(conn=Mock(), tenant="tenant", require=Mock())
+    row = {"id": "publication", "service_id": "service", "business_key": "publication:work:ota", "channel": "OTA",
+           "connector_account_id": "account", "environment": "MOCK", "desired_version": 2,
+           "content": {"publication_sources": {"work_id": "work"}, "eng11_proposal": {"asset_uses": []},
+                       "channel_changes": {"OTA": {"account": "account", "environment": "MOCK",
+                           "external_ref": "source", "if_match": "1", "contract_version": "v1",
+                           "api_product_version": "mock-v1", "patch": {"description": "新版"},
+                           "mode": "UPDATE", "notify": "SUMMARY", "interval_seconds": 60,
+                           "due_at": "2000-01-01T00:00:00+00:00",
+                           "expires_at": "2999-01-01T00:00:00+00:00"}}}}
+    monkeypatch.setattr(schedule.repo, "get_publication_service_version", Mock(return_value=row))
+    monkeypatch.setattr(schedule.works, "get_work", Mock(return_value={"tenant_id": "tenant", "id": "work"}))
+    monkeypatch.setattr(schedule.tasks, "get_execution_task_by_business_key", Mock(return_value={
+        "id": "original-task", "work_id": existing_work,
+        "request_hash": schedule.payload_hash(schedule.target(row)),
+    }))
+
+    with pytest.raises(worker.PublicationError, match="SCHEDULE_CONFLICT"):
+        schedule.register(ctx, "publication")
+
+
 @pytest.mark.parametrize(("status", "expected"), [
     ("NOT_STARTED", "DISPATCH"), ("LIVE", "CHECK"), ("UNKNOWN", "RECONCILE"),
 ])
@@ -150,6 +174,26 @@ def test_save_conflict_after_channel_reply_only_releases_fence(monkeypatch):
     events.assert_not_called()
     observations.assert_not_called()
     advanced.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["DISPATCH", "CHECK", "RECONCILE"])
+def test_expired_lease_remains_stale_attempt_and_writes_nothing(monkeypatch, action):
+    """只把 Work 衝突轉為 guard；逾期 fence 不可落入 _save 的拒絕分支。"""
+    now = datetime.now(timezone.utc)
+    ctx = SimpleNamespace(conn=Mock(), tenant="tenant", actor="user", scope=SimpleNamespace(revision=1))
+    session = SimpleNamespace(command=lambda _: nullcontext(ctx))
+    claim = worker.Claim("task", "attempt", 1, action, None, None)
+    task = {"id": "task", "work_id": "work", "lease_fence_token": 1, "lease_holder": "owner",
+            "lease_until": now.replace(year=2000), "request_snapshot": {"contract_version": "v1"}}
+    row = {"id": "publication", "revision": 1}
+    connector = SimpleNamespace(submit_conditional=Mock(), read_channel=Mock())
+    monkeypatch.setattr(worker, "load", Mock(return_value=(task, row, "ACTIVE", "SENT", now, now)))
+
+    with pytest.raises(worker.PublicationError, match="STALE_ATTEMPT"):
+        worker._perform(session, ctx.scope, claim, connector, Mock(return_value=True))
+
+    connector.submit_conditional.assert_not_called()
+    connector.read_channel.assert_not_called()
 
 
 def test_formal_run_due_rejects_missing_work_before_resolver_or_channel_io(monkeypatch):
