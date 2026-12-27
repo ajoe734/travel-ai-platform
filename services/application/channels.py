@@ -31,10 +31,8 @@ def apply(conn, store, context, action, body, key, now):
     ids = identity(store)
     subject = Subject(tenant, "DIRECT", ids.subject_id)
     resolver = PersistentIdentityResolver(conn, lambda who: ids if who == subject else None)
-    if action in ("text", "call", "book") and not resolver.current_view(subject, case):
+    if action in ("text", "call") and not resolver.current_view(subject, case):
         raise PermissionError
-    if action == "book":
-        return
     fields = {"call": set(), "end": {"session_id"}, "text": {"message"},
               "complain": {"message", "category", "expectation"}}
     if action not in fields or set(body) != fields[action] or any(

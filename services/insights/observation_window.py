@@ -50,9 +50,25 @@ def window(start: date, end: date, timezone: str, minimum_sample: int, source_ke
             "minimum_sample": minimum_sample, "sources": [[k, r] for k, r in sorted(keys)]}
 
 
+def boundaries(plan):
+    """Keep the original baseline when an observation end-date is extended."""
+    zone = source_zone(plan["timezone"], error="INVALID_OBSERVATION_WINDOW")
+    before, start, original = _boundaries(
+        date.fromisoformat(plan["start"]), date.fromisoformat(plan.get("original_end", plan["end"])), zone)
+    end = date.fromisoformat(plan["end"])
+    if end < original:
+        raise ValueError("INVALID_OBSERVATION_WINDOW")
+    days = (before, start, end)
+    if end > original:
+        local_cutoffs(days, zone)
+    return days
+
+
 def phase(plan, now):
     instant = parse_timestamp(now)
     zone = source_zone(plan["timezone"], error="INVALID_OBSERVATION_WINDOW")
+    if plan.get("control") == "STOP":
+        return "STOPPED"
     for boundary, state in (("start", "SCHEDULED"), ("end", "OBSERVING")):
         if instant < datetime.combine(date.fromisoformat(plan[boundary]), time.min, zone):
             return state
@@ -73,11 +89,9 @@ def observations(plan, sources, now):
     instant = parse_timestamp(now)
     if any(parse_timestamp(s.updated_at) > instant for s in snapshots):
         raise ValueError("FUTURE_SNAPSHOT")
-    boundaries = _boundaries(date.fromisoformat(plan["start"]), date.fromisoformat(plan["end"]),
-                             source_zone(plan["timezone"], error="INVALID_OBSERVATION_WINDOW"))
     baseline, observation = calculate_periods(
         snapshots, tenant_id=tenant, store_id=tenant, case_id=plan["case_id"],
-        boundaries=boundaries, minimum_sample=plan["minimum_sample"])
+        boundaries=boundaries(plan), minimum_sample=plan["minimum_sample"])
     results = []
     for period, items in (("baseline", baseline), ("observation", observation)):
         for item in items:

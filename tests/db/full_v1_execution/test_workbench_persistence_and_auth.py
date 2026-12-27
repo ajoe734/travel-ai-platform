@@ -8,6 +8,7 @@ import pytest
 
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from db.repository import db, execution_repository, full_v1, outbox_inbox_repository
+from services.authorization import canonical_json
 from services.authorization.errors import AuthorizationError
 from services.workbench.errors import WorkNotFoundError
 from services.workbench.repository import PostgresWorkbenchRepository
@@ -152,6 +153,9 @@ def test_workbench_restart_persistence_fv1_auth_and_io_outside_tx(
     assert status_before_complete["status"] == "WAITING_EXTERNAL"
     assert status_before_complete["channels"] == {"WEB": "pending", "PARTNER": "pending"}
     assert sum(len(v) for v in status_before_complete["attempts"].values()) == 2
+    persisted_decision = restarted._repo.get_decision(tenant_a, decision["id"])
+    assert persisted_decision["canonicalization_version"] == canonical_json.CANONICALIZATION_VERSION
+    assert persisted_decision["payload_hash"] == canonical_json.payload_hash(persisted_decision["display_payload"])
 
     # 跨租戶隔離
     with pytest.raises(WorkNotFoundError):
@@ -173,8 +177,11 @@ def test_workbench_restart_persistence_fv1_auth_and_io_outside_tx(
         assert "work.completed" in [e["event_type"] for e in outbox]
         tasks = execution_repository.list_tasks_for_work(check_conn, tenant_id=tenant_a, work_id=work["id"])
         group_task = next(t for t in tasks if t["kind"] == "GROUP")
+        assert group_task["request_hash"] == canonical_json.payload_hash(group_task["request_snapshot"])
+        assert group_task["request_hash"] == persisted_decision["payload_hash"]
         assert group_task["authorization_use_id"] is not None
         for child in (t for t in tasks if t["kind"] == "ACTION"):
+            assert child["request_hash"] == canonical_json.payload_hash(child["request_snapshot"])
             assert child["authorization_use_id"] == group_task["authorization_use_id"]
             assert child["manifest_item_id"] is not None
 

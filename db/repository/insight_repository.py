@@ -452,6 +452,13 @@ def _one(conn: Any, sql: str, columns: list[str], values: tuple[Any, ...]) -> di
     return row_as_dict(columns, row) if row else None
 
 
+def _insert_one(conn: Any, sql: str, columns: list[str], values: tuple[Any, ...]) -> dict[str, Any]:
+    row = _one(conn, sql, columns, values)
+    if row is None:
+        raise RuntimeError("INSERT_RESULT_MISSING")
+    return row
+
+
 _INSIGHT = ["tenant_id", "id", "case_id", "query_version", "metric_key", "period_start", "period_end", "numerator", "denominator", "coverage", "case_dedupe_version", "observed_facts", "hypotheses", "evidence_refs", "result_hash"]
 _PROPOSAL = ["tenant_id", "id", "case_id", "work_id", "insight_id", "revision", "status", "evidence_refs", "hypothesis_refs", "content_diff", "cost_impact", "shared_resource_impact", "required_material"]
 _ASSET = ["tenant_id", "id", "material_request_id", "proposal_id", "parent_asset_id", "source_scope", "media_kind", "source_ref", "content_hash", "scan_status", "lifecycle_status", "metadata"]
@@ -463,7 +470,7 @@ def create_insight(conn: Any, *, tenant_id: str, insight_id: str, case_id: str, 
                    coverage: dict[str, Any], case_dedupe_version: str, observed_facts: list[dict[str, Any]],
                    hypotheses: list[dict[str, Any]], evidence_refs: list[dict[str, Any]], result_hash: str) -> dict[str, Any]:
     verify_proposal_evidence_refs(conn, tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs)
-    return _one(conn, """INSERT INTO operating_insight (tenant_id,id,case_id,query_version,metric_key,period_start,period_end,numerator,denominator,coverage,case_dedupe_version,observed_facts,hypotheses,evidence_refs,result_hash)
+    return _insert_one(conn, """INSERT INTO operating_insight (tenant_id,id,case_id,query_version,metric_key,period_start,period_end,numerator,denominator,coverage,case_dedupe_version,observed_facts,hypotheses,evidence_refs,result_hash)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING tenant_id,id,case_id,query_version,metric_key,period_start,period_end,numerator,denominator,coverage,case_dedupe_version,observed_facts,hypotheses,evidence_refs,result_hash""", _INSIGHT,
         (tenant_id, insight_id, case_id, query_version, metric_key, period_start, period_end, json.dumps(numerator), json.dumps(denominator), json.dumps(coverage), case_dedupe_version, json.dumps(observed_facts), json.dumps(hypotheses), json.dumps(evidence_refs), result_hash))
 
@@ -472,7 +479,7 @@ def create_proposal(conn: Any, *, tenant_id: str, proposal_id: str, case_id: str
                     evidence_refs: list[dict[str, Any]], hypothesis_refs: list[dict[str, Any]], content_diff: dict[str, Any],
                     cost_impact: dict[str, Any], shared_resource_impact: dict[str, Any], required_material: list[dict[str, Any]]) -> dict[str, Any]:
     verify_proposal_evidence_refs(conn, tenant_id=tenant_id, case_id=case_id, evidence_refs=evidence_refs)
-    return _one(conn, """INSERT INTO change_proposal (tenant_id,id,case_id,work_id,insight_id,status,evidence_refs,hypothesis_refs,content_diff,cost_impact,shared_resource_impact,required_material)
+    return _insert_one(conn, """INSERT INTO change_proposal (tenant_id,id,case_id,work_id,insight_id,status,evidence_refs,hypothesis_refs,content_diff,cost_impact,shared_resource_impact,required_material)
         VALUES (%s,%s,%s,%s,%s,'DISCUSSING',%s,%s,%s,%s,%s,%s) RETURNING tenant_id,id,case_id,work_id,insight_id,revision,status,evidence_refs,hypothesis_refs,content_diff,cost_impact,shared_resource_impact,required_material""", _PROPOSAL,
         (tenant_id, proposal_id, case_id, work_id, insight_id, json.dumps(evidence_refs), json.dumps(hypothesis_refs), json.dumps(content_diff), json.dumps(cost_impact), json.dumps(shared_resource_impact), json.dumps(required_material)))
 
@@ -621,6 +628,16 @@ def observation_event(conn, binding, message_id):
           AND body->>'schema'='improvement-window-v1'
         """, (binding["tenant_id"], binding["proposal_id"], message_id)).fetchone()
     return row[0] if row else None
+
+
+def observation_controls(conn, binding):
+    """Return every immutable control for one proposal revision in append order."""
+    return conn.execute("""
+        SELECT id::text, body FROM merchant_discussion_message
+        WHERE tenant_id=%s AND proposal_id=%s AND body->>'schema'='improvement-window-v1'
+          AND body->>'revision'=%s AND body ? 'control'
+        ORDER BY sequence
+        """, (binding["tenant_id"], binding["proposal_id"], str(binding["revision"]))).fetchall()
 
 
 def observation_results(conn, binding, ids):

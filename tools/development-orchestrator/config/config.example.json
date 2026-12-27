@@ -40,6 +40,20 @@
       "dispatch_memory_high_bytes": 2684354560,
       "dispatch_pressure_avg10": 60.0
     },
+    "disk_guard": {
+      "enabled": true,
+      "path": ".",
+      "warn_usage_percent": 80.0,
+      "cleanup_usage_percent": 85.0,
+      "block_dispatch_usage_percent": 85.0,
+      "min_free_gb": 5.0,
+      "check_interval_seconds": 30.0,
+      "notification_cooldown_seconds": 300.0,
+      "cleanup_interval_seconds": 3600.0,
+      "worktree_retention_days": 3.0,
+      "max_worktrees_removed_per_tick": 200,
+      "remove_dirty_worktrees": false
+    },
     "worker_workspace_cleanup": {
       "enabled": true,
       "archive_dirty_worktrees": true,

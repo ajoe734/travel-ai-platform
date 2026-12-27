@@ -57,6 +57,20 @@ class _RequoteRequired(WorkPhaseMismatchError):
     """報價、期限或旅客需求已改版，不能再喚醒原意圖。"""
 
 
+def booking_account(connector, tenant_id):
+    """收件與驗證均依實際連接器帳號，未識別環境不允許派送或查核。"""
+    account = getattr(connector, "account", None)
+    account_id = getattr(account, "account_id", None)
+    if (getattr(account, "tenant_id", None) != tenant_id or not _is_uuid(account_id)
+            or getattr(account, "store_id", tenant_id) != tenant_id):
+        raise WorkPhaseMismatchError("booking connector account mismatch")
+    raw = getattr(account, "environment", None)
+    environment = {"test": "MOCK", "mock": "MOCK", "sandbox": "SANDBOX", "production": "PRODUCTION"}
+    if not isinstance(raw, str) or raw.lower() not in environment:
+        raise WorkPhaseMismatchError("unknown booking connector environment")
+    return account_id, environment[raw.lower()]
+
+
 def _booking_snapshot(payload, decision_id):
     """從已展示內容重建確認標的。確認原件只可補入 required_consent_refs。"""
     tenant = payload["tenant_id"]
@@ -757,14 +771,14 @@ class FulfillmentService:
         already DONE/FAILED/CANCELLED is acknowledged into the inbox but
         never allowed to change task/Work state."""
         task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=task_id)
-        account_id = self._booking_account_id(tenant_id)
+        account_id, environment = booking_account(self._connector, tenant_id)
         if task is not None and _is_booking_root(task):
             self._assert_booking_binding(conn, tenant_id, task)
 
         raw_payload = {"task_id": task_id, "outcome": outcome, "external_ref": external_ref}
         raw_hash = _hash_snapshot(raw_payload)
         inbox_result = outbox_inbox_repository.record_inbound_event(
-            conn, tenant_id=tenant_id, event_id=event_id, connector_account_id=account_id, environment="MOCK",
+            conn, tenant_id=tenant_id, event_id=event_id, connector_account_id=account_id, environment=environment,
             producer=producer, source_event_id=source_event_id, raw_hash=raw_hash, raw_payload=raw_payload,
         )
         if inbox_result.outcome == outbox_inbox_repository.InboxOutcome.CONFLICT:
@@ -1049,13 +1063,6 @@ class FulfillmentService:
 
         return payload
 
-    def _booking_account_id(self, tenant_id):
-        account = getattr(self._connector, "account", None)
-        account_id = getattr(account, "account_id", None)
-        if getattr(account, "tenant_id", None) != tenant_id or not _is_uuid(account_id):
-            raise WorkPhaseMismatchError("booking connector account mismatch")
-        return account_id
-
     def _require_booking_source(self, tenant_id, payload):
         quote = payload.get("quote")
         if not isinstance(quote, dict) or quote.get("kind") not in ("experience", "lodging", "transport", "ticket", "travel_service"):
@@ -1064,7 +1071,7 @@ class FulfillmentService:
         source = inventory.get("account") if isinstance(inventory, dict) else None
         if (payload.get("tenant_id") != tenant_id or not isinstance(source, dict)
                 or inventory.get("tenant_id") != tenant_id or source.get("tenant_id") != tenant_id
-                or self._booking_account_id(tenant_id) != source.get("id")):
+                or booking_account(self._connector, tenant_id)[0] != source.get("id")):
             raise WorkPhaseMismatchError("booking connector account mismatch")
 
     def _require_dispatchable_quote(self, tenant_id, payload, now):
@@ -1218,6 +1225,7 @@ class FulfillmentService:
         self, conn, *, tenant_id: str, work_id: str, task: dict[str, Any], external_ref: str, evidence_ref: str,
         now: str, fence_token: int, source_revision: str | None = None,
     ) -> dict[str, Any]:
+        account_id, environment = booking_account(self._connector, tenant_id)
         task = execution_repository.update_task_status(
             conn, tenant_id=tenant_id, task_id=task["id"], expected_revision=task["revision"], new_status="DONE",
             fence_token=fence_token, next_run_at=None,
@@ -1225,12 +1233,12 @@ class FulfillmentService:
         order = fulfillment_repository.update_order_supplier_booking(
             conn, tenant_id=tenant_id, order_id=task["request_snapshot"]["order_id"],
             supplier_booking_status="CONFIRMED", external_ref=external_ref,
-            connector_account_id=self._booking_account_id(tenant_id),
+            connector_account_id=account_id,
         )
         evidence = work_repository.create_completion_evidence(
             conn, tenant_id=tenant_id, evidence_id=_new_id(), work_id=work_id, task_id=task["id"],
-            evidence_type="SUPPLIER_BOOKING_CONFIRMATION", environment="MOCK", external_ref=external_ref,
-            source_account=self._booking_account_id(tenant_id),
+            evidence_type="SUPPLIER_BOOKING_CONFIRMATION", environment=environment, external_ref=external_ref,
+            source_account=account_id,
             observed_at=now, verifier_version=VERIFIER_VERSION, source_revision=source_revision,
             verified_at=now, payload_ref=evidence_ref,
         )
@@ -1320,7 +1328,7 @@ class FulfillmentService:
         if "payment" in task["request_snapshot"]["quote"]["terms"]:
             order = fulfillment_repository.mark_supplier_rejected(
                 conn, tenant_id=tenant_id, order_id=task["request_snapshot"]["order_id"],
-                account=self._booking_account_id(tenant_id),
+                account=booking_account(self._connector, tenant_id)[0],
             )
             if order["payment_status"] == "CAPTURED":
                 payment.track(conn, tenant_id, task, order, now, SYSTEM_ACTOR)
@@ -1347,7 +1355,7 @@ class FulfillmentService:
         fulfillment_repository.update_order_supplier_booking(
             conn, tenant_id=tenant_id, order_id=task["request_snapshot"]["order_id"],
             supplier_booking_status="PENDING" if pending else "UNKNOWN", external_ref=external_ref,
-            connector_account_id=self._booking_account_id(tenant_id),
+            connector_account_id=booking_account(self._connector, tenant_id)[0],
         )
         work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
         work = work_repository.update_work_status(

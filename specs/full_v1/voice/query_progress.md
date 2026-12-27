@@ -29,6 +29,19 @@ VoiceQueryStarted、VoiceQueryWaiting、VoiceQueryCompleted 採 schema 1，依�
 不寫 voice_turn、音檔或逐字稿。一般播放與提示共用版本、控制者與 ACTIVE 檢查，
 同版本完成可在斷線時收尾。服務重建後仍可去重。
 
+## FV1-RETIRE-DUPLICATES-DEV-3 網關接回
+
+等待提示仍只有 `TravelGateway.query_progress` → `VoiceService.query_progress` →
+`apply_progress` 這一條入口；網關的 `audio_available` 是**必填**的可信媒體狀態，
+不從模型、工具引數或錄音同意推定。網關先拒絕非 `bool` 值，並在寫入前將原值傳遞
+給服務。`False` 到達兩秒門檻時仍只寫一次 `VoiceQueryWaiting`，回傳 text，且
+`speech`、`playback_id` 都是空值，沒有 `voice_playback` 列。此等待已消耗，即使
+後續媒體恢復或 Gateway 重建也不可補播或重複提示。
+
+網關在呼叫前同樣檢查 pending media projection、連線世代、ACTIVE 與 AI 控制權；
+改口、完成、斷線、真人接手或跨租戶不會另造等待提示。渠道實際的起停播與真實媒體
+仍由 DEV-72 與母卡驗收，本卡未部署或撥號。
+
 ## 驗證紀錄
 
 [模擬測試](../../../tests/full_v1/voice/test_query_progress.py)替代資料庫讀寫與時間，
@@ -53,3 +66,21 @@ VoiceQueryStarted、VoiceQueryWaiting、VoiceQueryCompleted 採 schema 1，依�
 執行 `pytest tests/db -v` 退出 0，234 通過、0 失敗、0 略過、9 警告。
 其中新增 3 例，語音排序 2、同意 10、轉接 5、既有多媒體 6 例均通過。
 `python3 scripts/validate_repository.py` 退出 0。最終候選同版 CI 與獨審以 PR head 及 handoff 紀錄為準。
+
+## FV1-RETIRE-DUPLICATES-DEV-3 驗證紀錄
+
+基線 `c3e2429b` 的 `TravelGateway.query_progress` 沒有 `audio_available`，因此呼叫
+`VoiceService.query_progress` 時會使用服務層預設 `True`；等待門檻到達時會建立播放列。
+本卡候選改為網關必要參數，測試只經由網關入口呼叫。下列本機測試使用
+`/tmp/fv1-retire-duplicates-dev-3-venv`（Python 3.12、pytest 8.3.4、psycopg 3.2.3）。
+
+| 驗收／觸發 | 修改與修正版結果 | 命令與證據 | 未驗限制 |
+| --- | --- | --- | --- |
+| 無音訊 1999／2000 ms | `TravelGateway.query_progress` 將 `False` 原樣傳入；1999 ms 無結果，2000 ms 僅回 text，`speech`／`playback_id` 為空 | `tests/full_v1/voice/test_travel_gateway.py` 的 `test_gateway_query_progress_passes_trusted_audio_once[False]`，84 passed | 無 |
+| 有音訊、重送、恢復及 Gateway 重建 | 有音訊仍建立一次播放；已消耗提示即使恢復音訊或以新 Gateway 讀同一持久狀態也不補播 | 同一單元案例 `[True]`／`[False]`，84 passed | 真正 PG 寫入待 hosted CI |
+| 型別與 media projection 邊界 | 非 bool 在資料庫 control 前拒絕；pending projection 拒絕等待事件 | `test_gateway_query_progress_rejects_non_boolean_audio`、`test_pending_turn_precedes_correction_and_owner_change`，84 passed | 無 |
+| 完成先到、舊世代、斷線、跨 tenant 與真人接手 | 完成先到為終態；非 ACTIVE、舊 connection generation、非本 tenant route 或 HUMAN 控制權都不會進入等待寫入 | `test_gateway_query_progress_completion_before_waiting_is_terminal`、`test_gateway_query_progress_rejects_old_generation_inactive_and_cross_tenant`、`test_gateway_query_progress_stays_silent_after_human_takeover`，84 passed | 改口維持既有 PG gateway 回歸；本機 PG 不可用 |
+| PostgreSQL gateway 路徑 | 新 `test_gateway_wait_without_audio_is_text_only_and_persists_across_rebuild` 驗 voice_playback 為零、兩筆 VoiceQuery event、重建不補播 | `pytest tests/db/full_v1_voice/test_travel_gateway_pg.py -q -rs`：22 skipped，exit 0 | `ENG02_ADMIN_DATABASE_URL`／`DATABASE_URL` 未設定；需同 SHA hosted PostgreSQL CI |
+| 語音與文件回歸 | 既有語音單元與 repository 靜態檢查均通過 | `pytest tests/full_v1/voice -q`：239 passed；`python3 scripts/validate_repository.py`：passed | CI、真實媒體、撥號及部署均未執行 |
+
+接回母卡時，將候選 SHA、異家審查與 hosted PostgreSQL／完整 CI 結果一併記入。

@@ -100,6 +100,13 @@ function confirmWeak(pending, outcome) {
   return { settled: undefined, pending: { ...pending, weak: outcome.weak, owner: outcome.owner, confirmed, ownerConflict } };
 }
 
+// 決定只能成立一次，伺服器在同一把鎖內核對狀態，因此重讀到的狀態就是結果：已處理代表不會再有第二筆，
+// 仍待決定代表原請求目前沒有成立，可以重新選擇。原請求若稍後才到，也只有先到的一筆會成立。
+function decisionReconciliation(data) {
+  if (!text(data?.status)) return undefined;
+  return data.status === 'PENDING' ? 'CLEARED' : 'RESOLVED';
+}
+
 function projection(group, result, context) {
   const { data, actions, view_state = 'READY', version } = result;
   check(['READY', 'EMPTY', 'PARTIAL', 'UNAVAILABLE'].includes(view_state) &&
@@ -339,7 +346,8 @@ export class Interaction {
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
         const outcome = result.resolved_key === pending.key ? 'RESOLVED' :
-          route.group === 'thread' ? threadReconciliation(pending, result.data) : undefined;
+          route.group === 'thread' ? threadReconciliation(pending, result.data) :
+          route.group === 'decision' ? decisionReconciliation(result.data) : undefined;
         if (outcome === 'RESOLVED') {
           this.#pending.delete(resource);
           // 確定生效（強證據）：未來重送同一份內容是全新的意圖，不能沿用這把已經解決的鍵——

@@ -35,7 +35,7 @@ const CHANNEL_DISPLAY = { NEW: 'not_started', VALIDATING: 'not_started', READY: 
 function sortedKeysJson(obj) {
   // Stand-in canonicalization: good enough for a deterministic test hash,
   // not a claim of cross-language SD §3.2 compliance (that is
-  // services/workbench/canonical_json.py's job on the real backend).
+  // services/authorization/canonical_json.py's job on the real backend).
   return JSON.stringify(obj, Object.keys(obj).sort());
 }
 
