@@ -19,8 +19,9 @@ PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-dept
 前段目錄不明但結尾已知的路徑，視為可能讀取每一個同名檔案或目錄。
 人工讀過原始碼才放寬的引用只有 RUNTIME_LISTINGS 與 TEXT_ONLY 兩張清單。
 只由常數組成的字串與路徑運算會直接算出結果。匯入的模組在已知位置找不到時，任何目錄的同名模組都算。
-執行 eval、exec，或以算不出來的名稱載入模組、執行 python -m 與 python -c，也每次都選。字串內的 Python 程式碼以同一套規則分析。
-以名稱取得測試函式時，名稱算得出來就追那個函式，算不出來就追該測試檔的全部函式。
+執行 eval、exec，以算不出來的名稱載入模組、執行 python -m 與 python -c，或以子程序執行整批測試，也每次都選。
+字串內的 Python 程式碼以同一套規則分析。
+以名稱取得測試函式時，名稱算得出來就追那個函式，算不出來而且測試模組有交給別的函式時，就追該測試檔的全部函式。
 仍可能看不到的引用：執行期才由外部資料組出的路徑、目錄與檔名都由變數得出的路徑，把目錄名稱交給一般函式，
 以及 shell 萬用字元、find、tar 等外部程式自行走訪的檔案。所以本工具只決定快速檢查跑哪些測試，不取代完整檢查。
 """
@@ -59,21 +60,26 @@ PATH_PARTS = {"name", "stem", "suffix", "parent", "parents", "parts"}
 PATHS = ("Path", "PosixPath", "PurePath", "PurePosixPath")
 ENUMERATE = {"glob", "iglob", "rglob", "iterdir", "walk", "fwalk", "scandir", "listdir", "copytree"}
 WALKERS = {"make_archive", "dircmp", "cmpfiles", "walk_packages", "iter_modules", "glob0", "glob1", "create_archive",
-           "compile_dir", "compile_path", "copy_tree", "discover"}  # 不分析參數，一律視為範圍不明
+           "compile_dir", "compile_path", "copy_tree", "discover", "writepy"}  # 不分析參數，一律視為範圍不明
 OS_PARTS = {"pardir": "..", "curdir": ".", "sep": "/"}
 GIT_LISTING = {"ls-files", "ls-tree", "archive", "grep"}
 NAMESPACE = {"globals", "vars", "dir", "getmembers", "getmembers_static", "__dict__", "*"}  # 不指名就取得模組內所有函式
 UNNAMED = "?"  # 以算不出來的名稱取得屬性，可能是模組內任何一個函式
 GETTERS = {"getattr", "getattr_static", "attrgetter", "methodcaller", "__getattribute__"}  # 以名稱取得屬性
 RUNNERS = {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput", "system", "popen",
-           "create_subprocess_shell"}  # 參數可能是整行 shell 指令
+           "create_subprocess_shell", "create_subprocess_exec", "posix_spawn", "posix_spawnp",
+           *(kind + end for kind in ("exec", "spawn") for end in ("l", "le", "lp", "lpe", "v", "ve", "vp", "vpe"))}
 OPERATORS = {ast.Add: operator.add, ast.Mod: operator.mod, ast.Div: operator.truediv}
 OS_PATH = {"join", "split", "splitext", "basename", "dirname", "normpath"}  # 只處理文字的 os.path 函式
-LOADERS = {"import_module", "__import__", "importorskip", "run_module", "resolve_name", "find_spec", "locate", "safeimport"}
+LOADERS = {"import_module", "__import__", "importorskip", "run_module", "resolve_name", "find_spec", "locate", "safeimport",
+           "find_loader", "loadTestsFromName", "loadTestsFromNames"}
 EVALUATE = {"eval", "exec"}  # 執行的程式碼不分析，一律視為會載入不明模組
+SNIPPETS = {"timeit", "runsource", "runcode"}  # 執行第一個參數的程式碼，常數由 _code 分析
 SPECIAL = ENUMERATE | WALKERS | LOADERS | EVALUATE
 LIBRARIES = {"os", "glob", "shutil", "pkgutil", "importlib", "runpy", "builtins"}  # 有上列函式的標準模組
 SWITCH = r"-[bBdEiIOPqRsSuvx]*m"  # python 的 -m，可與其他單字母選項及模組名稱連寫
+CODE = SWITCH[:-1] + "c"  # python 的 -c，寫法同上
+TESTERS = ("pytest", "py.test", "unittest")
 # 文字內的程式碼或指令載入了算不出名稱的模組。整段不是合法 Python 時（例如內嵌在 shell 指令）用它判斷。
 DYNAMIC = re.compile(rf"\b(?:{'|'.join(sorted(LOADERS))})\((?!\s*(['\"])[\w.:]+\1\s*\))|\b(?:eval|exec)\("
                      rf"|\bimport\s+[\w., ]*{WILD}|\bfrom\s+[\w.]*{WILD}[\w.{WILD}]*\s+import\b")
@@ -229,6 +235,37 @@ class Module:
             elif isinstance(node, ast.AnnAssign):
                 values[node.target] = node.value
         self.names = {name: values.get(target) for name, target in targets.items()}
+        fixed = set()  # 只用來取固定名稱屬性的節點，其餘用法都可能把物件交給別的函式
+        for node in nodes:
+            if isinstance(node, ast.Attribute):
+                fixed.add(node.value)
+            elif (isinstance(node, ast.Call) and called(node) in ("getattr", "setattr", "delattr", "hasattr")
+                    and len(node.args) > 1 and isinstance(node.args[1], ast.Constant)):
+                fixed.add(node.args[0])
+        self.loose = {node.id for node in nodes if isinstance(node, ast.Name) and node not in fixed}
+        self.parts = {}  # 每個名稱被指定或加入過的所有內容，用來看出分段組成的指令
+        for node in nodes:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    self.parts.setdefault(getattr(target, "id", None), []).append(node.value)
+            elif isinstance(node, ast.AugAssign):
+                self.parts.setdefault(getattr(node.target, "id", None), []).append(node.value)
+            elif isinstance(node, ast.Call) and called(node) in ("append", "extend", "insert"):
+                self.parts.setdefault(getattr(getattr(node.func, "value", None), "id", None), []).extend(node.args)
+
+    def _leaves(self, node, seen=()):
+        """指令的各個參數，展開清單、相加、* 與變數。"""
+        if isinstance(node, (ast.List, ast.Tuple)):
+            inner = node.elts
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and self._constant(node) is None:
+            inner = [node.left, node.right]
+        elif isinstance(node, ast.Starred):
+            inner = [node.value]
+        elif isinstance(node, ast.Name) and node.id in self.parts and node.id not in seen:
+            inner, seen = self.parts[node.id], (*seen, node.id)
+        else:
+            return [node]
+        return [leaf for part in inner for leaf in self._leaves(part, seen)]
 
     def _value(self, node, seen=()):
         """把路徑運算式折成 Ref，不明時回傳 None。"""
@@ -344,7 +381,7 @@ class Module:
             self.words.update(re.findall(r"\btest\w*", string(self._constant(node)) or ""))
         if isinstance(node, ast.Import):
             for alias in node.names:
-                self._import(alias.name)
+                self._import(alias.name, None if "." in alias.name and not alias.asname else alias.asname or alias.name)
         elif isinstance(node, ast.ImportFrom):
             self._import_from(node)
         elif isinstance(node, ast.Constant):
@@ -414,10 +451,15 @@ class Module:
             else:
                 self._unresolved(child)
 
-    def _import(self, name):
+    def _import(self, name, bound=None):
         found = self.repo.imported(name, self.path)
         self._add(found)
-        self.handed.update(found)
+        if self._escapes(bound):
+            self.handed.update(found)
+
+    def _escapes(self, bound):
+        """以 bound 這個名稱匯入的模組是否可能被別的函式取出不指名的屬性。沒有單一名稱時一律視為可能。"""
+        return bound is None or bound in self.loose or not self.words.isdisjoint({*NAMESPACE, "__getattribute__"})
 
     def _import_from(self, node):
         base = node.module or ""
@@ -430,7 +472,8 @@ class Module:
         for alias in node.names:
             found = self.repo.imported(f"{base}.{alias.name}", self.path)
             self._add(found)
-            self.handed.update(path for path in found if posixpath.basename(path) == alias.name + ".py")
+            if self._escapes(alias.asname or alias.name):
+                self.handed.update(path for path in found if posixpath.basename(path) == alias.name + ".py")
             if node.module in ("os", "glob", "shutil") and alias.name in ENUMERATE:
                 self.listers.add(alias.name)
             if alias.asname:
@@ -441,7 +484,7 @@ class Module:
 
     def _loader(self, node, name):
         """列舉或載入函式被改名或當成值傳走時，看不到它的參數。"""
-        if name in LOADERS and node not in self.called or name in EVALUATE and (
+        if name == "__builtins__" or name in LOADERS and node not in self.called or name in EVALUATE and (
                 not isinstance(node, ast.Attribute) or getattr(node.value, "id", None) in ("builtins", "__builtins__")):
             self._unknown(node, "動態載入不明模組")
         if name in GETTERS and node not in self.called:
@@ -469,12 +512,27 @@ class Module:
         if name in RUNNERS:
             # 目錄名稱單獨當成參數，例如 cwd="docs" 與 ["cp", "-r", "docs", ...]。
             args = [*node.args, *(item.value for item in node.keywords)]
-            args = [self.names.get(arg.id) or arg if isinstance(arg, ast.Name) else arg for arg in args]
-            for word in constants(leaf for arg in args for leaf in getattr(arg, "elts", [arg])):
+            words = [self._constant(leaf) for arg in args for leaf in self._leaves(arg)]
+            for word in [part for word in words for part in (word if isinstance(word, (list, tuple)) else [word])
+                         if isinstance(part, str)]:
                 for token in [] if word in self.repo.known else re.findall(TOKEN, word):
                     self.reads.update(self.repo.under.get(posixpath.normpath(token), ()))
         self._listing(node, constants(leaf for arg in node.args for leaf in getattr(arg, "elts", [arg])))
         self._switch(node, node.args)
+        stdin = next((item.value for item in node.keywords if item.arg == "input"), None)
+        if name in RUNNERS and node.args and stdin is not None and self._value(stdin) is None:
+            command = self._leaves(node.args[0])
+            if self._python(command[:1]) and not any(  # 沒有腳本、-c 或 -m 時執行標準輸入的程式碼
+                    text is None or not text.startswith("-") or re.match(f"{SWITCH}|{CODE}", text)
+                    for text in map(self._text, command[1:])):
+                self._unknown(node, "執行內容不明的程式碼")
+        if name in SNIPPETS and node.args and self._value(node.args[0]) is None:
+            self._unknown(node, "執行內容不明的程式碼")
+        if name == "main" and isinstance(node.func, ast.Attribute):
+            if (owner := getattr(node.func.value, "id", None)) == "pytest":
+                self._tests(node, [self._text(leaf) for arg in node.args for leaf in self._leaves(arg)])
+            elif owner in ("tarfile", "zipfile"):
+                self._unknown(node, "列舉範圍不明的目錄")
         if name in ("add", "chdir", "move"):  # 處理整個目錄。add 也是集合的方法，不明的參數要等 reach 確認用到 tarfile
             target = next(iter([*node.args, *(item.value for item in node.keywords if item.arg == "name")]), None)
             value = self._value(target) if target is not None else None
@@ -482,10 +540,16 @@ class Module:
                 self.adds = self.adds or f"{self.path}:{node.lineno} 以 tarfile 加入範圍不明的目錄"
         if name in GETTERS:
             self._getter(node, name)
-        if name in LOADERS or name == "patch" and ast.unparse(node.func) in ("patch", "mock.patch", "unittest.mock.patch"):
+        target = node.args[0] if node.args else None
+        if name == "EntryPoint":
+            target = next((item.value for item in node.keywords if item.arg == "value"), node.args[1] if node.args[1:] else None)
+        # monkeypatch 的 setattr 與 delattr 省略物件時，第一個參數是完整名稱。
+        by_name = isinstance(node.func, ast.Attribute) and (name, len(node.args)) in (("setattr", 2), ("delattr", 1))
+        if (name in LOADERS or name == "EntryPoint" or by_name
+                or name == "patch" and ast.unparse(node.func) in ("patch", "mock.patch", "unittest.mock.patch")):
             # 相對名稱與 __import__ 的 fromlist 還取決於其他參數。
-            value = self._value(node.args[0]) if node.args else None
-            if name == "resolve_name" and value is not None:  # 冒號之後是模組內的名稱
+            value = self._value(target) if target is not None else None
+            if name in ("resolve_name", "EntryPoint") and value is not None:  # 冒號之後是模組內的名稱
                 module, _, attribute = value.text.partition(":")
                 value = value._replace(text=module)
                 if WILD in attribute:
@@ -506,13 +570,31 @@ class Module:
         names = node.args if name in ("attrgetter", "methodcaller", "__getattribute__") else node.args[1:2]
         known = {part for item in names for part in (string(self._constant(item)) or UNNAMED).split(".")}
         if UNNAMED in known or not names:
-            if not (isinstance(owner, ast.Name) and owner.id == "self"):  # 物件自己的欄位不會是模組內的函式
+            if not (isinstance(owner, ast.Name) and owner.id == "self" and "self" not in self.parts):  # 物件自己的欄位不會是模組內的函式
                 self.words.add(UNNAMED)
             value = self._value(owner) if owner is not None else None
             if getattr(owner, "id", None) in LIBRARIES or value is not None and value.kind != "temp":
                 known |= SPECIAL
+        if "add" in known:
+            self.adds = self.adds or f"{self.path}:{node.lineno} 以 tarfile 加入範圍不明的目錄"
         if not SPECIAL.isdisjoint(known):
             self._unknown(node, "以名稱取得列舉或載入函式")
+
+    def _text(self, node):
+        """參數的文字，算不出來的部分以 WILD 表示。整個不明時回傳 None，確定是檔案位置時回傳空字串。"""
+        value = self._value(node)
+        return None if value is None or value.kind == "float" else value.text if value.kind == "literal" else ""
+
+    def _python(self, items):
+        return any("python" in (self._text(item) or "") or "executable" in ast.unparse(item) for item in items)
+
+    def _tests(self, node, words):
+        """以子程序執行測試。沒有指明測試檔，或指定了整個目錄時，會用到那些測試的所有依賴。"""
+        targets = [word for before, word in zip(["", *words], words)
+                   if word is None or not (word.startswith("-") or re.fullmatch(r"-[pkmcoWnr]", before or ""))]
+        if not targets or any(word is None or word.startswith(WILD) or word == "." or word.strip("/") in self.repo.under
+                              for word in targets):
+            self._unknown(node, "執行範圍不明的測試")
 
     def _switch(self, node, items):
         """參數清單中的 python -m 或 -c 之後是算不出來的內容。-m 也是 git 與 add_argument 的選項。"""
@@ -521,13 +603,18 @@ class Module:
             return
         if len(words) > 1 and None not in words and "python" not in " ".join(words):
             return  # 全由常數組成又沒有直譯器，例如旗標名稱的清單
-        for index, word in enumerate(words):
+        python = self._python(items)
+        for index, word in enumerate(map(self._text, items)):
             after = items[index + 1] if index + 1 < len(items) else None
             if word and re.fullmatch(SWITCH, word) and (after is None or words[index + 1] is None):
                 self._unknown(node, "動態載入不明模組")
-            if (word == "-c" and index and "executable" in ast.unparse(items[index - 1])
-                    and (after is None or self._value(after) is None)):
-                self._unknown(node, "執行內容不明的程式碼")
+            if python and word and (code := re.fullmatch(f"{CODE}(.*)", word, re.S)):
+                if code[1].startswith(WILD) or not code[1] and (after is None or self._value(after) is None):
+                    self._unknown(node, "執行內容不明的程式碼")
+                self._literal(code[1])
+            if word in TESTERS and (index == 0 or re.fullmatch(SWITCH, words[index - 1] or "")) or (
+                    word and re.fullmatch(f"{SWITCH}(?:{'|'.join(TESTERS)})", word)):
+                self._tests(node, [self._text(leaf) for item in items[index + 1:] for leaf in self._leaves(item)])
 
     def _enumerate(self, node, name):
         owner = node.func.value if isinstance(node.func, ast.Attribute) else None
@@ -592,6 +679,9 @@ class Module:
             if any(re.search(rf"(?:(?<=\s)|^){SWITCH}\s*['\"]?[\w.]*[{WILD}$`]|(?:python[\d.]*|^{WILD})\s+-c\s*['\"]?[{WILD}$`]",
                              part) for part in commands):
                 self._unknown(self.at, "動態載入不明模組")
+            for part in commands:
+                if run := re.search(rf"(?:(?:^|\s){SWITCH}\s*(?:{'|'.join(TESTERS)})|^\s*pytest)(?=\s)(.*)", part):
+                    self._tests(self.at, run[1].split())
         if self.path.endswith((".py", ".sh")) and ("(" in text or WILD in text):
             self._code(text)
         if self.path.endswith(".py") and re.fullmatch(r"\w+", text):
@@ -599,6 +689,8 @@ class Module:
             found = self.repo.module(text, self.path)
             self._add(found)
             self.handed.update(found)
+        if self.path.endswith(".py") and (entry := re.fullmatch(r"([A-Za-z_][\w.]*):[A-Za-z_][\w.]*", text)):
+            self._literal(entry[1])  # 進入點寫法，模組在冒號之前
         if self.path.endswith(".py") and re.fullmatch(r"[\w.\-]+", text):
             self._found((self.repo.ending(text), []))
         for token in re.findall(TOKEN, text):

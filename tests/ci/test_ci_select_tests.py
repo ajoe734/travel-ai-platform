@@ -364,6 +364,9 @@ def reader(repo, body, head="import glob, importlib, os, subprocess, sys\nfrom p
     'walker = Path(".").rglob; assert list(walker("*.md"))',
     'assert [list(names) for names in map(os.listdir, ["docs"])]',
     'import pkgutil; assert not list(pkgutil.walk_packages(["."]))',
+    'import tarfile; tarfile.main(["-c", "/tmp/x.tar", "docs"])',
+    'import zipfile; zipfile.main(["-c", "/tmp/x.zip", "docs"])',
+    'import zipfile; zipfile.PyZipFile("/tmp/x.zip", "w").writepy("docs")',
     'from shutil import make_archive as pack; pack("/tmp/x", "tar", ".")',
 ])
 def test_listing_from_the_root_or_an_unknown_start_is_always_selected(repo, body):
@@ -633,7 +636,7 @@ def hidden(tmp_path_factory):
     paths = {body: f"tests/test_hidden_{number}.py" for body, (number, _) in HIDDEN.items()}
     for body, path in paths.items():
         repo.write(path, "import importlib, io, operator, os, pkgutil, subprocess, sys, tarfile\n"
-                         f"from pathlib import Path\n\ndef test_hidden():\n    {body}\n")
+                         f"from pathlib import Path\nimport pytest\n\ndef test_hidden():\n    {body}\n")
 
     def outcomes(word):
         result = subprocess.run(
@@ -707,6 +710,12 @@ def test_module_run_by_an_unknown_name_is_always_selected(hidden, body):
     'import pydoc; assert pydoc.locate("hel" + "per.VALUE") == 1',
     'import pydoc; assert pydoc.locate(os.environ["MODULE"]).VALUE == 1',
     'from unittest import mock; name = os.environ["MODULE"]; p = mock.patch(name + ".VALUE", 0); p.start(); old = p.temp_original; p.stop(); assert old == 1',
+    'from importlib.metadata import EntryPoint; assert EntryPoint("a", "helper:VALUE", "g").load() == 1',
+    'from importlib.metadata import EntryPoint; assert EntryPoint("a", "hel" + "per:VALUE", "g").load() == 1',
+    'from importlib.metadata import EntryPoint; assert EntryPoint("a", os.environ["MODULE"], "g").load().VALUE == 1',
+    'from importlib.metadata import EntryPoint; assert EntryPoint(name="a", group="g", value=os.environ["MODULE"]).load().VALUE == 1',
+    'from pytest import MonkeyPatch; name = os.environ["MODULE"]; p = MonkeyPatch(); p.setattr(name + ".VALUE", 0); old = p._setattr[0][2]; p.undo(); assert old == 1',
+    'import unittest; name = os.environ["MODULE"]; load = unittest.defaultTestLoader.loadTestsFromName; load(name); assert sys.modules[name].VALUE == 1',
 ])
 def test_object_loaded_by_its_full_name(hidden, body):
     assert hidden[body]
@@ -737,6 +746,8 @@ def test_object_name_known_only_after_the_colon_follows_the_module(repo):
     'import test_util; import runner; runner.run(test_util, os.environ["CASE"])',
     'import test_util; import runner; runner.every(test_util)',
     'from tests import test_util as util; getattr(util, os.environ["CASE"])()',
+    'import test_util; module = test_util; getattr(module, os.environ["CASE"])()',
+    'import test_util; self = test_util; getattr(self, os.environ["CASE"])()',
     'getattr(importlib.import_module("test_util"), os.environ["CASE"])()',
     'subprocess.run([sys.executable, "-c", "import sys; sys.path[:0] = [\'tests\']; import test_util; test_util.test_late()"], check=True)',
 ])
@@ -750,6 +761,18 @@ def test_known_attribute_name_does_not_reach_other_test_functions(repo):
                                      "    from services.orders.late import VALUE\n    assert VALUE\n")
     reader(repo, 'import test_util; assert getattr(test_util, "bui" + "ld")()')
     assert repo.chosen("services/orders/late.py") == {"late_test.py", "test_util.py"}
+
+
+def test_test_module_that_is_never_handed_over_keeps_its_other_functions_out(repo):
+    """別處有不明的 getattr，但測試模組只用來取固定名稱時，那個 getattr 取不到它的測試函式。"""
+    repo.write("tests/test_util.py", "LIMIT = 1\n\ndef test_late():\n    from services.orders.late import VALUE\n    assert VALUE\n")
+    repo.write("runner.py", "def field(record, name):\n    return getattr(record, name)\n")
+    body = "import runner, test_util; assert runner.field(test_util.LIMIT, 'real'); setattr(test_util, 'LIMIT', 2)"
+    reader(repo, body)
+    assert repo.chosen("services/orders/late.py") == {"late_test.py", "test_util.py"}
+    reader(repo, body + "; runner.field(test_util, 'LIMIT')")
+    repo.base = repo.commit()
+    assert repo.chosen("services/orders/late.py") == {"late_test.py", "test_util.py", "test_reader.py"}
 
 
 @pytest.mark.parametrize("body", [
@@ -782,6 +805,8 @@ ARCHIVE = ('with tarfile.open(fileobj=io.BytesIO(), mode="w") as t: {}; '
     'import packer; packer.pack(t, os.environ["FOLDER"])',
     't.add(arcname="x", name="docs")',
     'tarfile.TarFile.add(t, "docs")',
+    'getattr(t, "add")("docs")',
+    'getattr(t, "ad" + "d")("docs")',
 )])
 def test_directory_added_to_an_archive_selects_the_reader(hidden, body):
     assert hidden[body]
@@ -816,8 +841,45 @@ def test_archive_of_a_known_directory_selects_only_for_that_directory(repo):
     'subprocess.run([sys.executable, "-c", os.environ["CODE"]], check=True)',
     """subprocess.run('python3 -c "$CODE"', shell=True, check=True)""",
     'subprocess.run(["sh", "scripts/code.sh"], check=True)',
+    'subprocess.run([sys.executable, "-c" + os.environ["CODE"]], check=True)',
+    'subprocess.run([sys.executable, "-Bc", os.environ["CODE"]], check=True)',
+    'subprocess.run([sys.executable, "-B", "-c", os.environ["CODE"]], check=True)',
+    'subprocess.run(["python3", "-c", os.environ["CODE"]], check=True)',
+    'subprocess.run([sys.executable, "-cimport helper; assert helper.VALUE == 1"], check=True)',
+    'subprocess.run([sys.executable, "-Bcimport hel" + "per as h; assert h.VALUE == 1"], check=True)',
+    'subprocess.run([sys.executable, "-"], input=os.environ["CODE"], text=True, check=True)',
+    'subprocess.run([sys.executable], input=os.environ["CODE"], text=True, check=True)',
+    'cmd = [sys.executable, "-c"]; cmd.append(os.environ["CODE"]); subprocess.run(cmd, check=True)',
+    'import timeit; timeit.timeit(os.environ["CODE"], number=1)',
+    'import code; space = {}; code.InteractiveInterpreter(space).runsource(os.environ["CODE"].partition(";")[0]); assert space["helper"].VALUE == 1',
+    'run = __builtins__["ev" + "al"]; assert run("__import__(\'hel\' + \'per\').VALUE") == 1',
 ])
 def test_code_run_from_a_string_selects_the_caller(hidden, body):
+    assert hidden[body]
+
+
+@hidden_cases("helper.py", [
+    'subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-k", "test_late"], check=True)',
+    'subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests", "-k", "test_late"], check=True)',
+    'subprocess.run([sys.executable, "-mpytest", "-p", "no:cacheprovider", "-ktest_late"], check=True)',
+    'subprocess.run(f"{sys.executable} -m pytest -p no:cacheprovider -k test_late tests", shell=True, check=True)',
+    'assert pytest.main(["-p", "no:cacheprovider", "-k", "test_late"]) == 0',
+])
+def test_running_a_whole_test_directory_is_always_selected(hidden, body):
+    """子程序執行整批測試時，會用到那些測試的所有依賴。"""
+    assert "執行範圍不明的測試" in hidden[body][-1]
+
+
+@hidden_cases("docs/guide.md", [
+    'subprocess.run("grep -q 說明 docs/guide.md".split(), check=True)',
+    'subprocess.run("grep -rq 說明 docs".split(), check=True)',
+    'cmd = ["grep", "-rq", "說明"]; cmd.append("docs"); subprocess.run(cmd, check=True)',
+    'cmd = ["grep", "-rq", "說明"]; cmd += ["docs"]; subprocess.run(cmd, check=True)',
+    'cmd = ["grep", "-rq", "說明"]; subprocess.run(cmd + ["docs"], check=True)',
+    'cmd = ["grep", "-rq", "說明"]; subprocess.run([*cmd, *["docs"]], check=True)',
+    'assert os.spawnlp(os.P_WAIT, "grep", "grep", "-rq", "說明", "docs") == 0',
+])
+def test_directory_given_to_a_program_selects_the_reader(hidden, body):
     assert hidden[body]
 
 
@@ -831,6 +893,10 @@ def test_code_run_from_a_string_selects_the_caller(hidden, body):
     'import argparse; argparse.ArgumentParser().add_argument("-m", dest=os.sep)',
     'subprocess.run(["git", "add", "."])',
     'subprocess.run([sys.executable, "-c", "print(1)"])',
+    'subprocess.run([sys.executable, "-m", "pytest", "tests/test_products.py"])',
+    'subprocess.run(["psql", "-c", os.environ["CODE"]])',
+    'subprocess.run(["cat"], input=os.environ["CODE"])',
+    'words = []; words.append("docs/other"); assert "x:y" and "10:30"',
 ])
 def test_similar_names_are_not_treated_as_dynamic(repo, body):
     """集合的 add、git 的 -m 等同名寫法不得變成每次都選，否則快速檢查沒有意義。"""
