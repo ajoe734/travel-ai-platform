@@ -30,13 +30,16 @@ on:
       - tests/db/full_v1_schema/test_thread.py
       - tests/db/full_v1_voice/test_travel_gateway_pg.py
   pull_request:
-    types: [labeled]
+    # synchronize 只執行下面的 cancel-only job；兩個 browser jobs 仍只由 ci-full 啟動。
+    types: [synchronize, labeled]
     paths: *paths
 
 permissions:
   contents: read
 
 # 無關標籤不占用完整驗證的併發群組。每次 push 各自保留。
+# `cancel-stale-full` 會在新版 PR head 的 synchronize 事件加入此 full 群組，取消舊 SHA 的
+# browser full workflow；ci-full 本身不建立該 job，不會取消快速路徑。
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event.label.name == 'ci-full' &&
@@ -44,6 +47,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # 與 workflow-level full 群組相同，故新 head 能取消正在執行的舊 browser full run。
+  # synchronize 不符合兩個 browser job 的 if，僅留下這個成功的 cancellation fence。
+  cancel-stale-full:
+    if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
+    name: cancel-stale-full
+    concurrency:
+      group: ${{ github.workflow }}-full-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Supersede only an older full browser validation
+        run: >-
+          echo "PR #${{ github.event.pull_request.number }} new head
+          ${{ github.event.pull_request.head.sha }} claims the full-browser group; an in-progress
+          full browser validation for an older head is cancelled by GitHub concurrency."
+
   workbench-browser:
     if: &full github.event_name == 'push' || (github.event.action == 'labeled' && github.event.label.name == 'ci-full')
     runs-on: ubuntu-24.04

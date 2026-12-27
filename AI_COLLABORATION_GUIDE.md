@@ -192,7 +192,11 @@ because its specifications and task packets are already accepted.
   `Workbench browser`（`workbench-browser`、`workbench-api-browser`）全部須為 `COMPLETED` + `SUCCESS`。
   只過快速檢查、略過、neutral、取消、缺工作、事件或版本不符、或查詢失敗時都不會合併。
 - 未綁定看板任務卡的 PR 不會經過派工器，且 `dev` 沒有分支保護；合併前必須手動對該 PR 與 `dev` 的合併結果執行完整檢查並確認全數 `SUCCESS`，不得只憑快速檢查手動合併。
-- 同一 PR 推送新版本會取消舊版本的執行。不要重跑舊版本，它會反過來取消目前版本。
+- 同一 PR 推送新版本會取消舊版本的快速與完整執行：快速 workflow 使用自己的 `fast-<PR>`
+  群組；每個 workflow 的 `cancel-stale-full` synchronize job 會短暫取得相同的
+  `full-<PR>` 群組以取消舊 SHA 的完整 run。它不會在 `ci-full` labeled 事件建立，故不會
+  反向取消同 SHA 的快速檢查。不要重跑舊版本，它會反過來取消目前版本。已經有 `ci-full`
+  標籤的 PR 推送新 head 後，若要在審查前手動完整檢查，須先移除再重新加上標籤。
 - dev 與 main 的每個 push 都各自跑完，不會互相取消。Workbench browser 同樣只看 `paths`。
 - PR 執行測的是分支與 base 合併後的提交，GitHub 的 `head_sha` 仍是分支 head。引用時寫「PR 合併結果」，
   並附日誌中的「實際檢出 SHA」與「PR head SHA」，不可寫成直接檢出 head 的結果。
@@ -205,7 +209,7 @@ because its specifications and task packets are already accepted.
 
 | 情境 | 修改前（PR #542 實測） | 切換後 |
 | --- | --- | --- |
-| 一般 PR 更新 | `validate` 約 15 分鐘、`db-repository-tests` 約 13 分鐘，命中 Workbench paths 時兩個 browser jobs 共約 7 分鐘；另有既存 migration job | `validate-fast` 保留文件／原檔、prototype、inventory、secret hygiene 與選案器選出的 unit tests，目標 5 分鐘內；範圍無法安全判定時選案器改跑全部非 DB unit tests。DB 與 browser 完整 jobs 不會以 skipped 冒充通過。 |
+| 一般 PR 更新 | 非 DB unit `8623`、DB `1696`；`validate` 約 15 分鐘、`db-repository-tests` 約 13 分鐘，命中 Workbench paths 時兩個 browser jobs 共約 7 分鐘；另有既存 migration job | 非 DB unit `8625`（本卡新增 2 項 CI contract test）、DB `1696`；`validate-fast` 保留文件／原檔、prototype、inventory、secret hygiene 與選案器選出的 unit tests。PR #577 run `52121672848`（head `eb073346`）實際 13 分 49 秒：只改本卡文件仍因保守未知範圍選 `41` 檔／`2470` 項；選案器本機另計 `163` 秒，hosted 未單獨量測。故「5 分鐘內」是目標、非已證實 SLO，這個案例約 `240` 秒的 selected pytest 加上選案器可能略超。範圍無法安全判定時選案器改跑全部非 DB unit tests。DB 與 browser 完整 jobs 不會以 skipped 冒充通過。 |
 | 核准後，或核准前人工先跑 | 每個 PR 更新直接執行完整組合 | 對同一 PR head 加一次 `ci-full`；`validate` 的完整 unit regression、`db-migration-lifecycle`、`db-repository-tests`，以及 paths 命中時兩個 Workbench jobs，維持原命令與測試清單。派工器以 operation key 防止同 SHA 重送，已有成功結果會沿用。 |
 | `dev`／`main` push 與部署／收證 | 完整檢查 | 不變：push 仍執行原完整 `Repository validation`，Workbench browser 仍依原 paths 執行；本變更沒有取消任何 push、部署或收證觸發。 |
 
@@ -216,6 +220,16 @@ PR 需推送新 head 才會取得新的快速路徑；已核准或已加 `ci-ful
 對該版本加 `ci-full`。不可只還原 workflow 而保留 active full-CI gate：它會 fail-closed 地阻擋
 合併，而不是把快速結果當成完整成功。還原後以一個草稿 PR 驗證一般 PR 再次跑完整組合，且
 `dev`、`main` push 的完整 jobs 仍在。
+
+#### `CI-FAST-THEN-FULL-20261227` 退修驗收證據（候選待產生）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 步驟 6：新版取消舊 fast 與 full | 兩份 workflow 的 workflow-level fast/full concurrency，以及 synchronize 的 `cancel-stale-full` job | `eb073346` 的 fast/full 群組不同，synchronize 不會取消舊 full；修正版讓 fence job 與 full group 相同、fast group 獨立 | `python3 -m pytest tests/ci/test_ci_fast_then_full_workflows.py -v`（候選完成後記錄）；GitHub 新 head 的 cancelled old-full run URL 待補 | 須以推送候選時的實際 cancellation run 收證；不可把本地靜態檢查當作 GitHub concurrency 成功。 |
+| 完整工作、命令與測試數未減少 | `.github/workflows/repository-validation.yml` 的 `Full unit regression`、兩個 DB jobs；`.github/workflows/workbench-browser.yml` 的兩 browser jobs | 修改前後完整命令未變；非 DB `8623→8625`（僅本卡 2 項），DB `1696→1696` | PR #577 full run `52125200827`（`eb073346`）是舊候選完整收證，當時仍執行的 validate / DB repository job 不宣告成功；新候選須重新 full CI | 新候選完整 CI 僅能在獨立審查核准後由 `ci-full` 觸發。 |
+| 快速檢查、未知範圍擴測與時間 | `scripts/ci_select_tests.py`、`validate-fast` | `52121672848` successful：docs-only diff 仍保守選 `41` 檔／`2470` 項，沒有降為不測 | hosted run `52121672848`，13 分 49 秒；local selector `163` 秒（既有紀錄），hosted selector 未單獨量測 | 5 分鐘是目標，不宣稱此案例已達標；時間戳合計約 240 秒 selected pytest，未含 selector。 |
+| 只過快速檢查不會合併 | `github_bus.py` full gate（現役 release `54087340` 已含 `8817d0f5`）；workflow 的 fast/full job guards | fast run 的 `validate-fast` 成功、DB jobs skipped；full gate 要求 `validate`、兩 DB job，paths 命中時兩 browser jobs | `tests/ci/test_ci_fast_then_full_workflows.py` 和前置卡 `FullCiGateAndTriggerTests` 43 項（既有 reviewer 記錄）；PR #577 `52121672848`／`52125200827` | 新候選需經不同家族 review 與相同 SHA full CI，未以 fast success 宣告可合併。 |
+| dev/main、部署與收證不減少／還原 | workflow `push` guards 與本節還原段落 | push 的 full condition 保留；PR-only cancel fence 不作用於 push | workflow contract tests（候選完成後記錄） | 未在本 VM 啟動服務、DB 或 browser；由 hosted workflow 收證。 |
 
 ## 6. Status Commands
 

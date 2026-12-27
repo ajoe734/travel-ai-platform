@@ -16,6 +16,8 @@ permissions:
   contents: read
 
 # 快速、完整分組，提早手動要求完整驗證不會取消快速檢查。每次 push 各自保留。
+# `cancel-stale-full` 在 PR 新版的 synchronize 事件暫時加入 full 群組，取消舊 SHA 的
+# 完整 workflow；它不是完整驗證本身，ci-full 的 labeled 事件也不會建立這個 job。
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' &&
@@ -25,6 +27,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # workflow-level fast 群組只能取消舊 fast；此 job 與 full workflow 共用完整群組，補齊
+  # 新版 PR head 對舊 full 的 supersession。job 結束後不保留群組，不影響同 SHA 的 ci-full。
+  cancel-stale-full:
+    if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
+    name: cancel-stale-full
+    concurrency:
+      group: ${{ github.workflow }}-full-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Supersede only an older full validation
+        run: >-
+          echo "PR #${{ github.event.pull_request.number }} new head
+          ${{ github.event.pull_request.head.sha }} claims the full-validation group; an in-progress
+          full validation for an older head is cancelled by GitHub concurrency."
+
   validate:
     if: github.event.action != 'labeled' || github.event.label.name == 'ci-full'
     name: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && 'validate-fast' || 'validate' }}
