@@ -309,9 +309,22 @@ def test_text_and_voice_report_the_same_verdict(monkeypatch, verdict, kept):
     (("停車場在地下一樓。", "入住時間另行通知。"), "UNKNOWN", []),
 ])
 def test_text_and_voice_share_the_formal_judge(monkeypatch, texts, status, listed):
+    _check_formal_judge(monkeypatch, texts, judge_output(status, listed, texts), status,
+                        listed if status == "FOUND" else [])
+
+
+@pytest.mark.parametrize("status,listed", [("FOUND", [1]), ("CONFLICT", [1, 2])])
+def test_text_and_voice_reject_a_fact_the_passage_does_not_state(monkeypatch, status, listed):
+    """片段只有停車與早餐，模型卻回報入住時間。兩個渠道都不得回答，也不得附上不相干的引用。"""
+    texts = ("停車場在地下一樓。", "早餐於一樓供應。")
+    output = judge_output(status, listed, texts)
+    output["reviews"]["1"] = dict(fact="入住時間為下午三點。", answer="下午三點")
+    _check_formal_judge(monkeypatch, texts, output, "UNKNOWN", [])
+
+
+def _check_formal_judge(monkeypatch, texts, output, status, kept):
     """兩個渠道以同一版資料走正式 EvidenceJudge，只有模型 client 為替身。送出的請求與採用的引用都須相同。"""
-    reply = json.dumps(judge_output(status, listed, texts))
-    kept = listed if status == "FOUND" else []
+    reply = json.dumps(output)
     results, sent = {}, {}
     for channel in ("LINE", "VOICE"):
         mapping = _make_mapping(channel=channel)

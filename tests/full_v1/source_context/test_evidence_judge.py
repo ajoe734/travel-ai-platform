@@ -91,6 +91,14 @@ def test_strict_schema_requires_every_passage_and_no_verdict():
     # 單一片段自相矛盾。
     (reviews("CONTRADICTORY", 2), EvidenceVerdict("CONFLICT", (2,))),
     (reviews("UNSURE", 1, 2), EvidenceVerdict("UNKNOWN")),
+    # 事實須逐字出自同一片段，只略過空白。任何一筆不符就不採用整組。
+    (reviews("COMPATIBLE", p2=dict(fact=" 入住時間為\n下午三點 ", answer="下午三點")), EvidenceVerdict("FOUND", (2,))),
+    (reviews("COMPATIBLE", p1=dict(fact=TEXTS[1], answer="下午三點")), EvidenceVerdict("UNKNOWN")),
+    (reviews("COMPATIBLE", p2=dict(fact="入住時間為下午五點。", answer="下午五點")), EvidenceVerdict("UNKNOWN")),
+    (reviews("COMPATIBLE", 2, p1=dict(fact="入住時間為下午五點。", answer="下午五點")), EvidenceVerdict("UNKNOWN")),
+    (reviews("CONTRADICTORY", 2, p1=dict(fact="入住時間為下午五點。", answer="下午五點")), EvidenceVerdict("UNKNOWN")),
+    # 沒有答案的片段不影響判定。
+    (reviews("COMPATIBLE", 2, p1=dict(fact="入住時間為下午五點。", answer="")), EvidenceVerdict("FOUND", (2,))),
 ])
 def test_verdict_is_derived_from_every_review(output, expected):
     client, _ = sdk(output)

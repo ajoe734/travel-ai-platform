@@ -34,11 +34,14 @@ def _schema(count):
     return _object(reviews=reviews, agreement={"type": "string", "enum": ["COMPATIBLE", "CONTRADICTORY", "UNSURE"]})
 
 
-def _verdict(envelope):
+def _verdict(envelope, chunks):
     """由逐片段的核對結果推導判定。事實與答案都有內容才算有答案，沒有任何答案就是 NO_ANSWER。"""
     supports = tuple(int(n) for n, review in envelope["reviews"].items() if all(text.strip() for text in review.values()))
     if not supports:
         return EvidenceVerdict("NO_ANSWER")
+    # 事實須逐字出自同一片段，只略過空白。只剔除不符的那一筆，會把互相矛盾的答案判成一致，因此不採用整組。
+    if any("".join(envelope["reviews"][str(n)]["fact"].split()) not in "".join(chunks[n - 1].split()) for n in supports):
+        return EvidenceVerdict("UNKNOWN")
     status = dict(COMPATIBLE="FOUND", CONTRADICTORY="CONFLICT", UNSURE="UNKNOWN")[envelope["agreement"]]
     return EvidenceVerdict(status, supports if status != "UNKNOWN" else ())
 
@@ -80,4 +83,4 @@ class EvidenceJudge:
             raise ValueError("incomplete judge response")
         envelope = json.loads(reply.output_text)
         validate(envelope, schema)
-        return _verdict(envelope)
+        return _verdict(envelope, chunks)
