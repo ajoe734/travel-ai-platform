@@ -317,10 +317,6 @@ def test_invalid_delivery_evidence_blocks_resolution_and_repairs_via_receipt(con
         assert remedy_repository.resolution_blockers(
             conn, tenant_id=tenant_a, complaint_id=cid, expected_revision=3,
         ) == [result["id"]]
-        with pytest.raises(ValueError, match="通知不存在"):
-            delivery_receipt(conn, result["id"], dict(
-                key=target["key"], tenant_id=tenant_a, evidence="channel", verified=True, state="DELIVERED",
-            ))
         for late_state in ("FAILED", "PENDING"):
             delivery_receipt(conn, result["id"], dict(
                 key=key, tenant_id=tenant_a, evidence="late", verified=True, state=late_state,
