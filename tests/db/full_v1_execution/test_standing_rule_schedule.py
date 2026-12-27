@@ -105,7 +105,9 @@ def test_prepaused_middle_grant_schedule_blocks_only_that_due_schedule_and_resum
     assert [by_task[row["task"]["id"]]["action"] for row in rows] == ["DISPATCH", "BLOCK", "DISPATCH"]
     assert set(calls) == {rows[0]["task"]["business_key"], rows[2]["task"]["business_key"]}
     with db.connect(app_database_url) as conn:
-        with db.tenant_transaction(conn, tenant):
+        # The production repository reads under both tenant and actor context;
+        # tenant_transaction alone deliberately cannot see RLS-protected tasks.
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
             _unclaimed(conn, tenant, rows[1])
             assert any(e["event_type"] == "execution.schedule_blocked" for e in work_repository.list_work_events(conn, tenant_id=tenant, work_id=rows[1]["work"]))
             assert conn.execute("SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s AND event_type='execution.schedule_blocked'", (tenant, rows[1]["work"])).fetchone()[0] == 1
@@ -170,7 +172,7 @@ def test_due_grant_schedules_fail_closed_for_paused_revoke_expiry_scope_and_cros
         )
         assert result_by_task[row["task"]["id"]]["reasons"] == expected_reasons
     with db.connect(app_database_url) as conn:
-        with db.tenant_transaction(conn, tenant):
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
             for row in rows.values():
                 _unclaimed(conn, tenant, row)
                 assert any(e["event_type"] == "execution.schedule_blocked" for e in work_repository.list_work_events(conn, tenant_id=tenant, work_id=row["work"]))
