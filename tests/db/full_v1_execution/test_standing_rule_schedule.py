@@ -123,7 +123,18 @@ def test_real_pause_after_gate_blocks_only_one_due_grant_schedule_in_pg(admin_da
             assert any(e["event_type"] == "execution.schedule_blocked" for e in work_repository.list_work_events(conn, tenant_id=tenant, work_id=rows[1]["work"]))
             assert conn.execute("SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s AND event_type='execution.schedule_blocked'", (tenant, rows[1]["work"])).fetchone()[0] == 1
             assert len(work_repository.list_escalations_for_work(conn, tenant_id=tenant, work_id=rows[1]["work"])) == 1
-            AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=authority)).resume_standing_rule(tenant_id=tenant, approval_id=rows[1]["grant"]["id"], resumed_by=employee, reason="resumed", expected_sequence=1, idempotency_key="resume", now=(base + timedelta(seconds=11)).isoformat())
+            AuthorizationService(
+                PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=authority)
+            ).resume_standing_rule(
+                tenant_id=tenant,
+                approval_id=rows[1]["grant"]["id"],
+                resumed_by=employee,
+                reason="resumed",
+                expected_sequence=1,
+                expected_policy_version="publication-v1-1",
+                idempotency_key="resume",
+                now=(base + timedelta(seconds=11)).isoformat(),
+            )
     resume_at = (base + timedelta(seconds=12)).isoformat()
     result = ExecutionWorker(PostgresExecutionStorage(lambda: db.connect(app_database_url), actor_id=actor, authorization_factory=_factory(authority)), connector).run_due_schedules(tenant, as_of=resume_at, holder="resume", now=resume_at)
     assert any(item["task_id"] == rows[1]["task"]["id"] and item["action"] == "DISPATCH" for item in result)
