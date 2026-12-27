@@ -652,9 +652,13 @@ def test_missing_decision_confirmation_or_lease_rejects_without_provider_writes(
     assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
     source.confirmation = orig_confirmation
 
-    # 3. 撤回操作權
+    # 3. 更換操作人或同一操作人失去權限。
     with pytest.raises(ValueError, match="無權操作"):
         service.execute(conn, **dict(request, actor=uid()))
+    with monkeypatch.context() as denied:
+        denied.setattr(source, "permits", lambda *args: False)
+        with pytest.raises(ValueError, match="無權操作"):
+            service.execute(conn, **request)
     assert not source.calls and balance(conn, tenant_a, args) == (0, 0)
 
     # 4. 派送租約不可用：整筆交易回滾，無供應商寫入

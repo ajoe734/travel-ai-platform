@@ -19,7 +19,7 @@ TENANT, WORK, PREVIEW, CASE, ACTOR = (str(uuid4()) for _ in range(5))
 
 @pytest.mark.parametrize("problem", [
     None, "missing_decision", "changed", "missing_approval", "revoked", "denied",
-    "no_consent", "blank_consent_ref",
+    "no_consent", "blank_consent_ref", "missing_consent_ref", "invalid_consent_ref", "invalid_merchant_ref",
 ])
 def test_exception_requires_current_approval_and_scoped_customer_confirmation(monkeypatch, problem):
     conn, source = Mock(), create_autospec(service.Authority, instance=True, spec_set=True)
@@ -39,9 +39,11 @@ def test_exception_requires_current_approval_and_scoped_customer_confirmation(mo
     monkeypatch.setattr(service.approvals, "approval_is_effective", Mock(return_value=problem != "revoked"))
     issued, expires = NOW - timedelta(minutes=5), NOW + timedelta(minutes=5)
     merchant = dict(actor_kind="EMPLOYEE", actor_id=ACTOR)
-    approval = (str(uuid4()), issued, expires, merchant, "merchant-proof", [{"item_id": "refund"}])
+    verified = 7 if problem == "invalid_merchant_ref" else "merchant-proof"
+    approval = (str(uuid4()), issued, expires, merchant, verified, [{"item_id": "refund"}])
     source.permits.return_value = problem != "denied"
-    source.consent_ref.return_value = " " if problem == "blank_consent_ref" else "customer-proof"
+    invalid_refs = {"blank_consent_ref": " ", "missing_consent_ref": None, "invalid_consent_ref": 7}
+    source.consent_ref.return_value = invalid_refs.get(problem, "customer-proof")
     consent = dict(tenant_id=TENANT, case_id=dict(tenant_id=TENANT, id=CASE), subject=subject,
                    target_type="RemedyPreview", target_id=PREVIEW, target_revision=2, target_hash=digest,
                    purpose="REFUND", confirmation_nonce_id="nonce", evidence_ref="customer-proof",
@@ -54,11 +56,14 @@ def test_exception_requires_current_approval_and_scoped_customer_confirmation(mo
     ]
     aftercare = service.Aftercare(source, provider)
     if problem:
-        with pytest.raises(AuthorizationError if problem in ("no_consent", "blank_consent_ref") else ValueError):
+        consent_error = problem == "no_consent" or problem in invalid_refs
+        with pytest.raises(AuthorizationError if consent_error else ValueError):
             aftercare._proofs(conn, ACTOR, PREVIEW, plan, digest)
         assert not any("INSERT" in query.args[0] for query in conn.execute.call_args_list)
         assert not provider.mock_calls
-        if problem not in ("no_consent", "blank_consent_ref"):
+        if problem != "no_consent":
+            source.confirmation.assert_not_called()
+        if not consent_error:
             source.consent_ref.assert_not_called()
         return
 
@@ -130,33 +135,6 @@ def test_execute_rejects_missing_decision_consent_or_lease_without_calling_provi
     plan.update(actor=ACTOR, option="standard")
     digest = payload_hash(plan)
 
-    def fetchone_for_sql():
-        sql_results = {
-            "preview_payload": (plan, digest),
-            "remedy_action": None,
-            "current_setting": (TENANT, "read committed"),
-            "clock_timestamp": (NOW,),
-        }
-        last = {"row": None}
-
-        def execute(sql, params=None):
-            cursor = Mock()
-            if "FROM remedy_action" in sql:
-                last["row"] = sql_results["remedy_action"]
-            elif "FROM remedy_preview" in sql:
-                last["row"] = sql_results["preview_payload"]
-            elif "current_setting" in sql:
-                last["row"] = sql_results["current_setting"]
-            elif "clock_timestamp" in sql:
-                last["row"] = sql_results["clock_timestamp"]
-            else:
-                last["row"] = (1,)
-            cursor.fetchone.return_value = last["row"]
-            return cursor
-
-        return execute
-
-    conn.execute.side_effect = fetchone_for_sql()
     source.permits.return_value = True
     source.current.return_value = raw_source
     source.consent_ref.return_value = "customer-proof"
@@ -169,16 +147,28 @@ def test_execute_rejects_missing_decision_consent_or_lease_without_calling_provi
         consent, method="TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT")
     stored = dict(consent, case_id=CASE, id=str(uuid4()))
 
-    orig_execute = conn.execute.side_effect
+    def execute(sql, params=None):
+        cursor = Mock()
+        if "FROM remedy_action" in sql:
+            row = None
+        elif "FROM remedy_preview" in sql:
+            row = (plan, digest)
+        elif "current_setting" in sql:
+            row = (TENANT, "read committed")
+        elif "clock_timestamp" in sql:
+            row = (NOW,)
+        elif "FROM customer_consent" in sql:
+            row = (stored,)
+        elif "pg_advisory_xact_lock" in sql or "INSERT INTO" in sql:
+            row = None
+        else:
+            pytest.fail(f"未預期的資料庫查詢 {sql}")
+        cursor.fetchone.return_value = row
+        return cursor
 
-    def execute_with_consent(sql, params=None):
-        if "FROM customer_consent" in sql:
-            cursor = Mock()
-            cursor.fetchone.return_value = (stored,)
-            return cursor
-        return orig_execute(sql, params)
-
-    conn.execute.side_effect = execute_with_consent
+    conn.execute.side_effect = execute
+    monkeypatch.setattr(service, "refunds", Mock(spec=service.refunds))
+    monkeypatch.setattr(service, "event", Mock())
     monkeypatch.setattr(service, "original", lambda *args: order)
     monkeypatch.setattr(service, "budget", lambda *args: 100)
     monkeypatch.setattr(service.approvals, "lock_authority", Mock())
@@ -190,8 +180,14 @@ def test_execute_rejects_missing_decision_consent_or_lease_without_calling_provi
     aftercare = service.Aftercare(source, provider)
     monkeypatch.setattr(aftercare, "_transaction", lambda *args: nullcontext())
     expected_exc = AuthorizationError if scenario == "missing_confirmation" else ValueError
-    with pytest.raises(expected_exc):
+    reason = {"missing_decision": "例外決策不符或尚未批准", "missing_confirmation": "查無可信確認",
+              "unavailable_lease": "操作已被領取或內容不符"}[scenario]
+    with pytest.raises(expected_exc, match=reason):
         aftercare.execute(conn, tenant_id=TENANT, actor=ACTOR, preview=PREVIEW)
+    if scenario == "unavailable_lease":
+        tasks.claim_new_task_for_dispatch.assert_called_once()
+    else:
+        tasks.claim_new_task_for_dispatch.assert_not_called()
     provider.submit.assert_not_called()
     provider.lookup.assert_not_called()
     tasks.record_attempt.assert_not_called()
