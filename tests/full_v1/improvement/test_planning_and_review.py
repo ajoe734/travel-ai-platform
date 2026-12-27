@@ -341,3 +341,20 @@ def test_effect_review_rate_delta_uses_each_period_denominator(metric_key):
     )["observation"]["comparisons"][0]
     assert zero_comparison["delta"] is None
     assert "zero_denominator" in zero_comparison["caveats"]
+
+
+def test_effect_review_marks_extended_period_not_comparable_without_delta():
+    review = build_effect_review(
+        proposal={"id": "p", "revision": 1, "status": "APPROVED"},
+        work={"id": "w", "status": "COMPLETED", "revision": 1}, tasks=[],
+        evidence=[{"id": "e", "evidence_type": "LIVE", "external_ref": "x",
+                   "verified_at": "2026-01-01T00:00:00Z"}],
+        publications=[], decisions=[], authorizations=[],
+        observation_view={"state": "RECORDED", "results": _pair_results(3, 7),
+                          "plan": {"original_end": "2026-01-03", "end": "2026-01-05"}},
+    )
+    comparison = review["observation"]["comparisons"][0]
+    assert review["summary_state"] == "OBSERVED_NOT_COMPARABLE"
+    assert comparison["delta"] is None and comparison["count_delta"] is None
+    assert comparison["comparable"] is False
+    assert "period_length_changed" in comparison["caveats"]

@@ -93,8 +93,11 @@ def _append_event(conn, binding, kind, body, refs):
                            body=body, source_refs=refs)
 
 
-def _tracking_plan(conn, binding, plan):
+def _tracking_plan(conn, binding, plan, now):
     """Overlay only the latest immutable control; the original decision remains intact."""
+    # Validate the original decision before querying controls.  This retains the
+    # established rejection boundary for malformed timezones and dates.
+    ow.phase(plan, now)
     event = repo.latest_observation_control(conn, binding)
     if event is None:
         return plan
@@ -192,7 +195,7 @@ class InsightService:
             original = _event(conn, binding, "decision")
             if not original or original.get("decision") != "OBSERVE":
                 raise InsightError("OBSERVATION_NOT_SCHEDULED")
-            current = _tracking_plan(conn, binding, original)
+            current = _tracking_plan(conn, binding, original, now)
             if current.get("control") == "STOP" or _event(conn, binding, "result"):
                 raise InsightError("OBSERVATION_CLOSED")
             if sequence != current.get("sequence", 0):
@@ -225,7 +228,7 @@ class InsightService:
             plan = _event(conn, binding, "decision")
             if not plan or plan["decision"] != "OBSERVE":
                 raise InsightError("OBSERVATION_NOT_SCHEDULED")
-            plan = _tracking_plan(conn, binding, plan)
+            plan = _tracking_plan(conn, binding, plan, now)
             state = ow.phase(plan, now)
             if state != "DUE":
                 return {"plan": plan, "state": state, "results": []}
@@ -250,7 +253,7 @@ class InsightService:
             if not plan:
                 raise InsightError("OBSERVATION_NOT_SCHEDULED")
             if plan["decision"] == "OBSERVE":
-                plan = _tracking_plan(conn, binding, plan)
+                plan = _tracking_plan(conn, binding, plan, now)
             result = _event(conn, binding, "result")
             if result:
                 return _read_results(conn, plan, result)

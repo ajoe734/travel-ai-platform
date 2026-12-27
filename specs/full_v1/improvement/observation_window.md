@@ -17,6 +17,12 @@
 
 延長後基準仍使用原起訖；當兩段長度不同，效果檢視標示 `period_length_changed`、不可比較，且不產生虛假的增減值。STOP 只停止後續來源計算，讀回 `STOPPED`；它不改寫既有 Work、發布、交易、費用或原決定。
 
+| 本卡驗收 | 正式位置與本輪證據 | 結果與限制 |
+| --- | --- | --- |
+| 延長、停止、過期序號、錯誤關聯與停止零計算 | `InsightService.control_observation`、`test_observation_result_integrity.py`、`test_observation_binding.py` | 單元測試保留原 decision／baseline，STOP 在呼叫來源前返回；DB 綁定測試已列入 hosted PostgreSQL 驗收。 |
+| 不等長比較與既有改善回歸 | `build_effect_review`、`test_planning_and_review.py` | 延長結果標示 `period_length_changed` 並回傳空 delta；`pytest tests/full_v1/improvement tests/insight_service_test.py -q` 為 523 passed。 |
+| 回傳列與靜態契約 | `insight_repository._insert_one`、`test_observed_fact_source.py`、`validate_repository.py` | INSERT 未取回資料列即拒絕；repository validation 通過。正式 PG 並發、RLS 與交易 rollback 仍待同 SHA hosted CI。 |
+
 ## 驗收紀錄
 
 基線 f8b0400d2b8968a79de9824c503e456d284bfddf。Python probe 使用 tests/full_v1/improvement/test_improvement_metrics.py 的 query、OTA、replace，僅替換 repo.create_insight 以回傳寫入參數。對 query(replace(OTA, status="failed"))[0] 連續三次呼叫 record_observation，取得三個不同 ID 與相同 b5fb59e5 開頭的雜湊，退出 0。舊入口不收時鐘或提案版本，無法重現覆蓋既有提案結果。query(replace(OTA, tenant_id="foreign")) 回空列，沒有證據顯示舊外鍵容許越租戶寫入。

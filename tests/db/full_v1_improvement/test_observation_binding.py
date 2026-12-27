@@ -25,6 +25,27 @@ def proposal(conn, tenant_a, case_factory, work_factory):
             evidence_refs=[{"ref": "brief"}], hypothesis_refs=[], **CHANGE)
 
 
+def test_control_events_keep_original_decision_and_reject_stale_cross_tenant_requests(
+        conn, tenant_a, tenant_b, proposal):
+    service = InsightService()
+    key = dict(tenant_id=tenant_a, proposal_id=proposal["id"])
+    control = dict(**key, expected_revision=1, case_id=proposal["case_id"], work_id=proposal["work_id"],
+                   actor_id="manager", now=NOW)
+    with tenant_transaction(conn, tenant_a):
+        decision = service.set_observation_window(conn, **key, expected_revision=1, **WINDOW)
+        service.control_observation(conn, **control, control="EXTEND", sequence=0, end="2026-01-04")
+        current = service.get_observation_window(conn, **key, revision=1, now=NOW)
+        assert current["plan"]["original_end"] == decision["end"]
+        with pytest.raises(InsightError, match="VERSION_CONFLICT"):
+            service.control_observation(conn, **control, control="STOP", sequence=0)
+    with tenant_transaction(conn, tenant_b):
+        with pytest.raises(InsightError, match="NOT_FOUND"):
+            service.control_observation(conn, **dict(control, tenant_id=tenant_b), control="STOP", sequence=1)
+    with tenant_transaction(conn, tenant_a):
+        service.control_observation(conn, **control, control="STOP", sequence=1)
+        assert service.get_observation_window(conn, **key, revision=1, now=NOW)["state"] == "STOPPED"
+
+
 def test_replay_reread_and_revision(conn, tenant_a, tenant_b, proposal):
     svc = InsightService()
     key = dict(tenant_id=tenant_a, proposal_id=proposal["id"])
