@@ -746,5 +746,285 @@ class SupervisorTests(ScratchCase):
         self.assertEqual([json.loads(line)["name"] for line in logged], ["round-1", "round-2"])
 
 
+class PytestFixtureAndArchiveSpaceTests(ScratchCase):
+    def setUp(self) -> None:
+        super().setUp()
+        (self.repo / ".orchestrator").mkdir()
+        (self.repo / ".orchestrator/state.json").write_text("{}", encoding="utf-8")
+        (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
+
+    def _init_fixture_repo(self, path: Path, *, commit: bool = True, untracked: bool = True) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        git(path, "init", "-q", "-b", "main")
+        if commit:
+            (path / "seed.txt").write_text("fixture", encoding="utf-8")
+            git(path, "add", "seed.txt")
+            git(path, "commit", "-q", "-m", "fixture seed")
+        if untracked:
+            (path / "local.txt").write_text("temp output", encoding="utf-8")
+        return path
+
+    def _ended_run(self, run_id: str = "claude-ended") -> tuple[Path, dict]:
+        path = scratch.apply_run_scratch_env({}, self.config, run_id)
+        assert path is not None
+        return path, {"workers": {run_id: {"status": "completed"}}}
+
+    def test_ended_run_dir_with_pytest_self_created_repo_is_removed_after_short_retention(self) -> None:
+        run_dir, state = self._ended_run()
+        pytest_base = f"pytest-of-{getpass.getuser()}"
+        self._init_fixture_repo(run_dir / pytest_base / "pytest-0" / "test_unreadable_candidate_neve4" / "repo")
+        sibling = run_dir / "claude-123"
+        sibling.mkdir()
+        (sibling / "notes.txt").write_text("x", encoding="utf-8")
+
+        self.assertEqual(self.sweep(hours=5, state=state)["kept"], {"recent": 1})
+        self.assertTrue(run_dir.exists())
+
+        report = self.sweep(hours=7, state=state)
+        self.assertEqual((report["removed"], report["archived"]), (1, 0))
+        self.assertFalse(run_dir.exists())
+        self.assertEqual(self.archived(), [])
+
+    def test_top_level_pytest_run_with_self_created_repo_is_removed_after_pytest_idle_hours(self) -> None:
+        pytest_base = f"pytest-of-{getpass.getuser()}"
+        old_run = self.root / pytest_base / "pytest-1"
+        self._init_fixture_repo(old_run / "test_case0" / "repo")
+        for number in (2, 3, 4):
+            self.entry(f"{pytest_base}/pytest-{number}")
+
+        report = self.sweep(hours=30)
+        self.assertEqual((report["removed"], report["archived"]), (1, 0))
+        self.assertFalse(old_run.exists())
+        self.assertEqual(self.archived(), [])
+
+    def test_pytest_fixture_protection_kept_when_linked_to_project_or_worktree_or_unprovable(self) -> None:
+        pytest_base = f"pytest-of-{getpass.getuser()}"
+
+        def check_kept(label: str, builder, *, hours: float = 30.0, expected_reason: str = "unsaved_git") -> None:
+            with self.subTest(case=label):
+                run_dir, state = self._ended_run(f"run-{label}")
+                run_dir_root = run_dir / pytest_base / "pytest-0"
+                run_dir_root.mkdir(parents=True, exist_ok=True)
+                builder(run_dir, run_dir_root)
+                report = self.sweep(hours=hours, state=state, pytest_keep_runs=0)
+                self.assertEqual(report["removed"], 0, f"{label}: {report}")
+                self.assertIn(expected_reason, report["kept"], f"{label}: {report}")
+                self.assertTrue(run_dir.exists())
+                # Remove this subtest's dir so sibling subtests measure independently.
+                scratch.Sweep._remove(run_dir)
+
+        # (a) remote pointing to project repo
+        def remote_to_project(_run_dir: Path, pr: Path) -> None:
+            repo = self._init_fixture_repo(pr / "test_a" / "repo")
+            git(repo, "remote", "add", "origin", str(self.repo))
+
+        check_kept("remote_project", remote_to_project)
+
+        # (b) remote pointing to a worktree of project repo
+        project_wt = self.repo.parent / "project-wt"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(project_wt))
+
+        def remote_to_project_wt(_run_dir: Path, pr: Path) -> None:
+            repo = self._init_fixture_repo(pr / "test_b" / "repo")
+            git(repo, "remote", "add", "origin", str(project_wt))
+
+        check_kept("remote_project_worktree", remote_to_project_wt)
+
+        # (c) clone of project repo with origin remote removed (shares root commit)
+        def clone_without_remote(_run_dir: Path, pr: Path) -> None:
+            repo = pr / "test_c" / "repo"
+            repo.parent.mkdir(parents=True, exist_ok=True)
+            git(self.repo, "clone", "-q", str(self.repo), str(repo))
+            git(repo, "remote", "remove", "origin")
+            (repo / "dirty.txt").write_text("x", encoding="utf-8")
+
+        check_kept("shared_root_commit", clone_without_remote)
+
+        # (d) registered worktree of project repo inside pytest dir
+        def project_registered_wt(_run_dir: Path, pr: Path) -> None:
+            wt = pr / "test_d" / "wt"
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            git(self.repo, "worktree", "add", "-q", "--detach", str(wt))
+
+        with self.subTest(case="project_registered_worktree"):
+            run_dir, state = self._ended_run("run-project-wt")
+            wt = run_dir / pytest_base / "pytest-0" / "test_d" / "wt"
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            git(self.repo, "worktree", "add", "-q", "--detach", str(wt))
+            report = self.sweep(hours=9999, state=state)
+            self.assertEqual(report["removed"], 0)
+            self.assertTrue(report["kept"].get("in_use") or report["kept"].get("git_worktree"), report)
+            self.assertTrue(wt.exists())
+            git(self.repo, "worktree", "remove", "--force", str(wt))
+            scratch.Sweep._remove(run_dir)
+
+        # (e) worktree of another repository inside pytest dir
+        other_repo = self.repo.parent / "other-external"
+        git(self.repo, "clone", "-q", str(self.repo), str(other_repo))
+
+        def external_wt(_run_dir: Path, pr: Path) -> None:
+            wt = pr / "test_e" / "wt"
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            git(other_repo, "worktree", "add", "-q", "--detach", str(wt))
+
+        check_kept("external_worktree", external_wt, hours=9999, expected_reason="git_worktree")
+
+        # (f) --shared clone from project repo (objects/info/alternates)
+        def shared_clone(_run_dir: Path, pr: Path) -> None:
+            repo = pr / "test_f" / "repo"
+            repo.parent.mkdir(parents=True, exist_ok=True)
+            git(self.repo, "clone", "-q", "--shared", str(self.repo), str(repo))
+            (repo / "dirty.txt").write_text("x", encoding="utf-8")
+
+        check_kept("shared_clone_short", shared_clone, hours=30, expected_reason="unsaved_git")
+        check_kept("shared_clone_long", shared_clone, hours=9999, expected_reason="git_alternates")
+
+        # (g) non-pytest git repo inside ended orch-*
+        def non_pytest_repo(run_dir: Path, _pr: Path) -> None:
+            self._init_fixture_repo(run_dir / "tmp.abc" / "repo")
+
+        check_kept("non_pytest_repo", non_pytest_repo)
+
+        # (h) corrupt .git (missing HEAD) inside pytest dir
+        def corrupt_git(_run_dir: Path, pr: Path) -> None:
+            repo = self._init_fixture_repo(pr / "test_h" / "broken")
+            (repo / ".git" / "HEAD").unlink()
+
+        check_kept("corrupt_git", corrupt_git)
+
+        # (i) bare repo inside pytest dir
+        def bare_repo(_run_dir: Path, pr: Path) -> None:
+            bare = pr / "test_i" / "bare"
+            bare.mkdir(parents=True, exist_ok=True)
+            git(bare, "init", "-q", "--bare")
+
+        check_kept("bare_repo", bare_repo)
+
+        # (j) symlinked .git or symlinked parent directory
+        external_git_repo = self._init_fixture_repo(self.repo.parent / "ext-git-target")
+
+        def symlinked_dot_git(_run_dir: Path, pr: Path) -> None:
+            repo = pr / "test_j1" / "repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            (repo / ".git").symlink_to(external_git_repo / ".git")
+
+        def symlinked_parent(_run_dir: Path, pr: Path) -> None:
+            link = pr / "test_j2"
+            link.symlink_to(external_git_repo.parent)
+
+        check_kept("symlinked_dot_git", symlinked_dot_git)
+        # Note: Sweep.inspect does not follow symlinked directories, so symlinked_parent
+        # is never entered as a git repo (and _remove unlinks only the symlink).
+        # Verify the real external repo is untouched and symlink_to inside repo is kept
+        # when paired with a real .git inside the symlinked parent's sibling.
+        with self.subTest(case="symlinked_parent_external_target_untouched"):
+            run_dir, state = self._ended_run("run-symlinked-parent")
+            pr = run_dir / pytest_base / "pytest-0"
+            pr.mkdir(parents=True, exist_ok=True)
+            symlinked_parent(run_dir, pr)
+            self.sweep(hours=30, state=state, pytest_keep_runs=0)
+            self.assertTrue((external_git_repo / ".git").exists())
+            self.assertTrue((external_git_repo / "seed.txt").exists())
+            if run_dir.exists():
+                scratch.Sweep._remove(run_dir)
+
+    def test_pytest_fixture_repo_kept_when_active_run_or_in_use_or_open_task(self) -> None:
+        pytest_base = f"pytest-of-{getpass.getuser()}"
+
+        # active_run
+        run_dir = scratch.apply_run_scratch_env({}, self.config, "active-worker")
+        assert run_dir is not None
+        self._init_fixture_repo(run_dir / pytest_base / "pytest-0" / "test_a" / "repo")
+        report = self.sweep(hours=999, state={"workers": {"active-worker": {"status": "running"}}})
+        self.assertEqual(report["kept"], {"active_run": 1})
+        self.assertTrue(run_dir.exists())
+        scratch.Sweep._remove(run_dir)
+
+        # in_use
+        run_dir, state = self._ended_run("inuse-worker")
+        repo_path = self._init_fixture_repo(run_dir / pytest_base / "pytest-0" / "test_a" / "repo")
+        process = self.proc / "4242"
+        process.mkdir()
+        (process / "cwd").symlink_to(repo_path)
+        report = self.sweep(hours=999, state=state)
+        self.assertEqual(report["kept"], {"in_use": 1})
+        self.assertTrue(run_dir.exists())
+        (process / "cwd").unlink()
+        process.rmdir()
+        scratch.Sweep._remove(run_dir)
+
+        # open_task
+        run_dir, state = self._ended_run("opentask-worker")
+        repo_path = self._init_fixture_repo(run_dir / pytest_base / "pytest-0" / "test_a" / "repo")
+        self.offset = 9999 * 3600.0
+        sweep = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config),
+            repo_root=self.repo,
+            state=state,
+            open_documents=(f"log at {repo_path}",),
+            apply=True,
+            proc=self.proc,
+        )
+        report = sweep.run()
+        self.assertEqual(report["kept"], {"open_task": 1})
+        self.assertTrue(run_dir.exists())
+
+    def test_insufficient_archive_space_is_explicitly_reported(self) -> None:
+        path = self.dirty_clone()
+
+        # apply=True
+        with mock.patch.object(scratch.shutil, "disk_usage", return_value=mock.Mock(free=1024 ** 3)):
+            report = self.sweep(hours=9999, apply=True, failures=1, archive_min_free_gb=5)
+        self.assertEqual(report["kept"], {"archive_failed": 1})
+        self.assertEqual(report["archive_space_shortage_count"], 1)
+        shortage = report["archive_space_shortages"][0]
+        self.assertEqual(shortage["name"], "dirty")
+        self.assertIn("needed_bytes", shortage)
+        self.assertIn("free_bytes", shortage)
+        self.assertIn("message", shortage)
+        self.assertIn("GB free", report["errors"][0])
+        self.assertTrue(path.exists())
+
+        # apply=False (dry-run) must NOT falsely count entry as removed or create archives dir
+        with mock.patch.object(scratch.shutil, "disk_usage", return_value=mock.Mock(free=1024 ** 3)):
+            dry_report = self.sweep(hours=9999, apply=False, failures=1, archive_min_free_gb=5)
+        self.assertEqual(dry_report["removed"], 0)
+        self.assertEqual(dry_report["kept"], {"archive_failed": 1})
+        self.assertEqual(dry_report["archive_space_shortage_count"], 1)
+        self.assertFalse(self.archives.exists())
+
+        # Supervisor _collect_report logs shortage explicitly
+        report_dir = self.repo / ".orchestrator/scratch-cleanup"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "last-report.json").write_text(json.dumps(report), encoding="utf-8")
+        record: dict = {}
+        self.assertTrue(scratch._collect_report(self.config, record))
+        self.assertEqual(record["last_archive_space_shortages"], report["archive_space_shortages"])
+        activity = (self.repo / "ai-activity-log.jsonl").read_text(encoding="utf-8")
+        self.assertIn("insufficient space to archive", activity)
+        self.assertIn("archive_space_shortages", activity)
+
+        # CLI dry-run prints shortage in JSON report and warning on stderr
+        self.config["supervisor"]["scratch_cleanup"].update(
+            idle_hours=0, protected_idle_hours=0, archive_min_free_gb=999999
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(scratch.LAUNCHER),
+                "--settings", json.dumps(scratch.scratch_cleanup_settings(self.config)),
+                "--repo-root", str(self.repo),
+                "--state-file", str(self.repo / ".orchestrator/state.json"),
+                "--status-file", str(self.repo / "ai-status.json"),
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        last_line = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(last_line["removed"], 0)
+        self.assertEqual(last_line["archive_space_shortage_count"], 1)
+        self.assertIn("insufficient space to archive", proc.stderr.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

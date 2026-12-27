@@ -327,6 +327,27 @@ def clear_supervisor_pid(config: dict[str, Any]) -> None:
 
 
 
+def _disk_guard_threshold_reason(snapshot: dict[str, Any], settings: dict[str, Any]) -> str | None:
+    usage_percent = float(snapshot.get("usage_percent") or 0.0)
+    free_gb = float(snapshot.get("free_gb") or 0.0)
+    block_percent = float(settings.get("block_dispatch_usage_percent", 85.0))
+    min_free_gb = float(settings.get("min_free_gb", 5.0))
+    if usage_percent >= block_percent or free_gb < min_free_gb:
+        return (
+            f"disk usage {usage_percent:.2f}% >= {block_percent:.2f}% "
+            f"or free {free_gb:.2f}GB < {min_free_gb:.2f}GB"
+        )
+    return None
+
+
+def _active_worker_count(state: dict[str, Any]) -> int:
+    return sum(
+        1
+        for worker in (state.get("workers") or {}).values()
+        if isinstance(worker, dict) and str(worker.get("status") or "") in ACTIVE_RUNTIME_STATUSES
+    )
+
+
 def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
     resource_changed = maintain_resource_guard(config, state)
     # Has its own switch: reclaiming /tmp must not require opting in to the
@@ -407,15 +428,62 @@ def maintain_disk_guard(config: dict[str, Any], state: dict[str, Any]) -> bool:
     free_gb = float(snapshot.get("free_gb") or 0.0)
     block_percent = float(settings.get("block_dispatch_usage_percent", 85.0))
     min_free_gb = float(settings.get("min_free_gb", 5.0))
-    dispatch_blocked = usage_percent >= block_percent or free_gb < min_free_gb
+    reason = _disk_guard_threshold_reason(snapshot, settings)
+    dispatch_blocked = reason is not None
     record["dispatch_blocked"] = dispatch_blocked
-    record["reason"] = (
-        f"disk usage {usage_percent:.2f}% >= {block_percent:.2f}% or free {free_gb:.2f}GB < {min_free_gb:.2f}GB"
-        if dispatch_blocked
-        else None
-    )
+    record["reason"] = reason
     if before_blocked != dispatch_blocked:
         changed = True
+
+    if dispatch_blocked:
+        record["blocked_since"] = record.get("blocked_since") or utc_now()
+        last_notified = parse_runtime_timestamp(str(record.get("last_notified_at") or ""))
+        notify_cooldown = max(1.0, float(settings.get("notification_cooldown_seconds", 300.0)))
+        if (not before_blocked) or last_notified is None or (now - last_notified).total_seconds() >= notify_cooldown:
+            active_workers = _active_worker_count(state)
+            record["last_notified_at"] = utc_now()
+            changed = True
+            try:
+                write_activity_log(
+                    config,
+                    {
+                        "type": "disk_guard_dispatch_blocked",
+                        "message": (
+                            f"Disk guard paused new dispatch ({reason}); "
+                            f"{active_workers} running worker(s) continue uninterrupted."
+                        ),
+                        "path": str(path),
+                        "usage_percent": usage_percent,
+                        "free_gb": free_gb,
+                        "block_dispatch_usage_percent": block_percent,
+                        "min_free_gb": min_free_gb,
+                        "reason": reason,
+                        "active_workers": active_workers,
+                    },
+                )
+            except OSError:
+                pass
+    elif before_blocked:
+        record.pop("blocked_since", None)
+        changed = True
+        try:
+            write_activity_log(
+                config,
+                {
+                    "type": "disk_guard_dispatch_resumed",
+                    "message": (
+                        f"Disk guard resumed dispatch: disk usage {usage_percent:.2f}% "
+                        f"with {free_gb:.2f}GB free."
+                    ),
+                    "path": str(path),
+                    "usage_percent": usage_percent,
+                    "free_gb": free_gb,
+                    "block_dispatch_usage_percent": block_percent,
+                    "min_free_gb": min_free_gb,
+                },
+            )
+        except OSError:
+            pass
 
     warn_percent = float(settings.get("warn_usage_percent", 80.0))
     if cleanup_result and int(cleanup_result.get("removed") or 0) > 0:
@@ -520,10 +588,15 @@ def disk_guard_dispatch_blocked(config: dict[str, Any], state: dict[str, Any]) -
     snapshot = disk_usage_snapshot(_disk_guard_path(config, settings))
     if snapshot is None:
         return False
-    return (
-        float(snapshot.get("usage_percent") or 0.0) >= float(settings.get("block_dispatch_usage_percent", 85.0))
-        or float(snapshot.get("free_gb") or 0.0) < float(settings.get("min_free_gb", 5.0))
-    )
+    reason = _disk_guard_threshold_reason(snapshot, settings)
+    if reason is None:
+        return False
+    guard = state.setdefault("disk_guard", {})
+    guard.update(snapshot)
+    guard["dispatch_blocked"] = True
+    guard["reason"] = reason
+    guard["last_check_at"] = utc_now()
+    return True
 
 
 def note_dispatch_blocked_by_disk_guard(config: dict[str, Any], state: dict[str, Any], source: str) -> bool:
@@ -1952,6 +2025,8 @@ def ensure_planning_baton_dispatch(
 ) -> bool:
     if desired_focus_mode_from_status(status) != "planning":
         return False
+    if disk_guard_dispatch_blocked(config, state):
+        return note_dispatch_blocked_by_disk_guard(config, state, "planning_baton")
 
     workspace_value = str(status.get("discussion_workspace") or "").strip()
     discussion_loop = status.get("discussion_loop", {}) if isinstance(status.get("discussion_loop"), dict) else {}
@@ -2256,6 +2331,9 @@ def start_worker_for_request(
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
                                      "dispatch_candidate_generation": task.get("candidate_generation") or ""})
+    if delivery_mode_override != "file_inbox" and disk_guard_dispatch_blocked(config, state):
+        note_dispatch_blocked_by_disk_guard(config, state, "worker_start")
+        return False, "disk_guard:blocked", None
     admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
@@ -2591,7 +2669,7 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             event_id_for_log=event_id,
         )
         if not ok:
-            deferred = str(outcome or "").startswith(("resource_admission:", "reviewer_workspace_unavailable:"))
+            deferred = str(outcome or "").startswith(("resource_admission:", "reviewer_workspace_unavailable:", "disk_guard:"))
             record["status"] = "waiting_capacity" if deferred else "failed"
             record["error"] = outcome
             if deferred:
@@ -5011,7 +5089,7 @@ def retry_due_workers(
             worker["superseded_by_run_id"] = outcome
             worker["last_event_at"] = utc_now()
         else:
-            if str(outcome or "").startswith("resource_admission:"):
+            if str(outcome or "").startswith(("resource_admission:", "disk_guard:")):
                 delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
                 worker["status"] = "retry_backoff"
                 worker["next_retry_at"] = (
@@ -7201,6 +7279,8 @@ def queue_chair_review(
     settings = chair_review_settings(config)
     if not settings.get("enabled", True):
         return False
+    if disk_guard_dispatch_blocked(config, state):
+        return note_dispatch_blocked_by_disk_guard(config, state, "chair_review")
     chair_state = state.setdefault("chair_review", {})
     if chair_state.get("active_review"):
         return False

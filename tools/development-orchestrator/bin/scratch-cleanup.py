@@ -58,6 +58,8 @@ def main() -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0  # The previous sweep is still going.
+    elif args.state_file:
+        args.settings.setdefault("archive_root", str(args.state_file.parent / "scratch-cleanup" / "archive"))
     os.nice(10)
     sweep = None
     try:
@@ -90,6 +92,13 @@ def main() -> int:
     else:
         for entry in sweep.entries:
             print(json.dumps(entry))
+    shortages = report.get("archive_space_shortages") or []
+    if shortages:
+        for item in shortages[:10]:
+            print(
+                f"WARNING: insufficient space to archive {item.get('name')}: {item.get('message')}",
+                file=sys.stderr,
+            )
     print(json.dumps(report, sort_keys=True))
     return 0
 

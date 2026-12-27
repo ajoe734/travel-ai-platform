@@ -57,14 +57,19 @@ def disk_guard_settings(config: dict[str, Any]) -> dict[str, Any]:
     supervisor_settings = config.get("supervisor", {}) if isinstance(config.get("supervisor"), dict) else {}
     raw = supervisor_settings.get("disk_guard")
     settings = dict(raw) if isinstance(raw, dict) else {}
-    # Keep disabled unless the deployment config opts in, so small unit-test
-    # configs and ad-hoc local runs are not coupled to host disk pressure.
-    settings.setdefault("enabled", bool(raw))
+    # Enable automatically for runtime configs that declare a state_file (the
+    # active supervisor config omitted `supervisor.disk_guard`, leaving the
+    # guard silently off). Keep disabled for bare unit-test dicts without a
+    # state_file, and always honour an explicit `"enabled": false`.
+    default_enabled = raw is not None or bool((config.get("paths") or {}).get("state_file"))
+    settings.setdefault("enabled", default_enabled)
     settings.setdefault("path", ".")
     settings.setdefault("warn_usage_percent", 80.0)
     settings.setdefault("cleanup_usage_percent", 85.0)
     settings.setdefault("block_dispatch_usage_percent", 85.0)
     settings.setdefault("min_free_gb", 5.0)
+    settings.setdefault("check_interval_seconds", 30.0)
+    settings.setdefault("notification_cooldown_seconds", 300.0)
     settings.setdefault("cleanup_interval_seconds", 3600.0)
     settings.setdefault("worktree_retention_days", 3.0)
     settings.setdefault("max_worktrees_removed_per_tick", 200)
@@ -726,6 +731,8 @@ def cleanup_inactive_worker_worktrees(
 
 def _disk_guard_should_cleanup(record: dict[str, Any], settings: dict[str, Any], snapshot: dict[str, Any]) -> bool:
     if float(snapshot.get("usage_percent") or 0.0) >= float(settings.get("cleanup_usage_percent", 85.0)):
+        return True
+    if float(snapshot.get("free_gb") or 0.0) < float(settings.get("min_free_gb", 5.0)):
         return True
     last_cleanup = parse_iso_utc(record.get("last_cleanup_at"))
     if last_cleanup is None:

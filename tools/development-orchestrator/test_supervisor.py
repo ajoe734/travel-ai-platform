@@ -5917,5 +5917,217 @@ class FullCiPromptAndReviewDispatchTests(unittest.TestCase):
         self.assertIn("完整檢查失敗時會退回 owner", reviewer_msg)
 
 
+class DiskGuardActivationAndNotificationTests(unittest.TestCase):
+    def _runtime_config(self, root: Path, *, disk_guard: object = "OMIT") -> dict:
+        orch = root / ".orchestrator"
+        orch.mkdir(parents=True, exist_ok=True)
+        (root / "ai-status.json").write_text('{"tasks": []}\n', encoding="utf-8")
+        supervisor_cfg: dict = {}
+        if disk_guard != "OMIT":
+            supervisor_cfg["disk_guard"] = disk_guard
+        return {
+            "paths": {
+                "state_file": str(orch / "state.json"),
+                "status_file": str(root / "ai-status.json"),
+                "activity_log": str(root / "ai-activity-log.jsonl"),
+                "event_queue": str(orch / "event-queue.jsonl"),
+                "approval_queue": str(orch / "approval-queue.json"),
+            },
+            "supervisor": supervisor_cfg,
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "status_field": "status",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+            },
+            "agents": {
+                "codex": {
+                    "id": "codex",
+                    "display_name": "Codex",
+                    "provider": "codex",
+                    "adapter": "codex",
+                }
+            },
+            "providers": {"codex": {"delivery_mode": "codex"}},
+            "ready_dispatcher": {"enabled": True},
+            "chair_review": {"enabled": True},
+        }
+
+    def _snapshot(self, *, free_gb: float, usage_percent: float) -> dict:
+        return {
+            "path": "/tmp",
+            "total_bytes": 60 * 1024 ** 3,
+            "used_bytes": int(60 * 1024 ** 3 * usage_percent / 100.0),
+            "free_bytes": int(free_gb * 1024 ** 3),
+            "usage_percent": usage_percent,
+            "free_gb": free_gb,
+        }
+
+    def test_disk_guard_enabled_by_default_for_runtime_config_without_explicit_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = self._runtime_config(Path(tmpdir))
+            settings = supervisor.disk_guard_settings(config)
+            self.assertTrue(settings["enabled"])
+
+            state: dict = {}
+            with (
+                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                mock.patch.object(
+                    supervisor,
+                    "disk_usage_snapshot",
+                    return_value=self._snapshot(free_gb=25.0, usage_percent=58.0),
+                ),
+            ):
+                changed = supervisor.maintain_disk_guard(config, state)
+            self.assertTrue(changed)
+            self.assertIsNotNone(state["disk_guard"]["last_check_at"])
+            self.assertEqual(state["disk_guard"]["usage_percent"], 58.0)
+            self.assertEqual(state["disk_guard"]["free_gb"], 25.0)
+            self.assertFalse(state["disk_guard"]["dispatch_blocked"])
+
+            disabled_cfg = self._runtime_config(Path(tmpdir), disk_guard={"enabled": False})
+            self.assertFalse(supervisor.disk_guard_settings(disabled_cfg)["enabled"])
+
+        example_path = Path(__file__).resolve().parent / "config" / "config.example.json"
+        example = json.loads(example_path.read_text(encoding="utf-8"))
+        self.assertTrue(example["supervisor"]["disk_guard"]["enabled"])
+
+    def test_disk_guard_stops_new_dispatches_and_notifies_without_interrupting_running_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config = self._runtime_config(root)
+            ready_task = {
+                "id": "TASK-DISK-LOW",
+                "status": "in_progress",
+                "owner": "Codex",
+                "reviewer": "Claude",
+                "depends_on": [],
+            }
+            (root / "ai-status.json").write_text(
+                json.dumps({"tasks": [ready_task], "execution_mode": "supervisor_managed_execution"}),
+                encoding="utf-8",
+            )
+            state: dict = {
+                "queue": {"events": {}},
+                "workers": {
+                    "run-live": {
+                        "run_id": "run-live",
+                        "status": "running",
+                        "pid": 99999,
+                        "task_id": "TASK-LIVE",
+                        "agent_id": "codex",
+                    }
+                },
+            }
+
+            low_snap = self._snapshot(free_gb=2.0, usage_percent=70.0)
+            with (
+                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                mock.patch.object(supervisor, "_signal_worker_pid") as signal_worker,
+            ):
+                changed = supervisor.maintain_disk_guard(config, state)
+                self.assertTrue(changed)
+                signal_worker.assert_not_called()
+
+            guard = state["disk_guard"]
+            self.assertTrue(guard["dispatch_blocked"])
+            self.assertIsNotNone(guard["last_check_at"])
+            self.assertIsNotNone(guard["reason"])
+            self.assertIsNotNone(guard["blocked_since"])
+            self.assertIsNotNone(guard["last_notified_at"])
+            self.assertEqual(state["workers"]["run-live"]["status"], "running")
+
+            log_path = root / "ai-activity-log.jsonl"
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            blocked_events = [e for e in events if e.get("type") == "disk_guard_dispatch_blocked"]
+            self.assertEqual(len(blocked_events), 1)
+            self.assertIn("2.00GB", blocked_events[0]["message"])
+
+            # Verify every dispatch entry point refuses new work while blocked.
+            queued_event = supervisor.build_dispatch_event(
+                ready_task, "Codex", "owned_in_progress_dispatch", {"TASK-DISK-LOW": ready_task}
+            )
+            queue_payload = {
+                "event_id": "evt-disk-low",
+                "event_key": queued_event["key"],
+                "task_id": "TASK-DISK-LOW",
+                "target_agent": "codex",
+                "target_display_name": "Codex",
+                "reason": "owned_in_progress_dispatch",
+                "message": "wake",
+            }
+            with (
+                mock.patch.object(supervisor, "load_event_queue", return_value=[queue_payload]),
+                mock.patch.object(supervisor, "queue_delivery_event", side_effect=AssertionError("must not queue")),
+                mock.patch.object(supervisor, "start_worker_for_request", side_effect=AssertionError("must not start")),
+            ):
+                supervisor.dispatch_ready_tasks(config, state)
+                supervisor.process_queue(config, state, {})
+            self.assertEqual(state["queue"]["events"]["evt-disk-low"]["deferred_reason"], "disk_guard")
+
+            # queue_chair_review & ensure_planning_baton_dispatch
+            with (
+                mock.patch.object(supervisor, "chair_review_reason", return_value="failure_streak"),
+                mock.patch.object(supervisor, "choose_chair_reviewer", side_effect=AssertionError("must not choose chair")),
+            ):
+                self.assertTrue(supervisor.queue_chair_review(config, state, {"tasks": [ready_task]}, {}))
+
+            planning_dir = root / "planning"
+            planning_dir.mkdir()
+            planning_status = {
+                "execution_mode": "discussion_planning",
+                "discussion_workspace": str(planning_dir),
+                "discussion_loop": {"current_owner": "Codex"},
+            }
+            with mock.patch.object(supervisor, "queue_delivery_event", side_effect=AssertionError("must not queue planning")):
+                self.assertTrue(supervisor.ensure_planning_baton_dispatch(config, state, planning_status))
+
+            # start_worker_for_request directly
+            request = supervisor.DeliveryRequest(
+                agent_id="codex",
+                provider="codex",
+                delivery_mode="codex",
+                message="wake",
+                task_id="TASK-DISK-LOW",
+                reason="owned_in_progress_dispatch",
+                metadata={},
+            )
+            ok, outcome, _ = supervisor.start_worker_for_request(
+                config, state, {}, request, queue_event_id="evt-disk-low", attempt_count=1, event_id_for_log="evt-disk-low"
+            )
+            self.assertFalse(ok)
+            self.assertEqual(outcome, "disk_guard:blocked")
+            self.assertEqual(state["workers"]["run-live"]["status"], "running")
+
+            # Disk recovery clears block and logs disk_guard_dispatch_resumed
+            state["disk_guard"]["last_check_at"] = "2026-01-01T00:00:00Z"
+            ok_snap = self._snapshot(free_gb=20.0, usage_percent=40.0)
+            with (
+                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=ok_snap),
+            ):
+                changed = supervisor.maintain_disk_guard(config, state)
+                self.assertTrue(changed)
+
+            self.assertFalse(state["disk_guard"]["dispatch_blocked"])
+            self.assertNotIn("blocked_since", state["disk_guard"])
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(any(e.get("type") == "disk_guard_dispatch_resumed" for e in events))
+
+
 if __name__ == "__main__":
     unittest.main()

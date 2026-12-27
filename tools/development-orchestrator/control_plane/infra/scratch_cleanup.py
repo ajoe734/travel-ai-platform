@@ -25,6 +25,7 @@ supervisor tick may. It therefore runs as a child process
 """
 from __future__ import annotations
 
+import errno
 import fnmatch
 import getpass
 import hashlib
@@ -174,21 +175,35 @@ def _collect_report(config: dict[str, Any], record: dict[str, Any]) -> bool:
     record["report_stamp"] = stamp
     report = json.loads(path.read_text(encoding="utf-8"))
     record["last_report"] = report
-    if report.get("removed") or report.get("errors"):
+    shortages = report.get("archive_space_shortages") or []
+    if shortages:
+        record["last_archive_space_shortages"] = shortages
+    else:
+        record.pop("last_archive_space_shortages", None)
+    if report.get("removed") or report.get("errors") or shortages:
+        message = (
+            f"Reclaimed {report.get('removed')} leftover scratch entr(ies), "
+            f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
+        )
+        if shortages:
+            sample = ", ".join(str(item.get("name") or "") for item in shortages[:3])
+            message += (
+                f"; insufficient space to archive {len(shortages)} unsaved entr(ies)"
+                f" ({sample})"
+            )
         write_activity_log(
             config,
             {
                 "type": "scratch_cleanup",
-                "message": (
-                    f"Reclaimed {report.get('removed')} leftover scratch entr(ies), "
-                    f"{int(report.get('bytes') or 0) / (1024 ** 3):.1f} GB"
-                ),
+                "message": message,
                 "removed": report.get("removed"),
                 "bytes": report.get("bytes"),
                 "archived": report.get("archived"),
                 "kept": report.get("kept"),
                 "errors": report.get("errors"),
                 "truncated": report.get("truncated"),
+                "archive_space_shortage_count": report.get("archive_space_shortage_count", len(shortages)),
+                "archive_space_shortages": shortages,
             },
         )
     return True
@@ -252,6 +267,30 @@ def open_task_texts(board: dict[str, Any]) -> tuple[str, ...]:
 
 class BorrowedObjects(Exception):
     """A repository reads objects from outside the entry, so a copy is not whole."""
+
+
+class InsufficientArchiveSpace(OSError):
+    """Not enough free space remains to safely archive unsaved git work."""
+
+    def __init__(self, needed_bytes: int, free_bytes: int, archive_root: Path, message: str | None = None) -> None:
+        self.needed_bytes = needed_bytes
+        self.free_bytes = free_bytes
+        self.archive_root = archive_root
+        detail = message or (
+            f"insufficient space to archive: needs {needed_bytes / 1024 ** 3:.1f} GB free, "
+            f"there are {free_bytes / 1024 ** 3:.1f} GB free"
+        )
+        super().__init__(errno.ENOSPC, detail)
+
+
+def _existing_ancestor(path: Path) -> Path:
+    candidate = path
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            return Path(path.anchor)
+        candidate = parent
+    return candidate
 
 
 def tree_contents(path: Path) -> dict[str, tuple[Any, ...]]:
@@ -345,6 +384,8 @@ class Sweep:
         self.entries: list[dict[str, Any]] = []
         self.kept: dict[str, int] = {}
         self.errors: list[str] = []
+        self.archive_space_shortages: list[dict[str, Any]] = []
+        self._repo_identity_cache: tuple[set[str] | None, Path | None] | None = None
         self.removed = 0
         self.bytes = 0
         self.archived = 0
@@ -480,6 +521,230 @@ class Sweep:
             return True
 
     @staticmethod
+    def _clean_git_env(ceiling: Path | None = None) -> dict[str, str]:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            }
+        }
+        if ceiling is not None:
+            env["GIT_CEILING_DIRECTORIES"] = str(ceiling)
+        return env
+
+    def _repo_identity(self) -> tuple[set[str] | None, Path | None]:
+        """Return (root commits, common git dir) for the canonical project repo.
+
+        Cached per Sweep. Fails closed as (None, None) if git cannot answer.
+        """
+        if self._repo_identity_cache is not None:
+            return self._repo_identity_cache
+        env = self._clean_git_env()
+        try:
+            common_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(self.repo_root),
+                 "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+            roots_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(self.repo_root),
+                 "rev-list", "--max-parents=0", "--all"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            self._repo_identity_cache = (None, None)
+            return self._repo_identity_cache
+        if common_res.returncode != 0 or roots_res.returncode != 0:
+            self._repo_identity_cache = (None, None)
+            return self._repo_identity_cache
+        common_text = common_res.stdout.strip()
+        if not common_text:
+            self._repo_identity_cache = (None, None)
+            return self._repo_identity_cache
+        root_commits = {line.strip() for line in roots_res.stdout.splitlines() if line.strip()}
+        self._repo_identity_cache = (root_commits, Path(common_text).resolve(strict=False))
+        return self._repo_identity_cache
+
+    def _pytest_run_root(self, entry: Path, git_entry: Path) -> Path | None:
+        """Return the enclosing `pytest-<n>` dir when `git_entry` sits inside one.
+
+        Accepts only real directories (no `.git` files, no symlinks anywhere
+        between `git_entry` and `entry`). Bare repos are rejected.
+        """
+        if git_entry.name != ".git":
+            return None
+        try:
+            git_entry.relative_to(entry)
+        except ValueError:
+            return None
+        node = git_entry
+        while True:
+            try:
+                info = node.lstat()
+            except OSError:
+                return None
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                return None
+            if node == entry:
+                break
+            parent = node.parent
+            if parent == node:
+                return None
+            node = parent
+        pytest_base = f"pytest-of-{getpass.getuser()}"
+        checkout = git_entry.parent
+        # Case A: top-level `<root>/pytest-of-<user>/pytest-<n>`
+        if entry.parent == self.root / pytest_base and re.fullmatch(r"pytest-\d+", entry.name):
+            if checkout == entry or entry not in checkout.parents:
+                return None
+            return entry
+        # Case B: ended worker run dir `<root>/orch-<hex>/pytest-of-<user>/pytest-<n>/...`
+        if (
+            entry.parent == self.root
+            and RUN_DIR_PATTERN.fullmatch(entry.name)
+            and entry.name not in self.active_runs
+        ):
+            rel = checkout.relative_to(entry).parts
+            if len(rel) >= 3 and rel[0] == pytest_base and re.fullmatch(r"pytest-\d+", rel[1]):
+                return entry / rel[0] / rel[1]
+        return None
+
+    def is_pytest_fixture_git(self, git_entry: Path, entry: Path) -> bool:
+        """True only when `git_entry` is provably an isolated pytest-created repo.
+
+        Fail-closed: any doubt (symlinks, `.git` files, worktrees, modules,
+        alternates, remote outside the pytest run dir, config includes, shared
+        root commit with the project repo, or unreadable git state) returns False.
+        """
+        pytest_run_dir = self._pytest_run_root(entry, git_entry)
+        if pytest_run_dir is None:
+            return False
+        if os.path.lexists(git_entry / "commondir"):
+            return False
+        for subdir in ("worktrees", "modules"):
+            target = git_entry / subdir
+            if os.path.lexists(target):
+                try:
+                    if target.is_symlink() or any(os.scandir(target)):
+                        return False
+                except OSError:
+                    return False
+        for alt_name in ("alternates", "http-alternates"):
+            alt = git_entry / "objects" / "info" / alt_name
+            if os.path.lexists(alt):
+                try:
+                    if alt.is_symlink() or not alt.is_file():
+                        return False
+                    lines = alt.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+                except OSError:
+                    return False
+                if any(line.strip() and not line.strip().startswith("#") for line in lines):
+                    return False
+        checkout = git_entry.parent
+        env = self._clean_git_env(ceiling=checkout.parent)
+        try:
+            rev = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout),
+                 "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if rev.returncode != 0:
+            return False
+        rev_lines = [line.strip() for line in rev.stdout.splitlines() if line.strip()]
+        if len(rev_lines) != 3:
+            return False
+        resolved_git = git_entry.resolve()
+        resolved_checkout = checkout.resolve()
+        if (
+            Path(rev_lines[0]).resolve(strict=False) != resolved_git
+            or Path(rev_lines[1]).resolve(strict=False) != resolved_git
+            or Path(rev_lines[2]).resolve(strict=False) != resolved_checkout
+        ):
+            return False
+        try:
+            cfg = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout), "config", "--local", "--list", "--null"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if cfg.returncode != 0:
+            return False
+        resolved_run_dir = pytest_run_dir.resolve()
+        for raw_item in cfg.stdout.split("\0"):
+            if not raw_item:
+                continue
+            key, sep, value = raw_item.partition("\n")
+            key = key.strip().lower()
+            value = value.strip() if sep else ""
+            if key in ("core.worktree", "include.path") or key.startswith("includeif."):
+                return False
+            if key.startswith("submodule.") and key.endswith(".url"):
+                return False
+            if key.startswith("remote.") and (key.endswith(".url") or key.endswith(".pushurl")):
+                if not value or "://" in value:
+                    return False
+                # Reject SCP-style remote syntax such as user@host:path.
+                colon = value.find(":")
+                slash = value.find("/")
+                if colon >= 0 and (slash < 0 or colon < slash):
+                    return False
+                target = (checkout / value).resolve(strict=False)
+                if resolved_run_dir not in target.parents:
+                    return False
+        project_roots, project_common_dir = self._repo_identity()
+        if project_roots is None or project_common_dir is None:
+            return False
+        if resolved_git == project_common_dir:
+            return False
+        try:
+            cand_roots_res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(checkout), "rev-list", "--max-parents=0", "--all"],
+                capture_output=True, text=True, errors="replace", check=False, timeout=30, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if cand_roots_res.returncode != 0:
+            return False
+        candidate_roots = {line.strip() for line in cand_roots_res.stdout.splitlines() if line.strip()}
+        if candidate_roots & project_roots:
+            return False
+        return True
+
+    def _check_archive_space(self, size: int) -> tuple[int, int]:
+        assert self.archive_root is not None
+        needed = int(2 * size + float(self.settings["archive_min_free_gb"]) * 1024 ** 3)
+        probe_target = _existing_ancestor(self.archive_root)
+        free = shutil.disk_usage(probe_target).free
+        if free < needed:
+            raise InsufficientArchiveSpace(
+                needed,
+                free,
+                self.archive_root,
+                f"archiving needs {needed / 1024 ** 3:.1f} GB free, there are {free / 1024 ** 3:.1f} GB free",
+            )
+        return needed, free
+
+    def _record_archive_space_shortage(self, name: str, exc: InsufficientArchiveSpace) -> None:
+        message = str(exc.strerror or exc)
+        self.archive_space_shortages.append({
+            "name": name,
+            "needed_bytes": exc.needed_bytes,
+            "free_bytes": exc.free_bytes,
+            "archive_root": str(exc.archive_root),
+            "message": message,
+        })
+        self.errors.append(f"{name}: not archived (insufficient space): {message}"[:240])
+
+    @staticmethod
     def unsaved_git(git_entry: Path) -> bool:
         """Work that exists nowhere else, or a repository that cannot tell us.
 
@@ -515,16 +780,18 @@ class Sweep:
         contents = tree_contents(path)
         if borrows_objects(path, contents):
             raise BorrowedObjects(name)
-        self.archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        partial = self.archive_root / ".partial"
-        partial.mkdir(mode=0o700)
+        # The archive and the copy unpacked from it exist side by side.
+        size = sum(4096 + (entry[2] if entry[0] == "file" else 0) for entry in contents.values())
+        needed, free = self._check_archive_space(size)
         try:
-            # The archive and the copy unpacked from it exist side by side.
-            size = sum(4096 + (entry[2] if entry[0] == "file" else 0) for entry in contents.values())
-            needed = 2 * size + float(self.settings["archive_min_free_gb"]) * 1024 ** 3
-            free = shutil.disk_usage(partial).free
-            if free < needed:
-                raise OSError(f"archiving needs {needed / 1024 ** 3:.1f} GB free, there are {free / 1024 ** 3:.1f}")
+            self.archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            partial = self.archive_root / ".partial"
+            partial.mkdir(mode=0o700)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise InsufficientArchiveSpace(needed, free, self.archive_root, str(exc)) from exc
+            raise
+        try:
             written = partial / "entry.tar.gz"
             with tarfile.open(written, "w:gz", compresslevel=6) as tar:
                 tar.add(path, arcname=name)
@@ -541,6 +808,14 @@ class Sweep:
             written.rename(final)
             _fsync(self.archive_root)
             return final
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                try:
+                    free_now = shutil.disk_usage(_existing_ancestor(self.archive_root)).free
+                except OSError:
+                    free_now = free
+                raise InsufficientArchiveSpace(needed, free_now, self.archive_root, str(exc)) from exc
+            raise
         finally:
             self._remove(partial)
 
@@ -569,10 +844,14 @@ class Sweep:
         protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
         if protected and any(self.refers_to(text, name) for text in self.documents):
             return self.keep("mentioned")
-        unsaved = any(self.unsaved_git(repo) for repo in repos)
+        real_repos = [repo for repo in repos if not self.is_pytest_fixture_git(repo, path)]
+        pytest_fixture_repos = len(repos) - len(real_repos)
+        unsaved = any(self.unsaved_git(repo) for repo in real_repos)
         if unsaved and protected:
             return self.keep("unsaved_git")
         entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+        if not unsaved and pytest_fixture_repos > 0:
+            entry["pytest_fixture_git"] = pytest_fixture_repos
         archive: Path | None = None
         if unsaved:
             entry["unsaved_git"] = True
@@ -581,11 +860,22 @@ class Sweep:
                     archive = self.archive(path, name)
                 except BorrowedObjects:
                     return self.keep("git_alternates")
+                except InsufficientArchiveSpace as exc:
+                    self._record_archive_space_shortage(name, exc)
+                    return self.keep("archive_failed")
                 except Exception as exc:  # Whatever went wrong, there is no proven copy.
                     self.errors.append(f"{name}: not archived: {exc}"[:240])
                     return self.keep("archive_failed")
                 entry.update(archive=str(archive), archive_bytes=archive.stat().st_size)
                 self._busy = (float("-inf"), "")  # That took a while; look again.
+            elif self.archive_root is not None:
+                try:
+                    self._check_archive_space(size)
+                except InsufficientArchiveSpace as exc:
+                    self._record_archive_space_shortage(name, exc)
+                    return self.keep("archive_failed")
+                except OSError:
+                    pass
         reason = "in_use" if self.in_use(name) else None
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:
@@ -721,6 +1011,8 @@ class Sweep:
             "truncated": self.truncated,
             "error_count": len(self.errors),
             "errors": self.errors[:10],
+            "archive_space_shortage_count": len(self.archive_space_shortages),
+            "archive_space_shortages": self.archive_space_shortages[:20],
         }
 
 
