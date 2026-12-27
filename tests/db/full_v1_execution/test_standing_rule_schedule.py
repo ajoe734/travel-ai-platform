@@ -26,23 +26,6 @@ class _ScheduleAuthority:
     def confirmation(self, _tenant, _evidence_ref): return None
 
 
-class _LateStandingRulePauseStorage(PostgresExecutionStorage):
-    """Pause with TX1's existing advisory lock after gate and before mark."""
-    def __init__(self, *args, blocked_task_id, authority, rule_id, employee, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._blocked_task_id, self._authority = blocked_task_id, authority
-        self._rule_id, self._employee, self._paused = rule_id, employee, False
-    def validate_dispatch_preconditions(self, conn, **kwargs):
-        decision = super().validate_dispatch_preconditions(conn, **kwargs)
-        if str(kwargs["task"]["id"]) == self._blocked_task_id and decision["action"] == "DISPATCH" and not self._paused:
-            AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=kwargs["tenant_id"], authority=self._authority)).pause_standing_rule(
-                tenant_id=kwargs["tenant_id"], approval_id=self._rule_id, paused_by=self._employee,
-                reason="merchant paused routine publication", expected_sequence=0,
-                idempotency_key=f"pause:{self._rule_id}", now=kwargs["now"])
-            self._paused = True
-        return decision
-
-
 def _payload(*, tenant_id, work_id, root_key, account_id, target, expiry, policy_version):
     item = {"item_id": "publication", "operation": "publication.update", "purpose": "CONTENT_UPDATE",
             "channel": "OTA", "account": account_id, "resource_ref": target, "resource_revision": 1, "expires_at": expiry}
@@ -59,7 +42,7 @@ def _work(conn, tenant, case, work_id):
         objective="scheduled publication", completion_contract_version="v1", completion_conditions=[{"condition_id": "published", "description": "readback", "satisfied": False}], principal={"actor_kind": "AI_AGENT", "actor_id": str(uuid.uuid4())})
 
 
-def _due(*, conn, url, tenant, actor, account, source, authority, service, now, expiry, observed, employee, label):
+def _due(*, conn, url, tenant, actor, account, source, authority, service, now, expiry, observed, employee, label, schedule_at=None):
     """One independent rule plus a production GROUP/ACTION schedule."""
     version, target = f"publication-v1-{label}", ref(tenant, str(uuid.uuid4()))
     policy_work = str(uuid.uuid4())
@@ -73,16 +56,16 @@ def _due(*, conn, url, tenant, actor, account, source, authority, service, now, 
     payload = _payload(tenant_id=tenant, work_id=work_id, root_key=root_key, account_id=account, target=target, expiry=expiry, policy_version=version)
     authority.payloads[(work_id, root_key)] = payload
     _work(conn, tenant, case, work_id)
-    root = execution_repository.create_execution_task(conn, tenant_id=tenant, task_id=root_id, work_id=work_id, kind="GROUP", operation="publication.update", business_key=root_key, request_hash=payload_hash(payload), request_snapshot=payload, postcondition_version="v1", postcondition={})
+    root = execution_repository.create_execution_task(conn, tenant_id=tenant, task_id=root_id, work_id=work_id, kind="GROUP", operation="publication.update", business_key=root_key, request_hash=payload_hash(payload), request_snapshot=payload, postcondition_version="service-revision-publication-v1", postcondition={})
     item = payload["manifest_items"][0]
-    task = execution_repository.create_execution_task(conn, tenant_id=tenant, task_id=child_id, work_id=work_id, kind="ACTION", parent_task_id=root_id, operation="publication.update", business_key=f"{root_key}:publication", request_hash=payload_hash(item), request_snapshot=item, postcondition_version="v1", postcondition={})
+    task = execution_repository.create_execution_task(conn, tenant_id=tenant, task_id=child_id, work_id=work_id, kind="ACTION", parent_task_id=root_id, operation="publication.update", business_key=f"{root_key}:publication", request_hash=payload_hash(item), request_snapshot=item, postcondition_version="service-revision-publication-v1", postcondition={})
     auth = service.try_issue_policy_covered_authorization(tenant_id=tenant, work_id=ref(tenant, work_id), root_business_key=root_key, capabilities=["publication.update"], manifest=payload["manifest_items"], issued_at=now, now=now)
     assert auth is not None and auth["grant_refs"] == [ref(tenant, grant["id"])]
     service.consume_authorization_use(tenant_id=tenant, authorization_id=auth["id"], root_task_id=ref(tenant, root_id), root_business_key=root_key, request_hash=payload_hash(payload), used_at=now, now=now)
     conn.execute("UPDATE work SET authority_context=%s WHERE tenant_id=%s AND id=%s", (Jsonb({"execution_authorization_id": ref(tenant, auth["id"])}), tenant, work_id))
     source_version = str(uuid.uuid4())
-    _record_source_version(conn, tenant_id=tenant, account_id=account, source_id=source, version_id=source_version, revision=1, observed_at=observed)
-    conn.execute("INSERT INTO operation_schedule VALUES (%s,%s,%s,%s,1,%s,'SCHEDULED')", (tenant, work_id, child_id, source_version, now))
+    _record_source_version(conn, tenant_id=tenant, account_id=account, source_id=source, version_id=source_version, revision=1, observed_at=observed, external_ref=f"room-{label}")
+    conn.execute("INSERT INTO operation_schedule VALUES (%s,%s,%s,%s,1,%s,'SCHEDULED')", (tenant, work_id, child_id, source_version, schedule_at or now))
     return {"work": work_id, "root": root, "task": task, "grant": grant, "auth": auth}
 
 
@@ -98,7 +81,7 @@ def _unclaimed(conn, tenant, row):
     assert conn.execute("SELECT count(*) FROM authorization_use WHERE tenant_id=%s AND authorization_id=%s", (tenant, row["auth"]["id"])).fetchone()[0] == 1
 
 
-def test_real_pause_after_gate_blocks_only_one_due_grant_schedule_in_pg(admin_database_url, app_database_url):
+def test_prepaused_middle_grant_schedule_blocks_only_that_due_schedule_and_resumes_in_pg(admin_database_url, app_database_url):
     ctx = setup_store(admin_database_url, app_database_url)
     tenant, actor, account, source = ctx["tenant_id"], ctx["actor"], ctx["account_id"], ctx["source_id"]
     base = datetime.now(timezone.utc); now, dispatch = base.isoformat(), (base + timedelta(seconds=10)).isoformat()
@@ -110,8 +93,12 @@ def test_real_pause_after_gate_blocks_only_one_due_grant_schedule_in_pg(admin_da
         with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
             record_publication_capability(conn, tenant_id=tenant, account_id=account, checked_at=observed)
             service = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=authority))
-            rows = [_due(conn=conn, url=app_database_url, tenant=tenant, actor=actor, account=account, source=source, authority=authority, service=service, now=now, expiry=expiry, observed=observed, employee=employee, label=str(i)) for i in range(3)]
-    storage = _LateStandingRulePauseStorage(lambda: db.connect(app_database_url), actor_id=actor, authorization_factory=_factory(authority), blocked_task_id=rows[1]["task"]["id"], authority=authority, rule_id=rows[1]["grant"]["id"], employee=employee)
+            rows = [
+                _due(conn=conn, url=app_database_url, tenant=tenant, actor=actor, account=account, source=source, authority=authority, service=service, now=now, expiry=expiry, observed=observed, employee=employee, label=str(i), schedule_at=(base + timedelta(seconds=i)).isoformat())
+                for i in range(3)
+            ]
+            service.pause_standing_rule(tenant_id=tenant, approval_id=rows[1]["grant"]["id"], paused_by=employee, reason="merchant paused routine publication", expected_sequence=0, idempotency_key=f"pause:{rows[1]['grant']['id']}", now=(base + timedelta(seconds=4)).isoformat())
+    storage = PostgresExecutionStorage(lambda: db.connect(app_database_url), actor_id=actor, authorization_factory=_factory(authority))
     result = ExecutionWorker(storage, connector).run_due_schedules(
         tenant, as_of=dispatch, holder="schedule", now=dispatch, escalation_owner=employee)
     by_task = {item["task_id"]: item for item in result}
@@ -166,10 +153,22 @@ def test_due_grant_schedules_fail_closed_for_paused_revoke_expiry_scope_and_cros
         preview = storage.evaluate_due_schedules(conn, tenant_id=tenant, as_of=dispatch)
     expected = {row["task"]["id"] for row in rows.values()}
     assert {item["task_id"] for item in preview if item["action"] == "BLOCK"} == expected
-    assert all(item["reasons"] == ("AUTHORIZATION_INVALID",) for item in preview)
+    preview_by_task = {item["task_id"]: item for item in preview}
+    for label, row in rows.items():
+        expected_reasons = (
+            ("AUTHORIZATION_INVALID", "APPROVAL_CONTENT_CHANGED")
+            if label == "cross" else ("AUTHORIZATION_INVALID",)
+        )
+        assert preview_by_task[row["task"]["id"]]["reasons"] == expected_reasons
     result = ExecutionWorker(storage, connector).run_due_schedules(tenant, as_of=dispatch, holder="stale", now=dispatch)
     assert {item["task_id"] for item in result if item["action"] == "BLOCK"} == expected and calls == []
-    assert all(item["reasons"] == ("AUTHORIZATION_INVALID",) for item in result)
+    result_by_task = {item["task_id"]: item for item in result}
+    for label, row in rows.items():
+        expected_reasons = (
+            ("AUTHORIZATION_INVALID", "APPROVAL_CONTENT_CHANGED")
+            if label == "cross" else ("AUTHORIZATION_INVALID",)
+        )
+        assert result_by_task[row["task"]["id"]]["reasons"] == expected_reasons
     with db.connect(app_database_url) as conn:
         with db.tenant_transaction(conn, tenant):
             for row in rows.values():

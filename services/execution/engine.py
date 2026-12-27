@@ -1400,9 +1400,8 @@ def _default_schedule_auth_check(
             return False, False
 
     if full_execution_recheck:
-        # 只有 ExecutionWorker 的 dispatch precondition 有完整 ExecutionAuthorization
-        # issue/use/task 綁定可供重驗。publication worker 沿用其既有的 approval
-        # 核對：它可合法地沒有 issue/use，不能因此被誤拒。
+        # ExecutionWorker 的 dispatch precondition 可重驗完整
+        # ExecutionAuthorization issue/use/task 綁定。
         from services.authorization.repository import PostgresAuthorizationRepository
         from services.authorization.service import AuthorizationService
         from services.workbench.repository import WorkbenchAuthority
@@ -1415,6 +1414,29 @@ def _default_schedule_auth_check(
             child_task_id={"tenant_id": tenant_id, "id": str(task["id"])},
         ):
             return False, True
+    else:
+        # 排程預覽不可消耗 AuthorizationUse，仍必須與授權模組
+        # 共用持續規則的暫停／撤回／到期判定，不可只查 Approval
+        # 資料表。此路徑只讀，不寫入或扣除額度。
+        from services.authorization.repository import PostgresAuthorizationRepository
+        from services.authorization.service import AuthorizationService
+        from services.workbench.repository import WorkbenchAuthority
+
+        authorization_service = authorization_factory(conn, tenant_id) if authorization_factory else AuthorizationService(
+            PostgresAuthorizationRepository(conn, tenant_id=tenant_id, authority=WorkbenchAuthority(conn, tenant_id))
+        )
+        for ref in approval_list:
+            ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
+            if ref_id is None or not authorization_service.is_execution_authorization_reference_effective(
+                tenant_id=tenant_id, reference_id=ref_id, now=as_of, grant=False
+            ):
+                return False, True
+        for ref in grant_list:
+            ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
+            if ref_id is None or not authorization_service.is_execution_authorization_reference_effective(
+                tenant_id=tenant_id, reference_id=ref_id, now=as_of, grant=True
+            ):
+                return False, True
 
     if approval_list:
         for ref in approval_list:
