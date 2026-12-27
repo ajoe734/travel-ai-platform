@@ -403,11 +403,47 @@ def test_schedule_revalidates_source_version_and_owner_and_already_sent(
         assert "OWNER_REVISION_STALE" in by_key2[ok_task["business_key"]]["reasons"]
         assert by_key2[sent_task["business_key"]]["action"] == "RECONCILE"
 
-        # 情況 3：capability_evidence 商家同意撤回 -> BLOCK(CAPABILITY_UNAVAILABLE)；恢復後通過
+    # 情況 3：接手後舊 ExecutionAuthorization 的 payload 仍綁 owner_revision=0，
+    # 唯讀閘道必須繼續 BLOCK；不能為了讓舊 Work 派送而直接改 task revision。
+    # 商家需要重新走正式決策，新的 Work/approval/authorization 才會綁定 revision=1。
+    _replacement_repo, _replacement_svc, replacement_work, replacement_task = _create_approved_publication_work(
+        app_database_url=app_database_url, tenant_id=tenant_id, case_id=ok_case,
+        actor_id=actor_id, connector=connector, now=now, due=due, channel="WEB",
+    )
+    assert replacement_task["owner_revision"] == 1
+
+    with db.connect(app_database_url) as conn, full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+        old_auth = conn.execute(
+            """
+            SELECT approval.approved_payload->>'owner_revision'
+            FROM execution_authorization authorization
+            JOIN approval_record approval
+              ON approval.tenant_id = authorization.tenant_id
+             AND approval.id = (authorization.approval_refs->0->>'id')::uuid
+            WHERE authorization.tenant_id = %s AND authorization.work_id = %s
+            """,
+            (tenant_id, ok_work["id"]),
+        ).fetchone()
+        assert old_auth is not None and old_auth[0] == "0"
+        replacement_auth = conn.execute(
+            """
+            SELECT approval.approved_payload->>'owner_revision'
+            FROM execution_authorization authorization
+            JOIN approval_record approval
+              ON approval.tenant_id = authorization.tenant_id
+             AND approval.id = (authorization.approval_refs->0->>'id')::uuid
+            WHERE authorization.tenant_id = %s AND authorization.work_id = %s
+            """,
+            (tenant_id, replacement_work["id"]),
+        ).fetchone()
+        assert replacement_auth is not None and replacement_auth[0] == "1"
         conn.execute(
-            "UPDATE execution_task SET owner_revision = 1 WHERE tenant_id = %s AND id = %s",
-            (tenant_id, ok_task["id"]),
+            "INSERT INTO operation_schedule VALUES (%s, %s, %s, %s, 3, %s, 'SCHEDULED')",
+            (tenant_id, replacement_work["id"], replacement_task["id"], version_id, now),
         )
+
+        # capability_evidence 商家同意撤回時，舊授權仍因 owner revision 而 BLOCK；
+        # 重新核准的授權另因 capability 而 BLOCK，兩者均不能被派送。
         record_publication_capability(
             conn, tenant_id=tenant_id, account_id=account_id, checked_at=cap_t1,
             merchant_consent=MerchantConsentState.WITHDRAWN,
@@ -415,7 +451,9 @@ def test_schedule_revalidates_source_version_and_owner_and_already_sent(
         decisions3 = engine.evaluate_due_schedules(conn, tenant_id=tenant_id, as_of=exec_now)
         by_key3 = {d["business_key"]: d for d in decisions3}
         assert by_key3[ok_task["business_key"]]["action"] == "BLOCK"
-        assert "CAPABILITY_UNAVAILABLE" in by_key3[ok_task["business_key"]]["reasons"]
+        assert "OWNER_REVISION_STALE" in by_key3[ok_task["business_key"]]["reasons"]
+        assert by_key3[replacement_task["business_key"]]["action"] == "BLOCK"
+        assert "CAPABILITY_UNAVAILABLE" in by_key3[replacement_task["business_key"]]["reasons"]
         assert by_key3[sent_task["business_key"]]["action"] == "RECONCILE"
 
         record_publication_capability(
@@ -424,7 +462,22 @@ def test_schedule_revalidates_source_version_and_owner_and_already_sent(
         )
         decisions4 = engine.evaluate_due_schedules(conn, tenant_id=tenant_id, as_of=exec_now)
         by_key4 = {d["business_key"]: d for d in decisions4}
-        assert by_key4[ok_task["business_key"]]["action"] == "DISPATCH"
+        assert by_key4[ok_task["business_key"]]["action"] == "BLOCK"
+        assert "OWNER_REVISION_STALE" in by_key4[ok_task["business_key"]]["reasons"]
+        assert by_key4[replacement_task["business_key"]]["action"] == "DISPATCH"
+        old_task_state = conn.execute(
+            """
+            SELECT status, lease_holder, lease_fence_token, authorization_use_id
+            FROM execution_task WHERE tenant_id = %s AND id = %s
+            """,
+            (tenant_id, ok_task["id"]),
+        ).fetchone()
+        old_attempts = conn.execute(
+            "SELECT count(*) FROM execution_attempt WHERE tenant_id = %s AND task_id = %s",
+            (tenant_id, ok_task["id"]),
+        ).fetchone()[0]
+        assert old_task_state == ("NEW", None, None, None)
+        assert old_attempts == 0
 
 
 def test_capability_account_version_and_missing_evidence_fail_closed_to_worker_boundary(
