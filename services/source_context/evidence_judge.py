@@ -4,11 +4,14 @@
 1. 核對整組片段是否互相矛盾。
 2. 逐片段抄錄事實並回答問題，選出寫出答案的片段。
 3. 對準備引用的片段逐一單獨核對，所寫的須是問題所問的事物。
+4. 由程式比對原句。同一句話在別處寫成不同的時刻、數量或可否時，視為矛盾。
 """
 from dataclasses import dataclass
 import json
 import math
+import re
 import time
+import unicodedata
 
 from jsonschema import validate
 
@@ -78,6 +81,115 @@ def _answered(reviews):
             if fact.strip() and answer and answer.strip(".。'\"") not in codes}
 
 
+_DIGITS = {**{c: n for n, c in enumerate("零一二三四五六七八九")}, "〇": 0, "兩": 2}
+_UNITS = {"十": 10, "百": 100, "千": 1000}
+_MERIDIEM = r"凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|晚間"
+_CLOCK = re.compile(
+    rf"(?:(?P<zh>{_MERIDIEM})\s*)?(?<!\d)(?<!\d:)(?P<hour>\d{{1,2}})"
+    r"(?:(?::(?P<minute>[0-5]\d)(?![\d:]))?\s*(?P<en>[ap])(?:m\b|\.m\.)"
+    r"|:(?P<minute24>[0-5]\d)(?![\d:])"
+    r"|(?:點|時(?!段|間|候))(?:(?P<half>半)|(?P<minute_zh>\d{1,2})分|(?P<quarter>[13])刻|整)?)", re.I)
+# 有標示的時區是時刻的一部分，不同時區不能當成同一時刻。
+_VALUE = re.compile(r"\d\d:\d\d(?:\s*(?:utc|gmt|jst|kst|cst|hkt|sgt|est|edt|pst|pdt|cet|cest|bst)\b(?:[+-]\d{1,2}(?::?\d\d)?)?)?"
+                    r"|\d+(?:\.\d+)?", re.I)
+_CLOCK_CLAUSE = re.compile(r"\w.*(?:為|是|:|\bis\b|\bat\b)\s*\d\d:\d\d\s*$")
+_BULLET = re.compile(r"^\s*(?:\(?\d+[)、]|\d+\.(?=\s)|[-*•・])\s*")
+_NEGATIVE = re.compile(r"不(?:可以|得|可|能)?|無法|無|沒有|未(?!滿)|禁止|n't\b|\b(?:not|no|never|prohibited|forbidden)\b", re.I)
+_POSITIVE = re.compile(r"可以|可|得|能|允許|有|\b(?:can|allowed|permitted)\b", re.I)
+
+
+def _number(match):
+    total = section = digit = 0
+    for char in match[0]:
+        if char in _DIGITS:
+            digit = digit * 10 + _DIGITS[char]
+        elif char == "萬":
+            total, section, digit = (section + digit or 1) * 10000, 0, 0
+        else:
+            section, digit = section + (digit or 1) * _UNITS[char], 0
+    return str(total + section + digit)
+
+
+def _clock(match):
+    hour, period = int(match["hour"]), match["zh"]
+    minute = 30 if match["half"] else 15 * int(match["quarter"] or 0) or int(
+        match["minute"] or match["minute24"] or match["minute_zh"] or 0)
+    if hour > 24 or minute > 59 or (match["en"] and not 1 <= hour <= 12):
+        return match[0]
+    if period is None and match["en"] is None and match["minute24"] is None:
+        return match[0]  # 「三點」沒有寫明上午或下午
+    if match["en"]:
+        hour = hour % 12 + 12 * (match["en"].lower() == "p")
+    elif period in ("凌晨", "清晨", "早上", "上午"):
+        hour = 0 if hour == 12 else hour
+    elif period in ("傍晚", "晚上", "晚間") and hour == 12:
+        hour = 0
+    elif period in ("下午", "傍晚", "晚上", "晚間") and hour < 12 or period == "中午" and hour < 10:
+        hour += 12
+    # 「p.m.」的句點可能同時結束句子
+    ended = match[0].endswith(".") and re.match(r"\s+[A-Z]|\s*$", match.string[match.end():])
+    return f"{hour % 24:02}:{minute:02}" + (". " if ended else "")
+
+
+def _comparable(text):
+    """統一全形、中文數字、千分位與時刻的寫法。只用於比對，不改寫引文。"""
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"[〇零一二兩三四五六七八九十百千萬]+", _number, text)
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
+    text = re.sub(r"\b(?:12\s+)?(noon|midnight)\b", lambda m: "12:00" if m[1].lower() == "noon" else "00:00", text, flags=re.I)
+    return _CLOCK.sub(_clock, text).lower()
+
+
+def _statements(text):
+    """逐句附上所屬標題。沒有標點也沒有數值的整行視為標題，標題不同時條件可能不同。"""
+    heading, result = "", []
+    for line in _comparable(text).split("\n"):
+        line = _BULLET.sub("", line).strip()
+        if line and not _VALUE.search(line) and not re.search(r"[。.!?;:,、]", line):
+            heading = _joined(line)
+        for part in re.split(r"[。!?;]+|\.(?=\s|$)", line):
+            clauses = re.split(r"[,、]", part)
+            # 「入住時間為 15:00，退房時間為 11:00」是兩件各自完整的事
+            parts = clauses if all(_CLOCK_CLAUSE.search(clause) for clause in clauses) else [part]
+            result += [(heading, " ".join(item.split())) for item in parts if item.strip()]
+    return result
+
+
+def _joined(text):
+    return "".join(text.split())
+
+
+def _contradicts(sentence, other, asked):
+    """兩句除了 asked 所指的值或可否之外完全相同。事項、日期或條件不同的句子不會相同。"""
+    bare = [_joined(_POSITIVE.sub("", _NEGATIVE.sub("", text))) for text in (sentence, other)]
+    if bare[0] and bare[0] == bare[1]:
+        return len(_NEGATIVE.findall(sentence)) % 2 != len(_NEGATIVE.findall(other)) % 2
+    same = _joined(_VALUE.sub("#", sentence))
+    if not re.search(r"[^\W\d_]", same) or same != _joined(_VALUE.sub("#", other)):
+        return False
+    pairs = [[_joined(m[0]) for m in pair] for pair in zip(_VALUE.finditer(sentence), _VALUE.finditer(other))]
+    different = [value for value, another in pairs if value != another]
+    # 兩個以上的數量不同時多為分級，例如不同年齡的票價。時刻可以是一段起訖。
+    return (bool(different) and all(value in asked for value in different)
+            and (len(different) == 1 or all(":" in value for value in different)))
+
+
+def _contradicting(query, chunks, supports, answers):
+    """與準備引用的原句矛盾的片段，連同該引用一起列出，可以是同一筆。問題自己寫出的數量是條件，不是答案。"""
+    given = {m[0] for m in _VALUE.finditer(_comparable(query)) if ":" not in m[0]}
+    pairs = set()
+    for n in supports:
+        fact, answer = answers[n]
+        asked = {_joined(m[0]) for m in _VALUE.finditer(_comparable(answer))} - given
+        quote = "".join(_joined(part) for _, part in _statements(fact))
+        cited = [(heading, part) for heading, part in _statements(chunks[n - 1])
+                 if quote in _joined(part) or _joined(part) in quote]
+        pairs |= {(n, k) for k, chunk in enumerate(chunks, 1) for title, other in _statements(chunk)
+                  if any((not heading or not title or heading == title) and _contradicts(part, other, asked)
+                         for heading, part in cited)}
+    return pairs
+
+
 @dataclass(frozen=True)
 class EvidenceJudge:
     """注入已核准的 Responses SDK client。只傳問題、片段文字與本輪序號。
@@ -120,9 +232,15 @@ class EvidenceJudge:
         if not kept:
             return EvidenceVerdict("NO_ANSWER")
         # 另有片段寫出不同的答案卻沒有列出，不能只採用其中一個。
-        ignored = tuple(n for n in answers if answers[n][1] not in [answers[k][1] for k in kept])
+        same = [_comparable(answers[k][1]) for k in kept]
+        ignored = tuple(n for n in answers if _comparable(answers[n][1]) not in same)
         if ignored:
             return EvidenceVerdict("CONFLICT", (*kept, *ignored))
+        # 模型可能漏看矛盾。沒有寫出答案的片段須先確認所寫的是同一事物。
+        pairs = _contradicting(query, chunks, kept, answers)
+        same = {k for k in {k for _, k in pairs} if k in answers or self._same_subject(query, chunks[k - 1], limit)}
+        if same:
+            return EvidenceVerdict("CONFLICT", tuple(sorted({n for pair in pairs if pair[1] in same for n in pair})))
         return EvidenceVerdict("FOUND", kept, tuple(answers[n][0] for n in kept))
 
     def _same_subject(self, query, text, limit):

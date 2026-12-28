@@ -428,6 +428,35 @@ def test_recorded_judgements_through_both_channels(monkeypatch, channel, questio
     assert (result["status"], [c["chunk"] for c in citations]) == (status, [texts[n - 1] for n in cited])
 
 
+@pytest.mark.parametrize("passage,status", [
+    ("入住時間為下午三點。入住時間為16:00。", "CONFLICT"), ("入住時間為16:00。入住時間為下午三點。", "CONFLICT"),
+    ("入住時間為下午三點。入住時間為15:00。", "FOUND"), ("退房時間為16:00。入住時間為下午三點。", "FOUND"),
+])
+def test_a_passage_that_contradicts_itself_reaches_neither_channel(monkeypatch, passage, status):
+    """模型三個步驟都回有答案，簡答為 15:00。同一片段另寫 16:00 時，文字不寫入回覆，語音不附引用。"""
+    outputs = dict(evidence_verdict_1_1=judge_output("FOUND", [1]),
+                   evidence_reviews_1_0=judge_reviews([("入住時間為下午三點。", "15:00")], "FOUND", [1]),
+                   evidence_subject_1_0=dict(asked="入住時間", about="入住時間", same="YES"))
+    results = {}
+    for channel in ("LINE", "VOICE"):
+        mapping = _make_mapping(channel=channel)
+        connector = _build_connector(FakeMappingStore([[mapping]]),
+                                     FakeTransport(_ok_response([_make_chunk(mapping, content=passage)])))
+        client, _ = judge_client(lambda name, _sent: outputs[name])
+        args = _access(mapping, channel=channel), connector, EvidenceJudge(client, "synthetic", 5.0)
+        if channel == "VOICE":
+            result = _voice_result(*args)
+            citations = result["citations"]
+        else:
+            result, written = _text_turn(monkeypatch, *args)
+            citations = [c for _, items in written for c in items]
+            assert len(written) == (status == "FOUND")
+        results[channel] = result["status"], [(c["chunk"], c["mapping"]["tenant_id"], c["mapping"]["source_revision"])
+                                              for c in citations]
+    cited = [(passage, TENANT_A, mapping["source_revision"])] if status == "FOUND" else []
+    assert results == dict.fromkeys(("LINE", "VOICE"), (status, cited))
+
+
 @pytest.mark.parametrize("withdrawn", [False, True])
 def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withdrawn):
     """片段已送出判定後才撤回。模型仍回有答案，兩個渠道都不得採用。"""

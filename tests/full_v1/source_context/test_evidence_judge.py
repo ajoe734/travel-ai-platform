@@ -275,3 +275,99 @@ def test_steps_share_one_deadline(monkeypatch, seconds, timeouts):
 def test_timeout_must_be_configured(timeout):
     with pytest.raises(ValueError):
         EvidenceJudge(Mock(), "synthetic", timeout)
+
+
+@pytest.mark.parametrize("extra,expected", [
+    ("入住時間為16:00。", "CONFLICT"),
+    ("入住時間為下午五點。", "CONFLICT"),
+    ("入住時間為１６：００。", "CONFLICT"),
+    ("入住時間為15:00 UTC。", "CONFLICT"),
+    ("入住時間為下午四點半，退房時間為11:00。", "CONFLICT"),
+    # 等價時刻、不同事項、不同條件都不是矛盾。
+    ("入住時間為15:00。", "FOUND"),
+    ("入住時間為下午3時。", "FOUND"),
+    ("退房時間為16:00。", "FOUND"),
+    ("假日入住時間為16:00。", "FOUND"),
+    ("早餐供應至16:00。", "FOUND"),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("answer", ["下午三點", "15:00", "入住時間是下午3:00"])
+def test_one_passage_cannot_answer_against_itself(extra, expected, reverse, answer):
+    """模型三個步驟都認為有答案，仍須核對同一筆片段的其他句子。對調句序，結果不變。"""
+    passage = extra + FACT[0] if reverse else FACT[0] + extra
+    client, _ = judge_client(steps(verdict("FOUND", 2), judge_reviews([("", ""), (FACT[0], answer)], "FOUND", [2])))
+    result = turn(client, (TEXTS[0], passage))["result"]
+    assert (result["status"], [c["chunk"] for c in result["citations"]]) == (expected, [passage] * (expected == "FOUND"))
+
+
+@pytest.mark.parametrize("passage,fact,answer,expected", [
+    ("Check-in is at 3 p.m. Check-in is at 16:00.", "Check-in is at 3 p.m.", "15:00", "CONFLICT"),
+    ("Check-in is at 3 p.m. Check-in is at 15:00.", "Check-in is at 3 p.m.", "3 PM", "FOUND"),
+    ("Check-out is at noon. Check-out is at 12:00.", "Check-out is at noon.", "noon", "FOUND"),
+    ("Check-in is at 3:00 PM, check-out is at noon. Check-in is at 4 p.m.",
+     "Check-in is at 3:00 PM, check-out is at noon.", "3 PM", "CONFLICT"),
+    ("供應時間為7:00至10:00。供應時間為上午八點至11:00。", "供應時間為7:00至10:00。", "7:00至10:00", "CONFLICT"),
+    ("供應時間為7:00至10:00。供應時間為上午七點至上午十點。", "供應時間為7:00至10:00。", "7:00至10:00", "FOUND"),
+    ("加床每晚五百元。加床每晚600元。", "加床每晚五百元。", "500元", "CONFLICT"),
+    ("加床每晚1,200元。加床每晚一千兩百元。", "加床每晚1,200元。", "1200元", "FOUND"),
+    ("館內可攜帶寵物。館內不可攜帶寵物。", "館內可攜帶寵物。", "可以", "CONFLICT"),
+    ("Pets are allowed. Pets are not allowed.", "Pets are allowed.", "Yes", "CONFLICT"),
+    ("入住須知\n1. 入住時間為15:00\n2. 入住時間為16:00", "入住時間為15:00", "15:00", "CONFLICT"),
+    # 標題、項目或分級不同。
+    ("成人票\n每人500元\n兒童票\n每人300元", "每人500元", "500元", "FOUND"),
+    ("入住\n15:00\n退房\n11:00", "15:00", "15:00", "FOUND"),
+    ("滿12歲票價500元。滿6歲票價300元。", "滿12歲票價500元。滿6歲票價300元。", "12歲500元，6歲300元", "FOUND"),
+    ("滿12歲可報名。未滿12歲不可報名。", "滿12歲可報名。", "可以", "FOUND"),
+    ("有停車場嗎？有。有餐廳嗎？沒有。", "有停車場嗎？有。", "有", "FOUND"),
+])
+def test_only_the_same_statement_can_contradict(passage, fact, answer, expected):
+    seen, _ = judge(steps(verdict("FOUND", 1), judge_reviews([(fact, answer)], "FOUND", [1])), [passage])
+    assert seen == (EvidenceVerdict("FOUND", (1,), (fact,)) if expected == "FOUND" else EvidenceVerdict("CONFLICT", (1,)))
+
+
+def test_numbers_in_the_question_are_conditions():
+    """問題已寫明一號展廳，二號展廳的時間不是矛盾。"""
+    texts = ("一號展廳開放至17:00。二號展廳開放至17:00。",)
+    client, _ = judge_client(steps(verdict("FOUND", 1), judge_reviews(
+        [("一號展廳開放至17:00。", "1號展廳開放至17:00")], "FOUND", [1])))
+    evidence = dict(citations=[dict(chunk=text) for text in texts])
+    assert EvidenceJudge(client, "synthetic", 5.0)("一號展廳開到幾點？", evidence).status == "FOUND"
+
+
+@pytest.mark.parametrize("about", ["YES", "NO"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unselected_passage_can_contradict_the_answer(about, reverse):
+    """沒有被選用的片段寫著同一句話、不同的時刻。確認是同一事物時不得只採用其中一個。"""
+    other = "入住時間為16:00。"
+    pairs = [(other, ("", "")), (FACT[0], FACT)][::-1 if reverse else 1]
+    texts, facts = zip(*pairs)
+    chosen = texts.index(FACT[0]) + 1
+    reply = steps(verdict("FOUND", chosen), judge_reviews(facts, "FOUND", [chosen]),
+                  {FACT[0]: SUBJECT, other: dict(SUBJECT, same=about)})
+    seen, names = judge(reply, texts)
+    assert len(names) == 4
+    assert seen == (EvidenceVerdict("CONFLICT", (1, 2)) if about == "YES" else
+                    EvidenceVerdict("FOUND", (chosen,), (FACT[0],)))
+
+
+def test_two_selected_passages_are_compared():
+    for other, answer, expected in (("入住時間為下午五點。", "下午五點", "CONFLICT"), ("入住時間為15:00。", "15:00", "FOUND"),
+                                    ("退房時間為下午五點。", "下午五點", "FOUND"), ("假日入住時間為下午五點。", "下午五點", "FOUND")):
+        for pairs in ([FACT, (other, answer)], [(other, answer), FACT]):
+            texts = [text for text, _ in pairs]
+            seen, _ = judge(steps(verdict("FOUND", 1, 2), judge_reviews(pairs, "FOUND", [1, 2])), texts)
+            assert seen == EvidenceVerdict(expected, (1, 2), tuple(texts) if expected == "FOUND" else ())
+
+
+def test_conflict_lists_only_the_contradicting_passages():
+    texts = ("退房時間為11:00。", "入住時間為下午三點。入住時間為16:00。")
+    facts = [(texts[0], "11:00"), FACT]
+    seen, _ = judge(steps(verdict("FOUND", 1, 2), judge_reviews(facts, "FOUND", [1, 2])), texts)
+    assert seen == EvidenceVerdict("CONFLICT", (2,))
+
+
+def test_same_time_written_differently_is_one_answer():
+    """未列出的片段以另一種寫法給出相同時刻，不算另一個答案。"""
+    texts = ("Check-in starts at 3 pm.", FACT[0])
+    seen, _ = judge(steps(verdict("FOUND", 2), judge_reviews([(texts[0], "15:00"), FACT], "FOUND", [2])), texts)
+    assert seen == EvidenceVerdict("FOUND", (2,), (FACT[0],))
