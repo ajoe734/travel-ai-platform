@@ -18,9 +18,19 @@
 1. PR 狀態為 `OPEN`、無合併衝突（`mergeStateStatus != DIRTY`）、`headRefOid == candidate_sha`，且 PR 目標分支 `baseRefName` 須等於設定的 `default_branch(config)`（例如 `dev`；若 `full_ci_gate` 停用，`request_candidate_auto_merge` 仍獨立核對 `baseRefName`）。
 2. `workflowRuns` 與 `pulls/{N}/files` 查詢皆成功且格式合法（任何查詢失敗一律視為 `lookup_failed`，禁止合併）。`candidate_pr_observation` 一併取得權威 `changedFiles` 整數總數；`fetch_pr_changed_files` 逐列驗證 `filename`（及非 `None` 的 `previous_filename`）為非空白字串，並核對原始檔案列數等於權威總數（rename 算一列）。缺頁、截斷、空白／無效列或缺少權威總數的空清單一律失敗（`pr_files_lookup_failed`／`pr_files_lookup_invalid`），不得豁免 `Workbench browser`；僅當權威 `changedFiles=0` 且無列時才認定有效零變更。
 3. 針對 `Workbench browser`，逐筆核對 PR 變更檔案（含 rename 的 `previous_filename`）是否命中 `DEFAULT_WORKBENCH_BROWSER_PATHS`；未命中時明確寫入紀錄 `required: false, reason: "no_matching_paths", checked_files_count: <N>`，不可只因工作沒出現就放行。
-4. 每個必要 workflow 須存在符合 `_workflow_matches_spec`（manifest 宣告的 `path` 與 `workflow` 名稱皆須嚴格相等，缺 `path` 或名稱不符一律拒絕，不可退回只認名稱）、`head_sha == candidate_sha`、`head_branch`、`event in allowed_events`、`pull_requests`（非空且包含該 PR 編號，同時該 PR 項目的 `base.ref == default_branch(config)`；空陣列或缺 `base.ref` 一律拒絕）的最新一筆 run，且其狀態為 `COMPLETED`、結論為 `SUCCESS`。
+4. 每個必要 workflow 都取符合條件的最新一筆完整執行，依 `created_at`、`run_id` 排序。核對 `head_sha == candidate_sha`、來源分支、允許事件，以及 `pull_requests` 內的 PR 編號和 `base.ref == default_branch(config)`。最新執行須為 `COMPLETED` 且結論為 `SUCCESS`，不得越過執行中的新一輪取舊綠燈。
+   - `_workflow_matches_spec` 核對清單中的工作流路徑及名稱。上表兩個工作流的 REST `name` 可以是靜態名稱，或是 `pull_request` 的 `pr-full <head_sha>`、`pr-fast <head_sha>`、`pr-label-only <head_sha>`。路徑、事件、版本或名稱不符均不可作證。
+   - `_non_full_run` 將快速檢查和無關標籤分別計入整體狀態，兩者都不能取代完整執行。只有路徑與靜態名稱都吻合時，才從 `display_title` 讀取類別。非必要的 `cancel-stale-full` 略過不影響必要工作判定。
 5. 每個必要 job 須對應到該最新 `run_id`（不可沿用舊 run），且狀態為 `COMPLETED`、結論為 `SUCCESS`。`SKIPPED`、`NEUTRAL`、`CANCELLED`、`FAILURE`、缺漏或進行中一律擋下合併。
-6. 完整保留既有 `statusCheckRollup` 成功條件與 provenance 檢查（`latest_workflow_checks`）：只要 rollup 有失敗、`running`/pending、或任一 check 缺 workflow run metadata（`lookup_failed: true` / `check_rollup_provenance_incomplete`），`evaluate_full_ci_gate` 必回傳 `satisfied: false`、`reconcile_candidate_lifecycle` 不可寫成 `success`（保留 `running`），自動合併必阻擋。
+6. `latest_workflow_checks` 只在同一版本與工作流情境內排除已被取代的舊執行。整體檢查仍有失敗、尚在執行或缺乏來源證據時，`evaluate_full_ci_gate` 回傳 `satisfied: false`，不得寫成成功或自動合併。
+
+### 已核准後遇到取消（DEV-FIX-9ED733FCA047F00E）
+
+`sync_github_bus` 透過 `reconcile_candidate_lifecycle` 記錄必要工作流的取消，即使當次整體結果已是 `failure` 也會保留證據。下次輪詢依同一入口重算。
+
+- 只有原交審的負責人、審查者、分支、版本與世代仍相符，且 `ci_sha`、`reviewed_sha` 都等於候選 SHA，才會重查。先前紀錄須有必要執行取消且無真正失敗，或是同版觸發已達 `unobserved_timeout` 且所有必要工作流均未觀測到。
+- 同一 PR 的部分重跑、缺項或查詢失敗維持 `in_progress / failure` 並保留原快照。已見的取消不能被更早的成功取代。必要工作流出現真正失敗便停止恢復，交回負責人處理。關閉或衝突由 `reconcile-candidate` 撤銷交審。
+- 只有完整閘門啟用且最新必要執行、工作和整體檢查均成功，才經 `reconcile-candidate` 恢復 `integrating / success`。合併請求仍需獨立核准及既有合併檢查。原卡 `CI-FAST-THEN-FULL-20261227` 若已撤銷交審，須待正式換版後依原流程解除阻塞、重新交審。
 
 ## 2. 核准後單次觸發方式比較
 
