@@ -136,8 +136,8 @@ def repair_held(row: Mapping[str, Any]) -> bool:
         "non_dispatchable", "dispatch_hold_reason", "credential_gate", "credentials_gate", "production_gate",
         "deployment_gate", "external_data_gate", "review_binding", "approval_binding", "delivery_binding",
         "pending_review_decision", "review_decision_intent", "acceptance_review_request", "worker_recovery",
-        "review_churn_escalated_at", "approved_head", "active_lease", "worker_lease",
-    )) or str(row.get("gate_status") or "").startswith("pending_human") or any(
+        "review_churn_escalated_at", "review_churn_escalated_at_count", "approved_head", "active_lease", "worker_lease",
+    )) or row.get("human_continuation_approval") is not None or str(row.get("gate_status") or "").startswith("pending_human") or any(
         isinstance(track, dict) and track.get("status") == "external_wait"
         for track in (row.get("completion_tracks") or {}).values()
     )
@@ -152,6 +152,7 @@ def candidate_ci_repair_context(board: Mapping[str, Any], task: Mapping[str, Any
             or not _PR_URL.fullmatch(identity["pr_url"]) or not task.get("ci_run_url")
             or task.get("execution_branch") not in (None, "", identity["candidate_branch"])
             or identity["reviewer"].casefold() in {str(o).casefold() for o in task.get("previous_owners") or []}
+            or not task_is_dispatch_eligible_for_agent(task, identity["reviewer"], "reviewer")
             or not task_is_dispatch_eligible_for_agent(task, identity["owner"], "owner")):
         return None
     if any(h.get("task_id") == key and h.get("status") != "done" for h in board.get("handoffs", [])):

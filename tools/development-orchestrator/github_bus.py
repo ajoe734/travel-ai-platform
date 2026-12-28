@@ -1972,7 +1972,9 @@ def confirmed_candidate_failure(config: dict[str, Any], identity: dict[str, Any]
     if gate["lookup_failed"] or not gate["failed"] or gate["rollup_status"] != "failure":
         return None
     checks, runs = latest_workflow_checks(observation)
-    if any(str(run.get("status")).upper() != "COMPLETED" for run in runs):
+    if (any(str(run.get("status")).upper() != "COMPLETED" for run in runs)
+            or any(job.get("status") != "COMPLETED" or not job.get("conclusion")
+                   for job in latest_check_runs(checks, separate_runs=True))):
         return None
     jobs = _latest_checks_by_run_job(checks)
     required = [item for item in gate["workflows"] if item["required"]]

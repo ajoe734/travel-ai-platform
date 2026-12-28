@@ -1504,11 +1504,34 @@ class ReviewedFailureResumeTests(unittest.TestCase):
         run = ai_status.TaskBoardCommandExecutor(ai_status._command_runtime()).execute
         key = self.task["id"]
         self.assert_refused(lambda: run("resume-blocked", [key, "in_progress", "跳過管理"]))
+        self.assert_refused(lambda: ai_status.command_resume_blocked(self.board, [key, "in_progress", "直接呼叫"]))
         with mock.patch.dict(os.environ, TASK_RESUME_HELPER_ID="helper"):
             self.assert_refused(self.resume)
         with mock.patch.dict(os.environ, AI_NAME=self.task["owner"]):
             for command in ("start", "reopen", "handoff"):
                 self.assert_refused(lambda: run(command, [key, self.task["reviewer"], "跳過阻塞"]))
+        self.reads.assert_not_called()
+
+    def test_managed_merged_observation_enters_acceptance_without_engineering_repair(self):
+        key = self.task["id"]
+        self.task["required_acceptance"] = ["runtime"]
+        self.path.write_text(json.dumps(self.board))
+        runtime = ai_status._command_runtime()
+
+        def apply(state, _args):
+            ai_status.command_resume_blocked(state, [key, "in_progress", "已查證合併"])
+            ai_status.command_reconcile_candidate(state, [key, "保留驗收"])
+
+        runtime.mutation_commands["supervisor-plan"] = apply
+        with mock.patch.dict(os.environ, MERGE_SHA="d"*40, CANDIDATE_HEAD_SHA=self.task["candidate_sha"],
+                             OBSERVED_CANDIDATE_GENERATION=self.task["candidate_generation"],
+                             CANDIDATE_BRANCH=self.task["candidate_branch"], CANDIDATE_CI_STATUS="success",
+                             PR_URL=self.task["pr_url"], CI_RUN_URL=self.task["ci_run_url"]):
+            ai_status.TaskBoardCommandExecutor(runtime).execute("supervisor-plan", [])
+        current = json.loads(self.path.read_text())["tasks"][0]
+        self.assertEqual((current["status"], current["merge_sha"]), ("acceptance", "d"*40))
+        self.assertNotIn("candidate_ci_repair", current)
+        self.assertNotIn("acceptance_evidence", current)
         self.reads.assert_not_called()
 
     def test_new_head_requires_new_review_and_ci_without_replaying_old_observation(self):

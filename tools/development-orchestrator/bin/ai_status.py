@@ -9,8 +9,8 @@ import sys
 import uuid
 from collections import Counter
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -34,7 +34,7 @@ if str(_TOOL_ROOT) not in sys.path:
     sys.path.insert(0, str(_TOOL_ROOT))
 
 from control_plane.usecases.task_board_commands import (  # noqa: E402
-    TaskBoardCommandExecutor,
+    TaskBoardCommandExecutor as BoardExecutor,
     TaskBoardCommandRuntime,
 )
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
@@ -80,6 +80,20 @@ LOG_FILE = ROOT / "ai-activity-log.jsonl"
 TASK_ARCHIVE_FILE = ROOT / "ai-task-archive.jsonl"
 CURRENT_WORK_FILE = ROOT / "current-work.md"
 DASHBOARD_DIR = ROOT / "tools" / "development-orchestrator" / "dashboard"
+
+# 只有外層管理器在該次 runtime 註冊 supervisor-plan。CLI 參數、環境變數及
+# 直接呼叫 handler 都不能取代這筆有 revision 檢查的交易。
+_board_command = ContextVar("board_command", default=None)
+
+
+class TaskBoardCommandExecutor(BoardExecutor):
+    def execute_with_result(self, command: str, args: list[str]) -> Any:
+        token = _board_command.set(command)
+        try:
+            return super().execute_with_result(command, args)
+        finally:
+            _board_command.reset(token)
+
 
 KNOWN_AGENTS = {
     "Antigravity2": {
@@ -2242,7 +2256,7 @@ def _validate_managed_ci_repair(state: dict[str, Any], task: dict[str, Any]) -> 
     from watch_events import _is_safe_execution_branch
 
     observed = candidate_ci_repair_context(state, task)
-    if not observed or task.get("waiting_for") not in KNOWN_AGENTS:
+    if not observed or any(task.get(role) not in KNOWN_AGENTS for role in ("owner", "reviewer", "waiting_for")):
         raise SystemExit("Cannot verify the original reviewed CI failure and sole blocker")
     branch = observed["candidate_branch"]
     if not _is_safe_execution_branch(branch) or branch in ("dev", "main"):
@@ -2269,10 +2283,11 @@ def _validate_managed_ci_repair(state: dict[str, Any], task: dict[str, Any]) -> 
             raise SystemExit("Candidate, blocker or dispatch changed before repair")
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         raise SystemExit(f"Cannot verify current CI repair evidence: {exc}") from exc
-    return {**observed, "failed_job": failed_job}
+    return {**observed, "failed_job": failed_job, "ci_status": task["ci_status"],
+            "ci_sha": task["ci_sha"], "reviewed_sha": task["reviewed_sha"]}
 
 
-def command_resume_blocked(state: dict[str, Any], args: list[str], *, via_cli: bool = False) -> None:
+def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 3:
         raise SystemExit("Usage: resume-blocked <task-id> <status> <message>")
     task_id, resume_status, message = args[0], str(args[1]).strip().lower(), args[2]
@@ -2301,7 +2316,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str], *, via_cli: b
         # recovery leaves neither board state nor activity-log residue.
         validate_candidate_ci_resume(state, task, resume_status, resume_basis)
     elif _blocked_reviewed_candidate(task):
-        if via_cli or helper_id or resume_status != "in_progress" or os.environ.get("ORCH_RUN_ID"):
+        if (_board_command.get() != "supervisor-plan" or helper_id or resume_status != "in_progress"
+                or os.environ.get("ORCH_RUN_ID")):
             raise SystemExit("Reviewed candidate repair requires the Supervisor management transaction")
         if os.environ.get("MERGE_SHA"):
             # 已合併的外層管理交易緊接著會以同一份證據走 reconcile-candidate。
@@ -2320,6 +2336,8 @@ def command_resume_blocked(state: dict[str, Any], args: list[str], *, via_cli: b
         reason = parent_resume_blocker(state, task, get_task(state, helper_id))
         if reason:
             raise SystemExit(f"Cannot resume {task_id} via {helper_id}: {reason}")
+    if task.get("merge_sha") and not merged_acceptance and task.get("reviewed_sha"):
+        raise SystemExit("A merged candidate must retain its acceptance route")
     timestamp = iso_now()
     task["status"] = resume_status
     task["last_update"] = timestamp
@@ -3335,8 +3353,7 @@ def _command_runtime() -> TaskBoardCommandRuntime:
         "assign": command_assign,
         "create-bounded-continuation": command_create_bounded_continuation,
         "reassign": command_reassign,
-        # 已審工程退修須由管理器綁定 revision 後在 supervisor-plan 交易內呼叫。
-        "resume-blocked": partial(command_resume_blocked, via_cli=True),
+        "resume-blocked": command_resume_blocked,
         "start": command_start,
         "progress": command_progress,
         "note": command_note,
