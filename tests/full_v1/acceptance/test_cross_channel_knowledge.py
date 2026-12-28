@@ -453,7 +453,7 @@ def test_a_passage_that_contradicts_itself_reaches_neither_channel(monkeypatch, 
             assert len(written) == (status == "FOUND")
         results[channel] = result["status"], [(c["chunk"], c["mapping"]["tenant_id"], c["mapping"]["source_revision"])
                                               for c in citations]
-    cited = [(passage, TENANT_A, mapping["source_revision"])] if status == "FOUND" else []
+    cited = [(passage, TENANT_A, mapping.source_revision)] if status == "FOUND" else []
     assert results == dict.fromkeys(("LINE", "VOICE"), (status, cited))
 
 

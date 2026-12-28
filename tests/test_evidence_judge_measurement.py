@@ -636,8 +636,8 @@ def test_tuning_reports_controls_and_recorded_passages_separately(runner):
     assert runner.run("tuning", OTHER) == 0
     report = live.load_json(runner.evidence / "judge-comparison-report.json")
     assert {name: group["cases"] for name, group in report["versions"][0]["sets"].items()} == {
-        "paired": 80, "supplement": 48, "control": 3, "recorded": 5}
-    assert sum(item["cases"] for item in report["versions"][0]["correct"].values()) == 128
+        "paired": 80, "steps": 80, "supplement": 48, "control": 3, "recorded": 5}
+    assert sum(item["cases"] for item in report["versions"][0]["correct"].values()) == 208
     assert "adoption" not in report
 
 

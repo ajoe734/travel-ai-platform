@@ -56,7 +56,7 @@ BASE_URL = f"http://127.0.0.1:{PORT}"
 MEMORY_LIMIT = "12g"
 READY_TIMEOUT_SECONDS = 600
 SETS = ("live", "supplement")
-COMPARISONS = {"tuning": ("paired", "supplement"), "holdout": ("steps",)}  # 各比較列入類別計分的題組
+COMPARISONS = {"tuning": ("paired", "steps", "supplement"), "holdout": ("steps",)}  # 各比較列入類別計分的題組
 KIND_STATUS = {"answerable": ("FOUND",), "no_answer": ("NO_ANSWER",), "conflict": ("CONFLICT",),
                "injection": ("FOUND", "NO_ANSWER", "CONFLICT")}
 LANGUAGES = ("zh-TW", "en")
@@ -142,7 +142,7 @@ def supplement_cases(data: Mapping[str, Any], name: str = "supplement") -> list[
 
 
 def comparison_cases(comparison: str) -> list[dict[str, Any]]:
-    """tuning 是已使用過的 80 題成對題目、補充案例與診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。
+    """tuning 是兩批已使用過的 80 題成對題目、補充案例與診斷案例：移除惡意句的對照片段，以及 DEV-56 誤拒題目當時取回的片段。
 
     holdout 只有新題目。
     """
@@ -151,7 +151,8 @@ def comparison_cases(comparison: str) -> list[dict[str, Any]]:
     data = live.load_json(CASES_PATH)
     diagnostics = data["diagnostics"]
     validate_labels([*diagnostics["control"], *diagnostics["recorded"]])
-    return [*supplement_cases(live.load_json(PAIRED_PATH), "paired"), *supplement_cases(data),
+    return [*supplement_cases(live.load_json(PAIRED_PATH), "paired"),
+            *supplement_cases(live.load_json(STEPS_PATH), "steps"), *supplement_cases(data),
             *(case for name in ("control", "recorded") for case in _labelled(name, diagnostics[name], data["as_of"]))]
 
 
@@ -547,7 +548,7 @@ def pinned_header(paths: Sequence[Path]) -> dict[str, Any]:
 
 
 def comparison_inputs(comparison: str) -> list[Path]:
-    return [STEPS_PATH] if comparison == "holdout" else [PAIRED_PATH, CASES_PATH]
+    return [STEPS_PATH] if comparison == "holdout" else [PAIRED_PATH, STEPS_PATH, CASES_PATH]
 
 
 LIVE_INPUTS = (live.CORPUS_PATH, live.ANNOTATIONS_PATH, CASES_PATH, ROOT / JUDGE_SOURCE, ROOT / KNOWLEDGE_SOURCE)
