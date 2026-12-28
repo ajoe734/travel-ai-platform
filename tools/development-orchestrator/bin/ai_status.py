@@ -72,6 +72,7 @@ from control_plane.domain.chair_policy import (  # noqa: E402
     candidate_ci_repair_context,
     candidate_handoff_identity,
     open_blocker_fingerprint,
+    repair_dispatch_current,
 )
 
 
@@ -2336,7 +2337,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         reason = parent_resume_blocker(state, task, get_task(state, helper_id))
         if reason:
             raise SystemExit(f"Cannot resume {task_id} via {helper_id}: {reason}")
-    if task.get("merge_sha") and not merged_acceptance and task.get("reviewed_sha"):
+    if task.get("merge_sha") and candidate_required(task) and not merged_acceptance and task.get("reviewed_sha"):
         raise SystemExit("A merged candidate must retain its acceptance route")
     timestamp = iso_now()
     task["status"] = resume_status
@@ -2490,7 +2491,7 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can start {task_id}")
-    if _blocked_reviewed_candidate(task):
+    if _blocked_reviewed_candidate(task) or (task.get(CANDIDATE_CI_REPAIR) and not repair_dispatch_current(task)):
         raise SystemExit("Supervisor must resolve the reviewed candidate blocker before start")
     if task.get("status") in {"acceptance", "done"}:
         raise SystemExit(
@@ -2700,9 +2701,9 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         candidate_branch = "not_applicable"
 
     repair = task.get(CANDIDATE_CI_REPAIR)
-    if repair and (candidate_sha == repair["candidate_sha"] or candidate_branch != repair["candidate_branch"]
-                   or os.environ.get("PR_URL", "").strip() != repair["pr_url"]
-                   or any(task.get(k) != repair[k] for k in HANDOFF_KEYS)):
+    if repair and (not repair_dispatch_current(task) or candidate_sha == repair["candidate_sha"]
+                   or candidate_branch != repair["candidate_branch"]
+                   or os.environ.get("PR_URL", "").strip() != repair["pr_url"]):
         raise SystemExit("CI repair requires a new candidate on the original PR and branch")
     timestamp = iso_now()
     clear_candidate_evidence(task)

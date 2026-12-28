@@ -129,6 +129,8 @@ def blocked_reviewed_candidate(task: Mapping[str, Any]) -> bool:
 
 
 def repair_held(row: Mapping[str, Any]) -> bool:
+    if row.get("human_continuation_approval") is not None or str(row.get("gate_status") or "").startswith("pending_human"):
+        return True
     return any(row.get(key) for key in (
         "external_gate", "human_hold", "human_gate", "human_required_roles", "requires_human_approval",
         "operator_hold", "operator_pause", "operator_authorization_required", "manual_hold", "manual_pause",
@@ -137,10 +139,29 @@ def repair_held(row: Mapping[str, Any]) -> bool:
         "deployment_gate", "external_data_gate", "review_binding", "approval_binding", "delivery_binding",
         "pending_review_decision", "review_decision_intent", "acceptance_review_request", "worker_recovery",
         "review_churn_escalated_at", "review_churn_escalated_at_count", "approved_head", "active_lease", "worker_lease",
-    )) or row.get("human_continuation_approval") is not None or str(row.get("gate_status") or "").startswith("pending_human") or any(
+    )) or any(
         isinstance(track, dict) and track.get("status") == "external_wait"
         for track in (row.get("completion_tracks") or {}).values()
     )
+
+
+def repair_dispatch_current(task: Mapping[str, Any]) -> bool:
+    """只有尚未換版的原作者可接回這次工程退修。"""
+    repair = task.get(CANDIDATE_CI_REPAIR)
+    return (isinstance(repair, dict) and task.get("status") == "in_progress"
+            and not task.get("waiting_for") and not task.get("merge_sha") and not repair_held(task)
+            and task["id"] == repair.get("task_id") and task.get("execution_branch") == repair.get("candidate_branch")
+            and task.get("ci_status") == "failure" and task.get("ci_sha") == task.get("reviewed_sha") == task.get("candidate_sha")
+            and (task.get("depends_on") or []) == repair.get("depends_on")
+            and all(task.get(k) == repair.get(k) for k in (
+                *CANDIDATE_CI_RECOVERY_IDENTITY_KEYS, "ci_run_url", "reviewed_sha", "ci_sha", "ci_status"
+            )))
+
+
+def candidate_repair_in_flight(board: Mapping[str, Any], key: str) -> bool:
+    return (any(h.get("task_id") == key and h.get("status") != "done" for h in board.get("handoffs", []))
+            or any(key in (t.get("helper_parent"), t.get("development_for"))
+                   and t.get("status") not in ("done", "superseded", "cancelled") for t in board.get("tasks", [])))
 
 
 def candidate_ci_repair_context(board: Mapping[str, Any], task: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -155,10 +176,7 @@ def candidate_ci_repair_context(board: Mapping[str, Any], task: Mapping[str, Any
             or not task_is_dispatch_eligible_for_agent(task, identity["reviewer"], "reviewer")
             or not task_is_dispatch_eligible_for_agent(task, identity["owner"], "owner")):
         return None
-    if any(h.get("task_id") == key and h.get("status") != "done" for h in board.get("handoffs", [])):
-        return None
-    if any(key in (t.get("helper_parent"), t.get("development_for"))
-           and t.get("status") not in ("done", "superseded", "cancelled") for t in board.get("tasks", [])):
+    if candidate_repair_in_flight(board, key):
         return None
     blockers = [b for b in board.get("blockers", []) if b.get("task_id") == key
                 and b.get("status") not in ("resolved", "done", "closed")]

@@ -107,6 +107,32 @@ class ReviewedFailureDispatchTests(unittest.TestCase):
                 changed = {**task, key: "changed"}
                 self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, event, {task_id: changed}))
 
+    def test_handoff_during_workspace_setup_suspends_delivery_without_receipt(self):
+        event, = self.tick()
+        def handoff(*args):
+            board = json.loads(self.case.path.read_text())
+            board["handoffs"].append(dict(task_id=event["task_id"], status="pending", to="Supervisor"))
+            self.case.path.write_text(json.dumps(board))
+            return self.workspace.return_value
+
+        self.workspace.side_effect = handoff
+        supervisor.process_queue(self.config, self.state, {})
+        self.workspace.assert_called_once()
+        self.adapter.deliver.assert_not_called()
+        self.assertFalse(self.state["ready_dispatcher"].get("candidate_repairs"))
+
+    def test_chair_cannot_create_helper_or_escalate_an_owner_repair(self):
+        self.case.seed(584)
+        action = dict(task_id=self.case.task["id"], reason="失敗退修", unblock_kind="manual_unblock")
+        self.assertEqual(supervisor.blocked_task_triage_action(self.case.board, self.case.task),
+                         ("wait_for_parent_resolution", None))
+        with (mock.patch.object(supervisor, "run_task_board_command") as writer,
+              mock.patch.object(supervisor, "escalate_governance_recursion_for_human") as escalate):
+            self.assertFalse(supervisor.create_chair_unblock_task(self.config, {}, action, {}))
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+        writer.assert_not_called()
+        escalate.assert_not_called()
+
 
 class ChairmanFlowTests(unittest.TestCase):
     def test_read_only_release_gate_never_creates_or_resumes_source_helper(self) -> None:
