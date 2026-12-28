@@ -232,7 +232,8 @@ class EvidenceJudge:
         if status != "FOUND" or not supports:
             return EvidenceVerdict(status, supports)
 
-        answers = {n: item for n, item in answers.items() if self._same_subject(query, chunks[n - 1], limit)}
+        checked = {n: self._same_subject(query, chunks[n - 1], limit) for n in answers}
+        answers = {n: item for n, item in answers.items() if checked[n]}
         kept = tuple(n for n in supports if n in answers)
         if not kept:
             return EvidenceVerdict("NO_ANSWER")
@@ -243,9 +244,11 @@ class EvidenceJudge:
             return EvidenceVerdict("CONFLICT", (*kept, *ignored))
         # 模型可能漏看矛盾。沒有寫出答案的片段須先確認所寫的是同一事物。
         pairs = _contradicting(query, chunks, kept, answers)
-        same = {k for k in {k for _, k in pairs} if k in answers or self._same_subject(query, chunks[k - 1], limit)}
-        if same:
-            return EvidenceVerdict("CONFLICT", tuple(sorted({n for pair in pairs if pair[1] in same for n in pair})))
+        for k in sorted({k for _, k in pairs} - set(checked)):
+            checked[k] = self._same_subject(query, chunks[k - 1], limit)
+        pairs = {pair for pair in pairs if checked[pair[1]]}
+        if pairs:
+            return EvidenceVerdict("CONFLICT", tuple(sorted({n for pair in pairs for n in pair})))
         return EvidenceVerdict("FOUND", kept, tuple(answers[n][0] for n in kept))
 
     def _same_subject(self, query, text, limit):

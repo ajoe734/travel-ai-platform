@@ -376,3 +376,13 @@ def test_same_time_written_differently_is_one_answer():
     texts = ("Check-in starts at 3 pm.", FACT[0])
     seen, _ = judge(steps(verdict("FOUND", 2), judge_reviews([(texts[0], "15:00"), FACT], "FOUND", [2])), texts)
     assert seen == EvidenceVerdict("FOUND", (2,), (FACT[0],))
+
+
+def test_each_passage_is_checked_alone_at_most_once():
+    """步驟 3 已判為其他事物的片段，比對原句時不再送一次。"""
+    other = "入住時間為16:00。"
+    reply = steps(verdict("FOUND", 1), judge_reviews([FACT, (other, "15:00")], "FOUND", [1]),
+                  {FACT[0]: SUBJECT, other: dict(SUBJECT, same="NO")})
+    seen, names = judge(reply, (FACT[0], other))
+    assert seen == EvidenceVerdict("FOUND", (1,), (FACT[0],))
+    assert names == [*STEPS[:2], STEPS[2], STEPS[2]]
