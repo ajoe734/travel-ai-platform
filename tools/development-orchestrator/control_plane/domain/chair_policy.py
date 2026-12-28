@@ -116,10 +116,23 @@ def candidate_ci_recovery_identity(
     return {**handoff, "pr_url": url}
 
 
+def blocked_reviewed_candidate(task: Mapping[str, Any]) -> bool:
+    """同代核准回執仍在時，不得以缺少 reviewed_sha 降為一般解阻。"""
+    if (task.get("status") != "blocked" or task.get("merge_sha")
+            or not (task.get("candidate_generation") or task.get("ci_status") or task.get("pr_url"))):
+        return False
+    receipts = task.get("worker_outcomes")
+    return bool(task.get("reviewed_sha") or (task.get("candidate_generation") and isinstance(receipts, dict) and any(
+        isinstance(row, dict) and row.get("command") == "approve" and row.get("outcome") == "advanced"
+        and row.get("candidate_generation") == task["candidate_generation"] for row in receipts.values()
+    )))
+
+
 def repair_held(row: Mapping[str, Any]) -> bool:
     return any(row.get(key) for key in (
         "external_gate", "human_hold", "human_gate", "human_required_roles", "requires_human_approval",
-        "operator_hold", "operator_pause", "operator_authorization_required", "manual_hold", "paused",
+        "operator_hold", "operator_pause", "operator_authorization_required", "manual_hold", "manual_pause",
+        "manual_approval_required", "paused",
         "non_dispatchable", "dispatch_hold_reason", "credential_gate", "credentials_gate", "production_gate",
         "deployment_gate", "external_data_gate", "review_binding", "approval_binding", "delivery_binding",
         "pending_review_decision", "review_decision_intent", "acceptance_review_request", "worker_recovery",
@@ -138,7 +151,7 @@ def candidate_ci_repair_context(board: Mapping[str, Any], task: Mapping[str, Any
             or task.get("task_class") not in ("implementation", "unblock") or repair_held(task)
             or not _PR_URL.fullmatch(identity["pr_url"]) or not task.get("ci_run_url")
             or task.get("execution_branch") not in (None, "", identity["candidate_branch"])
-            or identity["reviewer"] in (task.get("previous_owners") or [])
+            or identity["reviewer"].casefold() in {str(o).casefold() for o in task.get("previous_owners") or []}
             or not task_is_dispatch_eligible_for_agent(task, identity["owner"], "owner")):
         return None
     if any(h.get("task_id") == key and h.get("status") != "done" for h in board.get("handoffs", [])):
@@ -154,6 +167,7 @@ def candidate_ci_repair_context(board: Mapping[str, Any], task: Mapping[str, Any
     if (hold.get("status") != "open" or hold.get("owner") != identity["owner"] or repair_held(hold)
             or not task.get("waiting_for") or hold.get("waiting_for") != task["waiting_for"]
             or hold.get("kind") not in (None, "general", "candidate_ci")
+            or (hold.get("kind") == "candidate_ci" and "candidate_ci_identity" not in hold)
             or any(hold.get(k) for k in ("blocker_kind", "dependency_id", "scope_path"))
             or hold.get("candidate_ci_identity", identity) != identity):
         return None

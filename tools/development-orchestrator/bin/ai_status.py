@@ -67,6 +67,7 @@ from control_plane.domain.chair_policy import (  # noqa: E402
     CANDIDATE_CI_REPAIR,
     CANDIDATE_CI_RECOVERY_IDENTITY_KEYS,
     HANDOFF_KEYS,
+    blocked_reviewed_candidate as _blocked_reviewed_candidate,
     candidate_ci_recovery_identity,
     candidate_ci_repair_context,
     candidate_handoff_identity,
@@ -2231,17 +2232,6 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
             "reviewer": reviewer,
         }
     )
-
-
-def _blocked_reviewed_candidate(task: dict[str, Any]) -> bool:
-    """核准欄位意外缺失也不能把同代已批准的候選降為一般解阻。"""
-    if task.get("status") != "blocked" or task.get("merge_sha"):
-        return False
-    receipts = task.get("worker_outcomes")
-    return bool(task.get("reviewed_sha") or (task.get("candidate_generation") and isinstance(receipts, dict) and any(
-        isinstance(row, dict) and row.get("command") == "approve" and row.get("outcome") == "advanced"
-        and row.get("candidate_generation") == task["candidate_generation"] for row in receipts.values()
-    )))
 
 
 def _validate_managed_ci_repair(state: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:

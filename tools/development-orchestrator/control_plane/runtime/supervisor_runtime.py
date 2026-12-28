@@ -76,6 +76,7 @@ from control_plane.domain.chair_policy import (
     CANDIDATE_CI_RECOVERED,
     CANDIDATE_CI_REPAIR,
     HANDOFF_KEYS,
+    blocked_reviewed_candidate,
     MERGED_ACCEPTANCE_RESUME_ACTION_KEYS,
     candidate_ci_recovery_identity,
     candidate_ci_repair_context,
@@ -1692,6 +1693,9 @@ def ensure_execution_workspace(
         command.extend([str(destination), branch])
     elif _remote_branch_exists(repo_root, branch):
         command = ["worktree", "add", "-b", branch, str(destination), f"origin/{branch}"]
+    elif ((request.metadata or {}).get("task") or {}).get(CANDIDATE_CI_REPAIR):
+        # 退修不能從 dev 建立同名空分支。
+        return repo_root, None, base_branch, "missing_candidate_branch"
     else:
         base_ref = f"origin/{base_branch}" if _remote_branch_exists(repo_root, base_branch) else base_branch
         command = ["worktree", "add", "-b", branch, str(destination), base_ref]
@@ -2501,6 +2505,8 @@ def _task_dispatch_obsolete_reason(
         return "dispatch_task_done"
     role = task_role_for_dispatch_reason(request.reason)
     has_owner_verification = bool(snapshot_task.get("owner_verification"))
+    if not repair_dispatch_matches(current_task, snapshot_task, request.reason):
+        return "dispatch_candidate_changed"
     if role:
         if (
             not has_owner_verification
@@ -2609,6 +2615,11 @@ def start_worker_for_request(
         if obsolete_reason is not None:
             return False, obsolete_reason, None
         if task is not None:
+            if task.get(CANDIDATE_CI_REPAIR) and (
+                verification_held(config, state, task, exclude_run_id=parent_run_id)
+                or is_agent_dispatch_paused(config, state, agent["id"], provider_report=provider_report)
+            ):
+                return False, "resource_admission:repair_held", None
             review_request = snapshot_task.get("acceptance_review_request")
             if role == "owner" and request.reason == "acceptance_ready_dispatch" and task.get("acceptance_review_request") is not None:
                 decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
@@ -2818,6 +2829,13 @@ def start_worker_for_request(
         )
         if obsolete_reason is not None:
             return False, obsolete_reason, None
+        if task_payload.get(CANDIDATE_CI_REPAIR):
+            if (task_branch != task_payload["candidate_branch"]
+                    or workspace_root == config_path(config, "status_file").parent.resolve()):
+                return False, "resource_admission:repair_workspace", None
+            if (verification_held(config, state, current_task, exclude_run_id=parent_run_id)
+                    or is_agent_dispatch_paused(config, state, agent["id"], provider_report=provider_report)):
+                return False, "resource_admission:repair_held", None
         if (
             current_task is not None
             and role == "owner"
@@ -2959,6 +2977,8 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 changed = True
             continue
         skip_message = stale_dispatch_skip_message(config, event, task_map)
+        if not skip_message and repair_delivered(state, (event.get("metadata") or {}).get("task") or {}):
+            skip_message = "Owner already received this candidate repair."
         if not skip_message and verification_delivered(state, event.get("task_id"), event.get("event_key")):
             skip_message = "Owner already received this candidate verification."
         if skip_message:
@@ -3043,6 +3063,10 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             continue
 
         delivered_task = (event.get("metadata") or {}).get("task") or {}
+        if delivered_task.get(CANDIDATE_CI_REPAIR):
+            # 保留同代送達回執。暫停和派送失敗不消耗，note 或 seen_event_keys 輪替不重派。
+            repairs = state.setdefault("ready_dispatcher", {}).setdefault("candidate_repairs", {})
+            repairs[event["task_id"]] = delivered_task["candidate_generation"]
         if delivered_task.get("owner_verification"):
             # seen_event_keys 會輪替。保留當代已送達的 HEAD，暫停或送達失敗不消耗。
             receipts = state.setdefault("ready_dispatcher", {}).setdefault("owner_verifications", {})
@@ -7045,6 +7069,8 @@ def stale_dispatch_skip_message(config: dict[str, Any], event: dict[str, Any], t
         return orphaned_queue_event_skip_message(event, task_map)
 
     payload = (event.get("metadata") or {}).get("task") or {}
+    if not repair_dispatch_matches(task_map.get(event.get("task_id"), {}), payload, reason):
+        return "Skipped stale candidate repair."
     if "owner_verification" in payload:
         current = owner_verification_event(config, task_map.get(event.get("task_id"), {}), task_map)
         if (not current or current["key"] != event.get("event_key") or reason != current["reason"]
@@ -8488,7 +8514,7 @@ def blocked_task_triage_action(
     task: dict[str, Any],
 ) -> tuple[str, str | None]:
     if (task.get("external_gate") or blocked_task_holds_delivery(task)
-            or (task.get("reviewed_sha") and not task.get("merge_sha"))):
+            or (blocked_reviewed_candidate(task) and task.get("ci_status") == "failure")):
         return "wait_for_parent_resolution", None
     task_id = str(task.get("id") or "").strip()
     if not task_id:
@@ -9171,7 +9197,7 @@ def apply_chair_task_action(
     status = load_status(config)
     task_map = task_index_from_status(config, status)
     task = task_map.get(task_id)
-    if task is None:
+    if task is None or task.get(CANDIDATE_CI_REPAIR):
         return False
 
     dispatch_plan = chair_dispatch_action_reason(config, task, task_map)
@@ -9667,6 +9693,20 @@ def repair_dispatch_current(task: dict[str, Any]) -> bool:
             and all(task.get(k) == repair.get(k) for k in (*HANDOFF_KEYS, "pr_url", "ci_run_url")))
 
 
+def repair_dispatch_matches(task, snapshot, reason):
+    if CANDIDATE_CI_REPAIR not in task and CANDIDATE_CI_REPAIR not in snapshot:
+        return True
+    return (reason == "owned_in_progress_dispatch" and repair_dispatch_current(task)
+            and all(task.get(k) == snapshot.get(k) for k in (
+                "id", "candidate_generation", "candidate_sha", "candidate_branch", "execution_branch", CANDIDATE_CI_REPAIR
+            )))
+
+
+def repair_delivered(state, task):
+    receipts = state.get("ready_dispatcher", {}).get("candidate_repairs", {})
+    return bool(task.get(CANDIDATE_CI_REPAIR) and receipts.get(task.get("id")) == task.get("candidate_generation"))
+
+
 def review_skip_details(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -10131,6 +10171,11 @@ def dispatch_ready_tasks(
 
     agent_ids = list(config.get("agents", {}).keys())
     dispatcher_state = state.setdefault("ready_dispatcher", {})
+    if tasks and dispatcher_state.get("candidate_repairs"):
+        dispatcher_state["candidate_repairs"] = {
+            key: generation for key, generation in dispatcher_state["candidate_repairs"].items()
+            if task_map.get(key, {}).get(CANDIDATE_CI_REPAIR)
+        }
     receipts = dispatcher_state.get("owner_verifications")
     if receipts and tasks:  # a missing board also reads as empty, so it proves no task has left
         dispatcher_state["owner_verifications"] = {
@@ -10245,6 +10290,11 @@ def dispatch_ready_tasks(
                     note_review_skip(task, agent_id, target_agent, held)
                     continue
                 verification = verifications.get(task_id)
+                if CANDIDATE_CI_REPAIR in task and (
+                    target_agent != task_owner or not repair_dispatch_current(task) or repair_delivered(state, task)
+                    or task_id in active_task_ids or task_id in pending_task_ids or verification_held(config, state, task)
+                ):
+                    continue
                 if verification and (target_agent != task_owner or verification["key"] in seen
                                      or verification_delivered(state, task_id, verification["key"])):
                     continue
@@ -10376,6 +10426,8 @@ def dispatch_ready_tasks(
             _priority, _index, task, reason = candidates[0]
             task_id = str(task.get(task_id_field) or "")
             event = verifications.get(task_id) or build_dispatch_event(task, target_agent, reason, task_map)
+            if task.get(CANDIDATE_CI_REPAIR):
+                event["task"][CANDIDATE_CI_REPAIR] = task[CANDIDATE_CI_REPAIR]
             if queue_delivery_event(config, event):
                 record_pending_dispatch(agent_id, target_agent, task_id, reason, event["key"])
                 changed = True
