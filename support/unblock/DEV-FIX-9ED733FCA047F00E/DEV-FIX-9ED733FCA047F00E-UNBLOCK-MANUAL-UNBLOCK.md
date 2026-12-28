@@ -1,41 +1,59 @@
 # DEV-FIX-9ED733FCA047F00E 解阻診斷
 
-日期：2026-12-28
+更新：2026-12-29（重驗版本：合併 `origin/dev` `0c2bf831` 後的 `afcfbc6d707d5b3e9f5b40d923005b6d624e9401`）
 
-## 結論與修正邊界
+## 結論
 
-父卡 `DEV-FIX-9ED733FCA047F00E` 必須維持 `blocked`：它遇到實際 hosted CI
-失敗，不是父卡候選欲修正的 cancelled-run reconciliation 缺陷。
+**父卡 `DEV-FIX-9ED733FCA047F00E` 的阻塞已解除，狀態為 `done`，不需重開或重跑。**
 
-- 父卡 PR [#586](https://github.com/ajoe734/travel-ai-platform/pull/586) 的 head 為 `eb121ea7cbfb4e90e7144ba6c989f677e37300cf`。
-- [run 52171938542](https://github.com/ajoe734/travel-ai-platform/actions/runs/52171938542) 的 event 是 `pull_request`，故以下是 **PR 合併結果**，不是直接檢出 PR head 的結果。`validate` job `161328869595` 的 `Show event, checked-out SHA and PR head SHA` 顯示實際檢出 `de4de0102927c06ac48350549bb4ade6ec076beb`、PR head `eb121ea7…`。
-- 該 job 執行 `python3 -m pytest tests --ignore=tests/db -v`，結果為 3 failed、8,620 passed；DB jobs 成功。
-- `dev` direct-push [run 52115917462](https://github.com/ajoe734/travel-ai-platform/actions/runs/52115917462) 直接檢出 `7c4303f98e0927f2c5c78de315c23c4196b2bc0a`，也為 3 failed、8,620 passed，故問題已在父卡 base 存在。
+- 原阻塞是 `dev` `7c4303f9` 上三個過時的選案斷言，不是父卡要修的取消執行重算缺陷。
+- 父卡 PR [#586](https://github.com/ajoe734/travel-ai-platform/pull/586) 已自行帶入斷言修正，於 2026-12-28 20:46:17Z 合併為
+  `62d8426d3dc2ac636beb1a14bedaccf10299483e`。看板於 20:48:25Z 記錄 `done`、`merge_reachability=verified`。
+- 現役派工器已換到 `62d8426d` 並持續運作。
+- 舊版文件要求先合併 #577 才能重跑父卡，該順序已失效並移除。#577 是另一張卡的後續工作，見「#577 的現況」。
 
-`git diff --name-only 7c4303f9..eb121ea7` 僅列出
-`tools/development-orchestrator/github_bus.py` 與
-`tools/development-orchestrator/test_github_bus.py`，未含
-`scripts/ci_select_tests.py` 或 `tests/ci/test_ci_select_tests.py`。本 task 因此只保存
-可稽核診斷；不改 selector、不改寫父卡歷史，也不手動覆蓋 PR #586 的 failure。
+本卡只修改這份文件，沒有改動產品碼、選案器、派工器或其他任務的狀態。
 
-## 真正 failure、本機 ERROR 與最小定位
+## 原阻塞的定位
 
-hosted 的三個 failure 都是
-`test_selection_on_the_current_repository` 對 `services/billing/export.py`、
-`tools/development-orchestrator/common.py`、`AGENTS.md` 錯誤要求排除
-`tests/voice_evidence_test.py`。
+`test_selection_on_the_current_repository` 有三例失敗。變更路徑為 `services/billing/export.py`、
+`tools/development-orchestrator/common.py`、`AGENTS.md` 時，舊斷言都要求排除 `tests/voice_evidence_test.py`，
+但選案器每次都會選入它。
 
-在 `7c4303f9` 以本機 `/usr/bin/python3` 執行
-`python3 -m pytest tests/ci/test_ci_select_tests.py -q`，結果為 **3 failed、633 passed、2 errors**。
-三個 failed 是上述 selector assertion；兩個 ERROR 是
-`test_candidates_match_the_current_collection` 與
-`test_static_references_cover_what_the_current_collection_used` 的 setup。它們因本機缺
-CI `.venv` 套件，collection fixture 報 94 個 collection errors；它們不是 hosted
-failure 或有效的動態重現。在 run 52171938542／52115917462 中兩項均通過。
+- 匯入鏈：`tests/voice_evidence_test.py -> services/application/offers.py -> services/application/http.py -> services/application/booking.py -> services/application/__main__.py`。
+- `services/application/__main__.py:197` 的檔案位置是動態的，選案器無法追蹤，所以保守選入。
+- 起因：#572 `f1ac4169` 改動 `services/application/__main__.py` 後，#546 沿用舊綠燈合併，斷言未同步。
+- #586 保留選案器行為，改正斷言：三例明確要求選入，另三例仍要求排除各自的對照項。
 
-以下可重跑 probe 直接呼叫正式 `Repository`／`select`，退出碼 0；三個路徑每次均
-選入 `tests/voice_evidence_test.py`，理由均為
-`services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完`：
+### Hosted 執行紀錄
+
+`pull_request` 執行測的是 **PR 合併結果**，實際檢出 SHA 與 PR head 不同。`push` 執行直接檢出該 SHA。
+各列的 `db-migration-lifecycle` 與 `db-repository-tests` 都成功。
+
+| Run／`validate` job | 事件與對象 | PR head SHA | 實際檢出 SHA | `validate` 結果 |
+| --- | --- | --- | --- | --- |
+| [52115917462](https://github.com/ajoe734/travel-ai-platform/actions/runs/52115917462)／`161149363716` | `push`，`dev` 基線 | 不適用 | `7c4303f98e0927f2c5c78de315c23c4196b2bc0a` | 3 failed、8620 passed |
+| [52171938542](https://github.com/ajoe734/travel-ai-platform/actions/runs/52171938542)／`161328869595` | #586 舊候選 | `eb121ea7cbfb4e90e7144ba6c989f677e37300cf` | `de4de0102927c06ac48350549bb4ade6ec076beb` | 3 failed、8620 passed |
+| [52183053977](https://github.com/ajoe734/travel-ai-platform/actions/runs/52183053977)／`161364912535` | 本卡 #589 | `d726cb7245154bc28564a90c9ef38c70f79725b9` | `f99346e6ff18d5a67a59da0b86bcf66d50b3feb2` | 3 failed、8620 passed |
+| [52187235391](https://github.com/ajoe734/travel-ai-platform/actions/runs/52187235391)／`161378467009` | 本卡 #589 | `d32bf012bbd620231bed978c31abda322a7b9d76` | `2c5d63fe6899b0c26e9a13cf3c6a4cffeacdca63` | 3 failed、8620 passed |
+| [52372944278](https://github.com/ajoe734/travel-ai-platform/actions/runs/52372944278)／`161993761918` | #586 最終候選 | `bae932c221afdf9e2914bbc92300d45aaea28e74` | `2d57ea25c6a7a75021f70521ce8ca70327131b42` | 8623 passed |
+| [52382220783](https://github.com/ajoe734/travel-ai-platform/actions/runs/52382220783)／`162025364788` | `push`，#586 合併後的 `dev` | 不適用 | `62d8426d3dc2ac636beb1a14bedaccf10299483e` | 8623 passed，含六項選案 |
+
+失敗的四次都是同三例。本卡兩次失敗的分支只有這份文件，失敗來自當時的 `dev`。
+
+### 本機重驗
+
+| 檢查 | `7c4303f9`（舊版，沿用前輪紀錄） | `afcfbc6d`（本輪實跑） |
+| --- | --- | --- |
+| 六項選案 | 3 failed、3 passed（由整檔結果分列） | 6 passed，退出碼 0 |
+| 選案測試整檔 | 3 failed、633 passed、2 errors | 636 passed、2 errors，退出碼 1 |
+| 下方探針 | 退出碼 0 | 退出碼 0 |
+
+整檔的退出碼 1 只來自兩項 setup ERROR：`test_candidates_match_the_current_collection` 與
+`test_static_references_cover_what_the_current_collection_used`。本機缺少 CI `.venv` 的套件，收集測試時有 94 個檔案出錯。
+這兩項在本機列為**未驗**，不算失敗也不算通過。它們在 hosted run 52382220783 中都通過。
+
+探針直接呼叫正式的 `Repository` 與 `select`：
 
 ```bash
 python3 -c 'import json; from scripts import ci_select_tests as ci; repo=ci.Repository(ci.ROOT); changed=["services/billing/export.py", "tools/development-orchestrator/common.py", "AGENTS.md"]; rows=[]
@@ -44,71 +62,79 @@ for path in changed:
 assert all(not full for _, full, _ in rows); assert all(any("services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完" in reason for reason in reasons) for _, _, reasons in rows); print(json.dumps(rows, ensure_ascii=False))'
 ```
 
-匯入鏈是：`tests/voice_evidence_test.py -> services/application/offers.py -> services/application/http.py -> services/application/booking.py -> services/application/__main__.py`。
+本輪輸出三筆，`full` 都是空清單，理由都是
+`每次都選：services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完`。
+新舊版結果相同符合預期，因為 #586 改的是斷言，不是選案器。
 
-相鄰候選依序為 `129ecd47aafc370073ec008f55d40f563bca1c10` →
-`b3561a75079de3dac612830445723af46017bed7` →
-`d726cb7245154bc28564a90c9ef38c70f79725b9` →
-`16da3c4eaff56c884eebf0b12679e79aaa13d444` → 本次修訂候選，均保留在同一支
-PR #589。`129ecd47` 缺完整驗收對照；`b3561a75` 的 probe 錯把 `selected` 當
-tuple 序列；`d726cb72` 已將 probe 修正為以正式的 `dict[str, list[str]]` 回傳型別
-直接索引並掃描理由清單，且獲核准。`16da3c4e` 則新增現役
-`github_bus.py` 辨識前置的定位。本次只補齊這些相鄰候選與 hosted 證據的歸屬，
-不把 probe 修正錯歸為本次變更。本次已原樣實跑該命令並讀取標準輸出；輸出含三個
-變更路徑各自的空 `full` 理由與
-`每次都選：services/application/__main__.py:197 檔案位置的來源太複雜，追蹤不完`，退出碼為 0。
+## 派工器換版
 
-## 接回路徑
+| 項目 | 紀錄 |
+| --- | --- |
+| 啟用 | `.artifacts/orchestrator-release.json` 的 `active` 為 `orchestrator-62d8426d…`，`activated_at` 為 2026-12-28 21:29:11Z，前一版為 `54087340` |
+| 程序 | PID `3261866`，21:29:13Z 啟動 |
+| 心跳 | `.orchestrator/state.json` 的 `last_heartbeat_at` 由 22:06:37Z 前進到 22:11:32Z，兩次讀取為同一 PID |
+| 換版後的實際交付 | `CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION` 於 21:46:20Z 以 `43a7eb5fcad97dec8e68b31b0ad09ee24ece0195`（PR [#590](https://github.com/ajoe734/travel-ai-platform/pull/590)）交審 |
 
-不要重開 selector 卡或交給已於 2026-12-27 13:32:48Z 完成的
-`CI-FAST-THEN-FULL-20261227-DEV`／PR #546。現役
-`CI-FAST-THEN-FULL-20261227`（owner `Codex2`、reviewer `Antigravity`、PR
-[#577](https://github.com/ajoe734/travel-ai-platform/pull/577)）已直接更新三個 assertion；
-唯讀查詢時其 head 是 `11f658f5ab7199160a06b674466d1193c5d5d18f`。根因是 PR #572
-`f1ac4169` 變更 `services/application/__main__.py` 後，PR #546 沿用舊綠燈基線。
+`43a7eb5f` 只證明新版派工器能派工並收下交付。它在 21:54:56Z 被退修，已由 `920155324dbbe14b6f71ff20d17601830b4ad0a2` 接續，不是核准紀錄。
 
-先等待 PR #577 合併 `dev`，再讓父卡候選走新的 review/CI lifecycle；此前不得
-override #586。整合本 helper 時，`transition_after_merge` 經由
-`unblock_parent_resolution_fields` 預設會把父卡設為 `todo`；整合者必須顯式傳
-`PARENT_STATUS=blocked`、`PARENT_WAITING_FOR` 與 `PARENT_NEXT`，以保留等待 #577 的
-blocker，避免提前解阻。
+### 動態執行名稱辨識
 
-## 2026-12-28 再查核：尚未可接回的前置阻塞
+舊版 `54087340` 的 `_non_full_run` 與 `_workflow_matches_spec` 要求 `run.name` 等於工作流名稱，
+但 GitHub API 對 #577 回傳的是 `pr-fast <SHA>` 這類名稱。#586 新增 `_pr_run_kind`，改以工作流路徑、PR 事件和 `head_sha` 一起辨識。
 
-本次重新讀取機器狀態與 GitHub 後，PR #577 並非可等待合併的候選：目前 head 已是
-`8856ec099fb550c166287fc7579218c9baa8e925`，仍為 OPEN，且其對應任務
-`CI-FAST-THEN-FULL-20261227` 是 `blocked`。其 `next` 明載 active release 的
-`github_bus.py::_non_full_run`／`_workflow_matches_spec` 仍把 GitHub 顯示的
-`pr-fast <SHA>`、`pr-full <SHA>` 當成不匹配；修正不在 #577 的既有 write scope，
-必須另行派發、合併並啟用後，#577 才能重新 handoff／審查／合併。
+- 對 #577 head 的兩筆實際執行，分別載入兩個 release 的 `github_bus.py` 呼叫 `_workflow_matches_spec`：`54087340` 辨識 0/2，`62d8426d` 辨識 2/2。
+- `_non_full_run` 在 `62d8426d` 分別回傳 `pr-fast` 與 `pr-label-only`，不會把它們當成完整檢查。
+- `test_dynamic_run_name_identity_accepts_only_same_pr_head_forms` 與 `test_approved_candidate_ci_failure_is_not_auto_recovered`：2 passed，退出碼 0。
 
-因此父卡的具體下一步更新為：Supervisor 先建立並完成 active release
-`github_bus.py` 對 path 與 `pr-fast`／`pr-full` run-name 的辨識修復，然後解除並接回
-`CI-FAST-THEN-FULL-20261227`，使 PR #577 合併 `dev`；最後才讓父卡 PR #586 以新的
-`dev` 基線重跑完整 lifecycle。此 helper 沒有跨卡寫入權，不能自行把這段 next 寫入
-父卡 machine truth；上一次跨卡嘗試的 guard 結果仍是 `Dispatched worker cannot mutate a different task`。
+## #577 的現況
 
-這個前置阻塞也由本 helper 的 PR #589 佐證：`d726cb7245154bc28564a90c9ef38c70f79725b9`
-已獲核准後，其 `pull_request` **PR 合併結果** run `52183053977` 的 `validate` job
-`161364912535` 實際檢出 `f99346e6ff18d5a67a59da0b86bcf66d50b3feb2`，PR head 為
-`d726cb7245154bc28564a90c9ef38c70f79725b9`，仍得到同樣三個
-`test_selection_on_the_current_repository` failure（3 failed、8,620 passed），而兩個
-DB jobs 均 SUCCESS。其失敗輸出逐一指出 `services/billing/export.py`、
-`tools/development-orchestrator/common.py`、`AGENTS.md` 三個變更路徑都仍選入
-`tests/voice_evidence_test.py`；這是舊 `dev` selector assertion，並非本 helper 文件
-變更造成的行為。
+PR [#577](https://github.com/ajoe734/travel-ai-platform/pull/577) 屬於 `CI-FAST-THEN-FULL-20261227`，不是父卡的前置條件。
+查詢時為 OPEN，head 為 `8856ec099fb550c166287fc7579218c9baa8e925`，該卡仍為 `blocked`。
 
-## 驗收與證據對照
+| 類別 | 結果 |
+| --- | --- |
+| 快速檢查：**成功** | run [52183484069](https://github.com/ajoe734/travel-ai-platform/actions/runs/52183484069) 第 2 次，`validate-fast` job `161368421552`，8627 passed。屬 PR 合併結果，實際檢出 `5e7bb1cdd922ace7174267b9efc30b68a84ac99d`。API 名稱為 `pr-fast 8856ec09…`，路徑為 `.github/workflows/repository-validation.yml` |
+| 完整檢查：**缺件** | 此 head 沒有 `pr-full` 執行。run 52183484069 的 `db-migration-lifecycle`、`db-repository-tests`，以及 run [52183484056](https://github.com/ajoe734/travel-ai-platform/actions/runs/52183484056)（`pr-label-only`）的 `workbench-browser`、`workbench-api-browser` 都是 SKIPPED，不能當成通過 |
 
-| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+舊文件列出的派工器辨識前置已由 #586 完成並啟用。#577 的選案測試檔與 `62d8426d` 相同。
+後續由該卡同步 `dev`、重新交審並取得同版完整檢查，決議見 #590，本卡不代為處理。
+
+## 候選版本順序
+
+全部保留在 #589 的同一分支，沒有改寫已推送的歷史。
+
+| 順序 | SHA | 內容與結果 |
+| --- | --- | --- |
+| 1 | `129ecd47aafc370073ec008f55d40f563bca1c10` | 首次診斷。退修五項 |
+| 2 | `b3561a75079de3dac612830445723af46017bed7` | 補齊五項。探針把 `dict[str, list[str]]` 當成 tuple 序列，原樣執行得到 `StopIteration`，退修 |
+| 3 | `d726cb7245154bc28564a90c9ef38c70f79725b9` | 修正探針並獲核准。完整檢查遇到 `dev` 的三例失敗 |
+| 4 | `16da3c4eaff56c884eebf0b12679e79aaa13d444` | 補充派工器辨識前置。退修兩項，run 52186437758 已取消 |
+| 5 | `d32bf012bbd620231bed978c31abda322a7b9d76` | 補執行證據的檢查點，未交審。hosted 仍為同三例失敗 |
+| 6 | 本輪候選 | 合併 `origin/dev` `0c2bf831` 並依現況改寫。完整 SHA 記於交審紀錄 |
+
+`d726cb72` 的核准只適用該版本，不沿用到本輪。
+
+## 退修逐項處理
+
+| 來源 | 退修內容 | 處理 |
+| --- | --- | --- |
+| `129ecd47` (1) | #586 執行未標明 PR 合併結果與實際檢出 SHA | 「Hosted 執行紀錄」分列 PR head 與實際檢出 SHA，並列 `dev` 直接檢出基線 |
+| `129ecd47` (2) | 接回路徑不符看板，有提前解阻風險 | 當時須等 #577 的指示已失效。父卡為 `done`，整合本卡不會再改寫它，見驗收第 4 項 |
+| `129ecd47` (3) | 驗收對照不完整 | 「驗收對照」逐項涵蓋四項 |
+| `129ecd47` (4) | 環境 ERROR 誤述，證據只在暫存檔 | 「本機重驗」分列 fail 與 ERROR，探針可直接重跑 |
+| `129ecd47` (5) | 未用繁體中文 | 全文繁體中文 |
+| `b3561a75` | 探針與正式回傳型別不符 | 沿用 `d726cb72` 的修正，本輪原樣重跑退出碼 0 |
+| `16da3c4e` (1) | run 52183053977 缺實際檢出 SHA，run 52183484069 未交代來源與 API 名稱 | 兩者分別補在「Hosted 執行紀錄」與「#577 的現況」 |
+| `16da3c4e` (2) | 候選順序漏列 `d726cb72`，探針修正歸屬錯誤 | 「候選版本順序」補齊，修正歸於 `d726cb72` |
+| `16da3c4e` 提醒 | 基底停在 `7c4303f9` 時完整檢查會重複失敗 | 已合併含 `62d8426d` 的 `dev`，本機六項選案全過 |
+
+## 驗收對照
+
+| 驗收項 | 原始碼依據與修改位置 | 舊版 → 修正版結果 | 命令、退出碼、執行版本 | 未驗項與限制 |
 | --- | --- | --- | --- | --- |
-| 1. 診斷父卡仍 blocked | 父卡 diff 與 hosted `validate` job。 | PR 合併結果及 dev direct-push 均 3 failed／8,620 passed，證實失敗早於父卡。 | `gh pr view 586 --json ...` 退出碼 0；run 52171938542/job 161328869595（checked-out `de4de010…`、head `eb121ea7…`）；run 52115917462（direct `7c4303f9…`）。 | 未重跑 hosted；DB、瀏覽器、外部整合不是此文件本機驗證。 |
-| 2. 僅作 task-scoped 診斷／文件變更 | 本檔；`scripts/ci_select_tests.py::select` 與三個 assertion。 | `b3561a75` 的 probe 把 `dict[str, list[str]]` 當 tuple 序列而 `StopIteration`；本次改以測試路徑索引理由清單，再驗證 opaque 理由，並保留真實 fail／缺環境 ERROR 的分列。 | 上述最終 `python3 -c` probe 原樣實跑、讀取標準輸出且退出碼 0；selector suite 為 3 failed、633 passed、2 errors。 | 本機缺 CI `.venv`；兩個 ERROR 不算通過。未啟動 DB、瀏覽器或外部整合。 |
-| 3. task-scoped commit／push／PR 與靜態檢查 | 僅本檔；PR [#589](https://github.com/ajoe734/travel-ai-platform/pull/589)。 | `129ecd47` → `b3561a75` → 已核准的 `d726cb72`；後者在 PR 合併結果 run `52183053977`（實際檢出 `f99346…`）遇舊 `dev` selector failure。`16da3c4e` 定位新的 release 前置；本輪以新 branch HEAD 普通 push 交審，不改寫已發布歷史。 | `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check` 均退出碼 0；提交／push 後以 `git ls-remote` 核對遠端與 PR head。 | PR 更新後的 hosted CI 待平台執行；不可把本機文件檢查當 DB、瀏覽器或外部整合。 |
-| 4. 父卡具體下一步 | 父卡快照：`status=blocked`、`waiting_for=Antigravity2`、`last_update=2026-12-27T21:49:27Z`；`ai_status.py` 兩個 transition symbols。 | 跨卡寫入被 guard 拒絕：`Dispatched worker cannot mutate a different task`；父卡未異動。先修並啟用現役 `github_bus.py`，再讓 #577 合併 `dev`，最後才重跑父卡 lifecycle。 | `AI_NAME=Codex2 .../ai-status.sh show DEV-FIX-9ED733FCA047F00E` 退出碼 0；不直接改 `ai-status.json`。 | 等 release repair、#577 merge、hosted CI 與父卡重跑 lifecycle；本 task 無權寫父卡 machine truth。 |
-| 5. 2026-12-28 前置卡再查核 | `CI-FAST-THEN-FULL-20261227` task `next`、PR #577／#589 與 active release 所述 `github_bus.py` symbols。 | 舊記錄僅等待 #577；新版確認 #577 本身為 blocked。PR #577 的 `pr-fast` PR 合併結果 run `52183484069` 已 SUCCESS：PR head `8856ec09…`、實際檢出 `5e7bb1c…`；REST API 回傳 `name='pr-fast 8856ec…'`、`path='.github/workflows/repository-validation.yml'`，與現役嚴格 `run.name == workflow` 不匹配。 | `ai-status.sh show CI-FAST-THEN-FULL-20261227`、`gh pr view 577`、`gh api repos/ajoe734/travel-ai-platform/actions/runs/52183053977`、`gh api repos/ajoe734/travel-ai-platform/actions/runs/52183484069` 均退出碼 0；後者的 `validate-fast` job `161368421552` 日誌印出上述 PR head／實際檢出 SHA；#577 head 未進 `origin/dev`。 | 不修改 #577、active release 或父卡；需 Supervisor 派發 release recognition 修復，並完成後續 review／CI／merge。 |
+| 1. 診斷父卡為何仍阻塞 | `scripts/ci_select_tests.py::select`、`tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository` | `7c4303f9` 3 failed → `62d8426d` 8623 passed（皆為 `dev` push） | 探針退出碼 0；`python3 -B -m pytest -p no:cacheprovider -v tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository` 6 passed，退出碼 0（`afcfbc6d`） | 本機兩項收集測試因缺套件未驗 |
+| 2. 只做本卡範圍內的變更 | 僅本文件 | 不適用（純文件） | `git diff --name-only origin/dev` 只列本文件，退出碼 0 | 本機未執行 DB、瀏覽器或外部整合，不宣稱通過 |
+| 3. commit／push／PR 證據 | 原 PR [#589](https://github.com/ajoe734/travel-ai-platform/pull/589)，分支 `codex2/dev-fix-9ed733fca047f00e-unblock-manual-unblock` | 見「候選版本順序」 | `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check origin/dev` 均退出碼 0。推送後核對本機、遠端與 PR head | 本輪新 SHA 的 hosted 檢查要推送後才會執行，撰寫時尚無結果 |
+| 4. 父卡的具體下一步 | `ai_status.py::unblock_parent_resolution_fields` | 父卡由 `blocked`（2026-12-27T21:49:27Z）→ `done`（2026-12-28T20:48:25Z） | `ai-status.sh show` 退出碼 0。以兩張卡的現況在記憶體呼叫該函式，回傳 `None` | 父卡沒有待辦。前輪跨卡寫入曾被拒（`Dispatched worker cannot mutate a different task`），本輪未再嘗試，結果由本卡交審紀錄傳遞 |
 
-## 限制
-
-本 helper 只修改此 artifact，不變更父卡分支、hosted CI、active release 或 task-board
-state files。hosted CI、DB、瀏覽器及外部整合均未在此宣稱通過。
+該函式只在父卡為 `blocked` 時才回寫，所以本卡合併後不會重開或覆寫父卡，也不再需要指定 `PARENT_STATUS`。
