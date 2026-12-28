@@ -74,10 +74,14 @@ from control_plane.domain.unblock_resolution import (
 )
 from control_plane.domain.chair_policy import (
     CANDIDATE_CI_RECOVERED,
+    CANDIDATE_CI_REPAIR,
+    HANDOFF_KEYS,
     MERGED_ACCEPTANCE_RESUME_ACTION_KEYS,
     candidate_ci_recovery_identity,
+    candidate_ci_repair_context,
     normalize_review_defaults as normalize_domain_review_defaults,
     open_blocker_fingerprint,
+    repair_held,
 )
 from control_plane.infra.approval_repo import load_approval_state
 from control_plane.infra.review_source import task_is_dispatch_eligible_for_agent
@@ -4592,7 +4596,7 @@ def proactive_claim_plan_for_idle_agent(
     helper_settings: dict[str, Any],
     state: dict[str, Any] | None = None,
 ) -> dict[str, str] | None:
-    if not helper_settings.get("enabled", True):
+    if not helper_settings.get("enabled", True) or task.get(CANDIDATE_CI_REPAIR):
         return None
     if task.get("status") == "acceptance" and task.get("acceptance_review_request") is not None:
         return None
@@ -7101,6 +7105,7 @@ def dependency_ready_blocked_task_records(
                 "helper_task_id": helper_task_id,
                 "next": brief_reason_text(task.get("next"), max_length=220),
                 "candidate_ci_recovery": candidate_ci_recovery_context(status, task),
+                CANDIDATE_CI_REPAIR: candidate_ci_repair_context(status, task),
                 "merged_acceptance_resume": merged_acceptance_resume_context(status, task),
             }
         )
@@ -7542,6 +7547,14 @@ def _chair_review_summary_lines(
             f" ci={item['task'].get('ci_status') or '-'} blocker_fingerprint={recovery['blocker_fingerprint']} open_blockers={recovery['open_blockers']}"
             if isinstance(recovery, dict) else ""
         )
+        repair = item.get(CANDIDATE_CI_REPAIR)
+        if repair:
+            recovery_label = (
+                f" CI 退修待 Supervisor 管理交易核實，禁止以恢復送審或 helper 代行。"
+                f" candidate_sha={repair['candidate_sha']} candidate_branch={repair['candidate_branch']}"
+                f" candidate_generation={repair['candidate_generation']} pr_url={repair['pr_url']}"
+                f" blocker_fingerprint={repair['blocker_fingerprint']}"
+            )
         merged = item.get("merged_acceptance_resume")
         merged_acceptance_label = (
             f" merged_acceptance=eligible candidate_sha={merged['identity']['candidate_sha']}"
@@ -8474,7 +8487,8 @@ def blocked_task_triage_action(
     status: dict[str, Any],
     task: dict[str, Any],
 ) -> tuple[str, str | None]:
-    if task.get("external_gate") or blocked_task_holds_delivery(task):
+    if (task.get("external_gate") or blocked_task_holds_delivery(task)
+            or (task.get("reviewed_sha") and not task.get("merge_sha"))):
         return "wait_for_parent_resolution", None
     task_id = str(task.get("id") or "").strip()
     if not task_id:
@@ -9627,6 +9641,30 @@ def verification_held(config, state, task, *, exclude_run_id: str | None = None)
         )
         or task_waiting_on_chair_reassignment(state, task, reason="owned_in_progress_dispatch", target_agent=task["owner"])
     )
+
+
+def candidate_repair_dispatch_held(config: dict[str, Any], task: dict[str, Any]) -> bool:
+    """管理交易鎖內重讀派工租約、暫停及尚未交付的事件，不更新派工器狀態。"""
+    state = load_json(config_path(config, "state_file"))
+    if not isinstance(state, dict) or not isinstance(state.get("workers"), dict):
+        return True
+    if verification_held(config, state, task):
+        return True
+    if any(key == task["id"] for key, _ in outstanding_delivery_indexes(config, state)[1]):
+        return True
+    report = (load_json(config_path(config, "provider_capabilities"), default={})
+              if config["paths"].get("provider_capabilities") else {})
+    return is_agent_dispatch_paused(config, state, task["owner"], provider_report=report)
+
+
+def repair_dispatch_current(task: dict[str, Any]) -> bool:
+    """只有尚未換版的原作者可接回這次工程退修。"""
+    repair = task.get(CANDIDATE_CI_REPAIR)
+    return (isinstance(repair, dict) and task.get("status") == "in_progress"
+            and not task.get("waiting_for") and not task.get("merge_sha") and not repair_held(task)
+            and task["id"] == repair.get("task_id") and task.get("execution_branch") == repair.get("candidate_branch")
+            and task.get("ci_status") == "failure" and task.get("ci_sha") == task.get("reviewed_sha") == task.get("candidate_sha")
+            and all(task.get(k) == repair.get(k) for k in (*HANDOFF_KEYS, "pr_url", "ci_run_url")))
 
 
 def review_skip_details(

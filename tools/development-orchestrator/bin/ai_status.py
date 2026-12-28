@@ -10,6 +10,7 @@ import uuid
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -63,7 +64,12 @@ from control_plane.domain.unblock_resolution import (  # noqa: E402
 )
 from control_plane.domain.chair_policy import (  # noqa: E402
     CANDIDATE_CI_RECOVERED,
+    CANDIDATE_CI_REPAIR,
     CANDIDATE_CI_RECOVERY_IDENTITY_KEYS,
+    HANDOFF_KEYS,
+    candidate_ci_recovery_identity,
+    candidate_ci_repair_context,
+    candidate_handoff_identity,
     open_blocker_fingerprint,
 )
 
@@ -702,28 +708,7 @@ def candidate_review_handoff_is_current(task: dict[str, Any]) -> bool:
     not that same-generation source handoff. An explicit invalidation marker
     must not fall back to those older receipts.
     """
-    identity = {key: task.get(key) for key in (
-        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
-    )}
-    if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
-        return False
-    if identity["owner"] == identity["reviewer"] or task.get("reviewed_sha"):
-        return False
-    if "candidate_review_handoff" in task:
-        return task["candidate_review_handoff"] == identity
-    receipts = task.get("worker_outcomes") or {}
-    if not isinstance(receipts, dict):
-        return False
-    return any(
-        isinstance(receipt, dict)
-        and receipt.get("command") == "handoff"
-        and receipt.get("outcome") == "advanced"
-        and receipt.get("role") == "owner"
-        and receipt.get("agent") == identity["owner"]
-        and receipt.get("candidate_sha") == identity["candidate_sha"]
-        and receipt.get("candidate_generation") == identity["candidate_generation"]
-        for receipt in receipts.values()
-    )
+    return candidate_handoff_identity(task, legacy=True) is not None
 
 
 def clear_candidate_evidence(task: dict[str, Any], *, preserve_failed_sha: bool = False) -> None:
@@ -737,6 +722,7 @@ def clear_candidate_evidence(task: dict[str, Any], *, preserve_failed_sha: bool 
         "candidate_sha",
         "candidate_branch",
         "candidate_review_handoff",
+        CANDIDATE_CI_REPAIR,
         "reviewed_sha",
         "ci_sha",
         "ci_status",
@@ -1269,7 +1255,8 @@ def unblock_parent_resolution_fields(
     if not parent_id:
         return
     parent = get_task(state, parent_id)
-    if parent is None or parent.get("status") != "blocked" or parent.get("external_gate"):
+    if (parent is None or parent.get("status") != "blocked" or parent.get("external_gate")
+            or _blocked_reviewed_candidate(parent)):
         return
 
     resume_status = (
@@ -1977,7 +1964,9 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         validate_task_eligibility(task)
         state["tasks"].append(task)
     else:
-        if task.get("status") == "review" and (task.get("reviewer") != reviewer or task.get("owner") != owner):
+        if (task.get("status") == "review" or task.get(CANDIDATE_CI_REPAIR) or _blocked_reviewed_candidate(task)) and (
+            task.get("reviewer") != reviewer or task.get("owner") != owner
+        ):
             raise SystemExit("Use reassign to check the implementation owner and preserve the submitted candidate")
         task["owner"] = owner
         task["reviewer"] = reviewer
@@ -2174,6 +2163,8 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
 
     owner_changed = owner != old_owner
     reviewer_changed = reviewer != old_reviewer
+    if task.get(CANDIDATE_CI_REPAIR) and (owner_changed or reviewer_changed):
+        raise SystemExit("CI repair must retain the original owner and reviewer")
     status = str(task.get("status") or "").lower()
     if owner_changed and status not in {"backlog", "todo", "in_progress"}:
         raise SystemExit(f"Owner reassignment is not allowed while {task_id} is {status}")
@@ -2242,7 +2233,56 @@ def command_reassign(state: dict[str, Any], args: list[str]) -> None:
     )
 
 
-def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
+def _blocked_reviewed_candidate(task: dict[str, Any]) -> bool:
+    """核准欄位意外缺失也不能把同代已批准的候選降為一般解阻。"""
+    if task.get("status") != "blocked" or task.get("merge_sha"):
+        return False
+    receipts = task.get("worker_outcomes")
+    return bool(task.get("reviewed_sha") or (task.get("candidate_generation") and isinstance(receipts, dict) and any(
+        isinstance(row, dict) and row.get("command") == "approve" and row.get("outcome") == "advanced"
+        and row.get("candidate_generation") == task["candidate_generation"] for row in receipts.values()
+    )))
+
+
+def _validate_managed_ci_repair(state: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    """外層管理已在 supervisor-plan 鎖內比對 revision。這裡核對原生事實，不採用呼叫端的 CI 結論。"""
+    from common import config_path, load_config
+    from control_plane.runtime.supervisor_runtime import candidate_repair_dispatch_held
+    from github_bus import confirmed_candidate_failure
+    from watch_events import _is_safe_execution_branch
+
+    observed = candidate_ci_repair_context(state, task)
+    if not observed or task.get("waiting_for") not in KNOWN_AGENTS:
+        raise SystemExit("Cannot verify the original reviewed CI failure and sole blocker")
+    branch = observed["candidate_branch"]
+    if not _is_safe_execution_branch(branch) or branch in ("dev", "main"):
+        raise SystemExit("Invalid candidate repair branch")
+    deps = set(observed["depends_on"])
+    index = {row["id"]: row for row in state["tasks"]}
+    index.update(_read_archived((deps - index.keys()) & _archived_ids(state)))
+    if any(index.get(dep, {}).get("status") != "done" for dep in deps):
+        raise SystemExit("CI repair requires completed dependencies")
+    try:
+        config = load_config(ROOT / ".orchestrator/config.json")
+        if config_path(config, "status_file").resolve() != STATUS_FILE.resolve():
+            raise SystemExit("CI repair runtime belongs to a different board")
+        if candidate_repair_dispatch_held(config, task):
+            raise SystemExit("CI repair is held by dispatch or an outstanding delivery")
+        failed_job = confirmed_candidate_failure(config, observed)
+        if not failed_job:
+            raise SystemExit("Latest same-PR full CI does not confirm a completed failure")
+        # 管理交易可包含其他編輯。不得拿編輯後的角色、代次或阻塞取代原始觀測。
+        current = load_state()
+        original = get_task(current, task["id"])
+        if (not original or candidate_ci_repair_context(current, original) != observed
+                or candidate_repair_dispatch_held(config, task)):
+            raise SystemExit("Candidate, blocker or dispatch changed before repair")
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        raise SystemExit(f"Cannot verify current CI repair evidence: {exc}") from exc
+    return {**observed, "failed_job": failed_job}
+
+
+def command_resume_blocked(state: dict[str, Any], args: list[str], *, via_cli: bool = False) -> None:
     if len(args) < 3:
         raise SystemExit("Usage: resume-blocked <task-id> <status> <message>")
     task_id, resume_status, message = args[0], str(args[1]).strip().lower(), args[2]
@@ -2262,13 +2302,30 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("status") != "blocked":
         raise SystemExit(f"{task_id} is not blocked")
+    repair = None
+    helper_id = os.environ.get("TASK_RESUME_HELPER_ID", "").strip()
     if merged_acceptance:
         validate_merged_acceptance_resume(state, task)
     elif resume_basis:
         # Every check runs before any mutation or log append: a rejected
         # recovery leaves neither board state nor activity-log residue.
         validate_candidate_ci_resume(state, task, resume_status, resume_basis)
-    helper_id = os.environ.get("TASK_RESUME_HELPER_ID", "").strip()
+    elif _blocked_reviewed_candidate(task):
+        if via_cli or helper_id or resume_status != "in_progress" or os.environ.get("ORCH_RUN_ID"):
+            raise SystemExit("Reviewed candidate repair requires the Supervisor management transaction")
+        if os.environ.get("MERGE_SHA"):
+            # 已合併的外層管理交易緊接著會以同一份證據走 reconcile-candidate。
+            if (not re.fullmatch(r"[0-9a-f]{40}", os.environ["MERGE_SHA"])
+                    or not required_acceptance(task) or acceptance_complete(task)
+                    or os.environ.get("OBSERVED_CANDIDATE_GENERATION") != task.get("candidate_generation")
+                    or os.environ.get("CANDIDATE_HEAD_SHA") != task.get("candidate_sha")
+                    or task.get("reviewed_sha") != task.get("candidate_sha")
+                    or os.environ.get("PR_URL") != task.get("pr_url")
+                    or os.environ.get("CANDIDATE_BRANCH") != task.get("candidate_branch")
+                    or os.environ.get("CANDIDATE_CI_STATUS") != "success"):
+                raise SystemExit("Invalid merged candidate observation")
+        else:
+            repair = _validate_managed_ci_repair(state, task)
     if helper_id:
         reason = parent_resume_blocker(state, task, get_task(state, helper_id))
         if reason:
@@ -2282,7 +2339,11 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
     # For candidate CI recovery this resolves exactly the fingerprinted set,
     # re-read under the same lock above.
     mark_blockers_resolved(state, task_id)
-    if merged_acceptance:
+    if repair:
+        # 保留舊核准與失敗。歷史交接只用來綁定退修，不復活 start 撤銷的送審。
+        task[CANDIDATE_CI_REPAIR] = repair
+        task["execution_branch"] = repair["candidate_branch"]
+    elif merged_acceptance:
         # The phase the merge would have entered had the task not been
         # blocked; candidate, review, CI and merge evidence stay as recorded.
         transition_after_merge(state, task, message=message, timestamp=timestamp)
@@ -2303,6 +2364,7 @@ def command_resume_blocked(state: dict[str, Any], args: list[str]) -> None:
             "message": message,
             "resume_status": resume_status,
             "helper_task_id": helper_id or None,
+            **({"resume_basis": CANDIDATE_CI_REPAIR, **repair} if repair else {}),
             **({"resume_basis": resume_basis, "candidate_sha": task.get("candidate_sha"),
                 "candidate_generation": task.get("candidate_generation")} if resume_basis else {}),
             **({"merge_sha": task.get("merge_sha")} if merged_acceptance else {}),
@@ -2391,7 +2453,7 @@ def validate_candidate_ci_resume(
         or not dependencies_satisfied(task, {str(row.get("id")): row for row in state.get("tasks", [])}, done_statuses)
     ):
         raise SystemExit("Dependencies changed or are no longer complete")
-    if task.get("merge_sha") or not candidate_review_handoff_is_current(task):
+    if candidate_ci_recovery_identity(task) != identity:
         raise SystemExit("Candidate CI recovery requires the original current owner handoff")
     fingerprint, open_count = open_blocker_fingerprint(state.get("blockers"), task_id)
     if open_count != 1:
@@ -2420,6 +2482,8 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can start {task_id}")
+    if _blocked_reviewed_candidate(task):
+        raise SystemExit("Supervisor must resolve the reviewed candidate blocker before start")
     if task.get("status") in {"acceptance", "done"}:
         raise SystemExit(
             f"Cannot start {task_id} from {task['status']}; use note/progress for a status report, "
@@ -2556,6 +2620,8 @@ def command_reopen(state: dict[str, Any], args: list[str]) -> None:
     reviewer = canonical_agent_name(task.get("reviewer"))
     if actor not in {owner, reviewer}:
         raise SystemExit(f"Only the owner ({owner}) or reviewer ({reviewer}) can reopen {task_id}")
+    if _blocked_reviewed_candidate(task) or task.get(CANDIDATE_CI_REPAIR):
+        raise SystemExit("Cannot discard the blocked candidate or its CI repair history")
     if task.get("status") in {"acceptance", "done"} and actor != reviewer:
         raise SystemExit(f"Only the reviewer ({reviewer}) can reopen {task_id} from {task['status']}")
     reviewed_sha = os.environ.get("REVIEWED_SHA", "").strip()
@@ -2602,6 +2668,8 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can hand off {task_id} for review")
+    if _blocked_reviewed_candidate(task):
+        raise SystemExit("Resolve the reviewed candidate blocker before handing off new work")
     if task.get("reviewer") != to_agent:
         raise SystemExit(
             f"{task_id} handoff target must match the assigned reviewer ({task.get('reviewer')}); reassign reviewer first if needed"
@@ -2623,14 +2691,17 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         candidate_sha = "not_applicable"
         candidate_branch = "not_applicable"
 
+    repair = task.get(CANDIDATE_CI_REPAIR)
+    if repair and (candidate_sha == repair["candidate_sha"] or candidate_branch != repair["candidate_branch"]
+                   or os.environ.get("PR_URL", "").strip() != repair["pr_url"]
+                   or any(task.get(k) != repair[k] for k in HANDOFF_KEYS)):
+        raise SystemExit("CI repair requires a new candidate on the original PR and branch")
     timestamp = iso_now()
     clear_candidate_evidence(task)
     task["candidate_generation"] = uuid.uuid4().hex
     task["candidate_sha"] = candidate_sha
     task["candidate_branch"] = candidate_branch
-    task["candidate_review_handoff"] = {key: task[key] for key in (
-        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
-    )}
+    task["candidate_review_handoff"] = {key: task[key] for key in HANDOFF_KEYS}
     pr_url = os.environ.get("PR_URL", "").strip()
     if pr_url:
         task["pr_url"] = pr_url
@@ -2813,6 +2884,10 @@ def command_reconcile_candidate(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("status") == "done":
         return
+    generation = os.environ.get("OBSERVED_CANDIDATE_GENERATION")
+    if (task.get(CANDIDATE_CI_REPAIR) or _blocked_reviewed_candidate(task)
+            or (generation and generation != task.get("candidate_generation"))):
+        raise SystemExit("Cannot reconcile a blocked, returned or superseded candidate")
 
     candidate_sha = str(task.get("candidate_sha") or "").strip()
     if not candidate_sha or candidate_sha == "not_applicable":
@@ -3270,7 +3345,8 @@ def _command_runtime() -> TaskBoardCommandRuntime:
         "assign": command_assign,
         "create-bounded-continuation": command_create_bounded_continuation,
         "reassign": command_reassign,
-        "resume-blocked": command_resume_blocked,
+        # 已審工程退修須由管理器綁定 revision 後在 supervisor-plan 交易內呼叫。
+        "resume-blocked": partial(command_resume_blocked, via_cli=True),
         "start": command_start,
         "progress": command_progress,
         "note": command_note,

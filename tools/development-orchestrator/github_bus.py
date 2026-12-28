@@ -3377,6 +3377,7 @@ def reconcile_candidate_lifecycle(
         merge_sha = str(merge.get("oid") or "").strip() if isinstance(merge, dict) else ""
         env = {
             "CANDIDATE_HEAD_SHA": head_sha,
+            "OBSERVED_CANDIDATE_GENERATION": str(task.get("candidate_generation") or ""),
             "CANDIDATE_CI_STATUS": ci_status,
             "CANDIDATE_BRANCH": str(observation.get("headRefName") or task.get("candidate_branch") or ""),
             "PR_URL": str(observation.get("url") or ""),
