@@ -2,11 +2,12 @@
 
 - **日期**：`2026-12-28`
 - **任務**：`CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION`
-- **原決議（`e2d8a470`）**：Owner `Antigravity`｜Reviewer `Codex2`
-- **本輪修訂（2026-12-29）**：Owner `Claude`｜Reviewer `Codex`，沿 [PR #590](https://github.com/ajoe734/travel-ai-platform/pull/590) 原分支續作。底稿為 Supervisor 工作樹（基準 `8817d0f51423e85b2d7dee305d22cb49b625bc70`）內未提交的同名檔，blob `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`。`Codex2` 對 `e2d8a470` 的核准不適用於修訂後版本。
-- **核對基線 `origin/dev`**：`7c4303f98e0927f2c5c78de315c23c4196b2bc0a`
-- **現役派工器 release**：`orchestrator-54087340f601480fe1e0bd5281659d4779786e4e`（PID `2848141`，`~/.local/state/development-supervisor/runtime-release.json` 顯示 `loaded: "54087340f601480fe1e0bd5281659d4779786e4e"`、`advancing: true`）
-- **父卡**：`CI-FAST-THEN-FULL-20261227`（Owner `Codex2`、Reviewer `Antigravity`、[PR #577](https://github.com/ajoe734/travel-ai-platform/pull/577)，head `8856ec099fb550c166287fc7579218c9baa8e925`，`status: blocked`）
+- **原決議（`e2d8a470`）**：Owner `Antigravity`｜Reviewer `Codex2`（`Codex2` 於 `2026-12-27T23:26:59Z` 核准 `e2d8a470729fe2b6ef594742115f37b607548634`，僅適用於該版本）
+- **前輪修訂（`bbcc33d0`，2026-12-29）**：Owner `Claude`｜Reviewer `Codex`，沿 [PR #590](https://github.com/ajoe734/travel-ai-platform/pull/590) 原分支續作。底稿為 Supervisor 工作樹（基準 `8817d0f51423e85b2d7dee305d22cb49b625bc70`）內未提交的同名檔，blob `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`，已於 `bbcc33d0` 提交；本輪已核實無未交接修改（§3.7）。`Codex2` 對 `e2d8a470` 的核准不適用於修訂後版本。
+- **本輪接回修訂（2026-12-29）**：Owner `Antigravity`｜Reviewer `Codex`，快轉接回 `bbcc33d0d4d89d37709dd0df85f180f9c1617b24` 後正常合併 `origin/dev`（`62d8426d3dc2ac636beb1a14bedaccf10299483e`），保留 `Claude` 增量、`e2d8a470` 歷史簽核與 `52187832067/1`、`52380453490/1` 失敗歷史。
+- **核對基線 `origin/dev`**：`62d8426d3dc2ac636beb1a14bedaccf10299483e`（已合併 PR #586；原核對基線為 `7c4303f98e0927f2c5c78de315c23c4196b2bc0a`）
+- **現役派工器 release**：`orchestrator-62d8426d3dc2ac636beb1a14bedaccf10299483e`（PID `3261866`，`~/.local/state/development-supervisor/runtime-release.json` 顯示 `loaded: "62d8426d3dc2ac636beb1a14bedaccf10299483e"`、`advancing: true`、`tasks.DEV-FIX-9ED733FCA047F00E.included: true`；舊版為 `orchestrator-54087340`／PID `2848141`）
+- **父卡**：`CI-FAST-THEN-FULL-20261227`（Owner `Codex2`、Reviewer `Antigravity`、[PR #577](https://github.com/ajoe734/travel-ai-platform/pull/577)，head `8856ec099fb550c166287fc7579218c9baa8e925`；2026-12-29 即時核對為 `status: blocked`、`waiting_for: Codex2`、`last_update: 2026-12-27T23:09:59Z`，詳見 §3.7）
 - **既有診斷紀錄**：[CI-FAST-THEN-FULL-20261227-UNBLOCK-MANUAL-UNBLOCK.md](CI-FAST-THEN-FULL-20261227-UNBLOCK-MANUAL-UNBLOCK.md)
 
 > **本文件性質**：純規劃決議與範圍切分（Scope Cut）文件。本 worker 未修改任何產品碼、workflow、選案器或派工器，亦未跨卡改寫父卡或其他任務的機器狀態。
@@ -22,21 +23,24 @@
    - 根因是現役 release `54087340`（與 `origin/dev` `7c4303f9` 程式碼完全相同）之 `tools/development-orchestrator/github_bus.py` 的 `_non_full_run`（L1096–1105）與 `_workflow_matches_spec`（L1350–1361）誤假設 GitHub REST API 會保留靜態 `run["name"] == workflow name`。
    - 實測 GitHub `/actions/runs` 在 workflow 設定 `run-name:` 後，會將 `.name` 與 `.display_title` 同時覆寫為 `run-name` 值，僅 `.path` 保留穩定的 workflow 路徑。
 
-2. **既有派工器修正卡已存在，不另開重複卡**
-   - `DEV-FIX-9ED733FCA047F00E`（[PR #586](https://github.com/ajoe734/travel-ai-platform/pull/586)）持有 `tools/development-orchestrator/` 與 `tests/ci/test_ci_select_tests.py` 的 `write_scopes`。原決議核對的 head 為 `eb121ea7cbfb4e90e7144ba6c989f677e37300cf`，現行 head 為 `bae932c221afdf9e2914bbc92300d45aaea28e74`（§3.5）。
-   - 唯讀核對其 `tools/development-orchestrator/github_bus.py` 補丁，確認**已實作** `_non_full_run` 與 `_workflow_matches_spec` 對 `pr-full / pr-fast / pr-label-only <head_sha>` 搭配 `path` 精確核對的相容修正。
-   - 因此**不得**另開與 PR #586 重疊的 `github_bus.py` 修正卡。
+2. **既有派工器修正卡已合併並完成換版**
+   - `DEV-FIX-9ED733FCA047F00E`（[PR #586](https://github.com/ajoe734/travel-ai-platform/pull/586)）同時承接 `tools/development-orchestrator/github_bus.py` 相容修正與 `tests/ci/test_ci_select_tests.py` 三項斷言修正。原決議核對 head 為 `eb121ea7cbfb4e90e7144ba6c989f677e37300cf`，最終合併 head 為 `bae932c221afdf9e2914bbc92300d45aaea28e74`，已於 `2026-12-28T20:46:17Z` 合併為 `62d8426d3dc2ac636beb1a14bedaccf10299483e`（看板 `status: done`，§3.5）。
+   - 現役派工器 PID `3261866` 已載入 `orchestrator-62d8426d3dc2ac636beb1a14bedaccf10299483e`（`advancing: true`），實測對 PR #577 的 12 筆 live runs 可全數辨識（§3.5）。
+   - 不另開與 #586 重疊的 `github_bus.py` 修正卡，亦不另拆選案修正前置卡。
 
-3. **雙卡循環死鎖**
-   - #577 需先取得可辨識動態名稱的派工器，#586 則需要 `dev` 上的選案測試修正，而該修正原本只在 #577。
-   - 由 #586 同時承接相容修正與選案測試，兩個 PR 不再互相等待。
+3. **雙卡循環死鎖已破除**
+   - 原先 #577 需先取得可辨識動態名稱的派工器，#586 則需要 `dev` 上的選案測試修正。
+   - 隨 #586 合併（`62d8426d`）並由 PID `3261866` 載入，兩項前置條件均已完成；兩個 PR 不再互相等待。
 
 ### 交付決議
 
-1. 保留 #577 的 `run-name` 契約，辨識修正由 #586 承接。
-2. 選案測試的三項斷言修正也由 #586 承接，不另開單檔前置卡。這取代 `e2d8a470` 原先切出前置卡的做法。
-3. 順序為 #586 合併 → 派工器換版 → #577 同步並重新交審（§4）。#589 記錄的「先合併 #577」不再適用。
-4. 父卡在換版完成前維持 `blocked`，本卡不改父卡的相依、範圍或驗收項目。
+1. **保留 #577 的 `run-name` 契約**，辨識修正與選案測試的三項斷言修正已由 #586 合併承接（`62d8426d`）。
+2. **移除已失效指示**（明列取代關係）：
+   - 原 `e2d8a470`「另拆 `CI-SELECT-TESTS-DEV-FIX-20261228` 單檔前置卡」已由 #586 承接取代，不再執行。
+   - 原 #589「必須先合併 #577」的循環順序已失效，不再適用。
+   - 原 `bbcc33d0`「#586 尚未合併、派工器仍待換版」已完成，更新為目前既成事實（§3.5、§4）。
+3. **保留 #577 的完整驗收義務**：#586 合併並換版僅解除前置死鎖，不免除 #577 自身對新候選 SHA 的驗收責任——仍須實際通過**完整檢查**（核准後單次 `ci-full` 觸發且所有必要工作 `SUCCESS`）、**舊版完整檢查取消**（`cancel-stale-full` 精確取消同 workflow／同 PR／不同 head 的 `pr-full`）與**推送／PR 去重**。
+4. **母卡防回寫保護**：本卡不跨卡改寫父卡的相依、範圍或驗收項目；結案前須比對父卡最新 `status`、`waiting_for`、`next` 與本卡 `resolved_parent_*` 欄位。**若母卡已復工，不得回寫舊 `blocked` 決議**；即便目前仍為 `blocked`，亦不得覆寫為過期的 `54087340`／`IN_PROGRESS` 舊 `resolved_parent_next` 敘述。
 
 ## 2. 設計方案取捨（為何保留 `run-name` 並於派工器修正）
 
@@ -46,21 +50,24 @@
 | 非完整執行隔離（`_non_full_run`） | 搭配 `path` 精確核對與 `<kind> <head_sha>` 完整比對，可正確區分快速檢查、無關標籤與完整檢查 | 移除 `run-name:` 後 GitHub 將 `display_title` 設為 commit 訊息而非 `pr-fast <sha>` / `pr-label-only <sha>`，`_non_full_run` 仍永遠回傳 `""` |
 | 無關標籤誤傷風險 | 無關標籤（如 `travel-review`）觸發的 `pr-label-only` 執行不會覆蓋有效 `pr-full` | 略過執行會與 `pr-full` 共享同一 `_run_context` 與 `matching_runs`，覆蓋有效 `pr-full` 結果或於 60 秒後觸發 `_reconcile_unpassable_full_ci` 誤退修 |
 | 舊版取消邏輯（`cancel-stale-full`） | 持續以 `.path` + `.display_title \| startswith("pr-full ")` 精確取消舊 head 的完整 run，不誤傷 `pr-fast` 或同 SHA 執行 | 失去辨識 `pr-full` 的標記，無法區分快速與完整執行 |
-| 範圍與執行成本 | `DEV-FIX-9ED733FCA047F00E`（PR #586）已實作相容邏輯且無 `write_scopes` 衝突，無須重寫 workflow | 無法解決上述分類缺陷且仍需改動派工器 |
+| 範圍與執行成本 | `DEV-FIX-9ED733FCA047F00E`（PR #586）已合併至 `origin/dev`（`62d8426d`）並由現役 PID `3261866` 載入，無須重寫 workflow | 無法解決上述分類缺陷且仍需改動派工器 |
 
 ---
 
 ## 3. 實測現況與唯讀證據
 
-§3.1–§3.4 為原決議於 2026-12-28 的紀錄，§3.5–§3.6 為 2026-12-29 的更新。
+§3.1 為現行現役狀態（附 2026-12-28 歷史基線對照）；§3.2–§3.4 保留 2026-12-28 歷史紀錄；§3.5–§3.7 為 2026-12-29 實測更新。
 
 以下 PR 相關 hosted 執行皆明確區分「PR 合併結果」（含 `PR head SHA` 與 `實際檢出 SHA`）與 `dev` direct push 執行，遵守 `AI_COLLABORATION_GUIDE.md` §5。
 
 ### 3.1 現役派工器與 `origin/dev` 一致性
 
-- `.artifacts/releases/active` 指向 `/home/hsinping_hung_cctech_support_com/workspace/travel-ai-platform/.artifacts/releases/orchestrator-54087340f601480fe1e0bd5281659d4779786e4e`。
-- `~/.local/state/development-supervisor/runtime-release.json`：`pid: 2848141`、`loaded: "54087340f601480fe1e0bd5281659d4779786e4e"`、`advancing: true`。
-- `diff -u` 比對現役 release `54087340` 與 `origin/dev`（`7c4303f9`）之 `tools/development-orchestrator/github_bus.py` 輸出為空（兩者完全相同）。
+- **現行現役（2026-12-29）**：
+  - `.artifacts/releases/active` 指向 `/home/hsinping_hung_cctech_support_com/workspace/travel-ai-platform/.artifacts/releases/orchestrator-62d8426d3dc2ac636beb1a14bedaccf10299483e`。
+  - `~/.local/state/development-supervisor/runtime-release.json`：`pid: 3261866`、`loaded: "62d8426d3dc2ac636beb1a14bedaccf10299483e"`、`advancing: true`、`tasks.DEV-FIX-9ED733FCA047F00E.included: true`。
+  - `ps -ef | grep supervisor_runtime.py` 確認僅有單一行程 PID `3261866`。
+  - `origin/dev` 為 `62d8426d3dc2ac636beb1a14bedaccf10299483e`。
+- **歷史對照（2026-12-28）**：原決議核對時 `.artifacts/releases/active` 指向 `orchestrator-54087340f601480fe1e0bd5281659d4779786e4e`（PID `2848141`、`advancing: true`），且與當時 `origin/dev`（`7c4303f9`）之 `github_bus.py` 完全相同（`diff -u` 為空）。
 
 ### 3.2 現役 `54087340` `github_bus.py` 對 PR #577 即時 API 回應之唯讀探測
 
@@ -92,50 +99,63 @@
   - [run 52171938542](https://github.com/ajoe734/travel-ai-platform/actions/runs/52171938542)（`event: "pull_request"`，**PR 合併結果**；`PR head SHA: eb121ea7cbfb4e90e7144ba6c989f677e37300cf`；`實際檢出 SHA: de4de0102927c06ac48350549bb4ade6ec076beb`，來源 job `161328869595` 日誌，引自 PR #589 查證紀錄）與 `dev` direct-push [run 52115917462](https://github.com/ajoe734/travel-ai-platform/actions/runs/52115917462)（直接檢出 `7c4303f98e0927f2c5c78de315c23c4196b2bc0a`）皆因 `tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository` 3 項斷言失敗。
   - 根因：`f1ac4169`（PR #572）變更 `services/application/__main__.py:197` 使 `tests/voice_evidence_test.py` 被保守選入；而 PR #546（`7c4303f9`）沿用舊綠燈基線合併。該 head 僅改動 `tools/development-orchestrator/github_bus.py` 與 `tools/development-orchestrator/test_github_bus.py`。
 
-### 3.5 PR #586 現行 head `bae932c221afdf9e2914bbc92300d45aaea28e74` 核對
+### 3.5 PR #586 已合併並由 PID `3261866` 載入 `62d8426d`
 
-- **看板狀態**：`DEV-FIX-9ED733FCA047F00E` 為 `review`（Owner `Codex`、Reviewer `Claude`），尚未核准或合併。`origin/dev` 仍為 `7c4303f9`，現役 release 仍為 `54087340`。
-- **完整 CI**：[run 52372944278](https://github.com/ajoe734/travel-ai-platform/actions/runs/52372944278) attempt 1 為 PR 合併結果，實際檢出 SHA `2d57ea25c6a7a75021f70521ce8ca70327131b42`，PR head SHA `bae932c2`。`validate`（8623 passed）、`db-migration-lifecycle`、`db-repository-tests` 皆 `SUCCESS`。
-- **選案測試**：`tests/ci/test_ci_select_tests.py` 與 #577 的 `8856ec09` 逐字相同，`test_selection_on_the_current_repository` 六例在上述 run 全數通過。
-- **辨識結果**：以兩版 `github_bus.py` 讀取 #577 的實際 runs，欄位為可辨識筆數。
+- **看板與合併狀態**：`DEV-FIX-9ED733FCA047F00E` 為 `status: done`（Owner `Codex`、Reviewer `Claude`、`reviewed_sha: bae932c221afdf9e2914bbc92300d45aaea28e74`）。[PR #586](https://github.com/ajoe734/travel-ai-platform/pull/586) 已於 `2026-12-28T20:46:17Z` 合併為 `merge_sha: 62d8426d3dc2ac636beb1a14bedaccf10299483e`，並已由現役派工器 PID `3261866` 載入（`orchestrator-62d8426d3dc2ac636beb1a14bedaccf10299483e`，`advancing: true`）。
+- **PR #586 完整 CI（合併前收證）**：[run 52372944278](https://github.com/ajoe734/travel-ai-platform/actions/runs/52372944278) attempt 1 為 PR 合併結果，實際檢出 SHA `2d57ea25c6a7a75021f70521ce8ca70327131b42`，PR head SHA `bae932c2`。`validate`（8623 passed）、`db-migration-lifecycle`、`db-repository-tests` 皆 `SUCCESS`。
+- **`dev` direct-push 完整 CI（合併後收證）**：[run 52382220783](https://github.com/ajoe734/travel-ai-platform/actions/runs/52382220783) attempt 1（`event: push`，直接檢出 `62d8426d3dc2ac636beb1a14bedaccf10299483e`，`2026-12-28T20:46:20Z`–`21:04:32Z`）：`validate`（job `162025364788`，`8623 passed, 1449 warnings`）、`db-migration-lifecycle`（job `162025365215`）、`db-repository-tests`（job `162025365347`）皆 `SUCCESS`。
+- **選案測試**：`62d8426d` 已包含 `tests/ci/test_ci_select_tests.py` 三項斷言修正（與 #577 的 `8856ec09` 逐字相同）。本卡合併 `origin/dev`（`62d8426d`）後於本機重跑 `test_selection_on_the_current_repository` 六例：`6 passed, 632 deselected in 104.83s`（exit `0`，詳見 §5）。
+- **現役 `62d8426d` 辨識實測（唯讀 probe）**：載入現役 `/home/hsinping_hung_cctech_support_com/workspace/travel-ai-platform/.artifacts/releases/orchestrator-62d8426d3dc2ac636beb1a14bedaccf10299483e/tools/development-orchestrator/github_bus.py`，對 PR #577 兩組 live runs 呼叫 `_workflow_matches_spec` 與 `_non_full_run`：
 
-| #577 head | run 數 | 現役 `54087340` | `bae932c2` |
+| #577 head | run 數 | 歷史 `54087340` | 現役 `62d8426d`（PID `3261866`） |
 | --- | --- | --- | --- |
 | `a0077f0e` | 10 | 0 | 10（`pr-full` 4、`pr-fast` 1、`pr-label-only` 5） |
 | `8856ec09` | 2 | 0 | 2（`pr-fast` 1、`pr-label-only` 1） |
 
-  把 `pr-full` 樣本的路徑或名稱中的 SHA 改錯後，`bae932c2` 的 `_workflow_matches_spec` 皆回傳 `False`。
-- **合併試算**：`git merge-tree` 顯示 #586 與 #577、#590 均無衝突。#577 併入 #586 後，選案測試不再有差異，只剩兩份 workflow、`tests/ci/test_ci_fast_then_full_workflows.py` 與 `AI_COLLABORATION_GUIDE.md`。
+  負向樣本實測（取 `id=52162989438`、`path=".github/workflows/workbench-browser.yml"`）：原始樣本 `_workflow_matches_spec` 回傳 `True`；竄改 `path`（`.github/workflows/wrong.yml`）、竄改 `name`/`display_title` 中的 SHA（全 `0`）或竄改前綴（`pr-other <sha>`）後，`_workflow_matches_spec` 皆回傳 `False`。
+- **合併試算**：#586 併入 `dev` 後，`git merge-tree`（`bbcc33d0` 與 `origin/dev` `62d8426d`）無衝突（本卡合併結果僅變更本決議文件）；#577 併入 #586 後，選案測試不再有差異，只剩兩份 workflow、`tests/ci/test_ci_fast_then_full_workflows.py` 與 `AI_COLLABORATION_GUIDE.md`。
 
-### 3.6 PR #590 舊 head `e2d8a470` 的完整 CI 失敗
+### 3.6 PR #590 舊 head `e2d8a470` 與 `bbcc33d0` 失敗歷史
 
-[run 52187832067](https://github.com/ajoe734/travel-ai-platform/actions/runs/52187832067) attempt 1 為 PR 合併結果，實際檢出 SHA `7dc60fb58b1aca71db5f22ffecd717a076b0666b`。兩個 DB 工作通過，`validate`（job `161380273928`）為 3 failed、8620 passed。
+1. **`e2d8a470`（`52187832067/1`，保留歷史簽核與失敗紀錄）**：
+   - `Codex2` 於 `2026-12-27T23:26:59Z` 核准 `e2d8a470729fe2b6ef594742115f37b607548634`（僅適用於該版本，不適用於後續修訂）。
+   - [run 52187832067](https://github.com/ajoe734/travel-ai-platform/actions/runs/52187832067) attempt 1 為 PR 合併結果，實際檢出 SHA `7dc60fb58b1aca71db5f22ffecd717a076b0666b`。兩個 DB 工作通過，`validate`（job `161380273928`）為 3 failed、8620 passed。
+   - **首個失敗**：`test_selection_on_the_current_repository` 的 `services/billing/export.py` 案例，`tests/ci/test_ci_select_tests.py:1624` 的 `assert not any(path.startswith(excluded) for path in selected)` 得到 `assert not True`（被排除的 `tests/voice_evidence_test.py` 實際被選入）。另外兩例為 `tools/development-orchestrator/common.py` 與 `AGENTS.md`，斷言與原因相同。
+   - **本機重現**：在 `7c4303f9` 只跑這六例，結果為 3 failed、3 passed，失敗案例相同。
+2. **`bbcc33d0`（`52380453490/1`，#586 合併前觸發之失敗歷史）**：
+   - [run 52380453490](https://github.com/ajoe734/travel-ai-platform/actions/runs/52380453490) attempt 1（`2026-12-28T20:35:50Z`–`20:52:28Z`，早於 #586 合併時間 `20:46:17Z`）為 `event: pull_request` **PR 合併結果**，`PR head SHA: bbcc33d0d4d89d37709dd0df85f180f9c1617b24`，`實際檢出 SHA: 9a31a5930024fd833248f85794d2914e37190cf8`（`Merge bbcc33d0... into 7c4303f9...`）。
+   - Jobs：`db-migration-lifecycle`（job `162019326299`）`SUCCESS`、`db-repository-tests`（job `162019326350`）`SUCCESS`、`validate`（job `162019325613`）`FAILURE`（`3 failed, 8620 passed, 1449 warnings`，失敗同為上述三例）。
+3. **結論**：兩次失敗皆源自合併當時 `dev` 基線 `7c4303f9` 未含 #586。本輪已正常合併 `origin/dev`（`62d8426d`），不改寫或覆蓋上述失敗歷史；新候選 SHA 的 hosted 完整 CI 待交審核准後重新收證。
 
-- **首個失敗**：`test_selection_on_the_current_repository` 的 `services/billing/export.py` 案例，`tests/ci/test_ci_select_tests.py:1624` 的 `assert not any(path.startswith(excluded) for path in selected)` 得到 `assert not True`。被排除的 `tests/voice_evidence_test.py` 實際上被選入。
-- **另外兩例**：`tools/development-orchestrator/common.py` 與 `AGENTS.md`，斷言與原因相同。
-- **本機重現**：在 `7c4303f9` 只跑這六例，結果為 3 failed、3 passed，失敗案例相同。
+### 3.7 未交接修改核實與母卡即時狀態比對（2026-12-29）
 
-本 PR 只改決議文件，這三項失敗來自 `dev`。#586 合併前，本 PR 的完整 CI 仍會重現同樣的失敗。
+- **未交接修改核實**：接回 `bbcc33d0` 前已確認：
+  - 本任務 worktree 乾淨、無未提交修改。
+  - Canonical root 與 `orchestrator-8817d0f5`、`orchestrator-62d8426d`、`orchestrator-54087340` 均不存在未提交或未交接的 `CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION.md`；`Claude` 底稿（blob `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`）已包含在 `bbcc33d0`。
+- **母卡即時狀態核對**（使用現役 `orchestrator-62d8426d` 之 `ai-status.sh show`）：
+  - `CI-FAST-THEN-FULL-20261227`：`status: "blocked"`、`waiting_for: "Codex2"`、`last_update: "2026-12-27T23:09:59Z"`。
+  - 與本卡保存之 `resolved_parent_status`（`"blocked"`）、`resolved_parent_waiting_for`（`"Codex2"`）、`resolved_parent_next` 逐字一致，本卡未改寫父卡。
+  - **防回寫義務**：結案前必須再比對一次母卡最新狀態；**若屆時母卡已復工，不得回寫舊 `blocked` 決議**。且母卡 `next` 原文含過期之 `Active 54087340` 與 `52183484069 remains IN_PROGRESS` 敘述，復工或解阻時不得沿用舊敘述覆蓋現況。
 
 ## 4. 交付與接回順序
 
-| 步驟 | 執行者 | 動作 | 完成條件 |
-| --- | --- | --- | --- |
-| 1 | #586 的 Reviewer 與派工器 | 對 `bae932c2` 獨立審查並合併 | `dev` 含 #586 的 merge SHA，且該次 push 的 `Repository validation` 成功 |
-| 2 | Supervisor | 依原生流程換版 | `runtime-release.json` 的 `loaded` 包含該 merge SHA，PID 為單一行程且 `advancing: true` |
-| 3 | 本卡 Owner | #590 正常合併 `origin/dev`，重跑文件檢查並交審 | 新 SHA 取得獨立審查與完整 CI |
-| 4 | #577 的 Owner | 在 `codex2/ci-fast-then-full-20261227` 正常合併 `origin/dev`，更新證據表後重新交審 | 差異只剩 §3.5 所列四檔，新 SHA 依序取得快速檢查、獨立審查與單次完整 CI |
+| 步驟 | 狀態 | 執行者 | 動作 | 完成條件／證據 |
+| --- | --- | --- | --- | --- |
+| 1 | **已完成** | #586 Reviewer 與派工器 | 對 `bae932c2` 獨立審查並合併（含選案三項斷言修正） | 已合併為 `62d8426d3dc2ac636beb1a14bedaccf10299483e`（`2026-12-28T20:46:17Z`）；`dev` push run `52382220783/1` 全 `SUCCESS` |
+| 2 | **已完成** | Supervisor | 依原生流程換版現役派工器 | `runtime-release.json` `loaded: "62d8426d..."`、單一行程 PID `3261866`、`advancing: true`、`DEV-FIX-9ED733FCA047F00E.included: true` |
+| 3 | **進行中（本輪交審）** | 本卡 Owner（`Antigravity`）與 Reviewer（`Codex`） | #590 接回 `bbcc33d0`、正常合併 `origin/dev`（`62d8426d`）、僅更新本決議文件並重跑檢查後交審 | 新 SHA 取得 `Codex` 獨立審查與同版完整 CI |
+| 4 | **前置已滿足，待母卡復工** | #577 Owner（`Codex2`）與 Reviewer（`Antigravity`） | 在 `codex2/ci-fast-then-full-20261227` 正常合併 `origin/dev`（`62d8426d`），差異縮減為四檔，更新證據表後重新交審 | 新 SHA 必須保留並實證三項驗收義務：**實際完整檢查**、**舊版完整檢查取消（`cancel-stale-full`）**、**推送／PR 去重** |
 
-- 步驟 3 只需等步驟 1。步驟 4 須等步驟 1、2 都完成，父卡才由 Supervisor 解除 `blocked`。
+- 步驟 1、2 均已完成；不再有「仍待換版」、「另拆選案修正前置卡」或「必須先合併 #577」的前置條件。
 - 已推送的分支一律用一般合併與推送，不 rebase 或 force push。
-- `Codex` 審查本卡前，須先通過原生的作者與草稿參與資格查核。若有衝突，保留候選並交回換審。
-- 本卡結案前，再比對父卡的 `status`、`waiting_for`、`next` 與本卡保存的三個 `resolved_parent_*` 欄位。若父卡已變動，先由原生流程重核，以免寫回舊值。
+- `Codex` 審查本卡前，須核實原生的作者／底稿（blob `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`）參與及獨立審查資格，並於首輪審查列全問題；若有衝突，保留候選並交回換審。
+- 本卡結案前，須再比對父卡的 `status`、`waiting_for`、`next` 與本卡保存的 `resolved_parent_*` 欄位；**若母卡已復工，不得回寫舊 `blocked` 決議**，應由原生流程重核。
 
 ## 5. 驗收與證據對照表
 
 | 驗收項 | 依據 | 舊版 → 修正版結果 | 命令與證據 | 未驗項與限制 |
 | --- | --- | --- | --- | --- |
-| Resolve or route the missing product/contract decision through canonical planning artifacts | §1、§2；`github_bus.py` 的 `_non_full_run`、`_workflow_matches_spec` | #577 的 12 筆 runs：`54087340` 辨識 0 筆 → `bae932c2` 辨識 12 筆 | §3.5 唯讀 probe | #586 尚未核准、合併，派工器尚未換版 |
-| Record the decision, scope cut, or explicit follow-up needed by the parent task | §1 交付決議、§4 | 選案六例：`7c4303f9` 3 failed、3 passed → `bae932c2` 6 passed | 本機 `python3 -m pytest tests/ci/test_ci_select_tests.py -k test_selection_on_the_current_repository`（exit 1，符合預期）；run `52187832067`、`52372944278` | 無 |
-| Produce task-scoped commit/push/PR evidence for any canonical change | 只改本檔，PR #590 | 純文件，不適用 | `validate_repository.py`、`check_secret_hygiene.py`、`git diff --check`；提交 SHA 見看板紀錄 | 新 SHA 的完整 CI 與獨立審查待步驟 1 完成後取得 |
-| Update the parent task with the concrete unblocked next step | §4 步驟 4；看板 `resolved_parent_*` | 不適用 | 2026-12-29 比對三欄與父卡一致，未改寫父卡 | 結案前須再比對一次 |
+| Resolve or route the missing product/contract decision through canonical planning artifacts | §1、§2；現役 `62d8426d` `github_bus.py` 的 `_non_full_run`（L1107）、`_workflow_matches_spec`（L1414） | #577 的 12 筆 live runs：歷史 `54087340` 辨識 0 筆 → 現役 `62d8426d`（PID `3261866`）辨識 12/12 筆；篡改 path/SHA/kind 負向樣本全為 `False` | §3.5 唯讀 probe（exit `0`）；PR #586 已於 `2026-12-28T20:46:17Z` 合併為 `62d8426d`、`dev` push run `52382220783/1` 全 `SUCCESS` | #577 自身新 SHA 的實際完整檢查、取消（`cancel-stale-full`）與去重仍須於步驟 4 實證 |
+| Record the decision, scope cut, or explicit follow-up needed by the parent task | §1 交付決議、§4（已移除仍待換版、另拆前置卡及先合併 #577 失效指示；保留 #577 三項驗收義務） | 選案六例：`7c4303f9` 3 failed、3 passed → 合併 `62d8426d` 後本機 `6 passed, 632 deselected in 104.83s` | `python3 -m pytest tests/ci/test_ci_select_tests.py -k test_selection_on_the_current_repository -v`（exit `0`）；保留歷史失敗 run `52187832067/1`（`e2d8a470`）與 `52380453490/1`（`bbcc33d0`，PR 合併結果、檢出 `9a31a593...`）及 `52372944278/1`（PR #586） | 不免除 #577 自身完整驗收 |
+| Produce task-scoped commit/push/PR evidence for any canonical change | 僅更新本檔，PR #590（正常快轉接回 `bbcc33d0` 並合併 `origin/dev` `62d8426d`） | 純文件修訂，不適用產品碼重現；`e2d8a470` 歷史簽核僅適用原版 | 本輪全數 exit `0`：選案六例（`6 passed`）；`python3 scripts/eng09_preflight.py --env-file .env.example --example`（passed）；`python3 scripts/check_secret_hygiene.py`（passed）；`python3 -m pytest tests/eng09_scripts_test.py -v`（`5 passed in 0.04s`）；`python3 scripts/validate_repository.py`（12 原檔／1663 連結／5 JS passed）；`git diff --check`（無輸出）；新提交 SHA 與 PR #590 head 見看板紀錄 | 新候選 SHA 的 hosted 完整 CI 與 `Codex` 獨立審查（含原生獨立資格、底稿參與核實及首輪列全問題）待交審後收錄 |
+| Update the parent task with the concrete unblocked next step | §3.7、§4 步驟 4；看板 `resolved_parent_*` | 不適用（遵守單卡寫入邊界，不直接改寫父卡） | 2026-12-29 即時比對母卡為 `blocked`/`Codex2`（`2026-12-27T23:09:59Z`），與三欄一致；已明列防回寫規則 | 結案前須再比對；**母卡已復工時不得回寫舊 `blocked` 決議** |
