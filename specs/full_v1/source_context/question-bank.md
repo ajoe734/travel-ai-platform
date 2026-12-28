@@ -2,16 +2,16 @@
 
 - 開發任務：
   - `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV`，Owner `Claude`，Reviewer `Codex2`（基準 `dev` `fbf1fc78671b928ec47a43bc12aa4d9c22d473d4`，已合併為 `#540`）。
-  - `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2`，Owner `Antigravity`，Reviewer `Claude`（基準 `origin/dev` `3d625232c1334d99f6c896541c11f76731c9d045`，接續 `#540`）。
-- 原卡：`FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`。原卡的交付、相依與外部驗收不變，接回位置見[第 9 節](#9-交回原卡)。
-- 程式：[question_bank.py](../../../services/source_context/question_bank.py)、[ragflow_sync.py](../../../services/source_context/ragflow_sync.py)、[ragflow_holdout.py](../../../scripts/ragflow_holdout.py)。
+  - `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2`，Owner `Antigravity`，Reviewer `Claude`（基準 `origin/dev` `3d625232c1334d99f6c896541c11f76731c9d045`，已合併為 `#541`）。
+  - `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`（母卡收口），Owner `Antigravity`，Reviewer `Codex2`（基準 `origin/dev` `8f7fbffade90bc0c053c2eb570c1b0ef26b586ca`，接續 `#538`、`#540`、`#541`）。
+- 程式：[services/onboarding/question_bank.py](../../../services/onboarding/question_bank.py)、[services/onboarding/service.py](../../../services/onboarding/service.py)、[question_bank.py](../../../services/source_context/question_bank.py)、[ragflow_sync.py](../../../services/source_context/ragflow_sync.py)、[ragflow_holdout.py](../../../scripts/ragflow_holdout.py)。
 - 正式驗收方案比較：[question-bank-acceptance-options.md](question-bank-acceptance-options.md)，待使用者決定。
 
 > **使用限制**：自動題庫的結果不得登錄為 `ragflow_measurements`，也不能代替人工標註。本卡只用合成來源、假引擎與假模型，沒有量測真實題目品質。
 
 ## 1. 流程
 
-1. `reconcile_document_index` 確認 `INDEXED` 並提交後，或 `withdraw_source_document` 提交後，先確認連線已恢復 `IDLE`，再呼叫選用的 `on_index_change`。`question_bank.index_change_hook` 是單一受控入口，將增量更新與自動量測串成同一流程。
+1. 正式來源管線由不可變派送器 `ragflow_sync.SourceIngestionDispatcher(index_change_coordinator=...)`（拒絕 `None` 或不可呼叫物件，不含任何全域可變 hook）統一派送 `reconcile_document_index`、`withdraw_source_document` 與 `replay_document_index_change`，一律強制注入 `index_change_coordinator` 並啟用 `require_index_change=True`；未配置時於交易與外部 I/O 之前即拋 `ValueError`（失敗封閉）。`reconcile_document_index` 確認 `INDEXED` 並提交後，或 `withdraw_source_document` 提交後，先確認連線已恢復 `IDLE`，再呼叫顯式注入的 `on_index_change`；`replay_document_index_change` 亦必須顯式提供 `on_index_change`（移除 `NO_COORDINATOR` 靜默回傳分支）。`question_bank.index_change_hook` 是單一受控入口，將增量更新與自動量測串成同一流程。
 2. 呼叫端建立 `index_change_hook` 時必須注入已授權的量測依賴：`observe`，或同時注入 `retrieval`（可為 `RegisteredRetrieval` 物件或依 `BankScope` 回傳檢索物件的工廠）與 `judge`（經由 `retrieval_observer` 串接）。`index_change_hook` 在建立時即驗證 `business`、`author != label`、量測依賴、`run_id` 以及 `source_kind`/`engine` 契約，並在出題前驗證 `retrieval` 的 `session`、`selected`（租戶範圍）、`service_id` 與 `language` 與目標 `BankScope` 一致。
 3. 執行時先確認 `MANAGER` 權限與 `ragflow_document_sync` 紀錄，再呼叫 `refresh_bank` 比對目前來源與上次凍結狀態。
 4. 平台依登記事實決定題型、主題與依據，出題者只寫問句；盲標者只收到問句與全部片段，獨立判定，兩者一致才計分。
@@ -158,15 +158,46 @@
 | `tests/db/full_v1_source_context/test_question_bank.py`（PostgreSQL 16，6 例） | hosted CI `db-repository-tests` | 本機未執行（無本機 PG / `psycopg`）；由 PR hosted CI 實跑並核對同候選 SHA |
 | 真實模型、真實 RAGFlow、onboarding 整體接線 | 外部／母卡範圍 | 未執行，由母卡 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 承接 |
 
-## 9. 交回原卡
+## 9. 導入接線與母卡完成狀態（`FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`）
 
-原卡 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 在 `FV1-ONBOARD-DYNAMIC-VERTICAL-20261226` 完成後接續：
+母卡已於基準 `origin/dev` `8f7fbffade90bc0c053c2eb570c1b0ef26b586ca`（`#538`、`#540`、`#541` 均已合併）完成全部 5 項接回工作：
 
-1. 把該卡的業態設定轉成第 3 節的格式，只傳入可由文件回答的主題。
-2. 在 onboarding 的 `reconcile_document_index` 與 `withdraw_source_document` 呼叫統一傳入 `on_index_change=index_change_hook(session, scope, business=..., read_text=..., author=..., label=..., retrieval=..., judge=..., run_id=...)`；`retrieval` 可直接注入已授權的 `RegisteredRetrieval` 或依 `BankScope` 回傳 `RegisteredRetrieval` 的工廠，無須另外手動呼叫 `measure_bank`。
-3. 提供 `read_text`，從已核准快照取出文字。片段要包含登記事實的摘錄，否則會列為 `FACT_NOT_IN_TEXT`。
-4. 注入已核准的模型：`QuestionAuthor` 出題，另一個模型的 `EvidenceJudge` 盲標與量測判定（建議與線上判定區隔）。
-5. 補導入流程的整體驗證與失敗重播接線（當 `index_change["retryable"]` 為 `true` 或 `index_change_error` 出現時重播即可補齊缺件，已完成項目不重送）。
+1. **業態設定轉換（`services/onboarding/question_bank.py`）**：`vertical_to_business` 與 `load_vertical_business` 將內建與動態自訂 `VerticalConfig` 轉成第 3 節的 `business` 格式，映射 `collection→collector`、`fulfillment→fulfiller`、`notification→notifier`、`faq→description`，並排除所有即時、交易與操作欄位（`LIVE`、`NEVER_DOCUMENT_FIELDS`、`TRANSACTION_FIELDS`、`OPERATIONS`）。多業態導入須明確指定 `vertical_key`；跨租戶或版本不一致立即拒絕。
+2. **受控導入組裝與正式不可變派送器（`SourceIngestionDispatcher`、`ManagedOnboardingRuntime`、`Onboarding`）**：
+   - `ragflow_sync` 移除所有全域可變 hook（`_DEFAULT_INDEX_CHANGE_COORDINATOR`、`configure_index_change_coordinator`、`get_index_change_coordinator`、`use_index_change_coordinator`），新增不可變派送器 `SourceIngestionDispatcher(index_change_coordinator=...)`（無 `services.onboarding` 或頂層 `psycopg` 匯入）。`reconcile_document_index` 與 `withdraw_source_document` 新增 `require_index_change: bool = False`（底層預設相容既有測試；`SourceIngestionDispatcher` 一律強制 `True` 且不允許覆寫或省略 `on_index_change`）；`replay_document_index_change` 一律強制要求 `on_index_change`，移除 `NO_COORDINATOR` 靜默分支。
+   - `OnboardingQuestionBank` 移除 `bind_source_pipeline()`，新增 `build_source_dispatcher()` 並於 `reconcile_source`／`withdraw_source` 強制傳入 `require_index_change=True`；支援多租戶 `retrieval_factory`／`observe_factory` 與 `vertical_resolver`，來源索引完成但尚未啟動導入時回報 `ONBOARDING_NOT_STARTED`（`retryable: true`）待導入後經 `replay_document_index_change` 補建。
+   - 新增不可變 `ManagedOnboardingRuntime(onboarding, question_bank, source_dispatcher)` 與 `compose_onboarding_runtime(...)`（拒絕未提供 `OnboardingQuestionBank`），強制核對三者實例一致。`Onboarding` 新增 `source_dispatcher` 參數與 `compose_managed(...)` classmethod（移除 `bind_source_pipeline()`），且 `change_with_question_bank(...)` 在呼叫 `self.change(...)` 之前即檢查 `question_bank` 與 `source_dispatcher`，避免未配置時靜默寫入導入狀態；未指定 `vertical_key`／`run_id` 時經 `dispatcher.replay_document_index_change` 刷新。
+3. **核准快照文字讀取（`ApprovedSnapshot`、`snapshot_text_reader`）**：強制核對 `tenant_id`、`source_id`、`revision`、`source_revision`、`source_hash`、`source_uri` 與 `content_bytes` SHA-256；支援 `html`、`table`、`text` 與預萃取格式（如 `pdf`）。缺快照回 `SOURCE_TEXT_UNAVAILABLE`（`retryable=true`），片段找不到登記事實則列 `FACT_NOT_IN_TEXT` 並轉為 `CONFIRM_REGISTERED` 問題。
+4. **獨立模型強制檢查**：建立 `OnboardingQuestionBank` 時即拒絕 `author == label`、相同 `.model`、`judge` 與 `author` 同模型或同物件，以及 `source_kind="auto_generated"` 作為觀測來源。
+5. **失敗重播與商家投影**：`needs_replay(result)` 辨識 `index_change_error` 或 `index_change.retryable`，`replay_source_change` 只補測缺件且不重送已完成項目（未完成索引者回 `NOT_ELIGIBLE`）。`Onboarding.question_bank_projection` 依當前權威業態設定呼叫 `merchant_projection(..., business=business)`；當動態業態升版而題庫未刷新時，投影回報 `status: "REFRESH_REQUIRED"`、`quality.status: "INCOMPLETE"` 且 `formal_acceptance` 固定為 `false`。
+
+### 母卡 §0.7 驗收證據表（基準 `origin/dev` `8f7fbffa`）
+
+- 修正前重現：`git archive 8f7fbffa` 匯出至唯讀暫存目錄，放入獨立測試 [test_question_bank_repro.py](../../../tests/full_v1/onboarding/test_question_bank_repro.py)（模組頂層不匯入任何新模組）並執行 `/tmp/dev63-venv/bin/python -m pytest -p no:cacheprovider -v tests/full_v1/onboarding/test_question_bank_repro.py`，退出碼 `1`（1 failed, 0 errors：`AssertionError: 修正前基線缺少 services.onboarding.question_bank 動態業態題庫接線模組`）。同一測試檔於本候選執行退出碼 `0`（1 passed）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. 來源核准並索引後自動產生題庫且附修正前失敗與修正後通過測試 | `services/onboarding/question_bank.py`（`OnboardingQuestionBank.reconcile_source`）、`services/onboarding/service.py`（`Onboarding.question_bank_projection`）；`tests/full_v1/onboarding/test_question_bank_repro.py`、`test_question_bank_integration.py`；PG `tests/db/full_v1_onboarding/test_question_bank_onboarding.py` | 基準 `8f7fbffa`：退出碼 `1`（缺 `services.onboarding.question_bank`）。修正後：退出碼 `0`，導入動態業態後索引完成即自動完成 `FREEZE → MEASURE_START → MEASURE_RESULT` 並投影 | Python 3.12.3 / pytest 8.3.4；`test_question_bank_repro.py` + `test_question_bank_integration.py`（10 passed，退出碼 `0`） | PG16 `test_question_bank_onboarding.py` 待 hosted CI `db-repository-tests` |
+| 2. 題目涵蓋可回答、無答案、衝突、撤回、惡意指令並附來源版本與依據 | `services/onboarding/question_bank.py`（`ApprovedSnapshot`、`snapshot_text_reader`、`vertical_to_business`）；`test_five_kinds_incremental_vertical_upgrade_and_holdout_gate`、`test_multilingual_ja_and_en_and_pdf_format`、`test_approved_snapshot_formats_and_tamper_rejection` | 覆蓋全五類、`zh-TW`/`ja`/`en` 及 `html`/`text`/`table`/`pdf`；每題附版本、雜湊與依據；即時欄位全數排除；篡改快照以 `PermissionError` 拒絕、缺快照回 `SOURCE_TEXT_UNAVAILABLE`、摘錄不符轉 `CONFIRM_REGISTERED` | 同上（10 passed，退出碼 `0`） | 本機為合成來源與假模型，非真實 PDF OCR / RAGFlow |
+| 3. 出題與標註獨立且不一致題目不計分並轉給商家的問題 | `OnboardingQuestionBank.__post_init__`、`question_bank.py`；`test_independent_models_and_formal_clients_with_disagreement` | 拒絕同物件與同 `.model`（含 `judge`）；正式 `QuestionAuthor` 與 `EvidenceJudge` 以不同假 Responses SDK client 驗證盲標隔離與不一致轉 `EXCLUDED` + 商家問題 | 同上（10 passed，退出碼 `0`） | 未呼叫真實付費模型 |
+| 4. 來源變更只更新受影響題目並重新量測（含動態業態升版與失敗重播） | `services/source_context/question_bank.py`（`merchant_projection(..., business=...)`）、`services/onboarding/question_bank.py`（`replay_source_change`、`needs_replay`、`withdraw_source`）；`test_five_kinds_incremental_vertical_upgrade_and_holdout_gate`、`test_failure_replay_hook_exception_channel_mismatch_and_non_idle`；PG `test_dynamic_vertical_onboarding_auto_question_bank_lifecycle_and_replay` | 撤回、改版與動態業態升版只重測受影響／新增主題；升版前投影回 `REFRESH_REQUIRED`；檢索失敗或 `index_change_error` 由 `needs_replay` 辨識，重播僅補缺件且無變動重播零檢索 | 同上（10 passed，退出碼 `0`） | PG16 回歸待 hosted CI `db-repository-tests` |
+| 5. 自動題庫獨立標示且不會被當成 `human_labeled` 或正式驗收證據 | `scripts/ragflow_holdout.py`（**未修改**）；`OnboardingQuestionBank.__post_init__` 拒絕 `observations.source_kind="auto_generated"`；`test_five_kinds_incremental_vertical_upgrade_and_holdout_gate` | `score_bank` 輸出 `source_kind="auto_generated"`、`live_acceptance_eligible=False`；`verify_travel_voice.check_holdout` 回 `invalid_holdout_source` 與 `invalid_holdout_gate`；投影 `quality.formal_acceptance` 恆為 `False` | `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v`（22 passed，退出碼 `0`） | 正式驗收門檻與比較頁未修改 |
+| 6. 跨租戶題庫與原文洩漏為零並有測試 | `snapshot_text_reader`、`load_vertical_business`、`OnboardingQuestionBank._prepare_source_hook`；`test_cross_tenant_isolation_and_zero_leakage`、`test_vertical_to_business_filters_live_fields_and_maps_builtins`；PG `test_dynamic_vertical_onboarding_question_bank_cross_tenant_rls_isolation` | 跨租戶快照、`VerticalConfig`、`retrieval`、`source_id` 與 `VIEWER` 角色皆以 `PermissionError` 拒絕；稽核紀錄與投影零原文、零對方識別、投影零 `gs://` | 單元與整合測試通過；PG16 跨租戶 RLS 測試本機 skipped（缺 PG），待 hosted CI `db-repository-tests` | 真實多租戶 RAGFlow 服務未測 |
+| 7. 正式驗收兩種做法比較頁完成且未修改驗收條件 | [question-bank-acceptance-options.md](question-bank-acceptance-options.md)（**未修改**） | 維持方案 A／B 比較頁供使用者決定，未更動 `scripts/ragflow_holdout.py` 或任何正式門檻 | 檔案未變動（`git diff` 零變更） | 待使用者決定方案 A 或 B |
+| 8. 同候選完成 CI 及獨立審查 | 本候選分支 `antigravity/fv1-onboard-auto-question-bank-20261226` | 交審時由 `CANDIDATE_SHA` 與 `CANDIDATE_BRANCH` 鎖定候選，交 `Codex2` 獨立審查並由 GitHub bus 追蹤同 SHA CI | 本機檢查全過（見下表）；PR 與 CI 狀態記於交接與 PR | Hosted CI（含 PG16 `db-repository-tests`）與 `Codex2` 獨審待執行 |
+
+### 母卡執行紀錄
+
+| 檢查 | 區分 | 結果 |
+| --- | --- | --- |
+| 修正前重現 `test_question_bank_repro.py`（基線 `8f7fbffa`） | 本機模擬 | 退出碼 `1`，1 failed, 0 errors（缺 `services.onboarding.question_bank`） |
+| 修正後 `test_question_bank_repro.py` + `test_question_bank_integration.py` | 本機模擬 | 退出碼 `0`，10 passed |
+| `/tmp/dev63-venv/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/onboarding tests/full_v1/source_context` | 本機模擬單元回歸 | 退出碼 `0`，398 passed, 17 warnings（37.15s） |
+| `/tmp/dev63-venv/bin/python -m pytest -p no:cacheprovider -q tests/db/full_v1_onboarding tests/db/full_v1_source_context -rs` | 本機收集（未連 PG） | 退出碼 `0`，84 skipped（缺 `ENG02_ADMIN_DATABASE_URL`/`DATABASE_URL`，不計通過；待 hosted CI `db-repository-tests` 實跑） |
+| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py' -v` | 本機模擬與正式 CLI | 退出碼 `0`，22 tests passed |
+| `python3 -m py_compile`（6 支新增／修改程式與測試檔） | 本機語法檢查 | 退出碼 `0` |
+| `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`python3 scripts/full_v1_inventory.py` | 本機靜態檢查 | 退出碼皆為 `0`（12 份原檔、1617 條文件連結、5 段 JS、`secret hygiene passed`、無未登錄外部 import） |
+| 真實模型、真實 RAGFlow、正式上線 | 外部／正式環境 | 未執行，依規定不使用付費服務或真實商家資料 |
 
 已知限制：
 
@@ -174,3 +205,24 @@
 - 盲標一次送出該範圍的全部片段，沒有分批。文件很多時可能超過模型上限，會列為缺口而不是截斷。
 - `scope_event` 不可刪除，因此撤回後問句仍會保留在稽核紀錄中，但不含原文。若需要到期清除，須另建資料表與遷移，這超出本卡的寫入範圍。
 - [ragflow-holdout.md](ragflow-holdout.md) 已於 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2` 同步列出 `auto_generated` 及其正式驗收排除規則。
+
+#### 母卡首輪退修（PR #549 `a592d9fa` → 續修候選）
+
+- 退修來源：`Codex2` 對候選 `a592d9fa315b9b550b9cbfd61486d8da1e9bea66` 提出的阻擋項 **F1**（acceptance 1/4）：僅有 opt-in `OnboardingQuestionBank.reconcile_source`/`withdraw_source` 包裝器，`ragflow_sync.reconcile_document_index` 與 `withdraw_source_document` 預設 `on_index_change=None` 時不會自動觸發 `FREEZE`/`MEASURE`，且 `Onboarding` 並未持有或呼叫 `OnboardingQuestionBank`。
+- 修正前重現：`git archive a592d9fa` 匯出至暫存目錄，放入新版 [test_question_bank_repro.py](../../../tests/full_v1/onboarding/test_question_bank_repro.py)（模組頂層不匯入任何新增 API）並執行 `/tmp/dev63-venv/bin/python -m pytest -p no:cacheprovider -v tests/full_v1/onboarding/test_question_bank_repro.py`，退出碼 `1`（`1 failed, 1 passed`：`AssertionError: 候選 a592d9fa 缺少 ragflow_sync 正式入口協作器設定與重播 API`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| F1［阻擋，驗收 1／4］正式來源管線預設入口未自動觸發題庫產生、撤回與重播；`Onboarding` 未持有協作器 | `services/source_context/ragflow_sync.py`（`configure_index_change_coordinator`、`get_index_change_coordinator`、`use_index_change_coordinator`、`replay_document_index_change`、`reconcile_document_index`、`withdraw_source_document`）；`services/onboarding/question_bank.py`（`load_vertical_business`、`OnboardingQuestionBank.handle_index_change`/`__call__`/`bind_source_pipeline`/`retrieval_factory`/`observe_factory`/`vertical_resolver`/`replay_source_change`）；`services/onboarding/service.py`（`Onboarding(..., question_bank=...)`、`bind_source_pipeline`、`reconcile_source_index`、`withdraw_source_index`、`replay_question_bank`、`change_with_question_bank`）；測試 `test_question_bank_repro.py::test_formal_source_pipeline_automatically_triggers_question_bank_without_wrapper`、`test_question_bank_integration.py::test_formal_ragflow_sync_coordinator_auto_generates_revises_withdraws_and_replays`、`test_formal_coordinator_multi_tenant_factories_and_onboarding_not_started_replay`、`tests/full_v1/source_context/test_question_bank.py::test_configured_index_change_coordinator_runs_on_formal_reconcile_withdraw_and_replay`；PG `tests/db/full_v1_onboarding/test_question_bank_onboarding.py::test_formal_ragflow_sync_coordinator_pg16_lifecycle_and_cross_tenant_isolation` | `a592d9fa` 重現退出碼 `1`（1 failed, 1 passed）。修正後未傳 `on_index_change` 呼叫 `sync.reconcile_document_index`／`withdraw_source_document`／`replay_document_index_change` 即於 TX2 提交且連線 `IDLE` 後自動完成 `FREEZE → MEASURE_START → MEASURE_RESULT`、改版／衝突／撤回增量重測、失敗僅補缺件及多租戶隔離（跨租戶靜態 `retrieval` 仍回 `PermissionError`；`ONBOARDING_NOT_STARTED` 可於導入後重播補建）；`Onboarding.change_with_question_bank` 於交易外自動刷新既有題庫 | Python 3.12.3 / pytest 8.3.4；`test_question_bank_repro.py` + `test_question_bank_integration.py` **13 passed**（1.29s，退出碼 `0`）；`tests/full_v1/onboarding` + `tests/full_v1/source_context` **402 passed**（37.30s，退出碼 `0`）；`test_ragflow_holdout.py` **22 passed**（退出碼 `0`）；`py_compile`、`validate_repository.py`（1618 條連結）、`check_secret_hygiene.py`、`full_v1_inventory.py` 皆退出碼 `0` | 本 VM 無 PostgreSQL 16：`tests/db/full_v1_onboarding` + `tests/db/full_v1_source_context` **85 skipped**（退出碼 `0`，不計通過），待 PR #549 hosted CI `db-repository-tests` 實跑；未執行真實模型、真實 RAGFlow 或正式上線；`scripts/ragflow_holdout.py` 與 `question-bank-acceptance-options.md` 未修改 |
+
+#### 母卡第 2 輪退修（PR #549 `762c1a50` → 續修候選）
+
+- 退修來源：`Codex2` 對候選 `762c1a5040654c23f8154624c3fa5da4104df58d` 的 F1 第 2 輪退修（阻擋 acceptance 1／4）：指出 `762c1a50` 仍仰賴全域可變 hook（`_DEFAULT_INDEX_CHANGE_COORDINATOR`）與測試 `with bind_source_pipeline()` context manager，未配置時靜默回傳無 `FREEZE`/`MEASURE`；修正邊界為以正式不可變派送器／受管組裝常駐持有並注入 `OnboardingQuestionBank`，且未配置時不得靜默成功。
+- 範圍說明：`services/application/__main__.py` 為離線開發 WSGI 入口（全檔未匯入或呼叫任何 `ragflow_sync` / `source_context` / 模型），不在本卡 `write_scopes` 且屬平行任務 `VOICE-E2E-TRAVEL-01-DEV-71` 範圍，因此本次依退修修正邊界（「讓正式 ingestion dispatcher 明確持有/注入」）於本卡授權 `write_scopes` 內完成不可變 `SourceIngestionDispatcher` 與 `ManagedOnboardingRuntime` 常駐組裝及失敗封閉，未越界修改 `services/application/`。
+- 修正前重現（唯讀 `/tmp` 解壓，未動活躍工作樹）：
+  - `git archive 762c1a50` 放入新版 [test_question_bank_repro.py](../../../tests/full_v1/onboarding/test_question_bank_repro.py) 執行 `/tmp/dev63-venv/bin/python -m pytest -p no:cacheprovider -v tests/full_v1/onboarding/test_question_bank_repro.py`：退出碼 `1`（`1 failed, 1 passed`：`AssertionError: 候選 762c1a50 缺少不可變正式派送器 ragflow_sync.SourceIngestionDispatcher`）。
+  - `git archive 8f7fbffa` 同命令執行：退出碼 `1`（`2 failed`：缺 `services.onboarding.question_bank` 與 `ragflow_sync.SourceIngestionDispatcher`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| F1 第 2 輪［阻擋，驗收 1／4］移除全域可變 hook 與暫時 context manager，改以不可變正式派送器與受管組裝常駐注入並對未配置失敗封閉 | `services/source_context/ragflow_sync.py`（刪除全域 hook 與 `use_index_change_coordinator`；新增 `_validate_index_change_hook`、`require_index_change` 參數、`SourceIngestionDispatcher`；`replay_document_index_change` 移除 `NO_COORDINATOR` 靜默分支並強制要求 `on_index_change`）；`services/onboarding/question_bank.py`（刪除 `bind_source_pipeline`；新增 `build_source_dispatcher`、`ManagedOnboardingRuntime`、`compose_onboarding_runtime`；`reconcile_source`／`withdraw_source` 帶 `require_index_change=True`）；`services/onboarding/service.py`（刪除 `bind_source_pipeline`；新增 `source_dispatcher` 驗證、`compose_managed`、`change_with_question_bank` 寫入前失敗封閉）；測試 `test_question_bank_repro.py::test_formal_managed_composition_permanently_wires_question_bank_and_rejects_unconfigured`、`test_question_bank_integration.py`、`tests/full_v1/source_context/test_question_bank.py::test_source_ingestion_dispatcher_permanently_wires_reconcile_withdraw_replay_and_fails_closed`；PG `tests/db/full_v1_onboarding/test_question_bank_onboarding.py::test_formal_ragflow_sync_coordinator_pg16_lifecycle_and_cross_tenant_isolation` | `762c1a50` 重現退出碼 `1`（1 failed, 1 passed）；`8f7fbffa` 退出碼 `1`（2 failed）。修正後全 repo `services/` 無任何全域可變 hook 殘留；未配置 `SourceIngestionDispatcher`、`compose_onboarding_runtime`、`Onboarding.compose_managed`、`reconcile/withdraw(require_index_change=True)`、`replay_document_index_change` 與 `change_with_question_bank` 皆於 DB 寫入與外部 I/O 前拋 `ValueError`；以 `compose_onboarding_runtime` 常駐派送直接完成 `INDEXED → FREEZE → MEASURE_START → MEASURE_RESULT`、`replay → UNCHANGED`、`withdraw → WITHDRAW_PENDING + MEASURED`、動態業態升版刷新與跨租戶隔離 | Python 3.12.3 / pytest 8.3.4；定向 3 檔 **72 passed**（2.82s，退出碼 `0`）；`tests/full_v1/onboarding` + `tests/full_v1/source_context` **402 passed, 17 warnings**（36.42s，退出碼 `0`）；`test_ragflow_holdout.py` **22 passed**（4.812s，退出碼 `0`）；`py_compile`、`validate_repository.py`、`check_secret_hygiene.py`、`full_v1_inventory.py` 皆退出碼 `0` | 本 VM 無 PostgreSQL 16：`tests/db/full_v1_onboarding` + `tests/db/full_v1_source_context` **85 skipped**（退出碼 `0`，不計通過），待 PR #549 hosted CI `db-repository-tests` 實跑；未觸及 `services/application/`、`scripts/ragflow_holdout.py` 與 `question-bank-acceptance-options.md`；未執行真實模型、真實 RAGFlow 或正式上線 |

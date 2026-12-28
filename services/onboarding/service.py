@@ -938,11 +938,217 @@ def _view(ctx, progress, data, connectors, authority):
 
 
 class Onboarding:
-    def __init__(self, connectors, authority=None, *, vertical_drafter=None, source_resolver=None):
+    def __init__(
+        self,
+        connectors,
+        authority=None,
+        *,
+        vertical_drafter=None,
+        source_resolver=None,
+        question_bank=None,
+        source_dispatcher=None,
+    ):
+        from services.source_context.ragflow_sync import SourceIngestionDispatcher
+        from .question_bank import OnboardingQuestionBank
+
+        if question_bank is not None and not isinstance(question_bank, OnboardingQuestionBank):
+            raise ValueError("question_bank 必須為 OnboardingQuestionBank 實例")
+        if source_dispatcher is not None:
+            if not isinstance(source_dispatcher, SourceIngestionDispatcher):
+                raise ValueError("source_dispatcher 必須為 SourceIngestionDispatcher 實例")
+            if question_bank is None:
+                raise ValueError("設定 source_dispatcher 時必須同時提供 question_bank")
+            if source_dispatcher.index_change_coordinator is not question_bank:
+                raise ValueError("source_dispatcher 必須綁定至同一 OnboardingQuestionBank")
+            resolved_dispatcher = source_dispatcher
+        elif question_bank is not None:
+            resolved_dispatcher = question_bank.build_source_dispatcher()
+        else:
+            resolved_dispatcher = None
         self.connectors = connectors
         self.authority = authority
         self.vertical_drafter = vertical_drafter
         self.source_resolver = source_resolver
+        self.question_bank = question_bank
+        self.source_dispatcher = resolved_dispatcher
+
+    @classmethod
+    def compose_managed(
+        cls,
+        connectors,
+        *,
+        question_bank,
+        authority=None,
+        vertical_drafter=None,
+        source_resolver=None,
+    ):
+        """建立常駐綁定 ``OnboardingQuestionBank`` 與 ``SourceIngestionDispatcher`` 的受管 ``Onboarding``。"""
+        from .question_bank import compose_onboarding_runtime
+
+        runtime = compose_onboarding_runtime(
+            connectors=connectors,
+            question_bank=question_bank,
+            authority=authority,
+            vertical_drafter=vertical_drafter,
+            source_resolver=source_resolver,
+        )
+        return runtime.onboarding
+
+    def _require_question_bank(self):
+        if self.question_bank is None:
+            raise ValueError("尚未設定 question_bank")
+        return self.question_bank
+
+    def _require_source_dispatcher(self):
+        if self.source_dispatcher is None:
+            raise ValueError("尚未設定 source_dispatcher")
+        return self.source_dispatcher
+
+    def reconcile_source_index(
+        self,
+        session,
+        scope,
+        *,
+        channel,
+        source_id,
+        revision,
+        ingestion_connector,
+        vertical_key=None,
+        now=None,
+        run_id=None,
+    ):
+        return self._require_question_bank().reconcile_source(
+            session,
+            scope,
+            channel=channel,
+            source_id=source_id,
+            revision=revision,
+            ingestion_connector=ingestion_connector,
+            vertical_key=vertical_key,
+            now=now,
+            run_id=run_id,
+        )
+
+    def withdraw_source_index(
+        self,
+        session,
+        scope,
+        *,
+        channel,
+        source_id,
+        revision,
+        purpose,
+        reason,
+        ingestion_connector,
+        vertical_key=None,
+        withdraw_governance=True,
+        run_id=None,
+    ):
+        return self._require_question_bank().withdraw_source(
+            session,
+            scope,
+            channel=channel,
+            source_id=source_id,
+            revision=revision,
+            purpose=purpose,
+            reason=reason,
+            ingestion_connector=ingestion_connector,
+            vertical_key=vertical_key,
+            withdraw_governance=withdraw_governance,
+            run_id=run_id,
+        )
+
+    def replay_question_bank(
+        self,
+        session,
+        scope,
+        *,
+        channel,
+        source_id,
+        revision,
+        vertical_key=None,
+        run_id=None,
+    ):
+        return self._require_question_bank().replay_source_change(
+            session,
+            scope,
+            channel=channel,
+            source_id=source_id,
+            revision=revision,
+            vertical_key=vertical_key,
+            run_id=run_id,
+        )
+
+    def change_with_question_bank(
+        self,
+        session,
+        scope,
+        channel,
+        expected_revision,
+        action,
+        *,
+        vertical_key=None,
+        run_id=None,
+        **args,
+    ):
+        """在交易內完成導入命令，於交易外自動刷新該渠道既有題庫。"""
+        from services.source_context import ragflow_sync as sync
+
+        question_bank = self._require_question_bank()
+        dispatcher = self._require_source_dispatcher()
+        sync._require_session_command(session)
+        sync._assert_session_connection_idle(session)
+        with session.command(scope) as ctx:
+            result = self.change(ctx, channel, expected_revision, action, **args)
+        sync._assert_session_connection_idle(session)
+        if action not in (
+            "START", "SOURCE", "CONFIRM_VERTICAL", "SYNC_VERTICAL",
+        ):
+            return result
+        targets = []
+        seen_scopes = set()
+        with session.command(scope) as ctx:
+            ctx.require("MANAGER")
+            rows = ctx.conn.execute(
+                """SELECT source_id, revision, service_id, language, purpose, visibility
+                   FROM ragflow_document_sync
+                   WHERE tenant_id = %s AND channel = %s
+                     AND (index_state IN ('INDEXED', 'WITHDRAW_PENDING', 'DELETED')
+                          OR revoked_at IS NOT NULL)
+                   ORDER BY revision DESC, source_id ASC""",
+                (ctx.tenant, channel),
+            ).fetchall()
+            for row_source_id, row_revision, service_id, language, purpose, visibility in rows:
+                scope_key = (service_id, language, purpose, visibility)
+                if scope_key in seen_scopes:
+                    continue
+                seen_scopes.add(scope_key)
+                targets.append((str(row_source_id), int(row_revision)))
+        sync._assert_session_connection_idle(session)
+        if vertical_key is None and run_id is None:
+            refreshes = [
+                dispatcher.replay_document_index_change(
+                    session,
+                    scope,
+                    source_id=sid,
+                    revision=rev,
+                )
+                for sid, rev in targets
+            ]
+        else:
+            refreshes = [
+                question_bank.replay_source_change(
+                    session,
+                    scope,
+                    channel=channel,
+                    source_id=sid,
+                    revision=rev,
+                    vertical_key=vertical_key,
+                    run_id=run_id,
+                )
+                for sid, rev in targets
+            ]
+        return {**result, "question_bank_refresh": refreshes}
 
     def export_platform_promotion_proposal(self, ctx, channel, vertical_key):
         revision, progress, _ = _load(ctx, channel)
@@ -952,6 +1158,49 @@ class Onboarding:
         if config is None:
             raise ValueError("找不到指定的自訂業態設定")
         return build_platform_promotion_proposal(config)
+
+    def question_bank_projection(
+        self,
+        ctx,
+        channel,
+        *,
+        service_id,
+        language,
+        vertical_key=None,
+        purpose="POLICY",
+        visibility="traveler_visible",
+        thresholds=None,
+        telemetry=None,
+        instance_id=None,
+        clock=None,
+        topic_labels=None,
+    ):
+        from connectors.ragflow import SUPPORTED_CHANNELS
+        from services.source_context import question_bank as qb
+        from .question_bank import load_vertical_business
+
+        if not isinstance(channel, str) or channel not in SUPPORTED_CHANNELS:
+            raise ValueError(f"不支援的檢索渠道：{channel}")
+        _text(service_id, language)
+        business = load_vertical_business(
+            ctx, channel=channel, vertical_key=vertical_key, topic_labels=topic_labels
+        )
+        bank_scope = qb.BankScope(
+            channel=channel,
+            service_id=service_id,
+            language=language,
+            purpose=purpose,
+            visibility=visibility,
+        )
+        return qb.merchant_projection(
+            ctx,
+            bank_scope,
+            thresholds=thresholds,
+            telemetry=telemetry,
+            instance_id=instance_id,
+            clock=clock,
+            business=business,
+        )
 
     def resume(self, ctx, channel):
         revision, progress, data = _load(ctx, channel)

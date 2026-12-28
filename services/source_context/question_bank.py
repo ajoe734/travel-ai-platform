@@ -806,11 +806,13 @@ def _merchant_question(item, label):
     return "CONFIRM_CONTENT", f"資料對「{question}」的說明不夠明確，請確認或補充正式內容。"
 
 
-def merchant_projection(ctx, bank_scope, *, thresholds=None, telemetry=None, instance_id=None, clock=None):
+def merchant_projection(ctx, bank_scope, *, thresholds=None, telemetry=None, instance_id=None, clock=None, business=None):
     """商家看到的結果：可以回答哪些、缺哪些資料、哪些互相矛盾、需要確認什麼。
 
-    不含來源原文、檔案位置、雜湊與模型名稱。來源已變動而題庫尚未更新時，受影響的題目不宣稱可以回答。
+    不含來源原文、檔案位置、雜湊與模型名稱。來源已變動或業態設定已更新而題庫尚未刷新時，
+    受影響的題目不宣稱可以回答。
     """
+    expected_business = _business(business) if business is not None else None
     bank, sources, _, withdrawn = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
     result = dict(schema_version=SCHEMA_VERSION, tenant_id=bank.tenant_id, status="NOT_GENERATED", can_answer=[],
                   unreliable=[], not_measured=[], missing=[], conflicts=[], questions=[],
@@ -818,7 +820,11 @@ def merchant_projection(ctx, bank_scope, *, thresholds=None, telemetry=None, ins
     if not bank.frozen_seq:
         return result
     labels = {t["key"]: t["label"] for t in bank.business["topics"]}
-    fresh = not withdrawn and _same_sources(bank.sources, sources)
+    fresh = (
+        not withdrawn
+        and _same_sources(bank.sources, sources)
+        and (expected_business is None or bank.business == expected_business)
+    )
     suspended = _suspended(sources)
     live = {_token(k, s): s["topics"] for k, s in sources.items() if s["state"] == "ACTIVE"}
 
