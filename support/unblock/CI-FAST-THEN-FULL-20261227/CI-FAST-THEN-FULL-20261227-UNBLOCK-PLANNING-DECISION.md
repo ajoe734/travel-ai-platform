@@ -3,8 +3,9 @@
 - **日期**：`2026-12-28`
 - **任務**：`CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION`
 - **原決議（`e2d8a470`）**：Owner `Antigravity`｜Reviewer `Codex2`（`Codex2` 於 `2026-12-27T23:26:59Z` 核准 `e2d8a470729fe2b6ef594742115f37b607548634`，僅適用於該版本）
-- **前輪修訂（`bbcc33d0`，2026-12-29）**：Owner `Claude`｜Reviewer `Codex`，沿 [PR #590](https://github.com/ajoe734/travel-ai-platform/pull/590) 原分支續作。底稿為 Supervisor 工作樹（基準 `8817d0f51423e85b2d7dee305d22cb49b625bc70`）內未提交的同名檔，blob `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`，已於 `bbcc33d0` 提交；本輪已核實無未交接修改（§3.7）。`Codex2` 對 `e2d8a470` 的核准不適用於修訂後版本。
-- **本輪接回修訂（2026-12-29）**：Owner `Antigravity`｜Reviewer `Codex`，快轉接回 `bbcc33d0d4d89d37709dd0df85f180f9c1617b24` 後正常合併 `origin/dev`（`62d8426d3dc2ac636beb1a14bedaccf10299483e`），保留 `Claude` 增量、`e2d8a470` 歷史簽核與 `52187832067/1`、`52380453490/1` 失敗歷史。
+- **前輪修訂（`bbcc33d0`，2026-12-29）**：Owner `Claude`｜Reviewer `Codex`，沿 [PR #590](https://github.com/ajoe734/travel-ai-platform/pull/590) 原分支續作。須區分「Supervisor 修訂底稿」與「`Claude` 提交」：Supervisor 工作樹 `~/.local/state/development-supervisor/work`（基準 `8817d0f51423e85b2d7dee305d22cb49b625bc70`）內未提交同名檔之 `git hash-object` 為 `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`（依 `~/.local/state/development-supervisor/history.jsonl` `2026-12-28T02:24:01Z`／`ts: 1798424641`／invocation `96854052778a436484cdf4204915fc4c`，由 `provider=codex`、`model=gpt-6.3-astra` 直接修訂交付順序與驗收表，並見 `2026-12-28T02:29:14Z` Supervisor `note`）；而 `git rev-parse bbcc33d0:support/unblock/CI-FAST-THEN-FULL-20261227/CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION.md` 為 `7a16bd68ad86b32d73678ebcf2f762e98355b4e5`，逐段比對係經 `Claude` 改寫後承接，**並非**原 blob `2f9a3d33...` 原樣提交，亦不得將該底稿歸為 `Claude`（詳見 §3.7）。`Codex2` 對 `e2d8a470` 的核准不適用於修訂後版本。
+- **接回修訂（`43a7eb5f`，2026-12-29）**：Owner `Antigravity`｜Reviewer `Codex`，快轉接回 `bbcc33d0d4d89d37709dd0df85f180f9c1617b24` 後正常合併 `origin/dev`（`62d8426d3dc2ac636beb1a14bedaccf10299483e`），保留 `Claude` 增量、`e2d8a470` 歷史簽核與 `52187832067/1`、`52380453490/1` 失敗歷史。
+- **本輪首輪退修補齊（2026-12-29）**：Owner `Antigravity` 沿原分支補齊 `Codex` 對 `43a7eb5fcad97dec8e68b31b0ad09ee24ece0195`（generation `673a2aa91af84327bc12b0f54e70e557`）的首輪退修兩項（母卡防回寫整合前處置與底稿歸屬／獨立審查資格說明）；該輪 `Codex` 因 `provider=codex` 曾直接參與未提交底稿，未作獨立核准。保留既有全部提交、`e2d8a470` 舊核准與兩次失敗歷史。
 - **核對基線 `origin/dev`**：`62d8426d3dc2ac636beb1a14bedaccf10299483e`（已合併 PR #586；原核對基線為 `7c4303f98e0927f2c5c78de315c23c4196b2bc0a`）
 - **現役派工器 release**：`orchestrator-62d8426d3dc2ac636beb1a14bedaccf10299483e`（PID `3261866`，`~/.local/state/development-supervisor/runtime-release.json` 顯示 `loaded: "62d8426d3dc2ac636beb1a14bedaccf10299483e"`、`advancing: true`、`tasks.DEV-FIX-9ED733FCA047F00E.included: true`；舊版為 `orchestrator-54087340`／PID `2848141`）
 - **父卡**：`CI-FAST-THEN-FULL-20261227`（Owner `Codex2`、Reviewer `Antigravity`、[PR #577](https://github.com/ajoe734/travel-ai-platform/pull/577)，head `8856ec099fb550c166287fc7579218c9baa8e925`；2026-12-29 即時核對為 `status: blocked`、`waiting_for: Codex2`、`last_update: 2026-12-27T23:09:59Z`，詳見 §3.7）
@@ -40,7 +41,7 @@
    - 原 #589「必須先合併 #577」的循環順序已失效，不再適用。
    - 原 `bbcc33d0`「#586 尚未合併、派工器仍待換版」已完成，更新為目前既成事實（§3.5、§4）。
 3. **保留 #577 的完整驗收義務**：#586 合併並換版僅解除前置死鎖，不免除 #577 自身對新候選 SHA 的驗收責任——仍須實際通過**完整檢查**（核准後單次 `ci-full` 觸發且所有必要工作 `SUCCESS`）、**舊版完整檢查取消**（`cancel-stale-full` 精確取消同 workflow／同 PR／不同 head 的 `pr-full`）與**推送／PR 去重**。
-4. **母卡防回寫保護**：本卡不跨卡改寫父卡的相依、範圍或驗收項目；結案前須比對父卡最新 `status`、`waiting_for`、`next` 與本卡 `resolved_parent_*` 欄位。**若母卡已復工，不得回寫舊 `blocked` 決議**；即便目前仍為 `blocked`，亦不得覆寫為過期的 `54087340`／`IN_PROGRESS` 舊 `resolved_parent_next` 敘述。
+4. **母卡防回寫風險與整合前必要處置**：本卡 owner 不跨卡改寫父卡狀態、相依、範圍或驗收項目，亦不修改派工器。即時重讀顯示母卡 `CI-FAST-THEN-FULL-20261227` 仍為 `status: blocked`、`waiting_for: Codex2`（`last_update: 2026-12-27T23:09:59Z`），與本卡保存之 `resolved_parent_*` 三欄逐字相同，**恰好保留了過期阻塞指示**（含 `Active 54087340`、`52183484069 remains IN_PROGRESS`）。因現役 `github_bus.py:3339–3369` 的 `reconcile-candidate` 未提供 `PARENT_NEXT`／`PARENT_STATUS`／`PARENT_WAITING_FOR`，若未先處置即合併，將觸發 `transition_after_merge → apply_unblock_parent_resolution`（`bin/ai_status.py:753–775, 1313–1346`），回寫舊 `blocked` 決議並新增一筆 `open` blocker（記憶體驗證見 §3.7）。因此 **PR #590 整合前，須由 Supervisor 經原生流程核實兩卡並更新本卡 `resolved_parent_next`（及對應欄位）或以新證據正式恢復母卡**，且附重讀結果。若另有真實阻塞須寫明真實條件；**若母卡已復工，不得回寫**。
 
 ## 2. 設計方案取捨（為何保留 `run-name` 並於派工器修正）
 
@@ -82,8 +83,8 @@
 
 補齊父卡 `next` 於 `2026-12-27T23:05Z` 仍記錄為 `IN_PROGRESS` 後的終態：
 
-- **`Repository validation` run `52183484069`**（`event: "pull_request"`，**PR 合併結果**，非直接檢出 head；`PR head SHA: 8856ec099fb550c166287fc7579218c9baa8e925`；`實際檢出 SHA: 5e7bb1cdd922ace7174267b9efc30b68a84ac99d`，來源 job `161368421552` 日誌 `Show event, checked-out SHA and PR head SHA`）：
-  - 已於 `2026-12-27T23:06:58Z` 完成（`status: COMPLETED`、`conclusion: SUCCESS`）。
+- **`Repository validation` run `52183484069` attempt 2（`52183484069/2`）**（`event: "pull_request"`，**PR 合併結果**，非直接檢出 head；`PR head SHA: 8856ec099fb550c166287fc7579218c9baa8e925`；`實際檢出 SHA: 5e7bb1cdd922ace7174267b9efc30b68a84ac99d`，來源 job `161368421552` 日誌 `Show event, checked-out SHA and PR head SHA`；attempt 1 已先取消）：
+  - 已於 `2026-12-27T23:06:59Z` 完成（`status: COMPLETED`、`conclusion: SUCCESS`，`name`/`displayTitle: "pr-fast 8856ec099fb550c166287fc7579218c9baa8e925"`）。
   - Jobs：`cancel-stale-full` `SUCCESS`、`validate-fast` `SUCCESS`、`db-migration-lifecycle` `SKIPPED`、`db-repository-tests` `SKIPPED`。
 - **`Workbench browser` run `52183484056`**（`event: "pull_request"`，**PR 合併結果**；`PR head SHA: 8856ec099fb550c166287fc7579218c9baa8e925`；`cancel-stale-full` job `161366207261` 未執行 checkout 故無實際檢出 SHA）：
   - 已於 `2026-12-27T22:48:33Z` 完成（`status: COMPLETED`、`conclusion: SUCCESS`）。
@@ -125,17 +126,26 @@
 2. **`bbcc33d0`（`52380453490/1`，#586 合併前觸發之失敗歷史）**：
    - [run 52380453490](https://github.com/ajoe734/travel-ai-platform/actions/runs/52380453490) attempt 1（`2026-12-28T20:35:50Z`–`20:52:28Z`，早於 #586 合併時間 `20:46:17Z`）為 `event: pull_request` **PR 合併結果**，`PR head SHA: bbcc33d0d4d89d37709dd0df85f180f9c1617b24`，`實際檢出 SHA: 9a31a5930024fd833248f85794d2914e37190cf8`（`Merge bbcc33d0... into 7c4303f9...`）。
    - Jobs：`db-migration-lifecycle`（job `162019326299`）`SUCCESS`、`db-repository-tests`（job `162019326350`）`SUCCESS`、`validate`（job `162019325613`）`FAILURE`（`3 failed, 8620 passed, 1449 warnings`，失敗同為上述三例）。
-3. **結論**：兩次失敗皆源自合併當時 `dev` 基線 `7c4303f9` 未含 #586。本輪已正常合併 `origin/dev`（`62d8426d`），不改寫或覆蓋上述失敗歷史；新候選 SHA 的 hosted 完整 CI 待交審核准後重新收證。
+3. **`43a7eb5f`（PR #590 首輪退修紀錄，generation `673a2aa91af84327bc12b0f54e70e557`）**：
+   - `Codex` 於首輪審查退修 `43a7eb5fcad97dec8e68b31b0ad09ee24ece0195`，列明兩項缺失：(1) 母卡三欄相同恰好保留失效阻塞，未覆寫環境時合併會回寫舊 `next` 並新增 `open` blocker；(2) 底稿 `2f9a3d33...` 實為 Supervisor 工作樹中 `provider=codex` 修訂底稿，`bbcc33d0`（`7a16bd68...`）係經 `Claude` 改寫承接，且原生獨立性檢查未涵蓋該未提交底稿，故 `Codex` 不作獨立核准。
+   - 同版 hosted `Repository validation` run `52392335659/1` 在退修當下仍為 `in_progress`，未據此退修，亦不計為通過。
+4. **結論**：前兩次 CI 失敗皆源自合併當時 `dev` 基線 `7c4303f9` 未含 #586。本分支已於 `2611823b` 正常合併 `origin/dev`（`62d8426d`），不改寫或覆蓋 `e2d8a470` 舊核准與上述兩次失敗歷史；本輪新候選 SHA 的 hosted 完整 CI 與異家獨立審查待交審後重新收證。
 
-### 3.7 未交接修改核實與母卡即時狀態比對（2026-12-29）
+### 3.7 底稿歸屬、獨審資格與母卡即時狀態／回寫驗證（2026-12-29）
 
-- **未交接修改核實**：接回 `bbcc33d0` 前已確認：
-  - 本任務 worktree 乾淨、無未提交修改。
-  - Canonical root 與 `orchestrator-8817d0f5`、`orchestrator-62d8426d`、`orchestrator-54087340` 均不存在未提交或未交接的 `CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION.md`；`Claude` 底稿（blob `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`）已包含在 `bbcc33d0`。
-- **母卡即時狀態核對**（使用現役 `orchestrator-62d8426d` 之 `ai-status.sh show`）：
-  - `CI-FAST-THEN-FULL-20261227`：`status: "blocked"`、`waiting_for: "Codex2"`、`last_update: "2026-12-27T23:09:59Z"`。
-  - 與本卡保存之 `resolved_parent_status`（`"blocked"`）、`resolved_parent_waiting_for`（`"Codex2"`）、`resolved_parent_next` 逐字一致，本卡未改寫父卡。
-  - **防回寫義務**：結案前必須再比對一次母卡最新狀態；**若屆時母卡已復工，不得回寫舊 `blocked` 決議**。且母卡 `next` 原文含過期之 `Active 54087340` 與 `52183484069 remains IN_PROGRESS` 敘述，復工或解阻時不得沿用舊敘述覆蓋現況。
+- **底稿歸屬與提交差異核實（區分 Supervisor 底稿與 `Claude` 提交）**：
+  - 本任務 worktree 乾淨、無未提交修改；`origin/antigravity/ci-fast-then-full-20261227-unblock-planning-decision` 與 PR #590 head 均為 `43a7eb5fcad97dec8e68b31b0ad09ee24ece0195`。
+  - **Supervisor 修訂底稿（未提交）**：位於 `~/.local/state/development-supervisor/work/support/unblock/CI-FAST-THEN-FULL-20261227/CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION.md`（該工作樹 HEAD `8817d0f51423e85b2d7dee305d22cb49b625bc70`），`git hash-object` 為 `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`。
+  - **底稿編修參與紀錄**：`~/.local/state/development-supervisor/history.jsonl`（L2632，`2026-12-28T02:24:01Z`，`ts: 1798424641`，invocation `96854052778a436484cdf4204915fc4c`）記錄 `provider: "codex"`、`model: "gpt-6.3-astra"` 直接修訂本決議的交付順序與驗收表（`actions.CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION.reason`）；另見 `ai-activity-log.jsonl`（L20120，`2026-12-28T02:29:14Z`）之 Supervisor `note`（要求自專用工作區取回草稿、核對參與紀錄並由未參與者異家獨審）。
+  - **`Claude` 提交（`bbcc33d0`）**：`git rev-parse bbcc33d0:support/unblock/CI-FAST-THEN-FULL-20261227/CI-FAST-THEN-FULL-20261227-UNBLOCK-PLANNING-DECISION.md` 為 `7a16bd68ad86b32d73678ebcf2f762e98355b4e5`。逐段 `diff -u` 比對底稿與 `bbcc33d0` 可確認係經 `Claude` 改寫後承接，**並非**原 blob `2f9a3d33...` 原樣提交，亦不得將該底稿歸為 `Claude`。
+  - **原生獨立審查資格限制**：對已交審候選執行現役 `ai_status.reviewer_eligible` 與 `control_plane/infra/review_source.py` `_source_independent` 時，`Codex` 會因 Git 範圍（`refs/remotes/origin/dev..<sha>`）未涵蓋上述未提交底稿而為 `True`（註：本輪退修回 `in_progress` 後尚未重掛 `candidate_review_handoff`，實測 `reviewer_eligible=True`、`_source_independent=None`；交審重掛時原生只掃 Git commit 範圍，仍看不到該未提交底稿）。因此 `Codex` **不作獨立核准**；須由 Supervisor 核對底稿參與紀錄，並安排**未參與底稿且符合原生資格的異家審查者**。
+- **母卡即時狀態重讀與記憶體回寫驗證**（使用現役 `orchestrator-62d8426d` 之 `ai-status.sh show` 與 `bin/ai_status.py`）：
+  - `CI-FAST-THEN-FULL-20261227`：`status: "blocked"`、`waiting_for: "Codex2"`、`last_update: "2026-12-27T23:09:59Z"`，`next` 仍含 `Active 54087340` 與 `52183484069 remains IN_PROGRESS`。
+  - 本卡保存之 `resolved_parent_status`（`"blocked"`）、`resolved_parent_waiting_for`（`"Codex2"`）、`resolved_parent_next` 與母卡目前三欄逐字相等，**恰好保留了失效的阻塞指示**（本卡未改寫父卡）。
+  - **記憶體驗證 `bin/ai_status.py:1260–1296` `unblock_parent_resolution_fields(state, task, message)`（未覆寫 `PARENT_*` 環境變數）**：
+    - 傳入現役 `blocked` 母卡：回傳 `resume_status="blocked"`、`parent_waiting_for="Codex2"` 與仍含 `Active 54087340`、`52183484069 remains IN_PROGRESS` 的舊 `parent_message`。因 `github_bus.py:3339–3369` 的 `reconcile-candidate` 未提供 `PARENT_NEXT`／`PARENT_STATUS`／`PARENT_WAITING_FOR`，合併時 `transition_after_merge → apply_unblock_parent_resolution`（`bin/ai_status.py:753–775, 1313–1346`）會將該舊 `blocked` 決議回寫母卡並新增一筆 `open` blocker。
+    - 傳入模擬 `in_progress` 母卡（對照組，未覆寫環境變數）：回傳 `None`（不回寫）。
+  - **整合前必備處置**：PR #590 整合前，須由 Supervisor 經原生流程核實並更新本卡 `resolved_parent_next`（及對應欄位）或以新證據正式恢復母卡，並附兩卡重讀結果。若仍有其他真實阻塞則寫明真實條件；**若母卡已復工，不得回寫**。
 
 ## 4. 交付與接回順序
 
@@ -143,19 +153,30 @@
 | --- | --- | --- | --- | --- |
 | 1 | **已完成** | #586 Reviewer 與派工器 | 對 `bae932c2` 獨立審查並合併（含選案三項斷言修正） | 已合併為 `62d8426d3dc2ac636beb1a14bedaccf10299483e`（`2026-12-28T20:46:17Z`）；`dev` push run `52382220783/1` 全 `SUCCESS` |
 | 2 | **已完成** | Supervisor | 依原生流程換版現役派工器 | `runtime-release.json` `loaded: "62d8426d..."`、單一行程 PID `3261866`、`advancing: true`、`DEV-FIX-9ED733FCA047F00E.included: true` |
-| 3 | **進行中（本輪交審）** | 本卡 Owner（`Antigravity`）與 Reviewer（`Codex`） | #590 接回 `bbcc33d0`、正常合併 `origin/dev`（`62d8426d`）、僅更新本決議文件並重跑檢查後交審 | 新 SHA 取得 `Codex` 獨立審查與同版完整 CI |
-| 4 | **前置已滿足，待母卡復工** | #577 Owner（`Codex2`）與 Reviewer（`Antigravity`） | 在 `codex2/ci-fast-then-full-20261227` 正常合併 `origin/dev`（`62d8426d`），差異縮減為四檔，更新證據表後重新交審 | 新 SHA 必須保留並實證三項驗收義務：**實際完整檢查**、**舊版完整檢查取消（`cancel-stale-full`）**、**推送／PR 去重** |
+| 3 | **進行中（本輪補齊交審）** | 本卡 Owner（`Antigravity`）與 Supervisor 安排之審查者 | #590 沿原分支僅更新本決議文件，補齊母卡防回寫整合前處置與底稿歸屬／獨審資格說明後重交 | 新 SHA 取得同版完整 CI；**由 Supervisor 核對 `provider=codex` 底稿參與紀錄，並安排未參與底稿且符合原生資格的異家審查者獨立審查**（`Codex` 不作獨立核准） |
+| 4 | **待整合前執行（必備關卡）** | Supervisor | PR #590 整合／合併前，經原生流程核實兩卡，處理本卡 `resolved_parent_next`（及對應狀態／等待欄位）或以新證據正式恢復母卡，並附重讀結果 | 避免 `github_bus.py:3339–3369` → `transition_after_merge → apply_unblock_parent_resolution` 回寫 `Active 54087340`／`IN_PROGRESS` 舊阻塞並新增 `open` blocker；若另有真實阻塞須寫明真實條件，**若母卡已復工不得回寫** |
+| 5 | **前置已滿足，待母卡復工** | #577 Owner（`Codex2`）與 Reviewer（`Antigravity`） | `#586` 已載入 `62d8426d`、`52183484069/2` 快速成功；`Codex2` 在 `codex2/ci-fast-then-full-20261227` 正常同步 `origin/dev`、去除已接回的 `tests/ci/test_ci_select_tests.py` 選案差異（縮減為四檔）、更新證據並以新 SHA 重交 `#577` | 新 SHA 必須保留並實證：**舊版完整檢查取消（`cancel-stale-full`）**、**同版推送／PR 去重**及**完整檢查合併門檻** |
 
 - 步驟 1、2 均已完成；不再有「仍待換版」、「另拆選案修正前置卡」或「必須先合併 #577」的前置條件。
 - 已推送的分支一律用一般合併與推送，不 rebase 或 force push。
-- `Codex` 審查本卡前，須核實原生的作者／底稿（blob `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`）參與及獨立審查資格，並於首輪審查列全問題；若有衝突，保留候選並交回換審。
-- 本卡結案前，須再比對父卡的 `status`、`waiting_for`、`next` 與本卡保存的 `resolved_parent_*` 欄位；**若母卡已復工，不得回寫舊 `blocked` 決議**，應由原生流程重核。
+- **所有權邊界**：本卡 owner（`Antigravity`）不跨卡改寫母卡狀態，亦不修改 `github_bus.py`／`ai_status.py` 等派工器程式。
+- **底稿參與與獨立審查**：Supervisor 須核對底稿 `2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73` 之參與紀錄（`history.jsonl` `2026-12-28T02:24:01Z`、`invocation 96854052778a436484cdf4204915fc4c`、`provider=codex`、`02:29:14Z` Supervisor `note`），安排未參與底稿且符合原生資格的異家審查者獨立審查並首輪列全問題；`Codex` 此次不作獨立核准。
+- **整合前母卡處置**：Supervisor 須於 PR #590 整合前完成步驟 4 並附 `ai-status.sh show` 重讀結果；若母卡仍有其他真實阻塞須寫明真實條件，若已復工則不得回寫（`unblock_parent_resolution_fields` 對 `in_progress` 回傳 `None`）。
 
 ## 5. 驗收與證據對照表
 
+### 5.1 PR #590 首輪退修（`43a7eb5f`）逐項修復與驗證
+
+| Finding／觸發情境 | 原始碼依據與修改位置 | 舊版（`43a7eb5f`）→ 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| Finding 1：母卡下一步仍會寫回失效阻塞（原 L43、135–138、147、152、161） | 現役 `orchestrator-62d8426d` `bin/ai_status.py:753–775`（`transition_after_merge`）、`L1260–1296`（`unblock_parent_resolution_fields`）、`L1313–1346`（`apply_unblock_parent_resolution`）及 `github_bus.py:3339–3369`；修改本檔 §1 第 4 點、§3.3、§3.7、§4 步驟 4–5、§5 | 原文僅寫防回寫原則，漏記三欄相等恰好保留失效指示及未覆寫環境時合併會新增 `open` blocker → 本版補齊記憶體實測、Supervisor 整合前處置關卡與母卡具體下一步（`#586`/`62d8426d`、`52183484069/2`、`Codex2` 同步 `dev`、去除已接回選案差異、更新證據並以新 SHA 重交 `#577`，保留舊版取消、同版去重及完整門檻；真實阻塞條件與已復工不得回寫；owner 不跨卡改狀態或改派工器） | 現役 `ai-status.sh show` 兩卡核對：`CI-FAST-THEN-FULL-20261227` 仍為 `blocked`/`Codex2`（`2026-12-27T23:09:59Z`），三欄逐字相等；記憶體呼叫 `unblock_parent_resolution_fields`（未覆寫 `PARENT_*`）對現役 `blocked` 母卡回傳 `blocked`/`Codex2`/含 `Active 54087340` 與 `52183484069 remains IN_PROGRESS` 舊 `next`，對模擬 `in_progress` 母卡回傳 `None`（exit `0`） | Supervisor 整合前處置與重讀結果待整合前執行；本卡不跨卡改狀態 |
+| Finding 2：底稿歸屬與獨立審查資格（原 L6、134、151） | `~/.local/state/development-supervisor/work/...`（HEAD `8817d0f5`）、`bbcc33d0`、`~/.local/state/development-supervisor/history.jsonl`（L2632）、`ai-activity-log.jsonl`（L20120）、`control_plane/infra/review_source.py`（`_source_independent`）、`bin/ai_status.py:1936`（`reviewer_eligible`）；修改本檔標頭、§3.6、§3.7、§4 步驟 3、§5 | 原文誤寫「`Claude` 底稿（blob `2f9a3d33...`）已於 `bbcc33d0` 提交」並仍指名 `Codex` 獨審 → 本版明確區分 Supervisor 未提交修訂底稿（`2f9a3d33...`，`provider=codex`）與 `Claude` 改寫提交（`bbcc33d0` / `7a16bd68...`），並載明原生獨立檢查未涵蓋未提交底稿、`Codex` 不作獨立核准、須由 Supervisor 核對參與並安排未參與底稿且符合原生資格的異家審查者 | `git hash-object`（Supervisor 工作樹）=`2f9a3d33b85b4d4b7901ea7a491d6a29e2ca0b73`；`git rev-parse bbcc33d0:...`=`7a16bd68ad86b32d73678ebcf2f762e98355b4e5`；逐段 `diff -u` 確認改寫承接；`history.jsonl` `2026-12-28T02:24:01Z`／`96854052778a436484cdf4204915fc4c`；`02:29:14Z` Supervisor `note`（exit `0`） | 須由 Supervisor 核對參與紀錄並指定未參與底稿且符合原生資格的異家審查者 |
+
+### 5.2 原任務驗收項（`required_acceptance`）對照
+
 | 驗收項 | 依據 | 舊版 → 修正版結果 | 命令與證據 | 未驗項與限制 |
 | --- | --- | --- | --- | --- |
-| Resolve or route the missing product/contract decision through canonical planning artifacts | §1、§2；現役 `62d8426d` `github_bus.py` 的 `_non_full_run`（L1107）、`_workflow_matches_spec`（L1414） | #577 的 12 筆 live runs：歷史 `54087340` 辨識 0 筆 → 現役 `62d8426d`（PID `3261866`）辨識 12/12 筆；篡改 path/SHA/kind 負向樣本全為 `False` | §3.5 唯讀 probe（exit `0`）；PR #586 已於 `2026-12-28T20:46:17Z` 合併為 `62d8426d`、`dev` push run `52382220783/1` 全 `SUCCESS` | #577 自身新 SHA 的實際完整檢查、取消（`cancel-stale-full`）與去重仍須於步驟 4 實證 |
-| Record the decision, scope cut, or explicit follow-up needed by the parent task | §1 交付決議、§4（已移除仍待換版、另拆前置卡及先合併 #577 失效指示；保留 #577 三項驗收義務） | 選案六例：`7c4303f9` 3 failed、3 passed → 合併 `62d8426d` 後本機 `6 passed, 632 deselected in 104.83s` | `python3 -m pytest tests/ci/test_ci_select_tests.py -k test_selection_on_the_current_repository -v`（exit `0`）；保留歷史失敗 run `52187832067/1`（`e2d8a470`）與 `52380453490/1`（`bbcc33d0`，PR 合併結果、檢出 `9a31a593...`）及 `52372944278/1`（PR #586） | 不免除 #577 自身完整驗收 |
-| Produce task-scoped commit/push/PR evidence for any canonical change | 僅更新本檔，PR #590（正常快轉接回 `bbcc33d0` 並合併 `origin/dev` `62d8426d`） | 純文件修訂，不適用產品碼重現；`e2d8a470` 歷史簽核僅適用原版 | 本輪全數 exit `0`：選案六例（`6 passed`）；`python3 scripts/eng09_preflight.py --env-file .env.example --example`（passed）；`python3 scripts/check_secret_hygiene.py`（passed）；`python3 -m pytest tests/eng09_scripts_test.py -v`（`5 passed in 0.04s`）；`python3 scripts/validate_repository.py`（12 原檔／1663 連結／5 JS passed）；`git diff --check`（無輸出）；新提交 SHA 與 PR #590 head 見看板紀錄 | 新候選 SHA 的 hosted 完整 CI 與 `Codex` 獨立審查（含原生獨立資格、底稿參與核實及首輪列全問題）待交審後收錄 |
-| Update the parent task with the concrete unblocked next step | §3.7、§4 步驟 4；看板 `resolved_parent_*` | 不適用（遵守單卡寫入邊界，不直接改寫父卡） | 2026-12-29 即時比對母卡為 `blocked`/`Codex2`（`2026-12-27T23:09:59Z`），與三欄一致；已明列防回寫規則 | 結案前須再比對；**母卡已復工時不得回寫舊 `blocked` 決議** |
+| Resolve or route the missing product/contract decision through canonical planning artifacts | §1、§2；現役 `62d8426d` `github_bus.py` 的 `_non_full_run`（L1107）、`_workflow_matches_spec`（L1414） | #577 的 12 筆 live runs：歷史 `54087340` 辨識 0 筆 → 現役 `62d8426d`（PID `3261866`）辨識 12/12 筆；篡改 path/SHA/kind 負向樣本全為 `False` | §3.5 唯讀 probe（exit `0`）；PR #586 已於 `2026-12-28T20:46:17Z` 合併為 `62d8426d`、`dev` push run `52382220783/1` 全 `SUCCESS` | #577 自身新 SHA 的實際完整檢查、取消（`cancel-stale-full`）與去重仍須於 §4 步驟 5 實證 |
+| Record the decision, scope cut, or explicit follow-up needed by the parent task | §1 交付決議、§4（已移除仍待換版、另拆前置卡及先合併 #577 失效指示；保留 #577 三項驗收義務；補齊整合前母卡處置與底稿歸屬） | 選案六例：`7c4303f9` 3 failed、3 passed → 合併 `62d8426d` 後本機重跑 `6 passed` | `python3 -m pytest tests/ci/test_ci_select_tests.py -k test_selection_on_the_current_repository -v`（exit `0`）；保留歷史失敗 run `52187832067/1`（`e2d8a470`）、`52380453490/1`（`bbcc33d0`，PR 合併結果、檢出 `9a31a593...`）及 `43a7eb5f` 首輪退修紀錄（`52392335659/1` 未計通過） | 不免除 #577 自身完整驗收 |
+| Produce task-scoped commit/push/PR evidence for any canonical change | 僅更新本檔，PR #590（沿原分支接回 `bbcc33d0`、合併 `origin/dev` `62d8426d`，保留全部提交歷史） | 純文件修訂，不適用產品碼重現；`e2d8a470` 歷史簽核僅適用原版；`43a7eb5f` 已退修 | 本輪全數 exit `0`：選案六例（`6 passed`）、`eng09_preflight.py --env-file .env.example --example`、`check_secret_hygiene.py`、`tests/eng09_scripts_test.py`（`5 passed`）、`validate_repository.py`、`git diff --check`；新提交 SHA 與 PR #590 head 見看板紀錄 | 新候選 SHA 的 hosted 完整 CI 待交審後收錄；須由 Supervisor 核對底稿參與並安排未參與底稿且符合原生資格的異家審查者獨立審查（`Codex` 不作獨立核准） |
+| Update the parent task with the concrete unblocked next step | §3.7、§4 步驟 4–5；看板 `resolved_parent_*`；`bin/ai_status.py:753–775, 1260–1296, 1313–1346`、`github_bus.py:3339–3369` | 不適用（遵守單卡寫入邊界，owner 不直接改寫父卡或派工器） | 2026-12-29 重讀母卡仍為 `blocked`/`Codex2`（`2026-12-27T23:09:59Z`），三欄相等保留了過期指示；記憶體驗證 `unblock_parent_resolution_fields`（未覆寫環境）回傳舊 `blocked` 決議，模擬 `in_progress` 則回傳 `None` | 整合前須由 Supervisor 經原生流程處理本卡 `resolved_parent_next` 或以新證據正式恢復母卡並附重讀結果；仍有其他阻塞寫明真實條件，已復工不得回寫 |
