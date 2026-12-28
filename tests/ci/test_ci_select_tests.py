@@ -1608,20 +1608,22 @@ def test_static_references_cover_what_the_current_collection_used(current, colle
     assert seen["import"] > 1000 and seen["open"] > 20, seen
 
 
-@pytest.mark.parametrize("changed, included, excluded", [
-    ("services/billing/export.py", "tests/full_v1/billing/", "tests/voice_evidence_test.py"),
-    ("scripts/verify_travel_voice.py", "tests/test_travel_voice_quote_evidence.py", "tests/full_v1/billing/"),
+@pytest.mark.parametrize("changed, included, contrasted, contrasted_selected", [
+    # voice_evidence imports application.__main__; its dynamic file source is deliberately
+    # opaque, so it must be conservatively selected for every changed path.
+    ("services/billing/export.py", "tests/full_v1/billing/", "tests/voice_evidence_test.py", True),
+    ("scripts/verify_travel_voice.py", "tests/test_travel_voice_quote_evidence.py", "tests/full_v1/billing/", False),
     ("clients/full_v1/thread-workbench.mjs", "tests/full_v1_interaction/test_client.py",
-     "tests/test_travel_voice_quote_evidence.py"),
-    ("tests/fixtures/ragflow_live/judge-cases.json", "tests/test_evidence_judge_measurement.py", "tests/full_v1/billing/"),
-    ("tools/development-orchestrator/common.py", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py"),
-    ("AGENTS.md", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py"),
+     "tests/test_travel_voice_quote_evidence.py", False),
+    ("tests/fixtures/ragflow_live/judge-cases.json", "tests/test_evidence_judge_measurement.py", "tests/full_v1/billing/", False),
+    ("tools/development-orchestrator/common.py", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py", True),
+    ("AGENTS.md", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py", True),
 ])
-def test_selection_on_the_current_repository(current, changed, included, excluded):
+def test_selection_on_the_current_repository(current, changed, included, contrasted, contrasted_selected):
     full, selected = ci.select(current, [ci.Change("M", changed, "100644")])
     assert full == []
     assert any(path.startswith(included) for path in selected)
-    assert not any(path.startswith(excluded) for path in selected)
+    assert any(path.startswith(contrasted) for path in selected) is contrasted_selected
 
 
 @pytest.mark.parametrize("path, target", sorted(ci.RUNTIME_LISTINGS))

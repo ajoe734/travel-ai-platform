@@ -1069,6 +1069,7 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertEqual(bus_state["tasks"]["LIN-001"]["review_pr"]["head_sha"], "new-sha")
 
     def test_candidate_pr_discards_unbound_stale_cache_before_branch_lookup(self) -> None:
+        self.config["github_bus"]["default_branch"] = "main"
         task = {
             "id": "LIN-001",
             "candidate_sha": "new-sha",
@@ -1798,11 +1799,11 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         task.update(overrides)
         return task
 
-    def _run(self, run_id: int, name: str, path: str, **updates) -> dict:
+    def _run(self, run_id: int, workflow_name: str, path: str, **updates) -> dict:
         row = {
             "id": run_id,
-            "workflow_id": 100 if name == "Repository validation" else 200,
-            "name": name,
+            "workflow_id": 100 if workflow_name == "Repository validation" else 200,
+            "name": workflow_name,
             "path": path,
             "event": "pull_request",
             "head_branch": self.BRANCH,
@@ -2934,6 +2935,304 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             run_gh.assert_not_called()
             task = json.loads(board_path.read_text())["tasks"][0]
             self.assertEqual((task["status"], task["ci_status"]), ("in_progress", "failure"))
+
+    def test_later_same_sha_full_ci_success_replaces_cancelled_failure_through_board_transaction(self) -> None:
+        for scenario in ("cancelled", "running_sibling", "real_failure", "owner_start"):
+            with self.subTest(scenario=scenario):
+                self._sync_after_cancellation(scenario)
+
+    def _sync_after_cancellation(self, scenario: str) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            board_path = root / "ai-status.json"
+            bus_path = root / "github-bus-state.json"
+            config = self._config(bus_state_path=bus_path, activity_log_path=root / "events.jsonl", status_file=board_path)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                            "commit", "-q", "--allow-empty", "--no-verify", "-m", "candidate"], cwd=root, check=True)
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+            pr_url = f"https://github.com/{self.REPO}/pull/{self.PR_NUMBER}"
+            board_path.write_text(json.dumps({"sprint": "test", "objective": "cancel then full success", "handoffs": [], "blockers": [], "tasks": [{
+                "id": "CANCELLED-E2E", "title": "Cancelled full CI", "phase": "Tooling", "status": "in_progress",
+                "owner": "Antigravity", "reviewer": "Codex", "depends_on": [], "artifacts": [], "next": "working",
+                "last_update": "2026-12-27T01:00:00Z", "mutates_canonical": True, "candidate_lifecycle_version": 1,
+            }]}))
+
+            def command(name: str, *args: str, actor: str, **env: str) -> None:
+                result = run_task_board_command(config, name, ["CANCELLED-E2E", *args], environ={"AI_NAME": actor, **env})
+                self.assertTrue(result.ok, result.error)
+
+            def board_task() -> dict:
+                return json.loads(board_path.read_text())["tasks"][0]
+
+            command("handoff", "Codex", "ready", actor="Antigravity", CANDIDATE_SHA=sha,
+                    CANDIDATE_BRANCH=self.BRANCH, PR_URL=pr_url)
+            command("approve", "same SHA review", actor="Codex", REVIEWED_SHA=sha)
+            # 每次從磁碟重新讀取看板與 bus，只有 GitHub I/O 與另一次 git 整合檢查用替身。
+            merges = []
+
+            def run(run_id, workflow, path, jobs, result="success", kind="pr-full"):
+                title = f"{kind} {sha}"
+                active = result == "running"
+                row = self._run(run_id, workflow, path, name=title, display_title=title, head_sha=sha,
+                                status="in_progress" if active else "completed",
+                                conclusion=None if active else result)
+                checks = [self._check(run_id, workflow, job, status=row["status"].upper(),
+                                      conclusion=None if active else result.upper()) for job in jobs]
+                checks.append(self._check(run_id, workflow, "cancel-stale-full", conclusion="SKIPPED"))
+                return row, checks
+
+            def poll(*runs, head=sha, lookup_error=False, green=False):
+                def fake_gh(args):
+                    if args[:2] == ["pr", "view"]:
+                        data = {"url": pr_url, "state": "OPEN", "isDraft": False, "isCrossRepository": False,
+                                "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": head,
+                                "mergeStateStatus": "CLEAN", "mergeCommit": None, "changedFiles": 1,
+                                "statusCheckRollup": [check for _, checks in runs for check in checks]}
+                    elif args[0] == "api" and "/actions/runs?" in args[1]:
+                        if lookup_error:
+                            raise github_bus.GitHubBusError("workflow run lookup failed")
+                        data = [{"workflow_runs": [row for row, _ in runs]}]
+                    elif args[0] == "api" and "/files?" in args[1]:
+                        data = [[{"filename": self.WB_PATH}]]
+                    elif args[0] == "api" and "/reviews?" in args[1]:
+                        data = []
+                    elif args[:2] == ["pr", "merge"]:
+                        merges.append(args[args.index("--match-head-commit") + 1])
+                        data = {}
+                    else:
+                        self.fail(f"Unexpected gh call: {args}")
+                    return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+
+                with (
+                    mock.patch.object(github_bus, "run_gh", side_effect=fake_gh),
+                    mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=(True, "ok")),
+                ):
+                    github_bus.sync_github_bus(config, {})
+                state = github_bus.load_bus_state(config)
+                self.assertIsNone(state["last_error"])
+                task = board_task()
+                self.assertEqual((task["status"], task["ci_status"]),
+                                 ("integrating", "success") if green else ("in_progress", "failure"))
+                self.assertEqual(merges, [sha] if green else [])
+                return state["tasks"]["CANCELLED-E2E"].get("full_ci_gate")
+
+            rv = ("Repository validation", self.RV_PATH, self.RV_JOBS)
+            wb = ("Workbench browser", self.WB_PATH, self.WB_JOBS)
+            old = [run(100, *rv, "cancelled"), run(200, *wb, "cancelled")]
+            running = run(101, *rv, "running")
+            latest = [run(102, *rv), run(202, *wb)]
+            mixed = [*latest, *old, run(103, rv[0], rv[1], ("validate-fast",), kind="pr-fast"),
+                     run(203, *wb, "skipped", "pr-label-only")]
+
+            if scenario == "running_sibling":
+                poll(running, *old)
+            else:
+                snapshot = poll(*old)
+                if scenario == "real_failure":
+                    poll(run(101, *rv, "failure"), *old)
+                    poll(*mixed)
+                    return
+                if scenario == "owner_start":
+                    command("start", "repair", actor="Antigravity")
+                    poll(*mixed)
+                    return
+
+                # 缺項、不同版本或只有部分替代執行出現時，不得破壞上一輪取消的證據。
+                self.assertEqual(poll(running, *old), snapshot)
+                self.assertEqual(poll(*latest, head=self.OLD_SHA), snapshot)
+                foreign = copy.deepcopy(latest[0])
+                foreign[0]["head_sha"] = self.OLD_SHA
+                self.assertEqual(poll(foreign, latest[1]), snapshot)
+                self.assertEqual(poll(*latest, lookup_error=True), snapshot)
+                self.assertEqual(poll(latest[0]), snapshot)
+                incomplete = run(102, rv[0], rv[1], self.RV_JOBS[:-1])
+                self.assertEqual(poll(incomplete, latest[1]), snapshot)
+                # API 若暫時只列出取消前的綠燈，不得把更舊的結果當作替代執行。
+                earlier = run(110, *rv)
+                earlier[0]["created_at"] = "2026-12-26T23:59:00Z"
+                self.assertEqual(poll(earlier, latest[1]), snapshot)
+                self.assertEqual(poll(run(90, *rv), latest[1]), snapshot)
+                config["github_bus"]["full_ci_gate"] = {"enabled": False}
+                self.assertEqual(poll(incomplete, latest[1]), snapshot)
+                del config["github_bus"]["full_ci_gate"]
+
+            gate = poll(*mixed, green=True)
+            self.assertTrue(gate["satisfied"])
+            self.assertEqual([item["run_id"] for item in gate["workflows"]], [102, 202])
+            poll(*mixed, green=True)
+
+    def test_cancelled_retry_refuses_real_failure_incomplete_or_changed_candidate(self) -> None:
+        handoff = {
+            "owner": "Antigravity", "reviewer": "Codex", "candidate_sha": self.SHA,
+            "candidate_branch": self.BRANCH, "candidate_generation": "gen-1",
+        }
+        task = self._task(status="in_progress", ci_status="failure", candidate_generation="gen-1", candidate_review_handoff=handoff)
+        base_gate = {"candidate_sha": self.SHA, "workflows": [
+            {"required": True, "status": "cancelled"}, {"required": True, "status": "cancelled"},
+        ]}
+        cases = (
+            ("real_failure", {**base_gate, "workflows": [{"required": True, "status": "failure"}, {"required": True, "status": "cancelled"}]}, self._full_obs()),
+            ("incomplete", base_gate, self._full_obs(rv_run_updates={"status": "in_progress", "conclusion": None})),
+            ("lookup_failed", base_gate, self._full_obs(workflowRunLookupFailed=True)),
+            ("different_sha", base_gate, self._full_obs(headRefOid=self.OLD_SHA)),
+        )
+        for label, gate, observation in cases:
+            with self.subTest(case=label), \
+                 mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER), \
+                 mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation), \
+                 mock.patch.object(github_bus, "write_activity_log"), \
+                 mock.patch.object(github_bus, "run_ai_status") as reconcile:
+                state = {"tasks": {"FULL-GATE-001": {"full_ci_gate": gate}}}
+                github_bus.reconcile_candidate_lifecycle(self._config(), state, {"tasks": [dict(task)]}, self.REPO)
+                reconcile.assert_not_called()
+
+    def test_unobserved_timeout_with_only_missing_workflows_can_reconcile_same_sha_success(self) -> None:
+        handoff = {
+            "owner": "Antigravity", "reviewer": "Codex", "candidate_sha": self.SHA,
+            "candidate_branch": self.BRANCH, "candidate_generation": "gen-1",
+        }
+        task = self._task(status="in_progress", ci_status="failure", candidate_generation="gen-1", candidate_review_handoff=handoff)
+        state = {"tasks": {"FULL-GATE-001": {
+            "full_ci_gate": {"candidate_sha": self.SHA, "workflows": [
+                {"required": True, "status": "missing"}, {"required": True, "status": "missing"},
+            ]},
+            "full_ci_trigger": {"state": "unobserved_timeout", "candidate_sha": self.SHA},
+        }}}
+        with (
+            mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=self._full_obs()),
+            mock.patch.object(github_bus, "write_activity_log"),
+            mock.patch.object(github_bus, "run_ai_status") as reconcile,
+        ):
+            self.assertTrue(github_bus.reconcile_candidate_lifecycle(self._config(), state, {"tasks": [task]}, self.REPO))
+        self.assertEqual(reconcile.call_args.kwargs["extra_env"]["CANDIDATE_CI_STATUS"], "success")
+
+    def test_cancelled_retry_requires_complete_handoff_and_allows_success_plus_cancelled(self) -> None:
+        handoff = {
+            "owner": "Antigravity", "reviewer": "Codex", "candidate_sha": self.SHA,
+            "candidate_branch": self.BRANCH, "candidate_generation": "gen-1",
+        }
+        task = self._task(
+            status="in_progress", ci_status="failure", candidate_generation="gen-1",
+            candidate_review_handoff=handoff,
+        )
+        entry = {"full_ci_gate": {"candidate_sha": self.SHA, "workflows": [
+            {"required": True, "status": "success"}, {"required": True, "status": "cancelled"},
+        ]}}
+        self.assertTrue(github_bus._cancelled_full_ci_retry(task, entry))
+        for key, value in (("owner", "Other"), ("candidate_branch", "other"), ("candidate_sha", self.OLD_SHA),
+                           ("candidate_generation", "other"), ("reviewer", "Antigravity"), ("reviewer", "Claude")):
+            with self.subTest(handoff_field=key):
+                invalid = dict(handoff)
+                invalid[key] = value
+                self.assertFalse(github_bus._cancelled_full_ci_retry(
+                    {**task, "candidate_review_handoff": invalid}, entry,
+                ))
+        timeout_entry = {
+            "full_ci_gate": {"candidate_sha": self.SHA, "workflows": [
+                {"required": True, "status": "missing"}, {"required": True, "status": "missing"},
+            ]},
+            "full_ci_trigger": {"state": "unobserved_timeout"},
+        }
+        self.assertFalse(github_bus._cancelled_full_ci_retry(task, timeout_entry))
+        timeout_entry["full_ci_trigger"].update(candidate_sha=self.SHA, pr=self.PR_NUMBER + 1)
+        self.assertFalse(github_bus._cancelled_full_ci_retry(task, timeout_entry))
+        entry["full_ci_gate"]["pr"] = self.PR_NUMBER + 1
+        self.assertFalse(github_bus._cancelled_full_ci_retry(task, entry))
+
+    def test_new_dirty_observation_uses_board_transaction_and_clears_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            board_path = root / "ai-status.json"
+            config = self._config(
+                bus_state_path=root / "github-bus-state.json",
+                activity_log_path=root / "events.jsonl",
+                status_file=board_path,
+            )
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run([
+                "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                "commit", "-q", "--allow-empty", "--no-verify", "-m", "candidate",
+            ], cwd=root, check=True)
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+            pr_url = f"https://github.com/{self.REPO}/pull/{self.PR_NUMBER}"
+            board_path.write_text(json.dumps({"sprint": "test", "objective": "dirty", "handoffs": [], "blockers": [], "tasks": [{
+                "id": "DIRTY-E2E", "title": "Dirty", "phase": "Tooling", "status": "in_progress",
+                "owner": "Antigravity", "reviewer": "Codex", "depends_on": [], "artifacts": [], "next": "working",
+                "last_update": "2026-12-27T01:00:00Z", "mutates_canonical": True, "candidate_lifecycle_version": 1,
+            }]}))
+            for command, actor, args, env in (
+                ("handoff", "Antigravity", ["DIRTY-E2E", "Codex", "ready"],
+                 {"CANDIDATE_SHA": sha, "CANDIDATE_BRANCH": self.BRANCH, "PR_URL": pr_url}),
+                ("approve", "Codex", ["DIRTY-E2E", "same SHA"], {"REVIEWED_SHA": sha}),
+            ):
+                result = run_task_board_command(config, command, args, environ={"AI_NAME": actor, **env})
+                self.assertTrue(result.ok, result.error)
+            cancelled = self._full_obs(
+                include_wb=True, changed_files=["services/api/main.py"], headRefOid=sha,
+                rv_run_updates={
+                    "head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}",
+                    "conclusion": "cancelled",
+                },
+                wb_run_updates={
+                    "head_sha": sha, "name": f"pr-full {sha}", "display_title": f"pr-full {sha}",
+                    "conclusion": "cancelled",
+                },
+                job_overrides={
+                    job: {"conclusion": "CANCELLED"}
+                    for job in (*self.RV_JOBS, *self.WB_JOBS)
+                },
+            )
+            cancelled["url"] = pr_url
+            dirty = self._full_obs(headRefOid=sha, mergeStateStatus="DIRTY")
+            dirty["url"] = pr_url
+            with (
+                mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+                mock.patch.object(github_bus, "candidate_pr_observation", side_effect=(cancelled, dirty)),
+            ):
+                state = github_bus.load_bus_state(config)
+                self.assertTrue(github_bus.reconcile_candidate_lifecycle(config, state, github_bus.load_status(config), self.REPO))
+                cancelled_task = json.loads(board_path.read_text())["tasks"][0]
+                self.assertEqual((cancelled_task["status"], cancelled_task["ci_status"]), ("in_progress", "failure"))
+                self.assertIsNotNone(cancelled_task["candidate_review_handoff"])
+                self.assertTrue(github_bus.reconcile_candidate_lifecycle(config, state, github_bus.load_status(config), self.REPO))
+            task = json.loads(board_path.read_text())["tasks"][0]
+            self.assertEqual((task["status"], task["ci_status"]), ("in_progress", "merge_conflict"))
+            self.assertIsNone(task["candidate_review_handoff"])
+
+    def test_dynamic_run_name_identity_accepts_only_same_pr_head_forms(self) -> None:
+        spec = github_bus.DEFAULT_FULL_CI_GATE["workflows"][0]
+        for label in ("pr-full", "pr-fast", "pr-label-only"):
+            run = self._run(101, f"{label} {self.SHA}", self.RV_PATH, display_title=f"{label} {self.SHA}")
+            with self.subTest(label=label):
+                self.assertTrue(github_bus._workflow_matches_spec(run, spec))
+                self.assertEqual(github_bus._non_full_run(run), "" if label == "pr-full" else label)
+                for change in ({"event": "push"}, {"path": ""}, {"path": self.WB_PATH},
+                               {"head_sha": self.OLD_SHA}):
+                    self.assertFalse(github_bus._workflow_matches_spec({**run, **change}, spec))
+        self.assertEqual(
+            github_bus._non_full_run(self._run(
+                101, f"pr-fast {self.SHA}", ".github/workflows/other.yml",
+                display_title=f"pr-fast {self.SHA}",
+            )),
+            "",
+        )
+        for name in ("", f"pr-full {self.OLD_SHA}", f"pr-other {self.SHA}"):
+            run = self._run(101, name, self.RV_PATH, display_title=name)
+            with self.subTest(name=name):
+                self.assertFalse(github_bus._workflow_matches_spec(run, spec))
+
+    def test_cancelled_run_never_overrides_merge_conflict(self) -> None:
+        task = self._task(ci_status="merge_conflict")
+        observation = self._full_obs(rv_run_updates={"conclusion": "cancelled"})
+        with (
+            mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value=observation),
+            mock.patch.object(github_bus, "run_ai_status") as reconcile,
+        ):
+            self.assertFalse(github_bus.reconcile_candidate_lifecycle(self._config(), {"tasks": {}}, {"tasks": [task]}, self.REPO))
+        reconcile.assert_not_called()
 
     def test_approved_candidate_ci_failure_is_not_auto_recovered(self) -> None:
         handoff = {
