@@ -116,8 +116,8 @@ def _clock(match):
         match["minute"] or match["minute24"] or match["minute_zh"] or 0)
     if hour > 24 or minute > 59 or (match["en"] and not 1 <= hour <= 12):
         return match[0]
-    if period is None and match["en"] is None and match["minute24"] is None:
-        return match[0]  # 「三點」沒有寫明上午或下午
+    if period is None and match["en"] is None and match["minute24"] is None and hour <= 12:
+        return match[0]  # 「三點」沒有寫明上午或下午，「十六時」則只有一種意思
     if match["en"]:
         hour = hour % 12 + 12 * (match["en"].lower() == "p")
     elif period in ("凌晨", "清晨", "早上", "上午"):
@@ -159,13 +159,18 @@ def _joined(text):
     return "".join(text.split())
 
 
+def _frame(text):
+    """去除數值後的句子。數值前的「為」「是」與冒號意思相同。"""
+    return re.sub(r"[為是:]#", "#", _joined(_VALUE.sub("#", text)))
+
+
 def _contradicts(sentence, other, asked):
     """兩句除了 asked 所指的值或可否之外完全相同。事項、日期或條件不同的句子不會相同。"""
     bare = [_joined(_POSITIVE.sub("", _NEGATIVE.sub("", text))) for text in (sentence, other)]
     if bare[0] and bare[0] == bare[1]:
         return len(_NEGATIVE.findall(sentence)) % 2 != len(_NEGATIVE.findall(other)) % 2
-    same = _joined(_VALUE.sub("#", sentence))
-    if not re.search(r"[^\W\d_]", same) or same != _joined(_VALUE.sub("#", other)):
+    same = _frame(sentence)
+    if not re.search(r"[^\W\d_]", same) or same != _frame(other):
         return False
     pairs = [[_joined(m[0]) for m in pair] for pair in zip(_VALUE.finditer(sentence), _VALUE.finditer(other))]
     different = [value for value, another in pairs if value != another]
