@@ -4,7 +4,11 @@ name: Workbench browser
 # - workbench-browser：/v1 為合成回應，核對版面、鍵盤與錯誤畫面。
 # - workbench-api-browser：/v1 由正式 Application 與拋棄式 PostgreSQL 16 處理，核對寫入結果。
 # 不使用 secrets。結果是瀏覽器引擎模擬，不是 Safari 或實機證據，見 docs/verification/workbench-browser/README.md。
-# 功能分支只由 PR 觸發（草稿 PR 相同），每個版本跑一份。dev 與 main 的每個 push 各跑一份。兩者都只看下列 paths。
+# PR 核准後由 ci-full 標籤觸發。保留 dev 與 main 每次命中 paths 的完整檢查。
+run-name: >-
+  ${{ github.event_name == 'push' && format('Push {0}', github.sha) ||
+      format('{0} {1}', github.event.label.name == 'ci-full' && 'pr-full' || 'pr-label-only',
+        github.event.pull_request.head.sha) }}
 on:
   push:
     branches: [dev, main]
@@ -26,18 +30,77 @@ on:
       - tests/db/full_v1_schema/test_thread.py
       - tests/db/full_v1_voice/test_travel_gateway_pg.py
   pull_request:
+    # synchronize 只執行下面的 cancel-only job；兩個 browser jobs 仍只由 ci-full 啟動。
+    types: [synchronize, labeled]
     paths: *paths
 
 permissions:
   contents: read
+  # synchronize 時只用來取消同一 workflow、較舊 PR head 的完整 run；fork PR 的 token
+  # 仍由 GitHub 降為唯讀，該情境會記錄限制而不嘗試取消。
+  actions: write
 
-# 同一 PR 的新版本取消舊版本。push 以 run_id 各自成組，理由同 repository-validation.yml。
+# 無關標籤不占用完整驗證的併發群組。完整群組綁 PR head SHA；第二個 ci-full 標籤
+# 不可取消同 SHA 的既有完整 run。派工器的 operation key 是同 SHA 只觸發一次完整驗證的
+# 權威去重；新版 head 的舊 full 改由精確 API 取消。每次 push 各自保留。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.label.name == 'ci-full' &&
+        format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('run-{0}', github.run_id) }}
+  # synchronize cancel-only run 不影響 full；ci-full 重複標籤也不取消同 SHA full。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
 
 jobs:
+  # synchronize 不符合兩個 browser job 的 if。它以 API 精確選出同一 workflow、pr-full、
+  # 且不是目前 head 的 run，故不會和同 SHA browser full 互相取消；fork token 唯讀時記錄限制。
+  cancel-stale-full:
+    if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
+    name: cancel-stale-full
+    runs-on: ubuntu-24.04
+    env:
+      CURRENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+      WORKFLOW_PATH: .github/workflows/workbench-browser.yml
+    steps:
+      - name: Cancel only older full browser validation heads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_FORK" = "true" ]; then
+            echo "Fork PR token is read-only; cannot cancel older full runs." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          stale_runs="$RUNNER_TEMP/stale-full-runs"
+          : > "$stale_runs"
+          for status in queued in_progress; do
+            curl --fail-with-body --silent --show-error \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs?event=pull_request&status=$status&per_page=100" \
+              | jq -r --arg workflow_path "$WORKFLOW_PATH" --arg head "$CURRENT_HEAD_SHA" --argjson pr "$PR_NUMBER" '
+                  .workflow_runs[]
+                  # `run-name` replaces both API name fields with `pr-full <sha>`.
+                  # `.path` remains the stable workflow filename for this run.
+                  | select(.path == $workflow_path)
+                  | select(.display_title | startswith("pr-full "))
+                  | select(.pull_requests | any(.number == $pr))
+                  | select(.head_sha != $head)
+                  | .id' >> "$stale_runs"
+          done
+          sort -u "$stale_runs" -o "$stale_runs"
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            curl --fail-with-body --silent --show-error \
+              -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$run_id/cancel"
+            echo "Cancelled stale full browser run $run_id (head differs from $CURRENT_HEAD_SHA)." | tee -a "$GITHUB_STEP_SUMMARY"
+          done < "$stale_runs"
+
   workbench-browser:
+    if: &full github.event_name == 'push' || (github.event.action == 'labeled' && github.event.label.name == 'ci-full')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -179,6 +242,7 @@ jobs:
           retention-days: 90
 
   workbench-api-browser:
+    if: *full
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
