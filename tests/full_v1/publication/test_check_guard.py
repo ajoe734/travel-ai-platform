@@ -33,7 +33,8 @@ def scheduled(monkeypatch):
                channel="OTA", connector_account_id="account", environment="MOCK", desired_version=2,
                status="NOT_STARTED", revision=1, failure_reason=None, reconciliation_token=None,
                submitted_version=None, observed_version=None, content={
-                   "publication_sources": {"work_id": "work"}, "eng11_proposal": {"asset_uses": []},
+                   "publication_sources": {"tenant_id": ctx.tenant, "work_id": "work"},
+                   "eng11_proposal": {"asset_uses": []},
                    "channel_changes": {"OTA": change}})
     plan = schedule.target(row)
     task = dict(tenant_id=ctx.tenant, id="task", work_id="work", operation="publication.update",
@@ -133,6 +134,22 @@ def test_register_replay_rejects_existing_task_with_different_original_work(sche
         schedule.register(scheduled.ctx, "publication")
 
 
+@pytest.mark.parametrize("mismatch", ["source_tenant", "missing_work_id", "task_tenant", "publication_tenant"])
+def test_register_replay_and_poll_reject_inconsistent_work_binding(scheduled, mismatch):
+    s = scheduled
+    source = s.row["content"]["publication_sources"]
+    if mismatch == "missing_work_id":
+        del source["work_id"]
+    else:
+        {"source_tenant": source, "task_tenant": s.task, "publication_tenant": s.row}[mismatch]["tenant_id"] = "other"
+    with pytest.raises(worker.PublicationError, match="^SCHEDULE_CONFLICT$"):
+        schedule.register(s.ctx, "publication")
+    with pytest.raises(worker.PublicationError, match="^SCHEDULE_CONFLICT$"):
+        worker.run_due(s.session, s.ctx.scope, "work", s.resolve, authorize=s.authorize)
+    s.resolve.assert_not_called()
+    assert_no_result()
+
+
 @pytest.mark.parametrize("status,expected", ACTIONS)
 @pytest.mark.parametrize("work", INVALID_WORK)
 def test_claim_uses_formal_action_then_rejects_invalid_original_work(monkeypatch, scheduled, status, expected, work):
@@ -208,12 +225,16 @@ def test_dispatch_rechecks_parent_in_engine_before_claim(monkeypatch, scheduled,
     assert_no_result()
 
 
-@pytest.mark.parametrize("status,action", ACTIONS)
 @pytest.mark.parametrize("work", INVALID_WORK)
-@pytest.mark.parametrize("when", ["after_claim", "after_reply", "transient"])
+@pytest.mark.parametrize("when,status,action", [
+    (when, status, action) for status, action in ACTIONS
+    for when in ("after_claim", "after_reply", "transient", "during_save")
+    if when != "during_save" or action != "CHECK"
+])
 def test_post_claim_conflict_commits_only_release(monkeypatch, scheduled, status, action, work, when):
     s = scheduled
-    s.row["status"] = status
+    s.row.update(status="DISPATCHING" if action == "DISPATCH" else status, conditional=True)
+    monkeypatch.setattr(schedule.repo, "get_publication", Mock(return_value=s.row))
     s.task.update(lease_holder="owner", lease_fence_token=7, lease_until=s.now + worker.LEASE)
     intent = None if action == "CHECK" else worker.DispatchIntent(
         "publication", "OTA", "account", "MOCK", s.task["business_key"], 2, s.row["revision"], tenant_id="tenant")
@@ -227,7 +248,11 @@ def test_post_claim_conflict_commits_only_release(monkeypatch, scheduled, status
         schedule.works.get_work.side_effect = [s.work, work, s.work]
 
     def reply(*args):
-        schedule.works.get_work.return_value = work
+        if when == "during_save":
+            # _save 的 _owned 正常，record_connector_result 內的 _require_schedule 才讀到衝突。
+            schedule.works.get_work.side_effect = [s.work, work]
+        else:
+            schedule.works.get_work.return_value = work
         return Succeeded("source", {}, ("channel:receipt",), s.now.isoformat(), "2")
 
     operations = {"DISPATCH": s.connector.submit_conditional, "CHECK": s.connector.read_channel,
@@ -236,9 +261,10 @@ def test_post_claim_conflict_commits_only_release(monkeypatch, scheduled, status
         operation.side_effect = reply
     with pytest.raises(worker.PublicationError, match="^SCHEDULE_CONFLICT$"):
         worker.tick(s.session, s.ctx.scope, "task", s.connector, authorize=s.authorize)
+    replied = when in ("after_reply", "during_save")
     for name, operation in operations.items():
-        assert operation.call_count == int(when == "after_reply" and name == action)
-    if action == "RECONCILE" and when == "after_reply":
+        assert operation.call_count == int(replied and name == action)
+    if action == "RECONCILE" and replied:
         assert s.connector.reconcile.call_args.args[1:3] == (s.task["business_key"], claim.token)
     worker.tasks.release_lease.assert_called_once()
     assert s.task["lease_holder"] is None and s.task["lease_until"] is None

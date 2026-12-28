@@ -437,7 +437,7 @@ def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_a
         assert channel.calls == calls_before_conflict + [("read", business_key)]
 
 
-@pytest.mark.parametrize("injection", ["after_claim", "after_reply"])
+@pytest.mark.parametrize("injection", ["after_claim", "after_reply", "during_save"])
 def test_post_claim_work_conflict_commits_lease_release_without_mutating_publication_state(stores, monkeypatch, injection):
     """TX2 衝突先提交 release，detail 的 reload 不得把它回滾。"""
     session, store, _ = stores
@@ -450,32 +450,37 @@ def test_post_claim_work_conflict_commits_lease_release_without_mutating_publica
         business_key = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=task_id)["business_key"]
 
     expected = None
-    missing = False
+    reads_before_conflict = None
     original_get_work, original_record = work_repository.get_work, tasks.record_attempt
 
     def get_work(conn, *, tenant_id, work_id):
-        if missing:
-            return None
+        nonlocal reads_before_conflict
+        if reads_before_conflict is not None:
+            if reads_before_conflict == 0:
+                return None
+            reads_before_conflict -= 1
         return original_get_work(conn, tenant_id=tenant_id, work_id=work_id)
 
     def record_attempt(conn, **kwargs):
-        nonlocal expected, missing
+        nonlocal expected, reads_before_conflict
         result = original_record(conn, **kwargs)
         expected = _publication_state(conn, tenant)
-        missing = injection == "after_claim"
+        if injection == "after_claim":
+            reads_before_conflict = 0
         return result
 
     def reply_then_remove(*args):
-        nonlocal missing
+        nonlocal reads_before_conflict
         result = submit(*args)
-        missing = True
+        # during_save 讓 _owned 通過，只在 _require_schedule 再讀時注入缺失。
+        reads_before_conflict = 1 if injection == "during_save" else 0
         return result
 
     submit = channel.submit_conditional
     with monkeypatch.context() as patch:
         patch.setattr(work_repository, "get_work", get_work)
         patch.setattr(tasks, "record_attempt", record_attempt)
-        if injection == "after_reply":
+        if injection != "after_claim":
             patch.setattr(channel, "submit_conditional", reply_then_remove)
         with pytest.raises(PublicationError, match="^SCHEDULE_CONFLICT$"):
             run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)

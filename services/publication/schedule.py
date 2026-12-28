@@ -44,6 +44,16 @@ def current_work(ctx, work_id):
     return require_work(ctx, work_id, work)
 
 
+def _source_work_id(ctx, row):
+    """重播不能略過批准版本所綁定的據點與工作。"""
+    source = row["content"].get("publication_sources")
+    if (row.get("tenant_id") != ctx.tenant or not isinstance(source, dict)
+            or source.get("tenant_id") != ctx.tenant
+            or not isinstance(source.get("work_id"), str) or not source["work_id"].strip()):
+        raise PublicationError("SCHEDULE_CONFLICT")
+    return source["work_id"]
+
+
 def prepare(ctx, **command):
     """同一交易將已批准提案的可寫與受限渠道全部接入排程。"""
     from services.insights import InsightService
@@ -67,14 +77,15 @@ def register(ctx, publication_id):
     row = repo.get_publication_service_version(conn, tenant_id=tenant, publication_id=publication_id)
     if not row:
         raise PublicationError("PUBLICATION_NOT_FOUND")
-    work = row["content"]["publication_sources"]["work_id"]
+    work = _source_work_id(ctx, row)
     current_work(ctx, work)
     plan = target(row)
     operation = "publication.update" if plan["mode"] == "UPDATE" else "publication.read"
     existing = tasks.get_execution_task_by_business_key(conn, tenant_id=tenant,
         operation=operation, business_key=row["business_key"])
     if existing:
-        if existing["work_id"] != work or existing["request_hash"] != payload_hash(plan):
+        if (existing["tenant_id"] != tenant or existing["work_id"] != work
+                or existing["request_hash"] != payload_hash(plan)):
             raise PublicationError("SCHEDULE_CONFLICT")
         return existing["id"]
     if row["status"] not in ("NOT_STARTED", "BLOCKED"):
@@ -107,11 +118,13 @@ def load(ctx, task_id):
     task = tasks.get_execution_task(conn, tenant_id=tenant, task_id=task_id)
     if not task or task["operation"] not in ("publication.update", "publication.read"):
         raise PublicationError("PUBLICATION_TASK_NOT_FOUND")
+    if task["tenant_id"] != tenant:
+        raise PublicationError("SCHEDULE_CONFLICT")
     current_work(ctx, task["work_id"])
     plan = task["request_snapshot"]
     row = repo.get_publication_service_version(conn, tenant_id=tenant, publication_id=plan["publication_id"])
     if (not row or task["business_key"] != row["business_key"]
-            or row["content"]["publication_sources"]["work_id"] != task["work_id"]
+            or _source_work_id(ctx, row) != task["work_id"]
             or task["request_hash"] != payload_hash(plan) or payload_hash(target(row)) != task["request_hash"]
             or task["operation"] != ("publication.update" if plan["mode"] == "UPDATE" else "publication.read")):
         raise PublicationError("SCHEDULE_CONFLICT")
