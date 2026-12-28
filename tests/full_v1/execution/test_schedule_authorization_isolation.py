@@ -34,6 +34,15 @@ class _LateAuthorizationFailureStorage(InMemoryExecutionStorage):
             conn, tenant_id=tenant_id, work=work, task=task, now=now
         )
 
+    def record_schedule_blocked(
+        self, conn, *, tenant_id, work_id, task_id, business_key, reasons, occurred_at, escalation_owner=None
+    ):
+        self.append_work_event(
+            conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.schedule_blocked",
+            payload={"task_id": task_id, "business_key": business_key, "action": "BLOCK", "reasons": list(reasons)},
+            occurred_at=occurred_at,
+        )
+
 
 class _UnexpectedMarkFailureStorage(_LateAuthorizationFailureStorage):
     def mark_dispatched_authorization(self, conn, *, tenant_id, work, task, now):
@@ -102,11 +111,12 @@ class ScheduleAuthorizationIsolationTests(unittest.TestCase):
         results = worker.run_due_schedules(
             TENANT, as_of="2026-12-17T02:01:00Z", holder="scheduler", now="2026-12-17T02:01:00Z"
         )
-        by_task = {row["task_id"]: row for row in results}
-        self.assertEqual(by_task[self.rows[0][1]["id"]]["action"], "DISPATCH")
-        self.assertEqual(by_task[blocked_task["id"]]["action"], "BLOCK")
-        self.assertEqual(by_task[self.rows[2][1]["id"]]["action"], "DISPATCH")
-        self.assertEqual(set(submit_calls), {self.rows[0][1]["business_key"], self.rows[2][1]["business_key"]})
+        self.assertEqual(
+            [(row["task_id"], row["action"]) for row in results],
+            [(task["id"], action) for (_work, task), action in zip(self.rows, ("DISPATCH", "BLOCK", "DISPATCH"))],
+        )
+        self.assertEqual(results[1]["reasons"], ("AUTHORIZATION_INVALID",))
+        self.assertEqual(submit_calls, [self.rows[0][1]["business_key"], self.rows[2][1]["business_key"]])
 
         blocked_current = self.repo.get_task(TENANT, blocked_task["id"])
         self.assertEqual(blocked_current["status"], "NEW")
@@ -114,7 +124,14 @@ class ScheduleAuthorizationIsolationTests(unittest.TestCase):
         self.assertEqual(self.repo._attempts.get((TENANT, blocked_task["id"]), []), [])
         self.assertEqual(self.repo._schedules[(TENANT, blocked_task["id"])]["state"], "SCHEDULED")
         events = self.repo.list_work_events(TENANT, self.rows[1][0]["id"])
-        self.assertTrue(any(event["event_type"] == "execution.schedule_blocked" for event in events))
+        self.assertEqual([e["event_type"] for e in events].count("execution.schedule_blocked"), 1)
+
+        # 授權恢復後以原操作鍵派送一次；已送出的兩筆只查原鍵，不重送。
+        resumed = ExecutionWorker(InMemoryExecutionStorage(self.repo), self.connector).run_due_schedules(
+            TENANT, as_of="2026-12-17T02:02:00Z", holder="resumed", now="2026-12-17T02:02:00Z"
+        )
+        self.assertIn((blocked_task["id"], "DISPATCH"), [(row["task_id"], row["action"]) for row in resumed])
+        self.assertEqual(sorted(submit_calls), sorted(task["business_key"] for _work, task in self.rows))
 
     def test_direct_dispatch_and_non_authorization_error_still_raise(self) -> None:
         blocked_task = self.rows[1][1]

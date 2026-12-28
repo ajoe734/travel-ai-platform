@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Iterator
@@ -720,30 +720,10 @@ class ExecutionWorker:
                     class _RollbackClaim(Exception):
                         pass
 
-                    authorization_error = None
-
+                    # 授權記錄與 claim 同在 savepoint，任一失敗即一併回滾。
+                    savepoint = conn.transaction() if hasattr(conn, "transaction") else nullcontext()
                     try:
-                        if hasattr(conn, "transaction"):
-                            try:
-                                with conn.transaction():
-                                    self._storage.mark_dispatched_authorization(
-                                        conn, tenant_id=tenant_id, work=work, task=task, now=now
-                                    )
-                                    claimed = self._storage.claim_unsent_task_for_dispatch(
-                                        conn,
-                                        tenant_id=tenant_id,
-                                        task_id=task_id,
-                                        holder=holder,
-                                        now=now,
-                                        lease_until=_add_seconds(now, self._lease_seconds),
-                                        expected_owner_revision=expected_owner_rev,
-                                        as_of=effective_as_of,
-                                    )
-                                    if claimed is None:
-                                        raise _RollbackClaim()
-                            except _RollbackClaim:
-                                claimed = None
-                        else:
+                        with savepoint:
                             self._storage.mark_dispatched_authorization(
                                 conn, tenant_id=tenant_id, work=work, task=task, now=now
                             )
@@ -757,28 +737,25 @@ class ExecutionWorker:
                                 expected_owner_revision=expected_owner_rev,
                                 as_of=effective_as_of,
                             )
-                    except AuthorizationError as error:
+                            if claimed is None:
+                                raise _RollbackClaim()
+                    except _RollbackClaim:
+                        claimed = None
+                    except AuthorizationError:
                         if raise_on_auth_error:
                             raise
-                        authorization_error = error
-
-                    if authorization_error is not None:
+                        # 閘道放行後授權才失效：只停這一筆，讓批次繼續。
                         reasons = ("AUTHORIZATION_INVALID",)
-                        recorder = getattr(self._storage, "record_schedule_blocked", None)
-                        if recorder is not None:
-                            recorder(
-                                conn, tenant_id=tenant_id, work_id=work_id, task_id=task_id,
-                                business_key=task["business_key"], reasons=reasons,
-                                occurred_at=effective_as_of, escalation_owner=escalation_owner,
-                            )
-                        else:  # 記憶體測試儲存不具 outbox/escalation，保留最小事件契約。
-                            self._storage.append_work_event(
-                                conn, tenant_id=tenant_id, work_id=work_id,
-                                event_type="execution.schedule_blocked",
-                                payload={"task_id": task_id, "business_key": task["business_key"],
-                                         "action": "BLOCK", "reasons": list(reasons)},
-                                occurred_at=effective_as_of,
-                            )
+                        self._storage.record_schedule_blocked(
+                            conn,
+                            tenant_id=tenant_id,
+                            work_id=work_id,
+                            task_id=task_id,
+                            business_key=task["business_key"],
+                            reasons=reasons,
+                            occurred_at=effective_as_of,
+                            escalation_owner=escalation_owner,
+                        )
                         return {
                             "task": task,
                             "outcome": "BLOCKED_AUTHORIZATION",

@@ -1352,9 +1352,12 @@ def _default_schedule_auth_check(
     task: dict[str, Any],
     as_of: str,
     authorization_factory: Callable[[Any, str], Any] | None = None,
-    full_execution_recheck: bool = False,
+    check_task_binding: bool = False,
 ) -> tuple[bool, bool]:
-    """Fail-closed 授權與批准內容核對：缺 authorization、跨租戶、過期、撤回或內容不符皆拒絕。"""
+    """Fail-closed 授權與批准內容核對：缺 authorization、跨租戶、過期、撤回或內容不符皆拒絕。
+
+    ``check_task_binding`` 供執行層派送使用。發布排程傳入自行組出的渠道單項，不適用任務綁定。
+    """
     from services.authorization import canonical_json
     from services.authorization.temporal import is_at_or_before
 
@@ -1399,44 +1402,27 @@ def _default_schedule_auth_check(
         if snapshot["service_or_policy_version"] not in policy_versions:
             return False, False
 
-    if full_execution_recheck:
-        # ExecutionWorker 的 dispatch precondition 可重驗完整
-        # ExecutionAuthorization issue/use/task 綁定。
-        from services.authorization.repository import PostgresAuthorizationRepository
-        from services.authorization.service import AuthorizationService
-        from services.workbench.repository import WorkbenchAuthority
-
-        authorization_service = authorization_factory(conn, tenant_id) if authorization_factory else AuthorizationService(
-            PostgresAuthorizationRepository(conn, tenant_id=tenant_id, authority=WorkbenchAuthority(conn, tenant_id))
-        )
-        if not authorization_service.is_execution_authorization_effective(
-            tenant_id=tenant_id, authorization_id=str(auth_id), now=as_of,
-            child_task_id={"tenant_id": tenant_id, "id": str(task["id"])},
-        ):
-            return False, True
+    # 暫停、撤回、到期、批准人權限與適用範圍一律由授權模組判斷，與 mark_dispatched 同一套規則。
+    if any(_extract_scoped_ref_id(ref, tenant_id=tenant_id) is None for ref in approval_list + grant_list):
+        return False, True
+    if authorization_factory is not None:
+        authorization_service = authorization_factory(conn, tenant_id)
     else:
-        # 排程預覽不可消耗 AuthorizationUse，仍必須與授權模組
-        # 共用持續規則的暫停／撤回／到期判定，不可只查 Approval
-        # 資料表。此路徑只讀，不寫入或扣除額度。
         from services.authorization.repository import PostgresAuthorizationRepository
         from services.authorization.service import AuthorizationService
         from services.workbench.repository import WorkbenchAuthority
 
-        authorization_service = authorization_factory(conn, tenant_id) if authorization_factory else AuthorizationService(
+        authorization_service = AuthorizationService(
             PostgresAuthorizationRepository(conn, tenant_id=tenant_id, authority=WorkbenchAuthority(conn, tenant_id))
         )
-        for ref in approval_list:
-            ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
-            if ref_id is None or not authorization_service.is_execution_authorization_reference_effective(
-                tenant_id=tenant_id, reference_id=ref_id, now=as_of, grant=False
-            ):
-                return False, True
-        for ref in grant_list:
-            ref_id = _extract_scoped_ref_id(ref, tenant_id=tenant_id)
-            if ref_id is None or not authorization_service.is_execution_authorization_reference_effective(
-                tenant_id=tenant_id, reference_id=ref_id, now=as_of, grant=True
-            ):
-                return False, True
+    if not authorization_service.is_execution_authorization_effective(
+        tenant_id=tenant_id,
+        authorization_id=auth_id,
+        now=as_of,
+        child_task_id={"tenant_id": tenant_id, "id": str(task["id"])} if check_task_binding else None,
+        check_task_binding=check_task_binding,
+    ):
+        return False, True
 
     if approval_list:
         for ref in approval_list:
@@ -1732,7 +1718,7 @@ def validate_dispatch_preconditions(
         auth_ok, hash_ok = _default_schedule_auth_check(
             conn, tenant_id=tenant_id, work=work, task=task, as_of=effective_as_of,
             authorization_factory=authorization_factory,
-            full_execution_recheck=True,
+            check_task_binding=True,
         )
     if capability_checker is not None:
         cap_ok = bool(capability_checker(task, work))

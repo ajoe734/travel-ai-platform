@@ -6,27 +6,47 @@
 
 ## FV1-UI-MERCHANT-DEV-3 排程授權隔離
 
+### 現行規則
+
+- **有效性判斷只有一套**：排程閘道 `engine._default_schedule_auth_check` 呼叫
+  `AuthorizationService.is_execution_authorization_effective`，它與實際派送的 `mark_dispatched` 共用
+  `_check_authorization_still_valid` 和 `PostgresAuthorizationRepository.recheck`。暫停、撤回、到期、批准人權限、
+  範圍與 root／child 綁定都在授權模組判斷，engine 不另寫規則。閘道以 `readonly=True` 重驗，不鎖列、不補 item
+  binding、不消耗額度。`services/publication/worker.py` 傳入自行組出的渠道單項，因此不驗任務綁定
+  （`check_task_binding=False`），授權與依據的有效性仍走同一入口。
+- **單筆拒絕不中斷整批**：閘道以 `as_of` 判斷，`mark_dispatched` 以資料庫時鐘重查，兩者之間授權可能失效。
+  `run_due_schedules` 遇到 `AuthorizationError` 時，先回滾授權記錄與 claim 所在的 savepoint，再寫一筆
+  `execution.schedule_blocked`（含 outbox，有指定負責人時另建升級），回 `BLOCK`／`AUTHORIZATION_INVALID` 並續跑。
+  該筆沒有 attempt、租約、`SENT` 或渠道呼叫，恢復後沿用原操作鍵。
+- **其他錯誤照舊外拋**：非授權例外不攔截。`dispatch_task` 直接派送維持拋出 `AuthorizationError`。
+
+### 2026-12-29 接回 #575
+
+以 `b91274f9` 正常合併 `origin/dev` `0c2bf831`，保留原提交。前兩輪把唯讀重驗寫成 `preview_recheck`
+與逐筆參照判斷兩條路徑，本輪併回 `recheck(readonly=True)` 與單一服務入口，並移除 worker 為測試替身保留的分支。
+
+| 驗收觸發 | 證據 | 結果與限制 |
+| --- | --- | --- |
+| 基準重現整批中斷 | 在 `0c2bf831` 匯出目錄執行 `tests/full_v1/execution/test_schedule_authorization_isolation.py`，經 `ExecutionWorker.run_due_schedules` 派送三筆 | 基準：中間筆的 `AuthorizationError` 從 `run_due_schedules` 拋出，第三筆未處理，1 failed、1 passed。修正版：`DISPATCH / BLOCK / DISPATCH`，2 passed。儲存層為記憶體替身，基準未在 PostgreSQL 執行 |
+| 閘道通過後才暫停或撤回 | `test_standing_rule_schedule.py::test_grant_invalidated_after_gate_blocks_only_that_schedule`，正式儲存、授權服務與暫停／撤回命令，僅渠道為 mock。先斷言閘道三筆皆 `DISPATCH`，再驗直接派送拋錯與批次結果 | 本機無 PostgreSQL，skip。以同 SHA hosted `db-repository-tests` 為準 |
+| claim 後失敗的 savepoint 回滾 | `test_authorization_failure_after_claim_rolls_back_savepoint_and_keeps_original_key`。租約寫入後在同一 savepoint 注入暫停並重查，核對狀態、租約、fence、授權綁定、派送紀錄皆未留下，下一輪原鍵派送一次 | 同上。失效時點由測試子類注入 |
+| 派送前已暫停、撤回、過期、範圍不符、跨租戶，以及暫停後恢復 | 同檔既有兩例 | 同上 |
+| 非授權例外外拋 | `test_direct_dispatch_and_non_authorization_error_still_raise` | 本機通過 |
+
+此修正承接原卡 `FV1-UI-MERCHANT` 的執行層缺口。持續規則預覽、暫停、撤回介面與外部驗收仍留在原卡。
+
 ### 2026-12-27 第二輪退修定位與證據（`2cd9547b` 之後）
 
 本輪承接 reviewer 的 R1--R5。`preview_recheck` 原本把 `auth["work_id"]` 的 dict
 傳給 `authority.current`，正式 GROUP + child 排程會在 psycopg 參數轉換時拋
 `ProgrammingError`；現在唯讀及寫入路徑共用 `_task`／`_child`，只差是否取列鎖、建立
 item binding。完整 ExecutionAuthorization 的 issue/use/root/child 預檢只從
-`validate_dispatch_preconditions` 啟用；唯讀排程預覽則逐筆透過
-`is_execution_authorization_reference_effective` 重驗 approval/grant，不再以 approval
-資料表取代持續規則生命週期。
+`validate_dispatch_preconditions` 啟用。（`preview_recheck` 與逐筆參照判斷已於 2026-12-29 併回單一入口，見上節。）
 
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與結果 | 未驗項／限制 |
 | --- | --- | --- | --- | --- |
 | R1/R3：預覽與派送共用完整授權重驗 | `services/authorization/repository.py::_task/_child/recheck/preview_recheck`；`services/authorization/service.py::is_execution_authorization_effective`。 | 舊 preview child 呼叫把 dict 當 SQL 參數；且未核對 root/child owner revision、use hash 與 item binding。修正版重用同一組 root/child 查核；唯讀不鎖列、不寫 use 或 binding。 | `/tmp/venv/bin/python -B -m pytest -q tests/full_v1/execution/test_schedule_authorization_isolation.py tests/full_v1/authorization/test_standing_rules.py tests/authorization_service_test.py`：86 passed。 | 本機無 PostgreSQL URL；R1 的正式 adapter probe 與 PG 實跑待 hosted `db-repository-tests`。 |
 | R4：正式 grant GROUP + child、暫停與拒絕 | `tests/db/full_v1_execution/test_standing_rule_schedule.py`。每筆建立獨立 service/policy version 的 `AUTHORITY_GRANT`、GROUP root、ACTION child、ExecutionAuthorization、AuthorizationUse 與 schedule。 | 本候選修正測試資料的重複 `external_ref` 與 child contract version，並令三筆 due_at 依序錯開；中間筆在排程前正式 `pause_standing_rule`。hosted run 顯示拒絕後的 RLS 讀取少了 actor context，造成兩案在 `_unclaimed` 讀到 `None`；修正版改以正式 `full_v1.store_transaction` 讀取，保留 tenant 與 actor 上下文。 | `/tmp/venv/bin/python -m pytest -q tests/db/full_v1_execution/test_standing_rule_schedule.py`：2 skipped（缺 DB URL）。候選 `859e5c8d` 的 hosted `db-repository-tests` run 52128149904 / job 161188533969：3 failed、1695 passed（exit 1）；其中本檔 2 例皆為上述 RLS 測試上下文問題。 | 本 VM 沒有 PostgreSQL URL；修正後的新 SHA 必須重新由 hosted PostgreSQL 實跑。 |
-
-此修正承接原卡 `FV1-UI-MERCHANT` 的執行層缺口，不包含其持續規則預覽、暫停、撤回 UI 或外部驗收。`evaluate_due_schedules` 使用唯讀 `lock_rows=False` 路徑，逐筆透過 `AuthorizationService.is_execution_authorization_reference_effective` 重驗 approval/grant；實際派送則透過 `is_execution_authorization_effective` 與 `mark_dispatched` 重驗完整授權。查詢不建立 AuthorizationUse、不扣用量也不寫授權紀錄。
-
-| 驗收觸發 | 實作與可重跑證據 | 本機結果與限制 |
-| --- | --- | --- |
-| 中間一筆在閘道通過後才被拒絕 | `ExecutionWorker.dispatch_task` 將 `AuthorizationError` 限縮於授權記錄／claim savepoint；回滾後只寫該 Work 的 `execution.schedule_blocked` 並回 `BLOCKED_AUTHORIZATION`。`tests/full_v1/execution/test_schedule_authorization_isolation.py` 以三個不同 Work／授權替身驗證兩筆繼續派送，中間一筆零 attempt、零 lease、零渠道寫入，且直接派送及非授權例外仍拋出。 | `/tmp/venv/bin/python -m pytest -q tests/full_v1/execution tests/full_v1/authorization tests/authorization_service_test.py`：217 passed。外部渠道為 `OtaDelayedPublicationMock`。 |
-| 持續規則生命週期與範圍 | PG 案例使用正式 `pause_standing_rule`／`resume_standing_rule` 與 `revoke_approval`；每筆各自持有 rule，並以 GROUP + ACTION child 走正式排程入口。晚到案例還核對 outbox 和 escalation。 | 本 VM 未提供 PostgreSQL 連線，兩個案例由 pytest 收集後 skip；待同 SHA hosted `db-repository-tests` 實跑，不能宣稱 PG 已通過。 |
 
 ## 驗收與證據對照表
 
@@ -35,7 +55,7 @@ item binding。完整 ExecutionAuthorization 的 issue/use/root/child 預檢只�
 | 工作台重啟可讀回同一 Work、決策、任務、嘗試與證據（V1-AT-055、UI-03） | `services/workbench/repository.py::PostgresWorkbenchRepository`；`services/workbench/service.py::WorkbenchService`（強制明確注入 `repository`，省略或 `None` 皆拋 `TypeError`）；`services/authorization/canonical_json.py`（`canonicalization_version=travel-canonical-json-v1`、payload hash 帶 `travel-approval-v1` 前綴）；`db/repository/work_repository.py`；`db/repository/execution_repository.py` | 舊版使用記憶體 `WorkbenchRepository` 與自製 tick；新版所有讀寫（含 proposal draft、decision、authorization、attempt、observation、evidence、outbox）落盤 PostgreSQL，重啟新建 `WorkbenchService` 可讀回同一狀態並修補詳情 `missing_fields` 一致性 | 本機：`/tmp/v/bin/python -m pytest tests/workbench_service_test.py tests/full_v1_application_views/test_work_view_consistency.py -v`（38 passed, 2 subtests）；PG 測試：`tests/db/full_v1_execution/test_workbench_persistence_and_auth.py::test_workbench_restart_persistence_fv1_auth_and_io_outside_tx`（本機略過） | 本機 VM 無 PostgreSQL 執行個體，PG 測試待 hosted CI `db-repository-tests` 執行驗證 |
 | FV1-AUTH 整合與撤權隔離（V1-AT-046） | `services/workbench/service.py::request_decision_with_nonce`/`submit_decision`；`PostgresWorkbenchRepository::approve_decision_and_start_execution`；`services/execution/worker.py::PostgresExecutionStorage.mark_dispatched_authorization` | 舊版只消費自身 `DecisionRequest`，且直接實例化 `PostgresExecutionStorage` 時可能略過派送前重查；新版於同一短交易寫入 `ApprovalRecord`、`ExecutionAuthorization`、`AuthorizationUse`，`mark_dispatched_authorization` 無論是否注入 factory 皆透過 `AuthorizationService.mark_dispatched` 強制重查授權與 `owner_revision`；撤權後阻止未送出子項，已送出仍可查核 | PG 測試：`tests/db/full_v1_execution/test_workbench_persistence_and_auth.py::test_revoking_approval_blocks_unsent_dispatch_while_sent_task_reconciles` | 同上（待 hosted CI `db-repository-tests`） |
 | 原子接手、交還重讀與多執行者單一副作用（V1-AT-033、034、049、J-11、SD-W-04/05） | `services/execution/engine.py::take_over_work`/`assert_ai_reply_allowed`/`return_work_to_ai`/`aggregate_work`；`services/execution/worker.py::ExecutionWorker.dispatch_task`/`_commit_observation`；`db/repository/execution_repository.py::claim_unsent_task_for_dispatch` | 接手同交易寫入 `REPLY` + `EXECUTION` 並原子增加 `owner_revision`、取消未送出任務及對應排程、保留 `waiting_external.responsible` 為新接手人、拒絕過期 AI 回覆與派送；交還於交易外重讀來源，保留人工修改並標示衝突；競爭執行者以原子 lease/fence 保證僅一次外部寫入，過期 fence 不可覆寫狀態 | 本機：`/tmp/v/bin/python -m pytest tests/full_v1/execution/test_execution_worker_and_lifecycle.py -v`（8 passed）；PG 測試：`tests/db/full_v1_execution/test_takeover_return_and_concurrency.py` | PG 多執行緒實測待 hosted CI `db-repository-tests` |
-| UNKNOWN 只查核、PENDING 保留等待、inbox 去重/衝突/亂序/矛盾、排程重驗（V1-AT-028、032、045、046、057） | `services/execution/policy.py::next_step`/`classify_event`/`revalidate_schedule`；`services/execution/engine.py::process_inbound_event`/`evaluate_due_schedules`/`_default_schedule_auth_check`/`_default_capability_check`/`check_overdue_deadlines`；`services/authorization/service.py::is_execution_authorization_reference_effective`；`services/execution/worker.py::ExecutionWorker.run_due_schedules`/`_commit_observation`；`db/repository/outbox_inbox_repository.py` | `UNKNOWN` 與過期租約只進唯讀 `reconcile_task`（依 `reason_code` 紀錄 `CONNECTION_RESET`/`TIMEOUT`/`PARSE_ERROR` 觀察值），逾期建立冪等 `Escalation` 不轉 `FAILED`；重複 inbox 事件 ACK、hash 衝突隔離、舊序號略過、終態矛盾建 `Escalation` 不覆寫原證據；排程唯讀閘道與實際派送共用授權服務的 approval/grant 有效性判定，包含持續規則暫停、撤回、到期和 approver 權限；若閘道後才失效，僅該筆在 savepoint 回滾後記 `execution.schedule_blocked`，不建立 lease、attempt 或供應商寫入，批次繼續處理其餘到期項；仍重驗批准內容 hash、`owner_revision`、`capability_evidence` 四維能力與 `source_version` | 本機：`/tmp/venv/bin/python -m pytest -q tests/full_v1/execution tests/full_v1/authorization tests/authorization_service_test.py`（217 passed）；單元隔離：`tests/full_v1/execution/test_schedule_authorization_isolation.py` | PostgreSQL `operation_schedule`/持續規則整合案例需 hosted CI `db-repository-tests`；未執行真實供應商 |
+| UNKNOWN 只查核、PENDING 保留等待、inbox 去重/衝突/亂序/矛盾、排程重驗（V1-AT-028、032、045、046、057） | `services/execution/policy.py::next_step`/`classify_event`/`revalidate_schedule`；`services/execution/engine.py::process_inbound_event`/`evaluate_due_schedules`/`_default_schedule_auth_check`/`_default_capability_check`/`check_overdue_deadlines`；`services/authorization/service.py::is_execution_authorization_effective`；`services/execution/worker.py::ExecutionWorker.run_due_schedules`/`_commit_observation`；`db/repository/outbox_inbox_repository.py` | `UNKNOWN` 與過期租約只進唯讀 `reconcile_task`（依 `reason_code` 紀錄 `CONNECTION_RESET`/`TIMEOUT`/`PARSE_ERROR` 觀察值），逾期建立冪等 `Escalation` 不轉 `FAILED`；重複 inbox 事件 ACK、hash 衝突隔離、舊序號略過、終態矛盾建 `Escalation` 不覆寫原證據；排程唯讀閘道與實際派送共用授權服務的 approval/grant 有效性判定，包含持續規則暫停、撤回、到期和 approver 權限；若閘道後才失效，僅該筆在 savepoint 回滾後記 `execution.schedule_blocked`，不建立 lease、attempt 或供應商寫入，批次繼續處理其餘到期項；仍重驗批准內容 hash、`owner_revision`、`capability_evidence` 四維能力與 `source_version` | 本機：`/tmp/venv/bin/python -m pytest -q tests/full_v1/execution tests/full_v1/authorization tests/authorization_service_test.py`（217 passed）；單元隔離：`tests/full_v1/execution/test_schedule_authorization_isolation.py` | PostgreSQL `operation_schedule`/持續規則整合案例需 hosted CI `db-repository-tests`；未執行真實供應商 |
 | 停止只阻未送、部分成功不結案、缺證據或必要通知未送達不得完成（V1-AT-029、030、035、049、J-15/16） | `services/execution/policy.py::aggregate_children`/`plan_stop`/`work_status_after_stop`；`services/execution/engine.py::stop_work`/`aggregate_work`；`db/repository/execution_repository.py::cancel_unsent_task`；`db/repository/work_repository.py::list_outstanding_obligations` | `stop_work` 以單一條件寫入競爭取消未送出項及排程，已送出（含 `EXECUTING`/`VERIFYING`）於 `stopped=True` 彙整維持 `WAITING_EXTERNAL` 待查核；任一必要子項失敗且有成功項時為 `PARTIAL`；缺少 `CompletionEvidence` 停在 `VERIFYING`；必要 `notification_condition` 未 `DELIVERED` 阻擋 `COMPLETED` | 本機：`/tmp/v/bin/python -m pytest tests/full_v1/execution/ -v`（32 passed）；PG 測試：`tests/db/full_v1_execution/test_stop_and_aggregate.py`、`test_dispatch_restart_and_fencing.py` | PG 實測待 hosted CI `db-repository-tests` |
 | 不再進入舊 tick 或記憶體路徑，外部 I/O 不佔用長資料庫交易 | 已徹底移除 `WorkbenchService.advance_execution`、`services/workbench/repository.py` 的 `__getattr__` 相容入口，以及 `services/workbench/service.py` 的 `_called_from_tests` 測試框架偵測、替身匯入與隱性建構（無論正式或測試環境皆須明確注入 `repository`）；`ExecutionWorker` 嚴格切分 TX1 -> 外部 I/O -> TX2 | `git grep -n -E 'advance_execution\|__getattr__\|tests\.\|InMemoryWorkbenchRepository\|_called_from_tests\|inspect\.currentframe' services/workbench/ services/execution/ db/repository/` 0 筆；`WorkbenchService()` 於 pytest 脈絡亦拋 `TypeError`；`tests/full_v1_application_views/test_work_view_consistency.py` 改為明確注入並全數通過 | 本機非 DB 全套（`1209 passed, 172 subtests passed`）、工作台/視圖/執行層（`70 passed, 2 subtests passed`）、`validate_repository.py`、`eng09_preflight.py`、`check_secret_hygiene.py`、`node tests/workbench_frontend_test.cjs`（11/11）、`node tests/prototype-regression.cjs`（18/18）均通過 | `tests/db/full_v1_execution/`（10 skipped）與 `tests/db/`（21 passed, 266 skipped）因本機 VM 無 PostgreSQL 16，待 hosted CI `db-repository-tests` 驗證 |
 

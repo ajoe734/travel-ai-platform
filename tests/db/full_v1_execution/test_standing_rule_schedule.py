@@ -5,10 +5,12 @@ from copy import deepcopy
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from psycopg.types.json import Jsonb
 
 from db.repository import db, execution_repository, full_v1, work_repository
 from services.authorization.canonical_json import payload_hash
+from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.service import AuthorizationService
 from services.execution.worker import ExecutionWorker, PostgresExecutionStorage
@@ -176,3 +178,106 @@ def test_due_grant_schedules_fail_closed_for_paused_revoke_expiry_scope_and_cros
             for row in rows.values():
                 _unclaimed(conn, tenant, row)
                 assert any(e["event_type"] == "execution.schedule_blocked" for e in work_repository.list_work_events(conn, tenant_id=tenant, work_id=row["work"]))
+
+
+def _late_setup(admin_database_url, app_database_url):
+    """三筆已到期排程，各有自己的 Work、持續規則與授權。as_of 取自資料庫時鐘，落在授權仍有效時。"""
+    ctx = setup_store(admin_database_url, app_database_url)
+    tenant, actor, account = ctx["tenant_id"], ctx["actor"], ctx["account_id"]
+    base = datetime.now(timezone.utc)
+    now, expiry, observed = base.isoformat(), (base + timedelta(hours=2)).isoformat(), (base - timedelta(minutes=5)).isoformat()
+    employee = {"actor_kind": "EMPLOYEE", "actor_id": actor}; authority = _ScheduleAuthority(employee)
+    connector = make_mock_connector(tenant, account, observed); calls, send = [], connector.submit_publication
+    connector.submit_publication = lambda *a, **kw: (calls.append(a[1]), send(*a, **kw))[1]  # type: ignore[method-assign]
+    with db.connect(app_database_url) as conn:
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+            record_publication_capability(conn, tenant_id=tenant, account_id=account, checked_at=observed)
+            service = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=authority))
+            rows = [
+                _due(conn=conn, url=app_database_url, tenant=tenant, actor=actor, account=account, source=ctx["source_id"], authority=authority, service=service, now=now, expiry=expiry, observed=observed, employee=employee, label=f"late-{i}", schedule_at=(base - timedelta(seconds=3 - i)).isoformat())
+                for i in range(3)
+            ]
+            as_of = conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
+    return tenant, actor, employee, authority, connector, calls, rows, as_of
+
+
+def _assert_late_block(url, tenant, actor, row):
+    """拒絕後只留下事件與升級。claim、授權綁定與派送紀錄都已隨 savepoint 回滾。"""
+    with db.connect(url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        _unclaimed(conn, tenant, row)
+        assert conn.execute(
+            """SELECT lease_fence_token,authorization_use_id,manifest_item_id FROM execution_task
+               WHERE tenant_id=%s AND id=%s""", (tenant, row["task"]["id"])).fetchone() == (None, None, None)
+        assert conn.execute(
+            """SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND (
+                 (operation='authorization.dispatch' AND actor_id=%s) OR (operation='authorization.item' AND actor_id=(
+                   SELECT id FROM authorization_use WHERE tenant_id=%s AND authorization_id=%s)))""",
+            (tenant, row["auth"]["id"], tenant, row["auth"]["id"])).fetchone()[0] == 0
+        events = [e["event_type"] for e in work_repository.list_work_events(conn, tenant_id=tenant, work_id=row["work"])]
+        assert events.count("execution.schedule_blocked") == 1 and "execution.dispatch_started" not in events
+        assert conn.execute("SELECT count(*) FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s AND event_type='execution.schedule_blocked'", (tenant, row["work"])).fetchone()[0] == 1
+        assert len(work_repository.list_escalations_for_work(conn, tenant_id=tenant, work_id=row["work"])) == 1
+
+
+@pytest.mark.parametrize("change", ["paused", "revoked"])
+def test_grant_invalidated_after_gate_blocks_only_that_schedule(admin_database_url, app_database_url, change):
+    """閘道依 as_of 判定仍有效，mark_dispatched 依資料庫時鐘發現已暫停或撤回。全程走正式儲存與授權服務。"""
+    tenant, actor, employee, authority, connector, calls, rows, as_of = _late_setup(admin_database_url, app_database_url)
+    middle, grant = rows[1], rows[1]["grant"]["id"]
+    with db.connect(app_database_url) as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        service = _factory(authority)(conn, tenant)
+        if change == "paused":
+            service.pause_standing_rule(tenant_id=tenant, approval_id=grant, paused_by=employee, reason="paused after gate", expected_sequence=0, idempotency_key="late-pause")
+        else:
+            changed_at = conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
+            service.revoke_approval(tenant_id=tenant, approval_id=grant, revoked_by=employee, reason="revoked after gate", effective_at=changed_at, created_at=changed_at)
+    storage = PostgresExecutionStorage(lambda: db.connect(app_database_url), actor_id=actor, authorization_factory=_factory(authority))
+    with storage.short_tx(tenant) as conn:
+        gate = storage.evaluate_due_schedules(conn, tenant_id=tenant, as_of=as_of)
+        assert [(item["task_id"], item["action"]) for item in gate] == [(row["task"]["id"], "DISPATCH") for row in rows]
+    worker = ExecutionWorker(storage, connector)
+    # 直接派送維持拋出授權錯誤，不留下任何寫入。
+    with pytest.raises(AuthorizationError, match="AUTHORIZATION_REVOKED"):
+        worker.dispatch_task(tenant, middle["task"]["id"], holder="direct", now=as_of)
+    assert calls == []
+
+    result = worker.run_due_schedules(tenant, as_of=as_of, holder="late", now=as_of, escalation_owner=employee)
+    assert [(item["task_id"], item["action"]) for item in result] == [
+        (row["task"]["id"], action) for row, action in zip(rows, ("DISPATCH", "BLOCK", "DISPATCH"))]
+    assert result[1]["reasons"] == ("AUTHORIZATION_INVALID",)
+    assert calls == [rows[0]["task"]["business_key"], rows[2]["task"]["business_key"]]
+    _assert_late_block(app_database_url, tenant, actor, middle)
+
+
+class _InvalidatedAfterClaimStorage(PostgresExecutionStorage):
+    """在 claim 寫入租約後注入失效：同一 savepoint 內以正式命令暫停規則並重查。"""
+
+    target = authority = employee = grant = None
+
+    def claim_unsent_task_for_dispatch(self, conn, **kwargs):
+        claimed = super().claim_unsent_task_for_dispatch(conn, **kwargs)
+        if kwargs["task_id"] == self.target:
+            assert claimed["status"] == "EXECUTING" and claimed["lease_holder"] == kwargs["holder"]
+            tenant = kwargs["tenant_id"]
+            _factory(self.authority)(conn, tenant).pause_standing_rule(tenant_id=tenant, approval_id=self.grant, paused_by=self.employee, reason="paused after claim", expected_sequence=0, idempotency_key="claim-pause")
+            work = self.get_work(conn, tenant_id=tenant, work_id=str(claimed["work_id"]))
+            self.mark_dispatched_authorization(conn, tenant_id=tenant, work=work, task=claimed, now=kwargs["now"])
+        return claimed
+
+
+def test_authorization_failure_after_claim_rolls_back_savepoint_and_keeps_original_key(admin_database_url, app_database_url):
+    tenant, actor, employee, authority, connector, calls, rows, as_of = _late_setup(admin_database_url, app_database_url)
+    connect, factory = (lambda: db.connect(app_database_url)), _factory(authority)
+    storage = _InvalidatedAfterClaimStorage(connect, actor_id=actor, authorization_factory=factory)
+    storage.target, storage.grant = rows[1]["task"]["id"], rows[1]["grant"]["id"]
+    storage.authority, storage.employee = authority, employee
+
+    result = ExecutionWorker(storage, connector).run_due_schedules(tenant, as_of=as_of, holder="late", now=as_of, escalation_owner=employee)
+    assert [item["action"] for item in result] == ["DISPATCH", "BLOCK", "DISPATCH"]
+    assert calls == [rows[0]["task"]["business_key"], rows[2]["task"]["business_key"]]
+    _assert_late_block(app_database_url, tenant, actor, rows[1])
+
+    # 暫停也在 savepoint 內回滾，規則仍有效：下一輪以原操作鍵派送一次，已送出的兩筆不重送。
+    again = ExecutionWorker(PostgresExecutionStorage(connect, actor_id=actor, authorization_factory=factory), connector).run_due_schedules(tenant, as_of=as_of, holder="again", now=as_of)
+    assert (rows[1]["task"]["id"], "DISPATCH") in [(item["task_id"], item["action"]) for item in again]
+    assert sorted(calls) == sorted(row["task"]["business_key"] for row in rows)

@@ -576,36 +576,20 @@ class PostgresAuthorizationRepository:
             self.conn.execute("""UPDATE execution_task SET authorization_use_id=%s,manifest_item_id=%s
                 WHERE tenant_id=%s AND id=%s""", (use["id"], item, self.tenant, child["id"]))
 
-    def recheck(self, auth, now, *, dispatch, child=None):
+    def recheck(self, auth, now, *, dispatch, child=None, readonly=False):
+        """派送前重驗。``readonly`` 供閘道預覽，不鎖列、不補 item binding。"""
         previous = self.get_idempotency(self.tenant, auth["work_id"]["id"], "issue", auth["root_business_key"])
         require(previous and previous["result_ref"]["id"] == auth["id"])
-        self.validate_issue(auth, now)
+        self.validate_issue(auth, now, readonly=readonly)
         use = self.get_authorization_use(self.tenant, auth["id"])
         if dispatch:
             require(use)
         if use:
-            item, payload = self._task(auth, use, bound=True)
+            item, payload = self._task(auth, use, bound=True, readonly=readonly)
             if dispatch:
                 require((item is None) == (child is not None))
                 if child is not None:
-                    self._child(auth, use, child, payload=payload)
-
-    def preview_recheck(self, auth, now, *, child=None):
-        """唯讀版派送前重驗，供排程閘道預覽使用。
-
-        不取得 ``FOR UPDATE``、不建立 item binding，也不寫入 idempotency；但和
-        ``recheck(... dispatch=True)`` 一樣核對目前 Work、授權範圍與持續規則。
-        """
-        previous = self.get_idempotency(self.tenant, auth["work_id"]["id"], "issue", auth["root_business_key"])
-        require(previous and previous["result_ref"]["id"] == auth["id"])
-        self.validate_issue(auth, now, readonly=True)
-        use = self.get_authorization_use(self.tenant, auth["id"])
-        require(use)
-        # 唯讀路徑重用正式 recheck 的 root/child 邏輯；唯一差異是不加列鎖也不補 binding。
-        item, payload = self._task(auth, use, bound=True, readonly=True)
-        require((item is None) == (child is not None))
-        if child is not None:
-            self._child(auth, use, child, payload=payload, readonly=True)
+                    self._child(auth, use, child, payload=payload, readonly=readonly)
 
     def put_authorization_use_if_absent(self, tenant, key, use):
         a = self.get_authorization(tenant, key)
