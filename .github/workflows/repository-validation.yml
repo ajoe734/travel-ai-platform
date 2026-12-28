@@ -14,71 +14,67 @@ on:
 
 permissions:
   contents: read
-  # synchronize 時只用來取消同一 workflow、較舊 PR head 的完整 run；fork PR 的 token
-  # 仍由 GitHub 降為唯讀，該情境會記錄限制而不嘗試取消。
-  actions: write
 
-# 快速與完整使用不同群組，手動完整驗證不會取消快速檢查；完整群組另綁 head SHA。
-# `ci-full` 標籤事件不可取消相同 SHA 的既有完整 run：重複標籤會保留既有 run 並排隊，
-# 而派工器的 operation key 才是同 SHA 只觸發一次完整驗證的權威去重。每次 push 各自保留。
+# 同一 PR 的新提交會取代舊 fast。重跑、標籤和 push 不得反向取消 fast。
+# 完整檢查由派工器依 PR 與 head 去重，保留同 SHA 已在跑的手動檢查。
 concurrency:
   group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' &&
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && github.run_attempt == 1 &&
         format('fast-{0}', github.event.pull_request.number) ||
         github.event.label.name == 'ci-full' && format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
         format('run-{0}', github.run_id) }}
-  # 僅 PR 更新取消舊快速檢查；不可由第二個 ci-full 標籤取消同 SHA 的完整檢查。
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == 1 }}
 
 jobs:
-  # workflow-level fast 群組只取消舊 fast。新版 head 對舊 full 的 supersession 由 API
-  # 精確比對 workflow、pr-full 與 head SHA 後取消；不要用完整群組作 fence，否則同 SHA
-  # 的 synchronize 與 ci-full 會互相取消。fork PR 的 token 唯讀，明確記錄為未取消。
+  # 新版可能已不命中 Workbench paths。由無 paths 限制的流程一次清理兩者，
+  # 只給這個不檢出 PR 程式碼的工作取消權限。來自 fork 的權杖只能讀取。
   cancel-stale-full:
     if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
-    name: cancel-stale-full
+    permissions:
+      actions: write
+      pull-requests: read
     runs-on: ubuntu-24.04
-    env:
-      CURRENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
-      WORKFLOW_PATH: .github/workflows/repository-validation.yml
     steps:
-      - name: Cancel only older full validation heads
+      - name: Cancel older full runs for this PR
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -euo pipefail
-          if [ "$IS_FORK" = "true" ]; then
-            echo "Fork PR token is read-only; cannot cancel older full runs." | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$IS_FORK" == true ]]; then
+            echo "Fork PR token is read-only; cannot cancel older full runs." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          stale_runs="$RUNNER_TEMP/stale-full-runs"
-          : > "$stale_runs"
-          for status in queued in_progress; do
-            curl --fail-with-body --silent --show-error \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs?event=pull_request&status=$status&per_page=100" \
-              | jq -r --arg workflow_path "$WORKFLOW_PATH" --arg head "$CURRENT_HEAD_SHA" --argjson pr "$PR_NUMBER" '
-                  .workflow_runs[]
-                  # `run-name` replaces both API name fields with `pr-full <sha>`.
-                  # `.path` remains the stable workflow filename for this run.
-                  | select(.path == $workflow_path)
-                  | select(.display_title | startswith("pr-full "))
-                  | select(.pull_requests | any(.number == $pr))
-                  | select(.head_sha != $head)
-                  | .id' >> "$stale_runs"
-          done
-          sort -u "$stale_runs" -o "$stale_runs"
-          while IFS= read -r run_id; do
-            [ -n "$run_id" ] || continue
-            curl --fail-with-body --silent --show-error \
-              -X POST -H "Authorization: Bearer $GH_TOKEN" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$run_id/cancel"
-            echo "Cancelled stale full run $run_id (head differs from $CURRENT_HEAD_SHA)." | tee -a "$GITHUB_STEP_SUMMARY"
-          done < "$stale_runs"
+          repo="repos/$GITHUB_REPOSITORY"
+          # run-name 也會覆寫 API name。逐頁核對固定路徑、事件、PR 與完整標題，
+          # 保留切換前執行、同版手動檢查及其他流程。列完再取消，避免分頁位移。
+          gh api --paginate --method GET "$repo/actions/runs" -f event=pull_request -f branch="$HEAD_REF" -F per_page=100 |
+            jq -r --argjson pr "$PR_NUMBER" --arg head "$HEAD_SHA" '
+              .workflow_runs[]
+              | select(.path == ".github/workflows/repository-validation.yml" or
+                       .path == ".github/workflows/workbench-browser.yml")
+              | select(.event == "pull_request" and any(.pull_requests[]?; .number == $pr))
+              | select(.status | IN("queued", "in_progress", "pending", "requested", "waiting"))
+              | select(.head_sha != $head and .display_title == ("pr-full " + .head_sha))
+              | .id' | sort -u > "$RUNNER_TEMP/stale-full-runs"
+          while read -r id; do
+            # 舊 synchronize 可能排隊到新 head 已出現，不能用舊事件取消新 head。
+            live_head=$(gh api "$repo/pulls/$PR_NUMBER" --jq '.head.sha')
+            if [[ "$live_head" != "$HEAD_SHA" ]]; then
+              echo "PR head changed; leaving cancellation to the newer event."
+              exit 0
+            fi
+            if gh api --silent --method POST "$repo/actions/runs/$id/cancel"; then
+              echo "Requested cancellation of stale full run $id for PR #$PR_NUMBER ($HEAD_SHA)." | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              # 列舉後自行結束是正常競態，其餘取消錯誤必須讓工作失敗。
+              status=$(gh api "$repo/actions/runs/$id" --jq '.status')
+              [[ "$status" == completed ]] || exit 1
+            fi
+          done < "$RUNNER_TEMP/stale-full-runs"
 
   validate:
     if: github.event.action != 'labeled' || github.event.label.name == 'ci-full'
