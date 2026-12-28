@@ -72,6 +72,8 @@ class ReviewedFailureDispatchTests(unittest.TestCase):
         request = self.adapter.deliver.call_args.args[0]
         self.assertEqual(request.metadata["dispatch_role"], "owner")
         self.assertEqual(request.metadata["dispatch_candidate_sha"], self.case.task["candidate_sha"])
+        self.assertIn("PR_URL=" + self.case.task["pr_url"], request.message)
+        self.assertIn(event["metadata"]["task"]["candidate_ci_repair"]["failed_job"], request.message)
         supervisor.save_runtime_state(self.config, self.state)
         self.state = supervisor.load_runtime_state(self.config)
         self.state["workers"].clear()

@@ -44,6 +44,7 @@ class ChairPolicyTests(unittest.TestCase):
             self.assertEqual(bool(candidate_ci_recovery_identity(task, purpose=CANCELLED_CI_RETRY)), number == 581)
             self.assertEqual(candidate_ci_recovery_identity(task, purpose=CANDIDATE_CI_REPAIR)["owner"], task["owner"])
             self.assertEqual(candidate_ci_repair_context(board, task)["restored"], number == 584)
+            self.assertIsNone(candidate_ci_recovery_identity({**task, "reviewed_sha": None}))
             for command in ("handoff", "approve", "blocker"):
                 receipts = task["worker_outcomes"]
                 for key in ("role", "agent", "outcome", "candidate_sha", "candidate_generation", "at", "candidate_branch", "pr_url"):

@@ -2838,6 +2838,13 @@ def start_worker_for_request(
             if (repair_delivery_held(config, state, current_task, board, exclude_run_id=parent_run_id)
                     or is_agent_dispatch_paused(config, state, agent["id"], provider_report=provider_report)):
                 return False, "resource_admission:repair_held", None
+            repair = task_payload[CANDIDATE_CI_REPAIR]
+            request.message += (
+                f"\n原候選 {repair['candidate_sha']} 的完整檢查失敗，證據見 {repair['failed_job']}。"
+                f"在原分支 {task_branch} 續修，核對遠端與本機歷史後正常推送。"
+                f"以 PR_URL={repair['pr_url']}、新版 CANDIDATE_SHA 和原 CANDIDATE_BRANCH 重新 handoff，"
+                "新版須重新獨審及通過完整 CI。"
+            )
         if (
             current_task is not None
             and role == "owner"

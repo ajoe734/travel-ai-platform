@@ -77,7 +77,7 @@ def candidate_handoff_identity(
     retained = task.get("candidate_review_handoff")
     receipts = task.get("worker_outcomes")
     if purpose == CANDIDATE_CI_RECOVERED:
-        if task.get("reviewed_sha"):
+        if _has_review_evidence(task):
             return None
         # 舊版未寫此欄才可使用 owner 回執。start 的 null 一律不得恢復送審。
         if legacy and "candidate_review_handoff" not in task and isinstance(receipts, dict):
@@ -116,16 +116,19 @@ def candidate_ci_recovery_identity(
     return {**handoff, "pr_url": url}
 
 
-def blocked_reviewed_candidate(task: Mapping[str, Any]) -> bool:
-    """同代核准回執仍在時，不得以缺少 reviewed_sha 降為一般解阻。"""
-    if (task.get("status") != "blocked" or task.get("merge_sha")
-            or not (task.get("candidate_generation") or task.get("ci_status") or task.get("pr_url"))):
-        return False
+def _has_review_evidence(task: Mapping[str, Any]) -> bool:
+    """同代核准回執仍在時，不得以缺少 reviewed_sha 降為一般解阻或恢復待審。"""
     receipts = task.get("worker_outcomes")
     return bool(task.get("reviewed_sha") or (task.get("candidate_generation") and isinstance(receipts, dict) and any(
         isinstance(row, dict) and row.get("command") == "approve" and row.get("outcome") == "advanced"
         and row.get("candidate_generation") == task["candidate_generation"] for row in receipts.values()
     )))
+
+
+def blocked_reviewed_candidate(task: Mapping[str, Any]) -> bool:
+    return bool(task.get("status") == "blocked" and not task.get("merge_sha")
+                and (task.get("candidate_generation") or task.get("ci_status") or task.get("pr_url"))
+                and _has_review_evidence(task))
 
 
 def repair_held(row: Mapping[str, Any]) -> bool:
@@ -149,6 +152,7 @@ def repair_dispatch_current(task: Mapping[str, Any]) -> bool:
     """只有尚未換版的原作者可接回這次工程退修。"""
     repair = task.get(CANDIDATE_CI_REPAIR)
     return (isinstance(repair, dict) and task.get("status") == "in_progress"
+            and bool(repair.get("failed_job")) and bool(repair.get("blocker_fingerprint"))
             and not task.get("waiting_for") and not task.get("merge_sha") and not repair_held(task)
             and task["id"] == repair.get("task_id") and task.get("execution_branch") == repair.get("candidate_branch")
             and task.get("ci_status") == "failure" and task.get("ci_sha") == task.get("reviewed_sha") == task.get("candidate_sha")
