@@ -1316,6 +1316,112 @@ class CandidateLifecycleTest(unittest.TestCase):
         self.assertEqual(task["candidate_lifecycle_migrated_at"], migrated_at)
 
 
+def reviewed_failure_board(number=581):
+    """#581 保留送審，#584 在失敗後 start。只保留原生交易的結構化證據。"""
+    task_id, owner, reviewer, sha, generation, run = {
+        581: ("FV1-UI-WORKSPACE-UNBLOCK-MANUAL-UNBLOCK", "Antigravity", "Claude",
+              "af9fc0b8217cfcff7918805a85ace78af7ccd87f", "2a1ed26b9d194222babfad20e3e9cae3", 52130545908),
+        584: ("FV1-RAG-ANSWER-QUALITY-UNBLOCK-MANUAL-UNBLOCK", "Codex2", "Antigravity2",
+              "ec3c5d25429099876285065b9c697fdd141c3619", "b2ccdbdcbc9742c1bf392c17548bf5da", 52146103492),
+    }[number]
+    identity = dict(owner=owner, reviewer=reviewer, candidate_sha=sha, candidate_generation=generation,
+                    candidate_branch=f"{owner.lower()}/{task_id.lower()}")
+    repo = "https://github.com/ajoe734/travel-ai-platform"
+    receipts = {}
+    for minute, (cmd, outcome, role) in enumerate((
+        ("handoff", "advanced", "owner"), ("approve", "advanced", "reviewer"), ("blocker", "blocked", "owner")
+    )):
+        receipts[cmd] = dict(command=cmd, role=role, agent=identity[role], outcome=outcome,
+                             candidate_sha=sha, candidate_generation=generation,
+                             at=f"2026-12-27T17:0{minute}:00Z", summary="Codex2" if cmd == "blocker" else cmd)
+    task = dict(identity, id=task_id, title="Unblock", task_class="unblock", phase="test",
+                mutates_canonical=True, candidate_lifecycle_version=1, status="blocked", waiting_for="Codex2",
+                depends_on=[], artifacts=[], acceptance=[], next="待處理", last_update=receipts["blocker"]["at"],
+                reviewed_sha=sha, ci_sha=sha, ci_status="failure", pr_url=f"{repo}/pull/{number}",
+                ci_run_url=f"{repo}/actions/runs/{run}" + ("/job/161245988984" if number == 584 else ""),
+                candidate_review_handoff=identity if number == 581 else None, worker_outcomes=receipts)
+    blocker = dict(task_id=task_id, owner=owner, waiting_for="Codex2", status="open",
+                   message=task["next"], created_at=task["last_update"])
+    return dict(ai_status.default_state(), tasks=[task], blockers=[blocker], handoffs=[], agents=[])
+
+
+class ReviewedFailureResumeTests(unittest.TestCase):
+    def setUp(self):
+        import common
+        import github_bus
+        from test_github_bus import FullCiGateAndTriggerTests
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "ai-status.json"
+        self.log = self.root / "ai-activity-log.jsonl"
+        self.enterContext(mock.patch.dict(os.environ, {"AI_NAME": "Supervisor", "ORCH_STATUS_ROOT": str(self.root),
+                                                      "AI_STATUS_ROOT": str(self.root)}, clear=True))
+        for key, value in dict(ROOT=self.root, STATUS_FILE=self.path, LOG_FILE=self.log,
+                               CURRENT_WORK_FILE=self.root / "current-work.md", DASHBOARD_DIR=self.root / "dashboard",
+                               TASK_ARCHIVE_FILE=self.root / "archive.jsonl").items():
+            self.enterContext(mock.patch.object(ai_status, key, value))
+        self.fixture = FullCiGateAndTriggerTests()
+        self.config = self.fixture._config(status_file=self.path, activity_log_path=self.log)
+        self.config["paths"].update(state_file=str(self.root / "state.json"), event_queue=str(self.root / "queue.jsonl"),
+                                    approval_queue=str(self.root / "approval.json"))
+        (self.root / "state.json").write_text('{"workers": {}}')
+        self.enterContext(mock.patch.object(common, "load_config", return_value=self.config))
+        self.reads = self.enterContext(mock.patch.object(github_bus, "gh_json", side_effect=self.github))
+        self.seed()
+
+    def seed(self, number=581):
+        self.board = reviewed_failure_board(number)
+        self.task = self.board["tasks"][0]
+        self.fixture.SHA = self.task["candidate_sha"]
+        self.fixture.BRANCH = self.task["candidate_branch"]
+        self.fixture.PR_NUMBER = number
+        self.pr = self.fixture._full_obs(rv_run_updates={"conclusion": "failure"},
+                                        job_overrides={"validate": {"conclusion": "FAILURE"}})
+        self.runs = self.pr.pop("workflowRuns")
+        self.path.write_text(json.dumps(self.board))
+
+    def github(self, argv):
+        return copy.deepcopy(self.pr if argv[0] == "pr" else [{"workflow_runs": self.runs}])
+
+    def resume(self):
+        # 與管理器相同的 Supervisor transaction，在原生鎖內呼叫既有 handler。
+        runtime = ai_status._command_runtime()
+        def apply(state, _args):
+            ai_status.command_resume_blocked(state, [self.task["id"], "in_progress", "原分支續修"])
+        runtime.mutation_commands["supervisor-plan"] = apply
+        ai_status.TaskBoardCommandExecutor(runtime).execute("supervisor-plan", [])
+
+    def test_reviewed_failure_resumes_only_for_original_owner_and_keeps_history(self):
+        for number in (581, 584):
+            with self.subTest(pr=number):
+                self.seed(number)
+                self.resume()
+                result = json.loads(self.path.read_text())
+                task = result["tasks"][0]
+                self.assertEqual(task["status"], "in_progress")
+                self.assertEqual(task.get("execution_branch"), self.task["candidate_branch"])
+                for key in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation",
+                            "reviewed_sha", "ci_status", "ci_run_url", "ci_sha", "pr_url", "worker_outcomes"):
+                    self.assertEqual(task[key], self.task[key])
+                self.assertEqual(result["blockers"][0]["status"], "resolved")
+                self.assertNotIn("waiting_for", task)
+                self.assertFalse(result["handoffs"])
+                before = self.path.read_bytes(), self.log.read_bytes()
+                with self.assertRaises(SystemExit):
+                    self.resume()
+                self.assertEqual((self.path.read_bytes(), self.log.read_bytes()), before)
+
+    def test_missing_proof_cannot_be_replaced_by_reviewed_sha_or_prose(self):
+        self.seed(584)
+        self.task["worker_outcomes"].pop("handoff")
+        self.path.write_text(json.dumps(self.board))
+        before = self.path.read_bytes()
+        with self.assertRaises(SystemExit):
+            self.resume()
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.log.exists())
+
+
 class CandidateCiResumeTransactionTests(unittest.TestCase):
     def setUp(self) -> None:
         from control_plane.domain.chair_policy import open_blocker_fingerprint
