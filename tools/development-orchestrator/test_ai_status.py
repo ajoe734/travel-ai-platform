@@ -1388,10 +1388,12 @@ class ReviewedFailureResumeTests(unittest.TestCase):
     def github(self, argv):
         return copy.deepcopy(self.pr if argv[0] == "pr" else [{"workflow_runs": self.runs}])
 
-    def resume(self):
+    def resume(self, edit=None):
         # 與管理器相同的 Supervisor transaction，在原生鎖內呼叫既有 handler。
         runtime = ai_status._command_runtime()
         def apply(state, _args):
+            if edit:
+                edit(state)
             ai_status.command_resume_blocked(state, [self.task["id"], "in_progress", "原分支續修"])
         runtime.mutation_commands["supervisor-plan"] = apply
         ai_status.TaskBoardCommandExecutor(runtime).execute("supervisor-plan", [])
@@ -1425,6 +1427,122 @@ class ReviewedFailureResumeTests(unittest.TestCase):
             self.resume()
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.log.exists())
+
+    def assert_refused(self, operation):
+        def snapshot():
+            return tuple(f.read_bytes() if f.exists() else None for f in (
+                self.path, self.log, self.root / "current-work.md"))
+
+        before = snapshot()
+        with self.assertRaises(SystemExit):
+            operation()
+        self.assertEqual(snapshot(), before)
+
+    def test_stale_or_held_management_transaction_is_read_only(self):
+        for number in (581, 584):
+            for field, value in (("owner", "Claude2"), ("reviewer", "Codex"),
+                                 ("candidate_generation", "replaced"), ("candidate_branch", "other"),
+                                 ("candidate_sha", "e"*40), ("reviewed_sha", None), ("ci_sha", "e"*40),
+                                 ("ci_status", "queued"), ("pr_url", self.task["pr_url"] + "7"),
+                                 ("eligible_agents", {"owner": [], "reviewer": ["Codex"]}),
+                                 ("operator_pause", True), ("external_gate", True), ("depends_on", ["OPEN"])):
+                with self.subTest(pr=number, field=field):
+                    self.seed(number)
+                    self.task[field] = value
+                    self.path.write_text(json.dumps(self.board))
+                    self.assert_refused(self.resume)
+        for mode in ("no_approve", "second_blocker", "pending_handoff", "wrong_wait", "orphan_blocker",
+                     "stale_run", "latest_pending", "merged", "wrong_head"):
+            with self.subTest(mode=mode):
+                self.seed()
+                if mode == "no_approve":
+                    self.task["worker_outcomes"].pop("approve")
+                elif mode == "second_blocker":
+                    self.board["blockers"].append(dict(self.board["blockers"][0], message="外部驗收"))
+                elif mode == "pending_handoff":
+                    self.board["handoffs"].append(dict(task_id=self.task["id"], status="pending"))
+                elif mode == "wrong_wait":
+                    self.board["blockers"][0]["waiting_for"] = "Host"
+                elif mode == "orphan_blocker":
+                    self.board["blockers"][0]["created_at"] = "2026-12-28T11:00:00Z"
+                elif mode == "stale_run":
+                    self.task["ci_run_url"] += "7"
+                elif mode == "latest_pending":
+                    self.runs[0]["status"] = "in_progress"
+                elif mode == "merged":
+                    self.pr.update(state="MERGED", mergeCommit={"oid": "a"*40})
+                elif mode == "wrong_head":
+                    self.pr.update(headRefOid="c"*40)
+                self.path.write_text(json.dumps(self.board))
+                self.assert_refused(self.resume)
+        self.seed()
+        self.assert_refused(lambda: self.resume(lambda s: s["blockers"][0].update(message="管理交易內已換阻塞")))
+
+    def test_runtime_lease_pause_queue_and_new_lease_during_ci_check(self):
+        runtime = self.root / "state.json"
+        task_id = self.task["id"]
+        lease = dict(workers={"other": dict(task_id=task_id, status="running")})
+        for held in (lease, dict(workers={}, dispatch_pauses=[dict(task_id=task_id)])):
+            runtime.write_text(json.dumps(held))
+            self.assert_refused(self.resume)
+        runtime.write_text('{"workers": {}}')
+        queue = self.root / "queue.jsonl"
+        queue.write_text(json.dumps(dict(event_id="pending", task_id=task_id, target_agent="codex")))
+        self.assert_refused(self.resume)
+        queue.unlink()
+        self.reads.assert_not_called()
+
+        def acquire_lease(args):
+            runtime.write_text(json.dumps(lease))
+            return self.github(args)
+
+        self.reads.side_effect = acquire_lease
+        self.assert_refused(self.resume)
+        self.assertTrue(self.reads.called)
+
+    def test_cli_worker_and_helper_cannot_substitute_for_management(self):
+        run = ai_status.TaskBoardCommandExecutor(ai_status._command_runtime()).execute
+        key = self.task["id"]
+        self.assert_refused(lambda: run("resume-blocked", [key, "in_progress", "跳過管理"]))
+        with mock.patch.dict(os.environ, TASK_RESUME_HELPER_ID="helper"):
+            self.assert_refused(self.resume)
+        with mock.patch.dict(os.environ, AI_NAME=self.task["owner"]):
+            for command in ("start", "reopen", "handoff"):
+                self.assert_refused(lambda: run(command, [key, self.task["reviewer"], "跳過阻塞"]))
+        self.reads.assert_not_called()
+
+    def test_new_head_requires_new_review_and_ci_without_replaying_old_observation(self):
+        self.resume()
+        run = ai_status.TaskBoardCommandExecutor(ai_status._command_runtime()).execute
+        task = self.task
+        key, old, new = task["id"], task["candidate_sha"], "b"*40
+        with mock.patch.dict(os.environ, OBSERVED_CANDIDATE_GENERATION=task["candidate_generation"],
+                             CANDIDATE_HEAD_SHA=old, CANDIDATE_CI_STATUS="success"):
+            self.assert_refused(lambda: run("reconcile-candidate", [key]))
+            with mock.patch.dict(os.environ, AI_NAME=task["owner"], CANDIDATE_SHA=new,
+                                 CANDIDATE_BRANCH=task["candidate_branch"], PR_URL=task["pr_url"]), \
+                    mock.patch.object(ai_status, "resolve_full_commit_sha", side_effect=lambda sha: sha):
+                run("start", [key, "續修"])
+                for edit in ({"CANDIDATE_SHA": old}, {"CANDIDATE_BRANCH": "other"}, {"PR_URL": task["pr_url"] + "0"}):
+                    with mock.patch.dict(os.environ, edit):
+                        self.assert_refused(lambda: run("handoff", [key, task["reviewer"], "不符原退修"]))
+                run("handoff", [key, task["reviewer"], "新版重新獨審"])
+            self.assert_refused(lambda: run("reconcile-candidate", [key]))
+        current = json.loads(self.path.read_text())["tasks"][0]
+        self.assertEqual((current["status"], current["candidate_sha"]), ("review", new))
+        self.assertNotEqual(current["candidate_generation"], task["candidate_generation"])
+        self.assertEqual(current["worker_outcomes"], task["worker_outcomes"])
+        for field in ("reviewed_sha", "ci_sha", "ci_status", "ci_run_url", "merge_sha", "candidate_ci_repair"):
+            self.assertNotIn(field, current)
+        with mock.patch.object(ai_status, "git_commit_exists", return_value=True), \
+                mock.patch.object(ai_status, "resolve_full_commit_sha", side_effect=lambda sha: sha), \
+                mock.patch.dict(os.environ, AI_NAME=task["reviewer"], REVIEWED_SHA=old):
+            self.assert_refused(lambda: run("approve", [key, "舊版核准"]))
+            with mock.patch.dict(os.environ, REVIEWED_SHA=new):
+                run("approve", [key, "獨審新版"])
+        with mock.patch.dict(os.environ, CANDIDATE_HEAD_SHA=new, MERGE_SHA="e"*40):
+            self.assert_refused(lambda: run("reconcile-candidate", [key]))
+        self.assertEqual(json.loads(self.path.read_text())["tasks"][0]["status"], "integrating")
 
 
 class CandidateCiResumeTransactionTests(unittest.TestCase):
