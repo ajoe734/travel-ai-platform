@@ -32,12 +32,16 @@ def latest(ctx, task, kind):
     return repo.last_channel_event(ctx.conn, ctx.tenant, task["work_id"], task["id"], kind)
 
 
-def current_work(ctx, work_id):
-    """僅讓同據點、同識別的原 Work 接續發布排程。"""
-    work = works.get_work(ctx.conn, tenant_id=ctx.tenant, work_id=work_id)
+def require_work(ctx, work_id, work):
+    """排程與共用執行層重讀的 Work 都要符合原租戶及工作識別。"""
     if not work or work.get("tenant_id") != ctx.tenant or work.get("id") != work_id:
         raise PublicationError("SCHEDULE_CONFLICT")
     return work
+
+
+def current_work(ctx, work_id):
+    work = works.get_work(ctx.conn, tenant_id=ctx.tenant, work_id=work_id)
+    return require_work(ctx, work_id, work)
 
 
 def prepare(ctx, **command):
@@ -218,7 +222,7 @@ def summary(ctx, work_id):
 def follow_order_change(ctx, task_id, order_id, evidence_ref):
     """只接續同一案件的既有訂單，不從新銷售條件回推已成交內容。"""
     task, _, _, _, _, now = load(ctx, task_id)
-    work = works.get_work(ctx.conn, tenant_id=ctx.tenant, work_id=task["work_id"])
+    work = current_work(ctx, task["work_id"])
     order = order_terms(ctx, order_id)
     if str(order["case_id"]) != work["case_id"] or not isinstance(evidence_ref, str) or not evidence_ref.strip():
         raise PublicationError("ORDER_CHANGE_MISMATCH")

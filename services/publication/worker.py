@@ -11,7 +11,7 @@ from services.execution import engine, policy
 from services.execution.worker import _validate_connector_binding
 from .channel_handoff import READ_ONLY
 from .plan import matches, next_action, observed, requested, result_state
-from .schedule import current_work, detail, event, load, summary
+from .schedule import current_work, detail, event, load, require_work, summary
 from .service import DispatchIntent, PublicationError, PublicationService, _parse_instant, _capability_reason, _scope_matches
 
 LEASE = timedelta(minutes=5)
@@ -77,7 +77,7 @@ def _gate(ctx, task, row, now, connector, action, authorize):
     if authorize(ctx, work, task, operation, now) is not True:
         raise PublicationError("POLICY_DENIED")
     if action == "RECONCILE":
-        return
+        return work
     if writing and (work.get("authority_context") or {}).get("execution_authorization_id"):
         authorized, hash_ok = engine._default_schedule_auth_check(ctx.conn, tenant_id=ctx.tenant,
             work=work, task=_authorization_task(ctx, work, task, row, now), as_of=now.isoformat())
@@ -126,10 +126,15 @@ def _claim(ctx, task_id, connector, authorize):
     if action == "DISPATCH":
         # ENG-08 批准的是完整 ServiceVersion。重讀同一交易驗過的批准與請求綁定。
         def approved(current, parent):
-            return (parent["id"] == task["work_id"] and current["revision"] == task["revision"],
-                    current["request_hash"] == payload_hash(plan))
+            require_work(ctx, task["work_id"], parent)
+            if current["work_id"] != task["work_id"]:
+                raise PublicationError("SCHEDULE_CONFLICT")
+            return current["revision"] == task["revision"], current["request_hash"] == payload_hash(plan)
         decision = engine.validate_dispatch_preconditions(conn, tenant_id=tenant, task=task, work=work,
             now=now.isoformat(), auth_checker=approved)
+        # 統一執行層找不到 Work 時會在呼叫 approved 前返回。
+        if decision.get("outcome") == "WORK_NOT_FOUND":
+            raise PublicationError("SCHEDULE_CONFLICT")
         if decision["action"] != "DISPATCH":
             return None
         if row["status"] == "BLOCKED":
@@ -329,6 +334,8 @@ def run_due(session, scope, work_id, resolve, *, authorize):
     for task_id in ids:
         with session.command(scope) as ctx:
             task, row, *_ = load(ctx, task_id)
+            if task["work_id"] != work_id:
+                raise PublicationError("SCHEDULE_CONFLICT")
             binding = (ctx.tenant, row["channel"], row["connector_account_id"], row["environment"])
         tick(session, scope, task_id, resolve(*binding), authorize=authorize)
     with session.command(scope) as ctx:
