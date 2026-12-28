@@ -43,7 +43,9 @@
 resolve 依租戶、渠道、帳號、環境取得可信 adapter。authorize(ctx, work, task, operation, now) 是由服務組裝端注入的現行政策與帳號授權查詢，必須回傳布林真值。模型輸出不能提供這兩個函式。寫入前另查 ENG-08 完整批准、Work、Case 所有權、資料庫能力證據、連接器身分、來源與素材。查核使用獨立讀取權限。
 
 1. 在短交易內用 operation_schedule、execution_task 與渠道 CAS 同步領取，寫入 execution_attempt。五分鐘租約到期後，仍在派送中的分項只允許查核。第二個短交易重查 fence、控制狀態、批准與能力，離開交易才呼叫渠道。
-   `register`、`load` 與領取前必須各自確認原 Work 仍屬目前 tenant 且 ID 完全相同；缺失、跨 tenant 或識別不符一律為 `SCHEDULE_CONFLICT`。此衝突在一般渠道拒絕處理前退出：不得呼叫渠道、寫入渠道結果／觀測或推進排程。若已領取後才發現衝突，只釋放該 lease 與保留既有 attempt，不建立渠道結果或新的排程狀態。
+   `register`（含重播）、`load` 與領取前均核對批准來源、渠道分項、任務及原 Work 的租戶與工作識別。
+   原 Work 缺失、跨租戶或識別不符時拋出 `SCHEDULE_CONFLICT`。衝突時不得繼續呼叫渠道、寫入渠道結果或觀測，也不得推進排程。
+   若領取後才發現衝突，按原 fence 釋放租約並提交，再拋出衝突。保留既有 attempt 與在途狀態，恢復後以原操作鍵查回，不重送。逾期租約仍回報 `STALE_ATTEMPT`。
 2. submit_conditional(tenant, business_key, channel, external_ref, if_match, patch, version, now) 必須由渠道原子比對版號與套用差異，重播沿用原鍵。人工異動造成不符時回覆有證據的不可重試 NOT_APPLIED。沒有條件寫入能力即拒絕。交易逾時轉 UNKNOWN，透過原 token 或有唯一性保證的業務鍵查回。PENDING 遵守 next_check_at。只有帶證據、可重試且確定未套用的失敗才重新領取。
 3. read_channel(tenant, channel, external_ref, now) 與原 reconcile 使用 Succeeded 查回，external_reference 為原商品識別，source_revision 為目標版號。data 須含 tenant_id、account、environment、channel、content 與 observed_sales_state。上架使用 LIVE_VERIFIED，下架使用 OFFLINE_VERIFIED。只比較本次指定欄位，保留其他渠道差異。工作事件保留分項結果與證據引用，工作完成由統一彙整核對其他既有責任。
 
@@ -61,12 +63,79 @@ outbox，僅攜帶工作、任務與工作事件序號。相同分項、原單�
 
 ### FV1-UI-WORKSPACE-DEV-2 原 Work 衝突保護
 
-| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與證據 | 未驗項與限制 |
+母卡 `FV1-UI-WORKSPACE` 從 `schedule.prepare/register` 及 `worker.run_due/tick` 接回。
+原始設計來自 Codex 的 `80612611..d2a406af` 草稿，對照 `aaa084a6`、`3ea6a8af` 與 `6bbb32f8`。
+本次沿用 [#568](https://github.com/ajoe734/travel-ai-platform/pull/568) 的五檔歷史，未引入草稿的
+`_register_missing` 或第二套派送流程。應用組裝、受管登錄、UI 與實機驗收仍由母卡接續。
+
+#### 重現與修正
+
+以 `f2879caf3b025d4e73bfc7f1890b4bef1aa47e1d` 的 [守衛測試](../../../tests/full_v1/publication/test_check_guard.py) 對照下列版本。
+每個舊版以 `git archive <SHA> services db connectors specs` 解到獨立空目錄，放入
+`git show f2879caf:tests/full_v1/publication/test_check_guard.py` 的輸出，命名為 `test_check_guard.py`。
+在該目錄以 `python -m pytest -q test_check_guard.py --tb=short -k '<下表篩選式>'` 執行。
+單測模擬儲存、批准與能力查詢、外部渠道。已領取案例提供已提交的 `Claim`，實跑
+`tick → _perform → _save` 及正式 `load`，模擬交易例外時還原租約。實際交易另以 PostgreSQL 驗證。
+
+| Finding／驗收 | 原始碼與修正 | 舊版重現 → 修正結果 | pytest 篩選式與證據 | 驗證邊界 |
 | --- | --- | --- | --- | --- |
-| F1：領取後 Work 衝突曾在同一 TX 的 `detail` reload 回滾 lease release | `worker.tick` 將 `_save`（含 release）與 `detail` 分成兩個 `session.command`；`_save` 回傳衝突標記，commit 後才拋 `SCHEDULE_CONFLICT`。 | `test_post_claim_work_conflict_commits_lease_release_without_mutating_publication_state` 只替換 `get_work` 邊界，在 claim 後或渠道回覆後注入缺失：預期 lease 已清，publication／schedule／work_event／outbox 保持領取後快照；恢復 Work 後以原 key RECONCILE、無第二次 write。舊候選 `a4bf2fe5` 的精確靜態路徑為 `tick: _save; return detail` 同一 command，故 detail 的 `load→current_work` 例外會回滾 release。 | a46c67e5 hosted `db-repository-tests` 的兩個 recovery 例失敗，原因是正式 `set_updated_at` trigger 將手動回填的過去時間改回現在，尚未滿足 stale window。測試現僅將 worker 的 lease 時窗縮短至 100ms、自然等待其過期，再以正式 schema、repository 和 `run_due` 查回。 本機 `test_check_guard.py`：26 passed；正式 PG 命令列為 41 skipped（未設 DB，非通過）。 | 外部渠道為 mock；修訂後 hosted PG 結果前不得宣稱 PG 驗收完成。 |
-| F2：原 Work 缺失／跨 tenant／同 tenant 錯 ID 的正式排程拒絕 | `schedule.current_work`，`schedule.register/load`，`worker.run_due`。 | PG 案例以 `store["store"]` 組同 tenant 錯 ID，跨 tenant 保留正確 work ID；NOT_STARTED→DISPATCH、LIVE→CHECK、UNKNOWN→RECONCILE 各自拒絕，resolver／渠道均不呼叫，六張表完全不變，恢復 Work 後接回原 task／key。另含 F1 的 claim 後兩個注入時點。 | 本機 PG 未設定時僅會 skipped，非通過；同 SHA hosted `db-repository-tests` 待本輪推送後讀取。 | VM 無隔離 PostgreSQL；不得將 skipped 算通過。 |
-| F3：逾期 lease 不得降級成 guard rejection | `worker._perform` 只捕捉 `SCHEDULE_CONFLICT`；lease 到期的 `STALE_ATTEMPT` 留在 guard 外拋出。 | DISPATCH／CHECK／RECONCILE 的 `test_expired_lease_remains_stale_attempt_and_writes_nothing` 均維持 `STALE_ATTEMPT`，零渠道 I/O；因此不會寫 BLOCKED、結果事件或推進排程。 | `/tmp/fv1-publication-venv-codex2/bin/python -m pytest -q tests/full_v1/publication/test_check_guard.py`：23 passed；`tests/full_v1/publication`：132 passed。 | 渠道為 mock；PG lifecycle 由 hosted workflow。 |
-| F4：領取前 Work 衝突的可重跑舊版重現，以及既存任務重播 | `schedule.current_work`，`worker.run_due`，`schedule.register`；`test_check_guard.py` 使用完整 publication row。 | `/tmp/claude-review-568/probe3.py`（`PYTHONPATH=. python probe3.py 15a63fa2`）透過正式 `run_due` 在領取前讓 `get_work` 依序回傳缺失、跨 tenant、同 tenant 錯 ID；能力證據固定回 `False` 使其走一般拒絕分支。舊版三種錯配均未拋錯：NOT_STARTED 為 capability 1／event 1／BLOCKED observe 1／schedule advance 1／channel I/O 0；LIVE、UNKNOWN 均為 capability 1／event 1／observe 0／advance 1／channel I/O 0。本候選三種狀態均在 `load→current_work` 拋 `SCHEDULE_CONFLICT`，上述計數全為 0。另合法既存 task 回傳原 ID；既存 task 正確但 repository Work 缺失／跨 tenant／錯 ID 皆拒絕。 | probe 命令如左（review 提供，外部邊界為 mock）；本輪 `test_check_guard.py` 26 passed、`tests/full_v1/publication` 135 passed、`git diff --check` exit 0。 | probe 位於 review 暫存路徑，需在本機保留時才可執行；PG 行為仍以同候選 hosted 驗證。 |
+| F1 領取後或渠道回覆後衝突 | `worker._save` 按原 fence 釋放，`tick` 提交後才拋錯，不在同一交易重讀 `detail`。 | `a4bf2fe5` 的 18 例中，交易回滾導致租約仍屬原持有者。修正後 18 例均已清除，原 attempt 保留。 | `post_claim_conflict and (after_claim or after_reply)` | 三種動作、三種錯配、兩個時點。回覆後才發現衝突時已有一次 I/O，不追加結果或重送。 |
+| F2、F4 登錄重播與領取前衝突 | `schedule.current_work/require_work` 檢查 `get_work` 的租戶與 ID。`_claim` 讓衝突直接退出一般拒絕處理。 | `7c4303f9` 的重播 3 例與到期處理 9 例皆未拋錯。修正後全數拋出 `SCHEDULE_CONFLICT`。 | `formal_run_due_rejects or (register_rejects_invalid and True)` | 另以 `claim_uses_formal_action` 9 例驗證 `load` 通過、`_gate` 才失配。 |
+| F3 租約逾期 | `_perform` 在政策例外處理外拒絕逾期 lease。 | `a4bf2fe5` 3 例未拋錯，修正後皆為 `STALE_ATTEMPT`，沒有渠道結果與排程異動。 | `expired_lease` | 不借用過期 fence 代下一位持有者寫入。 |
+| 原工作在呼叫端重讀時不符 | `run_due` 比對請求的工作，`follow_order_change` 在讀訂單前再次核對，`_claim.approved` 核對執行層鎖內重讀，另處理 `WORK_NOT_FOUND`。 | `7320146b` 的 7 例中 5 例未拒絕，缺失工作導致一次 `TypeError`，跨租戶重讀走到模擬的渠道領取才發生版本衝突。`0d83077c` 起 7 例均依契約拒絕。 | `order_followup or task_from_another_work or rechecks_parent` | 在儲存邊界注入錯配，未改共用執行引擎。 |
+| 已批准來源、既存任務或最後一次重讀失配 | `_source_work_id` 核對來源與渠道列，登錄和讀取均核對任務租戶。`_save` 涵蓋 `record_connector_result → _require_schedule → load`。 | `2637073d` 3 例重播未拒絕、1 例缺少工作識別拋 `KeyError`、6 例未釋放租約。`f2879caf` 10 例通過。 | `inconsistent_work_binding or during_save` | `DISPATCH` 與 `RECONCILE` 會進入結果入庫前的再次核對，`CHECK` 在 `_owned` 核對。 |
+
+上表舊版各組均退出 1，`f2879caf` 同組合計 50 例通過、退出 0。
+在 `test_formal_run_due_rejects_before_resolver_or_channel_io` 的 `scheduled` fixture 內，時間固定在有效期內，能力證據查詢回傳 `False`。
+在 `run_due` 返回或拒絕後讀取各 mock 的 `call_count`，含 `ensure_capability`、`append_work_event`、`observe_publication`、`append_observation`、`advance_schedule` 及渠道讀寫。
+以下每格為每一種錯配各自的次數，分別注入缺失、同 ID 跨租戶及同租戶錯 ID。
+
+| 版本與分項 | resolver | 渠道能力判定 | 結果事件 | BLOCKED 觀測 | attempt 觀測 | 排程推進 | 渠道讀寫 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `7c4303f9` NOT_STARTED → DISPATCH | 1 | 1 | 1 | 1 | 0 | 1 | 0 |
+| `7c4303f9` LIVE → CHECK | 1 | 1 | 1 | 0 | 0 | 1 | 0 |
+| `7c4303f9` UNKNOWN → RECONCILE | 1 | 1 | 1 | 0 | 0 | 1 | 0 |
+| `f2879caf` 三種分項各自拒絕 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+#### 獨審與檢查紀錄
+
+- Claude 在 `bb527ee4` 複驗前輪退修。Antigravity 對 [#568](https://github.com/ajoe734/travel-ai-platform/pull/568)
+  的 `7320146b77ef0bad6dc1e567a8e6a71b7b259e59` 核准。該 PR 的 CI 模擬合併檢出
+  `88f67387541746a2d46c505b120ebe415e03de73`。[migration](https://github.com/ajoe734/travel-ai-platform/actions/runs/52185324206/job/161372168462)
+  與 [PostgreSQL 16](https://github.com/ajoe734/travel-ai-platform/actions/runs/52185324206/job/161372168524)
+  成功，1707 例含週期發布 41 例，另有兩項 [Workbench](https://github.com/ajoe734/travel-ai-platform/actions/runs/52185324134) 成功。
+- [52185324206 第 1 次執行](https://github.com/ajoe734/travel-ai-platform/actions/runs/52185324206/job/161372168129)
+  的 `validate` 為 8645 通過、3 失敗。第一個失敗在 `tests/ci/test_ci_select_tests.py:1624`，
+  `services/billing/export.py` 變更仍選入 `tests/voice_evidence_test.py`，違反原先的排除斷言。
+  `tools/development-orchestrator/common.py` 與 `AGENTS.md` 同樣失敗。
+  `python -m pytest -q tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository`
+  在乾淨的 `dev 7c4303f9` 與 `f2879caf` 各 3 失敗、3 通過，退出 1。共用選案驗收由
+  [#586](https://github.com/ajoe734/travel-ai-platform/pull/586) 處理，本卡未改動選案器或其測試。
+- [#592](https://github.com/ajoe734/travel-ai-platform/pull/592) 的 `2637073d` 檢查由後續提交取代，
+  取消結果不計入通過。`f2879caf` 的 `python -m pytest -q tests/full_v1/publication` 為 184 例通過，
+  其中守衛單檔 75 例。加跑 `tests/full_v1/execution`、`tests/publication_service_test.py` 與
+  `tests/connector_{result_status_consistency,success_reference,pending_unknown_reference,reconciliation_token}_test.py`
+  合計 382 例通過。以上及四個 Python 檔的 `py_compile`、`python3 scripts/validate_repository.py`、
+  `git diff --check origin/dev...HEAD` 均退出 0。
+- `f2879caf` 的 PR 模擬合併檢出 `3eaad66460df137cabc0733c47b890d6799163f8`。
+  [migration](https://github.com/ajoe734/travel-ai-platform/actions/runs/52371458562/job/161988658469) 通過。
+  [PostgreSQL 16](https://github.com/ajoe734/travel-ai-platform/actions/runs/52371458562/job/161988657806)
+  執行 `pytest tests/db -v` 退出 0，1711 例通過，含發布 65 例。兩項 [Workbench](https://github.com/ajoe734/travel-ai-platform/actions/runs/52371458559)
+  也通過。[validate](https://github.com/ajoe734/travel-ai-platform/actions/runs/52371458562/job/161988658472)
+  為 8694 通過、3 失敗，退出 1，失敗位置與 #568 的三例相同。
+- [週期發布](../../../tests/db/full_v1_publication/test_periodic_publication.py) 共 45 例通過。
+  `test_prepare_rolls_back_version_and_proposal_if_register_rejects_work` 三例比對登錄拒絕前後的提案、版本、渠道、任務與排程，再用原批准完成登錄。
+  `test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_and_key` 九例逐一經 `register`、`tick` 與 `run_due`，
+  驗證任務及九張表不變，恢復後依原任務與操作鍵派送、查詢或查回。
+  `test_post_claim_work_conflict_commits_lease_release_without_mutating_publication_state` 三例在領取後、回覆後及入庫前拒絕，
+  僅釋放原租約，既有嘗試及排程保持領取時快照，以原鍵查回，無第二次寫入。
+  另通過有效批准、過期、撤回、批准與雜湊錯配、政策拒絕、暫停、停止及雙連線競爭復原測試。
+- `a46c67e5` 曾有兩例復原失敗，因為 `set_updated_at` 會覆寫測試回填的時間。
+  現保留首次領取的五分鐘租約，釋放後才將測試的復原門檻縮為一秒並等待 1.1 秒。
+  上述資料庫測試以正式 migration 與 repository 執行，在 `get_work` 注入異常回傳，渠道與政策端點模擬。
+  本機未啟動服務。未執行真實渠道操作、通知投遞與部署。新候選的獨審及完整 CI 以該 SHA 的紀錄為準。
+
+### FV1-PUBLISH 情境對照
 
 | 情境 | 正式位置與修正 | 驗證案例 |
 | --- | --- | --- |
