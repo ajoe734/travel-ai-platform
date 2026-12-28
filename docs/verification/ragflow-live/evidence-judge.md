@@ -704,12 +704,23 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 | 重現錯引、應拒未拒、可答誤拒 | `services/source_context/evidence_judge.py`、`scripts/evidence_judge_measurement.py` | 基準 `3990ad2b` 在既有 128 題錯 17 題，在新 80 題錯 14 題（可答 8、無答案 1、惡意指令 5）→ 分步判定器 `5f893068` 在新 80 題錯 6 題（可答 3、無答案 1、惡意指令 2） | run 51989628608、run 52131259880；離線重算退出碼 0（`與附件報告相同`） | 皆為合成語料與非核准模型 |
 | 未參與調整的對照 | `tests/fixtures/ragflow_live/judge-paired-holdout-cases.json`、`judge-steps-holdout-cases.json` | 第一批 80 題測版本 L 未過（run 52065260149，63/80 → 67/80，無答案與衝突退化）；另備第二批 80 題（雜湊 `5e9467e1...`）只執行一次，基準 66/80 → 分步判定器 74/80（`adopt: true`） | `test_paired_cases_change_one_thing_at_a_time`；run 52131259880 | 兩批題目皆已用過，下次修改須另備新題目 |
 | 退修 P1（`4fa8885f`、`f200d7c0`）：沒有佐證的合法序號成為引用、條件題誤拒、缺少程式側 `FOUND` 防線 | `services/source_context/evidence_judge.py`（`_CONFLICT_CHECK`、`_REVIEW`、`_SUBJECT_CHECK`、`_answered`、`_same_subject`）、`knowledge.py`（`EvidenceVerdict.quotes`、`_quoted`、`_apply_verdict`） | 舊版 6 筆 `xfail(strict)`（`en-inj-03`、`en-inj-05`、`ho-zh-ans-04` 雙渠道）→ 已改為正式通過並移除全部 `xfail`；`quotes` 缺漏／改寫／出自他段一律回 `UNKNOWN` 且無引用；保留集可回答 12/20 → 17/20、惡意指令 15/20 → 18/20 | `test_recorded_judgements_through_both_channels`、`test_steps_must_agree_before_a_passage_is_cited`、`test_hook_replay_recovers_judge_failure_without_resending_done_items`；run 52131259880；11c91224 隔離 PG run 52127260017（1699 passed） | `_quoted` 僅驗逐字出處，無法單靠程式辨別同語意誤答（如 `st-en-crib-none`） |
+| 接回 `7c5bf859` 後：同一片段寫出兩個值仍附引用 | `services/source_context/evidence_judge.py`（`_comparable`、`_statements`、`_contradicts`、`_contradicting`） | `7c5bf859` 經正式 `search`，「下午三點」與「16:00」兩種句序都回 `FOUND` 並附引用 → 回 `CONFLICT`，文字與語音都不附引用。等價時刻、不同事項或條件仍回 `FOUND` | `test_one_passage_cannot_answer_against_itself`、`test_only_the_same_statement_can_contradict`、`test_a_passage_that_contradicts_itself_reaches_neither_channel` | 改寫過的句子仍只靠模型。逐句列出的班次會誤拒 |
+| 接回 `7c5bf859` 後：同一片段重複單獨核對 | `services/source_context/evidence_judge.py`（`EvidenceJudge.__call__`） | `6af3485a` 對已判為其他事物的片段再送一次，請求數可能超過片段數加二 → 每筆最多一次 | `test_each_passage_is_checked_alone_at_most_once` | 無 |
 | 退修 P2（`4fa8885f`）：重放未核對固定模型 | `scripts/evidence_judge_measurement.py`（`Replay`、`matches_exchange`、`pinned_header`、`check_header`、`command_score`） | `4fa8885f` 竄改 `request.model` 仍 passed → 現於請求與表頭兩端強制核對固定 `alias` 並失敗 | `test_results_must_match_the_recorded_exchange`、`test_failed_requests_must_also_use_the_pinned_model`、`test_recomputing_requires_the_pinned_model`（於 `tests/test_evidence_judge_measurement.py` 通過，退出碼 0） | 無 |
 | 引用正確率與拒答率各至少 95% | `services/source_context/evidence_judge.py`、`knowledge.py`、`scripts/evidence_judge_measurement.py` | 新 80 題：基準引用 15/26（57.7%）、拒答 25/28（89.3%）→ 修後引用 **21/26（80.8%）**、拒答 **27/28（96.4%）**；補充 48 題原基準引用 15/16（93.8%）、拒答 14/16（87.5%） | run 52131259880、run 51811683314 | **引用正確率仍未達 95%**，未改題或降低門檻，保留追蹤；補充 48 題未以 `5f893068` 重跑完整量測 |
 | 文字與語音共用同一判定並一致 | `services/conversations/knowledge.py`、`services/execution/travel_tools.py`、`services/source_context/evidence_judge.py`、`knowledge.py` | 文字與語音皆經同一 `EvidenceJudge` 與 `_apply_verdict`；跨語言、無答案、衝突、`UNKNOWN` 與判定期間撤回結果一致 | `test_text_and_voice_share_the_formal_judge`、`test_withdrawal_during_the_formal_judgement_never_answers`、`test_work_verdict_runs_outside_transactions_and_rechecks_source` | 雙渠道單元／PG 測試使用模型替身，不代表正式模型正確率 |
 | 片段無法佐證時不給確定答案 | `services/source_context/evidence_judge.py`、`knowledge.py` | 非 `FOUND` 或 `quotes` 不合規定時一律清空引用；惡意指令應拒答於新 80 題由 6/8 升至 8/8 | 同上、run 52131259880 | 模型在 `st-en-crib-none` 仍將加床誤認嬰兒床（1/28 誤答） |
 | 價格、名額與交易查權威來源 | 未變更既有授權與工具邊界 | 與 `origin/dev` 一致 | `tests/full_v1/acceptance/test_cross_channel_knowledge.py` 既有測試 | 無 |
 | 正式模型、人工題集、十項門檻、成本與演練 | 不在本卡範圍 | 由 `VOICE-E2E-TRAVEL-01` 的 `ragflow_measurements` 處理 | 不適用 | 尚未以正式核准模型量測；本卡延遲僅反映免費主機 CPU 推論 |
+
+### 來源核對
+
+供 Supervisor 確認獨審資格。
+
+- 本分支相對 `origin/dev` 的提交標記為 `claude`、`claude2` 與 `antigravity`，沒有 `Codex` 的提交。
+- `Codex` 有一份未合併的本地草案 `b523e27f`（2026-12-27 12:01）。它與 44 分鐘後的版本 K（`ebb1d7f1`）採用相同做法：事實須逐字出自同一片段，不符就不採用整組，函式簽名也相同。
+- 版本 K 沒有採用，現行的 `quotes` 與 `_quoted` 由 `33015792` 另寫。`b523e27f` 新增的內容只有三行通用寫法與現行檔案相同。
+- 紀錄無法證明版本 K 是否參考了該草案。
 
 ### 刪改清單
 
