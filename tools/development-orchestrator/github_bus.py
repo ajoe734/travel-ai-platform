@@ -31,7 +31,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
-from control_plane.domain.chair_policy import candidate_ci_recovery_identity
+from control_plane.domain.chair_policy import CANCELLED_CI_RETRY, candidate_ci_recovery_identity
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -1358,24 +1358,11 @@ def awaiting_ci_recovery(task: dict[str, Any]) -> bool:
 
 def _cancelled_full_ci_retry(task: dict[str, Any], entry: dict[str, Any]) -> bool:
     """只有原交審仍有效的已核准候選，才可重查取消或未觀測到執行的逾時。"""
-    if task.get("status") != "in_progress" or task.get("ci_status") != "failure":
-        return False
-    identity = {key: task.get(key) for key in (
-        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
-    )}
-    if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
+    identity = candidate_ci_recovery_identity(task, purpose=CANCELLED_CI_RETRY)
+    if task.get("status") != "in_progress" or not identity:
         return False
     sha = identity["candidate_sha"]
-    if (
-        task.get("candidate_review_handoff") != identity
-        or identity["owner"] == identity["reviewer"]
-        or not re.fullmatch(r"[0-9a-f]{40}", sha)
-        or task.get("ci_sha") != sha or task.get("reviewed_sha") != sha
-        or task.get("merge_sha") or task.get("mutates_canonical") is False
-    ):
-        return False
-
-    number = parse_number_from_url(str(task.get("pr_url") or ""))
+    number = parse_number_from_url(identity["pr_url"])
     gate = entry.get("full_ci_gate") or {}
     if not number or not isinstance(gate, dict) or gate.get("candidate_sha") != sha or gate.get("pr", number) != number:
         return False
@@ -1816,6 +1803,7 @@ def evaluate_full_ci_gate(
                 "path": wf_path,
                 "required": True,
                 "status": "cancelled" if run_conclusion == "CANCELLED" else "failure",
+                "required_jobs": required_jobs,
                 "reason": reason,
                 "run_id": run_id,
                 "run_url": run_url,
@@ -1966,6 +1954,57 @@ def evaluate_full_ci_gate(
         "ci_run_url": ci_run_url or rollup_url,
         "workflows": workflow_results,
     }
+
+
+def confirmed_candidate_failure(config: dict[str, Any], identity: dict[str, Any]) -> str | None:
+    """只讀最新同 PR 完整檢查。一般 rollup 的 failure 也涵蓋取消和逾時，不能據此退修。"""
+    repo = infer_repo_slug(config, {})
+    number = parse_number_from_url(identity["pr_url"])
+    if (not repo or not number or identity["pr_url"] != f"https://github.com/{repo}/pull/{number}"
+            or not full_ci_gate_settings(config)["enabled"]):
+        return None
+    observation = candidate_pr_observation(repo, number)
+    if (not verified_candidate_source(config, identity, observation) or observation.get("mergeCommit")
+            or observation.get("headRefOid") != identity["candidate_sha"] or not observation.get("workflowRuns")):
+        return None
+    gate = evaluate_full_ci_gate(config, repo, number, identity["candidate_sha"], observation,
+                                 candidate_branch=identity["candidate_branch"])
+    if gate["lookup_failed"] or not gate["failed"] or gate["rollup_status"] != "failure":
+        return None
+    checks, runs = latest_workflow_checks(observation)
+    if any(str(run.get("status")).upper() != "COMPLETED" for run in runs):
+        return None
+    jobs = _latest_checks_by_run_job(checks)
+    required = [item for item in gate["workflows"] if item["required"]]
+    observed_urls = set()
+    failed_url = None
+    for item in required:
+        if item["status"] not in ("success", "failure"):
+            return None
+        run_id = item["run_id"]
+        url = f"https://github.com/{repo}/actions/runs/{run_id}"
+        if item["run_url"] != url or item["event"] != "pull_request":
+            return None
+        observed_urls.add(url)
+        # 工作流、必要工作和原生失敗紀錄要能互相核對。取消與未完整結束均保留原狀。
+        if item["status"] == "failure" and item.get("conclusion") != "FAILURE":
+            return None
+        failures = []
+        for name in item["required_jobs"]:
+            job = jobs.get((run_id, name), {})
+            details = str(job.get("detailsUrl") or "")
+            if (job.get("status") != "COMPLETED" or job.get("conclusion") not in ("FAILURE", "SUCCESS")
+                    or job.get("workflowName") != item["workflow"]
+                    or not re.fullmatch(re.escape(url) + r"/job/[1-9][0-9]*", details)):
+                return None
+            observed_urls.add(details)
+            if job["conclusion"] == "FAILURE":
+                failures.append(details)
+        if bool(failures) != (item["status"] == "failure"):
+            return None
+        if failures:
+            failed_url = failures[0]
+    return failed_url if identity["ci_run_url"] in observed_urls else None
 
 
 def _add_full_ci_label(repo: str, number: int, label: str) -> None:

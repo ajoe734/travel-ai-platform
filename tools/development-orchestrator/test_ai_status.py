@@ -1378,6 +1378,11 @@ class ReviewedFailureResumeTests(unittest.TestCase):
         self.pr = self.fixture._full_obs(rv_run_updates={"conclusion": "failure"},
                                         job_overrides={"validate": {"conclusion": "FAILURE"}})
         self.runs = self.pr.pop("workflowRuns")
+        run_id = int(self.task["ci_run_url"].split("/runs/")[1].split("/")[0])
+        self.runs[0]["id"] = run_id
+        self.runs[0]["html_url"] = self.task["ci_run_url"].split("/job/")[0]
+        for index, job in enumerate(self.pr["statusCheckRollup"]):
+            job["detailsUrl"] = self.runs[0]["html_url"] + f"/job/{161245988984 + index}"
         self.path.write_text(json.dumps(self.board))
 
     def github(self, argv):

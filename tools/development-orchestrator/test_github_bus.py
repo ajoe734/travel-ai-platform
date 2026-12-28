@@ -1876,6 +1876,44 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         obs.update(obs_updates)
         return obs
 
+    def test_owner_repair_needs_the_latest_completed_same_pr_failure(self):
+        failed = self._full_obs(rv_run_updates={"conclusion": "failure"}, job_overrides={"validate": {"conclusion": "FAILURE"}})
+        task = self._task(status="blocked", ci_status="failure", ci_run_url=failed["workflowRuns"][0]["html_url"])
+
+        def classify(obs, **edits):
+            with mock.patch.object(github_bus, "gh_json", side_effect=[obs, [{"workflow_runs": obs["workflowRuns"]}]]):
+                return github_bus.confirmed_candidate_failure(self._config(), {**task, **edits})
+
+        job = failed["statusCheckRollup"][0]["detailsUrl"]
+        self.assertEqual(classify(failed), job)
+        self.assertEqual(classify(failed, ci_run_url=job), job)
+        self.assertIsNone(classify(failed, ci_run_url=job.replace("/101/", "/102/")))
+        self.assertIsNone(classify(failed, pr_url=task["pr_url"].replace(self.REPO, "other/repo")))
+        for key, value in (("state", "MERGED"), ("state", "CLOSED"), ("isDraft", True), ("isCrossRepository", True),
+                           ("mergeCommit", {"oid": self.SHA}), ("mergeStateStatus", "DIRTY"), ("headRefOid", self.OLD_SHA),
+                           ("headRefName", "other"), ("url", "https://github.com/other/repo/pull/543"),
+                           ("baseRefName", "main"), ("workflowRunLookupFailed", True), ("statusCheckRollup", [])):
+            with self.subTest(field=key):
+                self.assertIsNone(classify({**failed, key: value}))
+        for field, value in (("event", "push"), ("head_sha", self.OLD_SHA), ("head_branch", "wrong"),
+                             ("pull_requests", [{"number": 544, "base": {"ref": "dev"}}]),
+                             ("status", "in_progress"), ("conclusion", "success"), ("conclusion", "cancelled"),
+                             ("conclusion", "timed_out"), ("name", f"pr-fast {self.SHA}")):
+            with self.subTest(run=field, value=value):
+                obs = copy.deepcopy(failed)
+                obs["workflowRuns"][0][field] = value
+                self.assertIsNone(classify(obs))
+        for updates in ({"status": "IN_PROGRESS"}, {"conclusion": "NEUTRAL"}, {"conclusion": "CANCELLED"},
+                        {"detailsUrl": job.replace(self.REPO, "other/repo")}, {"name": "unrelated"}):
+            obs = copy.deepcopy(failed)
+            obs["statusCheckRollup"][0].update(updates)
+            self.assertIsNone(classify(obs))
+        newer = self._run(102, "Repository validation", self.RV_PATH, status="in_progress", conclusion=None)
+        self.assertIsNone(classify({**failed, "workflowRuns": [*failed["workflowRuns"], newer]}))
+        self.assertIsNone(classify(self._full_obs(include_wb=True, changed_files=["services/app.py"],
+            rv_run_updates={"conclusion": "failure"}, job_overrides={"validate": {"conclusion": "FAILURE"}},
+            wb_run_updates={"status": "queued", "conclusion": None})))
+
     def _try_auto_merge(self, obs: dict, *, task: dict | None = None, bus_state: dict | None = None,
                         changed_files_exc: Exception | None = None) -> tuple[bool, mock.Mock, list[dict]]:
         task = task or self._task()
