@@ -1,6 +1,6 @@
 # DEV-FIX-9ED733FCA047F00E 解阻診斷
 
-更新：2026-12-29（重驗版本：合併 `origin/dev` `0c2bf831` 後的 `afcfbc6d707d5b3e9f5b40d923005b6d624e9401`）
+更新：2026-12-29（重驗版本：合併 `origin/dev` `0c2bf831` 後的 `afcfbc6d707d5b3e9f5b40d923005b6d624e9401`；其後只改本文件）
 
 ## 結論
 
@@ -12,7 +12,9 @@
 - 現役派工器已換到 `62d8426d` 並持續運作。
 - 舊版文件要求先合併 #577 才能重跑父卡，該順序已失效並移除。#577 是另一張卡的後續工作，見「#577 的現況」。
 
-本卡只修改這份文件，沒有改動產品碼、選案器、派工器或其他任務的狀態。
+- 本卡自己的 #589 另有一個阻塞：GitHub 上的 PR 差異過時，使合併閘門誤要求 Workbench browser。已刷新並驗證，見「#589 完整檢查缺件」。
+
+本卡只修改這份文件，並對 #589 重送一次相同的目標分支 `dev`。沒有改動產品碼、選案器、派工器或其他任務的狀態。
 
 ## 原阻塞的定位
 
@@ -86,10 +88,46 @@ assert all(not full for _, full, _ in rows); assert all(any("services/applicatio
 - `_non_full_run` 在 `62d8426d` 分別回傳 `pr-fast` 與 `pr-label-only`，不會把它們當成完整檢查。
 - `test_dynamic_run_name_identity_accepts_only_same_pr_head_forms` 與 `test_approved_candidate_ci_failure_is_not_auto_recovered`：2 passed，退出碼 0。
 
+## #589 完整檢查缺件
+
+候選 `9063868cf5c772d863cbba7ba092096ae8253263` 於 2026-12-28 23:01Z 獲核准，23:17:15Z 因「Workbench browser 未出現」退回。
+這不是測試失敗：同版 run [52398330105](https://github.com/ajoe734/travel-ai-platform/actions/runs/52398330105) 的三項必要工作全部成功，
+`validate`（job `162080096602`）為 8697 passed，實際檢出 PR 合併結果 `50ccc95049eee804120a6ff44f64095cb1079d50`。
+
+原因是兩邊看到的變更檔案不同：
+
+| 來源 | 比較基準 | 變更檔案 | 符合 Workbench browser `paths` |
+| --- | --- | --- | --- |
+| 閘門 `github_bus.py::fetch_pr_changed_files`（`pulls/589/files`） | PR 紀錄的 `base.sha` `7c4303f9` | 11 | `services/publication/schedule.py`、`services/publication/worker.py` |
+| 與 `dev` 的實際差異（`compare/dev...9063868c`） | `0c2bf831` | 1（本文件） | 無 |
+
+- 兩個 publication 檔案來自已合併的 #592 `5d14764d`，隨合併 `dev` 進入本分支，不是本卡的變更。
+- 合併 `dev` 後推送時，GitHub 沒有更新 #589 的 `base.sha`。
+- 這個 head 沒有任何 Workbench browser 執行，與實際差異不符合 `paths` 一致。閘門會一直等不到它，重送同一候選也一樣。
+- `_cancelled_full_ci_retry` 只在必要工作流全部缺件時重查逾時。這次是一項成功、一項缺件，所以不會自行恢復。
+
+處理方式是對 #589 重送相同的目標分支，讓 GitHub 重算差異。目標分支、候選 SHA 和檢查規則都沒有改變：
+
+```bash
+gh api -X PATCH repos/ajoe734/travel-ai-platform/pulls/589 -f base=dev
+```
+
+| 項目 | 刷新前 | 刷新後 |
+| --- | --- | --- |
+| `base.sha` | `7c4303f98e0927f2c5c78de315c23c4196b2bc0a` | `324de116179a848123564e0e3184aaf1d56e4768` |
+| 變更檔案數 | 11 | 1 |
+| 閘門對 `9063868c` 的判定 | `missing_workflow_run`（看板紀錄） | `satisfied=true`，Workbench browser 為 `not_required`／`no_matching_paths` |
+
+刷新後的判定是以現役 release `62d8426d` 的 `evaluate_full_ci_gate` 和正式設定唯讀執行，退出碼 0。
+刷新前的 11 檔可用 `git diff --name-only 7c4303f9...9063868c` 重現。
+
+**未處理的限制：** 閘門仍直接採用 PR 檔案清單，沒有核對 `base.sha` 是否過時，`dev` `324de116` 的 `github_bus.py` 也相同。
+其他合併過 `dev` 的 PR 可能再遇到，屆時可用同一方式刷新。永久修正屬於派工器變更，不在本卡範圍，需由 Supervisor 另行派工。
+
 ## #577 的現況
 
 PR [#577](https://github.com/ajoe734/travel-ai-platform/pull/577) 屬於 `CI-FAST-THEN-FULL-20261227`，不是父卡的前置條件。
-查詢時為 OPEN，head 為 `8856ec099fb550c166287fc7579218c9baa8e925`，該卡仍為 `blocked`。
+本輪查詢為 OPEN，head 為 `8856ec099fb550c166287fc7579218c9baa8e925`，該卡已由 `blocked` 轉為 `in_progress`（2026-12-28 23:16Z 更新）。
 
 | 類別 | 結果 |
 | --- | --- |
@@ -110,9 +148,10 @@ PR [#577](https://github.com/ajoe734/travel-ai-platform/pull/577) 屬於 `CI-FAS
 | 3 | `d726cb7245154bc28564a90c9ef38c70f79725b9` | 修正探針並獲核准。完整檢查遇到 `dev` 的三例失敗 |
 | 4 | `16da3c4eaff56c884eebf0b12679e79aaa13d444` | 補充派工器辨識前置。退修兩項，run 52186437758 已取消 |
 | 5 | `d32bf012bbd620231bed978c31abda322a7b9d76` | 補執行證據的檢查點，未交審。hosted 仍為同三例失敗 |
-| 6 | 本輪候選 | 合併 `origin/dev` `0c2bf831` 並依現況改寫。完整 SHA 記於交審紀錄 |
+| 6 | `9063868cf5c772d863cbba7ba092096ae8253263` | 合併 `origin/dev` `0c2bf831`（`afcfbc6d`）並依現況改寫，獲核准。必要檢查全部成功，因閘門誤判缺件退回 |
+| 7 | 本輪候選 | 補充「#589 完整檢查缺件」。完整 SHA 記於交審紀錄 |
 
-`d726cb72` 的核准只適用該版本，不沿用到本輪。
+`d726cb72` 與 `9063868c` 的核准只適用各自版本，不沿用到本輪。
 
 ## 退修逐項處理
 
@@ -126,6 +165,7 @@ PR [#577](https://github.com/ajoe734/travel-ai-platform/pull/577) 屬於 `CI-FAS
 | `b3561a75` | 探針與正式回傳型別不符 | 沿用 `d726cb72` 的修正，本輪原樣重跑退出碼 0 |
 | `16da3c4e` (1) | run 52183053977 缺實際檢出 SHA，run 52183484069 未交代來源與 API 名稱 | 兩者分別補在「Hosted 執行紀錄」與「#577 的現況」 |
 | `16da3c4e` (2) | 候選順序漏列 `d726cb72`，探針修正歸屬錯誤 | 「候選版本順序」補齊，修正歸於 `d726cb72` |
+| `9063868c` 完整檢查 | Workbench browser 缺件 | 已刷新 PR 差異，閘門判定改為不需要該工作流 |
 | `16da3c4e` 提醒 | 基底停在 `7c4303f9` 時完整檢查會重複失敗 | 已合併含 `62d8426d` 的 `dev`，本機六項選案全過 |
 
 ## 驗收對照
@@ -134,7 +174,7 @@ PR [#577](https://github.com/ajoe734/travel-ai-platform/pull/577) 屬於 `CI-FAS
 | --- | --- | --- | --- | --- |
 | 1. 診斷父卡為何仍阻塞 | `scripts/ci_select_tests.py::select`、`tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository` | `7c4303f9` 3 failed → `62d8426d` 8623 passed（皆為 `dev` push） | 探針退出碼 0；`python3 -B -m pytest -p no:cacheprovider -v tests/ci/test_ci_select_tests.py::test_selection_on_the_current_repository` 6 passed，退出碼 0（`afcfbc6d`） | 本機兩項收集測試因缺套件未驗 |
 | 2. 只做本卡範圍內的變更 | 僅本文件 | 不適用（純文件） | `git diff --name-only origin/dev` 只列本文件，退出碼 0 | 本機未執行 DB、瀏覽器或外部整合，不宣稱通過 |
-| 3. commit／push／PR 證據 | 原 PR [#589](https://github.com/ajoe734/travel-ai-platform/pull/589)，分支 `codex2/dev-fix-9ed733fca047f00e-unblock-manual-unblock` | 見「候選版本順序」 | `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check origin/dev` 均退出碼 0。推送後核對本機、遠端與 PR head | 本輪新 SHA 的 hosted 檢查要推送後才會執行，撰寫時尚無結果 |
+| 3. commit／push／PR 證據 | 原 PR [#589](https://github.com/ajoe734/travel-ai-platform/pull/589)，分支 `codex2/dev-fix-9ed733fca047f00e-unblock-manual-unblock` | 見「候選版本順序」 | `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check origin/dev` 均退出碼 0。推送後核對本機、遠端與 PR head | 前一候選 `9063868c` 的 hosted 檢查全部成功。本輪新 SHA 要推送後才會執行，撰寫時尚無結果 |
 | 4. 父卡的具體下一步 | `ai_status.py::unblock_parent_resolution_fields` | 父卡由 `blocked`（2026-12-27T21:49:27Z）→ `done`（2026-12-28T20:48:25Z） | `ai-status.sh show` 退出碼 0。以兩張卡的現況在記憶體呼叫該函式，回傳 `None` | 父卡沒有待辦。前輪跨卡寫入曾被拒（`Dispatched worker cannot mutate a different task`），本輪未再嘗試，結果由本卡交審紀錄傳遞 |
 
 該函式只在父卡為 `blocked` 時才回寫，所以本卡合併後不會重開或覆寫父卡，也不再需要指定 `PARENT_STATUS`。
