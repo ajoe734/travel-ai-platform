@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from . import canonical_json, schema_validation
 from .errors import (
+    AuthorizationError,
     actor_role_mismatch,
     authorization_revoked,
     authorization_scope_mismatch,
@@ -614,6 +615,27 @@ class AuthorizationService:
             self._require_approval_effective(tenant_id, ref["id"], now, for_issue=False)
         for ref in authorization.get("grant_refs", []):
             self._require_grant_effective(tenant_id, ref["id"], now, for_issue=False)
+
+    def is_execution_authorization_effective(
+        self, *, tenant_id: str, authorization_id: str, now: str,
+        child_task_id: dict[str, Any] | None = None, check_task_binding: bool = True,
+    ) -> bool:
+        """派送閘道的唯讀投影，與 ``mark_dispatched`` 走同一套有效性規則。
+
+        不鎖列、不寫入，也不消耗持續規則額度。呼叫端自行組出渠道單項時以
+        ``check_task_binding=False`` 略過 root／child 任務綁定，只判斷授權與其依據。
+        """
+        try:
+            _require_same_tenant(tenant_id, child_task_id, "child_task_id")
+            authorization = self.repository.get_authorization(tenant_id, authorization_id)
+            if authorization is None:
+                return False
+            self._check_authorization_still_valid(tenant_id, authorization, now)
+            if check_task_binding:
+                self.repository.recheck(authorization, now, dispatch=True, child=child_task_id, readonly=True)
+        except AuthorizationError:
+            return False
+        return True
 
     @_command
     def consume_authorization_use(
