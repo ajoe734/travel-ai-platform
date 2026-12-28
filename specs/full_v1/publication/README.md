@@ -135,6 +135,20 @@ outbox，僅攜帶工作、任務與工作事件序號。相同分項、原單�
   上述資料庫測試以正式 migration 與 repository 執行，在 `get_work` 注入異常回傳，渠道與政策端點模擬。
   本機未啟動服務。未執行真實渠道操作、通知投遞與部署。新候選的獨審及完整 CI 以該 SHA 的紀錄為準。
 
+#### 同步 #586 前後
+
+- `ae566b4c` 在舊基線 `7c4303f9` 執行
+  `python scripts/ci_select_tests.py --base origin/dev --head HEAD --run -q --tb=short --disable-warnings`，
+  選入 85 檔，3413 通過、3 失敗，退出 1。失敗仍是上述三個選案斷言。
+  在隔離目錄以 `git archive` 匯出 #586 的 `bae932c2`，加上本卡五檔並建立暫存 Git 索引，
+  兩個選案相關檔案均與 #586 原版相同。單跑上述選案函式六例通過，退出 0。
+- #586 以 `62d8426d3dc2ac636beb1a14bedaccf10299483e` 合入 `dev` 後，本卡在原分支
+  `git merge origin/dev` 產生 `be8f73578836cb93480b39cbd244eb7a2d15ebe9`。
+  再跑 `test_selection_on_the_current_repository` 為 6 例通過，發布、執行與渠道回歸 382 例通過，
+  `py_compile`、`python3 scripts/validate_repository.py` 與 `git diff --check origin/dev...HEAD` 均退出 0。
+  與 `origin/dev` 比對僅本卡五檔，四個 Python 檔與 `f2879caf` 相同。
+  交審版本的快速檢查、PR 合併檢出與同版獨審紀錄見 [#592](https://github.com/ajoe734/travel-ai-platform/pull/592) 及本卡交接。
+
 ### FV1-PUBLISH 情境對照
 
 | 情境 | 正式位置與修正 | 驗證案例 |
