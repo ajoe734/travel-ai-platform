@@ -5,15 +5,19 @@ import json
 import re
 from typing import Any, Iterable, Mapping
 
+from common import parse_iso_utc
+from .task_records import task_is_dispatch_eligible_for_agent
 from .unblock_resolution import MERGED_RUNTIME_ACCEPTANCE_READY
 
 
 # Explicit Chair-only resume basis: the original review candidate's own CI has
 # recovered at the exact same SHA/generation. Never inferred from CI polling.
 CANDIDATE_CI_RECOVERED = "candidate_ci_recovered"
-CANDIDATE_CI_RECOVERY_IDENTITY_KEYS = (
-    "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation", "pr_url"
-)
+# 用途只決定可用的證據。退修仍由管理器的 resume=true 交易決定。
+CANDIDATE_CI_REPAIR = "candidate_ci_repair"
+CANCELLED_CI_RETRY = "cancelled_ci_retry"
+HANDOFF_KEYS = ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation")
+CANDIDATE_CI_RECOVERY_IDENTITY_KEYS = (*HANDOFF_KEYS, "pr_url")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _PR_URL = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/[1-9][0-9]*")
@@ -52,19 +56,155 @@ def open_blocker_fingerprint(blockers: Iterable[Any] | None, task_id: str) -> tu
     return digest, len(rows)
 
 
-def candidate_ci_recovery_identity(task: Mapping[str, Any]) -> dict[str, str] | None:
-    """Return the retained review identity, or None if no original handoff stands."""
-    identity = {key: task.get(key) for key in CANDIDATE_CI_RECOVERY_IDENTITY_KEYS}
+def _receipt_matches(task: Mapping[str, Any], row: Any, command: str, role: str) -> bool:
+    return (isinstance(row, dict) and row.get("command") == command
+            and row.get("outcome") == ("blocked" if command == "blocker" else "advanced")
+            and row.get("role") == role and row.get("agent") == task[role]
+            and row.get("candidate_sha") == task["candidate_sha"]
+            and row.get("candidate_generation") == task["candidate_generation"]
+            and all(row.get(k, task.get(k)) == task.get(k) for k in (*HANDOFF_KEYS, "pr_url")))
+
+
+def candidate_handoff_identity(
+    task: Mapping[str, Any], *, purpose: str = CANDIDATE_CI_RECOVERED, legacy: bool = False,
+) -> dict[str, str] | None:
+    """未審恢復、已審取消重查與退修共用交接比對，只有退修能用同代歷史重建。"""
+    identity = {key: task.get(key) for key in HANDOFF_KEYS}
     if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
         return None
-    if not _FULL_SHA.fullmatch(identity["candidate_sha"]) or identity["owner"] == identity["reviewer"]:
+    if identity["owner"].casefold() == identity["reviewer"].casefold():
         return None
-    if task.get("reviewed_sha") or task.get("merge_sha"):
+    retained = task.get("candidate_review_handoff")
+    receipts = task.get("worker_outcomes")
+    if purpose == CANDIDATE_CI_RECOVERED:
+        if _has_review_evidence(task):
+            return None
+        # 舊版未寫此欄才可使用 owner 回執。start 的 null 一律不得恢復送審。
+        if legacy and "candidate_review_handoff" not in task and isinstance(receipts, dict):
+            return identity if any(_receipt_matches(task, r, "handoff", "owner") for r in receipts.values()) else None
+        return identity if retained == identity else None
+    sha = identity["candidate_sha"]
+    if (task.get("reviewed_sha") != sha or task.get("ci_sha") != sha or task.get("ci_status") != "failure"
+            or task.get("merge_sha") or task.get("mutates_canonical") is False or task.get(CANDIDATE_CI_REPAIR)):
         return None
-    handoff = {key: identity[key] for key in identity if key != "pr_url"}
-    if task.get("candidate_review_handoff") != handoff:
+    if purpose == CANCELLED_CI_RETRY:
+        return identity if retained == identity else None
+    if purpose != CANDIDATE_CI_REPAIR or retained not in (None, identity) or not isinstance(receipts, dict):
         return None
+    # 交易內回執才是同代事實。activity log、next 和 reviewed_sha 單獨均不能證明批准歸屬。
+    chronology = []
+    for command, role in (("handoff", "owner"), ("approve", "reviewer")):
+        rows = [r for r in receipts.values() if isinstance(r, dict) and r.get("command") == command
+                and r.get("candidate_generation") == identity["candidate_generation"]]
+        if len(rows) != 1 or not _receipt_matches(task, rows[0], command, role):
+            return None
+        stamp = parse_iso_utc(rows[0].get("at"))
+        if not stamp or (chronology and stamp < chronology[-1]):
+            return None
+        chronology.append(stamp)
     return identity
+
+
+def candidate_ci_recovery_identity(
+    task: Mapping[str, Any], *, purpose: str = CANDIDATE_CI_RECOVERED,
+) -> dict[str, str] | None:
+    handoff = candidate_handoff_identity(task, purpose=purpose)
+    url = task.get("pr_url")
+    if (not handoff or not _FULL_SHA.fullmatch(handoff["candidate_sha"]) or task.get("merge_sha")
+            or not isinstance(url, str) or not url.strip()):
+        return None
+    return {**handoff, "pr_url": url}
+
+
+def _has_review_evidence(task: Mapping[str, Any]) -> bool:
+    """同代核准回執仍在時，不得以缺少 reviewed_sha 降為一般解阻或恢復待審。"""
+    receipts = task.get("worker_outcomes")
+    return bool(task.get("reviewed_sha") or (task.get("candidate_generation") and isinstance(receipts, dict) and any(
+        isinstance(row, dict) and row.get("command") == "approve" and row.get("outcome") == "advanced"
+        and row.get("candidate_generation") == task["candidate_generation"] for row in receipts.values()
+    )))
+
+
+def blocked_reviewed_candidate(task: Mapping[str, Any]) -> bool:
+    return bool(task.get("status") == "blocked" and not task.get("merge_sha")
+                and (task.get("candidate_generation") or task.get("ci_status") or task.get("pr_url"))
+                and _has_review_evidence(task))
+
+
+def repair_held(row: Mapping[str, Any]) -> bool:
+    if row.get("human_continuation_approval") is not None or str(row.get("gate_status") or "").startswith("pending_human"):
+        return True
+    return any(row.get(key) for key in (
+        "external_gate", "human_hold", "human_gate", "human_required_roles", "requires_human_approval",
+        "operator_hold", "operator_pause", "operator_authorization_required", "manual_hold", "manual_pause",
+        "manual_approval_required", "paused",
+        "non_dispatchable", "dispatch_hold_reason", "credential_gate", "credentials_gate", "production_gate",
+        "deployment_gate", "external_data_gate", "review_binding", "approval_binding", "delivery_binding",
+        "pending_review_decision", "review_decision_intent", "acceptance_review_request", "worker_recovery",
+        "review_churn_escalated_at", "review_churn_escalated_at_count", "approved_head", "active_lease", "worker_lease",
+    )) or any(
+        isinstance(track, dict) and track.get("status") == "external_wait"
+        for track in (row.get("completion_tracks") or {}).values()
+    )
+
+
+def repair_dispatch_current(task: Mapping[str, Any]) -> bool:
+    """只有尚未換版的原作者可接回這次工程退修。"""
+    repair = task.get(CANDIDATE_CI_REPAIR)
+    return (isinstance(repair, dict) and task.get("status") == "in_progress"
+            and bool(repair.get("failed_job")) and bool(repair.get("blocker_fingerprint"))
+            and not task.get("waiting_for") and not task.get("merge_sha") and not repair_held(task)
+            and task["id"] == repair.get("task_id") and task.get("execution_branch") == repair.get("candidate_branch")
+            and task.get("ci_status") == "failure" and task.get("ci_sha") == task.get("reviewed_sha") == task.get("candidate_sha")
+            and (task.get("depends_on") or []) == repair.get("depends_on")
+            and all(task.get(k) == repair.get(k) for k in (
+                *CANDIDATE_CI_RECOVERY_IDENTITY_KEYS, "ci_run_url", "reviewed_sha", "ci_sha", "ci_status"
+            )))
+
+
+def candidate_repair_in_flight(board: Mapping[str, Any], key: str) -> bool:
+    return (any(h.get("task_id") == key and h.get("status") != "done" for h in board.get("handoffs", []))
+            or any(key in (t.get("helper_parent"), t.get("development_for"))
+                   and t.get("status") not in ("done", "superseded", "cancelled") for t in board.get("tasks", [])))
+
+
+def candidate_ci_repair_context(board: Mapping[str, Any], task: Mapping[str, Any]) -> dict[str, Any] | None:
+    """管理器與鎖內 writer 用同一份原卡、送審、核准和唯一阻塞快照。"""
+    identity = candidate_ci_recovery_identity(task, purpose=CANDIDATE_CI_REPAIR)
+    key = task.get("id")
+    if (not identity or not key or task.get("status") != "blocked" or task.get("mutates_canonical") is not True
+            or task.get("task_class") not in ("implementation", "unblock") or repair_held(task)
+            or not _PR_URL.fullmatch(identity["pr_url"]) or not task.get("ci_run_url")
+            or task.get("execution_branch") not in (None, "", identity["candidate_branch"])
+            or identity["reviewer"].casefold() in {str(o).casefold() for o in task.get("previous_owners") or []}
+            or not task_is_dispatch_eligible_for_agent(task, identity["reviewer"], "reviewer")
+            or not task_is_dispatch_eligible_for_agent(task, identity["owner"], "owner")):
+        return None
+    if candidate_repair_in_flight(board, key):
+        return None
+    blockers = [b for b in board.get("blockers", []) if b.get("task_id") == key
+                and b.get("status") not in ("resolved", "done", "closed")]
+    if len(blockers) != 1:
+        return None
+    hold = blockers[0]
+    if (hold.get("status") != "open" or hold.get("owner") != identity["owner"] or repair_held(hold)
+            or not task.get("waiting_for") or hold.get("waiting_for") != task["waiting_for"]
+            or hold.get("kind") not in (None, "general", "candidate_ci")
+            or (hold.get("kind") == "candidate_ci" and "candidate_ci_identity" not in hold)
+            or any(hold.get(k) for k in ("blocker_kind", "dependency_id", "scope_path"))
+            or hold.get("candidate_ci_identity", identity) != identity):
+        return None
+    # 原生 blocker 回執的 summary 是 waiting_for，不能把訊息文字當授權。
+    receipts = task["worker_outcomes"].values()
+    approved = next(r for r in receipts if _receipt_matches(task, r, "approve", "reviewer"))
+    blocked = parse_iso_utc(hold.get("created_at"))
+    if (not blocked or blocked < parse_iso_utc(approved["at"])
+            or not any(_receipt_matches(task, r, "blocker", "owner") and r.get("at") == hold["created_at"]
+                       and r.get("summary") == task["waiting_for"] for r in receipts)):
+        return None
+    return {**identity, "task_id": key, "ci_run_url": task["ci_run_url"],
+            "blocker_fingerprint": open_blocker_fingerprint(blockers, key)[0],
+            "depends_on": list(task.get("depends_on") or []), "restored": task.get("candidate_review_handoff") is None}
 
 
 MERGED_ACCEPTANCE_RESUME_ACTION_KEYS = frozenset(
