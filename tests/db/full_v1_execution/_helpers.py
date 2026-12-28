@@ -103,9 +103,12 @@ def organization_admin(admin_database_url: str):
     """瀏覽器與資料庫測試沿用同一把遷移鎖，只在尚未安裝時加入組織擴充。"""
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
         admin.execute("SELECT pg_advisory_lock(61)")
-        if admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0] is None:
-            admin.execute((Path(__file__).resolve().parents[3] / "services/organization/install.sql").read_text())
-        yield admin
+        try:
+            if admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0] is None:
+                admin.execute((Path(__file__).resolve().parents[3] / "services/organization/install.sql").read_text())
+            yield admin
+        finally:
+            admin.execute("SELECT pg_advisory_unlock(61)")
 
 
 def grant_proposal_operator(admin_database_url: str, *, tenant_id: str, actor_id: str) -> None:

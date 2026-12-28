@@ -387,3 +387,34 @@ def test_snooze_never_postpones_required_due_or_unresolved_delivery(reminders, c
     assert note["attention"]["available_actions"] == ["mark-read"]
     assert reminders.mark(note, "snooze")[0] == 409
     assert not reminders.events and not reminders.keys
+
+
+def test_journey_trace_excludes_personal_notification_attention_events(monkeypatch):
+    from datetime import timezone
+    from services.application import journey
+
+    queries = []
+
+    class _StubConn:
+        def execute(self, sql, args=None):
+            queries.append(sql)
+
+            class _Res:
+                def fetchone(self):
+                    if "FROM work w" in sql:
+                        return (WORK, "RUNNING", 1, 1, {"actor_kind": "EMPLOYEE", "actor_id": HIDDEN}, "obj", "BOOKING")
+                    return (datetime(2026, 12, 20, tzinfo=timezone.utc),)
+
+                def __iter__(self):
+                    if "FROM work_event" in sql:
+                        assert "work.notification_attention" in sql
+                        return iter([({"sequence": 1, "event_type": "work.created", "schema_version": "1.0", "correlation_id": None},)])
+                    return iter([])
+
+            return _Res()
+
+    monkeypatch.setattr(journey.ops_repository, "recovery_backlog", lambda conn, tenant_id: [])
+    view = journey.trace(_StubConn(), TENANT, WORK)
+    event_queries = [q for q in queries if "FROM work_event" in q]
+    assert len(event_queries) == 1 and "event_type<>'work.notification_attention'" in event_queries[0]
+    assert [e["event_type"] for e in view["events"]] == ["work.created"]

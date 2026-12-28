@@ -37,8 +37,8 @@ def publication(monkeypatch):
     plan = task["request_snapshot"]
     plan.update(publication_id=publication_id, mode="UPDATE", expires_at="2026-12-21T01:00:00Z")
     task["request_hash"] = schedule.payload_hash(plan)
-    row = dict(id=publication_id, business_key=task["business_key"], status="PENDING",
-               content={"publication_sources": {"work_id": work_id}})
+    row = dict(id=publication_id, tenant_id=TENANT, business_key=task["business_key"], status="PENDING",
+               content={"publication_sources": {"tenant_id": TENANT, "work_id": work_id}})
     events = [dict(sequence=7, correlation_id=task_id, control="ACTIVE")]
     repo._control_roles[TENANT, ACTOR["actor_id"]] = "MANAGER"
     ctx = SimpleNamespace(tenant=TENANT, actor=ACTOR["actor_id"], role="MANAGER", conn=object())
@@ -47,6 +47,8 @@ def publication(monkeypatch):
     service._store = SimpleNamespace(session=lambda _: nullcontext((session, object())), threads=None, reporting={})
     now = datetime.fromisoformat(NOW)
     monkeypatch.setattr(schedule.approval_repository, "lock_authority", lambda *_: None)
+    monkeypatch.setattr(schedule.works, "get_work", lambda _, **kw:
+                        dict(tenant_id=TENANT, id=work_id) if kw["tenant_id"] == TENANT and kw["work_id"] == work_id else None)
     monkeypatch.setattr(schedule.tasks, "get_execution_task", lambda _, **kw:
                         dict(task, work_id=work_id) if kw["task_id"] == task_id else None)
     monkeypatch.setattr(schedule.repo, "get_publication_service_version", lambda _, **kw:
@@ -254,3 +256,27 @@ def test_browser_fixture_matches_projection():
                 current = [link for sample in samples[item[kind]] for link in sample["evidence_links"]
                            if link["schema_version"] == "1.1"]
                 _assert_same_shape(link, current[0], "evidence_link")
+
+
+def test_browser_fixture_work_status_matches_formal_keys():
+    """合成工作詳情須與 Application._work() 的受管追蹤回應同鍵。"""
+    import ast
+    import inspect
+    from services.application import journey
+
+    script = (
+        "const { Scenario, ID } = await import(process.argv[1]);"
+        "console.log(JSON.stringify(new Scenario().respond('GET', `/v1/workbench/works/${ID.work}/status`).json));"
+    )
+    actual = json.loads(subprocess.run(["node", "--input-type=module", "-e", script, BROWSER_SERVER.as_uri()],
+                                       capture_output=True, text=True, timeout=30, check=True).stdout)
+    tree = ast.parse(inspect.getsource(journey.trace))
+    trace_keys = next(
+        {kw.arg for kw in node.value.keywords}
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "view" for t in node.targets)
+        and isinstance(node.value, ast.Call)
+    )
+    expected_keys = trace_keys | {"status", "threads", "publication_tasks", "available_actions", "stop_requested", "reconcile"}
+    assert set(actual) == expected_keys

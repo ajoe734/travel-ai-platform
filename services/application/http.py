@@ -437,15 +437,18 @@ class Application:
         self._require(context, "workbench:read")
         if self._journey or self._threads:
             _require_work_id(work_id)
-        detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context)
-        if detail.get("work_type") == "SERVICE_REVISION":
-            return detail
         if self._journey:
             view = self._journey(context, work_id, "trace", {}, "")
+            detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context)
+            if view["work_type"] == "SERVICE_REVISION":
+                return detail
         elif self._threads:
+            detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context)
+            if detail.get("work_type") == "SERVICE_REVISION":
+                return detail
             view = self._threads.work_trace(context, work_id)
         else:
-            return detail
+            return self._workbench.get_work_status(context.tenant_id, work_id, context=context)
         controls = {name: detail[name] for name in
                     ("publication_tasks", "available_actions", "stop_requested", "reconcile")}
         return dict(view, status=view["work_status"], **controls)

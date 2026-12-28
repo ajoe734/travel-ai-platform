@@ -318,6 +318,29 @@ def test_dev_application_requires_database_and_wires_real_adapters():
                                                 target._onboarding_command, target._inbound_event, target._notification_center))
 
 
+def test_work_status_checks_journey_before_workbench_to_avoid_disclosing_work_id():
+    from services.workbench.errors import WorkNotFoundError
+
+    wid = "11111111-1111-4111-8111-111111111111"
+    calls = []
+
+    class _RecordingWorkbench:
+        def get_work_status(self, _tenant, work_id, *, context=None):
+            calls.append("workbench")
+            raise WorkNotFoundError(f"no work {work_id} for this tenant")
+
+    def _journey(_context, _work_id, _action, _body, _key):
+        calls.append("journey")
+        raise WorkNotFoundError("查無工作")
+
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"}))
+    target = Application(sessions=StaticSessionResolver({"merchant": merchant}),
+                         workbench=_RecordingWorkbench(), journey=_journey)
+    status, error, _ = call(target, "GET", f"/v1/workbench/works/{wid}/status")
+    assert status == 404 and error["code"] == "WORK_NOT_FOUND" and error["detail"] == "查無工作"
+    assert calls == ["journey"]
+
+
 def test_write_capability_alone_does_not_make_a_partner_an_employee():
     target = app()
     context = AuthenticatedContext(TENANT, dict(ACTOR, actor_kind="PARTNER"), "MERCHANT_USER",

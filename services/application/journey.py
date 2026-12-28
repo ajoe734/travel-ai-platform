@@ -171,7 +171,8 @@ def trace(conn, tenant, work_id):
                              WHERE d.tenant_id=%(tenant)s AND d.work_id=%(work)s ORDER BY p.id"""),
         tasks=tasks,
         events=rows("""SELECT sequence,event_type,schema_version,correlation_id FROM work_event
-                       WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY sequence"""),
+                       WHERE tenant_id=%(tenant)s AND work_id=%(work)s
+                         AND event_type<>'work.notification_attention' ORDER BY sequence"""),
         evidence=rows("""SELECT id,task_id,evidence_type,external_ref,source_revision FROM completion_evidence
                          WHERE tenant_id=%(tenant)s AND work_id=%(work)s
                            AND evidence_type<>'CHANNEL_PUBLICATION_MANUAL_REPORT' ORDER BY id"""),

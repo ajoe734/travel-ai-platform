@@ -323,9 +323,14 @@ export class Scenario {
 
   #work(action, body) {
     if (action === 'status') {
-      return ok({ work_id: ID.work, status: 'RUNNING', channels: {}, waiting_input: null, waiting_decision: null,
-        waiting_external: null, partial_summary: null, failure: null, cancellation: null, completion_record: null,
-        completion_evidence: [], attempts: {}, escalations: [] });
+      return ok({ work_id: ID.work, case_id: ID.case, status: 'RUNNING', work_status: 'RUNNING',
+        work_type: 'BOOKING', objective: '合成行程', revision: 1, owner_revision: 1,
+        owner: { actor_kind: 'AI_AGENT', actor_id: ID.ai },
+        supply_label: null, impacts: {}, completed: false, decisions: [], segments: [], notifications: [],
+        view_state: 'READY', conversations: [], voice: [], orders: [], payments: [], refunds: [],
+        settlements: [], costs: [], complaints: [], fees: [], improvements: [], recovery: [],
+        publications: [], tasks: [], events: [], evidence: [], threads: [ID.thread],
+        publication_tasks: [], available_actions: [], stop_requested: false, reconcile: [] });
     }
     const lease = this.ownership;
     const expected = { thread_id: ID.thread, attempt_id: lease.handoff_attempt?.id, owner_epoch: lease.owner_epoch };
