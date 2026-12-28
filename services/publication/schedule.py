@@ -32,6 +32,14 @@ def latest(ctx, task, kind):
     return repo.last_channel_event(ctx.conn, ctx.tenant, task["work_id"], task["id"], kind)
 
 
+def current_work(ctx, work_id):
+    """僅讓同據點、同識別的原 Work 接續發布排程。"""
+    work = works.get_work(ctx.conn, tenant_id=ctx.tenant, work_id=work_id)
+    if not work or work.get("tenant_id") != ctx.tenant or work.get("id") != work_id:
+        raise PublicationError("SCHEDULE_CONFLICT")
+    return work
+
+
 def prepare(ctx, **command):
     """同一交易將已批准提案的可寫與受限渠道全部接入排程。"""
     from services.insights import InsightService
@@ -55,8 +63,9 @@ def register(ctx, publication_id):
     row = repo.get_publication_service_version(conn, tenant_id=tenant, publication_id=publication_id)
     if not row:
         raise PublicationError("PUBLICATION_NOT_FOUND")
-    plan = target(row)
     work = row["content"]["publication_sources"]["work_id"]
+    current_work(ctx, work)
+    plan = target(row)
     operation = "publication.update" if plan["mode"] == "UPDATE" else "publication.read"
     existing = tasks.get_execution_task_by_business_key(conn, tenant_id=tenant,
         operation=operation, business_key=row["business_key"])
@@ -94,6 +103,7 @@ def load(ctx, task_id):
     task = tasks.get_execution_task(conn, tenant_id=tenant, task_id=task_id)
     if not task or task["operation"] not in ("publication.update", "publication.read"):
         raise PublicationError("PUBLICATION_TASK_NOT_FOUND")
+    current_work(ctx, task["work_id"])
     plan = task["request_snapshot"]
     row = repo.get_publication_service_version(conn, tenant_id=tenant, publication_id=plan["publication_id"])
     if (not row or task["business_key"] != row["business_key"]

@@ -43,6 +43,7 @@
 resolve 依租戶、渠道、帳號、環境取得可信 adapter。authorize(ctx, work, task, operation, now) 是由服務組裝端注入的現行政策與帳號授權查詢，必須回傳布林真值。模型輸出不能提供這兩個函式。寫入前另查 ENG-08 完整批准、Work、Case 所有權、資料庫能力證據、連接器身分、來源與素材。查核使用獨立讀取權限。
 
 1. 在短交易內用 operation_schedule、execution_task 與渠道 CAS 同步領取，寫入 execution_attempt。五分鐘租約到期後，仍在派送中的分項只允許查核。第二個短交易重查 fence、控制狀態、批准與能力，離開交易才呼叫渠道。
+   `register`、`load` 與領取前必須各自確認原 Work 仍屬目前 tenant 且 ID 完全相同；缺失、跨 tenant 或識別不符一律為 `SCHEDULE_CONFLICT`。此衝突在一般渠道拒絕處理前退出：不得呼叫渠道、寫入渠道結果／觀測或推進排程。若已領取後才發現衝突，只釋放該 lease 與保留既有 attempt，不建立渠道結果或新的排程狀態。
 2. submit_conditional(tenant, business_key, channel, external_ref, if_match, patch, version, now) 必須由渠道原子比對版號與套用差異，重播沿用原鍵。人工異動造成不符時回覆有證據的不可重試 NOT_APPLIED。沒有條件寫入能力即拒絕。交易逾時轉 UNKNOWN，透過原 token 或有唯一性保證的業務鍵查回。PENDING 遵守 next_check_at。只有帶證據、可重試且確定未套用的失敗才重新領取。
 3. read_channel(tenant, channel, external_ref, now) 與原 reconcile 使用 Succeeded 查回，external_reference 為原商品識別，source_revision 為目標版號。data 須含 tenant_id、account、environment、channel、content 與 observed_sales_state。上架使用 LIVE_VERIFIED，下架使用 OFFLINE_VERIFIED。只比較本次指定欄位，保留其他渠道差異。工作事件保留分項結果與證據引用，工作完成由統一彙整核對其他既有責任。
 
@@ -57,6 +58,15 @@ outbox，僅攜帶工作、任務與工作事件序號。相同分項、原單�
 缺少本版 prepare、register、run_due 與條件異動介面，舊版無可重跑的相同入口。
 下表對應測試檔位於 tests/full_v1/publication 與 tests/db/full_v1_publication。
 政策端點與渠道 SDK 使用模擬，資料庫測試走正式 migration、app_role、StoreSession 與 repository。
+
+### FV1-UI-WORKSPACE-DEV-2 原 Work 衝突保護
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令與證據 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| F1：領取後 Work 衝突曾在同一 TX 的 `detail` reload 回滾 lease release | `worker.tick` 將 `_save`（含 release）與 `detail` 分成兩個 `session.command`；`_save` 回傳衝突標記，commit 後才拋 `SCHEDULE_CONFLICT`。 | `test_post_claim_work_conflict_commits_lease_release_without_mutating_publication_state` 只替換 `get_work` 邊界，在 claim 後或渠道回覆後注入缺失：預期 lease 已清，publication／schedule／work_event／outbox 保持領取後快照；恢復 Work 後以原 key RECONCILE、無第二次 write。舊候選 `a4bf2fe5` 的精確靜態路徑為 `tick: _save; return detail` 同一 command，故 detail 的 `load→current_work` 例外會回滾 release。 | a46c67e5 hosted `db-repository-tests` 的兩個 recovery 例失敗，原因是正式 `set_updated_at` trigger 將手動回填的過去時間改回現在，尚未滿足 stale window。測試現僅將 worker 的 lease 時窗縮短至 100ms、自然等待其過期，再以正式 schema、repository 和 `run_due` 查回。 本機 `test_check_guard.py`：26 passed；正式 PG 命令列為 41 skipped（未設 DB，非通過）。 | 外部渠道為 mock；修訂後 hosted PG 結果前不得宣稱 PG 驗收完成。 |
+| F2：原 Work 缺失／跨 tenant／同 tenant 錯 ID 的正式排程拒絕 | `schedule.current_work`，`schedule.register/load`，`worker.run_due`。 | PG 案例以 `store["store"]` 組同 tenant 錯 ID，跨 tenant 保留正確 work ID；NOT_STARTED→DISPATCH、LIVE→CHECK、UNKNOWN→RECONCILE 各自拒絕，resolver／渠道均不呼叫，六張表完全不變，恢復 Work 後接回原 task／key。另含 F1 的 claim 後兩個注入時點。 | 本機 PG 未設定時僅會 skipped，非通過；同 SHA hosted `db-repository-tests` 待本輪推送後讀取。 | VM 無隔離 PostgreSQL；不得將 skipped 算通過。 |
+| F3：逾期 lease 不得降級成 guard rejection | `worker._perform` 只捕捉 `SCHEDULE_CONFLICT`；lease 到期的 `STALE_ATTEMPT` 留在 guard 外拋出。 | DISPATCH／CHECK／RECONCILE 的 `test_expired_lease_remains_stale_attempt_and_writes_nothing` 均維持 `STALE_ATTEMPT`，零渠道 I/O；因此不會寫 BLOCKED、結果事件或推進排程。 | `/tmp/fv1-publication-venv-codex2/bin/python -m pytest -q tests/full_v1/publication/test_check_guard.py`：23 passed；`tests/full_v1/publication`：132 passed。 | 渠道為 mock；PG lifecycle 由 hosted workflow。 |
+| F4：領取前 Work 衝突的可重跑舊版重現，以及既存任務重播 | `schedule.current_work`，`worker.run_due`，`schedule.register`；`test_check_guard.py` 使用完整 publication row。 | `/tmp/claude-review-568/probe3.py`（`PYTHONPATH=. python probe3.py 15a63fa2`）透過正式 `run_due` 在領取前讓 `get_work` 依序回傳缺失、跨 tenant、同 tenant 錯 ID；能力證據固定回 `False` 使其走一般拒絕分支。舊版三種錯配均未拋錯：NOT_STARTED 為 capability 1／event 1／BLOCKED observe 1／schedule advance 1／channel I/O 0；LIVE、UNKNOWN 均為 capability 1／event 1／observe 0／advance 1／channel I/O 0。本候選三種狀態均在 `load→current_work` 拋 `SCHEDULE_CONFLICT`，上述計數全為 0。另合法既存 task 回傳原 ID；既存 task 正確但 repository Work 缺失／跨 tenant／錯 ID 皆拒絕。 | probe 命令如左（review 提供，外部邊界為 mock）；本輪 `test_check_guard.py` 26 passed、`tests/full_v1/publication` 135 passed、`git diff --check` exit 0。 | probe 位於 review 暫存路徑，需在本機保留時才可執行；PG 行為仍以同候選 hosted 驗證。 |
 
 | 情境 | 正式位置與修正 | 驗證案例 |
 | --- | --- | --- |
