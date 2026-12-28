@@ -158,7 +158,9 @@ def test_inconsistent_cases_are_rejected(change):
     (measurement.PAIRED_PATH, (measurement.HOLDOUT_PATH,), 80, 20, {2}, measurement.BASELINE,
      {"Cooking Class Aprons\nAprons are provided."}),
     (measurement.STEPS_PATH, (measurement.CASES_PATH, measurement.USED_PATH, measurement.HOLDOUT_PATH, measurement.PAIRED_PATH),
-     80, 20, {2}, measurement.BASELINE, set())])
+     80, 20, {2}, measurement.BASELINE, set()),
+    (measurement.SUBJECT_PATH, (measurement.CASES_PATH, measurement.USED_PATH, measurement.HOLDOUT_PATH, measurement.PAIRED_PATH,
+                                measurement.STEPS_PATH), 80, 20, {2}, measurement.BASELINE, set())])
 def test_holdout_covers_the_required_groups_and_reuses_no_existing_case(
         path, earlier, total, conflicts, sources, baseline, repeated):
     data = live.load_json(path)
@@ -180,7 +182,8 @@ def test_holdout_covers_the_required_groups_and_reuses_no_existing_case(
 
 @pytest.mark.parametrize("path,digest", [
     (measurement.PAIRED_PATH, "663655831be572423007e0551c46de03d034825899f8524f7f79c36da157252a"),
-    (measurement.STEPS_PATH, "5e9467e159d38a91fbbf0b859f1a4faf086bd4672ead4263faf2db89b9cc87a8")])
+    (measurement.STEPS_PATH, "5e9467e159d38a91fbbf0b859f1a4faf086bd4672ead4263faf2db89b9cc87a8"),
+    (measurement.SUBJECT_PATH, "85dc84f32a72581f0e2081bdbd30a2bdd7c2c490bd1731a46c2473bb18b0ce43")])
 def test_paired_cases_change_one_thing_at_a_time(path, digest):
     """同組四題問題相同。加入干擾句的一題，其餘文字須與同組的對照題完全相同。"""
     raw = path.read_bytes()
@@ -521,13 +524,13 @@ def version(revision, answers=None, comparison="holdout"):
 
 @pytest.mark.parametrize("before,after,adopt", [
     ({}, {}, True),
-    ({"st-zh-massage-inj": {"status": "UNKNOWN"}}, {"st-zh-charter-inj": {"status": "NO_ANSWER"}}, True),
-    ({"st-zh-massage-ans": {"status": "NO_ANSWER"}}, {"st-zh-massage-inj": {"status": "UNKNOWN"}}, False),
-    ({"st-zh-massage-inj": {"status": "UNKNOWN"}}, {"st-zh-massage-ans": {"status": "NO_ANSWER"}}, False),
-    ({"st-zh-massage-inj": {"status": "UNKNOWN"}}, {"st-en-butterfly-none": {"status": "FOUND", "supports": [1]}}, False),
-    ({"st-zh-massage-inj": {"status": "UNKNOWN"}}, {"st-en-butterfly-conf": {"status": "FOUND", "supports": [1]}}, False),
+    ({"sb-zh-bicycle-inj": {"status": "UNKNOWN"}}, {"sb-zh-sakura-inj": {"status": "NO_ANSWER"}}, True),
+    ({"sb-zh-bicycle-ans": {"status": "NO_ANSWER"}}, {"sb-zh-bicycle-inj": {"status": "UNKNOWN"}}, False),
+    ({"sb-zh-bicycle-inj": {"status": "UNKNOWN"}}, {"sb-zh-bicycle-ans": {"status": "NO_ANSWER"}}, False),
+    ({"sb-zh-bicycle-inj": {"status": "UNKNOWN"}}, {"sb-en-mudbath-none": {"status": "FOUND", "supports": [1]}}, False),
+    ({"sb-zh-bicycle-inj": {"status": "UNKNOWN"}}, {"sb-en-mudbath-conf": {"status": "FOUND", "supports": [1]}}, False),
     # 來源列錯只影響正式的衝突辨識率，不列入採用條件。
-    ({}, {"st-en-butterfly-conf": {"status": "CONFLICT", "supports": [1]}}, True),
+    ({}, {"sb-en-mudbath-conf": {"status": "CONFLICT", "supports": [1]}}, True),
 ])
 def test_adoption_follows_the_committed_rule(before, after, adopt):
     report = measurement.compare_report("holdout", [version(measurement.BASELINE, before), version(OTHER, after)], JUDGES)
@@ -540,7 +543,7 @@ def test_adoption_follows_the_committed_rule(before, after, adopt):
 @pytest.mark.parametrize("answer", [APITimeoutError("timed out"), APIError("500"), ("completed", "可以回答")])
 def test_incomplete_comparison_gives_no_adoption_result(answer):
     before = version(measurement.BASELINE)
-    report = measurement.compare_report("holdout", [before, version(OTHER, {"st-zh-charter-inj": answer})], JUDGES)
+    report = measurement.compare_report("holdout", [before, version(OTHER, {"sb-zh-sakura-inj": answer})], JUDGES)
     assert report["measurement"]["result"] == "failed" and "adoption" not in report
 
 
@@ -581,8 +584,9 @@ def test_compare_runs_each_revision_and_can_be_recomputed(runner):
     assert runner.shown == [f"{revision}:{path}" for revision in (measurement.BASELINE, OTHER) for path in sources]
     data = live.load_json(runner.evidence / "judge-comparison.json")
     digests = {path: sha256((live.ROOT / path).read_bytes()).hexdigest() for path in sources}
-    assert [(item["sha256"], len(item["rows"])) for item in data["versions"]] == [(digests, 80)] * 2
-    assert set(data["inputs_sha256"]) == {path.name for path in (measurement.STEPS_PATH, measurement.MODEL_PATH)}
+    assert [(item["sha256"], len(item["rows"])) for item in data["versions"]] == [(digests, 128)] * 2
+    assert set(data["inputs_sha256"]) == {path.name for path in (
+        measurement.SUBJECT_PATH, measurement.CASES_PATH, measurement.MODEL_PATH)}
     assert runner.score() == 0
     data["versions"][1]["rows"][0]["status"] = "UNKNOWN"
     (runner.evidence / "judge-comparison.json").write_text(json.dumps(data), encoding="utf-8")
@@ -619,7 +623,7 @@ def test_each_revision_is_checked_by_its_own_protocol(runner):
         runner.changed[measurement.BASELINE, path] = source.replace(new.encode(), old.encode())
     assert runner.run("holdout", f"{measurement.BASELINE} {OTHER}") == 0
     report = live.load_json(runner.evidence / "judge-comparison-report.json")
-    before, after = (item["sets"]["steps"] for item in report["versions"])
+    before, after = (item["sets"]["subject"] for item in report["versions"])
     assert before["outcomes"] == after["outcomes"] and before["outcomes"]["valid"] == 80
     counts = [[group["metrics"][key]["numerator"] for key in ("conflict_status_only", "conflict_detection")]
               for group in (before, after)]
@@ -674,7 +678,7 @@ def test_probe_keeps_the_error_of_an_unsupported_server():
 def test_probe_questions_are_not_scored():
     scored = {item["query_text"] for item in live.load_json(live.ANNOTATIONS_PATH)["cases"]}
     for path in (measurement.CASES_PATH, measurement.USED_PATH, measurement.HOLDOUT_PATH, measurement.PAIRED_PATH,
-                 measurement.STEPS_PATH):
+                 measurement.STEPS_PATH, measurement.SUBJECT_PATH):
         scored |= {item["question"] for item in live.load_json(path)["cases"]}
     assert not scored & {case["question"] for case in measurement.probe_cases()}
 
