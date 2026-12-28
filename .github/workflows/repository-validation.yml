@@ -112,10 +112,18 @@ jobs:
         run: |
           python3 scripts/eng09_preflight.py --env-file .env.example --example
           python3 scripts/check_secret_hygiene.py
+      - name: Check PR formatting and Python syntax
+        if: github.event_name == 'pull_request' && github.event.action != 'labeled'
+        run: |
+          # 查不到 base 時仍讓選案器擴為完整非 DB 測試。
+          if git rev-parse --verify --quiet HEAD^1 > /dev/null; then
+            git diff --check HEAD^1 HEAD
+          fi
+          git ls-files -z -- '*.py' | xargs -0 -r python3 -m py_compile --
       - name: Select affected tests from the PR merge base
         if: github.event_name == 'pull_request' && github.event.action != 'labeled'
         run: |
-          python3 scripts/ci_select_tests.py --base HEAD^1 --run -v
+          python3 scripts/ci_select_tests.py --base HEAD^1 --parallel-selected --run -v
           node tests/workbench_frontend_test.cjs
       - name: Full unit regression
         if: &full github.event_name == 'push' || (github.event.action == 'labeled' && github.event.label.name == 'ci-full')
