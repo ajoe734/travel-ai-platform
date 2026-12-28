@@ -1093,34 +1093,25 @@ def action_run_id(check: dict[str, Any]) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _pr_run_kind(run: dict[str, Any], title: Any) -> str:
+    """只認 pull_request 的完整 run-name，版本取自這次執行的 head_sha。"""
+    sha = run.get("head_sha")
+    if run.get("event") != "pull_request" or not isinstance(sha, str) or not sha:
+        return ""
+    for kind in ("pr-full", "pr-fast", "pr-label-only"):
+        if title == f"{kind} {sha}":
+            return kind
+    return ""
+
+
 def _non_full_run(run: dict[str, Any]) -> str:
-    """兩個既有流程的快速檢查與無關標籤，仍須納入 PR 整體結果。"""
-    head_sha = run.get("head_sha")
-    if run.get("event") == "pull_request" and isinstance(head_sha, str) and head_sha:
-        for kind in ("pr-fast", "pr-label-only"):
-            run_name = str(run.get("name") or "").strip()
-            expected_run_name = f"{kind} {head_sha}"
-            # GitHub Actions exposes a workflow-level `run-name` as `name`
-            # (and currently mirrors it in display_title).  Older payloads
-            # used the static workflow name plus only display_title, so keep
-            # that form only when path + static name still identify the
-            # configured workflow.
-            is_run_name = run_name == expected_run_name
-            is_legacy_title = (
-                run.get("display_title") == expected_run_name
-                and any(
-                    run.get("path") == item["path"] and run_name == item["workflow"]
-                    for item in DEFAULT_FULL_CI_GATE["workflows"]
-                )
-            )
-            # Dynamic run names do not carry the static workflow title, so
-            # keep the configured path as their workflow identity fence too.
-            # Otherwise an unrelated workflow can suppress a failed fast run.
-            if (is_run_name and any(
-                run.get("path") == item["path"]
-                for item in DEFAULT_FULL_CI_GATE["workflows"]
-            )) or is_legacy_title:
-                return kind
+    """快速檢查與無關標籤各自保留在 rollup，不能取代同工作流的完整檢查。"""
+    for spec in DEFAULT_FULL_CI_GATE["workflows"]:
+        if run.get("path") == spec["path"]:
+            # REST 的 name 可能已是 run-name。只有靜態名稱吻合才採用 display_title。
+            name = run.get("name")
+            kind = _pr_run_kind(run, run.get("display_title") if name == spec["workflow"] else name)
+            return kind if kind != "pr-full" else ""
     return ""
 
 
@@ -1317,7 +1308,7 @@ def drift_identity(task: dict[str, Any], repo: str, number: int, head: str) -> d
     return {**identity, "task_id": task["id"], "pr": number, "head_sha": head, "repo": repo}
 
 
-def verified_drift_source(config, task, observation):
+def verified_candidate_source(config, task, observation):
     return (observation.get("state") == "OPEN" and observation.get("isDraft") is False
             and observation.get("isCrossRepository") is False and observation.get("url") == task["pr_url"]
             and observation.get("headRefName") == task["candidate_branch"]
@@ -1329,7 +1320,7 @@ def observe_candidate_drift(config, entry, task, repo, number, observation):
     head = str(observation.get("headRefOid") or "")
     identity = drift_identity(task, repo, number, head)
     previous = entry.get("owner_verification")
-    if not identity or not verified_drift_source(config, task, observation):
+    if not identity or not verified_candidate_source(config, task, observation):
         return entry.pop("owner_verification", None) is not None
     if previous and previous.get("identity") == identity:
         return False
@@ -1366,43 +1357,38 @@ def awaiting_ci_recovery(task: dict[str, Any]) -> bool:
 
 
 def _cancelled_full_ci_retry(task: dict[str, Any], entry: dict[str, Any]) -> bool:
-    """Whether an unmodified candidate may replace a benign failed CI observation."""
+    """只有原交審仍有效的已核准候選，才可重查取消或未觀測到執行的逾時。"""
+    if task.get("status") != "in_progress" or task.get("ci_status") != "failure":
+        return False
+    identity = {key: task.get(key) for key in (
+        "owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation"
+    )}
+    if any(not isinstance(value, str) or not value.strip() for value in identity.values()):
+        return False
+    sha = identity["candidate_sha"]
+    if (
+        task.get("candidate_review_handoff") != identity
+        or identity["owner"] == identity["reviewer"]
+        or not re.fullmatch(r"[0-9a-f]{40}", sha)
+        or task.get("ci_sha") != sha or task.get("reviewed_sha") != sha
+        or task.get("merge_sha") or task.get("mutates_canonical") is False
+    ):
+        return False
+
+    number = parse_number_from_url(str(task.get("pr_url") or ""))
     gate = entry.get("full_ci_gate") or {}
-    workflows = gate.get("workflows") or []
-    candidate_sha = str(task.get("candidate_sha") or "").strip()
-    handoff = task.get("candidate_review_handoff") or {}
+    if not number or gate.get("candidate_sha") != sha or gate.get("pr", number) != number:
+        return False
+    statuses = {item.get("status") for item in gate.get("workflows") or [] if item.get("required")}
+    if "cancelled" in statuses:
+        # 首次輪詢可能已看見一個替代執行，另一個工作流仍是舊取消。
+        return statuses <= {"success", "cancelled", "missing", "running"}
     trigger = entry.get("full_ci_trigger") or {}
-    trigger_candidate_sha = str(trigger.get("candidate_sha") or "")
-    required = [item for item in workflows if isinstance(item, dict) and item.get("required")]
-    has_cancelled = any(item.get("status") == "cancelled" for item in required)
-    benign_gate = has_cancelled and all(
-        item.get("status") in {"success", "cancelled", "missing"} for item in required
-    )
-    benign_timeout = (
-        bool(required)
-        and trigger.get("state") == "unobserved_timeout"
-        and trigger_candidate_sha == candidate_sha
-        and gate.get("candidate_sha") == candidate_sha
-        and all(item.get("status") == "missing" for item in required)
-    )
     return (
-        task.get("status") == "in_progress"
-        and task.get("ci_status") == "failure"
-        and bool(candidate_sha)
-        and candidate_sha != "not_applicable"
-        and task.get("ci_sha") == candidate_sha
-        and task.get("reviewed_sha") == candidate_sha
-        and gate.get("candidate_sha") == candidate_sha
-        # An explicit owner start clears this retained handoff.  It is then a
-        # new repair round, not permission to resurrect the old candidate.
-        and isinstance(handoff, dict)
-        and handoff.get("owner") == task.get("owner")
-        and handoff.get("candidate_sha") == candidate_sha
-        and handoff.get("candidate_branch") == task.get("candidate_branch")
-        and handoff.get("candidate_generation") == task.get("candidate_generation")
-        and bool(handoff.get("reviewer"))
-        and handoff.get("reviewer") != handoff.get("owner")
-        and (benign_gate or benign_timeout)
+        statuses == {"missing"}
+        and trigger.get("state") == "unobserved_timeout"
+        and trigger.get("candidate_sha") == sha
+        and trigger.get("pr", number) == number
     )
 
 
@@ -1411,26 +1397,14 @@ def _workflow_matches_spec(run: dict[str, Any], spec: dict[str, Any]) -> bool:
     expected_name = str(spec.get("workflow") or "").strip()
     if not expected_path and not expected_name:
         return False
-    run_path = str(run.get("path") or "").strip()
-    run_name = str(run.get("name") or "").strip()
+    run_path = run.get("path")
+    run_name = run.get("name")
     if expected_path and run_path != expected_path:
         return False
-    if not expected_name or not run_name:
-        return not expected_name
-    if run_name == expected_name:
+    if not expected_name or run_name == expected_name:
         return True
-    # A workflow's dynamic GitHub Actions run-name supersedes the static
-    # workflow name in the REST payload.  Keep the path check above and bind
-    # the accepted form to this exact PR head; arbitrary display titles or a
-    # different SHA cannot impersonate a required workflow.
-    head_sha = run.get("head_sha")
-    if run.get("event") != "pull_request" or not isinstance(head_sha, str) or not head_sha:
-        return False
-    return run_name in {
-        f"pr-full {head_sha}",
-        f"pr-fast {head_sha}",
-        f"pr-label-only {head_sha}",
-    }
+    # 動態名稱不含工作流身分，必須同時核對宣告的路徑與完整 run-name。
+    return bool(expected_path and _pr_run_kind(run, run_name))
 
 
 def _latest_checks_by_run_job(checks: list[Any]) -> dict[tuple[int, str], dict[str, Any]]:
@@ -3175,10 +3149,11 @@ def reconcile_candidate_lifecycle(
     if not (config.get("github_bus", {}) or {}).get("candidate_reconcile_enabled", True):
         return False
 
+    gate_cfg = full_ci_gate_settings(config)
     changed = False
     for task in status.get("tasks", []):
-        entry = task_bus_entry(bus_state, str(task.get("id") or ""))
-        retrying_cancelled_full_ci = _cancelled_full_ci_retry(task, entry)
+        prior_entry = (bus_state.get("tasks") or {}).get(task.get("id")) or {}
+        retrying_cancelled_full_ci = _cancelled_full_ci_retry(task, prior_entry)
         if (
             task.get("status") not in {"review", "integrating"}
             and not awaiting_ci_recovery(task)
@@ -3191,6 +3166,7 @@ def reconcile_candidate_lifecycle(
         number = candidate_pr_for_task(config, bus_state, repo, task)
         if not number:
             continue
+        entry = task_bus_entry(bus_state, str(task["id"]))
         observation = candidate_pr_observation(repo, number)
         head_sha = str(observation.get("headRefOid") or "").strip()
         if head_sha != candidate_sha:
@@ -3199,7 +3175,6 @@ def reconcile_candidate_lifecycle(
             # lineage changes only through a fresh handoff transaction.
             # Otherwise a WIP anchor can silently replace a reviewed SHA and
             # cause CI or auto-merge to describe the wrong commit.
-            entry = task_bus_entry(bus_state, str(task["id"]))
             changed = observe_candidate_drift(config, entry, task, repo, number, observation) or changed
             mismatch = {"candidate_sha": candidate_sha, "head_sha": head_sha, "pr": number}
             if entry.get("candidate_head_mismatch") != mismatch:
@@ -3220,31 +3195,24 @@ def reconcile_candidate_lifecycle(
                 changed = True
             continue
         # The head matches the handoff again: the drift marker, if any, is stale.
-        entry = task_bus_entry(bus_state, str(task["id"]))
         for key in ("candidate_head_mismatch", "owner_verification"):
             changed = entry.pop(key, None) is not None or changed
         ci_status, ci_run_url = candidate_ci_status(observation)
-        # Preserve a previously recorded terminal repair reason against a
-        # later stale CI observation, but never use that old value to suppress
-        # a newly observed merge conflict/closure: the latter must traverse
-        # reconcile-candidate so it clears the frozen handoff.
-        if (
-            task.get("ci_status") in {"merge_conflict", "closed"}
-            and ci_status not in {"merge_conflict", "closed"}
-        ):
+        # 新觀測到的衝突或關閉交由看板撤銷交審，不可用舊 CI 結果蓋過。
+        terminal = ci_status in {"merge_conflict", "closed"}
+        if not terminal and task.get("ci_status") in {"merge_conflict", "closed"}:
             continue
         reconcile_msg = f"GitHub reconciled candidate {candidate_sha[:12]} from PR #{number}."
-        gate_cfg = full_ci_gate_settings(config)
+        if retrying_cancelled_full_ci and not terminal:
+            # 取消後只能以同一 PR 的完整檢查恢復，不能沿用普通 rollup 的成功。
+            if (not gate_cfg["enabled"] or task["pr_url"] != f"https://github.com/{repo}/pull/{number}"
+                    or not verified_candidate_source(config, task, observation)):
+                continue
         if (
             gate_cfg["enabled"]
-            and (
-                (
-                    task.get("status") == "integrating"
-                    and task.get("reviewed_sha") == candidate_sha
-                )
-                or retrying_cancelled_full_ci
-            )
-            and ci_status not in {"merge_conflict", "closed"}
+            and (task.get("status") == "integrating" or retrying_cancelled_full_ci)
+            and task.get("reviewed_sha") == candidate_sha
+            and not terminal
             and str(observation.get("state") or "").upper() == "OPEN"
         ):
             gate = evaluate_full_ci_gate(
@@ -3255,41 +3223,25 @@ def reconcile_candidate_lifecycle(
                 observation,
                 candidate_branch=str(task.get("candidate_branch") or ""),
             )
-            # A cancelled/timeout retry is permitted only because this entry
-            # retains the prior benign evidence.  Intermediate polls must not
-            # replace it: doing so would make the eventual all-green poll look
-            # like an ordinary failed candidate and permanently lose recovery.
-            has_real_failure = any(
-                isinstance(item, dict)
-                and item.get("required")
-                and item.get("status") == "failure"
-                for item in (gate.get("workflows") or ())
+            # gate.failed 也包含取消。部分重跑或缺資料時保留原證據，真正失敗才覆蓋並停止重查。
+            if retrying_cancelled_full_ci and not gate["satisfied"] and not any(
+                item["required"] and item["status"] == "failure" for item in gate["workflows"]
+            ):
+                continue
+            entry["full_ci_gate"] = gate
+            _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
+            observed_changed = _record_full_ci_observed_workflows(
+                config,
+                bus_state,
+                entry,
+                repo=repo,
+                number=number,
+                candidate_sha=candidate_sha,
+                gate=gate,
+                sync_trigger=True,
             )
-            retain_retry_snapshot = retrying_cancelled_full_ci and not (
-                gate["satisfied"] or has_real_failure
-            )
-            observed_changed = False
-            if not retain_retry_snapshot:
-                entry["full_ci_gate"] = gate
-                _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
-                observed_changed = _record_full_ci_observed_workflows(
-                    config,
-                    bus_state,
-                    entry,
-                    repo=repo,
-                    number=number,
-                    candidate_sha=candidate_sha,
-                    gate=gate,
-                    sync_trigger=True,
-                )
-            # A cancelled/timeout retry must remain an owner-side failure
-            # until the replacement observation is entirely green.  In
-            # particular, a rollup can still report a cancelled sibling while
-            # another required workflow is running; that is not a fresh real
-            # failure and must neither replace the retained snapshot nor
-            # update unpassable state.
             if retrying_cancelled_full_ci and not gate["satisfied"]:
-                changed = changed or observed_changed
+                changed = True
                 continue
             trigger_entry = entry.get("full_ci_trigger") or {}
             operation_key = _full_ci_operation_key(config, repo, number, candidate_sha)
@@ -3388,7 +3340,6 @@ def reconcile_candidate_lifecycle(
             actor="Supervisor",
             extra_env=env,
         )
-        entry = task_bus_entry(bus_state, str(task["id"]))
         entry["review_pr"] = {
             "number": number,
             "url": observation.get("url"),
