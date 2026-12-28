@@ -26,16 +26,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == 1 }}
 
 jobs:
-  # 新版可能已不命中 Workbench paths。由無 paths 限制的流程一次清理兩者，
-  # 只給這個不檢出 PR 程式碼的工作取消權限。來自 fork 的權杖只能讀取。
-  cancel-stale-full:
-    if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
+  validate:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci-full'
+    name: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && 'validate-fast' || 'validate' }}
+    runs-on: ubuntu-24.04
     permissions:
+      contents: read
       actions: write
       pull-requests: read
-    runs-on: ubuntu-24.04
     steps:
+      # 新 head 可能已不命中 Workbench paths。先清理兩個流程，再檢出 PR 程式碼。
+      # 僅此步驟匯出 GH_TOKEN，checkout 不保存憑證，DB 與瀏覽器工作維持唯讀。
       - name: Cancel older full runs for this PR
+        id: cancel-stale-full
+        if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -75,12 +79,6 @@ jobs:
               [[ "$status" == completed ]] || exit 1
             fi
           done < "$RUNNER_TEMP/stale-full-runs"
-
-  validate:
-    if: github.event.action != 'labeled' || github.event.label.name == 'ci-full'
-    name: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && 'validate-fast' || 'validate' }}
-    runs-on: ubuntu-24.04
-    steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, verified 2026-11-22
         with:

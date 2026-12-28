@@ -19,6 +19,12 @@ def workflow(path):
     return (ROOT / path).read_text(encoding="utf-8")
 
 
+def cancellation_step():
+    before_checkout = workflow(VALIDATION).split("      - name: Checkout")[0]
+    assert "uses:" not in before_checkout
+    return before_checkout.split("        id: cancel-stale-full\n")[1]
+
+
 def test_repository_validation_keeps_fast_and_full_paths_distinct():
     validation = workflow(VALIDATION)
     browser = workflow(BROWSER)
@@ -51,10 +57,11 @@ def test_labeled_full_rerun_never_cancels_the_same_head():
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == 1 }}" in validation
     assert "github.event.action != 'labeled' &&\n        format('fast-{0}', github.event.pull_request.number)" in validation
     # Workbench 可能已不命中 paths，兩者由無路徑限制的同一個工作處理。
-    job = validation.split("  cancel-stale-full:\n")[1].split("\n  validate:")[0]
-    assert "if: github.event_name == 'pull_request' && github.event.action == 'synchronize'" in job
-    assert "actions: write" in job and "actions: write" not in validation.replace(job, "") + browser
-    assert "uses:" not in job and "concurrency:" not in job
+    assert "if: github.event_name == 'pull_request' && github.event.action == 'synchronize'" in cancellation_step()
+    validate = validation.split("  validate:\n")[1].split("\n  db-migration-lifecycle:")[0]
+    assert "actions: write" in validate and "actions: write" not in validation.replace(validate, "") + browser
+    assert "GH_TOKEN" not in validate.split("      - name: Checkout")[1]
+    assert "persist-credentials: false" in validate
 
 
 def full(run_id, path=VALIDATION, sha=OLD, **overrides):
@@ -89,8 +96,7 @@ gh() {
 
 
 def cancel(tmp_path, *pages, live_head=HEAD, fork=False, after_error=""):
-    job = workflow(VALIDATION).split("  cancel-stale-full:\n")[1].split("\n  validate:")[0]
-    script = textwrap.dedent(job.split("        run: |\n")[1])
+    script = textwrap.dedent(cancellation_step().split("        run: |\n")[1])
     (tmp_path / "pages").write_text("\n".join(json.dumps({"workflow_runs": page}) for page in pages))
     output = tmp_path / "posts"
     output.write_text("")
