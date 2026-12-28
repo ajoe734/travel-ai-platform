@@ -356,7 +356,7 @@ export class Scenario {
   respond(method, path, key, body, nonce) {
     if (this.revoked) return DENIED;
     if (method === 'GET' && path === '/v1/context') {
-      return ok({ tenant_id: TENANT, subject_kind: 'MERCHANT_USER', actor_id: ID.staff,
+      return ok({ tenant_id: TENANT, subject_kind: 'MERCHANT_USER', actor_id: ID.staff, available_views: [],
         capabilities: ['threads:internal', 'threads:pii', 'threads:restricted', 'threads:transcript', 'workbench:read', 'workbench:write'] });
     }
     const decision = path.match(/^\/v1\/(?:(decisions)|(bookings|refunds)\/([^/]+)\/([^/]+))$/);

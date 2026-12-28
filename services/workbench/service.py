@@ -14,7 +14,10 @@ from connectors.base import Connector
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 
 from services.authorization import canonical_json
+from services.authorization.errors import unverified_approval_rejected
+from services.execution import policy
 from services.execution.worker import ExecutionWorker
+from specs.full_v1.shared.thread_scope import _time
 
 from . import schema_validation
 from .errors import (
@@ -24,10 +27,11 @@ from .errors import (
     DecisionOptionUnknownError,
     InvalidServiceRevisionFieldError,
     MissingRequiredInputError,
+    VersionConflictError,
     WorkNotFoundError,
     WorkPhaseMismatchError,
 )
-from .repository import PostgresWorkbenchRepository
+from .repository import PostgresWorkbenchRepository, can_stop
 
 
 def _parse_timestamp(value: str) -> datetime:
@@ -80,6 +84,10 @@ class WorkbenchService:
         self,
         repository: PostgresWorkbenchRepository | Any,
         connector: Connector | None = None,
+        *,
+        store_session: Callable | None = None,
+        store: Any | None = None,
+        threads: Any | None = None,
     ) -> None:
         if repository is None:
             raise TypeError(
@@ -87,8 +95,16 @@ class WorkbenchService:
             )
         self._repo = repository
         self._connector = connector or OtaDelayedPublicationMock()
+        self._store_session = store_session if store_session is not None else (store.session if store is not None else None)
+        self._store = store
+        self._threads = threads
 
     # -- Propose a new service revision -------------------------------------
+    def get_available_cases(self, tenant_id: str, actor: dict) -> list[dict]:
+        if actor.get("actor_kind") != "EMPLOYEE" or not actor.get("actor_id"):
+            raise PermissionError
+        return self._repo.list_proposal_cases(tenant_id, actor)
+
     def propose_service_revision(
         self,
         tenant_id: str,
@@ -113,10 +129,17 @@ class WorkbenchService:
             raise InvalidServiceRevisionFieldError(
                 "asset_ref/asset_waived/rights_confirmed are supplied later via submit_missing_input, not at proposal time"
             )
+        if actor.get("actor_kind") != "EMPLOYEE" or not actor.get("actor_id"):
+            raise PermissionError
+        try:
+            deadline = _time(due_at).astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise InvalidServiceRevisionFieldError("due_at 必須是附時區的日期時間") from exc
+        if deadline <= _parse_timestamp(now):
+            raise InvalidServiceRevisionFieldError("補件期限須晚於目前時間")
         self._validate_bounds(fields)
         work_id = _new_id()
         now_iso = _utc_iso(now)
-        due_iso = _utc_iso(due_at)
         completion_conditions = [
             {
                 "condition_id": f"channel_{channel.lower()}_live",
@@ -128,7 +151,7 @@ class WorkbenchService:
         waiting_input = {
             "missing_fields": ["asset_ref", "rights_confirmed"],
             "requested_from": actor,
-            "due_at": due_iso,
+            "due_at": deadline.isoformat(),
         }
         work = self._repo.create_proposal_work(
             tenant_id=tenant_id,
@@ -205,9 +228,37 @@ class WorkbenchService:
         work_id: str,
         now: str,
         expires_at: str,
+        *,
+        actor: dict | None = None,
+        binding: dict | None = None,
     ) -> tuple[dict, dict, str | None]:
+        if actor is not None and (actor.get("actor_kind") != "EMPLOYEE" or not actor.get("actor_id")):
+            raise PermissionError
+        try:
+            expiry = _time(expires_at)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise InvalidServiceRevisionFieldError("expires_at 必須是附時區的日期時間") from exc
+        if expiry <= _parse_timestamp(now):
+            raise DecisionNotPendingError("確認期限已過")
+        if binding is not None:
+            if actor is None:
+                raise PermissionError
+            work = self._require_work(tenant_id, work_id)
+            ref = (work.get("waiting_decision") or {}).get("decision_ref")
+            if (work["tenant_id"] != tenant_id or work["id"] != work_id
+                    or work["status"] != "WAITING_DECISION" or work["work_type"] != "SERVICE_REVISION"
+                    or ref != _ref(tenant_id, binding.get("decision_id"))):
+                raise AuthorizationStaleError("工作已不再等待這份決定")
+            decision = self._pending_service_decision(
+                tenant_id, ref["id"], now, binding.get("if_match_revision"), binding.get("if_match_payload_hash")
+            )
+            if (decision["work_id"] != _ref(tenant_id, work_id)
+                    or _parse_timestamp(decision["expires_at"]) != expiry):
+                raise AuthorizationStaleError("工作或期限已變更")
+            nonce = self._repo.reissue_decision_nonce(tenant_id, work, decision, actor)
+            return work, decision, nonce
         return self._request_decision_impl(
-            tenant_id, work_id, now, expires_at, issue_auth_nonce=True
+            tenant_id, work_id, now, expires_at, issue_auth_nonce=True, actor=actor
         )
 
     def request_decision(self, tenant_id: str, work_id: str, now: str, expires_at: str) -> tuple[dict, dict]:
@@ -224,9 +275,10 @@ class WorkbenchService:
         expires_at: str,
         *,
         issue_auth_nonce: bool,
+        actor: dict | None = None,
     ) -> tuple[dict, dict, str | None]:
         work = self._require_work(tenant_id, work_id)
-        if work["status"] != "WAITING_INPUT":
+        if work["work_type"] != "SERVICE_REVISION" or work["status"] != "WAITING_INPUT":
             raise WorkPhaseMismatchError(f"Work is {work['status']}, not WAITING_INPUT")
         draft = self._repo.get_draft(tenant_id, work_id)
         if draft is None:
@@ -310,10 +362,30 @@ class WorkbenchService:
             decision=decision,
             now=now_iso,
             issue_auth_nonce=issue_auth_nonce,
+            actor=actor,
         )
         schema_validation.validate_work(updated_work)
         schema_validation.validate_decision_request(created_decision)
         return updated_work, created_decision, nonce_id
+
+    def _pending_service_decision(self, tenant_id, decision_id, now, revision, digest):
+        decision = self._repo.get_decision(tenant_id, decision_id)
+        if decision is None:
+            raise WorkNotFoundError(f"no decision {decision_id}")
+        if decision["status"] != "PENDING" or _parse_timestamp(now) >= _parse_timestamp(decision["expires_at"]):
+            raise DecisionNotPendingError("這份決定已過期或處理完畢")
+        payload = decision.get("display_payload") or {}
+        if (type(revision) is not int or revision != decision["revision"] or digest != decision["payload_hash"]
+                or decision["tenant_id"] != tenant_id or decision["id"] != decision_id
+                or decision["decision_type"] != "SERVICE_REVISION_APPROVAL" or decision["requested_role"] != "EMPLOYEE"
+                or decision["work_id"].get("tenant_id") != tenant_id or payload.get("work_id") != decision["work_id"]
+                or payload.get("tenant_id") != tenant_id or payload.get("target_id") != decision["work_id"]
+                or payload.get("target_revision") != decision["target_revision"]
+                or not payload.get("expires_at")
+                or _parse_timestamp(payload["expires_at"]) != _parse_timestamp(decision["expires_at"])
+                or canonical_json.payload_hash(payload) != digest):
+            raise AuthorizationStaleError("決定內容或版本已變更，請重新核對")
+        return decision
 
     # -- Merchant decides ---------------------------------------------------
     def submit_decision(
@@ -330,23 +402,20 @@ class WorkbenchService:
         nonce_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict:
-        decision = self._repo.get_decision(tenant_id, decision_id)
-        if decision is None:
-            raise WorkNotFoundError(f"no decision {decision_id}")
-        if decision["status"] != "PENDING":
-            raise DecisionNotPendingError(f"decision is {decision['status']}")
-        if _parse_timestamp(now) >= _parse_timestamp(decision["expires_at"]):
-            raise DecisionNotPendingError(f"decision expired at {decision['expires_at']}")
-        if decision["revision"] != if_match_revision or decision["payload_hash"] != if_match_payload_hash:
-            raise AuthorizationStaleError(
-                "decision content changed since it was shown to the merchant; re-fetch the current card before deciding again"
-            )
+        if (approved_by is not None or nonce_id is not None) and (
+                not nonce_id or not approved_by
+                or approved_by.get("actor_kind") != "EMPLOYEE" or not approved_by.get("actor_id")):
+            raise unverified_approval_rejected("請由已登入的商家員工重新核對決定")
+        decision = self._pending_service_decision(
+            tenant_id, decision_id, now, if_match_revision, if_match_payload_hash
+        )
         option_ids = {option["option_id"] for option in decision["options"]}
         if selected_option_id not in option_ids:
             raise DecisionOptionUnknownError(selected_option_id)
 
         work = self._require_work(tenant_id, decision["work_id"]["id"])
-        if work["status"] != "WAITING_DECISION":
+        if (work["status"] != "WAITING_DECISION" or work["work_type"] != "SERVICE_REVISION"
+                or (work.get("waiting_decision") or {}).get("decision_ref") != _ref(tenant_id, decision_id)):
             raise WorkPhaseMismatchError(f"Work is {work['status']}, not WAITING_DECISION")
 
         now_iso = _utc_iso(now)
@@ -430,6 +499,7 @@ class WorkbenchService:
             selected_option_id=selected_option_id,
             now=now_iso,
             rejected_by=approved_by,
+            nonce_id=nonce_id,
             idempotency_key=idempotency_key,
         )
         schema_validation.validate_work(updated_work)
@@ -453,9 +523,229 @@ class WorkbenchService:
         work = worker.tick_work(tenant_id, work_id, holder=holder, now=_utc_iso(now))
         return self._repo.get_work(tenant_id, work_id) or work
 
-    def stop_work(self, tenant_id: str, work_id: str, *, reason: str, now: str) -> dict:
+    def stop_work(self, tenant_id: str, work_id: str, *, reason: str, now: str, actor=None) -> dict:
         self._require_work(tenant_id, work_id)
-        return self._repo.stop_work(tenant_id, work_id, reason=reason, now=_utc_iso(now))
+        if not isinstance(reason, str) or not reason.strip():
+            raise MissingRequiredInputError("需要停止工作的原因")
+        return self._repo.stop_work(tenant_id, work_id, reason=reason, now=_utc_iso(now), actor=actor)
+
+    def _schedule_access(self, ctx, context, work_id):
+        """工作追蹤才可見原週期。線上員工另取得人工回報權才能寫入。"""
+        from db.repository import conversation_repository
+
+        threads = self._threads if self._threads is not None else getattr(self._store, "threads", None)
+        if (not threads or not context.session_id or "journeys:offline" in context.capabilities
+                or context.actor["actor_kind"] != "EMPLOYEE" or ctx.role not in ("MANAGER", "OPERATOR")
+                or conversation_repository.scope(ctx.conn) != (ctx.tenant, threads.environment)):
+            return None, False
+        if context.expires_at is not None:
+            try:
+                if _time(context.expires_at) <= ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]:
+                    return None, False
+            except (AttributeError, TypeError, ValueError):
+                return None, False
+        try:
+            if threads.authorize(ctx.conn, context, work_id, "work.trace") is not True:
+                return None, False
+        except PermissionError:
+            return None, False
+        reporting = getattr(self._store, "reporting", {}) or {}
+        report = reporting.get(ctx.tenant)
+        zone = report.timezone if report else "UTC"
+        try:
+            allowed = ("workbench:write" in context.capabilities
+                       and threads.authorize(ctx.conn, context, work_id, "publication.report_manual") is True)
+        except PermissionError:
+            allowed = False
+        return zone, allowed
+
+    @staticmethod
+    def _publication_manual_handoff(ctx, task, row, control_state, state, now):
+        """沿用 services/publication/schedule.py 既有 detail()，不修改 publication 模組。"""
+        from services.publication import schedule
+        from services.publication.channel_handoff import READ_ONLY
+
+        plan = task["request_snapshot"]
+        unsent = state == "SCHEDULED" and task["status"] in ("NEW", "READY")
+        done = state == "DONE" and task["status"] == "DONE"
+        if (row["status"] != "BLOCKED" or row.get("failure_reason") != READ_ONLY or plan["mode"] != "UPDATE"
+                or control_state != "ACTIVE" or not (unsent or done) or task["lease_holder"]
+                or not _parse_timestamp(plan["due_at"]) <= now < _parse_timestamp(plan["expires_at"])):
+            return None
+        current = ctx.conn.execute(
+            """SELECT c.current_owner FROM work w JOIN case_record c
+               ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
+               WHERE w.tenant_id=%s AND w.id=%s AND c.owner_revision=%s AND c.status='OPEN'
+                 AND w.status NOT IN ('CANCELLED','FAILED','COMPLETED') FOR SHARE OF w,c""",
+            (ctx.tenant, task["work_id"], task["owner_revision"]),
+        ).fetchone()
+        if not current or (current[0].get("actor_kind") not in ("AI_AGENT", "SYSTEM")
+                           and current[0] != {"actor_kind": "EMPLOYEE", "actor_id": ctx.actor}):
+            return None
+        view = schedule.detail(ctx, task["id"])
+        status = view["state"]
+        if status in ("SOURCE_REQUIRED", "RESTRICTED"):
+            return {"state": status}
+        if (status not in ("MANUAL_REQUIRED", "AWAITING_VERIFICATION", "VERIFIED", "DIFFERENT")
+                or not view.get("target") or view.get("source") != plan["external_ref"]
+                or (status == "MANUAL_REQUIRED" and (not unsent or not view.get("copy")))):
+            return None
+        version = canonical_json.payload_hash(
+            [ctx.tenant, ctx.actor, task["work_id"], task["id"], task["request_hash"],
+             task["owner_revision"], task["revision"]]
+        )
+        return {**{key: view[key] for key in ("state", "source", "verification", "target_version", "target",
+                 "service_id", "connector_account_id", "environment", "report", "readback")},
+                "version": version, "expires_at": plan["expires_at"]}
+
+    @classmethod
+    def _publication_rule(cls, ctx, task, row, control_state, due, now, tz_name, reconcile):
+        """原工作只讀已批准週期與最近一次核對。渠道內容、錯誤原文和識別憑證留在原服務。"""
+        from db.repository import work_repository as works
+        from services.publication import schedule
+        from services.publication.channel_handoff import READ_ONLY
+        from services.publication.plan import next_action
+
+        plan = task["request_snapshot"]
+        source = None
+        try:
+            schedule.PublicationService(ctx)._check_dispatch(ctx.conn, ctx.tenant, row, now.isoformat())
+            raw_source = plan.get("source") or {}
+            source_id = raw_source.get("source_id") or raw_source.get("id")
+            revision = raw_source.get("revision")
+            if isinstance(source_id, str) and source_id and type(revision) is int and revision > 0:
+                source = {"id": source_id, "revision": revision}
+        except schedule.PublicationError:
+            pass
+        action = next_action(
+            row, plan["mode"], control_state, max(now, due), due,
+            _parse_timestamp(plan["expires_at"]), task["status"] == "READY",
+        )
+        if action == "HANDOFF":
+            action = "CHECK" if row.get("failure_reason") == READ_ONLY else "DISPATCH"
+        if action == "WAIT" or (action != "RECONCILE" and (not source or reconcile)):
+            action = None
+        events = works.list_work_events(
+            ctx.conn, tenant_id=ctx.tenant, work_id=task["work_id"], event_type="publication.result"
+        )
+        last = None
+        for result in reversed(events):
+            if result["correlation_id"] != task["id"]:
+                continue
+            payload = result["payload"]
+            if payload.get("action") not in ("CHECK", "DISPATCH", "RECONCILE"):
+                break
+            outcome = payload.get("check") or payload.get("status")
+            if payload.get("guard_rejected") or not payload.get("attempt"):
+                outcome = "BLOCKED"
+            if outcome in ("LIVE", "MATCH", "DIFFERENT", "UNVERIFIED", "BLOCKED", "PENDING", "UNKNOWN", "FAILED"):
+                occ = result["occurred_at"]
+                last = dict(
+                    action=payload["action"],
+                    outcome=outcome,
+                    at=occ.isoformat() if isinstance(occ, datetime) else str(occ),
+                )
+            break
+        return dict(
+            mode=plan["mode"], interval_seconds=plan["interval_seconds"], timezone=tz_name,
+            notify=plan["notify"], expires_at=plan["expires_at"], source=source,
+            target_version=row["desired_version"], next_action=action,
+            next_at=due.isoformat() if action else None, last_result=last,
+        )
+
+    @classmethod
+    def _publication_workbench_state(cls, ctx, work_id, task_id, *, writable, can_report=False, tz_name=None):
+        """在 workbench 層投影既有 publication/schedule.py 狀態，不改動 PR #568 範圍。"""
+        from db.repository import work_repository as works
+        from services.publication import schedule
+
+        try:
+            task, row, previous, state, due, now = schedule.load(ctx, task_id)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise schedule.PublicationError("SCHEDULE_CONFLICT") from exc
+        if task["work_id"] != work_id or task["kind"] != "ACTION" or task["id"] != task_id:
+            raise schedule.PublicationError("SCHEDULE_CONFLICT")
+        controls = works.list_work_events(
+            ctx.conn, tenant_id=ctx.tenant, work_id=work_id, event_type="publication.control"
+        )
+        last = next((e for e in reversed(controls) if e["correlation_id"] == task_id), None)
+        if not last or previous not in ("ACTIVE", "PAUSED", "STOPPED"):
+            raise schedule.PublicationError("SCHEDULE_CONFLICT")
+        expired = now >= _parse_timestamp(task["request_snapshot"]["expires_at"])
+        actions = []
+        if writable and ctx.role == "MANAGER" and previous != "STOPPED":
+            if not expired:
+                actions.append("PAUSED" if previous == "ACTIVE" else "ACTIVE")
+            actions.append("STOPPED")
+        result = dict(
+            control=previous, sequence=last["sequence"], schedule_state=state, due_at=due.isoformat(),
+            reconcile=row["status"] in ("DISPATCHING", "UNKNOWN", "PENDING") or task["status"] in policy.SENT_OPEN,
+            available_actions=actions,
+        )
+        if tz_name:
+            result["rule"] = cls._publication_rule(ctx, task, row, previous, due, now, tz_name, result["reconcile"])
+        if writable and can_report and not result["reconcile"]:
+            manual = cls._publication_manual_handoff(ctx, task, row, previous, state, now)
+            if manual:
+                result["manual"] = manual
+                if manual["state"] == "MANUAL_REQUIRED":
+                    actions.append("REPORT_MANUAL")
+        return result
+
+    def control_schedule(
+        self,
+        context,
+        work_id,
+        task_id,
+        command,
+        expected_control,
+        expected_sequence,
+        *,
+        evidence_ref=None,
+        if_match_version=None,
+    ):
+        from services.publication import schedule
+
+        reporting = command == "REPORT_MANUAL"
+        roles = ("MANAGER", "OPERATOR") if reporting else ("MANAGER",)
+        if (context.subject_kind != "MERCHANT_USER" or context.actor["actor_kind"] != "EMPLOYEE"
+                or not {"workbench:read", "workbench:write"} <= context.capabilities
+                or self._repo.work_control_role(context.tenant_id, context.actor) not in roles):
+            raise PermissionError
+        store_session = self._store_session or getattr(self._store, "session", None)
+        if not store_session:
+            raise MissingRequiredInputError("未組裝排程服務")
+        with store_session(context) as (session, scope), session.command(scope) as ctx:
+            ctx.require(*roles)
+            if ctx.tenant != context.tenant_id or ctx.actor != context.actor["actor_id"]:
+                raise PermissionError
+            zone, can_report = self._schedule_access(ctx, context, work_id)
+            if reporting and not can_report:
+                raise PermissionError
+            try:
+                current = self._publication_workbench_state(
+                    ctx, work_id, task_id, writable=True, can_report=reporting
+                )
+                if (current["control"] != expected_control or current["sequence"] != expected_sequence
+                        or command not in current["available_actions"]):
+                    raise VersionConflictError("排程已改變，請重新讀取")
+                if reporting:
+                    zone, can_report = self._schedule_access(ctx, context, work_id)
+                    if not can_report:
+                        raise PermissionError
+                    if current["manual"]["version"] != if_match_version:
+                        raise VersionConflictError("原渠道內容已變更，請重新讀取")
+                    schedule.report_manual(ctx, task_id, evidence_ref)
+                else:
+                    schedule.control(ctx, task_id, command)
+                return dict(
+                    task_id=task_id,
+                    schedule=self._publication_workbench_state(
+                        ctx, work_id, task_id, writable=True, can_report=can_report, tz_name=zone
+                    ),
+                )
+            except schedule.PublicationError as exc:
+                raise VersionConflictError("找不到可操作的發布排程，請重新讀取") from exc
 
     def take_over(
         self,
@@ -535,7 +825,93 @@ class WorkbenchService:
         self._connector.advance_review(tenant_id, business_key, outcome)
 
     # -- Merchant-safe reads ------------------------------------------------
-    def get_work_status(self, tenant_id: str, work_id: str) -> dict:
+    def _work_summary(self, tenant_id: str, work: dict) -> dict:
+        if work["tenant_id"] != tenant_id or work["case_id"]["tenant_id"] != tenant_id:
+            raise WorkNotFoundError("找不到工作")
+        entry = {
+            "work_id": work["id"],
+            "work_type": work["work_type"],
+            "case_id": work["case_id"]["id"],
+            "objective": work["objective"],
+            "status": work["status"],
+        }
+        if work["status"] == "WAITING_DECISION" and work["work_type"] == "SERVICE_REVISION":
+            ref = (work.get("waiting_decision") or {}).get("decision_ref")
+            if not ref:
+                return entry
+            if ref["tenant_id"] != tenant_id:
+                raise WorkNotFoundError("找不到工作")
+            decision = self._repo.get_decision(tenant_id, ref["id"])
+            if (decision and decision["tenant_id"] == tenant_id and decision["id"] == ref["id"]
+                    and decision["work_id"] == _ref(tenant_id, work["id"]) and decision["status"] == "PENDING"
+                    and decision["decision_type"] == "SERVICE_REVISION_APPROVAL"):
+                entry["decision_card"] = {
+                    "decision_id": decision["id"],
+                    "decision_type": decision["decision_type"],
+                    "status": decision["status"],
+                    "revision": decision["revision"],
+                    "payload_hash": decision["payload_hash"],
+                    "options": decision["options"],
+                    "display_payload": decision["display_payload"],
+                    "expires_at": decision["expires_at"],
+                }
+        return entry
+
+    def _controls(self, work, tasks, context):
+        tenant, work_id = work["tenant_id"], work["id"]
+        stopped = bool(self._repo.list_work_events(tenant, work_id, event_type="work.stop_requested"))
+        pending = list(policy.plan_stop(tasks).reconcile)
+        publications = {
+            task["id"]: dict(
+                task_id=task["id"],
+                channel=task["request_snapshot"]["channel"],
+                status=task["status"],
+                operation=task["operation"],
+            )
+            for task in tasks
+            if task["kind"] == "ACTION" and task["operation"] in {"publication.update", "publication.read"}
+        }
+        scheduled = [
+            task["id"] for task in tasks
+            if task["id"] in publications and "publication_id" in task["request_snapshot"]
+        ]
+        actions = []
+        if context is not None:
+            if (context.tenant_id != tenant or context.subject_kind != "MERCHANT_USER"
+                    or "workbench:read" not in context.capabilities):
+                raise PermissionError
+            writable = "workbench:write" in context.capabilities
+            role = self._repo.work_control_role(tenant, context.actor)
+            if (writable and not stopped and work["status"] not in {"COMPLETED", "FAILED", "CANCELLED"}
+                    and can_stop(role, context.actor, work["principal"], bool(scheduled))):
+                actions.append("stop")
+            store_session = self._store_session or getattr(self._store, "session", None)
+            if scheduled and store_session and role in {"OPERATOR", "MANAGER"}:
+                from services.publication import schedule
+
+                with store_session(context) as (session, scope), session.command(scope) as ctx:
+                    if ctx.tenant != tenant or ctx.actor != context.actor["actor_id"]:
+                        raise PermissionError
+                    zone, can_report = self._schedule_access(ctx, context, work_id)
+                    for task_id in scheduled:
+                        try:
+                            state = self._publication_workbench_state(
+                                ctx, work_id, task_id, writable=writable, can_report=can_report, tz_name=zone
+                            )
+                        except schedule.PublicationError:
+                            # 原任務仍可追蹤，缺少核准發布單或正式排程時不提供控制。
+                            continue
+                        publications[task_id]["schedule"] = state
+                        if state["reconcile"] and task_id not in pending:
+                            pending.append(task_id)
+        return dict(
+            publication_tasks=list(publications.values()),
+            available_actions=actions,
+            stop_requested=stopped,
+            reconcile=pending,
+        )
+
+    def get_work_status(self, tenant_id: str, work_id: str, *, context=None) -> dict:
         work = self._require_work(tenant_id, work_id)
         tasks = self._repo.list_tasks_for_work(tenant_id, work_id)
         channels = {
@@ -544,13 +920,15 @@ class WorkbenchService:
             if task["kind"] == "ACTION" and task["operation"] == "publication.update"
         }
         waiting_input = work.get("waiting_input")
-        if work["status"] == "WAITING_INPUT" and waiting_input is not None:
+        if work["work_type"] == "SERVICE_REVISION" and work["status"] == "WAITING_INPUT" and waiting_input is not None:
             draft = self._repo.get_draft(tenant_id, work_id)
             if draft is not None:
                 waiting_input = {**waiting_input, "missing_fields": _missing_fields(draft)}
+                if waiting_input["missing_fields"] == ["rights_confirmed"]:
+                    waiting_input["asset_ref"] = draft["asset_ref"]
         return {
-            "work_id": work_id,
-            "status": work["status"],
+            **self._work_summary(tenant_id, work),
+            **self._controls(work, tasks, context),
             "channels": channels,
             "waiting_input": waiting_input,
             "waiting_decision": work.get("waiting_decision"),
@@ -559,7 +937,11 @@ class WorkbenchService:
             "failure": work.get("failure"),
             "cancellation": work.get("cancellation"),
             "completion_record": work.get("completion_record"),
-            "completion_evidence": self._repo.list_evidence_for_work(tenant_id, work_id),
+            # 人工回報只在授權分項揭露，不能作為整件工作完成證據。
+            "completion_evidence": [
+                e for e in self._repo.list_evidence_for_work(tenant_id, work_id)
+                if e["evidence_type"] != "CHANNEL_PUBLICATION_MANUAL_REPORT"
+            ],
             "attempts": self._repo.list_attempts_for_work(tenant_id, work_id),
             "escalations": work.get("escalations", []),
         }
@@ -567,20 +949,13 @@ class WorkbenchService:
     def get_home_view(self, tenant_id: str) -> list[dict]:
         items = []
         for work in self._repo.list_works(tenant_id):
-            entry = {"work_id": work["id"], "status": work["status"], "objective": work["objective"]}
+            entry = self._work_summary(tenant_id, work)
             if work["status"] == "WAITING_INPUT":
-                entry["missing_fields"] = _missing_fields(self._repo.get_draft(tenant_id, work["id"]))
-            elif work["status"] == "WAITING_DECISION":
-                decision = self._repo.get_decision(tenant_id, work["waiting_decision"]["decision_ref"]["id"])
-                entry["decision_card"] = {
-                    "decision_id": decision["id"],
-                    "revision": decision["revision"],
-                    "payload_hash": decision["payload_hash"],
-                    "options": decision["options"],
-                    "display_payload": decision["display_payload"],
-                    "expires_at": decision["expires_at"],
-                }
-            else:
+                if work["work_type"] == "SERVICE_REVISION":
+                    entry["missing_fields"] = _missing_fields(self._repo.get_draft(tenant_id, work["id"]))
+                elif (work.get("waiting_input") or {}).get("missing_fields"):
+                    entry["missing_fields"] = work["waiting_input"]["missing_fields"]
+            elif work["status"] != "WAITING_DECISION":
                 entry["work_status"] = self.get_work_status(tenant_id, work["id"])
             items.append(entry)
         return items

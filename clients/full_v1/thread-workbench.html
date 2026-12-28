@@ -33,7 +33,9 @@ h3{font-size:1rem;color:var(--ink)}
 input,textarea,select{border:1px solid #ccd7ca;border-radius:0.5rem;padding:0.5rem;width:100%;margin-bottom:0.5rem}
 label{display:block;font-size:0.8rem;color:var(--muted);margin:0.5rem 0 0.2rem}
 .choice{display:flex;align-items:center;gap:0.75rem;min-height:2.75rem;margin:0.25rem 0;font-size:1rem;color:var(--text)}
-input[type=radio]{width:1.5rem;height:1.5rem;flex:none;margin:0;padding:0;accent-color:var(--green)}
+input[type=radio],input[type=checkbox]{width:1.5rem;height:1.5rem;flex:none;margin:0;padding:0;accent-color:var(--green)}
+input[type=datetime-local]{min-width:0;max-width:100%}
+#work-error:not(:empty){color:#a44236}
 /* WebKit 以方向鍵移動選項時不套用 :focus-visible，單選鈕一律畫出焦點。 */
 input[type=radio]:focus{outline:3px solid var(--ink);outline-offset:2px}
 fieldset{border:0;margin:0 0 0.5rem;padding:0;min-width:0}
@@ -56,8 +58,7 @@ li:last-child{border-bottom:0}
 <div class="shell" id="threadApp"></div>
 <script type="module">
 import { mount } from './thread-workbench.mjs';
-// 部署端的真正登入與店家綁定不在本卡範圍（application.mjs 既有約定：fetchSession 必須固定在
-// 一次已驗證登入與店家），這裡用最簡單的同源 fetch 作示範接線。
+// 沿用部署端驗證的同源登入，選店與後續請求由 application.mjs 核對當前範圍。
 mount(document, (path, options) => fetch(path, options));
 </script>
 </body>

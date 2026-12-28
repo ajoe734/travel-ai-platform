@@ -140,6 +140,60 @@ def test_notification_reconnect_is_read_only(app_database_url, store, accepted_n
         assert read() == before
 
 
+def test_personal_read_survives_reconnect_without_marking_channel_or_work_done(
+        app_database_url, admin_database_url, store, accepted_notice, snapshot):
+    from dataclasses import replace as dc_replace
+    from uuid import uuid4
+    from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
+    from services.application.threads import ThreadRuntime, create_application
+    from tests.db.full_v1_execution._helpers import grant_proposal_operator
+
+    def _reconnect(url, st, sessions, wid, *, can_mark=False):
+        def connect():
+            return db.connect(url)
+
+        def authorize(conn, context, target, action):
+            return (context.tenant_id == st["tenant_id"] and target == wid
+                    and (action == "work.trace" or (can_mark and action == "work.notification_attention")))
+
+        return create_application(
+            sessions=sessions, environment="MOCK", connector=OtaDelayedPublicationMock(),
+            repository=PostgresWorkbenchRepository(connect, actor_id=st["actor"]),
+            threads=ThreadRuntime(connect, authorize, "MOCK"),
+        )
+
+    work_id, nid, _ = accepted_notice
+    read, before, _ = snapshot
+    grant_proposal_operator(admin_database_url, tenant_id=store["tenant_id"], actor_id=store["actor"])
+    merchant = _application(app_database_url, store)._sessions.resolve("Bearer north")
+    current = dc_replace(merchant, session_id=str(uuid4()))
+    sessions = StaticSessionResolver({
+        "operator": current,
+        "reader": dc_replace(current, capabilities=frozenset({"workbench:read"})),
+    })
+    app = _reconnect(app_database_url, store, sessions, work_id, can_mark=True)
+    path = f"/v1/works/{work_id}/notifications"
+    item, = _call(app, path, "operator")[1]["items"]
+    assert not item["read"] and item["attention"]["available_actions"] == ["mark-read"]
+    body = {"action": "mark-read", "notification_id": nid, "if_match_version": item["attention"]["version"]}
+    write = {"method": "POST", "body": body, "headers": {"HTTP_IDEMPOTENCY_KEY": "notify-read"}}
+    assert _call(app, path, "reader", **write)[0] == 403
+    assert _call(app, path, "operator", **write)[0] == 200
+    rebuilt = _reconnect(app_database_url, store, sessions, work_id, can_mark=True)
+    assert _call(rebuilt, path, "operator", **write)[0] == 200
+    note, = _call(rebuilt, path, "reader")[1]["items"]
+    assert note["attention"]["state"] == "READ" and not note["read"] and note["status"] == "ACCEPTED"
+    status, detail = _call(rebuilt, f"/v1/workbench/works/{work_id}/status", "reader")
+    assert status == 200 and all(e["event_type"] != "work.notification_attention" for e in detail["events"])
+    with rebuilt._workspace.repository.short_tx(store["tenant_id"]) as tx:
+        assert tx.execute(
+            """SELECT count(*) FROM work_event WHERE tenant_id=%s AND work_id=%s
+               AND event_type='work.notification_attention' AND correlation_id=%s""",
+            (store["tenant_id"], work_id, nid),
+        ).fetchone() == (1,)
+    assert read() == before
+
+
 def test_notification_access_denied_without_disclosure(app_database_url, store, accepted_notice, snapshot):
     work_id, note_id, attempt_id = accepted_notice
     read, before, receipt_id = snapshot

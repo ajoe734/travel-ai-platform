@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -96,6 +98,25 @@ def record_publication_capability(
     )
 
 
+@contextmanager
+def organization_admin(admin_database_url: str):
+    """瀏覽器與資料庫測試沿用同一把遷移鎖，只在尚未安裝時加入組織擴充。"""
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        admin.execute("SELECT pg_advisory_lock(61)")
+        if admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0] is None:
+            admin.execute((Path(__file__).resolve().parents[3] / "services/organization/install.sql").read_text())
+        yield admin
+
+
+def grant_proposal_operator(admin_database_url: str, *, tenant_id: str, actor_id: str) -> None:
+    """只為實際建立提案的測試店員授權。"""
+    with organization_admin(admin_database_url) as admin:
+        assert admin.execute(
+            "UPDATE store_membership SET store_role='OPERATOR' WHERE tenant_id=%s AND actor_id=%s AND revoked_at IS NULL",
+            (tenant_id, actor_id),
+        ).rowcount == 1
+
+
 def setup_store(
     admin_database_url: str,
     app_database_url: str,
@@ -103,6 +124,7 @@ def setup_store(
     actor_id: uuid.UUID | None = None,
     channel: str = "OTA",
     extra_accounts: tuple[str, ...] = (),
+    proposal_operator: bool = True,
 ) -> dict[str, Any]:
     namespace = uuid.uuid4()
     actor = actor_id or uuid.uuid4()
@@ -114,6 +136,8 @@ def setup_store(
         seed.enroll(admin, namespace, actor, login)
     north = seed.ids(namespace, "north")
     south = seed.ids(namespace, "south")
+    if proposal_operator:
+        grant_proposal_operator(admin_database_url, tenant_id=str(north["store"]), actor_id=str(actor))
     with db.connect(app_database_url) as setup_conn:
         with full_v1.store_transaction(setup_conn, tenant_id=north["store"], actor_id=actor):
             setup_conn.execute(

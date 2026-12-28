@@ -244,7 +244,7 @@ test('換帳號（切店）不沿用舊店 Thread 資料；撤權直接回到需
   // 不能像先前那樣直接在 Thread 頁「點」一個畫面上根本沒有的按鈕。
   x.click('back');
   await flush();
-  srv.setContext({ tenant_id: 'B', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] });
+  srv.setContext({ ...TENANT_A, tenant_id: 'B' });
   x.e('switch-tenant-input').value = 'B';
   x.click('switch-store');
   await flush();
@@ -333,8 +333,7 @@ test('切店失敗時保留原店資料並顯示 switchError，不假裝已取�
     if (path === '/v1/context') {
       contextCalls += 1;
       // 第一次：嘗試切去的新店缺少 workbench:read；第二次：核對原本的店仍然有效，才能安全回退。
-      return contextCalls === 1 ? json({ tenant_id: 'B', subject_kind: 'MERCHANT_USER', capabilities: [] })
-        : json({ tenant_id: 'A', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] });
+      return contextCalls === 1 ? json({ ...TENANT_A, tenant_id: 'B', capabilities: [] }) : json(TENANT_A);
     }
     return originalFetch(path, options);
   };
@@ -429,7 +428,7 @@ test('P0 access_controls：轉接收據按已驗證登入、tenant、Thread 隔�
     sessions: [], events: [], operations: [], authorizes_execution: false, read_only: true,
   };
   srv.addRoute('/v1/threads/t2/timeline', () => json(t2Fixture));
-  srv.setContext({ tenant_id: 'B', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] });
+  srv.setContext({ ...TENANT_A, tenant_id: 'B' });
 
   x.e('login-owner').value = 'staffB';
   x.click('login');
@@ -1353,7 +1352,7 @@ test('P0 access_controls：release 逾時卡住的 work 續辦記憶綁定已驗
   await m.handle('back');
   await flush();
 
-  const TENANT_B = { tenant_id: 'B', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
+  const TENANT_B = { ...TENANT_A, tenant_id: 'B' };
   srv.setContext(TENANT_B);
   // 0015_conversation_thread.up.sql 主鍵是 (tenant_id, id)：B 租戶剛好也有一個 id 相同的 Thread
   // t1，而且它的 ownership 轉移形狀（AI_RESUME_PENDING、epoch 4）恰好與 A 租戶那次卡住的 release
