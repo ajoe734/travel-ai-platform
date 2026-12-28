@@ -1377,19 +1377,38 @@ def _cancelled_full_ci_retry(task: dict[str, Any], entry: dict[str, Any]) -> boo
 
     number = parse_number_from_url(str(task.get("pr_url") or ""))
     gate = entry.get("full_ci_gate") or {}
-    if not number or gate.get("candidate_sha") != sha or gate.get("pr", number) != number:
+    if not number or not isinstance(gate, dict) or gate.get("candidate_sha") != sha or gate.get("pr", number) != number:
         return False
-    statuses = {item.get("status") for item in gate.get("workflows") or [] if item.get("required")}
+    workflows = gate.get("workflows")
+    if not isinstance(workflows, list) or not all(isinstance(item, dict) for item in workflows):
+        return False
+    statuses = {str(item.get("status")) for item in workflows if item.get("required")}
     if "cancelled" in statuses:
         # 首次輪詢可能已看見一個替代執行，另一個工作流仍是舊取消。
         return statuses <= {"success", "cancelled", "missing", "running"}
     trigger = entry.get("full_ci_trigger") or {}
     return (
-        statuses == {"missing"}
+        statuses == {"missing"} and isinstance(trigger, dict)
         and trigger.get("state") == "unobserved_timeout"
         and trigger.get("candidate_sha") == sha
         and trigger.get("pr", number) == number
     )
+
+
+def _full_ci_replacement_is_current(previous: dict[str, Any], gate: dict[str, Any]) -> bool:
+    """API 暫時漏列已見過的執行時，更早的綠燈不能推翻取消紀錄。"""
+    current = {row["path"]: row for row in gate["workflows"] if row["required"]}
+    for old in previous["workflows"]:
+        if not old.get("required") or old.get("run_id") is None:
+            continue
+        new = current.get(old.get("path"))
+        if not new or not isinstance(old["run_id"], int):
+            return False
+        # 和 evaluate_full_ci_gate 一樣先按建立時間、再按 id 排序。舊快照僅存 id。
+        old_time, new_time = _parse_iso(old.get("created_at")), _parse_iso(new["created_at"])
+        if not new_time or (new_time, new["run_id"]) < (old_time or new_time, old["run_id"]):
+            return False
+    return True
 
 
 def _workflow_matches_spec(run: dict[str, Any], spec: dict[str, Any]) -> bool:
@@ -1404,7 +1423,10 @@ def _workflow_matches_spec(run: dict[str, Any], spec: dict[str, Any]) -> bool:
     if not expected_name or run_name == expected_name:
         return True
     # 動態名稱不含工作流身分，必須同時核對宣告的路徑與完整 run-name。
-    return bool(expected_path and _pr_run_kind(run, run_name))
+    return bool(_pr_run_kind(run, run_name)) and any(
+        item["path"] == expected_path and item["workflow"] == expected_name
+        for item in DEFAULT_FULL_CI_GATE["workflows"]
+    )
 
 
 def _latest_checks_by_run_job(checks: list[Any]) -> dict[tuple[int, str], dict[str, Any]]:
@@ -1889,6 +1911,9 @@ def evaluate_full_ci_gate(
             "pending_jobs": pending_jobs,
         })
 
+    for item in workflow_results:
+        if "run_id" in item:
+            item["created_at"] = runs_by_id[item["run_id"]]["created_at"]
     required_workflows_satisfied = all_satisfied
     effective_obs = (
         observation if "workflowRuns" in observation else {**observation, "workflowRuns": raw_runs}
@@ -3224,10 +3249,12 @@ def reconcile_candidate_lifecycle(
                 candidate_branch=str(task.get("candidate_branch") or ""),
             )
             # gate.failed 也包含取消。部分重跑或缺資料時保留原證據，真正失敗才覆蓋並停止重查。
-            if retrying_cancelled_full_ci and not gate["satisfied"] and not any(
-                item["required"] and item["status"] == "failure" for item in gate["workflows"]
-            ):
-                continue
+            if retrying_cancelled_full_ci:
+                if gate["satisfied"]:
+                    if not _full_ci_replacement_is_current(entry["full_ci_gate"], gate):
+                        continue
+                elif not any(item["required"] and item["status"] == "failure" for item in gate["workflows"]):
+                    continue
             entry["full_ci_gate"] = gate
             _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
             observed_changed = _record_full_ci_observed_workflows(

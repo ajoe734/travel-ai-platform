@@ -3048,6 +3048,11 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
                 self.assertEqual(poll(latest[0]), snapshot)
                 incomplete = run(102, rv[0], rv[1], self.RV_JOBS[:-1])
                 self.assertEqual(poll(incomplete, latest[1]), snapshot)
+                # API 若暫時只列出取消前的綠燈，不得把更舊的結果當作替代執行。
+                earlier = run(110, *rv)
+                earlier[0]["created_at"] = "2026-12-26T23:59:00Z"
+                self.assertEqual(poll(earlier, latest[1]), snapshot)
+                self.assertEqual(poll(run(90, *rv), latest[1]), snapshot)
                 config["github_bus"]["full_ci_gate"] = {"enabled": False}
                 self.assertEqual(poll(incomplete, latest[1]), snapshot)
                 del config["github_bus"]["full_ci_gate"]
