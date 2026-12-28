@@ -1525,12 +1525,20 @@ def test_parallel_selection_waits_for_both_groups_and_propagates_failure(repo, f
     assert len(pids) == 2
 
 
-@pytest.mark.parametrize("options", [(), ("--parallel-selected",)])
-def test_run_falls_back_to_the_full_command(repo, options):
+def test_parallel_selected_keeps_unknown_scope_in_one_full_run(repo):
     repo.edit("services/unused.py")
-    result = run_cli(repo, *options, "--run", "--collect-only", "-q")
+    result = run_cli(repo, "--parallel-selected", "--run", "--collect-only", "-q")
     assert result.returncode == 0, result.stdout + result.stderr
+    assert '"mode": "full"' in result.stderr
     assert result.stdout.count("tests collected") == 1
+    assert {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line} == {
+        path for path in FILES if ci.is_test(path)}
+
+
+def test_run_falls_back_to_the_full_command(repo):
+    repo.edit("services/unused.py")
+    result = run_cli(repo, "--run", "--collect-only", "-q")
+    assert result.returncode == 0, result.stdout + result.stderr
     collected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
     assert collected == {path for path in FILES if ci.is_test(path)}
 

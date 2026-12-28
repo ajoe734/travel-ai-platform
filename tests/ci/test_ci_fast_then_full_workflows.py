@@ -42,14 +42,14 @@ def test_repository_validation_keeps_fast_and_full_paths_distinct():
 
 
 def test_labeled_full_rerun_never_cancels_the_same_head():
-    """a007 的第二次標籤不應取消同一 SHA 的執行。重跑舊 fast 也不能搶新版群組。"""
+    """a007 的第二次標籤不應取消同一 SHA 的執行。重跑不能取消正在執行的 fast。"""
     validation = workflow(VALIDATION)
     browser = workflow(BROWSER)
     for source in (validation, browser):
         assert "format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)" in source
     assert "cancel-in-progress: false" in browser
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == 1 }}" in validation
-    assert "github.event.action != 'labeled' && github.run_attempt == 1 &&\n        format('fast-{0}'" in validation
+    assert "github.event.action != 'labeled' &&\n        format('fast-{0}', github.event.pull_request.number)" in validation
     # Workbench 可能已不命中 paths，兩者由無路徑限制的同一個工作處理。
     job = validation.split("  cancel-stale-full:\n")[1].split("\n  validate:")[0]
     assert "if: github.event_name == 'pull_request' && github.event.action == 'synchronize'" in job

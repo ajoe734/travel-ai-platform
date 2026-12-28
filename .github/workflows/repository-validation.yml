@@ -19,7 +19,7 @@ permissions:
 # 完整檢查由派工器依 PR 與 head 去重，保留同 SHA 已在跑的手動檢查。
 concurrency:
   group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && github.run_attempt == 1 &&
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' &&
         format('fast-{0}', github.event.pull_request.number) ||
         github.event.label.name == 'ci-full' && format('full-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
         format('run-{0}', github.run_id) }}
