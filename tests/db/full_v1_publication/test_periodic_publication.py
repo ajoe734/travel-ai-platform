@@ -1,7 +1,9 @@
 """以正式來源、批准、ExecutionTask 及排程重啟，僅渠道和政策端點採模擬。"""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import time
 from uuid import uuid4
+from unittest.mock import Mock
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -17,6 +19,7 @@ from services.authorization.canonical_json import payload_hash
 from services.authorization.repository import PostgresAuthorizationRepository
 from services.insights import InsightService
 from services.publication.service import PublicationError, PublicationService
+from services.publication import worker as publication_worker
 from services.publication.schedule import control, follow_order_change, prepare, register, report_manual
 from services.publication.worker import run_due, _claim, _perform, _save
 from services.publication.schedule import detail
@@ -59,8 +62,13 @@ class Channel(OtaDelayedPublicationMock):
         return result
 
 
-def make_due(session, scope, tenant, tid, now):
+def make_due(session, scope, tenant, tid, now=None):
     with session.command(scope) as ctx:
+        # 排程與 task 的到期值必須同時前移。若案例未指定時刻，從同一
+        # PostgreSQL clock 取得基準，避免 Python / DB 時鐘差讓 due_channels
+        # 看見到期、但領取仍把 task 視為尚未到期。
+        if now is None:
+            now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0] - timedelta(seconds=1)
         state, _, _ = repo.schedule_row(ctx.conn, tenant, tid)
         repo.advance_schedule(ctx.conn, tenant, tid, state, now)
         task = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=tid)
@@ -282,6 +290,213 @@ class ImmediateChannel(Channel):
         if isinstance(result, Failed):
             return result
         return self.read_channel(tenant, channel, external, now)
+
+
+class ReconcileOnlyChannel(Channel):
+    """允許 Work 恢復後首次以原鍵查回，因為此前可能尚未寫入。"""
+    def lookup_publication(self, tenant, key, now):
+        return self.reconcile(tenant, key, None, now)
+
+
+def _approved_channel(ctx, store, adapter, case="ok"):
+    tenant, work, account = store["store"], store["work"], store["account"]
+    now, service_id = datetime.now(timezone.utc), str(uuid4())
+    source = put(ctx, store, [fact("舊版", service=service_id, channel="OTA", predicate="description",
+        valid_from=now-timedelta(days=1), valid_to=now+timedelta(days=1))], kind="SYSTEM")
+    channel = adapter(MockAccount(tenant, account, now.isoformat(), environment="test"),
+                      case, source)
+    for operation in ("publication.update", "publication.read"):
+        full_v1.record_capability(ctx.conn, tenant_id=tenant, descriptor=channel.describe_capability(operation),
+                                  contract_version="v1")
+    change = dict(account=account, environment="MOCK", external_ref=source, if_match="1",
+        interval_seconds=60, due_at=now.isoformat(), expires_at=(now+timedelta(hours=1)).isoformat(),
+        contract_version="v1", api_product_version="mock-v1", patch={"description": "新版"},
+        mode="UPDATE", notify="EXCEPTIONS")
+    proposal = InsightService().propose_change(ctx.conn, tenant_id=tenant, case_id=store["case"], work_id=work,
+        insight_id=None, evidence_refs=[{"ref": source}], hypothesis_refs=[],
+        content_diff={"channel_changes": {"OTA": change}}, cost_impact={"labor": "10"},
+        shared_resource_impact={"guide": "shared"}, required_material=[])
+    content = InsightService().approve_proposal_for_service_version(ctx.conn, tenant_id=tenant,
+        proposal_id=proposal["id"], expected_revision=1, now=now.isoformat(), base_content={}, ctx=ctx,
+        service_id=service_id, channels={"OTA": ["description"]})
+    approval, when = _approval(ctx.conn, tenant, work, service_id, 2, content, [("OTA", account)])
+    target = dict(channel="OTA", connector_account_id=account, environment="MOCK")
+    repo.set_channel_access(ctx.conn, tenant_id=tenant, **target, publication_enabled=True, reason=None)
+    command = dict(proposal_id=proposal["id"], expected_revision=2, now=when, base_content={},
+                   service_id=service_id, version=2, approval_id=approval, targets=[target],
+                   connectors={("OTA", account, "MOCK"): channel})
+    return channel, command
+
+
+def _publication_state(conn, tenant):
+    """只讀正式資料表，包含一般渠道觀測、完成證據，以及提交領取時已存在的 attempt。"""
+    return tuple(conn.execute(query, (tenant,)).fetchall() for query in (
+        "SELECT * FROM change_proposal WHERE tenant_id=%s ORDER BY id",
+        "SELECT * FROM service_version WHERE tenant_id=%s ORDER BY id",
+        "SELECT * FROM channel_publication WHERE tenant_id=%s ORDER BY id",
+        "SELECT * FROM operation_schedule WHERE tenant_id=%s ORDER BY task_id",
+        "SELECT * FROM execution_attempt WHERE tenant_id=%s ORDER BY id",
+        "SELECT * FROM execution_attempt_observation WHERE tenant_id=%s ORDER BY attempt_id,sequence",
+        "SELECT * FROM completion_evidence WHERE tenant_id=%s ORDER BY id",
+        "SELECT * FROM work_event WHERE tenant_id=%s ORDER BY work_id,sequence",
+        "SELECT * FROM outbox_event WHERE tenant_id=%s ORDER BY id",
+    ))
+
+
+def _invalid_work(store, other, kind):
+    return {"missing": None,
+            "cross_tenant": {"tenant_id": other["store"], "id": store["work"]},
+            "wrong_id": {"tenant_id": store["store"], "id": other["work"]}}[kind]
+
+
+@pytest.mark.parametrize("invalid_kind", ["missing", "cross_tenant", "wrong_id"])
+def test_prepare_rolls_back_version_and_proposal_if_register_rejects_work(stores, monkeypatch, invalid_kind):
+    session, store, other = stores
+    tenant = store["store"]
+    with session.command(session.switch(tenant)) as ctx:
+        channel, command = _approved_channel(ctx, store, ImmediateChannel)
+        before = _publication_state(ctx.conn, tenant)
+        tasks_before = tasks.list_tasks_for_work(ctx.conn, tenant_id=tenant, work_id=store["work"])
+        with monkeypatch.context() as patch:
+            lookup = Mock(return_value=_invalid_work(store, other, invalid_kind))
+            patch.setattr(work_repository, "get_work", lookup)
+            # prepare 已寫入版本、渠道和提案，再由 register 拒絕，必須整筆回滾。
+            with pytest.raises(PublicationError, match="^SCHEDULE_CONFLICT$"):
+                prepare(ctx, **command)
+            lookup.assert_called_with(ctx.conn, tenant_id=tenant, work_id=store["work"])
+        assert _publication_state(ctx.conn, tenant) == before
+        assert tasks.list_tasks_for_work(ctx.conn, tenant_id=tenant, work_id=store["work"]) == tasks_before
+        assert not channel.calls
+        (publication_id, task_id), = prepare(ctx, **command)["tasks"].items()
+        assert register(ctx, publication_id) == task_id
+
+
+@pytest.mark.parametrize("stage, expected_action", [
+    ("NOT_STARTED", "DISPATCH"), ("LIVE", "CHECK"), ("UNKNOWN", "RECONCILE"),
+])
+@pytest.mark.parametrize("invalid_kind", ["missing", "cross_tenant", "wrong_id"])
+def test_run_due_rolls_back_original_work_conflict_then_resumes_with_same_task_and_key(
+        stores, monkeypatch, invalid_kind, stage, expected_action):
+    """正式 schema/repository 下，只有 Work 讀取邊界注入衝突。"""
+    session, store, other = stores
+    tenant, work = store["store"], store["work"]
+    scope = session.switch(tenant)
+    with session.command(scope) as ctx:
+        if stage == "UNKNOWN":
+            channel, command = _approved_channel(ctx, store, Channel, "timeout")
+        else:
+            channel, command = _approved_channel(ctx, store, ImmediateChannel)
+        (publication_id, task_id), = prepare(ctx, **command)["tasks"].items()
+        assert register(ctx, publication_id) == task_id
+        business_key = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=task_id)["business_key"]
+
+    if stage != "NOT_STARTED":
+        run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
+        make_due(session, scope, tenant, task_id)
+    calls_before_conflict = list(channel.calls)
+    # Channel.calls 記錄送出與原鍵查回，CHECK 的獨立渠道讀取也要觀察。
+    read = Mock(wraps=channel.read_channel)
+    monkeypatch.setattr(channel, "read_channel", read)
+
+    def snapshot():
+        with session.command(scope) as ctx:
+            task = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=task_id)
+            return task, _publication_state(ctx.conn, tenant)
+
+    before = snapshot()
+    formal_action = publication_worker.next_action
+    action = Mock(wraps=formal_action)
+    monkeypatch.setattr(publication_worker, "next_action", action)
+    resolver, authorize = Mock(return_value=channel), Mock(return_value=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(work_repository, "get_work", Mock(return_value=_invalid_work(store, other, invalid_kind)))
+        with pytest.raises(PublicationError, match="^SCHEDULE_CONFLICT$"):
+            with session.command(scope) as ctx:
+                register(ctx, publication_id)
+        with pytest.raises(PublicationError, match="^SCHEDULE_CONFLICT$"):
+            publication_worker.tick(session, scope, task_id, channel, authorize=authorize)
+        with pytest.raises(PublicationError, match="^SCHEDULE_CONFLICT$"):
+            run_due(session, scope, work, resolver, authorize=authorize)
+    assert snapshot() == before
+    action.assert_not_called()
+    resolver.assert_not_called()
+    authorize.assert_not_called()
+    read.assert_not_called()
+    assert channel.calls == calls_before_conflict
+
+    resumed = run_due(session, scope, work, resolver, authorize=authorize)
+    assert resumed["items"][0]["task_id"] == task_id
+    action.assert_called_once()
+    assert formal_action(*action.call_args.args) == expected_action
+    read.assert_called_once()
+    if stage == "NOT_STARTED":
+        assert channel.calls == calls_before_conflict + [("write", business_key)]
+    elif stage == "LIVE":
+        assert channel.calls == calls_before_conflict
+    else:
+        assert channel.calls == calls_before_conflict + [("read", business_key)]
+
+
+@pytest.mark.parametrize("injection", ["after_claim", "after_reply", "during_save"])
+def test_post_claim_work_conflict_commits_lease_release_without_mutating_publication_state(stores, monkeypatch, injection):
+    """TX2 衝突先提交 release，detail 的 reload 不得把它回滾。"""
+    session, store, _ = stores
+    tenant, work = store["store"], store["work"]
+    scope = session.switch(tenant)
+    with session.command(scope) as ctx:
+        channel, command = _approved_channel(ctx, store, ReconcileOnlyChannel)
+        (publication_id, task_id), = prepare(ctx, **command)["tasks"].items()
+        assert register(ctx, publication_id) == task_id
+        business_key = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=task_id)["business_key"]
+
+    expected = None
+    reads_before_conflict = None
+    original_get_work, original_record = work_repository.get_work, tasks.record_attempt
+
+    def get_work(conn, *, tenant_id, work_id):
+        nonlocal reads_before_conflict
+        if reads_before_conflict is not None:
+            if reads_before_conflict == 0:
+                return None
+            reads_before_conflict -= 1
+        return original_get_work(conn, tenant_id=tenant_id, work_id=work_id)
+
+    def record_attempt(conn, **kwargs):
+        nonlocal expected, reads_before_conflict
+        result = original_record(conn, **kwargs)
+        expected = _publication_state(conn, tenant)
+        if injection == "after_claim":
+            reads_before_conflict = 0
+        return result
+
+    def reply_then_remove(*args):
+        nonlocal reads_before_conflict
+        result = submit(*args)
+        # during_save 讓 _owned 通過，只在 _require_schedule 再讀時注入缺失。
+        reads_before_conflict = 1 if injection == "during_save" else 0
+        return result
+
+    submit = channel.submit_conditional
+    with monkeypatch.context() as patch:
+        patch.setattr(work_repository, "get_work", get_work)
+        patch.setattr(tasks, "record_attempt", record_attempt)
+        if injection != "after_claim":
+            patch.setattr(channel, "submit_conditional", reply_then_remove)
+        with pytest.raises(PublicationError, match="^SCHEDULE_CONFLICT$"):
+            run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
+    with session.command(scope) as ctx:
+        task = tasks.get_execution_task(ctx.conn, tenant_id=tenant, task_id=task_id)
+        assert _publication_state(ctx.conn, tenant) == expected
+        assert task["lease_holder"] is None and task["lease_until"] is None
+
+    # 首次領取保留正式五分鐘租約。釋放後才縮短復原時窗，讓資料庫的
+    # updated_at 自然超過查回門檻，不受原先 100ms 內必須完成派送的限制。
+    monkeypatch.setattr(publication_worker, "LEASE", timedelta(seconds=1))
+    time.sleep(1.1)
+    make_due(session, scope, tenant, task_id)
+    resumed = run_due(session, scope, work, lambda *_: channel, authorize=lambda *_: True)
+    assert resumed["items"][0]["task_id"] == task_id
+    assert channel.calls == (([] if injection == "after_claim" else [("write", business_key)]) + [("read", business_key)])
 
 
 def test_five_channels_resume_only_two_failed(stores):
