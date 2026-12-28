@@ -3,7 +3,11 @@ from __future__ import annotations
 import unittest
 
 from control_plane.domain.chair_policy import (
+    CANCELLED_CI_RETRY,
+    CANDIDATE_CI_REPAIR,
     CHAIR_REVIEW_OUTPUT_KEYS,
+    candidate_ci_recovery_identity,
+    candidate_ci_repair_context,
     normalize_review_defaults,
     validate_review_payload,
 )
@@ -30,6 +34,38 @@ def valid_payload() -> dict:
 
 
 class ChairPolicyTests(unittest.TestCase):
+    def test_only_repair_can_use_same_generation_handoff_and_approval_receipts(self):
+        from test_ai_status import reviewed_failure_board
+
+        for number in (581, 584):
+            board = reviewed_failure_board(number)
+            task = board["tasks"][0]
+            self.assertIsNone(candidate_ci_recovery_identity(task))
+            self.assertEqual(bool(candidate_ci_recovery_identity(task, purpose=CANCELLED_CI_RETRY)), number == 581)
+            self.assertEqual(candidate_ci_recovery_identity(task, purpose=CANDIDATE_CI_REPAIR)["owner"], task["owner"])
+            self.assertEqual(candidate_ci_repair_context(board, task)["restored"], number == 584)
+            for command in ("handoff", "approve", "blocker"):
+                receipts = task["worker_outcomes"]
+                for key in ("role", "agent", "outcome", "candidate_sha", "candidate_generation", "at", "candidate_branch", "pr_url"):
+                    with self.subTest(number=number, command=command, key=key):
+                        invalid = {**receipts, command: {**receipts[command], key: "other"}}
+                        self.assertIsNone(candidate_ci_repair_context(board, {**task, "worker_outcomes": invalid}))
+
+    def test_repair_rejects_drift_or_holds_without_interpreting_text(self):
+        from test_ai_status import reviewed_failure_board
+
+        board = reviewed_failure_board()
+        task = board["tasks"][0]
+        for key, value in (("candidate_review_handoff", {}), ("reviewed_sha", "c"*40), ("ci_sha", "f"*40),
+                           ("ci_status", "running"), ("merge_sha", "a"*40), ("execution_branch", "other"),
+                           ("external_gate", True), ("manual_hold", True), ("paused", True), ("non_dispatchable", True),
+                           ("task_class", "release"), ("mutates_canonical", False), ("pending_review_decision", True)):
+            with self.subTest(key=key):
+                self.assertIsNone(candidate_ci_repair_context(board, {**task, key: value}))
+        for field in ("operator_pause", "external_gate", "manual_hold", "dependency_id"):
+            self.assertIsNone(candidate_ci_repair_context(
+                {**board, "blockers": [{**board["blockers"][0], field: True}]}, task))
+
     def test_accepts_complete_typed_payload(self) -> None:
         self.assertIsNone(validate_review_payload(valid_payload()))
 
