@@ -1069,6 +1069,7 @@ class GitHubBusCommandTests(unittest.TestCase):
         self.assertEqual(bus_state["tasks"]["LIN-001"]["review_pr"]["head_sha"], "new-sha")
 
     def test_candidate_pr_discards_unbound_stale_cache_before_branch_lookup(self) -> None:
+        self.config["github_bus"]["default_branch"] = "main"
         task = {
             "id": "LIN-001",
             "candidate_sha": "new-sha",
