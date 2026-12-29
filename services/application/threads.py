@@ -12,7 +12,11 @@ from connectors.errors import CapabilityUnavailableError
 from connectors.messaging.text import EnvelopeValidationError, ScopeMismatchError
 from services.fulfillment.quote_availability import Unavailable
 from db.repository import conversation_repository as repository, full_v1
+from db.repository.conversation_content_repository import resolve_content_key
 from services.conversations import agent, ownership, text
+from services.conversations.content_access import (
+    CASE_REVIEW, RecordingSource, RetentionPolicy, play_audio, playable_wav, read_text, retain_content,
+)
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.ops.canary import CanaryRegistry, canary_open
 from services.ops.operation_metrics import observe_operation_receipt
@@ -63,7 +67,7 @@ def unavailable():
 
 def span_fields(thread, action):
     """路徑由請求控制，只把已知動作與標準 UUID 放進遙測。"""
-    fields = dict(operation=action) if action in _READS | _COMMANDS.keys() else {}
+    fields = dict(operation=action) if action in _READS | _COMMANDS.keys() | {"content"} else {}
     try:
         return fields | (dict(thread_id=thread) if str(UUID(thread)) == thread else {})
     except ValueError:
@@ -72,6 +76,8 @@ def span_fields(thread, action):
 
 def dispatch(runtime, context, method, thread, action, body, key):
     if not ((method == "GET" and action in _READS) or
+            (method in ("GET", "HEAD") and action == "content" and set(body) == {"event_id", "kind"}
+             and body["kind"] in ("text", "audio")) or
             (method == "POST" and action in _COMMANDS)):
         raise _HttpError(404, "RESOURCE_NOT_FOUND", "未知對話操作")
     if context.actor["actor_kind"] != "EMPLOYEE":
@@ -132,6 +138,40 @@ def dispatch(runtime, context, method, thread, action, body, key):
         raise _HttpError(503, "CHANNEL_UNAVAILABLE", "渠道暫時不可用，請先查核收據") from exc
 
 
+def _event_content(conn, tenant, thread, timeline, history, *, event_id, kind):
+    # 先以本次檢視者的時間軸過濾可見範圍，再由 DB 重驗事件、用途、媒體及同意。
+    event = next((row for row in timeline["events"] if row["event_id"] == event_id), None)
+    if not event or not event.get("case"):
+        raise PermissionError
+    if kind == "audio":
+        if event["event_type"] != "TRANSCRIPT" or (event.get("audio") or {}).get("playable") is not True:
+            raise PermissionError
+        # 逐字稿過期時投影隱去文字引用。僅在本次交易內用同一事件的原始引用定位錄音。
+        source = next((row for row in history["events"] if row["event_id"] == event_id), None)
+    elif kind == "text" and event.get("content_available") is True:
+        source = event
+    else:
+        raise PermissionError
+    if not source or not source.get("content_ref") or source.get("retention") != "RETAINED":
+        raise PermissionError
+    key = resolve_content_key(conn, tenant_id=tenant, thread_id=thread, event_id=event_id,
+                              case_id=event["case"]["id"], session_id=event["session"]["id"],
+                              content_ref=source["content_ref"]["id"], content_hash=event["content_hash"])
+    if key is None:
+        raise PermissionError
+    if kind == "text":
+        body = read_text(conn, key, purpose=CASE_REVIEW)
+        if not body:
+            raise PermissionError
+        return {"event_id": event_id, "text": body}
+    audio = play_audio(conn, key, purpose=CASE_REVIEW)
+    if not audio:
+        raise PermissionError
+    if not playable_wav(audio):
+        raise _HttpError(422, "AUDIO_UNAVAILABLE", "此錄音無法播放")
+    return audio
+
+
 @dataclass(frozen=True)
 class ThreadRuntime:
     connect: Callable
@@ -146,6 +186,8 @@ class ThreadRuntime:
     provider_allowed: Callable | None = None
     # 每次判定都重讀目前的 CanaryRegistry。MOCK 測試組裝以外未設定即關閉。
     canary: Callable[[], CanaryRegistry] | None = None
+    retain_until: RetentionPolicy | None = None
+    recording_source: RecordingSource | None = None
 
     def canary_open(self, conn, context, thread, **scope):
         return canary_open(conn, self.canary, tenant_id=context.tenant_id, environment=self.environment,
@@ -198,10 +240,15 @@ class ThreadRuntime:
         if action == "transfer-evidence":
             return self.transfer_evidence(context, thread, **body)
         with self.transaction(context, thread, action) as conn:
+            if action == "content" and self.authorize(conn, context, thread, "timeline") is not True:
+                raise PermissionError
             lease = ownership.locked_lease(conn, thread, required=action in _LEASED)
             history = text.load_text_thread_state(conn, thread_id=thread)
             if not history["sessions"]:
                 raise PermissionError
+            if action == "content":
+                timeline = self.project(conn, context, history, lease, "timeline")
+                return _event_content(conn, context.tenant_id, thread, timeline, history, **body)
             if action in _READS:
                 return self.project(conn, context, history, lease, action)
             if action in _LEASE_EVENTS:
@@ -322,7 +369,7 @@ class ThreadRuntime:
         viewer = ViewerAccess(tenant_id=context.tenant_id, viewer_id=context.actor["actor_id"],
             allowed_visibilities=frozenset(visible), can_view_internal_notes=internal,
             can_view_pii="threads:pii" in caps, can_view_transcript="threads:transcript" in caps,
-            can_play_audio=audio, audio_access_purpose="CASE_REVIEW" if audio else None,
+            can_play_audio=audio, audio_access_purpose=CASE_REVIEW if audio else None,
             expires_at=context.expires_at)
         if self.environment == "PRODUCTION" and not self.evidence:
             unavailable()
@@ -393,6 +440,8 @@ class ThreadRuntime:
         if outcome != "CREATED":
             raise ValueError("reply conflict")
         # 保存內容與排隊均在本地交易內，不能把事件寫入當作已送達。
+        retain_content(conn, policy=self.retain_until, tenant_id=context.tenant_id,
+                       thread_id=history["thread"]["id"], event=result.event, text=result.rendered_text)
         route.enqueue(conn, result)
         return dict(event_id=key, status="QUEUED")
 
@@ -416,7 +465,8 @@ class ThreadRuntime:
             resolver = PersistentIdentityResolver(conn, route.identity_ids)
             if isinstance(route, SignedTextRoute):
                 receipt = route.receive(conn, thread=thread, provider=provider, payload=payload,
-                    signature=signature, timestamp=timestamp, now=now, resolver=resolver, inbox_id=str(uuid4()))
+                    signature=signature, timestamp=timestamp, now=now, resolver=resolver, inbox_id=str(uuid4()),
+                    retain_until=self.retain_until)
             else:
                 if timestamp is not None:
                     raise InvalidApplicationRequest("此渠道不接受額外時間戳記")
@@ -580,8 +630,16 @@ class _Ingress:
             raise PermissionError
 
         def project(receipt):
-            repository.project_inbound_event(conn, thread_id=self.thread, account_id=account.connector_account_id,
-                inbox_event_id=receipt.inbox_event_id, raw_hash=normalized.raw_hash, event=event)
+            outcome = repository.project_inbound_event(conn, thread_id=self.thread,
+                account_id=account.connector_account_id, inbox_event_id=receipt.inbox_event_id,
+                raw_hash=normalized.raw_hash, event=event)
+            if outcome != "CREATED":
+                raise RuntimeError("canonical inbound projection already exists")
+            if normalized.retention == "RETAINED" and event["event_type"] == "TRANSCRIPT":
+                retain_content(conn, policy=self.runtime.retain_until, tenant_id=account.tenant_id,
+                               thread_id=self.thread, event=event, text=message.text,
+                               recording=self.runtime.recording_source, media=normalized.media_references,
+                               environment=account.environment)
 
         return receive_inbound_message(conn, resolver=resolver, message=message, inbox_event_id=inbox_event_id,
             connector_account_id=account.connector_account_id, environment=account.environment,

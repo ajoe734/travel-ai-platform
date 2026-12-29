@@ -32,6 +32,50 @@ thread/session ingress 或新渠道的實作範本。預設值仍為 app-role �
 5. transaction commit 後才 ACK provider。ACK 遺失時，重送取得 durable duplicate 並重新
    ACK；結果未知時先讀 inbox/receipt，不能改 key 重送。
 
+## FV1-UI-THREAD-CONTENT 受管正文保存
+
+基線 `origin/dev`（`b7c88a38`），整合 Codex（ajoe734）草案 `89fcdccb`、`63dd545e`、`4762f189`、`41fa670a`。
+部署端於 [ThreadRuntime](../../../services/application/threads.py) 提供可選的
+`retain_until(conn, key, event_type)`。它只依當前據點交易與唯一受管事件，
+回傳含時區的保存截止時間或 `None`。不得在交易中呼叫外部網路，亦不核發同意或讀取權限。
+未配置、無同案事件、共用引用不明、僅附件、METADATA_ONLY 或期限已屆時，
+不在 `conversation_content` 保存正文。此設定不改變前述原始 inbox 證據與去重契約。
+
+- [簽章文字收件](../../../services/conversations/ingress.py) 先完成原事件與 outbox 投影，
+  再依新事件解析 ContentKey，連同已驗簽的附件中繼資料重算正文雜湊。HTTP、渠道和模型都不能
+  指定政策或延長期限。首次寫入在同一個交易標記 PROCESSED 前完成，失敗一併回滾且不 ACK。
+  重送不重新決策或補存舊內容。真人回覆使用相同政策，與既有回覆事件及排隊同交易。
+- 共用渠道僅在已驗證的 TRANSCRIPT 封套與事件均允許保存，且同案同會話的最終語音回合
+  仍有對應 `transcript_ref` 時，才可保存符合事件雜湊的文字。錄音與逐字稿分別判定。
+  既有閘道只有錄音參照，此入口不接受音訊上傳、不讀取外部網址、不推定錄音同意。
+- 保存與讀取分開。工作台 `GET` 與 `HEAD` 仍須核對目前成員、可見事件、內容雜湊、
+  `CASE_REVIEW` 同意及授權。管理端核發與撤回仍在本應用外（`0018` 已由 #567 併入）。
+  [模擬驗收](../../../tests/full_v1/application/test_thread_capture.py) 覆蓋簽章、附件、
+  去重、回滾與逐字稿。[PG 驗收](../../../tests/db/full_v1_application/test_thread_content_pg.py)
+  以管理連線模擬外部授權，透過相同 HTTP 入口收件、讀取及重驗撤回。
+
+### 同一逐字稿事件的受管錄音
+
+合成音訊只在測試端提供。部署端可在既有 ThreadRuntime 注入
+`recording_source(conn, key, turn_id, manifest_ref)`。它依受信任的本地目錄重讀當前同意及已備妥的片段，
+回傳 [`RetainedRecording`](../../../services/conversations/content_access.py) 或 `None`。
+交易中不連外，不接收 HTTP 上傳。未提供目錄就不保存錄音。
+
+- 只在新建的 `TRANSCRIPT` 內沿用同一個 ContentKey，鎖定同案的最終回合與通話。
+  會話須符合[錄音政策](../voice/recording_policy.md)且正在錄音。驗簽收件的
+  `media_references` 須有唯一的 `CASE_REVIEW` 項，保存狀態為 `RETAINED`，引用與授權清單相符。
+- 補充回合與事件的文字引用不同時的處理：`voice_turn.transcript_ref` 缺少或不同於事件的
+  `content_ref.id` 時，略過文字保存。錄音仍依當前事件的 ContentKey、回合、授權清單與片段雜湊
+  逐一查核。其他事件或回合的片段不可代用，即使兩者來自同一通話。
+- 核對租戶、通話、事件、回合、告知播放證據（`notice_ref` 須以 `{catalog_id}:` 開頭）、
+  按鍵或口頭同意及當前的錄音狀態。正式環境另要求 `REAL_MEDIA_CARRIER`。
+  錄音的保留截止時間、SHA-256 與 PCM WAV 均須有效。缺件、撤回或不相符即略過錄音，
+  逐字稿仍依原有政策判定。
+- 收件只留引用及雜湊，位元組透過原 `store_content` 在同一交易保存。失敗不 ACK，
+  成功後重播不補寫。錄音授權不授予播放權，仍由管理端逐事件、用途及位元組核發同意。
+  [應用測試](../../../tests/db/full_v1_application/test_thread_content_pg.py) 使用既有
+  `GET` 和 `HEAD` 驗證跨店拒絕、播放與單獨撤銷。
+
 ## 順序、投影與交付
 
 - canonical thread sequence 和 session channel sequence 應由同一 durable source event 的

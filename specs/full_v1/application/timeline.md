@@ -1,5 +1,34 @@
 # FV1-INTERACTION-TIMELINE｜工作台 Thread 時間線用戶端消費契約 v1
 
+## 事件內容讀取 v1.1
+
+FV1-UI-THREAD-CONTENT 以 `origin/dev`（`b7c88a38`，含 #551 `FV1-UI-THREAD-CONTENT-DEV`、
+#567 `FV1-UI-THREAD-CONTENT-DEV-2` 與 #598 `FV1-UI-WORKSPACE`）為基線，接回原作者 Codex（ajoe734）
+草案 `dcfa0dab`、`220ff9a9`/`40b8942f`、`89fcdccb`、`63dd545e`、`4762f189`、`41fa670a` 之有效增量。
+本節更新下方歷次評審記載的正文、逐字稿、播放未接線項，保留原驗收背景。
+
+* 在原登入和時間軸中點選「查看正文」、「查看逐字稿」或「載入錄音」，才會呼叫
+  `GET /v1/threads/{thread_id}/content/{event_id}/{kind}`。不接受額外參數、正文、用途、引用或無關識別。
+  `text` 回傳 `event_id` 與 UTF-8 `text`，`audio` 只回傳該次獲准的 PCM WAV 位元組。
+  原 `GET audio` 保留整體會話層的錄音狀態。通話、單一事件與錄音授權各自判定。
+  透過 `application.mjs` 的 `scoped(context)` 轉送 `X-Store-Snapshot`，防止切店後的晚到或跨店讀取。
+* 伺服器從當前登入查核受雇員工的 `workbench:read`、`content` 及 `timeline`。
+  在同一個 `store_transaction` 以目前可見的事件、案件、會話、引用與雜湊
+  呼叫 `resolve_content_key`。沿用 `read_text`、`play_audio` 及原資料庫政策，
+  用途固定為 `CASE_REVIEW`。錄音另需事件的 `playable`。工作台不能核發授權。
+* 失效登入回 401，事件不可見、未授權、缺少內容、同意已撤回或過期均回 403，
+  無有效媒體解碼格式回 422。不揭露其他事件是否存在。音訊與文字各自查核。
+* 補充兩種保留期限不同時的行為。逐字稿到期後，可見事件仍會隱去文字引用，
+  工作台不提供「查看逐字稿」。若該事件的 `audio.playable` 仍為真，保留「載入錄音」。
+  音訊 `GET` 與 `HEAD` 僅在當次交易內使用同一原始事件的引用定位，
+  仍須通過錄音的同意、授權、用途與期限查核。錄音到期或撤權時停止播放，仍有效的文字可繼續讀取。
+* `GET` 和 `HEAD` 都重新驗證，回應為 `private, no-store` 與 `X-Content-Type-Options: nosniff`。
+  文字只寫入當前元件的 `textContent`。原始錄音不取得永久網址。關閉、離頁、隱藏分頁、切店或登出時
+  取消請求、清掉內容、停止播放器並釋放本機 Blob URL。開啟期間每 2 秒以同一路徑 `HEAD` 查核，
+  拒絕或 5 秒未回應即清除。伺服器撤權在下次查核時生效，沒有聲稱即時推播。
+
+## v1 基線與歷次評審
+
 基線：dev `ad6cb9089301f50b8cd503b38a188f7a67115867`（#406 FV1-INTEGRATE-THREAD）。伺服器端投影與
 受管入口已由該卡交付並保持不變：純函式投影見
 [`services/conversations/timeline_projection.py`](../../../services/conversations/timeline_projection.py)

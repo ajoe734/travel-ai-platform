@@ -5,15 +5,7 @@
 // 或假完成計時器。沒有正式視覺稿，這裡只保證「可操作」與「資料忠實呈現」，排版与配色
 // 待設計（specs/full_v1/application/timeline.md）。
 //
-// 已知未接通的服務（不在本卡 write_scopes，已於 timeline.md 列為缺口，交 Supervisor 協調）：
-// - events[].content_ref 沒有可讀端點，畫面只能顯示「有/無正文」，無法顯示正文本身；
-//   TRANSCRIPT 事件的 segment（services/conversations/timeline_projection.py:1122 原樣透傳）
-//   本身也只有 turn／sequence／start_ms／end_ms／confidence／language 等時間與可信度中繼資料，
-//   沒有任何文字欄位——逐字稿文字一樣要靠同一個尚未接通的 content_ref 端點，不是漏讀、是
-//   伺服器目前真的沒有另一個管道可以給。
-// - sessions[].audio.audio_ref／events[].audio.audio_ref 即使 playable=true 也沒有可下載的
-//   URL 端點，畫面只顯示「可播放／不可播放＋原因」，不會嘗試渲染 <audio src>；同一個原因，
-//   畫面也不能宣稱「有文字轉錄可替代」卻什麼都生不出來。
+// 點開特定事件才讀取內容，每次向同一工作台重新確認存取權。
 // - events[].approval／proposal 都只是 {tenant_id,id} 的參照（services/conversations/
 //   timeline_projection.py:1085-1095，對照 tests/full_v1/workbench/test_timeline_projection.py
 //   的夾具），沒有 reason／options／status／核准或拒絕結果等欄位可讀；APPROVAL_REQUEST／
@@ -65,11 +57,27 @@ function connectionLabel(session) {
 
 function audioLine(audio) {
   if (!audio) return '無錄音資訊';
-  if (audio.playable) return '可播放錄音（目前沒有可下載的錄音服務端點，已知缺口，見 timeline.md）';
-  const reason = AUDIO_FALLBACK[audio.access_status] || AUDIO_FALLBACK.UNKNOWN;
-  // 不能宣稱「有文字轉錄可替代」卻什麼都顯示不出來：逐字稿文字本身也還沒有可讀端點
-  // （見本檔開頭的已知缺口說明），這裡誠實標註，不是漏做文字替代、是目前真的拿不到。
-  return `${reason}目前也沒有可呈現的文字替代內容（已知缺口，見 timeline.md）。`;
+  if (audio.playable) return '可在逐字稿事件查核錄音。';
+  return AUDIO_FALLBACK[audio.access_status] || AUDIO_FALLBACK.UNKNOWN;
+}
+
+function playableRecording(event) {
+  return event.event_type === 'TRANSCRIPT' && event.audio?.playable === true;
+}
+
+function eventContent(event) {
+  if (!['TRANSCRIPT', 'INBOUND_MESSAGE', 'HUMAN_RESPONSE', 'AI_RESPONSE'].includes(event.event_type)) return '';
+  const id = esc(event.event_id);
+  const label = event.event_type === 'TRANSCRIPT' ? '查看逐字稿' : '查看正文';
+  const text = event.content_available ? `<button id="open-text-${id}" data-act="event-text" data-item="${id}" aria-expanded="false"
+    aria-controls="content-text-${id}">${label}</button>
+    <div class="content-text" id="content-text-${id}" role="status"></div>`
+    : '<div class="muted">無可讀文字</div>';
+  if (!playableRecording(event)) return text;
+  return text + `<button id="open-audio-${id}" data-act="event-audio" data-item="${id}" aria-expanded="false"
+      aria-controls="player-${id}">載入錄音</button>
+    <audio id="player-${id}" aria-label="本段錄音" controls preload="none" hidden></audio>
+    <div class="muted" id="content-audio-${id}" role="status"></div>`;
 }
 
 function renderSession(s) {
@@ -101,9 +109,6 @@ function eventDetailLines(e) {
 function renderEvent(e) {
   const epochBadge = e.owner_epoch_status ? `<span class="badge ${e.owner_epoch_status === 'STALE' ? 'wait' : 'gray'}">${esc(EPOCH_LABEL[e.owner_epoch_status] || e.owner_epoch_status)}</span>` : '';
   const visBadge = e.visibility ? `<span class="badge gray">${esc(VISIBILITY_LABEL[e.visibility] || e.visibility)}</span>` : '';
-  const content = e.content_available
-    ? '（正文服務尚未接通，僅知有內容可讀，已知缺口，見 timeline.md）'
-    : '（無內容）';
   const confidence = e.segment?.confidence != null ? `　可信度 ${esc(String(Math.round(e.segment.confidence * 100)))}%` : '';
   const citations = e.evidence_links?.length ? `　引用 x${e.evidence_links.length}` : '';
   const delivery = e.delivery_summary
@@ -117,7 +122,7 @@ function renderEvent(e) {
   return `<li class="event" data-event-id="${esc(e.event_id)}">
     <div>${esc(e.actor?.actor_kind)} ${esc(e.actor?.actor_id)}　<em>${esc(e.event_type)}</em> ${visBadge} ${epochBadge}${confidence}${citations}</div>
     <div class="muted">${esc(e.event_id)}　${esc(e.occurred_at || '')}</div>
-    <div class="muted">${content}</div>
+    ${eventContent(e)}
     ${e.audio ? `<div class="muted">錄音：${esc(audioLine(e.audio))}</div>` : ''}
     ${eventDetailLines(e)}
     ${delivery}
@@ -1161,7 +1166,89 @@ export function mount(doc, fetchSession) {
     }
   }
 
+  // 文字和錄音授權相互獨立，僅保留畫面目前開啟的各一筆。
+  const opened = new Map();
+  function closeContent(kind, message = '') {
+    const current = opened.get(kind);
+    if (!current) return;
+    opened.delete(kind);
+    current.controller.abort();
+    clearTimeout(current.timer);
+    if (current.player) {
+      current.player.onerror = null;
+      current.player.pause();
+      current.player.removeAttribute('src');
+      current.player.load();
+      current.player.hidden = true;
+      if (current.url) URL.revokeObjectURL(current.url);
+    }
+    current.note.textContent = message;
+    current.button.textContent = current.label;
+    current.button.setAttribute('aria-expanded', 'false');
+  }
+
+  function clearContent() {
+    for (const kind of [...opened.keys()]) closeContent(kind);
+  }
+
+  async function viewContent(kind, id) {
+    const state = ui.state;
+    const startGen = sessionGeneration;
+    if (state.route?.group !== 'thread' || !state.context || doc.hidden) return;
+    const event = state.data?.events?.find(row => row.event_id === id);
+    if (!event || (kind === 'audio' ? !playableRecording(event) : !event.content_available)) return;
+    const active = opened.get(kind);
+    closeContent(kind);
+    if (active?.id === id) return;
+    const button = field(`open-${kind}-${id}`), note = field(`content-${kind}-${id}`);
+    const player = kind === 'audio' ? field(`player-${id}`) : null;
+    if (!button || !note || (kind === 'audio' && !player)) return;
+    const current = { id, note, player, button, label: button.textContent, controller: new AbortController() };
+    opened.set(kind, current);
+    const route = { group: 'threadContent', id: state.route.id, query: { event: id, kind } };
+    const owns = () => opened.get(kind) === current && sessionGeneration === startGen;
+    const unavailable = kind === 'text' ? '目前無法讀取這段文字。'
+      : event.content_available ? '無法播放這段錄音，可另查逐字稿。' : '無法播放這段錄音。';
+    button.textContent = kind === 'audio' ? '關閉錄音' : '收起文字';
+    button.setAttribute('aria-expanded', 'true');
+    note.textContent = '正在查核存取權…';
+
+    async function read(verify) {
+      // 斷線、查核逾時、切店、登出和換頁都清掉原內容。晚到的回應沒有資格更新另一張卡。
+      current.timer = setTimeout(() => { if (owns()) closeContent(kind, unavailable); }, 5000);
+      try {
+        const { data } = await api.read(state.context, route, { signal: current.controller.signal, verify });
+        if (!owns()) return;
+        if (doc.hidden || ui.state.token !== state.token ||
+            ui.state.context?.tenant_id !== state.context.tenant_id ||
+            ui.state.context?.store_snapshot !== state.context.store_snapshot) {
+          return closeContent(kind);
+        }
+        clearTimeout(current.timer);
+        if (!verify) {
+          if (player) {
+            note.textContent = '';
+            player.onerror = () => { if (owns()) closeContent(kind, unavailable); };
+            current.url = URL.createObjectURL(data);
+            player.src = current.url;
+            player.hidden = false;
+          } else note.textContent = data.text;
+        }
+        current.timer = setTimeout(() => read(true), 2000);
+      } catch (error) {
+        if (!owns()) return;
+        closeContent(kind, unavailable);
+        if (error.status === 401 && ui.invalidateOn(error)) render();
+      }
+    }
+    await read(false);
+  }
+
+  doc.addEventListener('visibilitychange', () => { if (doc.hidden) clearContent(); });
+  doc.defaultView?.addEventListener('pagehide', clearContent);
+
   function render() {
+    clearContent();
     const state = ui.state;
     const threadId = state.route?.id;
     // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
@@ -1671,11 +1758,13 @@ export function mount(doc, fetchSession) {
   }
 
   async function handle(act, item) {
+    if (act === 'event-text' || act === 'event-audio') return viewContent(act.slice(6), item);
     // 送出或讀取期間畫面仍是舊的，按鈕還按得到。此時的寫入不成立，直接忽略：若照常往下走，
     // claim／release 會先覆寫還在進行的續辦記憶，續辦結果不明時就再也查核不回來。
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
     if (ui.state.phase === 'SUBMITTING' && (WORK_WRITES.includes(ui.state.pending?.action) ||
         Object.hasOwn(NOTICE_WRITES, ui.state.pending?.action)) && act !== 'logout') return;
+    clearContent();
     if (act === 'login' || act === 'logout') {
       ++sessionGeneration;
       return guarded(() => act === 'login' ? ui.connect(api, field('login-owner').value) : ui.logout());

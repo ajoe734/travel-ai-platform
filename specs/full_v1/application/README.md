@@ -151,6 +151,7 @@ POST 另需 workbench:write。逐次核對據點、環境與資源授權。禁�
 | 方法及 action | 輸入 | 回傳與限制 |
 | --- | --- | --- |
 | GET timeline | 無 | 依事件序號重建 header、sessions、events。內部、受限、PII、逐字稿各需 threads:internal、threads:restricted、threads:pii、threads:transcript 的對應授權 |
+| GET 或 HEAD content/{event_id}/{kind} | 無 | [事件正文、逐字稿和錄音](timeline.md#事件內容讀取-v11)。kind 僅接受 text 或 audio，逐次核對目前事件與用途。HEAD 回報當次可讀性，不含內容。 |
 | GET audio | 無 | 只回語音 session 的 audio 狀態。threads:restricted 與 threads:audio 仍須搭配 CASE_REVIEW、有效同意、保存及音檔證據 |
 | GET citations | 無 | 已過濾事件的 event_id、links。引用不授權交易 |
 | GET receipts | 無 | 可見的 TOOL_RECEIPT、DELIVERY 及對應投遞嘗試與補查，不回傳供應商原始內容 |

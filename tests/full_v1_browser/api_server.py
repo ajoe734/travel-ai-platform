@@ -52,6 +52,7 @@ from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E4
 )
 from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, second_version  # noqa: E402
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
+from tests.db.full_v1_application.test_thread_content_pg import CapturedContent  # noqa: E402
 from tests.db.full_v1_execution._helpers import grant_proposal_operator  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
@@ -67,7 +68,7 @@ VIEW = {"threads:internal", "threads:restricted", "threads:pii"}
 class Scenario:
     """一個 Thread、一個 LINE 會話與一個語音會話，租約已排入真人佇列（epoch 3）。"""
 
-    def __init__(self, *, voice_case="second"):
+    def __init__(self, *, voice_case="second", media=False):
         self.admin = database.ADMIN_DATABASE_URL
         if urlsplit(self.admin or "").hostname not in ("localhost", "127.0.0.1"):
             raise SystemExit("只能使用本機的拋棄式 PostgreSQL")
@@ -77,13 +78,14 @@ class Scenario:
             next(inspect.unwrap(database._migrated_schema)(self.admin))
         self.app_url = inspect.unwrap(database.app_database_url)(self.admin)
         self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
+        self.content = None
         with self.connect() as conn:
-            self.build(conn, voice_case)
+            self.build(conn, voice_case, media=media)
 
     def connect(self):
         return db.connect(self.app_url)
 
-    def build(self, conn, voice_case):
+    def build(self, conn, voice_case, *, media=False):
         actor, x, other = inspect.unwrap(stores)(conn, self.admin)
         self.x, self.staff, self.colleague, tenant = x, actor, uid(), x["store"]
         self.tenants = [tenant, other["store"]]
@@ -169,13 +171,15 @@ class Scenario:
             return "INBOX", accepted, bridged, lambda source, key: proof
 
         def evidence(c, context, history):
+            if self.content and history["thread"]["id"] == self.content.key.thread_id:
+                return self.content.evidence(c)
             work, = c.execute("SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s AND status='RUNNING'",
                               (context.tenant_id, x["case"])).fetchone()
             case = ref(x, x["case"])
             return dict(identity_link=link, active_case=case, active_work=ref(x, work), active_work_case=case)
 
         merchant = login(x, actor)
-        merchant = replace(merchant, capabilities=merchant.capabilities | VIEW)
+        merchant = replace(merchant, capabilities=merchant.capabilities | VIEW | ({"threads:audio"} if media else set()))
         self.sessions = StaticSessionResolver({
             "staff": merchant,
             "colleague": replace(merchant, actor=dict(merchant.actor, actor_id=self.colleague)),
@@ -209,6 +213,9 @@ class Scenario:
         self.ids = dict(tenant=tenant, thread=thread, case=x["case"], work=x["work"], attempt=request.attempt["id"],
                         inbound=inbound, line=line, voice=session["id"], voice_case=called["case"], staff=actor,
                         colleague=self.colleague, ai=self.ai, south=other["store"])
+        if media:
+            self.content = CapturedContent(conn, self.admin, self.x, self.staff)
+            self.ids.update(media_thread=self.content.key.thread_id, media_event=self.content.key.event_id)
 
     # -- 瀏覽器請求 ---------------------------------------------------------
     def __call__(self, environ, start_response):
@@ -281,6 +288,9 @@ class Scenario:
 
     def revoke_session(self, token):
         self.sessions.revoke(token)
+
+    def revoke_content(self, kind):
+        self.content.revoke(kind)
 
     def revoke_membership(self):
         with psycopg.connect(self.admin) as admin:
@@ -423,7 +433,7 @@ class Handler(WSGIRequestHandler):
 
 COMMANDS = ("cut", "switch_running_work", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
-            "move", "strip", "requote", "settle", "finish_refund")
+            "move", "strip", "requote", "settle", "finish_refund", "revoke_content")
 
 
 def main():

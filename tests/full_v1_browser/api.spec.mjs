@@ -386,7 +386,7 @@ async function reviewProposalDraft({ page, sent, posts }, touch, host) {
 }
 
 test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', async ({ browser, open, signIn }, testInfo) => {
-  const host = await open();
+  const host = await open({ media: true });
   const { page, sent } = await signIn(host);
   expect(host.address).toBe('127.0.0.1');
   expect(await host.send('database')).toEqual({ login: 'eng02_test_app_user', role: 'app_role', member: true,
@@ -405,6 +405,33 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   const context = only(sent);
   expect([context.status, context.headers['content-type']]).toEqual([401, 'application/problem+json']);
   expect((await context.request.allHeaders()).authorization).toBeUndefined();
+
+  // 同一工作台與資料庫，登入後逐次核對可見事件及原始內容。播放時撤銷聲音不影響文字。
+  const staff = await signIn(host, 'staff');
+  const desk = staff.page;
+  await openThread(desk, { thread: host.media_thread });
+  const event = desk.locator(`li[data-event-id="${host.media_event}"]`);
+  const text = '我改成星期五出發，保留 <原單>。';
+  await expect(event).toBeVisible();
+  await expect(event).not.toContainText(text);
+  await event.getByRole('button', { name: '查看逐字稿' }).press('Enter');
+  await expect(event).toContainText(text);
+  await event.getByRole('button', { name: '載入錄音' }).press('Enter');
+  const player = event.locator('audio');
+  await expect(player).toBeVisible();
+  await player.evaluate(element => { element.loop = true; return element.play(); });
+  await expect.poll(() => player.evaluate(element => element.currentTime)).toBeGreaterThan(0);
+  expect(await player.evaluate(element => element.duration)).toBeCloseTo(1, 1);
+  await host.send('revoke_content', { kind: 'AUDIO' });
+  await expect(player).toBeHidden({ timeout: 10000 });
+  expect(await player.evaluate(element => element.paused && !element.getAttribute('src'))).toBe(true);
+  await expect(event).toContainText(text);
+  await host.send('revoke_content', { kind: 'TEXT' });
+  await expect(event).not.toContainText(text, { timeout: 10000 });
+  expect(staff.sent.filter(c => c.path.includes('/content/') && c.method === 'GET').map(c => c.status))
+    .toEqual([200, 200]);
+  await desk.click('#logout-btn');
+  await cleared(desk, host, [text]);
 });
 
 test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決定，逐步核對資料庫', async ({ open, signIn }) => {
@@ -2010,6 +2037,15 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
   const tabTimes = async (page, count, key = 'Tab') => {
     for (let i = 0; i < count; i++) await page.keyboard.press(key);
   };
+  // 從 Thread 標題向下會先經過每筆可讀事件的正文按鈕，回覆後多一筆真人事件。
+  const tabEventText = async (page, types) => {
+    const events = page.locator('#events-list > li.event');
+    await expect(events.locator('em')).toHaveText(types);
+    for (const event of await events.all()) {
+      await page.keyboard.press('Tab');
+      expect(await activeId(page)).toBe(`open-text-${await event.getAttribute('data-event-id')}`);
+    }
+  };
 
   let created = false;
   let context;
@@ -2094,6 +2130,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 3');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await tabEventText(page, ['INBOUND_MESSAGE']);
     for (const [btn, heading] of [
       ['view-citations-btn', 'citations-heading'],
       ['view-receipts-btn', 'receipts-heading'],
@@ -2139,6 +2176,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('已送出轉接請求');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await tabEventText(page, ['INBOUND_MESSAGE', 'HUMAN_RESPONSE']);
     await tabTimes(page, 12);
     expect(await activeId(page)).toBe('check-transfer-btn');
     await page.keyboard.press('Enter');
@@ -2163,6 +2201,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('已查核接通');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await tabEventText(page, ['INBOUND_MESSAGE', 'HUMAN_RESPONSE']);
     await tabTimes(page, 7);
     expect(await activeId(page)).toBe('return-summary');
     await page.keyboard.insertText('已協助回覆並完成轉接查核');
@@ -2189,7 +2228,9 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await page.keyboard.press('Enter');
     await expect(page.locator('#thread-heading')).toContainText(info.thread_keyboard_id);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    await expect(app(page)).toContainText('目前也沒有可呈現的文字替代內容');
+    await expect(app(page)).toContainText('這段沒有錄音。');
+    await expect(app(page)).not.toContainText('目前也沒有可呈現的文字替代內容');
+    expect(await page.locator('audio,video').count()).toBe(0);
 
     // 重置資料後應拿到全新的 Thread 與涵蓋整段實測的租約期限。
     const reset = await phoneCli(['reset', '--port', String(port), '--state-file', stateFile], baseEnv);

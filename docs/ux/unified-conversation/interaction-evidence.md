@@ -1,5 +1,36 @@
 # Full V1 互動元件與證據對照
 
+## FV1-UI-THREAD-CONTENT 事件檢視
+
+基線：`origin/dev` `b7c88a38`（含 #551 `FV1-UI-THREAD-CONTENT-DEV`、#567 `FV1-UI-THREAD-CONTENT-DEV-2`
+之 `0018_conversation_consent_issuer.*`、#572 `FV1-APP-SINGLE-ENTRY`、#598 `FV1-UI-WORKSPACE`）。
+接回原作者 Codex（ajoe734）草案 `dcfa0dab`、`220ff9a9`/`40b8942f`、`89fcdccb`、`63dd545e`、`4762f189`、
+`41fa670a`、`6c02732f`、`6d0c51bc` 之有效增量；未套用本機測試合併 `e283498d`／`6363e7d1`，
+亦未覆寫已合併之 `0018` 遷移檔。
+
+### UI／旅程、正式路徑與操作對照
+
+- **UI／旅程**：`UI-04`、`UI-05`、`J-02`～`J-04`、`J-15`（沿用原工作台時間線、既有 `application.mjs`／`Interaction` 與授權模型，未新增獨立播放器頁面、檔案服務或第二條收件路）。
+- **正式 HTTP 路徑**：`GET`／`HEAD /v1/threads/{thread_id}/content/{event_id}/{text|audio}`（`Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`，經 `scoped(context)` 轉送 `X-Store-Snapshot`，用途固定 `CASE_REVIEW`）。
+- **桌面鍵盤與窄屏操作**：在可見事件以 `Tab` 與 `Enter` 開啟「查看正文」「查看逐字稿」或「載入錄音」；窄螢幕（`max-width: 30rem`）按鈕滿版、`<audio controls preload="none">` 受控播放、`white-space: pre-wrap; overflow-wrap: anywhere` 防止長字元溢位。
+- **獨立授權、期限與清理**：文字與錄音各驗同意、用途與期限；逐字稿到期或 `voice_turn.transcript_ref` 不同時仍可保存／讀取獨立獲准的錄音；無文字權限顯示「無可讀文字」且不輸出原文按鈕；未錄音不渲染 `<audio>`。切店、登出、分頁隱藏（`visibilitychange`）、離頁（`pagehide`）、撤權／2 秒 `HEAD` 查核拒絕或 5 秒逾時立即中止請求、暫停播放器、清除 `src`、釋放 Blob URL 並清空 DOM 文字。
+
+### 刪改清單
+
+- 移除 `clients/full_v1/thread-workbench.mjs` 舊有未接通註解與三項過時佔位字串：`正文服務尚未接通`、`目前沒有可下載的錄音服務端點`、`目前也沒有可呈現的文字替代內容`（改為依事件顯示「查看正文／查看逐字稿／載入錄音／無可讀文字」與具體不可播放原因）。
+- 更新 `tests/full_v1_interaction/thread_workbench_dom.test.mjs` 原第 1265 行佔位斷言為「未錄音不得出現播放操作」，保留原 89 筆測試數不變以維持固定版 `867d35bb` 回歸對照相容；新增 6 筆 DOM 測試改放 `tests/full_v1_interaction/workbench_decisions.test.mjs`（162 → 168）。
+- 更新 `tests/full_v1_browser/api.spec.mjs`（`SRC-01` 補齊 PG 媒體讀取／獨立撤權／登出清理；`PHONE-ENTRY` 補齊 `tabEventText` 與第 2192 行無錄音斷言）與 `docs/verification/phone-acceptance/README.md`（說明端點已接通與實機仍未驗）。
+
+### §0.7 驗證對照表
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 受管內容讀取 API（`GET`/`HEAD`、`no-store`、`CASE_REVIEW`、快照核對） | `services/application/http.py`（`_thread_content`、`Application.__call__`/`_dispatch`）、`services/application/threads.py`（`dispatch`、`_event_content`、`ThreadRuntime`） | `origin/dev@b7c88a38` 呼叫 `GET /v1/threads/{uid}/content/{uid}/text` 回 `404 RESOURCE_NOT_FOUND` → 修正版依目前可見事件、`resolve_content_key`、`read_text`／`play_audio`、`playable_wav` 與 `X-Store-Snapshot` 逐次查核 | 本機 venv Python 3.12（`pytest 8.3.4`、`psycopg 3.2.3`）：`test_thread_content.py` 11/11 全過（含逾期逐字稿保留獨立錄音、壞 WAV 422、快照相符 200 與舊快照/缺快照 403、query/body 400）；退出碼 0 | PG 實跑待核准後 hosted `ci-full`（`db-repository-tests`） |
+| 原收件交易留存正文／逐字稿／獨立錄音 | `services/conversations/content_access.py`（`RetainedRecording`、`playable_wav`、`retain_content`）、`services/conversations/ingress.py`（`receive_verified_text_inbound`）、`services/application/thread_channels.py`（`SignedTextRoute.receive`） | 原收件路徑無受管內容／錄音留存掛鉤 → 修正版只在新建事件原交易內依部署政策留存，失敗回滾且不 ACK，重送不補寫；`voice_turn.transcript_ref` 不同時仍可獨立保存授權錄音 | 本機 `test_thread_capture.py`（含 32 種錄音情境、`separate_ref`、`wrong_notice`、回滾不 ACK）全過；`tests/db/full_v1_application/test_thread_content_pg.py` 與 `test_thread_http.py`、`test_conversation_content_access.py` 等 27 筆 PG 案例 `--collect-only` 退出碼 0 | VM 無 PostgreSQL，PG 實跑待 `ci-full`；`0018` 已由 #567 併入，本卡未改動 SQL 遷移 |
+| 移除過時佔位與工作台受控播放／即時清除 | `clients/full_v1/application.mjs`（`send`/`scoped`/`read` `threadContent`）、`clients/full_v1/thread-workbench.mjs`（`audioLine`/`playableRecording`/`eventContent`/`viewContent`/`clearContent`）、`clients/full_v1/thread-workbench.html` | `origin/dev@b7c88a38` 第 68／72／105 行含三項過時佔位字串 → 移除並改為按需讀取、純文字 `textContent`、2 秒 `HEAD` 查核、5 秒逾時、切店／登出／隱藏／離頁即停止並釋放 Blob URL | Node `v24.22.3`：`interaction` 55、`thread_timeline` 31、`thread_workbench_dom` 89、`workbench_decisions` 168（+6 新案），`test_node_tap.py` 53 全過；`test_travel_voice_candidate_regressions.py` 對固定版 `867d35bb` 與現行版皆通過；`node --check` 退出碼 0 | 實際瀏覽器解碼與播放待核准後 hosted `ci-full`（`workbench-api-browser`） |
+| 整體非 DB 檢查與靜態驗證 | 本卡 24 檔（全在 `write_scopes` 內） | 初版新增「切店」DOM 夾具缺 `store_label`/`tenant_id` 失敗 1 筆 → 補齊 `verifiedStore` 所需欄位並實測切店中止後全過 | 本機混合批次共 1,680 案（修正後 1,679 原案 + 重跑 `workbench_decisions` 168/168 全過，0 失敗／0 略過）；`python3 scripts/validate_repository.py` 退出碼 0 | 完整 `validate`／`db-migration-lifecycle`／`db-repository-tests`／兩組瀏覽器 CI 待核准後 `ci-full` |
+| 正式瀏覽器與實機驗收 | `tests/full_v1_browser/api_server.py`、`tests/full_v1_browser/api.spec.mjs`（`SRC-01`、`PHONE-ENTRY`）、`docs/verification/phone-acceptance/README.md` | 舊 `PHONE-ENTRY` 預期「目前也沒有可呈現的文字替代內容」且未經 `open-text-*` → 已對齊 `tabEventText` 與「這段沒有錄音。」並於 `SRC-01` 加入 PG 合成 WAV 播放與獨立撤權 | `node --check tests/full_v1_browser/api.spec.mjs` 退出碼 0；VM 禁止啟動 Playwright／Docker／dev server | **未驗**：hosted Playwright 實跑、Google 視覺設計稿、真實電信通話、正式授權核發端、實體手機 |
+
 **本卡現況見文末「第五輪 FV1-UI-WORKSPACE」。** 前四輪保留各候選的結果，不能代替新候選的 CI 或實機驗收。
 
 版本：FV1-INTERACTION-DESIGN｜2026-12-22（第三輪，母卡複核）。程式核對基線：`origin/dev`

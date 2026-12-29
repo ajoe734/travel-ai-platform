@@ -68,7 +68,7 @@ def _capture(conn, x, actor, voice, body):
     return key, link["identity"]
 
 
-def _authorize(admin, key, actor, kind, payload, *, expires=END):
+def _authorize(admin, key, actor, kind, payload, *, expires=END, purpose=PURPOSE):
     consent = uid()
     admin.execute("""
         INSERT INTO customer_consent
@@ -76,7 +76,7 @@ def _authorize(admin, key, actor, kind, payload, *, expires=END):
            purpose,confirmation_nonce_id,evidence_ref,issued_at,expires_at)
         VALUES (%s,%s,%s,'{"fixture":true}',%s,%s,1,%s,%s,%s,'synthetic',now()-interval '1 day',%s)
         """, (key.tenant_id, consent, key.case_id, "CONVERSATION_" + kind, key.event_id,
-              sha256(payload).hexdigest(), PURPOSE, uid(), expires))
+              sha256(payload).hexdigest(), purpose, uid(), expires))
     admin.execute("""
         INSERT INTO conversation_content_grant
           (tenant_id,event_id,kind,actor_id,consent_id,valid_from,valid_until)
