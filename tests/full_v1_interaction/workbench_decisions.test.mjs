@@ -1784,6 +1784,30 @@ test('同店換 actor 開啟同編號 Thread，不得查核或接續上一人的
   assert.deepEqual(srv.requests.filter(r => r.body).map(r => r.path), ['/v1/threads/t1/release']);
 });
 
+test('401 後原店重驗只剩讀權，之後工作權限恢復也不能讀回舊交代', async () => {
+  const { srv, x, ui, open, login, html } = await managedDesk();
+  await open('propose');
+  x.input('proposal-case', 'c1');
+  x.input('proposal-intent', privateIntent);
+  srv.expire();
+  await x.click('back');
+  assert.equal(ui.state.phase, 'EXPIRED');
+  srv.signIn();
+  srv.current().capabilities = ['workbench:read'];
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  await x.click('open-works');
+  assert.equal(ui.state.phase, 'READY');
+  assert.doesNotMatch(html(), /open-proposal|僅供內部參考/);
+  srv.expire();
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'EXPIRED');
+  await login();
+  await open('propose');
+  assert.equal(x.e('proposal-intent').value, '');
+  assert.equal(x.e('proposal-case').value, '');
+});
+
 test('401 後同身分也不能讀回素材草稿與上次決定選項', async () => {
   const { srv, x, ui, open, login, work } = await managedDesk();
   Object.assign(work, revision);

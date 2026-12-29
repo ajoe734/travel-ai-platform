@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 # 各套應有的案例數。增刪案例時一併更新，少收集才不會被當成通過。
-CASES = {"interaction": 55, "thread_timeline": 31, "thread_workbench_dom": 89, "workbench_decisions": 70}
+CASES = {"interaction": 55, "thread_timeline": 31, "thread_workbench_dom": 89, "workbench_decisions": 71}
 STATS = ("tests", "suites", "pass", "fail", "cancelled", "skipped", "todo")
 
 
