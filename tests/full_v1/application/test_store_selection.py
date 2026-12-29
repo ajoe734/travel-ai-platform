@@ -35,7 +35,7 @@ def stores(managed_store, monkeypatch):
 
     config, db, users = managed_store
     session = StoreSession(db, organization_id=config["organization_id"], actor_id=ACTOR["actor_id"])
-    staff = users["Bearer merchant"] = replace(users["Bearer merchant"], session_id=str(uuid4()))
+    staff = users["Bearer merchant"]
     state = SimpleNamespace(config=config, users=users, db=db, session=session, time=0, selected=[],
                             roles={TENANT: "MANAGER", OTHER: "OPERATOR", HIDDEN: "MANAGER"},
                             names={TENANT: "海行旅行社", OTHER: "山海旅宿", HIDDEN: "他組織門市"},
@@ -60,19 +60,24 @@ def stores(managed_store, monkeypatch):
         return execute(sql, params)
 
     monkeypatch.setattr(db, "execute", query)
-    directory = state.directory = StoreSelection(staff, session, session.switch(TENANT),
-        directory=lambda context: state.names, clock=lambda: state.time)
+
+    def sign_in():
+        current = users["Bearer merchant"] = replace(staff, session_id=str(uuid4()))
+        state.directory = StoreSelection(current, session, session.switch(TENANT),
+            directory=lambda context: state.names, clock=lambda: state.time)
 
     def select_store(context, selection_id):
-        scope = directory.select_store(context, selection_id)
+        scope = state.directory.select_store(context, selection_id)
         state.selected.append(scope)
         caps = {"workbench:read"} if scope.principal.tenant_id == OTHER else staff.capabilities
         users["Bearer merchant"] = replace(context, tenant_id=scope.principal.tenant_id, capabilities=frozenset(caps))
         return scope
 
+    state.sign_in = sign_in
+    sign_in()
     login = state.login = config["sessions"]
-    login.selected_store = directory.selected_store
-    login.store_choices = directory.store_choices
+    login.selected_store = lambda context: state.directory.selected_store(context)
+    login.store_choices = lambda context: state.directory.store_choices(context)
     login.select_store = select_store
     state.target = create_application(**config)
     return state

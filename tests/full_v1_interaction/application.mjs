@@ -16,7 +16,7 @@ const session = token => async (path, options) => {
   return { status, ok: status < 400, json: async () => data };
 };
 
-async function exerciseStoreSwitch({ mode, caseId }) {
+async function exerciseStoreSwitch({ mode, caseId, proposal }) {
   const x = environment();
   const { ui } = mount(x.doc, session('merchant'));
   const html = () => x.e('threadApp').innerHTML;
@@ -72,6 +72,46 @@ async function exerciseStoreSwitch({ mode, caseId }) {
   assert.notEqual(ui.state.context.store_snapshot, before.store_snapshot);
   await x.click('open-proposal');
   assert.equal(x.e('proposal-merchant').value, '海行限定的原始需求');
+  if (!['logout', '401-propose', '401-draft'].includes(mode)) return;
+
+  const previous = ui.state.context;
+  assert.equal(previous.login_ref, before.login_ref);
+  fillProposal(x, proposal, localDue);
+  x.input('proposal-intent', '未對外的需求');
+  const token = ui.state.token;
+  const draft = mode === '401-draft';
+  let key;
+  if (!draft) {
+    await x.click('propose');
+    assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+    key = sent.at(-1).headers['Idempotency-Key'];
+    assert.ok(key && ui.state.pending.key === key);
+  }
+  await x.click(draft ? 'back' : mode === 'logout' ? 'logout' : 'recheck');
+  assert.equal(ui.state.phase, mode === 'logout' ? 'SIGNED_OUT' : 'EXPIRED');
+  assert.throws(() => ui.draft('propose'), { code: 'STALE_FORM' });
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), /未對外的需求|平日下午|海行/);
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  assert.notEqual(ui.state.context.login_ref, previous.login_ref);
+  assert.notEqual(ui.state.context.store_snapshot, previous.store_snapshot);
+  await x.click('open-works');
+  await x.click('open-proposal');
+  assert.equal(sent.at(-1).headers['X-Store-Snapshot'], ui.state.context.store_snapshot);
+  await assert.rejects(ui.submit(token, 'propose', proposal), { code: 'STALE_FORM' });
+  if (draft) {
+    assert.equal(x.e('proposal-intent').value, '未對外的需求');
+    assert.equal(x.e('proposal-merchant').value, proposal.merchant_text);
+    assert.equal(x.e('proposal-case').value, caseId);
+  } else {
+    assert.equal(ui.state.pending?.key, key);
+    assert.deepEqual(ui.state.pending.body, {});
+    assert.deepEqual(ui.state.actions, []);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /未對外的需求|平日下午|data-act="propose"/);
+    await x.click('recheck');
+    assert.equal(ui.state.pending?.key, key);
+    await assert.rejects(ui.submit(ui.state.token, 'propose', proposal), { code: 'STALE_FORM' });
+  }
 }
 
 async function exerciseSearch({ work }) {

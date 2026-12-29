@@ -134,7 +134,7 @@ def test_application_client(publication):
     assert [event["control"] for event in events] == ["ACTIVE", "PAUSED", "ACTIVE", "STOPPED"]
 
 
-@pytest.mark.parametrize("mode", ["success", "expired", "lost", "revoked"])
+@pytest.mark.parametrize("mode", ["success", "expired", "lost", "revoked", "logout", "401-propose", "401-draft"])
 def test_store_switch_round_trip(stores, monkeypatch, mode):
     from db.repository.full_v1 import store_transaction
 
@@ -147,10 +147,15 @@ def test_store_switch_round_trip(stores, monkeypatch, mode):
         case_id={"tenant_id": tenant, "id": stores.db.case}, work_type="SERVICE_REVISION",
         objective="海行工作" if tenant == TENANT else "山海工作", status="WAITING_DECISION")])
     selections = []
+    proposals = []
+    home_reads = 0
 
     def dispatch(token, method, path, **options):
+        nonlocal home_reads
         assert token == "merchant"
         selecting = method == "POST" and path == "/v1/context"
+        if len(selections) == 2 and method == "GET" and path == "/v1/context":
+            stores.sign_in()
         if selecting:
             assert set(options["body"]) == {"selection_id"}
             selections.append(options["body"]["selection_id"])
@@ -160,14 +165,27 @@ def test_store_switch_round_trip(stores, monkeypatch, mode):
                 del stores.roles[TENANT]
         if not (path == "/v1/context" and method == "GET"):
             assert len(options["headers"]["HTTP_X_STORE_SNAPSHOT"]) == 64
+        if method == "POST" and path == "/v1/workbench/works":
+            proposals.append(options["headers"]["HTTP_IDEMPOTENCY_KEY"])
+            # 模擬建立請求失聯。選店、失效及重驗均由正式 WSGI 與 StoreSelection 處理。
+            return 504, {}, {}
+        if len(selections) == 2 and path == "/v1/workbench/home":
+            home_reads += 1  # 切回 A 的總覽、交代表單、返回或查核
+        if mode.startswith("401-") and home_reads == 3 and path == "/v1/workbench/home":
+            del stores.users["Bearer merchant"]
+            result = call(stores.target, method, path, token=token, **options)
+            assert result[0] == 401
+            return result
         result = call(stores.target, method, path, token=token, **options)
         if selecting and mode == "lost" and len(selections) == 1:
             assert result[0] == 200
             return 504, {}, {}
         return result
 
-    _run_client({"scenario": "store-switch", "mode": mode, "caseId": stores.db.case}, dispatch)
-    assert len(selections) == len(set(selections)) == {"success": 2, "expired": 3, "lost": 2, "revoked": 1}[mode]
+    _run_client({"scenario": "store-switch", "mode": mode, "caseId": stores.db.case,
+                 "proposal": dict(proposal(), case_id=stores.db.case)}, dispatch)
+    assert len(proposals) == (1 if mode in ("logout", "401-propose") else 0)
+    assert len(selections) == len(set(selections)) == {"expired": 3, "revoked": 1}.get(mode, 2)
     assert [scope.principal.tenant_id for scope in stores.selected] == ([] if mode == "revoked" else [OTHER, TENANT])
 
 
