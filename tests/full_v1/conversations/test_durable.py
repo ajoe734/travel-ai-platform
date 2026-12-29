@@ -232,7 +232,7 @@ def test_reply_intent_binds_resolved_subject_and_conversation(monkeypatch, misma
 
 
 def _reply_history(monkeypatch, stage, *, orphan=False):
-    """只替換 outbox 讀取、交易與供應商，從正式入口重播單一 attempt。"""
+    """只替換 outbox 讀寫、交易與供應商，從正式入口重播單一 attempt。"""
     from tests.full_v1.authorization.test_identity_link import NOW, TENANT, binding, ref
 
     request = {"reply_event_id": ref(20)["id"], "attempt_id": ref(21)["id"],
@@ -245,6 +245,7 @@ def _reply_history(monkeypatch, stage, *, orphan=False):
         recorded.update(vars(receipt))
     reconciled = dict(attempt_id=request["attempt_id"], **vars(receipt))
     prior = {"Started": started, "Recorded": recorded, "Reconciled": reconciled}[stage]
+    resolved = reconciled if stage == "Reconciled" else None
     calls = []
 
     def execute(sql, args):
@@ -252,9 +253,9 @@ def _reply_history(monkeypatch, stage, *, orphan=False):
             return _Result()
         assert args[0] == TENANT
         if "Conversation.DeliveryAttemptReconciled" in sql:
-            if stage != "Reconciled":
+            if resolved is None:
                 return _Result()
-            return _Result((json.dumps(reconciled), request["attempt_id"], request["correlation_id"]))
+            return _Result((json.dumps(resolved), request["attempt_id"], request["correlation_id"]))
         if "Conversation.DeliveryAttemptStarted" in sql:
             assert args == (TENANT, request["attempt_id"])
             return _Result((started,)) if stage == "Started" else _Result()
@@ -264,14 +265,27 @@ def _reply_history(monkeypatch, stage, *, orphan=False):
         return _Result(("CustomerReplyDelivery", request["reply_event_id"],
                         "Conversation.DeliveryAttemptRecorded", recorded))
 
+    def append(_conn, **event):
+        nonlocal resolved
+        assert resolved is None and event["event_type"] == "Conversation.DeliveryAttemptReconciled"
+        assert (event["tenant_id"], event["aggregate_id"]) == (TENANT, request["reply_event_id"])
+        assert event["causation_id"] == request["attempt_id"] == event["payload"]["attempt_id"]
+        assert event["correlation_id"] == request["correlation_id"]
+        resolved = event["payload"]
+
     conn = _Conn()
     conn.execute = execute
     monkeypatch.setattr(delivery, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(delivery.outbox_inbox_repository, "append_next_outbox_event", append)
 
-    def replay(**changes):
+    def replay(*, lookup_result=None, **changes):
+        def lookup():
+            calls.append("lookup")
+            return lookup_result
+
         return delivery.submit_customer_reply(
             conn, binding=binding(), **(request | changes), payload=payload, occurred_at=NOW,
-            submit=lambda: calls.append("submit"), reconcile_unknown=lambda: calls.append("lookup"),
+            submit=lambda: calls.append("submit"), reconcile_unknown=lookup,
         )
 
     return replay, prior, receipt, calls
@@ -321,6 +335,13 @@ def test_unknown_reply_replay_only_looks_up_the_original_attempt(monkeypatch, st
     assert calls == []
     assert replay() == delivery.DeliveryReceipt("UNKNOWN", None, None, receipt.occurred_at, receipt.received_at)
     assert calls == ["lookup"]
+    with pytest.raises(ValueError, match="unsupported delivery receipt status"):
+        replay(lookup_result=delivery.DeliveryReceipt("UNKNOWN", None, None, receipt.occurred_at, receipt.received_at))
+    assert calls == ["lookup", "lookup"]
+    assert replay(lookup_result=receipt) == receipt
+    assert calls == ["lookup"] * 3
+    assert replay() == receipt
+    assert calls == ["lookup"] * 3
 
 
 @pytest.mark.parametrize("stage", ["Recorded", "Reconciled"])
