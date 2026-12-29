@@ -1,0 +1,637 @@
+"""改善工作只在既有工作台主管決策流程處理。外部渠道和交易使用替身。"""
+from __future__ import annotations
+
+from contextlib import nullcontext
+from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+from db.repository import insight_repository, work_repository
+from services.application.http import AuthenticatedContext
+from services.authorization import canonical_json
+from services.authorization.canonical_json import payload_hash
+from services.authorization.errors import AuthorizationError
+from services.insights import workflow
+from services.insights.service import InsightService
+from services.workbench.errors import AuthorizationStaleError, DecisionNotPendingError
+from services.workbench.repository import PostgresWorkbenchRepository, WorkbenchAuthority
+from services.workbench.schema_validation import validate_work
+from tests.full_v1.application.test_http_entrypoint import ACTOR, NOW, TENANT, app, call, proposal
+from tests.full_v1.improvement.test_improvement_workflow import (
+    _mk_readback_evidence,
+    _run_aggregate_with_stub_repos,
+)
+from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+
+
+def _awaiting_review():
+    target = app()
+    _, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
+    path = f"/v1/workbench/works/{work['id']}"
+    assert call(target, "POST", path + "/input", body={"asset_waived": True})[0] == 200
+    status, card, _ = call(target, "POST", path + "/request-decision", body={"expires_at": "2026-12-21T02:00:00Z"})
+    assert status == 200
+    decision = card["decision"]
+    binding = dict(
+        expires_at=decision["expires_at"],
+        decision_id=decision["id"],
+        if_match_revision=decision["revision"],
+        if_match_payload_hash=decision["payload_hash"],
+    )
+    return target, path, card, binding
+
+
+def _make_managed_improvement_fixture():
+    target_app, _, original, binding = _awaiting_review()
+    service = target_app._workbench
+    repo = service._repo
+    wid, did = original["work"]["id"], binding["decision_id"]
+    work = repo._works[TENANT, wid]
+    work["work_type"] = "IMPROVEMENT"
+    decision = repo._decisions[TENANT, did]
+    decision["decision_type"] = "IMPROVEMENT_COMMERCIAL_DECISION"
+    target_ref = dict(tenant_id=TENANT, id=str(uuid4()))
+    version_id, account_id = str(uuid4()), str(uuid4())
+    display = decision["display_payload"]
+    item = dict(
+        display["manifest_items"][0],
+        item_id=f"publish:{version_id}:1",
+        account=account_id,
+        channel="OTA",
+        resource_ref=target_ref,
+        resource_revision=1,
+        purpose="CONTENT_UPDATE",
+    )
+    display.update(
+        target_type="SERVICE",
+        purpose="CONTENT_UPDATE",
+        target_id=target_ref,
+        target_revision=decision["target_revision"],
+        root_business_key="improvement:managed-test",
+        manifest_items=[item],
+    )
+    decision["payload_hash"] = binding["if_match_payload_hash"] = payload_hash(display)
+    context = replace(target_app._sessions.resolve("Bearer merchant"), session_id=str(uuid4()))
+    command = SimpleNamespace(role="OPERATOR", actor=ACTOR["actor_id"], tenant=TENANT, conn=None)
+    session = SimpleNamespace(command=lambda _: nullcontext(command))
+    service._store_session = lambda _: nullcontext((session, object()))
+    return target_app, service, repo, wid, did, work, decision, binding, context, command
+
+
+@pytest.mark.parametrize("selected,expected", [("approve", "RUNNING"), ("defer", "CANCELLED")])
+def test_improvement_uses_existing_workbench_confirmation(selected, expected):
+    (_, service, repo, wid, did, work, decision, binding, context, command) = (
+        _make_managed_improvement_fixture()
+    )
+
+    def refresh(ctx=context, actor=ACTOR):
+        return service.request_decision_with_nonce(
+            TENANT, wid, NOW, binding["expires_at"], actor=actor, binding=binding, context=ctx
+        )
+
+    # OPERATOR and missing/untrusted contexts cannot read decision_card or re-issue nonce.
+    assert "decision_card" not in service.get_work_status(TENANT, wid, context=context)
+    assert "can_review_improvement" not in service.get_work_status(TENANT, wid, context=context)
+    with pytest.raises(PermissionError):
+        refresh()
+    with pytest.raises(PermissionError):
+        refresh(ctx=None)
+
+    command.role = "MANAGER"
+    bad_contexts = [
+        replace(context, expires_at="2026-12-19T00:00:00Z"),
+        replace(context, capabilities=frozenset({"workbench:read", "workbench:write", "journeys:offline"})),
+        replace(context, capabilities=frozenset({"workbench:read"})),
+        replace(context, tenant_id=str(uuid4())),
+        replace(context, session_id=None),
+    ]
+    for bad_ctx in bad_contexts:
+        if bad_ctx.tenant_id != TENANT:
+            with pytest.raises(PermissionError):
+                service.get_work_status(TENANT, wid, context=bad_ctx)
+        else:
+            assert "decision_card" not in service.get_work_status(TENANT, wid, context=bad_ctx)
+        with pytest.raises(PermissionError):
+            refresh(ctx=bad_ctx)
+    with pytest.raises(PermissionError):
+        refresh(actor={"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())})
+
+    # Authorized MANAGER sees decision card (both normal and read_trace paths).
+    status = service.get_work_status(TENANT, wid, context=context)
+    assert status["can_review_improvement"] and status["decision_card"]["decision_id"] == did
+    trace_status = service.get_work_status(
+        TENANT, wid, context=context,
+        read_trace=lambda _ctx, w: {"work_id": w, "tenant_id": TENANT, "work_status": "WAITING_DECISION"},
+    )
+    assert trace_status["can_review_improvement"] and trace_status["decision_card"]["decision_id"] == did
+
+    # read_trace denial must not leak decision card.
+    with pytest.raises(PermissionError):
+        service.get_work_status(
+            TENANT, wid, context=context,
+            read_trace=lambda _ctx, _w: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+
+    # OPERATOR with read_trace authorized still does not get decision_card.
+    command.role = "OPERATOR"
+    op_trace = service.get_work_status(
+        TENANT, wid, context=context,
+        read_trace=lambda _ctx, w: {"work_id": w, "tenant_id": TENANT, "work_status": "WAITING_DECISION"},
+    )
+    assert "decision_card" not in op_trace and "can_review_improvement" not in op_trace
+    command.role = "MANAGER"
+
+    # Cross-paired decision_type rejected.
+    decision["decision_type"] = "SERVICE_REVISION_APPROVAL"
+    with pytest.raises(AuthorizationStaleError):
+        refresh()
+    decision["decision_type"] = "IMPROVEMENT_COMMERCIAL_DECISION"
+
+    _, _, nonce = refresh()
+
+    def submit(**overrides):
+        kwargs = dict(
+            approved_by=ACTOR,
+            verified_actor_ref="login",
+            nonce_id=nonce,
+            idempotency_key="decision",
+            context=context,
+        )
+        kwargs.update(overrides)
+        return service.submit_decision(
+            TENANT, did, NOW, selected,
+            binding["if_match_revision"], binding["if_match_payload_hash"],
+            **kwargs,
+        )
+
+    # Missing trusted nonce / idempotency_key / verified_actor_ref (on approve) rejected.
+    with pytest.raises(AuthorizationError):
+        submit(nonce_id=None)
+    with pytest.raises(AuthorizationError):
+        submit(idempotency_key=None)
+    if selected == "approve":
+        with pytest.raises(AuthorizationError):
+            submit(verified_actor_ref=None)
+
+    # OPERATOR and invalid contexts rejected with zero task creation.
+    command.role = "OPERATOR"
+    with pytest.raises(PermissionError):
+        submit()
+    assert not repo.list_tasks_for_work(TENANT, wid)
+    command.role = "MANAGER"
+    with pytest.raises(PermissionError):
+        submit(context=None)
+    with pytest.raises(PermissionError):
+        submit(approved_by={"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())})
+    assert not repo.list_tasks_for_work(TENANT, wid)
+
+    # Valid MANAGER submission executes or cancels.
+    result = submit()
+    assert result["status"] == expected
+    tasks = repo.list_tasks_for_work(TENANT, wid)
+    assert len(tasks) == (2 if selected == "approve" else 0)
+    if selected == "approve":
+        group = next(t for t in tasks if t["kind"] == "GROUP")
+        child = next(t for t in tasks if t["kind"] == "ACTION")
+        assert group["business_key"] == "improvement:managed-test"
+        assert child["business_key"] == f"improvement:managed-test:{child['postcondition']['item_id']}"
+        assert child["request_snapshot"] == group["request_snapshot"]["manifest_items"][0]
+
+    # Replay fails closed with no duplicate tasks.
+    with pytest.raises(DecisionNotPendingError):
+        submit()
+    assert len(repo.list_tasks_for_work(TENANT, wid)) == (2 if selected == "approve" else 0)
+
+
+@pytest.mark.parametrize("mutation", [
+    "non_publication_op",
+    "non_content_purpose",
+    "non_service_target",
+    "bad_options",
+    "empty_manifest",
+    "missing_channel",
+    "missing_account",
+    "cross_tenant_resource",
+    "unsorted_items",
+    "duplicate_items",
+])
+def test_general_improvement_not_treated_as_managed_publication(mutation):
+    (_, service, repo, wid, did, _work, decision, binding, context, command) = (
+        _make_managed_improvement_fixture()
+    )
+    command.role = "MANAGER"
+    display = decision["display_payload"]
+    item = dict(display["manifest_items"][0])
+
+    if mutation == "non_publication_op":
+        display["operation"] = "booking.update"
+        item["operation"] = "booking.update"
+        display["manifest_items"] = [item]
+    elif mutation == "non_content_purpose":
+        display["purpose"] = "DISCOUNT"
+        item["purpose"] = "DISCOUNT"
+        display["manifest_items"] = [item]
+    elif mutation == "non_service_target":
+        display["target_type"] = "ORDER"
+    elif mutation == "bad_options":
+        decision["options"] = [
+            {"option_id": "approve_improvement", "description": "approve"},
+            {"option_id": "defer_improvement", "description": "defer"},
+        ]
+    elif mutation == "empty_manifest":
+        display["manifest_items"] = []
+    elif mutation == "missing_channel":
+        item.pop("channel")
+        display["manifest_items"] = [item]
+    elif mutation == "missing_account":
+        item.pop("account")
+        display["manifest_items"] = [item]
+    elif mutation == "cross_tenant_resource":
+        item["resource_ref"] = {"tenant_id": str(uuid4()), "id": item["resource_ref"]["id"]}
+        display["manifest_items"] = [item]
+    elif mutation == "unsorted_items":
+        display["manifest_items"] = [
+            dict(item, item_id="publish:ffffffff-ffff-4fff-8fff-ffffffffffff:2"),
+            dict(item, item_id="publish:00000000-0000-4000-8000-000000000001:1"),
+        ]
+    elif mutation == "duplicate_items":
+        display["manifest_items"] = [dict(item), dict(item)]
+
+    decision["payload_hash"] = binding["if_match_payload_hash"] = payload_hash(display)
+
+    status = service.get_work_status(TENANT, wid, context=context)
+    assert "decision_card" not in status and "can_review_improvement" not in status
+    with pytest.raises(AuthorizationStaleError):
+        service.request_decision_with_nonce(
+            TENANT, wid, NOW, binding["expires_at"], actor=ACTOR, binding=binding, context=context
+        )
+    with pytest.raises(AuthorizationStaleError):
+        service.submit_decision(
+            TENANT, did, NOW, "approve",
+            binding["if_match_revision"], binding["if_match_payload_hash"],
+            approved_by=ACTOR, verified_actor_ref="login", nonce_id="n1", idempotency_key="k1", context=context,
+        )
+    assert not repo.list_tasks_for_work(TENANT, wid)
+
+
+@pytest.mark.parametrize("policy", (False, True))
+def test_review_requires_a_live_service_account_and_matching_original_proposal(policy):
+    work, case, decision, service_id, account, version = (str(uuid4()) for _ in range(6))
+    if policy:
+        decision = None
+    principal = dict(actor_kind="AI_AGENT", actor_id=str(uuid4()))
+    target = dict(tenant_id=TENANT, id=service_id)
+    item = dict(
+        item_id=f"publish:{version}:8", account=account, channel="OTA",
+        resource_ref=target, resource_revision=4,
+    )
+    original = dict(description="集合處"), dict(estimate="待查"), dict(guide="共享")
+    root = "improvement:original"
+    payload = dict(
+        root_business_key=root, work_revision=3, owner_revision=5, manifest_items=[item],
+        content_diff=original[0], cost_impact=original[1], shared_resource_impact=original[2],
+        target_id=target, target_revision=4,
+    )
+    conn = Mock()
+    access, source, revision, retained, digest = 8, original, 4, True, payload_hash(payload)
+    active_store = TENANT
+    has_group_task = True
+    work_status = "RUNNING"
+    work_rev = 3
+
+    def query(sql, params=()):
+        if "SELECT work_type, case_id::text, principal, revision, status FROM work" in sql:
+            return _FakeResult(("IMPROVEMENT", case, principal, work_rev, work_status))
+        if "SELECT t.request_snapshot" in sql:
+            assert params == (TENANT, work, root)
+            return _FakeResult((payload, digest, case, principal, work_rev, decision, retained) if has_group_task else None)
+        if "SELECT id::text, display_payload" in sql:
+            return _FakeResult((decision, payload) if decision else None)
+        if "FROM idempotency_key_record" in sql:
+            assert params == (TENANT, root, decision, case, work)
+            return _FakeResult(source)
+        if "SELECT id::text,CASE environment" in sql:
+            return _FakeResult((active_store, "MOCK"))
+        assert "FROM service_version" in sql and params == (account, "OTA", case, TENANT, version, "MOCK")
+        return _FakeResult((service_id, revision, access, principal, 5) if access else None)
+
+    conn.execute.side_effect = query
+
+    def review():
+        PostgresWorkbenchRepository._review_improvement(conn, TENANT, work, 3, decision, payload, case, principal)
+
+    review()
+    authority = WorkbenchAuthority(conn, TENANT)
+    assert authority.current(TENANT, work, root) == payload
+    assert authority.current(str(uuid4()), work, root) == {}
+
+    # Pre-task approval / authorization issuance path for WAITING_DECISION (rev 2 -> expected 3) & RUNNING (rev 3).
+    if not policy:
+        has_group_task = False
+        work_status, work_rev = "WAITING_DECISION", 2
+        assert authority.current(TENANT, work, root) == payload
+        work_status, work_rev = "RUNNING", 3
+        assert authority.current(TENANT, work, root) == payload
+        has_group_task = True
+
+    retained = False
+    assert authority.current(TENANT, work, root) == {}
+    retained, digest = True, "changed"
+    assert authority.current(TENANT, work, root) == {}
+    digest = payload_hash(payload)
+
+    for source, revision, access in ((None, 4, 8), (original, 4, None), (original, 4, 9), (original, 5, 8)):
+        with pytest.raises(AuthorizationStaleError):
+            review()
+        assert authority.current(TENANT, work, root) == {}
+
+    source, revision, access = original, 4, 8
+    active_store = str(uuid4())
+    with pytest.raises(PermissionError):
+        review()
+    assert authority.current(TENANT, work, root) == {}
+
+
+def test_pg_review_digest_enforces_pair_role_and_expiry(monkeypatch):
+    tenant, wid, did, case, service_id, account, version = (str(uuid4()) for _ in range(7))
+    manager_id = str(uuid4())
+    manager = {"actor_kind": "EMPLOYEE", "actor_id": manager_id}
+    principal = {"actor_kind": "AI_AGENT", "actor_id": str(uuid4())}
+    target = {"tenant_id": tenant, "id": service_id}
+    item = {
+        "item_id": f"publish:{version}:3", "account": account, "channel": "OTA",
+        "resource_ref": target, "resource_revision": 2,
+    }
+    original = ({"description": "A"}, {"labor": "1"}, {"desk": "shared"})
+    payload = {
+        "root_business_key": "improvement:digest-test",
+        "work_revision": 3,
+        "owner_revision": 4,
+        "manifest_items": [item],
+        "content_diff": original[0],
+        "cost_impact": original[1],
+        "shared_resource_impact": original[2],
+        "target_id": target,
+        "target_revision": 2,
+    }
+    digest = payload_hash(payload)
+    state = {"role": "MANAGER", "work_type": "IMPROVEMENT", "decision_type": "IMPROVEMENT_COMMERCIAL_DECISION", "unexpired": True, "launched": original}
+
+    def query(sql, params=()):
+        if "store_membership" in sql:
+            return _FakeResult((state["role"],) if state["role"] else None)
+        if "FROM work w JOIN decision_request d" in sql:
+            allowed = (state["work_type"], state["decision_type"]) in {
+                ("SERVICE_REVISION", "SERVICE_REVISION_APPROVAL"),
+                ("IMPROVEMENT", "IMPROVEMENT_COMMERCIAL_DECISION"),
+            }
+            if not allowed:
+                return _FakeResult(None)
+            return _FakeResult((2, {"decision_ref": {"tenant_id": tenant, "id": did}}, 1, "PENDING", digest, state["unexpired"], state["work_type"], payload, case, principal))
+        if "FROM idempotency_key_record" in sql:
+            return _FakeResult(state["launched"])
+        if "SELECT id::text,CASE environment" in sql:
+            return _FakeResult((tenant, "MOCK"))
+        if "FROM service_version" in sql:
+            return _FakeResult((service_id, 2, 3, principal, 4))
+        raise AssertionError(sql)
+
+    conn = Mock()
+    conn.execute.side_effect = query
+    monkeypatch.setattr(work_repository, "check_work_fence", lambda *a, **kw: None)
+    repo = PostgresWorkbenchRepository(lambda: None, actor_id=manager_id)
+
+    # MANAGER + valid managed improvement succeeds.
+    assert repo._review_digest(conn, tenant, wid, 2, did, 1, manager) == digest
+
+    # OPERATOR cannot review IMPROVEMENT.
+    state["role"] = "OPERATOR"
+    with pytest.raises(PermissionError):
+        repo._review_digest(conn, tenant, wid, 2, did, 1, manager)
+
+    # OPERATOR CAN still review SERVICE_REVISION.
+    state["work_type"], state["decision_type"] = "SERVICE_REVISION", "SERVICE_REVISION_APPROVAL"
+    assert repo._review_digest(conn, tenant, wid, 2, did, 1, manager) == digest
+
+    # Cross-paired types rejected.
+    state["work_type"], state["decision_type"] = "IMPROVEMENT", "SERVICE_REVISION_APPROVAL"
+    state["role"] = "MANAGER"
+    with pytest.raises(AuthorizationStaleError):
+        repo._review_digest(conn, tenant, wid, 2, did, 1, manager)
+
+    # Expired or unmanaged/missing launch record rejected.
+    state["work_type"], state["decision_type"] = "IMPROVEMENT", "IMPROVEMENT_COMMERCIAL_DECISION"
+    state["unexpired"] = False
+    with pytest.raises(AuthorizationStaleError):
+        repo._review_digest(conn, tenant, wid, 2, did, 1, manager)
+    state["unexpired"], state["launched"] = True, None
+    with pytest.raises(AuthorizationStaleError):
+        repo._review_digest(conn, tenant, wid, 2, did, 1, manager)
+
+
+@pytest.mark.parametrize("selected,expected", [("approve", "RUNNING"), ("defer", "CANCELLED")])
+def test_service_revision_regression_and_pair_isolation(selected, expected):
+    _, service, repo, wid, did, _work, decision, binding, context, command = _make_managed_improvement_fixture()
+    # Restore as SERVICE_REVISION pair.
+    work = repo._works[TENANT, wid]
+    work["work_type"] = "SERVICE_REVISION"
+    decision["decision_type"] = "SERVICE_REVISION_APPROVAL"
+    display = decision["display_payload"]
+    display["target_type"] = "SERVICE_VERSION"
+    display["purpose"] = "SERVICE_REVISION_PUBLICATION"
+    display["target_id"] = decision["work_id"]
+    decision["payload_hash"] = binding["if_match_payload_hash"] = payload_hash(display)
+
+    # Cross-pair rejection: SERVICE_REVISION must not accept IMPROVEMENT_COMMERCIAL_DECISION.
+    decision["decision_type"] = "IMPROVEMENT_COMMERCIAL_DECISION"
+    assert "decision_card" not in service.get_work_status(TENANT, wid, context=context)
+    with pytest.raises(AuthorizationStaleError):
+        service.submit_decision(
+            TENANT, did, NOW, selected,
+            binding["if_match_revision"], binding["if_match_payload_hash"],
+            approved_by=ACTOR, nonce_id="n1", context=context,
+        )
+    decision["decision_type"] = "SERVICE_REVISION_APPROVAL"
+
+    # OPERATOR still works for SERVICE_REVISION.
+    command.role = "OPERATOR"
+    assert service.get_work_status(TENANT, wid, context=context)["decision_card"]["decision_id"] == did
+    _, _, nonce = service.request_decision_with_nonce(
+        TENANT, wid, NOW, binding["expires_at"], actor=ACTOR, binding=binding, context=context
+    )
+    out = service.submit_decision(
+        TENANT, did, NOW, selected,
+        binding["if_match_revision"], binding["if_match_payload_hash"],
+        approved_by=ACTOR, verified_actor_ref="login", nonce_id=nonce, idempotency_key="sr-1", context=context,
+    )
+    assert out["status"] == expected
+
+
+def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypatch):
+    target_app, _, _, _ = _awaiting_review()
+    service = target_app._workbench
+    repo = service._repo
+    case_id = str(uuid4())
+    service_id = str(uuid4())
+    ver_a, ver_b = sorted((str(uuid4()), str(uuid4())))
+    account_id = str(uuid4())
+    ai_principal = {"actor_kind": "AI_AGENT", "actor_id": str(uuid4())}
+    expiry = "2026-12-21T02:00:00+00:00"
+    created_works: dict[str, dict] = {}
+    created_decisions: dict[str, dict] = {}
+
+    class _StubConn:
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql, params=()):
+            if "SELECT owner_revision FROM case_record" in sql:
+                return _FakeResult((5,))
+            raise AssertionError(sql)
+
+    class _StubAuthSvc:
+        def create_decision(self, **kw):
+            did = str(uuid4())
+            dec = {
+                "tenant_id": kw["tenant_id"],
+                "id": did,
+                "work_id": kw["work_id"],
+                "decision_type": kw["decision_type"],
+                "revision": 1,
+                "status": "PENDING",
+                "options": kw["options"],
+                "display_payload": kw["display_payload"],
+                "payload_hash": canonical_json.payload_hash(kw["display_payload"]),
+                "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
+                "target_revision": kw["target_revision"],
+                "expires_at": kw["expires_at"],
+                "requested_role": kw["requested_role"],
+                "created_at": kw["created_at"],
+            }
+            created_decisions[did] = dec
+            return dec, "init-nonce"
+
+    def _mk_work(_conn, **kw):
+        w = {
+            "tenant_id": kw["tenant_id"], "id": kw["work_id"], "case_id": kw["case_id"],
+            "work_type": kw["work_type"], "objective": kw["objective"],
+            "completion_contract_version": kw["completion_contract_version"],
+            "completion_conditions": kw["completion_conditions"],
+            "principal": kw["principal"], "status": kw["status"],
+            "revision": 1, "created_at": NOW, "updated_at": NOW,
+        }
+        created_works[w["id"]] = w
+        return dict(w)
+
+    def _upd_work(_conn, *, tenant_id, work_id, expected_revision, new_status, waiting_decision=None, **kw):
+        w = created_works[work_id]
+        assert w["revision"] == expected_revision
+        w["status"] = new_status
+        w["revision"] += 1
+        if waiting_decision is not None:
+            w["waiting_decision"] = waiting_decision
+        return dict(w)
+
+    monkeypatch.setattr(insight_repository, "lock_launch_idempotency", lambda *a, **kw: None)
+    monkeypatch.setattr(insight_repository, "record_launch_idempotency", lambda *a, **kw: None)
+    monkeypatch.setattr(insight_repository, "verify_proposal_evidence_refs", lambda *a, **kw: None)
+    monkeypatch.setattr(work_repository, "create_work", _mk_work)
+    monkeypatch.setattr(work_repository, "create_work_plan", lambda *a, **kw: None)
+    monkeypatch.setattr(work_repository, "create_work_context", lambda *a, **kw: None)
+    monkeypatch.setattr(work_repository, "update_work_status", _upd_work)
+    monkeypatch.setattr(work_repository, "append_work_event", lambda *a, **kw: 1)
+
+    ins = InsightService()
+    monkeypatch.setattr(
+        ins, "propose_change",
+        lambda _conn, **kw: {
+            "id": str(uuid4()), "revision": 1, "work_id": kw["work_id"],
+            "content_diff": kw["content_diff"], "cost_impact": kw["cost_impact"],
+            "shared_resource_impact": kw["shared_resource_impact"],
+        },
+    )
+    target_ref = {"tenant_id": TENANT, "id": service_id}
+    item_a = {
+        "item_id": f"publish:{ver_a}:1", "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE", "account": account_id, "channel": "DIRECT",
+        "resource_ref": target_ref, "resource_revision": 1, "expires_at": expiry,
+    }
+    item_b = {
+        "item_id": f"publish:{ver_b}:1", "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE", "account": account_id, "channel": "OTA",
+        "resource_ref": target_ref, "resource_revision": 1, "expires_at": expiry,
+    }
+    launched = workflow.launch_improvement_work(
+        _StubConn(), tenant_id=TENANT, case_id=case_id,
+        business_key="improvement:two-item-wb", objective="雙渠道集合處說明更新",
+        insight_id=None, evidence_refs=[{"ref": "insight:1"}], hypothesis_refs=[],
+        content_diff={"description": "北門集合"}, cost_impact={"labor": "5"},
+        shared_resource_impact={"desk": "shared"}, required_material=[],
+        principal=ai_principal, operation="publication.update", purpose="CONTENT_UPDATE",
+        data_purpose="channel_update", target_type="SERVICE", target_id=target_ref,
+        target_revision=1, service_or_policy_version="content-v1",
+        manifest_items=[item_a, item_b], expires_at=expiry, now=NOW,
+        customer_impact="說明集合處", commercial_commitment_change=True,
+        publication_batch=True, authorization_service=_StubAuthSvc(),
+        decision_options=[{"option_id": "approve", "description": "核准"}, {"option_id": "defer", "description": "暫不採用"}],
+        service=ins,
+    )
+    w, dec = launched["work"], launched["decision"]
+    wid, did = w["id"], dec["id"]
+    repo._works[TENANT, wid] = {**w, "case_id": {"tenant_id": TENANT, "id": case_id}, "execution_task_refs": []}
+    repo._decisions[TENANT, did] = dec
+
+    context = replace(target_app._sessions.resolve("Bearer merchant"), session_id=str(uuid4()))
+    cmd = SimpleNamespace(role="MANAGER", actor=ACTOR["actor_id"], tenant=TENANT, conn=None)
+    service._store_session = lambda _: nullcontext((SimpleNamespace(command=lambda _: nullcontext(cmd)), object()))
+
+    binding = {"decision_id": did, "if_match_revision": dec["revision"], "if_match_payload_hash": dec["payload_hash"]}
+    _, _, nonce = service.request_decision_with_nonce(TENANT, wid, NOW, expiry, actor=ACTOR, binding=binding, context=context)
+    running = service.submit_decision(
+        TENANT, did, NOW, "approve", dec["revision"], dec["payload_hash"],
+        approved_by=ACTOR, verified_actor_ref="login", nonce_id=nonce, idempotency_key="multi-wb-1", context=context,
+    )
+    assert running["status"] == "RUNNING" and running["revision"] == 3
+    validate_work(running)
+    tasks = repo.list_tasks_for_work(TENANT, wid)
+    actions = [t for t in tasks if t["kind"] == "ACTION"]
+    assert len(actions) == 2
+    by_item = {t["postcondition"]["item_id"]: t for t in actions}
+    assert by_item[item_a["item_id"]]["business_key"] == f"improvement:two-item-wb:{item_a['item_id']}"
+    assert by_item[item_b["item_id"]]["business_key"] == f"improvement:two-item-wb:{item_b['item_id']}"
+
+    # Aggregate: DONE+NEW preserves RUNNING rev 3; DONE+FAILED -> PARTIAL without borrowing proof; both DONE -> COMPLETED.
+    ev_a_id, ev_b_id = str(uuid4()), str(uuid4())
+    ev_a = _mk_readback_evidence(ev_a_id, by_item[item_a["item_id"]]["id"], account_id, "ext-a", NOW)
+    ev_b = _mk_readback_evidence(ev_b_id, by_item[item_b["item_id"]]["id"], account_id, "ext-b", NOW)
+
+    t_list = deepcopy(tasks)
+    next(t for t in t_list if t["id"] == by_item[item_a["item_id"]]["id"])["status"] = "DONE"
+    work_holder = {"work": deepcopy(running)}
+    still_run = _run_aggregate_with_stub_repos(
+        tenant_id=TENANT, case_id=case_id, work_state=work_holder, tasks_state=t_list, evidence_state=[ev_a], now=NOW,
+    )
+    assert still_run["status"] == "RUNNING" and still_run["revision"] == 3
+
+    p_tasks = deepcopy(t_list)
+    next(t for t in p_tasks if t["id"] == by_item[item_b["item_id"]]["id"])["status"] = "FAILED"
+    partial = _run_aggregate_with_stub_repos(
+        tenant_id=TENANT, case_id=case_id, work_state={"work": deepcopy(running)}, tasks_state=p_tasks, evidence_state=[ev_a], now=NOW,
+    )
+    assert partial["status"] == "PARTIAL"
+    assert partial["completion_conditions"] == [
+        {"condition_id": f"item:{item_a['item_id']}", "description": f"分項 {item_a['item_id']} 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_a_id},
+        {"condition_id": f"item:{item_b['item_id']}", "description": f"分項 {item_b['item_id']} 具有已驗證的執行證據", "satisfied": False},
+    ]
+
+    next(t for t in t_list if t["id"] == by_item[item_b["item_id"]]["id"])["status"] = "DONE"
+    done = _run_aggregate_with_stub_repos(
+        tenant_id=TENANT, case_id=case_id, work_state=work_holder, tasks_state=t_list, evidence_state=[ev_a, ev_b], now=NOW,
+    )
+    assert done["status"] == "COMPLETED"
+    assert {c["evidence_ref"] for c in done["completion_conditions"]} == {ev_a_id, ev_b_id}

@@ -79,6 +79,66 @@ def _missing_fields(draft: dict | None) -> list[str]:
     return []
 
 
+_PUBLICATION_DECISIONS = {
+    "SERVICE_REVISION": "SERVICE_REVISION_APPROVAL",
+    "IMPROVEMENT": "IMPROVEMENT_COMMERCIAL_DECISION",
+}
+
+
+def _publication_channel(work: dict, task: dict) -> str:
+    snapshot = task["request_snapshot"]
+    # 既有政策只涵蓋單一渠道時，根任務本身即 ACTION，來源仍是完整授權清單。
+    items = snapshot.get("manifest_items") or []
+    if work["work_type"] == "IMPROVEMENT" and len(items) == 1:
+        return items[0]["channel"]
+    return snapshot["channel"]
+
+
+def _managed_improvement(decision: dict) -> bool:
+    payload = decision.get("display_payload") or {}
+    tenant_id = decision.get("tenant_id")
+    target_id = payload.get("target_id")
+    items = payload.get("manifest_items")
+    if not (
+        payload.get("target_type") == "SERVICE"
+        and isinstance(target_id, dict)
+        and target_id.get("tenant_id") == tenant_id
+        and isinstance(target_id.get("id"), str)
+        and target_id["id"].strip()
+        and payload.get("operation") == "publication.update"
+        and payload.get("purpose") == "CONTENT_UPDATE"
+        and payload.get("approval_option_id") == "approve"
+        and payload.get("required_consent_refs") == []
+        and [x.get("option_id") for x in decision.get("options") or ()] == ["approve", "defer"]
+        and isinstance(items, list)
+        and bool(items)
+    ):
+        return False
+    item_ids: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return False
+        item_id = item.get("item_id")
+        channel = item.get("channel")
+        account = item.get("account")
+        res_ref = item.get("resource_ref")
+        res_rev = item.get("resource_revision")
+        if not (
+            isinstance(item_id, str) and item_id.strip()
+            and isinstance(channel, str) and channel.strip()
+            and isinstance(account, str) and account.strip()
+            and item.get("operation") == "publication.update"
+            and item.get("purpose") == "CONTENT_UPDATE"
+            and isinstance(res_ref, dict)
+            and res_ref.get("tenant_id") == tenant_id
+            and isinstance(res_ref.get("id"), str) and res_ref["id"].strip()
+            and type(res_rev) is int and res_rev >= 1
+        ):
+            return False
+        item_ids.append(item_id)
+    return item_ids == sorted(set(item_ids))
+
+
 class WorkbenchService:
     def __init__(
         self,
@@ -231,6 +291,7 @@ class WorkbenchService:
         *,
         actor: dict | None = None,
         binding: dict | None = None,
+        context=None,
     ) -> tuple[dict, dict, str | None]:
         if actor is not None and (actor.get("actor_kind") != "EMPLOYEE" or not actor.get("actor_id")):
             raise PermissionError
@@ -245,13 +306,16 @@ class WorkbenchService:
                 raise PermissionError
             work = self._require_work(tenant_id, work_id)
             ref = (work.get("waiting_decision") or {}).get("decision_ref")
-            if (work["tenant_id"] != tenant_id or work["id"] != work_id
-                    or work["status"] != "WAITING_DECISION" or work["work_type"] != "SERVICE_REVISION"
-                    or ref != _ref(tenant_id, binding.get("decision_id"))):
+            decision_id = binding.get("decision_id")
+            if (not isinstance(decision_id, str) or not decision_id
+                    or work["tenant_id"] != tenant_id or work["id"] != work_id
+                    or work["status"] != "WAITING_DECISION" or work["work_type"] not in _PUBLICATION_DECISIONS
+                    or ref != _ref(tenant_id, decision_id)):
                 raise AuthorizationStaleError("工作已不再等待這份決定")
-            decision = self._pending_service_decision(
+            decision = self._pending_publication_decision(
                 tenant_id, ref["id"], now, binding.get("if_match_revision"), binding.get("if_match_payload_hash")
             )
+            self._check_review(work, decision, context, actor, now=now)
             if (decision["work_id"] != _ref(tenant_id, work_id)
                     or _parse_timestamp(decision["expires_at"]) != expiry):
                 raise AuthorizationStaleError("工作或期限已變更")
@@ -368,18 +432,67 @@ class WorkbenchService:
         schema_validation.validate_decision_request(created_decision)
         return updated_work, created_decision, nonce_id
 
-    def _pending_service_decision(self, tenant_id, decision_id, now, revision, digest):
+    def _can_review_improvement(self, work: dict, context, *, now: str | None = None) -> bool:
+        store_session = self._store_session or getattr(self._store, "session", None)
+        if (context is None or not store_session or context.subject_kind != "MERCHANT_USER"
+                or context.tenant_id != work["tenant_id"] or not context.session_id
+                or "journeys:offline" in context.capabilities
+                or (context.actor or {}).get("actor_kind") != "EMPLOYEE"
+                or not (context.actor or {}).get("actor_id")
+                or not {"workbench:read", "workbench:write"} <= context.capabilities):
+            return False
+        if context.expires_at is not None and now is not None:
+            try:
+                if _time(context.expires_at) <= _parse_timestamp(now):
+                    return False
+            except (AttributeError, TypeError, ValueError):
+                return False
+        try:
+            with store_session(context) as (session, scope), session.command(scope) as command:
+                if (command.role != "MANAGER"
+                        or command.actor != context.actor["actor_id"]
+                        or getattr(command, "tenant", context.tenant_id) != work["tenant_id"]):
+                    return False
+                conn = getattr(command, "conn", None)
+                if context.expires_at is not None:
+                    if conn is None and now is None:
+                        return False
+                    if conn is not None:
+                        try:
+                            if _time(context.expires_at) <= conn.execute("SELECT clock_timestamp()").fetchone()[0]:
+                                return False
+                        except (AttributeError, TypeError, ValueError):
+                            return False
+                return True
+        except PermissionError:
+            return False
+
+    def _check_review(self, work: dict, decision: dict, context, actor: dict | None, *, now: str | None = None) -> None:
+        if (decision["decision_type"] != _PUBLICATION_DECISIONS.get(work["work_type"])
+                or decision["work_id"] != _ref(work["tenant_id"], work["id"])):
+            raise AuthorizationStaleError("決定不適用此工作")
+        if work["work_type"] == "IMPROVEMENT" and (
+                not self._can_review_improvement(work, context, now=now) or actor != context.actor):
+            raise PermissionError
+
+    def _pending_publication_decision(self, tenant_id, decision_id, now, revision, digest):
         decision = self._repo.get_decision(tenant_id, decision_id)
         if decision is None:
             raise WorkNotFoundError(f"no decision {decision_id}")
         if decision["status"] != "PENDING" or _parse_timestamp(now) >= _parse_timestamp(decision["expires_at"]):
             raise DecisionNotPendingError("這份決定已過期或處理完畢")
         payload = decision.get("display_payload") or {}
+        kind = decision["decision_type"]
+        if kind == "IMPROVEMENT_COMMERCIAL_DECISION":
+            if not _managed_improvement(decision):
+                raise AuthorizationStaleError("此改善決定不屬於受管的服務內容更新")
+        elif kind != "SERVICE_REVISION_APPROVAL" or payload.get("target_id") != decision["work_id"]:
+            raise AuthorizationStaleError("此決定不適用工作台發布")
         if (type(revision) is not int or revision != decision["revision"] or digest != decision["payload_hash"]
                 or decision["tenant_id"] != tenant_id or decision["id"] != decision_id
-                or decision["decision_type"] != "SERVICE_REVISION_APPROVAL" or decision["requested_role"] != "EMPLOYEE"
+                or decision["requested_role"] != "EMPLOYEE"
                 or decision["work_id"].get("tenant_id") != tenant_id or payload.get("work_id") != decision["work_id"]
-                or payload.get("tenant_id") != tenant_id or payload.get("target_id") != decision["work_id"]
+                or payload.get("tenant_id") != tenant_id
                 or payload.get("target_revision") != decision["target_revision"]
                 or not payload.get("expires_at")
                 or _parse_timestamp(payload["expires_at"]) != _parse_timestamp(decision["expires_at"])
@@ -401,12 +514,13 @@ class WorkbenchService:
         verified_actor_ref: str | None = None,
         nonce_id: str | None = None,
         idempotency_key: str | None = None,
+        context=None,
     ) -> dict:
         if (approved_by is not None or nonce_id is not None) and (
                 not nonce_id or not approved_by
                 or approved_by.get("actor_kind") != "EMPLOYEE" or not approved_by.get("actor_id")):
             raise unverified_approval_rejected("請由已登入的商家員工重新核對決定")
-        decision = self._pending_service_decision(
+        decision = self._pending_publication_decision(
             tenant_id, decision_id, now, if_match_revision, if_match_payload_hash
         )
         option_ids = {option["option_id"] for option in decision["options"]}
@@ -414,9 +528,14 @@ class WorkbenchService:
             raise DecisionOptionUnknownError(selected_option_id)
 
         work = self._require_work(tenant_id, decision["work_id"]["id"])
-        if (work["status"] != "WAITING_DECISION" or work["work_type"] != "SERVICE_REVISION"
+        if (work["status"] != "WAITING_DECISION" or work["work_type"] not in _PUBLICATION_DECISIONS
                 or (work.get("waiting_decision") or {}).get("decision_ref") != _ref(tenant_id, decision_id)):
             raise WorkPhaseMismatchError(f"Work is {work['status']}, not WAITING_DECISION")
+        self._check_review(work, decision, context, approved_by, now=now)
+        if work["work_type"] == "IMPROVEMENT" and (
+                not nonce_id or not idempotency_key
+                or (selected_option_id == "approve" and not verified_actor_ref)):
+            raise unverified_approval_rejected("改善核准須經本人確認並指定原操作識別")
 
         now_iso = _utc_iso(now)
         if selected_option_id == "approve":
@@ -443,6 +562,7 @@ class WorkbenchService:
             }
             schema_validation.validate_execution_task(group_task)
 
+            is_improvement = work["work_type"] == "IMPROVEMENT"
             child_tasks = []
             for item in display_payload["manifest_items"]:
                 channel = item["channel"]
@@ -450,6 +570,11 @@ class WorkbenchService:
                     "channel_live_with_evidence": True,
                     "channel": channel,
                 }
+                if is_improvement:
+                    child_postcondition["item_id"] = item["item_id"]
+                    child_business_key = f"{root_business_key}:{item['item_id']}"
+                else:
+                    child_business_key = f"publication.update:{work['id']}:{channel.lower()}"
                 if item.get("listing_id") is not None:
                     child_postcondition["listing_id"] = item["listing_id"]
                 child = {
@@ -459,7 +584,7 @@ class WorkbenchService:
                     "kind": "ACTION",
                     "parent_task_id": _ref(tenant_id, group_task_id),
                     "operation": item["operation"],
-                    "business_key": f"publication.update:{work['id']}:{channel.lower()}",
+                    "business_key": child_business_key,
                     "request_hash": canonical_json.payload_hash(item),
                     "request_snapshot": dict(item),
                     "status": "NEW",
@@ -470,6 +595,8 @@ class WorkbenchService:
                     "created_at": now_iso,
                     "updated_at": now_iso,
                 }
+                if is_improvement and item.get("expires_at"):
+                    child["deadline"] = _utc_iso(item["expires_at"])
                 schema_validation.validate_execution_task(child)
                 child_tasks.append(child)
 
@@ -490,6 +617,11 @@ class WorkbenchService:
             schema_validation.validate_work(updated_work)
             return updated_work
 
+        reject_reason = (
+            "merchant deferred the proposed improvement"
+            if work["work_type"] == "IMPROVEMENT"
+            else "merchant did not approve the proposed service revision"
+        )
         updated_work = self._repo.reject_decision_and_cancel(
             tenant_id=tenant_id,
             work_id=work["id"],
@@ -500,6 +632,7 @@ class WorkbenchService:
             now=now_iso,
             rejected_by=approved_by,
             nonce_id=nonce_id,
+            reason=reject_reason,
             idempotency_key=idempotency_key,
         )
         schema_validation.validate_work(updated_work)
@@ -825,7 +958,7 @@ class WorkbenchService:
         self._connector.advance_review(tenant_id, business_key, outcome)
 
     # -- Merchant-safe reads ------------------------------------------------
-    def _work_summary(self, tenant_id: str, work: dict) -> dict:
+    def _work_summary(self, tenant_id: str, work: dict, *, context=None) -> dict:
         if work["tenant_id"] != tenant_id or work["case_id"]["tenant_id"] != tenant_id:
             raise WorkNotFoundError("找不到工作")
         entry = {
@@ -838,7 +971,9 @@ class WorkbenchService:
         for key in ("revision", "updated_at"):
             if key in work:
                 entry[key] = work[key]
-        if work["status"] == "WAITING_DECISION" and work["work_type"] == "SERVICE_REVISION":
+        if work["status"] == "WAITING_DECISION" and work["work_type"] in _PUBLICATION_DECISIONS:
+            if work["work_type"] == "IMPROVEMENT" and not self._can_review_improvement(work, context):
+                return entry
             ref = (work.get("waiting_decision") or {}).get("decision_ref")
             if not ref:
                 return entry
@@ -847,7 +982,11 @@ class WorkbenchService:
             decision = self._repo.get_decision(tenant_id, ref["id"])
             if (decision and decision["tenant_id"] == tenant_id and decision["id"] == ref["id"]
                     and decision["work_id"] == _ref(tenant_id, work["id"]) and decision["status"] == "PENDING"
-                    and decision["decision_type"] == "SERVICE_REVISION_APPROVAL"):
+                    and decision["decision_type"] == _PUBLICATION_DECISIONS[work["work_type"]]):
+                if work["work_type"] == "IMPROVEMENT":
+                    if not _managed_improvement(decision):
+                        return entry
+                    entry["can_review_improvement"] = True
                 entry["decision_card"] = {
                     "decision_id": decision["id"],
                     "decision_type": decision["decision_type"],
@@ -867,7 +1006,7 @@ class WorkbenchService:
         publications = {
             task["id"]: dict(
                 task_id=task["id"],
-                channel=task["request_snapshot"]["channel"],
+                channel=_publication_channel(work, task),
                 status=task["status"],
                 operation=task["operation"],
             )
@@ -924,10 +1063,19 @@ class WorkbenchService:
             if view["work_id"] != work_id or view.get("tenant_id", tenant_id) != tenant_id:
                 raise PermissionError
             tasks = self._repo.list_tasks_for_work(tenant_id, work_id)
-            return dict(view, status=view["work_status"], **self._controls(work, tasks, context))
+            result = dict(view, status=view["work_status"], **self._controls(work, tasks, context))
+            if work["work_type"] == "IMPROVEMENT" and work["status"] == "WAITING_DECISION":
+                summary = self._work_summary(tenant_id, work, context=context)
+                if summary.get("can_review_improvement"):
+                    result.update(
+                        can_review_improvement=True,
+                        decision_card=summary["decision_card"],
+                        waiting_decision=work.get("waiting_decision"),
+                    )
+            return result
         tasks = self._repo.list_tasks_for_work(tenant_id, work_id)
         channels = {
-            task["request_snapshot"]["channel"]: _CHANNEL_DISPLAY_STATE[task["status"]]
+            _publication_channel(work, task): _CHANNEL_DISPLAY_STATE[task["status"]]
             for task in tasks
             if task["kind"] == "ACTION" and task["operation"] == "publication.update"
         }
@@ -939,7 +1087,7 @@ class WorkbenchService:
                 if waiting_input["missing_fields"] == ["rights_confirmed"]:
                     waiting_input["asset_ref"] = draft["asset_ref"]
         return {
-            **self._work_summary(tenant_id, work),
+            **self._work_summary(tenant_id, work, context=context),
             **self._controls(work, tasks, context),
             "completion_conditions": [item["description"] for item in work.get("completion_conditions", [])
                                       if item.get("description")],
@@ -960,12 +1108,12 @@ class WorkbenchService:
             "escalations": self._repo.list_escalations_for_work(tenant_id, work_id),
         }
 
-    def get_home_view(self, tenant_id: str, *, permitted: Callable[[dict], bool] | None = None) -> list[dict]:
+    def get_home_view(self, tenant_id: str, *, permitted: Callable[[dict], bool] | None = None, context=None) -> list[dict]:
         items = []
         for work in self._repo.list_works(tenant_id):
             if permitted and not permitted({"work_id": work["id"], "work_type": work["work_type"]}):
                 continue
-            entry = self._work_summary(tenant_id, work)
+            entry = self._work_summary(tenant_id, work, context=context)
             if work["status"] == "WAITING_INPUT":
                 if (work.get("waiting_input") or {}).get("due_at"):
                     entry["input_due_at"] = work["waiting_input"]["due_at"]

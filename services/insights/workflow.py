@@ -201,6 +201,7 @@ def launch_improvement_work(
     now: str,
     customer_impact: str,
     commercial_commitment_change: bool = False,
+    publication_batch: bool = False,
     authorization_service: Any = None,
     authority: Any = None,
     decision_options: list[dict[str, str]] | None = None,
@@ -227,6 +228,8 @@ def launch_improvement_work(
     _require_text(target_type, "IMPROVEMENT_TARGET_REQUIRED")
     _require_text(service_or_policy_version, "IMPROVEMENT_POLICY_VERSION_REQUIRED")
     _require_text(customer_impact, "IMPROVEMENT_CUSTOMER_IMPACT_REQUIRED")
+    if type(publication_batch) is not bool or (publication_batch and operation != "publication.update"):
+        raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH")
     if type(commercial_commitment_change) is not bool:
         raise _err("COMMERCIAL_COMMITMENT_FLAG_INVALID")
     if type(target_revision) is not int or target_revision < 1:
@@ -260,6 +263,12 @@ def launch_improvement_work(
         expires_at=expires_at,
         manifest_items=manifest_items,
     )
+    if publication_batch and any(
+        not isinstance(item.get("channel"), str) or not item["channel"].strip()
+        or not isinstance(item.get("account"), str) or not item["account"].strip()
+        for item in items
+    ):
+        raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH")
     options = _validate_decision_options(decision_options)
     approval_option_id = options[0]["option_id"]
     consent_refs = list(required_consent_refs or [])
@@ -299,6 +308,7 @@ def launch_improvement_work(
         "expires_at": expires_at,
         "customer_impact": customer_impact,
         "commercial_commitment_change": commercial_commitment_change,
+        **({"publication_batch": True} if publication_batch else {}),
         "decision_type": decision_type,
         "decision_options": options,
         "observation_window": normalized_window,
@@ -467,7 +477,7 @@ def launch_improvement_work(
         if auth is not None:
             mode = "POLICY_AUTHORIZED"
             root_hash = canonical_json.payload_hash(display_payload)
-            if len(items) == 1:
+            if len(items) == 1 and not publication_batch:
                 root_task = execution_repository.create_execution_task(
                     conn,
                     tenant_id=tenant_id,
@@ -485,6 +495,8 @@ def launch_improvement_work(
                 )
                 tasks_created.append(root_task)
             else:
+                # 工作台的派送閘道逐項驗證渠道與帳號，即使單一渠道也須持有 GROUP 的授權。
+                version = "service-revision-publication-v1" if publication_batch else "improvement-v1"
                 root_task = execution_repository.create_execution_task(
                     conn,
                     tenant_id=tenant_id,
@@ -495,13 +507,20 @@ def launch_improvement_work(
                     business_key=business_key,
                     request_hash=root_hash,
                     request_snapshot=display_payload,
-                    postcondition_version="improvement-v1",
+                    postcondition_version=version,
                     postcondition={"proposal_id": proposal["id"], "item_count": len(items)},
                     deadline=expires_at,
                     owner_revision=owner_revision,
+                    status="EXECUTING" if publication_batch else "NEW",
                 )
                 tasks_created.append(root_task)
                 for item in items:
+                    child_postcondition: dict[str, Any] = {"proposal_id": proposal["id"], "item_id": item["item_id"]}
+                    if publication_batch:
+                        child_postcondition["channel_live_with_evidence"] = True
+                        child_postcondition["channel"] = item["channel"]
+                        if item.get("listing_id") is not None:
+                            child_postcondition["listing_id"] = item["listing_id"]
                     child = execution_repository.create_execution_task(
                         conn,
                         tenant_id=tenant_id,
@@ -513,8 +532,8 @@ def launch_improvement_work(
                         business_key=f"{business_key}:{item['item_id']}",
                         request_hash=canonical_json.payload_hash(item),
                         request_snapshot=item,
-                        postcondition_version="improvement-v1",
-                        postcondition={"proposal_id": proposal["id"], "item_id": item["item_id"]},
+                        postcondition_version=version,
+                        postcondition=child_postcondition,
                         deadline=expires_at,
                         owner_revision=owner_revision,
                     )
@@ -536,6 +555,18 @@ def launch_improvement_work(
             tasks_created = execution_repository.list_tasks_for_work(
                 conn, tenant_id=tenant_id, work_id=work_id
             )
+            if publication_batch:
+                # 尚未提交的新工作。就地綁定已消耗的授權，不得再進行一次狀態轉換而變更批准版本。
+                bound = conn.execute(
+                    """UPDATE work SET authority_context=jsonb_build_object(
+                         'execution_authorization_id',jsonb_build_object('tenant_id',tenant_id,'id',%s::uuid))
+                       WHERE tenant_id=%s AND id=%s AND revision=%s AND status='RUNNING'
+                         AND authority_context IS NULL RETURNING authority_context""",
+                    (auth["id"], tenant_id, work_id, work["revision"]),
+                ).fetchone()
+                if not bound:
+                    raise _err("IMPROVEMENT_STATE_MISSING")
+                work["authority_context"] = bound[0]
             # Append event without bumping work.revision so subsequent prechecks match work_revision.
             work_repository.append_work_event(
                 conn,
@@ -657,6 +688,8 @@ def launch_improvement_work(
             "missing_material": missing_material,
             "observation_plan": obs_plan,
         }
+        if publication_batch:
+            snapshot["publication_batch"] = True
         repo.record_launch_idempotency(
             conn,
             tenant_id=tenant_id,

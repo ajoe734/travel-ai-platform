@@ -1524,3 +1524,135 @@ def test_no_channel_two_items_and_single_item_expanded_multi_channel_and_single_
         {"condition_id": "channel_web_live", "description": "WEB live", "satisfied": True, "evidence_ref": "ev-sr-web"},
         {"condition_id": "channel_partner_live", "description": "PARTNER live", "satisfied": False},
     ]
+
+
+def test_launch_improvement_work_publication_batch_validation_and_group_binding(monkeypatch):
+    from contextlib import nullcontext
+    from uuid import uuid4
+    from db.repository import execution_repository, insight_repository, work_repository
+    from services.insights import InsightError, InsightService
+    from services.insights.workflow import launch_improvement_work
+
+    tenant, case_id, service_id, account_id, ai_id = (str(uuid4()) for _ in range(5))
+    now, expiry = "2026-12-29T01:00:00+00:00", "2026-12-30T01:00:00+00:00"
+    target = {"tenant_id": tenant, "id": service_id}
+    item = {
+        "item_id": f"publish:{uuid4()}:1",
+        "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE",
+        "channel": "OTA",
+        "account": account_id,
+        "resource_ref": target,
+        "resource_revision": 1,
+        "expires_at": expiry,
+    }
+    captured: dict = {"tasks": [], "snapshot": None, "hash": None, "bound": True, "prior": None}
+
+    class _FakeResult:
+        def __init__(self, row):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    class _StubConn:
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql, params=()):
+            if "SELECT owner_revision FROM case_record" in sql:
+                return _FakeResult((2,))
+            if "UPDATE work SET authority_context" in sql:
+                auth_id, t_id, w_id, rev = params
+                assert (t_id, rev) == (tenant, 1)
+                if not captured["bound"]:
+                    return _FakeResult(None)
+                return _FakeResult(({"execution_authorization_id": {"tenant_id": t_id, "id": auth_id}},))
+            raise AssertionError(sql)
+
+    class _AuthSvc:
+        def try_issue_policy_covered_authorization(self, **kw):
+            return {"id": "00000000-0000-4000-8000-0000000000aa"}
+
+        def consume_authorization_use(self, **kw):
+            return {"id": "00000000-0000-4000-8000-0000000000bb"}
+
+    def _create_task(_conn, **kw):
+        row = dict(kw, id=kw["task_id"], revision=1)
+        captured["tasks"].append(row)
+        return row
+
+    def _record_idem(_conn, **kw):
+        captured["snapshot"] = kw["response_snapshot"]
+        captured["hash"] = kw["request_hash"]
+
+    monkeypatch.setattr(insight_repository, "lock_launch_idempotency", lambda *a, **kw: captured["prior"])
+    monkeypatch.setattr(insight_repository, "record_launch_idempotency", _record_idem)
+    monkeypatch.setattr(insight_repository, "verify_proposal_evidence_refs", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        work_repository, "create_work",
+        lambda _conn, **kw: {**kw, "id": kw["work_id"], "revision": 1},
+    )
+    monkeypatch.setattr(work_repository, "create_work_plan", lambda *a, **kw: None)
+    monkeypatch.setattr(work_repository, "create_work_context", lambda *a, **kw: None)
+    monkeypatch.setattr(work_repository, "append_work_event", lambda *a, **kw: 1)
+    monkeypatch.setattr(execution_repository, "create_execution_task", _create_task)
+    monkeypatch.setattr(execution_repository, "list_tasks_for_work", lambda *a, **kw: list(captured["tasks"]))
+
+    ins = InsightService()
+    monkeypatch.setattr(
+        ins, "propose_change",
+        lambda _conn, **kw: {"id": str(uuid4()), "revision": 1, "work_id": kw["work_id"]},
+    )
+
+    def _call(**overrides):
+        kw = dict(
+            tenant_id=tenant, case_id=case_id, business_key="improvement:pb-1",
+            objective="發布更新", insight_id=None, evidence_refs=[{"ref": "e:1"}], hypothesis_refs=[],
+            content_diff={"description": "新"}, cost_impact={"labor": "1"}, shared_resource_impact={"desk": "shared"},
+            required_material=[], principal={"actor_kind": "AI_AGENT", "actor_id": ai_id},
+            operation="publication.update", purpose="CONTENT_UPDATE", data_purpose="channel_update",
+            target_type="SERVICE", target_id=target, target_revision=1,
+            service_or_policy_version="content-v1", manifest_items=[item],
+            expires_at=expiry, now=now, customer_impact="更新說明",
+            publication_batch=True, authorization_service=_AuthSvc(), service=ins,
+        )
+        kw.update(overrides)
+        return launch_improvement_work(_StubConn(), **kw)
+
+    # Validation fail-closed cases.
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(publication_batch="yes")
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(operation="booking.update", manifest_items=[{**item, "operation": "booking.update"}])
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(manifest_items=[{k: v for k, v in item.items() if k != "channel"}])
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(manifest_items=[{k: v for k, v in item.items() if k != "account"}])
+
+    # Single-item publication_batch=True still creates GROUP (EXECUTING) + ACTION (service-revision-publication-v1).
+    out = _call()
+    assert out["mode"] == "POLICY_AUTHORIZED"
+    assert out["work"]["revision"] == 1
+    assert out["work"]["authority_context"]["execution_authorization_id"]["id"] == "00000000-0000-4000-8000-0000000000aa"
+    assert captured["snapshot"]["publication_batch"] is True
+    group, child = captured["tasks"]
+    assert (group["kind"], group["status"], group["postcondition_version"]) == (
+        "GROUP", "EXECUTING", "service-revision-publication-v1",
+    )
+    assert (child["kind"], child["parent_task_id"], child["postcondition_version"]) == (
+        "ACTION", group["id"], "service-revision-publication-v1",
+    )
+    assert child["postcondition"]["channel_live_with_evidence"] is True
+    assert child["postcondition"]["channel"] == "OTA"
+    assert child["postcondition"]["item_id"] == item["item_id"]
+
+    # Same business_key with different publication_batch flag conflicts.
+    captured["prior"] = {"request_hash": captured["hash"], "response_snapshot": captured["snapshot"], "resource_ref": {}}
+    with pytest.raises(InsightError, match="IMPROVEMENT_IDEMPOTENCY_CONFLICT"):
+        _call(publication_batch=False)
+
+    # Missing authority_context UPDATE row fails closed.
+    captured["prior"], captured["tasks"], captured["bound"] = None, [], False
+    with pytest.raises(InsightError, match="IMPROVEMENT_STATE_MISSING"):
+        _call()
