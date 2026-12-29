@@ -686,8 +686,14 @@ def _approved_batch(monkeypatch, second_channel=None):
     authorization = dict(authority, work_id=wid, root_business_key=group["business_key"],
                          manifest_hash=payload_hash(approved["display_payload"]["manifest_items"]),
                          capabilities=["publication.update"], approval_refs=[{"tenant_id": TENANT, "id": str(uuid4())}])
-    original = {"proposal_id": proposal["id"], "authorization_id": authority["id"], "use_id": str(uuid4()),
-                    "root_task_id": group["id"], "request_hash": approved["payload_hash"], "environment": "TEST"}
+    original = {
+        "proposal_id": proposal["id"], "proposal_revision": 1, "authorization_id": authority["id"],
+        "use_id": str(uuid4()), "root_task_id": group["id"], "request_hash": approved["payload_hash"],
+        "environment": "TEST", "items": {
+            key: {"task": {"tenant_id": TENANT, "id": t["id"]}, "request_hash": t["request_hash"]}
+            for key, t in by_item.items()
+        },
+    }
 
     stored = [
         dict(t, work_id=wid, parent_task_id=t.get("parent_task_id", {}).get("id"),
@@ -810,10 +816,13 @@ def test_review_reads_only_the_original_work_authorization(monkeypatch, reversed
     def execute(query, args):
         if "FROM execution_authorization" not in query:
             return _FakeResult(rows=[])
-        assert args[1:] == (pid, TENANT, wid)
-        lookups.append(args[0])
+        assert args[-2:] == (TENANT, wid)
+        selected = args[0] if len(args) == 4 else None
+        if selected:
+            assert args[1] == pid
+        lookups.append(selected)
         rows = [(TENANT, key, wid, "improvement:batch", ["publication.update"], [], [], [], [],
-                 "0" * 64, None, NOW, {"authorization_id": key} if key == args[0] else None)
+                 "0" * 64, None, NOW, {"authorization_id": key} if key == selected else None)
                 for key in (active, other)]
         return _FakeResult(rows=rows[::-1] if reversed_rows else rows)
 

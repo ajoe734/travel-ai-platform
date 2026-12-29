@@ -9,6 +9,7 @@ from typing import Any
 from services.authorization.canonical_json import payload_hash
 from services.authorization.temporal import parse_timestamp
 from services.execution.policy import (
+    extract_task_correlation_context,
     normalize_evidence_environment,
     verify_stored_completion_evidence,
 )
@@ -65,17 +66,26 @@ def _row_caveats(row: dict[str, Any]) -> list[str]:
     return caveats
 
 
-def _authorization_mode(
-    authorizations: list[dict[str, Any]],
-    decisions: list[dict[str, Any]],
-) -> str:
-    if any(auth.get("grant_refs") for auth in authorizations):
-        return "STANDING_POLICY"
-    if any(auth.get("approval_refs") for auth in authorizations):
-        return "COMMERCIAL_DECISION"
+def _review_authority(work, tasks, authorizations, decisions):
+    """受管批次只看 Work 指定的那筆。未綁定授權的舊流程保留原模式。"""
+    context = work.get("authority_context")
+    ref = context.get("execution_authorization_id") if isinstance(context, dict) else None
+    original = None
+    if ref is not None or any(t.get("postcondition_version") == "service-revision-publication-v1" for t in tasks):
+        matches = [
+            a for a in authorizations
+            if a.get("id") and ref == {"tenant_id": work.get("tenant_id"), "id": a["id"]}
+            and a.get("tenant_id") == work.get("tenant_id") and a.get("work_id") == work["id"]
+        ]
+        original = matches[0] if len(matches) == 1 else None
+        authorizations = [original] if original else []
+    if any(a.get("grant_refs") for a in authorizations):
+        return "STANDING_POLICY", original
+    if any(a.get("approval_refs") for a in authorizations):
+        return "COMMERCIAL_DECISION", original
     if any(d.get("status") == "PENDING" for d in decisions):
-        return "AWAITING_DECISION"
-    return "NONE"
+        return "AWAITING_DECISION", None
+    return "NONE", None
 
 
 def _parse_effective_timestamp(value: Any) -> tuple[datetime, str] | None:
@@ -229,47 +239,73 @@ def _build_comparisons(
     return comparisons
 
 
-def _managed_channel_progress(proposal, work, tasks, evidence, authorizations, binding):
-    """只補有交辦與授權紀錄的工作台分項。不可將工作狀態當作渠道已讀回。"""
+def _item_read_back(action, condition, proofs, binding, environment):
+    """分項只能引用本身的派送綁定與完成證據，沿用執行層的外部參照比對。"""
+    item = action["request_snapshot"]
+    key = item["item_id"]
+    receipt = (binding["items"] or {}).get(key)
+    proof = proofs.get(condition.get("evidence_ref"))
+    if (action["status"] != "DONE" or action.get("manifest_item_id") != key
+            or action.get("authorization_use_id") != binding["use_id"]
+            or receipt != {"task": {"tenant_id": action["tenant_id"], "id": action["id"]},
+                            "request_hash": action["request_hash"]}
+            or condition["satisfied"] is not True or not proof or proof["task_id"] != action["id"]):
+        return False
+    corr = extract_task_correlation_context(
+        target_task_id=action["id"], events=binding.get("events", ()),
+        trusted_obs_refs=binding.get("trusted_refs"), evidence_rows=proofs.values(),
+    )
+    if (corr.get("bound_account_id", item["account"]) != item["account"]
+            or normalize_evidence_environment(corr.get("bound_environment", environment)) != environment):
+        return False
+    valid, _ = verify_stored_completion_evidence(
+        task=action, evidence=proof, expected_account_id=item["account"], expected_environment=environment,
+        expected_external_ref=corr["external_reference"], other_task_external_refs=corr["other_task_external_refs"],
+        allowed_mapped_external_refs=corr["allowed_mapped_external_refs"],
+    )
+    return valid
+
+
+def _managed_channel_progress(proposal, work, tasks, evidence, auth, binding):
+    """依原交辦的完整 manifest 分組。商業決定的 GROUP 沒有 proposal_id。"""
     from services.workbench.repository import parse_managed_publication_item_id
 
     tenant, wid = work["tenant_id"], work["id"]
-    auth_id = binding["authorization_id"]
     environment = normalize_evidence_environment(binding["environment"])
-    auth = next((a for a in authorizations if a.get("id") == auth_id), None)
-    if (not environment or proposal["revision"] != 1 or proposal["id"] != binding["proposal_id"]
+    if (not environment or proposal["revision"] != binding["proposal_revision"]
+            or proposal["id"] != binding["proposal_id"] or proposal["status"] != "DISCUSSING"
             or work["work_type"] != "IMPROVEMENT" or proposal["tenant_id"] != tenant
             or proposal["case_id"] != work["case_id"] or proposal["work_id"] != wid
-            or (work.get("authority_context") or {}).get("execution_authorization_id")
-                != {"tenant_id": tenant, "id": auth_id}
-            or not auth or auth["tenant_id"] != tenant or auth["work_id"] != wid
-            or "publication.update" not in auth["capabilities"]):
+            or binding["authorization_id"] != auth["id"] or not binding["use_id"]
+            or auth["capabilities"] != ["publication.update"]):
         return [], [], False
 
     def managed(task):
         return (task["tenant_id"] == tenant and task["work_id"] == wid
                 and task["operation"] == "publication.update"
-                and task["postcondition_version"] == "service-revision-publication-v1"
-                and task["postcondition"].get("proposal_id", proposal["id"]) == proposal["id"])
+                and task["postcondition_version"] == "service-revision-publication-v1")
 
-    group = next((t for t in tasks if t["id"] == binding["root_task_id"]), None)
-    if (not group or not managed(group) or group["kind"] != "GROUP" or group.get("parent_task_id")
-            or group["authorization_use_id"] != binding["use_id"]
-            or group["business_key"] != auth["root_business_key"]
-            or group["request_hash"] != binding["request_hash"]):
+    group, = [t for t in tasks if t["id"] == binding["root_task_id"]]
+    if (not managed(group) or group["kind"] != "GROUP" or group.get("parent_task_id")
+            or group["authorization_use_id"] != binding["use_id"] or group.get("manifest_item_id") is not None
+            or group["business_key"] != auth["root_business_key"] or group["request_hash"] != binding["request_hash"]):
         return [], [], False
     snapshot = group["request_snapshot"]
     items = snapshot["manifest_items"]
-    if (not items or payload_hash(snapshot) != group["request_hash"]
-            or payload_hash(sorted(items, key=lambda item: item["item_id"])) != auth["manifest_hash"]
+    if (not items or payload_hash(snapshot) != group["request_hash"] or payload_hash(items) != auth["manifest_hash"]
             or snapshot["tenant_id"] != tenant or snapshot["work_id"] != {"tenant_id": tenant, "id": wid}
+            or snapshot["operation"] != group["operation"] or snapshot["owner_revision"] != group["owner_revision"]
             or snapshot["root_business_key"] != group["business_key"]
             or any(snapshot[k] != proposal[k] for k in ("content_diff", "cost_impact", "shared_resource_impact"))):
         return [], [], False
 
+    policy = bool(auth.get("grant_refs"))
+    expected_group = ({"proposal_id": proposal["id"], "item_count": len(items)} if policy
+                      else {"all_channels_done": True})
     children = [t for t in tasks if t.get("parent_task_id") == group["id"]]
     by_item = {t["postcondition"]["item_id"]: t for t in children}
-    if len(children) != len(items) or len(by_item) != len(items):
+    if (group["postcondition"] != expected_group or len(children) != len(items)
+            or [i["item_id"] for i in items] != sorted(by_item)):
         return [], [], False
     conditions = {c["condition_id"]: c for c in work["completion_conditions"]}
     if len(conditions) != len(work["completion_conditions"]):
@@ -280,22 +316,21 @@ def _managed_channel_progress(proposal, work, tasks, evidence, authorizations, b
         key, channel, account = item["item_id"], item["channel"], item["account"]
         parse_managed_publication_item_id(key, channel=channel, account=account)
         action = by_item[key]
-        if (not managed(action) or action["kind"] != "ACTION"
+        postcondition = {"item_id": key, "channel": channel, "channel_live_with_evidence": True}
+        if policy:
+            postcondition["proposal_id"] = proposal["id"]
+        if item.get("listing_id") is not None:
+            postcondition["listing_id"] = item["listing_id"]
+        if (not managed(action) or action["kind"] != "ACTION" or action["postcondition"] != postcondition
                 or action["business_key"] != group["business_key"] + ":" + key
-                or action["request_snapshot"] != item or action["request_hash"] != payload_hash(item)
-                or action["postcondition"]["channel_live_with_evidence"] is not True
-                or action["postcondition"]["channel"] != channel):
+                or action["owner_revision"] != group["owner_revision"] or item["operation"] != group["operation"]
+                or item["resource_ref"]["tenant_id"] != tenant or item["resource_ref"] != snapshot["target_id"]
+                or item["resource_revision"] != snapshot["target_revision"]
+                or action["request_snapshot"] != item or action["request_hash"] != payload_hash(item)):
             return [], [], False
-        condition = conditions["item:" + key]
-        proof = proofs.get(condition.get("evidence_ref"))
-        live = (action["status"] == "DONE" and action.get("manifest_item_id") == key
-                and action.get("authorization_use_id") == binding["use_id"]
-                and condition["satisfied"] is True and proof is not None and proof["task_id"] == action["id"]
-                and proof["evidence_type"] == "CHANNEL_PUBLICATION_READBACK"
-                and verify_stored_completion_evidence(task=action, evidence=proof, expected_account_id=account,
-                                                      expected_environment=environment)[0])
+        live = _item_read_back(action, conditions["item:" + key], proofs, binding, environment)
         results.setdefault(channel, []).append(live)
-    # 同渠道的每個帳號都要驗證。仍有任何分項未驗證就只列於未完成。
+
     live = sorted(channel for channel, states in results.items() if all(states))
     pending = sorted(channel for channel, states in results.items() if not all(states))
     return live, pending, bool(pending) and any(any(states) for states in results.values())
@@ -335,7 +370,7 @@ def build_effect_review(
         work.get("status") == "PARTIAL"
         or (bool(live_channels) and bool(unfinished_channels))
     )
-    auth_mode = _authorization_mode(authorizations, decisions)
+    auth_mode, original = _review_authority(work, tasks, authorizations, decisions)
     effective_at = _effective_at(work, evidence, publications)
 
     obs_state = observation_view["state"] if observation_view is not None else "NOT_SCHEDULED"
@@ -365,10 +400,10 @@ def build_effect_review(
         summary_state = "OBSERVED_CHANGE_ONLY"
 
     # 只補渠道進度。摘要、生效時間、觀察比較仍依原發布紀錄及工作聚合判定。
-    if not publications and publication_binding:
+    if not publications and publication_binding and original:
         try:
             live_channels, unfinished_channels, mixed = _managed_channel_progress(
-                proposal, work, tasks, evidence, authorizations, publication_binding)
+                proposal, work, tasks, evidence, original, publication_binding)
             partial_execution = partial_execution or mixed
         except (KeyError, ValueError, TypeError, AttributeError):
             # 舊版或缺少關聯的資料不能歸入本次發布，保留原本的成效查詢。

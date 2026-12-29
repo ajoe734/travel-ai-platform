@@ -848,7 +848,7 @@ def review_improvement_effect(
         tasks=state["tasks"],
         evidence=state["evidence"],
         publications=state["publications"],
-        publication_binding=state.get("publication_binding"),
+        publication_binding=state.get("publication_binding") if revision == current_rev else None,
         decisions=state["decisions"],
         authorizations=state["authorizations"],
         observation_view=observation_view,
