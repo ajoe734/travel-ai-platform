@@ -533,7 +533,7 @@ def test_unsupported_subject_reaches_neither_channel(monkeypatch, query, passage
     """步驟 3 認為相符，但片段沒有寫出所問的名稱。佐證由替身回答，這裡不驗模型品質。"""
     texts = ["Slippers\nSlippers are provided in every room.", passage]
     outputs = dict(zip(STEPS, (judge_output("FOUND", [2]), judge_reviews([("", ""), (passage.split("\n")[1], "Yes")], "FOUND", [2]),
-                               dict(asked=asked, about=about, same="YES"), dict(target="", difference="", **support))))
+                               dict(asked=asked, about=about, same="YES"), dict(target=asked, **support))))
     assert _both_channels(monkeypatch, texts, lambda name, _: outputs[name], query) == (
         status, [passage] * (status == "FOUND"), int(status == "FOUND"), STEPS)
 
