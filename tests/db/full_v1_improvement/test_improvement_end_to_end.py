@@ -1707,6 +1707,14 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             connector_resolver=_resolve_connector, store_session=_store_session,
         )
 
+    def _db_now(*, add_seconds: float = 0.0) -> str:
+        with repo_db.connect(app_database_url) as t_conn:
+            with t_conn.transaction():
+                ts = t_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
+        if add_seconds:
+            ts = ts + timedelta(seconds=add_seconds)
+        return ts.isoformat()
+
     wb_mgr = _make_wb(manager_actor_id)
     wb_mgr2 = _make_wb(manager_2_id)
     wb_mgr3 = _make_wb(manager_3_id)
@@ -1761,13 +1769,13 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
                 (t_a, p_child["id"]),
             ).fetchone() == (None, None)
             assert ro_auth.repository.get_idempotency(t_a, p_use["id"], "item", p_child_item_id) is None
-    after_dispatch = wb_op.run_worker_tick(t_a, pw_id, now_iso)
+    after_dispatch = wb_op.run_worker_tick(t_a, pw_id, _db_now())
     assert after_dispatch["status"] == "WAITING_EXTERNAL"
     assert writes == [(t_a, p_child["business_key"], "OTA")]
-    wb_op.run_worker_tick(t_a, pw_id, (now + timedelta(seconds=10)).isoformat())
+    wb_op.run_worker_tick(t_a, pw_id, _db_now(add_seconds=10))
     assert len(writes) == 1
     ota_connector.advance_review(t_a, p_child["business_key"], "LIVE_VERIFIED")
-    done_policy = wb_op.run_worker_tick(t_a, pw_id, (now + timedelta(minutes=2)).isoformat())
+    done_policy = wb_op.run_worker_tick(t_a, pw_id, _db_now(add_seconds=120))
     assert done_policy["status"] == "COMPLETED"
 
     with session.command(session.switch(t_a)) as ctx:
@@ -1870,7 +1878,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     with wb_mgr2._repo.short_tx(t_a) as dispatch_conn:
         dispatch_auth = wb_mgr2._repo.build_auth_service(dispatch_conn, t_a)
         dispatch_auth.precheck_before_dispatch(
-            tenant_id=t_a, authorization_id=a_auth_id, now=now_iso,
+            tenant_id=t_a, authorization_id=a_auth_id, now=_db_now(),
             child_task_id=ref(t_a, a_child["id"]),
         )
         held_modes = {
@@ -1886,10 +1894,10 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             (t_a, a_child["id"]),
         ).fetchone() == (a_use["id"], a_child_item_id)
         assert dispatch_auth.repository.get_idempotency(t_a, a_use["id"], "item", a_child_item_id) is not None
-    wb_mgr2.run_worker_tick(t_a, aw_id, now_iso)
+    wb_mgr2.run_worker_tick(t_a, aw_id, _db_now())
     assert writes[-1] == (t_a, a_child["business_key"], "OTA") and len(writes) == 2
     ota_connector.advance_review(t_a, a_child["business_key"], "LIVE_VERIFIED")
-    done_approved = wb_mgr2.run_worker_tick(t_a, aw_id, (now + timedelta(minutes=2)).isoformat())
+    done_approved = wb_mgr2.run_worker_tick(t_a, aw_id, _db_now(add_seconds=120))
     assert done_approved["status"] == "COMPLETED"
     with session.command(session.switch(t_a)) as ctx:
         eff_app = InsightService().review_improvement_effect(
@@ -1921,12 +1929,12 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         for t in wb_mgr._repo.list_tasks_for_work(t_a, tcw_id) if t["kind"] == "ACTION"
     }
     assert set(tc_actions) == {"DIRECT", "OTA"}
-    wb_op.run_worker_tick(t_a, tcw_id, now_iso)
+    wb_op.run_worker_tick(t_a, tcw_id, _db_now())
     assert len(writes) == 4
     assert {w[1] for w in writes[-2:]} == {tc_actions["DIRECT"]["business_key"], tc_actions["OTA"]["business_key"]}
     ota_connector.advance_review(t_a, tc_actions["OTA"]["business_key"], "LIVE_VERIFIED")
     direct_connector.advance_review(t_a, tc_actions["DIRECT"]["business_key"], "REJECTED")
-    tc_partial = wb_op.run_worker_tick(t_a, tcw_id, (now + timedelta(minutes=2)).isoformat())
+    tc_partial = wb_op.run_worker_tick(t_a, tcw_id, _db_now(add_seconds=120))
     assert tc_partial["status"] == "PARTIAL"
     conds = {c["condition_id"]: c for c in tc_partial["completion_conditions"]}
     assert conds[f"item:{ota_item['item_id']}"]["satisfied"] is True
@@ -2042,13 +2050,13 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     for blocked_wid in (rw_id, dmw_id):
         for wb in (wb_mgr, wb_op):
             with pytest.raises(AuthorizationError):
-                wb.run_worker_tick(t_a, blocked_wid, now_iso)
+                wb.run_worker_tick(t_a, blocked_wid, _db_now())
     # Re-granting manager_2 as MANAGER must NOT resurrect previously revoked approval.
     with session.command(session.switch(t_a)) as ctx:
         change_member(ctx, manager_2_id, login=login, role="MANAGER")
     for wb in (wb_mgr, wb_mgr2, wb_op):
         with pytest.raises(AuthorizationError):
-            wb.run_worker_tick(t_a, rw_id, now_iso)
+            wb.run_worker_tick(t_a, rw_id, _db_now())
     assert len(writes) == writes_before_guards
 
     # Explicitly revoking an approval record blocks approval_manager_retained and dispatch.
@@ -2078,7 +2086,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (ra_approval_id,)).fetchone()[0] is False
     for wb in (wb_mgr, wb_op):
         with pytest.raises(AuthorizationError):
-            wb.run_worker_tick(t_a, raw_id, now_iso)
+            wb.run_worker_tick(t_a, raw_id, _db_now())
     assert len(writes) == writes_before_guards
 
     # Approver membership expiry after approval blocks approval_manager_retained and dispatch.
@@ -2151,7 +2159,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         )
     assert wb_mgr._repo.list_tasks_for_work(t_a, vpw_id) == []
     with pytest.raises(AuthorizationError):
-        wb_mgr.run_worker_tick(t_a, vaw_id, now_iso)
+        wb_mgr.run_worker_tick(t_a, vaw_id, _db_now())
     assert len(writes) == writes_before_guards
 
     # Approve blocked_after_approve while channel access is still enabled; disable before dispatch.
@@ -2188,7 +2196,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         )
     assert wb_mgr._repo.list_tasks_for_work(t_a, sw_id) == []
     with pytest.raises(AuthorizationError):
-        wb_mgr.run_worker_tick(t_a, bw_id, now_iso)
+        wb_mgr.run_worker_tick(t_a, bw_id, _db_now())
     # Negative preview in SET TRANSACTION READ ONLY after channel disable: False, no locks/writes.
     b_auth_id = wb_mgr._repo.get_work_row(t_a, bw_id)["authority_context"]["execution_authorization_id"]["id"]
     b_child = next(t for t in wb_mgr._repo.list_tasks_for_work(t_a, bw_id) if t["kind"] == "ACTION")
