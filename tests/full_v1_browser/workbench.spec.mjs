@@ -886,6 +886,9 @@ test('NEG-06 併入 Work 結果不明：查核失敗與尚未查到都保留原�
   await expect(app(page)).toContainText('HUMAN_ACTIVE');
   await focusIs(page, 'thread-heading', '再次送出');
   expect(scenario.posts('take-over').map(c => c.body.reason)).toEqual(['沒有送達的原因', '沒有送達的原因']);
+  const [first, second] = scenario.posts('take-over');
+  expect(first.key).toBeTruthy();
+  expect([second.key, second.body]).toEqual([first.key, first.body]);
   expect(scenario.takeovers).toHaveLength(1);
 });
 

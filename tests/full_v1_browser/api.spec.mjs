@@ -647,6 +647,8 @@ test('LOST-TAKEOVER 併入 Work 沒有送達，顯示尚未查到並由真人決
   await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
   const [first, second] = posts('take-over');
   expect(posts('take-over')).toHaveLength(2);
+  expect(first.key).toMatch(UUID);
+  expect(second.key).toBe(first.key);
   expect(second.body).toEqual(first.body);
   const done = await host.facts();
   expect(done).toMatchObject({ case: ['EMPLOYEE', host.staff, 1], work_events: [['work.taken_over', 1]] });
@@ -693,6 +695,59 @@ test('CUT-RETURN 恢復 AI 提交後中斷，重讀原 Thread 確認', async ({ 
   await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
   expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
   await unchanged(host, after, '查核');
+
+  await test.step('接手與交還各中斷一次，重登後用鍵盤從清單查回原工作', async () => {
+    const shop = await open();
+    const user = await signIn(shop, 'staff');
+    const { page, sent, posts } = user;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await queued(user, shop);
+    for (const action of ['take-over', 'return-to-ai']) {
+      const claim = action === 'take-over';
+      const input = claim ? '重登前的接手原因' : '重登前的交還摘要';
+      await page.fill(claim ? '#take-over-reason' : '#return-summary', input);
+      if (!claim) await page.fill('#return-unresolved', '重登前的未完事項');
+      await shop.send('cut', { action });
+      await press(claim ? 'claim-btn' : 'release-btn');
+      await expect(app(page)).toContainText('Work 操作查核中');
+      const applied = await shop.facts();
+      expect(applied.leases.at(-1)).toEqual(claim ? [4, 'HUMAN_ACTIVE', shop.staff] : [6, 'AI_ACTIVE', shop.ai]);
+      expect(applied.work_events.at(-1)).toEqual(claim ? ['work.taken_over', 1] : ['work.returned_to_ai', 2]);
+      await press('logout-btn');
+      await expect(page.locator('#login-owner')).toBeVisible();
+      await cleared(page, shop, [input, '重登前的未完事項']);
+      await login(page);
+      await press('open-works-btn');
+      await press('open-work-' + shop.work);
+      await expect(page.locator('#work-heading')).toBeFocused();
+      await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
+      await expect(app(page)).not.toContainText(/重登前的/);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+      const start = sent.length;
+      await press('recheck-btn');
+      await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+      const status = '/v1/workbench/works/' + shop.work + '/status';
+      expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+        ['GET', status, 200],
+        [claim ? 'POST' : 'GET', '/v1/threads/' + shop.thread + (claim ? '/takeover-evidence' : '/timeline'), 200],
+        ['GET', status, 200],
+      ]);
+      if (claim) expect(only(posts('takeover-evidence')).body).toEqual({
+        case_id: shop.case, work_id: shop.work, attempt_id: shop.attempt, owner_epoch: 4,
+      });
+      expect(posts(action)).toHaveLength(1);
+      await unchanged(shop, applied, '重登後查核');
+      await press('back-btn');
+      await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
+      if (claim) {
+        await press('open-work-' + shop.work);
+        await press('open-thread-' + shop.thread);
+        await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+      }
+    }
+    expect(posts().map(c => c.action)).toEqual(['claim', 'take-over', 'takeover-evidence', 'release', 'return-to-ai']);
+  });
 });
 
 // 送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。
