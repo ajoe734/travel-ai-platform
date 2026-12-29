@@ -1023,18 +1023,49 @@ def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str
         "grant_refs", "approval_refs", "consent_refs", "policy_versions",
         "manifest_hash", "expiry", "issued_at",
     ]
-    authorizations = [
-        row_as_dict(auth_cols, row)
-        for row in conn.execute(
-            """SELECT tenant_id::text, id::text, work_id::text, root_business_key,
-                      capabilities, grant_refs, approval_refs, consent_refs,
-                      policy_versions, manifest_hash, expiry, issued_at
-               FROM execution_authorization
-               WHERE tenant_id = %s AND work_id = %s
-               ORDER BY issued_at, id""",
-            (tenant_id, work_id),
-        ).fetchall()
-    ]
+    # 受管發布按初版提案交辦，商業決定的 GROUP 不含 proposal_id。從同一次授權讀取
+    # 核對原交辦、授權消耗與核准快照，避免將其他批次的分項算入本版成效。
+    managed_auth_id = None
+    if work and work.get("work_type") == "IMPROVEMENT" and proposal["revision"] == 1 and any(
+        t.get("kind") == "GROUP" and t.get("postcondition_version") == "service-revision-publication-v1"
+        for t in tasks
+    ):
+        context = work.get("authority_context")
+        authority = context.get("execution_authorization_id") if isinstance(context, dict) else None
+        if isinstance(authority, dict) and authority.get("tenant_id") == tenant_id:
+            managed_auth_id = authority.get("id")
+    authorizations = []
+    publication_binding = None
+    for row in conn.execute(
+        """SELECT a.tenant_id::text, a.id::text, a.work_id::text, a.root_business_key,
+                  a.capabilities, a.grant_refs, a.approval_refs, a.consent_refs,
+                  a.policy_versions, a.manifest_hash, a.expiry, a.issued_at,
+                  CASE WHEN a.id::text=%s THEN (
+                    SELECT jsonb_build_object('proposal_id',i.resource_ref->>'proposal_id',
+                        'authorization_id',a.id,'use_id',u.id,'root_task_id',u.root_task_id,
+                        'request_hash',u.request_hash,'environment',t.environment)
+                    FROM authorization_use u
+                    JOIN tenant t ON t.id=u.tenant_id
+                    JOIN idempotency_key_record i ON i.tenant_id=u.tenant_id AND i.actor_id=i.tenant_id
+                      AND i.operation='improvement.launch_work' AND i.idempotency_key=u.root_business_key
+                    WHERE (u.tenant_id,u.authorization_id,u.root_business_key)=(a.tenant_id,a.id,a.root_business_key)
+                      AND i.resource_ref->>'proposal_id'=%s AND i.resource_ref->>'work_id'=a.work_id::text
+                      AND i.response_snapshot->'publication_batch'='true'::jsonb
+                      AND ((i.response_snapshot->>'authorization_id'=a.id::text AND a.grant_refs <> '[]'::jsonb)
+                        OR EXISTS (SELECT FROM approval_record r
+                           WHERE r.tenant_id=a.tenant_id AND r.decision_id::text=i.response_snapshot->>'decision_id'
+                             AND r.payload_hash=u.request_hash
+                             AND a.approval_refs @> jsonb_build_array(jsonb_build_object('tenant_id',r.tenant_id,'id',r.id))))
+                  ) END
+           FROM execution_authorization a
+           WHERE a.tenant_id = %s AND a.work_id = %s
+           ORDER BY a.issued_at, a.id""",
+        (managed_auth_id, proposal["id"], tenant_id, work_id),
+    ).fetchall():
+        authorization = row_as_dict(auth_cols, row[:-1])
+        authorizations.append(authorization)
+        if authorization["id"] == managed_auth_id:
+            publication_binding = row[-1]
     pub_cols = [
         "id", "service_version_id", "channel", "connector_account_id", "environment",
         "desired_version", "submitted_version", "observed_version", "status",
@@ -1092,6 +1123,7 @@ def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str
         "decisions": decisions,
         "authorizations": authorizations,
         "publications": publications,
+        "publication_binding": publication_binding,
         "source_channels": source_channels,
         "verified_proposal_evidence_refs": verified_refs,
         "unverified_proposal_evidence_refs": unverified_refs,
