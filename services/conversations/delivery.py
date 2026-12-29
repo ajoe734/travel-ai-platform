@@ -116,9 +116,10 @@ def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event
             or any(prior.get(key) != value for key, value in expected.items())):
         raise ValueError("delivery attempt replay conflict")
     if row is None:
-        return DeliveryReceipt("UNKNOWN", None, None, prior["occurred_at"], prior["received_at"])
-    return DeliveryReceipt(prior["status"], prior.get("provider_message_id"), prior.get("provider_version"),
-                           prior["occurred_at"], prior["received_at"])
+        # 啟動紀錄沒有供應商結果，重播仍需核對兩個時間。
+        return _validate_receipt(DeliveryReceipt(
+            "UNKNOWN", None, None, prior.get("occurred_at"), prior.get("received_at")))
+    return _stored_receipt(prior)
 
 
 def _reconciled_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event_id: str,
@@ -138,11 +139,16 @@ def _reconciled_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_eve
         prior = json.loads(prior)
     if not isinstance(prior, dict):
         raise ValueError("delivery reconciliation receipt is malformed")
-    receipt = DeliveryReceipt(prior.get("status"), prior.get("provider_message_id"),
-                              prior.get("provider_version"), prior.get("occurred_at"),
-                              prior.get("received_at"))
-    _validate_receipt(receipt, reconciliation=True)
-    return receipt
+    return _stored_receipt(prior, reconciliation=True)
+
+
+def _stored_receipt(prior: dict[str, Any], *, reconciliation: bool = False) -> DeliveryReceipt:
+    """首次收據和查核收據重播時沿用各自寫入前的檢查。"""
+    if not {"status", "occurred_at", "received_at"} <= prior.keys():
+        raise ValueError("delivery receipt is malformed")
+    receipt = DeliveryReceipt(prior["status"], prior.get("provider_message_id"),
+                              prior.get("provider_version"), prior["occurred_at"], prior["received_at"])
+    return _validate_receipt(receipt, reconciliation=reconciliation)
 
 
 def _validate_receipt(receipt: object, *, reconciliation: bool = False) -> DeliveryReceipt:
@@ -167,11 +173,7 @@ def _append_reconciliation(conn: Any, *, tenant_id: str, reply_event_id: str, at
     outbox_inbox_repository.append_next_outbox_event(
         conn, tenant_id=tenant_id, event_id=str(uuid4()), aggregate_type="CustomerReplyDelivery",
         aggregate_id=reply_event_id, event_type="Conversation.DeliveryAttemptReconciled",
-        schema_version="1.0", payload={"attempt_id": attempt_id, "status": receipt.status,
-                                        "provider_message_id": receipt.provider_message_id,
-                                        "provider_version": receipt.provider_version,
-                                        "occurred_at": receipt.occurred_at,
-                                        "received_at": receipt.received_at},
+        schema_version="1.0", payload={"attempt_id": attempt_id, **asdict(receipt)},
         occurred_at=receipt.received_at, causation_id=attempt_id, correlation_id=correlation_id,
     )
 
