@@ -990,18 +990,14 @@ def record_launch_idempotency(
     )
 
 
-# 與原授權同一查詢，只讀已消耗的批次及逐項派送時留下的不可變綁定。
-# 主管資格、撤回及最新批准版由組織層統一判定，不重跑會改寫分項的派送檢查。
+# 未派送時沿用工作台的現行資格檢查。已有分項回執時，依資料庫記錄的消耗時間核對效期，
+# 只查原批准是否被撤回或換版。0014 own_membership 限定目前登入者本人及有效據點。
 _PUBLICATION_BINDING = """
     CASE WHEN a.id::text = %s THEN (
         SELECT jsonb_build_object(
             'proposal_id', c.target_id, 'proposal_revision', c.target_revision,
             'authorization_id', a.id, 'use_id', u.id, 'root_task_id', u.root_task_id,
-            'request_hash', u.request_hash, 'environment', t.environment,
-            'items', (SELECT jsonb_object_agg(k.idempotency_key, jsonb_build_object(
-                          'task', k.response_snapshot, 'request_hash', k.request_hash))
-                      FROM idempotency_key_record k
-                      WHERE k.tenant_id=u.tenant_id AND k.actor_id=u.id AND k.operation='authorization.item'))
+            'request_hash', u.request_hash, 'environment', t.environment, 'items', sent.items)
         FROM authorization_use u
         JOIN tenant t ON t.id=u.tenant_id
         JOIN idempotency_key_record i ON i.tenant_id=u.tenant_id AND i.actor_id=i.tenant_id
@@ -1012,19 +1008,39 @@ _PUBLICATION_BINDING = """
         JOIN idempotency_key_record issued ON issued.tenant_id=u.tenant_id AND issued.actor_id=c.work_id
             AND issued.operation='authorization.issue' AND issued.idempotency_key=u.root_business_key
             AND issued.request_hash=u.request_hash AND issued.response_snapshot->>'id'=a.id::text
+        JOIN approval_record r ON r.tenant_id=u.tenant_id
+            AND CASE i.response_snapshot->>'mode'
+                    WHEN 'POLICY_AUTHORIZED' THEN a.grant_refs
+                    WHEN 'REQUIRES_DECISION' THEN a.approval_refs
+                END = jsonb_build_array(jsonb_build_object('tenant_id',r.tenant_id,'id',r.id))
+        JOIN decision_request d ON (d.tenant_id,d.id,d.revision)=(r.tenant_id,r.decision_id,r.reviewed_revision)
+        CROSS JOIN LATERAL (
+            SELECT jsonb_object_agg(k.idempotency_key, jsonb_build_object(
+                       'task', k.response_snapshot, 'request_hash', k.request_hash)) AS items
+            FROM idempotency_key_record k
+            WHERE k.tenant_id=u.tenant_id AND k.actor_id=u.id AND k.operation='authorization.item'
+              AND k.created_at < LEAST(a.expiry, r.expires_at, d.expires_at)
+        ) sent
         WHERE (u.tenant_id,u.authorization_id,u.root_business_key)=(a.tenant_id,a.id,a.root_business_key)
           AND c.target_id=%s AND c.target_revision=1 AND i.response_snapshot->'publication_batch'='true'::jsonb
-          AND EXISTS (
-              SELECT FROM approval_record r JOIN decision_request d
-                ON (d.tenant_id,d.id,d.revision)=(r.tenant_id,r.decision_id,r.reviewed_revision)
-              WHERE r.tenant_id=a.tenant_id AND approval_manager_retained(r.id)
-                AND ((i.response_snapshot->>'mode'='POLICY_AUTHORIZED'
-                      AND i.response_snapshot->>'authorization_id'=a.id::text AND d.decision_type='AUTHORITY_GRANT'
-                      AND a.grant_refs=jsonb_build_array(jsonb_build_object('tenant_id',r.tenant_id,'id',r.id)))
-                  OR (i.response_snapshot->>'mode'='REQUIRES_DECISION'
-                      AND d.id::text=i.response_snapshot->>'decision_id' AND d.work_id=a.work_id
-                      AND d.decision_type='IMPROVEMENT_COMMERCIAL_DECISION' AND r.payload_hash=u.request_hash
-                      AND a.approval_refs=jsonb_build_array(jsonb_build_object('tenant_id',r.tenant_id,'id',r.id)))))
+          AND ((i.response_snapshot->>'mode'='POLICY_AUTHORIZED'
+                AND i.response_snapshot->>'authorization_id'=a.id::text AND d.decision_type='AUTHORITY_GRANT')
+            OR (i.response_snapshot->>'mode'='REQUIRES_DECISION'
+                AND d.id::text=i.response_snapshot->>'decision_id' AND d.work_id=a.work_id
+                AND d.decision_type='IMPROVEMENT_COMMERCIAL_DECISION' AND r.payload_hash=u.request_hash))
+          AND r.approved_at <= a.issued_at AND a.issued_at <= u.used_at
+          AND u.used_at < a.expiry AND u.used_at < r.expires_at AND u.used_at < d.expires_at
+          AND CASE WHEN sent.items IS NULL THEN a.expiry > clock_timestamp() AND approval_manager_retained(r.id)
+                   ELSE d.status='APPROVED' AND d.payload_hash=r.payload_hash
+                     AND r.approved_by->>'actor_kind'='EMPLOYEE'
+                     AND EXISTS (SELECT FROM store_membership caller
+                                 WHERE caller.tenant_id=u.tenant_id AND caller.store_role IN ('MANAGER','OPERATOR'))
+                     AND NOT EXISTS (SELECT FROM decision_request newer
+                                     WHERE newer.tenant_id=d.tenant_id AND newer.id=d.id AND newer.revision>d.revision)
+                     AND NOT EXISTS (SELECT FROM approval_revocation revoked
+                                     WHERE revoked.tenant_id=r.tenant_id AND revoked.approval_id=r.id
+                                       AND revoked.effective_at <= clock_timestamp())
+              END
     ) END
 """
 
