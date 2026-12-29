@@ -760,10 +760,16 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 
 | 觸發情境 | 修正與舊新對照 | 證據與限制 |
 | --- | --- | --- |
-| 盲標或檢索觀測在第 1、2 次請求後撤回 | `refresh_bank`、`_blind_label`、`measure_bank`、`retrieval_observer` 在外送前重驗，失效即停止整批。盲標 12 次、觀測 3 次降至各 1、2 次。最後一步撤回同樣不得凍結或寫入結果 | `python3 -m pytest -q tests/full_v1/source_context/test_question_bank.py -k 'bank_stops and withdraw'`，`c587f49c` 加入重現案例後 6 failed（exit 1）。修正後另覆蓋改版、失去同意、到期、撤權與換租戶。模型、資料庫與引擎 HTTP 為模擬 |
+| 盲標或檢索觀測在第 1、2 次請求後撤回 | `refresh_bank`、`_blind_label`、`measure_bank`、`retrieval_observer` 在外送前重驗，失效即停止整批。盲標 12 次、觀測 3 次降至各 1、2 次。最後一步撤回同樣不得凍結或寫入結果 | `python3 -m pytest -q tests/full_v1/source_context/test_question_bank.py -k 'bank_stops and withdraw'`，`c587f49c` 加入重現案例後 6 failed（exit 1），`d9db4b77` 同命令 6 passed（exit 0）。修正後另覆蓋改版、失去同意、到期、撤權與換租戶。模型、資料庫與引擎 HTTP 為模擬 |
 | 出題後撤回與正常重播 | 撤回後零盲標。授權不變時盲標與觀測各送 9 次，4 題量測完成，重播無新增請求 | `test_bank_author_withdrawal_prevents_blind_label_and_next_question`、`test_formal_multistep_label_and_observation_preserve_replay`。首步搜尋保留 `pending=None`，盲標首步只有問句與片段 |
 | 真實 PG 的交易及撤回 | `test_bank_withdrawal_stops_formal_judge` 與 `test_work_judgement_rechecks_source_before_each_request` 使用正式 schema、StoreSession 與治理撤回，檢查每步連線為 IDLE | `python3 -m pytest -q tests/db/full_v1_source_context/test_{knowledge,question_bank}.py -rs`，本機未設定隔離 PG，22 skipped（exit 0），待同版 hosted PG |
 | 獨立佐證與第三批保留集 | `select_support.py` 依序讀取 51989628608、52014336435、52014355314、52040680552、52040697248、52065260149、52093386190、52131259880 的舊附件。固定前三步重現 `5100f7f7` 的 188/208，引用 50/68、拒答 71/72、衝突 67/68 | 離線預檢 exit 0。三組四類依序為 13、20、19、15 ／ 17、19、20、18 ／ 11、12、12、12。未加入 52425542334/1 前缺 26 筆 `evidence_support_1_0`，不判定採用，未使用第三批 |
+
+本機回歸使用 `db/requirements.txt` 的固定依賴。中間版 `1419fd12` 的 `test_every_request_is_sent_under_a_current_snapshot` 發現首步少了 `pending=None`（1 failed、669 passed）。`e9fb1b8e` 恢復搜尋契約，只有盲標轉接器在首步移除空的續行欄位。修正後執行以下檢查，`d9db4b77` 與修正後的程式及測試相同。
+
+- `python3 -m pytest -q tests/full_v1/source_context/test_{knowledge,evidence_judge,question_bank}.py tests/full_v1/test_conversation_knowledge.py tests/full_v1/acceptance/test_cross_channel_knowledge.py tests/test_evidence_judge_measurement.py --disable-warnings --tb=short` 通過 672 項（exit 0）。
+- `python3 -m pytest -q tests/full_v1/voice/test_travel_gateway.py -k 'knowledge or judge or evidence' --disable-warnings --tb=short` 通過 10 項，74 項未選取（exit 0）。
+- `python3 scripts/validate_repository.py` 通過（exit 0）。上述模擬與靜態檢查不涵蓋隔離模型量測、PG、完整 CI、異家獨審與上線。
 
 ### 來源核對
 
