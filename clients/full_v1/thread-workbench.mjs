@@ -1114,14 +1114,12 @@ export function mount(doc, fetchSession) {
   let focusedToken;
   // Interaction 會捨棄舊回應。DOM 也須保留新登入已開始編輯的欄位與焦點。
   let sessionGeneration = 0;
-  // Thread 鍵 → 上次轉接收據；見 resourceIdentity() 的隔離說明。
+  // 轉接收據與續辦共用 Interaction 的原操作歸屬。請求是否仍有效則另外核對 token。
   const transferReceipts = new Map();
   // 結果不明的轉接最近一次查核：{ key, outcome }。鍵與內容仍以 Interaction 的 #pending 為準。
   let transferCheck;
   // 決定畫面的說明與查核只屬於原登入、店家和決定。
   let decisionNotice;
-  // 送出後結果不明的那一筆決定。讀取失敗或離開再回來時，仍要說明原請求有沒有成立。
-  let unknownDecision;
 
   // render() 會換掉整個畫面，原本有焦點的元件隨之消失，瀏覽器會把焦點丟回 body。依序還原：
   // 返回時的觸發元件、開啟畫面時指定的入口、重繪前的同一個元件，都不在就落到畫面標題。
@@ -1170,17 +1168,17 @@ export function mount(doc, fetchSession) {
     const state = ui.state;
     const threadId = state.route?.id;
     // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
-    // 下一個登入或不同租戶的畫面；見 resourceIdentity() 的隔離說明。
+    // 下一個登入或不同租戶的畫面。
     if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) {
       returnTrigger = undefined;
-      transferReceipts.clear(); transferCheck = undefined; decisionNotice = unknownDecision = undefined;
+      transferReceipts.clear(); transferCheck = undefined; decisionNotice = undefined;
       pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
     }
     const focused = doc.activeElement?.id;
     const continuation = pendingWorkContinuation && onWork(pendingWorkContinuation) ? pendingWorkContinuation : undefined;
     const before = pressed && field(pressed)?.getBoundingClientRect();
     const thread = state.route?.group === 'thread' && state.data
-      ? resourceIdentity(state.context, threadId) : undefined;
+      ? ui.resourceKey() : undefined;
     const inputs = thread && thread === shownThread ? THREAD_INPUTS.map(id => [id, field(id)?.value]) : [];
     shownThread = thread;
     if (state.phase === 'SIGNED_OUT') root.innerHTML = renderLogin();
@@ -1208,7 +1206,8 @@ export function mount(doc, fetchSession) {
     else if (state.route?.group === 'work') root.innerHTML = renderWork(state);
     else if (state.route?.group === 'decisions') root.innerHTML = renderDecisions(state);
     else if (state.route?.group === 'decision') {
-      const notice = decisionNotice?.identity === resourceIdentity(state.context, threadId) ? decisionNotice?.text : undefined;
+      const notice = decisionNotice?.token === state.token ? decisionNotice.text :
+        state.decisionNotFound ? '沒有查到上次送出的決定，這筆仍在等待決定。請重新選擇，只有先到的一筆會成立。' : undefined;
       root.innerHTML = renderDecision(state, notice);
     }
     else if (THREAD_SUBVIEWS[state.route?.group]) root.innerHTML = THREAD_SUBVIEWS[state.route.group](state, threadId);
@@ -1226,7 +1225,7 @@ export function mount(doc, fetchSession) {
           pendingWorkContinuation = undefined;
         }
       }
-      root.innerHTML = renderThread(state, transferReceipts.get(resourceIdentity(state.context, threadId)), pendingConfirmation, continuationRevokedNotice, transferCheck);
+      root.innerHTML = renderThread(state, transferReceipts.get(thread), pendingConfirmation, continuationRevokedNotice, transferCheck);
     }
     else root.innerHTML = renderHome(state);
     for (const [id, value] of inputs) {
@@ -1531,7 +1530,7 @@ export function mount(doc, fetchSession) {
       return;
     }
     transferCheck = undefined;
-    transferReceipts.set(resourceIdentity(context, route.id), { ...receipt, evidence });
+    transferReceipts.set(ui.resourceKey(), { ...receipt, evidence });
     ui.forget(route, pending.key);
     await ui.refresh();
   }
@@ -1615,20 +1614,6 @@ export function mount(doc, fetchSession) {
     }
   }
 
-  // 讀取決定。先前送出的結果不明而這筆仍待決定時，說明原請求沒有成立，由真人重新選擇。
-  async function readDecision(id, load) {
-    decisionNotice = undefined;
-    const identity = resourceIdentity(ui.state.context, id);
-    await load();
-    const { route, phase, data, context } = ui.state;
-    if (unknownDecision !== identity || route?.group !== 'decision' || phase !== 'READY' ||
-        resourceIdentity(context, route.id) !== identity) return;
-    unknownDecision = undefined;
-    if (data.status === 'PENDING') {
-      decisionNotice = { identity, text: '沒有查到上次送出的決定，這筆仍在等待決定。請重新選擇，只有先到的一筆會成立。' };
-    }
-  }
-
   function warnWork(message) {
     const notice = field('work-error');
     notice.textContent = message;
@@ -1637,14 +1622,15 @@ export function mount(doc, fetchSession) {
 
   // 三種決定共用 DEV-71 選項、單次送出及原頁查核。HTTP 契約分別綁定選項欄位與批准。
   async function submitDecision(action) {
-    const { token, data, route, context } = ui.state;
+    const { token, data, route } = ui.state;
     const work = route.group === 'work';
-    const identity = resourceIdentity(context, route.id);
+    const generation = sessionGeneration;
+    const identity = ui.resourceKey();
     const option = data.options.find((_, i) => field(`decision-option-${i}`)?.checked);
     if (!option) {
       const text = '請先選擇一項決定，再送出。';
       if (work) return warnWork(text);
-      decisionNotice = { identity, text };
+      decisionNotice = { token, text };
       return render();
     }
     return guarded(async () => {
@@ -1654,19 +1640,17 @@ export function mount(doc, fetchSession) {
         await ui.submit(token, action, { [work ? 'selected_option_id' : 'option_id']: option.option_id });
       } catch (error) { refusal = error; }
       const next = ui.state;
-      if (next.route?.group !== route.group || resourceIdentity(next.context, next.route.id) !== identity) return;
-      if (next.phase === 'CHECK_ORIGINAL') {
-        if (!work) unknownDecision = identity;
-        return;
-      }
+      if (generation !== sessionGeneration || ui.resourceKey() !== identity || next.phase === 'CHECK_ORIGINAL') return;
       if (next.phase === 'ERROR') {
         if (work) return; // 工作版本衝突由原工作頁提示，保留人工查核入口。
         refusal = next.error;
       }
       if (!refusal && next.phase !== 'RECEIVED') return;
-      await ui.refresh();
-      if (!work && refusal && ui.state.phase === 'READY') {
-        decisionNotice = { identity, text: `這次決定沒有成立：${refusal.detail || '這份內容已不能送出'}。以下是目前狀態。` };
+      const refresh = ui.refresh();
+      const reading = ui.state.token;
+      await refresh;
+      if (!work && refusal && ui.state.token === reading && ui.state.phase === 'READY') {
+        decisionNotice = { token: reading, text: `這次決定沒有成立：${refusal.detail || '這份內容已不能送出'}。以下是目前狀態。` };
       }
     });
   }
@@ -1773,6 +1757,7 @@ export function mount(doc, fetchSession) {
         return input.focus();
       }
       const generation = ++sessionGeneration;
+      transferCheck = undefined;
       return guarded(async () => {
         const switching = ui.switchStore(api, destination);
         render();
@@ -1817,7 +1802,7 @@ export function mount(doc, fetchSession) {
     if (act === 'open-work') {
       const { route, data } = ui.state;
       if (route?.group === 'thread') {
-        const receipt = transferReceipts.get(resourceIdentity(ui.state.context, route.id));
+        const receipt = transferReceipts.get(ui.resourceKey());
         if (!item || failedTransferWork(ui.state, receipt) !== item) return;
         return guarded(() => ui.open({ group: 'work', id: item, source: 'thread',
           transferCase: receipt.caseId, transferSession: receipt.sessionId },
@@ -1828,7 +1813,9 @@ export function mount(doc, fetchSession) {
         { entry: 'work-heading', trigger: `open-work-${item}`, fallback: 'works-heading' }));
     }
     if (Object.hasOwn(NOTICE_WRITES, act) || act === 'resend-attention') {
-      const { route, token, canRetry, data, context } = ui.state;
+      const { route, token, canRetry, data } = ui.state;
+      const generation = sessionGeneration;
+      const identity = ui.resourceKey();
       if (route?.group !== 'notifications' || data?.work_id !== route.id) return;
       const note = data.items?.find(n => n.notification_id === item);
       const retry = act === 'resend-attention';
@@ -1837,9 +1824,7 @@ export function mount(doc, fetchSession) {
         if (retry) await ui.resend(token);
         else await ui.submit(token, act, { notification_id: item, if_match_version: note.attention.version });
         const next = ui.state;
-        if (next.route?.group === route.group && next.route.id === route.id &&
-            next.context?.tenant_id === context.tenant_id && next.context?.actor_id === context.actor_id &&
-            next.context?.login_ref === context.login_ref &&
+        if (generation === sessionGeneration && ui.resourceKey() === identity &&
             ['RECEIVED', 'CHECK_ORIGINAL'].includes(next.phase)) await ui.refresh();
       });
     }
@@ -1868,12 +1853,12 @@ export function mount(doc, fetchSession) {
     if (act === 'open-decision') {
       const decision = ui.state.data?.items?.find(d => d.id === item);
       if (ui.state.route?.group !== 'decisions' || !decision) return;
-      return guarded(() => readDecision(decision.id, () => ui.open(
+      return guarded(() => ui.open(
         { group: 'decision', id: decision.id, query: decision.kind === 'refund' ? { purpose: 'refund' } : {} },
-        { entry: 'decision-heading', trigger: `open-decision-${decision.id}`, fallback: 'decisions-heading' })));
+        { entry: 'decision-heading', trigger: `open-decision-${decision.id}`, fallback: 'decisions-heading' }));
     }
     if (act === 'recheck' && ui.state.route?.group === 'decision') {
-      return guarded(() => readDecision(ui.state.route.id, () => ui.refresh()));
+      return guarded(() => ui.refresh());
     }
     if (act === 'view-citations' || act === 'view-receipts' || act === 'view-audio') {
       const group = { 'view-citations': 'threadCitations', 'view-receipts': 'threadReceipts', 'view-audio': 'threadAudio' }[act];
@@ -1951,13 +1936,16 @@ export function mount(doc, fetchSession) {
     // 尚未查到原轉接時，真人決定以原鍵再送一次。被拒或回應又中斷時先重讀並以原鍵查核，不直接
     // 顯示成衝突：最可能的原因就是原請求已經成立。
     if (act === 'resend-transfer') {
-      const { token, route, data, pending } = ui.state;
+      const { token, data, pending } = ui.state;
+      const generation = sessionGeneration;
+      const identity = ui.resourceKey();
       if (!pending?.unknown || transferCheck?.key !== pending.key || transferCheck.outcome !== 'NOT_FOUND') return;
       const sessionId = pending.body.session_id, caseId = caseOf(data, sessionId);
       return guarded(async () => {
         await ui.resend(token);
-        const { phase, context, receipt } = ui.state;
-        if (phase === 'RECEIVED') transferReceipts.set(resourceIdentity(context, route.id),
+        if (generation !== sessionGeneration || ui.resourceKey() !== identity) return;
+        const { phase, receipt } = ui.state;
+        if (phase === 'RECEIVED') transferReceipts.set(identity,
           { ...receipt, caseId, sessionId, localAttempt: pending.key });
         else if (phase !== 'CHECK_ORIGINAL') return;
         await ui.refresh();
@@ -2111,7 +2099,8 @@ export function mount(doc, fetchSession) {
       });
     }
     if (act === 'transfer') {
-      const threadId = ui.state.route.id;
+      const identity = ui.resourceKey();
+      const generation = sessionGeneration;
       const session_id = field('transfer-session').value;
       const case_id = caseOf(ui.state.data, session_id);
       return guarded(async () => {
@@ -2123,8 +2112,9 @@ export function mount(doc, fetchSession) {
         // state.context／route.id 必然仍是送出當下的那個身分與 Thread，用它們算出的鍵不會
         // 把這次收據寫到別的租戶或別的 Thread 格子裡。多記住 case_id／session_id，之後才能
         // 用 transfer-evidence 依這一次嘗試本身（不是 session 目前連線狀態）查核結果。
+        if (generation !== sessionGeneration || ui.resourceKey() !== identity) return;
         if (ui.state.phase === 'RECEIVED') {
-          transferReceipts.set(resourceIdentity(ui.state.context, threadId),
+          transferReceipts.set(identity,
             { ...ui.state.receipt, caseId: case_id, sessionId: session_id, localAttempt });
           await ui.refresh();
         }
@@ -2136,16 +2126,15 @@ export function mount(doc, fetchSession) {
     // 的 #pending／CHECK_ORIGINAL 狀態——有收據就代表那次轉接已經確定送出，結果不明的由
     // checkTransfer() 處理。
     if (act === 'check-transfer') {
-      const threadId = ui.state.route.id;
-      const context = ui.state.context;
-      const key = resourceIdentity(context, threadId);
+      const { context, token, route: { id: threadId } } = ui.state;
+      const key = ui.resourceKey();
       const receipt = transferReceipts.get(key);
       if (!receipt?.attempt_id || !receipt.caseId || !receipt.sessionId) return;
       return guarded(async () => {
         let evidence, failure;
         try { evidence = await transferEvidence(context, threadId, receipt); } catch (error) { failure = error; }
         // 查核期間身分或 Thread 已經換過（晚到回應），這次結果不屬於目前畫面，不套用。
-        if (resourceIdentity(ui.state.context, ui.state.route?.id) !== key) return;
+        if (ui.state.token !== token || transferReceipts.get(key) !== receipt) return;
         if (failure) {
           // 401/403：清除受限資料並停止續辦（含這筆殘留的轉接收據，見 render() 身分終止時
           // 清空 transferReceipts 的既有處理）。其餘（逾時／5xx／網路）暫時性失敗，標記

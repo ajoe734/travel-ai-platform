@@ -448,6 +448,7 @@ export class Interaction {
         const { settled, pending: next } = confirmWeak(pending, outcome);
         if (settled === 'RESOLVED' || settled === 'CLEARED') {
           this.#pending.delete(resource);
+          if (route.group === 'decision' && settled === 'CLEARED') this.#state.decisionNotFound = true;
           // 弱證據（claim／release）的 RESOLVED 刻意不淘汰鍵：body 帶的 expected_epoch 一旦真的
           // 生效就會往前推進，同一個 expected_epoch 之後只可能是同一次嘗試的字面重送，不是真人
           // 有意識選擇再做一次同樣的操作——繼續沿用鍵，讓伺服器既有的鍵去重擋下，不產生第二筆

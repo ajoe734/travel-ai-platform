@@ -1717,7 +1717,7 @@ test('受管切店後同編號的未確定決定分店查回，重新選擇只�
   const { x, html } = d;
   const nonces = [];
   let challenge = 0;
-  srv.addRoute('/v1/refunds/p1/challenge', () => json({ ...d.cards.p1, nonce: 'fresh-' + ++challenge }));
+  srv.addRoute('/v1/refunds/p1/challenge', () => json({ ...d.cards.p1, nonce: 'challenge-nonce-' + ++challenge }));
   srv.addRoute('/v1/refunds/p1/decide', options => {
     nonces.push(options.headers['X-Approval-Nonce']);
     return json({}, 504);
@@ -1732,9 +1732,9 @@ test('受管切店後同編號的未確定決定分店查回，重新選擇只�
     await x.click('open-decisions');
     await d.open('p1');
     assert.equal(html().includes('沒有查到上次送出的決定'), tenant === 'A');
-    assert.doesNotMatch(html(), / checked|fresh-/);
+    assert.doesNotMatch(html(), / checked|challenge-nonce-/);
     assert.equal(nonces.length, challenge - 1);
     await d.choose(1);
   }
-  assert.deepEqual(nonces, ['fresh-1', 'fresh-2', 'fresh-3']);
+  assert.deepEqual(nonces, ['challenge-nonce-1', 'challenge-nonce-2', 'challenge-nonce-3']);
 });
