@@ -506,7 +506,8 @@ async function switchStoreReflowed(page, scenario, testInfo, lens) {
   expect(query.headers()['x-store-snapshot']).toBe(second.store_snapshot);
   await expect(app(page)).toContainText('讀取中');
   await press(page, 'logout-btn');
-  scenario.fault('context', { response: { status: 200, json: first } });
+  const returned = { ...first, login_ref: 'f'.repeat(32), store_snapshot: 'f'.repeat(64) };
+  scenario.fault('context', { response: { status: 200, json: returned } });
   await login(page);
   await page.fill('#thread-id-input', ID.thread);
   const input = await page.locator('#thread-id-input').elementHandle();
@@ -516,11 +517,51 @@ async function switchStoreReflowed(page, scenario, testInfo, lens) {
   expect(await input.evaluate(el => el.isConnected && el.value)).toBe(ID.thread);
   await expect(app(page)).not.toContainText('山海限定工作');
   await expect(app(page)).toContainText('海行旅行社');
+  // 同一分頁的未送交代只在原身分、原案件重驗成功後恢復。每次登入換發快照。
+  const start = scenario.calls.length;
+  const intent = '不對外的集合說明';
+  const works = { response: { status: 200, json: { items: [] } } };
+  async function openDraft(context) {
+    scenario.fault('works', works);
+    await press(page, 'open-works-btn');
+    scenario.fault('home', { response: { status: 200, json: { items: [],
+      available_cases: [{ case_id: ID.case, label: '集合說明' }] } } });
+    const home = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/v1/workbench/home'));
+    await press(page, 'open-proposal-btn');
+    await expect(page.locator('#proposal-heading')).toBeFocused();
+    expect((await home).headers()['x-store-snapshot']).toBe(context.store_snapshot);
+  }
+  await openDraft(returned);
+  await page.selectOption('#proposal-case', ID.case);
+  await page.fill('#proposal-intent', intent);
+  scenario.fault('works', { response: { status: 401, json: { code: 'SESSION_INVALID' } } });
+  await page.locator('#back-btn').press('Enter');
+  await expect(app(page)).toContainText('登入逾時');
+  await expect(page.locator('#proposal-intent')).toHaveCount(0);
+  const renewed = { ...first, login_ref: 'd'.repeat(32), store_snapshot: 'd'.repeat(64) };
+  scenario.fault('context', { response: { status: 200, json: renewed } });
+  await login(page);
+  await openDraft(renewed);
+  await expect(page.locator('#proposal-case')).toHaveValue(ID.case);
+  await expect(page.locator('#proposal-intent')).toHaveValue(intent);
+  scenario.fault('works', works);
+  await page.locator('#back-btn').press('Enter');
+  await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await page.locator('#back-btn').press('Enter');
+  await expect(page.locator('#open-works-btn')).toBeFocused();
   scenario.revoked = true;
   await press(page, 'open-works-btn');
   await expect(page.locator('#login-btn')).toBeVisible();
   await expect(app(page)).not.toContainText('海行旅行社');
   await expect(page.locator('#open-decisions-btn, #switch-store-btn')).toHaveCount(0);
+  scenario.revoked = false;
+  const restored = { ...first, login_ref: 'e'.repeat(32), store_snapshot: 'e'.repeat(64) };
+  scenario.fault('context', { response: { status: 200, json: restored } });
+  await login(page);
+  await openDraft(restored);
+  await expect(page.locator('#proposal-case')).toHaveValue('');
+  await expect(page.locator('#proposal-intent')).toHaveValue('');
+  expect(scenario.calls.slice(start).every(call => call.method === 'GET')).toBe(true);
 }
 
 const LONG_CASE = { long: true, voiceAudio: ['CONSENT_REQUIRED', 'DENIED'], transcriptAudio: ['REDACTED'] };
