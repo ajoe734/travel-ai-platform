@@ -2415,6 +2415,11 @@ def _shadow_recovery_proof(
     # 不能讓較晚的略過掩蓋另一個尚未產生 CheckRun 的在途執行。
     if any(run.get("status") != "completed" for run in runs.values()):
         return None
+    # 查詢 GitHub 期間 owner 可能已撤銷或重交同一 SHA。每次寫入前均重讀看板。
+    latest = next((row for row in load_status(config).get("tasks", []) if row.get("id") == task["id"]), {})
+    if (not _current_approval(latest, repo, number)
+            or latest["candidate_review_handoff"] != task["candidate_review_handoff"]):
+        return None
     return {"handoff": task["candidate_review_handoff"], "checks": gaps, "baseline": baseline,
             "after": max(shadows).isoformat()}
 
@@ -2531,6 +2536,7 @@ def trigger_candidate_full_ci(
             if (not (entry.get("merge_readiness") or {}).get("shadowed_checks")
                     or not (config.get("github_bus", {}).get("auto_merge") or {}).get("enabled")
                     or not (config.get("paths") or {}).get("github_bus_state")
+                    or not (config.get("paths") or {}).get("status_file")
                     or method != "label" or label != "ci-full" or not _current_approval(task, repo, number)
                     or (not previous and task.get("ci_status") != "success")):
                 continue
