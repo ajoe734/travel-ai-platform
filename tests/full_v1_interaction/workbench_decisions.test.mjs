@@ -1585,3 +1585,42 @@ test('受管重驗後同店換人或換 owner 的同編號 Thread 不讀取原�
   await open('transfer');
   assert.equal(ui.state.pending?.key, key);
 });
+
+test('受管 401 後未送草稿限原店、原 owner 與 actor 讀回，重新授權也不可復原已撤權的草稿', async () => {
+  const { srv, x, ui, open, login, html } = await managedDesk();
+  await open('propose');
+  x.input('proposal-case', 'c1');
+  x.input('proposal-intent', privateIntent);
+  const oldToken = ui.state.token;
+  async function expire() {
+    srv.expire();
+    await x.click('back');
+    assert.equal(ui.state.phase, 'EXPIRED');
+    assert.throws(() => ui.draft('propose'), { code: 'STALE_FORM' });
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /僅供內部參考/);
+  }
+  await expire();
+  for (const [actor, owner] of [['staff-2', 'staff'], ['staff-1', 'other']]) {
+    await login(actor, owner);
+    await open('propose');
+    assert.equal(x.e('proposal-intent').value, '');
+    await expire();
+  }
+  await login();
+  await srv.switchTo(x, 'B');
+  await x.click('open-proposal');
+  assert.equal(x.e('proposal-intent').value, '');
+  await x.click('back');
+  await srv.switchTo(x, 'A');
+  await x.click('open-proposal');
+  assert.equal(x.e('proposal-intent').value, privateIntent);
+  assert.throws(() => ui.edit(oldToken, 'propose', {}), { code: 'STALE_FORM' });
+  srv.addRoute('/v1/workbench/home', () => json({}, 403));
+  await x.click('back');
+  assert.equal(ui.state.phase, 'DENIED');
+  srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+  await login();
+  await open('propose');
+  assert.equal(x.e('proposal-intent').value, '');
+  assert.ok(!srv.requests.some(r => r.key || JSON.stringify(r).includes('僅供內部參考')));
+});

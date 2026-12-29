@@ -525,7 +525,8 @@ test('切店找不到本人、登入過期或無法查回原店讀權時不恢�
     });
     await ui.connect(team(), 'staff');
     await ui.open(route);
-    ui.edit(ui.state.token, 'reply', { message: '應清除' });
+    const draft = { message: '只供本人續填' };
+    ui.edit(ui.state.token, 'reply', draft);
     await ui.connect(managed, 'staff');
     await ui.switchStore(managed, 'B');
     assert.equal(count, expectedCount);
@@ -534,9 +535,10 @@ test('切店找不到本人、登入過期或無法查回原店讀權時不恢�
     assert.equal(ui.state.route, undefined);
     assert.deepEqual(ui.state.actions, []);
     assert.deepEqual(reads, []);
+    assert.throws(() => ui.draft('reply'), { code: 'STALE_FORM' });
     await ui.connect(team(), 'staff');
     await ui.open(route);
-    assert.equal(ui.draft('reply'), undefined);
+    assert.deepEqual(ui.draft('reply'), expected === 'EXPIRED' ? draft : undefined);
   }
 });
 

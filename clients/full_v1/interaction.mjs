@@ -204,10 +204,12 @@ export class Interaction {
     this.#state = { phase, actions: [] };
   }
 
-  // 身分真正終止（使用者主動登出，或伺服器撤權）才清空重送記憶；switchStore／connect 走的
-  // #reset() 不清——見 #lastAttempt 宣告處的說明，否則會戳破重送安全網。
+  // 逾時只讓未送出的文字草稿等候本人重驗。素材、同意、決定與已送出待查的內容不能跨登入。
   #endSession(phase) {
-    this.#drafts.clear();
+    for (const [key, draft] of this.#drafts) {
+      if (phase !== 'EXPIRED' || draft.submitted ||
+          ['input', 'attach', 'consent', 'accept', 'choose', 'submit'].includes(draft.action)) this.#drafts.delete(key);
+    }
     this.#lastAttempt.clear();
     // 已送出的操作可能在登出後才成立。只留同一身分原鍵查核需要的欄位，
     // 不跨登入保留交代原文、訊息、素材、停止原因或一次性批准。
@@ -411,7 +413,7 @@ export class Interaction {
       // 案件失效或已無交代權限時清掉該店的草稿。空清單也必須處理，不能等表單再次出現。
       if (route.group === 'home' && route.draftId) {
         const key = this.#draftKey('propose');
-        const draft = this.#drafts.get(key);
+        const draft = this.#drafts.get(key)?.fields;
         if (draft && (!view.actions.includes('propose') ||
             (draft.case && !view.data.available_cases?.some(c => c.case_id === draft.case)))) this.#drafts.delete(key);
       }
@@ -483,12 +485,12 @@ export class Interaction {
 
   edit(token, action, fields) {
     check(token === this.#serial && this.#state.actions.includes(action) && object(fields), 'STALE_FORM');
-    this.#drafts.set(this.#draftKey(action), copy(fields));
+    this.#drafts.set(this.#draftKey(action), { action, fields: copy(fields) });
   }
 
   draft(action) {
     check(this.#state.actions.includes(action), 'STALE_FORM');
-    return copy(this.#drafts.get(this.#draftKey(action)));
+    return copy(this.#drafts.get(this.#draftKey(action))?.fields);
   }
 
   async submit(token, action, fields = this.draft(action)) {
@@ -544,6 +546,8 @@ export class Interaction {
     const command = { action, body, version, key };
     if (reusable) this.#lastAttempt.set(attemptKey, { key });
     const pending = { action, key: command.key, body };
+    const edited = this.#drafts.get(draft);
+    if (edited) edited.submitted = true;
     this.#pending.set(resource, pending);
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
@@ -592,6 +596,7 @@ export class Interaction {
         return;
       }
       const unknown = !error.status || error.status >= 500 || error.status === 408;
+      if (edited && !unknown) edited.submitted = false;
       if (previous) this.#pending.set(resource, previous);
       else if (unknown) this.#pending.set(resource, { ...pending, unknown: true });
       else this.#pending.delete(resource);
