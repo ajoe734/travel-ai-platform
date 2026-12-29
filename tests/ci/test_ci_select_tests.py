@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -117,7 +118,8 @@ class Repo:
 
 @pytest.fixture
 def repo(tmp_path):
-    return Repo(tmp_path)
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        yield Repo(Path(directory))
 
 
 def assert_full(result, reason):
@@ -754,7 +756,11 @@ def hidden(tmp_path_factory):
     回傳 {寫法: 選案理由}，漏選時是空清單。每個寫法都先確認變更前通過、變更後失敗，才算真的有引用。
     執行期才知道的名稱由環境變數傳入。
     """
-    repo = Repo(tmp_path_factory.mktemp("hidden"))
+    with TemporaryDirectory(dir=tmp_path_factory.mktemp("hidden")) as directory:
+        return _hidden_plans(Repo(Path(directory)))
+
+
+def _hidden_plans(repo):
     repo.write("helper.py", HELPER.format(1))
     repo.write("runner.py", "def run(module, name):\n    return getattr(module, name)()\n")
     repo.write("lister.py", "def every(module):\n    return [value() for name, value in vars(module).items() if name[:5] == 'test_']\n")
@@ -1398,10 +1404,11 @@ def test_missing_base_runs_everything(repo, base):
 
 def test_shallow_checkout_without_the_base_runs_everything(repo, tmp_path_factory):
     repo.edit("docs/guide.md")
-    shallow = tmp_path_factory.mktemp("shallow") / "copy"
-    subprocess.run(["git", "clone", "-q", "--depth=1", repo.root.as_uri(), str(shallow)], check=True, capture_output=True)
-    assert_full(ci.plan(shallow, repo.base, "HEAD"), "取不到")
-    assert_full(ci.plan(shallow, "HEAD^1", "HEAD"), "取不到")
+    with TemporaryDirectory(dir=tmp_path_factory.mktemp("shallow")) as directory:
+        shallow = Path(directory) / "copy"
+        subprocess.run(["git", "clone", "-q", "--depth=1", repo.root.as_uri(), str(shallow)], check=True, capture_output=True)
+        assert_full(ci.plan(shallow, repo.base, "HEAD"), "取不到")
+        assert_full(ci.plan(shallow, "HEAD^1", "HEAD"), "取不到")
 
 
 def test_empty_difference_runs_everything(repo):
