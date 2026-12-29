@@ -55,19 +55,17 @@ def external_imports(source, importer, tracked):
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and not node.level:
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             modules.add(node.module)
 
     external = set()
     for name in modules:
         top = name.partition(".")[0]
         target = Path(*name.split("."))
-        if top in sys.stdlib_module_names or target in tracked or importer.parent / target in tracked:
+        if top == "tests" and (not importer.parts or importer.parts[0] != "tests"):
+            external.add(top)
             continue
-        # specs/full_v1/authorization/README.md 記錄的舊測試延遲匯入。
-        if (importer == Path("services/authorization/repository.py")
-                and name == "full_v1.authorization.memory"
-                and Path("tests") / target in tracked):
+        if top in sys.stdlib_module_names or target in tracked or importer.parent / target in tracked:
             continue
         external.add(top)
     return external

@@ -10,18 +10,23 @@ SD-A-10). SD-A-09's cross-language canonicalization vectors and SD-A-11/12
 scope and are not covered here.
 
 This is a pure in-process unittest suite — no database, HTTP server or
-external connector. Persistence is services/authorization/repository.py's
-InMemoryAuthorizationRepository, an explicit stand-in for ENG-02.
+external connector. Persistence is tests/full_v1/authorization/memory.py's
+InMemoryAuthorizationRepository, an explicit test double; production
+persistence lives in services/authorization/repository.py's
+PostgresAuthorizationRepository.
 """
 from __future__ import annotations
 
 import itertools
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 import unicodedata
 
 from services.authorization import canonical_json
 from services.authorization.errors import AuthorizationError
-from services.authorization.repository import InMemoryAuthorizationRepository
+from tests.full_v1.authorization.memory import InMemoryAuthorizationRepository
 from services.authorization.service import AuthorizationService
 
 TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -1152,6 +1157,57 @@ class Round2RetrofitTests(unittest.TestCase):
             svc.mark_dispatched(tenant_id=TENANT, authorization_id=authorization["id"], now="2026-11-26T06:05:00Z")
         self.assertEqual(ctx.exception.code, "AUTHORIZATION_REVOKED")
         self.assertFalse(svc.repository.is_dispatched(TENANT, authorization["id"]))
+
+
+class ProductionRepositoryIsolationTests(unittest.TestCase):
+    """FV1-UI-MERCHANT-DEV-4: 正式授權儲存模組不得代轉或載入測試替身。"""
+
+    def test_production_repository_exposes_no_getattr_or_test_double_even_with_tests_on_sys_path(self):
+        import services.authorization.repository as auth_repo
+
+        self.assertFalse(hasattr(auth_repo, "__getattr__"))
+        self.assertTrue(hasattr(auth_repo, "PostgresAuthorizationRepository"))
+        tests_dir = str(Path(__file__).resolve().parent)
+        original_path = list(sys.path)
+        sys.path.insert(0, tests_dir)
+        try:
+            self.assertFalse(hasattr(auth_repo, "InMemoryAuthorizationRepository"))
+            with self.assertRaises(AttributeError):
+                getattr(auth_repo, "InMemoryAuthorizationRepository")
+            with self.assertRaises(ImportError):
+                exec("from services.authorization.repository import InMemoryAuthorizationRepository", {})
+        finally:
+            sys.path[:] = original_path
+
+    def test_production_repository_isolated_subprocess_never_loads_test_double(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        tests_dir = repo_root / "tests"
+        script = (
+            "import sys\n"
+            "root, tests_dir, mode = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "sys.path.insert(0, root)\n"
+            "if mode == 'with_tests':\n"
+            "    sys.path.insert(0, tests_dir)\n"
+            "import services.authorization.repository as r\n"
+            "assert not hasattr(r, '__getattr__'), 'unexpected __getattr__'\n"
+            "assert hasattr(r, 'PostgresAuthorizationRepository')\n"
+            "assert not hasattr(r, 'InMemoryAuthorizationRepository')\n"
+            "try:\n"
+            "    getattr(r, 'InMemoryAuthorizationRepository')\n"
+            "except AttributeError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise AssertionError('expected AttributeError')\n"
+        )
+        for mode in ("isolated", "with_tests"):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", script, str(repo_root), str(tests_dir), mode],
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

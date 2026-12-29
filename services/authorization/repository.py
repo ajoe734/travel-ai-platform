@@ -40,17 +40,6 @@ _SERVER_NOW_COMMANDS = {
 }
 
 
-def __getattr__(name):
-    # 舊測試的 import 相容層。正式套件不包含測試替身。
-    if name == "InMemoryAuthorizationRepository":
-        try:
-            from full_v1.authorization.memory import InMemoryAuthorizationRepository
-        except ModuleNotFoundError as error:
-            raise AttributeError(name) from error
-        return InMemoryAuthorizationRepository
-    raise AttributeError(name)
-
-
 def ref(tenant, key):
     return {"tenant_id": tenant, "id": str(key)}
 
