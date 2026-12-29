@@ -186,6 +186,12 @@ def _load_registered_sources(ctx, channel, connectors, source_resolver, now):
     return registry
 
 
+def _start_sequence(value, name):
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{name}格式錯誤")
+    return tuple(value)
+
+
 def _resolve_source_input(ctx, channel, raw, *, registry, connectors, allowed_services=None):
     scope = Scope(ctx.tenant, ctx.tenant)
     if isinstance(raw, Source):
@@ -1080,13 +1086,32 @@ class Onboarding:
             raise ValueError("此操作必須透過受管來源與題庫派送")
         return self._change(ctx, channel, expected_revision, action, args)
 
+    def _start_sources(self, ctx, channel, services, raw_sources):
+        # 明列空清單代表不帶入任何來源，省略時才自動選取適用的登記來源。
+        if raw_sources is not None:
+            raw_sources = _start_sequence(raw_sources, "來源")
+            if not raw_sources:
+                return ()
+        now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        registry = _load_registered_sources(ctx, channel, self.connectors, self.source_resolver, now)
+        if raw_sources is None:
+            return tuple(src for src in registry.values() if src.vertical is None or src.vertical in services)
+        return tuple(
+            _resolve_source_input(
+                ctx, channel, raw, registry=registry, connectors=self.connectors, allowed_services=services,
+            )
+            for raw in raw_sources
+        )
+
     def _change(self, ctx, channel, expected_revision, action, args, bank_vertical=None, run_id=None):
         revision, p, data = _load(ctx, channel)
         if type(expected_revision) is not int or expected_revision != revision:
             raise ValueError("導入版本已變更，請重新載入")
         starting = action == "START" and not revision
         if starting:
-            services = tuple(args["services"])
+            services = _start_sequence(args.get("services"), "服務")
+            if not services:
+                raise ValueError("請指定導入服務")
             _names(services)
         elif not p:
             raise ValueError("尚未選擇工作")
@@ -1102,48 +1127,33 @@ class Onboarding:
         detail = {}
         if starting:
             unknown = [s for s in services if s not in BUILTIN_VERTICALS]
-            if not unknown:
-                p = Progress(Scope(ctx.tenant, ctx.tenant), services, tuple(args["work"]), channel)
-            else:
-                scope = Scope(ctx.tenant, ctx.tenant)
-                description = args.get("description", "")
-                if not isinstance(description, str):
-                    raise ValueError("商家說明必須為文字")
-                supplied_raw = args.get("vertical_configs", ())
-                now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
-                registry = _load_registered_sources(ctx, channel, self.connectors, self.source_resolver, now)
-                if "sources" in args and args["sources"] is not None:
-                    raw_sources = args["sources"]
-                    if not isinstance(raw_sources, Sequence) or isinstance(raw_sources, (str, bytes, Mapping)):
-                        raise ValueError("來源格式錯誤")
-                    initial_sources = tuple(
-                        _resolve_source_input(
-                            ctx, channel, raw, registry=registry,
-                            connectors=self.connectors, allowed_services=services,
-                        )
-                        for raw in raw_sources
-                    )
-                else:
-                    initial_sources = tuple(
-                        src for src in registry.values()
-                        if src.vertical is None or src.vertical in services
-                    )
-                supplied_map = {}
-                for raw_cfg in supplied_raw:
-                    cfg = _parse_supplied_vertical_config(raw_cfg, scope)
-                    if cfg.name in supplied_map:
-                        raise ValueError("重複的業態設定")
-                    if cfg.name not in unknown:
-                        raise ValueError("業態設定未包含於服務範圍")
-                    supplied_map[cfg.name] = cfg
-                requested_work = tuple(args["work"]) if "work" in args and args["work"] is not None else None
+            if not unknown and not args.get("work"):
+                raise ValueError("請指定導入工作")
+            work = args.get("work")
+            if work is not None:
+                work = _start_sequence(work, "工作")
+                _names(work)
+            scope = Scope(ctx.tenant, ctx.tenant)
+            description = args.get("description", "")
+            if not isinstance(description, str):
+                raise ValueError("商家說明必須為文字")
+            supplied_map = {}
+            for raw_cfg in _start_sequence(args.get("vertical_configs", ()), "業態設定"):
+                cfg = _parse_supplied_vertical_config(raw_cfg, scope)
+                if cfg.name in supplied_map:
+                    raise ValueError("重複的業態設定")
+                if cfg.name not in unknown:
+                    raise ValueError("業態設定未包含於服務範圍")
+                supplied_map[cfg.name] = cfg
+            initial_sources = self._start_sources(ctx, channel, services, args.get("sources"))
+            pending_saves = []
+            custom_configs = []
+            if unknown:
                 common_work = (
-                    tuple(dict.fromkeys(f for f in requested_work if f in COMMON_FIELDS))
-                    if requested_work is not None
+                    tuple(f for f in work if f in COMMON_FIELDS)
+                    if work is not None
                     else ("faq", "policy", "booking", "payment", "refund")
                 )
-                pending_saves = []
-                custom_configs = []
                 drafted_work = []
                 for svc in unknown:
                     latest_ver, existing = _load_tenant_vertical(ctx, svc)
@@ -1201,17 +1211,8 @@ class Onboarding:
                         pending_saves.append((1, draft.config))
                         custom_configs.append(draft.config)
                         drafted_work.extend(draft.merged_work)
-                if requested_work is not None:
-                    work = requested_work
-                else:
-                    work = tuple(dict.fromkeys(("faq", "policy", "booking", "payment", "refund", *drafted_work)))
-                p = Progress(scope, services, work, channel, vertical_configs=tuple(custom_configs))
-                for src in initial_sources:
-                    if src.operations and not set(src.operations) <= (OPERATIONS.keys() | p.custom_live_fields):
-                        raise ValueError("未知操作責任")
-                    p = p.add_source(src)
-                for version_no, cfg in pending_saves:
-                    _save_tenant_vertical(ctx, version_no, cfg)
+                if work is None:
+                    work = tuple(dict.fromkeys((*common_work, *drafted_work)))
                 detail = {
                     "vertical_drafts": {
                         vc.name: {
@@ -1223,6 +1224,13 @@ class Onboarding:
                         for vc in custom_configs
                     }
                 }
+            p = Progress(scope, services, work, channel, vertical_configs=tuple(custom_configs))
+            for src in initial_sources:
+                if src.operations and not set(src.operations) <= (OPERATIONS.keys() | p.custom_live_fields):
+                    raise ValueError("未知操作責任")
+                p = p.add_source(src)
+            for version_no, cfg in pending_saves:
+                _save_tenant_vertical(ctx, version_no, cfg)
             data = dict(questions=[], policies={}, activations={}, visited=[])
         elif action == "CONFIRM_VERTICAL":
             vertical_key = args["vertical"]
