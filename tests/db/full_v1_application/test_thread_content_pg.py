@@ -625,16 +625,16 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
         ),
     )
     voice_binding = TrustedVoiceBinding(tenant, thread, voice_conv, voice_account, voice_conv, x["case"], voice_sid)
-    voice_route = VoiceRoute(voice_binding, voice_sid, voice_link["identity"]["subject"]["id"],
-                             voice_link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
-                             VerificationTier.CONTRACT_UNIT)
+    gateway_route = VoiceRoute(voice_binding, voice_sid, voice_link["identity"]["subject"]["id"],
+                               voice_link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
+                               VerificationTier.CONTRACT_UNIT)
 
     @contextmanager
     def gateway_tx(_route):
         with connect() as fresh, full_v1.store_transaction(fresh, tenant_id=tenant, actor_id=actor):
             yield fresh
 
-    gateway = connected(GatewayStore(voice=vs, transaction=gateway_tx, agent_options=None, segment=None), voice_route)
+    gateway = connected(GatewayStore(voice=vs, transaction=gateway_tx, agent_options=None, segment=None), gateway_route)
 
     runtime = ThreadRuntime(
         connect, lambda *_: True, "MOCK",
@@ -711,14 +711,14 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
                                            actor, "AUDIO", sample_audio(), sequence=3)
 
     # 4a. 同案斷線與認證接回（改口後、真人接手前），期間與接回後重讀時間線、逐字稿與錄音
-    send_media(gateway, voice_route, 1, "disconnected")
-    assert gateway.boundary.get_session(**voice_route.gateway()).state is SessionState.DISCONNECTED
+    send_media(gateway, gateway_route, 1, "disconnected")
+    assert gateway.boundary.get_session(**gateway_route.gateway()).state is SessionState.DISCONNECTED
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
         assert voice_repository.get_session(conn, tenant_id=tenant, session_id=voice_sid)["status"] == "DISCONNECTED"
     _assert_timeline_and_content("DISCONNECTED", "DISCONNECTED")
 
-    with gateway.store.control(voice_route) as (tx, voice_svc):
-        challenge_id = voice_svc.issue_resume_challenge(tx, **voice_route.local(), proof="verified", expires_at="infinity")
+    with gateway.store.control(gateway_route) as (tx, voice_svc):
+        challenge_id = voice_svc.issue_resume_challenge(tx, **gateway_route.local(), proof="verified", expires_at="infinity")
     reconnected, resumed = gateway.reconnect(tenant, voice_sid, challenge_id=challenge_id, proof="verified")
     assert reconnected.state is SessionState.ACTIVE and reconnected.connection_generation == 2
     assert resumed["id"] == voice_sid and resumed["status"] == "ACTIVE"
@@ -734,8 +734,8 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     _assert_timeline_and_content("TRANSFERRING", "TRANSFERRING")
     failed_record = gateway.transfer_result(tenant, voice_sid, missed.transfer_id, TransferState.FAILED_NO_AGENT)
     assert failed_record.state is TransferState.FAILED_NO_AGENT and failed_record.followup_preserved is True
-    with gateway.store.control(voice_route) as (tx, _):
-        local_transfer_id = gateway.store.transfer_id(tx, voice_route, missed.transfer_id)
+    with gateway.store.control(gateway_route) as (tx, _):
+        local_transfer_id = gateway.store.transfer_id(tx, gateway_route, missed.transfer_id)
         assert tx.execute("SELECT status, provider_result_ref FROM voice_transfer WHERE tenant_id=%s AND id=%s",
                           (tenant, local_transfer_id)).fetchone() == ("FAILED", missed.transfer_id)
         assert voice_repository.get_session(tx, tenant_id=tenant, session_id=voice_sid)["status"] == "ACTIVE"
