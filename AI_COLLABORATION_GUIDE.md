@@ -182,21 +182,109 @@ because its specifications and task packets are already accepted.
 
 ### Repository validation 與 Workbench browser 的觸發
 
-- 功能分支只由 PR 觸發，只推送分支不會有 CI。交接前需要 hosted 結果時，先開草稿 PR：
-  `gh pr create --draft --base dev`。草稿 PR 跑同一套檢查。
-  Workbench browser 另須符合流程檔的 `paths`。PR 與 base 有衝突時 GitHub 不會執行，先解衝突。
-- 審查前快速檢查通過即可交審，審查者不需等待完整檢查即可核准。核准後由派工器對該 SHA 加上 `ci-full`
-  標籤觸發一次完整檢查（同一 SHA 重啟或重複輪詢不會重複觸發；已有同 SHA 完整成功結果時直接沿用）。
-- 完整檢查合併門檻由 `tools/development-orchestrator/github_bus.py` 的明確清單把關：
-  `Repository validation`（`validate`、`db-migration-lifecycle`、`db-repository-tests`）與符合 `paths` 時的
-  `Workbench browser`（`workbench-browser`、`workbench-api-browser`）全部須為 `COMPLETED` + `SUCCESS`。
-  只過快速檢查、略過、neutral、取消、缺工作、事件或版本不符、或查詢失敗時都不會合併。
-- 未綁定看板任務卡的 PR 不會經過派工器，且 `dev` 沒有分支保護；合併前必須手動對該 PR 與 `dev` 的合併結果執行完整檢查並確認全數 `SUCCESS`，不得只憑快速檢查手動合併。
-- 同一 PR 推送新版本會取消舊版本的執行。不要重跑舊版本，它會反過來取消目前版本。
-- dev 與 main 的每個 push 都各自跑完，不會互相取消。Workbench browser 同樣只看 `paths`。
-- PR 執行測的是分支與 base 合併後的提交，GitHub 的 `head_sha` 仍是分支 head。引用時寫「PR 合併結果」，
-  並附日誌中的「實際檢出 SHA」與「PR head SHA」，不可寫成直接檢出 head 的結果。
-- 需要直接檢出指定 SHA 的正式收證，使用合併後 dev 的 push 執行與 merge SHA。
+功能分支推送後要有 PR 才會執行 CI。可先用 `gh pr create --draft --base dev` 開草稿，
+有合併衝突須先解決。PR 測試的是與 base 合併的結果，引用日誌時同列「PR head SHA」和
+「實際檢出 SHA」。需要直接檢出指定提交的收證，使用合併後 `dev` 的 push 與 merge SHA。
+
+| 事件 | 執行內容 |
+| --- | --- |
+| PR 開啟、更新、重開 | `pr-fast <head_sha>` 的 `validate-fast` 檢查原檔、連結、格式、Python 與原型語法、Node 回歸、OSS 清單和敏感資訊。以合併提交的 `HEAD^1` 選出受影響的非 DB 測試，至少兩個檔案時由 `--parallel-selected` 分兩組，兩組都須成功。取不到差異、共用依賴、未知影響或選不到測試時，整批執行原非 DB 命令。 |
+| PR 加上 `ci-full` | `pr-full <head_sha>` 執行 `validate`、`db-migration-lifecycle`、`db-repository-tests`。命中既有 `paths` 時還須執行 `workbench-browser` 與 `workbench-api-browser`。 |
+| 其他標籤 | `pr-label-only <head_sha>` 不啟動測試。快速或無關標籤的執行中，GitHub 可能列出 `SKIPPED` 的完整工作，不計為完整檢查成功。 |
+| `dev` 或 `main` 的 push | 每次 push 以各自的 `run_id` 執行原完整檢查，Workbench 沿用原路徑條件。 |
+
+快速檢查成功即可交審。核准後派工器以儲存庫、PR、SHA 和觸發方式記錄送出意圖。
+它會等候已啟動的完整檢查或沿用同版成功結果，重新輪詢或重啟不會再次加標籤。
+[完整檢查門檻](tools/development-orchestrator/docs/full-ci-gate.md)要求同一 PR、分支、head 和
+事件的最新必要流程及各工作皆為 `COMPLETED` 和 `SUCCESS`。只有快速成功、略過、取消、
+neutral、缺項、版本不符或查詢失敗均不能合併。未綁定看板的 PR 沒有派工器代查，
+合併前須對該 PR 與 `dev` 的合併結果人工觸發並逐項確認完整檢查通過。
+
+- **手動預跑**　高風險變更先確認 PR head 和該版的 Actions 紀錄。尚無完整執行才用
+  `gh pr edit <PR> --add-label ci-full`。若標籤是舊版留下，先用
+  `gh pr edit <PR> --remove-label ci-full`，再對新 head 加一次。同版手動移除再加會建立新事件，
+  不可用來輪詢。完整檢查失敗後，修正並推送新版本，重新交審。
+- **取消舊版**　新提交透過 `fast-<PR>` 取代舊快速執行。完整組依流程、PR 和 head 分開，
+  標籤事件不取消正在執行的同版檢查。只有 Repository validation 的 `validate` 工作有
+  `actions: write`。僅在 checkout 前的 `cancel-stale-full` 步驟匯出 `GH_TOKEN`，
+  checkout 關閉憑證保存，DB 與瀏覽器工作維持唯讀。此步驟在 `synchronize` 時
+  分頁核對兩個流程的路徑、PR 事件、編號、標題、狀態及 SHA，每次取消前重查 PR head。
+  即使新版移除了所有 Workbench 變更，仍能取消舊瀏覽器執行。fork 的唯讀權杖無法取消舊完整檢查，摘要會記錄限制。
+- **既有 PR**　讓切換前排隊或執行中的檢查跑完。保留已交審候選的 SHA，派工器可辨識原流程的
+  靜態名稱。下一次推送新提交才切換到快速檢查。不要重跑舊版。
+- **還原**　先讓已送出的候選完成或依流程退回。從當時的 `dev` 開還原 PR，反向套用本卡的
+  合併差異，連同兩份流程、選案器選項、測試與本節一起還原，保留後續無關變更。
+  比對 `324de116` 的原完整工作與路徑，維持派工器完整門檻。由獨審及 CI 核對還原 PR 的
+  三項或五項完整工作，合併後再確認 `dev` push 與下一張草稿 PR 各自有完整結果。
+  不改分支保護、不停止已在執行的工作。
+
+#### `CI-FAST-THEN-FULL-20261227` 退修與驗收
+
+[原 PR #577](https://github.com/ajoe734/travel-ai-platform/pull/577) 的 `8856ec09` 與
+`origin/dev@324de116` 合併為 `e7d272d9`，換負責人後由
+[PR #597](https://github.com/ajoe734/travel-ai-platform/pull/597) 接續。以下為 PR 合併結果或明列的本機檢查。
+
+**完整清單與測試數**　對兩份 YAML 的 `push`、15 條 Workbench 路徑、`validate` 的完整命令
+及其餘四個工作逐項比對，完整執行的命令相符。以 `db/requirements.txt` 安裝的 pytest 8.3.4
+執行 `python3 -m pytest --collect-only -q tests --ignore=tests/db` 和
+`python3 -m pytest --collect-only -q tests/db`，退出碼均為 0。比對時將參數中的隨機 UUID 與
+當前提交縮寫正規化，原有案例都在。收集數與 hosted 通過數分列。
+
+| 完整工作 | 修改前 `324de116` | 修改後 `8ff56166` | 核對依據 |
+| --- | --- | --- | --- |
+| `validate` | 非 DB 8,699 | 8,711，增加 8 項流程與 4 項選案執行測試 | `pytest tests --ignore=tests/db -v`。另有原型 18 項、清單 12 項、前端 11 項，均保留原命令，未加算進 pytest。 |
+| `db-migration-lifecycle` | 升至 0013 後驗證資料與回滾、空庫升級、完整回滾、重建 | 相同 | SQL 遷移、狀態與筆數斷言，無 pytest 數量 |
+| `db-repository-tests` | 1,716 | 1,716 | `pytest tests/db -v`，PostgreSQL 16 |
+| `workbench-browser` | 63 | 63 | 三種引擎各 21 例 |
+| `workbench-api-browser` | 102 | 102 | 三種引擎各 27 桌面、7 觸控案例，保留兩工作原有的反例與收證步驟 |
+
+**PR 執行時間**　由 `gh api repos/{owner}/{repo}/actions/runs/<id>/jobs` 加總每個工作的
+`completed_at - started_at`，以下以分、秒表示。排隊時間、SKIPPED 工作不計，這個總和不同於等待時間
+或計費分鐘。前三欄完整工作依序為驗證、遷移、DB 測試。下表按 PR 的單一版本列出，取消實驗另計。
+
+| PR 與合併檢出（head → checkout） | 快速含取消步驟 | 驗證 | 遷移 | DB | 兩項瀏覽器 | 合計 | Actions run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 修改前 #542 `d3e61b11→31dd34d0` | — | 15:54 | 0:30 | 13:01 | 2:46 + 5:48 | 37:59 | `51976847574`、`51976847579`，當時為 7,629／1,513 項 |
+| 修改前 #575 `cd981c3f→5a07a422` | — | 17:58 | 0:29 | 20:25 | 2:41 + 8:47 | 50:20 | `52396612269`、`52396612710`，8,699／1,716 項 |
+| #577 修訂中 `8856ec09→5e7bb1cd` | 11:49 | — | — | — | — | 11:49 | `52183484069` 第 2 次、`52183484056`，非 DB 擴測 8,627 項，未跑完整流程 |
+| #597 手動預跑 `8f810145→2122883e` | 12:11 | 15:13 | 0:28 | 19:38 | 2:15 + 8:17 | 58:02 | `52407622867`、`52407801610`、`52407801388`，8,707／1,716 項 |
+
+#597 的取消實驗先在 `e7d272d9` 加標籤。確認快速 `52407243935`、完整
+`52407591090` 和 `52407591054` 已建立才推送 `8f810145`。
+[取消工作 162111587830](https://github.com/ajoe734/travel-ai-platform/actions/runs/52407622867/job/162111587830)
+記錄兩筆取消請求，三個舊 run 均為 `CANCELLED`，共耗 6:08（含已完成的遷移）。
+新 head 快速執行期間，移除上版的標籤並重新加上一次。三個新 run 皆為第 1 次執行，
+沒有互相取消。快速執行因共用流程檔而擴為全部非 DB 測試，`validate-fast` 12:05
+（pytest 8,707 項、709.78 秒）另加取消工作 0:06。
+跟 #575 的更新相比，#597 這次只跑快速可少用 38:09。手動補跑完整的五項工作耗時 45:51，
+該版合計比 #575 多 7:42。#597 這兩版含舊版取消實驗共 64:10，後續候選另計。
+各版的程式量和執行環境不同，上述差距僅代表這組樣本。
+
+**本機選案實跑**　以 `ci.select(ci.Repository(ci.ROOT), [ci.Change("M", "docs/project/current-decisions.md", "100644")])`
+模擬只改文件，實際執行所選的相同 41 檔。下列時間不含其他流程步驟，仍超過 5 分鐘目標。
+
+| 版本與執行方式 | 選案 | pytest | 合計 | 結果 |
+| --- | ---: | ---: | ---: | --- |
+| `e7d272d9` 依選案清單單程序 `python3 -m pytest -q` | 97.75 秒 | 531.64 秒 | 10:29 | 2,472 通過，退出 0 |
+| `2e82bb70` 同樣的輸入，`ci.run_tests` 開啟 `--parallel-selected` | 94.05 秒 | 304.06 秒 | 6:38 | 1,189 + 1,291 通過，退出 0。多 8 項本卡回歸，兩組都已結束 |
+
+並行只改執行順序，沒有調整選案規則。隔離庫以兩個實際 pytest 程序驗證各檔只執行一次，
+任一組失敗都傳回非零，未知範圍仍以單一原命令完整收集。`8ff56166` 執行
+`python3 -m pytest -q tests/ci`，650 項通過，耗時 205.87 秒，退出 0。
+
+**退修追蹤與驗收表**　歷次審查見 #577。該 PR 的 `cbc8df52` 曾以 `52141150670`、
+`52141150595` 通過五項工作。本次接手未重送舊版。隔離測試僅模擬
+外部查詢、送出或核准，未改動正式核准與合併狀態。
+
+| 退修或驗收項 | 程式與依據 | 舊版重現與修正結果 | 執行與證據 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 前置換版、Antigravity 第 2 項 | `github_bus.py` 的 `_workflow_matches_spec`、`evaluate_full_ci_gate` | 舊派工器 `54087340` 只認靜態名稱。將 #577 的 REST runs 與 GraphQL checks 固定在 head `a0077f0e` 重播會回傳 `missing_workflow_run`，未觀測逾時會重加標籤。現役版按路徑和動態名稱辨識 `52162989493`／`52162989438`，重播結果為 `satisfied=True`。 | 2026-12-29 台北時間唯讀核對 `.artifacts/releases/active`、release 記錄和 Supervisor PID 3640824 同指 `62d8426d`。前置卡 `CI-FULL-GATE-DISPATCHER-20261227` 的 `git merge-base --is-ancestor 8817d0f5 62d8426d` 退出 0。 | 歷史重播保留當時執行資料，未重新核准舊版。 |
+| Claude 前兩輪取消問題、Antigravity 第 1 項 | 兩流程的 `concurrency` 及 `cancel-stale-full` | `eb073346` 更新碰不到舊 full，`6ce22e30` 共用群組導致互相取消。`a0077f0e` 兩次標籤使 `52162719389`／`52162719310` 取消。`11f658f5` 用靜態名稱比對，兩流程各選到 0 筆。以 #577 的 `.name == .display_title == pr-full <sha>` 資料改比對 `.path` 可各找到 2 筆。另修正 `8856ec09` 舊同步事件仍可能取消新 head 的情況。 | #597 舊版取消及同版並存實測見上表。`8ff56166` 的 `python3 -m pytest -q tests/ci/test_ci_fast_then_full_workflows.py` 8 項通過，退出 0。執行原 Bash 與 jq 覆蓋分頁、同版、其他 PR、其他流程、push、fork、重跑與取消競態。 | fork 僅能記錄限制。 |
+| 完整工作清單與測試數 | `test_manifest_matches_repository_workflow_files`、兩份 YAML | `ee21ec50` 多列一個取消工作導致清單比對失敗。`8ff56166` 把取消移入 `validate` 檢出前，保留原三項工作。與 `8f810145` 比對，取消的 Bash 與環境變數相同。 | `PYTHONPATH=tools/development-orchestrator python3 -B -m unittest test_github_bus -q` 120 項通過，含 `FullCiGateAndTriggerTests` 51 項。完整命令與原案例逐項比對見上表。 | 取消實測在移入步驟之前，變更後由本機回歸及交審候選快速檢查驗證。 |
+| Claude 歷次分鐘數及 Antigravity 第 3 項 | `validate-fast` 及 `scripts/ci_select_tests.py` 的 `run_tests` | #577 三次均為 `full` 擴測。早期 41 檔／2,470 項、240 秒的推估未用作實測。 | `52121672848`（`eb073346→b5c86d9d`）8,625 項、pytest 810.33 秒、工作 13:49。`52128676943`（`6ce22e30→1e50b9a4`）8,626 項、754.35 秒、12:59。`52180454689`（`11f658f5→ceb7d7c2`）8,627 項、875.56 秒、14:56。 | 本機選案與 hosted 擴測分列於上表，5 分鐘目標未達。 |
+| 只過快速不能合併、同版去重與手動預跑 | 現役 `_non_full_run`、`evaluate_full_ci_gate` 和 `trigger_candidate_full_ci` | #577 `8856ec09` 的快速成功、DB 略過，完整門檻回傳 `missing_workflow_run`。#597 `8f810145` 手動完整執行時為 `run_observed`，成功後為 `all_required_workflows_succeeded`。 | 讀取 #597 真實 PR 結果，隔離模擬核准並重新載入狀態，結果為 `reused_existing`。執行中、成功後的兩次探測，各送出 0 次標籤。現役 `62d8426d` 的 `FullCiGateAndTriggerTests` 50 項通過，含拒絕僅快速合併與重啟防重送。 | 正式核准等待獨審。 |
+| 主分支、部署、收證與還原 | 兩份 YAML、`scripts/full_v1_evidence.py::fetch_github_ci_logs` | 保留兩個 push 分支、工作名稱、路徑與上傳步驟。取消只處理 PR，未改部署與手動收證。 | 核對原命令及工作流檔名、push SHA 和工作名稱的查詢方式。還原步驟見本節。 | 本 VM 未啟動資料庫或瀏覽器，未部署或操作真實供應商。 |
+| 同一 SHA 的獨審、完整 CI 和合併 | #597 綁定 `codex/ci-fast-then-full-20261227` | 保留 #577 原分支與退修紀錄。 | 最終 head、快速執行和本機結果記在原卡交審紀錄，交 Antigravity 獨審該 SHA。 | 核准後由派工器記錄同版完整 CI 和合併。中間版不能替代交審候選。 |
 
 ## 6. Status Commands
 
