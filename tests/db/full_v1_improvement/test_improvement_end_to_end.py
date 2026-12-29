@@ -1427,7 +1427,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             [("DIRECT", direct_account), ("OTA", north["account"])],
         )
         publication_repository.create_service_version(
-            conn, tenant_id=t_a, service_version_id=version_id, service_id=service_id,
+            conn, tenant_id=t_a, version_id=version_id, service_id=service_id,
             version=1, base_version=None, content=content, change_diff={},
             content_hash=payload_hash(content), approval_id=approval_id, approved_at=approved_at,
         )
@@ -1435,7 +1435,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             conn, t_a, north["work"], ver_service_id, 1, content, [("OTA", north["account"])],
         )
         publication_repository.create_service_version(
-            conn, tenant_id=t_a, service_version_id=ver_v1_id, service_id=ver_service_id,
+            conn, tenant_id=t_a, version_id=ver_v1_id, service_id=ver_service_id,
             version=1, base_version=None, content=content, change_diff={},
             content_hash=payload_hash(content), approval_id=ver_approval_id, approved_at=ver_approved_at,
         )
@@ -1743,10 +1743,11 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
             ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
             ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            ro_now = ro_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
             p_use = ro_auth.repository.get_authorization_use(t_a, p_auth_id)
             assert p_use is not None
             assert ro_auth.is_execution_authorization_effective(
-                tenant_id=t_a, authorization_id=p_auth_id, now=now_iso,
+                tenant_id=t_a, authorization_id=p_auth_id, now=ro_now,
                 child_task_id=ref(t_a, p_child["id"]),
             ) is True
             assert ro_conn.execute(
@@ -1847,10 +1848,11 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
             ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (manager_2_id,))
             ro_auth = wb_mgr2._repo.build_auth_service(ro_conn, t_a)
+            ro_now = ro_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
             a_use = ro_auth.repository.get_authorization_use(t_a, a_auth_id)
             assert a_use is not None
             assert ro_auth.is_execution_authorization_effective(
-                tenant_id=t_a, authorization_id=a_auth_id, now=now_iso,
+                tenant_id=t_a, authorization_id=a_auth_id, now=ro_now,
                 child_task_id=ref(t_a, a_child["id"]),
             ) is True
             assert ro_conn.execute(
@@ -2026,8 +2028,9 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
             ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
             ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            ro_now = ro_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
             assert ro_auth.is_execution_authorization_effective(
-                tenant_id=t_a, authorization_id=r_auth_id, now=now_iso,
+                tenant_id=t_a, authorization_id=r_auth_id, now=ro_now,
                 child_task_id=ref(t_a, r_child["id"]),
             ) is False
             assert ro_conn.execute(
@@ -2129,7 +2132,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             ctx.conn, t_a, north["work"], ver_service_id, 2, v2_content, [("OTA", north["account"])],
         )
         publication_repository.create_service_version(
-            ctx.conn, tenant_id=t_a, service_version_id=ver_v2_id, service_id=ver_service_id,
+            ctx.conn, tenant_id=t_a, version_id=ver_v2_id, service_id=ver_service_id,
             version=2, base_version=1, content=v2_content, change_diff={"description": "V2 updated"},
             content_hash=payload_hash(v2_content), approval_id=v2_approval_id, approved_at=v2_approved_at,
         )
@@ -2195,8 +2198,9 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
             ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
             ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            ro_now = ro_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
             assert ro_auth.is_execution_authorization_effective(
-                tenant_id=t_a, authorization_id=b_auth_id, now=now_iso,
+                tenant_id=t_a, authorization_id=b_auth_id, now=ro_now,
                 child_task_id=ref(t_a, b_child["id"]),
             ) is False
             assert ro_conn.execute(
