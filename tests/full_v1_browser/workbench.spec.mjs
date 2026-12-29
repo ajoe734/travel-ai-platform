@@ -877,6 +877,14 @@ test('NEG-06 併入 Work 結果不明：查核失敗與尚未查到都保留原�
   await expect(app(page)).toContainText('沒有送達的原因');
   await expect(page.locator('#resend-take-over-btn')).toHaveCount(0);
   await focusIs(page, 'recheck-btn', '查核暫時失敗');
+  const timeline = scenario.timeline();
+  Object.assign(timeline.header, { active_work: null, active_work_status: 'UNKNOWN' });
+  scenario.fault('timeline', { response: { status: 200, json: timeline } });
+  await redraw(page, () => press(page, 'recheck-btn'));
+  await expect(app(page)).toContainText('結果尚未確認');
+  await expect(app(page)).not.toContainText(/查核暫時失敗|原租約已失效/);
+  await expect(page.locator('#resend-take-over-btn')).toHaveCount(0);
+  await focusIs(page, 'recheck-btn', '租約未變但無活動工作');
   await redraw(page, () => press(page, 'recheck-btn'));
   await expect(app(page)).toContainText('尚未查到');
   await expect(app(page)).toContainText('沒有送達的原因');

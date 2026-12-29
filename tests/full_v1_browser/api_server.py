@@ -32,7 +32,7 @@ from connectors.messaging import (  # noqa: E402
 )
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock  # noqa: E402
 from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier  # noqa: E402
-from db.repository import case_repository, db, full_v1  # noqa: E402
+from db.repository import case_repository, db, full_v1, work_repository  # noqa: E402
 from db.repository.outbox_inbox_repository import append_next_outbox_event  # noqa: E402
 from services.application.__main__ import workbench_assets  # noqa: E402
 from services.application.http import StaticSessionResolver  # noqa: E402
@@ -241,6 +241,21 @@ class Scenario:
     def cut(self, action):
         self.faults.add(action)
 
+    def switch_running_work(self):
+        """原工作進入查核，同案另一項工作開始執行。由原有 evidence 讀回活動工作。"""
+        tenant, work = self.ids["tenant"], self.ids["work"]
+        with self.connect() as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=self.staff):
+            original = work_repository.get_work(conn, tenant_id=tenant, work_id=work)
+            assert original["status"] == "RUNNING"
+            work_repository.update_work_status(conn, tenant_id=tenant, work_id=work,
+                                               expected_revision=original["revision"], new_status="VERIFYING")
+            return work_repository.create_work(
+                conn, tenant_id=tenant, work_id=uid(), case_id=original["case_id"], work_type="BOOKING",
+                objective="核對另一段行程", completion_contract_version="v1",
+                completion_conditions=[dict(condition_id="confirmed", description="已查回來源確認")],
+                principal=dict(actor_kind="EMPLOYEE", actor_id=self.staff),
+            )["id"]
+
     def together(self, action, count):
         """同一動作湊滿 count 個請求才一起交給 Application。"""
         self.barriers[action] = Barrier(count)
@@ -406,7 +421,7 @@ class Handler(WSGIRequestHandler):
         pass
 
 
-COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
+COMMANDS = ("cut", "switch_running_work", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
             "move", "strip", "requote", "settle", "finish_refund")
 

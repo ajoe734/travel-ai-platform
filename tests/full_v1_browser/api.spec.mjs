@@ -749,6 +749,43 @@ test('CUT-RETURN 恢復 AI 提交後中斷，重讀原 Thread 確認', async ({ 
     }
     expect(posts().map(c => c.action)).toEqual(['claim', 'take-over', 'takeover-evidence', 'release', 'return-to-ai']);
   });
+
+  await test.step('交還失聯後同案換工作，從清單查核原工作不能冒認成功', async () => {
+    const shop = await open();
+    const clerk = await signIn(shop, 'staff');
+    const { page, sent, posts } = clerk;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await claim(clerk, shop);
+    await shop.send('cut', { action: 'return-to-ai' });
+    await press('release-btn');
+    await expect(app(page)).toContainText('Work 操作查核中');
+    const next = await shop.send('switch_running_work');
+    const before = await shop.facts();
+    expect(before.leases.at(-1)).toEqual([6, 'AI_ACTIVE', shop.ai]);
+    expect(before.work_events.at(-1)).toEqual(['work.returned_to_ai', 2]);
+    await press('back-btn');
+    await expect(app(page)).toContainText('活動 Work：' + next);
+    await press('back-btn');
+    await press('open-works-btn');
+    await press('open-work-' + shop.work);
+    await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
+    const start = sent.length;
+    await press('recheck-btn');
+    await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+    await expect(page.locator('#work-error')).toContainText(/原租約.*無法確認/);
+    await expect(app(page)).not.toContainText(/已交還|交還成功|查核暫時失敗/);
+    const status = '/v1/workbench/works/' + shop.work + '/status';
+    expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+      ['GET', status, 200], ['GET', '/v1/threads/' + shop.thread + '/timeline', 200], ['GET', status, 200],
+    ]);
+    expect((await sent[start + 1].response.json()).header.active_work.id).toBe(next);
+    expect(await sent.at(-1).response.json()).toMatchObject({ work_id: shop.work, status: 'VERIFYING' });
+    expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
+    await press('back-btn');
+    await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
+    await unchanged(shop, before, '換工作後查核交還');
+  });
 });
 
 // 送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。
@@ -1155,7 +1192,8 @@ test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出',
   expect(posts('take-over')).toHaveLength(1);
   await unchanged(host, facts, '衝突後重新讀取');
 
-  await test.step('第一次未送達，重送前由另一分頁交還，409 後先讀租約再查本人事件', async () => {
+  for (const changed of [false, true]) await test.step(
+    `第一次未送達，另一分頁交還後${changed ? '換工作' : '保留原工作'}，409 後先讀租約再查本人事件`, async () => {
     const shop = await open();
     const clerk = await signIn(shop, 'staff'), second = await signIn(shop, 'staff');
     const { page, posts, sent } = clerk;
@@ -1170,12 +1208,14 @@ test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出',
     const thread = `/v1/threads/${shop.thread}`, work = `/v1/workbench/works/${shop.work}`;
     expect(await post(second.page, thread + '/release', { expected_epoch: 4 }, randomUUID()))
       .toMatchObject({ status: 200, owner_epoch: 5 });
+    const active = changed ? await shop.send('switch_running_work') : shop.work;
     const previous = await shop.facts();
     expect(previous.work_events).toEqual([]);
     const start = sent.length;
     await press('resend-take-over-btn');
     await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
     await expect(app(page)).toContainText(/原租約.*無法確認/);
+    await expect(app(page)).toContainText('活動 Work：' + active);
     await expect(page.locator('#thread-heading')).toBeFocused();
     expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
       ['POST', work + '/take-over', 409], ['GET', work + '/status', 200],
@@ -1186,6 +1226,10 @@ test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出',
     expect(posts('take-over')).toHaveLength(2);
     expect(initial.key).toMatch(UUID);
     expect([retry.key, retry.body]).toEqual([initial.key, initial.body]);
+    expect((await sent[start + 2].response.json()).header.active_work.id).toBe(active);
+    expect(posts('takeover-evidence').at(-1).body).toEqual({
+      case_id: shop.case, work_id: shop.work, attempt_id: shop.attempt, owner_epoch: 4,
+    });
     expect(await posts('takeover-evidence').at(-1).response.json()).toEqual({ verified: false });
     await press('back-btn');
     await press('open-works-btn');
