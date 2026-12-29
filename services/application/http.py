@@ -201,8 +201,7 @@ class Application:
                  store_view: Callable | None = None,
                  journey: Callable | None = None,
                  threads: Any | None = None,
-                 workspace: Any | None = None,
-                 notification_center: Callable[[str, str], list[Mapping[str, Any]]] | None = None) -> None:
+                 workspace: Any | None = None) -> None:
         self._sessions, self._workbench, self._clock = sessions, workbench, clock
         self._traveler_work, self._source_reader, self._ai_owner = traveler_work, source_reader, ai_owner
         self._onboarding_command, self._inbound_event = onboarding_command, inbound_event
@@ -219,7 +218,6 @@ class Application:
         self._journey = journey
         self._threads = threads
         self._workspace = workspace
-        self._notification_center = notification_center
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
         trace_id = str(uuid.uuid4())
@@ -435,15 +433,16 @@ class Application:
         self._require(context, "workbench:read")
         if self._journey or self._threads:
             _require_work_id(work_id)
-        view = self._journey(context, work_id, "trace", {}, "") if self._journey else None
-        detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context)
-        if detail.get("work_type") == "SERVICE_REVISION" or (view is None and not self._threads):
-            return detail
-        if view is None:
-            view = self._threads.work_trace(context, work_id)
-        controls = {name: detail[name] for name in
-                    ("publication_tasks", "available_actions", "stop_requested", "reconcile")}
-        return dict(view, status=view["work_status"], **controls)
+        if self._journey:
+            # 隔離旅程先查核歸屬，跨店查無工作時不得透過第二個讀取洩露識別。
+            view = self._journey(context, work_id, "trace", {}, "")
+            def read_trace(_context, _work):
+                return view
+        elif self._threads:
+            read_trace = self._threads.work_trace
+        else:
+            return self._workbench.get_work_status(context.tenant_id, work_id, context=context)
+        return self._workbench.get_work_status(context.tenant_id, work_id, context=context, read_trace=read_trace)
 
     @staticmethod
     def _required(body: Mapping[str, Any], *fields: str) -> tuple[Any, ...]:
@@ -626,16 +625,12 @@ class Application:
             if query or (method == "GET" and environ.get("CONTENT_LENGTH") not in (None, "", "0")):
                 raise InvalidApplicationRequest("通知查詢只接受路徑中的工作識別")
             work = self._work(context, parts[2])
+            if self._workspace is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝通知服務")
             if method == "POST":
-                if self._workspace is None:
-                    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝通知操作服務")
                 return 200, self._workspace.mark_notification(
                     context, work, self._body(environ), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
-            if self._workspace is not None:
-                return 200, {"work_id": parts[2], "items": self._workspace.notifications(context, work)}
-            if self._notification_center is None:
-                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝通知讀取服務")
-            return 200, {"work_id": parts[2], "items": self._notification_center(context.tenant_id, parts[2])}
+            return 200, {"work_id": parts[2], "items": self._workspace.notifications(context, work)}
         if method == "GET" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "works") and parts[4] == "status":
             self._require(context, "workbench:read", subject=_MERCHANT)
             return 200, self._work(context, parts[3])

@@ -228,6 +228,19 @@ def followup(workspace, monkeypatch):
     return state
 
 
+@pytest.mark.parametrize("path", [f"/v1/links/work/{WORK}?source=notification",
+                                   f"/v1/works/{WORK}/notifications", f"/v1/workbench/works/{WORK}/status"])
+def test_revoked_trace_does_not_read_attempts_or_evidence(followup, monkeypatch, path):
+    followup.allowed = False
+    reads = []
+    repo = followup.config["repository"]
+    for method in ("list_tasks_for_work", "list_attempts_for_work", "list_evidence_for_work", "list_work_events"):
+        monkeypatch.setattr(repo, method, lambda *args, name=method, **kwargs: reads.append(name) or [])
+    status, error, _ = call(followup.app, "GET", path)
+    assert status == 403 and error["code"] == "SCOPE_DENIED" and "private" not in str(error)
+    assert reads == []
+
+
 def test_failed_transfer_is_read_only_and_bound_to_the_original_call(followup):
     state = followup
     for path in state.paths:

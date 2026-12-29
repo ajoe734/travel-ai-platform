@@ -911,8 +911,15 @@ class WorkbenchService:
             reconcile=pending,
         )
 
-    def get_work_status(self, tenant_id: str, work_id: str, *, context=None) -> dict:
+    def get_work_status(self, tenant_id: str, work_id: str, *, context=None, read_trace: Callable | None = None) -> dict:
         work = self._require_work(tenant_id, work_id)
+        if read_trace is not None and work["work_type"] != "SERVICE_REVISION":
+            # 受管案件先驗 work.trace。拒絕時不讀任務、事件、排程、執行嘗試或證據。
+            view = read_trace(context, work_id)
+            if view["work_id"] != work_id or view.get("tenant_id", tenant_id) != tenant_id:
+                raise PermissionError
+            tasks = self._repo.list_tasks_for_work(tenant_id, work_id)
+            return dict(view, status=view["work_status"], **self._controls(work, tasks, context))
         tasks = self._repo.list_tasks_for_work(tenant_id, work_id)
         channels = {
             task["request_snapshot"]["channel"]: _CHANNEL_DISPLAY_STATE[task["status"]]

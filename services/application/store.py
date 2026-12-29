@@ -1,4 +1,4 @@
-"""受管據點的導入、營運與通知。每次重新查核身分，僅使用當前據點的資料。"""
+"""受管據點的導入與營運。每次重新查核身分，僅使用當前據點的資料。"""
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -7,7 +7,6 @@ from uuid import UUID
 from zoneinfo import ZoneInfoNotFoundError
 
 from db.repository.ops_repository import recovery_backlog
-from services.delivery.service import notification_center
 from services.insights import build_store_sources_for_context, build_four_axis_overview
 from services.insights.improvement_metrics import calculate_observations, source_zone
 from services.onboarding.service import Onboarding
@@ -71,11 +70,6 @@ class ReportingScope:
             raise ValueError("無效的據點時區") from exc
 
 
-def read_notifications(repository, tenant_id, work_id):
-    with repository.short_tx(tenant_id) as conn:
-        return notification_center(conn, tenant_id=tenant_id, work_id=work_id)
-
-
 class StoreServices:
     def __init__(self, repository, organization_id, onboarding, reporting, *,
                  environment: str = "PRODUCTION", source_dispatcher=None,
@@ -125,8 +119,6 @@ class StoreServices:
                 raise PermissionError from exc
             yield session, scope
 
-    _session = session
-
     def available_views(self, context):
         """只回傳此版本已接通且可讀取的據點功能。清單不構成後續操作的授權。"""
         if context.subject_kind != "MERCHANT_USER" or "workbench:read" not in context.capabilities:
@@ -150,7 +142,7 @@ class StoreServices:
             return []
 
     def view(self, context, group):
-        with self._session(context) as (session, scope), session.command(scope) as command:
+        with self.session(context) as (session, scope), session.command(scope) as command:
             command.require("MANAGER", "OPERATOR")
             if group == "support":
                 return {"items": recovery_backlog(command.conn, tenant_id=command.tenant)}
@@ -196,7 +188,7 @@ class StoreServices:
             # 登記受管題庫不授予隔離旅程帳號寫入權。實際操作仍須在交易內重驗角色。
             raise PermissionError
 
-        with self._session(context) as (session, scope):
+        with self.session(context) as (session, scope):
             try:
                 if action != "RESUME" and dispatcher is not None:
                     # 受管導入服務會在自己的交易提交後透過同一派送器更新題庫。

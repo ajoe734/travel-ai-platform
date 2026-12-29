@@ -611,7 +611,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
     from services.workbench.repository import PostgresWorkbenchRepository
     from .booking import Booking
     from .refunds import Refunds
-    from .store import StoreServices, read_notifications
+    from .store import StoreServices
     from .traveler import TravelerWork, project_work
     from .workspace import Workspace
 
@@ -700,5 +700,4 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                        onboarding_command=store.onboard if store else None,
                        traveler_work=traveler_work, booking=booking, refunds=refunds, journey=journey,
                        store=store, store_view=store.view if store else None,
-                       workspace=workspace,
-                       inbound_event=inbound_event, notification_center=partial(read_notifications, repository))
+                       workspace=workspace, inbound_event=inbound_event)

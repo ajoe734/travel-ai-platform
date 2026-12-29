@@ -188,13 +188,15 @@ def test_injected_onboarding_inbound_and_notification_services_keep_context_serv
         sessions=StaticSessionResolver({"merchant": merchant}), workbench=WorkbenchService(repository=repo), clock=lambda: NOW,
         onboarding_command=lambda ctx, body: seen.append(("onboard", ctx.tenant_id, body)) or {"state": "STARTED"},
         inbound_event=lambda tenant, body: seen.append(("inbound", tenant, body)) or {"status": "ACCEPTED"},
-        notification_center=lambda tenant, work_id: [{"tenant": tenant, "work_id": work_id, "state": "PENDING"}],
+        workspace=SimpleNamespace(notifications=lambda ctx, work: [
+            {"tenant": ctx.tenant_id, "work_id": work["work_id"], "state": "PENDING"}]),
     )
     assert call(target, "POST", "/v1/onboarding/commands", body={"action": "START"})[1]["state"] == "STARTED"
     assert call(target, "POST", "/v1/conversations/inbound", body={"message_ref": "m-1"})[0] == 202
     _, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
     status, notes, _ = call(target, "GET", f"/v1/works/{work['id']}/notifications")
     assert status == 200 and notes["items"][0]["tenant"] == TENANT
+    assert notes["work_id"] == notes["items"][0]["work_id"] == work["id"]
     assert [entry[0] for entry in seen] == ["onboard", "inbound"]
 
 
@@ -315,7 +317,8 @@ def test_dev_application_requires_database_and_wires_real_adapters():
     target = create_dev_application("postgresql://unused@127.0.0.1:1/unused")
     assert {"dev-merchant", "dev-partner", "dev-traveler", "dev-no-scope"} <= set(target._sessions._sessions)
     assert all(value is not None for value in (target._traveler_work, target._source_reader, target._ai_owner,
-                                                target._onboarding_command, target._inbound_event, target._notification_center))
+                                                target._onboarding_command, target._inbound_event, target._workspace))
+    assert callable(target._workspace.notifications) and callable(target._workspace.mark_notification)
 
 
 def test_work_status_checks_journey_before_workbench_to_avoid_disclosing_work_id():
