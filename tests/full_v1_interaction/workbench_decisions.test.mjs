@@ -580,6 +580,9 @@ test('部分完成保留成功、未完成原因與接續責任，明確失敗�
 
 test('案件投影相同分項只列一次並保留原觀測，必要通知未完成不可宣稱整件完成', async () => {
   const d = await openRevision({ work_type: 'BOOKING', status: 'COMPLETED', completed: false, view_state: 'PARTIAL',
+    supply_label: '部分確認', segments: [{ id: 'seg1', revision: 2, status: 'CONFIRMED', evidence_id: 'supply-1' },
+      { id: 'seg2', revision: 1, status: 'PENDING', evidence_id: null }], impacts: { seg2: '須查核銜接與取消條件' },
+    notifications: [{ id: 'n1', channel: 'SMS', required_for_completion: true, status: 'ACCEPTED', evidence_id: null }],
     waiting_input: null, tasks: [{ id: 'p1', channel: 'WEB', operation: 'publication.read', status: 'VERIFYING',
       observations: [{ attempt_id: 'act', attempt_no: 3, attempt_kind: 'VERIFY', observed_at: observed,
         outcome: 'PENDING', request_ref: 'private-ref' }] }],
@@ -589,11 +592,15 @@ test('案件投影相同分項只列一次並保留原觀測，必要通知未�
   assert.equal(d.html().match(/<strong>WEB　查核發布<\/strong>/g).length, 1);
   assert.ok(d.html().includes('仍有項目待核對') && d.html().includes('第 3 次') && d.html().includes(observed));
   assert.match(d.html(), /查核證據[^]*?版本查回[^]*?來源版本 5[^]*?ev1/);
+  assert.match(d.html(), /部分確認[^]*?seg1[^]*?supply-1[^]*?seg2[^]*?須查核銜接與取消條件/);
+  assert.match(d.html(), /必要通知[^]*?SMS[^]*?已受理，尚未確認送達/);
   assert.doesNotMatch(d.html(), /private-|已完成|完成時間/);
 });
 
 test('跨店、跨工作、觀測錯配及完成證據不全一律不得顯示分項或操作', async () => {
   for (const change of [
+    w => { w.segments = [{ id: 's', tenant_id: 'B', status: 'CONFIRMED', revision: 1 }]; },
+    w => { w.notifications = [{ id: 'n', work_id: 's2', status: 'PENDING', channel: 'SMS', required_for_completion: true }]; },
     w => { w.completion_evidence[0].tenant_id = 'B'; },
     w => { w.completion_evidence[0].work_id = ref('s2'); },
     w => { w.completion_evidence[0].task_id.tenant_id = 'B'; },
@@ -941,6 +948,7 @@ test('送出決定後連線中斷或衝突只讀回原工作，不自動重送�
     d.work.channels = { WEB: 'pending' };
     await d.click('recheck');
     assert.match(d.html(), /WEB　等待查核/);
+    assert.equal(d.m.ui.state.pending, undefined);
     assert.ok(!/已確認生效|data-act="(input|submit|request-decision)"/.test(d.html()));
     assert.equal(d.sent.length, 2);
   }
@@ -977,6 +985,64 @@ async function openProposal(available_cases = cases) {
   await d.click('open-proposal');
   return d;
 }
+
+test('交代結果不明時登出，重登只留原鍵查核，晚到回應不能重新帶入原文或清掉查核', async () => {
+  for (const late of [false, true]) {
+    const d = await openProposal();
+    let respond;
+    d.srv.addRoute('/v1/workbench/works', () => late ?
+      new Promise(resolve => { respond = () => resolve(json(workReceipt(), 201)); }) : json({}, 503));
+    fillProposal(d, proposal, localDue);
+    const submit = d.click('propose');
+    if (!late) await submit;
+    const key = d.m.ui.state.pending.key;
+    await d.click('logout');
+    d.e('login-owner').value = 'staff';
+    await d.click('login');
+    await d.click('open-works');
+    await d.click('open-proposal');
+    if (late) { respond(); await submit; }
+    assert.equal(d.m.ui.state.pending?.key, key);
+    assert.equal(d.m.ui.state.pending?.unknown, true);
+    assert.doesNotMatch(JSON.stringify(d.m.ui.state), /merchant_text|商家原文|12345678901234567/);
+    await d.click('recheck');
+    assert.equal(d.m.ui.state.pending?.key, key);
+    assert.ok(!d.html().includes('data-act="propose"'));
+    assert.equal(d.sent.length, 1);
+  }
+});
+
+test('清單讀取、部分結果與失聯均有提示，保留篩選重試，不把錯店回應當成可開啟工作', async () => {
+  const d = await revisionList();
+  assert.match(d.html(), /本頁.*1.*待補件/);
+  const path = '/v1/search?q=WEB';
+  let respond, signal;
+  d.srv.addRoute(path, options => new Promise(resolve => { respond = resolve; signal = options.signal; }));
+  d.input('work-query', 'WEB');
+  const loading = d.click('search-works');
+  assert.match(d.html(), /role="status".*讀取中/);
+  assert.ok(signal instanceof AbortSignal);
+  respond(json({ items: [{ ...revision, tenant_id: 'A', objective: 'WEB', matched_by: ['q'] }], view_state: 'PARTIAL' }));
+  await loading;
+  assert.match(d.html(), /部分結果/);
+  assert.ok(d.e('works-heading').focused && d.html().includes('open-work-s1'));
+  d.srv.addRoute(path, () => { throw new TypeError('offline'); });
+  await d.click('recheck');
+  assert.match(d.html(), /無法連線/);
+  d.srv.addRoute(path, () => json({ items: [], view_state: 'UNAVAILABLE' }));
+  await d.click('recheck');
+  assert.match(d.html(), /暫時無法讀取/);
+  assert.doesNotMatch(d.html(), /沒有符合|目前沒有工作/);
+  assert.equal(d.m.ui.state.route.query.q, 'WEB');
+  for (const result of [{ tenant_id: 'B', items: [revision] }, { items: [{ ...revision, tenant_id: 'B' }] },
+    { items: [{ ...revision, work_status: { work_id: 's2' } }] }, { items: [revision, revision] }]) {
+    d.srv.addRoute('/v1/works', () => json(result));
+    await d.m.ui.open({ group: 'works' });
+    d.m.render();
+    assert.equal(d.m.ui.state.error?.code, 'INVALID_RESPONSE');
+    assert.doesNotMatch(d.html(), /茶席|open-work-s1/);
+  }
+});
 
 test('商家明選既有案件、條件及價格，原文與最小單位金額不改寫，連點只建立一次', async () => {
   const d = await openProposal();
