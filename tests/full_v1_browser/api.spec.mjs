@@ -388,6 +388,194 @@ async function reviewProposalDraft({ page, sent, posts }, touch, host) {
   await expect(page.locator('#proposal-intent')).toHaveValue('');
 }
 
+// 兩個登入共用一個受管應用，供應與收款由原 worker 在測試主機重建後查核。
+async function travelerBooking({ open, signIn }, touch) {
+  const host = await open({ kind: 'journey' });
+  const guest = await signIn(host, 'traveler');
+  const manager = await signIn(host, 'merchant');
+  const { page, posts } = guest;
+  const input = (p, id, value) => touch ? type(p, id, value) : p.fill('#' + id, value);
+  const press = (user, id, action) => touch ?
+    (action ? tapRapidly(user, id, action) : tap(user.page, id)) : user.page.locator('#' + id).press('Enter');
+  const check = async (p, id) => {
+    if (touch) await p.tap('#' + id);
+    else await p.locator('#' + id).press('Space');
+    await expect(p.locator('#' + id)).toBeChecked();
+  };
+  const returnManagerHome = async () => {
+    for (let i = 0; i < 3; i++) {
+      if (await manager.page.locator('#open-decisions-btn').isVisible()) return;
+      await press(manager, 'back-btn');
+    }
+    await expect(manager.page.locator('#open-decisions-btn')).toBeVisible();
+  };
+  for (const [user, name] of [[guest, 'guest'], [manager, 'staff']]) {
+    if (touch) await watchTouch(user.page);
+    await input(user.page, 'login-owner', name);
+    await press(user, 'login-btn');
+  }
+  await input(page, 'traveler-work-id', host.booking);
+  await press(guest, 'open-traveler-work-btn');
+  await expect(app(page)).toContainText('溪谷旅行');
+  await expect(app(page)).toContainText('8402 EUR');
+  await expect(app(page)).toContainText(host.order);
+  await expect(page.locator('#open-decisions-btn, #claim-btn, #payment-handoff-btn')).toHaveCount(0);
+  if (touch) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await press(guest, 'human-btn', 'human');
+  await expect(app(page)).toContainText('已要求真人，等待接手');
+  await expect(app(page)).not.toContainText('真人已接手');
+  expect(only(posts('human')).body).toEqual({ expected_epoch: 1 });
+  expect(await host.facts()).toMatchObject({ leases: [[1, 'AI_ACTIVE'], [2, 'HUMAN_REQUESTED']],
+    decisions: [], tasks: 0, payments: [] });
+
+  await press(guest, 'review-booking-btn');
+  await check(page, 'consent-confirmed');
+  await press(guest, 'accept-btn', 'confirm');
+  await expect(app(page)).toContainText('已記錄本人同意');
+  const confirmed = only(posts('confirm'));
+  expect(confirmed.path).toBe(`/v1/bookings/${host.booking}/confirm`);
+  expect(confirmed.body.option).toBe('accept');
+  expect(confirmed.key).toMatch(UUID);
+  expect(await decisionFacts(host, 'booking')).toEqual(undecided);
+  await press(manager, 'open-decisions-btn');
+  await press(manager, 'open-decision-' + host.booking);
+  await check(manager.page, 'decision-option-0');
+  await press(manager, 'choose-btn', 'approve');
+  await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+  await submitted(manager, host, 'booking');
+  expect(await host.facts()).toMatchObject({ tasks: 1, payments: [] });
+
+  const attempts = await host.send('dispatch_booking');
+  expect(attempts).toEqual([['submit', expect.any(String)], ['lookup', attempts[0][1]]]);
+  await redraw(page, () => press(guest, 'recheck-btn'));
+  await press(guest, 'review-booking-btn');
+  await press(guest, 'payment-handoff-btn', 'payment-handoff');
+  await expect(app(page)).toContainText('已交接付款，尚待查核');
+  await press(guest, 'payment-return-btn', 'payment-return');
+  await expect(app(page)).toContainText('結果未知');
+  await expect(app(page)).not.toContainText('已確認收款');
+  expect(only(posts('payment-handoff')).body).toEqual({});
+  expect(only(posts('payment-return')).body).toEqual({});
+  const checks = [['payment.handoff', null], ['payment.checked', 'UNKNOWN']];
+  expect(await host.facts()).toMatchObject({ order: ['CONFIRMED', 'UNKNOWN'], checks });
+  await host.send('settle_payment');
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('已確認收款');
+  await expect(app(page)).toContainText(host.order);
+  await expect(app(page)).toContainText('金額有出入');
+  await expect(app(page)).toContainText('客訴進度　查核中');
+  const checking = only((await host.facts()).complaints);
+  expect(checking).toEqual([expect.stringMatching(UUID), 'CHECKING', 2]);
+  await expect(page.locator('#human-btn, #payment-handoff-btn')).toHaveCount(0);
+  expect(await host.facts()).toMatchObject({ tasks: 1, order: ['CONFIRMED', 'CAPTURED'],
+    payments: [['8402', 'EUR', '0']], checks: [...checks, ['payment.checked', 'CAPTURED']] });
+
+  // 退款試算由正式 WSGI 端點建立（FV1-UI-MERCHANT 詢價／退款按鈕不在本卡範圍）。
+  host.refund = await host.send('refund_trial');
+  await returnManagerHome();
+  await redraw(page, () => press(guest, 'recheck-btn'));
+  await expect(page.locator('#review-refund-btn')).toHaveCount(0);
+  await press(manager, 'open-decisions-btn');
+  await press(manager, 'open-decision-' + host.refund);
+  await check(manager.page, 'decision-option-0');
+  await press(manager, 'choose-btn', 'decide');
+  await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+  await submitted(manager, host, 'refund');
+  expect(await host.facts()).toMatchObject({ consents: [], refunds: [] });
+
+  await press(guest, 'recheck-btn');
+  await press(guest, 'review-refund-btn');
+  await expect(page.locator('#accept-btn')).toBeVisible();
+  await expect(app(page)).toContainText('原付款途徑全額退款');
+  await expect(app(page)).toContainText(host.order);
+  await expect(app(page)).toContainText('8402 EUR');
+  const trial = await only(posts('challenge').filter(c => c.path === `/v1/refunds/${host.refund}/challenge`)).response.json();
+  expect(trial).toMatchObject({ id: host.refund, order_id: host.order, amount: 8402, route: 'original', fee: 0,
+    currency: 'EUR', currency_scale_ref: 'iso4217-EUR', consent_status: 'PENDING' });
+  await check(page, 'consent-confirmed');
+  // 伺服器已記錄同意，刻意截斷回應。頁面須從本人原行程查回，不能再簽一次。
+  await host.send('cut', { action: 'confirm' });
+  await press(guest, 'accept-btn', 'confirm');
+  await expect(app(page)).toContainText('已同意退款');
+  await expect(app(page)).not.toContainText('已確認原路退回');
+  await expect(page.locator('#review-refund-btn, #accept-btn')).toHaveCount(0);
+  const choice = only(posts('confirm').filter(c => c.path === `/v1/refunds/${host.refund}/confirm`));
+  expect(choice.key).toMatch(UUID);
+  expect(choice.body).toEqual({ id: trial.id, revision: trial.revision, payload_hash: trial.payload_hash, option: 'accept' });
+  expect(await host.facts()).toMatchObject({ consents: [[host.refund, trial.payload_hash]], refunds: [] });
+
+  const sent = only(await host.send('dispatch_refund'));
+  expect(sent).toEqual(['submit', expect.any(String)]);
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('結果未知，請先查核');
+  expect(await host.facts()).toMatchObject({ refunds: ['UNKNOWN'] });
+  expect(await host.send('finish_refund')).toEqual([sent, ['lookup', sent[1]]]);
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('已確認原路退回');
+  await expect(app(page)).toContainText('退款通知　尚未派送');
+  await host.send('deliver_refund');
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('退款通知　已送達');
+  await expect(app(page)).toContainText('客訴進度　查核中');
+  expect(await host.facts()).toMatchObject({ consents: [[host.refund, trial.payload_hash]], refunds: ['SUCCEEDED'],
+    payments: [['8402', 'EUR', '8402']], complaints: [checking] });
+
+  // 即使原路退款已送達，仍須從原工作處理爭議。只有店長能對核對完的項目結案。
+  await returnManagerHome();
+  await press(manager, 'open-works-btn');
+  await press(manager, 'open-work-' + host.booking);
+  await expect(app(manager.page)).toContainText('金額有出入');
+  await input(manager.page, 'follow-items', '核對匯差');
+  await check(manager.page, 'wait-for-customer');
+  await press(manager, 'follow-up-btn', 'complain');
+  await expect(app(manager.page)).toContainText('客訴進度　等待旅客回覆');
+  await check(manager.page, 'cleared-0');
+  await input(manager.page, 'resolution-reason', '已逐筆說明匯差');
+  await check(manager.page, 'resolve-confirm');
+  await press(manager, 'resolve-btn', 'complain');
+  await expect(app(manager.page)).toContainText('客訴進度　已解決');
+  const complaint = { complaint_id: checking[0], order_id: host.order };
+  const updates = manager.posts('complain');
+  expect(updates.map(c => c.body)).toMatchObject([
+    { ...complaint, operation: 'FOLLOW_UP', expected_revision: 2, unresolved_items: ['核對匯差'], waiting_for_customer: true },
+    { ...complaint, operation: 'RESOLVE', expected_revision: 3, resolution_reason: '已逐筆說明匯差', cleared_items: ['核對匯差'] },
+  ]);
+
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('已逐筆說明匯差');
+  await input(page, 'reopen-reason', '另有扣款');
+  await input(page, 'reopen-evidence', '第二筆明細');
+  await input(page, 'reopen-pending', '重複請款');
+  await host.send('cut', { action: 'complain' });
+  await press(guest, 'reopen-btn', 'complain');
+  await expect(app(page)).toContainText('客訴進度　已重開');
+  await expect(app(page)).toContainText('前次結案理由');
+  await expect(app(page)).not.toContainText(/第二筆明細|private-proof/);
+  const reopened = only(posts('complain'));
+  expect(reopened.body).toMatchObject({ operation: 'REOPEN', complaint_id: checking[0], expected_revision: 4,
+    reason: '另有扣款', evidence: '第二筆明細', unresolved_items: ['重複請款'] });
+  for (const c of [...updates, reopened]) {
+    expect(c.path).toBe(`/v1/journeys/${host.booking}/complain`);
+    expect(c.key).toMatch(UUID);
+  }
+  expect(new Set([...updates, reopened].map(c => c.key)).size).toBe(3);
+  expect(await host.facts()).toMatchObject({ complaints: [[checking[0], 'REOPENED', 5]], refunds: ['SUCCEEDED'],
+    complaint_events: [[1, 'Complaint.OPEN'], [2, 'Complaint.CHECKING'], [3, 'Complaint.WAITING_CUSTOMER'],
+      [4, 'Complaint.RESOLVED'], [5, 'Complaint.REOPENED']] });
+  expect(posts('confirm')).toHaveLength(2); // 一次訂位，一次原路退款
+  const download = page.waitForEvent('download');
+  await press(guest, 'save-traveler-btn');
+  const stream = await (await download).createReadStream();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  const copy = Buffer.concat(chunks).toString('utf8');
+  for (const line of [host.order, '8402 EUR', '已確認收款', '已確認原路退回', '已送達']) expect(copy).toContain(line);
+  expect(copy).not.toMatch(/payment-link|approved\/checkout|nonce|payload_hash|金額有出入|第二筆明細|另有扣款|重複請款/);
+  await press(guest, 'logout-btn');
+  await expect(page.locator('#login-owner')).toBeVisible();
+  await cleared(page, host, ['溪谷旅行']);
+}
+
 test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', async ({ browser, open, signIn }, testInfo) => {
   const host = await open({ media: true });
   const { page, sent } = await signIn(host);
@@ -720,6 +908,9 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     expect((await same.facts()).async_media).toEqual([['AUDIO_MESSAGE', 'RECEIVED']]);
     await desk.click('#logout-btn');
     await cleared(desk, same, [same.line_text, same.ai_text, same.voice_text, replyText, missedTransfer.key]);
+  });
+  await test.step('旅客本人與店長核對同一張訂單', async () => {
+    await travelerBooking({ open, signIn }, false);
   });
 });
 
@@ -1989,6 +2180,9 @@ test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決
     expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
     await test.info().attach('TOUCH-FLOW-booking-v2-320.png',
       { body: await phone.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png' });
+  });
+  await test.step('旅客本人與店長核對同一張訂單', async () => {
+    await travelerBooking({ open, signIn }, true);
   });
 });
 

@@ -1,4 +1,4 @@
-import { check, identifier, instant, object, scheduleCommands, text, validate } from './forms.mjs';
+import { check, complaintAction, currentQuote, identifier, instant, object, scheduleCommands, text, validate } from './forms.mjs';
 
 const segment = value => {
   check(text(value) && !['.', '..'].includes(value) && !/[/?#\\]/.test(value), 'id');
@@ -167,6 +167,145 @@ function checkProgress(context, id, data) {
 // 訂位以工作、退款以試算識別，兩者都是既有的確認入口。
 const decisionPath = ({ id, query }) => (query?.purpose === 'refund' ? 'refunds/' : 'bookings/') + segment(id) + '/';
 
+const money = value => typeof value === 'string' && /^\d+$/.test(value);
+const denomination = value => text(value?.currency) && /^[A-Z]{3}$/.test(value.currency) && text(value.currency_scale_ref);
+const paymentActions = ['payment-handoff', 'payment-return'];
+const fields = (value, keys) => Object.fromEntries(keys.filter(k => Object.hasOwn(value, k)).map(k => [k, value[k]]));
+
+// GET 只讀本人工作。確認版本與付款權限均須另由同一工作的 challenge 授予。
+function bookingSummary(booking) {
+  const q = booking?.quote;
+  check(text(booking?.quote_id) && instant(booking.expires_at) && object(q) && text(q.kind) &&
+    ['PENDING', 'ACCEPTED', 'EXPIRED', 'UNAVAILABLE'].includes(booking.consent_status), 'INVALID_QUOTE');
+  if (q.kind === 'agency') {
+    check(Number.isSafeInteger(q.revision) && q.revision > 0 && object(q.lines) && Object.keys(q.lines).length &&
+      object(q.totals_minor) && object(q.delta_minor) && instant(q.expires_at), 'INVALID_QUOTE');
+    const scales = new Map();
+    for (const line of Object.values(q.lines)) {
+      check(text(line?.status) && money(q.totals_minor[line.currency]) &&
+        (!line.depends_on || (Array.isArray(line.depends_on) && line.depends_on.every(id => Object.hasOwn(q.lines, id)))),
+      'INVALID_QUOTE');
+      for (const item of line.previous ? [line, line.previous] : [line]) {
+        check(denomination(item) && money(item.amount) && text(item.kind) &&
+          Number.isSafeInteger(item.units) && item.units > 0 && Number.isSafeInteger(item.party_size) && item.party_size > 0 &&
+          (!scales.has(item.currency) || scales.get(item.currency) === item.currency_scale_ref), 'INVALID_QUOTE');
+        scales.set(item.currency, item.currency_scale_ref);
+      }
+    }
+    check(Object.entries(q.totals_minor).every(([currency, amount]) => scales.has(currency) && money(amount)) &&
+      Object.entries(q.delta_minor).every(([currency, amount]) => scales.has(currency) && text(amount) && /^-?\d+$/.test(amount)),
+    'INVALID_QUOTE');
+  } else {
+    check(denomination(q) && money(q.total_amount_minor_units) && money(q.unit_price_minor_units) &&
+      Number.isSafeInteger(q.party_size) && q.party_size > 0 && Number.isSafeInteger(q.units) && q.units > 0 &&
+      text(q.product_id) && object(q.terms) && instant(q.expires_at), 'INVALID_QUOTE');
+  }
+  return fields(booking, ['quote_id', 'quote', 'consent_status', 'expires_at']);
+}
+
+function refundPreview(value, orderId) {
+  if (!denomination(value) || !text(value.id) || value.order_id !== orderId || !text(orderId) ||
+      !Number.isSafeInteger(value.revision) || value.revision < 1 || !text(value.payload_hash) ||
+      !/^[a-f0-9]{64}$/.test(value.payload_hash) ||
+      !Number.isSafeInteger(value.amount) || value.amount <= 0 || !Number.isSafeInteger(value.fee) || value.fee < 0 ||
+      !['PENDING', 'ACCEPTED'].includes(value.consent_status) || value.route !== 'original' ||
+      !instant(value.expires_at) || Date.parse(value.expires_at) <= Date.now()) return;
+  return fields(value, ['id', 'order_id', 'revision', 'payload_hash', 'amount', 'fee', 'currency',
+    'currency_scale_ref', 'route', 'expires_at', 'consent_status']);
+}
+
+function remedySummary(context, rows, order, complaint) {
+  if (!Array.isArray(rows) || !rows.every(r => text(r?.operation) && text(r.state) &&
+      (r.tenant_id === undefined || r.tenant_id === context.tenant_id) &&
+      (r.order_id === undefined || r.order_id === order) &&
+      (r.complaint_id === undefined || r.complaint_id === complaint) &&
+      (complaint || (['RESCHEDULE', 'CANCEL', 'RESEND', 'REMINDER', 'IN_TRIP'].includes(r.operation) &&
+        r.refund == null && r.credit == null)) &&
+      ['refund', 'credit', 'delivery'].every(k => r[k] == null || text(r[k])) &&
+      (r.next_run_at == null || instant(r.next_run_at)))) return;
+  return rows.map(r => fields(r, ['operation', 'state', 'delivery', 'refund', 'credit', 'next_run_at']));
+}
+
+function complaintSummary(context, work, c) {
+  const merchant = context.subject_kind === 'MERCHANT_USER';
+  if (merchant ? work.work_type !== 'BOOKING' || c?.work_id !== work.work_id || c?.tenant_id !== context.tenant_id :
+    !context.capabilities.includes('traveler:complaint:read') || c?.order_id !== work.order_ref) return;
+  if (!identifier(c?.id) || !identifier(c.order_id) || !Number.isSafeInteger(c.revision) || c.revision < 1 ||
+      !text(c.status) || !['WEB', 'LINE', 'EMAIL'].includes(c.channel) ||
+      (c.tenant_id !== undefined && c.tenant_id !== context.tenant_id) ||
+      (c.work_id !== undefined && c.work_id !== work.work_id)) return;
+  const remedies = remedySummary(context, c.remedies, c.order_id, c.id);
+  if (!remedies) return;
+  const item = fields(c, ['id', 'order_id', 'revision', 'status', 'channel']);
+  for (const key of ['claim', 'expectation', 'resolution_reason', 'previous_resolution', 'reason']) {
+    if (text(c[key])) item[key] = c[key];
+  }
+  item.remedies = remedies;
+  if (instant(c.due_at) && Array.isArray(c.unresolved_items) && c.unresolved_items.every(text)) {
+    item.due_at = c.due_at;
+    item.unresolved_items = c.unresolved_items;
+  }
+  if (merchant) {
+    item.available_actions = [];
+    if (c.pending_remedies === true) item.pending_remedies = true;
+    if (context.capabilities.includes('workbench:write') && Array.isArray(c.available_actions) &&
+        ['OPEN', 'CHECKING', 'WAITING_CUSTOMER', 'WAITING_MERCHANT', 'WAITING_CHANNEL', 'RESOLVING', 'REOPENED',
+          'ESCALATED'].includes(c.status)) {
+      if (c.available_actions.includes('follow-up') && instant(c.follow_up_due_at) && Date.parse(c.follow_up_due_at) > Date.now()) {
+        item.follow_up_due_at = c.follow_up_due_at;
+        item.available_actions.push('follow-up');
+      }
+      if (c.available_actions.includes('resolve') && !c.pending_remedies &&
+          (!('unresolved_items' in c) || item.unresolved_items)) item.available_actions.push('resolve');
+    }
+  } else if (context.capabilities.includes('traveler:complaint:reopen') && ['RESOLVED', 'CLOSED'].includes(c.status) &&
+      Array.isArray(c.available_actions) && c.available_actions.includes('reopen') &&
+      instant(c.reopen_due_at) && Date.parse(c.reopen_due_at) > Date.now()) {
+    item.reopen_due_at = c.reopen_due_at;
+    item.available_actions = ['reopen'];
+  }
+  return item;
+}
+
+function travelerWork(context, id, value) {
+  check(text(value.status) && (value.work_id === id || (value.work_id === undefined && !value.order && !value.booking && !value.contact)) &&
+    (value.tenant_id === undefined || value.tenant_id === context.tenant_id), 'INVALID_RESPONSE');
+  const work = fields(value, ['work_id', 'status', 'order_ref', 'customer_message', 'next_step', 'updated_at']);
+  if (value.order) {
+    const order = value.order;
+    check(text(value.order_ref) && text(order.status) && text(order.payment_status) && text(order.supplier_booking_status) &&
+      Array.isArray(order.refunds) && order.refunds.every(r => denomination(r) && text(r.state) &&
+        money(r.amount_minor_units)), 'INVALID_ORDER');
+    work.order = fields(order, ['status', 'payment_status', 'supplier_booking_status']);
+    work.order.refunds = order.refunds.map(r =>
+      fields(r, ['state', 'amount_minor_units', 'currency', 'currency_scale_ref', 'notification']));
+    if (context.capabilities.includes('traveler:aftercare:read') && identifier(work.order_ref)) {
+      const progress = remedySummary(context, order.aftercare, work.order_ref);
+      if (progress?.length) work.order.aftercare = progress;
+    }
+    const complaint = complaintSummary(context, work, value.complaint);
+    if (complaint) work.complaint = complaint;
+    if (order.payment_status === 'CAPTURED' && context.capabilities.includes('traveler:refund:confirm')) {
+      const preview = refundPreview(value.refund_preview, value.order_ref);
+      if (preview) work.refund_preview = preview;
+    }
+  }
+  if (value.booking) work.booking = bookingSummary(value.booking);
+  const c = value.contact;
+  if (c && context.capabilities.includes('traveler:contact:read') && Number.isSafeInteger(c.owner_epoch) &&
+      ['RUNNING', 'WAITING_INPUT', 'WAITING_DECISION', 'WAITING_EXTERNAL'].includes(value.status) &&
+      c.owner_epoch > 0 && ['WEB', 'LINE', 'EMAIL', 'VOICE'].includes(c.channel) &&
+      ['AI_ACTIVE', 'HUMAN_REQUESTED', 'HUMAN_QUEUED', 'HUMAN_ACTIVE', 'AI_RESUME_PENDING'].includes(c.status)) {
+    work.contact = fields(c, ['channel', 'status', 'owner_epoch']);
+    if (text(c.brand)) work.contact.brand = c.brand;
+    if (context.capabilities.includes('traveler:contact:human') && c.channel !== 'VOICE' &&
+        c.status === 'AI_ACTIVE' && Array.isArray(c.available_actions) && c.available_actions.includes('human')) {
+      work.contact.available_actions = ['human'];
+    }
+  }
+  return work;
+}
+
 // 只有這種會話能成為轉接目標，與 services/application/threads.py 的 transfer 相同。
 export const transferable = sessions => (sessions || []).filter(s => s.raw_status === 'ACTIVE' && s.channel_type === 'VOICE');
 
@@ -211,6 +350,8 @@ function verifiedStore(context) {
 
 // fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
 export function application(fetchSession, domains = {}) {
+  // 旅客動作只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
+  const domainFor = group => ['traveler', 'travelerWork'].includes(group) ? undefined : domains[group];
   async function send(path, body, headers = {}, { signal, verify, audio } = {}) {
     const activeSignal = signal || AbortSignal.timeout(15_000);
     const response = await fetchSession('/v1/' + path, body === undefined ?
@@ -263,7 +404,7 @@ export function application(fetchSession, domains = {}) {
         return { data, actions: [] };
       }
 
-      const domain = domains[group];
+      const domain = domainFor(group);
       if (domain) {
         const result = await domain.read(route);
         if (result.actions?.length) check(text(result.version), 'MISSING_VERSION');
@@ -293,29 +434,39 @@ export function application(fetchSession, domains = {}) {
             confirmation: open ? { nonce, id: card.id, revision: card.revision, payload_hash: card.payload_hash } : undefined };
         }
         case 'traveler': {
+          check(Object.keys(query).every(k => k === 'purpose' && query[k] === 'refund'), 'UNSUPPORTED_FILTER');
           if (query.purpose === 'refund') {
             requireAccess(context, 'TRAVELER', 'traveler:refund:confirm');
-            const { nonce, ...binding } = await request('refunds/' + segment(id) + '/challenge', {});
-            check(binding.id === id && text(nonce) && text(binding.payload_hash) && text(binding.order_id) &&
-              Number.isSafeInteger(binding.revision) && Number.isSafeInteger(binding.amount) && binding.amount > 0 &&
-              text(binding.currency) && Number.isFinite(Date.parse(binding.expires_at)), 'INVALID_PREVIEW');
-            return { data: { ...binding, quote: id, purpose: '原付款途徑全額退款' }, actions: ['accept'],
-              version: binding.payload_hash, confirmation: { nonce, id, revision: binding.revision,
-                payload_hash: binding.payload_hash } };
+            const expected = refundPreview(route.preview, route.orderId);
+            check(text(route.workId) && expected && expected.id === id && expected.consent_status === 'PENDING',
+              'INVALID_PREVIEW');
+            const card = await request('refunds/' + segment(id) + '/challenge', {});
+            const preview = refundPreview(card, route.orderId);
+            check(text(card.nonce) && preview && Object.keys(expected).every(k => preview[k] === expected[k]),
+              'STALE_PREVIEW');
+            return { data: { work_id: route.workId, order_ref: route.orderId, refund_preview: preview, quote: id,
+              expires_at: preview.expires_at }, actions: ['accept'], version: preview.payload_hash,
+              confirmation: fields(card, ['nonce', 'id', 'revision', 'payload_hash']) };
           }
           requireAccess(context, 'TRAVELER', 'traveler:booking:confirm');
           const challenge = await request('bookings/' + segment(id) + '/challenge', {});
-          check(challenge.work_id === id && text(challenge.id) && text(challenge.nonce) &&
-            text(challenge.payload_hash) && text(challenge.quote_id) && object(challenge.quote) &&
-            Number.isSafeInteger(challenge.revision) && Number.isFinite(Date.parse(challenge.expires_at)),
-            'INVALID_DECISION');
-          const { nonce, ...binding } = challenge;
-          const quote = binding.quote;
-          data = { ...binding, quote: binding.quote_id, terms: quote,
-            reason: quote.kind + ' · ' + quote.party_size + ' 人',
-            evidence_summary: quote.total_amount_minor_units + ' ' + quote.currency + '（最小單位）' };
-          return { data, actions: ['accept'], version: binding.payload_hash,
-            confirmation: { nonce, id: binding.id, revision: binding.revision, payload_hash: binding.payload_hash } };
+          check(challenge.work_id === id && text(challenge.id) && text(challenge.payload_hash) &&
+            Number.isSafeInteger(challenge.revision) && challenge.revision > 0 &&
+            (challenge.tenant_id === undefined || challenge.tenant_id === context.tenant_id), 'INVALID_DECISION');
+          const booking = bookingSummary(challenge);
+          check(!route.quoteId || route.quoteId === booking.quote_id, 'STALE_QUOTE');
+          const binding = fields(challenge, ['id', 'revision', 'payload_hash']);
+          data = { work_id: id, booking, quote: booking.quote_id, expires_at: booking.expires_at };
+          if (currentQuote(booking)) {
+            check(text(challenge.nonce), 'INVALID_DECISION');
+            return { data, actions: ['accept'], version: binding.payload_hash,
+              confirmation: { nonce: challenge.nonce, ...binding } };
+          }
+          if (booking.consent_status === 'ACCEPTED' && booking.quote.kind !== 'agency' && text(route.orderId) &&
+              Array.isArray(challenge.available_actions)) {
+            actions = paymentActions.filter(action => challenge.available_actions.includes(action));
+          }
+          return { data, actions, version: binding.payload_hash };
         }
         case 'support':
         case 'metrics':
@@ -363,7 +514,11 @@ export function application(fetchSession, domains = {}) {
           return { data, actions: [], view_state: 'READY' };
         }
         case 'partner': data = await request('partner/workbench/query', query); break;
-        case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
+        case 'travelerWork':
+          check(!page.size, 'UNSUPPORTED_FILTER');
+          data = travelerWork(context, id, await request('traveler/works/' + segment(id)));
+          return { data, actions: [...(data.contact?.available_actions ?? []), ...(data.complaint?.available_actions ?? [])],
+            version: data.contact?.owner_epoch };
         case 'home':
         case 'works':
         case 'search': {
@@ -408,8 +563,14 @@ export function application(fetchSession, domains = {}) {
             (data.tenant_id === undefined || data.tenant_id === context.tenant_id), 'INVALID_RESPONSE');
           if (route.caseId) check(data.case_id === route.caseId && data.work_type === 'SERVICE_REVISION', 'INVALID_RESPONSE');
           checkProgress(context, id, data);
+          if ('complaints' in data) {
+            const claim = Array.isArray(data.complaints) && data.complaints.length === 1 &&
+              complaintSummary(context, data, data.complaints[0]);
+            data = { ...data, complaints: claim ? [claim] : [] };
+          }
           if (!canWrite) break;
           actions = ['take-over', 'return-to-ai'];
+          actions.push(...(data.complaints?.[0]?.available_actions ?? []));
           if (data.stop_requested === true) break;
           if (!['COMPLETED', 'CANCELLED', 'FAILED'].includes(data.status) &&
               Array.isArray(data.available_actions) && data.available_actions.includes('stop')) actions.push('stop');
@@ -453,8 +614,8 @@ export function application(fetchSession, domains = {}) {
     async command(context, route, command, approval) {
       const request = scoped(context);
       const { action, body, key } = command;
-      const domain = domains[route.group];
-      if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
+      const domain = domainFor(route.group);
+      if (!['traveler', 'travelerWork'].includes(route.group)) requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain) return domain.command(route, command);
       // 唯讀核對動作（lease-evidence／transfer-evidence／takeover-evidence）不經過 Interaction.submit()，沒有
       // Idempotency-Key 可帶（本身不是會寫入或觸發操作的命令，不需要去重）；key 為 falsy 時
@@ -477,21 +638,70 @@ export function application(fetchSession, domains = {}) {
         return request(decisionPath(route) + (route.query?.purpose === 'refund' ? 'decide' : 'approve'),
           { ...binding, option: body.option_id }, { ...headers, 'X-Approval-Nonce': nonce });
       }
+      if ((route.group === 'travelerWork' && action === 'reopen') || (route.group === 'work' && complaintAction(action))) {
+        if (action === 'reopen') {
+          for (const right of ['traveler:work:read', 'traveler:complaint:read', 'traveler:complaint:reopen']) {
+            requireAccess(context, 'TRAVELER', right);
+          }
+        }
+        validate(route.group, action, body);
+        check(text(key) && !Object.keys(route.query ?? {}).length, 'STALE_FORM');
+        const result = await request('journeys/' + segment(route.id) + '/complain', body, headers);
+        const status = action === 'reopen' ? 'REOPENED' : action === 'resolve' ? 'RESOLVED' :
+          body.waiting_for_customer ? 'WAITING_CUSTOMER' : 'RESOLVING';
+        check(result.complaint_id === body.complaint_id && result.revision === body.expected_revision + 1 &&
+          result.status === status, 'INVALID_RESPONSE');
+        return fields(result, ['complaint_id', 'revision', 'status']);
+      }
+      if (route.group === 'travelerWork') {
+        for (const right of ['traveler:work:read', 'traveler:contact:read', 'traveler:contact:human']) {
+          requireAccess(context, 'TRAVELER', right);
+        }
+        validate(route.group, action, body);
+        check(text(key) && command.version === body.expected_epoch && !Object.keys(route.query ?? {}).length,
+          'STALE_FORM');
+        const result = await request('traveler/works/' + segment(route.id) + '/human', body, headers);
+        check(result.work_id === route.id && result.status === 'HUMAN_REQUESTED' &&
+          result.owner_epoch === body.expected_epoch + 1, 'INVALID_RESPONSE');
+        return fields(result, ['work_id', 'status', 'owner_epoch']);
+      }
+      if (route.group === 'traveler' && paymentActions.includes(action)) {
+        requireAccess(context, 'TRAVELER', 'traveler:booking:confirm');
+        check(!route.query?.purpose && text(route.orderId) && !Object.keys(body).length, 'INVALID_PAYMENT_REQUEST');
+        const result = await request('bookings/' + segment(route.id) + '/' + action, {}, headers);
+        check(result.order_id === route.orderId, 'INVALID_ORDER');
+        if (action === 'payment-return') {
+          check(text(result.payment_status) && text(result.supplier_booking_status), 'INVALID_PAYMENT_RESULT');
+          return fields(result, ['order_id', 'payment_status', 'supplier_booking_status']);
+        }
+        const link = new URL(result.link_ref);
+        check(['https:', 'payment-link:'].includes(link.protocol) && link.hostname && !link.username && !link.password &&
+          text(result.route) && /^[A-Z]{3}$/.test(result.currency) && (money(result.amount_minor) ||
+            (Number.isSafeInteger(result.amount_minor) && result.amount_minor > 0)), 'INVALID_PAYMENT_RESULT');
+        // 只呈現受管交接參考。頁面不導向站外，不保存連結中的查詢參數或片段。
+        return { ...fields(result, ['order_id', 'route', 'amount_minor', 'currency']),
+          link_ref: link.hostname + link.pathname };
+      }
       if (route.group === 'traveler' && action === 'accept') {
         if (route.query?.purpose === 'refund') {
           requireAccess(context, 'TRAVELER', 'traveler:refund:confirm');
           check(text(approval?.nonce) && approval.payload_hash === command.version && approval.id === route.id,
             'STALE_PREVIEW');
           const { nonce, ...binding } = approval;
-          return request('refunds/' + segment(route.id) + '/confirm',
+          const result = await request('refunds/' + segment(route.id) + '/confirm',
             { ...binding, option: 'accept' }, { ...headers, 'X-Approval-Nonce': nonce });
+          check(result.preview_id === route.id && result.status === 'ACCEPTED', 'INVALID_RESPONSE');
+          return fields(result, ['preview_id', 'status']);
         }
         requireAccess(context, 'TRAVELER', 'traveler:booking:confirm');
         check(text(approval?.nonce) && approval.payload_hash === command.version, 'STALE_QUOTE');
         const { nonce, ...binding } = approval;
-        return request('bookings/' + segment(route.id) + '/confirm',
+        const result = await request('bookings/' + segment(route.id) + '/confirm',
           { ...binding, option: 'accept' }, { ...headers, 'X-Approval-Nonce': nonce });
+        check(result.work_id === route.id && result.consent_status === 'ACCEPTED', 'INVALID_RESPONSE');
+        return fields(result, ['work_id', 'consent_status', 'status']);
       }
+      if (route.group === 'traveler') throw { code: 'CAPABILITY_UNAVAILABLE' };
       if (['quote', 'voice', 'conversation', 'aftercare'].includes(route.group) &&
           ['inquire', 'book', 'text', 'call', 'end', 'complain', 'refund'].includes(action)) {
         return request('journeys/' + segment(route.id) + '/' + action, body, headers);

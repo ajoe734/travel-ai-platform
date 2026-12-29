@@ -1,5 +1,47 @@
 # Full V1 互動元件與證據對照
 
+## FV1-UI-TRAVELER 旅客單一入口與雙角色接續
+
+基線：`origin/dev` `a1fc3386`（含 `#564` `80612611`、`#598` `FV1-UI-WORKSPACE`、`#603` `FV1-UI-THREAD-CONTENT`、`#604` `6454fb71`）。
+接回原作者 Codex（ajoe734）本機草案 `80612611..d2a406af` 中屬於 `FV1-UI-TRAVELER` 的有效增量並保留原 `Co-authored-by` 作者歸屬；
+未重套已合併之 `3c7b5352`（`#598`）、`02768d05`（與 `14335c55` 同內容）、`db/repository/remedy_repository.py`（`#564`）及 `services/agency/service.py`（`#604`），
+亦未引入未合併之 `FV1-UI-MERCHANT`／`onboarding`／`operations` 檔案或觸碰 `FV1-UI-TRAVELER-DEV-4` 範圍。
+
+### UI／旅程、正式 HTTP 路徑與鍵盤／觸控操作
+
+- **UI／旅程**：`UI-06`～`UI-09`、`J-02`～`J-10`、`J-15`（沿用原工作台 `clients/full_v1/thread-workbench.mjs`、`application.mjs`、`forms.mjs`、`interaction.mjs` 與既有授權模型，未新增平行入口或第二套狀態機）。
+- **正式 HTTP 路徑**：
+  - 本人行程與聯絡：`GET /v1/traveler/works/{work_id}`、`POST /v1/traveler/works/{work_id}/human`（含 `expected_epoch`、`Idempotency-Key`）。
+  - 訂位報價同意與安全付款交接／返回：`POST /v1/bookings/{work_id}/{challenge,confirm,payment-handoff,payment-return}`（`confirm` 帶 `X-Approval-Nonce` 與 `Idempotency-Key`；交接僅回受管 `link_ref` 並剝離 query/fragment）。
+  - 原路退款同意：`POST /v1/refunds/{preview_id}/{challenge,confirm}`（與 `aftercare.exception_approval` 共用批准核對，僅接受同項目、同政策、未撤回且未逾期之批准）。
+  - 客訴跟催／結案／重開：`POST /v1/journeys/{work_id}/complain`（旅客 `REOPEN`；商家 `FOLLOW_UP`／`RESOLVE`，補償完成不自動結案）。
+  - 商家端接續：`GET /v1/workbench/works/{work_id}/status`、`GET /v1/decisions`。
+- **桌面鍵盤與窄屏觸控操作**：旅客以 `Enter`/`Tab` 或 320px 觸控輸入工作編號進入本人行程，依授權呈現聯絡媒介、報價／組合分項（金額、幣別與量尺、差額、前版比較、保留期限、銜接與取消影響）、原訂單／售後異動／原路退款／通知送達狀態、客訴與重開表單；須勾選 `#consent-confirmed` 才能同意報價或退款。`#save-traveler-btn` 只下載可見 `#traveler-result` 文字副本並於 `clearContent()` 釋放 Blob URL。
+
+### 刪改清單
+
+- **移除未接通佔位操作**（`clients/full_v1/forms.mjs`）：移除 `groups.traveler` 未掛載之 `ask`、`correct`、`attach`、`human`、`resume`，保留 `accept`、`payment-handoff`、`payment-return`；新增 `travelerWork`（`human`、`reopen`）與 `work` 客訴處置（`follow-up`、`resolve`）。
+- **防禦覆寫**（`clients/full_v1/application.mjs`）：加入 `domainFor` 阻擋外部注入 mock 覆寫 `traveler`／`travelerWork`；`interaction.test.mjs` 新增負向回歸拒收 `ask`、`correct`、`attach`、`human`、`resume`。
+- **隔離範圍與跨卡排除**：未修改 `db/repository/full_v1/thread_scope.py`（已向 Supervisor 申請加入 `write_scopes`）、`tests/db/full_v1_execution/_helpers.py`（改於 `tests/full_v1_browser/api_server.py` 內聯 `_organization_admin` 使用 `pg_advisory_lock(61)`），未引入 `merchant.mjs`／`onboarding.mjs`／`operations.mjs`。
+- **瀏覽器門檻相容**：`tests/full_v1_browser/api.spec.mjs` 將雙角色流程 `travelerBooking(...)` 以 `test.step` 納入既有 `FLOW-01` 與 `TOUCH-FLOW`，頂層 `test(...)` ID 維持 32 項不變。因 `FV1-UI-MERCHANT` 詢價／下訂／退款按鈕不在本卡，`JourneyScenario` 改以正式 WSGI 端點建立訂位與退款試算後交由雙角色瀏覽器接續核對。
+
+### §0.7 缺陷重現與驗證對照表
+
+| 項目／Finding | 檔案位置 | 舊版重現 → 修正版結果 | 本機驗證命令與結果 | 未驗項／限制 |
+| --- | --- | --- | --- | --- |
+| 售後退款批准一致性與送達證據（`b41e17f7`、`c8f6d779`、`1069ad09`、`10b46129`、`26c8c992`） | `services/aftercare/service.py`、`services/application/refunds.py`、`services/application/journey.py`、`specs/full_v1/aftercare/complaint_lifecycle.md` | 舊版 `refunds.approved()` 未核對 `policy_version`/`scope_manifest`/`payload_hash`、`journey.trace()` 未驗 `result_notification_state` → 抽出 `exception_approval(...)` 共用核對、補齊收據/nonce/`UNKNOWN` 查核與送達證據關聯 | `tests/full_v1/aftercare/`、`test_managed_refunds.py`、`test_refund_consume_isolation.py` 通過；DB 檔 `--collect-only` 收集 | 隔離 PG 實跑待 hosted CI |
+| 報價快照、鎖後到期與付款交接（`b24dc0f0`、`622d7919`、`06ac7666`、`a46b8f88`、`57e09886`） | `services/application/offers.py`、`package_consent.py`、`booking.py`、`tests/full_v1/application/test_booking.py` | 舊版缺 `BookingQuote`、挑戰未在等鎖後重驗期限 → 補齊 `BookingQuote`、`unchanged()` 鎖後到期、`available_actions` 與重複同意防禦 | `test_booking.py`、`test_ci_pg_regressions_unit.py`、`test_booking_dispatch_isolation.py` 通過；DB 檔 `--collect-only` 收集 | 隔離 PG 實跑待 hosted CI |
+| 旅客工作、聯絡、售後進度、客訴重開與商家跟催／結案 | `services/application/complaints.py`、`traveler.py`、`threads.py`、`http.py`、`specs/full_v1/application/README.md` | 補齊 `GET /v1/traveler/works/{id}` 授權投影、`POST /v1/traveler/works/{id}/human` 與 `POST /v1/journeys/{id}/complain` 雙向流轉 | `test_traveler_contact.py`、`test_traveler_complaint.py`、`test_traveler_work.py`、`test_http_entrypoint.py` 通過 | **`test_complaint_grants.py`：`7 failed, 7 passed`**（重現未修補之 `db/repository/full_v1/thread_scope.py` 缺 `_COMPLAINT_PURPOSES`；待 Supervisor 核准加入 `write_scopes`） |
+| 單一工作台前端與 Node DOM 測試（`88001565`、`96264225`、`baf23955`、`131ca23e`、`d50df15e`、`c3fcc44b`、`25f98767`） | `clients/full_v1/{forms,application,interaction,thread-workbench}.mjs`、`tests/full_v1_interaction/*` | 舊版 `forms.mjs` 含未接通 `groups.traveler` 操作、`available()` 漏檢 `hold_until` 與 `observed_at <= now` → 修正後並補齊 29 案 DOM 測試與 5 案 Python→Node 正式 WSGI 測試 | `node --check` 退出碼 0；`test_node_tap.py`＋`test_client.py` **82 passed**（`interaction` 55、`thread_timeline` 31、`thread_workbench_dom` 89、`workbench_decisions` 200） | `thread_workbench_dom` 維持 89 案；Google 視覺設計稿與實機未驗 |
+| 雙角色三瀏覽器端到端案例（`8af0e90e`、`ef615900`、`59b76478`） | `tests/full_v1_browser/api_server.py`、`tests/full_v1_browser/api.spec.mjs` | 新增 `JourneyScenario` 與 `FLOW-01`/`TOUCH-FLOW` 同案 `test.step`（訂位同意→批准→付款交接/返回→原路退款→通知送達→客訴跟催/結案/重開→下載副本→登出清理） | `node --check`、`py_compile`、`import` 靜態檢查退出碼 0；頂層 `test(` 維持 32 筆 | VM 禁止 Playwright／Docker／dev server；**NOT RUN**，待 hosted `workbench-browser.yml` 三瀏覽器實跑 |
+
+### 證據分層與未驗項
+
+- **本機已驗**：靜態倉庫檢查（`validate_repository.py`）、JS/Python 語法與匯入檢查、非 DB 單元／應用／售後／Node-TAP 測試（`interaction` 55、`thread_timeline` 31、`thread_workbench_dom` 89、`workbench_decisions` 200）。
+- **本機重現待範圍核准**：`tests/full_v1/application/test_complaint_grants.py`（`7 failed, 7 passed`，因 `db/repository/full_v1/thread_scope.py` 不在目前 `write_scopes`）。
+- **本機僅收集（NOT EXECUTED）**：`tests/db/full_v1_{aftercare,application,booking,integration}/` 以 `--collect-only` 驗證可收集性，未連接真實 PostgreSQL。
+- **尚未執行／待驗**：hosted 隔離 PostgreSQL 執行、hosted 三瀏覽器 Playwright CI（`workbench-browser.yml`）、`Google` 視覺設計稿、實體手機／桌面裝置、真實金流／供應商／外送通知與外部交易。
+
 ## FV1-UI-THREAD-CONTENT 事件檢視
 
 基線：`origin/dev` `b7c88a38`（含 #551 `FV1-UI-THREAD-CONTENT-DEV`、#567 `FV1-UI-THREAD-CONTENT-DEV-2`
@@ -98,10 +140,10 @@ log、provider receipt、operation receipt 與負向證據，本卡沒有取得�
 | UI-03 | `home/propose` 定義；合法 proposal 進入 `WAITING_INPUT` | J-04、J-11、J-13、J-15 | adapter→WSGI：`test_client.py::test_application_client` 先以四種非法欄位拒絕，`sent.length === 2`（只有 context/home 兩個 GET，零 proposal POST），再送合法 `home/propose`，斷言 receipt 為 `WAITING_INPUT`；鍵盤僅 Python 合成 trace | 無總覽卡片、待辦排序、真實焦點管理；此 adapter 測試不是 J loop、DOM 或 browser |
 | UI-04 | `conversation/text/take-over/return-to-ai/link/unlink` | J-02、04、05、06、07、08、10、14、15 | J-02：`conversation/unlink`；其他列屬規格關聯，未由 J loop 以 conversation 操作；**第三輪**：`thread-workbench.mjs` 的 `renderThread()` 已把單一 Thread 的 header／sessions／events／operations 及 claim/reply/transfer/release 接成真的 DOM（`thread_workbench_dom.test.mjs` 前 14 項）；**FV1-UI-THREAD-CONTENT**：已接通 `GET`/`HEAD /v1/threads/{id}/content/{event_id}/text`（含 `INBOUND_MESSAGE`、`AI_RESPONSE`、`HUMAN_RESPONSE`、`TRANSCRIPT` 原交易留存與當次 `CASE_REVIEW` 授權核對；未保存或無授權事件回 `content_available=false` 顯示「無可讀文字」） | 仍非「多渠道並列」呈現（目前是逐一 Thread 的單一時間線）；hosted `ci-full`（PG／Playwright）、Google 設計稿與實機仍未驗 |
 | UI-05 | `voice/call/interrupt/resume/callback/verify`；`CHECK_ORIGINAL` | J-03、J-04、J-15 | J-03：`voice/interrupt`；J-04：`voice/resume`；Python `accessibility_assertions.py::assert_without_audio`、`test_without_audio_controls.py`（合成）；**第三輪**：`thread-workbench.mjs` 的 `audioLine()` 在 `CONSENT_REQUIRED/NOT_RECORDED/REDACTED/EXPIRED/METADATA_ONLY/DENIED/UNAVAILABLE` 各自顯示具體原因文字，`renderTransferReceipt()` 與「查核轉接結果」按鈕把 `transfer-evidence` 查核結果接成真的 DOM；**FV1-UI-THREAD-CONTENT**：已移除過時佔位「目前也沒有可呈現的文字替代內容」，並接通受控 WAV 播放（`GET`/`HEAD /content/{event_id}/audio`）與逐字稿獨立讀取；未錄音不渲染 `<audio>`，無文字授權顯示「無可讀文字」 | 轉接本身仍無自動和解（須主動觸發 `transfer-evidence` 查核）；hosted `ci-full`（PG／Playwright）、真實通話、外部授權核發端與實機無音訊操作仍未驗 |
-| UI-06 | `traveler/ask/correct/attach/accept/human/resume` 定義 | J-02、03、05、08 | 非 J loop：`traveler/ask`；測試開啟群組、先拒絕缺欄／未授權 `refund`，再 `edit`／`submit`，驗 `body`／`version` | 無旅客入口、驗身及安全付款返回 UI |
-| UI-07 | `quote/inquire/book/consent/revise/verify` | J-02、03、05、06、07、09 | J-05：`quote/consent`；其餘為規格關聯 | 無報價畫面、正式價格／庫存來源與付款接續 |
-| UI-08 | `package/compare/select/consent/followUp` | J-06、07、09 | J-09：`package/consent` | 無四分項明細、期限與部分確認元件 |
-| UI-09 | `aftercare/refund/change/cancel/complain/redeliver`；未知時查核 | J-05、07、08、10 | J-07：`aftercare/change`；J-08：`aftercare/redeliver`；J-10：`aftercare/cancel` | 無售後／客訴畫面及退款／通知實際狀態 |
+| UI-06 | `traveler` 保留 `accept/payment-handoff/payment-return`（移除未接通 `ask/correct/attach/human/resume`）；`travelerWork` 支援 `human/reopen` | J-02、03、05、08 | `FV1-UI-TRAVELER`：`interaction.test.mjs` 拒收假選項；`workbench_decisions.test.mjs` 200 案與 `test_client.py` 覆蓋本人行程、真人要求、退款同意、客訴重開與文字副本 | 隔離 PG／三瀏覽器 CI、驗身真實渠道、Google 設計稿與實機待驗 |
+| UI-07 | `quote/inquire/book/consent/revise/verify`；旅客端走 `traveler`/`bookings/{id}/{challenge,confirm,payment-handoff,payment-return}` | J-02、03、05、06、07、09 | `FV1-UI-TRAVELER`：`test_booking.py`、`workbench_decisions.test.mjs` 驗 `BookingQuote`、鎖後到期、來源與付款交接剝離；`FLOW-01`/`TOUCH-FLOW` 納入 `test.step` | `FV1-UI-MERCHANT` 詢價按鈕、真實供應商與三瀏覽器 CI 待驗 |
+| UI-08 | `package/compare/select/consent/followUp`；旅客端 `bookingSummary` 呈現組合分項、幣別量尺、前版差額與期限 | J-06、07、09 | `FV1-UI-TRAVELER`：`test_managed_package.py`、`test_application_journey.py`（收集）、`workbench_decisions.test.mjs` 驗 `hold_until`、負差額、量尺矛盾與部分確認 | 隔離 PG、四供應商真實回執與三瀏覽器 CI 待驗 |
+| UI-09 | `aftercare`／`travelerWork` 分列異動、原路退款與通知；`work` 支援客訴 `follow-up/resolve` | J-05、07、08、10 | `FV1-UI-TRAVELER`：`test_managed_refunds.py`、`test_traveler_complaint.py`、`test_client.py`、`workbench_decisions.test.mjs` 驗原路退款、送達證據分離與重開 | `thread_scope.py` 待授權修補、隔離 PG、真實金流通知與三瀏覽器 CI 待驗 |
 | UI-10 | `works` 清單與 `work/schedule` | J-11 | 依目前分項、控制序號及角色調整排程。重讀與原鍵核對見第五輪 | 正式發布由外部查回判定 |
 | UI-11 | `work/verify/report/stop/take-over/return-to-ai`；`SUBMITTING/RECEIVED/CHECK_ORIGINAL` | J-03、04、05、06、07、08、09、10、11、12、13、15、16 | J-11：`work/stop`；J-15：`work/take-over`；另 adapter→WSGI 的 `test_client.py::test_application_client` 讀 `work`，以 `input` 補件，再以 `request-decision` 轉入可提交決策；Python `assert_j11/assert_j15` 是合成 trace；**第三輪**：`thread_timeline.test.mjs` 以 Node 端對端序列覆蓋完整 `thread.claim → work.take-over → reply → 轉接未接 → thread.release → work.return-to-ai`，含舊 AI 回合標記 `STALE` 不得顯示為已送達、`CHECK_ORIGINAL` 連續兩次重整一致才解除 | 無工作詳情頁的分項結果呈現；take-over／return-to-ai 的接線序列已有 Node 測試，仍是 injected-domain／DOM-stub，非真實停復操作或 UI runtime |
 | UI-12 | `decision/choose/clarify/alternative`；adapter 的 `request-decision/submit` | J-06、07、09、10、11、12、15 | J-06：injected-domain `decision/choose`；另 adapter→WSGI 的 `test_client.py::test_application_client` 取得服務端 options、拒絕 fake option，並以服務端 revision／payload hash／nonce 提交 `submit` 至 `RUNNING`（與 injected `decision/choose` 分開）；Python `assert_mobile_decision`／`test_mobile_decision_controls.py`（合成） | 無決策卡 DOM、實機小螢幕與觸控驗證 |
@@ -133,8 +175,8 @@ token 不可再次提交。`partial` 分支也只是一筆合成資料。
 | J-06 | `decision/choose` | `fulfillment_journey_assertions.py::assert_j06` | 交通供應、期限、替代方案與旅中異動 |
 | J-07 | `aftercare/change` | `fulfillment_journey_assertions.py::assert_j07` | 天候、場次、名額與接送的正式來源結果 |
 | J-08 | `aftercare/redeliver` | `fulfillment_journey_assertions.py::assert_j08`；`test_j08_contact_denial.py` | 票券發行／送達 receipt、聯絡驗證 |
-| J-09 | `package/consent` | 無對應 `assert_j09`；**未測 Python 合成旅程** | 四供應商回執、支付、部分確認與期限 |
-| J-10 | `aftercare/cancel` | `aftercare_journey_assertions.py::assert_j10` | 原路退款、通知、Complaint 分離與結案 |
+| J-09 | `package/consent`；`FV1-UI-TRAVELER` `bookingSummary`／`test_managed_package.py`／`test_application_journey.py` | 既有 `assert_j09` 缺；新增 `workbench_decisions.test.mjs` 組合改版、換幣負差額與 `hold_until` DOM 測試 | 隔離 PG 實跑、四供應商真實回執與 hosted 三瀏覽器 CI 待驗 |
+| J-10 | `aftercare/cancel`；`FV1-UI-TRAVELER` 原路退款、通知與客訴分離 | `aftercare_journey_assertions.py::assert_j10`；`test_managed_refunds.py`、`test_traveler_complaint.py`、`test_client.py`、`workbench_decisions.test.mjs` | `thread_scope.py` 授權修補、隔離 PG、真實金流通知與 hosted 三瀏覽器 CI 待驗 |
 | J-11 | `work/stop` | `journey_assertions.py::assert_j11`；`recurring_authorization_assertions.py::assert_recurring_authorization` | 跨渠道寫入、UNKNOWN 查回、人工回報與停止的實際 side effect |
 | J-12 | `metrics/improve` | `improvement_journey_assertions.py::assert_j12` | Revenue／Profit 來源、成本口徑與成效資料 |
 | J-13 | `plan/delegate` | `improvement_journey_assertions.py::assert_j13` | Operations／Customer 資料、渠道更新及歸因 |

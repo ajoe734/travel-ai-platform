@@ -268,7 +268,6 @@ test('同行程提交晚到不覆蓋切店後資料，返回期間不可重送',
 
 test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文字添加操作', async () => {
   for (const [group, action, body] of [
-    ['traveler', 'ask', { message: '查詢' }],
     ['outcomes', 'recalculate', { period: '本月' }], ['knowledge', 'correct', { value: '含早餐', applies_to: '官網' }],
     ['relationships', 'report', { reason: '供應方不同' }], ['rules', 'preview', { rule: '僅本店' }],
     ['settings', 'dispute', { charge: 'c', reason: '金額' }], ['support', 'open', { purpose: '通知失敗', expires_at: '2099-12-24T00:00:00Z' }],
@@ -278,7 +277,7 @@ test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文�
     await ui.connect(api({ [group]: {
       read: async () => view({ source: '允許退款' }, [action]),
       command: async (_, c) => { actual = c; return { accepted: true }; },
-    } }, group === 'traveler' ? traveler : merchant), 'owner');
+    } }), 'owner');
     await ui.open({ group, id: 'id' });
     const { token } = ui.state;
     await assert.rejects(ui.submit(token, action, {}));
@@ -288,6 +287,14 @@ test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文�
     await ui.submit(token, action);
     assert.deepEqual(actual.body, body);
     assert.equal(actual.version, '1');
+  }
+  // 旅客身分不能從注入的假選項借用商家的會話操作。
+  for (const action of ['ask', 'correct', 'attach', 'human', 'resume']) {
+    const ui = new Interaction();
+    await ui.connect({ context: async () => traveler, read: async () => view({}, [action]) }, 'guest');
+    await ui.open({ group: 'traveler', id: 'work' });
+    assert.equal(ui.state.error?.code, 'INVALID_RESPONSE');
+    assert.deepEqual(ui.state.actions, []);
   }
 });
 

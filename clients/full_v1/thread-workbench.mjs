@@ -20,7 +20,7 @@
 // 前兩項由本頁查核，Work 由 Interaction.checkWorkLease() 查核。唯讀查核不另建待查鍵，
 // 核實原事件後以 Interaction.forget() 解除該鍵。
 import { application, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
-import { canMarkNotification, identifier, reportReference, scheduleCommands, text, validate } from './forms.mjs';
+import { canMarkNotification, canReopen, complaintAction, currentQuote, identifier, reportReference, scheduleCommands, text, validate } from './forms.mjs';
 import { Interaction, isWorkLease } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -952,7 +952,7 @@ function renderTransferFollowup(context, route, data) {
   </section>`;
 }
 
-function renderWork({ actions, context, data, pending, route }, notice) {
+function renderWork({ actions, context, data, pending, route, canRetry }, notice) {
   const followup = renderTransferFollowup(context, route, data);
   if (!followup && (route.source === 'thread' || data?.work_type === 'VOICE_TRANSFER_FOLLOWUP')) {
     return `<h2 id="work-heading" tabindex="-1">語音轉接跟催</h2>
@@ -966,7 +966,9 @@ function renderWork({ actions, context, data, pending, route }, notice) {
   return `
   <h2 id="work-heading" tabindex="-1">工作詳情</h2>
   <p class="muted">店家 ${esc(context.tenant_id)}　工作 ${esc(route.id)}</p>
-  ${pending ? '<p class="notice" role="alert">上次操作的結果尚未確認。請查核原工作，請勿重新送出。</p>' : ''}
+  ${pending ? canRetry && complaintAction(pending.action) ?
+    '<p class="notice" role="alert">已查核同版客訴，操作結果仍未知。</p><button data-act="resend-complaint" id="resend-complaint-btn">以原識別碼重試本次操作</button>' :
+    '<p class="notice" role="alert">上次操作的結果尚未確認。請查核原工作，請勿重新送出。</p>' : ''}
   <p role="alert" id="work-error" tabindex="-1">${esc(notice ?? '')}</p>
   ${data && !preview ? `<section class="card">
     <h3>${esc(data.objective)}</h3>
@@ -978,7 +980,7 @@ function renderWork({ actions, context, data, pending, route }, notice) {
     ${(data.threads ?? []).map(id => `<button data-act="open-thread" data-item="${esc(id)}"
       id="open-thread-${esc(id)}">查看相關對話 ${esc(id)}</button>`).join('')}
     ${workNotifications(route)}
-  </section>${followup ?? ''}${renderProgress(data, actions)}` : ''}
+  </section>${followup ?? ''}${renderProgress(data, actions)}${renderComplaint(data.complaints?.[0], actions, true)}` : ''}
   ${actions.includes('input') ? `<section class="card">
     <h3>補齊發布素材</h3>
     <label for="work-asset-ref">素材參考</label>
@@ -1008,6 +1010,262 @@ function renderWork({ actions, context, data, pending, route }, notice) {
   <button data-act="back" id="back-btn">${route.source === 'notification' ? '返回工作通知' :
     route.source === 'thread' ? '返回原對話' : '返回工作清單'}</button>
   <button data-act="logout" id="logout-btn">登出</button>`;
+}
+
+const CONSENT = {
+  PENDING: '尚待本人同意', ACCEPTED: '已記錄本人同意', EXPIRED: '報價已逾期，請重新詢價',
+  UNAVAILABLE: '目前無法確認這份報價，請重新查核',
+};
+const ORDER_STATUS = { PENDING: '處理中', CONFIRMED: '已確認', COMPLETED: '已完成',
+  CHANGE_PENDING: '變更中', CANCELLED: '已取消', EXCEPTION: '需要協助' };
+const SUPPLY_STATUS = { NOT_REQUESTED: '尚未送出', REQUESTED: '已送出', HELD: '暫時保留', ON_HOLD: '暫時保留',
+  PENDING: '待回覆', CONFIRMED: '已確認', CANCEL_REQUESTED: '已提出取消', CANCELLED: '已取消', EXPIRED: '已到期',
+  UNKNOWN: '結果未知，請先查核', DECLINED: '未接受' };
+const PAYMENT_STATUS = { NOT_REQUESTED: '尚未請款', PENDING: '處理中', AUTHORIZED: '已授權，尚未收款',
+  CAPTURED: '已確認收款', VOIDED: '已作廢', UNKNOWN: '結果未知，請先查核' };
+const REFUND_STATUS = { RESERVED: '已受理', SUBMITTED: '已送出', PENDING: '處理中', UNKNOWN: '結果未知，請先查核',
+  SUCCEEDED: '已確認原路退回', FAILED: '未成功', CANCELLED: '已取消' };
+const OFFER_KIND = { lodging: '住宿', transport: '交通', experience: '體驗', ticket: '票券', travel_service: '旅遊服務' };
+const SERVICE_DETAIL = {
+  seller: '銷售方', fulfiller: '履約方', collector: '收款方', notifier: '通知方', service_at: '服務時間',
+  timezone: '時區', includes: '包含', excludes: '不包含', cancellation: '取消條件',
+  connection_impact: '銜接影響', cancellation_impact: '取消影響',
+};
+const OFFER_TERMS = { check_in: '入住', check_out: '退房', rooms: '房間數', guests_per_room: '每房人數',
+  kind: '類別', vehicles: '車輛數', passengers_per_vehicle: '每車人數', venue: '地點' };
+
+function describe(value, labels) {
+  return Object.entries(labels).filter(([key]) => value?.[key] !== undefined)
+    .map(([key, label]) => `<dt>${label}</dt><dd>${esc(value[key])}</dd>`).join('');
+}
+
+function renderOffer(offer) {
+  return `<dl>
+    <dt>服務</dt><dd>${esc(OFFER_KIND[offer.kind] ?? offer.kind)}　${esc(offer.product_id)}</dd>
+    <dt>人數與數量</dt><dd>${esc(offer.party_size)} 人，${esc(offer.units)} 單位</dd>
+    ${offer.unit_price_minor_units ? `<dt>單價</dt><dd>${amountOf(offer, offer.unit_price_minor_units)}</dd>` : ''}
+    <dt>金額</dt><dd>${amountOf(offer, offer.amount ?? offer.total_amount_minor_units)}　${esc(offer.currency_scale_ref)}</dd>
+    ${describe(offer.terms, OFFER_TERMS)}
+    ${describe(offer.detail ?? offer.terms?.service_detail, SERVICE_DETAIL)}
+    ${offer.depends_on?.length ? `<dt>銜接項目</dt><dd>${esc(offer.depends_on.join('、'))}</dd>` : ''}
+    ${offer.expires_at ? `<dt>報價有效至</dt><dd>${deadline(offer.expires_at)}</dd>` : ''}
+    ${offer.payment_route ? `<dt>付款途徑</dt><dd>${esc(offer.payment_route)}</dd>` : ''}
+    ${[['price', '價格'], ['inventory', '名額']].map(([key, label]) => {
+      const s = offer.sources?.[key];
+      return s?.observed_at && s.expires_at ?
+        `<dt>${label}查詢</dt><dd>${deadline(s.observed_at)}，有效至 ${deadline(s.expires_at)}</dd>` :
+        `<dt>${label}查詢</dt><dd>暫無可核對的來源時間</dd>`;
+    }).join('')}
+    ${offer.hold_until ? `<dt>保留期限</dt><dd>${deadline(offer.hold_until)}</dd>` : ''}
+  </dl>`;
+}
+
+function renderBooking(booking) {
+  const q = booking.quote;
+  const invalid = booking.consent_status === 'PENDING' && !currentQuote(booking);
+  return `<section class="card">
+    <h3>${q.kind === 'agency' ? `組合報價 第 ${esc(q.revision)} 版` : '本次報價'}</h3>
+    <p class="muted">報價 ${esc(booking.quote_id)}　確認期限 ${deadline(booking.expires_at)}</p>
+    <p role="status">${invalid ? '報價或來源已到期或不完整，請重新詢價。' : CONSENT[booking.consent_status]}</p>
+    ${q.kind === 'agency' ? `
+      <p>供應結果　${esc(q.supply_label)}</p>
+      <ul>${Object.entries(q.totals_minor).map(([currency, value]) =>
+        `<li>合計 ${amountOf({ currency }, value)}</li>`).join('')}
+      ${Object.entries(q.delta_minor).map(([currency, value]) =>
+        `<li>與前版差額 ${amountOf({ currency }, value)}</li>`).join('')}</ul>
+      <ol>${Object.entries(q.lines).map(([id, line]) => `<li>
+        <h4>${esc(id)}　${esc(SUPPLY_STATUS[line.status] ?? line.status)}${line.changed ? '　已改版' : ''}</h4>
+        ${line.affected ? '<p>需核對本項或後續銜接。</p>' : ''}
+        ${line.next_action ? `<p>下一步　${esc(line.next_action)}</p>` : ''}
+        ${line.previous ? `<details><summary>與前版比較</summary>${renderOffer(line.previous)}</details>` : ''}
+        ${renderOffer(line)}</li>`).join('')}</ol>` : renderOffer(q)}
+    <p class="muted">同意只適用這一版。訂位、收款與通知各有查核結果。</p>
+  </section>`;
+}
+
+function renderTravelerOrder(order) {
+  return `<section class="card">
+    <h3>原訂單</h3>
+    <dl><dt>訂單狀態</dt><dd>${esc(ORDER_STATUS[order.status] ?? order.status)}</dd>
+    <dt>供應商訂位</dt><dd>${esc(SUPPLY_STATUS[order.supplier_booking_status] ?? order.supplier_booking_status)}</dd>
+    <dt>付款</dt><dd>${esc(PAYMENT_STATUS[order.payment_status] ?? order.payment_status)}</dd></dl>
+    ${order.aftercare?.length ? `<h4>行程異動與通知</h4>
+      <ul>${order.aftercare.map(renderRemedy).join('')}</ul>
+      ${order.aftercare.some(r => r.operation === 'RESEND') ?
+        '<p>補送使用原憑證，尚未收到時請回原渠道查核。</p>' : ''}` : ''}
+    ${order.refunds.length ? `<h4>原路退款</h4><ul>${order.refunds.map(r => `<li>
+      ${amountOf(r, r.amount_minor_units)}　${esc(r.currency_scale_ref)}　${esc(REFUND_STATUS[r.state] ?? r.state)}
+      <p>退款通知　${esc(NOTIFICATION_STATUS[r.notification] ?? r.notification ?? '尚無送達紀錄')}</p>
+    </li>`).join('')}</ul>` : ''}
+  </section>`;
+}
+
+function canReviewBooking({ context, data, route }) {
+  return route?.group === 'travelerWork' && data?.work_id === route.id && data.booking &&
+    context.subject_kind === 'TRAVELER' && context.capabilities.includes('traveler:booking:confirm') &&
+    (currentQuote(data.booking) || (data.booking.consent_status === 'ACCEPTED' && data.order && data.order_ref));
+}
+
+function canReviewRefund({ route, data, awaitingRefund }) {
+  const preview = data?.refund_preview;
+  return route?.group === 'travelerWork' && data?.work_id === route.id && !awaitingRefund &&
+    preview?.consent_status === 'PENDING' && Date.parse(preview.expires_at) > Date.now();
+}
+
+function renderRefundPreview(preview) {
+  return `<section class="card">
+    <h3>原付款途徑全額退款</h3>
+    <p>訂單 ${esc(preview.order_id)}　版本 ${esc(preview.revision)}</p>
+    <p>退款金額　${amountOf(preview)}　${esc(preview.currency_scale_ref)}</p>
+    <p>手續費　${amountOf(preview, preview.fee)}</p>
+    <p>試算有效至　${deadline(preview.expires_at)}</p>
+    <p>${preview.consent_status === 'ACCEPTED' ? '已同意退款，等待查核原付款途徑的結果。' :
+      '同意後才會處理退款。退款進度與通知送達分別顯示。'}</p>
+  </section>`;
+}
+
+const CHANNEL_NAME = { WEB: '網站文字', LINE: 'LINE 文字', EMAIL: '電子郵件', VOICE: '語音' };
+const COMPLAINT_STATUS = { OPEN: '已受理', CHECKING: '查核中', WAITING_CUSTOMER: '等待旅客回覆',
+  WAITING_MERCHANT: '等待商家回覆', WAITING_CHANNEL: '等待渠道回覆', RESOLVING: '處理中',
+  RESOLVED: '已解決', CLOSED: '已結案', ESCALATED: '已升級處理', REOPENED: '已重開' };
+const CREDIT_STATUS = { ACTIVE: '已生效', UNKNOWN: '結果未知', PENDING: '待發放', EXHAUSTED: '已用完',
+  EXPIRED: '已到期', REVOKED: '已撤回', FAILED: '未發放' };
+const REMEDY_KIND = { REFUND: '原路退款', CREDIT_GRANT: '抵用額度', RESCHEDULE: '改期', CANCEL: '取消',
+  RESEND: '補送憑證', REMINDER: '行前提醒', IN_TRIP: '旅中通知' };
+
+function renderRemedy(r) {
+  const status = r.state === 'SUCCEEDED' ? '已執行' : REFUND_STATUS[r.state];
+  const notification = r.delivery === 'FAILED' ? '未送達' : NOTIFICATION_STATUS[r.delivery];
+  return `<li>
+    ${esc(REMEDY_KIND[r.operation] ?? '售後處理')}　${esc(status ?? '待查核')}
+    ${r.refund ? `<p>退款結果　${esc(REFUND_STATUS[r.refund] ?? '待查核')}</p>` : ''}
+    ${r.credit ? `<p>抵用額度${esc(CREDIT_STATUS[r.credit] ?? '待查核')}</p>` : ''}
+    <p>通知${esc(notification ?? '尚無送達紀錄')}</p>
+    ${r.next_run_at ? `<p>下次查核　${deadline(r.next_run_at)}</p>` : ''}
+  </li>`;
+}
+
+function renderHandling(c, actions) {
+  return `${c.pending_remedies ? '<p>仍有補救或通知待查核，暫時無法結案。</p>' : ''}
+    ${actions.includes('follow-up') ? `<h4>安排跟催</h4>
+      <p>下次跟催期限　${deadline(c.follow_up_due_at)}</p>
+      <label for="follow-items">待查項目，每行一項</label>
+      <textarea id="follow-items" maxlength="4000" required>${esc((c.unresolved_items ?? []).join('\n'))}</textarea>
+      <label class="choice"><input type="checkbox" id="wait-for-customer">正在等待旅客回覆</label>
+      <button data-act="follow-up" id="follow-up-btn">記錄跟催</button>` : ''}
+    ${actions.includes('resolve') ? `<h4>確認客訴結案</h4>
+      ${(c.unresolved_items ?? []).map((text, i) =>
+        `<label class="choice"><input type="checkbox" id="cleared-${i}">已處理　${esc(text)}</label>`).join('')}
+      <label for="resolution-reason">結案理由，旅客可以查看</label>
+      <textarea id="resolution-reason" maxlength="4000" required></textarea>
+      <label class="choice"><input type="checkbox" id="resolve-confirm">我已核對這筆客訴，確認沒有未處理的爭議</label>
+      <button data-act="resolve" id="resolve-btn">記錄結案理由並結案</button>` : ''}`;
+}
+
+function renderComplaint(c, actions, merchant = false) {
+  if (!c) return '';
+  return `<section class="card">
+    <h3>客訴進度　${esc(COMPLAINT_STATUS[c.status] ?? '待查核')}</h3>
+    <p>${esc(CHANNEL_NAME[c.channel])}　已驗證原訂單　版本 ${esc(c.revision)}</p>
+    ${merchant ? `<p>原訂單 ${esc(c.order_id)}</p>` : ''}
+    <dl>${describe(c, { claim: merchant ? '旅客主張' : '您的問題', expectation: '期望結果', resolution_reason: '結案理由',
+      previous_resolution: '前次結案理由', reason: '重開原因' })}</dl>
+    ${c.due_at ? `<p>跟催期限　${deadline(c.due_at)}</p>
+      <ul>${c.unresolved_items.map(item => `<li>待查　${esc(item)}</li>`).join('')}</ul>` : ''}
+    ${c.remedies.length ? `<h4>補救與通知</h4><ul>${c.remedies.map(renderRemedy).join('')}</ul>
+      <p>補救完成後，客訴仍須另行確認結案。</p>` : ''}
+    ${merchant ? renderHandling(c, actions) : actions.includes('reopen') && canReopen(c) ? `<h4>提供新證據</h4>
+      <p>重開後的跟催期限　${deadline(c.reopen_due_at)}</p>
+      <label for="reopen-reason">重開原因</label>
+      <textarea id="reopen-reason" maxlength="4000" required></textarea>
+      <label for="reopen-evidence">新證據摘要，請勿填寫卡號或密碼</label>
+      <textarea id="reopen-evidence" maxlength="4000" required></textarea>
+      <label for="reopen-pending">待查項目，每行一項</label>
+      <textarea id="reopen-pending" maxlength="4000" required></textarea>
+      <button data-act="reopen" id="reopen-btn">重開這筆客訴</button>` : ''}
+  </section>`;
+}
+
+function renderTravelerContact(contact) {
+  if (!contact) return '<p class="muted">此處僅提供行程查核。如需協助，請回到原服務渠道。</p>';
+  const status = {
+    AI_ACTIVE: '目前由 AI 助理服務。',
+    HUMAN_REQUESTED: '已要求真人，等待接手。請在原對話等候。',
+    HUMAN_QUEUED: '正在排隊，尚未接通真人。請在原對話等候。',
+    HUMAN_ACTIVE: '真人已接手，請回到原對話接續。',
+    AI_RESUME_PENDING: '真人已交還對話，等待 AI 助理接續。',
+  };
+  return `<section class="card">
+    <h3>${esc(contact.brand ?? '原服務渠道')}</h3>
+    <p>目前媒介　${CHANNEL_NAME[contact.channel]}</p>
+    <p role="status">${status[contact.status]}</p>
+    ${contact.channel === 'VOICE' ? '<p>請沿原通話繼續。此頁不會啟用麥克風。</p>' : ''}
+    ${contact.status === 'AI_ACTIVE' && contact.channel !== 'VOICE' && !contact.available_actions?.length ?
+      '<p>目前無法從這裡要求真人，請使用原渠道的聯絡方式。</p>' : ''}
+  </section>`;
+}
+
+function renderTraveler(state, payment) {
+  const { route, context, data, actions, pending } = state;
+  const footer = '<button data-act="logout" id="logout-btn">登出</button>';
+  if (route.group === 'workspace') return `
+    <h2 id="home-heading" tabindex="-1">我的行程</h2>
+    ${context.capabilities.includes('traveler:work:read') ? `<section class="card">
+      <label for="traveler-work-id">通知上的工作編號</label>
+      <input id="traveler-work-id" autocomplete="off">
+      <p id="traveler-error" tabindex="-1" role="alert"></p>
+      <button data-act="open-traveler-work" id="open-traveler-work-btn">查看我的行程</button>
+    </section>` : '<p role="alert">目前身分無法查看行程。</p>'}
+    ${footer}`;
+  const editing = route.group === 'traveler';
+  const refund = data?.refund_preview;
+  return `
+    <div id="traveler-result">
+    <h2 id="traveler-heading" tabindex="-1">${editing ? (refund ? '核對原路退款' : '核對訂位與付款') : '我的行程'}</h2>
+    ${editing ? '' : renderTravelerContact(data?.contact)}
+    <p class="muted">工作 ${esc(data?.work_id ?? route.workId ?? route.id)}${data?.order_ref || route.orderId ? `　訂單 ${esc(data?.order_ref ?? route.orderId)}` : ''}</p>
+    ${data?.status ? `<p>工作進度　${esc(workStatus(data))}</p>` : ''}
+    ${data?.customer_message ? `<p>${esc(data.customer_message)}</p>` : ''}
+    ${data?.next_step ? `<p>下一步　${esc(data.next_step)}</p>` : ''}
+    ${data?.order ? renderTravelerOrder(data.order) : ''}
+    ${refund ? renderRefundPreview(refund) : ''}
+    ${data?.booking ? renderBooking(data.booking) : ''}
+    </div>
+    ${editing ? '' : renderComplaint(data?.complaint, actions)}
+    ${pending ? `<p class="notice" role="alert">${state.canRetry ? '已查核原工作，要求結果仍未知。' :
+      '上次操作結果未知，請先查核原工作，不要重新送出。'}</p>` : ''}
+    ${actions.includes('human') ? '<button data-act="human" id="human-btn">要求真人協助</button>' : ''}
+    ${state.canRetry && pending?.action === 'human' ?
+      '<button data-act="resend-human" id="resend-human-btn">已查核，重試同一要求</button>' : ''}
+    ${state.canRetry && pending?.action === 'reopen' ?
+      '<button data-act="resend-reopen" id="resend-reopen-btn">已查核，重試同一重開要求</button>' : ''}
+    ${!editing && data?.work_id === route.id ?
+      '<button data-act="save-traveler" id="save-traveler-btn">下載行程文字副本</button>' : ''}
+    ${state.awaitingRefund ? '<p class="notice" role="alert">退款同意結果未知，請重新查核原行程，勿再次送出。</p>' : ''}
+    ${canReviewRefund(state) ? '<button data-act="review-refund" id="review-refund-btn">核對原路退款</button>' : ''}
+    ${canReviewBooking(state) ? `<button data-act="review-booking" id="review-booking-btn">${data.booking.consent_status === 'ACCEPTED' ?
+      '查看付款與查核選項' : '核對這一版報價'}</button>` : ''}
+    <p id="traveler-error" tabindex="-1" role="alert"></p>
+    ${actions.includes('accept') && refund && Date.parse(refund.expires_at) > Date.now() ? `
+      <label class="choice"><input type="checkbox" id="consent-confirmed">我已核對原訂單、退款金額、手續費與原付款途徑</label>
+      <button data-act="accept" id="accept-btn">同意這一版原路退款</button>` : ''}
+    ${actions.includes('accept') && data?.booking && currentQuote(data.booking) ? `
+      <label class="choice"><input type="checkbox" id="consent-confirmed">我已核對本版價格、服務範圍及取消條件</label>
+      <button data-act="accept" id="accept-btn">同意這一版報價</button>` : ''}
+    ${payment?.link_ref ? `<section class="card" role="status">
+      <h3>已交接付款，尚待查核</h3>
+      <p>受管參考　${esc(payment.link_ref)}</p><p>途徑　${esc(payment.route)}</p>
+      <p>交接金額　${amountOf(payment, payment.amount_minor)}</p>
+    </section>` : ''}
+    ${payment?.payment_status ? `<p role="status">原單查核結果　付款 ${esc(PAYMENT_STATUS[payment.payment_status] ?? payment.payment_status)}
+      ，訂位 ${esc(SUPPLY_STATUS[payment.supplier_booking_status] ?? payment.supplier_booking_status)}</p>` : ''}
+    ${actions.includes('payment-handoff') && !payment ? '<button data-act="payment-handoff" id="payment-handoff-btn">交接至原付款途徑</button>' : ''}
+    ${actions.includes('payment-return') ? '<button data-act="payment-return" id="payment-return-btn">返回後查核原單</button>' : ''}
+    ${editing && !pending && data?.booking?.consent_status === 'ACCEPTED' && !actions.length ?
+      '<p>目前沒有可用的付款操作，請返回原行程查看進度。</p>' : ''}
+    <button data-act="recheck" id="recheck-btn">重新查核</button>
+    <button data-act="back" id="back-btn">${editing ? '返回我的行程' : '返回查詢'}</button>
+    ${footer}`;
 }
 
 function renderStoreSwitch(context) {
@@ -1061,25 +1319,30 @@ function renderLogin(message) {
 
 function renderError(state) {
   const work = state.route?.group === 'work';
+  const traveler = state.context?.subject_kind === 'TRAVELER';
   const detail = state.error?.detail || (work && state.error?.code === 'VERSION_CONFLICT' ?
     '工作或排程已更新，請重新查核目前狀態。' : '');
   return `
   <h2 id="home-heading" tabindex="-1">發生錯誤</h2>
-  <p class="notice" role="alert">${state.route?.group === 'link' ? '此工作連結無法使用，請返回原畫面重新查核。' :
+  <p class="notice" role="alert">${traveler ? (['STALE_QUOTE', 'VERSION_CONFLICT'].includes(state.error?.code) ?
+    state.route?.group === 'travelerWork' ? '對話已更新，請重新查核接手進度。' :
+    '報價或訂單已更新，請返回原行程重新核對。' : '目前無法讀取這筆行程，請核對工作編號與可用權限。') :
+    state.route?.group === 'link' ? '此工作連結無法使用，請返回原畫面重新查核。' :
     state.route?.group === 'notifications' ? (state.error?.code === 'VERSION_CONFLICT' ?
       '通知內容已變更，請重新查核再註記。' : '通知讀取失敗，請重新查核。') :
     ['NETWORK', 'TIMEOUT'].includes(state.error?.code) ? '目前無法連線，請檢查網路後重試。' :
     esc(state.error?.code) + '：' + esc(detail)}</p>
-  <button data-act="recheck" id="recheck-btn">${work ? '重新查核' : '重試'}</button>
+  <button data-act="recheck" id="recheck-btn">${work || traveler ? '重新查核' : '重試'}</button>
   <button data-act="back" id="back-btn">返回</button>
   <button data-act="logout" id="logout-btn">登出</button>
   `;
 }
 
-const WORK_WRITES = ['propose', 'input', 'request-decision', 'submit', 'stop', 'schedule'];
-const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', ...WORK_WRITES, ...Object.keys(NOTICE_WRITES)];
+const WORK_WRITES = ['propose', 'follow-up', 'resolve', 'input', 'request-decision', 'submit', 'stop', 'schedule'];
+const TRAVELER_WRITES = ['accept', 'payment-handoff', 'payment-return', 'human', 'reopen'];
+const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', ...WORK_WRITES, ...TRAVELER_WRITES, ...Object.keys(NOTICE_WRITES)];
 const HEADINGS = ['home-heading', 'decisions-heading', 'decision-heading', 'proposal-heading', 'works-heading', 'work-heading',
-  'notifications-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
+  'traveler-heading', 'notifications-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
 const THREAD_INPUTS = ['take-over-reason', 'return-summary', 'return-unresolved', 'reply-causation', 'reply-text', 'transfer-session'];
 const THREAD_SUBVIEWS = { threadCitations: renderCitations, threadReceipts: renderReceipts, threadAudio: renderAudio };
 
@@ -1122,6 +1385,8 @@ export function mount(doc, fetchSession) {
   // 決定畫面的說明與查核只屬於原登入、店家和決定。
   let decisionNotice;
   let leaseConflictToken;
+  let paymentReceipt;
+  let travelerDownload;
 
   // render() 會換掉整個畫面，原本有焦點的元件隨之消失，瀏覽器會把焦點丟回 body。依序還原：
   // 返回時的觸發元件、開啟畫面時指定的入口、重繪前的同一個元件，都不在就落到畫面標題。
@@ -1189,6 +1454,10 @@ export function mount(doc, fetchSession) {
 
   function clearContent() {
     for (const kind of [...opened.keys()]) closeContent(kind);
+    if (travelerDownload) {
+      URL.revokeObjectURL(travelerDownload);
+      travelerDownload = undefined;
+    }
   }
 
   async function viewContent(kind, id) {
@@ -1250,12 +1519,14 @@ export function mount(doc, fetchSession) {
   function render() {
     clearContent();
     const state = ui.state;
+    if (paymentReceipt?.token !== state.token) paymentReceipt = undefined;
     const threadId = state.route?.id;
     // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
     // 下一個登入或不同租戶的畫面。
     if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) {
       returnTrigger = undefined;
       transferReceipts.clear(); transferCheck = undefined; decisionNotice = undefined;
+      paymentReceipt = undefined;
       leases.clear();
     } else if (state.context && !state.context.capabilities.includes('workbench:write')) {
       // 切回時可能只剩讀權。保留查核原事件的識別，不能在日後恢復寫權時自動送出舊摘要。
@@ -1289,6 +1560,11 @@ export function mount(doc, fetchSession) {
       root.innerHTML = renderWorkCheck(state, pendingWork);
     }
     else if (state.phase === 'ERROR') root.innerHTML = renderError(state);
+    else if (state.context?.subject_kind === 'TRAVELER') {
+      root.innerHTML = renderTraveler(state, paymentReceipt);
+      const consent = field('consent-confirmed');
+      if (consent) consent.checked = false;
+    }
     else if (state.route?.group === 'home' && state.route.draftId === PROPOSAL_DRAFT) {
       root.innerHTML = renderProposal(state);
       if (state.actions.includes('propose')) restoreProposal(state);
@@ -1701,11 +1977,33 @@ export function mount(doc, fetchSession) {
   }
 
   async function submitWork(action, item) {
-    const { data, route, token } = ui.state;
+    const { data, route, token, canRetry, pending } = ui.state;
     const generation = sessionGeneration;
     if (action === 'propose' ? route.draftId !== PROPOSAL_DRAFT : route.group !== 'work') return;
     let body;
-    if (action === 'propose') {
+    const retry = action === 'resend-complaint';
+    if (retry) {
+      if (!canRetry || !complaintAction(pending?.action)) return;
+    } else if (complaintAction(action)) {
+      const c = data.complaints?.[0];
+      if (!c?.available_actions?.includes(action)) return;
+      body = { complaint_id: c.id, order_id: c.order_id, expected_revision: c.revision };
+      if (action === 'follow-up') {
+        const items = field('follow-items').value.split('\n').map(s => s.trim()).filter(Boolean);
+        if (!items.length || new Set(items).size !== items.length) return warnWork('請填入不重複的待查項目。');
+        if (Date.parse(c.follow_up_due_at) <= Date.now()) return warnWork('跟催期限已失效，請重新查核原工作。');
+        Object.assign(body, { operation: 'FOLLOW_UP', expected_due_at: c.follow_up_due_at,
+          unresolved_items: items, waiting_for_customer: field('wait-for-customer').checked });
+      } else {
+        const items = c.unresolved_items ?? [];
+        if (!field('resolve-confirm').checked || !items.every((_, i) => field('cleared-' + i).checked)) {
+          return warnWork('請逐項核對目前待查內容，確認已處理所有爭議。');
+        }
+        const reason = field('resolution-reason').value.trim();
+        if (!reason) return warnWork('請填寫旅客可以查看的結案理由。');
+        Object.assign(body, { operation: 'RESOLVE', resolution_reason: reason, cleared_items: items });
+      }
+    } else if (action === 'propose') {
       body = proposalBody(proposalDraft());
     } else if (action === 'stop') {
       const reason = field('stop-reason').value.trim();
@@ -1737,7 +2035,8 @@ export function mount(doc, fetchSession) {
       body = { expires_at: expires.toISOString() };
     } else return;
     try {
-      await ui.submit(token, action, body);
+      if (retry) await ui.resend(token);
+      else await ui.submit(token, action, body);
     } catch (error) {
       // Forms 在送出前拒絕欄位時保留輸入與原畫面。HTTP 失敗由 Interaction 的狀態顯示。
       if (token === ui.state.token) warnWork(proposalError(error.code));
@@ -1746,7 +2045,7 @@ export function mount(doc, fetchSession) {
     if (generation !== sessionGeneration) return;
     return guarded(async () => {
       const state = ui.state;
-      if (['stop', 'schedule'].includes(action) && state.phase === 'CHECK_ORIGINAL' &&
+      if ((retry || complaintAction(action) || ['stop', 'schedule'].includes(action)) && state.phase === 'CHECK_ORIGINAL' &&
           state.route?.group === 'work' && state.route.id === route.id) return ui.refresh();
       if (state.phase !== 'RECEIVED') return;
       // 建立後直接以原編號重讀，返回時回到來源清單，不能回到已交代的表單。
@@ -1757,18 +2056,116 @@ export function mount(doc, fetchSession) {
     });
   }
 
+  async function submitTraveler(action) {
+    const { token, route, data, actions, canRetry, pending } = ui.state;
+    const warn = message => {
+      const notice = field('traveler-error');
+      notice.textContent = message;
+      notice.focus();
+    };
+    const retry = action.startsWith('resend-');
+    const command = retry ? action.slice(7) : action;
+    if (command === 'human' || command === 'reopen') {
+      if (route?.group !== 'travelerWork' || (retry ? !canRetry || pending?.action !== command : !actions.includes(command))) return;
+      let body;
+      if (!retry && command === 'reopen') {
+        const c = data.complaint;
+        if (!canReopen(c)) return warn('跟催期限已失效，請重新查核原行程。');
+        const reason = field('reopen-reason').value.trim();
+        const evidence = field('reopen-evidence').value.trim();
+        const items = field('reopen-pending').value.split('\n').map(s => s.trim()).filter(Boolean);
+        if (!reason || !evidence || !items.length || new Set(items).size !== items.length) {
+          return warn('請輸入重開原因、新證據摘要和不重複的待查項目。');
+        }
+        body = { operation: 'REOPEN', complaint_id: c.id, expected_revision: c.revision,
+          expected_due_at: c.reopen_due_at, reason, evidence, unresolved_items: items };
+      }
+      return guarded(async () => {
+        if (retry) await ui.resend(token);
+        else await ui.submit(token, action, body ?? { expected_epoch: data.contact.owner_epoch });
+        const current = ui.state;
+        if (current.route?.group === route.group && current.route.id === route.id &&
+            ['RECEIVED', 'CHECK_ORIGINAL'].includes(current.phase)) await ui.refresh();
+      });
+    }
+    const refund = data?.refund_preview;
+    if (route.group !== 'traveler' || (!data?.booking && !(refund && action === 'accept')) ||
+        (action === 'payment-handoff' && paymentReceipt)) return;
+    if (action === 'accept') {
+      if (refund && Date.parse(refund.expires_at) <= Date.now()) return warn('退款試算已失效，請返回原行程重新查核。');
+      if (!refund && !currentQuote(data.booking)) return warn('這份報價已失效，請重新查核。');
+      if (!field('consent-confirmed')?.checked) return warn(refund ?
+        '請核對退款金額、費用與原付款途徑並勾選同意。' : '請先核對本版報價與條件並勾選同意。');
+    }
+    return guarded(async () => {
+      await ui.submit(token, action, action === 'accept' ? { quote: data.quote } : {});
+      const result = ui.state;
+      if (result.route?.group !== 'traveler' || result.route.id !== route.id) return;
+      if (result.phase === 'CHECK_ORIGINAL') return refund ? ui.back() : ui.refresh();
+      if (result.phase !== 'RECEIVED') return;
+      if (action === 'accept') return ui.back();
+      const { receipt } = result;
+      if (action === 'payment-return') await ui.back();
+      else await ui.refresh();
+      const current = ui.state;
+      if (current.token === result.token + 1 && current.route?.id === route.id && current.data &&
+          (current.route.orderId ?? current.data.order_ref) === receipt.order_id) {
+        paymentReceipt = { token: current.token, ...receipt };
+      }
+    });
+  }
+
   async function handle(act, item) {
     if (act === 'event-text' || act === 'event-audio') return viewContent(act.slice(6), item);
     // 送出或讀取期間畫面仍是舊的，按鈕還按得到。此時的寫入不成立，直接忽略：若照常往下走，
     // claim／release 會先覆寫還在進行的續辦記憶，續辦結果不明時就再也查核不回來。
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
     if (ui.state.phase === 'SUBMITTING' && (WORK_WRITES.includes(ui.state.pending?.action) ||
+        TRAVELER_WRITES.includes(ui.state.pending?.action) ||
         Object.hasOwn(NOTICE_WRITES, ui.state.pending?.action)) && act !== 'logout') return;
     clearContent();
     if (act === 'login' || act === 'logout') {
       ++sessionGeneration;
       return guarded(() => act === 'login' ? ui.connect(api, field('login-owner').value) : ui.logout());
     }
+    if (act === 'open-traveler-work') {
+      const { route, context } = ui.state;
+      if (route?.group !== 'workspace' || context?.subject_kind !== 'TRAVELER' ||
+          !context.capabilities.includes('traveler:work:read')) return;
+      const id = field('traveler-work-id').value.trim();
+      if (!id || /[/?#\\]/.test(id) || ['.', '..'].includes(id)) {
+        field('traveler-error').textContent = '請輸入通知中的工作編號。';
+        return field('traveler-error').focus();
+      }
+      return guarded(() => ui.open({ group: 'travelerWork', id },
+        { entry: 'traveler-heading', trigger: 'open-traveler-work-btn', fallback: 'home-heading' }));
+    }
+    if (act === 'review-booking' && canReviewBooking(ui.state)) {
+      const { route, data } = ui.state;
+      return guarded(() => ui.open({ group: 'traveler', id: route.id,
+        quoteId: data.booking.quote_id, orderId: data.order_ref },
+      { entry: 'traveler-heading', trigger: 'review-booking-btn', fallback: 'back-btn' }));
+    }
+    if (act === 'review-refund' && canReviewRefund(ui.state)) {
+      const { data } = ui.state;
+      return guarded(() => ui.open({ group: 'traveler', id: data.refund_preview.id, query: { purpose: 'refund' },
+        preview: data.refund_preview, orderId: data.order_ref, workId: data.work_id },
+      { entry: 'traveler-heading', trigger: 'review-refund-btn', fallback: 'back-btn' }));
+    }
+    if (act === 'save-traveler') {
+      const { context, route, data } = ui.state;
+      if (context?.subject_kind !== 'TRAVELER' || route?.group !== 'travelerWork' || data?.work_id !== route.id) return;
+      // 只保留當頁可讀的行程結果。私有確認、交接連結、未顯示的回應欄位均不在此區。
+      const summary = field('traveler-result')?.innerText;
+      if (!summary) return;
+      const link = doc.createElement('a');
+      const copy = new Blob([summary, '\n\n此為查核當時的副本。最新結果請回到原行程查核。'], { type: 'text/plain;charset=utf-8' });
+      link.href = travelerDownload = URL.createObjectURL(copy);
+      link.download = '我的行程.txt';
+      return link.click();
+    }
+    if (TRAVELER_WRITES.includes(act) || ['resend-human', 'resend-reopen'].includes(act)) return submitTraveler(act);
+    if (act === 'recheck' && ui.state.context?.subject_kind === 'TRAVELER') return guarded(() => ui.refresh());
     if (act === 'switch-store') {
       const { context, route } = ui.state;
       if (!['workspace', 'home'].includes(route?.group) || route.draftId || context?.subject_kind !== 'MERCHANT_USER') return;
@@ -1869,7 +2266,7 @@ export function mount(doc, fetchSession) {
       return guarded(() => ui.refresh());
     }
     if (act === 'choose' || act === 'submit') return submitDecision(act);
-    if (WORK_WRITES.includes(act)) return submitWork(act, item);
+    if (WORK_WRITES.includes(act) || act === 'resend-complaint') return submitWork(act, item);
     const lease = currentLease();
     const pendingWorkContinuation = lease?.continuation;
     if (act === 'recheck' && ui.state.route?.group === 'work') {

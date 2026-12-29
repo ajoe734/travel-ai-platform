@@ -476,11 +476,105 @@ async function exerciseWorkbench({ proposal, readbacks }) {
   assert.doesNotMatch(detail(), /外部結果未知|request_hash|ota-pub-|mock-ota-account/);
 }
 
+async function exerciseComplaint({ work, now }) {
+  Date.now = () => Date.parse(now);
+  const x = environment();
+  const { ui, render } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.e('login-owner').value = 'staff';
+  await x.click('login');
+  await ui.open({ group: 'work', id: work });
+  render();
+  assert.equal(ui.state.data.work_id, work);
+  assert.match(html(), /扣款爭議[\s\S]*核對差額/);
+  x.input('follow-items', '核對匯差');
+  x.e('wait-for-customer').checked = true;
+  await x.click('follow-up');
+  assert.match(html(), /等待旅客回覆[\s\S]*核對匯差/);
+  assert.equal(ui.state.data.complaints[0].revision, 4);
+  x.input('resolution-reason', '已逐筆說明匯差');
+  x.e('resolve-confirm').checked = true;
+  await x.click('resolve');
+  assert.ok(x.e('work-error').focused);
+  x.e('cleared-0').checked = true;
+  await x.click('resolve');
+  assert.match(html(), /已解決[\s\S]*已逐筆說明匯差/);
+  assert.doesNotMatch(html(), /private-|resolve-btn|follow-up-btn|reopen-btn/);
+}
+
+async function exerciseTraveler({ work, scenario, now }) {
+  // 此 Node 行程只跑一個情境，時鐘與同一份 WSGI 模擬交易一致。
+  Date.now = () => Date.parse(now);
+  const x = environment();
+  const { ui } = mount(x.doc, session('guest'));
+  const html = () => x.e('threadApp').innerHTML;
+  const checkWork = () => {
+    assert.equal(ui.state.data.work_id, work);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /nonce|PRIVATE|policy_ref|source_revision|href=/);
+  };
+  x.input('login-owner', 'guest');
+  await x.click('login');
+  x.input('traveler-work-id', work);
+  await x.click('open-traveler-work');
+  checkWork();
+  if (scenario === 'aftercare') {
+    assert.match(html(), /改期　已執行[\s\S]*通知未送達/);
+    assert.match(html(), /取消　結果未知，請先查核[\s\S]*下次查核/);
+    assert.match(html(), /補送憑證　未成功[\s\S]*旅中通知　已執行[\s\S]*通知已送達/);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /private-|客訴進度|reopen-btn|human-btn/);
+    await x.click('recheck');
+    checkWork();
+    assert.doesNotMatch(html(), /改期　已執行/);
+    assert.match(html(), /取消　結果未知/);
+    return;
+  }
+  if (scenario === 'complaint') {
+    assert.match(html(), /扣款爭議[\s\S]*核對差額[\s\S]*第一筆已核對/);
+    assert.ok(html().includes('id="reopen-btn"') && html().includes('id="human-btn"'));
+    x.input('reopen-reason', '仍有其他扣款');
+    x.input('reopen-evidence', '對帳單有第二筆記錄');
+    x.input('reopen-pending', '核對第二筆');
+    await x.click('reopen');
+    checkWork();
+    assert.equal(ui.state.data.complaint.status, 'REOPENED');
+    assert.match(html(), /已重開[\s\S]*第一筆已核對[\s\S]*核對第二筆/);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /private-|對帳單有第二筆記錄|reopen-btn/);
+    return;
+  }
+  if (scenario === 'contact') {
+    assert.match(html(), /溪谷旅行[\s\S]*網站文字[\s\S]*AI 助理/);
+    assert.doesNotMatch(html(), /claim-btn|transfer-btn/);
+    await x.click('human');
+    checkWork();
+    assert.equal(ui.state.data.contact.status, 'HUMAN_REQUESTED');
+    assert.match(html(), /已要求真人，等待接手/);
+    assert.doesNotMatch(html(), /真人已接手|data-act="human"/);
+    return;
+  }
+  if (scenario === 'refund') {
+    assert.match(html(), /核對原路退款/);
+    await x.click('review-refund');
+    checkWork();
+    assert.match(html(), /原付款途徑全額退款[\s\S]*1800 EUR[\s\S]*手續費/);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /private-transaction|collector|payment_id/);
+    assert.equal(x.e('consent-confirmed').checked, false);
+    x.e('consent-confirmed').checked = true;
+    await x.click('accept');
+    checkWork();
+    assert.match(html(), /已同意退款/);
+    assert.doesNotMatch(html(), /已確認原路退回|review-refund-btn|accept-btn/);
+    return;
+  }
+  throw new Error('UNSUPPORTED_TRAVELER_SCENARIO:' + scenario);
+}
+
 try {
   const initial = await receive();
   if (initial.scenario === 'store-switch') await exerciseStoreSwitch(initial);
   else if (initial.scenario === 'search') await exerciseSearch(initial);
   else if (initial.scenario === 'attention') await exerciseAttention(initial);
+  else if (initial.scenario === 'complaint-merchant') await exerciseComplaint(initial);
+  else if (['aftercare', 'complaint', 'contact', 'refund'].includes(initial.scenario)) await exerciseTraveler(initial);
   else await exerciseWorkbench({ proposal: initial, readbacks: await receive() });
 } finally {
   lines.close();

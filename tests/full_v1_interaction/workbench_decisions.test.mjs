@@ -1,5 +1,6 @@
 // 工作台的必要處理事項與訂位、退款決定。Node 的最小 DOM 替身，不是瀏覽器或實機。
 // 不併入 thread_workbench_dom：那一套會在原卡固定版重跑並核對失敗數，固定版沒有這個功能，不算反例。
+import { resolveObjectURL } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
@@ -2974,4 +2975,696 @@ test('access_controls：時間線回傳 audio DENIED 時隱藏載入錄音與播
   assert.ok(html2.includes('無可讀文字'));
   assert.ok(!html2.includes('open-text-e1') && !html2.includes('open-audio-e1') && !html2.includes('<audio'));
   assert.ok(html2.includes('目前身分或範圍沒有播放這段錄音的權限'));
+});
+
+const guest = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
+  capabilities: ['traveler:work:read', 'traveler:booking:confirm'] };
+const guestWork = '/v1/traveler/works/booking-1';
+const bookingPath = '/v1/bookings/booking-1/';
+const expires = '2099-01-01T00:00:00Z';
+const sourceAt = '2026-12-15T14:00:00+08:00';
+
+function travelerProjection(status = 'PENDING') {
+  const source = () => ({ observed_at: sourceAt, expires_at: expires });
+  return { work_id: 'booking-1', status: 'WAITING_DECISION', order_ref: 'order-1', next_step: '請依通知接續',
+    order: { status: 'PENDING', supplier_booking_status: 'PENDING', payment_status: 'NOT_REQUESTED', refunds: [] },
+    booking: { quote_id: 'quote-2', consent_status: status, expires_at: expires, quote: {
+      kind: 'lodging', product_id: 'room-1', party_size: 2, units: 2, total_amount_minor_units: '8402',
+      unit_price_minor_units: '4201', currency: 'EUR', currency_scale_ref: 'eur-v1',
+      sources: { price: source(), inventory: source() }, expires_at: expires, payment_route: '原渠道',
+      terms: { check_in: '2098-01-03', check_out: '2098-01-05', rooms: 1, guests_per_room: 2,
+        service_detail: { seller: '<銷售方>', fulfiller: '旅店', collector: '原收款方', notifier: '原渠道',
+          includes: '早餐', excludes: '接送', cancellation: '依入住日前三天條件',
+          service_at: '2098-01-03T15:00:00+08:00', timezone: 'Asia/Taipei' } },
+    } } };
+}
+
+async function openTraveler(work = travelerProjection(), context = guest) {
+  const srv = server({ context });
+  const d = { ...environment(), srv, work, calls: [], grant: {}, payments: [] };
+  srv.addRoute(guestWork, () => json(d.work));
+  srv.addRoute(bookingPath + 'challenge', () => json({ ...work.booking, work_id: work.work_id,
+    id: 'decision-2', revision: 2, payload_hash: 'b'.repeat(64),
+    ...(work.booking?.consent_status === 'PENDING' ? { nonce: 'private-review' } : {}),
+    available_actions: d.payments, ...d.grant }));
+  d.m = mount(d.doc, (path, options) => {
+    d.calls.push({ path, ...options });
+    return srv.fetchSession(path, options);
+  });
+  d.html = () => d.e('threadApp').innerHTML;
+  d.input('login-owner', 'guest');
+  await d.click('login');
+  d.home = d.html();
+  if (context.capabilities.includes('traveler:work:read')) {
+    d.input('traveler-work-id', 'booking-1');
+    await d.click('open-traveler-work');
+  }
+  return d;
+}
+
+test('旅客只從本人工作查詢進入。可讀不代表能同意或交接付款，畫面不展示商家操作', async () => {
+  const d = await openTraveler(travelerProjection(), { ...guest, capabilities: ['traveler:work:read'] });
+  assert.match(d.home, /查看我的行程/);
+  assert.doesNotMatch(d.home + d.html(), /open-thread|open-works|open-decisions|switch-store|review-booking|accept-btn|payment-handoff/);
+  for (const part of ['我的行程', 'booking-1', 'order-1', 'quote-2', '8402 EUR', 'eur-v1', '2098-01-03', '2098-01-05',
+    '價格查詢', '名額查詢', sourceAt, '依入住日前三天條件', '&lt;銷售方&gt;', '旅店', '尚待本人同意']) {
+    assert.ok(d.html().includes(part), part);
+  }
+  assert.ok(d.e('traveler-heading').focused);
+  await d.m.handle('review-booking');
+  await d.m.handle('accept');
+  assert.deepEqual(d.calls.map(r => r.path), ['/v1/context', guestWork]);
+  await d.click('back');
+  assert.ok(d.e('open-traveler-work-btn').focused);
+  const denied = await openTraveler(travelerProjection(), { ...guest, capabilities: ['traveler:booking:confirm'] });
+  assert.ok(denied.html().includes('無法查看行程') && !denied.html().includes('traveler-work-id'));
+  assert.equal(denied.calls.length, 1);
+});
+
+test('旅客同意只送出已檢視的版本和私有確認，重讀本人工作，不從同意推定訂位或收款', async () => {
+  const d = await openTraveler();
+  d.srv.addRoute(bookingPath + 'confirm', () => {
+    d.work.booking.consent_status = 'ACCEPTED';
+    return json({ work_id: 'booking-1', status: 'WAITING_DECISION', consent_status: 'ACCEPTED' });
+  });
+  await d.click('review-booking');
+  const old = d.m.ui.state.token;
+  assert.equal(d.calls.at(-1).body, '{}');
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-review| checked/);
+  await d.click('accept');
+  assert.match(d.e('traveler-error').textContent, /勾選/);
+  await assert.rejects(d.m.ui.submit(old, 'accept', { quote: 'wrong' }));
+  await assert.rejects(d.m.ui.submit(old, 'accept', { quote: 'quote-2', revision: 1 }));
+  d.e('consent-confirmed').checked = true;
+  await Promise.all([d.click('accept'), d.click('accept')]);
+  assert.equal(d.calls.filter(c => c.path.endsWith('/confirm')).length, 1);
+  const submitted = d.calls.at(-2);
+  assert.equal(submitted.path, bookingPath + 'confirm');
+  assert.deepEqual(JSON.parse(submitted.body), { id: 'decision-2', revision: 2, payload_hash: 'b'.repeat(64), option: 'accept' });
+  assert.equal(submitted.headers['X-Approval-Nonce'], 'private-review');
+  assert.ok(submitted.headers['Idempotency-Key']);
+  assert.equal(d.calls.at(-1).path, guestWork);
+  assert.ok(d.html().includes('已記錄本人同意') && d.html().includes('尚未請款') && d.html().includes('待回覆'));
+  assert.doesNotMatch(d.html(), /已確認收款|accept-btn|payment-handoff/);
+  await assert.rejects(d.m.ui.submit(old, 'accept', { quote: 'quote-2' }));
+});
+
+test('重查已同意、逾期或不可用時清除原確認。即使前一版留有勾選也不能送出', async () => {
+  for (const status of ['ACCEPTED', 'EXPIRED', 'UNAVAILABLE']) {
+    const d = await openTraveler();
+    await d.click('review-booking');
+    const { token } = d.m.ui.state;
+    d.e('consent-confirmed').checked = true;
+    d.work.booking.consent_status = status;
+    await d.click('recheck');
+    assert.equal(d.m.ui.state.phase, 'READY');
+    assert.deepEqual(d.m.ui.state.actions, []);
+    assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-review|accept-btn/);
+    for (const t of [token, d.m.ui.state.token]) await assert.rejects(d.m.ui.submit(t, 'accept', { quote: 'quote-2' }));
+    assert.ok(!d.calls.some(c => c.path.endsWith('/confirm')));
+  }
+});
+
+test('旅客狀態、報價、來源或確認不符時不可同意。讀取被拒後清空原內容', async () => {
+  for (const grant of [{ work_id: 'other' }, { tenant_id: 'other' }, { quote_id: 'quote-3' },
+    { nonce: undefined }, { revision: 0 }, { payload_hash: '' }, { consent_status: undefined }]) {
+    const d = await openTraveler();
+    d.grant = grant;
+    await d.click('review-booking');
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.doesNotMatch(d.html(), /accept-btn|private-review|8402/);
+  }
+  for (const change of [w => { w.work_id = 'other'; }, w => { w.tenant_id = 'other'; },
+    w => { w.booking.quote.sources.inventory.expires_at = '2020-01-01T00:00:00Z'; },
+    w => { w.booking.quote.sources.price.observed_at = expires; },
+    w => { w.booking.quote.sources.price = null; }, w => { w.booking.quote.total_amount_minor_units = 0.2; }]) {
+    const w = travelerProjection();
+    change(w);
+    const d = await openTraveler(w);
+    assert.doesNotMatch(d.html(), /review-booking|accept-btn/);
+    assert.ok(!d.calls.some(c => c.method === 'POST'));
+  }
+  const d = await openTraveler();
+  d.srv.addRoute(bookingPath + 'challenge', () => json({ code: 'SCOPE_DENIED' }, 403));
+  await d.click('review-booking');
+  assert.equal(d.m.ui.state.phase, 'DENIED');
+  assert.doesNotMatch(d.html(), /booking-1|8402|accept-btn/);
+});
+
+test('同意回覆中斷只查核同一件工作，尚未查明時不允許重送', async () => {
+  const d = await openTraveler();
+  d.srv.addRoute(bookingPath + 'confirm', () => { throw new Error('回覆中斷'); });
+  await d.click('review-booking');
+  d.e('consent-confirmed').checked = true;
+  await d.click('accept');
+  assert.ok(d.m.ui.state.pending?.unknown && d.html().includes('不要重新送出'));
+  assert.doesNotMatch(d.html(), /accept-btn/);
+  d.work.booking.consent_status = 'ACCEPTED';
+  await d.click('recheck');
+  assert.ok(!d.m.ui.state.pending && d.html().includes('已記錄本人同意'));
+  assert.equal(d.calls.filter(c => c.path.endsWith('/confirm')).length, 1);
+});
+
+test('同意結果未知時換版要重看報價並重新勾選，舊確認不會送到新版', async () => {
+  const d = await openTraveler();
+  d.srv.addRoute(bookingPath + 'confirm', () => { throw new Error('回覆中斷'); });
+  await d.click('review-booking');
+  const old = d.m.ui.state.token;
+  d.e('consent-confirmed').checked = true;
+  await d.click('accept');
+  assert.ok(d.m.ui.state.pending?.unknown);
+  d.grant = { revision: 3, payload_hash: 'c'.repeat(64), nonce: 'private-revision' };
+  d.work.booking.quote.total_amount_minor_units = '9402';
+  d.work.booking.quote.unit_price_minor_units = '4701';
+  await d.click('recheck');
+  assert.ok(!d.m.ui.state.pending && d.html().includes('9402 EUR'));
+  assert.equal(d.e('consent-confirmed').checked, false);
+  await assert.rejects(d.m.ui.submit(old, 'accept', { quote: 'quote-2' }));
+  await d.click('accept');
+  assert.equal(d.calls.filter(c => c.path.endsWith('/confirm')).length, 1);
+  d.e('consent-confirmed').checked = true;
+  await d.click('accept');
+  const [first, second] = d.calls.filter(c => c.path.endsWith('/confirm'));
+  assert.notEqual(first.headers['Idempotency-Key'], second.headers['Idempotency-Key']);
+  assert.equal(second.headers['X-Approval-Nonce'], 'private-revision');
+  assert.equal(JSON.parse(second.body).revision, 3);
+});
+
+function handoff() {
+  return { order_id: 'order-1', link_ref: 'payment-link://approved/checkout?correlation=private#sensitive',
+    amount_minor: 8402, currency: 'EUR', route: '原渠道' };
+}
+
+test('交接至原付款途徑後才顯示返回查核。只用工作識別和空內容，不接受頁面帶回的付款金額、訂單或結果', async () => {
+  const d = await openTraveler(travelerProjection('ACCEPTED'));
+  d.payments = ['payment-handoff'];
+  d.srv.addRoute(bookingPath + 'payment-handoff', () => {
+    d.payments.push('payment-return');
+    return json(handoff());
+  });
+  d.srv.addRoute(bookingPath + 'payment-return', () => {
+    d.work.order.payment_status = 'CAPTURED';
+    return json({ order_id: d.work.order_ref, payment_status: 'CAPTURED', supplier_booking_status: 'PENDING' });
+  });
+  await d.click('review-booking');
+  assert.doesNotMatch(d.html(), /payment-return-btn|accept-btn/);
+  await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'payment-handoff', { amount_minor: 1 }));
+  await Promise.all([d.click('payment-handoff'), d.click('payment-handoff')]);
+  assert.match(d.html(), /已交接付款，尚待查核/);
+  assert.ok(d.html().includes('approved/checkout') && d.html().includes('返回後查核原單'));
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /correlation=private|sensitive|href=|已確認收款|payment-handoff-btn/);
+  for (const body of [{ payment_status: 'CAPTURED' }, { order_id: 'other' }, { amount_minor: 10 }]) {
+    await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'payment-return', body), { code: 'INVALID_PAYMENT_REQUEST' });
+  }
+  await d.click('payment-return');
+  const sent = d.calls.filter(r => r.path.startsWith(bookingPath + 'payment-'));
+  assert.deepEqual(sent.map(r => r.path), [bookingPath + 'payment-handoff', bookingPath + 'payment-return']);
+  for (const r of sent) {
+    assert.equal(r.method, 'POST');
+    assert.equal(r.body, '{}');
+    assert.ok(r.headers['Idempotency-Key'] && !r.headers['X-Approval-Nonce']);
+  }
+  assert.equal(d.calls.at(-1).path, guestWork);
+  assert.ok(d.html().includes('已確認收款') && d.html().includes('等待決定') && d.html().includes('待回覆'));
+  assert.doesNotMatch(d.html(), /approved\/checkout|已完成/);
+});
+
+test('付款交接回覆遺失或不符原單，只能查核，查核中斷後仍可查同一原單', async () => {
+  for (const wrong of [null, { order_id: 'other' }, { link_ref: 'file:///private' }, { link_ref: 'https://u:p@private/' }]) {
+    const d = await openTraveler(travelerProjection('ACCEPTED'));
+    d.payments = ['payment-handoff', 'payment-return'];
+    d.srv.addRoute(bookingPath + 'payment-handoff', () => {
+      if (wrong) return json({ ...handoff(), ...wrong });
+      throw new Error('回覆中斷');
+    });
+    d.srv.addRoute(bookingPath + 'payment-return', () => { throw new Error('查核逾時'); });
+    await d.click('review-booking');
+    await d.click('payment-handoff');
+    assert.ok(d.m.ui.state.pending?.unknown && d.html().includes('返回後查核原單'));
+    assert.doesNotMatch(d.html(), /private|已交接付款|payment-handoff-btn/);
+    await d.click('payment-return');
+    assert.ok(d.m.ui.state.pending?.unknown && d.html().includes('返回後查核原單'));
+    d.srv.addRoute(bookingPath + 'payment-return', () => {
+      d.work.order.payment_status = 'UNKNOWN';
+      return json({ order_id: 'order-1', payment_status: 'UNKNOWN', supplier_booking_status: 'PENDING' });
+    });
+    await d.click('payment-return');
+    assert.ok(d.html().includes('結果未知') && !d.html().includes('已確認收款'));
+    assert.equal(d.calls.filter(c => c.path.endsWith('payment-handoff')).length, 1);
+    assert.equal(d.calls.filter(c => c.path.endsWith('payment-return')).length, 2);
+  }
+});
+
+test('讀取原單不能推定已獲付款權限，未同意或未授予的命令不能發送', async () => {
+  for (const consent of ['PENDING', 'ACCEPTED']) {
+    const d = await openTraveler(travelerProjection(consent));
+    d.payments = consent === 'PENDING' ? ['payment-return', 'payment-handoff'] : [];
+    await d.click('review-booking');
+    assert.doesNotMatch(d.html(), /payment-return-btn|payment-handoff-btn/);
+    for (const action of ['payment-return', 'payment-handoff']) {
+      await d.m.handle(action);
+      await assert.rejects(d.m.ui.submit(d.m.ui.state.token, action, {}));
+    }
+    assert.ok(!d.calls.some(c => c.path.startsWith(bookingPath + 'payment-')));
+  }
+});
+
+test('原訂單的取消、原路退款處理與通知分開呈現，不洩露金流識別及內部資料', async () => {
+  const work = travelerProjection('ACCEPTED');
+  delete work.booking;
+  const refund = { state: 'PENDING', notification: null, amount_minor_units: '4100',
+    currency: 'EUR', currency_scale_ref: 'eur-v1', payment_id: 'hidden-payment' };
+  Object.assign(work.order, { status: 'CANCELLED', payment_status: 'CAPTURED', supplier_booking_status: 'CANCELLED',
+    refunds: [refund], internal_cost: 'hidden-cost' });
+  const d = await openTraveler(work);
+  assert.ok(d.html().includes('已取消') && d.html().includes('原路退款') && d.html().includes('4100 EUR'));
+  assert.ok(d.html().includes('處理中') && d.html().includes('尚無送達紀錄'));
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden-|payment-return-btn|已確認原路退回/);
+  refund.state = 'SUCCEEDED';
+  refund.notification = 'FAILED';
+  await d.click('recheck');
+  assert.ok(d.html().includes('已確認原路退回') && d.html().includes('退款通知　派送失敗'));
+  assert.ok(!d.calls.some(c => c.method === 'POST'));
+});
+
+test('組合報價分幣別列出伺服器合計與差額，保留前版、部分確認及銜接風險，不推定已付款', async () => {
+  const work = travelerProjection();
+  const offer = work.booking.quote;
+  const room = { ...offer, detail: offer.terms.service_detail, status: 'CONFIRMED', amount: '8402', changed: false };
+  const transfer = { ...room, kind: 'transport', status: 'HELD', hold_until: expires, currency: 'TWD',
+    currency_scale_ref: 'twd-v1', amount: '3900', next_action: '等待', changed: true, affected: true, depends_on: ['hotel'],
+    detail: { ...room.detail, connection_impact: '接送順延', cancellation_impact: '需另行安排接駁' } };
+  transfer.previous = { ...transfer, amount: '3600' };
+  work.booking.quote = { kind: 'agency', revision: 3, party_size: 2, expires_at: expires, supply_label: '部分確認',
+    lines: { hotel: room, taxi: transfer }, totals_minor: { EUR: '8402', TWD: '3900' }, delta_minor: { EUR: '0', TWD: '300' } };
+  work.order_ref = null;
+  delete work.order;
+  const d = await openTraveler(work);
+  for (const part of ['第 3 版', '部分確認', '合計 8402 EUR', '合計 3900 TWD', '前版差額 300 TWD', '3600 TWD',
+    '保留期限', '已改版', '接送順延', '需另行安排接駁', '暫時保留', '銜接項目', '報價有效至']) assert.ok(d.html().includes(part), part);
+  assert.doesNotMatch(d.html(), /12302|undefined|已確認收款/);
+  await d.click('review-booking');
+  assert.ok(d.html().includes('accept-btn'));
+  transfer.hold_until = '2020-01-01T00:00:00Z';
+  await d.click('recheck');
+  assert.doesNotMatch(d.html(), /accept-btn|payment-handoff-btn/);
+});
+
+test('改版換幣仍列出前版幣別的負差額，量尺矛盾與非整數差額不供確認', async () => {
+  const work = travelerProjection();
+  const ride = { ...work.booking.quote, amount: '8402', kind: 'transport', status: 'REQUESTED', changed: true };
+  ride.previous = { ...ride, amount: '3600', currency: 'TWD', currency_scale_ref: 'twd-v1' };
+  const q = work.booking.quote = { kind: 'agency', revision: 2, expires_at: expires,
+    lines: { ride }, totals_minor: { EUR: '8402' }, delta_minor: { EUR: '8402', TWD: '-3600' } };
+  delete work.order;
+  work.order_ref = null;
+  const d = await openTraveler(work);
+  assert.match(d.html(), /與前版差額 -3600 TWD/);
+  assert.doesNotMatch(d.html(), /合計 3600 TWD/);
+  q.delta_minor.TWD = '1.5';
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  q.delta_minor = { EUR: '4802' };
+  ride.previous.currency = 'EUR';
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.ok(!d.calls.some(c => c.method === 'POST'));
+});
+
+const contactContext = { ...guest, capabilities: ['traveler:work:read', 'traveler:contact:read',
+  'traveler:contact:human'] };
+const contactWork = (changes = {}) => ({ ...travelerProjection(), contact: {
+  brand: '<溪谷旅行>', channel: 'WEB', status: 'AI_ACTIVE', owner_epoch: 4, available_actions: ['human'],
+  provider_ref: 'hidden-provider', owner: 'hidden-agent', ...changes,
+} });
+
+test('旅客只沿自己的有效文字會話要求真人。查回認領前顯示等待', async () => {
+  const d = await openTraveler(contactWork(), contactContext);
+  assert.match(d.html(), /&lt;溪谷旅行&gt;[\s\S]*網站文字[\s\S]*AI 助理/);
+  assert.doesNotMatch(d.html(), /hidden-|<溪谷旅行>|transfer-btn|claim-btn/);
+  assert.ok(!JSON.stringify(d.m.ui.state.data.contact).includes('hidden-'));
+  for (const bad of [{ expected_epoch: 3 }, { expected_epoch: 4, channel: 'VOICE' }]) {
+    await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'human', bad));
+  }
+  d.srv.addRoute(guestWork + '/human', () => {
+    d.work.contact = { ...d.work.contact, status: 'HUMAN_REQUESTED', owner_epoch: 5, available_actions: [] };
+    return json({ work_id: 'booking-1', status: 'HUMAN_REQUESTED', owner_epoch: 5 });
+  });
+  await d.click('human');
+  const sent = d.calls.filter(c => c.method === 'POST');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].path, guestWork + '/human');
+  assert.deepEqual(JSON.parse(sent[0].body), { expected_epoch: 4 });
+  assert.ok(sent[0].headers['Idempotency-Key']);
+  assert.equal(d.calls.at(-1).path, guestWork);
+  assert.match(d.html(), /已要求真人，等待接手/);
+  assert.doesNotMatch(d.html(), /真人已接手|data-act="human"/);
+  d.work.contact.status = 'HUMAN_QUEUED';
+  await d.click('recheck');
+  assert.match(d.html(), /正在排隊/);
+  d.work.contact.status = 'HUMAN_ACTIVE';
+  await d.click('recheck');
+  assert.match(d.html(), /真人已接手/);
+  await d.m.handle('human');
+  assert.equal(d.calls.filter(c => c.method === 'POST').length, 1);
+});
+
+test('聯絡權、文字渠道、可操作狀態或核對版本缺一不可，未知操作不能借用商家路徑', async () => {
+  for (const [context, changes] of [
+    [guest, {}], [{ ...guest, capabilities: ['traveler:work:read', 'traveler:contact:read'] }, {}],
+    [contactContext, { channel: 'VOICE' }], [contactContext, { status: 'HUMAN_REQUESTED' }],
+    [contactContext, { owner_epoch: 0 }], [contactContext, { available_actions: ['claim'] }],
+  ]) {
+    const d = await openTraveler(contactWork(changes), context);
+    assert.doesNotMatch(d.html(), /data-act="human"|data-act="transfer"|data-act="call"/);
+    if (context === guest) assert.doesNotMatch(d.html(), /溪谷旅行/);
+    if (changes.channel === 'VOICE') assert.match(d.html(), /語音/);
+    await d.m.handle('human');
+    assert.equal(d.calls.length, 2);
+  }
+});
+
+test('真人要求回應中斷先讀原工作，只有同版可由本人用原鍵重試', async () => {
+  const d = await openTraveler(contactWork(), contactContext);
+  const path = guestWork + '/human';
+  d.srv.addRoute(path, () => { throw new Error('response lost'); });
+  await d.click('human');
+  assert.equal(d.calls.at(-1).path, guestWork);
+  assert.ok(d.m.ui.state.pending?.unknown);
+  assert.doesNotMatch(d.html(), /data-act="human"|已要求真人/);
+  await d.click('recheck');
+  assert.equal(d.calls.filter(r => r.method === 'POST').length, 1);
+  d.srv.addRoute(path, () => {
+    Object.assign(d.work.contact, { status: 'HUMAN_QUEUED', owner_epoch: 6, available_actions: [] });
+    throw new Error('result already applied');
+  });
+  await d.click('resend-human');
+  const requests = d.calls.filter(c => c.method === 'POST');
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.match(d.html(), /正在排隊/);
+  assert.doesNotMatch(d.html(), /結果未知|resend-human|真人已接手/);
+});
+
+test('行程副本只從可見結果產生文字，不拿付款連結、確認或商家資料', async () => {
+  const d = await openTraveler(contactWork(), contactContext);
+  const approved = '我的行程\n工作 booking-1\n訂單 order-1\n8402 EUR\n依入住日前三天條件';
+  const summary = d.doc.getElementById('traveler-result');
+  assert.ok(summary);
+  summary.innerText = approved;
+  let saved, url;
+  d.doc.createElement = tag => {
+    assert.equal(tag, 'a');
+    return { click() {
+      assert.match(this.download, /\.txt$/);
+      url = this.href;
+      saved = resolveObjectURL(url);
+    } };
+  };
+  await d.click('save-traveler');
+  assert.match(saved.type, /^text\/plain/);
+  assert.ok((await saved.text()).includes(approved));
+  assert.doesNotMatch(await saved.text(), /hidden-|private-review|payment-link/);
+  assert.equal(d.calls.length, 2);
+  await d.click('logout');
+  assert.doesNotMatch(d.html(), /旅客副本|save-traveler|booking-1/);
+  assert.equal(resolveObjectURL(url), undefined);
+});
+
+const refundPath = '/v1/refunds/refund-2/';
+const refundGuest = { ...guest, capabilities: ['traveler:work:read', 'traveler:refund:confirm'] };
+function refundWork() {
+  const work = travelerProjection('ACCEPTED');
+  Object.assign(work.order, { payment_status: 'CAPTURED', status: 'CONFIRMED', supplier_booking_status: 'CONFIRMED' });
+  work.refund_preview = { id: 'refund-2', order_id: work.order_ref, revision: 3, payload_hash: 'c'.repeat(64),
+    amount: 8402, currency: 'EUR', currency_scale_ref: 'eur-v1', fee: 0, route: 'original', expires_at: expires,
+    consent_status: 'PENDING', collector_account: 'hidden-account', payment_id: 'hidden-payment' };
+  return work;
+}
+
+test('原行程核對原路退款，旅客必須勾選本版金額與手續費，同意後重新查回原單', async () => {
+  const work = refundWork(), d = await openTraveler(work, refundGuest);
+  const trial = work.refund_preview;
+  d.srv.addRoute(refundPath + 'challenge', () => json({ ...trial, nonce: 'hidden-nonce', evidence: 'hidden-evidence' }));
+  d.srv.addRoute(refundPath + 'confirm', () => {
+    trial.consent_status = 'ACCEPTED';
+    return json({ preview_id: trial.id, status: 'ACCEPTED' });
+  });
+  assert.match(d.html(), /review-refund-btn/);
+  assert.doesNotMatch(d.html(), /review-booking-btn|accept-btn/);
+  await d.click('review-refund');
+  for (const text of ['核對原路退款', 'order-1', '版本 3', '8402 EUR', '手續費', '0 EUR', 'eur-v1']) {
+    assert.ok(d.html().includes(text), text);
+  }
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden-/);
+  await d.click('accept');
+  assert.match(d.e('traveler-error').textContent, /勾選/);
+  assert.ok(!d.calls.some(r => r.path.endsWith('confirm')));
+  d.e('consent-confirmed').checked = true;
+  await Promise.all([d.click('accept'), d.m.handle('accept')]);
+  const [sent] = d.calls.filter(r => r.path === refundPath + 'confirm');
+  assert.deepEqual(JSON.parse(sent.body), { id: trial.id, revision: 3, payload_hash: trial.payload_hash, option: 'accept' });
+  assert.equal(sent.headers['X-Approval-Nonce'], 'hidden-nonce');
+  assert.ok(sent.headers['Idempotency-Key']);
+  assert.deepEqual(d.calls.slice(-3).map(r => r.path), [refundPath + 'challenge', refundPath + 'confirm', guestWork]);
+  assert.match(d.html(), /已同意退款/);
+  assert.doesNotMatch(d.html(), /review-refund-btn|accept-btn|已確認原路退回/);
+});
+
+test('未授權、無對應原單、未實收、非原路或過期試算不開啟確認', async () => {
+  for (const change of [null, { order_id: 'another' }, { route: 'credit' }, { expires_at: '2020-01-01T00:00:00Z' },
+    { revision: 1.2 }, { currency_scale_ref: '' }, { amount: -1 }, { payment_status: 'UNKNOWN' }]) {
+    const work = refundWork();
+    if (change?.payment_status) Object.assign(work.order, change);
+    else Object.assign(work.refund_preview, change);
+    const d = await openTraveler(work, change ? refundGuest : guest);
+    assert.ok(d.html().includes('order-1'));
+    assert.doesNotMatch(d.html(), /review-refund-btn|accept-btn/);
+    await d.m.handle('review-refund');
+    assert.ok(!d.calls.some(c => c.method === 'POST'));
+  }
+});
+
+test('取得確認憑證時原單、途徑、內容及版本有異，不能核准舊試算', async () => {
+  for (const change of [{ order_id: 'other' }, { route: 'credit' }, { amount: 100 }, { fee: 1 },
+    { revision: 4 }, { payload_hash: 'd'.repeat(64) }, { currency: 'TWD' }, { id: 'other' },
+    { consent_status: 'ACCEPTED' }, { expires_at: '2020-01-01T00:00:00Z' }, { nonce: '' }]) {
+    const work = refundWork(), d = await openTraveler(work, refundGuest);
+    d.srv.addRoute(refundPath + 'challenge', () => json({ ...work.refund_preview, nonce: 'hidden-nonce', ...change }));
+    await d.click('review-refund');
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.ok(!d.m.ui.state.actions.length);
+    assert.doesNotMatch(d.html(), /accept-btn|hidden-nonce/);
+    await d.m.handle('accept');
+    assert.ok(!d.calls.some(c => c.path.endsWith('confirm')));
+  }
+});
+
+test('退款同意回覆中斷只讀原行程，未有結果時禁重送及換鍵，直到原單查回', async () => {
+  const work = refundWork(), d = await openTraveler(work, refundGuest);
+  d.srv.addRoute(refundPath + 'challenge', () => json({ ...work.refund_preview, nonce: 'private-nonce' }));
+  d.srv.addRoute(refundPath + 'confirm', () => { throw new Error('response lost'); });
+  await d.click('review-refund');
+  d.e('consent-confirmed').checked = true;
+  await d.click('accept');
+  assert.equal(d.calls.at(-1).path, guestWork);
+  assert.match(d.html(), /退款同意結果未知/);
+  assert.doesNotMatch(d.html(), /review-refund-btn|accept-btn|已同意退款/);
+  await d.m.handle('review-refund');
+  await d.click('recheck');
+  work.refund_preview.consent_status = 'ACCEPTED';
+  await d.click('recheck');
+  assert.match(d.html(), /已同意退款/);
+  assert.doesNotMatch(d.html(), /結果未知|已確認原路退回/);
+  assert.deepEqual(d.calls.filter(c => c.method === 'POST').map(c => c.path),
+    [refundPath + 'challenge', refundPath + 'confirm']);
+});
+
+const complaintContext = { ...guest, capabilities: ['traveler:work:read', 'traveler:complaint:read',
+  'traveler:complaint:reopen'] };
+const complain = '/v1/journeys/booking-1/complain';
+const complaint = {
+  id: '00000000-0000-4000-8000-000000000071', order_id: '00000000-0000-4000-8000-000000000072',
+  revision: 3, status: 'RESOLVED', claim: '<扣款疑問>', channel: 'WEB', expectation: '核對差額',
+  resolution_reason: '已說明', evidence: 'private-proof', available_actions: ['reopen'], reopen_due_at: expires,
+  remedies: [
+    { operation: 'REFUND', state: 'SUCCEEDED', refund: 'SUCCEEDED', delivery: 'FAILED', owner: 'private-owner' },
+    { operation: 'CREDIT_GRANT', state: 'SUCCEEDED', credit: 'ACTIVE', delivery: 'DELIVERED' },
+  ],
+};
+const complaintWork = (change = {}) => ({ ...travelerProjection(), order_ref: complaint.order_id,
+  complaint: { ...complaint, ...change } });
+const reopen = { operation: 'REOPEN', complaint_id: complaint.id, expected_revision: 3, expected_due_at: expires,
+  reason: '仍有兩筆', evidence: '二次刷卡明細', unresolved_items: ['第二筆', '刷卡手續費'] };
+
+function fillDispute(d) {
+  d.input('reopen-reason', reopen.reason);
+  d.input('reopen-evidence', reopen.evidence);
+  d.input('reopen-pending', reopen.unresolved_items.join('\n'));
+}
+
+test('旅客於原行程查核補救與客訴，補償和通知各自呈現，重開保留前次理由', async () => {
+  const d = await openTraveler(complaintWork(), complaintContext);
+  assert.match(d.html(), /&lt;扣款疑問&gt;[\s\S]*核對差額[\s\S]*已說明/);
+  assert.ok(d.html().includes('原路退款') && d.html().includes('通知未送達') && d.html().includes('抵用額度已生效'));
+  assert.doesNotMatch(d.html(), /<扣款疑問>/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-/);
+  const sent = [];
+  d.srv.addRoute(complain, options => {
+    sent.push(options);
+    d.work = complaintWork({ status: 'REOPENED', revision: 4, resolution_reason: undefined, previous_resolution: '已說明',
+      reason: reopen.reason, unresolved_items: reopen.unresolved_items, due_at: expires, available_actions: [] });
+    return json({ complaint_id: complaint.id, status: 'REOPENED', revision: 4 });
+  });
+  await d.click('reopen');
+  assert.ok(d.e('traveler-error').focused && !sent.length);
+  fillDispute(d);
+  await Promise.all([d.click('reopen'), d.click('reopen')]);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].headers['Idempotency-Key']);
+  assert.deepEqual(JSON.parse(sent[0].body), reopen);
+  assert.match(d.html(), /已重開[\s\S]*已說明[\s\S]*第二筆/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /二次刷卡明細|reopen-btn/);
+});
+
+test('查單不代表客訴授權，失權、跨單、錯誤狀態或期限不允許重開', async () => {
+  for (const [change, context, hidden] of [
+    [{}, guest, true], [{ order_id: 'other' }, complaintContext, true], [{ tenant_id: 'other' }, complaintContext, true],
+    [{ remedies: [{ ...complaint.remedies[0], complaint_id: 'other' }] }, complaintContext, true],
+    [{ remedies: [{ ...complaint.remedies[0], delivery: { proof: 'private' } }] }, complaintContext, true],
+    [{}, { ...complaintContext, capabilities: ['traveler:work:read', 'traveler:complaint:read'] }],
+    [{ status: 'WAITING_CUSTOMER' }, complaintContext], [{ available_actions: [] }, complaintContext],
+    [{ reopen_due_at: '2000-01-01T01:00:00Z' }, complaintContext],
+  ]) {
+    const d = await openTraveler(complaintWork(change), context);
+    assert.doesNotMatch(d.html(), /reopen-btn/);
+    if (hidden) assert.doesNotMatch(d.html(), /扣款疑問/);
+    await d.m.handle('reopen');
+    assert.equal(d.calls.filter(r => r.method === 'POST').length, 0);
+  }
+});
+
+test('重開限目前客訴、版本和據點核准期限，不允許變更操作與附帶付款欄位', async () => {
+  const d = await openTraveler(complaintWork(), complaintContext);
+  const { token, actions } = d.m.ui.state;
+  assert.ok(actions.includes('reopen'));
+  for (const change of [{ complaint_id: complaint.order_id }, { expected_revision: 1 }, { operation: 'RESOLVE' },
+    { expected_due_at: '2099-01-02T00:00:00Z' }, { amount: 1 }, { unresolved_items: ['x', 'x'] }, { evidence: '' }]) {
+    await assert.rejects(d.m.ui.submit(token, 'reopen', { ...reopen, ...change }));
+  }
+  assert.equal(d.calls.filter(r => r.method === 'POST').length, 0);
+});
+
+test('重開結果未知先重讀原客訴，同版本及授權有效才可用原鍵重試，失權不得再送', async () => {
+  for (const revoked of [true, false]) {
+    const d = await openTraveler(complaintWork(), complaintContext);
+    d.srv.addRoute(complain, () => {
+      if (revoked) d.work.complaint.available_actions = [];
+      throw new Error('no receipt');
+    });
+    fillDispute(d);
+    await d.click('reopen');
+    assert.equal(d.calls.at(-1).path, guestWork);
+    assert.doesNotMatch(JSON.stringify(d.m.ui.state), /二次刷卡明細/);
+    assert.equal(d.html().includes('id="resend-reopen-btn"'), !revoked);
+    await d.m.handle('resend-human');
+    await d.m.handle('resend-reopen');
+    const sent = d.calls.filter(r => r.path === complain);
+    assert.equal(sent.length, revoked ? 1 : 2);
+    assert.equal(sent[0].headers['Idempotency-Key'], sent.at(-1).headers['Idempotency-Key']);
+    assert.equal(sent[0].body, sent.at(-1).body);
+  }
+});
+
+const serviceClaim = { ...complaint, tenant_id: 'A', work_id: 's1', status: 'REOPENED', revision: 4,
+  previous_resolution: '已說明', resolution_reason: undefined, available_actions: ['follow-up', 'resolve'],
+  follow_up_due_at: expires, unresolved_items: ['查核付款'], due_at: expires };
+const caseWork = (change = {}) => ({ work_type: 'BOOKING', status: 'COMPLETED', waiting_input: null,
+  complaints: [{ ...serviceClaim, ...change }] });
+
+test('原工作已完成，商家仍可跟催重開的客訴，待查補救會隱藏結案操作', async () => {
+  const d = await openRevision(caseWork({ pending_remedies: true }));
+  assert.match(d.html(), /已重開[\s\S]*待查[\s\S]*查核付款/);
+  assert.ok(d.html().includes('id="follow-up-btn"') && d.html().includes('仍有補救或通知待查核'));
+  assert.doesNotMatch(d.html(), /resolve-btn|reopen-btn|private-/);
+  await d.m.handle('resolve');
+  assert.deepEqual(d.sent, []);
+});
+
+test('商家只讀、異店、錯誤工作、已結案或跟催期限失效時不能寫入', async () => {
+  for (const [change, context] of [
+    [{}, { ...TENANT_A, capabilities: ['workbench:read'] }], [{ tenant_id: 'B' }], [{ work_id: 'other' }],
+    [{ status: 'CLOSED' }], [{ available_actions: ['follow-up'], follow_up_due_at: '2000-01-01T01:23:45Z' }],
+  ]) {
+    const d = await openRevision(caseWork(change), context);
+    assert.doesNotMatch(d.html(), /follow-up-btn|resolve-btn|reopen-btn/);
+    await d.m.handle('resolve');
+    await d.m.handle('follow-up');
+    assert.deepEqual(d.sent, []);
+  }
+});
+
+test('同一客訴必須逐項清除，回覆不明僅能在同版同權時重試原鍵', async () => {
+  for (const revoked of [true, false]) {
+    const d = await openRevision(caseWork());
+    const token = d.m.ui.state.token;
+    const command = { operation: 'RESOLVE', complaint_id: complaint.id, order_id: complaint.order_id,
+      expected_revision: 4, cleared_items: ['查核付款'], resolution_reason: '說明完成' };
+    for (const change of [{ cleared_items: [] }, { expected_revision: 3 }, { order_id: complaint.id },
+      { operation: 'REOPEN' }, { amount: 0 }]) {
+      await assert.rejects(d.m.ui.submit(token, 'resolve', { ...command, ...change }));
+    }
+    d.input('resolution-reason', command.resolution_reason);
+    d.e('cleared-0').checked = true;
+    await d.click('resolve');
+    assert.deepEqual(d.sent, []);
+    d.e('resolve-confirm').checked = true;
+    const keys = [];
+    d.srv.addRoute('/v1/journeys/s1/complain', options => {
+      keys.push(options.headers['Idempotency-Key']);
+      if (revoked) d.work.complaints[0].available_actions = [];
+      throw new Error('no receipt');
+    });
+    await d.click('resolve');
+    assert.equal(d.html().includes('id="resend-complaint-btn"'), !revoked);
+    await d.m.handle('resend-complaint');
+    assert.equal(d.sent.length, revoked ? 1 : 2);
+    assert.ok(keys[0] && keys[0] === keys.at(-1));
+    for (const call of d.sent) assert.deepEqual(call.body, command);
+  }
+});
+
+const statusContext = { ...guest, capabilities: ['traveler:work:read', 'traveler:aftercare:read'] };
+const changedOrder = aftercare => ({ work_id: 'booking-1', order_ref: complaint.order_id, status: 'COMPLETED',
+  order: { status: 'CANCELLED', supplier_booking_status: 'CANCELLED', payment_status: 'CAPTURED', aftercare,
+    refunds: [{ state: 'PENDING', currency: 'EUR', currency_scale_ref: 'eur-v1', amount_minor_units: '8402' }] } });
+
+test('原行程分開顯示已取消、退款處理中與已出票憑證補送失敗。重讀不送出任何異動', async () => {
+  const d = await openTraveler(changedOrder([
+    { operation: 'CANCEL', state: 'SUCCEEDED', delivery: 'PENDING' },
+    { operation: 'RESEND', state: 'FAILED', delivery: 'FAILED', content_ref: 'private-voucher' },
+    { operation: 'REMINDER', state: 'UNKNOWN', delivery: null, next_run_at: expires, owner: 'private-staff' },
+  ]), statusContext);
+  assert.match(d.html(), /訂單狀態[\s\S]*已取消[\s\S]*原路退款[\s\S]*處理中/);
+  assert.match(d.html(), /取消　已執行[\s\S]*通知尚未派送/);
+  assert.match(d.html(), /補送憑證　未成功[\s\S]*通知未送達/);
+  assert.match(d.html(), /行前提醒　結果未知，請先查核[\s\S]*下次查核/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-|再次出票|data-act="resend"/);
+  d.work = changedOrder([{ operation: 'REMINDER', state: 'SUCCEEDED', delivery: 'DELIVERED' }]);
+  await d.click('recheck');
+  assert.match(d.html(), /行前提醒　已執行[\s\S]*通知已送達/);
+  assert.doesNotMatch(d.html(), /補送憑證|下次查核/);
+  assert.deepEqual(d.calls.map(r => r.path), ['/v1/context', guestWork, guestWork]);
+});
+
+test('本人訂單讀權不含售後明細，不顯示跨店、跨單、客訴或錯誤類型的補救', async () => {
+  const item = { operation: 'RESCHEDULE', state: 'SUCCEEDED', delivery: 'DELIVERED' };
+  for (const [context, patch] of [[guest, {}], [statusContext, { tenant_id: 'B' }], [statusContext, { order_id: 'other' }],
+    [statusContext, { complaint_id: complaint.id }], [statusContext, { operation: 'CREDIT_GRANT' }],
+    [statusContext, { refund: 'SUCCEEDED' }], [statusContext, { next_run_at: 'broken' }]]) {
+    const d = await openTraveler(changedOrder([{ ...item, ...patch }]), context);
+    assert.ok(d.html().includes('原路退款'));
+    assert.equal(d.m.ui.state.data.order.aftercare, undefined);
+    assert.doesNotMatch(d.html(), /改期　已執行|抵用額度|已確認原路退回/);
+  }
 });
