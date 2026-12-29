@@ -417,7 +417,14 @@ def _blind_label(label, question, corpus, confirm):
     if not corpus:
         return "NO_ANSWER", set()
     citations = [dict(chunk=text) for text, _ in corpus]
-    verdict = _judged(label, question, dict(citations=citations), confirm)
+
+    def step(query, evidence):
+        # 首次盲標的輸入仍只有片段，續行才交回判定器自己產生的狀態。
+        if evidence["pending"] is None:
+            del evidence["pending"]
+        return label(query, evidence)
+
+    verdict = _judged(step, question, dict(citations=citations), confirm)
     confirm()
     _apply_verdict(verdict, citations)
     return verdict.status, set().union(*(corpus[n - 1][1] for n in verdict.supports))
@@ -861,7 +868,7 @@ def merchant_projection(ctx, bank_scope, *, thresholds=None, telemetry=None, ins
 
     不含來源原文、檔案位置、雜湊與模型名稱。來源已變動而題庫尚未更新時，受影響的題目不宣稱可以回答。
     """
-    bank, sources, _, withdrawn, mappings = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
+    bank, sources, _, withdrawn, _ = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
     result = dict(schema_version=SCHEMA_VERSION, tenant_id=bank.tenant_id, status="NOT_GENERATED", can_answer=[],
                   unreliable=[], not_measured=[], missing=[], conflicts=[], questions=[],
                   coverage={}, quality=dict(status="NOT_MEASURED", formal_acceptance=False))

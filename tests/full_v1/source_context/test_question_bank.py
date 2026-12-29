@@ -1340,3 +1340,37 @@ def test_bank_stops_after_access_change(store, port, stop, change):
         assert len(store.asked) == 1
     assert not any(action == (qb.FREEZE if port == "label" else qb.MEASURE_RESULT)
                    for action, _, _ in store.db.audits)
+
+
+def test_bank_author_withdrawal_prevents_blind_label_and_next_question(store):
+    source = store.add(BREAKFAST, BREAKFAST_FACT)
+
+    def author(request):
+        question = store.author(request)
+        store.withdraw(source)
+        return question
+
+    assert store.refresh(author=author)["status"] == "STALE"
+    assert len(store.asked) == 1 and not store.labelled and not store.bank().frozen_seq
+
+
+def test_formal_multistep_label_and_observation_preserve_replay(store):
+    store.add(BREAKFAST, BREAKFAST_FACT)
+
+    def reply(name, body):
+        assert store.db.info.transaction_status.name == "IDLE"
+        if "passages" in body:
+            verdict = answer(body["question"], [p["text"] for p in body["passages"]])
+            return consistent(verdict.status, verdict.supports)(name, body)
+        return consistent(None, None)(name, body)
+
+    label_client, labels = judge_client(reply)
+    judge_sdk, observations = judge_client(reply)
+    label = EvidenceJudge(label_client, "label", 5.0)
+    observe = qb.retrieval_observer(store.session, store.scope, _build_formal_retrieval(store, SCOPE),
+                                    SCOPE, EvidenceJudge(judge_sdk, "judge", 5.0))
+    assert store.refresh(label=label)["status"] == "FROZEN"
+    assert len(store.measure(observe)["measured"]) == 4
+    assert [row["question"] for row in store.view()["can_answer"]] == ["早餐幾點開始？"]
+    assert store.refresh(label=label)["status"] == store.measure(observe)["status"] == "UNCHANGED"
+    assert len(labels) == len(observations) == 3 + 3 * 2

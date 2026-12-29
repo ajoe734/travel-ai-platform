@@ -391,3 +391,38 @@ def test_hook_replay_recovers_judge_failure_without_resending_done_items(merchan
     view_after = shop.view()
     assert questions(view_after["can_answer"]) == ["早餐幾點開始？"]
     assert view_after["unreliable"] == []
+
+
+@pytest.mark.parametrize("port", ["label", "observe"])
+@pytest.mark.parametrize("stop", [1, 2, 3])
+def test_bank_withdrawal_stops_formal_judge(merchants, port, stop):
+    from services.source_context.evidence_judge import EvidenceJudge
+    from tests.full_v1.acceptance.test_cross_channel_knowledge import consistent, judge_client
+
+    shop, _, _ = merchants
+    shop.select()
+    source = str(uuid4())
+    states = []
+
+    def reply(name, body):
+        states.append(shop.session.conn.info.transaction_status.name)
+        if len(states) == stop:
+            with shop.command() as ctx:
+                governance.withdraw(ctx, source, "guest_terms", revision=1, reason="synthetic")
+        return consistent("FOUND", [1])(name, body)
+
+    client, sent = judge_client(reply)
+    judge = EvidenceJudge(client, "synthetic", 30.0)
+    opts = shop.options()
+    if port == "label":
+        opts["label"] = judge
+    hook = qb.index_change_hook(shop.session, shop.scope, **opts, retrieval=shop.retrieval(),
+                                judge=judge, run_id="withdraw-pg")
+    _, _, result = shop.add(*BREAKFAST, source=source, hook=hook)
+    change = result["index_change"]
+    assert change["status"] == "STALE" and change["retryable"]
+    assert len(sent) == stop and states == ["IDLE"] * stop
+    assert len(shop.sent) == int(port == "observe")
+    bank = shop.bank()
+    assert bool(bank.frozen_seq) == (port == "observe")
+    assert not bank.results
