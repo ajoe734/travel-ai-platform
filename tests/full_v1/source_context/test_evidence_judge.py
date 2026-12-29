@@ -214,6 +214,10 @@ BED = "Extra Beds\nAn extra bed in the family room costs USD 25 per night."
     # 稱為相符卻指不出片段中的名稱，也不算佐證。
     (BED, "crib", dict(mention="", relation="SAME"), "NO_ANSWER", True),
     (BED, "crib", dict(mention="crib", relation="CATEGORY"), "NO_ANSWER", True),
+    # 子字串不能讓同名檢查跳過佐證，也不能冒充抄錄的名稱。
+    ("Cottage rental\nA cottage costs USD 90.", "cot", dict(mention="Cottage", relation="OTHER"), "NO_ANSWER", True),
+    ("Cottage rental\nA cottage costs USD 90.", "crib", dict(mention="cot"), "NO_ANSWER", True),
+    ("A cot.\nRental costs USD 5.", "cot", None, "FOUND", False),
     # 同義詞、類別與翻譯不要求字面相同。
     ("Cots\nA cot can be added for USD 5.", "crib", dict(mention="Cots", relation="SAME"), "FOUND", True),
     ("寵物規定\n寵物每晚加收五百元。", "狗", dict(mention="寵物", relation="CATEGORY"), "FOUND", True),
@@ -231,6 +235,8 @@ def test_unnamed_subject_needs_separate_support(passage, asked, support, expecte
 
 
 @pytest.mark.parametrize("question,passage,asked,mention", [
+    ("週六下午可以參觀酒廠嗎？", "酒廠參觀時間\n每週一至週五開放參觀，週末不開放。", "參觀酒廠", "酒廠參觀時間"),
+    ("導覽行程有英文場嗎？", "老街導覽語言\n中文場每日上午十點，英文場僅週六下午二點。", "導覽行程", "老街導覽語言"),
     ("客房的無線網路密碼是什麼？", "客房網路使用說明\n密碼為房號加上訂房人姓氏拼音的前兩碼。",
      "無線網路密碼", "客房網路"),
     ("What is included in the full-day vineyard tour?",
@@ -241,7 +247,7 @@ def test_support_extracts_passage_without_freeform_explanation(question, passage
     fact = passage.splitlines()[1]
     for copied, expected in ((asked, EvidenceVerdict("NO_ANSWER")), (mention, EvidenceVerdict("FOUND", (1,), (fact,)))):
         client, sent = judge_client(steps(
-            verdict("FOUND", 1), judge_reviews([(fact, "Yes")], "FOUND", [1]),
+            verdict("FOUND", 1), judge_reviews([(fact, fact)], "FOUND", [1]),
             dict(SUBJECT, asked=asked), dict(SUPPORT, target=asked, mention=copied)))
         evidence = dict(citations=[dict(chunk=passage)])
         assert complete(EvidenceJudge(client, "synthetic", 5.0), question, evidence) == expected
