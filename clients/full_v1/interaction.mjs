@@ -408,11 +408,12 @@ export class Interaction {
       const { ownership, active_case, active_work } = timeline.header;
       const { state, owner, owner_epoch: epoch, handoff_attempt: attempt, lease_active } = ownership;
       const scopedRef = ref => text(ref?.id) && (ref.tenant_id === undefined || ref.tenant_id === context.tenant_id);
+      // null 是正式的無活動關聯。缺欄或跨店的投影不能用來解除待查。
+      const activeRef = ref => ref === null || (text(ref?.id) && ref.tenant_id === context.tenant_id);
       check(view_state !== 'UNAVAILABLE' && text(context.actor_id) && text(state) && typeof lease_active === 'boolean' &&
-        Number.isSafeInteger(epoch) && epoch > 0 && scopedRef(owner) && (attempt === null || scopedRef(attempt)),
-        'INVALID_RESPONSE');
-      const sameWork = active_case?.tenant_id === context.tenant_id && active_case.id === case_id &&
-        active_work?.tenant_id === context.tenant_id && active_work.id === id;
+        Number.isSafeInteger(epoch) && epoch > 0 && scopedRef(owner) && (attempt === null || scopedRef(attempt)) &&
+        activeRef(active_case) && activeRef(active_work), 'INVALID_RESPONSE');
+      const sameWork = active_case?.id === case_id && active_work?.id === id;
       // 直接從 Thread 按下接手或交還，仍須核對這次點擊所見的租約，不能拿舊表單套到新租約。
       const shown = data?.header?.ownership;
       sameLease = route.group === 'thread' && route.id === thread_id && sameWork && lease_active &&
@@ -423,13 +424,17 @@ export class Interaction {
           attempt?.id !== attempt_id || owner.id !== context.actor_id;
         const result = await api.command(context, thread, { action: 'takeover-evidence',
           body: { case_id, work_id: id, attempt_id, owner_epoch } });
-        if (result.verified === true) outcome = 'VERIFIED';
-        else if (result.verified === false && sameWork) outcome = changed ? 'CLEARED' : 'NOT_FOUND';
-      } else if (sameWork) {
-        // RESUME 會清空 handoff_attempt。更晚的 epoch 或不同 attempt 只能解除舊鍵。
-        if (state === 'AI_ACTIVE' && epoch === owner_epoch + 1 && (!attempt || attempt.id === attempt_id)) {
-          outcome = 'VERIFIED';
-        } else outcome = epoch > owner_epoch ? 'CLEARED' : 'UNKNOWN';
+        check(typeof result.verified === 'boolean', 'INVALID_RESPONSE');
+        if (result.verified) outcome = 'VERIFIED';
+        else if (changed) outcome = 'CLEARED';
+        else outcome = sameWork ? 'NOT_FOUND' : 'UNKNOWN';
+      } else if (sameWork && state === 'AI_ACTIVE' && epoch === owner_epoch + 1 &&
+          (!attempt || attempt.id === attempt_id)) {
+        // RESUME 可清空 handoff_attempt，仍須同一案件與工作才能核實交還。
+        outcome = 'VERIFIED';
+      } else {
+        // 活動關聯可以切換，已推進的租約仍會拒絕原請求。
+        outcome = epoch > owner_epoch ? 'CLEARED' : 'UNKNOWN';
       }
     } catch (error) {
       if (token === this.#serial && this.invalidateOn(error)) return;
