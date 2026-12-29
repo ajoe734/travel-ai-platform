@@ -1,5 +1,6 @@
 """文字回覆一律以服務端可信時鐘核驗 OwnerLease。"""
 from copy import deepcopy
+from hashlib import sha256
 
 import pytest
 
@@ -140,8 +141,25 @@ def test_delayed_reply_needs_trusted_clock_and_never_uses_old_received_at(entry,
     accepted = append(**dict(kwargs, now=LATER))
     assert accepted.thread["revision"] == original_thread["revision"] + 1
     assert len(accepted.thread["events"]) == len(original_thread["events"]) + 1
+    assert "operations" not in accepted.thread
+    assert accepted.thread["events"][-1] == accepted.event
+    assert accepted.event["content_hash"] == sha256(accepted.rendered_text.encode("utf-8")).hexdigest()
+    assert accepted.event["actor"] == {
+        "actor_kind": "AI_AGENT" if entry == "ai" else "EMPLOYEE",
+        "actor_id": kwargs["actor_id"],
+        "on_behalf_of_case_owner_revision": accepted.event["owner_revision"],
+    }
+    assert accepted.event["owner_epoch"] == kwargs["owner_epoch"]
     assert accepted.event["received_at"] == NOW
     assert accepted.event["visibility"] == ("traveler_visible" if entry == "ai" else visibility)
+    assert kwargs["thread"] == original_thread
+
+    # 原鍵重播不可追加第二則。修改呼叫端拿到的事件也不能改寫主線或原始收件。
+    before = deepcopy(accepted.thread)
+    with pytest.raises(ValueError, match="event_id"):
+        append(**dict(kwargs, thread=accepted.thread, now=LATER))
+    accepted.event["actor"]["actor_id"] = uid(999)
+    assert accepted.thread == before
     assert kwargs["thread"] == original_thread
 
 

@@ -21,7 +21,6 @@ from typing import Any, Literal
 from connectors.messaging.text import (
     CAPABILITY_OUTBOUND,
     ENVIRONMENTS,
-    RETENTIONS,
     SESSION_STATUSES,
     ChannelOptIn,
     ChannelOptInError,
@@ -425,9 +424,16 @@ def _resolve_verified_session_recipient(
     thread_id: str,
     session: dict[str, Any],
     conversation: dict[str, Any],
+    purpose: str,
+    channel_opt_in: ChannelOptIn | None,
+    now: str,
     claimed_subject: Subject | None = None,
 ) -> TextSessionRecipient:
-    """透過可信服務端解析器取得目標 ``session``／``conversation`` 的實際收件人並核對範圍。"""
+    """對客回覆以目標會話的實際收件人核對同意，跨渠道不得借用引發回覆的原發話者。"""
+    if session["status"] != "ACTIVE":
+        raise ReplyAuthorizationError(
+            f"session {session['session']['id']!r} is not ACTIVE (status={session['status']})"
+        )
     if not callable(resolve_recipient):
         raise ReplyAuthorizationError(
             "traveler_visible reply requires trusted server-side recipient resolver"
@@ -474,15 +480,17 @@ def _resolve_verified_session_recipient(
         raise ScopeMismatchError(
             "resolved session recipient does not match target session/conversation scope"
         )
-    if claimed_subject is not None:
-        if not isinstance(claimed_subject, Subject):
-            raise EnvelopeValidationError("subject must be a trusted Subject")
-        if (
-            claimed_subject.tenant_id != adapter.tenant_id
-            or claimed_subject.channel != adapter.channel_scope_id
-            or claimed_subject != resolved.subject
-        ):
-            raise ScopeMismatchError("subject does not match target session recipient")
+    if claimed_subject is not None and claimed_subject != resolved.subject:
+        raise ScopeMismatchError("subject does not match target session recipient")
+    if channel_opt_in is None:
+        raise ChannelOptInError("traveler_visible reply requires valid channel_opt_in")
+    check_channel_opt_in(
+        channel_opt_in,
+        adapter=adapter,
+        external_actor_ref=resolved.subject.subject_id,
+        purpose=purpose,
+        now=now,
+    )
     return resolved
 
 
@@ -532,22 +540,23 @@ def _index_by_ref(rows: list[dict[str, Any]], field: str) -> dict[str, dict[str,
     return {row[field]["id"]: row for row in rows}
 
 
-def _event_source_key(
-    thread: dict[str, Any], event: dict[str, Any]
-) -> tuple[str, str, str, str, str] | None:
-    if "source_event_id" not in event:
+def _find_source_event(
+    thread: dict[str, Any], source_key: tuple[str, str, str, str, str]
+) -> dict[str, Any] | None:
+    """依來源五元鍵查找舊事件。不同 session 可以共用帳號。"""
+    tenant, account, environment, producer, source_id = source_key
+    if (tenant, environment) != (thread["tenant_id"], thread["environment"]):
         return None
     sessions = _index_by_ref(thread["sessions"], "session")
     conversations = _index_by_ref(thread["conversations"], "conversation")
-    session = sessions[event["session"]["id"]]
-    conversation = conversations[session["conversation"]["id"]]
-    return (
-        thread["tenant_id"],
-        conversation["account"]["id"],
-        thread["environment"],
-        event["producer"],
-        event["source_event_id"],
-    )
+    for event in thread["events"]:
+        if event.get("source_event_id") != source_id or event.get("producer") != producer:
+            continue
+        session = sessions[event["session"]["id"]]
+        conversation = conversations[session["conversation"]["id"]]
+        if conversation["account"]["id"] == account:
+            return event
+    return None
 
 
 def _same_canonical_source_event(
@@ -556,7 +565,9 @@ def _same_canonical_source_event(
     return all(existing.get(field) == candidate.get(field) for field in _CANONICAL_COMPARE_FIELDS)
 
 
-def _next_channel_sequence(thread: dict[str, Any] | None, session_id: str) -> int:
+def _channel_sequence(thread: dict[str, Any] | None, session_id: str, supplied: int | None) -> int:
+    if supplied is not None:
+        return _require_pos_int(supplied, "channel_sequence")
     if thread is None:
         return 1
     return (
@@ -671,7 +682,26 @@ def _validate_thread(thread: dict[str, Any], adapter: TextChannelAdapter) -> dic
     projection = validate(thread, tenant_id=adapter.tenant_id, environment=adapter.environment)
     if projection is None:
         raise EnvelopeValidationError("record is not a ConversationThread")
+    # validate 已複製並依序重建主線。移除僅供稽核的衍生欄位，保留可追加的原始格式。
+    projection.pop("operations")
     return projection
+
+
+def _append_text_event(
+    adapter: TextChannelAdapter,
+    previous_thread: dict[str, Any] | None,
+    candidate: dict[str, Any],
+    event: dict[str, Any],
+) -> dict[str, Any]:
+    """僅修改本次取得的投影副本，回傳事件與主線各自持有獨立的證據。"""
+    if event["case"] is not None and event["case"] not in candidate["cases"]:
+        candidate["cases"].append(deepcopy(event["case"]))
+    candidate["events"].append(deepcopy(event))
+    candidate["schema_version"] = "1.1"
+    candidate["revision"] = len(candidate["events"])
+    validate(candidate, tenant_id=adapter.tenant_id, environment=adapter.environment,
+             previous_thread=previous_thread)
+    return candidate
 
 
 def _validate_lease(
@@ -773,11 +803,7 @@ def ingest_text_inbound(
         )
 
     sequence = len(prior_projection["events"]) + 1 if prior_projection is not None else 1
-    ch_seq = (
-        _next_channel_sequence(prior_projection, binding.session_id)
-        if channel_sequence is None
-        else _require_pos_int(channel_sequence, "channel_sequence")
-    )
+    ch_seq = _channel_sequence(prior_projection, binding.session_id, channel_sequence)
     mapped = adapter.map_inbound(
         envelope,
         conversation_id=binding.conversation_id,
@@ -821,79 +847,146 @@ def ingest_text_inbound(
         external_inbox_ref=adapter.external_inbox_ref,
     )
     if prior_projection is not None:
-        for existing in prior_projection["events"]:
-            if _event_source_key(prior_projection, existing) == source_key:
-                if _same_canonical_source_event(existing, mapped.event):
-                    return TextInboundResult(
-                        outcome="DUPLICATE",
-                        thread=deepcopy(previous_thread),
-                        event=deepcopy(existing),
-                        capture=mapped.capture,
-                        continuation=None,
-                        recipient=recipient,
-                    )
+        existing = _find_source_event(prior_projection, source_key)
+        if existing is not None:
+            if not _same_canonical_source_event(existing, mapped.event):
                 raise ReplayConflictError(
                     "same source_event_id replayed with different content or binding",
                     source_event_id=envelope.source_event_id,
                     existing_event_id=existing["event_id"],
                 )
+            return TextInboundResult(
+                outcome="DUPLICATE",
+                thread=deepcopy(previous_thread),
+                event=existing,
+                capture=mapped.capture,
+                continuation=None,
+                recipient=recipient,
+            )
 
     if prior_projection is None:
-        cases = [_tenant_ref(adapter.tenant_id, binding.case_id)] if binding.case_id else []
-        candidate: dict[str, Any] = {
-            "schema_version": "1.1",
+        prior_projection = {
             "tenant_id": adapter.tenant_id,
             "thread": _tenant_ref(adapter.tenant_id, binding.thread_id),
-            "revision": 1,
             "environment": adapter.environment,
-            "cases": cases,
-            "conversations": [mapped.conversation],
-            "sessions": [mapped.session],
-            "events": [mapped.event],
+            "cases": [], "conversations": [], "sessions": [], "events": [],
         }
-    else:
-        cases = deepcopy(prior_projection["cases"])
-        if binding.case_id is not None:
-            case_ref = _tenant_ref(adapter.tenant_id, binding.case_id)
-            if case_ref not in cases:
-                cases.append(case_ref)
-        conversations = deepcopy(prior_projection["conversations"])
-        if binding.conversation_id not in _index_by_ref(conversations, "conversation"):
-            conversations.append(mapped.conversation)
-        sessions = deepcopy(prior_projection["sessions"])
-        if binding.session_id not in _index_by_ref(sessions, "session"):
-            sessions.append(mapped.session)
-        events = deepcopy(prior_projection["events"])
-        events.append(mapped.event)
-        candidate = {
-            "schema_version": "1.1",
-            "tenant_id": adapter.tenant_id,
-            "thread": deepcopy(prior_projection["thread"]),
-            "revision": len(events),
-            "environment": adapter.environment,
-            "cases": cases,
-            "conversations": conversations,
-            "sessions": sessions,
-            "events": events,
-        }
-
-    validate(
-        candidate,
-        tenant_id=adapter.tenant_id,
-        environment=adapter.environment,
-        previous_thread=previous_thread,
-    )
+    if binding.conversation_id not in _index_by_ref(prior_projection["conversations"], "conversation"):
+        prior_projection["conversations"].append(mapped.conversation)
+    if binding.session_id not in _index_by_ref(prior_projection["sessions"], "session"):
+        prior_projection["sessions"].append(mapped.session)
+    candidate = _append_text_event(adapter, previous_thread, prior_projection, mapped.event)
     if recipient_directory is not None:
         recipient_directory.bind(recipient)
     continuation = resolver.resolve(mapped.capture.message) if resolver is not None else None
     return TextInboundResult(
         outcome="CREATED",
-        thread=deepcopy(candidate),
+        thread=candidate,
         event=deepcopy(mapped.event),
         capture=mapped.capture,
         continuation=continuation,
         recipient=recipient,
     )
+
+
+def _reply_event(
+    adapter: TextChannelAdapter,
+    prior_projection: dict[str, Any],
+    *,
+    event_type: Literal["AI_RESPONSE", "HUMAN_RESPONSE"],
+    visibility: Literal["traveler_visible", "internal"],
+    session_id: str,
+    case_id: str | None,
+    event_id: str,
+    causation_id: str,
+    correlation_id: str,
+    actor_id: str,
+    owner_epoch: int,
+    owner_lease: dict[str, Any],
+    owner_revision: int,
+    now: str,
+    occurred_at: str,
+    received_at: str,
+    retention: str,
+    content_ref_id: str | None,
+    channel_sequence: int | None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """核對回覆權屬並建立事件欄位。對客內容另須通過收件人與用途核對才可追加。"""
+    _require_uuid(session_id, "session_id")
+    _require_uuid(event_id, "event_id")
+    _require_uuid(causation_id, "causation_id")
+    _require_uuid(correlation_id, "correlation_id")
+    _require_uuid(actor_id, "actor_id")
+    _require_pos_int(owner_epoch, "owner_epoch")
+    _require_nonneg_int(owner_revision, "owner_revision")
+    _require_timestamp(occurred_at, "occurred_at")
+    _require_timestamp(received_at, "received_at")
+    _require_retention_ref(retention, content_ref_id)
+    is_ai = event_type == "AI_RESPONSE"
+    if is_ai or case_id is not None:
+        _require_uuid(case_id, "case_id")
+
+    session, conversation = _resolve_session_and_conversation(prior_projection, adapter, session_id)
+    if not any(e["event_id"] == causation_id for e in prior_projection["events"]):
+        raise EnvelopeValidationError(f"causation_id {causation_id!r} not found in thread")
+    case_ref = _tenant_ref(adapter.tenant_id, case_id) if case_id is not None else None
+    if "case" in session and session["case"] != case_ref:
+        raise ScopeMismatchError("reply case does not match session case")
+
+    # 排隊的 received_at 只能當事件時間。所有回覆和內部備註以服務端 now 判斷租約。
+    _validate_lease(
+        owner_lease,
+        adapter=adapter,
+        thread_ref=prior_projection["thread"],
+        owner_id=actor_id,
+        owner_epoch=owner_epoch,
+        expected_state="AI_ACTIVE" if is_ai else "HUMAN_ACTIVE",
+        now=_require_timestamp(now, "now"),
+    )
+
+    sequence = len(prior_projection["events"]) + 1
+    ch_seq = _channel_sequence(prior_projection, session_id, channel_sequence)
+    event: dict[str, Any] = {
+        "schema_version": "1.1",
+        "tenant_id": adapter.tenant_id,
+        "event_id": event_id,
+        "session": _tenant_ref(adapter.tenant_id, session_id),
+        "case": case_ref,
+        "sequence": sequence,
+        "aggregate_version": sequence,
+        "channel_sequence": ch_seq,
+        "occurred_at": occurred_at,
+        "received_at": received_at,
+        "causation_id": causation_id,
+        "correlation_id": correlation_id,
+        "actor": {
+            "actor_kind": "AI_AGENT" if is_ai else "EMPLOYEE",
+            "actor_id": actor_id,
+            "on_behalf_of_case_owner_revision": owner_revision,
+        },
+        "visibility": visibility,
+        "event_type": event_type,
+        "content_ref": (
+            _tenant_ref(adapter.tenant_id, content_ref_id) if content_ref_id is not None else None
+        ),
+        "retention": retention,
+        "owner_revision": owner_revision,
+        "owner_epoch": owner_epoch,
+    }
+    return event, session, conversation
+
+
+def _append_reply(
+    adapter: TextChannelAdapter,
+    thread: dict[str, Any],
+    projection: dict[str, Any],
+    event: dict[str, Any],
+    text: str,
+) -> TextReplyResult:
+    """只對通過角色與可見性檢查的最終文字計算雜湊並追加一次。"""
+    event["content_hash"] = sha256(text.encode("utf-8")).hexdigest()
+    candidate = _append_text_event(adapter, thread, projection, event)
+    return TextReplyResult(thread=candidate, event=event, rendered_text=text)
 
 
 def prepare_text_ai_reply_event(
@@ -932,21 +1025,6 @@ def prepare_text_ai_reply_event(
 ) -> TextReplyResult:
     """經可信 ``OwnerLease``（``AI_ACTIVE``）、目標 session 收件人解析、``channel_opt_in``、既有 ``prepare_reply`` 與帳號能力核對後，追加 ``AI_RESPONSE`` 事件。"""
     adapter.ensure_capability(CAPABILITY_OUTBOUND, SideEffect.WRITE)
-    _require_uuid(session_id, "session_id")
-    _require_uuid(event_id, "event_id")
-    _require_uuid(causation_id, "causation_id")
-    _require_uuid(correlation_id, "correlation_id")
-    _require_uuid(actor_id, "actor_id")
-    _require_pos_int(owner_epoch, "owner_epoch")
-    _require_timestamp(occurred_at, "occurred_at")
-    _require_timestamp(received_at, "received_at")
-    # `received_at` is event metadata, never the authorization clock.  The
-    # caller must obtain `now` from a trusted server clock immediately before
-    # this append so a delayed queue item cannot revive an expired lease.
-    effective_now = _require_timestamp(now, "now")
-    if type(retention) is not str or retention not in RETENTIONS:
-        raise EnvelopeValidationError(f"unsupported retention policy: {retention!r}")
-    _require_retention_ref(retention, content_ref_id)
     proposal_snapshot = (proposal, current_proposal, agent_context, identity_link)
     if any(value is not None for value in proposal_snapshot) and any(
         value is None for value in proposal_snapshot
@@ -957,36 +1035,21 @@ def prepare_text_ai_reply_event(
     if type(evidence_links) is not tuple:
         raise EnvelopeValidationError("evidence_links must be a tuple")
 
-    prior_projection = _validate_thread(thread, adapter)
-    session, conversation = _resolve_session_and_conversation(prior_projection, adapter, session_id)
-    events_by_id = {e["event_id"]: e for e in prior_projection["events"]}
-    if causation_id not in events_by_id:
-        raise EnvelopeValidationError(f"causation_id {causation_id!r} not found in thread")
     if not isinstance(subject, Subject):
         raise EnvelopeValidationError("subject must be a trusted Subject")
     if subject.tenant_id != adapter.tenant_id or subject.channel != adapter.channel_scope_id:
         raise ScopeMismatchError("subject does not match adapter tenant/channel scope")
     if output.tenant_id != adapter.tenant_id:
         raise ScopeMismatchError("output tenant_id does not match adapter tenant_id")
-    if "case" in session and session["case"]["id"] != output.case_id:
-        raise ScopeMismatchError("output case_id does not match session case")
-
-    _validate_lease(
-        owner_lease,
-        adapter=adapter,
-        thread_ref=prior_projection["thread"],
-        owner_id=actor_id,
-        owner_epoch=owner_epoch,
-        expected_state="AI_ACTIVE",
-        now=effective_now,
+    prior_projection = _validate_thread(thread, adapter)
+    event, session, conversation = _reply_event(
+        adapter, prior_projection, event_type="AI_RESPONSE", visibility="traveler_visible",
+        session_id=session_id, case_id=output.case_id, event_id=event_id,
+        causation_id=causation_id, correlation_id=correlation_id, actor_id=actor_id,
+        owner_epoch=owner_epoch, owner_lease=owner_lease, owner_revision=output.state_version,
+        now=now, occurred_at=occurred_at, received_at=received_at,
+        retention=retention, content_ref_id=content_ref_id, channel_sequence=channel_sequence,
     )
-    if session["status"] != "ACTIVE":
-        raise ReplyAuthorizationError(
-            f"session {session_id!r} is not ACTIVE (status={session['status']})"
-        )
-    # Resolve the authoritative recipient bound to the target session/conversation
-    # from the trusted server-side directory/store; callers cannot substitute
-    # another actor's Subject+opt-in pair or reuse a cross-channel causation actor.
     resolved_recipient = _resolve_verified_session_recipient(
         resolve_recipient=recipient_resolver,
         adapter=adapter,
@@ -994,15 +1057,9 @@ def prepare_text_ai_reply_event(
         session=session,
         conversation=conversation,
         claimed_subject=subject,
-    )
-    # Enforce channel opt-in against the resolved session recipient and actual
-    # reply purpose; callers cannot omit or override either dimension.
-    check_channel_opt_in(
-        channel_opt_in,
-        adapter=adapter,
-        external_actor_ref=resolved_recipient.subject.subject_id,
+        channel_opt_in=channel_opt_in,
         purpose=purpose,
-        now=effective_now,
+        now=now,
     )
     if proposal is not None:
         check_proposal(
@@ -1013,7 +1070,7 @@ def prepare_text_ai_reply_event(
             link=identity_link,
             tenant_id=adapter.tenant_id,
             environment=adapter.environment,
-            now=effective_now,
+            now=now,
         )
         _validate_reply_proposal_binding(
             context=agent_context,
@@ -1050,70 +1107,13 @@ def prepare_text_ai_reply_event(
     if rendered is None:
         raise ReplyAuthorizationError("reply denied by handoff or identity authorization")
 
-    sequence = len(prior_projection["events"]) + 1
-    ch_seq = (
-        _next_channel_sequence(prior_projection, session_id)
-        if channel_sequence is None
-        else _require_pos_int(channel_sequence, "channel_sequence")
-    )
-    case_ref = _tenant_ref(adapter.tenant_id, output.case_id)
-    event: dict[str, Any] = {
-        "schema_version": "1.1",
-        "tenant_id": adapter.tenant_id,
-        "event_id": event_id,
-        "session": _tenant_ref(adapter.tenant_id, session_id),
-        "case": case_ref,
-        "sequence": sequence,
-        "aggregate_version": sequence,
-        "channel_sequence": ch_seq,
-        "occurred_at": occurred_at,
-        "received_at": received_at,
-        "causation_id": causation_id,
-        "correlation_id": correlation_id,
-        "actor": {
-            "actor_kind": "AI_AGENT",
-            "actor_id": actor_id,
-            "on_behalf_of_case_owner_revision": output.state_version,
-        },
-        "visibility": "traveler_visible",
-        "event_type": "AI_RESPONSE",
-        "content_ref": (
-            _tenant_ref(adapter.tenant_id, content_ref_id) if content_ref_id is not None else None
-        ),
-        "content_hash": sha256(rendered.encode("utf-8")).hexdigest(),
-        "retention": retention,
-        "owner_revision": output.state_version,
-        "owner_epoch": owner_epoch,
-    }
     if proposal is not None:
         event["proposal"] = deepcopy(proposal["proposal"])
         event["proposal_revision"] = proposal["proposal_revision"]
     if evidence_links:
         event["evidence_links"] = deepcopy(list(evidence_links))
 
-    cases = deepcopy(prior_projection["cases"])
-    if case_ref not in cases:
-        cases.append(case_ref)
-    events = deepcopy(prior_projection["events"])
-    events.append(event)
-    candidate = {
-        "schema_version": "1.1",
-        "tenant_id": adapter.tenant_id,
-        "thread": deepcopy(prior_projection["thread"]),
-        "revision": len(events),
-        "environment": adapter.environment,
-        "cases": cases,
-        "conversations": deepcopy(prior_projection["conversations"]),
-        "sessions": deepcopy(prior_projection["sessions"]),
-        "events": events,
-    }
-    validate(
-        candidate,
-        tenant_id=adapter.tenant_id,
-        environment=adapter.environment,
-        previous_thread=thread,
-    )
-    return TextReplyResult(thread=deepcopy(candidate), event=deepcopy(event), rendered_text=rendered)
+    return _append_reply(adapter, thread, prior_projection, event, rendered)
 
 
 def record_text_human_reply_event(
@@ -1149,122 +1149,29 @@ def record_text_human_reply_event(
         raise EnvelopeValidationError(
             "internal notes do not use customer recipient resolver or channel opt-in"
         )
-    _require_uuid(session_id, "session_id")
-    _require_uuid(event_id, "event_id")
-    _require_uuid(causation_id, "causation_id")
-    _require_uuid(correlation_id, "correlation_id")
-    _require_uuid(actor_id, "actor_id")
-    _require_pos_int(owner_epoch, "owner_epoch")
-    _require_nonneg_int(owner_revision, "owner_revision")
     _require_nonblank(text, "text")
-    _require_timestamp(occurred_at, "occurred_at")
-    _require_timestamp(received_at, "received_at")
-    # As for AI replies, event receipt time cannot authorize a delayed human
-    # response or internal note after the current owner lease has expired.
-    effective_now = _require_timestamp(now, "now")
-    _require_retention_ref(retention, content_ref_id)
-    if case_id is not None:
-        _require_uuid(case_id, "case_id")
-
     prior_projection = _validate_thread(thread, adapter)
-    session, conversation = _resolve_session_and_conversation(prior_projection, adapter, session_id)
-    events_by_id = {e["event_id"]: e for e in prior_projection["events"]}
-    if causation_id not in events_by_id:
-        raise EnvelopeValidationError(f"causation_id {causation_id!r} not found in thread")
-    case_ref = _tenant_ref(adapter.tenant_id, case_id) if case_id is not None else None
-    if "case" in session and session["case"] != case_ref:
-        raise ScopeMismatchError("human reply case does not match session case")
-
-    _validate_lease(
-        owner_lease,
-        adapter=adapter,
-        thread_ref=prior_projection["thread"],
-        owner_id=actor_id,
-        owner_epoch=owner_epoch,
-        expected_state="HUMAN_ACTIVE",
-        now=effective_now,
+    event, session, conversation = _reply_event(
+        adapter, prior_projection, event_type="HUMAN_RESPONSE", visibility=visibility,
+        session_id=session_id, case_id=case_id, event_id=event_id,
+        causation_id=causation_id, correlation_id=correlation_id, actor_id=actor_id,
+        owner_epoch=owner_epoch, owner_lease=owner_lease, owner_revision=owner_revision,
+        now=now, occurred_at=occurred_at, received_at=received_at,
+        retention=retention, content_ref_id=content_ref_id, channel_sequence=channel_sequence,
     )
     if visibility == "traveler_visible":
-        if session["status"] != "ACTIVE":
-            raise ReplyAuthorizationError(
-                f"session {session_id!r} is not ACTIVE (status={session['status']})"
-            )
-        resolved_recipient = _resolve_verified_session_recipient(
+        _resolve_verified_session_recipient(
             resolve_recipient=recipient_resolver,
             adapter=adapter,
             thread_id=prior_projection["thread"]["id"],
             session=session,
             conversation=conversation,
-        )
-        if channel_opt_in is None:
-            raise ChannelOptInError(
-                "traveler_visible human reply requires valid channel_opt_in"
-            )
-        check_channel_opt_in(
-            channel_opt_in,
-            adapter=adapter,
-            external_actor_ref=resolved_recipient.subject.subject_id,
+            channel_opt_in=channel_opt_in,
             purpose="CUSTOMER_REPLY",
-            now=effective_now,
+            now=now,
         )
 
-    sequence = len(prior_projection["events"]) + 1
-    ch_seq = (
-        _next_channel_sequence(prior_projection, session_id)
-        if channel_sequence is None
-        else _require_pos_int(channel_sequence, "channel_sequence")
-    )
-    event: dict[str, Any] = {
-        "schema_version": "1.1",
-        "tenant_id": adapter.tenant_id,
-        "event_id": event_id,
-        "session": _tenant_ref(adapter.tenant_id, session_id),
-        "case": case_ref,
-        "sequence": sequence,
-        "aggregate_version": sequence,
-        "channel_sequence": ch_seq,
-        "occurred_at": occurred_at,
-        "received_at": received_at,
-        "causation_id": causation_id,
-        "correlation_id": correlation_id,
-        "actor": {
-            "actor_kind": "EMPLOYEE",
-            "actor_id": actor_id,
-            "on_behalf_of_case_owner_revision": owner_revision,
-        },
-        "visibility": visibility,
-        "event_type": "HUMAN_RESPONSE",
-        "content_ref": (
-            _tenant_ref(adapter.tenant_id, content_ref_id) if content_ref_id is not None else None
-        ),
-        "content_hash": sha256(text.encode("utf-8")).hexdigest(),
-        "retention": retention,
-        "owner_revision": owner_revision,
-        "owner_epoch": owner_epoch,
-    }
-    cases = deepcopy(prior_projection["cases"])
-    if case_ref is not None and case_ref not in cases:
-        cases.append(case_ref)
-    events = deepcopy(prior_projection["events"])
-    events.append(event)
-    candidate = {
-        "schema_version": "1.1",
-        "tenant_id": adapter.tenant_id,
-        "thread": deepcopy(prior_projection["thread"]),
-        "revision": len(events),
-        "environment": adapter.environment,
-        "cases": cases,
-        "conversations": deepcopy(prior_projection["conversations"]),
-        "sessions": deepcopy(prior_projection["sessions"]),
-        "events": events,
-    }
-    validate(
-        candidate,
-        tenant_id=adapter.tenant_id,
-        environment=adapter.environment,
-        previous_thread=thread,
-    )
-    return TextReplyResult(thread=deepcopy(candidate), event=deepcopy(event), rendered_text=text)
+    return _append_reply(adapter, thread, prior_projection, event, text)
 
 
 def apply_text_delivery_receipt(
@@ -1304,11 +1211,7 @@ def apply_text_delivery_receipt(
     case_id = cause_case["id"] if cause_case is not None else None
 
     sequence = len(prior_projection["events"]) + 1
-    ch_seq = (
-        _next_channel_sequence(prior_projection, session_id)
-        if channel_sequence is None
-        else _require_pos_int(channel_sequence, "channel_sequence")
-    )
+    ch_seq = _channel_sequence(prior_projection, session_id, channel_sequence)
     mapped = adapter.map_delivery_receipt(
         envelope,
         session_id=session_id,
@@ -1324,14 +1227,7 @@ def apply_text_delivery_receipt(
     # ConversationEvent，因而它的 durable replay snapshot 由呼叫端提供；其他回執
     # 則保留於 thread events。兩個位置都必須在分支前查詢，否則 READ 可把既有
     # 入站／投遞事件誤認為已讀，或 DELIVERED 可覆蓋既有 READ snapshot。
-    existing_thread_event = next(
-        (
-            existing
-            for existing in prior_projection["events"]
-            if _event_source_key(prior_projection, existing) == mapped.source_key
-        ),
-        None,
-    )
+    existing_thread_event = _find_source_event(prior_projection, mapped.source_key)
     existing_read = (
         known_read_receipts.get(mapped.source_key)
         if known_read_receipts is not None
@@ -1420,28 +1316,9 @@ def apply_text_delivery_receipt(
             existing_event_id=existing_thread_event["event_id"],
         )
 
-    events = deepcopy(prior_projection["events"])
-    events.append(mapped.event)
-    candidate = {
-        "schema_version": "1.1",
-        "tenant_id": adapter.tenant_id,
-        "thread": deepcopy(prior_projection["thread"]),
-        "revision": len(events),
-        "environment": adapter.environment,
-        "cases": deepcopy(prior_projection["cases"]),
-        "conversations": deepcopy(prior_projection["conversations"]),
-        "sessions": deepcopy(prior_projection["sessions"]),
-        "events": events,
-    }
-    validate(
-        candidate,
-        tenant_id=adapter.tenant_id,
-        environment=adapter.environment,
-        previous_thread=thread,
-    )
     return TextDeliveryResult(
         outcome="APPLIED",
-        thread=deepcopy(candidate),
+        thread=_append_text_event(adapter, thread, prior_projection, mapped.event),
         event=deepcopy(mapped.event),
         delivery_status=mapped.delivery_status,
         read_evidence=mapped.read_evidence,
@@ -1499,32 +1376,18 @@ def apply_external_conversation_close(
             "external close envelope does not match session conversation or provider_session_ref"
         )
 
-    sessions = deepcopy(prior_projection["sessions"])
-    for row in sessions:
-        if row["session"]["id"] == session_id:
-            row["status"] = "CLOSED"
-            break
-    candidate = {
-        "schema_version": prior_projection["schema_version"],
-        "tenant_id": adapter.tenant_id,
-        "thread": deepcopy(prior_projection["thread"]),
-        "revision": prior_projection["revision"],
-        "environment": adapter.environment,
-        "cases": deepcopy(prior_projection["cases"]),
-        "conversations": deepcopy(prior_projection["conversations"]),
-        "sessions": sessions,
-        "events": deepcopy(prior_projection["events"]),
-    }
+    previous_status = session["status"]
+    session["status"] = "CLOSED"
     validate(
-        candidate,
+        prior_projection,
         tenant_id=adapter.tenant_id,
         environment=adapter.environment,
         previous_thread=thread,
     )
     return ExternalCloseResult(
-        thread=deepcopy(candidate),
+        thread=prior_projection,
         closed_session_id=session_id,
-        previous_session_status=session["status"],
+        previous_session_status=previous_status,
         external_status=envelope.external_status,
         open_work_ids=open_work_ids,
         works_closed=(),
@@ -1665,11 +1528,12 @@ def persist_external_conversation_close(
         raw_hash=raw_hash,
         raw_payload=raw_payload,
     )
-    stored_inbox_id = str(inbox_res.row["id"])
+    inbox_row = inbox_res.require_row()
+    stored_inbox_id = inbox_row["id"]
     if inbox_res.outcome == outbox_inbox_repository.InboxOutcome.CONFLICT:
         return DurableExternalCloseResult("CONFLICT", stored_inbox_id, None)
     if inbox_res.outcome == outbox_inbox_repository.InboxOutcome.DUPLICATE:
-        status = inbox_res.row["processing_status"]
+        status = inbox_row.get("processing_status")
         if status == "QUARANTINED":
             return DurableExternalCloseResult("CONFLICT", stored_inbox_id, None)
         if status == "PROCESSED":
