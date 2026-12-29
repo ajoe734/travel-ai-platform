@@ -28,7 +28,7 @@ from typing import Any, Callable, Iterator
 from connectors.base import Connector
 from connectors.idempotency import request_hash as _hash_snapshot
 from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
-from . import booking_provider, payment
+from . import booking_conditions_met, booking_provider, database_time, payment, verified_supply_ids
 
 from db.repository import approval_repository, db as repository_db, execution_repository, fulfillment_repository, outbox_inbox_repository, work_repository
 from db.repository.errors import VersionConflict
@@ -146,6 +146,17 @@ def _add_seconds(timestamp: str, seconds: float) -> str:
     return (parse_timestamp(timestamp) + timedelta(seconds=seconds)).isoformat()
 
 
+def _require_work(conn, *, tenant_id: str, work_id: str) -> dict[str, Any]:
+    work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+    if work is None:
+        raise TaskNotFoundError(f"no work {work_id}")
+    return work
+
+
+def _notification_time(conn) -> str:
+    return database_time(conn).isoformat()
+
+
 def _notification_task(conn, tenant_id, work_id, order_id, channel, *, allow_create=True):
     if not isinstance(order_id, (str, uuid.UUID)):
         raise ValueError("invalid notification order UUID")
@@ -189,6 +200,8 @@ def _notification_task(conn, tenant_id, work_id, order_id, channel, *, allow_cre
         raise TaskLeaseContendedError("multiple notification tasks require reconciliation")
 
     task = execution_repository.get_execution_task(conn, tenant_id=tenant_id, task_id=matches[0][0])
+    if task is None:
+        raise TaskLeaseContendedError("notification identity requires reconciliation")
     snapshot = task["request_snapshot"]
     raw = snapshot.get("order_id") if isinstance(snapshot, dict) else None
     try:
@@ -424,9 +437,7 @@ class FulfillmentService:
         merchant_approval_id: str | None = None,
     ) -> dict[str, Any]:
         approval_repository.lock_authority(conn, tenant_id)
-        work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
-        if work is None:
-            raise TaskNotFoundError(f"no work {work_id}")
+        work = _require_work(conn, tenant_id=tenant_id, work_id=work_id)
         if work["status"] != "WAITING_DECISION":
             raise WorkPhaseMismatchError(f"work {work_id} is {work['status']}, not WAITING_DECISION")
 
@@ -702,9 +713,7 @@ class FulfillmentService:
         _require_booking_root(task)
         if str(task["work_id"]) != str(work_id):
             raise WorkPhaseMismatchError("execution_task does not belong to this Work")
-        work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
-        if work is None:
-            raise TaskNotFoundError(f"no work {work_id}")
+        work = _require_work(conn, tenant_id=tenant_id, work_id=work_id)
         if task["status"] != "NEW":
             raise TaskAlreadyDispatchedError(
                 f"execution_task {task_id} is already {task['status']}; an already-dispatched or terminal action "
@@ -875,7 +884,7 @@ class FulfillmentService:
         order = fulfillment_repository.get_order(conn, tenant_id=tenant_id, order_id=order_id)
         notices = self._delivery.plan(conn, tenant_id=tenant_id, work=work, order=order)
         planned = plan_order(conn, **scope, order_id=order_id, notices=notices)
-        now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        now = _notification_time(conn)
         work_repository.append_work_event(conn, **scope, event_type="notification.planned",
             schema_version="1.0", payload={"order_id": order_id, "notifications": planned}, occurred_at=now)
         opened = work_repository.get_open_escalation_for_task(conn, tenant_id=tenant_id, task_id=pending["task_id"])
@@ -898,11 +907,11 @@ class FulfillmentService:
     ) -> dict[str, Any]:
         """據點任務只收識別。舊版未加入組織的合成測試保留原回放介面。"""
         if notification_id is None:
-            legacy_store = conn.execute(
+            legacy_store = None if conn is None or self._delivery is not None else conn.execute(
                 "SELECT organization_id FROM tenant WHERE id=%s AND environment='TEST'",
                 (tenant_id,),
             ).fetchone()
-            if self._delivery is not None or not legacy_store:
+            if not legacy_store:
                 raise WorkPhaseMismatchError("formal notification required")
             if legacy_store[0] is not None:
                 # 還原演練只讀回歷史 DONE。即使歷史明確失敗，也不開放舊渠道重送。
@@ -935,7 +944,7 @@ class FulfillmentService:
                     worker, tenant_id=tenant_id, attempt_id=command["attempt_id"])
                 execution_repository.append_observation(
                     worker, tenant_id=tenant_id, attempt_id=command["attempt_id"], sequence=len(prior) + 1,
-                    observed_at=worker.execute("SELECT clock_timestamp()").fetchone()[0],
+                    observed_at=_notification_time(worker),
                     transport_result=transport, outcome="UNKNOWN",
                 )
                 return result
@@ -1090,9 +1099,7 @@ class FulfillmentService:
     def revise_booking(self, conn, *, tenant_id, work_id, task_id, product_id, party_size,
                        principal, decision_expires_at, now, expected_demand_revision):
         """先撤銷同案未送意圖。替代方案不可售時仍提交撤銷，已送則交查核。"""
-        work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
-        if work is None:
-            raise TaskNotFoundError(f"no work {work_id}")
+        work = _require_work(conn, tenant_id=tenant_id, work_id=work_id)
         if work["work_type"] != "BOOKING":
             raise WorkPhaseMismatchError("revision requires a booking Work")
         approval_repository.lock_authority(conn, tenant_id)
@@ -1214,7 +1221,7 @@ class FulfillmentService:
                 if current["status"] == "FAILED":
                     self._paid_without_supply(conn, current, now)
                 elif order["supplier_booking_status"] == "CONFIRMED" and order["status"] == "CONFIRMED":
-                    work = work_repository.get_work(conn, **scope)
+                    work = _require_work(conn, **scope)
                     evidence = next(e for e in work_repository.list_completion_evidence(conn, **scope)
                                     if e["task_id"] == task_id and e["evidence_type"] == "SUPPLIER_BOOKING_CONFIRMATION"
                                     and e["external_ref"] == order["supplier_booking_external_ref"] and e["verified_at"])
@@ -1242,7 +1249,7 @@ class FulfillmentService:
             observed_at=now, verifier_version=VERIFIER_VERSION, source_revision=source_revision,
             verified_at=now, payload_ref=evidence_ref,
         )
-        work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+        work = _require_work(conn, tenant_id=tenant_id, work_id=work_id)
         work_repository.append_work_event(
             conn, tenant_id=tenant_id, work_id=work_id, event_type="execution.verified", schema_version="1.0",
             payload={"task_id": task["id"], "external_ref": external_ref}, occurred_at=now,
@@ -1261,7 +1268,7 @@ class FulfillmentService:
     def _verify_booking(self, conn, *, tenant_id, work_id, task, work, evidence, now):
         conditions = work["completion_conditions"]
         for condition in conditions:
-            if condition["condition_id"] == "booking_confirmed":
+            if condition.get("condition_id") == "booking_confirmed":
                 condition["satisfied"] = True
                 condition["evidence_ref"] = evidence["id"]
         work = work_repository.update_work_status(
@@ -1293,12 +1300,17 @@ class FulfillmentService:
             obligations = work_repository.list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
             if any(obligations.values()):
                 return {"task": task, "work": work, "evidence": evidence}
-        if not all(c.get("satisfied") is True for c in conditions):
+        refs = list(dict.fromkeys(c.get("evidence_ref") for c in conditions))
+        verified = {evidence["id"]}
+        if not verified.issuperset(refs):
+            verified |= verified_supply_ids(
+                work_repository.list_completion_evidence(conn, tenant_id=tenant_id, work_id=work_id))
+        if not booking_conditions_met(conditions, verified):
             return {"task": task, "work": work, "evidence": evidence}
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="COMPLETED",
             completion_record={
-                "evidence_refs": [{"tenant_id": tenant_id, "id": evidence["id"]}],
+                "evidence_refs": [{"tenant_id": tenant_id, "id": i} for i in refs],
                 "verifier_version": VERIFIER_VERSION, "completed_at": now,
                 "completion_contract_version": work["completion_contract_version"],
             },
@@ -1311,7 +1323,7 @@ class FulfillmentService:
 
     def _paid_without_supply(self, conn, task, now):
         scope = dict(tenant_id=task["tenant_id"], work_id=task["work_id"])
-        work = work_repository.get_work(conn, **scope)
+        work = _require_work(conn, **scope)
         return work_repository.update_work_status(
             conn, **scope, expected_revision=work["revision"], new_status="PARTIAL",
             partial_summary=dict(completed_items=["payment.capture"], as_of=now,
@@ -1333,7 +1345,7 @@ class FulfillmentService:
             if order["payment_status"] == "CAPTURED":
                 payment.track(conn, tenant_id, task, order, now, SYSTEM_ACTOR)
                 return task, self._paid_without_supply(conn, task, now)
-        work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+        work = _require_work(conn, tenant_id=tenant_id, work_id=work_id)
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="FAILED",
             failure={"reason": message, "irreversible_effects_resolved": True},
@@ -1357,7 +1369,7 @@ class FulfillmentService:
             supplier_booking_status="PENDING" if pending else "UNKNOWN", external_ref=external_ref,
             connector_account_id=booking_account(self._connector, tenant_id)[0],
         )
-        work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+        work = _require_work(conn, tenant_id=tenant_id, work_id=work_id)
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="WAITING_EXTERNAL",
             waiting_external={

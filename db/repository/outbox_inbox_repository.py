@@ -70,6 +70,13 @@ class InboxOutcome:
         self.outcome = outcome
         self.row = row
 
+    def require_row(self) -> dict[str, Any]:
+        """只有能追溯原事件的收件結果可套用或重播。"""
+        row = self.row
+        if row is None or not isinstance(row.get("id"), str) or not row["id"].strip():
+            raise RuntimeError("inbox receipt has no event id")
+        return row
+
 
 def record_inbound_event(
     conn: psycopg.Connection,

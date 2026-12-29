@@ -6,6 +6,7 @@ from connectors.idempotency import request_hash
 from db.repository import approval_repository, execution_repository as tasks, work_repository as works
 from db.repository.outbox_inbox_repository import record_inbound_event
 from services.execution.engine import _default_capability_check
+from services.fulfillment import booking_conditions_met, database_time, verified_supply_ids
 from services.delivery.dispatch_policy import dispatch_denial, _stream_id
 from services.delivery.notification_events import append_notification_dispatch, _stream
 from services.delivery.orders import CONTRACT, eligible, order_context
@@ -13,6 +14,14 @@ from services.delivery.receipt_replay import (
     NOTIFICATION_OPERATION, RECEIPT_KINDS, RECEIPT_SCHEMA, _expected_source, replay_notification,
 )
 from services.delivery.result_snapshot import original_result, snapshot_from
+
+
+def _current_task(conn, tenant, task):
+    current = tasks.get_execution_task(conn, tenant_id=tenant, task_id=task["id"])
+    if (current is None or current["tenant_id"] != tenant or current["work_id"] != task["work_id"]
+            or current["business_key"] != task["business_key"]):
+        raise ValueError("delivery task unavailable")
+    return current
 
 
 def _load(conn, tenant, work_id, note):
@@ -30,7 +39,7 @@ def _load(conn, tenant, work_id, note):
         FROM notification_condition WHERE tenant_id=%s AND work_id=%s AND id=%s AND business_key=%s
         FOR UPDATE
     """, (tenant, work_id, note, key)).fetchone()
-    task = tasks.get_execution_task(conn, tenant_id=tenant, task_id=task["id"])
+    task = _current_task(conn, tenant, task)
     route = snapshot["route"]
     if (not condition or condition[1:4] != (snapshot["required"], route["channel_id"], snapshot["voucher_ref"])
             or snapshot["notification_id"] != note or task["kind"] != "ACTION"
@@ -91,15 +100,12 @@ def _finish_booking(conn, work, now):
     scope = dict(tenant_id=work["tenant_id"], work_id=work["id"])
     if (work["work_type"] != "BOOKING" or work["status"] != "VERIFYING"
             or work["completion_contract_version"] != "booking-completion-v1"
-            or not work["completion_conditions"]
-            or not all(c.get("satisfied") is True for c in work["completion_conditions"])
             or any(works.list_outstanding_obligations(conn, **scope).values())):
         return
-    ids = [c.get("evidence_ref") for c in work["completion_conditions"]]
-    evidence = works.list_completion_evidence(conn, **scope)
-    verified = {e["id"] for e in evidence if e["verified_at"] and e["evidence_type"] == "SUPPLIER_BOOKING_CONFIRMATION"}
-    if not set(ids) <= verified:
+    conditions = work["completion_conditions"]
+    if not booking_conditions_met(conditions, verified_supply_ids(works.list_completion_evidence(conn, **scope))):
         return
+    ids = list(dict.fromkeys(c["evidence_ref"] for c in conditions))
     ids.extend(str(row[0]) for row in conn.execute("""
         SELECT evidence_id FROM notification_condition WHERE tenant_id=%s AND work_id=%s
           AND required_for_completion AND status='DELIVERED' ORDER BY id
@@ -120,11 +126,14 @@ def _sync(conn, task, work, condition, replay, now):
     evidence_id = None
     if status == "DELIVERED":
         receipt = next(i for i, (_, kind) in state.receipts.items() if kind == "DELIVERED")
-        account, environment, revision, digest, observed = conn.execute("""
+        source = conn.execute("""
             SELECT connector_account_id, environment, source_event_id, raw_hash, received_at
             FROM inbox_event WHERE tenant_id=%s AND id=%s AND processing_status IN ('RECEIVED','PROCESSED')
             FOR SHARE
         """, (tenant, receipt)).fetchone()
+        if source is None:
+            raise ValueError("delivery receipt unavailable")
+        account, environment, revision, digest, observed = source
         evidence_id = str(uuid4())
         works.create_completion_evidence(conn, tenant_id=tenant, work_id=work["id"], task_id=task["id"],
             evidence_id=evidence_id, evidence_type="NOTIFICATION_DELIVERED", environment=environment,
@@ -148,14 +157,14 @@ def review(conn, *, tenant_id, work_id, notification_id, dispatch=None, holder="
     task, work, order, condition = _load(conn, tenant_id, work_id, notification_id)
     scope = dict(tenant_id=tenant_id, notification_id=notification_id)
     replay = replay_notification(conn, **scope)
-    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    now = database_time(conn)
     action = _action(conn, task, work, order, replay, now)
     if condition[0] == "DELIVERED" and replay.state.status != "DELIVERED":
         action = "RECONCILE"
     if not read_only:
         _sync(conn, task, work, condition, replay, now)
     if not read_only and dispatch is not None and action in ("SEND", "RESEND_NOTIFICATION"):
-        task = tasks.get_execution_task(conn, tenant_id=tenant_id, task_id=task["id"])
+        task = _current_task(conn, tenant_id, task)
         if dispatch.authorize(conn, tenant_id=tenant_id, work=work, task=task, now=now) is not True:
             action = "REVIEW_ALTERNATIVE"
         else:
@@ -198,13 +207,14 @@ def receive(conn, *, tenant_id, work_id, notification_id, attempt_id, source_eve
     inbox = record_inbound_event(conn, tenant_id=tenant_id, event_id=str(uuid4()), connector_account_id=account,
         environment=environment, producer=producer, source_event_id=source_event_id,
         raw_hash=request_hash(payload), raw_payload=payload)
+    row = inbox.require_row()
     result = review(conn, tenant_id=tenant_id, work_id=work_id, notification_id=notification_id)
-    receipt = inbox.row["id"]
+    receipt = row["id"]
     if inbox.outcome == inbox.CREATED and receipt in result["receipts"]:
         attempt, event = result["receipts"][receipt]
         observations = tasks.list_observations_for_attempt(conn, tenant_id=tenant_id, attempt_id=attempt)
         tasks.append_observation(conn, tenant_id=tenant_id, attempt_id=attempt, sequence=len(observations) + 1,
-            observed_at=inbox.row["received_at"], transport_result="RESPONSE_RECEIVED",
+            observed_at=row["received_at"], transport_result="RESPONSE_RECEIVED",
             outcome={"ACCEPTED": "PENDING", "DELIVERED": "SUCCEEDED"}.get(event, event),
             external_ref=source_event_id, evidence_ref=receipt)
     return result
