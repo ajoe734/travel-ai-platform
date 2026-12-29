@@ -565,6 +565,33 @@ async function exerciseTraveler({ work, scenario, now }) {
     assert.doesNotMatch(html(), /已確認原路退回|review-refund-btn|accept-btn/);
     return;
   }
+  if (scenario === 'package') {
+    assert.match(html(), /第 1 版[\s\S]*合計 10102 EUR[\s\S]*合計 3600 TWD[\s\S]*報價有效至/);
+    assert.ok(html().includes('id="review-booking-btn"'));
+    assert.doesNotMatch(html(), /accept-btn|payment-handoff-btn/);
+    await x.click('review-booking');
+    checkWork();
+    assert.equal(x.e('consent-confirmed').checked, false);
+    x.e('consent-confirmed').checked = true;
+    await x.click('accept');
+    checkWork();
+    assert.match(html(), /已記錄本人同意/);
+    assert.doesNotMatch(html(), /accept-btn|review-booking-btn/);
+    await x.click('recheck');
+    checkWork();
+    assert.match(html(), /第 2 版[\s\S]*部分確認[\s\S]*前版差額 300 TWD[\s\S]*已改版[\s\S]*3600 TWD/);
+    assert.ok(html().includes('id="review-booking-btn"'));
+    assert.doesNotMatch(html(), /已完成|已確認收款/);
+    await x.click('review-booking');
+    checkWork();
+    assert.equal(x.e('consent-confirmed').checked, false);
+    x.e('consent-confirmed').checked = true;
+    await x.click('accept');
+    checkWork();
+    assert.match(html(), /已記錄本人同意/);
+    assert.doesNotMatch(html(), /accept-btn|review-booking-btn/);
+    return;
+  }
   throw new Error('UNSUPPORTED_TRAVELER_SCENARIO:' + scenario);
 }
 
@@ -574,7 +601,7 @@ try {
   else if (initial.scenario === 'search') await exerciseSearch(initial);
   else if (initial.scenario === 'attention') await exerciseAttention(initial);
   else if (initial.scenario === 'complaint-merchant') await exerciseComplaint(initial);
-  else if (['aftercare', 'complaint', 'contact', 'refund'].includes(initial.scenario)) await exerciseTraveler(initial);
+  else if (['aftercare', 'complaint', 'contact', 'refund', 'package'].includes(initial.scenario)) await exerciseTraveler(initial);
   else await exerciseWorkbench({ proposal: initial, readbacks: await receive() });
 } finally {
   lines.close();

@@ -173,6 +173,32 @@ def check_traveler_binding(conn, context, binding, environment, *, work, case, p
         raise PermissionError("旅客或案件授權不符") from exc
 
 
+TEXT_CHANNELS = frozenset({"WEB", "LINE", "EMAIL"})
+
+
+def active_channel_session(conn, thread, session, conversation, *, allow_voice=False):
+    """channel_session 不可變，連同外部關單與語音狀態重讀目前會話並回傳渠道類型。"""
+    from jsonschema import ValidationError
+    from services.conversations import text
+
+    try:
+        history = text.load_text_thread_state(conn, thread_id=thread)
+    except (ValueError, ValidationError) as exc:
+        raise PermissionError from exc
+    allowed = TEXT_CHANNELS | ({"VOICE"} if allow_voice else set())
+    channel = next(
+        (room["channel_type"] for room in history["conversations"]
+         if room["conversation"] == conversation and room["channel_type"] in allowed),
+        None,
+    )
+    if not channel or not any(
+        s["session"]["id"] == session and s["status"] == "ACTIVE" and s["conversation"] == conversation
+        for s in history["sessions"]
+    ):
+        raise PermissionError
+    return channel
+
+
 def _cursor_encode(value: str) -> str:
     return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
 

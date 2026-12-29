@@ -69,7 +69,7 @@ class PackageConsent(Authority):
             raise PermissionError
         service.lock_work(conn, tenant, case, work_id)
         work = work_repository.get_work(conn, tenant_id=tenant, work_id=work_id)
-        if not work or work["principal"] != context.actor:
+        if not work or work["principal"] != dict(context.actor):
             raise WorkNotFoundError("無此組合報價")
         if booking.store:
             from .runtime import TRAVELER, identity, require_traveler
@@ -94,7 +94,7 @@ class PackageConsent(Authority):
         self.package, self.previous, self.results = package, previous, results
         self.proof = self.verified = None
         self.conn, self.work = conn, work
-        if (work["tenant_id"] != tenant or work["principal"] != context.actor
+        if (work["tenant_id"] != tenant or work["principal"] != dict(context.actor)
                 or work["work_type"] != "BOOKING" or work["principal"]["actor_kind"] != "CUSTOMER"
                 or not d or d["requested_role"] != "CUSTOMER" or d["decision_type"] != "AGENCY_QUOTE_APPROVAL"
                 or d["work_id"] != ref(tenant, work["id"]) or d["revision"] != 1
@@ -142,7 +142,12 @@ class PackageConsent(Authority):
     def challenge(self, customer):
         if not customer or not self.verified:
             raise PermissionError
-        return self.summary()
+        d = self.decision
+        shown = self.summary()
+        shown.update(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"], work_id=self.work["id"])
+        if shown["consent_status"] == "PENDING":
+            shown["nonce"] = self.repo.issue_nonce(self.tenant, d["id"], d["revision"], d["payload_hash"])
+        return shown
 
     def confirm(self, nonce, now):
         d, p, tenant = self.decision, self.package, self.tenant

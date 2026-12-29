@@ -348,6 +348,44 @@ def test_traveler_consents_to_original_refund_after_merchant_review(refundable):
     state.route.provider.lookup.assert_not_called()
 
 
+def test_traveler_consents_to_revised_agency_package(monkeypatch):
+    from tests.full_v1.application.test_booking import PACKAGE_NOW, WORK as PKG_WORK, build_package_harness
+
+    state = build_package_harness(monkeypatch, offline=False)
+    read_path = "/v1/traveler/works/" + PKG_WORK
+    base = f"/v1/bookings/{PKG_WORK}/"
+    challenge_path, confirm_path = base + "challenge", base + "confirm"
+    requests, confirms = [], []
+    revised = False
+
+    def dispatch(token, method, target, **options):
+        nonlocal revised
+        assert token == "guest"
+        requests.append(target)
+        if target == confirm_path:
+            headers = options.get("headers", {})
+            assert set(options["body"]) == {"id", "revision", "payload_hash", "option"}
+            assert options["body"]["option"] == "accept"
+            assert headers.get("HTTP_X_APPROVAL_NONCE") and headers.get("HTTP_IDEMPOTENCY_KEY")
+            confirms.append((headers["HTTP_X_APPROVAL_NONCE"], headers["HTTP_IDEMPOTENCY_KEY"], options["body"]))
+        if not revised and len(confirms) == 1 and target == read_path and requests.count(read_path) == 3:
+            state.revise_v2()
+            revised = True
+        return call(state.app, method, target, token=token, **options)
+
+    _run_client(dict(scenario="package", work=PKG_WORK, now=PACKAGE_NOW.isoformat()), dispatch)
+    assert requests == [
+        "/v1/context", read_path, challenge_path, confirm_path, read_path,
+        read_path, challenge_path, confirm_path, read_path,
+    ]
+    assert len(confirms) == 2
+    assert confirms[0][0] != confirms[1][0]
+    assert confirms[0][1] != confirms[1][1]
+    assert len(state.approvals) == 2 and len(state.consents) == 2
+    assert [c["target_revision"] for c in state.consents] == [1, 2]
+    assert [c["target_hash"] for c in state.consents] == [confirms[0][2]["payload_hash"], confirms[1][2]["payload_hash"]]
+
+
 @pytest.mark.parametrize("suite", CASES)
 def test_node_suite(suite, capsys):
     """四套 Node 測試的現行版入口。案例全數收集且全部通過才算通過。"""

@@ -5,8 +5,6 @@ from typing import Any
 from datetime import datetime, timezone
 from uuid import UUID, uuid4, uuid5
 
-from jsonschema import ValidationError
-
 from db.repository import approval_repository, full_v1
 from db.repository.errors import (
     IdempotencyConflict,
@@ -20,10 +18,12 @@ from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.temporal import is_at_or_before, parse_timestamp
-from services.conversations import text
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 from . import decisions
-from .http import AuthenticatedContext, InvalidApplicationRequest, _HttpError, check_traveler_binding, require_store_session
+from .http import (
+    AuthenticatedContext, InvalidApplicationRequest, _HttpError, active_channel_session,
+    check_traveler_binding, require_store_session,
+)
 from .journey import _open, _request, _save
 from .receipts import OfflinePayment, payment_account
 from .provider import journal
@@ -411,15 +411,7 @@ class Refunds:
             conn, context, link, route.environment, work=order["work_id"], case=order["case_id"],
             principal=source["subject"], resource=order["order_id"], purposes={"REFUND"})
         # channel_session 不可變，必須連同渠道外部關單事件讀取。已送出的查核不經過此授權。
-        try:
-            history = text.load_text_thread_state(conn, thread_id=thread)
-        except (ValueError, ValidationError) as exc:
-            raise PermissionError from exc
-        if not (any(room["conversation"] == link["conversation"] and room["channel_type"] in {"WEB", "LINE", "EMAIL"}
-                    for room in history["conversations"])
-                and any(s["session"]["id"] == session and s["status"] == "ACTIVE"
-                        and s["conversation"] == link["conversation"] for s in history["sessions"])):
-            raise PermissionError
+        active_channel_session(conn, thread, session, link.get("conversation"))
         self.threads.require_canary(conn, context, thread, session_id=session, case_id=order["case_id"])
         return payload_hash(link)
 

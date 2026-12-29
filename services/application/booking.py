@@ -21,7 +21,9 @@ from services.fulfillment.quote_availability import Source, Unavailable
 from services.fulfillment.service import FulfillmentService, _booking_snapshot, booking_account
 from services.workbench.errors import WorkNotFoundError, VersionConflictError
 from . import decisions, journey
-from .http import InvalidApplicationRequest, _HttpError, check_traveler_binding, require_store_session
+from .http import (
+    InvalidApplicationRequest, _HttpError, active_channel_session, check_traveler_binding, require_store_session,
+)
 from .offers import BookingRoute, offers, public_quote, refresh
 from .package_consent import PackageConsent
 
@@ -423,18 +425,16 @@ class Booking:
             (self.consent_operation, tenant, self.store and self.store["case"])).fetchall()
 
     def link(self, conn, context, binding, action, work, case, principal, resource):
-        tenant = context.tenant_id
         thread, session = check_traveler_binding(
             conn, context, binding, self.environment, work=work, case=case, principal=principal, resource=resource,
             purposes={"QUOTE", "BOOK"} if action == "inquire" else {"BOOK"})
-        row = conn.execute("""SELECT channel,voice_id FROM channel_session
-            WHERE tenant_id=%s AND thread_id=%s AND id=%s AND status='ACTIVE'""",
-            (tenant, thread, session)).fetchone()
-        if not row or (action in {"challenge", "confirm", "approve", "dispatch", "payment-handoff", "payment-return"}
-                       and row[1] is not None):
-            raise PermissionError
+        channel = active_channel_session(
+            conn, thread, session, binding.get("conversation"),
+            allow_voice=action not in {"challenge", "confirm", "approve", "dispatch",
+                                       "payment-handoff", "payment-return"},
+        )
         self.threads.require_canary(conn, context, thread, session_id=session, case_id=case)
-        return row[0]
+        return channel
 
     def route(self, conn, context, work, action, product_id, party, *, target=None):
         tenant = context.tenant_id
@@ -477,15 +477,9 @@ class Booking:
         approval_repository.lock_authority(conn, context.tenant_id)
         if context.subject_kind != "TRAVELER":
             decisions.require_member(conn, context.tenant_id, context.actor["actor_id"])
-        if self.store:
-            package = conn.execute("""SELECT e.payload->>'decision' FROM work_event e JOIN work w
-                ON (w.tenant_id,w.id)=(e.tenant_id,e.work_id) WHERE w.tenant_id=%s AND w.case_id=%s
-                AND w.id::text=%s AND e.event_type='AgencyQuoteIssued' ORDER BY e.sequence DESC LIMIT 1""",
-                (context.tenant_id, self.store["case"], work)).fetchone()
-            if package:
-                if context.subject_kind != "TRAVELER":
-                    raise PermissionError
-                return PackageConsent(conn, self.store, work, package[0])
+        package = PackageConsent.for_action(conn, self, context, work, action)
+        if package:
+            return package
         auth = BookingAuthority(conn, self, context, work, merchant_review=action in {"challenge", "approve"})
         if not self.store and context.subject_kind == "TRAVELER":
             auth.check_subject(action)
