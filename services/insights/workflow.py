@@ -626,7 +626,7 @@ def launch_improvement_work(
             )
 
         obs_plan = None
-        if observation_window is not None:
+        if normalized_window is not None:
             obs_plan = svc.set_observation_window(
                 conn,
                 tenant_id=tenant_id,
