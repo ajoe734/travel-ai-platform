@@ -1,6 +1,6 @@
 """短交易領取、交易外條件寫入或查回、以原 fence 保存結果。"""
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from connectors.errors import CapabilityUnavailableError
@@ -11,7 +11,7 @@ from services.execution import engine, policy
 from services.execution.worker import _validate_connector_binding
 from .channel_handoff import READ_ONLY
 from .plan import matches, next_action, observed, requested, result_state
-from .schedule import detail, event, load, summary
+from .schedule import current_work, detail, event, load, require_work, summary
 from .service import DispatchIntent, PublicationError, PublicationService, _parse_instant, _capability_reason, _scope_matches
 
 LEASE = timedelta(minutes=5)
@@ -59,7 +59,7 @@ def _authorization_task(ctx, work, task, row, now):
 
 def _gate(ctx, task, row, now, connector, action, authorize):
     plan = task["request_snapshot"]
-    work = works.get_work(ctx.conn, tenant_id=ctx.tenant, work_id=task["work_id"])
+    work = current_work(ctx, task["work_id"])
     reasons, _ = _validate_connector_binding(connector, tenant_id=ctx.tenant, task=task,
         reconcile_ctx={"bound_contract_version": plan["contract_version"]})
     if reasons or str(getattr(getattr(connector, "account", None), "tenant_id", None)) != ctx.tenant:
@@ -77,7 +77,7 @@ def _gate(ctx, task, row, now, connector, action, authorize):
     if authorize(ctx, work, task, operation, now) is not True:
         raise PublicationError("POLICY_DENIED")
     if action == "RECONCILE":
-        return
+        return work
     if writing and (work.get("authority_context") or {}).get("execution_authorization_id"):
         authorized, hash_ok = engine._default_schedule_auth_check(ctx.conn, tenant_id=ctx.tenant,
             work=work, task=_authorization_task(ctx, work, task, row, now), as_of=now.isoformat())
@@ -93,6 +93,7 @@ def _gate(ctx, task, row, now, connector, action, authorize):
                              (ctx.tenant, work["case_id"])).fetchone()
     if not owner or owner[0] != task["owner_revision"]:
         raise PublicationError("OWNER_REVISION_STALE")
+    return work
 
 
 def _claim(ctx, task_id, connector, authorize):
@@ -110,9 +111,12 @@ def _claim(ctx, task_id, connector, authorize):
     lease = dict(key, holder=str(uuid4()), now=now.isoformat(), lease_until=(now+LEASE).isoformat())
     intent = None
     try:
-        _gate(ctx, task, row, now, connector, action, authorize)
+        work = _gate(ctx, task, row, now, connector, action, authorize)
     except (PublicationError, CapabilityUnavailableError) as exc:
         reason = _capability_reason(exc.descriptor) if isinstance(exc, CapabilityUnavailableError) else str(exc)
+        if reason == "SCHEDULE_CONFLICT":
+            # 原 Work 無法確認時不可把衝突誤記為渠道拒絕或延後下一次查核。
+            raise
         if action == "DISPATCH" and row["status"] == "NOT_STARTED":
             repo.observe_publication(conn, tenant_id=tenant, publication_id=row["id"],
                 expected_revision=row["revision"], status="BLOCKED", failure_reason=reason)
@@ -120,13 +124,17 @@ def _claim(ctx, task_id, connector, authorize):
         repo.advance_schedule(conn, tenant, task_id, state, now+timedelta(seconds=plan["interval_seconds"]))
         return None
     if action == "DISPATCH":
-        work = works.get_work(conn, tenant_id=tenant, work_id=task["work_id"])
         # ENG-08 批准的是完整 ServiceVersion。重讀同一交易驗過的批准與請求綁定。
         def approved(current, parent):
-            return (parent["id"] == task["work_id"] and current["revision"] == task["revision"],
-                    current["request_hash"] == payload_hash(plan))
+            require_work(ctx, task["work_id"], parent)
+            if current["tenant_id"] != tenant or current["work_id"] != task["work_id"]:
+                raise PublicationError("SCHEDULE_CONFLICT")
+            return current["revision"] == task["revision"], current["request_hash"] == payload_hash(plan)
         decision = engine.validate_dispatch_preconditions(conn, tenant_id=tenant, task=task, work=work,
             now=now.isoformat(), auth_checker=approved)
+        # 統一執行層找不到 Work 時會在呼叫 approved 前返回。
+        if decision.get("outcome") == "WORK_NOT_FOUND":
+            raise PublicationError("SCHEDULE_CONFLICT")
         if decision["action"] != "DISPATCH":
             return None
         if row["status"] == "BLOCKED":
@@ -177,8 +185,16 @@ def _owned(ctx, claim):
 
 def _perform(session, scope, claim, connector, authorize):
     with session.command(scope) as ctx:
-        task, row, control, state, now = _owned(ctx, claim)
+        try:
+            task, row, control, state, now = _owned(ctx, claim)
+        except PublicationError as exc:
+            # 領取後才失去原工作，仍須讓 _save 釋放原 fence。
+            if str(exc) != "SCHEDULE_CONFLICT":
+                raise
+            return Failed("PUBLICATION_GUARD_REJECTED", str(exc), False,
+                          SideEffectDisposition.NOT_APPLIED, (), datetime.now(timezone.utc).isoformat())
         tenant, plan = ctx.tenant, task["request_snapshot"]
+        # 租約逾期必須由下一位持有者接續，不能降級成一般政策拒絕。
         if task["lease_until"] <= now:
             raise PublicationError("STALE_ATTEMPT")
         try:
@@ -201,9 +217,26 @@ def _perform(session, scope, claim, connector, authorize):
 
 
 def _save(ctx, claim, result):
+    # _owned 和 record_connector_result 內的 _require_schedule 都會在寫入前
+    # 重讀原工作。任一處發現衝突都只釋放原 fence，保留在途狀態及原鍵。
+    try:
+        return _save_result(ctx, claim, result)
+    except PublicationError as exc:
+        if str(exc) != "SCHEDULE_CONFLICT":
+            raise
+        tasks.release_lease(ctx.conn, tenant_id=ctx.tenant, task_id=claim.task_id,
+                            fence_token=claim.fence)
+        return "SCHEDULE_CONFLICT"
+
+
+def _save_result(ctx, claim, result):
     task, row, control, state, now = _owned(ctx, claim)
     plan, tenant, conn = task["request_snapshot"], ctx.tenant, ctx.conn
     key = dict(tenant_id=tenant, task_id=task["id"], fence_token=claim.fence)
+    if (isinstance(result, Failed) and result.code == "PUBLICATION_GUARD_REJECTED"
+            and result.message == "SCHEDULE_CONFLICT"):
+        # 即使此刻又能讀到原工作，也不能把交易外操作前的衝突記為渠道結果。
+        raise PublicationError("SCHEDULE_CONFLICT")
     if (claim.action == "CHECK" and isinstance(result, Failed)
             and result.code == "PUBLICATION_GUARD_REJECTED"):
         # 閘門在渠道 I/O 前拒絕，不建立渠道觀測或異常通知。
@@ -211,7 +244,7 @@ def _save(ctx, claim, result):
               reason=result.message, guard_rejected=True, status=row["status"])
         tasks.release_lease(conn, **key)
         repo.advance_schedule(conn, tenant, task["id"], state, now+timedelta(seconds=plan["interval_seconds"]))
-        return
+        return None
     original = result
     data = observed(result, plan, tenant)
     stale = data is not None and not row["created_at"] <= _parse_instant(result.observed_at) <= now
@@ -262,6 +295,7 @@ def _save(ctx, claim, result):
     tasks.release_lease(conn, **key)
     repo.advance_schedule(conn, tenant, task["id"], state, due)
     engine.aggregate_work(conn, tenant_id=tenant, work_id=task["work_id"], now=now.isoformat())
+    return None
 
 
 def tick(session, scope, task_id, connector, *, authorize):
@@ -271,7 +305,11 @@ def tick(session, scope, task_id, connector, *, authorize):
             return detail(ctx, task_id)
     result = _perform(session, scope, claim, connector, authorize)
     with session.command(scope) as ctx:
-        _save(ctx, claim, result)
+        conflict = _save(ctx, claim, result)
+    # 先提交釋放，再拋出衝突，避免 detail 重讀原工作時回滾釋放。
+    if conflict == "SCHEDULE_CONFLICT":
+        raise PublicationError(conflict)
+    with session.command(scope) as ctx:
         return detail(ctx, task_id)
 
 
@@ -282,6 +320,8 @@ def run_due(session, scope, work_id, resolve, *, authorize):
     for task_id in ids:
         with session.command(scope) as ctx:
             task, row, *_ = load(ctx, task_id)
+            if task["work_id"] != work_id:
+                raise PublicationError("SCHEDULE_CONFLICT")
             binding = (ctx.tenant, row["channel"], row["connector_account_id"], row["environment"])
         tick(session, scope, task_id, resolve(*binding), authorize=authorize)
     with session.command(scope) as ctx:

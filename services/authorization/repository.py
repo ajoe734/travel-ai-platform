@@ -395,8 +395,8 @@ class PostgresAuthorizationRepository:
             return dict(id=key, expiry=expiry, capabilities=[p["operation"]],
                         budget_remaining=p["max_uses"] - count, payload=p, paused=False, revoked=False)
 
-    def find_covering_grant(self, tenant, capability, now, *, work_id, root_business_key):
-        p, _, principal = self._current(work_id, root_business_key)
+    def find_covering_grant(self, tenant, capability, now, *, work_id, root_business_key, readonly=False):
+        p, _, principal = self._current(work_id, root_business_key, readonly=readonly)
         candidates = []
         for row in self.conn.execute("""SELECT a.id FROM approval_record a JOIN decision_request d
             ON (a.tenant_id,a.decision_id,a.reviewed_revision)=(d.tenant_id,d.id,d.revision)
@@ -410,10 +410,10 @@ class PostgresAuthorizationRepository:
                     tenant, work_id["id"], "issue", root_business_key):
                 return candidates[0]
 
-    def _current(self, work, root):
+    def _current(self, work, root, *, readonly=False):
         row = self.conn.execute("""SELECT w.case_id,w.principal,w.revision,c.owner_revision
             FROM work w JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
-            WHERE w.tenant_id=%s AND w.id=%s AND w.status='RUNNING' FOR SHARE OF w,c""",
+            WHERE w.tenant_id=%s AND w.id=%s AND w.status='RUNNING'""" + ("" if readonly else " FOR SHARE OF w,c"),
             (self.tenant, work["id"])).fetchone()
         if not row:
             raise authorization_stale("Work 不可執行")
@@ -471,9 +471,9 @@ class PostgresAuthorizationRepository:
             evidence = self.authority.confirmation(self.tenant, c["evidence_ref"])
             validate_evidence(evidence, c, now)
 
-    def validate_issue(self, auth, now):
+    def validate_issue(self, auth, now, *, readonly=False):
         work, root = auth["work_id"], auth["root_business_key"]
-        p, case, principal = self._current(work, root)
+        p, case, principal = self._current(work, root, readonly=readonly)
         items = p["manifest_items"]
         require(items and payload_hash(items) == auth["manifest_hash"]
                 and [i["item_id"] for i in items] == sorted({i["item_id"] for i in items})
@@ -495,7 +495,9 @@ class PostgresAuthorizationRepository:
         for r in auth.get("approval_refs", []):
             require(payload_hash(self._basis(r["id"], now, grant=False)) == payload_hash(p))
         if auth.get("grant_refs"):
-            grant = self.find_covering_grant(self.tenant, p["operation"], now, work_id=work, root_business_key=root)
+            grant = self.find_covering_grant(
+                self.tenant, p["operation"], now, work_id=work, root_business_key=root, readonly=readonly
+            )
             if not grant or auth["grant_refs"] != [ref(self.tenant, grant["id"])]:
                 raise policy_approval_required("政策矛盾、超額或不適用")
         if auth.get("expiry"):
@@ -532,15 +534,16 @@ class PostgresAuthorizationRepository:
             WHERE tenant_id=%s AND authorization_id=%s""", (tenant, key)).fetchone()
         return wire(row[0], "authorization_id", "root_task_id") if row else None
 
-    def _task(self, a, use, *, bound):
+    def _task(self, a, use, *, bound, readonly=False):
+        lock = "" if readonly else " FOR UPDATE"
         row = self.conn.execute("""SELECT operation,request_snapshot,kind,authorization_use_id,manifest_item_id,
             owner_revision FROM execution_task WHERE tenant_id=%s AND id=%s AND work_id=%s
             AND parent_task_id IS NULL AND business_key=%s AND request_hash=%s
-            AND status IN ('NEW','VALIDATING','READY','EXECUTING') FOR UPDATE""",
+            AND status IN ('NEW','VALIDATING','READY','EXECUTING')""" + lock,
             (self.tenant, use["root_task_id"]["id"], a["work_id"]["id"], a["root_business_key"],
              use["request_hash"])).fetchone()
         require(row and row[0] in a["capabilities"] and payload_hash(row[1]) == use["request_hash"])
-        p, _, _ = self._current(a["work_id"], a["root_business_key"])
+        p, _, _ = self._current(a["work_id"], a["root_business_key"], readonly=readonly)
         pinned = self.get_idempotency(self.tenant, a["work_id"]["id"], "issue", a["root_business_key"])
         require(row[5] == p["owner_revision"] and use["request_hash"] == pinned["request_hash"] == payload_hash(p))
         items = p["manifest_items"]
@@ -550,45 +553,47 @@ class PostgresAuthorizationRepository:
             require(str(row[3]) == use["id"] and row[4] == item_id)
         else:
             require(row[3] is None and row[4] in (None, item_id))
-        return item_id
+        return item_id, p
 
-    def _child(self, auth, use, child):
+    def _child(self, auth, use, child, *, payload, readonly=False):
+        lock = "" if readonly else " FOR UPDATE"
         row = self.conn.execute("""SELECT operation,request_snapshot,request_hash,authorization_use_id,
                 manifest_item_id,owner_revision FROM execution_task
             WHERE tenant_id=%s AND id=%s AND parent_task_id=%s AND work_id=%s AND kind='ACTION'
-              AND status IN ('NEW','VALIDATING','READY','EXECUTING') FOR UPDATE""",
+              AND status IN ('NEW','VALIDATING','READY','EXECUTING')""" + lock,
             (self.tenant, child["id"], use["root_task_id"]["id"], auth["work_id"]["id"])).fetchone()
         require(row and row[0] in auth["capabilities"] and payload_hash(row[1]) == row[2])
-        p, _, _ = self._current(auth["work_id"], auth["root_business_key"])
-        require(payload_hash(p) == use["request_hash"] and row[5] == p["owner_revision"]
-                and row[2] in {payload_hash(i) for i in p["manifest_items"]})
+        require(payload_hash(payload) == use["request_hash"] and row[5] == payload["owner_revision"]
+                and row[2] in {payload_hash(i) for i in payload["manifest_items"]})
         item = row[1]["item_id"]
         require(row[4] in (None, item) and (row[3] is None or str(row[3]) == use["id"]))
         binding = self.get_idempotency(self.tenant, use["id"], "item", item)
         if binding:
             require(binding["result_ref"] == child and binding["request_hash"] == row[2])
-        else:
+        elif not readonly:
             self.put_idempotency(self.tenant, use["id"], "item", item, row[2], child)
-        self.conn.execute("""UPDATE execution_task SET authorization_use_id=%s,manifest_item_id=%s
-            WHERE tenant_id=%s AND id=%s""", (use["id"], item, self.tenant, child["id"]))
+        if not readonly:
+            self.conn.execute("""UPDATE execution_task SET authorization_use_id=%s,manifest_item_id=%s
+                WHERE tenant_id=%s AND id=%s""", (use["id"], item, self.tenant, child["id"]))
 
-    def recheck(self, auth, now, *, dispatch, child=None):
+    def recheck(self, auth, now, *, dispatch, child=None, readonly=False):
+        """派送前重驗。``readonly`` 供閘道預覽，不鎖列、不補 item binding。"""
         previous = self.get_idempotency(self.tenant, auth["work_id"]["id"], "issue", auth["root_business_key"])
         require(previous and previous["result_ref"]["id"] == auth["id"])
-        self.validate_issue(auth, now)
+        self.validate_issue(auth, now, readonly=readonly)
         use = self.get_authorization_use(self.tenant, auth["id"])
         if dispatch:
             require(use)
         if use:
-            item = self._task(auth, use, bound=True)
+            item, payload = self._task(auth, use, bound=True, readonly=readonly)
             if dispatch:
                 require((item is None) == (child is not None))
                 if child is not None:
-                    self._child(auth, use, child)
+                    self._child(auth, use, child, payload=payload, readonly=readonly)
 
     def put_authorization_use_if_absent(self, tenant, key, use):
         a = self.get_authorization(tenant, key)
-        item = self._task(a, use, bound=False)
+        item, _payload = self._task(a, use, bound=False)
         task = use["root_task_id"]["id"]
         self.conn.execute("""INSERT INTO authorization_use
             (tenant_id,id,authorization_id,root_task_id,root_business_key,request_hash,used_at)

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """依變更清單選出受影響的非資料庫 pytest 測試檔；無法可靠判斷時跑現行完整非資料庫測試。
 
-    python3 scripts/ci_select_tests.py --base <提交> [--head HEAD] [--run [pytest 參數 ...]]
+    python3 scripts/ci_select_tests.py --base <提交> [--head HEAD] [--parallel-selected] [--run [pytest 參數 ...]]
 
 標準輸出是 JSON：mode（selected 或 full）、逐項變更、pytest_args 與每個選中檔的理由。--run 另外執行
 pytest 並沿用它的退出碼，選案 JSON 改寫到標準錯誤，其後的參數原樣交給 pytest。mode 為 full 時執行的
 就是現行完整命令 `pytest tests --ignore=tests/db`。
+--parallel-selected 只將已選出的測試檔交錯分給兩個 pytest 程序。兩組都等到結束，任一組失敗就傳回失敗碼。
 
 PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-depth: 2。差異直接比較兩個版本的檔案樹，
 不找 merge-base，因此 base 應為已通過完整檢查的提交。
@@ -46,6 +47,7 @@ import sys
 import textwrap
 import warnings
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
@@ -2047,10 +2049,26 @@ def plan(root, base, head):
     }
 
 
+def run_tests(root, result, options, parallel_selected):
+    files = result["pytest_args"]
+    command = [sys.executable, "-m", "pytest"]
+    if not parallel_selected or result["mode"] != "selected" or len(files) < 2:
+        return subprocess.run([*command, *files, *options], cwd=root).returncode
+
+    def run_group(index):
+        cache = f"cache_dir=.pytest_cache/ci-{index}"
+        return subprocess.run([*command, *files[index::2], "-o", cache, *options], cwd=root).returncode
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(run_group, (0, 1))
+    return first or second
+
+
 def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(description="選出受影響的非資料庫 pytest 測試檔")
     parser.add_argument("--base", required=True, help="已通過完整檢查的基準提交")
     parser.add_argument("--head", default="HEAD", help="要測的提交，必須是目前檢出的版本")
+    parser.add_argument("--parallel-selected", action="store_true", help="只在 selected 模式分兩組並行測試")
     parser.add_argument("--run", nargs=argparse.REMAINDER, metavar="PYTEST_ARG", help="執行選中的測試，其後參數交給 pytest")
     args = parser.parse_args(argv)
     try:
@@ -2062,7 +2080,7 @@ def main(argv=None, root=ROOT):
     if args.run is None:
         return 0
     sys.stderr.flush()
-    return subprocess.run([sys.executable, "-m", "pytest", *result["pytest_args"], *args.run], cwd=root).returncode
+    return run_tests(root, result, args.run, args.parallel_selected)
 
 
 if __name__ == "__main__":

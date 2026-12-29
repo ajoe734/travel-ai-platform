@@ -1508,6 +1508,33 @@ def test_quick_run_fails_on_everything_the_full_run_fails_on(repo, monkeypatch, 
     assert quick.returncode == complete.returncode == 1 and failed(quick) == failed(complete), quick.stdout + quick.stderr
 
 
+@pytest.mark.parametrize("failure", [None, "left", "right"])
+def test_parallel_selection_waits_for_both_groups_and_propagates_failure(repo, failure):
+    # 以兩個真實 pytest 程序寫入各自的收據，任一組失敗都不能漏跑另一組。
+    for side in ("left", "right"):
+        repo.write(f"tests/test_{side}.py", (
+            "from pathlib import Path\nimport os\n"
+            "def test_record():\n"
+            "    with Path(__file__).with_suffix('.ran').open('x') as receipt:\n"
+            "        receipt.write(str(os.getpid()))\n"
+            + ("    raise AssertionError('group failed')\n" if side == failure else "")))
+    repo.commit()
+    result = run_cli(repo, "--parallel-selected", "--run", "-q")
+    assert result.returncode == int(failure is not None), result.stdout + result.stderr
+    pids = {(repo.root / f"tests/test_{side}.ran").read_text() for side in ("left", "right")}
+    assert len(pids) == 2
+
+
+def test_parallel_selected_keeps_unknown_scope_in_one_full_run(repo):
+    repo.edit("services/unused.py")
+    result = run_cli(repo, "--parallel-selected", "--run", "--collect-only", "-q")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"mode": "full"' in result.stderr
+    assert result.stdout.count("tests collected") == 1
+    assert {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line} == {
+        path for path in FILES if ci.is_test(path)}
+
+
 def test_run_falls_back_to_the_full_command(repo):
     repo.edit("services/unused.py")
     result = run_cli(repo, "--run", "--collect-only", "-q")
@@ -1608,20 +1635,22 @@ def test_static_references_cover_what_the_current_collection_used(current, colle
     assert seen["import"] > 1000 and seen["open"] > 20, seen
 
 
-@pytest.mark.parametrize("changed, included, excluded", [
-    ("services/billing/export.py", "tests/full_v1/billing/", "tests/voice_evidence_test.py"),
-    ("scripts/verify_travel_voice.py", "tests/test_travel_voice_quote_evidence.py", "tests/full_v1/billing/"),
+@pytest.mark.parametrize("changed, included, contrasted, contrasted_selected", [
+    # voice_evidence imports application.__main__; its dynamic file source is deliberately
+    # opaque, so it must be conservatively selected for every changed path.
+    ("services/billing/export.py", "tests/full_v1/billing/", "tests/voice_evidence_test.py", True),
+    ("scripts/verify_travel_voice.py", "tests/test_travel_voice_quote_evidence.py", "tests/full_v1/billing/", False),
     ("clients/full_v1/thread-workbench.mjs", "tests/full_v1_interaction/test_client.py",
-     "tests/test_travel_voice_quote_evidence.py"),
-    ("tests/fixtures/ragflow_live/judge-cases.json", "tests/test_evidence_judge_measurement.py", "tests/full_v1/billing/"),
-    ("tools/development-orchestrator/common.py", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py"),
-    ("AGENTS.md", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py"),
+     "tests/test_travel_voice_quote_evidence.py", False),
+    ("tests/fixtures/ragflow_live/judge-cases.json", "tests/test_evidence_judge_measurement.py", "tests/full_v1/billing/", False),
+    ("tools/development-orchestrator/common.py", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py", True),
+    ("AGENTS.md", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py", True),
 ])
-def test_selection_on_the_current_repository(current, changed, included, excluded):
+def test_selection_on_the_current_repository(current, changed, included, contrasted, contrasted_selected):
     full, selected = ci.select(current, [ci.Change("M", changed, "100644")])
     assert full == []
     assert any(path.startswith(included) for path in selected)
-    assert not any(path.startswith(excluded) for path in selected)
+    assert any(path.startswith(contrasted) for path in selected) is contrasted_selected
 
 
 @pytest.mark.parametrize("path, target", sorted(ci.RUNTIME_LISTINGS))

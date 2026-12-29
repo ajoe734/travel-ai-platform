@@ -2,8 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from threading import Barrier
 
+import psycopg
 import pytest
 
 from db.repository import db, execution_repository, full_v1, work_repository
@@ -109,12 +111,24 @@ def test_claim_race_and_return(conn, stores, app_database_url):
 
 
 @pytest.mark.parametrize("stage", ["confirmation", "dispatch"])
-def test_workbench_confirmation_cannot_rebind(conn, stores, app_database_url, stage):
+def test_workbench_confirmation_cannot_rebind(conn, stores, admin_database_url, app_database_url, stage):
     actor, x, _ = stores
     tenant = x["store"]
     scope = dict(tenant_id=tenant, actor_id=actor)
     with full_v1.store_transaction(conn, **scope):
         lease, request = start(conn, x)
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        admin.execute("SELECT pg_advisory_lock(61)")
+        try:
+            if admin.execute("SELECT to_regclass('public.scope_event')").fetchone()[0] is None:
+                admin.execute((Path(__file__).resolve().parents[3] / "services/organization/install.sql").read_text())
+            assert admin.execute(
+                "UPDATE store_membership SET store_role='OPERATOR' "
+                "WHERE tenant_id=%s AND actor_id=%s AND revoked_at IS NULL",
+                (tenant, actor),
+            ).rowcount == 1
+        finally:
+            admin.execute("SELECT pg_advisory_unlock(61)")
     repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor)
     dt = datetime.now(timezone.utc)
     account = uid()
@@ -128,7 +142,7 @@ def test_workbench_confirmation_cannot_rebind(conn, stores, app_database_url, st
     case = ref(x, x["case"])
     args = dict(tenant_id=tenant, case_id=case, actor=dict(actor_kind="EMPLOYEE", actor_id=actor),
                 now=now, due_at=due, merchant_text=MERCHANT_TEXT, fields=_fields())
-    with pytest.raises(PermissionError):
+    with pytest.raises(PermissionError, match="missing or ambiguous proposal lease"):
         service.propose_service_revision(**args)
     binding = dict(case=case, thread=lease["thread"], owner_epoch=1, owner_revision=0)
     work = service.propose_service_revision(**args, reply_binding=binding)
@@ -144,10 +158,10 @@ def test_workbench_confirmation_cannot_rebind(conn, stores, app_database_url, st
         approve()
     with full_v1.store_transaction(conn, **scope):
         apply_thread_event(conn, request)
-        with pytest.raises(PermissionError):
+        with pytest.raises(PermissionError, match="proposal lease"):
             work_repository.check_work_fence(conn, tenant, work["id"])
     if stage == "confirmation":
-        with pytest.raises(PermissionError):
+        with pytest.raises(PermissionError, match="proposal lease"):
             approve()
         assert repo.list_tasks_for_work(tenant, work["id"]) == []
     else:

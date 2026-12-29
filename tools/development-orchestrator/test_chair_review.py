@@ -19,6 +19,123 @@ def _ago_iso(**delta) -> str:
 
 
 
+class ReviewedFailureDispatchTests(unittest.TestCase):
+    """以隔離管理交易、原生佇列和派工器驗證退修，不啟動實際 worker。"""
+
+    def setUp(self):
+        import watch_events
+        from adapters.base import DeliveryResult
+        from test_ai_status import ReviewedFailureResumeTests
+
+        case = self.case = ReviewedFailureResumeTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.resume()
+        self.config = case.config
+        self.config["agents"] = {
+            a.lower(): dict(id=a.lower(), display_name=a, provider=a.lower())
+            for a in (case.task["owner"], case.task["reviewer"], "Codex")
+        }
+        self.config["paths"]["github_bus_state"] = str(case.root / "bus.json")
+        self.state = {"workers": {}, "queue": {"events": {}}}
+        self.enterContext(mock.patch.object(watch_events, "render_wakeup_message", return_value="原分支續修"))
+        self.enterContext(mock.patch.object(watch_events, "selected_shared_files", return_value=[]))
+        self.enterContext(mock.patch.object(supervisor, "ensure_task_brief"))
+        self.workspace = self.enterContext(mock.patch.object(supervisor, "ensure_execution_workspace", return_value=(
+            case.root / "isolated", case.task["candidate_branch"], "dev", "existing_worktree")))
+        self.adapter = mock.Mock()
+        self.adapter.deliver.return_value = DeliveryResult(
+            ok=True, adapter="test_sink", mode="antigravity", target=case.task["owner"],
+            auto_delivered=True, manual_confirmation_required=False, run_id="owner-repair")
+        self.enterContext(mock.patch.object(supervisor, "build_adapter", return_value=self.adapter))
+
+    def tick(self):
+        import github_bus
+
+        with mock.patch.object(github_bus, "run_ai_status") as writer, mock.patch.object(github_bus, "run_gh") as gh:
+            github_bus.sync_github_bus(self.config, self.state)
+            self.assertIsNone(github_bus.load_bus_state(self.config)["last_error"])
+            writer.assert_not_called()
+            gh.assert_not_called()
+        supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={})
+        return supervisor.load_event_queue(self.config)
+
+    def test_one_owner_wake_across_sync_queue_replay_restart_and_note(self):
+        from control_plane.infra.queue_repo import enqueue_event
+
+        event, = self.tick()
+        self.assertEqual(self.tick(), [event])
+        self.assertEqual((event["target_display_name"], event["reason"]), ("Antigravity", "owned_in_progress_dispatch"))
+        self.assertEqual(event["metadata"]["task"]["execution_branch"], self.case.task["candidate_branch"])
+        supervisor.process_queue(self.config, self.state, {})
+        self.adapter.deliver.assert_called_once()
+        request = self.adapter.deliver.call_args.args[0]
+        self.assertEqual(request.metadata["dispatch_role"], "owner")
+        self.assertEqual(request.metadata["dispatch_candidate_sha"], self.case.task["candidate_sha"])
+        self.assertIn("PR_URL=" + self.case.task["pr_url"], request.message)
+        self.assertIn(event["metadata"]["task"]["candidate_ci_repair"]["failed_job"], request.message)
+        supervisor.save_runtime_state(self.config, self.state)
+        self.state = supervisor.load_runtime_state(self.config)
+        self.state["workers"].clear()
+        self.state["seen_event_keys"].clear()
+        self.state["queue"]["events"].clear()
+        enqueue_event(self.config, dict(event, event_id="replay"))
+        supervisor.process_queue(self.config, self.state, {})
+        self.adapter.deliver.assert_called_once()
+        board = json.loads(self.case.path.read_text())
+        board["tasks"][0].update(last_update=_ago_iso(), next="補充證據")
+        self.case.path.write_text(json.dumps(board))
+        self.assertEqual(len(self.tick()), 2)
+        self.assertFalse(supervisor.apply_chair_task_action(self.config, self.state, dict(
+            action="dispatch_now", task_id=event["task_id"], reason="重播"), {}))
+
+    def test_pause_and_other_lease_hold_delivery_and_branch_drift_cancels_queue(self):
+        task_id = self.case.task["id"]
+        self.state["dispatch_pauses"] = [{"task_id": task_id}]
+        self.assertFalse(self.tick())
+        self.state["dispatch_pauses"].clear()
+        self.state["workers"]["other"] = dict(task_id=task_id, status="running", agent_id="codex")
+        self.assertFalse(self.tick())
+        self.state["workers"].clear()
+        event, = self.tick()
+        self.workspace.return_value = (self.case.root, "dev", "dev", "fallback_canonical")
+        supervisor.process_queue(self.config, self.state, {})
+        self.adapter.deliver.assert_not_called()
+        self.assertFalse(self.state["ready_dispatcher"].get("candidate_repairs"))
+        task, = json.loads(self.case.path.read_text())["tasks"]
+        for key in ("candidate_sha", "candidate_generation", "candidate_branch", "execution_branch", "owner",
+                    "reviewer", "pr_url", "operator_pause", "external_gate", "merge_sha"):
+            with self.subTest(field=key):
+                changed = {**task, key: "changed"}
+                self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, event, {task_id: changed}))
+
+    def test_handoff_during_workspace_setup_suspends_delivery_without_receipt(self):
+        event, = self.tick()
+        def handoff(*args):
+            board = json.loads(self.case.path.read_text())
+            board["handoffs"].append(dict(task_id=event["task_id"], status="pending", to="Supervisor"))
+            self.case.path.write_text(json.dumps(board))
+            return self.workspace.return_value
+
+        self.workspace.side_effect = handoff
+        supervisor.process_queue(self.config, self.state, {})
+        self.workspace.assert_called_once()
+        self.adapter.deliver.assert_not_called()
+        self.assertFalse(self.state["ready_dispatcher"].get("candidate_repairs"))
+
+    def test_chair_cannot_create_helper_or_escalate_an_owner_repair(self):
+        self.case.seed(584)
+        action = dict(task_id=self.case.task["id"], reason="失敗退修", unblock_kind="manual_unblock")
+        self.assertEqual(supervisor.blocked_task_triage_action(self.case.board, self.case.task),
+                         ("wait_for_parent_resolution", None))
+        with (mock.patch.object(supervisor, "run_task_board_command") as writer,
+              mock.patch.object(supervisor, "escalate_governance_recursion_for_human") as escalate):
+            self.assertFalse(supervisor.create_chair_unblock_task(self.config, {}, action, {}))
+            self.assertFalse(supervisor.apply_chair_parent_resume_action(self.config, {}, action))
+        writer.assert_not_called()
+        escalate.assert_not_called()
+
+
 class ChairmanFlowTests(unittest.TestCase):
     def test_read_only_release_gate_never_creates_or_resumes_source_helper(self) -> None:
         parent = {
