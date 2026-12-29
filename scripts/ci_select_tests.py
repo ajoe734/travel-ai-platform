@@ -4,8 +4,9 @@
     python3 scripts/ci_select_tests.py --base <提交> [--head HEAD] [--parallel-selected] [--run [pytest 參數 ...]]
 
 標準輸出是 JSON：mode（selected 或 full）、逐項變更、pytest_args 與每個選中檔的理由。--run 另外執行
-pytest 並沿用它的退出碼，選案 JSON 改寫到標準錯誤，其後的參數原樣交給 pytest。mode 為 full 時執行的
-就是現行完整命令 `pytest tests --ignore=tests/db`。
+pytest 並沿用它的退出碼，選案 JSON 改寫到標準錯誤，其後的參數原樣交給 pytest。mode 為 full 時，
+測試範圍與 `make test` 的 pytest 步驟相同，包含 tests/ 以外的 GitHub bus 測試。
+逐檔選案也必跑 tests/full_v1/inventory/ 下的清冊驗收，和受影響的測試合併後只跑一次。
 --parallel-selected 只將已選出的測試檔交錯分給兩個 pytest 程序。兩組都等到結束，任一組失敗就傳回失敗碼。
 
 PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-depth: 2。差異直接比較兩個版本的檔案樹，
@@ -52,13 +53,15 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
-FULL_ARGS = ["tests", "--ignore=tests/db"]
+BUS_TEST = "tools/development-orchestrator/test_github_bus.py"
+FULL_ARGS = ["tests", BUS_TEST, "--ignore=tests/db"]
 SELF = "scripts/ci_select_tests.py"
 
 # 影響全部測試的檔案。conftest.py 與測試目錄的 __init__.py 會改變收集方式，另在 shared_reason 判斷。
 SHARED = {SELF, ".github/workflows/repository-validation.yml", "db/requirements.txt", ".gitignore", ".gitattributes",
+          "Makefile", "docs/architecture/oss-inventory/environment.lock",
           "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg", "setup.py"}
-# 非資料庫 pytest 不會執行的區域。仍先查引用，有測試讀取就選該測試，查不到才視為不影響。
+# 先查測試本身及其引用（含派工器模擬）。以下區域未被引用的其餘檔案不影響非資料庫測試。
 ISOLATED = ("docs/", "support/unblock/", "tools/development-orchestrator/", "tests/db/", "tests/full_v1_browser/",
             ".github/")
 
@@ -193,7 +196,9 @@ def parse_diff(raw):
 
 
 def is_test(path):
-    """與 pytest 預設 python_files 及 `tests --ignore=tests/db` 相同的收集範圍。"""
+    """與 FULL_ARGS 及 pytest 預設的測試檔命名規則使用相同收集範圍。"""
+    if path == BUS_TEST:
+        return True
     name = posixpath.basename(path)
     return (path.startswith("tests/") and not path.startswith("tests/db/")
             and (re.fullmatch(r"test_.*\.py|.*_test\.py", name) is not None))
@@ -207,7 +212,8 @@ def shared_reason(change):
         return "符號連結或子模組"
     if path in SHARED or name in ("conftest.py", "sitecustomize.py", "usercustomize.py") or path.endswith(".pth"):
         return "共用依賴"
-    if path.startswith("tests/") and not path.startswith("tests/db/") and name == "__init__.py":
+    if name == "__init__.py" and ((path.startswith("tests/") and not path.startswith("tests/db/"))
+                                  or posixpath.dirname(path) in ancestors(BUS_TEST)):
         return "測試目錄的 __init__.py 會改變收集方式"
     return None
 
@@ -2014,6 +2020,12 @@ def select(repo, changes):
             if change.path not in used and not isolated(change.path)]
     if not full and not selected:
         full = ["選不到任何測試"]
+    # 先判斷是否需要擴測，避免清冊必跑把空選案縮成只驗清冊。
+    if not full:
+        for test in repo.tests():
+            if test.startswith("tests/full_v1/inventory/"):
+                selected.setdefault(test, []).append("每次都選：Full V1 OSS 清冊驗收")
+        selected = dict(sorted(selected.items()))
     return full, selected
 
 

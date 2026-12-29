@@ -11,8 +11,10 @@ import pytest
 from scripts import ci_select_tests as ci
 
 WORKFLOW = ".github/workflows/repository-validation.yml"
+INVENTORY = "tests/full_v1/inventory/test_inventory.py"
+BUS = "tools/development-orchestrator/test_github_bus.py"
 FILES = {
-    WORKFLOW: "run: pytest tests --ignore=tests/db -v\n",
+    WORKFLOW: "run: make test\n",
     ".github/workflows/measure.yml": "name: measure\n",
     "AGENTS.md": "規則\n",
     "docs/guide.md": "說明\n",
@@ -35,6 +37,9 @@ FILES = {
     "clients/app.mjs": "import { label } from './label.mjs';\nexport default label;\n",
     "clients/label.mjs": "export const label = 'x';\n",
     "scripts/tool.py": "import json\nprint(json.dumps({}))\n",
+    "tools/development-orchestrator/common.py": "READY = True\n",
+    "tools/development-orchestrator/github_bus.py": "from common import READY\n",
+    BUS: "import github_bus\ndef test_ready(): assert github_bus.READY\n",
     "tools/development-orchestrator/run.py": "print('run')\n",
     "tests/helpers.py": "from services.orders.schema import ORDER\n",
     "tests/test_money.py": "from services.money import add\n\ndef test_add():\n    assert add(1, 2) == 3\n",
@@ -116,7 +121,7 @@ def repo(tmp_path):
 
 def assert_full(result, reason):
     assert result["mode"] == "full"
-    assert result["pytest_args"] == ["tests", "--ignore=tests/db"]
+    assert result["pytest_args"] == ["tests", BUS, "--ignore=tests/db"]
     assert result["tests"] == {}
     assert any(reason in item for item in result["full_reasons"]), result["full_reasons"]
 
@@ -138,6 +143,9 @@ def assert_full(result, reason):
     # 純工具
     ("scripts/tool.py", {"test_tool.py"}),
     ("tools/development-orchestrator/run.py", set()),
+    ("tools/development-orchestrator/github_bus.py", {"test_github_bus.py"}),
+    ("tools/development-orchestrator/common.py", {"test_github_bus.py"}),
+    (BUS, {"test_github_bus.py"}),
     # 文件：沒有測試讀取的不選，有讀取的照選
     ("docs/guide.md", set()),
     ("AGENTS.md", set()),
@@ -286,12 +294,15 @@ def test_new_file_that_shadows_an_import_selects_the_importer(repo):
     ("brand/new/thing.bin", "影響範圍不明"),
     ("tests/orphan_helper.py", "影響範圍不明"),
     ("db/requirements.txt", "共用依賴"),
+    ("Makefile", "共用依賴"),
+    ("docs/architecture/oss-inventory/environment.lock", "共用依賴"),
     (WORKFLOW, "共用依賴"),
     ("scripts/ci_select_tests.py", "共用依賴"),
     ("pyproject.toml", "共用依賴"),
     ("tests/conftest.py", "共用依賴"),
     ("tests/db/conftest.py", "共用依賴"),
     ("tests/unit/__init__.py", "收集方式"),
+    ("tools/development-orchestrator/__init__.py", "收集方式"),
 ])
 def test_unknown_path_and_shared_dependency_run_everything(repo, path, reason):
     repo.edit(path, "tests/test_money.py")
@@ -1240,7 +1251,9 @@ def test_reviewed_file_is_trusted_only_while_its_content_is_the_same(repo, monke
             "    subprocess.run(['git', '-C', config.folder, 'ls-files'])\n")
     repo.write("tests/conftest.py", text)
     repo.base = repo.commit()
-    everyone = {Path(path).name for path in ci.Repository(repo.root).tests()} - {Path(ALWAYS).name}
+    # tests/conftest.py 不會傳給 tools/ 下獨立收集的派工測試。
+    everyone = {Path(path).name for path in ci.Repository(repo.root).tests()
+                if path.startswith("tests/") and path != ALWAYS}
     assert repo.chosen("docs/收據.md") == everyone
     monkeypatch.setitem(ci.TEMPORARY_ONLY, "tests/conftest.py", ci.Repository(repo.root).digest("tests/conftest.py"))
     assert repo.chosen("docs/收據.md") == {"test_receipt.py"}
@@ -1394,8 +1407,11 @@ def test_empty_difference_runs_everything(repo):
     assert_full(repo.plan(), "差異是空的")
 
 
-def test_nothing_selected_runs_everything(repo):
+@pytest.mark.parametrize("with_inventory", [False, True])
+def test_nothing_selected_runs_everything(repo, with_inventory):
     repo.git("rm", "-q", ALWAYS)
+    if with_inventory:
+        repo.write(INVENTORY, "def test_inventory(): pass\n")
     repo.base = repo.commit()
     repo.edit("docs/guide.md")
     assert_full(repo.plan(), "選不到任何測試")
@@ -1536,11 +1552,29 @@ def test_parallel_selected_keeps_unknown_scope_in_one_full_run(repo):
 
 
 def test_run_falls_back_to_the_full_command(repo):
+    repo.write(INVENTORY, "def test_inventory(): pass\n")
+    repo.base = repo.commit()
     repo.edit("services/unused.py")
     result = run_cli(repo, "--run", "--collect-only", "-q")
     assert result.returncode == 0, result.stdout + result.stderr
-    collected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
-    assert collected == {path for path in FILES if ci.is_test(path)}
+    collected = [line.split("::")[0] for line in result.stdout.splitlines() if "::" in line]
+    assert set(collected) == {path for path in FILES if ci.is_test(path)} | {INVENTORY}
+    assert collected.count(INVENTORY) == collected.count(BUS) == 1
+
+
+@pytest.mark.parametrize("changed", ["docs/guide.md", INVENTORY])
+def test_fast_run_requires_inventory_once_even_without_dynamic_references(repo, changed):
+    """清冊沒有列舉目錄時也必跑。直接修改它時不能重複傳給 pytest。"""
+    repo.write(INVENTORY, "def test_inventory(): assert False\n")
+    repo.base = repo.commit()
+    repo.edit(changed)
+    result = run_cli(repo, "--parallel-selected", "--run", "-v", "-p", "no:cacheprovider")
+    assert result.returncode == 1, result.stdout + result.stderr
+    plan = json.loads(result.stderr)
+    assert plan["mode"] == "selected"
+    assert plan["pytest_args"] == sorted([INVENTORY, ALWAYS])
+    assert any("清冊驗收" in reason for reason in plan["tests"][INVENTORY])
+    assert result.stdout.count(f"{INVENTORY}::test_inventory FAILED") == 1
 
 
 # 收集期間記錄每次 import 與開檔，連同當時堆疊上的庫內檔案。放在獨立程序，不影響本次測試。
@@ -1611,6 +1645,7 @@ def test_candidates_match_the_current_collection(current, collection):
     """候選檔與現行完整命令實際收集到的檔案必須相同，否則新增測試會漏選。"""
     files, _ = collection
     assert set(current.tests()) == files & current.known
+    assert {BUS, INVENTORY} <= files
     assert len(files) > 200
 
 
@@ -1644,6 +1679,8 @@ def test_static_references_cover_what_the_current_collection_used(current, colle
      "tests/test_travel_voice_quote_evidence.py", False),
     ("tests/fixtures/ragflow_live/judge-cases.json", "tests/test_evidence_judge_measurement.py", "tests/full_v1/billing/", False),
     ("tools/development-orchestrator/common.py", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py", True),
+    ("tools/development-orchestrator/github_bus.py", BUS, "tests/voice_evidence_test.py", True),
+    ("tools/development-orchestrator/common.py", BUS, "tests/voice_evidence_test.py", True),
     ("AGENTS.md", "tests/eng09_scripts_test.py", "tests/voice_evidence_test.py", True),
 ])
 def test_selection_on_the_current_repository(current, changed, included, contrasted, contrasted_selected):

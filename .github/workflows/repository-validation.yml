@@ -103,9 +103,7 @@ jobs:
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           .venv/bin/pip install -r db/requirements.txt
       - name: Full V1 OSS inventory gate
-        run: |
-          python3 scripts/full_v1_inventory.py
-          python3 -m unittest discover -s tests/full_v1/inventory -v
+        run: python3 scripts/full_v1_inventory.py
       - name: ENG-09 secret hygiene
         run: |
           python3 scripts/eng09_preflight.py --env-file .env.example --example
@@ -125,9 +123,7 @@ jobs:
           node tests/workbench_frontend_test.cjs
       - name: Full unit regression
         if: &full github.event_name == 'push' || (github.event.action == 'labeled' && github.event.label.name == 'ci-full')
-        run: |
-          python3 -m pytest tests --ignore=tests/db -v
-          node tests/workbench_frontend_test.cjs
+        run: make test
 
   db-migration-lifecycle:
     if: *full

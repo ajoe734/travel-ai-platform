@@ -35,7 +35,7 @@ def test_repository_validation_keeps_fast_and_full_paths_distinct():
     assert "git diff --check HEAD^1 HEAD" in validation
     assert "python3 -m py_compile --" in validation
     assert "python3 scripts/ci_select_tests.py --base HEAD^1 --parallel-selected --run -v" in validation
-    assert "python3 -m pytest tests --ignore=tests/db -v" in validation
+    assert "run: make test" in validation
     assert "db-migration-lifecycle:\n    if: *full" in validation
     assert "db-repository-tests:\n    if: *full" in validation
     assert "workbench-browser:\n    if: &full" in browser
