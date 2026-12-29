@@ -5,11 +5,12 @@ from uuid import uuid4
 
 import pytest
 
-from db.repository import case_repository, db, voice_repository
+from db.repository import case_repository, db, execution_repository, voice_repository
 from services.voice.continuation import continuation
 from services.voice.errors import VoiceSessionNotFound, VoiceStateConflict
 from services.voice.media import MediaPolicy
 from services.voice.service import VoiceService
+from tests.db.full_v1_voice.test_booking_confirmation import phone_booking
 from tests.db.full_v1_voice.test_case_wide_correction import queue, state
 from tests.db.full_v1_voice.test_resume_playback_fence import disconnect
 from tests.db.full_v1_voice.test_voice_event_ordering import call
@@ -68,6 +69,61 @@ def test_missing_case_rolls_back_command_and_allows_retry(conn, tenant_a, tenant
             lookup.assert_called_once_with(tenant_a, case["id"], scope["session_id"])
         assert state(conn, playback) == ("QUEUED" if reason == "DISCONNECTED" else "INTERRUPTED")
         assert voice_repository.resume_count(conn, **scope) == int(reason == "RESUMED")
+
+
+def test_replayed_commands_only_reconcile_the_original_booking(conn, tenant_a, call, phone_booking, monkeypatch):
+    _, scope, case = call
+    voice, _, _, provider, _, _, fulfillment, dispatch = phone_booking
+    create = Mock(wraps=provider.create_booking)
+    lookup = Mock(wraps=provider.lookup_booking)
+    monkeypatch.setattr(provider, "create_booking", create)
+    monkeypatch.setattr(provider, "lookup_booking", lookup)
+    sent = fulfillment.dispatch_booking(conn, **dispatch, simulate_timeout=True)
+    assert sent["outcome"] == "UNKNOWN"
+    key = sent["task"]["business_key"]
+    correction = dict(**scope, expected_demand_revision=1, expected_resume_count=0)
+    with db.tenant_transaction(conn, tenant_a):
+        assert voice.interrupt_for_correction(conn, **correction) == 2
+    with db.tenant_transaction(conn, tenant_a):
+        with pytest.raises(VoiceStateConflict, match="stale demand"):
+            voice.interrupt_for_correction(conn, **correction)
+        disconnected = voice.disconnect_session(conn, **scope)["continuation"]
+        challenge = voice.issue_resume_challenge(conn, **scope, proof="otp", expires_at="infinity")
+        resume = dict(**scope, challenge_id=challenge, proof="otp")
+    with db.tenant_transaction(conn, tenant_a):
+        with pytest.raises(VoiceStateConflict):
+            voice.disconnect_session(conn, **scope)
+        resumed = voice.resume_session(conn, **resume)
+        assert resumed["status"] == "ACTIVE"
+        assert resumed["continuation"] == dict(disconnected, reason="RESUMED")
+
+    with db.tenant_transaction(conn, tenant_a):
+        assert voice.resume_session(conn, **resume) is None
+        assert voice_repository.resume_count(conn, **scope) == 1
+        events = conn.execute(
+            """SELECT resource_revision, payload FROM outbox_event
+               WHERE tenant_id=%s AND correlation_id=%s AND event_type='VoiceContinuationRequested'
+               ORDER BY payload->>'reason'""", (tenant_a, scope["session_id"]),
+        ).fetchall()
+        assert events == [(2, dict(disconnected, reason="CORRECTED")), (2, disconnected)]
+        assert dict(reason="DISCONNECTED", case_id=case["id"], session_id=scope["session_id"],
+                    demand_revision=2, owner_revision=case["owner_revision"],
+                    responsible=case["current_owner"], next_step=case["next_step"]).items() <= disconnected.items()
+        action, = disconnected["actions"]
+        assert dict(task_id=dispatch["task_id"], business_key=key, status="UNKNOWN",
+                    dispatched=True, next_step="RECONCILE").items() <= action.items()
+
+    lookup.assert_not_called()
+    assert fulfillment.reconcile_booking(conn, **dispatch)["outcome"] == "SUCCEEDED"
+    assert fulfillment.reconcile_booking(conn, **dispatch)["outcome"] == "ALREADY_TERMINAL_NO_OP"
+    create.assert_called_once()
+    assert create.call_args.args[:2] == (tenant_a, key)
+    lookup.assert_called_once_with(tenant_a, key)
+    with db.tenant_transaction(conn, tenant_a):
+        task, = voice_repository.case_actions(conn, tenant_id=tenant_a, case_id=case["id"])
+        assert (task["task_id"], task["business_key"], task["status"]) == (dispatch["task_id"], key, "DONE")
+        attempts = execution_repository.list_attempts_for_task(conn, tenant_id=tenant_a, task_id=task["task_id"])
+        assert [a["attempt_kind"] for a in attempts] == ["DISPATCH", "RECONCILE"]
 
 
 def test_unused_challenge_from_previous_disconnect(conn, tenant_a, call):

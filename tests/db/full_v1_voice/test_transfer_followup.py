@@ -1,7 +1,9 @@
 """以正式租戶交易驗證轉接失敗接續。"""
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from threading import Barrier
+from unittest.mock import Mock, call
 from uuid import uuid4
 
 import pytest
@@ -135,3 +137,36 @@ def test_failed_lookup_rolls_back_transition_and_retry_does_not_use_ringing_ref(
         assert voice_repository.get_transfer_followup(conn, **key) is None
         assert voice.apply_transfer_result(conn, **key, status="FAILED")["provider_result_ref"] is None
         assert voice_repository.get_transfer_followup(conn, **key)["provider_result_ref"] is None
+
+
+def test_pending_transfer_rechecks_contact_scope_on_resume_and_failure(conn, tenant_a, tenant_b, active):
+    _, scope, case = active
+    grant = ContactGrant(**scope, case_id=case["id"], channel="CALLBACK", contact_ref="contact-1",
+                         grant_ref="permission-1", expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+    # 斷線時可回撥，恢復時只剩別店的授權，轉接失敗時原店已改授權為訊息。
+    lookup = Mock(side_effect=[grant, replace(grant, tenant_id=tenant_b),
+                               replace(grant, channel="MESSAGE", grant_ref="permission-2")])
+    voice = VoiceService(transfer_destinations={"desk"}, contact_grant_lookup=lookup)
+    with db.tenant_transaction(conn, tenant_a):
+        transfer = voice.request_transfer(conn, **scope, destination_ref="desk")
+        key = dict(tenant_id=tenant_a, transfer_id=transfer)
+        disconnected = voice.disconnect_session(conn, **scope)["continuation"]
+        assert disconnected["reply_plan"] == dict(mode="CALLBACK", contact_ref=grant.contact_ref,
+                                                   grant_ref=grant.grant_ref, expires_at=grant.expires_at.isoformat())
+        challenge = voice.issue_resume_challenge(conn, **scope, proof="otp", expires_at="infinity")
+        resume = dict(**scope, challenge_id=challenge, proof="otp")
+    with db.tenant_transaction(conn, tenant_a):
+        resumed = voice.resume_session(conn, **resume)
+        assert resumed["status"] == "TRANSFERRING"
+        assert resumed["continuation"] == dict(disconnected, reason="RESUMED", reply_plan={"mode": "IN_SESSION_ONLY"})
+        assert voice.resume_session(conn, **resume) is None
+        assert voice_repository.get_transfer_followup(conn, **key) is None
+        receipt = dict(status="FAILED", provider_result_ref="failed-1")
+        assert voice.apply_transfer_result(conn, **key, **receipt) == receipt
+    with db.tenant_transaction(conn, tenant_a):
+        assert voice.apply_transfer_result(conn, **key, **receipt) == receipt
+        saved = voice_repository.get_transfer_followup(conn, **key)
+        assert saved["reply_plan"] == dict(disconnected["reply_plan"], mode="MESSAGE", grant_ref="permission-2")
+        assert saved["responsible"] == case["current_owner"]
+        assert not conn.execute("SELECT 1 FROM outbox_event WHERE tenant_id=%s", (tenant_a,)).fetchone()
+    assert lookup.call_args_list == [call(tenant_a, case["id"], scope["session_id"])] * 3
