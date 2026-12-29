@@ -55,13 +55,16 @@ def external_imports(source, importer, tracked):
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and not node.level:
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             modules.add(node.module)
 
     external = set()
     for name in modules:
         top = name.partition(".")[0]
         target = Path(*name.split("."))
+        if top == "tests" and (not importer.parts or importer.parts[0] != "tests"):
+            external.add(top)
+            continue
         if top in sys.stdlib_module_names or target in tracked or importer.parent / target in tracked:
             continue
         external.add(top)

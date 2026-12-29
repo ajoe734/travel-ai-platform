@@ -45,6 +45,26 @@ def check():
         with self.assertRaises(ValueError):
             pins("new-package>=1")
 
+    def test_production_cannot_import_tests_package_while_tests_can(self):
+        tracked = inventory.tracked_modules([
+            Path("services/authorization/repository.py"),
+            Path("tests/full_v1/authorization/memory.py"),
+        ])
+        explicit = "from tests.full_v1.authorization.memory import InMemoryAuthorizationRepository\n"
+        implicit = "from full_v1.authorization.memory import InMemoryAuthorizationRepository\n"
+        self.assertEqual(
+            external_imports(explicit, Path("services/authorization/repository.py"), tracked),
+            {"tests"},
+        )
+        self.assertEqual(
+            external_imports(implicit, Path("services/authorization/repository.py"), tracked),
+            {"full_v1"},
+        )
+        self.assertEqual(
+            external_imports(explicit, Path("tests/authorization_service_test.py"), tracked),
+            set(),
+        )
+
 
 @unittest.skipUnless(shutil.which("git"), "Git is required for the tracked-source fixture")
 class RepositoryInventoryGateTest(unittest.TestCase):
@@ -143,17 +163,32 @@ class RepositoryInventoryGateTest(unittest.TestCase):
         self.assertIn("['services', 'specs']", result.stderr)
 
     def test_no_implicit_test_directory_in_production_imports(self):
-        source = "from full_v1.authorization.memory import InMemoryAuthorizationRepository\n"
-        self.track("services/authorization/repository.py", source)
-        self.assertIn("full_v1", self.run_inventory().stderr)
+        implicit = "from full_v1.authorization.memory import InMemoryAuthorizationRepository\n"
+        explicit = "from tests.full_v1.authorization.memory import InMemoryAuthorizationRepository\n"
+        self.track("services/authorization/repository.py", implicit)
+        result = self.run_inventory()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("full_v1", result.stderr)
         self.track("tests/full_v1/authorization/memory.py")
-        self.assertIn("full_v1", self.run_inventory().stderr)
+        result = self.run_inventory()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("full_v1", result.stderr)
+        self.track("services/authorization/repository.py", explicit)
+        result = self.run_inventory()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tests", result.stderr)
         self.track("services/authorization/repository.py", "")
-        self.track("tests/use_memory.py", source.replace("from full_v1", "from tests.full_v1"))
+        self.track("tests/use_memory.py", explicit)
         result = self.run_inventory()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.source.write_text(source)
-        self.assertIn("full_v1", self.run_inventory().stderr)
+        self.source.write_text(implicit)
+        result = self.run_inventory()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("full_v1", result.stderr)
+        self.source.write_text(explicit)
+        result = self.run_inventory()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tests", result.stderr)
 
     def test_measurement_sdk_is_scoped_to_its_importer_and_pin(self):
         importer = "scripts/evidence_judge_measurement.py"
