@@ -31,7 +31,7 @@
 // 失敗或未查核到時完全不影響既有流程，繼續交由 interaction.mjs 既有的弱證據查核與人工
 // 確認收尾，不是取代、是補一條更快、更可信的確認管道。
 import { application, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
-import { canMarkNotification, identifier, reportReference, scheduleCommands, validate } from './forms.mjs';
+import { canMarkNotification, identifier, reportReference, scheduleCommands, text, validate } from './forms.mjs';
 import { Interaction } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -329,7 +329,8 @@ function renderThread(state, lastTransferReceipt, pendingConfirmation, continuat
         ${button('claim', 'claim-btn', '接手（claim）')}
         ${activeWork ? `
           <label for="take-over-reason">接手後併入既有 Work（work.take-over）的原因</label>
-          <input id="take-over-reason" value="inbox">` : ''}
+          <input id="take-over-reason" value="inbox" required aria-describedby="claim-error">
+          <span id="claim-error" role="alert"></span>` : ''}
       </div>
       <div class="row">
         ${button('release', 'release-btn', '交還（release）')}
@@ -1445,9 +1446,10 @@ export function mount(doc, fetchSession) {
       const [action, body] = continuation.act === 'claim' ?
         ['take-over', { case_id: continuation.caseId, reason: continuation.reason, expected_lease }] :
         ['return-to-ai', { case_id: continuation.caseId, ai_proposal: continuation.proposal, expected_lease }];
-      // 送出前先當成結果不明，途中離開這個畫面也不會忘記要查核。讀取失敗而沒有送出時不算。
-      if (ui.state.actions.includes(action)) continuation.unknown = true;
-      await ui.submit(ui.state.token, action, body);
+      const request = ui.submit(ui.state.token, action, body);
+      // submit 通過欄位與權限驗證才會建立待查鍵。
+      if (ui.state.phase === 'SUBMITTING' && ui.state.pending?.action === action) continuation.unknown = true;
+      await request;
       if (generation !== sessionGeneration || !onWork(continuation)) return;
       if (ui.state.phase === 'RECEIVED') { await settleWork(continuation); return; }
       // 未成功時刻意不清 pendingWorkContinuation：人工填寫的接手原因／交還摘要／未完事項與「還欠
@@ -1939,6 +1941,10 @@ export function mount(doc, fetchSession) {
       const { owner_epoch: expected_epoch, handoff_attempt: attempt } = ownership;
       const submitted = act === 'claim' ? { 'take-over-reason': field('take-over-reason')?.value } :
         { 'return-summary': field('return-summary')?.value, 'return-unresolved': field('return-unresolved')?.value };
+      if (work && act === 'claim' && !text(submitted['take-over-reason'])) {
+        field('claim-error').textContent = '請填寫接手原因。';
+        return field('take-over-reason').focus();
+      }
       const details = act === 'claim' ? { reason: submitted['take-over-reason'] } :
         { priorOwnerId: ownership.owner?.id, proposal: { summary: submitted['return-summary'],
           unresolved: (submitted['return-unresolved'] || '').split('\n').map(s => s.trim()).filter(Boolean) } };
@@ -2031,6 +2037,7 @@ export function mount(doc, fetchSession) {
   }
 
   doc.addEventListener('input', e => {
+    if (e.target.id === 'take-over-reason' && text(e.target.value)) field('claim-error').textContent = '';
     if (e.target.id === 'work-asset-ref') field('work-rights-confirmed').checked = false;
     if (e.target.id?.startsWith('proposal-') && ui.state.route?.draftId === PROPOSAL_DRAFT && ui.state.actions.includes('propose')) {
       const previous = ui.draft('propose')?.case;

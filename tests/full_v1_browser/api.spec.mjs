@@ -418,6 +418,12 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
   expect(facts).toMatchObject({ leases: waiting, case: ['AI_AGENT', host.ai, 0], ownership: [], work_events: [],
     replies: [], reply_outbox: [], queued: [], transfers: [] });
 
+  await page.fill('#take-over-reason', '   ');
+  await page.locator('#claim-btn').press('Enter');
+  await expect(page.locator('#claim-error')).toContainText('請填寫接手原因');
+  await expect(page.locator('#take-over-reason')).toBeFocused();
+  expect(posts()).toHaveLength(0);
+  await unchanged(host, facts, '接手原因空白');
   await page.fill('#take-over-reason', '旅客要求改期');
   await page.click('#claim-btn');
   await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
