@@ -7,7 +7,6 @@ import json
 import pytest
 
 from services.conversations import delivery
-
 from services.conversations.durable import (
     IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
     queue_customer_reply, read_handoff_state, read_order_terms, resume_after_return, revoke_identity,
@@ -232,7 +231,7 @@ def test_reply_intent_binds_resolved_subject_and_conversation(monkeypatch, misma
         assert events[0]["payload"]["text"] == text
 
 
-def _reply_history(monkeypatch, stage):
+def _reply_history(monkeypatch, stage, *, orphan=False):
     """只替換 outbox 讀取、交易與供應商，從正式入口重播單一 attempt。"""
     from tests.full_v1.authorization.test_identity_link import NOW, TENANT, binding, ref
 
@@ -255,12 +254,12 @@ def _reply_history(monkeypatch, stage):
         if "Conversation.DeliveryAttemptReconciled" in sql:
             if stage != "Reconciled":
                 return _Result()
-            return _Result((json.dumps(reconciled),))
+            return _Result((json.dumps(reconciled), request["attempt_id"], request["correlation_id"]))
         if "Conversation.DeliveryAttemptStarted" in sql:
             assert args == (TENANT, request["attempt_id"])
             return _Result((started,)) if stage == "Started" else _Result()
         assert "WHERE tenant_id=%s AND id=%s" in sql and args == (TENANT, request["attempt_id"])
-        if stage == "Started":
+        if stage == "Started" or orphan:
             return _Result()
         return _Result(("CustomerReplyDelivery", request["reply_event_id"],
                         "Conversation.DeliveryAttemptRecorded", recorded))
@@ -348,5 +347,12 @@ def test_reply_replay_rejects_evidence_from_wrong_stage_or_attempt(monkeypatch, 
     replay, prior, _, calls = _reply_history(monkeypatch, stage)
     prior.update(change)
     with pytest.raises(ValueError, match="receipt|conflict"):
+        replay()
+    assert calls == []
+
+
+def test_reconciliation_without_original_attempt_cannot_authorize_a_new_dispatch(monkeypatch):
+    replay, _, _, calls = _reply_history(monkeypatch, "Reconciled", orphan=True)
+    with pytest.raises(ValueError, match="no matching attempt"):
         replay()
     assert calls == []
