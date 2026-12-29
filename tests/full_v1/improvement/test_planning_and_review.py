@@ -1,7 +1,10 @@
 """Unit tests for four-axis overview, option comparison and effect review (UI-13..15)."""
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from itertools import permutations
 
 import pytest
+
+from services.authorization.temporal import parse_timestamp
 
 from services.insights.currency import FxRate
 from services.insights.improvement_metrics import Case, Order, Source, Work, calculate_observations
@@ -360,3 +363,283 @@ def test_effect_review_marks_extended_period_not_comparable_without_delta():
     assert comparison["delta"] is None and comparison["count_delta"] is None
     assert comparison["comparable"] is False
     assert "period_length_changed" in comparison["caveats"]
+
+
+def _review_with_timestamps(
+    *,
+    work_status: str = "COMPLETED",
+    verified_times=(),
+    completed_at=None,
+    publications=(),
+    obs=None,
+):
+    proposal = {"id": "p1", "revision": 1, "status": "APPROVED"}
+    work = {"id": "w1", "status": work_status, "revision": 1}
+    if completed_at is not None:
+        work["completion_record"] = {"completed_at": completed_at}
+    evidence = [
+        {
+            "id": f"e{i}",
+            "evidence_type": "LIVE_VERIFIED",
+            "external_ref": f"ext-{i}",
+            "verified_at": ts,
+        }
+        for i, ts in enumerate(verified_times)
+    ]
+    return build_effect_review(
+        proposal=proposal,
+        work=work,
+        tasks=[],
+        evidence=evidence,
+        publications=list(publications),
+        decisions=[],
+        authorizations=[],
+        observation_view=obs,
+    )
+
+
+def _live_pubs(observed_times):
+    return [
+        {
+            "id": f"pub{i}",
+            "channel": f"CH{i}",
+            "status": "LIVE",
+            "desired_version": 1,
+            "observed_version": 1,
+            "observed_at": ts,
+        }
+        for i, ts in enumerate(observed_times)
+    ]
+
+
+@pytest.mark.parametrize("source", ["verified_at", "live_observed_at"])
+@pytest.mark.parametrize(
+    "pair,expected,expected_utc",
+    [
+        (
+            ("2026-01-02T00:10:00+08:00", "2026-01-01T18:00:00Z"),
+            "2026-01-02T00:10:00+08:00",
+            "2026-01-01T16:10:00Z",
+        ),
+        (
+            ("2025-12-31T23:30:00-05:00", "2026-01-01T03:00:00Z"),
+            "2026-01-01T03:00:00Z",
+            "2026-01-01T03:00:00Z",
+        ),
+    ],
+)
+def test_effect_review_selects_earliest_instant_across_timezones_and_orders(
+    source, pair, expected, expected_utc,
+):
+    for ordered in (pair, pair[::-1]):
+        if source == "verified_at":
+            review = _review_with_timestamps(verified_times=ordered)
+        else:
+            review = _review_with_timestamps(publications=_live_pubs(ordered))
+        effective_at = review["execution"]["effective_at"]
+        assert effective_at == expected
+        assert parse_timestamp(effective_at) == parse_timestamp(expected_utc)
+
+
+@pytest.mark.parametrize("source", ["verified_at", "live_observed_at"])
+def test_effect_review_effective_at_handles_datetime_equivalent_offsets_and_subsecond_precision(
+    source,
+):
+    def run(values):
+        if source == "verified_at":
+            return _review_with_timestamps(verified_times=values)["execution"]["effective_at"]
+        return _review_with_timestamps(publications=_live_pubs(values))["execution"]["effective_at"]
+
+    tz_plus_8 = timezone(timedelta(hours=8))
+    dt_taipei = datetime(2026, 1, 2, 0, 10, tzinfo=tz_plus_8)
+    for ordered in (
+        (dt_taipei, "2026-01-01T18:00:00Z"),
+        ("2026-01-01T18:00:00Z", dt_taipei),
+    ):
+        assert run(ordered) == "2026-01-02T00:10:00+08:00"
+        assert parse_timestamp(run(ordered)) == parse_timestamp("2026-01-01T16:10:00Z")
+
+    equivalent_values = (
+        "2026-01-02T00:10:00+08:00",
+        "2026-01-01T16:10:00Z",
+        "2026-01-01T16:10:00+00:00",
+        "2026-01-01T11:10:00-05:00",
+        "2026-01-01T16:10:00.000Z",
+        datetime(2026, 1, 1, 16, 10, tzinfo=timezone.utc),
+    )
+    all_eq_results = {run(ordered) for ordered in permutations(equivalent_values[:4])}
+    assert len(all_eq_results) == 1
+    assert parse_timestamp(next(iter(all_eq_results))) == parse_timestamp("2026-01-01T16:10:00Z")
+
+    pair_eq_results = {run(ordered) for ordered in permutations(equivalent_values)}
+    assert len(pair_eq_results) == 1
+    assert parse_timestamp(next(iter(pair_eq_results))) == parse_timestamp("2026-01-01T16:10:00Z")
+
+    subsecond_cases = (
+        (("2026-01-01T16:10:00.500Z", "2026-01-01T16:10:00Z"), "2026-01-01T16:10:00Z"),
+        (("2026-01-01T16:10:00.1Z", "2026-01-01T16:10:00.050Z"), "2026-01-01T16:10:00.050Z"),
+        (
+            ("2026-01-02T00:10:00.000001+08:00", "2026-01-01T16:10:00.000002Z"),
+            "2026-01-02T00:10:00.000001+08:00",
+        ),
+    )
+    for pair, expected in subsecond_cases:
+        assert run(pair) == expected
+        assert run(pair[::-1]) == expected
+
+    eq_sub_a = run(("2026-01-01T16:10:00.000Z", "2026-01-01T16:10:00Z"))
+    eq_sub_b = run(("2026-01-01T16:10:00Z", "2026-01-01T16:10:00.000Z"))
+    assert eq_sub_a == eq_sub_b
+    assert parse_timestamp(eq_sub_a) == parse_timestamp("2026-01-01T16:10:00Z")
+
+
+def test_effect_review_effective_at_preserves_priority_fallbacks_and_summary_states():
+    earlier_completed = "2026-01-01T12:00:00Z"
+    earlier_live = "2026-01-01T10:00:00Z"
+    non_live = [
+        {"id": "p1", "channel": "WEB", "status": "PENDING", "desired_version": 1, "observed_version": None, "observed_at": "2026-01-01T08:00:00Z"},
+        {"id": "p2", "channel": "APP", "status": "FAILED", "desired_version": 1, "observed_version": None, "observed_at": "2026-01-01T07:00:00Z"},
+        {"id": "p3", "channel": "LINE", "status": "DRAFT", "desired_version": 1, "observed_version": None, "observed_at": "2026-01-01T06:00:00Z"},
+    ]
+
+    # Priority 1: verified_at wins even when completion_record.completed_at and LIVE observed_at are earlier
+    verified_wins = _review_with_timestamps(
+        verified_times=("2026-01-02T00:10:00+08:00", "2026-01-01T18:00:00Z"),
+        completed_at=earlier_completed,
+        publications=_live_pubs((earlier_live,)) + non_live,
+    )
+    assert verified_wins["execution"]["effective_at"] == "2026-01-02T00:10:00+08:00"
+
+    # Priority 2: completion_record.completed_at fallback (str and datetime) beats earlier LIVE observed_at
+    completed_str = _review_with_timestamps(
+        verified_times=(None,),
+        completed_at=earlier_completed,
+        publications=_live_pubs((earlier_live,)) + non_live,
+    )
+    assert completed_str["execution"]["effective_at"] == earlier_completed
+
+    completed_dt = datetime(2026, 1, 1, 20, 0, tzinfo=timezone(timedelta(hours=8)))
+    completed_fallback_dt = _review_with_timestamps(
+        verified_times=(),
+        completed_at=completed_dt,
+        publications=_live_pubs((earlier_live,)),
+    )
+    assert completed_fallback_dt["execution"]["effective_at"] == "2026-01-01T20:00:00+08:00"
+
+    # Priority 3: earliest LIVE observed_at when no verified_at and no completed_at; ignore earlier non-LIVE
+    live_fallback = _review_with_timestamps(
+        verified_times=(None,),
+        completed_at=None,
+        publications=non_live + _live_pubs(("2026-01-01T18:00:00Z", "2026-01-02T00:10:00+08:00")),
+    )
+    assert live_fallback["execution"]["effective_at"] == "2026-01-02T00:10:00+08:00"
+
+    # Unexecuted RUNNING without LIVE never produces effective_at or fake effect even with RECORDED obs
+    recorded_clean = {"state": "RECORDED", "results": _pair_results(3, 5)}
+    running_no_live = _review_with_timestamps(
+        work_status="RUNNING",
+        verified_times=("2026-01-01T16:10:00Z",),
+        completed_at=earlier_completed,
+        publications=non_live,
+        obs=recorded_clean,
+    )
+    assert running_no_live["execution"]["effective_at"] is None
+    assert running_no_live["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
+    assert running_no_live["causality"] == "not_established"
+    assert running_no_live["attribution_limit"] == ATTRIBUTION_LIMIT
+
+    # COMPLETED with empty/missing timestamp sources never produces effective_at or fake effect
+    for pubs in ((), non_live, _live_pubs((None,))):
+        empty_review = _review_with_timestamps(
+            work_status="COMPLETED",
+            verified_times=(),
+            completed_at=None,
+            publications=pubs,
+            obs=recorded_clean,
+        )
+        assert empty_review["execution"]["effective_at"] is None
+        assert empty_review["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
+
+    # Partial execution via PARTIAL status
+    partial_work = _review_with_timestamps(
+        work_status="PARTIAL",
+        verified_times=("2026-01-02T00:10:00+08:00", "2026-01-01T18:00:00Z"),
+        obs=recorded_clean,
+    )
+    assert partial_work["execution"]["effective_at"] == "2026-01-02T00:10:00+08:00"
+    assert partial_work["execution"]["partial_execution"] is True
+    assert partial_work["summary_state"] == "OBSERVED_WITH_CONFOUNDERS"
+    assert "partial_execution" in partial_work["observation"]["comparisons"][0]["caveats"]
+    assert partial_work["causality"] == "not_established"
+    assert partial_work["attribution_limit"] == ATTRIBUTION_LIMIT
+
+    # Partial execution via RUNNING with one LIVE + one PENDING publication
+    running_partial = _review_with_timestamps(
+        work_status="RUNNING",
+        publications=_live_pubs(("2026-01-02T00:10:00+08:00", "2026-01-01T18:00:00Z")) + non_live[:1],
+        obs=recorded_clean,
+    )
+    assert running_partial["execution"]["effective_at"] == "2026-01-02T00:10:00+08:00"
+    assert running_partial["execution"]["partial_execution"] is True
+    assert running_partial["summary_state"] == "OBSERVED_WITH_CONFOUNDERS"
+    assert "partial_execution" in running_partial["observation"]["comparisons"][0]["caveats"]
+
+    # Insufficient sample stays OBSERVED_NOT_COMPARABLE
+    insufficient = _review_with_timestamps(
+        verified_times=("2026-01-02T00:10:00+08:00", "2026-01-01T18:00:00Z"),
+        obs={"state": "RECORDED", "results": _pair_results(3, 7, insufficient=True)},
+    )
+    assert insufficient["execution"]["effective_at"] == "2026-01-02T00:10:00+08:00"
+    assert insufficient["summary_state"] == "OBSERVED_NOT_COMPARABLE"
+    assert insufficient["observation"]["comparisons"][0]["comparable"] is False
+    assert "insufficient_sample" in insufficient["observation"]["comparisons"][0]["caveats"]
+    assert insufficient["causality"] == "not_established"
+    assert insufficient["attribution_limit"] == ATTRIBUTION_LIMIT
+
+    # Clean COMPLETED with cross-timezone timestamps
+    clean = _review_with_timestamps(
+        verified_times=("2026-01-02T00:10:00+08:00", "2026-01-01T18:00:00Z"),
+        publications=_live_pubs(("2026-01-01T19:00:00Z",)),
+        obs=recorded_clean,
+    )
+    assert clean["execution"]["effective_at"] == "2026-01-02T00:10:00+08:00"
+    assert clean["summary_state"] == "OBSERVED_CHANGE_ONLY"
+    assert clean["observation"]["comparisons"][0]["comparable"] is True
+    assert clean["causality"] == "not_established"
+    assert clean["attribution_limit"] == ATTRIBUTION_LIMIT
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        "",
+        "   ",
+        "not-a-timestamp",
+        "2026-01-01T16:10:00",
+        datetime(2026, 1, 1, 16, 10),
+        12345,
+        date(2026, 1, 1),
+    ],
+)
+def test_effect_review_rejects_invalid_effective_timestamps_and_ignores_non_live_invalid(bad_ts):
+    valid_ts = "2026-01-01T18:00:00Z"
+
+    for times in ((bad_ts,), (bad_ts, valid_ts), (valid_ts, bad_ts)):
+        with pytest.raises(ValueError):
+            _review_with_timestamps(verified_times=times)
+        with pytest.raises(ValueError):
+            _review_with_timestamps(publications=_live_pubs(times))
+
+    with pytest.raises(ValueError):
+        _review_with_timestamps(completed_at=bad_ts)
+
+    bad_non_live = [
+        {"id": "p1", "channel": "WEB", "status": "PENDING", "desired_version": 1, "observed_version": None, "observed_at": bad_ts},
+        {"id": "p2", "channel": "APP", "status": "FAILED", "desired_version": 1, "observed_version": None, "observed_at": "not-a-timestamp"},
+    ]
+    with_valid_live = _review_with_timestamps(publications=bad_non_live + _live_pubs((valid_ts,)))
+    assert with_valid_live["execution"]["effective_at"] == valid_ts
+
+    without_live = _review_with_timestamps(publications=bad_non_live)
+    assert without_live["execution"]["effective_at"] is None
+    assert without_live["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
