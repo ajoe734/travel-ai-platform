@@ -21,7 +21,7 @@
 // 核實原事件後以 Interaction.forget() 解除該鍵。
 import { application, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
 import {
-  ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS,
+  TRAVELER_MESSAGE_ACTIONS,
   canMarkNotification, canReopen, complaintAction, currentQuote, identifier,
   reportReference, scheduleCommands, text, travelerMessageAction, validate,
 } from './forms.mjs';
@@ -1229,15 +1229,18 @@ function renderTravelerContact(contact) {
           '<span class="muted">無可讀正文</span>'}
         <div id="traveler-event-content-${esc(e.event_id)}" class="content-preview"></div>
       </li>`).join('')}</ul>` : ''}
+    ${contact.receipts?.length ? `<h4>補件收據</h4><ul id="traveler-receipts-list">${contact.receipts.map(r =>
+      `<li data-traveler-receipt-id="${esc(r.event_id)}">已收到補件　${deadline(r.occurred_at)}</li>`).join('')}</ul>` : ''}
   </section>`;
 }
 
-function renderTravelerConversationForms(actions, pending, canRetry) {
+function renderTravelerConversationForms(actions, pending, canRetry, contact) {
   const retryButtons = TRAVELER_MESSAGE_ACTIONS
     .filter(a => canRetry && pending?.action === a)
     .map(a => `<button data-act="resend-${a}" id="resend-${a}-btn">已查核，重試同一${
       { ask: '提問', correct: '更正', attach: '補件', resume: '接續' }[a]}</button>`).join('');
-  const hasAny = TRAVELER_MESSAGE_ACTIONS.some(a => actions.includes(a));
+  const attachments = contact?.attachments ?? [];
+  const hasAny = TRAVELER_MESSAGE_ACTIONS.some(a => actions.includes(a) && (a !== 'attach' || attachments.length > 0));
   if (!hasAny && !retryButtons) return '';
   return `<section class="card" id="traveler-conversation-forms">
     <h3>對話互動</h3>
@@ -1252,15 +1255,10 @@ function renderTravelerConversationForms(actions, pending, canRetry) {
       <textarea id="traveler-correct-text" maxlength="4000"></textarea>
       <button data-act="correct" id="traveler-correct-btn">送出更正</button>
     </div>` : ''}
-    ${actions.includes('attach') ? `<div class="subform">
-      <label for="traveler-attach-purpose">補件用途</label>
-      <select id="traveler-attach-purpose">${ATTACHMENT_PURPOSES.map(p =>
-        `<option value="${esc(p)}">${esc(ATTACHMENT_PURPOSE_LABEL[p] ?? p)}</option>`).join('')}</select>
-      <label for="traveler-attach-kind">媒體類型</label>
-      <select id="traveler-attach-kind">${ATTACHMENT_MEDIA_KINDS.map(k =>
-        `<option value="${esc(k)}">${esc(ATTACHMENT_KIND_LABEL[k] ?? k)}</option>`).join('')}</select>
-      <label for="traveler-attach-ref">補件參考編號（請勿填寫網址）</label>
-      <input id="traveler-attach-ref" maxlength="128" autocomplete="off">
+    ${actions.includes('attach') && attachments.length > 0 ? `<div class="subform">
+      <label for="traveler-attach-id">選擇已上傳的補件</label>
+      <select id="traveler-attach-id">${attachments.map(a =>
+        `<option value="${esc(a.attachment_id)}">${esc(a.label)}（${esc(ATTACHMENT_PURPOSE_LABEL[a.purpose] ?? a.purpose)}／${esc(ATTACHMENT_KIND_LABEL[a.media_kind] ?? a.media_kind)}）</option>`).join('')}</select>
       <label for="traveler-attach-note">補件說明</label>
       <textarea id="traveler-attach-note" maxlength="1000"></textarea>
       <button data-act="attach" id="traveler-attach-btn">送出補件</button>
@@ -1311,10 +1309,14 @@ function renderTraveler(state, payment, verifyNotice) {
     ${refund ? renderRefundPreview(refund) : ''}
     ${data?.booking ? renderBooking(data.booking) : ''}
     </div>
-    ${editing ? '' : renderTravelerConversationForms(actions, pending, state.canRetry)}
+    ${editing ? '' : renderTravelerConversationForms(actions, pending, state.canRetry, data?.contact)}
     ${editing ? '' : renderComplaint(data?.complaint, actions)}
-    ${pending ? `<p class="notice" role="alert">${state.canRetry ? '已查核原工作，要求結果仍未知。' :
+    ${pending ? `<p class="notice" role="alert">${state.canDismissPending ?
+      '上次登出前送出的訊息尚未確認收到（原文未跨登入保留）。請先重新查核；若確認未送達，可解除後重新輸入。' :
+      state.canRetry ? '已查核原工作，要求結果仍未知。' :
       '上次操作結果未知，請先查核原工作，不要重新送出。'}</p>` : ''}
+    ${state.canDismissPending && pending?.unknown ?
+      '<button data-act="dismiss-traveler-pending" id="dismiss-traveler-pending-btn">確認原訊息未送達，解除並重新輸入</button>' : ''}
     ${actions.includes('human') ? '<button data-act="human" id="human-btn">要求真人協助</button>' : ''}
     ${state.canRetry && pending?.action === 'human' ?
       '<button data-act="resend-human" id="resend-human-btn">已查核，重試同一要求</button>' : ''}
@@ -2201,15 +2203,13 @@ export function mount(doc, fetchSession) {
           if (!correction) return warn('請輸入欲更正的內容。');
           body = { correction };
         } else if (command === 'attach') {
-          const purpose = field('traveler-attach-purpose')?.value;
-          const media_kind = field('traveler-attach-kind')?.value;
-          const reference = field('traveler-attach-ref')?.value.trim();
+          const attachment_id = field('traveler-attach-id')?.value;
           const note = field('traveler-attach-note')?.value.trim();
-          if (!ATTACHMENT_PURPOSES.includes(purpose) || !ATTACHMENT_MEDIA_KINDS.includes(media_kind) ||
-              !reportReference(reference) || !note) {
-            return warn('請選擇補件用途與類型，並填寫非網址參考編號與說明。');
+          const selected = data?.contact?.attachments?.find(a => a.attachment_id === attachment_id);
+          if (!selected || !note) {
+            return warn('請選擇已上傳的受管附件並填寫補件說明。');
           }
-          body = { purpose, media_kind, reference, note };
+          body = { attachment_id: selected.attachment_id, purpose: selected.purpose, note };
         } else {
           const reference = field('traveler-resume-ref')?.value.trim();
           const message = field('traveler-resume-message')?.value.trim();
@@ -2307,8 +2307,15 @@ export function mount(doc, fetchSession) {
         if (result.phase === 'RECEIVED') {
           const r = result.receipt;
           if (r.status === 'VERIFIED') {
-            verifyNotice = { text: '身分驗證完成，已可繼續查詢本人案件。', workId: r.work_id };
             await ui.connect(api, context.actor_id);
+            const next = ui.state.context;
+            if (next?.subject_kind === 'TRAVELER' && next.capabilities.includes('traveler:work:read')) {
+              verifyNotice = { text: '身分驗證完成，已可繼續查詢本人案件。', workId: r.work_id };
+            } else if (next) {
+              verifyNotice = { text: '驗證已送出，但目前身分尚未取得行程讀取權限，無法查詢案件。' };
+            } else {
+              verifyNotice = undefined;
+            }
           } else {
             const labels = { FAILED: '驗證碼不符，未連結任何訂單。',
               EXPIRED: '驗證挑戰已過期，請重新取得。', MISMATCH: '驗證資料不符，未連結任何訂單。' };
@@ -2356,6 +2363,15 @@ export function mount(doc, fetchSession) {
       link.href = travelerDownload = URL.createObjectURL(copy);
       link.download = '我的行程.txt';
       return link.click();
+    }
+    if (act === 'dismiss-traveler-pending') {
+      const { route, pending, canDismissPending } = ui.state;
+      if (route?.group !== 'travelerWork' || !pending?.unknown || !canDismissPending ||
+          !travelerMessageAction(pending.action)) return;
+      return guarded(async () => {
+        ui.forget(route, pending.key);
+        await ui.refresh();
+      });
     }
     if (TRAVELER_WRITES.includes(act) || ['resend-human', 'resend-reopen',
       ...TRAVELER_MESSAGE_ACTIONS.map(a => 'resend-' + a)].includes(act)) return submitTraveler(act);

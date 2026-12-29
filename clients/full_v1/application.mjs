@@ -1,6 +1,6 @@
 import {
-  TRAVELER_MESSAGE_ACTIONS, check, complaintAction, currentQuote, identifier, instant,
-  object, scheduleCommands, text, travelerMessageAction, validate,
+  ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
+  currentQuote, identifier, instant, object, scheduleCommands, text, travelerMessageAction, validate,
 } from './forms.mjs';
 
 const segment = value => {
@@ -320,8 +320,20 @@ function travelerWork(context, id, value) {
         work.contact.events = c.events.map(e =>
           fields(e, ['event_id', 'sequence', 'event_type', 'channel_type', 'occurred_at', 'content_available']));
       }
+      if (Array.isArray(c.attachments) && c.attachments.every(a =>
+          identifier(a?.attachment_id) && ATTACHMENT_PURPOSES.includes(a.purpose) &&
+          ATTACHMENT_MEDIA_KINDS.includes(a.media_kind) && text(a.label)) &&
+          new Set(c.attachments.map(a => a.attachment_id)).size === c.attachments.length) {
+        work.contact.attachments = c.attachments.map(a =>
+          fields(a, ['attachment_id', 'purpose', 'media_kind', 'label']));
+      }
+      if (Array.isArray(c.receipts) && c.receipts.every(r =>
+          identifier(r?.event_id) && instant(r.occurred_at))) {
+        work.contact.receipts = c.receipts.map(r => fields(r, ['event_id', 'occurred_at']));
+      }
       if (c.channel !== 'VOICE' && Array.isArray(c.available_actions)) {
         for (const action of TRAVELER_MESSAGE_ACTIONS) {
+          if (action === 'attach' && !work.contact.attachments?.length) continue;
           if (c.available_actions.includes(action)) allowed.push(action);
         }
       }

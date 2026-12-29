@@ -567,9 +567,9 @@ async function exerciseTraveler({ work, scenario, now }) {
     x.input('traveler-correct-text', '改成三位大人');
     await x.click('correct');
     checkWork();
-    x.input('traveler-attach-purpose', 'INQUIRY_ATTACHMENT');
-    x.input('traveler-attach-kind', 'DOCUMENT');
-    x.input('traveler-attach-ref', 'doc-w-1');
+    const inquiryAtt = ui.state.data.contact.attachments.find(a => a.purpose === 'INQUIRY_ATTACHMENT');
+    assert.ok(inquiryAtt);
+    x.input('traveler-attach-id', inquiryAtt.attachment_id);
     x.input('traveler-attach-note', '行程確認單');
     await x.click('attach');
     checkWork();
@@ -644,6 +644,12 @@ async function exerciseTravelerVerify({ challengeId, work, now }) {
   assert.match(html(), /身分驗證完成/);
   assert.ok(html().includes('id="traveler-work-id"') && html().includes(`value="${work}"`));
   assert.doesNotMatch(html() + JSON.stringify(ui.state), /654321/);
+  // 同一位旅客直接開啟本人行程，不再更換預授權身分；撤銷連結後重新查核轉 DENIED
+  x.input('traveler-work-id', work);
+  await x.click('open-traveler-work');
+  assert.equal(ui.state.data.work_id, work);
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'DENIED');
 }
 
 try {

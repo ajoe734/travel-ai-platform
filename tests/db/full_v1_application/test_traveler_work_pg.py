@@ -374,12 +374,14 @@ def test_only_the_granted_verified_complaint_can_reopen_on_the_original_order(
 
 
 def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario, app_database_url, admin_database_url):
-    """app_role + RLS：提問／更正／補件／接續寫入 inbox_event/conversation_event/conversation_content，
-    TRAVELER_SELF_REVIEW 與商家 CASE_REVIEW 隔離，未驗身者不可讀單。"""
-    from datetime import timezone
+    """app_role + RLS：單一旅客驗身前 403、錯碼與無連結仍拒絕、正碼建立並讀回 identity_link/grant 後可讀本人工作；
+    受管補件保留 EvidenceLink 與 internal 可見性；TRAVELER_SELF_REVIEW 與 CASE_REVIEW 隔離；撤銷後再拒絕。"""
+    from hashlib import sha256
+    from connectors.messaging.text import VerifiedTextAttachment
     from tests.db.full_v1_application.test_thread_content_pg import _authorize_event, _revoke_consent
     from services.application.traveler import (
-        CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY, TRAVELER_CONTENT_PURPOSE,
+        CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY, ManagedTravelerAttachment,
+        TRAVELER_CONTENT_PURPOSE, establish_verified_link,
     )
 
     actor, north, south = scenario
@@ -388,16 +390,58 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     read = "traveler:work:read"
     msg_1, msg_2, msg_3, msg_4 = (uid() for _ in range(4))
     challenge_id = uid()
+    att_booking = uid()
+    att_other_user = uid()
+    att_missing = uid()
 
     with full_v1.store_transaction(conn, **scope):
         link, binding, customer, work, session, thread = _active_booking(conn, north)
-        grants = {
-            purpose: grant_for_work(conn, link, binding, work=work, resource=work, purpose=purpose)
-            for purpose in (read, CONTACT_READ, CONTACT_MESSAGE)
-        }
+        # 撤銷初始設定連結，確保單一旅客從未連結狀態開始驗身（不換預授權分身）。
+        full_v1.append_identity(
+            conn, dict(link["identity"], status="REVOKED", revision=2, revocation=ref(tenant, uid())),
+            case_id=case,
+        )
 
     def connect():
         return db.connect(app_database_url)
+
+    def make_att(att_id, *, subject_id, purpose, visibility, media_kind="DOCUMENT", label="附件"):
+        return ManagedTravelerAttachment(
+            tenant_id=tenant, case_id=case, work_id=work, subject_id=subject_id, label=label,
+            attachment=VerifiedTextAttachment(
+                attachment_id=att_id,
+                source_id=uid(),
+                scope_id=tenant,
+                evidence_ref_id=uid(),
+                external_ref=f"upload:{att_id[:8]}",
+                source_revision="v1",
+                observed_at=END.replace("2099", "2026"),
+                purpose=purpose,
+                visibility=visibility,
+                retention="RETAINED",
+                payload_hash=sha256(att_id.encode("utf-8")).hexdigest(),
+                media_kind=media_kind,
+                content_ref_id=uid(),
+                usage="ACTIVE",
+            ),
+        )
+
+    attachment_items = [
+        make_att(att_booking, subject_id=customer["actor_id"], purpose="BOOKING_DOCUMENT",
+                 visibility="internal", label="護照影本"),
+        make_att(att_other_user, subject_id=uid(), purpose="INQUIRY_ATTACHMENT",
+                 visibility="traveler_visible", label="他人文件"),
+    ]
+
+    class AttachmentDirectory:
+        def list_available(self, tx, ctx, *, work_id, case_id):
+            return list(attachment_items)
+
+        def resolve(self, tx, ctx, *, work_id, case_id, attachment_id):
+            return next((i for i in attachment_items if i.attachment.attachment_id == attachment_id), None)
+
+    grants = {}
+    state = dict(link=None, fake_unlinked_verify=False)
 
     def sync_thread_rev():
         with full_v1.store_transaction(conn, **scope):
@@ -408,18 +452,23 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
         for g in grants.values():
             g["thread_revision"] = rev
 
-    verified_ctx = AuthenticatedContext(
-        tenant, customer, "TRAVELER",
-        frozenset({read, CONTACT_READ, CONTACT_MESSAGE, CONTACT_VERIFY}), session_id=session,
-    )
-    unverified_ctx = AuthenticatedContext(
-        tenant, customer, "TRAVELER", frozenset({CONTACT_VERIFY}), session_id=uid(),
-    )
-    sessions = StaticSessionResolver({
-        "guest": verified_ctx,
-        "unverified": unverified_ctx,
-        "other": replace(verified_ctx, tenant_id=south["store"]),
-    })
+    def current_guest_caps():
+        caps = {CONTACT_VERIFY}
+        if read in grants:
+            caps.add(read)
+        if CONTACT_READ in grants:
+            caps.add(CONTACT_READ)
+        if CONTACT_MESSAGE in grants:
+            caps.add(CONTACT_MESSAGE)
+        return frozenset(caps)
+
+    class DynamicSessions:
+        def resolve(self, authorization):
+            if authorization == "Bearer guest":
+                return AuthenticatedContext(tenant, customer, "TRAVELER", current_guest_caps(), session_id=session)
+            if authorization == "Bearer other":
+                return AuthenticatedContext(south["store"], customer, "TRAVELER", current_guest_caps(), session_id=session)
+            return None
 
     def verifier(tx, ctx, *, challenge_id: str, code: str, key: str):
         if code != "654321":
@@ -443,38 +492,84 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
             channel_identity=binding["channel_identity"],
             subject=binding["subject"],
         )
+        if state["fake_unlinked_verify"]:
+            return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=work)
+        new_link_id = uid()
+        primary_link, issued = establish_verified_link(
+            tx, tenant_id=tenant, environment="MOCK", case_id=case, work_id=work,
+            thread_id=thread, session_id=session,
+            conversation_id=binding["conversation"]["id"],
+            channel_identity_id=binding["channel_identity"]["id"],
+            subject_id=binding["subject"]["id"],
+            link_id=new_link_id,
+            challenge=challenge,
+            grants={read: work, CONTACT_READ: work, CONTACT_MESSAGE: work},
+            expires_at=END,
+        )
+        state["link"] = primary_link
+        grants.update(issued)
         return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=work)
 
     threads = ThreadRuntime(
         connect,
-        lambda _, ctx, tid, purpose: ctx == verified_ctx and tid == thread and purpose in {CONTACT_READ, CONTACT_MESSAGE},
+        lambda _, ctx, tid, purpose: (
+            ctx.tenant_id == tenant and ctx.actor == customer and ctx.session_id == session
+            and tid == thread and purpose in {CONTACT_READ, CONTACT_MESSAGE}
+        ),
         "MOCK",
         retain_until=lambda *_: datetime.fromisoformat(END.replace("Z", "+00:00")),
     )
     app = create_application(
-        sessions=sessions, environment="MOCK",
+        sessions=DynamicSessions(), environment="MOCK",
         repository=PostgresWorkbenchRepository(connect, actor_id=actor),
         connector=OtaDelayedPublicationMock(),
         threads=threads,
         traveler_binding=lambda *_, purpose: grants.get(purpose),
         traveler_verifier=verifier,
+        traveler_attachments=AttachmentDirectory(),
     )
     base = f"/v1/traveler/works/{work}"
 
-    # 未驗身者不可讀單，驗身錯碼不回 work_id，正碼通過
-    assert _call(app, base, "unverified")[0] == 403
-    assert _call(app, "/v1/traveler/verify", "unverified", method="POST",
+    # 1. 同一旅客驗身前：GET/ask 皆 403；錯碼仍 403；未寫入連結的假 VERIFIED 仍被讀回拒收
+    assert _call(app, base, "guest")[0] == 403
+    assert _call(app, f"{base}/ask", "guest", method="POST", body=dict(message="hi"),
+                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
+    assert _call(app, "/v1/traveler/verify", "guest", method="POST",
                  body=dict(challenge_id=challenge_id, code="000000"),
                  headers={"HTTP_IDEMPOTENCY_KEY": "v-fail"}) == (
         200, dict(status="FAILED", challenge_id=challenge_id),
     )
-    st, v_res = _call(app, "/v1/traveler/verify", "unverified", method="POST",
+    assert _call(app, base, "guest")[0] == 403
+
+    state["fake_unlinked_verify"] = True
+    st_fake, res_fake = _call(app, "/v1/traveler/verify", "guest", method="POST",
+                              body=dict(challenge_id=challenge_id, code="654321"),
+                              headers={"HTTP_IDEMPOTENCY_KEY": "v-fake"})
+    assert st_fake == 200 and res_fake == dict(status="FAILED", challenge_id=challenge_id)
+    assert _call(app, base, "guest")[0] == 403
+    state["fake_unlinked_verify"] = False
+
+    # 2. 正碼驗身於同一交易建立並讀回 identity_link / session_grant，同一旅客立即可讀本人工作
+    st, v_res = _call(app, "/v1/traveler/verify", "guest", method="POST",
                       body=dict(challenge_id=challenge_id, code="654321"),
                       headers={"HTTP_IDEMPOTENCY_KEY": "v-ok"})
     assert st == 200 and v_res["status"] == "VERIFIED" and v_res["work_id"] == work
+    with full_v1.store_transaction(conn, **scope):
+        assert conn.execute(
+            "SELECT status, revision FROM identity_link WHERE tenant_id=%s AND id=%s ORDER BY revision DESC LIMIT 1",
+            (tenant, state["link"]["identity"]["link"]["id"]),
+        ).fetchone() == ("VERIFIED", 1)
+        assert conn.execute(
+            "SELECT count(*) FROM session_grant WHERE tenant_id=%s AND link_id=%s",
+            (tenant, state["link"]["identity"]["link"]["id"]),
+        ).fetchone()[0] == 3
+    st_get, view = _call(app, base, "guest")
+    assert st_get == 200 and [a["attachment_id"] for a in view["contact"]["attachments"]] == [att_booking]
 
-    # 提問、同鍵重播、同鍵異內容衝突隔離
+    # 3. 提問、NUL 400、同鍵重播、同鍵異內容衝突隔離
     ask_body = dict(message="請問含機場接送嗎？")
+    assert _call(app, f"{base}/ask", "guest", method="POST", body=dict(message="hi\x00x"),
+                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 400
     st, ask_res = _call(app, f"{base}/ask", "guest", method="POST", body=ask_body,
                         headers={"HTTP_IDEMPOTENCY_KEY": msg_1})
     assert st == 200 and ask_res == dict(
@@ -492,11 +587,20 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
             "SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s", (tenant,),
         ).fetchone()[0] == 1
 
-    # 更正、補件、接續
+    # 4. 更正、受管補件（拒絕查無／他人／用途不符；BOOKING_DOCUMENT 為 internal + EvidenceLink 1.1）、接續
+    assert _call(app, f"{base}/attach", "guest", method="POST",
+                 body=dict(attachment_id=att_missing, purpose="BOOKING_DOCUMENT", note="x"),
+                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
+    assert _call(app, f"{base}/attach", "guest", method="POST",
+                 body=dict(attachment_id=att_other_user, purpose="INQUIRY_ATTACHMENT", note="x"),
+                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
+    assert _call(app, f"{base}/attach", "guest", method="POST",
+                 body=dict(attachment_id=att_booking, purpose="COMPLAINT_EVIDENCE", note="x"),
+                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
+
     for action, body, key in (
         ("correct", dict(correction="改為 4 人入住"), msg_2),
-        ("attach", dict(purpose="INQUIRY_ATTACHMENT", media_kind="DOCUMENT",
-                        reference="doc-pg-1", note="同行護照說明"), msg_3),
+        ("attach", dict(attachment_id=att_booking, purpose="BOOKING_DOCUMENT", note="同行護照說明"), msg_3),
         ("resume", dict(reference="call-prev-1", message="接續前次通話日期"), msg_4),
     ):
         st, res = _call(app, f"{base}/{action}", "guest", method="POST", body=body,
@@ -504,7 +608,19 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
         assert st == 200 and res["outcome"] == "CREATED"
         sync_thread_rev()
 
-    # PG 0017 RLS：只有 TRAVELER_SELF_REVIEW 同意才允許旅客讀取，CASE_REVIEW 不可越權
+    with full_v1.store_transaction(conn, **scope):
+        ev_vis, ev_links = conn.execute(
+            "SELECT visibility, envelope->'evidence_links' FROM conversation_event WHERE tenant_id=%s AND id=%s",
+            (tenant, msg_3),
+        ).fetchone()
+        assert ev_vis == "internal" and len(ev_links) == 1
+        assert ev_links[0]["schema_version"] == "1.1"
+        assert ev_links[0]["visibility"] == "internal"
+        assert ev_links[0]["source"]["purpose"] == "BOOKING_DOCUMENT"
+        assert ev_links[0]["payload_hash"] == sha256(att_booking.encode("utf-8")).hexdigest()
+    assert _call(app, f"{base}/events/{msg_3}/text", "guest")[0] == 403
+
+    # 5. PG 0017 RLS：只有 TRAVELER_SELF_REVIEW 同意才允許旅客讀取，CASE_REVIEW 不可越權
     with full_v1.store_transaction(conn, **scope):
         seq, cref, chash = conn.execute(
             "SELECT sequence, envelope#>>'{content_ref,id}', envelope->>'content_hash' "
@@ -517,7 +633,6 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
         )
         raw_text.fetchall()  # 尚無授權，app_role 讀不到
 
-    # 以管理連線讀取實際 payload bytes（因 app_role 受 RLS 保護），建立授權同意
     merchant_consent = _authorize_event(
         admin_database_url, tenant, thread, case, session, msg_1, cref, chash,
         actor, "TEXT", ask_body["message"].encode(), purpose="CASE_REVIEW", sequence=seq,
@@ -534,11 +649,12 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     _revoke_consent(admin_database_url, tenant, traveler_consent)
     assert _call(app, f"{base}/events/{msg_1}/text", "guest")[0] == 403
 
-    # 撤銷 identity_link 後禁止繼續發問
+    # 6. 撤銷新建立的 identity_link 後，同一旅客 GET 與 ask 再次 403
     with full_v1.store_transaction(conn, **scope):
         full_v1.append_identity(
-            conn, dict(link["identity"], status="REVOKED", revision=2, revocation=ref(tenant, uid())),
+            conn, dict(state["link"]["identity"], status="REVOKED", revision=2, revocation=ref(tenant, uid())),
             case_id=case,
         )
+    assert _call(app, base, "guest")[0] == 403
     assert _call(app, f"{base}/ask", "guest", method="POST", body=dict(message="撤銷後再問"),
                  headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403

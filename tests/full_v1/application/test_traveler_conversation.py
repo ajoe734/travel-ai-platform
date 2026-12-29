@@ -10,18 +10,21 @@ from uuid import uuid4
 
 import pytest
 
+from connectors.messaging.text import VerifiedTextAttachment
 from db.repository import conversation_repository, outbox_inbox_repository, work_repository
 from services.application import traveler as traveler_mod
 from services.application.http import AuthenticatedContext
 from services.application.threads import ThreadRuntime, create_application
 from services.application.traveler import (
-    CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY, TRAVELER_CONTENT_PURPOSE,
+    CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY,
+    ManagedTravelerAttachment, TRAVELER_CONTENT_PURPOSE,
 )
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
 from services.conversations import content_access, ownership, text
 from services.conversations.durable import PersistentIdentityResolver
 from services.conversations.inbound import _canonical_hash
 from services.workbench.repository import PostgresWorkbenchRepository
+from specs.full_v1.shared.validation import validate as validate_thread
 from tests.full_v1.application.test_http_entrypoint import call
 from tests.full_v1.authorization.test_identity_link import (
     Authority, END, NOW, OTHER_TENANT, TENANT, binding, identity_link, ref,
@@ -32,7 +35,58 @@ MSG_KEY_1 = "11111111-1111-4111-8111-111111111111"
 MSG_KEY_2 = "22222222-2222-4222-8222-222222222222"
 MSG_KEY_3 = "33333333-3333-4333-8333-333333333333"
 MSG_KEY_4 = "44444444-4444-4444-8444-444444444444"
+MSG_KEY_5 = "66666666-6666-4666-8666-666666666666"
+MSG_KEY_6 = "77777777-7777-4777-8777-777777777777"
 CHALLENGE_ID = "55555555-5555-4555-8555-555555555555"
+ATT_INQUIRY = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+ATT_BOOKING = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2"
+ATT_COMPLAINT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3"
+ATT_OTHER_USER = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4"
+ATT_OTHER_CASE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5"
+ATT_OTHER_WORK = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6"
+ATT_HISTORICAL = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7"
+ATT_MISSING = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9"
+
+
+class _ManagedAttachmentStore:
+    def __init__(self, items):
+        self.items = list(items)
+
+    def list_available(self, conn, context, *, work_id, case_id):
+        return list(self.items)
+
+    def resolve(self, conn, context, *, work_id, case_id, attachment_id):
+        return next((item for item in self.items if item.attachment.attachment_id == attachment_id), None)
+
+
+def _make_attachment(
+    att_id, *, tenant_id=TENANT, case_id=None, work_id=None, subject_id=None,
+    purpose="INQUIRY_ATTACHMENT", visibility="traveler_visible",
+    media_kind="DOCUMENT", usage="ACTIVE", label="附件",
+):
+    case_id = case_id or ref(13)["id"]
+    work_id = work_id or ref(14)["id"]
+    subject_id = subject_id or ref(4)["id"]
+    att = VerifiedTextAttachment(
+        attachment_id=att_id,
+        source_id=ref(30)["id"],
+        scope_id=tenant_id,
+        evidence_ref_id=str(uuid4()),
+        external_ref=f"upload:{att_id[-1]}",
+        source_revision="v1",
+        observed_at=NOW,
+        purpose=purpose,
+        visibility=visibility,
+        retention="RETAINED",
+        payload_hash=sha256(att_id.encode("utf-8")).hexdigest(),
+        media_kind=media_kind,
+        content_ref_id=str(uuid4()),
+        usage=usage,
+    )
+    return ManagedTravelerAttachment(
+        tenant_id=tenant_id, case_id=case_id, work_id=work_id,
+        subject_id=subject_id, attachment=att, label=label,
+    )
 
 
 @pytest.fixture
@@ -63,11 +117,27 @@ def chat(monkeypatch):
     state = SimpleNamespace(
         session=session, work=work, channel="WEB", active=True, scopes=scopes, grants=grants,
         allowed={CONTACT_READ, CONTACT_HUMAN, CONTACT_MESSAGE}, canary=True,
-        inbox={}, events=[], contents={}, consents={}, conflicts=[], verifier=None,
+        inbox={}, events=[], contents={}, consents={}, attachments_saved={}, conflicts=[], verifier=None,
         lease=dict(schema_version="1.1", tenant_id=TENANT, thread=ref(10), owner=ref(11),
                    owner_epoch=3, state="AI_ACTIVE", handoff_attempt=None,
                    accepted_evidence=None, connected_evidence=None, expires_at=END),
         extra_sessions=[],
+        attachment_store=_ManagedAttachmentStore([
+            _make_attachment(ATT_INQUIRY, purpose="INQUIRY_ATTACHMENT", visibility="traveler_visible",
+                             media_kind="DOCUMENT", label="行程確認單"),
+            _make_attachment(ATT_BOOKING, purpose="BOOKING_DOCUMENT", visibility="internal",
+                             media_kind="DOCUMENT", label="護照資料頁"),
+            _make_attachment(ATT_COMPLAINT, purpose="COMPLAINT_EVIDENCE", visibility="restricted",
+                             media_kind="IMAGE", label="扣款截圖"),
+            _make_attachment(ATT_OTHER_USER, subject_id=ref(99)["id"], purpose="INQUIRY_ATTACHMENT",
+                             visibility="traveler_visible", label="他人附件"),
+            _make_attachment(ATT_OTHER_CASE, case_id=ref(77)["id"], purpose="INQUIRY_ATTACHMENT",
+                             visibility="traveler_visible", label="他案附件"),
+            _make_attachment(ATT_OTHER_WORK, work_id=ref(78)["id"], purpose="INQUIRY_ATTACHMENT",
+                             visibility="traveler_visible", label="他工作附件"),
+            _make_attachment(ATT_HISTORICAL, usage="HISTORICAL_ONLY", purpose="INQUIRY_ATTACHMENT",
+                             visibility="traveler_visible", label="歷史附件"),
+        ]),
     )
 
     def build_history():
@@ -142,11 +212,12 @@ def chat(monkeypatch):
         state.events.append(durable)
         return "CREATED"
 
-    def fake_retain(c, *, policy, tenant_id, thread_id, event, text, **kw):
+    def fake_retain(c, *, policy, tenant_id, thread_id, event, text, attachments=(), **kw):
         if policy is None or not text:
             return
         state.contents[event["event_id"]] = text
         state.consents[event["event_id"]] = TRAVELER_CONTENT_PURPOSE
+        state.attachments_saved[event["event_id"]] = list(attachments)
 
     def fake_readable(c, *, tenant_id, thread_id, event_ids, purpose):
         return frozenset(eid for eid in event_ids if state.consents.get(eid) == purpose and eid in state.contents)
@@ -219,7 +290,7 @@ def chat(monkeypatch):
         assert state.verifier is not None
         return state.verifier(c, ctx, challenge_id=challenge_id, code=code, key=key)
 
-    def make_app(*, with_verifier=True):
+    def make_app(*, with_verifier=True, with_attachments=True):
         return create_application(
             sessions=SimpleNamespace(resolve=lambda _: state.session),
             repository=repo,
@@ -228,10 +299,12 @@ def chat(monkeypatch):
             threads=threads,
             traveler_brands={TENANT: "溪谷旅行"},
             traveler_verifier=verifier if with_verifier else None,
+            traveler_attachments=state.attachment_store if with_attachments else None,
         )
 
     state.app = make_app()
     state.make_app = make_app
+    state.build_history = build_history
     state.sync_revisions = sync_revisions
     state.work_id = work_id
     state.case_id = case_id
@@ -264,11 +337,18 @@ def chat(monkeypatch):
 
 
 def test_traveler_ask_correct_attach_resume_and_read_text(chat):
-    # 既有 1 筆事件時，可提問／更正／補件與接續
+    # 既有 1 筆事件時，可提問／更正／補件與接續；attachments 只列本人同案有效項目，不含雜湊或內部識別
     status, view, _ = chat.get()
     assert status == 200
     assert view["contact"]["available_actions"] == ["human", "ask", "correct", "attach", "resume"]
     assert len(view["contact"]["events"]) == 1
+    assert [a["attachment_id"] for a in view["contact"]["attachments"]] == [
+        ATT_INQUIRY, ATT_BOOKING, ATT_COMPLAINT,
+    ]
+    assert all(
+        set(a) == {"attachment_id", "purpose", "media_kind", "label"}
+        for a in view["contact"]["attachments"]
+    )
 
     # 1. ask + 同鍵重播 + 同鍵異內容隔離
     st, ask_res, _ = chat.post("ask", {"message": "請問含接送嗎？"}, key=MSG_KEY_1)
@@ -288,13 +368,44 @@ def test_traveler_ask_correct_attach_resume_and_read_text(chat):
     assert (st, corr_res["outcome"]) == (200, "CREATED")
     chat.sync_revisions()
 
-    # 3. attach
+    # 3. attach（受管附件：INQUIRY_ATTACHMENT traveler_visible + BOOKING_DOCUMENT internal + COMPLAINT_EVIDENCE restricted）
     st, att_res, _ = chat.post("attach", {
-        "purpose": "INQUIRY_ATTACHMENT", "media_kind": "DOCUMENT",
-        "reference": "doc-2026-01", "note": "護照效期說明",
+        "attachment_id": ATT_INQUIRY, "purpose": "INQUIRY_ATTACHMENT", "note": "行程補充說明",
     }, key=MSG_KEY_3)
     assert (st, att_res["outcome"]) == (200, "CREATED")
+    inq_ev = next(e for e in chat.events if e["event_id"] == MSG_KEY_3)
+    assert inq_ev["visibility"] == "traveler_visible"
+    assert len(inq_ev["evidence_links"]) == 1
+    assert inq_ev["evidence_links"][0]["source"]["purpose"] == "INQUIRY_ATTACHMENT"
+    assert inq_ev["evidence_links"][0]["visibility"] == "traveler_visible"
+    assert len(chat.attachments_saved[MSG_KEY_3]) == 1
     chat.sync_revisions()
+
+    st, bk_res, _ = chat.post("attach", {
+        "attachment_id": ATT_BOOKING, "purpose": "BOOKING_DOCUMENT", "note": "護照效期說明",
+    }, key=MSG_KEY_5)
+    assert (st, bk_res["outcome"]) == (200, "CREATED")
+    bk_ev = next(e for e in chat.events if e["event_id"] == MSG_KEY_5)
+    assert bk_ev["visibility"] == "internal"
+    assert bk_ev["evidence_links"][0]["visibility"] == "internal"
+    assert bk_ev["evidence_links"][0]["source"]["purpose"] == "BOOKING_DOCUMENT"
+    assert bk_ev["evidence_links"][0]["payload_hash"] == sha256(ATT_BOOKING.encode()).hexdigest()
+    assert len(chat.attachments_saved[MSG_KEY_5]) == 1
+    chat.sync_revisions()
+
+    st, cp_res, _ = chat.post("attach", {
+        "attachment_id": ATT_COMPLAINT, "purpose": "COMPLAINT_EVIDENCE", "note": "扣款畫面",
+    }, key=MSG_KEY_6)
+    assert (st, cp_res["outcome"]) == (200, "CREATED")
+    cp_ev = next(e for e in chat.events if e["event_id"] == MSG_KEY_6)
+    assert cp_ev["visibility"] == "restricted"
+    assert cp_ev["evidence_links"][0]["visibility"] == "restricted"
+    assert cp_ev["evidence_links"][0]["source"]["purpose"] == "COMPLAINT_EVIDENCE"
+    assert len(chat.attachments_saved[MSG_KEY_6]) == 1
+    chat.sync_revisions()
+
+    # 整條 thread（含三筆 EvidenceLink 1.1 與 internal/restricted 事件）須通過正式 schema 驗證
+    validate_thread(chat.build_history(), tenant_id=TENANT, environment="PRODUCTION")
 
     # 4. resume（已有對話歷史＋語音斷線紀錄）
     chat.extra_sessions.append(dict(sid=31, conv=32, channel="VOICE", status="DISCONNECTED"))
@@ -309,10 +420,17 @@ def test_traveler_ask_correct_attach_resume_and_read_text(chat):
         {"channel": "WEB", "status": "ACTIVE"},
         {"channel": "VOICE", "status": "DISCONNECTED"},
     ]
-    assert len(view["contact"]["events"]) == 5
+    # 旅客 events 只含 traveler_visible（init + ask + correct + inquiry attach + resume = 5），不含 internal/restricted 補件
+    visible_ids = {e["event_id"] for e in view["contact"]["events"]}
+    assert len(visible_ids) == 5
+    assert MSG_KEY_3 in visible_ids
+    assert MSG_KEY_5 not in visible_ids and MSG_KEY_6 not in visible_ids
     assert all(e["content_available"] is True for e in view["contact"]["events"])
+    # receipts 僅提供非機密 event_id + occurred_at 供中斷查核
+    assert {r["event_id"] for r in view["contact"]["receipts"]} == {MSG_KEY_3, MSG_KEY_5, MSG_KEY_6}
+    assert all(set(r) == {"event_id", "occurred_at"} for r in view["contact"]["receipts"])
 
-    # 本人正文讀取 GET / HEAD 與 private, no-store
+    # 本人正文讀取 GET / HEAD 與 private, no-store；internal/restricted 補件不可由旅客讀取
     st, body, hdrs = chat.read_event(MSG_KEY_1, "GET")
     assert st == 200 and body == {"event_id": MSG_KEY_1, "text": "請問含接送嗎？"}
     hdr_map = dict(hdrs)
@@ -320,6 +438,10 @@ def test_traveler_ask_correct_attach_resume_and_read_text(chat):
     assert hdr_map["X-Content-Type-Options"] == "nosniff"
     st_head, raw_head, _ = chat.read_event(MSG_KEY_1, "HEAD")
     assert st_head == 200 and raw_head == b""
+    st_inq, body_inq, _ = chat.read_event(MSG_KEY_3, "GET")
+    assert (st_inq, body_inq) == (200, {"event_id": MSG_KEY_3, "text": "行程補充說明"})
+    assert chat.read_event(MSG_KEY_5, "GET")[0] == 403
+    assert chat.read_event(MSG_KEY_6, "GET")[0] == 403
 
     # 商家 CASE_REVIEW 同意不可解鎖旅客 TRAVELER_SELF_REVIEW 正文
     chat.consents[MSG_KEY_1] = "CASE_REVIEW"
@@ -332,14 +454,41 @@ def test_traveler_ask_correct_attach_resume_and_read_text(chat):
 
 
 def test_traveler_message_rejections_and_isolation(chat):
-    # 非法補件用途／含網址參考／多餘欄位／非 UUID 鍵／不可信宣告
-    assert chat.post("attach", {"purpose": "MARKETING", "media_kind": "IMAGE",
-                                "reference": "img-1", "note": "n"})[0] == 400
-    assert chat.post("attach", {"purpose": "INQUIRY_ATTACHMENT", "media_kind": "IMAGE",
-                                "reference": "https://evil.example/x", "note": "n"})[0] == 400
+    # 非法補件用途／非 UUID 參考／多餘欄位／非 UUID 鍵／不可信宣告／NUL 字元
+    assert chat.post("attach", {"attachment_id": ATT_INQUIRY, "purpose": "MARKETING", "note": "n"})[0] == 400
+    assert chat.post("attach", {"attachment_id": "no-such-file-999", "purpose": "BOOKING_DOCUMENT", "note": "n"})[0] == 400
+    assert chat.post("attach", {"attachment_id": ATT_INQUIRY, "purpose": "INQUIRY_ATTACHMENT",
+                                "media_kind": "IMAGE", "reference": "x", "note": "n"})[0] == 400
     assert chat.post("ask", {"message": "hi", "tenant_id": TENANT})[0] == 400
     assert chat.post("ask", {"message": "hi"}, key="not-a-uuid")[0] == 400
     assert chat.post("ask", {"message": "   "})[0] == 400
+    assert chat.post("ask", {"message": "hello\x00world"})[0] == 400
+    assert chat.post("correct", {"correction": "fix\x00it"})[0] == 400
+    assert chat.post("attach", {"attachment_id": ATT_INQUIRY, "purpose": "INQUIRY_ATTACHMENT", "note": "n\x00x"})[0] == 400
+    assert chat.post("resume", {"reference": "voice\x001", "message": "ok"})[0] == 400
+    assert chat.post("resume", {"reference": "voice-1", "message": "ok\x00!"})[0] == 400
+
+    # F6: 查無附件／他人／他案／他工作／HISTORICAL_ONLY／用途不符 一律 403
+    for att_id, purpose in (
+        (ATT_MISSING, "BOOKING_DOCUMENT"),
+        (ATT_OTHER_USER, "INQUIRY_ATTACHMENT"),
+        (ATT_OTHER_CASE, "INQUIRY_ATTACHMENT"),
+        (ATT_OTHER_WORK, "INQUIRY_ATTACHMENT"),
+        (ATT_HISTORICAL, "INQUIRY_ATTACHMENT"),
+        (ATT_INQUIRY, "BOOKING_DOCUMENT"),
+    ):
+        assert chat.post("attach", {"attachment_id": att_id, "purpose": purpose, "note": "n"})[0] == 403
+
+    # 未組裝 attachment_source 時，不顯示 attach 且呼叫回 422
+    no_att_app = chat.make_app(with_attachments=False)
+    st_get, view_no_att, _ = call(no_att_app, "GET", f"/v1/traveler/works/{chat.work_id}", token="guest")
+    assert st_get == 200 and "attach" not in view_no_att["contact"]["available_actions"]
+    st_att, body_att, _ = call(
+        no_att_app, "POST", f"/v1/traveler/works/{chat.work_id}/attach", token="guest",
+        body={"attachment_id": ATT_INQUIRY, "purpose": "INQUIRY_ATTACHMENT", "note": "n"},
+        headers={"HTTP_IDEMPOTENCY_KEY": MSG_KEY_1},
+    )
+    assert st_att == 422 and body_att["code"] == "CAPABILITY_UNAVAILABLE"
 
     # 缺少 capability
     chat.session = replace(chat.session, capabilities=frozenset({READ, CONTACT_READ}))
@@ -419,10 +568,12 @@ def test_traveler_verify_gate_and_unlinked_cannot_read_order(chat):
 
     expected = dict(conversation=ref(3), channel_identity=ref(5), subject=ref(4))
 
-    # 1. 錯碼 -> FAILED，不回傳 work_id 或訂單資料
+    # 1. 錯碼 -> FAILED，不回傳 work_id 或訂單資料，NUL code 回 400
     chat.verifier = lambda c, ctx, *, challenge_id, code, key: dict(status="FAILED")
     st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "000000"})
     assert (st, res) == (200, {"status": "FAILED", "challenge_id": CHALLENGE_ID})
+    assert chat.verify({"challenge_id": CHALLENGE_ID, "code": "12\x0034"})[0] == 400
+    assert chat.verify({"challenge_id": CHALLENGE_ID, "code": "123456"}, key="v\x001")[0] == 400
 
     # 2. 即使 verifier 誤回 VERIFIED，若主體不符或已過期，identity_challenge_state 仍須擋下
     chat.verifier = lambda c, ctx, *, challenge_id, code, key: dict(
@@ -437,12 +588,41 @@ def test_traveler_verify_gate_and_unlinked_cannot_read_order(chat):
     st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "123456"})
     assert (st, res) == (200, {"status": "EXPIRED", "challenge_id": CHALLENGE_ID})
 
-    # 3. 合法驗身 -> VERIFIED，只回 status / challenge_id / verified_at / 本人 work_id，不含訂單或成本
+    # 3. F7 Probe 1：目錄內連結全部已撤銷或 challenge_id 不符時，即使 verifier 回 VERIFIED 也必須拒絕
+    for g in chat.grants.values():
+        g.link["revoked_at"] = NOW
     chat.verifier = lambda c, ctx, *, challenge_id, code, key: dict(
         status="VERIFIED", challenge=make_challenge(), expected=expected, work_id=chat.work_id,
     )
+    st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "123456"})
+    assert (st, res) == (200, {"status": "FAILED", "challenge_id": CHALLENGE_ID})
+    assert "work_id" not in res
+    assert chat.get()[0] == 403
+
+    # challenge_id 不符現有 grant 也必須拒絕
+    for g in chat.grants.values():
+        g.link["revoked_at"] = None
+    st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "123456"})
+    assert (st, res) == (200, {"status": "FAILED", "challenge_id": CHALLENGE_ID})
+
+    # 4. 合法驗身：verifier 建立／更新連結並讀回確認有效且屬本人，才回 VERIFIED + work_id
+    def linking_verifier(c, ctx, *, challenge_id, code, key):
+        ch = make_challenge()
+        chat.grants[READ].link["revoked_at"] = None
+        chat.grants[READ].link["challenge"] = ch
+        chat.grants[READ].link["identity"]["proof"] = ch["evidence_ref"]
+        chat.session = replace(chat.session, capabilities=frozenset({READ, CONTACT_READ, CONTACT_MESSAGE, CONTACT_VERIFY}))
+        return dict(status="VERIFIED", challenge=ch, expected=expected, work_id=chat.work_id)
+
+    chat.verifier = linking_verifier
     st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "123456"})
     assert st == 200 and res == dict(
         status="VERIFIED", challenge_id=CHALLENGE_ID, verified_at=NOW, work_id=chat.work_id,
     )
     assert "order" not in res and "cost" not in str(res)
+    # 同一旅客驗身後可讀本人工作；撤銷連結後再次拒絕
+    assert chat.get()[0] == 200
+    for g in chat.grants.values():
+        g.link["revoked_at"] = NOW
+    assert chat.get()[0] == 403
+    assert chat.post("ask", {"message": "after revoke"})[0] == 403

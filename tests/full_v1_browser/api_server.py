@@ -665,21 +665,38 @@ class JourneyScenario(Scenario):
 
     def build(self, conn, voice_case, *, media=False, same_case_content=False):
         from datetime import datetime
+        from hashlib import sha256
+        from connectors.messaging.text import VerifiedTextAttachment
         from db.repository import voice_repository
         from services.application.http import AuthenticatedContext
-        from services.application.traveler import CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY
+        from services.application.traveler import (
+            AFTERCARE_READ, CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY,
+            ManagedTravelerAttachment, establish_verified_link,
+        )
+        from services.application import complaints as complaints_mod
         from tests.db.full_v1_acceptance.test_transcript_audio_access import _voice_room
 
         with _organization_admin(self.admin):
             manager, north, south, _ = inspect.unwrap(organization_stores)(conn, self.admin)
         self.staff, tenant = manager.actor, north["store"]
         challenge_id = uid()
+        att_booking = uid()
+        att_inquiry = uid()
+        attachment_holder = {"items": []}
+
+        class AttachmentStore:
+            def list_available(self, tx, ctx, *, work_id, case_id):
+                return list(attachment_holder["items"])
+
+            def resolve(self, tx, ctx, *, work_id, case_id, attachment_id):
+                return next((i for i in attachment_holder["items"] if i.attachment.attachment_id == attachment_id), None)
 
         def verifier(tx, ctx, *, challenge_id: str, code: str, key: str):
             if code != "654321":
                 return dict(status="FAILED")
             now_iso = tx.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
-            b = self.journey.route.binding
+            j = self.journey
+            b = j.route.binding
             challenge = dict(
                 schema_version="1.1",
                 tenant_id=tenant,
@@ -698,12 +715,43 @@ class JourneyScenario(Scenario):
                 channel_identity=b["channel_identity"],
                 subject=b["subject"],
             )
-            return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=self.journey.work)
+            primary_link, issued = establish_verified_link(
+                tx, tenant_id=tenant, environment="MOCK", case_id=j.case, work_id=j.work,
+                thread_id=b["thread"]["id"], session_id=b["session"]["id"],
+                conversation_id=b["conversation"]["id"],
+                channel_identity_id=b["channel_identity"]["id"],
+                subject_id=b["subject"]["id"],
+                link_id=uid(),
+                challenge=challenge,
+                grants={
+                    "traveler:work:read": j.order_id,
+                    "BOOK": j.order_id,
+                    CONTACT_READ: j.work,
+                    CONTACT_HUMAN: j.work,
+                    CONTACT_MESSAGE: j.work,
+                },
+                expires_at=END,
+            )
+            j.link = primary_link
+            j.bindings.clear()
+            for purpose, bound in issued.items():
+                j.bindings[j.work, purpose] = bound
+            full_caps = frozenset({
+                "traveler:work:read", "traveler:booking:confirm", "traveler:refund:confirm",
+                CONTACT_READ, CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_VERIFY,
+                complaints_mod.READ, complaints_mod.REOPEN,
+            })
+            j.guest = AuthenticatedContext(
+                tenant, dict(j.guest.actor), "TRAVELER", full_caps, session_id=b["session"]["id"],
+            )
+            j.sessions._sessions["traveler"] = j.guest
+            return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=j.work)
 
         j = self.journey = prepare_journey(
             conn, self.staff, north, south, self.app_url, claims=self.claims,
             retain_until=lambda *_: datetime.fromisoformat(END.replace("Z", "+00:00")),
             traveler_verifier=verifier,
+            traveler_attachments=AttachmentStore(),
         )
         # FV1-UI-MERCHANT 的詢價／下訂按鈕不在本卡範圍，先由正式 WSGI 端點建立本案訂位工作。
         for action in ("inquire", "book"):
@@ -711,21 +759,63 @@ class JourneyScenario(Scenario):
                                 body=j.request, headers={"HTTP_IDEMPOTENCY_KEY": uid()})
             assert status == 200
         grant_booking(j)
-        for purpose in ("traveler:work:read", CONTACT_READ, CONTACT_HUMAN, CONTACT_MESSAGE):
-            j.grant(j.work, purpose)
-        # 在同一案件與 Thread 加入已斷線語音會話，供旅客端呈現文字／語音接續。
         thread = j.route.binding["thread"]["id"]
+        # 在同一案件與 Thread 加入已斷線語音會話，供旅客端呈現文字／語音接續。
         with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=self.staff):
             voice_sid, _, _ = _voice_room(conn, north, thread, case_id=j.case)
             voice_repository.apply_session_command(conn, tenant_id=tenant, session_id=voice_sid, command="disconnect")
-        j.sessions._sessions["unverified"] = AuthenticatedContext(
-            tenant, dict(j.guest.actor), "TRAVELER", frozenset({CONTACT_VERIFY}), session_id=uid(),
+            # 撤銷初始設定 identity_link，清空 bindings；單一 traveler 登入從未驗身狀態開始。
+            full_v1.append_identity(
+                conn, dict(j.link["identity"], status="REVOKED", revision=2, revocation=ref(north, uid())),
+                case_id=j.case,
+            )
+        j.bindings.clear()
+        j.guest = AuthenticatedContext(
+            tenant, dict(j.guest.actor), "TRAVELER", frozenset({CONTACT_VERIFY}),
+            session_id=j.route.binding["session"]["id"],
         )
+        j.sessions._sessions["traveler"] = j.guest
+
+        def make_att(aid, *, subject_id, purpose, visibility, media_kind="DOCUMENT", label="附件"):
+            return ManagedTravelerAttachment(
+                tenant_id=tenant, case_id=j.case, work_id=j.work, subject_id=subject_id, label=label,
+                attachment=VerifiedTextAttachment(
+                    attachment_id=aid, source_id=uid(), scope_id=tenant, evidence_ref_id=uid(),
+                    external_ref=f"upload:{aid[:8]}", source_revision="v1", observed_at="2026-12-20T11:00:00Z",
+                    purpose=purpose, visibility=visibility, retention="RETAINED",
+                    payload_hash=sha256(aid.encode("utf-8")).hexdigest(),
+                    media_kind=media_kind, content_ref_id=uid(), usage="ACTIVE",
+                ),
+            )
+
+        attachment_holder["items"] = [
+            make_att(att_booking, subject_id=j.guest.actor["actor_id"],
+                     purpose="BOOKING_DOCUMENT", visibility="internal", label="護照資料頁"),
+            make_att(att_inquiry, subject_id=j.guest.actor["actor_id"],
+                     purpose="INQUIRY_ATTACHMENT", visibility="traveler_visible", label="行程備註單"),
+            make_att(uid(), subject_id=uid(),
+                     purpose="INQUIRY_ATTACHMENT", visibility="traveler_visible", label="他人附件"),
+        ]
         self.sessions = j.sessions
         self.apps = {self.staff: j.app, j.guest.actor["actor_id"]: j.app}
         self.traveler_consents = {}
         self.ids = dict(tenant=tenant, staff=self.staff, intake=j.intake, booking=j.work,
-                        order=j.order_id, thread=thread, challenge=challenge_id)
+                        order=j.order_id, thread=thread, challenge=challenge_id,
+                        attachment_booking=att_booking, attachment_inquiry=att_inquiry)
+
+    def revoke_traveler_identity(self):
+        j = self.journey
+        with psycopg.connect(self.admin) as admin:
+            rev = admin.execute(
+                "SELECT max(revision) FROM identity_link WHERE tenant_id=%s AND id=%s",
+                (j.tenant, j.link["identity"]["link"]["id"]),
+            ).fetchone()[0]
+        with j.app._booking.repository.short_tx(j.tenant) as tx:
+            full_v1.append_identity(
+                tx, dict(j.link["identity"], status="REVOKED", revision=int(rev) + 1,
+                         revocation=dict(tenant_id=j.tenant, id=uid())),
+                case_id=j.case,
+            )
 
     def authorize_traveler_event(self, event_id, text):
         j = self.journey
@@ -855,7 +945,11 @@ class JourneyScenario(Scenario):
                 inbox_processed=rows("""SELECT count(*) FROM inbox_event
                     WHERE tenant_id=%s AND processing_status='PROCESSED'""", )[0][0],
                 retained_texts=rows("""SELECT count(*) FROM conversation_content
-                    WHERE tenant_id=%s AND kind='TEXT'""", )[0][0])
+                    WHERE tenant_id=%s AND kind='TEXT'""", )[0][0],
+                attachment_evidence=rows("""SELECT visibility, jsonb_array_length(envelope->'evidence_links'),
+                    envelope->'evidence_links'->0->'source'->>'purpose'
+                    FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
+                    AND envelope ? 'evidence_links'""", self.ids["thread"]))
 
 
 class Server(ThreadingMixIn, WSGIServer):
@@ -875,7 +969,7 @@ COMMANDS = ("cut", "switch_running_work", "together", "pbx", "disconnect_voice",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
             "move", "strip", "requote", "settle", "finish_refund", "revoke_content",
             "authorize_event", "revoke_event_content", "try_stale_ai_turn",
-            "authorize_traveler_event", "revoke_traveler_event",
+            "authorize_traveler_event", "revoke_traveler_event", "revoke_traveler_identity",
             "dispatch_booking", "settle_payment", "refund_trial", "dispatch_refund", "deliver_refund")
 
 

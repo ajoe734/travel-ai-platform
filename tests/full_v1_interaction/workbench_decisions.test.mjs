@@ -3676,21 +3676,17 @@ test('未驗身旅客可走驗身入口；錯碼不回訂單，驗證成功後�
     capabilities: ['traveler:contact:verify'] };
   const verifiedCtx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
     capabilities: ['traveler:work:read', 'traveler:contact:verify'] };
-  let step = 0;
+  let linked = false;
   const srv = server({ context: unlinkedCtx });
-  const calls = [];
-  srv.addRoute('/v1/context', () => json(step >= 2 ? verifiedCtx : unlinkedCtx));
+  srv.addRoute('/v1/context', () => json(linked ? verifiedCtx : unlinkedCtx));
   srv.addRoute('/v1/traveler/verify', options => {
     const body = JSON.parse(options.body);
-    step++;
     if (body.code !== '654321') return json({ status: 'FAILED', challenge_id: challengeId });
+    linked = true;
     return json({ status: 'VERIFIED', challenge_id: challengeId, verified_at: sourceAt, work_id: workId });
   });
   const d = environment();
-  const m = mount(d.doc, (path, options) => {
-    calls.push({ path, ...options });
-    return srv.fetchSession(path, options);
-  });
+  const m = mount(d.doc, srv.fetchSession);
   const html = () => d.e('threadApp').innerHTML;
   d.input('login-owner', 'guest');
   await d.click('login');
@@ -3708,10 +3704,34 @@ test('未驗身旅客可走驗身入口；錯碼不回訂單，驗證成功後�
   assert.doesNotMatch(html() + JSON.stringify(m.ui.state), /654321/);
 });
 
-test('旅客可執行詢問、更正、補件、文字語音接續與按需正文查閱，中斷後依 event_id 查核不重送且不寫入下載副本', async () => {
+test('F7 回歸：verify 回 VERIFIED 但重讀 context 無讀取權時不得宣告驗證完成', async () => {
+  const challengeId = '55555555-5555-4555-8555-555555555555';
+  const workId = '11111111-1111-4111-8111-111111111119';
+  const unlinkedCtx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
+    capabilities: ['traveler:contact:verify'] };
+  const srv = server({ context: unlinkedCtx });
+  srv.addRoute('/v1/context', () => json(unlinkedCtx));
+  srv.addRoute('/v1/traveler/verify', () =>
+    json({ status: 'VERIFIED', challenge_id: challengeId, verified_at: sourceAt, work_id: workId }));
+  const d = environment();
+  mount(d.doc, srv.fetchSession);
+  const html = () => d.e('threadApp').innerHTML;
+  d.input('login-owner', 'guest');
+  await d.click('login');
+  d.input('verify-challenge-id', challengeId);
+  d.input('verify-code', '654321');
+  await d.click('verify-traveler');
+  assert.doesNotMatch(html(), /身分驗證完成/);
+  assert.doesNotMatch(html(), new RegExp(workId));
+  assert.match(html(), /尚未取得行程讀取權限/);
+  assert.match(html(), /目前身分無法查看行程/);
+});
+
+test('旅客可執行詢問、更正、受管補件、文字語音接續與按需正文查閱，中斷後依 event_id 或收據查核不重送且不寫入下載副本', async () => {
   const msgCtx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
     capabilities: ['traveler:work:read', 'traveler:contact:read', 'traveler:contact:message'] };
   const ev1 = '11111111-1111-4111-8111-111111111111';
+  const attId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
   const work = {
     work_id: 'booking-1', status: 'RUNNING', order_ref: null, next_step: '請依通知接續',
     contact: {
@@ -3719,24 +3739,24 @@ test('旅客可執行詢問、更正、補件、文字語音接續與按需正�
       sessions: [{ channel: 'VOICE', status: 'DISCONNECTED' }, { channel: 'WEB', status: 'ACTIVE' }],
       events: [{ event_id: ev1, sequence: 1, event_type: 'INBOUND_MESSAGE',
         channel_type: 'WEB', occurred_at: sourceAt, content_available: true }],
+      attachments: [{ attachment_id: attId, purpose: 'COMPLAINT_EVIDENCE', media_kind: 'IMAGE', label: '收據照片' }],
       available_actions: ['ask', 'correct', 'attach', 'resume'],
     },
   };
   const d = await openTraveler(work, msgCtx);
   assert.match(d.html(), /語音（已斷線） → 網站文字（進行中）/);
   assert.ok(d.html().includes('id="traveler-conversation-forms"'));
+  assert.ok(d.html().includes('id="traveler-attach-id"') && !d.html().includes('traveler-attach-ref'));
   // 表單區必須在 #traveler-result 外，確保下載副本不包含私人補件或輸入內容
   const resultIdx = d.html().indexOf('id="traveler-result"');
   const formsIdx = d.html().indexOf('id="traveler-conversation-forms"');
   assert.ok(resultIdx !== -1 && formsIdx > resultIdx);
 
-  // 非法補件參考（網址）被擋下，不送請求
-  d.input('traveler-attach-purpose', 'INQUIRY_ATTACHMENT');
-  d.input('traveler-attach-kind', 'DOCUMENT');
-  d.input('traveler-attach-ref', 'https://evil.example/doc');
+  // 未選擇受管附件時不送出
+  d.input('traveler-attach-id', '');
   d.input('traveler-attach-note', '說明');
   await d.click('attach');
-  assert.match(d.e('traveler-error').textContent, /非網址參考編號/);
+  assert.match(d.e('traveler-error').textContent, /選擇已上傳的受管附件/);
   assert.ok(!d.calls.some(c => c.path.endsWith('/attach')));
 
   // Case 1：詢問已落地但回覆中斷 -> 自動 recheck 由 events[].event_id 查核解除待查
@@ -3776,27 +3796,30 @@ test('旅客可執行詢問、更正、補件、文字語音接續與按需正�
   assert.equal(correctKeys[0], correctKeys[1]);
   assert.equal(d.m.ui.state.pending, undefined);
 
-  // 合法補件、接續
-  for (const [action, bodySetup] of [
-    ['attach', () => {
-      d.input('traveler-attach-purpose', 'COMPLAINT_EVIDENCE');
-      d.input('traveler-attach-kind', 'IMAGE');
-      d.input('traveler-attach-ref', 'img-2026-01');
-      d.input('traveler-attach-note', '收據照片');
-    }],
-    ['resume', () => {
-      d.input('traveler-resume-ref', 'voice-1');
-      d.input('traveler-resume-message', '接續剛才通話');
-    }],
-  ]) {
-    d.srv.addRoute(`/v1/traveler/works/booking-1/${action}`, options => json({
-      work_id: 'booking-1', event_id: options.headers['Idempotency-Key'],
-      action, outcome: 'CREATED', channel: 'WEB',
-    }));
-    bodySetup();
-    await d.click(action);
-    assert.equal(d.calls.filter(c => c.path.endsWith('/' + action)).length, 1);
-  }
+  // 受管補件（internal/restricted 回覆中斷 -> 透過 contact.receipts 查核解除）
+  let attachBody, attachKey;
+  d.srv.addRoute('/v1/traveler/works/booking-1/attach', options => {
+    attachBody = JSON.parse(options.body);
+    attachKey = options.headers['Idempotency-Key'];
+    d.work.contact.receipts = [{ event_id: attachKey, occurred_at: sourceAt }];
+    throw new Error('network cut after restricted attach');
+  });
+  d.input('traveler-attach-id', attId);
+  d.input('traveler-attach-note', '收據照片');
+  await d.click('attach');
+  assert.deepEqual(attachBody, { attachment_id: attId, purpose: 'COMPLAINT_EVIDENCE', note: '收據照片' });
+  assert.equal(d.m.ui.state.pending, undefined);
+  assert.ok(d.html().includes('id="traveler-receipts-list"'));
+
+  // 合法接續
+  d.srv.addRoute('/v1/traveler/works/booking-1/resume', options => json({
+    work_id: 'booking-1', event_id: options.headers['Idempotency-Key'],
+    action: 'resume', outcome: 'CREATED', channel: 'WEB',
+  }));
+  d.input('traveler-resume-ref', 'voice-1');
+  d.input('traveler-resume-message', '接續剛才通話');
+  await d.click('resume');
+  assert.equal(d.calls.filter(c => c.path.endsWith('/resume')).length, 1);
 
   // 按需讀取本人正文，登出後清除內容
   d.srv.addRoute(`/v1/traveler/works/booking-1/events/${ev1}/text`, () =>
@@ -3805,6 +3828,61 @@ test('旅客可執行詢問、更正、補件、文字語音接續與按需正�
   assert.equal(d.e(`traveler-event-content-${ev1}`).textContent, '本人已授權正文');
   await d.click('logout');
   assert.doesNotMatch(d.html(), /本人已授權正文/);
+});
+
+test('F6/F8 回歸：無受管附件不顯示補件表單；跨登入查無原訊息可解除且不封鎖要求真人', async () => {
+  const ctx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
+    capabilities: ['traveler:work:read', 'traveler:contact:read', 'traveler:contact:message', 'traveler:contact:human'] };
+  const ev1 = '11111111-1111-4111-8111-111111111111';
+  const work = {
+    work_id: 'booking-1', status: 'RUNNING', order_ref: null, next_step: '請依通知接續',
+    contact: {
+      brand: '溪谷旅行', channel: 'WEB', status: 'AI_ACTIVE', owner_epoch: 1,
+      sessions: [{ channel: 'WEB', status: 'ACTIVE' }],
+      events: [{ event_id: ev1, sequence: 1, event_type: 'INBOUND_MESSAGE',
+        channel_type: 'WEB', occurred_at: sourceAt, content_available: true }],
+      available_actions: ['human', 'ask', 'correct', 'attach', 'resume'],
+    },
+  };
+  const d = await openTraveler(work, ctx);
+  assert.ok(!d.html().includes('id="traveler-attach-btn"'));
+  assert.ok(!d.m.ui.state.actions.includes('attach'));
+
+  // ask 未送達即中斷 -> #human-btn 仍可用
+  d.srv.addRoute('/v1/traveler/works/booking-1/ask', () => { throw new Error('network cut'); });
+  d.input('traveler-ask-message', '跨登入應清空的原文');
+  await d.click('ask');
+  assert.equal(d.m.ui.state.canRetry, true);
+  assert.ok(d.html().includes('id="human-btn"'));
+
+  // 登出再登入同一工作 -> 不保留原文、canRetry=false、canDismissPending=true、不鎖死要求真人
+  await d.click('logout');
+  d.input('login-owner', 'guest');
+  await d.click('login');
+  d.input('traveler-work-id', 'booking-1');
+  await d.click('open-traveler-work');
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /跨登入應清空的原文/);
+  assert.equal(d.m.ui.state.canRetry, false);
+  assert.equal(d.m.ui.state.canDismissPending, true);
+  assert.ok(d.m.ui.state.actions.includes('human'));
+  assert.ok(d.html().includes('id="human-btn"'));
+  assert.ok(d.html().includes('id="dismiss-traveler-pending-btn"'));
+
+  // 要求真人可正常送出且不解除訊息待查；之後確認解除可恢復詢問表單
+  d.srv.addRoute('/v1/traveler/works/booking-1/human', () => {
+    d.work.contact.status = 'HUMAN_REQUESTED';
+    d.work.contact.owner_epoch = 2;
+    d.work.contact.available_actions = ['ask', 'correct', 'resume'];
+    return json({ work_id: 'booking-1', status: 'HUMAN_REQUESTED', owner_epoch: 2 });
+  });
+  await d.click('human');
+  assert.equal(d.work.contact.status, 'HUMAN_REQUESTED');
+  assert.equal(d.m.ui.state.canDismissPending, true);
+
+  await d.click('dismiss-traveler-pending');
+  assert.equal(d.m.ui.state.pending, undefined);
+  assert.ok(d.m.ui.state.actions.includes('ask'));
+  assert.ok(d.html().includes('id="traveler-ask-btn"'));
 });
 
 test('旅客正文讀取被撤權或中斷時隱藏按鈕且不殘留文字', async () => {

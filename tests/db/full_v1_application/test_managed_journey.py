@@ -85,7 +85,7 @@ def dispatch_after_lost_response(rebuild, merchant, connector, task_id, monkeypa
 
 
 def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None,
-                    retain_until=None, traveler_verifier=None):
+                    retain_until=None, traveler_verifier=None, traveler_attachments=None):
     """PG 與瀏覽器共用原案件、登入、報價、受管工廠與供應商帳本。"""
     from services.application.traveler import CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ
     tenant, amount = north["store"], 8402
@@ -117,7 +117,7 @@ def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None,
         "other": replace(guest, actor=dict(guest.actor, actor_id=uid())), "wrong-session": replace(guest, session_id=uid())})
     bindings, refunds = {}, {}
     connect = partial(db.connect, app_database_url)
-    journey = SimpleNamespace(merchant=merchant, guest=guest, source=source, route=route, terms=terms, intake=intake,
+    journey = SimpleNamespace(merchant=merchant, guest=guest, link=link, source=source, route=route, terms=terms, intake=intake,
         amount=amount, bindings=bindings, refunds=refunds, sessions=sessions, tenant=tenant, case=north["case"],
         request=dict(requirements=product, party_size=route.request.party), work=None, order_id=None, complaint=None)
     thread = route.binding["thread"]["id"]
@@ -125,14 +125,14 @@ def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None,
     def authorize(conn, ctx, target, action):
         if action in GUEST_COMPLAINT | STAFF_COMPLAINT:
             return bool(journey.complaint and (
-                (ctx == guest and action in GUEST_COMPLAINT and target == thread)
+                (ctx == journey.guest and action in GUEST_COMPLAINT and target == thread)
                 or (ctx == merchant and action in STAFF_COMPLAINT and target in (thread, journey.complaint))))
         if target == thread:
-            return (ctx == guest and action in contacts) or (ctx == merchant and action == "claim" and bool(claims))
+            return (ctx == journey.guest and action in contacts) or (ctx == merchant and action == "claim" and bool(claims))
         return ctx.tenant_id == tenant and bool(target) and target in (intake, journey.work)
 
     def deadline(conn, ctx, work, complaint):
-        if ctx in (merchant, guest) and work == journey.work and complaint and complaint == journey.complaint:
+        if ctx in (merchant, journey.guest) and work == journey.work and complaint and complaint == journey.complaint:
             return datetime(2098, 1, 15, 10, tzinfo=timezone.utc)
 
     def live_binding(tx, ctx, wid, *, purpose):
@@ -162,7 +162,7 @@ def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None,
             refund_source=lambda _, store, wid, oid, pid: refunds.get((store, wid, oid, pid)),
             traveler_binding=live_binding,
             traveler_brands={tenant: "溪谷旅行"}, complaint_deadline=deadline,
-            traveler_verifier=traveler_verifier)
+            traveler_verifier=traveler_verifier, traveler_attachments=traveler_attachments)
 
     def grant(wid, purpose):
         resource = wid if purpose in contacts else journey.order_id
@@ -175,7 +175,7 @@ def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None,
                 history = text.load_text_thread_state(tx, thread_id=thread)
                 binding = dict(binding, owner=lease["owner"], owner_epoch=lease["owner_epoch"],
                                thread_revision=history["revision"])
-            bindings[wid, purpose] = grant_for_work(tx, link, binding, work=wid, resource=resource, purpose=purpose)
+            bindings[wid, purpose] = grant_for_work(tx, journey.link, binding, work=wid, resource=resource, purpose=purpose)
 
     journey.app, journey.rebuild, journey.grant = rebuild(), rebuild, grant
     return journey

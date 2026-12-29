@@ -39,7 +39,7 @@ export const groups = {
     human: 'expected_epoch',
     ask: 'message',
     correct: 'correction',
-    attach: 'purpose media_kind reference note',
+    attach: 'attachment_id purpose note',
     resume: 'reference message',
     reopen: 'operation complaint_id expected_revision expected_due_at reason evidence unresolved_items',
   },
@@ -56,7 +56,7 @@ export function check(ok, code = 'INVALID_REQUEST') {
   if (!ok) throw Object.assign(new Error(code), { code });
 }
 const within = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
-const bounded = (s, min, max) => text(s) && within([...s].length, min, max);
+const bounded = (s, min, max) => text(s) && !s.includes('\0') && within([...s].length, min, max);
 
 export const identifier = value => text(value) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 export const instant = value => text(value) && /T.*(Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value));
@@ -133,9 +133,8 @@ export function validate(group, action, body) {
     check(bounded(body.correction, 1, 4000), 'correction');
   }
   if (group === 'travelerWork' && action === 'attach') {
+    check(identifier(body.attachment_id), 'attachment_id');
     check(ATTACHMENT_PURPOSES.includes(body.purpose), 'purpose');
-    check(ATTACHMENT_MEDIA_KINDS.includes(body.media_kind), 'media_kind');
-    check(reportReference(body.reference), 'reference');
     check(bounded(body.note, 1, 1000), 'note');
   }
   if (group === 'travelerWork' && action === 'resume') {

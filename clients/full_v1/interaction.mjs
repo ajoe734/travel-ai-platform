@@ -136,7 +136,8 @@ function workReconciliation(pending, data) {
 
 function mayRecheck(pending, action) {
   return ['verify', 'reconcile'].includes(action) || (action === 'payment-return' &&
-    ['payment-handoff', 'payment-return'].includes(pending.action));
+    ['payment-handoff', 'payment-return'].includes(pending.action)) ||
+    (action === 'human' && travelerMessageAction(pending.action));
 }
 
 function projection(group, result, context) {
@@ -578,12 +579,14 @@ export class Interaction {
           this.#state.canRetry = view.version === pending.body.expected_epoch && view.actions.includes('human');
         }
         if (route.group === 'travelerWork' && travelerMessageAction(pending.action)) {
-          if (view.data?.contact?.events?.some(e => e.event_id === pending.key)) {
+          if (view.data?.contact?.events?.some(e => e.event_id === pending.key) ||
+              view.data?.contact?.receipts?.some(r => r.event_id === pending.key)) {
             this.#pending.delete(resource);
             return;
           }
-          this.#state.canRetry = Boolean(view.actions.includes(pending.action) &&
-            object(pending.body) && Object.keys(pending.body).length > 0);
+          const hasBody = object(pending.body) && Object.keys(pending.body).length > 0;
+          this.#state.canRetry = Boolean(view.actions.includes(pending.action) && hasBody);
+          this.#state.canDismissPending = !hasBody;
         }
         if ((route.group === 'travelerWork' && pending.action === 'reopen') ||
             (route.group === 'work' && complaintAction(pending.action))) {
@@ -695,6 +698,8 @@ export class Interaction {
     validate(route.group, action, body);
     if (complaintAction(action)) check(canHandleComplaint(data, action, body), 'STALE_FORM');
     if (route.group === 'travelerWork') check(action === 'reopen' ? canReopen(data.complaint, body) :
+      action === 'attach' ? Boolean(data?.contact?.available_actions?.includes('attach') &&
+        data?.contact?.attachments?.some(a => a.attachment_id === body.attachment_id && a.purpose === body.purpose)) :
       travelerMessageAction(action) ? Boolean(data?.contact?.available_actions?.includes(action)) :
         version === body.expected_epoch, 'STALE_FORM');
     if (route.group === 'notifications') check(canMarkNotification(data, action, body), 'STALE_FORM');

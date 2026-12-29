@@ -427,8 +427,11 @@ def test_traveler_verify_python_to_node_round_trip(traveler_chat):
     from tests.full_v1.authorization.test_identity_link import END, TENANT, ref
 
     READ = "traveler:work:read"
+    # 初始撤銷連結，且僅具 CONTACT_VERIFY 能力；不換分身、不在 dispatch 塞 READ。
+    chat.grants[READ].link["revoked_at"] = CHAT_NOW
     chat.session = replace(chat.session, capabilities=frozenset({CONTACT_VERIFY}))
     verified = False
+    rechecked_after_open = False
 
     def verifier(c, ctx, *, challenge_id, code, key):
         nonlocal verified
@@ -443,19 +446,27 @@ def test_traveler_verify_python_to_node_round_trip(traveler_chat):
             expires_at=END, evidence_ref=ref(8),
         )
         expected = dict(conversation=ref(3), channel_identity=ref(5), subject=ref(4))
+        # 由 verifier 建立／恢復有效連結並更新該旅客實際授權
+        chat.grants[READ].link["revoked_at"] = None
+        chat.grants[READ].link["challenge"] = challenge
+        chat.grants[READ].link["identity"]["proof"] = challenge["evidence_ref"]
+        chat.session = replace(chat.session, capabilities=frozenset({READ, CONTACT_VERIFY}))
         return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=chat.work_id)
 
     chat.verifier = verifier
 
     def dispatch(token, method, path, **options):
+        nonlocal rechecked_after_open
         assert token == "guest"
-        result = call(chat.app, method, path, token=token, **options)
-        if method == "POST" and path == "/v1/traveler/verify" and verified:
-            chat.session = replace(chat.session, capabilities=frozenset({READ, CONTACT_VERIFY}))
-        return result
+        if method == "GET" and path == f"/v1/traveler/works/{chat.work_id}":
+            if rechecked_after_open:
+                chat.grants[READ].link["revoked_at"] = CHAT_NOW
+            else:
+                rechecked_after_open = True
+        return call(chat.app, method, path, token=token, **options)
 
     _run_client(dict(scenario="traveler-verify", challengeId=CHALLENGE_ID, work=chat.work_id, now=CHAT_NOW), dispatch)
-    assert verified is True
+    assert verified is True and rechecked_after_open is True
 
 
 @pytest.mark.parametrize("suite", CASES)

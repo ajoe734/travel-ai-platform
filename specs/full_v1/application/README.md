@@ -127,16 +127,22 @@
     `GET`/`HEAD /v1/traveler/works/{id}/events/{event_id}/text`：
     要求真人另需 `traveler:contact:read`、`traveler:contact:human` 與目前有效的文字渠道會話，
     僅將租約轉為 `HUMAN_REQUESTED`，真正由人員認領接通才顯示已接手。
-    旅客提問、更正、用途明確補件、文字／語音接續另需 `traveler:contact:message` 及綁定同案同會話的獨立 Binding 1.1；
-    每次重驗據點、案件、本人、用途、期限與外部關單（`active_channel_session`），拒絕語音會話直接送文字。
+    旅客提問、更正、受管補件、文字／語音接續另需 `traveler:contact:message` 及綁定同案同會話的獨立 Binding 1.1；
+    每次重驗據點、案件、本人、用途、期限與外部關單（`active_channel_session`），拒絕語音會話直接送文字與含 NUL（`\x00`）控制字元之請求（回 `400`）。
+    受管補件（`POST /v1/traveler/works/{id}/attach`）僅接受 `{attachment_id, purpose, note}`，由受管附件來源（`traveler_attachments`）解析為本人同案且 `usage="ACTIVE"` 之 `VerifiedTextAttachment`，
+    伺服器端決定 `payload_hash`、`media_kind` 與可見性並遵守 `connectors/messaging/text.py::ALLOWED_ATTACHMENT_VISIBILITIES`（`BOOKING_DOCUMENT`、`COMPLAINT_EVIDENCE` 僅限 `internal`／`restricted`），寫入合法 `EvidenceLink` 1.1；
+    未組裝附件來源或無可用附件時不開放 `attach` 且直接呼叫回 `422 CAPABILITY_UNAVAILABLE`，查無、他人、他案、他工作、歷史項目或用途不符一律回 `403`。
     所有寫入均走既有 `services.conversations.inbound.receive_inbound_message`、`conversation_repository.project_inbound_event`
     與 `content_access.retain_content`，保留標準 UUID `Idempotency-Key` 去重與衝突隔離（`409 IDEMPOTENCY_CONFLICT`）；
-    `events` 投影經 `project_workbench_timeline(viewer_kind="CUSTOMER", allowed_visibilities={"traveler_visible"})`
+    `events` 投影經 `project_workbench_timeline(viewer_kind="CUSTOMER", allowed_visibilities={"traveler_visible"}, can_view_transcript=False)`
     與 `readable_text_events(..., purpose="TRAVELER_SELF_REVIEW")` 過濾，正文按需讀取並使用 `private, no-store`，
-    與商家 `CASE_REVIEW` 授權相互隔離。
-  - `POST /v1/traveler/verify`：未連結旅客於取得 `traveler:contact:verify` 能力時可送出 `{challenge_id, code}`，
+    與商家 `CASE_REVIEW` 授權相互隔離。非公開補件事件不出現於 `contact.events`，另於 `contact.receipts` 僅輸出 `{event_id, occurred_at}` 供中斷查核。
+    限制：目前旅客端 `can_view_transcript=False`，不呈現語音逐字稿原文；`resume.reference` 仍為自由文字（僅限長度與非空白／無 NUL 檢查），尚未核對實際語音／文字會話識別。
+  - `POST /v1/traveler/verify`：未連結旅客於取得 `traveler:contact:verify` 能力時可送出 `{challenge_id, code}`（不含 NUL 字元），
     經 `services.conversations.identity_link.identity_challenge_state` 重驗挑戰主體、時限與結果；
-    失敗／過期／不符一律不回傳 `work_id` 或訂單資料，未組裝 verifier 時回 `422 CAPABILITY_UNAVAILABLE`。
+    OTP 驗證成功時須在同一交易內以既有 `append_verified_identity`／`thread_scope.issue_grant`（或受管目錄）建立連結與授權，
+    並於回應前由 `verified_binding` 與 `PostgresIdentityLinkReader` 無條件讀回確認目前有效、未撤銷且屬本人同案同挑戰，否則回 `FAILED`／`MISMATCH` 且不回傳 `work_id`。
+    前端須依重新取得之 `/v1/context` 是否具備 `traveler:work:read` 才宣告驗證完成。未組裝 verifier 時回 `422 CAPABILITY_UNAVAILABLE`。
   - `complaint`、`POST /v1/journeys/{work}/complain`（旅客 `operation=REOPEN` 及商家 `FOLLOW_UP`／`RESOLVE`）：
     客訴查詢須具 `traveler:complaint:read` 與綁定原客訴的獨立 Binding 1.1；旅客重開另需 `traveler:complaint:reopen`
     並核對 `expected_revision`、`expected_due_at`、`reason`、`evidence`、`unresolved_items`。
@@ -172,7 +178,7 @@
 | `POST /v1/bookings/{work}/payment-handoff` | `traveler:booking:confirm`（`TRAVELER`） | 空物件；回傳原付款交接連結與金額（詳見 v1.2「旅客付款交接與返回查核」）。 |
 | `POST /v1/bookings/{work}/payment-return` | `traveler:booking:confirm`（`TRAVELER`） | 空物件；依原鍵向原收款端查核付款狀態，不接受前端結果。 |
 | `GET /v1/traveler/works/{id}` | `traveler:work:read` | 旅客安全投影（依授權額外輸出 `order`、`booking`、`contact`、`refund_preview`、`complaint`）。 |
-| `POST /v1/traveler/verify` | `traveler:contact:verify`（`TRAVELER`） | 未連結旅客驗身挑戰核對（`{challenge_id, code}`）；經 `identity_challenge_state` 重驗，未過驗不回傳訂單或 `work_id`。 |
+| `POST /v1/traveler/verify` | `traveler:contact:verify`（`TRAVELER`） | 未連結旅客驗身挑戰核對（`{challenge_id, code}`）；經 `identity_challenge_state` 重驗並讀回有效 `identity_link`／`session_grant` 才回傳 `VERIFIED` 與本人 `work_id`。 |
 | `POST /v1/traveler/works/{id}/human` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:human` | 旅客要求真人接續，僅轉 `HUMAN_REQUESTED`。 |
 | `POST /v1/traveler/works/{id}/{ask,correct,attach,resume}` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:message` | 旅客沿原 `ConversationThread` 與 `receive_inbound_message` 送出提問、更正、用途明確補件或文字／語音接續；UUID `Idempotency-Key` 去重與衝突隔離。 |
 | `GET`/`HEAD /v1/traveler/works/{id}/events/{event_id}/text` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:message` | 旅客按需讀取本人 `traveler_visible` 事件正文（`TRAVELER_SELF_REVIEW`）；與商家 `CASE_REVIEW` 隔離。 |
