@@ -364,3 +364,17 @@ python3 -m pytest -q tests/ci/test_ci_select_tests.py::test_selection_on_the_cur
 - **設計稿**。沿用 UX 2.1 的工作台互動，核對 Google 設計規格中的資訊與動作。Google 正式稿及視覺簽核未驗。
 - **實機**。手機瀏覽器、螢幕閱讀器及裝置縮放未驗。引擎模擬與等效重排另計。
 - **外部及上線**。沒有部署、對外發送、付費、供應商實單、付款或退款，未代簽驗收。
+
+### 交審前的瀏覽器重現與修正
+
+PR head `84c902347acb1b5ec12e9557e8f6152a09b49bd7`，實際檢出 `7c4c4cd6ea6121163f9c1fdcd04c9a2588f850fd`。
+[快速檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/52421207725/job/162157359595)
+兩組各 1,128 和 2,007 項通過。[合成瀏覽器](https://github.com/ajoe734/travel-ai-platform/actions/runs/52421244146/job/162157492315)
+57 通過、6 失敗、0 略過。在切店後輸入「山海」，Tab 從目標經狀態和類型走到更新日期，
+Chromium 與 WebKit 的 320、390、1280 px 均在 `work-date` 外框失敗，後續未收到搜尋請求。
+
+`2aa7058d283460b1b8ffc3a1631a5356fb365a11` 在原生日期欄位用 `:focus-within` 涵蓋內部焦點。
+`switchStoreReflowed` 明確要求 Tab 抵達日期欄位及搜尋按鈕。日期每一站皆驗焦點、3 px 實線、
+2 px 外距，並以 `focusPixels` 要求對比至少 3:1 的變動像素達周長一半。其餘控制項保留原斷言。
+另將唯讀通知的禁止操作檢查擴至舊名及 `mark-read`。同上本機回歸命令 1,495 通過，退出 0。
+修正後的瀏覽器結果以交接 SHA 的完整檢查為準。
