@@ -545,3 +545,72 @@ done
   [PR #598 checks](https://github.com/ajoe734/travel-ai-platform/pull/598/checks)。
   VM 禁止啟動服務，未執行 PG 或瀏覽器。Claude 獨審、核准後同 SHA 完整 CI、合併及外部驗收另記。
   Google 正式稿及視覺簽核未驗。手機實機與輔具未驗。未部署、付費、對外送訊息或執行真實交易。
+
+## 第八輪 FV1-UI-WORKSPACE（2026-12-29）
+
+### 原租約失效後工作與對話仍被鎖住
+
+Claude 獨審 [PR #598](https://github.com/ajoe734/travel-ai-platform/pull/598) 的
+`be2eff23d1fac49fd12921bab6daaa3bcffffc7f`，確認前輪重登、離頁和空白原因已修正，退回以下兩種觸發。
+第七輪所述「另一租約不能解鎖」已由本輪[續辦查核契約](../../../specs/full_v1/application/timeline.md)
+取代。解除原請求的重送限制與認定接手或交還成功須分別判斷。
+
+依據為 `services/execution/engine.py` 的 `take_over_work`、`return_work_to_ai`，兩者在鎖內核對
+原租約。`services/conversations/timeline_projection.py` 的 `_project_ownership` 提供有效性和 epoch。
+`services/application/threads.py` 的 `ThreadRuntime.workbench` 以據點交易核對登入者，
+`read_work_takeover_evidence` 以原事件及歷史租約核對本人。這輪未變更伺服器、資料表或授權。
+
+| 觸發與驗收 | 舊版實際結果 → 修正版結果 | 修改位置及固定 TAP 案號 | 證據層級與限制 |
+| --- | --- | --- | --- |
+| P1 a，UI-10、11，J-11、15 | `claim` 成立，`take-over` 未送達回 504。查無後租約到期、epoch 改變、attempt 改變、停用或換人。重送遇 409，舊版仍在查核頁。新版再讀租約、查無原事件後回到最新對話，明示無法確認。重開工作可看分項進度、停止及排程。 | `Interaction.checkWorkLease`、`recheckWork`、`finishWork`，116–120。121 核對 409 時若已有本人事件仍認為成功。130 核對租約未變時留原鍵，原事件晚到仍可查回。 | 正式 HTTP client、DOM 與 HTTP 回應替身。409 來自模擬，PG 另驗。 |
+| P1 b，UI-01、03、11，J-04、15 | `release` 後 `return-to-ai` 生效但回應中斷，旅客再次排隊到 epoch 7、attempt-2。舊版新 `claim` 送出 0 次。新版清單查核及對話接手都能結束舊鍵，連按只送一次 epoch 7 的 `claim`，再以 epoch 8、新 attempt 及新原因送一次 `take-over`。 | `beforeLeaseChange`、`checkWorkLease`，122–129 同時涵蓋原接手未送達、交還後再排隊及兩入口重登。114 改驗另一 attempt 的 `AI_ACTIVE` 只提示衝突。135 在按下接手後又換租約，兩段均零寫入。 | 同分頁受管選店。Case 或 Work 已換或關聯不明時仍不可冒認原交還，原 89 項 Thread DOM 回歸保留。 |
+| 反向及前輪 P1-A、P1-B、P2，UI-01、03、23，J-16，V1-AT-048 | 舊版接手查核略過租約讀取。新版逾時、503、回應不完整均留原鍵，禁止重送。讀取途中登出，舊回應不再發查核請求。 | 131–134 及 76–115。保留換人、換 owner、跨店、401、403、降唯讀、離頁、重登、連按與空白原因反例。 | 服務回應模擬。原原因已清除而租約仍有效、事件仍查無時，只能返回或再查，不能補送舊內容。 |
+| UI-12、23，J-04、11、15、16，V1-AT-047、060 | 既有決定、搜尋、通知、交代與排程仍由相同入口抵達。已讀及解除查核均不改變工作完成條件。 | 第五輪「UI、旅程與操作證據」、第六輪選店及第七輪重登入口。保留 DEV-71 決定內容 6 項和原鍵查核案例。 | 本機非 DB 及原型檢查。瀏覽器、正式設計稿與實機分列如下。 |
+
+### 正式請求、操作與刪改
+
+- 續用 `clients/full_v1/thread-workbench.html`、`application.mjs`、`interaction.mjs` 和
+  `thread-workbench.mjs`。移除只認 `VERIFIED` 才解除、接手直接查事件及新 `claim` 一律轉待查頁的分支。
+  查核回傳是否已可解除、是否與按下按鈕時的租約相符及判定結果。衝突提示只屬於該次重讀。
+  未新增入口、儲存、旗標開關或依賴。失聯重試仍由 `Interaction.resend` 使用原鍵與完整原內容。
+- 工作頁重送 `POST /v1/workbench/works/s1/take-over` 遇 409，依序
+  `GET /v1/workbench/works/s1/status`、`GET /v1/threads/t1/timeline`、
+  `POST /v1/threads/t1/takeover-evidence`。最後一筆帶原 `case_id`、`work_id`、`attempt_id`、`owner_epoch`。
+  先查事件會漏掉兩次讀取間才落地的接手。交還只需重讀原對話。從對話續辦回原 Thread，
+  清單、搜尋及通知則重讀原工作。查核中換店或離頁，舊回應不能解除當前待查鍵。
+- 沿用瀏覽器 CI 的工作與案例。桌面 `NEG-06` 以 Tab、Enter 驗交還中斷後再排隊及新接手。
+  `CUT-RETURN` 在 320 CSS px 重登後核對新增的 timeline 讀取與返回焦點。`MOVED-TAKEOVER` 另在
+  320 CSS px 以 Enter 操作，第一筆於網路邊界攔下，另一分頁的同人以原 epoch 交還，再由原頁
+  重送。檢查 409、租約及事件的先後次序、原鍵與內容、返回標題焦點、重開工作及資料庫指紋。
+  本機只直接呼叫 `Scenario.handle` 和正式 `mount`，模擬兩路分別得到 `AI_RESUME_PENDING` 和
+  `HUMAN_ACTIVE`，退出 0。此探針沒有啟動伺服器或瀏覽器，沒有驗證焦點或 PG。
+
+### 相同測試重跑與結果
+
+原 `be2eff23` 的 115 項全部通過。先在 `099264b3` 固定 `leaseDesk` 回歸並同步 `node_tap.py`
+的精確數量，再由 `079a2b81` 修正，`2d74302dcb1a43a7de5dab89c5ea823a28d7c0be` 補瀏覽器案例。
+以相同 135 項重跑，`be2eff23` 通過 115、失敗 20（114、116–129、131–135），退出 1。
+121 的失敗是舊版少讀一次 Thread。新版 135 通過，退出 0。兩版均無略過或取消。
+
+```bash
+fixed=2d74302d
+for rev in be2eff23 "$fixed"; do
+  out=$(mktemp -d)
+  git archive "$rev" clients/full_v1 | tar -xC "$out"
+  git archive "$fixed" tests/full_v1_interaction/{workbench_decisions.test.mjs,workbench_dom.mjs} | tar -xC "$out"
+  code=0
+  node --test-reporter=tap "$out/tests/full_v1_interaction/workbench_decisions.test.mjs" > "$out/compare.tap" || code=$?
+  echo "$rev exit=$code $out/compare.tap"
+  grep -E '^not ok|^# (pass|fail|skipped|cancelled)' "$out/compare.tap"
+done
+```
+
+- **本機回歸**　`2d74302d`，Python 3.12.3、pytest 8.3.4、psycopg 3.2.3、Node 24.22.3。
+  使用第五輪「驗證分層與重跑」命令，1,498 通過、0 略過、1,544 則警告，退出 0。
+  內含 Node 四套 55、31、89、135 項。舊版 `867d35bb` 的預期失敗另核對。WSGI 直接傳遞請求，
+  資料庫與供應商為替身。第五輪靜態命令、`py_compile`、`node --check`、`git diff --check` 退出 0，
+  原件 12 份、清冊 12 項、原型 18 項、前端 11 項、決定內容 6 項通過。
+- **交審與未驗範圍**　最終文件提交、遠端與 PR head、快檢及檢出 SHA 見原卡交審紀錄與
+  [PR #598 checks](https://github.com/ajoe734/travel-ai-platform/pull/598/checks)。VM 未開服務。
+  Claude 獨審及核准後同 SHA 完整 CI（含 PG、遷移、兩套瀏覽器）待驗，合併與驗收由派工器記錄。
+  Google 正式稿與視覺簽核未驗。手機實機與輔具未驗。未部署、付費、對外發訊息或執行交易。

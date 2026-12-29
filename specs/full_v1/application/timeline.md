@@ -769,7 +769,8 @@ Thread 的回覆租約（`reply_lease`），不會變更 Case／Work 的 `curren
 
 ### 續辦 Work 的查核（VOICE-E2E-TRAVEL-01-DEV-62）
 
-FV1-UI-WORKSPACE 以 `39343608` 為基線修訂。Thread 有活動 Work 時，按接手先以
+FV1-UI-WORKSPACE 以 `39343608` 為基線加入跨入口查核，本輪依 `be2eff23` 修訂原租約失效時的處理。
+Thread 有活動 Work 時，按接手先以
 `forms.mjs` 的 `text` 核對原因。空白時提示並聚焦原欄位，`claim` 和 `take-over` 都不送出。
 第一段成功而尚未發出第二段時，`leases` 按 Thread 保留待續辦內容。讀取或欄位驗證
 失敗不構成結果不明。只有 `Interaction.submit()` 建立 Work 操作鍵後才移除該筆 Thread 續辦。
@@ -778,17 +779,24 @@ FV1-UI-WORKSPACE 以 `39343608` 為基線修訂。Thread 有活動 Work 時，�
 從清單、搜尋、通知深連結或原對話進入，均由 `Interaction.checkWorkLease()` 核對。
 重讀 Work 狀態本身不能解除待查。查核與重試不建立第二筆續辦。
 
-| 續辦 | 查核方式 | 查到後 |
-| --- | --- | --- |
-| `take-over` | 向原 Thread 送 `takeover-evidence`，用原 Case、Work、attempt 與 epoch 查本人的 `work.taken_over`，須回 `verified:true` | 只解除相符的原鍵。自 Thread 續辦則返回原對話，其他入口重讀工作詳情 |
-| `return-to-ai` | 重讀原 Thread，須為 `AI_ACTIVE` 且 epoch 等於原 `expected_lease.owner_epoch + 1`。同店的活動 Case 與 Work 均須相同。RESUME 可清空 attempt，仍有值時須和原識別相符 | 同上 |
+先重讀原 Thread 的 `timeline`。伺服器以資料庫時間投影 `lease_active`，工作台不使用裝置時間推算。
+以同店、同 Thread、同活動 Case 與 Work 的租約判斷原請求能否再生效。只釋放該身分在原 Work
+上的同一把鍵。以下兩種結果都能恢復正常操作，只有 `VERIFIED` 能認定原續辦成功。
 
-- 若 `take-over` 尚待查，從 Thread 按交還會先核對目前的 Thread、Case、Work、attempt 和 epoch，
-  再查本人接手事件。連按只查一次。核實前不送 `release`，避免先離開 `HUMAN_ACTIVE` 而無法併入 Work。
-- 查無結果或讀取失敗時保留原鍵，可重新查核或返回。僅在 `takeover-evidence` 明確回
-  `verified:false` 且原原因仍在時提供再次送出。真人決定後，`Interaction.resend()` 用原鍵、
-  原原因和原租約送出。原請求晚到時，資料庫只成立一次。重送遇 409 仍查原事件。
-  首次送出遇 409 且查無原事件時顯示衝突，不能當作失聯重送。
+| 續辦 | 核實成功（`VERIFIED`） | 原請求不能再生效（`CLEARED`） |
+| --- | --- | --- |
+| `take-over` | 讀完租約後才送 `takeover-evidence`，以原 Case、Work、attempt 和 epoch 查本人事件。即使租約已變或重送遇 409，`verified:true` 仍可核實原接手 | 租約已失效、已非本人 `HUMAN_ACTIVE`，或 epoch、attempt 與 `expected_lease` 不符，且隨後查得 `verified:false`。先查事件會漏掉兩次讀取之間才成立的接手 |
+| `return-to-ai` | 原 Thread 為 `AI_ACTIVE`，epoch 恰為 `expected_lease.owner_epoch + 1`。RESUME 可清空 attempt，仍有值時須與原識別相符 | epoch 已大於原值，但不符合左欄，例如已再次排隊，或 `AI_ACTIVE` 屬於另一個 attempt |
+
+- 從對話續辦時回到最新 Thread，從清單、搜尋或通知進入則重讀工作詳情。`CLEARED` 提示原租約
+  已失效或變更，本次操作是否生效無法確認。不得據此宣告 Work 完成、送出舊內容或自動交還。
+- 旅客再次排隊時，從 Thread 按接手會先查原 Work 待查鍵。解除後若畫面所見與剛讀回的租約相同，
+  只送一次本次 `claim`，成功才以新 attempt、新 epoch 和新原因送 `take-over`。若期間又換了租約，
+  只更新畫面。從 Thread 按交還仍須核對目前的接手租約及本人事件，核實前不送 `release`。
+- 租約仍相符而查無、交還的 epoch 尚未推進、讀取失敗、逾時、5xx 或查核回應不完整時保留原鍵。
+  可重新查核或返回。只有租約仍相符、`verified:false` 且原原因仍在時才提供再次送出。
+  真人決定後，`Interaction.resend()` 沿用原鍵、原原因和原租約。重送遇 409 仍按上表查核，
+  不能只憑 409 解除。首次送出遇 409 且查無原事件則顯示衝突，重新讀取後依最新租約操作。
 - 同分頁內登出、401、403 或切回唯讀時，依[選店契約](README.md)清除人工輸入。
   同店同人重驗並恢復寫權後只用原鍵和租約識別查核。未查到時不可重送已清除的內容。
   離頁、換店或登入中斷前發出的回應不能解除新畫面的待查鍵。
