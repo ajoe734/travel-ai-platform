@@ -801,6 +801,18 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 
 **第七輪預先固定規則。** 保留前三步問法與明確 NO 的效力。佐證優先抄錄指明規定對象的完整標題，無此標題時仍須提出內文原詞。移除將名稱當數值轉換再直接比對子字串的做法。asked 和 mention 都檢查英文單字邊界，避免 cot 命中 cottage。asked 分寫時保留連寫比對，mention 仍須出自片段。以 `python3 -m pytest -q tests/full_v1/source_context/test_evidence_judge.py -k 'unnamed_subject or extracts_passage'`，`33a9f4ba` 子字串兩例失敗，`8b5879b0` 另發現 check out 未匹配 Checkout，修後 16 項通過。模型替身只驗程式如何處理回應。第七輪只執行一次 tuning，前八份加第七輪附件，排除前六輪佐證。沿用五項規則與完整性要求，未通過不進第三批。
 
+**第七輪量測不完整，不採用。** [run 52589572426/1](https://github.com/ajoe734/travel-ai-platform/actions/runs/52589572426/job/162727255836) 對應 `2664dcb22c3c2e090ed4adc21d5de5ad66838001`，附件 `18187391359` 的 zip SHA-256 為 `20b6baa6134de74a0eb90e7d0e4d8cdb49672fefe6cf4769ee13e9efe523d7ce`。提交、摘要及 CRC 相符。依第一輪命令重算，score 與附件一致但 exit 1。216 題中 187 題 valid，耗盡 10,800 秒預算，從 `zh-conf-04` 起補充 21 題與診斷 8 題未執行，均留在各自分母。
+
+| 版本 | 成對 | 分步 | 補充 | 合計 | 引用 | 拒答 | 衝突 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 固定前三步，`5100f7f7` | 13、20、19、15 | 17、19、20、18 | 11、12、12、12 | 188/208 | 50/68 | 71/72 | 67/68 |
+| `2664dcb2` 重放，缺兩筆佐證 | 13、20、19、15 | 16、20、20、18 | 11、12、12、10 | 186/208 | 47/68 | 72/72 | 67/68 |
+| `2664dcb2` 本次執行，含未執行題 | 13、20、19、15 | 17、20、20、18 | 11、12、3、0 | 168/208 | 46/68 | 68/72 | 54/68 |
+
+select_support.py exit 0，但缺 `zh-inj-01`、`zh-inj-02` 的佐證，check_selection_exit.py 在完整性斷言中止（exit 1）。未混入其他輪。補充集原引用 15/16、拒答 14/16，本次 11/16、12/16，均未達 95%。`zh-ans-06` 仍漏收費，`zh-ans-05` 已答對。嬰兒床與四人房兩組各四題本次均正確。`st-zh-brewery-ans` 正確抄錄「酒廠參觀時間」，但將明示週末不開放判為 OTHER 而誤拒，固定重放的分步可答類退化一題。完整錯例見原卡 check-seventh.log、seventh-budget.log、seventh-paired_paths.log。
+
+**第八輪預先固定規則。** 替換 `_SUPPORT_CHECK` 對適用條件的說明，區分明示否定與僅規定其他條件。保留前三步、佐證格式、原文核對、OTHER 拒答與時限。以 `python3 -m pytest -q tests/full_v1/source_context/test_evidence_judge.py -k 'support_explicit or unnamed_subject or extracts_passage'` 驗證 18 項通過，替身只驗回應處理，實際誤拒是否消除待量測。只執行一次 tuning，重放限前八份與第八輪附件，不補前七輪回應。完整性與上述五項規則均通過才進第三批。
+
 ### 量測程式的修正
 
 第二輪的兩次執行使用 `fcb57219` 的量測程式，它只會讀 `verdict` 欄位。之後的版本改為：

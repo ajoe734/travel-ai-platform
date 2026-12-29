@@ -256,6 +256,21 @@ def test_support_extracts_passage_without_freeform_explanation(question, passage
         assert list(schema["properties"]) == ["target", "mention", "relation"]
 
 
+@pytest.mark.parametrize("fact,relation,expected", [
+    ("假日暫停出借。", "SAME", EvidenceVerdict("FOUND", (1,), ("假日暫停出借。",))),
+    ("平日上午提供租借。", "OTHER", EvidenceVerdict("NO_ANSWER")),
+])
+def test_support_explicit_denial_and_uncovered_condition(fact, relation, expected):
+    """前兩步都選取片段時，保留適用的否定原句，排除只寫其他時段的規定。"""
+    passage = "自行車租借時間\n" + fact
+    client, sent = judge_client(steps(
+        verdict("FOUND", 1), judge_reviews([(fact, fact)], "FOUND", [1]),
+        dict(SUBJECT, asked="腳踏車"), dict(target="腳踏車", mention="自行車租借時間", relation=relation)))
+    evidence = dict(citations=[dict(chunk=passage)])
+    assert complete(EvidenceJudge(client, "synthetic", 5.0), "假日可以借腳踏車嗎？", evidence) == expected
+    assert json.loads(sent[3]["input"])["passage"] == passage
+
+
 def test_support_reply_must_follow_its_schema():
     for output in (dict(SUPPORT, relation="YES"), dict(SUPPORT, tool="booking.propose"), dict(relation="SAME")):
         client, sent = judge_client(steps(verdict("FOUND", 2), judge_reviews([("", ""), FACT], "FOUND", [2]),
