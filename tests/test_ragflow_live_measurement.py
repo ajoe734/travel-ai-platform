@@ -1514,13 +1514,36 @@ def test_sync_record_and_index_reconcile_read_committed_state(tmp_path, corpus, 
     assert queries[0][1] == ("north", live.source_uuid(PARSE_KEY), 2)
 
     secret = travel.state.secrets()["MYSQL_PASSWORD"]
-    monkeypatch.setattr(ragflow_sync, "reconcile_document_index", lambda _session, scope, **kwargs: {
-        "status": "SUCCEEDED", "reason": f"{secret} {kwargs['revision']} {kwargs['ingestion_connector']}",
-        "retryable": True, "index_state": "PENDING", "parse_state": "UNKNOWN", "parse_attempt": 1,
-        "ragflow_document_id": "hidden"})
+    reconciled = []
+
+    def pending(_session, scope, **kwargs):
+        reconciled.append(kwargs)
+        return {"status": "SUCCEEDED", "reason": f"{secret} {kwargs['revision']} {kwargs['ingestion_connector']}",
+                "retryable": True, "index_state": "PENDING", "parse_state": "UNKNOWN", "parse_attempt": 1,
+                "ragflow_document_id": "hidden"}
+
+    monkeypatch.setattr(ragflow_sync, "reconcile_document_index", pending)
     assert travel.reconcile_index(PARSE_KEY) == {
         "status": "SUCCEEDED", "index_state": "PENDING", "parse_state": "UNKNOWN", "parse_attempt": 1,
         "retryable": True, "reason": "[REDACTED] 1 connector:north"}
+    assert len(reconciled) == 1 and reconciled[0]["require_index_change"] is False
+
+
+def test_ingest_polling_explicitly_excludes_automatic_question_bank(tmp_path, corpus, monkeypatch):
+    travel = offline_travel(tmp_path, corpus)
+    travel.datasets = {"north": "ds"}
+    travel._record_and_approve = lambda *_args: "approval"
+    monkeypatch.setattr(ragflow_sync, "sync_source_document", lambda *_args, **kwargs: {
+        "status": "SUCCEEDED", "upload_state": "UPLOADED", "reason": "OK", "ragflow_document_id": "doc"})
+    reconciled = []
+
+    def indexed(_session, scope, **kwargs):
+        reconciled.append(kwargs)
+        return {"index_state": "INDEXED"}
+
+    monkeypatch.setattr(ragflow_sync, "reconcile_document_index", indexed)
+    assert travel.ingest(travel.documents["north/parking"])["index_state"] == "INDEXED"
+    assert len(reconciled) == 1 and reconciled[0]["require_index_change"] is False
 
 
 def test_fault_transport_acts_once_and_records_no_sensitive_values(monkeypatch):
@@ -1660,6 +1683,7 @@ def test_withdraw_and_retry_use_the_official_entry_points(tmp_path, corpus, monk
     assert {item["reason"] for item in receipts} == {"DISABLE_FAILED:[REDACTED] at [ADDRESS] for [ID]"}
     assert [(name, kwargs.get("withdraw_governance")) for name, _, kwargs in calls] == [
         ("withdraw", True), ("withdraw", False), ("retry", None)]
+    assert all(kwargs["require_index_change"] is False for name, _, kwargs in calls if name == "withdraw")
     assert all(scope == live.store_uuid("north") and kwargs["revision"] == 1
                and kwargs["source_id"] == live.source_uuid("north/parking")
                and kwargs["ingestion_connector"] == "connector:north" for _, scope, kwargs in calls)
