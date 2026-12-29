@@ -890,6 +890,28 @@ test('NEG-06 併入 Work 結果不明：查核失敗與尚未查到都保留原�
   expect(first.key).toBeTruthy();
   expect([second.key, second.body]).toEqual([first.key, first.body]);
   expect(scenario.takeovers).toHaveLength(1);
+
+  await test.step('交還已成立但回應中斷，旅客再次排隊後依新租約接手', async () => {
+    scenario.fault('return-to-ai', { apply: true, cut: true });
+    await press(page, 'release-btn');
+    await expect(app(page)).toContainText('Work 操作查核中');
+    expect(scenario.ownership.state).toBe('AI_ACTIVE');
+    const attempt = '7c9e6679-7425-40de-944b-000000000904';
+    scenario.claimEpoch = 7;
+    Object.assign(scenario.ownership, { state: 'HUMAN_QUEUED', owner_epoch: 7,
+      handoff_attempt: { tenant_id: ID.tenant, id: attempt } });
+    await press(page, 'recheck-btn');
+    await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 7');
+    await expect(app(page)).toContainText(/原租約.*無法確認/);
+    await typeInto(page, 'take-over-reason', '第二次請求真人');
+    await press(page, 'claim-btn');
+    await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 8');
+    expect(scenario.posts('return-to-ai')).toHaveLength(1);
+    expect(scenario.posts('claim').map(c => c.body.expected_epoch)).toEqual([2, 7]);
+    expect(scenario.posts('take-over').at(-1).body).toEqual({ case_id: ID.case, reason: '第二次請求真人',
+      expected_lease: { thread_id: ID.thread, attempt_id: attempt, owner_epoch: 8 } });
+    expect(scenario.takeovers.map(row => row.owner_epoch)).toEqual([3, 8]);
+  });
 });
 
 test('NEG-07 轉接沒有送達：查核失敗與尚未查到都不重送，真人再送後沿用同一鍵', async ({ page, open }, testInfo) => {

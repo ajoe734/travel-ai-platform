@@ -730,7 +730,8 @@ test('CUT-RETURN 恢復 AI 提交後中斷，重讀原 Thread 確認', async ({ 
       const status = '/v1/workbench/works/' + shop.work + '/status';
       expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
         ['GET', status, 200],
-        [claim ? 'POST' : 'GET', '/v1/threads/' + shop.thread + (claim ? '/takeover-evidence' : '/timeline'), 200],
+        ['GET', '/v1/threads/' + shop.thread + '/timeline', 200],
+        ...(claim ? [['POST', '/v1/threads/' + shop.thread + '/takeover-evidence', 200]] : []),
         ['GET', status, 200],
       ]);
       if (claim) expect(only(posts('takeover-evidence')).body).toEqual({
@@ -1153,6 +1154,46 @@ test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出',
   await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
   expect(posts('take-over')).toHaveLength(1);
   await unchanged(host, facts, '衝突後重新讀取');
+
+  await test.step('第一次未送達，重送前由另一分頁交還，409 後先讀租約再查本人事件', async () => {
+    const shop = await open();
+    const clerk = await signIn(shop, 'staff'), second = await signIn(shop, 'staff');
+    const { page, posts, sent } = clerk;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await queued(clerk, shop);
+    await page.route('**/take-over', route => route.abort(), { times: 1 });
+    await press('claim-btn');
+    await expect(app(page)).toContainText('Work 操作查核中');
+    await press('recheck-btn');
+    await expect(page.locator('#resend-take-over-btn')).toBeVisible();
+    const thread = `/v1/threads/${shop.thread}`, work = `/v1/workbench/works/${shop.work}`;
+    expect(await post(second.page, thread + '/release', { expected_epoch: 4 }, randomUUID()))
+      .toMatchObject({ status: 200, owner_epoch: 5 });
+    const previous = await shop.facts();
+    expect(previous.work_events).toEqual([]);
+    const start = sent.length;
+    await press('resend-take-over-btn');
+    await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
+    await expect(app(page)).toContainText(/原租約.*無法確認/);
+    await expect(page.locator('#thread-heading')).toBeFocused();
+    expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+      ['POST', work + '/take-over', 409], ['GET', work + '/status', 200],
+      ['GET', thread + '/timeline', 200], ['POST', thread + '/takeover-evidence', 200],
+      ['GET', thread + '/timeline', 200],
+    ]);
+    const [initial, retry] = posts('take-over');
+    expect(posts('take-over')).toHaveLength(2);
+    expect(initial.key).toMatch(UUID);
+    expect([retry.key, retry.body]).toEqual([initial.key, initial.body]);
+    expect(await posts('takeover-evidence').at(-1).response.json()).toEqual({ verified: false });
+    await press('back-btn');
+    await press('open-works-btn');
+    await press('open-work-' + shop.work);
+    await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+    await expect(page.locator('#work-heading')).toBeFocused();
+    await unchanged(shop, previous, '租約失效後查核及重開工作');
+  });
 });
 
 test('MOVED-RETURN 恢復 AI 前租約已變動，顯示衝突且不登出', async ({ open, signIn }) => {
