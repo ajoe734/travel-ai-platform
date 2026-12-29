@@ -60,6 +60,18 @@ def _validate_manifest_items(
     return deepcopy(manifest_items)
 
 
+def _build_completion_conditions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build schema-compliant per-item completion conditions in deterministic manifest order."""
+    return [
+        {
+            "condition_id": f"item:{item['item_id']}",
+            "description": f"分項 {item['item_id']} 具有已驗證的執行證據",
+            "satisfied": False,
+        }
+        for item in items
+    ]
+
+
 def _validate_decision_options(options: list[dict[str, str]] | None) -> list[dict[str, str]]:
     if options is None:
         return [
@@ -324,10 +336,7 @@ def launch_improvement_work(
             work_type="IMPROVEMENT",
             objective=objective,
             completion_contract_version="improvement-v1",
-            completion_conditions=[
-                {"condition_id": "execution_verified", "required": True, "satisfied": False},
-                {"condition_id": "observation_recorded", "required": False, "satisfied": False},
-            ],
+            completion_conditions=_build_completion_conditions(items),
             principal=principal,
             status="RUNNING",
         )
@@ -428,15 +437,15 @@ def launch_improvement_work(
         if subject is not None:
             display_payload["subject"] = subject
 
-        if authority is not None and callable(getattr(authority, "register_payload", None)):
-            authority.register_payload(tenant_id, work_id, business_key, display_payload)
-
+        register_payload = getattr(authority, "register_payload", None)
         auth = None
         if (
             not commercial_commitment_change
             and not missing_material
             and authorization_service is not None
         ):
+            if callable(register_payload):
+                register_payload(tenant_id, work_id, business_key, display_payload)
             auth = authorization_service.try_issue_policy_covered_authorization(
                 tenant_id=tenant_id,
                 work_id={"tenant_id": tenant_id, "id": work_id},
@@ -545,6 +554,13 @@ def launch_improvement_work(
             )
         else:
             mode = "REQUIRES_DECISION"
+            expected_waiting_revision = work["revision"] + 1
+            expected_execution_revision = work["revision"] + 2
+            # 進入 WAITING_DECISION 及核准後回到 RUNNING 各增加一次版本。
+            # 同一批准與執行授權必須核對核准後的版本，不能沿用首次查政策的版本。
+            display_payload = dict(display_payload, work_revision=expected_execution_revision)
+            if callable(register_payload):
+                register_payload(tenant_id, work_id, business_key, display_payload)
             if commercial_commitment_change:
                 decision_reason = "COMMERCIAL_COMMITMENT_CHANGE"
             elif missing_material:
@@ -586,27 +602,18 @@ def launch_improvement_work(
                     conn, tenant_id=tenant_id, decision_id=decision_id, revision=1,
                 )
 
+            if decision is None:
+                raise _err("IMPROVEMENT_STATE_MISSING")
             work = work_repository.update_work_status(
                 conn,
                 tenant_id=tenant_id,
                 work_id=work_id,
                 expected_revision=work["revision"],
                 new_status="WAITING_DECISION",
-                waiting_decision={
-                    "decision_id": decision["id"],
-                    "decision_revision": decision["revision"],
-                    "reason": decision_reason,
-                    "requested_role": "EMPLOYEE",
-                    "expires_at": expires_at,
-                    "prepared_summary": {
-                        "proposal_id": proposal["id"],
-                        "proposal_revision": proposal["revision"],
-                        "missing_material_count": len(missing_material),
-                        "cost_impact": cost_impact,
-                        "shared_resource_impact": shared_resource_impact,
-                    },
-                },
+                waiting_decision={"decision_ref": {"tenant_id": tenant_id, "id": decision["id"]}},
             )
+            if work["revision"] != expected_waiting_revision:
+                raise _err("IMPROVEMENT_WORK_REVISION_MISMATCH")
             work_repository.append_work_event(
                 conn,
                 tenant_id=tenant_id,
@@ -617,6 +624,13 @@ def launch_improvement_work(
                     "proposal_id": proposal["id"],
                     "decision_id": decision["id"],
                     "reason": decision_reason,
+                    "decision_revision": decision["revision"],
+                    "requested_role": "EMPLOYEE",
+                    "expires_at": expires_at,
+                    "proposal_revision": proposal["revision"],
+                    "missing_material_count": len(missing_material),
+                    "cost_impact": cost_impact,
+                    "shared_resource_impact": shared_resource_impact,
                 },
                 occurred_at=now,
             )
