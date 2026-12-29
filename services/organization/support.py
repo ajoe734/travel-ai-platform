@@ -16,7 +16,11 @@ def authorize_support(ctx, approval_id):
     if not approvals.approval_is_effective(ctx.conn, **args, now=now.isoformat()):
         raise PermissionError("支援批准失效")
     record = approvals.get_approval_record(ctx.conn, **args)
+    if record is None:
+        raise PermissionError("支援批准失效")
     decision = approvals.get_decision_request(ctx.conn, tenant_id=ctx.tenant, decision_id=record["decision_id"])
+    if decision is None:
+        raise PermissionError("批准內容不符")
     p = record["approved_payload"]
     verified = ctx.conn.execute("""SELECT 1 FROM idempotency_key_record
         WHERE tenant_id=%s AND actor_id=%s AND operation='authorization.verified'
