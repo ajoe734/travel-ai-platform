@@ -5261,7 +5261,7 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
 INTEGRATION_TIP = getattr(github_bus, "_integration_tip", None)
 
 
-class MergeReadinessTests(unittest.TestCase):
+class _MergeReadinessFixture(unittest.TestCase):
     """以 #607 / #605 的實際回應形狀重現。只替換 gh 回應與看板寫入，觀測、門檻和送出都走正式函式。"""
 
     REPO = "ajoe734/travel-ai-platform"
@@ -5304,11 +5304,10 @@ class MergeReadinessTests(unittest.TestCase):
         }}
         self.integrates = mock.Mock(return_value=(True, "ok"))
         self.tip = mock.Mock(return_value="95578385")
-        self.board = mock.Mock()
         for name, value in (
             ("run_gh", self.github), ("integrates_cleanly_with_dev", self.integrates),
             # create=True 讓同一組案例可對修正前的版本重跑。
-            ("_integration_tip", self.tip), ("run_ai_status", self.board),
+            ("_integration_tip", self.tip),
             ("utc_now", lambda: "2026-12-29T08:30:00Z"),
             ("write_activity_log", lambda _config, row: self.logged.append(row)),
         ):
@@ -5329,18 +5328,21 @@ class MergeReadinessTests(unittest.TestCase):
             ), False), **changes,
         }
 
-    def add_run(self, run_id: int, kind: str, at: str, conclusion: str | None, *jobs: tuple[str, str]) -> None:
+    def add_run(self, run_id: int, kind: str, at: str, conclusion: str | None, *jobs: tuple[str, str],
+                browser: bool = False) -> None:
         url = f"https://github.com/{self.REPO}/actions/runs/{run_id}"
         title = f"{kind} {self.SHA}"
         self.runs.append({
-            "id": run_id, "workflow_id": 100, "name": title, "display_title": title, "event": "pull_request",
-            "path": ".github/workflows/repository-validation.yml", "head_branch": self.BRANCH, "head_sha": self.SHA,
+            "id": run_id, "workflow_id": 200 if browser else 100, "name": title, "display_title": title,
+            "event": "pull_request", "head_branch": self.BRANCH, "head_sha": self.SHA,
+            "path": ".github/workflows/workbench-browser.yml" if browser else ".github/workflows/repository-validation.yml",
             "pull_requests": [{"number": self.NUMBER, "base": {"ref": "dev"}}],
             "created_at": f"2026-12-29T{at}Z", "status": "completed" if conclusion else "in_progress",
             "conclusion": conclusion, "html_url": url,
         })
         self.checks.extend({
-            "__typename": "CheckRun", "workflowName": "Repository validation", "name": name,
+            "__typename": "CheckRun", "workflowName": "Workbench browser" if browser else "Repository validation",
+            "name": name,
             "status": "COMPLETED", "conclusion": result, "startedAt": f"2026-12-29T{at}Z",
             "completedAt": f"2026-12-29T{at}Z", "detailsUrl": f"{url}/job/{run_id * 10 + index}",
         } for index, (name, result) in enumerate(jobs))
@@ -5386,14 +5388,22 @@ class MergeReadinessTests(unittest.TestCase):
             self.fail(f"Unexpected gh call: {args}")
         return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(data), "")
 
+    def entry(self) -> dict:
+        return self.bus_state["tasks"][self.task["id"]]
+
+
+class MergeReadinessTests(_MergeReadinessFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(github_bus, "run_ai_status")
+        self.board = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def tick(self, rounds: int = 1) -> None:
         for _ in range(rounds):
             # 每輪經過存檔格式，確認記錄重啟後仍可比對。
             self.bus_state = json.loads(json.dumps(self.bus_state))
             github_bus.request_candidate_auto_merge(self.config, self.bus_state, {"tasks": [self.task]}, self.REPO)
-
-    def entry(self) -> dict:
-        return self.bus_state["tasks"]["T-607"]
 
     def deferred(self) -> list[str]:
         return [row.get("reason") for row in self.logged if row["type"] == "candidate_auto_merge_deferred"]
@@ -5952,6 +5962,88 @@ class MergeReadinessTests(unittest.TestCase):
                 ):
                     self.assertTrue(github_bus.upsert_review_pr(config, {"tasks": {}}, {}, self.REPO, task))
                 self.assertEqual(metadata.call_args.args[4], ["travel-review"] if labelled else [])
+
+
+class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFixture):
+    """離線重播 #607。每輪由正式同步入口讀寫隔離看板及 bus 檔案。"""
+
+    BROWSER_JOBS = (("workbench-browser", "SUCCESS"), ("workbench-api-browser", "SUCCESS"))
+
+    def setUp(self) -> None:
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.config["paths"] = {
+            "github_bus_state": str(root / "github-bus-state.json"),
+            "status_file": str(root / "ai-status.json"), "activity_log": str(root / "events.jsonl"),
+        }
+        self.task.update(candidate_generation="g1", title="Recovery", phase="Tooling", depends_on=[],
+                         artifacts=[], next="integrating", last_update="2026-12-29T08:20:00Z",
+                         candidate_lifecycle_version=1)
+        self.task["candidate_review_handoff"] = {key: self.task[key] for key in (
+            "owner", "reviewer", "candidate_branch", "candidate_sha", "candidate_generation"
+        )}
+        self.save_task()
+        self.labels = {"ci-full"}
+        self.edits = []
+        self.add_run(52474537074, "pr-full", "07:38:48", "success", *self.BROWSER_JOBS, browser=True)
+        self.block_like_607()
+        self.add_run(52478808162, "pr-label-only", "08:08:34", "skipped",
+                     *((name, "SKIPPED") for name, _ in self.BROWSER_JOBS), browser=True)
+        clock = mock.patch.object(github_bus, "_iso_now_dt", return_value=github_bus._parse_iso("2026-12-29T08:30:00Z"))
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+
+    def save_task(self) -> None:
+        github_bus.write_json(Path(self.config["paths"]["status_file"]), {
+            "sprint": "test", "objective": "required checks", "handoffs": [], "blockers": [], "tasks": [self.task],
+        })
+
+    def github(self, args, **kwargs):
+        if args[:2] == ["pr", "edit"]:
+            self.assertEqual(args[:5], ["pr", "edit", "607", "--repo", self.REPO])
+            action, label = args[5:]
+            self.assertEqual(label, "ci-full")
+            self.edits.append(action)
+            if action == "--remove-label":
+                self.labels.remove(label)
+            else:
+                self.assertEqual(action, "--add-label")
+                self.labels.add(label)
+            data = {}
+        elif args[:2] == ["pr", "view"] and args[-1] == "labels":
+            data = {"labels": [{"name": name} for name in self.labels]}
+        elif args[0] == "api" and "/reviews?" in args[1]:
+            data = []
+        elif args[0] == "api" and "/files?" in args[1]:
+            data = [[{"filename": "clients/full_v1/view.js"}]]
+        else:
+            return super().github(args, **kwargs)
+        return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+
+    def sync(self, rounds=1):
+        for _ in range(rounds):
+            github_bus.sync_github_bus(self.config, {})
+            self.bus_state = github_bus.load_bus_state(self.config)
+            self.assertIsNone(self.bus_state["last_error"])
+            self.task = github_bus.load_status(self.config)["tasks"][0]
+
+    def test_shadow_after_success_recovers_once_through_sync(self):
+        self.sync(4)
+        self.assertEqual(self.entry()["merge_readiness"]["reason"], "required_check_superseded")
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.add_run(52490000000, "pr-full", "09:00:00", "success", *self.FULL_JOBS)
+        self.add_run(52490000001, "pr-full", "09:00:00", "success", *self.BROWSER_JOBS, browser=True)
+        self.sync(2)
+        self.assertEqual(self.entry()["merge_readiness"]["reason"], "blocked_unknown")
+        self.assertEqual(self.merges, [])
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(3)
+        self.assertEqual([args[-1] for args in self.merges], [self.SHA])
+        self.assertEqual(self.task["merge_sha"], self.MERGE_SHA)
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
 
 
 class IntegrationTipTests(unittest.TestCase):
