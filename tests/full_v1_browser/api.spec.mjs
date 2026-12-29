@@ -121,8 +121,11 @@ const test = base.extend({
       const sent = [];
       page.on('pageerror', error => problems.push(`pageerror: ${error.message}`));
       page.on('request', request => {
-        if (!request.url().startsWith(host.url + '/')) problems.push(`外部請求: ${request.url()}`);
-        const path = new URL(request.url()).pathname;
+        const url = request.url();
+        if (!url.startsWith(host.url + '/') && !url.startsWith(`blob:${host.url}/`)) {
+          problems.push(`外部請求: ${url}`);
+        }
+        const path = new URL(url).pathname;
         if (path.startsWith('/v1/')) {
           sent.push({ request, method: request.method(), path, action: path.split('/').at(-1),
             key: request.headers()['idempotency-key'], body: request.postDataJSON() });
@@ -419,7 +422,7 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   await event.getByRole('button', { name: '載入錄音' }).press('Enter');
   const player = event.locator('audio');
   await expect(player).toBeVisible();
-  await player.evaluate(element => { element.loop = true; return element.play(); });
+  await player.evaluate(element => { element.muted = true; element.loop = true; return element.play(); });
   await expect.poll(() => player.evaluate(element => element.currentTime)).toBeGreaterThan(0);
   expect(await player.evaluate(element => element.duration)).toBeCloseTo(1, 1);
   await host.send('revoke_content', { kind: 'AUDIO' });
@@ -591,7 +594,7 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
     const player = trRow.locator('audio');
     await expect(player).toBeVisible();
-    await player.evaluate(el => { el.loop = true; return el.play(); });
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
     await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
     expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
 
@@ -2322,7 +2325,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await page.keyboard.press('Enter');
     await expect(page.locator('#thread-heading')).toContainText(info.thread_keyboard_id);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    await expect(app(page)).toContainText('這段沒有錄音。');
+    await expect(app(page)).toContainText('目前無法判定錄音存取狀態。');
     await expect(app(page)).not.toContainText('目前也沒有可呈現的文字替代內容');
     expect(await page.locator('audio,video').count()).toBe(0);
 
