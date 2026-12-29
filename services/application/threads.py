@@ -17,7 +17,7 @@ from db.repository.conversation_content_repository import resolve_content_key
 from services.conversations import agent, ownership, text
 from services.conversations.content_access import (
     CASE_REVIEW, RecordingSource, RetentionPolicy, play_audio, playable_wav, read_text,
-    readable_text_events, retain_content,
+    readable_audio_events, readable_text_events, retain_content,
 )
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.ops.canary import CanaryRegistry, canary_open
@@ -402,6 +402,20 @@ class ThreadRuntime:
                     if event.get("content_available") is True and event.get("event_type") in managed:
                         if event["event_id"] not in readable:
                             event["content_available"] = False
+            audio_candidates = [
+                e["event_id"] for e in timeline["events"]
+                if e.get("event_type") == "TRANSCRIPT" and (e.get("audio") or {}).get("playable") is True
+            ]
+            if audio_candidates:
+                readable_audio = readable_audio_events(
+                    conn, tenant_id=context.tenant_id, thread_id=history["thread"]["id"],
+                    event_ids=audio_candidates, purpose=CASE_REVIEW,
+                )
+                for event in timeline["events"]:
+                    if (event.get("event_type") == "TRANSCRIPT"
+                            and (event.get("audio") or {}).get("playable") is True
+                            and event["event_id"] not in readable_audio):
+                        event["audio"] = {"playable": False, "audio_ref": None, "access_status": "DENIED"}
             return timeline
         if action == "audio":
             return {"sessions": [{"session_id": s["session_id"], "audio": s["audio"]}

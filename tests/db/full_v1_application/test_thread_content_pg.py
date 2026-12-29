@@ -18,6 +18,7 @@ from tests.db.full_v1_acceptance.test_transcript_audio_access import _recording,
 from tests.db.full_v1_application.test_thread_http import login
 from tests.db.full_v1_conversations.test_conversation_content_access import END, _authorize, _capture
 from tests.db.full_v1_schema.test_thread import ref, stores, uid
+from tests.full_v1.application.test_http_entrypoint import call
 from tests.full_v1.application.test_thread_capture import recording_consent, with_recording
 from tests.full_v1.application.test_thread_content import read_content, sample_audio
 
@@ -83,14 +84,20 @@ def test_application_rereads_the_bound_event_after_grant_changes(conn, stores, a
     assert status == 200 and json.loads(payload)["text"] == BODY
     assert read_content(*args, "text", token="south")[0] == 403
     if voice:
+        assert _event_available(*args[:2], content.key.event_id)[1]["audio"]["playable"] is True
         assert read_content(*args, "audio") == (200, sample_audio(), "audio/wav")
         retentions.append(ContentRetention(tenant_id=x["store"], event_id=content.key.event_id, retention="EXPIRED"))
+        avail, expired_row = _event_available(*args[:2], content.key.event_id)
+        assert avail is False and expired_row["audio"]["playable"] is True
         assert read_content(*args, "text")[0] == read_content(*args, "text", method="HEAD")[0] == 403
         assert read_content(*args, "audio") == (200, sample_audio(), "audio/wav")
         assert read_content(*args, "audio", method="HEAD")[0] == 200
         assert read_content(*args, "audio", token="south")[0] == 403
         retentions.clear()
         content.revoke("AUDIO")
+        assert _event_available(*args[:2], content.key.event_id)[1]["audio"] == {
+            "playable": False, "audio_ref": None, "access_status": "DENIED",
+        }
         assert read_content(*args, "audio", method="HEAD")[0] == 403
         assert read_content(*args, "audio")[0] == 403
         assert read_content(*args, "text")[0] == 200
@@ -118,8 +125,7 @@ def test_new_inbound_requires_separate_authorization_for_workbench_content(
     from services.conversations.text import TextThreadBinding
     from tests.db.full_v1_application.test_thread_http import Provider
     from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers
-    from tests.db.full_v1_schema.test_thread import START, grant, inbound, room
-    from tests.full_v1.application.test_http_entrypoint import call
+    from tests.db.full_v1_schema.test_thread import START, VERIFIED, grant, inbound, room
 
     actor, x, other = stores
     tenant, thread, content_ref = x["store"], uid(), uid()
@@ -139,7 +145,7 @@ def test_new_inbound_requires_separate_authorization_for_workbench_content(
         binding = TextThreadBinding(tenant, "MOCK", thread, conversation, sid, actor, uid(), x["case"],
                                     identity_grant_id=source["identity_grant"]["id"])
         verifier = SignedTextWebhookVerifier({"line": WebhookAccountConfig("line", adapter, SYNTHETIC_SECRET)},
-                                             resolve_binding=lambda *_: binding)
+                                             resolve_binding=lambda *_: binding, clock=lambda: VERIFIED)
         route = SignedTextRoute(ChannelAccount(tenant, account, "MOCK", adapter.producer, actor),
                                 channel, verifier, lambda _: None, lambda _: None)
         payload = json.dumps(dict(source_event_id=uid(), external_conversation_ref=conversation,
@@ -213,6 +219,11 @@ def test_new_inbound_requires_separate_authorization_for_workbench_content(
         assert t_status == 200
         return next(e for e in timeline["events"] if e["event_id"] == key.event_id)["content_available"]
 
+    def audio_state():
+        t_status, timeline, _ = call(app, "GET", f"/v1/threads/{thread}/timeline")
+        assert t_status == 200
+        return next(e for e in timeline["events"] if e["event_id"] == key.event_id)["audio"]
+
     assert text_available() is False
     assert read_content(*args)[0] == read_content(*args, method="HEAD")[0] == 403
     if separate_ref:
@@ -229,16 +240,20 @@ def test_new_inbound_requires_separate_authorization_for_workbench_content(
         assert status == 200 and json.loads(payload) == {"event_id": key.event_id, "text": BODY}
         assert read_content(*args, token="south")[0] == 403
     audio_args = app, thread, key.event_id, "audio"
+    if recorded:
+        assert audio_state() == {"playable": False, "audio_ref": None, "access_status": "DENIED"}
     assert read_content(*audio_args)[0] == read_content(*audio_args, method="HEAD")[0] == 403
     if recorded:
         with psycopg.connect(admin_database_url) as admin:
             playback_grant = _authorize(admin, key, actor, "AUDIO", sample_audio(), purpose="CASE_REVIEW")
+        assert audio_state()["playable"] is True
         assert read_content(*audio_args, method="HEAD")[0] == 200
         assert read_content(*audio_args) == (200, sample_audio(), "audio/wav")
         assert read_content(*audio_args, token="south")[0] == 403
         with psycopg.connect(admin_database_url) as admin:
             admin.execute("INSERT INTO conversation_consent_revocation (tenant_id,consent_id) VALUES (%s,%s)",
                           (tenant, playback_grant))
+        assert audio_state() == {"playable": False, "audio_ref": None, "access_status": "DENIED"}
         assert read_content(*audio_args)[0] == read_content(*audio_args, method="HEAD")[0] == 403
         assert read_content(*args)[0] == (403 if separate_ref else 200)
     if not separate_ref:
@@ -295,7 +310,6 @@ def test_ai_response_from_formal_turn_paths_requires_separate_authorization(
     from services.conversations.delivery import DeliveryReceipt
     from services.conversations.text import TextReplyResult
     from tests.db.full_v1_schema.test_thread import VERIFIED, grant, inbound, room
-    from tests.full_v1.application.test_http_entrypoint import call
 
     actor, x, other = stores
     tenant, thread = x["store"], uid()
@@ -355,7 +369,7 @@ def test_ai_response_from_formal_turn_paths_requires_separate_authorization(
                            work_revision=1, case_revision=1, resource=link["resource"], purpose="POLICY",
                            demand_revision=1)
         with connect() as k_conn:
-            store_session = StoreSession(k_conn, org_id, actor)
+            store_session = StoreSession(k_conn, organization_id=org_id, actor_id=actor)
             selected = store_session.switch(tenant)
             with store_session.command(selected) as ctx:
                 seed.itinerary(ctx.conn, x)
@@ -494,10 +508,9 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     from tests.db.full_v1_application.test_thread_http import Provider
     from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers
     from tests.db.full_v1_schema.test_thread import START, VERIFIED, grant, inbound, room
-    from tests.full_v1.application.test_http_entrypoint import call
 
     actor, x, other = stores
-    tenant, thread = x["store"], uid()
+    tenant, thread, ai_owner = x["store"], uid(), uid()
     line_text = "想訂週四雙人房"
     ai_text = "目前週四尚有雙人房，總價 1800 元。"
     voice_text = "我改口成週五出發，保留 <原單>。"
@@ -507,6 +520,11 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     handoff_attempt = ref(x, uid())
     accepted_ref, bridged_ref = ref(x, uid()), ref(x, uid())
 
+    with conn.transaction():
+        login_role, = conn.execute("SELECT session_user").fetchone()
+    with psycopg.connect(admin_database_url) as admin:
+        admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
+                      (tenant, ai_owner, login_role))
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
         line_sid, line_account, line_conv = room(conn, x, "LINE", thread, [x["case"]])
         line_link = grant(conn, x, line_sid, line_conv, uid())
@@ -516,7 +534,7 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
         turn_id = uid()
         voice_repository.append_turn(conn, tenant_id=tenant, turn_id=turn_id, session_id=voice_sid,
                                      demand_revision=1, status="FINAL", transcript_ref=voice_ref)
-        lease = dict(schema_version="1.1", tenant_id=tenant, thread=ref(x, thread), owner=ref(x, actor),
+        lease = dict(schema_version="1.1", tenant_id=tenant, thread=ref(x, thread), owner=ref(x, ai_owner),
                      owner_epoch=1, state="AI_ACTIVE", expires_at=END.isoformat(), handoff_attempt=None,
                      accepted_evidence=None, connected_evidence=None)
         thread_scope.append_lease(conn, lease, expected_epoch=0)
@@ -527,7 +545,7 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     text_binding = TextThreadBinding(tenant, "MOCK", thread, line_conv, line_sid, actor, uid(), x["case"],
                                      identity_grant_id=line_link["identity_grant"]["id"])
     verifier = SignedTextWebhookVerifier({"line": WebhookAccountConfig("line", adapter, SYNTHETIC_SECRET)},
-                                         resolve_binding=lambda *_: text_binding)
+                                         resolve_binding=lambda *_: text_binding, clock=lambda: VERIFIED)
     line_route = SignedTextRoute(ChannelAccount(tenant, line_account, "MOCK", adapter.producer, actor),
                                  "LINE", verifier, lambda _: None, lambda _: None)
     grant_record = recording_consent(tenant, voice_sid, thread=thread, case=x["case"], session=voice_sid)
@@ -553,7 +571,7 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
                   visibility="traveler_visible", owner_epoch=1, correlation_id=corr_id,
                   identity_grant=line_link["identity_grant"], content_ref=ref(x, ai_ref),
                   content_hash=sha256(ai_text.encode()).hexdigest(),
-                  actor=dict(actor_kind="AI_AGENT", actor_id=actor))
+                  actor=dict(actor_kind="AI_AGENT", actor_id=ai_owner))
         ev.pop("source_event_id", None)
         ev.pop("producer", None)
         assert conversation_repository.append_event(c, thread_id=thread, account_id=line_account,
@@ -627,7 +645,9 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     # 4. 同案接收非同步音訊留言（AUDIO_MESSAGE），與即時語音通話分離
     audio_msg_event = uid()
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
-        vs = VoiceService(media_policy={(tenant, x["case"]): MediaPolicy(audio_message=True)})
+        vs = VoiceService(media_policy_lookup=lambda t, c: (
+            MediaPolicy(live=True, audio_message=True) if (t, c) == (tenant, x["case"]) else None
+        ))
         assert vs.receive_asynchronous_media(
             conn, tenant_id=tenant, case_id=x["case"], producer_ref="line",
             source_event_id=audio_msg_event, media_kind="AUDIO_MESSAGE",
@@ -662,6 +682,7 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
         assert _event_available(app, thread, eid)[0] is True
         st, payload, _ = read_content(app, thread, eid, "text")
         assert st == 200 and json.loads(payload)["text"] == expected_text
+    assert _event_available(app, thread, voice_event_id)[1]["audio"]["playable"] is True
     assert read_content(app, thread, voice_event_id, "audio") == (200, sample_audio(), "audio/wav")
 
     # 6. 真人接手後停舊 AI：舊 turn 被拒，舊 AI_RESPONSE 標記 STALE 且真人仍可讀原文
@@ -692,6 +713,9 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
                           headers={"HTTP_IDEMPOTENCY_KEY": uid()})
     assert st == 200 and rel_res["state"] == "AI_RESUME_PENDING"
     _revoke_consent(admin_database_url, tenant, voice_audio_consent)
+    assert _event_available(app, thread, voice_event_id)[1]["audio"] == {
+        "playable": False, "audio_ref": None, "access_status": "DENIED",
+    }
     assert read_content(app, thread, voice_event_id, "audio")[0] == 403
     assert read_content(app, thread, voice_event_id, "text")[0] == 200
     _revoke_consent(admin_database_url, tenant, voice_text_consent)

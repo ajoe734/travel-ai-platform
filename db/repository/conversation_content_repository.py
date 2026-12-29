@@ -185,23 +185,25 @@ def store_content(conn, key: ContentKey, *, content: str | bytes, retain_until: 
         """, (key.tenant_id, key.event_id, kind, payload, retain_until)).rowcount == 1
 
 
-def _readable_text_event_ids(
+def _readable_event_ids(
     conn,
     *,
     tenant_id: str,
     thread_id: str,
     event_ids: tuple[str, ...],
+    kind: str,
     purpose: str,
 ) -> frozenset[str]:
-    """回傳目前交易內通過 PG 0017 RLS ``live_content`` 核對之可讀文字事件 ID。
+    """回傳目前交易內通過 PG 0017 RLS ``live_content`` 核對之可讀事件 ID。
 
     只選取事件 ID，絕不讀取 ``conversation_content.payload``。用於時間線決定
-    是否呈現「查看正文／查看逐字稿」按鈕，避免對未保存或無授權事件輸出必然
-    失敗的入口；實際讀取時仍須重驗並呼叫 ``_read_authorized``。
+    是否呈現「查看正文／查看逐字稿」或「載入錄音」按鈕，避免對未保存或無授權
+    事件輸出必然失敗的入口；實際讀取時仍須重驗並呼叫 ``_read_authorized``。
     """
     if not event_ids:
         return frozenset()
-    if (not _is_uuid(tenant_id) or not _is_uuid(thread_id)
+    if (kind not in ("TEXT", "AUDIO")
+            or not _is_uuid(tenant_id) or not _is_uuid(thread_id)
             or any(not _is_uuid(event_id) for event_id in event_ids)
             or type(purpose) is not str or not purpose.strip() or "\x00" in purpose):
         return frozenset()
@@ -216,7 +218,8 @@ def _readable_text_event_ids(
             JOIN conversation_content c
               ON (e.tenant_id, e.id) = (c.tenant_id, c.event_id)
             WHERE current_user = 'app_role'
-              AND c.kind = 'TEXT'
+              AND c.kind = %(kind)s
+              AND (%(kind)s = 'TEXT' OR e.event_type = 'TRANSCRIPT')
               AND e.tenant_id = %(tenant_id)s::uuid
               AND e.thread_id = %(thread_id)s::uuid
               AND e.id = ANY(%(event_ids)s::uuid[])
@@ -228,7 +231,7 @@ def _readable_text_event_ids(
                     AND other.envelope#>>'{content_ref,id}' = e.envelope#>>'{content_ref,id}'
               )
             """,
-            dict(tenant_id=tenant_id, thread_id=thread_id, event_ids=list(event_ids)),
+            dict(tenant_id=tenant_id, thread_id=thread_id, event_ids=list(event_ids), kind=kind),
         ).fetchall()
     finally:
         conn.execute("SELECT set_config('app.content_purpose', '', true)")

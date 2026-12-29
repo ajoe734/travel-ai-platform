@@ -79,7 +79,9 @@ def desk(monkeypatch):
                 return result(tuple(params[k] for k in fields))
             if "SELECT e.id::text" in sql and "JOIN conversation_content c" in sql:
                 assert self.purpose == "CASE_REVIEW"
-                rows = [(eid,) for eid in params["event_ids"] if (eid, "TEXT") in self.grants]
+                kind = params["kind"]
+                assert kind in ("TEXT", "AUDIO")
+                rows = [(eid,) for eid in params["event_ids"] if (eid, kind) in self.grants]
                 return SimpleNamespace(fetchone=lambda: rows[0] if rows else None, fetchall=lambda: rows)
             if "SELECT c.payload FROM conversation_event" in sql:
                 assert self.purpose == "CASE_REVIEW"
@@ -275,3 +277,52 @@ def test_ai_response_content_visibility_and_revocation_on_timeline_and_content(d
     assert read_content(target, uid(4), ai_event, "text", method="HEAD")[0] == 403
     assert ai_available() is False
     assert db.purpose is None
+
+
+def test_timeline_audio_playable_tracks_audio_grant_and_preserves_expired_transcript(desk):
+    target, db = desk
+    event = uid(42)
+
+    def transcript_row():
+        status, timeline, _ = call(target, "GET", f"/v1/threads/{uid(4)}/timeline")
+        assert status == 200 and db.purpose is None
+        return next(row for row in timeline["events"] if row["event_id"] == event)
+
+    # 有 AUDIO 授權：timeline 標記 playable=True 且不讀 payload，GET/HEAD 200。
+    row = transcript_row()
+    assert row["content_available"] is True and row["audio"]["playable"] is True
+    assert row["audio"]["access_status"] == "PLAYABLE"
+    assert not db.reads
+    assert read_content(target, uid(4), event, "audio") == (200, sample_audio(), "audio/wav")
+    assert read_content(target, uid(4), event, "audio", method="HEAD")[:2] == (200, b"")
+
+    # 撤銷／未授 AUDIO 授權：timeline 改回 DENIED 與 playable=False，GET/HEAD 403，TEXT 仍可讀。
+    del db.grants[event, "AUDIO"]
+    db.reads.clear()
+    row = transcript_row()
+    assert row["audio"] == {"playable": False, "audio_ref": None, "access_status": "DENIED"}
+    assert row["content_available"] is True
+    assert not db.reads
+    assert read_content(target, uid(4), event, "audio")[0] == 403
+    assert read_content(target, uid(4), event, "audio", method="HEAD")[0] == 403
+    assert not db.reads
+    assert json.loads(read_content(target, uid(4), event, "text")[1])["text"] == "逐字稿"
+
+    # 逐字稿到期但仍有獨立 AUDIO 授權：保留錄音 playable=True 與 200，撤權後轉為 DENIED/403。
+    db.grants[event, "AUDIO"] = sample_audio()
+    db.retentions = [ContentRetention(tenant_id=TENANT, event_id=event, expires_at=NOW)]
+    db.reads.clear()
+    row = transcript_row()
+    assert row["content_available"] is False and row["audio"]["playable"] is True
+    assert not db.reads
+    assert read_content(target, uid(4), event, "audio") == (200, sample_audio(), "audio/wav")
+    assert read_content(target, uid(4), event, "audio", method="HEAD")[:2] == (200, b"")
+    del db.grants[event, "AUDIO"]
+    db.reads.clear()
+    row = transcript_row()
+    assert row["content_available"] is False
+    assert row["audio"] == {"playable": False, "audio_ref": None, "access_status": "DENIED"}
+    assert not db.reads
+    assert read_content(target, uid(4), event, "audio")[0] == 403
+    assert read_content(target, uid(4), event, "audio", method="HEAD")[0] == 403
+    assert not db.reads

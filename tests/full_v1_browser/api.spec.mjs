@@ -634,6 +634,11 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     await expect(trRow).toContainText(same.voice_text);
     await same.send('revoke_event_content', { event_id: same.transcript, kind: 'TEXT' });
     await expect(trRow).not.toContainText(same.voice_text, { timeout: 10000 });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(desk.locator(`#open-audio-${same.transcript}`)).toHaveCount(0);
+    await expect(desk.locator(`#open-text-${same.transcript}`)).toHaveCount(0);
+    await expect(trRow).toContainText('目前身分或範圍沒有播放這段錄音的權限');
+    await expect(trRow).toContainText('無可讀文字');
     expect((await same.facts()).async_media).toEqual([['AUDIO_MESSAGE', 'RECEIVED']]);
     await desk.click('#logout-btn');
     await cleared(desk, same, [same.line_text, same.ai_text, same.voice_text, replyText]);

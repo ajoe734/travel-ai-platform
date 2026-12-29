@@ -2951,3 +2951,27 @@ test('access_controls：事件正文與音訊按鈕排在查看引用／送達�
     assert.ok(order[i - 1] < order[i], `${i - 1} 應排在 ${i} 之前`);
   }
 });
+
+test('access_controls：時間線回傳 audio DENIED 時隱藏載入錄音與播放器並保留拒絕原因', async () => {
+  const deniedWithText = await openContentThread({}, {
+    eventOverrides: {
+      event_id: 'e1', content_available: true,
+      audio: { playable: false, audio_ref: null, access_status: 'DENIED' },
+    },
+  });
+  const html1 = deniedWithText.x.e('threadApp').innerHTML;
+  assert.ok(html1.includes('open-text-e1'));
+  assert.ok(!html1.includes('open-audio-e1') && !html1.includes('data-act="event-audio"') && !html1.includes('<audio'));
+  assert.ok(html1.includes('目前身分或範圍沒有播放這段錄音的權限'));
+
+  const deniedWithoutText = await openContentThread({}, {
+    eventOverrides: {
+      event_id: 'e1', content_available: false, content_ref: null,
+      audio: { playable: false, audio_ref: null, access_status: 'DENIED' },
+    },
+  });
+  const html2 = deniedWithoutText.x.e('threadApp').innerHTML;
+  assert.ok(html2.includes('無可讀文字'));
+  assert.ok(!html2.includes('open-text-e1') && !html2.includes('open-audio-e1') && !html2.includes('<audio'));
+  assert.ok(html2.includes('目前身分或範圍沒有播放這段錄音的權限'));
+});

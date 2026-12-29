@@ -14,7 +14,7 @@ from connectors.voice_gateway.types import (
     GATEWAY_SCHEMA_VERSION, RecordingConsentRecord, RecordingDecision, RecordingProofKind, VerificationTier,
 )
 from db.repository.conversation_content_repository import (
-    ContentKey, _read_authorized, _readable_text_event_ids, resolve_content_key, store_content,
+    ContentKey, _read_authorized, _readable_event_ids, resolve_content_key, store_content,
 )
 from db.repository.voice_repository import _recording_permitted
 
@@ -135,9 +135,18 @@ def retain_content(conn, *, policy: RetentionPolicy | None, tenant_id, thread_id
 def readable_text_events(conn, *, tenant_id: str, thread_id: str, event_ids,
                          purpose: str = CASE_REVIEW) -> frozenset[str]:
     """回傳當前檢視者在本次交易內有權讀取文字的事件 ID，不回傳任何原文。"""
-    return _readable_text_event_ids(
+    return _readable_event_ids(
         conn, tenant_id=tenant_id, thread_id=thread_id,
-        event_ids=tuple(event_ids), purpose=purpose,
+        event_ids=tuple(event_ids), kind="TEXT", purpose=purpose,
+    )
+
+
+def readable_audio_events(conn, *, tenant_id: str, thread_id: str, event_ids,
+                          purpose: str = CASE_REVIEW) -> frozenset[str]:
+    """回傳當前檢視者在本次交易內有權播放錄音的事件 ID，不回傳任何音訊。"""
+    return _readable_event_ids(
+        conn, tenant_id=tenant_id, thread_id=thread_id,
+        event_ids=tuple(event_ids), kind="AUDIO", purpose=purpose,
     )
 
 

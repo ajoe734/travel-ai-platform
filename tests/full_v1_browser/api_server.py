@@ -129,7 +129,10 @@ class Scenario:
                 called = dict(x, case=case, order=order)
             voice = VoiceService(
                 transfer_destinations={"desk"},
-                media_policy={(tenant, called["case"]): MediaPolicy(audio_message=True)} if same_case_content else None,
+                media_policy_lookup=(
+                    (lambda t, c: MediaPolicy(live=True, audio_message=True) if (t, c) == (tenant, called["case"]) else None)
+                    if same_case_content else None
+                ),
             )
             if same_case_content:
                 session_tuple = _voice_room(conn, called, thread)
