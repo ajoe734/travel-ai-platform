@@ -256,6 +256,7 @@ def test_policy_covered_work_vs_commercial_decision_and_idempotency(stores):
     now_iso = now.isoformat()
     expiry = (now + timedelta(hours=2)).isoformat()
     employee = {"actor_kind": "EMPLOYEE", "actor_id": _uid()}
+    ai_principal = {"actor_kind": "AI_AGENT", "actor_id": _uid()}
     target = ref(t_a, _uid())
 
     with session.command(session.switch(t_a)) as ctx:
@@ -446,6 +447,7 @@ def test_improvement_decision_approval_execution_binding_and_fail_closed_guards(
     now_iso = now.isoformat()
     expiry = (now + timedelta(hours=2)).isoformat()
     employee = {"actor_kind": "EMPLOYEE", "actor_id": _uid()}
+    ai_principal = {"actor_kind": "AI_AGENT", "actor_id": _uid()}
     target = ref(t_a, _uid())
     grant_item = {
         "item_id": "pub-item",
@@ -821,7 +823,7 @@ def test_improvement_decision_approval_execution_binding_and_fail_closed_guards(
                 approved_by=employee, verified_actor_ref="emp:verified",
                 scope_manifest=[item_b], approved_at=now_iso, idempotency_key=_uid(),
             )
-        assert xt_1.value.code == "CROSS_TENANT_REJECTED"
+        assert xt_1.value.code == "CROSS_TENANT_REFERENCE_REJECTED"
         with pytest.raises(AuthorizationError) as xt_2:
             auth_svc_b.approve_decision(
                 tenant_id=t_a, decision_id=cross_decision_id, expected_revision=1,
@@ -829,21 +831,21 @@ def test_improvement_decision_approval_execution_binding_and_fail_closed_guards(
                 approved_by=employee, verified_actor_ref="emp:verified",
                 scope_manifest=[grant_item], approved_at=now_iso, idempotency_key=_uid(),
             )
-        assert xt_2.value.code == "CROSS_TENANT_REJECTED"
+        assert xt_2.value.code == "CROSS_TENANT_REFERENCE_REJECTED"
         with pytest.raises(AuthorizationError) as xt_3:
             auth_svc_b.issue_execution_authorization(
                 tenant_id=t_b, work_id=work_ref_a, root_business_key="imp:commercial-flow-1",
                 capabilities=["publication.update"], manifest=[item_b],
                 approval_refs=[approved_ref_a], issued_at=now_iso, now=now_iso, expiry=expiry,
             )
-        assert xt_3.value.code == "CROSS_TENANT_REJECTED"
+        assert xt_3.value.code == "CROSS_TENANT_REFERENCE_REJECTED"
         with pytest.raises(AuthorizationError) as xt_4:
             auth_svc_b.issue_execution_authorization(
                 tenant_id=t_b, work_id=ref(t_b, south["work"]), root_business_key="imp:cross-tenant-b",
                 capabilities=["publication.update"], manifest=[item_b],
                 approval_refs=[approved_ref_a], issued_at=now_iso, now=now_iso, expiry=expiry,
             )
-        assert xt_4.value.code == "CROSS_TENANT_REJECTED"
+        assert xt_4.value.code == "CROSS_TENANT_REFERENCE_REJECTED"
         assert execution_repository.list_tasks_for_work(conn_b, tenant_id=t_b, work_id=south["work"]) == []
 
     with session.command(session.switch(t_a)) as ctx_a:
@@ -1008,6 +1010,7 @@ def test_improvement_two_item_aggregate_precheck_and_completion_in_pg(stores):
     now_iso = now.isoformat()
     expiry = (now + timedelta(hours=2)).isoformat()
     employee = {"actor_kind": "EMPLOYEE", "actor_id": _uid()}
+    ai_principal = {"actor_kind": "AI_AGENT", "actor_id": _uid()}
     target = ref(t_a, _uid())
     svc = InsightService()
 
@@ -1096,7 +1099,7 @@ def test_improvement_two_item_aggregate_precheck_and_completion_in_pg(stores):
                 cost_impact={"labor": "5"},
                 shared_resource_impact={"desk": "shared"},
                 required_material=[],
-                principal={"actor_kind": "AI_AGENT", "actor_id": _uid()},
+                principal=ai_principal,
                 operation="publication.update",
                 purpose="CONTENT_UPDATE",
                 data_purpose="channel_update",
@@ -1117,7 +1120,7 @@ def test_improvement_two_item_aggregate_precheck_and_completion_in_pg(stores):
         #    covers() covers both OTA items with matching op/purpose/channel/account/resource.
         #    DONE+NEW keeps rev=1 & passes child precheck; both DONE -> COMPLETED with distinct evidence_refs.
         same_items = [_mk_item("ota-a", "OTA"), _mk_item("ota-b", "OTA")]
-        _seed_grant(auth_svc, policy_version="content-two-same-v1", grant_item=_mk_item("ota-policy", "OTA"), max_uses=2)
+        _seed_grant(auth_svc, policy_version="content-two-same-v1", grant_item=_mk_item("ota-policy", "OTA"), max_uses=3)
         direct_launch = svc.launch_improvement_work(
             conn, business_key="imp:two-direct-1", objective="Two-item direct OTA",
             commercial_commitment_change=False, **_base("content-two-same-v1", same_items),
@@ -1316,6 +1319,7 @@ def test_improvement_two_item_aggregate_precheck_and_completion_in_pg(stores):
             conn, business_key="imp:two-nochan-1", objective="Two no-channel items",
             commercial_commitment_change=False, **_base("content-nochan-v1", nochan_items),
         )
+        assert nochan_launch["mode"] == "POLICY_AUTHORIZED"
         nw_id = nochan_launch["work"]["id"]
         n_actions = {t["postcondition"]["item_id"]: t for t in nochan_launch["execution_tasks"] if t["kind"] == "ACTION"}
         execution_repository.update_task_status(
