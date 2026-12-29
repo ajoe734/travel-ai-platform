@@ -225,3 +225,44 @@ def test_reply_intent_binds_resolved_subject_and_conversation(monkeypatch, misma
         assert events[0]["event_type"] == "Conversation.CustomerReplyRequested"
         assert events[0]["payload"]["identity_grant_id"] == grant["identity_grant"]["id"]
         assert events[0]["payload"]["text"] == text
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({"status": "READ"}, "unsupported delivery receipt status"),
+    ({"received_at": "2026-12-20T11:00:00"}, "receipt received_at must include timezone"),
+    ({"provider_message_id": 7}, "provider_message_id must be a string"),
+])
+def test_reply_replay_checks_recorded_evidence_without_dispatch(monkeypatch, change, error):
+    """只有 Recorded 的舊資料也須通過投遞契約，無效收據不能當成送達或觸發補送。"""
+    from contextlib import nullcontext
+
+    from services.conversations import delivery
+    from tests.full_v1.authorization.test_identity_link import NOW, TENANT, binding, ref
+
+    request = {"reply_event_id": ref(20)["id"], "attempt_id": ref(21)["id"],
+               "correlation_id": ref(22)["id"], "retry_key": "reply-1"}
+    payload = {"text": "合成客服回覆"}
+    prior = dict(request, payload_hash=delivery._payload_hash(payload), status="DELIVERED",
+                 provider_message_id="mock-1", provider_version="v1", occurred_at=NOW, received_at=NOW)
+
+    def execute(sql, args):
+        if "pg_advisory_xact_lock" in sql or "Conversation.DeliveryAttemptReconciled" in sql:
+            return _Result()
+        assert "WHERE tenant_id=%s AND id=%s" in sql and args == (TENANT, request["attempt_id"])
+        return _Result(("CustomerReplyDelivery", request["reply_event_id"],
+                        "Conversation.DeliveryAttemptRecorded", prior))
+
+    conn = _Conn()
+    conn.execute = execute
+    monkeypatch.setattr(delivery, "store_transaction", lambda *a, **kw: nullcontext())
+
+    def replay():
+        return delivery.submit_customer_reply(
+            conn, binding=binding(), **request, payload=payload, occurred_at=NOW,
+            submit=lambda: pytest.fail("重播不得派送"), reconcile_unknown=lambda: pytest.fail("不得改查其他結果"),
+        )
+
+    assert replay() == delivery.DeliveryReceipt("DELIVERED", "mock-1", "v1", NOW, NOW)
+    prior.update(change)
+    with pytest.raises(ValueError, match=error):
+        replay()
