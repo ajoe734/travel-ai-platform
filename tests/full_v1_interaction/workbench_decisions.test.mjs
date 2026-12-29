@@ -1434,7 +1434,7 @@ test('語音轉接跟催唯讀呈現歷史安排並驗證原通話與案件綁�
 });
 
 // 受管目錄在登入和選店時換發識別。只替換 HTTP 回應，畫面、送出與查核都走正式入口。
-function managedServer() {
+function managedServer(external = false) {
   const srv = server();
   const readOnly = new Set();
   const opaque = () => crypto.randomUUID().replaceAll('-', '');
@@ -1451,7 +1451,7 @@ function managedServer() {
     const snapshot = options.headers?.['X-Store-Snapshot'];
     const body = options.body && JSON.parse(options.body);
     requests.push({ path, body, snapshot, key: options.headers?.['Idempotency-Key'], tenant: current.tenant_id });
-    if (expire) { expire = false; return json({ code: 'SESSION_INVALID' }, 401); }
+    if (expire === true || expire === path) { expire = false; return json({ code: 'SESSION_INVALID' }, 401); }
     if (path === '/v1/context' && options.method === 'GET') return json(current);
     if (snapshot !== current.store_snapshot) return json({ code: 'SCOPE_DENIED' }, 403);
     if (path !== '/v1/context') return fetch(path, options);
@@ -1460,10 +1460,12 @@ function managedServer() {
     current = menu(choice.tenant_id, current.actor_id, current.login_ref);
     return json(current);
   };
-  function signIn(actor = TENANT_A.actor_id) { current = menu('A', actor, opaque()); }
+  function signIn(actor = TENANT_A.actor_id) {
+    current = external ? { ...TENANT_A, actor_id: actor } : menu('A', actor, opaque());
+  }
   signIn();
   return Object.assign(srv, {
-    signIn, requests, readOnly, expire() { expire = true; }, current: () => current,
+    signIn, requests, readOnly, expire(path = true) { expire = path; }, current: () => current,
     async switchTo(x, tenant) {
       const before = current;
       x.input('store-choice', before.store_choices[0].selection_id);
@@ -1476,8 +1478,8 @@ function managedServer() {
   });
 }
 
-async function managedDesk() {
-  const srv = managedServer();
+async function managedDesk(external = false) {
+  const srv = managedServer(external);
   const x = environment();
   const { ui } = mount(x.doc, srv.fetchSession);
   const work = { ...revision, ...scheduled() };
@@ -1512,7 +1514,7 @@ async function managedDesk() {
       x.input('thread-id-input', 't1');
       return x.click('open-thread');
     }
-    await x.click('open-works');
+    await x.click(ui.state.route.group === 'home' ? 'search-works' : 'open-works');
     if (action === 'propose') return x.click('open-proposal');
     await x.click('open-work', 's1');
     if (action === 'mark-read') await x.click('open-notifications');
@@ -1944,4 +1946,242 @@ test('切回原店總覽已查無原案件，未再開表單也須清除該案�
   assert.equal(x.e('proposal-case').value, '');
   assert.equal(x.e('proposal-intent').value, '');
   assert.ok(!srv.requests.some(r => r.key));
+});
+
+// Thread 租約已轉移，第二段 Work 寫入才失聯。只在 HTTP 邊界安排回應與租約投影。
+const takeoverPath = '/v1/workbench/works/s1/take-over';
+const returnPath = '/v1/workbench/works/s1/return-to-ai';
+const takeoverEvidence = '/v1/threads/t1/takeover-evidence';
+const timelinePath = '/v1/threads/t1/timeline';
+const releasePath = '/v1/threads/t1/release';
+const privateInput = /私密接手原因|私密交還摘要|私密未完事項/;
+async function leaseDesk(action, external = false) {
+  const desk = await managedDesk(external);
+  const { srv, x, ownership, work, open } = desk;
+  const claim = action === 'take-over';
+  const checkPath = claim ? takeoverEvidence : timelinePath;
+  const calls = path => srv.requests.filter(r => r.path === path);
+  const written = () => srv.requests.filter(r => r.key);
+  const move = (state, owner, owner_epoch) => Object.assign(ownership, { state, owner: { id: owner }, owner_epoch });
+  if (claim) move('HUMAN_QUEUED', 'ai', 3);
+  srv.addRoute('/v1/threads/t1/claim', () => {
+    move('HUMAN_ACTIVE', 'staff-1', 4);
+    return json({ state: ownership.state, owner_epoch: 4 });
+  });
+  srv.addRoute(releasePath, () => {
+    move('AI_RESUME_PENDING', 'staff-1', ownership.owner_epoch + 1);
+    return json({ state: ownership.state, owner_epoch: ownership.owner_epoch });
+  });
+  srv.addRoute(takeoverPath, () => json({}, 504));
+  srv.addRoute(returnPath, () => json({}, 504));
+  srv.addRoute(takeoverEvidence, () => json({ verified: false }));
+  srv.addRoute(linkURL, () => json({ source: 'notification', work }));
+  srv.addRoute('/v1/search?q=tea', () => json({ items: [{ ...work, tenant_id: 'A', matched_by: ['q'] }] }));
+  function applied() {
+    if (claim) srv.addRoute(takeoverEvidence, () => json({ verified: true }));
+    else {
+      move('AI_ACTIVE', 'ai', 5);
+      ownership.handoff_attempt = null;
+    }
+  }
+  await open(claim ? 'claim' : 'release');
+  x.input(claim ? 'take-over-reason' : 'return-summary', claim ? '私密接手原因' : '私密交還摘要');
+  if (!claim) x.input('return-unresolved', '私密未完事項');
+  return { ...desk, applied, checkPath, calls, written, send: () => x.click(claim ? 'claim' : 'release') };
+}
+
+for (const external of [false, true]) for (const action of ['take-over', 'return-to-ai']) {
+  for (const end of ['登出', '401']) for (const done of [true, false]) {
+    test(`${external ? '外部' : '受管'}選店 ${action} ${done ? '已生效' : '未送達'}後${end}，只用原租約查核`, async () => {
+      const { x, srv, ui, html, checkPath, calls, written, applied, send, open, login } = await leaseDesk(action, external);
+      await send();
+      assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+      const original = written().at(-1);
+      assert.equal(original.key, ui.state.pending.key);
+      assert.match(JSON.stringify(original.body), privateInput);
+      if (done) applied();
+      if (end === '401') {
+        srv.expire(checkPath);
+        await x.click('recheck');
+        assert.equal(ui.state.phase, 'EXPIRED');
+        assert.equal(srv.requests.at(-1).path, checkPath);
+      } else await x.click('logout');
+      assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+      await login();
+      await open('work');
+      const pending = ui.state.pending;
+      assert.equal(pending?.key, original.key);
+      assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+      const before = calls(checkPath).length;
+      await x.click('recheck');
+      assert.equal(calls(checkPath).length, before + 1, '應真的查回原事件或原對話');
+      const last = calls(checkPath).at(-1);
+      assert.equal(last.snapshot, ui.state.context.store_snapshot);
+      if (!external) assert.notEqual(last.snapshot, original.snapshot);
+      assert.deepEqual(pending.body, { case_id: 'c1',
+        expected_lease: { thread_id: 't1', attempt_id: 'attempt-1', owner_epoch: 4 } });
+      if (action === 'take-over') assert.deepEqual(last.body,
+        { case_id: 'c1', work_id: 's1', attempt_id: 'attempt-1', owner_epoch: 4 });
+      if (!done) {
+        assert.equal(ui.state.pending.key, original.key);
+        assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+        assert.doesNotMatch(html(), /resend-take-over|data-act="stop"|data-act="schedule"/);
+        await x.click('back');
+        assert.equal(ui.state.route.group, 'works');
+        assert.ok(x.e('open-work-s1').focused);
+        applied();
+        await x.click('open-work', 's1');
+        assert.equal(ui.state.pending.key, original.key);
+        await x.click('recheck');
+      }
+      assert.equal(ui.state.pending, undefined);
+      assert.equal(ui.state.route.group, 'work');
+      assert.match(html(), /data-act="stop"/);
+      assert.match(html(), /data-act="schedule"/);
+      assert.equal(written().length, 2);
+    });
+  }
+}
+
+for (const external of [false, true]) for (const verified of [false, true]) {
+  test(`${external ? '外部' : '受管'}選店重登後從 Thread 交還，先查核${verified ? '已成立' : '仍未查到'}的 take-over`, async () => {
+    const { srv, x, ui, ownership, html, send, calls, applied, login, open } = await leaseDesk('take-over', external);
+    await send();
+    const key = ui.state.pending.key;
+    await x.click('logout');
+    await login();
+    await open('release');
+    if (verified) applied();
+    srv.addRoute(returnPath, () => {
+      Object.assign(ownership, { state: 'AI_ACTIVE', owner: { id: 'ai' }, owner_epoch: 6, handoff_attempt: null });
+      return json({ owner_epoch: 6 });
+    });
+    x.input('return-summary', '本次交還');
+    await x.click('release');
+    assert.deepEqual(calls(takeoverEvidence).map(r => r.body),
+      [{ case_id: 'c1', work_id: 's1', attempt_id: 'attempt-1', owner_epoch: 4 }]);
+    if (!verified) {
+      assert.equal(calls(releasePath).length, 0);
+      assert.equal(ownership.state, 'HUMAN_ACTIVE');
+      assert.equal(ui.state.pending?.key, key);
+      assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+      await x.click('back');
+      assert.equal(ui.state.route.group, 'thread');
+      applied();
+      x.input('return-summary', '本次交還');
+      await x.click('release');
+    }
+    assert.equal(calls(takeoverPath).length, 1);
+    assert.equal(calls(releasePath).length, 1);
+    assert.ok(srv.requests.indexOf(calls(takeoverEvidence).at(-1)) < srv.requests.indexOf(calls(releasePath)[0]));
+    assert.deepEqual(calls(returnPath).map(r => r.body), [{ case_id: 'c1',
+      expected_lease: { thread_id: 't1', attempt_id: 'attempt-1', owner_epoch: 5 },
+      ai_proposal: { summary: '本次交還', unresolved: [] } }]);
+    assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+  });
+}
+
+for (const action of ['take-over', 'return-to-ai']) for (const switched of [false, true]) {
+  for (const entry of ['清單', '通知深連結', '搜尋']) {
+    test(`${action} 在途${switched ? '切店 A→B→A 後回 200' : '返回後回 504'}，從${entry}查回同一工作`, async () => {
+      const { srv, x, ui, html, send, open, note, checkPath, calls, applied, written } = await leaseDesk(action);
+      let finish;
+      srv.addRoute(action === 'take-over' ? takeoverPath : returnPath, () => new Promise(resolve => { finish = resolve; }));
+      const request = send();
+      await flush();
+      assert.equal(ui.state.phase, 'SUBMITTING');
+      const key = ui.state.pending.key;
+      await x.click('back');
+      await x.click('back');
+      if (switched) {
+        await srv.switchTo(x, 'B');
+        await open('work');
+        await x.click('recheck');
+        assert.equal(ui.state.pending, undefined);
+        assert.ok(!calls(checkPath).some(r => r.tenant === 'B'));
+        assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+        await x.click('back');
+        await x.click('back');
+        await srv.switchTo(x, 'A');
+      }
+      applied();
+      finish(json({}, switched ? 200 : 504));
+      await request;
+      if (entry === '搜尋') {
+        if (!switched) await x.click('open-works');
+        x.input('work-query', 'tea');
+        await x.click('search-works');
+        await x.click('open-work', 's1');
+      } else await open('work');
+      if (entry === '通知深連結') {
+        await x.click('open-notifications');
+        await x.click('open-notified-work', note.notification_id);
+        assert.equal(ui.state.route.source, 'notification');
+        assert.equal(calls(linkURL).length, 1);
+      }
+      assert.equal(ui.state.pending?.key, key);
+      const before = calls(checkPath).length;
+      await x.click('recheck');
+      assert.equal(calls(checkPath).length, before + 1);
+      assert.equal(calls(checkPath).at(-1).snapshot, ui.state.context.store_snapshot);
+      assert.equal(ui.state.pending, undefined);
+      assert.match(html(), /data-act="stop"/);
+      await x.click('back');
+      assert.equal(ui.state.route.group, { 清單: 'works', 搜尋: 'search', 通知深連結: 'notifications' }[entry]);
+      assert.equal(written().length, 2);
+    });
+  }
+}
+
+for (const action of ['take-over', 'return-to-ai']) {
+  test(`${action} 待查識別隔離不同 actor、owner 與唯讀權限，恢復寫權也不復原人工輸入`, async () => {
+    const { srv, x, ui, open, login, send, checkPath, calls, applied, html, written } = await leaseDesk(action);
+    await send();
+    const key = ui.state.pending.key;
+    const before = calls(checkPath).length;
+    for (const [actor, owner] of [['staff-2', 'staff'], ['staff-1', 'other']]) {
+      await x.click('logout');
+      await login(actor, owner);
+      await open('work');
+      assert.equal(ui.state.pending, undefined);
+      await x.click('recheck');
+      assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+    }
+    await x.click('logout');
+    srv.readOnly.add('A');
+    await login();
+    await open('work');
+    await x.click('recheck');
+    assert.equal(calls(checkPath).length, before);
+    assert.equal(ui.state.pending.key, key);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+    await x.click('logout');
+    srv.readOnly.clear();
+    await login();
+    await open('work');
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+    applied();
+    await x.click('recheck');
+    assert.equal(ui.state.pending, undefined);
+    assert.equal(written().length, 2);
+  });
+}
+
+test('有活動 Work 時清空接手原因或只留空白，claim 前提示並聚焦，補齊後才能接手', async () => {
+  const { x, ui, srv, calls, written, send } = await leaseDesk('take-over');
+  for (const reason of ['', '   ']) {
+    x.input('take-over-reason', reason);
+    await send();
+    assert.equal(written().length, 0);
+    assert.equal(ui.state.phase, 'READY');
+    assert.equal(ui.state.pending, undefined);
+    assert.ok(x.e('take-over-reason').focused);
+    assert.match(x.doc.getElementById('claim-error').textContent, /接手原因/);
+  }
+  srv.addRoute(takeoverPath, () => json({ owner_revision: 1 }));
+  x.input('take-over-reason', '補齊原因');
+  await send();
+  assert.equal(calls('/v1/threads/t1/claim').length, 1);
+  assert.deepEqual(calls(takeoverPath).map(r => r.body.reason), ['補齊原因']);
+  assert.equal(ui.state.route.group, 'thread');
 });
