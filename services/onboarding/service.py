@@ -937,12 +937,113 @@ def _view(ctx, progress, data, connectors, authority):
                 milestones={k.value: dict(completed=done, missing=gaps) for k, (done, gaps) in steps.items()})
 
 
+_REFRESH_ACTIONS = frozenset({"START", "SOURCE", "CONFIRM_VERTICAL", "SYNC_VERTICAL"})
+_REPLAY_ACTIONS = frozenset({"SOURCE_REPLAY", "REPLAY_SOURCE"})
+_WITHDRAW_ACTIONS = frozenset({"SOURCE_WITHDRAW", "WITHDRAW_SOURCE"})
+_DOCUMENT_ACTIONS = _REPLAY_ACTIONS | _WITHDRAW_ACTIONS | {"RECONCILE_SOURCE"}
+
+
 class Onboarding:
-    def __init__(self, connectors, authority=None, *, vertical_drafter=None, source_resolver=None):
+    def __init__(self, connectors, authority=None, *, vertical_drafter=None, source_resolver=None,
+                 question_bank=None, ingestion_connector_for=None):
+        from services.source_context.ragflow_sync import SourceIngestionDispatcher
+        from .question_bank import OnboardingQuestionBank
+
+        if question_bank is not None and not isinstance(question_bank, OnboardingQuestionBank):
+            raise ValueError("受管導入必須配置 OnboardingQuestionBank")
+        if ingestion_connector_for is not None and (not callable(ingestion_connector_for) or question_bank is None):
+            raise ValueError("來源連接器工廠必須綁定受管題庫")
+        self.question_bank = question_bank
+        self.source_dispatcher = SourceIngestionDispatcher(question_bank) if question_bank is not None else None
+        self.ingestion_connector_for = ingestion_connector_for
         self.connectors = connectors
         self.authority = authority
         self.vertical_drafter = vertical_drafter
         self.source_resolver = source_resolver
+
+    def change_with_question_bank(self, session, scope, channel, expected_revision, action, *,
+                                  vertical_key=None, run_id=None, **args):
+        """StoreServices 的受管入口。導入命令與來源通知分開提交，重播不新增導入版本。"""
+        from services.source_context import ragflow_sync as sync
+
+        dispatcher = self.source_dispatcher
+        if dispatcher is None or dispatcher.index_change_coordinator is not self.question_bank:
+            raise ValueError("尚未組裝受管來源與題庫")
+        sync._require_session_command(session)
+        sync._assert_session_connection_idle(session)
+        if action in _DOCUMENT_ACTIONS:
+            if vertical_key is not None or run_id is not None:
+                raise ValueError("來源操作依登記的題庫範圍派送")
+            return self._dispatch_document(session, scope, channel, expected_revision, action, args, dispatcher)
+
+        with session.command(scope) as ctx:
+            result = self._change(ctx, channel, expected_revision, action, args, vertical_key, run_id)
+            if action not in _REFRESH_ACTIONS:
+                return result
+            # 同一題庫可能有多份文件。讀取一個代表版本即可重算整個檢索範圍。
+            targets = ctx.conn.execute(
+                """SELECT DISTINCT ON (service_id, language, purpose, visibility) source_id, revision
+                   FROM ragflow_document_sync
+                   WHERE tenant_id = %s AND channel = %s
+                     AND (index_state IN ('INDEXED', 'WITHDRAW_PENDING', 'DELETED') OR revoked_at IS NOT NULL)
+                   ORDER BY service_id, language, purpose, visibility,
+                            (index_state = 'INDEXED') DESC, revision DESC, source_id""",
+                (ctx.tenant, channel),
+            ).fetchall()
+        sync._assert_session_connection_idle(session)
+        refreshes = [
+            dispatcher.replay_document_index_change(
+                session, scope, source_id=str(source), revision=revision, vertical_key=vertical_key, run_id=run_id,
+            )
+            for source, revision in targets
+        ]
+        return dict(result, question_bank_refresh=refreshes)
+
+    def _dispatch_document(self, session, scope, channel, expected_revision, action, args, dispatcher):
+        """由據點、渠道和來源版本解析已授權連接器。外部輸入不得指定依賴或取消治理。"""
+        from services.source_context import ragflow_sync as sync
+
+        withdraw = action in _WITHDRAW_ACTIONS
+        if set(args) != ({"source_id", "revision", "reason"} if withdraw else {"source_id", "revision"}):
+            raise ValueError("來源操作欄位不符")
+        source_id = sync._require_uuid(args["source_id"], "source_id")
+        revision = args["revision"]
+        if type(revision) is not int or revision < 1:
+            raise ValueError("來源版本必須是正整數")
+        if withdraw:
+            _text(args["reason"])
+        with session.command(scope) as ctx:
+            current, progress, _ = _load(ctx, channel)
+            if progress is None or type(expected_revision) is not int or current != expected_revision:
+                raise ValueError("導入版本已變更，請重新載入")
+            tenant = ctx.tenant
+            row = ctx.conn.execute(
+                """SELECT source_context_purpose, revoked_at FROM ragflow_document_sync
+                   WHERE tenant_id = %s AND source_id = %s AND revision = %s AND channel = %s""",
+                (tenant, source_id, revision, channel),
+            ).fetchone()
+            if not row:
+                raise PermissionError("來源不屬於目前據點與渠道")
+            purpose, revoked_at = row
+        sync._assert_session_connection_idle(session)
+        target = dict(source_id=source_id, revision=revision)
+        if action in _REPLAY_ACTIONS or (withdraw and revoked_at is not None):
+            outcome = dispatcher.replay_document_index_change(session, scope, **target)
+        else:
+            if self.ingestion_connector_for is None:
+                raise ValueError("未配置受管來源連接器")
+            connector = self.ingestion_connector_for(tenant, source_id, revision)
+            if connector is None:
+                raise ValueError("未配置此來源的受管連接器")
+            if withdraw:
+                outcome = dispatcher.withdraw_source_document(
+                    session, scope, **target, purpose=purpose, reason=args["reason"], ingestion_connector=connector,
+                )
+            else:
+                outcome = dispatcher.reconcile_document_index(session, scope, **target, ingestion_connector=connector)
+        # 不將外部連接器回執、內部位置或憑證引用送回商家。
+        visible = ("source_id", "revision", "index_state", "status", "retryable", "index_change", "index_change_error")
+        return dict(revision=current, source={k: outcome[k] for k in visible if k in outcome})
 
     def export_platform_promotion_proposal(self, ctx, channel, vertical_key):
         revision, progress, _ = _load(ctx, channel)
@@ -965,13 +1066,29 @@ class Onboarding:
                     **_view(ctx, progress, data, self.connectors, self.authority))
 
     def change(self, ctx, channel, expected_revision, action, **args):
+        if (action in _DOCUMENT_ACTIONS or self.question_bank is not None and action in _REFRESH_ACTIONS
+                or {"vertical_key", "run_id"} & args.keys()):
+            raise ValueError("此操作必須透過受管來源與題庫派送")
+        return self._change(ctx, channel, expected_revision, action, args)
+
+    def _change(self, ctx, channel, expected_revision, action, args, bank_vertical=None, run_id=None):
         revision, p, data = _load(ctx, channel)
         if type(expected_revision) is not int or expected_revision != revision:
             raise ValueError("導入版本已變更，請重新載入")
-        detail = {}
-        if action == "START" and not revision:
+        starting = action == "START" and not revision
+        if starting:
             services = tuple(args["services"])
             _names(services)
+        elif not p:
+            raise ValueError("尚未選擇工作")
+        else:
+            services = p.services
+        if bank_vertical is not None or run_id is not None:
+            from .question_bank import validate_options
+
+            validate_options(services, bank_vertical, run_id)
+        detail = {}
+        if starting:
             unknown = [s for s in services if s not in BUILTIN_VERTICALS]
             if not unknown:
                 p = Progress(Scope(ctx.tenant, ctx.tenant), services, tuple(args["work"]), channel)
@@ -1095,8 +1212,6 @@ class Onboarding:
                     }
                 }
             data = dict(questions=[], policies={}, activations={}, visited=[])
-        elif not p:
-            raise ValueError("尚未選擇工作")
         elif action == "CONFIRM_VERTICAL":
             vertical_key = args["vertical"]
             current = next((vc for vc in p.vertical_configs if vc.name == vertical_key), None)
