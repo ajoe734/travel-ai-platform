@@ -77,6 +77,10 @@ def desk(monkeypatch):
                 fields = ("tenant_id", "thread_id", "case_id", "session_id", "event_id", "content_ref", "content_hash")
                 assert all(params[k] for k in fields)
                 return result(tuple(params[k] for k in fields))
+            if "SELECT e.id::text" in sql and "JOIN conversation_content c" in sql:
+                assert self.purpose == "CASE_REVIEW"
+                rows = [(eid,) for eid in params["event_ids"] if (eid, "TEXT") in self.grants]
+                return SimpleNamespace(fetchone=lambda: rows[0] if rows else None, fetchall=lambda: rows)
             if "SELECT c.payload FROM conversation_event" in sql:
                 assert self.purpose == "CASE_REVIEW"
                 key = params["event_id"], params["kind"]
@@ -109,6 +113,10 @@ def test_event_access_rechecks_media_and_purpose_each_time(desk):
     event = uid(42)
     status, timeline, _ = call(target, "GET", f"/v1/threads/{uid(4)}/timeline")
     assert status == 200 and "逐字稿" not in str(timeline) and not db.reads
+    availability = {row["event_id"]: row["content_available"] for row in timeline["events"]}
+    assert availability[uid(41)] is True and availability[uid(42)] is True
+    assert availability[uid(43)] is False and availability[uid(45)] is False
+    assert db.purpose is None
     for n, expected in [(41, "hello"), (42, "逐字稿")]:
         status, data, mime = read_content(target, uid(4), uid(n), "text")
         assert (status, mime) == (200, "application/json")
@@ -237,3 +245,33 @@ def test_stale_store_snapshot_rejected_before_content_access(desk):
     assert status == 403 and payload["code"] == "SCOPE_DENIED" and not db.reads
     status, payload = send(None)
     assert status == 403 and payload["code"] == "SCOPE_DENIED" and not db.reads
+
+
+def test_ai_response_content_visibility_and_revocation_on_timeline_and_content(desk):
+    target, db = desk
+    ai_event = uid(43)
+    body = "AI 報價說明：總價 1800 元。"
+
+    def ai_available():
+        status, timeline, _ = call(target, "GET", f"/v1/threads/{uid(4)}/timeline")
+        assert status == 200 and db.purpose is None
+        return next(row for row in timeline["events"] if row["event_id"] == ai_event)["content_available"]
+
+    assert ai_available() is False
+    assert read_content(target, uid(4), ai_event, "text")[0] == 403
+    assert read_content(target, uid(4), ai_event, "text", method="HEAD")[0] == 403
+    assert not db.reads
+
+    db.grants[ai_event, "TEXT"] = body.encode()
+    assert ai_available() is True
+    assert not db.reads
+    status, payload, mime = read_content(target, uid(4), ai_event, "text")
+    assert (status, mime) == (200, "application/json")
+    assert json.loads(payload) == {"event_id": ai_event, "text": body}
+    assert read_content(target, uid(4), ai_event, "text", method="HEAD")[:2] == (200, b"")
+
+    del db.grants[ai_event, "TEXT"]
+    assert read_content(target, uid(4), ai_event, "text")[0] == 403
+    assert read_content(target, uid(4), ai_event, "text", method="HEAD")[0] == 403
+    assert ai_available() is False
+    assert db.purpose is None

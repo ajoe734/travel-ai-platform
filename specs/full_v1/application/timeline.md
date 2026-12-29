@@ -16,6 +16,12 @@ FV1-UI-THREAD-CONTENT 以 `origin/dev`（`b7c88a38`，含 #551 `FV1-UI-THREAD-CO
   在同一個 `store_transaction` 以目前可見的事件、案件、會話、引用與雜湊
   呼叫 `resolve_content_key`。沿用 `read_text`、`play_audio` 及原資料庫政策，
   用途固定為 `CASE_REVIEW`。錄音另需事件的 `playable`。工作台不能核發授權。
+* `GET /v1/threads/{thread_id}/timeline` 透過 `readable_text_events`（PG 0017 RLS `live_content`，
+  只選取事件 ID、絕不讀取 `payload`）核對當前檢視者對 `CASE_REVIEW` 文字的可讀事件清單。
+  未保存正文（含未提供 `rendered_text` 或 `retain_until`）或當次無文字授權的事件一律回傳
+  `content_available: false`，工作台顯示「無可讀文字」而不輸出必然失敗的按鈕。
+  `AI_RESPONSE` 經 `run_turn` 的 `knowledge.append_response` 與 `delivery` 兩條正式路徑皆於
+  原建立交易以同一政策留存，授權後即可讀，撤權後立即回 `content_available: false` 與 `403`。
 * 失效登入回 401，事件不可見、未授權、缺少內容、同意已撤回或過期均回 403，
   無有效媒體解碼格式回 422。不揭露其他事件是否存在。音訊與文字各自查核。
 * 補充兩種保留期限不同時的行為。逐字稿到期後，可見事件仍會隱去文字引用，

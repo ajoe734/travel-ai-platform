@@ -45,6 +45,11 @@ thread/session ingress 或新渠道的實作範本。預設值仍為 app-role �
   再依新事件解析 ContentKey，連同已驗簽的附件中繼資料重算正文雜湊。HTTP、渠道和模型都不能
   指定政策或延長期限。首次寫入在同一個交易標記 PROCESSED 前完成，失敗一併回滾且不 ACK。
   重送不重新決策或補存舊內容。真人回覆使用相同政策，與既有回覆事件及排隊同交易。
+- AI 回覆（`AI_RESPONSE`）沿用同一 `retain_until` 政策於原建立交易內留存：`ThreadRuntime.run_turn`
+  的 `knowledge.append_response` 路徑接受 `TextReplyResult`（將 `event` 與 `rendered_text` 一併交由
+  `retain_content` 留存，傳入純 `dict` 時不寫入）；`delivery` 路徑讀取 `delivery(conn, result)` 的
+  `rendered_text`（移出後再交 `submit_customer_reply`）並以該事件 `envelope` 在原交易留存。
+  雜湊不符或政策期限無效時回滾原交易，不外呼派送。
 - 共用渠道僅在已驗證的 TRANSCRIPT 封套與事件均允許保存，且同案同會話的最終語音回合
   仍有對應 `transcript_ref` 時，才可保存符合事件雜湊的文字。錄音與逐字稿分別判定。
   既有閘道只有錄音參照，此入口不接受音訊上傳、不讀取外部網址、不推定錄音同意。

@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -125,6 +126,14 @@ def test_created_receipt_is_only_readable_with_an_independent_live_grant():
             if "set_config('app.content_purpose'" in sql:
                 self.purpose = args[0] if args else None
                 return QueryResult()
+            if "SELECT e.id::text" in sql and "JOIN conversation_content c" in sql:
+                assert self.purpose == "CASE_REVIEW"
+                rows = (
+                    [(self.stored[1],)]
+                    if self.granted and self.stored and self.stored[2] == "TEXT" and self.stored[1] in args["event_ids"]
+                    else []
+                )
+                return SimpleNamespace(fetchone=lambda: rows[0] if rows else None, fetchall=lambda: rows)
             if "SELECT c.payload FROM conversation_event" in sql:
                 assert self.purpose == "CASE_REVIEW"
                 assert self.stored[:3] == (args["tenant_id"], args["event_id"], args["kind"])
@@ -138,6 +147,10 @@ def test_created_receipt_is_only_readable_with_an_independent_live_grant():
     args = app, THREAD, receipt["inbox_event_id"], "text"
     for granted in (False, True, False):
         conn.granted = granted
+        t_status, timeline, _ = call(app, "GET", f"/v1/threads/{THREAD}/timeline")
+        assert t_status == 200 and conn.purpose is None
+        row = next(e for e in timeline["events"] if e["event_id"] == receipt["inbox_event_id"])
+        assert row["content_available"] is granted
         status, payload, _ = read_content(*args)
         assert status == read_content(*args, method="HEAD")[0] == (200 if conn.granted else 403)
         assert (BODY.encode() in payload) == conn.granted and conn.purpose is None
@@ -381,3 +394,166 @@ def test_recording_commit_failure_rolls_back_without_ack_and_rechecks_current_re
     assert source.call_count == 2 and conn.calls.count("AUDIO") == 1
     assert provider.acks == ["CREATED"] and len(conn.events) == 1
     assert conn.calls.count("CONTENT") == policy.call_count == 1
+
+
+def test_retain_content_accepts_ai_response_and_guards_missing_event_type(monkeypatch):
+    from services.conversations import content_access as ca
+
+    event_id, ref_id = uid(41), uid(42)
+    ai_text = "AI 已為您確認目前價格"
+    stored = []
+    policy = Mock(return_value=END)
+
+    class DummyConn:
+        def execute(self, sql, args=()):
+            assert sql == "SELECT clock_timestamp()"
+            return QueryResult((INSTANT,))
+
+    monkeypatch.setattr(ca, "resolve_content_key", lambda *a, **kw: ca.ContentKey(
+        tenant_id=TENANT, thread_id=THREAD, case_id=CASE, session_id=SESSION,
+        event_id=event_id, content_ref=ref_id, content_hash=sha256(ai_text.encode()).hexdigest(),
+    ))
+    monkeypatch.setattr(ca, "store_content", lambda conn, key, **kw: stored.append((key, kw)) or True)
+    # 簡化夾具或缺 event_type / 非 dict 不應拋出 KeyError。
+    ca.retain_content(DummyConn(), policy=policy, tenant_id=TENANT, thread_id=THREAD,
+                      event={"event_id": "answer"}, text=ai_text)
+    ca.retain_content(DummyConn(), policy=policy, tenant_id=TENANT, thread_id=THREAD,
+                      event="not-a-dict", text=ai_text)
+    assert not policy.called and not stored
+    event = {
+        "event_id": event_id, "event_type": "AI_RESPONSE", "retention": "RETAINED",
+        "case": {"id": CASE}, "session": {"id": SESSION}, "content_ref": {"id": ref_id},
+        "content_hash": sha256(ai_text.encode()).hexdigest(),
+    }
+    ca.retain_content(DummyConn(), policy=policy, tenant_id=TENANT, thread_id=THREAD, event=event, text=ai_text)
+    assert policy.call_count == 1 and policy.call_args.args[2] == "AI_RESPONSE"
+    assert len(stored) == 1 and stored[0][1]["content"] == ai_text
+
+
+@pytest.mark.parametrize("mode", ["text_reply_result", "dict_only", "no_policy"])
+def test_run_turn_knowledge_path_retains_ai_response_in_same_transaction(monkeypatch, mode):
+    from services.application import threads
+    from services.application.thread_channels import KnowledgeRoute
+    from services.conversations import agent, knowledge
+    from services.conversations.text import TextReplyResult
+
+    ai_id, ref_id = uid(50), uid(51)
+    ai_text = "入住時間為下午三點"
+    event = {
+        "event_id": ai_id, "event_type": "AI_RESPONSE", "retention": "RETAINED",
+        "case": {"id": CASE}, "session": {"id": SESSION}, "content_ref": {"id": ref_id},
+        "content_hash": sha256(ai_text.encode()).hexdigest(),
+    }
+    tx_conn = object()
+    ctx = type("Ctx", (), {"tenant": TENANT, "actor": ACTOR, "conn": tx_conn})()
+    binding = {"tenant_id": TENANT, "environment": "MOCK", "thread": {"id": THREAD},
+               "session": {"id": SESSION}, "case": {"id": CASE}, "owner_epoch": 1,
+               "identity_grant": {"id": uid(52)}}
+    retained = []
+    monkeypatch.setattr(threads.full_v1, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(threads.repository, "scope", lambda conn: (TENANT, "MOCK"))
+    monkeypatch.setattr(agent, "run_turn", lambda **kw: {
+        "tool": "knowledge.search", "result": {"status": "FOUND"}, "binding": binding,
+    })
+    monkeypatch.setattr(knowledge, "append_response", lambda *a, **kw: "CREATED")
+    monkeypatch.setattr(threads, "retain_content", lambda conn, **kw: retained.append((conn, kw)))
+    response_obj = TextReplyResult(thread={}, event=event, rendered_text=ai_text) if mode != "dict_only" else event
+    route = {
+        "read": lambda conn: agent.View(binding, [], [], []),
+        "model": lambda _: {"tool": "knowledge.search"},
+        "holder": "test",
+        "knowledge": KnowledgeRoute(
+            type("Src", (), {"retrieve": lambda *a, **kw: None, "selected": None,
+                             "session": type("Sess", (), {"command": lambda *_: nullcontext(ctx)})()})(),
+            "description", lambda *a, **kw: None, lambda _ctx, _turn: response_obj,
+        ),
+    }
+    policy = None if mode == "no_policy" else (lambda *_: END)
+    runtime = ThreadRuntime(lambda: nullcontext(tx_conn), lambda *_: True, "MOCK",
+                            turns=lambda *_: route, retain_until=policy)
+    login = AuthenticatedContext(TENANT, dict(actor_kind="EMPLOYEE", actor_id=ACTOR), "MERCHANT_USER",
+                                 frozenset({"workbench:read", "workbench:write"}))
+    target = Application(sessions=StaticSessionResolver({"merchant": login}), workbench=None, threads=runtime)
+    status, body, _ = call(target, "POST", f"/v1/threads/{THREAD}/turn", body={"session_id": SESSION})
+    assert status == 200 and body == {"status": "FOUND", "event_id": ai_id}
+    assert len(retained) == 1
+    conn_seen, kw = retained[0]
+    assert conn_seen is tx_conn and kw["policy"] is policy
+    assert kw["text"] == (None if mode == "dict_only" else ai_text)
+    assert kw["event"]["event_id"] == ai_id
+
+
+@pytest.mark.parametrize("hash_mismatch", [False, True])
+def test_run_turn_delivery_path_retains_ai_response_and_strips_rendered_text(monkeypatch, hash_mismatch):
+    from services.application import threads
+    from services.conversations import agent, delivery as delivery_mod, content_access as ca
+
+    ai_id, ref_id, attempt_id, corr_id = uid(60), uid(61), uid(62), uid(63)
+    ai_text = "目前總價為 1800 元"
+    event = {
+        "event_id": ai_id, "event_type": "AI_RESPONSE", "retention": "RETAINED",
+        "case": {"id": CASE}, "session": {"id": SESSION}, "content_ref": {"id": ref_id},
+        "content_hash": "0" * 64 if hash_mismatch else sha256(ai_text.encode()).hexdigest(),
+    }
+    binding = {"tenant_id": TENANT, "environment": "MOCK", "thread": {"id": THREAD},
+               "session": {"id": SESSION}, "case": {"id": CASE}, "owner_epoch": 1,
+               "identity_grant": {"id": uid(64)}}
+
+    class DeliveryConn:
+        def execute(self, sql, args=()):
+            if "SELECT envelope FROM conversation_event" in sql:
+                return QueryResult((json.dumps(event, ensure_ascii=False),))
+            if sql == "SELECT clock_timestamp()":
+                return QueryResult((INSTANT,))
+            raise AssertionError(sql)
+
+    tx_conn = DeliveryConn()
+    submitted = []
+    stored = []
+    monkeypatch.setattr(threads.full_v1, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(threads.repository, "scope", lambda conn: (TENANT, "MOCK"))
+    monkeypatch.setattr(agent, "_snapshot", lambda conn, read: (
+        type("View", (), {"binding": binding, "receipts": []})(), None, None,
+    ))
+    monkeypatch.setattr(agent, "run_turn", lambda **kw: {"tool": "quote.lookup", "binding": binding})
+    monkeypatch.setattr(ca, "resolve_content_key", lambda *a, **kw: ca.ContentKey(
+        tenant_id=TENANT, thread_id=THREAD, case_id=CASE, session_id=SESSION,
+        event_id=ai_id, content_ref=ref_id, content_hash=event["content_hash"],
+    ))
+
+    def fake_store(conn, key, *, content, retain_until, attachments=()):
+        if sha256(content.encode()).hexdigest() != key.content_hash:
+            raise ValueError("content hash mismatch")
+        stored.append((key, content, retain_until))
+        return True
+
+    monkeypatch.setattr(ca, "store_content", fake_store)
+
+    def fake_submit(conn, *, binding, **kwargs):
+        assert "rendered_text" not in kwargs
+        submitted.append(kwargs)
+        return delivery_mod.DeliveryReceipt("DELIVERED", "msg-1", "v1", NOW, NOW)
+
+    monkeypatch.setattr(delivery_mod, "submit_customer_reply", fake_submit)
+
+    def delivery_fn(conn, result):
+        return {
+            "reply_event_id": ai_id, "attempt_id": attempt_id, "retry_key": ai_id,
+            "correlation_id": corr_id, "payload": {"amount": "1800"}, "occurred_at": NOW,
+            "submit": lambda: None, "rendered_text": ai_text,
+        }
+
+    route = {"read": lambda conn: None, "model": lambda _: None, "holder": "test", "delivery": delivery_fn}
+    runtime = ThreadRuntime(lambda: nullcontext(tx_conn), lambda *_: True, "MOCK",
+                            turns=lambda *_: route, retain_until=lambda *_: END)
+    login = AuthenticatedContext(TENANT, dict(actor_kind="EMPLOYEE", actor_id=ACTOR), "MERCHANT_USER",
+                                 frozenset({"workbench:read", "workbench:write"}))
+    target = Application(sessions=StaticSessionResolver({"merchant": login}), workbench=None, threads=runtime)
+    status, body, _ = call(target, "POST", f"/v1/threads/{THREAD}/turn", body={"session_id": SESSION})
+    if hash_mismatch:
+        assert status == 409 and body["code"] == "THREAD_CONFLICT"
+        assert not submitted and not stored
+    else:
+        assert status == 200 and body == {"status": "DELIVERED", "event_id": ai_id}
+        assert len(stored) == 1 and stored[0][1] == ai_text
+        assert len(submitted) == 1 and submitted[0]["reply_event_id"] == ai_id

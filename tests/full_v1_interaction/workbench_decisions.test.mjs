@@ -2901,3 +2901,53 @@ test('access_controls：分頁隱藏或離頁立即停止播放並清除內容�
   assert.ok(!html.includes('open-text-e1') && !html.includes('open-audio-e1') && !html.includes('<audio'));
   assert.ok(html.includes('data-act="view-receipts"'));
 });
+
+test('access_controls：AI_RESPONSE 有授權時讀原文並於撤權清除，未保存正文時不顯示不可用按鈕', async t => {
+  const aiCalls = [];
+  const { x } = await openContentThread({
+    '/v1/threads/t1/content/ai-1/text': options => {
+      aiCalls.push(options.method);
+      return options.method === 'GET' ? json({ event_id: 'ai-1', text: 'AI 舊回覆原文' }) : json({}, 403);
+    },
+  }, {
+    eventOverrides: {
+      event_id: 'ai-1', event_type: 'AI_RESPONSE', visibility: 'traveler_visible',
+      actor: { tenant_id: 'A', actor_id: 'ai-1', actor_kind: 'AI_AGENT' },
+      owner_epoch: 1, owner_epoch_status: 'STALE', content_available: true,
+      content_ref: { tenant_id: 'A', id: 'ref-ai-1' },
+    },
+  });
+  let recheck;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => { if (ms === 2000) recheck = fn; return 1; });
+  assert.ok(x.e('threadApp').innerHTML.includes('open-text-ai-1'));
+  await x.click('event-text', 'ai-1');
+  assert.equal(x.e('content-text-ai-1').textContent, 'AI 舊回覆原文');
+  await recheck();
+  assert.deepEqual(aiCalls, ['GET', 'HEAD']);
+  assert.equal(x.e('content-text-ai-1').textContent, '目前無法讀取這段文字。');
+
+  // 未保存正文或無授權時伺服器回 content_available=false，不得渲染必然失敗的 open-text-ai-1。
+  const unstored = await openContentThread({}, {
+    eventOverrides: {
+      event_id: 'ai-1', event_type: 'AI_RESPONSE', visibility: 'traveler_visible',
+      actor: { tenant_id: 'A', actor_id: 'ai-1', actor_kind: 'AI_AGENT' },
+      owner_epoch: 1, owner_epoch_status: 'STALE', content_available: false, content_ref: null,
+    },
+  });
+  const html = unstored.x.e('threadApp').innerHTML;
+  assert.ok(html.includes('無可讀文字'));
+  assert.ok(!html.includes('open-text-ai-1') && !html.includes('data-act="event-text"'));
+});
+
+test('access_controls：事件正文與音訊按鈕排在查看引用／送達收據／錄音狀態之前', async () => {
+  const withButtons = await openContentThread({}, {
+    eventOverrides: { event_id: 'e1', audio: { playable: true, access_status: 'PLAYABLE' } },
+  });
+  const html = withButtons.x.e('threadApp').innerHTML;
+  const order = ['open-text-e1', 'open-audio-e1', 'view-citations-btn', 'view-receipts-btn', 'view-audio-btn']
+    .map(id => html.indexOf(`id="${id}"`));
+  assert.ok(order.every(idx => idx >= 0));
+  for (let i = 1; i < order.length; i++) {
+    assert.ok(order[i - 1] < order[i], `${i - 1} 應排在 ${i} 之前`);
+  }
+});

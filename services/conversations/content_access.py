@@ -13,7 +13,9 @@ import wave
 from connectors.voice_gateway.types import (
     GATEWAY_SCHEMA_VERSION, RecordingConsentRecord, RecordingDecision, RecordingProofKind, VerificationTier,
 )
-from db.repository.conversation_content_repository import ContentKey, _read_authorized, resolve_content_key, store_content
+from db.repository.conversation_content_repository import (
+    ContentKey, _read_authorized, _readable_text_event_ids, resolve_content_key, store_content,
+)
 from db.repository.voice_repository import _recording_permitted
 
 
@@ -84,11 +86,13 @@ def _retain_recording(conn, source: RecordingSource, key: ContentKey, turn_id: s
 def retain_content(conn, *, policy: RetentionPolicy | None, tenant_id, thread_id, event, text, attachments=(),
                    recording: RecordingSource | None = None, media=(), environment=None):
     """只在建立事件的原交易內呼叫。文字與錄音分開判定，兩者均不能核發讀取權。"""
-    kind = event["event_type"]
+    if not isinstance(event, dict):
+        return
+    kind = event.get("event_type")
     keep_text = policy is not None and isinstance(text, str) and bool(text.strip())
     keep_audio = kind == "TRANSCRIPT" and recording is not None and bool(media)
     if (not (keep_text or keep_audio)
-            or kind not in {"INBOUND_MESSAGE", "HUMAN_RESPONSE", "TRANSCRIPT"}
+            or kind not in {"INBOUND_MESSAGE", "AI_RESPONSE", "HUMAN_RESPONSE", "TRANSCRIPT"}
             or event.get("retention") != "RETAINED" or not event.get("case") or not event.get("content_ref")):
         return
     key = resolve_content_key(conn, tenant_id=tenant_id, thread_id=thread_id, event_id=event["event_id"],
@@ -126,6 +130,15 @@ def retain_content(conn, *, policy: RetentionPolicy | None, tenant_id, thread_id
         raise ValueError("invalid content retention deadline")
     if deadline > conn.execute("SELECT clock_timestamp()").fetchone()[0]:
         store_content(conn, key, content=text, retain_until=deadline, attachments=attachments)
+
+
+def readable_text_events(conn, *, tenant_id: str, thread_id: str, event_ids,
+                         purpose: str = CASE_REVIEW) -> frozenset[str]:
+    """回傳當前檢視者在本次交易內有權讀取文字的事件 ID，不回傳任何原文。"""
+    return _readable_text_event_ids(
+        conn, tenant_id=tenant_id, thread_id=thread_id,
+        event_ids=tuple(event_ids), purpose=purpose,
+    )
 
 
 def _read(conn, key, kind, purpose):

@@ -3,6 +3,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timezone
+import json
 from uuid import UUID, uuid4
 
 from jsonschema import ValidationError
@@ -15,7 +16,8 @@ from db.repository import conversation_repository as repository, full_v1
 from db.repository.conversation_content_repository import resolve_content_key
 from services.conversations import agent, ownership, text
 from services.conversations.content_access import (
-    CASE_REVIEW, RecordingSource, RetentionPolicy, play_audio, playable_wav, read_text, retain_content,
+    CASE_REVIEW, RecordingSource, RetentionPolicy, play_audio, playable_wav, read_text,
+    readable_text_events, retain_content,
 )
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.ops.canary import CanaryRegistry, canary_open
@@ -386,6 +388,20 @@ class ThreadRuntime:
         timeline = project_workbench_timeline(history, viewer=viewer, environment=self.environment,
             now=ownership.database_now(conn), lease=lease, **evidence)
         if action == "timeline":
+            managed = {"INBOUND_MESSAGE", "AI_RESPONSE", "HUMAN_RESPONSE", "TRANSCRIPT"}
+            candidates = [
+                e["event_id"] for e in timeline["events"]
+                if e.get("content_available") is True and e.get("event_type") in managed
+            ]
+            if candidates:
+                readable = readable_text_events(
+                    conn, tenant_id=context.tenant_id, thread_id=history["thread"]["id"],
+                    event_ids=candidates, purpose=CASE_REVIEW,
+                )
+                for event in timeline["events"]:
+                    if event.get("content_available") is True and event.get("event_type") in managed:
+                        if event["event_id"] not in readable:
+                            event["content_available"] = False
             return timeline
         if action == "audio":
             return {"sessions": [{"session_id": s["session_id"], "audio": s["audio"]}
@@ -565,10 +581,18 @@ class ThreadRuntime:
                         or self.authorize(ctx.conn, context, thread, "turn") is not True):
                     raise PermissionError
                 require_open(ctx.conn)
-                event = retrieval.response(ctx, result)
+                response = retrieval.response(ctx, result)
+                if isinstance(response, text.TextReplyResult):
+                    event, rendered_text = response.event, response.rendered_text
+                elif isinstance(response, dict):
+                    event, rendered_text = response, None
+                else:
+                    raise TypeError("knowledge response must be a conversation event or TextReplyResult")
                 if knowledge.append_response(ctx, read=read, retrieval=retrieval.connector,
                         predicate=retrieval.predicate, turn=result, event=event) != "CREATED":
                     raise ValueError("knowledge response conflict")
+                retain_content(ctx.conn, policy=self.retain_until, tenant_id=context.tenant_id,
+                               thread_id=thread, event=event, text=rendered_text)
             return dict(status=status, event_id=event["event_id"])
         if delivery is None:
             if result.get("tool") == "quote.lookup":
@@ -581,14 +605,19 @@ class ThreadRuntime:
             if current.binding != result["binding"]:
                 raise PermissionError
             require_open(conn)
-            request = delivery(conn, result)
-            if not conn.execute("""SELECT 1 FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
+            request = dict(delivery(conn, result))
+            rendered_text = request.pop("rendered_text", None)
+            row = conn.execute("""SELECT envelope FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
                 AND session_id=%s AND id=%s AND event_type='AI_RESPONSE'
                 AND envelope->>'correlation_id'=%s AND envelope->'identity_grant'->>'id'=%s
                 AND envelope->>'owner_epoch'=%s""", (context.tenant_id, thread, session_id,
                 request["reply_event_id"], request["correlation_id"], current.binding["identity_grant"]["id"],
-                str(current.binding["owner_epoch"]))).fetchone():
+                str(current.binding["owner_epoch"]))).fetchone()
+            if not row:
                 raise PermissionError
+            event = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+            retain_content(conn, policy=self.retain_until, tenant_id=context.tenant_id,
+                           thread_id=thread, event=event, text=rendered_text)
         with self.connect() as conn:
             receipt = submit_customer_reply(conn, binding=current.binding, **request)
         return dict(status=receipt.status, event_id=request["reply_event_id"])

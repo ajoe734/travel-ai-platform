@@ -52,7 +52,9 @@ from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E4
 )
 from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, second_version  # noqa: E402
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
-from tests.db.full_v1_application.test_thread_content_pg import CapturedContent  # noqa: E402
+from tests.db.full_v1_application.test_thread_content_pg import (  # noqa: E402
+    CapturedContent, _authorize_event, _revoke_consent, recording_evidence,
+)
 from tests.db.full_v1_execution._helpers import grant_proposal_operator  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
@@ -68,7 +70,7 @@ VIEW = {"threads:internal", "threads:restricted", "threads:pii"}
 class Scenario:
     """一個 Thread、一個 LINE 會話與一個語音會話，租約已排入真人佇列（epoch 3）。"""
 
-    def __init__(self, *, voice_case="second", media=False):
+    def __init__(self, *, voice_case="second", media=False, same_case_content=False):
         self.admin = database.ADMIN_DATABASE_URL
         if urlsplit(self.admin or "").hostname not in ("localhost", "127.0.0.1"):
             raise SystemExit("只能使用本機的拋棄式 PostgreSQL")
@@ -79,13 +81,26 @@ class Scenario:
         self.app_url = inspect.unwrap(database.app_database_url)(self.admin)
         self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
         self.content = None
+        self.event_consents = {}
+        self.same_case_content = bool(same_case_content)
         with self.connect() as conn:
-            self.build(conn, voice_case, media=media)
+            self.build(conn, voice_case, media=media, same_case_content=self.same_case_content)
 
     def connect(self):
         return db.connect(self.app_url)
 
-    def build(self, conn, voice_case, *, media=False):
+    def build(self, conn, voice_case, *, media=False, same_case_content=False):
+        from datetime import datetime, timezone
+        from hashlib import sha256
+        from services.conversations import agent
+        from services.conversations.content_access import RetainedRecording
+        from services.conversations.delivery import DeliveryReceipt
+        from services.voice.media import MediaPolicy
+        from tests.db.full_v1_acceptance.test_transcript_audio_access import _voice_room
+        from tests.db.full_v1_schema.test_thread import inbound
+        from tests.full_v1.application.test_thread_capture import recording_consent, with_recording
+        from tests.full_v1.application.test_thread_content import sample_audio
+
         actor, x, other = inspect.unwrap(stores)(conn, self.admin)
         self.x, self.staff, self.colleague, tenant = x, actor, uid(), x["store"]
         self.tenants = [tenant, other["store"]]
@@ -112,17 +127,33 @@ class Scenario:
                 case = database._make_case(conn, tenant)
                 order = database._make_payment_chain(conn, tenant, case, captured_amount=1800)["order_id"]
                 called = dict(x, case=case, order=order)
-            binding = TrustedVoiceBinding(tenant, thread, uid(), uid(), uid(), called["case"], uid())
-            conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,'VOICE')", (tenant, binding.account_id, uid()))
-            voice = VoiceService(transfer_destinations={"desk"})
-            session = voice.create_thread_bound_session(
-                conn, binding=binding, transport="WEBRTC", provider_session_ref=binding.provider_ref,
-                recording_policy={"recording": False}, recording_notice_given=False)
-            subject = uid()
-            voice_grant = grant(conn, called, session["id"], binding.conversation_id, subject)["identity_grant"]["id"]
-            route = VoiceRoute(binding, session["id"], subject, voice_grant, 1, 1, TransportKind.WEBRTC,
-                               VerificationTier.CONTRACT_UNIT)
-            voice.start_session(conn, **route.local())
+            voice = VoiceService(
+                transfer_destinations={"desk"},
+                media_policy={(tenant, called["case"]): MediaPolicy(audio_message=True)} if same_case_content else None,
+            )
+            if same_case_content:
+                session_tuple = _voice_room(conn, called, thread)
+                voice_sid, voice_account, voice_conv = session_tuple
+                binding = TrustedVoiceBinding(tenant, thread, voice_conv, voice_account, voice_conv,
+                                              called["case"], voice_sid)
+                voice_link = grant(conn, called, voice_sid, voice_conv, uid())
+                voice_grant = voice_link["identity_grant"]["id"]
+                route = VoiceRoute(binding, voice_sid, voice_link["identity"]["subject"]["id"], voice_grant,
+                                   1, 1, TransportKind.WEBRTC, VerificationTier.CONTRACT_UNIT)
+                session = {"id": voice_sid}
+            else:
+                binding = TrustedVoiceBinding(tenant, thread, uid(), uid(), uid(), called["case"], uid())
+                conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,'VOICE')",
+                             (tenant, binding.account_id, uid()))
+                session = voice.create_thread_bound_session(
+                    conn, binding=binding, transport="WEBRTC", provider_session_ref=binding.provider_ref,
+                    recording_policy={"recording": False}, recording_notice_given=False)
+                subject = uid()
+                voice_link = grant(conn, called, session["id"], binding.conversation_id, subject)
+                voice_grant = voice_link["identity_grant"]["id"]
+                route = VoiceRoute(binding, session["id"], subject, voice_grant, 1, 1, TransportKind.WEBRTC,
+                                   VerificationTier.CONTRACT_UNIT)
+                voice.start_session(conn, **route.local())
 
         @contextmanager
         def transaction(_):
@@ -170,24 +201,111 @@ class Scenario:
                          expected_epoch=3, accepted=accepted, connected=bridged, outcome="CLAIMED")
             return "INBOX", accepted, bridged, lambda source, key: proof
 
+        self.same_voice_event_id = None
+        self.same_audio_id = uid()
+        self.same_notice_id = uid()
+
         def evidence(c, context, history):
             if self.content and history["thread"]["id"] == self.content.key.thread_id:
                 return self.content.evidence(c)
             work, = c.execute("SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s AND status='RUNNING'",
                               (context.tenant_id, x["case"])).fetchone()
             case = ref(x, x["case"])
-            return dict(identity_link=link, active_case=case, active_work=ref(x, work), active_work_case=case)
+            base = dict(identity_link=link, active_case=case, active_work=ref(x, work), active_work_case=case)
+            if self.same_voice_event_id and history["thread"]["id"] == thread:
+                base.update(recording_evidence(c, SimpleNamespace(
+                    tenant_id=tenant, session_id=session["id"], event_id=self.same_voice_event_id,
+                ), self.same_notice_id, self.same_audio_id))
+            return base
+
+        # same_case_content 另設 VOICE 逐字稿與 AI 回覆（delivery 路徑）。
+        same_ai_text = "目前週四尚有雙人房，總價 1800 元。"
+        same_voice_text = "我改口成週五出發，保留 <原單>。"
+        same_line_text = "想訂週四雙人房" if same_case_content else "想改期"
+        ai_event_id, ai_ref_id, voice_ref_id = uid(), uid(), uid()
+        ai_corr_id, ai_attempt_id = uid(), uid()
+        turn_id = uid()
+        voice_provider = None
+        recording_src = None
+        turns_fn = None
+        if same_case_content:
+            from db.repository import conversation_repository, voice_repository
+            from tests.db.full_v1_application.test_thread_http import Provider
+
+            with full_v1.store_transaction(conn, **store):
+                voice_repository.append_turn(conn, tenant_id=tenant, turn_id=turn_id, session_id=session["id"],
+                                             demand_revision=1, status="FINAL", transcript_ref=voice_ref_id)
+                # 以獨立服務帳號授權 AI_RESPONSE 的 submit_customer_reply 交易。
+                with psycopg.connect(self.admin) as admin:
+                    admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
+                                  (tenant, lease["owner"]["id"], role))
+            grant_record = recording_consent(tenant, session["id"], thread=thread, case=called["case"],
+                                             session=session["id"])
+            voice_ev = dict(
+                inbound(called, session["id"], 1), event_type="TRANSCRIPT", visibility="restricted",
+                content_ref=ref(called, voice_ref_id), content_hash=sha256(same_voice_text.encode()).hexdigest(),
+                identity_grant=voice_link["identity_grant"],
+                segment=dict(schema_version="1.0", tenant_id=tenant, turn=ref(called, turn_id),
+                             sequence=1, start_ms=0, end_ms=1000, confidence=0.92, language="zh-TW"),
+            )
+            self.same_voice_event_id = voice_ev["event_id"]
+
+            class TranscriptProvider(Provider):
+                def normalize_event(self, source):
+                    normalized = with_recording(super().normalize_event(source), grant_record, sample_audio())
+                    return replace(normalized, message=replace(normalized.message, text=same_voice_text))
+
+            voice_provider = TranscriptProvider(called, actor, "VOICE", session_tuple, voice_ev)
+            recording_src = lambda tx, key, tid, manifest: RetainedRecording(
+                key=key, turn_id=tid, consent=grant_record, retain_until=datetime.fromisoformat(END),
+                tier=VerificationTier.CONTRACT_UNIT, wav=sample_audio(),
+            )
+
+            def deliver_ai(c, result):
+                ev = dict(
+                    inbound(x, line, 2), event_id=ai_event_id, event_type="AI_RESPONSE",
+                    visibility="traveler_visible", owner_epoch=1, correlation_id=ai_corr_id,
+                    identity_grant=link["identity_grant"], content_ref=ref(x, ai_ref_id),
+                    content_hash=sha256(same_ai_text.encode()).hexdigest(),
+                    actor=dict(actor_kind="AI_AGENT", actor_id=lease["owner"]["id"]),
+                )
+                ev.pop("source_event_id", None)
+                ev.pop("producer", None)
+                assert conversation_repository.append_event(c, thread_id=thread, account_id=account,
+                                                            expected_revision=1, event=ev) == "CREATED"
+                return dict(reply_event_id=ai_event_id, attempt_id=ai_attempt_id, retry_key=ai_event_id,
+                            correlation_id=ai_corr_id, payload={"text": same_ai_text}, occurred_at=VERIFIED,
+                            rendered_text=same_ai_text,
+                            submit=lambda: DeliveryReceipt("DELIVERED", "line-msg", "v1", VERIFIED, VERIFIED))
+
+            def turns_fn(_c, _ctx, _tid, _sid):
+                b = dict(schema_version="1.1", tenant_id=tenant, environment="MOCK", thread=lease["thread"],
+                         thread_revision=1, session=ref(x, line), conversation=ref(x, conversation),
+                         subject=link["identity"]["subject"], case=link["case"],
+                         identity_grant=link["identity_grant"],
+                         channel_identity=link["identity"]["channel_identity"], link_revision=1,
+                         owner=lease["owner"], owner_epoch=1, owner_revision=0, work=ref(x, x["work"]),
+                         work_revision=1, case_revision=1, resource=link["resource"], purpose="BOOK",
+                         demand_revision=1)
+                return dict(read=lambda _c: agent.View(b, [], [], []), model=lambda _: dict(tool="draft"),
+                            holder="worker", delivery=deliver_ai)
 
         merchant = login(x, actor)
-        merchant = replace(merchant, capabilities=merchant.capabilities | VIEW | ({"threads:audio"} if media else set()))
+        want_audio = media or same_case_content
+        merchant = replace(merchant, capabilities=merchant.capabilities | VIEW | ({"threads:audio"} if want_audio else set()))
         self.sessions = StaticSessionResolver({
             "staff": merchant,
             "colleague": replace(merchant, actor=dict(merchant.actor, actor_id=self.colleague)),
             "reader": replace(merchant, capabilities=merchant.capabilities - {"workbench:write"}),
             "south": replace(login(other, actor), capabilities=merchant.capabilities),
         })
-        runtime = ThreadRuntime(self.connect, lambda *_: True, "MOCK", channels=lambda *_: channel, claims=claims,
-                                evidence=evidence, replies=replies, voice=lambda *_: (self.gateway, "desk"))
+        runtime = ThreadRuntime(
+            self.connect, lambda *_: True, "MOCK",
+            channels=lambda _c, _ctx, _t, provider: voice_provider if (same_case_content and provider == "voice") else channel,
+            claims=claims, evidence=evidence, replies=replies, voice=lambda *_: (self.gateway, "desk"),
+            retain_until=(lambda *_: datetime.fromisoformat(END)) if same_case_content else None,
+            recording_source=recording_src, turns=turns_fn,
+        )
         self.ai = lease["owner"]["id"]
         # PostgresWorkbenchRepository 綁定單一登入者，與正式組裝相同，每位員工各有一份 Application。
         self.apps = {employee: create_application(
@@ -197,22 +315,52 @@ class Scenario:
             source_reader=lambda *_: {"price": 1800}, ai_owner=dict(actor_kind="AI_AGENT", actor_id=self.ai))
             for employee in (self.staff, self.colleague)}
 
+        line_ref_id = uid()
         payload = json.dumps(dict(
             source_event_id="line-1", external_conversation_ref=conversation, provider_session_ref=line,
-            external_actor_ref="guest", external_inbox_ref="inbox-line", occurred_at=START, text="想改期",
-            content_ref_id=uid()))
+            external_actor_ref="guest", external_inbox_ref="inbox-line", occurred_at=START, text=same_line_text,
+            content_ref_id=line_ref_id))
         status, result, _ = call(self.apps[actor], "POST", f"/v1/threads/{thread}/inbound", token="staff", body=dict(
             provider="line", payload=payload, signature=_signed_headers("LINE", payload.encode())["X-Line-Signature"]))
         if (status, result.get("outcome")) != (202, "CREATED"):
             raise RuntimeError(f"旅客訊息未入庫：{status} {result}")
+        if same_case_content:
+            st, ai_res, _ = call(self.apps[actor], "POST", f"/v1/threads/{thread}/turn", token="staff",
+                                 body=dict(session_id=line))
+            if (st, ai_res.get("event_id")) != (200, ai_event_id):
+                raise RuntimeError(f"AI 回覆未入庫：{st} {ai_res}")
+            st, v_res, _ = call(self.apps[actor], "POST", f"/v1/threads/{thread}/inbound", token="staff",
+                                body=dict(provider="voice", signature="verified", payload="changed to friday"))
+            if (st, v_res.get("outcome")) != (202, "CREATED"):
+                raise RuntimeError(f"語音逐字稿未入庫：{st} {v_res}")
+            audio_msg_event = uid()
+            with full_v1.store_transaction(conn, **store):
+                assert voice.receive_asynchronous_media(
+                    conn, tenant_id=tenant, case_id=x["case"], producer_ref="line",
+                    source_event_id=audio_msg_event, media_kind="AUDIO_MESSAGE",
+                    asset_ref="quarantine://" + audio_msg_event,
+                )
         with full_v1.store_transaction(conn, **store):
             apply_thread_event(conn, request)
             queued = apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
-            inbound, = conn.execute("SELECT id::text FROM conversation_event WHERE thread_id=%s", (thread,)).fetchone()
+            inbound_id, = conn.execute(
+                "SELECT id::text FROM conversation_event WHERE thread_id=%s AND event_type='INBOUND_MESSAGE' ORDER BY sequence LIMIT 1",
+                (thread,),
+            ).fetchone()
         assert (queued["state"], queued["owner_epoch"]) == ("HUMAN_QUEUED", 3)
         self.ids = dict(tenant=tenant, thread=thread, case=x["case"], work=x["work"], attempt=request.attempt["id"],
-                        inbound=inbound, line=line, voice=session["id"], voice_case=called["case"], staff=actor,
+                        inbound=inbound_id, line=line, voice=session["id"], voice_case=called["case"], staff=actor,
                         colleague=self.colleague, ai=self.ai, south=other["store"])
+        if same_case_content:
+            self.authorize_event(inbound_id, "TEXT", same_line_text)
+            self.authorize_event(ai_event_id, "TEXT", same_ai_text)
+            self.authorize_event(self.same_voice_event_id, "TEXT", same_voice_text)
+            self.authorize_event(self.same_voice_event_id, "AUDIO")
+            self.ids.update(
+                ai_reply=ai_event_id, transcript=self.same_voice_event_id,
+                line_text=same_line_text, ai_text=same_ai_text, voice_text=same_voice_text,
+                audio_message=audio_msg_event,
+            )
         if media:
             self.content = CapturedContent(conn, self.admin, self.x, self.staff)
             self.ids.update(media_thread=self.content.key.thread_id, media_event=self.content.key.event_id)
@@ -292,6 +440,37 @@ class Scenario:
     def revoke_content(self, kind):
         self.content.revoke(kind)
 
+    def authorize_event(self, event_id, kind, text=None):
+        from hashlib import sha256
+        from tests.full_v1.application.test_thread_content import sample_audio
+
+        payload = sample_audio() if kind == "AUDIO" else text.encode()
+        with psycopg.connect(self.admin) as admin:
+            row = admin.execute(
+                """SELECT case_id::text, session_id::text, sequence,
+                          envelope#>>'{content_ref,id}', envelope->>'content_hash'
+                   FROM conversation_event WHERE tenant_id=%s AND id=%s""",
+                (self.ids["tenant"] if hasattr(self, "ids") else self.x["store"], event_id),
+            ).fetchone()
+        case_id, session_id, seq, cref, chash = row
+        tenant = self.ids["tenant"] if hasattr(self, "ids") else self.x["store"]
+        thread = self.ids["thread"] if hasattr(self, "ids") else ""
+        consent = _authorize_event(
+            self.admin, tenant, thread, case_id, session_id, event_id, cref, chash,
+            self.staff, kind, payload, purpose="CASE_REVIEW", sequence=seq,
+        )
+        self.event_consents[(event_id, kind)] = consent
+        return consent
+
+    def revoke_event_content(self, event_id, kind):
+        consent = self.event_consents[(event_id, kind)]
+        _revoke_consent(self.admin, self.ids["tenant"], consent)
+
+    def try_stale_ai_turn(self):
+        status, _, _ = call(self.apps[self.staff], "POST", f"/v1/threads/{self.ids['thread']}/turn",
+                            token="staff", body=dict(session_id=self.ids["line"]))
+        return status
+
     def revoke_membership(self):
         with psycopg.connect(self.admin) as admin:
             admin.execute("UPDATE store_membership SET revoked_at=now() WHERE tenant_id=%s AND actor_id=%s",
@@ -343,7 +522,9 @@ class Scenario:
                                   ON (s.tenant_id,s.id)=(t.tenant_id,t.session_id) WHERE t.tenant_id=%s
                                   ORDER BY t.created_at""", tenant),
                 links=rows("""SELECT payload->>'local' FROM outbox_event WHERE tenant_id=%s
-                              AND event_type='VoiceGateway.TransferRequested' ORDER BY sequence""", tenant))
+                              AND event_type='VoiceGateway.TransferRequested' ORDER BY sequence""", tenant),
+                async_media=rows("""SELECT media_kind, status FROM asynchronous_media_intake
+                                    WHERE tenant_id=%s ORDER BY created_at""", tenant))
         return dict(result, fingerprint=tenant_tables(self.admin, self.tenants))
 
 
@@ -433,7 +614,8 @@ class Handler(WSGIRequestHandler):
 
 COMMANDS = ("cut", "switch_running_work", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
-            "move", "strip", "requote", "settle", "finish_refund", "revoke_content")
+            "move", "strip", "requote", "settle", "finish_refund", "revoke_content",
+            "authorize_event", "revoke_event_content", "try_stale_ai_turn")
 
 
 def main():
