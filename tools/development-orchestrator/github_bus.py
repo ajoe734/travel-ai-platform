@@ -2345,7 +2345,7 @@ def _candidate_full_ci_gate(
         if not created or not isinstance(known, int) or not item.get("created_at"):
             continue
         if (_parse_iso(item["created_at"]), item["run_id"]) < (created, known):
-            gate.update(satisfied=False, lookup_failed=True, workflow_runs_verified=False,
+            gate.update(satisfied=False, failed=False, lookup_failed=True, workflow_runs_verified=False,
                         reason="newer_workflow_not_visible",
                         detail=f"Missing previously observed '{name}' run {known}. Waiting for current evidence.")
             break
@@ -2375,7 +2375,7 @@ def _verified_pr_run(
     return (
         type(run.get("workflow_id")) is int and run["workflow_id"] > 0
         and run.get("path") == item["path"] and run.get("event") == "pull_request"
-        and run.get("head_branch") == observation["headRefName"] and run.get("head_sha") == observation["headRefOid"]
+        and run.get("head_branch") == observation.get("headRefName") and run.get("head_sha") == observation["headRefOid"]
         and run.get("name") in (item["workflow"], title) and run.get("display_title") == title
         and run.get("html_url") == f"https://github.com/{repo}/actions/runs/{run['id']}"
         and all(key not in run or isinstance(run[key], dict) and run[key].get("full_name") == repo
@@ -2394,13 +2394,13 @@ def _verified_full_jobs(
     if not _verified_pr_run(repo, number, observation, item, run, "pr-full"):
         return None
     checks = _latest_checks_by_run_job(observation["statusCheckRollup"])
-    completed = _parse_iso(run["created_at"])
+    created = completed = _parse_iso(run["created_at"])
     for name in item["required_jobs"]:
         check = checks[(run["id"], name)]
         started, finished = _parse_iso(check.get("startedAt")), _parse_iso(check.get("completedAt"))
         if (check.get("__typename") != "CheckRun" or check.get("workflowName") != item["workflow"]
                 or not check["detailsUrl"].startswith(run["html_url"] + "/job/")
-                or not started or not finished or not _parse_iso(run["created_at"]) <= started <= finished):
+                or not started or not finished or not created <= started <= finished):
             return None
         completed = max(completed, finished)
     return completed
@@ -2471,7 +2471,7 @@ def _require_replacement_runs(
 ) -> None:
     """恢復後舊綠燈不得證明新執行。收據可用於去重，合併仍須本輪逐項查得。"""
     trigger = _shadow_trigger(entry, repo, number, task["candidate_sha"])
-    if not trigger:
+    if not trigger or gate["lookup_failed"]:
         return
     recovery = trigger["recovery"]
     baseline = recovery["baseline"]
@@ -2500,7 +2500,8 @@ def _require_replacement_runs(
             "observed_workflows": current,
         })
     if gate["satisfied"] and (
-        missing or not _current_approval(task, repo, number) or not verified_candidate_source(config, task, observation)
+        missing or not (_current_approval(task, repo, number) or _cancelled_full_ci_retry(task, entry))
+        or not verified_candidate_source(config, task, observation)
     ):
         gate.update(satisfied=False, reason="required_check_recovery_pending",
                     detail=f"Waiting for full CI after {recovery['after']} on the approved PR. Missing: {missing}.")
@@ -3960,7 +3961,7 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
     if not allowed:
         detail += " Repository does not allow auto-merge, so nothing is submitted until this clears."
     superseded = [gap for gap in gaps if gap["reason"] == "required_check_superseded"]
-    readiness = result(reason, detail, ready=allowed and not superseded)
+    readiness = result(reason, detail, ready=allowed and not gaps)
     if (superseded and len(superseded) == len(gaps) and state == "BLOCKED" and facts["only_checks"]
             and facts["review_decision"] in {"", "APPROVED"}
             and "reviewDecision" in observation

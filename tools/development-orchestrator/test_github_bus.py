@@ -5708,6 +5708,8 @@ class MergeReadinessTests(_MergeReadinessFixture):
                             lambda: self.pr.update({field: None}), first, message, sent)
 
     def test_partial_rule_fields_are_not_a_rule_change(self) -> None:
+        # 這一組只測規則變動。先讓兩個必要檢查都成功，才可送出原生合併。
+        self.checks.append({"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"})
         def rule(**changes):
             return lambda: self.rules[0].update(changes)
 
@@ -6193,6 +6195,26 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
         self.assertEqual((self.task["status"], self.task["ci_status"]), ("in_progress", "failure"))
         self.assertEqual(self.edits, ["--remove-label", "--add-label"])
         self.assertEqual(self.merges, [])
+
+    def test_missing_required_check_cannot_be_queued_even_if_auto_merge_allowed(self):
+        self.allowed = True
+        self.replacement()
+        self.protection["requiredStatusCheckContexts"].append("lint")
+        self.sync(3)
+        self.assertEqual((self.edits, self.merges), ([], []))
+        self.assertEqual(self.entry()["merge_readiness"]["reason"], "required_check_missing")
+
+    def test_cancelled_replacement_can_still_reconcile_manual_same_head_success(self):
+        self.sync(2)
+        self.add_run(52480000000, "pr-full", "08:40:00", "cancelled", ("validate", "CANCELLED"))
+        self.sync()
+        self.assertEqual((self.task["status"], self.task["ci_status"]), ("in_progress", "failure"))
+        self.replacement()
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(3)
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.task["merge_sha"], self.MERGE_SHA)
 
     def test_known_newer_run_temporarily_missing_cannot_restore_old_result(self):
         self.sync()
