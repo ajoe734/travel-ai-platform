@@ -13,6 +13,22 @@ class TickPhase(str, Enum):
     FINALIZE = "finalize"
 
 
+class TickStage(str, Enum):
+    """Persisted progress of one tick, split where a slow call can block it."""
+
+    RECONCILE = "reconcile"
+    # Local worktree work: disk/worktree upkeep, planning, launching workers.
+    DISPATCH = "dispatch"
+    GITHUB_SYNC = "github_sync"
+
+
+# Only the supervisor maintains these. Everything else in runtime state, such as
+# provider and dispatch pauses, can be edited by another process during a slow call.
+SUPERVISOR_OWNED_STATE = frozenset(
+    {"supervisor", "workers", "queue", "disk_guard", "resource_guard", "maintenance"}
+)
+
+
 @dataclass(frozen=True)
 class TickPlan:
     focus_mode: str
@@ -101,87 +117,18 @@ class SupervisorTickRunner:
         config: dict[str, Any],
         options: SupervisorTickOptions,
     ) -> TickResult:
-        heartbeat_at = self.ports.utc_now()
         state = self.ports.load_runtime_state(config)
-        reaped_children = self.ports.reap_finished_children()
-        changed = self.ports.maintain_disk_guard(config, state)
-        disk_guard_record = dict(state.get("disk_guard", {}) or {})
-        if reaped_children:
-            changed = True
-            self.ports.write_activity_log(
-                config,
-                {
-                    "type": "worker_child_processes_reaped",
-                    "message": (
-                        f"Reaped {reaped_children} finished supervisor child process(es)."
-                    ),
-                    "count": reaped_children,
-                },
-            )
-        if options.manage_pid_file:
-            self.ports.write_supervisor_pid(config)
-
-        status = self.ports.load_status(config)
-        if self.ports.ensure_candidate_lifecycle_migration(config, status):
-            changed = True
-            status = self.ports.load_status(config)
-        focus_mode = self.ports.desired_focus_mode(status)
         previous_heartbeat = state.get("supervisor", {}).get("last_heartbeat_at")
-        self.ports.notify("WATCHDOG=1")
-        self._stamp(state, focus_mode, heartbeat_at)
-        provider_report = self.ports.load_provider_report(config)
-        if self.ports.prune_stale_approvals(config):
-            changed = True
-
-        if options.watch:
-            changed = self.ports.run_scan(
-                config,
-                state,
-                replay=options.replay,
-            ) or changed
-            state = self.ports.load_runtime_state(config)
-            if disk_guard_record:
-                state["disk_guard"] = disk_guard_record
-            self._stamp(state, focus_mode, heartbeat_at)
-
-        # Apply expiry once to the state that will actually be dispatched.
-        changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
-
-        status = self.ports.load_status(config)
-        changed, status = self._reconcile(
-            config, state, status, provider_report, changed
-        )
-        focus_mode = self.ports.desired_focus_mode(status)
-        plan = build_tick_plan(focus_mode)
-        for phase in plan.phases[1:]:
-            if phase == TickPhase.PLANNING:
-                changed = self.ports.ensure_planning_baton_dispatch(
-                    config, state, status
-                ) or changed
-            elif phase == TickPhase.EXECUTION:
-                changed = self._execute_mode_work(
-                    config, state, status, provider_report, changed
-                )
-            elif phase == TickPhase.DELIVERY:
-                changed = self._deliver(config, state, provider_report, changed)
-            elif phase == TickPhase.FINALIZE:
-                status = self.ports.load_status(config)
-                changed = self._reconcile_queue(config, state, status, provider_report, changed)
-                changed = self.ports.sync_github_bus(config, state) or changed
-
-        self.ports.trim_worker_history(
-            state, int(config.get("supervisor", {}).get("max_worker_history", 200))
-        )
-        self.ports.trim_seen_events(
-            state, int(config.get("watcher", {}).get("max_seen_events", 2000))
-        )
-        self._stamp(state, plan.focus_mode, heartbeat_at)
         try:
-            self.ports.save_runtime_state(config, state)
-        except OSError as exc:
-            self.ports.console_log(
-                f"unable to save runtime state: {exc}", quiet=options.quiet
+            changed, saved, plan, provider_report = self._run_stages(
+                config, options, state
             )
+        except BaseException as exc:
+            # Includes SupervisorShutdown: its handler reloads this file, and must
+            # find the workers this tick already launched or finished.
+            self._record_failure(config, state, exc, quiet=options.quiet)
+            raise
+        if not saved:
             return TickResult(changed, False, plan.focus_mode, plan.phases)
         try:
             self.ports.refresh_control_plane_summary(
@@ -216,9 +163,141 @@ class SupervisorTickRunner:
         )
         return TickResult(changed, True, plan.focus_mode, plan.phases)
 
-    def _stamp(
-        self, state: dict[str, Any], focus_mode: str, heartbeat_at: str
-    ) -> None:
+    def _run_stages(
+        self,
+        config: dict[str, Any],
+        options: SupervisorTickOptions,
+        state: dict[str, Any],
+    ) -> tuple[bool, bool, TickPlan, dict[str, Any]]:
+        changed = False
+        reaped_children = self.ports.reap_finished_children()
+        if reaped_children:
+            changed = True
+            self.ports.write_activity_log(
+                config,
+                {
+                    "type": "worker_child_processes_reaped",
+                    "message": (
+                        f"Reaped {reaped_children} finished supervisor child process(es)."
+                    ),
+                    "count": reaped_children,
+                },
+            )
+        if options.manage_pid_file:
+            self.ports.write_supervisor_pid(config)
+
+        status = self.ports.load_status(config)
+        if self.ports.ensure_candidate_lifecycle_migration(config, status):
+            changed = True
+            status = self.ports.load_status(config)
+        focus_mode = self.ports.desired_focus_mode(status)
+        self.ports.notify("WATCHDOG=1")
+        started_at = self._stamp(state, focus_mode)
+        supervisor_state = state["supervisor"]
+        supervisor_state.setdefault("tick", {}).update(
+            started_at=started_at, active_stage=TickStage.RECONCILE.value
+        )
+        if self.ports.prune_stale_approvals(config):
+            changed = True
+
+        if options.watch:
+            # The scan persists the state it is given, including the stamp above.
+            changed = self.ports.run_scan(
+                config,
+                state,
+                replay=options.replay,
+            ) or changed
+            state.update(self.ports.load_runtime_state(config))
+            state["supervisor"] = supervisor_state
+
+        provider_report = self.ports.load_provider_report(config)
+        # Apply expiry once to the state that will actually be dispatched.
+        changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
+
+        status = self.ports.load_status(config)
+        changed = self.ports.poll_workers(config, state, provider_report) or changed
+        changed = self._reconcile_queue(config, state, status, provider_report, changed)
+        committed = self._commit(
+            config,
+            state,
+            focus_mode,
+            completed=TickStage.RECONCILE,
+            active=TickStage.DISPATCH,
+            quiet=options.quiet,
+        )
+
+        try:
+            changed = self.ports.maintain_disk_guard(config, state) or changed
+            changed = self.ports.cleanup_inactive_worker_worktrees(config, state) or changed
+        finally:
+            if committed:
+                self._adopt_external_updates(config, state, quiet=options.quiet)
+        changed = self.ports.refresh_chair_review_state(
+            config, state, provider_report
+        ) or changed
+
+        status = self.ports.load_status(config)
+        plan = build_tick_plan(self.ports.desired_focus_mode(status))
+        saved = False
+        for phase in plan.phases[1:]:
+            if phase == TickPhase.PLANNING:
+                changed = self.ports.ensure_planning_baton_dispatch(
+                    config, state, status
+                ) or changed
+            elif phase == TickPhase.EXECUTION:
+                changed = self._execute_mode_work(
+                    config, state, status, provider_report, changed
+                )
+            elif phase == TickPhase.DELIVERY:
+                changed = self._deliver(config, state, provider_report, changed)
+            elif phase == TickPhase.FINALIZE:
+                status = self.ports.load_status(config)
+                changed = self._reconcile_queue(config, state, status, provider_report, changed)
+                changed, saved = self._finalize(
+                    config, state, plan.focus_mode, changed, quiet=options.quiet
+                )
+        return changed, saved, plan, provider_report
+
+    def _finalize(
+        self,
+        config: dict[str, Any],
+        state: dict[str, Any],
+        focus_mode: str,
+        changed: bool,
+        *,
+        quiet: bool,
+    ) -> tuple[bool, bool]:
+        self.ports.trim_worker_history(
+            state, int(config.get("supervisor", {}).get("max_worker_history", 200))
+        )
+        self.ports.trim_seen_events(
+            state, int(config.get("watcher", {}).get("max_seen_events", 2000))
+        )
+        committed = self._commit(
+            config,
+            state,
+            focus_mode,
+            completed=TickStage.DISPATCH,
+            active=TickStage.GITHUB_SYNC,
+            quiet=quiet,
+        )
+        try:
+            changed = self.ports.sync_github_bus(config, state) or changed
+        finally:
+            if committed:
+                self._adopt_external_updates(config, state, quiet=quiet)
+        saved = self._commit(
+            config,
+            state,
+            focus_mode,
+            completed=TickStage.GITHUB_SYNC,
+            active=None,
+            quiet=quiet,
+        )
+        return changed, saved
+
+    def _stamp(self, state: dict[str, Any], focus_mode: str) -> str:
+        heartbeat_at = self.ports.utc_now()
         supervisor_state = state.setdefault("supervisor", {})
         previous_pid = supervisor_state.get("pid")
         current_pid = self.ports.current_pid()
@@ -232,22 +311,82 @@ class SupervisorTickRunner:
             focus_mode=focus_mode,
             heartbeat_at=heartbeat_at,
         )
+        return heartbeat_at
 
-    def _reconcile(
+    def _commit(
         self,
         config: dict[str, Any],
         state: dict[str, Any],
-        status: dict[str, Any],
-        provider_report: dict[str, Any],
-        changed: bool,
-    ) -> tuple[bool, dict[str, Any]]:
-        changed = self.ports.poll_workers(config, state, provider_report) or changed
-        changed = self.ports.cleanup_inactive_worker_worktrees(config, state) or changed
-        changed = self._reconcile_queue(config, state, status, provider_report, changed)
-        changed = self.ports.refresh_chair_review_state(
-            config, state, provider_report
-        ) or changed
-        return changed, self.ports.load_status(config)
+        focus_mode: str,
+        *,
+        completed: TickStage,
+        active: TickStage | None,
+        quiet: bool,
+    ) -> bool:
+        """Persist a finished stage before the next one gets a chance to block."""
+        completed_at = self._stamp(state, focus_mode)
+        tick = state["supervisor"].setdefault("tick", {})
+        tick.update(
+            completed_stage=completed.value,
+            completed_stage_at=completed_at,
+            active_stage=active.value if active else None,
+        )
+        if active is None:
+            tick["completed_at"] = completed_at
+        try:
+            self.ports.save_runtime_state(config, state)
+        except OSError as exc:
+            self.ports.console_log(f"unable to save runtime state: {exc}", quiet=quiet)
+            return False
+        return True
+
+    def _adopt_external_updates(
+        self, config: dict[str, Any], state: dict[str, Any], *, quiet: bool
+    ) -> None:
+        """Keep what other processes wrote while a slow call held this tick.
+
+        Valid only right after a successful commit: until then the file is older
+        than memory. An unreadable file leaves the committed copy in place.
+        """
+        try:
+            fresh = self.ports.load_runtime_state(config)
+        except Exception as exc:  # noqa: BLE001 - must not mask a slow call's own error
+            self.ports.console_log(
+                f"unable to reload runtime state: {type(exc).__name__}: {exc}",
+                quiet=quiet,
+            )
+            return
+        state.update(
+            {
+                key: value
+                for key, value in fresh.items()
+                if key not in SUPERVISOR_OWNED_STATE
+            }
+        )
+
+    def _record_failure(
+        self,
+        config: dict[str, Any],
+        state: dict[str, Any],
+        exc: BaseException,
+        *,
+        quiet: bool,
+    ) -> None:
+        """Persist where the tick stopped, without masking why it stopped."""
+        try:
+            tick = state.setdefault("supervisor", {}).setdefault("tick", {})
+            tick["last_failure"] = {
+                "stage": tick.get("active_stage"),
+                "failed_at": self.ports.utc_now(),
+                "error": f"{type(exc).__name__}: {exc}"[:240],
+            }
+            tick["active_stage"] = None
+            self.ports.save_runtime_state(config, state)
+        except Exception as save_exc:  # noqa: BLE001
+            self.ports.console_log(
+                f"unable to record tick failure: {type(save_exc).__name__}: {save_exc}",
+                quiet=quiet,
+            )
 
     def _execute_mode_work(
         self,
