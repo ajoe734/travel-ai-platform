@@ -1,5 +1,6 @@
 """選案器回歸。隔離儲存庫驗證規則，最後對照本庫的實際收集結果與已知引用。"""
 import ast
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -1575,6 +1576,127 @@ def test_fast_run_requires_inventory_once_even_without_dynamic_references(repo, 
     assert plan["pytest_args"] == sorted([INVENTORY, ALWAYS])
     assert any("清冊驗收" in reason for reason in plan["tests"][INVENTORY])
     assert result.stdout.count(f"{INVENTORY}::test_inventory FAILED") == 1
+
+
+@pytest.fixture
+def regression_repo(repo):
+    """兩條正式入口共用同一個隔離庫。各程序記錄實際收集和執行的 nodeid，避免解析交錯的 stdout。"""
+    repo.write("Makefile", (ci.ROOT / "Makefile").read_text())
+    repo.write(ci.SELF, Path(ci.__file__).read_text())
+    repo.write(INVENTORY, "def test_first(): pass\ndef test_second(): pass\n")
+    repo.write("tests/workbench_frontend_test.cjs", "require('node:fs').appendFileSync('node.ran', 'x')\n")
+    repo.write("conftest.py", """
+import json, os
+def pytest_collection_finish(session):
+    with open("groups.jsonl", "a") as stream:
+        print(json.dumps([item.nodeid for item in session.items]), file=stream)
+
+def pytest_runtest_logreport(report):
+    if report.when == "call":
+        with open("calls.jsonl", "a") as stream:
+            print(json.dumps(report.nodeid), file=stream)
+""")
+    repo.base = repo.commit()
+    return repo
+
+
+def make_test(repo):
+    return subprocess.run(["make", "test"], cwd=repo.root, capture_output=True, text=True)
+
+
+def read_cases(repo, processes):
+    groups, calls = repo.root / "groups.jsonl", repo.root / "calls.jsonl"
+    collected = [json.loads(line) for line in groups.read_text().splitlines()]
+    assert len(collected) == processes
+    assert all(collected)
+    if processes == 2:
+        assert set(collected[0]).isdisjoint(collected[1])
+    cases = Counter(case for group in collected for case in group)
+    assert set(cases.values()) == {1}
+    assert cases == Counter(json.loads(line) for line in calls.read_text().splitlines())
+    groups.unlink()
+    calls.unlink()
+    return cases
+
+
+@pytest.mark.parametrize("changed, affected", [
+    (["tools/development-orchestrator/run.py"], set()),
+    (["scripts/tool.py"], {"tests/unit/test_tool.py"}),
+    (["services/orders/late.py"], {"tests/late_test.py"}),
+    ([INVENTORY], set()),
+    ([BUS], {BUS}),
+    (["tools/development-orchestrator/common.py"], {BUS}),
+    (["tools/development-orchestrator/github_bus.py", INVENTORY, "services/orders/late.py"], {BUS, "tests/late_test.py"}),
+    (["services/unused.py"], None),
+])
+def test_parallel_cases_match_make_test(regression_repo, changed, affected):
+    repo = regression_repo
+    repo.edit(*changed)
+    quick = run_cli(repo, "--parallel-selected", "--run", "-q")
+    assert quick.returncode == 0, quick.stdout + quick.stderr
+    plan = json.loads(quick.stderr)
+    selected = read_cases(repo, 1 if affected is None else 2)
+    complete = make_test(repo)
+    assert complete.returncode == 0, complete.stdout + complete.stderr
+    assert (repo.root / "node.ran").read_text() == "x"
+    full = read_cases(repo, 1)
+    assert {f"{INVENTORY}::test_first", f"{INVENTORY}::test_second", f"{BUS}::test_ready"} <= full.keys()
+    assert not any(case.startswith("tests/db/") for case in full)
+    if affected is None:
+        assert_full(plan, "影響範圍不明")
+        assert selected == full
+    else:
+        expected = affected | {INVENTORY, ALWAYS}
+        assert plan["mode"] == "selected"
+        assert plan["pytest_args"] == sorted(expected)
+        assert selected == Counter(case for case in full if case.partition("::")[0] in expected)
+
+
+def test_bus_failure_reaches_both_commands_before_node(regression_repo):
+    repo = regression_repo
+    repo.write("tools/development-orchestrator/common.py", "READY = False\n")
+    repo.commit()
+    quick = run_cli(repo, "--parallel-selected", "--run", "-q")
+    assert quick.returncode == 1, quick.stdout + quick.stderr
+    assert read_cases(repo, 2)[f"{BUS}::test_ready"] == 1
+    complete = make_test(repo)
+    assert complete.returncode != 0 and f"FAILED {BUS}::test_ready" in complete.stdout
+    assert not (repo.root / "node.ran").exists()
+
+
+def test_make_propagates_node_failure(regression_repo):
+    repo = regression_repo
+    repo.write("tests/workbench_frontend_test.cjs", "console.error('node failed'); process.exitCode = 1\n")
+    result = make_test(repo)
+    assert result.returncode != 0 and "node failed" in result.stderr
+
+
+def test_reject_incomplete_arguments_before_launch(regression_repo):
+    repo = regression_repo
+    repo.edit(BUS)
+    plan = repo.plan()
+    plan["pytest_args"].remove(BUS)
+    assert ci.run_tests(repo.root, plan, [], True) == 2
+    assert not (repo.root / "groups.jsonl").exists()
+
+
+def test_reject_deselected_case_even_when_its_file_still_runs(regression_repo, monkeypatch):
+    repo = regression_repo
+    repo.edit(BUS)
+    monkeypatch.setenv("PYTEST_ADDOPTS", f"--deselect={INVENTORY}::test_first")
+    for result in (run_cli(repo, "--parallel-selected", "--run", "-q"), make_test(repo)):
+        assert result.returncode != 0
+        assert f"CI 必要案例遭排除：{INVENTORY}::test_first" in result.stderr
+
+
+@pytest.mark.parametrize("option, error", [
+    ("--ignore=tests/full_v1/inventory", "CI 漏收測試檔"),
+    (BUS, "CI 重複收集案例"),
+])
+def test_full_run_rejects_missing_or_duplicate_cases(regression_repo, monkeypatch, option, error):
+    monkeypatch.setenv("PYTEST_ADDOPTS", option)
+    result = make_test(regression_repo)
+    assert result.returncode != 0 and error in result.stderr, result.stdout + result.stderr
 
 
 # 收集期間記錄每次 import 與開檔，連同當時堆疊上的庫內檔案。放在獨立程序，不影響本次測試。
