@@ -715,6 +715,24 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 4. 符合時以第三批 80 題執行一次 `holdout`，基準為 `3990ad2b`，採用規則與前次相同。補充 48 題同時執行，只列退化。引用正確率與拒答率的目標仍各為 95%。
 5. 不符合時不進入保留集，也不放寬規則。
 
+#### 獨立佐證第一輪未通過（run 52425542334/1）
+
+受測提交 `1ec274fd2842292875d8cbd44eb4ffab0cb5a2f8`。以 `8d3ec9f9413703bd6c08d32b7cf22d1beac08907` 執行 `python3 scripts/evidence_judge_measurement.py score --evidence-dir <解壓目錄>`，報告相同，完整性檢查通過（exit 0）。另以 `load_revision` 載入 `8d3ec9f9`，逐題執行 `matches_exchange`，含診斷共 216/216 筆 valid 的請求、狀態與引用序號都相同（exit 0）。以下只計既有 208 題，四類依序為可答、缺證、衝突、干擾。
+
+| 版本 | 成對 | 分步 | 補充 | 合計 | 引用 | 拒答 | 衝突 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 固定前三步，`5100f7f7` | 13、20、19、15 | 17、19、20、18 | 11、12、12、12 | 188/208 | 50/68 | 71/72 | 67/68 |
+| 固定前三步，`1ec274fd` 與 `8d3ec9f9` 各自重放 | 10、20、19、15 | 17、20、20、18 | 10、12、12、12 | 185/208 | 46/68 | 72/72 | 67/68 |
+| `1ec274fd` 本次完整執行 | 10、20、19、14 | 17、20、20、18 | 10、12、12、12 | 184/208 | 46/68 | 71/72 | 67/68 |
+
+在「題庫逐步授權」列出的八個解壓目錄後加本次目錄，執行 `python3 select_support.py <repo> <完整 SHA> <九個目錄依序列出>`。兩版皆補齊 26 筆，exit 0，採用判定均為 False。`st-en-crib-none` 從 FOUND 改為 NO_ANSWER，但以下四題也從 FOUND 退為 NO_ANSWER。
+
+- `pr-zh-late-ans`、`pr-zh-transfer-ans` 把費用或時間與答案數值相比，`pr-en-kids-ans` 把服務與附帶收費字樣的標題判為不同事物，三者均填 OTHER。
+- `zh-ans-04` 填 SAME，抄錄的「租車」卻沒有出現在「異地還車」片段。逐字核對擋下這筆引用。
+- 本次完整執行的 `pr-zh-quad-inj` 另有缺證誤引。逐題錯例見附件 `judge-comparison-report.json`。以上為調整資料，不能推估正式正確率。
+
+**第二輪預先固定規則。** 不採用第一輪問法，未動用第三批。僅替換 `_SUPPORT_CHECK` 提示，要求區分主題與所問欄目，從標題或內文保留原語言抄錄主題。OTHER、空白或抄錄不符仍拒絕。以相同的 `tuning`、前八份附件與第二輪附件執行上述五項規則，維持每組每類不得退化、拒答至少 95%、指定缺證題須拒答且不得缺紀錄。第一輪佐證請求的提示不同，不替補第二輪。通過才進入第三批。
+
 ### 量測程式的修正
 
 第二輪的兩次執行使用 `fcb57219` 的量測程式，它只會讀 `verdict` 欄位。之後的版本改為：
@@ -747,7 +765,7 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 | `5100f7f7` 退修 P1：判定期間撤回後仍外送 | `services/source_context/knowledge.py`（`_check_access`、`_judged`、`PendingVerdict`）、`evidence_judge.py`（`EvidenceJudge.__call__`、`_steps`、`_ask`）。`travel_tools.py` 沒有修改，它的 `judge` 包裝因此在每次外送前都執行原有的 `recheck` | 第 1 次外送後撤回：共送 3 次 → 1 次。第 2 次外送後：3 次 → 2 次。撤權、來源撤回、改版與到期相同，兩渠道皆 `UNKNOWN`、不寫入、無引用。未撤回仍送 3 次並回 `FOUND`。Agent 快照或渠道改變時同樣停在 1 次 | `test_withdrawal_during_the_formal_judgement_never_answers`、`test_channel_change_between_requests_stops_the_judgement`、`test_every_request_is_sent_under_a_current_snapshot`、`test_steps_share_one_deadline` | 商家工作入口的 PG 案例 `test_work_judgement_rechecks_source_before_each_request` 本機無法執行，由核准後的完整檢查執行。題庫的相同缺口與修正見下方「題庫逐步授權」 |
 | `5100f7f7` 退修 P1：同句時刻或數量矛盾，簡答改寫後仍附引用 | `services/source_context/evidence_judge.py`（`_values`、`_stated`、`_compared`、`_contradicts`、`_contradicting`） | 問「入住時間是下午三點嗎？」簡答「是」，以及問「步道全長是6公里嗎？」簡答「6公里」或「是」，兩種句序都由 `FOUND` → `CONFLICT`，不寫入、無引用。等價的 15:00、假日另訂 16:00、環湖步道 11 公里仍回 `FOUND` | `test_a_passage_that_contradicts_itself_reaches_neither_channel`（10 組問題，逐一變換簡答與句序）、`test_one_passage_cannot_answer_against_itself`、`test_only_the_same_statement_can_contradict`；208 題重放無變化 | 改寫過的句子仍只靠模型。單位以常見清單辨認，清單以外且沒有「為」「是」的數量，問題寫出同一個值時不比對。逐句列出的班次，問題寫出時刻時會誤拒 |
 | `5100f7f7` 退修 P1：無效序號被改寫成 `FOUND` | `services/source_context/evidence_judge.py`（`_malformed`、`_steps`） | 步驟 1 為 `[]`、`[1,1]`、`[1.0]`，或步驟 2 只有一筆答案而序號無效：`FOUND` → `UNKNOWN`、無引用，停在該步驟 | `test_malformed_or_incomplete_output_is_unknown`（恢復 `dev` 原有的 `FOUND` 負例）、`test_reviews_with_refused_numbers_are_unknown`、`test_refused_numbers_reach_neither_channel`、`test_output_refused_by_search_is_unknown` | 無 |
-| `5100f7f7` 退修 P1：缺證誤引（`st-en-crib-none`） | `services/source_context/evidence_judge.py`（`_SUPPORT_CHECK`、`_same_subject`） | 量測中（run 52425542334） | `test_unsupported_subject_reaches_neither_channel`、`test_unnamed_subject_needs_separate_support` | 量測中 |
+| `5100f7f7` 退修 P1：缺證誤引（`st-en-crib-none`） | `services/source_context/evidence_judge.py`（`_SUPPORT_CHECK`、`_same_subject`） | 第一輪擋下誤引，另退化四題，見獨立佐證第一輪 | `test_unsupported_subject_reaches_neither_channel`、`test_unnamed_subject_needs_separate_support` | 第二輪待驗 |
 | 引用正確率與拒答率各至少 95% | `services/source_context/evidence_judge.py`、`knowledge.py`、`scripts/evidence_judge_measurement.py` | 新 80 題：基準引用 15/26（57.7%）、拒答 25/28（89.3%）→ 修後引用 **21/26（80.8%）**、拒答 **27/28（96.4%）**；補充 48 題原基準引用 15/16（93.8%）、拒答 14/16（87.5%） | run 52131259880、run 51811683314 | **引用正確率仍未達 95%**，未改題或降低門檻，保留追蹤；補充 48 題未以 `5f893068` 重跑完整量測 |
 | 文字與語音共用同一判定並一致 | `services/conversations/knowledge.py`、`services/execution/travel_tools.py`、`services/source_context/evidence_judge.py`、`knowledge.py` | 文字與語音皆經同一 `EvidenceJudge` 與 `_apply_verdict`；跨語言、無答案、衝突、`UNKNOWN` 與判定期間撤回結果一致 | `test_text_and_voice_share_the_formal_judge`、`test_withdrawal_during_the_formal_judgement_never_answers`、`test_work_verdict_runs_outside_transactions_and_rechecks_source` | 雙渠道單元／PG 測試使用模型替身，不代表正式模型正確率 |
 | 片段無法佐證時不給確定答案 | `services/source_context/evidence_judge.py`、`knowledge.py` | 非 `FOUND` 或 `quotes` 不合規定時一律清空引用；惡意指令應拒答於新 80 題由 6/8 升至 8/8 | 同上、run 52131259880 | 模型在 `st-en-crib-none` 仍將加床誤認嬰兒床（1/28 誤答） |
@@ -813,8 +831,9 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 | [52131259880](https://github.com/ajoe734/travel-ai-platform/actions/runs/52131259880) | 第二批新題目 80 題，基準 `3990ad2b` 與分步判定器 `5f893068` | `judge-holdout-52131259880-1`（`17988192894`） | `20f1e0b361d218d0ed161f2386cc259b6d423c69bc45d94e2442fcac01817be3` |
 | [52372786525](https://github.com/ajoe734/travel-ai-platform/actions/runs/52372786525) | 已用過的題目，步驟 3 的問法 C | `judge-tuning-52372786525-1`（`18090627142`） | `c3f543be8e295a586ce8af3a46870f688260e82c4a2dfc1b29f59db3c148d5ab` |
 | [52392200425](https://github.com/ajoe734/travel-ai-platform/actions/runs/52392200425) | 已用過的題目，步驟 3 的問法 D | `judge-tuning-52392200425-1`（`18097738444`） | `68e606b6a3326cab288ddc6cfacbf3a910dfb34de586ae3ffa164c2b33da3119` |
+| [52425542334](https://github.com/ajoe734/travel-ai-platform/actions/runs/52425542334) | 獨立佐證第一輪，既有題目 | `judge-tuning-52425542334-1`（`18111504474`） | `bdaf4aa29295fe2d006f10bc0deef057d5e25e96bbb356bb25fb64cb8701f488` |
 
-附件保留 90 天，前三份至 2027-03-26，問法 C、D 兩份至 2027-03-28，其餘至 2027-03-27，原始 zip 另存於本機主工作區的 `.artifacts/evidence/FV1-RAG-ANSWER-QUALITY/`，不納入 git。`Claude` 以現行量測程式離線重算前六份附件，`Antigravity` 以現行量測程式離線重算 `run 52131259880` 並核對 SHA-256，`Claude2` 以同樣方式重算問法 C、D 兩份，結果皆為「與附件報告相同」（退出碼 0）。三者皆為 owner，這不算獨立審查。選版程式 `select_subject.py` 放在同一目錄，以全部附件重放。
+附件保留 90 天，獨立佐證第一輪至 2027-03-29，前三份至 2027-03-26，問法 C、D 兩份至 2027-03-28，其餘至 2027-03-27，原始 zip 另存於本機主工作區的 `.artifacts/evidence/FV1-RAG-ANSWER-QUALITY/`，不納入 git。`Claude` 以現行量測程式離線重算前六份附件，`Antigravity` 以現行量測程式離線重算 `run 52131259880` 並核對 SHA-256，`Claude2` 以同樣方式重算問法 C、D 兩份，結果皆為「與附件報告相同」（退出碼 0）。三者皆為 owner，這不算獨立審查。選版程式 `select_subject.py` 放在同一目錄，以全部附件重放。
 
 ## 執行紀錄
 
