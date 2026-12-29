@@ -237,6 +237,30 @@ def test_unusable_quoted_revision_requires_new_quote(shop, monkeypatch, stage, v
     assert shop.ledgers() == before and shop.inquiries() == []
 
 
+@pytest.mark.parametrize("missing", ["approval", "decision", "both"])
+def test_missing_consent_only_verifies_sent_item(shop, monkeypatch, missing):
+    work = shop.package(confirmed=True)
+    assert shop.view(work)["state"].required_consent is None
+    crash_after_inquiry(shop, monkeypatch)
+    sent = shop.inquiries()
+    assert (len(sent), shop.supplied(work)) == (1, 0)
+
+    # 保留實際批准索引與另一筆完整資料，僅模擬 repository 的可空回傳。
+    with monkeypatch.context() as gap:
+        if missing in ("approval", "both"):
+            gap.setattr(service.approvals, "get_approval_record", lambda *args, **kwargs: None)
+        if missing in ("decision", "both"):
+            gap.setattr(service.approvals, "get_decision_request", lambda *args, **kwargs: None)
+        gap.setattr(SupplierMock, "request", lambda *args, **kwargs: pytest.fail("缺件不得送出詢價"))
+        assert shop.view(work)["state"].required_consent
+        shop.follow_up()
+        shop.follow_up()
+        assert shop.inquiries() == sent and shop.supplied(work) == 1
+        assert shop.work_status(work) == "RUNNING" and not shop.events(work, "work.completed")
+    shop.follow_up()
+    assert (len(shop.inquiries()), shop.supplied(work)) == (2, 2)
+
+
 def test_sent_item_is_verified_after_revision_and_others_are_not_sent(shop, monkeypatch):
     work = shop.package(confirmed=True)
     shop.follow_up()

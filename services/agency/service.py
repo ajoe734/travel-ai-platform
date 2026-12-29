@@ -239,6 +239,8 @@ def _consent(conn, work, package, decision, now):
     key = dict(tenant_id=tenant, approval_id=str(row[0]))
     approval = approvals.get_approval_record(conn, **key)
     request = approvals.get_decision_request(conn, tenant_id=tenant, decision_id=decision)
+    if approval is None or request is None:
+        return None
     subject = work["principal"]
     if (subject.get("actor_kind") == "CUSTOMER" and subject.get("actor_id")
             and approval["approved_by"] == subject and approval["verified_actor_ref"]
@@ -294,6 +296,27 @@ def _schedule(conn, work, state, results, now):
     return cancelled, due
 
 
+def read_itinerary(conn, *, tenant_id, work_id):
+    """在原交易重播同據點、同工作事件。讀取不建立詢價、排程或同意。"""
+    package = previous = decision = None
+    results, history, snapshot_versions = {}, {}, {}
+    for entry in work_repository.list_work_events(conn, tenant_id=tenant_id, work_id=work_id):
+        data = entry["payload"]
+        if entry["event_type"] == PACKAGE:
+            previous, package = package, data["package"]
+            results, decision = data["results"].copy(), data["decision"]
+            for row in results.values():
+                snapshot_versions.setdefault(row["snapshot"], package["revision"])
+        elif entry["event_type"] == RESULT:
+            fact = data["event"]
+            history[fact["event_id"]] = data
+            results[fact["item"]] = data["result"]
+    # 舊事件未記錄快照版號，以該快照首次出現的組合版還原。
+    results = {item: dict(row, quote_revision=snapshot_versions[row["snapshot"]])
+               for item, row in results.items()}
+    return package, previous, decision, results, history
+
+
 def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, event=None):
     """可信後端入口。issue 為伺服器選定的詢價參數，event 為查核流程回傳的事實。"""
     if issue is not None and event is not None:
@@ -302,23 +325,10 @@ def process(conn, *, tenant_id, actor_id, case_id, work_id, lead, issue=None, ev
         lock_work(conn, tenant_id, case_id, work_id)
         key = dict(tenant_id=tenant_id, work_id=work_id)
         work = work_repository.get_work(conn, **key)
+        if work is None:
+            raise PermissionError("無此案件工作")
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
-        package = previous = decision = None
-        results, history, snapshot_versions = {}, {}, {}
-        for entry in work_repository.list_work_events(conn, **key):
-            data = entry["payload"]
-            if entry["event_type"] == PACKAGE:
-                previous, package = package, data["package"]
-                results, decision = data["results"].copy(), data["decision"]
-                for row in results.values():
-                    snapshot_versions.setdefault(row["snapshot"], package["revision"])
-            elif entry["event_type"] == RESULT:
-                fact = data["event"]
-                history[fact["event_id"]] = data
-                results[fact["item"]] = data["result"]
-        # 舊事件未記錄快照版號，以該快照首次出現的組合版還原。
-        results = {item: dict(row, quote_revision=snapshot_versions[row["snapshot"]])
-                   for item, row in results.items()}
+        package, previous, decision, results, history = read_itinerary(conn, **key)
         closed = work["status"] in {"COMPLETED", "CANCELLED", "FAILED"}
         if issue is not None:
             if closed:
