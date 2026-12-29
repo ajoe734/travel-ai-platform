@@ -239,7 +239,15 @@ export class Interaction {
   #activate(api, owner, context) {
     check(text(context.tenant_id) && ['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) &&
       Array.isArray(context.capabilities), 'INVALID_CONTEXT');
-    this.#session = { api, owner, context };
+    const identity = JSON.stringify([owner, context.tenant_id, context.subject_kind, context.actor_id]);
+    // 重驗可能成功但只剩讀權，表單不會再開啟。此時只清除本店本人的草稿，不能波及其他店。
+    if (context.subject_kind === 'MERCHANT_USER' &&
+        !['workbench:read', 'workbench:write'].every(cap => context.capabilities.includes(cap))) {
+      for (const [key, draft] of this.#drafts) {
+        if (draft.identity === identity) this.#drafts.delete(key);
+      }
+    }
+    this.#session = { api, owner, context, identity };
   }
 
   async connect(api, owner) {
@@ -478,8 +486,7 @@ export class Interaction {
   // 原操作與草稿歸屬由登入者和資源決定。每次登入或切店換發的快照只用於請求與切店核對。
   resourceKey(route = this.#state.route) {
     if (!this.#session || !route) return undefined;
-    const { owner, context } = this.#session;
-    return JSON.stringify([owner, context.tenant_id, context.subject_kind, context.actor_id, route.group, route.id]);
+    return JSON.stringify([this.#session.identity, route.group, route.id]);
   }
 
   #draftKey(action) {
@@ -491,7 +498,7 @@ export class Interaction {
 
   edit(token, action, fields) {
     check(token === this.#serial && this.#state.actions.includes(action) && object(fields), 'STALE_FORM');
-    this.#drafts.set(this.#draftKey(action), { action, fields: copy(fields) });
+    this.#drafts.set(this.#draftKey(action), { identity: this.#session.identity, action, fields: copy(fields) });
   }
 
   draft(action) {
