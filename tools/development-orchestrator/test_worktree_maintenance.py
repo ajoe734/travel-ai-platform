@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import subprocess
@@ -9,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -29,46 +30,52 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 @contextlib.contextmanager
 def _isolated_proc_dir(
-    base: Path,
-    *,
-    name: str = "iso-proc",
-    include_self: bool = True,
-    live_pids: Iterable[int] = (),
-    unreadable_pids: Iterable[int] = (),
-):
-    """Build a synthetic /proc tree so tests never depend on unrelated host PIDs."""
-    proc_dir = base / name
-    net_dir = proc_dir / "net"
-    net_dir.mkdir(parents=True, exist_ok=True)
-    (net_dir / "unix").write_text(
-        "Num RefCount Protocol Flags Type St Inode Path\n",
-        encoding="utf-8",
-    )
-    unreadable_set = {int(pid) for pid in unreadable_pids}
-    locked_dirs: list[Path] = []
-    try:
-        own_pid = os.getpid()
-        if include_self and own_pid not in unreadable_set:
-            self_link = proc_dir / str(own_pid)
-            if not os.path.lexists(self_link):
-                self_link.symlink_to("/proc/self")
-        for raw_pid in live_pids:
-            pid = int(raw_pid)
-            if pid in unreadable_set:
-                continue
-            pid_link = proc_dir / str(pid)
-            if not os.path.lexists(pid_link):
-                pid_link.symlink_to(f"/proc/{pid}")
-        for pid in sorted(unreadable_set):
-            pid_dir = proc_dir / str(pid)
-            (pid_dir / "fd").mkdir(parents=True, exist_ok=True)
-            pid_dir.chmod(0o000)
-            locked_dirs.append(pid_dir)
-        yield proc_dir
-    finally:
-        for pid_dir in locked_dirs:
-            if pid_dir.exists():
-                pid_dir.chmod(0o700)
+    base: Path, *, live_pids: Iterable[int] = (), self_fds: bool = False,
+) -> Iterator[Path]:
+    """只列出指定子程序的 cwd 與即時 fd，保留正式的程序與 socket 掃描。"""
+    with tempfile.TemporaryDirectory(dir=base, prefix="iso-proc-") as tmp:
+        proc = Path(tmp)
+        (proc / "net").mkdir()
+        (proc / "net/unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+        if self_fds:
+            own = proc / str(os.getpid())
+            own.mkdir()
+            (own / "fd").symlink_to("/proc/self/fd")
+        for pid in live_pids:
+            child = proc / str(pid)
+            child.mkdir()
+            (child / "cwd").symlink_to(os.readlink(f"/proc/{pid}/cwd"))
+            # 讓第二次掃描也看得到第一次掃描後才開啟的檔案。
+            (child / "fd").symlink_to(f"/proc/{pid}/fd")
+        yield proc
+
+
+@contextlib.contextmanager
+def _live_child_proc(base: Path, *, cwd: Path | None = None) -> Iterator[tuple[Path, int]]:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"], cwd=cwd, stdin=subprocess.PIPE
+    ) as child, _isolated_proc_dir(base, live_pids=[child.pid]) as proc:
+        yield proc, child.pid
+
+
+@contextlib.contextmanager
+def _unreadable_proc(base: Path, *, after_first_scan: bool = False) -> Iterator[Path]:
+    """只拒讀無關子程序的 fd/0，即使執行帳號能讀取 chmod 000 的目錄也會觸發。"""
+    with _live_child_proc(base) as (proc, pid):
+        target = proc / str(pid) / "fd/0"
+        readlink = os.readlink
+        reads = 0
+
+        def deny_fd(path, *args, **kwargs):
+            nonlocal reads
+            if path == target:
+                reads += 1
+                if not after_first_scan or reads > 1:
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return readlink(path, *args, **kwargs)
+
+        with mock.patch.object(os, "readlink", deny_fd):
+            yield proc
 
 
 class DiskGuardTests(unittest.TestCase):
@@ -354,57 +361,22 @@ class DiskGuardTests(unittest.TestCase):
                             config, {"workers": {}}, settings, proc=proc_dir
                         )
 
-                    # 1. Unreadable unrelated process must fail closed and preserve wt.
-                    unrelated = subprocess.Popen(
-                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
-                        cwd=str(base),
-                        stdin=subprocess.PIPE,
-                    )
-                    try:
-                        with _isolated_proc_dir(
-                            base,
-                            name="iso-proc-unreadable",
-                            include_self=False,
-                            unreadable_pids=[unrelated.pid],
-                        ) as bad_proc:
-                            bad_result = run_entry(bad_proc)
-                        self.assertEqual((bad_result["removed"], bad_result["archived"]), (0, 0), bad_result)
-                        joined_errors = " ".join(bad_result.get("errors") or [])
-                        self.assertIn("process query failed", joined_errors, bad_result)
-                        self.assertIn("Permission denied", joined_errors, bad_result)
-                        self.assertTrue(only_copy.exists())
-                    finally:
-                        if unrelated.stdin is not None:
-                            unrelated.stdin.close()
-                        unrelated.terminate()
-                        unrelated.wait(timeout=5)
+                    with _unreadable_proc(base) as bad_proc:
+                        bad_result = run_entry(bad_proc)
+                    self.assertEqual((bad_result["removed"], bad_result["archived"]), (0, 0), bad_result)
+                    self.assertIn("process query failed", bad_result["errors"][0], bad_result)
+                    self.assertIn("(0): Permission denied", bad_result["errors"][0], bad_result)
+                    self.assertEqual(only_copy.read_text(encoding="utf-8"), "must remain protected\n")
 
-                    # 2. Live child process with cwd=wt must protect wt without query errors.
-                    child = subprocess.Popen(
-                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
-                        cwd=str(wt),
-                        stdin=subprocess.PIPE,
-                    )
-                    try:
-                        with _isolated_proc_dir(
-                            base,
-                            name="iso-proc-live",
-                            live_pids=[child.pid],
-                        ) as live_proc:
-                            live_result = run_entry(live_proc)
+                    with _live_child_proc(base, cwd=wt) as (live_proc, pid):
+                        live_result = run_entry(live_proc)
                         self.assertEqual((live_result["removed"], live_result["archived"]), (0, 0), live_result)
                         self.assertEqual(live_result["failed"], 0, live_result)
                         self.assertEqual(live_result["errors"], [], live_result)
-                        self.assertTrue(only_copy.exists())
-                        self.assertNotIn("(deleted)", os.readlink(f"/proc/{child.pid}/cwd"))
-                    finally:
-                        if child.stdin is not None:
-                            child.stdin.close()
-                        child.terminate()
-                        child.wait(timeout=5)
+                        self.assertEqual(only_copy.read_text(encoding="utf-8"), "must remain protected\n")
+                        self.assertEqual(os.readlink(f"/proc/{pid}/cwd"), str(wt))
 
-                    # 3. Positive control: after child exits, clean synthetic /proc allows archive + removal.
-                    with _isolated_proc_dir(base, name="iso-proc-clean") as clean_proc:
+                    with _isolated_proc_dir(base) as clean_proc:
                         clean_result = run_entry(clean_proc)
                     self.assertEqual((clean_result["removed"], clean_result["archived"]), (1, 1), clean_result)
                     self.assertEqual(clean_result["failed"], 0, clean_result)

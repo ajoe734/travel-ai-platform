@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import contextlib
 import copy
 import json
 import shutil
@@ -9,7 +8,7 @@ import signal
 import subprocess
 import tempfile
 import types
-from collections.abc import Iterable
+from functools import partial
 from datetime import datetime, timedelta, timezone
 import unittest
 import os
@@ -20,6 +19,7 @@ from adapters.base import DeliveryResult
 from control_plane.runtime import supervisor_runtime as supervisor
 from orchestrator_test_support import DispatchEnvironmentIsolation, EvidenceOutputIsolation
 from common import load_rotation_cooldowns
+from test_worktree_maintenance import _isolated_proc_dir, _live_child_proc, _unreadable_proc
 from worker_tree_guard import _worker_tree_guard_matches, worker_tree_guard_settings
 
 
@@ -33,125 +33,21 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-@contextlib.contextmanager
-def _isolated_proc_dir(
-    base: Path,
-    *,
-    name: str = "iso-proc",
-    include_self: bool = True,
-    live_pids: Iterable[int] = (),
-    unreadable_pids: Iterable[int] = (),
-):
-    """Build a synthetic /proc tree so tests never depend on unrelated host PIDs."""
-    proc_dir = base / name
-    net_dir = proc_dir / "net"
-    net_dir.mkdir(parents=True, exist_ok=True)
-    (net_dir / "unix").write_text(
-        "Num RefCount Protocol Flags Type St Inode Path\n",
-        encoding="utf-8",
+def _patch_worktree_proc(proc: Path):
+    # maintain_disk_guard 沒有 proc 參數，只在它使用的匯入位置綁定測試目錄。
+    return mock.patch.multiple(
+        supervisor,
+        prune_stale_worker_worktrees=partial(supervisor.prune_stale_worker_worktrees, proc=proc),
+        _prune_worktree_archive=partial(supervisor._prune_worktree_archive, proc=proc),
     )
-    unreadable_set = {int(pid) for pid in unreadable_pids}
-    locked_dirs: list[Path] = []
-    try:
-        own_pid = os.getpid()
-        if include_self and own_pid not in unreadable_set:
-            self_link = proc_dir / str(own_pid)
-            if not os.path.lexists(self_link):
-                self_link.symlink_to("/proc/self")
-        for raw_pid in live_pids:
-            pid = int(raw_pid)
-            if pid in unreadable_set:
-                continue
-            pid_link = proc_dir / str(pid)
-            if not os.path.lexists(pid_link):
-                pid_link.symlink_to(f"/proc/{pid}")
-        for pid in sorted(unreadable_set):
-            pid_dir = proc_dir / str(pid)
-            (pid_dir / "fd").mkdir(parents=True, exist_ok=True)
-            pid_dir.chmod(0o000)
-            locked_dirs.append(pid_dir)
-        yield proc_dir
-    finally:
-        for pid_dir in locked_dirs:
-            if pid_dir.exists():
-                pid_dir.chmod(0o700)
 
 
-@contextlib.contextmanager
-def _patch_worktree_proc(proc_dir: Path):
-    """Default worktree maintenance entry points to a synthetic proc tree."""
-    from control_plane.infra import worktree_maintenance
-
-    orig_sup_prune = supervisor.prune_stale_worker_worktrees
-    orig_sup_cleanup = supervisor.cleanup_inactive_worker_worktrees
-    orig_sup_archive = supervisor._prune_worktree_archive
-    orig_wm_prune = worktree_maintenance.prune_stale_worker_worktrees
-    orig_wm_release = worktree_maintenance.release_inactive_worker_worktrees
-    orig_wm_cleanup = worktree_maintenance.cleanup_inactive_worker_worktrees
-    orig_wm_archive = worktree_maintenance._prune_worktree_archive
-
-    def _sup_prune(config, state, settings=None, *, proc: Path = proc_dir):
-        return orig_sup_prune(config, state, settings, proc=proc)
-
-    def _sup_cleanup(config, state, *, proc: Path = proc_dir):
-        return orig_sup_cleanup(config, state, proc=proc)
-
-    def _sup_archive(settings, *, config=None, state=None, proc: Path = proc_dir):
-        return orig_sup_archive(settings, config=config, state=state, proc=proc)
-
-    def _wm_prune(config, state, settings=None, *, proc: Path = proc_dir):
-        return orig_wm_prune(config, state, settings, proc=proc)
-
-    def _wm_release(config, state, settings=None, *, proc: Path = proc_dir):
-        return orig_wm_release(config, state, settings, proc=proc)
-
-    def _wm_cleanup(config, state, *, proc: Path = proc_dir):
-        return orig_wm_cleanup(config, state, proc=proc)
-
-    def _wm_archive(settings, *, config=None, state=None, proc: Path = proc_dir):
-        return orig_wm_archive(settings, config=config, state=state, proc=proc)
-
-    with (
-        mock.patch.object(supervisor, "prune_stale_worker_worktrees", side_effect=_sup_prune),
-        mock.patch.object(supervisor, "cleanup_inactive_worker_worktrees", side_effect=_sup_cleanup),
-        mock.patch.object(supervisor, "_prune_worktree_archive", side_effect=_sup_archive),
-        mock.patch.object(worktree_maintenance, "prune_stale_worker_worktrees", side_effect=_wm_prune),
-        mock.patch.object(worktree_maintenance, "release_inactive_worker_worktrees", side_effect=_wm_release),
-        mock.patch.object(worktree_maintenance, "cleanup_inactive_worker_worktrees", side_effect=_wm_cleanup),
-        mock.patch.object(worktree_maintenance, "_prune_worktree_archive", side_effect=_wm_archive),
-    ):
-        yield
-
-
-@contextlib.contextmanager
-def _patch_artifact_proc(proc_dir: Path):
-    """Default artifact and release retention entry points to a synthetic proc tree."""
-    from control_plane.infra import artifact_retention
-
-    orig_sup_artifacts = supervisor.prune_runtime_artifacts
-    orig_sup_releases = supervisor.prune_stale_releases
-    orig_ar_artifacts = artifact_retention.prune_runtime_artifacts
-    orig_ar_releases = artifact_retention.prune_stale_releases
-
-    def _sup_artifacts(config, state, settings=None, *, proc: Path = proc_dir):
-        return orig_sup_artifacts(config, state, settings, proc=proc)
-
-    def _sup_releases(config, settings=None, *, state=None, proc: Path = proc_dir):
-        return orig_sup_releases(config, settings, state=state, proc=proc)
-
-    def _ar_artifacts(config, state, settings=None, *, proc: Path = proc_dir):
-        return orig_ar_artifacts(config, state, settings, proc=proc)
-
-    def _ar_releases(config, settings=None, *, state=None, proc: Path = proc_dir):
-        return orig_ar_releases(config, settings, state=state, proc=proc)
-
-    with (
-        mock.patch.object(supervisor, "prune_runtime_artifacts", side_effect=_sup_artifacts),
-        mock.patch.object(supervisor, "prune_stale_releases", side_effect=_sup_releases),
-        mock.patch.object(artifact_retention, "prune_runtime_artifacts", side_effect=_ar_artifacts),
-        mock.patch.object(artifact_retention, "prune_stale_releases", side_effect=_ar_releases),
-    ):
-        yield
+def _patch_artifact_proc(proc: Path):
+    return mock.patch.multiple(
+        supervisor,
+        prune_runtime_artifacts=partial(supervisor.prune_runtime_artifacts, proc=proc),
+        prune_stale_releases=partial(supervisor.prune_stale_releases, proc=proc),
+    )
 
 
 class CommandActivityLogSummaryTests(unittest.TestCase):
@@ -7189,7 +7085,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
 
                     # cleanup_inactive_worker_worktrees also protects it
                     os.utime(wt, None)
-                    supervisor.cleanup_inactive_worker_worktrees(config, state)
+                    supervisor.cleanup_inactive_worker_worktrees(config, state, proc=iso_proc)
                     in_cleanup = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
                     self.assertEqual(in_cleanup["removed"], 0, in_cleanup)
                     self.assertEqual(in_cleanup["archived"], 0, in_cleanup)
@@ -7237,7 +7133,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
 
                 # Even fresh wt is protected from cleanup_inactive_worker_worktrees
                 os.utime(wt, None)
-                supervisor.cleanup_inactive_worker_worktrees(config, state)
+                supervisor.cleanup_inactive_worker_worktrees(config, state, proc=iso_proc)
                 in_cleanup = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
                 self.assertEqual(in_cleanup["removed"], 0, in_cleanup)
                 self.assertEqual(in_cleanup["archived"], 0, in_cleanup)
@@ -7280,7 +7176,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 self.assertEqual(dg_cleanup["errors"], [], dg_cleanup)
                 self.assertTrue((wt / "only-copy.txt").exists())
 
-                supervisor.cleanup_inactive_worker_worktrees(config, state)
+                supervisor.cleanup_inactive_worker_worktrees(config, state, proc=iso_proc)
                 in_cleanup = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
                 self.assertEqual(in_cleanup["removed"], 0, in_cleanup)
                 self.assertEqual(in_cleanup["archived"], 0, in_cleanup)
@@ -7372,7 +7268,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
 
                 with mock.patch.object(Path, "write_bytes", corrupt_patch):
                     res = worktree_maintenance.prune_stale_worker_worktrees(
-                        config, {"workers": {}}, {"archive_root": str(bad_archive)}
+                        config, {"workers": {}}, {"archive_root": str(bad_archive)}, proc=iso_proc
                     )
                 self.assertEqual((res["removed"], res["archived"], res["failed"]), (0, 0, 1), res)
                 self.assertTrue(wt2.exists())
@@ -7738,12 +7634,55 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest.get("deleted_files"), ["README.md"], manifest)
 
+    def _run_cleanup_entry(self, entry_point: str, config: dict, state: dict, proc: Path) -> dict:
+        if entry_point == "cleanup_inactive_worker_worktrees":
+            supervisor.cleanup_inactive_worker_worktrees(config, state, proc=proc)
+            return state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+
+        self.assertEqual(entry_point, "maintain_disk_guard")
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        with (
+            _patch_worktree_proc(proc),
+            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+            mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+            mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+            mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+        ):
+            supervisor.maintain_disk_guard(config, state)
+        return state["disk_guard"]["last_cleanup"]
+
+    def _check_process_guards(
+        self, entry_point: str, config: dict, workers: dict, *, base: Path, cwd: Path, files: dict[Path, str],
+    ) -> None:
+        # 任務／批准已解除。每次用新的維護狀態，避免節流讓後續檢查沒有執行。
+        for after_first_scan in (False, True):
+            with _unreadable_proc(base, after_first_scan=after_first_scan) as proc:
+                result = self._run_cleanup_entry(entry_point, config, {"workers": workers}, proc)
+            self.assertEqual((result["removed"], result["archived"]), (0, 0), result)
+            errors = " ".join(result["errors"])
+            self.assertIn("process query failed", errors, result)
+            self.assertIn("(0): Permission denied", errors, result)
+            if after_first_scan:
+                self.assertIn("worktree preserved: query failed", errors, result)
+                self.assertGreaterEqual(result["failed"], 1, result)
+            else:
+                self.assertEqual(result["checked"], 0, result)
+            for path, expected in files.items():
+                self.assertEqual(path.read_text(encoding="utf-8"), expected)
+
+        with _live_child_proc(base, cwd=cwd) as (proc, pid):
+            result = self._run_cleanup_entry(entry_point, config, {"workers": workers}, proc)
+            self.assertEqual((result["removed"], result["archived"], result["failed"]), (0, 0, 0), result)
+            self.assertEqual(result["errors"], [], result)
+            self.assertEqual(os.readlink(f"/proc/{pid}/cwd"), str(cwd))
+            for path, expected in files.items():
+                self.assertEqual(path.read_text(encoding="utf-8"), expected)
+
     def test_d1_open_task_relative_and_absolute_worktree_refs_protected_in_both_entry_points(self) -> None:
-        import sys
         from common import canonical_relpath
 
         old = datetime.now(timezone.utc).timestamp() - 4 * 86400
-        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
 
         for entry_point in ("maintain_disk_guard", "cleanup_inactive_worker_worktrees"):
             with self.subTest(entry_point=entry_point):
@@ -7760,116 +7699,34 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                     rel_ref = canonical_relpath(config, wt / "only-copy.txt")
                     self.assertFalse(Path(rel_ref).is_absolute(), rel_ref)
 
-                    def run_entry(proc_dir: Path, run_state: dict) -> dict:
-                        with _patch_worktree_proc(proc_dir):
-                            if entry_point == "maintain_disk_guard":
-                                with (
-                                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                                    mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                                ):
-                                    supervisor.maintain_disk_guard(config, run_state)
-                                return run_state["disk_guard"]["last_cleanup"]
-                            supervisor.cleanup_inactive_worker_worktrees(config, run_state)
-                            return run_state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                    task = {"id": "NOTE-TASK", "status": "in_progress", "artifacts": [rel_ref], "next": f"Preserve {rel_ref}"}
+                    board = root / "ai-status.json"
+                    board.write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+                    with _isolated_proc_dir(base) as proc:
+                        cleanup = self._run_cleanup_entry(entry_point, config, {}, proc)
+                    self.assertEqual((cleanup["removed"], cleanup["archived"], cleanup["failed"]), (0, 0, 0), cleanup)
+                    self.assertEqual(cleanup["errors"], [], cleanup)
+                    only_copy = wt / "only-copy.txt"
+                    self.assertEqual(only_copy.read_text(encoding="utf-8"), "relative ref protected\n")
 
-                    # Phase 1: open task with clean synthetic /proc must protect without query errors.
-                    (root / "ai-status.json").write_text(
-                        json.dumps({
-                            "tasks": [{
-                                "id": "NOTE-TASK",
-                                "status": "in_progress",
-                                "artifacts": [rel_ref],
-                                "next": f"Preserve {rel_ref}",
-                            }]
-                        }),
-                        encoding="utf-8",
+                    task.update(status="done", next=f"Done {rel_ref}")
+                    board.write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+                    self._check_process_guards(
+                        entry_point, config, {}, base=base, cwd=wt, files={only_copy: "relative ref protected\n"},
                     )
-                    with _isolated_proc_dir(base, name="iso-proc-open") as clean_proc:
-                        cleanup = run_entry(clean_proc, {})
-                    self.assertEqual((cleanup["removed"], cleanup["archived"]), (0, 0), cleanup)
-                    self.assertEqual(cleanup.get("failed", 0), 0, cleanup)
-                    self.assertEqual(cleanup.get("errors", []), [], cleanup)
-                    self.assertTrue((wt / "only-copy.txt").exists())
-
-                    # Mark task done for subsequent fail-closed, live-process, and positive controls.
-                    (root / "ai-status.json").write_text(
-                        json.dumps({
-                            "tasks": [{
-                                "id": "NOTE-TASK",
-                                "status": "done",
-                                "artifacts": [rel_ref],
-                                "next": f"Done {rel_ref}",
-                            }]
-                        }),
-                        encoding="utf-8",
-                    )
-
-                    # Phase 2: unreadable unrelated process must fail closed and preserve note-task.
-                    unrelated_child = subprocess.Popen(
-                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
-                        cwd=str(base),
-                        stdin=subprocess.PIPE,
-                    )
-                    try:
-                        with _isolated_proc_dir(
-                            base,
-                            name="iso-proc-unreadable",
-                            include_self=False,
-                            unreadable_pids=[unrelated_child.pid],
-                        ) as bad_proc:
-                            bad_cleanup = run_entry(bad_proc, {})
-                        self.assertEqual((bad_cleanup["removed"], bad_cleanup["archived"]), (0, 0), bad_cleanup)
-                        bad_errors = " ".join(bad_cleanup.get("errors") or [])
-                        self.assertIn("process query failed", bad_errors, bad_cleanup)
-                        self.assertIn("Permission denied", bad_errors, bad_cleanup)
-                        self.assertTrue((wt / "only-copy.txt").exists())
-                    finally:
-                        if unrelated_child.stdin is not None:
-                            unrelated_child.stdin.close()
-                        unrelated_child.terminate()
-                        unrelated_child.wait(timeout=5)
-
-                    # Phase 3: live child process with cwd=wt must protect note-task without query errors.
-                    live_child = subprocess.Popen(
-                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
-                        cwd=str(wt),
-                        stdin=subprocess.PIPE,
-                    )
-                    try:
-                        with _isolated_proc_dir(
-                            base,
-                            name="iso-proc-live",
-                            live_pids=[live_child.pid],
-                        ) as live_proc:
-                            live_cleanup = run_entry(live_proc, {})
-                        self.assertEqual((live_cleanup["removed"], live_cleanup["archived"]), (0, 0), live_cleanup)
-                        self.assertEqual(live_cleanup.get("failed", 0), 0, live_cleanup)
-                        self.assertEqual(live_cleanup.get("errors", []), [], live_cleanup)
-                        self.assertTrue((wt / "only-copy.txt").exists())
-                        self.assertNotIn("(deleted)", os.readlink(f"/proc/{live_child.pid}/cwd"))
-                    finally:
-                        if live_child.stdin is not None:
-                            live_child.stdin.close()
-                        live_child.terminate()
-                        live_child.wait(timeout=5)
-
-                    # Phase 4: positive control — task closed and clean /proc allows reclaim.
-                    with _isolated_proc_dir(base, name="iso-proc-done") as done_proc:
-                        done_cleanup = run_entry(done_proc, {})
+                    with _isolated_proc_dir(base) as proc:
+                        done_cleanup = self._run_cleanup_entry(entry_point, config, {}, proc)
                     self.assertEqual((done_cleanup["removed"], done_cleanup["archived"]), (1, 1), done_cleanup)
-                    self.assertEqual(done_cleanup.get("failed", 0), 0, done_cleanup)
-                    self.assertEqual(done_cleanup.get("errors", []), [], done_cleanup)
+                    self.assertEqual(done_cleanup["failed"], 0, done_cleanup)
+                    self.assertEqual(done_cleanup["errors"], [], done_cleanup)
                     self.assertFalse(wt.exists())
+                    archived = list(archive_root.glob("*/files/only-copy.txt"))
+                    self.assertEqual(len(archived), 1, archived)
+                    self.assertEqual(archived[0].read_text(encoding="utf-8"), "relative ref protected\n")
 
     def test_b_nested_protected_worktree_prevents_ancestor_removal_in_both_entry_points(self) -> None:
-        import sys
-        from control_plane.infra import worktree_maintenance
 
         old = datetime.now(timezone.utc).timestamp() - 4 * 86400
-        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
 
         for entry_point in ("maintain_disk_guard", "cleanup_inactive_worker_worktrees"):
             with self.subTest(entry_point=entry_point):
@@ -7893,149 +7750,28 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
 
                     config = self._maintenance_config(root, archive_root)
 
-                    def run_entry(proc_dir: Path, run_state: dict) -> dict:
-                        with _patch_worktree_proc(proc_dir):
-                            if entry_point == "maintain_disk_guard":
-                                with (
-                                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                                    mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                                ):
-                                    supervisor.maintain_disk_guard(config, run_state)
-                                return run_state["disk_guard"]["last_cleanup"]
-                            supervisor.cleanup_inactive_worker_worktrees(config, run_state)
-                            return run_state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                    workers = {"suspended-verif": {"status": "suspended_approval", "workspace_root": str(inner)}}
+                    files = {outer / "notes.txt": "outer notes\n", inner / "only-copy.txt": "inner protected copy\n"}
+                    with _isolated_proc_dir(base) as proc:
+                        cleanup = self._run_cleanup_entry(entry_point, config, {"workers": workers}, proc)
+                    self.assertEqual((cleanup["removed"], cleanup["archived"], cleanup["failed"]), (0, 0, 0), cleanup)
+                    self.assertEqual(cleanup["errors"], [], cleanup)
+                    for path, expected in files.items():
+                        self.assertEqual(path.read_text(encoding="utf-8"), expected)
 
-                    # Phase 1: suspended_approval on inner with clean synthetic /proc protects both trees with no errors.
-                    state: dict = {
-                        "workers": {
-                            "suspended-verif": {
-                                "status": "suspended_approval",
-                                "workspace_root": str(inner),
-                            }
-                        }
-                    }
-                    with _isolated_proc_dir(base, name="iso-proc-suspended") as clean_proc:
-                        cleanup = run_entry(clean_proc, state)
-
-                    self.assertEqual((cleanup["removed"], cleanup["archived"]), (0, 0), cleanup)
-                    self.assertEqual(cleanup.get("failed", 0), 0, cleanup)
-                    self.assertEqual(cleanup.get("errors", []), [], cleanup)
-                    self.assertTrue((outer / "notes.txt").exists())
-                    self.assertTrue((inner / "only-copy.txt").exists())
-
-                    completed_worker = {
-                        "suspended-verif": {
-                            "status": "completed",
-                            "workspace_root": str(inner),
-                        }
-                    }
-
-                    # Phase 2a & 2b: fail-closed on initial-scan and mid-cleanup unreadable unrelated process.
-                    unrelated_child = subprocess.Popen(
-                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
-                        cwd=str(base),
-                        stdin=subprocess.PIPE,
-                    )
-                    try:
-                        # Phase 2a: initial-scan query failure.
-                        with _isolated_proc_dir(
-                            base,
-                            name="iso-proc-unreadable",
-                            include_self=False,
-                            unreadable_pids=[unrelated_child.pid],
-                        ) as bad_proc:
-                            bad_cleanup = run_entry(bad_proc, {"workers": dict(completed_worker)})
-                        self.assertEqual((bad_cleanup["removed"], bad_cleanup["archived"]), (0, 0), bad_cleanup)
-                        bad_errors = " ".join(bad_cleanup.get("errors") or [])
-                        self.assertIn("process query failed", bad_errors, bad_cleanup)
-                        self.assertIn("Permission denied", bad_errors, bad_cleanup)
-                        self.assertTrue((outer / "notes.txt").exists())
-                        self.assertTrue((inner / "only-copy.txt").exists())
-
-                        # Phase 2b: mid-cleanup query failure reproduces exact pre-merge error.
-                        mid_proc = base / "iso-proc-mid-unreadable"
-                        mid_net = mid_proc / "net"
-                        mid_net.mkdir(parents=True, exist_ok=True)
-                        (mid_net / "unix").write_text(
-                            "Num RefCount Protocol Flags Type St Inode Path\n",
-                            encoding="utf-8",
-                        )
-                        mid_pid_dir = mid_proc / str(unrelated_child.pid)
-                        (mid_pid_dir / "fd").mkdir(parents=True, exist_ok=True)
-                        (mid_pid_dir / "cmdline").write_bytes(b"")
-                        (mid_pid_dir / "environ").write_bytes(b"")
-                        (mid_pid_dir / "maps").write_bytes(b"")
-                        (mid_pid_dir / "cwd").symlink_to(base)
-                        (mid_pid_dir / "exe").symlink_to(f"/proc/{unrelated_child.pid}/exe")
-                        orig_safe_proc = worktree_maintenance._safe_process_reference_texts
-                        calls = {"n": 0}
-
-                        def fail_on_second_scan(proc: Path = Path("/proc")):
-                            calls["n"] += 1
-                            if calls["n"] == 2:
-                                mid_pid_dir.chmod(0o000)
-                            return orig_safe_proc(proc)
-
-                        try:
-                            with mock.patch.object(
-                                worktree_maintenance,
-                                "_safe_process_reference_texts",
-                                side_effect=fail_on_second_scan,
-                            ):
-                                mid_cleanup = run_entry(mid_proc, {"workers": dict(completed_worker)})
-                        finally:
-                            if mid_pid_dir.exists():
-                                mid_pid_dir.chmod(0o700)
-
-                        self.assertGreaterEqual(calls["n"], 2, (entry_point, calls, mid_cleanup))
-                        self.assertEqual((mid_cleanup["removed"], mid_cleanup["archived"]), (0, 0), mid_cleanup)
-                        self.assertGreaterEqual(mid_cleanup.get("failed", 0), 1, mid_cleanup)
-                        mid_errors = " ".join(mid_cleanup.get("errors") or [])
-                        self.assertIn("worktree preserved: query failed: process query failed", mid_errors, mid_cleanup)
-                        self.assertTrue((outer / "notes.txt").exists())
-                        self.assertTrue((inner / "only-copy.txt").exists())
-                    finally:
-                        if unrelated_child.stdin is not None:
-                            unrelated_child.stdin.close()
-                        unrelated_child.terminate()
-                        unrelated_child.wait(timeout=5)
-
-                    # Phase 3: live child process with cwd=inner protects both trees without query errors.
-                    live_child = subprocess.Popen(
-                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
-                        cwd=str(inner),
-                        stdin=subprocess.PIPE,
-                    )
-                    try:
-                        with _isolated_proc_dir(
-                            base,
-                            name="iso-proc-live",
-                            live_pids=[live_child.pid],
-                        ) as live_proc:
-                            live_cleanup = run_entry(live_proc, {"workers": dict(completed_worker)})
-                        self.assertEqual((live_cleanup["removed"], live_cleanup["archived"]), (0, 0), live_cleanup)
-                        self.assertEqual(live_cleanup.get("failed", 0), 0, live_cleanup)
-                        self.assertEqual(live_cleanup.get("errors", []), [], live_cleanup)
-                        self.assertTrue((outer / "notes.txt").exists())
-                        self.assertTrue((inner / "only-copy.txt").exists())
-                        self.assertNotIn("(deleted)", os.readlink(f"/proc/{live_child.pid}/cwd"))
-                    finally:
-                        if live_child.stdin is not None:
-                            live_child.stdin.close()
-                        live_child.terminate()
-                        live_child.wait(timeout=5)
-
-                    # Phase 4: positive control — once inner worker is completed and /proc is clean, deepest-first cleans inner then outer.
-                    with _isolated_proc_dir(base, name="iso-proc-done") as done_proc:
-                        done_cleanup = run_entry(done_proc, {"workers": dict(completed_worker)})
+                    workers["suspended-verif"]["status"] = "completed"
+                    self._check_process_guards(entry_point, config, workers, base=base, cwd=inner, files=files)
+                    with _isolated_proc_dir(base) as proc:
+                        done_cleanup = self._run_cleanup_entry(entry_point, config, {"workers": workers}, proc)
                     self.assertEqual((done_cleanup["removed"], done_cleanup["archived"]), (2, 2), done_cleanup)
-                    self.assertEqual(done_cleanup.get("failed", 0), 0, done_cleanup)
-                    self.assertEqual(done_cleanup.get("errors", []), [], done_cleanup)
+                    self.assertEqual(done_cleanup["failed"], 0, done_cleanup)
+                    self.assertEqual(done_cleanup["errors"], [], done_cleanup)
                     self.assertFalse(outer.exists())
                     self.assertFalse(inner.exists())
+                    for path, expected in files.items():
+                        archived = list(archive_root.glob(f"*/files/{path.name}"))
+                        self.assertEqual(len(archived), 1, archived)
+                        self.assertEqual(archived[0].read_text(encoding="utf-8"), expected)
 
     def test_d_archive_prune_protects_open_task_live_process_and_query_failure(self) -> None:
         import sys
@@ -8053,7 +7789,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
             (wt / "only-copy.txt").write_text("sole archive backup\n", encoding="utf-8")
             config = self._maintenance_config(root, archive_root)
-            with _isolated_proc_dir(base, name="iso-proc-setup") as setup_proc:
+            with _isolated_proc_dir(base) as setup_proc:
                 res = worktree_maintenance.release_inactive_worker_worktrees(
                     config, {"workers": {}}, None, proc=setup_proc
                 )
@@ -8120,7 +7856,6 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                             with (
                                 _isolated_proc_dir(
                                     base,
-                                    name="iso-proc-run",
                                     live_pids=[child.pid] if child is not None else (),
                                 ) as run_proc,
                                 _patch_worktree_proc(run_proc),
@@ -8213,7 +7948,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                                     supervisor.maintain_disk_guard(config, state)
                                 res = state["disk_guard"]["last_cleanup"]
                             else:
-                                worktree_maintenance.cleanup_inactive_worker_worktrees(config, state)
+                                worktree_maintenance.cleanup_inactive_worker_worktrees(config, state, proc=iso_proc)
                                 res = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
 
                         self.assertEqual((res["removed"], res["archived"]), (0, 0), res)
@@ -8304,7 +8039,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 # Normal default maintain_disk_guard -> prune_runtime_artifacts: only unreferenced.log removed.
                 state: dict = {}
                 with (
-                    _isolated_proc_dir(base, name="iso-proc-live", live_pids=[child.pid]) as live_proc,
+                    _isolated_proc_dir(base, live_pids=[child.pid]) as live_proc,
                     _patch_artifact_proc(live_proc),
                 ):
                     with (
@@ -8337,7 +8072,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                     os.utime(unref_log2, (fifteen_days_ago, fifteen_days_ago))
                     valid_status = status_path.read_text(encoding="utf-8")
                     status_path.write_text("{corrupt", encoding="utf-8")
-                    bad_board = artifact_retention.prune_runtime_artifacts(config, {})
+                    bad_board = artifact_retention.prune_runtime_artifacts(config, {}, proc=live_proc)
                 self.assertEqual(bad_board["removed"], 0, bad_board)
                 self.assertTrue(bad_board["errors"], bad_board)
                 self.assertTrue(unref_log2.exists())
@@ -8357,7 +8092,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 child.wait(timeout=5)
 
             # After child exits (FD closed), held_file is eligible and pruned.
-            with _isolated_proc_dir(base, name="iso-proc-clean") as clean_proc:
+            with _isolated_proc_dir(base) as clean_proc:
                 after = artifact_retention.prune_runtime_artifacts(config, {}, proc=clean_proc)
             self.assertEqual(after.get("errors", []), [], after)
             self.assertFalse(held_file.exists(), after)
@@ -8757,7 +8492,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                                     supervisor.maintain_disk_guard(config, state)
                                 res = state["disk_guard"]["last_cleanup"]
                             else:
-                                worktree_maintenance.cleanup_inactive_worker_worktrees(config, state)
+                                worktree_maintenance.cleanup_inactive_worker_worktrees(config, state, proc=iso_proc)
                                 res = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
 
                         if scenario == "reachable_detached_with_notes":
@@ -8860,7 +8595,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                         def _run_disk_guard() -> dict:
                             live_pids = [child.pid] if child is not None else []
                             with (
-                                _isolated_proc_dir(base, name=f"iso-proc-{scenario}", live_pids=live_pids) as iso_proc,
+                                _isolated_proc_dir(base, live_pids=live_pids, self_fds=held_handle is not None) as iso_proc,
                                 _patch_artifact_proc(iso_proc),
                                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
@@ -8999,7 +8734,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             self.addCleanup(lambda: pid_dir.exists() and pid_dir.chmod(0o700))
             try:
                 with (
-                    _isolated_proc_dir(base, name="iso-proc-live", live_pids=[child.pid]) as live_proc,
+                    _isolated_proc_dir(base, live_pids=[child.pid]) as live_proc,
                     _patch_artifact_proc(live_proc),
                 ):
                     with (
@@ -9031,7 +8766,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
 
                     status_path.write_text("{corrupt", encoding="utf-8")
                     with mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}):
-                        bad_board = artifact_retention.prune_stale_releases(config, {}, state=state)
+                        bad_board = artifact_retention.prune_stale_releases(config, {}, state=state, proc=live_proc)
                 self.assertFalse(bad_board.get("ok"), bad_board)
                 self.assertEqual(bad_board.get("removed"), 0, bad_board)
                 self.assertTrue(extra_old.exists(), bad_board)
@@ -9629,7 +9364,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                         (wt / "only-copy.txt").write_text("genuine archive backup\n", encoding="utf-8")
                         config = self._maintenance_config(root, real_archive)
                         with _isolated_proc_dir(base) as iso_proc, _patch_worktree_proc(iso_proc):
-                            res = worktree_maintenance.release_inactive_worker_worktrees(config, {"workers": {}}, None)
+                            res = worktree_maintenance.release_inactive_worker_worktrees(config, {"workers": {}}, None, proc=iso_proc)
                             self.assertEqual((res["removed"], res["archived"]), (1, 1), res)
                             bundles = list(real_archive.iterdir())
                             self.assertEqual(len(bundles), 1)
@@ -9999,7 +9734,7 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
             from control_plane.infra import worktree_maintenance
 
             with (
-                _isolated_proc_dir(base, name="iso-proc-direct") as direct_proc,
+                _isolated_proc_dir(base) as direct_proc,
                 mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(release_store)}),
             ):
                 res = worktree_maintenance.release_inactive_worker_worktrees(config, state, proc=direct_proc)
@@ -10215,17 +9950,10 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
 
             def sweep(child_pid: int, *, fail_read: bool = False) -> dict:
                 # 僅採用測試自己的 fd 和這一輪子行程的實際 cwd，避免混入其他行程的參照。
-                name = "proc-error" if fail_read else f"proc-{child_pid}"
-                with _isolated_proc_dir(base, name=name, include_self=False) as proc:
-                    own = proc / str(os.getpid())
-                    own.mkdir()
-                    (own / "fd").symlink_to("/proc/self/fd")
-                    child = proc / str(child_pid)
-                    child.mkdir()
-                    (child / "cwd").symlink_to(os.readlink(f"/proc/{child_pid}/cwd"))
+                with _isolated_proc_dir(base, live_pids=[child_pid], self_fds=True) as proc:
                     if fail_read:
                         # 用目錄模擬 maps 讀取失敗，避免依賴執行帳號的檔案權限。
-                        (own / "maps").mkdir()
+                        (proc / str(os.getpid()) / "maps").mkdir()
                     return artifact_retention.prune_runtime_artifacts(
                         config_a, {}, {"worker_log_retention_days": 3.0}, proc=proc
                     )
