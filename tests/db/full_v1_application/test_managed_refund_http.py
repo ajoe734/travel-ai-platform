@@ -17,7 +17,8 @@ from tests.db.full_v1_organization.test_lifecycle import install, stores  # noqa
 from tests.db.full_v1_schema.test_thread import uid
 
 
-def accept_full_refund(app, merchant, source, work, original, amount, *, traveler="traveler", key="test"):
+def accept_full_refund(app, merchant, source, work, original, amount, *, traveler="traveler", key="test",
+                       traveler_work=None):
     """同一份試算先由店長核准例外，再由已驗證的原旅客確認。"""
     def post(path, body=None, token="merchant", req_key=key, nonce=None):
         headers = {"HTTP_IDEMPOTENCY_KEY": req_key}
@@ -37,6 +38,9 @@ def accept_full_refund(app, merchant, source, work, original, amount, *, travele
     assert post(base + "challenge", token="foreign")[0] == 404
     assert post(base + "challenge", token="wrong-session")[0] == 403
     assert post(base + "challenge", token=traveler)[0] == 409
+    if traveler_work:
+        path = "/v1/traveler/works/" + traveler_work
+        assert "refund_preview" not in _call(app, path, traveler)[1]
     status, shown = post(base + "challenge")
     assert status == 200 and shown["status"] == "PENDING" and shown["can_decide"]
     decision = {k: shown[k] for k in ("id", "revision", "payload_hash")}
@@ -47,10 +51,18 @@ def accept_full_refund(app, merchant, source, work, original, amount, *, travele
     source.merchant = (merchant.actor, ("session:" + merchant.session_id, pid, source.item))
     status, card = post(base + "challenge", token=traveler)
     assert status == 200 and card["order_id"] == original["order_id"] and card["amount"] == amount
+    if traveler_work:
+        status, before = _call(app, path, traveler)
+        assert status == 200 and before["refund_preview"] == {k: v for k, v in card.items() if k != "nonce"}
+        assert card["route"] == "original" and card["consent_status"] == "PENDING"
     consent = dict({k: card[k] for k in ("id", "revision", "payload_hash")}, option="accept")
     for _ in range(2):
         assert post(base + "confirm", consent, traveler, nonce=card["nonce"]) == (
             200, {"preview_id": pid, "status": "ACCEPTED"})
+    if traveler_work:
+        status, after = _call(app, path, traveler)
+        assert status == 200 and after["refund_preview"] == dict(before["refund_preview"], consent_status="ACCEPTED")
+        assert not after["order"]["refunds"]
     assert not source.calls
     return pid
 
@@ -91,6 +103,14 @@ def test_managed_refund_uses_one_payment_and_recovers_the_original_key(conn, sto
 
     # 售後服務本身的另一份試算並未由此應用接受，不得借用它的旅客或原付款。
     assert _call(app, f"/v1/refunds/{selection.preview}/challenge", "traveler", method="POST", body={})[0] == 404
+    # 原單只記 CAPTURED 仍不足以證明這是指定的付款。補齊原交易對應後才可試算。
+    assert _call(app, f"/v1/journeys/{work}/refund", "merchant", method="POST", body=original,
+                 headers={"HTTP_IDEMPOTENCY_KEY": "missing-payment-link"})[0] == 403
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        conn.execute("""UPDATE order_record SET payment_collector_account=%s,payment_external_transaction_id=%s,
+            payment_captured_amount_minor_units=%s,payment_captured_currency=total_currency
+            WHERE tenant_id=%s AND id=%s""", (payment["collector"], payment["transaction"],
+                                              str(payment["captured"]), tenant, north["order"]))
     accept_full_refund(app, merchant, source, work, original, 1800)
     source.replies = ["TIMEOUT", "PENDING", "SUCCEEDED"]
     assert rebuild().run_worker("Bearer merchant", "refund") == 1

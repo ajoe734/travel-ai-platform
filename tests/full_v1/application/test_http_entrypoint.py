@@ -252,7 +252,7 @@ def test_dev_traveler_projection_requires_matching_customer_principal(monkeypatc
     target = create_dev_application("postgresql://unused@127.0.0.1:1/unused")
     repository = target._workbench._repo
     traveler = target._sessions.resolve("Bearer dev-traveler")
-    work = dict(id=str(uuid4()), case_id=str(uuid4()), tenant_id=traveler.tenant_id,
+    work = dict(id=str(uuid4()), case_id=str(uuid4()), tenant_id=traveler.tenant_id, work_type="BOOKING",
                 status="WAITING_EXTERNAL", principal=ACTOR)
     path = "/v1/traveler/works/" + work["id"]
     conn = Mock()
@@ -263,7 +263,8 @@ def test_dev_traveler_projection_requires_matching_customer_principal(monkeypatc
     assert call(target, "GET", path, token="dev-traveler")[1]["code"] == "WORK_NOT_FOUND"
     work["principal"] = traveler.actor
     status, view, _ = call(target, "GET", path, token="dev-traveler")
-    assert status == 200 and view == {"status": "WAITING_EXTERNAL", "order_ref": None, "next_step": "請依通知接續"}
+    assert status == 200 and view == {"work_id": work["id"], "status": "WAITING_EXTERNAL",
+                                     "order_ref": None, "next_step": "請依通知接續"}
     conn.execute.return_value.fetchone.return_value = (traveler.tenant_id, "PRODUCTION")
     assert call(target, "GET", path, token="dev-traveler")[0] == 403
 

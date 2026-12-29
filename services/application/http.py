@@ -438,6 +438,19 @@ class Application:
             rows = [row for row in rows if term in str(row.get("objective", "")).casefold()]
         return self._page(rows, query)
 
+    def _work_trace(self, context: AuthenticatedContext, work_id: str, *, detail: bool = False) -> dict[str, Any]:
+        from . import complaints
+        from .traveler import TravelerWork
+        if self._threads is None:
+            raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝工作追蹤")
+        view = self._threads.work_trace(context, work_id)
+        if view.get("complaints") and isinstance(self._traveler_work, TravelerWork):
+            view["complaints"] = complaints.merchant_view(
+                self._traveler_work, context, work_id, view, detail=detail)
+        elif view.get("complaints"):
+            view["complaints"] = []
+        return view
+
     def _work(self, context: AuthenticatedContext, work_id: str) -> dict[str, Any]:
         self._require(context, "workbench:read")
         if self._journey or self._threads:
@@ -448,10 +461,12 @@ class Application:
             def read_trace(_context, _work):
                 return view
         elif self._threads:
-            read_trace = self._threads.work_trace
+            def read_trace(ctx, wid):
+                return self._work_trace(ctx, wid, detail=True)
         else:
             return self._workbench.get_work_status(context.tenant_id, work_id, context=context)
-        return self._workbench.get_work_status(context.tenant_id, work_id, context=context, read_trace=read_trace)
+        detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context, read_trace=read_trace)
+        return detail
 
     @staticmethod
     def _required(body: Mapping[str, Any], *fields: str) -> tuple[Any, ...]:
@@ -586,11 +601,25 @@ class Application:
             ("GET", "trace"), ("POST", "inquire"), ("POST", "book"),
             ("POST", "text"), ("POST", "call"), ("POST", "end"), ("POST", "complain"), ("POST", "refund"),
         }:
-            self._require(context, "workbench:read", subject=_MERCHANT)
-            if method == "POST":
-                self._require(context, "workbench:write", subject=_MERCHANT)
+            traveler_claim = parts[3] == "complain" and context.subject_kind == "TRAVELER"
+            if not traveler_claim:
+                self._require(context, "workbench:read", subject=_MERCHANT)
+                if method == "POST":
+                    self._require(context, "workbench:write", subject=_MERCHANT)
             if query:
                 raise InvalidApplicationRequest("不接受額外案件參數")
+            if parts[3] == "complain" and (traveler_claim or not self._journey):
+                from . import complaints
+                from .traveler import TravelerWork
+                if traveler_claim:
+                    for capability in ("traveler:work:read", complaints.READ, complaints.REOPEN):
+                        self._require(context, capability, subject="TRAVELER")
+                if not isinstance(self._traveler_work, TravelerWork):
+                    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝客訴服務")
+                body, key = self._body(environ), environ.get("HTTP_IDEMPOTENCY_KEY", "")
+                if traveler_claim:
+                    return 200, self._traveler_work.reopen(context, parts[2], body, key)
+                return 200, complaints.merchant_change(self._traveler_work, context, parts[2], body, key)
             if parts[3] == "refund":
                 if self._refunds is None:
                     raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝原路退款服務")
@@ -602,8 +631,8 @@ class Application:
                 return 200, self._booking.intake(context, parts[2], parts[3], self._body(environ),
                                                  environ.get("HTTP_IDEMPOTENCY_KEY", ""))
             if self._journey is None:
-                if self._threads and parts[3] == "trace":
-                    return 200, self._threads.work_trace(context, parts[2])
+                if parts[3] == "trace":
+                    return 200, self._work_trace(context, parts[2])
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
             body = self._body(environ) if method == "POST" else {}
             return 200, self._journey(context, parts[2], parts[3], body, environ.get("HTTP_IDEMPOTENCY_KEY", ""))
@@ -620,6 +649,16 @@ class Application:
             if environ.get("CONTENT_LENGTH") not in (None, "", "0"):
                 raise InvalidApplicationRequest("搜尋只接受查詢條件")
             return 200, self._rows(context, query, search=True)
+        if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "traveler", "works") and parts[4] == "human":
+            from .traveler import CONTACT_HUMAN, CONTACT_READ, TravelerWork
+            for capability in ("traveler:work:read", CONTACT_READ, CONTACT_HUMAN):
+                self._require(context, capability, subject="TRAVELER")
+            if query:
+                raise InvalidApplicationRequest("不接受額外範圍")
+            if not isinstance(self._traveler_work, TravelerWork):
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "旅客聯絡服務目前不可用")
+            return 200, self._traveler_work.request_human(context, parts[3], self._body(environ),
+                                                          environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if method == "GET" and len(parts) == 4 and parts[:3] == ("v1", "traveler", "works"):
             self._require(context, "traveler:work:read", subject="TRAVELER")
             if query or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
@@ -627,7 +666,16 @@ class Application:
             if self._traveler_work is None:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "旅客工作查詢目前不可用")
             projection = self._traveler_work(context, parts[3])
-            return 200, {key: value for key, value in projection.items() if key in {"status", "customer_message", "order_ref", "next_step", "updated_at"}}
+            fields = {"work_id", "status", "customer_message", "order_ref", "next_step", "updated_at", "order", "booking"}
+            if "traveler:contact:read" in context.capabilities:
+                fields.add("contact")
+            if "traveler:refund:confirm" in context.capabilities:
+                fields.add("refund_preview")
+            if "traveler:complaint:read" in context.capabilities:
+                fields.add("complaint")
+            if "traveler:aftercare:read" in context.capabilities:
+                fields.add("aftercare")
+            return 200, {key: value for key, value in projection.items() if key in fields}
         if method == "GET" and len(parts) == 4 and parts[:3] == ("v1", "links", "work"):
             self._require(context, "workbench:read", subject=_MERCHANT)
             if set(query) - {"source", "expires_at"} or environ.get("CONTENT_LENGTH") not in (None, "", "0"):

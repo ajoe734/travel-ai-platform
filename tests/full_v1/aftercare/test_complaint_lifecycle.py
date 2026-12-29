@@ -132,10 +132,9 @@ def test_legacy_delivered_without_valid_evidence_only_repairs_on_verified_delive
     ))
     updates = [query for query in conn.execute.call_args_list if "UPDATE remedy_notification" in query.args[0]]
     assert len(updates) == 1
-    assert updates[0].args[1][0] == "DELIVERED"
+    assert updates[0].args[1][0] == "DELIVERED" and updates[0].args[1][-2:] == (tenant_id, key)
     stored = json.loads(updates[0].args[1][1])
-    assert isinstance(stored, dict) and stored["evidence"] == "channel-repair"
-    assert stored["verified"] is True and stored["state"] == "DELIVERED"
+    assert stored == dict(key=key, tenant_id=tenant_id, evidence="channel-repair", verified=True, state="DELIVERED")
 
     # 首次有效證據寫入後，後續送達或遲到非送達回執不得覆寫。
     for subsequent_state, proof in (

@@ -14,6 +14,47 @@ from services.fulfillment.quote_availability import (
 KINDS = ("lodging", "transport", "experience", "ticket", "travel_service")
 
 
+def public_detail(detail):
+    """只交付旅客應知的服務承諾。負責人與內部待辦不屬於報價條款。"""
+    return {key: detail[key] for key in (
+        "seller", "fulfiller", "collector", "notifier", "service_at", "timezone", "includes",
+        "excludes", "cancellation", "connection_impact", "cancellation_impact"
+    ) if isinstance(detail.get(key), str)}
+
+
+def quote_sources(tenant, quote):
+    """回看快照仍須核對價格和容量各自的據點、用途與來源。"""
+    sources = {}
+    for name in ("price", "inventory"):
+        try:
+            item = quote[name + "_source"]
+            source = Source(item["source"]["id"], item["account"]["id"], item["external_ref"])
+            if source_ref(tenant, source, name.upper(), item["observed_at"], item["source_revision"]) != item:
+                raise PermissionError
+            parse_timestamp(item["observed_at"])
+            parse_timestamp(quote[name + "_expires_at"])
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise PermissionError from exc
+        sources[name] = item
+    return sources
+
+
+def public_quote(tenant, quote):
+    """只讀已展示的正式快照。原始庫存、來源帳號、成本及金流連結都不可下傳。"""
+    terms = quote["terms"]
+    visible = {key: terms[key] for key in (
+        "check_in", "check_out", "rooms", "guests_per_room", "kind", "vehicles", "passengers_per_vehicle", "venue"
+    ) if type(terms.get(key)) in (str, int)}
+    if "service_detail" in terms:
+        visible["service_detail"] = public_detail(terms["service_detail"])
+    sources = {name: dict(observed_at=source["observed_at"], expires_at=quote[name + "_expires_at"])
+               for name, source in quote_sources(tenant, quote).items()}
+    fields = ("product_id", "kind", "party_size", "units", "unit_price_minor_units",
+              "total_amount_minor_units", "currency", "currency_scale_ref", "expires_at")
+    return dict({key: quote[key] for key in fields}, terms=visible, sources=sources,
+                payment_route=terms.get("payment", {}).get("route"))
+
+
 @dataclass(frozen=True)
 class BookingRoute:
     """受管來源只回傳設定。原鍵查核只需要原帳號的 connector，不依賴新報價。"""

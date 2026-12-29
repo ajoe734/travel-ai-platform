@@ -1,16 +1,23 @@
 """正式 app_role、工作歸屬、原單與旅客會話授權，僅登入與商家資料為合成。"""
 from dataclasses import replace
+from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
-from db.repository import db, full_v1, work_repository
+from db.repository import conversation_repository, db, full_v1, work_repository
 from db.repository.full_v1 import thread_scope
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
+from services.aftercare.complaints import Complaints
+from services.aftercare.service import Aftercare
 from services.application.http import AuthenticatedContext, StaticSessionResolver
-from services.application.threads import create_application
+from services.application.threads import ThreadRuntime, create_application
 from services.workbench.repository import PostgresWorkbenchRepository
+from tests.db.full_v1_aftercare.test_application import Source
 from tests.db.full_v1_application.test_application_postgres import _call
-from tests.db.full_v1_authorization.test_identity_link_reader import _prepared, ref, scenario, uid
+from tests.db.full_v1_authorization.test_identity_link_reader import END, _event, _prepared, _room, ref, scenario, uid
+
+__all__ = ["scenario", "attach_booking_channel", "grant_for_work"]
 
 
 def grant_for_work(conn, link, binding, *, work, resource, purpose):
@@ -58,8 +65,12 @@ def test_traveler_work_needs_current_grant_for_this_store_and_principal(conn, sc
         binding = grant_for_work(conn, link, binding, work=work_id, resource=binding["resource"]["id"],
                                  purpose="traveler:work:read")
 
-    assert _call(app, path, "guest") == (200, dict(status="RUNNING", next_step="請依通知接續",
-                                                   order_ref=north["order"] if has_order else None))
+    expected = dict(status="RUNNING", work_id=work_id, next_step="請依通知接續",
+                    order_ref=north["order"] if has_order else None)
+    if has_order:
+        expected["order"] = dict(status="CONFIRMED", supplier_booking_status="CONFIRMED",
+                                 payment_status="CAPTURED", refunds=[])
+    assert _call(app, path, "guest") == (200, expected)
     assert _call(app, path, "other")[0] == 404
     assert _call(app, path, "south")[0] == 404
     assert _call(app, path, "switched")[0] == 403
@@ -67,3 +78,296 @@ def test_traveler_work_needs_current_grant_for_this_store_and_principal(conn, sc
         full_v1.append_identity(conn, dict(link["identity"], status="REVOKED", revision=2,
                                            revocation=ref(tenant, uid())), case_id=north["case"])
     assert _call(app, path, "guest")[0] == 403
+
+
+def _active_booking(conn, north):
+    tenant = north["store"]
+    link, binding = _prepared(conn, north)
+    customer = dict(actor_kind="CUSTOMER", actor_id=binding["subject"]["id"])
+    work, session, thread = (binding[key]["id"] for key in ("work", "session", "thread"))
+    work_repository.create_work(conn, tenant_id=tenant, work_id=work, case_id=north["case"],
+        work_type="BOOKING", objective="商家內部", completion_contract_version="v1",
+        completion_conditions=[], principal=customer)
+    attach_booking_channel(conn, north, binding, customer)
+    return link, binding, customer, work, session, thread
+
+
+def attach_booking_channel(conn, north, binding, customer):
+    tenant = north["store"]
+    session, thread = binding["session"]["id"], binding["thread"]["id"]
+    account = conn.execute("SELECT account_id FROM channel_session WHERE tenant_id=%s AND id=%s",
+                           (tenant, session)).fetchone()[0]
+    event = _event(north, session=session, grant=binding["identity_grant"])
+    event["actor"] = customer
+    assert conversation_repository.append_event(conn, thread_id=thread, account_id=account,
+        expected_revision=0, event=event) == "CREATED"
+    thread_scope.append_lease(conn, dict(schema_version="1.1", tenant_id=tenant, thread=binding["thread"],
+        owner=binding["owner"], owner_epoch=1, state="AI_ACTIVE", expires_at=END, handoff_attempt=None,
+        accepted_evidence=None, connected_evidence=None), expected_epoch=0)
+
+
+@pytest.mark.parametrize("blocked", [None, "other_session", "archived"])
+def test_contact_requires_active_single_session_and_independent_work_grants(
+        conn, scenario, app_database_url, blocked):
+    actor, north, _ = scenario
+    tenant = north["store"]
+    scope = dict(tenant_id=tenant, actor_id=actor)
+    read, contact, human = "traveler:work:read", "traveler:contact:read", "traveler:contact:human"
+    with full_v1.store_transaction(conn, **scope):
+        link, binding, customer, work, session, thread = _active_booking(conn, north)
+        grants = {purpose: grant_for_work(conn, link, binding, work=work, resource=work, purpose=purpose)
+                  for purpose in (read, contact)}
+        if blocked == "other_session":
+            _room(conn, north, thread=thread)
+        elif blocked == "archived":
+            conn.execute("UPDATE case_record SET status='ARCHIVED' WHERE tenant_id=%s AND id=%s",
+                         (tenant, north["case"]))
+
+    context = AuthenticatedContext(tenant, customer, "TRAVELER", frozenset({read, contact, human}), session_id=session)
+    staff = AuthenticatedContext(tenant, dict(actor_kind="EMPLOYEE", actor_id=actor), "MERCHANT_USER",
+                                 frozenset({"workbench:read", "workbench:write"}), session_id=uid())
+
+    def connect():
+        return db.connect(app_database_url)
+
+    def authorize(conn, ctx, target, op):
+        return target == thread and ((ctx == context and op in (contact, human)) or (ctx == staff and op == "claim"))
+
+    def claims(conn, ctx, event):
+        proof = dict(thread=event.thread, attempt=event.attempt, actor=event.actor, expected_epoch=2,
+                     accepted=ref(tenant, uid()), connected=ref(tenant, uid()), outcome="CLAIMED")
+        return "INBOX", proof["accepted"], proof["connected"], lambda *_: proof
+
+    app = create_application(sessions=StaticSessionResolver({"guest": context, "staff": staff}), environment="MOCK",
+        repository=PostgresWorkbenchRepository(connect, actor_id=actor), connector=OtaDelayedPublicationMock(),
+        threads=ThreadRuntime(connect, authorize, "MOCK", claims=claims),
+        traveler_binding=lambda *_, purpose: grants.get(purpose))
+    path = "/v1/traveler/works/" + work
+
+    def request(key):
+        return _call(app, path + "/human", "guest", method="POST", body={"expected_epoch": 1},
+                     headers={"HTTP_IDEMPOTENCY_KEY": key})
+
+    assert request("first")[0] == 403
+    with full_v1.store_transaction(conn, **scope):
+        grants[human] = grant_for_work(conn, link, binding, work=work, resource=work, purpose=human)
+    status, view = _call(app, path, "guest")
+    assert status == 200
+    if blocked:
+        assert "contact" not in view and request("first")[0] == 403
+        return
+    assert view["contact"] == dict(status="AI_ACTIVE", owner_epoch=1, channel="WEB", available_actions=["human"])
+    assert request("first") == request("first") == (200, dict(work_id=work, status="HUMAN_REQUESTED", owner_epoch=2))
+    assert request("other")[0] == 409
+    assert _call(app, path, "guest")[1]["contact"]["status"] == "HUMAN_REQUESTED"
+    with full_v1.store_transaction(conn, **scope):
+        assert conn.execute("""SELECT payload->>'kind',payload->'actor'->>'id' FROM outbox_event
+            WHERE tenant_id=%s AND aggregate_id=%s AND event_type='Thread.LeaseEvent'""",
+            (tenant, thread)).fetchall() == [("REQUEST", customer["actor_id"])]
+    claim = "/v1/threads/" + thread + "/claim"
+    action = dict(method="POST", body={"expected_epoch": 2}, headers={"HTTP_IDEMPOTENCY_KEY": uid()})
+    assert _call(app, claim, "guest", **action)[0] == 403
+    assert _call(app, claim, "staff", **action)[0] == 200
+    assert _call(app, path, "guest")[1]["contact"]["status"] == "HUMAN_ACTIVE"
+    with full_v1.store_transaction(conn, **scope):
+        full_v1.append_identity(conn, dict(link["identity"], status="REVOKED", revision=2,
+                                          revocation=ref(tenant, uid())), case_id=north["case"])
+    assert request("first")[0] == 403
+
+
+@pytest.mark.parametrize("operation,mismatch", [
+    ("RESCHEDULE", None), ("CANCEL", None), ("RESEND", None),
+    ("RESCHEDULE", "subject"), ("RESCHEDULE", "work"),
+])
+def test_original_order_only_reads_authorized_changes_for_the_same_traveler(
+        conn, scenario, app_database_url, operation, mismatch):
+    actor, north, _ = scenario
+    tenant, order = north["store"], north["order"]
+    read, progress = "traveler:work:read", "traveler:aftercare:read"
+    allowed = set()
+
+    class StoreAftercare(Aftercare):
+        def _transaction(self, conn, tenant_id):
+            return full_v1.store_transaction(conn, tenant_id=tenant_id, actor_id=actor)
+
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        link, binding, customer, work, session, thread = _active_booking(conn, north)
+        work_repository.create_work_context(conn, tenant_id=tenant, context_id=uid(), work_id=work,
+            ref_kind="ORDER", target_id=order, purpose="成交訂單")
+        grants = {p: grant_for_work(conn, link, binding, work=work, resource=order, purpose=p)
+                  for p in (read, progress)}
+        other, service_work = dict(customer, actor_id=uid()), uid()
+        work_repository.create_work(conn, tenant_id=tenant, work_id=service_work, case_id=north["case"],
+            work_type="BOOKING", objective="原訂單售後", completion_contract_version="v1",
+            completion_conditions=[], principal=other if mismatch == "work" else customer)
+        owner, = conn.execute("SELECT current_owner->>'actor_id' FROM case_record WHERE tenant_id=%s AND id=%s",
+                              (tenant, north["case"])).fetchone()
+        source = Source(owner, conn)
+        source.subject = other if mismatch == "subject" else customer
+        source.changes.update(amount=0, available=True, new_slot="later", original_price=1800, new_price=1800,
+            due_at="2020-01-01T00:00:00Z", purpose="SERVICE", channel="direct", content_ref="private-voucher",
+            ticket=dict(issued=True, voucher_ref="private-voucher", allowed=[operation], state="UNUSED",
+                        issuer_evidence="private-issuer"))
+        source.replies = ["TIMEOUT", "SUCCEEDED"]
+        service = StoreAftercare(source, source)
+        source.approved = service.preview(conn, actor=owner, order_id=order, work_id=service_work,
+                                          operation=operation, option="standard")
+
+    context = AuthenticatedContext(tenant, customer, "TRAVELER", frozenset(grants), session_id=session)
+
+    def authorize(tx, ctx, resource, action):
+        return ctx == context and ((action == progress and resource == thread) or
+                                   (action == "AFTERCARE_STATUS" and resource in allowed))
+
+    def connect():
+        return db.connect(app_database_url)
+
+    app = create_application(sessions=StaticSessionResolver(dict(guest=context)), environment="MOCK",
+        repository=PostgresWorkbenchRepository(connect, actor_id=actor), connector=OtaDelayedPublicationMock(),
+        threads=ThreadRuntime(connect, authorize, "MOCK"), traveler_binding=lambda *_, purpose: grants.get(purpose))
+
+    def view():
+        status, data = _call(app, "/v1/traveler/works/" + work, "guest")
+        assert status == 200 and data["order_ref"] == order and "private-" not in str(data)
+        return data["order"]
+
+    result = service.execute(conn, tenant_id=tenant, actor=owner, preview=source.approved["id"])
+    assert result["state"] == "UNKNOWN"
+    assert "aftercare" not in view()
+    allowed.add(result["id"])
+    if mismatch:
+        assert "aftercare" not in view()
+        assert [op for op, _ in source.calls] == ["submit"]
+        return
+    item, = view()["aftercare"]
+    assert item["state"] == "UNKNOWN" and item["next_run_at"] and item["delivery"] is None
+    assert service.reconcile(conn, tenant_id=tenant, action=result["id"])["state"] == "SUCCEEDED"
+    current = view()
+    assert current["aftercare"] == [dict(operation=operation, state="SUCCEEDED", next_run_at=None,
+        delivery="DELIVERED" if operation == "RESEND" else "PENDING")]
+    assert current["status"] == ("CANCELLED" if operation == "CANCEL" else "CONFIRMED")
+    allowed.clear()
+    assert "aftercare" not in view()
+    assert [op for op, _ in source.calls] == ["submit", "lookup"] and len({k for _, k in source.calls}) == 1
+
+
+def test_complaint_grant_rejects_other_resources_cases_and_stores(conn, scenario):
+    from db.repository import case_repository
+
+    actor, north, south = scenario
+    staff = {"actor_kind": "EMPLOYEE", "actor_id": actor}
+    case, another_case, local, foreign, unrelated = north["case"], uid(), uid(), uid(), uid()
+
+    def intake(target, cid):
+        service = Complaints(SimpleNamespace(permits=lambda tx, who, op, resource:
+            who == staff and op == "INTAKE" and resource == target))
+        service.intake(conn, actor=staff, case_id=target, complaint_id=cid,
+                       claim="請協助", category="行程", expectation="查明原因", source="TEXT")
+
+    # 另一店刻意沿用相同案件識別，仍不可授權給本店。
+    for tenant, target, cid in ((south["store"], case, foreign), (north["store"], another_case, unrelated)):
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+            case_repository.create_case(conn, tenant_id=tenant, case_id=target, case_type="BOOKING",
+                                        demand_revision=1, current_owner=staff, next_step={"summary": "核對行程"})
+            intake(target, cid)
+
+    with full_v1.store_transaction(conn, tenant_id=north["store"], actor_id=actor):
+        link, binding, _, work, session, _ = _active_booking(conn, north)
+        intake(case, local)
+        for target in (case, work, north["order"], foreign, unrelated):
+            with pytest.raises(PermissionError, match="resource"):
+                grant_for_work(conn, link, binding, work=work, resource=target, purpose="complaint.read")
+        for purpose in ("BOOK", "traveler:work:read", "complaint.delete"):
+            with pytest.raises(PermissionError, match="resource"):
+                grant_for_work(conn, link, binding, work=work, resource=local, purpose=purpose)
+        grant_for_work(conn, link, binding, work=work, resource=local, purpose="complaint.read")
+        full_v1.append_identity(conn, dict(link["identity"], status="REVOKED", revision=2,
+                                           revocation=ref(north["store"], uid())), case_id=case)
+        with pytest.raises(PermissionError, match="identity link"):
+            grant_for_work(conn, link, binding, work=work, resource=local, purpose="complaint.resolve")
+        assert conn.execute("""SELECT purpose,resource_id::text FROM session_grant
+            WHERE tenant_id=%s AND session_id=%s AND purpose<>'BOOK'""",
+            (north["store"], session)).fetchall() == [("complaint.read", local)]
+
+
+def test_only_the_granted_verified_complaint_can_reopen_on_the_original_order(
+        conn, scenario, app_database_url):
+    actor, north, south = scenario
+    tenant, order, case, complaint = north["store"], north["order"], north["case"], uid()
+    scope = dict(tenant_id=tenant, actor_id=actor)
+    read, detail, reopen = "traveler:work:read", "traveler:complaint:read", "traveler:complaint:reopen"
+    staff = dict(actor_kind="EMPLOYEE", actor_id=actor)
+    service = Complaints(SimpleNamespace(permits=lambda tx, who, purpose, target:
+        who == staff and {"INTAKE": case, "VERIFY": (complaint, order), "RESOLVE": complaint}.get(purpose) == target))
+    with full_v1.store_transaction(conn, **scope):
+        link, binding, customer, work, session, thread = _active_booking(conn, north)
+        work_repository.create_work_context(conn, tenant_id=tenant, context_id=uid(), work_id=work,
+            ref_kind="ORDER", target_id=order, purpose="客訴原單")
+        with pytest.raises(PermissionError, match="resource"):
+            grant_for_work(conn, link, binding, work=work, resource=complaint, purpose=detail)
+        service.intake(conn, actor=staff, case_id=case, complaint_id=complaint,
+            claim="金額有出入", category="扣款", expectation="請核對", source="TEXT")
+        grants = {p: grant_for_work(conn, link, binding, work=work, resource=target, purpose=p)
+                  for p, target in ((read, order), (detail, complaint), (reopen, complaint))}
+
+    def connect():
+        return db.connect(app_database_url)
+
+    context = AuthenticatedContext(tenant, customer, "TRAVELER", frozenset(grants), session_id=session)
+    sessions = StaticSessionResolver(dict(guest=context, other=replace(context, tenant_id=south["store"])))
+
+    def application():
+        return create_application(sessions=sessions, environment="MOCK",
+            repository=PostgresWorkbenchRepository(connect, actor_id=actor), connector=OtaDelayedPublicationMock(),
+            threads=ThreadRuntime(connect, lambda _, ctx, tid, purpose:
+                ctx == context and tid == thread and purpose in {detail, reopen}, "MOCK"),
+            traveler_binding=lambda *_, purpose: grants.get(purpose),
+            complaint_deadline=lambda *_: datetime.fromisoformat(END.replace("Z", "+00:00")))
+
+    app = application()
+    path = "/v1/traveler/works/" + work
+
+    def post(current, body, key="original-reopen"):
+        return _call(current, "/v1/journeys/" + work + "/complain", "guest", method="POST", body=body,
+                     headers={"HTTP_IDEMPOTENCY_KEY": key})
+
+    assert _call(app, path, "other")[0] in {403, 404}
+    assert "complaint" not in _call(app, path, "guest")[1]
+    with full_v1.store_transaction(conn, **scope):
+        service.investigate(conn, actor=staff, complaint_id=complaint, expected_revision=1,
+            order_id=order, merchant_statement="internal", facts=[], evidence="private-proof")
+        service.transition(conn, actor=staff, complaint_id=complaint, operation="RESOLVE",
+            expected_revision=2, resolution_reason="第一筆已核對", unresolved_items=[], customer_responded=True)
+    status, data = _call(app, path, "guest")
+    assert status == 200 and data["order_ref"] == order
+    item = data["complaint"]
+    assert item["status"] == "RESOLVED" and item["available_actions"] == ["reopen"]
+    assert "internal" not in str(data) and "private-proof" not in str(data)
+    body = dict(operation="REOPEN", complaint_id=item["id"], expected_revision=item["revision"],
+                expected_due_at=item["reopen_due_at"], reason="另有扣款", evidence="第二筆明細",
+                unresolved_items=["重複請款"])
+    # 只更改目錄宣告，不能把原單的 grant 變成客訴查閱權，也不能用查閱權重開。
+    original_read = grants[detail]
+    grants[detail] = dict(original_read, identity_grant=grants[read]["identity_grant"])
+    assert "complaint" not in _call(app, path, "guest")[1]
+    assert post(app, body)[0] == 403
+    grants[detail] = original_read
+    original_reopen = grants[reopen]
+    grants[reopen] = dict(original_reopen, identity_grant=grants[detail]["identity_grant"])
+    assert _call(app, path, "guest")[1]["complaint"]["available_actions"] == []
+    assert post(app, body)[0] == 403
+    grants[reopen] = original_reopen
+    assert post(app, dict(body, complaint_id=uid()))[0] == 403
+    receipt = post(app, body)
+    assert receipt == (200, dict(complaint_id=complaint, status="REOPENED", revision=4))
+    assert post(application(), body) == receipt
+    assert post(app, body, "another-key")[0] == 409
+    updated = _call(app, path, "guest")[1]["complaint"]
+    assert updated["status"] == "REOPENED" and updated["previous_resolution"] == "第一筆已核對"
+    assert updated["unresolved_items"] == ["重複請款"] and not updated["available_actions"]
+    with full_v1.store_transaction(conn, **scope):
+        assert conn.execute("""SELECT status,revision,resolution FROM complaint
+            WHERE tenant_id=%s AND id=%s""", (tenant, complaint)).fetchone() == ("REOPENED", 4, None)
+        assert conn.execute("""SELECT sequence,payload->>'evidence' FROM outbox_event
+            WHERE tenant_id=%s AND aggregate_id=%s AND event_type='Complaint.REOPENED'""",
+            (tenant, complaint)).fetchall() == [(4, "第二筆明細")]

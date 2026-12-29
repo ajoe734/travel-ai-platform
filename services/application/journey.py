@@ -2,7 +2,7 @@
 import json
 from uuid import UUID
 
-from db.repository import billing_repository, ops_repository, voice_repository
+from db.repository import billing_repository, ops_repository, remedy_repository, voice_repository
 from services.authorization.temporal import is_at_or_before
 from services.insights.workflow import review_improvement_effect
 from connectors.idempotency import request_hash
@@ -123,6 +123,16 @@ def trace(conn, tenant, work_id):
         proposal["effect"] = review_improvement_effect(
             conn, tenant_id=tenant, proposal_id=proposal["id"], revision=proposal["revision"],
             now=conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat())
+    refunds = rows("""SELECT r.id,r.payment_id,r.state,r.currency,r.amount_minor_units,
+                      n.state AS notification,n.evidence AS notification_evidence
+                      FROM refund r JOIN payment p ON (p.tenant_id,p.id)=(r.tenant_id,r.payment_id)
+                      JOIN order_record o ON (o.tenant_id,o.id)=(p.tenant_id,p.order_id)
+                      LEFT JOIN remedy_notification n ON (n.tenant_id,n.remedy_action_id)=(r.tenant_id,r.remedy_action_id)
+                        AND r.id=r.remedy_action_id AND n.business_key='result:'||r.remedy_action_id::text
+                      WHERE o.tenant_id=%(tenant)s AND o.case_id=%(case)s ORDER BY r.id""")
+    for refund in refunds:
+        refund["notification"] = remedy_repository.result_notification_state(
+            refund["notification"], refund.pop("notification_evidence"))
     view = dict(
         supply_label="部分確認" if partial else ("全部確認" if confirmed else "未確認") if segments else None,
         impacts={s["id"]: "尚未確認，須查核銜接與取消條件" for s in segments if s["status"] != "CONFIRMED"},
@@ -142,12 +152,7 @@ def trace(conn, tenant, work_id):
         payments=rows("""SELECT p.id,p.order_id,p.currency,p.captured_amount_minor_units,p.refunded_amount_minor_units
                          FROM payment p JOIN order_record o ON (o.tenant_id,o.id)=(p.tenant_id,p.order_id)
                          WHERE o.tenant_id=%(tenant)s AND o.case_id=%(case)s ORDER BY p.id"""),
-        refunds=rows("""SELECT r.id,r.payment_id,r.state,r.currency,r.amount_minor_units,
-                        n.state AS notification FROM refund r LEFT JOIN remedy_notification n
-                        ON (n.tenant_id,n.remedy_action_id)=(r.tenant_id,r.id) AND n.business_key='result:'||r.id::text
-                        JOIN payment p ON (p.tenant_id,p.id)=(r.tenant_id,r.payment_id)
-                        JOIN order_record o ON (o.tenant_id,o.id)=(p.tenant_id,p.order_id)
-                        WHERE o.tenant_id=%(tenant)s AND o.case_id=%(case)s ORDER BY r.id"""),
+        refunds=refunds,
         settlements=rows("""SELECT s.id,s.order_id,s.refund_id,s.entry_kind,s.amount_minor_units,s.currency
                             FROM settlement_entry s JOIN order_record o ON (o.tenant_id,o.id)=(s.tenant_id,s.order_id)
                             WHERE o.tenant_id=%(tenant)s AND o.case_id=%(case)s ORDER BY s.id"""),

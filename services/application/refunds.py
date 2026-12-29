@@ -5,6 +5,8 @@ from typing import Any
 from datetime import datetime, timezone
 from uuid import UUID, uuid4, uuid5
 
+from jsonschema import ValidationError
+
 from db.repository import approval_repository, full_v1
 from db.repository.errors import (
     IdempotencyConflict,
@@ -13,11 +15,12 @@ from db.repository.errors import (
     VersionConflict,
 )
 from services.aftercare.decision import apply_policy
-from services.aftercare.service import Aftercare, budget, clock, operation_key
+from services.aftercare.service import Aftercare, budget, clock, exception_approval, operation_key
 from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository, ref
-from services.authorization.temporal import is_at_or_before
+from services.authorization.temporal import is_at_or_before, parse_timestamp
+from services.conversations import text
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 from . import decisions
 from .http import AuthenticatedContext, InvalidApplicationRequest, _HttpError, check_traveler_binding, require_store_session
@@ -124,15 +127,10 @@ def approved(conn, tenant, source, preview_id, plan, digest):
     """店長對這份試算的同意仍有效。決策已不屬於這份試算、撤回、過期或店長權限已收回都不算。"""
     d = PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=source).get_decision_latest(
         tenant, preview_id)
-    if not d:
+    if not d or d.get("selected_option_id") != "APPROVE_EXCEPTION" or not bound(d, plan, digest):
         return False
-    row = conn.execute("""SELECT id::text,approved_by,verified_actor_ref,clock_timestamp() FROM approval_record
-        WHERE tenant_id=%s AND decision_id=%s AND reviewed_revision=%s""",
-        (tenant, preview_id, d["revision"])).fetchone()
-    return bool(row and d.get("selected_option_id") == "APPROVE_EXCEPTION" and bound(d, plan, digest)
-                and source.permits(conn, row[1], "retain_approval", (row[2], preview_id, plan["source"]["item"]))
-                and approval_repository.approval_is_effective(
-                    conn, tenant_id=tenant, approval_id=row[0], now=row[3].isoformat()))
+    return exception_approval(conn, source, tenant, preview_id, d["revision"], plan, digest,
+                              clock(conn).isoformat()) is not None
 
 
 def unchanged(conn, source, plan, digest):
@@ -143,6 +141,28 @@ def unchanged(conn, source, plan, digest):
             plan["operation"], plan["option"], order["complaint_id"], order["payment"]["id"])
         return payload_hash(apply_policy(current, budget(conn, current))) == digest
     except (ValueError, PermissionError):
+        return False
+
+
+def _consent_target(tenant, preview, plan, digest):
+    order, terms = plan["order"], plan["source"]
+    return dict(tenant_id=tenant, case_id=ref(tenant, order["case_id"]), subject=terms["subject"],
+                target_type="RemedyPreview", target_id=preview, target_revision=order["revision"],
+                target_hash=digest, purpose="REFUND", expires_at=terms["expires_at"],
+                method="TEXT_CONFIRMATION", response="EXPLICIT_ACCEPT")
+
+
+def _matches_consent(proof, tenant, preview, plan, digest):
+    """同一份原單確認供查閱、確認重播及首次派送使用。原路查核不依賴這份收據。"""
+    if (not isinstance(proof, dict) or "binding_hash" not in proof
+            or type(proof.get("target_revision")) is not int
+            or any(not isinstance(proof.get(k), str) or not proof[k].strip()
+                   for k in ("evidence_ref", "confirmation_nonce_id", "issued_at", "expires_at"))
+            or any(proof.get(k) != v for k, v in _consent_target(tenant, preview, plan, digest).items())):
+        return False
+    try:
+        return parse_timestamp(proof["issued_at"]) < parse_timestamp(proof["expires_at"])
+    except (ValueError, OverflowError):
         return False
 
 
@@ -243,16 +263,29 @@ class _Review:
         repo = PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=source)
         saved = repo.get_idempotency(tenant, actor, operation, preview_id)
         binding = dict(id=preview_id, revision=order["revision"], payload_hash=digest)
-        if saved and step == "confirm" and saved["request_hash"] == payload_hash([body, nonce, key]):
-            return dict(preview_id=preview_id, status="ACCEPTED")
-        if saved or clock(conn) >= datetime.fromisoformat(terms["expires_at"]):
+        if saved:
+            proof = saved.get("result_ref")
+            if (not _matches_consent(proof, tenant, preview_id, plan, digest)
+                    or proof["binding_hash"] != self.link_hash):
+                raise PermissionError
+            if step == "confirm" and saved["request_hash"] == payload_hash([body, nonce, key]):
+                if proof["confirmation_nonce_id"] != nonce:
+                    raise PermissionError
+                return dict(preview_id=preview_id, status="ACCEPTED")
+        if (saved and step != "summary") or clock(conn) >= datetime.fromisoformat(terms["expires_at"]):
             raise VersionConflictError("試算已失效或已同意")
         if plan["decision"] and not approved(conn, tenant, source, preview_id, plan, digest):
             raise VersionConflictError("仍待商家決定")
-        if step == "challenge" and not body:
-            return dict(**binding, expires_at=terms["expires_at"], order_id=order["order_id"],
-                        amount=terms["amount"], currency=order["currency"],
-                        nonce=repo.issue_nonce(tenant, preview_id, order["revision"], self.traveler_challenge))
+        if not unchanged(conn, source, plan, digest) or clock(conn) >= datetime.fromisoformat(terms["expires_at"]):
+            raise VersionConflictError("訂單、原付款或政策已變更，須重新試算")
+        if step in {"summary", "challenge"} and not body:
+            result = dict(**binding, expires_at=terms["expires_at"], order_id=order["order_id"],
+                          amount=terms["amount"], fee=terms["fee"], currency=order["currency"],
+                          currency_scale_ref=order["scale"], route="original",
+                          consent_status="ACCEPTED" if saved else "PENDING")
+            if step == "challenge":
+                result["nonce"] = repo.issue_nonce(tenant, preview_id, order["revision"], self.traveler_challenge)
+            return result
         if (step != "confirm" or not nonce or not key.strip() or len(key) > 128
                 or type(body.get("revision")) is not int or body != dict(binding, option="accept")):
             raise InvalidApplicationRequest("缺少完整確認")
@@ -260,11 +293,8 @@ class _Review:
         now = clock(conn)
         if now >= datetime.fromisoformat(terms["expires_at"]):
             raise VersionConflictError("試算已失效")
-        proof = dict(tenant_id=tenant, case_id=ref(tenant, order["case_id"]), subject=terms["subject"],
-            target_type="RemedyPreview", target_id=preview_id, target_revision=order["revision"],
-            target_hash=digest, purpose="REFUND", confirmation_nonce_id=nonce, evidence_ref=str(uuid4()),
-            issued_at=now.isoformat(), expires_at=terms["expires_at"], method="TEXT_CONFIRMATION",
-            response="EXPLICIT_ACCEPT", binding_hash=self.link_hash)
+        proof = dict(_consent_target(tenant, preview_id, plan, digest), confirmation_nonce_id=nonce,
+                     evidence_ref=str(uuid4()), issued_at=now.isoformat(), binding_hash=self.link_hash)
         repo.put_idempotency(tenant, actor, operation, preview_id, payload_hash([body, nonce, key]), proof)
         return dict(preview_id=preview_id, status="ACCEPTED")
 
@@ -368,12 +398,27 @@ class Refunds:
             return None
         if lookup:
             return None  # 已送出的操作只讀回原收款方結果，無須重新取得退款同意。
+        if not conn.execute("""SELECT 1 FROM order_record
+            WHERE tenant_id=%s AND case_id=%s AND id=%s AND revision=%s AND payment_status='CAPTURED'
+            AND payment_collector_account=%s AND payment_external_transaction_id=%s
+            AND payment_captured_amount_minor_units=%s AND payment_captured_currency=%s
+            AND total_currency_scale_ref=%s""",
+            (context.tenant_id, order["case_id"], order["order_id"], order["revision"], payment["collector"],
+             payment["transaction"], str(payment["captured"]), order["currency"], order["scale"])).fetchone():
+            raise PermissionError
         link = self.binding(conn, context, order["work_id"])
         thread, session = check_traveler_binding(
             conn, context, link, route.environment, work=order["work_id"], case=order["case_id"],
             principal=source["subject"], resource=order["order_id"], purposes={"REFUND"})
-        if not conn.execute("""SELECT 1 FROM channel_session WHERE tenant_id=%s AND thread_id=%s
-            AND id=%s AND status='ACTIVE' AND voice_id IS NULL""", (context.tenant_id, thread, session)).fetchone():
+        # channel_session 不可變，必須連同渠道外部關單事件讀取。已送出的查核不經過此授權。
+        try:
+            history = text.load_text_thread_state(conn, thread_id=thread)
+        except (ValueError, ValidationError) as exc:
+            raise PermissionError from exc
+        if not (any(room["conversation"] == link["conversation"] and room["channel_type"] in {"WEB", "LINE", "EMAIL"}
+                    for room in history["conversations"])
+                and any(s["session"]["id"] == session and s["status"] == "ACTIVE"
+                        and s["conversation"] == link["conversation"] for s in history["sessions"])):
             raise PermissionError
         self.threads.require_canary(conn, context, thread, session_id=session, case_id=order["case_id"])
         return payload_hash(link)
@@ -425,6 +470,40 @@ class Refunds:
             return _save(conn, binding, digest, dict(preview_id=result["id"], status=status,
                          amount=plan["source"]["amount"], currency=plan["order"]["currency"]))
 
+    def _review(self, conn, context, preview_id, plan, digest, step):
+        if payload_hash(plan) != digest:
+            raise VersionConflictError("試算內容已變更")
+        order = plan["order"]
+        self.authorize(conn, context, order["work_id"], step)
+        route = self._route(conn, context, order["work_id"], order["order_id"], order["payment"]["id"], step)
+        link_hash = self._check(conn, context, route, plan)
+        source = ReviewedContent(self.store) if self.store and context.subject_kind != "TRAVELER" else route.authority
+        return route, _Review(self, conn, context, preview_id, source, plan, digest, link_hash)
+
+    def for_order(self, conn, context, work, order_id):
+        """只讀同案原單唯一候選，沿用確認時的授權和現況重算，不簽發 nonce。"""
+        if self.store or context.subject_kind != "TRAVELER" or work["principal"] != context.actor:
+            return None
+        rows = conn.execute("SELECT p.id::text,p.preview_payload,p.payload_hash " + _PREVIEW + """
+            AND p.case_id=%s AND p.order_id=%s AND p.expires_at>clock_timestamp()
+            AND p.preview_payload#>>'{source,subject,actor_id}'=%s
+            AND NOT EXISTS (SELECT FROM remedy_action a WHERE (a.tenant_id,a.preview_id)=(p.tenant_id,p.id))
+            LIMIT 2""", (context.tenant_id, self.operation, work["case_id"], order_id, context.actor["actor_id"])).fetchall()
+        if len(rows) != 1:
+            return None
+        preview_id, plan, digest = rows[0]
+        if plan["order"]["order_id"] != order_id or plan["order"]["case_id"] != work["case_id"]:
+            return None
+        try:
+            _, review = self._review(conn, context, preview_id, plan, digest, "challenge")
+            return review.traveler("summary", {}, None, "")
+        except (PermissionError, VersionConflictError):
+            return None
+        except _HttpError as exc:
+            if exc.status != 422:
+                raise
+            return None
+
     def __call__(self, context, preview_id, step, body, nonce, key):
         if step not in {"challenge", "confirm", "decide"}:
             raise InvalidApplicationRequest("未知的退款動作")
@@ -439,19 +518,12 @@ class Refunds:
             if not row:
                 raise WorkNotFoundError("無此試算")
             plan, digest = row
-            if payload_hash(plan) != digest:
-                raise VersionConflictError("試算內容已變更")
-            order = plan["order"]
-            self.authorize(conn, context, order["work_id"], step)
-            route = self._route(conn, context, order["work_id"], order["order_id"], order["payment"]["id"], step)
-            link_hash = self._check(conn, context, route, plan)
+            route, review = self._review(conn, context, preview_id, plan, digest, step)
             customer = context.subject_kind == "TRAVELER"
-            source = ReviewedContent(self.store) if self.store and not customer else route.authority
-            review = _Review(self, conn, context, preview_id, source, plan, digest, link_hash)
             result = (review.traveler if customer else review.merchant)(step, body, nonce, key)
             # 可能剛等候訂單或決策鎖。復核登入與資源授權，失效會連同 nonce 一起回滾。
-            self.authorize(conn, context, order["work_id"], step)
-            if self._check(conn, context, route, plan) != link_hash:
+            self.authorize(conn, context, plan["order"]["work_id"], step)
+            if self._check(conn, context, route, plan) != review.link_hash:
                 raise PermissionError
             return result
 
@@ -527,8 +599,10 @@ class _Dispatch(Aftercare):
         self.provider = self.route.provider
 
     def _claim(self, conn, actor, preview):
-        self._prepare(conn, "dispatch")
         digest = payload_hash(self.plan)
+        if not _matches_consent(self.proof, self.context.tenant_id, preview, self.plan, digest):
+            raise _Withdrawn
+        self._prepare(conn, "dispatch")
         if self.plan["decision"] and not approved(conn, self.context.tenant_id, self.route.authority,
                                                    preview, self.plan, digest):
             raise _Withdrawn
@@ -559,10 +633,12 @@ class _Dispatch(Aftercare):
         return self.route.authority.current(conn, actor, order, operation, option)
 
     def consent_ref(self, conn, actor, digest):
-        if actor != self.plan["actor"] or self.proof["target_hash"] != digest:
+        if (actor != self.plan["actor"] or not isinstance(self.proof, dict)
+                or self.proof.get("target_hash") != digest or not self.proof.get("evidence_ref")):
             raise PermissionError
         return self.proof["evidence_ref"]
 
     def confirmation(self, tenant, evidence_ref):
-        if tenant == self.context.tenant_id and evidence_ref == self.proof["evidence_ref"]:
+        if (isinstance(self.proof, dict) and tenant == self.context.tenant_id == self.proof.get("tenant_id")
+                and evidence_ref and evidence_ref == self.proof.get("evidence_ref")):
             return self.proof
