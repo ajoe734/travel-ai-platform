@@ -5257,6 +5257,10 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
                 self.assertIn("PR 543 timed out", msg)
 
 
+# 案例會替換目標版本查詢。需要真實 git 行為時改回這個正式函式。
+INTEGRATION_TIP = getattr(github_bus, "_integration_tip", None)
+
+
 class MergeReadinessTests(unittest.TestCase):
     """以 #607 / #605 的實際回應形狀重現。只替換 gh 回應與看板寫入，觀測、門檻和送出都走正式函式。"""
 
@@ -5356,8 +5360,8 @@ class MergeReadinessTests(unittest.TestCase):
                 raise self.facts_error
             data = {"data": {"repository": {"autoMergeAllowed": self.allowed, "pullRequest": {
                 **{key: self.pr[key] for key in ("headRefOid", "baseRefName", "mergeStateStatus")},
-                "reviewDecision": self.pr["reviewDecision"] or None, **self.facts,
-                "baseRef": {"branchProtectionRule": self.protection, "rules": {"nodes": self.rules}},
+                "reviewDecision": self.pr["reviewDecision"] or None,
+                "baseRef": {"branchProtectionRule": self.protection, "rules": {"nodes": self.rules}}, **self.facts,
             }}}}
         elif args[0] == "api" and "/actions/runs?" in args[1]:
             if self.runs_error:
@@ -5543,6 +5547,113 @@ class MergeReadinessTests(unittest.TestCase):
                     self.tick()
                     self.tip.return_value, self.facts_error = "95578385", None
                 self.assertEqual(len(self.merges), sent)
+
+    def test_missing_check_evidence_keeps_the_record_until_a_real_change(self) -> None:
+        checks, runs = list(self.checks), list(self.runs)
+        no_result = [{**check, "conclusion": None} for check in checks]
+        for message, sent in ((self.NOT_ALLOWED, 1), ("timeout", 3)):
+            for name, partial, reason in (
+                ("empty", [], "missing_required_jobs"), ("null", None, "missing_required_jobs"),
+                ("some jobs missing", checks[:2], "missing_required_jobs"), ("conclusions missing", no_result, None),
+            ):
+                with self.subTest(message=message, evidence=name):
+                    self.merges.clear()
+                    self.checks, self.runs = list(checks), list(runs)
+                    self.bus_state, self.merge = {"tasks": {}}, self.refuse(message)
+                    for _ in range(5):
+                        self.tick()
+                        before = len(self.merges)
+                        self.checks = partial
+                        self.tick()
+                        self.assertEqual(len(self.merges), before)
+                        self.assertFalse(self.entry()["full_ci_gate"]["satisfied"])
+                        if reason:
+                            self.assertEqual(self.entry()["full_ci_gate"]["reason"], reason)
+                        self.checks = list(checks)
+                    self.tick()
+                    self.assertEqual(len(self.merges), sent)
+
+                    # 證據暫缺之後出現的新執行，仍是確認的改變。
+                    self.checks = []
+                    self.tick()
+                    self.checks = list(checks)
+                    self.add_run(52490000000, "pr-full", "09:00:00", "success", *self.FULL_JOBS)
+                    self.tick()
+                    self.assertEqual(len(self.merges), sent + 1)
+
+    def test_changed_result_of_a_recorded_check_is_rechecked(self) -> None:
+        self.merge = self.refuse(self.NOT_ALLOWED)
+        self.tick(2)
+        self.assertEqual(len(self.merges), 1)
+        self.checks[-1]["conclusion"] = "FAILURE"
+        self.tick(2)
+        self.assertEqual(len(self.merges), 1)
+        self.checks[-1]["conclusion"] = "SUCCESS"
+        self.tick(2)
+        self.assertEqual((len(self.merges), self.integrates.call_count), (2, 2))
+
+    def test_retry_with_partial_evidence_keeps_the_earlier_known_conditions(self) -> None:
+        checks = list(self.checks)
+        self.merge = self.refuse("timeout")
+        self.tick()
+        # 快速檢查的結果與目標版本暫時查不到時仍會重試，但不能拿殘缺的觀測覆蓋原條件。
+        self.checks, self.tip.return_value = checks[1:], ""
+        self.tick()
+        self.checks, self.tip.return_value = checks, "95578385"
+        self.tick(3)
+        self.assertEqual(len(self.merges), 3)
+
+        self.bus_state = {"tasks": {}}
+        self.merges.clear()
+        self.tick()
+        self.tip.return_value = ""
+        self.tick(3)
+        self.assertEqual(len(self.merges), 3)
+        self.tip.return_value = "7ed8f597"
+        self.tick()
+        self.assertEqual(len(self.merges), 4)
+
+    def test_unresolvable_base_ref_does_not_erase_a_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                               cwd=tmp, check=True, capture_output=True)
+
+            self.config["paths"] = {"status_file": str(Path(tmp) / "ai-status.json")}
+            self.tip.side_effect = INTEGRATION_TIP
+            git("init", "-q")
+            git("commit", "--allow-empty", "--no-verify", "-qm", "first")
+            for message, sent in ((self.NOT_ALLOWED, 1), ("timeout", 3)):
+                with self.subTest(message=message):
+                    self.merges.clear()
+                    self.bus_state, self.merge = {"tasks": {}}, self.refuse(message)
+                    for _ in range(5):
+                        git("update-ref", "refs/remotes/origin/dev", "HEAD")
+                        self.tick()
+                        git("update-ref", "-d", "refs/remotes/origin/dev")
+                        self.tick()
+                    self.assertEqual(len(self.merges), sent)
+                    git("commit", "--allow-empty", "--no-verify", "-qm", "advance")
+                    git("update-ref", "refs/remotes/origin/dev", "HEAD")
+                    self.tick()
+                    self.assertEqual(len(self.merges), sent + 1)
+
+    def test_incomplete_rule_response_is_not_a_rule_change(self) -> None:
+        self.merge = self.refuse(self.NOT_ALLOWED)
+        self.tick(2)
+        for base_ref in (None, {}, {"branchProtectionRule": self.protection, "rules": None},
+                         {"branchProtectionRule": self.protection, "rules": {"nodes": [None]}},
+                         {"rules": {"nodes": []}}):
+            with self.subTest(base_ref=base_ref):
+                self.facts = {"baseRef": base_ref}
+                self.tick()
+                self.facts = {}
+                self.tick()
+                self.assertEqual(len(self.merges), 1)
+        # 查得完整回應且確實沒有保護規則，才算改變。
+        self.protection = None
+        self.tick(2)
+        self.assertEqual(len(self.merges), 2)
 
     def test_merge_state_that_is_not_known_waits_until_it_is_clean(self) -> None:
         def unset() -> None:
@@ -5743,3 +5854,8 @@ class IntegrationTipTests(unittest.TestCase):
                 git("commit", "--allow-empty", "--no-verify", "-qm", message)
                 git("update-ref", "refs/remotes/origin/dev", "HEAD")
                 self.assertEqual(github_bus._integration_tip(config), git("rev-parse", "HEAD"))
+            git("update-ref", "-d", "refs/remotes/origin/dev")
+            self.assertEqual(github_bus._integration_tip(config), "")
+            tree = git("rev-parse", "HEAD^{tree}")
+            git("update-ref", "refs/remotes/origin/dev", tree)
+            self.assertEqual(github_bus._integration_tip(config), "")

@@ -3508,8 +3508,15 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
     pull = repository.get("pullRequest") if isinstance(repository, dict) else None
     if not isinstance(pull, dict) or not isinstance(repository.get("autoMergeAllowed"), bool):
         raise GitHubBusError(f"GitHub did not return merge requirements for PR #{number}")
-    base_ref = pull.get("baseRef") or {}
-    protection = base_ref.get("branchProtectionRule") or {}
+    base_ref = pull.get("baseRef")
+    ruleset = (base_ref.get("rules") or {}).get("nodes") if isinstance(base_ref, dict) else None
+    # 沒有保護規則時 GitHub 明確回 null 與空清單。缺欄或殘缺的回應不能當成規則已移除。
+    if (
+        not isinstance(ruleset, list) or not all(isinstance(rule, dict) for rule in ruleset)
+        or "branchProtectionRule" not in base_ref
+    ):
+        raise GitHubBusError(f"GitHub returned incomplete branch rules for PR #{number}")
+    protection = base_ref["branchProtectionRule"] or {}
     contexts = list(protection.get("requiredStatusCheckContexts") or [])
     rules = [
         label for field, label in (
@@ -3519,7 +3526,6 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
             ("lockBranch", "locked branch"),
         ) if protection.get(field)
     ]
-    ruleset = (base_ref.get("rules") or {}).get("nodes") or []
     for rule in ruleset:
         if rule.get("type") == "REQUIRED_STATUS_CHECKS":
             contexts.extend(
@@ -3631,11 +3637,35 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
 
 
 def _integration_tip(config: dict[str, Any], integration_ref: str = "origin/dev") -> str:
-    """合併前檢查所用的目標版本。PR 的 baseRefOid 不隨目標分支前進，不能代替。"""
+    """合併前檢查所用的目標版本，查不到有效 commit 時為空字串。PR 的 baseRefOid 不隨目標分支前進，不能代替。"""
     try:
-        return _git(config_path(config, "status_file").parent, "rev-parse", integration_ref).stdout.strip()
+        found = _git(
+            config_path(config, "status_file").parent,
+            "rev-parse", "--verify", "--quiet", "--end-of-options", f"{integration_ref}^{{commit}}",
+        )
     except (KeyError, OSError, subprocess.SubprocessError):
         return ""
+    # 解析失敗時 stdout 可能仍有內容，須以退出碼為準。
+    return found.stdout.strip() if found.returncode == 0 else ""
+
+
+_CHECK_FIELDS = ("workflowName", "name", "context", "status", "conclusion", "state", "startedAt", "detailsUrl")
+
+
+def _known_checks(rollup: Any) -> list[dict[str, Any]] | None:
+    """各項檢查已查得的欄位。清單空白代表這輪沒有檢查證據，與查不到相同。"""
+    checks = [
+        {key: check[key] for key in _CHECK_FIELDS if check.get(key)}
+        for check in (rollup if isinstance(rollup, list) else []) if isinstance(check, dict)
+    ]
+    return [check for check in checks if check] or None
+
+
+def _condition_changed(key: str, recorded: Any, current: Any) -> bool:
+    if key != "checks":
+        return recorded != current
+    # 只少了項目或欄位是證據不全。出現未記錄過的執行或結果才是改變。
+    return any(not any(check.items() <= known.items() for known in recorded) for check in current)
 
 
 def _merge_conditions(
@@ -3643,7 +3673,6 @@ def _merge_conditions(
 ) -> dict[str, Any]:
     """影響合併結果的條件。None 代表這輪沒有查得，不算改變。"""
     merge_state = str(observation.get("mergeStateStatus") or "").upper()
-    checks = observation.get("statusCheckRollup")
     return {
         "pr": number,
         "head": observation.get("headRefOid") or None,
@@ -3653,12 +3682,7 @@ def _merge_conditions(
         "merge_state": merge_state if merge_state not in {"", "UNKNOWN"} else None,
         "draft": observation.get("isDraft"),
         "review_decision": observation.get("reviewDecision"),
-        "checks": _digest(sorted(
-            json.dumps([check.get(key) for key in (
-                "workflowName", "name", "context", "status", "conclusion", "state", "startedAt", "detailsUrl",
-            )])
-            for check in checks if isinstance(check, dict)
-        )) if isinstance(checks, list) else None,
+        "checks": _known_checks(observation.get("statusCheckRollup")),
         "eligibility": eligibility,
     }
 
@@ -3675,7 +3699,7 @@ def _comparable_attempt(entry: dict[str, Any], current: dict[str, Any]) -> dict[
         if recorded.get(key) is None:
             # 送出時沒查到的條件，以首次查得的值為準。
             recorded[key] = value
-        elif recorded[key] != value:
+        elif _condition_changed(key, recorded[key], value):
             entry.pop("auto_merge_attempt")
             return {}
     return attempt
@@ -3847,7 +3871,8 @@ def request_candidate_auto_merge(
         entry.pop("auto_merge_deferred_key", None)
         attempt = {
             "candidate_sha": candidate_sha,
-            "conditions": conditions,
+            # 重試時沿用已確認相同的條件，不以這輪可能不全的觀測覆寫。
+            "conditions": previous["conditions"] if previous else conditions,
             "attempts": previous["attempts"] + 1 if previous else 1,
             "attempted_at": utc_now(),
         }
@@ -3861,8 +3886,8 @@ def request_candidate_auto_merge(
                 "reason": reason or "merge_receipt_unknown",
                 "detail": trim_text(str(exc), 600),
             }
-            if eligibility is None:
-                conditions["eligibility"] = _merge_eligibility(repo, number, observation.get("baseRefName"))
+            if attempt["conditions"]["eligibility"] is None:
+                attempt["conditions"]["eligibility"] = _merge_eligibility(repo, number, observation.get("baseRefName"))
             _defer_auto_merge(
                 config, entry, task, number, reason or "merge_receipt_unknown", str(exc),
                 attempts=attempt["attempts"],
