@@ -372,6 +372,9 @@ PR head `84c902347acb1b5ec12e9557e8f6152a09b49bd7`，實際檢出 `7c4c4cd6ea612
 兩組各 1,128 和 2,007 項通過。[合成瀏覽器](https://github.com/ajoe734/travel-ai-platform/actions/runs/52421244146/job/162157492315)
 57 通過、6 失敗、0 略過。在切店後輸入「山海」，Tab 從目標經狀態和類型走到更新日期，
 Chromium 與 WebKit 的 320、390、1280 px 均在 `work-date` 外框失敗，後續未收到搜尋請求。
+同次 [Application 與 PostgreSQL 瀏覽器](https://github.com/ajoe734/travel-ai-platform/actions/runs/52421244146/job/162157492753)
+102/102 通過，0 不穩定、0 略過。三個引擎各自通過 SHAPE-01、FLOW-01 及 TOUCH-ENV。
+前者核對合成與正式回應，後兩者覆蓋上列搜尋、工作詳情、原對話、通知和返回焦點的新增步驟。
 
 `2aa7058d283460b1b8ffc3a1631a5356fb365a11` 在原生日期欄位用 `:focus-within` 涵蓋內部焦點。
 `switchStoreReflowed` 明確要求 Tab 抵達日期欄位及搜尋按鈕。日期每一站皆驗焦點、3 px 實線、
