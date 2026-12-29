@@ -2268,3 +2268,22 @@ test('交還查核不能把另一租約的 AI_ACTIVE 當成原交還，原識別
   assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
   assert.equal(calls(returnPath).length, 1);
 });
+
+test('重登後連按交還，只查一次接手證據並完成原工作交還', async () => {
+  const { x, ui, srv, ownership, calls, send, login, open, applied } = await leaseDesk('take-over');
+  await send();
+  applied();
+  await x.click('logout');
+  await login();
+  await open('release');
+  srv.addRoute(returnPath, () => {
+    Object.assign(ownership, { state: 'AI_ACTIVE', owner: { id: 'ai' }, owner_epoch: 6, handoff_attempt: null });
+    return json({ owner_epoch: 6 });
+  });
+  x.input('return-summary', '核對後交還');
+  await Promise.all([x.click('release'), x.click('release')]);
+  assert.equal(calls(releasePath).length, 1);
+  assert.equal(calls(takeoverEvidence).length, 1);
+  assert.deepEqual(calls(returnPath).map(r => r.body.ai_proposal), [{ summary: '核對後交還', unresolved: [] }]);
+  assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+});
