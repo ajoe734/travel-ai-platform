@@ -4,11 +4,13 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import re
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from psycopg.errors import InsufficientPrivilege
 
 from connectors.messaging.text import VerifiedTextAttachment
 from db.repository import conversation_repository, outbox_inbox_repository, work_repository
@@ -744,6 +746,7 @@ def test_establish_verified_link_replays_existing_grant_and_rejects_misuse(monke
         fake = Mock()
 
         def sql(query, params=()):
+            _assert_no_append_only_row_lock(query)
             res = Mock()
             if "pg_advisory_xact_lock" in query:
                 pass
@@ -797,3 +800,163 @@ def test_establish_verified_link_replays_existing_grant_and_rejects_misuse(monke
     with pytest.raises(traveler_mod._VerifyRejected) as exc_mis:
         traveler_mod.establish_verified_link(make_conn(mismatch_row, rows), **kwargs)
     assert exc_mis.value.status == "MISMATCH"
+
+
+_APPEND_ONLY_IDENTITY_TABLES = re.compile(r"\b(session_grant|identity_link)\b", re.IGNORECASE)
+_ROW_LOCK_CLAUSE = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b", re.IGNORECASE)
+
+
+def _assert_no_append_only_row_lock(query: str) -> None:
+    """模擬 0015_conversation_thread.up.sql：app_role 對 append-only 表僅有 SELECT, INSERT，不可加行鎖。"""
+    table = _APPEND_ONLY_IDENTITY_TABLES.search(query)
+    if table and _ROW_LOCK_CLAUSE.search(query):
+        raise InsufficientPrivilege(f"permission denied for table {table.group(1)}")
+
+
+def test_establish_verified_link_first_create_and_wsgi_verify_forbid_append_only_row_locks(chat, monkeypatch):
+    # F12 回歸：依 0015 DDL，session_grant／identity_link 無 UPDATE 權限，首次建立與重送均不得加 FOR SHARE/UPDATE。
+    monkeypatch.setattr(ownership, "database_now", lambda _: NOW)
+    link_id = ref(71)["id"]
+    proof_id = ref(8)["id"]
+    order_id = ref(9)["id"]
+    ch_ident_id = ref(5)["id"]
+    subject_id = ref(4)["id"]
+    c_contact = traveler_mod.derived_grant_challenge_id(TENANT, CHALLENGE_ID, CONTACT_READ)
+    now_dt = datetime.fromisoformat(NOW.replace("Z", "+00:00"))
+    end_dt = datetime.fromisoformat(END.replace("Z", "+00:00"))
+    challenge = dict(
+        schema_version="1.1", tenant_id=TENANT, challenge=ref(55) | {"id": CHALLENGE_ID},
+        conversation=ref(3), channel_identity=ref(5), subject=ref(4), method="OTP",
+        issued_at=NOW, verified_at=NOW, expires_at=END, evidence_ref=ref(8),
+    )
+
+    # 1. 直接呼叫 establish_verified_link 首次建立路徑（existing_row=None）
+    direct_appends = []
+    direct_issues = []
+    monkeypatch.setattr(ownership, "locked_lease", lambda c, tid, **kw: None)
+    monkeypatch.setattr(
+        traveler_mod, "append_verified_identity",
+        lambda c, *, tenant_id, case_id, ids: direct_appends.append((tenant_id, case_id, ids.link_id, ids.proof_id)),
+    )
+    monkeypatch.setattr(
+        traveler_mod.thread_scope, "issue_grant",
+        lambda c, link, *, session_id: direct_issues.append(
+            (link["purpose"], link["challenge"]["challenge"]["id"], session_id),
+        ),
+    )
+
+    direct_conn = Mock()
+
+    def direct_sql(query, params=()):
+        _assert_no_append_only_row_lock(query)
+        res = Mock()
+        if "pg_advisory_xact_lock" in query:
+            pass
+        elif "FROM session_grant g" in query:
+            res.fetchone.return_value = None
+        elif "FROM identity_link" in query:
+            res.fetchone.return_value = (1, "VERIFIED", proof_id)
+        elif "FROM case_record c JOIN work w" in query:
+            res.fetchone.return_value = (2, 1, 1, 3)
+        elif "SELECT count(*) FROM conversation_event" in query:
+            res.fetchone.return_value = (1,)
+        else:
+            pytest.fail(f"unexpected SQL: {query}")
+        return res
+
+    direct_conn.execute.side_effect = direct_sql
+    primary, issued = traveler_mod.establish_verified_link(
+        direct_conn,
+        tenant_id=TENANT, environment="PRODUCTION", case_id=chat.case_id, work_id=chat.work_id,
+        thread_id=chat.thread_id, session_id=chat.session_id, conversation_id=chat.conv_id,
+        channel_identity_id=ch_ident_id, subject_id=subject_id, link_id=link_id,
+        challenge=challenge, grants={READ: order_id, CONTACT_READ: chat.work_id}, expires_at=END,
+    )
+    assert primary["identity"]["link"]["id"] == link_id
+    assert primary["challenge"]["challenge"]["id"] == CHALLENGE_ID
+    assert issued[CONTACT_READ]["resource"]["id"] == chat.work_id
+    assert direct_appends == [(TENANT, chat.case_id, link_id, proof_id)]
+    assert direct_issues == [
+        (READ, CHALLENGE_ID, chat.session_id),
+        (CONTACT_READ, c_contact, chat.session_id),
+    ]
+
+    # 2. 正式 WSGI POST /v1/traveler/verify -> verify_identity -> establish_verified_link（首次建立 + 同挑戰重送）
+    persisted_primary_row = None
+    persisted_grants = []
+    wsgi_appends = []
+    wsgi_issues = []
+
+    monkeypatch.setattr(ownership, "locked_lease", lambda c, tid, **kw: chat.lease)
+    monkeypatch.setattr(
+        traveler_mod, "append_verified_identity",
+        lambda c, *, tenant_id, case_id, ids: wsgi_appends.append(ids.link_id),
+    )
+
+    def record_grant(c, link, *, session_id):
+        nonlocal persisted_primary_row
+        grant_id = link["identity_grant"]["id"]
+        purpose = link["purpose"]
+        resource_id = link["resource"]["id"]
+        ch_id = link["challenge"]["challenge"]["id"]
+        wsgi_issues.append((purpose, ch_id, grant_id))
+        persisted_grants.append((grant_id, purpose, resource_id, ch_id, end_dt))
+        if purpose == READ:
+            persisted_primary_row = (
+                grant_id, session_id, chat.case_id, chat.conv_id, link_id, 1,
+                ch_ident_id, subject_id, resource_id, purpose, "OTP", proof_id,
+                now_dt, now_dt, end_dt, end_dt, "VERIFIED", False,
+            )
+
+    monkeypatch.setattr(traveler_mod.thread_scope, "issue_grant", record_grant)
+
+    conn = chat.app._traveler_work.repository._connection_factory().__enter__()
+    base_sql = conn.execute.side_effect
+
+    def guarded_sql(query, params=()):
+        _assert_no_append_only_row_lock(query)
+        res = Mock()
+        if "FROM session_grant g" in query:
+            res.fetchone.return_value = persisted_primary_row
+            return res
+        if "FROM session_grant" in query:
+            res.fetchall.return_value = list(persisted_grants)
+            return res
+        if "FROM identity_link" in query:
+            res.fetchone.return_value = (1, "VERIFIED", proof_id) if wsgi_appends else None
+            return res
+        if "SELECT count(*) FROM conversation_event" in query:
+            res.fetchone.return_value = (len(chat.events),)
+            return res
+        return base_sql(query, params)
+
+    conn.execute.side_effect = guarded_sql
+    chat.session = replace(chat.session, capabilities=frozenset({CONTACT_VERIFY}))
+    expected = dict(conversation=ref(3), channel_identity=ref(5), subject=ref(4))
+
+    def real_link_verifier(c, ctx, *, challenge_id, code, key):
+        ch = dict(challenge, challenge=ref(55) | {"id": challenge_id})
+        p_link, bindings = traveler_mod.establish_verified_link(
+            c,
+            tenant_id=ctx.tenant_id, environment="PRODUCTION", case_id=chat.case_id, work_id=chat.work_id,
+            thread_id=chat.thread_id, session_id=ctx.session_id, conversation_id=chat.conv_id,
+            channel_identity_id=ch_ident_id, subject_id=subject_id, link_id=link_id,
+            challenge=ch, grants={READ: order_id, CONTACT_READ: chat.work_id}, expires_at=END,
+        )
+        chat.grants[READ].link = p_link
+        chat.scopes[READ] = bindings[READ]
+        return dict(status="VERIFIED", challenge=ch, expected=expected, work_id=chat.work_id)
+
+    chat.verifier = real_link_verifier
+
+    st_first, res_first, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "654321"}, key="verify-first")
+    assert st_first == 200 and res_first == {
+        "status": "VERIFIED", "challenge_id": CHALLENGE_ID, "verified_at": NOW, "work_id": chat.work_id,
+    }
+    assert len(wsgi_appends) == 1 and len(wsgi_issues) == 2
+
+    st_replay, res_replay, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "654321"}, key="verify-replay")
+    assert st_replay == 200 and res_replay == {
+        "status": "VERIFIED", "challenge_id": CHALLENGE_ID, "verified_at": NOW, "work_id": chat.work_id,
+    }
+    assert len(wsgi_appends) == 1 and len(wsgi_issues) == 2

@@ -92,6 +92,8 @@ def establish_verified_link(
     def ref(val: str) -> dict[str, str]:
         return {"tenant_id": tenant_id, "id": val}
 
+    # session_grant 與 identity_link 為 append-only 表（0015 僅授 app_role SELECT, INSERT），不可加行鎖；
+    # 同挑戰並行已由上方 pg_advisory_xact_lock 序列化，撤銷競態由 verify_identity 讀最新 revision 把關。
     existing = conn.execute(
         """SELECT g.id::text, g.session_id::text, g.case_id::text, g.conversation_id::text,
                   g.link_id::text, g.revision, g.channel_identity_id::text, g.subject_id::text,
@@ -103,8 +105,7 @@ def establish_verified_link(
            FROM session_grant g
            JOIN identity_link l
              ON (l.tenant_id, l.id, l.revision) = (g.tenant_id, g.link_id, g.revision)
-           WHERE g.tenant_id=%s AND g.challenge_id=%s
-           FOR SHARE OF g""",
+           WHERE g.tenant_id=%s AND g.challenge_id=%s""",
         (tenant_id, challenge_id),
     ).fetchone()
 
