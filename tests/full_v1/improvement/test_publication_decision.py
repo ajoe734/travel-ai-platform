@@ -328,6 +328,10 @@ def test_review_requires_a_live_service_account_and_matching_original_proposal(p
             return _FakeResult(("IMPROVEMENT", case, principal, work_rev, work_status))
         if "SELECT t.request_snapshot" in sql:
             assert params == (TENANT, work, root)
+            assert "approval_manager_retained(a.id)" in sql
+            assert "store_membership" not in sql
+            assert "AUTHORITY_GRANT" in sql and "IMPROVEMENT_COMMERCIAL_DECISION" in sql
+            assert "execution_authorization_id'->>'tenant_id'" in sql
             return _FakeResult((payload, digest, case, principal, work_rev, decision, retained) if has_group_task else None)
         if "SELECT id::text, display_payload" in sql:
             return _FakeResult((decision, payload) if decision else None)
@@ -794,3 +798,44 @@ def test_get_work_status_multi_account_same_channel_preserves_unfinished_and_rej
     assert detail["channels"] == {"OTA": expected_channel_state}
     assert sorted(t["status"] for t in detail["publication_tasks"]) == sorted(statuses)
     assert all(t["channel"] == "OTA" for t in detail["publication_tasks"])
+
+
+def test_organization_install_uninstall_approval_manager_retained_contract():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    install_sql = (root / "services/organization/install.sql").read_text(encoding="utf-8")
+    uninstall_sql = (root / "services/organization/uninstall.sql").read_text(encoding="utf-8")
+
+    marker = "CREATE FUNCTION approval_manager_retained(approval_key uuid)"
+    assert marker in install_sql
+    fn_block = install_sql[install_sql.index(marker):]
+    assert "RETURNS boolean" in fn_block
+    assert "SECURITY DEFINER" in fn_block
+    assert "SET search_path=pg_catalog,public,pg_temp" in fn_block
+    assert "REVOKE ALL ON FUNCTION approval_manager_retained(uuid) FROM PUBLIC;" in fn_block
+    assert "GRANT EXECUTE ON FUNCTION approval_manager_retained(uuid) TO app_role;" in fn_block
+
+    for expected_clause in (
+        "caller.tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid",
+        "caller.actor_id = nullif(current_setting('app.actor_id', true), '')::uuid",
+        "caller.login_role = session_user",
+        "caller.store_role IN ('MANAGER', 'OPERATOR')",
+        "caller.revoked_at IS NULL",
+        "caller.expires_at IS NULL OR caller.expires_at > clock_timestamp()",
+        "a.tenant_id = caller.tenant_id",
+        "a.approved_by->>'actor_kind' = 'EMPLOYEE'",
+        "d.status = 'APPROVED'",
+        "FROM decision_request n",
+        "FROM approval_revocation r",
+        "approver.store_role = 'MANAGER'",
+        "approver.granted_at <= a.approved_at",
+        "approver.revoked_at IS NULL",
+        "approver.expires_at IS NULL OR approver.expires_at > clock_timestamp()",
+    ):
+        assert expected_clause in fn_block, f"missing clause: {expected_clause}"
+
+    assert "approval_manager_retained(uuid)" in uninstall_sql
+    for line in install_sql.splitlines():
+        if "POLICY" in line and "store_membership" in line:
+            raise AssertionError(f"install.sql must not alter store_membership RLS policies: {line}")

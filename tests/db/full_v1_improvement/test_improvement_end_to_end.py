@@ -1371,8 +1371,11 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     manager_2_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_2_id}
     manager_3_id = _uid()
     manager_3_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_3_id}
+    manager_4_id = _uid()
+    manager_4_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_4_id}
     operator_actor_id = _uid()
     operator_actor = {"actor_kind": "EMPLOYEE", "actor_id": operator_actor_id}
+    viewer_actor_id = _uid()
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     expiry = (now + timedelta(hours=2)).isoformat()
@@ -1389,12 +1392,27 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             (manager_2_id, "MANAGER"),
             (manager_3_id, "MANAGER"),
             (operator_actor_id, "OPERATOR"),
+            (viewer_actor_id, "VIEWER"),
         ):
             admin.execute(
                 """INSERT INTO store_membership (tenant_id, actor_id, login_role, store_role)
                    VALUES (%s, %s, %s, %s)""",
                 (t_a, actor_id, login, role),
             )
+        proc = admin.execute(
+            """SELECT prosecdef, proconfig,
+                      has_function_privilege('public', 'approval_manager_retained(uuid)', 'EXECUTE'),
+                      has_function_privilege('app_role', 'approval_manager_retained(uuid)', 'EXECUTE')
+               FROM pg_proc
+               WHERE proname = 'approval_manager_retained'
+                 AND pronamespace = 'public'::regnamespace"""
+        ).fetchone()
+        assert proc is not None
+        assert proc[0] is True
+        normalized_cfg = [c.replace(" ", "") for c in (proc[1] or ())]
+        assert "search_path=pg_catalog,public,pg_temp" in normalized_cfg
+        assert proc[2] is False
+        assert proc[3] is True
 
     with session.command(session.switch(t_a)) as ctx:
         conn = ctx.conn
@@ -1587,7 +1605,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             conn, business_key="improvement:pg-blocked-after-1", objective="Blocked after approve",
             content_diff={"description": "Lobby"}, commercial_commitment_change=True, **common,
         )
-        # 8) Post-approval approver revoked / demoted cases.
+        # 8) Post-approval approver revoked / demoted / re-granted / approval revoked / approver expired cases.
         revoke_case = ins.launch_improvement_work(
             conn, business_key="improvement:pg-revoke-mgr-1", objective="Approver revoked after approve",
             content_diff={"description": "Revoke test"}, commercial_commitment_change=True, **common,
@@ -1595,6 +1613,14 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         demote_case = ins.launch_improvement_work(
             conn, business_key="improvement:pg-demote-mgr-1", objective="Approver demoted after approve",
             content_diff={"description": "Demote test"}, commercial_commitment_change=True, **common,
+        )
+        rev_approval_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-rev-approval-1", objective="Approval revoked after approve",
+            content_diff={"description": "Approval revoke test"}, commercial_commitment_change=True, **common,
+        )
+        exp_mgr_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-exp-mgr-1", objective="Approver expired after approve",
+            content_diff={"description": "Approver expiry test"}, commercial_commitment_change=True, **common,
         )
         # 9) Dedicated service_version v1 -> v2 upgrade rejects reissue, submit, and dispatch.
         ver_pending_case = ins.launch_improvement_work(
@@ -1684,6 +1710,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     wb_mgr = _make_wb(manager_actor_id)
     wb_mgr2 = _make_wb(manager_2_id)
     wb_mgr3 = _make_wb(manager_3_id)
+    wb_mgr4 = _make_wb(manager_4_id)
     wb_op = _make_wb(operator_actor_id)
     mgr_ctx = AuthenticatedContext(
         t_a, manager_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
@@ -1693,6 +1720,9 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     )
     mgr3_ctx = AuthenticatedContext(
         t_a, manager_3_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+    mgr4_ctx = AuthenticatedContext(
+        t_a, manager_4_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
     )
     op_ctx = AuthenticatedContext(
         t_a, operator_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
@@ -1755,6 +1785,25 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         idempotency_key=_uid(), context=mgr_ctx,
     )
     assert approved_work["status"] == "RUNNING" and approved_work["revision"] == 3
+    with session.command(session.switch(t_a)) as ctx:
+        a_approval_id = ctx.conn.execute(
+            """SELECT id::text FROM approval_record
+               WHERE tenant_id = %s AND decision_id = %s
+               ORDER BY reviewed_revision DESC LIMIT 1""",
+            (t_a, a_dec["id"]),
+        ).fetchone()[0]
+    # Verify approval_manager_retained exposes only a boolean without relaxing RLS or roster visibility.
+    with wb_op._repo.short_tx(t_a) as op_conn:
+        assert op_conn.execute("SELECT approval_manager_retained(%s)", (a_approval_id,)).fetchone()[0] is True
+        assert op_conn.execute("SELECT count(*) FROM store_membership").fetchone()[0] == 1
+        assert op_conn.execute("SELECT * FROM store_roster()").fetchall() == []
+    with wb_mgr2._repo.short_tx(t_a) as mgr2_conn:
+        assert mgr2_conn.execute("SELECT approval_manager_retained(%s)", (a_approval_id,)).fetchone()[0] is True
+    with repo_db.connect(app_database_url) as viewer_conn:
+        with full_v1.store_transaction(viewer_conn, tenant_id=t_a, actor_id=viewer_actor_id):
+            assert viewer_conn.execute("SELECT approval_manager_retained(%s)", (a_approval_id,)).fetchone()[0] is False
+    with wb_mgr._repo.short_tx(t_b) as b_conn:
+        assert b_conn.execute("SELECT approval_manager_retained(%s)", (a_approval_id,)).fetchone()[0] is False
     with pytest.raises(DecisionNotPendingError):
         wb_mgr.submit_decision(
             t_a, a_dec["id"], now_iso, "approve", a_dec["revision"], a_dec["payload_hash"],
@@ -1900,6 +1949,75 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         for wb in (wb_mgr, wb_op):
             with pytest.raises(AuthorizationError):
                 wb.run_worker_tick(t_a, blocked_wid, now_iso)
+    # Re-granting manager_2 as MANAGER must NOT resurrect previously revoked approval.
+    with session.command(session.switch(t_a)) as ctx:
+        change_member(ctx, manager_2_id, login=login, role="MANAGER")
+    for wb in (wb_mgr, wb_mgr2, wb_op):
+        with pytest.raises(AuthorizationError):
+            wb.run_worker_tick(t_a, rw_id, now_iso)
+    assert len(writes) == writes_before_guards
+
+    # Explicitly revoking an approval record blocks approval_manager_retained and dispatch.
+    raw_id, ra_dec = rev_approval_case["work"]["id"], rev_approval_case["decision"]
+    _, _, ra_nonce = wb_mgr.request_decision_with_nonce(
+        t_a, raw_id, now_iso, ra_dec["expires_at"], actor=manager_actor,
+        binding={"decision_id": ra_dec["id"], "if_match_revision": ra_dec["revision"], "if_match_payload_hash": ra_dec["payload_hash"]},
+        context=mgr_ctx,
+    )
+    wb_mgr.submit_decision(
+        t_a, ra_dec["id"], now_iso, "approve", ra_dec["revision"], ra_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=ra_nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+    with session.command(session.switch(t_a)) as ctx:
+        ra_approval_id = ctx.conn.execute(
+            """SELECT id::text FROM approval_record
+               WHERE tenant_id = %s AND decision_id = %s
+               ORDER BY reviewed_revision DESC LIMIT 1""",
+            (t_a, ra_dec["id"]),
+        ).fetchone()[0]
+        approval_repository.revoke_approval(
+            ctx.conn, tenant_id=t_a, revocation_id=_uid(), approval_id=ra_approval_id,
+            revoked_by=manager_actor, reason="revoked for guard test",
+            effective_at=ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat(),
+        )
+        assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (ra_approval_id,)).fetchone()[0] is False
+    for wb in (wb_mgr, wb_op):
+        with pytest.raises(AuthorizationError):
+            wb.run_worker_tick(t_a, raw_id, now_iso)
+    assert len(writes) == writes_before_guards
+
+    # Approver membership expiry after approval blocks approval_manager_retained and dispatch.
+    with session.command(session.switch(t_a)) as ctx:
+        mgr4_now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
+        mgr4_expiry = mgr4_now + timedelta(seconds=2.5)
+        change_member(ctx, manager_4_id, login=login, role="MANAGER", expires_at=mgr4_expiry)
+    emw_id, em_dec = exp_mgr_case["work"]["id"], exp_mgr_case["decision"]
+    _, _, em_nonce = wb_mgr4.request_decision_with_nonce(
+        t_a, emw_id, mgr4_now.isoformat(), em_dec["expires_at"], actor=manager_4_actor,
+        binding={"decision_id": em_dec["id"], "if_match_revision": em_dec["revision"], "if_match_payload_hash": em_dec["payload_hash"]},
+        context=mgr4_ctx,
+    )
+    wb_mgr4.submit_decision(
+        t_a, em_dec["id"], mgr4_now.isoformat(), "approve", em_dec["revision"], em_dec["payload_hash"],
+        approved_by=manager_4_actor, verified_actor_ref="session:mgr4", nonce_id=em_nonce,
+        idempotency_key=_uid(), context=mgr4_ctx,
+    )
+    with session.command(session.switch(t_a)) as ctx:
+        em_approval_id = ctx.conn.execute(
+            """SELECT id::text FROM approval_record
+               WHERE tenant_id = %s AND decision_id = %s
+               ORDER BY reviewed_revision DESC LIMIT 1""",
+            (t_a, em_dec["id"]),
+        ).fetchone()[0]
+        assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (em_approval_id,)).fetchone()[0] is True
+        while ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc) <= mgr4_expiry:
+            time.sleep(0.1)
+        time.sleep(0.1)
+        assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (em_approval_id,)).fetchone()[0] is False
+    for wb in (wb_mgr, wb_op):
+        with pytest.raises(AuthorizationError):
+            wb.run_worker_tick(t_a, emw_id, (mgr4_expiry + timedelta(seconds=1)).isoformat())
     assert len(writes) == writes_before_guards
 
     # Approve ver_approved_case while v1 is latest, then publish v2 -> reissue, submit, and dispatch ALL rejected.

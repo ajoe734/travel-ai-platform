@@ -292,15 +292,29 @@ class WorkbenchAuthority:
             task = self._conn.execute(
                 """SELECT t.request_snapshot,t.request_hash,w.case_id::text,
                           w.principal,w.revision,i.response_snapshot->>'decision_id',
-                          EXISTS (SELECT FROM execution_authorization e
-                            JOIN approval_record a ON a.tenant_id=e.tenant_id AND
-                              (e.grant_refs @> jsonb_build_array(jsonb_build_object('id',a.id))
-                               OR e.approval_refs @> jsonb_build_array(jsonb_build_object('id',a.id)))
-                            JOIN store_membership m ON m.tenant_id=a.tenant_id
-                              AND m.actor_id::text=a.approved_by->>'actor_id'
-                              AND to_jsonb(m)->>'store_role'='MANAGER'
-                            WHERE e.tenant_id=w.tenant_id AND e.work_id=w.id AND e.root_business_key=t.business_key
-                              AND e.id::text=w.authority_context->'execution_authorization_id'->>'id')
+                          EXISTS (
+                            SELECT FROM execution_authorization e
+                            WHERE e.tenant_id=w.tenant_id AND e.work_id=w.id
+                              AND e.root_business_key=t.business_key
+                              AND w.authority_context->'execution_authorization_id'->>'tenant_id'=w.tenant_id::text
+                              AND e.id::text=w.authority_context->'execution_authorization_id'->>'id'
+                              AND EXISTS (
+                                SELECT FROM approval_record a
+                                JOIN decision_request d
+                                  ON d.tenant_id=a.tenant_id AND d.id=a.decision_id
+                                 AND d.revision=a.reviewed_revision
+                                WHERE a.tenant_id=e.tenant_id
+                                  AND ((e.grant_refs @> jsonb_build_array(jsonb_build_object('tenant_id',e.tenant_id,'id',a.id))
+                                        AND d.decision_type='AUTHORITY_GRANT')
+                                    OR (e.approval_refs @> jsonb_build_array(jsonb_build_object('tenant_id',e.tenant_id,'id',a.id))
+                                        AND d.decision_type='IMPROVEMENT_COMMERCIAL_DECISION'))
+                                  AND approval_manager_retained(a.id))
+                              AND NOT EXISTS (
+                                SELECT FROM approval_record a
+                                WHERE a.tenant_id=e.tenant_id
+                                  AND (e.grant_refs @> jsonb_build_array(jsonb_build_object('tenant_id',e.tenant_id,'id',a.id))
+                                    OR e.approval_refs @> jsonb_build_array(jsonb_build_object('tenant_id',e.tenant_id,'id',a.id)))
+                                  AND NOT approval_manager_retained(a.id)))
                    FROM execution_task t JOIN work w ON (w.tenant_id,w.id)=(t.tenant_id,t.work_id)
                    LEFT JOIN idempotency_key_record i ON i.tenant_id=w.tenant_id AND i.actor_id=w.tenant_id
                      AND i.operation='improvement.launch_work' AND i.idempotency_key=t.business_key
