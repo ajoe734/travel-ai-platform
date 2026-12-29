@@ -743,6 +743,40 @@ def test_start_source_checks_finish_before_draft_writes(services):
     ctx.conn.accounts.add(("shop", "pms", "DIRECT"))
     with pytest.raises(PermissionError, match="操作帳號與渠道不符"):
         api.change(ctx, "OTA", 0, "START", services=services, work=["faq"], sources=[current, account])
+    ctx.conn.accounts.add(("shop", "pms", "OTA"))
+    with pytest.raises(ValueError, match="未知操作責任"):
+        api.change(ctx, "OTA", 0, "START", services=services, work=["faq"],
+                   sources=[current, replace(account, operations=("faq",))])
+    assert not ctx.conn.revisions and not ctx.conn.verticals
+
+
+def test_start_draft_receives_each_document_once_at_its_final_version():
+    ctx = _FakeCtx("shop")
+    doc = _src(Scope("shop", "shop"), "guide", fields=("equipment",), version="v2")
+    old = replace(doc, version="v1", observed_at="2026-12-25T10:00:00Z", fields=("obsolete",))
+    seen = []
+
+    def drafter(*, vertical_key, description, sources):
+        seen.append((vertical_key, sources))
+        return {}
+
+    api = Onboarding({}, source_resolver=lambda *_: (doc,), vertical_drafter=drafter)
+    api.change(ctx, "OTA", 0, "START", services=["lodging", "dive"], work=["faq"],
+               sources=[old, "guide", {"ref": "guide"}])
+    view = api.resume(ctx, "OTA")
+    assert seen == [("dive", (doc,))]
+    assert view["verticals"]["dive"]["document_fields"] == ["equipment"]
+    assert view["sources"] == [dict(asdict(doc), next_step=None)]
+
+
+@pytest.mark.parametrize("services", [["lodging", "agency"], ["dive", "kayak"], ["lodging", "dive"]])
+def test_start_rejects_conflicting_bindings_for_one_document(services):
+    ctx = _FakeCtx("shop")
+    doc = _src(Scope("shop", "shop"), "guide", fields=("equipment",))
+    api = Onboarding({}, source_resolver=lambda *_: (doc,))
+    with pytest.raises(ValueError, match="來源.*業態"):
+        api.change(ctx, "OTA", 0, "START", services=services, work=["faq"],
+                   sources=[{"ref": doc.ref, "vertical": service} for service in services])
     assert not ctx.conn.revisions and not ctx.conn.verticals
 
 

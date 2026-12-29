@@ -1146,6 +1146,13 @@ class Onboarding:
                     raise ValueError("業態設定未包含於服務範圍")
                 supplied_map[cfg.name] = cfg
             initial_sources = self._start_sources(ctx, channel, services, args.get("sources"))
+            # 同一參照只用最終觀察建立草案。保留原順序供 add_source 逐筆檢查是否過期。
+            draft_sources = {}
+            for src in initial_sources:
+                previous = draft_sources.get(src.ref)
+                if previous is not None and previous.vertical != src.vertical:
+                    raise ValueError("同一來源的業態指定不一致")
+                draft_sources[src.ref] = src
             pending_saves = []
             custom_configs = []
             if unknown:
@@ -1158,7 +1165,7 @@ class Onboarding:
                 for svc in unknown:
                     latest_ver, existing = _load_tenant_vertical(ctx, svc)
                     svc_sources = tuple(
-                        src for src in initial_sources
+                        src for src in draft_sources.values()
                         if src.vertical is None or src.vertical == svc
                     )
                     if svc in supplied_map:
