@@ -2238,10 +2238,11 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     assert wb_mgr._repo.list_tasks_for_work(t_a, ew_id) == []
 
     # SERVICE_REVISION regression via OPERATOR still works end-to-end.
-    sr_text = "新增平日下午茶席。"
+    sr_now = _db_now()
+    sr_text = "新增平日下午茶席時段，現場中文接待。"
     sr_work = wb_op.propose_service_revision(
         t_a, ref(t_a, north["case"]), operator_actor,
-        now=now_iso, due_at=expiry, merchant_text=sr_text,
+        now=sr_now, due_at=expiry, merchant_text=sr_text,
         fields={
             "name": "午後茶席", "content": sr_text,
             "price": {"amount_minor_units": "68000", "currency": "TWD", "currency_scale_ref": "twd-v1"},
@@ -2249,12 +2250,12 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             "onsite_note": "中文", "channels": ["WEB"],
         },
     )
-    wb_op.submit_missing_input(t_a, sr_work["id"], now=now_iso, asset_waived=True)
+    wb_op.submit_missing_input(t_a, sr_work["id"], now=sr_now, asset_waived=True)
     _, sr_dec, sr_nonce = wb_op.request_decision_with_nonce(
-        t_a, sr_work["id"], now=now_iso, expires_at=expiry, actor=operator_actor,
+        t_a, sr_work["id"], now=sr_now, expires_at=expiry, actor=operator_actor,
     )
     sr_running = wb_op.submit_decision(
-        t_a, sr_dec["id"], now_iso, "approve", sr_dec["revision"], sr_dec["payload_hash"],
+        t_a, sr_dec["id"], sr_now, "approve", sr_dec["revision"], sr_dec["payload_hash"],
         approved_by=operator_actor, verified_actor_ref="session:op", nonce_id=sr_nonce,
         idempotency_key=_uid(), context=op_ctx,
     )
