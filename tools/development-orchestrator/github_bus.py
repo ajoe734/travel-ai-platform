@@ -1003,8 +1003,9 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         observation = candidate_pr_observation(repo, int(pr["number"]))
         # 完整檢查之後才加的標籤會產生較新的略過執行，GitHub 可能因此不認先前的必要檢查。
         # 分類標籤只供瀏覽，同版已有完整檢查或無法確認時不再補加。
-        late = observation.get("workflowRunLookupFailed") or _has_full_run(observation)
-        sync_optional_pr_metadata(config, repo, task, int(pr["number"]), [] if late else labels)
+        if labels and _full_run_present_or_unknown(repo, observation):
+            labels = []
+        sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         if observation.get("isDraft"):
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
 
@@ -1119,11 +1120,24 @@ def _non_full_run(run: dict[str, Any]) -> str:
     return ""
 
 
-def _has_full_run(observation: dict[str, Any]) -> bool:
+def _full_run_present_or_unknown(repo: str, observation: dict[str, Any]) -> bool:
+    """同版是否已有完整檢查。查不到執行紀錄時也回 True。"""
+    if observation.get("workflowRunLookupFailed"):
+        return True
+    head = str(observation.get("headRefOid") or "")
+    runs = observation.get("workflowRuns")
+    if runs is None:
+        # rollup 沒有 Actions 網址時，觀測不會查執行紀錄。剛啟動的完整檢查就可能如此。
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            return True
+        try:
+            runs = fetch_head_workflow_runs(repo, head)
+        except (GitHubBusError, ValueError):
+            return True
     return any(
-        isinstance(run, dict) and run.get("head_sha") == observation.get("headRefOid")
+        isinstance(run, dict) and run.get("head_sha") == head
         and "pr-full" in {_pr_run_kind(run, run.get("name")), _pr_run_kind(run, run.get("display_title"))}
-        for run in observation.get("workflowRuns") or []
+        for run in runs
     )
 
 
@@ -3439,16 +3453,18 @@ _MAX_UNKNOWN_MERGE_RECEIPTS = 3
 _MERGE_FACTS_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
-    autoMergeAllowed
+    autoMergeAllowed squashMergeAllowed
     pullRequest(number: $number) {
       headRefOid baseRefName mergeStateStatus reviewDecision
       baseRef {
         branchProtectionRule {
           requiredStatusCheckContexts requiresConversationResolution
           requiresCommitSignatures requiresDeployments lockBranch
+          requiresStrictStatusChecks requiredApprovingReviewCount requiresCodeOwnerReviews
+          requiresLinearHistory restrictsPushes
         }
         rules(first: 100) {
-          nodes { type parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } }
+          nodes { type repositoryRuleset { updatedAt } parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } }
         }
       }
     }
@@ -3474,12 +3490,19 @@ def _merge_refusal_reason(text: str) -> str:
     return next((reason for reason, pattern in _MERGE_REFUSALS if pattern.search(text)), "")
 
 
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
 def _merge_facts(repo: str, number: int) -> dict[str, Any]:
     owner, _, name = repo.partition("/")
-    payload = gh_json([
-        "api", "graphql", "-f", f"query={_MERGE_FACTS_QUERY}",
-        "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
-    ])
+    try:
+        payload = gh_json([
+            "api", "graphql", "-f", f"query={_MERGE_FACTS_QUERY}",
+            "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
+        ])
+    except ValueError as exc:
+        raise GitHubBusError(f"GitHub returned invalid merge requirements for PR #{number}") from exc
     data = payload.get("data") if isinstance(payload, dict) else None
     repository = data.get("repository") if isinstance(data, dict) else None
     pull = repository.get("pullRequest") if isinstance(repository, dict) else None
@@ -3496,7 +3519,8 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
             ("lockBranch", "locked branch"),
         ) if protection.get(field)
     ]
-    for rule in (base_ref.get("rules") or {}).get("nodes") or []:
+    ruleset = (base_ref.get("rules") or {}).get("nodes") or []
+    for rule in ruleset:
         if rule.get("type") == "REQUIRED_STATUS_CHECKS":
             contexts.extend(
                 item["context"] for item in (rule.get("parameters") or {}).get("requiredStatusChecks") or []
@@ -3511,6 +3535,11 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
         "review_decision": str(pull.get("reviewDecision") or "").upper(),
         "contexts": sorted(set(contexts)),
         "rules": rules,
+        # 送出是否會被接受所依據的儲存庫設定與分支規則，用來判斷遭拒後條件是否改變。
+        "eligibility": _digest([
+            repository["autoMergeAllowed"], repository.get("squashMergeAllowed"), protection,
+            sorted(json.dumps(rule, sort_keys=True) for rule in ruleset),
+        ]),
     }
 
 
@@ -3560,9 +3589,11 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
     """判斷現在送出原生合併是否會被接受，並指出第一個未滿足的條件。只讀取，不送出。"""
     state = str(observation.get("mergeStateStatus") or "").upper()
 
-    def result(reason: str, detail: str, *, ready: bool = False, allowed: bool | None = None) -> dict[str, Any]:
-        return {"ready": ready, "reason": reason, "detail": trim_text(detail, 600),
-                "merge_state": state, "auto_merge_allowed": allowed}
+    facts: dict[str, Any] = {}
+
+    def result(reason: str, detail: str, *, ready: bool = False) -> dict[str, Any]:
+        return {"ready": ready, "reason": reason, "detail": trim_text(detail, 600), "merge_state": state,
+                "auto_merge_allowed": facts.get("auto_merge_allowed"), "eligibility": facts.get("eligibility")}
 
     if observation.get("isDraft"):
         return result("draft", f"PR #{number} is still a draft.")
@@ -3570,18 +3601,16 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
         return result("merge_conflict", f"PR #{number} has merge conflicts.")
     if state in _DIRECT_MERGE_STATES:
         return result("mergeable", f"PR #{number} is {state}.", ready=True)
-    if observation.get("mergeStateStatus") is None:
-        # 觀測沒有此欄時不自行推斷，由 gh 送出前的原生檢查決定。GitHub 回報 UNKNOWN 則須等待。
-        return result("merge_state_not_observed", f"Merge state of PR #{number} was not observed.", ready=True)
     if state not in {"BLOCKED", "BEHIND"}:
-        return result("mergeability_unknown", f"GitHub reports merge state {state or 'empty'} for PR #{number}.")
+        return result("mergeability_unknown", f"GitHub reports merge state {state or 'missing'} for PR #{number}.")
     try:
         facts = _merge_facts(repo, number)
     except GitHubBusError as exc:
         return result("merge_requirements_lookup_failed", f"Cannot read merge requirements: {exc}")
-    if (facts["head"], facts["base"], facts["merge_state"]) != (
-        observation.get("headRefOid"), observation.get("baseRefName"), state
-    ):
+    if facts["base"] != observation.get("baseRefName"):
+        # 規則屬於另一個目標分支，不能當成這次觀測的資格。
+        facts = {}
+    if (facts.get("head"), facts.get("merge_state")) != (observation.get("headRefOid"), state):
         return result("observation_changed", f"PR #{number} changed while its merge requirements were read.")
 
     gap = next(filter(None, (_required_check_gap(name, observation) for name in facts["contexts"])), None)
@@ -3598,7 +3627,7 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
     allowed = facts["auto_merge_allowed"]
     if not allowed:
         detail += " Repository does not allow auto-merge, so nothing is submitted until this clears."
-    return result(reason, detail, ready=allowed, allowed=allowed)
+    return result(reason, detail, ready=allowed)
 
 
 def _integration_tip(config: dict[str, Any], integration_ref: str = "origin/dev") -> str:
@@ -3609,18 +3638,55 @@ def _integration_tip(config: dict[str, Any], integration_ref: str = "origin/dev"
         return ""
 
 
-def _merge_fingerprint(repo: str, number: int, base_sha: str, observation: dict[str, Any]) -> str:
-    """影響合併結果的觀測。相同就代表再送一次也不會有新結果。"""
-    checks = sorted(
-        json.dumps([check.get(key) for key in (
-            "workflowName", "name", "context", "status", "conclusion", "state", "startedAt", "detailsUrl",
-        )])
-        for check in observation.get("statusCheckRollup") or [] if isinstance(check, dict)
-    )
-    fields = [observation.get(key) for key in (
-        "headRefOid", "baseRefName", "mergeStateStatus", "isDraft", "reviewDecision",
-    )]
-    return hashlib.sha256(json.dumps([repo, number, base_sha, fields, checks]).encode()).hexdigest()
+def _merge_conditions(
+    number: int, base_sha: str, observation: dict[str, Any], eligibility: str | None = None,
+) -> dict[str, Any]:
+    """影響合併結果的條件。None 代表這輪沒有查得，不算改變。"""
+    merge_state = str(observation.get("mergeStateStatus") or "").upper()
+    checks = observation.get("statusCheckRollup")
+    return {
+        "pr": number,
+        "head": observation.get("headRefOid") or None,
+        "base": observation.get("baseRefName") or None,
+        "base_sha": base_sha or None,
+        "state": observation.get("state") or None,
+        "merge_state": merge_state if merge_state not in {"", "UNKNOWN"} else None,
+        "draft": observation.get("isDraft"),
+        "review_decision": observation.get("reviewDecision"),
+        "checks": _digest(sorted(
+            json.dumps([check.get(key) for key in (
+                "workflowName", "name", "context", "status", "conclusion", "state", "startedAt", "detailsUrl",
+            )])
+            for check in checks if isinstance(check, dict)
+        )) if isinstance(checks, list) else None,
+        "eligibility": eligibility,
+    }
+
+
+def _comparable_attempt(entry: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """取回條件仍相同的上次送出紀錄。任一條件確認改變就清除，暫時查不到則保留。"""
+    attempt = entry.get("auto_merge_attempt")
+    if not attempt:
+        return {}
+    recorded = attempt["conditions"]
+    for key, value in current.items():
+        if value is None:
+            continue
+        if recorded.get(key) is None:
+            # 送出時沒查到的條件，以首次查得的值為準。
+            recorded[key] = value
+        elif recorded[key] != value:
+            entry.pop("auto_merge_attempt")
+            return {}
+    return attempt
+
+
+def _merge_eligibility(repo: str, number: int, base: Any) -> str | None:
+    try:
+        facts = _merge_facts(repo, number)
+    except GitHubBusError:
+        return None
+    return facts["eligibility"] if facts["base"] == base else None
 
 
 def _defer_auto_merge(
@@ -3673,6 +3739,10 @@ def request_candidate_auto_merge(
         except GitHubBusError as exc:
             _defer_auto_merge(config, entry, task, number, "pr_lookup_failed", f"Cannot verify PR head: {exc}")
             continue
+        base_sha = _integration_tip(config)
+        if str(observation.get("state") or "").upper() != "MERGED":
+            # 先於各項門檻比對。被門檻擋下的這輪若已看到條件改變，恢復後仍要重新查核。
+            _comparable_attempt(entry, _merge_conditions(number, base_sha, observation))
         if str(observation.get("headRefOid") or "") != candidate_sha:
             changed = observe_candidate_drift(config, entry, task, repo, number, observation) or changed
             if entry.get("candidate_head_mismatch") == {
@@ -3734,22 +3804,24 @@ def request_candidate_auto_merge(
             continue
         readiness = evaluate_merge_readiness(repo, number, observation)
         entry["merge_readiness"] = readiness
-        previous = entry.get("auto_merge_attempt") or {}
+        eligibility = readiness["eligibility"]
+        if eligibility is None and readiness["ready"] and (
+            (entry.get("auto_merge_attempt") or {}).get("outcome") in {"refused", "unknown"}
+        ):
+            # 可直接合併的狀態平時不查規則。先前送出未成功時才查，規則改變後即可重送。
+            eligibility = _merge_eligibility(repo, number, observation.get("baseRefName"))
+        conditions = _merge_conditions(number, base_sha, observation, eligibility)
+        previous = _comparable_attempt(entry, conditions)
         if not readiness["ready"]:
-            # 合併狀態離開過送出時的狀態，之後恢復即為新條件，可重新查核再送。
-            if previous.get("outcome") in {"refused", "unknown"} and previous["merge_state"] != readiness["merge_state"]:
-                entry.pop("auto_merge_attempt")
             _defer_auto_merge(config, entry, task, number, readiness["reason"], readiness["detail"])
             continue
-        fingerprint = _merge_fingerprint(repo, number, _integration_tip(config), observation)
-        repeated = previous.get("fingerprint") == fingerprint
-        if repeated and previous["outcome"] == "accepted":
+        if previous and previous["outcome"] == "accepted":
             _defer_auto_merge(
                 config, entry, task, number, "merge_unconfirmed",
                 f"GitHub accepted the merge request for PR #{number} but the PR is still open.",
             )
             continue
-        if repeated and (
+        if previous and (
             previous["outcome"] == "refused" or previous["attempts"] >= _MAX_UNKNOWN_MERGE_RECEIPTS
         ):
             continue
@@ -3775,9 +3847,8 @@ def request_candidate_auto_merge(
         entry.pop("auto_merge_deferred_key", None)
         attempt = {
             "candidate_sha": candidate_sha,
-            "fingerprint": fingerprint,
-            "merge_state": readiness["merge_state"],
-            "attempts": previous["attempts"] + 1 if repeated else 1,
+            "conditions": conditions,
+            "attempts": previous["attempts"] + 1 if previous else 1,
             "attempted_at": utc_now(),
         }
         try:
@@ -3790,6 +3861,8 @@ def request_candidate_auto_merge(
                 "reason": reason or "merge_receipt_unknown",
                 "detail": trim_text(str(exc), 600),
             }
+            if eligibility is None:
+                conditions["eligibility"] = _merge_eligibility(repo, number, observation.get("baseRefName"))
             _defer_auto_merge(
                 config, entry, task, number, reason or "merge_receipt_unknown", str(exc),
                 attempts=attempt["attempts"],

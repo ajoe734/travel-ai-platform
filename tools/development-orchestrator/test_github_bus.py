@@ -717,7 +717,7 @@ class GitHubBusCommandTests(unittest.TestCase):
                 ),
             ) as run_gh,
             mock.patch.object(github_bus, "write_activity_log"),
-            mock.patch.object(github_bus, "candidate_pr_observation", return_value={"isDraft": True}),
+            mock.patch.object(github_bus, "candidate_pr_observation", return_value={"isDraft": True, "workflowRuns": []}),
         ):
             changed = github_bus.upsert_review_pr(config, bus_state, status, "ajoe734/pantheon", task)
 
@@ -5284,6 +5284,7 @@ class MergeReadinessTests(unittest.TestCase):
         self.rules: list[dict] = []
         self.facts: dict = {}
         self.facts_error: Exception | None = None
+        self.runs_error: Exception | None = None
         self.merge = self.accept
         self.merges: list[list[str]] = []
         self.logged: list[dict] = []
@@ -5359,6 +5360,8 @@ class MergeReadinessTests(unittest.TestCase):
                 "baseRef": {"branchProtectionRule": self.protection, "rules": {"nodes": self.rules}},
             }}}}
         elif args[0] == "api" and "/actions/runs?" in args[1]:
+            if self.runs_error:
+                raise self.runs_error
             data = [{"workflow_runs": self.runs}]
         elif args[0] == "api" and "/files" in args[1]:
             data = [[{"filename": "docs/readme.md"}]]
@@ -5503,17 +5506,129 @@ class MergeReadinessTests(unittest.TestCase):
         self.pr["mergeStateStatus"] = "UNKNOWN"
         self.tick(2)
         self.pr["mergeStateStatus"] = "CLEAN"
+        self.tick(2)
+        self.assertEqual((len(self.merges), self.integrates.call_count), (2, 2))
+
+        self.pr["mergeStateStatus"] = "BLOCKED"
+        self.tick(2)
+        self.pr["mergeStateStatus"] = "CLEAN"
         self.merge = self.accept
         self.tick(3)
         self.assertEqual((len(self.merges), self.integrates.call_count), (3, 3))
         self.assertEqual(self.entry()["auto_merge_attempt"]["outcome"], "accepted")
 
-    def test_unobserved_merge_state_leaves_the_decision_to_gh_without_repeats(self) -> None:
-        self.pr.pop("mergeStateStatus")
+    def test_unknown_observations_neither_erase_a_refusal_nor_reset_the_receipt_limit(self) -> None:
+        def flap(field: str, value) -> None:
+            known = self.pr[field]
+            for _ in range(5):
+                self.tick()
+                self.pr[field] = value
+                self.tick()
+                self.pr[field] = known
+            self.tick()
+
+        for message, sent in ((self.NOT_ALLOWED, 1), ("timeout", 3)):
+            for field, value in (("mergeStateStatus", "UNKNOWN"), ("mergeStateStatus", None), ("mergeStateStatus", "")):
+                with self.subTest(message=message, field=field, value=value):
+                    self.merges.clear()
+                    self.bus_state, self.merge = {"tasks": {}}, self.refuse(message)
+                    flap(field, value)
+                    self.assertEqual(len(self.merges), sent)
+            with self.subTest(message=message, lookup="base tip and requirements"):
+                self.merges.clear()
+                self.bus_state, self.merge = {"tasks": {}}, self.refuse(message)
+                for _ in range(5):
+                    self.tick()
+                    self.tip.return_value, self.facts_error = "", github_bus.GitHubBusOffline("dial tcp")
+                    self.tick()
+                    self.tip.return_value, self.facts_error = "95578385", None
+                self.assertEqual(len(self.merges), sent)
+
+    def test_merge_state_that_is_not_known_waits_until_it_is_clean(self) -> None:
+        def unset() -> None:
+            del self.pr["mergeStateStatus"]
+
+        for name, arrange in (
+            ("missing", unset),
+            ("null", lambda: self.pr.update(mergeStateStatus=None)),
+            ("empty", lambda: self.pr.update(mergeStateStatus="")),
+        ):
+            with self.subTest(name):
+                self.pr["state"], self.bus_state = "OPEN", {"tasks": {}}
+                self.merges.clear()
+                self.logged.clear()
+                self.integrates.reset_mock()
+                arrange()
+                self.assert_waits_for("mergeability_unknown")
+                self.pr["mergeStateStatus"] = "CLEAN"
+                self.tick(2)
+                self.assertEqual((len(self.merges), self.integrates.call_count), (1, 1))
+
+    def test_confirmed_eligibility_change_is_rechecked_even_when_it_returns(self) -> None:
+        self.pr["mergeStateStatus"], self.allowed = "BLOCKED", True
         self.merge = self.refuse(self.NOT_ALLOWED)
+        self.tick(2)
+        self.assertEqual((len(self.merges), self.integrates.call_count), (1, 1))
+
+        # 暫時查不到資格不算改變。
+        for error in (github_bus.GitHubBusOffline("dial tcp"), ValueError("bad json")):
+            self.facts_error = error
+            self.tick()
+            self.assertEqual(self.entry()["merge_readiness"]["reason"], "merge_requirements_lookup_failed")
+        self.facts_error = None
+        self.facts = {"mergeStateStatus": "UNKNOWN"}
+        self.tick()
+        self.facts = {}
+        self.tick(2)
+        self.assertEqual((len(self.merges), self.integrates.call_count), (1, 1))
+
+        self.allowed = False
+        self.tick()
+        self.assertFalse(self.entry()["merge_readiness"]["ready"])
+        self.allowed = True
+        self.integrates.return_value = (False, "breaks dev")
+        self.tick(2)
+        self.assertEqual((len(self.merges), self.integrates.call_count), (1, 3))
+        self.integrates.return_value = (True, "ok")
         self.tick(3)
-        self.assertEqual(len(self.merges), 1)
-        self.assertEqual(self.deferred(), ["auto_merge_unsupported"])
+        self.assertEqual((len(self.merges), self.integrates.call_count), (2, 4))
+
+    def test_native_rule_change_is_rechecked_once_per_change(self) -> None:
+        for state in ("BLOCKED", "CLEAN"):
+            with self.subTest(state=state):
+                self.allowed, self.rules, self.bus_state = True, [], {"tasks": {}}
+                self.protection = {"requiredStatusCheckContexts": ["validate"], "requiredApprovingReviewCount": 1}
+                self.pr["mergeStateStatus"] = state
+                self.merge = self.refuse("GraphQL: At least 1 approving review is required by reviewers")
+                self.merges.clear()
+                self.integrates.reset_mock()
+                self.tick(3)
+                self.assertEqual((len(self.merges), self.integrates.call_count), (1, 1))
+                changes = (
+                    lambda: self.protection.update(requiredApprovingReviewCount=None),
+                    lambda: self.rules.append({"type": "PULL_REQUEST", "repositoryRuleset": {"updatedAt": "1"}}),
+                    lambda: self.rules[0].update(repositoryRuleset={"updatedAt": "2"}),
+                    lambda: setattr(self, "allowed", False),
+                )
+                for count, change in enumerate(changes[:3] if state == "BLOCKED" else changes, 2):
+                    change()
+                    self.tick(3)
+                    self.assertEqual((len(self.merges), self.integrates.call_count), (count, count))
+
+    def test_change_seen_while_another_gate_holds_is_not_forgotten(self) -> None:
+        self.merge = self.refuse(self.NOT_ALLOWED)
+        for count, (field, value) in enumerate((("mergeStateStatus", "DIRTY"), ("baseRefName", "main"),
+                                                ("state", "CLOSED"), ("isDraft", True)), 1):
+            with self.subTest(field=field):
+                known = self.pr[field]
+                self.tick(2)
+                self.assertEqual(len(self.merges), count)
+                self.pr[field] = value
+                self.tick()
+                self.assertEqual(len(self.merges), count)
+                self.pr[field] = known
+        self.tick(2)
+        self.assertEqual(len(self.merges), 5)
 
     def test_refusals_are_classified_and_unrecognised_text_stays_unknown(self) -> None:
         for text, reason in (
@@ -5581,11 +5696,24 @@ class MergeReadinessTests(unittest.TestCase):
         config = {"github_bus": {**self.config["github_bus"], "labels": {"review": ["travel-review"]}}}
         task = {**self.task, "title": "t", "status": "review", "pr_url": ""}
         found = {"number": self.NUMBER, "url": self.pr["url"], "headRefOid": self.SHA}
-        for has_full in (True, False):
-            with self.subTest(has_full=has_full):
-                if not has_full:
-                    self.runs = [run for run in self.runs if run["id"] != self.FULL]
-                    self.checks = [check for check in self.checks if str(self.FULL) not in check["detailsUrl"]]
+        runs, checks = self.runs, self.checks
+        without_full = [run for run in runs if run["id"] != self.FULL]
+        status_only = [{"__typename": "StatusContext", "context": "lint", "state": "SUCCESS"}]
+        offline = github_bus.GitHubBusOffline("dial tcp")
+        for name, runs, checks, head, error, labelled in (
+            ("full run", runs, checks, self.SHA, None, False),
+            ("no full run", without_full, checks, self.SHA, None, True),
+            ("full run, empty rollup", runs, [], self.SHA, None, False),
+            ("full run, no Actions URL", runs, status_only, self.SHA, None, False),
+            ("no run yet", [], [], self.SHA, None, True),
+            ("no full run, empty rollup", without_full, [], self.SHA, None, True),
+            ("lookup failed", without_full, checks, self.SHA, offline, False),
+            ("lookup failed, empty rollup", without_full, [], self.SHA, offline, False),
+            ("invalid response, empty rollup", without_full, [], self.SHA, ValueError("bad json"), False),
+            ("head missing, empty rollup", without_full, [], None, None, False),
+        ):
+            with self.subTest(name):
+                self.runs, self.checks, self.runs_error, self.pr["headRefOid"] = runs, checks, error, head
                 with (
                     mock.patch.object(github_bus, "branch_has_diff", return_value=True),
                     mock.patch.object(github_bus, "review_branch_for_task", return_value=self.BRANCH),
@@ -5596,7 +5724,7 @@ class MergeReadinessTests(unittest.TestCase):
                         None if args[:2] == ["pr", "edit"] else self.github(args))),
                 ):
                     self.assertTrue(github_bus.upsert_review_pr(config, {"tasks": {}}, {}, self.REPO, task))
-                self.assertEqual(metadata.call_args.args[4], [] if has_full else ["travel-review"])
+                self.assertEqual(metadata.call_args.args[4], ["travel-review"] if labelled else [])
 
 
 class IntegrationTipTests(unittest.TestCase):
