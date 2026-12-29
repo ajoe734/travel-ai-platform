@@ -21,7 +21,7 @@ import unicodedata
 
 from services.authorization import canonical_json
 from services.authorization.errors import AuthorizationError
-from services.authorization.repository import InMemoryAuthorizationRepository
+from tests.full_v1.authorization.memory import InMemoryAuthorizationRepository
 from services.authorization.service import AuthorizationService
 
 TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

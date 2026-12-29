@@ -142,11 +142,14 @@ class RepositoryInventoryGateTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("['services', 'specs']", result.stderr)
 
-    def test_legacy_test_double_is_scoped_to_its_importer(self):
+    def test_no_implicit_test_directory_in_production_imports(self):
         source = "from full_v1.authorization.memory import InMemoryAuthorizationRepository\n"
         self.track("services/authorization/repository.py", source)
         self.assertIn("full_v1", self.run_inventory().stderr)
         self.track("tests/full_v1/authorization/memory.py")
+        self.assertIn("full_v1", self.run_inventory().stderr)
+        self.track("services/authorization/repository.py", "")
+        self.track("tests/use_memory.py", source.replace("from full_v1", "from tests.full_v1"))
         result = self.run_inventory()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.source.write_text(source)

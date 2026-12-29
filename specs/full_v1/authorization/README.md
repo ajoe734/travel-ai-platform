@@ -16,7 +16,7 @@
 
 商家由 EMPLOYEE 確認完整決策展示版。一次性批准僅適用相同內容及根操作。持續政策以 `AUTHORITY_GRANT` 決策的不可變 ApprovalRecord 作版本，grant_refs 指向該紀錄。單一政策項目指定允許的主體種類 principal_kind、操作、用途、目標類型、渠道、帳號、金額上限及政策版。預設限同資源與版本，明列 resource_scope 為 TENANT_TARGET_TYPE 才跨同租戶同類目標。max_uses 是該版可簽發的根操作數，與退款金額預算分開。多項同操作同版有效政策有歧義時停止自動簽發。政策與逐筆批准不能互換。
 
-`try_issue_policy_covered_authorization` 自動找政策，與直接指定依據同走 `issue_execution_authorization`。每個 Work/root 的簽發摘要、nonce 摘要、批准驗證與送出紀錄保存在 idempotency_key_record 的 authorization.* 命名空間。未由可信命令確認的舊紀錄不能轉用為 FV1 依據。原有 fulfillment 與 publication 業務入口仍共用 approval_repository 的讀取及有效性投影，未變更其外部契約。舊測試透過延遲匯入使用 tests/full_v1/authorization/memory.py，正式儲存無記憶體預設值。
+`try_issue_policy_covered_authorization` 自動找政策，與直接指定依據同走 `issue_execution_authorization`。每個 Work/root 的簽發摘要、nonce 摘要、批准驗證與送出紀錄保存在 idempotency_key_record 的 authorization.* 命名空間。未由可信命令確認的舊紀錄不能轉用為 FV1 依據。原有 fulfillment 與 publication 業務入口仍共用 approval_repository 的讀取及有效性投影，未變更其外部契約。測試直接匯入 tests/full_v1/authorization/memory.py，正式儲存不載入測試套件。
 
 根 ExecutionTask 的 request_snapshot 為完整當期內容，request_hash 用 travel-approval-v1 計算。消耗時鎖定 task，寫入唯一 AuthorizationUse 並回填 task。GROUP 不直接送出，precheck_before_dispatch 和 mark_dispatched 須傳 child_task_id。子 task 的快照為單一完整 manifest item，逐項綁定同一 use。撤回後拒絕新執行，已送出的紀錄留給查核。
 
