@@ -346,7 +346,8 @@ class EvidenceJudge:
         if reply["same"] != "YES":
             return False
         passage = _normalize_name(text)
-        if _contains_name(passage, reply["asked"]):
+        asked = reply["asked"]
+        if _contains_name(passage, asked) or (_joined(asked) != asked and _contains_name(passage, _joined(asked))):
             return True
         # 名稱沒有出現在片段，可能是翻譯、同義詞或類別，也可能只是相近的東西，不能只憑上一步的結論採用。
         reply = yield from self._ask(_SUPPORT_CHECK, "evidence_support_1_0", _SUPPORT, query, dict(passage=text), limit)

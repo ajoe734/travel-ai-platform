@@ -218,6 +218,7 @@ BED = "Extra Beds\nAn extra bed in the family room costs USD 25 per night."
     ("Cottage rental\nA cottage costs USD 90.", "cot", dict(mention="Cottage", relation="OTHER"), "NO_ANSWER", True),
     ("Cottage rental\nA cottage costs USD 90.", "crib", dict(mention="cot"), "NO_ANSWER", True),
     ("A cot.\nRental costs USD 5.", "cot", None, "FOUND", False),
+    ("Checkout hours\nCheckout ends at noon.", "check out", None, "FOUND", False),
     # 同義詞、類別與翻譯不要求字面相同。
     ("Cots\nA cot can be added for USD 5.", "crib", dict(mention="Cots", relation="SAME"), "FOUND", True),
     ("寵物規定\n寵物每晚加收五百元。", "狗", dict(mention="寵物", relation="CATEGORY"), "FOUND", True),
