@@ -384,7 +384,8 @@ def test_budget_leaves_the_rest_not_executed(cases, monkeypatch):
     judge = EvidenceJudge(model, MODEL, 5.0)
 
     def slow(*args, **kwargs):
-        clock[0] += 3.0
+        if not args[1].get("pending"):
+            clock[0] += 3.0  # 以題為單位模擬耗時
         return judge(*args, **kwargs)
 
     saved = []

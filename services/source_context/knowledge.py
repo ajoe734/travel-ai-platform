@@ -88,7 +88,10 @@ def _judged(judge_evidence, query, result, confirm):
     pending = None
     while True:
         confirm()
-        verdict = judge_evidence(query, dict(deepcopy(result), pending=pending))
+        evidence = deepcopy(result)
+        if pending is not None:
+            evidence["pending"] = pending
+        verdict = judge_evidence(query, evidence)
         if not isinstance(verdict, PendingVerdict):
             return verdict
         pending = verdict

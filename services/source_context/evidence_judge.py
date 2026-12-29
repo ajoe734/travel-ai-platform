@@ -268,7 +268,7 @@ class EvidenceJudge:
             raise ValueError("timeout_seconds")
 
     def __call__(self, query, result, *, deadline=None):
-        """evidence 帶有 pending 時每次呼叫只送出一個請求，未完成即回傳 PendingVerdict，供 search 在下次外送前重驗。"""
+        """每次呼叫只送出一個請求，未完成即回傳 PendingVerdict，供呼叫端重驗後續行。"""
         pending = result.get("pending")
         if pending is None:
             limit = time.monotonic() + self.timeout_seconds
@@ -279,8 +279,6 @@ class EvidenceJudge:
             steps = pending.steps
         try:
             next(steps)
-            while "pending" not in result:
-                next(steps)
         except StopIteration as done:
             return done.value
         return PendingVerdict(steps)

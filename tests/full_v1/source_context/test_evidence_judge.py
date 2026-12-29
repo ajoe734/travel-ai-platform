@@ -8,7 +8,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from services.source_context.evidence_judge import EvidenceJudge
-from services.source_context.knowledge import EvidenceVerdict
+from services.source_context.knowledge import EvidenceVerdict, _judged
 from tests.full_v1.acceptance.test_cross_channel_knowledge import (
     REQUEST, STEPS, _access, consistent, judge_client, judge_output, judge_reviews,
 )
@@ -60,10 +60,14 @@ def turn(client, texts=TEXTS):
     return invoke(_access(mapping, channel="LINE"), connector, EvidenceJudge(client, "synthetic", 5.0))
 
 
+def complete(ask, query, evidence, deadline=None):
+    return _judged(lambda q, e: ask(q, e, deadline=deadline), query, evidence, lambda: None)
+
+
 def judge(reply, texts=TEXTS):
     client, sent = judge_client(reply)
     evidence = dict(citations=[dict(chunk=text) for text in texts])
-    return EvidenceJudge(client, "synthetic", 5.0)("問題", evidence), [body["text"]["format"]["name"] for body in sent]
+    return complete(EvidenceJudge(client, "synthetic", 5.0), "問題", evidence), [body["text"]["format"]["name"] for body in sent]
 
 
 def test_only_question_passages_and_numbers_reach_the_model():
@@ -281,10 +285,10 @@ def test_time_limit(monkeypatch, timeout, deadline, sent):
     before = deepcopy(evidence)
     if sent is None:
         with pytest.raises(TimeoutError):
-            ask("問題", evidence, deadline=deadline)
+            complete(ask, "問題", evidence, deadline=deadline)
         assert client.mock_calls == []
     else:
-        assert ask("問題", evidence, deadline=deadline) == EvidenceVerdict("FOUND", (1,), (TEXTS[1],))
+        assert complete(ask, "問題", evidence, deadline=deadline) == EvidenceVerdict("FOUND", (1,), (TEXTS[1],))
         assert [c.kwargs for c in client.with_options.call_args_list] == [dict(timeout=sent, max_retries=0)] * 3
     assert evidence == before
 
@@ -303,10 +307,10 @@ def test_steps_share_one_deadline(monkeypatch, seconds, timeouts):
     client, _ = judge_client(late)
     ask, evidence = EvidenceJudge(client, "synthetic", 5.0), dict(citations=[dict(chunk=TEXTS[1])])
     if seconds * 3 <= 2:
-        assert ask("問題", evidence, deadline=1002.0).status == "FOUND"
+        assert complete(ask, "問題", evidence, deadline=1002.0).status == "FOUND"
     else:
         with pytest.raises(TimeoutError):
-            ask("問題", evidence, deadline=1002.0)
+            complete(ask, "問題", evidence, deadline=1002.0)
     assert [c.kwargs["timeout"] for c in client.with_options.call_args_list] == pytest.approx(timeouts)
 
 
@@ -375,7 +379,7 @@ def test_numbers_in_the_question_are_conditions():
     client, _ = judge_client(steps(verdict("FOUND", 1), judge_reviews(
         [("一號展廳開放至17:00。", "1號展廳開放至17:00")], "FOUND", [1])))
     evidence = dict(citations=[dict(chunk=text) for text in texts])
-    assert EvidenceJudge(client, "synthetic", 5.0)("一號展廳開到幾點？", evidence).status == "FOUND"
+    assert complete(EvidenceJudge(client, "synthetic", 5.0), "一號展廳開到幾點？", evidence).status == "FOUND"
 
 
 @pytest.mark.parametrize("about", ["YES", "NO"])

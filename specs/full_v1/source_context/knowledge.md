@@ -39,7 +39,7 @@ KnowledgeResult 1.1 的 FOUND 附 source、document、source_revision、source_h
 - 連接器已回 NO_ANSWER、CONFLICT 或 UNKNOWN 時不送判定，判定不能把它改成 FOUND。
 - 判定屬外部 I/O，在授權快照的交易之間執行，不持有資料庫交易。判定後仍做最後一次快照與 check_knowledge，期間撤回、改版、到期或撤權都回 UNKNOWN，或由入口拒絕。
 - 判定可能分多次外送。judge_evidence 每次呼叫最多送出一個請求，還沒完成時回傳 PendingVerdict，由 search 在下一次呼叫時以 evidence 的 pending 原樣交回。search 在每次呼叫前都重讀授權快照，除時間外須與檢索前相同，且來源仍在有效期內。旅客入口另在每次呼叫前重驗 Agent 快照與渠道。任何一項不符就停止，不再送出問題與片段。
-- evidence 沒有 pending 欄位時，EvidenceJudge 會連續送完全部步驟，中途不重驗。這只供題庫標註與離線量測使用，知識查詢一律由 search 呼叫。
+- 題庫讀原文、出題、盲標和檢索觀測在外送前以短交易重驗據點、MANAGER、來源版次、有效期與可用映射。盲標和檢索觀測均透過 _judged 逐步續行，共用單題時限。交易外才可呼叫模型，寫入前再核對凍結序號與來源。來源失效時整批回報 STALE，停止後續外送。離線量測僅重播固定合成資料，沿用受測版的判定與引用核對。
 
 正式判定器是 [EvidenceJudge](../../../services/source_context/evidence_judge.py)，注入已核准的 Responses client：
 

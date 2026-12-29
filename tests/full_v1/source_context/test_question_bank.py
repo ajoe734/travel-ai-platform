@@ -787,7 +787,7 @@ def test_observer_uses_the_formal_connector_outcome(judge, expected):
     mapping = _make_mapping(channel="LINE", store=dict(tenant_id=TENANT_A, id=TENANT_A))
     chunks = [_make_chunk(mapping, chunk_id=f"c-{n}", content=text) for n, text in enumerate(BREAKFAST)]
     connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response(chunks)))
-    session = Mock()
+    session = Mock(conn=None)
     session.command.return_value.__enter__ = Mock(return_value=SimpleNamespace(tenant=mapping.tenant_id, role="MANAGER"))
     session.command.return_value.__exit__ = Mock(return_value=False)
     retrieval = SimpleNamespace(active_mappings=lambda ctx, scope: [mapping.to_dataset_mapping()],
@@ -833,10 +833,11 @@ def _build_formal_retrieval(
     service_id=None,
     language=None,
     retrieve_calls=None,
+    clock=lambda: unit.BASE_TIME,
 ):
     def _active_mappings(ctx, target):
         return [m.to_dataset_mapping() for m in sync.list_indexed_sources(
-            ctx, target, clock=lambda: unit.BASE_TIME)]
+            ctx, target, clock=clock)]
 
     def _retrieve(approved, query):
         if retrieve_calls is not None:
@@ -1285,3 +1286,57 @@ def test_index_change_notification_rejects_non_idle_session_connection(store):
                 store.case._boundary(), transport=unit._SyncFakeTransport([])))
     assert not cb_already.called
     reset_idle()
+
+
+@pytest.mark.parametrize("port", ["label", "observe"])
+@pytest.mark.parametrize("stop", [1, 2, 3])
+@pytest.mark.parametrize("change", ["withdraw", "revision", "consent", "expired", "role", "tenant"])
+def test_bank_stops_after_access_change(store, port, stop, change):
+    source = store.add(BREAKFAST, BREAKFAST_FACT)
+    now = unit.BASE_TIME
+    retrievals = []
+
+    def reply(name, body):
+        nonlocal now
+        assert store.db.info.transaction_status.name == "IDLE"
+        if len(sent) == stop:
+            if change == "withdraw":
+                store.withdraw(source)
+            elif change == "revision":
+                store.record(OTHER_BREAKFAST, OTHER_BREAKFAST_FACT, source=source, revision=2)
+            elif change == "consent":
+                store.db.consents[(store.tenant, source, 1)]["allow_derivation"] = False
+            elif change == "expired":
+                now = unit.EFF_UNTIL
+            elif change == "role":
+                store.db.roles[store.scope] = "STAFF"
+            else:
+                other = str(uuid4())
+                store.db.roles[other, store.session.actor] = "MANAGER"
+                store.session.switch(other)
+        return consistent("FOUND", [1])(name, body)
+
+    client, sent = judge_client(reply)
+    judge = EvidenceJudge(client, "synthetic", 5.0)
+    clock = lambda: now
+    if port == "observe":
+        store.refresh()
+        retrieval = _build_formal_retrieval(store, SCOPE, retrieve_calls=retrievals, clock=clock)
+        observer = qb.retrieval_observer(store.session, store.scope, retrieval, SCOPE, judge)
+
+    def run():
+        if port == "label":
+            return store.refresh(label=judge, clock=clock)
+        return qb.measure_bank(store.session, store.scope, SCOPE, observe=observer, run_id="change", clock=clock)
+
+    if change in ("role", "tenant"):
+        with pytest.raises(PermissionError):
+            run()
+    else:
+        assert run()["status"] == "STALE"
+    assert len(sent) == stop
+    assert len(retrievals) == int(port == "observe")
+    if port == "label":
+        assert len(store.asked) == 1
+    assert not any(action == (qb.FREEZE if port == "label" else qb.MEASURE_RESULT)
+                   for action, _, _ in store.db.audits)

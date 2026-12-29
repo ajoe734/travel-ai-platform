@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
@@ -25,7 +26,7 @@ from connectors.ragflow import ServerRetrievalScope
 from scripts import ragflow_holdout as holdout
 from services.authorization.canonical_json import payload_hash
 from services.source_context import ragflow_sync as sync
-from services.source_context.knowledge import EvidenceVerdict, _apply_verdict, _ApprovedScope
+from services.source_context.knowledge import EvidenceVerdict, _apply_verdict, _ApprovedScope, _judged
 from services.source_context.model import LIVE, STATIC
 
 SCHEMA_VERSION = "1.0"
@@ -199,7 +200,8 @@ def _current_sources(ctx, scope, *, instance_id, clock):
     """現在可檢索的來源及其登記事實。原文與事實值只留在記憶體。"""
     now = sync._now_utc(clock)
     sources, facts = {}, {}
-    for m in sync.list_indexed_sources(ctx, scope.retrieval(ctx), instance_id=instance_id, clock=clock):
+    mappings = sync.list_indexed_sources(ctx, scope.retrieval(ctx), instance_id=instance_id, clock=clock)
+    for m in mappings:
         key = m.source["id"]
         rows = ctx.conn.execute(
             """SELECT f.ordinal, f.service, f.channel, f.predicate, f.value, f.excerpt,
@@ -216,7 +218,7 @@ def _current_sources(ctx, scope, *, instance_id, clock):
             state="ACTIVE", revision=m.revision, source_revision=m.source_revision, source_hash=m.source_hash,
             external_ref=m.source_uri, purpose=m.source_context_purpose,
             topics=sorted({f["topic"] for f in facts[key]}), facts=[f["ordinal"] for f in facts[key]])
-    return sources, facts
+    return sources, facts, [m.to_dataset_mapping() for m in mappings]
 
 
 def _is_withdrawn(ctx, source_id, revision):
@@ -233,7 +235,7 @@ def _is_withdrawn(ctx, source_id, revision):
 
 def _read_state(ctx, scope, *, instance_id, clock):
     bank = load_bank(ctx, scope)
-    current, facts = _current_sources(ctx, scope, instance_id=instance_id, clock=clock)
+    current, facts, mappings = _current_sources(ctx, scope, instance_id=instance_id, clock=clock)
     withdrawn = set()
     for key, old in bank.sources.items():
         if key in current:
@@ -242,7 +244,7 @@ def _read_state(ctx, scope, *, instance_id, clock):
             withdrawn.add(key)
         else:
             current[key] = dict(old, state="SUSPENDED")
-    return bank, current, facts, withdrawn
+    return bank, current, facts, withdrawn, mappings
 
 
 def _same_sources(recorded, current):
@@ -251,11 +253,31 @@ def _same_sources(recorded, current):
             == {k: {f: v for f, v in s.items() if f != "document_type"} for k, s in current.items()})
 
 
-def _read_texts(tenant, sources, read_text):
+class _StaleBank(Exception):
+    """整批作廢，不能當作個別模型失敗而繼續外送。"""
+
+
+def _bank_guard(session, selected, bank, sources, withdrawn, mappings, instance_id, clock):
+    def current(ctx):
+        latest, now, _, gone, active = _read_state(ctx, bank.scope, instance_id=instance_id, clock=clock)
+        return (latest.bank_id == bank.bank_id and latest.frozen_seq == bank.frozen_seq
+                and gone == withdrawn and active == mappings and _same_sources(sources, now))
+
+    def confirm():
+        with session.command(selected) as ctx:
+            if not current(ctx):
+                raise _StaleBank
+        sync._assert_session_connection_idle(session)
+
+    return current, confirm
+
+
+def _read_texts(tenant, sources, read_text, confirm):
     texts = {}
     for key, source in sources.items():
         if source["state"] != "ACTIVE":
             continue
+        confirm()
         text = read_text(dict(tenant_id=tenant, source_id=key, **{
             k: source[k] for k in ("revision", "source_revision", "source_hash", "external_ref")}))
         if not isinstance(text, SourceText) or (text.tenant_id, text.source_id, text.revision, text.source_hash) != (
@@ -390,12 +412,13 @@ def _question_problem(question, language, passages, values):
 # --- 出題、盲標與凍結 -----------------------------------------------------------
 
 
-def _blind_label(label, question, corpus):
+def _blind_label(label, question, corpus, confirm):
     """盲標者只收到問句與排序固定的全部片段。回傳狀態與它認為支持答案的來源。"""
     if not corpus:
         return "NO_ANSWER", set()
     citations = [dict(chunk=text) for text, _ in corpus]
-    verdict = label(question, dict(citations=citations))
+    verdict = _judged(label, question, dict(citations=citations), confirm)
+    confirm()
     _apply_verdict(verdict, citations)
     return verdict.status, set().union(*(corpus[n - 1][1] for n in verdict.supports))
 
@@ -424,15 +447,18 @@ def refresh_bank(session, scope, bank_scope, *, business, read_text, author, lab
         raise ValueError("出題與標註須為兩次獨立判定")
     with session.command(scope) as ctx:
         tenant = ctx.tenant
-        bank, sources, facts, withdrawn = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
+        bank, sources, facts, withdrawn, mappings = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
     base = dict(bank_id=bank.bank_id, tenant_id=tenant, items=[], retired=[], gaps=[], retryable=False)
     if not sources and not bank.frozen_seq:
         return dict(base, status="NO_ELIGIBLE_SOURCE")
     if (not withdrawn and not bank.gaps and business == bank.business and _same_sources(bank.sources, sources)):
         return dict(base, status="UNCHANGED")
     sync._assert_session_connection_idle(session)
+    current, confirm = _bank_guard(session, scope, bank, sources, withdrawn, mappings, instance_id, clock)
     try:
-        texts = _read_texts(tenant, sources, read_text)
+        texts = _read_texts(tenant, sources, read_text, confirm)
+    except _StaleBank:
+        return dict(base, status="STALE", retryable=True)
     except PermissionError:
         raise
     except Exception as exc:  # noqa: BLE001 - 少一份原文就無法判定沒有答案或衝突，整批留待重試。
@@ -469,6 +495,7 @@ def refresh_bank(session, scope, bank_scope, *, business, read_text, author, lab
         expected = None
         try:
             if question is None or (target.kind != "WITHDRAWN" and problem_of(question)):
+                confirm()
                 question = author(dict(
                     kind=target.kind, business=business["key"], language=bank_scope.language,
                     document_type=target.document_type, passages=list(target.passages),
@@ -480,8 +507,12 @@ def refresh_bank(session, scope, bank_scope, *, business, read_text, author, lab
             if question is None:
                 status, reason = "DECLINED", "AUTHOR_FOUND_NOTHING"
             else:
-                expected, supported = _blind_label(label, question, corpus)
+                expected, supported = _blind_label(label, question, corpus, confirm)
                 status, reason = _judge(target, expected, supported)
+        except _StaleBank:
+            return dict(base, status="STALE", retryable=True)
+        except PermissionError:
+            raise
         except Exception as exc:  # noqa: BLE001 - 模型 SDK 的例外型別不固定。缺題留待下次補，不得當成已出題。
             if target.kind == "WITHDRAWN":
                 # 撤回題只能由仍在題庫的原題推導，此時寫入會使原問句遺失，整批留待重試。
@@ -502,8 +533,7 @@ def refresh_bank(session, scope, bank_scope, *, business, read_text, author, lab
         return dict(base, status="UNCHANGED", gaps=gaps, retryable=retryable)
 
     with session.command(scope) as ctx:
-        latest, now, _, gone = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
-        if latest.frozen_seq != bank.frozen_seq or gone != withdrawn or not _same_sources(sources, now):
+        if not current(ctx):
             return dict(base, status="STALE", retryable=True)
         ctx.audit(FREEZE, bank.bank_id, schema_version=SCHEMA_VERSION, tenant_id=tenant, scope=vars(bank_scope),
                   business=business, sources=sources, items=items, retired=retired, gaps=gaps)
@@ -663,7 +693,7 @@ def measure_bank(session, scope, bank_scope, *, observe, run_id, source_kind="sy
     """
     with session.command(scope) as ctx:
         tenant = ctx.tenant
-        bank, sources, _, withdrawn = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
+        bank, sources, _, withdrawn, mappings = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
         base = dict(bank_id=bank.bank_id, run_id=run_id, measured=[], incomplete=[], errors=[], retryable=False)
         if not bank.frozen_seq:
             return dict(base, status="NO_BANK")
@@ -679,11 +709,17 @@ def measure_bank(session, scope, bank_scope, *, observe, run_id, source_kind="sy
         ctx.audit(MEASURE_START, bank.bank_id, schema_version=SCHEMA_VERSION, tenant_id=tenant, run_id=run_id,
                   frozen_seq=bank.frozen_seq, item_ids=[i["item_id"] for i in pending])
     sync._assert_session_connection_idle(session)
+    current, confirm = _bank_guard(session, scope, bank, sources, withdrawn, mappings, instance_id, clock)
     done, incomplete, errors = [], [], set()
     for item in pending:
         try:
+            confirm()
             entry = _observation(item, tenant, observe(dict(query_id=item["item_id"], question=item["question"])))
             holdout.build_observations_from_retrieval_outcomes(run_id, [entry], require_pinned_engine=False)
+        except _StaleBank:
+            return dict(base, status="STALE", retryable=True)
+        except PermissionError:
+            raise
         except Exception as exc:  # noqa: BLE001 - 檢索或判定失敗不是零命中，保留待測。
             entry = None
             errors.add(type(exc).__name__)
@@ -692,8 +728,7 @@ def measure_bank(session, scope, bank_scope, *, observe, run_id, source_kind="sy
         else:
             done.append(entry)
     with session.command(scope) as ctx:
-        latest, now, _, gone = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
-        if latest.frozen_seq != bank.frozen_seq or gone or not _same_sources(bank.sources, now):
+        if not current(ctx):
             return dict(base, status="STALE", retryable=True)
         if done:
             ctx.audit(MEASURE_RESULT, bank.bank_id, schema_version=SCHEMA_VERSION, tenant_id=tenant, run_id=run_id,
@@ -716,15 +751,27 @@ def retrieval_observer(session, selected, retrieval, bank_scope, judge):
         if getattr(retrieval, attr, None) is not None and getattr(retrieval, attr) != getattr(bank_scope, attr):
             raise PermissionError("檢索依賴的服務或語言與題庫範圍不符")
 
-    def observe(request):
+    def authorized():
         with session.command(selected) as ctx:
             if hasattr(ctx, "require"):
                 ctx.require("MANAGER")
             elif getattr(ctx, "role", None) != "MANAGER":
                 raise PermissionError("需要 MANAGER 權限")
             target = bank_scope.retrieval(ctx)
-            mappings = retrieval.active_mappings(ctx, target)
-        outcome = retrieval.retrieve(_ApprovedScope(**vars(target), mappings=mappings), request["question"])
+            mappings = deepcopy(retrieval.active_mappings(ctx, target))
+        sync._assert_session_connection_idle(session)
+        if not mappings:
+            raise _StaleBank
+        return _ApprovedScope(**vars(target), mappings=mappings)
+
+    def observe(request):
+        before = authorized()
+
+        def confirm():
+            if authorized() != before:
+                raise _StaleBank
+
+        outcome = retrieval.retrieve(deepcopy(before), request["question"])
         if outcome.status not in ("FOUND", "NO_ANSWER"):
             return {}
         payload, verdict = outcome.to_holdout_retrieval_payload(), EvidenceVerdict("NO_ANSWER")
@@ -733,8 +780,11 @@ def retrieval_observer(session, selected, retrieval, bank_scope, judge):
             # 判定器拋例外或回傳不合法判定（_apply_verdict 拒絕）時不得吞掉，
             # 交由 measure_bank 列為 incomplete（retryable=True）供重播補測。
             # 判定器正常回傳的 EvidenceVerdict("UNKNOWN") 屬有效判定，維持現行計分。
-            verdict = judge(request["question"], dict(citations=citations))
+            if any(c["mapping"] not in before.mappings for c in citations):
+                raise _StaleBank
+            verdict = _judged(judge, request["question"], dict(citations=citations), confirm)
             _apply_verdict(verdict, citations)
+        confirm()
         refs = [payload["hits"][n - 1]["ref"] for n in verdict.supports]
         return dict(retrieval=payload, answer=dict(
             abstained=verdict.status == "NO_ANSWER", conflict_detected=verdict.status == "CONFLICT",
@@ -811,7 +861,7 @@ def merchant_projection(ctx, bank_scope, *, thresholds=None, telemetry=None, ins
 
     不含來源原文、檔案位置、雜湊與模型名稱。來源已變動而題庫尚未更新時，受影響的題目不宣稱可以回答。
     """
-    bank, sources, _, withdrawn = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
+    bank, sources, _, withdrawn, mappings = _read_state(ctx, bank_scope, instance_id=instance_id, clock=clock)
     result = dict(schema_version=SCHEMA_VERSION, tenant_id=bank.tenant_id, status="NOT_GENERATED", can_answer=[],
                   unreliable=[], not_measured=[], missing=[], conflicts=[], questions=[],
                   coverage={}, quality=dict(status="NOT_MEASURED", formal_acceptance=False))

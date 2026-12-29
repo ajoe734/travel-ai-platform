@@ -39,7 +39,7 @@ if str(ROOT) not in sys.path:
 from scripts import ragflow_holdout as holdout  # noqa: E402
 from scripts import ragflow_live_measurement as live  # noqa: E402
 from services.source_context.evidence_judge import EvidenceJudge  # noqa: E402
-from services.source_context.knowledge import _apply_verdict  # noqa: E402 - 與正式 search 使用同一段檢查
+from services.source_context.knowledge import _apply_verdict, _judged  # noqa: E402 - 與正式 search 使用同一段檢查
 
 CASES_PATH = live.FIXTURES / "judge-cases.json"
 USED_PATH = live.FIXTURES / "judge-holdout-cases.json"  # DEV-57 已使用過，既有附件已有全部回應，不再重跑
@@ -253,7 +253,9 @@ def judge_case(judge: Callable[..., Any], case: Mapping[str, Any], exchanges: Ex
     exchanges.take()
     started = time.monotonic()
     try:
-        verdict = judge(case["question"], {"citations": citations})
+        # 固定合成語料無商家授權。重播須由同版流程識別該提交的 PendingVerdict。
+        run = getattr(sys.modules[apply.__module__], "_judged", _judged)
+        verdict = run(judge, case["question"], {"citations": citations}, lambda: None)
         row["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
         row["model_status"], row["supports"] = verdict.status, list(verdict.supports)
         try:
