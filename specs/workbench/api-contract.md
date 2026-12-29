@@ -47,6 +47,11 @@
   OPEN 且沒有 Thread 回覆租約的既有案件，包含尚未有工作的案件，標籤取自下一步摘要或案件種類。
   沒有合適案件回空陣列，純讀取者沒有此欄位。成員失效、角色不符或未配置據點角色時，不授予提案權。
 - `get_work_status` 和 `get_home_view` 共用工作識別、類型、案件識別、目標及目前狀態。跨租戶與查無工作均回 `WORK_NOT_FOUND`。
+- 有來源時顯示 `revision`、`updated_at`。等待補件的摘要可含 `input_due_at`，決定期限取自
+  `decision_card.expires_at`。服務改版詳情的 `completion_conditions` 是工作完成條件的說明清單，
+  達成與否須另核對 `completion_record` 和 `completion_evidence`。
+- 受管案件透過 `read_trace` 驗證 `work.trace` 後才查任務和控制。`segments` 與 `notifications`
+  逐筆顯示狀態及證據，`threads` 只列另有 `timeline` 讀權的對話，開啟時仍須重驗。
 - 服務改版仍缺權利確認時，詳情的 `waiting_input.asset_ref` 顯示待確認的素材。決策預覽的 `decision_card` 只顯示同店、同工作、同引用且仍待決定的服務改版。重讀不發行或回傳確認 nonce。
 - 合作渠道列表只投影工作識別、狀態與來源已允許顯示的目標，不傳送商家決策、素材、案件識別或內部執行紀錄。
 - `GET /v1/workbench/works/{id}/status` 和工作深連結回傳 `available_actions`、`stop_requested`、`reconcile`（目前待查的分項 ID 清單）與 `publication_tasks`。每個發布分項有 `task_id`、`channel`、`operation`、`status`。同店 OPERATOR、MANAGER 才能讀取已核對發布單、目標摘要及排程的分項 `schedule`，包含 `control`、`schedule_state`、`due_at`、`sequence`、`reconcile`（布林值）和 `available_actions`。具備 `work.trace` 權限時另投影 `rule`（核准週期、來源、時區與最近結果），具備 `publication.report_manual` 時對唯讀渠道提供 `manual` 與 `REPORT_MANUAL`。人工回報只在授權分項揭露，不列為 `completion_evidence`。
