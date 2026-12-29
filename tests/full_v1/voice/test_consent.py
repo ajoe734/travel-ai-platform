@@ -78,3 +78,40 @@ def test_even_attested_incomplete_or_inconsistent_quote_fails(context, change):
 def test_case_must_belong_to_same_tenant(context):
     context["case"]["tenant_id"] = "other"
     assert consent_evidence(**context) is None
+
+
+@pytest.mark.parametrize("boundary", ["proof", "quote", "replay"])
+def test_recheck_uses_service_time_after_reading_evidence_without_mutating_turn(context, monkeypatch, boundary):
+    from db.repository import fulfillment_repository, voice_repository
+    from services.voice.service import VoiceService
+
+    if boundary == "quote":
+        context["proof"] = replace(context["proof"], expires_at=context["now"] + timedelta(hours=1))
+    stored = consent_evidence(**context)
+    stored["utterance_ref"] = stored.pop("transcript_ref")
+    fields = dict(context["turn"]["confirmed_fields"], consent=stored)
+    saved = dict(context["turn"], transcript_ref=None, confirmed_fields=fields)
+    reads = []
+    monkeypatch.setattr(voice_repository, "lock_session_and_case", lambda *a, **kw: (context["session"], context["case"]))
+    monkeypatch.setattr(voice_repository, "ai_owns_case", lambda case: True)
+    monkeypatch.setattr(voice_repository, "case_actions", lambda *a, **kw: [])
+    monkeypatch.setattr(voice_repository, "latest_turn", lambda *a, **kw: saved)
+
+    def current_quote(conn, *, tenant_id, quote_id):
+        assert (tenant_id, quote_id) == ("t", "q")
+        reads.append("quote")
+        return context["quote"]
+
+    def clock():
+        assert reads[-1] == "quote"
+        reads.append("time")
+        return context["now"] if boundary == "replay" else datetime.fromisoformat(stored["expires_at"])
+
+    monkeypatch.setattr(fulfillment_repository, "get_quote_snapshot", current_quote)
+    service = VoiceService(clock=clock, minimum_confidence=0.9, consent_verifier=lambda *_: context["proof"])
+    for _ in range(2):
+        evidence = service.verify_consent(None, tenant_id="t", case_id="c", session_id="s",
+                                          turn_id="turn", current_quote_id="q")
+        assert evidence == (stored if boundary == "replay" else None)
+        assert saved["confirmed_fields"]["consent"] == stored and saved["transcript_ref"] is None
+    assert reads == ["quote", "time"] * 2

@@ -31,3 +31,22 @@ def test_digest_preserves_original_utf8():
     conn.execute.assert_called_once()
     params = conn.execute.call_args.args[1]
     assert params[3] == sha256(proof.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize("status", ["ACTIVE", "DISCONNECTED"])
+def test_service_rejects_ineligible_session_or_missing_proof_before_write(monkeypatch, status):
+    from services.voice.errors import ResumeChallengeRejected
+    from services.voice.service import VoiceService
+
+    conn = Mock()
+    monkeypatch.setattr(voice_repository, "lock_session_and_case", Mock(return_value=({"status": status}, {})))
+    available = Mock(return_value=True)
+    monkeypatch.setattr(voice_repository, "resume_challenge_can_issue", available)
+    with pytest.raises(ResumeChallengeRejected) as caught:
+        VoiceService().issue_resume_challenge(
+            conn, tenant_id="tenant", session_id="call", proof=" " if status == "DISCONNECTED" else "synthetic",
+            expires_at="2027-01-01T00:00:00Z",
+        )
+    assert caught.value.code == "CASE_RESUME_VERIFICATION_REQUIRED"
+    assert available.call_count == int(status == "DISCONNECTED")
+    conn.execute.assert_not_called()

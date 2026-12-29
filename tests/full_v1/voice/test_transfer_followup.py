@@ -19,7 +19,9 @@ GRANT = ContactGrant(**SCOPE, channel="CALLBACK", contact_ref="contact-1",
 
 @pytest.mark.parametrize("channel", ["CALLBACK", "MESSAGE"])
 def test_plan_only_keeps_granted_channel(channel):
-    assert reply_plan(replace(GRANT, channel=channel), **SCOPE, now=NOW) == {
+    now, plan = reply_plan(lambda *_: replace(GRANT, channel=channel), **SCOPE, clock=lambda: NOW)
+    assert now == NOW
+    assert plan == {
         "mode": channel, "contact_ref": "contact-1", "grant_ref": "grant-1",
         "expires_at": GRANT.expires_at.isoformat(),
     }
@@ -32,7 +34,7 @@ def test_plan_only_keeps_granted_channel(channel):
     replace(GRANT, contact_ref=" "), replace(GRANT, grant_ref=""),
 ])
 def test_no_external_contact_without_scoped_grant(grant):
-    assert reply_plan(grant, **SCOPE, now=NOW) == {"mode": "IN_SESSION_ONLY"}
+    assert reply_plan(lambda *_: grant, **SCOPE, clock=lambda: NOW) == (NOW, {"mode": "IN_SESSION_ONLY"})
 
 
 @pytest.mark.parametrize("reason", ["CORRECTED", "DISCONNECTED", "RESUMED"])
@@ -95,3 +97,58 @@ def test_continuation_uses_original_case_and_grant(monkeypatch, reason, channel,
                     resource_revision=4, payload=summary).items() <= emit.call_args.kwargs.items()
     else:
         emit.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["DISCONNECTED", "RESUMED", "TRANSFER_FAILED"])
+@pytest.mark.parametrize("valid", [True, False])
+def test_lookup_precedes_single_service_clock_read_for_reply_and_event(monkeypatch, reason, valid):
+    from unittest.mock import MagicMock
+
+    from db.repository import work_repository
+    from services.voice.service import VoiceService
+
+    case = dict(demand_revision=2, owner_revision=1, current_owner={"actor_id": "agent"},
+                next_step={"summary": "核對原案"}, case_type="INQUIRY")
+    event = Mock()
+    monkeypatch.setattr(case_repository, "get_case", Mock(return_value=case))
+    monkeypatch.setattr(voice_repository, "case_actions", Mock(return_value=[dict(status="UNKNOWN")]))
+    monkeypatch.setattr(voice_repository, "apply_session_command", Mock(return_value=SESSION))
+    monkeypatch.setattr(voice_repository, "resume_with_challenge", Mock(return_value=SESSION))
+    monkeypatch.setattr(voice_repository, "set_transfer_status", Mock(return_value=dict(
+        status="FAILED", changed=True, case_id="case", session_id="call", provider_result_ref="result")))
+    monkeypatch.setattr(work_repository, "create_work", Mock())
+    monkeypatch.setattr(work_repository, "append_work_event", event)
+    monkeypatch.setattr(outbox_inbox_repository, "append_outbox_event", event)
+    expires = datetime.now(timezone.utc) + timedelta(hours=1)
+    grant = replace(GRANT, expires_at=expires)
+    observed = expires - timedelta(microseconds=1) if valid else expires
+    calls = []
+
+    def lookup(tenant, case, session):
+        calls.append((tenant, case, session))
+        return grant
+
+    def clock():
+        calls.append("clock")
+        return observed
+
+    service = VoiceService(contact_grant_lookup=lookup, clock=clock)
+    conn = MagicMock()
+    if reason == "TRANSFER_FAILED":
+        service.apply_transfer_result(conn, tenant_id="tenant", transfer_id="transfer", status="FAILED",
+                                      provider_result_ref="result")
+        summary = event.call_args.kwargs["payload"]
+    elif reason == "RESUMED":
+        summary = service.resume_session(conn, tenant_id="tenant", session_id="call",
+                                         challenge_id="challenge", proof="synthetic")["continuation"]
+    else:
+        summary = service.disconnect_session(conn, tenant_id="tenant", session_id="call")["continuation"]
+        assert summary["actions"][0]["next_step"] == "RECONCILE"
+    assert summary["reply_plan"] == (dict(mode="CALLBACK", contact_ref="contact-1", grant_ref="grant-1",
+                                          expires_at=expires.isoformat()) if valid else {"mode": "IN_SESSION_ONLY"})
+    assert calls == [("tenant", "case", "call"), "clock"]
+    if reason == "RESUMED":
+        event.assert_not_called()
+    else:
+        event.assert_called_once()
+        assert event.call_args.kwargs["occurred_at"] == observed.isoformat()
