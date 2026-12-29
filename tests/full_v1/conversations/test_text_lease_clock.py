@@ -142,7 +142,14 @@ def test_delayed_reply_needs_trusted_clock_and_never_uses_old_received_at(entry,
     assert accepted.thread["revision"] == original_thread["revision"] + 1
     assert len(accepted.thread["events"]) == len(original_thread["events"]) + 1
     assert "operations" not in accepted.thread
+    assert accepted.thread["events"][:-1] == original_thread["events"]
     assert accepted.thread["events"][-1] == accepted.event
+    assert accepted.event["event_type"] == ("AI_RESPONSE" if entry == "ai" else "HUMAN_RESPONSE")
+    assert accepted.event["owner_revision"] == (ai["output"].state_version if entry == "ai" else human["owner_revision"])
+    assert accepted.event["sequence"] == accepted.event["aggregate_version"] == 2
+    assert accepted.event["channel_sequence"] == 2
+    assert accepted.event["causation_id"] == kwargs["causation_id"]
+    assert accepted.event["correlation_id"] == CORRELATION_ID
     assert accepted.event["content_hash"] == sha256(accepted.rendered_text.encode("utf-8")).hexdigest()
     assert accepted.event["actor"] == {
         "actor_kind": "AI_AGENT" if entry == "ai" else "EMPLOYEE",
@@ -160,6 +167,7 @@ def test_delayed_reply_needs_trusted_clock_and_never_uses_old_received_at(entry,
         append(**dict(kwargs, thread=accepted.thread, now=LATER))
     accepted.event["actor"]["actor_id"] = uid(999)
     assert accepted.thread == before
+    accepted.thread["events"][0]["actor"]["actor_id"] = uid(998)
     assert kwargs["thread"] == original_thread
 
 
@@ -182,3 +190,39 @@ def test_trusted_clock_preserves_owner_and_epoch_checks(entry, visibility):
     with pytest.raises(ReplyAuthorizationError, match=f"epoch {kwargs['owner_epoch']}"):
         append(**dict(kwargs, owner_lease=newer_lease, now=LATER))
     assert kwargs["thread"] == original_thread
+
+
+def test_reply_projection_keeps_role_and_channel_sequence_across_handoff():
+    ai, human = _reply_bases()
+    original = deepcopy(ai["thread"])
+    first = prepare_text_ai_reply_event(**ai, now=LATER, channel_sequence=7)
+    assert first.event["sequence"] == 2 and first.event["channel_sequence"] == 7
+    current = deepcopy(first.thread)
+    human = dict(human, thread=first.thread, now=LATER)
+    # 即使 actor 與 epoch 都相符，另一角色的租約仍然無效。
+    with pytest.raises(ReplyAuthorizationError, match="HUMAN_ACTIVE"):
+        record_text_human_reply_event(**dict(human, owner_lease=_lease("AI_ACTIVE", 2, ACTOR_HUMAN)))
+    with pytest.raises(ReplyAuthorizationError, match="AI_ACTIVE"):
+        prepare_text_ai_reply_event(**dict(ai, owner_lease=_lease("HUMAN_ACTIVE", 1, ACTOR_AI)), now=LATER)
+    with pytest.raises(ValueError, match="channel_sequence"):
+        record_text_human_reply_event(**human, channel_sequence=7)
+    with pytest.raises(ValueError, match="event_id"):
+        record_text_human_reply_event(**dict(human, event_id=first.event["event_id"]))
+    second = record_text_human_reply_event(**human)
+    assert second.event["sequence"] == second.event["aggregate_version"] == 3
+    assert second.event["channel_sequence"] == 8
+    assert second.thread["events"] == [*original["events"], first.event, second.event]
+    assert first.thread == current and ai["thread"] == original
+
+
+def test_ai_reply_requires_agent_context_and_keeps_proposal_snapshot_isolated():
+    from tests.full_v1.conversations.test_text_proposal_binding import _reply_and_scope
+
+    reply, trusted = _reply_and_scope()
+    original, snapshot = deepcopy(reply["thread"]), deepcopy(trusted)
+    with pytest.raises(ReplyAuthorizationError, match="agent_context"):
+        prepare_text_ai_reply_event(**reply, **dict(trusted, agent_context=None))
+    accepted = prepare_text_ai_reply_event(**reply, **trusted)
+    accepted.event["proposal"]["id"] = uid(999)
+    assert accepted.thread["events"][-1]["proposal"] == snapshot["proposal"]["proposal"]
+    assert trusted == snapshot and reply["thread"] == original
