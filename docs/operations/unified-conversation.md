@@ -61,6 +61,8 @@
 - **inbound 未放行時不寫入也不 ACK。** 轉送者須保留原事件，開放後以原 `source_event_id` 重送。轉送者沒有保留能力時，不可停這個渠道，須先改由既有入口接手。
 - **turn 在每次重讀授權時重新判定。** 停寫後，同一 binding 沒有 `PENDING`、`UNKNOWN` 或 `ACCEPTED` 收據就不呼叫模型。有未決收據時移除全部提案，只能用 `receipt.lookup` 以原鍵查核。模型執行期間停寫，也不會再投遞回覆。已送往供應商的操作不會中斷，結果照常記錄。
 - **語音閘道的即時工具呼叫**由 `GatewayStore` 判定，見下節。
+- **轉接受理結果未落帳時**，`transfer-evidence` 僅以原鍵查核。`PRODUCTION` 租戶的可信路由與閘道會話均須為 `REAL_MEDIA_CARRIER`。掛斷或程序重啟後，仍可在授權有效時核對原會話與收據。層級、會話歸屬、傳輸或版本不一致時，結果維持未知，不補記也不重送。
+- **接通與真人交還回覆遺失時**，`transfer_result` 與 `release` 僅在交接收據查核路徑比對向前一代的閘道會話狀態，一般操作（`ingest`、工具執行、續接、錄音、新轉接、`query_progress`、`correct` 與非接通狀態）仍維持原 `_current()` 檢查。接通重播以原操作鍵查回 `TransferRecord` 收據，交還重播以唯一且相符的 `human_owner_released` 回呼、原轉接之 `attempt_evidence`（含已驗證的接通證據）、`RETURN` 原始操作證據與當次五組證據重讀確認，僅補缺失的本機紀錄且不重送外部轉接或交還；交還後晚到的舊接通回報不倒退通話及 Thread 版本。
 - 租約動作不受開關限制，停寫時仍可由真人接手、停用或關閉。停寫期間交還 AI 不會恢復 AI 回覆。
 
 ### 語音閘道的工具呼叫
@@ -216,6 +218,18 @@ git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inboun
 ### `DEV-FIX-DE5EEA8BEB3D1F41`：通話先關閉的轉接失敗
 
 原卡為 `VOICE-E2E-TRAVEL-01`，接回位置是該卡 `canary_recovery` 的在途核對與回退步驟。規則、重現提交與逐項證據見[轉接契約](../../specs/full_v1/voice/transfer_followup.md#dev-fix-de5eea8beb3d1f41-通話先關閉的轉接結果)。`measure_unresolved` 沒有修改，計數由轉接的正式結果歸零。
+
+### `FV1-RETIRE-DUPLICATES-DEV-4`：語音轉接及真人交還的原鍵查核與交易復原
+
+原卡為 `FV1-RETIRE-DUPLICATES`。本子卡接回 `codex/fv1-application-integrated-draft` 中 `518359d3`、`c8170100`、`728093a49b9af974c504bc0243601e2697d73f69`（`c34a2418` 為同一增量）的語音轉接與真人交還差異，保留 Codex 作者紀錄及 `#574`（`8f930318`）的 `audio_available` API 與回歸，未合併工作台或受管錄音草稿。原母卡保留營運前置、`5316085f` 的最終入口遷移、整體 UI／J 回歸，以及真實渠道退役與 `canary_recovery` 條件。
+
+| 驗收項 | 原始碼依據與修改位置 | 舊版 `f54a7035` 重現 → 修正版結果 | 驗證方式與範圍 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 轉接原會話與媒體層級查核（`518359d3`） | `TravelGateway._verified_session`、`reconcile_transfer`、`GatewayStore._lock` | 舊版 `PRODUCTION` 接受非真實媒體層級且未先核對會話即查收據（4 例失敗）→ 須路由與閘道均為 `REAL_MEDIA_CARRIER` 且歸屬相符才補記 | 模擬：`test_production_transfer_lookup_after_hangup_and_restart_requires_real_tier`、`test_transfer_lookup_rejects_mismatched_gateway_session_before_reading_receipt`；PG 測試：`test_formal_thread_runtime_reconcile_after_hangup_restart_and_tier_check` | 本機無 PostgreSQL 16；PG 實跑待核准後 hosted `db-repository-tests` |
+| 原鍵補記接通與交還後防倒退（`c8170100`） | `TravelGateway._handoff_session`、`_bridge_receipt`、`transfer_result` | 舊版接通提交失敗／回覆遺失回 `stale gateway binding` 或 `admission identity changed`，交還後舊接通重播失敗，空字串 `connected_ref=""` 誤穿透 → 以原操作收據補記一次且不倒退新世代，拒絕空白／非空不符之 `connected_ref` | 模擬：`test_bridge_replay_*`、`test_non_connected_transfer_rejects_connected_evidence`；PG 測試：`test_bridge_commit_failure_recovers_by_original_receipt_in_pg` | 同上；外部閘道為合成 `VoiceGatewayBoundary` |
+| 真人交還交易復原與五組證據重讀（`728093a4`／`c34a2418`） | `TravelGateway._handback_receipt`、`release`、`GatewayStore.handback`、`_verify_resume` | 舊版 `test_handback_replays_once_with_the_same_human_and_fresh_reads[gateway-False]` 回 `PermissionError: stale gateway binding` → 閘道回覆遺失、提交前失敗與提交後回覆遺失均以唯一回呼與原轉接查核，重讀五組證據並保留一次 `RETURN`／`RESUME` | 模擬：`tests/full_v1/voice/test_gateway_handback.py`；PG 測試：`tests/db/full_v1_voice/test_gateway_handback.py` | 同上；不含真實電話與真實渠道流量 |
+| 移除重複查核與保留 `#574` | `GatewayStore.handback` 統一走 `attempt_evidence()`（移除手寫 `SELECT 1 FROM voice_transfer`）；保留 `TravelGateway.query_progress(..., audio_available: bool)` | 統一收斂接通證據驗證，且 `_verify_resume` 嚴格檢查 `reads` 僅含五組鍵、`_handback_receipt` 檢查非空白字串 | 模擬：168 項（`test_travel_gateway.py` + `test_gateway_handback.py`，含 `#574` 全數回歸）通過 | PG 實跑與完整 CI 待審查核准後由 `ci-full` 對同 SHA 執行 |
+| 操作說明與獨立 PG 回歸檔 | 本文第 2 節與本節；新增 `tests/db/full_v1_voice/test_gateway_handback.py`（未改 `test_travel_gateway_pg.py`） | 文件同步並覆蓋所有既有呼叫端（`threads.py`、`__main__.py`、`api_server.py`） | 本機：`validate_repository.py`、非 DB 回歸與 PG `--collect-only`；hosted：`pr-fast`（`validate-fast`） | `db-repository-tests`、真實供應商與 `canary_recovery` 未執行 |
 
 ## 7. 限制與後續交接（`VOICE-E2E-TRAVEL-01`）
 
