@@ -44,6 +44,7 @@ ATTACHMENT_PURPOSES = frozenset({"INQUIRY_ATTACHMENT", "BOOKING_DOCUMENT", "COMP
 ATTACHMENT_MEDIA_KINDS = frozenset({"IMAGE", "DOCUMENT", "AUDIO", "VIDEO"})
 _TRAVELER_EVENT_TYPES = frozenset({"INBOUND_MESSAGE", "AI_RESPONSE", "HUMAN_RESPONSE"})
 _VERIFY_STATUSES = frozenset({"VERIFIED", "FAILED", "EXPIRED", "MISMATCH"})
+_SESSION_ORDER = {"CLOSED": 0, "DISCONNECTED": 0, "CONNECTING": 1, "TRANSFERRING": 1, "ACTIVE": 2}
 
 
 @dataclass(frozen=True)
@@ -619,6 +620,33 @@ class TravelerWork:
             now=ownership.database_now(conn), lease=lease,
         )
 
+    @staticmethod
+    def _project_sessions(history: Mapping[str, Any], tenant_id: str, case_id: str) -> list[dict[str, str]]:
+        channels = {room["conversation"]["id"]: room["channel_type"] for room in history["conversations"]}
+        case_ref = dict(tenant_id=tenant_id, id=case_id)
+        first_seq: dict[str, int] = {}
+        for event in history.get("events") or ():
+            sid = (event.get("session") or {}).get("id")
+            seq = event.get("sequence")
+            if isinstance(sid, str) and type(seq) is int:
+                if sid not in first_seq or seq < first_seq[sid]:
+                    first_seq[sid] = seq
+        matched = [
+            s for s in history["sessions"]
+            if s.get("conversation", {}).get("id") in channels
+            and (s.get("case") is None or s.get("case") == case_ref)
+        ]
+        ordered = sorted(
+            matched,
+            key=lambda s: (
+                _SESSION_ORDER.get(s.get("status"), 1),
+                first_seq.get((s.get("session") or {}).get("id"), 10**18),
+                channels[s["conversation"]["id"]],
+                (s.get("session") or {}).get("id", ""),
+            ),
+        )
+        return [dict(channel=channels[s["conversation"]["id"]], status=s["status"]) for s in ordered]
+
     def _traveler_timeline(self, conn, context, work, history, lease):
         timeline = self._project_traveler_timeline(conn, context, work, history, lease)
         visible = [
@@ -637,14 +665,7 @@ class TravelerWork:
                  content_available=e["event_id"] in readable)
             for e in visible
         ]
-        channels = {room["conversation"]["id"]: room["channel_type"] for room in history["conversations"]}
-        case_ref = dict(tenant_id=context.tenant_id, id=work["case_id"])
-        sessions = [
-            dict(channel=channels[s["conversation"]["id"]], status=s["status"])
-            for s in history["sessions"]
-            if s.get("conversation", {}).get("id") in channels
-            and (s.get("case") is None or s.get("case") == case_ref)
-        ]
+        sessions = self._project_sessions(history, context.tenant_id, work["case_id"])
         return events, sessions
 
     def _valid_managed_attachment(
@@ -706,15 +727,8 @@ class TravelerWork:
                 if receipts:
                     view["receipts"] = receipts
             elif "schema_version" in history:
-                channels = {room["conversation"]["id"]: room["channel_type"] for room in history["conversations"]}
-                case_ref = dict(tenant_id=context.tenant_id, id=work["case_id"])
                 view["events"] = []
-                view["sessions"] = [
-                    dict(channel=channels[s["conversation"]["id"]], status=s["status"])
-                    for s in history["sessions"]
-                    if s.get("conversation", {}).get("id") in channels
-                    and (s.get("case") is None or s.get("case") == case_ref)
-                ]
+                view["sessions"] = self._project_sessions(history, context.tenant_id, work["case_id"])
             if self.threads.canary_open(conn, context, read["thread"]["id"],
                                         session_id=context.session_id, case_id=work["case_id"]):
                 actions.extend(("ask", "correct"))

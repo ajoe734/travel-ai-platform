@@ -180,6 +180,13 @@ def _setup_two_refund_cases(conn, manager, north, south, app_database_url):
     for idx, loc in enumerate((north, second), 1):
         source, selection, _, _ = prepare(conn, (actor, loc, south), purpose="REFUND")
         payment = source.approved["plan"]["order"]["payment"]
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+            conn.execute(
+                """UPDATE order_record SET payment_collector_account=%s,payment_external_transaction_id=%s,
+                   payment_captured_amount_minor_units=%s,payment_captured_currency=total_currency
+                   WHERE tenant_id=%s AND id=%s""",
+                (payment["collector"], payment["transaction"], str(payment["captured"]), tenant, loc["order"]),
+            )
         source.actor = actor
         source.changes.update(
             budget="original:" + payment["id"],

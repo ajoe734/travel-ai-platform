@@ -465,7 +465,10 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
             caps.add(CONTACT_MESSAGE)
         return frozenset(caps)
 
-    class DynamicSessions:
+    class DynamicSessions(StaticSessionResolver):
+        def __init__(self):
+            super().__init__({})
+
         def resolve(self, authorization):
             if authorization == "Bearer guest":
                 return AuthenticatedContext(tenant, customer, "TRAVELER", current_guest_caps(), session_id=session)
@@ -679,7 +682,7 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
             "SELECT encode(payload,'escape') FROM conversation_content WHERE tenant_id=%s AND event_id=%s AND kind='TEXT'",
             (tenant, msg_1),
         )
-        raw_text.fetchall()  # 尚無授權，app_role 讀不到
+        assert raw_text.fetchall() == []  # 尚無授權，app_role 讀不到
 
     merchant_consent = _authorize_event(
         admin_database_url, tenant, thread, case, session, msg_1, cref, chash,

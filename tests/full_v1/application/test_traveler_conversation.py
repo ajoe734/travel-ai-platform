@@ -419,8 +419,8 @@ def test_traveler_ask_correct_attach_resume_and_read_text(chat):
     assert st == 200
     assert "resume" in view["contact"]["available_actions"]
     assert view["contact"]["sessions"] == [
-        {"channel": "WEB", "status": "ACTIVE"},
         {"channel": "VOICE", "status": "DISCONNECTED"},
+        {"channel": "WEB", "status": "ACTIVE"},
     ]
     # 旅客 events 只含 traveler_visible（init + ask + correct + inquiry attach + resume = 5），不含 internal/restricted 補件
     visible_ids = {e["event_id"] for e in view["contact"]["events"]}
@@ -960,3 +960,47 @@ def test_establish_verified_link_first_create_and_wsgi_verify_forbid_append_only
         "status": "VERIFIED", "challenge_id": CHALLENGE_ID, "verified_at": NOW, "work_id": chat.work_id,
     }
     assert len(wsgi_appends) == 1 and len(wsgi_issues) == 2
+
+
+@pytest.mark.parametrize("with_events", [True, False])
+@pytest.mark.parametrize("order", ["web_first", "voice_first"])
+def test_contact_sessions_ordering_is_deterministic_across_uuid_orders(chat, monkeypatch, with_events, order):
+    """F13: channel_session 無 created_at 且 DB 依隨機 s.id 排序；contact.sessions 須固定將已斷線／已結束置前、進行中置後。"""
+    web_session = dict(
+        schema_version="1.0", tenant_id=TENANT, session=ref(12), conversation=ref(3),
+        provider_session_ref="prov-web", status="ACTIVE", case=ref(13),
+    )
+    voice_session = dict(
+        schema_version="1.0", tenant_id=TENANT, session=ref(31), conversation=ref(32),
+        provider_session_ref="prov-voice", status="DISCONNECTED", case=ref(13),
+    )
+    sessions_ordered = [web_session, voice_session] if order == "web_first" else [voice_session, web_session]
+    base_history = chat.build_history
+
+    def reordered_history():
+        hist = base_history()
+        hist["conversations"].append(dict(
+            schema_version="1.1", tenant_id=TENANT, conversation=ref(32),
+            channel_type="VOICE", external_ref="ext-32", account=ref(21),
+        ))
+        hist["sessions"] = list(sessions_ordered)
+        return hist
+
+    if with_events:
+        st, ask_res, _ = chat.post("ask", {"message": "確認排序"}, key=MSG_KEY_1)
+        assert (st, ask_res["outcome"]) == (200, "CREATED")
+        chat.sync_revisions()
+        monkeypatch.setattr(text, "load_text_thread_state", lambda conn, *, thread_id: reordered_history())
+        st, view, _ = chat.get()
+        assert st == 200
+        assert view["contact"]["sessions"] == [
+            {"channel": "VOICE", "status": "DISCONNECTED"},
+            {"channel": "WEB", "status": "ACTIVE"},
+        ]
+    else:
+        chat.events.clear()
+        chat.sync_revisions()
+        assert traveler_mod.TravelerWork._project_sessions(reordered_history(), TENANT, chat.case_id) == [
+            {"channel": "VOICE", "status": "DISCONNECTED"},
+            {"channel": "WEB", "status": "ACTIVE"},
+        ]

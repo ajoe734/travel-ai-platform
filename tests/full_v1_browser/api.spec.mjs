@@ -442,14 +442,20 @@ async function travelerBooking({ open, signIn }, touch) {
   await input(page, 'traveler-ask-message', '請問可加購機場接送嗎？');
   await host.send('cut', { action: 'ask' });
   await press(guest, 'traveler-ask-btn', 'ask');
+  await expect.poll(() => posts('ask').length).toBe(1);
   const asked = only(posts('ask'));
   expect(asked.key).toMatch(UUID);
   await expect(page.locator(`[data-traveler-event-id="${asked.key}"]`)).toBeVisible();
   await input(page, 'traveler-correct-text', '改成 3 人入住');
   await press(guest, 'traveler-correct-btn', 'correct');
+  await expect.poll(() => posts('correct').length).toBe(1);
+  const corrected = only(posts('correct'));
+  expect(corrected.key).toMatch(UUID);
+  await expect(page.locator(`[data-traveler-event-id="${corrected.key}"]`)).toBeVisible();
   await page.selectOption('#traveler-attach-id', host.attachment_booking);
   await input(page, 'traveler-attach-note', '補充說明');
   await press(guest, 'traveler-attach-btn', 'attach');
+  await expect.poll(() => posts('attach').length).toBe(1);
   const attached = only(posts('attach'));
   expect(attached.body).toEqual({
     attachment_id: host.attachment_booking, purpose: 'BOOKING_DOCUMENT', note: '補充說明',
@@ -459,6 +465,10 @@ async function travelerBooking({ open, signIn }, touch) {
   await input(page, 'traveler-resume-ref', 'voice-prev');
   await input(page, 'traveler-resume-message', '接續通話確認日期');
   await press(guest, 'traveler-resume-btn', 'resume');
+  await expect.poll(() => posts('resume').length).toBe(1);
+  const resumed = only(posts('resume'));
+  expect(resumed.key).toMatch(UUID);
+  await expect(page.locator(`[data-traveler-event-id="${resumed.key}"]`)).toBeVisible();
   expect(await host.facts()).toMatchObject({
     inbound_messages: 5, retained_texts: 4,
     attachment_evidence: [['internal', 1, 'BOOKING_DOCUMENT']],
