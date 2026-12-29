@@ -46,6 +46,7 @@ from services.onboarding.verticals import (
 )
 from services.workbench.service import WorkbenchService
 from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
+from tests.full_v1.onboarding.question_bank_fixture import Merchant
 
 AT = "2026-12-26T10:00:00Z"
 NOW = datetime.fromisoformat(AT)
@@ -625,6 +626,207 @@ def test_start_rejects_invalid_services_vertical_configs_and_sources():
         api.change(ctx, "OTA", 0, "START", services=["diving_school"], sources=(cross_channel_src,))
     assert ctx.conn.verticals == []
     assert ctx.conn.revisions == []
+
+
+_START_SERVICES = pytest.mark.parametrize(
+    "services", [["lodging"], ["dive"], ["lodging", "dive"]], ids=["builtin", "custom", "mixed"],
+)
+
+
+@_START_SERVICES
+@pytest.mark.parametrize(("selection", "loaded"), [
+    ({}, True), ({"sources": []}, False), ({"sources": ["shared", {"ref": "shared"}]}, True),
+], ids=["omitted", "empty", "explicit"])
+def test_start_shared_faq_selection(services, selection, loaded):
+    ctx = _FakeCtx("shop")
+    doc = _src(Scope("shop", "shop"), "shared", fields=("faq",), version="v2")
+    api = Onboarding({}, source_resolver=lambda *_: (doc,))
+    result = api.change(ctx, "OTA", 0, "START", services=services, work=["faq"], **selection)
+    view = api.resume(ctx, "OTA")
+    assert view["sources"] == ([dict(asdict(doc), next_step=None)] if loaded else [])
+    assert view["work"] == ("faq",)
+    if "dive" in services:
+        assert result["detail"]["vertical_drafts"]["dive"]["version"] == "v1"
+    else:
+        assert result["detail"] == {} and not ctx.conn.verticals
+        assert "vertical_configs" not in json.loads(ctx.conn.revisions[0][6].obj["progress"])
+
+
+@_START_SERVICES
+def test_start_authoritative_json_and_trusted_source(services):
+    ctx = _FakeCtx("shop")
+    scope = Scope("shop", "shop")
+    doc = _src(scope, "registered", state=ReadState.MISSING_AUTHORIZATION, version="v3")
+    trusted = _src(scope, "server-doc", fields=("faq",), vertical=services[0])
+    api = Onboarding({}, source_resolver=lambda *_: (doc,))
+    forged = dict(json.loads(json.dumps(asdict(doc))), state="READ", fields=["private_field"],
+                  operations=["booking"], version="forged")
+    api.change(ctx, "OTA", 0, "START", services=services, work=["faq"], sources=[forged, trusted])
+    view = api.resume(ctx, "OTA")
+    assert view["sources"] == [dict(asdict(doc), next_step="AUTHORIZE"), dict(asdict(trusted), next_step=None)]
+    assert "private_field" not in str(view["verticals"])
+
+
+@_START_SERVICES
+def test_start_autoload_filters_scope_and_uses_latest_document_once(services):
+    ctx = _FakeCtx("shop")
+    row = dict(tenant_id="shop", channel="OTA", observed_at=NOW, source_id="guide", revision=2,
+               source_revision="v2", predicate="description")
+    ctx.conn.context_sources.extend([
+        row, dict(row, predicate="breakfast"), dict(row, revision=1, source_revision="v1", predicate="old_field"),
+        dict(row, source_id="revoked", usage="HISTORICAL_ONLY"), dict(row, source_id="pending", confirmed=False),
+        dict(row, source_id="foreign-account", account_channel="DIRECT"),
+    ])
+    scope = Scope("shop", "shop")
+    registry = [
+        _src(scope, "rooms", fields=("check_in",), vertical="lodging"),
+        _src(scope, "gear", fields=("equipment",), vertical="dive"),
+        _src(scope, "bus", vertical="transport"), _src(scope, "direct", channel="DIRECT"),
+        _src(Scope("other", "other"), "foreign"),
+    ]
+    api = Onboarding({}, source_resolver=lambda *_: registry)
+    api.change(ctx, "OTA", 0, "START", services=services, work=["faq"])
+    view = api.resume(ctx, "OTA")
+    assert [(s["ref"], s["version"], s["fields"]) for s in view["sources"]] == [
+        ("guide", "v2", ("faq",)),
+        *((s.ref, s.version, s.fields) for s in registry[:2] if s.vertical in services),
+    ]
+    if "dive" in services:
+        assert view["verticals"]["dive"]["document_fields"] == ["equipment"]
+
+
+@_START_SERVICES
+def test_start_rejects_unregistered_or_inapplicable_sources_before_writing(services):
+    ctx = _FakeCtx("shop")
+    scope = Scope("shop", "shop")
+    shared = _src(scope, "shared", fields=("faq",))
+    foreign = _src(Scope("other", "other"), "foreign")
+    direct = _src(scope, "direct", channel="DIRECT")
+    bus = _src(scope, "bus", vertical="transport")
+    ctx.conn.context_sources.append(dict(
+        tenant_id="shop", channel="OTA", source_id="revoked", source_revision="v2",
+        revision=2, observed_at=NOW, predicate="description", usage="HISTORICAL_ONLY",
+    ))
+    api = Onboarding({}, source_resolver=lambda *_: (shared, foreign, direct, bus))
+    for bad in (
+        "missing", "revoked", "foreign", "direct", "bus", foreign, direct, bus,
+        {"ref": "shared", "scope": asdict(foreign.scope)}, {"ref": "shared", "applies_to": "DIRECT"},
+        {"ref": "shared", "vertical": "transport"}, {"ref": "bus", "vertical": services[0]},
+        {"ref": " "}, None,
+    ):
+        with pytest.raises(ValueError, match="來源"):
+            api.change(ctx, "OTA", 0, "START", services=services, work=["faq"], sources=["shared", bad])
+        assert not ctx.conn.revisions and not ctx.conn.verticals
+
+
+@pytest.mark.parametrize("args", [
+    {"services": []}, {"services": "dive"}, {"work": {"faq": True}}, {"sources": "shared"}, {"sources": {}},
+])
+def test_start_invalid_sequences_do_not_create_revisions(args):
+    ctx = _FakeCtx("shop")
+    options = {"services": ["lodging"], "work": ["faq"], **args}
+    with pytest.raises(ValueError):
+        Onboarding({}).change(ctx, "OTA", 0, "START", **options)
+    assert not ctx.conn.revisions and not ctx.conn.verticals
+
+
+@_START_SERVICES
+def test_start_source_checks_finish_before_draft_writes(services):
+    ctx = _FakeCtx("shop")
+    scope = Scope("shop", "shop")
+    current = _src(scope, "shared", fields=("faq",), version="v2")
+    stale = replace(current, observed_at="2026-12-25T10:00:00Z", version="v1")
+    api = Onboarding({})
+    with pytest.raises(ValueError, match="過期觀察"):
+        api.change(ctx, "OTA", 0, "START", services=services, work=["faq"], sources=[current, stale])
+    account = _src(scope, "pms", operations=("booking",))
+    ctx.conn.accounts.add(("shop", "pms", "DIRECT"))
+    with pytest.raises(PermissionError, match="操作帳號與渠道不符"):
+        api.change(ctx, "OTA", 0, "START", services=services, work=["faq"], sources=[current, account])
+    ctx.conn.accounts.add(("shop", "pms", "OTA"))
+    with pytest.raises(ValueError, match="未知操作責任"):
+        api.change(ctx, "OTA", 0, "START", services=services, work=["faq"],
+                   sources=[current, replace(account, operations=("faq",))])
+    assert not ctx.conn.revisions and not ctx.conn.verticals
+
+
+def test_start_draft_receives_each_document_once_at_its_final_version():
+    ctx = _FakeCtx("shop")
+    doc = _src(Scope("shop", "shop"), "guide", fields=("equipment",), version="v2")
+    old = replace(doc, version="v1", observed_at="2026-12-25T10:00:00Z", fields=("obsolete",))
+    seen = []
+
+    def drafter(*, vertical_key, description, sources):
+        seen.append((vertical_key, sources))
+        return {}
+
+    api = Onboarding({}, source_resolver=lambda *_: (doc,), vertical_drafter=drafter)
+    api.change(ctx, "OTA", 0, "START", services=["lodging", "dive"], work=["faq"],
+               sources=[old, "guide", {"ref": "guide"}])
+    view = api.resume(ctx, "OTA")
+    assert seen == [("dive", (doc,))]
+    assert view["verticals"]["dive"]["document_fields"] == ["equipment"]
+    assert view["sources"] == [dict(asdict(doc), next_step=None)]
+
+
+@pytest.mark.parametrize("services", [["lodging", "agency"], ["dive", "kayak"], ["lodging", "dive"]])
+def test_start_rejects_conflicting_bindings_for_one_document(services):
+    ctx = _FakeCtx("shop")
+    doc = _src(Scope("shop", "shop"), "guide", fields=("equipment",))
+    api = Onboarding({}, source_resolver=lambda *_: (doc,))
+    with pytest.raises(ValueError, match="來源.*業態"):
+        api.change(ctx, "OTA", 0, "START", services=services, work=["faq"],
+                   sources=[{"ref": doc.ref, "vertical": service} for service in services])
+    assert not ctx.conn.revisions and not ctx.conn.verticals
+
+
+@pytest.mark.parametrize("args", [{}, {"work": None}, {"work": []}, {"work": ["equipment"]}])
+def test_start_builtin_still_requires_applicable_work(args):
+    ctx = _FakeCtx("shop")
+    with pytest.raises(ValueError, match="工作"):
+        Onboarding({}).change(ctx, "OTA", 0, "START", services=["lodging"], sources=[], **args)
+    assert not ctx.conn.revisions and not ctx.conn.verticals
+
+
+@_START_SERVICES
+def test_start_invalid_source_does_not_dispatch_indexed_document(services):
+    store = Merchant()
+    api = store.api
+    early = api.source_dispatcher.reconcile_document_index(
+        store.session, store.scope, **store.target, ingestion_connector=store.connector,
+    )
+    assert early["index_change"]["status"] == "ONBOARDING_NOT_STARTED"
+    before = list(store.db.audits)
+    with pytest.raises(ValueError, match="找不到已登記"):
+        api.change_with_question_bank(
+            store.session, store.scope, "LINE", 0, "START", services=services, work=["faq"], sources=["missing"],
+        )
+    assert not store.db.revisions and not store.db.verticals and store.db.audits == before
+    assert not store.reads and not store.asked and not store.labelled and not store.observed
+
+
+def test_start_indexed_document_selects_builtin_vertical_and_replay_is_unchanged():
+    store = Merchant()
+    api = store.api
+    doc = _src(Scope(store.tenant, store.tenant), store.source, fields=("faq",), channel="LINE", version="etag-v1")
+    api.source_resolver = lambda *_: (doc,)
+    early = api.source_dispatcher.reconcile_document_index(
+        store.session, store.scope, **store.target, ingestion_connector=store.connector,
+    )
+    assert early["index_change"]["status"] == "ONBOARDING_NOT_STARTED"
+    result = api.change_with_question_bank(
+        store.session, store.scope, "LINE", 0, "START", services=["lodging", "agency"], work=["faq"],
+        sources=[{"ref": doc.ref, "vertical": "lodging", "version": "forged"}],
+    )
+    refresh, = result["question_bank_refresh"]
+    assert refresh["index_change"] and refresh["index_change"]["status"] == "MEASURED", refresh
+    assert store.bank().business["key"] == "lodging"
+    assert store.items("ANSWERABLE")[0]["basis"][0]["source_id"] == doc.ref
+    before = list(store.reads), list(store.asked), list(store.observed)
+    replay = api.change_with_question_bank(store.session, store.scope, "LINE", 1, "REPLAY_SOURCE", **store.target)
+    assert replay["source"]["index_change"]["status"] == "UNCHANGED"
+    assert (store.reads, store.asked, store.observed) == before
+    assert len(store.db.revisions) == 1 and not store.db.verticals
 
 
 def test_builtin_verticals_and_legacy_v1_snapshot_unchanged():
