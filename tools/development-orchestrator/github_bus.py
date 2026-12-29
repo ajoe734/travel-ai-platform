@@ -32,7 +32,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
-from control_plane.domain.chair_policy import CANCELLED_CI_RETRY, candidate_ci_recovery_identity
+from control_plane.domain.chair_policy import CANCELLED_CI_RETRY, HANDOFF_KEYS, candidate_ci_recovery_identity
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -858,7 +858,8 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         # Never fall back to an owner/current branch or another PR when the
         # locked identity is absent or the live observation cannot confirm it.
         if (
-            not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)
+            task_pr["url"] != f"https://github.com/{repo}/pull/{task_pr['number']}"
+            or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)
             or not candidate_branch
             or candidate_branch == "not_applicable"
             or task.get("mutates_canonical") is False
@@ -1282,6 +1283,8 @@ def candidate_pr_for_task(
     candidate_sha = str(task.get("candidate_sha") or "").strip()
     task_pr = bound_task_pr(task, branch, candidate_sha)
     if task_pr:
+        if task_pr["url"] != f"https://github.com/{repo}/pull/{task_pr['number']}":
+            return None
         entry["review_pr"] = task_pr
         return int(task_pr["number"])
 
@@ -2204,13 +2207,17 @@ def _record_full_ci_observed_workflows(
         candidate_sha=candidate_sha,
         operation_key=operation_key,
     )
-    if not same_obs or (existing_obs or {}).get("workflows") != merged_observed:
+    created = dict(existing_obs.get("created_at") or {}) if same_obs else {}
+    created.update({item["workflow"]: item["created_at"] for item in required_items if item.get("created_at")})
+    if (not same_obs or existing_obs.get("workflows") != merged_observed
+            or existing_obs.get("created_at") != created):
         entry["full_ci_observed"] = {
             "repo": repo,
             "pr": number,
             "candidate_sha": candidate_sha,
             "operation_key": operation_key,
             "workflows": merged_observed,
+            "created_at": created,
             "updated_at": _iso_now_dt().isoformat().replace("+00:00", "Z"),
         }
         changed = True
@@ -2319,6 +2326,208 @@ def _record_full_ci_trigger_retry(
     _persist_bus_state_if_configured(config, bus_state)
 
 
+def _candidate_full_ci_gate(
+    config: dict[str, Any], entry: dict[str, Any], repo: str, number: int, task: dict[str, Any],
+    observation: dict[str, Any],
+) -> dict[str, Any]:
+    """同步各入口共用同一排序，已觀測的新執行暫時漏列時不能退回較舊結果。"""
+    sha = task["candidate_sha"]
+    gate = evaluate_full_ci_gate(config, repo, number, sha, observation,
+                                 candidate_branch=str(task.get("candidate_branch") or ""))
+    prior = entry.get("full_ci_observed")
+    if not _same_full_ci_operation(prior, repo=repo, number=number, candidate_sha=sha,
+                                   operation_key=_full_ci_operation_key(config, repo, number, sha)):
+        return gate
+    for item in gate["workflows"]:
+        name = item["workflow"]
+        known = (prior.get("workflows") or {}).get(name)
+        created = _parse_iso((prior.get("created_at") or {}).get(name))
+        if not created or not isinstance(known, int) or not item.get("created_at"):
+            continue
+        if (_parse_iso(item["created_at"]), item["run_id"]) < (created, known):
+            gate.update(satisfied=False, failed=False, lookup_failed=True, workflow_runs_verified=False,
+                        reason="newer_workflow_not_visible",
+                        detail=f"Missing previously observed '{name}' run {known}. Waiting for current evidence.")
+            break
+    return gate
+
+
+def _current_approval(task: dict[str, Any], repo: str, number: int) -> bool:
+    """看板已核准的原交接，包含可被 start 撤銷的世代。"""
+    identity = {key: task.get(key) for key in HANDOFF_KEYS}
+    return (
+        all(isinstance(value, str) and value.strip() for value in identity.values())
+        and task.get("candidate_review_handoff") == identity
+        and identity["owner"].casefold() != identity["reviewer"].casefold()
+        and task.get("status") == "integrating" and task.get("mutates_canonical") is not False
+        and not task.get("merge_sha") and not task.get("candidate_ci_repair")
+        and task.get("pr_url") == f"https://github.com/{repo}/pull/{number}"
+        and task.get("ci_sha") == task.get("reviewed_sha") == identity["candidate_sha"]
+    )
+
+
+def _verified_pr_run(
+    repo: str, number: int, observation: dict[str, Any], item: dict[str, Any], run: dict[str, Any], kind: str,
+) -> bool:
+    """將 Actions run 與同庫 PR、工作流和完整動態名稱一起核對。"""
+    title = f"{kind} {observation['headRefOid']}"
+    prs = run.get("pull_requests")
+    if not isinstance(prs, list):
+        return False
+    matching = [pr for pr in prs if isinstance(pr, dict) and pr.get("number") == number]
+    if len(matching) != 1:
+        return False
+    pr = matching[0]
+    head = pr.get("head", {})
+    if (not isinstance(head, dict) or head.get("sha", run.get("head_sha")) != observation.get("headRefOid")
+            or head.get("ref", run.get("head_branch")) != observation.get("headRefName")):
+        return False
+    return (
+        type(run.get("workflow_id")) is int and run["workflow_id"] > 0
+        and run.get("path") == item["path"] and run.get("event") == "pull_request"
+        and run.get("head_branch") == observation.get("headRefName") and run.get("head_sha") == observation["headRefOid"]
+        and run.get("name") in (item["workflow"], title) and run.get("display_title") == title
+        and run.get("html_url") == f"https://github.com/{repo}/actions/runs/{run['id']}"
+        and all(key not in run or isinstance(run[key], dict) and run[key].get("full_name") == repo
+                for key in ("repository", "head_repository"))
+        and isinstance(pr.get("base"), dict) and pr["base"].get("ref") == observation["baseRefName"]
+    )
+
+
+def _verified_full_jobs(
+    repo: str, number: int, observation: dict[str, Any], item: dict[str, Any], run: dict[str, Any],
+) -> datetime | None:
+    """完整閘門已判定成功，再核對每項實際來源與最後完成時間。"""
+    if not _verified_pr_run(repo, number, observation, item, run, "pr-full"):
+        return None
+    checks = _latest_checks_by_run_job(observation["statusCheckRollup"])
+    created = completed = _parse_iso(run["created_at"])
+    for name in item["required_jobs"]:
+        check = checks[(run["id"], name)]
+        started, finished = _parse_iso(check.get("startedAt")), _parse_iso(check.get("completedAt"))
+        if (check.get("__typename") != "CheckRun" or check.get("workflowName") != item["workflow"]
+                or not check["detailsUrl"].startswith(run["html_url"] + "/job/")
+                or not started or not finished or not created <= started <= finished):
+            return None
+        completed = max(completed, finished)
+    return completed
+
+
+def _shadow_recovery_proof(
+    config: dict[str, Any], repo: str, number: int, task: dict[str, Any],
+    observation: dict[str, Any], gate: dict[str, Any],
+) -> dict[str, Any] | None:
+    """只在本輪完整成功、保護仍受阻且唯一缺口為較晚的略過標籤時允許一次恢復。"""
+    if (not gate["satisfied"] or not verified_candidate_source(config, task, observation)
+            or observation.get("mergeStateStatus") != "BLOCKED" or observation.get("autoMergeRequest", True) is not None
+            or not _current_approval(task, repo, number)):
+        return None
+    gaps = evaluate_merge_readiness(repo, number, observation).get("shadowed_checks")
+    if not gaps:
+        return None
+    runs = {run["id"]: run for run in observation["workflowRuns"]}
+    required = {item["run_id"]: item for item in gate["workflows"] if item["required"]}
+    shadows = []
+    for gap in gaps:
+        item = required.get(gap["source_run_id"])
+        newer = runs[gap["newer_run_id"]]
+        if (not item or gap["context"] not in item["required_jobs"]
+                or newer["workflow_id"] != runs[item["run_id"]]["workflow_id"]
+                or not _verified_pr_run(repo, number, observation, item, newer, "pr-label-only")
+                or newer.get("status") != "completed" or newer.get("conclusion") != "skipped"):
+            return None
+        skipped = [check for check in observation["statusCheckRollup"]
+                   if isinstance(check, dict) and action_run_id(check) == newer["id"]]
+        if not skipped or not all(
+            check.get("__typename") == "CheckRun" and check.get("workflowName") == item["workflow"]
+            and check.get("name") and check["name"] != gap["context"]
+            and check.get("status") == "COMPLETED" and check.get("conclusion") == "SKIPPED"
+            and check["detailsUrl"].startswith(newer["html_url"] + "/job/") for check in skipped
+        ):
+            return None
+        shadows.append(_parse_iso(newer["created_at"]))
+    first_shadow = min(shadows)
+    baseline = {}
+    for run_id, item in required.items():
+        run = runs[run_id]
+        completed = _verified_full_jobs(repo, number, observation, item, run)
+        if not completed or completed >= first_shadow:
+            return None
+        baseline[item["workflow"]] = {"path": item["path"], "workflow_id": run["workflow_id"], "run_id": run_id}
+    # 不能讓較晚的略過掩蓋另一個尚未產生 CheckRun 的在途或失敗執行。
+    for run in runs.values():
+        created = _parse_iso(run.get("created_at"))
+        if (not created or run.get("status") != "completed"
+                or (created >= first_shadow and run.get("conclusion") not in {"success", "skipped"})):
+            return None
+    # 查詢 GitHub 期間 owner 可能已撤銷或重交同一 SHA。每次寫入前均重讀看板。
+    latest = next((row for row in load_status(config).get("tasks", []) if row.get("id") == task["id"]), {})
+    if (not _current_approval(latest, repo, number)
+            or latest["candidate_review_handoff"] != task["candidate_review_handoff"]):
+        return None
+    return {"handoff": task["candidate_review_handoff"], "checks": gaps, "baseline": baseline,
+            "after": max(shadows).isoformat()}
+
+
+def _shadow_trigger(entry: dict[str, Any], repo: str, number: int, sha: str) -> dict[str, Any] | None:
+    trigger = entry.get("full_ci_trigger") or {}
+    if (trigger.get("recovery") and trigger.get("repo") == repo and trigger.get("pr") == number
+            and trigger.get("candidate_sha") == sha):
+        return trigger
+    return None
+
+
+def _require_replacement_runs(
+    config: dict[str, Any], entry: dict[str, Any], repo: str, number: int, task: dict[str, Any],
+    observation: dict[str, Any], gate: dict[str, Any],
+) -> None:
+    """恢復後舊綠燈不得證明新執行。收據可用於去重，合併仍須本輪逐項查得。"""
+    trigger = _shadow_trigger(entry, repo, number, task["candidate_sha"])
+    if not trigger or gate["lookup_failed"]:
+        return
+    recovery = trigger["recovery"]
+    baseline = recovery["baseline"]
+    runs = {run["id"]: run for run in observation.get("workflowRuns") or [] if isinstance(run, dict) and "id" in run}
+    observed = trigger.setdefault("observed_workflows", {})
+    current = {}
+    for item in gate["workflows"]:
+        name = item["workflow"]
+        run = runs.get(item.get("run_id"))
+        old = baseline.get(name)
+        if (not item["required"] or not run or not old or item["path"] != old["path"]
+                or run.get("workflow_id") != old["workflow_id"] or run["id"] == old["run_id"]
+                or _parse_iso(item["created_at"]) <= _parse_iso(recovery["after"])
+                or not _verified_pr_run(repo, number, observation, item, run, "pr-full")
+                or (gate["satisfied"] and not _verified_full_jobs(repo, number, observation, item, run))):
+            continue
+        current[name] = run["id"]
+    observed.update(current)
+    missing = sorted(baseline.keys() - current.keys())
+    trigger["missing_workflows"] = missing
+    deadline = _parse_iso(trigger.get("run_wait_deadline"))
+    if missing and trigger["state"] == "triggered" and deadline and _iso_now_dt() >= deadline:
+        trigger.update(state="unobserved_timeout", timed_out_at=utc_now(),
+                       last_error=f"Missing replacement workflows: {missing}. Reconcile only, no label retry.")
+        write_activity_log(config, {
+            "type": "candidate_full_ci_trigger_unobserved", "task_id": task["id"], "github_pr": number,
+            "candidate_sha": task["candidate_sha"], "operation_key": trigger["operation_key"],
+            "missing_workflows": missing, "message": trigger["last_error"],
+        })
+    if not missing and trigger["state"] != "run_observed":
+        trigger.update(state="run_observed", run_observed_at=utc_now(), reconciled_from=trigger["state"], last_error=None)
+        write_activity_log(config, {
+            "type": "candidate_full_ci_run_observed", "task_id": task["id"], "github_pr": number,
+            "candidate_sha": task["candidate_sha"], "operation_key": trigger["operation_key"],
+            "observed_workflows": current,
+        })
+    if gate["satisfied"] and (
+        missing or not (_current_approval(task, repo, number) or _cancelled_full_ci_retry(task, entry))
+        or not verified_candidate_source(config, task, observation)
+    ):
+        gate.update(satisfied=False, reason="required_check_recovery_pending",
+                    detail=f"Waiting for full CI after {recovery['after']} on the approved PR. Missing: {missing}.")
+
+
 def trigger_candidate_full_ci(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -2362,8 +2571,45 @@ def trigger_candidate_full_ci(
         )
         same_sha = same_operation
         existing_state = str(existing.get("state") or "") if same_operation else ""
-        if existing_state in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES:
+        recovery_fields = {}
+        previous = _shadow_trigger(entry, repo, number, candidate_sha)
+        if previous and previous["state"] != "removing_stale_label":
+            # 此操作只送一次。即使逾時後標籤已不在，也不能假設先前的 add 沒有生效。
+            if previous["state"] in {"dispatching", "unknown"}:
+                try:
+                    present = previous["label"] in fetch_pr_labels(repo, number)
+                except GitHubBusError:
+                    continue
+                if present:
+                    started = _parse_iso(previous["dispatched_at"])
+                    previous.update(state="triggered", reconciled_from=previous["state"], last_error=None,
+                                    triggered_at=previous["dispatched_at"],
+                                    run_wait_deadline=(started + timedelta(seconds=run_appearance_timeout)).isoformat())
+                    write_activity_log(config, {
+                        "type": "candidate_full_ci_trigger_reconciled", "task_id": task_id, "github_pr": number,
+                        "candidate_sha": candidate_sha, "operation_key": previous["operation_key"],
+                        "reconciled_from": previous["reconciled_from"],
+                    })
+                    _persist_bus_state_if_configured(config, bus_state)
+                    changed = True
             continue
+        # 合併判讀在觸發之後。上輪診斷只提示重查，不能當成送出依據。
+        recheck = previous is not None or existing_state in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES
+        if recheck:
+            if (not (entry.get("merge_readiness") or {}).get("shadowed_checks")
+                    or not (config.get("github_bus", {}).get("auto_merge") or {}).get("enabled")
+                    or not (config.get("paths") or {}).get("github_bus_state")
+                    or not (config.get("paths") or {}).get("status_file")
+                    or method != "label" or label != "ci-full" or not _current_approval(task, repo, number)
+                    or (not previous and task.get("ci_status") != "success")):
+                continue
+            try:
+                recovery_labels = fetch_pr_labels(repo, number)
+            except GitHubBusError:
+                continue
+            if previous and label in recovery_labels:
+                # 移除回執不明，仍見原標籤時不得再移除一次。
+                continue
         if existing_state in {"retry_pending", "unknown", "removing_stale_label"}:
             next_retry_at = _parse_iso(existing.get("next_retry_at"))
             if next_retry_at and _iso_now_dt() < next_retry_at:
@@ -2372,6 +2618,8 @@ def trigger_candidate_full_ci(
         try:
             observation = candidate_pr_observation(repo, number)
         except GitHubBusError as exc:
+            if recheck:
+                continue
             if existing_state in {"triggered", "dispatching"}:
                 continue
             if existing_state in {"unknown", "removing_stale_label"}:
@@ -2395,10 +2643,7 @@ def trigger_candidate_full_ci(
         if str(observation.get("headRefOid") or "") != candidate_sha:
             continue
 
-        gate = evaluate_full_ci_gate(
-            config, repo, number, candidate_sha, observation,
-            candidate_branch=str(task.get("candidate_branch") or ""),
-        )
+        gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
         entry["full_ci_gate"] = gate
         _log_full_ci_gate_evaluation(config, entry, task_id, number, gate)
 
@@ -2411,6 +2656,8 @@ def trigger_candidate_full_ci(
             continue
 
         if gate["lookup_failed"] and not gate.get("workflow_runs_verified"):
+            if recheck:
+                continue
             if existing_state in {"triggered", "dispatching"}:
                 continue
             if existing_state in {"unknown", "removing_stale_label"}:
@@ -2464,7 +2711,17 @@ def trigger_candidate_full_ci(
         ]
         all_required_observed = not missing_workflows
 
-        if gate["satisfied"] or all_required_observed or gate["failed"]:
+        if recheck:
+            proof = _shadow_recovery_proof(config, repo, number, task, observation, gate)
+            if not proof or (previous and previous["recovery"] != proof):
+                continue
+            recovery_fields = {"repo": repo, "recovery": proof}
+            operation_key += ":shadow:" + _digest(proof)
+            existing_state = "removing_stale_label" if previous else ""
+            same_sha = False
+            merged_observed_workflows = {}
+            missing_workflows = required_workflow_names
+        elif gate["satisfied"] or all_required_observed or gate["failed"]:
             if gate["satisfied"] and existing_state not in {
                 "triggered",
                 "dispatching",
@@ -2803,8 +3060,8 @@ def trigger_candidate_full_ci(
             changed = True
             continue
 
-        labels_fetched = False
-        current_labels: list[str] = []
+        labels_fetched = recheck
+        current_labels: list[str] = recovery_labels if recheck else []
         had_stale_label = False
         unobserved_retries = int(existing.get("unobserved_recovery_attempts") or 0) if same_sha else 0
         next_attempts = (int(existing.get("attempts") or 0) + 1) if same_sha else 1
@@ -2985,6 +3242,7 @@ def trigger_candidate_full_ci(
                 had_stale_label = True
                 now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
                 entry["full_ci_trigger"] = {
+                    **recovery_fields,
                     "operation_key": operation_key,
                     "candidate_sha": candidate_sha,
                     "pr": number,
@@ -3007,6 +3265,7 @@ def trigger_candidate_full_ci(
                         method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
                         state="removing_stale_label", outcome="unknown", operation_key=operation_key,
                         extra_fields={
+                            **recovery_fields,
                             "had_stale_label": True,
                             "unobserved_recovery_attempts": unobserved_retries,
                         },
@@ -3014,12 +3273,22 @@ def trigger_candidate_full_ci(
                     )
                     changed = True
                     continue
+                if recheck:
+                    # 兩次外部寫入之間可能有人推送新 head 或先啟動完整執行。
+                    try:
+                        fresh = candidate_pr_observation(repo, number)
+                        fresh_gate = _candidate_full_ci_gate(config, entry, repo, number, task, fresh)
+                    except GitHubBusError:
+                        continue
+                    if _shadow_recovery_proof(config, repo, number, task, fresh, fresh_gate) != proof:
+                        continue
             elif existing_state == "removing_stale_label":
                 had_stale_label = bool(existing.get("had_stale_label", True))
 
         now_dt = _iso_now_dt()
         now_iso = now_dt.isoformat().replace("+00:00", "Z")
         entry["full_ci_trigger"] = {
+            **recovery_fields,
             "operation_key": operation_key,
             "candidate_sha": candidate_sha,
             "pr": number,
@@ -3043,6 +3312,7 @@ def trigger_candidate_full_ci(
                 method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
                 state="unknown", outcome="unknown", operation_key=operation_key,
                 extra_fields={
+                    **recovery_fields,
                     "had_stale_label": had_stale_label,
                     "dispatched_at": now_iso,
                     "unobserved_recovery_attempts": unobserved_retries,
@@ -3055,6 +3325,7 @@ def trigger_candidate_full_ci(
         done_dt = _iso_now_dt()
         done_iso = done_dt.isoformat().replace("+00:00", "Z")
         entry["full_ci_trigger"] = {
+            **recovery_fields,
             "operation_key": operation_key,
             "candidate_sha": candidate_sha,
             "pr": number,
@@ -3078,6 +3349,7 @@ def trigger_candidate_full_ci(
             config,
             {
                 "type": "candidate_full_ci_triggered",
+                **recovery_fields,
                 "task_id": task_id,
                 "candidate_sha": candidate_sha,
                 "github_pr": number,
@@ -3260,6 +3532,9 @@ def reconcile_candidate_lifecycle(
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         observation = candidate_pr_observation(repo, number)
+        if task.get("pr_url") and observation.get("url") and task["pr_url"] != observation["url"]:
+            # 交審已綁定的 PR 不可經 reconcile-candidate 換成另一份觀測的來源。
+            continue
         head_sha = str(observation.get("headRefOid") or "").strip()
         if head_sha != candidate_sha:
             # A PR branch remains mutable after handoff.  Its next ordinary
@@ -3307,14 +3582,8 @@ def reconcile_candidate_lifecycle(
             and not terminal
             and str(observation.get("state") or "").upper() == "OPEN"
         ):
-            gate = evaluate_full_ci_gate(
-                config,
-                repo,
-                number,
-                candidate_sha,
-                observation,
-                candidate_branch=str(task.get("candidate_branch") or ""),
-            )
+            gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
+            _require_replacement_runs(config, entry, repo, number, task, observation, gate)
             # gate.failed 也包含取消。部分重跑或缺資料時保留原證據，真正失敗才覆蓋並停止重查。
             if retrying_cancelled_full_ci:
                 if gate["satisfied"]:
@@ -3459,12 +3728,18 @@ query($owner: String!, $name: String!, $number: Int!) {
       baseRef {
         branchProtectionRule {
           requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution
+          requiredStatusChecks { context app { slug } }
           requiresCommitSignatures requiresDeployments lockBranch requiresStrictStatusChecks
           requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews
           requiresLinearHistory restrictsPushes
         }
         rules(first: 100) {
-          nodes { type repositoryRuleset { updatedAt } parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } }
+          pageInfo { hasNextPage }
+          nodes { type repositoryRuleset { updatedAt } parameters {
+            ... on RequiredStatusChecksParameters {
+              strictRequiredStatusChecksPolicy requiredStatusChecks { context integrationId }
+            }
+          } }
         }
       }
     }
@@ -3539,6 +3814,34 @@ def _normal_rule(rule: Any) -> dict[str, Any] | None:
     }
 
 
+def _only_check_requirements(base_ref: dict[str, Any], protection: dict[str, Any]) -> bool:
+    """恢復需要完整的規則與來源。其餘限制可能另有阻礙，保留原本的唯讀診斷。"""
+    rules = base_ref["rules"]
+    if (rules.get("pageInfo") or {}).get("hasNextPage") is not False:
+        return False
+    if any(protection.get(flag) for flag in _PROTECTION_FLAGS if flag != "requiresStatusChecks"):
+        return False
+    if protection.get("requiresStatusChecks"):
+        checks = base_ref["branchProtectionRule"].get("requiredStatusChecks")
+        if not isinstance(checks, list) or not checks or not all(
+            isinstance(check, dict) and isinstance(check.get("context"), str) and "app" in check
+            and (check["app"] is None or isinstance(check["app"], dict) and check["app"].get("slug") == "github-actions")
+            for check in checks
+        ):
+            return False
+        if {check["context"] for check in checks} != set(protection["requiredStatusCheckContexts"]):
+            return False
+    for rule in rules["nodes"]:
+        if rule["type"] != "REQUIRED_STATUS_CHECKS":
+            return False
+        params = rule["parameters"]
+        # 規則集若限定 integration，僅靠動態工作流名稱不能證明該 App 身分。
+        if (params.get("strictRequiredStatusChecksPolicy") is not False or not params["requiredStatusChecks"]
+                or any(check.get("integrationId", "unknown") is not None for check in params["requiredStatusChecks"])):
+            return False
+    return True
+
+
 def _merge_facts(repo: str, number: int) -> dict[str, Any]:
     owner, _, name = repo.partition("/")
     try:
@@ -3587,6 +3890,8 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
         "review_decision": str(pull.get("reviewDecision") or "").upper(),
         "contexts": sorted(set(contexts)),
         "rules": rules,
+        "only_checks": (repository["squashMergeAllowed"] and "reviewDecision" in pull
+                        and not payload.get("errors") and _only_check_requirements(base_ref, protection)),
         # 送出是否會被接受所依據的儲存庫設定與分支規則，用來判斷遭拒後條件是否改變。
         "eligibility": {
             "auto_merge_allowed": repository["autoMergeAllowed"],
@@ -3599,21 +3904,21 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
     }
 
 
-def _required_check_gap(context: str, observation: dict[str, Any]) -> tuple[str, str] | None:
+def _required_check_gap(context: str, observation: dict[str, Any]) -> dict[str, Any] | None:
     """分支保護要求的檢查為何不算通過。None 代表看不出缺口。"""
     checks = [
         check for check in observation.get("statusCheckRollup") or []
         if isinstance(check, dict) and context in (check.get("name"), check.get("context"))
     ]
     if not checks:
-        return "required_check_missing", f"Required check '{context}' has no result for this head."
+        return {"reason": "required_check_missing", "detail": f"Required check '{context}' has no result for this head."}
     latest = max(checks, key=lambda check: str(check.get("startedAt") or ""))
     # commit status 只有 state，check run 分成 status 與 conclusion。
     outcome = str(latest.get("conclusion") or latest.get("state") or "").upper()
     if outcome in {"", "PENDING", "EXPECTED"}:
-        return "required_check_pending", f"Required check '{context}' has not completed."
+        return {"reason": "required_check_pending", "detail": f"Required check '{context}' has not completed."}
     if outcome not in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
-        return "required_check_failed", f"Required check '{context}' concluded {outcome}."
+        return {"reason": "required_check_failed", "detail": f"Required check '{context}' concluded {outcome}."}
     runs = {
         run["id"]: run for run in observation.get("workflowRuns") or []
         if isinstance(run, dict) and isinstance(run.get("id"), int) and _parse_iso(run.get("created_at"))
@@ -3630,15 +3935,19 @@ def _required_check_gap(context: str, observation: dict[str, Any]) -> tuple[str,
     if newest is source:
         return None
     if str(newest.get("status") or "").upper() != "COMPLETED":
-        return "required_check_pending", f"Newer run {newest['id']} may still report required check '{context}'."
+        return {"reason": "required_check_pending",
+                "detail": f"Newer run {newest['id']} may still report required check '{context}'."}
     # GitHub 不公開判定細節。這是由執行順序和 BLOCKED 推得的原因。
-    return (
-        "required_check_superseded",
-        f"Required check '{context}' succeeded in run {source['id']}, but newer run {newest['id']} "
-        f"({newest.get('display_title') or newest.get('name')}, {newest.get('conclusion')}) of the same workflow "
-        "reported no such check, which likely hides the earlier success from branch protection. "
-        "A fresh full-CI run on this head is needed.",
-    )
+    return {
+        "reason": "required_check_superseded",
+        "context": context, "source_run_id": source["id"], "newer_run_id": newest["id"],
+        "detail": (
+            f"Required check '{context}' succeeded in run {source['id']}, but newer run {newest['id']} "
+            f"({newest.get('display_title') or newest.get('name')}, {newest.get('conclusion')}) of the same workflow "
+            "reported no such check, which likely hides the earlier success from branch protection. "
+            "A fresh full-CI run on this head is needed."
+        ),
+    }
 
 
 def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]) -> dict[str, Any]:
@@ -3669,9 +3978,9 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
     if (facts.get("head"), facts.get("merge_state")) != (observation.get("headRefOid"), state):
         return result("observation_changed", f"PR #{number} changed while its merge requirements were read.")
 
-    gap = next(filter(None, (_required_check_gap(name, observation) for name in facts["contexts"])), None)
-    if gap:
-        reason, detail = gap
+    gaps = [gap for name in facts["contexts"] if (gap := _required_check_gap(name, observation))]
+    if gaps:
+        reason, detail = gaps[0]["reason"], gaps[0]["detail"]
     elif facts["review_decision"] in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}:
         reason, detail = "review_required", f"GitHub review decision is {facts['review_decision']}."
     elif state == "BEHIND":
@@ -3683,7 +3992,16 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
     allowed = facts["auto_merge_allowed"]
     if not allowed:
         detail += " Repository does not allow auto-merge, so nothing is submitted until this clears."
-    return result(reason, detail, ready=allowed)
+    superseded = [gap for gap in gaps if gap["reason"] == "required_check_superseded"]
+    readiness = result(reason, detail, ready=allowed and not gaps)
+    if (superseded and len(superseded) == len(gaps) and state == "BLOCKED" and facts["only_checks"]
+            and facts["review_decision"] in {"", "APPROVED"}
+            and "reviewDecision" in observation
+            and facts["review_decision"] == str(observation["reviewDecision"] or "").upper()):
+        readiness["shadowed_checks"] = [
+            {key: gap[key] for key in ("context", "source_run_id", "newer_run_id")} for gap in superseded
+        ]
+    return readiness
 
 
 def _integration_tip(config: dict[str, Any], integration_ref: str = "origin/dev") -> str:
@@ -3854,15 +4172,10 @@ def request_candidate_auto_merge(
         if str(observation.get("state") or "").upper() == "MERGED":
             # 合併結果由下一輪 reconcile_candidate_lifecycle 查回並寫入看板。
             continue
-        if full_ci_gate_settings(config)["enabled"]:
-            gate = evaluate_full_ci_gate(
-                config,
-                repo,
-                number,
-                candidate_sha,
-                observation,
-                candidate_branch=str(task.get("candidate_branch") or ""),
-            )
+        recovery = _shadow_trigger(entry, repo, number, candidate_sha)
+        if full_ci_gate_settings(config)["enabled"] or recovery:
+            gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
+            _require_replacement_runs(config, entry, repo, number, task, observation, gate)
             entry["full_ci_gate"] = gate
             _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
             _record_full_ci_observed_workflows(
@@ -3898,6 +4211,8 @@ def request_candidate_auto_merge(
             )
             continue
         readiness = evaluate_merge_readiness(repo, number, observation)
+        if recovery and readiness["merge_state"] not in _DIRECT_MERGE_STATES:
+            readiness["ready"] = False
         entry["merge_readiness"] = readiness
         eligibility = readiness["eligibility"]
         if eligibility is None and readiness["ready"] and (

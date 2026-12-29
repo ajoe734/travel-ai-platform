@@ -39,8 +39,8 @@
 | 檢出版本 | GitHub 自動建立 `refs/pull/<N>/merge`，測到與 `dev` 合併後的結果 | 預設檢出分支 `ref`（branch tip），不保證等於合併結果；需另行手動合併 `dev` |
 | 檢出 SHA vs PR head SHA | 日誌可分別記錄「實際檢出 SHA（merge commit）」與「PR head SHA」 | 僅有分支 `ref`，若分支在核准後被推進，無法在觸發當下鎖定原 SHA |
 | 支援 `paths:` 過濾 | 是（GitHub 原生支援 `pull_request` `paths`） | 否（必須在 workflow 內部另寫路徑判斷） |
-| 與 `concurrency` 群組整合 | 同 PR 使用 `pr-<number>`，推新版本可自動取消舊執行 | 需額外從輸入參數解析 PR 編號才能共用群組 |
-| 現行 workflow 支援 | 本 repo 目前未設 `labeled` 型別，加上標籤不會造成重複執行（相容） | 本 repo 目前的 `repository-validation.yml` 與 `workbench-browser.yml` 皆未宣告 `workflow_dispatch` |
+| 與 `concurrency` 群組整合 | 快速檢查依 PR 分組，完整檢查依 workflow、PR 和 head 分組，其他標籤依 run ID 分組 | 需額外從輸入參數解析 PR 編號才能共用群組 |
+| 現行 workflow 支援 | 兩份流程均接收 `labeled`。`ci-full` 啟動完整檢查，其他標籤產生 `pr-label-only` 略過紀錄 | 本 repo 目前的 `repository-validation.yml` 與 `workbench-browser.yml` 皆未宣告 `workflow_dispatch` |
 | 權限需求 | 既有 `gh pr edit --add-label` / `gh label create` 即可完成 | 需額外 `actions: write` / workflow dispatch 權限 |
 
 **結論**：採用 `ci-full` PR label 作為預設觸發方式（`trigger.method = "label", trigger.label = "ci-full"`）。若高風險改動需要在核准前手動預先觸發完整檢查，同樣是在該 PR 加上 `ci-full` 標籤（觸發 `pull_request` / `labeled`，測到與 `dev` 合併後的結果）。
@@ -57,7 +57,7 @@
     - **零個必要 workflow 出現**（本操作從未見過任一必要 run）：期限內靜待不重複觸發；逾時後記錄 `candidate_full_ci_run_missing`，在 `max_unobserved_retries`（預設 `1`）上限內做受限 remove+add 恢復，超過則進入終態 `unobserved_timeout`（`partial_timeout: false`）。
     - **部分必要 workflow 出現**（例如 `Repository validation` 已啟動但 `Workbench browser` 尚缺；或本操作歷史 `observed_workflows` 已見過任一必要 run 而本輪暫時回傳缺漏／空清單）：同一 `operation_key` 會保留歷史 `observed_workflows`（合併本輪與既有紀錄），絕不寫入終態 `run_observed`，也不會移除或重加 `ci-full` 標籤（避免重跑已啟動的 workflow）；期限內持續查詢並更新 `observed_workflows`／`missing_workflows`（寫入 `candidate_full_ci_partial_run_observed`）；逾時仍缺時進入終態 `unobserved_timeout`（`partial_timeout: true`、`recovery_skipped_reason: "already_started_workflows_present"`，並分列歷史 `observed_workflows` 與當輪 `currently_observed_workflows`）及寫入明確 `last_error` 與 `candidate_full_ci_trigger_unobserved`。合併門檻仍嚴格依當輪完整成功判定，歷史 `observed_workflows` 不得用於放行合併。
   - `state = "run_observed"`：僅當**所有**必要 workflow 皆已出現（`missing_workflows == []`）後才進入終態（包含首次 `trigger_candidate_full_ci` 即觀測到全部必要 workflow 已在執行中的情境，`method = "existing"`、`reconciled_from = "existing_running"`／`"existing_observed"`），寫入 `candidate_full_ci_run_observed` 並持久化，避免後續暫時空清單或重啟觸發 remove/add。
-  - `state = "reused_existing"`：若同一 `candidate_sha` 已有完整通過結果（例如現行流程或手動預先觸發），直接沿用，不再加標籤。
+  - `state = "reused_existing"` 表示沿用同版完整成功。只有下節的必要檢查遮蔽經重新查證後，才可另行恢復一次。
   - `state = "unobserved_timeout"`：全部逾時（超過 `max_unobserved_retries`）或部分逾時（已有 workflow 啟動而略過重送）時進入終態並寫入 `last_error` 與 `candidate_full_ci_trigger_unobserved`。若 `reconcile_candidate_lifecycle` 觀察到無必要 workflow 仍在執行且仍有必要 workflow 缺失，且該紀錄通過 `_same_full_ci_operation`（同時核對 `repo`、`pr`、`candidate_sha` 與 `operation_key`），才會將 `ci_status` 收斂為 `failure` 並附上逾時訊息退回 owner，避免舊 PR 的逾時誤退同 SHA 的新 PR，也避免任務永久停在 `queued`。
   - `state = "retry_pending"`：變更前唯讀查詢失敗或設定錯誤時記錄 `attempts`、`last_attempt_at`、`next_retry_at`、`last_error` 並寫入 `candidate_full_ci_trigger_failed`（含 `state`、`outcome`、`operation_key`）；退避時間依 `retry_backoff_seconds`（預設 `[30, 60, 120, 300]` 秒）重試。
 - **已結束但無法通過的必要流程或工作有界收斂（`_reconcile_unpassable_full_ci`）**：
@@ -67,18 +67,41 @@
 - 瞬時 `candidate_pr_observation` 或 `lookup_failed` 錯誤不會覆寫既有 `triggered`／`dispatching` 狀態，確保下一輪能正常查核收斂。
 - 若 `ci-full` 標籤尚未存在，`_add_full_ci_label` 會自動執行 `gh label create` 並重試一次（不走 `_LABELS_UNAVAILABLE` 靜默降級）。
 
+### 2.1 完整成功後，必要檢查被其他標籤遮蔽
+
+適用於 `DEV-FIX-AB28EAB4CE5AC3CD`，基線為 `61e3dff0`。#563 已將快速、完整與無關標籤分開，#610 已能診斷合併阻塞。
+原卡 `FV1-UI-TRAVELER-DEV-4` 在 #607 的 head `c067f9ebb096038b38a0ca46a0253aa25ba8bb9f` 有以下先後順序，供隔離測試重播。
+
+| 工作流 | 先完成的 `pr-full` | 後來的 `pr-label-only` |
+| --- | --- | --- |
+| Repository validation | `52474537110` 三項成功，包含 `validate` | `52478808179` 略過，未以 `validate` 名稱回報 |
+| Workbench browser | `52474537074` 兩項成功 | `52478808162` 略過 |
+
+`sync_github_bus` 先對帳，再執行 `trigger_candidate_full_ci`，之後才由 `request_candidate_auto_merge` 判斷分支保護。
+GitHub 回報 `BLOCKED` 時，`_required_check_gap` 從執行順序推得 `required_check_superseded`。此診斷本身不能授權重送。
+
+1. **確認缺口。** `evaluate_merge_readiness` 讀取目標分支實際保護和規則集，核對 head、base、合併狀態及審查決定。只有缺口都屬於遮蔽，且規則完整、來源相符、無其他限制時，才保存 `merge_readiness.shadowed_checks`。必要檢查缺項、失敗或仍在執行時，即使允許自動合併也不提交合併請求。
+2. **下一輪重新查證。** 觸發器重讀 PR、Actions、必要工作和保護規則。原交接的 owner、獨立 reviewer、分支、SHA、世代均須匹配，核准與 CI 也須屬於該 SHA。每次標籤寫入前重讀看板。只接受同庫、同 PR、同 head、同工作流 ID 與路徑、`pull_request` 事件和完整標題。所有必要工作都須在遮蔽發生前成功結束。後續執行須能核實為略過的 `pr-label-only`，且沒有提供該必要檢查。若已恢復、另有在途執行、後續失敗或缺證，絕不以舊診斷送出。
+3. **只恢復一次。** 在 `github-bus-state.json` 的 `tasks.<task_id>.full_ci_trigger` 查 `recovery`。原操作鍵加上 `:shadow:` 和交接、必要檢查、來源與遮蔽 run ID、原工作流及時間的摘要。原來的 `full_ci_observed` 繼續防止重送，恢復收據的 `observed_workflows` 從空集合開始。標籤已存在才先持久化 `removing_stale_label` 並移除一次，重新查核後先持久化 `dispatching` 才以原入口加回。原本沒有標籤時只加一次。
+4. **查核未知結果。** 移除回執遺失時，查到標籤已不存在且原證據仍成立才繼續。加標籤後遇到 `unknown` 或程序中斷，下一輪只查核標籤和新執行。標籤消失不代表送出失敗。等不到新執行時記錄 `unobserved_timeout` 和缺少的工作流，不套用一般首次觸發的移加重試。不要清除收據、循環操作標籤或調整保護。
+5. **確認整合。** `_candidate_full_ci_gate` 遇到已見的新執行暫時漏列會保留 `newer_workflow_not_visible`。`_require_replacement_runs` 要求每個原必要工作流都出現遮蔽之後的新完整執行，缺任一項時保留 `required_check_recovery_pending`。即使 PR 先變成 `CLEAN`，也不能混用舊成功。查到新 run 只代表 `run_observed`。各必要工作、整體檢查、分支就緒和合併前整合檢查都通過，才以 `--match-head-commit` 送出。仍受阻時查看 `merge_readiness.reason` 和 `detail`，同版不再送第二次恢復。合併 SHA 由後續對帳查回。
+
+**接回原卡。** 本修正合併並由原生流程換版後，沿上述同步入口核對 #607 的原簽核、恢復收據、兩份新完整結果和實際合併 SHA。若換版前已有更新執行或已解除阻塞，直接追蹤現況。原卡交付與母卡外部驗收維持原流程。本節的離線資料不代表已操作或合併 #607。
+
 ## 3. 相容性與流程配合
 
-- 本卡合併時，`.github/workflows/repository-validation.yml` 與 `.github/workflows/workbench-browser.yml` 仍維持 PR 更新即跑完整檢查。
-- 核准後派工器偵測到同一 SHA 已有完整 `SUCCESS` 結果時，直接記錄 `candidate_full_ci_reused` 並沿用，不會額外觸發重複執行；完整檢查進行中時也不會重複觸發。
+- 目前 [Repository validation](../../../.github/workflows/repository-validation.yml) 在 PR 更新時先跑快速檢查。[Workbench browser](../../../.github/workflows/workbench-browser.yml) 的 PR 完整檢查另受路徑限制。兩者在 `dev`、`main` 推送時沿用各自原有條件。
+- 同版預跑通過時沿用 `candidate_full_ci_reused`，執行中只追蹤。標籤在完整成功之前、或分支已恢復就緒時不觸發 §2.1 的恢復。
 - 交審（`handoff`）與核准（`approve`）皆不需等待完整檢查；核准後完整檢查失敗時，任務退回 `in_progress` 交給 owner 修正並推送新 SHA 重新交審。
 - 核准後若推送新版本：PR head drift 不會合併也不會觸發；重新 `handoff` 會清除 `reviewed_sha`、`ci_sha`、`ci_status` 與 `ci_run_url`，舊核准與舊完整檢查無法用於新版本。
 
 ## 4. 限制：未綁定看板卡的 PR
 
-未綁定 `ai-status.json` 看板任務卡的 PR **不會經過派工器**，且目前 `dev` 沒有分支保護。因此這類 PR 合併前**必須手動對該 PR 與 `dev` 的合併結果執行完整檢查，並確認所有必要工作皆為 `SUCCESS`**，不得只憑快速檢查手動合併。
+未綁定 `ai-status.json` 看板任務卡的 PR **不會經過派工器**。這類 PR 合併前須手動核對實際分支保護，對該 PR 與 `dev` 的合併結果執行完整檢查，並確認所有必要工作皆為 `SUCCESS`。不得只憑快速檢查手動合併。
 
 ## 4.5 實機探測與相容性紀錄
+
+以下為早期版本的歷史探測與驗收，保留當時的 workflow、分支保護與測試結果。現行操作依 §1 至 §4，遮蔽修正的隔離驗證見 §6。
 
 1. **PR #543（`e2a98bdebf6e1405e4b2e9d2110ef990dc86811f`）唯讀 `evaluate_full_ci_gate` 探測**：
    - `Repository validation` run `51984440399`（`event: pull_request`）：`required: true`、`status: running`、`reason: workflow_running`（`db-migration-lifecycle` job `160728161589` `COMPLETED` / `SUCCESS`，`db-repository-tests` `IN_PROGRESS`，`validate` `QUEUED`）。
@@ -119,3 +142,28 @@
 | 與現行流程相容並附實際執行紀錄 | §4.5 實機紀錄：PR #543 `evaluate_full_ci_gate` + HTTP 403 fail-closed + `ci-full` label 不重複觸發、PR #542 合成 `OPEN` 相容探測（run `51976847574` / `51976847579`） | 實機探測全部符合預期：`not_required` 明確記錄、HTTP 403 fail-closed、PR #542 5/5 通過、`ci-full` label 未重複觸發；另註記已合併歷史 PR #542 run `51976847574` 的 `pull_requests` 為空陣列，本修正對開放 PR 採 fail-closed 要求 `pull_requests[*].base.ref`（PR #543 run `51984440399`／`51985817639`／`51987285125` 實測皆有） | 見 §4.5 | `dev` 尚未啟用分支保護（已知限制）；最終 candidate SHA 的 hosted `Repository validation` 交審時為 pending，由 GitHub bus 收錄 |
 | 派工器既有測試全數通過且未放寬斷言 | `test_github_bus.py`（同步 `view_argv`／`_try_auto_merge`／`test_renamed_file_from_workbench_path_requires_workbench_browser`／`test_full_lifecycle_repush_invalidates_old_approval_and_full_ci` 的 `changedFiles` 契約；補強 `test_does_not_retrigger_while_required_workflow_is_running` 並新增 4 項 `9f52926c`、3 項 `1141a9f1`、3 項 `525d0282` 與 2 項 `a45a0153` 退修回歸）、`test_supervisor.py`（補齊 `pull_requests[*].base.ref: "dev"`，斷言未放寬） | 全套 orchestrator + control-plane 通過 | `Ran 1406 tests - OK` (exit 0)；`control_plane/tests`: `Ran 115 tests - OK` (exit 0) | 無 |
 | 由不同模型家族對同一 SHA 獨立審查且完整 CI 通過 | Owner: `Antigravity`；Reviewer: `Codex` | 交接給 `Codex` 獨立複審；最終 candidate SHA 的 hosted CI pending，依規則交審不等待完整檢查 | PR #543 | 待 `Codex` 審查與 GitHub bus 收錄最終 SHA 完整 CI |
+
+## 6. 遮蔽恢復驗收紀錄（DEV-FIX-AB28EAB4CE5AC3CD）
+
+程式位置為 [github_bus.py](../github_bus.py)，案例在 [test_github_bus.py](../test_github_bus.py) 的 `RequiredCheckRecoveryTests`。
+`455f9757` 草稿的三個分類案例已由 #563 收錄，沿用原有測試。此處由 #610 的就緒測試資料擴充雙工作流，保護來源欄位依 [GitHub GraphQL schema](https://github.com/octokit/graphql-schema/blob/master/schema.graphql) 的 `requiredStatusChecks`、`app.slug` 與 `integrationId`。
+離線重播使用隔離看板和實際 bus 檔案，每輪重新載入。替換 GitHub I/O、時鐘、活動記錄輸出與本機整合探測，保留同步順序、看板交易、判讀、觸發和存取收據的正式程式。
+
+| 觸發情境與驗收 | 原始碼位置 | 舊版重現與修正結果 | 驗證依據及限制 |
+| --- | --- | --- | --- |
+| 完整成功後遮蔽，連續四輪停滯 | `_required_check_gap`、`evaluate_merge_readiness`、`trigger_candidate_full_ci` | 基線 `61e3dff0` 加重現測試的 `7b12a544` 退出 1，診斷正確但零恢復。修正後一筆操作，先記意圖再移加各一次，仍受阻時零合併 | `test_shadow_after_success_recovers_once_through_sync`，使用 §2.1 四個 run ID |
+| 跨庫、缺證、換版及撤銷 | `candidate_pr_for_task`、`_current_approval`、`_shadow_recovery_proof` | `2b1c35c8` 移除後撤銷仍加回。`e97333b4` 會重綁跨庫同號 PR。`b301085a` 未拒絕關聯 head 衝突或無檢查列的新失敗。各舊版重播退出 1，修正後均拒絕 | `test_warm_diagnosis_cannot_authorize_a_changed_snapshot`、移除與加回間的撤銷和換 head 案例。規則集限定未知 integration 時只診斷 |
+| 重啟、遺失回執、已有較新執行 | `full_ci_trigger.recovery`、`_candidate_full_ci_gate` | `e97333b4` 暫時漏列已見新執行會重送，退出 1。修正後維持已知版本，失去回執、逾時、再加無關標籤均不重送 | `test_known_newer_run_temporarily_missing_cannot_restore_old_result`、`test_process_exit_between_add_and_receipt_reads_durable_intent` 及兩個回執遺失案例 |
+| 沿用正常預跑、快速檢查與失敗處理 | `evaluate_full_ci_gate`、`reconcile_candidate_lifecycle` | 先標籤後成功或已解除阻塞均零重送。失敗回原負責人。`0c0989f8` 在取消後未接回同版成功，退出 1，修正後沿原取消查核恢復 | `FullCiGateAndTriggerTests` 與 `test_cancelled_replacement_can_still_reconcile_manual_same_head_success` |
+| 新完整結果及保護均滿足才整合 | `_require_replacement_runs`、`request_candidate_auto_merge` | `0c0989f8` 缺必要檢查仍可排入合併，退出 1。修正後缺項、只有部分新結果、只有分支就緒、只有新完整成功均零合併，兩者齊備才送一次並於下一輪查回 merge SHA | `test_clean_without_both_replacements_never_reuses_old_success`、`test_missing_required_check_cannot_be_queued_even_if_auto_merge_allowed` 及雙工作流案例。隔離測試未操作真實 PR |
+| 操作文件、同版獨審與完整 CI | 本文 §2.1、本卡 handoff 及 candidate lifecycle | 程式與測試版 `a556f0b9` 的本機結果見下。交審提交另含本文，最終 SHA、快速檢查及遠端核對見本卡 handoff | Claude2 獨審與核准後同版完整 CI、合併及原卡接回待原流程收證。未驗證真實供應商、資料庫、瀏覽器或部署 |
+
+在儲存庫根目錄執行下列命令。退出碼均為 0，18 項恢復案例包含在 535 項回歸內。
+
+```bash
+export PYTHONPATH=tools/development-orchestrator
+python3 -B -m unittest test_github_bus.RequiredCheckRecoveryTests -q  # 18
+python3 -B -m unittest test_github_bus test_ai_status test_supervisor -q  # 535
+python3 -B -m unittest discover -s tools/development-orchestrator/control_plane/tests -p 'test_*.py' -q  # 117
+python3 -B -m pytest -q -p no:cacheprovider tests/ci/test_ci_fast_then_full_workflows.py  # 8
+```

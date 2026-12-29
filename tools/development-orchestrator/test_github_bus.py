@@ -5261,7 +5261,7 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
 INTEGRATION_TIP = getattr(github_bus, "_integration_tip", None)
 
 
-class MergeReadinessTests(unittest.TestCase):
+class _MergeReadinessFixture(unittest.TestCase):
     """以 #607 / #605 的實際回應形狀重現。只替換 gh 回應與看板寫入，觀測、門檻和送出都走正式函式。"""
 
     REPO = "ajoe734/travel-ai-platform"
@@ -5304,11 +5304,10 @@ class MergeReadinessTests(unittest.TestCase):
         }}
         self.integrates = mock.Mock(return_value=(True, "ok"))
         self.tip = mock.Mock(return_value="95578385")
-        self.board = mock.Mock()
         for name, value in (
             ("run_gh", self.github), ("integrates_cleanly_with_dev", self.integrates),
             # create=True 讓同一組案例可對修正前的版本重跑。
-            ("_integration_tip", self.tip), ("run_ai_status", self.board),
+            ("_integration_tip", self.tip),
             ("utc_now", lambda: "2026-12-29T08:30:00Z"),
             ("write_activity_log", lambda _config, row: self.logged.append(row)),
         ):
@@ -5329,18 +5328,21 @@ class MergeReadinessTests(unittest.TestCase):
             ), False), **changes,
         }
 
-    def add_run(self, run_id: int, kind: str, at: str, conclusion: str | None, *jobs: tuple[str, str]) -> None:
+    def add_run(self, run_id: int, kind: str, at: str, conclusion: str | None, *jobs: tuple[str, str],
+                browser: bool = False) -> None:
         url = f"https://github.com/{self.REPO}/actions/runs/{run_id}"
         title = f"{kind} {self.SHA}"
         self.runs.append({
-            "id": run_id, "workflow_id": 100, "name": title, "display_title": title, "event": "pull_request",
-            "path": ".github/workflows/repository-validation.yml", "head_branch": self.BRANCH, "head_sha": self.SHA,
+            "id": run_id, "workflow_id": 200 if browser else 100, "name": title, "display_title": title,
+            "event": "pull_request", "head_branch": self.BRANCH, "head_sha": self.SHA,
+            "path": ".github/workflows/workbench-browser.yml" if browser else ".github/workflows/repository-validation.yml",
             "pull_requests": [{"number": self.NUMBER, "base": {"ref": "dev"}}],
             "created_at": f"2026-12-29T{at}Z", "status": "completed" if conclusion else "in_progress",
             "conclusion": conclusion, "html_url": url,
         })
         self.checks.extend({
-            "__typename": "CheckRun", "workflowName": "Repository validation", "name": name,
+            "__typename": "CheckRun", "workflowName": "Workbench browser" if browser else "Repository validation",
+            "name": name,
             "status": "COMPLETED", "conclusion": result, "startedAt": f"2026-12-29T{at}Z",
             "completedAt": f"2026-12-29T{at}Z", "detailsUrl": f"{url}/job/{run_id * 10 + index}",
         } for index, (name, result) in enumerate(jobs))
@@ -5374,7 +5376,8 @@ class MergeReadinessTests(unittest.TestCase):
                                             "pullRequest": {
                 **{key: self.pr[key] for key in ("headRefOid", "baseRefName", "mergeStateStatus")},
                 "reviewDecision": self.pr["reviewDecision"] or None,
-                "baseRef": {"branchProtectionRule": self.protection, "rules": {"nodes": self.rules}}, **self.facts,
+                "baseRef": {"branchProtectionRule": self.protection,
+                            "rules": {"nodes": self.rules, "pageInfo": {"hasNextPage": False}}}, **self.facts,
             }}}}
         elif args[0] == "api" and "/actions/runs?" in args[1]:
             if self.runs_error:
@@ -5386,14 +5389,22 @@ class MergeReadinessTests(unittest.TestCase):
             self.fail(f"Unexpected gh call: {args}")
         return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(data), "")
 
+    def entry(self) -> dict:
+        return self.bus_state["tasks"][self.task["id"]]
+
+
+class MergeReadinessTests(_MergeReadinessFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(github_bus, "run_ai_status")
+        self.board = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def tick(self, rounds: int = 1) -> None:
         for _ in range(rounds):
             # 每輪經過存檔格式，確認記錄重啟後仍可比對。
             self.bus_state = json.loads(json.dumps(self.bus_state))
             github_bus.request_candidate_auto_merge(self.config, self.bus_state, {"tasks": [self.task]}, self.REPO)
-
-    def entry(self) -> dict:
-        return self.bus_state["tasks"]["T-607"]
 
     def deferred(self) -> list[str]:
         return [row.get("reason") for row in self.logged if row["type"] == "candidate_auto_merge_deferred"]
@@ -5697,6 +5708,8 @@ class MergeReadinessTests(unittest.TestCase):
                             lambda: self.pr.update({field: None}), first, message, sent)
 
     def test_partial_rule_fields_are_not_a_rule_change(self) -> None:
+        # 這一組只測規則變動。先讓兩個必要檢查都成功，才可送出原生合併。
+        self.checks.append({"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"})
         def rule(**changes):
             return lambda: self.rules[0].update(changes)
 
@@ -5952,6 +5965,387 @@ class MergeReadinessTests(unittest.TestCase):
                 ):
                     self.assertTrue(github_bus.upsert_review_pr(config, {"tasks": {}}, {}, self.REPO, task))
                 self.assertEqual(metadata.call_args.args[4], ["travel-review"] if labelled else [])
+
+
+class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFixture):
+    """離線重播 #607。每輪由正式同步入口讀寫隔離看板及 bus 檔案。"""
+
+    BROWSER_JOBS = (("workbench-browser", "SUCCESS"), ("workbench-api-browser", "SUCCESS"))
+
+    def setUp(self) -> None:
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.config["paths"] = {
+            "github_bus_state": str(root / "github-bus-state.json"),
+            "status_file": str(root / "ai-status.json"), "activity_log": str(root / "events.jsonl"),
+        }
+        self.task.update(candidate_generation="g1", title="Recovery", phase="Tooling", depends_on=[],
+                         artifacts=[], next="integrating", last_update="2026-12-29T08:20:00Z",
+                         candidate_lifecycle_version=1)
+        self.task["candidate_review_handoff"] = {key: self.task[key] for key in (
+            "owner", "reviewer", "candidate_branch", "candidate_sha", "candidate_generation"
+        )}
+        self.save_task()
+        self.protection["requiredStatusChecks"] = [{"context": "validate", "app": {"slug": "github-actions"}}]
+        self.labels = {"ci-full"}
+        self.changed_path = "clients/full_v1/view.js"
+        self.edits = []
+        self.intents = []
+        self.after_edit = lambda action: None
+        self.add_run(52474537074, "pr-full", "07:38:48", "success", *self.BROWSER_JOBS, browser=True)
+        self.block_like_607()
+        self.add_run(52478808162, "pr-label-only", "08:08:34", "skipped",
+                     *((name, "SKIPPED") for name, _ in self.BROWSER_JOBS), browser=True)
+        clock = mock.patch.object(github_bus, "_iso_now_dt", return_value=github_bus._parse_iso("2026-12-29T08:30:00Z"))
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+
+    def save_task(self) -> None:
+        github_bus.write_json(Path(self.config["paths"]["status_file"]), {
+            "sprint": "test", "objective": "required checks", "handoffs": [], "blockers": [], "tasks": [self.task],
+        })
+
+    def github(self, args, **kwargs):
+        if args[:2] == ["pr", "edit"]:
+            self.assertEqual(args[:5], ["pr", "edit", "607", "--repo", self.REPO])
+            action, label = args[5:]
+            self.assertEqual(label, "ci-full")
+            self.edits.append(action)
+            persisted = github_bus.load_bus_state(self.config)["tasks"][self.task["id"]]
+            self.intents.append(persisted["full_ci_trigger"])
+            if action == "--remove-label":
+                self.labels.remove(label)
+            else:
+                self.assertEqual(action, "--add-label")
+                self.labels.add(label)
+            self.after_edit(action)
+            data = {}
+        elif args[:2] == ["pr", "view"] and args[-1] == "labels":
+            data = {"labels": [{"name": name} for name in self.labels]}
+        elif args[0] == "api" and "/reviews?" in args[1]:
+            data = []
+        elif args[0] == "api" and "/compare/" in args[1]:
+            data = {"status": "diverged"}
+        elif args[0] == "api" and "/files?" in args[1]:
+            data = [[{"filename": self.changed_path}]]
+        else:
+            return super().github(args, **kwargs)
+        return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+
+    def sync(self, rounds=1):
+        for _ in range(rounds):
+            github_bus.sync_github_bus(self.config, {})
+            self.bus_state = github_bus.load_bus_state(self.config)
+            self.assertIsNone(self.bus_state["last_error"])
+            self.task = github_bus.load_status(self.config)["tasks"][0]
+
+    def replacement(self):
+        self.add_run(52490000000, "pr-full", "09:00:00", "success", *self.FULL_JOBS)
+        self.add_run(52490000001, "pr-full", "09:00:00", "success", *self.BROWSER_JOBS, browser=True)
+
+    def test_shadow_after_success_recovers_once_through_sync(self):
+        self.sync(4)
+        self.assertEqual(self.entry()["merge_readiness"]["reason"], "required_check_superseded")
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.assertEqual([intent["state"] for intent in self.intents], ["removing_stale_label", "dispatching"])
+        trigger = self.entry()["full_ci_trigger"]
+        self.assertEqual({intent["operation_key"] for intent in self.intents}, {trigger["operation_key"]})
+        self.assertEqual(trigger["recovery"]["checks"], [
+            {"context": "validate", "source_run_id": 52474537110, "newer_run_id": 52478808179},
+        ])
+        self.assertEqual(trigger["recovery"]["handoff"], self.task["candidate_review_handoff"])
+        self.assertEqual(trigger["observed_workflows"], {})
+        self.replacement()
+        self.allowed = True
+        self.sync(2)
+        self.assertEqual(self.entry()["merge_readiness"]["reason"], "blocked_unknown")
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.entry()["full_ci_trigger"]["observed_workflows"],
+                         {"Repository validation": 52490000000, "Workbench browser": 52490000001})
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(3)
+        self.assertEqual([args[-1] for args in self.merges], [self.SHA])
+        self.assertEqual(self.task["merge_sha"], self.MERGE_SHA)
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+
+    def test_clean_without_both_replacements_never_reuses_old_success(self):
+        self.labels.clear()
+        self.sync(3)
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.clock.return_value = github_bus._parse_iso("2026-12-30T10:00:00Z")
+        self.sync(3)
+        self.assertEqual(self.entry()["full_ci_gate"]["reason"], "required_check_recovery_pending")
+        self.assertEqual(self.entry()["full_ci_trigger"]["state"], "unobserved_timeout")
+        self.assertEqual(sum(row["type"] == "candidate_full_ci_trigger_unobserved" for row in self.logged), 1)
+        self.add_run(52490000000, "pr-full", "09:00:00", "success", *self.FULL_JOBS)
+        self.sync(3)
+        self.assertEqual(self.entry()["full_ci_trigger"]["missing_workflows"], ["Workbench browser"])
+        self.assertEqual(self.task["ci_status"], "queued")
+        self.assertEqual(self.merges, [])
+        self.add_run(52490000001, "pr-full", "09:00:00", "success", *self.BROWSER_JOBS, browser=True)
+        self.sync(2)
+        self.assertEqual(self.edits, ["--add-label"])
+        self.assertEqual(len(self.merges), 1)
+
+    def test_existing_new_full_is_followed_and_not_retriggered(self):
+        self.sync()
+        self.add_run(52480000000, "pr-full", "08:20:00", None)
+        self.sync(2)
+        self.assertEqual(self.task["ci_status"], "running")
+        self.assertEqual(self.entry()["full_ci_observed"]["workflows"]["Repository validation"], 52480000000)
+        self.runs[-1].update(status="completed", conclusion="cancelled")
+        self.replacement()
+        self.sync(2)
+        self.assertEqual((self.edits, self.merges), ([], []))
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(2)
+        self.assertEqual((self.edits, len(self.merges)), ([], 1))
+
+    def test_already_clean_and_label_before_success_need_no_refresh(self):
+        self.sync()
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(2)
+        self.assertEqual((self.edits, len(self.merges)), ([], 1))
+        self.assertEqual(self.entry()["full_ci_trigger"]["state"], "reused_existing")
+
+    def test_pre_run_after_label_stays_reusable_even_if_still_blocked(self):
+        self.replacement()
+        self.sync(4)
+        self.assertEqual(self.entry()["merge_readiness"]["reason"], "blocked_unknown")
+        self.assertEqual((self.edits, self.merges), ([], []))
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(2)
+        self.assertEqual((self.edits, len(self.merges)), ([], 1))
+
+    def test_repository_only_ruleset_recovers_from_an_observed_run(self):
+        self.changed_path = "docs/readme.md"
+        self.runs = [run for run in self.runs if run["workflow_id"] == 100]
+        self.checks = [check for check in self.checks if check["workflowName"] == "Repository validation"]
+        for run in self.runs:
+            run["name"] = "Repository validation"
+        self.protection = None
+        self.rules = [{"type": "REQUIRED_STATUS_CHECKS", "parameters": {
+            "strictRequiredStatusChecksPolicy": False, "requiredStatusChecks": [{"context": "validate", "integrationId": None}],
+        }}]
+        self.runs[1].update(status="in_progress", conclusion=None)
+        self.sync()
+        self.assertEqual(self.entry()["full_ci_trigger"]["state"], "run_observed")
+        self.runs[1].update(status="completed", conclusion="success")
+        self.sync(3)
+        self.assertEqual(self.entry()["full_ci_trigger"]["required_workflows"], ["Repository validation"])
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.add_run(52490000000, "pr-full", "09:00:00", "success", *self.FULL_JOBS)
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(2)
+        self.assertEqual(len(self.merges), 1)
+
+    def test_lost_add_receipt_never_retries_even_if_label_disappears(self):
+        def timeout(action):
+            if action == "--add-label":
+                self.labels.clear()
+                raise github_bus.GitHubBusOffline("lost receipt")
+
+        self.after_edit = timeout
+        self.sync(2)
+        receipt = self.entry()["full_ci_trigger"]
+        self.assertEqual(receipt["state"], "unknown")
+        self.clock.return_value = github_bus._parse_iso("2026-12-30T10:00:00Z")
+        self.sync(4)
+        self.assertEqual(self.entry()["full_ci_trigger"]["state"], "unknown")
+        self.assertEqual(self.merges, [])
+        self.replacement()
+        self.sync(2)
+        self.assertEqual(self.entry()["full_ci_trigger"]["state"], "run_observed")
+        self.assertEqual(self.entry()["full_ci_trigger"]["operation_key"], receipt["operation_key"])
+        self.add_run(52500000000, "pr-label-only", "09:30:00", "skipped", (self.RAW_NAME, "SKIPPED"))
+        self.sync(4)
+        self.assertEqual(self.entry()["merge_readiness"]["reason"], "required_check_superseded")
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.assertEqual(self.merges, [])
+
+    def test_process_exit_between_add_and_receipt_reads_durable_intent(self):
+        def crash(action):
+            if action == "--add-label":
+                raise SystemExit("lost process")
+
+        self.after_edit = crash
+        with self.assertRaisesRegex(SystemExit, "lost process"):
+            self.sync(2)
+        self.sync(4)
+        self.assertEqual(self.entry()["full_ci_trigger"]["reconciled_from"], "dispatching")
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.assertEqual(self.merges, [])
+
+    def test_remove_timeout_is_reconciled_before_any_add(self):
+        def timeout(action):
+            if action == "--remove-label":
+                raise github_bus.GitHubBusOffline("lost receipt")
+
+        self.after_edit = timeout
+        self.sync(2)
+        self.assertEqual(self.entry()["full_ci_trigger"]["state"], "removing_stale_label")
+        self.labels.add("ci-full")
+        self.sync(3)
+        self.assertEqual(self.edits, ["--remove-label"])
+        self.labels.clear()
+        self.clock.return_value = github_bus._parse_iso("2026-12-30T10:00:00Z")
+        self.sync(4)
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.assertEqual(len({row["operation_key"] for row in self.intents}), 1)
+
+    def test_head_drift_between_remove_and_add_stops_the_trigger(self):
+        self.after_edit = lambda action: self.pr.update(headRefOid="f" * 40)
+        self.sync(4)
+        self.assertEqual(self.edits, ["--remove-label"])
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.task["candidate_sha"], self.SHA)
+
+    def test_approval_withdrawn_between_remove_and_add_stops_the_trigger(self):
+        def withdraw(action):
+            self.task.update(reviewed_sha=None, candidate_review_handoff=None, status="in_progress")
+            self.save_task()
+
+        self.after_edit = withdraw
+        self.sync(4)
+        self.assertEqual(self.edits, ["--remove-label"])
+        self.assertEqual(self.merges, [])
+
+    def test_newer_failure_returns_to_owner_without_another_label(self):
+        self.sync(2)
+        self.add_run(52490000000, "pr-full", "09:00:00", "failure", ("validate", "FAILURE"))
+        self.sync(4)
+        self.assertEqual((self.task["status"], self.task["ci_status"]), ("in_progress", "failure"))
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.assertEqual(self.merges, [])
+
+    def test_missing_required_check_cannot_be_queued_even_if_auto_merge_allowed(self):
+        self.allowed = True
+        self.replacement()
+        self.protection["requiredStatusCheckContexts"].append("lint")
+        self.sync(3)
+        self.assertEqual((self.edits, self.merges), ([], []))
+        self.assertEqual(self.entry()["merge_readiness"]["reason"], "required_check_missing")
+
+    def test_cancelled_replacement_can_still_reconcile_manual_same_head_success(self):
+        self.sync(2)
+        self.add_run(52480000000, "pr-full", "08:40:00", "cancelled", ("validate", "CANCELLED"))
+        self.sync()
+        self.assertEqual((self.task["status"], self.task["ci_status"]), ("in_progress", "failure"))
+        self.replacement()
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(3)
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.task["merge_sha"], self.MERGE_SHA)
+
+    def test_known_newer_run_temporarily_missing_cannot_restore_old_result(self):
+        self.sync()
+        self.add_run(52480000000, "pr-full", "08:20:00", None)
+        self.sync()
+        self.runs.pop()
+        self.sync(3)
+        self.assertEqual(self.edits, [])
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(2)
+        self.assertEqual(self.merges, [])
+        self.replacement()
+        self.sync(2)
+        self.assertEqual(len(self.merges), 1)
+
+    def test_foreign_pr_with_same_number_is_never_rebound(self):
+        self.task["pr_url"] = "https://github.com/other/project/pull/607"
+        self.save_task()
+        self.sync(3)
+        self.assertEqual(self.task["pr_url"], "https://github.com/other/project/pull/607")
+        self.assertEqual((self.edits, self.merges), ([], []))
+
+    def test_warm_diagnosis_cannot_authorize_a_changed_snapshot(self):
+        # 保留上輪已判定的缺口，逐項改變送出時能查到的證據。
+        self.runs = [run for run in self.runs if run["id"] != self.LABEL_ONLY]
+        self.checks = [check for check in self.checks if github_bus.action_run_id(check) != self.LABEL_ONLY]
+        self.sync()
+        self.assertIn("shadowed_checks", self.entry()["merge_readiness"])
+        fields = ("task", "pr", "runs", "checks", "protection", "rules", "facts", "bus_state")
+        original = copy.deepcopy({key: getattr(self, key) for key in fields})
+        cases = {
+            "unapproved": lambda: self.task.update(reviewed_sha=None),
+            "stale approval": lambda: self.task.update(reviewed_sha="f" * 40),
+            "new generation": lambda: self.task.update(candidate_generation="g2"),
+            "handoff void": lambda: self.task.update(candidate_review_handoff=None),
+            "reviewer changed": lambda: self.task.update(reviewer="Codex"),
+            "self review": lambda: (self.task.update(reviewer=self.task["owner"]),
+                                    self.task["candidate_review_handoff"].update(reviewer=self.task["owner"])),
+            "fork": lambda: self.pr.update(isCrossRepository=True),
+            "different URL": lambda: self.pr.update(url=f"https://github.com/{self.REPO}/pull/608"),
+            "wrong base": lambda: self.pr.update(baseRefName="main"),
+            "head changed": lambda: self.pr.update(headRefOid="f" * 40),
+            "queued": lambda: self.pr.update(autoMergeRequest={"enabledAt": "2026-12-29T08:25:00Z"}),
+            "review": lambda: self.pr.update(reviewDecision="CHANGES_REQUESTED"),
+            "unknown": lambda: self.pr.update(mergeStateStatus="UNKNOWN"),
+            "behind": lambda: self.pr.update(mergeStateStatus="BEHIND"),
+            "changed between reads": lambda: self.facts.update(headRefOid="b" * 40),
+            "protection absent": lambda: setattr(self, "protection", None),
+            "additional rule": lambda: self.rules.append({"type": "MERGE_QUEUE"}),
+            "additional check": lambda: self.protection.update(
+                requiredStatusCheckContexts=["validate", "zzz"],
+                requiredStatusChecks=[{"context": name, "app": None} for name in ("validate", "zzz")]),
+            "incomplete protection": lambda: self.protection.pop("requiresDeployments"),
+            "unrelated failure": lambda: self.checks[0].update(conclusion="FAILURE"),
+            "required job missing": lambda: self.checks.pop(1),
+            "not completed first": lambda: self.checks[1].update(completedAt="2026-12-29T08:08:34Z"),
+            "other repo check": lambda: self.checks[1].update(
+                detailsUrl=f"https://github.com/other/project/actions/runs/{self.FULL}/job/1"),
+            "newer label missing PR": lambda: self.runs[-2].update(pull_requests=[]),
+            "other PR": lambda: self.runs[-2]["pull_requests"][0].update(number=608),
+            "other PR head": lambda: self.runs[-2]["pull_requests"][0].update(head={"sha": "c" * 40}),
+            "other base": lambda: self.runs[-2]["pull_requests"][0]["base"].update(ref="main"),
+            "other branch": lambda: self.runs[-2].update(head_branch="other"),
+            "other repo": lambda: self.runs[-2].update(repository={"full_name": "other/project"}),
+            "other workflow": lambda: self.runs[-2].update(path=".github/workflows/other.yml"),
+            "other workflow id": lambda: self.runs[-2].update(workflow_id=999),
+            "other event": lambda: self.runs[-2].update(event="push"),
+            "missing source time": lambda: self.checks[1].pop("completedAt"),
+            "label not skipped": lambda: self.runs[-2].update(conclusion="success"),
+            "label missing timestamp": lambda: self.runs[-2].pop("created_at"),
+            "label title mismatch": lambda: self.runs[-2].update(display_title="pr-label-only " + "f" * 40),
+            "newer fast": lambda: self.add_run(52480000000, "pr-fast", "08:25:00", "success",
+                                                ("validate-fast", "SUCCESS")),
+            "no checks yet": lambda: self.add_run(52480000000, "pr-full", "08:25:00", None),
+            "in flight without rollup": lambda: self.add_run(52480000000, "pr-label-only", "08:25:00", None),
+            "late failure without check": lambda: (self.add_run(52480000000, "pr-full", "08:25:00", "failure"),
+                                                    self.runs[-1].update(workflow_id=999, path="other.yml")),
+        }
+        for name, arrange in cases.items():
+            with self.subTest(case=name):
+                for key, value in copy.deepcopy(original).items():
+                    setattr(self, key, value)
+                self.edits.clear()
+                self.merges.clear()
+                arrange()
+                self.save_task()
+                github_bus.save_bus_state(self.config, self.bus_state)
+                self.sync(2)
+                self.assertEqual((self.edits, self.merges), ([], []))
+
+    def test_readiness_keeps_diagnosis_but_excludes_other_requirements(self):
+        self.allowed = True
+        observation = github_bus.candidate_pr_observation(self.REPO, self.NUMBER)
+        readiness = github_bus.evaluate_merge_readiness(self.REPO, self.NUMBER, observation)
+        self.assertFalse(readiness["ready"])
+        self.assertEqual(readiness["shadowed_checks"], [
+            {"context": "validate", "source_run_id": 52474537110, "newer_run_id": 52478808179},
+        ])
+        for extra in ({"requiresConversationResolution": True}, {"requiresStrictStatusChecks": True},
+                      {"requiredStatusChecks": [{"context": "validate", "app": {"slug": "other"}}]},
+                      {"requiredStatusCheckContexts": ["validate", "zzz"]}, {"requiredStatusChecks": None}):
+            with self.subTest(extra=extra), mock.patch.dict(self.protection, extra):
+                readiness = github_bus.evaluate_merge_readiness(self.REPO, self.NUMBER, observation)
+                self.assertEqual(readiness["reason"], "required_check_superseded")
+                self.assertNotIn("shadowed_checks", readiness)
+                self.assertFalse(readiness["ready"])
 
 
 class IntegrationTipTests(unittest.TestCase):
