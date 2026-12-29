@@ -5,41 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from services.application.__main__ import create_dev_application
 from services.application.threads import create_application
 from services.onboarding.service import Onboarding
 from services.source_context import question_bank as qb
 from services.workbench.repository import PostgresWorkbenchRepository
 from tests.full_v1.application.test_http_entrypoint import call
 from tests.full_v1.application.test_single_entry_assembly import ORG, _merchant, _prod_config
-from tests.full_v1.source_context import test_ragflow_sync_unit as unit
-from tests.full_v1.source_context.test_question_bank import BREAKFAST, BREAKFAST_FACT, Database, Store
-
-
-class OnboardingDatabase(Database):
-    def __init__(self):
-        super().__init__()
-        self.revisions = []
-        self.verticals = []
-
-    def execute(self, sql, params=()):
-        query = " ".join(sql.split()).upper()
-        if query.startswith("SELECT CLOCK_TIMESTAMP()"):
-            return unit._FakeCursor([(unit.BASE_TIME,)])
-        if "FROM CONTEXT_FACT F JOIN SOURCE_VERSION V" in query and "JOIN SOURCE_ACCOUNT A" in query:
-            return unit._FakeCursor([])
-        if query.startswith("SELECT REVISION,SNAPSHOT FROM ONBOARDING_REVISION"):
-            rows = [(r[2], r[6].obj) for r in self.revisions if r[:2] == params]
-            return unit._FakeCursor(rows[-1:])
-        if query.startswith("INSERT INTO ONBOARDING_REVISION"):
-            self.revisions.append(params)
-            return unit._FakeCursor([])
-        if query.startswith("SELECT VERSION,CONFIG FROM ONBOARDING_VERTICAL_CONFIG"):
-            rows = [(r[2], r[5].obj) for r in self.verticals if r[:2] == params]
-            return unit._FakeCursor(rows[-1:])
-        if query.startswith("INSERT INTO ONBOARDING_VERTICAL_CONFIG"):
-            self.verticals.append(params)
-            return unit._FakeCursor([])
-        return super().execute(sql, params)
+from tests.full_v1.onboarding.question_bank_fixture import Merchant
 
 
 def application(monkeypatch, store, onboarding):
@@ -71,20 +44,112 @@ def events(store):
 
 @pytest.mark.parametrize("trigger", ["START", "INDEXED", "WITHDRAW", "REDELIVERY"])
 def test_managed_source_notification(monkeypatch, trigger):
-    store = Store(OnboardingDatabase())
-    app = application(monkeypatch, store, Onboarding({}))
-    source = store.record(BREAKFAST, BREAKFAST_FACT)
-    store.upload(source)
+    store = Merchant()
+    app = application(monkeypatch, store, store.api)
+    assert app._store.dispatcher.index_change_coordinator is store.coordinator
     if trigger == "START":
-        assert store.index(source)["index_state"] == "INDEXED"
+        early = app._store.dispatcher.reconcile_document_index(
+            store.session, store.scope, **store.target, ingestion_connector=store.connector)
+        assert early["index_state"] == "INDEXED"
+        assert early["index_change"]["status"] == "ONBOARDING_NOT_STARTED"
+        assert early["index_change"]["retryable"] and not store.asked
+
     status, result = post(app, "START", 0, services=["lodging"], work=["faq"])
     assert status == 200 and result["revision"] == 1
-    if trigger == "INDEXED":
-        assert store.index(source)["index_state"] == "INDEXED"
+    if trigger == "START":
+        indexed, = result["question_bank_refresh"]
+    else:
+        assert not events(store)
+        status, result = post(app, "RECONCILE_SOURCE", **store.target)
+        assert status == 200, result
+        indexed = result["source"]
+    assert indexed["index_state"] == "INDEXED"
+    assert indexed["index_change"]["status"] == "MEASURED", indexed
+    assert store.bank().business["key"] == "lodging"
+    assert store.items("ANSWERABLE")[0]["basis"][0]["source_id"] == store.source
+
     if trigger == "WITHDRAW":
-        assert store.index(source, on_index_change=store.hook())["index_change"]["status"] == "MEASURED"
-        assert store.withdraw(source)["revoked"]
+        status, result = post(app, "WITHDRAW_SOURCE", **store.target, reason="舊公告下架")
+        assert status == 200 and result["source"]["index_state"] == "DELETED", result
+        assert result["source"]["index_change"]["status"] == "MEASURED"
+        assert store.items("WITHDRAWN") and not store.items("ANSWERABLE")
+        assert store.engine.calls.count("DELETE") == 1
     if trigger == "REDELIVERY":
-        assert store.index(source)["index_state"] == "INDEXED"
-        assert store.index(source)["index_state"] == "INDEXED"
+        assert post(app, "RECONCILE_SOURCE", **store.target)[1]["source"]["index_change"]["status"] == "UNCHANGED"
+
+    before = [list(group) for group in (store.asked, store.labelled, store.observed, store.engine.calls)]
+    for action in ("SOURCE_REPLAY", "REPLAY_SOURCE"):
+        status, result = post(app, action, **store.target)
+        assert status == 200 and result["source"]["index_change"]["status"] == "UNCHANGED"
+    if trigger == "WITHDRAW":
+        status, result = post(app, "SOURCE_WITHDRAW", **store.target, reason="舊公告下架")
+        assert status == 200 and result["source"]["index_change"]["status"] == "UNCHANGED"
+    assert before == [store.asked, store.labelled, store.observed, store.engine.calls]
     assert events(store) == [qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT] * (2 if trigger == "WITHDRAW" else 1)
+    assert len(store.db.revisions) == 1
+
+
+def test_replay_after_retrieval_failure_only_retries_missing_observation(monkeypatch):
+    store = Merchant()
+    app = application(monkeypatch, store, store.api)
+    assert post(app, "START", 0, services=["lodging"], work=["faq"])[0] == 200
+    store.fail_next = True
+    status, result = post(app, "RECONCILE_SOURCE", **store.target)
+    assert status == 200
+    change = result["source"]["index_change"]
+    assert change["status"] == "INCOMPLETE" and change["retryable"]
+    missing, = change["measurement"]["incomplete"]
+    before = list(store.asked), list(store.labelled), list(store.observed)
+    status, result = post(app, "REPLAY_SOURCE", **store.target)
+    assert status == 200 and result["source"]["index_change"]["measurement"]["measured"] == [missing]
+    assert (store.asked, store.labelled, store.observed[:-1]) == before
+    assert store.observed[-1] == missing and store.engine.calls == ["GET"]
+    assert events(store) == [qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT, qb.MEASURE_START, qb.MEASURE_RESULT]
+
+
+def test_unconfigured_or_replaced_dependencies_cannot_start_source_work(monkeypatch):
+    store = Merchant()
+    app = application(monkeypatch, store, Onboarding({}))
+    for action in ("SOURCE", "REPLAY_SOURCE", "WITHDRAW_SOURCE"):
+        status, error = post(app, action, **store.target)
+        assert (status, error["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+    status, error = post(app, "START", 0, services=["lodging"], sources=[store.source])
+    assert (status, error["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+    status, error = post(app, "RECONCILE_SOURCE", **store.target)
+    assert status == 400 and "受管" in error["detail"]
+    assert not store.db.revisions
+
+    service = Onboarding({}, question_bank=store.coordinator)
+    app = application(monkeypatch, store, service)
+    assert post(app, "START", 0, services=["lodging"], work=["faq"])[0] == 200
+    for action, args in (("RECONCILE_SOURCE", {}), ("WITHDRAW_SOURCE", {"reason": "停用"})):
+        status, error = post(app, action, **store.target, **args)
+        assert status == 400 and "未配置" in error["detail"]
+    service.source_dispatcher = None
+    status, error = post(app, "SOURCE_REPLAY", **store.target)
+    assert (status, error["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+    assert not store.engine.calls and not store.asked and not events(store)
+
+
+def test_dev_application_attaches_same_dispatcher_without_authorizing_synthetic_login():
+    store = Merchant()
+    app = create_dev_application("unused", onboarding=store.api)
+    assert app._store.dispatcher is store.api.source_dispatcher
+    for action in ("START", "RECONCILE_SOURCE", "REPLAY_SOURCE", "WITHDRAW_SOURCE"):
+        status, error, _ = call(app, "POST", "/v1/onboarding/commands", token="dev-merchant",
+                                body=dict(action=action, channel="LINE", expected_revision=0))
+        assert (status, error["code"]) == (403, "SCOPE_DENIED")
+    assert not store.db.revisions and not store.engine.calls
+
+
+def test_wrong_channel_stale_revision_and_request_overrides_never_resolve_connector(monkeypatch):
+    store = Merchant()
+    app = application(monkeypatch, store, store.api)
+    for channel in ("LINE", "DIRECT"):
+        assert post(app, "START", 0, channel, services=["lodging"], work=["faq"])[0] == 200
+    for action, args in (("RECONCILE_SOURCE", {}), ("WITHDRAW_SOURCE", {"reason": "停用"}), ("SOURCE_REPLAY", {})):
+        assert post(app, action, channel="DIRECT", **store.target, **args)[0] == 403
+        assert post(app, action, 0, **store.target, **args)[0] == 400
+        for option in ("vertical_key", "run_id", "ingestion_connector", "withdraw_governance", "on_index_change"):
+            assert post(app, action, **store.target, **args, **{option: False})[0] == 400
+    assert not store.resolved and not store.reads and not store.engine.calls and not events(store)
