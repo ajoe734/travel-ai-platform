@@ -237,7 +237,7 @@ def test_unnamed_subject_needs_separate_support(passage, asked, support, expecte
      "Vineyard Tour - Full Day\nThe full-day tour includes transport, tastings at three vineyards and a two-course lunch.",
      "full-day vineyard tour", "Vineyard Tour - Full Day"),
 ])
-def test_support_extracts_passage_subject_before_question(question, passage, asked, mention):
+def test_support_extracts_passage_after_checking_scope(question, passage, asked, mention):
     fact = passage.splitlines()[1]
     for copied, expected in ((asked, EvidenceVerdict("NO_ANSWER")), (mention, EvidenceVerdict("FOUND", (1,), (fact,)))):
         client, sent = judge_client(steps(
@@ -246,7 +246,7 @@ def test_support_extracts_passage_subject_before_question(question, passage, ask
         evidence = dict(citations=[dict(chunk=passage)])
         assert complete(EvidenceJudge(client, "synthetic", 5.0), question, evidence) == expected
         schema = sent[3]["text"]["format"]["schema"]
-        assert list(schema["properties"]) == ["difference", "mention", "target", "relation"]
+        assert list(schema["properties"]) == ["target", "difference", "mention", "relation"]
 
 
 def test_support_reply_must_follow_its_schema():
