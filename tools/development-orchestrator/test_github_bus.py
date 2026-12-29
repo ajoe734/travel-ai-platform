@@ -2182,6 +2182,9 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         self.assertEqual(by_name["Repository validation"]["required_jobs"], parse_jobs(rv_text))
         self.assertEqual(by_name["Workbench browser"]["required_jobs"], parse_jobs(wb_text))
         self.assertEqual(by_name["Workbench browser"]["paths"], parse_paths(wb_text))
+        example = Path(__file__).resolve().parent / "config/config.example.json"
+        effective = github_bus.full_ci_gate_settings(json.loads(example.read_text(encoding="utf-8")))
+        self.assertEqual(effective["workflows"], gate["workflows"])
 
     def test_fast_run_on_same_workflow_still_triggers_full_once(self) -> None:
         # 已有快速工作且兩個 DB 工作都略過。不能把它算成完整工作已出現。
