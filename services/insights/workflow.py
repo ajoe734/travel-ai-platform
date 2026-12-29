@@ -544,9 +544,11 @@ def launch_improvement_work(
             )
         else:
             mode = "REQUIRES_DECISION"
+            expected_waiting_revision = work["revision"] + 1
+            expected_execution_revision = work["revision"] + 2
             # 進入 WAITING_DECISION 及核准後回到 RUNNING 各增加一次版本。
             # 同一批准與執行授權必須核對核准後的版本，不能沿用首次查政策的版本。
-            display_payload = dict(display_payload, work_revision=work["revision"] + 2)
+            display_payload = dict(display_payload, work_revision=expected_execution_revision)
             if callable(register_payload):
                 register_payload(tenant_id, work_id, business_key, display_payload)
             if commercial_commitment_change:
@@ -590,6 +592,8 @@ def launch_improvement_work(
                     conn, tenant_id=tenant_id, decision_id=decision_id, revision=1,
                 )
 
+            if decision is None:
+                raise _err("IMPROVEMENT_STATE_MISSING")
             work = work_repository.update_work_status(
                 conn,
                 tenant_id=tenant_id,
@@ -598,6 +602,8 @@ def launch_improvement_work(
                 new_status="WAITING_DECISION",
                 waiting_decision={"decision_ref": {"tenant_id": tenant_id, "id": decision["id"]}},
             )
+            if work["revision"] != expected_waiting_revision:
+                raise _err("IMPROVEMENT_WORK_REVISION_MISMATCH")
             work_repository.append_work_event(
                 conn,
                 tenant_id=tenant_id,
@@ -620,7 +626,7 @@ def launch_improvement_work(
             )
 
         obs_plan = None
-        if normalized_window is not None:
+        if observation_window is not None:
             obs_plan = svc.set_observation_window(
                 conn,
                 tenant_id=tenant_id,

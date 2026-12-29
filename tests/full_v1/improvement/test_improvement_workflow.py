@@ -665,6 +665,14 @@ def test_improvement_card_binds_the_revision_after_waiting_and_approval(monkeypa
     db = MagicMock()
     db.execute.return_value.fetchone.return_value = (4,)
     authority = StoreImprovementAuthority()
+    recorded_revisions = []
+    orig_register = authority.register_payload
+
+    def spy_register(tenant_id, work_id, root_business_key, payload):
+        recorded_revisions.append(payload["work_revision"])
+        return orig_register(tenant_id, work_id, root_business_key, payload)
+
+    monkeypatch.setattr(authority, "register_payload", spy_register)
     auth = Mock()
     auth.try_issue_policy_covered_authorization.return_value = None
     store, case, decision = str(uuid4()), str(uuid4()), str(uuid4())
@@ -692,17 +700,264 @@ def test_improvement_card_binds_the_revision_after_waiting_and_approval(monkeypa
         expires_at=expiry, now="2026-12-01T00:00:00Z", customer_impact="提醒集合地點",
         commercial_commitment_change=commercial, authorization_service=auth, authority=authority)
     payload = auth.create_decision.call_args.kwargs["display_payload"]
-    assert payload["work_revision"] == result["work"]["revision"] + 1
+    assert payload["work_revision"] == result["work"]["revision"] + 1 == 3
     assert payload["owner_revision"] == 4
+    assert recorded_revisions == ([3] if commercial else [1, 3])
     assert authority.current(store, payload["work_id"]["id"], "plan") == payload
     created = workflow.work_repository.create_work.call_args.kwargs
     waiting = workflow.work_repository.update_work_status.call_args.kwargs["waiting_decision"]
     wire = _work_to_wire(dict(created, id=created["work_id"], revision=2, status="WAITING_DECISION",
                               waiting_decision=waiting, created_at=expiry, updated_at=expiry))
     validate_work(wire)
+    assert wire["completion_conditions"] == [
+        {"condition_id": "execution_verified", "description": "各分項具有已驗證的執行證據", "satisfied": False},
+    ]
     assert wire["waiting_decision"]["decision_ref"] == {"tenant_id": store, "id": decision}
+    assert workflow.work_repository.append_work_event.call_count == 1
+    ev_kwargs = workflow.work_repository.append_work_event.call_args.kwargs
+    assert ev_kwargs["event_type"] == "improvement.decision_requested"
+    assert ev_kwargs["payload"] == {
+        "proposal_id": "proposal",
+        "decision_id": decision,
+        "reason": "COMMERCIAL_COMMITMENT_CHANGE" if commercial else "OUTSIDE_STANDING_POLICY",
+        "decision_revision": 1,
+        "requested_role": "EMPLOYEE",
+        "expires_at": expiry,
+        "proposal_revision": 1,
+        "missing_material_count": 0,
+        "cost_impact": dict(estimate="unknown"),
+        "shared_resource_impact": dict(guide="共同集合"),
+    }
     assert not result["execution_tasks"] and result["confirmation_nonce"] == "nonce"
     assert auth.try_issue_policy_covered_authorization.call_count == (0 if commercial else 1)
+
+
+def test_improvement_direct_policy_authorization_keeps_original_revision_and_valid_work_schema(monkeypatch):
+    from uuid import uuid4
+
+    from services.authorization import canonical_json
+    from services.insights import StoreImprovementAuthority, workflow
+    from services.workbench.repository import _work_to_wire
+    from services.workbench.schema_validation import validate_work
+
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = (4,)
+    store, case, auth_id, use_id, task_id = (str(uuid4()) for _ in range(5))
+    authority = StoreImprovementAuthority()
+    recorded_revisions = []
+    orig_register = authority.register_payload
+
+    def spy_register(tenant_id, work_id, root_business_key, payload):
+        recorded_revisions.append(payload["work_revision"])
+        return orig_register(tenant_id, work_id, root_business_key, payload)
+
+    monkeypatch.setattr(authority, "register_payload", spy_register)
+    auth = Mock()
+    auth.try_issue_policy_covered_authorization.return_value = {
+        "id": auth_id,
+        "grant_refs": [{"tenant_id": store, "id": str(uuid4())}],
+    }
+    auth.consume_authorization_use.return_value = {"id": use_id}
+    monkeypatch.setattr(workflow.repo, "lock_launch_idempotency", Mock(return_value=None))
+    monkeypatch.setattr(workflow.repo, "record_launch_idempotency", Mock())
+    monkeypatch.setattr(workflow.repo, "verify_proposal_evidence_refs", Mock())
+    for method in ("create_work_plan", "create_work_context", "append_work_event"):
+        monkeypatch.setattr(workflow.work_repository, method, Mock())
+    monkeypatch.setattr(workflow.work_repository, "create_work", Mock(return_value=dict(revision=1, status="RUNNING")))
+    created_task = {"id": task_id, "authorization_use_id": use_id}
+    monkeypatch.setattr(workflow.execution_repository, "create_execution_task", Mock(return_value={"id": task_id}))
+    monkeypatch.setattr(workflow.execution_repository, "list_tasks_for_work", Mock(return_value=[created_task]))
+    svc = InsightService()
+    monkeypatch.setattr(svc, "propose_change", Mock(return_value=dict(id="proposal", revision=1)))
+    target = dict(tenant_id=store, id=str(uuid4()))
+    expiry = "2027-01-01T00:00:00Z"
+    result = svc.launch_improvement_work(
+        db, tenant_id=store, case_id=case, business_key="plan", objective="說明上車地點",
+        insight_id=None, evidence_refs=[dict(ref="pickup")], hypothesis_refs=[], required_material=[],
+        content_diff=dict(description="北門"), cost_impact=dict(estimate="unknown"),
+        shared_resource_impact=dict(guide="共同集合"), principal=dict(actor_kind="AI_AGENT", actor_id=str(uuid4())),
+        operation="publication.update", purpose="CONTENT_UPDATE", data_purpose="channel_update",
+        target_type="SERVICE", target_id=target, target_revision=1, service_or_policy_version="v1",
+        manifest_items=[dict(item_id="route", operation="publication.update", purpose="CONTENT_UPDATE",
+            resource_ref=target, resource_revision=1, expires_at=expiry)],
+        expires_at=expiry, now="2026-12-01T00:00:00Z", customer_impact="提醒集合地點",
+        commercial_commitment_change=False, authorization_service=auth, authority=authority,
+    )
+    assert result["mode"] == "POLICY_AUTHORIZED"
+    assert result["work"]["revision"] == 1
+    assert recorded_revisions == [1]
+    task_kwargs = workflow.execution_repository.create_execution_task.call_args.kwargs
+    snapshot = task_kwargs["request_snapshot"]
+    assert snapshot["work_revision"] == 1
+    assert task_kwargs["request_hash"] == canonical_json.payload_hash(snapshot)
+    assert authority.current(store, snapshot["work_id"]["id"], "plan") == snapshot
+    created = workflow.work_repository.create_work.call_args.kwargs
+    wire = _work_to_wire(dict(created, id=created["work_id"], revision=1, status="RUNNING",
+                              created_at=expiry, updated_at=expiry))
+    validate_work(wire)
+    assert "waiting_decision" not in wire
+    assert auth.create_decision.call_count == 0
+    assert workflow.work_repository.append_work_event.call_args.kwargs["event_type"] == "improvement.policy_authorized"
+
+
+def test_improvement_missing_material_and_no_auth_service_bind_post_approval_revision(monkeypatch):
+    from uuid import uuid4
+
+    from services.authorization import canonical_json
+    from services.insights import StoreImprovementAuthority, workflow
+    from services.workbench.repository import _work_to_wire
+    from services.workbench.schema_validation import validate_work
+
+    store, case, target_uuid = str(uuid4()), str(uuid4()), str(uuid4())
+    target = dict(tenant_id=store, id=target_uuid)
+    expiry = "2027-01-01T00:00:00Z"
+
+    def _base_kwargs(authority, auth_svc, required_material):
+        return dict(
+            tenant_id=store, case_id=case, business_key="plan", objective="說明上車地點",
+            insight_id=None, evidence_refs=[dict(ref="pickup")], hypothesis_refs=[],
+            required_material=required_material,
+            content_diff=dict(description="北門"), cost_impact=dict(estimate="unknown"),
+            shared_resource_impact=dict(guide="共同集合"),
+            principal=dict(actor_kind="AI_AGENT", actor_id=str(uuid4())),
+            operation="publication.update", purpose="CONTENT_UPDATE", data_purpose="channel_update",
+            target_type="SERVICE", target_id=target, target_revision=1, service_or_policy_version="v1",
+            manifest_items=[dict(item_id="route", operation="publication.update", purpose="CONTENT_UPDATE",
+                resource_ref=target, resource_revision=1, expires_at=expiry)],
+            expires_at=expiry, now="2026-12-01T00:00:00Z", customer_impact="提醒集合地點",
+            commercial_commitment_change=False, authorization_service=auth_svc, authority=authority,
+        )
+
+    # Case A: missing material skips standing-policy check and registers only revision 3.
+    db_a = MagicMock()
+    db_a.execute.return_value.fetchone.return_value = (4,)
+    authority_a = StoreImprovementAuthority()
+    revs_a = []
+    orig_reg_a = authority_a.register_payload
+    monkeypatch.setattr(
+        authority_a, "register_payload",
+        lambda t, w, b, p: (revs_a.append(p["work_revision"]), orig_reg_a(t, w, b, p))[1],
+    )
+    decision_a = str(uuid4())
+    auth_a = Mock()
+    auth_a.create_decision.return_value = (dict(id=decision_a, revision=1), "nonce-a")
+    monkeypatch.setattr(workflow.repo, "lock_launch_idempotency", Mock(return_value=None))
+    monkeypatch.setattr(workflow.repo, "record_launch_idempotency", Mock())
+    monkeypatch.setattr(workflow.repo, "verify_proposal_evidence_refs", Mock())
+    monkeypatch.setattr(workflow.repo, "find_usable_assets", Mock(return_value=[]))
+    for method in ("create_work_plan", "create_work_context", "append_work_event"):
+        monkeypatch.setattr(workflow.work_repository, method, Mock())
+    monkeypatch.setattr(workflow.work_repository, "create_work", Mock(return_value=dict(revision=1)))
+    monkeypatch.setattr(workflow.work_repository, "update_work_status", Mock(return_value=dict(revision=2)))
+    svc_a = InsightService()
+    monkeypatch.setattr(svc_a, "propose_change", Mock(return_value=dict(id="prop-a", revision=1)))
+    req_mat = [{"requirement_id": "banner", "purpose": "MARKETING", "channel": "OTA", "language": "zh"}]
+    res_a = svc_a.launch_improvement_work(db_a, **_base_kwargs(authority_a, auth_a, req_mat))
+    payload_a = auth_a.create_decision.call_args.kwargs["display_payload"]
+    assert auth_a.try_issue_policy_covered_authorization.call_count == 0
+    assert revs_a == [3]
+    assert res_a["mode"] == "REQUIRES_DECISION"
+    assert res_a["decision_reason"] == "MISSING_MATERIAL_RIGHTS"
+    assert payload_a["work_revision"] == 3
+    assert authority_a.current(store, payload_a["work_id"]["id"], "plan") == payload_a
+    created_a = workflow.work_repository.create_work.call_args.kwargs
+    waiting_a = workflow.work_repository.update_work_status.call_args.kwargs["waiting_decision"]
+    validate_work(_work_to_wire(dict(created_a, id=created_a["work_id"], revision=2,
+                                     status="WAITING_DECISION", waiting_decision=waiting_a,
+                                     created_at=expiry, updated_at=expiry)))
+    assert workflow.work_repository.append_work_event.call_args.kwargs["payload"]["missing_material_count"] == 1
+
+    # Case B: authorization_service=None still binds revision 3 and hashes the exact payload.
+    db_b = MagicMock()
+    db_b.execute.return_value.fetchone.return_value = (4,)
+    authority_b = StoreImprovementAuthority()
+    revs_b = []
+    orig_reg_b = authority_b.register_payload
+    monkeypatch.setattr(
+        authority_b, "register_payload",
+        lambda t, w, b, p: (revs_b.append(p["work_revision"]), orig_reg_b(t, w, b, p))[1],
+    )
+    captured_decision = {}
+
+    def fake_create_decision_request(conn, **kwargs):
+        captured_decision.update(kwargs)
+
+    monkeypatch.setattr(workflow.approval_repository, "create_decision_request", fake_create_decision_request)
+    monkeypatch.setattr(
+        workflow.approval_repository, "get_decision_request",
+        lambda conn, *, tenant_id, decision_id, revision: {
+            "id": decision_id, "revision": revision, "display_payload": captured_decision["display_payload"],
+        },
+    )
+    monkeypatch.setattr(workflow.work_repository, "create_work", Mock(return_value=dict(revision=1)))
+    monkeypatch.setattr(workflow.work_repository, "update_work_status", Mock(return_value=dict(revision=2)))
+    monkeypatch.setattr(workflow.work_repository, "append_work_event", Mock())
+    svc_b = InsightService()
+    monkeypatch.setattr(svc_b, "propose_change", Mock(return_value=dict(id="prop-b", revision=1)))
+    res_b = svc_b.launch_improvement_work(db_b, **_base_kwargs(authority_b, None, []))
+    assert res_b["mode"] == "REQUIRES_DECISION"
+    assert revs_b == [3]
+    payload_b = captured_decision["display_payload"]
+    assert payload_b["work_revision"] == 3
+    assert captured_decision["payload_hash"] == canonical_json.payload_hash(payload_b)
+    assert authority_b.current(store, payload_b["work_id"]["id"], "plan") == payload_b
+    created_b = workflow.work_repository.create_work.call_args.kwargs
+    waiting_b = workflow.work_repository.update_work_status.call_args.kwargs["waiting_decision"]
+    validate_work(_work_to_wire(dict(created_b, id=created_b["work_id"], revision=2,
+                                     status="WAITING_DECISION", waiting_decision=waiting_b,
+                                     created_at=expiry, updated_at=expiry)))
+
+
+@pytest.mark.parametrize("bad_revision", (1, 3))
+def test_improvement_rejects_unexpected_work_transition_count_and_missing_decision(monkeypatch, bad_revision):
+    from uuid import uuid4
+
+    from services.insights import StoreImprovementAuthority, workflow
+
+    store, case, decision = str(uuid4()), str(uuid4()), str(uuid4())
+    target = dict(tenant_id=store, id=str(uuid4()))
+    expiry = "2027-01-01T00:00:00Z"
+    kwargs = dict(
+        tenant_id=store, case_id=case, business_key="plan", objective="說明上車地點",
+        insight_id=None, evidence_refs=[dict(ref="pickup")], hypothesis_refs=[], required_material=[],
+        content_diff=dict(description="北門"), cost_impact=dict(estimate="unknown"),
+        shared_resource_impact=dict(guide="共同集合"), principal=dict(actor_kind="AI_AGENT", actor_id=str(uuid4())),
+        operation="publication.update", purpose="CONTENT_UPDATE", data_purpose="channel_update",
+        target_type="SERVICE", target_id=target, target_revision=1, service_or_policy_version="v1",
+        manifest_items=[dict(item_id="route", operation="publication.update", purpose="CONTENT_UPDATE",
+            resource_ref=target, resource_revision=1, expires_at=expiry)],
+        expires_at=expiry, now="2026-12-01T00:00:00Z", customer_impact="提醒集合地點",
+        commercial_commitment_change=True,
+    )
+
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = (4,)
+    auth = Mock()
+    auth.create_decision.return_value = (dict(id=decision, revision=1), "nonce")
+    record_idem = Mock()
+    append_event = Mock()
+    monkeypatch.setattr(workflow.repo, "lock_launch_idempotency", Mock(return_value=None))
+    monkeypatch.setattr(workflow.repo, "record_launch_idempotency", record_idem)
+    monkeypatch.setattr(workflow.repo, "verify_proposal_evidence_refs", Mock())
+    monkeypatch.setattr(workflow.work_repository, "create_work_plan", Mock())
+    monkeypatch.setattr(workflow.work_repository, "create_work_context", Mock())
+    monkeypatch.setattr(workflow.work_repository, "append_work_event", append_event)
+    monkeypatch.setattr(workflow.work_repository, "create_work", Mock(return_value=dict(revision=1)))
+    monkeypatch.setattr(workflow.work_repository, "update_work_status", Mock(return_value=dict(revision=bad_revision)))
+    svc = InsightService()
+    monkeypatch.setattr(svc, "propose_change", Mock(return_value=dict(id="proposal", revision=1)))
+    with pytest.raises(InsightError, match="IMPROVEMENT_WORK_REVISION_MISMATCH"):
+        svc.launch_improvement_work(db, authorization_service=auth, authority=StoreImprovementAuthority(), **kwargs)
+    assert record_idem.call_count == 0
+    assert append_event.call_count == 0
+
+    auth.create_decision.return_value = (None, None)
+    update_status = Mock()
+    monkeypatch.setattr(workflow.work_repository, "update_work_status", update_status)
+    with pytest.raises(InsightError, match="IMPROVEMENT_STATE_MISSING"):
+        svc.launch_improvement_work(db, authorization_service=auth, authority=StoreImprovementAuthority(), **kwargs)
+    assert update_status.call_count == 0
+    assert record_idem.call_count == 0
 
 
 def test_workflow_validation_guards_fail_before_db_access():

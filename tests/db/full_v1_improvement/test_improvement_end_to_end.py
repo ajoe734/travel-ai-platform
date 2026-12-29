@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import time
 from uuid import uuid4
 
 import pytest
@@ -9,8 +10,10 @@ import pytest
 from connectors.mocks.account import MockAccount
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from db.repository import (
+    approval_repository,
     billing_repository,
     case_repository,
+    execution_repository,
     full_v1,
     insight_repository,
     publication_repository,
@@ -18,6 +21,7 @@ from db.repository import (
 )
 from db.seeds import full_v1 as seed
 from services.authorization.canonical_json import payload_hash
+from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.service import AuthorizationService
 from services.insights import (
@@ -32,6 +36,8 @@ from services.insights import (
 )
 from services.insights.improvement_metrics import Order, Source, calculate_observations
 from services.publication.schedule import prepare
+from services.workbench.repository import _work_to_wire
+from services.workbench.schema_validation import validate_work
 from tests.db.full_v1_source_context.test_context import fact, install, put, stores  # noqa: F401
 from tests.db.test_insight_workflow import _approval
 
@@ -339,6 +345,7 @@ def test_policy_covered_work_vs_commercial_decision_and_idempotency(stores):
         )
         assert first["mode"] == "POLICY_AUTHORIZED"
         assert first["work"]["status"] == "RUNNING"
+        validate_work(_work_to_wire(first["work"]))
         assert auth_source.current(t_a, first["work"]["id"], "imp:pickup-1")["work_revision"] == first["work"]["revision"]
         assert first["authorization"]["grant_refs"]
         assert first["execution_tasks"][0]["authorization_use_id"] == first["authorization_use"]["id"]
@@ -372,10 +379,38 @@ def test_policy_covered_work_vs_commercial_decision_and_idempotency(stores):
         assert commercial["decision_reason"] == "COMMERCIAL_COMMITMENT_CHANGE"
         assert commercial["work"]["status"] == "WAITING_DECISION"
         assert commercial["decision"]["status"] == "PENDING"
+        validate_work(_work_to_wire(commercial["work"]))
+        assert commercial["work"]["waiting_decision"] == {"decision_ref": ref(t_a, commercial["decision"]["id"])}
         assert commercial["decision"]["display_payload"]["work_revision"] == commercial["work"]["revision"] + 1
+        assert auth_source.current(t_a, commercial["work"]["id"], "imp:discount-1") == commercial["decision"]["display_payload"]
+        assert payload_hash(commercial["decision"]["display_payload"]) == commercial["decision"]["payload_hash"]
         assert commercial["authorization"] is None
         assert commercial["execution_tasks"] == []
         assert commercial["missing_material"] == req_mat
+        commercial_events = work_repository.list_work_events(conn, tenant_id=t_a, work_id=commercial["work"]["id"])
+        assert [e["event_type"] for e in commercial_events] == ["improvement.decision_requested"]
+        assert commercial_events[0]["payload"] == {
+            "proposal_id": commercial["proposal"]["id"],
+            "decision_id": commercial["decision"]["id"],
+            "reason": "COMMERCIAL_COMMITMENT_CHANGE",
+            "decision_revision": 1,
+            "requested_role": "EMPLOYEE",
+            "expires_at": expiry,
+            "proposal_revision": 1,
+            "missing_material_count": 1,
+            "cost_impact": {"labor": "5"},
+            "shared_resource_impact": {"desk": "fewer repeat questions"},
+        }
+        commercial_replay = svc.launch_improvement_work(
+            conn, business_key="imp:discount-1", objective="Offer discount",
+            content_diff={"description": "15% off"},
+            required_material=req_mat, missing_material_channels=["OTA"],
+            commercial_commitment_change=True, **common,
+        )
+        assert commercial_replay["replayed"] is True
+        assert commercial_replay["work"]["id"] == commercial["work"]["id"]
+        assert commercial_replay["decision"]["id"] == commercial["decision"]["id"]
+        assert commercial_replay["execution_tasks"] == []
 
         # 3) Policy max_uses exhausted -> WAITING_DECISION (OUTSIDE_STANDING_POLICY).
         exhausted = svc.launch_improvement_work(
@@ -386,7 +421,439 @@ def test_policy_covered_work_vs_commercial_decision_and_idempotency(stores):
         assert exhausted["mode"] == "REQUIRES_DECISION"
         assert exhausted["decision_reason"] == "OUTSIDE_STANDING_POLICY"
         assert exhausted["work"]["status"] == "WAITING_DECISION"
+        validate_work(_work_to_wire(exhausted["work"]))
+        assert exhausted["work"]["waiting_decision"] == {"decision_ref": ref(t_a, exhausted["decision"]["id"])}
         assert exhausted["decision"]["display_payload"]["work_revision"] == exhausted["work"]["revision"] + 1
+        assert auth_source.current(t_a, exhausted["work"]["id"], "imp:pickup-2") == exhausted["decision"]["display_payload"]
+        assert payload_hash(exhausted["decision"]["display_payload"]) == exhausted["decision"]["payload_hash"]
+        exhausted_events = work_repository.list_work_events(conn, tenant_id=t_a, work_id=exhausted["work"]["id"])
+        assert [e["event_type"] for e in exhausted_events] == ["improvement.decision_requested"]
+        assert exhausted_events[0]["payload"]["reason"] == "OUTSIDE_STANDING_POLICY"
+        assert exhausted_events[0]["payload"]["decision_revision"] == 1
+        assert exhausted_events[0]["payload"]["requested_role"] == "EMPLOYEE"
+        assert exhausted_events[0]["payload"]["expires_at"] == expiry
+        assert exhausted_events[0]["payload"]["proposal_revision"] == 1
+        assert exhausted_events[0]["payload"]["missing_material_count"] == 0
+        assert exhausted_events[0]["payload"]["cost_impact"] == {"labor": "5"}
+        assert exhausted_events[0]["payload"]["shared_resource_impact"] == {"desk": "fewer repeat questions"}
+
+
+def test_improvement_decision_approval_execution_binding_and_fail_closed_guards(stores):
+    session, north, south = stores
+    t_a, t_b = north["store"], south["store"]
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    expiry = (now + timedelta(hours=2)).isoformat()
+    employee = {"actor_kind": "EMPLOYEE", "actor_id": _uid()}
+    target = ref(t_a, _uid())
+    grant_item = {
+        "item_id": "pub-item",
+        "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE",
+        "channel": "OTA",
+        "account": north["account"],
+        "resource_ref": target,
+        "resource_revision": 1,
+        "expires_at": expiry,
+    }
+    svc = InsightService()
+
+    def _make_auth(conn, tenant_id):
+        source = StoreImprovementAuthority(
+            permits_fn=lambda tenant, actor, action, vref, rid: (
+                actor.get("actor_kind") == "AI_AGENT" if action == "execute" else actor == employee
+            ),
+        )
+        return source, AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=tenant_id, authority=source))
+
+    with session.command(session.switch(t_a)) as ctx:
+        conn = ctx.conn
+        auth_source, auth_svc = _make_auth(conn, t_a)
+        owner_revision = conn.execute(
+            "SELECT owner_revision FROM case_record WHERE tenant_id = %s AND id = %s",
+            (t_a, north["case"]),
+        ).fetchone()[0]
+
+        # Seed an active standing grant so missing-material must bypass policy execution.
+        grant_payload = {
+            "schema_version": "1.0",
+            "canonicalization_version": "travel-canonical-json-v1",
+            "tenant_id": t_a,
+            "purpose": "CONTENT_UPDATE",
+            "target_type": "SERVICE",
+            "target_id": target,
+            "target_revision": 1,
+            "work_id": ref(t_a, north["work"]),
+            "root_business_key": "policy:missing-material-guard",
+            "operation": "publication.update",
+            "service_or_policy_version": "content-v1",
+            "expires_at": expiry,
+            "data_purpose": "channel_update",
+            "manifest_items": [grant_item],
+            "customer_impact": "Clarify pickup info",
+            "required_consent_refs": [],
+            "approval_option_id": "grant",
+            "max_uses": 2,
+            "principal_kind": "AI_AGENT",
+        }
+        g_dec, g_nonce = auth_svc.create_decision(
+            tenant_id=t_a, work_id=ref(t_a, north["work"]), decision_type="AUTHORITY_GRANT",
+            options=[{"option_id": "grant", "description": "Grant routine content updates"}],
+            display_payload=grant_payload, target_revision=1, expires_at=expiry,
+            requested_role="EMPLOYEE", created_at=now_iso,
+        )
+        auth_svc.approve_decision(
+            tenant_id=t_a, decision_id=g_dec["id"], expected_revision=1,
+            selected_option_id="grant", nonce_id=g_nonce, approved_by=employee,
+            verified_actor_ref="emp:verified", scope_manifest=[grant_item],
+            approved_at=now_iso, idempotency_key=_uid(),
+        )
+
+        common = dict(
+            tenant_id=t_a,
+            case_id=north["case"],
+            insight_id=None,
+            evidence_refs=[{"ref": "insight:pickup"}],
+            hypothesis_refs=[],
+            cost_impact={"labor": "5"},
+            shared_resource_impact={"desk": "fewer repeat questions"},
+            principal={"actor_kind": "AI_AGENT", "actor_id": _uid()},
+            operation="publication.update",
+            purpose="CONTENT_UPDATE",
+            data_purpose="channel_update",
+            target_type="SERVICE",
+            target_id=target,
+            target_revision=1,
+            service_or_policy_version="content-v1",
+            manifest_items=[grant_item],
+            expires_at=expiry,
+            now=now_iso,
+            customer_impact="Clarify pickup info",
+            authorization_service=auth_svc,
+            authority=auth_source,
+        )
+
+        # A) Missing material rights bypass standing grant and bind post-approval rev 3.
+        req_mat = [{"requirement_id": "photo", "purpose": "MARKETING", "channel": "OTA", "language": "zh"}]
+        missing = svc.launch_improvement_work(
+            conn, business_key="imp:missing-mat-1", objective="Update hero photo",
+            content_diff={"description": "New photo"},
+            required_material=req_mat, commercial_commitment_change=False, **common,
+        )
+        assert missing["mode"] == "REQUIRES_DECISION"
+        assert missing["decision_reason"] == "MISSING_MATERIAL_RIGHTS"
+        assert missing["work"]["status"] == "WAITING_DECISION"
+        assert missing["work"]["revision"] == 2
+        assert missing["decision"]["display_payload"]["work_revision"] == 3
+        validate_work(_work_to_wire(missing["work"]))
+        assert missing["execution_tasks"] == []
+        assert execution_repository.list_tasks_for_work(conn, tenant_id=t_a, work_id=missing["work"]["id"]) == []
+        missing_events = work_repository.list_work_events(conn, tenant_id=t_a, work_id=missing["work"]["id"])
+        assert missing_events[0]["payload"]["missing_material_count"] == 1
+
+        # B) Commercial decision -> approve -> RUNNING rev 3 -> authorize -> retry -> reread -> stale rev -> observe.
+        obs_window = {
+            "start": date(2026, 1, 2),
+            "end": date(2026, 1, 3),
+            "timezone": "UTC",
+            "source_keys": [("order", "ota")],
+            "minimum_sample": 2,
+        }
+        launched = svc.launch_improvement_work(
+            conn, business_key="imp:commercial-flow-1", objective="Offer seasonal package",
+            content_diff={"description": "10% off"}, required_material=[],
+            commercial_commitment_change=True, observation_window=obs_window, **common,
+        )
+        w_id = launched["work"]["id"]
+        dec = launched["decision"]
+        assert launched["work"]["status"] == "WAITING_DECISION"
+        assert launched["work"]["revision"] == 2
+        assert dec["display_payload"]["work_revision"] == 3
+        validate_work(_work_to_wire(launched["work"]))
+
+        # Old revision (1) in authority.current must be rejected with zero side effects.
+        auth_source.register_payload(t_a, w_id, "imp:commercial-flow-1", {**dec["display_payload"], "work_revision": 1})
+        with pytest.raises(AuthorizationError) as stale_approve_exc:
+            auth_svc.approve_decision(
+                tenant_id=t_a, decision_id=dec["id"], expected_revision=1,
+                selected_option_id="approve_improvement", nonce_id=launched["confirmation_nonce"],
+                approved_by=employee, verified_actor_ref="emp:verified",
+                scope_manifest=[grant_item], approved_at=now_iso, idempotency_key=_uid(),
+            )
+        assert stale_approve_exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
+        assert approval_repository.get_decision_request(conn, tenant_id=t_a, decision_id=dec["id"], revision=1)["status"] == "PENDING"
+        assert execution_repository.list_tasks_for_work(conn, tenant_id=t_a, work_id=w_id) == []
+
+        # Restore exact rev-3 payload; approve succeeds and idempotent replay returns same approval.
+        auth_source.register_payload(t_a, w_id, "imp:commercial-flow-1", dec["display_payload"])
+        approve_key = _uid()
+        approval = auth_svc.approve_decision(
+            tenant_id=t_a, decision_id=dec["id"], expected_revision=1,
+            selected_option_id="approve_improvement", nonce_id=launched["confirmation_nonce"],
+            approved_by=employee, verified_actor_ref="emp:verified",
+            scope_manifest=[grant_item], approved_at=now_iso, idempotency_key=approve_key,
+        )
+        approval_replay = auth_svc.approve_decision(
+            tenant_id=t_a, decision_id=dec["id"], expected_revision=1,
+            selected_option_id="approve_improvement", nonce_id=launched["confirmation_nonce"],
+            approved_by=employee, verified_actor_ref="emp:verified",
+            scope_manifest=[grant_item], approved_at=now_iso, idempotency_key=approve_key,
+        )
+        assert approval_replay["id"] == approval["id"]
+
+        # Issuing execution authorization while still WAITING_DECISION (rev 2) fails closed.
+        with pytest.raises(AuthorizationError) as wait_exc:
+            auth_svc.issue_execution_authorization(
+                tenant_id=t_a, work_id=ref(t_a, w_id), root_business_key="imp:commercial-flow-1",
+                capabilities=["publication.update"], manifest=[grant_item],
+                approval_refs=[ref(t_a, approval["id"])], issued_at=now_iso, now=now_iso, expiry=expiry,
+            )
+        assert wait_exc.value.code == "AUTHORIZATION_STALE"
+
+        # Transition WAITING_DECISION (rev 2) -> RUNNING (rev 3) and bind authorization + root task.
+        running_work = work_repository.update_work_status(
+            conn, tenant_id=t_a, work_id=w_id, expected_revision=2, new_status="RUNNING",
+        )
+        assert running_work["revision"] == 3
+        validate_work(_work_to_wire(running_work))
+        exec_auth = auth_svc.issue_execution_authorization(
+            tenant_id=t_a, work_id=ref(t_a, w_id), root_business_key="imp:commercial-flow-1",
+            capabilities=["publication.update"], manifest=[grant_item],
+            approval_refs=[ref(t_a, approval["id"])], issued_at=now_iso, now=now_iso, expiry=expiry,
+        )
+        exec_auth_replay = auth_svc.issue_execution_authorization(
+            tenant_id=t_a, work_id=ref(t_a, w_id), root_business_key="imp:commercial-flow-1",
+            capabilities=["publication.update"], manifest=[grant_item],
+            approval_refs=[ref(t_a, approval["id"])], issued_at=now_iso, now=now_iso, expiry=expiry,
+        )
+        assert exec_auth_replay["id"] == exec_auth["id"]
+
+        task = execution_repository.create_execution_task(
+            conn, tenant_id=t_a, task_id=_uid(), work_id=w_id, kind="ACTION",
+            operation="publication.update", business_key="imp:commercial-flow-1",
+            request_hash=dec["payload_hash"], request_snapshot=dec["display_payload"],
+            postcondition_version="improvement-v1",
+            postcondition={"proposal_id": launched["proposal"]["id"], "item_id": "pub-item"},
+            deadline=expiry, owner_revision=owner_revision,
+        )
+        auth_use = auth_svc.consume_authorization_use(
+            tenant_id=t_a, authorization_id=exec_auth["id"], root_task_id=ref(t_a, task["id"]),
+            root_business_key="imp:commercial-flow-1", request_hash=dec["payload_hash"],
+            used_at=now_iso, now=now_iso,
+        )
+        auth_use_replay = auth_svc.consume_authorization_use(
+            tenant_id=t_a, authorization_id=exec_auth["id"], root_task_id=ref(t_a, task["id"]),
+            root_business_key="imp:commercial-flow-1", request_hash=dec["payload_hash"],
+            used_at=now_iso, now=now_iso,
+        )
+        assert auth_use_replay["id"] == auth_use["id"]
+        auth_svc.precheck_before_dispatch(tenant_id=t_a, authorization_id=exec_auth["id"], now=now_iso)
+
+        state = insight_repository.read_proposal_execution_state(
+            conn, tenant_id=t_a, proposal_id=launched["proposal"]["id"],
+        )
+        assert state["work"]["id"] == w_id
+        assert len(state["tasks"]) == 1
+        assert state["tasks"][0]["authorization_use_id"] == auth_use["id"]
+        executing_review = svc.review_improvement_effect(
+            conn, tenant_id=t_a, proposal_id=launched["proposal"]["id"], revision=1,
+            now="2026-01-02T12:00:00Z",
+        )
+        assert executing_review["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
+        assert executing_review["execution"]["work_id"] == w_id
+        assert executing_review["execution"]["work_revision"] == 3
+        assert executing_review["execution"]["authorization_mode"] == "COMMERCIAL_DECISION"
+        assert executing_review["observation"]["state"] == "OBSERVING"
+        assert executing_review["causality"] == "not_established"
+        assert executing_review["attribution_limit"] == "OBSERVED_CHANGE_ONLY_NO_CAUSAL_CLAIM"
+
+        # Extra revision bump (3 -> 4 -> 5) invalidates the rev-3-bound authorization on dispatch precheck.
+        verifying = work_repository.update_work_status(
+            conn, tenant_id=t_a, work_id=w_id, expected_revision=3, new_status="VERIFYING",
+        )
+        assert verifying["revision"] == 4
+        bumped = work_repository.update_work_status(
+            conn, tenant_id=t_a, work_id=w_id, expected_revision=4, new_status="RUNNING",
+        )
+        assert bumped["revision"] == 5
+        with pytest.raises(AuthorizationError) as bumped_exc:
+            auth_svc.precheck_before_dispatch(tenant_id=t_a, authorization_id=exec_auth["id"], now=now_iso)
+        assert bumped_exc.value.code == "AUTHORIZATION_SCOPE_MISMATCH"
+        assert len(execution_repository.list_tasks_for_work(conn, tenant_id=t_a, work_id=w_id)) == 1
+
+        # Complete with verified evidence and check insufficient-sample observation stays non-causal.
+        ev_id = _uid()
+        work_repository.create_completion_evidence(
+            conn, tenant_id=t_a, evidence_id=ev_id, work_id=w_id, task_id=task["id"],
+            evidence_type="OTA_PUBLICATION_READBACK", environment="MOCK",
+            external_ref=f"ota:{w_id}", observed_at=now_iso, verified_at=now_iso,
+            verifier_version="improvement-v1",
+        )
+        completed = work_repository.update_work_status(
+            conn, tenant_id=t_a, work_id=w_id, expected_revision=5, new_status="COMPLETED",
+            completion_conditions=[{
+                "condition_id": "execution_verified",
+                "description": "各分項具有已驗證的執行證據",
+                "satisfied": True,
+                "evidence_ref": ev_id,
+            }],
+            completion_record={
+                "evidence_refs": [ref(t_a, ev_id)],
+                "verifier_version": "improvement-v1",
+                "completed_at": now_iso,
+                "completion_contract_version": "improvement-v1",
+            },
+        )
+        validate_work(_work_to_wire(completed))
+        awaiting_obs = svc.review_improvement_effect(
+            conn, tenant_id=t_a, proposal_id=launched["proposal"]["id"], revision=1,
+            now="2026-01-02T12:00:00Z",
+        )
+        assert awaiting_obs["summary_state"] == "UPDATED_AWAITING_OBSERVATION"
+
+        eval_now = "2026-01-03T00:00:00Z"
+        ota_src = Source(
+            tenant_id=t_a, store_id=t_a, ref="ota", version="v1",
+            updated_at=eval_now, timezone="UTC", kind="order",
+            rows=(
+                Order("b1", "2026-01-01T10:00:00Z", "TWD", 1000, 0, {"commission": 100},
+                      verified_order_id="v1", currency_scale_ref="twd-v1"),
+                Order("o1", "2026-01-02T10:00:00Z", "TWD", 1200, 0, {"commission": 120},
+                      verified_order_id="v2", currency_scale_ref="twd-v1"),
+            ),
+        )
+        svc.evaluate_observation_window(
+            conn, tenant_id=t_a, proposal_id=launched["proposal"]["id"], expected_revision=1,
+            now=eval_now, sources=[ota_src],
+        )
+        observed = svc.review_improvement_effect(
+            conn, tenant_id=t_a, proposal_id=launched["proposal"]["id"], revision=1, now=eval_now,
+        )
+        assert observed["summary_state"] == "OBSERVED_NOT_COMPARABLE"
+        rev_comp = next(c for c in observed["observation"]["comparisons"] if c["metric_key"] == "refund_adjusted_revenue")
+        assert "insufficient_sample" in rev_comp["caveats"]
+        assert observed["causality"] == "not_established"
+        assert observed["attribution_limit"] == "OBSERVED_CHANGE_ONLY_NO_CAUSAL_CLAIM"
+
+        # C) Revoked approval cannot issue ExecutionAuthorization or tasks.
+        revoked_launch = svc.launch_improvement_work(
+            conn, business_key="imp:revoked-1", objective="Revoked promo",
+            content_diff={"description": "5% off"}, required_material=[],
+            commercial_commitment_change=True, **common,
+        )
+        rev_approval = auth_svc.approve_decision(
+            tenant_id=t_a, decision_id=revoked_launch["decision"]["id"], expected_revision=1,
+            selected_option_id="approve_improvement", nonce_id=revoked_launch["confirmation_nonce"],
+            approved_by=employee, verified_actor_ref="emp:verified",
+            scope_manifest=[grant_item], approved_at=now_iso, idempotency_key=_uid(),
+        )
+        work_repository.update_work_status(
+            conn, tenant_id=t_a, work_id=revoked_launch["work"]["id"],
+            expected_revision=2, new_status="RUNNING",
+        )
+        auth_svc.revoke_approval(
+            tenant_id=t_a, approval_id=rev_approval["id"], revoked_by=employee,
+            reason="policy hold", effective_at=now_iso, created_at=now_iso,
+        )
+        with pytest.raises(AuthorizationError) as rev_exc:
+            auth_svc.issue_execution_authorization(
+                tenant_id=t_a, work_id=ref(t_a, revoked_launch["work"]["id"]),
+                root_business_key="imp:revoked-1", capabilities=["publication.update"],
+                manifest=[grant_item], approval_refs=[ref(t_a, rev_approval["id"])],
+                issued_at=now_iso, now=now_iso, expiry=expiry,
+            )
+        assert rev_exc.value.code == "AUTHORIZATION_REVOKED"
+        assert execution_repository.list_tasks_for_work(conn, tenant_id=t_a, work_id=revoked_launch["work"]["id"]) == []
+        assert conn.execute(
+            "SELECT count(*) FROM execution_authorization WHERE tenant_id = %s AND work_id = %s",
+            (t_a, revoked_launch["work"]["id"]),
+        ).fetchone()[0] == 0
+
+        # D) Expired decision fails closed on approval with zero side effects.
+        db_now = conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
+        short_expiry = (db_now + timedelta(seconds=1.5)).isoformat()
+        short_item = {**grant_item, "expires_at": short_expiry}
+        exp_common = {**common, "expires_at": short_expiry, "now": db_now.isoformat(), "manifest_items": [short_item]}
+        exp_launch = svc.launch_improvement_work(
+            conn, business_key="imp:expired-1", objective="Short-lived offer",
+            content_diff={"description": "Flash deal"}, required_material=[],
+            commercial_commitment_change=True, **exp_common,
+        )
+        deadline = datetime.fromisoformat(short_expiry)
+        while conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc) <= deadline:
+            time.sleep(0.1)
+        time.sleep(0.1)
+        with pytest.raises(AuthorizationError) as exp_exc:
+            auth_svc.approve_decision(
+                tenant_id=t_a, decision_id=exp_launch["decision"]["id"], expected_revision=1,
+                selected_option_id="approve_improvement", nonce_id=exp_launch["confirmation_nonce"],
+                approved_by=employee, verified_actor_ref="emp:verified",
+                scope_manifest=[short_item], approved_at=short_expiry, idempotency_key=_uid(),
+            )
+        assert exp_exc.value.code == "AUTHORIZATION_STALE"
+        assert execution_repository.list_tasks_for_work(conn, tenant_id=t_a, work_id=exp_launch["work"]["id"]) == []
+        assert conn.execute(
+            "SELECT count(*) FROM execution_authorization WHERE tenant_id = %s AND work_id = %s",
+            (t_a, exp_launch["work"]["id"]),
+        ).fetchone()[0] == 0
+
+        # E) Prepare pending decision in store A for cross-tenant isolation check from store B.
+        cross_launch = svc.launch_improvement_work(
+            conn, business_key="imp:cross-tenant-1", objective="Store A only offer",
+            content_diff={"description": "Store A deal"}, required_material=[],
+            commercial_commitment_change=True, **common,
+        )
+        cross_decision_id = cross_launch["decision"]["id"]
+        cross_nonce = cross_launch["confirmation_nonce"]
+        cross_work_id = cross_launch["work"]["id"]
+        approved_ref_a = ref(t_a, approval["id"])
+        work_ref_a = ref(t_a, w_id)
+
+    with session.command(session.switch(t_b)) as ctx_b:
+        conn_b = ctx_b.conn
+        _, auth_svc_b = _make_auth(conn_b, t_b)
+        item_b = {**grant_item, "resource_ref": ref(t_b, _uid())}
+        with pytest.raises(AuthorizationError) as xt_1:
+            auth_svc_b.approve_decision(
+                tenant_id=t_b, decision_id=cross_decision_id, expected_revision=1,
+                selected_option_id="approve_improvement", nonce_id=cross_nonce,
+                approved_by=employee, verified_actor_ref="emp:verified",
+                scope_manifest=[item_b], approved_at=now_iso, idempotency_key=_uid(),
+            )
+        assert xt_1.value.code == "CROSS_TENANT_REJECTED"
+        with pytest.raises(AuthorizationError) as xt_2:
+            auth_svc_b.approve_decision(
+                tenant_id=t_a, decision_id=cross_decision_id, expected_revision=1,
+                selected_option_id="approve_improvement", nonce_id=cross_nonce,
+                approved_by=employee, verified_actor_ref="emp:verified",
+                scope_manifest=[grant_item], approved_at=now_iso, idempotency_key=_uid(),
+            )
+        assert xt_2.value.code == "CROSS_TENANT_REJECTED"
+        with pytest.raises(AuthorizationError) as xt_3:
+            auth_svc_b.issue_execution_authorization(
+                tenant_id=t_b, work_id=work_ref_a, root_business_key="imp:commercial-flow-1",
+                capabilities=["publication.update"], manifest=[item_b],
+                approval_refs=[approved_ref_a], issued_at=now_iso, now=now_iso, expiry=expiry,
+            )
+        assert xt_3.value.code == "CROSS_TENANT_REJECTED"
+        with pytest.raises(AuthorizationError) as xt_4:
+            auth_svc_b.issue_execution_authorization(
+                tenant_id=t_b, work_id=ref(t_b, south["work"]), root_business_key="imp:cross-tenant-b",
+                capabilities=["publication.update"], manifest=[item_b],
+                approval_refs=[approved_ref_a], issued_at=now_iso, now=now_iso, expiry=expiry,
+            )
+        assert xt_4.value.code == "CROSS_TENANT_REJECTED"
+        assert execution_repository.list_tasks_for_work(conn_b, tenant_id=t_b, work_id=south["work"]) == []
+
+    with session.command(session.switch(t_a)) as ctx_a:
+        assert approval_repository.get_decision_request(
+            ctx_a.conn, tenant_id=t_a, decision_id=cross_decision_id, revision=1
+        )["status"] == "PENDING"
+        assert execution_repository.list_tasks_for_work(ctx_a.conn, tenant_id=t_a, work_id=cross_work_id) == []
+        assert ctx_a.conn.execute(
+            "SELECT count(*) FROM execution_authorization WHERE tenant_id = %s AND work_id = %s",
+            (t_a, cross_work_id),
+        ).fetchone()[0] == 0
 
 
 def test_followup_revision_defer_publication_and_effect_review(stores):
