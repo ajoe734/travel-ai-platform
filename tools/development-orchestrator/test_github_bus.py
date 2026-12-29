@@ -6194,6 +6194,84 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
         self.assertEqual(self.edits, ["--remove-label", "--add-label"])
         self.assertEqual(self.merges, [])
 
+    def test_known_newer_run_temporarily_missing_cannot_restore_old_result(self):
+        self.sync()
+        self.add_run(52480000000, "pr-full", "08:20:00", None)
+        self.sync()
+        self.runs.pop()
+        self.sync(3)
+        self.assertEqual(self.edits, [])
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(2)
+        self.assertEqual(self.merges, [])
+        self.replacement()
+        self.sync(2)
+        self.assertEqual(len(self.merges), 1)
+
+    def test_foreign_pr_with_same_number_is_never_rebound(self):
+        self.task["pr_url"] = "https://github.com/other/project/pull/607"
+        self.save_task()
+        self.sync(3)
+        self.assertEqual(self.task["pr_url"], "https://github.com/other/project/pull/607")
+        self.assertEqual((self.edits, self.merges), ([], []))
+
+    def test_warm_diagnosis_cannot_authorize_a_changed_snapshot(self):
+        # 保留上輪已判定的缺口，逐項改變送出時能查到的證據。
+        self.sync()
+        self.assertIn("shadowed_checks", self.entry()["merge_readiness"])
+        fields = ("task", "pr", "runs", "checks", "protection", "rules", "facts", "bus_state")
+        original = copy.deepcopy({key: getattr(self, key) for key in fields})
+        cases = {
+            "unapproved": lambda: self.task.update(reviewed_sha=None),
+            "stale approval": lambda: self.task.update(reviewed_sha="f" * 40),
+            "new generation": lambda: self.task.update(candidate_generation="g2"),
+            "handoff void": lambda: self.task.update(candidate_review_handoff=None),
+            "reviewer changed": lambda: self.task.update(reviewer="Codex"),
+            "self review": lambda: (self.task.update(reviewer=self.task["owner"]),
+                                    self.task["candidate_review_handoff"].update(reviewer=self.task["owner"])),
+            "fork": lambda: self.pr.update(isCrossRepository=True),
+            "wrong base": lambda: self.pr.update(baseRefName="main"),
+            "head changed": lambda: self.pr.update(headRefOid="f" * 40),
+            "queued": lambda: self.pr.update(autoMergeRequest={"enabledAt": "2026-12-29T08:25:00Z"}),
+            "review": lambda: self.pr.update(reviewDecision="CHANGES_REQUESTED"),
+            "unknown": lambda: self.pr.update(mergeStateStatus="UNKNOWN"),
+            "behind": lambda: self.pr.update(mergeStateStatus="BEHIND"),
+            "changed between reads": lambda: self.facts.update(headRefOid="b" * 40),
+            "protection absent": lambda: setattr(self, "protection", None),
+            "additional rule": lambda: self.rules.append({"type": "MERGE_QUEUE"}),
+            "additional check": lambda: self.protection.update(
+                requiredStatusCheckContexts=["validate", "zzz"],
+                requiredStatusChecks=[{"context": name, "app": None} for name in ("validate", "zzz")]),
+            "incomplete protection": lambda: self.protection.pop("requiresDeployments"),
+            "unrelated failure": lambda: self.checks[0].update(conclusion="FAILURE"),
+            "required job missing": lambda: self.checks.pop(1),
+            "not completed first": lambda: self.checks[1].update(completedAt="2026-12-29T08:08:34Z"),
+            "other repo check": lambda: self.checks[1].update(
+                detailsUrl=f"https://github.com/other/project/actions/runs/{self.FULL}/job/1"),
+            "newer label missing PR": lambda: self.runs[-2].update(pull_requests=[]),
+            "other PR": lambda: self.runs[-2]["pull_requests"][0].update(number=608),
+            "other base": lambda: self.runs[-2]["pull_requests"][0]["base"].update(ref="main"),
+            "other branch": lambda: self.runs[-2].update(head_branch="other"),
+            "other repo": lambda: self.runs[-2].update(repository={"full_name": "other/project"}),
+            "other workflow": lambda: self.runs[-2].update(path=".github/workflows/other.yml"),
+            "label not skipped": lambda: self.runs[-2].update(conclusion="success"),
+            "label missing timestamp": lambda: self.runs[-2].pop("created_at"),
+            "label title mismatch": lambda: self.runs[-2].update(display_title="pr-label-only " + "f" * 40),
+            "newer fast": lambda: self.add_run(52480000000, "pr-fast", "08:25:00", "success",
+                                                ("validate-fast", "SUCCESS")),
+            "no checks yet": lambda: self.add_run(52480000000, "pr-full", "08:25:00", None),
+            "in flight without rollup": lambda: self.add_run(52480000000, "pr-label-only", "08:25:00", None),
+        }
+        for name, arrange in cases.items():
+            with self.subTest(case=name):
+                for key, value in copy.deepcopy(original).items():
+                    setattr(self, key, value)
+                arrange()
+                self.save_task()
+                github_bus.save_bus_state(self.config, self.bus_state)
+                self.sync(2)
+                self.assertEqual((self.edits, self.merges), ([], []))
+
     def test_readiness_keeps_diagnosis_but_excludes_other_requirements(self):
         self.allowed = True
         observation = github_bus.candidate_pr_observation(self.REPO, self.NUMBER)

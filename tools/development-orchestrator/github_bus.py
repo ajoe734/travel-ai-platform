@@ -858,7 +858,8 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         # Never fall back to an owner/current branch or another PR when the
         # locked identity is absent or the live observation cannot confirm it.
         if (
-            not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)
+            task_pr["url"] != f"https://github.com/{repo}/pull/{task_pr['number']}"
+            or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)
             or not candidate_branch
             or candidate_branch == "not_applicable"
             or task.get("mutates_canonical") is False
@@ -1282,6 +1283,8 @@ def candidate_pr_for_task(
     candidate_sha = str(task.get("candidate_sha") or "").strip()
     task_pr = bound_task_pr(task, branch, candidate_sha)
     if task_pr:
+        if task_pr["url"] != f"https://github.com/{repo}/pull/{task_pr['number']}":
+            return None
         entry["review_pr"] = task_pr
         return int(task_pr["number"])
 
@@ -2204,13 +2207,17 @@ def _record_full_ci_observed_workflows(
         candidate_sha=candidate_sha,
         operation_key=operation_key,
     )
-    if not same_obs or (existing_obs or {}).get("workflows") != merged_observed:
+    created = dict(existing_obs.get("created_at") or {}) if same_obs else {}
+    created.update({item["workflow"]: item["created_at"] for item in required_items if item.get("created_at")})
+    if (not same_obs or existing_obs.get("workflows") != merged_observed
+            or existing_obs.get("created_at") != created):
         entry["full_ci_observed"] = {
             "repo": repo,
             "pr": number,
             "candidate_sha": candidate_sha,
             "operation_key": operation_key,
             "workflows": merged_observed,
+            "created_at": created,
             "updated_at": _iso_now_dt().isoformat().replace("+00:00", "Z"),
         }
         changed = True
@@ -2317,6 +2324,32 @@ def _record_full_ci_trigger_retry(
         },
     )
     _persist_bus_state_if_configured(config, bus_state)
+
+
+def _candidate_full_ci_gate(
+    config: dict[str, Any], entry: dict[str, Any], repo: str, number: int, task: dict[str, Any],
+    observation: dict[str, Any],
+) -> dict[str, Any]:
+    """同步各入口共用同一排序，已觀測的新執行暫時漏列時不能退回較舊結果。"""
+    sha = task["candidate_sha"]
+    gate = evaluate_full_ci_gate(config, repo, number, sha, observation,
+                                 candidate_branch=str(task.get("candidate_branch") or ""))
+    prior = entry.get("full_ci_observed")
+    if not _same_full_ci_operation(prior, repo=repo, number=number, candidate_sha=sha,
+                                   operation_key=_full_ci_operation_key(config, repo, number, sha)):
+        return gate
+    for item in gate["workflows"]:
+        name = item["workflow"]
+        known = (prior.get("workflows") or {}).get(name)
+        created = _parse_iso((prior.get("created_at") or {}).get(name))
+        if not created or not isinstance(known, int) or not item.get("created_at"):
+            continue
+        if (_parse_iso(item["created_at"]), item["run_id"]) < (created, known):
+            gate.update(satisfied=False, lookup_failed=True, workflow_runs_verified=False,
+                        reason="newer_workflow_not_visible",
+                        detail=f"Missing previously observed '{name}' run {known}. Waiting for current evidence.")
+            break
+    return gate
 
 
 def _current_approval(task: dict[str, Any], repo: str, number: int) -> bool:
@@ -2580,10 +2613,7 @@ def trigger_candidate_full_ci(
         if str(observation.get("headRefOid") or "") != candidate_sha:
             continue
 
-        gate = evaluate_full_ci_gate(
-            config, repo, number, candidate_sha, observation,
-            candidate_branch=str(task.get("candidate_branch") or ""),
-        )
+        gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
         entry["full_ci_gate"] = gate
         _log_full_ci_gate_evaluation(config, entry, task_id, number, gate)
 
@@ -3217,9 +3247,7 @@ def trigger_candidate_full_ci(
                     # 兩次外部寫入之間可能有人推送新 head 或先啟動完整執行。
                     try:
                         fresh = candidate_pr_observation(repo, number)
-                        fresh_gate = evaluate_full_ci_gate(
-                            config, repo, number, candidate_sha, fresh, candidate_branch=task["candidate_branch"],
-                        )
+                        fresh_gate = _candidate_full_ci_gate(config, entry, repo, number, task, fresh)
                     except GitHubBusError:
                         continue
                     if _shadow_recovery_proof(config, repo, number, task, fresh, fresh_gate) != proof:
@@ -3521,14 +3549,7 @@ def reconcile_candidate_lifecycle(
             and not terminal
             and str(observation.get("state") or "").upper() == "OPEN"
         ):
-            gate = evaluate_full_ci_gate(
-                config,
-                repo,
-                number,
-                candidate_sha,
-                observation,
-                candidate_branch=str(task.get("candidate_branch") or ""),
-            )
+            gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
             _require_replacement_runs(config, entry, repo, number, task, observation, gate)
             # gate.failed 也包含取消。部分重跑或缺資料時保留原證據，真正失敗才覆蓋並停止重查。
             if retrying_cancelled_full_ci:
@@ -4120,14 +4141,7 @@ def request_candidate_auto_merge(
             continue
         recovery = _shadow_trigger(entry, repo, number, candidate_sha)
         if full_ci_gate_settings(config)["enabled"] or recovery:
-            gate = evaluate_full_ci_gate(
-                config,
-                repo,
-                number,
-                candidate_sha,
-                observation,
-                candidate_branch=str(task.get("candidate_branch") or ""),
-            )
+            gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
             _require_replacement_runs(config, entry, repo, number, task, observation, gate)
             entry["full_ci_gate"] = gate
             _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
