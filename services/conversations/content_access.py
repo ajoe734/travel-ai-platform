@@ -55,7 +55,8 @@ RecordingSource = Callable[[object, ContentKey, str, str], RetainedRecording | N
 def playable_wav(audio: bytes) -> bool:
     """保存與播放共用 PCM WAV 檢查，最後一個樣本框也必須讀得到。"""
     try:
-        with wave.open(BytesIO(audio), "rb") as stream:
+        # 直接以 Wave_read 解析記憶體 BytesIO，不經由檔案路徑或 open()。
+        with wave.Wave_read(BytesIO(audio)) as stream:
             stream.setpos(stream.getnframes() - 1)
             return (stream.getframerate() > 0
                     and len(stream.readframes(1)) == stream.getnchannels() * stream.getsampwidth())
