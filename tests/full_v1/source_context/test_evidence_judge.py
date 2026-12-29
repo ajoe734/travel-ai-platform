@@ -246,7 +246,7 @@ def test_support_extracts_passage_subject_before_question(question, passage, ask
         evidence = dict(citations=[dict(chunk=passage)])
         assert complete(EvidenceJudge(client, "synthetic", 5.0), question, evidence) == expected
         schema = sent[3]["text"]["format"]["schema"]
-        assert list(schema["properties"])[:2] == ["mention", "target"]
+        assert list(schema["properties"]) == ["difference", "mention", "target", "relation"]
 
 
 def test_support_reply_must_follow_its_schema():
