@@ -1568,7 +1568,7 @@ def test_fast_run_requires_inventory_once_even_without_dynamic_references(repo, 
     repo.write(INVENTORY, "def test_inventory(): assert False\n")
     repo.base = repo.commit()
     repo.edit(changed)
-    result = run_cli(repo, "--parallel-selected", "--run", "-v", "-p", "no:cacheprovider")
+    result = run_cli(repo, "--run", "-v", "-p", "no:cacheprovider")
     assert result.returncode == 1, result.stdout + result.stderr
     plan = json.loads(result.stderr)
     assert plan["mode"] == "selected"

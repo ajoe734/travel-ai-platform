@@ -8,6 +8,7 @@ pytest 並沿用它的退出碼，選案 JSON 改寫到標準錯誤，其後的�
 測試範圍與 `make test` 的 pytest 步驟相同，包含 tests/ 以外的 GitHub bus 測試。
 逐檔選案也必跑 tests/full_v1/inventory/ 下的清冊驗收，和受影響的測試合併後只跑一次。
 --parallel-selected 只將已選出的測試檔交錯分給兩個 pytest 程序。兩組都等到結束，任一組失敗就傳回失敗碼。
+快速和完整命令都以 -p 載入本檔，拒絕缺檔、重複案例或 pytest 再次過濾掉已選案例。
 
 PR 執行檢出的是合併提交，base 用 HEAD^1，checkout 需要 fetch-depth: 2。差異直接比較兩個版本的檔案樹，
 不找 merge-base，因此 base 應為已通過完整檢查的提交。
@@ -2056,14 +2057,42 @@ def plan(root, base, head):
         "base": base_sha, "head": head_sha,
         "changes": [f"{change.status} {change.path}" for change in changes],
         "full_reasons": full,
-        "pytest_args": FULL_ARGS if full else list(selected),
+        "pytest_args": FULL_ARGS.copy() if full else list(selected),
         "tests": {} if full else selected,
     }
 
 
+def pytest_deselected(items):
+    """CI 已選好必要測試，不能讓 -k、--deselect 等選項略過其中一部分。"""
+    if items:
+        import pytest
+        raise pytest.UsageError(f"CI 必要案例遭排除：{items[0].nodeid}（共 {len(items)} 案）")
+
+
+def pytest_collection_finish(session):
+    """核對這個程序實際收到的檔案與案例，沿用同一次 pytest 收集。"""
+    if session.testsfailed:
+        return  # 保留 pytest 原始的收集錯誤
+    import pytest
+    requested = set(session.config.args)
+    expected = set(Repository(ROOT).tests()) if "tests" in requested else requested
+    collected = {item.path.relative_to(ROOT).as_posix() for item in session.items}
+    if missing := expected - collected:
+        raise pytest.UsageError(f"CI 漏收測試檔：{sorted(missing)}")
+    seen = set()
+    for item in session.items:
+        if item.nodeid in seen:
+            raise pytest.UsageError(f"CI 重複收集案例：{item.nodeid}")
+        seen.add(item.nodeid)
+
+
 def run_tests(root, result, options, parallel_selected):
     files = result["pytest_args"]
-    command = [sys.executable, "-m", "pytest"]
+    expected = FULL_ARGS if result["mode"] == "full" else sorted(result["tests"])
+    if not files or files != expected:
+        print("拒絕執行：pytest 參數與選案清單不符", file=sys.stderr)
+        return 2
+    command = [sys.executable, "-m", "pytest", "-p", "scripts.ci_select_tests"]
     if not parallel_selected or result["mode"] != "selected" or len(files) < 2:
         return subprocess.run([*command, *files, *options], cwd=root).returncode
 
