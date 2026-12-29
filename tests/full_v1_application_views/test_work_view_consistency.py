@@ -6,8 +6,6 @@ WAITING_INPUT 受 work.schema.json 的 minItems 限制，不能當作即時缺�
 嚴格重現。正式入口修正後應直接通過。
 """
 
-import warnings
-
 import pytest
 
 from services.workbench.errors import WorkNotFoundError
@@ -21,7 +19,9 @@ DUE = "2026-12-17T01:00:00Z"
 
 
 def _new_service() -> WorkbenchService:
-    return WorkbenchService(repository=InMemoryWorkbenchRepository())
+    repository = InMemoryWorkbenchRepository()
+    repository.seed_case(TENANT, "00000000-0000-4000-8000-000000000001")
+    return WorkbenchService(repository=repository)
 
 
 def propose(service):
@@ -57,10 +57,14 @@ def read_views(service, work_id):
 
 def assert_view_context(work_id, home, detail, missing, decision=None):
     assert home["work_id"] == detail["work_id"] == work_id, "工作識別不一致"
+    assert home["case_id"] == detail["case_id"] == "00000000-0000-4000-8000-000000000001"
+    assert home["work_type"] == detail["work_type"] == "SERVICE_REVISION"
+    assert home["objective"] == detail["objective"] and "午後茶席" in detail["objective"]
     status = "WAITING_INPUT" if decision is None else "WAITING_DECISION"
     assert home["status"] == detail["status"] == status
     if decision is None:
         assert "decision_card" not in home
+        assert "decision_card" not in detail
         assert detail["waiting_decision"] is None
         assert home["missing_fields"] == missing
         return
@@ -71,6 +75,12 @@ def assert_view_context(work_id, home, detail, missing, decision=None):
     assert decision["status"] == "PENDING"
     assert detail["waiting_decision"]["decision_ref"] == {"tenant_id": TENANT, "id": decision["id"]}
     card = home["decision_card"]
+    assert card == detail["decision_card"]
+    assert set(card) == {
+        "decision_id", "decision_type", "revision", "payload_hash",
+        "options", "display_payload", "expires_at", "status",
+    }
+    assert card["status"] == "PENDING" and card["decision_type"] == "SERVICE_REVISION_APPROVAL"
     assert card["decision_id"] == decision["id"]
     for key in ("revision", "payload_hash", "display_payload", "options", "expires_at"):
         assert card[key] == decision[key]
@@ -89,6 +99,7 @@ def collect_views():
 
     service.submit_missing_input(TENANT, work_id, "2026-12-16T01:01:00Z", asset_ref="demo-tea")
     partial = read_views(service, work_id)
+    assert partial[1]["waiting_input"]["asset_ref"] == "demo-tea"
 
     snapshot = service.submit_missing_input(TENANT, work_id, "2026-12-16T01:02:00Z", rights_confirmed=True)
     complete = read_views(service, work_id)
@@ -101,14 +112,25 @@ def collect_views():
 
 
 def test_proposal_through_decision():
-    work_id, snapshot, (home, detail) = collect_views()
-    assert_view_context(work_id, home, detail, [])
-    saved = snapshot["waiting_input"]["missing_fields"]
-    actual = detail["waiting_input"]["missing_fields"]
-    if actual == saved == ["rights_confirmed"]:
-        warnings.warn(f"FV1-APP get_work_status 回傳過時缺件 {actual}，有效缺件應為 []", UserWarning)
-    else:
-        assert_consistent(work_id, home, detail, [])
+    work_id, _, complete = collect_views()
+    assert_consistent(work_id, *complete, [])
+
+
+@pytest.mark.parametrize("invalid", [
+    {"work_id": {"tenant_id": TENANT, "id": "other-work"}},
+    {"tenant_id": OTHER},
+    {"id": "other-decision"},
+    {"status": "SUPERSEDED"},
+    {"decision_type": "BOOKING_APPROVAL"},
+])
+def test_unrelated_or_inactive_decision_is_not_projected(monkeypatch, invalid):
+    service = _new_service()
+    work_id = propose(service)["id"]
+    service.submit_missing_input(TENANT, work_id, "2026-12-16T01:01:00Z", asset_waived=True)
+    _, decision = service.request_decision(TENANT, work_id, "2026-12-16T01:03:00Z", expires_at=DUE)
+    monkeypatch.setattr(service._repo, "get_decision", lambda tenant, key: {**decision, **invalid})
+    for view in read_views(service, work_id):
+        assert view["status"] == "WAITING_DECISION" and "decision_card" not in view
 
 
 def test_rejects_stale_detail():
