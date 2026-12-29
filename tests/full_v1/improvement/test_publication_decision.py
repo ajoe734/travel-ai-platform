@@ -839,3 +839,268 @@ def test_organization_install_uninstall_approval_manager_retained_contract():
     for line in install_sql.splitlines():
         if "POLICY" in line and "store_membership" in line:
             raise AssertionError(f"install.sql must not alter store_membership RLS policies: {line}")
+
+
+def test_authorization_repository_readonly_forwarding_and_authority_contracts():
+    from services.authorization import repository as auth_repo_module
+    from services.authorization.repository import PostgresAuthorizationRepository
+    from services.authorization.service import AuthorizationService
+
+    # Preserve PR #606 removal of test-double fallback.
+    assert not hasattr(auth_repo_module, "InMemoryAuthorizationRepository")
+
+    tenant, work, case, decision, service_id, account, version = (str(uuid4()) for _ in range(7))
+    auth_id, use_id, root_task_id, child_task_id = (str(uuid4()) for _ in range(4))
+    approval_id = str(uuid4())
+    root = "improvement:readonly-preview-dispatch"
+    now = "2026-12-20T00:00:00+00:00"
+    expiry = "2026-12-21T02:00:00+00:00"
+    principal = {"actor_kind": "AI_AGENT", "actor_id": str(uuid4())}
+    manager = {"actor_kind": "EMPLOYEE", "actor_id": str(uuid4())}
+    target = {"tenant_id": tenant, "id": service_id}
+    item = {
+        "item_id": f"publish:{version}:OTA:{account}:1",
+        "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE",
+        "account": account,
+        "channel": "OTA",
+        "resource_ref": target,
+        "resource_revision": 1,
+        "expires_at": expiry,
+    }
+    original = ({"description": "A"}, {"labor": "1"}, {"desk": "shared"})
+    payload = {
+        "schema_version": "1.0",
+        "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
+        "tenant_id": tenant,
+        "purpose": "CONTENT_UPDATE",
+        "target_type": "SERVICE",
+        "target_id": target,
+        "target_revision": 1,
+        "work_id": {"tenant_id": tenant, "id": work},
+        "work_revision": 3,
+        "owner_revision": 5,
+        "root_business_key": root,
+        "operation": "publication.update",
+        "service_or_policy_version": "service-revision-publication-v1",
+        "expires_at": expiry,
+        "data_purpose": "channel_update",
+        "manifest_items": [item],
+        "customer_impact": "update",
+        "required_consent_refs": [],
+        "approval_option_id": "approve",
+        "content_diff": original[0],
+        "cost_impact": original[1],
+        "shared_resource_impact": original[2],
+    }
+    digest = payload_hash(payload)
+    item_digest = payload_hash(item)
+    auth_row = {
+        "tenant_id": tenant,
+        "id": auth_id,
+        "work_id": work,
+        "root_business_key": root,
+        "capabilities": ["publication.update"],
+        "resource_refs": [target],
+        "grant_refs": [],
+        "consent_refs": [],
+        "approval_refs": [{"tenant_id": tenant, "id": approval_id}],
+        "policy_versions": ["service-revision-publication-v1"],
+        "manifest_hash": payload_hash([item]),
+        "expiry": expiry,
+        "issued_at": now,
+    }
+    use_row = {
+        "tenant_id": tenant,
+        "id": use_id,
+        "authorization_id": auth_id,
+        "root_task_id": root_task_id,
+        "root_business_key": root,
+        "request_hash": digest,
+        "used_at": now,
+    }
+    approval_row = {
+        "tenant_id": tenant,
+        "id": approval_id,
+        "decision_id": decision,
+        "reviewed_revision": 1,
+        "approved_by": manager,
+        "verified_actor_ref": "session:mgr",
+        "approved_payload": payload,
+        "policy_version": "service-revision-publication-v1",
+        "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
+        "payload_hash": digest,
+        "scope_manifest": [item],
+        "approved_at": now,
+        "expires_at": expiry,
+        "created_at": now,
+    }
+    decision_row = {
+        "tenant_id": tenant,
+        "id": decision,
+        "work_id": work,
+        "decision_type": "IMPROVEMENT_COMMERCIAL_DECISION",
+        "revision": 1,
+        "status": "APPROVED",
+        "options": [{"option_id": "approve", "description": "ok"}],
+        "selected_option_id": "approve",
+        "display_payload": payload,
+        "payload_hash": digest,
+        "canonicalization_version": canonical_json.CANONICALIZATION_VERSION,
+        "target_revision": 1,
+        "expires_at": expiry,
+        "requested_role": "EMPLOYEE",
+        "created_at": now,
+    }
+
+    from db.repository import approval_repository
+
+    approval_tuple = tuple(approval_row.get(col) for col in approval_repository._APPROVAL_COLUMNS)
+    decision_tuple = tuple(decision_row.get(col) for col in approval_repository._DECISION_COLUMNS)
+    executed_sqls: list[str] = []
+    written_bindings: list[tuple[str, tuple]] = []
+
+    def _query(sql, params=()):
+        norm = " ".join(sql.split())
+        executed_sqls.append(norm)
+        if norm.startswith("INSERT INTO") or norm.startswith("UPDATE "):
+            written_bindings.append((norm, params))
+            return _FakeResult(None)
+        if "SELECT clock_timestamp()" in norm:
+            return _FakeResult((datetime.fromisoformat(now),))
+        if "pg_advisory_xact_lock" in norm or "set_config" in norm:
+            return _FakeResult(None)
+        if "FROM execution_task t JOIN work w" in norm:
+            return _FakeResult((payload, digest, case, principal, 3, decision, True))
+        if "FROM idempotency_key_record i JOIN change_proposal p" in norm:
+            return _FakeResult(original)
+        if "SELECT id::text,CASE environment" in norm:
+            return _FakeResult((tenant, "MOCK"))
+        if "FROM service_version" in norm:
+            return _FakeResult((service_id, 1, 1, principal, 5))
+        if "FROM work w JOIN case_record c" in norm:
+            return _FakeResult((case, principal, 3, 5))
+        if "SELECT work_type, case_id::text" in norm:
+            return _FakeResult(("IMPROVEMENT", case, principal, 3, "RUNNING"))
+        if "FROM execution_authorization a" in norm:
+            return _FakeResult((dict(auth_row),))
+        if "FROM authorization_use u" in norm:
+            return _FakeResult((dict(use_row),))
+        if "FROM approval_revocation" in norm:
+            return _FakeResult(None)
+        if "FROM approval_record WHERE tenant_id = %s AND id = %s" in norm:
+            return _FakeResult(approval_tuple)
+        if "FROM decision_request WHERE tenant_id = %s AND id = %s" in norm:
+            return _FakeResult(decision_tuple)
+        if "FROM idempotency_key_record WHERE tenant_id=" in norm and "operation='authorization.standing_rule_control'" in norm:
+            return _FakeResult(None)
+        if "SELECT request_hash,response_snapshot FROM idempotency_key_record" in norm:
+            op = params[2]
+            if op == "authorization.issue":
+                return _FakeResult((digest, {"id": auth_id}))
+            if op == "authorization.verified":
+                return _FakeResult((digest, {"id": approval_id}))
+            if op == "authorization.item":
+                return _FakeResult(None)
+            return _FakeResult(None)
+        if "FROM execution_task WHERE tenant_id=" in norm and "AND parent_task_id IS NULL" in norm:
+            return _FakeResult(("publication.update", payload, "GROUP", use_id, None, 5))
+        if "FROM execution_task WHERE tenant_id=" in norm and "AND kind='ACTION'" in norm:
+            return _FakeResult(("publication.update", item, item_digest, None, None, 5))
+        raise AssertionError(f"unexpected SQL: {norm} params={params}")
+
+    conn = Mock()
+    conn.transaction.return_value = nullcontext()
+    conn.execute.side_effect = _query
+    authority = WorkbenchAuthority(conn, tenant, permits_cb=lambda *a: True)
+    auth_repo = PostgresAuthorizationRepository(conn, tenant_id=tenant, authority=authority)
+    auth_svc = AuthorizationService(auth_repo)
+    child_ref = {"tenant_id": tenant, "id": child_task_id}
+
+    # 1) Preview via _current(readonly=True): zero row locks.
+    executed_sqls.clear()
+    cur_ro, _, _ = auth_repo._current({"tenant_id": tenant, "id": work}, root, readonly=True)
+    assert cur_ro == payload
+    assert all("FOR SHARE" not in s and "FOR UPDATE" not in s for s in executed_sqls)
+
+    # 2) Dispatch via _current(readonly=False): locks work/case, proposal, and service/channel.
+    executed_sqls.clear()
+    cur_rw, _, _ = auth_repo._current({"tenant_id": tenant, "id": work}, root, readonly=False)
+    assert cur_rw == payload
+    assert any("FOR SHARE OF w,c" in s for s in executed_sqls)
+    assert any("FOR SHARE OF p" in s for s in executed_sqls)
+    assert any("FOR SHARE OF c,p" in s for s in executed_sqls)
+
+    # 3) Official preview entry: zero locks, zero writes, no child binding.
+    executed_sqls.clear()
+    written_bindings.clear()
+    assert auth_svc.is_execution_authorization_effective(
+        tenant_id=tenant, authorization_id=auth_id, now=now, child_task_id=child_ref,
+    ) is True
+    assert all("FOR SHARE" not in s and "FOR UPDATE" not in s for s in executed_sqls)
+    assert written_bindings == []
+
+    # 4) Official dispatch entry: acquires row locks and persists child binding.
+    executed_sqls.clear()
+    written_bindings.clear()
+    auth_svc.precheck_before_dispatch(
+        tenant_id=tenant, authorization_id=auth_id, now=now, child_task_id=child_ref,
+    )
+    assert any("FOR SHARE OF w,c" in s for s in executed_sqls)
+    assert any("FOR SHARE OF p" in s for s in executed_sqls)
+    assert any("FOR SHARE OF c,p" in s for s in executed_sqls)
+    assert any("FOR UPDATE" in s for s in executed_sqls)
+    assert any(s.startswith("INSERT INTO idempotency_key_record") for s, _ in written_bindings)
+    assert any(s.startswith("UPDATE execution_task SET authorization_use_id=") for s, _ in written_bindings)
+
+    # 5) Other authorities without supports_readonly_current is True keep 3-arg call contract.
+    def _assert_3arg(auth_obj):
+        def _check_conn(sql, params=()):
+            norm = " ".join(sql.split())
+            if "FROM work w JOIN case_record c" in norm:
+                return _FakeResult((case, principal, 3, 5))
+            raise AssertionError(norm)
+
+        c = Mock()
+        c.execute.side_effect = _check_conn
+        r = PostgresAuthorizationRepository(c, tenant_id=tenant, authority=auth_obj)
+        for ro in (True, False):
+            res, _, _ = r._current({"tenant_id": tenant, "id": work}, root, readonly=ro)
+            assert res == payload
+        assert auth_obj.calls == [(tenant, work, root), (tenant, work, root)]
+
+    class _ThreeArgAuthority:
+        def __init__(self):
+            self.calls = []
+
+        def permits(self, *args):
+            return True
+
+        def current(self, t, w, r):
+            self.calls.append((t, w, r))
+            return payload
+
+    class _OptOutAuthority(_ThreeArgAuthority):
+        supports_readonly_current = False
+
+    _assert_3arg(_ThreeArgAuthority())
+    _assert_3arg(_OptOutAuthority())
+
+    mock_authority = Mock()
+    mock_authority.permits.return_value = True
+    mock_authority.current.return_value = payload
+    c_mock = Mock()
+    c_mock.execute.side_effect = lambda sql, params=(): _FakeResult((case, principal, 3, 5))
+    r_mock = PostgresAuthorizationRepository(c_mock, tenant_id=tenant, authority=mock_authority)
+    assert r_mock._current({"tenant_id": tenant, "id": work}, root, readonly=True)[0] == payload
+    mock_authority.current.assert_called_once_with(tenant, work, root)
+
+    # 6) Misconfigured supports_readonly_current = True must NOT swallow TypeError.
+    class _BrokenOptInAuthority(_ThreeArgAuthority):
+        supports_readonly_current = True
+
+    c_broken = Mock()
+    c_broken.execute.side_effect = lambda sql, params=(): _FakeResult((case, principal, 3, 5))
+    r_broken = PostgresAuthorizationRepository(c_broken, tenant_id=tenant, authority=_BrokenOptInAuthority())
+    with pytest.raises(TypeError):
+        r_broken._current({"tenant_id": tenant, "id": work}, root, readonly=True)

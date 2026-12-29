@@ -1731,9 +1731,35 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         t_b, manager_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
     )
 
-    # Policy-authorized work (approved by manager_1) dispatches via OPERATOR and completes on readback.
+    # Policy-authorized work (approved by manager_1): preview in SET TRANSACTION READ ONLY first,
+    # then dispatch via OPERATOR and complete on readback.
     pw_id = policy_run["work"]["id"]
+    p_auth_id = policy_run["authorization"]["id"]
     p_child = next(t for t in policy_run["execution_tasks"] if t["kind"] == "ACTION")
+    p_child_item_id = p_child["request_snapshot"]["item_id"]
+    with repo_db.connect(app_database_url) as ro_conn:
+        with ro_conn.transaction():
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
+            ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
+            ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            p_use = ro_auth.repository.get_authorization_use(t_a, p_auth_id)
+            assert p_use is not None
+            assert ro_auth.is_execution_authorization_effective(
+                tenant_id=t_a, authorization_id=p_auth_id, now=now_iso,
+                child_task_id=ref(t_a, p_child["id"]),
+            ) is True
+            assert ro_conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND (locktype = 'tuple'
+                          OR mode IN ('RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'))"""
+            ).fetchone()[0] == 0
+            assert ro_conn.execute(
+                "SELECT authorization_use_id, manifest_item_id FROM execution_task WHERE tenant_id=%s AND id=%s",
+                (t_a, p_child["id"]),
+            ).fetchone() == (None, None)
+            assert ro_auth.repository.get_idempotency(t_a, p_use["id"], "item", p_child_item_id) is None
     after_dispatch = wb_op.run_worker_tick(t_a, pw_id, now_iso)
     assert after_dispatch["status"] == "WAITING_EXTERNAL"
     assert writes == [(t_a, p_child["business_key"], "OTA")]
@@ -1812,6 +1838,52 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         )
     a_tasks = wb_mgr._repo.list_tasks_for_work(t_a, aw_id)
     a_child = next(t for t in a_tasks if t["kind"] == "ACTION")
+    a_auth_id = approved_work["authority_context"]["execution_authorization_id"]["id"]
+    a_child_item_id = a_child["request_snapshot"]["item_id"]
+    # Commercial decision preview in SET TRANSACTION READ ONLY as peer MANAGER 2: no locks, no binding.
+    with repo_db.connect(app_database_url) as ro_conn:
+        with ro_conn.transaction():
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
+            ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (manager_2_id,))
+            ro_auth = wb_mgr2._repo.build_auth_service(ro_conn, t_a)
+            a_use = ro_auth.repository.get_authorization_use(t_a, a_auth_id)
+            assert a_use is not None
+            assert ro_auth.is_execution_authorization_effective(
+                tenant_id=t_a, authorization_id=a_auth_id, now=now_iso,
+                child_task_id=ref(t_a, a_child["id"]),
+            ) is True
+            assert ro_conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND (locktype = 'tuple'
+                          OR mode IN ('RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'))"""
+            ).fetchone()[0] == 0
+            assert ro_conn.execute(
+                "SELECT authorization_use_id, manifest_item_id FROM execution_task WHERE tenant_id=%s AND id=%s",
+                (t_a, a_child["id"]),
+            ).fetchone() == (None, None)
+            assert ro_auth.repository.get_idempotency(t_a, a_use["id"], "item", a_child_item_id) is None
+    # Dispatch precheck MUST lock rows and persist child binding; subsequent tick remains idempotent.
+    with wb_mgr2._repo.short_tx(t_a) as dispatch_conn:
+        dispatch_auth = wb_mgr2._repo.build_auth_service(dispatch_conn, t_a)
+        dispatch_auth.precheck_before_dispatch(
+            tenant_id=t_a, authorization_id=a_auth_id, now=now_iso,
+            child_task_id=ref(t_a, a_child["id"]),
+        )
+        held_modes = {
+            r[0]
+            for r in dispatch_conn.execute(
+                "SELECT mode FROM pg_locks WHERE pid = pg_backend_pid()"
+            ).fetchall()
+        }
+        assert "RowShareLock" in held_modes
+        assert "RowExclusiveLock" in held_modes
+        assert dispatch_conn.execute(
+            "SELECT authorization_use_id::text, manifest_item_id FROM execution_task WHERE tenant_id=%s AND id=%s",
+            (t_a, a_child["id"]),
+        ).fetchone() == (a_use["id"], a_child_item_id)
+        assert dispatch_auth.repository.get_idempotency(t_a, a_use["id"], "item", a_child_item_id) is not None
     wb_mgr2.run_worker_tick(t_a, aw_id, now_iso)
     assert writes[-1] == (t_a, a_child["business_key"], "OTA") and len(writes) == 2
     ota_connector.advance_review(t_a, a_child["business_key"], "LIVE_VERIFIED")
@@ -1945,6 +2017,25 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     with session.command(session.switch(t_a)) as ctx:
         change_member(ctx, manager_2_id)
         change_member(ctx, manager_3_id, login=login, role="OPERATOR")
+    # Negative preview in SET TRANSACTION READ ONLY after approver revocation: False, no locks/writes.
+    r_auth_id = wb_mgr._repo.get_work_row(t_a, rw_id)["authority_context"]["execution_authorization_id"]["id"]
+    r_child = next(t for t in wb_mgr._repo.list_tasks_for_work(t_a, rw_id) if t["kind"] == "ACTION")
+    with repo_db.connect(app_database_url) as ro_conn:
+        with ro_conn.transaction():
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
+            ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
+            ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            assert ro_auth.is_execution_authorization_effective(
+                tenant_id=t_a, authorization_id=r_auth_id, now=now_iso,
+                child_task_id=ref(t_a, r_child["id"]),
+            ) is False
+            assert ro_conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND (locktype = 'tuple'
+                          OR mode IN ('RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'))"""
+            ).fetchone()[0] == 0
     for blocked_wid in (rw_id, dmw_id):
         for wb in (wb_mgr, wb_op):
             with pytest.raises(AuthorizationError):
@@ -1990,7 +2081,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     # Approver membership expiry after approval blocks approval_manager_retained and dispatch.
     with session.command(session.switch(t_a)) as ctx:
         mgr4_now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
-        mgr4_expiry = mgr4_now + timedelta(seconds=2.5)
+        mgr4_expiry = mgr4_now + timedelta(seconds=4.0)
         change_member(ctx, manager_4_id, login=login, role="MANAGER", expires_at=mgr4_expiry)
     emw_id, em_dec = exp_mgr_case["work"]["id"], exp_mgr_case["decision"]
     _, _, em_nonce = wb_mgr4.request_decision_with_nonce(
@@ -2095,6 +2186,25 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     assert wb_mgr._repo.list_tasks_for_work(t_a, sw_id) == []
     with pytest.raises(AuthorizationError):
         wb_mgr.run_worker_tick(t_a, bw_id, now_iso)
+    # Negative preview in SET TRANSACTION READ ONLY after channel disable: False, no locks/writes.
+    b_auth_id = wb_mgr._repo.get_work_row(t_a, bw_id)["authority_context"]["execution_authorization_id"]["id"]
+    b_child = next(t for t in wb_mgr._repo.list_tasks_for_work(t_a, bw_id) if t["kind"] == "ACTION")
+    with repo_db.connect(app_database_url) as ro_conn:
+        with ro_conn.transaction():
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
+            ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
+            ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            assert ro_auth.is_execution_authorization_effective(
+                tenant_id=t_a, authorization_id=b_auth_id, now=now_iso,
+                child_task_id=ref(t_a, b_child["id"]),
+            ) is False
+            assert ro_conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND (locktype = 'tuple'
+                          OR mode IN ('RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'))"""
+            ).fetchone()[0] == 0
     assert len(writes) == writes_before_guards
 
     # Expired decision fails closed with zero tasks/writes.
