@@ -20,13 +20,14 @@ export function environment() {
   const elements = new Map();
   const handlers = {};
   let html = '';
+  let renders = 0;
   const e = id => {
     if (!elements.has(id)) elements.set(id, { id, value: '', focused: false, focus() { this.focused = true; } });
     return elements.get(id);
   };
-  Object.defineProperty(e('threadApp'), 'innerHTML', { get: () => html, set(value) { html = value; } });
+  Object.defineProperty(e('threadApp'), 'innerHTML', { get: () => html, set(value) { html = value; ++renders; } });
   return {
-    e,
+    e, renders: () => renders,
     doc: {
       getElementById: id => id === 'threadApp' || html.includes(` id="${id}"`) ? e(id) : undefined,
       addEventListener(kind, fn) { handlers[kind] = fn; },

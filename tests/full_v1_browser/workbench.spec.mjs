@@ -482,6 +482,33 @@ async function switchStoreReflowed(page, scenario, testInfo) {
   expect((await reading).headers()['x-store-snapshot']).toBe(second.store_snapshot);
   await expect(page.locator('#switch-store-btn, #open-proposal-btn')).toHaveCount(0);
   await reflows(page, testInfo, '切換後工作台');
+  // 查詢尚在途時登出、重登另一店。即使舊店資料成功回來也不能重繪新畫面的輸入。
+  const late = gate();
+  scenario.fault('search', { gate: late.wait, response: { status: 200, json: { items: [{
+    tenant_id: 'B', work_id: ID.work, objective: '山海限定工作', work_type: 'BOOKING', status: 'RUNNING', matched_by: ['q'],
+  }] } } });
+  await page.fill('#work-query', '山海');
+  const searching = page.waitForRequest(req => new URL(req.url()).pathname === '/v1/search');
+  await press(page, 'search-works-btn');
+  const query = await searching;
+  expect(query.headers()['x-store-snapshot']).toBe(second.store_snapshot);
+  await expect(app(page)).toContainText('讀取中');
+  await press(page, 'logout-btn');
+  scenario.fault('context', { response: { status: 200, json: first } });
+  await login(page);
+  await page.fill('#thread-id-input', ID.thread);
+  const input = await page.locator('#thread-id-input').elementHandle();
+  late.open();
+  await (await query.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(await input.evaluate(el => el.isConnected && el.value)).toBe(ID.thread);
+  await expect(app(page)).not.toContainText('山海限定工作');
+  await expect(app(page)).toContainText('海行旅行社');
+  scenario.revoked = true;
+  await press(page, 'open-works-btn');
+  await expect(page.locator('#login-btn')).toBeVisible();
+  await expect(app(page)).not.toContainText('海行旅行社');
+  await expect(page.locator('#open-decisions-btn, #switch-store-btn')).toHaveCount(0);
 }
 
 const LONG_CASE = { long: true, voiceAudio: ['CONSENT_REQUIRED', 'DENIED'], transcriptAudio: ['REDACTED'] };

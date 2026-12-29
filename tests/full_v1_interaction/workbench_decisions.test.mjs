@@ -1044,6 +1044,27 @@ test('清單讀取、部分結果與失聯均有提示，保留篩選重試，�
   }
 });
 
+test('搜尋晚到時不能重繪下一位使用者的對話輸入或撤銷新登入', async () => {
+  for (const response of [json({ items: [] }), json({}, 403)]) {
+    const d = await revisionList();
+    let finish;
+    d.srv.addRoute('/v1/search?q=WEB', () => new Promise(resolve => { finish = resolve; }));
+    d.input('work-query', 'WEB');
+    const waiting = d.click('search-works');
+    await d.click('logout');
+    d.srv.addRoute('/v1/context', () => json({ ...TENANT_A, actor_id: 'staff-2', tenant_id: 'B' }));
+    d.e('login-owner').value = 'other';
+    await d.click('login');
+    d.input('thread-id-input', '新對話');
+    const before = d.renders();
+    finish(response);
+    await waiting;
+    assert.equal(d.renders(), before);
+    assert.equal(d.m.ui.state.context.actor_id, 'staff-2');
+    assert.equal(d.e('thread-id-input').value, '新對話');
+  }
+});
+
 test('商家明選既有案件、條件及價格，原文與最小單位金額不改寫，連點只建立一次', async () => {
   const d = await openProposal();
   assert.ok(d.e('proposal-heading').focused && d.html().includes('服務改版 &lt;茶席&gt;'));

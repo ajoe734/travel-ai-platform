@@ -287,7 +287,7 @@ const kinds = facts => facts.lease_events.map(([kind]) => kind);
 const only = list => { expect(list).toHaveLength(1); return list[0]; };
 
 // 沿用同一位員工的正式工作台與既有營運案件。草稿階段只有讀取，不應送出任何文字。
-async function reviewProposalDraft({ page, sent, posts }, touch) {
+async function reviewProposalDraft({ page, sent, posts }, touch, host) {
   const start = sent.length;
   const press = id => touch ? tap(page, id) : page.locator('#' + id).press('Enter');
   const intent = '只調整集合說明，原價格與接送條件待查。';
@@ -311,6 +311,26 @@ async function reviewProposalDraft({ page, sent, posts }, touch) {
   expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
   if (touch) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await press('back-btn');
+    await press('open-work-' + host.work);
+    await expect(page.locator('#work-heading')).toBeFocused();
+    expect(sent.at(-1).path).toBe(`/v1/workbench/works/${host.work}/status`);
+    await press('open-thread-' + host.thread);
+    await expect(page.locator('#thread-heading')).toContainText(host.thread);
+    expect(sent.at(-1).path).toBe(`/v1/threads/${host.thread}/timeline`);
+    await press('back-btn');
+    await expect(page.locator('#open-thread-' + host.thread)).toBeFocused();
+    await press('open-notifications-btn');
+    await expect(page.locator('#notifications-heading')).toBeFocused();
+    expect(sent.at(-1).path).toBe(`/v1/works/${host.work}/notifications`);
+    expect(sent.at(-1).status).toBe(200);
+    await expect(app(page)).toContainText('此工作目前沒有通知');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await press('back-btn');
+    await expect(page.locator('#open-notifications-btn')).toBeFocused();
+    await press('back-btn');
+    await expect(page.locator('#open-work-' + host.work)).toBeFocused();
+    expect(sent.slice(start).every(call => call.method === 'GET')).toBe(true);
     return;
   }
   const content = '午後茶席請提早十分鐘到正門集合。';
@@ -335,6 +355,32 @@ async function reviewProposalDraft({ page, sent, posts }, touch) {
   expect(sent.at(-1).path).toBe(`/v1/workbench/works/${work.id}/status`);
   await press('back-btn');
   await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await page.fill('#work-query', '午後茶席');
+  await page.selectOption('#work-status', 'WAITING_INPUT');
+  await page.selectOption('#work-type', 'SERVICE_REVISION');
+  await press('search-works-btn');
+  await expect(page.locator('#works-heading')).toBeFocused();
+  const search = sent.at(-1);
+  expect([search.method, search.path, search.status]).toEqual(['GET', '/v1/search', 200]);
+  expect(Object.fromEntries(new URL(search.request.url()).searchParams)).toEqual({
+    q: '午後茶席', status: 'WAITING_INPUT', work_type: 'SERVICE_REVISION',
+  });
+  expect((await search.response.json()).items.map(item => item.work_id)).toEqual([work.id]);
+  await press('open-work-' + work.id);
+  await expect(page.locator('#work-heading')).toBeFocused();
+  expect(sent.at(-1).path).toBe(`/v1/workbench/works/${work.id}/status`);
+  await press('open-notifications-btn');
+  await expect(page.locator('#notifications-heading')).toBeFocused();
+  expect(sent.at(-1).path).toBe(`/v1/works/${work.id}/notifications`);
+  expect(await sent.at(-1).response.json()).toEqual({ work_id: work.id, items: [] });
+  await press('back-btn');
+  await expect(page.locator('#open-notifications-btn')).toBeFocused();
+  await press('back-btn');
+  await expect(page.locator('#open-work-' + work.id)).toBeFocused();
+  await expect(page.locator('#work-query')).toHaveValue('午後茶席');
+  await expect(page.locator('#work-status')).toHaveValue('WAITING_INPUT');
+  await expect(page.locator('#work-type')).toHaveValue('SERVICE_REVISION');
+  expect(posts('works')).toHaveLength(1);
   await press('open-proposal-btn');
   await expect(page.locator('#proposal-intent')).toHaveValue('');
 }
@@ -1519,7 +1565,7 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
     await redraw(page, () => tap(page, 'thread-refresh-btn', { position }));
   }
   await tap(page, 'back-btn');
-  await test.step('窄螢幕觸控暫存與恢復交代原文', () => reviewProposalDraft(user, true));
+  await test.step('窄螢幕續填交代，從原工作開啟對話與通知再返回', () => reviewProposalDraft(user, true, host));
 });
 
 test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決定，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {

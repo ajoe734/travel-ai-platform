@@ -102,14 +102,24 @@ async function exerciseSearch({ work }) {
 
 async function exerciseAttention({ work, nid, mode }) {
   const x = environment();
-  const { ui, render } = mount(x.doc, session(mode === 'read-only' ? 'reader' : 'merchant'));
+  const { ui } = mount(x.doc, session(mode === 'read-only' ? 'reader' : 'merchant'));
   const html = () => x.e('threadApp').innerHTML;
   x.e('login-owner').value = 'staff';
   await x.click('login');
-  await ui.open({ group: 'notifications', id: work });
-  render();
+  await x.click('open-works');
+  await x.click('open-work', work);
+  await x.click('open-notifications');
+  assert.deepEqual(sent.slice(-3).map(c => c.path), ['/v1/works', `/v1/workbench/works/${work}/status`,
+    `/v1/works/${work}/notifications`]);
   assert.equal(ui.state.data.work_id, work);
   assert.ok(html().includes('本人未讀 1 則') && html().includes('收件人回執　未讀'));
+  await x.click('open-notified-work', nid);
+  assert.equal(sent.at(-1).path, `/v1/links/work/${work}?source=notification`);
+  assert.equal(ui.state.route.group, 'work');
+  assert.equal(ui.state.data.work_id, work);
+  assert.equal(ui.state.data.status, 'WAITING_INPUT');
+  await x.click('back');
+  assert.ok(x.e('open-notified-work-' + nid).focused);
   if (mode === 'read-only') {
     assert.ok(!html().includes('data-act="snooze"') && !html().includes('data-act="mark-read"'));
     await assert.rejects(ui.submit(ui.state.token, 'mark-read', { notification_id: nid,

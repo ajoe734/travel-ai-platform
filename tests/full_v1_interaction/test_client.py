@@ -13,12 +13,12 @@ from services.organization.context import ExecutionContext
 from services.publication import schedule
 from tests.full_v1.application.test_http_entrypoint import ACTOR, NOW, TENANT, app, call, managed_store, proposal
 from tests.full_v1.application.test_store_selection import OTHER, stores
-from tests.full_v1.application.test_workspace import WORK, reminders, workspace
+from tests.full_v1.application.test_workspace import WORK, followup, reminders, workspace
 from tests.full_v1.workbench import test_timeline_projection as projected
 from tests.full_v1_application_views.test_external_result_consistency import CountingChannel, approve
 from tests.full_v1_interaction.node_tap import CASES, run_suite
 
-__all__ = ("managed_store", "reminders", "stores", "workspace")
+__all__ = ("followup", "managed_store", "reminders", "stores", "workspace")
 
 HERE = Path(__file__).parent
 BROWSER_SERVER = HERE.parent / "full_v1_browser/server.mjs"
@@ -258,25 +258,15 @@ def test_browser_fixture_matches_projection():
                 _assert_same_shape(link, current[0], "evidence_link")
 
 
-def test_browser_fixture_work_status_matches_formal_keys():
+def test_browser_fixture_work_status_matches_formal_keys(followup):
     """合成工作詳情須與 Application._work() 的受管追蹤回應同鍵。"""
-    import ast
-    import inspect
-    from services.application import journey
-
+    followup.work["work_type"] = "BOOKING"
+    status, formal, _ = call(followup.app, "GET", f"/v1/workbench/works/{WORK}/status")
+    assert status == 200 and formal["work_id"] == WORK and formal["work_type"] == "BOOKING"
     script = (
         "const { Scenario, ID } = await import(process.argv[1]);"
         "console.log(JSON.stringify(new Scenario().respond('GET', `/v1/workbench/works/${ID.work}/status`).json));"
     )
     actual = json.loads(subprocess.run(["node", "--input-type=module", "-e", script, BROWSER_SERVER.as_uri()],
                                        capture_output=True, text=True, timeout=30, check=True).stdout)
-    tree = ast.parse(inspect.getsource(journey.trace))
-    trace_keys = next(
-        {kw.arg for kw in node.value.keywords}
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "view" for t in node.targets)
-        and isinstance(node.value, ast.Call)
-    )
-    expected_keys = trace_keys | {"status", "threads", "publication_tasks", "available_actions", "stop_requested", "reconcile"}
-    assert set(actual) == expected_keys
+    _assert_same_shape(actual, formal, "work.status")
