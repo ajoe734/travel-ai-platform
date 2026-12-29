@@ -551,7 +551,7 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
   });
 
-  await test.step('同一案件接手前後實讀文字、AI 回覆與語音改口逐字稿及錄音、停舊 AI、交還與撤權', async () => {
+  await test.step('同一案件接手前後實讀文字、AI 回覆與語音改口逐字稿及錄音、斷線接回、轉接未接、停舊 AI、交還與撤權', async () => {
     const same = await open({ voice_case: 'same', same_case_content: true });
     const reviewer = await signIn(same, 'staff');
     const desk = reviewer.page;
@@ -597,6 +597,81 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
     await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
     expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
+
+    // 同案斷線與認證接回：確認畫面連線狀態文字與授權正文、錄音仍可讀，無新增通話。
+    const voiceRow = desk.locator(`li[data-session-id="${same.voice}"]`);
+    await expect(voiceRow).toContainText('未接通');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    expect(await same.send('disconnect_voice')).toEqual({
+      state: 'DISCONNECTED', status: 'DISCONNECTED', connection_generation: 1,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('已斷線');
+    await expect(desk.locator('#transfer-submit')).toHaveCount(0);
+    await expect(app(desk)).toContainText('目前沒有可轉接的語音 session。');
+    expect(await same.facts()).toMatchObject({
+      voice_sessions: [[same.voice, same.case, 'DISCONNECTED']],
+      case: ['AI_AGENT', same.ai, 0],
+    });
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+    expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
+
+    expect(await same.send('reconnect_voice')).toEqual({
+      state: 'ACTIVE', status: 'ACTIVE', connection_generation: 2, session_id: same.voice, case_id: same.case,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('未接通');
+    await expect(voiceRow).not.toContainText('已斷線');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    expect((await same.facts()).voice_sessions).toEqual([[same.voice, same.case, 'ACTIVE']]);
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+
+    // 同案轉接未接（FAILED_NO_AGENT）：案件未轉給真人、跟催留在原案，重整後正文與錄音仍可讀。
+    await desk.click('#transfer-submit');
+    await expect(app(desk)).toContainText('已送出轉接請求');
+    await expect(voiceRow).toContainText('轉接中（尚未接通）');
+    await expect(desk.locator('#transfer-submit')).toHaveCount(0);
+    const missedTransfer = only(reviewer.posts('transfer'));
+    expect(missedTransfer.key).toMatch(UUID);
+    expect(missedTransfer.body).toEqual({ session_id: same.voice });
+    await same.send('pbx', { state: 'FAILED_NO_AGENT' });
+    await desk.click('#check-transfer-btn');
+    await expect(app(desk)).toContainText('上次轉接結果：已查核未接通（失敗');
+    await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
+    expect(only(reviewer.posts('transfer-evidence')).body).toEqual({
+      case_id: same.case, session_id: same.voice, attempt_id: missedTransfer.key,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('未接通');
+    await expect(voiceRow).not.toContainText('轉接中');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
+    expect(await same.facts()).toMatchObject({
+      transfers: [[missedTransfer.key, 'FAILED', 'ACTIVE']],
+      case: ['AI_AGENT', same.ai, 0],
+      voice_sessions: [[same.voice, same.case, 'ACTIVE']],
+      followup_works: [[missedTransfer.key, same.case, 'VOICE_TRANSFER_FOLLOWUP', 'RUNNING']],
+    });
+    expect(await same.send('provider')).toBe(1);
+    const lineRow = desk.locator(`li[data-event-id="${same.inbound}"]`);
+    await desk.locator(`#open-text-${same.inbound}`).press('Enter');
+    await expect(lineRow).toContainText(same.line_text);
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
 
     // 真人接手後停舊 AI，並於接手後實讀舊 AI 回覆與改口逐字稿。
     await desk.fill('#take-over-reason', '改口週五改期接手');
@@ -644,7 +719,7 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     await expect(trRow).toContainText('無可讀文字');
     expect((await same.facts()).async_media).toEqual([['AUDIO_MESSAGE', 'RECEIVED']]);
     await desk.click('#logout-btn');
-    await cleared(desk, same, [same.line_text, same.ai_text, same.voice_text, replyText]);
+    await cleared(desk, same, [same.line_text, same.ai_text, same.voice_text, replyText, missedTransfer.key]);
   });
 });
 

@@ -490,11 +490,13 @@ def test_ai_response_from_formal_turn_paths_requires_separate_authorization(
 
 def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
         conn, stores, app_database_url, admin_database_url):
-    """同一案件串起 LINE、AI 回覆、語音改口逐字稿＋錄音、AUDIO_MESSAGE 區別、接手停舊 AI、真人回覆與交還。"""
+    """同一案件串起 LINE、AI 回覆、語音改口、斷線接回、轉接未接、AUDIO_MESSAGE 區別、接手停舊 AI、真人回覆與交還。"""
+    from contextlib import contextmanager
     from hashlib import sha256
     from connectors.messaging import (
         ChannelOptIn, SignedTextWebhookVerifier, TextChannelAdapter, WebhookAccountConfig, default_text_capabilities,
     )
+    from connectors.voice_gateway.types import SessionState, TransferState, TransportKind
     from db.repository import conversation_repository
     from db.repository.full_v1 import thread_scope
     from services.application.thread_channels import SignedTextRoute
@@ -503,11 +505,15 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     from services.conversations.ingress import ChannelAccount
     from services.conversations.ownership import LeaseEvent, apply_thread_event
     from services.conversations.text import TextThreadBinding
+    from services.voice.gateway import VoiceRoute
+    from services.voice.gateway_store import GatewayStore
     from services.voice.media import MediaPolicy
     from services.voice.service import VoiceService
+    from services.voice.thread_binding import TrustedVoiceBinding
     from tests.db.full_v1_application.test_thread_http import Provider
     from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers
     from tests.db.full_v1_schema.test_thread import START, VERIFIED, grant, inbound, room
+    from tests.db.full_v1_voice.test_travel_gateway_pg import connected, send as send_media
 
     actor, x, other = stores
     tenant, thread, ai_owner = x["store"], uid(), uid()
@@ -612,14 +618,48 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     def connect():
         return db.connect(app_database_url)
 
+    vs = VoiceService(
+        transfer_destinations={"desk"},
+        media_policy_lookup=lambda t, c: (
+            MediaPolicy(live=True, audio_message=True) if (t, c) == (tenant, x["case"]) else None
+        ),
+    )
+    voice_binding = TrustedVoiceBinding(tenant, thread, voice_conv, voice_account, voice_conv, x["case"], voice_sid)
+    voice_route = VoiceRoute(voice_binding, voice_sid, voice_link["identity"]["subject"]["id"],
+                             voice_link["identity_grant"]["id"], 1, 1, TransportKind.WEBRTC,
+                             VerificationTier.CONTRACT_UNIT)
+
+    @contextmanager
+    def gateway_tx(_route):
+        with connect() as fresh, full_v1.store_transaction(fresh, tenant_id=tenant, actor_id=actor):
+            yield fresh
+
+    gateway = connected(GatewayStore(voice=vs, transaction=gateway_tx, agent_options=None, segment=None), voice_route)
+
     runtime = ThreadRuntime(
         connect, lambda *_: True, "MOCK",
         channels=lambda _c, _ctx, _t, provider: line_route if provider == "line" else voice_route,
         retain_until=lambda *_: END, recording_source=recording_src, turns=ai_turn_route,
         claims=claims, replies=replies, evidence=evidence,
+        voice=lambda *_: (gateway, "desk"),
     )
     app = create_application(sessions=sessions, repository=PostgresWorkbenchRepository(connect, actor_id=actor),
                              environment="MOCK", connector=OtaDelayedPublicationMock(), threads=runtime)
+
+    def _assert_timeline_and_content(expected_raw_status, expected_conn_status):
+        t_status, timeline, _ = call(app, "GET", f"/v1/threads/{thread}/timeline")
+        assert t_status == 200
+        v_session = next(s for s in timeline["sessions"] if s["session_id"] == voice_sid)
+        assert v_session["raw_status"] == expected_raw_status
+        assert v_session["connection_status"] == expected_conn_status
+        assert v_session["case"]["id"] == x["case"]
+        events_by_id = {e["event_id"]: e for e in timeline["events"]}
+        for eid, expected_text in ((line_event_id, line_text), (ai_id, ai_text), (voice_event_id, voice_text)):
+            assert events_by_id[eid]["content_available"] is True
+            st_text, payload, _ = read_content(app, thread, eid, "text")
+            assert st_text == 200 and json.loads(payload)["text"] == expected_text
+        assert events_by_id[voice_event_id]["audio"]["playable"] is True
+        assert read_content(app, thread, voice_event_id, "audio") == (200, sample_audio(), "audio/wav")
 
     # 1. 同案收進 LINE 文字訊息
     line_payload = json.dumps(dict(source_event_id=uid(), external_conversation_ref=line_conv,
@@ -645,9 +685,6 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     # 4. 同案接收非同步音訊留言（AUDIO_MESSAGE），與即時語音通話分離
     audio_msg_event = uid()
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
-        vs = VoiceService(media_policy_lookup=lambda t, c: (
-            MediaPolicy(live=True, audio_message=True) if (t, c) == (tenant, x["case"]) else None
-        ))
         assert vs.receive_asynchronous_media(
             conn, tenant_id=tenant, case_id=x["case"], producer_ref="line",
             source_event_id=audio_msg_event, media_kind="AUDIO_MESSAGE",
@@ -659,6 +696,7 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
         ).fetchone() == ("AUDIO_MESSAGE", "RECEIVED")
         assert conn.execute("SELECT count(*) FROM voice_session WHERE tenant_id=%s AND case_id=%s",
                             (tenant, x["case"])).fetchone() == (1,)
+        case_count_before, = conn.execute("SELECT count(*) FROM case_record WHERE tenant_id=%s", (tenant,)).fetchone()
 
     # 核發前三則文字與語音錄音授權
     _authorize_event(admin_database_url, tenant, thread, x["case"], line_sid, line_event_id, line_ref,
@@ -671,6 +709,51 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
     voice_audio_consent = _authorize_event(admin_database_url, tenant, thread, x["case"], voice_sid,
                                            voice_event_id, voice_ref, sha256(sample_audio()).hexdigest(),
                                            actor, "AUDIO", sample_audio(), sequence=3)
+
+    # 4a. 同案斷線與認證接回（改口後、真人接手前），期間與接回後重讀時間線、逐字稿與錄音
+    send_media(gateway, voice_route, 1, "disconnected")
+    assert gateway.boundary.get_session(**voice_route.gateway()).state is SessionState.DISCONNECTED
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        assert voice_repository.get_session(conn, tenant_id=tenant, session_id=voice_sid)["status"] == "DISCONNECTED"
+    _assert_timeline_and_content("DISCONNECTED", "DISCONNECTED")
+
+    with gateway.store.control(voice_route) as (tx, voice_svc):
+        challenge_id = voice_svc.issue_resume_challenge(tx, **voice_route.local(), proof="verified", expires_at="infinity")
+    reconnected, resumed = gateway.reconnect(tenant, voice_sid, challenge_id=challenge_id, proof="verified")
+    assert reconnected.state is SessionState.ACTIVE and reconnected.connection_generation == 2
+    assert resumed["id"] == voice_sid and resumed["status"] == "ACTIVE"
+    assert resumed["continuation"]["case_id"] == x["case"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        assert conn.execute("SELECT count(*) FROM case_record WHERE tenant_id=%s", (tenant,)).fetchone() == (case_count_before,)
+        assert conn.execute("SELECT count(*) FROM voice_session WHERE tenant_id=%s AND case_id=%s",
+                            (tenant, x["case"])).fetchone() == (1,)
+    _assert_timeline_and_content("ACTIVE", "UNKNOWN")
+
+    # 4b. 同案轉接未接（FAILED_NO_AGENT）：案件未移交、跟催留在原案，重讀時間線、逐字稿與錄音
+    missed = gateway.request_transfer(tenant, voice_sid, "desk")
+    _assert_timeline_and_content("TRANSFERRING", "TRANSFERRING")
+    failed_record = gateway.transfer_result(tenant, voice_sid, missed.transfer_id, TransferState.FAILED_NO_AGENT)
+    assert failed_record.state is TransferState.FAILED_NO_AGENT and failed_record.followup_preserved is True
+    with gateway.store.control(voice_route) as (tx, _):
+        local_transfer_id = gateway.store.transfer_id(tx, voice_route, missed.transfer_id)
+        assert tx.execute("SELECT status, provider_result_ref FROM voice_transfer WHERE tenant_id=%s AND id=%s",
+                          (tenant, local_transfer_id)).fetchone() == ("FAILED", missed.transfer_id)
+        assert voice_repository.get_session(tx, tenant_id=tenant, session_id=voice_sid)["status"] == "ACTIVE"
+        assert tx.execute("SELECT current_owner->>'actor_kind', owner_revision FROM case_record WHERE tenant_id=%s AND id=%s",
+                          (tenant, x["case"])).fetchone() == ("AI_AGENT", 0)
+        assert tx.execute(
+            """SELECT w.id::text, w.case_id::text, w.work_type, w.status, e.event_type
+               FROM work w JOIN work_event e ON (e.tenant_id, e.work_id) = (w.tenant_id, w.id)
+               WHERE w.tenant_id=%s AND w.id=%s""",
+            (tenant, local_transfer_id),
+        ).fetchall() == [(local_transfer_id, x["case"], "VOICE_TRANSFER_FOLLOWUP", "RUNNING", "VoiceTransferFollowupRequested")]
+        assert tx.execute("SELECT count(*) FROM case_record WHERE tenant_id=%s", (tenant,)).fetchone() == (case_count_before,)
+        assert tx.execute("SELECT count(*) FROM voice_session WHERE tenant_id=%s AND case_id=%s",
+                          (tenant, x["case"])).fetchone() == (1,)
+    ev_st, ev_res, _ = call(app, "POST", f"/v1/threads/{thread}/transfer-evidence",
+                            body=dict(case_id=x["case"], session_id=voice_sid, attempt_id=local_transfer_id))
+    assert ev_st == 200 and ev_res["status"] == "FAILED" and ev_res["connected"] is False
+    _assert_timeline_and_content("ACTIVE", "UNKNOWN")
 
     # 5. 接手前（HUMAN_QUEUED）：三則文字與錄音皆可實讀
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):

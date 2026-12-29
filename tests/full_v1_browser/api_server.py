@@ -31,7 +31,9 @@ from connectors.messaging import (  # noqa: E402
     ChannelOptIn, SignedTextWebhookVerifier, TextChannelAdapter, WebhookAccountConfig, default_text_capabilities,
 )
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock  # noqa: E402
-from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier  # noqa: E402
+from connectors.voice_gateway.types import (  # noqa: E402
+    MediaEventEnvelope, TransferState, TransportKind, VerificationTier, media_event_payload_hash,
+)
 from db.repository import case_repository, db, full_v1, work_repository  # noqa: E402
 from db.repository.outbox_inbox_repository import append_next_outbox_event  # noqa: E402
 from services.application.__main__ import workbench_assets  # noqa: E402
@@ -164,6 +166,8 @@ class Scenario:
                 yield fresh
 
         self.binding = binding
+        self.route = route
+        self.media_seq = 0
         self.gateway = connected(GatewayStore(voice=voice, transaction=transaction, agent_options=None,
                                               segment=None), route)
         self.accepted = provider_requests(self.gateway)
@@ -211,8 +215,11 @@ class Scenario:
         def evidence(c, context, history):
             if self.content and history["thread"]["id"] == self.content.key.thread_id:
                 return self.content.evidence(c)
-            work, = c.execute("SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s AND status='RUNNING'",
-                              (context.tenant_id, x["case"])).fetchone()
+            work, = c.execute(
+                "SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s AND status='RUNNING' "
+                "AND work_type<>'VOICE_TRANSFER_FOLLOWUP'",
+                (context.tenant_id, x["case"]),
+            ).fetchone()
             case = ref(x, x["case"])
             base = dict(identity_link=link, active_case=case, active_work=ref(x, work), active_work_case=case)
             if self.same_voice_event_id and history["thread"]["id"] == thread:
@@ -424,6 +431,36 @@ class Scenario:
             self.binding.tenant_id, self.binding.provider_ref, self.accepted[-1], state,
             connected_ref=uid() if state is TransferState.BRIDGED_CONNECTED else None)
 
+    def disconnect_voice(self):
+        record = self.gateway.boundary.get_session(**self.route.gateway())
+        self.media_seq += 1
+        index = self.media_seq
+        payload = {}
+        self.gateway.ingest(MediaEventEnvelope(
+            event_version="1.0", event_id=f"evt-disc-{index}", source_event_id=f"src-disc-{index}",
+            sequence=index, **self.route.gateway(), transport=self.route.transport,
+            verification_tier=self.route.tier, connection_generation=record.connection_generation,
+            owner_epoch=self.route.owner_epoch, playback_generation=1, playback_sequence=0,
+            response_id="response", item_id="item", call_id=f"call-disc-{index}",
+            kind="disconnected", occurred_at="2026-12-21T00:00:00Z",
+            payload_hash=media_event_payload_hash(payload), payload=payload,
+        ))
+        updated = self.gateway.boundary.get_session(**self.route.gateway())
+        with self.connect() as conn, full_v1.store_transaction(conn, tenant_id=self.ids["tenant"], actor_id=self.staff):
+            status, = conn.execute("SELECT status FROM voice_session WHERE tenant_id=%s AND id=%s",
+                                   (self.ids["tenant"], self.ids["voice"])).fetchone()
+        return dict(state=updated.state.value, status=status, connection_generation=updated.connection_generation)
+
+    def reconnect_voice(self):
+        with self.gateway.store.control(self.route) as (conn, voice):
+            challenge = voice.issue_resume_challenge(conn, **self.route.local(), proof="verified", expires_at="infinity")
+        record, resumed = self.gateway.reconnect(
+            self.binding.tenant_id, self.binding.provider_ref, challenge_id=challenge, proof="verified",
+        )
+        return dict(state=record.state.value, status=resumed["status"],
+                    connection_generation=record.connection_generation,
+                    session_id=resumed["id"], case_id=resumed["continuation"]["case_id"])
+
     def lose_commit(self, stage):
         """INTENT 是呼叫供應商之前的提交失敗，RESULT 是供應商受理後的提交失敗。"""
         lose_commit(self.gateway, self.accepted, stage)
@@ -526,6 +563,11 @@ class Scenario:
                                   ORDER BY t.created_at""", tenant),
                 links=rows("""SELECT payload->>'local' FROM outbox_event WHERE tenant_id=%s
                               AND event_type='VoiceGateway.TransferRequested' ORDER BY sequence""", tenant),
+                voice_sessions=rows("""SELECT id::text,case_id::text,status FROM voice_session
+                                       WHERE tenant_id=%s ORDER BY created_at""", tenant),
+                followup_works=rows("""SELECT id::text,case_id::text,work_type,status FROM work
+                                       WHERE tenant_id=%s AND work_type='VOICE_TRANSFER_FOLLOWUP'
+                                       ORDER BY created_at""", tenant),
                 async_media=rows("""SELECT media_kind, status FROM asynchronous_media_intake
                                     WHERE tenant_id=%s ORDER BY created_at""", tenant))
         return dict(result, fingerprint=tenant_tables(self.admin, self.tenants))
@@ -615,7 +657,8 @@ class Handler(WSGIRequestHandler):
         pass
 
 
-COMMANDS = ("cut", "switch_running_work", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
+COMMANDS = ("cut", "switch_running_work", "together", "pbx", "disconnect_voice", "reconnect_voice",
+            "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
             "move", "strip", "requote", "settle", "finish_refund", "revoke_content",
             "authorize_event", "revoke_event_content", "try_stale_ai_turn")
