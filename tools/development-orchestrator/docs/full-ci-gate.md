@@ -142,3 +142,28 @@ GitHub 回報 `BLOCKED` 時，`_required_check_gap` 從執行順序推得 `requi
 | 與現行流程相容並附實際執行紀錄 | §4.5 實機紀錄：PR #543 `evaluate_full_ci_gate` + HTTP 403 fail-closed + `ci-full` label 不重複觸發、PR #542 合成 `OPEN` 相容探測（run `51976847574` / `51976847579`） | 實機探測全部符合預期：`not_required` 明確記錄、HTTP 403 fail-closed、PR #542 5/5 通過、`ci-full` label 未重複觸發；另註記已合併歷史 PR #542 run `51976847574` 的 `pull_requests` 為空陣列，本修正對開放 PR 採 fail-closed 要求 `pull_requests[*].base.ref`（PR #543 run `51984440399`／`51985817639`／`51987285125` 實測皆有） | 見 §4.5 | `dev` 尚未啟用分支保護（已知限制）；最終 candidate SHA 的 hosted `Repository validation` 交審時為 pending，由 GitHub bus 收錄 |
 | 派工器既有測試全數通過且未放寬斷言 | `test_github_bus.py`（同步 `view_argv`／`_try_auto_merge`／`test_renamed_file_from_workbench_path_requires_workbench_browser`／`test_full_lifecycle_repush_invalidates_old_approval_and_full_ci` 的 `changedFiles` 契約；補強 `test_does_not_retrigger_while_required_workflow_is_running` 並新增 4 項 `9f52926c`、3 項 `1141a9f1`、3 項 `525d0282` 與 2 項 `a45a0153` 退修回歸）、`test_supervisor.py`（補齊 `pull_requests[*].base.ref: "dev"`，斷言未放寬） | 全套 orchestrator + control-plane 通過 | `Ran 1406 tests - OK` (exit 0)；`control_plane/tests`: `Ran 115 tests - OK` (exit 0) | 無 |
 | 由不同模型家族對同一 SHA 獨立審查且完整 CI 通過 | Owner: `Antigravity`；Reviewer: `Codex` | 交接給 `Codex` 獨立複審；最終 candidate SHA 的 hosted CI pending，依規則交審不等待完整檢查 | PR #543 | 待 `Codex` 審查與 GitHub bus 收錄最終 SHA 完整 CI |
+
+## 6. 遮蔽恢復驗收紀錄（DEV-FIX-AB28EAB4CE5AC3CD）
+
+程式位置為 [github_bus.py](../github_bus.py)，案例在 [test_github_bus.py](../test_github_bus.py) 的 `RequiredCheckRecoveryTests`。
+`455f9757` 草稿的三個分類案例已由 #563 收錄，沿用原有測試。此處由 #610 的就緒測試資料擴充雙工作流，保護來源欄位依 [GitHub GraphQL schema](https://github.com/octokit/graphql-schema/blob/master/schema.graphql) 的 `requiredStatusChecks`、`app.slug` 與 `integrationId`。
+離線重播使用隔離看板和實際 bus 檔案，每輪重新載入。替換 GitHub I/O、時鐘、活動記錄輸出與本機整合探測，保留同步順序、看板交易、判讀、觸發和存取收據的正式程式。
+
+| 觸發情境與驗收 | 原始碼位置 | 舊版重現與修正結果 | 驗證依據及限制 |
+| --- | --- | --- | --- |
+| 完整成功後遮蔽，連續四輪停滯 | `_required_check_gap`、`evaluate_merge_readiness`、`trigger_candidate_full_ci` | 基線 `61e3dff0` 加重現測試的 `7b12a544` 退出 1，診斷正確但零恢復。修正後一筆操作，先記意圖再移加各一次，仍受阻時零合併 | `test_shadow_after_success_recovers_once_through_sync`，使用 §2.1 四個 run ID |
+| 跨庫、缺證、換版及撤銷 | `candidate_pr_for_task`、`_current_approval`、`_shadow_recovery_proof` | `2b1c35c8` 移除後撤銷仍加回。`e97333b4` 會重綁跨庫同號 PR。`b301085a` 未拒絕關聯 head 衝突或無檢查列的新失敗。各舊版重播退出 1，修正後均拒絕 | `test_warm_diagnosis_cannot_authorize_a_changed_snapshot`、移除與加回間的撤銷和換 head 案例。規則集限定未知 integration 時只診斷 |
+| 重啟、遺失回執、已有較新執行 | `full_ci_trigger.recovery`、`_candidate_full_ci_gate` | `e97333b4` 暫時漏列已見新執行會重送，退出 1。修正後維持已知版本，失去回執、逾時、再加無關標籤均不重送 | `test_known_newer_run_temporarily_missing_cannot_restore_old_result`、`test_process_exit_between_add_and_receipt_reads_durable_intent` 及兩個回執遺失案例 |
+| 沿用正常預跑、快速檢查與失敗處理 | `evaluate_full_ci_gate`、`reconcile_candidate_lifecycle` | 先標籤後成功或已解除阻塞均零重送。失敗回原負責人。`0c0989f8` 在取消後未接回同版成功，退出 1，修正後沿原取消查核恢復 | `FullCiGateAndTriggerTests` 與 `test_cancelled_replacement_can_still_reconcile_manual_same_head_success` |
+| 新完整結果及保護均滿足才整合 | `_require_replacement_runs`、`request_candidate_auto_merge` | `0c0989f8` 缺必要檢查仍可排入合併，退出 1。修正後缺項、只有部分新結果、只有分支就緒、只有新完整成功均零合併，兩者齊備才送一次並於下一輪查回 merge SHA | `test_clean_without_both_replacements_never_reuses_old_success`、`test_missing_required_check_cannot_be_queued_even_if_auto_merge_allowed` 及雙工作流案例。隔離測試未操作真實 PR |
+| 操作文件、同版獨審與完整 CI | 本文 §2.1、本卡 handoff 及 candidate lifecycle | 程式與測試版 `a556f0b9` 的本機結果見下。交審提交另含本文，最終 SHA、快速檢查及遠端核對見本卡 handoff | Claude2 獨審與核准後同版完整 CI、合併及原卡接回待原流程收證。未驗證真實供應商、資料庫、瀏覽器或部署 |
+
+在儲存庫根目錄執行下列命令。退出碼均為 0，18 項恢復案例包含在 535 項回歸內。
+
+```bash
+export PYTHONPATH=tools/development-orchestrator
+python3 -B -m unittest test_github_bus.RequiredCheckRecoveryTests -q  # 18
+python3 -B -m unittest test_github_bus test_ai_status test_supervisor -q  # 535
+python3 -B -m unittest discover -s tools/development-orchestrator/control_plane/tests -p 'test_*.py' -q  # 117
+python3 -B -m pytest -q -p no:cacheprovider tests/ci/test_ci_fast_then_full_workflows.py  # 8
+```
