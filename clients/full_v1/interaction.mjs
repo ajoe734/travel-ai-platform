@@ -1,6 +1,7 @@
 import { canMarkNotification, check, groups, object, scheduleCommands, text, validate } from './forms.mjs';
 
 const copy = structuredClone;
+export const isWorkLease = pending => ['take-over', 'return-to-ai'].includes(pending?.action);
 const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
 const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
@@ -227,6 +228,12 @@ export class Interaction {
         schedule: ['task_id', 'command', 'expected_sequence', 'if_match_version'],
         'mark-read': ['notification_id', 'if_match_version'], snooze: ['notification_id', 'if_match_version'] };
       const retained = Object.fromEntries((fields[action] ?? []).filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
+      // Work ID 已在 resource。租約也逐欄取值，不能保留 reason、ai_proposal 或額外的巢狀內容。
+      if (isWorkLease({ action }) && object(body.expected_lease)) {
+        const { thread_id, attempt_id, owner_epoch } = body.expected_lease;
+        retained.case_id = body.case_id;
+        retained.expected_lease = { thread_id, attempt_id, owner_epoch };
+      }
       this.#pending.set(resource, { action, key, body: retained, unknown: true });
     }
   }
@@ -361,27 +368,32 @@ export class Interaction {
     return this.#load(this.#state.route);
   }
 
-  // work 的 take-over／return-to-ai 沒有 verify／reconcile 動作，一旦 #pending 被標成 unknown，
-  // Interaction 自己無法解除，連帶擋住這個資源之後任何動作（見 resourceKey()：鍵只到 group／id，
-  // 不分動作）。這個方法給應用層明確釋放卡住的 #pending，只有兩種情況可以呼叫：
-  // - 已經由別的管道確定這次動作的結果（takeover-evidence，或重讀原 Thread）。
-  // - 真人在尚未查到原請求後決定再送，而且伺服器保證同一份租約只成立一次（take-over）。
-  // 其他情況呼叫會戳破 CHECK_ORIGINAL 本身要擋的安全網。
-  // 有 key 時只釋放那一筆。同一個 Thread 上較晚送出、結果仍不明的操作不受影響。
+  // Work 詳情及目前 Thread 的活動 Work 共用原請求。只在已驗證的資源範圍內查找。
+  pendingWork() {
+    const { route, data } = this.#state;
+    const id = route?.group === 'work' ? route.id : route?.group === 'thread' ? data?.header?.active_work?.id : undefined;
+    if (id) return copy(this.#pending.get(this.resourceKey({ group: 'work', id })));
+  }
+
+  // 只釋放已由原事件或原 Thread 核實的那一筆，不得清掉同資源較晚送出的操作。
   forget(route, key) {
     check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
     const resource = this.resourceKey(route);
-    if (key === undefined || this.#pending.get(resource)?.key === key) this.#pending.delete(resource);
+    if (key && this.#pending.get(resource)?.key === key) this.#pending.delete(resource);
   }
 
-  // 真人決定再送結果不明的轉接。鍵與內容都取自原請求，伺服器只會成立一筆。只有成功才解除：
+  // 真人決定再送結果不明的轉接、個人註記或併入 Work。鍵與內容都取自原請求。只有成功才解除：
   // 被拒可能正是因為原請求已經成立，因此任何失敗都維持結果不明，由呼叫端以原鍵查核。
   async resend(token) {
     const { route, data, version, pending, canRetry } = this.#state;
     const notification = route?.group === 'notifications' && pending &&
       canMarkNotification(data, pending.action, pending.body);
+    const takeover = route?.group === 'work' && pending?.action === 'take-over' &&
+      text(pending.body.reason) && pending.body.expected_lease?.thread_id && data?.work_id === route.id &&
+      this.#session.context.capabilities.includes('workbench:write');
     check(token === this.#serial && data && pending?.unknown &&
-      (pending.action === 'transfer' || (canRetry && notification)), 'STALE_FORM');
+      this.#pending.get(this.resourceKey()) === pending &&
+      (pending.action === 'transfer' || takeover || (canRetry && notification)), 'STALE_FORM');
     const { api, context } = this.#session;
     const { action, key, body } = pending;
     const resource = this.resourceKey();
@@ -413,6 +425,12 @@ export class Interaction {
   }
 
   async #load(route, focus) {
+    // 離開送出中的續辦頁，即使沒有切店也要以原鍵查核。晚到回應不能清除新頁的待查操作。
+    if (this.#state.phase === 'SUBMITTING' && this.#state.route.group === 'work' && isWorkLease(this.#state.pending)) {
+      const resource = this.resourceKey();
+      const pending = this.#pending.get(resource);
+      if (pending) this.#pending.set(resource, { ...pending, unknown: true });
+    }
     const token = ++this.#serial;
     const { api, context } = this.#session;
     this.#approval = undefined;
@@ -440,6 +458,12 @@ export class Interaction {
       }
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
+        // 工作狀態本身不證明租約續辦成立。只由工作台按原識別查核，再解除該鍵。
+        if (route.group === 'work' && isWorkLease(pending)) {
+          this.#state.actions = [];
+          this.#state.pending = pending;
+          return;
+        }
         if (route.group === 'notifications') {
           // 無寫權或暫時查不到通知，不能據此判定原註記已成立。只有版本、狀態或期限已改變才解除。
           const note = view.data?.items?.find(n => n.notification_id === pending.body.notification_id);
