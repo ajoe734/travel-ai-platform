@@ -297,6 +297,21 @@ class PostgresWorkbenchRepository:
 
     # -- Reads (all from PostgreSQL) ---------------------------------------
 
+    def get_work_row(self, tenant_id: str, work_id: str) -> dict[str, Any] | None:
+        """只讀工作本身。逐筆追蹤授權前不可預載任務、證據或升級紀錄。"""
+        from db.repository import work_repository
+
+        with self.short_tx(tenant_id) as conn:
+            row = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+            return _work_to_wire(row) if row else None
+
+    def list_escalations_for_work(self, tenant_id: str, work_id: str) -> list[dict[str, Any]]:
+        from db.repository import work_repository
+
+        with self.short_tx(tenant_id) as conn:
+            return [_escalation_to_wire(e) for e in work_repository.list_escalations_for_work(
+                conn, tenant_id=tenant_id, work_id=work_id)]
+
     def get_work(self, tenant_id: str, work_id: str) -> dict[str, Any] | None:
         from db.repository import execution_repository, work_repository
 

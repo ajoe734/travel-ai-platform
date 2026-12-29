@@ -73,7 +73,7 @@ def test_search_authorizes_before_reading_matches_without_loading_work_details(w
         pytest.fail("搜尋不應讀取完整工作、任務、嘗試或內部證據")
 
     repo = workspace.config["repository"]
-    for name in ("list_works", "get_work", "list_tasks_for_work", "list_attempts_for_work", "list_evidence_for_work",
+    for name in ("list_works", "get_work", "get_work_row", "list_tasks_for_work", "list_attempts_for_work", "list_evidence_for_work",
                  "get_decision", "get_draft"):
         monkeypatch.setattr(repo, name, unexpected)
     path = "/v1/search?status=" + status
@@ -220,7 +220,7 @@ def followup(workspace, monkeypatch):
         return original(query, params)
 
     monkeypatch.setattr(db, "execute", sql)
-    monkeypatch.setattr(repo, "get_work", lambda t, wid: state.work if (t, wid) == (TENANT, WORK) else None)
+    monkeypatch.setattr(repo, "get_work_row", lambda t, wid: state.work if (t, wid) == (TENANT, WORK) else None)
     for name in ("list_tasks_for_work", "list_work_events", "list_evidence_for_work", "list_attempts_for_work"):
         monkeypatch.setattr(repo, name, lambda *a, **kw: [])
     monkeypatch.setattr(repo, "work_control_role", lambda *a: db.role)
@@ -234,6 +234,14 @@ def test_revoked_trace_does_not_read_attempts_or_evidence(followup, monkeypatch,
     followup.allowed = False
     reads = []
     repo = followup.config["repository"]
+    # 走正式 PostgresWorkbenchRepository，連同內部預先載入的查詢一起監測。
+    monkeypatch.delattr(repo, "get_work_row")
+    row = dict(followup.work, case_id=followup.db.case, completion_contract_version="1.0",
+               completion_conditions=[], revision=1, created_at=followup.db.today, updated_at=followup.db.today)
+    monkeypatch.setattr("db.repository.work_repository.get_work", lambda conn, **args: row)
+    for name in ("execution_repository.list_tasks_for_work", "work_repository.list_completion_evidence",
+                 "work_repository.list_escalations_for_work"):
+        monkeypatch.setattr("db.repository." + name, lambda *a, name=name, **kw: reads.append(name) or [])
     for method in ("list_tasks_for_work", "list_attempts_for_work", "list_evidence_for_work", "list_work_events"):
         monkeypatch.setattr(repo, method, lambda *args, name=method, **kwargs: reads.append(name) or [])
     status, error, _ = call(followup.app, "GET", path)
@@ -349,7 +357,7 @@ def reminders(workspace, monkeypatch):
         return [deepcopy(state.notice)]
 
     monkeypatch.setattr(db, "execute", sql)
-    monkeypatch.setattr(repo, "get_work", lambda t, wid: state.work if (t, wid) == (TENANT, WORK) else None)
+    monkeypatch.setattr(repo, "get_work_row", lambda t, wid: state.work if (t, wid) == (TENANT, WORK) else None)
     for name in ("list_tasks_for_work", "list_work_events", "list_evidence_for_work", "list_attempts_for_work"):
         monkeypatch.setattr(repo, name, lambda *a, **kw: [])
     monkeypatch.setattr(repo, "work_control_role", lambda *a: db.role)

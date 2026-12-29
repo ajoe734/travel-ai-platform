@@ -912,7 +912,9 @@ class WorkbenchService:
         )
 
     def get_work_status(self, tenant_id: str, work_id: str, *, context=None, read_trace: Callable | None = None) -> dict:
-        work = self._require_work(tenant_id, work_id)
+        work = self._repo.get_work_row(tenant_id, work_id)
+        if not work or work["tenant_id"] != tenant_id or work["case_id"]["tenant_id"] != tenant_id or work["id"] != work_id:
+            raise WorkNotFoundError("查無工作")
         if read_trace is not None and work["work_type"] != "SERVICE_REVISION":
             # 受管案件先驗 work.trace。拒絕時不讀任務、事件、排程、執行嘗試或證據。
             view = read_trace(context, work_id)
@@ -950,7 +952,7 @@ class WorkbenchService:
                 if e["evidence_type"] != "CHANNEL_PUBLICATION_MANUAL_REPORT"
             ],
             "attempts": self._repo.list_attempts_for_work(tenant_id, work_id),
-            "escalations": work.get("escalations", []),
+            "escalations": self._repo.list_escalations_for_work(tenant_id, work_id),
         }
 
     def get_home_view(self, tenant_id: str, *, permitted: Callable[[dict], bool] | None = None) -> list[dict]:

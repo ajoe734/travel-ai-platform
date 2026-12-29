@@ -511,9 +511,17 @@ class InMemoryWorkbenchRepository:
         with self._lock:
             return self._get_work_unlocked(tenant_id, work_id)
 
+    def get_work_row(self, tenant_id: str, work_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return copy.deepcopy(self._works.get((tenant_id, work_id)))
+
+    def list_escalations_for_work(self, tenant_id: str, work_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return (self._get_work_unlocked(tenant_id, work_id) or {}).get("escalations", [])
+
     def list_works(self, tenant_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            return [self._get_work_unlocked(tenant_id, wid) for (t, wid) in self._works if t == tenant_id]
+            return [copy.deepcopy(work) for (t, _), work in self._works.items() if t == tenant_id]
 
     def get_decision(self, tenant_id: str, decision_id: str) -> dict[str, Any] | None:
         with self._lock:
