@@ -180,12 +180,24 @@ def test_shared_conflict_cannot_partially_reserve(monkeypatch):
     service.work_repository.create_completion_evidence.assert_not_called()
 
 
-@pytest.mark.parametrize("conditions", [[], [{"condition_id": "other", "satisfied": True}]])
+CONFIRMED = {"condition_id": "booking_confirmed"}
+OTHER = {"condition_id": "other", "satisfied": True, "evidence_ref": "other-proof"}
+SUPPLY = dict(evidence_type="SUPPLIER_BOOKING_CONFIRMATION", verified_at=NOW)
+
+
+@pytest.mark.parametrize("conditions", [
+    [], [{"condition_id": "other", "satisfied": True}], [CONFIRMED, dict(OTHER, satisfied=False)],
+    [CONFIRMED, dict(OTHER, evidence_ref=None)], [CONFIRMED, OTHER],
+])
 def test_supplier_success_does_not_complete_work_without_booking_condition(monkeypatch, conditions):
     key = ORIGINAL.session_id
     source = ReservationSource("TIMESLOT_SHARED", {key: 2, "gear": 2})
     svc, conn, connector, execution, task = prepare(monkeypatch, source, experience())
-    service.work_repository.get_work.return_value["completion_conditions"] = conditions
+    service.work_repository.get_work.return_value["completion_conditions"] = [dict(c) for c in conditions]
+    # 同一引用未經查驗，或屬於其他種類，都不是供應證據。
+    service.work_repository.list_completion_evidence.return_value = [
+        dict(SUPPLY, id="other-proof", verified_at=None),
+        dict(SUPPLY, id="other-proof", evidence_type="NOTIFICATION_DELIVERED")]
     args = dict(tenant_id=TENANT, task_id=task["id"], holder="worker", now=SENT_AT)
     result = svc.dispatch_booking(conn, **args)
     assert result["outcome"] == "SUCCEEDED" and result["task"]["status"] == "DONE"
@@ -197,15 +209,31 @@ def test_supplier_success_does_not_complete_work_without_booking_condition(monke
     connector.reserve_quote.assert_called_once()
 
 
-@pytest.mark.parametrize("condition, completed", [
-    ("other", False), ("booking_confirmed", True),
+def test_supplier_success_completes_with_every_condition_verified(monkeypatch):
+    source = ReservationSource("TIMESLOT_SHARED", {ORIGINAL.session_id: 2, "gear": 2})
+    svc, conn, _, _, task = prepare(monkeypatch, source, experience())
+    repo = service.work_repository
+    repo.get_work.return_value["completion_conditions"] = [dict(CONFIRMED), dict(OTHER)]
+    repo.list_completion_evidence.return_value = [dict(SUPPLY, id="other-proof")]
+    result = svc.dispatch_booking(conn, tenant_id=TENANT, task_id=task["id"], holder="worker", now=SENT_AT)
+    assert result["work"]["status"] == "COMPLETED"
+    record = repo.update_work_status.call_args.kwargs["completion_record"]
+    assert [ref["id"] for ref in record["evidence_refs"]] == ["confirmation", "other-proof"]
+
+
+@pytest.mark.parametrize("conditions, completed", [
+    ([], False), ([dict(OTHER, evidence_ref="supply")], False),
+    ([dict(CONFIRMED, satisfied=False, evidence_ref="supply")], False),
+    ([dict(CONFIRMED, satisfied=True)], False),
+    ([dict(CONFIRMED, satisfied=True, evidence_ref="supply"), dict(OTHER)], False),
+    ([dict(CONFIRMED, satisfied=True, evidence_ref="supply")], True),
 ])
-def test_delivery_checks_booking_condition_before_finishing(monkeypatch, condition, completed):
+def test_delivery_checks_booking_condition_before_finishing(monkeypatch, conditions, completed):
     conn, repo = Mock(), Mock()
     monkeypatch.setattr(delivery, "works", repo)
     work = dict(tenant_id=TENANT, id="work", revision=2, work_type="BOOKING", status="VERIFYING",
                 completion_contract_version="booking-completion-v1",
-                completion_conditions=[dict(condition_id=condition, satisfied=True, evidence_ref="supply")])
+                completion_conditions=conditions)
     repo.list_outstanding_obligations.return_value = {}
     repo.list_completion_evidence.return_value = [
         dict(id="supply", verified_at=NOW, evidence_type="SUPPLIER_BOOKING_CONFIRMATION")]
@@ -237,9 +265,10 @@ def test_delivery_cannot_apply_a_receipt_without_an_event(monkeypatch, row):
     review.assert_not_called()
 
 
-@pytest.mark.parametrize("change", [None, {"work_id": "other"}, {"business_key": "other"}, {}])
+@pytest.mark.parametrize("change", [
+    None, {"tenant_id": "other"}, {"work_id": "other"}, {"business_key": "other"}, {}])
 def test_review_requires_the_same_notification_before_dispatch(monkeypatch, change):
-    task = dict(id="task", work_id="work", business_key="notification.send:notice")
+    task = dict(tenant_id=TENANT, id="task", work_id="work", business_key="notification.send:notice")
     fake, dispatch, conn = Mock(), Mock(), Mock()
     conn.execute.return_value.fetchone.return_value = (datetime.fromisoformat(NOW),)
     fake.get_execution_task.return_value = None if change is None else task | change
@@ -267,6 +296,31 @@ def test_missing_or_unzoned_time_is_not_delivery_evidence(row):
     conn.execute.return_value.fetchone.return_value = row
     with pytest.raises(RuntimeError, match="database clock"):
         service._notification_time(conn)
+
+
+@pytest.mark.parametrize("row", [None, (None,), (datetime(2026, 1, 1),)])
+def test_review_without_trusted_time_neither_applies_nor_sends(monkeypatch, row):
+    conn, dispatch, sync = Mock(), Mock(), Mock()
+    conn.execute.return_value.fetchone.return_value = row
+    monkeypatch.setattr(delivery, "approval_repository", Mock())
+    monkeypatch.setattr(delivery, "_load", lambda *_: ({}, {}, {}, ("QUEUED",)))
+    monkeypatch.setattr(delivery, "replay_notification", Mock())
+    monkeypatch.setattr(delivery, "_sync", sync)
+    with pytest.raises(RuntimeError, match="database clock"):
+        delivery.review(conn, tenant_id=TENANT, work_id="work", notification_id="notice", dispatch=dispatch)
+    sync.assert_not_called()
+    dispatch.authorize.assert_not_called()
+
+
+def test_delivered_without_its_inbox_event_creates_no_evidence(monkeypatch):
+    conn, repo = Mock(), Mock()
+    conn.execute.return_value.fetchone.return_value = None
+    monkeypatch.setattr(delivery, "works", repo)
+    replay = Mock(state=Mock(status="DELIVERED", receipts={"receipt": ("attempt", "DELIVERED")}))
+    with pytest.raises(ValueError, match="delivery receipt unavailable"):
+        delivery._sync(conn, {}, {}, ("ACCEPTED",), replay, datetime.fromisoformat(NOW))
+    repo.create_completion_evidence.assert_not_called()
+    conn.execute.assert_called_once()
 
 
 def test_missing_work_stops_a_booking_transition(monkeypatch):

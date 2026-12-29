@@ -1,12 +1,16 @@
 """以正式據點、履約、通知條件與 RLS 驗證，只替換外部連接。"""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
+from threading import Barrier
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from psycopg.types.json import Jsonb
 
 from db.repository import db, full_v1, work_repository
+from db.repository.outbox_inbox_repository import InboxOutcome
 from services.delivery.orders import CONTRACT, Notice, plan_order
 from services.delivery.service import notification_center, receive
 from services.fulfillment.service import FulfillmentService
@@ -195,3 +199,116 @@ def test_plan_unavailable_does_not_undo_booking(booking, conn, tenant_a, fulfill
         assert work_repository.list_escalations_for_work(conn, **scope)[0]["status"] == "RESOLVED"
         with pytest.raises(ValueError):
             fulfillment.resume_notification_plan(conn, **scope)
+
+
+def send_unknown(fulfillment, adapter, args):
+    """渠道已收下但回應遺失。原嘗試留在 UNKNOWN，只待原回執補記。"""
+    adapter.send.side_effect = TimeoutError()
+    assert fulfillment.send_notification(**args)["status"] == "UNKNOWN"
+    return adapter.send.call_args.kwargs["attempt_id"]
+
+
+def completed_events(conn, scope):
+    return [e for e in work_repository.list_work_events(conn, **scope) if e["event_type"] == "work.completed"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong", "unproved"])
+def test_late_delivery_keeps_work_open_until_booking_is_proved(delivery, conn, fulfillment, fault):
+    scope, notes, adapter, source = delivery
+    args = dict(scope, notification_id=notes["VOUCHER"])
+    attempt = send_unknown(fulfillment, adapter, args)
+    with db.tenant_transaction(conn, scope["tenant_id"]):
+        booked = work_repository.get_work(conn, **scope)["completion_conditions"]
+        altered = {"missing": [], "wrong": [dict(booked[0], condition_id="other")],
+                   "unproved": [*booked, dict(condition_id="other", satisfied=True)]}[fault]
+        conn.execute("UPDATE work SET completion_conditions=%s WHERE tenant_id=%s AND id=%s",
+                     (Jsonb(altered), scope["tenant_id"], scope["work_id"]))
+        for _ in range(2):
+            state = receive(conn, **args, attempt_id=attempt, source=source, source_event_id="late", kind="DELIVERED")
+            assert state["status"] == "DELIVERED"
+        work = work_repository.get_work(conn, **scope)
+        assert work["status"] == "VERIFYING" and work["completion_record"] is None
+        assert len(work_repository.list_completion_evidence(conn, **scope)) == 2
+        assert not completed_events(conn, scope)
+    assert fulfillment.send_notification(**args)["next_action"] == "NONE"
+    adapter.send.assert_called_once()
+
+
+def test_receipt_without_event_leaves_original_attempt_for_reconciliation(
+        delivery, conn, fulfillment, monkeypatch):
+    from services.delivery import service
+
+    scope, notes, adapter, source = delivery
+    args = dict(scope, notification_id=notes["VOUCHER"])
+    adapter.send.return_value = dict(source=source, source_event_id="lost", kind="DELIVERED")
+    with monkeypatch.context() as patch:
+        # 寫入交易回報成功卻沒有事件識別，不能當成送達。
+        patch.setattr(service, "record_inbound_event", lambda *a, **kw: InboxOutcome(InboxOutcome.CREATED, None))
+        with pytest.raises(RuntimeError, match="inbox receipt"):
+            fulfillment.send_notification(**args)
+    state = fulfillment.send_notification(**args)
+    assert state["status"] == "UNKNOWN" and state["next_action"] == "RECONCILE"
+    adapter.send.assert_called_once()
+    with db.tenant_transaction(conn, scope["tenant_id"]):
+        assert work_repository.get_work(conn, **scope)["status"] == "VERIFYING"
+        assert len(work_repository.list_completion_evidence(conn, **scope)) == 1
+        assert receive(conn, **args, attempt_id=adapter.send.call_args.kwargs["attempt_id"],
+                       **adapter.send.return_value)["status"] == "DELIVERED"
+        assert work_repository.get_work(conn, **scope)["status"] == "COMPLETED"
+    adapter.send.assert_called_once()
+
+
+@pytest.mark.parametrize("change", [None, "tenant_id", "work_id", "business_key"])
+def test_changed_task_identity_is_not_dispatched(delivery, conn, fulfillment, monkeypatch, change):
+    from services.delivery import service
+
+    scope, notes, adapter, _ = delivery
+    args = dict(scope, notification_id=notes["VOUCHER"])
+    original, authorized = service.tasks.get_execution_task, adapter.authorize.call_count
+
+    def reread(*a, **kw):
+        task = original(*a, **kw)
+        return None if change is None else dict(task, **{change: str(uuid4())})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.tasks, "get_execution_task", reread)
+        with pytest.raises(ValueError, match="delivery task unavailable"):
+            fulfillment.send_notification(**args)
+    assert adapter.authorize.call_count == authorized
+    adapter.send.assert_not_called()
+    with db.tenant_transaction(conn, scope["tenant_id"]):
+        assert conn.execute("""SELECT t.status, count(a.id) FROM execution_task t LEFT JOIN execution_attempt a
+            ON (a.tenant_id,a.task_id)=(t.tenant_id,t.id) WHERE t.tenant_id=%s AND t.business_key=%s
+            GROUP BY t.status""", (scope["tenant_id"], f"notification.send:{notes['VOUCHER']}")).fetchall() == [("NEW", 0)]
+
+
+def test_concurrent_dispatch_and_late_receipts_apply_once(delivery, conn, fulfillment):
+    scope, notes, adapter, source = delivery
+    args = dict(scope, notification_id=notes["VOUCHER"])
+    adapter.send.side_effect = TimeoutError()
+
+    def both(action):
+        ready = Barrier(2)
+
+        def run(_):
+            ready.wait(timeout=10)
+            return action()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(run, range(2)))
+
+    assert {r["status"] for r in both(lambda: fulfillment.send_notification(**args))} == {"UNKNOWN"}
+    adapter.send.assert_called_once()
+    attempt = adapter.send.call_args.kwargs["attempt_id"]
+
+    def late():
+        with fulfillment._worker_transaction(scope["tenant_id"]) as worker:
+            return receive(worker, **args, attempt_id=attempt, source=source, source_event_id="late", kind="DELIVERED")
+
+    assert {r["status"] for r in both(late)} == {"DELIVERED"}
+    with db.tenant_transaction(conn, scope["tenant_id"]):
+        assert work_repository.get_work(conn, **scope)["status"] == "COMPLETED"
+        assert len(work_repository.list_completion_evidence(conn, **scope)) == 2
+        assert len(completed_events(conn, scope)) == 1
+    assert fulfillment.send_notification(**args)["next_action"] == "NONE"
+    adapter.send.assert_called_once()

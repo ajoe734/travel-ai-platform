@@ -22,13 +22,13 @@ from __future__ import annotations
 
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any, Callable, Iterator
 
 from connectors.base import Connector
 from connectors.idempotency import request_hash as _hash_snapshot
 from connectors.types import Failed, OperationResult, Pending, Succeeded, Unknown
-from . import booking_conditions_met, booking_provider, payment
+from . import booking_conditions_met, booking_provider, database_time, payment, verified_supply_ids
 
 from db.repository import approval_repository, db as repository_db, execution_repository, fulfillment_repository, outbox_inbox_repository, work_repository
 from db.repository.errors import VersionConflict
@@ -154,10 +154,7 @@ def _require_work(conn, *, tenant_id: str, work_id: str) -> dict[str, Any]:
 
 
 def _notification_time(conn) -> str:
-    row = conn.execute("SELECT clock_timestamp()").fetchone()
-    if not row or not isinstance(row[0], datetime) or row[0].utcoffset() is None:
-        raise RuntimeError("database clock unavailable")
-    return row[0].isoformat()
+    return database_time(conn).isoformat()
 
 
 def _notification_task(conn, tenant_id, work_id, order_id, channel, *, allow_create=True):
@@ -1303,12 +1300,17 @@ class FulfillmentService:
             obligations = work_repository.list_outstanding_obligations(conn, tenant_id=tenant_id, work_id=work_id)
             if any(obligations.values()):
                 return {"task": task, "work": work, "evidence": evidence}
-        if not booking_conditions_met(conditions):
+        refs = list(dict.fromkeys(c.get("evidence_ref") for c in conditions))
+        verified = {evidence["id"]}
+        if not verified.issuperset(refs):
+            verified |= verified_supply_ids(
+                work_repository.list_completion_evidence(conn, tenant_id=tenant_id, work_id=work_id))
+        if not booking_conditions_met(conditions, verified):
             return {"task": task, "work": work, "evidence": evidence}
         work = work_repository.update_work_status(
             conn, tenant_id=tenant_id, work_id=work_id, expected_revision=work["revision"], new_status="COMPLETED",
             completion_record={
-                "evidence_refs": [{"tenant_id": tenant_id, "id": evidence["id"]}],
+                "evidence_refs": [{"tenant_id": tenant_id, "id": i} for i in refs],
                 "verifier_version": VERIFIER_VERSION, "completed_at": now,
                 "completion_contract_version": work["completion_contract_version"],
             },
