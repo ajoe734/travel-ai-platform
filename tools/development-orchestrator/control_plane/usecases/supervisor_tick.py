@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 
 class TickPhase(str, Enum):
@@ -20,6 +21,9 @@ class TickStage(str, Enum):
     # Local worktree work: disk/worktree upkeep, planning, launching workers.
     DISPATCH = "dispatch"
     GITHUB_SYNC = "github_sync"
+    # The tick returned. Says nothing about GitHub: the bus reports a skipped or
+    # offline sync the same way as a successful one.
+    FINALIZE = "finalize"
 
 
 # Only the supervisor maintains these. Everything else in runtime state, such as
@@ -27,6 +31,122 @@ class TickStage(str, Enum):
 SUPERVISOR_OWNED_STATE = frozenset(
     {"supervisor", "workers", "queue", "disk_guard", "resource_guard", "maintenance"}
 )
+# Operators edit these while a tick runs. When both sides set the same entry, the
+# operator's hold wins over the pause this tick derived.
+PAUSE_STATE = frozenset({"provider_pauses", "dispatch_pauses"})
+
+_MISSING: Any = object()
+
+
+def _pauses_by_identity(pauses: Any) -> dict[tuple[str, ...], Any]:
+    """Key a pause list as upsert_dispatch_pause does, keeping duplicates apart."""
+    keyed: dict[tuple[str, ...], Any] = {}
+    for pause in pauses if isinstance(pauses, list) else []:
+        fields = pause if isinstance(pause, dict) else {}
+        key = tuple(
+            str(fields.get(name) or "") for name in ("task_id", "worker_run_id", "provider")
+        )
+        while key in keyed:
+            key += ("",)
+        keyed[key] = pause
+    return keyed
+
+
+def _merge_entries(
+    base: Mapping[Any, Any],
+    mine: Mapping[Any, Any],
+    theirs: Mapping[Any, Any],
+    *,
+    prefer_theirs: bool,
+) -> dict[Any, Any]:
+    """Three-way merge, one entry at a time. An absent entry is a removal."""
+    merged: dict[Any, Any] = {}
+    for key in dict.fromkeys([*mine, *theirs]):
+        before = base.get(key, _MISSING)
+        ours = mine.get(key, _MISSING)
+        other = theirs.get(key, _MISSING)
+        if ours == before or (
+            prefer_theirs and other != before and other is not _MISSING
+        ):
+            value = other
+        else:
+            value = ours
+        if value is not _MISSING:
+            merged[key] = value
+    return merged
+
+
+class TickState:
+    """One tick's working copy of the state file, reconciled with other writers.
+
+    ``data`` keeps its identity for the whole tick, because every port mutates it.
+    """
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self.data = data
+        # Records this tick has held. One that is on disk but no longer in memory
+        # was retired here, and an older snapshot must not bring it back.
+        self._held: tuple[set[str], set[str]] = (set(), set())
+        self.mark_synced(data)
+
+    def _ledgers(self, state: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        return (
+            state.setdefault("workers", {}),
+            state.setdefault("queue", {}).setdefault("events", {}),
+        )
+
+    def mark_synced(self, on_disk: dict[str, Any]) -> None:
+        self._base = deepcopy(
+            {k: v for k, v in on_disk.items() if k not in SUPERVISOR_OWNED_STATE}
+        )
+        for held, ledger in zip(self._held, self._ledgers(self.data)):
+            held.update(ledger)
+
+    def absorb(self, fresh: dict[str, Any]) -> None:
+        """Take what other processes added or removed since the last sync."""
+        if self._base.get("initialized_at") and not fresh.get("initialized_at"):
+            return  # the file was reset; memory is the only copy left
+        for key, theirs in fresh.items():
+            before = self._base.get(key, _MISSING)
+            if key in SUPERVISOR_OWNED_STATE or theirs == before:
+                continue
+            mine = self.data.get(key, _MISSING)
+            prefer_theirs = key in PAUSE_STATE
+            if key == "dispatch_pauses":
+                merged = _merge_entries(
+                    _pauses_by_identity(before),
+                    _pauses_by_identity(mine),
+                    _pauses_by_identity(theirs),
+                    prefer_theirs=prefer_theirs,
+                )
+                self.data[key] = deepcopy(list(merged.values()))
+            elif isinstance(mine, dict) and isinstance(theirs, dict):
+                self.data[key] = deepcopy(
+                    _merge_entries(
+                        before if isinstance(before, dict) else {},
+                        mine,
+                        theirs,
+                        prefer_theirs=prefer_theirs,
+                    )
+                )
+            elif mine == before:
+                self.data[key] = deepcopy(theirs)
+        ledgers = zip(self._held, self._ledgers(self.data), self._ledgers(fresh))
+        for held, mine, theirs in ledgers:
+            # The supervisor's own record is authoritative; only adopt new ones.
+            for key, record in theirs.items():
+                if key not in mine and key not in held:
+                    mine[key] = deepcopy(record)
+        self.mark_synced(fresh)
+
+
+class _CommitFailed(Exception):
+    """The state file cannot be written, so nothing slow may start."""
+
+
+# State a tick could not write, kept for the next tick in this process: it holds
+# the only record of workers that tick launched.
+_UNSAVED: dict[str, TickState] = {}
 
 
 @dataclass(frozen=True)
@@ -117,19 +237,32 @@ class SupervisorTickRunner:
         config: dict[str, Any],
         options: SupervisorTickOptions,
     ) -> TickResult:
-        state = self.ports.load_runtime_state(config)
-        previous_heartbeat = state.get("supervisor", {}).get("last_heartbeat_at")
+        fresh = self.ports.load_runtime_state(config)
+        state_file = str((config.get("paths") or {}).get("state_file") or "")
+        carried = _UNSAVED.pop(state_file, None)
+        if carried is not None:
+            carried.absorb(fresh)
+        work = carried or TickState(fresh)
+        state = work.data
+        previous_heartbeat = state.setdefault("supervisor", {}).get("last_heartbeat_at")
+        self._begin(state)
         try:
-            changed, saved, plan, provider_report = self._run_stages(
-                config, options, state
-            )
+            changed, plan, provider_report = self._run_stages(config, options, work)
+        except _CommitFailed as exc:
+            # Not raised: the loop stops for good after repeated failed ticks, and
+            # a full disk needs it alive to keep reclaiming space.
+            plan = build_tick_plan(state["supervisor"].get("focus_mode"))
+            if not self._record_failure(config, work, exc, quiet=options.quiet):
+                _UNSAVED[state_file] = work
+                if carried is None:
+                    self._log_unsaved(config, exc)
+            return TickResult(True, False, plan.focus_mode, plan.phases)
         except BaseException as exc:
             # Includes SupervisorShutdown: its handler reloads this file, and must
             # find the workers this tick already launched or finished.
-            self._record_failure(config, state, exc, quiet=options.quiet)
+            if not self._record_failure(config, work, exc, quiet=options.quiet):
+                _UNSAVED[state_file] = work
             raise
-        if not saved:
-            return TickResult(changed, False, plan.focus_mode, plan.phases)
         try:
             self.ports.refresh_control_plane_summary(
                 config,
@@ -167,8 +300,9 @@ class SupervisorTickRunner:
         self,
         config: dict[str, Any],
         options: SupervisorTickOptions,
-        state: dict[str, Any],
-    ) -> tuple[bool, bool, TickPlan, dict[str, Any]]:
+        work: TickState,
+    ) -> tuple[bool, TickPlan, dict[str, Any]]:
+        state = work.data
         changed = False
         reaped_children = self.ports.reap_finished_children()
         if reaped_children:
@@ -192,11 +326,7 @@ class SupervisorTickRunner:
             status = self.ports.load_status(config)
         focus_mode = self.ports.desired_focus_mode(status)
         self.ports.notify("WATCHDOG=1")
-        started_at = self._stamp(state, focus_mode)
-        supervisor_state = state["supervisor"]
-        supervisor_state.setdefault("tick", {}).update(
-            started_at=started_at, active_stage=TickStage.RECONCILE.value
-        )
+        self._stamp(state, focus_mode)
         if self.ports.prune_stale_approvals(config):
             changed = True
 
@@ -207,38 +337,34 @@ class SupervisorTickRunner:
                 state,
                 replay=options.replay,
             ) or changed
-            state.update(self.ports.load_runtime_state(config))
-            state["supervisor"] = supervisor_state
+            work.mark_synced(state)
 
         provider_report = self.ports.load_provider_report(config)
+        self._refresh(config, work, quiet=options.quiet)
         # Apply expiry once to the state that will actually be dispatched.
         changed = bool(self.ports.expire_provider_pauses(config, state, provider_report)) or changed
 
         status = self.ports.load_status(config)
         changed = self.ports.poll_workers(config, state, provider_report) or changed
         changed = self._reconcile_queue(config, state, status, provider_report, changed)
-        committed = self._commit(
+        self._commit(
             config,
-            state,
+            work,
             focus_mode,
             completed=TickStage.RECONCILE,
             active=TickStage.DISPATCH,
             quiet=options.quiet,
         )
 
-        try:
-            changed = self.ports.maintain_disk_guard(config, state) or changed
-            changed = self.ports.cleanup_inactive_worker_worktrees(config, state) or changed
-        finally:
-            if committed:
-                self._adopt_external_updates(config, state, quiet=options.quiet)
+        changed = self.ports.maintain_disk_guard(config, state) or changed
+        changed = self.ports.cleanup_inactive_worker_worktrees(config, state) or changed
+        self._refresh(config, work, quiet=options.quiet)
         changed = self.ports.refresh_chair_review_state(
             config, state, provider_report
         ) or changed
 
         status = self.ports.load_status(config)
         plan = build_tick_plan(self.ports.desired_focus_mode(status))
-        saved = False
         for phase in plan.phases[1:]:
             if phase == TickPhase.PLANNING:
                 changed = self.ports.ensure_planning_baton_dispatch(
@@ -253,48 +379,55 @@ class SupervisorTickRunner:
             elif phase == TickPhase.FINALIZE:
                 status = self.ports.load_status(config)
                 changed = self._reconcile_queue(config, state, status, provider_report, changed)
-                changed, saved = self._finalize(
-                    config, state, plan.focus_mode, changed, quiet=options.quiet
+                changed = self._finalize(
+                    config, work, plan.focus_mode, changed, quiet=options.quiet
                 )
-        return changed, saved, plan, provider_report
+        return changed, plan, provider_report
 
     def _finalize(
         self,
         config: dict[str, Any],
-        state: dict[str, Any],
+        work: TickState,
         focus_mode: str,
         changed: bool,
         *,
         quiet: bool,
-    ) -> tuple[bool, bool]:
+    ) -> bool:
+        state = work.data
         self.ports.trim_worker_history(
             state, int(config.get("supervisor", {}).get("max_worker_history", 200))
         )
         self.ports.trim_seen_events(
             state, int(config.get("watcher", {}).get("max_seen_events", 2000))
         )
-        committed = self._commit(
+        if (config.get("github_bus") or {}).get("enabled", False):
+            # A disabled bus returns at once, so the final commit covers this one.
+            self._commit(
+                config,
+                work,
+                focus_mode,
+                completed=TickStage.DISPATCH,
+                active=TickStage.GITHUB_SYNC,
+                quiet=quiet,
+            )
+        changed = self.ports.sync_github_bus(config, state) or changed
+        self._commit(
             config,
-            state,
+            work,
             focus_mode,
-            completed=TickStage.DISPATCH,
-            active=TickStage.GITHUB_SYNC,
-            quiet=quiet,
-        )
-        try:
-            changed = self.ports.sync_github_bus(config, state) or changed
-        finally:
-            if committed:
-                self._adopt_external_updates(config, state, quiet=quiet)
-        saved = self._commit(
-            config,
-            state,
-            focus_mode,
-            completed=TickStage.GITHUB_SYNC,
+            completed=TickStage.FINALIZE,
             active=None,
             quiet=quiet,
         )
-        return changed, saved
+        return changed
+
+    def _begin(self, state: dict[str, Any]) -> None:
+        """Mark this tick before anything can fail, in the last known mode."""
+        focus_mode = build_tick_plan(state["supervisor"].get("focus_mode")).focus_mode
+        started_at = self._stamp(state, focus_mode)
+        state["supervisor"].setdefault("tick", {}).update(
+            started_at=started_at, active_stage=TickStage.RECONCILE.value
+        )
 
     def _stamp(self, state: dict[str, Any], focus_mode: str) -> str:
         heartbeat_at = self.ports.utc_now()
@@ -316,16 +449,20 @@ class SupervisorTickRunner:
     def _commit(
         self,
         config: dict[str, Any],
-        state: dict[str, Any],
+        work: TickState,
         focus_mode: str,
         *,
         completed: TickStage,
         active: TickStage | None,
         quiet: bool,
-    ) -> bool:
-        """Persist a finished stage before the next one gets a chance to block."""
-        completed_at = self._stamp(state, focus_mode)
-        tick = state["supervisor"].setdefault("tick", {})
+    ) -> None:
+        """Persist a finished stage before the next one gets a chance to block.
+
+        Raises when the file stays unwritable after one disk reclaim.
+        """
+        completed_at = self._stamp(work.data, focus_mode)
+        tick = work.data["supervisor"]["tick"]
+        previous = dict(tick)
         tick.update(
             completed_stage=completed.value,
             completed_stage_at=completed_at,
@@ -334,59 +471,78 @@ class SupervisorTickRunner:
         if active is None:
             tick["completed_at"] = completed_at
         try:
-            self.ports.save_runtime_state(config, state)
-        except OSError as exc:
+            self._store(config, work)
+            return
+        except (OSError, ValueError) as exc:
             self.ports.console_log(f"unable to save runtime state: {exc}", quiet=quiet)
-            return False
-        return True
-
-    def _adopt_external_updates(
-        self, config: dict[str, Any], state: dict[str, Any], *, quiet: bool
-    ) -> None:
-        """Keep what other processes wrote while a slow call held this tick.
-
-        Valid only right after a successful commit: until then the file is older
-        than memory. An unreadable file leaves the committed copy in place.
-        """
         try:
-            fresh = self.ports.load_runtime_state(config)
-        except Exception as exc:  # noqa: BLE001 - must not mask a slow call's own error
+            self.ports.maintain_disk_guard(config, work.data)
+        except Exception as exc:  # noqa: BLE001 - the retry below decides
+            self.ports.console_log(
+                f"disk reclaim failed: {type(exc).__name__}: {exc}", quiet=quiet
+            )
+        try:
+            self._store(config, work)
+        except (OSError, ValueError) as exc:
+            # The stage did not become durable, so it is still the active one.
+            tick.clear()
+            tick.update(previous)
+            raise _CommitFailed(f"{type(exc).__name__}: {exc}") from exc
+
+    def _store(self, config: dict[str, Any], work: TickState) -> None:
+        """Merge with what is on disk now, then write. Holds no slow work."""
+        work.absorb(self.ports.load_runtime_state(config))
+        self.ports.save_runtime_state(config, work.data)
+        work.mark_synced(work.data)
+
+    def _refresh(self, config: dict[str, Any], work: TickState, *, quiet: bool) -> None:
+        """Pick up pauses other processes changed during a slow call."""
+        try:
+            work.absorb(self.ports.load_runtime_state(config))
+        except (OSError, ValueError) as exc:
+            # Memory still holds everything; the next commit merges again.
             self.ports.console_log(
                 f"unable to reload runtime state: {type(exc).__name__}: {exc}",
                 quiet=quiet,
             )
-            return
-        state.update(
-            {
-                key: value
-                for key, value in fresh.items()
-                if key not in SUPERVISOR_OWNED_STATE
-            }
-        )
 
     def _record_failure(
         self,
         config: dict[str, Any],
-        state: dict[str, Any],
+        work: TickState,
         exc: BaseException,
         *,
         quiet: bool,
-    ) -> None:
+    ) -> bool:
         """Persist where the tick stopped, without masking why it stopped."""
         try:
-            tick = state.setdefault("supervisor", {}).setdefault("tick", {})
+            tick = work.data["supervisor"]["tick"]
             tick["last_failure"] = {
                 "stage": tick.get("active_stage"),
                 "failed_at": self.ports.utc_now(),
                 "error": f"{type(exc).__name__}: {exc}"[:240],
             }
             tick["active_stage"] = None
-            self.ports.save_runtime_state(config, state)
+            self._store(config, work)
         except Exception as save_exc:  # noqa: BLE001
             self.ports.console_log(
                 f"unable to record tick failure: {type(save_exc).__name__}: {save_exc}",
                 quiet=quiet,
             )
+            return False
+        return True
+
+    def _log_unsaved(self, config: dict[str, Any], exc: BaseException) -> None:
+        try:
+            self.ports.write_activity_log(
+                config,
+                {
+                    "type": "supervisor_state_unsaved",
+                    "message": f"Tick stopped before its next slow stage: {exc}",
+                },
+            )
+        except Exception:  # noqa: BLE001 - the same disk may refuse this too
+            pass
 
     def _execute_mode_work(
         self,
