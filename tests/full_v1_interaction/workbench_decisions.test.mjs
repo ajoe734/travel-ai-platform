@@ -25,8 +25,7 @@ const DECISIONS = {
 };
 
 // 兩筆待決定的伺服器替身。欄位與 services/application/decisions.py 相同，正式行為由資料庫與瀏覽器案例核對。
-async function openDecisions({ context = TENANT_A, change = {} } = {}) {
-  const srv = server({ context });
+async function openDecisions({ context = TENANT_A, change = {}, srv = server({ context }) } = {}) {
   const cards = Object.fromEntries(Object.entries(DECISIONS).map(([key, card]) => [key, { ...card, revision: 1,
     payload_hash: key.repeat(32), status: 'PENDING', can_decide: true, selected_option_id: null, decided_by: null, work_status: 'RUNNING',
     amount: '3600', currency: 'TWD', expires_at: '2099-12-20T12:00:00Z', reason: `<原因> ${key}`, evidence_summary: `證據 ${key}`,
@@ -1507,7 +1506,7 @@ async function managedDesk() {
     assert.equal(ui.state.context.login_ref, srv.current().login_ref);
   }
   async function open(action) {
-    if (action === 'transfer') {
+    if (['transfer', 'claim', 'release'].includes(action)) {
       x.input('thread-id-input', 't1');
       return x.click('open-thread');
     }
@@ -1623,4 +1622,119 @@ test('受管 401 後未送草稿限原店、原 owner 與 actor 讀回，重新�
   await open('propose');
   assert.equal(x.e('proposal-intent').value, '');
   assert.ok(!srv.requests.some(r => r.key || JSON.stringify(r).includes('僅供內部參考')));
+});
+
+for (const act of ['claim', 'release']) test(`受管切店 ${act} 失聯後只在原店查核原租約並續辦一次`, async () => {
+  const { srv, x, ownership, open, ui, html } = await managedDesk();
+  const claim = act === 'claim';
+  if (claim) Object.assign(ownership, { state: 'HUMAN_QUEUED', owner: { id: 'ai' } });
+  const nextAction = claim ? 'take-over' : 'return-to-ai';
+  const leasePath = '/v1/threads/t1/lease-evidence', nextPath = '/v1/workbench/works/s1/' + nextAction;
+  const calls = path => srv.requests.filter(r => r.path === path);
+  srv.addRoute('/v1/threads/t1/' + act, () => {
+    Object.assign(ownership, { state: claim ? 'HUMAN_ACTIVE' : 'AI_RESUME_PENDING', owner: { id: 'staff-1' }, owner_epoch: 4 });
+    return json({}, 504);
+  });
+  srv.addRoute(leasePath, () => json({ verified: true }));
+  srv.addRoute(nextPath, () => json({ status: 'RUNNING' }));
+  await open(act);
+  x.input(claim ? 'take-over-reason' : 'return-summary', '甲店旅客改期');
+  if (!claim) x.input('return-unresolved', '待核對人數');
+  await x.click(act);
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  const key = ui.state.pending.key;
+  async function visitOtherStore() {
+    await x.click('back');
+    await srv.switchTo(x, 'B');
+    await open(act);
+    await x.click('recheck');
+    assert.equal(ui.state.pending, undefined);
+    assert.doesNotMatch(html(), /甲店旅客|待核對人數|confirm-take-over|confirm-return-to-ai|續辦已失效/);
+    assert.ok(!srv.requests.some(r => r.tenant === 'B' && (r.path === leasePath || r.path === nextPath)));
+    await x.click('back');
+    await srv.switchTo(x, 'A');
+    await open(act);
+  }
+  await visitOtherStore();
+  const snapshot = ui.state.context.store_snapshot;
+  await x.click('recheck');
+  assert.deepEqual(calls(leasePath).map(r => [r.snapshot, r.body]), [[snapshot, {
+    event_id: key, kind: claim ? 'CLAIM' : 'RETURN', attempt_id: 'attempt-1', expected_epoch: 3,
+  }]]);
+  if (claim) {
+    assert.match(html(), /confirm-take-over/);
+    assert.equal(calls(nextPath).length, 0);
+    await visitOtherStore();
+    assert.match(html(), /甲店旅客改期/);
+    await x.click('confirm-take-over');
+  }
+  const detail = claim ? { reason: '甲店旅客改期' } : { ai_proposal: { summary: '甲店旅客改期', unresolved: ['待核對人數'] } };
+  await x.click('recheck');
+  assert.deepEqual(calls(nextPath).map(r => [r.snapshot, r.body]), [[ui.state.context.store_snapshot, {
+    case_id: 'c1', ...detail, expected_lease: { thread_id: 't1', attempt_id: 'attempt-1', owner_epoch: 4 },
+  }]]);
+  assert.equal(calls('/v1/threads/t1/' + act).length, 1);
+});
+
+test('受管切店同編號 Thread 的轉接收據各自保留，舊快照的晚到拒絕不能撤銷新畫面', async () => {
+  const { srv, x, open, ui, html } = await managedDesk();
+  srv.addRoute('/v1/threads/t1/transfer', options => json({ state: 'REQUESTED',
+    attempt_id: options.headers['Idempotency-Key'], transfer_id: 'ref-' + srv.current().tenant_id }));
+  async function transfer(tenant) {
+    await open('transfer');
+    assert.doesNotMatch(html(), /ref-|check-transfer-btn/);
+    x.input('transfer-session', 'call');
+    await x.click('transfer');
+    assert.ok(html().includes('ref-' + tenant));
+  }
+  await transfer('A');
+  const first = srv.requests.find(r => r.key);
+  let finish;
+  srv.addRoute('/v1/threads/t1/transfer-evidence', () => new Promise(resolve => { finish = resolve; }));
+  const late = x.click('check-transfer');
+  await x.click('back');
+  await srv.switchTo(x, 'B');
+  await transfer('B');
+  await x.click('back');
+  await srv.switchTo(x, 'A');
+  await open('transfer');
+  finish(json({ code: 'SCOPE_DENIED' }, 403));
+  await late;
+  assert.equal(ui.state.phase, 'READY');
+  assert.match(html(), /ref-A[^]*check-transfer-btn/);
+  assert.doesNotMatch(html(), /ref-B/);
+  srv.addRoute('/v1/threads/t1/transfer-evidence', () => json({ status: 'CONNECTED', connected: true }));
+  await x.click('check-transfer');
+  assert.match(html(), /已查核接通/);
+  assert.equal(srv.requests.at(-1).snapshot, ui.state.context.store_snapshot);
+  assert.equal(srv.requests.at(-1).body.attempt_id, first.key);
+  assert.equal(srv.requests.filter(r => r.key).length, 2);
+});
+
+test('受管切店後同編號的未確定決定分店查回，重新選擇只使用最新的批准', async () => {
+  const srv = managedServer();
+  const d = await openDecisions({ srv });
+  const { x, html } = d;
+  const nonces = [];
+  let challenge = 0;
+  srv.addRoute('/v1/refunds/p1/challenge', () => json({ ...d.cards.p1, nonce: 'fresh-' + ++challenge }));
+  srv.addRoute('/v1/refunds/p1/decide', options => {
+    nonces.push(options.headers['X-Approval-Nonce']);
+    return json({}, 504);
+  });
+  await d.open('p1');
+  await d.choose(0);
+  assert.match(html(), /結果尚未確認/);
+  for (const tenant of ['B', 'A']) {
+    await x.click('back');
+    await x.click('back');
+    await srv.switchTo(x, tenant);
+    await x.click('open-decisions');
+    await d.open('p1');
+    assert.equal(html().includes('沒有查到上次送出的決定'), tenant === 'A');
+    assert.doesNotMatch(html(), / checked|fresh-/);
+    assert.equal(nonces.length, challenge - 1);
+    await d.choose(1);
+  }
+  assert.deepEqual(nonces, ['fresh-1', 'fresh-2', 'fresh-3']);
 });
