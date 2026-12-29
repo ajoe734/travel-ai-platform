@@ -5283,8 +5283,8 @@ class MergeReadinessTests(unittest.TestCase):
             "mergeStateStatus": "CLEAN", "reviewDecision": "", "autoMergeRequest": None, "mergeCommit": None,
             "changedFiles": 1,
         }
-        self.allowed = False
-        self.protection: dict | None = {"requiredStatusCheckContexts": ["validate"]}
+        self.allowed, self.squash_allowed = False, True
+        self.protection: dict | None = self.protected()
         self.rules: list[dict] = []
         self.facts: dict = {}
         self.facts_error: Exception | None = None
@@ -5309,6 +5309,7 @@ class MergeReadinessTests(unittest.TestCase):
             ("run_gh", self.github), ("integrates_cleanly_with_dev", self.integrates),
             # create=True 讓同一組案例可對修正前的版本重跑。
             ("_integration_tip", self.tip), ("run_ai_status", self.board),
+            ("utc_now", lambda: "2026-12-29T08:30:00Z"),
             ("write_activity_log", lambda _config, row: self.logged.append(row)),
         ):
             patcher = mock.patch.object(github_bus, name, value, create=True)
@@ -5316,6 +5317,17 @@ class MergeReadinessTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.add_run(52474131688, "pr-fast", "07:35:56", "success", ("validate-fast", "SUCCESS"))
         self.add_run(self.FULL, "pr-full", "07:38:48", "success", *self.FULL_JOBS)
+
+    def protected(self, **changes) -> dict:
+        """#607 目標分支實際回應的完整欄位。"""
+        return {
+            "requiresStatusChecks": True, "requiredStatusCheckContexts": ["validate"],
+            "requiresApprovingReviews": False, "requiredApprovingReviewCount": None,
+            **dict.fromkeys((
+                "requiresConversationResolution", "requiresCommitSignatures", "requiresDeployments", "lockBranch",
+                "requiresStrictStatusChecks", "requiresCodeOwnerReviews", "requiresLinearHistory", "restrictsPushes",
+            ), False), **changes,
+        }
 
     def add_run(self, run_id: int, kind: str, at: str, conclusion: str | None, *jobs: tuple[str, str]) -> None:
         url = f"https://github.com/{self.REPO}/actions/runs/{run_id}"
@@ -5330,7 +5342,7 @@ class MergeReadinessTests(unittest.TestCase):
         self.checks.extend({
             "__typename": "CheckRun", "workflowName": "Repository validation", "name": name,
             "status": "COMPLETED", "conclusion": result, "startedAt": f"2026-12-29T{at}Z",
-            "detailsUrl": f"{url}/job/{run_id * 10 + index}",
+            "completedAt": f"2026-12-29T{at}Z", "detailsUrl": f"{url}/job/{run_id * 10 + index}",
         } for index, (name, result) in enumerate(jobs))
 
     def block_like_607(self) -> None:
@@ -5358,7 +5370,8 @@ class MergeReadinessTests(unittest.TestCase):
         elif args[:2] == ["api", "graphql"]:
             if self.facts_error:
                 raise self.facts_error
-            data = {"data": {"repository": {"autoMergeAllowed": self.allowed, "pullRequest": {
+            data = {"data": {"repository": {"autoMergeAllowed": self.allowed, "squashMergeAllowed": self.squash_allowed,
+                                            "pullRequest": {
                 **{key: self.pr[key] for key in ("headRefOid", "baseRefName", "mergeStateStatus")},
                 "reviewDecision": self.pr["reviewDecision"] or None,
                 "baseRef": {"branchProtectionRule": self.protection, "rules": {"nodes": self.rules}}, **self.facts,
@@ -5447,7 +5460,7 @@ class MergeReadinessTests(unittest.TestCase):
         for reason, arrange in cases.items():
             with self.subTest(reason=reason):
                 self.checks, self.facts, self.facts_error = list(checks), {}, None
-                self.protection = {"requiredStatusCheckContexts": ["validate"]}
+                self.protection = self.protected()
                 self.pr.update(mergeStateStatus="BLOCKED", reviewDecision="")
                 arrange()
                 self.assertEqual(self.readiness(), (False, reason))
@@ -5655,6 +5668,109 @@ class MergeReadinessTests(unittest.TestCase):
         self.tick(2)
         self.assertEqual(len(self.merges), 2)
 
+    def assert_flapping_response_is_not_a_change(self, arrange, first: str, message: str, sent: int) -> None:
+        """殘缺與完整的回應交替五次。arrange 就地改動假資料。"""
+        fields = ("pr", "checks", "protection", "rules", "squash_allowed")
+        known = copy.deepcopy({field: getattr(self, field) for field in fields})
+        self.merges.clear()
+        self.bus_state, self.merge = {"tasks": {}}, self.refuse(message)
+        try:
+            for partial in ([False, True] if first == "complete" else [True, False]) * 5 + [False] * 3:
+                if partial:
+                    arrange()
+                self.tick()
+                for field, value in copy.deepcopy(known).items():
+                    setattr(self, field, value)
+        finally:
+            for field, value in known.items():
+                setattr(self, field, value)
+        self.assertEqual(len(self.merges), sent)
+
+    def test_partial_pull_request_fields_are_not_a_change(self) -> None:
+        self.pr["reviewDecision"] = "APPROVED"
+        for field in ("state", "isDraft", "baseRefName", "headRefName", "headRefOid", "mergeStateStatus",
+                      "reviewDecision", "autoMergeRequest", "changedFiles"):
+            for first in ("complete", "partial"):
+                for message, sent in ((self.NOT_ALLOWED, 1), ("timeout", 3)):
+                    with self.subTest(field=field, first=first, message=message):
+                        self.assert_flapping_response_is_not_a_change(
+                            lambda: self.pr.update({field: None}), first, message, sent)
+
+    def test_partial_rule_fields_are_not_a_rule_change(self) -> None:
+        def rule(**changes):
+            return lambda: self.rules[0].update(changes)
+
+        self.protection = self.protected(
+            requiredStatusCheckContexts=["validate", "lint"], requiresApprovingReviews=True,
+            requiredApprovingReviewCount=1,
+        )
+        self.rules = [
+            {"type": "REQUIRED_STATUS_CHECKS", "repositoryRuleset": {"updatedAt": "1"},
+             "parameters": {"requiredStatusChecks": [{"context": "validate"}, {"context": "lint"}]}},
+            {"type": "PULL_REQUEST", "repositoryRuleset": {"updatedAt": "1"}, "parameters": {}},
+        ]
+        cases = {
+            "squash setting": lambda: setattr(self, "squash_allowed", None),
+            "empty protection": lambda: self.protection.clear(),
+            "protection contexts reordered": lambda: self.protection["requiredStatusCheckContexts"].reverse(),
+            "rules reordered": lambda: self.rules.reverse(),
+            "rule contexts reordered": lambda: self.rules[0]["parameters"]["requiredStatusChecks"].reverse(),
+            "rule type": rule(type=None), "rule parameters": rule(parameters=None),
+            "rule checks": rule(parameters={}), "rule check context": rule(parameters={"requiredStatusChecks": [{}]}),
+            "ruleset": rule(repositoryRuleset=None), "ruleset version": rule(repositoryRuleset={}),
+            **{f"{field} null": lambda field=field: self.protection.update({field: None}) for field in self.protection},
+            **{f"{field} missing": lambda field=field: self.protection.pop(field) for field in self.protection},
+        }
+        for state in ("CLEAN", "BLOCKED"):
+            self.pr["mergeStateStatus"], self.allowed = state, state == "BLOCKED"
+            for name, arrange in cases.items():
+                for first in ("complete", "partial"):
+                    for message, sent in ((self.NOT_ALLOWED, 1), ("timeout", 3)):
+                        with self.subTest(state=state, case=name, first=first, message=message):
+                            self.assert_flapping_response_is_not_a_change(arrange, first, message, sent)
+
+    def test_setting_change_is_confirmed_while_the_ruleset_version_is_unreadable(self) -> None:
+        self.rules = [{"type": "PULL_REQUEST", "repositoryRuleset": None, "parameters": {}}]
+        self.merge = self.refuse(self.NOT_ALLOWED)
+        self.tick(3)
+        self.assertEqual(len(self.merges), 1)
+        for count, field in enumerate(("allowed", "squash_allowed"), 2):
+            setattr(self, field, not getattr(self, field))
+            self.tick(3)
+            self.assertEqual((len(self.merges), self.integrates.call_count), (count, count))
+
+    def test_check_evidence_completed_after_a_refusal_is_not_a_change(self) -> None:
+        cases = {"check not listed": lambda: self.checks.pop(0)}
+        for field in ("workflowName", "name", "status", "conclusion", "startedAt", "completedAt", "detailsUrl"):
+            cases[field] = lambda field=field: self.checks[0].update({field: None})
+        cases["zero time"] = lambda: self.checks[0].update(completedAt="0001-01-01T00:00:00Z")
+        cases["all times"] = lambda: [check.update(startedAt=None, completedAt=None) for check in self.checks]
+        cases["all workflow names"] = lambda: [check.update(workflowName=None) for check in self.checks]
+        for name, arrange in cases.items():
+            for first in ("complete", "partial"):
+                for message, sent in ((self.NOT_ALLOWED, 1), ("timeout", 3)):
+                    with self.subTest(case=name, first=first, message=message):
+                        self.assert_flapping_response_is_not_a_change(arrange, first, message, sent)
+
+    def test_check_that_finishes_after_a_refusal_is_rechecked(self) -> None:
+        pending = {"__typename": "CheckRun", "name": "lint", "status": "IN_PROGRESS",
+                   "startedAt": "2026-12-29T08:20:00Z", "completedAt": "0001-01-01T00:00:00Z"}
+        done = {**pending, "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": "2026-12-29T08:45:00Z"}
+        known = list(self.checks)
+        for name, seen_running in (("seen running first", True), ("only the result is seen", False)):
+            with self.subTest(name):
+                self.merges.clear()
+                self.checks = list(known)
+                self.bus_state, self.merge = {"tasks": {}}, self.refuse(self.NOT_ALLOWED)
+                self.tick(2)
+                if seen_running:
+                    self.checks = [*known, pending]
+                    self.tick(2)
+                self.assertEqual(len(self.merges), 1)
+                self.checks = [*known, done]
+                self.tick(3)
+                self.assertEqual((len(self.merges), self.entry()["auto_merge_attempt"]["attempts"]), (2, 1))
+
     def test_merge_state_that_is_not_known_waits_until_it_is_clean(self) -> None:
         def unset() -> None:
             del self.pr["mergeStateStatus"]
@@ -5708,7 +5824,7 @@ class MergeReadinessTests(unittest.TestCase):
         for state in ("BLOCKED", "CLEAN"):
             with self.subTest(state=state):
                 self.allowed, self.rules, self.bus_state = True, [], {"tasks": {}}
-                self.protection = {"requiredStatusCheckContexts": ["validate"], "requiredApprovingReviewCount": 1}
+                self.protection = self.protected(requiresApprovingReviews=True, requiredApprovingReviewCount=1)
                 self.pr["mergeStateStatus"] = state
                 self.merge = self.refuse("GraphQL: At least 1 approving review is required by reviewers")
                 self.merges.clear()
@@ -5716,7 +5832,7 @@ class MergeReadinessTests(unittest.TestCase):
                 self.tick(3)
                 self.assertEqual((len(self.merges), self.integrates.call_count), (1, 1))
                 changes = (
-                    lambda: self.protection.update(requiredApprovingReviewCount=None),
+                    lambda: self.protection.update(requiredApprovingReviewCount=2),
                     lambda: self.rules.append({"type": "PULL_REQUEST", "repositoryRuleset": {"updatedAt": "1"}}),
                     lambda: self.rules[0].update(repositoryRuleset={"updatedAt": "2"}),
                     lambda: setattr(self, "allowed", False),

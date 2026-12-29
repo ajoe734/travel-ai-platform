@@ -3458,9 +3458,9 @@ query($owner: String!, $name: String!, $number: Int!) {
       headRefOid baseRefName mergeStateStatus reviewDecision
       baseRef {
         branchProtectionRule {
-          requiredStatusCheckContexts requiresConversationResolution
-          requiresCommitSignatures requiresDeployments lockBranch
-          requiresStrictStatusChecks requiredApprovingReviewCount requiresCodeOwnerReviews
+          requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution
+          requiresCommitSignatures requiresDeployments lockBranch requiresStrictStatusChecks
+          requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews
           requiresLinearHistory restrictsPushes
         }
         rules(first: 100) {
@@ -3494,6 +3494,51 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+_PROTECTION_FLAGS = (
+    "requiresStatusChecks", "requiresConversationResolution", "requiresCommitSignatures", "requiresDeployments",
+    "lockBranch", "requiresStrictStatusChecks", "requiresApprovingReviews", "requiresCodeOwnerReviews",
+    "requiresLinearHistory", "restrictsPushes",
+)
+
+
+def _normal_protection(rule: Any) -> dict[str, Any] | None:
+    """分支保護的可比對內容。None 代表回應殘缺，空字典代表確實沒有保護規則。"""
+    if rule is None:
+        return {}
+    if not isinstance(rule, dict) or not all(isinstance(rule.get(flag), bool) for flag in _PROTECTION_FLAGS):
+        return None
+    known = {flag: rule[flag] for flag in _PROTECTION_FLAGS}
+    # 次數與清單只有在對應規則啟用時才必須有值。
+    if rule["requiresApprovingReviews"]:
+        if not isinstance(rule.get("requiredApprovingReviewCount"), int):
+            return None
+        known["requiredApprovingReviewCount"] = rule["requiredApprovingReviewCount"]
+    if rule["requiresStatusChecks"]:
+        contexts = rule.get("requiredStatusCheckContexts")
+        if not isinstance(contexts, list) or not all(isinstance(context, str) for context in contexts):
+            return None
+        known["requiredStatusCheckContexts"] = sorted(set(contexts))
+    return known
+
+
+def _normal_rule(rule: Any) -> dict[str, Any] | None:
+    """ruleset 單一規則的可比對內容。None 代表回應殘缺。"""
+    if not isinstance(rule, dict) or not isinstance(rule.get("type"), str):
+        return None
+    contexts: list[str] = []
+    if rule["type"] == "REQUIRED_STATUS_CHECKS":
+        checks = (rule.get("parameters") or {}).get("requiredStatusChecks")
+        if not isinstance(checks, list) or not all(
+            isinstance(check, dict) and isinstance(check.get("context"), str) for check in checks
+        ):
+            return None
+        contexts = sorted({check["context"] for check in checks})
+    return {
+        "type": rule["type"], "contexts": contexts,
+        "updated_at": (rule.get("repositoryRuleset") or {}).get("updatedAt"),
+    }
+
+
 def _merge_facts(repo: str, number: int) -> dict[str, Any]:
     owner, _, name = repo.partition("/")
     try:
@@ -3506,17 +3551,20 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
     data = payload.get("data") if isinstance(payload, dict) else None
     repository = data.get("repository") if isinstance(data, dict) else None
     pull = repository.get("pullRequest") if isinstance(repository, dict) else None
-    if not isinstance(pull, dict) or not isinstance(repository.get("autoMergeAllowed"), bool):
+    if not isinstance(pull, dict) or not all(
+        isinstance(repository.get(key), bool) for key in ("autoMergeAllowed", "squashMergeAllowed")
+    ):
         raise GitHubBusError(f"GitHub did not return merge requirements for PR #{number}")
     base_ref = pull.get("baseRef")
-    ruleset = (base_ref.get("rules") or {}).get("nodes") if isinstance(base_ref, dict) else None
+    nodes = (base_ref.get("rules") or {}).get("nodes") if isinstance(base_ref, dict) else None
+    ruleset = [_normal_rule(rule) for rule in nodes] if isinstance(nodes, list) else [None]
     # 沒有保護規則時 GitHub 明確回 null 與空清單。缺欄或殘缺的回應不能當成規則已移除。
-    if (
-        not isinstance(ruleset, list) or not all(isinstance(rule, dict) for rule in ruleset)
-        or "branchProtectionRule" not in base_ref
-    ):
+    protection = (
+        _normal_protection(base_ref["branchProtectionRule"])
+        if isinstance(base_ref, dict) and "branchProtectionRule" in base_ref else None
+    )
+    if protection is None or None in ruleset:
         raise GitHubBusError(f"GitHub returned incomplete branch rules for PR #{number}")
-    protection = base_ref["branchProtectionRule"] or {}
     contexts = list(protection.get("requiredStatusCheckContexts") or [])
     rules = [
         label for field, label in (
@@ -3527,12 +3575,10 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
         ) if protection.get(field)
     ]
     for rule in ruleset:
-        if rule.get("type") == "REQUIRED_STATUS_CHECKS":
-            contexts.extend(
-                item["context"] for item in (rule.get("parameters") or {}).get("requiredStatusChecks") or []
-            )
+        if rule["type"] == "REQUIRED_STATUS_CHECKS":
+            contexts.extend(rule["contexts"])
         else:
-            rules.append(f"ruleset {rule.get('type')}")
+            rules.append(f"ruleset {rule['type']}")
     return {
         "auto_merge_allowed": repository["autoMergeAllowed"],
         "head": pull.get("headRefOid"),
@@ -3542,10 +3588,14 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
         "contexts": sorted(set(contexts)),
         "rules": rules,
         # 送出是否會被接受所依據的儲存庫設定與分支規則，用來判斷遭拒後條件是否改變。
-        "eligibility": _digest([
-            repository["autoMergeAllowed"], repository.get("squashMergeAllowed"), protection,
-            sorted(json.dumps(rule, sort_keys=True) for rule in ruleset),
-        ]),
+        "eligibility": {
+            "auto_merge_allowed": repository["autoMergeAllowed"],
+            "squash_merge_allowed": repository["squashMergeAllowed"],
+            "protection": _digest(protection),
+            # 看不到規則集版本時無法確認內容是否改變。
+            "ruleset": _digest(sorted(json.dumps(rule, sort_keys=True) for rule in ruleset))
+            if all(rule["updated_at"] for rule in ruleset) else None,
+        },
     }
 
 
@@ -3649,27 +3699,46 @@ def _integration_tip(config: dict[str, Any], integration_ref: str = "origin/dev"
     return found.stdout.strip() if found.returncode == 0 else ""
 
 
-_CHECK_FIELDS = ("workflowName", "name", "context", "status", "conclusion", "state", "startedAt", "detailsUrl")
+_CHECK_IDENTITY = ("workflowName", "name", "context", "startedAt", "detailsUrl")
+_CHECK_RESULT = ("status", "conclusion", "state", "completedAt")
 
 
 def _known_checks(rollup: Any) -> list[dict[str, Any]] | None:
     """各項檢查已查得的欄位。清單空白代表這輪沒有檢查證據，與查不到相同。"""
     checks = [
-        {key: check[key] for key in _CHECK_FIELDS if check.get(key)}
+        # gh 以西元 1 年表示沒有時間。
+        {key: check[key] for key in (*_CHECK_IDENTITY, *_CHECK_RESULT)
+         if check.get(key) and not str(check[key]).startswith("0001-")}
         for check in (rollup if isinstance(rollup, list) else []) if isinstance(check, dict)
     ]
     return [check for check in checks if check] or None
 
 
-def _condition_changed(key: str, recorded: Any, current: Any) -> bool:
-    if key != "checks":
-        return recorded != current
-    # 只少了項目或欄位是證據不全。出現未記錄過的執行或結果才是改變。
-    return any(not any(check.items() <= known.items() for known in recorded) for check in current)
+def _checks_changed(recorded: list[dict[str, Any]], current: list[dict[str, Any]], attempted_at: Any) -> bool:
+    """檢查結果是否在送出後改變。只少了項目或欄位是證據不全，之後補齊也不算改變，直接併入紀錄。"""
+    def agrees(check: dict[str, Any], known: dict[str, Any], keys: tuple[str, ...]) -> bool:
+        return all(check[key] == known[key] for key in keys if key in check and key in known)
+
+    sent = _parse_iso(attempted_at)
+    for check in current:
+        same_run = [known for known in recorded if agrees(check, known, _CHECK_IDENTITY)]
+        if same_run:
+            known = next((known for known in same_run if agrees(check, known, _CHECK_RESULT)), None)
+            if known is None:
+                return True
+            known.update(check)
+            continue
+        # 送出前就有結果的檢查，GitHub 拒絕時已納入，只是當時的觀測沒有列出。
+        at = _parse_iso(check.get("completedAt") or check.get("startedAt"))
+        if at and sent and at > sent:
+            return True
+        if at:
+            recorded.append(check)
+    return False
 
 
 def _merge_conditions(
-    number: int, base_sha: str, observation: dict[str, Any], eligibility: str | None = None,
+    number: int, base_sha: str, observation: dict[str, Any], eligibility: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """影響合併結果的條件。None 代表這輪沒有查得，不算改變。"""
     merge_state = str(observation.get("mergeStateStatus") or "").upper()
@@ -3683,7 +3752,7 @@ def _merge_conditions(
         "draft": observation.get("isDraft"),
         "review_decision": observation.get("reviewDecision"),
         "checks": _known_checks(observation.get("statusCheckRollup")),
-        "eligibility": eligibility,
+        **(eligibility or {}),
     }
 
 
@@ -3699,13 +3768,15 @@ def _comparable_attempt(entry: dict[str, Any], current: dict[str, Any]) -> dict[
         if recorded.get(key) is None:
             # 送出時沒查到的條件，以首次查得的值為準。
             recorded[key] = value
-        elif _condition_changed(key, recorded[key], value):
+        elif (
+            _checks_changed(recorded[key], value, attempt["attempted_at"]) if key == "checks" else recorded[key] != value
+        ):
             entry.pop("auto_merge_attempt")
             return {}
     return attempt
 
 
-def _merge_eligibility(repo: str, number: int, base: Any) -> str | None:
+def _merge_eligibility(repo: str, number: int, base: Any) -> dict[str, Any] | None:
     try:
         facts = _merge_facts(repo, number)
     except GitHubBusError:
@@ -3886,8 +3957,8 @@ def request_candidate_auto_merge(
                 "reason": reason or "merge_receipt_unknown",
                 "detail": trim_text(str(exc), 600),
             }
-            if attempt["conditions"]["eligibility"] is None:
-                attempt["conditions"]["eligibility"] = _merge_eligibility(repo, number, observation.get("baseRefName"))
+            if "protection" not in attempt["conditions"]:
+                attempt["conditions"].update(_merge_eligibility(repo, number, observation.get("baseRefName")) or {})
             _defer_auto_merge(
                 config, entry, task, number, reason or "merge_receipt_unknown", str(exc),
                 attempts=attempt["attempts"],
