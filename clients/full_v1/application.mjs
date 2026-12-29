@@ -17,9 +17,8 @@ export const WORK_SEARCH = {
 
 function checkSearch(context, query, data) {
   const filters = Object.keys(WORK_SEARCH).filter(k => Object.hasOwn(query, k));
-  check(Array.isArray(data.items), 'INVALID_RESPONSE');
   for (const row of data.items) {
-    check(text(row?.work_id) && row.tenant_id === context.tenant_id && text(row.objective) &&
+    check(row.tenant_id === context.tenant_id && text(row.objective) &&
       text(row.status) && text(row.work_type), 'INVALID_RESPONSE');
     check(Array.isArray(row.matched_by) && row.matched_by.length === filters.length &&
       filters.every(k => row.matched_by.includes(k)), 'INVALID_RESPONSE');
@@ -71,6 +70,17 @@ function checkProgress(context, id, data) {
   const bound = row => object(row) && (row.tenant_id === undefined || sameTenant(row)) &&
     (row.work_id === undefined || row.work_id === id || (sameTenant(row.work_id) && row.work_id.id === id));
   const valid = condition => check(condition, 'INVALID_RESPONSE');
+  for (const field of ['segments', 'notifications']) {
+    const rows = data[field] ?? [];
+    valid(Array.isArray(rows) && new Set(rows.map(row => row?.id)).size === rows.length);
+    for (const row of rows) {
+      valid(bound(row) && text(row.id) && text(row.status) && (row.evidence_id == null || text(row.evidence_id)));
+      if (field === 'segments') valid(Number.isSafeInteger(row.revision) && row.revision > 0);
+      else valid(text(row.channel) && typeof row.required_for_completion === 'boolean');
+    }
+  }
+  if (data.threads !== undefined) valid(Array.isArray(data.threads) && data.threads.every(text) &&
+    new Set(data.threads).size === data.threads.length);
   const tasks = new Map();
   for (const [field, key] of [['publication_tasks', 'task_id'], ['tasks', 'id']]) {
     const rows = data[field] ?? [];
@@ -199,11 +209,12 @@ function verifiedStore(context) {
 
 // fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
 export function application(fetchSession, domains = {}) {
-  async function send(path, body, headers = {}, { signal } = {}) {
+  async function send(path, body, headers = {}) {
+    const signal = AbortSignal.timeout(15_000);
     const response = await fetchSession('/v1/' + path, body === undefined ?
-      { method: 'GET', cache: 'no-store', ...(signal && { signal }), ...(Object.keys(headers).length && { headers }) } : {
+      { method: 'GET', cache: 'no-store', signal, ...(Object.keys(headers).length && { headers }) } : {
         method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify(body), ...(signal && { signal }),
+        body: JSON.stringify(body), signal,
       });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
@@ -214,15 +225,14 @@ export function application(fetchSession, domains = {}) {
     return result;
   }
 
-  const scoped = context => (path, body, headers = {}, options) => send(path, body,
-    context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers, options);
+  const scoped = context => (path, body, headers = {}) => send(path, body,
+    context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers);
 
   return {
     async context(current, selection_id) {
-      const options = { signal: AbortSignal.timeout(15_000) };
-      if (current === undefined) return verifiedStore(await send('context', undefined, {}, options));
+      if (current === undefined) return verifiedStore(await send('context'));
       check(verifiedStore(current).store_choices?.some(choice => choice.selection_id === selection_id), 'INVALID_STORE');
-      return verifiedStore(await scoped(current)('context', { selection_id }, {}, options));
+      return verifiedStore(await scoped(current)('context', { selection_id }));
     },
     async read(context, route) {
       const request = scoped(context);
@@ -320,7 +330,8 @@ export function application(fetchSession, domains = {}) {
           // FV1-INTERACTION-TIMELINE：受管入口禁止 query，見 specs/full_v1/application/README.md。
           check(!Object.keys(query).length, 'UNSUPPORTED_FILTER');
           data = await request('threads/' + segment(id) + '/timeline');
-          check(data.header?.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
+          check(data.header?.tenant_id === context.tenant_id && data.header.thread?.id === id &&
+            data.header.thread.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
           return { data, actions: threadActions(context, data), version: String(data.header.revision), view_state: data.view_state };
         }
         // 唯讀分支：伺服器既有 _READS（audio／citations／receipts）本卡才接線，用於分層錄音存取、
@@ -337,21 +348,26 @@ export function application(fetchSession, domains = {}) {
         case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
         case 'home':
         case 'works':
-        case 'search':
+        case 'search': {
           check(Object.keys(query).every(k => ['limit', 'cursor'].includes(k) ||
             (group === 'search' && Object.hasOwn(WORK_SEARCH, k))), 'UNSUPPORTED_FILTER');
           if (group === 'search') check(Object.keys(WORK_SEARCH).some(k => text(query[k])), 'q');
           data = await request((group === 'home' ? 'workbench/home' : group) + (page.size ? '?' + page : ''));
+          const sameStore = row => object(row) && (row.tenant_id === undefined || row.tenant_id === context.tenant_id);
+          check(sameStore(data) && Array.isArray(data.items) &&
+            data.items.every(row => sameStore(row) && text(row.work_id) && text(row.status) && text(row.objective) &&
+              (row.work_status === undefined || (sameStore(row.work_status) && row.work_status.work_id === row.work_id))) &&
+            new Set(data.items.map(row => row.work_id)).size === data.items.length, 'INVALID_RESPONSE');
           if (group === 'search') checkSearch(context, query, data);
           if (group === 'home' && canWrite && data.available_cases?.length) {
             const cases = data.available_cases;
-            const sameStore = row => row?.tenant_id === undefined || row.tenant_id === context.tenant_id;
-            check(text(context.actor_id) && sameStore(data) && Array.isArray(cases) &&
+            check(text(context.actor_id) && Array.isArray(cases) &&
               cases.every(c => sameStore(c) && text(c?.case_id) && text(c.label)) &&
               new Set(cases.map(c => c.case_id)).size === cases.length, 'INVALID_RESPONSE');
             actions = ['propose'];
           }
           break;
+        }
         case 'notifications':
           check(!page.size, 'UNSUPPORTED_FILTER');
           try {

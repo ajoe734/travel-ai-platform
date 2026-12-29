@@ -699,6 +699,13 @@ function renderProgress(data, actions) {
     ${actions.includes('stop') && done.length ? `<p>已完成，停止後保留　${done.join('、')}</p>` : ''}
     ${(data.escalations ?? []).map(e => `<p>${e.status === 'RESOLVED' ? '已處理' : '需要人工處理'}　${esc(e.reason)}
       （${actorLabel(e.owner)}，期限 ${deadline(e.due_at)}）</p>`).join('')}
+    ${data.segments?.length ? `<h3>供應分項　${esc(data.supply_label)}</h3><ul>${data.segments.map(s =>
+      `<li>${esc(s.id)}　第 ${esc(s.revision)} 版　${s.status === 'CONFIRMED' ? '已確認' : esc(s.status)}
+        ${s.evidence_id ? `　證據 ${esc(s.evidence_id)}` : '　尚無查核證據'}
+        ${data.impacts?.[s.id] ? `<p>${esc(data.impacts[s.id])}</p>` : ''}</li>`).join('')}</ul>` : ''}
+    ${data.notifications?.length ? `<h3>通知進度</h3><ul>${data.notifications.map(n =>
+      `<li>${n.required_for_completion ? '必要通知' : '一般通知'}　${esc(n.channel)}　${esc(NOTIFICATION_STATUS[n.status] ?? n.status)}
+        ${n.evidence_id ? `證據 ${esc(n.evidence_id)}` : '尚無送達證據'}</li>`).join('')}</ul>` : ''}
     ${tasks.size ? `<h3>分項進度</h3><ul>${[...tasks].map(([id, task]) => {
       const observations = task.observations ?? (data.attempts?.[id] ?? []).flatMap(a =>
         (a.observations.length ? a.observations : [{}]).map(o => ({ ...o, attempt_kind: a.attempt_kind,
@@ -726,7 +733,7 @@ function renderProgress(data, actions) {
 }
 
 function canOpenProposal({ route, data, context }) {
-  return ['home', 'works', 'search'].includes(route?.group) && !route.draftId && !!data?.items &&
+  return ['home', 'works', 'search'].includes(route?.group) && !route.draftId && !!data?.items && data.view_state !== 'UNAVAILABLE' &&
     context.subject_kind === 'MERCHANT_USER' && context.capabilities.includes('workbench:write');
 }
 
@@ -747,16 +754,21 @@ function searchFilters(query) {
 }
 
 function renderWorks(state) {
-  const { route, data, context } = state;
+  const { route, data, context, phase } = state;
+  const count = status => data.items.filter(w => w.status === status).length;
+  const unavailable = phase === 'UNAVAILABLE', partial = phase === 'PARTIAL';
   return `
   <h2 id="works-heading" tabindex="-1">工作清單</h2>
   <p class="muted">店家 ${esc(context.tenant_id)}</p>
+  ${unavailable ? '<p role="alert">暫時無法讀取工作，請重新查核。</p>' :
+    `${partial ? '<p role="status">目前只取得部分結果，請稍後重新查核。</p>' : ''}
+    ${data.items.length ? `<p>本頁 ${data.items.length} 項工作，待補件 ${count('WAITING_INPUT')} 項，待決定 ${count('WAITING_DECISION')} 項，查核中 ${count('VERIFYING')} 項。</p>` : ''}`}
   ${canOpenProposal(state) ? '<button data-act="open-proposal" id="open-proposal-btn">交代服務改版</button>' : ''}
   <section class="card">
     ${searchFilters(route.query ?? {})}
     <p class="muted">渠道與原訂單號須完整相符，可輸入供應商訂單號或訂單識別。</p>
     <button data-act="search-works" id="search-works-btn">搜尋</button>
-    ${data.items.length ? `<ul>${data.items.map(w => `<li>
+    ${unavailable ? '' : data.items.length ? `<ul>${data.items.map(w => `<li>
       <h3>${esc(w.objective)}</h3>
       <p><span class="badge">${esc(workStatus(w))}</span>　${esc(w.work_id)}</p>
       ${w.matched_by ? `<p>${esc(WORK_KIND[w.work_type] ?? w.work_type)}　符合${Object.keys(WORK_SEARCH)
@@ -765,8 +777,9 @@ function renderWorks(state) {
       ${w.work_status?.work_id === w.work_id ? channelProgress(w.work_status) : ''}
       <button data-act="open-work" data-item="${esc(w.work_id)}" id="open-work-${esc(w.work_id)}"
         aria-label="查看工作 ${esc(w.objective || w.work_id)}">查看工作</button>
-    </li>`).join('')}</ul>` : `<p>${route.group === 'search' ? '沒有符合的工作。' : '目前沒有工作。'}</p>`}
-    ${data.next_cursor ? '<button data-act="next-works" id="next-works-btn">下一頁</button>' : ''}
+    </li>`).join('')}</ul>` : partial ? '' : `<p>${route.group === 'search' ? '沒有符合的工作。' : '目前沒有工作。'}</p>`}
+    ${!unavailable && data.next_cursor ? '<button data-act="next-works" id="next-works-btn">下一頁</button>' : ''}
+    ${route.draftId ? '' : '<button data-act="recheck" id="recheck-btn">重新查核</button>'}
   </section>
   ${route.group === 'home' ? '' : `<button data-act="back" id="back-btn">返回</button>
   <button data-act="logout" id="logout-btn">登出</button>`}`;
@@ -953,6 +966,8 @@ function renderWork({ actions, context, data, pending, route }) {
     ${data.case_id ? `<p class="muted">案件 ${esc(data.case_id)}</p>` : ''}
     ${channelProgress(data)}
     ${data.waiting_input?.due_at ? `<p>補件期限 ${deadline(data.waiting_input.due_at)}</p>` : ''}
+    ${(data.threads ?? []).map(id => `<button data-act="open-thread" data-item="${esc(id)}"
+      id="open-thread-${esc(id)}">查看相關對話 ${esc(id)}</button>`).join('')}
     ${route.source === 'notification' ? '' : '<button data-act="open-notifications" id="open-notifications-btn">查看工作通知</button>'}
   </section>${followup ?? ''}${renderProgress(data, actions)}` : ''}
   ${actions.includes('input') ? `<section class="card">
@@ -982,7 +997,7 @@ function renderWork({ actions, context, data, pending, route }) {
   ${!context.capabilities.includes('workbench:write') ? '<p>目前身分只能查看工作。</p>' : ''}
   ${preview ? '<p class="muted">離開後需重新核對這一版。</p>' : '<button data-act="recheck" id="recheck-btn">重新查核</button>'}
   <button data-act="back" id="back-btn">${route.source === 'notification' ? '返回工作通知' :
-    route.source === 'work' ? '返回原工作' : route.source === 'thread' ? '返回原對話' : '返回工作清單'}</button>
+    route.source === 'thread' ? '返回原對話' : '返回工作清單'}</button>
   <button data-act="logout" id="logout-btn">登出</button>`;
 }
 
@@ -1044,6 +1059,7 @@ function renderError(state) {
   <p class="notice" role="alert">${state.route?.group === 'link' ? '此工作連結無法使用，請返回原畫面重新查核。' :
     state.route?.group === 'notifications' ? (state.error?.code === 'VERSION_CONFLICT' ?
       '通知內容已變更，請重新查核再註記。' : '通知讀取失敗，請重新查核。') :
+    ['NETWORK', 'TIMEOUT'].includes(state.error?.code) ? '目前無法連線，請檢查網路後重試。' :
     esc(state.error?.code) + '：' + esc(detail)}</p>
   <button data-act="recheck" id="recheck-btn">${work ? '重新查核' : '重試'}</button>
   <button data-act="back" id="back-btn">返回</button>
@@ -1075,9 +1091,9 @@ function continuationRevokedNoticeFor(act) {
     `（Case／Work／Owner／epoch／狀態或權限已變動），已自動撤銷，請重新操作 ${act}。`;
 }
 
-export function mount(doc, fetchSession, domains) {
+export function mount(doc, fetchSession) {
   const ui = new Interaction();
-  const api = application(fetchSession, domains);
+  const api = application(fetchSession);
   const root = doc.getElementById('threadApp');
   const field = id => doc.getElementById(id);
   // Interaction.back() 的 exists() 檢查在目的頁渲染「之前」就要做決定，當下只能查到正在離開、
@@ -1162,7 +1178,7 @@ export function mount(doc, fetchSession, domains) {
     else if (state.phase === 'DENIED') root.innerHTML = renderLogin('目前身分沒有這個範圍的存取權，或工作階段已被收回，請重新登入。');
     else if (state.phase === 'LOADING') root.innerHTML = state.switching ?
       '<p id="home-heading" tabindex="-1" role="status">店家切換中…</p><button data-act="logout" id="logout-btn">登出</button>' :
-      '<p id="home-heading">讀取中…</p>';
+      '<p id="home-heading" tabindex="-1" role="status">讀取中…</p><button data-act="logout" id="logout-btn">登出</button>';
     // claim→work.take-over、release→work.return-to-ai 這段串接途中暫時離開 thread 路由、
     // 停在 work 路由。接手與交還的結果不明時繼續保留原查核畫面，服務改版則查核原工作。
     // 送出當下是 CHECK_ORIGINAL，
@@ -1210,12 +1226,17 @@ export function mount(doc, fetchSession, domains) {
       // 下拉選單的選項可能已隨新資料消失，此時維持新畫面的預設選項。
       if (el.value !== value) el.value = initial;
     }
-    focusAfterRender(focused);
+    if (state.phase !== 'LOADING') focusAfterRender(focused);
     if (before) keepPlace(before);
   }
 
   async function guarded(action) {
-    try { await action(); } catch { /* 狀態已由 Interaction 更新或維持原樣，下面重繪。 */ }
+    try {
+      const result = action();
+      const { phase, route, switching } = ui.state;
+      if (phase === 'LOADING' && !switching && ['works', 'search', 'home'].includes(route?.group)) render();
+      await result;
+    } catch { /* 狀態已由 Interaction 更新或維持原樣，下面重繪。 */ }
     // 還在讀取代表另一個較晚的操作接手了畫面，由它完成時重繪，不先換成沒有任何操作的畫面。
     if (ui.state.phase !== 'LOADING') render();
   }
@@ -1596,7 +1617,47 @@ export function mount(doc, fetchSession, domains) {
     }
   }
 
-  const selectedOption = data => data.options.find((_, i) => field(`decision-option-${i}`)?.checked);
+  function warnWork(message) {
+    const notice = field('work-error');
+    notice.textContent = message;
+    notice.focus();
+  }
+
+  // 三種決定共用 DEV-71 選項、單次送出及原頁查核。HTTP 契約分別綁定選項欄位與批准。
+  async function submitDecision(action) {
+    const { token, data, route, context } = ui.state;
+    const work = route.group === 'work';
+    const identity = resourceIdentity(context, route.id);
+    const option = data.options.find((_, i) => field(`decision-option-${i}`)?.checked);
+    if (!option) {
+      const text = '請先選擇一項決定，再送出。';
+      if (work) return warnWork(text);
+      decisionNotice = { identity, text };
+      return render();
+    }
+    return guarded(async () => {
+      decisionNotice = undefined;
+      let refusal;
+      try {
+        await ui.submit(token, action, { [work ? 'selected_option_id' : 'option_id']: option.option_id });
+      } catch (error) { refusal = error; }
+      const next = ui.state;
+      if (next.route?.group !== route.group || resourceIdentity(next.context, next.route.id) !== identity) return;
+      if (next.phase === 'CHECK_ORIGINAL') {
+        if (!work) unknownDecision = identity;
+        return;
+      }
+      if (next.phase === 'ERROR') {
+        if (work) return; // 工作版本衝突由原工作頁提示，保留人工查核入口。
+        refusal = next.error;
+      }
+      if (!refusal && next.phase !== 'RECEIVED') return;
+      await ui.refresh();
+      if (!work && refusal && ui.state.phase === 'READY') {
+        decisionNotice = { identity, text: `這次決定沒有成立：${refusal.detail || '這份內容已不能送出'}。以下是目前狀態。` };
+      }
+    });
+  }
 
   function proposalDraft() {
     const draft = Object.fromEntries(PROPOSAL_FIELDS.map(key => [key, field(`proposal-${key}`).value]));
@@ -1624,11 +1685,7 @@ export function mount(doc, fetchSession, domains) {
   async function submitWork(action, item) {
     const { data, route, token } = ui.state;
     if (action === 'propose' ? route.draftId !== PROPOSAL_DRAFT : route.group !== 'work') return;
-    const warn = message => {
-      const notice = field('work-error');
-      notice.textContent = message;
-      notice.focus();
-    };
+    const warn = warnWork;
     let body;
     if (action === 'propose') {
       body = proposalBody(proposalDraft());
@@ -1660,11 +1717,7 @@ export function mount(doc, fetchSession, domains) {
       const expires = new Date(field('work-expires-at').value);
       if (!(expires.getTime() > Date.now())) return warn('請填寫晚於現在的決定期限。');
       body = { expires_at: expires.toISOString() };
-    } else {
-      const option = selectedOption(data);
-      if (!option) return warn('請先選擇一項決定，再送出。');
-      body = { selected_option_id: option.option_id };
-    }
+    } else return;
     try {
       await ui.submit(token, action, body);
     } catch (error) {
@@ -1712,9 +1765,14 @@ export function mount(doc, fetchSession, domains) {
       });
     }
     if (act === 'open-thread') {
-      const id = field('thread-id-input').value;
+      const { route, data } = ui.state;
+      const fromWork = route?.group === 'work';
+      if (fromWork && !data?.threads?.includes(item)) return;
+      const id = fromWork ? item : field('thread-id-input')?.value;
+      if (!id) return;
       return guarded(() => ui.open({ group: 'thread', id },
-        { entry: 'thread-heading', trigger: 'open-thread-btn', fallback: 'home-heading' }));
+        { entry: 'thread-heading', trigger: fromWork ? `open-thread-${id}` : 'open-thread-btn',
+          fallback: fromWork ? 'work-heading' : 'home-heading' }));
     }
     if (act === 'open-decisions') {
       return guarded(() => ui.open({ group: 'decisions' },
@@ -1782,7 +1840,10 @@ export function mount(doc, fetchSession, domains) {
       return guarded(() => ui.open({ group: 'link', id: route.id, query: { source: 'notification' } },
         { entry: 'work-heading', trigger: `open-notified-work-${item}`, fallback: 'notifications-heading' }));
     }
-    if (act === 'recheck' && ['notifications', 'link'].includes(ui.state.route?.group)) return guarded(() => ui.refresh());
+    if (act === 'recheck' && ['notifications', 'link', 'home', 'works', 'search'].includes(ui.state.route?.group)) {
+      return guarded(() => ui.refresh());
+    }
+    if (act === 'choose' || act === 'submit') return submitDecision(act);
     if (WORK_WRITES.includes(act)) return submitWork(act, item);
     if (act === 'recheck' && ui.state.route?.group === 'work' &&
         (!pendingWorkContinuation || !onWork(pendingWorkContinuation))) {
@@ -1794,28 +1855,6 @@ export function mount(doc, fetchSession, domains) {
       return guarded(() => readDecision(decision.id, () => ui.open(
         { group: 'decision', id: decision.id, query: decision.kind === 'refund' ? { purpose: 'refund' } : {} },
         { entry: 'decision-heading', trigger: `open-decision-${decision.id}`, fallback: 'decisions-heading' })));
-    }
-    if (act === 'choose') {
-      const { token, data, route, context } = ui.state;
-      const identity = resourceIdentity(context, route.id);
-      const option = selectedOption(data);
-      if (!option) {
-        decisionNotice = { identity, text: '請先選擇一項決定，再送出。' };
-        return render();
-      }
-      return guarded(async () => {
-        decisionNotice = undefined;
-        let refusal;
-        // 畫面停留期間到期時不送出，一樣重讀目前狀態。
-        try { await ui.submit(token, 'choose', { option_id: option.option_id }); } catch (error) { refusal = error; }
-        if (ui.state.route?.group !== 'decision' || resourceIdentity(ui.state.context, ui.state.route.id) !== identity) return;
-        if (ui.state.phase === 'CHECK_ORIGINAL') { unknownDecision = identity; return; } // 由真人重新查核。
-        if (ui.state.phase === 'ERROR') refusal = ui.state.error;
-        await ui.refresh();
-        if (refusal && ui.state.phase === 'READY') {
-          decisionNotice = { identity, text: `這次決定沒有成立：${refusal.detail || '這份內容已不能送出'}。以下是目前狀態。` };
-        }
-      });
     }
     if (act === 'recheck' && ui.state.route?.group === 'decision') {
       return guarded(() => readDecision(ui.state.route.id, () => ui.refresh()));

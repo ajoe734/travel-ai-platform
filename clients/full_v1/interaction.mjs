@@ -110,13 +110,18 @@ function decisionReconciliation(data) {
 // 停止紀錄與控制事件序號都由伺服器提供。序號前進後，舊畫面已不能再套用，
 // 只顯示讀回的狀態，不推論上次變動出自誰。序號沒變時保留原請求，禁止重送。
 function workReconciliation(pending, data) {
+  // 原決定已離開待決定狀態，僅解除重送攔阻。是否生效仍看回讀的工作與證據。
+  if (pending.action === 'submit' && data?.work_type === 'SERVICE_REVISION' &&
+      ['RUNNING', 'WAITING_EXTERNAL', 'VERIFYING', 'PARTIAL', 'COMPLETED', 'FAILED', 'CANCELLED'].includes(data.status)) {
+    return 'RESOLVED';
+  }
   if (pending.action === 'stop' && data?.stop_requested === true) return 'RESOLVED';
   if (pending.action !== 'schedule') return;
   const { task_id, expected_sequence } = pending.body;
   const task = data?.publication_tasks?.find(t => t.task_id === task_id);
   if (pending.body.command === 'REPORT_MANUAL' && task?.schedule) {
     const manual = task.schedule.manual;
-    if (manual?.report?.ref === pending.body.evidence_ref) return 'RESOLVED';
+    if (pending.body.evidence_ref && manual?.report?.ref === pending.body.evidence_ref) return 'RESOLVED';
     if (manual?.version !== pending.body.if_match_version || !scheduleCommands(task).includes('REPORT_MANUAL')) {
       return 'CLEARED';
     }
@@ -204,6 +209,15 @@ export class Interaction {
   #endSession(phase) {
     this.#drafts.clear();
     this.#lastAttempt.clear();
+    // 已送出的操作可能在登出後才成立。只留同一身分原鍵查核需要的欄位，
+    // 不跨登入保留交代原文、訊息、素材、停止原因或一次性批准。
+    for (const [resource, { action, key, body }] of this.#pending) {
+      const fields = { transfer: ['session_id'], claim: ['expected_epoch'], release: ['expected_epoch'],
+        schedule: ['task_id', 'command', 'expected_sequence', 'if_match_version'],
+        'mark-read': ['notification_id', 'if_match_version'], snooze: ['notification_id', 'if_match_version'] };
+      const retained = Object.fromEntries((fields[action] ?? []).filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
+      this.#pending.set(resource, { action, key, body: retained, unknown: true });
+    }
     this.#reset(phase);
   }
 
@@ -296,7 +310,8 @@ export class Interaction {
     if (error.status === 403 || error.code === 'SCOPE_DENIED') return this.revoke();
     this.#approval = undefined;
     this.#state = { route: this.#state.route, phase: 'ERROR', actions: [],
-      error: { code: error.code ?? 'NETWORK', detail: error.detail, trace_id: error.trace_id, retryable: error.retryable } };
+      error: { code: error.name === 'TimeoutError' ? 'TIMEOUT' : error.code ?? 'NETWORK',
+        detail: error.detail, trace_id: error.trace_id, retryable: error.retryable } };
   }
 
   open(route, focus, { replace = false } = {}) {
@@ -355,7 +370,7 @@ export class Interaction {
     try {
       const receipt = copy(await api.command(context, copy(route), { action, body, version, key }));
       check(object(receipt), 'INVALID_RESPONSE');
-      this.#pending.delete(resource);
+      if (this.#pending.get(resource) === pending) this.#pending.delete(resource);
       if (current !== this.#serial) return;
       ++this.#serial;
       this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };
@@ -368,8 +383,7 @@ export class Interaction {
 
   // 讓沒有經過 Interaction 自己路由的外部唯讀查核呼叫（lease-evidence／transfer-evidence，
   // 見 thread-workbench.mjs）在拿到 401／403（SESSION_INVALID／SCOPE_DENIED）時，能走同一套
-  // 既有的身分終止轉換（#fail() 的 EXPIRED／DENIED 分支，會清空 #session／#history／#pending
-  // 等所有受限資料），不必在呼叫端另外複製一份判斷邏輯，也不會在不同呼叫點漏掉某一種狀態。
+  // 既有的身分終止轉換，清空工作階段與受限內容，僅留原操作的查核識別。
   // 回傳是否已經處理；其餘錯誤（逾時、5xx、網路）不屬於身分終止，回傳 false，由呼叫端自行
   // 決定要不要維持查核中並允許重試——不是每個外部查核失敗都要終止整個登入。
   invalidateOn(error) {
@@ -534,6 +548,7 @@ export class Interaction {
     try {
       const receipt = copy(await api.command(context, copy(route), command, this.#approval));
       check(object(receipt), 'INVALID_RESPONSE');
+      if (this.#pending.get(resource) !== pending) return;
       if (previous) this.#pending.set(resource, previous);
       else if (route.group === 'work' && data.work_id === route.id && ['schedule', 'stop'].includes(action)) {
         // 一律查回原工作。若緊接的讀取仍是舊版，不能再用它發起同一項異動。
@@ -570,6 +585,10 @@ export class Interaction {
       ++this.#serial;
       this.#drafts.delete(draft);
     } catch (error) {
+      if (current !== this.#serial && this.#pending.get(resource) !== pending) {
+        if (context === this.#session?.context && sessionError(error)) this.#fail(error);
+        return;
+      }
       const unknown = !error.status || error.status >= 500 || error.status === 408;
       if (previous) this.#pending.set(resource, previous);
       else if (unknown) this.#pending.set(resource, { ...pending, unknown: true });
