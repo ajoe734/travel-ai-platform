@@ -86,7 +86,7 @@ class BoundCandidatePRReadinessTests(unittest.TestCase):
     def view_argv(self):
         return [
             "pr", "view", str(self.number), "--repo", self.REPO, "--json",
-            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup,changedFiles",
+            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,reviewDecision,autoMergeRequest,mergeCommit,statusCheckRollup,changedFiles",
         ]
 
     def ready_argv(self):
@@ -5255,3 +5255,363 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
                 msg = ras.call_args.args[3]
                 self.assertIn("PR #543", msg)
                 self.assertIn("PR 543 timed out", msg)
+
+
+class MergeReadinessTests(unittest.TestCase):
+    """以 #607 / #605 的實際回應形狀重現。只替換 gh 回應與看板寫入，觀測、門檻和送出都走正式函式。"""
+
+    REPO = "ajoe734/travel-ai-platform"
+    NUMBER = 607
+    SHA = "c067f9ebb096038b38a0ca46a0253aa25ba8bb9f"
+    MERGE_SHA = "7ed8f59787f581d7e59db62c0b10b9cfbe251c85"
+    BRANCH = "claude2/fv1-ui-traveler-dev-4"
+    RAW_NAME = "github.event_name == 'pull_request' && github.event.action != 'labeled' && 'validate-fast' || 'validate'"
+    FULL, LABEL_ONLY = 52474537110, 52478807220
+    FULL_JOBS = tuple((job, "SUCCESS") for job in ("validate", "db-migration-lifecycle", "db-repository-tests"))
+    NOT_ALLOWED = "GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)"
+
+    def setUp(self) -> None:
+        self.runs: list[dict] = []
+        self.checks: list[dict] = []
+        self.pr = {
+            "url": f"https://github.com/{self.REPO}/pull/{self.NUMBER}", "state": "OPEN", "isDraft": False,
+            "isCrossRepository": False, "baseRefName": "dev", "headRefName": self.BRANCH, "headRefOid": self.SHA,
+            "mergeStateStatus": "CLEAN", "reviewDecision": "", "autoMergeRequest": None, "mergeCommit": None,
+            "changedFiles": 1,
+        }
+        self.allowed = False
+        self.protection: dict | None = {"requiredStatusCheckContexts": ["validate"]}
+        self.rules: list[dict] = []
+        self.facts: dict = {}
+        self.facts_error: Exception | None = None
+        self.merge = self.accept
+        self.merges: list[list[str]] = []
+        self.logged: list[dict] = []
+        self.bus_state: dict = {"tasks": {}}
+        self.task = {
+            "id": "T-607", "status": "integrating", "owner": "Claude2", "reviewer": "Antigravity2",
+            "candidate_sha": self.SHA, "candidate_branch": self.BRANCH, "reviewed_sha": self.SHA,
+            "ci_sha": self.SHA, "ci_status": "success", "pr_url": self.pr["url"], "mutates_canonical": True,
+        }
+        self.config = {"github_bus": {
+            "enabled": True, "repo": self.REPO, "default_branch": "dev", "poll_interval_seconds": 0,
+            "auto_merge": {"enabled": True},
+        }}
+        self.integrates = mock.Mock(return_value=(True, "ok"))
+        self.tip = mock.Mock(return_value="95578385")
+        self.board = mock.Mock()
+        for name, value in (
+            ("run_gh", self.github), ("integrates_cleanly_with_dev", self.integrates),
+            # create=True 讓同一組案例可對修正前的版本重跑。
+            ("_integration_tip", self.tip), ("run_ai_status", self.board),
+            ("write_activity_log", lambda _config, row: self.logged.append(row)),
+        ):
+            patcher = mock.patch.object(github_bus, name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.add_run(52474131688, "pr-fast", "07:35:56", "success", ("validate-fast", "SUCCESS"))
+        self.add_run(self.FULL, "pr-full", "07:38:48", "success", *self.FULL_JOBS)
+
+    def add_run(self, run_id: int, kind: str, at: str, conclusion: str | None, *jobs: tuple[str, str]) -> None:
+        url = f"https://github.com/{self.REPO}/actions/runs/{run_id}"
+        title = f"{kind} {self.SHA}"
+        self.runs.append({
+            "id": run_id, "workflow_id": 100, "name": title, "display_title": title, "event": "pull_request",
+            "path": ".github/workflows/repository-validation.yml", "head_branch": self.BRANCH, "head_sha": self.SHA,
+            "pull_requests": [{"number": self.NUMBER, "base": {"ref": "dev"}}],
+            "created_at": f"2026-12-29T{at}Z", "status": "completed" if conclusion else "in_progress",
+            "conclusion": conclusion, "html_url": url,
+        })
+        self.checks.extend({
+            "__typename": "CheckRun", "workflowName": "Repository validation", "name": name,
+            "status": "COMPLETED", "conclusion": result, "startedAt": f"2026-12-29T{at}Z",
+            "detailsUrl": f"{url}/job/{run_id * 10 + index}",
+        } for index, (name, result) in enumerate(jobs))
+
+    def block_like_607(self) -> None:
+        """完整檢查成功後才加分類標籤，較新的略過執行沒有 validate。"""
+        for offset in (0, 959):
+            self.add_run(self.LABEL_ONLY + offset, "pr-label-only", "08:08:34", "skipped", (self.RAW_NAME, "SKIPPED"),
+                         ("db-migration-lifecycle", "SKIPPED"), ("db-repository-tests", "SKIPPED"))
+        self.pr["mergeStateStatus"] = "BLOCKED"
+
+    def accept(self) -> None:
+        self.pr.update(state="MERGED", mergeStateStatus="UNKNOWN", mergeCommit={"oid": self.MERGE_SHA})
+
+    def refuse(self, message: str, error: type[Exception] = github_bus.GitHubBusError):
+        def merge() -> None:
+            raise error(message)
+        return merge
+
+    def github(self, args: list[str], **_kwargs):
+        if args[:2] == ["pr", "merge"]:
+            self.merges.append(args)
+            self.merge()
+            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+        if args[:2] == ["pr", "view"]:
+            data = {**self.pr, "statusCheckRollup": self.checks}
+        elif args[:2] == ["api", "graphql"]:
+            if self.facts_error:
+                raise self.facts_error
+            data = {"data": {"repository": {"autoMergeAllowed": self.allowed, "pullRequest": {
+                **{key: self.pr[key] for key in ("headRefOid", "baseRefName", "mergeStateStatus")},
+                "reviewDecision": self.pr["reviewDecision"] or None, **self.facts,
+                "baseRef": {"branchProtectionRule": self.protection, "rules": {"nodes": self.rules}},
+            }}}}
+        elif args[0] == "api" and "/actions/runs?" in args[1]:
+            data = [{"workflow_runs": self.runs}]
+        elif args[0] == "api" and "/files" in args[1]:
+            data = [[{"filename": "docs/readme.md"}]]
+        else:
+            self.fail(f"Unexpected gh call: {args}")
+        return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(data), "")
+
+    def tick(self, rounds: int = 1) -> None:
+        for _ in range(rounds):
+            # 每輪經過存檔格式，確認記錄重啟後仍可比對。
+            self.bus_state = json.loads(json.dumps(self.bus_state))
+            github_bus.request_candidate_auto_merge(self.config, self.bus_state, {"tasks": [self.task]}, self.REPO)
+
+    def entry(self) -> dict:
+        return self.bus_state["tasks"]["T-607"]
+
+    def deferred(self) -> list[str]:
+        return [row.get("reason") for row in self.logged if row["type"] == "candidate_auto_merge_deferred"]
+
+    def readiness(self) -> tuple[bool, str]:
+        observation = github_bus.candidate_pr_observation(self.REPO, self.NUMBER)
+        result = github_bus.evaluate_merge_readiness(self.REPO, self.NUMBER, observation)
+        return result["ready"], result["reason"]
+
+    def assert_waits_for(self, reason: str) -> None:
+        self.tick(3)
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.deferred(), [reason])
+        self.integrates.assert_not_called()
+        self.assertNotIn("auto_merge_candidate_sha", self.entry())
+
+    def test_607_blocked_after_full_ci_is_diagnosed_without_any_submission(self) -> None:
+        self.block_like_607()
+        self.merge = self.refuse(self.NOT_ALLOWED)
+        self.assert_waits_for("required_check_superseded")
+        self.assertTrue(self.entry()["full_ci_gate"]["satisfied"])
+        readiness = self.entry()["merge_readiness"]
+        self.assertIs(readiness["auto_merge_allowed"], False)
+        self.assertIn(str(self.FULL), readiness["detail"])
+        self.assertIn(str(self.LABEL_ONLY + 959), readiness["detail"])
+
+    def test_fresh_full_run_unblocks_607_and_merges_once(self) -> None:
+        self.block_like_607()
+        self.tick(2)
+        self.add_run(52490000000, "pr-full", "09:00:00", "success", *self.FULL_JOBS)
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.tick(3)
+        self.assertEqual(self.merges, [[
+            "pr", "merge", "607", "--repo", self.REPO, "--auto", "--squash", "--match-head-commit", self.SHA,
+        ]])
+
+    def test_unrelated_label_before_full_ci_still_merges(self) -> None:
+        # #606 的順序：分類標籤先、完整檢查後，GitHub 回報 CLEAN。
+        self.add_run(self.LABEL_ONLY, "pr-label-only", "07:36:30", "skipped", (self.RAW_NAME, "SKIPPED"))
+        self.tick(2)
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.deferred(), [])
+
+    def test_each_blocking_condition_has_its_own_reason(self) -> None:
+        def lint(state: str | None) -> None:
+            self.protection["requiredStatusCheckContexts"].append("lint")
+            if state:
+                self.checks.append({"__typename": "StatusContext", "context": "lint", "state": state,
+                                    "startedAt": "2026-12-29T08:00:00Z"})
+
+        cases = {
+            "required_check_missing": lambda: lint(None),
+            "required_check_pending": lambda: lint("PENDING"),
+            "required_check_failed": lambda: lint("ERROR"),
+            "review_required": lambda: self.pr.update(reviewDecision="REVIEW_REQUIRED"),
+            "branch_protection": lambda: self.protection.update(requiresConversationResolution=True),
+            "blocked_unknown": lambda: None,
+            "branch_behind": lambda: self.pr.update(mergeStateStatus="BEHIND"),
+            "merge_requirements_lookup_failed": lambda: setattr(
+                self, "facts_error", github_bus.GitHubBusOffline("dial tcp")),
+            "observation_changed": lambda: self.facts.update(headRefOid="f" * 40),
+        }
+        checks = list(self.checks)
+        for reason, arrange in cases.items():
+            with self.subTest(reason=reason):
+                self.checks, self.facts, self.facts_error = list(checks), {}, None
+                self.protection = {"requiredStatusCheckContexts": ["validate"]}
+                self.pr.update(mergeStateStatus="BLOCKED", reviewDecision="")
+                arrange()
+                self.assertEqual(self.readiness(), (False, reason))
+        for state, draft, reason in (("DIRTY", False, "merge_conflict"), ("UNKNOWN", False, "mergeability_unknown"),
+                                     ("", False, "mergeability_unknown"), ("BLOCKED", True, "draft")):
+            with self.subTest(reason=reason, state=state):
+                self.pr.update(mergeStateStatus=state, isDraft=draft)
+                self.assertEqual(self.readiness(), (False, reason))
+
+    def test_ruleset_required_check_and_other_rules_are_read(self) -> None:
+        self.pr["mergeStateStatus"], self.protection = "BLOCKED", None
+        self.rules = [{"type": "REQUIRED_STATUS_CHECKS", "parameters": {"requiredStatusChecks": [{"context": "lint"}]}}]
+        self.assert_waits_for("required_check_missing")
+        self.rules = [{"type": "MERGE_QUEUE", "parameters": {}}]
+        self.tick(2)
+        self.assertEqual(self.deferred(), ["required_check_missing", "branch_protection"])
+        self.assertIn("MERGE_QUEUE", self.entry()["merge_readiness"]["detail"])
+
+    def test_missing_review_waits_then_merges_after_it_arrives(self) -> None:
+        self.pr.update(mergeStateStatus="BLOCKED", reviewDecision="REVIEW_REQUIRED")
+        self.assert_waits_for("review_required")
+        self.pr.update(mergeStateStatus="CLEAN", reviewDecision="APPROVED")
+        self.tick()
+        self.assertEqual(len(self.merges), 1)
+
+    def test_candidate_without_an_independent_same_sha_approval_is_not_observed(self) -> None:
+        self.task["reviewed_sha"] = "f" * 40
+        self.tick(3)
+        self.assertEqual((self.merges, self.logged, self.bus_state), ([], [], {"tasks": {}}))
+
+    def test_running_newer_check_waits_and_is_reported_once(self) -> None:
+        self.add_run(52480000000, "pr-full", "08:10:00", None)
+        self.pr["mergeStateStatus"] = "BLOCKED"
+        self.assert_waits_for("workflow_running")
+
+    def test_drifted_head_is_never_submitted_and_reported_once(self) -> None:
+        self.pr["headRefOid"] = "f" * 40
+        with mock.patch.object(github_bus, "observe_candidate_drift", return_value=False):
+            self.assert_waits_for("head_sha_mismatch")
+
+    def test_native_queue_receives_one_request_when_auto_merge_is_allowed(self) -> None:
+        self.allowed = True
+        self.pr.update(mergeStateStatus="BLOCKED", reviewDecision="REVIEW_REQUIRED")
+        self.merge = lambda: self.pr.update(autoMergeRequest={"enabledAt": "2026-12-29T09:00:00Z"})
+        self.tick(4)
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.deferred(), ["auto_merge_queued"])
+
+    def test_same_refusal_is_sent_once_until_the_base_or_state_changes(self) -> None:
+        self.merge = self.refuse(self.NOT_ALLOWED)
+        self.tick(3)
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.deferred(), ["auto_merge_unsupported"])
+        self.assertEqual(self.entry()["auto_merge_attempt"]["outcome"], "refused")
+
+        self.tip.return_value = "7ed8f597"
+        self.tick(3)
+        self.assertEqual((len(self.merges), self.integrates.call_count), (2, 2))
+
+        self.pr["mergeStateStatus"] = "UNKNOWN"
+        self.tick(2)
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.merge = self.accept
+        self.tick(3)
+        self.assertEqual((len(self.merges), self.integrates.call_count), (3, 3))
+        self.assertEqual(self.entry()["auto_merge_attempt"]["outcome"], "accepted")
+
+    def test_unobserved_merge_state_leaves_the_decision_to_gh_without_repeats(self) -> None:
+        self.pr.pop("mergeStateStatus")
+        self.merge = self.refuse(self.NOT_ALLOWED)
+        self.tick(3)
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.deferred(), ["auto_merge_unsupported"])
+
+    def test_refusals_are_classified_and_unrecognised_text_stays_unknown(self) -> None:
+        for text, reason in (
+            (self.NOT_ALLOWED, "auto_merge_unsupported"),
+            ('GraphQL: Required status check "validate" is expected. (mergePullRequest)', "required_check_unsatisfied"),
+            ("GraphQL: At least 1 approving review is required by reviewers with write access. (mergePullRequest)",
+             "review_required"),
+            ("X Pull request #7 is not mergeable: the merge commit cannot be cleanly created.", "merge_conflict"),
+            ("X Pull request #7 is not mergeable: the base branch policy prohibits the merge.", "branch_protection"),
+            ("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)",
+             "candidate_or_base_changed"),
+            ("GraphQL: Pull Request is still a draft (mergePullRequest)", "draft"),
+            ("GitHub CLI timed out after 8s while running: gh pr merge 607 --auto --match-head-commit abc", ""),
+            ("HTTP 502: Bad Gateway", ""),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(github_bus._merge_refusal_reason(text), reason)
+
+    def test_unknown_receipt_is_rechecked_and_bounded_and_never_recorded_as_merged(self) -> None:
+        self.merge = self.refuse("GitHub CLI timed out after 8s", github_bus.GitHubBusOffline)
+        self.tick(6)
+        self.assertEqual(len(self.merges), 3)
+        self.assertEqual(self.deferred(), ["merge_receipt_unknown"] * 3)
+        self.assertEqual(self.entry()["auto_merge_attempt"]["outcome"], "unknown")
+        self.assertNotIn("auto_merge_candidate_sha", self.entry())
+        self.board.assert_not_called()
+
+    def test_unknown_receipt_that_did_merge_is_read_back_without_resubmission(self) -> None:
+        def merged_but_timed_out() -> None:
+            self.accept()
+            raise github_bus.GitHubBusOffline("GitHub CLI timed out after 8s")
+        self.merge = merged_but_timed_out
+        self.tick(2)
+        github_bus.reconcile_candidate_lifecycle(self.config, self.bus_state, {"tasks": [self.task]}, self.REPO)
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.board.call_args.kwargs["extra_env"]["MERGE_SHA"], self.MERGE_SHA)
+
+    def test_normal_candidate_is_submitted_once_and_its_merge_is_read_back(self) -> None:
+        with (
+            mock.patch.object(github_bus, "load_bus_state", side_effect=lambda _config: self.bus_state),
+            mock.patch.object(github_bus, "save_bus_state"),
+            mock.patch.object(github_bus, "load_status", return_value={"tasks": [self.task]}),
+            mock.patch.object(github_bus, "poll_pr_reviews", return_value=False),
+            mock.patch.object(github_bus, "poll_issue_comments", return_value=False),
+        ):
+            reported = []
+            for _ in range(2):
+                self.bus_state.pop("last_sync_at", None)
+                self.board.reset_mock()
+                github_bus.sync_github_bus(self.config, {})
+                self.assertIsNone(self.bus_state["last_error"])
+                reported.append({call.kwargs["extra_env"]["MERGE_SHA"] for call in self.board.call_args_list})
+        self.assertEqual(len(self.merges), 1)
+        # 送出當輪不得宣稱已合併，下一輪由 GitHub 觀測查回合併版本。
+        self.assertNotIn(self.MERGE_SHA, reported[0])
+        self.assertEqual(reported[1], {self.MERGE_SHA})
+
+    def test_accepted_request_without_a_merge_is_held_as_unconfirmed(self) -> None:
+        self.merge = lambda: None
+        self.tick(4)
+        self.assertEqual(len(self.merges), 1)
+        self.assertEqual(self.deferred(), ["merge_unconfirmed"])
+
+    def test_review_labels_are_not_added_after_full_ci_already_ran(self) -> None:
+        config = {"github_bus": {**self.config["github_bus"], "labels": {"review": ["travel-review"]}}}
+        task = {**self.task, "title": "t", "status": "review", "pr_url": ""}
+        found = {"number": self.NUMBER, "url": self.pr["url"], "headRefOid": self.SHA}
+        for has_full in (True, False):
+            with self.subTest(has_full=has_full):
+                if not has_full:
+                    self.runs = [run for run in self.runs if run["id"] != self.FULL]
+                    self.checks = [check for check in self.checks if str(self.FULL) not in check["detailsUrl"]]
+                with (
+                    mock.patch.object(github_bus, "branch_has_diff", return_value=True),
+                    mock.patch.object(github_bus, "review_branch_for_task", return_value=self.BRANCH),
+                    mock.patch.object(github_bus, "build_template_body", return_value="body"),
+                    mock.patch.object(github_bus, "find_existing_pr", return_value=found),
+                    mock.patch.object(github_bus, "sync_optional_pr_metadata") as metadata,
+                    mock.patch.object(github_bus, "run_gh", side_effect=lambda args: (
+                        None if args[:2] == ["pr", "edit"] else self.github(args))),
+                ):
+                    self.assertTrue(github_bus.upsert_review_pr(config, {"tasks": {}}, {}, self.REPO, task))
+                self.assertEqual(metadata.call_args.args[4], [] if has_full else ["travel-review"])
+
+
+class IntegrationTipTests(unittest.TestCase):
+    def test_tip_follows_the_integration_ref_and_is_empty_without_a_repository(self) -> None:
+        self.assertEqual(github_bus._integration_tip({}), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                    cwd=tmp, check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            config = {"paths": {"status_file": str(Path(tmp) / "ai-status.json")}}
+            git("init", "-q")
+            for message in ("first", "second"):
+                git("commit", "--allow-empty", "--no-verify", "-qm", message)
+                git("update-ref", "refs/remotes/origin/dev", "HEAD")
+                self.assertEqual(github_bus._integration_tip(config), git("rev-parse", "HEAD"))

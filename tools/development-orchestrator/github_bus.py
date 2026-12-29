@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -999,8 +1000,11 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     # A PR only becomes ready once `handoff` locked the candidate SHA. Previous
     # owner checkpoints are never candidates, so they cannot start full CI.
     if pr.get("number"):
-        sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         observation = candidate_pr_observation(repo, int(pr["number"]))
+        # 完整檢查之後才加的標籤會產生較新的略過執行，GitHub 可能因此不認先前的必要檢查。
+        # 分類標籤只供瀏覽，同版已有完整檢查或無法確認時不再補加。
+        late = observation.get("workflowRunLookupFailed") or _has_full_run(observation)
+        sync_optional_pr_metadata(config, repo, task, int(pr["number"]), [] if late else labels)
         if observation.get("isDraft"):
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
 
@@ -1057,7 +1061,7 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             "--repo",
             repo,
             "--json",
-            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup,changedFiles",
+            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,reviewDecision,autoMergeRequest,mergeCommit,statusCheckRollup,changedFiles",
         ]
     )
     if not isinstance(data, dict):
@@ -1113,6 +1117,14 @@ def _non_full_run(run: dict[str, Any]) -> str:
             kind = _pr_run_kind(run, run.get("display_title") if name == spec["workflow"] else name)
             return kind if kind != "pr-full" else ""
     return ""
+
+
+def _has_full_run(observation: dict[str, Any]) -> bool:
+    return any(
+        isinstance(run, dict) and run.get("head_sha") == observation.get("headRefOid")
+        and "pr-full" in {_pr_run_kind(run, run.get("name")), _pr_run_kind(run, run.get("display_title"))}
+        for run in observation.get("workflowRuns") or []
+    )
 
 
 def _run_context(run: dict[str, Any], prs: list[dict[str, Any]]) -> tuple[Any, ...]:
@@ -3420,6 +3432,220 @@ def reconcile_candidate_lifecycle(
     return changed
 
 
+# gh 只在這些狀態直接合併。其他狀態會改為申請自動合併，儲存庫未開放時必遭拒絕。
+_DIRECT_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS", "UNSTABLE"})
+# 回執不明時，重新觀測仍未合併才可再送。相同條件最多送出這個次數。
+_MAX_UNKNOWN_MERGE_RECEIPTS = 3
+_MERGE_FACTS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    autoMergeAllowed
+    pullRequest(number: $number) {
+      headRefOid baseRefName mergeStateStatus reviewDecision
+      baseRef {
+        branchProtectionRule {
+          requiredStatusCheckContexts requiresConversationResolution
+          requiresCommitSignatures requiresDeployments lockBranch
+        }
+        rules(first: 100) {
+          nodes { type parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } }
+        }
+      }
+    }
+  }
+}
+"""
+_MERGE_REFUSALS = tuple(
+    (reason, re.compile(pattern, re.IGNORECASE))
+    for reason, pattern in (
+        ("auto_merge_unsupported", r"auto[- ]merge is not allowed"),
+        ("required_check_unsatisfied", r"required status check"),
+        ("review_required", r"approving review|review is required|changes requested"),
+        ("merge_conflict", r"merge conflict|cannot be cleanly created"),
+        ("candidate_or_base_changed", r"(head|base) branch was modified|head sha|expected head"),
+        ("draft", r"still a draft|in draft"),
+        ("branch_protection", r"base branch policy prohibits|protected branch|repository rule"),
+    )
+)
+
+
+def _merge_refusal_reason(text: str) -> str:
+    """GitHub 明確拒絕才有原因。逾時、連線錯誤和未知訊息都回空字串。"""
+    return next((reason for reason, pattern in _MERGE_REFUSALS if pattern.search(text)), "")
+
+
+def _merge_facts(repo: str, number: int) -> dict[str, Any]:
+    owner, _, name = repo.partition("/")
+    payload = gh_json([
+        "api", "graphql", "-f", f"query={_MERGE_FACTS_QUERY}",
+        "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
+    ])
+    data = payload.get("data") if isinstance(payload, dict) else None
+    repository = data.get("repository") if isinstance(data, dict) else None
+    pull = repository.get("pullRequest") if isinstance(repository, dict) else None
+    if not isinstance(pull, dict) or not isinstance(repository.get("autoMergeAllowed"), bool):
+        raise GitHubBusError(f"GitHub did not return merge requirements for PR #{number}")
+    base_ref = pull.get("baseRef") or {}
+    protection = base_ref.get("branchProtectionRule") or {}
+    contexts = list(protection.get("requiredStatusCheckContexts") or [])
+    rules = [
+        label for field, label in (
+            ("requiresConversationResolution", "conversation resolution"),
+            ("requiresCommitSignatures", "signed commits"),
+            ("requiresDeployments", "required deployments"),
+            ("lockBranch", "locked branch"),
+        ) if protection.get(field)
+    ]
+    for rule in (base_ref.get("rules") or {}).get("nodes") or []:
+        if rule.get("type") == "REQUIRED_STATUS_CHECKS":
+            contexts.extend(
+                item["context"] for item in (rule.get("parameters") or {}).get("requiredStatusChecks") or []
+            )
+        else:
+            rules.append(f"ruleset {rule.get('type')}")
+    return {
+        "auto_merge_allowed": repository["autoMergeAllowed"],
+        "head": pull.get("headRefOid"),
+        "base": pull.get("baseRefName"),
+        "merge_state": str(pull.get("mergeStateStatus") or "").upper(),
+        "review_decision": str(pull.get("reviewDecision") or "").upper(),
+        "contexts": sorted(set(contexts)),
+        "rules": rules,
+    }
+
+
+def _required_check_gap(context: str, observation: dict[str, Any]) -> tuple[str, str] | None:
+    """分支保護要求的檢查為何不算通過。None 代表看不出缺口。"""
+    checks = [
+        check for check in observation.get("statusCheckRollup") or []
+        if isinstance(check, dict) and context in (check.get("name"), check.get("context"))
+    ]
+    if not checks:
+        return "required_check_missing", f"Required check '{context}' has no result for this head."
+    latest = max(checks, key=lambda check: str(check.get("startedAt") or ""))
+    # commit status 只有 state，check run 分成 status 與 conclusion。
+    outcome = str(latest.get("conclusion") or latest.get("state") or "").upper()
+    if outcome in {"", "PENDING", "EXPECTED"}:
+        return "required_check_pending", f"Required check '{context}' has not completed."
+    if outcome not in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
+        return "required_check_failed", f"Required check '{context}' concluded {outcome}."
+    runs = {
+        run["id"]: run for run in observation.get("workflowRuns") or []
+        if isinstance(run, dict) and isinstance(run.get("id"), int) and _parse_iso(run.get("created_at"))
+    }
+    source = runs.get(action_run_id(latest))
+    if not source:
+        return None
+    order = lambda run: (_parse_iso(run["created_at"]), run["id"])  # noqa: E731
+    newest = max(
+        (run for run in runs.values()
+         if all(run.get(key) == source.get(key) for key in ("workflow_id", "event", "head_sha"))),
+        key=order,
+    )
+    if newest is source:
+        return None
+    if str(newest.get("status") or "").upper() != "COMPLETED":
+        return "required_check_pending", f"Newer run {newest['id']} may still report required check '{context}'."
+    # GitHub 不公開判定細節。這是由執行順序和 BLOCKED 推得的原因。
+    return (
+        "required_check_superseded",
+        f"Required check '{context}' succeeded in run {source['id']}, but newer run {newest['id']} "
+        f"({newest.get('display_title') or newest.get('name')}, {newest.get('conclusion')}) of the same workflow "
+        "reported no such check, which likely hides the earlier success from branch protection. "
+        "A fresh full-CI run on this head is needed.",
+    )
+
+
+def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]) -> dict[str, Any]:
+    """判斷現在送出原生合併是否會被接受，並指出第一個未滿足的條件。只讀取，不送出。"""
+    state = str(observation.get("mergeStateStatus") or "").upper()
+
+    def result(reason: str, detail: str, *, ready: bool = False, allowed: bool | None = None) -> dict[str, Any]:
+        return {"ready": ready, "reason": reason, "detail": trim_text(detail, 600),
+                "merge_state": state, "auto_merge_allowed": allowed}
+
+    if observation.get("isDraft"):
+        return result("draft", f"PR #{number} is still a draft.")
+    if state == "DIRTY":
+        return result("merge_conflict", f"PR #{number} has merge conflicts.")
+    if state in _DIRECT_MERGE_STATES:
+        return result("mergeable", f"PR #{number} is {state}.", ready=True)
+    if observation.get("mergeStateStatus") is None:
+        # 觀測沒有此欄時不自行推斷，由 gh 送出前的原生檢查決定。GitHub 回報 UNKNOWN 則須等待。
+        return result("merge_state_not_observed", f"Merge state of PR #{number} was not observed.", ready=True)
+    if state not in {"BLOCKED", "BEHIND"}:
+        return result("mergeability_unknown", f"GitHub reports merge state {state or 'empty'} for PR #{number}.")
+    try:
+        facts = _merge_facts(repo, number)
+    except GitHubBusError as exc:
+        return result("merge_requirements_lookup_failed", f"Cannot read merge requirements: {exc}")
+    if (facts["head"], facts["base"], facts["merge_state"]) != (
+        observation.get("headRefOid"), observation.get("baseRefName"), state
+    ):
+        return result("observation_changed", f"PR #{number} changed while its merge requirements were read.")
+
+    gap = next(filter(None, (_required_check_gap(name, observation) for name in facts["contexts"])), None)
+    if gap:
+        reason, detail = gap
+    elif facts["review_decision"] in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}:
+        reason, detail = "review_required", f"GitHub review decision is {facts['review_decision']}."
+    elif state == "BEHIND":
+        reason, detail = "branch_behind", f"PR #{number} must be up to date with its base branch."
+    elif facts["rules"]:
+        reason, detail = "branch_protection", f"Unmet rule is not reported. Enabled: {', '.join(facts['rules'])}."
+    else:
+        reason, detail = "blocked_unknown", f"PR #{number} is BLOCKED but no unmet requirement was found."
+    allowed = facts["auto_merge_allowed"]
+    if not allowed:
+        detail += " Repository does not allow auto-merge, so nothing is submitted until this clears."
+    return result(reason, detail, ready=allowed, allowed=allowed)
+
+
+def _integration_tip(config: dict[str, Any], integration_ref: str = "origin/dev") -> str:
+    """合併前檢查所用的目標版本。PR 的 baseRefOid 不隨目標分支前進，不能代替。"""
+    try:
+        return _git(config_path(config, "status_file").parent, "rev-parse", integration_ref).stdout.strip()
+    except (KeyError, OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _merge_fingerprint(repo: str, number: int, base_sha: str, observation: dict[str, Any]) -> str:
+    """影響合併結果的觀測。相同就代表再送一次也不會有新結果。"""
+    checks = sorted(
+        json.dumps([check.get(key) for key in (
+            "workflowName", "name", "context", "status", "conclusion", "state", "startedAt", "detailsUrl",
+        )])
+        for check in observation.get("statusCheckRollup") or [] if isinstance(check, dict)
+    )
+    fields = [observation.get(key) for key in (
+        "headRefOid", "baseRefName", "mergeStateStatus", "isDraft", "reviewDecision",
+    )]
+    return hashlib.sha256(json.dumps([repo, number, base_sha, fields, checks]).encode()).hexdigest()
+
+
+def _defer_auto_merge(
+    config: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], number: int,
+    reason: str, detail: str, *, message: str = "", **extra: Any,
+) -> None:
+    """同一候選的相同原因只記一次。"""
+    key = [str(task.get("candidate_sha") or ""), reason, detail]
+    if entry.get("auto_merge_deferred_key") == key:
+        return
+    entry["auto_merge_deferred_key"] = key
+    write_activity_log(
+        config,
+        {
+            "type": "candidate_auto_merge_deferred",
+            "task_id": task.get("id"),
+            "candidate_sha": key[0],
+            "reason": reason,
+            "message": trim_text(message or detail, 600),
+            "github_pr": number,
+            **extra,
+        },
+    )
+
+
 def request_candidate_auto_merge(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -3442,20 +3668,10 @@ def request_candidate_auto_merge(
         if not number:
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
-        if entry.get("auto_merge_candidate_sha") == candidate_sha:
-            continue
         try:
             observation = candidate_pr_observation(repo, number)
         except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": trim_text(f"Cannot verify PR head: {exc}", 600),
-                    "github_pr": number,
-                },
-            )
+            _defer_auto_merge(config, entry, task, number, "pr_lookup_failed", f"Cannot verify PR head: {exc}")
             continue
         if str(observation.get("headRefOid") or "") != candidate_sha:
             changed = observe_candidate_drift(config, entry, task, repo, number, observation) or changed
@@ -3463,20 +3679,16 @@ def request_candidate_auto_merge(
                 "candidate_sha": candidate_sha, "head_sha": observation.get("headRefOid"), "pr": number
             }:
                 continue
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": (
-                        f"PR #{number} head no longer matches reviewed candidate "
-                        f"{candidate_sha[:12]}; awaiting a fresh handoff."
-                    ),
-                    "github_pr": number,
-                },
+            _defer_auto_merge(
+                config, entry, task, number, "head_sha_mismatch",
+                f"PR #{number} head no longer matches reviewed candidate "
+                f"{candidate_sha[:12]}; awaiting a fresh handoff.",
             )
             continue
         changed = entry.pop("owner_verification", None) is not None or changed
+        if str(observation.get("state") or "").upper() == "MERGED":
+            # 合併結果由下一輪 reconcile_candidate_lifecycle 查回並寫入看板。
+            continue
         if full_ci_gate_settings(config)["enabled"]:
             gate = evaluate_full_ci_gate(
                 config,
@@ -3499,46 +3711,48 @@ def request_candidate_auto_merge(
                 sync_trigger=True,
             )
             if not gate["satisfied"]:
-                defer_key = (candidate_sha, gate["reason"], gate["detail"])
-                if entry.get("auto_merge_deferred_key") != list(defer_key):
-                    entry["auto_merge_deferred_key"] = list(defer_key)
-                    write_activity_log(
-                        config,
-                        {
-                            "type": "candidate_auto_merge_deferred",
-                            "task_id": task.get("id"),
-                            "candidate_sha": candidate_sha,
-                            "reason": gate["reason"],
-                            "message": trim_text(f"Full-CI gate blocked auto-merge: {gate['detail']}", 600),
-                            "github_pr": number,
-                            "full_ci_gate": gate,
-                        },
-                    )
+                _defer_auto_merge(
+                    config, entry, task, number, gate["reason"], gate["detail"],
+                    message=f"Full-CI gate blocked auto-merge: {gate['detail']}", full_ci_gate=gate,
+                )
                 continue
-            entry.pop("auto_merge_deferred_key", None)
         else:
             expected_base = str(default_branch(config) or "").strip()
             base_ref = str(observation.get("baseRefName") or "").strip()
             if not expected_base or base_ref != expected_base:
-                defer_key = (candidate_sha, "base_branch_mismatch", base_ref)
-                if entry.get("auto_merge_deferred_key") != list(defer_key):
-                    entry["auto_merge_deferred_key"] = list(defer_key)
-                    write_activity_log(
-                        config,
-                        {
-                            "type": "candidate_auto_merge_deferred",
-                            "task_id": task.get("id"),
-                            "candidate_sha": candidate_sha,
-                            "reason": "base_branch_mismatch",
-                            "message": (
-                                f"PR #{number} base branch '{base_ref or '-'}' does not match "
-                                f"required base '{expected_base or '-'}'."
-                            ),
-                            "github_pr": number,
-                        },
-                    )
+                _defer_auto_merge(
+                    config, entry, task, number, "base_branch_mismatch",
+                    f"PR #{number} base branch '{base_ref or '-'}' does not match "
+                    f"required base '{expected_base or '-'}'.",
+                )
                 continue
-            entry.pop("auto_merge_deferred_key", None)
+        if observation.get("autoMergeRequest"):
+            _defer_auto_merge(
+                config, entry, task, number, "auto_merge_queued",
+                f"GitHub holds the auto-merge request for PR #{number}; waiting for its merge result.",
+            )
+            continue
+        readiness = evaluate_merge_readiness(repo, number, observation)
+        entry["merge_readiness"] = readiness
+        previous = entry.get("auto_merge_attempt") or {}
+        if not readiness["ready"]:
+            # 合併狀態離開過送出時的狀態，之後恢復即為新條件，可重新查核再送。
+            if previous.get("outcome") in {"refused", "unknown"} and previous["merge_state"] != readiness["merge_state"]:
+                entry.pop("auto_merge_attempt")
+            _defer_auto_merge(config, entry, task, number, readiness["reason"], readiness["detail"])
+            continue
+        fingerprint = _merge_fingerprint(repo, number, _integration_tip(config), observation)
+        repeated = previous.get("fingerprint") == fingerprint
+        if repeated and previous["outcome"] == "accepted":
+            _defer_auto_merge(
+                config, entry, task, number, "merge_unconfirmed",
+                f"GitHub accepted the merge request for PR #{number} but the PR is still open.",
+            )
+            continue
+        if repeated and (
+            previous["outcome"] == "refused" or previous["attempts"] >= _MAX_UNKNOWN_MERGE_RECEIPTS
+        ):
+            continue
         # Everything above establishes that the candidate was green on its own
         # head. This asks the question those gates cannot: is it still green on
         # top of the dev it is about to land on?
@@ -3557,19 +3771,31 @@ def request_candidate_auto_merge(
                 )
             continue
         entry.pop("premerge_blocked_sha", None)
+        entry.pop("auto_merge_candidate_sha", None)
+        entry.pop("auto_merge_deferred_key", None)
+        attempt = {
+            "candidate_sha": candidate_sha,
+            "fingerprint": fingerprint,
+            "merge_state": readiness["merge_state"],
+            "attempts": previous["attempts"] + 1 if repeated else 1,
+            "attempted_at": utc_now(),
+        }
         try:
             run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash", "--match-head-commit", candidate_sha])
         except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": trim_text(str(exc), 600),
-                    "github_pr": number,
-                },
+            reason = _merge_refusal_reason(str(exc))
+            entry["auto_merge_attempt"] = {
+                **attempt,
+                "outcome": "refused" if reason else "unknown",
+                "reason": reason or "merge_receipt_unknown",
+                "detail": trim_text(str(exc), 600),
+            }
+            _defer_auto_merge(
+                config, entry, task, number, reason or "merge_receipt_unknown", str(exc),
+                attempts=attempt["attempts"],
             )
             continue
+        entry["auto_merge_attempt"] = {**attempt, "outcome": "accepted"}
         entry["auto_merge_candidate_sha"] = candidate_sha
         merge_log: dict[str, Any] = {
             "type": "candidate_auto_merge_requested",
