@@ -1,10 +1,13 @@
 from dataclasses import replace
-from unittest.mock import Mock
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, call
+from uuid import uuid4
 
 import pytest
 
+from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import AuthorizationError
-from services.organization import context
+from services.organization import context, support
 from services.organization.effective_scope import (
     Principal, Resource, ResourceKind, Scope, effective_scope, resolve_resource,
 )
@@ -107,3 +110,73 @@ def test_recover_members_without_active_execution_grant(monkeypatch):
     with pytest.raises(PermissionError):
         context.recover_expired(context.ExecutionContext(None, A, "MANAGER"))
     assert taken == ["downgraded", "expired", "revoked"]
+
+
+@pytest.fixture
+def support_approval(monkeypatch):
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    expires = now + timedelta(hours=1)
+    ctx = Mock(spec=context.ExecutionContext, tenant=str(uuid4()), actor=str(uuid4()))
+    ctx.conn.execute.return_value.fetchone.side_effect = [(now,), (1,)]
+    target = dict(tenant_id=ctx.tenant, id=str(uuid4()))
+    item = dict(item_id="inspect", operation="support.inspect", purpose="CONNECTION_DIAGNOSTICS",
+                channel="SUPPORT", account="support_test", resource_ref=target,
+                resource_revision=1, expires_at=expires.isoformat())
+    payload = dict(schema_version="1.0", canonicalization_version="travel-canonical-json-v1",
+                   tenant_id=ctx.tenant, purpose=item["purpose"], data_purpose=item["purpose"],
+                   target_type="SOURCE_ACCOUNT", target_id=target, target_revision=1,
+                   work_id=dict(tenant_id=ctx.tenant, id=str(uuid4())), work_revision=1, owner_revision=0,
+                   root_business_key="support:" + str(uuid4()), operation=item["operation"],
+                   service_or_policy_version="support-v1", expires_at=item["expires_at"],
+                   manifest_items=[item], customer_impact="僅連線診斷", required_consent_refs=[],
+                   approval_option_id="approve", subject=dict(actor_kind="EMPLOYEE", actor_id=str(uuid4())))
+    record = dict(tenant_id=ctx.tenant, id=str(uuid4()), decision_id=str(uuid4()), reviewed_revision=1,
+                  approved_by=dict(actor_kind="EMPLOYEE", actor_id=ctx.actor), verified_actor_ref="identity:1",
+                  approved_payload=payload, policy_version="support-v1", payload_hash=payload_hash(payload),
+                  canonicalization_version=payload["canonicalization_version"], scope_manifest=[item],
+                  approved_at=now, expires_at=expires, confirmation_evidence=None, created_at=now)
+    approvals = Mock(spec=support.approvals)
+    monkeypatch.setattr(support, "approvals", approvals)
+    approvals.approval_is_effective.return_value = True
+    approvals.get_approval_record.return_value = record
+    approvals.get_decision_request.return_value = dict(
+        id=record["decision_id"], revision=1, decision_type="SUPPORT_ACCESS", status="APPROVED",
+        display_payload=payload, payload_hash=record["payload_hash"], selected_option_id="approve", expires_at=expires)
+    return ctx, approvals, record
+
+
+@pytest.mark.parametrize("missing,reason", [
+    pytest.param("approval", "支援批准失效", id="missing-approval"),
+    pytest.param("decision", "批准內容不符", id="missing-decision"),
+])
+def test_missing_support_approval_or_decision_never_issues_ticket(support_approval, missing, reason):
+    ctx, approvals, record = support_approval
+    args = dict(tenant_id=ctx.tenant, approval_id=record["id"])
+    expected = [
+        call.approval_is_effective(ctx.conn, **args, now=record["approved_at"].isoformat()),
+        call.get_approval_record(ctx.conn, **args),
+    ]
+    if missing == "approval":
+        approvals.get_approval_record.return_value = None
+    else:
+        approvals.get_decision_request.return_value = None
+        expected.append(call.get_decision_request(ctx.conn, tenant_id=ctx.tenant, decision_id=record["decision_id"]))
+
+    with pytest.raises(PermissionError, match=reason):
+        support.authorize_support(ctx, record["id"])
+    ctx.require.assert_called_once_with("MANAGER")
+    assert approvals.mock_calls == expected
+    ctx.conn.execute.assert_called_once_with("SELECT clock_timestamp()")
+    ctx.audit.assert_not_called()
+
+
+def test_complete_support_approval_issues_ticket_and_audits(support_approval):
+    ctx, _, record = support_approval
+    support.authorize_support(ctx, record["id"])
+    payload = record["approved_payload"]
+    actor, account = payload["subject"]["actor_id"], payload["target_id"]["id"]
+    statement, params = ctx.conn.execute.call_args.args
+    assert statement.startswith("INSERT INTO support_ticket ")
+    assert params == (ctx.tenant, record["id"], actor, "support_test", account, record["expires_at"])
+    ctx.audit.assert_called_once_with("AUTHORIZE", record["id"], account=account, actor=actor,
+                                      expires=payload["expires_at"])
