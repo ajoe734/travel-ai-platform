@@ -2659,6 +2659,72 @@ def test_source_applicability_autoload_and_shared_late_source_merge():
     assert tx_final["operations"]["payment.capture"]["state"] == "ACTIVE_SIMULATION"
 
 
+def test_document_reread_keeps_only_current_tenant_channel_binding_and_respects_reassignment():
+    conn = _InMemoryConn()
+    shop = _FakeCtx("shop", conn=conn)
+    other = _FakeCtx("other", conn=conn)
+    api = Onboarding({})
+
+    def register(ctx, channel, revision, field):
+        conn.context_sources.append(dict(
+            tenant_id=ctx.tenant, channel=channel, source_id="guide", source_revision=f"v{revision}",
+            revision=revision, observed_at=NOW, predicate=field,
+        ))
+
+    for ctx, channel in ((shop, "LINE"), (other, "LINE"), (shop, "WEB")):
+        api.change(ctx, channel, 0, "START", services=["dive", "kayak"], sources=[])
+    register(shop, "LINE", 1, "equipment")
+    api.change(shop, "LINE", 1, "SOURCE", source={"ref": "guide", "vertical": "dive"})
+    register(shop, "LINE", 2, "safety_briefing")
+    api.change(shop, "LINE", 2, "SOURCE", source="guide")
+    view = api.resume(shop, "LINE")
+    source, = view["sources"]
+    assert (source["version"], source["vertical"]) == ("v2", "dive")
+    assert "safety_briefing" in view["verticals"]["dive"]["document_fields"]
+    assert view["verticals"]["kayak"]["document_fields"] == []
+
+    # 商家明確改綁後，後續僅傳參照的更新沿用新業態。
+    api.change(shop, "LINE", 3, "SOURCE", source={"ref": "guide", "vertical": "kayak"})
+    register(shop, "LINE", 3, "paddle_length")
+    api.change(shop, "LINE", 4, "SOURCE", source={"ref": "guide", "version": "forged"})
+    view = api.resume(shop, "LINE")
+    source, = view["sources"]
+    assert (source["version"], source["vertical"]) == ("v3", "kayak")
+    assert "paddle_length" in view["verticals"]["kayak"]["document_fields"]
+    assert "paddle_length" not in view["verticals"]["dive"]["document_fields"]
+
+    # 其他渠道或據點的同名文件沒有本渠道的指定，仍為共用。
+    for ctx, channel in ((other, "LINE"), (shop, "WEB")):
+        register(ctx, channel, 1, "shared_intro")
+        api.change(ctx, channel, 1, "SOURCE", source="guide")
+        view = api.resume(ctx, channel)
+        assert view["sources"][0]["vertical"] is None
+        assert all("shared_intro" in draft["document_fields"] for draft in view["verticals"].values())
+
+
+def test_registered_document_assignment_takes_precedence_on_reread():
+    ctx = _FakeCtx("shop")
+    doc = _src(Scope("shop", "shop"), "guide", fields=("equipment",))
+    api = Onboarding({}, source_resolver=lambda *_: (doc,))
+    api.change(ctx, "OTA", 0, "START", services=["dive", "kayak"],
+               sources=[{"ref": "guide", "vertical": "dive"}])
+    doc = replace(doc, version="v2", fields=("paddle_length",), vertical="kayak")
+    with pytest.raises(ValueError, match="來源業態與已登記設定不符"):
+        api.change(ctx, "OTA", 1, "SOURCE", source={"ref": "guide", "vertical": "dive"})
+    api.change(ctx, "OTA", 1, "SOURCE", source="guide")
+    view = api.resume(ctx, "OTA")
+    assert view["sources"][0]["vertical"] == "kayak"
+    assert view["verticals"]["dive"]["document_fields"] == ["equipment"]
+    assert view["verticals"]["kayak"]["document_fields"] == ["paddle_length"]
+
+    # 已登記為共用時，明確傳入 null 可解除先前的單一業態指定。
+    doc = replace(doc, version="v3", fields=("shared_intro",), vertical=None)
+    api.change(ctx, "OTA", 2, "SOURCE", source={"ref": "guide", "vertical": None})
+    view = api.resume(ctx, "OTA")
+    assert view["sources"][0]["vertical"] is None
+    assert all("shared_intro" in draft["document_fields"] for draft in view["verticals"].values())
+
+
 def test_cross_channel_start_merges_sources_into_existing_draft():
     """Codex R7-1 regression: 跨渠道 START 沿用既有 DRAFT 時須合併本渠道適用 READ/PARTIAL 來源。"""
     scope = Scope("shop", "shop")
