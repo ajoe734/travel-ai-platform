@@ -310,18 +310,11 @@ class PostgresWorkbenchRepository:
             return _work_to_wire(row, tasks=tasks, evidence=evidence, escalations=escalations)
 
     def list_works(self, tenant_id: str) -> list[dict[str, Any]]:
-        from db.repository import execution_repository, work_repository
+        from db.repository import work_repository
 
+        # 清單先讓工作台判斷逐筆讀權。任務、證據與升級紀錄由獲准後的詳情讀取。
         with self.short_tx(tenant_id) as conn:
-            rows = work_repository.list_works(conn, tenant_id=tenant_id)
-            out = []
-            for row in rows:
-                wid = str(row["id"])
-                tasks = execution_repository.list_tasks_for_work(conn, tenant_id=tenant_id, work_id=wid)
-                evidence = work_repository.list_completion_evidence(conn, tenant_id=tenant_id, work_id=wid)
-                escalations = work_repository.list_escalations_for_work(conn, tenant_id=tenant_id, work_id=wid)
-                out.append(_work_to_wire(row, tasks=tasks, evidence=evidence, escalations=escalations))
-            return out
+            return [_work_to_wire(row) for row in work_repository.list_works(conn, tenant_id=tenant_id)]
 
     def _store_role(self, conn, tenant_id: str, actor: dict[str, Any]) -> str | None:
         if (not self._actor_id or actor.get("actor_kind") != "EMPLOYEE"

@@ -71,17 +71,17 @@ class Workspace:
                 or self.threads.authorize(conn, context, row["work_id"], "work.trace") is True)
 
     def visible(self, context, home, terms):
-        rows = None if terms else home(context.tenant_id)
         with self._session(context) as conn:
-            if rows is None:
-                # 搜尋先取權限判斷所需的工作識別與類型，通過後才查目標、原單及渠道。
-                candidates = conn.execute("""
-                    SELECT w.id::text,w.work_type FROM work w
-                    JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
-                    WHERE w.tenant_id=%s ORDER BY w.created_at,w.id""", (context.tenant_id,))
-                rows = ({"work_id": wid, "work_type": kind} for wid, kind in candidates)
+            if not terms:
+                return home(context.tenant_id, permitted=lambda row: self._permitted(conn, context, row))
+            # 搜尋先取權限判斷所需的工作識別與類型，通過後才查目標、原單及渠道。
+            candidates = conn.execute("""
+                SELECT w.id::text,w.work_type FROM work w
+                JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
+                WHERE w.tenant_id=%s ORDER BY w.created_at,w.id""", (context.tenant_id,))
+            rows = ({"work_id": wid, "work_type": kind} for wid, kind in candidates)
             allowed = [row for row in rows if self._permitted(conn, context, row)]
-            if not allowed or not terms:
+            if not allowed:
                 return allowed
             # 同案可以有多個訂位。唯有明確對應這份工作且同店同案的原訂單可以命中。
             scope = {"tenant": context.tenant_id, "ids": [r["work_id"] for r in allowed], "ref": terms.get("order_ref")}

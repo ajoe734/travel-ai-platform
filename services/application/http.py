@@ -420,8 +420,6 @@ class Application:
         if context.subject_kind == "PARTNER":
             rows = [{key: row[key] for key in ("work_id", "status", "objective") if key in row}
                     for row in home(context.tenant_id)]
-        elif self._journey:
-            rows = self._journey.overview(context)
         elif self._workspace:
             rows = self._workspace.visible(context, home, terms)
         else:
@@ -437,18 +435,12 @@ class Application:
         self._require(context, "workbench:read")
         if self._journey or self._threads:
             _require_work_id(work_id)
-        if self._journey:
-            view = self._journey(context, work_id, "trace", {}, "")
-            detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context)
-            if view["work_type"] == "SERVICE_REVISION":
-                return detail
-        elif self._threads:
-            detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context)
-            if detail.get("work_type") == "SERVICE_REVISION":
-                return detail
+        view = self._journey(context, work_id, "trace", {}, "") if self._journey else None
+        detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context)
+        if detail.get("work_type") == "SERVICE_REVISION" or (view is None and not self._threads):
+            return detail
+        if view is None:
             view = self._threads.work_trace(context, work_id)
-        else:
-            return self._workbench.get_work_status(context.tenant_id, work_id, context=context)
         controls = {name: detail[name] for name in
                     ("publication_tasks", "available_actions", "stop_requested", "reconcile")}
         return dict(view, status=view["work_status"], **controls)
@@ -509,7 +501,10 @@ class Application:
             return 200, {"status": "ok"}
         context = self._context(environ)
         scope["tenant_id"] = context.tenant_id
-        query = self._query(environ, unique=parts[:2] in {("v1", "metrics"), ("v1", "support"), ("v1", "search")})
+        query = self._query(environ, unique=parts[:2] in {
+            ("v1", "metrics"), ("v1", "support"), ("v1", "search"), ("v1", "works"),
+            ("v1", "links"), ("v1", "workbench"),
+        })
         try:
             if method in ("GET", "POST") and parts == ("v1", "context"):
                 return self._workspace_context(environ, context, method, query)
@@ -619,6 +614,8 @@ class Application:
             return 200, {key: value for key, value in projection.items() if key in {"status", "customer_message", "order_ref", "next_step", "updated_at"}}
         if method == "GET" and len(parts) == 4 and parts[:3] == ("v1", "links", "work"):
             self._require(context, "workbench:read", subject=_MERCHANT)
+            if set(query) - {"source", "expires_at"} or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                raise InvalidApplicationRequest("工作連結只接受來源與期限")
             if "expires_at" in query and _parse_timestamp(self._timestamp(query["expires_at"], "expires_at")) <= _parse_timestamp(self._clock()):
                 raise _HttpError(401, "SESSION_INVALID", "深連結已過期")
             return 200, {"work": self._work(context, parts[3]), "source": query.get("source", "direct")}

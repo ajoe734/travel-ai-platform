@@ -140,6 +140,45 @@ def test_search_rejects_broadening_unknown_or_duplicate_filters(workspace, query
 def test_work_lists_do_not_silently_discard_search_conditions(workspace):
     for path in ("/v1/works", "/v1/workbench/home"):
         assert call(workspace.app, "GET", path + "?order_ref=Brief-1")[0] == 400
+        assert call(workspace.app, "GET", path + "?limit=1&limit=2")[0] == 400
+
+
+def test_offline_journey_does_not_bypass_the_workspace_search(workspace):
+    from services.application.journey import Journey
+
+    workspace.app._journey = Journey(workspace.config["repository"], {"store": TENANT})
+    status, page, _ = call(workspace.app, "GET", "/v1/search?order_ref=missing")
+    assert status == 200 and page["items"] == []
+    status, page, _ = call(workspace.app, "GET", "/v1/search?order_ref=Brief-1&channel=WEB&date=2026-12-31")
+    assert status == 200 and [item["work_id"] for item in page["items"]] == [WORK]
+    workspace.allowed = False
+    assert call(workspace.app, "GET", "/v1/works")[1]["items"] == []
+
+
+def test_list_checks_access_before_projecting_a_restricted_work(workspace, monkeypatch):
+    workspace.work["status"] = "RUNNING"
+    workspace.allowed = False
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("不應向無權讀取的工作查詢詳情")
+
+    monkeypatch.setattr(workspace.app._workbench, "get_work_status", unexpected)
+    assert call(workspace.app, "GET", "/v1/works")[1]["items"] == []
+
+
+@pytest.mark.parametrize("query", ["source=notification&source=thread",
+                                   "expires_at=2020-01-01T00:00:00Z&expires_at=2099-01-01T00:00:00Z",
+                                   "work_id=other"])
+def test_link_does_not_silently_replace_scope_or_expiry(query):
+    from tests.full_v1.application.test_http_entrypoint import app, proposal
+
+    target = app()
+    status, work, _ = call(target, "POST", "/v1/workbench/works", body=proposal())
+    assert status == 201
+    path = f"/v1/links/work/{work['id']}"
+    status, problem, _ = call(target, "GET", path + "?" + query)
+    assert status == 400 and problem["code"] == "INVALID_REQUEST" and "work" not in problem
+    assert call(target, "GET", path + "?source=notification")[1]["work"]["work_id"] == work["id"]
 
 
 @pytest.fixture

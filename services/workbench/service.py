@@ -946,9 +946,11 @@ class WorkbenchService:
             "escalations": work.get("escalations", []),
         }
 
-    def get_home_view(self, tenant_id: str) -> list[dict]:
+    def get_home_view(self, tenant_id: str, *, permitted: Callable[[dict], bool] | None = None) -> list[dict]:
         items = []
         for work in self._repo.list_works(tenant_id):
+            if permitted and not permitted({"work_id": work["id"], "work_type": work["work_type"]}):
+                continue
             entry = self._work_summary(tenant_id, work)
             if work["status"] == "WAITING_INPUT":
                 if work["work_type"] == "SERVICE_REVISION":
@@ -964,7 +966,7 @@ class WorkbenchService:
     def _require_work(self, tenant_id: str, work_id: str) -> dict:
         work = self._repo.get_work(tenant_id, work_id)
         if work is None:
-            raise WorkNotFoundError(f"no work {work_id} for this tenant")
+            raise WorkNotFoundError("查無工作")
         return work
 
     def _validate_bounds(self, fields: dict) -> None:

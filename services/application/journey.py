@@ -188,17 +188,6 @@ class Journey:
     def __init__(self, repository, store):
         self.repository, self.store = repository, store
 
-    def overview(self, context):
-        # 合作渠道僅能讀取工作識別與狀態，不能從列表取得商家決策或內部證據。
-        items = []
-        for work in self.repository.list_works(context.tenant_id):
-            item = dict(work_id=work["id"], status=work["status"])
-            if context.subject_kind == "MERCHANT_USER":
-                item.update(objective=work["objective"], work_type=work["work_type"],
-                            case_id=work["case_id"]["id"])
-            items.append(item)
-        return items
-
     def __call__(self, context, work_id, action, body, key):
         tenant, actor = context.tenant_id, context.actor["actor_id"]
         if tenant != self.store["store"]:
