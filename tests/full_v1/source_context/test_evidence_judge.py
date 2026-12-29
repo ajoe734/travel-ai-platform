@@ -230,6 +230,25 @@ def test_unnamed_subject_needs_separate_support(passage, asked, support, expecte
     assert names == STEPS[:4 if asked_again else 3]
 
 
+@pytest.mark.parametrize("question,passage,asked,mention", [
+    ("客房的無線網路密碼是什麼？", "客房網路使用說明\n密碼為房號加上訂房人姓氏拼音的前兩碼。",
+     "無線網路密碼", "客房網路"),
+    ("What is included in the full-day vineyard tour?",
+     "Vineyard Tour - Full Day\nThe full-day tour includes transport, tastings at three vineyards and a two-course lunch.",
+     "full-day vineyard tour", "Vineyard Tour - Full Day"),
+])
+def test_support_extracts_passage_subject_before_question(question, passage, asked, mention):
+    fact = passage.splitlines()[1]
+    for copied, expected in ((asked, EvidenceVerdict("NO_ANSWER")), (mention, EvidenceVerdict("FOUND", (1,), (fact,)))):
+        client, sent = judge_client(steps(
+            verdict("FOUND", 1), judge_reviews([(fact, "Yes")], "FOUND", [1]),
+            dict(SUBJECT, asked=asked), dict(SUPPORT, target=asked, mention=copied)))
+        evidence = dict(citations=[dict(chunk=passage)])
+        assert complete(EvidenceJudge(client, "synthetic", 5.0), question, evidence) == expected
+        schema = sent[3]["text"]["format"]["schema"]
+        assert list(schema["properties"])[:2] == ["mention", "target"]
+
+
 def test_support_reply_must_follow_its_schema():
     for output in (dict(SUPPORT, relation="YES"), dict(SUPPORT, tool="booking.propose"), dict(relation="SAME")):
         client, sent = judge_client(steps(verdict("FOUND", 2), judge_reviews([("", ""), FACT], "FOUND", [2]),
