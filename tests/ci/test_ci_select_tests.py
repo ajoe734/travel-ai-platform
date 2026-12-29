@@ -1508,6 +1508,33 @@ def test_quick_run_fails_on_everything_the_full_run_fails_on(repo, monkeypatch, 
     assert quick.returncode == complete.returncode == 1 and failed(quick) == failed(complete), quick.stdout + quick.stderr
 
 
+@pytest.mark.parametrize("failure", [None, "left", "right"])
+def test_parallel_selection_waits_for_both_groups_and_propagates_failure(repo, failure):
+    # 以兩個真實 pytest 程序寫入各自的收據，任一組失敗都不能漏跑另一組。
+    for side in ("left", "right"):
+        repo.write(f"tests/test_{side}.py", (
+            "from pathlib import Path\nimport os\n"
+            "def test_record():\n"
+            "    with Path(__file__).with_suffix('.ran').open('x') as receipt:\n"
+            "        receipt.write(str(os.getpid()))\n"
+            + ("    raise AssertionError('group failed')\n" if side == failure else "")))
+    repo.commit()
+    result = run_cli(repo, "--parallel-selected", "--run", "-q")
+    assert result.returncode == int(failure is not None), result.stdout + result.stderr
+    pids = {(repo.root / f"tests/test_{side}.ran").read_text() for side in ("left", "right")}
+    assert len(pids) == 2
+
+
+def test_parallel_selected_keeps_unknown_scope_in_one_full_run(repo):
+    repo.edit("services/unused.py")
+    result = run_cli(repo, "--parallel-selected", "--run", "--collect-only", "-q")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"mode": "full"' in result.stderr
+    assert result.stdout.count("tests collected") == 1
+    assert {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line} == {
+        path for path in FILES if ci.is_test(path)}
+
+
 def test_run_falls_back_to_the_full_command(repo):
     repo.edit("services/unused.py")
     result = run_cli(repo, "--run", "--collect-only", "-q")
