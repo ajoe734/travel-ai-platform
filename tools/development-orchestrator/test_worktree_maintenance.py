@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Iterable
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +25,50 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         check=True,
     )
+
+
+@contextlib.contextmanager
+def _isolated_proc_dir(
+    base: Path,
+    *,
+    name: str = "iso-proc",
+    include_self: bool = True,
+    live_pids: Iterable[int] = (),
+    unreadable_pids: Iterable[int] = (),
+):
+    """Build a synthetic /proc tree so tests never depend on unrelated host PIDs."""
+    proc_dir = base / name
+    net_dir = proc_dir / "net"
+    net_dir.mkdir(parents=True, exist_ok=True)
+    (net_dir / "unix").write_text(
+        "Num RefCount Protocol Flags Type St Inode Path\n",
+        encoding="utf-8",
+    )
+    unreadable_set = {int(pid) for pid in unreadable_pids}
+    locked_dirs: list[Path] = []
+    try:
+        own_pid = os.getpid()
+        if include_self and own_pid not in unreadable_set:
+            self_link = proc_dir / str(own_pid)
+            if not os.path.lexists(self_link):
+                self_link.symlink_to("/proc/self")
+        for raw_pid in live_pids:
+            pid = int(raw_pid)
+            if pid in unreadable_set:
+                continue
+            pid_link = proc_dir / str(pid)
+            if not os.path.lexists(pid_link):
+                pid_link.symlink_to(f"/proc/{pid}")
+        for pid in sorted(unreadable_set):
+            pid_dir = proc_dir / str(pid)
+            (pid_dir / "fd").mkdir(parents=True, exist_ok=True)
+            pid_dir.chmod(0o000)
+            locked_dirs.append(pid_dir)
+        yield proc_dir
+    finally:
+        for pid_dir in locked_dirs:
+            if pid_dir.exists():
+                pid_dir.chmod(0o700)
 
 
 class DiskGuardTests(unittest.TestCase):
@@ -74,26 +121,35 @@ class DiskGuardTests(unittest.TestCase):
             for path in (clean, dirty, active):
                 os.utime(path, (old, old))
 
-            result = supervisor.prune_stale_worker_worktrees(
-                self._repo_config(root),
-                {
-                    "workers": {
-                        "active-run": {
-                            "status": "running",
-                            "workspace_root": str(active),
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = supervisor.prune_stale_worker_worktrees(
+                    self._repo_config(root),
+                    {
+                        "workers": {
+                            "active-run": {
+                                "status": "running",
+                                "workspace_root": str(active),
+                            }
                         }
-                    }
-                },
-                {
-                    "worktree_retention_days": 3,
-                    "max_worktrees_removed_per_tick": 20,
-                    "remove_dirty_worktrees": False,
-                    "archive_dirty_worktrees": False,
-                    "force_remove_dirty_worktrees_after_archive": False,
-                },
-            )
+                    },
+                    {
+                        "worktree_retention_days": 3,
+                        "max_worktrees_removed_per_tick": 20,
+                        "remove_dirty_worktrees": False,
+                        "archive_dirty_worktrees": False,
+                        "force_remove_dirty_worktrees_after_archive": False,
+                    },
+                    proc=iso_proc,
+                )
 
             self.assertEqual(result["removed"], 1)
+            self.assertEqual(result["failed"], 1, result)
+            self.assertEqual(len(result["errors"]), 1, result)
+            self.assertIn(
+                "dirty worktree preserved because force removal is disabled",
+                result["errors"][0],
+                result,
+            )
             self.assertFalse(clean.exists())
             self.assertTrue(dirty.exists())
             self.assertTrue(active.exists())
@@ -112,18 +168,21 @@ class DiskGuardTests(unittest.TestCase):
             old = time.time() - 4 * 86400
             os.utime(dirty, (old, old))
 
-            result = supervisor.prune_stale_worker_worktrees(
-                self._repo_config(root),
-                {"workers": {}},
-                {
-                    "worktree_retention_days": 3,
-                    "max_worktrees_removed_per_tick": 20,
-                    "archive_root": str(archive_root),
-                },
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = supervisor.prune_stale_worker_worktrees(
+                    self._repo_config(root),
+                    {"workers": {}},
+                    {
+                        "worktree_retention_days": 3,
+                        "max_worktrees_removed_per_tick": 20,
+                        "archive_root": str(archive_root),
+                    },
+                    proc=iso_proc,
+                )
 
             self.assertEqual(result["removed"], 1)
             self.assertEqual(result["archived"], 1)
+            self.assertEqual(result["errors"], [], result)
             self.assertFalse(dirty.exists())
             bundles = sorted(archive_root.iterdir())
             self.assertEqual(len(bundles), 1)
@@ -144,25 +203,28 @@ class DiskGuardTests(unittest.TestCase):
             _git(root, "worktree", "add", "-b", "codex/running", str(running), "dev")
             (completed / "scratch.txt").write_text("left behind\n", encoding="utf-8")
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root),
-                {
-                    "workers": {
-                        "completed-run": {
-                            "status": "completed",
-                            "workspace_root": str(completed),
-                        },
-                        "running-run": {
-                            "status": "running",
-                            "workspace_root": str(running),
-                        },
-                    }
-                },
-                {"archive_root": str(archive_root)},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root),
+                    {
+                        "workers": {
+                            "completed-run": {
+                                "status": "completed",
+                                "workspace_root": str(completed),
+                            },
+                            "running-run": {
+                                "status": "running",
+                                "workspace_root": str(running),
+                            },
+                        }
+                    },
+                    {"archive_root": str(archive_root)},
+                    proc=iso_proc,
+                )
 
             self.assertEqual(result["removed"], 1)
             self.assertEqual(result["archived"], 1)
+            self.assertEqual(result["errors"], [], result)
             self.assertFalse(completed.exists())
             self.assertTrue(running.exists())
 
@@ -187,16 +249,20 @@ class DiskGuardTests(unittest.TestCase):
             _git(root, "worktree", "lock", "--reason", "initializing", str(locked))
             (locked / "scratch.txt").write_text("unfinished\n", encoding="utf-8")
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root),
-                {"workers": {}},
-                {"archive_root": str(archive_root)},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root),
+                    {"workers": {}},
+                    {"archive_root": str(archive_root)},
+                    proc=iso_proc,
+                )
 
             self.assertEqual(result["removed"], 0)
             self.assertEqual(result["archived"], 0)
             self.assertEqual(result["skipped"], 1)
             self.assertEqual(result["unlocked"], 0)
+            self.assertEqual(result["failed"], 0, result)
+            self.assertEqual(result["errors"], [], result)
             self.assertTrue(locked.exists())
             self.assertFalse(archive_root.exists())
             self.assertIn("initializing", " ".join(result["warnings"]))
@@ -220,14 +286,17 @@ class DiskGuardTests(unittest.TestCase):
             _git(root, "worktree", "lock", "--reason", "initializing", str(stranded))
             self._age_the_lock(root, stranded, seconds=48 * 3600)
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root),
-                {"workers": {}},
-                {"archive_root": str(archive_root)},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root),
+                    {"workers": {}},
+                    {"archive_root": str(archive_root)},
+                    proc=iso_proc,
+                )
 
             self.assertEqual(result["unlocked"], 1)
             self.assertEqual(result["removed"], 1)
+            self.assertEqual(result["errors"], [], result)
             self.assertFalse(stranded.exists())
             self.assertIn("dead initializing lock", " ".join(result["warnings"]))
 
@@ -243,16 +312,107 @@ class DiskGuardTests(unittest.TestCase):
             _git(root, "worktree", "lock", "--reason", "keeping for postmortem", str(held))
             self._age_the_lock(root, held, seconds=90 * 24 * 3600)
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root),
-                {"workers": {}},
-                {"archive_root": str(archive_root)},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root),
+                    {"workers": {}},
+                    {"archive_root": str(archive_root)},
+                    proc=iso_proc,
+                )
 
             self.assertEqual(result["unlocked"], 0)
             self.assertEqual(result["removed"], 0)
             self.assertEqual(result["skipped"], 1)
+            self.assertEqual(result["failed"], 0, result)
+            self.assertEqual(result["errors"], [], result)
             self.assertTrue(held.exists())
+
+    def test_prune_and_release_preserve_worktree_on_unreadable_proc_and_live_child(self) -> None:
+        for entry_point in ("prune_stale", "release_inactive"):
+            with self.subTest(entry_point=entry_point):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    base = Path(tmpdir).resolve()
+                    root = base / "repo"
+                    archive_root = base / "archive"
+                    root.mkdir()
+                    self._init_repo(root)
+                    wt = root / ".artifacts/worktrees/auto/codex-proc-guard"
+                    _git(root, "worktree", "add", "--detach", str(wt), "dev")
+                    only_copy = wt / "only-copy.txt"
+                    only_copy.write_text("must remain protected\n", encoding="utf-8")
+                    old = time.time() - 4 * 86400
+                    os.utime(wt, (old, old))
+                    config = self._repo_config(root)
+                    settings = {"archive_root": str(archive_root)}
+
+                    def run_entry(proc_dir: Path) -> dict:
+                        if entry_point == "prune_stale":
+                            return worktree_maintenance.prune_stale_worker_worktrees(
+                                config, {"workers": {}}, settings, proc=proc_dir
+                            )
+                        return worktree_maintenance.release_inactive_worker_worktrees(
+                            config, {"workers": {}}, settings, proc=proc_dir
+                        )
+
+                    # 1. Unreadable unrelated process must fail closed and preserve wt.
+                    unrelated = subprocess.Popen(
+                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                        cwd=str(base),
+                        stdin=subprocess.PIPE,
+                    )
+                    try:
+                        with _isolated_proc_dir(
+                            base,
+                            name="iso-proc-unreadable",
+                            include_self=False,
+                            unreadable_pids=[unrelated.pid],
+                        ) as bad_proc:
+                            bad_result = run_entry(bad_proc)
+                        self.assertEqual((bad_result["removed"], bad_result["archived"]), (0, 0), bad_result)
+                        joined_errors = " ".join(bad_result.get("errors") or [])
+                        self.assertIn("process query failed", joined_errors, bad_result)
+                        self.assertIn("Permission denied", joined_errors, bad_result)
+                        self.assertTrue(only_copy.exists())
+                    finally:
+                        if unrelated.stdin is not None:
+                            unrelated.stdin.close()
+                        unrelated.terminate()
+                        unrelated.wait(timeout=5)
+
+                    # 2. Live child process with cwd=wt must protect wt without query errors.
+                    child = subprocess.Popen(
+                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                        cwd=str(wt),
+                        stdin=subprocess.PIPE,
+                    )
+                    try:
+                        with _isolated_proc_dir(
+                            base,
+                            name="iso-proc-live",
+                            live_pids=[child.pid],
+                        ) as live_proc:
+                            live_result = run_entry(live_proc)
+                        self.assertEqual((live_result["removed"], live_result["archived"]), (0, 0), live_result)
+                        self.assertEqual(live_result["failed"], 0, live_result)
+                        self.assertEqual(live_result["errors"], [], live_result)
+                        self.assertTrue(only_copy.exists())
+                        self.assertNotIn("(deleted)", os.readlink(f"/proc/{child.pid}/cwd"))
+                    finally:
+                        if child.stdin is not None:
+                            child.stdin.close()
+                        child.terminate()
+                        child.wait(timeout=5)
+
+                    # 3. Positive control: after child exits, clean synthetic /proc allows archive + removal.
+                    with _isolated_proc_dir(base, name="iso-proc-clean") as clean_proc:
+                        clean_result = run_entry(clean_proc)
+                    self.assertEqual((clean_result["removed"], clean_result["archived"]), (1, 1), clean_result)
+                    self.assertEqual(clean_result["failed"], 0, clean_result)
+                    self.assertEqual(clean_result["errors"], [], clean_result)
+                    self.assertFalse(wt.exists())
+                    archived = list(archive_root.glob("*/files/only-copy.txt"))
+                    self.assertEqual(len(archived), 1, archived)
+                    self.assertEqual(archived[0].read_text(encoding="utf-8"), "must remain protected\n")
 
     def test_inactive_worktree_cleanup_is_throttled_between_ticks(self) -> None:
         state: dict = {}
@@ -333,12 +493,15 @@ class ReclaimCoversEveryWorktreeTests(unittest.TestCase):
             stray = root / ".artifacts" / "worktrees" / "review" / "task-verify"
             _git(root, "worktree", "add", "--detach", str(stray), "dev")
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root), {"workers": {}},
-                {"archive_root": str(Path(tmpdir) / "archive")},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root), {"workers": {}},
+                    {"archive_root": str(Path(tmpdir) / "archive")},
+                    proc=iso_proc,
+                )
 
             self.assertEqual(result["removed"], 1, "a worktree outside auto/ was left forever")
+            self.assertEqual(result["errors"], [], result)
             self.assertFalse(stray.exists())
 
     def test_a_worktree_a_session_claimed_is_never_reclaimed(self) -> None:
@@ -360,13 +523,17 @@ class ReclaimCoversEveryWorktreeTests(unittest.TestCase):
                 "chatbox\n", encoding="utf-8"
             )
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root), {"workers": {}},
-                {"archive_root": str(Path(tmpdir) / "archive")},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root), {"workers": {}},
+                    {"archive_root": str(Path(tmpdir) / "archive")},
+                    proc=iso_proc,
+                )
 
             self.assertTrue(session.exists(), "reclamation removed a session's working tree")
             self.assertEqual(result["removed"], 0)
+            self.assertEqual(result["failed"], 0, result)
+            self.assertEqual(result["errors"], [], result)
 
     def test_releasing_the_claim_returns_the_worktree_to_the_sweep(self) -> None:
         """The claim is a file, so giving the tree back needs no bookkeeping."""
@@ -380,12 +547,15 @@ class ReclaimCoversEveryWorktreeTests(unittest.TestCase):
             claim.write_text("done\n", encoding="utf-8")
             claim.unlink()
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root), {"workers": {}},
-                {"archive_root": str(Path(tmpdir) / "archive")},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root), {"workers": {}},
+                    {"archive_root": str(Path(tmpdir) / "archive")},
+                    proc=iso_proc,
+                )
 
             self.assertEqual(result["removed"], 1)
+            self.assertEqual(result["errors"], [], result)
             self.assertFalse(session.exists())
 
     def test_a_release_snapshot_is_never_reclaimed(self) -> None:
@@ -397,13 +567,17 @@ class ReclaimCoversEveryWorktreeTests(unittest.TestCase):
             release = root / ".artifacts" / "releases" / "orchestrator-abc123"
             _git(root, "worktree", "add", "--detach", str(release), "dev")
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root), {"workers": {}},
-                {"archive_root": str(Path(tmpdir) / "archive")},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root), {"workers": {}},
+                    {"archive_root": str(Path(tmpdir) / "archive")},
+                    proc=iso_proc,
+                )
 
             self.assertTrue(release.exists(), "reclamation removed the running release")
             self.assertEqual(result["removed"], 0)
+            self.assertEqual(result["failed"], 0, result)
+            self.assertEqual(result["errors"], [], result)
 
     def test_the_canonical_checkout_is_never_reclaimed(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -411,12 +585,16 @@ class ReclaimCoversEveryWorktreeTests(unittest.TestCase):
             root.mkdir()
             self._init_repo(root)
 
-            worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root), {"workers": {}},
-                {"archive_root": str(Path(tmpdir) / "archive")},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root), {"workers": {}},
+                    {"archive_root": str(Path(tmpdir) / "archive")},
+                    proc=iso_proc,
+                )
 
             self.assertTrue((root / "seed.txt").exists())
+            self.assertEqual(result["failed"], 0, result)
+            self.assertEqual(result["errors"], [], result)
 
     def test_an_active_workers_tree_is_never_reclaimed_wherever_it_sits(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -427,10 +605,14 @@ class ReclaimCoversEveryWorktreeTests(unittest.TestCase):
             _git(root, "worktree", "add", "--detach", str(live), "dev")
             state = {"workers": {"r1": {"status": "running", "workspace_root": str(live.resolve())}}}
 
-            result = worktree_maintenance.release_inactive_worker_worktrees(
-                self._repo_config(root), state,
-                {"archive_root": str(Path(tmpdir) / "archive")},
-            )
+            with _isolated_proc_dir(Path(tmpdir)) as iso_proc:
+                result = worktree_maintenance.release_inactive_worker_worktrees(
+                    self._repo_config(root), state,
+                    {"archive_root": str(Path(tmpdir) / "archive")},
+                    proc=iso_proc,
+                )
 
             self.assertTrue(live.exists(), "reclamation removed a tree a worker is using")
             self.assertEqual(result["removed"], 0)
+            self.assertEqual(result["failed"], 0, result)
+            self.assertEqual(result["errors"], [], result)
