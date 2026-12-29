@@ -50,7 +50,11 @@ DEFAULT_WORKBENCH_BROWSER_PATHS = (
     "db/**",
     "docs/architecture/oss-inventory/environment.lock",
     "connectors/**",
+    "specs/domain/**/*.schema.json",
+    "specs/domain/error-codes.json",
     "specs/full_v1/shared/**",
+    "specs/full_v1/voice/gateway/*.schema.json",
+    "specs/workbench/service-revision.schema.json",
     "tests/db/**",
     "tests/full_v1/**",
 )

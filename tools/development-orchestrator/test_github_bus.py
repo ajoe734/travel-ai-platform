@@ -2094,7 +2094,8 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
 
     def test_workbench_browser_not_required_is_explicitly_recorded(self) -> None:
         bus_state = {"tasks": {}}
-        obs = self._full_obs(changed_files=["tools/development-orchestrator/github_bus.py"])
+        tools = ["tools/development-orchestrator/github_bus.py", "scripts/full_v1_inventory.py"]
+        obs = self._full_obs(changed_files=tools)
         changed, run_gh, logged = self._try_auto_merge(obs, bus_state=bus_state)
         self.assertTrue(changed)
         run_gh.assert_called_once()
@@ -2102,7 +2103,7 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         wb = next(item for item in gate["workflows"] if item["workflow"] == "Workbench browser")
         self.assertEqual(wb["required"], False)
         self.assertEqual(wb["reason"], "no_matching_paths")
-        self.assertEqual(wb["checked_files_count"], 1)
+        self.assertEqual(wb["checked_files_count"], len(tools))
         self.assertEqual(logged[-1]["type"], "candidate_auto_merge_requested")
 
     def test_browser_api_dependencies_require_both_workbench_jobs(self) -> None:
@@ -2172,6 +2173,17 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         for path in (*self.BROWSER_DEPENDENCIES, "scripts/full_v1_recovery.py", "scripts/ragflow_holdout.py"):
             with self.subTest(modified=path):
                 self._assert_browser_required([tool, {"status": "modified", "filename": path}], [path])
+
+    def test_contracts_read_when_importing_api_fixture_require_browser(self) -> None:
+        for path in (
+            "specs/domain/case.schema.json",
+            "specs/domain/common/money.schema.json",
+            "specs/domain/error-codes.json",
+            "specs/full_v1/voice/gateway/media-event.schema.json",
+            "specs/workbench/service-revision.schema.json",
+        ):
+            with self.subTest(path=path):
+                self._assert_browser_required([{"status": "modified", "filename": path}], [path])
 
     def test_manifest_matches_repository_workflow_files(self) -> None:
         import re

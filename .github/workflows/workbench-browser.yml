@@ -25,7 +25,12 @@ on:
       - db/**
       - docs/architecture/oss-inventory/environment.lock
       - connectors/**
+      # 載入 API fixture 時，驗證器會直接讀取這些契約。
+      - specs/domain/**/*.schema.json
+      - specs/domain/error-codes.json
       - specs/full_v1/shared/**
+      - specs/full_v1/voice/gateway/*.schema.json
+      - specs/workbench/service-revision.schema.json
       # API fixture 會跨多個領域匯入共用資料及測試輔助函式。
       - tests/db/**
       - tests/full_v1/**
