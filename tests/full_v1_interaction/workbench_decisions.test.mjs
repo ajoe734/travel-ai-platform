@@ -1433,3 +1433,155 @@ test('語音轉接跟催唯讀呈現歷史安排並驗證原通話與案件綁�
   assert.equal(m.ui.state.route.group, 'thread');
   assert.equal(sent.length, 1);
 });
+
+// 受管目錄在登入和選店時換發識別。只替換 HTTP 回應，畫面、送出與查核都走正式入口。
+function managedServer() {
+  const srv = server();
+  const opaque = () => crypto.randomUUID().replaceAll('-', '');
+  const menu = (tenant_id, actor_id, login_ref) => {
+    const other = tenant_id === 'A' ? 'B' : 'A';
+    return { ...TENANT_A, tenant_id, actor_id, login_ref, store_label: tenant_id, store_snapshot: opaque() + opaque(),
+      store_choices: [{ label: other, tenant_id: other, selection_id: opaque() }] };
+  };
+  const requests = [];
+  let current, expire = false;
+  const fetch = srv.fetchSession;
+  srv.fetchSession = (path, options) => {
+    const snapshot = options.headers?.['X-Store-Snapshot'];
+    const body = options.body && JSON.parse(options.body);
+    requests.push({ path, body, snapshot, key: options.headers?.['Idempotency-Key'], tenant: current.tenant_id });
+    if (expire) { expire = false; return json({ code: 'SESSION_INVALID' }, 401); }
+    if (path === '/v1/context' && options.method === 'GET') return json(current);
+    if (snapshot !== current.store_snapshot) return json({ code: 'SCOPE_DENIED' }, 403);
+    if (path !== '/v1/context') return fetch(path, options);
+    const [choice] = current.store_choices;
+    if (body.selection_id !== choice.selection_id) return json({}, 409);
+    current = menu(choice.tenant_id, current.actor_id, current.login_ref);
+    return json(current);
+  };
+  function signIn(actor = TENANT_A.actor_id) { current = menu('A', actor, opaque()); }
+  signIn();
+  return Object.assign(srv, {
+    signIn, requests, expire() { expire = true; }, current: () => current,
+    async switchTo(x, tenant) {
+      const before = current;
+      x.input('store-choice', before.store_choices[0].selection_id);
+      await x.click('switch-store');
+      assert.equal(current.tenant_id, tenant);
+      assert.equal(current.login_ref, before.login_ref);
+      assert.notEqual(current.store_snapshot, before.store_snapshot);
+      assert.equal(requests.at(-1).snapshot, current.store_snapshot);
+    },
+  });
+}
+
+async function managedDesk() {
+  const srv = managedServer();
+  const x = environment();
+  const { ui } = mount(x.doc, srv.fetchSession);
+  const work = { ...revision, ...scheduled() };
+  const attention = { state: 'UNREAD', until: null, available_actions: ['mark-read'], version: 'a'.repeat(64) };
+  const note = { ...notification, notification_id: crypto.randomUUID(), attention };
+  srv.addRoute('/v1/works', () => json({ items: [work] }));
+  srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+  srv.addRoute('/v1/workbench/works/s1/status', () => json(work));
+  srv.addRoute(noticesURL, options => options.method === 'POST' ? json({}, 504) : json({ work_id: 's1', items: [note] }));
+  srv.addRoute(stopPath, () => json({}, 504));
+  const ownership = { state: 'HUMAN_ACTIVE', owner: { id: 'staff-1' }, owner_epoch: 3, lease_active: true,
+    handoff_attempt: { id: 'attempt-1' } };
+  srv.addRoute('/v1/threads/t1/timeline', () => {
+    const { tenant_id } = srv.current();
+    return json({
+      header: { tenant_id, thread: { tenant_id, id: 't1' }, revision: 5, environment: 'MOCK', ownership,
+        active_case: { tenant_id, id: 'c1' }, active_work: { tenant_id, id: 's1' } },
+      sessions: [{ session_id: 'call', channel_type: 'VOICE', raw_status: 'ACTIVE', case: { tenant_id, id: 'c1' } }],
+      events: [], operations: [],
+    });
+  });
+  srv.addRoute('/v1/threads/t1/transfer', () => json({}, 504));
+  srv.addRoute('/v1/threads/t1/transfer-evidence', () => json({ status: null, connected: false }));
+  async function login(actor, owner = 'staff') {
+    srv.signIn(actor);
+    x.input('login-owner', owner);
+    await x.click('login');
+    assert.equal(ui.state.context.login_ref, srv.current().login_ref);
+  }
+  async function open(action) {
+    if (action === 'transfer') {
+      x.input('thread-id-input', 't1');
+      return x.click('open-thread');
+    }
+    await x.click('open-works');
+    if (action === 'propose') return x.click('open-proposal');
+    await x.click('open-work', 's1');
+    if (action === 'mark-read') await x.click('open-notifications');
+  }
+  await login();
+  return { srv, x, ui, work, note, ownership, open, login, html: () => x.e('threadApp').innerHTML };
+}
+
+for (const end of ['登出', '401']) for (const action of ['transfer', 'stop', 'mark-read']) {
+  test(`受管選店 ${action} 失聯後${end}，同身分重登只以原鍵查核`, async () => {
+    const { srv, x, ui, note, work, open, login, html } = await managedDesk();
+    const before = ui.state.context;
+    await open(action);
+    if (action === 'transfer') x.input('transfer-session', 'call');
+    if (action === 'stop') x.input('stop-reason', '私密停止原因');
+    await x.click(action, action === 'mark-read' ? note.notification_id : undefined);
+    const writes = () => srv.requests.filter(r => r.key);
+    const [first] = writes();
+    assert.ok(first.key && first.key === ui.state.pending.key);
+    if (end === '401') { srv.expire(); await x.click('recheck'); }
+    else await x.click('logout');
+    assert.equal(ui.state.phase, end === '401' ? 'EXPIRED' : 'SIGNED_OUT');
+    await login();
+    assert.notEqual(ui.state.context.login_ref, before.login_ref);
+    assert.notEqual(ui.state.context.store_snapshot, before.store_snapshot);
+    await open(action);
+    assert.equal(ui.state.pending?.key, first.key);
+    assert.deepEqual(ui.state.actions, []);
+    assert.equal(writes().length, 1);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /私密停止原因|resend-transfer-btn/);
+    if (action === 'stop') {
+      assert.deepEqual(ui.state.pending.body, {});
+      work.stop_requested = true;
+      await x.click('recheck');
+      assert.equal(ui.state.pending, undefined);
+      assert.equal(writes().length, 1);
+      return;
+    }
+    if (action === 'transfer') {
+      await x.click('recheck');
+      assert.deepEqual(srv.requests.at(-1).body, { case_id: 'c1', session_id: 'call', attempt_id: first.key });
+      srv.addRoute(first.path, () => json({ state: 'REQUESTED', attempt_id: first.key }));
+      await x.click('resend-transfer');
+    } else {
+      srv.addRoute(first.path, options => options.method === 'POST' ?
+        json({ work_id: 's1', ...first.body }) : json({ work_id: 's1', items: [note] }));
+      await x.click('resend-attention');
+    }
+    assert.deepEqual(writes(), [first, { ...first, snapshot: ui.state.context.store_snapshot }]);
+    assert.equal(ui.state.pending, undefined);
+  });
+}
+
+test('受管重驗後同店換人或換 owner 的同編號 Thread 不讀取原轉接，原身分仍能查核', async () => {
+  const { srv, x, ui, open, login, html } = await managedDesk();
+  await open('transfer');
+  x.input('transfer-session', 'call');
+  await x.click('transfer');
+  const key = ui.state.pending.key;
+  for (const [actor, owner] of [['staff-2', 'staff'], ['staff-1', 'other']]) {
+    await x.click('logout');
+    await login(actor, owner);
+    await open('transfer');
+    await x.click('recheck');
+    assert.equal(ui.state.pending, undefined);
+    assert.doesNotMatch(html(), /上次轉接結果|resend-transfer|請勿重新送出/);
+    assert.ok(!srv.requests.some(r => r.path.endsWith('/transfer-evidence')));
+  }
+  await x.click('logout');
+  await login();
+  await open('transfer');
+  assert.equal(ui.state.pending?.key, key);
+});
