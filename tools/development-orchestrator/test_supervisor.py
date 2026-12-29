@@ -3258,6 +3258,7 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         with mock.patch.dict(self.task, write_scopes=["other"]):
             self.assertIsNotNone(supervisor.stale_dispatch_skip_message(self.config, event, tasks))
         self.obs["headRefOid"] = self.old
+        self.obs["mergeStateStatus"] = "CLEAN"
         run_url = f"https://github.com/{self.repo}/actions/runs/777"
         self.obs["changedFiles"] = ["docs/verification/oss/FV1-REUSE.md"]
         self.obs["workflowRuns"] = [{
