@@ -5990,6 +5990,7 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
         self.save_task()
         self.protection["requiredStatusChecks"] = [{"context": "validate", "app": {"slug": "github-actions"}}]
         self.labels = {"ci-full"}
+        self.changed_path = "clients/full_v1/view.js"
         self.edits = []
         self.intents = []
         self.after_edit = lambda action: None
@@ -6028,7 +6029,7 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
         elif args[0] == "api" and "/compare/" in args[1]:
             data = {"status": "diverged"}
         elif args[0] == "api" and "/files?" in args[1]:
-            data = [[{"filename": "clients/full_v1/view.js"}]]
+            data = [[{"filename": self.changed_path}]]
         else:
             return super().github(args, **kwargs)
         return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
@@ -6077,6 +6078,8 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
         self.clock.return_value = github_bus._parse_iso("2026-12-30T10:00:00Z")
         self.sync(3)
         self.assertEqual(self.entry()["full_ci_gate"]["reason"], "required_check_recovery_pending")
+        self.assertEqual(self.entry()["full_ci_trigger"]["state"], "unobserved_timeout")
+        self.assertEqual(sum(row["type"] == "candidate_full_ci_trigger_unobserved" for row in self.logged), 1)
         self.add_run(52490000000, "pr-full", "09:00:00", "success", *self.FULL_JOBS)
         self.sync(3)
         self.assertEqual(self.entry()["full_ci_trigger"]["missing_workflows"], ["Workbench browser"])
@@ -6116,6 +6119,28 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
         self.pr["mergeStateStatus"] = "CLEAN"
         self.sync(2)
         self.assertEqual((self.edits, len(self.merges)), ([], 1))
+
+    def test_repository_only_ruleset_recovers_from_an_observed_run(self):
+        self.changed_path = "docs/readme.md"
+        self.runs = [run for run in self.runs if run["workflow_id"] == 100]
+        self.checks = [check for check in self.checks if check["workflowName"] == "Repository validation"]
+        for run in self.runs:
+            run["name"] = "Repository validation"
+        self.protection = None
+        self.rules = [{"type": "REQUIRED_STATUS_CHECKS", "parameters": {
+            "strictRequiredStatusChecksPolicy": False, "requiredStatusChecks": [{"context": "validate", "integrationId": None}],
+        }}]
+        self.runs[1].update(status="in_progress", conclusion=None)
+        self.sync()
+        self.assertEqual(self.entry()["full_ci_trigger"]["state"], "run_observed")
+        self.runs[1].update(status="completed", conclusion="success")
+        self.sync(3)
+        self.assertEqual(self.entry()["full_ci_trigger"]["required_workflows"], ["Repository validation"])
+        self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+        self.add_run(52490000000, "pr-full", "09:00:00", "success", *self.FULL_JOBS)
+        self.pr["mergeStateStatus"] = "CLEAN"
+        self.sync(2)
+        self.assertEqual(len(self.merges), 1)
 
     def test_lost_add_receipt_never_retries_even_if_label_disappears(self):
         def timeout(action):
@@ -6239,6 +6264,8 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
 
     def test_warm_diagnosis_cannot_authorize_a_changed_snapshot(self):
         # 保留上輪已判定的缺口，逐項改變送出時能查到的證據。
+        self.runs = [run for run in self.runs if run["id"] != self.LABEL_ONLY]
+        self.checks = [check for check in self.checks if github_bus.action_run_id(check) != self.LABEL_ONLY]
         self.sync()
         self.assertIn("shadowed_checks", self.entry()["merge_readiness"])
         fields = ("task", "pr", "runs", "checks", "protection", "rules", "facts", "bus_state")
@@ -6252,6 +6279,7 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
             "self review": lambda: (self.task.update(reviewer=self.task["owner"]),
                                     self.task["candidate_review_handoff"].update(reviewer=self.task["owner"])),
             "fork": lambda: self.pr.update(isCrossRepository=True),
+            "different URL": lambda: self.pr.update(url=f"https://github.com/{self.REPO}/pull/608"),
             "wrong base": lambda: self.pr.update(baseRefName="main"),
             "head changed": lambda: self.pr.update(headRefOid="f" * 40),
             "queued": lambda: self.pr.update(autoMergeRequest={"enabledAt": "2026-12-29T08:25:00Z"}),
@@ -6272,10 +6300,14 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
                 detailsUrl=f"https://github.com/other/project/actions/runs/{self.FULL}/job/1"),
             "newer label missing PR": lambda: self.runs[-2].update(pull_requests=[]),
             "other PR": lambda: self.runs[-2]["pull_requests"][0].update(number=608),
+            "other PR head": lambda: self.runs[-2]["pull_requests"][0].update(head={"sha": "c" * 40}),
             "other base": lambda: self.runs[-2]["pull_requests"][0]["base"].update(ref="main"),
             "other branch": lambda: self.runs[-2].update(head_branch="other"),
             "other repo": lambda: self.runs[-2].update(repository={"full_name": "other/project"}),
             "other workflow": lambda: self.runs[-2].update(path=".github/workflows/other.yml"),
+            "other workflow id": lambda: self.runs[-2].update(workflow_id=999),
+            "other event": lambda: self.runs[-2].update(event="push"),
+            "missing source time": lambda: self.checks[1].pop("completedAt"),
             "label not skipped": lambda: self.runs[-2].update(conclusion="success"),
             "label missing timestamp": lambda: self.runs[-2].pop("created_at"),
             "label title mismatch": lambda: self.runs[-2].update(display_title="pr-label-only " + "f" * 40),
@@ -6283,11 +6315,15 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
                                                 ("validate-fast", "SUCCESS")),
             "no checks yet": lambda: self.add_run(52480000000, "pr-full", "08:25:00", None),
             "in flight without rollup": lambda: self.add_run(52480000000, "pr-label-only", "08:25:00", None),
+            "late failure without check": lambda: (self.add_run(52480000000, "pr-full", "08:25:00", "failure"),
+                                                    self.runs[-1].update(workflow_id=999, path="other.yml")),
         }
         for name, arrange in cases.items():
             with self.subTest(case=name):
                 for key, value in copy.deepcopy(original).items():
                     setattr(self, key, value)
+                self.edits.clear()
+                self.merges.clear()
                 arrange()
                 self.save_task()
                 github_bus.save_bus_state(self.config, self.bus_state)

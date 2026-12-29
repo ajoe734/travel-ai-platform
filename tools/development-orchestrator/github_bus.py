@@ -2372,6 +2372,16 @@ def _verified_pr_run(
     """將 Actions run 與同庫 PR、工作流和完整動態名稱一起核對。"""
     title = f"{kind} {observation['headRefOid']}"
     prs = run.get("pull_requests")
+    if not isinstance(prs, list):
+        return False
+    matching = [pr for pr in prs if isinstance(pr, dict) and pr.get("number") == number]
+    if len(matching) != 1:
+        return False
+    pr = matching[0]
+    head = pr.get("head", {})
+    if (not isinstance(head, dict) or head.get("sha", run.get("head_sha")) != observation.get("headRefOid")
+            or head.get("ref", run.get("head_branch")) != observation.get("headRefName")):
+        return False
     return (
         type(run.get("workflow_id")) is int and run["workflow_id"] > 0
         and run.get("path") == item["path"] and run.get("event") == "pull_request"
@@ -2380,10 +2390,7 @@ def _verified_pr_run(
         and run.get("html_url") == f"https://github.com/{repo}/actions/runs/{run['id']}"
         and all(key not in run or isinstance(run[key], dict) and run[key].get("full_name") == repo
                 for key in ("repository", "head_repository"))
-        and isinstance(prs, list) and any(
-            pr.get("number") == number and isinstance(pr.get("base"), dict)
-            and pr["base"].get("ref") == observation["baseRefName"] for pr in prs
-        )
+        and isinstance(pr.get("base"), dict) and pr["base"].get("ref") == observation["baseRefName"]
     )
 
 
@@ -2432,22 +2439,27 @@ def _shadow_recovery_proof(
         skipped = [check for check in observation["statusCheckRollup"]
                    if isinstance(check, dict) and action_run_id(check) == newer["id"]]
         if not skipped or not all(
-            check.get("workflowName") == item["workflow"] and check.get("name") != gap["context"]
+            check.get("__typename") == "CheckRun" and check.get("workflowName") == item["workflow"]
+            and check.get("name") and check["name"] != gap["context"]
             and check.get("status") == "COMPLETED" and check.get("conclusion") == "SKIPPED"
             and check["detailsUrl"].startswith(newer["html_url"] + "/job/") for check in skipped
         ):
             return None
         shadows.append(_parse_iso(newer["created_at"]))
+    first_shadow = min(shadows)
     baseline = {}
     for run_id, item in required.items():
         run = runs[run_id]
         completed = _verified_full_jobs(repo, number, observation, item, run)
-        if not completed or completed >= min(shadows):
+        if not completed or completed >= first_shadow:
             return None
         baseline[item["workflow"]] = {"path": item["path"], "workflow_id": run["workflow_id"], "run_id": run_id}
-    # 不能讓較晚的略過掩蓋另一個尚未產生 CheckRun 的在途執行。
-    if any(run.get("status") != "completed" for run in runs.values()):
-        return None
+    # 不能讓較晚的略過掩蓋另一個尚未產生 CheckRun 的在途或失敗執行。
+    for run in runs.values():
+        created = _parse_iso(run.get("created_at"))
+        if (not created or run.get("status") != "completed"
+                or (created >= first_shadow and run.get("conclusion") not in {"success", "skipped"})):
+            return None
     # 查詢 GitHub 期間 owner 可能已撤銷或重交同一 SHA。每次寫入前均重讀看板。
     latest = next((row for row in load_status(config).get("tasks", []) if row.get("id") == task["id"]), {})
     if (not _current_approval(latest, repo, number)
@@ -2492,8 +2504,17 @@ def _require_replacement_runs(
     observed.update(current)
     missing = sorted(baseline.keys() - current.keys())
     trigger["missing_workflows"] = missing
+    deadline = _parse_iso(trigger.get("run_wait_deadline"))
+    if missing and trigger["state"] == "triggered" and deadline and _iso_now_dt() >= deadline:
+        trigger.update(state="unobserved_timeout", timed_out_at=utc_now(),
+                       last_error=f"Missing replacement workflows: {missing}. Reconcile only, no label retry.")
+        write_activity_log(config, {
+            "type": "candidate_full_ci_trigger_unobserved", "task_id": task["id"], "github_pr": number,
+            "candidate_sha": task["candidate_sha"], "operation_key": trigger["operation_key"],
+            "missing_workflows": missing, "message": trigger["last_error"],
+        })
     if not missing and trigger["state"] != "run_observed":
-        trigger.update(state="run_observed", run_observed_at=utc_now(), reconciled_from=trigger["state"])
+        trigger.update(state="run_observed", run_observed_at=utc_now(), reconciled_from=trigger["state"], last_error=None)
         write_activity_log(config, {
             "type": "candidate_full_ci_run_observed", "task_id": task["id"], "github_pr": number,
             "candidate_sha": task["candidate_sha"], "operation_key": trigger["operation_key"],
@@ -2560,7 +2581,15 @@ def trigger_candidate_full_ci(
                 except GitHubBusError:
                     continue
                 if present:
-                    previous.update(state="triggered", reconciled_from=previous["state"], triggered_at=utc_now())
+                    started = _parse_iso(previous["dispatched_at"])
+                    previous.update(state="triggered", reconciled_from=previous["state"], last_error=None,
+                                    triggered_at=previous["dispatched_at"],
+                                    run_wait_deadline=(started + timedelta(seconds=run_appearance_timeout)).isoformat())
+                    write_activity_log(config, {
+                        "type": "candidate_full_ci_trigger_reconciled", "task_id": task_id, "github_pr": number,
+                        "candidate_sha": candidate_sha, "operation_key": previous["operation_key"],
+                        "reconciled_from": previous["reconciled_from"],
+                    })
                     _persist_bus_state_if_configured(config, bus_state)
                     changed = True
             continue
@@ -3503,6 +3532,9 @@ def reconcile_candidate_lifecycle(
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         observation = candidate_pr_observation(repo, number)
+        if task.get("pr_url") and observation.get("url") and task["pr_url"] != observation["url"]:
+            # 交審已綁定的 PR 不可經 reconcile-candidate 換成另一份觀測的來源。
+            continue
         head_sha = str(observation.get("headRefOid") or "").strip()
         if head_sha != candidate_sha:
             # A PR branch remains mutable after handoff.  Its next ordinary
