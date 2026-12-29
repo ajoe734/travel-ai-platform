@@ -683,9 +683,12 @@ def _approved_batch(monkeypatch, second_channel=None):
     approved = repo.get_decision(TENANT, did)
     assert approved["status"] == "APPROVED" and approved["payload_hash"] == group["request_hash"]
     authority = running["authority_context"]["execution_authorization_id"]
-    authorization = dict(authority, work_id=wid, root_business_key=group["business_key"],
-                         manifest_hash=payload_hash(approved["display_payload"]["manifest_items"]),
-                         capabilities=["publication.update"], approval_refs=[{"tenant_id": TENANT, "id": str(uuid4())}])
+    authorization = dict(
+        authority, work_id=wid, root_business_key=group["business_key"],
+        manifest_hash=payload_hash(approved["display_payload"]["manifest_items"]),
+        policy_versions=[approved["display_payload"]["service_or_policy_version"]],
+        capabilities=["publication.update"], approval_refs=[{"tenant_id": TENANT, "id": str(uuid4())}],
+    )
     original = {
         "proposal_id": proposal["id"], "proposal_revision": 1, "authorization_id": authority["id"],
         "use_id": str(uuid4()), "root_task_id": group["id"], "request_hash": approved["payload_hash"],
@@ -745,6 +748,24 @@ def test_single_channel_original_key_readback(monkeypatch, readback_batch):
     assert (execution["live_channels"], execution["unfinished_channels"]) == (["DIRECT"], [])
 
 
+def test_policy_batch_requires_proposal_on_both_group_and_action(monkeypatch, readback_batch):
+    state = readback_batch
+    group, action = sorted(state["tasks"], key=lambda t: t["kind"] == "ACTION")
+    auth, = state["authorizations"]
+    auth["grant_refs"] = auth.pop("approval_refs")
+    state["decisions"] = []
+    group["request_snapshot"]["work_revision"] = 1
+    group["request_hash"] = state["publication_binding"]["request_hash"] = payload_hash(group["request_snapshot"])
+    group["postcondition"] = {"proposal_id": state["proposal"]["id"], "item_count": 1}
+    action["postcondition"]["proposal_id"] = state["proposal"]["id"]
+    view = _effect(monkeypatch, state)["execution"]
+    assert view["authorization_mode"] == "STANDING_POLICY" and view["live_channels"] == ["DIRECT"]
+    for task in (group, action):
+        with monkeypatch.context() as patch:
+            patch.setitem(task["postcondition"], "proposal_id", str(uuid4()))
+            assert _effect(patch, state)["execution"]["live_channels"] == []
+
+
 def test_original_authority_wins_in_both_orders_and_fails_closed(monkeypatch, readback_batch):
     state = readback_batch
     original, = state["authorizations"]
@@ -777,6 +798,8 @@ def test_readback_requires_original_batch_proposal_and_tasks(monkeypatch, readba
         {"proposal": dict(proposal, work_id=other)},
         {"proposal": dict(proposal, content_diff={"description": "另一份內容"})},
         {"authorizations": [dict(auth, capabilities=["publication.read"])]},
+        {"authorizations": [dict(auth, policy_versions=["other"])]},
+        {"authorizations": [dict(auth, approval_refs=[{"tenant_id": other, "id": str(uuid4())}])]},
         {"authorizations": [dict(auth, manifest_hash="0" * 64)]},
         {"tasks": [dict(group, authorization_use_id=other), action]},
         {"tasks": [dict(group, request_snapshot=dict(group["request_snapshot"], purpose="OTHER")), action]},
@@ -821,6 +844,7 @@ def test_done_cannot_replace_an_item_receipt_or_readback(monkeypatch, readback_b
             "payload": {"task_id": action["id"], "bound_account_id": other}}])},
         {"work": dict(work, completion_conditions=[dict(condition, evidence_ref=other)])},
         {"work": dict(work, completion_conditions=[dict(condition, satisfied=False)])},
+        {"work": dict(work, completion_record={"evidence_refs": [{"tenant_id": TENANT, "id": other}]})},
         *({"tasks": [group, dict(action, **{field: value})]} for field, value in (
             ("manifest_item_id", other), ("authorization_use_id", other), ("status", "FAILED"),
             ("status", "UNKNOWN"), ("status", "WAITING"), ("status", "VERIFYING"),
@@ -913,7 +937,8 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
 @pytest.mark.parametrize("reversed_rows", [False, True])
 def test_review_reads_only_the_original_work_authorization(monkeypatch, reversed_rows):
     wid, pid, active, other = (str(uuid4()) for _ in range(4))
-    proposal = {"id": pid, "work_id": wid, "case_id": str(uuid4()), "revision": 1, "tenant_id": TENANT}
+    proposal = {"id": pid, "work_id": wid, "case_id": str(uuid4()), "revision": 1,
+                "tenant_id": TENANT, "status": "DISCUSSING"}
     work = {"work_type": "IMPROVEMENT", "authority_context": {
         "execution_authorization_id": {"tenant_id": TENANT, "id": active}}}
     group = {"kind": "GROUP", "postcondition_version": "service-revision-publication-v1"}

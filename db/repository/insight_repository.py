@@ -1048,8 +1048,12 @@ def _read_work_authorizations(conn, tenant_id, work_id, proposal_id, managed_aut
             ORDER BY a.issued_at, a.id""",
         (*params, tenant_id, work_id),
     ).fetchall()
-    authorizations = [row_as_dict(auth_cols, row[:-1]) for row in rows]
-    binding = next((row[-1] for row in rows if row[1] == managed_auth_id), None)
+    authorizations, binding = [], None
+    for row in rows:
+        auth = row_as_dict(auth_cols, row[:-1])
+        authorizations.append(auth)
+        if auth["id"] == managed_auth_id:
+            binding = row[-1]
     return authorizations, binding
 
 
@@ -1104,10 +1108,10 @@ def read_proposal_execution_state(conn: Any, *, tenant_id: str, proposal_id: str
     ]
     # 受管發布只在初次交辦時建立。其餘提案與已有正式發布列者沿用原查詢。
     managed_auth_id = None
-    if not publications and work and work.get("work_type") == "IMPROVEMENT" and proposal["revision"] == 1 and any(
-        t.get("kind") == "GROUP" and t.get("postcondition_version") == "service-revision-publication-v1"
-        for t in tasks
-    ):
+    if (not publications and work and work.get("work_type") == "IMPROVEMENT"
+            and proposal["revision"] == 1 and proposal["status"] == "DISCUSSING"
+            and any(t.get("kind") == "GROUP" and t.get("postcondition_version") == "service-revision-publication-v1"
+                    for t in tasks)):
         context = work.get("authority_context")
         authority = context.get("execution_authorization_id") if isinstance(context, dict) else None
         if isinstance(authority, dict) and authority.get("tenant_id") == tenant_id:
