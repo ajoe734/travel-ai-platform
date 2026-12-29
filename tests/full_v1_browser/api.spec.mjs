@@ -121,8 +121,11 @@ const test = base.extend({
       const sent = [];
       page.on('pageerror', error => problems.push(`pageerror: ${error.message}`));
       page.on('request', request => {
-        if (!request.url().startsWith(host.url + '/')) problems.push(`外部請求: ${request.url()}`);
-        const path = new URL(request.url()).pathname;
+        const url = request.url();
+        if (!url.startsWith(host.url + '/') && !url.startsWith(`blob:${host.url}/`)) {
+          problems.push(`外部請求: ${url}`);
+        }
+        const path = new URL(url).pathname;
         if (path.startsWith('/v1/')) {
           sent.push({ request, method: request.method(), path, action: path.split('/').at(-1),
             key: request.headers()['idempotency-key'], body: request.postDataJSON() });
@@ -386,7 +389,7 @@ async function reviewProposalDraft({ page, sent, posts }, touch, host) {
 }
 
 test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', async ({ browser, open, signIn }, testInfo) => {
-  const host = await open();
+  const host = await open({ media: true });
   const { page, sent } = await signIn(host);
   expect(host.address).toBe('127.0.0.1');
   expect(await host.send('database')).toEqual({ login: 'eng02_test_app_user', role: 'app_role', member: true,
@@ -405,6 +408,33 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   const context = only(sent);
   expect([context.status, context.headers['content-type']]).toEqual([401, 'application/problem+json']);
   expect((await context.request.allHeaders()).authorization).toBeUndefined();
+
+  // 同一工作台與資料庫，登入後逐次核對可見事件及原始內容。播放時撤銷聲音不影響文字。
+  const staff = await signIn(host, 'staff');
+  const desk = staff.page;
+  await openThread(desk, { thread: host.media_thread });
+  const event = desk.locator(`li[data-event-id="${host.media_event}"]`);
+  const text = '我改成星期五出發，保留 <原單>。';
+  await expect(event).toBeVisible();
+  await expect(event).not.toContainText(text);
+  await event.getByRole('button', { name: '查看逐字稿' }).press('Enter');
+  await expect(event).toContainText(text);
+  await event.getByRole('button', { name: '載入錄音' }).press('Enter');
+  const player = event.locator('audio');
+  await expect(player).toBeVisible();
+  await player.evaluate(element => { element.muted = true; element.loop = true; return element.play(); });
+  await expect.poll(() => player.evaluate(element => element.currentTime)).toBeGreaterThan(0);
+  expect(await player.evaluate(element => element.duration)).toBeCloseTo(1, 1);
+  await host.send('revoke_content', { kind: 'AUDIO' });
+  await expect(player).toBeHidden({ timeout: 10000 });
+  expect(await player.evaluate(element => element.paused && !element.getAttribute('src'))).toBe(true);
+  await expect(event).toContainText(text);
+  await host.send('revoke_content', { kind: 'TEXT' });
+  await expect(event).not.toContainText(text, { timeout: 10000 });
+  expect(staff.sent.filter(c => c.path.includes('/content/') && c.method === 'GET').map(c => c.status))
+    .toEqual([200, 200]);
+  await desk.click('#logout-btn');
+  await cleared(desk, host, [text]);
 });
 
 test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決定，逐步核對資料庫', async ({ open, signIn }) => {
@@ -519,6 +549,177 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     expect(await shop.facts()).toMatchObject({ tasks: before.tasks + 1, refunds: [] });
     expect(await shop.send('finish_refund')).toBe(200);
     expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+  });
+
+  await test.step('同一案件接手前後實讀文字、AI 回覆與語音改口逐字稿及錄音、斷線接回、轉接未接、停舊 AI、交還與撤權', async () => {
+    const same = await open({ voice_case: 'same', same_case_content: true });
+    const reviewer = await signIn(same, 'staff');
+    const desk = reviewer.page;
+    const activeId = () => desk.evaluate(() => (document.activeElement === document.body ? 'body' : document.activeElement.id));
+    await openThread(desk, same);
+    await expect(app(desk)).toContainText('HUMAN_QUEUED　epoch 3');
+    await expect(desk.locator('#thread-heading')).toBeFocused();
+
+    // 鍵盤順序：事件清單內已授權按鈕（含 AI 回覆與逐字稿錄音）排在三個子頁按鈕之前。
+    const expectedTabs = [
+      `open-text-${same.inbound}`,
+      `open-text-${same.ai_reply}`,
+      `open-text-${same.transcript}`,
+      `open-audio-${same.transcript}`,
+      'view-citations-btn',
+      'view-receipts-btn',
+    ];
+    for (const target of expectedTabs) {
+      await desk.keyboard.press('Tab');
+      expect(await activeId()).toBe(target);
+    }
+
+    // 接手前實讀 LINE、AI 回覆與語音改口逐字稿，並播放在線錄音 WAV。
+    for (const [eid, expectedText] of [
+      [same.inbound, same.line_text],
+      [same.ai_reply, same.ai_text],
+      [same.transcript, same.voice_text],
+    ]) {
+      const btn = desk.locator(`#open-text-${eid}`);
+      const row = desk.locator(`li[data-event-id="${eid}"]`);
+      await expect(row).not.toContainText(expectedText);
+      await btn.press('Enter');
+      await expect(row).toContainText(expectedText);
+      await expect(btn).toHaveText('收起文字');
+      await btn.press('Enter');
+      await expect(row).not.toContainText(expectedText);
+      await expect(btn).toHaveText(/查看(正文|逐字稿)/);
+    }
+    const trRow = desk.locator(`li[data-event-id="${same.transcript}"]`);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    const player = trRow.locator('audio');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+    expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
+
+    // 同案斷線與認證接回：確認畫面連線狀態文字與授權正文、錄音仍可讀，無新增通話。
+    const voiceRow = desk.locator(`li[data-session-id="${same.voice}"]`);
+    await expect(voiceRow).toContainText('未接通');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    expect(await same.send('disconnect_voice')).toEqual({
+      state: 'DISCONNECTED', status: 'DISCONNECTED', connection_generation: 1,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('已斷線');
+    await expect(desk.locator('#transfer-submit')).toHaveCount(0);
+    await expect(app(desk)).toContainText('目前沒有可轉接的語音 session。');
+    expect(await same.facts()).toMatchObject({
+      voice_sessions: [[same.voice, same.case, 'DISCONNECTED']],
+      case: ['AI_AGENT', same.ai, 0],
+    });
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+    expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
+
+    expect(await same.send('reconnect_voice')).toEqual({
+      state: 'ACTIVE', status: 'ACTIVE', connection_generation: 2, session_id: same.voice, case_id: same.case,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('未接通');
+    await expect(voiceRow).not.toContainText('已斷線');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    expect((await same.facts()).voice_sessions).toEqual([[same.voice, same.case, 'ACTIVE']]);
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+
+    // 同案轉接未接（FAILED_NO_AGENT）：案件未轉給真人、跟催留在原案，重整後正文與錄音仍可讀。
+    await desk.click('#transfer-submit');
+    await expect(app(desk)).toContainText('已送出轉接請求');
+    await expect(voiceRow).toContainText('轉接中（尚未接通）');
+    await expect(desk.locator('#transfer-submit')).toHaveCount(0);
+    const missedTransfer = only(reviewer.posts('transfer'));
+    expect(missedTransfer.key).toMatch(UUID);
+    expect(missedTransfer.body).toEqual({ session_id: same.voice });
+    await same.send('pbx', { state: 'FAILED_NO_AGENT' });
+    await desk.click('#check-transfer-btn');
+    await expect(app(desk)).toContainText('上次轉接結果：已查核未接通（失敗');
+    await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
+    expect(only(reviewer.posts('transfer-evidence')).body).toEqual({
+      case_id: same.case, session_id: same.voice, attempt_id: missedTransfer.key,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('未接通');
+    await expect(voiceRow).not.toContainText('轉接中');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
+    expect(await same.facts()).toMatchObject({
+      transfers: [[missedTransfer.key, 'FAILED', 'ACTIVE']],
+      case: ['AI_AGENT', same.ai, 0],
+      voice_sessions: [[same.voice, same.case, 'ACTIVE']],
+      followup_works: [[missedTransfer.key, same.case, 'VOICE_TRANSFER_FOLLOWUP', 'RUNNING']],
+    });
+    expect(await same.send('provider')).toBe(1);
+    const lineRow = desk.locator(`li[data-event-id="${same.inbound}"]`);
+    await desk.locator(`#open-text-${same.inbound}`).press('Enter');
+    await expect(lineRow).toContainText(same.line_text);
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+
+    // 真人接手後停舊 AI，並於接手後實讀舊 AI 回覆與改口逐字稿。
+    await desk.fill('#take-over-reason', '改口週五改期接手');
+    await desk.click('#claim-btn');
+    await expect(app(desk)).toContainText('HUMAN_ACTIVE　epoch 4');
+    expect([403, 409]).toContain(await same.send('try_stale_ai_turn'));
+    const aiRow = desk.locator(`li[data-event-id="${same.ai_reply}"]`);
+    await expect(aiRow).toContainText('舊回合（換手前）');
+    await desk.locator(`#open-text-${same.ai_reply}`).press('Enter');
+    await expect(aiRow).toContainText(same.ai_text);
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+
+    // 真人回覆在未核發授權前不得出現必然失敗按鈕，核發並重新整理後可實讀。
+    const replyText = '已依週五需求為您保留';
+    await desk.fill('#reply-text', replyText);
+    await desk.click('#reply-submit');
+    const replyCall = only(reviewer.posts('reply'));
+    const replyRow = desk.locator(`li[data-event-id="${replyCall.key}"]`);
+    await expect(replyRow).toContainText('無可讀文字');
+    await expect(desk.locator(`#open-text-${replyCall.key}`)).toHaveCount(0);
+    await same.send('authorize_event', { event_id: replyCall.key, kind: 'TEXT', text: replyText });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await desk.locator(`#open-text-${replyCall.key}`).press('Enter');
+    await expect(replyRow).toContainText(replyText);
+
+    // 交還並獨立撤銷音訊與文字；確認音訊留言 AUDIO_MESSAGE 與即時語音通話分開紀錄。
+    await desk.fill('#return-summary', '已完成改口核對並交還');
+    await desk.fill('#return-unresolved', '等待系統確認');
+    await desk.click('#release-btn');
+    await expect(app(desk)).toContainText('AI_ACTIVE　epoch 6');
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await same.send('revoke_event_content', { event_id: same.transcript, kind: 'AUDIO' });
+    await expect(player).toBeHidden({ timeout: 10000 });
+    await expect(trRow).toContainText(same.voice_text);
+    await same.send('revoke_event_content', { event_id: same.transcript, kind: 'TEXT' });
+    await expect(trRow).not.toContainText(same.voice_text, { timeout: 10000 });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(desk.locator(`#open-audio-${same.transcript}`)).toHaveCount(0);
+    await expect(desk.locator(`#open-text-${same.transcript}`)).toHaveCount(0);
+    await expect(trRow).toContainText('目前身分或範圍沒有播放這段錄音的權限');
+    await expect(trRow).toContainText('無可讀文字');
+    expect((await same.facts()).async_media).toEqual([['AUDIO_MESSAGE', 'RECEIVED']]);
+    await desk.click('#logout-btn');
+    await cleared(desk, same, [same.line_text, same.ai_text, same.voice_text, replyText, missedTransfer.key]);
   });
 });
 
@@ -2010,6 +2211,13 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
   const tabTimes = async (page, count, key = 'Tab') => {
     for (let i = 0; i < count; i++) await page.keyboard.press(key);
   };
+  // 離線 phone-acceptance 無外部授權核發端，未授權事件不渲染必然 403 的正文按鈕。
+  const expectNoBrokenEventText = async (page, types) => {
+    const events = page.locator('#events-list > li.event');
+    await expect(events.locator('em')).toHaveText(types);
+    expect(await page.locator('[data-act="event-text"]').count()).toBe(0);
+    await expect(events.first()).toContainText('無可讀文字');
+  };
 
   let created = false;
   let context;
@@ -2094,6 +2302,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 3');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await expectNoBrokenEventText(page, ['INBOUND_MESSAGE']);
     for (const [btn, heading] of [
       ['view-citations-btn', 'citations-heading'],
       ['view-receipts-btn', 'receipts-heading'],
@@ -2139,6 +2348,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('已送出轉接請求');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await expectNoBrokenEventText(page, ['INBOUND_MESSAGE', 'HUMAN_RESPONSE']);
     await tabTimes(page, 12);
     expect(await activeId(page)).toBe('check-transfer-btn');
     await page.keyboard.press('Enter');
@@ -2163,6 +2373,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('已查核接通');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await expectNoBrokenEventText(page, ['INBOUND_MESSAGE', 'HUMAN_RESPONSE']);
     await tabTimes(page, 7);
     expect(await activeId(page)).toBe('return-summary');
     await page.keyboard.insertText('已協助回覆並完成轉接查核');
@@ -2189,7 +2400,9 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await page.keyboard.press('Enter');
     await expect(page.locator('#thread-heading')).toContainText(info.thread_keyboard_id);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    await expect(app(page)).toContainText('目前也沒有可呈現的文字替代內容');
+    await expect(app(page)).toContainText('目前無法判定錄音存取狀態。');
+    await expect(app(page)).not.toContainText('目前也沒有可呈現的文字替代內容');
+    expect(await page.locator('audio,video').count()).toBe(0);
 
     // 重置資料後應拿到全新的 Thread 與涵蓋整段實測的租約期限。
     const reset = await phoneCli(['reset', '--port', String(port), '--state-file', stateFile], baseEnv);

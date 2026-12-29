@@ -2643,3 +2643,335 @@ test('take-over 租約已推進且換 Work，查到本人原事件仍核實成�
   checkUnlockedWork(desk);
   assert.equal(written().length, 2);
 });
+
+// FV1-UI-THREAD-CONTENT：獨立事件內容讀取、受控音訊播放、撤權/逾期/切店/離頁清理。
+// 不併入 thread_workbench_dom：該套須在固定版重跑並核對失敗數。
+function contentTimelineFixture(eventOverrides = {}) {
+  return {
+    schema_version: '1.1', view_state: 'READY', has_omitted_items: false,
+    header: {
+      tenant_id: 'A', thread: { tenant_id: 'A', id: 't1' }, revision: 1,
+      ownership: { state: 'HUMAN_ACTIVE', owner: { tenant_id: 'A', id: 'staff-1' }, owner_epoch: 3,
+        lease_active: true, human_connected: false, handoff_attempt: null, accepted_evidence: null, connected_evidence: null },
+      active_case: { tenant_id: 'A', id: 'case-1' }, active_work: null,
+    },
+    sessions: [{ session_id: 's1', conversation_id: 'c1', channel_type: 'VOICE',
+      account: { tenant_id: 'A', id: 'acct-1' }, provider_session_ref: 'ref-1',
+      case: { tenant_id: 'A', id: 'case-1' }, raw_status: 'ACTIVE', connection_status: 'CONNECTED',
+      connected_confirmed: true, audio: { playable: false, access_status: 'NOT_RECORDED' } }],
+    events: [{
+      event_id: 'e1', event_type: 'TRANSCRIPT', sequence: 1, visibility: 'restricted',
+      actor: { tenant_id: 'A', actor_id: 'guest-1', actor_kind: 'CUSTOMER' },
+      occurred_at: '2026-12-20T10:00:00Z', retention: 'RETAINED', content_available: true,
+      content_ref: { tenant_id: 'A', id: 'ref-e1' }, segment: null, evidence_links: [],
+      owner_epoch: null, owner_epoch_status: 'UNKNOWN', delivery_summary: null, audio: null,
+      ...eventOverrides,
+    }],
+  };
+}
+
+async function openContentThread(routes, { eventOverrides, contextOverrides } = {}) {
+  const x = environment();
+  const calls = [];
+  const ctx = {
+    tenant_id: 'A', subject_kind: 'MERCHANT_USER', actor_id: 'staff-1',
+    capabilities: ['workbench:read', 'workbench:write', 'threads:internal', 'threads:restricted',
+      'threads:transcript', 'threads:audio'],
+    available_views: [],
+    ...contextOverrides,
+  };
+  const timeline = contentTimelineFixture(eventOverrides);
+  const m = mount(x.doc, async (path, options = {}) => {
+    calls.push({ path, method: options.method ?? 'GET', cache: options.cache,
+      headers: options.headers, signal: options.signal });
+    if (path === '/v1/context') return json(ctx);
+    if (path === '/v1/threads/t1/timeline') return json(timeline);
+    if (path in routes) return routes[path](options);
+    return json({ code: 'NOT_FOUND' }, 404);
+  });
+  x.input('login-owner', 'staff-1');
+  await x.click('login');
+  x.input('thread-id-input', 't1');
+  await x.click('open-thread');
+  await flush();
+  return { x, m, calls };
+}
+
+function attachPlayer(x, id = 'player-e1') {
+  return Object.assign(x.doc.getElementById(id), {
+    pause() { this.paused = true; },
+    removeAttribute(key) { delete this[key]; },
+    load() {},
+  });
+}
+
+test('access_controls：只讀本次指定的事件，逐字稿以純文字顯示，撤權後清除且不保存到歷史', async t => {
+  const contentCalls = [];
+  const { x, m } = await openContentThread({
+    '/v1/threads/t1/content/e1/text': options => {
+      contentCalls.push([options.method, options.cache]);
+      return options.method === 'GET' ? json({ event_id: 'e1', text: '<原單> & 週五' }) : json({}, 403);
+    },
+  });
+  let recheck;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => { if (ms === 2000) recheck = fn; return 1; });
+  assert.ok(!x.e('threadApp').innerHTML.includes('正文服務尚未接通'));
+  assert.ok(!x.e('threadApp').innerHTML.includes('目前沒有可下載的錄音服務端點'));
+  assert.ok(!x.e('threadApp').innerHTML.includes('目前也沒有可呈現的文字替代內容'));
+  assert.ok(x.e('threadApp').innerHTML.includes('查看逐字稿'));
+  assert.equal(contentCalls.length, 0);
+  await x.click('event-text', 'e1');
+  const note = x.e('content-text-e1');
+  assert.equal(note.textContent, '<原單> & 週五');
+  assert.equal(note.innerHTML, '');
+  assert.ok(!JSON.stringify(m.ui.state).includes('週五'));
+  await recheck();
+  assert.deepEqual(contentCalls, [['GET', 'no-store'], ['HEAD', 'no-store']]);
+  assert.equal(note.textContent, '目前無法讀取這段文字。');
+  assert.equal(x.e('open-text-e1')['aria-expanded'], 'false');
+});
+
+test('access_controls：拒絕錯誤事件，登出後丟棄晚到回應', async () => {
+  let settle, signal, stage = 0;
+  const { x } = await openContentThread({
+    '/v1/threads/t1/content/e1/text': options => {
+      if (stage++ === 0) return json({ event_id: 'e2', text: '其他對話' });
+      return new Promise(resolve => { signal = options.signal; settle = resolve; });
+    },
+  });
+  await x.click('event-text', 'e1');
+  assert.equal(x.e('content-text-e1').textContent, '目前無法讀取這段文字。');
+  const pending = x.click('event-text', 'e1');
+  await x.click('logout');
+  assert.equal(signal.aborted, true);
+  settle(json({ event_id: 'e1', text: '舊的逐字稿' }));
+  await pending;
+  assert.equal(x.e('content-text-e1').textContent, '');
+  assert.ok(!x.e('threadApp').innerHTML.includes('舊的逐字稿'));
+});
+
+test('access_controls：音檔只在本次開啟，拒絕音訊不會清除仍授權的逐字稿，離頁撤銷播放來源', async t => {
+  let audioOk = false;
+  const { x } = await openContentThread({
+    '/v1/threads/t1/content/e1/text': () => json({ event_id: 'e1', text: '文字仍可讀' }),
+    '/v1/threads/t1/content/e1/audio': () => audioOk
+      ? { ok: true, blob: async () => new Blob(['bytes'], { type: 'audio/wav' }) }
+      : json({}, 403),
+  }, { eventOverrides: { audio: { playable: true, access_status: 'PLAYABLE' } } });
+  const player = attachPlayer(x);
+  await x.click('event-text', 'e1');
+  await x.click('event-audio', 'e1');
+  assert.equal(x.e('content-text-e1').textContent, '文字仍可讀');
+  assert.ok(x.e('content-audio-e1').textContent.includes('無法播放'));
+  audioOk = true;
+  const revoke = t.mock.method(URL, 'revokeObjectURL');
+  player.paused = false;
+  await x.click('event-audio', 'e1');
+  const src = player.src;
+  assert.match(src, /^blob:/);
+  await x.click('back');
+  assert.ok(player.paused && player.hidden && !player.src);
+  assert.deepEqual(revoke.mock.calls.map(c => c.arguments), [[src]]);
+  assert.equal(x.e('content-text-e1').textContent, '');
+});
+
+test('access_controls：逐字稿過期仍可播放獨立獲准的錄音，撤權後清除播放器', async t => {
+  const audioCalls = [];
+  const { x } = await openContentThread({
+    '/v1/threads/t1/content/e1/audio': options => {
+      audioCalls.push([options.method, options.cache]);
+      return options.method === 'HEAD' ? json({}, 403)
+        : { ok: true, blob: async () => new Blob(['bytes'], { type: 'audio/wav' }) };
+    },
+  }, {
+    eventOverrides: {
+      retention: 'EXPIRED', content_available: false, content_ref: null,
+      audio: { playable: true, access_status: 'PLAYABLE' },
+    },
+  });
+  assert.equal(x.doc.getElementById('open-text-e1'), undefined);
+  assert.ok(x.doc.getElementById('open-audio-e1'));
+  const player = attachPlayer(x);
+  let recheck;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => { if (ms === 2000) recheck = fn; return 1; });
+  const revoke = t.mock.method(URL, 'revokeObjectURL');
+  await x.click('event-audio', 'e1');
+  const src = player.src;
+  assert.match(src, /^blob:/);
+  await recheck();
+  assert.deepEqual(audioCalls, [['GET', 'no-store'], ['HEAD', 'no-store']]);
+  assert.ok(player.paused && player.hidden && !player.src);
+  assert.deepEqual(revoke.mock.calls.map(c => c.arguments), [[src]]);
+  assert.equal(x.e('content-audio-e1').textContent, '無法播放這段錄音。');
+});
+
+test('access_controls：切店攜帶目前快照並立即中止讀取、停止播放且清除舊內容', async t => {
+  const snapA = 'a'.repeat(64);
+  const snapB = 'b'.repeat(64);
+  const selB = '1'.repeat(32);
+  const selA = '2'.repeat(32);
+  const loginRef = '3'.repeat(32);
+  const x = environment();
+  const calls = [];
+  let ctx = {
+    tenant_id: 'A', subject_kind: 'MERCHANT_USER', actor_id: 'staff-1',
+    capabilities: ['workbench:read', 'workbench:write', 'threads:internal', 'threads:restricted',
+      'threads:transcript', 'threads:audio'],
+    available_views: [], store_label: '北店', store_snapshot: snapA, login_ref: loginRef,
+    store_choices: [{ selection_id: selB, tenant_id: 'B', label: '南店' }],
+  };
+  let settleText, textSignal;
+  const m = mount(x.doc, async (path, options = {}) => {
+    calls.push({ path, method: options.method ?? 'GET', headers: options.headers, signal: options.signal });
+    if (path === '/v1/context' && options.method === 'POST') {
+      ctx = { ...ctx, tenant_id: 'B', store_label: '南店', store_snapshot: snapB,
+        store_choices: [{ selection_id: selA, tenant_id: 'A', label: '北店' }] };
+      return json(ctx);
+    }
+    if (path === '/v1/context') return json(ctx);
+    if (path === '/v1/threads/t1/timeline') {
+      return json(contentTimelineFixture({ audio: { playable: true, access_status: 'PLAYABLE' } }));
+    }
+    if (path === '/v1/threads/t1/content/e1/text') {
+      textSignal = options.signal;
+      return new Promise(resolve => { settleText = resolve; });
+    }
+    if (path === '/v1/threads/t1/content/e1/audio') {
+      return { ok: true, blob: async () => new Blob(['wav'], { type: 'audio/wav' }) };
+    }
+    return json({ code: 'NOT_FOUND' }, 404);
+  });
+  x.input('login-owner', 'staff-1');
+  await x.click('login');
+  x.input('thread-id-input', 't1');
+  await x.click('open-thread');
+  await flush();
+  const player = attachPlayer(x);
+  const revoke = t.mock.method(URL, 'revokeObjectURL');
+  t.mock.method(globalThis, 'setTimeout', () => 1);
+  await x.click('event-audio', 'e1');
+  const pendingText = x.click('event-text', 'e1');
+  const contentReq = calls.filter(c => c.path.includes('/content/'));
+  assert.equal(contentReq.length, 2);
+  assert.ok(contentReq.every(c => c.headers?.['X-Store-Snapshot'] === snapA));
+  const src = player.src;
+  assert.match(src, /^blob:/);
+  await x.click('back');
+  assert.equal(textSignal.aborted, true);
+  assert.ok(player.paused && player.hidden && !player.src);
+  assert.deepEqual(revoke.mock.calls.map(c => c.arguments), [[src]]);
+  x.input('store-choice', selB);
+  await x.click('switch-store');
+  settleText(json({ event_id: 'e1', text: '北店限定逐字稿' }));
+  await pendingText;
+  assert.equal(m.ui.state.context.tenant_id, 'B');
+  assert.equal(x.e('content-text-e1').textContent, '');
+  assert.ok(!x.e('threadApp').innerHTML.includes('北店限定逐字稿'));
+});
+
+test('access_controls：分頁隱藏或離頁立即停止播放並清除內容，無文字權限不顯示原文且可繼續操作', async t => {
+  const { x } = await openContentThread({
+    '/v1/threads/t1/content/e1/text': () => json({ event_id: 'e1', text: '隱藏前內容' }),
+    '/v1/threads/t1/content/e1/audio': () => ({ ok: true, blob: async () => new Blob(['wav'], { type: 'audio/wav' }) }),
+  }, { eventOverrides: { audio: { playable: true, access_status: 'PLAYABLE' } } });
+  const player = attachPlayer(x);
+  const revoke = t.mock.method(URL, 'revokeObjectURL');
+  t.mock.method(globalThis, 'setTimeout', () => 1);
+  await x.click('event-text', 'e1');
+  await x.click('event-audio', 'e1');
+  const src1 = player.src;
+  x.doc.hidden = true;
+  x.emit('visibilitychange');
+  assert.ok(player.paused && player.hidden && !player.src);
+  assert.equal(x.e('content-text-e1').textContent, '');
+  assert.deepEqual(revoke.mock.calls.map(c => c.arguments), [[src1]]);
+  x.doc.hidden = false;
+  await x.click('event-audio', 'e1');
+  const src2 = player.src;
+  x.emitWindow('pagehide');
+  assert.ok(player.paused && player.hidden && !player.src);
+  assert.equal(revoke.mock.calls.at(-1).arguments[0], src2);
+
+  // 無文字權限且無音訊時顯示「無可讀文字」，不出現播放或原文按鈕，仍可操作既有工作台功能。
+  const noText = await openContentThread({}, {
+    eventOverrides: { content_available: false, content_ref: null, audio: { playable: false, access_status: 'NOT_RECORDED' } },
+  });
+  const html = noText.x.e('threadApp').innerHTML;
+  assert.ok(html.includes('無可讀文字'));
+  assert.ok(!html.includes('open-text-e1') && !html.includes('open-audio-e1') && !html.includes('<audio'));
+  assert.ok(html.includes('data-act="view-receipts"'));
+});
+
+test('access_controls：AI_RESPONSE 有授權時讀原文並於撤權清除，未保存正文時不顯示不可用按鈕', async t => {
+  const aiCalls = [];
+  const { x } = await openContentThread({
+    '/v1/threads/t1/content/ai-1/text': options => {
+      aiCalls.push(options.method);
+      return options.method === 'GET' ? json({ event_id: 'ai-1', text: 'AI 舊回覆原文' }) : json({}, 403);
+    },
+  }, {
+    eventOverrides: {
+      event_id: 'ai-1', event_type: 'AI_RESPONSE', visibility: 'traveler_visible',
+      actor: { tenant_id: 'A', actor_id: 'ai-1', actor_kind: 'AI_AGENT' },
+      owner_epoch: 1, owner_epoch_status: 'STALE', content_available: true,
+      content_ref: { tenant_id: 'A', id: 'ref-ai-1' },
+    },
+  });
+  let recheck;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => { if (ms === 2000) recheck = fn; return 1; });
+  assert.ok(x.e('threadApp').innerHTML.includes('open-text-ai-1'));
+  await x.click('event-text', 'ai-1');
+  assert.equal(x.e('content-text-ai-1').textContent, 'AI 舊回覆原文');
+  await recheck();
+  assert.deepEqual(aiCalls, ['GET', 'HEAD']);
+  assert.equal(x.e('content-text-ai-1').textContent, '目前無法讀取這段文字。');
+
+  // 未保存正文或無授權時伺服器回 content_available=false，不得渲染必然失敗的 open-text-ai-1。
+  const unstored = await openContentThread({}, {
+    eventOverrides: {
+      event_id: 'ai-1', event_type: 'AI_RESPONSE', visibility: 'traveler_visible',
+      actor: { tenant_id: 'A', actor_id: 'ai-1', actor_kind: 'AI_AGENT' },
+      owner_epoch: 1, owner_epoch_status: 'STALE', content_available: false, content_ref: null,
+    },
+  });
+  const html = unstored.x.e('threadApp').innerHTML;
+  assert.ok(html.includes('無可讀文字'));
+  assert.ok(!html.includes('open-text-ai-1') && !html.includes('data-act="event-text"'));
+});
+
+test('access_controls：事件正文與音訊按鈕排在查看引用／送達收據／錄音狀態之前', async () => {
+  const withButtons = await openContentThread({}, {
+    eventOverrides: { event_id: 'e1', audio: { playable: true, access_status: 'PLAYABLE' } },
+  });
+  const html = withButtons.x.e('threadApp').innerHTML;
+  const order = ['open-text-e1', 'open-audio-e1', 'view-citations-btn', 'view-receipts-btn', 'view-audio-btn']
+    .map(id => html.indexOf(`id="${id}"`));
+  assert.ok(order.every(idx => idx >= 0));
+  for (let i = 1; i < order.length; i++) {
+    assert.ok(order[i - 1] < order[i], `${i - 1} 應排在 ${i} 之前`);
+  }
+});
+
+test('access_controls：時間線回傳 audio DENIED 時隱藏載入錄音與播放器並保留拒絕原因', async () => {
+  const deniedWithText = await openContentThread({}, {
+    eventOverrides: {
+      event_id: 'e1', content_available: true,
+      audio: { playable: false, audio_ref: null, access_status: 'DENIED' },
+    },
+  });
+  const html1 = deniedWithText.x.e('threadApp').innerHTML;
+  assert.ok(html1.includes('open-text-e1'));
+  assert.ok(!html1.includes('open-audio-e1') && !html1.includes('data-act="event-audio"') && !html1.includes('<audio'));
+  assert.ok(html1.includes('目前身分或範圍沒有播放這段錄音的權限'));
+
+  const deniedWithoutText = await openContentThread({}, {
+    eventOverrides: {
+      event_id: 'e1', content_available: false, content_ref: null,
+      audio: { playable: false, audio_ref: null, access_status: 'DENIED' },
+    },
+  });
+  const html2 = deniedWithoutText.x.e('threadApp').innerHTML;
+  assert.ok(html2.includes('無可讀文字'));
+  assert.ok(!html2.includes('open-text-e1') && !html2.includes('open-audio-e1') && !html2.includes('<audio'));
+  assert.ok(html2.includes('目前身分或範圍沒有播放這段錄音的權限'));
+});

@@ -1262,7 +1262,7 @@ test('access_controls：沒有可下載錄音、也沒有可讀文字替代內�
   await flush();
   const html = x.e('threadApp').innerHTML;
   assert.ok(html.includes('這段沒有錄音'));
-  assert.ok(html.includes('目前也沒有可呈現的文字替代內容'), '不能宣稱有文字轉錄可替代卻什麼都不顯示');
+  assert.ok(!html.includes('event-audio') && !html.includes('<audio'), '未錄音會話不得出現播放操作');
   assert.ok(!html.includes('僅有文字轉錄'), '沒有真的可讀文字內容時不能宣稱已有文字轉錄替代');
 });
 

@@ -462,13 +462,22 @@ def test_signed_line_voice_line_quote_and_delivery(conn, stores, app_database_ur
     queue = []
     replies = SimpleNamespace(adapter=adapter, owner_revision=0, opt_in=opt_in,
                               enqueue=lambda c, result: queue.append(result.event))
+    from datetime import datetime
+
+    def retain_reply(c, key, kind):
+        assert key.session_id == sid and key.thread_id == thread and kind == "HUMAN_RESPONSE"
+        return datetime.fromisoformat(END)
+
     app = Application(sessions=StaticSessionResolver({"merchant": login(x, actor)}), workbench=None,
-                      threads=replace(runtime, replies=lambda *_: replies))
+                      threads=replace(runtime, replies=lambda *_: replies, retain_until=retain_reply))
     command = dict(expected_epoch=3, causation_id=seen[0][0], text="已接手核對")
     headers = {"HTTP_IDEMPOTENCY_KEY": uid()}
     assert call(app, "POST", path + "reply", body=command, headers=headers)[0] == 200
     assert call(app, "POST", path + "reply", body=command, headers=headers)[0] == 409
     assert len(queue) == 1 and queue[0]["actor"]["actor_id"] == actor
+    with psycopg.connect(admin_database_url) as admin:
+        assert admin.execute("""SELECT event_id::text,kind,payload FROM conversation_content WHERE tenant_id=%s""",
+                             (tenant,)).fetchall() == [(queue[0]["event_id"], "TEXT", command["text"].encode())]
 
     # 租約不符是衝突，不是失去範圍：同店另一位員工代回、代交還，或以舊 epoch 回覆，都是 409 且不寫入。
     colleague = uid()
