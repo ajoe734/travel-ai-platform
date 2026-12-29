@@ -197,9 +197,12 @@ async function exerciseWorkbench({ proposal, readbacks }) {
   assert.equal(ui.state.data.status, 'WAITING_INPUT');
   assert.equal(ui.state.data.case_id, available.case_id);
   assert.equal(Date.parse(ui.state.data.waiting_input.due_at), Date.parse(proposal.due_at));
+  assert.ok(html().includes('完成條件') && html().includes('WEB 讀回已核准版本並確認生效'));
+  assert.ok(html().includes('更新於') && html().includes('工作版本'));
   assert.ok(html().includes('補齊發布素材') && !html().includes('data-act="propose"'));
   await x.click('back');
   assert.equal(ui.state.data.items[0].work_id, id);
+  assert.ok(html().includes('補件期限') && html().includes('待補件 1 項'));
   assert.ok(x.e('open-proposal-btn').focused);
   await ui.open({ group: 'workspace' });
   render();

@@ -527,7 +527,7 @@ const NOTIFICATION_SLOT = {
   FOLLOW_UP: '後續提醒', CHANGE: '變更通知', CANCELLATION: '取消通知',
 };
 const NOTIFICATION_STATUS = {
-  PENDING: '尚未派送', UNKNOWN: '送達結果未知', ACCEPTED: '已受理，尚未確認送達', FAILED: '派送失敗', DELIVERED: '已送達',
+  PENDING: '尚未派送', QUEUED: '已排入派送', UNKNOWN: '送達結果未知', ACCEPTED: '已受理，尚未確認送達', FAILED: '派送失敗', DELIVERED: '已送達',
 };
 const NOTIFICATION_NEXT = {
   NONE: '無待辦', SCHEDULED: '已排定派送', WAIT: '等待送達回執', RECONCILE: '先查核原派送，請勿重送',
@@ -569,12 +569,14 @@ function renderNotifications({ phase, data, context, route, actions, pending, ca
   <button data-act="logout" id="logout-btn">登出</button>`;
 }
 
+function readyForReview(work) {
+  return work.work_type === 'SERVICE_REVISION' && work.status === 'WAITING_INPUT' &&
+    (work.waiting_input?.missing_fields ?? work.missing_fields)?.length === 0;
+}
+
 function workStatus(work) {
   if (work.status === 'COMPLETED' && (work.completed === false || work.view_state === 'PARTIAL')) return '仍有項目待核對';
-  const missing = work.waiting_input?.missing_fields ?? work.missing_fields;
-  if (work.work_type === 'SERVICE_REVISION' && work.status === 'WAITING_INPUT' && missing?.length === 0) {
-    return '補件已齊，等待送審';
-  }
+  if (readyForReview(work)) return '補件已齊，等待送審';
   return WORK_STATUS[work.status] ?? work.status;
 }
 
@@ -686,6 +688,8 @@ function renderProgress(data, actions) {
   const done = matchingTasks(['DONE']);
   const progress = `
     ${actor ? `<p>接續處理　${actorLabel(actor)}</p>` : ''}
+    ${data.completion_conditions?.length ? `<h3>完成條件</h3><ul>${data.completion_conditions.map(condition =>
+      `<li>${esc(condition)}</li>`).join('')}</ul>` : ''}
     ${wait ? `<p class="notice">${wait.waiting_reason === 'RESULT_UNKNOWN' ? '外部結果未知，請先查核原操作，勿重送。' :
       '外部已受理，等待處理結果。'}${wait.next_check_at ? `下次查核 ${deadline(wait.next_check_at)}` : ''}</p>` : ''}
     ${partial ? `<p>截至 ${deadline(partial.as_of)}，已完成 ${partial.completed_items.map(esc).join('、')}</p>
@@ -755,7 +759,7 @@ function searchFilters(query) {
 
 function renderWorks(state) {
   const { route, data, context, phase } = state;
-  const count = status => data.items.filter(w => w.status === status).length;
+  const count = status => data.items.filter(w => w.status === status && !readyForReview(w)).length;
   const unavailable = phase === 'UNAVAILABLE', partial = phase === 'PARTIAL';
   return `
   <h2 id="works-heading" tabindex="-1">工作清單</h2>
@@ -771,6 +775,9 @@ function renderWorks(state) {
     ${unavailable ? '' : data.items.length ? `<ul>${data.items.map(w => `<li>
       <h3>${esc(w.objective)}</h3>
       <p><span class="badge">${esc(workStatus(w))}</span>　${esc(w.work_id)}</p>
+      ${!w.matched_by && w.updated_at ? `<p>更新於 ${deadline(w.updated_at)}</p>` : ''}
+      ${w.input_due_at && !readyForReview(w) ? `<p>補件期限 ${deadline(w.input_due_at)}</p>` : ''}
+      ${w.decision_card?.expires_at ? `<p>決定期限 ${deadline(w.decision_card.expires_at)}</p>` : ''}
       ${w.matched_by ? `<p>${esc(WORK_KIND[w.work_type] ?? w.work_type)}　符合${Object.keys(WORK_SEARCH)
         .filter(k => w.matched_by.includes(k)).map(k => WORK_SEARCH[k]).join('、')}</p>
         ${w.updated_at ? `<p>更新於 ${deadline(w.updated_at)}　渠道 ${esc(w.channels?.join('、') || '尚無紀錄')}</p>` : ''}` : ''}
@@ -963,6 +970,7 @@ function renderWork({ actions, context, data, pending, route }) {
   ${data && !preview ? `<section class="card">
     <h3>${esc(data.objective)}</h3>
     <p><span class="badge">${esc(workStatus(data))}</span></p>
+    ${data.revision ? `<p>工作版本 ${esc(data.revision)}${data.updated_at ? `　更新於 ${deadline(data.updated_at)}` : ''}</p>` : ''}
     ${data.case_id ? `<p class="muted">案件 ${esc(data.case_id)}</p>` : ''}
     ${channelProgress(data)}
     ${data.waiting_input?.due_at ? `<p>補件期限 ${deadline(data.waiting_input.due_at)}</p>` : ''}

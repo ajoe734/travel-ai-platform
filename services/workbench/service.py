@@ -835,6 +835,9 @@ class WorkbenchService:
             "objective": work["objective"],
             "status": work["status"],
         }
+        for key in ("revision", "updated_at"):
+            if key in work:
+                entry[key] = work[key]
         if work["status"] == "WAITING_DECISION" and work["work_type"] == "SERVICE_REVISION":
             ref = (work.get("waiting_decision") or {}).get("decision_ref")
             if not ref:
@@ -938,6 +941,8 @@ class WorkbenchService:
         return {
             **self._work_summary(tenant_id, work),
             **self._controls(work, tasks, context),
+            "completion_conditions": [item["description"] for item in work.get("completion_conditions", [])
+                                      if item.get("description")],
             "channels": channels,
             "waiting_input": waiting_input,
             "waiting_decision": work.get("waiting_decision"),
@@ -962,6 +967,8 @@ class WorkbenchService:
                 continue
             entry = self._work_summary(tenant_id, work)
             if work["status"] == "WAITING_INPUT":
+                if (work.get("waiting_input") or {}).get("due_at"):
+                    entry["input_due_at"] = work["waiting_input"]["due_at"]
                 if work["work_type"] == "SERVICE_REVISION":
                     entry["missing_fields"] = _missing_fields(self._repo.get_draft(tenant_id, work["id"]))
                 elif (work.get("waiting_input") or {}).get("missing_fields"):

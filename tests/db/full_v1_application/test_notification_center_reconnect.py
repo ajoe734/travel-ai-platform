@@ -185,6 +185,20 @@ def test_personal_read_survives_reconnect_without_marking_channel_or_work_done(
     assert note["attention"]["state"] == "READ" and not note["read"] and note["status"] == "ACCEPTED"
     status, detail = _call(rebuilt, f"/v1/workbench/works/{work_id}/status", "reader")
     assert status == 200 and all(e["event_type"] != "work.notification_attention" for e in detail["events"])
+    # 重連後從實際派送渠道搜尋，再由通知回到同一份未完成的工作。
+    status, page = _call(rebuilt, "/v1/search?channel=contact", "reader")
+    assert status == 200 and [row["work_id"] for row in page["items"]] == [work_id]
+    match, = page["items"]
+    assert match["tenant_id"] == store["tenant_id"] and match["matched_by"] == ["channel"]
+    assert match["status"] == detail["status"] and "contact" in match["channels"]
+    status, empty = _call(rebuilt, "/v1/search?channel=contact&order_ref=unrelated", "reader")
+    assert status == 200 and empty["items"] == [] and empty["view_state"] == "EMPTY"
+    status, link = _call(rebuilt, f"/v1/links/work/{work_id}?source=notification", "reader")
+    assert status == 200 and link["source"] == "notification"
+    assert link["work"]["work_id"] == work_id and link["work"]["completed"] is False
+    assert link["work"]["notifications"] == detail["notifications"]
+    assert any(n["id"] == nid and n["status"] == "ACCEPTED" and n["required_for_completion"]
+               for n in detail["notifications"])
     with rebuilt._workspace.repository.short_tx(store["tenant_id"]) as tx:
         assert tx.execute(
             """SELECT count(*) FROM work_event WHERE tenant_id=%s AND work_id=%s

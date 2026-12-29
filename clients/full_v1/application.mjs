@@ -70,6 +70,8 @@ function checkProgress(context, id, data) {
   const bound = row => object(row) && (row.tenant_id === undefined || sameTenant(row)) &&
     (row.work_id === undefined || row.work_id === id || (sameTenant(row.work_id) && row.work_id.id === id));
   const valid = condition => check(condition, 'INVALID_RESPONSE');
+  if (data.completion_conditions !== undefined) valid(Array.isArray(data.completion_conditions) &&
+    data.completion_conditions.every(text));
   for (const field of ['segments', 'notifications']) {
     const rows = data[field] ?? [];
     valid(Array.isArray(rows) && new Set(rows.map(row => row?.id)).size === rows.length);
