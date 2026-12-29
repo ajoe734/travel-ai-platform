@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,11 @@ from common import (
 )
 from branch_routing import route_task
 from control_plane.infra.queue_repo import enqueue_event
-from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+from control_plane.infra.runtime_repo import (
+    load_runtime_state,
+    runtime_state_lock,
+    save_runtime_state,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -543,9 +548,46 @@ def trim_seen_events(state: dict[str, Any], max_entries: int) -> None:
     state["seen_event_keys"] = dict(ordered[-max_entries:])
 
 
-def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> bool:
+def _apply_watcher_state(target: dict[str, Any], source: dict[str, Any], max_seen_events: int) -> None:
+    """Merge only watcher-owned fields so other writers' pauses and workers survive."""
+    if source.get("initialized_at") and not target.get("initialized_at"):
+        target["initialized_at"] = source["initialized_at"]
+    if source.get("last_scan_at"):
+        target["last_scan_at"] = source["last_scan_at"]
+    target.setdefault("watcher", {})["task_snapshots"] = deepcopy(
+        (source.get("watcher") or {}).get("task_snapshots", {})
+    )
+    target.pop("tasks", None)
+    target["pending_handoff_keys"] = list(source.get("pending_handoff_keys") or [])
+    target_seen = target.setdefault("seen_event_keys", {})
+    source_seen = source.get("seen_event_keys") or {}
+    if isinstance(source_seen, dict):
+        for key, value in source_seen.items():
+            if key not in target_seen or str(value) > str(target_seen[key]):
+                target_seen[key] = value
+    trim_seen_events(target, max_seen_events)
+
+
+def _persist_watcher_state(config: dict[str, Any], state: dict[str, Any], max_seen_events: int) -> None:
+    if not (config.get("paths") or {}).get("state_file"):
+        save_runtime_state(config, state)
+        return
+    with runtime_state_lock(config):
+        fresh = load_runtime_state(config)
+        _apply_watcher_state(fresh, state, max_seen_events)
+        save_runtime_state(config, fresh)
+
+
+def run_scan(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    replay: bool,
+    *,
+    persist: bool = True,
+) -> bool:
     status = load_status(config)
     snapshot = build_snapshot(config, status)
+    max_seen_events = int(config.get("watcher", {}).get("max_seen_events", 2000))
     is_first_run = not state.get("initialized_at")
     if is_first_run and not replay and not config.get("watcher", {}).get("replay_on_start", False):
         state["initialized_at"] = utc_now()
@@ -553,7 +595,8 @@ def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> boo
         state.setdefault("watcher", {})["task_snapshots"] = snapshot["tasks"]
         state.pop("tasks", None)
         state["pending_handoff_keys"] = snapshot["pending_handoff_keys"]
-        save_runtime_state(config, state)
+        if persist:
+            _persist_watcher_state(config, state, max_seen_events)
         return False
 
     events = compute_events(state, snapshot, config)
@@ -583,8 +626,9 @@ def run_scan(config: dict[str, Any], state: dict[str, Any], replay: bool) -> boo
     state.setdefault("watcher", {})["task_snapshots"] = snapshot["tasks"]
     state.pop("tasks", None)
     state["pending_handoff_keys"] = snapshot["pending_handoff_keys"]
-    trim_seen_events(state, int(config.get("watcher", {}).get("max_seen_events", 2000)))
-    save_runtime_state(config, state)
+    trim_seen_events(state, max_seen_events)
+    if persist:
+        _persist_watcher_state(config, state, max_seen_events)
     return changed
 
 

@@ -225,9 +225,47 @@ def worker_supports_approval_resume(worker: dict[str, Any]) -> bool:
     )
 
 
-def trim_worker_history(state: dict[str, Any], max_entries: int) -> None:
+def trim_worker_history(
+    state: dict[str, Any],
+    max_entries: int,
+    *,
+    now: datetime | str | None = None,
+) -> None:
     workers = state.get("workers", {})
     if len(workers) <= max_entries:
         return
-    ordered = sorted(workers.items(), key=lambda item: item[1].get("last_event_at") or "")
-    state["workers"] = dict(ordered[-max_entries:])
+    current = parse_iso_utc(now) if isinstance(now, str) else now
+    current = current or datetime.now(timezone.utc)
+    queue_events = (state.get("queue") or {}).get("events") or {}
+    protected: dict[str, Any] = {}
+    discardable: list[tuple[str, Any]] = []
+    for run_id, worker in workers.items():
+        if not isinstance(worker, Mapping):
+            discardable.append((run_id, worker))
+            continue
+        resume_at = parse_iso_utc(worker.get("redispatch_after"))
+        has_active_cooldown = resume_at is not None and resume_at > current
+        event_id = worker.get("queue_event_id")
+        event_record = queue_events.get(event_id) if event_id and isinstance(queue_events, Mapping) else None
+        has_open_event = isinstance(event_record, Mapping) and str(event_record.get("status") or "").strip().lower() not in {
+            "completed",
+            "failed",
+            "done",
+        }
+        if is_active_worker(worker) or not is_terminal_worker(worker) or has_active_cooldown or has_open_event:
+            protected[run_id] = worker
+        else:
+            discardable.append((run_id, worker))
+    budget = max(0, int(max_entries) - len(protected))
+    if len(discardable) <= budget:
+        return
+    ordered = sorted(
+        discardable,
+        key=lambda item: (item[1].get("last_event_at") or "") if isinstance(item[1], Mapping) else "",
+    )
+    kept_discardable = dict(ordered[-budget:]) if budget > 0 else {}
+    state["workers"] = {
+        run_id: worker
+        for run_id, worker in workers.items()
+        if run_id in protected or run_id in kept_discardable
+    }

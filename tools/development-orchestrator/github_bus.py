@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from common import parse_iso_utc as _parse_iso
@@ -4824,25 +4825,57 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bool:
+@dataclass(frozen=True)
+class GitHubSyncResult:
+    changed: bool
+    status: str  # "succeeded" | "skipped" | "offline" | "disabled"
+    reason: str | None = None
+    error: str | None = None
+
+
+def github_sync_skip_reason(config: dict[str, Any]) -> str | None:
+    """Return why sync_github_bus_result will return without calling GitHub."""
     bus_cfg = config.get("github_bus", {}) or {}
     if not bus_cfg.get("enabled", False):
-        return False
+        return "disabled"
+    try:
+        bus_state = load_bus_state(config)
+    except KeyError:
+        return None
+    if should_skip_for_offline_backoff(config, bus_state):
+        return "offline_backoff"
+    last_sync = _parse_iso(bus_state.get("last_sync_at"))
+    interval = int(bus_cfg.get("poll_interval_seconds", 30))
+    if last_sync and (_iso_now_dt() - last_sync).total_seconds() < interval:
+        return "poll_interval"
+    return None
+
+
+def sync_github_bus_result(config: dict[str, Any], runtime_state: dict[str, Any]) -> GitHubSyncResult:
+    bus_cfg = config.get("github_bus", {}) or {}
+    if not bus_cfg.get("enabled", False):
+        return GitHubSyncResult(False, "disabled", reason="disabled")
 
     bus_state = load_bus_state(config)
     if should_skip_for_offline_backoff(config, bus_state):
-        return False
+        return GitHubSyncResult(
+            False,
+            "skipped",
+            reason="offline_backoff",
+            error=bus_state.get("last_error"),
+        )
 
     last_sync = _parse_iso(bus_state.get("last_sync_at"))
     interval = int(bus_cfg.get("poll_interval_seconds", 30))
     if last_sync and (_iso_now_dt() - last_sync).total_seconds() < interval:
-        return False
+        return GitHubSyncResult(False, "skipped", reason="poll_interval")
 
     repo = infer_repo_slug(config, bus_state)
     if not repo:
-        mark_offline(config, bus_state, "Could not infer GitHub repo slug from config or git remote.")
+        error = "Could not infer GitHub repo slug from config or git remote."
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(False, "offline", reason="missing_repo", error=error)
 
     status = load_status(config)
     bus_state["repo"] = repo
@@ -4866,15 +4899,21 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         bus_state["offline_until"] = None
         bus_state["last_error"] = None
         save_bus_state(config, bus_state)
-        return changed
+        return GitHubSyncResult(changed, "succeeded")
     except GitHubBusOffline as exc:
-        mark_offline(config, bus_state, str(exc))
+        error = str(exc)
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(False, "offline", reason="offline", error=error)
     except Exception as exc:  # pragma: no cover - defensive bus isolation
-        mark_offline(config, bus_state, f"GitHub bus error: {trim_text(str(exc), 600)}")
+        error = f"GitHub bus error: {trim_text(str(exc), 600)}"
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(False, "offline", reason="error", error=error)
+
+
+def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bool:
+    return sync_github_bus_result(config, runtime_state).changed
 
 
 if __name__ == "__main__":

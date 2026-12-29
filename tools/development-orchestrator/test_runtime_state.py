@@ -291,5 +291,47 @@ class StateDigestTests(unittest.TestCase):
         self.assertNotIn("failure_backoff_until", migrated["chair_review"])
         self.assertEqual(migrated["chair_review"]["cooldown_until"], "2026-01-01T00:00:00Z")
 
+
+class RuntimeStateLockTests(unittest.TestCase):
+    def test_update_runtime_state_serializes_concurrent_writers(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            config = {
+                "paths": {
+                    "state_file": str(state_path),
+                    "event_queue": str(Path(tmpdir) / "queue.jsonl"),
+                }
+            }
+            runtime_state.save_runtime_state(config, runtime_state.default_state())
+            errors: list[BaseException] = []
+
+            def add_pause(name: str, delay: float) -> None:
+                try:
+                    def mutate(state: dict) -> None:
+                        time.sleep(delay)
+                        state.setdefault("provider_pauses", {})[name] = {
+                            "kind": "auth",
+                            "scope": "lane",
+                            "lane_id": name,
+                        }
+                    runtime_state.update_runtime_state(config, mutate)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=add_pause, args=("claude", 0.08))
+            t2 = threading.Thread(target=add_pause, args=("codex", 0.02))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+            self.assertEqual(errors, [])
+            restored = runtime_state.load_runtime_state(config)
+            self.assertEqual(set(restored["provider_pauses"]), {"claude", "codex"})
+
+
 if __name__ == "__main__":
     unittest.main()

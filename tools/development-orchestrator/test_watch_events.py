@@ -407,5 +407,77 @@ class RenderWakeupMessageTests(unittest.TestCase):
             self.assertEqual(watch_events.build_branch_protocol_block(**kwargs), "")
 
 
+class WatcherPersistenceTests(unittest.TestCase):
+    def _config(self, root: Path) -> dict:
+        status_path = root / "ai-status.json"
+        status_path.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {"id": "T-1", "status": "in_progress", "owner": "Claude", "reviewer": "Codex"}
+                    ],
+                    "handoffs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "status_field": "status",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+                "handoffs_path": "handoffs",
+            },
+            "paths": {
+                "status_file": str(status_path),
+                "state_file": str(root / "state.json"),
+                "event_queue": str(root / "queue.jsonl"),
+                "activity_log": str(root / "activity.jsonl"),
+            },
+            "events": {"enqueue_runtime_events": False},
+            "watcher": {"max_seen_events": 2000},
+        }
+
+    def test_run_scan_with_persist_false_does_not_write_state_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config = self._config(root)
+            state_path = Path(config["paths"]["state_file"])
+            state = {"initialized_at": "2027-01-01T00:00:00Z", "watcher": {"task_snapshots": {}}, "seen_event_keys": {}}
+
+            watch_events.run_scan(config, state, replay=False, persist=False)
+
+            self.assertFalse(state_path.exists())
+            self.assertIn("T-1", state["watcher"]["task_snapshots"])
+
+    def test_run_scan_persist_true_merges_without_overwriting_other_writers(self) -> None:
+        from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            config = self._config(root)
+            stale = load_runtime_state(config)
+            stale["initialized_at"] = "2027-01-01T00:00:00Z"
+            stale["provider_pauses"] = {"old": {"kind": "auth", "scope": "lane", "lane_id": "old"}}
+            save_runtime_state(config, stale)
+
+            # Simulate another writer updating pauses and adding a worker while scan runs.
+            external = load_runtime_state(config)
+            external["provider_pauses"] = {"codex": {"kind": "auth", "scope": "lane", "lane_id": "codex"}}
+            external["dispatch_pauses"] = [{"task_id": "T-1", "provider": "codex"}]
+            external["workers"] = {"run-live": {"run_id": "run-live", "status": "running", "pid": 12345}}
+            save_runtime_state(config, external)
+
+            watch_events.run_scan(config, stale, replay=False, persist=True)
+
+            saved = json.loads(Path(config["paths"]["state_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(set(saved["provider_pauses"]), {"codex"})
+            self.assertEqual(saved["dispatch_pauses"], [{"task_id": "T-1", "provider": "codex"}])
+            self.assertIn("run-live", saved["workers"])
+            self.assertIn("T-1", saved["watcher"]["task_snapshots"])
+
+
 if __name__ == "__main__":
     unittest.main()

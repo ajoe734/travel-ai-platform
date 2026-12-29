@@ -1,11 +1,18 @@
 """Canonical runtime-state repository and migrations."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
-from common import config_path, load_json, parse_iso_utc, utc_now, write_json_if_changed
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+
+from common import config_path, ensure_parent, load_json, parse_iso_utc, utc_now, write_json_if_changed
 from control_plane.domain.worker_lifecycle import (
     ACTIVE_WORKER_STATUSES,
     TERMINAL_WORKER_STATUSES,
@@ -262,6 +269,42 @@ def prune_worker_records(state: dict[str, Any]) -> None:
             continue
         keep[run_id] = worker
     state["workers"] = keep
+
+def runtime_state_lock_path(config: dict[str, Any]) -> Path:
+    state_path = config_path(config, "state_file")
+    return state_path.with_name(f".{state_path.name}.lock")
+
+
+@contextmanager
+def runtime_state_lock(config: dict[str, Any]):
+    """Hold a short cross-process lock around a runtime-state read-merge-write."""
+    if not (config.get("paths") or {}).get("state_file"):
+        yield
+        return
+    lock_path = runtime_state_lock_path(config)
+    ensure_parent(lock_path)
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+def update_runtime_state(
+    config: dict[str, Any],
+    mutator: Callable[[dict[str, Any]], Any],
+) -> tuple[dict[str, Any], Any]:
+    """Run a fast in-memory read-modify-write under the shared state lock."""
+    with runtime_state_lock(config):
+        state = load_runtime_state(config)
+        result = mutator(state)
+        save_runtime_state(config, state)
+        return state, result
+
 
 def load_runtime_state(config: dict[str, Any]) -> dict[str, Any]:
     state = migrate_state(load_json(config_path(config, "state_file"), default=default_state()))
