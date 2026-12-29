@@ -287,7 +287,7 @@ class Scenario:
                          owner=lease["owner"], owner_epoch=1, owner_revision=0, work=ref(x, x["work"]),
                          work_revision=1, case_revision=1, resource=link["resource"], purpose="BOOK",
                          demand_revision=1)
-                return dict(read=lambda _c: agent.View(b, [], [], []), model=lambda _: dict(tool="draft"),
+                return dict(read=lambda _c: agent.View(b, [], [], []), model=lambda _: dict(response=same_ai_text),
                             holder="worker", delivery=deliver_ai)
 
         merchant = login(x, actor)

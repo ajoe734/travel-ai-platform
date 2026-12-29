@@ -321,16 +321,17 @@ def test_ai_response_from_formal_turn_paths_requires_separate_authorization(
         return event
 
     if path_kind == "knowledge":
-        from tests.db.full_v1_source_context.test_knowledge import REQUEST, indexed, install  # noqa: F401
-        from tests.db.full_v1_source_context.test_knowledge import stores as k_stores  # noqa: F401
+        import inspect
+        from db.seeds import full_v1 as seed
+        from services.organization.context import StoreSession
+        from tests.db.full_v1_source_context.test_knowledge import REQUEST, indexed as k_indexed, install
         from tests.db.full_v1_source_context.test_ragflow_isolation import _FakeRetrievalTransport, _ret_ok
         from tests.full_v1.acceptance.test_cross_channel_knowledge import judged
-        from services.organization.context import StoreSession
 
-        with psycopg.connect(conn.info.dsn):
-            pass
+        inspect.unwrap(install)(admin_database_url)
+        with psycopg.connect(admin_database_url) as admin:
+            admin.execute("UPDATE store_membership SET store_role='MANAGER' WHERE actor_id=%s", (actor,))
         # 以原測試的 conn/stores 在同一 tenant 建立最小 knowledge fixture。
-        from db.repository import full_v1 as fv1_mod
         with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
             org_id = conn.execute("SELECT organization_id::text FROM tenant WHERE id=%s", (tenant,)).fetchone()[0]
             sid, account, conversation = room(conn, x, "LINE", thread, [x["case"]])
@@ -353,30 +354,32 @@ def test_ai_response_from_formal_turn_paths_requires_separate_authorization(
                            owner=lease["owner"], owner_epoch=1, owner_revision=0, work=ref(x, x["work"]),
                            work_revision=1, case_revision=1, resource=link["resource"], purpose="POLICY",
                            demand_revision=1)
-        from tests.db.full_v1_source_context.test_knowledge import indexed as k_indexed
-        store_session = StoreSession(connect(), org_id, actor)
-        selected = store_session.switch(tenant)
-        retrieval = k_indexed(store_session, selected, x, "traveler_visible")
-        chunk, = retrieval.transport._responses[0].body["data"]["chunks"]
-        retrieval = replace(retrieval, transport=_FakeRetrievalTransport([_ret_ok([chunk])]))
+        with connect() as k_conn:
+            store_session = StoreSession(k_conn, org_id, actor)
+            selected = store_session.switch(tenant)
+            with store_session.command(selected) as ctx:
+                seed.itinerary(ctx.conn, x)
+            retrieval = k_indexed(store_session, selected, x, "traveler_visible")
+            chunk, = retrieval.transport._responses[0].body["data"]["chunks"]
+            retrieval = replace(retrieval, transport=_FakeRetrievalTransport([_ret_ok([chunk])]))
 
-        def make_response(ctx, turn):
-            ev = make_ai_event(2, link["identity_grant"], event_id=ai_id, content_ref=ai_ref)
-            return TextReplyResult(thread={}, event=ev, rendered_text=ai_text)
+            def make_response(ctx, turn):
+                ev = make_ai_event(2, link["identity_grant"], event_id=ai_id, content_ref=ai_ref)
+                return TextReplyResult(thread={}, event=ev, rendered_text=ai_text)
 
-        knowledge_route = KnowledgeRoute(retrieval, "description", judged("FOUND", 1), make_response)
-        route = dict(read=lambda c: agent.View(binding, [], [], []), model=lambda _: REQUEST,
-                     holder="test", knowledge=knowledge_route)
-        merchant = login(x, actor)
-        caps = merchant.capabilities | {"threads:restricted", "threads:pii"}
-        sessions = StaticSessionResolver({"merchant": replace(merchant, capabilities=caps),
-                                          "south": replace(login(other, actor), capabilities=caps)})
-        runtime = ThreadRuntime(connect, lambda *_: True, "MOCK", turns=lambda *_: route,
-                                retain_until=lambda *_: END)
-        app = create_application(sessions=sessions, repository=PostgresWorkbenchRepository(connect, actor_id=actor),
-                                 environment="MOCK", connector=OtaDelayedPublicationMock(), threads=runtime)
-        status, result, _ = call(app, "POST", f"/v1/threads/{thread}/turn", body=dict(session_id=sid))
-        assert status == 200 and result == {"status": "FOUND", "event_id": ai_id}
+            knowledge_route = KnowledgeRoute(retrieval, "description", judged("FOUND", 1), make_response)
+            route = dict(read=lambda c: agent.View(binding, [], [], []), model=lambda _: REQUEST,
+                         holder="test", knowledge=knowledge_route)
+            merchant = login(x, actor)
+            caps = merchant.capabilities | {"threads:restricted", "threads:pii"}
+            sessions = StaticSessionResolver({"merchant": replace(merchant, capabilities=caps),
+                                              "south": replace(login(other, actor), capabilities=caps)})
+            runtime = ThreadRuntime(connect, lambda *_: True, "MOCK", turns=lambda *_: route,
+                                    retain_until=lambda *_: END)
+            app = create_application(sessions=sessions, repository=PostgresWorkbenchRepository(connect, actor_id=actor),
+                                     environment="MOCK", connector=OtaDelayedPublicationMock(), threads=runtime)
+            status, result, _ = call(app, "POST", f"/v1/threads/{thread}/turn", body=dict(session_id=sid))
+            assert status == 200 and result == {"status": "FOUND", "event_id": ai_id}
         seq = 2
     else:
         with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
@@ -407,7 +410,7 @@ def test_ai_response_from_formal_turn_paths_requires_separate_authorization(
                         rendered_text=ai_text,
                         submit=lambda: DeliveryReceipt("DELIVERED", "line-msg", "v1", VERIFIED, VERIFIED))
 
-        route = dict(read=lambda c: agent.View(binding, [], [], []), model=lambda _: dict(tool="draft"),
+        route = dict(read=lambda c: agent.View(binding, [], [], []), model=lambda _: dict(response=ai_text),
                      holder="worker", delivery=deliver)
         merchant = login(x, actor)
         caps = merchant.capabilities | {"threads:restricted", "threads:pii"}
@@ -457,7 +460,7 @@ def test_ai_response_from_formal_turn_paths_requires_separate_authorization(
 
         runtime_no_retain = replace(runtime, retain_until=None,
                                     turns=lambda *_: dict(read=lambda c: agent.View(binding_2, [], [], []),
-                                                          model=lambda _: dict(tool="draft"), holder="worker",
+                                                          model=lambda _: dict(response=ai_text), holder="worker",
                                                           delivery=deliver_no_store))
         app_no_retain = create_application(sessions=sessions,
                                            repository=PostgresWorkbenchRepository(connect, actor_id=actor),
@@ -569,7 +572,7 @@ def test_same_case_text_voice_ai_handoff_and_audio_message_distinction(
                  owner=lease["owner"], owner_epoch=1, owner_revision=0, work=ref(x, x["work"]),
                  work_revision=1, case_revision=1, resource=line_link["resource"], purpose="BOOK",
                  demand_revision=1)
-        return dict(read=lambda _c: agent.View(b, [], [], []), model=lambda _: dict(tool="draft"),
+        return dict(read=lambda _c: agent.View(b, [], [], []), model=lambda _: dict(response=ai_text),
                     holder="worker", delivery=deliver)
 
     opt_in = ChannelOptIn(tenant, line_account, "MOCK", "LINE", "guest", "GRANTED", "CUSTOMER_REPLY",
