@@ -32,7 +32,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
-from control_plane.domain.chair_policy import CANCELLED_CI_RETRY, candidate_ci_recovery_identity
+from control_plane.domain.chair_policy import CANCELLED_CI_RETRY, HANDOFF_KEYS, candidate_ci_recovery_identity
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -3459,12 +3459,18 @@ query($owner: String!, $name: String!, $number: Int!) {
       baseRef {
         branchProtectionRule {
           requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution
+          requiredStatusChecks { context app { slug } }
           requiresCommitSignatures requiresDeployments lockBranch requiresStrictStatusChecks
           requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews
           requiresLinearHistory restrictsPushes
         }
         rules(first: 100) {
-          nodes { type repositoryRuleset { updatedAt } parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } }
+          pageInfo { hasNextPage }
+          nodes { type repositoryRuleset { updatedAt } parameters {
+            ... on RequiredStatusChecksParameters {
+              strictRequiredStatusChecksPolicy requiredStatusChecks { context integrationId }
+            }
+          } }
         }
       }
     }
@@ -3539,6 +3545,34 @@ def _normal_rule(rule: Any) -> dict[str, Any] | None:
     }
 
 
+def _only_check_requirements(base_ref: dict[str, Any], protection: dict[str, Any]) -> bool:
+    """恢復需要完整的規則與來源。其餘限制可能另有阻礙，保留原本的唯讀診斷。"""
+    rules = base_ref["rules"]
+    if (rules.get("pageInfo") or {}).get("hasNextPage") is not False:
+        return False
+    if any(protection.get(flag) for flag in _PROTECTION_FLAGS if flag != "requiresStatusChecks"):
+        return False
+    if protection.get("requiresStatusChecks"):
+        checks = base_ref["branchProtectionRule"].get("requiredStatusChecks")
+        if not isinstance(checks, list) or not checks or not all(
+            isinstance(check, dict) and isinstance(check.get("context"), str) and "app" in check
+            and (check["app"] is None or isinstance(check["app"], dict) and check["app"].get("slug") == "github-actions")
+            for check in checks
+        ):
+            return False
+        if {check["context"] for check in checks} != set(protection["requiredStatusCheckContexts"]):
+            return False
+    for rule in rules["nodes"]:
+        if rule["type"] != "REQUIRED_STATUS_CHECKS":
+            return False
+        params = rule["parameters"]
+        # 規則集若限定 integration，僅靠動態工作流名稱不能證明該 App 身分。
+        if (params.get("strictRequiredStatusChecksPolicy") is not False or not params["requiredStatusChecks"]
+                or any(check.get("integrationId", "unknown") is not None for check in params["requiredStatusChecks"])):
+            return False
+    return True
+
+
 def _merge_facts(repo: str, number: int) -> dict[str, Any]:
     owner, _, name = repo.partition("/")
     try:
@@ -3587,6 +3621,8 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
         "review_decision": str(pull.get("reviewDecision") or "").upper(),
         "contexts": sorted(set(contexts)),
         "rules": rules,
+        "only_checks": (repository["squashMergeAllowed"] and "reviewDecision" in pull
+                        and not payload.get("errors") and _only_check_requirements(base_ref, protection)),
         # 送出是否會被接受所依據的儲存庫設定與分支規則，用來判斷遭拒後條件是否改變。
         "eligibility": {
             "auto_merge_allowed": repository["autoMergeAllowed"],
@@ -3599,21 +3635,21 @@ def _merge_facts(repo: str, number: int) -> dict[str, Any]:
     }
 
 
-def _required_check_gap(context: str, observation: dict[str, Any]) -> tuple[str, str] | None:
+def _required_check_gap(context: str, observation: dict[str, Any]) -> dict[str, Any] | None:
     """分支保護要求的檢查為何不算通過。None 代表看不出缺口。"""
     checks = [
         check for check in observation.get("statusCheckRollup") or []
         if isinstance(check, dict) and context in (check.get("name"), check.get("context"))
     ]
     if not checks:
-        return "required_check_missing", f"Required check '{context}' has no result for this head."
+        return {"reason": "required_check_missing", "detail": f"Required check '{context}' has no result for this head."}
     latest = max(checks, key=lambda check: str(check.get("startedAt") or ""))
     # commit status 只有 state，check run 分成 status 與 conclusion。
     outcome = str(latest.get("conclusion") or latest.get("state") or "").upper()
     if outcome in {"", "PENDING", "EXPECTED"}:
-        return "required_check_pending", f"Required check '{context}' has not completed."
+        return {"reason": "required_check_pending", "detail": f"Required check '{context}' has not completed."}
     if outcome not in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
-        return "required_check_failed", f"Required check '{context}' concluded {outcome}."
+        return {"reason": "required_check_failed", "detail": f"Required check '{context}' concluded {outcome}."}
     runs = {
         run["id"]: run for run in observation.get("workflowRuns") or []
         if isinstance(run, dict) and isinstance(run.get("id"), int) and _parse_iso(run.get("created_at"))
@@ -3630,15 +3666,19 @@ def _required_check_gap(context: str, observation: dict[str, Any]) -> tuple[str,
     if newest is source:
         return None
     if str(newest.get("status") or "").upper() != "COMPLETED":
-        return "required_check_pending", f"Newer run {newest['id']} may still report required check '{context}'."
+        return {"reason": "required_check_pending",
+                "detail": f"Newer run {newest['id']} may still report required check '{context}'."}
     # GitHub 不公開判定細節。這是由執行順序和 BLOCKED 推得的原因。
-    return (
-        "required_check_superseded",
-        f"Required check '{context}' succeeded in run {source['id']}, but newer run {newest['id']} "
-        f"({newest.get('display_title') or newest.get('name')}, {newest.get('conclusion')}) of the same workflow "
-        "reported no such check, which likely hides the earlier success from branch protection. "
-        "A fresh full-CI run on this head is needed.",
-    )
+    return {
+        "reason": "required_check_superseded",
+        "context": context, "source_run_id": source["id"], "newer_run_id": newest["id"],
+        "detail": (
+            f"Required check '{context}' succeeded in run {source['id']}, but newer run {newest['id']} "
+            f"({newest.get('display_title') or newest.get('name')}, {newest.get('conclusion')}) of the same workflow "
+            "reported no such check, which likely hides the earlier success from branch protection. "
+            "A fresh full-CI run on this head is needed."
+        ),
+    }
 
 
 def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]) -> dict[str, Any]:
@@ -3669,9 +3709,9 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
     if (facts.get("head"), facts.get("merge_state")) != (observation.get("headRefOid"), state):
         return result("observation_changed", f"PR #{number} changed while its merge requirements were read.")
 
-    gap = next(filter(None, (_required_check_gap(name, observation) for name in facts["contexts"])), None)
-    if gap:
-        reason, detail = gap
+    gaps = [gap for name in facts["contexts"] if (gap := _required_check_gap(name, observation))]
+    if gaps:
+        reason, detail = gaps[0]["reason"], gaps[0]["detail"]
     elif facts["review_decision"] in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}:
         reason, detail = "review_required", f"GitHub review decision is {facts['review_decision']}."
     elif state == "BEHIND":
@@ -3683,7 +3723,16 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
     allowed = facts["auto_merge_allowed"]
     if not allowed:
         detail += " Repository does not allow auto-merge, so nothing is submitted until this clears."
-    return result(reason, detail, ready=allowed)
+    superseded = [gap for gap in gaps if gap["reason"] == "required_check_superseded"]
+    readiness = result(reason, detail, ready=allowed and not superseded)
+    if (superseded and len(superseded) == len(gaps) and state == "BLOCKED" and facts["only_checks"]
+            and facts["review_decision"] in {"", "APPROVED"}
+            and "reviewDecision" in observation
+            and facts["review_decision"] == str(observation["reviewDecision"] or "").upper()):
+        readiness["shadowed_checks"] = [
+            {key: gap[key] for key in ("context", "source_run_id", "newer_run_id")} for gap in superseded
+        ]
+    return readiness
 
 
 def _integration_tip(config: dict[str, Any], integration_ref: str = "origin/dev") -> str:

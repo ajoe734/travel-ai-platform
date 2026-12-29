@@ -5376,7 +5376,8 @@ class _MergeReadinessFixture(unittest.TestCase):
                                             "pullRequest": {
                 **{key: self.pr[key] for key in ("headRefOid", "baseRefName", "mergeStateStatus")},
                 "reviewDecision": self.pr["reviewDecision"] or None,
-                "baseRef": {"branchProtectionRule": self.protection, "rules": {"nodes": self.rules}}, **self.facts,
+                "baseRef": {"branchProtectionRule": self.protection,
+                            "rules": {"nodes": self.rules, "pageInfo": {"hasNextPage": False}}}, **self.facts,
             }}}}
         elif args[0] == "api" and "/actions/runs?" in args[1]:
             if self.runs_error:
@@ -5985,6 +5986,7 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
             "owner", "reviewer", "candidate_branch", "candidate_sha", "candidate_generation"
         )}
         self.save_task()
+        self.protection["requiredStatusChecks"] = [{"context": "validate", "app": {"slug": "github-actions"}}]
         self.labels = {"ci-full"}
         self.edits = []
         self.add_run(52474537074, "pr-full", "07:38:48", "success", *self.BROWSER_JOBS, browser=True)
@@ -6044,6 +6046,23 @@ class RequiredCheckRecoveryTests(DispatchEnvironmentIsolation, _MergeReadinessFi
         self.assertEqual([args[-1] for args in self.merges], [self.SHA])
         self.assertEqual(self.task["merge_sha"], self.MERGE_SHA)
         self.assertEqual(self.edits, ["--remove-label", "--add-label"])
+
+    def test_readiness_keeps_diagnosis_but_excludes_other_requirements(self):
+        self.allowed = True
+        observation = github_bus.candidate_pr_observation(self.REPO, self.NUMBER)
+        readiness = github_bus.evaluate_merge_readiness(self.REPO, self.NUMBER, observation)
+        self.assertFalse(readiness["ready"])
+        self.assertEqual(readiness["shadowed_checks"], [
+            {"context": "validate", "source_run_id": 52474537110, "newer_run_id": 52478808179},
+        ])
+        for extra in ({"requiresConversationResolution": True}, {"requiresStrictStatusChecks": True},
+                      {"requiredStatusChecks": [{"context": "validate", "app": {"slug": "other"}}]},
+                      {"requiredStatusCheckContexts": ["validate", "zzz"]}, {"requiredStatusChecks": None}):
+            with self.subTest(extra=extra), mock.patch.dict(self.protection, extra):
+                readiness = github_bus.evaluate_merge_readiness(self.REPO, self.NUMBER, observation)
+                self.assertEqual(readiness["reason"], "required_check_superseded")
+                self.assertNotIn("shadowed_checks", readiness)
+                self.assertFalse(readiness["ready"])
 
 
 class IntegrationTipTests(unittest.TestCase):
