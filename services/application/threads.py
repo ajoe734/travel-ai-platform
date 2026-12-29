@@ -2,7 +2,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import timezone
+from datetime import datetime, timezone
 import json
 from uuid import UUID, uuid4
 
@@ -701,19 +701,23 @@ def _production_account(connector):
 def create_application(*, sessions, repository, connector, threads, source_reader=None, ai_owner=None,
                        organization_id=None, onboarding=None, onboarding_dispatcher=None,
                        environment="PRODUCTION",
-                       traveler_binding=None, mock_traveler_authorization=None,
+                       traveler_binding=None, traveler_brands=None, mock_traveler_authorization=None,
                        booking_source=None, refund_source=None, reporting=None,
+                       complaint_deadline=None, traveler_verifier=None, traveler_attachments=None,
                        booking=None, refunds=None, journey=None, inbound_event=None):
     """沿用同一應用入口。預設要求受管登入，只有明確的隔離環境才能載入合成依賴。"""
     from collections.abc import Mapping
-    from datetime import datetime
     from functools import partial
     from services.workbench.service import WorkbenchService
     from services.workbench.repository import PostgresWorkbenchRepository
+    from . import complaints
     from .booking import Booking
     from .refunds import Refunds
     from .store import StoreServices
-    from .traveler import TravelerWork, project_work
+    from .traveler import (
+        AFTERCARE_READ, CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY,
+        TravelerWork, project_work,
+    )
     from .workspace import Workspace
 
     if (not isinstance(repository, PostgresWorkbenchRepository) or not repository._actor_id
@@ -736,6 +740,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
           or any(dep is not None for dep in (journey, booking, refunds, inbound_event, mock_traveler_authorization))):
         raise ValueError("需要正式登入與對話授權")
 
+    refund_review = None
     if booking_source is not None or refund_source is not None:
         if (not callable(traveler_binding) or not threads or not callable(threads.authorize)
                 or any(dep is not None for dep in (journey, booking, refunds, mock_traveler_authorization))):
@@ -744,6 +749,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
             booking = Booking(repository, threads, booking_source, partial(traveler_binding, purpose="BOOK"))
         if refund_source is not None:
             refunds = Refunds(repository, threads, refund_source, partial(traveler_binding, purpose="REFUND"))
+            refund_review = refunds.for_order
     traveler_capabilities = {"traveler:work:read"}
     if booking is not None:
         traveler_capabilities.add("traveler:booking:confirm")
@@ -751,10 +757,31 @@ def create_application(*, sessions, repository, connector, threads, source_reade
         traveler_capabilities.add("traveler:refund:confirm")
 
     traveler_work = None
+    if complaint_deadline is not None and (not callable(complaint_deadline) or not traveler_binding or not threads):
+        raise ValueError("客訴跟催須有受管身分、渠道及時限來源")
+    if traveler_verifier is not None and (not callable(traveler_verifier) or not traveler_binding or not threads):
+        raise ValueError("旅客驗身須有受管身分目錄及對話授權")
+    if traveler_attachments is not None and (
+        not traveler_binding or not threads
+        or not callable(getattr(traveler_attachments, "list_available", None))
+        or not callable(getattr(traveler_attachments, "resolve", None))
+    ):
+        raise ValueError("旅客補件須有受管附件來源、身分目錄及對話授權")
+    if traveler_brands is not None and (not traveler_binding or not threads or not isinstance(traveler_brands, Mapping)
+            or any(not isinstance(label, str) or not label.strip() or len(label) > 120
+                   for label in traveler_brands.values())):
+        raise ValueError("公開品牌須依據點配置，並具備受管旅客目錄和對話授權")
     if traveler_binding is not None:
         if not callable(traveler_binding) or mock_traveler_authorization is not None:
             raise ValueError("旅客工作需要單一授權目錄")
-        traveler_work = TravelerWork(repository, partial(traveler_binding, purpose="traveler:work:read"), environment)
+        if threads is not None:
+            traveler_capabilities.update({CONTACT_READ, CONTACT_HUMAN, CONTACT_MESSAGE,
+                                          AFTERCARE_READ, complaints.READ, complaints.REOPEN})
+            if traveler_verifier is not None:
+                traveler_capabilities.add(CONTACT_VERIFY)
+        traveler_work = TravelerWork(repository, traveler_binding, environment, threads, traveler_brands or {},
+                                     refund_review=refund_review, complaint_deadline=complaint_deadline,
+                                     verifier=traveler_verifier, attachment_source=traveler_attachments)
     elif mock_traveler_authorization is not None:
         if not callable(mock_traveler_authorization):
             raise ValueError("隔離旅客授權必須可查核")

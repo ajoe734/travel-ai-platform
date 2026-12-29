@@ -12,13 +12,18 @@ import pytest
 from services.organization.context import ExecutionContext
 from services.publication import schedule
 from tests.full_v1.application.test_http_entrypoint import ACTOR, NOW, TENANT, app, call, managed_store, proposal
+from tests.full_v1.application.test_managed_refunds import refundable
 from tests.full_v1.application.test_store_selection import OTHER, stores
+from tests.full_v1.application import test_traveler_complaint as complaint
+from tests.full_v1.application.test_traveler_complaint import aftercare, dispute, handling
+from tests.full_v1.application.test_traveler_contact import guest
 from tests.full_v1.application.test_workspace import WORK, followup, reminders, workspace
 from tests.full_v1.workbench import test_timeline_projection as projected
 from tests.full_v1_application_views.test_external_result_consistency import CountingChannel, approve
 from tests.full_v1_interaction.node_tap import CASES, run_suite
 
-__all__ = ("followup", "managed_store", "reminders", "stores", "workspace")
+__all__ = ("aftercare", "dispute", "followup", "guest", "handling", "managed_store",
+           "refundable", "reminders", "stores", "workspace")
 
 HERE = Path(__file__).parent
 BROWSER_SERVER = HERE.parent / "full_v1_browser/server.mjs"
@@ -228,6 +233,285 @@ def test_personal_attention_round_trip(reminders, mode):
     assert [body["action"] for _, body in attempts] == actions
     assert [e["payload"]["action"] for e in reminders.events] == ([] if rejected else actions)
     assert not reminders.notice["read"] and reminders.work["status"] == "WAITING_INPUT"
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_merchant_follow_up_then_explicitly_resolves_the_original_complaint(handling, lost):
+    command = "/v1/journeys/" + complaint.WORK + "/complain"
+    sent, calls = [], []
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        calls.append(path)
+        if method == "POST":
+            assert path == command
+            sent.append((options["headers"]["HTTP_IDEMPOTENCY_KEY"], options["body"]))
+        response = call(handling.app, method, path, token=token, **options)
+        if method == "POST" and lost:
+            assert response[0] == 200
+            return 504, {}, {}
+        return response
+
+    _run_client(dict(scenario="complaint-merchant", work=complaint.WORK, now=complaint.NOW), dispatch)
+    assert [body for key, body in sent] == [complaint.FOLLOW, complaint.RESOLVE]
+    assert sent[0][0] and sent[1][0] and sent[0][0] != sent[1][0]
+    assert calls == ["/v1/context", handling.path, command, handling.path, command, handling.path]
+    assert [e["event_type"] for e in handling.applied] == ["Complaint.WAITING_CUSTOMER", "Complaint.RESOLVED"]
+
+
+def test_traveler_contact(guest):
+    work = guest.work["id"]
+    original = "/v1/traveler/works/" + work
+    requests = []
+
+    def dispatch(token, method, path, **options):
+        assert token == "guest"
+        if method == "POST":
+            assert path == original + "/human" and options["body"] == {"expected_epoch": 3}
+            assert options["headers"]["HTTP_IDEMPOTENCY_KEY"]
+        else:
+            assert path in ("/v1/context", original)
+        requests.append(path)
+        return call(guest.app, method, path, token=token, **options)
+
+    _run_client(dict(scenario="contact", work=work, now="2026-12-15T14:00:00+08:00"), dispatch)
+    assert requests == ["/v1/context", original, original + "/human", original]
+    assert [event.kind for event in guest.events] == ["REQUEST"]
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_traveler_reopens_on_the_same_verified_order(dispute, lost):
+    original = "/v1/traveler/works/" + complaint.WORK
+    command = "/v1/journeys/" + complaint.WORK + "/complain"
+    requests = []
+
+    def dispatch(token, method, path, **options):
+        assert token == "guest"
+        if method == "POST":
+            assert path == command and options["body"] == complaint.BODY
+            assert options["headers"]["HTTP_IDEMPOTENCY_KEY"]
+        requests.append(path)
+        result = call(dispute.app, method, path, token=token, **options)
+        if method == "POST" and lost:
+            assert result[0] == 200
+            return 504, {}, {}
+        return result
+
+    _run_client(dict(scenario="complaint", work=complaint.WORK, now=complaint.NOW), dispatch)
+    assert requests == ["/v1/context", original, command, original]
+    assert len(dispute.applied) == 1 and not dispute.events
+    assert dispute.status == "REOPENED" and dispute.revision == 4
+
+
+def test_traveler_rechecks_authorized_aftercare_in_the_original_order(aftercare):
+    original = "/v1/traveler/works/" + complaint.WORK
+    requests = []
+
+    def dispatch(token, method, path, **options):
+        assert token == "guest" and method == "GET"
+        requests.append(path)
+        result = call(aftercare.app, method, path, token=token, **options)
+        if requests == ["/v1/context", original]:
+            aftercare.authorized.remove(next(iter(aftercare.progress)))
+        return result
+
+    _run_client(dict(scenario="aftercare", work=complaint.WORK, now=complaint.NOW), dispatch)
+    assert requests == ["/v1/context", original, original]
+    assert not aftercare.events and not aftercare.applied
+
+
+def test_traveler_consents_to_original_refund_after_merchant_review(refundable):
+    state = refundable
+    state.plan["decision"] = {"reason": "OVER_LIMIT"}
+    state.approved = False
+    path = "/v1/traveler/works/" + state.work
+    status, order = state.view()
+    assert status == 200 and "refund_preview" not in order
+    state.approved = True
+    requests = []
+
+    def dispatch(token, method, target, **options):
+        assert token == "guest"
+        if target.endswith("/confirm"):
+            assert set(options["body"]) == {"id", "revision", "payload_hash", "option"}
+            assert options["body"]["option"] == "accept"
+            assert options["headers"]["HTTP_X_APPROVAL_NONCE"] and options["headers"]["HTTP_IDEMPOTENCY_KEY"]
+        requests.append(target)
+        return call(state.app, method, target, token=token, **options)
+
+    _run_client(dict(scenario="refund", work=state.work, now="2028-01-01T00:00:00Z"), dispatch)
+    preview = state.view()[1]["refund_preview"]
+    base = f"/v1/refunds/{preview['id']}/"
+    assert requests == ["/v1/context", path, base + "challenge", base + "confirm", path]
+    assert preview["consent_status"] == "ACCEPTED" and len(state.receipts) == 3
+    state.route.provider.submit.assert_not_called()
+    state.route.provider.lookup.assert_not_called()
+
+
+def test_traveler_consents_to_revised_agency_package(monkeypatch):
+    from tests.full_v1.application.test_booking import PACKAGE_NOW, WORK as PKG_WORK, build_package_harness
+
+    state = build_package_harness(monkeypatch, offline=False)
+    read_path = "/v1/traveler/works/" + PKG_WORK
+    base = f"/v1/bookings/{PKG_WORK}/"
+    challenge_path, confirm_path = base + "challenge", base + "confirm"
+    requests, confirms = [], []
+    revised = False
+
+    def dispatch(token, method, target, **options):
+        nonlocal revised
+        assert token == "guest"
+        requests.append(target)
+        if target == confirm_path:
+            headers = options.get("headers", {})
+            assert set(options["body"]) == {"id", "revision", "payload_hash", "option"}
+            assert options["body"]["option"] == "accept"
+            assert headers.get("HTTP_X_APPROVAL_NONCE") and headers.get("HTTP_IDEMPOTENCY_KEY")
+            confirms.append((headers["HTTP_X_APPROVAL_NONCE"], headers["HTTP_IDEMPOTENCY_KEY"], options["body"]))
+        if not revised and len(confirms) == 1 and target == read_path and requests.count(read_path) == 3:
+            state.revise_v2()
+            revised = True
+        return call(state.app, method, target, token=token, **options)
+
+    _run_client(dict(scenario="package", work=PKG_WORK, now=PACKAGE_NOW.isoformat()), dispatch)
+    assert requests == [
+        "/v1/context", read_path, challenge_path, confirm_path, read_path,
+        read_path, challenge_path, confirm_path, read_path,
+    ]
+    assert len(confirms) == 2
+    assert confirms[0][0] != confirms[1][0]
+    assert confirms[0][1] != confirms[1][1]
+    assert len(state.approvals) == 2 and len(state.consents) == 2
+    assert [c["target_revision"] for c in state.consents] == [1, 2]
+    assert [c["target_hash"] for c in state.consents] == [confirms[0][2]["payload_hash"], confirms[1][2]["payload_hash"]]
+
+
+@pytest.fixture
+def traveler_chat(monkeypatch):
+    from tests.full_v1.application.test_traveler_conversation import chat as make_chat
+    return make_chat.__wrapped__(monkeypatch)
+
+
+def test_traveler_conversation_python_to_node_round_trip(traveler_chat):
+    chat = traveler_chat
+    from tests.full_v1.application.test_traveler_conversation import NOW as CHAT_NOW
+
+    base = f"/v1/traveler/works/{chat.work_id}"
+    sent = []
+    lost_ask = False
+
+    def dispatch(token, method, path, **options):
+        nonlocal lost_ask
+        assert token == "guest"
+        sent.append((method, path))
+        status, data, headers = call(chat.app, method, path, token=token, **options)
+        if method == "POST" and path.startswith(base + "/") and status == 200:
+            chat.sync_revisions()
+            if path == base + "/ask" and not lost_ask:
+                lost_ask = True
+                return 504, {}, {}
+        return status, data, headers
+
+    _run_client(dict(scenario="traveler-conversation", work=chat.work_id, now=CHAT_NOW), dispatch)
+    assert lost_ask is True
+    assert len(chat.events) == 5
+    post_paths = [p for m, p in sent if m == "POST"]
+    assert post_paths == [f"{base}/ask", f"{base}/correct", f"{base}/attach", f"{base}/resume"]
+
+
+def test_traveler_verify_python_to_node_round_trip(traveler_chat):
+    chat = traveler_chat
+    from dataclasses import replace
+    from services.application.traveler import CONTACT_VERIFY
+    from tests.full_v1.application.test_traveler_conversation import CHALLENGE_ID, NOW as CHAT_NOW
+    from tests.full_v1.authorization.test_identity_link import END, TENANT, ref
+
+    READ = "traveler:work:read"
+    # 初始撤銷連結，且僅具 CONTACT_VERIFY 能力；不換分身、不在 dispatch 塞 READ。
+    chat.grants[READ].link["revoked_at"] = CHAT_NOW
+    chat.session = replace(chat.session, capabilities=frozenset({CONTACT_VERIFY}))
+    verified = False
+    rechecked_after_open = False
+
+    def verifier(c, ctx, *, challenge_id, code, key):
+        nonlocal verified
+        if code != "654321":
+            return dict(status="FAILED")
+        verified = True
+        challenge = dict(
+            schema_version="1.1", tenant_id=TENANT,
+            challenge=ref(55) | {"id": challenge_id},
+            conversation=ref(3), channel_identity=ref(5), subject=ref(4),
+            method="OTP", issued_at=CHAT_NOW, verified_at=CHAT_NOW,
+            expires_at=END, evidence_ref=ref(8),
+        )
+        expected = dict(conversation=ref(3), channel_identity=ref(5), subject=ref(4))
+        # 由 verifier 建立／恢復有效連結並更新該旅客實際授權
+        chat.grants[READ].link["revoked_at"] = None
+        chat.grants[READ].link["challenge"] = challenge
+        chat.grants[READ].link["identity"]["proof"] = challenge["evidence_ref"]
+        chat.session = replace(chat.session, capabilities=frozenset({READ, CONTACT_VERIFY}))
+        return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=chat.work_id)
+
+    chat.verifier = verifier
+
+    def dispatch(token, method, path, **options):
+        nonlocal rechecked_after_open
+        assert token == "guest"
+        if method == "GET" and path == f"/v1/traveler/works/{chat.work_id}":
+            if rechecked_after_open:
+                chat.grants[READ].link["revoked_at"] = CHAT_NOW
+            else:
+                rechecked_after_open = True
+        return call(chat.app, method, path, token=token, **options)
+
+    _run_client(dict(scenario="traveler-verify", challengeId=CHALLENGE_ID, work=chat.work_id, now=CHAT_NOW), dispatch)
+    assert verified is True and rechecked_after_open is True
+
+
+def test_traveler_verify_interrupted_response_recovers_via_context(traveler_chat):
+    chat = traveler_chat
+    from dataclasses import replace
+    from services.application.traveler import CONTACT_VERIFY
+    from tests.full_v1.application.test_traveler_conversation import CHALLENGE_ID, NOW as CHAT_NOW
+    from tests.full_v1.authorization.test_identity_link import END, TENANT, ref
+
+    READ = "traveler:work:read"
+    chat.grants[READ].link["revoked_at"] = CHAT_NOW
+    chat.session = replace(chat.session, capabilities=frozenset({CONTACT_VERIFY}))
+    dropped = False
+
+    def verifier(c, ctx, *, challenge_id, code, key):
+        challenge = dict(
+            schema_version="1.1", tenant_id=TENANT,
+            challenge=ref(55) | {"id": challenge_id},
+            conversation=ref(3), channel_identity=ref(5), subject=ref(4),
+            method="OTP", issued_at=CHAT_NOW, verified_at=CHAT_NOW,
+            expires_at=END, evidence_ref=ref(8),
+        )
+        expected = dict(conversation=ref(3), channel_identity=ref(5), subject=ref(4))
+        chat.grants[READ].link["revoked_at"] = None
+        chat.grants[READ].link["challenge"] = challenge
+        chat.grants[READ].link["identity"]["proof"] = challenge["evidence_ref"]
+        chat.session = replace(chat.session, capabilities=frozenset({READ, CONTACT_VERIFY}))
+        return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=chat.work_id)
+
+    chat.verifier = verifier
+
+    def dispatch(token, method, path, **options):
+        nonlocal dropped
+        assert token == "guest"
+        status, data, headers = call(chat.app, method, path, token=token, **options)
+        if method == "POST" and path == "/v1/traveler/verify" and status == 200 and not dropped:
+            dropped = True
+            return 504, {}, {}
+        return status, data, headers
+
+    _run_client(
+        dict(scenario="traveler-verify-interrupted", challengeId=CHALLENGE_ID, work=chat.work_id, now=CHAT_NOW),
+        dispatch,
+    )
+    assert dropped is True
 
 
 @pytest.mark.parametrize("suite", CASES)

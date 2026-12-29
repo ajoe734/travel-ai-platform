@@ -334,7 +334,9 @@ def test_invalid_delivery_evidence_blocks_resolution_and_repairs_via_receipt(con
             "SELECT state, evidence FROM remedy_notification WHERE tenant_id=%s AND business_key=%s",
             (tenant_a, key),
         ).fetchone()
-        assert repaired_row[0] == "DELIVERED" and repaired_row[1]["evidence"] == "channel-repair"
+        assert repaired_row == ("DELIVERED", dict(
+            key=key, tenant_id=tenant_a, evidence="channel-repair", verified=True, state="DELIVERED",
+        ))
         for subsequent in ("DELIVERED", "FAILED", "PENDING"):
             delivery_receipt(conn, result["id"], dict(
                 key=key, tenant_id=tenant_a, evidence="channel-second", verified=True, state=subsequent,

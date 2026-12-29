@@ -7,14 +7,14 @@ import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
-from db.repository import db
+from db.repository import approval_repository, db
 from services.aftercare.service import Aftercare
 from services.application.refunds import OriginalPayment
-from services.application.runtime import ACTOR, identity
+from services.application.runtime import ACTOR, EMPLOYEE, VERIFIED, identity
 from services.authorization.canonical_json import payload_hash
 from services.conversations.durable import revoke_identity
 from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, quote_version, second_version
-from tests.db.full_v1_booking.test_demand_revision import wait_until_blocking
+from tests.db.full_v1_booking.test_demand_revision import TRAVELER, wait_until_blocking
 from tests.db.full_v1_integration.test_dev_bootstrap import launch, mark, sandbox  # noqa: F401
 
 APPROVE, KEEP = "APPROVE_EXCEPTION", "KEEP_ORIGINAL"
@@ -422,12 +422,25 @@ def test_approved_booking_of_another_version_is_not_shown_as_the_original(shop, 
     assert shop.dispatch() == shop.supplier_writes() == 0
 
 
+def _approve_second_refund_revision(shop, preview_id, *, mismatch=None):
+    with db.connect(shop.url) as conn, shop.transaction(conn):
+        plan, digest, now = conn.execute("""SELECT preview_payload,payload_hash,clock_timestamp()::text FROM remedy_preview
+            WHERE tenant_id=%s AND id::text=%s""", (shop.tenant, preview_id)).fetchone()
+        source = plan["source"]
+        item = str(uuid4()) if mismatch == "scope" else source["item"]
+        policy = source["policy_version"] + "-other" if mismatch == "policy" else source["policy_version"]
+        approval_repository.approve_decision(conn, tenant_id=shop.tenant, decision_id=preview_id, reviewed_revision=2,
+            selected_option_id=APPROVE, approval_id=str(uuid4()), approved_by=EMPLOYEE, verified_actor_ref=VERIFIED,
+            approved_payload=plan, payload_hash=digest, policy_version=policy, approved_at=now,
+            scope_manifest=[{"item_id": item}], expires_at=source["expires_at"])
+
+
 @pytest.mark.parametrize("change", ["work", "target", "type", "swapped"])
 def test_traveler_cannot_continue_from_an_unrelated_approval(shop, change):
     """核准紀錄本身有效，但決策已不屬於這份試算。不得收下旅客確認後才在執行時失敗。"""
     case = Case(shop, "refund")
     shop.redecide(case.id, **second_version(shop, case.id, change))
-    shop.settle(case.id, APPROVE)
+    _approve_second_refund_revision(shop, case.id)
     status, problem = shop.traveler_refund(case.id)
     assert status == 409, problem
     assert (shop.refund_worker(), shop.facts()["refunds"]) == (0, [])
@@ -442,6 +455,56 @@ def test_traveler_cannot_continue_from_an_unrelated_approval(shop, change):
             Aftercare(source, source).execute(conn, tenant_id=shop.tenant, actor=ACTOR, preview=case.id)
 
 
+@pytest.mark.parametrize("stage", ["confirm", "dispatch"])
+@pytest.mark.parametrize("mismatch", ["scope", "policy", None], ids=["other-item", "other-policy", "matching"])
+def test_refund_requires_current_approval_for_the_preview_item_and_policy(shop, stage, mismatch):
+    """同一試算換版，原批准仍在。旅客確認及首次派送都須核對現版批准的補救項目與政策。"""
+    case = Case(shop, "refund")
+    assert case.send(case.card())[0] == 200
+    status, card = case.open("dev-traveler")
+    assert status == 200 and card["nonce"]
+
+    def confirm():
+        body = {**{k: card[k] for k in ("id", "revision", "payload_hash")}, "option": "accept"}
+        return shop.post(case.path + "confirm", "dev-traveler", body,
+                         X_APPROVAL_NONCE=card["nonce"], IDEMPOTENCY_KEY="traveler-" + case.id)
+
+    accepted = (200, dict(preview_id=case.id, status="ACCEPTED"))
+    if stage == "dispatch":
+        assert confirm() == accepted
+
+    # 第一版已核准，直接追加同內容的新決策，不修改既有批准或旅客收據。
+    with db.connect(shop.url) as conn, shop.transaction(conn):
+        first = approval_repository.get_decision_request(conn, tenant_id=shop.tenant, decision_id=case.id)
+        assert (first["revision"], first["status"]) == (1, "APPROVED")
+        fields = ("work_id", "decision_type", "options", "payload_hash", "target_revision",
+                  "expires_at", "requested_role", "display_payload")
+        approval_repository.create_decision_request(conn, tenant_id=shop.tenant, decision_id=case.id,
+                                                    revision=2, **{k: first[k] for k in fields})
+    _approve_second_refund_revision(shop, case.id, mismatch=mismatch)
+
+    if stage == "confirm":
+        if mismatch:
+            assert case.open("dev-traveler")[0] == 409
+            assert confirm()[0] == 409
+        else:
+            assert confirm() == accepted
+
+    # 已受理的同意保留原收據。批准不符時不得新增補救、退款任務或原收款方的退款紀錄。
+    sent = int(mismatch is None)
+    assert (shop.refund_worker(), shop.refund_worker()) == (sent, 0)
+    assert shop.facts()["refunds"] == (["SUCCEEDED"] if sent else [])
+    assert shop.rows("""SELECT
+        (SELECT count(*) FROM idempotency_key_record i WHERE i.tenant_id=p.tenant_id
+            AND i.operation='authorization.offline-refund' AND i.idempotency_key=p.id::text),
+        (SELECT count(*) FROM remedy_action a WHERE a.tenant_id=p.tenant_id AND a.preview_id=p.id),
+        (SELECT count(*) FROM execution_task t WHERE t.tenant_id=p.tenant_id AND t.operation='aftercare.refund'),
+        (SELECT count(*) FROM idempotency_key_record i WHERE i.tenant_id=p.tenant_id
+            AND i.operation='offline.provider.refund')
+        FROM remedy_preview p WHERE p.tenant_id=%s AND p.id::text=%s""", case.id) == [
+            (int(stage == "dispatch" or mismatch is None), sent, sent, sent)]
+
+
 LOCKS = dict(
     budget="""SELECT pg_advisory_xact_lock(hashtextextended(
         'aftercare:'||tenant_id::text||':'||(preview_payload#>>'{source,budget}'),0))
@@ -453,20 +516,24 @@ LOCKS = dict(
         ON (d.tenant_id,d.work_id)=(w.tenant_id,w.id) WHERE d.id::text=%s) FOR UPDATE""")
 
 
-def refused_after_waiting(case, lock, option):
-    """期限前開始等另一交易的鎖，期限後才取得。option 為 None 是開啟決定畫面。"""
-    shop, card, before = case.shop, case.card(), case.shop.facts()
-    decision = card["id"]
+def wait_past_deadline(shop, decision, lock, operation):
+    """期限前開始等另一交易的鎖，期限後才取得。"""
     shop.expire(decision, "5 seconds")
     with ThreadPoolExecutor(1) as pool, psycopg.connect(**shop.admin) as holder:
         holder.execute(LOCKS[lock], (decision,))
-        waiting = pool.submit(case.send, card, option=option) if option else pool.submit(case.open)
+        waiting = pool.submit(operation)
         wait_until_blocking(holder)
         assert holder.execute("SELECT expires_at>clock_timestamp() FROM decision_request WHERE id::text=%s",
                               (decision,)).fetchone()[0], "須在期限前就開始等候"
         holder.execute("SELECT pg_sleep_until(expires_at+interval '0.1 second') FROM decision_request WHERE id::text=%s",
                        (decision,))
-    status, result = waiting.result(timeout=10)
+    return waiting.result(timeout=10)
+
+
+def refused_after_waiting(case, lock, option):
+    shop, card, before = case.shop, case.card(), case.shop.facts()
+    status, result = wait_past_deadline(
+        shop, card["id"], lock, lambda: case.send(card, option=option) if option else case.open())
     if option:
         assert status == 409, result
     else:
@@ -485,6 +552,21 @@ def test_refund_deadline_reached_while_waiting_for_a_lock_is_refused(shop, lock,
 @pytest.mark.parametrize("lock,option", [("case", "approve"), ("case", None), ("decision", "approve")])
 def test_booking_deadline_reached_while_waiting_for_a_lock_is_refused(shop, lock, option):
     refused_after_waiting(Case(shop, "booking"), lock, option)
+
+
+def test_traveler_challenge_expires_while_waiting_for_case_lock(shop):
+    receipt = shop.book()
+    work = receipt["work_id"]
+    submit = shop.challenge(work, TRAVELER)
+    nonces = "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='authorization.nonce'"
+    issued, before = shop.rows(nonces), shop.ledgers()
+    status, shown = wait_past_deadline(
+        shop, receipt["decision_id"], "case", lambda: shop.post(f"bookings/{work}/challenge", TRAVELER[1]))
+    assert (status, shown["consent_status"], "nonce" in shown) == (200, "EXPIRED", False)
+    assert shop.rows(nonces) == issued
+    assert submit()[0] == 409
+    assert shop.ledgers() == before and shop.work_status(work) == "WAITING_DECISION"
+    assert shop.dispatch() == shop.supplier_writes() == 0
 
 
 @pytest.mark.parametrize("kind,lock,option", [

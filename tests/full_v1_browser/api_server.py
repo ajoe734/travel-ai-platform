@@ -53,11 +53,16 @@ from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E4
     contradict, lose_commit, provider_requests, tenant_tables,
 )
 from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, second_version  # noqa: E402
+from tests.db.full_v1_application.test_managed_journey import (  # noqa: E402
+    capture_and_reconcile, deliver_refund, dispatch_after_lost_response, dispatch_refund, enable_refund,
+    grant_booking, open_dispute, prepare_journey, reconcile_refund,
+)
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
 from tests.db.full_v1_application.test_thread_content_pg import (  # noqa: E402
     CapturedContent, _authorize_event, _revoke_consent, recording_evidence,
 )
 from tests.db.full_v1_execution._helpers import grant_proposal_operator  # noqa: E402
+from tests.db.full_v1_organization.test_lifecycle import stores as organization_stores  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
 from tests.db.full_v1_integration.test_dev_bootstrap import launch, mark, sandbox  # noqa: E402
@@ -645,6 +650,308 @@ class DecisionScenario(Scenario):
         return self.shop.facts()
 
 
+@contextmanager
+def _organization_admin(admin_database_url: str):
+    with psycopg.connect(admin_database_url, autocommit=True) as gate:
+        gate.execute("SELECT pg_advisory_lock(61)")
+        try:
+            yield
+        finally:
+            gate.execute("SELECT pg_advisory_unlock(61)")
+
+
+class JourneyScenario(Scenario):
+    """同案、同一受管應用。旅客與店長分開登入，供應商及原收款帳本留在測試主機。"""
+
+    def build(self, conn, voice_case, *, media=False, same_case_content=False):
+        from datetime import datetime
+        from hashlib import sha256
+        from connectors.messaging.text import VerifiedTextAttachment
+        from db.repository import voice_repository
+        from services.application.http import AuthenticatedContext
+        from services.application.traveler import (
+            AFTERCARE_READ, CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY,
+            ManagedTravelerAttachment, establish_verified_link,
+        )
+        from services.application import complaints as complaints_mod
+        from tests.db.full_v1_acceptance.test_transcript_audio_access import _voice_room
+
+        with _organization_admin(self.admin):
+            manager, north, south, _ = inspect.unwrap(organization_stores)(conn, self.admin)
+        self.staff, tenant = manager.actor, north["store"]
+        challenge_id = uid()
+        att_booking = uid()
+        att_inquiry = uid()
+        attachment_holder = {"items": []}
+
+        class AttachmentStore:
+            def list_available(self, tx, ctx, *, work_id, case_id):
+                return list(attachment_holder["items"])
+
+            def resolve(self, tx, ctx, *, work_id, case_id, attachment_id):
+                return next((i for i in attachment_holder["items"] if i.attachment.attachment_id == attachment_id), None)
+
+        def verifier(tx, ctx, *, challenge_id: str, code: str, key: str):
+            if code != "654321":
+                return dict(status="FAILED")
+            now_iso = tx.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+            j = self.journey
+            b = j.route.binding
+            challenge = dict(
+                schema_version="1.1",
+                tenant_id=tenant,
+                challenge=ref(north, challenge_id),
+                conversation=b["conversation"],
+                channel_identity=b["channel_identity"],
+                subject=b["subject"],
+                method="OTP",
+                issued_at=now_iso,
+                verified_at=now_iso,
+                expires_at=END,
+                evidence_ref=ref(north, uid()),
+            )
+            expected = dict(
+                conversation=b["conversation"],
+                channel_identity=b["channel_identity"],
+                subject=b["subject"],
+            )
+            primary_link, issued = establish_verified_link(
+                tx, tenant_id=tenant, environment="MOCK", case_id=j.case, work_id=j.work,
+                thread_id=b["thread"]["id"], session_id=b["session"]["id"],
+                conversation_id=b["conversation"]["id"],
+                channel_identity_id=b["channel_identity"]["id"],
+                subject_id=b["subject"]["id"],
+                link_id=uid(),
+                challenge=challenge,
+                grants={
+                    "traveler:work:read": j.order_id,
+                    "BOOK": j.order_id,
+                    CONTACT_READ: j.work,
+                    CONTACT_HUMAN: j.work,
+                    CONTACT_MESSAGE: j.work,
+                },
+                expires_at=END,
+            )
+            j.link = primary_link
+            j.bindings.clear()
+            for purpose, bound in issued.items():
+                j.bindings[j.work, purpose] = bound
+            full_caps = frozenset({
+                "traveler:work:read", "traveler:booking:confirm", "traveler:refund:confirm",
+                CONTACT_READ, CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_VERIFY,
+                complaints_mod.READ, complaints_mod.REOPEN,
+            })
+            j.guest = AuthenticatedContext(
+                tenant, dict(j.guest.actor), "TRAVELER", full_caps, session_id=b["session"]["id"],
+            )
+            j.sessions._sessions["traveler"] = j.guest
+            return dict(status="VERIFIED", challenge=primary_link["challenge"], expected=expected, work_id=j.work)
+
+        j = self.journey = prepare_journey(
+            conn, self.staff, north, south, self.app_url, claims=self.claims,
+            retain_until=lambda *_: datetime.fromisoformat(END.replace("Z", "+00:00")),
+            traveler_verifier=verifier,
+            traveler_attachments=AttachmentStore(),
+        )
+        # FV1-UI-MERCHANT 的詢價／下訂按鈕不在本卡範圍，先由正式 WSGI 端點建立本案訂位工作。
+        for action in ("inquire", "book"):
+            status, _, _ = call(j.app, "POST", f"/v1/journeys/{j.intake}/{action}", token="merchant",
+                                body=j.request, headers={"HTTP_IDEMPOTENCY_KEY": uid()})
+            assert status == 200
+        grant_booking(j)
+        thread = j.route.binding["thread"]["id"]
+        # 在同一案件與 Thread 加入已斷線語音會話，供旅客端呈現文字／語音接續。
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=self.staff):
+            voice_sid, _, _ = _voice_room(conn, north, thread, case_id=j.case)
+            voice_repository.apply_session_command(conn, tenant_id=tenant, session_id=voice_sid, command="disconnect")
+            # 撤銷初始設定 identity_link，清空 bindings；單一 traveler 登入從未驗身狀態開始。
+            full_v1.append_identity(
+                conn, dict(j.link["identity"], status="REVOKED", revision=2, revocation=ref(north, uid())),
+                case_id=j.case,
+            )
+        j.bindings.clear()
+        j.guest = AuthenticatedContext(
+            tenant, dict(j.guest.actor), "TRAVELER", frozenset({CONTACT_VERIFY}),
+            session_id=j.route.binding["session"]["id"],
+        )
+        j.sessions._sessions["traveler"] = j.guest
+
+        def make_att(aid, *, subject_id, purpose, visibility, media_kind="DOCUMENT", label="附件"):
+            return ManagedTravelerAttachment(
+                tenant_id=tenant, case_id=j.case, work_id=j.work, subject_id=subject_id, label=label,
+                attachment=VerifiedTextAttachment(
+                    attachment_id=aid, source_id=uid(), scope_id=tenant, evidence_ref_id=uid(),
+                    external_ref=f"upload:{aid[:8]}", source_revision="v1", observed_at="2026-12-20T11:00:00Z",
+                    purpose=purpose, visibility=visibility, retention="RETAINED",
+                    payload_hash=sha256(aid.encode("utf-8")).hexdigest(),
+                    media_kind=media_kind, content_ref_id=uid(), usage="ACTIVE",
+                ),
+            )
+
+        attachment_holder["items"] = [
+            make_att(att_booking, subject_id=j.guest.actor["actor_id"],
+                     purpose="BOOKING_DOCUMENT", visibility="internal", label="護照資料頁"),
+            make_att(att_inquiry, subject_id=j.guest.actor["actor_id"],
+                     purpose="INQUIRY_ATTACHMENT", visibility="traveler_visible", label="行程備註單"),
+            make_att(uid(), subject_id=uid(),
+                     purpose="INQUIRY_ATTACHMENT", visibility="traveler_visible", label="他人附件"),
+        ]
+        self.sessions = j.sessions
+        self.apps = {self.staff: j.app, j.guest.actor["actor_id"]: j.app}
+        self.traveler_consents = {}
+        self.ids = dict(tenant=tenant, staff=self.staff, intake=j.intake, booking=j.work,
+                        order=j.order_id, thread=thread, challenge=challenge_id,
+                        attachment_booking=att_booking, attachment_inquiry=att_inquiry)
+
+    def revoke_traveler_identity(self):
+        j = self.journey
+        with psycopg.connect(self.admin) as admin:
+            rev = admin.execute(
+                "SELECT max(revision) FROM identity_link WHERE tenant_id=%s AND id=%s",
+                (j.tenant, j.link["identity"]["link"]["id"]),
+            ).fetchone()[0]
+        with j.app._booking.repository.short_tx(j.tenant) as tx:
+            full_v1.append_identity(
+                tx, dict(j.link["identity"], status="REVOKED", revision=int(rev) + 1,
+                         revocation=dict(tenant_id=j.tenant, id=uid())),
+                case_id=j.case,
+            )
+
+    def authorize_traveler_event(self, event_id, text):
+        j = self.journey
+        with psycopg.connect(self.admin) as admin:
+            case_id, session_id, seq, cref, chash = admin.execute(
+                """SELECT case_id::text, session_id::text, sequence,
+                          envelope#>>'{content_ref,id}', envelope->>'content_hash'
+                   FROM conversation_event WHERE tenant_id=%s AND id=%s""",
+                (j.tenant, event_id),
+            ).fetchone()
+        consent = _authorize_event(
+            self.admin, j.tenant, self.ids["thread"], case_id, session_id, event_id, cref, chash,
+            self.staff, "TEXT", text.encode(), purpose="TRAVELER_SELF_REVIEW", sequence=seq,
+        )
+        self.traveler_consents[event_id] = consent
+        return consent
+
+    def revoke_traveler_event(self, event_id):
+        _revoke_consent(self.admin, self.journey.tenant, self.traveler_consents[event_id])
+
+    def claims(self, conn, context, event):
+        # 合成收件匣只對該筆真人要求提供認領與接通證據。
+        from services.conversations.ownership import locked_lease
+        lease = locked_lease(conn, self.ids["thread"])
+        if context != self.journey.merchant or lease["state"] != "HUMAN_REQUESTED":
+            return None
+        accepted, connected = (dict(tenant_id=context.tenant_id, id=uid()) for _ in range(2))
+        record = dict(thread=lease["thread"], attempt=lease["handoff_attempt"], actor=dict(tenant_id=context.tenant_id,
+            id=self.staff), expected_epoch=lease["owner_epoch"], accepted=accepted, connected=connected, outcome="CLAIMED")
+        return "INBOX", accepted, connected, lambda *_: record
+
+    def dispatch_booking(self):
+        from pytest import MonkeyPatch
+        j = self.journey
+        with j.app._booking.repository.short_tx(j.tenant) as conn:
+            (task,), = conn.execute("""SELECT id::text FROM execution_task WHERE tenant_id=%s AND work_id=%s
+                AND operation='booking.create' AND parent_task_id IS NULL""", (j.tenant, j.work)).fetchall()
+        with MonkeyPatch.context() as patch:
+            calls = dispatch_after_lost_response(j.rebuild, j.merchant, j.route.connector, task, patch)
+        j.grant(j.work, "BOOK")
+        j.grant(j.work, "traveler:work:read")
+        self.resume()
+        return calls
+
+    def settle_payment(self):
+        j = self.journey
+        self.payment = capture_and_reconcile(j)
+        j.grant(j.work, "traveler:work:read")
+        open_dispute(j)
+        self.refund_request = enable_refund(j, self.payment)
+        self.resume()
+
+    def refund_trial(self):
+        """由正式 WSGI 端點建立退款試算後，再於原收款方目錄核對應保留的決策權範圍。"""
+        j = self.journey
+        status, _, _ = call(j.app, "POST", f"/v1/journeys/{j.intake}/refund", token="merchant",
+                            body=self.refund_request, headers={"HTTP_IDEMPOTENCY_KEY": uid()})
+        assert status == 200
+        with j.app._refunds.repository.short_tx(j.tenant) as conn:
+            (pid,), = conn.execute("""SELECT p.id::text FROM remedy_preview p
+                JOIN decision_request d ON (d.tenant_id,d.id)=(p.tenant_id,p.id)
+                WHERE p.tenant_id=%s AND p.case_id=%s AND p.work_id=%s AND p.order_id=%s AND p.payment_id=%s
+                    AND d.decision_type='AFTERCARE_EXCEPTION' AND d.status='PENDING'""",
+                (j.tenant, j.case, j.intake, j.order_id, self.payment)).fetchall()
+        # 只配置模擬權限目錄，批准仍須查有同案同版的真實紀錄。
+        j.source.merchant = (j.merchant.actor, ("session:" + j.merchant.session_id, pid, j.source.item))
+        return pid
+
+    def dispatch_refund(self):
+        self.refund = dispatch_refund(self.journey, self.payment)
+        self.resume()
+        return self.journey.source.calls
+
+    def finish_refund(self):
+        reconcile_refund(self.journey)
+        self.resume()
+        return self.journey.source.calls
+
+    def deliver_refund(self):
+        deliver_refund(self.journey, self.payment, self.refund)
+
+    def resume(self):
+        j = self.journey
+        j.app = j.rebuild()
+        self.apps = {self.staff: j.app, j.guest.actor["actor_id"]: j.app}
+
+    def facts(self):
+        j = self.journey
+        with psycopg.connect(self.admin) as conn:
+            def rows(query, *params):
+                return conn.execute(query, (j.tenant, *params)).fetchall()
+
+            works = [j.work, j.intake]
+            return dict(
+                decisions=rows("""SELECT id::text,decision_type,status,selected_option_id FROM decision_request
+                    WHERE tenant_id=%s AND work_id=ANY(%s::uuid[]) AND decision_type IN
+                    ('BOOKING_APPROVAL','AFTERCARE_EXCEPTION') ORDER BY revision""", works),
+                approvals=[r[0] for r in rows("""SELECT a.decision_id::text FROM approval_record a
+                    JOIN decision_request d ON (d.tenant_id,d.id,d.revision)=(a.tenant_id,a.decision_id,a.reviewed_revision)
+                    WHERE d.tenant_id=%s AND d.work_id=ANY(%s::uuid[]) AND d.decision_type IN
+                    ('BOOKING_APPROVAL','AFTERCARE_EXCEPTION')""", works)],
+                consents=rows("""SELECT i.response_snapshot->>'target_id', i.response_snapshot->>'target_hash'
+                    FROM idempotency_key_record i JOIN remedy_preview p
+                      ON p.tenant_id=i.tenant_id AND p.id::text=i.idempotency_key
+                    WHERE p.tenant_id=%s AND p.order_id=%s AND i.operation=%s
+                    AND i.actor_id::text=p.preview_payload#>>'{source,subject,actor_id}'""",
+                    j.order_id, "authorization." + j.app._refunds.consent),
+                tasks=len(rows("""SELECT id FROM execution_task WHERE tenant_id=%s AND work_id=%s
+                    AND operation='booking.create' AND parent_task_id IS NULL""", j.work)),
+                leases=rows("""SELECT owner_epoch,state FROM reply_lease
+                    WHERE tenant_id=%s AND thread_id=%s ORDER BY owner_epoch""", self.ids["thread"]),
+                order=rows("""SELECT supplier_booking_status,payment_status FROM order_record
+                    WHERE tenant_id=%s AND id=%s""", j.order_id)[0] if j.order_id else None,
+                complaints=rows("""SELECT id::text,status,revision FROM complaint
+                    WHERE tenant_id=%s AND case_id=%s AND order_id=%s""", j.case, j.order_id),
+                complaint_events=rows("""SELECT sequence,event_type FROM outbox_event
+                    WHERE tenant_id=%s AND aggregate_type='Complaint' AND aggregate_id=%s
+                    ORDER BY sequence""", j.complaint),
+                payments=rows("""SELECT captured_amount_minor_units::text,currency,refunded_amount_minor_units::text
+                    FROM payment WHERE tenant_id=%s AND order_id=%s""", j.order_id),
+                checks=rows("""SELECT event_type,payload->>'status' FROM work_event WHERE tenant_id=%s AND work_id=%s
+                    AND event_type IN ('payment.handoff','payment.checked') ORDER BY sequence""", j.work),
+                refunds=[r[0] for r in rows("""SELECT r.state FROM refund r JOIN payment p
+                    ON (p.tenant_id,p.id)=(r.tenant_id,r.payment_id) WHERE p.tenant_id=%s AND p.order_id=%s""", j.order_id)],
+                inbound_messages=rows("""SELECT count(*) FROM conversation_event
+                    WHERE tenant_id=%s AND thread_id=%s AND event_type='INBOUND_MESSAGE'""", self.ids["thread"])[0][0],
+                inbox_processed=rows("""SELECT count(*) FROM inbox_event
+                    WHERE tenant_id=%s AND processing_status='PROCESSED'""", )[0][0],
+                retained_texts=rows("""SELECT count(*) FROM conversation_content
+                    WHERE tenant_id=%s AND kind='TEXT'""", )[0][0],
+                attachment_evidence=rows("""SELECT visibility, jsonb_array_length(envelope->'evidence_links'),
+                    envelope->'evidence_links'->0->'source'->>'purpose'
+                    FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
+                    AND envelope ? 'evidence_links'""", self.ids["thread"]))
+
+
 class Server(ThreadingMixIn, WSGIServer):
     daemon_threads = True
 
@@ -661,7 +968,9 @@ COMMANDS = ("cut", "switch_running_work", "together", "pbx", "disconnect_voice",
             "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
             "move", "strip", "requote", "settle", "finish_refund", "revoke_content",
-            "authorize_event", "revoke_event_content", "try_stale_ai_turn")
+            "authorize_event", "revoke_event_content", "try_stale_ai_turn",
+            "authorize_traveler_event", "revoke_traveler_event", "revoke_traveler_identity",
+            "dispatch_booking", "settle_payment", "refund_trial", "dispatch_refund", "deliver_refund")
 
 
 def main():
@@ -674,7 +983,7 @@ def main():
             command = json.loads(line)
             name = command.pop("op")
             if name == "open":
-                kind = dict(thread=Scenario, decisions=DecisionScenario)[command.pop("kind", "thread")]
+                kind = dict(thread=Scenario, decisions=DecisionScenario, journey=JourneyScenario)[command.pop("kind", "thread")]
                 scenario = kind(**command)
                 server = Server(("127.0.0.1", 0), Handler)
                 server.set_app(scenario)

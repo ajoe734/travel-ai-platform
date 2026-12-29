@@ -4,6 +4,11 @@ from psycopg.rows import dict_row
 from db.repository.conversation_repository import lock_thread, scope
 from specs.full_v1.shared.thread_scope import _check_identity, _validate, check_lease
 
+_COMPLAINT_PURPOSES = frozenset({
+    "traveler:complaint:read", "traveler:complaint:reopen",
+    "complaint.read", "complaint.follow_up", "complaint.resolve",
+})
+
 
 def _now(conn):
     return conn.execute("SELECT clock_timestamp()").fetchone()[0]
@@ -16,7 +21,14 @@ def issue_grant(conn, link, *, session_id):
     _check_identity(link, dict(link, **identity, link_revision=identity["revision"]), _now(conn))
     # 本地私密資源須屬於本案。外部資源需由上層另行解析成已驗證的本地關聯。
     case, resource = link["case"]["id"], link["resource"]["id"]
-    if resource != case and not conn.execute(
+    purpose = link["purpose"]
+    if purpose.startswith(("traveler:complaint:", "complaint.")):
+        # 這些用途只綁已受理的客訴。查閱與操作另須重驗原單及客訴的驗身狀態。
+        if purpose not in _COMPLAINT_PURPOSES or not conn.execute(
+                """SELECT 1 FROM complaint WHERE tenant_id=%s AND case_id=%s AND id=%s FOR SHARE""",
+                (tenant, case, resource)).fetchone():
+            raise PermissionError("resource")
+    elif resource != case and not conn.execute(
             """SELECT 1 FROM order_record WHERE tenant_id=%s AND case_id=%s AND id=%s
                UNION ALL SELECT 1 FROM work WHERE tenant_id=%s AND case_id=%s AND id=%s""",
             (tenant, case, resource, tenant, case, resource)).fetchone():
@@ -33,7 +45,7 @@ def issue_grant(conn, link, *, session_id):
              AND l.proof_id=%s AND l.case_id=%s AND l.conversation_id=%s AND l.channel_identity_id=%s
              AND l.subject_id=%s AND NOT EXISTS (SELECT FROM identity_link n
                  WHERE n.tenant_id=l.tenant_id AND n.id=l.id AND n.revision>l.revision)""",
-        (link["identity_grant"]["id"], link["resource"]["id"], link["purpose"], challenge["challenge"]["id"],
+        (link["identity_grant"]["id"], resource, purpose, challenge["challenge"]["id"],
          challenge["method"], challenge["issued_at"], challenge["verified_at"], challenge["expires_at"],
          link["expires_at"], session_id, tenant, identity["link"]["id"], identity["revision"],
          identity["proof"]["id"], link["case"]["id"], identity["conversation"]["id"],

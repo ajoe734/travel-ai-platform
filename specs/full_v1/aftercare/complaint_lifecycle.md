@@ -12,6 +12,18 @@ FV1-AFTERCARE-DEV-2 接回 FV1-AFTERCARE 的 SA FR-15、05、SM-04 與執行角�
 
 沿用 migration 0001 的狀態限制、0009 的補救關聯及 0005 的不可變 outbox_event 業務欄位，無需新增 migration。Complaint.<狀態> 事件 schema_version 為 1，sequence 和 resource_revision 等於新版本。歷史與業務寫入共同提交或回滾。須保留事件以供到期查詢與重播。本流程不呼叫外部服務、不調整付款或 Credit 餘額。
 
+### FV1-UI-TRAVELER 結果通知與退款追蹤 v1.2
+
+本段以 `80612611`（#564）為基線，接續下方 v1.1 交回的項目。v1.1 的檔案盤點與驗收紀錄保留當時版本。
+這個整合草稿沿用共用授權契約的預設拒絕，`_ConsentAuthority` 只提供本次的同意查回。
+
+- 商家查看可用操作與提交結案時各自呼叫 `resolution_blockers`。同一補救若有多項未完成責任只列一次。既有 Credit 若無結果通知責任，沿用原補救與退款判定。
+- [商家旅程](../../../services/application/journey.py)與[旅客原單](../../../services/application/traveler.py)的 `refunds[].notification` 共用 `result_notification_state`。
+  只接受同據點、同一退款補救動作、業務鍵為 `result:<動作 UUID>` 的通知。缺列、錯鍵或無有效送達證據時回傳 `null`，
+  保留原退款列、金流狀態與已知的 `PENDING` 或 `FAILED`。回應不帶內部通知證據。
+- [復原清單](../../../db/repository/ops_repository.py)在應有通知卻無法查證時將通知列為 `UNKNOWN`。沿原鍵查核，不能據此重做補救或退款。
+  API 操作見[商家與旅客契約](../application/README.md)。瀏覽器、實機與外部通知驗收仍須在授權環境取得當次收據。
+
 ### FV1-UI-TRAVELER-DEV-2 售後授權、結果通知證據與客訴結案一致性補充 v1.1
 
 原卡 `FV1-UI-TRAVELER` 保留原交付與外部驗收；本補充僅收斂可獨立驗證的後端契約與測試，不修改原卡、`services/authorization/*` 或 `VOICE-E2E-TRAVEL-01-DEV-71` 持有的 `services/application/*`。
