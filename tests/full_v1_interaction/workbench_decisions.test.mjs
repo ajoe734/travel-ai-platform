@@ -1927,3 +1927,21 @@ test('受管切店後暫無寫權不等於已讀已成立，恢復時須以原�
     await srv.switchTo(x, 'A');
   }
 });
+
+test('切回原店總覽已查無原案件，未再開表單也須清除該案草稿', async () => {
+  const { x, srv, ui, open } = await managedDesk();
+  await open('propose');
+  x.input('proposal-case', 'c1');
+  x.input('proposal-intent', privateIntent);
+  await x.click('back');
+  await x.click('back');
+  await srv.switchTo(x, 'B');
+  srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases.filter(c => c.case_id !== 'c1') }));
+  await srv.switchTo(x, 'A');
+  assert.deepEqual(ui.state.data.available_cases.map(c => c.case_id), ['c2']);
+  srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+  await x.click('open-proposal');
+  assert.equal(x.e('proposal-case').value, '');
+  assert.equal(x.e('proposal-intent').value, '');
+  assert.ok(!srv.requests.some(r => r.key));
+});

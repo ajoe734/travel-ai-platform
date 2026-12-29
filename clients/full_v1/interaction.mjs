@@ -428,14 +428,16 @@ export class Interaction {
       const view = projection(route.group, result, context);
       if (result.confirmation) this.#approval = result.confirmation;
       this.#state = { route, focus, ...view };
-      // 案件失效或已無交代權限時清掉該店的草稿。空清單也必須處理，不能等表單再次出現。
-      if (route.group === 'home' && route.draftId) {
-        const key = this.#draftKey('propose');
-        const draft = this.#drafts.get(key)?.fields;
-        if (draft && (!view.actions.includes('propose') ||
-            (draft.case && !view.data.available_cases?.some(c => c.case_id === draft.case)))) this.#drafts.delete(key);
-      }
       const resource = this.resourceKey();
+      // 總覽和交代表單都會讀回本店完整的可交代案件。案件失效時一併清除綁定該案的各份草稿。
+      if (route.group === 'home' && (route.draftId || Array.isArray(view.data?.available_cases))) {
+        const cases = new Set(view.data?.available_cases?.map(c => c.case_id));
+        for (const [key, draft] of this.#drafts) {
+          if (draft.resource !== resource || draft.action !== 'propose') continue;
+          const id = draft.fields.case ?? draft.fields.case_id;
+          if (!view.actions.includes('propose') || (id && !cases.has(id))) this.#drafts.delete(key);
+        }
+      }
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
         if (route.group === 'notifications') {
