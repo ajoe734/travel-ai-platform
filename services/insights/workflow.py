@@ -60,6 +60,18 @@ def _validate_manifest_items(
     return deepcopy(manifest_items)
 
 
+def _build_completion_conditions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build schema-compliant per-item completion conditions in deterministic manifest order."""
+    return [
+        {
+            "condition_id": f"item:{item['item_id']}",
+            "description": f"分項 {item['item_id']} 具有已驗證的執行證據",
+            "satisfied": False,
+        }
+        for item in items
+    ]
+
+
 def _validate_decision_options(options: list[dict[str, str]] | None) -> list[dict[str, str]]:
     if options is None:
         return [
@@ -324,9 +336,7 @@ def launch_improvement_work(
             work_type="IMPROVEMENT",
             objective=objective,
             completion_contract_version="improvement-v1",
-            completion_conditions=[
-                {"condition_id": "execution_verified", "description": "各分項具有已驗證的執行證據", "satisfied": False},
-            ],
+            completion_conditions=_build_completion_conditions(items),
             principal=principal,
             status="RUNNING",
         )

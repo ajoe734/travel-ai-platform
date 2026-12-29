@@ -24,6 +24,7 @@ from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository, ref
 from services.authorization.service import AuthorizationService
+from services.execution import engine
 from services.insights import (
     FxRate,
     InsightError,
@@ -692,8 +693,8 @@ def test_improvement_decision_approval_execution_binding_and_fail_closed_guards(
         completed = work_repository.update_work_status(
             conn, tenant_id=t_a, work_id=w_id, expected_revision=5, new_status="COMPLETED",
             completion_conditions=[{
-                "condition_id": "execution_verified",
-                "description": "各分項具有已驗證的執行證據",
+                "condition_id": "item:pub-item",
+                "description": "分項 pub-item 具有已驗證的執行證據",
                 "satisfied": True,
                 "evidence_ref": ev_id,
             }],
@@ -997,3 +998,346 @@ def test_followup_revision_defer_publication_and_effect_review(stores):
             svc.review_improvement_effect(
                 ctx_b.conn, tenant_id=t_b, proposal_id=proposal["id"], revision=3, now=eval_now,
             )
+
+
+def test_improvement_two_item_aggregate_precheck_and_completion_in_pg(stores):
+    """Two-item improvement Works keep RUNNING revision intact, pass second-item precheck, and never borrow proof."""
+    session, north, _south = stores
+    t_a = north["store"]
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    expiry = (now + timedelta(hours=2)).isoformat()
+    employee = {"actor_kind": "EMPLOYEE", "actor_id": _uid()}
+    target = ref(t_a, _uid())
+    svc = InsightService()
+
+    def _seed_grant(auth_svc, *, policy_version: str, grant_item: dict, max_uses: int = 2) -> None:
+        grant_payload = {
+            "schema_version": "1.0",
+            "canonicalization_version": "travel-canonical-json-v1",
+            "tenant_id": t_a,
+            "purpose": "CONTENT_UPDATE",
+            "target_type": "SERVICE",
+            "target_id": target,
+            "target_revision": 1,
+            "work_id": ref(t_a, north["work"]),
+            "root_business_key": f"policy:{policy_version}",
+            "operation": "publication.update",
+            "service_or_policy_version": policy_version,
+            "expires_at": expiry,
+            "data_purpose": "channel_update",
+            "manifest_items": [grant_item],
+            "customer_impact": "Routine two-item update",
+            "required_consent_refs": [],
+            "approval_option_id": "grant",
+            "max_uses": max_uses,
+            "principal_kind": "AI_AGENT",
+        }
+        g_dec, g_nonce = auth_svc.create_decision(
+            tenant_id=t_a, work_id=ref(t_a, north["work"]), decision_type="AUTHORITY_GRANT",
+            options=[{"option_id": "grant", "description": "Grant routine multi-item updates"}],
+            display_payload=grant_payload, target_revision=1, expires_at=expiry,
+            requested_role="EMPLOYEE", created_at=now_iso,
+        )
+        auth_svc.approve_decision(
+            tenant_id=t_a, decision_id=g_dec["id"], expected_revision=1,
+            selected_option_id="grant", nonce_id=g_nonce, approved_by=employee,
+            verified_actor_ref="emp:verified", scope_manifest=[grant_item],
+            approved_at=now_iso, idempotency_key=_uid(),
+        )
+
+    def _mk_item(item_id: str, channel: str | None = None) -> dict:
+        item = {
+            "item_id": item_id,
+            "operation": "publication.update",
+            "purpose": "CONTENT_UPDATE",
+            "account": north["account"],
+            "resource_ref": target,
+            "resource_revision": 1,
+            "expires_at": expiry,
+        }
+        if channel is not None:
+            item["channel"] = channel
+        return item
+
+    def _mk_evidence(conn, *, work_id: str, task_id: str, ext_ref: str) -> str:
+        ev_id = _uid()
+        work_repository.create_completion_evidence(
+            conn, tenant_id=t_a, evidence_id=ev_id, work_id=work_id, task_id=task_id,
+            evidence_type="CHANNEL_PUBLICATION_READBACK", source_account=north["account"],
+            environment="MOCK", external_ref=ext_ref, source_revision="1",
+            observed_at=now_iso, verified_at=now_iso,
+            payload_hash=payload_hash({"work_id": work_id, "task_id": task_id, "ext": ext_ref}),
+            verifier_version="improvement-v1",
+        )
+        return ev_id
+
+    with session.command(session.switch(t_a)) as ctx:
+        conn = ctx.conn
+        auth_source = StoreImprovementAuthority(
+            permits_fn=lambda tenant, actor, action, vref, rid: (
+                actor.get("actor_kind") == "AI_AGENT" if action == "execute" else actor == employee
+            ),
+        )
+        auth_svc = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=t_a, authority=auth_source))
+        owner_revision = conn.execute(
+            "SELECT owner_revision FROM case_record WHERE tenant_id = %s AND id = %s",
+            (t_a, north["case"]),
+        ).fetchone()[0]
+
+        def _base(policy_version: str, items: list[dict]) -> dict:
+            return dict(
+                tenant_id=t_a,
+                case_id=north["case"],
+                insight_id=None,
+                evidence_refs=[{"ref": "insight:multi"}],
+                hypothesis_refs=[],
+                content_diff={"description": "Two-item update"},
+                cost_impact={"labor": "5"},
+                shared_resource_impact={"desk": "shared"},
+                required_material=[],
+                principal={"actor_kind": "AI_AGENT", "actor_id": _uid()},
+                operation="publication.update",
+                purpose="CONTENT_UPDATE",
+                data_purpose="channel_update",
+                target_type="SERVICE",
+                target_id=target,
+                target_revision=1,
+                service_or_policy_version=policy_version,
+                manifest_items=items,
+                expires_at=expiry,
+                now=now_iso,
+                customer_impact="Update both items",
+                authorization_service=auth_svc,
+                authority=auth_source,
+            )
+
+        # 1) Direct policy-authorized two-item (same channel OTA: ota-a + ota-b):
+        #    AUTHORITY_GRANT uses a single limit item per policy.validate_display;
+        #    covers() covers both OTA items with matching op/purpose/channel/account/resource.
+        #    DONE+NEW keeps rev=1 & passes child precheck; both DONE -> COMPLETED with distinct evidence_refs.
+        same_items = [_mk_item("ota-a", "OTA"), _mk_item("ota-b", "OTA")]
+        _seed_grant(auth_svc, policy_version="content-two-same-v1", grant_item=_mk_item("ota-policy", "OTA"), max_uses=2)
+        direct_launch = svc.launch_improvement_work(
+            conn, business_key="imp:two-direct-1", objective="Two-item direct OTA",
+            commercial_commitment_change=False, **_base("content-two-same-v1", same_items),
+        )
+        assert direct_launch["mode"] == "POLICY_AUTHORIZED"
+        dw_id = direct_launch["work"]["id"]
+        assert direct_launch["work"]["revision"] == 1
+        assert [c["condition_id"] for c in direct_launch["work"]["completion_conditions"]] == [
+            "item:ota-a", "item:ota-b",
+        ]
+        validate_work(_work_to_wire(direct_launch["work"]))
+        direct_replay = svc.launch_improvement_work(
+            conn, business_key="imp:two-direct-1", objective="Two-item direct OTA",
+            commercial_commitment_change=False, **_base("content-two-same-v1", same_items),
+        )
+        assert direct_replay["replayed"] is True and direct_replay["work"]["id"] == dw_id
+
+        d_actions = {
+            t["postcondition"]["item_id"]: t
+            for t in direct_launch["execution_tasks"] if t["kind"] == "ACTION"
+        }
+        execution_repository.update_task_status(
+            conn, tenant_id=t_a, task_id=d_actions["ota-a"]["id"], expected_revision=1, new_status="DONE",
+        )
+        ev_d_a = _mk_evidence(conn, work_id=dw_id, task_id=d_actions["ota-a"]["id"], ext_ref=f"ota-a:{dw_id}")
+        still_running = engine.aggregate_work(conn, tenant_id=t_a, work_id=dw_id, now=now_iso)
+        assert still_running["status"] == "RUNNING"
+        assert still_running["revision"] == 1
+        assert all(c["satisfied"] is False for c in still_running["completion_conditions"])
+        # Second item precheck succeeds (GROUP requires child_task_id) because work.revision stayed 1.
+        auth_svc.precheck_before_dispatch(
+            tenant_id=t_a,
+            authorization_id=direct_launch["authorization"]["id"],
+            now=now_iso,
+            child_task_id=ref(t_a, d_actions["ota-b"]["id"]),
+        )
+
+        execution_repository.update_task_status(
+            conn, tenant_id=t_a, task_id=d_actions["ota-b"]["id"], expected_revision=1, new_status="DONE",
+        )
+        ev_d_b = _mk_evidence(conn, work_id=dw_id, task_id=d_actions["ota-b"]["id"], ext_ref=f"ota-b:{dw_id}")
+        completed = engine.aggregate_work(conn, tenant_id=t_a, work_id=dw_id, now=now_iso)
+        assert completed["status"] == "COMPLETED"
+        validate_work(_work_to_wire(completed))
+        assert completed["completion_conditions"] == [
+            {"condition_id": "item:ota-a", "description": "分項 ota-a 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_d_a},
+            {"condition_id": "item:ota-b", "description": "分項 ota-b 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_d_b},
+        ]
+        assert {r["id"] for r in completed["completion_record"]["evidence_refs"]} == {ev_d_a, ev_d_b}
+        persisted = insight_repository.read_proposal_execution_state(
+            conn, tenant_id=t_a, proposal_id=direct_launch["proposal"]["id"],
+        )
+        assert persisted["work"]["status"] == "COMPLETED"
+        assert len(persisted["tasks"]) == 3
+
+        # 2) Same-channel two items DONE+FAILED -> PARTIAL without borrowing proof.
+        partial_launch = svc.launch_improvement_work(
+            conn, business_key="imp:two-same-partial-1", objective="Two OTA items partial",
+            commercial_commitment_change=False, **_base("content-two-same-v1", same_items),
+        )
+        sw_id = partial_launch["work"]["id"]
+        s_actions = {t["postcondition"]["item_id"]: t for t in partial_launch["execution_tasks"] if t["kind"] == "ACTION"}
+        execution_repository.update_task_status(
+            conn, tenant_id=t_a, task_id=s_actions["ota-a"]["id"], expected_revision=1, new_status="DONE",
+        )
+        ev_s_a = _mk_evidence(conn, work_id=sw_id, task_id=s_actions["ota-a"]["id"], ext_ref=f"ota-a:{sw_id}")
+        s_running = engine.aggregate_work(conn, tenant_id=t_a, work_id=sw_id, now=now_iso)
+        assert s_running["status"] == "RUNNING" and s_running["revision"] == 1
+        auth_svc.precheck_before_dispatch(
+            tenant_id=t_a,
+            authorization_id=partial_launch["authorization"]["id"],
+            now=now_iso,
+            child_task_id=ref(t_a, s_actions["ota-b"]["id"]),
+        )
+        execution_repository.update_task_status(
+            conn, tenant_id=t_a, task_id=s_actions["ota-b"]["id"], expected_revision=1, new_status="FAILED",
+        )
+        s_partial = engine.aggregate_work(conn, tenant_id=t_a, work_id=sw_id, now=now_iso)
+        assert s_partial["status"] == "PARTIAL"
+        validate_work(_work_to_wire(s_partial))
+        assert s_partial["completion_conditions"] == [
+            {"condition_id": "item:ota-a", "description": "分項 ota-a 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_s_a},
+            {"condition_id": "item:ota-b", "description": "分項 ota-b 具有已驗證的執行證據", "satisfied": False},
+        ]
+
+        # 3) Decision-approved cross-channel two-item (DIRECT + OTA):
+        #    rev 3 stays intact on DONE+NEW, passes second-item child precheck, then DONE+FAILED -> PARTIAL.
+        cross_items = [_mk_item("item-direct", "DIRECT"), _mk_item("item-ota", "OTA")]
+        dec_launch = svc.launch_improvement_work(
+            conn, business_key="imp:two-decision-1", objective="Two-item commercial",
+            commercial_commitment_change=True, **_base("content-two-same-v1", cross_items),
+        )
+        cw_id = dec_launch["work"]["id"]
+        dec = dec_launch["decision"]
+        assert dec_launch["work"]["status"] == "WAITING_DECISION"
+        assert dec_launch["work"]["revision"] == 2
+        assert dec["display_payload"]["work_revision"] == 3
+        validate_work(_work_to_wire(dec_launch["work"]))
+        approve_key = _uid()
+        approval = auth_svc.approve_decision(
+            tenant_id=t_a, decision_id=dec["id"], expected_revision=1,
+            selected_option_id="approve_improvement", nonce_id=dec_launch["confirmation_nonce"],
+            approved_by=employee, verified_actor_ref="emp:verified",
+            scope_manifest=cross_items, approved_at=now_iso, idempotency_key=approve_key,
+        )
+        assert auth_svc.approve_decision(
+            tenant_id=t_a, decision_id=dec["id"], expected_revision=1,
+            selected_option_id="approve_improvement", nonce_id=dec_launch["confirmation_nonce"],
+            approved_by=employee, verified_actor_ref="emp:verified",
+            scope_manifest=cross_items, approved_at=now_iso, idempotency_key=approve_key,
+        )["id"] == approval["id"]
+        running_cw = work_repository.update_work_status(
+            conn, tenant_id=t_a, work_id=cw_id, expected_revision=2, new_status="RUNNING",
+        )
+        assert running_cw["revision"] == 3
+        exec_auth = auth_svc.issue_execution_authorization(
+            tenant_id=t_a, work_id=ref(t_a, cw_id), root_business_key="imp:two-decision-1",
+            capabilities=["publication.update"], manifest=cross_items,
+            approval_refs=[ref(t_a, approval["id"])], issued_at=now_iso, now=now_iso, expiry=expiry,
+        )
+        assert auth_svc.issue_execution_authorization(
+            tenant_id=t_a, work_id=ref(t_a, cw_id), root_business_key="imp:two-decision-1",
+            capabilities=["publication.update"], manifest=cross_items,
+            approval_refs=[ref(t_a, approval["id"])], issued_at=now_iso, now=now_iso, expiry=expiry,
+        )["id"] == exec_auth["id"]
+        c_group = execution_repository.create_execution_task(
+            conn, tenant_id=t_a, task_id=_uid(), work_id=cw_id, kind="GROUP",
+            operation="publication.update", business_key="imp:two-decision-1",
+            request_hash=dec["payload_hash"], request_snapshot=dec["display_payload"],
+            postcondition_version="improvement-v1",
+            postcondition={"proposal_id": dec_launch["proposal"]["id"], "item_count": 2},
+            deadline=expiry, owner_revision=owner_revision,
+        )
+        c_actions = {}
+        for item in cross_items:
+            c_actions[item["item_id"]] = execution_repository.create_execution_task(
+                conn, tenant_id=t_a, task_id=_uid(), work_id=cw_id, kind="ACTION",
+                parent_task_id=c_group["id"], operation="publication.update",
+                business_key=f"imp:two-decision-1:{item['item_id']}",
+                request_hash=payload_hash(item), request_snapshot=item,
+                postcondition_version="improvement-v1",
+                postcondition={"proposal_id": dec_launch["proposal"]["id"], "item_id": item["item_id"]},
+                deadline=expiry, owner_revision=owner_revision,
+            )
+        auth_use = auth_svc.consume_authorization_use(
+            tenant_id=t_a, authorization_id=exec_auth["id"], root_task_id=ref(t_a, c_group["id"]),
+            root_business_key="imp:two-decision-1", request_hash=dec["payload_hash"],
+            used_at=now_iso, now=now_iso,
+        )
+        assert auth_svc.consume_authorization_use(
+            tenant_id=t_a, authorization_id=exec_auth["id"], root_task_id=ref(t_a, c_group["id"]),
+            root_business_key="imp:two-decision-1", request_hash=dec["payload_hash"],
+            used_at=now_iso, now=now_iso,
+        )["id"] == auth_use["id"]
+
+        execution_repository.update_task_status(
+            conn, tenant_id=t_a, task_id=c_actions["item-ota"]["id"], expected_revision=1, new_status="DONE",
+        )
+        ev_c_ota = _mk_evidence(conn, work_id=cw_id, task_id=c_actions["item-ota"]["id"], ext_ref=f"ota:{cw_id}")
+        cw_running = engine.aggregate_work(conn, tenant_id=t_a, work_id=cw_id, now=now_iso)
+        assert cw_running["status"] == "RUNNING" and cw_running["revision"] == 3
+        auth_svc.precheck_before_dispatch(
+            tenant_id=t_a,
+            authorization_id=exec_auth["id"],
+            now=now_iso,
+            child_task_id=ref(t_a, c_actions["item-direct"]["id"]),
+        )
+
+        execution_repository.update_task_status(
+            conn, tenant_id=t_a, task_id=c_actions["item-direct"]["id"], expected_revision=1, new_status="FAILED",
+        )
+        cw_partial = engine.aggregate_work(conn, tenant_id=t_a, work_id=cw_id, now=now_iso)
+        assert cw_partial["status"] == "PARTIAL"
+        validate_work(_work_to_wire(cw_partial))
+        assert cw_partial["completion_conditions"] == [
+            {"condition_id": "item:item-direct", "description": "分項 item-direct 具有已驗證的執行證據", "satisfied": False},
+            {"condition_id": "item:item-ota", "description": "分項 item-ota 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_c_ota},
+        ]
+
+        # 4) Cross-channel two items outside single-channel grant fail closed to WAITING_DECISION.
+        outside_launch = svc.launch_improvement_work(
+            conn, business_key="imp:two-outside-policy-1", objective="Cross-channel outside policy",
+            commercial_commitment_change=False, **_base("content-two-same-v1", cross_items),
+        )
+        assert outside_launch["mode"] == "REQUIRES_DECISION"
+        assert outside_launch["decision_reason"] == "OUTSIDE_STANDING_POLICY"
+        assert outside_launch["work"]["status"] == "WAITING_DECISION"
+        assert outside_launch["decision"]["display_payload"]["work_revision"] == 3
+        validate_work(_work_to_wire(outside_launch["work"]))
+        assert outside_launch["execution_tasks"] == []
+
+        # 5) No-channel two items: DONE+NEW keeps rev=1 & passes child precheck; both DONE -> COMPLETED with distinct evidence_refs.
+        nochan_items = [_mk_item("nochan-a"), _mk_item("nochan-b")]
+        _seed_grant(auth_svc, policy_version="content-nochan-v1", grant_item=_mk_item("nochan-policy"), max_uses=1)
+        nochan_launch = svc.launch_improvement_work(
+            conn, business_key="imp:two-nochan-1", objective="Two no-channel items",
+            commercial_commitment_change=False, **_base("content-nochan-v1", nochan_items),
+        )
+        nw_id = nochan_launch["work"]["id"]
+        n_actions = {t["postcondition"]["item_id"]: t for t in nochan_launch["execution_tasks"] if t["kind"] == "ACTION"}
+        execution_repository.update_task_status(
+            conn, tenant_id=t_a, task_id=n_actions["nochan-a"]["id"], expected_revision=1, new_status="DONE",
+        )
+        ev_n_a = _mk_evidence(conn, work_id=nw_id, task_id=n_actions["nochan-a"]["id"], ext_ref=f"nc-a:{nw_id}")
+        n_running = engine.aggregate_work(conn, tenant_id=t_a, work_id=nw_id, now=now_iso)
+        assert n_running["status"] == "RUNNING" and n_running["revision"] == 1
+        auth_svc.precheck_before_dispatch(
+            tenant_id=t_a,
+            authorization_id=nochan_launch["authorization"]["id"],
+            now=now_iso,
+            child_task_id=ref(t_a, n_actions["nochan-b"]["id"]),
+        )
+        execution_repository.update_task_status(
+            conn, tenant_id=t_a, task_id=n_actions["nochan-b"]["id"], expected_revision=1, new_status="DONE",
+        )
+        ev_n_b = _mk_evidence(conn, work_id=nw_id, task_id=n_actions["nochan-b"]["id"], ext_ref=f"nc-b:{nw_id}")
+        n_done = engine.aggregate_work(conn, tenant_id=t_a, work_id=nw_id, now=now_iso)
+        assert n_done["status"] == "COMPLETED"
+        validate_work(_work_to_wire(n_done))
+        assert n_done["completion_conditions"] == [
+            {"condition_id": "item:nochan-a", "description": "分項 nochan-a 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_n_a},
+            {"condition_id": "item:nochan-b", "description": "分項 nochan-b 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_n_b},
+        ]
