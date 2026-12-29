@@ -224,6 +224,8 @@ Playwright，並在 GitHub 主機完成 Chromium 模擬，`VOICE-E2E-TRAVEL-01-D
 
 ## 第四輪：FV1-UI-WORKSPACE（單一工作台整合，2026-12-27）
 
+> 歷史紀錄。受管選店的原操作歸屬與 401 草稿處理已於第六輪修正，請以第六輪及現行接線契約為準。
+
 基線：`origin/dev` `7c4303f9`（已含 `FV1-APP-SINGLE-ENTRY` PR #572 `f1ac4169` 與 `FV1-UI-WORKSPACE-DEV`
 PR #561 `4b47701e`）。本輪將 `80612611..d2a406af` 中屬於 `FV1-UI-WORKSPACE` 的尚缺差異整合至單一
 `thread-workbench.html/.mjs`、`application.mjs`、`interaction.mjs`、`forms.mjs` 與後端服務，不納入
@@ -381,3 +383,84 @@ Chromium 與 WebKit 的 320、390、1280 px 均在 `work-date` 外框失敗，�
 2 px 外距，並以 `focusPixels` 要求對比至少 3:1 的變動像素達周長一半。其餘控制項保留原斷言。
 另將唯讀通知的禁止操作檢查擴至舊名及 `mark-read`。同上本機回歸命令 1,495 通過，退出 0。
 修正後的瀏覽器結果以交接 SHA 的完整檢查為準。
+
+## 第六輪 FV1-UI-WORKSPACE（2026-12-29）
+
+### 退修依據與修正邊界
+
+Claude 退回 [#576 的 `90979f21`](https://github.com/ajoe734/travel-ai-platform/pull/576)。
+沿用第五輪的 UI、旅程及 V1-AT 對照與正式入口。這一輪未新增畫面、導覽入口、後端模式或依賴。
+受管選店的 `StoreSelection` 每次登入產生新 `login_ref`，同一登入由 A 切至 B 再回 A 時也會換發
+`store_snapshot`。舊版把這些值當成操作歸屬的一部分，原店的待查鍵或收據因而找不到。
+
+實作及測試基準為 `18d8245502aefd55a060e5431a05844b4eccc222`，已包含 `origin/dev` 的
+`5b2e0837`。以下比較固定使用這版測試。正式路徑從 `thread-workbench.html` 的 `mount` 經
+`application.mjs` 與 `Interaction` 讀寫。受管選店經 `services/application/store_selection.py`、
+`GET /v1/context`、兩次只帶 `selection_id` 的 `POST /v1/context` 和 `GET /v1/workbench/home`。
+每次選店用舊快照驗證請求，下一次讀寫用新 `X-Store-Snapshot`。用戶端未注入替代 domain。
+
+| 退修與既有驗收 | 最小重現及舊結果 | 修正位置、刪改與新結果 |
+| --- | --- | --- |
+| P1-1　UI-01、03、11、23，J-11、16 | `90979f21` 交代失聯再登出或逾時，同人同店重登後查無原鍵，表單可再送。受管轉接、停止與已讀也遺失原鍵。 | `interaction.mjs` 移除含登入識別的私有 `#resource()`。控制器與畫面共用 `resourceKey()`，以 owner、店家、身分類型、actor、群組及資源隔離。`exerciseStoreSwitch` 的 logout 與 401-propose 各僅一次 `POST /v1/workbench/works`，查核時無建立按鈕、無原文、舊表單失效。DOM 第 56 至 62 案另驗不同人不能取回相同編號的轉接。 |
+| P1-2　UI-01、11、12、23，J-04、15，V1-AT-047、060 | `90979f21` 的 A → B → A 遺失接手確認、交還續辦、轉接收據及決定查核。`9e1c34bd` 還會讓舊請求晚到的成功或拒絕解除查核。 | `thread-workbench.mjs` 移除 `resourceIdentity()`、`sameIdentity()`、單筆租約變數與 `unknownDecision`。收據及 `leases` 依原 Thread 取回，決定沿用控制器待查狀態與 `submitDecision()`。查核走 `POST /v1/threads/{id}/lease-evidence` 或 `transfer-evidence`。`53ddf7f7` 起舊快照回應不能解除新畫面的查核。DOM 第 64 至 68 案核對原租約、同編號隔離、續辦僅一次與重新選擇用新 `X-Approval-Nonce`。 |
+| P2　UI-01、03，V1-AT-048 | `90979f21` 登入逾時直接刪掉原交代與回覆，原人原店重驗後仍是空白。 | 依[互動契約](../../sd/full-v1-interaction-contract.md)第 371 至 372 行，`#clearPrivate()` 區分 EXPIRED 與登出、撤權。401 當下畫面與導覽清空，讀稿得到 `STALE_FORM`。原身分、權限、資源與版本重驗後才可續填未送草稿。素材、同意、決定選項、已送原文及批准均不復原。控制器第 52 案、DOM 第 63、70、71 案與 401-draft 一起驗。 |
+| 同類撤權與通知重試　UI-01、03、11、23，J-16 | `7d1f750a` 切回唯讀原店仍可讀取停止原因，恢復寫權可能自動交還舊摘要，已讀失聯又會因按鈕消失遺失原鍵。`68a176fb` 原案已從可交代清單移除，恢復後仍會出現舊稿。 | `#activate()`、`#load()` 與工作台 `render()` 按原店清除敏感內容，保留必要查核識別。總覽也用完整 `available_cases` 淘汰失效案件草稿。通知依版本、狀態及期限查核，授權恢復後須由本人用原鍵重試。DOM 第 72 至 75 案驗另一店草稿仍在、無舊摘要寫入、未拿已讀當工作完成。 |
+
+[工作台接線契約](../../../specs/full_v1/application/README.md)與[對話續辦](../../../specs/full_v1/application/timeline.md)
+一併更新。第四輪把 401 等同撤權及用快照辨識原操作的記述僅適用當時的版本。
+`services/application/http.py` 的交代路徑沒有把請求鍵傳給 `propose_service_revision`。
+這次驗證限同一分頁內阻止第二次建立。重新載入或跨裝置的持久去重未由本次變更提供。
+
+### 固定測試比對與重跑
+
+| 受測程式 | Interaction 通過／失敗 | 工作台 DOM 通過／失敗 | 正式 StoreSelection 通過／失敗 |
+| --- | --- | --- | --- |
+| `90979f21` | 54／1 | 59／16 | 4／3 |
+| `9e1c34bd` | 55／0 | 69／6 | 未跑 |
+| `53ddf7f7` | 55／0 | 70／5 | 未跑 |
+| `7d1f750a` | 55／0 | 71／4 | 未跑 |
+| `68a176fb` | 55／0 | 74／1 | 未跑 |
+| `18d82455` | 55／0 | 75／0 | 7／0 |
+
+各組有失敗時退出 1，全通過時退出 0，沒有略過。以 Node 24.22.3、pytest 8.3.4、psycopg 3.2.3
+重跑，將比對目錄放在工作樹外。以下以退修版為例，將 `rev` 改成表中對應版本可重現各列。
+
+```bash
+rev=90979f21
+fixed=18d82455
+out=$(mktemp -d)
+git archive "$rev" clients/full_v1 | tar -xC "$out"
+git archive "$fixed" tests/full_v1_interaction/{interaction.test.mjs,workbench_decisions.test.mjs,workbench_dom.mjs} | tar -xC "$out"
+node --test-reporter=tap "$out/tests/full_v1_interaction/interaction.test.mjs"
+node --test-reporter=tap "$out/tests/full_v1_interaction/workbench_decisions.test.mjs"
+git archive "$rev" services connectors db specs tests scripts support | tar -xC "$out"
+git archive "$fixed" tests/full_v1/application/test_store_selection.py tests/full_v1_interaction/{application.mjs,test_client.py,workbench_dom.mjs} | tar -xC "$out"
+(cd "$out" && python3 -m pytest -q tests/full_v1_interaction/test_client.py::test_store_switch_round_trip --tb=short --disable-warnings)
+```
+
+### 驗證結果與限制
+
+- **本機模擬與回歸**　`18d82455` 執行第五輪「驗證分層與重跑」的 pytest 命令，1,498 通過，
+  0 略過，退出 0。內含 Node 四套 55、31、89、75 項，共 250 項，不重複計數。舊版
+  `867d35bb` 的預期反例仍核對原失敗類型。選店使用正式 WSGI 與 `StoreSelection`，
+  資料庫及對外回應使用替身，交代 POST 在測試邊界回 504。其餘 DOM 測試替換 fetch。
+- **本機靜態與原型**　沿用第五輪列出的命令，另執行變更 Python 檔的 `py_compile`。原件 12 份校驗、
+  文件連結、清冊及其 12 項單測、預檢、敏感資訊檢查、原型 18 項、工作台 11 項、決定內容 6 項、
+  語法和差異檢查均退出 0。最初系統 Python 缺 psycopg，收集階段退出 2，改用既有虛擬環境重跑。
+  首次連結檢查掃到不完整的舊版比對副本而退出 1，移出工作樹後原命令通過。
+- **桌面與窄屏**　`tests/full_v1_browser/workbench.spec.mjs` 的 `switchStoreReflowed` 沿用
+  320、390、1280 CSS px。Tab、Enter 開工作清單及交代，填好案件與原文，返回遇 401，
+  重登後核對新快照與原稿。逐層返回以交代按鈕、工作清單按鈕為焦點。再遇 403，重登後兩欄均空，
+  這段只有 GET。以 Node 直接呼叫原 `Scenario.handle` 配合工作台 DOM 替身核對 12 次 GET，
+  退出 0。此步未啟動伺服器，也未量測瀏覽器實際焦點、重排或觸控。
+- **先前雲端紀錄**　僅適用 `90979f2148ce07f406032f0ad12fdac07f60bedf`，檢出
+  `cb084fdc4bc8189c96e66e7b1a897b1c9d64a408`。
+  [快速檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/52422735790/job/162162466033)
+  兩組 1,128 和 2,007 項通過。
+  [完整檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/52422786773)
+  的 validate 8,814、遷移及 PG 1,719 項成功。
+  [瀏覽器](https://github.com/ajoe734/travel-ai-platform/actions/runs/52422786776)
+  合成 63、Application 與 PG 102 項通過。該版未覆蓋上表新增情境。
+- **新候選**　最後文件提交、遠端分支、PR head 及其快速檢查以本卡交審紀錄為準。
+  VM 未執行資料庫或瀏覽器。Claude 獨審、核准後的同 SHA 完整檢查及合併由派工流程另記。
+  Google 正式稿與設計簽核未驗，手機實機與輔具未驗。未部署、發訊息、付費或執行供應商交易。
