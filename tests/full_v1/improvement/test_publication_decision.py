@@ -25,6 +25,7 @@ from tests.full_v1.improvement.test_improvement_workflow import (
     _mk_readback_evidence,
     _run_aggregate_with_stub_repos,
 )
+from tests.full_v1.improvement.test_planning_and_review import _pair_results
 from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
 
 
@@ -917,21 +918,34 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
         assert channels(done, t_list, [ev_a, ev_b]) == (["DIRECT", "OTA"], [], False)
         assert channels(done, t_list[::-1], [ev_b, ev_a]) == (["DIRECT", "OTA"], [], False)
         assert channels(done, t_list, [ev_a, dict(ev_b, source_revision="9")]) == (["DIRECT"], ["OTA"], True)
-        waiting = deepcopy(p_tasks)
-        next(t for t in waiting if t["id"] == ev_b["task_id"])["status"] = "WAITING"
-        effect = _effect(monkeypatch, dict(
-            state, work=dict(partial, status="WAITING_EXTERNAL"), tasks=waiting,
-            evidence=[dict(ev_a, tenant_id=TENANT, work_id=running["id"])],
-        ))
-        assert effect["execution"]["partial_execution"] is True
-        assert effect["execution"]["live_channels"] == ["DIRECT"]
-        assert effect["execution"]["effective_at"] is None
-        assert effect["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
     else:
         assert channels(partial, p_tasks, [ev_a]) == ([], ["DIRECT"], True)
         assert channels(done, t_list, [ev_a, ev_b]) == (["DIRECT"], [], False)
         assert channels(done, t_list, [ev_a, dict(ev_b, task_id=ev_a["task_id"])]) == ([], ["DIRECT"], True)
         assert channels(done, t_list, [dict(ev_b, source_account=direct_account), ev_a]) == ([], ["DIRECT"], True)
+
+    # 觀察已記錄時仍可能有分項待審，跨渠道和同渠道都須標記部分執行。
+    waiting = deepcopy(p_tasks)
+    next(t for t in waiting if t["id"] == ev_b["task_id"])["status"] = "WAITING"
+    pending = _run_aggregate_with_stub_repos(
+        tenant_id=TENANT, case_id=case_id, work_state={"work": deepcopy(running)},
+        tasks_state=waiting, evidence_state=[ev_a], now=NOW,
+    )
+    assert pending["status"] == "WAITING_EXTERNAL"
+    monkeypatch.setattr(InsightService, "get_observation_window", Mock(return_value={
+        "state": "RECORDED", "results": _pair_results(3, 7),
+    }))
+    effect = _effect(monkeypatch, dict(
+        state, work=pending, tasks=waiting, evidence=[dict(ev_a, tenant_id=TENANT, work_id=running["id"])],
+    ))
+    assert effect["execution"]["partial_execution"] is True
+    assert effect["execution"]["live_channels"] == (["DIRECT"] if second_channel == "OTA" else [])
+    assert effect["execution"]["unfinished_channels"] == [second_channel]
+    assert effect["execution"]["effective_at"] is None
+    assert effect["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
+    comparison, = effect["observation"]["comparisons"]
+    assert comparison["comparable"] is True and comparison["delta"] == 40
+    assert comparison["caveats"] == ["partial_execution"]
 
 
 @pytest.mark.parametrize("reversed_rows", [False, True])

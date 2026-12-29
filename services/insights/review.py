@@ -394,6 +394,15 @@ def build_effect_review(
         or (bool(live_channels) and bool(unfinished_channels))
     )
     auth_mode, original = _review_authority(work, tasks, authorizations, decisions)
+    # 部分執行同時影響渠道進度與觀察註記，生效時間仍由工作聚合與正式發布決定。
+    if not publications and publication_binding and original:
+        try:
+            live_channels, unfinished_channels, mixed = _managed_channel_progress(
+                proposal, work, tasks, evidence, original, publication_binding)
+            partial_execution = partial_execution or mixed
+        except (KeyError, ValueError, TypeError, AttributeError):
+            # 舊版或缺少關聯的資料不能歸入本次發布，保留原本的成效查詢。
+            pass
     effective_at = _effective_at(work, evidence, publications)
 
     obs_state = observation_view["state"] if observation_view is not None else "NOT_SCHEDULED"
@@ -421,16 +430,6 @@ def build_effect_review(
         summary_state = "OBSERVED_WITH_CONFOUNDERS"
     else:
         summary_state = "OBSERVED_CHANGE_ONLY"
-
-    # 只補渠道進度。摘要、生效時間、觀察比較仍依原發布紀錄及工作聚合判定。
-    if not publications and publication_binding and original:
-        try:
-            live_channels, unfinished_channels, mixed = _managed_channel_progress(
-                proposal, work, tasks, evidence, original, publication_binding)
-            partial_execution = partial_execution or mixed
-        except (KeyError, ValueError, TypeError, AttributeError):
-            # 舊版或缺少關聯的資料不能歸入本次發布，保留原本的成效查詢。
-            pass
 
     return {
         "proposal_id": proposal["id"],
