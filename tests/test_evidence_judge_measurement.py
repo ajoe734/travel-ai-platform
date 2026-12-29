@@ -50,11 +50,11 @@ class FakeModel:
         return self
 
     def create(self, **body):
-        """同一題的各步驟給相同結論。單獨核對片段時一律認為相符。"""
+        """同一題的各步驟給相同結論。單獨核對片段時一律認為相符，所問的事物就寫在片段中。"""
         sent = json.loads(body["input"])
         self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
         if "passage" in sent:
-            status, text = "completed", json.dumps({"asked": "", "about": "", "same": "YES"})
+            status, text = "completed", json.dumps({"asked": sent["passage"], "about": "", "same": "YES"})
         else:
             answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
             if isinstance(answer, Exception):
@@ -615,9 +615,7 @@ def test_each_revision_is_checked_by_its_own_protocol(runner):
     for path, new, old in (
             (measurement.KNOWLEDGE_SOURCE, 'verdict.status in ("FOUND", "CONFLICT")', 'verdict.status == "FOUND"'),
             (measurement.JUDGE_SOURCE, '["FOUND", "CONFLICT"]', '["FOUND"]'),
-            (measurement.JUDGE_SOURCE, '["NO_ANSWER", "UNKNOWN"]', '["NO_ANSWER", "CONFLICT", "UNKNOWN"]'),
-            (measurement.JUDGE_SOURCE, ' and len(whole["supports"]) > 1', ''),
-            (measurement.JUDGE_SOURCE, '"CONFLICT", tuple(whole["supports"])', '"CONFLICT"')):
+            (measurement.JUDGE_SOURCE, '["NO_ANSWER", "UNKNOWN"]', '["NO_ANSWER", "CONFLICT", "UNKNOWN"]')):
         source = runner.changed.get((measurement.BASELINE, path)) or (live.ROOT / path).read_bytes()
         assert source.count(new.encode()) == 1
         runner.changed[measurement.BASELINE, path] = source.replace(new.encode(), old.encode())

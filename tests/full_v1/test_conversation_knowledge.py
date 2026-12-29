@@ -3,13 +3,14 @@ import unittest
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
+from itertools import chain, repeat
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from jsonschema import ValidationError
 
 from services.conversations.knowledge import KnowledgeAccess, search
-from services.source_context.knowledge import EvidenceVerdict
+from services.source_context.knowledge import EvidenceVerdict, PendingVerdict
 from tests.full_v1.acceptance.test_cross_channel_knowledge import found
 from services.source_context.model import LIVE
 from tests.full_v1.contracts.test_thread_scope import (
@@ -55,7 +56,8 @@ class KnowledgeTest(unittest.TestCase):
         self.outcome.verified_citations = tuple(
             SimpleNamespace(to_thread_scope_citation=Mock(return_value=deepcopy(item))) for item in items)
         return search(request, tenant_id=TENANT, environment="MOCK",
-                      current=Mock(side_effect=[self.access, after or self.access]),
+                      # 檢索前與送出判定前各讀一次，after 是判定送出後的快照。
+                      current=Mock(side_effect=chain([self.access] * 2, repeat(after or self.access))),
                       scope_factory=SimpleNamespace, retrieve=self.retrieve,
                       judge_evidence=self.judge)
 
@@ -257,6 +259,31 @@ class KnowledgeTest(unittest.TestCase):
         self.source["effective_until"] = self.item["mapping"]["effective_until"] = "2026-12-20T11:01:00Z"
         self.assert_unknown(after=replace(self.access, now="2026-12-20T11:01:00Z"))
         self.judge.assert_called_once()
+
+    def test_every_request_is_sent_under_a_current_snapshot(self):
+        """judge_evidence 每次呼叫只送一個請求。來源在兩次呼叫之間到期或改版，就不再呼叫。"""
+        late = "2026-12-20T11:01:00Z"
+        for change, calls in ((None, 3), (dict(now=late), 2), (dict(predicate="transfer"), 2), (dict(mappings=[]), 2)):
+            with self.subTest(change=change):
+                self.setUp()
+                self.source["effective_until"] = self.item["mapping"]["effective_until"] = late
+                seen = []
+
+                def judge(query, evidence):
+                    seen.append(evidence["pending"])
+                    self.assertEqual(evidence["citations"], [self.item])
+                    if len(seen) == 2 and change:
+                        self.access = replace(self.access, **change)
+                    return found(evidence, 1) if len(seen) == 3 else PendingVerdict(len(seen))
+
+                self.judge.side_effect = judge
+                self.outcome.verified_citations = (SimpleNamespace(
+                    to_thread_scope_citation=Mock(return_value=deepcopy(self.item))),)
+                result = search(REQUEST, tenant_id=TENANT, environment="MOCK", current=lambda: self.access,
+                                scope_factory=SimpleNamespace, retrieve=self.retrieve, judge_evidence=self.judge)
+                self.assertEqual(result, dict(BASE, status="UNKNOWN", citations=[]) if change
+                                 else dict(BASE, status="FOUND", citations=[self.item]))
+                self.assertEqual(seen, [None, PendingVerdict(1), PendingVerdict(2)][:calls])
 
     def test_no_second_read_or_diagnostics_on_failure(self):
         for error in (TimeoutError("timeout"), ConnectionError("unavailable"), PermissionError()):

@@ -31,6 +31,13 @@ class EvidenceVerdict:
     quotes: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class PendingVerdict:
+    """判定尚未完成，還要再送出請求。search 重驗授權後，以 evidence["pending"] 原樣交回同一個判定器。"""
+
+    steps: object
+
+
 def _quoted(quote, chunk):
     """原句去除空白後，須逐字出自同一筆片段。"""
     text = "".join(quote.split()) if type(quote) is str else ""
@@ -60,10 +67,38 @@ def check_chunks(result):
             raise ValueError("chunk hash")
 
 
+def _check_access(access, tenant_id, environment, before=None):
+    """回傳授權範圍。檢索前、每次送出判定前與回傳結果前都須通過，後來的快照只有時間可以不同。"""
+    scope = access.scope(tenant_id, environment)
+    if access.predicate not in STATIC or not access.mappings:
+        raise PermissionError("knowledge access")
+    if before is not None and (_time(access.now) < _time(before.now) or access != replace(before, now=access.now)):
+        raise PermissionError("stale knowledge access")
+    for mapping in access.mappings:
+        _validate("DatasetMapping", mapping, tenant_id)
+        if (any(mapping[k] != v for k, v in scope.items()) or mapping["revoked_at"]
+                or not max(_time(mapping["approved_at"]), _time(mapping["effective_from"]))
+                <= _time(access.now) < _time(mapping["effective_until"])):
+            raise PermissionError("knowledge mapping")
+    return scope
+
+
+def _judged(judge_evidence, query, result, confirm):
+    """judge_evidence 每次呼叫最多送出一個請求，每次呼叫前都重驗授權，撤回後不再外送。"""
+    pending = None
+    while True:
+        confirm()
+        verdict = judge_evidence(query, dict(deepcopy(result), pending=pending))
+        if not isinstance(verdict, PendingVerdict):
+            return verdict
+        pending = verdict
+
+
 def search(request, *, tenant_id, environment, current, scope_factory, retrieve, judge_evidence):
     """同一輪的兩次快照須一致。外部結果只可作引用，不能改寫授權或觸發操作。
 
-    judge_evidence(query, result) 是外部 I/O，在兩次快照的交易之間執行，回傳 EvidenceVerdict。
+    judge_evidence(query, evidence) 是外部 I/O，在快照的交易之間執行，回傳 EvidenceVerdict，
+    還要再送出請求時回傳 PendingVerdict。
     """
     check_agent_output(request)
     if request.get("tool") != "knowledge.search":
@@ -72,15 +107,7 @@ def search(request, *, tenant_id, environment, current, scope_factory, retrieve,
     unknown = dict(schema_version="1.1", tenant_id=tenant_id, status="UNKNOWN", citations=[])
     try:
         before = deepcopy(current())
-        scope = before.scope(tenant_id, environment)
-        if before.predicate not in STATIC or not before.mappings:
-            return unknown
-        for mapping in before.mappings:
-            _validate("DatasetMapping", mapping, tenant_id)
-            if (any(mapping[k] != v for k, v in scope.items()) or mapping["revoked_at"]
-                    or not max(_time(mapping["approved_at"]), _time(mapping["effective_from"]))
-                    <= _time(before.now) < _time(mapping["effective_until"])):
-                return unknown
+        scope = _check_access(before, tenant_id, environment)
         target = scope_factory(**deepcopy(scope), actor_role=before.actor_role,
                                predicate=before.predicate)
         if isinstance(target, ServerRetrievalScope):
@@ -98,13 +125,13 @@ def search(request, *, tenant_id, environment, current, scope_factory, retrieve,
             return unknown
         if result["status"] == "FOUND":
             try:
-                result.update(_apply_verdict(judge_evidence(query, deepcopy(result)), result["citations"]))
+                verdict = _judged(judge_evidence, query, result,
+                                  lambda: _check_access(current(), tenant_id, environment, before))
+                result.update(_apply_verdict(verdict, result["citations"]))
             except Exception:  # 模型 SDK 的例外型別不固定，任何失敗都不能當成有答案。
                 result = deepcopy(unknown)
         after = current()
-        if (after.scope(tenant_id, environment) != scope or _time(after.now) < _time(before.now)
-                or after != replace(before, now=after.now)):
-            return unknown
+        _check_access(after, tenant_id, environment, before)
         check_knowledge(result, mapping=after.mappings, now=after.now, **scope)
         return result
     except (CapabilityUnavailableError, ProviderNotConfiguredError, RagflowError,

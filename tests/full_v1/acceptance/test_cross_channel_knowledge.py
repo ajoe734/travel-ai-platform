@@ -6,6 +6,7 @@ RAGFlow HTTP transport 與其輸入資料是合成的。它不是實際 RAGFlow 
 """
 from contextlib import nullcontext
 from datetime import datetime
+from itertools import chain, repeat
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -90,8 +91,13 @@ def consistent(status, supports):
             return judge_reviews([(item["text"], f"答案 {item['n'] if status == 'CONFLICT' else ''}")
                                   if item["n"] in (supports or ()) else ("", "") for item in sent["passages"]],
                                  status, supports)
-        return dict(asked="", about="", same="YES")
+        return subject(sent)
     return reply
+
+
+def subject(sent, same="YES"):
+    """步驟 3 的回應。所問的事物就寫在片段中，不需要另行佐證。"""
+    return dict(asked=sent["passage"], about="", same=same)
 
 
 def _for_tenant(value, tenant_id):
@@ -121,7 +127,7 @@ def _access(mapping, *, channel, predicate="transfer", revoked=False):
 
 
 def _search(accesses, connector):
-    iterator = iter(accesses)
+    iterator = chain(accesses, repeat(accesses[-1]))
     return search(
         REQUEST,
         tenant_id=accesses[0].binding["tenant_id"],
@@ -410,12 +416,11 @@ def test_recorded_judgements_through_both_channels(monkeypatch, channel, questio
 
     步驟 3 以替身回答相符，因此這裡只驗步驟 1、2 與程式核對，不驗步驟 3 的模型品質。
     """
-    outputs = dict(evidence_verdict_1_1=judge_output(*first), evidence_reviews_1_0=judge_reviews(facts, *second),
-                   evidence_subject_1_0=dict(asked="", about="", same="YES"))
+    outputs = dict(evidence_verdict_1_1=judge_output(*first), evidence_reviews_1_0=judge_reviews(facts, *second))
     mapping = _make_mapping(channel=channel)
     chunks = [_make_chunk(mapping, chunk_id=f"c-{i}", content=text) for i, text in enumerate(texts)]
     connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response(chunks)))
-    client, _ = judge_client(lambda name, _sent: outputs[name])
+    client, _ = judge_client(lambda name, sent: outputs[name] if name in outputs else subject(sent))
     args = (_access(mapping, channel=channel), connector, EvidenceJudge(client, "synthetic", 5.0),
             dict(REQUEST, query=question))
     if channel == "VOICE":
@@ -428,59 +433,141 @@ def test_recorded_judgements_through_both_channels(monkeypatch, channel, questio
     assert (result["status"], [c["chunk"] for c in citations]) == (status, [texts[n - 1] for n in cited])
 
 
-@pytest.mark.parametrize("passage,status", [
-    ("入住時間為下午三點。入住時間為16:00。", "CONFLICT"), ("入住時間為16:00。入住時間為下午三點。", "CONFLICT"),
-    ("入住時間為下午三點。入住時間為15:00。", "FOUND"), ("退房時間為16:00。入住時間為下午三點。", "FOUND"),
-])
-def test_a_passage_that_contradicts_itself_reaches_neither_channel(monkeypatch, passage, status):
-    """模型三個步驟都回有答案，簡答為 15:00。同一片段另寫 16:00 時，文字不寫入回覆，語音不附引用。"""
-    outputs = dict(evidence_verdict_1_1=judge_output("FOUND", [1]),
-                   evidence_reviews_1_0=judge_reviews([("入住時間為下午三點。", "15:00")], "FOUND", [1]),
-                   evidence_subject_1_0=dict(asked="入住時間", about="入住時間", same="YES"))
-    results = {}
+def _both_channels(monkeypatch, texts, reply, query=REQUEST["query"], change=lambda mapping, access: None):
+    """同一版片段經文字與語音入口走正式 EvidenceJudge。回傳各渠道的 (狀態, 引用)、文字寫入次數與送出的步驟。"""
+    results, written, sent = {}, None, {}
     for channel in ("LINE", "VOICE"):
         mapping = _make_mapping(channel=channel)
-        connector = _build_connector(FakeMappingStore([[mapping]]),
-                                     FakeTransport(_ok_response([_make_chunk(mapping, content=passage)])))
-        client, _ = judge_client(lambda name, _sent: outputs[name])
-        args = _access(mapping, channel=channel), connector, EvidenceJudge(client, "synthetic", 5.0)
+        access = _access(mapping, channel=channel)
+        chunks = [_make_chunk(mapping, chunk_id=f"c-{i}", content=text) for i, text in enumerate(texts)]
+        connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response(chunks)))
+
+        def answer(name, body):
+            output = reply(name, body)
+            change(len(sent[channel]), access)
+            return output
+
+        client, sent[channel] = judge_client(answer)
+        args = access, connector, EvidenceJudge(client, "synthetic", 5.0), dict(REQUEST, query=query)
         if channel == "VOICE":
             result = _voice_result(*args)
             citations = result["citations"]
         else:
-            result, written = _text_turn(monkeypatch, *args)
-            citations = [c for _, items in written for c in items]
-            assert len(written) == (status == "FOUND")
-        results[channel] = result["status"], [(c["chunk"], c["mapping"]["tenant_id"], c["mapping"]["source_revision"])
-                                              for c in citations]
-    cited = [(passage, TENANT_A, mapping.source_revision)] if status == "FOUND" else []
-    assert results == dict.fromkeys(("LINE", "VOICE"), (status, cited))
+            result, events = _text_turn(monkeypatch, *args)
+            citations, written = [c for _, items in events for c in items], len(events)
+        results[channel] = result["status"], [
+            (c["chunk"], c["mapping"]["tenant_id"], c["mapping"]["source_revision"]) for c in citations]
+    assert sent["LINE"] == sent["VOICE"] and results["LINE"] == results["VOICE"]
+    status, citations = results["LINE"]
+    assert all(item[1:] == (TENANT_A, mapping.source_revision) for item in citations)
+    return status, [text for text, *_ in citations], written, [body["text"]["format"]["name"] for body in sent["LINE"]]
 
 
-@pytest.mark.parametrize("withdrawn", [False, True])
-def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withdrawn):
-    """片段已送出判定後才撤回。模型仍回有答案，兩個渠道都不得採用。"""
-    results = {}
-    for channel in ("LINE", "VOICE"):
-        mapping = _make_mapping(channel=channel)
-        chunk = _make_chunk(mapping)
-        connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response([chunk])))
-        access = _access(mapping, channel=channel)
+STEPS = ["evidence_verdict_1_1", "evidence_reviews_1_0", "evidence_subject_1_0", "evidence_support_1_0"]
+CHECK_IN, HOLIDAY = "入住時間為下午三點。", "假日入住時間為16:00。"
+TRAIL = "步道全長為6公里。"
 
-        def reply(name, sent):
-            access.link["revoked_at"] = access.now if withdrawn else None
-            return consistent("FOUND", [1])(name, sent)
 
-        client, sent = judge_client(reply)
-        args = access, connector, EvidenceJudge(client, "synthetic", 5.0)
-        if channel == "VOICE":
-            result = _voice_result(*args)
-            results[channel] = result["status"], len(result["citations"])
-        else:
-            result, written = _text_turn(monkeypatch, *args)
-            results[channel] = result["status"], sum(len(items) for _, items in written)
-        assert len(sent) == 3
-    assert results == dict.fromkeys(("LINE", "VOICE"), ("UNKNOWN", 0) if withdrawn else ("FOUND", 1))
+@pytest.mark.parametrize("query,fact,answers,others,status", [
+    # 問題寫出待確認的值，簡答只寫「是」或照抄數值，結果都不得改變。
+    ("入住時間是下午三點嗎？", CHECK_IN, ("是", "15:00", "下午三點"), ("入住時間為16:00。", "入住時間：下午四點。"), "CONFLICT"),
+    ("入住時間是三點嗎？", CHECK_IN, ("是",), ("入住時間為16:00。",), "CONFLICT"),
+    ("入住時間是下午四點嗎？", CHECK_IN, ("不是", "下午三點"), ("入住時間為16:00。",), "CONFLICT"),
+    ("下午三點半可以入住嗎？", CHECK_IN, ("可以",), ("入住時間為16:00。",), "CONFLICT"),
+    ("步道全長是6公里嗎？", TRAIL, ("6公里", "是"), ("步道全長為11公里。", "步道全長：十一公里。"), "CONFLICT"),
+    ("Is the canyon hike 6 kilometres long?", "The canyon hike is 6 kilometres long.", ("Yes", "6 kilometres"),
+     (" The canyon hike is 11 kilometres long. ",), "CONFLICT"),
+    # 寫法等價、另訂條件或另一件事，都不是矛盾。
+    ("入住時間是下午三點嗎？", CHECK_IN, ("是", "15:00"), ("入住時間為15:00。", HOLIDAY, "退房時間為16:00。"), "FOUND"),
+    ("步道全長是6公里嗎？", TRAIL, ("6公里", "是"), ("步道全長為六公里。", "環湖步道全長為11公里。"), "FOUND"),
+    # 問題寫出的數量是條件時，不同條件的規定不是矛盾。
+    ("12歲可以報名嗎？", "滿12歲可報名。", ("可以",), ("滿6歲可報名。",), "FOUND"),
+    ("一號展廳開到幾點？", "一號展廳開放至17:00。", ("17:00", "1號展廳開放至17:00"), ("二號展廳開放至17:00。",), "FOUND"),
+])
+def test_a_passage_that_contradicts_itself_reaches_neither_channel(monkeypatch, query, fact, answers, others, status):
+    """模型各步驟都回有答案。同一片段另寫不同的值時，文字不寫入回覆，語音不附引用。對調句序，結果不變。"""
+    for answer in answers:
+        for other in others:
+            for passage in (fact + other, other + fact):
+                outputs = dict(zip(STEPS, (judge_output("FOUND", [1]), judge_reviews([(fact, answer)], "FOUND", [1]))))
+                seen = _both_channels(monkeypatch, [passage],
+                                      lambda name, sent: outputs[name] if name in outputs else subject(sent), query)
+                assert seen == (status, [passage] * (status == "FOUND"), int(status == "FOUND"), STEPS[:3])
+
+
+WITHDRAWALS = {
+    "revoked": lambda access: access.link.update(revoked_at=access.now),
+    "changed": lambda access: access.mappings[0].update(source_revision="v2"),
+    "source_revoked": lambda access: access.mappings[0].update(revoked_at=access.now),
+    "expired": lambda access: access.mappings[0].update(effective_until=access.now),
+}
+
+
+@pytest.mark.parametrize("withdraw", [None, *WITHDRAWALS])
+@pytest.mark.parametrize("after", [1, 2, 3])
+def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withdraw, after):
+    """第 after 次外送後才撤回、改版或到期。後面的步驟都不再送出問題與片段，兩個渠道都不得採用。"""
+    def change(count, access):
+        if withdraw and count == after:
+            WITHDRAWALS[withdraw](access)
+
+    status, cited, written, steps = _both_channels(
+        monkeypatch, [CHECK_IN], consistent("FOUND", [1]), change=change)
+    assert (status, len(cited), written) == (("UNKNOWN", 0, 0) if withdraw else ("FOUND", 1, 1))
+    assert steps == STEPS[:after if withdraw else 3]
+
+
+@pytest.mark.parametrize("query,passage,asked,about,support,status", [
+    # 前三步為 run 52131259880 對 st-en-crib-none 的回應。片段只寫加床，沒有寫嬰兒床。
+    ("Is there a charge for a crib in the family room?",
+     "Extra Beds\nAn extra bed in the family room costs USD 25 per night.",
+     "charge for a crib", "extra bed in the family room", dict(mention="extra bed", relation="OTHER"), "NO_ANSWER"),
+    # 相近物件的合法引用：同義詞、所屬類別與跨語言，都不要求字面相同。
+    ("Is there a charge for a crib in the family room?", "Cots\nA cot can be added to the family room for USD 5.",
+     "charge for a crib", "cot", dict(mention="cot", relation="SAME"), "FOUND"),
+    ("可以帶狗入住嗎？", "寵物規定\n寵物每晚加收新臺幣五百元。", "狗", "寵物", dict(mention="寵物", relation="CATEGORY"), "FOUND"),
+    ("Is there a charge for a crib in the family room?", "嬰兒床\n家庭房加嬰兒床免費。",
+     "crib", "嬰兒床", dict(mention="嬰兒床", relation="SAME"), "FOUND"),
+])
+def test_unsupported_subject_reaches_neither_channel(monkeypatch, query, passage, asked, about, support, status):
+    """步驟 3 認為相符，但片段沒有寫出所問的名稱。佐證由替身回答，這裡不驗模型品質。"""
+    texts = ["Slippers\nSlippers are provided in every room.", passage]
+    outputs = dict(zip(STEPS, (judge_output("FOUND", [2]), judge_reviews([("", ""), (passage.split("\n")[1], "Yes")], "FOUND", [2]),
+                               dict(asked=asked, about=about, same="YES"), dict(target="", difference="", **support))))
+    assert _both_channels(monkeypatch, texts, lambda name, _: outputs[name], query) == (
+        status, [passage] * (status == "FOUND"), int(status == "FOUND"), STEPS)
+
+
+@pytest.mark.parametrize("step", [1, 2])
+@pytest.mark.parametrize("supports", [[], [1, 1], [1.0], [2], [True]])
+@pytest.mark.parametrize("name", ["FOUND", "CONFLICT"])
+def test_refused_numbers_reach_neither_channel(monkeypatch, step, supports, name):
+    """序號為空、重複、不是整數或不在本輪時，在該步驟就拒絕，不得改寫成有答案。"""
+    refused = dict(verdict=dict(status=name, supports=supports))
+    outputs = {STEPS[0]: refused if step == 1 else judge_output("FOUND", [1]),
+               STEPS[1]: dict(judge_reviews([(CHECK_IN, "下午三點")], "FOUND", [1]), **(refused if step == 2 else {}))}
+    assert _both_channels(monkeypatch, [CHECK_IN], lambda name, sent: outputs[name] if name in outputs else subject(sent)) == (
+        "UNKNOWN", [], 0, STEPS[:step])
+
+
+def test_channel_change_between_requests_stops_the_judgement():
+    """渠道能力與 Agent 快照不在知識授權內，由入口在每次外送前一併重驗。"""
+    mapping = _make_mapping(channel="VOICE")
+    access = _access(mapping, channel="VOICE")
+    context, live = dict(binding=access.binding), dict(binding=access.binding)
+
+    def reply(name, sent):
+        live.clear()
+        return consistent("FOUND", [1])(name, sent)
+
+    client, sent = judge_client(reply)
+    tools = knowledge.read_tools(
+        current=lambda: (live, access.now), quote_request=None, knowledge_access=lambda: access,
+        connector=_build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response([_make_chunk(mapping)]))),
+        judge_evidence=EvidenceJudge(client, "synthetic", 5.0))
+    with pytest.raises(PermissionError, match="stale read"):
+        tools(context, REQUEST)
+    assert len(sent) == 1
 
 
 def test_text_reports_no_answer_when_nothing_is_retrieved(monkeypatch):
