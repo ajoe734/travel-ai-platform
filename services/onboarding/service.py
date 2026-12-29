@@ -1283,10 +1283,17 @@ class Onboarding:
         elif action == "SOURCE":
             now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
             registry = _load_registered_sources(ctx, channel, self.connectors, self.source_resolver, now)
+            raw = args["source"]
             source = _resolve_source_input(
-                ctx, channel, args["source"], registry=registry,
+                ctx, channel, raw, registry=registry,
                 connectors=self.connectors, allowed_services=p.services,
             )
+            old = next((s for s in p.sources if s.ref == source.ref), None)
+            # 僅按參照重讀文件時沿用本渠道的業態，明示改綁、共用或登記的新歸屬優先。
+            by_ref = isinstance(raw, str) or (isinstance(raw, Mapping) and "vertical" not in raw)
+            if (by_ref and old is not None and old.vertical is not None and source.vertical is None
+                    and not old.operations and not source.operations):
+                source = replace(source, vertical=old.vertical)
             authoritative_drafts = []
             for vc in p.vertical_configs:
                 latest_ver, latest_cfg = _load_tenant_vertical(ctx, vc.name)
@@ -1298,7 +1305,6 @@ class Onboarding:
                 target_drafts = authoritative_drafts
             if source.operations:
                 _account(ctx, channel, source.ref)
-            old = next((s for s in p.sources if s.ref == source.ref), None)
             if old and source.state != ReadState.READ and old.operations:
                 # 重試失敗不能移除既有責任，否則可能錯切至同步帳號。
                 source = replace(source, operations=old.operations)
