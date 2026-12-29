@@ -2185,3 +2185,86 @@ test('有活動 Work 時清空接手原因或只留空白，claim 前提示並�
   assert.deepEqual(calls(takeoverPath).map(r => r.body.reason), ['補齊原因']);
   assert.equal(ui.state.route.group, 'thread');
 });
+
+test('接手失聯後再次送出，須先查無原事件，重試沿用原鍵、原租約及原因', async () => {
+  const { x, ui, srv, send, calls, html } = await leaseDesk('take-over');
+  await send();
+  await x.click('back');
+  await x.click('back');
+  await x.click('open-works');
+  await x.click('open-work', 's1');
+  assert.doesNotMatch(html(), /resend-take-over/);
+  await assert.rejects(ui.resend(ui.state.token), /STALE_FORM/);
+  await x.click('recheck');
+  assert.match(html(), /resend-take-over/);
+  srv.addRoute(takeoverPath, () => json({ owner_revision: 1 }));
+  await Promise.all([x.click('resend-take-over'), x.click('resend-take-over')]);
+  const sent = calls(takeoverPath);
+  assert.ok(sent[0].key);
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  assert.equal(ui.state.pending, undefined);
+  assert.match(html(), /data-act="stop"/);
+});
+
+test('交還前原租約已換 attempt，或原事件查核晚於登出，均不得送出 release', async () => {
+  const { x, ui, srv, ownership, calls, send, login, open } = await leaseDesk('take-over');
+  await send();
+  const key = ui.state.pending.key;
+  ownership.handoff_attempt = { id: 'attempt-2' };
+  await x.click('back');
+  await x.click('release');
+  assert.equal(calls(takeoverEvidence).length, 0);
+  assert.equal(calls(releasePath).length, 0);
+  assert.equal(ui.state.pending.key, key);
+  ownership.handoff_attempt = { id: 'attempt-1' };
+  await x.click('back');
+  let finish;
+  srv.addRoute(takeoverEvidence, () => new Promise(resolve => { finish = resolve; }));
+  const checking = x.click('release');
+  await flush();
+  assert.equal(calls(takeoverEvidence).length, 1);
+  await x.click('logout');
+  await login();
+  await open('work');
+  finish(json({ verified: true }));
+  await checking;
+  assert.equal(ui.state.pending.key, key);
+  assert.equal(calls(releasePath).length + calls(returnPath).length, 0);
+});
+
+test('接手查核遇 403，原人重驗後單憑識別仍可查明，但查無時無舊原因可補送', async () => {
+  const { x, ui, srv, html, calls, send, login, open, applied } = await leaseDesk('take-over');
+  await send();
+  const key = ui.state.pending.key;
+  srv.addRoute(takeoverEvidence, () => json({ code: 'SCOPE_DENIED' }, 403));
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'DENIED');
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+  await login();
+  await open('work');
+  srv.addRoute(takeoverEvidence, () => json({ verified: false }));
+  await x.click('recheck');
+  assert.equal(ui.state.pending.key, key);
+  assert.doesNotMatch(html(), /resend-take-over/);
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+  await assert.rejects(ui.resend(ui.state.token), /STALE_FORM/);
+  applied();
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.equal(calls(takeoverPath).length, 1);
+});
+
+test('交還查核不能把另一租約的 AI_ACTIVE 當成原交還，原識別仍可再查', async () => {
+  const { x, ui, ownership, send, applied, calls } = await leaseDesk('return-to-ai');
+  await send();
+  const key = ui.state.pending.key;
+  applied();
+  ownership.handoff_attempt = { id: 'attempt-2' };
+  await x.click('recheck');
+  assert.equal(ui.state.pending?.key, key);
+  ownership.handoff_attempt = null;
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+  assert.equal(calls(returnPath).length, 1);
+});
