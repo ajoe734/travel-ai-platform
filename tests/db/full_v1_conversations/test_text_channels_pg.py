@@ -39,12 +39,13 @@ from db.repository import (
     fulfillment_repository,
     full_v1,
     insight_repository,
+    outbox_inbox_repository,
     work_repository,
 )
 from db.repository.full_v1 import thread_scope
 from db.seeds import full_v1 as seed
 from services.conversations.case_intake import ingest_complaint_attachment
-from services.conversations.delivery import DeliveryReceipt, submit_customer_reply
+from services.conversations.delivery import DeliveryReceipt, _payload_hash, submit_customer_reply
 from services.conversations.durable import (
     IdentityIds,
     PersistentIdentityResolver,
@@ -55,6 +56,7 @@ from services.conversations.durable import (
     revoke_identity,
 )
 from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent, HandoffState
+from services.conversations.identity_link import IdentityLinkDenied
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Message, Subject, VerifiedLink
 from services.conversations.ingress import receive_verified_text_inbound
 from services.conversations.outbound import OrderTerms, ReplyAccess
@@ -69,7 +71,7 @@ from services.conversations.text import (
     prepare_text_ai_reply_event,
     record_text_human_reply_event,
 )
-from tests.db.full_v1_authorization.test_identity_link_reader import _binding, _grant
+from tests.db.full_v1_authorization.test_identity_link_reader import _binding, _grant, _retent
 
 
 START = "2020-01-01T00:00:00Z"
@@ -1792,3 +1794,134 @@ def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_dat
         assert conversation_repository.append_event(
             conn, thread_id=thread_id, account_id=line_room["account_id"], expected_revision=5, event=internal_note.event
         ) == "CREATED"
+
+        # 同一事件經 repository 重播不得推進主線或再次寫出 outbox。
+        for room, result in ((line_room, reply), (web_room, cross_human), (line_room, internal_note)):
+            assert conversation_repository.append_event(
+                conn, thread_id=thread_id, account_id=room["account_id"],
+                expected_revision=result.event["sequence"] - 1, event=result.event,
+            ) == "DUPLICATE"
+        stored = load_text_thread_state(conn, thread_id=thread_id)
+        assert stored["revision"] == 6
+        assert stored["events"][3:] == [reply.event, cross_human.event, internal_note.event]
+        assert [event["channel_sequence"] for event in stored["events"][3:]] == [2, 2, 3]
+        assert conn.execute(
+            """SELECT id::text FROM outbox_event WHERE tenant_id=%s AND aggregate_type='ConversationThread'
+                 AND aggregate_id=%s AND event_type IN ('AI_RESPONSE','HUMAN_RESPONSE') ORDER BY sequence""",
+            (tenant, thread_id),
+        ).fetchall() == [(event["event_id"],) for event in stored["events"][3:]]
+
+
+@pytest.fixture
+def text_attempt(conn, admin_database_url):
+    actor, north, south = _setup_stores(conn, admin_database_url)
+    tenant, thread = north["store"], uid()
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        room = _register_text_room(conn, north, thread_id=thread, channel="WEB")
+        link = _grant(conn, north, session=room["session_id"], conversation=room["conversation_id"])
+        binding = _binding(link, session=room["session_id"], thread=thread)
+        binding["owner"] = ref(tenant, actor)
+        thread_scope.append_lease(conn, {
+            "schema_version": "1.1", "tenant_id": tenant, "thread": binding["thread"],
+            "owner": binding["owner"], "owner_epoch": 1, "state": "AI_ACTIVE", "expires_at": END,
+            "handoff_attempt": None, "accepted_evidence": None, "connected_evidence": None,
+        }, expected_epoch=0)
+    return dict(binding=binding, reply_event_id=uid(), attempt_id=uid(), correlation_id=uid(),
+                retry_key="web-reply-once", payload={"text": "合成文字回覆"}, occurred_at=NOW), south["store"]
+
+
+def test_text_delivery_recovers_lost_response_by_original_key_only_pg(conn, app_database_url, text_attempt):
+    request, other_tenant = text_attempt
+    binding, key = request["binding"], request["retry_key"]
+    calls, provider = [], {}
+    receipt = DeliveryReceipt("DELIVERED", "mock-web-msg", "v1", NOW, LATER)
+
+    def send():
+        calls.append(("send", key))
+        provider[key] = receipt
+        raise ConnectionError("mock response lost")
+
+    def lookup():
+        calls.append(("lookup", key))
+        return provider[key]
+
+    request["submit"] = send
+    with db.connect(app_database_url) as sender, pytest.raises(ConnectionError, match="response lost"):
+        submit_customer_reply(sender, **request)
+    assert calls == [("send", key)]
+
+    # 換一條 app_role 連線。只看得到已提交的 Started，還沒有 Recorded。
+    with db.connect(app_database_url) as restarted:
+        pending = submit_customer_reply(restarted, **request)
+        assert pending.status == "UNKNOWN" and pending.provider_message_id is None
+        assert calls == [("send", key)]
+        request["reconcile_unknown"] = lookup
+        for change in ({"retry_key": "another"}, {"payload": {"text": "變造"}}, {"correlation_id": uid()}):
+            with pytest.raises(ValueError, match="replay conflict"):
+                submit_customer_reply(restarted, **(request | change))
+            assert calls == [("send", key)]
+        assert submit_customer_reply(restarted, **request) == receipt
+        assert calls == [("send", key), ("lookup", key)]
+
+    # 兩店共用同一登入者。南店即使持有全部北店 UUID，也查不到北店收據或 grant。
+    with pytest.raises(IdentityLinkDenied, match="current session grant"):
+        submit_customer_reply(conn, **dict(request, binding=_retent(binding, other_tenant)))
+    assert calls == [("send", key), ("lookup", key)]
+    assert submit_customer_reply(conn, **request) == receipt
+    assert calls == [("send", key), ("lookup", key)]
+    with full_v1.store_transaction(conn, tenant_id=binding["tenant_id"], actor_id=binding["owner"]["id"]):
+        rows = conn.execute(
+            """SELECT event_type,payload FROM outbox_event WHERE tenant_id=%s AND correlation_id=%s
+                 ORDER BY event_type""", (binding["tenant_id"], request["correlation_id"]),
+        ).fetchall()
+    assert [kind for kind, _ in rows] == [
+        "Conversation.DeliveryAttemptReconciled", "Conversation.DeliveryAttemptStarted",
+    ]
+    assert all(body["attempt_id"] == request["attempt_id"] for _, body in rows)
+    assert rows[1][1]["retry_key"] == key and rows[1][1]["received_at"] == pending.received_at
+    assert rows[0][1]["provider_message_id"] == receipt.provider_message_id
+
+
+@pytest.mark.parametrize(("stage", "change"), [
+    ("Recorded", {}),  # 合法舊版只有 Recorded，沒有 Started 或 provider 欄位
+    ("Recorded", {"status": "READ"}),
+    ("Recorded", {"received_at": "2026-12-21T10:00:00"}),
+    ("Recorded", {"provider_message_id": 7}),
+    ("Started", {"occurred_at": None}),
+    ("Reconciled", {"status": "UNKNOWN"}),
+    ("Reconciled", {"attempt_id": "wrong-attempt"}),
+])
+def test_text_delivery_replays_immutable_history_without_provider_io_pg(conn, text_attempt, stage, change):
+    request, _ = text_attempt
+    binding, reply, attempt = request["binding"], request["reply_event_id"], request["attempt_id"]
+    claim = {key: request[key] for key in ("reply_event_id", "attempt_id", "retry_key", "correlation_id")}
+    claim.update(payload_hash=_payload_hash(request["payload"]), occurred_at=NOW, received_at=LATER)
+    tenant = binding["tenant_id"]
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=binding["owner"]["id"]):
+        # 使用正式 writer 建立歷史事實，不更新或刪除既有 outbox。
+        def append(kind, payload):
+            started = kind == "Started"
+            outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=tenant, event_id=attempt if kind == "Recorded" else uid(),
+                aggregate_type="CustomerReplyDispatch" if started else "CustomerReplyDelivery",
+                aggregate_id=attempt if started else reply, event_type=f"Conversation.DeliveryAttempt{kind}",
+                schema_version="1.0", payload=payload, occurred_at=LATER,
+                causation_id=attempt if kind == "Reconciled" else reply, correlation_id=request["correlation_id"],
+            )
+
+        if stage == "Reconciled":
+            append("Recorded", dict(claim, status="UNKNOWN"))
+            append(stage, dict(attempt_id=attempt, status="DELIVERED", occurred_at=NOW, received_at=LATER) | change)
+        elif stage == "Recorded":
+            append(stage, dict(claim, status="DELIVERED") | change)
+        else:
+            append(stage, claim | change)
+
+    calls = []
+    request.update(submit=lambda: calls.append("send"), reconcile_unknown=lambda: calls.append("lookup"))
+    if change:
+        with pytest.raises(ValueError, match="receipt|provider_message_id|replay conflict"):
+            submit_customer_reply(conn, **request)
+    else:
+        assert submit_customer_reply(conn, **request) == DeliveryReceipt("DELIVERED", None, None, NOW, LATER)
+    assert calls == []
