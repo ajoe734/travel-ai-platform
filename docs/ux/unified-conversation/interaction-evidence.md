@@ -614,3 +614,78 @@ done
   [PR #598 checks](https://github.com/ajoe734/travel-ai-platform/pull/598/checks)。VM 未開服務。
   Claude 獨審及核准後同 SHA 完整 CI（含 PG、遷移、兩套瀏覽器）待驗，合併與驗收由派工器記錄。
   Google 正式稿與視覺簽核未驗。手機實機與輔具未驗。未部署、付費、對外發訊息或執行交易。
+
+## 第九輪 FV1-UI-WORKSPACE（2026-12-29）
+
+### P1 原工作在活動關聯改變後無法解除待查
+
+Claude 自 `be2eff23` 退修後複驗 `d3c47082`，上輪兩路在原活動工作不變時已通過。這次先同步 `origin/dev` 的
+`f54a7035`，查過工作台、Thread 投影及租約鎖內判斷，再固定重現於 `1b7a04c5`。
+`services/application/__main__.py` 依同案執行中的 Work 投影當前關聯，可能由 s1 改成 s2。
+`services/execution/engine.py` 的 `take_over_work`、`return_work_to_ai` 鎖內核對原租約。
+即使畫面顯示另一工作，已推進的租約仍會拒絕原請求。這段依程式核對，PG 另驗。
+
+- **最小重現**　以正式 `mount`、`application.mjs` 和 `leaseDesk` 的 HTTP 替身操作。
+  `claim` 生效，`take-over` 未送達回 504。旅客再排隊為 `HUMAN_QUEUED`、epoch 7、attempt-2，
+  `active_work` 換成 s2，查本人事件為 `verified:false`。原頁查一次，返回清單重開 s1 再查三次。
+  舊版四次讀取都成功卻都顯示查核暫時失敗，無法停止或排程。新版第一次即提示原租約變更、無法確認，
+  重開 s1 可看分項進度、停止和排程。兩版皆無額外寫入，未觸發預設的重送 409。
+- **修正及刪改**　`f7d3ec1b` 移除 `Interaction.checkWorkLease()` 以 `sameWork` 阻擋
+  `CLEARED` 的兩處判斷。接手先讀原 Thread，再查本人事件。查到即核實，查無且租約已變則解除。
+  交還只在原案、原工作且狀態、epoch 和 attempt 均符合時核實。epoch 已推進但無法核實時解除並提示。
+  沒有成功證據且只有活動關聯改變時保留原鍵，顯示結果尚未確認。缺欄、跨店、逾時、5xx 仍保留原鍵。
+  `sameLease` 仍須同案同工作，舊畫面不能續送。沿用原查核頁、工作詳情及對話，未新增入口、旗標、
+  儲存或 API。詳見[續辦 Work 的查核](../../../specs/full_v1/application/timeline.md)。
+
+### 操作、請求與驗收
+
+| 原工作台入口與驗收 | 查核及不可發生的結果 | 固定案例 |
+| --- | --- | --- |
+| UI-10、11，J-11、15，原查核頁和清單重開 s1 | 接手及交還各驗換工作、換案件、無活動工作、無活動案件。從原頁回最新對話，從清單回 s1。兩路皆提示無法確認，無成功訊息、無重送，恢復進度、停止及排程。 | `workbench_decisions.test.mjs` 136–139、141–144、146–149、151–154 |
+| UI-01、03、11，J-04、15，交還兩段均失聯 | 第一次失聯後查兩次，由真人確認才送交還。即使 `AI_ACTIVE` 恰加一，活動關聯不同仍不可認成成功。提示無法確認並解除，兩段各只送一次。原租約未推進時留原鍵。 | 刪去 `thread_workbench_dom.test.mjs` 50–52 三段重複流程，改為參數化驗未推進。已推進的原情境移入 140、145、155，150 補無活動工作，保留固定版回放檢查。 |
+| UI-01、03、23，J-16，V1-AT-048 | 原租約未變時不能重送，回原工作仍可查回。缺欄或跨店不可解除。按下按鈕後換工作不可寫入。換工作仍查到本人接手事件則核實。 | 156–162，保留第八輪的離頁、重登、連按和 409 反例 |
+| UI-12、23，J-04、11、15、16，V1-AT-047、060 | 交代、決定、排程、搜尋與通知續用同一工作台。解除待查不會把工作標為完成。 | 見第五輪「UI、旅程與操作證據」及第六至八輪。原型和 DEV-71 決定內容另驗。 |
+
+從 `clients/full_v1/thread-workbench.html` 查核依序讀 `GET /v1/workbench/works/s1/status`、
+`GET /v1/threads/t1/timeline`。只有接手加送唯讀的 `POST /v1/threads/t1/takeover-evidence`，
+帶原 `case_id=c1`、`work_id=s1`、`attempt_id=attempt-1`、`owner_epoch=4`。最後依入口重讀
+原對話或 s1 狀態，核對全程沒有再次送出 `take-over` 或 `return-to-ai`。
+
+`82bc90cc` 在既有瀏覽器 CI 補桌面 `NEG-06` 的 Tab、Enter 操作，查核讀到無活動工作時禁止重送，
+回到原工作後由真人沿用原鍵。320 CSS px 的 `MOVED-TAKEOVER` 保留原工作場景，另驗另一分頁交還後
+同案改由第二份工作執行。`CUT-RETURN` 補交還已生效、回應中斷、換工作後從清單查核。
+兩路以 Enter 操作並核對提示、焦點、請求和資料庫指紋。測試端透過既有 repository 將原工作改為
+`VERIFYING` 並建立同案 `RUNNING` 工作。本機直接呼叫 `Scenario.handle` 和 `mount` 重跑桌面分支，
+查核期間未重送、回原工作後同鍵只重試一次，退出 0。這是 HTTP 模擬，未驗真實焦點或 PG。
+
+### 同一批測試的舊新結果
+
+`d3c47082` 原兩套 89、135 項全通過。固定測試版 `1b7a04c5` 後重跑，舊版分別通過 86、138，
+失敗 3（50–52）和 24（136–157、159、161），均為斷言失敗，兩套退出 1。
+`82bc90cc` 分別通過 89、162，兩套退出 0。舊新均無略過或取消。同步 `node_tap.py` 精確項數，
+固定基線 `867d35bb` 的 Thread DOM 仍為 65 通過、24 項預期失敗，未改歷史失敗比對規則。
+
+```bash
+fixed=1b7a04c5
+for rev in d3c47082 82bc90cc; do
+  out=$(mktemp -d)
+  git archive "$rev" clients/full_v1 | tar -xC "$out"
+  git archive "$fixed" tests/full_v1_interaction/{thread_workbench_dom.test.mjs,workbench_decisions.test.mjs,workbench_dom.mjs} | tar -xC "$out"
+  for suite in thread_workbench_dom workbench_decisions; do
+    code=0
+    node --test-reporter=tap "$out/tests/full_v1_interaction/$suite.test.mjs" > "$out/$suite.tap" || code=$?
+    echo "$rev $suite exit=$code $out/$suite.tap"
+    grep -E '^not ok|^# (pass|fail|skipped|cancelled)' "$out/$suite.tap"
+  done
+done
+```
+
+- **本機**　`82bc90ccaa239a0d8816f7b2e193f05fe8a53002`，Python 3.12.3、pytest 8.3.4、
+  psycopg 3.2.3、Node 24.22.3。第五輪「驗證分層與重跑」的 pytest 命令 1,498 通過、0 略過、
+  1,544 則警告，退出 0，含 Node 四套 55、31、89、162。WSGI 直接傳遞請求，資料庫及供應商為替身。
+  同節靜態檢查、`py_compile`、`node --check`、`git diff --check` 退出 0。原件 12 份、清冊 12 項、
+  原型 18 項、前端 11 項、決定內容 6 項通過。
+- **交審及未驗**　最終提交、遠端、PR head、快檢與實際檢出 SHA 見原卡交接及
+  [PR #598 checks](https://github.com/ajoe734/travel-ai-platform/pull/598/checks)。VM 未啟動服務。
+  Claude 獨審及核准後同 SHA 完整 CI（PG、遷移與兩套瀏覽器）待驗。Google 正式稿及視覺簽核未驗。
+  手機實機、輔具未驗。真實供應商與正式上線未驗，未發送、付費、交易或代簽。

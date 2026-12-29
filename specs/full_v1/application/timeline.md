@@ -769,7 +769,8 @@ Thread 的回覆租約（`reply_lease`），不會變更 Case／Work 的 `curren
 
 ### 續辦 Work 的查核（VOICE-E2E-TRAVEL-01-DEV-62）
 
-FV1-UI-WORKSPACE 以 `39343608` 為基線加入跨入口查核，本輪依 `be2eff23` 修訂原租約失效時的處理。
+FV1-UI-WORKSPACE 以 `39343608` 為基線加入跨入口查核，依 `be2eff23`、`d3c47082` 的退修
+補足原租約失效、活動案件或工作切換時的判定。
 Thread 有活動 Work 時，按接手先以
 `forms.mjs` 的 `text` 核對原因。空白時提示並聚焦原欄位，`claim` 和 `take-over` 都不送出。
 第一段成功而尚未發出第二段時，`leases` 按 Thread 保留待續辦內容。讀取或欄位驗證
@@ -779,22 +780,26 @@ Thread 有活動 Work 時，按接手先以
 從清單、搜尋、通知深連結或原對話進入，均由 `Interaction.checkWorkLease()` 核對。
 重讀 Work 狀態本身不能解除待查。查核與重試不建立第二筆續辦。
 
-先重讀原 Thread 的 `timeline`。伺服器以資料庫時間投影 `lease_active`，工作台不使用裝置時間推算。
-以同店、同 Thread、同活動 Case 與 Work 的租約判斷原請求能否再生效。只釋放該身分在原 Work
-上的同一把鍵。以下兩種結果都能恢復正常操作，只有 `VERIFIED` 能認定原續辦成功。
+先重讀同店、原 Thread 的 `timeline`。伺服器以資料庫時間投影 `lease_active`，不依裝置時間推算。
+`active_case`、`active_work` 表示當前關聯，均可為 `null`。即使已換案、換工作或沒有活動關聯，
+仍依租約和原操作證據判斷能否解除，只釋放該身分在原 Work 上的同一把鍵。
+以下兩種結果都能恢復操作，只有 `VERIFIED` 能認定原續辦成功。
 
 | 續辦 | 核實成功（`VERIFIED`） | 原請求不能再生效（`CLEARED`） |
 | --- | --- | --- |
-| `take-over` | 讀完租約後才送 `takeover-evidence`，以原 Case、Work、attempt 和 epoch 查本人事件。即使租約已變或重送遇 409，`verified:true` 仍可核實原接手 | 租約已失效、已非本人 `HUMAN_ACTIVE`，或 epoch、attempt 與 `expected_lease` 不符，且隨後查得 `verified:false`。先查事件會漏掉兩次讀取之間才成立的接手 |
-| `return-to-ai` | 原 Thread 為 `AI_ACTIVE`，epoch 恰為 `expected_lease.owner_epoch + 1`。RESUME 可清空 attempt，仍有值時須與原識別相符 | epoch 已大於原值，但不符合左欄，例如已再次排隊，或 `AI_ACTIVE` 屬於另一個 attempt |
+| `take-over` | 讀完租約後才送 `takeover-evidence`，以原 Case、Work、attempt 和 epoch 查本人事件。即使活動關聯或租約已變、重送遇 409，`verified:true` 仍可核實原接手 | 租約已失效、已非本人 `HUMAN_ACTIVE`，或 epoch、attempt 與 `expected_lease` 不符，且隨後查得 `verified:false`。先查事件會漏掉兩次讀取之間才成立的接手 |
+| `return-to-ai` | 活動 Case 與 Work 仍為原案、原工作，原 Thread 為 `AI_ACTIVE`，epoch 恰為 `expected_lease.owner_epoch + 1`。RESUME 可清空 attempt，仍有值時須與原識別相符 | epoch 已大於原值且不符合左欄，包含再次排隊、另一個 attempt、活動關聯已換或為 `null` |
 
 - 從對話續辦時回到最新 Thread，從清單、搜尋或通知進入則重讀工作詳情。`CLEARED` 提示原租約
   已失效或變更，本次操作是否生效無法確認。不得據此宣告 Work 完成、送出舊內容或自動交還。
-- 旅客再次排隊時，從 Thread 按接手會先查原 Work 待查鍵。解除後若畫面所見與剛讀回的租約相同，
-  只送一次本次 `claim`，成功才以新 attempt、新 epoch 和新原因送 `take-over`。若期間又換了租約，
+- 旅客再次排隊時，從 Thread 按接手會先查該 Work 待查鍵。解除後須確認剛讀回的活動 Case、
+  Work 及有效租約仍與按下按鈕時相同（`sameLease`），才能沿用本次輸入。
+  這時只送一次 `claim`，成功才以新 attempt、新 epoch 和新原因送 `take-over`。若期間又換了租約，
   只更新畫面。從 Thread 按交還仍須核對目前的接手租約及本人事件，核實前不送 `release`。
-- 租約仍相符而查無、交還的 epoch 尚未推進、讀取失敗、逾時、5xx 或查核回應不完整時保留原鍵。
-  可重新查核或返回。只有租約仍相符、`verified:false` 且原原因仍在時才提供再次送出。
+- 租約仍相符而查無接手事件、交還的 epoch 尚未推進，都保留原鍵，可再查或返回。
+  活動關聯不同或為 `null` 時顯示結果尚未確認（`UNKNOWN`），禁止重送。
+  讀取逾時、5xx、回應缺欄或跨店等查核錯誤顯示查核暫時失敗（`FAILED`），同樣保留原鍵。
+  只有活動 Case、Work 和原租約仍相符、`verified:false`（`NOT_FOUND`）且原原因仍在時才提供再次送出。
   真人決定後，`Interaction.resend()` 沿用原鍵、原原因和原租約。重送遇 409 仍按上表查核，
   不能只憑 409 解除。首次送出遇 409 且查無原事件則顯示衝突，重新讀取後依最新租約操作。
 - 同分頁內登出、401、403 或切回唯讀時，依[選店契約](README.md)清除人工輸入。
@@ -894,8 +899,8 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 | 1 | P0 access_controls：`leases` 中的 `continuation`（release/claim 逾時後待續辦 work 的記憶）同樣綁定已驗證登入的 `tenant_id`／`subject_kind`，切店開到另一個租戶同 id 的 Thread 不得被誤判成查核確定生效，不得對它送出 `work.take-over`／`return-to-ai` | `Interaction.resourceKey()`、`thread-workbench.mjs` 的 `currentLease()`、`continuationApplied()`、`continueWork()`、`maybeContinueWork()` | `thread_workbench_dom.test.mjs`「P0 access_controls：release 逾時卡住的 work 續辦記憶綁定已驗證登入的 tenant…」（Codex 五輪獨審重現案例） |
 | 1 | P0 human_workflow：`leases` 中的 `continuation` 除了已驗證登入，還須核對目前的 `active_case`／`active_work` 是否仍是續辦記住的那一個；同一租戶內另一個無關操作恰好造成一模一樣的 `ownership` 轉移形狀但換了別的 Work，不得被誤判成查核確定生效，不得對換掉的 Work 送出 `work.take-over`／`return-to-ai` | `thread-workbench.mjs` `continuationCurrent()`、`continuationApplied()` | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 完全未套用，同店另一操作恰好造成一模一樣的 ownership 轉移但換了別的 active_work…」（Codex 六輪獨審重現案例） |
 | 1 | P0 human_workflow：`continuationApplied()` 對 `release` 新增送出前 `owner`（`priorOwnerId`）不變量核對（依 `services/conversations/ownership.py:96-97` 的 `RETURN` 語意，真正由我們這次 release 造成的轉移，owner 必然原封不動）——查核一開始 owner 就已經是別人、兩次重整之間從未變動過（B→B）時不得續辦 `work.return-to-ai`；`claim` 無等同錨點，改為一律不自動續辦，弱證據確定生效後交由真人明確點擊確認是不是本人才送出 `work.take-over`，放棄續辦也是真人明確選擇（十二輪修正） | `thread-workbench.mjs` `continuationApplied()` 的 `priorOwnerId` 核對、`handle()` 的 `release` 分支捕捉送出前 owner；`maybeContinueWork()` 對 `claim` 改為設定 `awaitingConfirmation`、`renderContinuationConfirmation()`、`handle()` 的 `confirm-take-over`／`abandon-take-over` 分支 | `thread_workbench_dom.test.mjs`「release 送出後回應遺失，owner 從查核一開始就已經是別人且兩次重整之間從未變動過…」（通過，Codex 十一輪獨審重現案例）；「P0 human_workflow：claim 送出後回應遺失，owner 從查核一開始就已經是別人且從未變動過…不得自動續辦…只能停在待真人確認的查核畫面」（通過，Codex 十二輪獨審重現案例，取代十一輪的已知缺口斷言）；「claim 送出後已生效但回應遺失…查核確定生效後呈現確認畫面，真人明確點擊確認才續辦 work.take-over…」（同輪修正既有正例，改為核對確認畫面與明確點擊） |
-| 1 | P0 human_workflow：`work.return-to-ai` 送出本身逾時、只能靠重讀原 Thread 間接確認時，同樣不能只看 `ownership` 轉移形狀（`AI_ACTIVE`＋`fromEpoch+2`）——還須核對目前的 `active_work` 是否仍是這次續辦的那個 Work，換了別的 Work 不得被誤判成這次 `w1` 的 `return-to-ai` 真的生效，不得悄悄 `forget()` 釋放 `w1` 的查核 | `thread-workbench.mjs` `returnToAiConfirmed()` 加入 `header.active_work?.id === continuation.workId` 核對 | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 的 work.return-to-ai 逾時後，重讀原 Thread 發現 ownership 轉移形狀吻合，但目前的 active_work 已經換成別的 Work…（當前關聯核對：return-to-ai）」（Codex 七輪獨審重現案例） |
-| 1 | P0 human_workflow：Codex 七輪退修只補了 `active_work` 核對，`returnToAiConfirmed()` 仍未像 `continuationCurrent()` 一樣同時核對 `active_case`——同店另一操作把 `active_case` 換成別的 Case，或解除關聯變成 `UNKNOWN`／`null`（`active_work` 維持不變），仍會被誤判成這次 `w1` 的 `return-to-ai` 真的生效，悄悄 `forget()` 釋放查核 | `thread-workbench.mjs` `returnToAiConfirmed()` 加入 `header.active_case?.id === continuation.caseId` 核對，與既有 `active_work` 核對並列（缺一不可） | `thread_workbench_dom.test.mjs`「P0 human_workflow：release 的 work.return-to-ai 逾時後…目前的 active_case 已經換成別的 Case…（當前關聯核對：return-to-ai 換 Case）」「…目前的 active_case 已經解除關聯變成 UNKNOWN…（當前關聯核對：return-to-ai 解除 Case 關聯）」兩項（Codex 八輪獨審重現案例）；既有「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後…」正例（active_case 不變）仍通過，確認未誤擋正常路徑 |
+| 1 | P0 human_workflow，交還逾時後即使 epoch 恰加一且為 `AI_ACTIVE`，換 Work、換 Case 或活動關聯為 `null` 都不能核實成功。提示無法確認，解除原鍵且不重送。 | `Interaction.checkWorkLease()` 核對 `sameWork`、狀態、epoch、attempt，`finishWork()` 顯示衝突 | `workbench_decisions.test.mjs` 140、145、150、155，含第一段失聯後由真人確認 |
+| 1 | P0 human_workflow，原租約未推進且缺少成功證據時，僅換活動關聯不得解除查核或套用舊輸入。讀取成功時顯示結果尚未確認。 | `Interaction.checkWorkLease()` 的 `UNKNOWN`、`sameLease` 與 `beforeLeaseChange()` | `thread_workbench_dom.test.mjs` 50–52、`workbench_decisions.test.mjs` 156–161 |
 | 2 | P0 human_workflow：claim 弱證據確定生效、呈現確認畫面等待真人明確點擊確認期間，`render()` 須重新核對 Thread／Case／Work／Owner／epoch／狀態／權限是否仍與呈現確認畫面當下一致；任何一項在這段等待期間被改變（即使只是導覽到子頁再返回，不經過 `maybeContinueWork()`），一律撤銷這筆等待確認的續辦並提示真人，不自動送出、也不把舊接手原因套到新的 Work 上；`confirm-take-over` 送出前真的重讀一次原 Thread（而不是只拿 render() 快取核對）再核對一次防禦畫面與點擊之間的競態，讀取失敗、撤權或連點均不得送出 | `thread-workbench.mjs` `continuationStillPending()`、`render()` 的 `thread` 分支、`TAKE_OVER_REVOKED_NOTICE`、`handle()` 的 `confirm-take-over` 分支（`Interaction.refresh()`＋`continuation.confirming` 連點防護，十四輪新增） | `thread_workbench_dom.test.mjs`「claim 等待真人確認期間切去查看…Work／Case／Owner／epoch／狀態…必須撤銷舊確認…」五項、「伺服器撤權…必須回到登入提示並撤銷舊確認…」一項、「所有欄位…都未變動，真人點擊確認仍只送出一次…（回歸）」一項（Codex 十三輪獨審重現案例）；「claim 等待真人確認期間完全沒有離開確認畫面，伺服器端被直接改動…」「…點擊確認當下伺服器才撤權…」「…點擊確認當下重讀原 Thread 失敗…」「…原地連點兩下確認按鈕…」四項（Codex 十四輪獨審重現案例） |
 | 2 | human_workflow：claim／reply／transfer／release 各自送往固定路徑與欄位，AI 恢復沿用既有 `work.return-to-ai`；畫面上的按鈕真的接到這些操作；transfer 下拉選單只列可轉接的語音 session，送出收據先行呈現 | `forms.mjs` `groups.thread`＋`validate`、`application.mjs` `command()` 的 `thread` 分支；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release／reply／transfer 分支、`transferable()`、`renderTransferReceipt()` | 同檔第 4～6、9 項；`thread_workbench_dom.test.mjs`「claim／reply／transfer／release 按鈕是真的接到…」「轉接下拉選單只列出 raw_status=ACTIVE 的語音 session…」 |
 | 2 | human_workflow：有活動 Work 時完整 `claim → work.take-over → 回覆 → release → work.return-to-ai`，新 epoch 的 `AI_ACTIVE`、未接通轉接、舊 AI 事件不顯示為已送；reply 的原因事件須真實存在且合法；畫面上的 claim／release 按鈕真的依序接到 work.take-over／work.return-to-ai，不停在 AI_RESUME_PENDING；逾時進入 `CHECK_ORIGINAL` 之後，依上節的原操作查核與真人確認條件續辦第二段，不重送 claim／release 本身，不遺失逾時當下填的人工資訊；若續辦本身又逾時，保留人工資訊與查核入口，能查核的範圍（return-to-ai）內查到證據即從查核畫面恢復；一旦透過查核原 Thread 獨立確定續辦結果，明確釋放 `Interaction` 內部殘留的 `#pending`，同一個 Work 之後全新的動作不被永久鎖住 | 沿用既有 `thread`／`work` 兩個 group，夾具修正見本節修訂 2；**可操作畫面**：`thread-workbench.mjs` `handle()` 的 claim／release 分支串接 `ui.open({group:'work',...})`＋`submit('take-over'/'return-to-ai')`、`leases` 中的 `continuation`／`continueWork()`／`continuationApplied()`／`maybeContinueWork()`／`returnToAiConfirmed()`、`render()` 的 work 查核中分支；`interaction.mjs` `Interaction.forget()` | 同檔「完整 human_workflow：claim → work.take-over…」「human_workflow 拒絕非法原因…」兩項；`thread_workbench_dom.test.mjs`「有活動 Work 時，claim 按鈕真的會依序完成…」「release 送出後已生效但回應遺失…查核確定生效後續辦 work.return-to-ai…」「claim 送出後已生效但回應遺失…查核確定生效後續辦 work.take-over…」「release 查核確定生效、續辦 work.return-to-ai 本身又逾時卡住時…」四項（Codex 四／五輪獨審重現案例）；「release 的 work.return-to-ai 透過重讀原 Thread 間接確認成功後，同一個 Work 之後的新 claim 真的能再次送出 work.take-over…」一項（Codex 六輪獨審重現案例） |
