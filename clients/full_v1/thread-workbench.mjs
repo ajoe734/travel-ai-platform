@@ -1104,6 +1104,8 @@ export function mount(doc, fetchSession) {
   let returnTrigger;
   // 已套用過 Interaction 指定焦點的那次讀取。同一次讀取之後的重繪不再把焦點拉回標題。
   let focusedToken;
+  // Interaction 會捨棄舊回應。DOM 也須保留新登入已開始編輯的欄位與焦點。
+  let sessionGeneration = 0;
   // Thread 鍵 → 上次轉接收據；見 resourceIdentity() 的隔離說明。
   const transferReceipts = new Map();
   // 結果不明的轉接最近一次查核：{ key, outcome }。鍵與內容仍以 Interaction 的 #pending 為準。
@@ -1162,6 +1164,7 @@ export function mount(doc, fetchSession) {
     // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
     // 下一個登入或不同租戶的畫面；見 resourceIdentity() 的隔離說明。
     if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) {
+      returnTrigger = undefined;
       transferReceipts.clear(); transferCheck = undefined; decisionNotice = unknownDecision = undefined;
       pendingWorkContinuation = undefined; pendingLeaseAttempt = undefined;
     }
@@ -1231,6 +1234,7 @@ export function mount(doc, fetchSession) {
   }
 
   async function guarded(action) {
+    const generation = sessionGeneration;
     try {
       const result = action();
       const { phase, route, switching } = ui.state;
@@ -1238,7 +1242,7 @@ export function mount(doc, fetchSession) {
       await result;
     } catch { /* 狀態已由 Interaction 更新或維持原樣，下面重繪。 */ }
     // 還在讀取代表另一個較晚的操作接手了畫面，由它完成時重繪，不先換成沒有任何操作的畫面。
-    if (ui.state.phase !== 'LOADING') render();
+    if (generation === sessionGeneration && ui.state.phase !== 'LOADING') render();
   }
 
   // timeline.md「用戶端寫入面」：有活動 Work 時，thread.claim 與 thread.release 之間必須插入
@@ -1684,47 +1688,48 @@ export function mount(doc, fetchSession) {
 
   async function submitWork(action, item) {
     const { data, route, token } = ui.state;
+    const generation = sessionGeneration;
     if (action === 'propose' ? route.draftId !== PROPOSAL_DRAFT : route.group !== 'work') return;
-    const warn = warnWork;
     let body;
     if (action === 'propose') {
       body = proposalBody(proposalDraft());
     } else if (action === 'stop') {
       const reason = field('stop-reason').value.trim();
-      if (!reason) return warn('請提供停止工作的原因。');
+      if (!reason) return warnWork('請提供停止工作的原因。');
       body = { reason };
     } else if (action === 'schedule') {
       const task = data.publication_tasks.find(t => t.task_id === item);
       const command = field(`schedule-command-${item}`)?.value;
-      if (!scheduleCommands(task).includes(command)) return warn('請選擇目前可用的排程異動。');
+      if (!scheduleCommands(task).includes(command)) return warnWork('請選擇目前可用的排程異動。');
       body = { task_id: item, command, expected_control: task.schedule.control, expected_sequence: task.schedule.sequence };
       if (command === 'REPORT_MANUAL') {
         const ref = field(`schedule-evidence-${item}`)?.value.trim();
-        if (!reportReference(ref)) return warn('請輸入原系統的證據識別，限 128 字以內，不接受網址。');
+        if (!reportReference(ref)) return warnWork('請輸入原系統的證據識別，限 128 字以內，不接受網址。');
         Object.assign(body, { evidence_ref: ref, if_match_version: task.schedule.manual.version });
       }
     } else if (action === 'input') {
       const asset_ref = field('work-asset-ref').value;
       const rights_confirmed = field('work-rights-confirmed').checked === true;
       const waived = field('work-asset-waived').checked;
-      if (waived && (asset_ref || rights_confirmed)) return warn('不使用素材時，請清空參考並取消勾選使用權。');
-      if (!waived && !asset_ref.trim()) return warn('請提供素材參考，或選擇本次不使用素材。');
+      if (waived && (asset_ref || rights_confirmed)) return warnWork('不使用素材時，請清空參考並取消勾選使用權。');
+      if (!waived && !asset_ref.trim()) return warnWork('請提供素材參考，或選擇本次不使用素材。');
       body = waived ? { asset_waived: true } : { asset_ref, rights_confirmed };
     } else if (action === 'request-decision' && data.status === 'WAITING_DECISION') {
-      if (!(Date.parse(data.decision_card.expires_at) > Date.now())) return warn('決定已過期，請重新查核。');
+      if (!(Date.parse(data.decision_card.expires_at) > Date.now())) return warnWork('決定已過期，請重新查核。');
       body = { expires_at: data.decision_card.expires_at };
     } else if (action === 'request-decision') {
       const expires = new Date(field('work-expires-at').value);
-      if (!(expires.getTime() > Date.now())) return warn('請填寫晚於現在的決定期限。');
+      if (!(expires.getTime() > Date.now())) return warnWork('請填寫晚於現在的決定期限。');
       body = { expires_at: expires.toISOString() };
     } else return;
     try {
       await ui.submit(token, action, body);
     } catch (error) {
       // Forms 在送出前拒絕欄位時保留輸入與原畫面。HTTP 失敗由 Interaction 的狀態顯示。
-      if (token === ui.state.token) warn(proposalError(error.code));
+      if (token === ui.state.token) warnWork(proposalError(error.code));
       return;
     }
+    if (generation !== sessionGeneration) return;
     return guarded(async () => {
       const state = ui.state;
       if (['stop', 'schedule'].includes(action) && state.phase === 'CHECK_ORIGINAL' &&
@@ -1744,8 +1749,10 @@ export function mount(doc, fetchSession) {
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
     if (ui.state.phase === 'SUBMITTING' && (WORK_WRITES.includes(ui.state.pending?.action) ||
         Object.hasOwn(NOTICE_WRITES, ui.state.pending?.action)) && act !== 'logout') return;
-    if (act === 'login') return guarded(() => ui.connect(api, field('login-owner').value));
-    if (act === 'logout') return guarded(async () => ui.logout());
+    if (act === 'login' || act === 'logout') {
+      ++sessionGeneration;
+      return guarded(() => act === 'login' ? ui.connect(api, field('login-owner').value) : ui.logout());
+    }
     if (act === 'switch-store') {
       const { context, route } = ui.state;
       if (!['workspace', 'home'].includes(route?.group) || route.draftId || context?.subject_kind !== 'MERCHANT_USER') return;
@@ -1757,11 +1764,12 @@ export function mount(doc, fetchSession) {
         field('switch-error').textContent = choices ? '請先選擇店家。' : '請輸入要核對的店家代碼。';
         return input.focus();
       }
+      const generation = ++sessionGeneration;
       return guarded(async () => {
         const switching = ui.switchStore(api, destination);
         render();
         await switching;
-        if (['home', 'workspace'].includes(ui.state.route?.group)) returnTrigger = 'home-heading';
+        if (generation === sessionGeneration && ['home', 'workspace'].includes(ui.state.route?.group)) returnTrigger = 'home-heading';
       });
     }
     if (act === 'open-thread') {
