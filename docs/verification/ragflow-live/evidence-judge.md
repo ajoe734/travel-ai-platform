@@ -744,7 +744,7 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 | 接回 `7c5bf859` 後：同一片段重複單獨核對 | `services/source_context/evidence_judge.py`（`EvidenceJudge.__call__`） | `6af3485a` 對已判為其他事物的片段再送一次，請求數可能超過片段數加二 → 每筆最多一次 | `test_each_passage_is_checked_alone_at_most_once` | 無 |
 | 接回 `7c5bf859` 後：步驟 3 誤拒條件題 | 未修改產品，候選問法為 `403daccc`（C）與 `56e9912c`（D） | 引用正確率（已用過的 208 題）50/68 → C 最高 57/68、D 最高 54/68，但八種組合都有類別低於 `7c5bf859`，全部不採用 | run 52372786525、run 52392200425；離線重算退出碼 0（`與附件報告相同`） | **誤拒仍在**，保留追蹤 |
 | 退修 P2（`4fa8885f`）：重放未核對固定模型 | `scripts/evidence_judge_measurement.py`（`Replay`、`matches_exchange`、`pinned_header`、`check_header`、`command_score`） | `4fa8885f` 竄改 `request.model` 仍 passed → 現於請求與表頭兩端強制核對固定 `alias` 並失敗 | `test_results_must_match_the_recorded_exchange`、`test_failed_requests_must_also_use_the_pinned_model`、`test_recomputing_requires_the_pinned_model`（於 `tests/test_evidence_judge_measurement.py` 通過，退出碼 0） | 無 |
-| `5100f7f7` 退修 P1：判定期間撤回後仍外送 | `services/source_context/knowledge.py`（`_check_access`、`_judged`、`PendingVerdict`）、`evidence_judge.py`（`EvidenceJudge.__call__`、`_steps`、`_ask`）。`travel_tools.py` 沒有修改，它的 `judge` 包裝因此在每次外送前都執行原有的 `recheck` | 第 1 次外送後撤回：共送 3 次 → 1 次。第 2 次外送後：3 次 → 2 次。撤權、來源撤回、改版與到期相同，兩渠道皆 `UNKNOWN`、不寫入、無引用。未撤回仍送 3 次並回 `FOUND`。Agent 快照或渠道改變時同樣停在 1 次 | `test_withdrawal_during_the_formal_judgement_never_answers`、`test_channel_change_between_requests_stops_the_judgement`、`test_every_request_is_sent_under_a_current_snapshot`、`test_steps_share_one_deadline` | 商家工作入口的 PG 案例 `test_work_judgement_rechecks_source_before_each_request` 本機無法執行，由核准後的完整檢查執行。題庫標註與量測（`question_bank.py`）直接呼叫判定器，不在每次外送前重驗，該檔不在本卡範圍 |
+| `5100f7f7` 退修 P1：判定期間撤回後仍外送 | `services/source_context/knowledge.py`（`_check_access`、`_judged`、`PendingVerdict`）、`evidence_judge.py`（`EvidenceJudge.__call__`、`_steps`、`_ask`）。`travel_tools.py` 沒有修改，它的 `judge` 包裝因此在每次外送前都執行原有的 `recheck` | 第 1 次外送後撤回：共送 3 次 → 1 次。第 2 次外送後：3 次 → 2 次。撤權、來源撤回、改版與到期相同，兩渠道皆 `UNKNOWN`、不寫入、無引用。未撤回仍送 3 次並回 `FOUND`。Agent 快照或渠道改變時同樣停在 1 次 | `test_withdrawal_during_the_formal_judgement_never_answers`、`test_channel_change_between_requests_stops_the_judgement`、`test_every_request_is_sent_under_a_current_snapshot`、`test_steps_share_one_deadline` | 商家工作入口的 PG 案例 `test_work_judgement_rechecks_source_before_each_request` 本機無法執行，由核准後的完整檢查執行。題庫的相同缺口與修正見下方「題庫逐步授權」 |
 | `5100f7f7` 退修 P1：同句時刻或數量矛盾，簡答改寫後仍附引用 | `services/source_context/evidence_judge.py`（`_values`、`_stated`、`_compared`、`_contradicts`、`_contradicting`） | 問「入住時間是下午三點嗎？」簡答「是」，以及問「步道全長是6公里嗎？」簡答「6公里」或「是」，兩種句序都由 `FOUND` → `CONFLICT`，不寫入、無引用。等價的 15:00、假日另訂 16:00、環湖步道 11 公里仍回 `FOUND` | `test_a_passage_that_contradicts_itself_reaches_neither_channel`（10 組問題，逐一變換簡答與句序）、`test_one_passage_cannot_answer_against_itself`、`test_only_the_same_statement_can_contradict`；208 題重放無變化 | 改寫過的句子仍只靠模型。單位以常見清單辨認，清單以外且沒有「為」「是」的數量，問題寫出同一個值時不比對。逐句列出的班次，問題寫出時刻時會誤拒 |
 | `5100f7f7` 退修 P1：無效序號被改寫成 `FOUND` | `services/source_context/evidence_judge.py`（`_malformed`、`_steps`） | 步驟 1 為 `[]`、`[1,1]`、`[1.0]`，或步驟 2 只有一筆答案而序號無效：`FOUND` → `UNKNOWN`、無引用，停在該步驟 | `test_malformed_or_incomplete_output_is_unknown`（恢復 `dev` 原有的 `FOUND` 負例）、`test_reviews_with_refused_numbers_are_unknown`、`test_refused_numbers_reach_neither_channel`、`test_output_refused_by_search_is_unknown` | 無 |
 | `5100f7f7` 退修 P1：缺證誤引（`st-en-crib-none`） | `services/source_context/evidence_judge.py`（`_SUPPORT_CHECK`、`_same_subject`） | 量測中（run 52425542334） | `test_unsupported_subject_reaches_neither_channel`、`test_unnamed_subject_needs_separate_support` | 量測中 |
@@ -754,11 +754,22 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 | 價格、名額與交易查權威來源 | 未變更既有授權與工具邊界 | 與 `origin/dev` 一致 | `tests/full_v1/acceptance/test_cross_channel_knowledge.py` 既有測試 | 無 |
 | 正式模型、人工題集、十項門檻、成本與演練 | 不在本卡範圍 | 由 `VOICE-E2E-TRAVEL-01` 的 `ragflow_measurements` 處理 | 不適用 | 尚未以正式核准模型量測；本卡延遲僅反映免費主機 CPU 推論 |
 
+### 題庫逐步授權
+
+`c587f49c` 合併 `origin/dev` 的 `5b2e0837` 與 #595 的 `784ad8c9`，保留原提交。後者與隔離量測受測版 `1ec274fd` 只有三份文件的差異。本輪實作在 `1419fd12` 與 `e9fb1b8e`，未改題目、提示、計分或分母。
+
+| 觸發情境 | 修正與舊新對照 | 證據與限制 |
+| --- | --- | --- |
+| 盲標或檢索觀測在第 1、2 次請求後撤回 | `refresh_bank`、`_blind_label`、`measure_bank`、`retrieval_observer` 在外送前重驗，失效即停止整批。盲標 12 次、觀測 3 次降至各 1、2 次。最後一步撤回同樣不得凍結或寫入結果 | `python3 -m pytest -q tests/full_v1/source_context/test_question_bank.py -k 'bank_stops and withdraw'`，`c587f49c` 加入重現案例後 6 failed（exit 1）。修正後另覆蓋改版、失去同意、到期、撤權與換租戶。模型、資料庫與引擎 HTTP 為模擬 |
+| 出題後撤回與正常重播 | 撤回後零盲標。授權不變時盲標與觀測各送 9 次，4 題量測完成，重播無新增請求 | `test_bank_author_withdrawal_prevents_blind_label_and_next_question`、`test_formal_multistep_label_and_observation_preserve_replay`。首步搜尋保留 `pending=None`，盲標首步只有問句與片段 |
+| 真實 PG 的交易及撤回 | `test_bank_withdrawal_stops_formal_judge` 與 `test_work_judgement_rechecks_source_before_each_request` 使用正式 schema、StoreSession 與治理撤回，檢查每步連線為 IDLE | `python3 -m pytest -q tests/db/full_v1_source_context/test_{knowledge,question_bank}.py -rs`，本機未設定隔離 PG，22 skipped（exit 0），待同版 hosted PG |
+| 獨立佐證與第三批保留集 | `select_support.py` 依序讀取 51989628608、52014336435、52014355314、52040680552、52040697248、52065260149、52093386190、52131259880 的舊附件。固定前三步重現 `5100f7f7` 的 188/208，引用 50/68、拒答 71/72、衝突 67/68 | 離線預檢 exit 0。三組四類依序為 13、20、19、15 ／ 17、19、20、18 ／ 11、12、12、12。未加入 52425542334/1 前缺 26 筆 `evidence_support_1_0`，不判定採用，未使用第三批 |
+
 ### 來源核對
 
 供 Supervisor 確認獨審資格。
 
-- 本分支相對 `origin/dev` 的提交標記為 `claude`、`claude2` 與 `antigravity`，沒有 `Codex` 的提交。
+- 接手時 `784ad8c9` 含 `claude`、`claude2` 與 `antigravity` 的提交，其中 `7c5bf859` 標記為 `antigravity`。本輪由 `codex2` 接續，指定審查者 `Antigravity2` 的獨立資格須由 Supervisor 原生查核，尚未取得結論。
 - `Codex` 有一份未合併的本地草案 `b523e27f`（2026-12-27 12:01）。它與 44 分鐘後的版本 K（`ebb1d7f1`）採用相同做法：事實須逐字出自同一片段，不符就不採用整組，函式簽名也相同。
 - 版本 K 沒有採用，現行的 `quotes` 與 `_quoted` 由 `33015792` 另寫。`b523e27f` 新增的內容只有三行通用寫法與現行檔案相同。
 - 紀錄無法證明版本 K 是否參考了該草案。
@@ -767,6 +778,7 @@ L 的每題平均時間也由 8.3 秒增為 29.3 秒（80 題，共用主機的 
 
 | 項目 | 處理 | 已知呼叫者／替代 |
 | --- | --- | --- |
+| `EvidenceJudge.__call__` 依有無 `pending` 連續送完的分支 | 刪除，單次最多送一個請求。續行使用原生成器與時限 | `_blind_label`、`retrieval_observer`、`judge_case` 與判定器單測均沿用 `knowledge._judged`。跨版本重播使用該版本的續行與引用核對 |
 | `EvidenceJudge` 原本的單次判定實作（只回 `status` 與 `supports`） | 直接取代為三步驟（`_CONFLICT_CHECK`、`_REVIEW`、`_SUBJECT_CHECK`），共用同一 `deadline` | `services/source_context/knowledge.py` 的 `search`（文字與語音共用）；無旗標或平行入口 |
 | `EvidenceVerdict` 與 `_apply_verdict` | 新增必填（`FOUND` 時）`quotes` 與 `_quoted` 逐字出處核對，舊版無原句 `FOUND` 直接拒絕 | `tests/full_v1/source_context/*`、`tests/full_v1/test_conversation_knowledge.py`、`tests/full_v1/acceptance/test_cross_channel_knowledge.py`、`tests/db/full_v1_source_context/test_knowledge.py`、`test_question_bank.py` 已全數同步 |
 | `test_recorded_judgements_through_both_channels` 的 6 筆 `xfail(strict)` | 移除，改為正式斷言 | 無 |
