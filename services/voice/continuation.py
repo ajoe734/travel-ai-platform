@@ -4,6 +4,7 @@ from typing import Any
 from uuid import uuid4
 
 from db.repository import case_repository, outbox_inbox_repository, voice_repository
+from .errors import VoiceSessionNotFound
 from .transfer_followup import GrantLookup, reply_plan
 
 
@@ -25,6 +26,8 @@ def action_summary(action: dict[str, Any]) -> dict[str, Any]:
 def continuation(conn: Any, session: dict[str, Any], reason: str, lookup: GrantLookup | None):
     tenant, case_id, sid = session["tenant_id"], session["case_id"], session["id"]
     case = case_repository.get_case(conn, tenant_id=tenant, case_id=case_id)
+    if case is None:
+        raise VoiceSessionNotFound("case not found")
     actions = [action_summary(row) for row in voice_repository.case_actions(
         conn, tenant_id=tenant, case_id=case_id,
     )]

@@ -47,6 +47,29 @@ def test_repository_validation_keeps_fast_and_full_paths_distinct():
         assert "format('run-{0}', github.run_id)" in source
 
 
+def test_browser_paths_cover_api_fixture_and_locked_install():
+    browser = workflow(BROWSER)
+    push, pr = browser.split("  pull_request:\n", 1)
+    paths = [line.removeprefix("      - ") for line in push.split("    paths: &paths\n")[1].splitlines()
+             if line.startswith("      - ")]
+    assert pr.startswith("    types: [labeled]\n    paths: *paths\n")
+    # 整個目錄涵蓋新輔助模組，不再另外維護逐檔清單。
+    for directory in ("tests/db/", "tests/full_v1/"):
+        assert [path for path in paths if path.startswith(directory)] == [directory + "**"]
+    assert {"scripts/full_v1_recovery.py", "scripts/ragflow_holdout.py"} <= set(paths)
+    lock = "docs/architecture/oss-inventory/environment.lock"
+    assert lock in paths
+
+    api = browser.split("  workbench-api-browser:\n")[1]
+    assert "working-directory: tests/full_v1_browser" in api
+    step = api.split("      - name: Install database dependencies\n")[1].split("      - name:")[0]
+    commands = [line.strip() for line in step.splitlines()]
+    pip = '"$RUNNER_TEMP/venv/bin/pip"'
+    install = commands.index(f"{pip} install -r ../../db/requirements.txt -c ../../{lock}")
+    check = commands.index(f"{pip} check")
+    assert install < check < commands.index('echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"')
+
+
 def test_labeled_full_rerun_never_cancels_the_same_head():
     """a007 的第二次標籤不應取消同一 SHA 的執行。重跑不能取消正在執行的 fast。"""
     validation = workflow(VALIDATION)

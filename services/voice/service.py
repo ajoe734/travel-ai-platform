@@ -255,12 +255,16 @@ class VoiceService:
             raise VoiceStateConflict("stale demand revision")
         if voice_repository.resume_count(conn, tenant_id=tenant_id, session_id=session_id) != expected_resume_count:
             raise VoiceStateConflict("stale resume count")
-        prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=case["id"])
-        voice_repository.interrupt_for_new_demand(
-            conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,
-        )
-        continuation(conn, session, "CORRECTED", None)
-        return next_revision
+        # 呼叫端即使在租戶交易內接住續接錯誤，也不能只提交需求改版或中斷播放。
+        with conn.transaction():
+            prior, next_revision = case_repository.revise_demand_with_prior(
+                conn, tenant_id=tenant_id, case_id=case["id"],
+            )
+            voice_repository.interrupt_for_new_demand(
+                conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,
+            )
+            continuation(conn, session, "CORRECTED", None)
+            return next_revision
 
     def issue_resume_challenge(self, conn: Any, *, tenant_id: str, session_id: str, proof: str, expires_at: str) -> str:
         locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)

@@ -19,16 +19,21 @@ on:
       # workbench-api-browser 執行的正式程式、資料表與沿用的測試資料。
       - services/**
       - scripts/run_full_v1.py
+      # 測試輔助模組間接匯入的腳本，保留其他工具的路徑隔離。
+      - scripts/full_v1_recovery.py
+      - scripts/ragflow_holdout.py
       - db/**
+      - docs/architecture/oss-inventory/environment.lock
       - connectors/**
+      # 載入 API fixture 時，驗證器會直接讀取這些契約。
+      - specs/domain/**/*.schema.json
+      - specs/domain/error-codes.json
       - specs/full_v1/shared/**
-      - tests/db/conftest.py
-      - tests/db/full_v1_acceptance/test_transfer_attempt_http.py
-      - tests/db/full_v1_application/test_thread_http.py
-      - tests/db/full_v1_conversations/test_text_channels_pg.py
-      - tests/db/full_v1_execution/test_thread_lease.py
-      - tests/db/full_v1_schema/test_thread.py
-      - tests/db/full_v1_voice/test_travel_gateway_pg.py
+      - specs/full_v1/voice/gateway/*.schema.json
+      - specs/workbench/service-revision.schema.json
+      # API fixture 會跨多個領域匯入共用資料及測試輔助函式。
+      - tests/db/**
+      - tests/full_v1/**
   pull_request:
     types: [labeled]
     paths: *paths
@@ -226,7 +231,8 @@ jobs:
       - name: Install database dependencies
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -r ../../db/requirements.txt
+          "$RUNNER_TEMP/venv/bin/pip" install -r ../../db/requirements.txt -c ../../docs/architecture/oss-inventory/environment.lock
+          "$RUNNER_TEMP/venv/bin/pip" check
           echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
       - name: Confirm missing or invalid API results fail
         run: |
