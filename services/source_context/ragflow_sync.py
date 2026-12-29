@@ -4273,10 +4273,10 @@ class SourceIngestionDispatcher:
         )
 
     def withdraw_source_document(self, session, scope, *, source_id, revision, purpose, reason,
-                                 ingestion_connector, withdraw_governance=True):
+                                 ingestion_connector):
         return withdraw_source_document(
             session, scope, source_id=source_id, revision=revision, purpose=purpose, reason=reason,
-            ingestion_connector=ingestion_connector, withdraw_governance=withdraw_governance,
+            ingestion_connector=ingestion_connector,
             on_index_change=self._hook(session, scope), require_index_change=True,
         )
 

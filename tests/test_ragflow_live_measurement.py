@@ -1527,6 +1527,7 @@ def test_sync_record_and_index_reconcile_read_committed_state(tmp_path, corpus, 
         "status": "SUCCEEDED", "index_state": "PENDING", "parse_state": "UNKNOWN", "parse_attempt": 1,
         "retryable": True, "reason": "[REDACTED] 1 connector:north"}
     assert len(reconciled) == 1 and reconciled[0]["require_index_change"] is False
+    assert reconciled[0].get("on_index_change") is None
 
 
 def test_ingest_polling_explicitly_excludes_automatic_question_bank(tmp_path, corpus, monkeypatch):
@@ -1544,6 +1545,7 @@ def test_ingest_polling_explicitly_excludes_automatic_question_bank(tmp_path, co
     monkeypatch.setattr(ragflow_sync, "reconcile_document_index", indexed)
     assert travel.ingest(travel.documents["north/parking"])["index_state"] == "INDEXED"
     assert len(reconciled) == 1 and reconciled[0]["require_index_change"] is False
+    assert reconciled[0].get("on_index_change") is None
 
 
 def test_fault_transport_acts_once_and_records_no_sensitive_values(monkeypatch):
@@ -1683,7 +1685,8 @@ def test_withdraw_and_retry_use_the_official_entry_points(tmp_path, corpus, monk
     assert {item["reason"] for item in receipts} == {"DISABLE_FAILED:[REDACTED] at [ADDRESS] for [ID]"}
     assert [(name, kwargs.get("withdraw_governance")) for name, _, kwargs in calls] == [
         ("withdraw", True), ("withdraw", False), ("retry", None)]
-    assert all(kwargs["require_index_change"] is False for name, _, kwargs in calls if name == "withdraw")
+    assert all(kwargs["require_index_change"] is False and kwargs.get("on_index_change") is None
+               for name, _, kwargs in calls if name == "withdraw")
     assert all(scope == live.store_uuid("north") and kwargs["revision"] == 1
                and kwargs["source_id"] == live.source_uuid("north/parking")
                and kwargs["ingestion_connector"] == "connector:north" for _, scope, kwargs in calls)

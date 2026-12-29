@@ -111,3 +111,12 @@ def test_pending_missing_and_revoked_membership_never_notify():
         dispatch.reconcile_document_index(store.session, store.scope, **store.target, ingestion_connector=store.connector)
     assert not store.asked and not store.engine.calls
     assert all(action != qb.FREEZE for action, *_ in store.db.audits)
+
+
+@pytest.mark.parametrize("options", [{"run_id": "  "}, {"vertical_key": "agency"}])
+def test_low_level_change_never_silently_ignores_bank_options(options):
+    store = Merchant()
+    with store.session.command(store.scope) as ctx:
+        with pytest.raises(ValueError, match="受管"):
+            Onboarding({}).change(ctx, "LINE", 0, "START", services=["diving_school"], description="裝備", **options)
+    assert not store.db.revisions and not store.db.verticals

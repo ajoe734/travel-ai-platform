@@ -63,8 +63,9 @@ _NON_DOCUMENT_TOPICS = (
     frozenset(LIVE)
     | NEVER_DOCUMENT_FIELDS
     | TRANSACTION_FIELDS
-    | frozenset(OPERATIONS.keys())
+    | frozenset(OPERATIONS)
 )
+
 
 def vertical_to_business(
     config: VerticalConfig,
@@ -214,7 +215,7 @@ class OnboardingQuestionBank:
         model = _distinct_model_name(self.author)
         for other in (self.label, self.judge):
             if other is not None and (self.author == other or model and model == _distinct_model_name(other)):
-                raise ValueError("出題、標註與量測判定須獨立於出題模型")
+                raise ValueError("標註與量測判定須獨立於出題模型")
 
     def __call__(self, session, scope, result, *, vertical_key=None, run_id=None):
         from .service import _load

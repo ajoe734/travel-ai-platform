@@ -6,6 +6,7 @@ from datetime import datetime
 from psycopg.types.json import Jsonb
 
 from connectors.types import SupportLevel
+from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository
 from services.organization.effective_scope import ResourceKind
 from services.source_context.model import Question, STATIC
@@ -1031,10 +1032,10 @@ class Onboarding:
             outcome = dispatcher.replay_document_index_change(session, scope, **target)
         else:
             if self.ingestion_connector_for is None:
-                raise ValueError("未配置受管來源連接器")
+                raise AuthorizationError("CAPABILITY_UNAVAILABLE", "未配置受管來源連接器")
             connector = self.ingestion_connector_for(tenant, source_id, revision)
             if connector is None:
-                raise ValueError("未配置此來源的受管連接器")
+                raise AuthorizationError("CAPABILITY_UNAVAILABLE", "未配置此來源的受管連接器")
             if withdraw:
                 outcome = dispatcher.withdraw_source_document(
                     session, scope, **target, purpose=purpose, reason=args["reason"], ingestion_connector=connector,
@@ -1066,8 +1067,9 @@ class Onboarding:
                     **_view(ctx, progress, data, self.connectors, self.authority))
 
     def change(self, ctx, channel, expected_revision, action, **args):
-        if (action in _DOCUMENT_ACTIONS or self.question_bank is not None and action in _REFRESH_ACTIONS
-                or {"vertical_key", "run_id"} & args.keys()):
+        if action in _DOCUMENT_ACTIONS:
+            raise AuthorizationError("CAPABILITY_UNAVAILABLE", "來源操作需要受管來源與題庫派送")
+        if (self.question_bank is not None and action in _REFRESH_ACTIONS) or {"vertical_key", "run_id"} & args.keys():
             raise ValueError("此操作必須透過受管來源與題庫派送")
         return self._change(ctx, channel, expected_revision, action, args)
 

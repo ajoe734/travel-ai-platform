@@ -116,7 +116,7 @@ def test_unconfigured_or_replaced_dependencies_cannot_start_source_work(monkeypa
     status, error = post(app, "START", 0, services=["lodging"], sources=[store.source])
     assert (status, error["code"]) == (422, "CAPABILITY_UNAVAILABLE")
     status, error = post(app, "RECONCILE_SOURCE", **store.target)
-    assert status == 400 and "受管" in error["detail"]
+    assert (status, error["code"]) == (422, "CAPABILITY_UNAVAILABLE")
     assert not store.db.revisions
 
     service = Onboarding({}, question_bank=store.coordinator)
@@ -124,7 +124,7 @@ def test_unconfigured_or_replaced_dependencies_cannot_start_source_work(monkeypa
     assert post(app, "START", 0, services=["lodging"], work=["faq"])[0] == 200
     for action, args in (("RECONCILE_SOURCE", {}), ("WITHDRAW_SOURCE", {"reason": "停用"})):
         status, error = post(app, action, **store.target, **args)
-        assert status == 400 and "未配置" in error["detail"]
+        assert (status, error["code"]) == (422, "CAPABILITY_UNAVAILABLE")
     service.source_dispatcher = None
     status, error = post(app, "SOURCE_REPLAY", **store.target)
     assert (status, error["code"]) == (422, "CAPABILITY_UNAVAILABLE")
