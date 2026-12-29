@@ -1,11 +1,11 @@
 """只回報原任務與下一步。外部查核沿用執行層及原操作識別。"""
-from datetime import datetime, timezone
-from typing import Any
+from datetime import datetime
+from typing import Any, Callable
 from uuid import uuid4
 
 from db.repository import case_repository, outbox_inbox_repository, voice_repository
 from .errors import VoiceSessionNotFound
-from .transfer_followup import GrantLookup, reply_plan
+from .transfer_followup import GrantLookup, reply_plan, utc_now
 
 
 def action_summary(action: dict[str, Any]) -> dict[str, Any]:
@@ -23,7 +23,8 @@ def action_summary(action: dict[str, Any]) -> dict[str, Any]:
     return dict(action, next_step=step, text=text)
 
 
-def continuation(conn: Any, session: dict[str, Any], reason: str, lookup: GrantLookup | None):
+def continuation(conn: Any, session: dict[str, Any], reason: str, lookup: GrantLookup | None,
+                 *, clock: Callable[[], datetime] = utc_now):
     tenant, case_id, sid = session["tenant_id"], session["case_id"], session["id"]
     case = case_repository.get_case(conn, tenant_id=tenant, case_id=case_id)
     if case is None:
@@ -31,9 +32,7 @@ def continuation(conn: Any, session: dict[str, Any], reason: str, lookup: GrantL
     actions = [action_summary(row) for row in voice_repository.case_actions(
         conn, tenant_id=tenant, case_id=case_id,
     )]
-    grant = lookup(tenant, case_id, sid) if lookup else None
-    now = datetime.now(timezone.utc)
-    plan = reply_plan(grant, tenant_id=tenant, case_id=case_id, session_id=sid, now=now)
+    now, plan = reply_plan(lookup, tenant_id=tenant, case_id=case_id, session_id=sid, clock=clock)
     summary = dict(case_id=case_id, session_id=sid, demand_revision=case["demand_revision"],
                    owner_revision=case["owner_revision"], responsible=case["current_owner"],
                    actions=actions, reply_plan=plan, reason=reason, next_step=case["next_step"])
