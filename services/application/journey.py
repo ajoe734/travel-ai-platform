@@ -2,7 +2,8 @@
 import json
 from uuid import UUID
 
-from db.repository import billing_repository, ops_repository
+from db.repository import billing_repository, ops_repository, voice_repository
+from services.authorization.temporal import is_at_or_before
 from services.insights.workflow import review_improvement_effect
 from connectors.idempotency import request_hash
 from services.fulfillment.service import FulfillmentService
@@ -10,6 +11,80 @@ from services.fulfillment.quote_availability import Unavailable
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 from .http import InvalidApplicationRequest, _HttpError
 from .offers import KINDS, inquire, offers, refresh
+
+
+def _responsible_kind(actor):
+    if (isinstance(actor, dict) and isinstance(actor.get("actor_id"), str) and actor["actor_id"].strip()
+            and actor.get("actor_kind") in ("AI_AGENT", "EMPLOYEE", "HUMAN_MERCHANT", "SYSTEM")):
+        return actor["actor_kind"]
+    return None
+
+
+def _followup_action(plan, call_status, now):
+    if plan == {"mode": "IN_SESSION_ONLY"}:
+        return "ORIGINAL_CALL" if call_status == "ACTIVE" else "WAIT_FOR_RECONTACT"
+    if (plan.get("mode") not in ("CALLBACK", "MESSAGE")
+            or not all(isinstance(plan.get(k), str) and plan[k].strip()
+                       for k in ("contact_ref", "grant_ref", "expires_at"))):
+        return None
+    try:
+        return "EXPIRED" if is_at_or_before(plan["expires_at"], now.isoformat()) else "RECHECK_PERMISSION"
+    except (ValueError, OverflowError):
+        return None
+
+
+def _transfer_followup(conn, tenant, view):
+    """首事件只作歷史安排。以原轉接和通話核對，絕不傳出聯絡、授權或原文。"""
+    work, case = view["work_id"], view["case_id"]
+    recheck = {"next_action": "RECHECK"}
+    binding = conn.execute("""
+        SELECT t.session_id::text,s.case_id::text,t.status,t.provider_result_ref,c.case_type,c.status,
+               c.demand_revision,w.principal,e.correlation_id::text,e.causation_id::text,clock_timestamp()
+        FROM voice_transfer t JOIN voice_session s ON (s.tenant_id,s.id)=(t.tenant_id,t.session_id)
+        JOIN work w ON (w.tenant_id,w.id)=(t.tenant_id,t.id)
+        JOIN case_record c ON (c.tenant_id,c.id)=(w.tenant_id,w.case_id)
+        JOIN work_event e ON (e.tenant_id,e.work_id)=(w.tenant_id,w.id) AND e.sequence=1
+        WHERE t.tenant_id=%s AND t.id=%s AND w.completion_contract_version='voice-followup.v1'
+          AND e.schema_version='1' AND e.resource_revision=1 AND jsonb_typeof(e.payload)='object'
+          AND NOT EXISTS (SELECT 1 FROM outbox_event o WHERE (o.tenant_id,o.aggregate_id)=(t.tenant_id,t.id)
+                          AND o.aggregate_type='VoiceTransfer' AND o.event_type='VoiceTransferConnected')
+    """, (tenant, work)).fetchone()
+    if not binding:
+        return recheck
+    session, original_case, status, provider, kind, case_status, demand, principal, correlation, cause, now = binding
+    if original_case != case or correlation not in (session, None) or cause not in (work, None):
+        raise PermissionError
+    if status != "FAILED" or not correlation or not cause:
+        return recheck
+    saved = voice_repository.get_transfer_followup(conn, tenant_id=tenant, transfer_id=work)
+    if not saved:
+        return recheck
+    actor, plan, reason = saved.get("responsible"), saved.get("reply_plan"), saved.get("reason")
+    scope = dict(tenant_id=tenant, case_id=case, work_id=work, session_id=session)
+    expected = dict(scope, transfer_id=work)
+    for item in (saved, actor, plan, view["owner"]):
+        if isinstance(item, dict) and any(k in item and item[k] != v for k, v in expected.items()):
+            raise PermissionError
+    call = next((row for row in view["voice"] if row["id"] == session), None)
+    responsible = _responsible_kind(actor)
+    step = saved.get("next_step")
+    if (not call or not {"transfer_id", "case_id", "session_id", "provider_result_ref"} <= saved.keys()
+            or saved.get("work_status") != view["work_status"] or saved.get("case_type") != kind
+            or reason not in ("NO_ON_DUTY", "TRANSFER_FAILED") or saved["provider_result_ref"] != provider
+            or reason == "NO_ON_DUTY" and provider is not None
+            or not responsible or actor != principal or not isinstance(plan, dict)
+            or not isinstance(step, dict) or not isinstance(step.get("summary"), str) or not step["summary"].strip()):
+        return recheck
+    action = _followup_action(plan, call["status"], now)
+    if not action:
+        return recheck
+    if action != "EXPIRED" and (
+        case_status != "OPEN" or view["work_status"] != "RUNNING" or actor != view["owner"]
+        or type(saved.get("demand_revision")) is not int or saved["demand_revision"] != demand
+        or type(saved.get("owner_revision")) is not int or saved["owner_revision"] != view["owner_revision"]
+    ):
+        action = "RECHECK_CASE"
+    return dict(scope, reason=reason, responsible_kind=responsible, mode=plan["mode"], next_action=action)
 
 
 def trace(conn, tenant, work_id):
@@ -48,7 +123,7 @@ def trace(conn, tenant, work_id):
         proposal["effect"] = review_improvement_effect(
             conn, tenant_id=tenant, proposal_id=proposal["id"], revision=proposal["revision"],
             now=conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat())
-    return dict(
+    view = dict(
         supply_label="部分確認" if partial else ("全部確認" if confirmed else "未確認") if segments else None,
         impacts={s["id"]: "尚未確認，須查核銜接與取消條件" for s in segments if s["status"] != "CONFIRMED"},
         completed=status == "COMPLETED" and not incomplete,
@@ -96,10 +171,17 @@ def trace(conn, tenant, work_id):
                              WHERE d.tenant_id=%(tenant)s AND d.work_id=%(work)s ORDER BY p.id"""),
         tasks=tasks,
         events=rows("""SELECT sequence,event_type,schema_version,correlation_id FROM work_event
-                       WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY sequence"""),
+                       WHERE tenant_id=%(tenant)s AND work_id=%(work)s
+                         AND event_type<>'work.notification_attention' ORDER BY sequence"""),
         evidence=rows("""SELECT id,task_id,evidence_type,external_ref,source_revision FROM completion_evidence
-                         WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id"""),
+                         WHERE tenant_id=%(tenant)s AND work_id=%(work)s
+                           AND evidence_type<>'CHANNEL_PUBLICATION_MANUAL_REPORT' ORDER BY id"""),
     )
+    if work_type == "VOICE_TRANSFER_FOLLOWUP":
+        view["transfer_followup"] = _transfer_followup(conn, tenant, view)
+        role = _responsible_kind(owner)
+        view["owner"] = {"actor_kind": role} if role else None
+    return view
 
 
 class Journey:

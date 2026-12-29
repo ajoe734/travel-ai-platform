@@ -615,6 +615,61 @@ def test_work_trace_filters_threads_and_rechecks_work(conn, stores, app_database
     assert call(target, "GET", path)[0] == 403
 
 
+def test_transfer_followup_trace_uses_each_original_attempt_without_contact(conn, stores, app_database_url):
+    from datetime import datetime
+    from db.repository import voice_repository
+    from services.voice.service import VoiceService
+    from services.voice.transfer_followup import ContactGrant
+    from services.workbench.repository import PostgresWorkbenchRepository
+    from services.workbench.service import WorkbenchService
+
+    actor, x, other = stores
+    tenant, thread = x["store"], uid()
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        sid, _, _ = room(conn, x, "VOICE", thread, [x["case"]])
+        scope = dict(tenant_id=tenant, session_id=sid)
+        unattended = VoiceService(transfer_destinations={"desk"}, on_duty=lambda *_: False)
+        first = unattended.request_transfer(conn, **scope, destination_ref="desk")
+        grant = ContactGrant(tenant, x["case"], sid, "MESSAGE", "private-contact", "private-grant",
+                             datetime.fromisoformat(END))
+        voice = VoiceService(transfer_destinations={"desk"}, contact_grant_lookup=lambda *_: grant)
+        second = voice.request_transfer(conn, **scope, destination_ref="desk")
+        voice.close_session(conn, **scope)
+        voice.apply_transfer_result(conn, tenant_id=tenant, transfer_id=second, status="FAILED",
+                                    provider_result_ref="private-receipt")
+
+    def connect():
+        return db.connect(app_database_url)
+
+    allowed = {first, second}
+    runtime = ThreadRuntime(connect, lambda c, ctx, wid, action:
+                            ctx.tenant_id == tenant and wid in allowed and action == "work.trace", "MOCK")
+    sessions = StaticSessionResolver({"merchant": login(x, actor), "south": login(other, actor)})
+    app = Application(sessions=sessions, threads=runtime,
+                      workbench=WorkbenchService(PostgresWorkbenchRepository(connect, actor_id=actor)))
+    for work, reason, mode, action in (
+        (first, "NO_ON_DUTY", "IN_SESSION_ONLY", "WAIT_FOR_RECONTACT"),
+        (second, "TRANSFER_FAILED", "MESSAGE", "RECHECK_PERMISSION"),
+    ):
+        paths = (f"/v1/journeys/{work}/trace", f"/v1/workbench/works/{work}/status")
+        for path in paths:
+            status, view, _ = call(app, "GET", path)
+            assert status == 200 and not view["completed"] and view["threads"] == []
+            assert view["transfer_followup"] == dict(tenant_id=tenant, work_id=work, session_id=sid,
+                case_id=x["case"], reason=reason, responsible_kind="AI_AGENT", mode=mode, next_action=action)
+            assert "private-" not in str(view) and "合成舊案" not in str(view)
+            assert call(app, "GET", path, token="south")[0] in (403, 404)
+        allowed.remove(work)
+        assert all(call(app, "GET", path)[0] == 403 for path in paths)
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
+        for wid in (first, second):
+            assert voice_repository.get_transfer_followup(conn, tenant_id=tenant, transfer_id=wid)["work_status"] == "RUNNING"
+            assert conn.execute("SELECT count(*) FROM work_event WHERE tenant_id=%s AND work_id=%s",
+                                (tenant, wid)).fetchone() == (1,)
+            assert not conn.execute("SELECT 1 FROM outbox_event WHERE tenant_id=%s AND aggregate_id=%s",
+                                    (tenant, wid)).fetchone()
+
+
 def test_expired_suspension_http_resuspend_and_close(conn, stores, app_database_url):
     """逾期停用的再停用與關閉。逐動作授權，操作人取自登入，AI 全程不得回覆。"""
     import time

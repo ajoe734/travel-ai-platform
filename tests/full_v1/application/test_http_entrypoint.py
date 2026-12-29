@@ -1,13 +1,21 @@
 """FV1-APP：WSGI 入口只接受驗證後的 context，並共用 Workbench 讀模型。"""
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import datetime
 from io import BytesIO
+from types import SimpleNamespace
 from wsgiref.util import setup_testing_defaults
 
 import pytest
+from psycopg.pq import TransactionStatus
 
 from services.application.__main__ import create_dev_application
 from services.application.http import Application, AuthenticatedContext, InvalidApplicationRequest, StaticSessionResolver
+from services.application.store import ReportingScope
+from services.application.threads import ThreadRuntime, create_application
+from services.onboarding.service import Onboarding
+from services.workbench.repository import PostgresWorkbenchRepository
 from services.workbench.service import WorkbenchService
 from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
 
@@ -18,13 +26,16 @@ NOW = "2026-12-20T01:00:00+00:00"
 
 
 def app() -> Application:
+    repository = InMemoryWorkbenchRepository(strict_cases=True)
+    repository._control_roles[TENANT, ACTOR["actor_id"]] = "MANAGER"
+    repository.seed_case(TENANT, proposal()["case_id"])
     merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
     partner = AuthenticatedContext(TENANT, {"actor_kind": "PARTNER", "actor_id": "p-1"}, "PARTNER",
                                    frozenset({"workbench:read", "partner:workbench:read"}))
     traveler = AuthenticatedContext(TENANT, {"actor_kind": "CUSTOMER", "actor_id": "guest-1"}, "TRAVELER",
                                     frozenset({"traveler:work:read"}))
     return Application(sessions=StaticSessionResolver({"merchant": merchant, "partner": partner, "traveler": traveler}),
-                       workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()), clock=lambda: NOW,
+                       workbench=WorkbenchService(repository=repository), clock=lambda: NOW,
                        traveler_work=lambda _ctx, _id: {"status": "WAITING_EXTERNAL", "customer_message": "正在向供應商確認",
                            "order_ref": "booking-1", "internal_cost": "不能外洩", "completion_evidence": ["internal"]})
 
@@ -171,8 +182,10 @@ def test_input_status_stop_and_malformed_body_have_problem_semantics():
 def test_injected_onboarding_inbound_and_notification_services_keep_context_server_side():
     seen = []
     merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}))
+    repo = InMemoryWorkbenchRepository()
+    repo.seed_case(TENANT, proposal()["case_id"])
     target = Application(
-        sessions=StaticSessionResolver({"merchant": merchant}), workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()), clock=lambda: NOW,
+        sessions=StaticSessionResolver({"merchant": merchant}), workbench=WorkbenchService(repository=repo), clock=lambda: NOW,
         onboarding_command=lambda ctx, body: seen.append(("onboard", ctx.tenant_id, body)) or {"state": "STARTED"},
         inbound_event=lambda tenant, body: seen.append(("inbound", tenant, body)) or {"status": "ACCEPTED"},
         notification_center=lambda tenant, work_id: [{"tenant": tenant, "work_id": work_id, "state": "PENDING"}],
@@ -205,6 +218,7 @@ def test_partner_query_filters_q_and_pages():
     ("/v1/workbench/works/x/take-over", {}),
     ("/v1/workbench/decisions/x/submit", {}),
     ("/v1/workbench/works", {**proposal(), "due_at": "not-a-timestamp"}),
+    ("/v1/workbench/works", {**proposal(), "case_id": "missing-case"}),
 ])
 def test_command_required_fields_and_times_are_invalid_request(path, body):
     status, error, _ = call(app(), "POST", path, body=body)
@@ -260,7 +274,10 @@ class _RouteContractWorkbench:
     def get_home_view(self, _tenant):
         return list(self.rows)
 
-    def get_work_status(self, _tenant, work_id):
+    def get_available_cases(self, _tenant, _actor):
+        return []
+
+    def get_work_status(self, _tenant, work_id, *, context=None):
         return {"work_id": work_id, "status": work_id.removeprefix("status-")}
 
     def take_over(self, _tenant, **kwargs):
@@ -299,3 +316,98 @@ def test_dev_application_requires_database_and_wires_real_adapters():
     assert {"dev-merchant", "dev-partner", "dev-traveler", "dev-no-scope"} <= set(target._sessions._sessions)
     assert all(value is not None for value in (target._traveler_work, target._source_reader, target._ai_owner,
                                                 target._onboarding_command, target._inbound_event, target._notification_center))
+
+
+def test_work_status_checks_journey_before_workbench_to_avoid_disclosing_work_id():
+    from services.workbench.errors import WorkNotFoundError
+
+    wid = "11111111-1111-4111-8111-111111111111"
+    calls = []
+
+    class _RecordingWorkbench:
+        def get_work_status(self, _tenant, work_id, *, context=None):
+            calls.append("workbench")
+            raise WorkNotFoundError(f"no work {work_id} for this tenant")
+
+    def _journey(_context, _work_id, _action, _body, _key):
+        calls.append("journey")
+        raise WorkNotFoundError("查無工作")
+
+    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"}))
+    target = Application(sessions=StaticSessionResolver({"merchant": merchant}),
+                         workbench=_RecordingWorkbench(), journey=_journey)
+    status, error, _ = call(target, "GET", f"/v1/workbench/works/{wid}/status")
+    assert status == 404 and error["code"] == "WORK_NOT_FOUND" and error["detail"] == "查無工作"
+    assert calls == ["journey"]
+
+
+def test_write_capability_alone_does_not_make_a_partner_an_employee():
+    target = app()
+    context = AuthenticatedContext(TENANT, dict(ACTOR, actor_kind="PARTNER"), "MERCHANT_USER",
+                                   frozenset({"workbench:read", "workbench:write"}))
+    target._sessions = StaticSessionResolver({"merchant": context})
+    assert call(target, "GET", "/v1/workbench/home")[0] == 403
+    assert call(target, "POST", "/v1/workbench/works", body=proposal())[0] == 403
+    assert target._workbench.get_home_view(TENANT) == []
+
+
+def test_home_lists_open_cases_without_works_only_for_writers():
+    target = app()
+    case_id = proposal()["case_id"]
+    status, home, _ = call(target, "GET", "/v1/workbench/home")
+    assert status == 200 and home["available_cases"] == [{"case_id": case_id, "label": "服務改版需求"}]
+    reader = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"}))
+    target._sessions = StaticSessionResolver({"merchant": reader})
+    status, read_home, _ = call(target, "GET", "/v1/workbench/home")
+    assert status == 200 and "available_cases" not in read_home
+
+
+@pytest.fixture
+def managed_store():
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult, _InMemoryConn
+
+    org = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    merchant = app()._sessions.resolve("Bearer merchant")
+
+    class Database(_InMemoryConn):
+        info = SimpleNamespace(transaction_status=TransactionStatus.IDLE)
+        role = "MANAGER"
+        today = datetime.fromisoformat("2026-12-31T17:00:00+00:00")
+        case = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        open_tasks = []
+
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql, params=()):
+            if sql.startswith(("SELECT set_config", "SELECT pg_advisory_xact_lock")):
+                return _FakeResult()
+            if "SELECT organization_id FROM tenant" in sql:
+                return _FakeResult((org,) if params == (TENANT,) else None)
+            if "SELECT m.store_role" in sql:
+                allowed = self.role and params == (org, TENANT, ACTOR["actor_id"])
+                return _FakeResult((self.role, NOW, "login") if allowed else None)
+            if "SELECT 1 FROM store_membership" in sql:
+                return _FakeResult((1,) if params == (TENANT, ACTOR["actor_id"], self.role) else None)
+            if "SELECT id FROM case_record" in sql:
+                return _FakeResult((self.case,) if params == (self.case,) else None)
+            if sql == "SELECT clock_timestamp()":
+                return _FakeResult((self.today,))
+            if "FROM execution_task t" in sql and "operation_schedule" in sql:
+                assert params[-1] == TENANT
+                return _FakeResult(rows=self.open_tasks)
+            return super().execute(sql, params)
+
+    db = Database()
+    users = {"Bearer merchant": merchant}
+    config = {
+        "sessions": SimpleNamespace(resolve=users.get),
+        "repository": PostgresWorkbenchRepository(lambda: nullcontext(db), actor_id=ACTOR["actor_id"]),
+        "connector": SimpleNamespace(account=SimpleNamespace(environment="PRODUCTION")),
+        "threads": ThreadRuntime(lambda: nullcontext(db), lambda *_: False, "PRODUCTION",
+                                 provider_allowed=lambda *_: False),
+        "organization_id": org,
+        "onboarding": Onboarding(connectors={}),
+        "reporting": {TENANT: ReportingScope(db.case, "Asia/Taipei")},
+    }
+    return config, db, users

@@ -240,3 +240,71 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
     `PAYMENT_CAPTURE` 完成證據（供應已 `CONFIRMED` 則進入驗證完成，供應已 `FAILED` 則走已付款無供應處置，
     重呼直接回傳不重扣）；`PENDING`／`UNKNOWN` 保留升級追蹤，由
     `Application.run_worker(..., "payment-lookup")`（`Booking.reconcile_payments`）按原鍵續查。
+
+## FV1-UI-WORKSPACE：單一工作台接線契約
+
+沿用既有 `clients/full_v1/thread-workbench.html/.mjs`、`application.mjs`、`interaction.mjs`、`forms.mjs`
+與預設同源 HTTP client，不新增平行入口，也不引入未合併鄰近任務的視圖（`merchant`、`operations`、
+`onboarding`）。
+
+### 1. 受管選店與請求快照（`GET`/`POST /v1/context`）
+
+- `services/application/store_selection.py` 定義 `StoreDirectory` / `StoreSelection`：登入後回傳
+  `tenant_id`、`subject_kind`、`actor_id`、`capabilities`、`available_views`（目前只含既有視圖
+  `support`、`onboarding`、`metrics` 或空陣列），並於啟用受管選店目錄時額外回傳 `store_label`、
+  `login_ref`、`store_snapshot`（64 字元 hex）與 `store_choices[{label, tenant_id, selection_id}]`。
+- `POST /v1/context` 僅接受 `{selection_id}` 且須攜帶 `X-Store-Snapshot`；切店成功後重綁同一登入的
+  `actor_id` 與 `login_ref`，更新 `store_snapshot` 與新授權，並回到新店總覽清空舊店資料與導覽歷史。
+- `clients/full_v1/application.mjs` 對後續所有讀寫均附加發起當下的 `X-Store-Snapshot`，並設 `15s`
+  逾時；`POST` 回應遺失僅做一次 `GET /v1/context` 查核，不自動重送。換人、換登入、快照未變、
+  `401`（清除草稿並回 `EXPIRED`）或 `403`／權限不足（清除草稿並回 `DENIED`）一律中止恢復舊頁。
+
+### 2. 工作搜尋、清單與服務改版交代
+
+- `GET /v1/workbench/home` 對具 `workbench:write` 的商家員工額外回傳 `available_cases`（僅限本店、
+  開放中且授權該員工作業的案件）。
+- `GET /v1/search` 支援 `q`、`status`、`work_type`、`date`（UTC 日期）、`channel`、`order_ref`（完整
+  相符），拒絕未知或重複 query 鍵。`PARTNER` 維持唯讀精簡摘要投影，不能使用商家搜尋條件。
+- `POST /v1/workbench/works` 透過 `WorkbenchService.propose_service_revision` 在鎖定授權、`proposal_fence`
+  與開放 `case_record` 後重驗員工身分、時區與資料庫時間 `due_at > clock_timestamp()`。
+- 前端表單區分選填「交代原文」（`#proposal-intent`，只留該分頁記憶體草稿，絕不送出、寫入工作或
+  用作發布內容）與正式「發布原文」（`#proposal-merchant`）；換案、案件失效、撤權、登出或建立成功
+  立即清除草稿。建立回覆中斷時僅停留在查核狀態，重讀清單確認，不得自動重送。
+
+### 3. 補件、改版決定、渠道排程與停止工作
+
+- 補件缺口（`rights_confirmed` / `asset_ref` / `asset_waived`）由既有 `WorkbenchService`（PR #561
+  基線已併入 `origin/dev`）逐資產驗證，拒絕字串 `"false"` 或空白素材進入 `WAITING_DECISION`。
+- `request-decision`、`stop`、`schedule`、`submit` 均要求 `workbench:read`；服務改版決定採
+  `request_decision_with_nonce(..., actor=..., binding=...)` 重新核對，核准／拒絕強制綁定發放者與
+  單次 nonce。
+- 排程控制（`ACTIVE`／`PAUSED`／`STOPPED`／`REPORT_MANUAL`）與停止工作（`stop_work(..., actor=...)`）
+  皆投影自既有 `services/publication/schedule.py`，不更動 `services/publication/*`（週期與發布端
+  後端由 `FV1-UI-WORKSPACE-DEV-2` PR #568 負責）。`CHANNEL_PUBLICATION_MANUAL_REPORT` 不計入
+  `completion_evidence`。
+- 工作詳情對 `schedule.rule`（核准週期、來源版本、店家時區、下次動作、最近結果）與 `schedule.manual`
+  （人工處理回報，仍待獨立查回）唯讀／受控呈現；`REPORT_MANUAL` 須填寫非網址證據識別與
+  `if_match_version`。
+
+### 4. 個人工作通知註記（`GET`/`POST /v1/works/{id}/notifications`）
+
+- `services/application/workspace.py` 為每則通知投影目前員工獨立的 `attention`（`version`、`state`:
+  `UNREAD`／`READ`／`SNOOZED`、`until`、`available_actions`）。
+- 僅具寫入權限的員工可透過 `mark-read` 或 `snooze`（僅限非必要、尚未派送且具未來 `due_at` 的排程
+  通知）註記本人狀態；`if_match_version` 不符回傳 `409 VERSION_CONFLICT`。
+- 個人已讀／暫緩與收件人回執、派送狀態及工作完成條件完全分離。從通知深連結回到原工作一律重驗
+  來源、時效與目前權限。
+
+### 5. 語音轉接失敗跟催（`VOICE_TRANSFER_FOLLOWUP`）
+
+- `services/application/journey.py` 透過既有 `voice_repository.get_transfer_followup` 投影
+  `transfer_followup`（`_responsible_kind`、`_followup_action`、`_transfer_followup`）。
+- 前端僅在轉接的本地操作鍵（`localAttempt`）與 `receipt.attempt_id` 相符且該通話確實未接通時，
+  提供唯讀入口進入原案工作詳情；跨店、換通話、換案、過期或無效 `next_action` 一律拒顯並要求
+  重核，不提供外呼或代發按鈕。
+
+### 6. 後續功能接入點（單一工作台）
+
+- 新增店家視圖時，只需在 `services/application/store.py:available_views` 開放該視圖鍵，並於
+  `clients/full_v1/thread-workbench.mjs` 掛載對應路由與渲染函式，沿用同一個 `Interaction`、
+  `application.mjs` 與 `X-Store-Snapshot` 綁定，不另開 HTML 入口或重複決定元件。

@@ -1,68 +1,434 @@
 import assert from 'node:assert/strict';
 import { createInterface } from 'node:readline';
 import { application } from '../../clients/full_v1/application.mjs';
-import { Interaction } from '../../clients/full_v1/interaction.mjs';
+import { mount } from '../../clients/full_v1/thread-workbench.mjs';
+import { environment, fillProposal } from './workbench_dom.mjs';
 
 const lines = createInterface({ input: process.stdin });
 const iterator = lines[Symbol.asyncIterator]();
 const receive = async () => JSON.parse((await iterator.next()).value);
-const proposal = await receive();
+const localDue = '2099-01-01T12:00';
 const sent = [];
-const api = token => application(async (path, options) => {
+const session = token => async (path, options) => {
   sent.push({ path, ...options });
   console.log(JSON.stringify([token, path, options]));
   const [status, data] = await receive();
   return { status, ok: status < 400, json: async () => data };
-});
+};
 
-try {
-  const ui = new Interaction();
-  await ui.connect(api('merchant'), 'staff');
-  await ui.open({ group: 'home' });
+async function exerciseStoreSwitch({ mode, caseId }) {
+  const x = environment();
+  const { ui } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  const before = ui.state.context;
+  assert.match(html(), /海行旅行社/);
+  assert.doesNotMatch(html(), /switch-tenant-input|他組織門市/);
+  await x.click('open-works');
+  await x.click('open-proposal');
+  x.input('proposal-case', caseId);
+  x.input('proposal-merchant', '海行限定的原始需求');
+  await x.click('back');
+  await x.click('back');
+  assert.equal(ui.state.route.group, 'workspace');
+
+  async function choose(label) {
+    const { store_choices: [choice], store_snapshot } = ui.state.context;
+    assert.equal(choice.label, label);
+    assert.ok(html().includes(`value="${choice.selection_id}">${label}</option>`));
+    x.input('store-choice', choice.selection_id);
+    const offset = sent.length;
+    const request = x.click('switch-store');
+    assert.match(html(), /切換中/);
+    assert.doesNotMatch(html(), /海行旅行社|山海旅宿|switch-store|open-thread/);
+    await request;
+    const first = sent[offset];
+    assert.deepEqual([first.path, first.method, JSON.parse(first.body), first.headers['X-Store-Snapshot']],
+      ['/v1/context', 'POST', { selection_id: choice.selection_id }, store_snapshot]);
+  }
+
+  await choose('山海旅宿');
+  if (mode === 'revoked') {
+    assert.equal(ui.state.phase, 'DENIED');
+    assert.match(html(), /重新登入/);
+    assert.doesNotMatch(html(), /海行|山海|switch-store/);
+    return;
+  }
+  if (mode === 'expired') {
+    assert.match(html(), /切店失敗/);
+    assert.equal(ui.state.context.store_snapshot, before.store_snapshot);
+    assert.notEqual(ui.state.context.store_choices[0].selection_id, before.store_choices[0].selection_id);
+    await choose('山海旅宿');
+  }
+  assert.equal(ui.state.route.group, 'home');
+  assert.match(html(), /山海工作/);
+  assert.doesNotMatch(html(), /海行工作|海行限定|open-proposal|open-settings|open-onboarding/);
+  assert.equal(sent.at(-1).headers['X-Store-Snapshot'], ui.state.context.store_snapshot);
+  assert.throws(() => ui.back());
+  await choose('海行旅行社');
+  assert.match(html(), /海行工作/);
+  assert.doesNotMatch(html(), /山海工作/);
+  assert.notEqual(ui.state.context.store_snapshot, before.store_snapshot);
+  await x.click('open-proposal');
+  assert.equal(x.e('proposal-merchant').value, '海行限定的原始需求');
+}
+
+async function exerciseSearch({ work }) {
+  const x = environment();
+  const { ui } = mount(x.doc, session('reader'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.e('login-owner').value = 'staff';
+  await x.click('login');
+  await x.click('open-works');
+  assert.ok(html().includes('搜尋工作目標') && !html().includes('private'));
+  x.e('work-status').value = 'WAITING_INPUT';
+  x.e('work-type').value = 'BOOKING';
+  x.e('work-date').value = '2026-12-31';
+  x.e('work-channel').value = 'WEB';
+  x.e('work-order-ref').value = 'Brief-1';
+  await x.click('search-works');
+  assert.equal(sent.at(-1).path,
+    '/v1/search?status=WAITING_INPUT&work_type=BOOKING&date=2026-12-31&channel=WEB&order_ref=Brief-1');
+  assert.deepEqual(ui.state.data.items.map(row => row.work_id), [work]);
+  assert.ok(html().includes('更新於') && html().includes('符合工作狀態') && html().includes('下午茶席'));
+  x.e('work-order-ref').value = 'Brief';
+  await x.click('search-works');
+  assert.ok(html().includes('沒有符合的工作') && !html().includes('下午茶席'));
+  await x.click('back');
+  assert.equal(ui.state.route.query.order_ref, 'Brief-1');
+  assert.ok(x.e('search-works-btn').focused && html().includes('value="Brief-1"'));
+}
+
+async function exerciseAttention({ work, nid, mode }) {
+  const x = environment();
+  const { ui, render } = mount(x.doc, session(mode === 'read-only' ? 'reader' : 'merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.e('login-owner').value = 'staff';
+  await x.click('login');
+  await ui.open({ group: 'notifications', id: work });
+  render();
+  assert.equal(ui.state.data.work_id, work);
+  assert.ok(html().includes('本人未讀 1 則') && html().includes('收件人回執　未讀'));
+  if (mode === 'read-only') {
+    assert.ok(!html().includes('data-act="snooze"') && !html().includes('data-act="mark-read"'));
+    await assert.rejects(ui.submit(ui.state.token, 'mark-read', { notification_id: nid,
+      if_match_version: ui.state.data.items[0].attention.version }), { code: 'STALE_FORM' });
+    return;
+  }
+  assert.ok(html().includes('data-act="snooze"') && html().includes('data-act="mark-read"'));
+  await Promise.all([x.click('snooze', nid), x.click('snooze', nid)]);
+  if (mode === 'revoked') {
+    assert.equal(ui.state.phase, 'DENIED');
+    assert.ok(!html().includes('本人未讀') && !html().includes('data-act="mark-read"'));
+    return;
+  }
+  if (mode === 'stale' || mode === 'updated') {
+    if (mode === 'stale') {
+      assert.equal(ui.state.phase, 'ERROR');
+      await x.click('recheck');
+    }
+    assert.ok(html().includes('本人未讀 1 則') && html().includes('已受理，尚未確認送達'));
+    assert.ok(!html().includes('重試原註記') && !html().includes('data-act="snooze"'));
+    return;
+  }
+  if (mode === 'unaccepted') {
+    assert.ok(html().includes('重試原註記') && !html().includes('data-act="mark-read"'));
+    await x.click('resend-attention');
+  }
+  assert.ok(html().includes('本人暫緩至') && html().includes('本人未讀 0 則'));
+  assert.ok(!html().includes('重試原註記') && !html().includes('data-act="snooze"'));
+  await x.click('mark-read', nid);
+  assert.ok(html().includes('本人已讀') && html().includes('收件人回執　未讀'));
+  assert.ok(!html().includes('data-act="mark-read"') && html().includes('已排定派送'));
+  assert.equal(ui.state.data.items[0].attention.state, 'READ');
+}
+
+async function exerciseWorkbench({ proposal, readbacks }) {
+  proposal.due_at = new Date(localDue).toISOString();
+  const x = environment();
+  const { ui, render } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.e('login-owner').value = 'staff';
+  await x.click('login');
+  await x.click('open-works');
+  await assert.rejects(ui.submit(ui.state.token, 'schedule', { rule: '每週' }), { code: 'STALE_FORM' });
+  await x.click('open-proposal');
   assert.equal(ui.state.phase, 'EMPTY');
+  const [available] = ui.state.data.available_cases;
+  assert.equal(available.case_id, proposal.case_id);
+  assert.ok(html().includes(available.label) && html().includes(available.case_id));
   for (const fields of [{ capacity: 9 }, { content: '改寫' }, { channels: ['WEB', 'WEB'] },
     { price: { ...proposal.fields.price, amount_minor_units: 1.5 } }]) {
     await assert.rejects(ui.submit(ui.state.token, 'propose', {
       ...proposal, fields: { ...proposal.fields, ...fields },
     }));
   }
-  assert.equal(sent.length, 2);
-  await ui.submit(ui.state.token, 'propose', proposal);
-  assert.equal(ui.state.receipt.status, 'WAITING_INPUT');
-  const id = ui.state.receipt.id;
-  for (const route of [{ group: 'works' }, { group: 'search', query: { q: '茶席' } }]) {
-    await ui.open(route);
-    assert.equal(ui.state.data.items[0].work_id, id);
-  }
-  await ui.open({ group: 'link', id, query: { source: 'notification' } });
-  assert.equal(ui.state.data.work.status, 'WAITING_INPUT');
-  await ui.open({ group: 'work', id });
+  await assert.rejects(ui.submit(ui.state.token, 'propose', { ...proposal, case_id: 'other' }), { code: 'case_id' });
+  await assert.rejects(ui.submit(ui.state.token, 'propose', { ...proposal, due_at: '2000-01-01T00:00:00Z' }), { code: 'due_at' });
+  assert.equal(sent.length, 3);
+  const privateGoal = '只改官網的集合說明，請保留其他渠道的接送差異。';
+  x.input('proposal-intent', privateGoal);
+  assert.equal(x.e('proposal-merchant').value, '');
+  assert.match(x.e('proposal-next').textContent, /發布內容.*金額/);
+  assert.equal(sent.length, 3);
+  fillProposal(x, { ...proposal, case_id: available.case_id }, localDue);
+  assert.equal(x.e('proposal-intent').value, privateGoal);
+  assert.ok(x.e('proposal-scope').textContent.includes(available.case_id));
+  assert.ok(x.e('proposal-scope').textContent.includes(proposal.fields.name));
+  await Promise.all([x.click('propose'), x.click('propose')]);
+  const created = sent.at(-2);
+  assert.equal(sent.filter(r => r.path === '/v1/workbench/works').length, 1);
+  assert.deepEqual(JSON.parse(created.body), proposal);
+  assert.ok(!JSON.stringify(sent).includes(privateGoal) && !JSON.stringify(ui.state).includes(privateGoal));
+  assert.ok(created.headers['Idempotency-Key']);
+  const id = ui.state.data.work_id;
+  assert.equal(sent.at(-1).path, '/v1/workbench/works/' + id + '/status');
+  assert.equal(ui.state.data.status, 'WAITING_INPUT');
+  assert.equal(ui.state.data.case_id, available.case_id);
+  assert.equal(Date.parse(ui.state.data.waiting_input.due_at), Date.parse(proposal.due_at));
+  assert.ok(html().includes('補齊發布素材') && !html().includes('data-act="propose"'));
+  await x.click('back');
+  assert.equal(ui.state.data.items[0].work_id, id);
+  assert.ok(x.e('open-proposal-btn').focused);
+  await ui.open({ group: 'workspace' });
+  render();
+  await x.click('open-works');
+  assert.equal(ui.state.data.items[0].work_id, id);
+  assert.ok(html().includes(proposal.fields.name));
+  x.e('work-query').value = '茶席';
+  await x.click('search-works');
+  assert.equal(ui.state.data.items[0].work_id, id);
+  assert.equal(sent.at(-1).path, '/v1/search?q=' + encodeURIComponent('茶席'));
+  await x.click('open-work', id);
+  await x.click('open-notifications');
+  assert.equal(sent.at(-1).path, '/v1/works/' + id + '/notifications');
+  assert.ok(html().includes('已受理，尚未確認送達') && html().includes('未讀'));
+  await x.click('open-notified-work', 'n1');
+  assert.equal(sent.at(-1).path, '/v1/links/work/' + id + '?source=notification');
+  assert.equal(ui.state.route.group, 'work');
+  assert.equal(ui.state.data.work_id, id);
+  assert.equal(ui.state.data.status, 'WAITING_INPUT');
+  assert.ok(html().includes('補齊發布素材'));
+  await x.click('recheck');
+  assert.equal(sent.at(-1).path, '/v1/workbench/works/' + id + '/status');
+  await x.click('back');
+  assert.ok(x.e('open-notified-work-n1').focused && html().includes('未讀'));
+  await x.click('back');
+  assert.ok(x.e('open-notifications-btn').focused);
+  assert.equal(ui.state.data.work_id, id);
   await assert.rejects(ui.submit(ui.state.token, 'input', { asset_waived: true, asset_ref: 'a' }));
-  await ui.submit(ui.state.token, 'input', { asset_ref: 'tea', rights_confirmed: true });
-  await ui.refresh();
+  assert.ok(!html().includes('data-act="request-decision"'));
+  x.e('work-asset-ref').value = 'tea';
+  x.e('work-rights-confirmed').checked = true;
+  await x.click('input');
+  assert.deepEqual(JSON.parse(sent.at(-2).body), { asset_ref: 'tea', rights_confirmed: true });
   assert.deepEqual(ui.state.data.waiting_input.missing_fields, []);
-  await ui.submit(ui.state.token, 'request-decision', { expires_at: '2099-01-01T00:00:00Z' });
+  x.e('work-expires-at').value = '2099-01-01T12:00';
+  await x.click('request-decision');
   const { data, token } = ui.state;
   assert.equal(data.evidence_summary, proposal.merchant_text);
   assert.match(data.reason, /午後茶席/);
   assert.deepEqual(data.options.map(o => o.option_id), ['approve', 'defer']);
+  for (const value of [data.reason, data.evidence_summary, '68000 TWD', 'tea', data.payload_hash, data.options[1].description]) {
+    assert.ok(html().includes(value), value);
+  }
+  assert.ok(!html().includes(' checked'));
   await assert.rejects(ui.submit(token, 'submit', { selected_option_id: 'fake' }));
-  await ui.submit(token, 'submit', { selected_option_id: 'approve', if_match_revision: 99 });
-  assert.deepEqual(JSON.parse(sent.at(-1).body), { selected_option_id: 'approve',
+  const visible = html() + JSON.stringify(ui.state);
+  // 第二個畫面讀取相同工作，只有權威摘要。商家必須主動重新核對原決定才能提交。
+  const other = environment();
+  const second = mount(other.doc, session('merchant'));
+  other.e('login-owner').value = 'staff';
+  await other.click('login');
+  await other.click('open-works');
+  await other.click('open-work', id);
+  assert.equal(second.ui.state.data.decision_card.decision_id, data.id);
+  const summary = other.e('threadApp').innerHTML;
+  assert.ok(summary.includes('唯讀') && summary.includes(proposal.merchant_text));
+  assert.ok(!/data-act="(submit|choose|input)"/.test(summary) && summary.includes('重新核對這一版'));
+  assert.equal(sent.filter(r => r.path.endsWith('/request-decision')).length, 1);
+  await Promise.all([other.click('request-decision'), other.click('request-decision')]);
+  assert.equal(sent.filter(r => r.path.endsWith('/request-decision')).length, 2);
+  assert.deepEqual(JSON.parse(sent.at(-1).body), { expires_at: data.expires_at, decision_id: data.id,
     if_match_revision: data.revision, if_match_payload_hash: data.payload_hash });
-  assert.ok(sent.at(-1).headers['X-Approval-Nonce']);
-  assert.ok(sent.at(-1).headers['Idempotency-Key']);
-  assert.equal(ui.state.receipt.status, 'RUNNING');
+  assert.equal(second.ui.state.data.id, data.id);
+  assert.equal(second.ui.state.data.payload_hash, data.payload_hash);
+  assert.ok(!other.e('threadApp').innerHTML.includes(' checked'));
+  const reviewed = JSON.stringify(second.ui.state);
+  other.e('decision-option-0').checked = true;
+  await Promise.all([other.click('submit'), other.click('submit')]);
+  const submission = sent.at(-2);
+  assert.equal(sent.filter(r => r.path.endsWith('/submit')).length, 1);
+  assert.equal(submission.path, '/v1/workbench/decisions/' + data.id + '/submit');
+  assert.deepEqual(JSON.parse(submission.body), { selected_option_id: 'approve',
+    if_match_revision: data.revision, if_match_payload_hash: data.payload_hash });
+  assert.ok(submission.headers['X-Approval-Nonce']);
+  assert.ok(!(visible + summary + reviewed + JSON.stringify(second.ui.state)).includes(submission.headers['X-Approval-Nonce']));
+  assert.ok(submission.headers['Idempotency-Key']);
+  assert.equal(sent.at(-1).path, '/v1/workbench/works/' + id + '/status');
+  assert.equal(second.ui.state.data.status, 'RUNNING');
   await ui.refresh();
+  render();
   assert.equal(ui.state.data.status, 'RUNNING');
-  await ui.connect(api('partner'), 'channel');
+  assert.ok(html().includes('執行中') && !html().includes('data-act="submit"'));
+  await x.click('back');
+  assert.equal(ui.state.route.query.q, '茶席');
+  assert.ok(x.e('open-work-' + id).focused);
+  await ui.connect(application(session('partner')), 'channel');
   await ui.open({ group: 'partner', query: { q: '茶席' } });
   assert.equal(ui.state.data.items[0].work_id, id);
-  await ui.connect(api('traveler'), 'guest');
+  await ui.connect(application(session('traveler')), 'guest');
   await ui.open({ group: 'travelerWork', id });
   assert.deepEqual(ui.state.data, { customer_message: '正在向供應商確認', order_ref: 'booking-1', status: 'WAITING_EXTERNAL' });
   await ui.open({ group: 'work', id });
   assert.equal(ui.state.phase, 'DENIED');
+
+  // 保留原本的版本核對案例。提交內容不能改寫權威版本，另一選項不建立發布任務。
+  await ui.connect(application(session('merchant')), 'staff');
+  await ui.open({ group: 'home' });
+  await ui.submit(ui.state.token, 'propose', proposal);
+  const next = ui.state.receipt.id;
+  await ui.open({ group: 'work', id: next });
+  await ui.submit(ui.state.token, 'input', { asset_ref: 'second', rights_confirmed: false });
+  await ui.refresh();
+  assert.equal(ui.state.data.waiting_input.asset_ref, 'second');
+  assert.deepEqual(ui.state.data.waiting_input.missing_fields, ['rights_confirmed']);
+  await ui.submit(ui.state.token, 'input', { asset_ref: 'second', rights_confirmed: true });
+  await ui.refresh();
+  await ui.submit(ui.state.token, 'request-decision', { expires_at: '2099-01-01T00:00:00Z' });
+  const deferred = ui.state.data;
+  await ui.submit(ui.state.token, 'submit', { selected_option_id: 'defer', if_match_revision: 99 });
+  assert.deepEqual(JSON.parse(sent.at(-1).body), { selected_option_id: 'defer',
+    if_match_revision: deferred.revision, if_match_payload_hash: deferred.payload_hash });
+  assert.equal(ui.state.receipt.status, 'CANCELLED');
+  await ui.refresh();
+  assert.deepEqual(ui.state.data.channels, {});
+
+  // WSGI 已接受，只有給畫面的回覆中斷。清單能查核原件，不能以相同名稱推測這次結果。
+  let lost;
+  const fetch = session('merchant');
+  const late = environment();
+  const recovery = mount(late.doc, async (path, options) => {
+    const response = await fetch(path, options);
+    if (path !== '/v1/workbench/works') return response;
+    if (response.status === 201) lost = (await response.json()).id;
+    throw new Error('回覆中斷');
+  });
+  late.input('login-owner', 'staff');
+  await late.click('login');
+  await late.click('open-works');
+  await late.click('open-proposal');
+  fillProposal(late, proposal, localDue);
+  await late.click('propose');
+  assert.ok(lost && lost !== id && lost !== next);
+  assert.equal(recovery.ui.state.phase, 'CHECK_ORIGINAL');
+  await late.click('recheck');
+  assert.equal(sent.at(-1).path, '/v1/workbench/home');
+  assert.ok(recovery.ui.state.pending.unknown && !late.e('threadApp').innerHTML.includes('data-act="propose"'));
+  await late.click('open-work', lost);
+  assert.equal(recovery.ui.state.data.work_id, lost);
+  assert.equal(recovery.ui.state.data.status, 'WAITING_INPUT');
+  assert.equal(sent.filter(r => r.path === '/v1/workbench/works').length, 3);
+  // 原交代人停止未送出的工作。查回同一筆，未建立發布分項。
+  late.input('stop-reason', '暫不提供下午茶服務');
+  await late.click('stop');
+  assert.equal(sent.at(-2).path, '/v1/workbench/works/' + lost + '/stop');
+  assert.deepEqual(JSON.parse(sent.at(-2).body), { reason: '暫不提供下午茶服務' });
+  assert.equal(sent.at(-1).path, '/v1/workbench/works/' + lost + '/status');
+  assert.equal(recovery.ui.state.data.status, 'CANCELLED');
+  assert.equal(recovery.ui.state.data.stop_requested, true);
+  assert.deepEqual(recovery.ui.state.data.reconcile, []);
+  assert.deepEqual(recovery.ui.state.data.publication_tasks, []);
+  assert.doesNotMatch(late.e('threadApp').innerHTML, /data-act="(stop|input)"/);
+
+  // 同一條正式 WSGI 路由在隔離的排程情境依角色重查。第一次回覆遺失，不能多送一筆。
+  const manager = environment();
+  const management = session('manager');
+  let lostPause = false;
+  const managed = mount(manager.doc, async (path, options) => {
+    const result = await management(path, options);
+    if (!lostPause && path.endsWith('/schedule') && result.ok) {
+      lostPause = true;
+      throw new Error('回覆遺失');
+    }
+    return result;
+  });
+  manager.input('login-owner', 'manager');
+  await manager.click('login');
+  await manager.click('open-works');
+  const activeWork = managed.ui.state.data.items[0].work_id;
+  await manager.click('open-work', activeWork);
+  const activePath = '/v1/workbench/works/' + activeWork;
+  const [task] = managed.ui.state.data.publication_tasks;
+  assert.ok(task.schedule.reconcile && task.schedule.control === 'ACTIVE');
+  for (const command of ['PAUSED', 'ACTIVE', 'STOPPED']) {
+    const { control, sequence } = managed.ui.state.data.publication_tasks[0].schedule;
+    manager.input('schedule-command-' + task.task_id, command);
+    await manager.click('schedule', task.task_id);
+    assert.equal(sent.at(-2).path, activePath + '/schedule');
+    assert.deepEqual(JSON.parse(sent.at(-2).body), { command, task_id: task.task_id,
+      expected_control: control, expected_sequence: sequence });
+    assert.equal(sent.at(-1).path, activePath + '/status');
+    const readback = managed.ui.state.data.publication_tasks[0].schedule;
+    assert.equal(readback.control, command);
+    assert.ok(readback.sequence > sequence && !managed.ui.state.pending);
+  }
+  assert.ok(lostPause && !manager.e('threadApp').innerHTML.includes('data-act="schedule"'));
+  manager.input('stop-reason', '停止後續觸發');
+  await manager.click('stop');
+  assert.equal(managed.ui.state.data.status, 'WAITING_EXTERNAL');
+  assert.equal(managed.ui.state.data.stop_requested, true);
+  assert.deepEqual(managed.ui.state.data.reconcile, [task.task_id]);
+  assert.ok(manager.e('threadApp').innerHTML.includes('已送出，仍須查核'));
+  assert.equal(sent.filter(r => r.path === activePath + '/schedule').length, 3);
+  assert.equal(sent.filter(r => r.path === activePath + '/stop').length, 1);
+  await managed.ui.open({ group: 'link', id: activeWork,
+    query: { source: 'notification', expires_at: '2026-01-01T00:00:00Z' } });
+  managed.render();
+  assert.equal(managed.ui.state.phase, 'EXPIRED');
+  assert.equal(managed.ui.state.data, undefined);
+  assert.ok(!manager.e('threadApp').innerHTML.includes(activeWork));
+
+  // 重播測試驅動端已取回的三組正式 WSGI 回應。只允許讀取各時點同一工作的資料。
+  const audit = environment();
+  let step = 0;
+  const view = mount(audit.doc, async (path, options) => {
+    assert.equal(options.method, 'GET');
+    assert.ok(Object.hasOwn(readbacks[step], path));
+    return { ok: true, status: 200, json: async () => readbacks[step][path] };
+  });
+  audit.input('login-owner', 'staff');
+  await audit.click('login');
+  await audit.click('open-works');
+  const inspected = view.ui.state.data.items[0].work_id;
+  const detail = () => audit.e('threadApp').innerHTML;
+  assert.match(detail(), /渠道 0\/2 已核對生效/);
+  await audit.click('open-work', inspected);
+  assert.ok(detail().includes('外部結果未知') && detail().includes('已受理，等待外部處理'));
+  assert.doesNotMatch(detail(), /查核證據|完成時間/);
+  step++;
+  await audit.click('recheck');
+  assert.match(detail(), /渠道 1\/2 已核對生效/);
+  const evidence = view.ui.state.data.completion_evidence[0];
+  assert.ok(detail().includes(evidence.id) && detail().includes(evidence.verified_at));
+  assert.ok(detail().includes('查回') && detail().includes('外部結果未知'));
+  assert.doesNotMatch(detail(), /已列入完成紀錄|完成時間/);
+  step++;
+  await audit.click('recheck');
+  assert.equal(view.ui.state.data.work_id, inspected);
+  assert.match(detail(), /渠道 2\/2 已核對生效/);
+  assert.equal(detail().match(/已列入完成紀錄/g).length, 2);
+  assert.ok(detail().includes(evidence.id) && detail().includes(view.ui.state.data.completion_record.completed_at));
+  assert.doesNotMatch(detail(), /外部結果未知|request_hash|ota-pub-|mock-ota-account/);
+}
+
+try {
+  const initial = await receive();
+  if (initial.scenario === 'store-switch') await exerciseStoreSwitch(initial);
+  else if (initial.scenario === 'search') await exerciseSearch(initial);
+  else if (initial.scenario === 'attention') await exerciseAttention(initial);
+  else await exerciseWorkbench({ proposal: initial, readbacks: await receive() });
 } finally {
   lines.close();
   process.stdin.destroy();

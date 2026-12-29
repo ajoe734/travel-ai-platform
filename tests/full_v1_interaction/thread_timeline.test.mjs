@@ -876,7 +876,7 @@ test('claim 送出中被撤權，直接進入 DENIED，不停留在 Thread 的 p
 
 test('商家切店時，正在查看的 Thread 不得保留，須回到新店總覽且不沿用舊店資料', async () => {
   const fixture = timelineFixture();
-  const shopB = { tenant_id: 'B', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
+  const shopB = { ...merchantWrite, tenant_id: 'B' };
   const ui = new Interaction();
   await ui.connect(client({ '/v1/threads/t1/timeline': () => response(fixture) }), 'staff');
   await ui.open({ group: 'thread', id: 't1' });

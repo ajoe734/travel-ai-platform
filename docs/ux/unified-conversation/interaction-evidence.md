@@ -219,3 +219,70 @@ jsdom／playwright 等），且本次 dispatch 的 VM 限制明示不得啟動�
 後續註記（2026-12-25）：上段是第三輪當時的狀態。`VOICE-E2E-TRAVEL-01-DEV-52` 已依 OSS-02 加入只作測試用的
 Playwright，並在 GitHub 主機完成 Chromium 模擬，`VOICE-E2E-TRAVEL-01-DEV-60` 再加入 Firefox 與 WebKit，
 見[驗證紀錄](../../verification/workbench-browser/README.md)。實機部分沒有改變，仍為 `NOT RUN`。
+
+## 第四輪：FV1-UI-WORKSPACE（單一工作台整合，2026-12-27）
+
+基線：`origin/dev` `7c4303f9`（已含 `FV1-APP-SINGLE-ENTRY` PR #572 `f1ac4169` 與 `FV1-UI-WORKSPACE-DEV`
+PR #561 `4b47701e`）。本輪將 `80612611..d2a406af` 中屬於 `FV1-UI-WORKSPACE` 的尚缺差異整合至單一
+`thread-workbench.html/.mjs`、`application.mjs`、`interaction.mjs`、`forms.mjs` 與後端服務，不納入
+未合併鄰近任務（`merchant`、`operations`、`onboarding`）或 `services/publication/*`（由 PR #568
+負責）。
+
+### 涵蓋範圍對照（UI／J／V1-AT）
+
+| 編號 | 正式路徑與入口 | 驗證方式（本機模擬 vs 雲端 CI） |
+| --- | --- | --- |
+| UI-01 / UI-03 | `clients/full_v1/thread-workbench.html`、`thread-workbench.mjs`（`renderHome`、`renderStoreSwitch`、`renderWorks`、`searchFilters`）＋ `GET`/`POST /v1/context`、`GET /v1/workbench/home`、`GET /v1/search` | 本機：`interaction.test.mjs`（55）、`workbench_decisions.test.mjs`（52）、`test_client.py` 語法；雲端 CI：隔離 PG（`test_store_selection.py`、`test_workspace.py`、`test_client.py`）與 Playwright（`workbench.spec.mjs` 320/390/1280 選店重排） |
+| UI-10 / UI-12 / J-11 | 服務改版交代（`#proposal-intent` 私有草稿與 `#proposal-merchant` 發布原文）、分次補件、換素材、免素材、重開核對、`request-decision` 重驗 nonce、沿用 DEV-71 決定卡與 `3c538a64` 渠道暫停 `#decisions-paused` 橫幅 | 本機：`tests/workbench_service_test.py`（含 `RightsConfirmationIsPerAsset` PR #561 基線 5/5）、`tests/full_v1_application_views/`、`decision-content.test.mjs`（6/6）、`workbench_decisions.test.mjs`；雲端 CI：`test_application_postgres.py`、`api.spec.mjs` `reviewProposalDraft`（鍵盤與窄屏觸控） |
+| UI-11 / J-15 / J-16 | 工作詳情（`renderWork`、`renderProgress`、`renderSchedule`、`renderPeriod`、`renderManual`、`stop`、`schedule`、`REPORT_MANUAL`）與 `GET`/`POST /v1/works/{id}/notifications`（個人 `mark-read`／`snooze` 與收件人回執／完成證據分離） | 本機：`workbench_decisions.test.mjs`、`interaction.test.mjs`；雲端 CI：`test_workspace.py`、`test_notification_center_reconnect.py`、`test_client.py` |
+| UI-23 / J-04 | 語音轉接失敗後以本地操作鍵（`localAttempt`）回到原案唯讀跟催（`VOICE_TRANSFER_FOLLOWUP`，`renderTransferFollowup`），拒顯跨店／換通話／換案／過期／無效動作 | 本機：`workbench_decisions.test.mjs`、`thread_workbench_dom.test.mjs`（89）、`thread_timeline.test.mjs`（31）；雲端 CI：`test_thread_http.py`、`test_workspace.py` |
+| V1-AT-047 / 048 / 060 | 桌面與窄屏（320/390/1280）鍵盤焦點返回（`focusAfterRender`）、切店／登出／401／403 草稿清空、無水平捲動與重排 | 本機：Node DOM-stub 斷言；雲端 CI：Playwright `workbench.spec.mjs`（`switchStoreReflowed`）與 `api.spec.mjs`（`FLOW-01`、`TOUCH-ENV`） |
+
+### 刪改清單與舊新差異（AI_COLLABORATION_GUIDE §0.7）
+
+- **移除／替代**：
+  - `clients/full_v1/thread-workbench.mjs`：移除自由輸入租戶 ID 切店表單（改由受管 `store_choices` 選單或外部已切店核對）、移除舊的 `transferReceiptKey()`（改由包含 `actor_id`、`login_ref`、`store_snapshot` 的 `resourceIdentity()`）、移除重複的未授權商家按鈕顯示。
+  - `clients/full_v1/interaction.mjs`：`#fail()` 在 `401`／`SESSION_INVALID` 時改走 `#endSession('EXPIRED')` 徹底清空草稿與重試記憶（修復原本僅 `#reset` 未清草稿的缺口）；切店／補讀換人或快照不符一律撤回並清資料。
+  - `tests/full_v1_interaction/workbench_decisions.test.mjs`：移除檔內重複的 `environment()` 替身，改共用 `tests/full_v1_interaction/workbench_dom.mjs`；保留 `thread_workbench_dom.test.mjs`（89）與 `thread_timeline.test.mjs`（31）不變動測試數以滿足固定版回歸核對。
+  - `tests/full_v1_application_views/test_work_view_consistency.py`：移除 `warnings.warn`，補上共用摘要／決定卡／`asset_ref` 與無關決定不投影斷言。
+- **既有缺陷核對**：
+  - `df2f5424`／`bb4b7506`（字串 `"false"` 或空白素材不可進入 `WAITING_DECISION`）：已由 PR #561（`4b47701e`）併入 `origin/dev`，本機重驗 `RightsConfirmationIsPerAsset` 5/5 通過，未重套。
+  - `3c538a64`（渠道暫停只影響該筆決定）：後端已隨 `FV1-APP-SINGLE-ENTRY` 併入；本輪補齊 UI `#decisions-paused` 橫幅（引導渠道恢復後重新整理，不誤導重新報價或重新試算）與 DOM 案例。
+  - `aaa084a6`（`publication` 週期與排程後端）：已由 `FV1-UI-WORKSPACE-DEV-2` PR #592（`5d14764d`）併入 `origin/dev`；本輪未修改任何 `services/publication/*`、`specs/full_v1/publication/*` 或 `tests/*/publication/*` 檔案。
+
+### 驗證結果分層（待 PR 雲端 CI 回填正式 SHA 與 run URL）
+
+- **已執行（本機離線 VM，`/tmp/venv/bin/python` 含 `pytest` 與 `psycopg`，無 PostgreSQL 服務、無 Playwright／Docker）**：
+  - `node --test` 五套：233 pass / 0 fail（`interaction` 55、`thread_timeline` 31、`thread_workbench_dom` 89、`workbench_decisions` 52、`decision-content` 6）。
+  - `PYTHONPATH=. pytest -q tests/workbench_service_test.py tests/full_v1_application_views/`：68 pass。
+  - `PYTHONPATH=. pytest -q tests/full_v1_interaction/test_node_tap.py tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`：57 pass。
+  - 完整靜態與其餘非 DB 檢查結果見 PR 說明與 CI 回填紀錄。
+- **雲端 CI（Draft PR 建立後執行）**：隔離 PostgreSQL 測試（`tests/db/full_v1_application/*`、`tests/full_v1/application/*`、`tests/full_v1_interaction/test_client.py`）與 Playwright `Workbench browser`（`SHAPE-01`、`FLOW-01`、`TOUCH-ENV`、`RWD-320/390/1280`）。
+- **明確列為未驗（NOT RUN）**：
+  - Google Design 正式視覺稿核准與美學審查（本卡僅維持 UX 2.1 可操作互動與語意結構）。
+  - 實體手機裝置與螢幕閱讀器實測。
+  - 真實外部供應商、金流、退款與訊息派送（全數使用 mock）。
+  - `services/execution/policy.py` 選用已送出任務的停止邊界（非本卡 `write_scopes`）。
+
+### 候選 `d3c916c5` 修復與複驗（AI_COLLABORATION_GUIDE §0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `workbench-api-browser` `UndefinedColumn: store_role` | `tests/db/full_v1_execution/_helpers.py`（新增 `organization_admin` 鎖 `61` 安裝 `services/organization/install.sql`、`grant_proposal_operator` 改經該 helper 並斷言 `rowcount == 1`，移除重複定義之 `create_store_case`） | `run 52117311156` job `161153818936` 因未安裝組織擴充失敗；修正版保留 `setup_store(proposal_operator=True)` 預設以支援既有 DB 測試 | 靜態確認與 `d2a406af` 對齊；`test_thread_lease.py` 另已由 PR #581（`5e427bf8`）併入 `origin/dev` | 本 VM 無 PostgreSQL／Playwright，未本機實跑；PG 與瀏覽器待新候選 hosted CI 驗證 |
+| `BoundSessions` 缺選店介面（`test_incomplete_directory_does_not_enable_selection` 3 案） | `services/application/threads.py`（`create_application` 內 `BoundSessions.__init__` 轉接 `store_choices`／`select_store`） | 舊版 3 failed (`DID NOT RAISE ValueError`) → 修正版全過 | `/tmp/venv/bin/python -m pytest tests/full_v1/application/ tests/full_v1_interaction/test_client.py -q` → 361 passed, 0 failed（exit 0） | 記憶體替身，非真實登入服務 |
+| 回應標頭缺 `Cache-Control`／`nosniff` 與 `run_worker` 缺 `store_snapshot`（`test_store_selection.py` 41 案） | `services/application/http.py`（`Application.__call__` 補 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff`；`Application.run_worker` 補 `store_snapshot` 參數與 `_check_snapshot`） | 舊版 `KeyError: 'Cache-Control'` 與 `TypeError: unexpected keyword argument 'store_snapshot'` → 修正版全過 | 同上 pytest → 361 passed, 0 failed（exit 0） | 記憶體替身，非真實 WSGI server／多行程 |
+| `_RouteContractWorkbench`／`managed_store` 缺方法與 SQL stub（`test_http_entrypoint.py` 1 案、`test_workspace.py` 4 案） | `tests/full_v1/application/test_http_entrypoint.py`（補 `get_available_cases` 與 `open_tasks` SQL 分支） | 舊版 `AttributeError` 與 `AssertionError: Unexpected SQL` → 修正版全過 | 同上 pytest → 361 passed, 0 failed（exit 0） | 單元／fake conn 層 |
+| `exerciseAttention[stale]` 缺 `ERROR` 斷言與 `recheck` | `tests/full_v1_interaction/application.mjs`（補回 `if (mode === 'stale') { assert.equal(ui.state.phase, 'ERROR'); await x.click('recheck'); }`） | 舊版 1 failed → 修正版全過 | 同上 pytest（含 `test_client.py`）→ 361 passed, 0 failed（exit 0） | Node 子行程對記憶體 WSGI |
+| 無子任務工作停止後維持 `RUNNING` 及排程 `_store` 延後綁定（`test_application_client`） | `tests/full_v1/execution/memory.py`（`_aggregate_work_unlocked`）、`services/workbench/repository.py`（`stop_work`）、`services/workbench/service.py`（`control_schedule`／`_controls` 解析 `self._store_session or getattr(self._store, "session", None)`） | 舊版 `'RUNNING' != 'CANCELLED'` 及 `Cannot read properties of undefined (reading 'reconcile')` → 修正版全過 | 同上 pytest 361 passed；`workbench_service_test` + `full_v1_application_views` + `full_v1/workbench` + `full_v1/execution` → 191 passed（exit 0）；Node 五套 → 233 pass / 0 fail | `services/execution/policy.py` 不在本卡 `write_scopes`，故在 `repository.py` 與 `memory.py` 補齊停止彙整邊界 |
+
+### 候選 `e54ca992` 整合 `origin/dev`（`324de116`）與剩餘 CI 失敗修復（2026-12-29，Antigravity2）
+
+由 `Antigravity2` 於 `antigravity2/fv1-ui-workspace` 無衝突合併前候選 `origin/antigravity/fv1-ui-workspace`（`e54ca992`）與最新 `origin/dev` `324de116`（含 PR #581 `5e427bf8` `test_thread_lease.py` 修正、PR #592 `5d14764d` `FV1-UI-WORKSPACE-DEV-2`、PR #586 `62d8426d` 選案修正、PR #575 `c5cde669` `FV1-UI-MERCHANT-DEV-3` 與 PR #596 `324de116`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `test_decision_worker_reconnect[lost-approval]`／`[lost-approval-and-partner-response]` 跨租戶 404 detail 洩露 `work_id` | `services/application/http.py`（`Application._work()` 改為在 `self._journey` 存在時先呼叫 `self._journey(context, work_id, "trace", {}, "")`，再取 `self._workbench.get_work_status`）；回歸測試 `tests/full_v1/application/test_http_entrypoint.py::test_work_status_checks_journey_before_workbench_to_avoid_disclosing_work_id` | `e54ca992`（PR #576 run `52122327420` job `161169937429`）先呼叫 `workbench.get_work_status` 回傳 `no work {id} for this tenant` → 修正後先由 `journey` 拒絕並回傳 `404 WORK_NOT_FOUND`／`"查無工作"`，且未先呼叫 `workbench` | `/tmp/venv/bin/python -m pytest -q tests/full_v1/application/ tests/full_v1_interaction/test_client.py` → 364 passed（exit 0） | 單元回歸已過；PG `test_decision_worker_reconnect` 待新候選 hosted `db-repository-tests` |
+| `test_personal_read_survives_reconnect_without_marking_channel_or_work_done` 洩露個人 `work.notification_attention` 事件 | `services/application/journey.py`（`trace()` 的 `work_event` 查詢加上 `AND event_type<>'work.notification_attention'`）；`tests/db/full_v1_execution/_helpers.py`（`organization_admin()` 以 `try...finally` 明確釋放 `pg_advisory_unlock(61)`）；回歸測試 `tests/full_v1/application/test_workspace.py::test_journey_trace_excludes_personal_notification_attention_events` | `e54ca992`（run `52122327420` job `161169937429`）將個人已讀註記事件混入共用 `detail["events"]` → 修正後 SQL 排除 `work.notification_attention` | 同上 pytest → 364 passed（exit 0） | 單元 SQL 檢查已過；PG `test_notification_center_reconnect` 待新候選 hosted `db-repository-tests` |
+| `workbench-api-browser` `SHAPE-01`（chromium／firefox／webkit 失敗） | `tests/full_v1_browser/server.mjs`（`#work('status')` 對齊 `Application._work()` 對 `BOOKING` 的回應鍵：`journey.trace()` 鍵 + `status`、`threads`、`publication_tasks`、`available_actions`、`stop_requested`、`reconcile`）；契約測試 `tests/full_v1_interaction/test_client.py::test_browser_fixture_work_status_matches_formal_keys` | `e54ca992`（run `52122327416` job `161169828185`）的 `server.mjs` 仍回傳舊 `WorkbenchService` 欄位（`channels`、`waiting_input` 等），與 `Application._work()` 不符 → 修正後以 AST 核對鍵集合完全一致 | `test_browser_fixture_work_status_matches_formal_keys` 與 `test_browser_fixture_matches_projection` 皆 PASSED（於上述 364 passed，exit 0）；in-memory Node probe 驗證 `thread-workbench.mjs` 對 `server.mjs` 之 `login→openThread→claim→reply→transfer→check-transfer→refresh→release` 流程 | 本 VM 不啟動 Playwright／HTTP listener；真實瀏覽器 `SHAPE-01` 與 `workbench-api-browser` 待 hosted CI |
+| PR #592（`5d14764d`）合入後 `test_application_client` 排程 fixture 相容 | `tests/full_v1_interaction/test_client.py`（`publication` fixture 補 `tenant_id=TENANT`、`publication_sources.tenant_id=TENANT` 並 mock `schedule.works.get_work`） | 合併後因 `schedule.load()` 新增 `current_work()` 與 `_source_work_id()` 拋出 `AttributeError: 'object' object has no attribute 'execute'` → 修正後通過 | 同上 pytest → 364 passed（exit 0） | 記憶體 fixture，非真實 PG |
+| `test_thread_lease.py` 與 `FV1-UI-WORKSPACE-DEV-2` 相依狀態更新 | 已由 `origin/dev` 內 PR #581（`5e427bf8`）與 PR #592（`5d14764d`）併入；本分支未改動 `tests/db/full_v1_execution/test_thread_lease.py` 或 `services/publication/*` | 舊紀錄標示「不在 `write_scopes`／PR #568 未合併」已過時 → 本表更新為現行狀態 | `git diff --name-only origin/dev...HEAD` 確認全數 39 檔在 `write_scopes` 內 | PG 實跑待 hosted CI |
