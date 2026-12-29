@@ -1436,10 +1436,12 @@ test('語音轉接跟催唯讀呈現歷史安排並驗證原通話與案件綁�
 // 受管目錄在登入和選店時換發識別。只替換 HTTP 回應，畫面、送出與查核都走正式入口。
 function managedServer() {
   const srv = server();
+  const readOnly = new Set();
   const opaque = () => crypto.randomUUID().replaceAll('-', '');
   const menu = (tenant_id, actor_id, login_ref) => {
     const other = tenant_id === 'A' ? 'B' : 'A';
     return { ...TENANT_A, tenant_id, actor_id, login_ref, store_label: tenant_id, store_snapshot: opaque() + opaque(),
+      capabilities: readOnly.has(tenant_id) ? ['workbench:read'] : TENANT_A.capabilities,
       store_choices: [{ label: other, tenant_id: other, selection_id: opaque() }] };
   };
   const requests = [];
@@ -1461,7 +1463,7 @@ function managedServer() {
   function signIn(actor = TENANT_A.actor_id) { current = menu('A', actor, opaque()); }
   signIn();
   return Object.assign(srv, {
-    signIn, requests, expire() { expire = true; }, current: () => current,
+    signIn, requests, readOnly, expire() { expire = true; }, current: () => current,
     async switchTo(x, tenant) {
       const before = current;
       x.input('store-choice', before.store_choices[0].selection_id);
@@ -1837,4 +1839,91 @@ test('401 後同身分也不能讀回素材草稿與上次決定選項', async (
   await decisions.open('p1');
   assert.equal(controller.draft('choose'), undefined);
   assert.equal(decisions.sent.length, 0);
+});
+
+test('受管切回只剩讀權的原店，停止原因不能跟著待查鍵回到工作', async () => {
+  const { x, srv, ui, open, html, work } = await managedDesk();
+  await open('stop');
+  x.input('stop-reason', '不再授權的停止原因');
+  await x.click('stop');
+  const key = ui.state.pending.key;
+  await x.click('back');
+  await x.click('back');
+  await srv.switchTo(x, 'B');
+  srv.readOnly.add('A');
+  await srv.switchTo(x, 'A');
+  assert.deepEqual(ui.state.context.capabilities, ['workbench:read']);
+  await x.click('search-works');
+  await x.click('open-work', 's1');
+  assert.equal(ui.state.pending?.key, key);
+  assert.deepEqual(ui.state.actions, []);
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), /不再授權的停止原因/);
+  work.stop_requested = true;
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.equal(srv.requests.filter(r => r.key).length, 1);
+});
+
+test('受管切回原店只剩讀權，其後恢復寫權也不能自動送出舊交還摘要', async () => {
+  const { x, srv, ui, ownership, open, html } = await managedDesk();
+  srv.addRoute('/v1/threads/t1/release', () => {
+    Object.assign(ownership, { state: 'AI_RESUME_PENDING', owner_epoch: 4 });
+    return json({}, 504);
+  });
+  srv.addRoute('/v1/threads/t1/lease-evidence', () => json({ verified: true }));
+  srv.addRoute('/v1/workbench/works/s1/return-to-ai', () => json({ status: 'RUNNING' }));
+  await open('release');
+  x.input('return-summary', '不再授權的交還摘要');
+  await x.click('release');
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await x.click('back');
+  await srv.switchTo(x, 'B');
+  srv.readOnly.add('A');
+  await srv.switchTo(x, 'A');
+  assert.deepEqual(ui.state.context.capabilities, ['workbench:read']);
+  await srv.switchTo(x, 'B');
+  srv.readOnly.delete('A');
+  await srv.switchTo(x, 'A');
+  await open('release');
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.doesNotMatch(html() + JSON.stringify(srv.requests), /不再授權的交還摘要|confirm-return-to-ai|\/return-to-ai/);
+  assert.equal(srv.requests.filter(r => r.key).length, 1);
+});
+
+test('受管切店後暫無寫權不等於已讀已成立，恢復時須以原鍵重試，另一店草稿仍在', async () => {
+  const { x, srv, open, ui, note, html } = await managedDesk();
+  await open('mark-read');
+  await x.click('mark-read', note.notification_id);
+  const key = ui.state.pending.key;
+  for (let i = 0; i < 3; i++) await x.click('back');
+  await srv.switchTo(x, 'B');
+  await x.click('open-proposal');
+  x.input('proposal-case', 'c1');
+  x.input('proposal-intent', '乙店未完成的交代');
+  await x.click('back');
+  srv.readOnly.add('A');
+  await srv.switchTo(x, 'A');
+  for (const writable of [false, true]) {
+    note.attention.available_actions = writable ? ['mark-read'] : [];
+    await x.click('search-works');
+    await x.click('open-work', 's1');
+    await x.click('open-notifications');
+    assert.equal(ui.state.context.capabilities.includes('workbench:write'), writable);
+    assert.equal(ui.state.pending?.key, key);
+    assert.equal(html().includes('data-act="resend-attention"'), writable);
+    assert.doesNotMatch(html(), /data-act="mark-read"|乙店未完成的交代/);
+    if (writable) {
+      await x.click('resend-attention');
+      assert.deepEqual(srv.requests.filter(r => r.key).map(r => r.key), [key, key]);
+      break;
+    }
+    for (let i = 0; i < 3; i++) await x.click('back');
+    await srv.switchTo(x, 'B');
+    await x.click('open-proposal');
+    assert.equal(x.e('proposal-intent').value, '乙店未完成的交代');
+    await x.click('back');
+    srv.readOnly.delete('A');
+    await srv.switchTo(x, 'A');
+  }
 });
