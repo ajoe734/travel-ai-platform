@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
+
+from services.authorization.temporal import parse_timestamp
 
 ATTRIBUTION_LIMIT = "OBSERVED_CHANGE_ONLY_NO_CAUSAL_CLAIM"
 _NON_COMPARABLE_CAVEATS = frozenset({
@@ -70,6 +73,30 @@ def _authorization_mode(
     return "NONE"
 
 
+def _parse_effective_timestamp(value: Any) -> tuple[datetime, str] | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        text = value.isoformat()
+    elif isinstance(value, str):
+        text = value
+    else:
+        raise ValueError(f"invalid timestamp: {value!r}")
+    return parse_timestamp(text), text
+
+
+def _earliest_timestamp(values: Iterable[Any]) -> str | None:
+    parsed = [
+        item
+        for value in values
+        if (item := _parse_effective_timestamp(value)) is not None
+    ]
+    if not parsed:
+        return None
+    _, earliest_text = min(parsed, key=lambda item: (item[0], item[1]))
+    return earliest_text
+
+
 def _effective_at(
     work: dict[str, Any],
     evidence: list[dict[str, Any]],
@@ -78,22 +105,19 @@ def _effective_at(
     live = any(pub.get("status") == "LIVE" for pub in publications)
     if work.get("status") not in ("COMPLETED", "PARTIAL") and not live:
         return None
-    verified_times = sorted(
-        _iso_or_str(e.get("verified_at"))
-        for e in evidence
-        if e.get("verified_at") is not None
-    )
-    if verified_times:
-        return verified_times[0]
+    first_verified = _earliest_timestamp(e.get("verified_at") for e in evidence)
+    if first_verified is not None:
+        return first_verified
     completion = work.get("completion_record")
-    if isinstance(completion, dict) and completion.get("completed_at"):
-        return _iso_or_str(completion["completed_at"])
-    pub_times = sorted(
-        _iso_or_str(pub.get("observed_at"))
+    if isinstance(completion, dict):
+        completed_at = _earliest_timestamp((completion.get("completed_at"),))
+        if completed_at is not None:
+            return completed_at
+    return _earliest_timestamp(
+        pub.get("observed_at")
         for pub in publications
-        if pub.get("status") == "LIVE" and pub.get("observed_at") is not None
+        if pub.get("status") == "LIVE"
     )
-    return pub_times[0] if pub_times else None
 
 
 def _build_comparisons(
