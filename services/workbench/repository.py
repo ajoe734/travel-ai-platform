@@ -9,11 +9,13 @@ ExecutionAttempt、ExecutionAttemptObservation、CompletionEvidence、Escalation
 """
 from __future__ import annotations
 
+import re
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
+from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import unverified_approval_rejected
 from services.execution import engine, policy
 from services.execution.worker import PostgresExecutionStorage
@@ -29,6 +31,60 @@ from .errors import (
 def can_stop(role, actor, principal, scheduled):
     """店長管理排程。一般員工僅能停止自己交代且無發布排程的工作。"""
     return role == "MANAGER" or (role == "OPERATOR" and principal == actor and not scheduled)
+
+
+_CHANNEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def parse_managed_publication_item_id(item_id: str, *, channel: str, account: str) -> tuple[str, int]:
+    """Parse single canonical managed improvement item_id:
+    ``publish:<version_uuid>:<channel>:<account_uuid>:<access_revision>``.
+    Rejects legacy 3-part format and any non-canonical UUID, channel mismatch,
+    account mismatch, or non-positive/leading-zero revision.
+    """
+    if not isinstance(item_id, str) or not isinstance(channel, str) or not isinstance(account, str):
+        raise ValueError("invalid types")
+    parts = item_id.split(":")
+    if len(parts) != 5:
+        raise ValueError("expected 5 colon-separated parts")
+    prefix, version, id_channel, id_account, access_rev_text = parts
+    if prefix != "publish":
+        raise ValueError("invalid prefix")
+    if str(uuid.UUID(version)) != version:
+        raise ValueError("non-canonical version uuid")
+    if not _CHANNEL_TOKEN_RE.fullmatch(channel) or id_channel != channel:
+        raise ValueError("invalid or mismatched channel")
+    if str(uuid.UUID(account)) != account or id_account != account:
+        raise ValueError("invalid or mismatched account")
+    if not access_rev_text.isdigit() or access_rev_text.startswith("0"):
+        raise ValueError("invalid access_revision")
+    access_rev = int(access_rev_text)
+    if access_rev < 1:
+        raise ValueError("access_revision must be >= 1")
+    return version, access_rev
+
+
+def current_publication_target(conn, tenant, case, version, account, channel, environment, *, lock_rows: bool = True):
+    """交辦、取回決策和確認共用同一據點、在用版本、渠道權限與案件主體查核。"""
+    lock = " FOR SHARE OF c,p" if lock_rows else ""
+    row = conn.execute(
+        """SELECT v.service_id::text,v.version,p.revision,c.current_owner,c.owner_revision
+           FROM service_version v
+           JOIN source_account a ON a.tenant_id=v.tenant_id AND a.id=%s AND a.channel=%s
+           JOIN channel_publication_access p ON (p.tenant_id,p.connector_account_id,p.channel)=
+                                                (a.tenant_id,a.id::text,a.channel)
+           JOIN case_record c ON c.tenant_id=v.tenant_id AND c.id=%s
+           WHERE v.tenant_id=%s AND v.id=%s AND p.environment=%s AND p.publication_enabled
+             AND c.status='OPEN' AND c.current_owner->>'actor_kind'='AI_AGENT'
+             AND NOT EXISTS (SELECT FROM thread_case tc JOIN reply_lease l USING (tenant_id,thread_id)
+                             WHERE tc.tenant_id=c.tenant_id AND tc.case_id=c.id)
+             AND NOT EXISTS (SELECT FROM service_version newer WHERE newer.tenant_id=v.tenant_id
+                             AND newer.service_id=v.service_id AND newer.version>v.version)""" + lock,
+        (account, channel, case, tenant, version, environment),
+    ).fetchone()
+    if not row or not isinstance(row[3], dict) or not row[3].get("actor_id"):
+        return None
+    return dict(service=row[0], revision=row[1], access_revision=row[2], principal=row[3], owner_revision=row[4])
 
 
 def _iso(value: Any) -> str | None:
@@ -192,6 +248,8 @@ def _task_to_wire(row: dict[str, Any]) -> dict[str, Any]:
 class WorkbenchAuthority:
     """從 PostgreSQL 讀取 Work、Case 與 DecisionRequest 的可信服務端 Authority。"""
 
+    supports_readonly_current = True
+
     def __init__(self, conn, tenant_id: str, *, permits_cb: Callable[..., bool] | None = None) -> None:
         self._conn = conn
         self._tenant_id = str(tenant_id)
@@ -219,7 +277,85 @@ class WorkbenchAuthority:
             return row is not None and row[0] == actor
         return False
 
-    def current(self, tenant: str, work_id: str, root_business_key: str) -> dict[str, Any]:
+    def current(self, tenant: str, work_id: str, root_business_key: str, *, readonly: bool = False) -> dict[str, Any]:
+        if str(tenant) != self._tenant_id:
+            return {}
+        work_row = self._conn.execute(
+            "SELECT work_type, case_id::text, principal, revision, status FROM work WHERE tenant_id = %s AND id = %s",
+            (tenant, work_id),
+        ).fetchone()
+        if work_row is None:
+            return {}
+        work_type, case_id, work_principal, work_revision, work_status = work_row
+        if work_type == "IMPROVEMENT":
+            # 派發必須核對已授權的根任務；未建立根任務前（核准/核發授權期間），重驗原待決或已核准決策。
+            task = self._conn.execute(
+                """SELECT t.request_snapshot,t.request_hash,w.case_id::text,
+                          w.principal,w.revision,i.response_snapshot->>'decision_id',
+                          EXISTS (
+                            SELECT FROM execution_authorization e
+                            WHERE e.tenant_id=w.tenant_id AND e.work_id=w.id
+                              AND e.root_business_key=t.business_key
+                              AND w.authority_context->'execution_authorization_id'->>'tenant_id'=w.tenant_id::text
+                              AND e.id::text=w.authority_context->'execution_authorization_id'->>'id'
+                              AND EXISTS (
+                                SELECT FROM approval_record a
+                                JOIN decision_request d
+                                  ON d.tenant_id=a.tenant_id AND d.id=a.decision_id
+                                 AND d.revision=a.reviewed_revision
+                                WHERE a.tenant_id=e.tenant_id
+                                  AND ((e.grant_refs @> jsonb_build_array(jsonb_build_object('tenant_id',e.tenant_id,'id',a.id))
+                                        AND d.decision_type='AUTHORITY_GRANT')
+                                    OR (e.approval_refs @> jsonb_build_array(jsonb_build_object('tenant_id',e.tenant_id,'id',a.id))
+                                        AND d.decision_type='IMPROVEMENT_COMMERCIAL_DECISION'))
+                                  AND approval_manager_retained(a.id))
+                              AND NOT EXISTS (
+                                SELECT FROM approval_record a
+                                WHERE a.tenant_id=e.tenant_id
+                                  AND (e.grant_refs @> jsonb_build_array(jsonb_build_object('tenant_id',e.tenant_id,'id',a.id))
+                                    OR e.approval_refs @> jsonb_build_array(jsonb_build_object('tenant_id',e.tenant_id,'id',a.id)))
+                                  AND NOT approval_manager_retained(a.id)))
+                   FROM execution_task t JOIN work w ON (w.tenant_id,w.id)=(t.tenant_id,t.work_id)
+                   LEFT JOIN idempotency_key_record i ON i.tenant_id=w.tenant_id AND i.actor_id=w.tenant_id
+                     AND i.operation='improvement.launch_work' AND i.idempotency_key=t.business_key
+                   WHERE t.tenant_id=%s AND t.work_id=%s AND t.business_key=%s
+                     AND t.operation='publication.update' AND t.kind='GROUP' AND w.work_type='IMPROVEMENT'""",
+                (tenant, work_id, root_business_key),
+            ).fetchone()
+            if task:
+                payload, digest, case, principal, revision, decision, retained = task
+                if not retained or not isinstance(payload, dict) or payload_hash(payload) != digest:
+                    return {}
+                try:
+                    PostgresWorkbenchRepository._review_improvement(
+                        self._conn, tenant, work_id, revision, decision, payload, case, principal,
+                        lock_rows=not readonly,
+                    )
+                except (AuthorizationStaleError, PermissionError):
+                    return {}
+                return dict(payload)
+            dec_row = self._conn.execute(
+                """SELECT id::text, display_payload
+                   FROM decision_request
+                   WHERE tenant_id = %s AND work_id = %s
+                     AND decision_type = 'IMPROVEMENT_COMMERCIAL_DECISION'
+                     AND display_payload->>'root_business_key' = %s
+                   ORDER BY revision DESC
+                   LIMIT 1""",
+                (tenant, work_id, root_business_key),
+            ).fetchone()
+            if dec_row is None or not isinstance(dec_row[1], dict):
+                return {}
+            decision_id, payload = dec_row
+            expected_rev = work_revision + 1 if work_status == "WAITING_DECISION" else work_revision
+            try:
+                PostgresWorkbenchRepository._review_improvement(
+                    self._conn, tenant, work_id, expected_rev, decision_id, payload, case_id, work_principal,
+                    lock_rows=not readonly,
+                )
+            except (AuthorizationStaleError, PermissionError):
+                return {}
+            return dict(payload)
         row = self._conn.execute(
             """
             SELECT display_payload
@@ -625,6 +761,8 @@ class PostgresWorkbenchRepository:
                 row = approval_repository.get_decision_request(
                     conn, tenant_id=tenant_id, decision_id=decision["id"], revision=decision["revision"]
                 )
+                if row is None:
+                    raise AuthorizationStaleError("無法讀回剛建立的決定")
                 created_decision = _decision_to_wire(row)
 
             work_row = work_repository.update_work_status(
@@ -663,21 +801,89 @@ class PostgresWorkbenchRepository:
         """持有授權鎖後，再查核當前成員、工作和最新決定，不能延長原決定的期限。"""
         from db.repository import work_repository
 
-        self._require_proposal_writer(conn, tenant_id, actor)
+        role = self._store_role(conn, tenant_id, actor)
+        if role not in ("OPERATOR", "MANAGER"):
+            raise PermissionError
         work_repository.check_work_fence(conn, tenant_id, work_id)
         row = conn.execute(
             """SELECT w.revision, w.waiting_decision, d.revision, d.status, d.payload_hash,
-                      d.expires_at > clock_timestamp()
+                      d.expires_at > clock_timestamp(), w.work_type, d.display_payload,
+                      w.case_id::text, w.principal
                FROM work w JOIN decision_request d ON d.tenant_id=w.tenant_id AND d.work_id=w.id
                WHERE w.tenant_id=%s AND w.id=%s AND w.status='WAITING_DECISION'
-                 AND w.work_type='SERVICE_REVISION' AND d.id=%s
+                 AND (w.work_type, d.decision_type) IN (
+                   ('SERVICE_REVISION', 'SERVICE_REVISION_APPROVAL'),
+                   ('IMPROVEMENT', 'IMPROVEMENT_COMMERCIAL_DECISION'))
+                 AND d.id=%s
                ORDER BY d.revision DESC LIMIT 1 FOR UPDATE OF w,d""",
             (tenant_id, work_id, decision_id),
         ).fetchone()
         if (not row or row[0] != work_revision or (row[1] or {}).get("decision_ref") != _ref(tenant_id, decision_id)
                 or row[2] != revision or row[3] != "PENDING" or not row[5]):
             raise AuthorizationStaleError("工作或決定已變更或過期")
+        if row[6] == "IMPROVEMENT":
+            if role != "MANAGER":
+                raise PermissionError
+            self._review_improvement(conn, tenant_id, work_id, work_revision + 1, decision_id, row[7], row[8], row[9])
         return row[4]
+
+    @staticmethod
+    def _review_improvement(conn, tenant, work, revision, decision, payload, case, principal, *, lock_rows: bool = True):
+        from db.repository import conversation_repository
+
+        if not isinstance(payload, dict):
+            raise AuthorizationStaleError("原改善工作已變更")
+        root_key = payload.get("root_business_key")
+        items = payload.get("manifest_items")
+        if not isinstance(root_key, str) or not root_key or not isinstance(items, list) or not items:
+            raise AuthorizationStaleError("原改善工作已變更")
+        lock = " FOR SHARE OF p" if lock_rows else ""
+        # 只接受由受管發布批次建立、相同提案版本且未改寫的工作。原決定另須通過核准服務。
+        launched = conn.execute(
+            """SELECT p.content_diff,p.cost_impact,p.shared_resource_impact
+               FROM idempotency_key_record i JOIN change_proposal p ON p.tenant_id=i.tenant_id
+                   AND i.resource_ref->>'proposal_id'=p.id::text AND i.resource_ref->>'work_id'=p.work_id::text
+               WHERE i.tenant_id=%s AND i.actor_id=i.tenant_id AND i.operation='improvement.launch_work'
+                 AND i.idempotency_key=%s AND i.response_snapshot->>'decision_id' IS NOT DISTINCT FROM %s::text
+                 AND p.case_id=%s AND p.work_id=%s AND p.revision=1 AND p.status='DISCUSSING'
+                 AND i.response_snapshot->>'publication_batch' = 'true'""" + lock,
+            (tenant, root_key, decision, case, work),
+        ).fetchone()
+        if (not launched or launched != (payload.get("content_diff"), payload.get("cost_impact"), payload.get("shared_resource_impact"))
+                or revision != payload.get("work_revision")):
+            raise AuthorizationStaleError("原改善工作已變更")
+        active_store, environment = conversation_repository.scope(conn)
+        if active_store != tenant:
+            raise PermissionError
+        seen_items: list[str] = []
+        seen_targets: set[tuple[str, str]] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise AuthorizationStaleError("無有效的發布版本與帳號")
+            try:
+                item_id = item["item_id"]
+                channel = item["channel"]
+                account = item["account"]
+                version, access_revision = parse_managed_publication_item_id(
+                    item_id, channel=channel, account=account
+                )
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                raise AuthorizationStaleError("無有效的發布版本與帳號") from exc
+            if (channel, account) in seen_targets:
+                raise AuthorizationStaleError("發布分項順序或識別重複")
+            seen_targets.add((channel, account))
+            source = current_publication_target(
+                conn, tenant, case, version, account, channel, environment, lock_rows=lock_rows
+            )
+            if (not source or source["principal"] != principal
+                    or source["owner_revision"] != payload.get("owner_revision")
+                    or source["access_revision"] != access_revision
+                    or not _ref(tenant, source["service"]) == payload.get("target_id") == item.get("resource_ref")
+                    or not source["revision"] == payload.get("target_revision") == item.get("resource_revision")):
+                raise AuthorizationStaleError("發布範圍或渠道權限已變更")
+            seen_items.append(item_id)
+        if seen_items != sorted(set(seen_items)):
+            raise AuthorizationStaleError("發布分項順序或識別重複")
 
     def reissue_decision_nonce(self, tenant_id, work, decision, actor):
         from db.repository import approval_repository
@@ -730,6 +936,12 @@ class PostgresWorkbenchRepository:
                     idempotency_key=idempotency_key or f"reject:{decision_id}:{reviewed_revision}",
                 )
             else:
+                work_type_row = conn.execute(
+                    "SELECT work_type FROM work WHERE tenant_id = %s AND id = %s",
+                    (tenant_id, work_id),
+                ).fetchone()
+                if work_type_row is None or work_type_row[0] != "SERVICE_REVISION":
+                    raise unverified_approval_rejected("受管改善決定須經受信任確認流程與 nonce 核對")
                 approval_repository.reject_decision(
                     conn,
                     tenant_id=tenant_id,
@@ -818,7 +1030,14 @@ class PostgresWorkbenchRepository:
                     expires_at=display_payload["expires_at"],
                 )
             else:
-                # 兼容既有六參數呼叫，直接轉移 decision_request 為 APPROVED。
+                # 兼容既有六參數呼叫，直接轉移 SERVICE_REVISION 的 decision_request 為 APPROVED。
+                work_type_row = conn.execute(
+                    "SELECT work_type FROM work WHERE tenant_id = %s AND id = %s",
+                    (tenant_id, work_id),
+                ).fetchone()
+                if (work_type_row is None or work_type_row[0] != "SERVICE_REVISION"
+                        or decision.get("decision_type") != "SERVICE_REVISION_APPROVAL"):
+                    raise unverified_approval_rejected("受管改善決定須經受信任確認流程與 nonce 核對")
                 work_repository.check_work_fence(conn, tenant_id, work_id)
                 conn.execute(
                     """
@@ -943,6 +1162,8 @@ class PostgresWorkbenchRepository:
             ).fetchone():
                 raise WorkNotFoundError("找不到工作")
             work = work_repository.get_work(conn, tenant_id=tenant_id, work_id=work_id)
+            if work is None:
+                raise WorkNotFoundError("找不到工作")
             tasks = execution_repository.list_tasks_for_work(conn, tenant_id=tenant_id, work_id=work_id)
             scheduled = any("publication_id" in task["request_snapshot"] for task in tasks)
             if not can_stop(self._store_role(conn, tenant_id, actor), actor, work["principal"], scheduled):

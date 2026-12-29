@@ -167,4 +167,52 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION support_action FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION support_action TO app_role;
+
+-- 僅依同租戶批准紀錄查核原批准主管仍具本店有效主管資格並回傳布林值，不開放名冊或放寬 RLS。
+CREATE FUNCTION approval_manager_retained(approval_key uuid)
+RETURNS boolean LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public,pg_temp AS $$
+    SELECT EXISTS (
+        SELECT FROM store_membership caller
+        JOIN approval_record a
+          ON a.tenant_id = caller.tenant_id
+         AND a.id = approval_key
+        JOIN decision_request d
+          ON d.tenant_id = a.tenant_id
+         AND d.id = a.decision_id
+         AND d.revision = a.reviewed_revision
+        JOIN store_membership approver
+          ON approver.tenant_id = a.tenant_id
+         AND approver.actor_id::text = a.approved_by->>'actor_id'
+        WHERE caller.tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid
+          AND caller.actor_id = nullif(current_setting('app.actor_id', true), '')::uuid
+          AND caller.login_role = session_user
+          AND caller.store_role IN ('MANAGER', 'OPERATOR')
+          AND caller.granted_at <= clock_timestamp()
+          AND caller.revoked_at IS NULL
+          AND (caller.expires_at IS NULL OR caller.expires_at > clock_timestamp())
+          AND a.approved_by->>'actor_kind' = 'EMPLOYEE'
+          AND d.status = 'APPROVED'
+          AND (a.expires_at IS NULL OR a.expires_at > clock_timestamp())
+          AND (d.expires_at IS NULL OR d.expires_at > clock_timestamp())
+          AND NOT EXISTS (
+              SELECT FROM decision_request n
+              WHERE n.tenant_id = a.tenant_id
+                AND n.id = a.decision_id
+                AND n.revision > a.reviewed_revision
+          )
+          AND NOT EXISTS (
+              SELECT FROM approval_revocation r
+              WHERE r.tenant_id = a.tenant_id
+                AND r.approval_id = a.id
+                AND r.effective_at <= clock_timestamp()
+          )
+          AND approver.store_role = 'MANAGER'
+          AND approver.granted_at <= a.approved_at
+          AND approver.granted_at <= clock_timestamp()
+          AND approver.revoked_at IS NULL
+          AND (approver.expires_at IS NULL OR approver.expires_at > clock_timestamp())
+    )
+$$;
+REVOKE ALL ON FUNCTION approval_manager_retained(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION approval_manager_retained(uuid) TO app_role;
 COMMIT;

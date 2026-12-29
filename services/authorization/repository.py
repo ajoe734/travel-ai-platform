@@ -406,7 +406,10 @@ class PostgresAuthorizationRepository:
             (self.tenant, work["id"])).fetchone()
         if not row:
             raise authorization_stale("Work 不可執行")
-        p = self.authority.current(self.tenant, work["id"], root)
+        if getattr(self.authority, "supports_readonly_current", False) is True:
+            p = self.authority.current(self.tenant, work["id"], root, readonly=readonly)
+        else:
+            p = self.authority.current(self.tenant, work["id"], root)
         if p is None:
             raise authorization_stale("找不到目前的授權範圍")
         require(p and p["tenant_id"] == self.tenant and p["work_id"] == work

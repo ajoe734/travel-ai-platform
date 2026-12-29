@@ -1345,3 +1345,918 @@ def test_improvement_two_item_aggregate_precheck_and_completion_in_pg(stores):
             {"condition_id": "item:nochan-a", "description": "分項 nochan-a 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_n_a},
             {"condition_id": "item:nochan-b", "description": "分項 nochan-b 具有已驗證的執行證據", "satisfied": True, "evidence_ref": ev_n_b},
         ]
+
+
+def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
+    stores, app_database_url, admin_database_url
+):
+    """End-to-end PG acceptance: managed improvement read/reissue/approve/defer/execute/guards/SR regression."""
+    from contextlib import contextmanager
+    from uuid import UUID, uuid5
+    import psycopg
+    from db.repository import db as repo_db
+    from services.application.http import AuthenticatedContext
+    from services.organization.context import StoreSession, change_member
+    from services.workbench.errors import AuthorizationStaleError, DecisionNotPendingError
+    from services.workbench.repository import PostgresWorkbenchRepository
+    from services.workbench.service import WorkbenchService
+    from tests.db.full_v1_execution._helpers import make_mock_connector, record_publication_capability
+
+    session, north, south = stores
+    t_a, t_b = north["store"], south["store"]
+    direct_account = str(uuid5(UUID(t_a), "DIRECT"))
+    manager_actor_id = session.actor
+    manager_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_actor_id}
+    manager_2_id = _uid()
+    manager_2_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_2_id}
+    manager_3_id = _uid()
+    manager_3_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_3_id}
+    manager_4_id = _uid()
+    manager_4_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_4_id}
+    operator_actor_id = _uid()
+    operator_actor = {"actor_kind": "EMPLOYEE", "actor_id": operator_actor_id}
+    viewer_actor_id = _uid()
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    expiry = (now + timedelta(hours=2)).isoformat()
+    service_id, version_id = _uid(), _uid()
+    target = ref(t_a, service_id)
+    ver_service_id, ver_v1_id, ver_v2_id = _uid(), _uid(), _uid()
+    ver_target = ref(t_a, ver_service_id)
+
+    with repo_db.connect(app_database_url) as login_conn:
+        with login_conn.transaction():
+            login = login_conn.execute("SELECT session_user").fetchone()[0]
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        for actor_id, role in (
+            (manager_2_id, "MANAGER"),
+            (manager_3_id, "MANAGER"),
+            (operator_actor_id, "OPERATOR"),
+            (viewer_actor_id, "VIEWER"),
+        ):
+            admin.execute(
+                """INSERT INTO store_membership (tenant_id, actor_id, login_role, store_role)
+                   VALUES (%s, %s, %s, %s)""",
+                (t_a, actor_id, login, role),
+            )
+        proc = admin.execute(
+            """SELECT prosecdef, proconfig,
+                      has_function_privilege('public', 'approval_manager_retained(uuid)', 'EXECUTE'),
+                      has_function_privilege('app_role', 'approval_manager_retained(uuid)', 'EXECUTE')
+               FROM pg_proc
+               WHERE proname = 'approval_manager_retained'
+                 AND pronamespace = 'public'::regnamespace"""
+        ).fetchone()
+        assert proc is not None
+        assert proc[0] is True
+        normalized_cfg = [c.replace(" ", "") for c in (proc[1] or ())]
+        assert "search_path=pg_catalog,public,pg_temp" in normalized_cfg
+        assert proc[2] is False
+        assert proc[3] is True
+
+    with session.command(session.switch(t_a)) as ctx:
+        conn = ctx.conn
+        ai_principal = conn.execute(
+            "SELECT current_owner FROM case_record WHERE tenant_id = %s AND id = %s",
+            (t_a, north["case"]),
+        ).fetchone()[0]
+
+        content = {"name": "Tea Tour", "description": "North Gate pickup"}
+        approval_id, approved_at = _approval(
+            conn, t_a, north["work"], service_id, 1, content,
+            [("DIRECT", direct_account), ("OTA", north["account"])],
+        )
+        publication_repository.create_service_version(
+            conn, tenant_id=t_a, version_id=version_id, service_id=service_id,
+            version=1, base_version=None, content=content, change_diff={},
+            content_hash=payload_hash(content), approval_id=approval_id, approved_at=approved_at,
+        )
+        ver_approval_id, ver_approved_at = _approval(
+            conn, t_a, north["work"], ver_service_id, 1, content, [("OTA", north["account"])],
+        )
+        publication_repository.create_service_version(
+            conn, tenant_id=t_a, version_id=ver_v1_id, service_id=ver_service_id,
+            version=1, base_version=None, content=content, change_diff={},
+            content_hash=payload_hash(content), approval_id=ver_approval_id, approved_at=ver_approved_at,
+        )
+        for ch, acc in (("OTA", north["account"]), ("DIRECT", direct_account)):
+            publication_repository.set_channel_access(
+                conn, tenant_id=t_a, channel=ch, connector_account_id=acc,
+                environment="MOCK", publication_enabled=True, reason=None,
+            )
+            record_publication_capability(conn, tenant_id=t_a, account_id=acc, checked_at=now_iso)
+
+        # Grant 1 standing policy use for publication.update (subsequent launches require decision).
+        active_managers = {manager_actor_id, manager_2_id, manager_3_id}
+        auth_source = StoreImprovementAuthority(
+            permits_fn=lambda tenant, actor, action, vref, rid: (
+                actor == ai_principal if action == "execute"
+                else (actor.get("actor_kind") == "EMPLOYEE" and actor.get("actor_id") in active_managers)
+            ),
+        )
+        auth_svc = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=t_a, authority=auth_source))
+        ota_item = {
+            "item_id": f"publish:{version_id}:OTA:{north['account']}:1",
+            "operation": "publication.update",
+            "purpose": "CONTENT_UPDATE",
+            "account": north["account"],
+            "channel": "OTA",
+            "resource_ref": target,
+            "resource_revision": 1,
+            "expires_at": expiry,
+        }
+        direct_item = {
+            "item_id": f"publish:{version_id}:DIRECT:{direct_account}:1",
+            "operation": "publication.update",
+            "purpose": "CONTENT_UPDATE",
+            "account": direct_account,
+            "channel": "DIRECT",
+            "resource_ref": target,
+            "resource_revision": 1,
+            "expires_at": expiry,
+        }
+        ver_v1_item = {
+            "item_id": f"publish:{ver_v1_id}:OTA:{north['account']}:1",
+            "operation": "publication.update",
+            "purpose": "CONTENT_UPDATE",
+            "account": north["account"],
+            "channel": "OTA",
+            "resource_ref": ver_target,
+            "resource_revision": 1,
+            "expires_at": expiry,
+        }
+        grant_payload = {
+            "schema_version": "1.0",
+            "canonicalization_version": "travel-canonical-json-v1",
+            "tenant_id": t_a,
+            "purpose": "CONTENT_UPDATE",
+            "target_type": "SERVICE",
+            "target_id": target,
+            "target_revision": 1,
+            "work_id": ref(t_a, north["work"]),
+            "root_business_key": "policy:imp-wb-pg",
+            "operation": "publication.update",
+            "service_or_policy_version": "service-revision-publication-v1",
+            "expires_at": expiry,
+            "data_purpose": "channel_update",
+            "manifest_items": [ota_item],
+            "customer_impact": "Clarify pickup spot",
+            "required_consent_refs": [],
+            "approval_option_id": "grant",
+            "max_uses": 1,
+            "principal_kind": "AI_AGENT",
+        }
+        g_dec, g_nonce = auth_svc.create_decision(
+            tenant_id=t_a, work_id=ref(t_a, north["work"]), decision_type="AUTHORITY_GRANT",
+            options=[{"option_id": "grant", "description": "Grant 1 routine content update"}],
+            display_payload=grant_payload, target_revision=1, expires_at=expiry,
+            requested_role="EMPLOYEE", created_at=now_iso,
+        )
+        auth_svc.approve_decision(
+            tenant_id=t_a, decision_id=g_dec["id"], expected_revision=1,
+            selected_option_id="grant", nonce_id=g_nonce, approved_by=manager_actor,
+            verified_actor_ref="emp:manager", scope_manifest=[ota_item],
+            approved_at=now_iso, idempotency_key=_uid(),
+        )
+
+        ins = InsightService()
+        common = dict(
+            tenant_id=t_a,
+            case_id=north["case"],
+            insight_id=None,
+            evidence_refs=[{"ref": "insight:pickup"}],
+            hypothesis_refs=[],
+            cost_impact={"labor": "5"},
+            shared_resource_impact={"desk": "shared"},
+            required_material=[],
+            principal=ai_principal,
+            operation="publication.update",
+            purpose="CONTENT_UPDATE",
+            data_purpose="channel_update",
+            target_type="SERVICE",
+            target_id=target,
+            target_revision=1,
+            service_or_policy_version="service-revision-publication-v1",
+            manifest_items=[ota_item],
+            expires_at=expiry,
+            now=now_iso,
+            customer_impact="Clarify pickup spot",
+            publication_batch=True,
+            authorization_service=auth_svc,
+            authority=auth_source,
+            decision_options=[
+                {"option_id": "approve", "description": "核准"},
+                {"option_id": "defer", "description": "暫不採用"},
+            ],
+        )
+        obs_window = {
+            "start": now.date(),
+            "end": now.date() + timedelta(days=1),
+            "timezone": "UTC",
+            "source_keys": [("order", "ota")],
+            "minimum_sample": 2,
+        }
+        # 1) Policy-authorized managed publication batch.
+        policy_run = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-policy-1", objective="Policy pickup update",
+            content_diff={"description": "North Gate"}, commercial_commitment_change=False,
+            observation_window=obs_window, **common,
+        )
+        assert policy_run["mode"] == "POLICY_AUTHORIZED"
+        assert policy_run["work"]["revision"] == 1
+        assert policy_run["work"]["authority_context"]["execution_authorization_id"]["id"] == policy_run["authorization"]["id"]
+        policy_replay = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-policy-1", objective="Policy pickup update",
+            content_diff={"description": "North Gate"}, commercial_commitment_change=False,
+            observation_window=obs_window, **common,
+        )
+        assert policy_replay["replayed"] is True and policy_replay["work"]["id"] == policy_run["work"]["id"]
+
+        # 2) Commercial decision awaiting workbench manager approval (dispatched by peer manager).
+        approved_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-approve-1", objective="Approved pickup update",
+            content_diff={"description": "South Gate"}, commercial_commitment_change=True,
+            observation_window=obs_window, **common,
+        )
+        # 3) Same-version two-channel (DIRECT + OTA, both access_revision=1) -> DONE + FAILED -> PARTIAL.
+        two_chan_case = ins.launch_improvement_work(
+            conn, **{**common, "manifest_items": sorted([ota_item, direct_item], key=lambda x: x["item_id"])},
+            business_key="improvement:pg-twochan-1", objective="Two-channel same-version update",
+            content_diff={"description": "Dual channel"}, commercial_commitment_change=True,
+        )
+        # 4) Commercial decision awaiting defer.
+        deferred_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-defer-1", objective="Deferred pickup update",
+            content_diff={"description": "West Gate"}, commercial_commitment_change=True, **common,
+        )
+        # 5) General improvement (publication_batch=False) must NOT enter workbench publication path.
+        general_case = ins.launch_improvement_work(
+            conn, **{**common, "publication_batch": False},
+            business_key="improvement:pg-general-1", objective="General unbatched",
+            content_diff={"description": "Not managed"}, commercial_commitment_change=True,
+        )
+        # 6) Stale channel access decision (disabled before confirmation).
+        stale_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-stale-1", objective="Stale channel access",
+            content_diff={"description": "East Gate"}, commercial_commitment_change=True, **common,
+        )
+        # 7) Approved-then-disabled channel access (must block before external write).
+        blocked_after_approve = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-blocked-after-1", objective="Blocked after approve",
+            content_diff={"description": "Lobby"}, commercial_commitment_change=True, **common,
+        )
+        # 8) Post-approval approver revoked / demoted / re-granted / approval revoked / approver expired cases.
+        revoke_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-revoke-mgr-1", objective="Approver revoked after approve",
+            content_diff={"description": "Revoke test"}, commercial_commitment_change=True, **common,
+        )
+        demote_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-demote-mgr-1", objective="Approver demoted after approve",
+            content_diff={"description": "Demote test"}, commercial_commitment_change=True, **common,
+        )
+        rev_approval_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-rev-approval-1", objective="Approval revoked after approve",
+            content_diff={"description": "Approval revoke test"}, commercial_commitment_change=True, **common,
+        )
+        exp_mgr_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-exp-mgr-1", objective="Approver expired after approve",
+            content_diff={"description": "Approver expiry test"}, commercial_commitment_change=True, **common,
+        )
+        # 9) Dedicated service_version v1 -> v2 upgrade rejects reissue, submit, and dispatch.
+        ver_pending_case = ins.launch_improvement_work(
+            conn, **{**common, "target_id": ver_target, "manifest_items": [ver_v1_item]},
+            business_key="improvement:pg-ver-pending-1", objective="Pending before v2",
+            content_diff={"description": "V1 pending"}, commercial_commitment_change=True,
+        )
+        ver_approved_case = ins.launch_improvement_work(
+            conn, **{**common, "target_id": ver_target, "manifest_items": [ver_v1_item]},
+            business_key="improvement:pg-ver-approved-1", objective="Approved before v2",
+            content_diff={"description": "V1 approved"}, commercial_commitment_change=True,
+        )
+        # 10) Decision type mismatch (IMPROVEMENT work pointing to SERVICE_REVISION_APPROVAL decision).
+        mm_work_id, mm_dec_id = _uid(), _uid()
+        work_repository.create_work(
+            conn, tenant_id=t_a, work_id=mm_work_id, case_id=north["case"],
+            work_type="IMPROVEMENT", objective="Mismatched decision type",
+            completion_contract_version="improvement-v1", completion_conditions=[],
+            principal=ai_principal, status="RUNNING",
+        )
+        mm_payload = {
+            **ver_pending_case["decision"]["display_payload"],
+            "work_id": ref(t_a, mm_work_id),
+            "work_revision": 3,
+            "root_business_key": "improvement:pg-mismatch-1",
+        }
+        approval_repository.create_decision_request(
+            conn, tenant_id=t_a, decision_id=mm_dec_id, revision=1, work_id=mm_work_id,
+            decision_type="SERVICE_REVISION_APPROVAL",
+            options=[{"option_id": "approve", "description": "核准"}, {"option_id": "defer", "description": "暫不採用"}],
+            payload_hash=payload_hash(mm_payload), target_revision=1, expires_at=expiry,
+            requested_role="EMPLOYEE", display_payload=mm_payload,
+        )
+        work_repository.update_work_status(
+            conn, tenant_id=t_a, work_id=mm_work_id, expected_revision=1, new_status="WAITING_DECISION",
+            waiting_decision={"decision_ref": ref(t_a, mm_dec_id)},
+        )
+        # 11) Short-lived decision for expiry check.
+        db_now = conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
+        short_expiry = (db_now + timedelta(seconds=1.5)).isoformat()
+        short_item = {**ota_item, "expires_at": short_expiry}
+        exp_case = ins.launch_improvement_work(
+            conn, **{**common, "expires_at": short_expiry, "now": db_now.isoformat(), "manifest_items": [short_item]},
+            business_key="improvement:pg-expired-1", objective="Short-lived offer",
+            content_diff={"description": "Flash"}, commercial_commitment_change=True,
+        )
+
+    ota_connector = make_mock_connector(t_a, north["account"], now_iso)
+    direct_connector = make_mock_connector(t_a, direct_account, now_iso)
+    connectors_by_account = {
+        north["account"]: ota_connector,
+        direct_account: direct_connector,
+    }
+    writes: list[tuple[str, str, str]] = []
+    for conn_obj in connectors_by_account.values():
+        orig_submit = conn_obj.submit_publication
+
+        def _make_spy(orig):
+            def _spy_submit(tenant, key, channel, *args, **kwargs):
+                writes.append((tenant, key, channel))
+                return orig(tenant, key, channel, *args, **kwargs)
+            return _spy_submit
+
+        conn_obj.submit_publication = _make_spy(orig_submit)  # type: ignore[method-assign]
+
+    def _resolve_connector(_tenant, task):
+        account = (task.get("request_snapshot") or {}).get("account")
+        return connectors_by_account.get(account, ota_connector)
+
+    def _make_wb(actor_id: str) -> WorkbenchService:
+        repo = PostgresWorkbenchRepository(lambda: repo_db.connect(app_database_url), actor_id=actor_id)
+
+        def _store_session(context):
+            @contextmanager
+            def _open():
+                with repo_db.connect(app_database_url) as s_conn:
+                    s = StoreSession(s_conn, organization_id=session.org, actor_id=context.actor["actor_id"])
+                    yield s, s.switch(context.tenant_id)
+
+            return _open()
+
+        return WorkbenchService(
+            repository=repo, connector=ota_connector,
+            connector_resolver=_resolve_connector, store_session=_store_session,
+        )
+
+    def _db_now(*, add_seconds: float = 0.0) -> str:
+        with repo_db.connect(app_database_url) as t_conn:
+            with t_conn.transaction():
+                ts = t_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
+        if add_seconds:
+            ts = ts + timedelta(seconds=add_seconds)
+        return ts.isoformat()
+
+    wb_mgr = _make_wb(manager_actor_id)
+    wb_mgr2 = _make_wb(manager_2_id)
+    wb_mgr3 = _make_wb(manager_3_id)
+    wb_mgr4 = _make_wb(manager_4_id)
+    wb_op = _make_wb(operator_actor_id)
+    mgr_ctx = AuthenticatedContext(
+        t_a, manager_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+    mgr2_ctx = AuthenticatedContext(
+        t_a, manager_2_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+    mgr3_ctx = AuthenticatedContext(
+        t_a, manager_3_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+    mgr4_ctx = AuthenticatedContext(
+        t_a, manager_4_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+    op_ctx = AuthenticatedContext(
+        t_a, operator_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+    other_store_ctx = AuthenticatedContext(
+        t_b, manager_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+
+    # Policy-authorized work (approved by manager_1): preview in SET TRANSACTION READ ONLY first,
+    # then dispatch via OPERATOR and complete on readback.
+    pw_id = policy_run["work"]["id"]
+    p_auth_id = policy_run["authorization"]["id"]
+    p_child = next(t for t in policy_run["execution_tasks"] if t["kind"] == "ACTION")
+    p_child_item_id = p_child["request_snapshot"]["item_id"]
+    with repo_db.connect(app_database_url) as ro_conn:
+        with ro_conn.transaction():
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
+            ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
+            ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            ro_now = ro_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
+            p_use = ro_auth.repository.get_authorization_use(t_a, p_auth_id)
+            assert p_use is not None
+            assert ro_auth.is_execution_authorization_effective(
+                tenant_id=t_a, authorization_id=p_auth_id, now=ro_now,
+                child_task_id=ref(t_a, p_child["id"]),
+            ) is True
+            assert ro_conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND (locktype = 'tuple'
+                          OR mode IN ('RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'))"""
+            ).fetchone()[0] == 0
+            assert ro_conn.execute(
+                "SELECT authorization_use_id, manifest_item_id FROM execution_task WHERE tenant_id=%s AND id=%s",
+                (t_a, p_child["id"]),
+            ).fetchone() == (None, None)
+            assert ro_auth.repository.get_idempotency(t_a, p_use["id"], "item", p_child_item_id) is None
+    after_dispatch = wb_op.run_worker_tick(t_a, pw_id, _db_now())
+    assert after_dispatch["status"] == "WAITING_EXTERNAL"
+    assert writes == [(t_a, p_child["business_key"], "OTA")]
+    wb_op.run_worker_tick(t_a, pw_id, _db_now(add_seconds=10))
+    assert len(writes) == 1
+    ota_connector.advance_review(t_a, p_child["business_key"], "LIVE_VERIFIED")
+    done_policy = wb_op.run_worker_tick(t_a, pw_id, _db_now(add_seconds=120))
+    assert done_policy["status"] == "COMPLETED"
+
+    with session.command(session.switch(t_a)) as ctx:
+        effect = InsightService().review_improvement_effect(
+            ctx.conn, tenant_id=t_a, proposal_id=policy_run["proposal"]["id"], revision=1,
+            now=(now + timedelta(minutes=3)).isoformat(),
+        )
+        assert effect["summary_state"] == "UPDATED_AWAITING_OBSERVATION"
+        assert effect["causality"] == "not_established"
+        assert effect["execution"]["authorization_mode"] == "STANDING_POLICY"
+
+    # Commercial decision: OPERATOR, missing context, and cross-store rejected.
+    aw_id, a_dec = approved_case["work"]["id"], approved_case["decision"]
+    a_binding = {
+        "decision_id": a_dec["id"],
+        "if_match_revision": a_dec["revision"],
+        "if_match_payload_hash": a_dec["payload_hash"],
+    }
+    assert "decision_card" not in wb_op.get_work_status(t_a, aw_id, context=op_ctx)
+    with pytest.raises(PermissionError):
+        wb_op.request_decision_with_nonce(
+            t_a, aw_id, now_iso, a_dec["expires_at"], actor=operator_actor, binding=a_binding, context=op_ctx,
+        )
+    with pytest.raises(PermissionError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, aw_id, now_iso, a_dec["expires_at"], actor=manager_actor, binding=a_binding, context=None,
+        )
+    with pytest.raises(PermissionError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, aw_id, now_iso, a_dec["expires_at"], actor=manager_actor, binding=a_binding, context=other_store_ctx,
+        )
+
+    # MANAGER 1 reads, reissues nonce, approves; peer MANAGER 2 dispatches once and completes.
+    detail = wb_mgr.get_work_status(t_a, aw_id, context=mgr_ctx)
+    assert detail["can_review_improvement"] and detail["decision_card"]["decision_id"] == a_dec["id"]
+    _, _, nonce = wb_mgr.request_decision_with_nonce(
+        t_a, aw_id, now_iso, a_dec["expires_at"], actor=manager_actor, binding=a_binding, context=mgr_ctx,
+    )
+    approved_work = wb_mgr.submit_decision(
+        t_a, a_dec["id"], now_iso, "approve", a_dec["revision"], a_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+    assert approved_work["status"] == "RUNNING" and approved_work["revision"] == 3
+    with session.command(session.switch(t_a)) as ctx:
+        a_approval_id = ctx.conn.execute(
+            """SELECT id::text FROM approval_record
+               WHERE tenant_id = %s AND decision_id = %s
+               ORDER BY reviewed_revision DESC LIMIT 1""",
+            (t_a, a_dec["id"]),
+        ).fetchone()[0]
+    # Verify approval_manager_retained exposes only a boolean without relaxing RLS or roster visibility.
+    with wb_op._repo.short_tx(t_a) as op_conn:
+        assert op_conn.execute("SELECT approval_manager_retained(%s)", (a_approval_id,)).fetchone()[0] is True
+        assert op_conn.execute("SELECT count(*) FROM store_membership").fetchone()[0] == 1
+        assert op_conn.execute("SELECT * FROM store_roster()").fetchall() == []
+    with wb_mgr2._repo.short_tx(t_a) as mgr2_conn:
+        assert mgr2_conn.execute("SELECT approval_manager_retained(%s)", (a_approval_id,)).fetchone()[0] is True
+    with repo_db.connect(app_database_url) as viewer_conn:
+        with full_v1.store_transaction(viewer_conn, tenant_id=t_a, actor_id=viewer_actor_id):
+            assert viewer_conn.execute("SELECT approval_manager_retained(%s)", (a_approval_id,)).fetchone()[0] is False
+    with wb_mgr._repo.short_tx(t_b) as b_conn:
+        assert b_conn.execute("SELECT approval_manager_retained(%s)", (a_approval_id,)).fetchone()[0] is False
+    with pytest.raises(DecisionNotPendingError):
+        wb_mgr.submit_decision(
+            t_a, a_dec["id"], now_iso, "approve", a_dec["revision"], a_dec["payload_hash"],
+            approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=nonce,
+            idempotency_key=_uid(), context=mgr_ctx,
+        )
+    a_tasks = wb_mgr._repo.list_tasks_for_work(t_a, aw_id)
+    a_child = next(t for t in a_tasks if t["kind"] == "ACTION")
+    a_auth_id = approved_work["authority_context"]["execution_authorization_id"]["id"]
+    a_child_item_id = a_child["request_snapshot"]["item_id"]
+    # Commercial decision preview in SET TRANSACTION READ ONLY as peer MANAGER 2: no locks, no binding.
+    with repo_db.connect(app_database_url) as ro_conn:
+        with ro_conn.transaction():
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
+            ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (manager_2_id,))
+            ro_auth = wb_mgr2._repo.build_auth_service(ro_conn, t_a)
+            ro_now = ro_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
+            a_use = ro_auth.repository.get_authorization_use(t_a, a_auth_id)
+            assert a_use is not None
+            assert ro_auth.is_execution_authorization_effective(
+                tenant_id=t_a, authorization_id=a_auth_id, now=ro_now,
+                child_task_id=ref(t_a, a_child["id"]),
+            ) is True
+            assert ro_conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND (locktype = 'tuple'
+                          OR mode IN ('RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'))"""
+            ).fetchone()[0] == 0
+            assert ro_conn.execute(
+                "SELECT authorization_use_id, manifest_item_id FROM execution_task WHERE tenant_id=%s AND id=%s",
+                (t_a, a_child["id"]),
+            ).fetchone() == (None, None)
+            assert ro_auth.repository.get_idempotency(t_a, a_use["id"], "item", a_child_item_id) is None
+    # Dispatch precheck MUST lock rows and persist child binding; subsequent tick remains idempotent.
+    with wb_mgr2._repo.short_tx(t_a) as dispatch_conn:
+        dispatch_auth = wb_mgr2._repo.build_auth_service(dispatch_conn, t_a)
+        dispatch_auth.precheck_before_dispatch(
+            tenant_id=t_a, authorization_id=a_auth_id, now=_db_now(),
+            child_task_id=ref(t_a, a_child["id"]),
+        )
+        held_modes = {
+            r[0]
+            for r in dispatch_conn.execute(
+                "SELECT mode FROM pg_locks WHERE pid = pg_backend_pid()"
+            ).fetchall()
+        }
+        assert "RowShareLock" in held_modes
+        assert "RowExclusiveLock" in held_modes
+        assert dispatch_conn.execute(
+            "SELECT authorization_use_id::text, manifest_item_id FROM execution_task WHERE tenant_id=%s AND id=%s",
+            (t_a, a_child["id"]),
+        ).fetchone() == (a_use["id"], a_child_item_id)
+        assert dispatch_auth.repository.get_idempotency(t_a, a_use["id"], "item", a_child_item_id) is not None
+    wb_mgr2.run_worker_tick(t_a, aw_id, _db_now())
+    assert writes[-1] == (t_a, a_child["business_key"], "OTA") and len(writes) == 2
+    ota_connector.advance_review(t_a, a_child["business_key"], "LIVE_VERIFIED")
+    done_approved = wb_mgr2.run_worker_tick(t_a, aw_id, _db_now(add_seconds=120))
+    assert done_approved["status"] == "COMPLETED"
+    with session.command(session.switch(t_a)) as ctx:
+        eff_app = InsightService().review_improvement_effect(
+            ctx.conn, tenant_id=t_a, proposal_id=approved_case["proposal"]["id"], revision=1,
+            now=(now + timedelta(minutes=3)).isoformat(),
+        )
+        assert eff_app["execution"]["authorization_mode"] == "COMMERCIAL_DECISION"
+        assert eff_app["causality"] == "not_established"
+
+    # Same-version two-channel (DIRECT + OTA, both access_revision=1): approve -> OPERATOR dispatches ->
+    # OTA DONE + DIRECT FAILED -> PARTIAL without borrowing evidence.
+    tcw_id, tc_dec = two_chan_case["work"]["id"], two_chan_case["decision"]
+    tc_binding = {
+        "decision_id": tc_dec["id"],
+        "if_match_revision": tc_dec["revision"],
+        "if_match_payload_hash": tc_dec["payload_hash"],
+    }
+    _, _, tc_nonce = wb_mgr.request_decision_with_nonce(
+        t_a, tcw_id, now_iso, tc_dec["expires_at"], actor=manager_actor, binding=tc_binding, context=mgr_ctx,
+    )
+    tc_running = wb_mgr.submit_decision(
+        t_a, tc_dec["id"], now_iso, "approve", tc_dec["revision"], tc_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=tc_nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+    assert tc_running["status"] == "RUNNING" and tc_running["revision"] == 3
+    tc_actions = {
+        t["request_snapshot"]["channel"]: t
+        for t in wb_mgr._repo.list_tasks_for_work(t_a, tcw_id) if t["kind"] == "ACTION"
+    }
+    assert set(tc_actions) == {"DIRECT", "OTA"}
+    wb_op.run_worker_tick(t_a, tcw_id, _db_now())
+    assert len(writes) == 4
+    assert {w[1] for w in writes[-2:]} == {tc_actions["DIRECT"]["business_key"], tc_actions["OTA"]["business_key"]}
+    ota_connector.advance_review(t_a, tc_actions["OTA"]["business_key"], "LIVE_VERIFIED")
+    direct_connector.advance_review(t_a, tc_actions["DIRECT"]["business_key"], "REJECTED")
+    tc_partial = wb_op.run_worker_tick(t_a, tcw_id, _db_now(add_seconds=120))
+    assert tc_partial["status"] == "PARTIAL"
+    conds = {c["condition_id"]: c for c in tc_partial["completion_conditions"]}
+    assert conds[f"item:{ota_item['item_id']}"]["satisfied"] is True
+    assert conds[f"item:{ota_item['item_id']}"].get("evidence_ref")
+    assert conds[f"item:{direct_item['item_id']}"]["satisfied"] is False
+    assert "evidence_ref" not in conds[f"item:{direct_item['item_id']}"]
+    tc_status = wb_mgr.get_work_status(t_a, tcw_id, context=mgr_ctx)
+    assert tc_status["channels"] == {"DIRECT": "rejected", "OTA": "live"}
+    writes_before_guards = len(writes)
+
+    # Defer path cancels with zero tasks and zero external writes.
+    dw_id, d_dec = deferred_case["work"]["id"], deferred_case["decision"]
+    d_binding = {
+        "decision_id": d_dec["id"],
+        "if_match_revision": d_dec["revision"],
+        "if_match_payload_hash": d_dec["payload_hash"],
+    }
+    _, _, d_nonce = wb_mgr.request_decision_with_nonce(
+        t_a, dw_id, now_iso, d_dec["expires_at"], actor=manager_actor, binding=d_binding, context=mgr_ctx,
+    )
+    deferred_work = wb_mgr.submit_decision(
+        t_a, d_dec["id"], now_iso, "defer", d_dec["revision"], d_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=d_nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+    assert deferred_work["status"] == "CANCELLED"
+    assert wb_mgr._repo.list_tasks_for_work(t_a, dw_id) == []
+    assert len(writes) == writes_before_guards
+
+    # General (unbatched) improvement is rejected by _review_digest on BOTH reissue and submit.
+    gw_id, g_dec_row = general_case["work"]["id"], general_case["decision"]
+    g_binding = {
+        "decision_id": g_dec_row["id"],
+        "if_match_revision": g_dec_row["revision"],
+        "if_match_payload_hash": g_dec_row["payload_hash"],
+    }
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, gw_id, now_iso, g_dec_row["expires_at"], actor=manager_actor, binding=g_binding, context=mgr_ctx,
+        )
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.submit_decision(
+            t_a, g_dec_row["id"], now_iso, "approve", g_dec_row["revision"], g_dec_row["payload_hash"],
+            approved_by=manager_actor, verified_actor_ref="session:mgr",
+            nonce_id=general_case["confirmation_nonce"], idempotency_key=_uid(), context=mgr_ctx,
+        )
+    assert wb_mgr._repo.list_tasks_for_work(t_a, gw_id) == []
+
+    # Decision type mismatch (IMPROVEMENT + SERVICE_REVISION_APPROVAL) rejected across read/reissue/submit/_review_digest.
+    assert "decision_card" not in wb_mgr.get_work_status(t_a, mm_work_id, context=mgr_ctx)
+    mm_binding = {"decision_id": mm_dec_id, "if_match_revision": 1, "if_match_payload_hash": payload_hash(mm_payload)}
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, mm_work_id, now_iso, expiry, actor=manager_actor, binding=mm_binding, context=mgr_ctx,
+        )
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.submit_decision(
+            t_a, mm_dec_id, now_iso, "approve", 1, payload_hash(mm_payload),
+            approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id="unused",
+            idempotency_key=_uid(), context=mgr_ctx,
+        )
+    with wb_mgr._repo.short_tx(t_a) as mm_conn:
+        with pytest.raises(AuthorizationStaleError):
+            wb_mgr._repo._review_digest(mm_conn, t_a, mm_work_id, 2, mm_dec_id, 1, manager_actor)
+    assert wb_mgr._repo.list_tasks_for_work(t_a, mm_work_id) == []
+
+    # Approve revoke_case by manager_2 and demote_case by manager_3, then revoke/demote them -> zero dispatch.
+    rw_id, r_dec = revoke_case["work"]["id"], revoke_case["decision"]
+    _, _, r_nonce = wb_mgr2.request_decision_with_nonce(
+        t_a, rw_id, now_iso, r_dec["expires_at"], actor=manager_2_actor,
+        binding={"decision_id": r_dec["id"], "if_match_revision": r_dec["revision"], "if_match_payload_hash": r_dec["payload_hash"]},
+        context=mgr2_ctx,
+    )
+    wb_mgr2.submit_decision(
+        t_a, r_dec["id"], now_iso, "approve", r_dec["revision"], r_dec["payload_hash"],
+        approved_by=manager_2_actor, verified_actor_ref="session:mgr2", nonce_id=r_nonce,
+        idempotency_key=_uid(), context=mgr2_ctx,
+    )
+    dmw_id, dm_dec = demote_case["work"]["id"], demote_case["decision"]
+    _, _, dm_nonce = wb_mgr3.request_decision_with_nonce(
+        t_a, dmw_id, now_iso, dm_dec["expires_at"], actor=manager_3_actor,
+        binding={"decision_id": dm_dec["id"], "if_match_revision": dm_dec["revision"], "if_match_payload_hash": dm_dec["payload_hash"]},
+        context=mgr3_ctx,
+    )
+    wb_mgr3.submit_decision(
+        t_a, dm_dec["id"], now_iso, "approve", dm_dec["revision"], dm_dec["payload_hash"],
+        approved_by=manager_3_actor, verified_actor_ref="session:mgr3", nonce_id=dm_nonce,
+        idempotency_key=_uid(), context=mgr3_ctx,
+    )
+    with session.command(session.switch(t_a)) as ctx:
+        change_member(ctx, manager_2_id)
+        change_member(ctx, manager_3_id, login=login, role="OPERATOR")
+    # Negative preview in SET TRANSACTION READ ONLY after approver revocation: False, no locks/writes.
+    r_auth_id = wb_mgr._repo.get_work_row(t_a, rw_id)["authority_context"]["execution_authorization_id"]["id"]
+    r_child = next(t for t in wb_mgr._repo.list_tasks_for_work(t_a, rw_id) if t["kind"] == "ACTION")
+    with repo_db.connect(app_database_url) as ro_conn:
+        with ro_conn.transaction():
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
+            ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
+            ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            ro_now = ro_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
+            assert ro_auth.is_execution_authorization_effective(
+                tenant_id=t_a, authorization_id=r_auth_id, now=ro_now,
+                child_task_id=ref(t_a, r_child["id"]),
+            ) is False
+            assert ro_conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND (locktype = 'tuple'
+                          OR mode IN ('RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'))"""
+            ).fetchone()[0] == 0
+    for blocked_wid in (rw_id, dmw_id):
+        for wb in (wb_mgr, wb_op):
+            with pytest.raises(AuthorizationError):
+                wb.run_worker_tick(t_a, blocked_wid, _db_now())
+    # Re-granting manager_2 as MANAGER must NOT resurrect previously revoked approval.
+    with session.command(session.switch(t_a)) as ctx:
+        change_member(ctx, manager_2_id, login=login, role="MANAGER")
+    for wb in (wb_mgr, wb_mgr2, wb_op):
+        with pytest.raises(AuthorizationError):
+            wb.run_worker_tick(t_a, rw_id, _db_now())
+    assert len(writes) == writes_before_guards
+
+    # Explicitly revoking an approval record blocks approval_manager_retained and dispatch.
+    raw_id, ra_dec = rev_approval_case["work"]["id"], rev_approval_case["decision"]
+    _, _, ra_nonce = wb_mgr.request_decision_with_nonce(
+        t_a, raw_id, now_iso, ra_dec["expires_at"], actor=manager_actor,
+        binding={"decision_id": ra_dec["id"], "if_match_revision": ra_dec["revision"], "if_match_payload_hash": ra_dec["payload_hash"]},
+        context=mgr_ctx,
+    )
+    wb_mgr.submit_decision(
+        t_a, ra_dec["id"], now_iso, "approve", ra_dec["revision"], ra_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=ra_nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+    with session.command(session.switch(t_a)) as ctx:
+        ra_approval_id = ctx.conn.execute(
+            """SELECT id::text FROM approval_record
+               WHERE tenant_id = %s AND decision_id = %s
+               ORDER BY reviewed_revision DESC LIMIT 1""",
+            (t_a, ra_dec["id"]),
+        ).fetchone()[0]
+        approval_repository.revoke_approval(
+            ctx.conn, tenant_id=t_a, revocation_id=_uid(), approval_id=ra_approval_id,
+            revoked_by=manager_actor, reason="revoked for guard test",
+            effective_at=ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat(),
+        )
+        assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (ra_approval_id,)).fetchone()[0] is False
+    for wb in (wb_mgr, wb_op):
+        with pytest.raises(AuthorizationError):
+            wb.run_worker_tick(t_a, raw_id, _db_now())
+    assert len(writes) == writes_before_guards
+
+    # Approver membership expiry after approval blocks approval_manager_retained and dispatch.
+    with session.command(session.switch(t_a)) as ctx:
+        mgr4_now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
+        mgr4_expiry = mgr4_now + timedelta(seconds=4.0)
+        change_member(ctx, manager_4_id, login=login, role="MANAGER", expires_at=mgr4_expiry)
+    emw_id, em_dec = exp_mgr_case["work"]["id"], exp_mgr_case["decision"]
+    _, _, em_nonce = wb_mgr4.request_decision_with_nonce(
+        t_a, emw_id, mgr4_now.isoformat(), em_dec["expires_at"], actor=manager_4_actor,
+        binding={"decision_id": em_dec["id"], "if_match_revision": em_dec["revision"], "if_match_payload_hash": em_dec["payload_hash"]},
+        context=mgr4_ctx,
+    )
+    wb_mgr4.submit_decision(
+        t_a, em_dec["id"], mgr4_now.isoformat(), "approve", em_dec["revision"], em_dec["payload_hash"],
+        approved_by=manager_4_actor, verified_actor_ref="session:mgr4", nonce_id=em_nonce,
+        idempotency_key=_uid(), context=mgr4_ctx,
+    )
+    with session.command(session.switch(t_a)) as ctx:
+        em_approval_id = ctx.conn.execute(
+            """SELECT id::text FROM approval_record
+               WHERE tenant_id = %s AND decision_id = %s
+               ORDER BY reviewed_revision DESC LIMIT 1""",
+            (t_a, em_dec["id"]),
+        ).fetchone()[0]
+        assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (em_approval_id,)).fetchone()[0] is True
+        while ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc) <= mgr4_expiry:
+            time.sleep(0.1)
+        time.sleep(0.1)
+        assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (em_approval_id,)).fetchone()[0] is False
+    for wb in (wb_mgr, wb_op):
+        with pytest.raises(AuthorizationError):
+            wb.run_worker_tick(t_a, emw_id, (mgr4_expiry + timedelta(seconds=1)).isoformat())
+    assert len(writes) == writes_before_guards
+
+    # Approve ver_approved_case while v1 is latest, then publish v2 -> reissue, submit, and dispatch ALL rejected.
+    vaw_id, va_dec = ver_approved_case["work"]["id"], ver_approved_case["decision"]
+    _, _, va_nonce = wb_mgr.request_decision_with_nonce(
+        t_a, vaw_id, now_iso, va_dec["expires_at"], actor=manager_actor,
+        binding={"decision_id": va_dec["id"], "if_match_revision": va_dec["revision"], "if_match_payload_hash": va_dec["payload_hash"]},
+        context=mgr_ctx,
+    )
+    wb_mgr.submit_decision(
+        t_a, va_dec["id"], now_iso, "approve", va_dec["revision"], va_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=va_nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+    with session.command(session.switch(t_a)) as ctx:
+        v2_content = {"name": "Tea Tour", "description": "V2 updated"}
+        v2_approval_id, v2_approved_at = _approval(
+            ctx.conn, t_a, north["work"], ver_service_id, 2, v2_content, [("OTA", north["account"])],
+        )
+        publication_repository.create_service_version(
+            ctx.conn, tenant_id=t_a, version_id=ver_v2_id, service_id=ver_service_id,
+            version=2, base_version=1, content=v2_content, change_diff={"description": "V2 updated"},
+            content_hash=payload_hash(v2_content), approval_id=v2_approval_id, approved_at=v2_approved_at,
+        )
+    vpw_id, vp_dec = ver_pending_case["work"]["id"], ver_pending_case["decision"]
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, vpw_id, now_iso, vp_dec["expires_at"], actor=manager_actor,
+            binding={"decision_id": vp_dec["id"], "if_match_revision": vp_dec["revision"], "if_match_payload_hash": vp_dec["payload_hash"]},
+            context=mgr_ctx,
+        )
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.submit_decision(
+            t_a, vp_dec["id"], now_iso, "approve", vp_dec["revision"], vp_dec["payload_hash"],
+            approved_by=manager_actor, verified_actor_ref="session:mgr",
+            nonce_id=ver_pending_case["confirmation_nonce"], idempotency_key=_uid(), context=mgr_ctx,
+        )
+    assert wb_mgr._repo.list_tasks_for_work(t_a, vpw_id) == []
+    with pytest.raises(AuthorizationError):
+        wb_mgr.run_worker_tick(t_a, vaw_id, _db_now())
+    assert len(writes) == writes_before_guards
+
+    # Approve blocked_after_approve while channel access is still enabled; disable before dispatch.
+    bw_id, b_dec = blocked_after_approve["work"]["id"], blocked_after_approve["decision"]
+    b_binding = {
+        "decision_id": b_dec["id"],
+        "if_match_revision": b_dec["revision"],
+        "if_match_payload_hash": b_dec["payload_hash"],
+    }
+    _, _, b_nonce = wb_mgr.request_decision_with_nonce(
+        t_a, bw_id, now_iso, b_dec["expires_at"], actor=manager_actor, binding=b_binding, context=mgr_ctx,
+    )
+    wb_mgr.submit_decision(
+        t_a, b_dec["id"], now_iso, "approve", b_dec["revision"], b_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=b_nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+
+    # Disabling channel access rejects pending stale_case AND blocks pre-dispatch on blocked_after_approve.
+    with session.command(session.switch(t_a)) as ctx:
+        publication_repository.set_channel_access(
+            ctx.conn, tenant_id=t_a, channel="OTA", connector_account_id=north["account"],
+            environment="MOCK", publication_enabled=False, reason="paused",
+        )
+    sw_id, s_dec = stale_case["work"]["id"], stale_case["decision"]
+    s_binding = {
+        "decision_id": s_dec["id"],
+        "if_match_revision": s_dec["revision"],
+        "if_match_payload_hash": s_dec["payload_hash"],
+    }
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, sw_id, now_iso, s_dec["expires_at"], actor=manager_actor, binding=s_binding, context=mgr_ctx,
+        )
+    assert wb_mgr._repo.list_tasks_for_work(t_a, sw_id) == []
+    with pytest.raises(AuthorizationError):
+        wb_mgr.run_worker_tick(t_a, bw_id, _db_now())
+    # Negative preview in SET TRANSACTION READ ONLY after channel disable: False, no locks/writes.
+    b_auth_id = wb_mgr._repo.get_work_row(t_a, bw_id)["authority_context"]["execution_authorization_id"]["id"]
+    b_child = next(t for t in wb_mgr._repo.list_tasks_for_work(t_a, bw_id) if t["kind"] == "ACTION")
+    with repo_db.connect(app_database_url) as ro_conn:
+        with ro_conn.transaction():
+            ro_conn.execute("SET TRANSACTION READ ONLY")
+            ro_conn.execute("SELECT set_config('app.tenant_id', %s, true)", (t_a,))
+            ro_conn.execute("SELECT set_config('app.actor_id', %s, true)", (operator_actor_id,))
+            ro_auth = wb_op._repo.build_auth_service(ro_conn, t_a)
+            ro_now = ro_conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc).isoformat()
+            assert ro_auth.is_execution_authorization_effective(
+                tenant_id=t_a, authorization_id=b_auth_id, now=ro_now,
+                child_task_id=ref(t_a, b_child["id"]),
+            ) is False
+            assert ro_conn.execute(
+                """SELECT count(*) FROM pg_locks
+                   WHERE pid = pg_backend_pid()
+                     AND (locktype = 'tuple'
+                          OR mode IN ('RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock'))"""
+            ).fetchone()[0] == 0
+    assert len(writes) == writes_before_guards
+
+    # Expired decision fails closed with zero tasks/writes.
+    ew_id, e_dec = exp_case["work"]["id"], exp_case["decision"]
+    deadline = datetime.fromisoformat(e_dec["expires_at"])
+    with session.command(session.switch(t_a)) as ctx:
+        while ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc) <= deadline:
+            time.sleep(0.1)
+    time.sleep(0.1)
+    with pytest.raises(DecisionNotPendingError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, ew_id, (deadline + timedelta(seconds=1)).isoformat(), e_dec["expires_at"],
+            actor=manager_actor, binding={
+                "decision_id": e_dec["id"],
+                "if_match_revision": e_dec["revision"],
+                "if_match_payload_hash": e_dec["payload_hash"],
+            }, context=mgr_ctx,
+        )
+    assert wb_mgr._repo.list_tasks_for_work(t_a, ew_id) == []
+
+    # SERVICE_REVISION regression via OPERATOR still works end-to-end.
+    sr_now = _db_now()
+    sr_text = "新增平日下午茶席時段，現場中文接待。"
+    sr_work = wb_op.propose_service_revision(
+        t_a, ref(t_a, north["case"]), operator_actor,
+        now=sr_now, due_at=expiry, merchant_text=sr_text,
+        fields={
+            "name": "午後茶席", "content": sr_text,
+            "price": {"amount_minor_units": "68000", "currency": "TWD", "currency_scale_ref": "twd-v1"},
+            "duration_minutes": 60, "capacity": 4, "available_times": "平日 14:00",
+            "onsite_note": "中文", "channels": ["WEB"],
+        },
+    )
+    wb_op.submit_missing_input(t_a, sr_work["id"], now=sr_now, asset_waived=True)
+    _, sr_dec, sr_nonce = wb_op.request_decision_with_nonce(
+        t_a, sr_work["id"], now=sr_now, expires_at=expiry, actor=operator_actor,
+    )
+    sr_running = wb_op.submit_decision(
+        t_a, sr_dec["id"], sr_now, "approve", sr_dec["revision"], sr_dec["payload_hash"],
+        approved_by=operator_actor, verified_actor_ref="session:op", nonce_id=sr_nonce,
+        idempotency_key=_uid(), context=op_ctx,
+    )
+    assert sr_running["status"] == "RUNNING"
