@@ -24,12 +24,9 @@
 // lease-evidence／transfer-evidence／takeover-evidence 三個唯讀核對動作，分別接線
 // services.conversations.lease_operation_evidence.read_lease_operation_evidence、
 // services.conversations.transfer_evidence.read_transfer_attempt_evidence 與
-// services.conversations.work_takeover_evidence.read_work_takeover_evidence。這裡用
-// api.command() 直接呼叫（不經過 Interaction.submit()／#pending——這些動作本身是唯讀
-// 查核，不是會寫入或觸發操作的命令），在 recheck 作為「以其他管道獨立確定
-// 結果」後呼叫 Interaction.forget() 的依據（見 interaction.mjs forget() 的既有說明）；
-// 失敗或未查核到時完全不影響既有流程，繼續交由 interaction.mjs 既有的弱證據查核與人工
-// 確認收尾，不是取代、是補一條更快、更可信的確認管道。
+// services.conversations.work_takeover_evidence.read_work_takeover_evidence。
+// 前兩項由本頁查核，Work 由 Interaction.checkWorkLease() 查核。唯讀查核不另建待查鍵，
+// 核實原事件後以 Interaction.forget() 解除該鍵。
 import { application, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
 import { canMarkNotification, identifier, reportReference, scheduleCommands, text, validate } from './forms.mjs';
 import { Interaction, isWorkLease } from './interaction.mjs';
@@ -1184,7 +1181,7 @@ export function mount(doc, fetchSession) {
       }
     }
     const focused = doc.activeElement?.id;
-    const pendingWorkContinuation = currentLease(state.route)?.continuation;
+    const pendingWorkContinuation = currentLease()?.continuation;
     const pendingWork = state.route?.group === 'work' && ui.pendingWork();
     const before = pressed && field(pressed)?.getBoundingClientRect();
     const thread = state.route?.group === 'thread' && state.data
@@ -1259,9 +1256,8 @@ export function mount(doc, fetchSession) {
 
   // Thread 租約及尚未送出的人工輸入按原 Thread 隔離。第二段一旦送出就只以 Work 待查鍵為準。
   const leases = new Map();
-  function currentLease(route = ui.state.route) {
-    const id = route?.group === 'thread' ? route.id : route?.leaseThreadId;
-    if (id) return leases.get(ui.resourceKey({ group: 'thread', id }));
+  function currentLease() {
+    if (ui.state.route?.group === 'thread') return leases.get(ui.resourceKey());
   }
 
   // pendingLeaseAttempt 獨立保留最初送出的 event_id、attempt、action 與 epoch。
@@ -1389,12 +1385,12 @@ export function mount(doc, fetchSession) {
       }
       return;
     }
-    if (state.data?.work_id !== route.id || (state.data.case_id && state.data.case_id !== pending.body.case_id)) return;
     if (await ui.checkWorkLease(token) === 'VERIFIED' && ui.state.token === token) await finishWork(route);
   }
 
   // RETURN 一旦成立就不能再以原 HUMAN_ACTIVE 租約併入 Work。先核對同一筆接手，
   // 不相符、查無證據或尚有其他待查操作時，只開啟原工作，保留返回對話的路徑。
+  let checkingRelease;
   async function beforeLeaseChange(act, pending) {
     const { route, data, token } = ui.state;
     const { active_work, active_case, ownership } = data.header;
@@ -1403,9 +1399,16 @@ export function mount(doc, fetchSession) {
     if (act === 'release' && pending.action === 'take-over' && pending.unknown &&
         expected?.thread_id === route.id && pending.body.case_id === active_case?.id &&
         expected.attempt_id === ownership.handoff_attempt?.id && expected.owner_epoch === ownership.owner_epoch) {
-      const outcome = await ui.checkWorkLease(token);
-      if (ui.state.token !== token) return false;
-      if (outcome === 'VERIFIED') return true;
+      // 查核期間 Thread 仍可操作。同頁連按須等第一筆完成，離頁後的新查核不受舊頁影響。
+      if (checkingRelease === token) return false;
+      checkingRelease = token;
+      try {
+        const outcome = await ui.checkWorkLease(token);
+        if (!outcome || ui.state.token !== token) return false;
+        if (outcome === 'VERIFIED') return true;
+      } finally {
+        if (checkingRelease === token) checkingRelease = undefined;
+      }
     }
     await ui.open({ ...work, leaseThreadId: route.id },
       { entry: 'home-heading', trigger: act + '-btn', fallback: 'thread-heading' });
@@ -1419,7 +1422,7 @@ export function mount(doc, fetchSession) {
     const reading = ui.open(route);
     const { token } = ui.state;
     await reading;
-    if (ui.state.token !== token || currentLease()?.continuation !== continuation) return;
+    if (ui.state.token !== token || leases.get(thread)?.continuation !== continuation) return;
     const expected_lease = { thread_id: continuation.threadId, attempt_id: continuation.attempt?.id ?? null,
       owner_epoch: continuation.fromEpoch + 1 };
     const [action, body] = continuation.act === 'claim' ?
@@ -1431,9 +1434,9 @@ export function mount(doc, fetchSession) {
     // 只有通過驗證並建立 Work 原鍵，才能交由 Interaction 追蹤。之後 Thread 不得再續送一次。
     if (sent.phase !== 'SUBMITTING' || sent.pending?.action !== action) return request;
     leases.delete(thread);
-    await request;
+    const received = await request;
     const result = ui.state;
-    if (result.phase === 'RECEIVED' && result.token === sent.token + 1) return finishWork(route);
+    if (result.phase === 'RECEIVED' && result.token === received) return finishWork(route);
     // 明確拒絕也可能是先前同一租約已經成立。查不到則保留衝突，不能當作失聯重送。
     if (result.token !== sent.token || result.phase !== 'ERROR' || action !== 'take-over') return;
     const outcome = await ui.checkWorkLease(result.token, sent.pending);
@@ -1884,8 +1887,8 @@ export function mount(doc, fetchSession) {
       return guarded(async () => {
         const request = ui.resend(token);
         const sent = ui.state.token;
-        await request;
-        if (ui.state.phase === 'RECEIVED' && ui.state.token === sent + 1) return finishWork(route);
+        const received = await request;
+        if (ui.state.phase === 'RECEIVED' && ui.state.token === received) return finishWork(route);
         if (ui.state.token === sent && ui.state.phase === 'CHECK_ORIGINAL') await recheckWork();
       });
     }

@@ -394,6 +394,8 @@ export class Interaction {
     const { case_id, expected_lease } = body;
     const { thread_id, attempt_id, owner_epoch } = expected_lease ?? {};
     if (!isWorkLease(action) || !text(thread_id) || !text(case_id) || !Number.isSafeInteger(owner_epoch)) return;
+    if (pending && route.group === 'work' &&
+        (data?.work_id !== id || (data.case_id && data.case_id !== case_id))) return;
     const thread = { group: 'thread', id: thread_id };
     let outcome = 'FAILED';
     try {
@@ -418,7 +420,7 @@ export class Interaction {
     if (token !== this.#serial || this.#pending.get(resource) !== pending) return;
     if (outcome === 'VERIFIED') {
       if (pending) this.forget({ group: 'work', id }, pending.key);
-    } else if (route.group === 'work' && pending && data?.work_id === id) {
+    } else if (route.group === 'work' && pending) {
       this.#state.workCheck = outcome;
       this.#state.canRetry = outcome === 'NOT_FOUND' && text(body.reason);
     }
@@ -456,6 +458,7 @@ export class Interaction {
       if (current !== this.#serial) return;
       ++this.#serial;
       this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };
+      return this.#serial;
     } catch (error) {
       if (current !== this.#serial && !(context === this.#session?.context && sessionError(error))) return;
       this.#fail(error);
@@ -596,6 +599,7 @@ export class Interaction {
     return copy(this.#drafts.get(this.#draftKey(action))?.fields);
   }
 
+  // submit 和 resend 成功時回傳結果畫面的 token，讓後續導覽只接續自己的回應。
   async submit(token, action, fields = this.draft(action)) {
     const { route, actions, version, data } = this.#state;
     check(token === this.#serial && actions.includes(action), 'STALE_FORM');
@@ -693,6 +697,7 @@ export class Interaction {
       }
       ++this.#serial;
       this.#drafts.delete(draft);
+      return this.#serial;
     } catch (error) {
       if (current !== this.#serial && this.#pending.get(resource) !== pending) {
         if (context === this.#session?.context && sessionError(error)) this.#fail(error);
