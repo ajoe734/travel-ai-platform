@@ -2484,3 +2484,162 @@ test('從對話按接手後租約再次變動，不能以舊畫面接手另一�
   assert.equal(ui.state.data.header.ownership.owner_epoch, 9);
   assert.match(html(), /原租約.*無法確認/);
 });
+
+// 只改 HTTP 回傳的活動關聯。原工作與租約識別仍取自失聯時真正送出的請求。
+function projectActivity({ srv, timeline }, patch) {
+  srv.addRoute(timelinePath, async () => {
+    const data = await timeline().json();
+    return json({ ...data, header: { ...data.header, ...patch } });
+  });
+}
+
+for (const [change, patch] of [
+  ['換 Work', { active_work: ref('s2') }],
+  ['換 Case', { active_case: ref('c2') }],
+  ['無活動 Work', { active_work: null, active_work_status: 'UNKNOWN' }],
+  ['無活動 Case', { active_case: null, active_case_status: 'UNKNOWN' }],
+]) {
+  for (const action of ['take-over', 'return-to-ai']) for (const entry of ['原查核頁', '清單']) {
+    test(`${action} 後再次排隊且${change}，從${entry}查核可回到 s1 操作，不能宣稱成功`, async () => {
+      const desk = await leaseDesk(action);
+      const { x, srv, ui, ownership, send, open, html, calls, written } = desk;
+      await send();
+      const key = ui.state.pending.key;
+      const writes = written();
+      queueAgain(ownership);
+      projectActivity(desk, patch);
+      if (entry === '清單') {
+        await x.click('back');
+        await x.click('back');
+        await open('work');
+        assert.equal(ui.state.pending.key, key);
+      }
+      const start = srv.requests.length;
+      await x.click('recheck');
+      assert.match(html(), /原租約.*無法確認/);
+      assert.doesNotMatch(html(), /查核暫時失敗|再次送出|交還成功|接手成功/);
+      const status = '/v1/workbench/works/s1/status';
+      assert.deepEqual(srv.requests.slice(start).map(r => r.path), [status, timelinePath,
+        ...(action === 'take-over' ? [takeoverEvidence] : []), entry === '清單' ? status : timelinePath]);
+      if (action === 'take-over') assert.deepEqual(calls(takeoverEvidence)[0].body,
+        { case_id: 'c1', work_id: 's1', attempt_id: 'attempt-1', owner_epoch: 4 });
+      if (entry === '原查核頁') {
+        assert.equal(ui.state.route.group, 'thread');
+        assert.equal(ui.state.data.header.ownership.owner_epoch, 7);
+        await x.click('back');
+        await open('work');
+      }
+      assert.equal(ui.state.route.id, 's1');
+      checkUnlockedWork(desk);
+      assert.deepEqual(written(), writes);
+    });
+  }
+
+  // 原 Thread DOM 的交還案例在這裡續驗 epoch 推進後的結果，包含第一段失聯與人工確認。
+  test(`人工確認後 return-to-ai 失聯，AI_ACTIVE 加一但${change}，提示無法確認且不重送`, async () => {
+    const desk = await leaseDesk('return-to-ai');
+    const { x, srv, ui, ownership, send, open, html, calls } = desk;
+    srv.addRoute(releasePath, () => {
+      Object.assign(ownership, { state: 'AI_RESUME_PENDING', owner_epoch: 4 });
+      throw new TypeError('response lost');
+    });
+    await send();
+    await x.click('recheck');
+    await x.click('recheck');
+    assert.equal(calls(returnPath).length, 0);
+    await x.click('confirm-return-to-ai');
+    assert.equal(calls(returnPath).length, 1);
+    assert.equal(ui.state.pending.action, 'return-to-ai');
+    assert.equal(ui.state.route.id, 's1');
+    Object.assign(ownership, { state: 'AI_ACTIVE', owner: ref('ai'), owner_epoch: 5 });
+    projectActivity(desk, patch);
+    await x.click('recheck');
+    assert.equal(ui.state.route.group, 'thread');
+    assert.match(html(), /原租約.*無法確認/);
+    assert.doesNotMatch(html(), /交還成功|已交還|查核暫時失敗/);
+    await x.click('back');
+    await open('work');
+    checkUnlockedWork(desk);
+    assert.equal(calls(releasePath).length, 1);
+    assert.equal(calls(returnPath).length, 1);
+  });
+}
+
+for (const action of ['take-over', 'return-to-ai']) {
+  test(`${action} 租約未變但換 Work，讀取成功仍待查，禁止拿原畫面再送`, async () => {
+    const desk = await leaseDesk(action);
+    const { x, ui, send, html, written, applied } = desk;
+    await send();
+    const key = ui.state.pending.key;
+    projectActivity(desk, { active_work: ref('s2') });
+    await x.click('recheck');
+    assert.equal(ui.state.pending.key, key);
+    assert.match(html(), /結果尚未確認/);
+    assert.doesNotMatch(html(), /查核暫時失敗|再次送出|原租約已失效|data-act="stop"|data-act="schedule"/);
+    await assert.rejects(ui.resend(ui.state.token), /STALE_FORM/);
+    projectActivity(desk, { active_work: ref('s1') });
+    applied();
+    await x.click('recheck');
+    assert.equal(ui.state.route.group, 'thread');
+    assert.equal(ui.pendingWork(), undefined);
+    assert.doesNotMatch(html(), /原租約.*無法確認/);
+    assert.equal(written().length, 2);
+  });
+
+  test(`${action} 查核時活動關聯缺欄或跨店，即使 epoch 已推進也不能解除`, async () => {
+    const desk = await leaseDesk(action);
+    const { x, ui, ownership, send, html, calls } = desk;
+    await send();
+    const key = ui.state.pending.key;
+    queueAgain(ownership);
+    for (const patch of [{ active_case: undefined }, { active_work: undefined },
+      { active_case: { tenant_id: 'B', id: 'c1' } }, { active_work: { id: 's2' } }]) {
+      projectActivity(desk, patch);
+      await x.click('recheck');
+      assert.equal(ui.state.pending.key, key);
+      assert.match(html(), /查核暫時失敗/);
+      assert.doesNotMatch(html(), /再次送出|原租約已失效/);
+    }
+    assert.equal(calls(takeoverEvidence).length, 0);
+  });
+
+  test(`${action} 查核期間只換 Work，不能依原 Thread 畫面續送下一次租約操作`, async () => {
+    const desk = await leaseDesk(action);
+    const { x, ui, send, applied, ownership, written, html, open } = desk;
+    await send();
+    const claim = action === 'return-to-ai';
+    if (claim) queueAgain(ownership);
+    else applied();
+    await x.click('back');
+    assert.equal(ui.state.data.header.active_work.id, 's1');
+    projectActivity(desk, { active_work: ref('s2') });
+    x.input(claim ? 'take-over-reason' : 'return-summary', '原工作限定');
+    await x.click(claim ? 'claim' : 'release');
+    assert.equal(ui.state.route.group, 'thread');
+    assert.equal(ui.state.data.header.active_work.id, 's2');
+    if (claim) assert.match(html(), /原租約.*無法確認/);
+    else assert.doesNotMatch(html(), /無法確認|查核暫時失敗/);
+    await x.click('back');
+    await open('work');
+    checkUnlockedWork(desk);
+    assert.equal(written().length, 2);
+  });
+}
+
+test('take-over 租約已推進且換 Work，查到本人原事件仍核實成功', async () => {
+  const desk = await leaseDesk('take-over');
+  const { x, ui, ownership, send, applied, html, open, written, calls } = desk;
+  await send();
+  queueAgain(ownership);
+  projectActivity(desk, { active_work: ref('s2') });
+  applied();
+  await x.click('recheck');
+  assert.equal(ui.state.data.header.active_work.id, 's2');
+  assert.doesNotMatch(html(), /無法確認|查核暫時失敗|再次送出/);
+  assert.deepEqual(calls(takeoverEvidence).map(r => r.body),
+    [{ case_id: 'c1', work_id: 's1', attempt_id: 'attempt-1', owner_epoch: 4 }]);
+  await x.click('back');
+  await open('work');
+  checkUnlockedWork(desk);
+  assert.equal(written().length, 2);
+});
