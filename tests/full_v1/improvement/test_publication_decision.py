@@ -728,6 +728,7 @@ def readback_batch(monkeypatch):
     action["status"] = "DONE"
     proof = _mk_readback_evidence(str(uuid4()), action["id"], action["request_snapshot"]["account"], "ext-a", NOW)
     state["evidence"] = [dict(proof, tenant_id=TENANT, work_id=work["id"])]
+    state["publication_binding"]["trusted_refs"] = {action["id"]: ["ext-a"]}
     state["work"] = _run_aggregate_with_stub_repos(
         tenant_id=TENANT, case_id=work["case_id"], work_state={"work": work},
         tasks_state=state["tasks"], evidence_state=state["evidence"], now=NOW,
@@ -742,6 +743,104 @@ def test_single_channel_original_key_readback(monkeypatch, readback_batch):
     execution = effect["execution"]
     assert execution["channels"] == []
     assert (execution["live_channels"], execution["unfinished_channels"]) == (["DIRECT"], [])
+
+
+def test_original_authority_wins_in_both_orders_and_fails_closed(monkeypatch, readback_batch):
+    state = readback_batch
+    original, = state["authorizations"]
+    other = dict(original, id=str(uuid4()), approval_refs=[], grant_refs=[{"tenant_id": TENANT, "id": str(uuid4())}])
+    for rows in ([other, original], [original, other]):
+        view = _effect(monkeypatch, dict(state, authorizations=rows))["execution"]
+        assert view["authorization_mode"] == "COMMERCIAL_DECISION" and view["live_channels"] == ["DIRECT"]
+    for rows in ([], [other], [dict(original, approval_refs=[])], [dict(original, work_id=str(uuid4()))],
+                 [dict(original, tenant_id=str(uuid4()))], [original, original]):
+        view = _effect(monkeypatch, dict(state, authorizations=rows))["execution"]
+        assert view["authorization_mode"] == "NONE" and view["live_channels"] == []
+
+
+def test_readback_requires_original_batch_proposal_and_tasks(monkeypatch, readback_batch):
+    state = readback_batch
+    other = str(uuid4())
+    binding, work, proposal = state["publication_binding"], state["work"], state["proposal"]
+    auth, = state["authorizations"]
+    group, action = sorted(state["tasks"], key=lambda t: t["kind"] == "ACTION")
+    for change in (
+        {"publication_binding": None},
+        *({"publication_binding": dict(binding, **{field: value})} for field, value in (
+            ("proposal_id", other), ("proposal_revision", 2), ("authorization_id", other), ("use_id", other),
+            ("root_task_id", other), ("request_hash", "0" * 64), ("environment", None),
+        )),
+        {"work": dict(work, authority_context=None)},
+        {"work": dict(work, authority_context={"execution_authorization_id": {"tenant_id": other, "id": auth["id"]}})},
+        {"work": dict(work, case_id=other)},
+        {"proposal": dict(proposal, tenant_id=other)},
+        {"proposal": dict(proposal, work_id=other)},
+        {"proposal": dict(proposal, content_diff={"description": "另一份內容"})},
+        {"authorizations": [dict(auth, capabilities=["publication.read"])]},
+        {"authorizations": [dict(auth, manifest_hash="0" * 64)]},
+        {"tasks": [dict(group, authorization_use_id=other), action]},
+        {"tasks": [dict(group, request_snapshot=dict(group["request_snapshot"], purpose="OTHER")), action]},
+        {"tasks": [group, action, action]},
+        {"tasks": [group]},
+        *({"tasks": [group, dict(action, **{field: value})]} for field, value in (
+            ("tenant_id", other), ("work_id", other), ("parent_task_id", other), ("business_key", other),
+            ("postcondition_version", "improvement-v1"), ("request_hash", "0" * 64), ("kind", "GROUP"),
+            ("postcondition", dict(action["postcondition"], channel="OTA")),
+            ("request_snapshot", dict(action["request_snapshot"], resource_revision=2)),
+        )),
+    ):
+        execution = _effect(monkeypatch, state | change)["execution"]
+        assert (execution["live_channels"], execution["unfinished_channels"]) == ([], []), change
+
+    # 觀察期仍可查歷史版次；不能把最新提案改標為舊版來取得發布進度。
+    proposal["revision"] = 2
+    insight_repository.lock_observation_binding.return_value["revision"] = 2
+    for revision in (1, 2):
+        effect = _effect(monkeypatch, state, revision)
+        assert effect["proposal_revision"] == revision and effect["execution"]["live_channels"] == []
+
+
+def test_done_cannot_replace_an_item_receipt_or_readback(monkeypatch, readback_batch):
+    state = readback_batch
+    other = str(uuid4())
+    binding, work = state["publication_binding"], state["work"]
+    condition, = work["completion_conditions"]
+    proof, = state["evidence"]
+    group, action = sorted(state["tasks"], key=lambda t: t["kind"] == "ACTION")
+    for change in (
+        {"evidence": []},
+        *({"evidence": [dict(proof, **{field: value})]} for field, value in (
+            ("tenant_id", other), ("work_id", other), ("task_id", other), ("id", other),
+            ("source_account", other), ("environment", "PRODUCTION"), ("source_revision", "2"),
+            ("verified_at", None), ("external_ref", "ext-b"), ("payload_hash", None),
+            ("verifier_version", ""), ("evidence_type", "CHANNEL_PUBLICATION_MANUAL_REPORT"),
+        )),
+        {"publication_binding": dict(binding, items={})},
+        {"publication_binding": dict(binding, environment="PRODUCTION")},
+        {"publication_binding": dict(binding, events=[{"event_type": "execution.dispatch_started",
+            "payload": {"task_id": action["id"], "bound_account_id": other}}])},
+        {"work": dict(work, completion_conditions=[dict(condition, evidence_ref=other)])},
+        {"work": dict(work, completion_conditions=[dict(condition, satisfied=False)])},
+        *({"tasks": [group, dict(action, **{field: value})]} for field, value in (
+            ("manifest_item_id", other), ("authorization_use_id", other), ("status", "FAILED"),
+            ("status", "UNKNOWN"), ("status", "WAITING"), ("status", "VERIFYING"),
+        )),
+    ):
+        execution = _effect(monkeypatch, state | change)["execution"]
+        assert (execution["live_channels"], execution["unfinished_channels"]) == ([], ["DIRECT"]), change
+
+
+def test_official_publications_keep_their_own_progress_and_time(monkeypatch, readback_batch):
+    pending = {"id": str(uuid4()), "channel": "DIRECT", "status": "PENDING",
+               "desired_version": "2", "observed_version": "1", "failure_reason": None}
+    live = dict(pending, id=str(uuid4()), channel="OTA", status="LIVE", observed_version="2")
+    state = dict(readback_batch, publications=[pending, live])
+    effect = _effect(monkeypatch, state)
+    assert effect == _effect(monkeypatch, dict(state, publication_binding=None))
+    execution = effect["execution"]
+    assert (execution["live_channels"], execution["unfinished_channels"]) == (["OTA"], ["DIRECT"])
+    assert execution["partial_execution"] is True and execution["effective_at"] == NOW
+    assert [p["publication_id"] for p in execution["channels"]] == [pending["id"], live["id"]]
 
 
 @pytest.mark.parametrize("second_channel", ["OTA", "DIRECT"])
@@ -792,6 +891,18 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
     if second_channel == "OTA":
         assert channels(partial, p_tasks, [ev_a]) == (["DIRECT"], ["OTA"], True)
         assert channels(done, t_list, [ev_a, ev_b]) == (["DIRECT", "OTA"], [], False)
+        assert channels(done, t_list[::-1], [ev_b, ev_a]) == (["DIRECT", "OTA"], [], False)
+        assert channels(done, t_list, [ev_a, dict(ev_b, source_revision="9")]) == (["DIRECT"], ["OTA"], True)
+        waiting = deepcopy(p_tasks)
+        next(t for t in waiting if t["id"] == ev_b["task_id"])["status"] = "WAITING"
+        effect = _effect(monkeypatch, dict(
+            state, work=dict(partial, status="WAITING_EXTERNAL"), tasks=waiting,
+            evidence=[dict(ev_a, tenant_id=TENANT, work_id=running["id"])],
+        ))
+        assert effect["execution"]["partial_execution"] is True
+        assert effect["execution"]["live_channels"] == ["DIRECT"]
+        assert effect["execution"]["effective_at"] is None
+        assert effect["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
     else:
         assert channels(partial, p_tasks, [ev_a]) == ([], ["DIRECT"], True)
         assert channels(done, t_list, [ev_a, ev_b]) == (["DIRECT"], [], False)
