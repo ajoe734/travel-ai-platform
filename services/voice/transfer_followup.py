@@ -21,30 +21,35 @@ class ContactGrant:
 GrantLookup = Callable[[str, str, str], ContactGrant | None]
 
 
-def reply_plan(grant: ContactGrant | None, *, tenant_id: str, case_id: str,
-               session_id: str, now: datetime) -> dict[str, str]:
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def reply_plan(lookup: GrantLookup | None, *, tenant_id: str, case_id: str, session_id: str,
+               clock: Callable[[], datetime]) -> tuple[datetime, dict[str, str]]:
+    """查回授權後才取時，回覆安排與其事件沿用同一時間。"""
+    grant = lookup(tenant_id, case_id, session_id) if lookup is not None else None
+    now = clock()
     if (isinstance(grant, ContactGrant)
             and (grant.tenant_id, grant.case_id, grant.session_id) == (tenant_id, case_id, session_id)
             and grant.channel in ("CALLBACK", "MESSAGE")
             and isinstance(grant.contact_ref, str) and grant.contact_ref.strip()
             and isinstance(grant.grant_ref, str) and grant.grant_ref.strip()
-            and isinstance(grant.expires_at, datetime) and grant.expires_at.tzinfo
+            and isinstance(grant.expires_at, datetime) and grant.expires_at.utcoffset() is not None
             and grant.expires_at > now):
-        return {"mode": grant.channel, "contact_ref": grant.contact_ref,
-                "grant_ref": grant.grant_ref, "expires_at": grant.expires_at.isoformat()}
-    return {"mode": "IN_SESSION_ONLY"}
+        return now, {"mode": grant.channel, "contact_ref": grant.contact_ref,
+                     "grant_ref": grant.grant_ref, "expires_at": grant.expires_at.isoformat()}
+    return now, {"mode": "IN_SESSION_ONLY"}
 
 
 def retain_followup(conn: Any, *, tenant_id: str, case_id: str, session_id: str,
                     transfer_id: str, reason: str, provider_result_ref: str | None,
-                    lookup: GrantLookup | None) -> None:
+                    lookup: GrantLookup | None, clock: Callable[[], datetime]) -> None:
     # 呼叫端已鎖住 transfer、session 與原案。以同一識別對應唯一 Work。
     case = case_repository.get_case(conn, tenant_id=tenant_id, case_id=case_id)
     if case is None:
         raise RuntimeError("transfer case unavailable")
-    grant = lookup(tenant_id, case_id, session_id) if lookup else None
-    now = datetime.now(timezone.utc)
-    plan = reply_plan(grant, tenant_id=tenant_id, case_id=case_id, session_id=session_id, now=now)
+    now, plan = reply_plan(lookup, tenant_id=tenant_id, case_id=case_id, session_id=session_id, clock=clock)
     work_repository.create_work(
         conn, tenant_id=tenant_id, work_id=transfer_id, case_id=case_id,
         work_type="VOICE_TRANSFER_FOLLOWUP", objective="接續原案並確認旅客收到回覆",
