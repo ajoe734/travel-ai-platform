@@ -3,28 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-
-// 只承認這次畫面真的畫出來的 id、data-act 與 data-item。
-function environment() {
-  const elements = new Map();
-  let clickHandler, html = '';
-  const e = id => {
-    if (!elements.has(id)) elements.set(id, { id, value: '', focused: false, focus() { this.focused = true; } });
-    return elements.get(id);
-  };
-  Object.defineProperty(e('threadApp'), 'innerHTML', { get: () => html, set(value) { html = value; } });
-  return {
-    e,
-    doc: {
-      getElementById: id => id === 'threadApp' || html.includes(` id="${id}"`) ? e(id) : undefined,
-      addEventListener(kind, fn) { if (kind === 'click') clickHandler = fn; },
-    },
-    click(act, item) {
-      assert.ok(html.includes(`data-act="${act}"${item ? ` data-item="${item}"` : ''}`), `畫面上沒有 ${act} ${item ?? ''}`);
-      return clickHandler({ preventDefault() {}, target: { closest: () => ({ dataset: { act, item } }) } });
-    },
-  };
-}
+import { environment, fillProposal } from './workbench_dom.mjs';
 
 const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 async function flush() { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); }
@@ -46,15 +25,20 @@ const DECISIONS = {
 };
 
 // 兩筆待決定的伺服器替身。欄位與 services/application/decisions.py 相同，正式行為由資料庫與瀏覽器案例核對。
-async function openDecisions({ context = TENANT_A, change = {} } = {}) {
-  const srv = server({ context });
+async function openDecisions({ context = TENANT_A, change = {}, srv = server({ context }) } = {}) {
   const cards = Object.fromEntries(Object.entries(DECISIONS).map(([key, card]) => [key, { ...card, revision: 1,
     payload_hash: key.repeat(32), status: 'PENDING', can_decide: true, selected_option_id: null, decided_by: null, work_status: 'RUNNING',
     amount: '3600', currency: 'TWD', expires_at: '2099-12-20T12:00:00Z', reason: `<原因> ${key}`, evidence_summary: `證據 ${key}`,
     impact: `影響 ${key}`, ...change }]));
   const sent = [];
-  srv.addRoute('/v1/decisions', () => json({ view_state: 'READY', items: Object.entries(cards)
-    .filter(([, card]) => card.status === 'PENDING').map(([id, card]) => ({ ...card, id })) }));
+  const unavailable = new Set(), paused = new Set();
+  srv.addRoute('/v1/decisions', () => {
+    const items = Object.entries(cards)
+      .filter(([id, card]) => !unavailable.has(id) && !paused.has(id) && card.status === 'PENDING')
+      .map(([id, card]) => ({ ...card, id }));
+    return json({ view_state: items.length || unavailable.size || paused.size ? 'READY' : 'EMPTY', items,
+      ...(unavailable.size ? { unavailable: unavailable.size } : {}), ...(paused.size ? { paused: paused.size } : {}) });
+  });
   for (const [key, action] of [['w9', 'approve'], ['p1', 'decide']]) {
     const base = `/v1/${cards[key].kind}s/${key}`;
     srv.addRoute(`${base}/challenge`, () => json({ ...cards[key], ...(cards[key].status === 'PENDING' && cards[key].can_decide ? { nonce: `n-${key}` } : {}) }));
@@ -73,7 +57,7 @@ async function openDecisions({ context = TENANT_A, change = {} } = {}) {
   await flush();
   x.click('open-decisions');
   await flush();
-  return { srv, x, m, cards, sent, html: () => x.e('threadApp').innerHTML,
+  return { srv, x, m, cards, sent, unavailable, paused, html: () => x.e('threadApp').innerHTML,
     async open(key) { x.click('open-decision', key); await flush(); },
     async choose(index) {
       for (const i of [0, 1]) x.e(`decision-option-${i}`).checked = i === index;
@@ -317,4 +301,2345 @@ test('首頁標題之後先到 Thread ID，必要處理事項在開啟 Thread �
   await flush();
   const controls = [...x.e('threadApp').innerHTML.matchAll(/<(?:input|button)\b[^>]*? id="([^"]+)"/g)].map(match => match[1]);
   assert.deepEqual(controls.slice(0, 3), ['thread-id-input', 'open-thread-btn', 'open-decisions-btn']);
+});
+
+test('渠道暫停時提示重新整理，不要求重做報價，也保留其他項目', async () => {
+  const d = await openDecisions();
+  d.paused.add('w9');
+  d.x.click('recheck');
+  await flush();
+  assert.match(d.html(), /id="decisions-paused"[^>]*>[^<]*1 筆[^<]*渠道[^<]*重新整理/);
+  assert.doesNotMatch(d.html(), /open-decision-w9|decisions-empty/);
+  assert.match(d.html(), /open-decision-p1/);
+  d.unavailable.add('p1');
+  d.x.click('recheck');
+  await flush();
+  assert.match(d.html(), /id="decisions-unavailable"[^>]*>有 1 筆/);
+  assert.match(d.html(), /id="decisions-paused"[^>]*>另有 1 筆/);
+  assert.doesNotMatch(d.html(), /open-decision-|decisions-empty/);
+  d.unavailable.clear();
+  d.paused.add('p1');
+  d.x.click('recheck');
+  await flush();
+  assert.match(d.html(), /id="decisions-paused"[^>]*>有 2 筆/);
+  assert.doesNotMatch(d.html(), /重新報價|重新試算|decisions-empty|decisions-unavailable|open-decision-/);
+  d.paused.clear();
+  d.x.click('recheck');
+  await flush();
+  assert.match(d.html(), /open-decision-w9/);
+  assert.doesNotMatch(d.html(), /decisions-paused/);
+  assert.deepEqual(d.sent, []);
+});
+
+const revision = {
+  work_id: 's1', work_type: 'SERVICE_REVISION', objective: '服務改版 <茶席>', case_id: 'c1',
+  status: 'WAITING_INPUT', waiting_input: { missing_fields: ['asset_ref', 'rights_confirmed'] },
+};
+
+async function revisionList(change = {}, context = TENANT_A) {
+  const srv = server({ context });
+  const work = { ...revision, ...change };
+  srv.addRoute('/v1/works', () => json({ items: [work] }));
+  srv.addRoute('/v1/workbench/works/s1/status', () => json(work));
+  const x = environment();
+  const sent = [];
+  const m = mount(x.doc, (path, options) => {
+    if (options.method === 'POST') sent.push({ path, body: JSON.parse(options.body) });
+    return srv.fetchSession(path, options);
+  });
+  x.e('login-owner').value = 'staff';
+  await m.handle('login');
+  await x.click('open-works');
+  return { ...x, m, srv, work, sent, html: () => x.e('threadApp').innerHTML };
+}
+
+async function openRevision(change, context) {
+  const d = await revisionList(change, context);
+  await d.click('open-work', 's1');
+  return d;
+}
+
+const ref = id => ({ tenant_id: 'A', id });
+const observed = '2026-12-20T02:03:00Z';
+const schedulePath = '/v1/workbench/works/s1/schedule';
+const stopPath = '/v1/workbench/works/s1/stop';
+function scheduled(change = {}) {
+  return { status: 'WAITING_EXTERNAL', waiting_input: null, work_type: 'BOOKING',
+    available_actions: ['stop'], stop_requested: false, reconcile: ['t1'],
+    publication_tasks: [
+      { task_id: 't1', operation: 'publication.update', channel: 'WEB', status: 'WAITING', schedule: {
+        control: 'ACTIVE', sequence: 7, reconcile: true, due_at: observed, schedule_state: 'PENDING',
+        available_actions: ['PAUSED', 'STOPPED'], ...change } },
+      { task_id: 't2', operation: 'publication.read', channel: 'PHONE', status: 'NEW' },
+      { task_id: 't3', operation: 'publication.update', channel: 'PARTNER', status: 'DONE' },
+    ] };
+}
+
+test('依現有渠道排程實際可用動作暫停、恢復與停止，每次以畫面原狀態及原控制序號送出再查回', async () => {
+  const d = await openRevision(scheduled());
+  const schedule = d.work.publication_tasks[0].schedule;
+  assert.ok(d.html().includes('排程已啟用') && d.html().includes(observed) && d.html().includes('已送出的操作仍須查核'));
+  assert.ok(!d.html().includes('schedule-command-t2') && !d.html().includes('schedule-command-t3'));
+  await d.click('schedule', 't1');
+  assert.equal(d.sent.length, 0);
+  assert.match(d.e('work-error').textContent, /請選擇/);
+  d.srv.addRoute(schedulePath, options => {
+    const { command } = JSON.parse(options.body);
+    assert.ok(options.headers['Idempotency-Key']);
+    schedule.sequence += 3;
+    schedule.control = command;
+    schedule.available_actions = command === 'STOPPED' ? [] : [command === 'ACTIVE' ? 'PAUSED' : 'ACTIVE', 'STOPPED'];
+    if (command === 'ACTIVE') {
+      schedule.due_at = '2026-12-25T00:00:00Z';
+      schedule.schedule_state = 'SCHEDULED';
+    }
+    return json({ task_id: 't1', schedule });
+  });
+  for (const [command, label, before, sequence] of [
+    ['PAUSED', '排程已暫停', 'ACTIVE', 7], ['ACTIVE', '排程已啟用', 'PAUSED', 10], ['STOPPED', '排程已停止', 'ACTIVE', 13],
+  ]) {
+    assert.ok(d.html().includes(`<option value="${command}">`));
+    assert.ok(!d.html().includes(`<option value="${before}">`));
+    d.input('schedule-command-t1', command);
+    await Promise.all([d.click('schedule', 't1'), d.click('schedule', 't1')]);
+    assert.deepEqual(d.sent.at(-1), { path: schedulePath, body: { task_id: 't1', command,
+      expected_control: before, expected_sequence: sequence } });
+    assert.ok(d.html().includes(label) && !d.m.ui.state.pending);
+    if (command === 'ACTIVE') assert.ok(d.html().includes('下次預定時間') && d.html().includes(schedule.due_at));
+  }
+  assert.equal(d.sent.length, 3);
+  assert.doesNotMatch(d.html(), /data-act="schedule"/);
+  assert.ok(d.html().includes('已送出，仍須查核'));
+});
+
+test('未授權、未組裝、終止或不完整的排程不會因一般寫權而可用，篡改分項、狀態或序號也不送出', async () => {
+  const readonly = { ...TENANT_A, capabilities: ['workbench:read'] };
+  for (const [work, context] of [
+    [scheduled(), readonly], [{ ...scheduled({ available_actions: [] }), available_actions: [] }],
+    [{ ...scheduled(), stop_requested: true }], [{ ...scheduled(), available_actions: [], publication_tasks: [] }],
+    [{ ...scheduled({ control: 'STOPPED' }), available_actions: [] }],
+    [{ ...scheduled({ sequence: 0 }), available_actions: [] }],
+    [{ ...scheduled({ task_id: 'other' }), available_actions: [] }],
+    [{ ...scheduled({ tenant_id: 'other' }), available_actions: [] }],
+  ]) {
+    const d = await openRevision(work, context);
+    assert.doesNotMatch(d.html(), /data-act="(stop|schedule)"/);
+    await d.m.handle('schedule', 't1');
+    await d.m.handle('stop');
+    assert.deepEqual(d.sent, []);
+  }
+  const d = await openRevision(scheduled());
+  const { token } = d.m.ui.state;
+  for (const change of [{ task_id: 't2' }, { expected_sequence: 9 }, { expected_sequence: true },
+    { expected_control: 'PAUSED' }, { command: 'ACTIVE' }, { command: 'SEND' }, { extra: 'other' }]) {
+    await assert.rejects(d.m.ui.submit(token, 'schedule', {
+      task_id: 't1', command: 'PAUSED', expected_sequence: 7, expected_control: 'ACTIVE', ...change,
+    }));
+  }
+  await assert.rejects(d.m.ui.submit(token, 'stop', { reason: '改天', extra: true }));
+  assert.deepEqual(d.sent, []);
+});
+
+test('排程回覆中斷或查回仍是舊版時暫停寫入，其他分項的新序號不能解鎖原項', async () => {
+  for (const lost of [true, false]) {
+    const d = await openRevision(scheduled());
+    d.srv.addRoute(schedulePath, () => {
+      if (lost) throw new Error('回覆中斷');
+      return json({ task_id: 't1', schedule: { control: 'PAUSED', sequence: 8 } });
+    });
+    d.input('schedule-command-t1', 'PAUSED');
+    await d.click('schedule', 't1');
+    assert.ok(d.m.ui.state.pending?.unknown && d.html().includes('請勿重新送出'));
+    assert.doesNotMatch(d.html(), /data-act="(schedule|stop)"/);
+    d.work.publication_tasks[1].schedule = scheduled({ sequence: 17 }).publication_tasks[0].schedule;
+    await d.click('recheck');
+    assert.ok(d.m.ui.state.pending?.unknown);
+    Object.assign(d.work.publication_tasks[0].schedule, { control: 'PAUSED', sequence: 8, available_actions: ['ACTIVE'] });
+    await d.click('recheck');
+    assert.ok(!d.m.ui.state.pending && d.html().includes('排程已暫停'));
+    assert.equal(d.sent.length, 1);
+  }
+});
+
+test('排程版本衝突只重讀最新狀態，撤權則清空工作', async () => {
+  for (const status of [409, 403]) {
+    const d = await openRevision(scheduled());
+    d.srv.addRoute(schedulePath, () => json({ code: status === 409 ? 'VERSION_CONFLICT' : 'SCOPE_DENIED' }, status));
+    d.input('schedule-command-t1', 'PAUSED');
+    await d.click('schedule', 't1');
+    assert.doesNotMatch(d.html(), /data-act="(stop|schedule)"/);
+    if (status === 403) {
+      assert.equal(d.m.ui.state.phase, 'DENIED');
+      assert.ok(!d.html().includes('WEB'));
+    } else {
+      assert.match(d.html(), /工作或排程已更新/);
+      d.work.publication_tasks[0].schedule.sequence = 11;
+      await d.click('recheck');
+      assert.equal(d.m.ui.state.data.publication_tasks[0].schedule.sequence, 11);
+    }
+    assert.equal(d.sent.length, 1);
+  }
+});
+
+test('停止工作前區分未送、在途及完成，停止後已成立訂位保留，仍能查核原操作', async () => {
+  const d = await openRevision(scheduled());
+  assert.match(d.html(), /未送出，停止時將取消　PHONE　查核發布/);
+  assert.match(d.html(), /已送出，仍須查核　WEB　發布變更/);
+  assert.match(d.html(), /已完成，停止後保留　PARTNER　發布變更/);
+  assert.match(d.html(), /已成立的訂位不會取消/);
+  d.input('stop-reason', '  ');
+  await d.click('stop');
+  assert.equal(d.sent.length, 0);
+  assert.match(d.e('work-error').textContent, /原因/);
+  d.srv.addRoute(stopPath, () => {
+    d.work.stop_requested = true;
+    d.work.available_actions = [];
+    d.work.publication_tasks[1].status = 'CANCELLED';
+    Object.assign(d.work.publication_tasks[0].schedule, { control: 'STOPPED', available_actions: [] });
+    return json({ work: { id: 's1', tenant_id: 'A' }, cancelled: ['t2'], reconcile: ['t1'] });
+  });
+  d.input('stop-reason', ' 停止後續 ');
+  await Promise.all([d.click('stop'), d.click('stop')]);
+  assert.deepEqual(d.sent, [{ path: stopPath, body: { reason: '停止後續' } }]);
+  assert.ok(d.html().includes('已記錄停止要求') && d.html().includes('等待外部回覆'));
+  assert.match(d.html(), /PHONE　查核發布<\/strong>　已取消/);
+  assert.match(d.html(), /PARTNER　發布變更<\/strong>　已核對/);
+  assert.doesNotMatch(d.html(), /data-act="(stop|schedule)"/);
+  await d.click('recheck');
+  assert.equal(d.sent.length, 1);
+});
+
+test('停止工作回覆遺失時只查原工作，未見停止紀錄前不可再寫', async () => {
+  const d = await openRevision({ available_actions: ['stop'] });
+  d.srv.addRoute(stopPath, () => { throw new Error('回覆遺失'); });
+  d.input('stop-reason', '停止');
+  await d.click('stop');
+  assert.ok(d.m.ui.state.pending.unknown);
+  assert.doesNotMatch(d.html(), /data-act="(stop|input)"/);
+  Object.assign(d.work, { status: 'CANCELLED', stop_requested: true, available_actions: [], waiting_input: null });
+  await d.click('recheck');
+  assert.ok(!d.m.ui.state.pending && d.html().includes('已記錄停止要求'));
+  assert.equal(d.sent.length, 1);
+});
+
+function published() {
+  return {
+    status: 'WAITING_EXTERNAL', waiting_input: null, channels: { WEB: 'live', PARTNER: 'pending' },
+    publication_tasks: [
+      { task_id: 't2', operation: 'publication.update', channel: 'PARTNER', status: 'UNKNOWN' },
+      { task_id: 't1', operation: 'publication.update', channel: 'WEB', status: 'DONE' },
+    ],
+    waiting_external: { waiting_reason: 'RESULT_UNKNOWN', task_refs: [ref('t2')], next_check_at: '2026-12-21T11:00:00Z',
+      responsible: { actor_kind: 'AI_AGENT', actor_id: 'private-actor' } },
+    completion_evidence: [{ ...ref('ev-web'), task_id: ref('t1'), work_id: ref('s1'), environment: 'SANDBOX',
+      evidence_type: 'CHANNEL_PUBLICATION_READBACK', source_revision: '2', payload_ref: 'private-payload',
+      observed_at: observed, verified_at: observed, external_ref: 'private-reference', source_account: 'private-account' }],
+    attempts: { t1: [{ ...ref('a1'), task_id: 't1', attempt_kind: 'DISPATCH', attempt_no: 1, request_hash: 'private-hash',
+      started_at: observed, observations: [{ tenant_id: 'A', attempt_id: 'a1', sequence: 1, observed_at: observed, outcome: 'PENDING' }] }],
+      t2: [{ ...ref('a2'), task_id: 't2', attempt_kind: 'RECONCILE', attempt_no: 2, started_at: observed, observations: [] }] },
+  };
+}
+
+test('依任務識別配對工作分項、送出與查回時間、已核對證據，未完成的渠道仍可獨立查核', async () => {
+  const d = await openRevision(published());
+  for (const part of ['渠道 1/2 已核對生效', 'WEB　已確認生效', 'PARTNER　等待查核', '外部結果未知',
+    '接續處理　助理', '下次查核', d.work.waiting_external.next_check_at, '尚無回覆', observed, '測試環境', '來源版本 2']) {
+    assert.ok(d.html().includes(part), part);
+  }
+  assert.match(d.html(), /PARTNER　發布變更[^]*?查回[^]*?尚無回覆[^]*?WEB　發布變更[^]*?送出[^]*?已受理/);
+  assert.match(d.html(), /查核證據[^]*?WEB　發布變更[^]*?渠道發布查回[^]*?ev-web/);
+  assert.doesNotMatch(d.html(), /private-|已列入完成紀錄|完成時間/);
+  d.work.waiting_external.waiting_reason = 'KNOWN_PENDING';
+  d.work.publication_tasks[0].status = 'WAITING';
+  await d.click('recheck');
+  assert.ok(d.html().includes('外部已受理') && !d.html().includes('結果未知'));
+  assert.deepEqual(d.sent, []);
+});
+
+test('部分完成保留成功、未完成原因與接續責任，明確失敗與取消分別顯示', async () => {
+  const owner = { actor_kind: 'EMPLOYEE', actor_id: 'staff' };
+  const d = await openRevision({
+    status: 'PARTIAL', waiting_input: null,
+    partial_summary: { as_of: observed, completed_items: ['WEB'], incomplete_items: [
+      { item: 'PARTNER', reason: '<拒絕>', follow_up_work_ref: ref('next-1') }] },
+    escalations: [{ status: 'OPEN', reason: '檢查需求', owner, due_at: observed }],
+  });
+  for (const text of ['部分完成', '已完成 WEB', '尚未完成，&lt;拒絕&gt;', '後續工作 next-1', '需要人工處理', '檢查需求', '商家人員']) {
+    assert.ok(d.html().includes(text), text);
+  }
+  assert.doesNotMatch(d.html(), /<拒絕>|完成時間/);
+  Object.assign(d.work, { status: 'FAILED', partial_summary: null, escalations: [], failure: { reason: '已拒絕' } });
+  await d.click('recheck');
+  assert.match(d.html(), /未成功原因　已拒絕/);
+  Object.assign(d.work, { status: 'CANCELLED', failure: null, cancellation: { reason: '改日再辦' } });
+  await d.click('recheck');
+  assert.match(d.html(), /取消原因　改日再辦/);
+  assert.doesNotMatch(d.html(), /未成功原因|部分完成|後續工作/);
+});
+
+test('案件投影相同分項只列一次並保留原觀測，必要通知未完成不可宣稱整件完成', async () => {
+  const d = await openRevision({ work_type: 'BOOKING', status: 'COMPLETED', completed: false, view_state: 'PARTIAL',
+    supply_label: '部分確認', segments: [{ id: 'seg1', revision: 2, status: 'CONFIRMED', evidence_id: 'supply-1' },
+      { id: 'seg2', revision: 1, status: 'PENDING', evidence_id: null }], impacts: { seg2: '須查核銜接與取消條件' },
+    notifications: [{ id: 'n1', channel: 'SMS', required_for_completion: true, status: 'ACCEPTED', evidence_id: null }],
+    waiting_input: null, tasks: [{ id: 'p1', channel: 'WEB', operation: 'publication.read', status: 'VERIFYING',
+      observations: [{ attempt_id: 'act', attempt_no: 3, attempt_kind: 'VERIFY', observed_at: observed,
+        outcome: 'PENDING', request_ref: 'private-ref' }] }],
+    publication_tasks: [{ task_id: 'p1', channel: 'WEB', operation: 'publication.read', status: 'VERIFYING' }],
+    evidence: [{ id: 'ev1', task_id: 'p1', evidence_type: '版本查回', source_revision: '5', external_ref: 'private-ref' }],
+  });
+  assert.equal(d.html().match(/<strong>WEB　查核發布<\/strong>/g).length, 1);
+  assert.ok(d.html().includes('仍有項目待核對') && d.html().includes('第 3 次') && d.html().includes(observed));
+  assert.match(d.html(), /查核證據[^]*?版本查回[^]*?來源版本 5[^]*?ev1/);
+  assert.match(d.html(), /部分確認[^]*?seg1[^]*?supply-1[^]*?seg2[^]*?須查核銜接與取消條件/);
+  assert.match(d.html(), /必要通知[^]*?SMS[^]*?已受理，尚未確認送達/);
+  assert.doesNotMatch(d.html(), /private-|已完成|完成時間/);
+});
+
+test('跨店、跨工作、觀測錯配及完成證據不全一律不得顯示分項或操作', async () => {
+  for (const change of [
+    w => { w.segments = [{ id: 's', tenant_id: 'B', status: 'CONFIRMED', revision: 1 }]; },
+    w => { w.notifications = [{ id: 'n', work_id: 's2', status: 'PENDING', channel: 'SMS', required_for_completion: true }]; },
+    w => { w.completion_evidence[0].tenant_id = 'B'; },
+    w => { w.completion_evidence[0].work_id = ref('s2'); },
+    w => { w.completion_evidence[0].task_id.tenant_id = 'B'; },
+    w => { w.completion_evidence[0].task_id = ref('t-other'); },
+    w => { w.attempts.t1[0].task_id = 't2'; },
+    w => { w.attempts.t1[0].observations[0].attempt_id = 'a2'; },
+    w => { w.waiting_external.task_refs[0].tenant_id = 'B'; },
+    w => { w.publication_tasks[0].task_id = 't1'; },
+    w => { w.status = 'COMPLETED'; },
+    w => { w.status = 'COMPLETED'; w.completion_record = {
+      evidence_refs: [ref('absent')], verifier_version: 'v1', completed_at: observed }; },
+  ]) {
+    const work = published();
+    change(work);
+    const d = await openRevision(work);
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.equal(d.m.ui.state.error.code, 'INVALID_RESPONSE');
+    assert.doesNotMatch(d.html(), /ev-web|PARTNER|已完成|open-notifications/);
+    assert.deepEqual(d.m.ui.state.actions, []);
+  }
+});
+
+const notification = {
+  notification_id: 'n1', slot: 'VOUCHER', status: 'ACCEPTED', next_action: 'WAIT', read: true, required: true,
+  attempts: { a: 'ACCEPTED' }, receipts: { receipt: ['a', 'ACCEPTED'] }, due_at: '2026-12-01T08:00:00Z',
+  unlinked: [], quarantined: [],
+};
+const noticesURL = '/v1/works/s1/notifications';
+const linkURL = '/v1/links/work/s1?source=notification';
+
+test('工作通知依事件識別合併，已讀、已受理、已送達與待查核各自顯示，不代替工作進度', async () => {
+  const d = await openRevision();
+  const items = [notification, { ...notification },
+    { ...notification, notification_id: 'n2', status: 'UNKNOWN', next_action: 'RECONCILE',
+      slot: 'CHANGE', read: false, attempts: { a: 'UNKNOWN' }, receipts: {}, quarantined: ['private-receipt'] }];
+  d.srv.addRoute(noticesURL, () => json({ work_id: 's1', items }));
+  await d.click('open-notifications');
+  assert.ok(d.e('notifications-heading').focused);
+  for (const text of ['憑證', '必要通知', notification.due_at, '已受理，尚未確認送達', '已讀', '變更通知',
+    '送達結果未知', '未讀', '先查核原派送', '回執尚待核對', '派送 1 次，回執 1 筆']) assert.ok(d.html().includes(text), text);
+  assert.equal(d.html().match(/data-act="open-notified-work"/g).length, 2);
+  assert.doesNotMatch(d.html(), /private-receipt|已完成|data-act="(mark-?read|snooze|input|submit)"/i);
+  items.splice(0, 2, { ...notification, status: 'DELIVERED', next_action: 'NONE', read: false,
+    attempts: { a: 'DELIVERED' }, receipts: { receipt: ['a', 'DELIVERED'] } });
+  await d.click('recheck');
+  assert.ok(d.html().includes('已送達') && !d.html().includes('已受理'));
+  await d.click('back');
+  assert.ok(d.html().includes('等待補件') && d.e('open-notifications-btn').focused);
+  assert.deepEqual(d.sent, []);
+});
+
+test('通知連回原工作時重驗來源與最新狀態，離開後回到原通知，失效項回退到標題', async () => {
+  const d = await openRevision();
+  let items = [notification], reads = 0;
+  d.srv.addRoute(noticesURL, () => json({ work_id: 's1', items }));
+  d.srv.addRoute(linkURL, () => {
+    reads++;
+    return json({ source: 'notification', work: d.work });
+  });
+  await d.click('open-notifications');
+  await d.m.handle('open-notified-work', 'n-other');
+  assert.equal(reads, 0);
+  d.work.status = 'RUNNING';
+  await d.click('open-notified-work', 'n1');
+  assert.equal(reads, 1);
+  assert.equal(d.m.ui.state.route.group, 'work');
+  assert.ok(d.html().includes('執行中') && d.html().includes('返回工作通知'));
+  assert.doesNotMatch(d.html(), /data-act="(input|open-notifications)"/);
+  await d.click('recheck');
+  assert.equal(reads, 1);
+  items = [];
+  d.e('notifications-heading').focused = false;
+  await d.click('back');
+  assert.ok(d.html().includes('目前沒有通知') && d.e('notifications-heading').focused);
+  assert.deepEqual(d.sent, []);
+});
+
+test('通知沒有資料、服務不可用與讀取失敗分開，錯店、錯工作、缺綁定或互相矛盾的通知拒絕呈現', async () => {
+  for (const [result, status, phase] of [
+    [{ work_id: 's1', items: [] }, 200, 'EMPTY'],
+    [{ code: 'CAPABILITY_UNAVAILABLE' }, 422, 'UNAVAILABLE'],
+    [{ code: 'CHANNEL_UNAVAILABLE', detail: 'private' }, 503, 'ERROR'],
+    [{ work_id: 'other', items: [notification] }, 200, 'ERROR'],
+    [{ work_id: 's1', items: [{ ...notification, status: 'DELIVERED' }] }, 200, 'ERROR'],
+    [{ work_id: 's1', items: [{ ...notification, receipts: { receipt: ['other', 'ACCEPTED'] } }] }, 200, 'ERROR'],
+    ...[{ tenant_id: 'other' }, { work_id: 'other' }, { notification_id: undefined }, { read: false }].map(
+      change => [{ work_id: 's1', items: [notification, { ...notification, ...change }] }, 200, 'ERROR']),
+  ]) {
+    const d = await openRevision();
+    d.srv.addRoute(noticesURL, () => json(result, status));
+    await d.click('open-notifications');
+    assert.equal(d.m.ui.state.phase, phase);
+    assert.ok(d.html().includes({ EMPTY: '目前沒有通知', UNAVAILABLE: '目前無法讀取通知', ERROR: '通知讀取失敗' }[phase]));
+    assert.doesNotMatch(d.html(), /open-notified-work|private|憑證/);
+    d.srv.addRoute(noticesURL, () => json({ work_id: 's1', items: [notification] }));
+    await d.click('recheck');
+    assert.ok(d.html().includes('憑證'));
+  }
+});
+
+test('通知深連結目標錯誤、過期或撤權不洩露內容，唯讀者不能從通知取得補件動作', async () => {
+  for (const [change, status, phase] of [
+    [{ work_id: 'other' }, 200, 'ERROR'], [{ tenant_id: 'other' }, 200, 'ERROR'], [{ source: 'other' }, 200, 'ERROR'],
+    [{}, 404, 'ERROR'], [{}, 401, 'EXPIRED'], [{}, 403, 'DENIED'], [{}, 200, 'READY'],
+  ]) {
+    const d = await openRevision({}, { ...TENANT_A, capabilities: ['workbench:read'] });
+    d.srv.addRoute(noticesURL, () => json({ work_id: 's1', items: [notification] }));
+    d.srv.addRoute(linkURL, () => json({ source: change.source ?? 'notification',
+      work: { ...d.work, objective: '受限內容', ...change } }, status));
+    await d.click('open-notifications');
+    await d.click('open-notified-work', 'n1');
+    assert.equal(d.m.ui.state.phase, phase);
+    assert.equal(d.html().includes('受限內容'), phase === 'READY');
+    assert.equal(d.html().includes('連結無法使用'), phase === 'ERROR');
+    assert.doesNotMatch(d.html(), /data-act="input"|待派送|憑證/);
+    assert.deepEqual(d.m.ui.state.actions, []);
+  }
+});
+
+test('工作只能按身分、類型及目前缺項補件，核對素材時一同送回相同引用', async () => {
+  const d = await openRevision({ waiting_input: { missing_fields: ['rights_confirmed'], asset_ref: 'tea&card' } });
+  assert.ok(d.html().includes('服務改版 &lt;茶席&gt;') && d.html().includes('tea&amp;card'));
+  d.e('work-rights-confirmed').checked = true;
+  d.input('work-asset-ref', 'tea&card');
+  assert.equal(d.e('work-rights-confirmed').checked, false);
+  d.e('work-rights-confirmed').checked = true;
+  d.srv.addRoute('/v1/workbench/works/s1/input', () => json({ id: 's1', status: 'WAITING_INPUT' }));
+  d.click('input');
+  await flush();
+  assert.deepEqual(d.sent, [{ path: '/v1/workbench/works/s1/input', body: { asset_ref: 'tea&card', rights_confirmed: true } }]);
+  const read = { ...TENANT_A, capabilities: ['workbench:read'] };
+  for (const other of [await openRevision({}, read), await openRevision({ work_type: 'BOOKING' }),
+    await openRevision({ status: 'RUNNING' }), await openRevision({ waiting_input: { missing_fields: ['seats'] } })]) {
+    assert.ok(!/data-act="(input|request-decision|submit)"/.test(other.html()));
+    await other.m.handle('input');
+    assert.equal(other.sent.length, 0);
+  }
+});
+
+test('補件互斥或空白時不寫入，明示免素材只送一次，期限已過不能送審', async () => {
+  const d = await openRevision();
+  d.e('work-asset-ref').value = '   ';
+  d.click('input');
+  await flush();
+  assert.equal(d.sent.length, 0);
+  assert.match(d.e('work-error').textContent, /提供素材參考/);
+  d.e('work-asset-ref').value = 'tea';
+  d.e('work-asset-waived').checked = true;
+  d.click('input');
+  await flush();
+  assert.equal(d.sent.length, 0);
+  d.e('work-asset-ref').value = '';
+  d.e('work-asset-waived').checked = true;
+  d.srv.addRoute('/v1/workbench/works/s1/input', () => {
+    d.work.waiting_input = { missing_fields: [] };
+    return json({ id: 's1', status: 'WAITING_INPUT' });
+  });
+  d.click('input');
+  d.click('input');
+  await flush();
+  assert.deepEqual(d.sent.map(req => req.body), [{ asset_waived: true }]);
+  d.e('work-expires-at').value = '2020-01-01T00:00';
+  d.click('request-decision');
+  await flush();
+  assert.equal(d.sent.length, 1);
+  assert.match(d.e('work-error').textContent, /晚於現在的決定期限/);
+});
+
+test('已建立的服務決定欠缺選項時僅回讀綁定摘要，不重開決定或誤送到訂位入口', async () => {
+  const d = await openRevision({
+    status: 'WAITING_DECISION', waiting_input: null,
+    waiting_decision: { decision_ref: { tenant_id: 'A', id: 'd1' } },
+    decision_card: { decision_id: 'd1', decision_type: 'SERVICE_REVISION_APPROVAL', status: 'PENDING',
+      revision: 2, payload_hash: 'digest', expires_at: '2099-01-01T00:00:00Z',
+      display_payload: { work_id: { tenant_id: 'A', id: 's1' }, content: '確認這版文字', customer_impact: '發布到官網' } },
+  });
+  assert.match(d.html(), /確認這版文字/);
+  assert.match(d.html(), /唯讀/);
+  assert.ok(!/data-act="(submit|choose|request-decision|input)"/.test(d.html()));
+  d.work.decision_card.decision_id = 'another';
+  d.click('recheck');
+  await flush();
+  assert.ok(!d.html().includes('確認這版文字'));
+  assert.equal(d.sent.length, 0);
+});
+
+test('送審結果不明時只重新查核原工作，撤權後不保留工作資料', async () => {
+  const d = await openRevision({ waiting_input: { missing_fields: [] } });
+  d.e('work-expires-at').value = '2099-01-01T12:00';
+  d.srv.addRoute('/v1/workbench/works/s1/request-decision', () => json({}, 503));
+  d.click('request-decision');
+  await flush();
+  assert.match(d.html(), /結果尚未確認/);
+  assert.ok(!d.html().includes('data-act="request-decision"'));
+  d.click('recheck');
+  await flush();
+  assert.match(d.html(), /服務改版 &lt;茶席&gt;/);
+  assert.ok(!d.html().includes('data-act="request-decision"'));
+  assert.equal(d.sent.length, 1);
+  d.srv.addRoute('/v1/workbench/works/s1/status', () => json({}, 403));
+  d.click('recheck');
+  await flush();
+  assert.equal(d.m.ui.state.phase, 'DENIED');
+  assert.ok(!d.html().includes('茶席'));
+});
+
+test('工作搜尋分開空清單與查無結果，翻頁、返回與重讀均保留查詢和焦點', async () => {
+  const d = await openRevision();
+  d.srv.addRoute('/v1/works', () => json({ items: [] }));
+  await d.click('back');
+  assert.match(d.html(), /目前沒有工作/);
+  d.srv.addRoute('/v1/search?q=none', () => json({ items: [] }));
+  d.input('work-query', 'none');
+  await d.click('search-works');
+  assert.match(d.html(), /沒有符合的工作/);
+  const match = { ...revision, tenant_id: 'A', matched_by: ['q'] };
+  d.srv.addRoute('/v1/search?q=tea', () => json({ items: [match], next_cursor: 'n/1' }));
+  d.srv.addRoute('/v1/search?q=tea&cursor=n%2F1', () => json({ items: [{ ...match, work_id: 's2' }] }));
+  d.input('work-query', 'tea');
+  await d.click('search-works');
+  await d.click('next-works');
+  assert.match(d.html(), /data-item="s2"/);
+  await d.m.handle('open-work', 's1');
+  assert.equal(d.m.ui.state.route.group, 'search');
+  await d.click('back');
+  assert.ok(d.e('next-works-btn').focused && d.html().includes('value="tea"'));
+  assert.ok(!d.html().includes('data-item="s2"'));
+});
+
+function pendingRevision(expires_at) {
+  const work_id = { tenant_id: 'A', id: 's1' };
+  const work = { ...work_id, status: 'WAITING_DECISION', waiting_decision: { decision_ref: { tenant_id: 'A', id: 'd1' } } };
+  const decision = { id: 'd1', tenant_id: 'A', work_id, decision_type: 'SERVICE_REVISION_APPROVAL',
+    revision: 1, status: 'PENDING', expires_at, payload_hash: 'content-hash',
+    options: [{ option_id: 'defer', description: '維持原服務' }, { option_id: 'approve', description: '核准發布' }],
+    display_payload: { work_id, customer_impact: '發布至 WEB', content: '服務說明', asset_waived: true,
+      channels: ['WEB'], price: { currency: 'TWD', currency_scale_ref: 'twd-v1', amount_minor_units: '68000' } } };
+  return { work, decision, approval_nonce_id: 'private-confirmation' };
+}
+
+function waitingRevision(expires = '2099-01-01T12:00:00Z') {
+  const { work, decision } = pendingRevision(expires);
+  return { status: work.status, waiting_input: null, waiting_decision: work.waiting_decision,
+    decision_card: { ...decision, decision_id: decision.id } };
+}
+
+test('重整後的服務改版只有同一版未過期決定可重新核對，重讀與連點不得送出決定', async () => {
+  const d = await openRevision(waitingRevision());
+  const card = d.work.decision_card;
+  assert.ok(d.html().includes('重新核對這一版') && !d.html().includes('work-expires-at'));
+  await d.click('recheck');
+  assert.equal(d.sent.length, 0);
+  await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'request-decision', { expires_at: '2099-02-01T00:00:00Z' }),
+    { code: 'STALE_DECISION' });
+  d.srv.addRoute('/v1/workbench/works/s1/request-decision', () => json(pendingRevision(card.expires_at)));
+  await Promise.all([d.click('request-decision'), d.click('request-decision')]);
+  assert.deepEqual(d.sent, [{ path: '/v1/workbench/works/s1/request-decision',
+    body: { expires_at: card.expires_at, decision_id: 'd1', if_match_revision: 1, if_match_payload_hash: 'content-hash' } }]);
+  assert.ok(d.html().includes('data-act="submit"') && !d.html().includes(' checked'));
+  assert.ok(!(d.html() + JSON.stringify(d.m.ui.state)).includes('private-confirmation'));
+  for (const other of [await openRevision(waitingRevision('2000-01-01T12:00:00Z')),
+    await openRevision(waitingRevision(), { ...TENANT_A, capabilities: ['workbench:read'] })]) {
+    assert.ok(!/data-act="(submit|request-decision)"/.test(other.html()));
+    await other.m.handle('request-decision');
+    assert.equal(other.sent.length, 0);
+  }
+});
+
+test('重新核對期間換版或內容改變時僅能查核，不能提交不同的決定', async () => {
+  for (const change of [{ revision: 2 }, { payload_hash: 'changed' }, { id: 'd2' }]) {
+    const d = await openRevision(waitingRevision());
+    d.srv.addRoute('/v1/workbench/works/s1/request-decision', () => {
+      const receipt = pendingRevision(d.work.decision_card.expires_at);
+      Object.assign(receipt.decision, change);
+      receipt.work.waiting_decision.decision_ref.id = receipt.decision.id;
+      return json(receipt);
+    });
+    await d.click('request-decision');
+    assert.equal(d.m.ui.state.phase, 'CHECK_ORIGINAL');
+    assert.ok(!d.html().includes('data-act="submit"'));
+    await d.click('recheck');
+    assert.ok(d.html().includes('重新核對這一版') && !d.html().includes('data-act="submit"'));
+    assert.equal(d.sent.length, 1);
+  }
+});
+
+test('補件或首次送審回覆中斷，工作重讀確認進展後可繼續核對且不自動重送', async () => {
+  const d = await openRevision();
+  d.e('work-asset-waived').checked = true;
+  d.srv.addRoute('/v1/workbench/works/s1/input', () => json({}, 503));
+  await d.click('input');
+  d.work.waiting_input = { missing_fields: [] };
+  await d.click('recheck');
+  assert.ok(d.html().includes('建立決定並核對內容') && !d.html().includes('data-act="input"'));
+  d.input('work-expires-at', '2099-01-01T12:00');
+  d.srv.addRoute('/v1/workbench/works/s1/request-decision', () => json({}, 503));
+  await d.click('request-decision');
+  Object.assign(d.work, waitingRevision(d.sent[1].body.expires_at));
+  await d.click('recheck');
+  assert.ok(d.html().includes('重新核對這一版') && !d.html().includes('data-act="submit"'));
+  assert.deepEqual(d.sent.map(r => r.path), ['/v1/workbench/works/s1/input', '/v1/workbench/works/s1/request-decision']);
+});
+
+test('預覽必須連回原店、工作與決定；不完整的送審回覆只進查核', async () => {
+  for (const alter of [
+    receipt => { receipt.work.tenant_id = 'B'; },
+    receipt => { receipt.work.waiting_decision.decision_ref.id = 'd2'; },
+    receipt => { receipt.decision.display_payload.work_id = { tenant_id: 'A', id: 's2' }; },
+    receipt => { delete receipt.decision.display_payload.price; },
+    receipt => { delete receipt.decision.display_payload.asset_waived; },
+    receipt => { receipt.decision.decision_type = 'BOOKING_APPROVAL'; },
+    receipt => { receipt.decision.options = []; },
+    receipt => { delete receipt.approval_nonce_id; },
+  ]) {
+    const d = await openRevision({ waiting_input: { missing_fields: [] } });
+    d.srv.addRoute('/v1/workbench/works/s1/request-decision', options => {
+      const receipt = pendingRevision(JSON.parse(options.body).expires_at);
+      alter(receipt);
+      return json(receipt);
+    });
+    d.input('work-expires-at', '2099-01-01T12:00');
+    await d.click('request-decision');
+    assert.equal(d.m.ui.state.phase, 'CHECK_ORIGINAL');
+    assert.ok(!/private-confirmation|服務說明|data-act="submit"/.test(d.html()));
+  }
+});
+
+test('送出決定後連線中斷或衝突只讀回原工作，不自動重送或假定已發布', async () => {
+  for (const status of [503, 409]) {
+    const d = await openRevision({ waiting_input: { missing_fields: [] } });
+    d.srv.addRoute('/v1/workbench/works/s1/request-decision', options =>
+      json(pendingRevision(JSON.parse(options.body).expires_at)));
+    d.input('work-expires-at', '2099-01-01T12:00');
+    await d.click('request-decision');
+    assert.ok(!d.html().includes('private-confirmation'));
+    await d.click('submit');
+    assert.equal(d.sent.length, 1);
+    assert.match(d.e('work-error').textContent, /先選擇/);
+    d.srv.addRoute('/v1/workbench/decisions/d1/submit', () => json({ code: 'UNAVAILABLE' }, status));
+    d.e('decision-option-0').checked = true;
+    await d.click('submit');
+    assert.equal(d.sent[1].body.selected_option_id, 'defer');
+    assert.equal(d.m.ui.state.phase, status === 503 ? 'CHECK_ORIGINAL' : 'ERROR');
+    d.work.status = 'RUNNING';
+    d.work.channels = { WEB: 'pending' };
+    await d.click('recheck');
+    assert.match(d.html(), /WEB　等待查核/);
+    assert.equal(d.m.ui.state.pending, undefined);
+    assert.ok(!/已確認生效|data-act="(input|submit|request-decision)"/.test(d.html()));
+    assert.equal(d.sent.length, 2);
+  }
+});
+
+test('登出後送審回應晚到，工作與決定不得回到畫面', async () => {
+  const d = await openRevision({ waiting_input: { missing_fields: [] } });
+  let respond;
+  d.srv.addRoute('/v1/workbench/works/s1/request-decision', options =>
+    new Promise(resolve => { respond = () => resolve(json(pendingRevision(JSON.parse(options.body).expires_at))); }));
+  d.input('work-expires-at', '2099-01-01T12:00');
+  const delayed = d.click('request-decision');
+  await d.click('logout');
+  respond();
+  await delayed;
+  assert.equal(d.m.ui.state.phase, 'SIGNED_OUT');
+  assert.ok(!/茶席|服務說明|data-act="submit"/.test(d.html()));
+});
+
+const localDue = '2099-01-01T12:30';
+const original = '  請保留這份商家原文及空白。\n新時段 <茶席>  ';
+const proposal = { case_id: 'c1', due_at: new Date(localDue).toISOString(), merchant_text: original,
+  fields: { name: '午後茶席', content: original, duration_minutes: 90, capacity: 6, onsite_note: '準時到場',
+    available_times: '週末 14:00', channels: ['WEB', 'PARTNER'],
+    price: { amount_minor_units: '12345678901234567', currency: 'TWD', currency_scale_ref: 'twd-v2' } } };
+const cases = [{ case_id: 'c1', label: '服務改版 <茶席>' }, { case_id: 'c2', label: '另件' }];
+const workReceipt = () => ({ id: 's1', tenant_id: 'A', case_id: { id: 'c1', tenant_id: 'A' },
+  status: 'WAITING_INPUT', work_type: 'SERVICE_REVISION', waiting_input: { due_at: proposal.due_at } });
+
+async function openProposal(available_cases = cases) {
+  const d = await revisionList();
+  d.srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases }));
+  d.srv.addRoute('/v1/workbench/works', () => json(workReceipt(), 201));
+  await d.click('open-proposal');
+  return d;
+}
+
+test('交代結果不明時登出，重登只留原鍵查核，晚到回應不能重新帶入原文或清掉查核', async () => {
+  for (const late of [false, true]) {
+    const d = await openProposal();
+    let respond;
+    d.srv.addRoute('/v1/workbench/works', () => late ?
+      new Promise(resolve => { respond = () => resolve(json(workReceipt(), 201)); }) : json({}, 503));
+    fillProposal(d, proposal, localDue);
+    const submit = d.click('propose');
+    if (!late) await submit;
+    const key = d.m.ui.state.pending.key;
+    await d.click('logout');
+    d.e('login-owner').value = 'staff';
+    await d.click('login');
+    await d.click('open-works');
+    await d.click('open-proposal');
+    if (late) { respond(); await submit; }
+    assert.equal(d.m.ui.state.pending?.key, key);
+    assert.equal(d.m.ui.state.pending?.unknown, true);
+    assert.doesNotMatch(JSON.stringify(d.m.ui.state), /merchant_text|商家原文|12345678901234567/);
+    await d.click('recheck');
+    assert.equal(d.m.ui.state.pending?.key, key);
+    assert.ok(!d.html().includes('data-act="propose"'));
+    assert.equal(d.sent.length, 1);
+  }
+});
+
+test('清單讀取、部分結果與失聯均有提示，保留篩選重試，不把錯店回應當成可開啟工作', async () => {
+  const d = await revisionList();
+  assert.match(d.html(), /本頁.*1.*待補件/);
+  const path = '/v1/search?q=WEB';
+  let respond, signal;
+  d.srv.addRoute(path, options => new Promise(resolve => { respond = resolve; signal = options.signal; }));
+  d.input('work-query', 'WEB');
+  const loading = d.click('search-works');
+  assert.match(d.html(), /role="status".*讀取中/);
+  assert.ok(signal instanceof AbortSignal);
+  respond(json({ items: [{ ...revision, tenant_id: 'A', objective: 'WEB', matched_by: ['q'] }], view_state: 'PARTIAL' }));
+  await loading;
+  assert.match(d.html(), /部分結果/);
+  assert.ok(d.e('works-heading').focused && d.html().includes('open-work-s1'));
+  d.srv.addRoute(path, () => { throw new TypeError('offline'); });
+  await d.click('recheck');
+  assert.match(d.html(), /無法連線/);
+  d.srv.addRoute(path, () => json({ items: [], view_state: 'UNAVAILABLE' }));
+  await d.click('recheck');
+  assert.match(d.html(), /暫時無法讀取/);
+  assert.doesNotMatch(d.html(), /沒有符合|目前沒有工作/);
+  assert.equal(d.m.ui.state.route.query.q, 'WEB');
+  for (const result of [{ tenant_id: 'B', items: [revision] }, { items: [{ ...revision, tenant_id: 'B' }] },
+    { items: [{ ...revision, work_status: { work_id: 's2' } }] }, { items: [revision, revision] }]) {
+    d.srv.addRoute('/v1/works', () => json(result));
+    await d.m.ui.open({ group: 'works' });
+    d.m.render();
+    assert.equal(d.m.ui.state.error?.code, 'INVALID_RESPONSE');
+    assert.doesNotMatch(d.html(), /茶席|open-work-s1/);
+  }
+});
+
+test('搜尋晚到時不能重繪下一位使用者的對話輸入或撤銷新登入', async () => {
+  for (const response of [json({ items: [] }), json({}, 403)]) {
+    const d = await revisionList();
+    let finish;
+    d.srv.addRoute('/v1/search?q=WEB', () => new Promise(resolve => { finish = resolve; }));
+    d.input('work-query', 'WEB');
+    const waiting = d.click('search-works');
+    await d.click('logout');
+    d.srv.addRoute('/v1/context', () => json({ ...TENANT_A, actor_id: 'staff-2', tenant_id: 'B' }));
+    d.e('login-owner').value = 'other';
+    await d.click('login');
+    d.input('thread-id-input', '新對話');
+    const before = d.renders();
+    finish(response);
+    await waiting;
+    assert.equal(d.renders(), before);
+    assert.equal(d.m.ui.state.context.actor_id, 'staff-2');
+    assert.equal(d.e('thread-id-input').value, '新對話');
+  }
+});
+
+test('商家明選既有案件、條件及價格，原文與最小單位金額不改寫，連點只建立一次', async () => {
+  const d = await openProposal();
+  assert.ok(d.e('proposal-heading').focused && d.html().includes('服務改版 &lt;茶席&gt;'));
+  assert.equal(d.e('proposal-case').value, '');
+  assert.equal(d.e('proposal-amount').value, '');
+  assert.ok(!d.html().includes(' checked'));
+  fillProposal(d, proposal, localDue);
+  await Promise.all([d.click('propose'), d.click('propose')]);
+  assert.deepEqual(d.sent, [{ path: '/v1/workbench/works', body: proposal }]);
+  assert.equal(d.m.ui.state.data.work_id, 's1');
+  assert.ok(d.e('work-heading').focused && d.html().includes('補齊發布素材'));
+  await d.click('back');
+  assert.equal(d.m.ui.state.route.group, 'works');
+  assert.ok(d.e('open-proposal-btn').focused);
+  await d.click('open-proposal');
+  assert.equal(d.e('proposal-merchant').value, '');
+  assert.ok(!d.e('proposal-WEB').checked);
+});
+
+test('無可用案件、清單缺漏或只有檢視權限時不得交代服務改版', async () => {
+  for (const empty of [[], null]) {
+    const d = await openProposal(empty);
+    assert.match(d.html(), /目前沒有可交代的案件/);
+    assert.ok(!d.html().includes('data-act="propose"'));
+    await d.m.handle('propose');
+    assert.equal(d.sent.length, 0);
+    d.srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+    await d.click('recheck');
+    assert.ok(d.html().includes('data-act="propose"'));
+  }
+  for (const invalid of [[cases[0], cases[0]], [{ case_id: 'c1', label: '' }], [{ ...cases[0], tenant_id: 'B' }]]) {
+    const d = await openProposal(invalid);
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.ok(!d.html().includes('data-act="propose"'));
+  }
+  const read = await revisionList({}, { ...TENANT_A, capabilities: ['workbench:read'] });
+  assert.ok(!read.html().includes('data-act="open-proposal"'));
+  await read.m.handle('open-proposal');
+  assert.equal(read.m.ui.state.route.group, 'works');
+  assert.equal(read.sent.length, 0);
+});
+
+test('錯誤期限、價格、格式或竄改案件均不送出，欄位保留供修正', async () => {
+  const d = await openProposal();
+  fillProposal(d, proposal, localDue);
+  for (const [field, invalid, error] of [
+    ['due', '2000-01-01T12:30', /期限/], ['merchant', '短句', /原文/], ['name', '', /名稱/],
+    ['amount', '10.1', /金額/], ['currency', 'twd', /幣別/], ['scale', '', /量尺/],
+    ['duration', '15.5', /分鐘/], ['capacity', '9', /人數/], ['case', 'unknown', /案件/],
+  ]) {
+    const el = d.e('proposal-' + field);
+    const value = el.value;
+    el.value = invalid;
+    await d.click('propose');
+    assert.match(d.e('work-error').textContent, error);
+    assert.ok(d.e('work-error').focused);
+    assert.equal(el.value, invalid);
+    el.value = value;
+  }
+  d.e('proposal-WEB').checked = d.e('proposal-PARTNER').checked = false;
+  await d.click('propose');
+  assert.match(d.e('work-error').textContent, /渠道/);
+  assert.equal(d.sent.length, 0);
+});
+
+test('同一商家返回可續填，案件失效、更換案件及換人登入均不沿用其他草稿', async () => {
+  const d = await openProposal();
+  fillProposal(d, proposal, localDue);
+  await d.click('back');
+  await d.click('open-proposal');
+  assert.equal(d.e('proposal-merchant').value, original);
+  assert.ok(d.e('proposal-PARTNER').checked);
+  d.input('proposal-case', 'c2');
+  assert.equal(d.e('proposal-merchant').value, '');
+  assert.ok(!d.e('proposal-WEB').checked);
+  fillProposal(d, proposal, localDue);
+  await d.click('back');
+  d.srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: [cases[1]] }));
+  await d.click('open-proposal');
+  assert.equal(d.e('proposal-case').value, '');
+  assert.equal(d.e('proposal-merchant').value, '');
+  fillProposal(d, { ...proposal, case_id: 'c2' }, localDue);
+  d.srv.addRoute('/v1/context', () => json({ ...TENANT_A, actor_id: 'staff-2' }));
+  await d.m.ui.connect(d.m.api, 'staff');
+  d.m.render();
+  await d.click('open-works');
+  await d.click('open-proposal');
+  assert.equal(d.e('proposal-merchant').value, '');
+  assert.equal(d.sent.length, 0);
+});
+
+test('逾時或無法核對新工作收據時僅查清單，即使出現相似工作也不重送', async () => {
+  for (const alter of [
+    () => json({}, 408), () => json({}, 503), work => json({ ...work, id: '' }),
+    work => json({ ...work, tenant_id: 'B' }), work => json({ ...work, case_id: { id: 'c2', tenant_id: 'A' } }),
+    work => json({ ...work, case_id: { id: 'c1', tenant_id: 'B' } }), work => json({ ...work, work_type: 'BOOKING' }),
+    work => json({ ...work, waiting_input: { due_at: '2098-01-01T00:00:00Z' } }),
+  ]) {
+    const d = await openProposal();
+    d.srv.addRoute('/v1/workbench/works', () => alter(workReceipt()));
+    fillProposal(d, proposal, localDue);
+    await d.click('propose');
+    assert.equal(d.m.ui.state.phase, 'CHECK_ORIGINAL');
+    assert.ok(d.html().includes('請勿重新送出') && !d.html().includes('data-act="propose"'));
+    d.srv.addRoute('/v1/workbench/home', () => json({ items: [revision], available_cases: cases }));
+    await d.click('recheck');
+    assert.ok(d.m.ui.state.pending.unknown && !d.html().includes('data-act="propose"'));
+    await d.click('open-work', 's1');
+    assert.equal(d.m.ui.state.data.work_id, 's1');
+    await d.click('back');
+    await d.click('back');
+    await d.click('open-proposal');
+    await d.m.handle('propose');
+    assert.ok(d.m.ui.state.pending.unknown && d.html().includes('請勿重新送出'));
+    assert.equal(d.sent.length, 1);
+  }
+});
+
+test('建立後回讀失敗只重查同筆工作，回讀案件不同或已撤權不可補件', async () => {
+  const d = await openProposal();
+  const status = '/v1/workbench/works/s1/status';
+  d.srv.addRoute(status, () => json({}, 503));
+  fillProposal(d, proposal, localDue);
+  await d.click('propose');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.equal(d.m.ui.state.route.id, 's1');
+  d.srv.addRoute(status, () => json({ ...revision, case_id: 'c2' }));
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.ok(!d.html().includes('補齊發布素材'));
+  d.srv.addRoute(status, () => json(revision));
+  await d.click('recheck');
+  assert.ok(d.html().includes('補齊發布素材'));
+  d.srv.addRoute(status, () => json({}, 403));
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'DENIED');
+  assert.ok(!d.html().includes('茶席'));
+  assert.equal(d.sent.length, 1);
+});
+
+const privateIntent = '僅供內部參考：<單場> 先確認導覽時間，價格保留原案。';
+
+test('服務改版交代只留本頁草稿。逐項提示實際缺口，交代不能代填價格、發布內容或批准', async () => {
+  const d = await openProposal();
+  const scope = () => d.e('proposal-scope').textContent;
+  const progress = () => d.e('proposal-next').textContent;
+  assert.match(d.html(), /原文不會送出.*也不代表核准/);
+  assert.match(progress(), /案件.*補件期限.*發布內容.*金額/);
+  d.input('proposal-intent', privateIntent);
+  assert.equal(d.e('proposal-merchant').value, '');
+  assert.equal(d.e('proposal-amount').value, '');
+  assert.equal(d.sent.length, 0);
+  d.input('proposal-case', 'c1');
+  d.input('proposal-name', proposal.fields.name);
+  d.e('proposal-WEB').checked = true;
+  d.input('proposal-WEB', 'on');
+  assert.match(scope(), /店家 A.*c1.*茶席.*WEB/);
+  assert.doesNotMatch(progress(), /案件|服務名稱|渠道/);
+  assert.match(progress(), /補件期限.*發布內容.*金額/);
+  fillProposal(d, proposal, localDue);
+  assert.match(scope(), /WEB.*PARTNER/);
+  assert.match(progress(), /建立工作.*素材.*核准/);
+  d.input('proposal-currency', 'twd');
+  assert.match(progress(), /幣別/);
+  assert.doesNotMatch(progress(), /可建立工作/);
+  d.input('proposal-currency', 'TWD');
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /僅供內部參考|<單場>/);
+  await d.click('propose');
+  assert.deepEqual(d.sent, [{ path: '/v1/workbench/works', body: proposal }]);
+  assert.equal(d.m.ui.state.data.status, 'WAITING_INPUT');
+  await d.click('back');
+  await d.click('open-proposal');
+  assert.equal(d.e('proposal-intent').value, '');
+});
+
+test('同編號案件切店隔離，原句逐字復原。換案、案權失效或登出後須清除', async () => {
+  const d = await openProposal();
+  const switchTo = async tenant_id => {
+    d.srv.addRoute('/v1/context', () => json({ ...TENANT_A, tenant_id }));
+    await d.m.ui.switchStore(d.m.api, tenant_id);
+    d.m.render();
+    await d.click('open-proposal');
+  };
+  d.input('proposal-case', 'c1');
+  d.input('proposal-intent', privateIntent);
+  await d.click('back');
+  await d.click('open-proposal');
+  assert.equal(d.e('proposal-intent').value, privateIntent);
+  await d.click('back');
+  let complete;
+  d.srv.addRoute('/v1/workbench/home', () => new Promise(resolve => { complete = resolve; }));
+  const earlier = d.click('open-proposal');
+  d.srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+  await switchTo('B');
+  assert.equal(d.e('proposal-intent').value, '');
+  d.input('proposal-case', 'c1');
+  d.input('proposal-intent', '乙店的交代');
+  complete(json({ items: [], available_cases: [{ case_id: 'c1', label: '甲店舊案件' }] }));
+  await earlier;
+  assert.equal(d.e('proposal-intent').value, '乙店的交代');
+  assert.doesNotMatch(d.html() + d.e('proposal-scope').textContent, /甲店舊案件|僅供內部參考/);
+  await switchTo('A');
+  assert.equal(d.e('proposal-intent').value, privateIntent);
+  d.input('proposal-case', 'c2');
+  assert.equal(d.e('proposal-intent').value, '');
+  d.input('proposal-intent', '案件暫時不可處理');
+  await d.click('back');
+  d.srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: [] }));
+  await d.click('open-proposal');
+  assert.equal(d.doc.getElementById('proposal-intent'), undefined);
+  d.srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+  await d.click('recheck');
+  assert.equal(d.e('proposal-intent').value, '');
+  d.input('proposal-intent', privateIntent);
+  await d.click('logout');
+  d.input('login-owner', 'staff');
+  await d.click('login');
+  await d.click('open-works');
+  await d.click('open-proposal');
+  assert.equal(d.e('proposal-intent').value, '');
+  assert.equal(d.sent.length, 0);
+});
+
+test('交代遇到明確拒絕可修正，撤權後原店重新登入也讀不到草稿', async () => {
+  const d = await openProposal();
+  fillProposal(d, proposal, localDue);
+  d.input('proposal-intent', privateIntent);
+  d.srv.addRoute('/v1/workbench/works', () => json({}, 400));
+  await d.click('propose');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  await d.click('recheck');
+  assert.equal(d.e('proposal-intent').value, privateIntent);
+  d.srv.addRoute('/v1/workbench/works', () => json({}, 403));
+  await d.click('propose');
+  assert.equal(d.m.ui.state.phase, 'DENIED');
+  assert.equal(d.doc.getElementById('proposal-intent'), undefined);
+  d.input('login-owner', 'staff');
+  await d.click('login');
+  await d.click('open-works');
+  await d.click('open-proposal');
+  assert.equal(d.e('proposal-intent').value, '');
+  assert.equal(d.e('proposal-merchant').value, '');
+  assert.doesNotMatch(JSON.stringify(d.sent), /僅供內部參考/);
+});
+
+
+for (const retry of [false, true]) test(`切店${retry ? '失敗補讀原店' : '取得目標店'}時換人，清除舊頁與草稿並要求重新登入`, async () => {
+  const timeline = {
+    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 't1' },
+      identity: { status: 'VERIFIED', method: 'OTP' },
+      ownership: { state: 'HUMAN_ACTIVE', owner: { id: 'staff-1' }, owner_epoch: 1, lease_active: true, human_connected: true },
+      active_case: { id: 'c1' }, active_case_status: 'OPEN', active_work: null, active_work_status: 'NONE' },
+    sessions: [], events: [], operations: [], authorizes_execution: false, read_only: true,
+  };
+  const srv = server();
+  srv.addRoute('/v1/threads/t1/timeline', () => json(timeline));
+  const x = environment();
+  const m = mount(x.doc, (path, options) => srv.fetchSession(path, options));
+  x.e('login-owner').value = 'staff';
+  await x.click('login');
+  x.e('thread-id-input').value = 't1';
+  await x.click('open-thread');
+  const { token } = m.ui.state;
+  m.ui.edit(token, 'reply', { text: '原員工草稿' });
+  await x.click('back');
+  const originalFetch = srv.fetchSession;
+  const calls = [];
+  srv.fetchSession = async (path, options) => {
+    calls.push(path);
+    if (path !== '/v1/context') return originalFetch(path, options);
+    if (retry && calls.length === 1) return json(TENANT_A);
+    return json({ ...TENANT_A, actor_id: 'staff-2', tenant_id: retry ? 'A' : 'B' });
+  };
+  x.e('switch-tenant-input').value = 'B';
+  await x.click('switch-store');
+  assert.equal(m.ui.state.phase, 'DENIED');
+  assert.deepEqual(calls, Array(retry ? 2 : 1).fill('/v1/context'));
+  assert.equal(m.ui.state.context, undefined);
+  assert.equal(m.ui.state.data, undefined);
+  assert.throws(() => m.ui.back());
+  assert.match(x.e('threadApp').innerHTML, /重新登入/);
+  assert.doesNotMatch(x.e('threadApp').innerHTML, /open-thread|switch-store|原員工草稿/);
+  srv.fetchSession = originalFetch;
+  x.click('login');
+  await flush();
+  x.e('thread-id-input').value = 't1';
+  await x.click('open-thread');
+  assert.equal(m.ui.draft('reply'), undefined);
+});
+
+
+test('語音轉接跟催唯讀呈現歷史安排並驗證原通話與案件綁定', async () => {
+  const work_id = 'tr-att-1', case_id = 'case-1';
+  const info = { tenant_id: 'A', work_id, case_id, session_id: 's1', reason: 'TRANSFER_FAILED',
+    responsible_kind: 'AI_AGENT', mode: 'IN_SESSION_ONLY', next_action: 'ORIGINAL_CALL' };
+  const timeline = {
+    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 'tr-1' },
+      identity: { status: 'VERIFIED', method: 'OTP' },
+      ownership: { state: 'HUMAN_ACTIVE', owner: { id: 'staff-1' }, owner_epoch: 2, lease_active: true, human_connected: true },
+      active_case: { id: case_id }, active_case_status: 'OPEN', active_work: null, active_work_status: 'NONE' },
+    sessions: [{ session_id: 's1', channel_type: 'VOICE', raw_status: 'ACTIVE', connection_status: 'CONNECTED',
+      case: { tenant_id: 'A', id: case_id }, audio: { access_status: 'UNAVAILABLE', playable: false } }],
+    events: [], operations: [], authorizes_execution: false, read_only: true,
+  };
+  const work = { work_id, case_id, work_type: 'VOICE_TRANSFER_FOLLOWUP', status: 'RUNNING',
+    objective: '接續原案', owner: { actor_kind: 'EMPLOYEE' }, voice: [{ id: 's1', status: 'ACTIVE' }],
+    transfer_followup: info };
+  const srv = server();
+  const sent = [];
+  let localId;
+  srv.addRoute('/v1/threads/tr-1/timeline', () => json(timeline));
+  srv.addRoute('/v1/threads/tr-1/transfer', options => {
+    localId = options?.headers?.['Idempotency-Key'];
+    sent.push(localId);
+    return json({ state: 'FAILED', attempt_id: localId });
+  });
+  srv.addRoute('/v1/workbench/works/placeholder/status', () => json(work));
+  const x = environment();
+  const m = mount(x.doc, (path, options) => srv.fetchSession(path, options));
+  const html = () => x.e('threadApp').innerHTML;
+  x.e('login-owner').value = 'staff';
+  await x.click('login');
+  x.e('thread-id-input').value = 'tr-1';
+  await x.click('open-thread');
+  x.e('transfer-session').value = 's1';
+  await x.click('transfer');
+  assert.ok(localId, 'transfer 須帶 Idempotency-Key');
+  Object.assign(work, { work_id: localId });
+  Object.assign(info, { work_id: localId });
+  srv.addRoute(`/v1/workbench/works/${localId}/status`, options => {
+    assert.equal(options?.method ?? 'GET', 'GET');
+    return json(work);
+  });
+  assert.ok(html().includes(`open-work-${localId}`), '失敗轉接應可查看跟催工作');
+  await x.click('open-work', localId);
+  assert.equal(m.ui.state.route.group, 'work');
+  assert.match(html(), /轉接失敗，未接通。原負責人　助理/);
+  assert.match(html(), /僅限原通話/);
+  assert.match(html(), /接續處理　商家人員/);
+  assert.match(html(), /返回原對話/);
+  work.voice[0].status = 'CLOSED';
+  work.transfer_followup = { ...info, next_action: 'WAIT_FOR_RECONTACT' };
+  await x.click('recheck');
+  assert.match(html(), /等旅客重新接續或取得新授權/);
+  for (const [mode, label] of [['CALLBACK', '曾安排回電'], ['MESSAGE', '曾安排訊息回覆']]) {
+    work.transfer_followup = { ...info, mode, reason: 'NO_ON_DUTY', next_action: 'RECHECK_PERMISSION',
+      contact_ref: 'private-contact', grant_ref: 'private-grant', next_step: { summary: 'private-note' } };
+    await x.click('recheck');
+    assert.ok(html().includes(label) && html().includes('當時無人值班') && html().includes('撤回狀態'));
+    assert.match(html(), /安排本身無法證明已接通或送達/);
+    assert.doesNotMatch(html(), /private-|data-act="(reply|transfer|callback|message)"/);
+    work.transfer_followup.next_action = 'EXPIRED';
+    await x.click('recheck');
+    assert.match(html(), /原聯絡授權已過期/);
+  }
+  work.voice[0].status = 'ACTIVE';
+  work.voice.push({ id: 's2', status: 'ACTIVE' });
+  for (const changed of [{ tenant_id: 'B' }, { session_id: 's2' }, { case_id: 'case-2' }, { work_id: 'tr-1' },
+    { reason: 'private-note' }, { next_action: 'RECHECK' }]) {
+    work.transfer_followup = { ...info, ...changed };
+    await x.click('recheck');
+    assert.match(html(), /無法核實原轉接/);
+    assert.doesNotMatch(html(), /private-|當時無人值班|接續原案|原負責人/);
+  }
+  await x.click('back');
+  assert.equal(m.ui.state.route.group, 'thread');
+  assert.equal(sent.length, 1);
+});
+
+// 受管目錄在登入和選店時換發識別。只替換 HTTP 回應，畫面、送出與查核都走正式入口。
+function managedServer(external = false) {
+  const srv = server();
+  const readOnly = new Set();
+  const opaque = () => crypto.randomUUID().replaceAll('-', '');
+  const menu = (tenant_id, actor_id, login_ref) => {
+    const other = tenant_id === 'A' ? 'B' : 'A';
+    return { ...TENANT_A, tenant_id, actor_id, login_ref, store_label: tenant_id, store_snapshot: opaque() + opaque(),
+      capabilities: readOnly.has(tenant_id) ? ['workbench:read'] : TENANT_A.capabilities,
+      store_choices: [{ label: other, tenant_id: other, selection_id: opaque() }] };
+  };
+  const requests = [];
+  let current, expire = false;
+  const fetch = srv.fetchSession;
+  srv.fetchSession = (path, options) => {
+    const snapshot = options.headers?.['X-Store-Snapshot'];
+    const body = options.body && JSON.parse(options.body);
+    requests.push({ path, body, snapshot, key: options.headers?.['Idempotency-Key'], tenant: current.tenant_id });
+    if (expire === true || expire === path) { expire = false; return json({ code: 'SESSION_INVALID' }, 401); }
+    if (path === '/v1/context' && options.method === 'GET') return json(current);
+    if (snapshot !== current.store_snapshot) return json({ code: 'SCOPE_DENIED' }, 403);
+    if (path !== '/v1/context') return fetch(path, options);
+    const [choice] = current.store_choices;
+    if (body.selection_id !== choice.selection_id) return json({}, 409);
+    current = menu(choice.tenant_id, current.actor_id, current.login_ref);
+    return json(current);
+  };
+  function signIn(actor = TENANT_A.actor_id) {
+    current = external ? { ...TENANT_A, actor_id: actor } : menu('A', actor, opaque());
+  }
+  signIn();
+  return Object.assign(srv, {
+    signIn, requests, readOnly, expire(path = true) { expire = path; }, current: () => current,
+    async switchTo(x, tenant) {
+      const before = current;
+      x.input('store-choice', before.store_choices[0].selection_id);
+      await x.click('switch-store');
+      assert.equal(current.tenant_id, tenant);
+      assert.equal(current.login_ref, before.login_ref);
+      assert.notEqual(current.store_snapshot, before.store_snapshot);
+      assert.equal(requests.at(-1).snapshot, current.store_snapshot);
+    },
+  });
+}
+
+async function managedDesk(external = false) {
+  const srv = managedServer(external);
+  const x = environment();
+  const { ui } = mount(x.doc, srv.fetchSession);
+  const work = { ...revision, ...scheduled() };
+  const attention = { state: 'UNREAD', until: null, available_actions: ['mark-read'], version: 'a'.repeat(64) };
+  const note = { ...notification, notification_id: crypto.randomUUID(), attention };
+  srv.addRoute('/v1/works', () => json({ items: [work] }));
+  srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+  srv.addRoute('/v1/workbench/works/s1/status', () => json(work));
+  srv.addRoute(noticesURL, options => options.method === 'POST' ? json({}, 504) : json({ work_id: 's1', items: [note] }));
+  srv.addRoute(stopPath, () => json({}, 504));
+  const ownership = { state: 'HUMAN_ACTIVE', owner: { id: 'staff-1' }, owner_epoch: 3, lease_active: true,
+    handoff_attempt: { id: 'attempt-1' } };
+  const timeline = () => {
+    const { tenant_id } = srv.current();
+    return json({
+      header: { tenant_id, thread: { tenant_id, id: 't1' }, revision: 5, environment: 'MOCK', ownership,
+        active_case: { tenant_id, id: 'c1' }, active_work: { tenant_id, id: 's1' } },
+      sessions: [{ session_id: 'call', channel_type: 'VOICE', raw_status: 'ACTIVE', case: { tenant_id, id: 'c1' } }],
+      events: [], operations: [],
+    });
+  };
+  srv.addRoute('/v1/threads/t1/timeline', timeline);
+  srv.addRoute('/v1/threads/t1/transfer', () => json({}, 504));
+  srv.addRoute('/v1/threads/t1/transfer-evidence', () => json({ status: null, connected: false }));
+  async function login(actor, owner = 'staff') {
+    srv.signIn(actor);
+    x.input('login-owner', owner);
+    await x.click('login');
+    assert.equal(ui.state.context.login_ref, srv.current().login_ref);
+  }
+  async function open(action) {
+    if (['transfer', 'claim', 'release'].includes(action)) {
+      x.input('thread-id-input', 't1');
+      return x.click('open-thread');
+    }
+    await x.click(ui.state.route.group === 'home' ? 'search-works' : 'open-works');
+    if (action === 'propose') return x.click('open-proposal');
+    await x.click('open-work', 's1');
+    if (action === 'mark-read') await x.click('open-notifications');
+  }
+  await login();
+  return { srv, x, ui, work, note, ownership, timeline, open, login, html: () => x.e('threadApp').innerHTML };
+}
+
+for (const end of ['登出', '401']) for (const action of ['transfer', 'stop', 'mark-read']) {
+  test(`受管選店 ${action} 失聯後${end}，同身分重登只以原鍵查核`, async () => {
+    const { srv, x, ui, note, work, open, login, html } = await managedDesk();
+    const before = ui.state.context;
+    await open(action);
+    if (action === 'transfer') x.input('transfer-session', 'call');
+    if (action === 'stop') x.input('stop-reason', '私密停止原因');
+    await x.click(action, action === 'mark-read' ? note.notification_id : undefined);
+    const writes = () => srv.requests.filter(r => r.key);
+    const [first] = writes();
+    assert.ok(first.key && first.key === ui.state.pending.key);
+    if (end === '401') { srv.expire(); await x.click('recheck'); }
+    else await x.click('logout');
+    assert.equal(ui.state.phase, end === '401' ? 'EXPIRED' : 'SIGNED_OUT');
+    await login();
+    assert.notEqual(ui.state.context.login_ref, before.login_ref);
+    assert.notEqual(ui.state.context.store_snapshot, before.store_snapshot);
+    await open(action);
+    assert.equal(ui.state.pending?.key, first.key);
+    assert.deepEqual(ui.state.actions, []);
+    assert.equal(writes().length, 1);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /私密停止原因|resend-transfer-btn/);
+    if (action === 'stop') {
+      assert.deepEqual(ui.state.pending.body, {});
+      work.stop_requested = true;
+      await x.click('recheck');
+      assert.equal(ui.state.pending, undefined);
+      assert.equal(writes().length, 1);
+      return;
+    }
+    if (action === 'transfer') {
+      await x.click('recheck');
+      assert.deepEqual(srv.requests.at(-1).body, { case_id: 'c1', session_id: 'call', attempt_id: first.key });
+      srv.addRoute(first.path, () => json({ state: 'REQUESTED', attempt_id: first.key }));
+      await x.click('resend-transfer');
+    } else {
+      srv.addRoute(first.path, options => options.method === 'POST' ?
+        json({ work_id: 's1', ...first.body }) : json({ work_id: 's1', items: [note] }));
+      await x.click('resend-attention');
+    }
+    assert.deepEqual(writes(), [first, { ...first, snapshot: ui.state.context.store_snapshot }]);
+    assert.equal(ui.state.pending, undefined);
+  });
+}
+
+test('受管重驗後同店換人或換 owner 的同編號 Thread 不讀取原轉接，原身分仍能查核', async () => {
+  const { srv, x, ui, open, login, html } = await managedDesk();
+  await open('transfer');
+  x.input('transfer-session', 'call');
+  await x.click('transfer');
+  const key = ui.state.pending.key;
+  for (const [actor, owner] of [['staff-2', 'staff'], ['staff-1', 'other']]) {
+    await x.click('logout');
+    await login(actor, owner);
+    await open('transfer');
+    await x.click('recheck');
+    assert.equal(ui.state.pending, undefined);
+    assert.doesNotMatch(html(), /上次轉接結果|resend-transfer|請勿重新送出/);
+    assert.ok(!srv.requests.some(r => r.path.endsWith('/transfer-evidence')));
+  }
+  await x.click('logout');
+  await login();
+  await open('transfer');
+  assert.equal(ui.state.pending?.key, key);
+});
+
+test('受管 401 後未送草稿限原店、原 owner 與 actor 讀回，重新授權也不可復原已撤權的草稿', async () => {
+  const { srv, x, ui, open, login, html } = await managedDesk();
+  await open('propose');
+  x.input('proposal-case', 'c1');
+  x.input('proposal-intent', privateIntent);
+  const oldToken = ui.state.token;
+  async function expire() {
+    srv.expire();
+    await x.click('back');
+    assert.equal(ui.state.phase, 'EXPIRED');
+    assert.throws(() => ui.draft('propose'), { code: 'STALE_FORM' });
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /僅供內部參考/);
+  }
+  await expire();
+  for (const [actor, owner] of [['staff-2', 'staff'], ['staff-1', 'other']]) {
+    await login(actor, owner);
+    await open('propose');
+    assert.equal(x.e('proposal-intent').value, '');
+    await expire();
+  }
+  await login();
+  await srv.switchTo(x, 'B');
+  await x.click('open-proposal');
+  assert.equal(x.e('proposal-intent').value, '');
+  await x.click('back');
+  await srv.switchTo(x, 'A');
+  await x.click('open-proposal');
+  assert.equal(x.e('proposal-intent').value, privateIntent);
+  assert.throws(() => ui.edit(oldToken, 'propose', {}), { code: 'STALE_FORM' });
+  srv.addRoute('/v1/workbench/home', () => json({}, 403));
+  await x.click('back');
+  assert.equal(ui.state.phase, 'DENIED');
+  srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+  await login();
+  await open('propose');
+  assert.equal(x.e('proposal-intent').value, '');
+  assert.ok(!srv.requests.some(r => r.key || JSON.stringify(r).includes('僅供內部參考')));
+});
+
+for (const act of ['claim', 'release']) test(`受管切店 ${act} 失聯後只在原店查核原租約並續辦一次`, async () => {
+  const { srv, x, ownership, open, ui, html } = await managedDesk();
+  const claim = act === 'claim';
+  if (claim) Object.assign(ownership, { state: 'HUMAN_QUEUED', owner: { id: 'ai' } });
+  const nextAction = claim ? 'take-over' : 'return-to-ai';
+  const leasePath = '/v1/threads/t1/lease-evidence', nextPath = '/v1/workbench/works/s1/' + nextAction;
+  const calls = path => srv.requests.filter(r => r.path === path);
+  srv.addRoute('/v1/threads/t1/' + act, () => {
+    Object.assign(ownership, { state: claim ? 'HUMAN_ACTIVE' : 'AI_RESUME_PENDING', owner: { id: 'staff-1' }, owner_epoch: 4 });
+    return json({}, 504);
+  });
+  srv.addRoute(leasePath, () => json({ verified: true }));
+  srv.addRoute(nextPath, () => json({ status: 'RUNNING' }));
+  await open(act);
+  x.input(claim ? 'take-over-reason' : 'return-summary', '甲店旅客改期');
+  if (!claim) x.input('return-unresolved', '待核對人數');
+  await x.click(act);
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  const key = ui.state.pending.key;
+  async function visitOtherStore() {
+    await x.click('back');
+    await srv.switchTo(x, 'B');
+    await open(act);
+    await x.click('recheck');
+    assert.equal(ui.state.pending, undefined);
+    assert.doesNotMatch(html(), /甲店旅客|待核對人數|confirm-take-over|confirm-return-to-ai|續辦已失效/);
+    assert.ok(!srv.requests.some(r => r.tenant === 'B' && (r.path === leasePath || r.path === nextPath)));
+    await x.click('back');
+    await srv.switchTo(x, 'A');
+    await open(act);
+  }
+  await visitOtherStore();
+  const snapshot = ui.state.context.store_snapshot;
+  await x.click('recheck');
+  assert.deepEqual(calls(leasePath).map(r => [r.snapshot, r.body]), [[snapshot, {
+    event_id: key, kind: claim ? 'CLAIM' : 'RETURN', attempt_id: 'attempt-1', expected_epoch: 3,
+  }]]);
+  if (claim) {
+    assert.match(html(), /confirm-take-over/);
+    assert.equal(calls(nextPath).length, 0);
+    await visitOtherStore();
+    assert.match(html(), /甲店旅客改期/);
+    await x.click('confirm-take-over');
+  }
+  const detail = claim ? { reason: '甲店旅客改期' } : { ai_proposal: { summary: '甲店旅客改期', unresolved: ['待核對人數'] } };
+  await x.click('recheck');
+  assert.deepEqual(calls(nextPath).map(r => [r.snapshot, r.body]), [[ui.state.context.store_snapshot, {
+    case_id: 'c1', ...detail, expected_lease: { thread_id: 't1', attempt_id: 'attempt-1', owner_epoch: 4 },
+  }]]);
+  assert.equal(calls('/v1/threads/t1/' + act).length, 1);
+});
+
+test('受管切店同編號 Thread 的轉接收據各自保留，舊快照的晚到拒絕不能撤銷新畫面', async () => {
+  const { srv, x, open, ui, html } = await managedDesk();
+  srv.addRoute('/v1/threads/t1/transfer', options => json({ state: 'REQUESTED',
+    attempt_id: options.headers['Idempotency-Key'], transfer_id: 'ref-' + srv.current().tenant_id }));
+  async function transfer(tenant) {
+    await open('transfer');
+    assert.doesNotMatch(html(), /ref-|check-transfer-btn/);
+    x.input('transfer-session', 'call');
+    await x.click('transfer');
+    assert.ok(html().includes('ref-' + tenant));
+  }
+  await transfer('A');
+  const first = srv.requests.find(r => r.key);
+  let finish;
+  srv.addRoute('/v1/threads/t1/transfer-evidence', () => new Promise(resolve => { finish = resolve; }));
+  const late = x.click('check-transfer');
+  await x.click('back');
+  await srv.switchTo(x, 'B');
+  await transfer('B');
+  await x.click('back');
+  await srv.switchTo(x, 'A');
+  await open('transfer');
+  finish(json({ code: 'SCOPE_DENIED' }, 403));
+  await late;
+  assert.equal(ui.state.phase, 'READY');
+  assert.match(html(), /ref-A[^]*check-transfer-btn/);
+  assert.doesNotMatch(html(), /ref-B/);
+  srv.addRoute('/v1/threads/t1/transfer-evidence', () => json({ status: 'CONNECTED', connected: true }));
+  await x.click('check-transfer');
+  assert.match(html(), /已查核接通/);
+  assert.equal(srv.requests.at(-1).snapshot, ui.state.context.store_snapshot);
+  assert.equal(srv.requests.at(-1).body.attempt_id, first.key);
+  assert.equal(srv.requests.filter(r => r.key).length, 2);
+});
+
+test('受管切店後同編號的未確定決定分店查回，重新選擇只使用最新的批准', async () => {
+  const srv = managedServer();
+  const d = await openDecisions({ srv });
+  const { x, html } = d;
+  const nonces = [];
+  let challenge = 0;
+  srv.addRoute('/v1/refunds/p1/challenge', () => json({ ...d.cards.p1, nonce: 'challenge-nonce-' + ++challenge }));
+  srv.addRoute('/v1/refunds/p1/decide', options => {
+    nonces.push(options.headers['X-Approval-Nonce']);
+    return json({}, 504);
+  });
+  await d.open('p1');
+  await d.choose(0);
+  assert.match(html(), /結果尚未確認/);
+  for (const tenant of ['B', 'A']) {
+    await x.click('back');
+    await x.click('back');
+    await srv.switchTo(x, tenant);
+    await x.click('open-decisions');
+    await d.open('p1');
+    assert.equal(html().includes('沒有查到上次送出的決定'), tenant === 'A');
+    assert.doesNotMatch(html(), / checked|challenge-nonce-/);
+    assert.equal(nonces.length, challenge - 1);
+    await d.choose(1);
+  }
+  assert.deepEqual(nonces, ['challenge-nonce-1', 'challenge-nonce-2', 'challenge-nonce-3']);
+});
+
+test('轉接在途時切店再切回，舊快照的成功或拒絕均不能解除原鍵查核', async () => {
+  for (const status of [200, 403]) {
+    const { srv, x, ui, open, html } = await managedDesk();
+    let finish;
+    srv.addRoute('/v1/threads/t1/transfer', () => new Promise(resolve => { finish = resolve; }));
+    await open('transfer');
+    x.input('transfer-session', 'call');
+    const sending = x.click('transfer');
+    const key = ui.state.pending.key;
+    await x.click('back');
+    await srv.switchTo(x, 'B');
+    await srv.switchTo(x, 'A');
+    await open('transfer');
+    const before = ui.state;
+    finish(json({ state: 'REQUESTED', attempt_id: key }, status));
+    await sending;
+    assert.deepEqual(ui.state, before);
+    await x.click('recheck');
+    assert.equal(ui.state.pending?.key, key);
+    assert.equal(srv.requests.at(-1).body.attempt_id, key);
+    assert.equal(srv.requests.at(-1).snapshot, ui.state.context.store_snapshot);
+    assert.doesNotMatch(html(), /上次轉接結果|transfer-submit/);
+    assert.equal(srv.requests.filter(r => r.key).length, 1);
+  }
+});
+
+test('同店換 actor 開啟同編號 Thread，不得查核或接續上一人的交還', async () => {
+  const { srv, x, ui, open, login, ownership, html } = await managedDesk();
+  srv.addRoute('/v1/threads/t1/release', () => {
+    Object.assign(ownership, { state: 'AI_RESUME_PENDING', owner_epoch: 4 });
+    return json({}, 504);
+  });
+  await open('release');
+  x.input('return-summary', '交還私密摘要');
+  await x.click('release');
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await x.click('logout');
+  await login('staff-2');
+  await open('release');
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.doesNotMatch(html(), /交還私密摘要|confirm-return-to-ai|請勿重新送出/);
+  assert.deepEqual(srv.requests.filter(r => r.body).map(r => r.path), ['/v1/threads/t1/release']);
+});
+
+test('401 後原店重驗只剩讀權，之後工作權限恢復也不能讀回舊交代', async () => {
+  const { srv, x, ui, open, login, html } = await managedDesk();
+  await open('propose');
+  x.input('proposal-case', 'c1');
+  x.input('proposal-intent', privateIntent);
+  srv.expire();
+  await x.click('back');
+  assert.equal(ui.state.phase, 'EXPIRED');
+  srv.signIn();
+  srv.current().capabilities = ['workbench:read'];
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  await x.click('open-works');
+  assert.equal(ui.state.phase, 'READY');
+  assert.doesNotMatch(html(), /open-proposal|僅供內部參考/);
+  srv.expire();
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'EXPIRED');
+  await login();
+  await open('propose');
+  assert.equal(x.e('proposal-intent').value, '');
+  assert.equal(x.e('proposal-case').value, '');
+});
+
+test('401 後同身分也不能讀回素材草稿與上次決定選項', async () => {
+  const { srv, x, ui, open, login, work } = await managedDesk();
+  Object.assign(work, revision);
+  async function editAsset() {
+    await open('input');
+    assert.ok(ui.state.actions.includes('input'));
+    return ui.draft('input');
+  }
+  await editAsset();
+  ui.edit(ui.state.token, 'input', { asset_ref: 'private-asset', rights_confirmed: true });
+  srv.expire();
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'EXPIRED');
+  await login();
+  assert.equal(await editAsset(), undefined);
+  const decisions = await openDecisions({ srv: managedServer() });
+  await decisions.open('p1');
+  const controller = decisions.m.ui;
+  controller.edit(controller.state.token, 'choose', { option_id: 'KEEP_ORIGINAL' });
+  decisions.srv.expire();
+  await decisions.x.click('recheck');
+  assert.equal(controller.state.phase, 'EXPIRED');
+  decisions.srv.signIn();
+  decisions.x.input('login-owner', 'staff');
+  await decisions.x.click('login');
+  await decisions.x.click('open-decisions');
+  await decisions.open('p1');
+  assert.equal(controller.draft('choose'), undefined);
+  assert.equal(decisions.sent.length, 0);
+});
+
+test('受管切回只剩讀權的原店，停止原因不能跟著待查鍵回到工作', async () => {
+  const { x, srv, ui, open, html, work } = await managedDesk();
+  await open('stop');
+  x.input('stop-reason', '不再授權的停止原因');
+  await x.click('stop');
+  const key = ui.state.pending.key;
+  await x.click('back');
+  await x.click('back');
+  await srv.switchTo(x, 'B');
+  srv.readOnly.add('A');
+  await srv.switchTo(x, 'A');
+  assert.deepEqual(ui.state.context.capabilities, ['workbench:read']);
+  await x.click('search-works');
+  await x.click('open-work', 's1');
+  assert.equal(ui.state.pending?.key, key);
+  assert.deepEqual(ui.state.actions, []);
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), /不再授權的停止原因/);
+  work.stop_requested = true;
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.equal(srv.requests.filter(r => r.key).length, 1);
+});
+
+test('受管切回原店只剩讀權，其後恢復寫權也不能自動送出舊交還摘要', async () => {
+  const { x, srv, ui, ownership, open, html } = await managedDesk();
+  srv.addRoute('/v1/threads/t1/release', () => {
+    Object.assign(ownership, { state: 'AI_RESUME_PENDING', owner_epoch: 4 });
+    return json({}, 504);
+  });
+  srv.addRoute('/v1/threads/t1/lease-evidence', () => json({ verified: true }));
+  srv.addRoute('/v1/workbench/works/s1/return-to-ai', () => json({ status: 'RUNNING' }));
+  await open('release');
+  x.input('return-summary', '不再授權的交還摘要');
+  await x.click('release');
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await x.click('back');
+  await srv.switchTo(x, 'B');
+  srv.readOnly.add('A');
+  await srv.switchTo(x, 'A');
+  assert.deepEqual(ui.state.context.capabilities, ['workbench:read']);
+  await srv.switchTo(x, 'B');
+  srv.readOnly.delete('A');
+  await srv.switchTo(x, 'A');
+  await open('release');
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.doesNotMatch(html() + JSON.stringify(srv.requests), /不再授權的交還摘要|confirm-return-to-ai|\/return-to-ai/);
+  assert.equal(srv.requests.filter(r => r.key).length, 1);
+});
+
+test('受管切店後暫無寫權不等於已讀已成立，恢復時須以原鍵重試，另一店草稿仍在', async () => {
+  const { x, srv, open, ui, note, html } = await managedDesk();
+  await open('mark-read');
+  await x.click('mark-read', note.notification_id);
+  const key = ui.state.pending.key;
+  for (let i = 0; i < 3; i++) await x.click('back');
+  await srv.switchTo(x, 'B');
+  await x.click('open-proposal');
+  x.input('proposal-case', 'c1');
+  x.input('proposal-intent', '乙店未完成的交代');
+  await x.click('back');
+  srv.readOnly.add('A');
+  await srv.switchTo(x, 'A');
+  for (const writable of [false, true]) {
+    note.attention.available_actions = writable ? ['mark-read'] : [];
+    await x.click('search-works');
+    await x.click('open-work', 's1');
+    await x.click('open-notifications');
+    assert.equal(ui.state.context.capabilities.includes('workbench:write'), writable);
+    assert.equal(ui.state.pending?.key, key);
+    assert.equal(html().includes('data-act="resend-attention"'), writable);
+    assert.doesNotMatch(html(), /data-act="mark-read"|乙店未完成的交代/);
+    if (writable) {
+      await x.click('resend-attention');
+      assert.deepEqual(srv.requests.filter(r => r.key).map(r => r.key), [key, key]);
+      break;
+    }
+    for (let i = 0; i < 3; i++) await x.click('back');
+    await srv.switchTo(x, 'B');
+    await x.click('open-proposal');
+    assert.equal(x.e('proposal-intent').value, '乙店未完成的交代');
+    await x.click('back');
+    srv.readOnly.delete('A');
+    await srv.switchTo(x, 'A');
+  }
+});
+
+test('切回原店總覽已查無原案件，未再開表單也須清除該案草稿', async () => {
+  const { x, srv, ui, open } = await managedDesk();
+  await open('propose');
+  x.input('proposal-case', 'c1');
+  x.input('proposal-intent', privateIntent);
+  await x.click('back');
+  await x.click('back');
+  await srv.switchTo(x, 'B');
+  srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases.filter(c => c.case_id !== 'c1') }));
+  await srv.switchTo(x, 'A');
+  assert.deepEqual(ui.state.data.available_cases.map(c => c.case_id), ['c2']);
+  srv.addRoute('/v1/workbench/home', () => json({ items: [], available_cases: cases }));
+  await x.click('open-proposal');
+  assert.equal(x.e('proposal-case').value, '');
+  assert.equal(x.e('proposal-intent').value, '');
+  assert.ok(!srv.requests.some(r => r.key));
+});
+
+// Thread 租約已轉移，第二段 Work 寫入才失聯。只在 HTTP 邊界安排回應與租約投影。
+const takeoverPath = '/v1/workbench/works/s1/take-over';
+const returnPath = '/v1/workbench/works/s1/return-to-ai';
+const takeoverEvidence = '/v1/threads/t1/takeover-evidence';
+const timelinePath = '/v1/threads/t1/timeline';
+const releasePath = '/v1/threads/t1/release';
+const privateInput = /私密接手原因|私密交還摘要|私密未完事項/;
+async function leaseDesk(action, external = false) {
+  const desk = await managedDesk(external);
+  const { srv, x, ownership, work, open } = desk;
+  const claim = action === 'take-over';
+  const checkPath = claim ? takeoverEvidence : timelinePath;
+  const calls = path => srv.requests.filter(r => r.path === path);
+  const written = () => srv.requests.filter(r => r.key);
+  const move = (state, owner, owner_epoch) => Object.assign(ownership, { state, owner: { id: owner }, owner_epoch });
+  if (claim) move('HUMAN_QUEUED', 'ai', 3);
+  srv.addRoute('/v1/threads/t1/claim', () => {
+    move('HUMAN_ACTIVE', 'staff-1', ownership.owner_epoch + 1);
+    return json({ state: ownership.state, owner_epoch: ownership.owner_epoch });
+  });
+  srv.addRoute(releasePath, () => {
+    move('AI_RESUME_PENDING', 'staff-1', ownership.owner_epoch + 1);
+    return json({ state: ownership.state, owner_epoch: ownership.owner_epoch });
+  });
+  srv.addRoute(takeoverPath, () => json({}, 504));
+  srv.addRoute(returnPath, () => json({}, 504));
+  srv.addRoute(takeoverEvidence, () => json({ verified: false }));
+  srv.addRoute(linkURL, () => json({ source: 'notification', work }));
+  srv.addRoute('/v1/search?q=tea', () => json({ items: [{ ...work, tenant_id: 'A', matched_by: ['q'] }] }));
+  function applied() {
+    if (claim) srv.addRoute(takeoverEvidence, () => json({ verified: true }));
+    else {
+      move('AI_ACTIVE', 'ai', 5);
+      ownership.handoff_attempt = null;
+    }
+  }
+  await open(claim ? 'claim' : 'release');
+  x.input(claim ? 'take-over-reason' : 'return-summary', claim ? '私密接手原因' : '私密交還摘要');
+  if (!claim) x.input('return-unresolved', '私密未完事項');
+  return { ...desk, applied, checkPath, calls, written, send: () => x.click(claim ? 'claim' : 'release') };
+}
+
+for (const external of [false, true]) for (const action of ['take-over', 'return-to-ai']) {
+  for (const end of ['登出', '401']) for (const done of [true, false]) {
+    test(`${external ? '外部' : '受管'}選店 ${action} ${done ? '已生效' : '未送達'}後${end}，只用原租約查核`, async () => {
+      const { x, srv, ui, html, checkPath, calls, written, applied, send, open, login } = await leaseDesk(action, external);
+      await send();
+      assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+      const original = written().at(-1);
+      assert.equal(original.key, ui.state.pending.key);
+      assert.match(JSON.stringify(original.body), privateInput);
+      if (done) applied();
+      if (end === '401') {
+        srv.expire(checkPath);
+        await x.click('recheck');
+        assert.equal(ui.state.phase, 'EXPIRED');
+        assert.equal(srv.requests.at(-1).path, checkPath);
+      } else await x.click('logout');
+      assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+      await login();
+      await open('work');
+      const pending = ui.state.pending;
+      assert.equal(pending?.key, original.key);
+      assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+      const before = calls(checkPath).length;
+      await x.click('recheck');
+      assert.equal(calls(checkPath).length, before + 1, '應真的查回原事件或原對話');
+      const last = calls(checkPath).at(-1);
+      assert.equal(last.snapshot, ui.state.context.store_snapshot);
+      if (!external) assert.notEqual(last.snapshot, original.snapshot);
+      assert.deepEqual(pending.body, { case_id: 'c1',
+        expected_lease: { thread_id: 't1', attempt_id: 'attempt-1', owner_epoch: 4 } });
+      if (action === 'take-over') assert.deepEqual(last.body,
+        { case_id: 'c1', work_id: 's1', attempt_id: 'attempt-1', owner_epoch: 4 });
+      if (!done) {
+        assert.equal(ui.state.pending.key, original.key);
+        assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+        assert.doesNotMatch(html(), /resend-take-over|data-act="stop"|data-act="schedule"/);
+        await x.click('back');
+        assert.equal(ui.state.route.group, 'works');
+        assert.ok(x.e('open-work-s1').focused);
+        applied();
+        await x.click('open-work', 's1');
+        assert.equal(ui.state.pending.key, original.key);
+        await x.click('recheck');
+      }
+      assert.equal(ui.state.pending, undefined);
+      assert.equal(ui.state.route.group, 'work');
+      assert.match(html(), /data-act="stop"/);
+      assert.match(html(), /data-act="schedule"/);
+      assert.equal(written().length, 2);
+    });
+  }
+}
+
+for (const external of [false, true]) for (const verified of [false, true]) {
+  test(`${external ? '外部' : '受管'}選店重登後從 Thread 交還，先查核${verified ? '已成立' : '仍未查到'}的 take-over`, async () => {
+    const { srv, x, ui, ownership, html, send, calls, applied, login, open } = await leaseDesk('take-over', external);
+    await send();
+    const key = ui.state.pending.key;
+    await x.click('logout');
+    await login();
+    await open('release');
+    if (verified) applied();
+    srv.addRoute(returnPath, () => {
+      Object.assign(ownership, { state: 'AI_ACTIVE', owner: { id: 'ai' }, owner_epoch: 6, handoff_attempt: null });
+      return json({ owner_epoch: 6 });
+    });
+    x.input('return-summary', '本次交還');
+    await x.click('release');
+    assert.deepEqual(calls(takeoverEvidence).map(r => r.body),
+      [{ case_id: 'c1', work_id: 's1', attempt_id: 'attempt-1', owner_epoch: 4 }]);
+    if (!verified) {
+      assert.equal(calls(releasePath).length, 0);
+      assert.equal(ownership.state, 'HUMAN_ACTIVE');
+      assert.equal(ui.state.pending?.key, key);
+      assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+      await x.click('back');
+      assert.equal(ui.state.route.group, 'thread');
+      applied();
+      x.input('return-summary', '本次交還');
+      await x.click('release');
+    }
+    assert.equal(calls(takeoverPath).length, 1);
+    assert.equal(calls(releasePath).length, 1);
+    assert.ok(srv.requests.indexOf(calls(takeoverEvidence).at(-1)) < srv.requests.indexOf(calls(releasePath)[0]));
+    assert.deepEqual(calls(returnPath).map(r => r.body), [{ case_id: 'c1',
+      expected_lease: { thread_id: 't1', attempt_id: 'attempt-1', owner_epoch: 5 },
+      ai_proposal: { summary: '本次交還', unresolved: [] } }]);
+    assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+  });
+}
+
+for (const action of ['take-over', 'return-to-ai']) for (const switched of [false, true]) {
+  for (const entry of ['清單', '通知深連結', '搜尋']) {
+    test(`${action} 在途${switched ? '切店 A→B→A 後回 200' : '返回後回 504'}，從${entry}查回同一工作`, async () => {
+      const { srv, x, ui, html, send, open, note, checkPath, calls, applied, written } = await leaseDesk(action);
+      let finish;
+      srv.addRoute(action === 'take-over' ? takeoverPath : returnPath, () => new Promise(resolve => { finish = resolve; }));
+      const request = send();
+      await flush();
+      assert.equal(ui.state.phase, 'SUBMITTING');
+      const key = ui.state.pending.key;
+      await x.click('back');
+      await x.click('back');
+      if (switched) {
+        await srv.switchTo(x, 'B');
+        await open('work');
+        await x.click('recheck');
+        assert.equal(ui.state.pending, undefined);
+        assert.ok(!calls(checkPath).some(r => r.tenant === 'B'));
+        assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+        await x.click('back');
+        await x.click('back');
+        await srv.switchTo(x, 'A');
+      }
+      applied();
+      finish(json({}, switched ? 200 : 504));
+      await request;
+      if (entry === '搜尋') {
+        if (!switched) await x.click('open-works');
+        x.input('work-query', 'tea');
+        await x.click('search-works');
+        await x.click('open-work', 's1');
+      } else await open('work');
+      if (entry === '通知深連結') {
+        await x.click('open-notifications');
+        await x.click('open-notified-work', note.notification_id);
+        assert.equal(ui.state.route.source, 'notification');
+        assert.equal(calls(linkURL).length, 1);
+      }
+      assert.equal(ui.state.pending?.key, key);
+      const before = calls(checkPath).length;
+      await x.click('recheck');
+      assert.equal(calls(checkPath).length, before + 1);
+      assert.equal(calls(checkPath).at(-1).snapshot, ui.state.context.store_snapshot);
+      assert.equal(ui.state.pending, undefined);
+      assert.match(html(), /data-act="stop"/);
+      await x.click('back');
+      assert.equal(ui.state.route.group, { 清單: 'works', 搜尋: 'search', 通知深連結: 'notifications' }[entry]);
+      assert.equal(written().length, 2);
+    });
+  }
+}
+
+for (const action of ['take-over', 'return-to-ai']) {
+  test(`${action} 待查識別隔離不同 actor、owner 與唯讀權限，恢復寫權也不復原人工輸入`, async () => {
+    const { srv, x, ui, open, login, send, checkPath, calls, applied, html, written } = await leaseDesk(action);
+    await send();
+    const key = ui.state.pending.key;
+    const before = calls(checkPath).length;
+    for (const [actor, owner] of [['staff-2', 'staff'], ['staff-1', 'other']]) {
+      await x.click('logout');
+      await login(actor, owner);
+      await open('work');
+      assert.equal(ui.state.pending, undefined);
+      await x.click('recheck');
+      assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+    }
+    await x.click('logout');
+    srv.readOnly.add('A');
+    await login();
+    await open('work');
+    await x.click('recheck');
+    assert.equal(calls(checkPath).length, before);
+    assert.equal(ui.state.pending.key, key);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+    await x.click('logout');
+    srv.readOnly.clear();
+    await login();
+    await open('work');
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+    applied();
+    await x.click('recheck');
+    assert.equal(ui.state.pending, undefined);
+    assert.equal(written().length, 2);
+  });
+}
+
+test('有活動 Work 時清空接手原因或只留空白，claim 前提示並聚焦，補齊後才能接手', async () => {
+  const { x, ui, srv, calls, written, send } = await leaseDesk('take-over');
+  for (const reason of ['', '   ']) {
+    x.input('take-over-reason', reason);
+    await send();
+    assert.equal(written().length, 0);
+    assert.equal(ui.state.phase, 'READY');
+    assert.equal(ui.state.pending, undefined);
+    assert.ok(x.e('take-over-reason').focused);
+    assert.match(x.doc.getElementById('claim-error').textContent, /接手原因/);
+  }
+  srv.addRoute(takeoverPath, () => json({ owner_revision: 1 }));
+  x.input('take-over-reason', '補齊原因');
+  await send();
+  assert.equal(calls('/v1/threads/t1/claim').length, 1);
+  assert.deepEqual(calls(takeoverPath).map(r => r.body.reason), ['補齊原因']);
+  assert.equal(ui.state.route.group, 'thread');
+});
+
+test('接手失聯後再次送出，須先查無原事件，重試沿用原鍵、原租約及原因', async () => {
+  const { x, ui, srv, send, calls, html } = await leaseDesk('take-over');
+  await send();
+  await x.click('back');
+  await x.click('back');
+  await x.click('open-works');
+  await x.click('open-work', 's1');
+  assert.doesNotMatch(html(), /resend-take-over/);
+  await assert.rejects(ui.resend(ui.state.token), /STALE_FORM/);
+  await x.click('recheck');
+  assert.match(html(), /resend-take-over/);
+  srv.addRoute(takeoverPath, () => json({ owner_revision: 1 }));
+  await Promise.all([x.click('resend-take-over'), x.click('resend-take-over')]);
+  const sent = calls(takeoverPath);
+  assert.ok(sent[0].key);
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  assert.equal(ui.state.pending, undefined);
+  assert.match(html(), /data-act="stop"/);
+});
+
+test('交還前原租約已換 attempt，或原事件查核晚於登出，均不得送出 release', async () => {
+  const { x, ui, srv, ownership, calls, send, login, open } = await leaseDesk('take-over');
+  await send();
+  const key = ui.state.pending.key;
+  ownership.handoff_attempt = { id: 'attempt-2' };
+  await x.click('back');
+  await x.click('release');
+  assert.equal(calls(takeoverEvidence).length, 0);
+  assert.equal(calls(releasePath).length, 0);
+  assert.equal(ui.state.pending.key, key);
+  ownership.handoff_attempt = { id: 'attempt-1' };
+  await x.click('back');
+  let finish;
+  srv.addRoute(takeoverEvidence, () => new Promise(resolve => { finish = resolve; }));
+  const checking = x.click('release');
+  await flush();
+  assert.equal(calls(takeoverEvidence).length, 1);
+  await x.click('logout');
+  await login();
+  await open('work');
+  finish(json({ verified: true }));
+  await checking;
+  assert.equal(ui.state.pending.key, key);
+  assert.equal(calls(releasePath).length + calls(returnPath).length, 0);
+});
+
+test('接手查核遇 403，原人重驗後單憑識別仍可查明，但查無時無舊原因可補送', async () => {
+  const { x, ui, srv, html, calls, send, login, open, applied } = await leaseDesk('take-over');
+  await send();
+  const key = ui.state.pending.key;
+  srv.addRoute(takeoverEvidence, () => json({ code: 'SCOPE_DENIED' }, 403));
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'DENIED');
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+  await login();
+  await open('work');
+  srv.addRoute(takeoverEvidence, () => json({ verified: false }));
+  await x.click('recheck');
+  assert.equal(ui.state.pending.key, key);
+  assert.doesNotMatch(html(), /resend-take-over/);
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+  await assert.rejects(ui.resend(ui.state.token), /STALE_FORM/);
+  applied();
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.equal(calls(takeoverPath).length, 1);
+});
+
+test('交還查核遇另一份租約的 AI_ACTIVE，解除舊鍵但不能當成原交還成功', async () => {
+  const { x, ui, ownership, send, applied, calls, html } = await leaseDesk('return-to-ai');
+  await send();
+  assert.ok(ui.state.pending.key);
+  applied();
+  ownership.handoff_attempt = { id: 'attempt-2' };
+  await x.click('recheck');
+  assert.equal(ui.pendingWork(), undefined);
+  assert.equal(ui.state.data.header.ownership.handoff_attempt.id, 'attempt-2');
+  assert.match(html(), /原租約.*無法確認/);
+  ownership.handoff_attempt = null;
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+  assert.equal(calls(returnPath).length, 1);
+});
+
+test('重登後連按交還，只查一次接手證據並完成原工作交還', async () => {
+  const { x, ui, srv, ownership, calls, send, login, open, applied } = await leaseDesk('take-over');
+  await send();
+  applied();
+  await x.click('logout');
+  await login();
+  await open('release');
+  srv.addRoute(returnPath, () => {
+    Object.assign(ownership, { state: 'AI_ACTIVE', owner: { id: 'ai' }, owner_epoch: 6, handoff_attempt: null });
+    return json({ owner_epoch: 6 });
+  });
+  x.input('return-summary', '核對後交還');
+  await Promise.all([x.click('release'), x.click('release')]);
+  assert.equal(calls(releasePath).length, 1);
+  assert.equal(calls(takeoverEvidence).length, 1);
+  assert.deepEqual(calls(returnPath).map(r => r.body.ai_proposal), [{ summary: '核對後交還', unresolved: [] }]);
+  assert.equal(ui.state.data.header.ownership.state, 'AI_ACTIVE');
+});
+
+function checkUnlockedWork({ ui, html }) {
+  assert.equal(ui.state.route.group, 'work');
+  assert.equal(ui.pendingWork(), undefined);
+  assert.match(html(), /分項進度/);
+  assert.match(html(), /data-act="stop"/);
+  assert.match(html(), /data-act="schedule"/);
+  assert.doesNotMatch(html(), /Work 操作查核中|resend-take-over/);
+}
+
+const leaseConflict = () => json({ code: 'VERSION_CONFLICT', detail: '租約已變動，請重新讀取' }, 409);
+for (const [change, patch] of [
+  ['到期', { state: 'EXPIRED', lease_active: false }],
+  ['epoch 變動', { owner_epoch: 5 }],
+  ['attempt 變動', { handoff_attempt: ref('attempt-2') }],
+  ['停用', { state: 'SUSPENDED', owner_epoch: 5, lease_active: false }],
+  ['換人接手', { owner: ref('staff-2') }],
+]) {
+  test(`take-over 重送 409 且租約${change}，確認查無後回對話並恢復工作操作`, async () => {
+    const desk = await leaseDesk('take-over');
+    const { srv, x, ownership, ui, html, calls, send, open } = desk;
+    await send();
+    await x.click('recheck');
+    assert.match(html(), /resend-take-over/);
+    Object.assign(ownership, patch);
+    srv.addRoute(takeoverPath, leaseConflict);
+    const before = srv.requests.length;
+    await x.click('resend-take-over');
+    assert.equal(ui.state.route.group, 'thread');
+    assert.deepEqual(ui.state.data.header.ownership, ownership);
+    assert.match(html(), /原租約.*無法確認/);
+    assert.equal(ui.pendingWork(), undefined);
+    assert.equal(ui.state.actions.includes('release'), ['epoch 變動', 'attempt 變動'].includes(change));
+    const [first] = calls(takeoverPath);
+    assert.deepEqual(calls(takeoverPath), [first, first]);
+    assert.deepEqual(srv.requests.slice(before).map(r => r.path), [takeoverPath,
+      '/v1/workbench/works/s1/status', timelinePath, takeoverEvidence, timelinePath]);
+    assert.deepEqual(calls(takeoverEvidence).at(-1).body, { case_id: 'c1', work_id: 's1',
+      attempt_id: 'attempt-1', owner_epoch: 4 });
+    await x.click('back');
+    await open('work');
+    checkUnlockedWork(desk);
+  });
+}
+
+test('take-over 重送 409，租約已改變但查到本人原事件，依成功結果返回', async () => {
+  const { srv, x, ownership, ui, html, calls, send, applied } = await leaseDesk('take-over');
+  await send();
+  await x.click('recheck');
+  srv.addRoute(takeoverPath, () => {
+    applied();
+    Object.assign(ownership, { state: 'AI_RESUME_PENDING', owner_epoch: 5 });
+    return leaseConflict();
+  });
+  const before = srv.requests.length;
+  await x.click('resend-take-over');
+  assert.equal(ui.pendingWork(), undefined);
+  assert.equal(ui.state.data.header.ownership.state, 'AI_RESUME_PENDING');
+  assert.doesNotMatch(html(), /無法確認|VERSION_CONFLICT|再次送出/);
+  assert.equal(calls(takeoverEvidence).length, 2);
+  assert.deepEqual(srv.requests.slice(before).map(r => r.path), [takeoverPath,
+    '/v1/workbench/works/s1/status', timelinePath, takeoverEvidence, timelinePath]);
+});
+
+function queueAgain(ownership) {
+  Object.assign(ownership, { state: 'HUMAN_QUEUED', owner: ref('ai'), owner_epoch: 7,
+    lease_active: true, handoff_attempt: ref('attempt-2') });
+}
+
+for (const action of ['take-over', 'return-to-ai']) for (const relogin of [false, true]) {
+  for (const entry of ['清單', '對話']) {
+    test(`${action} 後再次排隊，${relogin ? '重登後' : ''}從${entry}解除舊鍵，能用新租約接手一次`, async () => {
+      const desk = await leaseDesk(action);
+      const { srv, x, ownership, ui, html, calls, send, applied, login, open, work } = desk;
+      work.threads = ['t1'];
+      await send();
+      const key = ui.state.pending.key;
+      if (action === 'return-to-ai') applied();
+      queueAgain(ownership);
+      if (relogin) {
+        await x.click('logout');
+        await login();
+      } else {
+        await x.click('back');
+        await x.click('back');
+      }
+      if (entry === '清單') {
+        await open('work');
+        assert.equal(ui.state.pending.key, key);
+        await x.click('recheck');
+        checkUnlockedWork(desk);
+        assert.match(html(), /原租約.*無法確認/);
+        await x.click('open-thread', 't1');
+      } else {
+        await open('claim');
+        assert.equal(ui.pendingWork().key, key);
+      }
+      assert.equal(ui.state.data.header.ownership.owner_epoch, 7);
+      if (relogin) assert.doesNotMatch(html() + JSON.stringify(ui.state), privateInput);
+      srv.addRoute(takeoverPath, () => json({ owner_revision: 2 }));
+      x.input('take-over-reason', '旅客再次要求真人');
+      const start = srv.requests.length;
+      await Promise.all([x.click('claim'), x.click('claim')]);
+      const writes = srv.requests.slice(start).filter(r => r.key);
+      assert.deepEqual(writes.map(r => [r.path, r.body]), [
+        ['/v1/threads/t1/claim', { expected_epoch: 7 }],
+        [takeoverPath, { case_id: 'c1', reason: '旅客再次要求真人',
+          expected_lease: { thread_id: 't1', owner_epoch: 8, attempt_id: 'attempt-2' } }],
+      ]);
+      assert.notEqual(writes[1].key, key);
+      assert.equal(ui.pendingWork(), undefined);
+      assert.equal(ui.state.data.header.ownership.owner_epoch, 8);
+      assert.equal(calls(takeoverEvidence).length, action === 'take-over' ? 1 : 0);
+      assert.equal(calls(returnPath).length, action === 'return-to-ai' ? 1 : 0);
+    });
+  }
+}
+
+test('重送 409 而原租約仍相符，查無時保留原鍵，晚到事件可再查', async () => {
+  const { srv, x, ui, calls, send, applied, html } = await leaseDesk('take-over');
+  await send();
+  const key = ui.state.pending.key;
+  await x.click('recheck');
+  srv.addRoute(takeoverPath, leaseConflict);
+  await x.click('resend-take-over');
+  assert.equal(ui.state.pending.key, key);
+  assert.match(html(), /尚未查到/);
+  assert.doesNotMatch(html(), /data-act="stop"|data-act="schedule"/);
+  applied();
+  await x.click('recheck');
+  assert.equal(ui.pendingWork(), undefined);
+  assert.equal(ui.state.route.group, 'thread');
+  assert.equal(calls(takeoverPath).length, 2);
+});
+
+for (const [action, path] of [['take-over', timelinePath], ['take-over', takeoverEvidence], ['return-to-ai', timelinePath]]) {
+  test(`${action} 租約推進，${path} 逾時、503 或回應不完整均不能解除`, async () => {
+    const { srv, x, ui, calls, send, ownership, html, timeline } = await leaseDesk(action);
+    await send();
+    const key = ui.state.pending.key;
+    queueAgain(ownership);
+    for (const response of [() => { throw new DOMException('timeout', 'TimeoutError'); },
+      () => json({ code: 'CHANNEL_UNAVAILABLE' }, 503), () => json({})]) {
+      srv.addRoute(path, response);
+      await x.click('recheck');
+      assert.equal(ui.state.pending.key, key);
+      assert.match(html(), /查核暫時失敗/);
+      assert.doesNotMatch(html(), /resend-take-over|data-act="stop"|data-act="schedule"/);
+      if (path === timelinePath) assert.equal(calls(takeoverEvidence).length, 0);
+    }
+    srv.addRoute(path, path === timelinePath ? timeline : () => json({ verified: false }));
+    await x.click('recheck');
+    assert.equal(ui.pendingWork(), undefined);
+    assert.equal(ui.state.route.group, 'thread');
+    assert.match(html(), /HUMAN_QUEUED/);
+  });
+}
+
+test('讀完原 Thread 前已登出，同人重登後舊讀取不能送出查核或解除新頁原鍵', async () => {
+  const { srv, x, ui, calls, send, ownership, timeline, login, open } = await leaseDesk('take-over');
+  await send();
+  const key = ui.state.pending.key;
+  queueAgain(ownership);
+  let finish;
+  srv.addRoute(timelinePath, () => new Promise(resolve => { finish = resolve; }));
+  const checking = x.click('recheck');
+  await flush();
+  assert.equal(typeof finish, 'function');
+  await x.click('logout');
+  await login();
+  await open('work');
+  finish(timeline());
+  await checking;
+  assert.equal(calls(takeoverEvidence).length, 0);
+  assert.equal(ui.state.pending.key, key);
+  srv.addRoute(timelinePath, timeline);
+  await x.click('recheck');
+  assert.equal(calls(takeoverEvidence).length, 1);
+  assert.equal(ui.pendingWork(), undefined);
+});
+
+test('從對話按接手後租約再次變動，不能以舊畫面接手另一個 attempt', async () => {
+  const { x, ui, calls, send, ownership, html } = await leaseDesk('return-to-ai');
+  await send();
+  queueAgain(ownership);
+  await x.click('back');
+  x.input('take-over-reason', '只接手第二次要求');
+  Object.assign(ownership, { owner_epoch: 9, handoff_attempt: ref('attempt-3') });
+  await x.click('claim');
+  assert.equal(calls('/v1/threads/t1/claim').length + calls(takeoverPath).length, 0);
+  assert.equal(ui.pendingWork(), undefined);
+  assert.equal(ui.state.data.header.ownership.owner_epoch, 9);
+  assert.match(html(), /原租約.*無法確認/);
+});
+
+// 只改 HTTP 回傳的活動關聯。原工作與租約識別仍取自失聯時真正送出的請求。
+function projectActivity({ srv, timeline }, patch) {
+  srv.addRoute(timelinePath, async () => {
+    const data = await timeline().json();
+    return json({ ...data, header: { ...data.header, ...patch } });
+  });
+}
+
+for (const [change, patch] of [
+  ['換 Work', { active_work: ref('s2') }],
+  ['換 Case', { active_case: ref('c2') }],
+  ['無活動 Work', { active_work: null, active_work_status: 'UNKNOWN' }],
+  ['無活動 Case', { active_case: null, active_case_status: 'UNKNOWN' }],
+]) {
+  for (const action of ['take-over', 'return-to-ai']) for (const entry of ['原查核頁', '清單']) {
+    test(`${action} 後再次排隊且${change}，從${entry}查核可回到 s1 操作，不能宣稱成功`, async () => {
+      const desk = await leaseDesk(action);
+      const { x, srv, ui, ownership, send, open, html, calls, written } = desk;
+      await send();
+      const key = ui.state.pending.key;
+      const writes = written();
+      queueAgain(ownership);
+      projectActivity(desk, patch);
+      if (entry === '清單') {
+        await x.click('back');
+        await x.click('back');
+        await open('work');
+        assert.equal(ui.state.pending.key, key);
+      }
+      const start = srv.requests.length;
+      await x.click('recheck');
+      assert.match(html(), /原租約.*無法確認/);
+      assert.doesNotMatch(html(), /查核暫時失敗|再次送出|交還成功|接手成功/);
+      const status = '/v1/workbench/works/s1/status';
+      assert.deepEqual(srv.requests.slice(start).map(r => r.path), [status, timelinePath,
+        ...(action === 'take-over' ? [takeoverEvidence] : []), entry === '清單' ? status : timelinePath]);
+      if (action === 'take-over') assert.deepEqual(calls(takeoverEvidence)[0].body,
+        { case_id: 'c1', work_id: 's1', attempt_id: 'attempt-1', owner_epoch: 4 });
+      if (entry === '原查核頁') {
+        assert.equal(ui.state.route.group, 'thread');
+        assert.equal(ui.state.data.header.ownership.owner_epoch, 7);
+        await x.click('back');
+        await open('work');
+      }
+      assert.equal(ui.state.route.id, 's1');
+      checkUnlockedWork(desk);
+      assert.deepEqual(written(), writes);
+    });
+  }
+
+  // 原 Thread DOM 的交還案例在這裡續驗 epoch 推進後的結果，包含第一段失聯與人工確認。
+  test(`人工確認後 return-to-ai 失聯，AI_ACTIVE 加一但${change}，提示無法確認且不重送`, async () => {
+    const desk = await leaseDesk('return-to-ai');
+    const { x, srv, ui, ownership, send, open, html, calls } = desk;
+    srv.addRoute(releasePath, () => {
+      Object.assign(ownership, { state: 'AI_RESUME_PENDING', owner_epoch: 4 });
+      throw new TypeError('response lost');
+    });
+    await send();
+    await x.click('recheck');
+    await x.click('recheck');
+    assert.equal(calls(returnPath).length, 0);
+    await x.click('confirm-return-to-ai');
+    assert.equal(calls(returnPath).length, 1);
+    assert.equal(ui.state.pending.action, 'return-to-ai');
+    assert.equal(ui.state.route.id, 's1');
+    Object.assign(ownership, { state: 'AI_ACTIVE', owner: ref('ai'), owner_epoch: 5 });
+    projectActivity(desk, patch);
+    await x.click('recheck');
+    assert.equal(ui.state.route.group, 'thread');
+    assert.match(html(), /原租約.*無法確認/);
+    assert.doesNotMatch(html(), /交還成功|已交還|查核暫時失敗/);
+    await x.click('back');
+    await open('work');
+    checkUnlockedWork(desk);
+    assert.equal(calls(releasePath).length, 1);
+    assert.equal(calls(returnPath).length, 1);
+  });
+}
+
+for (const action of ['take-over', 'return-to-ai']) {
+  test(`${action} 租約未變但換 Work，讀取成功仍待查，禁止拿原畫面再送`, async () => {
+    const desk = await leaseDesk(action);
+    const { x, ui, send, html, written, applied } = desk;
+    await send();
+    const key = ui.state.pending.key;
+    projectActivity(desk, { active_work: ref('s2') });
+    await x.click('recheck');
+    assert.equal(ui.state.pending.key, key);
+    assert.match(html(), /結果尚未確認/);
+    assert.doesNotMatch(html(), /查核暫時失敗|再次送出|原租約已失效|data-act="stop"|data-act="schedule"/);
+    await assert.rejects(ui.resend(ui.state.token), /STALE_FORM/);
+    projectActivity(desk, { active_work: ref('s1') });
+    applied();
+    await x.click('recheck');
+    assert.equal(ui.state.route.group, 'thread');
+    assert.equal(ui.pendingWork(), undefined);
+    assert.doesNotMatch(html(), /原租約.*無法確認/);
+    assert.equal(written().length, 2);
+  });
+
+  test(`${action} 查核時活動關聯缺欄或跨店，即使 epoch 已推進也不能解除`, async () => {
+    const desk = await leaseDesk(action);
+    const { x, ui, ownership, send, html, calls } = desk;
+    await send();
+    const key = ui.state.pending.key;
+    queueAgain(ownership);
+    for (const patch of [{ active_case: undefined }, { active_work: undefined },
+      { active_case: { tenant_id: 'B', id: 'c1' } }, { active_work: { id: 's2' } }]) {
+      projectActivity(desk, patch);
+      await x.click('recheck');
+      assert.equal(ui.state.pending.key, key);
+      assert.match(html(), /查核暫時失敗/);
+      assert.doesNotMatch(html(), /再次送出|原租約已失效/);
+    }
+    assert.equal(calls(takeoverEvidence).length, 0);
+  });
+
+  test(`${action} 查核期間只換 Work，不能依原 Thread 畫面續送下一次租約操作`, async () => {
+    const desk = await leaseDesk(action);
+    const { x, ui, send, applied, ownership, written, html, open } = desk;
+    await send();
+    const claim = action === 'return-to-ai';
+    if (claim) queueAgain(ownership);
+    else applied();
+    await x.click('back');
+    assert.equal(ui.state.data.header.active_work.id, 's1');
+    projectActivity(desk, { active_work: ref('s2') });
+    x.input(claim ? 'take-over-reason' : 'return-summary', '原工作限定');
+    await x.click(claim ? 'claim' : 'release');
+    assert.equal(ui.state.route.group, 'thread');
+    assert.equal(ui.state.data.header.active_work.id, 's2');
+    if (claim) assert.match(html(), /原租約.*無法確認/);
+    else assert.doesNotMatch(html(), /無法確認|查核暫時失敗/);
+    await x.click('back');
+    await open('work');
+    checkUnlockedWork(desk);
+    assert.equal(written().length, 2);
+  });
+}
+
+test('take-over 租約已推進且換 Work，查到本人原事件仍核實成功', async () => {
+  const desk = await leaseDesk('take-over');
+  const { x, ui, ownership, send, applied, html, open, written, calls } = desk;
+  await send();
+  queueAgain(ownership);
+  projectActivity(desk, { active_work: ref('s2') });
+  applied();
+  await x.click('recheck');
+  assert.equal(ui.state.data.header.active_work.id, 's2');
+  assert.doesNotMatch(html(), /無法確認|查核暫時失敗|再次送出/);
+  assert.deepEqual(calls(takeoverEvidence).map(r => r.body),
+    [{ case_id: 'c1', work_id: 's1', attempt_id: 'attempt-1', owner_epoch: 4 }]);
+  await x.click('back');
+  await open('work');
+  checkUnlockedWork(desk);
+  assert.equal(written().length, 2);
 });

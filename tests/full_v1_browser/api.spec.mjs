@@ -286,6 +286,105 @@ async function approveSecondVersion({ page, posts }, host, press) {
 const kinds = facts => facts.lease_events.map(([kind]) => kind);
 const only = list => { expect(list).toHaveLength(1); return list[0]; };
 
+// 沿用同一位員工的正式工作台與既有營運案件。草稿階段只有讀取，不應送出任何文字。
+async function reviewProposalDraft({ page, sent, posts }, touch, host) {
+  const start = sent.length;
+  const press = id => touch ? tap(page, id) : page.locator('#' + id).press('Enter');
+  const intent = '只調整集合說明，原價格與接送條件待查。';
+  await press('open-works-btn');
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-heading')).toBeFocused();
+  if (touch) await type(page, 'proposal-intent', intent);
+  else {
+    await page.keyboard.press('Tab');
+    await expect(page.locator('#proposal-intent')).toBeFocused();
+    await page.keyboard.insertText(intent);
+  }
+  await expect(page.locator('#proposal-next')).toContainText(/案件.*發布內容.*金額/);
+  await press('back-btn');
+  await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-intent')).toHaveValue(intent);
+  await expect(page.locator('#proposal-merchant')).toHaveValue('');
+  await expect(page.locator('#proposal-amount')).toHaveValue('');
+  expect(sent.slice(start).every(call => call.method === 'GET' && !decodeURIComponent(call.request.url()).includes(intent))).toBe(true);
+  expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
+  if (touch) {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await press('back-btn');
+    await press('open-work-' + host.work);
+    await expect(page.locator('#work-heading')).toBeFocused();
+    expect(sent.at(-1).path).toBe(`/v1/workbench/works/${host.work}/status`);
+    await press('open-thread-' + host.thread);
+    await expect(page.locator('#thread-heading')).toContainText(host.thread);
+    expect(sent.at(-1).path).toBe(`/v1/threads/${host.thread}/timeline`);
+    await press('back-btn');
+    await expect(page.locator('#open-thread-' + host.thread)).toBeFocused();
+    await press('open-notifications-btn');
+    await expect(page.locator('#notifications-heading')).toBeFocused();
+    expect(sent.at(-1).path).toBe(`/v1/works/${host.work}/notifications`);
+    expect(sent.at(-1).status).toBe(200);
+    await expect(app(page)).toContainText('此工作目前沒有通知');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await press('back-btn');
+    await expect(page.locator('#open-notifications-btn')).toBeFocused();
+    await press('back-btn');
+    await expect(page.locator('#open-work-' + host.work)).toBeFocused();
+    expect(sent.slice(start).every(call => call.method === 'GET')).toBe(true);
+    return;
+  }
+  const content = '午後茶席請提早十分鐘到正門集合。';
+  const id = await page.locator('#proposal-case option').filter({ hasText: '服務改版需求' }).getAttribute('value');
+  await page.selectOption('#proposal-case', id);
+  for (const [key, value] of Object.entries({
+    due: '2099-01-01T12:00', name: '午後茶席', merchant: content, amount: '68000', currency: 'TWD', scale: 'twd-v1',
+    duration: '60', capacity: '4', times: '平日 14:00', note: '中文導覽',
+  })) await page.fill('#proposal-' + key, value);
+  await page.locator('#proposal-WEB').press('Space');
+  await expect(page.locator('#proposal-scope')).toContainText(/服務改版需求.*午後茶席.*WEB/);
+  await expect(page.locator('#proposal-next')).toContainText(/建立工作.*素材.*核准/);
+  await press('propose-btn');
+  await expect(page.locator('#work-heading')).toBeFocused();
+  await expect(app(page)).toContainText('補齊發布素材');
+  const request = only(posts('works'));
+  expect(request.status).toBe(201);
+  expect(request.body).toMatchObject({ case_id: id, merchant_text: content, fields: { content, channels: ['WEB'] } });
+  expect(JSON.stringify(request.body)).not.toContain(intent);
+  const work = await request.response.json();
+  expect(work.status).toBe('WAITING_INPUT');
+  expect(sent.at(-1).path).toBe(`/v1/workbench/works/${work.id}/status`);
+  await press('back-btn');
+  await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await page.fill('#work-query', '午後茶席');
+  await page.selectOption('#work-status', 'WAITING_INPUT');
+  await page.selectOption('#work-type', 'SERVICE_REVISION');
+  await press('search-works-btn');
+  await expect(page.locator('#works-heading')).toBeFocused();
+  const search = sent.at(-1);
+  expect([search.method, search.path, search.status]).toEqual(['GET', '/v1/search', 200]);
+  expect(Object.fromEntries(new URL(search.request.url()).searchParams)).toEqual({
+    q: '午後茶席', status: 'WAITING_INPUT', work_type: 'SERVICE_REVISION',
+  });
+  expect((await search.response.json()).items.map(item => item.work_id)).toEqual([work.id]);
+  await press('open-work-' + work.id);
+  await expect(page.locator('#work-heading')).toBeFocused();
+  expect(sent.at(-1).path).toBe(`/v1/workbench/works/${work.id}/status`);
+  await press('open-notifications-btn');
+  await expect(page.locator('#notifications-heading')).toBeFocused();
+  expect(sent.at(-1).path).toBe(`/v1/works/${work.id}/notifications`);
+  expect(await sent.at(-1).response.json()).toEqual({ work_id: work.id, items: [] });
+  await press('back-btn');
+  await expect(page.locator('#open-notifications-btn')).toBeFocused();
+  await press('back-btn');
+  await expect(page.locator('#open-work-' + work.id)).toBeFocused();
+  await expect(page.locator('#work-query')).toHaveValue('午後茶席');
+  await expect(page.locator('#work-status')).toHaveValue('WAITING_INPUT');
+  await expect(page.locator('#work-type')).toHaveValue('SERVICE_REVISION');
+  expect(posts('works')).toHaveLength(1);
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-intent')).toHaveValue('');
+}
+
 test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', async ({ browser, open, signIn }, testInfo) => {
   const host = await open();
   const { page, sent } = await signIn(host);
@@ -319,6 +418,12 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
   expect(facts).toMatchObject({ leases: waiting, case: ['AI_AGENT', host.ai, 0], ownership: [], work_events: [],
     replies: [], reply_outbox: [], queued: [], transfers: [] });
 
+  await page.fill('#take-over-reason', '   ');
+  await page.locator('#claim-btn').press('Enter');
+  await expect(page.locator('#claim-error')).toContainText('請填寫接手原因');
+  await expect(page.locator('#take-over-reason')).toBeFocused();
+  expect(posts()).toHaveLength(0);
+  await unchanged(host, facts, '接手原因空白');
   await page.fill('#take-over-reason', '旅客要求改期');
   await page.click('#claim-btn');
   await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
@@ -395,6 +500,7 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
   await page.click('#back-btn');
   await expect(page.locator('#thread-id-input')).toBeVisible();
 
+  await test.step('鍵盤續填交代草稿，只有正式發布內容進入工作', () => reviewProposalDraft(user, false));
   await test.step('退款與訂位決定', async () => {
     const { host: shop, user: manager } = await decisions({ open, signIn });
     const before = await shop.facts();
@@ -541,6 +647,8 @@ test('LOST-TAKEOVER 併入 Work 沒有送達，顯示尚未查到並由真人決
   await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
   const [first, second] = posts('take-over');
   expect(posts('take-over')).toHaveLength(2);
+  expect(first.key).toMatch(UUID);
+  expect(second.key).toBe(first.key);
   expect(second.body).toEqual(first.body);
   const done = await host.facts();
   expect(done).toMatchObject({ case: ['EMPLOYEE', host.staff, 1], work_events: [['work.taken_over', 1]] });
@@ -587,6 +695,97 @@ test('CUT-RETURN 恢復 AI 提交後中斷，重讀原 Thread 確認', async ({ 
   await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
   expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
   await unchanged(host, after, '查核');
+
+  await test.step('接手與交還各中斷一次，重登後用鍵盤從清單查回原工作', async () => {
+    const shop = await open();
+    const user = await signIn(shop, 'staff');
+    const { page, sent, posts } = user;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await queued(user, shop);
+    for (const action of ['take-over', 'return-to-ai']) {
+      const claim = action === 'take-over';
+      const input = claim ? '重登前的接手原因' : '重登前的交還摘要';
+      await page.fill(claim ? '#take-over-reason' : '#return-summary', input);
+      if (!claim) await page.fill('#return-unresolved', '重登前的未完事項');
+      await shop.send('cut', { action });
+      await press(claim ? 'claim-btn' : 'release-btn');
+      await expect(app(page)).toContainText('Work 操作查核中');
+      const applied = await shop.facts();
+      expect(applied.leases.at(-1)).toEqual(claim ? [4, 'HUMAN_ACTIVE', shop.staff] : [6, 'AI_ACTIVE', shop.ai]);
+      expect(applied.work_events.at(-1)).toEqual(claim ? ['work.taken_over', 1] : ['work.returned_to_ai', 2]);
+      await press('logout-btn');
+      await expect(page.locator('#login-owner')).toBeVisible();
+      await cleared(page, shop, [input, '重登前的未完事項']);
+      await login(page);
+      await press('open-works-btn');
+      await press('open-work-' + shop.work);
+      await expect(page.locator('#work-heading')).toBeFocused();
+      await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
+      await expect(app(page)).not.toContainText(/重登前的/);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+      const start = sent.length;
+      await press('recheck-btn');
+      await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+      const status = '/v1/workbench/works/' + shop.work + '/status';
+      expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+        ['GET', status, 200],
+        ['GET', '/v1/threads/' + shop.thread + '/timeline', 200],
+        ...(claim ? [['POST', '/v1/threads/' + shop.thread + '/takeover-evidence', 200]] : []),
+        ['GET', status, 200],
+      ]);
+      if (claim) expect(only(posts('takeover-evidence')).body).toEqual({
+        case_id: shop.case, work_id: shop.work, attempt_id: shop.attempt, owner_epoch: 4,
+      });
+      expect(posts(action)).toHaveLength(1);
+      await unchanged(shop, applied, '重登後查核');
+      await press('back-btn');
+      await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
+      if (claim) {
+        await press('open-work-' + shop.work);
+        await press('open-thread-' + shop.thread);
+        await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+      }
+    }
+    expect(posts().map(c => c.action)).toEqual(['claim', 'take-over', 'takeover-evidence', 'release', 'return-to-ai']);
+  });
+
+  await test.step('交還失聯後同案換工作，從清單查核原工作不能冒認成功', async () => {
+    const shop = await open();
+    const clerk = await signIn(shop, 'staff');
+    const { page, sent, posts } = clerk;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await claim(clerk, shop);
+    await shop.send('cut', { action: 'return-to-ai' });
+    await press('release-btn');
+    await expect(app(page)).toContainText('Work 操作查核中');
+    const next = await shop.send('switch_running_work');
+    const before = await shop.facts();
+    expect(before.leases.at(-1)).toEqual([6, 'AI_ACTIVE', shop.ai]);
+    expect(before.work_events.at(-1)).toEqual(['work.returned_to_ai', 2]);
+    await press('back-btn');
+    await expect(app(page)).toContainText('活動 Work：' + next);
+    await press('back-btn');
+    await press('open-works-btn');
+    await press('open-work-' + shop.work);
+    await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
+    const start = sent.length;
+    await press('recheck-btn');
+    await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+    await expect(page.locator('#work-error')).toContainText(/原租約.*無法確認/);
+    await expect(app(page)).not.toContainText(/已交還|交還成功|查核暫時失敗/);
+    const status = '/v1/workbench/works/' + shop.work + '/status';
+    expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+      ['GET', status, 200], ['GET', '/v1/threads/' + shop.thread + '/timeline', 200], ['GET', status, 200],
+    ]);
+    expect((await sent[start + 1].response.json()).header.active_work.id).toBe(next);
+    expect(await sent.at(-1).response.json()).toMatchObject({ work_id: shop.work, status: 'VERIFYING' });
+    expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
+    await press('back-btn');
+    await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
+    await unchanged(shop, before, '換工作後查核交還');
+  });
 });
 
 // 送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。
@@ -992,6 +1191,53 @@ test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出',
   await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
   expect(posts('take-over')).toHaveLength(1);
   await unchanged(host, facts, '衝突後重新讀取');
+
+  for (const changed of [false, true]) await test.step(
+    `第一次未送達，另一分頁交還後${changed ? '換工作' : '保留原工作'}，409 後先讀租約再查本人事件`, async () => {
+    const shop = await open();
+    const clerk = await signIn(shop, 'staff'), second = await signIn(shop, 'staff');
+    const { page, posts, sent } = clerk;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await queued(clerk, shop);
+    await page.route('**/take-over', route => route.abort(), { times: 1 });
+    await press('claim-btn');
+    await expect(app(page)).toContainText('Work 操作查核中');
+    await press('recheck-btn');
+    await expect(page.locator('#resend-take-over-btn')).toBeVisible();
+    const thread = `/v1/threads/${shop.thread}`, work = `/v1/workbench/works/${shop.work}`;
+    expect(await post(second.page, thread + '/release', { expected_epoch: 4 }, randomUUID()))
+      .toMatchObject({ status: 200, owner_epoch: 5 });
+    const active = changed ? await shop.send('switch_running_work') : shop.work;
+    const previous = await shop.facts();
+    expect(previous.work_events).toEqual([]);
+    const start = sent.length;
+    await press('resend-take-over-btn');
+    await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
+    await expect(app(page)).toContainText(/原租約.*無法確認/);
+    await expect(app(page)).toContainText('活動 Work：' + active);
+    await expect(page.locator('#thread-heading')).toBeFocused();
+    expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+      ['POST', work + '/take-over', 409], ['GET', work + '/status', 200],
+      ['GET', thread + '/timeline', 200], ['POST', thread + '/takeover-evidence', 200],
+      ['GET', thread + '/timeline', 200],
+    ]);
+    const [initial, retry] = posts('take-over');
+    expect(posts('take-over')).toHaveLength(2);
+    expect(initial.key).toMatch(UUID);
+    expect([retry.key, retry.body]).toEqual([initial.key, initial.body]);
+    expect((await sent[start + 2].response.json()).header.active_work.id).toBe(active);
+    expect(posts('takeover-evidence').at(-1).body).toEqual({
+      case_id: shop.case, work_id: shop.work, attempt_id: shop.attempt, owner_epoch: 4,
+    });
+    expect(await posts('takeover-evidence').at(-1).response.json()).toEqual({ verified: false });
+    await press('back-btn');
+    await press('open-works-btn');
+    await press('open-work-' + shop.work);
+    await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+    await expect(page.locator('#work-heading')).toBeFocused();
+    await unchanged(shop, previous, '租約失效後查核及重開工作');
+  });
 });
 
 test('MOVED-RETURN 恢復 AI 前租約已變動，顯示衝突且不登出', async ({ open, signIn }) => {
@@ -1464,6 +1710,8 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
   for (const position of [{ x: 3, y: h / 2 }, { x: w - 3, y: h / 2 }, { x: w / 2, y: 3 }, { x: w / 2, y: h - 3 }]) {
     await redraw(page, () => tap(page, 'thread-refresh-btn', { position }));
   }
+  await tap(page, 'back-btn');
+  await test.step('窄螢幕續填交代，從原工作開啟對話與通知再返回', () => reviewProposalDraft(user, true, host));
 });
 
 test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決定，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {

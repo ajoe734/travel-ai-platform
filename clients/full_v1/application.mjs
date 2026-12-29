@@ -1,4 +1,4 @@
-import { check, object, text } from './forms.mjs';
+import { check, identifier, instant, object, scheduleCommands, text, validate } from './forms.mjs';
 
 const segment = value => {
   check(text(value) && !['.', '..'].includes(value) && !/[/?#\\]/.test(value), 'id');
@@ -11,11 +11,174 @@ function requireAccess(context, kind, capability) {
   }
 }
 
+export const WORK_SEARCH = {
+  q: '工作目標', status: '工作狀態', work_type: '工作類型', date: '更新日期（UTC）', channel: '渠道', order_ref: '原訂單號',
+};
+
+function checkSearch(context, query, data) {
+  const filters = Object.keys(WORK_SEARCH).filter(k => Object.hasOwn(query, k));
+  for (const row of data.items) {
+    check(row.tenant_id === context.tenant_id && text(row.objective) &&
+      text(row.status) && text(row.work_type), 'INVALID_RESPONSE');
+    check(Array.isArray(row.matched_by) && row.matched_by.length === filters.length &&
+      filters.every(k => row.matched_by.includes(k)), 'INVALID_RESPONSE');
+    check((row.updated_at === undefined || instant(row.updated_at)) &&
+      (row.channels === undefined || (Array.isArray(row.channels) && row.channels.every(text))) &&
+      (!query.channel || row.channels?.includes(query.channel)) && (!query.status || query.status === row.status) &&
+      (!query.work_type || row.work_type === query.work_type) &&
+      (!query.date || (row.updated_at && new Date(row.updated_at).toISOString().slice(0, 10) === query.date)),
+    'INVALID_RESPONSE');
+  }
+}
+
+// 同一通知可能有多次派送和回執。只按通知識別去重，互相矛盾的狀態不能擇一顯示。
+function notifications(context, id, data) {
+  const bound = item => (item?.tenant_id === undefined || item.tenant_id === context.tenant_id) &&
+    (item?.work_id === undefined || item.work_id === id);
+  check(data.work_id === id && bound(data) && Array.isArray(data.items), 'INVALID_RESPONSE');
+  const items = new Map();
+  for (const n of data.items) {
+    check(bound(n) && text(n?.notification_id) && text(n.slot) && text(n.next_action) &&
+      typeof n.read === 'boolean' && typeof n.required === 'boolean' && object(n.attempts) && object(n.receipts) &&
+      ['UNKNOWN', 'ACCEPTED', 'PENDING', 'FAILED', 'DELIVERED'].includes(n.status), 'INVALID_RESPONSE');
+    const receipts = Object.values(n.receipts);
+    check(receipts.every(r => Array.isArray(r) && r.length === 2 && text(r[0]) && Object.hasOwn(n.attempts, r[0])) &&
+      (n.status === 'DELIVERED') === receipts.some(([attempt, kind]) =>
+        kind === 'DELIVERED' && n.attempts[attempt] === 'DELIVERED'), 'INVALID_RESPONSE');
+    const previous = items.get(n.notification_id);
+    check(!previous || JSON.stringify(previous) === JSON.stringify(n), 'INVALID_RESPONSE');
+    if (n.attention !== undefined) {
+      const { version, state, until, available_actions: allowed } = n.attention ?? {};
+      const scheduled = !n.required && n.status === 'PENDING' && n.next_action === 'SCHEDULED' &&
+        instant(n.due_at) && !n.unlinked?.length && !n.quarantined?.length;
+      check(identifier(n.notification_id) && text(version) && /^[a-f0-9]{64}$/.test(version) &&
+        ['READ', 'SNOOZED', 'UNREAD'].includes(state) &&
+        (state === 'SNOOZED' ? scheduled && until === n.due_at : until === null) &&
+        Array.isArray(allowed) && allowed.length === new Set(allowed).size &&
+        allowed.every(a => (a === 'mark-read' && state !== 'READ') ||
+          (a === 'snooze' && scheduled && state === 'UNREAD')), 'INVALID_RESPONSE');
+    }
+    items.set(n.notification_id, n);
+  }
+  return { work_id: id, items: [...items.values()] };
+}
+
+// 工作引擎提供具租戶識別的分層執行紀錄。案件查詢則已依工作篩出扁平觀測與證據。
+// 兩者都只按正式識別關聯，不能用渠道名稱、回應陣列順序或外部單號猜測。
+function checkProgress(context, id, data) {
+  const sameTenant = row => row?.tenant_id === context.tenant_id;
+  const bound = row => object(row) && (row.tenant_id === undefined || sameTenant(row)) &&
+    (row.work_id === undefined || row.work_id === id || (sameTenant(row.work_id) && row.work_id.id === id));
+  const valid = condition => check(condition, 'INVALID_RESPONSE');
+  if (data.completion_conditions !== undefined) valid(Array.isArray(data.completion_conditions) &&
+    data.completion_conditions.every(text));
+  for (const field of ['segments', 'notifications']) {
+    const rows = data[field] ?? [];
+    valid(Array.isArray(rows) && new Set(rows.map(row => row?.id)).size === rows.length);
+    for (const row of rows) {
+      valid(bound(row) && text(row.id) && text(row.status) && (row.evidence_id == null || text(row.evidence_id)));
+      if (field === 'segments') valid(Number.isSafeInteger(row.revision) && row.revision > 0);
+      else valid(text(row.channel) && typeof row.required_for_completion === 'boolean');
+    }
+  }
+  if (data.threads !== undefined) valid(Array.isArray(data.threads) && data.threads.every(text) &&
+    new Set(data.threads).size === data.threads.length);
+  const tasks = new Map();
+  for (const [field, key] of [['publication_tasks', 'task_id'], ['tasks', 'id']]) {
+    const rows = data[field] ?? [];
+    valid(Array.isArray(rows) && new Set(rows.map(row => row?.[key])).size === rows.length);
+    for (const row of rows) {
+      valid(bound(row) && text(row[key]) && text(row.operation) && text(row.status) &&
+        (row.observations === undefined || (Array.isArray(row.observations) && row.observations.every(bound))));
+      const other = tasks.get(row[key]);
+      if (other) valid(other.operation === row.operation && (!row.channel || row.channel === other.channel));
+      if (row.schedule) valid(field === 'publication_tasks' && bound(row.schedule) &&
+        (row.schedule.task_id === undefined || row.schedule.task_id === row.task_id));
+      const r = row.schedule?.rule;
+      if (r !== undefined) {
+        const positive = n => Number.isSafeInteger(n) && n > 0;
+        valid(bound(r) && ((row.operation === 'publication.update' && r.mode === 'UPDATE') ||
+          (row.operation === 'publication.read' && r.mode === 'CHECK')) &&
+          positive(r.interval_seconds) && r.interval_seconds <= 31536000 && positive(r.target_version) &&
+          ['EXCEPTIONS', 'SUMMARY'].includes(r.notify) && text(r.timezone) && instant(r.expires_at));
+        try { new Intl.DateTimeFormat('zh-TW', { timeZone: r.timezone }); } catch { valid(false); }
+        valid(r.source === null || (bound(r.source) && identifier(r.source.id) && positive(r.source.revision)));
+        valid(r.next_action === null ? r.next_at === null :
+          instant(r.next_at) && r.next_at === row.schedule.due_at && (r.next_action === 'RECONCILE' ?
+            row.schedule.reconcile === true : r.source && !row.schedule.reconcile && row.schedule.control === 'ACTIVE' &&
+            (r.next_action === 'CHECK' || (r.next_action === 'DISPATCH' && r.mode === 'UPDATE'))));
+        const last = r.last_result;
+        valid(last === null || (bound(last) && instant(last.at) &&
+          ['CHECK', 'DISPATCH', 'RECONCILE'].includes(last.action) &&
+          ['LIVE', 'MATCH', 'DIFFERENT', 'UNVERIFIED', 'BLOCKED', 'PENDING', 'UNKNOWN', 'FAILED'].includes(last.outcome)));
+      }
+      const m = row.schedule?.manual;
+      if (m !== undefined) {
+        valid(bound(m) && row.operation === 'publication.update' && row.schedule.control === 'ACTIVE' &&
+          !row.schedule.reconcile && context.capabilities.includes('workbench:write'));
+        if (['RESTRICTED', 'SOURCE_REQUIRED'].includes(m.state)) valid(Object.keys(m).length === 1);
+        else {
+          valid(['MANUAL_REQUIRED', 'AWAITING_VERIFICATION', 'VERIFIED', 'DIFFERENT'].includes(m.state) &&
+            text(m.source) && text(m.connector_account_id) && text(m.service_id) && text(m.verification) &&
+            ['MOCK', 'SANDBOX', 'PRODUCTION'].includes(m.environment) &&
+            Number.isSafeInteger(m.target_version) && m.target_version > 0 && instant(m.expires_at) &&
+            text(m.version) && /^[a-f0-9]{64}$/.test(m.version) && object(m.target) &&
+            Object.keys(m.target).length && Object.entries(m.target).every(([key, value]) =>
+              key === 'listed' ? typeof value === 'boolean' : key === 'assets' ?
+                Array.isArray(value) && value.length && value.every(text) :
+                ['title', 'description', 'sales_terms'].includes(key) && text(value)));
+          valid((!m.report || (bound(m.report) && text(m.report.ref) && instant(m.report.reported_at))) &&
+            (m.state !== 'MANUAL_REQUIRED' || !m.report) && (m.state !== 'AWAITING_VERIFICATION' || m.report) &&
+            (m.state === 'VERIFIED' ? bound(m.readback) && m.readback.ref === m.source &&
+              instant(m.readback.verified_at) : !m.readback));
+        }
+      }
+      tasks.set(row[key], row);
+    }
+  }
+  valid(object(data.attempts ?? {}));
+  for (const [task, attempts] of Object.entries(data.attempts ?? {})) {
+    valid(text(task) && Array.isArray(attempts) && attempts.every(a =>
+      bound(a) && sameTenant(a) && a.task_id === task && text(a.id) && Array.isArray(a.observations) &&
+      a.observations.every(o => bound(o) && sameTenant(o) && o.attempt_id === a.id)));
+  }
+  const evidence = data.completion_evidence ?? data.evidence ?? [];
+  valid(Array.isArray(evidence) && evidence.every(e => bound(e) && text(e.id) && text(e.evidence_type) &&
+    (data.completion_evidence ? sameTenant(e) && sameTenant(e.work_id) &&
+      (!e.task_id || (sameTenant(e.task_id) && text(e.task_id.id) &&
+        (tasks.has(e.task_id.id) || Object.hasOwn(data.attempts ?? {}, e.task_id.id)))) : !e.task_id || tasks.has(e.task_id))));
+  const ids = new Set(evidence.map(e => e.id));
+  valid(ids.size === evidence.length);
+  const refs = data.completion_record?.evidence_refs;
+  if (data.status === 'COMPLETED' && data.work_type === 'SERVICE_REVISION') valid(data.completion_record);
+  if (data.completion_record) valid(data.status === 'COMPLETED' && Array.isArray(refs) && refs.length &&
+    text(data.completion_record.verifier_version) && Number.isFinite(Date.parse(data.completion_record.completed_at)) &&
+    refs.every(ref => sameTenant(ref) && ids.has(ref.id)) && new Set(refs.map(ref => ref.id)).size === refs.length);
+  if (data.waiting_external) valid(Array.isArray(data.waiting_external.task_refs) &&
+    ['KNOWN_PENDING', 'RESULT_UNKNOWN'].includes(data.waiting_external.waiting_reason) &&
+    data.waiting_external.task_refs.every(sameTenant));
+  if (data.partial_summary) valid(Array.isArray(data.partial_summary.completed_items) &&
+    Array.isArray(data.partial_summary.incomplete_items) && data.partial_summary.incomplete_items.every(item =>
+      bound(item) && (!item.follow_up_work_ref || sameTenant(item.follow_up_work_ref))));
+  valid(Array.isArray(data.escalations ?? []) && (data.escalations ?? []).every(bound));
+  valid(Array.isArray(data.reconcile ?? []) && (data.reconcile ?? []).every(text));
+}
+
 // 訂位以工作、退款以試算識別，兩者都是既有的確認入口。
 const decisionPath = ({ id, query }) => (query?.purpose === 'refund' ? 'refunds/' : 'bookings/') + segment(id) + '/';
 
 // 只有這種會話能成為轉接目標，與 services/application/threads.py 的 transfer 相同。
 export const transferable = sessions => (sessions || []).filter(s => s.raw_status === 'ACTIVE' && s.channel_type === 'VOICE');
+
+// 只呈現同店、同工作且仍待決定的服務改版。GET 只有可核對的摘要，不能用來提交。
+export function revisionCard(context, id, data) {
+  const ref = data?.waiting_decision?.decision_ref;
+  const card = data?.decision_card;
+  if (data?.work_type === 'SERVICE_REVISION' && data.status === 'WAITING_DECISION' &&
+      ref?.tenant_id === context.tenant_id && text(ref.id) && ref.id === card?.decision_id &&
+      card.status === 'PENDING' && card.decision_type === 'SERVICE_REVISION_APPROVAL' &&
+      card.display_payload?.work_id?.id === id && card.display_payload.work_id.tenant_id === context.tenant_id) return card;
+}
 
 // 目前狀態與登入者可以提出的 Thread 操作，對照 services/conversations/ownership.py 的 transition_lease()
 // 與 threads.py 的 reply、transfer。畫面與送出都只看這份清單。這裡只避免提出必然被拒的操作，是否成立仍由
@@ -31,13 +194,29 @@ export function threadActions(context, data) {
   return actions;
 }
 
-// fetchSession 必須固定在一次已驗證登入與店家。未接通的領域只能經由注入的 adapter。
+function verifiedStore(context) {
+  if (!['store_snapshot', 'login_ref', 'store_choices', 'store_label'].some(k => Object.hasOwn(context, k))) return context;
+  const opaque = id => text(id) && /^[a-f0-9]{32}$/.test(id);
+  const choices = context.store_choices;
+  check(context.subject_kind === 'MERCHANT_USER' && text(context.actor_id) && text(context.tenant_id) &&
+    Array.isArray(context.capabilities) && context.capabilities.includes('workbench:read') &&
+    text(context.store_label) && opaque(context.login_ref) && text(context.store_snapshot) &&
+    /^[a-f0-9]{64}$/.test(context.store_snapshot) && Array.isArray(choices) &&
+    choices.every(row => object(row) && text(row.label) && text(row.tenant_id) && row.tenant_id !== context.tenant_id &&
+      opaque(row.selection_id) && Object.keys(row).length === 3) &&
+    new Set(choices.map(row => row.tenant_id)).size === choices.length &&
+    new Set(choices.map(row => row.selection_id)).size === choices.length, 'SCOPE_DENIED');
+  return context;
+}
+
+// fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
 export function application(fetchSession, domains = {}) {
-  async function request(path, body, headers = {}) {
+  async function send(path, body, headers = {}) {
+    const signal = AbortSignal.timeout(15_000);
     const response = await fetchSession('/v1/' + path, body === undefined ?
-      { method: 'GET', cache: 'no-store' } : {
+      { method: 'GET', cache: 'no-store', signal, ...(Object.keys(headers).length && { headers }) } : {
         method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify(body),
+        body: JSON.stringify(body), signal,
       });
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}));
@@ -48,9 +227,17 @@ export function application(fetchSession, domains = {}) {
     return result;
   }
 
+  const scoped = context => (path, body, headers = {}) => send(path, body,
+    context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers);
+
   return {
-    context: () => request('context'),
+    async context(current, selection_id) {
+      if (current === undefined) return verifiedStore(await send('context'));
+      check(verifiedStore(current).store_choices?.some(choice => choice.selection_id === selection_id), 'INVALID_STORE');
+      return verifiedStore(await scoped(current)('context', { selection_id }));
+    },
     async read(context, route) {
+      const request = scoped(context);
       const { group, id, query = {} } = route;
       if (group === 'workspace') return { data: context, actions: [] };
       if (['traveler', 'travelerWork'].includes(group)) {
@@ -145,7 +332,8 @@ export function application(fetchSession, domains = {}) {
           // FV1-INTERACTION-TIMELINE：受管入口禁止 query，見 specs/full_v1/application/README.md。
           check(!Object.keys(query).length, 'UNSUPPORTED_FILTER');
           data = await request('threads/' + segment(id) + '/timeline');
-          check(data.header?.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
+          check(data.header?.tenant_id === context.tenant_id && data.header.thread?.id === id &&
+            data.header.thread.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
           return { data, actions: threadActions(context, data), version: String(data.header.revision), view_state: data.view_state };
         }
         // 唯讀分支：伺服器既有 _READS（audio／citations／receipts）本卡才接線，用於分層錄音存取、
@@ -162,34 +350,84 @@ export function application(fetchSession, domains = {}) {
         case 'travelerWork': data = await request('traveler/works/' + segment(id)); break;
         case 'home':
         case 'works':
-        case 'search':
-          check(Object.keys(query).every(k => ['limit', 'cursor', 'q'].includes(k)), 'UNSUPPORTED_FILTER');
-          if (group === 'search') check(text(query.q), 'q');
+        case 'search': {
+          check(Object.keys(query).every(k => ['limit', 'cursor'].includes(k) ||
+            (group === 'search' && Object.hasOwn(WORK_SEARCH, k))), 'UNSUPPORTED_FILTER');
+          if (group === 'search') check(Object.keys(WORK_SEARCH).some(k => text(query[k])), 'q');
           data = await request((group === 'home' ? 'workbench/home' : group) + (page.size ? '?' + page : ''));
-          if (group === 'home' && canWrite) actions = ['propose'];
+          const sameStore = row => object(row) && (row.tenant_id === undefined || row.tenant_id === context.tenant_id);
+          check(sameStore(data) && Array.isArray(data.items) &&
+            data.items.every(row => sameStore(row) && text(row.work_id) && text(row.status) && text(row.objective) &&
+              (row.work_status === undefined || (sameStore(row.work_status) && row.work_status.work_id === row.work_id))) &&
+            new Set(data.items.map(row => row.work_id)).size === data.items.length, 'INVALID_RESPONSE');
+          if (group === 'search') checkSearch(context, query, data);
+          if (group === 'home' && canWrite && data.available_cases?.length) {
+            const cases = data.available_cases;
+            check(text(context.actor_id) && Array.isArray(cases) &&
+              cases.every(c => sameStore(c) && text(c?.case_id) && text(c.label)) &&
+              new Set(cases.map(c => c.case_id)).size === cases.length, 'INVALID_RESPONSE');
+            actions = ['propose'];
+          }
+          break;
+        }
+        case 'notifications':
+          check(!page.size, 'UNSUPPORTED_FILTER');
+          try {
+            data = notifications(context, id, await request('works/' + segment(id) + '/notifications'));
+            actions = [...new Set(data.items.flatMap(n => n.attention?.available_actions ?? []))];
+          } catch (error) {
+            if (error.status !== 422 || error.code !== 'CAPABILITY_UNAVAILABLE') throw error;
+            return { view_state: 'UNAVAILABLE', actions: [], data: { work_id: id } };
+          }
           break;
         case 'link':
-          check(Object.keys(query).every(k => ['source', 'expires_at'].includes(k)), 'query');
-          data = await request('links/work/' + segment(id) + (page.size ? '?' + page : ''));
-          check(data.work?.work_id === id, 'INVALID_RESPONSE');
-          break;
-        case 'notifications':
-          data = await request('works/' + segment(id) + '/notifications');
-          check(data.work_id === id, 'INVALID_RESPONSE');
-          break;
-        case 'work':
-          data = await request('workbench/works/' + segment(id) + '/status');
-          check(data.work_id === id && text(data.status), 'INVALID_RESPONSE');
-          if (canWrite) actions = data.work_type === 'BOOKING' ? ['take-over', 'return-to-ai'] :
-            ['input', 'request-decision', 'stop', 'take-over', 'return-to-ai'];
-          break;
-        case 'onboarding':
-          if (context.capabilities.includes('journeys:offline')) {
-            data = await request('onboarding?channel=' + segment(query.channel ?? 'DIRECT'));
-            check(Number.isSafeInteger(data.revision), 'INVALID_RESPONSE');
-            return { data, version: String(data.revision), actions: canWrite ? ['onboard'] : [] };
+        case 'work': {
+          if (group === 'link') {
+            check(Object.keys(query).every(k => ['source', 'expires_at'].includes(k)), 'query');
+            const link = await request('links/work/' + segment(id) + (page.size ? '?' + page : ''));
+            check(link.source === (query.source ?? 'direct'), 'INVALID_RESPONSE');
+            data = link.work;
+          } else data = await request('workbench/works/' + segment(id) + '/status');
+          check(data?.work_id === id && text(data.status) &&
+            (data.tenant_id === undefined || data.tenant_id === context.tenant_id), 'INVALID_RESPONSE');
+          if (route.caseId) check(data.case_id === route.caseId && data.work_type === 'SERVICE_REVISION', 'INVALID_RESPONSE');
+          checkProgress(context, id, data);
+          if (!canWrite) break;
+          actions = ['take-over', 'return-to-ai'];
+          if (data.stop_requested === true) break;
+          if (!['COMPLETED', 'CANCELLED', 'FAILED'].includes(data.status) &&
+              Array.isArray(data.available_actions) && data.available_actions.includes('stop')) actions.push('stop');
+          if (data.publication_tasks?.some(task => scheduleCommands(task).length)) actions.push('schedule');
+          const missing = data.waiting_input?.missing_fields;
+          if (data.work_type === 'SERVICE_REVISION' && data.status === 'WAITING_INPUT' && Array.isArray(missing) &&
+              missing.every(key => ['asset_ref', 'rights_confirmed'].includes(key))) {
+            actions.push(missing.length ? 'input' : 'request-decision');
           }
-          return { data: null, view_state: 'UNAVAILABLE', actions: canWrite ? ['onboard'] : [] };
+          const card = revisionCard(context, id, data);
+          if (card && Number.isSafeInteger(card.revision) && card.revision > 0 && text(card.payload_hash) &&
+              Date.parse(card.expires_at) > Date.now() && Array.isArray(card.options) && card.options.length &&
+              card.options.every(o => text(o?.option_id) && text(o.description)) &&
+              new Set(card.options.map(o => o.option_id)).size === card.options.length &&
+              text(card.display_payload.content) && text(card.display_payload.customer_impact) &&
+              text(card.display_payload.price?.amount_minor_units)) actions.push('request-decision');
+          break;
+        }
+        case 'onboarding': {
+          check(Object.keys(query).every(k => k === 'channel'), 'UNSUPPORTED_FILTER');
+          const channel = query.channel ?? 'DIRECT';
+          try {
+            data = await request('onboarding?channel=' + segment(channel));
+          } catch (error) {
+            if (error.status !== 422) throw error;
+            return { view_state: 'UNAVAILABLE', actions: [], data: {
+              code: error.code ?? 'CAPABILITY_UNAVAILABLE', detail: error.detail ?? '目前無法使用導入服務。',
+            } };
+          }
+          check(Number.isSafeInteger(data.revision) && data.revision >= 0 &&
+            (data.channel === undefined || data.channel === channel), 'INVALID_RESPONSE');
+          return { data, version: String(data.revision), view_state: data.state === 'EMPTY' ? 'EMPTY' : 'READY',
+            actions: canWrite ? ['onboard'] : [] };
+        }
         default: throw { code: 'CAPABILITY_UNAVAILABLE' };
       }
       const list = ['decisions', 'partner', 'home', 'works', 'search', 'notifications'].includes(group);
@@ -197,6 +435,7 @@ export function application(fetchSession, domains = {}) {
       return { data, actions, view_state: data.view_state ?? (list && !data.items.length ? 'EMPTY' : 'READY') };
     },
     async command(context, route, command, approval) {
+      const request = scoped(context);
       const { action, body, key } = command;
       const domain = domains[route.group];
       if (route.group !== 'traveler') requireAccess(context, 'MERCHANT_USER', 'workbench:write');
@@ -205,6 +444,15 @@ export function application(fetchSession, domains = {}) {
       // Idempotency-Key 可帶（本身不是會寫入或觸發操作的命令，不需要去重）；key 為 falsy 時
       // 不送出這個標頭，不送出字面 "undefined"。
       const headers = key ? { 'Idempotency-Key': key } : {};
+      if (route.group === 'notifications') {
+        requireAccess(context, 'MERCHANT_USER', 'workbench:read');
+        validate(route.group, action, body);
+        check(text(key), 'MISSING_KEY');
+        const result = await request('works/' + segment(route.id) + '/notifications', { action, ...body }, headers);
+        check(result.work_id === route.id && result.notification_id === body.notification_id &&
+          result.if_match_version === body.if_match_version && result.action === action, 'INVALID_RESPONSE');
+        return result;
+      }
       // claim／release／reply／transfer 都打同一個受管入口，session_id／expected_epoch 等欄位已由 forms.validate 核對。
       if (route.group === 'thread') return request('threads/' + segment(route.id) + '/' + action, body, headers);
       if (route.group === 'decision' && action === 'choose') {
@@ -233,7 +481,15 @@ export function application(fetchSession, domains = {}) {
         return request('journeys/' + segment(route.id) + '/' + action, body, headers);
       }
       if (action === 'onboard') return request('onboarding/commands', body, headers);
-      if (action === 'propose') return request('workbench/works', body, headers);
+      if (action === 'propose') {
+        validate(route.group, action, body);
+        const work = await request('workbench/works', body, headers);
+        segment(work.id);
+        check(work.tenant_id === context.tenant_id && work.case_id?.tenant_id === context.tenant_id &&
+          work.case_id.id === body.case_id && work.work_type === 'SERVICE_REVISION' &&
+          work.status === 'WAITING_INPUT' && Date.parse(work.waiting_input?.due_at) === Date.parse(body.due_at), 'INVALID_RESPONSE');
+        return work;
+      }
       if (action === 'submit') {
         const { decision, nonce } = approval;
         return request('workbench/decisions/' + segment(decision.id) + '/submit', {
@@ -242,7 +498,19 @@ export function application(fetchSession, domains = {}) {
           if_match_payload_hash: decision.payload_hash,
         }, { ...headers, 'X-Approval-Nonce': nonce });
       }
-      return request('workbench/works/' + segment(route.id) + '/' + action, body, headers);
+      const result = await request('workbench/works/' + segment(route.id) + '/' + action, body, headers);
+      if (action === 'stop') check(result.work?.id === route.id && result.work.tenant_id === context.tenant_id &&
+        Array.isArray(result.cancelled) && Array.isArray(result.reconcile), 'INVALID_RESPONSE');
+      if (action === 'schedule') {
+        const state = result.schedule;
+        check(result.task_id === body.task_id && Number.isSafeInteger(state?.sequence), 'INVALID_RESPONSE');
+        if (body.command === 'REPORT_MANUAL') check(state.control === body.expected_control &&
+          state.sequence === body.expected_sequence && state.manual?.version === body.if_match_version &&
+          state.manual.state === 'AWAITING_VERIFICATION' && state.manual.report?.ref === body.evidence_ref,
+        'INVALID_RESPONSE');
+        else check(state.control === body.command && state.sequence > body.expected_sequence, 'INVALID_RESPONSE');
+      }
+      return result;
     },
   };
 }

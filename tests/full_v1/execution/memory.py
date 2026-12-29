@@ -13,7 +13,10 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Mapping
 
+from services.authorization.errors import unverified_approval_rejected
 from services.execution import policy
+from services.workbench.errors import AuthorizationStaleError, WorkPhaseMismatchError
+from services.workbench.repository import can_stop
 
 
 def _canonical_hash(payload: Any) -> str:
@@ -340,9 +343,12 @@ class InMemoryExecutionStorage:
 class InMemoryWorkbenchRepository:
     """僅供非 DB 單元測試使用的記憶體儲存層；正式環境不會載入。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, strict_cases: bool = False) -> None:
         self._lock = threading.RLock()
         self.active_tx_count = 0
+        self._strict_cases = strict_cases
+        self._control_roles: dict[tuple[str, str], str] = {}
+        self._nonces: dict[str, dict[str, Any]] = {}
         self._works: dict[tuple[str, str], dict[str, Any]] = {}
         self._cases: dict[tuple[str, str], dict[str, Any]] = {}
         self._decisions: dict[tuple[str, str], dict[str, Any]] = {}
@@ -402,16 +408,35 @@ class InMemoryWorkbenchRepository:
                 for key in [k for k in self._capabilities if k[0] == tenant_id]:
                     del self._capabilities[key]
 
-    def seed_case(self, tenant_id: str, case_id: str, *, owner_revision: int = 0, owner: dict[str, Any] | None = None) -> dict[str, Any]:
+    def seed_case(
+        self,
+        tenant_id: str,
+        case_id: str,
+        *,
+        owner_revision: int = 0,
+        owner: dict[str, Any] | None = None,
+        summary: str = "服務改版需求",
+        status: str = "OPEN",
+    ) -> dict[str, Any]:
         with self._lock:
             c = {
                 "tenant_id": tenant_id,
                 "id": case_id,
+                "next_step": {"summary": summary},
+                "status": status,
                 "owner_revision": owner_revision,
                 "current_owner": owner or {"actor_kind": "AI_AGENT", "actor_id": "00000000-0000-4000-8000-0000000000a1"},
             }
             self._cases[(tenant_id, case_id)] = c
             return copy.deepcopy(c)
+
+    def list_proposal_cases(self, tenant_id: str, actor: dict[str, Any]) -> list[dict[str, str]]:
+        with self._lock:
+            return [
+                dict(case_id=case["id"], label=case["next_step"]["summary"])
+                for case in self._cases.values()
+                if case["tenant_id"] == tenant_id and case["status"] == "OPEN"
+            ]
 
     def seed_obligation(self, tenant_id: str, work_id: str, obligation: dict[str, Any]) -> None:
         with self._lock:
@@ -486,9 +511,17 @@ class InMemoryWorkbenchRepository:
         with self._lock:
             return self._get_work_unlocked(tenant_id, work_id)
 
+    def get_work_row(self, tenant_id: str, work_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return copy.deepcopy(self._works.get((tenant_id, work_id)))
+
+    def list_escalations_for_work(self, tenant_id: str, work_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return (self._get_work_unlocked(tenant_id, work_id) or {}).get("escalations", [])
+
     def list_works(self, tenant_id: str) -> list[dict[str, Any]]:
         with self._lock:
-            return [self._get_work_unlocked(tenant_id, wid) for (t, wid) in self._works if t == tenant_id]
+            return [copy.deepcopy(work) for (t, _), work in self._works.items() if t == tenant_id]
 
     def get_decision(self, tenant_id: str, decision_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -708,6 +741,11 @@ class InMemoryWorkbenchRepository:
         agg = policy.aggregate_children(children, outstanding_obligations=outstanding, stopped=is_stopped)
         target_work_status = agg.work_status
         target_group_status = agg.group_status
+        if (is_stopped and not any(c.get("required", True) for c in children)
+                and not any(c["status"] in policy.SENT_OPEN for c in children)
+                and not outstanding):
+            target_work_status = "CANCELLED"
+            target_group_status = "CANCELLED"
 
         tasks_by_id = {str(t["id"]): t for t in tasks if t["kind"] == "ACTION"}
         valid_evidence: list[dict[str, Any]] = []
@@ -835,8 +873,13 @@ class InMemoryWorkbenchRepository:
         now: str,
     ) -> dict[str, Any]:
         with self._lock:
-            if (tenant_id, case_id) not in self._cases:
-                self.seed_case(tenant_id, case_id)
+            case = self._cases.get((tenant_id, case_id))
+            if case is None:
+                if self._strict_cases:
+                    raise PermissionError
+                case = self.seed_case(tenant_id, case_id)
+            elif case["status"] != "OPEN":
+                raise PermissionError
             work = {
                 "tenant_id": tenant_id,
                 "id": work_id,
@@ -887,6 +930,7 @@ class InMemoryWorkbenchRepository:
         decision: dict[str, Any],
         now: str,
         issue_auth_nonce: bool = False,
+        actor: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
         with self._lock:
             work = self._works[(tenant_id, work_id)]
@@ -898,8 +942,47 @@ class InMemoryWorkbenchRepository:
             work["waiting_decision"] = {"decision_ref": {"tenant_id": tenant_id, "id": decision["id"]}}
             work["revision"] += 1
             work["updated_at"] = now
-            nonce_id = str(uuid.uuid4()) if issue_auth_nonce else None
+            nonce_id = self.reissue_decision_nonce(tenant_id, work, decision, actor) if issue_auth_nonce else None
             return self._get_work_unlocked(tenant_id, work_id), copy.deepcopy(decision), nonce_id
+
+    def reissue_decision_nonce(self, tenant_id: str, work: dict[str, Any], decision: dict[str, Any], actor: dict[str, Any] | None) -> str:
+        with self._lock:
+            current = self._works[(tenant_id, work["id"])]
+            if (current["revision"] != work["revision"] or current["status"] != "WAITING_DECISION"
+                    or self._decisions.get((tenant_id, decision["id"])) != decision):
+                raise AuthorizationStaleError("工作或決定已變更")
+            nonce_id = str(uuid.uuid4())
+            self._nonces[nonce_id] = {
+                "tenant_id": tenant_id,
+                "decision_id": decision["id"],
+                "revision": decision["revision"],
+                "payload_hash": decision["payload_hash"],
+                "actor_id": (actor or {}).get("actor_id"),
+                "consumed": False,
+            }
+            return nonce_id
+
+    def _consume_confirmation(
+        self,
+        tenant_id: str,
+        work_id: str,
+        expected_work_revision: int,
+        decision: dict[str, Any],
+        actor: dict[str, Any] | None,
+        nonce_id: str | None,
+    ) -> None:
+        work = self._works[(tenant_id, work_id)]
+        if (work["revision"] != expected_work_revision or work["status"] != "WAITING_DECISION"
+                or decision["status"] != "PENDING" or self._decisions.get((tenant_id, decision["id"])) != decision):
+            raise AuthorizationStaleError("工作或決定已變更")
+        if actor is None:
+            return
+        record = self._nonces.get(nonce_id) if nonce_id else None
+        if (not record or record["consumed"] or record.get("actor_id") != actor["actor_id"]
+                or record["tenant_id"] != tenant_id or record["decision_id"] != decision["id"]
+                or record["revision"] != decision["revision"] or record["payload_hash"] != decision["payload_hash"]):
+            raise unverified_approval_rejected("無法核對這次服務改版決定的確認")
+        record["consumed"] = True
 
     def reject_decision_and_cancel(
         self,
@@ -912,11 +995,13 @@ class InMemoryWorkbenchRepository:
         selected_option_id: str,
         now: str,
         rejected_by: dict[str, Any] | None = None,
+        nonce_id: str | None = None,
         reason: str = "merchant did not approve the proposed service revision",
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             decision = self._decisions[(tenant_id, decision_id)]
+            self._consume_confirmation(tenant_id, work_id, expected_work_revision, decision, rejected_by, nonce_id)
             decision["status"] = "REJECTED"
             decision["selected_option_id"] = selected_option_id
             work = self._works[(tenant_id, work_id)]
@@ -945,6 +1030,7 @@ class InMemoryWorkbenchRepository:
         authorization_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            self._consume_confirmation(tenant_id, work_id, expected_work_revision, decision, approved_by, nonce_id)
             stored_decision = self._decisions[(tenant_id, decision["id"])]
             stored_decision["status"] = "APPROVED"
             stored_decision["selected_option_id"] = selected_option_id
@@ -984,10 +1070,25 @@ class InMemoryWorkbenchRepository:
             )
             return self._get_work_unlocked(tenant_id, work_id)
 
-    def stop_work(self, tenant_id: str, work_id: str, *, reason: str, now: str) -> dict[str, Any]:
+    def work_control_role(self, tenant_id: str, actor: dict[str, Any]) -> str | None:
+        if actor["actor_kind"] == "EMPLOYEE":
+            return self._control_roles.get((tenant_id, actor["actor_id"]))
+        return None
+
+    def stop_work(self, tenant_id: str, work_id: str, *, reason: str, now: str, actor=None) -> dict[str, Any]:
         with self._lock:
             tasks = [t for (ten, _), t in self._tasks.items() if ten == tenant_id and t["work_id"]["id"] == work_id]
+            work = self._get_work_unlocked(tenant_id, work_id)
+            if actor is not None:
+                scheduled = any("publication_id" in task["request_snapshot"] for task in tasks)
+                if not can_stop(self.work_control_role(tenant_id, actor), actor, work["principal"], scheduled):
+                    raise PermissionError
             plan = policy.plan_stop([{"id": t["id"], "status": t["status"], "kind": t["kind"]} for t in tasks])
+            prior = self.list_work_events(tenant_id, work_id, event_type="work.stop_requested")
+            if prior:
+                return dict(cancelled=prior[-1]["payload"]["cancelled"], reconcile=list(plan.reconcile), work=work)
+            if work["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+                raise WorkPhaseMismatchError("已結束的工作無法停止")
             cancelled, reconcile = [], list(plan.reconcile)
             for tid in plan.cancel:
                 t = self._tasks[(tenant_id, tid)]

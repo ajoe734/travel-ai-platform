@@ -32,7 +32,7 @@ from connectors.messaging import (  # noqa: E402
 )
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock  # noqa: E402
 from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier  # noqa: E402
-from db.repository import db, full_v1  # noqa: E402
+from db.repository import case_repository, db, full_v1, work_repository  # noqa: E402
 from db.repository.outbox_inbox_repository import append_next_outbox_event  # noqa: E402
 from services.application.__main__ import workbench_assets  # noqa: E402
 from services.application.http import StaticSessionResolver  # noqa: E402
@@ -52,6 +52,7 @@ from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E4
 )
 from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, second_version  # noqa: E402
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
+from tests.db.full_v1_execution._helpers import grant_proposal_operator  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
 from tests.db.full_v1_integration.test_dev_bootstrap import launch, mark, sandbox  # noqa: E402
@@ -92,7 +93,13 @@ class Scenario:
             admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
                           (tenant, self.colleague, role))
         store = dict(tenant_id=tenant, actor_id=actor)
+        grant_proposal_operator(self.admin, **store)
         with full_v1.store_transaction(conn, **store):
+            # 此營運案件尚無工作或 Thread 租約，供商家從總覽交代服務改版。
+            case_repository.create_case(
+                conn, tenant_id=tenant, case_id=uid(), case_type="OPERATIONS", demand_revision=1,
+                current_owner=dict(actor_kind="EMPLOYEE", actor_id=actor), next_step={"summary": "服務改版需求"},
+            )
             lease, request = start(conn, x)
             thread = lease["thread"]["id"]
             line, account, conversation = room(conn, x, "LINE", thread, [x["case"]])
@@ -233,6 +240,21 @@ class Scenario:
     # -- 案例指令 -----------------------------------------------------------
     def cut(self, action):
         self.faults.add(action)
+
+    def switch_running_work(self):
+        """原工作進入查核，同案另一項工作開始執行。由原有 evidence 讀回活動工作。"""
+        tenant, work = self.ids["tenant"], self.ids["work"]
+        with self.connect() as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=self.staff):
+            original = work_repository.get_work(conn, tenant_id=tenant, work_id=work)
+            assert original["status"] == "RUNNING"
+            work_repository.update_work_status(conn, tenant_id=tenant, work_id=work,
+                                               expected_revision=original["revision"], new_status="VERIFYING")
+            return work_repository.create_work(
+                conn, tenant_id=tenant, work_id=uid(), case_id=original["case_id"], work_type="BOOKING",
+                objective="核對另一段行程", completion_contract_version="v1",
+                completion_conditions=[dict(condition_id="confirmed", description="已查回來源確認")],
+                principal=dict(actor_kind="EMPLOYEE", actor_id=self.staff),
+            )["id"]
 
     def together(self, action, count):
         """同一動作湊滿 count 個請求才一起交給 Application。"""
@@ -399,7 +421,7 @@ class Handler(WSGIRequestHandler):
         pass
 
 
-COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
+COMMANDS = ("cut", "switch_running_work", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
             "move", "strip", "requote", "settle", "finish_refund")
 

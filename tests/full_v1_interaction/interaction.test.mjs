@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { application } from '../../clients/full_v1/application.mjs';
 import { Interaction } from '../../clients/full_v1/interaction.mjs';
 
-const merchant = { tenant_id: 'A', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
+const merchant = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 const api = (domains, context = merchant) => application(async path => {
@@ -268,11 +268,10 @@ test('同行程提交晚到不覆蓋切店後資料，返回期間不可重送',
 
 test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文字添加操作', async () => {
   for (const [group, action, body] of [
-    ['traveler', 'ask', { message: '查詢' }], ['works', 'schedule', { rule: '每週' }],
+    ['traveler', 'ask', { message: '查詢' }],
     ['outcomes', 'recalculate', { period: '本月' }], ['knowledge', 'correct', { value: '含早餐', applies_to: '官網' }],
     ['relationships', 'report', { reason: '供應方不同' }], ['rules', 'preview', { rule: '僅本店' }],
     ['settings', 'dispute', { charge: 'c', reason: '金額' }], ['support', 'open', { purpose: '通知失敗', expires_at: '2099-12-24T00:00:00Z' }],
-    ['notifications', 'markRead', { notification: 'n' }],
   ]) {
     const ui = new Interaction();
     let actual;
@@ -323,9 +322,17 @@ test('工作與通知分開，接手、交回、停止及導入送往各自端�
   const sent = [];
   const client = application(async (path, options) => {
     if (path === '/v1/context') return response(merchant);
-    if (path === '/v1/works/w/notifications') return response({ work_id: 'w', items: [{ status: 'FAILED' }] });
-    if (path.endsWith('/status')) return response({ work_id: 'w', status: 'WAITING_EXTERNAL', completion_record: null });
+    if (path === '/v1/works/w/notifications') return response({ work_id: 'w', items: [{ notification_id: 'n1',
+      slot: 'VOUCHER', status: 'FAILED', next_action: 'REVIEW_ALTERNATIVE', read: false, required: true,
+      attempts: { n1: 'FAILED' }, receipts: { r: ['n1', 'FAILED'] } }] });
+    if (path === '/v1/onboarding?channel=OTA') return response({ revision: 0, milestone: 'SCOPE', state: 'EMPTY' });
+    if (path.endsWith('/status')) {
+      const stopped = sent.some(([path]) => path.endsWith('/stop'));
+      return response({ work_id: 'w', status: 'WAITING_EXTERNAL', completion_record: null,
+        available_actions: stopped ? [] : ['stop'], stop_requested: stopped });
+    }
     sent.push([path, JSON.parse(options.body)]);
+    if (path.endsWith('/stop')) return response({ work: { id: 'w', tenant_id: 'A' }, cancelled: [], reconcile: [] });
     return response({ accepted: true });
   });
   await ui.connect(client, 'staff');
@@ -342,10 +349,80 @@ test('工作與通知分開，接手、交回、停止及導入送往各自端�
     await ui.refresh();
     assert.equal(ui.state.data.completion_record, null);
   }
-  await ui.open({ group: 'onboarding' });
+  assert.equal(ui.state.data.stop_requested, true);
+  assert.ok(!ui.state.actions.includes('stop'));
+  await ui.open({ group: 'onboarding', query: { channel: 'OTA' } });
+  assert.equal(ui.state.phase, 'EMPTY');
   const body = { action: 'START', channel: 'OTA', expected_revision: 0, args: { services: ['hotel'], work: ['faq'] } };
   await ui.submit(ui.state.token, 'onboard', body);
   assert.deepEqual(sent.at(-1), ['/v1/onboarding/commands', body]);
+});
+
+test('受管與離線登入從相同導入路徑讀取現行渠道版本，過期或跨渠道表單不送出', async () => {
+  for (const capabilities of [merchant.capabilities, [...merchant.capabilities, 'journeys:offline']]) {
+    const ui = new Interaction();
+    const calls = [];
+    const client = application(async (path, options) => {
+      if (path === '/v1/context') return response({ ...merchant, capabilities });
+      calls.push({ path, method: options.method, body: options.body && JSON.parse(options.body) });
+      return response({ revision: calls.length === 1 ? 3 : 4, channel: 'DIRECT', milestone: 'SCOPE' });
+    });
+    await ui.connect(client, 'staff');
+    await ui.open({ group: 'onboarding' });
+    assert.equal(ui.state.phase, 'READY');
+    assert.equal(ui.state.version, '3');
+    assert.deepEqual(ui.state.actions, ['onboard']);
+    const body = { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 3 };
+    for (const change of [{ expected_revision: 2 }, { channel: 'OTA' }]) {
+      await assert.rejects(ui.submit(ui.state.token, 'onboard', { ...body, ...change }), { code: 'STALE_FORM' });
+    }
+    await ui.submit(ui.state.token, 'onboard', body);
+    assert.equal(ui.state.phase, 'RECEIVED');
+    await ui.refresh();
+    assert.equal(ui.state.version, '4');
+    const get = { path: '/v1/onboarding?channel=DIRECT', method: 'GET', body: undefined };
+    assert.deepEqual(calls, [get, { path: '/v1/onboarding/commands', method: 'POST', body }, get]);
+  }
+});
+
+test('導入服務未組裝時顯示原因且不開放寫入，登入失效、拒絕和伺服器錯誤各自呈現', async () => {
+  for (const [status, phase] of [[422, 'UNAVAILABLE'], [401, 'EXPIRED'], [403, 'DENIED'], [503, 'ERROR']]) {
+    const calls = [];
+    const ui = new Interaction();
+    await ui.connect(application(async (path, options) => {
+      if (path === '/v1/context') return response(merchant);
+      calls.push([path, options.method]);
+      return { ok: false, status, json: async () => ({ code: 'CAPABILITY_UNAVAILABLE', detail: '尚未組裝導入服務' }) };
+    }), 'staff');
+    await ui.open({ group: 'onboarding', query: { channel: 'OTA & CRM' } });
+    assert.equal(ui.state.phase, phase);
+    assert.deepEqual(ui.state.actions, []);
+    if (status === 422) assert.equal(ui.state.data.detail, '尚未組裝導入服務');
+    await assert.rejects(ui.submit(ui.state.token, 'onboard', {}), { code: 'STALE_FORM' });
+    assert.deepEqual(calls, [['/v1/onboarding?channel=OTA%20%26%20CRM', 'GET']]);
+  }
+});
+
+test('導入使用現有商家範圍，唯讀無命令，未授權不讀資料，缺版本或渠道不符不得寫入', async () => {
+  for (const [context, data, phase] of [
+    [{ ...merchant, capabilities: ['workbench:read'] }, { revision: 0, state: 'EMPTY' }, 'EMPTY'],
+    [{ ...merchant, capabilities: ['workbench:write'] }, {}, 'DENIED'],
+    [{ ...merchant, subject_kind: 'PARTNER' }, {}, 'DENIED'],
+    [merchant, {}, 'ERROR'], [merchant, { revision: -1 }, 'ERROR'],
+    [merchant, { revision: 1, channel: 'OTA' }, 'ERROR'],
+  ]) {
+    const ui = new Interaction();
+    const calls = [];
+    await ui.connect(application(async path => {
+      if (path === '/v1/context') return response(context);
+      calls.push(path);
+      return response(data);
+    }), 'staff');
+    await ui.open({ group: 'onboarding' });
+    assert.equal(ui.state.phase, phase);
+    assert.deepEqual(ui.state.actions, []);
+    assert.deepEqual(calls, phase === 'DENIED' ? [] : ['/v1/onboarding?channel=DIRECT']);
+  }
 });
 
 test('切店未取得目標範圍時重新驗證原店，成功才載入新店總覽', async () => {
@@ -423,4 +500,122 @@ test('無動作版本的投影不接受寫入，未接通的能力不顯示成�
   await ui.open({ group: 'settings' });
   assert.equal(ui.state.error.code, 'CAPABILITY_UNAVAILABLE');
   assert.deepEqual(ui.state.actions, []);
+});
+
+test('切店找不到本人、登入過期或無法查回原店讀權時不恢復舊頁', async () => {
+  const team = (tenant_id = 'A') => api({ conversation, home: {
+    read: async () => view({ items: [tenant_id] }, []),
+  } }, { ...merchant, tenant_id });
+  for (const [first, fallback, expected] of [
+    [response({ ...merchant, actor_id: undefined, tenant_id: 'B' }), undefined, 'DENIED'],
+    [response({ ...merchant, tenant_id: 'B', subject_kind: 'PARTNER' }), undefined, 'DENIED'],
+    [response({}, 401), undefined, 'EXPIRED'],
+    [response({}, 403), undefined, 'DENIED'],
+    [response(merchant), response({ ...merchant, capabilities: [] }), 'DENIED'],
+    [response(merchant), response({}, 503), 'DENIED'],
+  ]) {
+    const ui = new Interaction();
+    const reads = [response(merchant), first, ...(fallback ? [fallback] : [])];
+    const expectedCount = reads.length;
+    let count = 0;
+    const managed = application(async path => {
+      ++count;
+      assert.equal(path, '/v1/context');
+      return reads.shift();
+    });
+    await ui.connect(team(), 'staff');
+    await ui.open(route);
+    const draft = { message: '只供本人續填' };
+    ui.edit(ui.state.token, 'reply', draft);
+    await ui.connect(managed, 'staff');
+    await ui.switchStore(managed, 'B');
+    assert.equal(count, expectedCount);
+    assert.equal(ui.state.phase, expected);
+    assert.equal(ui.state.context, undefined);
+    assert.equal(ui.state.route, undefined);
+    assert.deepEqual(ui.state.actions, []);
+    assert.deepEqual(reads, []);
+    assert.throws(() => ui.draft('reply'), { code: 'STALE_FORM' });
+    await ui.connect(team(), 'staff');
+    await ui.open(route);
+    assert.deepEqual(ui.draft('reply'), expected === 'EXPIRED' ? draft : undefined);
+  }
+});
+
+const managedA = { ...merchant, login_ref: 'f'.repeat(32), store_label: '海行', store_snapshot: 'a'.repeat(64),
+  store_choices: [{ tenant_id: 'B', label: '山海', selection_id: 'b'.repeat(32) }] };
+const managedB = { ...managedA, tenant_id: 'B', store_label: '山海', store_snapshot: 'b'.repeat(64), store_choices: [] };
+
+test('受管選店拒絕換人、換登入、快照未變、逾時後僅見舊店和未授權目的店', async () => {
+  for (const [post, reread] of [
+    [response({ ...managedB, actor_id: 'stranger' })],
+    [response({ ...managedB, login_ref: 'c'.repeat(32) })],
+    [response({ ...managedB, store_snapshot: managedA.store_snapshot })],
+    [response({ ...managedB, tenant_id: 'C' })],
+    [response({ ...managedB, capabilities: [] })],
+    [response({}, 409), response({ ...managedA, login_ref: 'e'.repeat(32) })],
+    [response({}, 409), response({ ...managedA, store_snapshot: 'e'.repeat(64) })],
+    [response({}, 503), response(managedA)],
+    [response({}, 503), response({ ...managedB, login_ref: 'c'.repeat(32) })],
+    [response({}, 503), response({}, 503)],
+  ]) {
+    const ui = new Interaction();
+    const replies = [response(managedA), post, reread];
+    const calls = [];
+    const managed = application(async (path, options) => {
+      calls.push([path, options.method, options.signal instanceof AbortSignal]);
+      return replies.shift();
+    });
+    await ui.connect(managed, 'staff');
+    await assert.rejects(ui.switchStore(managed, 'B'), { code: 'INVALID_STORE' });
+    await ui.switchStore(managed, managedA.store_choices[0].selection_id);
+    assert.equal(ui.state.phase, 'DENIED');
+    assert.equal(ui.state.context, undefined);
+    assert.deepEqual(calls, (reread ? ['GET', 'POST', 'GET'] : ['GET', 'POST']).map(method => ['/v1/context', method, true]));
+  }
+});
+
+test('受管選店拒絕重複或格式不符的目錄，所有讀寫都用發起畫面的快照', async () => {
+  const [row] = managedA.store_choices;
+  for (const choices of [[row, row], [{ ...row, tenant_id: 'A' }], [{ ...row, selection_id: 'B' }],
+    [{ ...row, permission: 'admin' }], [row, { ...row, tenant_id: 'C' }]]) {
+    const ui = new Interaction();
+    await ui.connect(application(async path => {
+      assert.equal(path, '/v1/context');
+      return response({ ...managedA, store_choices: choices });
+    }), 'staff');
+    assert.equal(ui.state.phase, 'DENIED');
+  }
+  const requests = [];
+  const managed = application(async (path, options) => {
+    requests.push([path, options.headers['X-Store-Snapshot']]);
+    return response(path.endsWith('home') ? { items: [] } : { accepted: true });
+  });
+  await managed.read(managedB, { group: 'home' });
+  await managed.command(managedA, { group: 'thread', id: 'case' },
+    { action: 'reply', body: { expected_epoch: 1, causation_id: 'm1', text: '原回覆' }, key: 'original-key' });
+  assert.deepEqual(requests, [['/v1/workbench/home', managedB.store_snapshot],
+    ['/v1/threads/case/reply', managedA.store_snapshot]]);
+});
+
+test('受管選店回應晚於登出及再次登入，不能載入舊目的店', async () => {
+  const team = tenant_id => api({ conversation, home: {
+    read: async () => view({ items: [tenant_id] }, []),
+  } }, { ...merchant, tenant_id });
+  const ui = new Interaction();
+  const pending = deferred();
+  const paths = [];
+  const managed = application(async (path, options) => {
+    paths.push([path, options.method]);
+    return options.method === 'POST' ? pending.promise : response(managedA);
+  });
+  await ui.connect(managed, 'staff');
+  const switching = ui.switchStore(managed, managedA.store_choices[0].selection_id);
+  ui.logout();
+  await ui.connect(team('C'), 'staff');
+  const current = ui.state;
+  pending.resolve(response(managedB));
+  await switching;
+  assert.deepEqual(ui.state, current);
+  assert.deepEqual(paths, [['/v1/context', 'GET'], ['/v1/context', 'POST']]);
 });
