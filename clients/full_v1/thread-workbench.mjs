@@ -249,7 +249,7 @@ function renderWorkCheck({ route, data }, pending, check) {
     FAILED: '查核暫時失敗，請稍後重新查核。',
   }[check] || '上一個操作的結果尚未確認，請勿重新送出。';
   return `
-  <h2 id="work-heading" tabindex="-1">Work 操作查核中</h2>
+  <h2 id="${route.leaseThreadId ? 'home-heading' : 'work-heading'}" tabindex="-1">Work 操作查核中</h2>
   <div class="notice" role="alert">${notice}<button data-act="recheck" id="recheck-btn">重新查核</button></div>
   ${reason ? `<p>接手原因：${esc(reason)}</p>` : ''}
   ${check === 'NOT_FOUND' && reason ? `
@@ -1427,6 +1427,34 @@ export function mount(doc, fetchSession) {
     await finishWork(route);
   }
 
+  // RETURN 一旦成立就不能再以原 HUMAN_ACTIVE 租約併入 Work。先核對同一筆接手，
+  // 不相符、查無證據或尚有其他待查操作時，只開啟原工作，保留返回對話的路徑。
+  async function beforeLeaseChange(act, pending) {
+    const { route, data, token } = ui.state;
+    const { active_work, active_case, ownership } = data.header;
+    const work = { group: 'work', id: active_work.id };
+    const expected = pending.body.expected_lease;
+    let outcome;
+    if (act === 'release' && pending.action === 'take-over' && pending.unknown &&
+        expected?.thread_id === route.id && pending.body.case_id === active_case?.id &&
+        expected.attempt_id === ownership.handoff_attempt?.id && expected.owner_epoch === ownership.owner_epoch) {
+      outcome = await workLeaseOutcome(work.id, pending);
+      if (ui.state.token !== token || ui.pendingWork()?.key !== pending.key) return false;
+      if (outcome === 'VERIFIED') {
+        ui.forget(work, pending.key);
+        return true;
+      }
+    }
+    const opening = ui.open({ ...work, leaseThreadId: route.id },
+      { entry: 'home-heading', trigger: act + '-btn', fallback: 'thread-heading' });
+    const opened = ui.state.token;
+    await opening;
+    if (outcome && ui.state.token === opened && ui.state.pending?.key === pending.key) {
+      workCheck = { token: opened, key: pending.key, outcome };
+    }
+    return false;
+  }
+
   async function continueWork(continuation) {
     if (currentLease()?.continuation !== continuation) return;
     const thread = ui.resourceKey();
@@ -1928,6 +1956,9 @@ export function mount(doc, fetchSession) {
       const identity = ui.resourceKey();
       const generation = sessionGeneration;
       return guarded(async () => {
+        const pending = ui.pendingWork();
+        if (pending && !await beforeLeaseChange(act, pending)) return;
+        if (ui.state.token !== token || ui.resourceKey() !== identity) return;
         const request = ui.submit(token, act, { expected_epoch });
         // submit 在第一個 await 前建立原鍵。即使讀回時已切店，也能回原頁查核這次操作。
         const key = ui.state.pending?.key;
