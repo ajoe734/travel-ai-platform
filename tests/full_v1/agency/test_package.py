@@ -55,22 +55,33 @@ def quote(params, **extra):
     return compose(scope=SCOPE, case_id="case", now=NOW, **params, **extra)
 
 
-@pytest.mark.parametrize("missing", [None, "approval", "decision", "both"])
-def test_consent_requires_both_matching_records(monkeypatch, missing):
+@pytest.mark.parametrize("invalid", [
+    None, "approval", "decision", "both", "expired",
+    "approved_by", "verified_actor_ref", "policy_version", "approval_hash",
+    "payload_hash", "selected_option_id", "work_id", "target_revision",
+])
+def test_consent_requires_both_matching_records(monkeypatch, invalid):
     package = quote(inputs())
     work = dict(tenant_id=TENANT, id=SCOPE.work_id, principal=dict(actor_kind="CUSTOMER", actor_id="guest"))
     approval = dict(approved_by=work["principal"], verified_actor_ref="proof", policy_version=package["policy_ref"],
                     payload_hash=payload_hash(package))
     decision = dict(selected_option_id="approve", work_id=work["id"], target_revision=package["revision"],
                     payload_hash=approval["payload_hash"])
+    if invalid == "approval_hash":
+        approval["payload_hash"] = "other"
+    elif invalid in ("approved_by", "verified_actor_ref", "policy_version"):
+        approval[invalid] = {"approved_by": dict(actor_kind="CUSTOMER", actor_id="other"),
+                             "verified_actor_ref": None, "policy_version": "other"}[invalid]
+    elif invalid in decision:
+        decision[invalid] = 2 if invalid == "target_revision" else "other"
     conn, repo = Mock(), Mock()
     conn.execute.return_value.fetchone.side_effect = [(package["demand_revision"],), ("approval",)]
     monkeypatch.setattr(service, "approvals", repo)
-    repo.get_approval_record.return_value = None if missing in ("approval", "both") else approval
-    repo.get_decision_request.return_value = None if missing in ("decision", "both") else decision
+    repo.get_approval_record.return_value = None if invalid in ("approval", "both") else approval
+    repo.get_decision_request.return_value = None if invalid in ("decision", "both") else decision
     repo.approval_is_effective.return_value = True
-    consent = service._consent(conn, work, package, "decision", NOW)
-    if missing:
+    consent = service._consent(conn, work, package, "decision", END if invalid == "expired" else NOW)
+    if invalid:
         assert consent is None
         repo.approval_is_effective.assert_not_called()
     else:
@@ -78,11 +89,28 @@ def test_consent_requires_both_matching_records(monkeypatch, missing):
         repo.approval_is_effective.assert_called_once_with(conn, tenant_id=TENANT, approval_id="approval", now=NOW)
 
 
-def test_price_revision_and_current_consent():
+def test_replay_legacy_snapshot_without_revision(monkeypatch):
+    # 第二版沿用住宿快照。舊格式的報價及查核事件都未存 quote_revision。
+    row = dict(snapshot="stay", status="REQUESTED")
+    observed = dict(event=dict(event_id="check", item="room"), result=dict(row, status="CONFIRMED"))
+    events = [
+        dict(event_type=service.PACKAGE, payload=dict(package=dict(revision=1), results={"room": row}, decision="d1")),
+        dict(event_type=service.PACKAGE, payload=dict(package=dict(revision=2), results={"room": row}, decision="d2")),
+        dict(event_type=service.RESULT, payload=observed),
+    ]
+    monkeypatch.setattr(service.work_repository, "list_work_events", Mock(return_value=events))
+    current, previous, decision, results, history = service.read_itinerary(None, tenant_id=TENANT, work_id=SCOPE.work_id)
+    assert (current["revision"], previous["revision"], decision) == (2, 1, "d2")
+    assert results == {"room": dict(snapshot="stay", status="CONFIRMED", quote_revision=1)}
+    assert history == {"check": observed} and "quote_revision" not in observed["result"]
+
+
+@pytest.mark.parametrize("item", ["room", "ride", "tour", "pass"])
+def test_price_revision_and_current_consent(item):
     params = inputs()
     first = quote(params)
-    price = params["catalog"].readings[TENANT, "ride", "PRICE"]
-    price.data.update(amount_minor=3900, revision="2")
+    price = params["catalog"].readings[TENANT, item, "PRICE"]
+    price.data.update(amount_minor=price.data["amount_minor"] + 300, revision="2")
     price.ref["source_revision"] = "2"
     second = quote(params, previous=first)
     assert first["totals_minor"] == {"TWD": 18600}
@@ -90,9 +118,9 @@ def test_price_revision_and_current_consent():
     rows = {k: dict(status="CONFIRMED", revision=1, evidence_id=k, operation=k) for k in first["lines"]}
     for now, consent, required in [(NOW, first, True), (NOW, second, False), (END, second, True)]:
         state = detail(second, rows, now, LEAD, previous=first, consent_hash=request_hash(consent))[0]
-        assert state.changed == {"ride"} and state.delta_minor == {"TWD": 300}
+        assert state.changed == {item} and state.delta_minor == {"TWD": 300}
         assert (state.required_consent is not None) == required
-        assert state.affected == {"ride", "tour"}
+        assert state.affected == ({"ride", "tour"} if item == "ride" else {item})
 
 
 def test_quote_covers_required_demand_revision():
