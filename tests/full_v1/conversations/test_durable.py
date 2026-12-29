@@ -1,7 +1,12 @@
 """Unit regressions for the durable adapter; SQL semantics are covered by DB acceptance."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+import json
+
 import pytest
+
+from services.conversations import delivery
 
 from services.conversations.durable import (
     IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
@@ -227,42 +232,121 @@ def test_reply_intent_binds_resolved_subject_and_conversation(monkeypatch, misma
         assert events[0]["payload"]["text"] == text
 
 
-@pytest.mark.parametrize(("change", "error"), [
-    ({"status": "READ"}, "unsupported delivery receipt status"),
-    ({"received_at": "2026-12-20T11:00:00"}, "receipt received_at must include timezone"),
-    ({"provider_message_id": 7}, "provider_message_id must be a string"),
-])
-def test_reply_replay_checks_recorded_evidence_without_dispatch(monkeypatch, change, error):
-    """只有 Recorded 的舊資料也須通過投遞契約，無效收據不能當成送達或觸發補送。"""
-    from contextlib import nullcontext
-
-    from services.conversations import delivery
+def _reply_history(monkeypatch, stage):
+    """只替換 outbox 讀取、交易與供應商，從正式入口重播單一 attempt。"""
     from tests.full_v1.authorization.test_identity_link import NOW, TENANT, binding, ref
 
     request = {"reply_event_id": ref(20)["id"], "attempt_id": ref(21)["id"],
                "correlation_id": ref(22)["id"], "retry_key": "reply-1"}
     payload = {"text": "合成客服回覆"}
-    prior = dict(request, payload_hash=delivery._payload_hash(payload), status="DELIVERED",
-                 provider_message_id="mock-1", provider_version="v1", occurred_at=NOW, received_at=NOW)
+    started = dict(request, payload_hash=delivery._payload_hash(payload), occurred_at=NOW, received_at=NOW)
+    receipt = delivery.DeliveryReceipt("DELIVERED", "mock-1", "v1", NOW, NOW)
+    recorded = dict(started, status="UNKNOWN")
+    if stage == "Recorded":
+        recorded.update(vars(receipt))
+    reconciled = dict(attempt_id=request["attempt_id"], **vars(receipt))
+    prior = {"Started": started, "Recorded": recorded, "Reconciled": reconciled}[stage]
+    calls = []
 
     def execute(sql, args):
-        if "pg_advisory_xact_lock" in sql or "Conversation.DeliveryAttemptReconciled" in sql:
+        if "pg_advisory_xact_lock" in sql:
             return _Result()
+        assert args[0] == TENANT
+        if "Conversation.DeliveryAttemptReconciled" in sql:
+            if stage != "Reconciled":
+                return _Result()
+            return _Result((json.dumps(reconciled),))
+        if "Conversation.DeliveryAttemptStarted" in sql:
+            assert args == (TENANT, request["attempt_id"])
+            return _Result((started,)) if stage == "Started" else _Result()
         assert "WHERE tenant_id=%s AND id=%s" in sql and args == (TENANT, request["attempt_id"])
+        if stage == "Started":
+            return _Result()
         return _Result(("CustomerReplyDelivery", request["reply_event_id"],
-                        "Conversation.DeliveryAttemptRecorded", prior))
+                        "Conversation.DeliveryAttemptRecorded", recorded))
 
     conn = _Conn()
     conn.execute = execute
     monkeypatch.setattr(delivery, "store_transaction", lambda *a, **kw: nullcontext())
 
-    def replay():
+    def replay(**changes):
         return delivery.submit_customer_reply(
-            conn, binding=binding(), **request, payload=payload, occurred_at=NOW,
-            submit=lambda: pytest.fail("重播不得派送"), reconcile_unknown=lambda: pytest.fail("不得改查其他結果"),
+            conn, binding=binding(), **(request | changes), payload=payload, occurred_at=NOW,
+            submit=lambda: calls.append("submit"), reconcile_unknown=lambda: calls.append("lookup"),
         )
 
-    assert replay() == delivery.DeliveryReceipt("DELIVERED", "mock-1", "v1", NOW, NOW)
+    return replay, prior, receipt, calls
+
+
+@pytest.mark.parametrize("stage", ["Recorded", "Reconciled"])
+@pytest.mark.parametrize(("change", "error"), [
+    ({"status": "READ"}, "unsupported delivery receipt status"),
+    ({"received_at": "2026-12-20T11:00:00"}, "receipt received_at must include timezone"),
+    ({"provider_message_id": 7}, "provider_message_id must be a string"),
+    ({"provider_version": False}, "provider_version must be a string"),
+    ({"occurred_at": "bad-date"}, "receipt occurred_at must be an RFC3339 timestamp"),
+    ({"status": []}, "unsupported delivery receipt status"),
+])
+def test_reply_replay_checks_recorded_evidence_without_dispatch(monkeypatch, stage, change, error):
+    replay, prior, receipt, calls = _reply_history(monkeypatch, stage)
+    assert replay() == receipt
+    assert calls == []
     prior.update(change)
     with pytest.raises(ValueError, match=error):
         replay()
+    assert calls == []
+
+
+@pytest.mark.parametrize("stage", ["Started", "Recorded", "Reconciled"])
+@pytest.mark.parametrize("field", ["occurred_at", "received_at"])
+def test_reply_replay_rejects_missing_or_naive_times_before_lookup(monkeypatch, stage, field):
+    replay, prior, _, calls = _reply_history(monkeypatch, stage)
+    prior.pop(field)
+    with pytest.raises(ValueError, match="receipt"):
+        replay()
+    assert calls == []
+    prior[field] = "2026-12-20T11:00:00"
+    with pytest.raises(ValueError, match="timezone"):
+        replay()
+    assert calls == []
+
+
+@pytest.mark.parametrize("stage", ["Started", "Recorded"])
+def test_unknown_reply_replay_only_looks_up_the_original_attempt(monkeypatch, stage):
+    replay, prior, receipt, calls = _reply_history(monkeypatch, stage)
+    if stage == "Recorded":
+        prior["status"] = "UNKNOWN"
+        del prior["provider_version"], prior["provider_message_id"]
+    with pytest.raises(ValueError, match="replay conflict"):
+        replay(retry_key="different-key")
+    assert calls == []
+    assert replay() == delivery.DeliveryReceipt("UNKNOWN", None, None, receipt.occurred_at, receipt.received_at)
+    assert calls == ["lookup"]
+
+
+@pytest.mark.parametrize("stage", ["Recorded", "Reconciled"])
+@pytest.mark.parametrize("status", ["QUEUED", "ACCEPTED", "DELIVERED", "FAILED"])
+def test_reply_replay_accepts_legacy_receipts_without_optional_provider_fields(monkeypatch, stage, status):
+    replay, prior, receipt, calls = _reply_history(monkeypatch, stage)
+    prior["status"] = status
+    del prior["provider_message_id"], prior["provider_version"]
+    assert replay() == delivery.DeliveryReceipt(status, None, None, receipt.occurred_at, receipt.received_at)
+    assert calls == []
+    del prior["status"]
+    with pytest.raises(ValueError, match="receipt"):
+        replay()
+    assert calls == []
+
+
+@pytest.mark.parametrize(("stage", "change"), [
+    ("Started", {"status": "DELIVERED"}),
+    ("Started", {"provider_message_id": 7}),
+    ("Reconciled", {"status": "UNKNOWN"}),
+    ("Reconciled", {"attempt_id": "different-attempt"}),
+])
+def test_reply_replay_rejects_evidence_from_wrong_stage_or_attempt(monkeypatch, stage, change):
+    replay, prior, _, calls = _reply_history(monkeypatch, stage)
+    prior.update(change)
+    with pytest.raises(ValueError, match="receipt|conflict"):
+        replay()
+    assert calls == []
