@@ -174,7 +174,7 @@ export class Interaction {
   //   內容自己的鍵；之後只要再送出完全相同的內容，無論中間插入過什麼，都能找回原本那把鍵，
   //   不會因為查表只比對「最近一次」而把「原逾時請求其實還在路上、現在重送同一份內容」誤判成
   //   全新意圖，讓原請求與重送變成兩筆真正的事件。
-  // - 只在真正的身分終止（logout／revoke）才清空；#reset() 本身（連線中、切店開始時）不清，
+  // - 登出、撤權、登入逾時才清空。#reset() 本身（連線中、切店開始時）不清，
   //   否則切店失敗、回退原身分後，原本卡住的動作會因為記憶被清空而在重送時換成新鍵，讓「原請求
   //   稍後才真正落地」與「重送」變成兩筆真正的事件——這正是安全網要防的事。resource 鍵名本身
   //   已經內含登入身分（owner／tenant_id／subject_kind／actor_id），不同身分不會撞到同一把鍵，故不需要
@@ -199,6 +199,11 @@ export class Interaction {
 
   #reset(phase) {
     ++this.#serial;
+    // 切換身分或店家時，須在離開前把在途命令改為原鍵待查。
+    // 換掉物件參照，讓舊請求無法在返回同一資源時刪除或改寫這筆待查。
+    for (const [resource, pending] of this.#pending) {
+      if (!pending.unknown) this.#pending.set(resource, { ...pending, unknown: true });
+    }
     this.#history = [];
     this.#session = this.#approval = undefined;
     this.#state = { phase, actions: [] };
@@ -372,7 +377,7 @@ export class Interaction {
     try {
       const receipt = copy(await api.command(context, copy(route), { action, body, version, key }));
       check(object(receipt), 'INVALID_RESPONSE');
-      if (this.#pending.get(resource) === pending) this.#pending.delete(resource);
+      if (context === this.#session?.context && this.#pending.get(resource) === pending) this.#pending.delete(resource);
       if (current !== this.#serial) return;
       ++this.#serial;
       this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };

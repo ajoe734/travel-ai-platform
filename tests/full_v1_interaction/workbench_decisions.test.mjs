@@ -1738,3 +1738,79 @@ test('受管切店後同編號的未確定決定分店查回，重新選擇只�
   }
   assert.deepEqual(nonces, ['challenge-nonce-1', 'challenge-nonce-2', 'challenge-nonce-3']);
 });
+
+test('轉接在途時切店再切回，舊快照的成功或拒絕均不能解除原鍵查核', async () => {
+  for (const status of [200, 403]) {
+    const { srv, x, ui, open, html } = await managedDesk();
+    let finish;
+    srv.addRoute('/v1/threads/t1/transfer', () => new Promise(resolve => { finish = resolve; }));
+    await open('transfer');
+    x.input('transfer-session', 'call');
+    const sending = x.click('transfer');
+    const key = ui.state.pending.key;
+    await x.click('back');
+    await srv.switchTo(x, 'B');
+    await srv.switchTo(x, 'A');
+    await open('transfer');
+    const before = ui.state;
+    finish(json({ state: 'REQUESTED', attempt_id: key }, status));
+    await sending;
+    assert.deepEqual(ui.state, before);
+    await x.click('recheck');
+    assert.equal(ui.state.pending?.key, key);
+    assert.equal(srv.requests.at(-1).body.attempt_id, key);
+    assert.equal(srv.requests.at(-1).snapshot, ui.state.context.store_snapshot);
+    assert.doesNotMatch(html(), /上次轉接結果|transfer-submit/);
+    assert.equal(srv.requests.filter(r => r.key).length, 1);
+  }
+});
+
+test('同店換 actor 開啟同編號 Thread，不得查核或接續上一人的交還', async () => {
+  const { srv, x, ui, open, login, ownership, html } = await managedDesk();
+  srv.addRoute('/v1/threads/t1/release', () => {
+    Object.assign(ownership, { state: 'AI_RESUME_PENDING', owner_epoch: 4 });
+    return json({}, 504);
+  });
+  await open('release');
+  x.input('return-summary', '交還私密摘要');
+  await x.click('release');
+  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  await x.click('logout');
+  await login('staff-2');
+  await open('release');
+  await x.click('recheck');
+  assert.equal(ui.state.pending, undefined);
+  assert.doesNotMatch(html(), /交還私密摘要|confirm-return-to-ai|請勿重新送出/);
+  assert.deepEqual(srv.requests.filter(r => r.body).map(r => r.path), ['/v1/threads/t1/release']);
+});
+
+test('401 後同身分也不能讀回素材草稿與上次決定選項', async () => {
+  const { srv, x, ui, open, login, work } = await managedDesk();
+  Object.assign(work, revision);
+  async function editAsset() {
+    await open('input');
+    assert.ok(ui.state.actions.includes('input'));
+    return ui.draft('input');
+  }
+  await editAsset();
+  ui.edit(ui.state.token, 'input', { asset_ref: 'private-asset', rights_confirmed: true });
+  srv.expire();
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'EXPIRED');
+  await login();
+  assert.equal(await editAsset(), undefined);
+  const decisions = await openDecisions({ srv: managedServer() });
+  await decisions.open('p1');
+  const controller = decisions.m.ui;
+  controller.edit(controller.state.token, 'choose', { option_id: 'KEEP_ORIGINAL' });
+  decisions.srv.expire();
+  await decisions.x.click('recheck');
+  assert.equal(controller.state.phase, 'EXPIRED');
+  decisions.srv.signIn();
+  decisions.x.input('login-owner', 'staff');
+  await decisions.x.click('login');
+  await decisions.x.click('open-decisions');
+  await decisions.open('p1');
+  assert.equal(controller.draft('choose'), undefined);
+  assert.equal(decisions.sent.length, 0);
+});
