@@ -174,7 +174,7 @@ export class Interaction {
   //   內容自己的鍵；之後只要再送出完全相同的內容，無論中間插入過什麼，都能找回原本那把鍵，
   //   不會因為查表只比對「最近一次」而把「原逾時請求其實還在路上、現在重送同一份內容」誤判成
   //   全新意圖，讓原請求與重送變成兩筆真正的事件。
-  // - 登出、撤權、登入逾時才清空。#reset() 本身（連線中、切店開始時）不清，
+  // - 登出、撤權、登入逾時才清空。選店重驗只剩讀權時清理該店。#reset() 本身（連線中、切店開始時）不清，
   //   否則切店失敗、回退原身分後，原本卡住的動作會因為記憶被清空而在重送時換成新鍵，讓「原請求
   //   稍後才真正落地」與「重送」變成兩筆真正的事件——這正是安全網要防的事。resource 鍵名本身
   //   已經內含登入身分（owner／tenant_id／subject_kind／actor_id），不同身分不會撞到同一把鍵，故不需要
@@ -209,22 +209,30 @@ export class Interaction {
     this.#state = { phase, actions: [] };
   }
 
-  // 逾時只讓未送出的文字草稿等候本人重驗。素材、同意、決定與已送出待查的內容不能跨登入。
-  #endSession(phase) {
+  // 登入終止時清理全部店家。選店後只有讀權時，只清理該店本人的內容。
+  #clearPrivate(phase, applies = () => true) {
     for (const [key, draft] of this.#drafts) {
+      if (!applies(draft.resource)) continue;
       if (phase !== 'EXPIRED' || draft.submitted ||
           ['input', 'attach', 'consent', 'accept', 'choose', 'submit'].includes(draft.action)) this.#drafts.delete(key);
     }
-    this.#lastAttempt.clear();
+    for (const [key, attempt] of this.#lastAttempt) {
+      if (applies(attempt.resource)) this.#lastAttempt.delete(key);
+    }
     // 已送出的操作可能在登出後才成立。只留同一身分原鍵查核需要的欄位，
     // 不跨登入保留交代原文、訊息、素材、停止原因或一次性批准。
     for (const [resource, { action, key, body }] of this.#pending) {
+      if (!applies(resource)) continue;
       const fields = { transfer: ['session_id'], claim: ['expected_epoch'], release: ['expected_epoch'],
         schedule: ['task_id', 'command', 'expected_sequence', 'if_match_version'],
         'mark-read': ['notification_id', 'if_match_version'], snooze: ['notification_id', 'if_match_version'] };
       const retained = Object.fromEntries((fields[action] ?? []).filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
       this.#pending.set(resource, { action, key, body: retained, unknown: true });
     }
+  }
+
+  #endSession(phase) {
+    this.#clearPrivate(phase);
     this.#reset(phase);
   }
 
@@ -240,14 +248,11 @@ export class Interaction {
     check(text(context.tenant_id) && ['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) &&
       Array.isArray(context.capabilities), 'INVALID_CONTEXT');
     const identity = JSON.stringify([owner, context.tenant_id, context.subject_kind, context.actor_id]);
-    // 重驗可能成功但只剩讀權，表單不會再開啟。此時只清除本店本人的草稿，不能波及其他店。
+    this.#session = { api, owner, context, identity };
     if (context.subject_kind === 'MERCHANT_USER' &&
         !['workbench:read', 'workbench:write'].every(cap => context.capabilities.includes(cap))) {
-      for (const [key, draft] of this.#drafts) {
-        if (draft.identity === identity) this.#drafts.delete(key);
-      }
+      this.#clearPrivate('DENIED', resource => this.ownsResource(resource));
     }
-    this.#session = { api, owner, context, identity };
   }
 
   async connect(api, owner) {
@@ -434,11 +439,15 @@ export class Interaction {
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
         if (route.group === 'notifications') {
-          if (!view.actions.includes(pending.action) || !canMarkNotification(view.data, pending.action, pending.body)) {
+          // 無寫權或暫時查不到通知，不能據此判定原註記已成立。只有版本、狀態或期限已改變才解除。
+          const note = view.data?.items?.find(n => n.notification_id === pending.body.notification_id);
+          const attention = note?.attention;
+          if (attention && (attention.version !== pending.body.if_match_version || attention.state === 'READ' ||
+              (pending.action === 'snooze' && (attention.state === 'SNOOZED' || Date.parse(note.due_at) <= Date.now())))) {
             this.#pending.delete(resource);
             return;
           }
-          this.#state.canRetry = true;
+          this.#state.canRetry = view.actions.includes(pending.action) && canMarkNotification(view.data, pending.action, pending.body);
         }
         // 補件已齊或同一工作已有決定時，下一步是由商家主動核對，不能重送原補件或建立第二份決定。
         if (route.group === 'work' && view.data?.work_type === 'SERVICE_REVISION' &&
@@ -489,6 +498,11 @@ export class Interaction {
     return JSON.stringify([this.#session.identity, route.group, route.id]);
   }
 
+  // 只比對本分頁產生的資源鍵，供控制器與工作台清理同一身分的記憶。
+  ownsResource(key) {
+    return !!this.#session && JSON.parse(key)[0] === this.#session.identity;
+  }
+
   #draftKey(action) {
     check(this.#session && this.#state.route && Object.hasOwn(groups[this.#state.route.group], action), 'INVALID_DRAFT');
     const { route, version, data } = this.#state;
@@ -498,7 +512,7 @@ export class Interaction {
 
   edit(token, action, fields) {
     check(token === this.#serial && this.#state.actions.includes(action) && object(fields), 'STALE_FORM');
-    this.#drafts.set(this.#draftKey(action), { identity: this.#session.identity, action, fields: copy(fields) });
+    this.#drafts.set(this.#draftKey(action), { resource: this.resourceKey(), action, fields: copy(fields) });
   }
 
   draft(action) {
@@ -557,7 +571,7 @@ export class Interaction {
     const remembered = reusable ? this.#lastAttempt.get(attemptKey) : undefined;
     const key = remembered ? remembered.key : crypto.randomUUID();
     const command = { action, body, version, key };
-    if (reusable) this.#lastAttempt.set(attemptKey, { key });
+    if (reusable) this.#lastAttempt.set(attemptKey, { key, resource });
     const pending = { action, key: command.key, body };
     const edited = this.#drafts.get(draft);
     if (edited) edited.submitted = true;

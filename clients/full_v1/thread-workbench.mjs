@@ -1164,6 +1164,16 @@ export function mount(doc, fetchSession) {
       returnTrigger = undefined;
       transferReceipts.clear(); transferCheck = undefined; decisionNotice = undefined;
       leases.clear();
+    } else if (state.context && !state.context.capabilities.includes('workbench:write')) {
+      // 切回時可能只剩讀權。保留查核原事件的識別，不能在日後恢復寫權時自動送出舊摘要。
+      for (const [key, lease] of leases) {
+        if (!ui.ownsResource(key)) continue;
+        if (lease.pendingLeaseAttempt?.attempt) lease.continuation = undefined;
+        else leases.delete(key);
+      }
+      for (const key of transferReceipts.keys()) {
+        if (ui.ownsResource(key)) transferReceipts.delete(key);
+      }
     }
     const focused = doc.activeElement?.id;
     const pendingWorkContinuation = currentLease(state.route)?.continuation;
@@ -1824,6 +1834,7 @@ export function mount(doc, fetchSession) {
     if (act === 'recheck' && pendingWorkContinuation?.sending) return;
     if (act === 'recheck') return guarded(async () => {
       const { token, route, context } = ui.state;
+      if (route?.group === 'thread' && !context.capabilities.includes('workbench:write')) return ui.refresh();
       const generation = sessionGeneration;
       const attempt = lease?.pendingLeaseAttempt;
       if (route?.group === 'thread' && attempt?.attempt) {
