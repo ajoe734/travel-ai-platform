@@ -642,7 +642,7 @@ test('工作通知依事件識別合併，已讀、已受理、已送達與待�
   for (const text of ['憑證', '必要通知', notification.due_at, '已受理，尚未確認送達', '已讀', '變更通知',
     '送達結果未知', '未讀', '先查核原派送', '回執尚待核對', '派送 1 次，回執 1 筆']) assert.ok(d.html().includes(text), text);
   assert.equal(d.html().match(/data-act="open-notified-work"/g).length, 2);
-  assert.doesNotMatch(d.html(), /private-receipt|已完成|data-act="(markRead|snooze|input|submit)"/);
+  assert.doesNotMatch(d.html(), /private-receipt|已完成|data-act="(mark-?read|snooze|input|submit)"/i);
   items.splice(0, 2, { ...notification, status: 'DELIVERED', next_action: 'NONE', read: false,
     attempts: { a: 'DELIVERED' }, receipts: { receipt: ['a', 'DELIVERED'] } });
   await d.click('recheck');

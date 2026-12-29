@@ -56,7 +56,7 @@ async function redraw(page, action) {
 }
 
 // 只按 Tab 或 Shift+Tab 走到指定元件。途中每一站都要有可見的焦點樣式設定。
-async function tabTo(page, id) {
+async function tabTo(page, id, lens) {
   await expect(page.locator(`#${id}`)).toBeVisible();
   const back = await page.evaluate(target => {
     const from = document.activeElement;
@@ -64,6 +64,16 @@ async function tabTo(page, id) {
   }, id);
   for (let i = 0; i < 40 && await active(page) !== id; i++) {
     await page.keyboard.press(back ? 'Shift+Tab' : 'Tab');
+    // 原生日期欄的各分段位於瀏覽器內部。每次 Tab 都量實際畫出的焦點框與對比。
+    if (lens && await active(page) === 'work-date') {
+      const date = page.locator('#work-date');
+      await expect(date).toBeFocused();
+      await expect(date).toHaveCSS('outline-style', 'solid');
+      await expect(date).toHaveCSS('outline-width', '3px');
+      await expect(date).toHaveCSS('outline-offset', '2px');
+      await focusPainted(page, lens, '更新日期');
+      continue;
+    }
     const ring = await page.evaluate(() => {
       const el = document.activeElement;
       const style = getComputedStyle(el);
@@ -455,7 +465,7 @@ async function claimThenConfirm(page, scenario, beforeConfirm) {
 }
 
 // 同一套 RWD 工作台在各寬度以既有合成 API 進行選店，核對瀏覽器實際送出的內容與焦點。
-async function switchStoreReflowed(page, scenario, testInfo) {
+async function switchStoreReflowed(page, scenario, testInfo, lens) {
   const option = { label: '山海旅宿', tenant_id: 'B', selection_id: 'b'.repeat(32) };
   const first = { tenant_id: 'A', actor_id: ID.staff, subject_kind: 'MERCHANT_USER', login_ref: 'c'.repeat(32),
     capabilities: ['workbench:read', 'workbench:write'], available_views: [],
@@ -488,8 +498,10 @@ async function switchStoreReflowed(page, scenario, testInfo) {
     tenant_id: 'B', work_id: ID.work, objective: '山海限定工作', work_type: 'BOOKING', status: 'RUNNING', matched_by: ['q'],
   }] } } });
   await page.fill('#work-query', '山海');
+  await tabTo(page, 'work-date', lens);
+  await tabTo(page, 'search-works-btn', lens);
   const searching = page.waitForRequest(req => new URL(req.url()).pathname === '/v1/search');
-  await press(page, 'search-works-btn');
+  await page.keyboard.press('Enter');
   const query = await searching;
   expect(query.headers()['x-store-snapshot']).toBe(second.store_snapshot);
   await expect(app(page)).toContainText('讀取中');
@@ -514,7 +526,7 @@ async function switchStoreReflowed(page, scenario, testInfo) {
 const LONG_CASE = { long: true, voiceAudio: ['CONSENT_REQUIRED', 'DENIED'], transcriptAudio: ['REDACTED'] };
 
 for (const width of [320, 390, 1280]) {
-  test(`RWD-${width} 寬 ${width} CSS px 沒有水平捲動、裁切或遮擋，含長識別碼與長 business_key，並完成兩筆決定`, async ({ page, open }, testInfo) => {
+  test(`RWD-${width} 寬 ${width} CSS px 沒有水平捲動、裁切或遮擋，含長識別碼與長 business_key，並完成兩筆決定`, async ({ page, open, lens }, testInfo) => {
     await page.setViewportSize({ width, height: 800 });
     const scenario = await open(LONG_CASE);
     await reflows(page, testInfo, '登入');
@@ -542,7 +554,7 @@ for (const width of [320, 390, 1280]) {
     await reflows(page, testInfo, '讀取失敗');
     await page.click('#back-btn');
     await decidesReflowed(page, scenario, testInfo);
-    await switchStoreReflowed(page, scenario, testInfo);
+    await switchStoreReflowed(page, scenario, testInfo, lens);
   });
 }
 
