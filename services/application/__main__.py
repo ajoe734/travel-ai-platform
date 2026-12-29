@@ -65,7 +65,8 @@ from services.workbench.repository import PostgresWorkbenchRepository
 from .http import Application, AuthenticatedContext, InvalidApplicationRequest, StaticSessionResolver
 
 
-def create_dev_application(database_url: str | None = None, *, store_label: str | None = None) -> Application:
+def create_dev_application(database_url: str | None = None, *, store_label: str | None = None,
+                           onboarding: Onboarding | None = None) -> Application:
     """組裝合成登入與正式 PostgreSQL repository，絕不載入 tests 替身。"""
     database_url = database_url or os.environ.get("DATABASE_URL")
     if not database_url:
@@ -130,7 +131,8 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
         environment="MOCK", threads=None, repository=repository, connector=connector,
         sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
                                         "dev-traveler": traveler, "dev-no-scope": no_scope}),
-        organization_id=organization, onboarding=Onboarding(connectors={}),
+        # 與受管入口共用 StoreServices 驗證，掛載協作器不會賦予合成登入寫入權。
+        organization_id=organization, onboarding=onboarding if onboarding is not None else Onboarding({}),
         booking=bookings, refunds=refunds, journey=journey,
         reporting={tenant: ReportingScope(store["case"], "UTC")} if store_label else None,
         mock_traveler_authorization=authorize_traveler, source_reader=source_reader,
