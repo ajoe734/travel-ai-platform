@@ -130,3 +130,29 @@ Python 3.12.3 使用 `/tmp/fv1dataenv/bin/python -m pytest -q tests/full_v1/onbo
 python3 -m pytest -q tests/full_v1/application/test_onboarding_question_bank_wiring.py tests/test_ragflow_live_measurement.py \
   -k 'managed_source_notification or sync_record_and_index_reconcile_read_committed_state or ingest_polling_explicitly_excludes or withdraw_and_retry_use_the_official' --tb=short
 ```
+
+另補正式入口的隱含來源情境。`8362a678` 未配置題庫時，先完成 LINE 文件索引，再送出
+不含 `args.sources` 的 `START`，意外回 200。上述 HTTP 檔的
+`test_start_without_supplied_sources_cannot_skip_existing_index` 退出 1。
+`96f4b527` 在寫入前查核同據點、同渠道已索引或已撤回的紀錄，有待通知版本時回 422，
+無相關版本的 WEB 渠道仍可開始。連同導入及選店回歸共 121 項通過，退出 0。
+
+在 `8362a678` 重跑修前命令，7 項通過，退出 0。以下為 `96f4b527` 的本機整體回歸。
+最後一次提交只補此驗收紀錄，候選與快速檢查的實際檢出版本見任務交接。
+
+| 命令 | 結果 |
+| --- | --- |
+| `python3 -m pytest -q tests/full_v1/onboarding tests/full_v1/source_context tests/full_v1/application tests/test_ragflow_live_measurement.py --disable-warnings --tb=short` | 1,456 通過，43 則警告，114.68 秒，退出 0。包含既有 holdout 測試 |
+| `python3 -m pytest -q tests/db/full_v1_onboarding --disable-warnings -rs` | 10 跳過，退出 0。缺少隔離 PostgreSQL 連線，沒有資料庫通過證據 |
+| `python3 scripts/validate_repository.py`、`python3 scripts/full_v1_inventory.py`、`python3 scripts/check_secret_hygiene.py` | 各退出 0，原檔 12 件、文件連結 1,719 個、JavaScript 5 件 |
+| `git diff --check origin/dev...HEAD`、`python3 -m py_compile` 加上所有變更的 Python 檔案 | 各退出 0 |
+
+### 留給原卡的範圍
+
+- 低階 `reconcile_document_index`、`withdraw_source_document` 仍預設
+  `require_index_change=False`。受管派送器固定傳入 `True`。全域預設值的翻轉與
+  來源、語音等其餘低階呼叫端的遷移由原卡同步處理。
+- `services/source_context/question_bank.py`、`evidence_judge.py`、`knowledge.py` 與共用測試
+  保留給 RAG 卡。原卡依實際合併的判證格式核對五種題型、盲標分歧、版本增量及商家投影，
+  另驗文件格式、正式 holdout 分母與資格。原比較頁、依賴、阻塞及外部驗收保持不變。
+- 本次只用合成資料與假模型。未付費、未部署、未啟動本機服務或瀏覽器，也未寫入正式量測。
