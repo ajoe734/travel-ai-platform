@@ -13,7 +13,7 @@ signature scheme nor owns another inbox or continuation state.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 import re
 from typing import Any, Protocol
@@ -31,6 +31,7 @@ from connectors.messaging.text import (
 from db.repository import conversation_repository
 from db.repository import db
 from db.repository.full_v1 import store_transaction
+from services.conversations.content_access import RetentionPolicy, retain_content
 from services.conversations.identity_resolution import CaseView, IdentityResolver
 from services.conversations.inbound import InboundReceipt, receive_inbound_message
 from services.conversations.text import TextInboundResult, TextThreadBinding, ingest_text_inbound
@@ -287,6 +288,7 @@ def receive_verified_text_inbound(
     previous_thread: dict[str, Any] | None = None,
     event_id: str | None = None,
     canonical_projection: bool = True,
+    retain_until: RetentionPolicy | None = None,
 ) -> VerifiedIngressResult:
     """Verify, durably submit, then acknowledge one inbound text event.
 
@@ -376,6 +378,9 @@ def receive_verified_text_inbound(
             event=mapped.event,
         ) != "CREATED":
             raise RuntimeError("canonical inbound projection already exists")
+        retain_content(conn, policy=retain_until, tenant_id=verified.adapter.tenant_id,
+                       thread_id=verified.binding.thread_id, event=mapped.event, text=verified.envelope.text,
+                       attachments=(asdict(item) for item in verified.envelope.attachments))
 
     # A migration-only compatibility caller may deliberately use the durable
     # inbox without a registered Full V1 thread/session.  It is explicitly

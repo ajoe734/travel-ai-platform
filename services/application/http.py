@@ -23,6 +23,10 @@ _MAX_BODY_BYTES = 1_048_576
 _MERCHANT = "MERCHANT_USER"
 
 
+def _thread_content(parts):
+    return len(parts) == 6 and parts[:2] == ("v1", "threads") and parts[3] == "content"
+
+
 @dataclass(frozen=True)
 class AuthenticatedContext:
     """只由登入 middleware 建立；None tenant 代表登入但沒有工作範圍。"""
@@ -222,25 +226,30 @@ class Application:
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
         trace_id = str(uuid.uuid4())
         parts = _segments(environ.get("PATH_INFO", ""))
-        if len(parts) != 4 or parts[:2] != ("v1", "threads"):
+        content = _thread_content(parts)
+        if not content and (len(parts) != 4 or parts[:2] != ("v1", "threads")):
             status, payload = self._respond(environ, trace_id, {})
         else:
             with request_span("http.threads", trace_id=trace_id) as span:
                 status, payload = self._respond(environ, trace_id, span)
                 span.update(outcome=payload.get("code", "CONFLICT") if status >= 400 else "OK",
                             status="ERROR" if status >= 500 else "OK")
-        body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if content and isinstance(payload, bytes):
+            body, mime = payload, "audio/wav"
+        else:
+            body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            mime = "application/problem+json" if status >= 400 else "application/json"
         headers = [
-            ("Content-Type", "application/problem+json" if status >= 400 else "application/json"),
+            ("Content-Type", mime),
             ("Content-Length", str(len(body))),
             ("X-Trace-Id", trace_id),
             ("Cache-Control", "private, no-store"),
             ("X-Content-Type-Options", "nosniff"),
         ]
         start_response(f"{status} {HTTPStatus(status).phrase}", headers)
-        return [body]
+        return [] if content and environ.get("REQUEST_METHOD") == "HEAD" else [body]
 
-    def _respond(self, environ: Mapping[str, Any], trace_id: str, scope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _respond(self, environ: Mapping[str, Any], trace_id: str, scope: dict[str, Any]) -> tuple[int, dict[str, Any] | bytes]:
         """scope 收登入租戶及已驗證的關聯欄位，供拒絕觀測與 span 使用。"""
         try:
             status, payload = self._dispatch(environ, scope)
@@ -494,7 +503,7 @@ class Application:
             raise _HttpError(400, "INVALID_REQUEST", f"{field} 必須是 ISO-8601 時間") from exc
         return value
 
-    def _dispatch(self, environ: Mapping[str, Any], scope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _dispatch(self, environ: Mapping[str, Any], scope: dict[str, Any]) -> tuple[int, dict[str, Any] | bytes]:
         method, parts = environ.get("REQUEST_METHOD", "GET"), _segments(environ.get("PATH_INFO", ""))
         if method == "GET" and parts == ("healthz",):
             return 200, {"status": "ok"}
@@ -510,16 +519,24 @@ class Application:
             self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
         except (TimeoutError, ConnectionError, OperationalError) as exc:
             raise _HttpError(503, "STORE_UNAVAILABLE", "暫時無法核對選店範圍") from exc
-        if len(parts) == 4 and parts[:2] == ("v1", "threads"):
+        if _thread_content(parts) or (len(parts) == 4 and parts[:2] == ("v1", "threads")):
             from .threads import dispatch, span_fields
             scope.update(span_fields(parts[2], parts[3]))
             self._require(context, "workbench:read", subject=_MERCHANT)
-            if method == "POST":
-                self._require(context, "workbench:write", subject=_MERCHANT)
             if query:
                 raise InvalidApplicationRequest("對話不接受額外範圍")
-            return dispatch(self._threads, context, method, parts[2], parts[3],
-                            self._body(environ) if method == "POST" else {},
+            if _thread_content(parts):
+                if method not in ("GET", "HEAD") or parts[5] not in ("text", "audio"):
+                    raise _HttpError(404, "RESOURCE_NOT_FOUND", "未知內容操作")
+                if environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                    raise InvalidApplicationRequest("對話內容只接受事件定位")
+                body = {"event_id": parts[4], "kind": parts[5]}
+            elif method == "POST":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+                body = self._body(environ)
+            else:
+                body = {}
+            return dispatch(self._threads, context, method, parts[2], parts[3], body,
                             environ.get("HTTP_IDEMPOTENCY_KEY"))
         if method == "GET" and parts == ("v1", "decisions"):
             self._require(context, "workbench:read", subject=_MERCHANT)

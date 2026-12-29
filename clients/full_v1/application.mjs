@@ -211,24 +211,30 @@ function verifiedStore(context) {
 
 // fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
 export function application(fetchSession, domains = {}) {
-  async function send(path, body, headers = {}) {
-    const signal = AbortSignal.timeout(15_000);
+  async function send(path, body, headers = {}, { signal, verify, audio } = {}) {
+    const activeSignal = signal || AbortSignal.timeout(15_000);
     const response = await fetchSession('/v1/' + path, body === undefined ?
-      { method: 'GET', cache: 'no-store', signal, ...(Object.keys(headers).length && { headers }) } : {
+      { method: verify ? 'HEAD' : 'GET', cache: 'no-store', signal: activeSignal, ...(Object.keys(headers).length && { headers }) } : {
         method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify(body), signal,
+        body: JSON.stringify(body), signal: activeSignal,
       });
     if (!response.ok) {
-      const problem = await response.json().catch(() => ({}));
+      const problem = verify ? {} : await response.json().catch(() => ({}));
       throw { ...problem, status: response.status };
+    }
+    if (verify) return null;
+    if (audio) {
+      const blob = await response.blob();
+      check(blob.type === 'audio/wav' && blob.size > 0, 'INVALID_RESPONSE');
+      return blob;
     }
     const result = await response.json();
     check(object(result), 'INVALID_RESPONSE');
     return result;
   }
 
-  const scoped = context => (path, body, headers = {}) => send(path, body,
-    context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers);
+  const scoped = context => (path, body, headers = {}, options = {}) => send(path, body,
+    context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers, options);
 
   return {
     async context(current, selection_id) {
@@ -236,7 +242,7 @@ export function application(fetchSession, domains = {}) {
       check(verifiedStore(current).store_choices?.some(choice => choice.selection_id === selection_id), 'INVALID_STORE');
       return verifiedStore(await scoped(current)('context', { selection_id }));
     },
-    async read(context, route) {
+    async read(context, route, { signal, verify = false } = {}) {
       const request = scoped(context);
       const { group, id, query = {} } = route;
       if (group === 'workspace') return { data: context, actions: [] };
@@ -246,6 +252,16 @@ export function application(fetchSession, domains = {}) {
         requireAccess(context, 'PARTNER', 'partner:workbench:read');
         requireAccess(context, 'PARTNER', 'workbench:read');
       } else requireAccess(context, 'MERCHANT_USER', 'workbench:read');
+
+      // 媒體只存放在當次檢視元件，不能進入 Interaction 的路由歷史或草稿。
+      if (group === 'threadContent') {
+        const { event, kind } = query;
+        check(Object.keys(query).length === 2 && ['text', 'audio'].includes(kind), 'UNSUPPORTED_FILTER');
+        const path = 'threads/' + segment(id) + '/content/' + segment(event) + '/' + kind;
+        const data = await request(path, undefined, {}, { signal, verify, audio: kind === 'audio' });
+        if (!verify && kind === 'text') check(data.event_id === event && text(data.text), 'INVALID_RESPONSE');
+        return { data, actions: [] };
+      }
 
       const domain = domains[group];
       if (domain) {
