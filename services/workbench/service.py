@@ -31,7 +31,7 @@ from .errors import (
     WorkNotFoundError,
     WorkPhaseMismatchError,
 )
-from .repository import PostgresWorkbenchRepository, can_stop
+from .repository import PostgresWorkbenchRepository, can_stop, parse_managed_publication_item_id
 
 
 def _parse_timestamp(value: str) -> datetime:
@@ -85,12 +85,25 @@ _PUBLICATION_DECISIONS = {
 }
 
 
-def _publication_channel(work: dict, task: dict) -> str:
-    snapshot = task["request_snapshot"]
+_CHANNEL_STATE_PRIORITY = {
+    "rejected": 4,
+    "pending": 3,
+    "not_started": 2,
+    "cancelled": 1,
+    "live": 0,
+}
+
+
+def _publication_channel(work: dict, task: dict) -> str | None:
+    snapshot = task.get("request_snapshot") or {}
     # 既有政策只涵蓋單一渠道時，根任務本身即 ACTION，來源仍是完整授權清單。
     items = snapshot.get("manifest_items") or []
-    if work["work_type"] == "IMPROVEMENT" and len(items) == 1:
-        return items[0]["channel"]
+    if work["work_type"] == "IMPROVEMENT":
+        if len(items) == 1 and isinstance(items[0], dict):
+            channel = items[0].get("channel")
+        else:
+            channel = snapshot.get("channel")
+        return channel if isinstance(channel, str) and channel.strip() else None
     return snapshot["channel"]
 
 
@@ -115,6 +128,7 @@ def _managed_improvement(decision: dict) -> bool:
     ):
         return False
     item_ids: list[str] = []
+    seen_targets: set[tuple[str, str]] = set()
     for item in items:
         if not isinstance(item, dict):
             return False
@@ -135,6 +149,13 @@ def _managed_improvement(decision: dict) -> bool:
             and type(res_rev) is int and res_rev >= 1
         ):
             return False
+        try:
+            parse_managed_publication_item_id(item_id, channel=channel, account=account)
+        except ValueError:
+            return False
+        if (channel, account) in seen_targets:
+            return False
+        seen_targets.add((channel, account))
         item_ids.append(item_id)
     return item_ids == sorted(set(item_ids))
 
@@ -145,6 +166,7 @@ class WorkbenchService:
         repository: PostgresWorkbenchRepository | Any,
         connector: Connector | None = None,
         *,
+        connector_resolver: Callable[[str, dict[str, Any]], Any | None] | None = None,
         store_session: Callable | None = None,
         store: Any | None = None,
         threads: Any | None = None,
@@ -155,6 +177,7 @@ class WorkbenchService:
             )
         self._repo = repository
         self._connector = connector or OtaDelayedPublicationMock()
+        self._connector_resolver = connector_resolver
         self._store_session = store_session if store_session is not None else (store.session if store is not None else None)
         self._store = store
         self._threads = threads
@@ -652,6 +675,7 @@ class WorkbenchService:
             self._repo.as_execution_storage(),
             self._connector,
             lease_seconds=lease_seconds,
+            connector_resolver=self._connector_resolver,
         )
         work = worker.tick_work(tenant_id, work_id, holder=holder, now=_utc_iso(now))
         return self._repo.get_work(tenant_id, work_id) or work
@@ -1074,11 +1098,17 @@ class WorkbenchService:
                     )
             return result
         tasks = self._repo.list_tasks_for_work(tenant_id, work_id)
-        channels = {
-            _publication_channel(work, task): _CHANNEL_DISPLAY_STATE[task["status"]]
-            for task in tasks
-            if task["kind"] == "ACTION" and task["operation"] == "publication.update"
-        }
+        channels: dict[str, str] = {}
+        for task in tasks:
+            if task["kind"] != "ACTION" or task["operation"] != "publication.update":
+                continue
+            channel = _publication_channel(work, task)
+            if channel is None:
+                continue
+            state = _CHANNEL_DISPLAY_STATE[task["status"]]
+            prev = channels.get(channel)
+            if prev is None or _CHANNEL_STATE_PRIORITY[state] > _CHANNEL_STATE_PRIORITY[prev]:
+                channels[channel] = state
         waiting_input = work.get("waiting_input")
         if work["work_type"] == "SERVICE_REVISION" and work["status"] == "WAITING_INPUT" and waiting_input is not None:
             draft = self._repo.get_draft(tenant_id, work_id)

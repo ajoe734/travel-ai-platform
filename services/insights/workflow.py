@@ -263,12 +263,25 @@ def launch_improvement_work(
         expires_at=expires_at,
         manifest_items=manifest_items,
     )
-    if publication_batch and any(
-        not isinstance(item.get("channel"), str) or not item["channel"].strip()
-        or not isinstance(item.get("account"), str) or not item["account"].strip()
-        for item in items
-    ):
-        raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH")
+    if publication_batch:
+        from services.workbench.repository import parse_managed_publication_item_id
+
+        seen_targets: set[tuple[str, str]] = set()
+        for item in items:
+            channel = item.get("channel")
+            account = item.get("account")
+            if (
+                not isinstance(channel, str) or not channel.strip()
+                or not isinstance(account, str) or not account.strip()
+            ):
+                raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH")
+            try:
+                parse_managed_publication_item_id(item["item_id"], channel=channel, account=account)
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH") from exc
+            if (channel, account) in seen_targets or len(f"{business_key}:{item['item_id']}") > 200:
+                raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH")
+            seen_targets.add((channel, account))
     options = _validate_decision_options(decision_options)
     approval_option_id = options[0]["option_id"]
     consent_refs = list(required_consent_refs or [])

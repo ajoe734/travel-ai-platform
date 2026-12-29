@@ -60,7 +60,7 @@ def _make_managed_improvement_fixture():
     display = decision["display_payload"]
     item = dict(
         display["manifest_items"][0],
-        item_id=f"publish:{version_id}:1",
+        item_id=f"publish:{version_id}:OTA:{account_id}:1",
         account=account_id,
         channel="OTA",
         resource_ref=target_ref,
@@ -219,6 +219,10 @@ def test_improvement_uses_existing_workbench_confirmation(selected, expected):
     "cross_tenant_resource",
     "unsorted_items",
     "duplicate_items",
+    "legacy_item_id_format",
+    "mismatched_item_id_channel",
+    "mismatched_item_id_account",
+    "duplicate_channel_account",
 ])
 def test_general_improvement_not_treated_as_managed_publication(mutation):
     (_, service, repo, wid, did, _work, decision, binding, context, command) = (
@@ -227,6 +231,8 @@ def test_general_improvement_not_treated_as_managed_publication(mutation):
     command.role = "MANAGER"
     display = decision["display_payload"]
     item = dict(display["manifest_items"][0])
+    _, ver_id, _ch, acc_id, _rev = item["item_id"].split(":")
+    other_acc = str(uuid4())
 
     if mutation == "non_publication_op":
         display["operation"] = "booking.update"
@@ -256,11 +262,22 @@ def test_general_improvement_not_treated_as_managed_publication(mutation):
         display["manifest_items"] = [item]
     elif mutation == "unsorted_items":
         display["manifest_items"] = [
-            dict(item, item_id="publish:ffffffff-ffff-4fff-8fff-ffffffffffff:2"),
-            dict(item, item_id="publish:00000000-0000-4000-8000-000000000001:1"),
+            dict(item, channel="OTA", account=acc_id, item_id=f"publish:ffffffff-ffff-4fff-8fff-ffffffffffff:OTA:{acc_id}:1"),
+            dict(item, channel="DIRECT", account=other_acc, item_id=f"publish:00000000-0000-4000-8000-000000000001:DIRECT:{other_acc}:1"),
         ]
     elif mutation == "duplicate_items":
         display["manifest_items"] = [dict(item), dict(item)]
+    elif mutation == "legacy_item_id_format":
+        display["manifest_items"] = [dict(item, item_id=f"publish:{ver_id}:1")]
+    elif mutation == "mismatched_item_id_channel":
+        display["manifest_items"] = [dict(item, item_id=f"publish:{ver_id}:DIRECT:{acc_id}:1")]
+    elif mutation == "mismatched_item_id_account":
+        display["manifest_items"] = [dict(item, item_id=f"publish:{ver_id}:OTA:{other_acc}:1")]
+    elif mutation == "duplicate_channel_account":
+        display["manifest_items"] = [
+            dict(item),
+            dict(item, item_id=f"publish:{ver_id}:OTA:{acc_id}:2"),
+        ]
 
     decision["payload_hash"] = binding["if_match_payload_hash"] = payload_hash(display)
 
@@ -287,7 +304,7 @@ def test_review_requires_a_live_service_account_and_matching_original_proposal(p
     principal = dict(actor_kind="AI_AGENT", actor_id=str(uuid4()))
     target = dict(tenant_id=TENANT, id=service_id)
     item = dict(
-        item_id=f"publish:{version}:8", account=account, channel="OTA",
+        item_id=f"publish:{version}:OTA:{account}:8", account=account, channel="OTA",
         resource_ref=target, resource_revision=4,
     )
     original = dict(description="集合處"), dict(estimate="待查"), dict(guide="共享")
@@ -303,8 +320,10 @@ def test_review_requires_a_live_service_account_and_matching_original_proposal(p
     has_group_task = True
     work_status = "RUNNING"
     work_rev = 3
+    executed_sqls: list[str] = []
 
     def query(sql, params=()):
+        executed_sqls.append(sql)
         if "SELECT work_type, case_id::text, principal, revision, status FROM work" in sql:
             return _FakeResult(("IMPROVEMENT", case, principal, work_rev, work_status))
         if "SELECT t.request_snapshot" in sql:
@@ -313,6 +332,8 @@ def test_review_requires_a_live_service_account_and_matching_original_proposal(p
         if "SELECT id::text, display_payload" in sql:
             return _FakeResult((decision, payload) if decision else None)
         if "FROM idempotency_key_record" in sql:
+            assert "store.metrics.plan" not in sql
+            assert "publication_batch" in sql
             assert params == (TENANT, root, decision, case, work)
             return _FakeResult(source)
         if "SELECT id::text,CASE environment" in sql:
@@ -322,19 +343,42 @@ def test_review_requires_a_live_service_account_and_matching_original_proposal(p
 
     conn.execute.side_effect = query
 
-    def review():
-        PostgresWorkbenchRepository._review_improvement(conn, TENANT, work, 3, decision, payload, case, principal)
+    def review(*, lock_rows=True):
+        PostgresWorkbenchRepository._review_improvement(
+            conn, TENANT, work, 3, decision, payload, case, principal, lock_rows=lock_rows
+        )
 
+    executed_sqls.clear()
     review()
+    assert any("FOR SHARE OF p" in s for s in executed_sqls)
+    assert any("FOR SHARE OF c,p" in s for s in executed_sqls)
+
     authority = WorkbenchAuthority(conn, TENANT)
+    assert authority.supports_readonly_current is True
+    executed_sqls.clear()
+    assert authority.current(TENANT, work, root, readonly=True) == payload
+    assert all("FOR SHARE" not in s for s in executed_sqls)
+
+    executed_sqls.clear()
     assert authority.current(TENANT, work, root) == payload
+    assert any("FOR SHARE OF p" in s for s in executed_sqls)
+    assert any("FOR SHARE OF c,p" in s for s in executed_sqls)
     assert authority.current(str(uuid4()), work, root) == {}
+
+    # Legacy 3-part item_id must fail closed.
+    legacy_payload = {**payload, "manifest_items": [{**item, "item_id": f"publish:{version}:8"}]}
+    with pytest.raises(AuthorizationStaleError):
+        PostgresWorkbenchRepository._review_improvement(
+            conn, TENANT, work, 3, decision, legacy_payload, case, principal
+        )
 
     # Pre-task approval / authorization issuance path for WAITING_DECISION (rev 2 -> expected 3) & RUNNING (rev 3).
     if not policy:
         has_group_task = False
         work_status, work_rev = "WAITING_DECISION", 2
-        assert authority.current(TENANT, work, root) == payload
+        executed_sqls.clear()
+        assert authority.current(TENANT, work, root, readonly=True) == payload
+        assert all("FOR SHARE" not in s for s in executed_sqls)
         work_status, work_rev = "RUNNING", 3
         assert authority.current(TENANT, work, root) == payload
         has_group_task = True
@@ -364,7 +408,7 @@ def test_pg_review_digest_enforces_pair_role_and_expiry(monkeypatch):
     principal = {"actor_kind": "AI_AGENT", "actor_id": str(uuid4())}
     target = {"tenant_id": tenant, "id": service_id}
     item = {
-        "item_id": f"publish:{version}:3", "account": account, "channel": "OTA",
+        "item_id": f"publish:{version}:OTA:{account}:3", "account": account, "channel": "OTA",
         "resource_ref": target, "resource_revision": 2,
     }
     original = ({"description": "A"}, {"labor": "1"}, {"desk": "shared"})
@@ -478,8 +522,8 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
     repo = service._repo
     case_id = str(uuid4())
     service_id = str(uuid4())
-    ver_a, ver_b = sorted((str(uuid4()), str(uuid4())))
-    account_id = str(uuid4())
+    version_id = str(uuid4())
+    direct_account, ota_account = str(uuid4()), str(uuid4())
     ai_principal = {"actor_kind": "AI_AGENT", "actor_id": str(uuid4())}
     expiry = "2026-12-21T02:00:00+00:00"
     created_works: dict[str, dict] = {}
@@ -557,13 +601,13 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
     )
     target_ref = {"tenant_id": TENANT, "id": service_id}
     item_a = {
-        "item_id": f"publish:{ver_a}:1", "operation": "publication.update",
-        "purpose": "CONTENT_UPDATE", "account": account_id, "channel": "DIRECT",
+        "item_id": f"publish:{version_id}:DIRECT:{direct_account}:1", "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE", "account": direct_account, "channel": "DIRECT",
         "resource_ref": target_ref, "resource_revision": 1, "expires_at": expiry,
     }
     item_b = {
-        "item_id": f"publish:{ver_b}:1", "operation": "publication.update",
-        "purpose": "CONTENT_UPDATE", "account": account_id, "channel": "OTA",
+        "item_id": f"publish:{version_id}:OTA:{ota_account}:1", "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE", "account": ota_account, "channel": "OTA",
         "resource_ref": target_ref, "resource_revision": 1, "expires_at": expiry,
     }
     launched = workflow.launch_improvement_work(
@@ -586,6 +630,29 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
     repo._works[TENANT, wid] = {**w, "case_id": {"tenant_id": TENANT, "id": case_id}, "execution_task_refs": []}
     repo._decisions[TENANT, did] = dec
 
+    # Verify same-version two-channel manifest (both access_revision=1) passes _review_improvement.
+    review_conn = Mock()
+    seen_review_targets = []
+
+    def _review_query(sql, params=()):
+        if "FROM idempotency_key_record" in sql:
+            return _FakeResult(({"description": "北門集合"}, {"labor": "5"}, {"desk": "shared"}))
+        if "SELECT id::text,CASE environment" in sql:
+            return _FakeResult((TENANT, "MOCK"))
+        if "FROM service_version" in sql:
+            seen_review_targets.append((params[0], params[1], params[4]))
+            return _FakeResult((service_id, 1, 1, ai_principal, 5))
+        raise AssertionError(sql)
+
+    review_conn.execute.side_effect = _review_query
+    PostgresWorkbenchRepository._review_improvement(
+        review_conn, TENANT, wid, 3, did, dec["display_payload"], case_id, ai_principal
+    )
+    assert seen_review_targets == [
+        (direct_account, "DIRECT", version_id),
+        (ota_account, "OTA", version_id),
+    ]
+
     context = replace(target_app._sessions.resolve("Bearer merchant"), session_id=str(uuid4()))
     cmd = SimpleNamespace(role="MANAGER", actor=ACTOR["actor_id"], tenant=TENANT, conn=None)
     service._store_session = lambda _: nullcontext((SimpleNamespace(command=lambda _: nullcontext(cmd)), object()))
@@ -607,8 +674,8 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
 
     # Aggregate: DONE+NEW preserves RUNNING rev 3; DONE+FAILED -> PARTIAL without borrowing proof; both DONE -> COMPLETED.
     ev_a_id, ev_b_id = str(uuid4()), str(uuid4())
-    ev_a = _mk_readback_evidence(ev_a_id, by_item[item_a["item_id"]]["id"], account_id, "ext-a", NOW)
-    ev_b = _mk_readback_evidence(ev_b_id, by_item[item_b["item_id"]]["id"], account_id, "ext-b", NOW)
+    ev_a = _mk_readback_evidence(ev_a_id, by_item[item_a["item_id"]]["id"], direct_account, "ext-a", NOW)
+    ev_b = _mk_readback_evidence(ev_b_id, by_item[item_b["item_id"]]["id"], ota_account, "ext-b", NOW)
 
     t_list = deepcopy(tasks)
     next(t for t in t_list if t["id"] == by_item[item_a["item_id"]]["id"])["status"] = "DONE"
@@ -635,3 +702,95 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
     )
     assert done["status"] == "COMPLETED"
     assert {c["evidence_ref"] for c in done["completion_conditions"]} == {ev_a_id, ev_b_id}
+
+
+def test_unmanaged_improvement_without_channel_safe_read():
+    target_app, _, original, binding = _awaiting_review()
+    service = target_app._workbench
+    repo = service._repo
+    wid = original["work"]["id"]
+    work = repo._works[TENANT, wid]
+    work["work_type"] = "IMPROVEMENT"
+    work["status"] = "RUNNING"
+    work.pop("waiting_decision", None)
+
+    # Single-item root ACTION without channel & multi-item child ACTION without channel both read safely.
+    single_task = {
+        "tenant_id": TENANT, "id": str(uuid4()), "work_id": {"tenant_id": TENANT, "id": wid},
+        "kind": "ACTION", "operation": "publication.update", "business_key": "imp:nochan-1",
+        "request_hash": "a" * 64,
+        "request_snapshot": {"manifest_items": [{"item_id": "nochan"}]},
+        "status": "NEW", "revision": 1, "owner_revision": 0,
+        "postcondition_version": "improvement-v1", "postcondition": {},
+        "created_at": NOW, "updated_at": NOW,
+    }
+    child_task = {
+        "tenant_id": TENANT, "id": str(uuid4()), "work_id": {"tenant_id": TENANT, "id": wid},
+        "kind": "ACTION", "operation": "publication.update", "business_key": "imp:nochan-2",
+        "request_hash": "b" * 64,
+        "request_snapshot": {"item_id": "nochan-b"},
+        "status": "WAITING", "revision": 1, "owner_revision": 0,
+        "postcondition_version": "improvement-v1", "postcondition": {},
+        "created_at": NOW, "updated_at": NOW,
+    }
+    repo._tasks[TENANT, single_task["id"]] = single_task
+    repo._tasks[TENANT, child_task["id"]] = child_task
+
+    status = service.get_work_status(TENANT, wid)
+    assert status["channels"] == {}
+    assert [t["channel"] for t in status["publication_tasks"]] == [None, None]
+    assert {t["status"] for t in status["publication_tasks"]} == {"NEW", "WAITING"}
+
+    # Malformed SERVICE_REVISION task missing channel still fails closed with KeyError.
+    work["work_type"] = "SERVICE_REVISION"
+    with pytest.raises(KeyError, match="channel"):
+        service.get_work_status(TENANT, wid)
+
+
+@pytest.mark.parametrize("statuses,expected_channel_state", [
+    (("FAILED", "DONE"), "rejected"),
+    (("DONE", "FAILED"), "rejected"),
+    (("WAITING", "DONE"), "pending"),
+    (("DONE", "WAITING"), "pending"),
+    (("NEW", "DONE"), "not_started"),
+    (("DONE", "NEW"), "not_started"),
+    (("CANCELLED", "DONE"), "cancelled"),
+    (("DONE", "CANCELLED"), "cancelled"),
+    (("DONE", "DONE"), "live"),
+])
+def test_get_work_status_multi_account_same_channel_preserves_unfinished_and_rejected(
+    statuses, expected_channel_state
+):
+    target_app, _, original, _binding = _awaiting_review()
+    service = target_app._workbench
+    repo = service._repo
+    wid = original["work"]["id"]
+    work = repo._works[TENANT, wid]
+    work["work_type"] = "IMPROVEMENT"
+    work["status"] = "RUNNING"
+    work.pop("waiting_decision", None)
+    ver_id = str(uuid4())
+    acc_1, acc_2 = str(uuid4()), str(uuid4())
+
+    for idx, (acc, st) in enumerate(zip((acc_1, acc_2), statuses), start=1):
+        tid = str(uuid4())
+        repo._tasks[TENANT, tid] = {
+            "tenant_id": TENANT, "id": tid, "work_id": {"tenant_id": TENANT, "id": wid},
+            "kind": "ACTION", "operation": "publication.update",
+            "business_key": f"imp:multi-ota:{idx}",
+            "request_hash": f"{idx}" * 64,
+            "request_snapshot": {
+                "item_id": f"publish:{ver_id}:OTA:{acc}:1",
+                "channel": "OTA",
+                "account": acc,
+            },
+            "status": st, "revision": 1, "owner_revision": 0,
+            "postcondition_version": "service-revision-publication-v1",
+            "postcondition": {"channel": "OTA"},
+            "created_at": NOW, "updated_at": NOW,
+        }
+
+    detail = service.get_work_status(TENANT, wid)
+    assert detail["channels"] == {"OTA": expected_channel_state}
+    assert sorted(t["status"] for t in detail["publication_tasks"]) == sorted(statuses)
+    assert all(t["channel"] == "OTA" for t in detail["publication_tasks"])

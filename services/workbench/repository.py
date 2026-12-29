@@ -9,6 +9,7 @@ ExecutionAttempt、ExecutionAttemptObservation、CompletionEvidence、Escalation
 """
 from __future__ import annotations
 
+import re
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -32,8 +33,40 @@ def can_stop(role, actor, principal, scheduled):
     return role == "MANAGER" or (role == "OPERATOR" and principal == actor and not scheduled)
 
 
-def current_publication_target(conn, tenant, case, version, account, channel, environment):
+_CHANNEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def parse_managed_publication_item_id(item_id: str, *, channel: str, account: str) -> tuple[str, int]:
+    """Parse single canonical managed improvement item_id:
+    ``publish:<version_uuid>:<channel>:<account_uuid>:<access_revision>``.
+    Rejects legacy 3-part format and any non-canonical UUID, channel mismatch,
+    account mismatch, or non-positive/leading-zero revision.
+    """
+    if not isinstance(item_id, str) or not isinstance(channel, str) or not isinstance(account, str):
+        raise ValueError("invalid types")
+    parts = item_id.split(":")
+    if len(parts) != 5:
+        raise ValueError("expected 5 colon-separated parts")
+    prefix, version, id_channel, id_account, access_rev_text = parts
+    if prefix != "publish":
+        raise ValueError("invalid prefix")
+    if str(uuid.UUID(version)) != version:
+        raise ValueError("non-canonical version uuid")
+    if not _CHANNEL_TOKEN_RE.fullmatch(channel) or id_channel != channel:
+        raise ValueError("invalid or mismatched channel")
+    if str(uuid.UUID(account)) != account or id_account != account:
+        raise ValueError("invalid or mismatched account")
+    if not access_rev_text.isdigit() or access_rev_text.startswith("0"):
+        raise ValueError("invalid access_revision")
+    access_rev = int(access_rev_text)
+    if access_rev < 1:
+        raise ValueError("access_revision must be >= 1")
+    return version, access_rev
+
+
+def current_publication_target(conn, tenant, case, version, account, channel, environment, *, lock_rows: bool = True):
     """交辦、取回決策和確認共用同一據點、在用版本、渠道權限與案件主體查核。"""
+    lock = " FOR SHARE OF c,p" if lock_rows else ""
     row = conn.execute(
         """SELECT v.service_id::text,v.version,p.revision,c.current_owner,c.owner_revision
            FROM service_version v
@@ -46,8 +79,7 @@ def current_publication_target(conn, tenant, case, version, account, channel, en
              AND NOT EXISTS (SELECT FROM thread_case tc JOIN reply_lease l USING (tenant_id,thread_id)
                              WHERE tc.tenant_id=c.tenant_id AND tc.case_id=c.id)
              AND NOT EXISTS (SELECT FROM service_version newer WHERE newer.tenant_id=v.tenant_id
-                             AND newer.service_id=v.service_id AND newer.version>v.version)
-           FOR SHARE OF c,p""",
+                             AND newer.service_id=v.service_id AND newer.version>v.version)""" + lock,
         (account, channel, case, tenant, version, environment),
     ).fetchone()
     if not row or not isinstance(row[3], dict) or not row[3].get("actor_id"):
@@ -216,6 +248,8 @@ def _task_to_wire(row: dict[str, Any]) -> dict[str, Any]:
 class WorkbenchAuthority:
     """從 PostgreSQL 讀取 Work、Case 與 DecisionRequest 的可信服務端 Authority。"""
 
+    supports_readonly_current = True
+
     def __init__(self, conn, tenant_id: str, *, permits_cb: Callable[..., bool] | None = None) -> None:
         self._conn = conn
         self._tenant_id = str(tenant_id)
@@ -243,7 +277,7 @@ class WorkbenchAuthority:
             return row is not None and row[0] == actor
         return False
 
-    def current(self, tenant: str, work_id: str, root_business_key: str) -> dict[str, Any]:
+    def current(self, tenant: str, work_id: str, root_business_key: str, *, readonly: bool = False) -> dict[str, Any]:
         if str(tenant) != self._tenant_id:
             return {}
         work_row = self._conn.execute(
@@ -280,7 +314,8 @@ class WorkbenchAuthority:
                     return {}
                 try:
                     PostgresWorkbenchRepository._review_improvement(
-                        self._conn, tenant, work_id, revision, decision, payload, case, principal
+                        self._conn, tenant, work_id, revision, decision, payload, case, principal,
+                        lock_rows=not readonly,
                     )
                 except (AuthorizationStaleError, PermissionError):
                     return {}
@@ -301,7 +336,8 @@ class WorkbenchAuthority:
             expected_rev = work_revision + 1 if work_status == "WAITING_DECISION" else work_revision
             try:
                 PostgresWorkbenchRepository._review_improvement(
-                    self._conn, tenant, work_id, expected_rev, decision_id, payload, case_id, work_principal
+                    self._conn, tenant, work_id, expected_rev, decision_id, payload, case_id, work_principal,
+                    lock_rows=not readonly,
                 )
             except (AuthorizationStaleError, PermissionError):
                 return {}
@@ -778,7 +814,7 @@ class PostgresWorkbenchRepository:
         return row[4]
 
     @staticmethod
-    def _review_improvement(conn, tenant, work, revision, decision, payload, case, principal):
+    def _review_improvement(conn, tenant, work, revision, decision, payload, case, principal, *, lock_rows: bool = True):
         from db.repository import conversation_repository
 
         if not isinstance(payload, dict):
@@ -787,7 +823,8 @@ class PostgresWorkbenchRepository:
         items = payload.get("manifest_items")
         if not isinstance(root_key, str) or not root_key or not isinstance(items, list) or not items:
             raise AuthorizationStaleError("原改善工作已變更")
-        # 只接受由據點改善命令或受管發布批次建立、相同提案版本且未改寫的工作。原決定另須通過核准服務。
+        lock = " FOR SHARE OF p" if lock_rows else ""
+        # 只接受由受管發布批次建立、相同提案版本且未改寫的工作。原決定另須通過核准服務。
         launched = conn.execute(
             """SELECT p.content_diff,p.cost_impact,p.shared_resource_impact
                FROM idempotency_key_record i JOIN change_proposal p ON p.tenant_id=i.tenant_id
@@ -795,11 +832,7 @@ class PostgresWorkbenchRepository:
                WHERE i.tenant_id=%s AND i.actor_id=i.tenant_id AND i.operation='improvement.launch_work'
                  AND i.idempotency_key=%s AND i.response_snapshot->>'decision_id' IS NOT DISTINCT FROM %s::text
                  AND p.case_id=%s AND p.work_id=%s AND p.revision=1 AND p.status='DISCUSSING'
-                 AND (i.response_snapshot->>'publication_batch' = 'true'
-                      OR EXISTS (SELECT FROM idempotency_key_record r WHERE r.tenant_id=i.tenant_id
-                          AND r.operation='store.metrics.plan' AND r.response_snapshot->>'work_id'=p.work_id::text
-                          AND r.response_snapshot->>'decision_id' IS NOT DISTINCT FROM i.response_snapshot->>'decision_id'))
-               FOR SHARE OF p""",
+                 AND i.response_snapshot->>'publication_batch' = 'true'""" + lock,
             (tenant, root_key, decision, case, work),
         ).fetchone()
         if (not launched or launched != (payload.get("content_diff"), payload.get("cost_impact"), payload.get("shared_resource_impact"))
@@ -809,25 +842,28 @@ class PostgresWorkbenchRepository:
         if active_store != tenant:
             raise PermissionError
         seen_items: list[str] = []
+        seen_targets: set[tuple[str, str]] = set()
         for item in items:
             if not isinstance(item, dict):
                 raise AuthorizationStaleError("無有效的發布版本與帳號")
             try:
                 item_id = item["item_id"]
-                prefix, version, access_revision = item_id.split(":")
-                if str(uuid.UUID(version)) != version or str(uuid.UUID(item["account"])) != item["account"]:
-                    raise ValueError("non-canonical uuid")
                 channel = item["channel"]
-                if not isinstance(channel, str) or not channel.strip():
-                    raise ValueError("missing channel")
+                account = item["account"]
+                version, access_revision = parse_managed_publication_item_id(
+                    item_id, channel=channel, account=account
+                )
             except (KeyError, ValueError, TypeError, AttributeError) as exc:
                 raise AuthorizationStaleError("無有效的發布版本與帳號") from exc
+            if (channel, account) in seen_targets:
+                raise AuthorizationStaleError("發布分項順序或識別重複")
+            seen_targets.add((channel, account))
             source = current_publication_target(
-                conn, tenant, case, version, item["account"], channel, environment
+                conn, tenant, case, version, account, channel, environment, lock_rows=lock_rows
             )
-            if (not source or prefix != "publish" or source["principal"] != principal
+            if (not source or source["principal"] != principal
                     or source["owner_revision"] != payload.get("owner_revision")
-                    or str(source["access_revision"]) != access_revision
+                    or source["access_revision"] != access_revision
                     or not _ref(tenant, source["service"]) == payload.get("target_id") == item.get("resource_ref")
                     or not source["revision"] == payload.get("target_revision") == item.get("resource_revision")):
                 raise AuthorizationStaleError("發布範圍或渠道權限已變更")

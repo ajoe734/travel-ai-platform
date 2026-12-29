@@ -1352,10 +1352,11 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
 ):
     """End-to-end PG acceptance: managed improvement read/reissue/approve/defer/execute/guards/SR regression."""
     from contextlib import contextmanager
+    from uuid import UUID, uuid5
     import psycopg
     from db.repository import db as repo_db
     from services.application.http import AuthenticatedContext
-    from services.organization.context import StoreSession
+    from services.organization.context import StoreSession, change_member
     from services.workbench.errors import AuthorizationStaleError, DecisionNotPendingError
     from services.workbench.repository import PostgresWorkbenchRepository
     from services.workbench.service import WorkbenchService
@@ -1363,8 +1364,13 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
 
     session, north, south = stores
     t_a, t_b = north["store"], south["store"]
+    direct_account = str(uuid5(UUID(t_a), "DIRECT"))
     manager_actor_id = session.actor
     manager_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_actor_id}
+    manager_2_id = _uid()
+    manager_2_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_2_id}
+    manager_3_id = _uid()
+    manager_3_actor = {"actor_kind": "EMPLOYEE", "actor_id": manager_3_id}
     operator_actor_id = _uid()
     operator_actor = {"actor_kind": "EMPLOYEE", "actor_id": operator_actor_id}
     now = datetime.now(timezone.utc)
@@ -1372,16 +1378,23 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     expiry = (now + timedelta(hours=2)).isoformat()
     service_id, version_id = _uid(), _uid()
     target = ref(t_a, service_id)
+    ver_service_id, ver_v1_id, ver_v2_id = _uid(), _uid(), _uid()
+    ver_target = ref(t_a, ver_service_id)
 
     with repo_db.connect(app_database_url) as login_conn:
         with login_conn.transaction():
             login = login_conn.execute("SELECT session_user").fetchone()[0]
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
-        admin.execute(
-            """INSERT INTO store_membership (tenant_id, actor_id, login_role, store_role)
-               VALUES (%s, %s, %s, 'OPERATOR')""",
-            (t_a, operator_actor_id, login),
-        )
+        for actor_id, role in (
+            (manager_2_id, "MANAGER"),
+            (manager_3_id, "MANAGER"),
+            (operator_actor_id, "OPERATOR"),
+        ):
+            admin.execute(
+                """INSERT INTO store_membership (tenant_id, actor_id, login_role, store_role)
+                   VALUES (%s, %s, %s, %s)""",
+                (t_a, actor_id, login, role),
+            )
 
     with session.command(session.switch(t_a)) as ctx:
         conn = ctx.conn
@@ -1392,33 +1405,65 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
 
         content = {"name": "Tea Tour", "description": "North Gate pickup"}
         approval_id, approved_at = _approval(
-            conn, t_a, north["work"], service_id, 1, content, [("OTA", north["account"])]
+            conn, t_a, north["work"], service_id, 1, content,
+            [("DIRECT", direct_account), ("OTA", north["account"])],
         )
         publication_repository.create_service_version(
             conn, tenant_id=t_a, service_version_id=version_id, service_id=service_id,
             version=1, base_version=None, content=content, change_diff={},
             content_hash=payload_hash(content), approval_id=approval_id, approved_at=approved_at,
         )
-        publication_repository.set_channel_access(
-            conn, tenant_id=t_a, channel="OTA", connector_account_id=north["account"],
-            environment="MOCK", publication_enabled=True, reason=None,
+        ver_approval_id, ver_approved_at = _approval(
+            conn, t_a, north["work"], ver_service_id, 1, content, [("OTA", north["account"])],
         )
-        record_publication_capability(conn, tenant_id=t_a, account_id=north["account"], checked_at=now_iso)
+        publication_repository.create_service_version(
+            conn, tenant_id=t_a, service_version_id=ver_v1_id, service_id=ver_service_id,
+            version=1, base_version=None, content=content, change_diff={},
+            content_hash=payload_hash(content), approval_id=ver_approval_id, approved_at=ver_approved_at,
+        )
+        for ch, acc in (("OTA", north["account"]), ("DIRECT", direct_account)):
+            publication_repository.set_channel_access(
+                conn, tenant_id=t_a, channel=ch, connector_account_id=acc,
+                environment="MOCK", publication_enabled=True, reason=None,
+            )
+            record_publication_capability(conn, tenant_id=t_a, account_id=acc, checked_at=now_iso)
 
         # Grant 1 standing policy use for publication.update (subsequent launches require decision).
+        active_managers = {manager_actor_id, manager_2_id, manager_3_id}
         auth_source = StoreImprovementAuthority(
             permits_fn=lambda tenant, actor, action, vref, rid: (
-                actor == ai_principal if action == "execute" else actor == manager_actor
+                actor == ai_principal if action == "execute"
+                else (actor.get("actor_kind") == "EMPLOYEE" and actor.get("actor_id") in active_managers)
             ),
         )
         auth_svc = AuthorizationService(PostgresAuthorizationRepository(conn, tenant_id=t_a, authority=auth_source))
         ota_item = {
-            "item_id": f"publish:{version_id}:1",
+            "item_id": f"publish:{version_id}:OTA:{north['account']}:1",
             "operation": "publication.update",
             "purpose": "CONTENT_UPDATE",
             "account": north["account"],
             "channel": "OTA",
             "resource_ref": target,
+            "resource_revision": 1,
+            "expires_at": expiry,
+        }
+        direct_item = {
+            "item_id": f"publish:{version_id}:DIRECT:{direct_account}:1",
+            "operation": "publication.update",
+            "purpose": "CONTENT_UPDATE",
+            "account": direct_account,
+            "channel": "DIRECT",
+            "resource_ref": target,
+            "resource_revision": 1,
+            "expires_at": expiry,
+        }
+        ver_v1_item = {
+            "item_id": f"publish:{ver_v1_id}:OTA:{north['account']}:1",
+            "operation": "publication.update",
+            "purpose": "CONTENT_UPDATE",
+            "account": north["account"],
+            "channel": "OTA",
+            "resource_ref": ver_target,
             "resource_revision": 1,
             "expires_at": expiry,
         }
@@ -1509,34 +1554,85 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         )
         assert policy_replay["replayed"] is True and policy_replay["work"]["id"] == policy_run["work"]["id"]
 
-        # 2) Commercial decision awaiting workbench manager approval.
+        # 2) Commercial decision awaiting workbench manager approval (dispatched by peer manager).
         approved_case = ins.launch_improvement_work(
             conn, business_key="improvement:pg-approve-1", objective="Approved pickup update",
             content_diff={"description": "South Gate"}, commercial_commitment_change=True,
             observation_window=obs_window, **common,
         )
-        # 3) Commercial decision awaiting defer.
+        # 3) Same-version two-channel (DIRECT + OTA, both access_revision=1) -> DONE + FAILED -> PARTIAL.
+        two_chan_case = ins.launch_improvement_work(
+            conn, **{**common, "manifest_items": sorted([ota_item, direct_item], key=lambda x: x["item_id"])},
+            business_key="improvement:pg-twochan-1", objective="Two-channel same-version update",
+            content_diff={"description": "Dual channel"}, commercial_commitment_change=True,
+        )
+        # 4) Commercial decision awaiting defer.
         deferred_case = ins.launch_improvement_work(
             conn, business_key="improvement:pg-defer-1", objective="Deferred pickup update",
             content_diff={"description": "West Gate"}, commercial_commitment_change=True, **common,
         )
-        # 4) General improvement (publication_batch=False) must NOT enter workbench publication path.
+        # 5) General improvement (publication_batch=False) must NOT enter workbench publication path.
         general_case = ins.launch_improvement_work(
             conn, **{**common, "publication_batch": False},
             business_key="improvement:pg-general-1", objective="General unbatched",
             content_diff={"description": "Not managed"}, commercial_commitment_change=True,
         )
-        # 5) Stale channel access decision (disabled before confirmation).
+        # 6) Stale channel access decision (disabled before confirmation).
         stale_case = ins.launch_improvement_work(
             conn, business_key="improvement:pg-stale-1", objective="Stale channel access",
             content_diff={"description": "East Gate"}, commercial_commitment_change=True, **common,
         )
-        # 6) Approved-then-disabled channel access (must block before external write).
+        # 7) Approved-then-disabled channel access (must block before external write).
         blocked_after_approve = ins.launch_improvement_work(
             conn, business_key="improvement:pg-blocked-after-1", objective="Blocked after approve",
             content_diff={"description": "Lobby"}, commercial_commitment_change=True, **common,
         )
-        # 7) Short-lived decision for expiry check.
+        # 8) Post-approval approver revoked / demoted cases.
+        revoke_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-revoke-mgr-1", objective="Approver revoked after approve",
+            content_diff={"description": "Revoke test"}, commercial_commitment_change=True, **common,
+        )
+        demote_case = ins.launch_improvement_work(
+            conn, business_key="improvement:pg-demote-mgr-1", objective="Approver demoted after approve",
+            content_diff={"description": "Demote test"}, commercial_commitment_change=True, **common,
+        )
+        # 9) Dedicated service_version v1 -> v2 upgrade rejects reissue, submit, and dispatch.
+        ver_pending_case = ins.launch_improvement_work(
+            conn, **{**common, "target_id": ver_target, "manifest_items": [ver_v1_item]},
+            business_key="improvement:pg-ver-pending-1", objective="Pending before v2",
+            content_diff={"description": "V1 pending"}, commercial_commitment_change=True,
+        )
+        ver_approved_case = ins.launch_improvement_work(
+            conn, **{**common, "target_id": ver_target, "manifest_items": [ver_v1_item]},
+            business_key="improvement:pg-ver-approved-1", objective="Approved before v2",
+            content_diff={"description": "V1 approved"}, commercial_commitment_change=True,
+        )
+        # 10) Decision type mismatch (IMPROVEMENT work pointing to SERVICE_REVISION_APPROVAL decision).
+        mm_work_id, mm_dec_id = _uid(), _uid()
+        work_repository.create_work(
+            conn, tenant_id=t_a, work_id=mm_work_id, case_id=north["case"],
+            work_type="IMPROVEMENT", objective="Mismatched decision type",
+            completion_contract_version="improvement-v1", completion_conditions=[],
+            principal=ai_principal, status="RUNNING",
+        )
+        mm_payload = {
+            **ver_pending_case["decision"]["display_payload"],
+            "work_id": ref(t_a, mm_work_id),
+            "work_revision": 3,
+            "root_business_key": "improvement:pg-mismatch-1",
+        }
+        approval_repository.create_decision_request(
+            conn, tenant_id=t_a, decision_id=mm_dec_id, revision=1, work_id=mm_work_id,
+            decision_type="SERVICE_REVISION_APPROVAL",
+            options=[{"option_id": "approve", "description": "核准"}, {"option_id": "defer", "description": "暫不採用"}],
+            payload_hash=payload_hash(mm_payload), target_revision=1, expires_at=expiry,
+            requested_role="EMPLOYEE", display_payload=mm_payload,
+        )
+        work_repository.update_work_status(
+            conn, tenant_id=t_a, work_id=mm_work_id, expected_revision=1, new_status="WAITING_DECISION",
+            waiting_decision={"decision_ref": ref(t_a, mm_dec_id)},
+        )
+        # 11) Short-lived decision for expiry check.
         db_now = conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
         short_expiry = (db_now + timedelta(seconds=1.5)).isoformat()
         short_item = {**ota_item, "expires_at": short_expiry}
@@ -1546,15 +1642,27 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             content_diff={"description": "Flash"}, commercial_commitment_change=True,
         )
 
-    connector = make_mock_connector(t_a, north["account"], now_iso)
+    ota_connector = make_mock_connector(t_a, north["account"], now_iso)
+    direct_connector = make_mock_connector(t_a, direct_account, now_iso)
+    connectors_by_account = {
+        north["account"]: ota_connector,
+        direct_account: direct_connector,
+    }
     writes: list[tuple[str, str, str]] = []
-    orig_submit = connector.submit_publication
+    for conn_obj in connectors_by_account.values():
+        orig_submit = conn_obj.submit_publication
 
-    def _spy_submit(tenant, key, channel, *args, **kwargs):
-        writes.append((tenant, key, channel))
-        return orig_submit(tenant, key, channel, *args, **kwargs)
+        def _make_spy(orig):
+            def _spy_submit(tenant, key, channel, *args, **kwargs):
+                writes.append((tenant, key, channel))
+                return orig(tenant, key, channel, *args, **kwargs)
+            return _spy_submit
 
-    connector.submit_publication = _spy_submit  # type: ignore[method-assign]
+        conn_obj.submit_publication = _make_spy(orig_submit)  # type: ignore[method-assign]
+
+    def _resolve_connector(_tenant, task):
+        account = (task.get("request_snapshot") or {}).get("account")
+        return connectors_by_account.get(account, ota_connector)
 
     def _make_wb(actor_id: str) -> WorkbenchService:
         repo = PostgresWorkbenchRepository(lambda: repo_db.connect(app_database_url), actor_id=actor_id)
@@ -1568,12 +1676,23 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
 
             return _open()
 
-        return WorkbenchService(repository=repo, connector=connector, store_session=_store_session)
+        return WorkbenchService(
+            repository=repo, connector=ota_connector,
+            connector_resolver=_resolve_connector, store_session=_store_session,
+        )
 
     wb_mgr = _make_wb(manager_actor_id)
+    wb_mgr2 = _make_wb(manager_2_id)
+    wb_mgr3 = _make_wb(manager_3_id)
     wb_op = _make_wb(operator_actor_id)
     mgr_ctx = AuthenticatedContext(
         t_a, manager_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+    mgr2_ctx = AuthenticatedContext(
+        t_a, manager_2_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
+    )
+    mgr3_ctx = AuthenticatedContext(
+        t_a, manager_3_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
     )
     op_ctx = AuthenticatedContext(
         t_a, operator_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
@@ -1582,16 +1701,16 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         t_b, manager_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
     )
 
-    # Policy-authorized work dispatches once via real worker tick and completes on readback.
+    # Policy-authorized work (approved by manager_1) dispatches via OPERATOR and completes on readback.
     pw_id = policy_run["work"]["id"]
     p_child = next(t for t in policy_run["execution_tasks"] if t["kind"] == "ACTION")
-    after_dispatch = wb_mgr.run_worker_tick(t_a, pw_id, now_iso)
+    after_dispatch = wb_op.run_worker_tick(t_a, pw_id, now_iso)
     assert after_dispatch["status"] == "WAITING_EXTERNAL"
     assert writes == [(t_a, p_child["business_key"], "OTA")]
-    wb_mgr.run_worker_tick(t_a, pw_id, (now + timedelta(seconds=10)).isoformat())
+    wb_op.run_worker_tick(t_a, pw_id, (now + timedelta(seconds=10)).isoformat())
     assert len(writes) == 1
-    connector.advance_review(t_a, p_child["business_key"], "LIVE_VERIFIED")
-    done_policy = wb_mgr.run_worker_tick(t_a, pw_id, (now + timedelta(minutes=2)).isoformat())
+    ota_connector.advance_review(t_a, p_child["business_key"], "LIVE_VERIFIED")
+    done_policy = wb_op.run_worker_tick(t_a, pw_id, (now + timedelta(minutes=2)).isoformat())
     assert done_policy["status"] == "COMPLETED"
 
     with session.command(session.switch(t_a)) as ctx:
@@ -1624,7 +1743,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             t_a, aw_id, now_iso, a_dec["expires_at"], actor=manager_actor, binding=a_binding, context=other_store_ctx,
         )
 
-    # MANAGER reads, reissues nonce, approves -> RUNNING rev 3 + GROUP/ACTION, dispatches once, completes.
+    # MANAGER 1 reads, reissues nonce, approves; peer MANAGER 2 dispatches once and completes.
     detail = wb_mgr.get_work_status(t_a, aw_id, context=mgr_ctx)
     assert detail["can_review_improvement"] and detail["decision_card"]["decision_id"] == a_dec["id"]
     _, _, nonce = wb_mgr.request_decision_with_nonce(
@@ -1644,10 +1763,10 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         )
     a_tasks = wb_mgr._repo.list_tasks_for_work(t_a, aw_id)
     a_child = next(t for t in a_tasks if t["kind"] == "ACTION")
-    wb_mgr.run_worker_tick(t_a, aw_id, now_iso)
+    wb_mgr2.run_worker_tick(t_a, aw_id, now_iso)
     assert writes[-1] == (t_a, a_child["business_key"], "OTA") and len(writes) == 2
-    connector.advance_review(t_a, a_child["business_key"], "LIVE_VERIFIED")
-    done_approved = wb_mgr.run_worker_tick(t_a, aw_id, (now + timedelta(minutes=2)).isoformat())
+    ota_connector.advance_review(t_a, a_child["business_key"], "LIVE_VERIFIED")
+    done_approved = wb_mgr2.run_worker_tick(t_a, aw_id, (now + timedelta(minutes=2)).isoformat())
     assert done_approved["status"] == "COMPLETED"
     with session.command(session.switch(t_a)) as ctx:
         eff_app = InsightService().review_improvement_effect(
@@ -1656,6 +1775,44 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         )
         assert eff_app["execution"]["authorization_mode"] == "COMMERCIAL_DECISION"
         assert eff_app["causality"] == "not_established"
+
+    # Same-version two-channel (DIRECT + OTA, both access_revision=1): approve -> OPERATOR dispatches ->
+    # OTA DONE + DIRECT FAILED -> PARTIAL without borrowing evidence.
+    tcw_id, tc_dec = two_chan_case["work"]["id"], two_chan_case["decision"]
+    tc_binding = {
+        "decision_id": tc_dec["id"],
+        "if_match_revision": tc_dec["revision"],
+        "if_match_payload_hash": tc_dec["payload_hash"],
+    }
+    _, _, tc_nonce = wb_mgr.request_decision_with_nonce(
+        t_a, tcw_id, now_iso, tc_dec["expires_at"], actor=manager_actor, binding=tc_binding, context=mgr_ctx,
+    )
+    tc_running = wb_mgr.submit_decision(
+        t_a, tc_dec["id"], now_iso, "approve", tc_dec["revision"], tc_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=tc_nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+    assert tc_running["status"] == "RUNNING" and tc_running["revision"] == 3
+    tc_actions = {
+        t["request_snapshot"]["channel"]: t
+        for t in wb_mgr._repo.list_tasks_for_work(t_a, tcw_id) if t["kind"] == "ACTION"
+    }
+    assert set(tc_actions) == {"DIRECT", "OTA"}
+    wb_op.run_worker_tick(t_a, tcw_id, now_iso)
+    assert len(writes) == 4
+    assert {w[1] for w in writes[-2:]} == {tc_actions["DIRECT"]["business_key"], tc_actions["OTA"]["business_key"]}
+    ota_connector.advance_review(t_a, tc_actions["OTA"]["business_key"], "LIVE_VERIFIED")
+    direct_connector.advance_review(t_a, tc_actions["DIRECT"]["business_key"], "REJECTED")
+    tc_partial = wb_op.run_worker_tick(t_a, tcw_id, (now + timedelta(minutes=2)).isoformat())
+    assert tc_partial["status"] == "PARTIAL"
+    conds = {c["condition_id"]: c for c in tc_partial["completion_conditions"]}
+    assert conds[f"item:{ota_item['item_id']}"]["satisfied"] is True
+    assert conds[f"item:{ota_item['item_id']}"].get("evidence_ref")
+    assert conds[f"item:{direct_item['item_id']}"]["satisfied"] is False
+    assert "evidence_ref" not in conds[f"item:{direct_item['item_id']}"]
+    tc_status = wb_mgr.get_work_status(t_a, tcw_id, context=mgr_ctx)
+    assert tc_status["channels"] == {"DIRECT": "rejected", "OTA": "live"}
+    writes_before_guards = len(writes)
 
     # Defer path cancels with zero tasks and zero external writes.
     dw_id, d_dec = deferred_case["work"]["id"], deferred_case["decision"]
@@ -1674,7 +1831,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     )
     assert deferred_work["status"] == "CANCELLED"
     assert wb_mgr._repo.list_tasks_for_work(t_a, dw_id) == []
-    assert len(writes) == 2
+    assert len(writes) == writes_before_guards
 
     # General (unbatched) improvement is rejected by _review_digest on BOTH reissue and submit.
     gw_id, g_dec_row = general_case["work"]["id"], general_case["decision"]
@@ -1694,6 +1851,96 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             nonce_id=general_case["confirmation_nonce"], idempotency_key=_uid(), context=mgr_ctx,
         )
     assert wb_mgr._repo.list_tasks_for_work(t_a, gw_id) == []
+
+    # Decision type mismatch (IMPROVEMENT + SERVICE_REVISION_APPROVAL) rejected across read/reissue/submit/_review_digest.
+    assert "decision_card" not in wb_mgr.get_work_status(t_a, mm_work_id, context=mgr_ctx)
+    mm_binding = {"decision_id": mm_dec_id, "if_match_revision": 1, "if_match_payload_hash": payload_hash(mm_payload)}
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, mm_work_id, now_iso, expiry, actor=manager_actor, binding=mm_binding, context=mgr_ctx,
+        )
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.submit_decision(
+            t_a, mm_dec_id, now_iso, "approve", 1, payload_hash(mm_payload),
+            approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id="unused",
+            idempotency_key=_uid(), context=mgr_ctx,
+        )
+    with wb_mgr._repo.short_tx(t_a) as mm_conn:
+        with pytest.raises(AuthorizationStaleError):
+            wb_mgr._repo._review_digest(mm_conn, t_a, mm_work_id, 2, mm_dec_id, 1, manager_actor)
+    assert wb_mgr._repo.list_tasks_for_work(t_a, mm_work_id) == []
+
+    # Approve revoke_case by manager_2 and demote_case by manager_3, then revoke/demote them -> zero dispatch.
+    rw_id, r_dec = revoke_case["work"]["id"], revoke_case["decision"]
+    _, _, r_nonce = wb_mgr2.request_decision_with_nonce(
+        t_a, rw_id, now_iso, r_dec["expires_at"], actor=manager_2_actor,
+        binding={"decision_id": r_dec["id"], "if_match_revision": r_dec["revision"], "if_match_payload_hash": r_dec["payload_hash"]},
+        context=mgr2_ctx,
+    )
+    wb_mgr2.submit_decision(
+        t_a, r_dec["id"], now_iso, "approve", r_dec["revision"], r_dec["payload_hash"],
+        approved_by=manager_2_actor, verified_actor_ref="session:mgr2", nonce_id=r_nonce,
+        idempotency_key=_uid(), context=mgr2_ctx,
+    )
+    dmw_id, dm_dec = demote_case["work"]["id"], demote_case["decision"]
+    _, _, dm_nonce = wb_mgr3.request_decision_with_nonce(
+        t_a, dmw_id, now_iso, dm_dec["expires_at"], actor=manager_3_actor,
+        binding={"decision_id": dm_dec["id"], "if_match_revision": dm_dec["revision"], "if_match_payload_hash": dm_dec["payload_hash"]},
+        context=mgr3_ctx,
+    )
+    wb_mgr3.submit_decision(
+        t_a, dm_dec["id"], now_iso, "approve", dm_dec["revision"], dm_dec["payload_hash"],
+        approved_by=manager_3_actor, verified_actor_ref="session:mgr3", nonce_id=dm_nonce,
+        idempotency_key=_uid(), context=mgr3_ctx,
+    )
+    with session.command(session.switch(t_a)) as ctx:
+        change_member(ctx, manager_2_id)
+        change_member(ctx, manager_3_id, login=login, role="OPERATOR")
+    for blocked_wid in (rw_id, dmw_id):
+        for wb in (wb_mgr, wb_op):
+            with pytest.raises(AuthorizationError):
+                wb.run_worker_tick(t_a, blocked_wid, now_iso)
+    assert len(writes) == writes_before_guards
+
+    # Approve ver_approved_case while v1 is latest, then publish v2 -> reissue, submit, and dispatch ALL rejected.
+    vaw_id, va_dec = ver_approved_case["work"]["id"], ver_approved_case["decision"]
+    _, _, va_nonce = wb_mgr.request_decision_with_nonce(
+        t_a, vaw_id, now_iso, va_dec["expires_at"], actor=manager_actor,
+        binding={"decision_id": va_dec["id"], "if_match_revision": va_dec["revision"], "if_match_payload_hash": va_dec["payload_hash"]},
+        context=mgr_ctx,
+    )
+    wb_mgr.submit_decision(
+        t_a, va_dec["id"], now_iso, "approve", va_dec["revision"], va_dec["payload_hash"],
+        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=va_nonce,
+        idempotency_key=_uid(), context=mgr_ctx,
+    )
+    with session.command(session.switch(t_a)) as ctx:
+        v2_content = {"name": "Tea Tour", "description": "V2 updated"}
+        v2_approval_id, v2_approved_at = _approval(
+            ctx.conn, t_a, north["work"], ver_service_id, 2, v2_content, [("OTA", north["account"])],
+        )
+        publication_repository.create_service_version(
+            ctx.conn, tenant_id=t_a, service_version_id=ver_v2_id, service_id=ver_service_id,
+            version=2, base_version=1, content=v2_content, change_diff={"description": "V2 updated"},
+            content_hash=payload_hash(v2_content), approval_id=v2_approval_id, approved_at=v2_approved_at,
+        )
+    vpw_id, vp_dec = ver_pending_case["work"]["id"], ver_pending_case["decision"]
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.request_decision_with_nonce(
+            t_a, vpw_id, now_iso, vp_dec["expires_at"], actor=manager_actor,
+            binding={"decision_id": vp_dec["id"], "if_match_revision": vp_dec["revision"], "if_match_payload_hash": vp_dec["payload_hash"]},
+            context=mgr_ctx,
+        )
+    with pytest.raises(AuthorizationStaleError):
+        wb_mgr.submit_decision(
+            t_a, vp_dec["id"], now_iso, "approve", vp_dec["revision"], vp_dec["payload_hash"],
+            approved_by=manager_actor, verified_actor_ref="session:mgr",
+            nonce_id=ver_pending_case["confirmation_nonce"], idempotency_key=_uid(), context=mgr_ctx,
+        )
+    assert wb_mgr._repo.list_tasks_for_work(t_a, vpw_id) == []
+    with pytest.raises(AuthorizationError):
+        wb_mgr.run_worker_tick(t_a, vaw_id, now_iso)
+    assert len(writes) == writes_before_guards
 
     # Approve blocked_after_approve while channel access is still enabled; disable before dispatch.
     bw_id, b_dec = blocked_after_approve["work"]["id"], blocked_after_approve["decision"]
@@ -1730,7 +1977,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     assert wb_mgr._repo.list_tasks_for_work(t_a, sw_id) == []
     with pytest.raises(AuthorizationError):
         wb_mgr.run_worker_tick(t_a, bw_id, now_iso)
-    assert len(writes) == 2
+    assert len(writes) == writes_before_guards
 
     # Expired decision fails closed with zero tasks/writes.
     ew_id, e_dec = exp_case["work"]["id"], exp_case["decision"]

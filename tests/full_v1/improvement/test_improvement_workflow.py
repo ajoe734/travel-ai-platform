@@ -1533,11 +1533,11 @@ def test_launch_improvement_work_publication_batch_validation_and_group_binding(
     from services.insights import InsightError, InsightService
     from services.insights.workflow import launch_improvement_work
 
-    tenant, case_id, service_id, account_id, ai_id = (str(uuid4()) for _ in range(5))
+    tenant, case_id, service_id, version_id, account_id, direct_account_id, ai_id = (str(uuid4()) for _ in range(7))
     now, expiry = "2026-12-29T01:00:00+00:00", "2026-12-30T01:00:00+00:00"
     target = {"tenant_id": tenant, "id": service_id}
     item = {
-        "item_id": f"publish:{uuid4()}:1",
+        "item_id": f"publish:{version_id}:OTA:{account_id}:1",
         "operation": "publication.update",
         "purpose": "CONTENT_UPDATE",
         "channel": "OTA",
@@ -1629,6 +1629,20 @@ def test_launch_improvement_work_publication_batch_validation_and_group_binding(
         _call(manifest_items=[{k: v for k, v in item.items() if k != "channel"}])
     with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
         _call(manifest_items=[{k: v for k, v in item.items() if k != "account"}])
+    # Legacy 3-part item_id, mismatched channel/account, duplicate (channel, account), and overlong business key rejected.
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(manifest_items=[{**item, "item_id": f"publish:{version_id}:1"}])
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(manifest_items=[{**item, "item_id": f"publish:{version_id}:DIRECT:{account_id}:1"}])
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(manifest_items=[{**item, "item_id": f"publish:{version_id}:OTA:{direct_account_id}:1"}])
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(manifest_items=[
+            item,
+            {**item, "item_id": f"publish:{version_id}:OTA:{account_id}:2"},
+        ])
+    with pytest.raises(InsightError, match="IMPROVEMENT_MANIFEST_SCOPE_MISMATCH"):
+        _call(business_key="improvement:" + "x" * 120)
 
     # Single-item publication_batch=True still creates GROUP (EXECUTING) + ACTION (service-revision-publication-v1).
     out = _call()
@@ -1647,10 +1661,31 @@ def test_launch_improvement_work_publication_batch_validation_and_group_binding(
     assert child["postcondition"]["channel"] == "OTA"
     assert child["postcondition"]["item_id"] == item["item_id"]
 
+    # Multi-channel same-version (DIRECT + OTA, both access_revision=1) succeeds with distinct item_ids.
+    direct_item = {
+        "item_id": f"publish:{version_id}:DIRECT:{direct_account_id}:1",
+        "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE",
+        "channel": "DIRECT",
+        "account": direct_account_id,
+        "resource_ref": target,
+        "resource_revision": 1,
+        "expires_at": expiry,
+    }
+    captured["prior"], captured["tasks"], captured["bound"] = None, [], True
+    multi_out = _call(business_key="improvement:pb-multi", manifest_items=[direct_item, item])
+    assert multi_out["mode"] == "POLICY_AUTHORIZED"
+    assert [c["condition_id"] for c in multi_out["work"]["completion_conditions"]] == [
+        f"item:{direct_item['item_id']}", f"item:{item['item_id']}",
+    ]
+    _, m_direct, m_ota = captured["tasks"]
+    assert m_direct["business_key"] == f"improvement:pb-multi:{direct_item['item_id']}"
+    assert m_ota["business_key"] == f"improvement:pb-multi:{item['item_id']}"
+
     # Same business_key with different publication_batch flag conflicts.
     captured["prior"] = {"request_hash": captured["hash"], "response_snapshot": captured["snapshot"], "resource_ref": {}}
     with pytest.raises(InsightError, match="IMPROVEMENT_IDEMPOTENCY_CONFLICT"):
-        _call(publication_batch=False)
+        _call(business_key="improvement:pb-multi", manifest_items=[direct_item, item], publication_batch=False)
 
     # Missing authority_context UPDATE row fails closed.
     captured["prior"], captured["tasks"], captured["bound"] = None, [], False
