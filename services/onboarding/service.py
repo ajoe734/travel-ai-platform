@@ -5,6 +5,7 @@ from datetime import datetime
 
 from psycopg.types.json import Jsonb
 
+from connectors.ragflow import SUPPORTED_CHANNELS
 from connectors.types import SupportLevel
 from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository
@@ -944,6 +945,21 @@ _WITHDRAW_ACTIONS = frozenset({"SOURCE_WITHDRAW", "WITHDRAW_SOURCE"})
 _DOCUMENT_ACTIONS = _REPLAY_ACTIONS | _WITHDRAW_ACTIONS | {"RECONCILE_SOURCE"}
 
 
+def _refresh_targets(ctx, channel):
+    if channel not in SUPPORTED_CHANNELS:
+        return []
+    # 同一題庫可能有多份文件。讀取一個代表版本即可重算整個檢索範圍。
+    return ctx.conn.execute(
+        """SELECT DISTINCT ON (service_id, language, purpose, visibility) source_id, revision
+           FROM ragflow_document_sync
+           WHERE tenant_id = %s AND channel = %s
+             AND (index_state IN ('INDEXED', 'WITHDRAW_PENDING', 'DELETED') OR revoked_at IS NOT NULL)
+           ORDER BY service_id, language, purpose, visibility,
+                    (index_state = 'INDEXED') DESC, revision DESC, source_id""",
+        (ctx.tenant, channel),
+    ).fetchall()
+
+
 class Onboarding:
     def __init__(self, connectors, authority=None, *, vertical_drafter=None, source_resolver=None,
                  question_bank=None, ingestion_connector_for=None):
@@ -981,16 +997,7 @@ class Onboarding:
             result = self._change(ctx, channel, expected_revision, action, args, vertical_key, run_id)
             if action not in _REFRESH_ACTIONS:
                 return result
-            # 同一題庫可能有多份文件。讀取一個代表版本即可重算整個檢索範圍。
-            targets = ctx.conn.execute(
-                """SELECT DISTINCT ON (service_id, language, purpose, visibility) source_id, revision
-                   FROM ragflow_document_sync
-                   WHERE tenant_id = %s AND channel = %s
-                     AND (index_state IN ('INDEXED', 'WITHDRAW_PENDING', 'DELETED') OR revoked_at IS NOT NULL)
-                   ORDER BY service_id, language, purpose, visibility,
-                            (index_state = 'INDEXED') DESC, revision DESC, source_id""",
-                (ctx.tenant, channel),
-            ).fetchall()
+            targets = _refresh_targets(ctx, channel)
         sync._assert_session_connection_idle(session)
         refreshes = [
             dispatcher.replay_document_index_change(
@@ -1089,6 +1096,9 @@ class Onboarding:
             from .question_bank import validate_options
 
             validate_options(services, bank_vertical, run_id)
+        # 即使請求未明列 sources，既有的同渠道索引或撤回仍須通知。
+        if action in _REFRESH_ACTIONS and self.question_bank is None and _refresh_targets(ctx, channel):
+            raise AuthorizationError("CAPABILITY_UNAVAILABLE", "此渠道已有來源版本，須先組裝受管題庫")
         detail = {}
         if starting:
             unknown = [s for s in services if s not in BUILTIN_VERTICALS]

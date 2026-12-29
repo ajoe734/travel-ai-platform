@@ -153,3 +153,15 @@ def test_wrong_channel_stale_revision_and_request_overrides_never_resolve_connec
         for option in ("vertical_key", "run_id", "ingestion_connector", "withdraw_governance", "on_index_change"):
             assert post(app, action, **store.target, **args, **{option: False})[0] == 400
     assert not store.resolved and not store.reads and not store.engine.calls and not events(store)
+
+
+def test_start_without_supplied_sources_cannot_skip_existing_index(monkeypatch):
+    store = Merchant()
+    app = application(monkeypatch, store, Onboarding({}))
+    # 模擬配置前已完成的索引，START 的 args 沒帶 sources。
+    assert store.index(store.source)["index_state"] == "INDEXED"
+    status, error = post(app, "START", 0, services=["lodging"], work=["faq"])
+    assert (status, error.get("code")) == (422, "CAPABILITY_UNAVAILABLE")
+    assert not store.db.revisions and not events(store)
+    # 另一個沒有索引的渠道仍可執行普通導入。
+    assert post(app, "START", 0, "WEB", services=["lodging"], work=["faq"])[0] == 200

@@ -80,6 +80,8 @@ class _InMemoryConn:
 
     def execute(self, sql: str, params=()):
         normalized = " ".join(sql.split())
+        if "SELECT DISTINCT ON (service_id, language, purpose, visibility)" in normalized:
+            return _FakeResult(rows=[])  # 這組導入案例沒有已索引文件。
         if "SELECT revision,snapshot FROM onboarding_revision" in normalized:
             tenant, channel = params
             matches = [r for r in self.revisions if r[0] == tenant and r[1] == channel]

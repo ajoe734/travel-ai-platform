@@ -61,3 +61,72 @@ Python 3.12.3 使用 `/tmp/fv1dataenv/bin/python -m pytest -q tests/full_v1/onbo
 在 918467b 執行 `python -m pytest -q tests/full_v1/onboarding tests/db/full_v1_onboarding -rs --disable-warnings`，22 通過、7 因 VM 未設定 PG 連線跳過。執行 `python -m pytest tests --ignore=tests/db -q --disable-warnings`，627 通過、307 警告。兩者與 `python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py` 均退出 0。001–004、031、048、059 既有案例沿用前表。未驗瀏覽器、真實供應商或部署。
 
 918467b 的 [PR PostgreSQL job](https://github.com/ajoe734/travel-ai-platform/actions/runs/50072757875/job/154372335989) 執行 `pytest tests/db -v`，退出 0，163 通過、9 警告。逐項核對導入 7 例均為 PASSED，含上述 3 組 grant 與 1 組跨交易問題。另一次 [分支 push 驗證](https://github.com/ajoe734/travel-ai-platform/actions/runs/50072744480) 也通過，分支 DB 136 項與 PR 合併測試的 163 項分開計算。
+
+## 受管導入與自動題庫通知
+
+2026-12-30 修訂，任務 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-3`。基線為
+`dev@c34c9741`、[受管應用組裝](../application/README.md)及[既有題庫契約](../source_context/question-bank.md)。
+沿用導入版本、來源同步紀錄與 `scope_event`，沒有新增資料表或變更正式驗收門檻。
+
+部署端將 `Onboarding(connectors, question_bank=bank, ingestion_connector_for=resolve)` 交給
+`create_application(..., onboarding=...)`。導入服務自行建立不可變的
+`SourceIngestionDispatcher`，由現有 `StoreServices` 在組裝及每次命令核對協作器身分。
+`OnboardingQuestionBank` 接受核准原文讀取器、獨立的出題與盲標，以及依
+`(session, scope, bank_scope)` 建立的 `retrieval_factory` 或 `observe_factory`，兩者擇一。
+原文讀取器依租戶、來源、版本、外部版號、位置與雜湊取核准快照，回傳 `SourceText`。
+題庫再次核對租戶、來源、版本及雜湊。多業態依已登記的來源歸屬或受管
+`vertical_resolver` 選取，解析器只能讀當次交易內的設定。即時及交易欄位不作文件題目。
+
+`POST /v1/onboarding/commands` 沿用 `channel`、`expected_revision`、`action`、`args`。
+每次驗證主管、選店範圍與版本。受管操作另需有效登入，合成帳號即使在開發工廠掛入同一服務也沒有寫入權。
+
+| 命令 | 受管行為 | 回傳及重送 |
+| --- | --- | --- |
+| `START`、`SOURCE`、`CONFIRM_VERTICAL`、`SYNC_VERTICAL` | 沿用原導入命令。交易內按本據點與渠道選取已索引或已撤回的版本，依服務、語言、用途與可見性各取一份 | 提交後於閒置連線重讀各題庫範圍，回傳 `question_bank_refresh`。尚未索引的文件由後續對帳通知 |
+| `RECONCILE_SOURCE` | `args` 只收 `source_id`、正整數 `revision`。依同店同渠道紀錄查核後，才向 `resolve(tenant, source_id, revision)` 取得連接器 | `source.index_state` 與 `source.index_change` 分列。只有確認 `INDEXED` 才通知 |
+| `WITHDRAW_SOURCE` 或 `SOURCE_WITHDRAW` | 同上，另須 `reason`。從同步紀錄讀取治理用途，先阻擋檢索 | 即使遠端刪除仍在 `WITHDRAW_PENDING` 也通知。重送已撤回的版本只重播通知，遠端清理沿用既有查核流程 |
+| `REPLAY_SOURCE` 或 `SOURCE_REPLAY` | 只收 `source_id`、`revision`。重查本店已提交狀態，不送引擎寫入 | 未達條件回 `NOT_ELIGIBLE`。已完成回 `UNCHANGED`，缺測時只補未完成題目。上述三種文件操作均不增加導入版本 |
+
+索引先於導入完成時，受管派送器回 `ONBOARDING_NOT_STARTED` 與 `retryable=true`。
+之後 `START` 會補送。通知失敗保留來源已提交的結果，`index_change_error` 只列例外型別。
+重播使用同一來源與版本，既有題庫先凍結再量測。外部快照、模型與檢索都在交易外進行。
+連接器、協作器、`vertical_key`、`run_id` 均不可由 HTTP 指定。內部導入命令在寫入任何
+導入或業態版本前檢查指定業態及非空識別，若傳入識別產生器，於提交後呼叫並在題庫寫入前驗證回傳值。
+
+未配置受管元件時，需要派送的命令回 `422 CAPABILITY_UNAVAILABLE`。沿用既有
+`RESUME` 和無來源的普通導入功能。隔離量測使用預先固定的合成題目，在三處同步呼叫明示
+`require_index_change=False` 且不傳通知函式。自動題庫沿用 `auto_generated`，不得標為
+`human_labeled` 或登錄為 `ragflow_measurements`。
+
+### 退修與驗收證據
+
+[原 PR #549](https://github.com/ajoe734/travel-ai-platform/pull/549) 的 Codex2 三輪 F1
+依次指出 `a592d9fa` 只有選用轉接、`762c1a50` 依賴測試設定的全域回呼、
+`bbe7b8f2` 的派送器沒有實際呼叫端。這三版都可能完成索引卻未產生題庫事件。
+[規劃決議 #558](https://github.com/ajoe734/travel-ai-platform/pull/558) 後，
+[#572](https://github.com/ajoe734/travel-ai-platform/pull/572) 已將導入命令移到
+`create_application → StoreServices.onboard`。本次從此入口補接 `change_with_question_bank`。
+`__main__.py` 是隔離開發工廠，仍沿用同一應用與合成登入限制。
+
+沿用原作者 ajoe734 的有效增量，保留原分支及審查紀錄。
+`bbe7b8f2`（Antigravity）提供業態映射與受管派送設計。
+`29789c7a`／`1d4197fa`（Codex）的量測隔離、`8b83bf33`／`e2366e24` 的共用業態解析及
+`d9fc493e` 的寫入前驗證納入本次範圍。`dadb40bf` 的合成登入限制已在現有應用，
+依 `1fb576b5` 不重建無呼叫端的轉接方法。
+
+| Finding／驗收 | 依據與修正位置 | 重現及修正結果 | 證據與限制 |
+| --- | --- | --- | --- |
+| F1．導入、索引完成、撤回及重送漏通知 | `services/onboarding/service.py` 的受管命令、`services/onboarding/question_bank.py`、`ragflow_sync.py` 的派送器 | `2bcee6b6` 保留基線實作，前三種漏通知及重複對帳共 4 例缺少凍結與量測事件。接線後同四種事件斷言通過 | [HTTP 回歸](../../../tests/full_v1/application/test_onboarding_question_bank_wiring.py) 經正式應用、同步與題庫，替換登入、SQL、模型及引擎傳輸 |
+| 未配置、越權及交易內通知 | `StoreServices.onboard`、`Onboarding._dispatch_document`、`_validate_index_change_hook` | 缺受管元件在外部操作前拒絕。`94cf3bf8` 新對帳命令曾回 400，收緊錯誤契約後測試退出 1，`8362a678` 回 422 | 上述 HTTP 測試與 [同步回歸](../../../tests/full_v1/source_context/test_ragflow_sync_unit.py) 核對角色、渠道、版本、零外送、IDLE 及通知失敗不改寫結果 |
+| 跨租戶與重送 | `StoreSession.command`、`replay_document_index_change`、既有 `index_change_hook` | 模擬檢索失敗後只重測缺件，重送不再出題、量測或刪除 | [隔離 PG16](../../../tests/db/full_v1_onboarding/test_question_bank_onboarding.py) 用正式安裝檔、app_role、兩店與 RLS 核對讀寫、外送及撤回。待 hosted 實跑 |
+| 業態及量測識別 | `Onboarding._change`、`validate_options` | 載入 `c34c9741` 的 `service.py` 執行 `START`，空白 run_id 及異業態各寫入一筆業態和導入版本，零寫入斷言退出 1。修正後無寫入 | [整合回歸](../../../tests/full_v1/onboarding/test_question_bank_integration.py) 涵蓋新舊版本、已索引與待索引和合法的提交後識別產生器 |
+| 正式量測排除自動題庫 | `Travel.ingest`、`withdraw` 與 `reconcile_index` | `2bcee6b6` 三路均缺明示退出，修正後三路皆不帶回呼 | [量測回歸](../../../tests/test_ragflow_live_measurement.py) 只測命令及參數，未啟動引擎或付費模型 |
+| 檔案界線與同版審查 | 比對 [#601](https://github.com/ajoe734/travel-ai-platform/pull/601) 的 `e7543e20` 與本卡差異 | 變更路徑交集為空。下列項目仍由原卡處理 | 最終分支、候選 SHA、PR 與快速檢查記在本卡交接。Claude2 獨審及核准後的同版完整 CI 由派工器記錄 |
+
+修前在 `2bcee6b6` 執行下列命令，7 項失敗，退出 1。修正版透過受管命令觸發同一組事件，
+不再由測試手動選擇通知函式。Python 3.12.3、pytest 8.3.4，未修改活躍工作樹的基線。
+
+```bash
+python3 -m pytest -q tests/full_v1/application/test_onboarding_question_bank_wiring.py tests/test_ragflow_live_measurement.py \
+  -k 'managed_source_notification or sync_record_and_index_reconcile_read_committed_state or ingest_polling_explicitly_excludes or withdraw_and_retry_use_the_official' --tb=short
+```
