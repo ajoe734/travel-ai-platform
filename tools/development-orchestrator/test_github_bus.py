@@ -2095,6 +2095,24 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         self.assertEqual(wb["checked_files_count"], 1)
         self.assertEqual(logged[-1]["type"], "candidate_auto_merge_requested")
 
+    def test_browser_api_dependencies_require_both_workbench_jobs(self) -> None:
+        for path in ("docs/architecture/oss-inventory/environment.lock",
+                     "tests/db/full_v1_execution/_helpers.py",
+                     "tests/full_v1/application/test_thread_capture.py"):
+            for name, kwargs in (
+                ("missing", {"include_wb": False}),
+                ("client_only", {"include_wb": True, "wb_jobs": ("workbench-browser",)}),
+                ("api_only", {"include_wb": True, "wb_jobs": ("workbench-api-browser",)}),
+            ):
+                with self.subTest(path=path, case=name):
+                    changed, run_gh, _ = self._try_auto_merge(self._full_obs(changed_files=[path], **kwargs))
+                    self.assertFalse(changed)
+                    run_gh.assert_not_called()
+            with self.subTest(path=path, case="complete"):
+                changed, run_gh, _ = self._try_auto_merge(self._full_obs(changed_files=[path], include_wb=True))
+                self.assertTrue(changed)
+                run_gh.assert_called_once()
+
     def test_renamed_file_from_workbench_path_requires_workbench_browser(self) -> None:
         obs = self._full_obs(include_wb=False)
         obs["changedFiles"] = 1
