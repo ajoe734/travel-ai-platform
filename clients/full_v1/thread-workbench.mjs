@@ -242,7 +242,8 @@ function workNotifications(route) {
 }
 
 // 跨登入只剩查核識別時，即使查不到也沒有可重送的接手原因。
-function renderWorkCheck({ route, data }, pending, check) {
+function renderWorkCheck({ route, data, phase, workCheck, canRetry }, pending) {
+  const check = phase === 'ERROR' ? 'FAILED' : workCheck;
   const reason = pending.action === 'take-over' && pending.body.reason;
   const notice = {
     NOT_FOUND: '尚未查到這次併入 Work 的紀錄。請求可能沒有送達，也可能還在處理中。',
@@ -252,7 +253,7 @@ function renderWorkCheck({ route, data }, pending, check) {
   <h2 id="${route.leaseThreadId ? 'home-heading' : 'work-heading'}" tabindex="-1">Work 操作查核中</h2>
   <div class="notice" role="alert">${notice}<button data-act="recheck" id="recheck-btn">重新查核</button></div>
   ${reason ? `<p>接手原因：${esc(reason)}</p>` : ''}
-  ${check === 'NOT_FOUND' && reason ? `
+  ${canRetry ? `
   <p class="muted">再次送出會使用同一份租約與原因，已經生效時伺服器會拒絕，不會併入兩次。</p>
   <button data-act="resend-take-over" id="resend-take-over-btn">再次送出併入 Work</button>` : ''}
   ${data?.work_id === route.id ? workNotifications(route) : ''}
@@ -1116,8 +1117,6 @@ export function mount(doc, fetchSession) {
   const transferReceipts = new Map();
   // 結果不明的轉接最近一次查核：{ key, outcome }。鍵與內容仍以 Interaction 的 #pending 為準。
   let transferCheck;
-  // 只讓最近一次讀取的同一操作顯示查核結果及再次送出按鈕。
-  let workCheck;
   // 決定畫面的說明與查核只屬於原登入、店家和決定。
   let decisionNotice;
 
@@ -1172,7 +1171,7 @@ export function mount(doc, fetchSession) {
     if (['SIGNED_OUT', 'DENIED', 'EXPIRED'].includes(state.phase)) {
       returnTrigger = undefined;
       transferReceipts.clear(); transferCheck = undefined; decisionNotice = undefined;
-      leases.clear(); workCheck = undefined;
+      leases.clear();
     } else if (state.context && !state.context.capabilities.includes('workbench:write')) {
       // 切回時可能只剩讀權。保留查核原事件的識別，不能在日後恢復寫權時自動送出舊摘要。
       for (const [key, lease] of leases) {
@@ -1199,9 +1198,8 @@ export function mount(doc, fetchSession) {
     else if (state.phase === 'LOADING') root.innerHTML = state.switching ?
       '<p id="home-heading" tabindex="-1" role="status">店家切換中…</p><button data-act="logout" id="logout-btn">登出</button>' :
       '<p id="home-heading" tabindex="-1" role="status">讀取中…</p><button data-act="logout" id="logout-btn">登出</button>';
-    else if (isWorkLease(pendingWork) && state.context.capabilities.includes('workbench:write')) {
-      const outcome = workCheck?.token === state.token && workCheck.key === pendingWork.key ? workCheck.outcome : undefined;
-      root.innerHTML = renderWorkCheck(state, pendingWork, outcome);
+    else if (isWorkLease(pendingWork?.action) && state.context.capabilities.includes('workbench:write')) {
+      root.innerHTML = renderWorkCheck(state, pendingWork);
     }
     else if (state.phase === 'ERROR') root.innerHTML = renderError(state);
     else if (state.route?.group === 'home' && state.route.draftId === PROPOSAL_DRAFT) {
@@ -1370,33 +1368,6 @@ export function mount(doc, fetchSession) {
     return header.ownership.state === target && header.ownership.owner_epoch === continuation.fromEpoch + 1;
   }
 
-  // Work 狀態沒有原租約的結果。接手查本人原事件，交還則須看到同一 Thread、Case、Work
-  // 在交還後又推進一個 epoch。RESUME 已將 handoff_attempt 清空，不能改拿現值查原接手。
-  async function workLeaseOutcome(workId, { action, body }) {
-    const { context, token } = ui.state;
-    const { case_id, expected_lease } = body;
-    const { thread_id, attempt_id, owner_epoch } = expected_lease ?? {};
-    if (!text(thread_id) || !text(case_id) || !Number.isSafeInteger(owner_epoch) ||
-        !context.capabilities.includes('workbench:write')) return 'FAILED';
-    const thread = { group: 'thread', id: thread_id };
-    try {
-      if (action === 'take-over' && text(attempt_id)) {
-        const result = await api.command(context, thread, { action: 'takeover-evidence',
-          body: { case_id, work_id: workId, attempt_id, owner_epoch } });
-        return result.verified === true ? 'VERIFIED' : result.verified === false ? 'NOT_FOUND' : 'FAILED';
-      }
-      if (action === 'return-to-ai') {
-        const { data } = await api.read(context, thread);
-        const { ownership, active_case, active_work } = data.header;
-        return ownership?.state === 'AI_ACTIVE' && ownership.owner_epoch === owner_epoch + 1 &&
-          active_case?.id === case_id && active_work?.id === workId ? 'VERIFIED' : 'UNKNOWN';
-      }
-    } catch (error) {
-      if (ui.state.token === token) ui.invalidateOn(error);
-    }
-    return 'FAILED';
-  }
-
   // 只有從 Thread 暫時切來的續辦才自動返回。清單、搜尋、通知開啟的詳情留在原工作。
   function finishWork(route) {
     return route.leaseThreadId ? ui.back() : ui.refresh();
@@ -1410,7 +1381,7 @@ export function mount(doc, fetchSession) {
     const state = ui.state;
     if (state.token !== token || !state.context?.capabilities.includes('workbench:write')) return;
     const pending = ui.pendingWork();
-    if (!isWorkLease(pending)) {
+    if (!isWorkLease(pending?.action)) {
       // 原工作讀取失敗而尚未送出，或伺服器明確拒絕。回到原對話，重新核對能否續辦。
       if (route.leaseThreadId && state.phase === 'READY' && !pending) {
         await ui.back();
@@ -1418,13 +1389,8 @@ export function mount(doc, fetchSession) {
       }
       return;
     }
-    const outcome = state.data?.work_id === route.id && (!state.data.case_id || state.data.case_id === pending.body.case_id)
-      ? await workLeaseOutcome(route.id, pending) : 'FAILED';
-    if (ui.state.token !== token || ui.pendingWork()?.key !== pending.key) return;
-    workCheck = { token, key: pending.key, outcome };
-    if (outcome !== 'VERIFIED') return;
-    ui.forget(route, pending.key);
-    await finishWork(route);
+    if (state.data?.work_id !== route.id || (state.data.case_id && state.data.case_id !== pending.body.case_id)) return;
+    if (await ui.checkWorkLease(token) === 'VERIFIED' && ui.state.token === token) await finishWork(route);
   }
 
   // RETURN 一旦成立就不能再以原 HUMAN_ACTIVE 租約併入 Work。先核對同一筆接手，
@@ -1434,24 +1400,15 @@ export function mount(doc, fetchSession) {
     const { active_work, active_case, ownership } = data.header;
     const work = { group: 'work', id: active_work.id };
     const expected = pending.body.expected_lease;
-    let outcome;
     if (act === 'release' && pending.action === 'take-over' && pending.unknown &&
         expected?.thread_id === route.id && pending.body.case_id === active_case?.id &&
         expected.attempt_id === ownership.handoff_attempt?.id && expected.owner_epoch === ownership.owner_epoch) {
-      outcome = await workLeaseOutcome(work.id, pending);
-      if (ui.state.token !== token || ui.pendingWork()?.key !== pending.key) return false;
-      if (outcome === 'VERIFIED') {
-        ui.forget(work, pending.key);
-        return true;
-      }
+      const outcome = await ui.checkWorkLease(token);
+      if (ui.state.token !== token) return false;
+      if (outcome === 'VERIFIED') return true;
     }
-    const opening = ui.open({ ...work, leaseThreadId: route.id },
+    await ui.open({ ...work, leaseThreadId: route.id },
       { entry: 'home-heading', trigger: act + '-btn', fallback: 'thread-heading' });
-    const opened = ui.state.token;
-    await opening;
-    if (outcome && ui.state.token === opened && ui.state.pending?.key === pending.key) {
-      workCheck = { token: opened, key: pending.key, outcome };
-    }
     return false;
   }
 
@@ -1479,7 +1436,7 @@ export function mount(doc, fetchSession) {
     if (result.phase === 'RECEIVED' && result.token === sent.token + 1) return finishWork(route);
     // 明確拒絕也可能是先前同一租約已經成立。查不到則保留衝突，不能當作失聯重送。
     if (result.token !== sent.token || result.phase !== 'ERROR' || action !== 'take-over') return;
-    const outcome = await workLeaseOutcome(route.id, sent.pending);
+    const outcome = await ui.checkWorkLease(result.token, sent.pending);
     if (ui.state.token === result.token && outcome === 'VERIFIED') await finishWork(route);
   }
 
@@ -1922,9 +1879,8 @@ export function mount(doc, fetchSession) {
     }
     // 只有本人剛查到 verified:false，且原文仍在，才能主動用原鍵、同一租約再送。
     if (act === 'resend-take-over') {
-      const { pending, token, route } = ui.state;
-      if (route?.group !== 'work' || pending?.action !== 'take-over' || !text(pending.body.reason) ||
-          workCheck?.token !== token || workCheck.key !== pending.key || workCheck.outcome !== 'NOT_FOUND') return;
+      const { pending, token, route, canRetry } = ui.state;
+      if (route?.group !== 'work' || pending?.action !== 'take-over' || !canRetry) return;
       return guarded(async () => {
         const request = ui.resend(token);
         const sent = ui.state.token;

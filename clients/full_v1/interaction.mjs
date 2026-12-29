@@ -1,7 +1,7 @@
 import { canMarkNotification, check, groups, object, scheduleCommands, text, validate } from './forms.mjs';
 
 const copy = structuredClone;
-export const isWorkLease = pending => ['take-over', 'return-to-ai'].includes(pending?.action);
+export const isWorkLease = action => ['take-over', 'return-to-ai'].includes(action);
 const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
 const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
@@ -229,7 +229,7 @@ export class Interaction {
         'mark-read': ['notification_id', 'if_match_version'], snooze: ['notification_id', 'if_match_version'] };
       const retained = Object.fromEntries((fields[action] ?? []).filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
       // Work ID 已在 resource。租約也逐欄取值，不能保留 reason、ai_proposal 或額外的巢狀內容。
-      if (isWorkLease({ action }) && object(body.expected_lease)) {
+      if (isWorkLease(action) && object(body.expected_lease)) {
         const { thread_id, attempt_id, owner_epoch } = body.expected_lease;
         retained.case_id = body.case_id;
         retained.expected_lease = { thread_id, attempt_id, owner_epoch };
@@ -369,10 +369,60 @@ export class Interaction {
   }
 
   // Work 詳情及目前 Thread 的活動 Work 共用原請求。只在已驗證的資源範圍內查找。
-  pendingWork() {
+  #workId() {
     const { route, data } = this.#state;
-    const id = route?.group === 'work' ? route.id : route?.group === 'thread' ? data?.header?.active_work?.id : undefined;
+    if (route?.group === 'work') return route.id;
+    if (route?.group === 'thread') return data?.header?.active_work?.id;
+  }
+
+  pendingWork() {
+    const id = this.#workId();
     if (id) return copy(this.#pending.get(this.resourceKey({ group: 'work', id })));
+  }
+
+  // 工作狀態無法證明原租約的結果。送出被明確拒絕時也可查本人原事件，但不得開放重送。
+  async checkWorkLease(token, rejected) {
+    const id = this.#workId();
+    if (!id || token !== this.#serial) return;
+    const { api, context } = this.#session;
+    const resource = this.resourceKey({ group: 'work', id });
+    const pending = this.#pending.get(resource);
+    const { route, phase, data } = this.#state;
+    const conflict = !pending && route.group === 'work' && phase === 'ERROR' && rejected?.action === 'take-over';
+    if ((!pending?.unknown && !conflict) || !context.capabilities.includes('workbench:write')) return;
+    const { action, body } = pending ?? rejected;
+    const { case_id, expected_lease } = body;
+    const { thread_id, attempt_id, owner_epoch } = expected_lease ?? {};
+    if (!isWorkLease(action) || !text(thread_id) || !text(case_id) || !Number.isSafeInteger(owner_epoch)) return;
+    const thread = { group: 'thread', id: thread_id };
+    let outcome = 'FAILED';
+    try {
+      if (action === 'take-over' && text(attempt_id)) {
+        const result = await api.command(context, thread, { action: 'takeover-evidence',
+          body: { case_id, work_id: id, attempt_id, owner_epoch } });
+        if (result.verified === true) outcome = 'VERIFIED';
+        else if (result.verified === false) outcome = 'NOT_FOUND';
+      } else if (action === 'return-to-ai') {
+        const { data: timeline } = await api.read(context, thread);
+        const { ownership, active_case, active_work } = timeline.header;
+        // RESUME 會清空 handoff_attempt，若投影仍有識別，則不得指向另一份租約。
+        const same = ref => ref?.tenant_id === context.tenant_id;
+        const attempt = ownership?.handoff_attempt;
+        outcome = ownership?.state === 'AI_ACTIVE' && ownership.owner_epoch === owner_epoch + 1 &&
+          (!attempt || attempt.id === attempt_id) && same(active_case) && active_case.id === case_id &&
+          same(active_work) && active_work.id === id ? 'VERIFIED' : 'UNKNOWN';
+      }
+    } catch (error) {
+      if (token === this.#serial && this.invalidateOn(error)) return;
+    }
+    if (token !== this.#serial || this.#pending.get(resource) !== pending) return;
+    if (outcome === 'VERIFIED') {
+      if (pending) this.forget({ group: 'work', id }, pending.key);
+    } else if (route.group === 'work' && pending && data?.work_id === id) {
+      this.#state.workCheck = outcome;
+      this.#state.canRetry = outcome === 'NOT_FOUND' && text(body.reason);
+    }
+    return outcome;
   }
 
   // 只釋放已由原事件或原 Thread 核實的那一筆，不得清掉同資源較晚送出的操作。
@@ -393,7 +443,7 @@ export class Interaction {
       this.#session.context.capabilities.includes('workbench:write');
     check(token === this.#serial && data && pending?.unknown &&
       this.#pending.get(this.resourceKey()) === pending &&
-      (pending.action === 'transfer' || takeover || (canRetry && notification)), 'STALE_FORM');
+      (pending.action === 'transfer' || (canRetry && (takeover || notification))), 'STALE_FORM');
     const { api, context } = this.#session;
     const { action, key, body } = pending;
     const resource = this.resourceKey();
@@ -426,7 +476,7 @@ export class Interaction {
 
   async #load(route, focus) {
     // 離開送出中的續辦頁，即使沒有切店也要以原鍵查核。晚到回應不能清除新頁的待查操作。
-    if (this.#state.phase === 'SUBMITTING' && this.#state.route.group === 'work' && isWorkLease(this.#state.pending)) {
+    if (this.#state.phase === 'SUBMITTING' && this.#state.route.group === 'work' && isWorkLease(this.#state.pending?.action)) {
       const resource = this.resourceKey();
       const pending = this.#pending.get(resource);
       if (pending) this.#pending.set(resource, { ...pending, unknown: true });
@@ -459,7 +509,7 @@ export class Interaction {
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
         // 工作狀態本身不證明租約續辦成立。只由工作台按原識別查核，再解除該鍵。
-        if (route.group === 'work' && isWorkLease(pending)) {
+        if (route.group === 'work' && isWorkLease(pending.action)) {
           this.#state.actions = [];
           this.#state.pending = pending;
           return;
