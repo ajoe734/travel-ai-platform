@@ -141,8 +141,11 @@
   - `POST /v1/traveler/verify`：未連結旅客於取得 `traveler:contact:verify` 能力時可送出 `{challenge_id, code}`（不含 NUL 字元），
     經 `services.conversations.identity_link.identity_challenge_state` 重驗挑戰主體、時限與結果；
     OTP 驗證成功時須在同一交易內以既有 `append_verified_identity`／`thread_scope.issue_grant`（或受管目錄）建立連結與授權，
-    並於回應前由 `verified_binding` 與 `PostgresIdentityLinkReader` 無條件讀回確認目前有效、未撤銷且屬本人同案同挑戰，否則回 `FAILED`／`MISMATCH` 且不回傳 `work_id`。
-    前端須依重新取得之 `/v1/context` 是否具備 `traveler:work:read` 才宣告驗證完成。未組裝 verifier 時回 `422 CAPABILITY_UNAVAILABLE`。
+    並於回應前由 `verified_binding` 與 `PostgresIdentityLinkReader` 無條件讀回確認目前有效、未撤銷且屬本人同案同挑戰，否則先回滾整個交易（不提交任何 `identity_link`／`session_grant`）再回 `FAILED`／`MISMATCH`／`EXPIRED` 且不回傳 `work_id`。
+    若 `verifier` 自行回覆 `FAILED`／`EXPIRED`／`MISMATCH`（如錯碼），則正常提交以保留錯碼次數／鎖定狀態（`verifier` 不得於非 `VERIFIED` 狀態寫入連結或授權）。
+    同一 `challenge_id` 重送時，`establish_verified_link` 以交易級 advisory lock 查核既有 `session_grant`：同會話／同主體／同案件且仍有效未撤銷時重用既有列而不建立第二份連結亦不觸發 `500`；已撤銷／已過期／主體或資源不符則分別回 `FAILED`／`EXPIRED`／`MISMATCH`；底層仍遇 `UniqueViolation` 時轉為 `409 CHALLENGE_ALREADY_USED`。
+    因 `session_grant` 具 `UNIQUE(tenant_id, challenge_id)`，`traveler:work:read` 主授權保留原 `challenge_id`，同次驗身的附屬用途以可重算的 `uuid5(UUID(challenge_id), f"session_grant:{tenant_id}:{purpose}")` 寫入並共用同一 `link_id`、`revision` 與 `proof_id` 以供稽核對應。
+    前端須依重新取得之 `/v1/context` 是否具備 `traveler:work:read` 才宣告驗證完成；回應中斷或結果不明時須重讀 `/v1/context` 並提供查核按鈕，已具讀取權限即解除待查並放行。未組裝 verifier 時回 `422 CAPABILITY_UNAVAILABLE`。
   - `complaint`、`POST /v1/journeys/{work}/complain`（旅客 `operation=REOPEN` 及商家 `FOLLOW_UP`／`RESOLVE`）：
     客訴查詢須具 `traveler:complaint:read` 與綁定原客訴的獨立 Binding 1.1；旅客重開另需 `traveler:complaint:reopen`
     並核對 `expected_revision`、`expected_due_at`、`reason`、`evidence`、`unresolved_items`。

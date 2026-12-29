@@ -410,16 +410,17 @@ async function travelerBooking({ open, signIn }, touch) {
     await expect(manager.page.locator('#open-decisions-btn')).toBeVisible();
   };
   // 單一旅客身分：驗身前不可讀單 -> 錯碼仍 403 -> 正碼於交易內建立連結並讀回後，同一旅客不換人直接進入行程。
+  if (touch) await watchTouch(page);
   await input(page, 'login-owner', 'guest');
   await press(guest, 'login-btn');
   await expect(page.locator('#traveler-verify-card')).toBeVisible();
   await expect(page.locator('#traveler-work-id')).toHaveCount(0);
-  expect((await page.evaluate(w => fetch(`/v1/traveler/works/${w}`), host.booking)).status).toBe(403);
+  expect(await page.evaluate(async w => (await fetch(`/v1/traveler/works/${w}`)).status, host.booking)).toBe(403);
   await input(page, 'verify-challenge-id', host.challenge);
   await input(page, 'verify-code', '987654');
   await press(guest, 'verify-traveler-btn', 'verify');
   await expect(app(page)).toContainText('驗證碼不符');
-  expect((await page.evaluate(w => fetch(`/v1/traveler/works/${w}`), host.booking)).status).toBe(403);
+  expect(await page.evaluate(async w => (await fetch(`/v1/traveler/works/${w}`)).status, host.booking)).toBe(403);
   await input(page, 'verify-challenge-id', host.challenge);
   await input(page, 'verify-code', '654321');
   await press(guest, 'verify-traveler-btn', 'verify');
@@ -618,7 +619,7 @@ async function travelerBooking({ open, signIn }, touch) {
   for await (const chunk of stream) chunks.push(chunk);
   const copy = Buffer.concat(chunks).toString('utf8');
   for (const line of [host.order, '8402 EUR', '已確認收款', '已確認原路退回', '已送達']) expect(copy).toContain(line);
-  expect(copy).not.toMatch(/payment-link|approved\/checkout|nonce|payload_hash|金額有出入|第二筆明細|另有扣款|重複請款|doc-e2e-1|補充說明/);
+  expect(copy).not.toMatch(/payment-link|approved\/checkout|nonce|payload_hash|金額有出入|第二筆明細|另有扣款|重複請款|護照資料頁|補充說明/);
   // 撤銷身分連結後，同一旅客重新查核即遭 403 拒絕並清除畫面私密資料。
   await host.send('revoke_traveler_identity');
   await press(guest, 'recheck-btn');

@@ -384,6 +384,22 @@ export class Interaction {
     return this.#load(this.#state.route);
   }
 
+  async recheckContext() {
+    check(this.#session, 'INVALID_ROUTE');
+    const { api, owner } = this.#session;
+    const route = this.#state.route ?? { group: 'workspace' };
+    const token = ++this.#serial;
+    this.#state = { phase: 'LOADING', route, actions: [] };
+    try {
+      const context = copy(await api.context());
+      if (token !== this.#serial) return;
+      this.#activate(api, owner, context);
+      await this.open({ group: 'workspace' }, undefined, { replace: true });
+    } catch (error) {
+      if (token === this.#serial) this.#fail(error);
+    }
+  }
+
   // Work 詳情及目前 Thread 的活動 Work 共用原請求。只在已驗證的資源範圍內查找。
   #workId() {
     const { route, data } = this.#state;
@@ -564,6 +580,11 @@ export class Interaction {
       }
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
+        if (route.group === 'workspace' && pending.action === 'verify' &&
+            context.subject_kind === 'TRAVELER' && context.capabilities.includes('traveler:work:read')) {
+          this.#pending.delete(resource);
+          return;
+        }
         if (route.group === 'traveler' && pending.action === 'accept' && view.data?.booking &&
             (view.data.booking.consent_status !== 'PENDING' || view.data.quote !== pending.body.quote ||
               view.version !== pending.version)) {
@@ -586,7 +607,7 @@ export class Interaction {
           }
           const hasBody = object(pending.body) && Object.keys(pending.body).length > 0;
           this.#state.canRetry = Boolean(view.actions.includes(pending.action) && hasBody);
-          this.#state.canDismissPending = !hasBody;
+          this.#state.canDismissPending = !hasBody && Array.isArray(view.data?.contact?.events);
         }
         if ((route.group === 'travelerWork' && pending.action === 'reopen') ||
             (route.group === 'work' && complaintAction(pending.action))) {
@@ -761,7 +782,7 @@ export class Interaction {
       const receipt = copy(await api.command(context, copy(route), command, this.#approval));
       check(object(receipt), 'INVALID_RESPONSE');
       if (this.#pending.get(resource) !== pending) return;
-      if (previous) this.#pending.set(resource, previous);
+      if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);
       else if (route.group === 'work' && data.work_id === route.id && ['schedule', 'stop'].includes(action)) {
         // 一律查回原工作。若緊接的讀取仍是舊版，不能再用它發起同一項異動。
         this.#pending.set(resource, { ...pending, unknown: true });
@@ -804,7 +825,7 @@ export class Interaction {
       }
       const unknown = !error.status || error.status >= 500 || error.status === 408;
       if (edited && !unknown) edited.submitted = false;
-      if (previous) this.#pending.set(resource, previous);
+      if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);
       else if (unknown) this.#pending.set(resource, { ...pending, unknown: true });
       else this.#pending.delete(resource);
       if (current !== this.#serial && !(context === this.#session?.context && sessionError(error))) return;

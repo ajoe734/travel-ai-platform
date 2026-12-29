@@ -4,9 +4,10 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import re
 from typing import TYPE_CHECKING, Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from jsonschema import ValidationError
+from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from connectors.messaging.text import ALLOWED_ATTACHMENT_VISIBILITIES, VerifiedTextAttachment
@@ -56,13 +57,187 @@ class ManagedTravelerAttachment:
     label: str = ""
 
 
+class _VerifyRejected(Exception):
+    """驗身寫入後核對未通過時，強制離開 short_tx 觸發回滾再回覆狀態。"""
+    def __init__(self, status: str) -> None:
+        self.status = status
+
+
+def _as_iso(value: Any) -> str:
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+def derived_grant_challenge_id(tenant_id: str, challenge_id: str, purpose: str) -> str:
+    """session_grant 有 UNIQUE(tenant_id, challenge_id)：主授權沿用原挑戰，附屬用途以可重算 UUIDv5 對應。"""
+    if purpose == "traveler:work:read":
+        return challenge_id
+    return str(uuid5(UUID(challenge_id), f"session_grant:{tenant_id}:{purpose}"))
+
+
 def establish_verified_link(
     conn, *, tenant_id: str, environment: str, case_id: str, work_id: str, thread_id: str,
     session_id: str, conversation_id: str, channel_identity_id: str, subject_id: str,
     link_id: str, challenge: Mapping[str, Any], grants: Mapping[str, str], expires_at: str,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """在同一交易內寫入已驗證 identity_link 並簽發 session_grant，讀回核對後回傳 bindings。"""
+    """在同一交易內建立（或安全重播同挑戰既有）identity_link 與 session_grant，讀回核對後回傳 bindings。"""
+    if "traveler:work:read" not in grants:
+        raise PermissionError("traveler:work:read grant is required")
+    challenge_id = challenge["challenge"]["id"]
     proof_id = challenge["evidence_ref"]["id"]
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (f"verify:{tenant_id}:{challenge_id}",),
+    )
+
+    def ref(val: str) -> dict[str, str]:
+        return {"tenant_id": tenant_id, "id": val}
+
+    existing = conn.execute(
+        """SELECT g.id::text, g.session_id::text, g.case_id::text, g.conversation_id::text,
+                  g.link_id::text, g.revision, g.channel_identity_id::text, g.subject_id::text,
+                  g.resource_id::text, g.purpose, g.method, g.proof_id::text,
+                  g.issued_at, g.verified_at, g.challenge_expiry, g.expires_at,
+                  l.status,
+                  EXISTS (SELECT 1 FROM identity_link n
+                          WHERE n.tenant_id=l.tenant_id AND n.id=l.id AND n.revision>l.revision)
+           FROM session_grant g
+           JOIN identity_link l
+             ON (l.tenant_id, l.id, l.revision) = (g.tenant_id, g.link_id, g.revision)
+           WHERE g.tenant_id=%s AND g.challenge_id=%s
+           FOR SHARE OF g""",
+        (tenant_id, challenge_id),
+    ).fetchone()
+
+    def load_revisions() -> tuple[int, int, int, int, int, dict[str, str], int]:
+        rev_row = conn.execute(
+            """SELECT c.revision, c.demand_revision, c.owner_revision, w.revision
+               FROM case_record c JOIN work w ON (w.tenant_id, w.case_id)=(c.tenant_id, c.id)
+               WHERE c.tenant_id=%s AND c.id=%s AND w.id=%s""",
+            (tenant_id, case_id, work_id),
+        ).fetchone()
+        if not rev_row:
+            raise PermissionError("work or case missing")
+        case_revision, demand_revision, owner_revision, work_revision = (int(v) for v in rev_row)
+        thread_revision = int(conn.execute(
+            "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+            (tenant_id, thread_id),
+        ).fetchone()[0])
+        lease = ownership.locked_lease(conn, thread_id, required=False)
+        if lease:
+            owner = dict(lease["owner"])
+            owner_epoch = int(lease["owner_epoch"])
+        else:
+            owner = dict(tenant_id=tenant_id, id=subject_id)
+            owner_epoch = 1
+        return case_revision, demand_revision, owner_revision, work_revision, thread_revision, owner, owner_epoch
+
+    if existing is not None:
+        (ex_grant_id, ex_session, ex_case, ex_conv, ex_link_id, ex_rev, ex_ch_ident,
+         ex_subject, ex_resource, ex_purpose, ex_method, ex_proof_id,
+         ex_issued_at, ex_verified_at, ex_challenge_expiry, ex_expires_at,
+         ex_status, ex_superseded) = existing
+        if (ex_purpose != "traveler:work:read"
+                or ex_session != session_id
+                or ex_case != case_id
+                or ex_conv != conversation_id
+                or ex_ch_ident != channel_identity_id
+                or ex_subject != subject_id
+                or ex_resource != grants["traveler:work:read"]):
+            raise _VerifyRejected("MISMATCH")
+        if ex_status != "VERIFIED" or ex_superseded:
+            raise _VerifyRejected("FAILED")
+        now_dt = _time(_as_iso(ownership.database_now(conn)))
+        if now_dt >= _time(_as_iso(ex_expires_at)) or now_dt >= _time(_as_iso(ex_challenge_expiry)):
+            raise _VerifyRejected("EXPIRED")
+        grant_rows = conn.execute(
+            """SELECT id::text, purpose, resource_id::text, challenge_id::text, expires_at
+               FROM session_grant
+               WHERE tenant_id=%s AND link_id=%s AND revision=%s AND session_id=%s AND case_id=%s""",
+            (tenant_id, ex_link_id, ex_rev, ex_session, ex_case),
+        ).fetchall()
+        by_purpose = {row[1]: row for row in grant_rows}
+        for purpose, resource_id in grants.items():
+            matched = by_purpose.get(purpose)
+            if not matched or matched[2] != resource_id or now_dt >= _time(_as_iso(matched[4])):
+                raise _VerifyRejected("FAILED")
+        case_revision, demand_revision, owner_revision, work_revision, thread_revision, owner, owner_epoch = (
+            load_revisions()
+        )
+        link_revision = int(ex_rev)
+        persisted_challenge = {
+            "schema_version": "1.1",
+            "tenant_id": tenant_id,
+            "challenge": ref(challenge_id),
+            "conversation": ref(ex_conv),
+            "channel_identity": ref(ex_ch_ident),
+            "subject": ref(ex_subject),
+            "method": ex_method,
+            "issued_at": _as_iso(ex_issued_at),
+            "verified_at": _as_iso(ex_verified_at),
+            "expires_at": _as_iso(ex_challenge_expiry),
+            "evidence_ref": ref(ex_proof_id),
+        }
+        identity = {
+            "schema_version": "1.0",
+            "tenant_id": tenant_id,
+            "link": ref(ex_link_id),
+            "revision": link_revision,
+            "conversation": ref(ex_conv),
+            "channel_identity": ref(ex_ch_ident),
+            "subject": ref(ex_subject),
+            "status": "VERIFIED",
+            "proof": ref(ex_proof_id),
+        }
+        primary_link: dict[str, Any] | None = None
+        issued_bindings: dict[str, dict[str, Any]] = {}
+        for purpose, resource_id in grants.items():
+            matched = by_purpose[purpose]
+            grant_ref = ref(matched[0])
+            grant_challenge = (
+                dict(persisted_challenge) if purpose == "traveler:work:read"
+                else dict(persisted_challenge, challenge=ref(matched[3]))
+            )
+            channel_link = {
+                "schema_version": "1.1",
+                "tenant_id": tenant_id,
+                "identity": identity,
+                "challenge": grant_challenge,
+                "identity_grant": grant_ref,
+                "case": ref(case_id),
+                "resource": ref(resource_id),
+                "purpose": purpose,
+                "expires_at": _as_iso(matched[4]),
+                "revoked_at": None,
+            }
+            binding = {
+                "schema_version": "1.1",
+                "tenant_id": tenant_id,
+                "environment": environment,
+                "thread": ref(thread_id),
+                "thread_revision": thread_revision,
+                "session": ref(session_id),
+                "conversation": ref(ex_conv),
+                "channel_identity": ref(ex_ch_ident),
+                "subject": ref(ex_subject),
+                "identity_grant": grant_ref,
+                "link_revision": link_revision,
+                "case": ref(case_id),
+                "case_revision": case_revision,
+                "demand_revision": demand_revision,
+                "work": ref(work_id),
+                "work_revision": work_revision,
+                "owner": owner,
+                "owner_epoch": owner_epoch,
+                "owner_revision": owner_revision,
+                "resource": ref(resource_id),
+                "purpose": purpose,
+            }
+            issued_bindings[purpose] = binding
+            if purpose == "traveler:work:read":
+                primary_link = channel_link
+        assert primary_link is not None
+        return primary_link, issued_bindings
+
     ids = IdentityIds(
         link_id=link_id,
         conversation_id=conversation_id,
@@ -82,30 +257,9 @@ def establish_verified_link(
         raise PermissionError("verified identity link not persisted")
     link_revision = int(link_row[0])
 
-    rev_row = conn.execute(
-        """SELECT c.revision, c.demand_revision, c.owner_revision, w.revision
-           FROM case_record c JOIN work w ON (w.tenant_id, w.case_id)=(c.tenant_id, c.id)
-           WHERE c.tenant_id=%s AND c.id=%s AND w.id=%s""",
-        (tenant_id, case_id, work_id),
-    ).fetchone()
-    if not rev_row:
-        raise PermissionError("work or case missing")
-    case_revision, demand_revision, owner_revision, work_revision = (int(v) for v in rev_row)
-
-    thread_revision = int(conn.execute(
-        "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
-        (tenant_id, thread_id),
-    ).fetchone()[0])
-    lease = ownership.locked_lease(conn, thread_id, required=False)
-    if lease:
-        owner = dict(lease["owner"])
-        owner_epoch = int(lease["owner_epoch"])
-    else:
-        owner = dict(tenant_id=tenant_id, id=subject_id)
-        owner_epoch = 1
-
-    def ref(val: str) -> dict[str, str]:
-        return {"tenant_id": tenant_id, "id": val}
+    case_revision, demand_revision, owner_revision, work_revision, thread_revision, owner, owner_epoch = (
+        load_revisions()
+    )
 
     identity = {
         "schema_version": "1.0",
@@ -119,12 +273,12 @@ def establish_verified_link(
         "proof": ref(proof_id),
     }
 
-    primary_link: dict[str, Any] | None = None
-    issued_bindings: dict[str, dict[str, Any]] = {}
+    primary_link = None
+    issued_bindings = {}
     for purpose, resource_id in grants.items():
         grant_challenge = (
             dict(challenge) if purpose == "traveler:work:read"
-            else dict(challenge, challenge=ref(str(uuid4())))
+            else dict(challenge, challenge=ref(derived_grant_challenge_id(tenant_id, challenge_id, purpose)))
         )
         grant_ref = ref(str(uuid4()))
         channel_link = {
@@ -854,79 +1008,85 @@ class TravelerWork:
         if self.verifier is None:
             raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "目前未開放線上驗身，請使用原服務渠道驗證")
         code = body["code"].strip()
-        with self.repository.short_tx(context.tenant_id) as conn:
-            if conversation_repository.scope(conn) != (context.tenant_id, self.environment):
-                raise PermissionError
-            now_raw = ownership.database_now(conn)
-            now = now_raw.isoformat() if hasattr(now_raw, "isoformat") else str(now_raw)
-            if context.expires_at is not None:
+        try:
+            with self.repository.short_tx(context.tenant_id) as conn:
+                if conversation_repository.scope(conn) != (context.tenant_id, self.environment):
+                    raise PermissionError
+                now_raw = ownership.database_now(conn)
+                now = _as_iso(now_raw)
+                if context.expires_at is not None:
+                    try:
+                        if _time(now) >= _time(context.expires_at):
+                            raise PermissionError
+                    except (TypeError, ValueError) as exc:
+                        raise PermissionError from exc
+                outcome = self.verifier(conn, context, challenge_id=challenge_id, code=code, key=key)
+                if not isinstance(outcome, Mapping):
+                    raise PermissionError
+                status = outcome.get("status")
+                if status not in _VERIFY_STATUSES:
+                    raise PermissionError
+                # verifier 自行回覆失敗（如錯碼）時正常提交，保留錯碼計數／鎖定紀錄；
+                # verifier 不得於非 VERIFIED 狀態寫入 identity_link 或 session_grant。
+                if status != "VERIFIED":
+                    return dict(status=status, challenge_id=challenge_id)
+                challenge = outcome.get("challenge")
+                expected = outcome.get("expected")
+                expected_subject = dict(tenant_id=context.tenant_id, id=context.actor["actor_id"])
+                if (not isinstance(challenge, Mapping) or not isinstance(expected, Mapping)
+                        or challenge.get("challenge", {}).get("id") != challenge_id
+                        or expected.get("subject") != expected_subject):
+                    raise _VerifyRejected("MISMATCH")
+                state = identity_challenge_state(
+                    challenge, tenant_id=context.tenant_id, now=now, expected=expected,
+                )
+                if state != "VERIFIED":
+                    raise _VerifyRejected(state if state in {"EXPIRED", "MISMATCH"} else "FAILED")
+                work_id = outcome.get("work_id")
+                if not isinstance(work_id, str):
+                    raise _VerifyRejected("MISMATCH")
                 try:
-                    if _time(now) >= _time(context.expires_at):
-                        raise PermissionError
-                except (TypeError, ValueError) as exc:
-                    raise PermissionError from exc
-            outcome = self.verifier(conn, context, challenge_id=challenge_id, code=code, key=key)
-            if not isinstance(outcome, Mapping):
-                raise PermissionError
-            status = outcome.get("status")
-            if status not in _VERIFY_STATUSES:
-                raise PermissionError
-            if status != "VERIFIED":
-                return dict(status=status, challenge_id=challenge_id)
-            challenge = outcome.get("challenge")
-            expected = outcome.get("expected")
-            expected_subject = dict(tenant_id=context.tenant_id, id=context.actor["actor_id"])
-            if (not isinstance(challenge, Mapping) or not isinstance(expected, Mapping)
-                    or challenge.get("challenge", {}).get("id") != challenge_id
-                    or expected.get("subject") != expected_subject):
-                return dict(status="MISMATCH", challenge_id=challenge_id)
-            state = identity_challenge_state(
-                challenge, tenant_id=context.tenant_id, now=now, expected=expected,
-            )
-            if state != "VERIFIED":
-                return dict(status=state if state in {"EXPIRED", "MISMATCH"} else "FAILED",
-                            challenge_id=challenge_id)
-            work_id = outcome.get("work_id")
-            if not isinstance(work_id, str):
-                return dict(status="MISMATCH", challenge_id=challenge_id)
-            try:
-                if str(UUID(work_id)) != work_id:
-                    raise ValueError
-            except ValueError:
-                return dict(status="MISMATCH", challenge_id=challenge_id)
-            work = work_repository.get_work(conn, tenant_id=context.tenant_id, work_id=work_id)
-            if (not work or work["tenant_id"] != context.tenant_id or work["id"] != work_id
-                    or work["principal"] != dict(context.actor)):
-                return dict(status="MISMATCH", challenge_id=challenge_id)
-            orders = conn.execute(
-                """SELECT o.id::text
-                   FROM work_context x
-                   LEFT JOIN order_record o ON (o.tenant_id, o.id)=(x.target_tenant_id, x.target_id)
-                       AND o.tenant_id=x.tenant_id AND o.case_id=%s
-                   WHERE x.tenant_id=%s AND x.work_id=%s AND x.ref_kind='ORDER' LIMIT 2""",
-                (work["case_id"], context.tenant_id, work_id),
-            ).fetchall()
-            if len(orders) > 1 or (orders and not orders[0][0]):
-                return dict(status="MISMATCH", challenge_id=challenge_id)
-            resource_id = orders[0][0] if orders else work_id
-            # 無條件讀回並重驗目前有效且屬本人的 identity_link 與 session_grant，才能宣告 VERIFIED。
-            try:
-                binding = self.verified_binding(conn, context, work, "traveler:work:read", resource_id)
-                current = PostgresIdentityLinkReader(conn, binding).read()
-            except PermissionError:
-                return dict(status="FAILED", challenge_id=challenge_id)
-            ident = current.link["identity"]
-            if (ident.get("status") != "VERIFIED"
-                    or current.link.get("revoked_at") is not None
-                    or current.link.get("challenge", {}).get("challenge", {}).get("id") != challenge_id
-                    or (ident.get("proof") or {}).get("id") != challenge["evidence_ref"]["id"]
-                    or ident.get("conversation") != expected["conversation"]
-                    or ident.get("channel_identity") != expected["channel_identity"]
-                    or ident.get("subject") != expected["subject"]
-                    or current.link.get("case", {}).get("id") != work["case_id"]):
-                return dict(status="FAILED", challenge_id=challenge_id)
-            return dict(status="VERIFIED", challenge_id=challenge_id,
-                        verified_at=challenge["verified_at"], work_id=work_id)
+                    if str(UUID(work_id)) != work_id:
+                        raise ValueError
+                except ValueError:
+                    raise _VerifyRejected("MISMATCH") from None
+                work = work_repository.get_work(conn, tenant_id=context.tenant_id, work_id=work_id)
+                if (not work or work["tenant_id"] != context.tenant_id or work["id"] != work_id
+                        or work["principal"] != dict(context.actor)):
+                    raise _VerifyRejected("MISMATCH")
+                orders = conn.execute(
+                    """SELECT o.id::text
+                       FROM work_context x
+                       LEFT JOIN order_record o ON (o.tenant_id, o.id)=(x.target_tenant_id, x.target_id)
+                           AND o.tenant_id=x.tenant_id AND o.case_id=%s
+                       WHERE x.tenant_id=%s AND x.work_id=%s AND x.ref_kind='ORDER' LIMIT 2""",
+                    (work["case_id"], context.tenant_id, work_id),
+                ).fetchall()
+                if len(orders) > 1 or (orders and not orders[0][0]):
+                    raise _VerifyRejected("MISMATCH")
+                resource_id = orders[0][0] if orders else work_id
+                # 無條件讀回並重驗目前有效且屬本人的 identity_link 與 session_grant，才能宣告 VERIFIED。
+                try:
+                    binding = self.verified_binding(conn, context, work, "traveler:work:read", resource_id)
+                    current = PostgresIdentityLinkReader(conn, binding).read()
+                except PermissionError:
+                    raise _VerifyRejected("FAILED") from None
+                ident = current.link["identity"]
+                if (ident.get("status") != "VERIFIED"
+                        or current.link.get("revoked_at") is not None
+                        or current.link.get("challenge", {}).get("challenge", {}).get("id") != challenge_id
+                        or (ident.get("proof") or {}).get("id") != challenge["evidence_ref"]["id"]
+                        or ident.get("conversation") != expected["conversation"]
+                        or ident.get("channel_identity") != expected["channel_identity"]
+                        or ident.get("subject") != expected["subject"]
+                        or current.link.get("case", {}).get("id") != work["case_id"]):
+                    raise _VerifyRejected("FAILED")
+                return dict(status="VERIFIED", challenge_id=challenge_id,
+                            verified_at=challenge["verified_at"], work_id=work_id)
+        except _VerifyRejected as rejected:
+            return dict(status=rejected.status, challenge_id=challenge_id)
+        except UniqueViolation:
+            raise _HttpError(409, "CHALLENGE_ALREADY_USED", "此驗證挑戰已被使用，請重新查核登入狀態") from None
 
     def request_human(self, context, work_id, body, key):
         from .journey import _request, _save

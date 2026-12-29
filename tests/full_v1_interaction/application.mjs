@@ -652,6 +652,25 @@ async function exerciseTravelerVerify({ challengeId, work, now }) {
   assert.equal(ui.state.phase, 'DENIED');
 }
 
+async function exerciseTravelerVerifyInterrupted({ challengeId, work, now }) {
+  Date.now = () => Date.parse(now);
+  const x = environment();
+  const { ui } = mount(x.doc, session('guest'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'guest');
+  await x.click('login');
+  assert.ok(html().includes('id="traveler-verify-card"') && !html().includes('id="traveler-work-id"'));
+  x.input('verify-challenge-id', challengeId);
+  x.input('verify-code', '654321');
+  await x.click('verify-traveler');
+  // 後端已成立但回應 504 中斷，前端重讀 /v1/context 發現 traveler:work:read 後解除待查並開放查詢行程
+  assert.equal(ui.state.pending, undefined);
+  assert.ok(html().includes('id="traveler-work-id"'));
+  x.input('traveler-work-id', work);
+  await x.click('open-traveler-work');
+  assert.equal(ui.state.data.work_id, work);
+}
+
 try {
   const initial = await receive();
   if (initial.scenario === 'store-switch') await exerciseStoreSwitch(initial);
@@ -659,6 +678,7 @@ try {
   else if (initial.scenario === 'attention') await exerciseAttention(initial);
   else if (initial.scenario === 'complaint-merchant') await exerciseComplaint(initial);
   else if (initial.scenario === 'traveler-verify') await exerciseTravelerVerify(initial);
+  else if (initial.scenario === 'traveler-verify-interrupted') await exerciseTravelerVerifyInterrupted(initial);
   else if (['aftercare', 'complaint', 'contact', 'refund', 'package', 'traveler-conversation'].includes(initial.scenario)) await exerciseTraveler(initial);
   else await exerciseWorkbench({ proposal: initial, readbacks: await receive() });
 } finally {

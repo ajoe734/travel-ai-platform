@@ -469,6 +469,51 @@ def test_traveler_verify_python_to_node_round_trip(traveler_chat):
     assert verified is True and rechecked_after_open is True
 
 
+def test_traveler_verify_interrupted_response_recovers_via_context(traveler_chat):
+    chat = traveler_chat
+    from dataclasses import replace
+    from services.application.traveler import CONTACT_VERIFY
+    from tests.full_v1.application.test_traveler_conversation import CHALLENGE_ID, NOW as CHAT_NOW
+    from tests.full_v1.authorization.test_identity_link import END, TENANT, ref
+
+    READ = "traveler:work:read"
+    chat.grants[READ].link["revoked_at"] = CHAT_NOW
+    chat.session = replace(chat.session, capabilities=frozenset({CONTACT_VERIFY}))
+    dropped = False
+
+    def verifier(c, ctx, *, challenge_id, code, key):
+        challenge = dict(
+            schema_version="1.1", tenant_id=TENANT,
+            challenge=ref(55) | {"id": challenge_id},
+            conversation=ref(3), channel_identity=ref(5), subject=ref(4),
+            method="OTP", issued_at=CHAT_NOW, verified_at=CHAT_NOW,
+            expires_at=END, evidence_ref=ref(8),
+        )
+        expected = dict(conversation=ref(3), channel_identity=ref(5), subject=ref(4))
+        chat.grants[READ].link["revoked_at"] = None
+        chat.grants[READ].link["challenge"] = challenge
+        chat.grants[READ].link["identity"]["proof"] = challenge["evidence_ref"]
+        chat.session = replace(chat.session, capabilities=frozenset({READ, CONTACT_VERIFY}))
+        return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=chat.work_id)
+
+    chat.verifier = verifier
+
+    def dispatch(token, method, path, **options):
+        nonlocal dropped
+        assert token == "guest"
+        status, data, headers = call(chat.app, method, path, token=token, **options)
+        if method == "POST" and path == "/v1/traveler/verify" and status == 200 and not dropped:
+            dropped = True
+            return 504, {}, {}
+        return status, data, headers
+
+    _run_client(
+        dict(scenario="traveler-verify-interrupted", challengeId=CHALLENGE_ID, work=chat.work_id, now=CHAT_NOW),
+        dispatch,
+    )
+    assert dropped is True
+
+
 @pytest.mark.parametrize("suite", CASES)
 def test_node_suite(suite, capsys):
     """四套 Node 測試的現行版入口。案例全數收集且全部通過才算通過。"""

@@ -441,7 +441,10 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
             return next((i for i in attachment_items if i.attachment.attachment_id == attachment_id), None)
 
     grants = {}
-    state = dict(link=None, fake_unlinked_verify=False)
+    state = dict(
+        link=None, fake_unlinked_verify=False,
+        readback_fail_after_write=False, subject_mismatch_after_write=False,
+    )
 
     def sync_thread_rev():
         with full_v1.store_transaction(conn, **scope):
@@ -506,9 +509,15 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
             grants={read: work, CONTACT_READ: work, CONTACT_MESSAGE: work},
             expires_at=END,
         )
+        if state["readback_fail_after_write"]:
+            # 刻意不暴露 grants[read] 使讀回失敗，verify_identity 必須回滾已寫入的連結與授權
+            return dict(status="VERIFIED", challenge=primary_link["challenge"], expected=expected, work_id=work)
+        if state["subject_mismatch_after_write"]:
+            other_expected = dict(expected, subject=ref(tenant, uid()))
+            return dict(status="VERIFIED", challenge=primary_link["challenge"], expected=other_expected, work_id=work)
         state["link"] = primary_link
         grants.update(issued)
-        return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=work)
+        return dict(status="VERIFIED", challenge=primary_link["challenge"], expected=expected, work_id=work)
 
     threads = ThreadRuntime(
         connect,
@@ -549,7 +558,33 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     assert _call(app, base, "guest")[0] == 403
     state["fake_unlinked_verify"] = False
 
+    # F10: verifier 寫入後讀回失敗／主體不符，交易必須回滾，identity_link 與 session_grant 筆數不變
+    def verify_counts():
+        with full_v1.store_transaction(conn, **scope):
+            return (
+                conn.execute("SELECT count(*) FROM identity_link WHERE tenant_id=%s", (tenant,)).fetchone()[0],
+                conn.execute("SELECT count(*) FROM session_grant WHERE tenant_id=%s", (tenant,)).fetchone()[0],
+            )
+
+    counts_before = verify_counts()
+    state["readback_fail_after_write"] = True
+    st_rb, res_rb = _call(app, "/v1/traveler/verify", "guest", method="POST",
+                          body=dict(challenge_id=challenge_id, code="654321"),
+                          headers={"HTTP_IDEMPOTENCY_KEY": "v-rb-fail"})
+    assert (st_rb, res_rb) == (200, dict(status="FAILED", challenge_id=challenge_id))
+    assert verify_counts() == counts_before
+    state["readback_fail_after_write"] = False
+
+    state["subject_mismatch_after_write"] = True
+    st_mm, res_mm = _call(app, "/v1/traveler/verify", "guest", method="POST",
+                          body=dict(challenge_id=challenge_id, code="654321"),
+                          headers={"HTTP_IDEMPOTENCY_KEY": "v-subj-mm"})
+    assert (st_mm, res_mm) == (200, dict(status="MISMATCH", challenge_id=challenge_id))
+    assert verify_counts() == counts_before
+    state["subject_mismatch_after_write"] = False
+
     # 2. 正碼驗身於同一交易建立並讀回 identity_link / session_grant，同一旅客立即可讀本人工作
+    from services.application.traveler import derived_grant_challenge_id
     st, v_res = _call(app, "/v1/traveler/verify", "guest", method="POST",
                       body=dict(challenge_id=challenge_id, code="654321"),
                       headers={"HTTP_IDEMPOTENCY_KEY": "v-ok"})
@@ -559,10 +594,23 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
             "SELECT status, revision FROM identity_link WHERE tenant_id=%s AND id=%s ORDER BY revision DESC LIMIT 1",
             (tenant, state["link"]["identity"]["link"]["id"]),
         ).fetchone() == ("VERIFIED", 1)
-        assert conn.execute(
-            "SELECT count(*) FROM session_grant WHERE tenant_id=%s AND link_id=%s",
+        grant_challenges = dict(conn.execute(
+            "SELECT purpose, challenge_id::text FROM session_grant WHERE tenant_id=%s AND link_id=%s",
             (tenant, state["link"]["identity"]["link"]["id"]),
-        ).fetchone()[0] == 3
+        ).fetchall())
+        assert grant_challenges == {
+            read: challenge_id,
+            CONTACT_READ: derived_grant_challenge_id(tenant, challenge_id, CONTACT_READ),
+            CONTACT_MESSAGE: derived_grant_challenge_id(tenant, challenge_id, CONTACT_MESSAGE),
+        }
+    counts_after_ok = verify_counts()
+    # F11: 同一挑戰重送須回可判讀 VERIFIED，不得 500 也不得建立第二份連結或授權
+    st_re, v_re = _call(app, "/v1/traveler/verify", "guest", method="POST",
+                        body=dict(challenge_id=challenge_id, code="654321"),
+                        headers={"HTTP_IDEMPOTENCY_KEY": "v-ok-replay"})
+    assert st_re == 200 and v_re["status"] == "VERIFIED" and v_re["work_id"] == work
+    assert v_re["verified_at"] == v_res["verified_at"]
+    assert verify_counts() == counts_after_ok
     st_get, view = _call(app, base, "guest")
     assert st_get == 200 and [a["attachment_id"] for a in view["contact"]["attachments"]] == [att_booking]
 
@@ -649,12 +697,18 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     _revoke_consent(admin_database_url, tenant, traveler_consent)
     assert _call(app, f"{base}/events/{msg_1}/text", "guest")[0] == 403
 
-    # 6. 撤銷新建立的 identity_link 後，同一旅客 GET 與 ask 再次 403
+    # 6. 撤銷新建立的 identity_link 後，同一旅客 GET 與 ask 再次 403；同挑戰重送回 FAILED 且不新增列
     with full_v1.store_transaction(conn, **scope):
         full_v1.append_identity(
             conn, dict(state["link"]["identity"], status="REVOKED", revision=2, revocation=ref(tenant, uid())),
             case_id=case,
         )
+    counts_after_revoke = verify_counts()
+    st_rv, res_rv = _call(app, "/v1/traveler/verify", "guest", method="POST",
+                          body=dict(challenge_id=challenge_id, code="654321"),
+                          headers={"HTTP_IDEMPOTENCY_KEY": "v-after-revoke"})
+    assert (st_rv, res_rv) == (200, dict(status="FAILED", challenge_id=challenge_id))
+    assert verify_counts() == counts_after_revoke
     assert _call(app, base, "guest")[0] == 403
     assert _call(app, f"{base}/ask", "guest", method="POST", body=dict(message="撤銷後再問"),
                  headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403

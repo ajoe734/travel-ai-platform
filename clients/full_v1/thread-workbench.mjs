@@ -1287,6 +1287,7 @@ function renderTraveler(state, payment, verifyNotice) {
       <input id="verify-code" type="password" autocomplete="one-time-code" maxlength="128">
       <p id="traveler-verify-status" role="status">${esc(verifyNotice?.text ?? '')}</p>
       <button data-act="verify-traveler" id="verify-traveler-btn">送出驗證</button>
+      ${pending?.action === 'verify' ? '<button data-act="recheck-verify" id="recheck-verify-btn">重新查核驗證狀態</button>' : ''}
     </section>` : ''}
     ${context.capabilities.includes('traveler:work:read') ? `<section class="card">
       <label for="traveler-work-id">通知上的工作編號</label>
@@ -2275,6 +2276,21 @@ export function mount(doc, fetchSession) {
     });
   }
 
+  async function recheckTravelerVerify(workId, fallbackText) {
+    await ui.recheckContext();
+    const next = ui.state.context;
+    if (next?.subject_kind === 'TRAVELER' && next.capabilities.includes('traveler:work:read')) {
+      verifyNotice = {
+        text: workId ? '身分驗證完成，已可繼續查詢本人案件。' : '已重新查核，身分驗證完成，請輸入通知上的工作編號查詢本人案件。',
+        ...(workId ? { workId } : {}),
+      };
+    } else if (next) {
+      verifyNotice = { text: fallbackText ?? '驗證結果尚未確認，請重新查核。' };
+    } else {
+      verifyNotice = undefined;
+    }
+  }
+
   async function handle(act, item) {
     if (act === 'event-text' || act === 'event-audio') return viewContent(act.slice(6), item);
     if (act === 'traveler-event-text') return viewTravelerContent(item);
@@ -2283,6 +2299,7 @@ export function mount(doc, fetchSession) {
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
     if (ui.state.phase === 'SUBMITTING' && (WORK_WRITES.includes(ui.state.pending?.action) ||
         TRAVELER_WRITES.includes(ui.state.pending?.action) ||
+        ui.state.pending?.action === 'verify' ||
         Object.hasOwn(NOTICE_WRITES, ui.state.pending?.action)) && act !== 'logout') return;
     clearContent();
     if (act === 'login' || act === 'logout') {
@@ -2291,9 +2308,9 @@ export function mount(doc, fetchSession) {
       return guarded(() => act === 'login' ? ui.connect(api, field('login-owner').value) : ui.logout());
     }
     if (act === 'verify-traveler') {
-      const { route, context, token } = ui.state;
+      const { route, context, token, actions } = ui.state;
       if (route?.group !== 'workspace' || context?.subject_kind !== 'TRAVELER' ||
-          !context.capabilities.includes('traveler:contact:verify')) return;
+          !context.capabilities.includes('traveler:contact:verify') || !actions.includes('verify')) return;
       const challenge_id = field('verify-challenge-id')?.value.trim();
       const code = field('verify-code')?.value.trim();
       if (!identifier(challenge_id) || !code || code.length > 128) {
@@ -2307,15 +2324,7 @@ export function mount(doc, fetchSession) {
         if (result.phase === 'RECEIVED') {
           const r = result.receipt;
           if (r.status === 'VERIFIED') {
-            await ui.connect(api, context.actor_id);
-            const next = ui.state.context;
-            if (next?.subject_kind === 'TRAVELER' && next.capabilities.includes('traveler:work:read')) {
-              verifyNotice = { text: '身分驗證完成，已可繼續查詢本人案件。', workId: r.work_id };
-            } else if (next) {
-              verifyNotice = { text: '驗證已送出，但目前身分尚未取得行程讀取權限，無法查詢案件。' };
-            } else {
-              verifyNotice = undefined;
-            }
+            await recheckTravelerVerify(r.work_id, '驗證已送出，但目前身分尚未取得行程讀取權限，無法查詢案件。');
           } else {
             const labels = { FAILED: '驗證碼不符，未連結任何訂單。',
               EXPIRED: '驗證挑戰已過期，請重新取得。', MISMATCH: '驗證資料不符，未連結任何訂單。' };
@@ -2323,10 +2332,15 @@ export function mount(doc, fetchSession) {
             await ui.refresh();
           }
         } else if (result.phase === 'CHECK_ORIGINAL') {
-          verifyNotice = { text: '驗證結果尚未確認，請重新查核。' };
-          await ui.refresh();
+          await recheckTravelerVerify(undefined, '驗證結果尚未確認，請重新查核。');
+        } else if (result.phase === 'ERROR' && result.error?.code === 'CHALLENGE_ALREADY_USED') {
+          await recheckTravelerVerify(undefined, '此驗證挑戰已使用，請重新查核或重新取得驗證碼。');
         }
       });
+    }
+    if (act === 'recheck-verify' && ui.state.route?.group === 'workspace' &&
+        ui.state.context?.subject_kind === 'TRAVELER') {
+      return guarded(() => recheckTravelerVerify(undefined, '驗證結果尚未確認，請重新查核。'));
     }
     if (act === 'open-traveler-work') {
       const { route, context } = ui.state;
@@ -2375,7 +2389,11 @@ export function mount(doc, fetchSession) {
     }
     if (TRAVELER_WRITES.includes(act) || ['resend-human', 'resend-reopen',
       ...TRAVELER_MESSAGE_ACTIONS.map(a => 'resend-' + a)].includes(act)) return submitTraveler(act);
-    if (act === 'recheck' && ui.state.context?.subject_kind === 'TRAVELER') return guarded(() => ui.refresh());
+    if (act === 'recheck' && ui.state.context?.subject_kind === 'TRAVELER') {
+      return guarded(() => ui.state.route?.group === 'workspace'
+        ? recheckTravelerVerify(undefined, '驗證結果尚未確認，請重新查核。')
+        : ui.refresh());
+    }
     if (act === 'switch-store') {
       const { context, route } = ui.state;
       if (!['workspace', 'home'].includes(route?.group) || route.draftId || context?.subject_kind !== 'MERCHANT_USER') return;

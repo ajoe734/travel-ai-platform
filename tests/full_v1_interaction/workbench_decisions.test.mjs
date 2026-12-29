@@ -3909,3 +3909,137 @@ test('旅客正文讀取被撤權或中斷時隱藏按鈕且不殘留文字', as
   await d.click('traveler-event-text', ev1);
   assert.equal(d.e(`traveler-event-content-${ev1}`).textContent, '目前無法讀取這段文字。');
 });
+
+test('F11 回歸：verify 已於後端成立但回 500 時自動重讀 context 解除待查並放行', async () => {
+  const challengeId = '55555555-5555-4555-8555-555555555555';
+  const workId = '11111111-1111-4111-8111-111111111119';
+  const unlinkedCtx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
+    capabilities: ['traveler:contact:verify'] };
+  const linkedCtx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
+    capabilities: ['traveler:contact:verify', 'traveler:work:read'] };
+  let linked = false;
+  let ctxReads = 0;
+  const srv = server({ context: unlinkedCtx });
+  srv.addRoute('/v1/context', () => { ctxReads++; return json(linked ? linkedCtx : unlinkedCtx); });
+  srv.addRoute('/v1/traveler/verify', () => {
+    linked = true;
+    return { ok: false, status: 500, json: async () => ({ code: 'INTERNAL_ERROR' }) };
+  });
+  srv.addRoute(`/v1/traveler/works/${workId}`, () =>
+    json({ work_id: workId, status: 'RUNNING', order_ref: null, next_step: '已開啟' }));
+  const d = environment();
+  const m = mount(d.doc, srv.fetchSession);
+  const html = () => d.e('threadApp').innerHTML;
+  d.input('login-owner', 'guest');
+  await d.click('login');
+  const before = ctxReads;
+  d.input('verify-challenge-id', challengeId);
+  d.input('verify-code', '654321');
+  await d.click('verify-traveler');
+  assert.ok(ctxReads > before);
+  assert.equal(m.ui.state.pending, undefined);
+  assert.ok(html().includes('id="traveler-work-id"'));
+  assert.ok(!html().includes('id="recheck-verify-btn"'));
+  d.input('traveler-work-id', workId);
+  await d.click('open-traveler-work');
+  assert.equal(m.ui.state.data.work_id, workId);
+});
+
+test('F11 回歸：verify 回 500 且首次重讀仍未授權時顯示查核鈕，查核或同挑戰重送後解除待查；連點僅送一次', async () => {
+  const challengeId = '55555555-5555-4555-8555-555555555555';
+  const workId = '11111111-1111-4111-8111-111111111119';
+  const unlinkedCtx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
+    capabilities: ['traveler:contact:verify'] };
+  const linkedCtx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
+    capabilities: ['traveler:contact:verify', 'traveler:work:read'] };
+  let linked = false;
+  let verifyCalls = 0;
+  let releaseFirst;
+  const held = new Promise(resolve => { releaseFirst = resolve; });
+  const srv = server({ context: unlinkedCtx });
+  srv.addRoute('/v1/context', () => json(linked ? linkedCtx : unlinkedCtx));
+  srv.addRoute('/v1/traveler/verify', async () => {
+    verifyCalls++;
+    if (verifyCalls === 1) {
+      await held;
+      return { ok: false, status: 500, json: async () => ({ code: 'INTERNAL_ERROR' }) };
+    }
+    linked = true;
+    return json({ status: 'VERIFIED', challenge_id: challengeId, verified_at: sourceAt, work_id: workId });
+  });
+  const d = environment();
+  const m = mount(d.doc, srv.fetchSession);
+  const html = () => d.e('threadApp').innerHTML;
+  d.input('login-owner', 'guest');
+  await d.click('login');
+  d.input('verify-challenge-id', challengeId);
+  d.input('verify-code', '654321');
+  // 連點兩次只送出一次 verify
+  const firstClick = d.click('verify-traveler');
+  const secondClick = d.click('verify-traveler');
+  releaseFirst();
+  await Promise.all([firstClick, secondClick]);
+  assert.equal(verifyCalls, 1);
+  assert.equal(m.ui.state.pending?.action, 'verify');
+  assert.ok(html().includes('id="recheck-verify-btn"'));
+  assert.match(html(), /驗證結果尚未確認，請重新查核/);
+
+  // 透過查核鈕發現已具讀取權限 -> 解除待查並顯示工作編號輸入
+  linked = true;
+  await d.click('recheck-verify');
+  assert.equal(m.ui.state.pending, undefined);
+  assert.ok(html().includes('id="traveler-work-id"'));
+  assert.ok(!html().includes('id="recheck-verify-btn"'));
+
+  // 同挑戰重送場景：先製造另一筆 500 待查（linked=false），再以同挑戰重送回 200 VERIFIED，不殘留舊待查
+  linked = false;
+  await d.click('logout');
+  d.input('login-owner', 'guest');
+  await d.click('login');
+  srv.addRoute('/v1/traveler/verify', () => {
+    verifyCalls++;
+    if (verifyCalls === 2) return { ok: false, status: 500, json: async () => ({ code: 'INTERNAL_ERROR' }) };
+    linked = true;
+    return json({ status: 'VERIFIED', challenge_id: challengeId, verified_at: sourceAt, work_id: workId });
+  });
+  d.input('verify-challenge-id', challengeId);
+  d.input('verify-code', '654321');
+  await d.click('verify-traveler');
+  assert.equal(m.ui.state.pending?.action, 'verify');
+  d.input('verify-challenge-id', challengeId);
+  d.input('verify-code', '654321');
+  await d.click('verify-traveler');
+  assert.equal(m.ui.state.pending, undefined);
+  assert.ok(html().includes('id="traveler-work-id"') && html().includes(`value="${workId}"`));
+});
+
+test('小項回歸：contact 或 events 缺漏時不提供確認未送達按鈕', async () => {
+  const ctx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
+    capabilities: ['traveler:work:read', 'traveler:contact:read', 'traveler:contact:message', 'traveler:contact:human'] };
+  const work = {
+    work_id: 'booking-1', status: 'RUNNING', order_ref: null, next_step: '請依通知接續',
+    contact: {
+      brand: '溪谷旅行', channel: 'WEB', status: 'AI_ACTIVE', owner_epoch: 1,
+      sessions: [{ channel: 'WEB', status: 'ACTIVE' }],
+      available_actions: ['human', 'ask', 'correct', 'resume'],
+    },
+  };
+  const d = await openTraveler(work, ctx);
+  d.srv.addRoute('/v1/traveler/works/booking-1/ask', () => { throw new Error('network cut'); });
+  d.input('traveler-ask-message', '中斷訊息');
+  await d.click('ask');
+  await d.click('logout');
+  d.input('login-owner', 'guest');
+  await d.click('login');
+  d.input('traveler-work-id', 'booking-1');
+  await d.click('open-traveler-work');
+  // 缺少 contact.events 時不得視為已查核過
+  assert.equal(d.m.ui.state.canDismissPending, false);
+  assert.ok(!d.html().includes('id="dismiss-traveler-pending-btn"'));
+
+  // 補上 contact.events（已實際讀取事件清單且無該 event_id）才開放解除
+  d.work.contact.events = [];
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.canDismissPending, true);
+  assert.ok(d.html().includes('id="dismiss-traveler-pending-btn"'));
+});

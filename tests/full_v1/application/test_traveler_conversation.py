@@ -626,3 +626,174 @@ def test_traveler_verify_gate_and_unlinked_cannot_read_order(chat):
         g.link["revoked_at"] = NOW
     assert chat.get()[0] == 403
     assert chat.post("ask", {"message": "after revoke"})[0] == 403
+
+
+def test_traveler_verify_rolls_back_on_post_verifier_failure_and_handles_replay(chat, monkeypatch):
+    from contextlib import contextmanager
+    from psycopg.errors import UniqueViolation
+
+    tx_log = []
+
+    @contextmanager
+    def recording_tx(tenant):
+        tx_log.append("BEGIN")
+        try:
+            yield chat.app._traveler_work.repository._connection_factory().__enter__()
+        except BaseException:
+            tx_log.append("ROLLBACK")
+            raise
+        else:
+            tx_log.append("COMMIT")
+
+    monkeypatch.setattr(chat.app._traveler_work.repository, "short_tx", recording_tx)
+
+    def make_challenge(*, verified_at=NOW, expires_at=END, subject=ref(4)):
+        return dict(
+            schema_version="1.1",
+            tenant_id=TENANT,
+            challenge=ref(55) | {"id": CHALLENGE_ID},
+            conversation=ref(3),
+            channel_identity=ref(5),
+            subject=subject,
+            method="OTP",
+            issued_at=NOW,
+            verified_at=verified_at,
+            expires_at=expires_at,
+            evidence_ref=ref(8) if verified_at else None,
+        )
+
+    expected = dict(conversation=ref(3), channel_identity=ref(5), subject=ref(4))
+    chat.session = replace(chat.session, capabilities=frozenset({CONTACT_VERIFY}))
+
+    # F10-1: verifier 寫入後讀回失敗 -> 回 200 FAILED 且必須 ROLLBACK（不得 COMMIT）
+    tx_log.clear()
+    chat.grants[READ].link["revoked_at"] = NOW
+    chat.verifier = lambda c, ctx, *, challenge_id, code, key: (
+        tx_log.append("WRITE_LINK_AND_GRANT")
+        or dict(status="VERIFIED", challenge=make_challenge(), expected=expected, work_id=chat.work_id)
+    )
+    st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "654321"})
+    assert (st, res) == (200, {"status": "FAILED", "challenge_id": CHALLENGE_ID})
+    assert tx_log == ["BEGIN", "WRITE_LINK_AND_GRANT", "ROLLBACK"]
+
+    # F10-2: verifier 寫入後主體不符 -> 回 200 MISMATCH 且必須 ROLLBACK
+    tx_log.clear()
+    chat.verifier = lambda c, ctx, *, challenge_id, code, key: (
+        tx_log.append("WRITE_LINK_AND_GRANT")
+        or dict(status="VERIFIED", challenge=make_challenge(subject=ref(99)), expected=expected, work_id=chat.work_id)
+    )
+    st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "654321"})
+    assert (st, res) == (200, {"status": "MISMATCH", "challenge_id": CHALLENGE_ID})
+    assert tx_log == ["BEGIN", "WRITE_LINK_AND_GRANT", "ROLLBACK"]
+
+    # F10-3: verifier 自己回 FAILED（如錯碼） -> 正常 COMMIT 以保留錯碼計數
+    tx_log.clear()
+    chat.verifier = lambda c, ctx, *, challenge_id, code, key: dict(status="FAILED")
+    st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "000000"})
+    assert (st, res) == (200, {"status": "FAILED", "challenge_id": CHALLENGE_ID})
+    assert tx_log == ["BEGIN", "COMMIT"]
+
+    # F11: 底層 UniqueViolation -> ROLLBACK 且回 409 CHALLENGE_ALREADY_USED，不回 500
+    tx_log.clear()
+
+    def dup_error(c, ctx, *, challenge_id, code, key):
+        raise UniqueViolation("duplicate key value violates unique constraint")
+
+    chat.verifier = dup_error
+    st, res, _ = chat.verify({"challenge_id": CHALLENGE_ID, "code": "654321"})
+    assert st == 409 and res["code"] == "CHALLENGE_ALREADY_USED"
+    assert tx_log == ["BEGIN", "ROLLBACK"]
+
+    # 小項 2: 主授權保留原 challenge_id，附屬用途為確定性 UUIDv5 且各用途相異
+    assert traveler_mod.derived_grant_challenge_id(TENANT, CHALLENGE_ID, READ) == CHALLENGE_ID
+    c_read_1 = traveler_mod.derived_grant_challenge_id(TENANT, CHALLENGE_ID, CONTACT_READ)
+    c_read_2 = traveler_mod.derived_grant_challenge_id(TENANT, CHALLENGE_ID, CONTACT_READ)
+    c_msg = traveler_mod.derived_grant_challenge_id(TENANT, CHALLENGE_ID, CONTACT_MESSAGE)
+    assert c_read_1 == c_read_2 and c_read_1 != CHALLENGE_ID and c_read_1 != c_msg
+
+
+def test_establish_verified_link_replays_existing_grant_and_rejects_misuse(monkeypatch):
+    monkeypatch.setattr(ownership, "database_now", lambda _: NOW)
+    monkeypatch.setattr(ownership, "locked_lease", lambda c, tid, **kw: None)
+    monkeypatch.setattr(traveler_mod, "append_verified_identity",
+                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("不應重複寫入 identity_link")))
+    monkeypatch.setattr(traveler_mod.thread_scope, "issue_grant",
+                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("不應重複寫入 session_grant")))
+
+    link_id = ref(71)["id"]
+    grant_read = ref(81)["id"]
+    grant_contact = ref(82)["id"]
+    session_id = ref(12)["id"]
+    case_id = ref(13)["id"]
+    work_id = ref(14)["id"]
+    thread_id = ref(10)["id"]
+    conv_id = ref(3)["id"]
+    ch_ident_id = ref(5)["id"]
+    subject_id = ref(4)["id"]
+    proof_id = ref(8)["id"]
+    challenge = dict(
+        schema_version="1.1", tenant_id=TENANT, challenge=ref(55) | {"id": CHALLENGE_ID},
+        conversation=ref(3), channel_identity=ref(5), subject=ref(4), method="OTP",
+        issued_at=NOW, verified_at=NOW, expires_at=END, evidence_ref=ref(8),
+    )
+    c_contact = traveler_mod.derived_grant_challenge_id(TENANT, CHALLENGE_ID, CONTACT_READ)
+    end_dt = datetime.fromisoformat(END.replace("Z", "+00:00"))
+    now_dt = datetime.fromisoformat(NOW.replace("Z", "+00:00"))
+
+    def make_conn(existing_row, grant_rows):
+        fake = Mock()
+
+        def sql(query, params=()):
+            res = Mock()
+            if "pg_advisory_xact_lock" in query:
+                pass
+            elif "FROM session_grant g" in query:
+                res.fetchone.return_value = existing_row
+            elif "FROM session_grant" in query:
+                res.fetchall.return_value = grant_rows
+            elif "FROM case_record c JOIN work w" in query:
+                res.fetchone.return_value = (2, 1, 1, 3)
+            elif "SELECT count(*) FROM conversation_event" in query:
+                res.fetchone.return_value = (1,)
+            else:
+                pytest.fail(f"unexpected SQL: {query}")
+            return res
+
+        fake.execute.side_effect = sql
+        return fake
+
+    base_row = (
+        grant_read, session_id, case_id, conv_id, link_id, 1, ch_ident_id, subject_id,
+        work_id, READ, "OTP", proof_id, now_dt, now_dt, end_dt, end_dt, "VERIFIED", False,
+    )
+    rows = [
+        (grant_read, READ, work_id, CHALLENGE_ID, end_dt),
+        (grant_contact, CONTACT_READ, work_id, c_contact, end_dt),
+    ]
+    kwargs = dict(
+        tenant_id=TENANT, environment="PRODUCTION", case_id=case_id, work_id=work_id,
+        thread_id=thread_id, session_id=session_id, conversation_id=conv_id,
+        channel_identity_id=ch_ident_id, subject_id=subject_id, link_id=ref(99)["id"],
+        challenge=challenge, grants={READ: work_id, CONTACT_READ: work_id}, expires_at=END,
+    )
+
+    primary, issued = traveler_mod.establish_verified_link(make_conn(base_row, rows), **kwargs)
+    assert primary["identity"]["link"]["id"] == link_id
+    assert primary["identity_grant"]["id"] == grant_read
+    assert primary["challenge"]["challenge"]["id"] == CHALLENGE_ID
+    assert issued[CONTACT_READ]["identity_grant"]["id"] == grant_contact
+
+    revoked_row = (*base_row[:16], "REVOKED", False)
+    with pytest.raises(traveler_mod._VerifyRejected) as exc_rev:
+        traveler_mod.establish_verified_link(make_conn(revoked_row, rows), **kwargs)
+    assert exc_rev.value.status == "FAILED"
+
+    expired_row = (*base_row[:15], now_dt, "VERIFIED", False)
+    with pytest.raises(traveler_mod._VerifyRejected) as exc_exp:
+        traveler_mod.establish_verified_link(make_conn(expired_row, rows), **kwargs)
+    assert exc_exp.value.status == "EXPIRED"
+
+    mismatch_row = (*base_row[:7], ref(99)["id"], *base_row[8:])
+    with pytest.raises(traveler_mod._VerifyRejected) as exc_mis:
+        traveler_mod.establish_verified_link(make_conn(mismatch_row, rows), **kwargs)
+    assert exc_mis.value.status == "MISMATCH"

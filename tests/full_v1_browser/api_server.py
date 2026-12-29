@@ -745,7 +745,7 @@ class JourneyScenario(Scenario):
                 tenant, dict(j.guest.actor), "TRAVELER", full_caps, session_id=b["session"]["id"],
             )
             j.sessions._sessions["traveler"] = j.guest
-            return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=j.work)
+            return dict(status="VERIFIED", challenge=primary_link["challenge"], expected=expected, work_id=j.work)
 
         j = self.journey = prepare_journey(
             conn, self.staff, north, south, self.app_url, claims=self.claims,
