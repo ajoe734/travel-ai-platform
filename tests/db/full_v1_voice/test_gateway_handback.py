@@ -189,8 +189,8 @@ def test_handback_replay_rejects_wrong_actor_revoked_grant_and_cross_tenant(
     snapshot_before = _db_snapshot(conn, ctx, actor_id=orig_actor)
     original_tx = gateway.store.transaction
 
-    # 1. 跨租戶 release 請求
-    with pytest.raises(PermissionError):
+    # 1. 跨租戶 release 請求（於本機路由 admission 層即拒，未進資料庫；跨租戶資料庫證據攔截由步驟 2 驗證）
+    with pytest.raises(PermissionError, match="admission identity changed"):
         gateway.release(tenant_b, b.provider_ref, ctx["transfer"].transfer_id)
     assert _db_snapshot(conn, ctx, actor_id=orig_actor) == snapshot_before
 
@@ -208,7 +208,8 @@ def test_handback_replay_rejects_wrong_actor_revoked_grant_and_cross_tenant(
     # 3. 同租戶但非原交還者的第二位員工
     gateway.store.resume_reader = lambda name, current, epoch: ref(ctx["x"], uid())
     gateway.store.transaction = lambda _r: full_v1.store_transaction(conn, tenant_id=b.tenant_id, actor_id=actor_b)
-    with pytest.raises(PermissionError):
+    expected_wrong_actor = "return owner" if failure == "before" else "unverified transfer handback"
+    with pytest.raises(PermissionError, match=expected_wrong_actor):
         gateway.release(*args, ctx["transfer"].transfer_id)
     assert _db_snapshot(conn, ctx, actor_id=orig_actor) == snapshot_before
 
@@ -393,7 +394,7 @@ def test_formal_thread_runtime_reconcile_after_hangup_restart_and_tier_check(cal
                         lambda **_: pytest.fail("不可重送轉接"))
     context = SimpleNamespace(tenant_id=b.tenant_id, actor=dict(actor_kind="EMPLOYEE", actor_id=orig_actor))
     runtime = threads.ThreadRuntime(
-        connect=lambda: nullcontext(conn), authorize=lambda *_: True, environment="TEST",
+        connect=lambda: nullcontext(conn), authorize=lambda *_: True, environment="MOCK",
         voice=lambda *_: (gateway, "desk"), provider_allowed=lambda *_: True)
 
     def link_count():
