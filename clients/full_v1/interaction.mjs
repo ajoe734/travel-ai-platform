@@ -177,7 +177,7 @@ export class Interaction {
   // - 只在真正的身分終止（logout／revoke）才清空；#reset() 本身（連線中、切店開始時）不清，
   //   否則切店失敗、回退原身分後，原本卡住的動作會因為記憶被清空而在重送時換成新鍵，讓「原請求
   //   稍後才真正落地」與「重送」變成兩筆真正的事件——這正是安全網要防的事。resource 鍵名本身
-  //   已經內含登入身分（owner／tenant_id／subject_kind），不同身分不會撞到同一把鍵，故不需要
+  //   已經內含登入身分（owner／tenant_id／subject_kind／actor_id），不同身分不會撞到同一把鍵，故不需要
   //   另外在識別別人身分時清空。
   // - 一旦這把鍵對應的結果被確定（直接送出就成功拿到 receipt，或 CHECK_ORIGINAL 期間查核出
   //   RESOLVED——不論強證據單次命中、還是弱證據連續兩次確認），立刻淘汰這把鍵（見 submit()
@@ -232,7 +232,7 @@ export class Interaction {
   #activate(api, owner, context) {
     check(text(context.tenant_id) && ['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) &&
       Array.isArray(context.capabilities), 'INVALID_CONTEXT');
-    this.#session = { api, context, identity: [owner, context.tenant_id, context.subject_kind, context.actor_id, context.login_ref] };
+    this.#session = { api, owner, context };
   }
 
   async connect(api, owner) {
@@ -253,8 +253,8 @@ export class Interaction {
   async switchStore(api, destination) {
     const original = this.#session;
     check(original?.context.subject_kind === 'MERCHANT_USER' && text(destination), 'INVALID_STORE');
-    const { context } = original;
-    const [owner, previous, subject, actor, login] = original.identity;
+    const { owner, context } = original;
+    const { tenant_id: previous, subject_kind: subject, actor_id: actor, login_ref: login } = context;
     const managed = context.store_choices !== undefined;
     const choice = context.store_choices?.find(row => row.selection_id === destination);
     if (managed) check(choice && api === original.api, 'INVALID_STORE');
@@ -342,7 +342,7 @@ export class Interaction {
   }
 
   // work 的 take-over／return-to-ai 沒有 verify／reconcile 動作，一旦 #pending 被標成 unknown，
-  // Interaction 自己無法解除，連帶擋住這個資源之後任何動作（見 #resource()：鍵只到 group／id，
+  // Interaction 自己無法解除，連帶擋住這個資源之後任何動作（見 resourceKey()：鍵只到 group／id，
   // 不分動作）。這個方法給應用層明確釋放卡住的 #pending，只有兩種情況可以呼叫：
   // - 已經由別的管道確定這次動作的結果（takeover-evidence，或重讀原 Thread）。
   // - 真人在尚未查到原請求後決定再送，而且伺服器保證同一份租約只成立一次（take-over）。
@@ -350,7 +350,7 @@ export class Interaction {
   // 有 key 時只釋放那一筆。同一個 Thread 上較晚送出、結果仍不明的操作不受影響。
   forget(route, key) {
     check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
-    const resource = JSON.stringify([...this.#session.identity, route.group, route.id]);
+    const resource = this.resourceKey(route);
     if (key === undefined || this.#pending.get(resource)?.key === key) this.#pending.delete(resource);
   }
 
@@ -364,7 +364,7 @@ export class Interaction {
       (pending.action === 'transfer' || (canRetry && notification)), 'STALE_FORM');
     const { api, context } = this.#session;
     const { action, key, body } = pending;
-    const resource = this.#resource();
+    const resource = this.resourceKey();
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending: { action, key, body } };
     try {
@@ -415,7 +415,7 @@ export class Interaction {
         if (draft && (!view.actions.includes('propose') ||
             (draft.case && !view.data.available_cases?.some(c => c.case_id === draft.case)))) this.#drafts.delete(key);
       }
-      const resource = this.#resource();
+      const resource = this.resourceKey();
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
         if (route.group === 'notifications') {
@@ -467,16 +467,18 @@ export class Interaction {
     }
   }
 
-  #resource() {
-    const { group, id } = this.#state.route;
-    return JSON.stringify([...this.#session.identity, group, id]);
+  // 原操作與草稿歸屬由登入者和資源決定。每次登入或切店換發的快照只用於請求與切店核對。
+  resourceKey(route = this.#state.route) {
+    if (!this.#session || !route) return undefined;
+    const { owner, context } = this.#session;
+    return JSON.stringify([owner, context.tenant_id, context.subject_kind, context.actor_id, route.group, route.id]);
   }
 
   #draftKey(action) {
     check(this.#session && this.#state.route && Object.hasOwn(groups[this.#state.route.group], action), 'INVALID_DRAFT');
     const { route, version, data } = this.#state;
     const binding = action === 'submit' ? [data.id, data.revision, data.payload_hash] : version;
-    return JSON.stringify([this.#resource(), action, route.draftId, binding]);
+    return JSON.stringify([this.resourceKey(), action, route.draftId, binding]);
   }
 
   edit(token, action, fields) {
@@ -527,7 +529,7 @@ export class Interaction {
       if (decision.expires_at) check(Date.parse(decision.expires_at) > Date.now(), 'EXPIRED_DECISION');
     }
     const { api, context } = this.#session;
-    const resource = this.#resource();
+    const resource = this.resourceKey();
     const previous = this.#pending.get(resource);
     check(!previous || (previous.unknown && ['verify', 'reconcile'].includes(action)), 'CHECK_ORIGINAL');
     const draft = this.#draftKey(action);
