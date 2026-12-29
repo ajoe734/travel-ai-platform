@@ -640,8 +640,7 @@ Thread 的回覆租約（`reply_lease`），不會變更 Case／Work 的 `curren
 [`tests/db/full_v1_application/test_thread_http.py`](../../../tests/db/full_v1_application/test_thread_http.py)
 `test_line_voice_http_replay_takeover` 的既有正式流程不一致，已於本次修訂補上（該測試檔不在本卡
 `write_scopes`，本卡未改動，僅引用其既有流程作為對照）。沒有活動 Work 的 Thread（`active_work`
-為 `null`）不受此限制，`release` 後直接走 `work.return-to-ai` 即可，因為沒有 Case 層級的所有權
-需要轉移。
+為 `null`）沒有可續辦的 Work，工作台在 `release` 後只重讀原 Thread。
 
 ## access_controls：用戶端只轉發，不重判
 
@@ -770,19 +769,29 @@ Thread 的回覆租約（`reply_lease`），不會變更 Case／Work 的 `curren
 
 ### 續辦 Work 的查核（VOICE-E2E-TRAVEL-01-DEV-62）
 
-`work.take-over` 與 `work.return-to-ai` 的回應中斷後，頁面停在「Work 操作查核中」，不自動重送。
+FV1-UI-WORKSPACE 以 `39343608` 為基線修訂。Thread 有活動 Work 時，按接手先以
+`forms.mjs` 的 `text` 核對原因。空白時提示並聚焦原欄位，`claim` 和 `take-over` 都不送出。
+第一段成功而尚未發出第二段時，`leases` 按 Thread 保留待續辦內容。讀取或欄位驗證
+失敗不構成結果不明。只有 `Interaction.submit()` 建立 Work 操作鍵後才移除該筆 Thread 續辦。
+
+第二段回應中斷或送出中離頁時，`Interaction.pendingWork()` 以原身分、店家及 Work 取得待查鍵。
+從清單、搜尋、通知深連結或原對話進入，均由 `Interaction.checkWorkLease()` 核對。
+重讀 Work 狀態本身不能解除待查。查核與重試不建立第二筆續辦。
 
 | 續辦 | 查核方式 | 查到後 |
 | --- | --- | --- |
-| `take-over` | `takeover-evidence`，以送出時的 Case、Work、attempt 與 epoch 找回本人的 `work.taken_over` | 釋放原 Work，返回 Thread |
-| `return-to-ai` | 重讀原 Thread，`ownership` 須為 `AI_ACTIVE` 且多推進一個 epoch，Case 與 Work 不變 | 同上 |
+| `take-over` | 向原 Thread 送 `takeover-evidence`，用原 Case、Work、attempt 與 epoch 查本人的 `work.taken_over`，須回 `verified:true` | 只解除相符的原鍵。自 Thread 續辦則返回原對話，其他入口重讀工作詳情 |
+| `return-to-ai` | 重讀原 Thread，須為 `AI_ACTIVE` 且 epoch 等於原 `expected_lease.owner_epoch + 1`。同店的活動 Case 與 Work 均須相同。RESUME 可清空 attempt，仍有值時須和原識別相符 | 同上 |
 
-- `take-over` 查不到時顯示「尚未查到」與接手原因，並提供再次送出。這可能是請求沒有送達，也可能還在處理，
-  因此只有真人按下才送出，內容與租約和原請求相同。原請求晚到時，資料庫只成立一次，另一筆得到 409。
-- 查核或讀取暫時失敗時保留接手原因與重新查核，不提供再次送出。
-- 伺服器回 409 時，頁面先查核是否為自己先前的請求已生效。是就返回 Thread，否則顯示衝突，不登出，重試後
-  回到 Thread 依最新租約決定。
-- 查核期間登出、撤權或已離開該畫面時，結果不套用。
+- 若 `take-over` 尚待查，從 Thread 按交還會先核對目前的 Thread、Case、Work、attempt 和 epoch，
+  再查本人接手事件。連按只查一次。核實前不送 `release`，避免先離開 `HUMAN_ACTIVE` 而無法併入 Work。
+- 查無結果或讀取失敗時保留原鍵，可重新查核或返回。僅在 `takeover-evidence` 明確回
+  `verified:false` 且原原因仍在時提供再次送出。真人決定後，`Interaction.resend()` 用原鍵、
+  原原因和原租約送出。原請求晚到時，資料庫只成立一次。重送遇 409 仍查原事件。
+  首次送出遇 409 且查無原事件時顯示衝突，不能當作失聯重送。
+- 同分頁內登出、401、403 或切回唯讀時，依[選店契約](README.md)清除人工輸入。
+  同店同人重驗並恢復寫權後只用原鍵和租約識別查核。未查到時不可重送已清除的內容。
+  離頁、換店或登入中斷前發出的回應不能解除新畫面的待查鍵。
 
 ## 可操作畫面
 
@@ -863,6 +872,9 @@ return-to-ai 串接）。`getElementById()` 只承認目前這次 `innerHTML` �
 - PostgreSQL、真實 PBX／語音 Gateway、供應商收據與正式部署；VOICE-E2E-TRAVEL-01 另行追蹤。
 
 ## 驗收對照（AI_COLLABORATION_GUIDE §0.7）
+
+下表保留歷次退修使用的函式名稱。FV1-UI-WORKSPACE 已把 `returnToAiConfirmed()` 與
+`takeOverOutcome()` 的核對移入 `Interaction.checkWorkLease()`，現行做法見上方「續辦 Work 的查核」。
 
 | # | 驗收鍵 | 實作位置 | 測試 |
 | --- | --- | --- | --- |

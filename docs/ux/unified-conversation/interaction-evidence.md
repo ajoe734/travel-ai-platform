@@ -464,3 +464,84 @@ git archive "$fixed" tests/full_v1/application/test_store_selection.py tests/ful
 - **新候選**　最後文件提交、遠端分支、PR head 及其快速檢查以本卡交審紀錄為準。
   VM 未執行資料庫或瀏覽器。Claude 獨審、核准後的同 SHA 完整檢查及合併由派工流程另記。
   Google 正式稿與設計簽核未驗，手機實機與輔具未驗。未部署、發訊息、付費或執行供應商交易。
+
+## 第七輪 FV1-UI-WORKSPACE（2026-12-29）
+
+### 退修依據與最小重現
+
+Claude 退回 [PR #598](https://github.com/ajoe734/travel-ai-platform/pull/598) 的
+`393436088bc25734cffd8320777627aa3cc66b04`。前一輪 `90979f21` 的受管重登會遺失原操作。
+第六輪保留了 Work 的待查鍵，卻在清除人工輸入時把查核所需的租約識別一起刪掉。
+即使沒登出，從清單開啟也沒有原對話續辦路由。兩者都使已生效的工作無法解除查核。
+
+以 `tests/full_v1_interaction/workbench_decisions.test.mjs` 的 `leaseDesk` 操作原
+`thread-workbench.html` 掛載的 `mount`、`Interaction` 和 `application.mjs`，替換 DOM 和 fetch。
+先令 `POST /v1/threads/t1/claim` 成立，再讓 `POST /v1/workbench/works/s1/take-over` 回 504。
+登出重登後從清單開 s1，按重新查核。交還案例改由 `release` 成立後讓 `return-to-ai` 回 504。
+把「已生效但回應遺失」和「尚未送達」分開，後者另讓原請求晚到，核對同一鍵仍可查明。
+下表編號來自固定的 115 項 TAP，命令與版本見後文。
+
+| 退修與驗收 | 舊版重現 → 修正版結果 | 原始碼依據、修正與證據 | 驗證邊界 |
+| --- | --- | --- | --- |
+| P1-A 重登，UI-01、11、23，J-04、15 | `39343608` 重登後 body 為空，不查原事件。新版受管與外部選店各驗登出、查核時 401、兩種動作及兩種送達結果。已核實就恢復詳情、停止與排程，未核實可返回並再查。 | `Interaction.#clearPrivate` 只保留動作、原鍵、資源內的 work_id、case_id 和原租約的 thread_id、attempt_id、owner_epoch。`pendingWork` 與 `checkWorkLease` 核對原資源。76–91、108–109、113–114。 | 換 owner、actor、店家或唯讀不能代查。403 或重登後畫面與 state 無原因、摘要和未完事項。只涵蓋同分頁。 |
+| P1-A 由 Thread 交還，J-04、15 | 原版會先送 `release`，卻未送 `return-to-ai`。新版原接手未核實時維持 HUMAN_ACTIVE。查明後依序送交還與恢復 AI 各一次，到 AI_ACTIVE。 | `thread-workbench.mjs` 的 `beforeLeaseChange` 核對當前租約再查本人事件。92–95、112。補查發現 `02552bdb` 連按交還時兩次查核會互相中斷，115 固定驗證僅查一次。 | 換 attempt 或登出後晚到均零交還。租約與事件使用合成回應。 |
+| P1-B 離頁，UI-03、11、23，J-11、16，V1-AT-048 | 原版在途返回後收到 504 或受管 A → B → A 後收到 200，重開同一工作仍無法解鎖。新版從清單、搜尋、通知深連結均能查回，返回原列，不重送。 | `Interaction.#load` 和 `#reset` 隔開原請求與新頁。96–107 核對新快照、原鍵、異店同編號零查核。進入點含 `GET /v1/works`、`GET /v1/search?q=tea`、`GET /v1/links/work/s1?source=notification`。 | 測試核對路徑、原鍵、內容與請求次數，沒有呼叫供應商。 |
+| P2 空白原因，UI-11、J-04 | 原版先接手、第二段零送出，畫面卻要求查核。新版空字串或全空白時兩段零寫入，焦點回到原因，補正後各送一次。 | `handle` 沿用 `forms.mjs` 的 `text`，`continueWork` 只在已建立原鍵後移除 Thread 續辦。110、既有「併入 Work 前讀不到 Work」及 FLOW-01。 | DOM 已驗。瀏覽器焦點及 PG 指紋待驗。 |
+| 主動重試與後續功能，UI-10、11、12，V1-AT-047、060 | `ae14dcc3` 可在查核前呼叫重試，交還也會誤認另一 attempt。新版僅查得 `verified:false` 且原原因仍在才可由真人同鍵重送。另一租約不能解鎖。 | `Interaction.resend` 與 `checkWorkLease`，111、114。決定、通知、排程、停止與草稿沿用第五、六輪的正式路徑和回歸。 | 不把已讀、API 受理或解除查核當成工作完成。DEV-71 與原型回歸另列。 |
+
+### 入口、請求與刪改
+
+- 沿用 UX 2.1 原工作台與[選店契約](../../../specs/full_v1/application/README.md)。
+  以 Work 資源查核，移除 `continuation.unknown`、`onWork`、`sendWork`、`settleWork`、
+  `checkTakeOver`、`takeOverOutcome`、`returnToAiConfirmed` 與先刪 pending 再送的分支。
+  `leases` 只管理第一段及尚未送出的內容。`leaseThreadId` 只控制原對話的導覽與焦點。
+  未新增 HTML、API、持久儲存或平行入口。伺服器沿用 `services/application/threads.py`、
+  `services/conversations/work_takeover_evidence.py` 和原租約事件。
+- 先 `GET /v1/workbench/works/{work_id}/status`，接手再
+  `POST /v1/threads/{thread_id}/takeover-evidence`，只帶 `case_id`、`work_id`、`attempt_id`、
+  `owner_epoch`。交還則 `GET /v1/threads/{thread_id}/timeline`，核對同店活動 Case、Work、
+  `AI_ACTIVE`、原 epoch 加一及仍有值的 attempt。核實後從原對話續辦就回到 Thread，
+  從其他入口進入則再讀工作詳情。查無時不清鍵、不自動重送。
+- 桌面 FLOW-01 以 Enter 送出空白原因，檢查聚焦、無 POST 與資料庫指紋不變。CUT-RETURN
+  另在 320 CSS px 以 Enter 接手及交還，分別中斷回應、登出、同人登入、清單開原工作、查核、
+  返回原工作按鈕。斷言上列請求次序、欄位清除、無橫向溢出及零額外寫入。NEG-06 和
+  LOST-TAKEOVER 核對再次送出的鍵及內容完全相同。沿用既有瀏覽器 CI 和案例編號。
+
+### 固定測試比對與本機結果
+
+本輪程式和測試基準為 `3ef16c70a609f3d65d4a6542119933b292395ca9`，含 `origin/dev` 的 `5b2e0837`。
+最初的 35 個重現案例在 `aaf30739`，後續反例在 `87d9c6e9` 與 `d85e6843`。固定最後一版測試，
+以 Node 24.22.3 在工作樹外逐版測試，全部零略過。各版都能載入正式模組並執行完整案例。
+
+| 受測程式 | 通過 | 失敗 | 退出碼 | 失敗案例 |
+| --- | ---: | ---: | ---: | --- |
+| `39343608` | 75 | 40 | 1 | 76–115 |
+| `af190a1c`、`2d913150` 各自 | 76 | 39 | 1 | 76–109、111–115 |
+| `abd31336` | 107 | 8 | 1 | 92–95、111、112、114、115 |
+| `ae14dcc3` | 112 | 3 | 1 | 111、114、115 |
+| `02552bdb` | 114 | 1 | 1 | 115 |
+| `3ef16c70` | 115 | 0 | 0 | 無 |
+
+```bash
+fixed=3ef16c70
+for rev in 39343608 af190a1c 2d913150 abd31336 ae14dcc3 02552bdb "$fixed"; do
+  out=$(mktemp -d)
+  git archive "$rev" clients/full_v1 | tar -xC "$out"
+  git archive "$fixed" tests/full_v1_interaction/{workbench_decisions.test.mjs,workbench_dom.mjs} | tar -xC "$out"
+  code=0
+  node --test-reporter=tap "$out/tests/full_v1_interaction/workbench_decisions.test.mjs" > "$out/compare.tap" || code=$?
+  echo "$rev exit=$code $out/compare.tap"
+  grep -E '^not ok|^# (pass|fail|skipped)' "$out/compare.tap"
+done
+```
+
+- **本機回歸**　`3ef16c70` 使用 Python 3.12.3、pytest 8.3.4、psycopg 3.2.3，執行第五輪「驗證分層與重跑」的 pytest 命令，1,498 通過、0 略過、1,544 則警告，退出 0。四套 Node 各 55、31、89、115 項，共 290 項，已包含在回歸內。
+  固定版 `867d35bb` 的預期失敗另核對。WSGI 直接傳入請求，資料庫和外部服務使用替身。
+  另以既有 `Scenario.handle` 搭配合成清單回應與 DOM，重跑清單、從 Thread 交還及連按三路，
+  每次僅寫入 claim、take-over、release、return-to-ai 各一次，查明後均為 AI_ACTIVE，退出 0。
+- **靜態與原型**　第五輪所列靜態命令、`py_compile`、`node --check`、`git diff --check`
+  退出 0。原件校驗 12 份、清冊單測 12 項、原型 18 項、工作台 11 項及決定內容 6 項通過。
+- **候選及未驗範圍**　最終提交、遠端與 PR head、快速檢查和實際檢出版本記於本卡交審紀錄及
+  [PR #598 checks](https://github.com/ajoe734/travel-ai-platform/pull/598/checks)。
+  VM 禁止啟動服務，未執行 PG 或瀏覽器。Claude 獨審、核准後同 SHA 完整 CI、合併及外部驗收另記。
+  Google 正式稿及視覺簽核未驗。手機實機與輔具未驗。未部署、付費、對外送訊息或執行真實交易。

@@ -265,6 +265,11 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
 - `Interaction.resourceKey` 以 `owner`、`tenant_id`、`subject_kind`、`actor_id`、群組及資源識別原操作。
   `login_ref`、`store_snapshot` 用於核對當次登入與請求。舊請求不得重繪新畫面、覆寫輸入或解除待查核狀態。
   未確定的操作跨登入只留原鍵及查核必要識別，同店同身分重驗後查回原資源，不能換鍵再送。
+- `take-over`、`return-to-ai` 送出後，待查鍵歸屬原 Work。同一分頁中登出、登入失效或撤權，
+  除動作及原鍵外只留資源中的 `work_id`、`case_id` 及 `expected_lease` 的 `thread_id`、
+  `attempt_id`、`owner_epoch`。不保留原因、摘要與未完事項。重驗後可從工作清單、搜尋或通知
+  [查核原租約](timeline.md)。查無結果可返回，不自動重送。
+  同一工作仍有接手待查時，須核實當時的接手事件和目前租約相符，才能從 Thread 交還。
 - 依[互動契約](../../../docs/sd/full-v1-interaction-contract.md)，`401` 進入 `EXPIRED`，立即清空畫面、
   導覽與批准。分頁記憶體中的未送草稿須等原身分重驗，且資源、權限、草稿編號及版本仍相符才能讀回。
   重驗或選店成功但已失去該店工作台寫權時，清除該店該身分的草稿、重送原文、轉接收據與待續辦摘要。
