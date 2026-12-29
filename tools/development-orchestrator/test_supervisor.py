@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import types
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import unittest
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from adapters.base import DeliveryResult
 from control_plane.runtime import supervisor_runtime as supervisor
 from orchestrator_test_support import DispatchEnvironmentIsolation, EvidenceOutputIsolation
 from common import load_rotation_cooldowns
+from test_worktree_maintenance import _isolated_proc_dir, _live_child_proc, _unreadable_proc
 from worker_tree_guard import _worker_tree_guard_matches, worker_tree_guard_settings
 
 
@@ -28,6 +30,23 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         text=True,
         capture_output=True,
         check=True,
+    )
+
+
+def _patch_worktree_proc(proc: Path):
+    # maintain_disk_guard 沒有 proc 參數，只在它使用的匯入位置綁定測試目錄。
+    return mock.patch.multiple(
+        supervisor,
+        prune_stale_worker_worktrees=partial(supervisor.prune_stale_worker_worktrees, proc=proc),
+        _prune_worktree_archive=partial(supervisor._prune_worktree_archive, proc=proc),
+    )
+
+
+def _patch_artifact_proc(proc: Path):
+    return mock.patch.multiple(
+        supervisor,
+        prune_runtime_artifacts=partial(supervisor.prune_runtime_artifacts, proc=proc),
+        prune_stale_releases=partial(supervisor.prune_stale_releases, proc=proc),
     )
 
 
@@ -6562,6 +6581,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                     else mock.patch.object(shutil, "copy2", side_effect=OSError(errno.ENOSPC, "No space left on device"))
                 )
                 with (
+                    _isolated_proc_dir(base) as iso_proc,
+                    _patch_worktree_proc(iso_proc),
                     mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                     mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                     mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -6645,7 +6666,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             self.assertEqual(len(blocked), 6, blocked)
 
     def test_disk_guard_archives_unicode_and_trailing_space_paths_without_data_loss(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, _isolated_proc_dir(Path(tmpdir)) as iso_proc:
             base = Path(tmpdir).resolve()
             root = base / "repo"
             archive_root = base / "archive"
@@ -6688,6 +6709,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             state: dict = {}
             low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
             with (
+                _patch_worktree_proc(iso_proc),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                 mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -6716,7 +6738,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             os.utime(wt_del, (old, old))
             del_archive = base / "archive-del"
             del_result = supervisor.prune_stale_worker_worktrees(
-                config, {"workers": {}}, {"archive_root": str(del_archive)}
+                config, {"workers": {}}, {"archive_root": str(del_archive)}, proc=iso_proc
             )
             self.assertEqual((del_result["removed"], del_result["archived"], del_result["failed"]), (1, 1, 0), del_result)
             del_bundle = next(del_archive.iterdir())
@@ -6740,7 +6762,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
 
             with mock.patch.object(Path, "exists", fake_exists):
                 miss_result = supervisor.prune_stale_worker_worktrees(
-                    config, {"workers": {}}, {"archive_root": str(miss_archive)}
+                    config, {"workers": {}}, {"archive_root": str(miss_archive)}, proc=iso_proc
                 )
             self.assertEqual((miss_result["removed"], miss_result["archived"], miss_result["failed"]), (0, 0, 1), miss_result)
             self.assertTrue(ghost.exists())
@@ -6766,6 +6788,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             }
             low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
             with (
+                _isolated_proc_dir(root) as iso_proc,
+                _patch_artifact_proc(iso_proc),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                 mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
@@ -7021,6 +7045,17 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
         import sys
         from control_plane.infra import scratch_cleanup
 
+        def check_both(config, state, proc, wt, expected, *, child=None, refresh=False):
+            for entry in ("maintain_disk_guard", "cleanup_inactive_worker_worktrees"):
+                if refresh and entry == "cleanup_inactive_worker_worktrees":
+                    os.utime(wt, None)
+                result = self._run_cleanup_entry(entry, config, state, proc)
+                self.assertEqual((result["removed"], result["archived"], result["failed"]), (0, 0, 0), result)
+                self.assertEqual(result["errors"], [], result)
+                self.assertEqual((wt / "only-copy.txt").read_text(encoding="utf-8"), expected)
+                if child is not None:
+                    self.assertEqual(os.readlink(f"/proc/{child.pid}/cwd"), str(wt))
+
         # Case 1: Live child process with cwd=wt
         with tempfile.TemporaryDirectory() as tmpdir:
             base = Path(tmpdir).resolve()
@@ -7040,26 +7075,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             )
             try:
                 config = self._maintenance_config(root, archive_root)
-                low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
-                state: dict = {}
-                with (
-                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                    mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                ):
-                    supervisor.maintain_disk_guard(config, state)
-                self.assertEqual(state["disk_guard"]["last_cleanup"]["removed"], 0, state["disk_guard"]["last_cleanup"])
-                self.assertEqual(state["disk_guard"]["last_cleanup"]["archived"], 0, state["disk_guard"]["last_cleanup"])
-                self.assertTrue((wt / "only-copy.txt").exists())
-                self.assertNotIn("(deleted)", os.readlink(f"/proc/{child.pid}/cwd"))
-
-                # cleanup_inactive_worker_worktrees also protects it
-                os.utime(wt, None)
-                supervisor.cleanup_inactive_worker_worktrees(config, state)
-                self.assertTrue((wt / "only-copy.txt").exists())
-                self.assertNotIn("(deleted)", os.readlink(f"/proc/{child.pid}/cwd"))
+                with _isolated_proc_dir(base, live_pids=[child.pid]) as proc:
+                    check_both(config, {}, proc, wt, "live cwd\n", child=child, refresh=True)
             finally:
                 child.terminate()
                 child.wait(timeout=10)
@@ -7080,24 +7097,9 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             old = datetime.now(timezone.utc).timestamp() - 4 * 86400
             os.utime(wt, (old, old))
             config = self._maintenance_config(root, archive_root)
-            low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
             state = {"workers": {run_id: {"status": "running", "workspace_root": str(root)}}}
-            with (
-                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-            ):
-                supervisor.maintain_disk_guard(config, state)
-            self.assertEqual(state["disk_guard"]["last_cleanup"]["removed"], 0, state["disk_guard"]["last_cleanup"])
-            self.assertEqual(state["disk_guard"]["last_cleanup"]["archived"], 0, state["disk_guard"]["last_cleanup"])
-            self.assertTrue((wt / "only-copy.txt").exists())
-
-            # Even fresh wt is protected from cleanup_inactive_worker_worktrees
-            os.utime(wt, None)
-            supervisor.cleanup_inactive_worker_worktrees(config, state)
-            self.assertTrue((wt / "only-copy.txt").exists())
+            with _isolated_proc_dir(base) as proc:
+                check_both(config, state, proc, wt, "active run\n", refresh=True)
 
         # Case 3: Open in_progress task referencing wt/only-copy.txt
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -7116,45 +7118,25 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 encoding="utf-8",
             )
             config = self._maintenance_config(root, archive_root)
-            low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
-            state = {}
-            with (
-                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-            ):
-                supervisor.maintain_disk_guard(config, state)
-            self.assertEqual(state["disk_guard"]["last_cleanup"]["removed"], 0, state["disk_guard"]["last_cleanup"])
-            self.assertEqual(state["disk_guard"]["last_cleanup"]["archived"], 0, state["disk_guard"]["last_cleanup"])
-            self.assertTrue((wt / "only-copy.txt").exists())
+            with _isolated_proc_dir(base) as proc:
+                check_both(config, {}, proc, wt, "open task\n")
 
-            supervisor.cleanup_inactive_worker_worktrees(config, state)
-            self.assertTrue((wt / "only-copy.txt").exists())
-
-            # Positive control: closing the task allows idle wt to be reclaimed.
-            (root / "ai-status.json").write_text(
-                json.dumps({"tasks": [{"id": "OPEN-D", "status": "done", "next": f"Done {wt}/only-copy.txt"}]}),
-                encoding="utf-8",
-            )
-            state_idle: dict = {}
-            with (
-                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-            ):
-                supervisor.maintain_disk_guard(config, state_idle)
-            self.assertEqual(state_idle["disk_guard"]["last_cleanup"]["removed"], 1, state_idle["disk_guard"]["last_cleanup"])
-            self.assertEqual(state_idle["disk_guard"]["last_cleanup"]["archived"], 1, state_idle["disk_guard"]["last_cleanup"])
-            self.assertFalse(wt.exists())
+                # Positive control: closing the task allows idle wt to be reclaimed.
+                (root / "ai-status.json").write_text(
+                    json.dumps({"tasks": [{"id": "OPEN-D", "status": "done", "next": f"Done {wt}/only-copy.txt"}]}),
+                    encoding="utf-8",
+                )
+                idle_cleanup = self._run_cleanup_entry("maintain_disk_guard", config, {}, proc)
+                self.assertEqual(idle_cleanup["removed"], 1, idle_cleanup)
+                self.assertEqual(idle_cleanup["archived"], 1, idle_cleanup)
+                self.assertEqual(idle_cleanup["failed"], 0, idle_cleanup)
+                self.assertEqual(idle_cleanup["errors"], [], idle_cleanup)
+                self.assertFalse(wt.exists())
 
     def test_dirty_worktree_archive_preserves_staged_crlf_bytes_and_refuses_unverified_force_remove(self) -> None:
         from control_plane.infra import worktree_maintenance
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir, _isolated_proc_dir(Path(tmpdir)) as iso_proc:
             base = Path(tmpdir).resolve()
             root = base / "repo"
             archive_root = base / "archive"
@@ -7175,6 +7157,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
             state: dict = {}
             with (
+                _patch_worktree_proc(iso_proc),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                 mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -7213,7 +7196,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
 
             with mock.patch.object(Path, "write_bytes", corrupt_patch):
                 res = worktree_maintenance.prune_stale_worker_worktrees(
-                    config, {"workers": {}}, {"archive_root": str(bad_archive)}
+                    config, {"workers": {}}, {"archive_root": str(bad_archive)}, proc=iso_proc
                 )
             self.assertEqual((res["removed"], res["archived"], res["failed"]), (0, 0, 1), res)
             self.assertTrue(wt2.exists())
@@ -7239,6 +7222,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
             state = {"workers": {"live": {"run_id": "live", "status": "running", "pid": 99999}}}
             with (
+                _isolated_proc_dir(base) as iso_proc,
+                _patch_worktree_proc(iso_proc),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                 mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -7277,6 +7262,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 return real_capture_bytes(worktree, args, timeout=timeout)
 
             with (
+                _isolated_proc_dir(base) as iso_proc,
+                _patch_worktree_proc(iso_proc),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                 mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -7486,6 +7473,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             config = self._maintenance_config(root, archive_root)
             state: dict = {}
             with (
+                _isolated_proc_dir(base) as iso_proc,
+                _patch_worktree_proc(iso_proc),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                 mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -7526,6 +7515,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             config = self._maintenance_config(root, archive_root)
             state: dict = {}
             with (
+                _isolated_proc_dir(base) as iso_proc,
+                _patch_worktree_proc(iso_proc),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                 mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -7555,6 +7546,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             config = self._maintenance_config(root, archive_root)
             state: dict = {}
             with (
+                _isolated_proc_dir(base) as iso_proc,
+                _patch_worktree_proc(iso_proc),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                 mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -7569,11 +7562,55 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest.get("deleted_files"), ["README.md"], manifest)
 
+    def _run_cleanup_entry(self, entry_point: str, config: dict, state: dict, proc: Path) -> dict:
+        if entry_point == "cleanup_inactive_worker_worktrees":
+            supervisor.cleanup_inactive_worker_worktrees(config, state, proc=proc)
+            return state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+
+        self.assertEqual(entry_point, "maintain_disk_guard")
+        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
+        with (
+            _patch_worktree_proc(proc),
+            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+            mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+            mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+            mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+        ):
+            supervisor.maintain_disk_guard(config, state)
+        return state["disk_guard"]["last_cleanup"]
+
+    def _check_process_guards(
+        self, entry_point: str, config: dict, workers: dict, *, base: Path, cwd: Path, files: dict[Path, str],
+    ) -> None:
+        # 任務／批准已解除。每次用新的維護狀態，避免節流讓後續檢查沒有執行。
+        for after_first_scan in (False, True):
+            with _unreadable_proc(base, after_first_scan=after_first_scan) as proc:
+                result = self._run_cleanup_entry(entry_point, config, {"workers": workers}, proc)
+            self.assertEqual((result["removed"], result["archived"]), (0, 0), result)
+            errors = " ".join(result["errors"])
+            self.assertIn("process query failed", errors, result)
+            self.assertIn("(0): Permission denied", errors, result)
+            if after_first_scan:
+                self.assertIn("worktree preserved: query failed", errors, result)
+                self.assertGreaterEqual(result["failed"], 1, result)
+            else:
+                self.assertEqual(result["checked"], 0, result)
+            for path, expected in files.items():
+                self.assertEqual(path.read_text(encoding="utf-8"), expected)
+
+        with _live_child_proc(base, cwd=cwd) as (proc, pid):
+            result = self._run_cleanup_entry(entry_point, config, {"workers": workers}, proc)
+            self.assertEqual((result["removed"], result["archived"], result["failed"]), (0, 0, 0), result)
+            self.assertEqual(result["errors"], [], result)
+            self.assertEqual(os.readlink(f"/proc/{pid}/cwd"), str(cwd))
+            for path, expected in files.items():
+                self.assertEqual(path.read_text(encoding="utf-8"), expected)
+
     def test_d1_open_task_relative_and_absolute_worktree_refs_protected_in_both_entry_points(self) -> None:
         from common import canonical_relpath
 
         old = datetime.now(timezone.utc).timestamp() - 4 * 86400
-        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
 
         for entry_point in ("maintain_disk_guard", "cleanup_inactive_worker_worktrees"):
             with self.subTest(entry_point=entry_point):
@@ -7589,66 +7626,37 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                     config = self._maintenance_config(root, archive_root)
                     rel_ref = canonical_relpath(config, wt / "only-copy.txt")
                     self.assertFalse(Path(rel_ref).is_absolute(), rel_ref)
-                    (root / "ai-status.json").write_text(
-                        json.dumps({
-                            "tasks": [{
-                                "id": "NOTE-TASK",
-                                "status": "in_progress",
-                                "artifacts": [rel_ref],
-                                "next": f"Preserve {rel_ref}",
-                            }]
-                        }),
-                        encoding="utf-8",
-                    )
-                    state: dict = {}
-                    if entry_point == "maintain_disk_guard":
-                        with (
-                            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                            mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                            mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                            mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                        ):
-                            supervisor.maintain_disk_guard(config, state)
-                        cleanup = state["disk_guard"]["last_cleanup"]
-                    else:
-                        supervisor.cleanup_inactive_worker_worktrees(config, state)
-                        cleanup = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
-                    self.assertEqual((cleanup["removed"], cleanup["archived"]), (0, 0), cleanup)
-                    self.assertTrue((wt / "only-copy.txt").exists())
 
-                    # Positive control: closing the card allows reclaim.
-                    (root / "ai-status.json").write_text(
-                        json.dumps({
-                            "tasks": [{
-                                "id": "NOTE-TASK",
-                                "status": "done",
-                                "artifacts": [rel_ref],
-                                "next": f"Done {rel_ref}",
-                            }]
-                        }),
-                        encoding="utf-8",
+                    task = {
+                        "id": "NOTE-TASK", "status": "in_progress",
+                        "artifacts": [rel_ref], "next": f"Preserve {rel_ref}",
+                    }
+                    board = root / "ai-status.json"
+                    board.write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+                    with _isolated_proc_dir(base) as proc:
+                        cleanup = self._run_cleanup_entry(entry_point, config, {}, proc)
+                    self.assertEqual((cleanup["removed"], cleanup["archived"], cleanup["failed"]), (0, 0, 0), cleanup)
+                    self.assertEqual(cleanup["errors"], [], cleanup)
+                    only_copy = wt / "only-copy.txt"
+                    self.assertEqual(only_copy.read_text(encoding="utf-8"), "relative ref protected\n")
+
+                    task.update(status="done", next=f"Done {rel_ref}")
+                    board.write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+                    self._check_process_guards(
+                        entry_point, config, {}, base=base, cwd=wt, files={only_copy: "relative ref protected\n"},
                     )
-                    state_done: dict = {}
-                    if entry_point == "maintain_disk_guard":
-                        with (
-                            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                            mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                            mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                            mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                        ):
-                            supervisor.maintain_disk_guard(config, state_done)
-                        done_cleanup = state_done["disk_guard"]["last_cleanup"]
-                    else:
-                        supervisor.cleanup_inactive_worker_worktrees(config, state_done)
-                        done_cleanup = state_done["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                    with _isolated_proc_dir(base) as proc:
+                        done_cleanup = self._run_cleanup_entry(entry_point, config, {}, proc)
                     self.assertEqual((done_cleanup["removed"], done_cleanup["archived"]), (1, 1), done_cleanup)
+                    self.assertEqual(done_cleanup["failed"], 0, done_cleanup)
+                    self.assertEqual(done_cleanup["errors"], [], done_cleanup)
                     self.assertFalse(wt.exists())
+                    archived = list(archive_root.glob("*/files/only-copy.txt"))
+                    self.assertEqual(len(archived), 1, archived)
+                    self.assertEqual(archived[0].read_text(encoding="utf-8"), "relative ref protected\n")
 
     def test_b_nested_protected_worktree_prevents_ancestor_removal_in_both_entry_points(self) -> None:
         old = datetime.now(timezone.utc).timestamp() - 4 * 86400
-        low_snap = self._snapshot(free_gb=2.0, usage_percent=96.67)
 
         for entry_point in ("maintain_disk_guard", "cleanup_inactive_worker_worktrees"):
             with self.subTest(entry_point=entry_point):
@@ -7671,57 +7679,34 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                     os.utime(outer, (old, old))
 
                     config = self._maintenance_config(root, archive_root)
-                    state: dict = {
-                        "workers": {
-                            "suspended-verif": {
-                                "status": "suspended_approval",
-                                "workspace_root": str(inner),
-                            }
-                        }
-                    }
-                    if entry_point == "maintain_disk_guard":
-                        with (
-                            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                            mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                            mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                            mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                        ):
-                            supervisor.maintain_disk_guard(config, state)
-                        cleanup = state["disk_guard"]["last_cleanup"]
-                    else:
-                        supervisor.cleanup_inactive_worker_worktrees(config, state)
-                        cleanup = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
 
-                    self.assertEqual((cleanup["removed"], cleanup["archived"]), (0, 0), cleanup)
-                    self.assertTrue((outer / "notes.txt").exists())
-                    self.assertTrue((inner / "only-copy.txt").exists())
-
-                    # Positive control: once inner worker is completed, deepest-first cleans inner then outer.
-                    state_done: dict = {
-                        "workers": {
-                            "suspended-verif": {
-                                "status": "completed",
-                                "workspace_root": str(inner),
-                            }
-                        }
+                    workers = {
+                        "suspended-verif": {"status": "suspended_approval", "workspace_root": str(inner)}
                     }
-                    if entry_point == "maintain_disk_guard":
-                        with (
-                            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                            mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                            mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                            mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                        ):
-                            supervisor.maintain_disk_guard(config, state_done)
-                        done_cleanup = state_done["disk_guard"]["last_cleanup"]
-                    else:
-                        supervisor.cleanup_inactive_worker_worktrees(config, state_done)
-                        done_cleanup = state_done["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                    files = {
+                        outer / "notes.txt": "outer notes\n",
+                        inner / "only-copy.txt": "inner protected copy\n",
+                    }
+                    with _isolated_proc_dir(base) as proc:
+                        cleanup = self._run_cleanup_entry(entry_point, config, {"workers": workers}, proc)
+                    self.assertEqual((cleanup["removed"], cleanup["archived"], cleanup["failed"]), (0, 0, 0), cleanup)
+                    self.assertEqual(cleanup["errors"], [], cleanup)
+                    for path, expected in files.items():
+                        self.assertEqual(path.read_text(encoding="utf-8"), expected)
+
+                    workers["suspended-verif"]["status"] = "completed"
+                    self._check_process_guards(entry_point, config, workers, base=base, cwd=inner, files=files)
+                    with _isolated_proc_dir(base) as proc:
+                        done_cleanup = self._run_cleanup_entry(entry_point, config, {"workers": workers}, proc)
                     self.assertEqual((done_cleanup["removed"], done_cleanup["archived"]), (2, 2), done_cleanup)
+                    self.assertEqual(done_cleanup["failed"], 0, done_cleanup)
+                    self.assertEqual(done_cleanup["errors"], [], done_cleanup)
                     self.assertFalse(outer.exists())
                     self.assertFalse(inner.exists())
+                    for path, expected in files.items():
+                        archived = list(archive_root.glob(f"*/files/{path.name}"))
+                        self.assertEqual(len(archived), 1, archived)
+                        self.assertEqual(archived[0].read_text(encoding="utf-8"), expected)
 
     def test_d_archive_prune_protects_open_task_live_process_and_query_failure(self) -> None:
         import sys
@@ -7739,7 +7724,10 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
             (wt / "only-copy.txt").write_text("sole archive backup\n", encoding="utf-8")
             config = self._maintenance_config(root, archive_root)
-            res = worktree_maintenance.release_inactive_worker_worktrees(config, {"workers": {}}, None)
+            with _isolated_proc_dir(base) as setup_proc:
+                res = worktree_maintenance.release_inactive_worker_worktrees(
+                    config, {"workers": {}}, None, proc=setup_proc
+                )
             self.assertEqual((res["removed"], res["archived"]), (1, 1), res)
             bundles = list(archive_root.iterdir())
             self.assertEqual(len(bundles), 1)
@@ -7791,32 +7779,35 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                                 (root / "ai-status.json").write_text("{broken-json", encoding="utf-8")
 
                             state: dict = {}
-                            proc_patch = (
-                                mock.patch.object(
-                                    worktree_maintenance,
-                                    "_safe_process_reference_texts",
-                                    return_value=(None, "process query failed: mocked"),
-                                )
+                            proc_source = (
+                                _unreadable_proc(base)
                                 if scenario == "proc_unreadable"
-                                else mock.patch.object(supervisor, "maintain_resource_guard", return_value=False)
+                                else _isolated_proc_dir(base, live_pids=[child.pid] if child else ())
                             )
                             with (
+                                proc_source as run_proc,
+                                _patch_worktree_proc(run_proc),
                                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                                 mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
                                 mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
                                 mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                                proc_patch,
                             ):
                                 supervisor.maintain_disk_guard(config, state)
 
-                            prune_rec = state["disk_guard"].get("last_archive_prune") or {"removed": 0}
+                            prune_rec = state["disk_guard"]["last_archive_prune"]
                             if scenario == "unreferenced_control":
                                 self.assertEqual(prune_rec["removed"], 1, prune_rec)
                                 self.assertFalse(bundle.exists())
                             else:
                                 self.assertEqual(prune_rec["removed"], 0, prune_rec)
-                                self.assertTrue(backup_file.exists(), f"{prune_mode}/{scenario} deleted {backup_file}")
+                                if scenario == "proc_unreadable":
+                                    self.assertIn("process query failed", prune_rec["errors"][0], prune_rec)
+                                elif scenario == "status_unreadable":
+                                    self.assertIn("unreadable status_file", prune_rec["errors"][0], prune_rec)
+                                else:
+                                    self.assertEqual(prune_rec.get("errors", []), [], prune_rec)
+                                self.assertEqual(backup_file.read_text(encoding="utf-8"), "sole archive backup\n")
                         finally:
                             if child is not None:
                                 if child.stdin is not None:
@@ -7876,19 +7867,20 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                         os.utime(wt, (four_days_ago, four_days_ago))
                         config = self._maintenance_config(root, archive_root)
                         state: dict = {"workers": {}}
-                        if entrypoint == "disk_guard":
-                            with (
-                                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                            ):
-                                supervisor.maintain_disk_guard(config, state)
-                            res = state["disk_guard"]["last_cleanup"]
-                        else:
-                            worktree_maintenance.cleanup_inactive_worker_worktrees(config, state)
-                            res = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                        with _isolated_proc_dir(base) as iso_proc, _patch_worktree_proc(iso_proc):
+                            if entrypoint == "disk_guard":
+                                with (
+                                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                                    mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                                ):
+                                    supervisor.maintain_disk_guard(config, state)
+                                res = state["disk_guard"]["last_cleanup"]
+                            else:
+                                worktree_maintenance.cleanup_inactive_worker_worktrees(config, state, proc=iso_proc)
+                                res = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
 
                         self.assertEqual((res["removed"], res["archived"]), (0, 0), res)
                         self.assertTrue(wt.exists(), f"{entrypoint}/{scenario} deleted {wt}")
@@ -7978,35 +7970,40 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 # Normal default maintain_disk_guard -> prune_runtime_artifacts: only unreferenced.log removed.
                 state: dict = {}
                 with (
-                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                    mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
-                    mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
-                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                    _isolated_proc_dir(base, live_pids=[child.pid]) as live_proc,
+                    _patch_artifact_proc(live_proc),
                 ):
-                    supervisor.maintain_disk_guard(config, state)
+                    with (
+                        mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                        mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                        mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                    ):
+                        supervisor.maintain_disk_guard(config, state)
 
-                ret = state["disk_guard"].get("last_artifact_retention") or {}
-                self.assertEqual(ret.get("removed"), 1, ret)
-                self.assertFalse(unref_log.exists())
-                self.assertTrue(log_ref.exists())
-                self.assertTrue(result_ref.exists())
-                self.assertTrue(held_file.exists())
-                self.assertEqual(ret["directories"]["logs"]["skipped_referenced"], 1, ret)
-                self.assertEqual(ret["directories"]["worker-results"]["skipped_referenced"], 1, ret)
-                self.assertEqual(ret["directories"]["chair-reviews"]["skipped_referenced"], 1, ret)
-                child_fds = [os.readlink(p) for p in (Path("/proc") / str(child.pid) / "fd").iterdir() if p.is_symlink()]
-                self.assertIn(str(held_file), child_fds)
-                self.assertFalse(any("(deleted)" in fd for fd in child_fds), child_fds)
+                    ret = state["disk_guard"].get("last_artifact_retention") or {}
+                    self.assertEqual(ret.get("errors", []), [], ret)
+                    self.assertEqual(ret.get("removed"), 1, ret)
+                    self.assertFalse(unref_log.exists())
+                    self.assertTrue(log_ref.exists())
+                    self.assertTrue(result_ref.exists())
+                    self.assertTrue(held_file.exists())
+                    self.assertEqual(ret["directories"]["logs"]["skipped_referenced"], 1, ret)
+                    self.assertEqual(ret["directories"]["worker-results"]["skipped_referenced"], 1, ret)
+                    self.assertEqual(ret["directories"]["chair-reviews"]["skipped_referenced"], 1, ret)
+                    child_fds = [os.readlink(p) for p in (Path("/proc") / str(child.pid) / "fd").iterdir() if p.is_symlink()]
+                    self.assertIn(str(held_file), child_fds)
+                    self.assertFalse(any("(deleted)" in fd for fd in child_fds), child_fds)
 
-                # Fail-closed when status_file is corrupt or proc is unreadable.
-                unref_log2 = orch / "logs" / "unreferenced2.log"
-                unref_log2.write_text("x\n", encoding="utf-8")
-                os.utime(unref_log2, (fifteen_days_ago, fifteen_days_ago))
-                valid_status = status_path.read_text(encoding="utf-8")
-                status_path.write_text("{corrupt", encoding="utf-8")
-                bad_board = artifact_retention.prune_runtime_artifacts(config, {})
+                    # Fail-closed when status_file is corrupt or proc is unreadable.
+                    unref_log2 = orch / "logs" / "unreferenced2.log"
+                    unref_log2.write_text("x\n", encoding="utf-8")
+                    os.utime(unref_log2, (fifteen_days_ago, fifteen_days_ago))
+                    valid_status = status_path.read_text(encoding="utf-8")
+                    status_path.write_text("{corrupt", encoding="utf-8")
+                    bad_board = artifact_retention.prune_runtime_artifacts(config, {}, proc=live_proc)
                 self.assertEqual(bad_board["removed"], 0, bad_board)
                 self.assertTrue(bad_board["errors"], bad_board)
                 self.assertTrue(unref_log2.exists())
@@ -8026,7 +8023,9 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 child.wait(timeout=5)
 
             # After child exits (FD closed), held_file is eligible and pruned.
-            after = artifact_retention.prune_runtime_artifacts(config, {})
+            with _isolated_proc_dir(base) as clean_proc:
+                after = artifact_retention.prune_runtime_artifacts(config, {}, proc=clean_proc)
+            self.assertEqual(after.get("errors", []), [], after)
             self.assertFalse(held_file.exists(), after)
             self.assertTrue(log_ref.exists())
             self.assertTrue(result_ref.exists())
@@ -8412,19 +8411,20 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                         os.utime(wt, (four_days_ago, four_days_ago))
                         config = self._maintenance_config(root, archive_root)
                         state: dict = {"workers": {}}
-                        if entrypoint == "disk_guard":
-                            with (
-                                mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                                mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                                mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                                mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
-                                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
-                            ):
-                                supervisor.maintain_disk_guard(config, state)
-                            res = state["disk_guard"]["last_cleanup"]
-                        else:
-                            worktree_maintenance.cleanup_inactive_worker_worktrees(config, state)
-                            res = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
+                        with _isolated_proc_dir(base) as iso_proc, _patch_worktree_proc(iso_proc):
+                            if entrypoint == "disk_guard":
+                                with (
+                                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                                    mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                                    mock.patch.object(supervisor, "prune_stale_releases", return_value={"removed": 0}),
+                                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                                ):
+                                    supervisor.maintain_disk_guard(config, state)
+                                res = state["disk_guard"]["last_cleanup"]
+                            else:
+                                worktree_maintenance.cleanup_inactive_worker_worktrees(config, state, proc=iso_proc)
+                                res = state["maintenance"]["worker_workspace_cleanup"]["last_result"]
 
                         if scenario == "reachable_detached_with_notes":
                             self.assertEqual((res["removed"], res["archived"], res["failed"]), (1, 1, 0), res)
@@ -8524,7 +8524,10 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                             )
 
                         def _run_disk_guard() -> dict:
+                            live_pids = [child.pid] if child is not None else []
                             with (
+                                _isolated_proc_dir(base, live_pids=live_pids, self_fds=held_handle is not None) as iso_proc,
+                                _patch_artifact_proc(iso_proc),
                                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                                 mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
@@ -8574,7 +8577,9 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                             self.assertEqual(ret.get("removed"), 0, ret)
                         if scenario == "symlink_escape":
                             self.assertTrue(ret.get("errors"), f"expected symlink refusal error: {ret}")
-                        elif scenario == "self_fd":
+                        else:
+                            self.assertEqual(ret.get("errors", []), [], (scenario, ret))
+                        if scenario == "self_fd":
                             own_fds = [os.readlink(p) for p in Path("/proc/self/fd").iterdir() if p.is_symlink()]
                             self.assertFalse(any("(deleted)" in fd and str(report) in fd for fd in own_fds), own_fds)
                         elif scenario == "late_child_fd":
@@ -8660,35 +8665,39 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             self.addCleanup(lambda: pid_dir.exists() and pid_dir.chmod(0o700))
             try:
                 with (
-                    mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}),
-                    mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
-                    mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
-                    mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
-                    mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
-                    mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
-                    mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                    _isolated_proc_dir(base, live_pids=[child.pid]) as live_proc,
+                    _patch_artifact_proc(live_proc),
                 ):
-                    supervisor.maintain_disk_guard(config, state)
+                    with (
+                        mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}),
+                        mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+                        mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+                        mock.patch.object(supervisor, "prune_stale_worker_worktrees", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "_prune_worktree_archive", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
+                        mock.patch.object(supervisor, "disk_usage_snapshot", return_value=low_snap),
+                    ):
+                        supervisor.maintain_disk_guard(config, state)
 
-                rp = state["disk_guard"].get("last_release_prune") or {}
-                self.assertTrue(rp.get("ok"), rp)
-                self.assertEqual(rp.get("removed"), 1, rp)
-                self.assertFalse(rel3.exists(), rp)
-                self.assertTrue((rel1 / "README.md").exists(), rp)
-                self.assertTrue(rel2.exists(), rp)
-                self.assertNotIn("(deleted)", os.readlink(f"/proc/{child.pid}/cwd"))
-                for newer in rels[3:]:
-                    self.assertTrue(newer.exists(), rp)
+                    rp = state["disk_guard"].get("last_release_prune") or {}
+                    self.assertTrue(rp.get("ok"), rp)
+                    self.assertEqual(rp.get("removed"), 1, rp)
+                    self.assertFalse(rel3.exists(), rp)
+                    self.assertTrue((rel1 / "README.md").exists(), rp)
+                    self.assertTrue(rel2.exists(), rp)
+                    self.assertNotIn("(deleted)", os.readlink(f"/proc/{child.pid}/cwd"))
+                    for newer in rels[3:]:
+                        self.assertTrue(newer.exists(), rp)
 
-                # Fail-closed when status_file is corrupt or single live PID dir is unreadable.
-                extra_old = releases_dir / "orchestrator-rel0"
-                _git(root, "worktree", "add", "-q", "--detach", str(extra_old), "dev")
-                stamp = now_ts - 9 * 86400
-                os.utime(extra_old, (stamp, stamp))
+                    # Fail-closed when status_file is corrupt or single live PID dir is unreadable.
+                    extra_old = releases_dir / "orchestrator-rel0"
+                    _git(root, "worktree", "add", "-q", "--detach", str(extra_old), "dev")
+                    stamp = now_ts - 9 * 86400
+                    os.utime(extra_old, (stamp, stamp))
 
-                status_path.write_text("{corrupt", encoding="utf-8")
-                with mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}):
-                    bad_board = artifact_retention.prune_stale_releases(config, {}, state=state)
+                    status_path.write_text("{corrupt", encoding="utf-8")
+                    with mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}):
+                        bad_board = artifact_retention.prune_stale_releases(config, {}, state=state, proc=live_proc)
                 self.assertFalse(bad_board.get("ok"), bad_board)
                 self.assertEqual(bad_board.get("removed"), 0, bad_board)
                 self.assertTrue(extra_old.exists(), bad_board)
@@ -9182,6 +9191,8 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
             }
             state: dict = {}
             with (
+                _isolated_proc_dir(base) as iso_proc,
+                _patch_artifact_proc(iso_proc),
                 mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
@@ -9250,10 +9261,11 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 return res
 
             with (
+                _isolated_proc_dir(base) as iso_proc,
                 mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}),
                 mock.patch.object(artifact_retention.subprocess, "run", side_effect=wrapped_run),
             ):
-                rp = artifact_retention.prune_stale_releases(config, {}, state={})
+                rp = artifact_retention.prune_stale_releases(config, {}, state={}, proc=iso_proc)
 
             self.assertTrue(switched["done"])
             self.assertTrue(rp.get("ok"), rp)
@@ -9272,7 +9284,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
         for prune_mode in ("age", "size"):
             for scenario in ("unmanaged_independent_repo", "symlink_archive_root"):
                 with self.subTest(prune_mode=prune_mode, scenario=scenario):
-                    with tempfile.TemporaryDirectory() as tmpdir:
+                    with tempfile.TemporaryDirectory() as tmpdir, _isolated_proc_dir(Path(tmpdir)) as iso_proc:
                         base = Path(tmpdir).resolve()
                         root = base / "repo"
                         self._init_git_repo(root)
@@ -9282,7 +9294,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                         _git(root, "worktree", "add", "-q", "--detach", str(wt), "dev")
                         (wt / "only-copy.txt").write_text("genuine archive backup\n", encoding="utf-8")
                         config = self._maintenance_config(root, real_archive)
-                        res = worktree_maintenance.release_inactive_worker_worktrees(config, {"workers": {}}, None)
+                        res = worktree_maintenance.release_inactive_worker_worktrees(config, {"workers": {}}, None, proc=iso_proc)
                         self.assertEqual((res["removed"], res["archived"]), (1, 1), res)
                         bundles = list(real_archive.iterdir())
                         self.assertEqual(len(bundles), 1)
@@ -9308,6 +9320,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
 
                         state: dict = {}
                         with (
+                            _patch_worktree_proc(iso_proc),
                             mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                             mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
                             mock.patch.object(supervisor, "prune_runtime_artifacts", return_value={"removed": 0}),
@@ -9630,6 +9643,8 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                 "free_gb": 2.0,
             }
             with (
+                _isolated_proc_dir(base) as iso_proc,
+                _patch_worktree_proc(iso_proc),
                 mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(release_store)}),
                 mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
                 mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
@@ -9649,9 +9664,13 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
             # Direct release_inactive_worker_worktrees must also keep both release roots.
             from control_plane.infra import worktree_maintenance
 
-            with mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(release_store)}):
-                res = worktree_maintenance.release_inactive_worker_worktrees(config, state)
+            with (
+                _isolated_proc_dir(base) as direct_proc,
+                mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(release_store)}),
+            ):
+                res = worktree_maintenance.release_inactive_worker_worktrees(config, state, proc=direct_proc)
             self.assertEqual(res["removed"], 0, res)
+            self.assertEqual(res["errors"], [], res)
             self.assertTrue(active_rel.exists())
             self.assertEqual(active_link.resolve(), active_rel.resolve())
             self.assertTrue(default_rel.exists())
@@ -9860,6 +9879,16 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                 }
             }
 
+            def sweep(child_pid: int, *, fail_read: bool = False) -> dict:
+                # 僅採用測試自己的 fd 和這一輪子行程的實際 cwd，避免混入其他行程的參照。
+                with _isolated_proc_dir(base, live_pids=[child_pid], self_fds=True) as proc:
+                    if fail_read:
+                        # 用目錄模擬 maps 讀取失敗，避免依賴執行帳號的檔案權限。
+                        (proc / str(os.getpid()) / "maps").mkdir()
+                    return artifact_retention.prune_runtime_artifacts(
+                        config_a, {}, {"worker_log_retention_days": 3.0}, proc=proc
+                    )
+
             other_proc = subprocess.Popen(
                 [sys.executable, "-c", "import sys; sys.stdin.read()"],
                 cwd=str(orch_b / "logs"),
@@ -9867,15 +9896,20 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
             )
             same_fd_handle = same_fd_log.open("rb")
             try:
-                res = artifact_retention.prune_runtime_artifacts(
-                    config_a, {}, {"worker_log_retention_days": 3.0}
-                )
+                failed = sweep(other_proc.pid, fail_read=True)
+                self.assertEqual(failed["removed"], 0, failed)
+                self.assertTrue(any("process query failed" in e for e in failed["errors"]), failed)
+                for held in (old_log, old_review, old_result, five_log, card_rel_log, same_fd_log):
+                    self.assertTrue(held.is_file(), held)
+
+                res = sweep(other_proc.pid)
             finally:
                 same_fd_handle.close()
                 if other_proc.stdin:
                     other_proc.stdin.close()
                 other_proc.wait(timeout=10)
 
+            self.assertEqual(res["errors"], [], res)
             self.assertEqual(res["removed"], 4, res)
             for gone in (old_log, old_review, old_result, five_log):
                 self.assertFalse(gone.exists(), f"{gone} was wrongly blocked by other project cwd")
@@ -9891,15 +9925,17 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                 stdin=subprocess.PIPE,
             )
             try:
-                res_same = artifact_retention.prune_runtime_artifacts(
-                    config_a, {}, {"worker_log_retention_days": 3.0}
-                )
+                res_same = sweep(same_proc.pid)
             finally:
                 if same_proc.stdin:
                     same_proc.stdin.close()
                 same_proc.wait(timeout=10)
 
+            self.assertEqual(res_same["errors"], [], res_same)
             self.assertEqual(res_same["removed"], 0, res_same)
+            self.assertEqual(res_same["directories"]["logs"]["skipped_referenced"], 3, res_same)
+            self.assertTrue(card_rel_log.is_file())
+            self.assertTrue(same_fd_log.is_file(), "same-root cwd must protect the now-closed log")
             self.assertTrue(protected_log.exists(), "same-root cwd must protect logs directory")
 
     def test_p_worktree_and_release_cleanup_protect_bound_unix_sockets_and_query_failures(self) -> None:
@@ -10186,13 +10222,20 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                                 (wt / ".orchestrator-session").write_text("active\n", encoding="utf-8")
                             return orig_proc_texts(proc)
 
-                        with mock.patch.object(
-                            worktree_maintenance, "_safe_process_reference_texts", side_effect=wrapped_proc_texts
+                        with (
+                            _isolated_proc_dir(base) as iso_proc,
+                            mock.patch.object(
+                                worktree_maintenance, "_safe_process_reference_texts", side_effect=wrapped_proc_texts
+                            ),
                         ):
                             if entrypoint == "prune_stale":
-                                res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings)
+                                res = worktree_maintenance.prune_stale_worker_worktrees(
+                                    cfg, {"workers": {}}, settings, proc=iso_proc
+                                )
                             else:
-                                res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings)
+                                res = worktree_maintenance.release_inactive_worker_worktrees(
+                                    cfg, {"workers": {}}, settings, proc=iso_proc
+                                )
 
                         if scenario == "card_added_on_3rd_proc_scan":
                             self.assertGreaterEqual(calls["n"], 3, (entrypoint, scenario, calls, res))
@@ -10263,10 +10306,15 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                                 }
                             },
                         }
-                        if entrypoint == "prune_stale":
-                            res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, None)
-                        else:
-                            res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, None)
+                        with _isolated_proc_dir(base) as iso_proc:
+                            if entrypoint == "prune_stale":
+                                res = worktree_maintenance.prune_stale_worker_worktrees(
+                                    cfg, {"workers": {}}, None, proc=iso_proc
+                                )
+                            else:
+                                res = worktree_maintenance.release_inactive_worker_worktrees(
+                                    cfg, {"workers": {}}, None, proc=iso_proc
+                                )
 
                         if scenario == "external_archive_control":
                             self.assertEqual(
@@ -10344,13 +10392,20 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                                     (wt / "late.txt").write_text("final", encoding="utf-8")
                             return orig_proc_texts(proc)
 
-                        with mock.patch.object(
-                            worktree_maintenance, "_safe_process_reference_texts", side_effect=wrapped_proc_texts
+                        with (
+                            _isolated_proc_dir(base) as iso_proc,
+                            mock.patch.object(
+                                worktree_maintenance, "_safe_process_reference_texts", side_effect=wrapped_proc_texts
+                            ),
                         ):
                             if entrypoint == "prune_stale":
-                                res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings)
+                                res = worktree_maintenance.prune_stale_worker_worktrees(
+                                    cfg, {"workers": {}}, settings, proc=iso_proc
+                                )
                             else:
-                                res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings)
+                                res = worktree_maintenance.release_inactive_worker_worktrees(
+                                    cfg, {"workers": {}}, settings, proc=iso_proc
+                                )
 
                         if scenario == "no_concurrent_write_control":
                             self.assertEqual(
@@ -10493,10 +10548,15 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                             "archive_root": str(archive_root),
                         }
 
-                        if entrypoint == "prune_stale":
-                            res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings)
-                        else:
-                            res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings)
+                        with _isolated_proc_dir(base) as iso_proc:
+                            if entrypoint == "prune_stale":
+                                res = worktree_maintenance.prune_stale_worker_worktrees(
+                                    cfg, {"workers": {}}, settings, proc=iso_proc
+                                )
+                            else:
+                                res = worktree_maintenance.release_inactive_worker_worktrees(
+                                    cfg, {"workers": {}}, settings, proc=iso_proc
+                                )
 
                         if expect_keep:
                             self.assertEqual((res["removed"], res["archived"]), (0, 0), (entrypoint, scenario, res))
@@ -10570,11 +10630,18 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                                     (wt / "late.txt").write_text("final", encoding="utf-8")
                             return orig_load(c)
 
-                        with mock.patch.object(worktree_maintenance, "_load_open_task_texts", side_effect=wrapped_load):
+                        with (
+                            _isolated_proc_dir(base) as iso_proc,
+                            mock.patch.object(worktree_maintenance, "_load_open_task_texts", side_effect=wrapped_load),
+                        ):
                             if entrypoint == "prune_stale":
-                                res = worktree_maintenance.prune_stale_worker_worktrees(cfg, {"workers": {}}, settings)
+                                res = worktree_maintenance.prune_stale_worker_worktrees(
+                                    cfg, {"workers": {}}, settings, proc=iso_proc
+                                )
                             else:
-                                res = worktree_maintenance.release_inactive_worker_worktrees(cfg, {"workers": {}}, settings)
+                                res = worktree_maintenance.release_inactive_worker_worktrees(
+                                    cfg, {"workers": {}}, settings, proc=iso_proc
+                                )
 
                         leftover_staging = list(base.glob(".orch-wt-removing-*"))
                         self.assertEqual(leftover_staging, [], (entrypoint, scenario, leftover_staging))
@@ -10934,13 +11001,17 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                         }
                     }
 
-                    with mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}):
-                        rel_res = artifact_retention.prune_stale_releases(config, {}, state={})
+                    with (
+                        _isolated_proc_dir(base) as iso_proc,
+                        mock.patch.dict(os.environ, {"ORCH_ARTIFACT_ROOT": str(artifact_root)}),
+                    ):
+                        rel_res = artifact_retention.prune_stale_releases(config, {}, state={}, proc=iso_proc)
                         log_res = artifact_retention.prune_runtime_artifacts(
-                            config, {}, {"worker_log_retention_days": 3.0}
+                            config, {}, {"worker_log_retention_days": 3.0}, proc=iso_proc
                         )
 
                     self.assertTrue(rel_res.get("ok"), (alias_mode, rel_res))
+                    self.assertEqual(log_res.get("errors", []), [], (alias_mode, log_res))
                     self.assertFalse(other_log.exists(), (alias_mode, log_res))
                     if expect_protect:
                         self.assertEqual(rel_res["removed"], 0, (alias_mode, rel_res))
