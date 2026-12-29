@@ -380,7 +380,7 @@ export class Interaction {
     if (id) return copy(this.#pending.get(this.resourceKey({ group: 'work', id })));
   }
 
-  // 工作狀態無法證明原租約的結果。送出被明確拒絕時也可查本人原事件，但不得開放重送。
+  // VERIFIED 才證明原操作生效。CLEARED 只表示原租約已不能再套用，不能據此續送交還。
   async checkWorkLease(token, rejected) {
     const id = this.#workId();
     if (!id || token !== this.#serial) return;
@@ -393,41 +393,59 @@ export class Interaction {
     const { action, body } = pending ?? rejected;
     const { case_id, expected_lease } = body;
     const { thread_id, attempt_id, owner_epoch } = expected_lease ?? {};
-    if (!isWorkLease(action) || !text(thread_id) || !text(case_id) || !Number.isSafeInteger(owner_epoch)) return;
+    if (!isWorkLease(action) || !text(thread_id) || !text(case_id) || !Number.isSafeInteger(owner_epoch) ||
+        (action === 'take-over' && !text(attempt_id))) return;
     if (pending && route.group === 'work' &&
         (data?.work_id !== id || (data.case_id && data.case_id !== case_id))) return;
     const thread = { group: 'thread', id: thread_id };
+    const current = () => token === this.#serial && this.#pending.get(resource) === pending;
     let outcome = 'FAILED';
+    let sameLease = false;
     try {
-      if (action === 'take-over' && text(attempt_id)) {
+      // 順序不能對調。先看見租約失效，再查當時的事件，才能排除原請求在兩次讀取之間成立。
+      const { data: timeline, view_state } = await api.read(context, thread);
+      if (!current()) return;
+      const { ownership, active_case, active_work } = timeline.header;
+      const { state, owner, owner_epoch: epoch, handoff_attempt: attempt, lease_active } = ownership;
+      const scopedRef = ref => text(ref?.id) && (ref.tenant_id === undefined || ref.tenant_id === context.tenant_id);
+      check(view_state !== 'UNAVAILABLE' && text(context.actor_id) && text(state) && typeof lease_active === 'boolean' &&
+        Number.isSafeInteger(epoch) && epoch > 0 && scopedRef(owner) && (attempt === null || scopedRef(attempt)),
+        'INVALID_RESPONSE');
+      const sameWork = active_case?.tenant_id === context.tenant_id && active_case.id === case_id &&
+        active_work?.tenant_id === context.tenant_id && active_work.id === id;
+      // 直接從 Thread 按下接手或交還，仍須核對這次點擊所見的租約，不能拿舊表單套到新租約。
+      const shown = data?.header?.ownership;
+      sameLease = route.group === 'thread' && route.id === thread_id && sameWork && lease_active &&
+        shown?.state === state && shown.owner_epoch === epoch && shown.owner?.id === owner.id &&
+        shown.handoff_attempt?.id === attempt?.id;
+      if (action === 'take-over') {
+        const changed = !lease_active || state !== 'HUMAN_ACTIVE' || epoch !== owner_epoch ||
+          attempt?.id !== attempt_id || owner.id !== context.actor_id;
         const result = await api.command(context, thread, { action: 'takeover-evidence',
           body: { case_id, work_id: id, attempt_id, owner_epoch } });
         if (result.verified === true) outcome = 'VERIFIED';
-        else if (result.verified === false) outcome = 'NOT_FOUND';
-      } else if (action === 'return-to-ai') {
-        const { data: timeline } = await api.read(context, thread);
-        const { ownership, active_case, active_work } = timeline.header;
-        // RESUME 會清空 handoff_attempt，若投影仍有識別，則不得指向另一份租約。
-        const same = ref => ref?.tenant_id === context.tenant_id;
-        const attempt = ownership?.handoff_attempt;
-        outcome = ownership?.state === 'AI_ACTIVE' && ownership.owner_epoch === owner_epoch + 1 &&
-          (!attempt || attempt.id === attempt_id) && same(active_case) && active_case.id === case_id &&
-          same(active_work) && active_work.id === id ? 'VERIFIED' : 'UNKNOWN';
+        else if (result.verified === false && sameWork) outcome = changed ? 'CLEARED' : 'NOT_FOUND';
+      } else if (sameWork) {
+        // RESUME 會清空 handoff_attempt。更晚的 epoch 或不同 attempt 只能解除舊鍵。
+        if (state === 'AI_ACTIVE' && epoch === owner_epoch + 1 && (!attempt || attempt.id === attempt_id)) {
+          outcome = 'VERIFIED';
+        } else outcome = epoch > owner_epoch ? 'CLEARED' : 'UNKNOWN';
       }
     } catch (error) {
       if (token === this.#serial && this.invalidateOn(error)) return;
     }
-    if (token !== this.#serial || this.#pending.get(resource) !== pending) return;
-    if (outcome === 'VERIFIED') {
+    if (!current()) return;
+    const settled = outcome === 'VERIFIED' || outcome === 'CLEARED';
+    if (settled) {
       if (pending) this.forget({ group: 'work', id }, pending.key);
     } else if (route.group === 'work' && pending) {
       this.#state.workCheck = outcome;
       this.#state.canRetry = outcome === 'NOT_FOUND' && text(body.reason);
     }
-    return outcome;
+    return { outcome, settled, sameLease };
   }
 
-  // 只釋放已由原事件或原 Thread 核實的那一筆，不得清掉同資源較晚送出的操作。
+  // 只釋放已查核的那一筆，不得清掉同資源較晚送出的操作。
   forget(route, key) {
     check(this.#session && text(route.group) && Object.hasOwn(groups, route.group), 'INVALID_ROUTE');
     const resource = this.resourceKey(route);

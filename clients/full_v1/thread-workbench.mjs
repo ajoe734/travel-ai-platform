@@ -947,7 +947,7 @@ function renderTransferFollowup(context, route, data) {
   </section>`;
 }
 
-function renderWork({ actions, context, data, pending, route }) {
+function renderWork({ actions, context, data, pending, route }, notice) {
   const followup = renderTransferFollowup(context, route, data);
   if (!followup && (route.source === 'thread' || data?.work_type === 'VOICE_TRANSFER_FOLLOWUP')) {
     return `<h2 id="work-heading" tabindex="-1">語音轉接跟催</h2>
@@ -962,7 +962,7 @@ function renderWork({ actions, context, data, pending, route }) {
   <h2 id="work-heading" tabindex="-1">工作詳情</h2>
   <p class="muted">店家 ${esc(context.tenant_id)}　工作 ${esc(route.id)}</p>
   ${pending ? '<p class="notice" role="alert">上次操作的結果尚未確認。請查核原工作，請勿重新送出。</p>' : ''}
-  <p role="alert" id="work-error" tabindex="-1"></p>
+  <p role="alert" id="work-error" tabindex="-1">${esc(notice ?? '')}</p>
   ${data && !preview ? `<section class="card">
     <h3>${esc(data.objective)}</h3>
     <p><span class="badge">${esc(workStatus(data))}</span></p>
@@ -1116,6 +1116,7 @@ export function mount(doc, fetchSession) {
   let transferCheck;
   // 決定畫面的說明與查核只屬於原登入、店家和決定。
   let decisionNotice;
+  let leaseConflictToken;
 
   // render() 會換掉整個畫面，原本有焦點的元件隨之消失，瀏覽器會把焦點丟回 body。依序還原：
   // 返回時的觸發元件、開啟畫面時指定的入口、重繪前的同一個元件，都不在就落到畫面標題。
@@ -1183,6 +1184,8 @@ export function mount(doc, fetchSession) {
     const focused = doc.activeElement?.id;
     const pendingWorkContinuation = currentLease()?.continuation;
     const pendingWork = state.route?.group === 'work' && ui.pendingWork();
+    const leaseNotice = state.token === leaseConflictToken ?
+      '原租約已失效或變更，無法確認上次操作是否生效。請依目前狀態操作。' : undefined;
     const before = pressed && field(pressed)?.getBoundingClientRect();
     const thread = state.route?.group === 'thread' && state.data
       ? ui.resourceKey() : undefined;
@@ -1205,7 +1208,7 @@ export function mount(doc, fetchSession) {
     }
     else if (['works', 'search'].includes(state.route?.group)) root.innerHTML = renderWorks(state);
     else if (state.route?.group === 'notifications') root.innerHTML = renderNotifications(state);
-    else if (state.route?.group === 'work') root.innerHTML = renderWork(state);
+    else if (state.route?.group === 'work') root.innerHTML = renderWork(state, leaseNotice);
     else if (state.route?.group === 'decisions') root.innerHTML = renderDecisions(state);
     else if (state.route?.group === 'decision') {
       const notice = decisionNotice?.token === state.token ? decisionNotice.text :
@@ -1227,7 +1230,8 @@ export function mount(doc, fetchSession) {
           leases.delete(thread);
         }
       }
-      root.innerHTML = renderThread(state, transferReceipts.get(thread), pendingConfirmation, continuationRevokedNotice, transferCheck);
+      root.innerHTML = renderThread(state, transferReceipts.get(thread), pendingConfirmation,
+        continuationRevokedNotice ?? leaseNotice, transferCheck);
     }
     else root.innerHTML = renderHome(state);
     for (const [id, value] of inputs) {
@@ -1365,8 +1369,10 @@ export function mount(doc, fetchSession) {
   }
 
   // 只有從 Thread 暫時切來的續辦才自動返回。清單、搜尋、通知開啟的詳情留在原工作。
-  function finishWork(route) {
-    return route.leaseThreadId ? ui.back() : ui.refresh();
+  function finishWork(route, outcome) {
+    const reading = route.leaseThreadId ? ui.back() : ui.refresh();
+    if (outcome === 'CLEARED') leaseConflictToken = ui.state.token;
+    return reading;
   }
 
   async function recheckWork() {
@@ -1385,29 +1391,34 @@ export function mount(doc, fetchSession) {
       }
       return;
     }
-    if (await ui.checkWorkLease(token) === 'VERIFIED' && ui.state.token === token) await finishWork(route);
+    const result = await ui.checkWorkLease(token);
+    if (ui.state.token === token && result?.settled) await finishWork(route, result.outcome);
   }
 
-  // RETURN 一旦成立就不能再以原 HUMAN_ACTIVE 租約併入 Work。先核對同一筆接手，
-  // 不相符、查無證據或尚有其他待查操作時，只開啟原工作，保留返回對話的路徑。
-  let checkingRelease;
+  // 新一輪接手可在查明舊鍵已失效後繼續。交還則仍須查到目前這份租約的本人接手事件。
+  let checkingLease;
   async function beforeLeaseChange(act, pending) {
     const { route, data, token } = ui.state;
     const { active_work, active_case, ownership } = data.header;
     const work = { group: 'work', id: active_work.id };
     const expected = pending.body.expected_lease;
-    if (act === 'release' && pending.action === 'take-over' && pending.unknown &&
-        expected?.thread_id === route.id && pending.body.case_id === active_case?.id &&
-        expected.attempt_id === ownership.handoff_attempt?.id && expected.owner_epoch === ownership.owner_epoch) {
+    const originalTakeover = pending.action === 'take-over' && expected && expected.attempt_id === ownership.handoff_attempt?.id &&
+      expected.owner_epoch === ownership.owner_epoch;
+    if (pending.unknown && isWorkLease(pending.action) && expected?.thread_id === route.id &&
+        pending.body.case_id === active_case?.id && (act === 'claim' || originalTakeover)) {
       // 查核期間 Thread 仍可操作。同頁連按須等第一筆完成，離頁後的新查核不受舊頁影響。
-      if (checkingRelease === token) return false;
-      checkingRelease = token;
+      if (checkingLease === token) return false;
+      checkingLease = token;
       try {
-        const outcome = await ui.checkWorkLease(token);
-        if (!outcome || ui.state.token !== token) return false;
-        if (outcome === 'VERIFIED') return true;
+        const result = await ui.checkWorkLease(token);
+        if (!result || ui.state.token !== token) return false;
+        if (result.settled) {
+          if (result.sameLease && (act === 'claim' || result.outcome === 'VERIFIED')) return true;
+          await finishWork(route, result.outcome);
+          return false;
+        }
       } finally {
-        if (checkingRelease === token) checkingRelease = undefined;
+        if (checkingLease === token) checkingLease = undefined;
       }
     }
     await ui.open({ ...work, leaseThreadId: route.id },
@@ -1439,8 +1450,8 @@ export function mount(doc, fetchSession) {
     if (result.phase === 'RECEIVED' && result.token === received) return finishWork(route);
     // 明確拒絕也可能是先前同一租約已經成立。查不到則保留衝突，不能當作失聯重送。
     if (result.token !== sent.token || result.phase !== 'ERROR' || action !== 'take-over') return;
-    const outcome = await ui.checkWorkLease(result.token, sent.pending);
-    if (ui.state.token === result.token && outcome === 'VERIFIED') await finishWork(route);
+    const checked = await ui.checkWorkLease(result.token, sent.pending);
+    if (ui.state.token === result.token && checked?.outcome === 'VERIFIED') await finishWork(route);
   }
 
   // transfer-evidence 核對的 case_id 範圍是 session 自己的 case（services/conversations/
