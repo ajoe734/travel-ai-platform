@@ -1,11 +1,13 @@
 """正式 QuoteCatalog 與行程函式，僅合成接入端 Reading。"""
 from dataclasses import replace
 from datetime import datetime, timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
 from connectors.idempotency import request_hash
+from services.agency import service
 from services.agency.itinerary_state import Scope
 from services.agency.package import Requirement, alternatives, compose, detail, impacts, inquiry_board
 from services.agency.service import apply_result
@@ -51,6 +53,29 @@ def inputs(tenant=TENANT, now=NOW, end=END, service_at="2027-03-01T03:00:00Z"):
 
 def quote(params, **extra):
     return compose(scope=SCOPE, case_id="case", now=NOW, **params, **extra)
+
+
+@pytest.mark.parametrize("missing", [None, "approval", "decision", "both"])
+def test_consent_requires_both_matching_records(monkeypatch, missing):
+    package = quote(inputs())
+    work = dict(tenant_id=TENANT, id=SCOPE.work_id, principal=dict(actor_kind="CUSTOMER", actor_id="guest"))
+    approval = dict(approved_by=work["principal"], verified_actor_ref="proof", policy_version=package["policy_ref"],
+                    payload_hash=payload_hash(package))
+    decision = dict(selected_option_id="approve", work_id=work["id"], target_revision=package["revision"],
+                    payload_hash=approval["payload_hash"])
+    conn, repo = Mock(), Mock()
+    conn.execute.return_value.fetchone.side_effect = [(package["demand_revision"],), ("approval",)]
+    monkeypatch.setattr(service, "approvals", repo)
+    repo.get_approval_record.return_value = None if missing in ("approval", "both") else approval
+    repo.get_decision_request.return_value = None if missing in ("decision", "both") else decision
+    repo.approval_is_effective.return_value = True
+    consent = service._consent(conn, work, package, "decision", NOW)
+    if missing:
+        assert consent is None
+        repo.approval_is_effective.assert_not_called()
+    else:
+        assert consent == request_hash(package)
+        repo.approval_is_effective.assert_called_once_with(conn, tenant_id=TENANT, approval_id="approval", now=NOW)
 
 
 def test_price_revision_and_current_consent():
