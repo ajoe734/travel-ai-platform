@@ -1761,6 +1761,11 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
     WB_PATH = ".github/workflows/workbench-browser.yml"
     RV_JOBS = ("validate", "db-migration-lifecycle", "db-repository-tests")
     WB_JOBS = ("workbench-browser", "workbench-api-browser")
+    BROWSER_DEPENDENCIES = (
+        "docs/architecture/oss-inventory/environment.lock",
+        "tests/db/full_v1_execution/_helpers.py",
+        "tests/full_v1/application/test_thread_capture.py",
+    )
 
     def _config(self, *, bus_state_path: Path | None = None, activity_log_path: Path | None = None,
                 status_file: Path | None = None) -> dict:
@@ -1915,20 +1920,25 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             wb_run_updates={"status": "queued", "conclusion": None})))
 
     def _try_auto_merge(self, obs: dict, *, task: dict | None = None, bus_state: dict | None = None,
+                        file_rows: list[dict] | None = None,
                         changed_files_exc: Exception | None = None) -> tuple[bool, mock.Mock, list[dict]]:
         task = task or self._task()
         bus_state = bus_state if bus_state is not None else {"tasks": {}}
         config = self._config()
         logged: list[dict] = []
+        if file_rows is not None:
+            obs = {**obs, "changedFiles": len(file_rows)}
 
         def fake_gh_json(args: list[str]):
             if args[:2] == ["pr", "view"] and "changedFiles" in args:
                 if changed_files_exc is not None:
                     raise changed_files_exc
-                return {"changedFiles": len(obs.get("changedFiles", []))}
+                return {"changedFiles": len(file_rows) if file_rows is not None else len(obs.get("changedFiles", []))}
             if args[0] == "api" and f"/pulls/{self.PR_NUMBER}/files" in args[1]:
                 if changed_files_exc is not None:
                     raise changed_files_exc
+                if file_rows is not None:
+                    return [file_rows]
                 return [{"filename": name} for name in obs.get("changedFiles", [])]
             if args[0] == "api" and "/actions/runs?" in args[1]:
                 return [{"workflow_runs": obs.get("workflowRuns", [])}]
@@ -2084,7 +2094,8 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
 
     def test_workbench_browser_not_required_is_explicitly_recorded(self) -> None:
         bus_state = {"tasks": {}}
-        obs = self._full_obs(changed_files=["tools/development-orchestrator/github_bus.py"])
+        tools = ["tools/development-orchestrator/github_bus.py", "scripts/full_v1_inventory.py"]
+        obs = self._full_obs(changed_files=tools)
         changed, run_gh, logged = self._try_auto_merge(obs, bus_state=bus_state)
         self.assertTrue(changed)
         run_gh.assert_called_once()
@@ -2092,33 +2103,87 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         wb = next(item for item in gate["workflows"] if item["workflow"] == "Workbench browser")
         self.assertEqual(wb["required"], False)
         self.assertEqual(wb["reason"], "no_matching_paths")
-        self.assertEqual(wb["checked_files_count"], 1)
+        self.assertEqual(wb["checked_files_count"], len(tools))
         self.assertEqual(logged[-1]["type"], "candidate_auto_merge_requested")
 
+    def test_browser_api_dependencies_require_both_workbench_jobs(self) -> None:
+        for path in self.BROWSER_DEPENDENCIES:
+            for name, reason, kwargs in (
+                ("missing", "missing_workflow_run", {}),
+                ("no_jobs", "missing_required_jobs", {"include_wb": True, "wb_jobs": ()}),
+                ("client_only", "missing_required_jobs", {"include_wb": True, "wb_jobs": ("workbench-browser",)}),
+                ("api_only", "missing_required_jobs", {"include_wb": True, "wb_jobs": ("workbench-api-browser",)}),
+                ("old_sha", "missing_workflow_run", {"include_wb": True, "wb_run_updates": {"head_sha": self.OLD_SHA}}),
+            ):
+                with self.subTest(path=path, case=name):
+                    obs = self._full_obs(changed_files=[path], **kwargs)
+                    changed, run_gh, logged = self._try_auto_merge(obs)
+                    self.assertFalse(changed)
+                    run_gh.assert_not_called()
+                    self.assertEqual(logged[-1]["reason"], reason)
+            with self.subTest(path=path, case="complete"):
+                obs = self._full_obs(changed_files=[path], include_wb=True)
+                state = {"tasks": {}}
+                changed, run_gh, _ = self._try_auto_merge(obs, bus_state=state)
+                self.assertTrue(changed)
+                run_gh.assert_called_once_with([
+                    "pr", "merge", str(self.PR_NUMBER), "--repo", self.REPO, "--auto", "--squash",
+                    "--match-head-commit", self.SHA,
+                ])
+                changed, run_gh, _ = self._try_auto_merge(obs, bus_state=json.loads(json.dumps(state)))
+                self.assertFalse(changed)
+                run_gh.assert_not_called()
+
+    def test_browser_dependencies_reject_failed_or_skipped_jobs(self) -> None:
+        for path in self.BROWSER_DEPENDENCIES:
+            for job in self.WB_JOBS:
+                for conclusion, reason in (("FAILURE", "job_failed"), ("SKIPPED", "job_skipped_or_neutral")):
+                    with self.subTest(path=path, job=job, conclusion=conclusion):
+                        obs = self._full_obs(changed_files=[path], include_wb=True,
+                                             job_overrides={job: {"conclusion": conclusion}})
+                        changed, run_gh, logged = self._try_auto_merge(obs)
+                        self.assertFalse(changed)
+                        run_gh.assert_not_called()
+                        self.assertEqual(logged[-1]["reason"], reason)
+
     def test_renamed_file_from_workbench_path_requires_workbench_browser(self) -> None:
-        obs = self._full_obs(include_wb=False)
-        obs["changedFiles"] = 1
-        bus_state = {"tasks": {}}
-        with (
-            mock.patch.object(github_bus, "candidate_pr_for_task", return_value=self.PR_NUMBER),
-            mock.patch.object(github_bus, "candidate_pr_observation", return_value=obs),
-            mock.patch.object(
-                github_bus,
-                "gh_json",
-                return_value=[[{"filename": "docs/moved.md", "previous_filename": "services/old.py"}]],
-            ),
-            mock.patch.object(github_bus, "integrates_cleanly_with_dev", return_value=(True, "ok")),
-            mock.patch.object(github_bus, "write_activity_log"),
-            mock.patch.object(github_bus, "run_gh") as run_gh,
-        ):
-            changed = github_bus.request_candidate_auto_merge(
-                self._config(), bus_state, {"tasks": [self._task()]}, self.REPO
-            )
+        for path in ("services/old.py", *self.BROWSER_DEPENDENCIES):
+            for old, new in ((path, "docs/moved.md"), ("docs/moved.md", path)):
+                with self.subTest(old=old, new=new):
+                    self._assert_browser_required(
+                        [{"status": "renamed", "filename": new, "previous_filename": old}], [path]
+                    )
+
+    def _assert_browser_required(self, rows: list[dict], matched: list[str]) -> None:
+        state = {"tasks": {}}
+        changed, run_gh, _ = self._try_auto_merge(self._full_obs(), bus_state=state, file_rows=rows)
         self.assertFalse(changed)
         run_gh.assert_not_called()
-        gate = bus_state["tasks"]["FULL-GATE-001"]["full_ci_gate"]
+        gate = state["tasks"]["FULL-GATE-001"]["full_ci_gate"]
         self.assertFalse(gate["lookup_failed"])
         self.assertEqual(gate["reason"], "missing_workflow_run")
+        wb = next(item for item in gate["workflows"] if item["path"] == self.WB_PATH)
+        self.assertEqual(wb["matched_files"], matched)
+
+    def test_new_nested_helpers_and_mixed_changes_require_browser(self) -> None:
+        tool = {"status": "modified", "filename": "tools/development-orchestrator/github_bus.py"}
+        for path in ("tests/db/new/fixtures/helper.py", "tests/full_v1/new/fixtures/helper.py"):
+            with self.subTest(added=path):
+                self._assert_browser_required([{"status": "added", "filename": path}], [path])
+        for path in (*self.BROWSER_DEPENDENCIES, "scripts/full_v1_recovery.py", "scripts/ragflow_holdout.py"):
+            with self.subTest(modified=path):
+                self._assert_browser_required([tool, {"status": "modified", "filename": path}], [path])
+
+    def test_contracts_read_when_importing_api_fixture_require_browser(self) -> None:
+        for path in (
+            "specs/domain/case.schema.json",
+            "specs/domain/common/money.schema.json",
+            "specs/domain/error-codes.json",
+            "specs/full_v1/voice/gateway/media-event.schema.json",
+            "specs/workbench/service-revision.schema.json",
+        ):
+            with self.subTest(path=path):
+                self._assert_browser_required([{"status": "modified", "filename": path}], [path])
 
     def test_manifest_matches_repository_workflow_files(self) -> None:
         import re
@@ -2164,6 +2229,29 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         self.assertEqual(by_name["Repository validation"]["required_jobs"], parse_jobs(rv_text))
         self.assertEqual(by_name["Workbench browser"]["required_jobs"], parse_jobs(wb_text))
         self.assertEqual(by_name["Workbench browser"]["paths"], parse_paths(wb_text))
+        example = Path(__file__).resolve().parent / "config/config.example.json"
+        config = json.loads(example.read_text(encoding="utf-8"))
+        self.assertNotIn("workflows", config["github_bus"]["full_ci_gate"])
+        effective = github_bus.full_ci_gate_settings(config)
+        self.assertEqual(effective["workflows"], gate["workflows"])
+
+    def test_nonempty_custom_workflows_replace_defaults(self) -> None:
+        config = self._config()
+        workflows = github_bus.full_ci_gate_settings(config)["workflows"]
+        browser = next(item for item in workflows if item["path"] == self.WB_PATH)
+        browser["paths"] = ["custom/**"]
+        config["github_bus"]["full_ci_gate"] = {"workflows": workflows}
+
+        def evaluate(path):
+            return github_bus.evaluate_full_ci_gate(
+                config, self.REPO, self.PR_NUMBER, self.SHA, self._full_obs(changed_files=[path])
+            )
+
+        self.assertTrue(evaluate(self.BROWSER_DEPENDENCIES[0])["satisfied"])
+        self.assertEqual(evaluate("custom/helper.py")["reason"], "missing_workflow_run")
+        config["github_bus"]["full_ci_gate"]["workflows"] = []
+        self.assertEqual(evaluate(self.BROWSER_DEPENDENCIES[0])["reason"], "missing_workflow_run")
+        self.assertTrue(evaluate("custom/helper.py")["satisfied"])
 
     def test_fast_run_on_same_workflow_still_triggers_full_once(self) -> None:
         # 已有快速工作且兩個 DB 工作都略過。不能把它算成完整工作已出現。

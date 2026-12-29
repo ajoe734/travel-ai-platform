@@ -11,13 +11,30 @@
 | `Repository validation` | `.github/workflows/repository-validation.yml` | `pull_request` | `validate`, `db-migration-lifecycle`, `db-repository-tests` | 必跑 |
 | `Workbench browser` | `.github/workflows/workbench-browser.yml` | `pull_request` | `workbench-browser`, `workbench-api-browser` | 依既有 `paths`（含 `filename` 與 `previous_filename`）判定 |
 
+### 瀏覽器依賴與自訂設定
+
+[Workbench browser](../../../.github/workflows/workbench-browser.yml) 的 push 和 PR 共用同一份 `&paths`，
+順序與 [github_bus.py](../github_bus.py) 的 `DEFAULT_WORKBENCH_BROWSER_PATHS` 一致。
+PR 更新仍先跑快速檢查，核准後才由派工器對該 head 加一次 `ci-full`。若命中路徑，
+兩項瀏覽器工作和三項 Repository validation 工作都必須在同一候選成功。純派工工具變更只需後三項。
+
+- [API fixture](../../../tests/full_v1_browser/api_server.py) 會跨領域匯入測試資料，包含函式內的延遲匯入。
+  `tests/db/**` 和 `tests/full_v1/**` 取代七個逐檔條目，也涵蓋後續新增的輔助模組。
+  另納入間接引用的兩個腳本，以及驗證器載入的領域、語音與工作台契約。詳見 §7。
+- `workbench-api-browser` 在 `tests/full_v1_browser` 目錄以 `db/requirements.txt` 安裝依賴，
+  用 [environment.lock](../../../docs/architecture/oss-inventory/environment.lock) 約束版本。
+  同一個 venv 內的 `pip check` 成功後才寫入 `PYTHON`。單改鎖檔也須跑兩項瀏覽器工作。
+- [範例設定](../config/config.example.json) 省略 `github_bus.full_ci_gate.workflows`。
+  `full_ci_gate_settings` 沿用既有規則，未設定或空清單使用預設值，非空陣列整份取代預設值。
+  換版時如有自訂清單，須核對實際載入的路徑、事件和必要工作。更新範例不會覆寫現役設定。
+
 ### Fail-closed 判定規則（`evaluate_full_ci_gate`）
 
 自動合併（`request_candidate_auto_merge`）與已核准 `integrating` 狀態收斂（`reconcile_candidate_lifecycle`）必須同時滿足：
 
 1. PR 狀態為 `OPEN`、無合併衝突（`mergeStateStatus != DIRTY`）、`headRefOid == candidate_sha`，且 PR 目標分支 `baseRefName` 須等於設定的 `default_branch(config)`（例如 `dev`；若 `full_ci_gate` 停用，`request_candidate_auto_merge` 仍獨立核對 `baseRefName`）。
 2. `workflowRuns` 與 `pulls/{N}/files` 查詢皆成功且格式合法（任何查詢失敗一律視為 `lookup_failed`，禁止合併）。`candidate_pr_observation` 一併取得權威 `changedFiles` 整數總數；`fetch_pr_changed_files` 逐列驗證 `filename`（及非 `None` 的 `previous_filename`）為非空白字串，並核對原始檔案列數等於權威總數（rename 算一列）。缺頁、截斷、空白／無效列或缺少權威總數的空清單一律失敗（`pr_files_lookup_failed`／`pr_files_lookup_invalid`），不得豁免 `Workbench browser`；僅當權威 `changedFiles=0` 且無列時才認定有效零變更。
-3. 針對 `Workbench browser`，逐筆核對 PR 變更檔案（含 rename 的 `previous_filename`）是否命中 `DEFAULT_WORKBENCH_BROWSER_PATHS`；未命中時明確寫入紀錄 `required: false, reason: "no_matching_paths", checked_files_count: <N>`，不可只因工作沒出現就放行。
+3. 針對 `Workbench browser`，逐筆核對 PR 變更檔案（含 rename 的 `previous_filename`）是否命中生效的 `paths`。未命中時明確寫入紀錄 `required: false, reason: "no_matching_paths", checked_files_count: <N>`，不可只因工作沒出現就放行。
 4. 每個必要 workflow 都取符合條件的最新一筆完整執行，依 `created_at`、`run_id` 排序。核對 `head_sha == candidate_sha`、來源分支、允許事件，以及 `pull_requests` 內的 PR 編號和 `base.ref == default_branch(config)`。最新執行須為 `COMPLETED` 且結論為 `SUCCESS`，不得越過執行中的新一輪取舊綠燈。
    - `_workflow_matches_spec` 核對清單中的工作流路徑及名稱。上表兩個工作流的 REST `name` 可以是靜態名稱，或是 `pull_request` 的 `pr-full <head_sha>`、`pr-fast <head_sha>`、`pr-label-only <head_sha>`。路徑、事件、版本或名稱不符均不可作證。
    - `_non_full_run` 將快速檢查和無關標籤分別計入整體狀態，兩者都不能取代完整執行。只有路徑與靜態名稱都吻合時，才從 `display_title` 讀取類別。非必要的 `cancel-stale-full` 略過不影響必要工作判定。
@@ -166,4 +183,54 @@ python3 -B -m unittest test_github_bus.RequiredCheckRecoveryTests -q  # 18
 python3 -B -m unittest test_github_bus test_ai_status test_supervisor -q  # 535
 python3 -B -m unittest discover -s tools/development-orchestrator/control_plane/tests -p 'test_*.py' -q  # 117
 python3 -B -m pytest -q -p no:cacheprovider tests/ci/test_ci_fast_then_full_workflows.py  # 8
+```
+
+## 7. 瀏覽器依賴漏選驗收（DEV-FIX-09F52C4063A0A670）
+
+從 `origin/dev@c34c9741` 接回 `FV1-RETIRE-DUPLICATES` 收斂草稿 `c34c9741..dc42c64a` 的瀏覽器依賴、
+安裝約束與閘門案例，保留作者 ajoe734。接回位置為 §1 的工作流、預設值、範例與下表兩份測試。
+原卡仍負責工作台及外部驗收，本次未套用其 Makefile、其他建置或產品變更。
+
+| 觸發情境及驗收 | 程式依據 | 舊版與修正結果 | 驗證範圍 |
+| --- | --- | --- | --- |
+| 鎖檔、DB 輔助模組、Full V1 輔助模組各自漏選 | [FullCiGateAndTriggerTests](../test_github_bus.py) 的 `test_browser_api_dependencies_require_both_workbench_jobs` → `request_candidate_auto_merge` | `a6cea06a` 只有測試，沿用基線程式。缺流程、只剩前端、只剩 API 共 9 次錯放行，退出 1。`d783ae52` 重跑通過 | `a571c8f2` 另驗空工作、舊 SHA、任一項失敗或略過。拒絕時合併命令零次。五項成功才綁 head 提出一次，重載狀態後不重送 |
+| 路徑與設定 | `fetch_pr_changed_files`、`matching_workflow_paths`、`full_ci_gate_settings`、[工作流契約](../../../tests/ci/test_ci_fast_then_full_workflows.py) | 兩處 17 條路徑一致，原七個逐檔條目已移除，原檔皆由目錄涵蓋。範例無重複覆寫，非空自訂清單優先 | 新增巢狀檔、修改、雙向改名、純工具、工具混合依賴均驗證。保留 #597 快速與完整檢查分流、#610 合併就緒與 #613 遮蔽恢復 |
+| 間接匯入及鎖定環境 | `decision_shop` 經 `test_demand_revision` 和 `test_fulfillment_workflow` 載入 `scripts/full_v1_recovery.py`。另從 `test_thread_content_pg` 的函式內匯入經 `test_cross_channel_knowledge` 和 `test_ragflow_retrieval` 靜態追到 `scripts/ragflow_holdout.py` | 主線的 Python 匯入語法樹遞迴追蹤含 248 個庫內相依檔（不含入口）。修正後全命中。依工作流建置 Python 3.12.3 venv，`pip check` 與 `pip freeze --all` 對鎖檔差異皆退出 0 | 靜態分析包含未執行的函式。實際匯入含入口共 229 個庫內模組，其中 28 個在 `tests/db`、13 個在 `tests/full_v1`。未啟動伺服器 |
+| 匯入時讀取的契約 | `specs/full_v1/shared/validation.py`、`services/authorization/errors.py`、`connectors/voice_gateway/schema_validator.py`、`services/workbench/schema_validation.py` | `aef32725` 另讀 18 份檔案，漏選 15 份。加入 `test_contracts_read_when_importing_api_fixture_require_browser` 後 5 個代表案例錯放行，退出 1。`a571c8f2` 全部通過，重查無遺漏 | 只擴充實際使用的 schema 與錯誤碼範圍。下方探測以匯入程序的模組和開檔紀錄核對 |
+| 同版獨審、完整 CI、合併與接回 | 本卡 handoff 與 candidate lifecycle | 交審 SHA、PR head、快速檢查與實際檢出 SHA 以本卡交審紀錄為準 | 待 Claude2 獨審、核准後同版完整 CI 與合併。合併後由原生換版入口核對載入版本、有效設定與實際選案，回報原卡避免重套 |
+
+程式與測試版 `a571c8f2` 在庫根執行以下檢查，皆退出 0。合併測試替換 GitHub I/O、活動紀錄與本機預合併探測，
+保留正式閘門與送出判定。未在本機執行 PostgreSQL、瀏覽器、供應商或部署。
+
+```bash
+export PYTHONPATH=tools/development-orchestrator
+python3 -B -m unittest test_github_bus.FullCiGateAndTriggerTests -q  # 56
+python3 -B -m unittest test_github_bus.MergeReadinessTests test_github_bus.RequiredCheckRecoveryTests -q  # 50
+python3 -B -m unittest test_github_bus -q  # 176，含前兩組
+python3 -B -m pytest -q -p no:cacheprovider tests/ci/test_ci_fast_then_full_workflows.py  # 9
+python3 scripts/validate_repository.py
+```
+
+在已按工作流安裝依賴的 venv，從庫根以獨立程序重查匯入。只載入模組，不呼叫 `main()`。
+
+```bash
+python3 -B - <<'PY'
+import os, subprocess, sys
+tracked = set(subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0"))
+reads = set()
+def record(event, args):
+    if event == "open" and isinstance(args[0], (str, os.PathLike)):
+        path = os.path.relpath(args[0])
+        if path in tracked:
+            reads.add(path)
+sys.addaudithook(record)
+import tests.full_v1_browser.api_server
+loaded = {os.path.relpath(m.__file__) for m in tuple(sys.modules.values()) if getattr(m, "__file__", None)} & tracked
+inputs = loaded | reads
+sys.path.insert(0, "tools/development-orchestrator")
+from github_bus import DEFAULT_WORKBENCH_BROWSER_PATHS, matching_workflow_paths
+missing = inputs - set(matching_workflow_paths(sorted(inputs), DEFAULT_WORKBENCH_BROWSER_PATHS))
+print(len(loaded), len(inputs - loaded), sorted(missing))
+assert not missing
+PY
 ```
