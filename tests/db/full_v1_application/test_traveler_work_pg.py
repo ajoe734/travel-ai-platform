@@ -371,3 +371,174 @@ def test_only_the_granted_verified_complaint_can_reopen_on_the_original_order(
         assert conn.execute("""SELECT sequence,payload->>'evidence' FROM outbox_event
             WHERE tenant_id=%s AND aggregate_id=%s AND event_type='Complaint.REOPENED'""",
             (tenant, complaint)).fetchall() == [(4, "第二筆明細")]
+
+
+def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario, app_database_url, admin_database_url):
+    """app_role + RLS：提問／更正／補件／接續寫入 inbox_event/conversation_event/conversation_content，
+    TRAVELER_SELF_REVIEW 與商家 CASE_REVIEW 隔離，未驗身者不可讀單。"""
+    from datetime import timezone
+    from tests.db.full_v1_application.test_thread_content_pg import _authorize_event, _revoke_consent
+    from services.application.traveler import (
+        CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY, TRAVELER_CONTENT_PURPOSE,
+    )
+
+    actor, north, south = scenario
+    tenant, case = north["store"], north["case"]
+    scope = dict(tenant_id=tenant, actor_id=actor)
+    read = "traveler:work:read"
+    msg_1, msg_2, msg_3, msg_4 = (uid() for _ in range(4))
+    challenge_id = uid()
+
+    with full_v1.store_transaction(conn, **scope):
+        link, binding, customer, work, session, thread = _active_booking(conn, north)
+        grants = {
+            purpose: grant_for_work(conn, link, binding, work=work, resource=work, purpose=purpose)
+            for purpose in (read, CONTACT_READ, CONTACT_MESSAGE)
+        }
+
+    def connect():
+        return db.connect(app_database_url)
+
+    def sync_thread_rev():
+        with full_v1.store_transaction(conn, **scope):
+            rev, = conn.execute(
+                "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+                (tenant, thread),
+            ).fetchone()
+        for g in grants.values():
+            g["thread_revision"] = rev
+
+    verified_ctx = AuthenticatedContext(
+        tenant, customer, "TRAVELER",
+        frozenset({read, CONTACT_READ, CONTACT_MESSAGE, CONTACT_VERIFY}), session_id=session,
+    )
+    unverified_ctx = AuthenticatedContext(
+        tenant, customer, "TRAVELER", frozenset({CONTACT_VERIFY}), session_id=uid(),
+    )
+    sessions = StaticSessionResolver({
+        "guest": verified_ctx,
+        "unverified": unverified_ctx,
+        "other": replace(verified_ctx, tenant_id=south["store"]),
+    })
+
+    def verifier(tx, ctx, *, challenge_id: str, code: str, key: str):
+        if code != "654321":
+            return dict(status="FAILED")
+        now_iso = tx.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        challenge = dict(
+            schema_version="1.1",
+            tenant_id=tenant,
+            challenge=ref(tenant, challenge_id),
+            conversation=binding["conversation"],
+            channel_identity=binding["channel_identity"],
+            subject=binding["subject"],
+            method="OTP",
+            issued_at=now_iso,
+            verified_at=now_iso,
+            expires_at=END,
+            evidence_ref=ref(tenant, uid()),
+        )
+        expected = dict(
+            conversation=binding["conversation"],
+            channel_identity=binding["channel_identity"],
+            subject=binding["subject"],
+        )
+        return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=work)
+
+    threads = ThreadRuntime(
+        connect,
+        lambda _, ctx, tid, purpose: ctx == verified_ctx and tid == thread and purpose in {CONTACT_READ, CONTACT_MESSAGE},
+        "MOCK",
+        retain_until=lambda *_: datetime.fromisoformat(END.replace("Z", "+00:00")),
+    )
+    app = create_application(
+        sessions=sessions, environment="MOCK",
+        repository=PostgresWorkbenchRepository(connect, actor_id=actor),
+        connector=OtaDelayedPublicationMock(),
+        threads=threads,
+        traveler_binding=lambda *_, purpose: grants.get(purpose),
+        traveler_verifier=verifier,
+    )
+    base = f"/v1/traveler/works/{work}"
+
+    # 未驗身者不可讀單，驗身錯碼不回 work_id，正碼通過
+    assert _call(app, base, "unverified")[0] == 403
+    assert _call(app, "/v1/traveler/verify", "unverified", method="POST",
+                 body=dict(challenge_id=challenge_id, code="000000"),
+                 headers={"HTTP_IDEMPOTENCY_KEY": "v-fail"}) == (
+        200, dict(status="FAILED", challenge_id=challenge_id),
+    )
+    st, v_res = _call(app, "/v1/traveler/verify", "unverified", method="POST",
+                      body=dict(challenge_id=challenge_id, code="654321"),
+                      headers={"HTTP_IDEMPOTENCY_KEY": "v-ok"})
+    assert st == 200 and v_res["status"] == "VERIFIED" and v_res["work_id"] == work
+
+    # 提問、同鍵重播、同鍵異內容衝突隔離
+    ask_body = dict(message="請問含機場接送嗎？")
+    st, ask_res = _call(app, f"{base}/ask", "guest", method="POST", body=ask_body,
+                        headers={"HTTP_IDEMPOTENCY_KEY": msg_1})
+    assert st == 200 and ask_res == dict(
+        work_id=work, event_id=msg_1, action="ask", outcome="CREATED", channel="WEB",
+    )
+    sync_thread_rev()
+    st_dup, dup_res = _call(app, f"{base}/ask", "guest", method="POST", body=ask_body,
+                            headers={"HTTP_IDEMPOTENCY_KEY": msg_1})
+    assert st_dup == 200 and dup_res["outcome"] == "DUPLICATE"
+    st_conf, _ = _call(app, f"{base}/ask", "guest", method="POST", body=dict(message="異內容"),
+                       headers={"HTTP_IDEMPOTENCY_KEY": msg_1})
+    assert st_conf == 409
+    with full_v1.store_transaction(conn, **scope):
+        assert conn.execute(
+            "SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s", (tenant,),
+        ).fetchone()[0] == 1
+
+    # 更正、補件、接續
+    for action, body, key in (
+        ("correct", dict(correction="改為 4 人入住"), msg_2),
+        ("attach", dict(purpose="INQUIRY_ATTACHMENT", media_kind="DOCUMENT",
+                        reference="doc-pg-1", note="同行護照說明"), msg_3),
+        ("resume", dict(reference="call-prev-1", message="接續前次通話日期"), msg_4),
+    ):
+        st, res = _call(app, f"{base}/{action}", "guest", method="POST", body=body,
+                        headers={"HTTP_IDEMPOTENCY_KEY": key})
+        assert st == 200 and res["outcome"] == "CREATED"
+        sync_thread_rev()
+
+    # PG 0017 RLS：只有 TRAVELER_SELF_REVIEW 同意才允許旅客讀取，CASE_REVIEW 不可越權
+    with full_v1.store_transaction(conn, **scope):
+        seq, cref, chash = conn.execute(
+            "SELECT sequence, envelope#>>'{content_ref,id}', envelope->>'content_hash' "
+            "FROM conversation_event WHERE tenant_id=%s AND id=%s",
+            (tenant, msg_1),
+        ).fetchone()
+        raw_text = conn.execute(
+            "SELECT encode(payload,'escape') FROM conversation_content WHERE tenant_id=%s AND event_id=%s AND kind='TEXT'",
+            (tenant, msg_1),
+        )
+        raw_text.fetchall()  # 尚無授權，app_role 讀不到
+
+    # 以管理連線讀取實際 payload bytes（因 app_role 受 RLS 保護），建立授權同意
+    merchant_consent = _authorize_event(
+        admin_database_url, tenant, thread, case, session, msg_1, cref, chash,
+        actor, "TEXT", ask_body["message"].encode(), purpose="CASE_REVIEW", sequence=seq,
+    )
+    assert _call(app, f"{base}/events/{msg_1}/text", "guest")[0] == 403
+    _revoke_consent(admin_database_url, tenant, merchant_consent)
+
+    traveler_consent = _authorize_event(
+        admin_database_url, tenant, thread, case, session, msg_1, cref, chash,
+        actor, "TEXT", ask_body["message"].encode(), purpose=TRAVELER_CONTENT_PURPOSE, sequence=seq,
+    )
+    st, txt = _call(app, f"{base}/events/{msg_1}/text", "guest")
+    assert st == 200 and txt == dict(event_id=msg_1, text=ask_body["message"])
+    _revoke_consent(admin_database_url, tenant, traveler_consent)
+    assert _call(app, f"{base}/events/{msg_1}/text", "guest")[0] == 403
+
+    # 撤銷 identity_link 後禁止繼續發問
+    with full_v1.store_transaction(conn, **scope):
+        full_v1.append_identity(
+            conn, dict(link["identity"], status="REVOKED", revision=2, revocation=ref(tenant, uid())),
+            case_id=case,
+        )
+    assert _call(app, f"{base}/ask", "guest", method="POST", body=dict(message="撤銷後再問"),
+                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403

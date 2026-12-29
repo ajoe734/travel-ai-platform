@@ -386,6 +386,78 @@ def test_traveler_consents_to_revised_agency_package(monkeypatch):
     assert [c["target_hash"] for c in state.consents] == [confirms[0][2]["payload_hash"], confirms[1][2]["payload_hash"]]
 
 
+@pytest.fixture
+def traveler_chat(monkeypatch):
+    from tests.full_v1.application.test_traveler_conversation import chat as make_chat
+    return make_chat.__wrapped__(monkeypatch)
+
+
+def test_traveler_conversation_python_to_node_round_trip(traveler_chat):
+    chat = traveler_chat
+    from tests.full_v1.application.test_traveler_conversation import NOW as CHAT_NOW
+
+    base = f"/v1/traveler/works/{chat.work_id}"
+    sent = []
+    lost_ask = False
+
+    def dispatch(token, method, path, **options):
+        nonlocal lost_ask
+        assert token == "guest"
+        sent.append((method, path))
+        status, data, headers = call(chat.app, method, path, token=token, **options)
+        if method == "POST" and path.startswith(base + "/") and status == 200:
+            chat.sync_revisions()
+            if path == base + "/ask" and not lost_ask:
+                lost_ask = True
+                return 504, {}, {}
+        return status, data, headers
+
+    _run_client(dict(scenario="traveler-conversation", work=chat.work_id, now=CHAT_NOW), dispatch)
+    assert lost_ask is True
+    assert len(chat.events) == 5
+    post_paths = [p for m, p in sent if m == "POST"]
+    assert post_paths == [f"{base}/ask", f"{base}/correct", f"{base}/attach", f"{base}/resume"]
+
+
+def test_traveler_verify_python_to_node_round_trip(traveler_chat):
+    chat = traveler_chat
+    from dataclasses import replace
+    from services.application.traveler import CONTACT_VERIFY
+    from tests.full_v1.application.test_traveler_conversation import CHALLENGE_ID, NOW as CHAT_NOW
+    from tests.full_v1.authorization.test_identity_link import END, TENANT, ref
+
+    READ = "traveler:work:read"
+    chat.session = replace(chat.session, capabilities=frozenset({CONTACT_VERIFY}))
+    verified = False
+
+    def verifier(c, ctx, *, challenge_id, code, key):
+        nonlocal verified
+        if code != "654321":
+            return dict(status="FAILED")
+        verified = True
+        challenge = dict(
+            schema_version="1.1", tenant_id=TENANT,
+            challenge=ref(55) | {"id": challenge_id},
+            conversation=ref(3), channel_identity=ref(5), subject=ref(4),
+            method="OTP", issued_at=CHAT_NOW, verified_at=CHAT_NOW,
+            expires_at=END, evidence_ref=ref(8),
+        )
+        expected = dict(conversation=ref(3), channel_identity=ref(5), subject=ref(4))
+        return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=chat.work_id)
+
+    chat.verifier = verifier
+
+    def dispatch(token, method, path, **options):
+        assert token == "guest"
+        result = call(chat.app, method, path, token=token, **options)
+        if method == "POST" and path == "/v1/traveler/verify" and verified:
+            chat.session = replace(chat.session, capabilities=frozenset({READ, CONTACT_VERIFY}))
+        return result
+
+    _run_client(dict(scenario="traveler-verify", challengeId=CHALLENGE_ID, work=chat.work_id, now=CHAT_NOW), dispatch)
+    assert verified is True
+
+
 @pytest.mark.parametrize("suite", CASES)
 def test_node_suite(suite, capsys):
     """四套 Node 測試的現行版入口。案例全數收集且全部通過才算通過。"""

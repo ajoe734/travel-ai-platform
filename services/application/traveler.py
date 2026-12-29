@@ -2,20 +2,29 @@
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+import re
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from jsonschema import ValidationError
 from psycopg.types.json import Jsonb
 
-from db.repository import remedy_repository, work_repository
+from db.repository import conversation_repository, remedy_repository, work_repository
+from db.repository.conversation_content_repository import resolve_content_key
 from services.aftercare.decision import MESSAGES
+from services.authorization.identity_link_reader import PostgresIdentityLinkReader
 from services.conversations import ownership, text
+from services.conversations.content_access import read_text, readable_text_events, retain_content
+from services.conversations.durable import IdentityIds, PersistentIdentityResolver
+from services.conversations.identity_link import identity_challenge_state
+from services.conversations.identity_resolution import Message, Subject
+from services.conversations.inbound import _canonical_hash, receive_inbound_message
+from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 from services.workbench.repository import PostgresWorkbenchRepository
-from specs.full_v1.shared.thread_scope import check_lease
+from specs.full_v1.shared.thread_scope import _time, check_lease
 from . import complaints
-from .http import InvalidApplicationRequest, check_traveler_binding
+from .http import InvalidApplicationRequest, TEXT_CHANNELS, _HttpError, check_traveler_binding
 
 if TYPE_CHECKING:
     from .threads import ThreadRuntime
@@ -23,7 +32,16 @@ if TYPE_CHECKING:
 
 CONTACT_READ = "traveler:contact:read"
 CONTACT_HUMAN = "traveler:contact:human"
+CONTACT_MESSAGE = "traveler:contact:message"
+CONTACT_VERIFY = "traveler:contact:verify"
 AFTERCARE_READ = "traveler:aftercare:read"
+TRAVELER_CONTENT_PURPOSE = "TRAVELER_SELF_REVIEW"
+MESSAGE_ACTIONS = frozenset({"ask", "correct", "attach", "resume"})
+ATTACHMENT_PURPOSES = frozenset({"INQUIRY_ATTACHMENT", "BOOKING_DOCUMENT", "COMPLAINT_EVIDENCE"})
+ATTACHMENT_MEDIA_KINDS = frozenset({"IMAGE", "DOCUMENT", "AUDIO", "VIDEO"})
+_TRAVELER_EVENT_TYPES = frozenset({"INBOUND_MESSAGE", "AI_RESPONSE", "HUMAN_RESPONSE"})
+_SAFE_REF_RE = re.compile(r"^[\w][\w.:/-]{0,127}$")
+_VERIFY_STATUSES = frozenset({"VERIFIED", "FAILED", "EXPIRED", "MISMATCH"})
 
 
 def _refunds(conn, tenant, case, order_id):
@@ -130,6 +148,7 @@ class TravelerWork:
     brands: Mapping[str, str]
     refund_review: Callable | None = None
     complaint_deadline: Callable | None = None
+    verifier: Callable | None = None
 
     def __call__(self, context, work_id):
         return project_work(self.repository, self._authorize, context, work_id, contact=self._contact,
@@ -160,15 +179,19 @@ class TravelerWork:
         self._binding(conn, context, work, "traveler:work:read", order_id or work["id"])
         return True
 
-    def _contact_scope(self, conn, context, work):
+    def _contact_scope(self, conn, context, work, *, include_history=False):
         """聯絡限原渠道、單一案件和現行訂位工作。不能從歷史訂單接管其他對話。"""
         if (not self.threads or work["work_type"] != "BOOKING"
                 or work["status"] not in {"RUNNING", "WAITING_INPUT", "WAITING_DECISION", "WAITING_EXTERNAL"}):
             raise PermissionError
         binding = self._binding(conn, context, work, CONTACT_READ, work["id"])
-        return self.current_channel(conn, context, work, binding)
+        result = self._current_channel_with_history(conn, context, work, binding)
+        return result if include_history else result[:3]
 
     def current_channel(self, conn, context, work, binding):
+        return self._current_channel_with_history(conn, context, work, binding)[:3]
+
+    def _current_channel_with_history(self, conn, context, work, binding):
         tenant = context.tenant_id
         thread = binding["thread"]["id"]
         lease = ownership.locked_lease(conn, thread, required=False)
@@ -196,7 +219,7 @@ class TravelerWork:
             FOR UPDATE OF c,w""", (tenant, work["id"], work["revision"], work["status"],
                                     work["case_id"], binding["case_revision"])).fetchone():
             raise PermissionError
-        return binding, channel, lease
+        return binding, channel, lease, history
 
     def _aftercare(self, conn, context, work, order):
         """客訴和一般售後各有授權。任一方失權，不影響仍可讀的原訂單。"""
@@ -286,8 +309,63 @@ class TravelerWork:
             raise PermissionError
         return grant
 
+    def _message_binding(self, conn, context, work, read, channel):
+        if channel not in TEXT_CHANNELS:
+            raise PermissionError
+        grant = self._binding(conn, context, work, CONTACT_MESSAGE, work["id"])
+        if (any(grant[k] != read[k] for k in ("thread", "thread_revision", "conversation", "channel_identity", "session"))
+                or self.threads.authorize(conn, context, read["thread"]["id"], CONTACT_MESSAGE) is not True):
+            raise PermissionError
+        return grant
+
+    def _project_traveler_timeline(self, conn, context, work, history, lease):
+        viewer = ViewerAccess(
+            tenant_id=context.tenant_id,
+            viewer_id=context.actor["actor_id"],
+            viewer_kind="CUSTOMER",
+            allowed_visibilities=frozenset({"traveler_visible"}),
+            can_view_internal_notes=False,
+            can_view_pii=False,
+            can_view_transcript=False,
+            can_play_audio=False,
+            allowed_case_ids=frozenset({work["case_id"]}),
+            expires_at=context.expires_at,
+        )
+        return project_workbench_timeline(
+            history, viewer=viewer, environment=self.environment,
+            now=ownership.database_now(conn), lease=lease,
+        )
+
+    def _traveler_timeline(self, conn, context, work, history, lease):
+        timeline = self._project_traveler_timeline(conn, context, work, history, lease)
+        visible = [
+            e for e in timeline["events"]
+            if e["event_type"] in _TRAVELER_EVENT_TYPES and (e.get("case") or {}).get("id") == work["case_id"]
+        ]
+        candidates = [e["event_id"] for e in visible if e.get("content_available") is True]
+        readable = (
+            readable_text_events(conn, tenant_id=context.tenant_id, thread_id=history["thread"]["id"],
+                                 event_ids=candidates, purpose=TRAVELER_CONTENT_PURPOSE)
+            if candidates else frozenset()
+        )
+        events = [
+            dict(event_id=e["event_id"], sequence=e["sequence"], event_type=e["event_type"],
+                 channel_type=e["channel_type"], occurred_at=e["occurred_at"],
+                 content_available=e["event_id"] in readable)
+            for e in visible
+        ]
+        channels = {room["conversation"]["id"]: room["channel_type"] for room in history["conversations"]}
+        case_ref = dict(tenant_id=context.tenant_id, id=work["case_id"])
+        sessions = [
+            dict(channel=channels[s["conversation"]["id"]], status=s["status"])
+            for s in history["sessions"]
+            if s.get("conversation", {}).get("id") in channels
+            and (s.get("case") is None or s.get("case") == case_ref)
+        ]
+        return events, sessions
+
     def _contact(self, conn, context, work):
-        read, channel, lease = self._contact_scope(conn, context, work)
+        read, channel, lease, history = self._contact_scope(conn, context, work, include_history=True)
         actions = []
         view = dict(channel=channel, status=lease["state"], owner_epoch=lease["owner_epoch"],
                     available_actions=actions)
@@ -296,13 +374,293 @@ class TravelerWork:
         if lease["state"] == "AI_ACTIVE" and CONTACT_HUMAN in context.capabilities:
             try:
                 grant = self._human_binding(conn, context, work, read, channel)
+                if (grant["owner_epoch"] == lease["owner_epoch"] and grant["owner"] == lease["owner"]
+                        and self.threads.canary_open(conn, context, read["thread"]["id"],
+                                                     session_id=context.session_id, case_id=work["case_id"])):
+                    actions.append("human")
+            except PermissionError:
+                pass
+        if CONTACT_MESSAGE in context.capabilities:
+            try:
+                self._message_binding(conn, context, work, read, channel)
             except PermissionError:
                 return view
-            if (grant["owner_epoch"] == lease["owner_epoch"] and grant["owner"] == lease["owner"]
-                    and self.threads.canary_open(conn, context, read["thread"]["id"],
-                                                 session_id=context.session_id, case_id=work["case_id"])):
-                actions.append("human")
+            if history.get("events") and "schema_version" in history:
+                try:
+                    events, sessions = self._traveler_timeline(conn, context, work, history, lease)
+                except (ValueError, ValidationError) as exc:
+                    raise PermissionError from exc
+                view["events"] = events
+                view["sessions"] = sessions
+            elif "schema_version" in history:
+                channels = {room["conversation"]["id"]: room["channel_type"] for room in history["conversations"]}
+                case_ref = dict(tenant_id=context.tenant_id, id=work["case_id"])
+                view["events"] = []
+                view["sessions"] = [
+                    dict(channel=channels[s["conversation"]["id"]], status=s["status"])
+                    for s in history["sessions"]
+                    if s.get("conversation", {}).get("id") in channels
+                    and (s.get("case") is None or s.get("case") == case_ref)
+                ]
+            if self.threads.canary_open(conn, context, read["thread"]["id"],
+                                        session_id=context.session_id, case_id=work["case_id"]):
+                actions.extend(("ask", "correct", "attach"))
+                has_voice = any(s.get("channel") == "VOICE" for s in view.get("sessions", ()))
+                if history.get("events") or has_voice or len(history.get("sessions", ())) > 1:
+                    actions.append("resume")
         return view
+
+    @staticmethod
+    def _validate_message_body(action, body):
+        if action not in MESSAGE_ACTIONS or not isinstance(body, Mapping):
+            raise InvalidApplicationRequest("不支援的旅客訊息操作")
+
+        def nonblank(field, max_len):
+            val = body.get(field)
+            if type(val) is not str or not val.strip() or len(val.strip()) > max_len:
+                raise InvalidApplicationRequest(f"{field} 欄位無效")
+            return val.strip()
+
+        if action == "ask":
+            if set(body) != {"message"}:
+                raise InvalidApplicationRequest("詢問僅接受 message")
+            msg = nonblank("message", 4000)
+            return {"message": msg}, msg
+        if action == "correct":
+            if set(body) != {"correction"}:
+                raise InvalidApplicationRequest("更正僅接受 correction")
+            correction = nonblank("correction", 4000)
+            return {"correction": correction}, f"[更正] {correction}"
+        if action == "attach":
+            if set(body) != {"purpose", "media_kind", "reference", "note"}:
+                raise InvalidApplicationRequest("補件須包含 purpose、media_kind、reference 與 note")
+            purpose = body.get("purpose")
+            media_kind = body.get("media_kind")
+            reference = body.get("reference")
+            if purpose not in ATTACHMENT_PURPOSES or media_kind not in ATTACHMENT_MEDIA_KINDS:
+                raise InvalidApplicationRequest("補件用途或媒體類型無效")
+            if (type(reference) is not str or "://" in reference
+                    or not _SAFE_REF_RE.fullmatch(reference.strip())):
+                raise InvalidApplicationRequest("補件參考識別格式無效")
+            ref_clean = reference.strip()
+            note = nonblank("note", 1000)
+            normalized = {"purpose": purpose, "media_kind": media_kind, "reference": ref_clean, "note": note}
+            return normalized, f"[補件:{purpose}:{media_kind}:{ref_clean}] {note}"
+        if set(body) != {"reference", "message"}:
+            raise InvalidApplicationRequest("接續須包含 reference 與 message")
+        ref_clean = nonblank("reference", 200)
+        msg = nonblank("message", 4000)
+        return {"reference": ref_clean, "message": msg}, f"[接續:{ref_clean}] {msg}"
+
+    def read_event_text(self, context, work_id, event_id):
+        if CONTACT_READ not in context.capabilities or CONTACT_MESSAGE not in context.capabilities:
+            raise PermissionError
+        try:
+            if str(UUID(event_id)) != event_id:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise InvalidApplicationRequest("事件識別無效") from exc
+        with _authorized_work(self.repository, self._authorize, context, work_id) as (conn, work, _):
+            read, channel, lease, history = self._contact_scope(conn, context, work, include_history=True)
+            self._message_binding(conn, context, work, read, channel)
+            try:
+                timeline = self._project_traveler_timeline(conn, context, work, history, lease)
+            except (ValueError, ValidationError) as exc:
+                raise PermissionError from exc
+            event = next((row for row in timeline["events"] if row["event_id"] == event_id), None)
+            if (not event or event["event_type"] not in _TRAVELER_EVENT_TYPES
+                    or event.get("content_available") is not True
+                    or event.get("retention") != "RETAINED"
+                    or (event.get("case") or {}).get("id") != work["case_id"]
+                    or not event.get("content_ref")):
+                raise PermissionError
+            key = resolve_content_key(
+                conn, tenant_id=context.tenant_id, thread_id=history["thread"]["id"],
+                event_id=event_id, case_id=work["case_id"], session_id=event["session"]["id"],
+                content_ref=event["content_ref"]["id"], content_hash=event["content_hash"],
+            )
+            if key is None:
+                raise PermissionError
+            content = read_text(conn, key, purpose=TRAVELER_CONTENT_PURPOSE)
+            if not content:
+                raise PermissionError
+            return dict(event_id=event_id, text=content)
+
+    def post_message(self, context, work_id, action, body, key):
+        if CONTACT_READ not in context.capabilities or CONTACT_MESSAGE not in context.capabilities:
+            raise PermissionError
+        normalized, rendered_text = self._validate_message_body(action, body)
+        try:
+            if type(key) is not str or str(UUID(key)) != key:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise InvalidApplicationRequest("需要標準 UUID 的 Idempotency-Key") from exc
+        conflict = False
+        result = None
+        with _authorized_work(self.repository, self._authorize, context, work_id) as (conn, work, _):
+            read, channel, lease, history = self._contact_scope(conn, context, work, include_history=True)
+            grant = self._message_binding(conn, context, work, read, channel)
+            tenant = context.tenant_id
+            thread_id = read["thread"]["id"]
+            self.threads.require_canary(conn, context, thread_id, session_id=context.session_id,
+                                        case_id=work["case_id"])
+            room = next((r for r in history["conversations"] if r["conversation"] == read["conversation"]), None)
+            if not room:
+                raise PermissionError
+            account_id = room["account"]["id"]
+            conversation_id = read["conversation"]["id"]
+            now_raw = ownership.database_now(conn)
+            now = now_raw.isoformat() if hasattr(now_raw, "isoformat") else str(now_raw)
+            channel_scope = f"{channel}:{account_id}:{self.environment}"
+            source_event_id = f"traveler:{key}"
+            producer = f"traveler-workbench:{channel.lower()}"
+            subject = Subject(tenant, channel_scope, context.actor["actor_id"])
+            message = Message(subject=subject, source_event_id=source_event_id,
+                              conversation_id=conversation_id, display_name="", text=rendered_text,
+                              case_id=work["case_id"])
+            raw_payload = {
+                "receipt": {
+                    "tenant_id": tenant,
+                    "channel": channel_scope,
+                    "subject_id": context.actor["actor_id"],
+                    "source_event_id": source_event_id,
+                    "conversation_id": conversation_id,
+                    "case_id": work["case_id"],
+                },
+                "source": {"action": action, **normalized},
+            }
+            raw_hash = _canonical_hash(raw_payload)
+            content_hash = _canonical_hash({
+                "capture_hash": raw_hash,
+                "text": rendered_text,
+                "visibility": "traveler_visible",
+                "retention": "RETAINED",
+                "attachments": [],
+            })
+            current = PostgresIdentityLinkReader(conn, grant).read()
+            ident = current.link["identity"]
+            ids = IdentityIds(
+                link_id=ident["link"]["id"],
+                conversation_id=ident["conversation"]["id"],
+                channel_identity_id=ident["channel_identity"]["id"],
+                subject_id=ident["subject"]["id"],
+                traveler_id=context.actor["actor_id"],
+                proof_id=ident["proof"]["id"],
+            )
+            resolver = PersistentIdentityResolver(conn, lambda s: ids if s == subject else None)
+            event = {
+                "schema_version": "1.1",
+                "tenant_id": tenant,
+                "event_id": key,
+                "session": read["session"],
+                "case": read["case"],
+                "sequence": 1,
+                "aggregate_version": 1,
+                "channel_sequence": 1,
+                "occurred_at": now,
+                "received_at": now,
+                "causation_id": None,
+                "correlation_id": key,
+                "actor": dict(context.actor),
+                "visibility": "traveler_visible",
+                "event_type": "INBOUND_MESSAGE",
+                "content_ref": {"tenant_id": tenant, "id": key},
+                "content_hash": content_hash,
+                "retention": "RETAINED",
+                "producer": producer,
+                "source_event_id": source_event_id,
+                "identity_grant": grant["identity_grant"],
+            }
+
+            def project(receipt):
+                outcome = conversation_repository.project_inbound_event(
+                    conn, thread_id=thread_id, account_id=account_id,
+                    inbox_event_id=receipt.inbox_event_id, raw_hash=raw_hash, event=event,
+                )
+                if outcome != "CREATED":
+                    raise RuntimeError("canonical inbound projection already exists")
+                retain_content(conn, policy=self.threads.retain_until, tenant_id=tenant,
+                               thread_id=thread_id, event=event, text=rendered_text)
+
+            receipt = receive_inbound_message(
+                conn, resolver=resolver, message=message, inbox_event_id=key,
+                connector_account_id=account_id, environment=self.environment,
+                producer=producer, raw_hash=raw_hash, raw_payload=raw_payload,
+                processed_at=now, before_processed=project,
+            )
+            if receipt.outcome == "CONFLICT":
+                conflict = True
+            else:
+                result = dict(work_id=work_id, event_id=key, action=action,
+                              outcome=receipt.outcome, channel=channel)
+        if conflict:
+            raise _HttpError(409, "IDEMPOTENCY_CONFLICT", "同一請求識別內容不一致")
+        return result
+
+    def verify_identity(self, context, body, key):
+        if (context.subject_kind != "TRAVELER" or context.actor.get("actor_kind") != "CUSTOMER"
+                or not context.session_id or CONTACT_VERIFY not in context.capabilities):
+            raise PermissionError
+        if (not isinstance(body, Mapping) or set(body) != {"challenge_id", "code"}
+                or type(body.get("challenge_id")) is not str
+                or type(body.get("code")) is not str or not body["code"].strip()
+                or len(body["code"].strip()) > 128):
+            raise InvalidApplicationRequest("驗身需要有效的 challenge_id 與驗證碼")
+        challenge_id = body["challenge_id"]
+        try:
+            if str(UUID(challenge_id)) != challenge_id:
+                raise ValueError
+        except ValueError as exc:
+            raise InvalidApplicationRequest("challenge_id 必須為標準 UUID") from exc
+        if type(key) is not str or not key.strip() or len(key) > 128:
+            raise InvalidApplicationRequest("需要有效的 Idempotency-Key")
+        if self.verifier is None:
+            raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "目前未開放線上驗身，請使用原服務渠道驗證")
+        code = body["code"].strip()
+        with self.repository.short_tx(context.tenant_id) as conn:
+            if conversation_repository.scope(conn) != (context.tenant_id, self.environment):
+                raise PermissionError
+            now_raw = ownership.database_now(conn)
+            now = now_raw.isoformat() if hasattr(now_raw, "isoformat") else str(now_raw)
+            if context.expires_at is not None:
+                try:
+                    if _time(now) >= _time(context.expires_at):
+                        raise PermissionError
+                except (TypeError, ValueError) as exc:
+                    raise PermissionError from exc
+            outcome = self.verifier(conn, context, challenge_id=challenge_id, code=code, key=key)
+            if not isinstance(outcome, Mapping):
+                raise PermissionError
+            status = outcome.get("status")
+            if status not in _VERIFY_STATUSES:
+                raise PermissionError
+            if status != "VERIFIED":
+                return dict(status=status, challenge_id=challenge_id)
+            challenge = outcome.get("challenge")
+            expected = outcome.get("expected")
+            expected_subject = dict(tenant_id=context.tenant_id, id=context.actor["actor_id"])
+            if (not isinstance(challenge, Mapping) or not isinstance(expected, Mapping)
+                    or challenge.get("challenge", {}).get("id") != challenge_id
+                    or expected.get("subject") != expected_subject):
+                return dict(status="MISMATCH", challenge_id=challenge_id)
+            state = identity_challenge_state(
+                challenge, tenant_id=context.tenant_id, now=now, expected=expected,
+            )
+            if state != "VERIFIED":
+                return dict(status=state if state in {"EXPIRED", "MISMATCH"} else "FAILED",
+                            challenge_id=challenge_id)
+            response = dict(status="VERIFIED", challenge_id=challenge_id, verified_at=challenge["verified_at"])
+            work_id = outcome.get("work_id")
+            if isinstance(work_id, str):
+                try:
+                    if str(UUID(work_id)) == work_id:
+                        work = work_repository.get_work(conn, tenant_id=context.tenant_id, work_id=work_id)
+                        if (work and work["tenant_id"] == context.tenant_id
+                                and work["principal"] == dict(context.actor)):
+                            response["work_id"] = work_id
+                except ValueError:
+                    pass
+            return response
 
     def request_human(self, context, work_id, body, key):
         from .journey import _request, _save

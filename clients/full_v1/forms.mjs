@@ -1,6 +1,11 @@
+export const TRAVELER_MESSAGE_ACTIONS = ['ask', 'correct', 'attach', 'resume'];
+export const ATTACHMENT_PURPOSES = ['INQUIRY_ATTACHMENT', 'BOOKING_DOCUMENT', 'COMPLAINT_EVIDENCE'];
+export const ATTACHMENT_MEDIA_KINDS = ['IMAGE', 'DOCUMENT', 'AUDIO', 'VIDEO'];
+export const travelerMessageAction = action => TRAVELER_MESSAGE_ACTIONS.includes(action);
+
 // UI 編號只作追溯。多個區塊可共用同一個 controller 與返回堆疊。
 export const groups = {
-  workspace: {}, // UI-01 connect / logout
+  workspace: { verify: 'challenge_id code' }, // UI-01 connect / logout / traveler verify
   onboarding: { onboard: 'action channel', importSource: 'source', retry: 'source' },
   home: { propose: 'case_id due_at merchant_text' },
   conversation: { text: 'message', 'take-over': 'case_id reason', 'return-to-ai': 'case_id', reply: 'message', note: 'message', link: 'identity evidence', unlink: 'reason', transfer: 'recipient' },
@@ -30,8 +35,14 @@ export const groups = {
   search: {}, // UI-23
   notifications: { 'mark-read': 'notification_id if_match_version', snooze: 'notification_id if_match_version' },
   link: {},
-  travelerWork: { human: 'expected_epoch',
-    reopen: 'operation complaint_id expected_revision expected_due_at reason evidence unresolved_items' },
+  travelerWork: {
+    human: 'expected_epoch',
+    ask: 'message',
+    correct: 'correction',
+    attach: 'purpose media_kind reference note',
+    resume: 'reference message',
+    reopen: 'operation complaint_id expected_revision expected_due_at reason evidence unresolved_items',
+  },
   partner: {},
   // FV1-INTERACTION-TIMELINE：工作台 Thread 時間線，接 /v1/threads/{id}/{action}，待設計正式視覺稿。
   thread: { claim: 'expected_epoch', release: 'expected_epoch', reply: 'expected_epoch causation_id text', transfer: 'session_id' },
@@ -109,8 +120,26 @@ export function validate(group, action, body) {
     check(!Object.keys(body).length, 'INVALID_PAYMENT_REQUEST');
   }
   if (group === 'traveler' && action === 'accept') check(Object.keys(body).length === 1, 'INVALID_CONSENT');
-  if (group === 'travelerWork' || complaintAction(action)) {
+  if (group === 'travelerWork' || complaintAction(action) || (group === 'workspace' && action === 'verify')) {
     check(Object.keys(body).length === groups[group][action].split(' ').length);
+  }
+  if (group === 'workspace' && action === 'verify') {
+    check(identifier(body.challenge_id) && bounded(body.code, 1, 128), 'INVALID_VERIFY');
+  }
+  if (group === 'travelerWork' && action === 'ask') {
+    check(bounded(body.message, 1, 4000), 'message');
+  }
+  if (group === 'travelerWork' && action === 'correct') {
+    check(bounded(body.correction, 1, 4000), 'correction');
+  }
+  if (group === 'travelerWork' && action === 'attach') {
+    check(ATTACHMENT_PURPOSES.includes(body.purpose), 'purpose');
+    check(ATTACHMENT_MEDIA_KINDS.includes(body.media_kind), 'media_kind');
+    check(reportReference(body.reference), 'reference');
+    check(bounded(body.note, 1, 1000), 'note');
+  }
+  if (group === 'travelerWork' && action === 'resume') {
+    check(bounded(body.reference, 1, 200) && bounded(body.message, 1, 4000), 'resume');
   }
   if (complaintAction(action)) {
     check(identifier(body.order_id) && identifier(body.complaint_id));

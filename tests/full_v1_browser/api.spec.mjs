@@ -409,6 +409,23 @@ async function travelerBooking({ open, signIn }, touch) {
     }
     await expect(manager.page.locator('#open-decisions-btn')).toBeVisible();
   };
+  // 未驗身旅客：不可見工作／訂單查詢入口，錯碼失敗，正碼通過驗證後登出。
+  const unverified = await signIn(host, 'unverified');
+  if (touch) await watchTouch(unverified.page);
+  await input(unverified.page, 'login-owner', 'guest');
+  await press(unverified, 'login-btn');
+  await expect(unverified.page.locator('#traveler-verify-card')).toBeVisible();
+  await expect(unverified.page.locator('#traveler-work-id')).toHaveCount(0);
+  await input(unverified.page, 'verify-challenge-id', host.challenge);
+  await input(unverified.page, 'verify-code', '987654');
+  await press(unverified, 'verify-traveler-btn', 'verify');
+  await expect(app(unverified.page)).toContainText('驗證碼不符');
+  await input(unverified.page, 'verify-challenge-id', host.challenge);
+  await input(unverified.page, 'verify-code', '654321');
+  await press(unverified, 'verify-traveler-btn', 'verify');
+  await expect(app(unverified.page)).toContainText('身分驗證完成');
+  await press(unverified, 'logout-btn');
+
   for (const [user, name] of [[guest, 'guest'], [manager, 'staff']]) {
     if (touch) await watchTouch(user.page);
     await input(user.page, 'login-owner', name);
@@ -419,8 +436,33 @@ async function travelerBooking({ open, signIn }, touch) {
   await expect(app(page)).toContainText('溪谷旅行');
   await expect(app(page)).toContainText('8402 EUR');
   await expect(app(page)).toContainText(host.order);
+  await expect(app(page)).toContainText('語音（已斷線） → 網站文字（進行中）');
   await expect(page.locator('#open-decisions-btn, #claim-btn, #payment-handoff-btn')).toHaveCount(0);
   if (touch) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  // 旅客對話互動：詢問（中斷後自動查核不重送）、更正、補件、文字語音接續與本人正文授權查閱。
+  await input(page, 'traveler-ask-message', '請問可加購機場接送嗎？');
+  await host.send('cut', { action: 'ask' });
+  await press(guest, 'traveler-ask-btn', 'ask');
+  const asked = only(posts('ask'));
+  expect(asked.key).toMatch(UUID);
+  await expect(page.locator(`[data-traveler-event-id="${asked.key}"]`)).toBeVisible();
+  await input(page, 'traveler-correct-text', '改成 3 人入住');
+  await press(guest, 'traveler-correct-btn', 'correct');
+  await input(page, 'traveler-attach-ref', 'doc-e2e-1');
+  await input(page, 'traveler-attach-note', '補充說明');
+  await press(guest, 'traveler-attach-btn', 'attach');
+  await input(page, 'traveler-resume-ref', 'voice-prev');
+  await input(page, 'traveler-resume-message', '接續通話確認日期');
+  await press(guest, 'traveler-resume-btn', 'resume');
+  expect(await host.facts()).toMatchObject({ inbound_messages: 5, retained_texts: 4 });
+  await host.send('authorize_traveler_event', { event_id: asked.key, text: '請問可加購機場接送嗎？' });
+  await redraw(page, () => press(guest, 'recheck-btn'));
+  await press(guest, `traveler-open-text-${asked.key}`);
+  await expect(page.locator(`#traveler-event-content-${asked.key}`)).toContainText('請問可加購機場接送嗎？');
+  await host.send('revoke_traveler_event', { event_id: asked.key });
+  await expect(page.locator(`#traveler-event-content-${asked.key}`)).not.toContainText('請問可加購機場接送嗎？', { timeout: 10000 });
+
   await press(guest, 'human-btn', 'human');
   await expect(app(page)).toContainText('已要求真人，等待接手');
   await expect(app(page)).not.toContainText('真人已接手');
@@ -570,7 +612,7 @@ async function travelerBooking({ open, signIn }, touch) {
   for await (const chunk of stream) chunks.push(chunk);
   const copy = Buffer.concat(chunks).toString('utf8');
   for (const line of [host.order, '8402 EUR', '已確認收款', '已確認原路退回', '已送達']) expect(copy).toContain(line);
-  expect(copy).not.toMatch(/payment-link|approved\/checkout|nonce|payload_hash|金額有出入|第二筆明細|另有扣款|重複請款/);
+  expect(copy).not.toMatch(/payment-link|approved\/checkout|nonce|payload_hash|金額有出入|第二筆明細|另有扣款|重複請款|doc-e2e-1|補充說明/);
   await press(guest, 'logout-btn');
   await expect(page.locator('#login-owner')).toBeVisible();
   await cleared(page, host, ['溪谷旅行']);

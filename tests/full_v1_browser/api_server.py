@@ -664,23 +664,87 @@ class JourneyScenario(Scenario):
     """同案、同一受管應用。旅客與店長分開登入，供應商及原收款帳本留在測試主機。"""
 
     def build(self, conn, voice_case, *, media=False, same_case_content=False):
+        from datetime import datetime
+        from db.repository import voice_repository
+        from services.application.http import AuthenticatedContext
+        from services.application.traveler import CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY
+        from tests.db.full_v1_acceptance.test_transcript_audio_access import _voice_room
+
         with _organization_admin(self.admin):
             manager, north, south, _ = inspect.unwrap(organization_stores)(conn, self.admin)
         self.staff, tenant = manager.actor, north["store"]
-        j = self.journey = prepare_journey(conn, self.staff, north, south, self.app_url, claims=self.claims)
+        challenge_id = uid()
+
+        def verifier(tx, ctx, *, challenge_id: str, code: str, key: str):
+            if code != "654321":
+                return dict(status="FAILED")
+            now_iso = tx.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+            b = self.journey.route.binding
+            challenge = dict(
+                schema_version="1.1",
+                tenant_id=tenant,
+                challenge=ref(north, challenge_id),
+                conversation=b["conversation"],
+                channel_identity=b["channel_identity"],
+                subject=b["subject"],
+                method="OTP",
+                issued_at=now_iso,
+                verified_at=now_iso,
+                expires_at=END,
+                evidence_ref=ref(north, uid()),
+            )
+            expected = dict(
+                conversation=b["conversation"],
+                channel_identity=b["channel_identity"],
+                subject=b["subject"],
+            )
+            return dict(status="VERIFIED", challenge=challenge, expected=expected, work_id=self.journey.work)
+
+        j = self.journey = prepare_journey(
+            conn, self.staff, north, south, self.app_url, claims=self.claims,
+            retain_until=lambda *_: datetime.fromisoformat(END.replace("Z", "+00:00")),
+            traveler_verifier=verifier,
+        )
         # FV1-UI-MERCHANT 的詢價／下訂按鈕不在本卡範圍，先由正式 WSGI 端點建立本案訂位工作。
         for action in ("inquire", "book"):
             status, _, _ = call(j.app, "POST", f"/v1/journeys/{j.intake}/{action}", token="merchant",
                                 body=j.request, headers={"HTTP_IDEMPOTENCY_KEY": uid()})
             assert status == 200
         grant_booking(j)
-        for purpose in ("traveler:work:read", "traveler:contact:read", "traveler:contact:human"):
+        for purpose in ("traveler:work:read", CONTACT_READ, CONTACT_HUMAN, CONTACT_MESSAGE):
             j.grant(j.work, purpose)
+        # 在同一案件與 Thread 加入已斷線語音會話，供旅客端呈現文字／語音接續。
+        thread = j.route.binding["thread"]["id"]
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=self.staff):
+            voice_sid, _, _ = _voice_room(conn, north, thread, case_id=j.case)
+            voice_repository.apply_session_command(conn, tenant_id=tenant, session_id=voice_sid, command="disconnect")
+        j.sessions._sessions["unverified"] = AuthenticatedContext(
+            tenant, dict(j.guest.actor), "TRAVELER", frozenset({CONTACT_VERIFY}), session_id=uid(),
+        )
         self.sessions = j.sessions
         self.apps = {self.staff: j.app, j.guest.actor["actor_id"]: j.app}
-        thread = j.route.binding["thread"]["id"]
+        self.traveler_consents = {}
         self.ids = dict(tenant=tenant, staff=self.staff, intake=j.intake, booking=j.work,
-                        order=j.order_id, thread=thread)
+                        order=j.order_id, thread=thread, challenge=challenge_id)
+
+    def authorize_traveler_event(self, event_id, text):
+        j = self.journey
+        with psycopg.connect(self.admin) as admin:
+            case_id, session_id, seq, cref, chash = admin.execute(
+                """SELECT case_id::text, session_id::text, sequence,
+                          envelope#>>'{content_ref,id}', envelope->>'content_hash'
+                   FROM conversation_event WHERE tenant_id=%s AND id=%s""",
+                (j.tenant, event_id),
+            ).fetchone()
+        consent = _authorize_event(
+            self.admin, j.tenant, self.ids["thread"], case_id, session_id, event_id, cref, chash,
+            self.staff, "TEXT", text.encode(), purpose="TRAVELER_SELF_REVIEW", sequence=seq,
+        )
+        self.traveler_consents[event_id] = consent
+        return consent
+
+    def revoke_traveler_event(self, event_id):
+        _revoke_consent(self.admin, self.journey.tenant, self.traveler_consents[event_id])
 
     def claims(self, conn, context, event):
         # 合成收件匣只對該筆真人要求提供認領與接通證據。
@@ -785,7 +849,13 @@ class JourneyScenario(Scenario):
                 checks=rows("""SELECT event_type,payload->>'status' FROM work_event WHERE tenant_id=%s AND work_id=%s
                     AND event_type IN ('payment.handoff','payment.checked') ORDER BY sequence""", j.work),
                 refunds=[r[0] for r in rows("""SELECT r.state FROM refund r JOIN payment p
-                    ON (p.tenant_id,p.id)=(r.tenant_id,r.payment_id) WHERE p.tenant_id=%s AND p.order_id=%s""", j.order_id)])
+                    ON (p.tenant_id,p.id)=(r.tenant_id,r.payment_id) WHERE p.tenant_id=%s AND p.order_id=%s""", j.order_id)],
+                inbound_messages=rows("""SELECT count(*) FROM conversation_event
+                    WHERE tenant_id=%s AND thread_id=%s AND event_type='INBOUND_MESSAGE'""", self.ids["thread"])[0][0],
+                inbox_processed=rows("""SELECT count(*) FROM inbox_event
+                    WHERE tenant_id=%s AND processing_status='PROCESSED'""", )[0][0],
+                retained_texts=rows("""SELECT count(*) FROM conversation_content
+                    WHERE tenant_id=%s AND kind='TEXT'""", )[0][0])
 
 
 class Server(ThreadingMixIn, WSGIServer):
@@ -805,6 +875,7 @@ COMMANDS = ("cut", "switch_running_work", "together", "pbx", "disconnect_voice",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
             "move", "strip", "requote", "settle", "finish_refund", "revoke_content",
             "authorize_event", "revoke_event_content", "try_stale_ai_turn",
+            "authorize_traveler_event", "revoke_traveler_event",
             "dispatch_booking", "settle_payment", "refund_trial", "dispatch_refund", "deliver_refund")
 
 

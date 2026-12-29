@@ -551,6 +551,35 @@ async function exerciseTraveler({ work, scenario, now }) {
     assert.doesNotMatch(html(), /真人已接手|data-act="human"/);
     return;
   }
+  if (scenario === 'traveler-conversation') {
+    assert.match(html(), /溪谷旅行[\s\S]*網站文字[\s\S]*AI 助理/);
+    assert.ok(html().includes('id="traveler-conversation-forms"'));
+    // ask 模擬回應中斷，應由自動重讀 events[].event_id 查核解除
+    x.input('traveler-ask-message', '請問可加購接送嗎？');
+    await x.click('ask');
+    checkWork();
+    assert.equal(ui.state.phase, 'READY');
+    assert.equal(ui.state.pending, undefined);
+    const asked = ui.state.data.contact.events.find(e => e.event_id !== ui.state.data.contact.events[0].event_id);
+    assert.ok(asked && asked.content_available);
+    await x.click('traveler-event-text', asked.event_id);
+    assert.equal(x.e(`traveler-event-content-${asked.event_id}`).textContent, '請問可加購接送嗎？');
+    x.input('traveler-correct-text', '改成三位大人');
+    await x.click('correct');
+    checkWork();
+    x.input('traveler-attach-purpose', 'INQUIRY_ATTACHMENT');
+    x.input('traveler-attach-kind', 'DOCUMENT');
+    x.input('traveler-attach-ref', 'doc-w-1');
+    x.input('traveler-attach-note', '行程確認單');
+    await x.click('attach');
+    checkWork();
+    x.input('traveler-resume-ref', 'voice-call-9');
+    x.input('traveler-resume-message', '接續剛才通話');
+    await x.click('resume');
+    checkWork();
+    assert.equal(ui.state.data.contact.events.length, 5);
+    return;
+  }
   if (scenario === 'refund') {
     assert.match(html(), /核對原路退款/);
     await x.click('review-refund');
@@ -595,13 +624,36 @@ async function exerciseTraveler({ work, scenario, now }) {
   throw new Error('UNSUPPORTED_TRAVELER_SCENARIO:' + scenario);
 }
 
+async function exerciseTravelerVerify({ challengeId, work, now }) {
+  Date.now = () => Date.parse(now);
+  const x = environment();
+  const { ui } = mount(x.doc, session('guest'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'guest');
+  await x.click('login');
+  assert.ok(html().includes('id="traveler-verify-card"') && !html().includes('id="traveler-work-id"'));
+  x.input('verify-challenge-id', challengeId);
+  x.input('verify-code', '987654');
+  await x.click('verify-traveler');
+  assert.match(html(), /驗證碼不符/);
+  assert.ok(!html().includes('id="traveler-work-id"'));
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), /987654/);
+  x.input('verify-challenge-id', challengeId);
+  x.input('verify-code', '654321');
+  await x.click('verify-traveler');
+  assert.match(html(), /身分驗證完成/);
+  assert.ok(html().includes('id="traveler-work-id"') && html().includes(`value="${work}"`));
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), /654321/);
+}
+
 try {
   const initial = await receive();
   if (initial.scenario === 'store-switch') await exerciseStoreSwitch(initial);
   else if (initial.scenario === 'search') await exerciseSearch(initial);
   else if (initial.scenario === 'attention') await exerciseAttention(initial);
   else if (initial.scenario === 'complaint-merchant') await exerciseComplaint(initial);
-  else if (['aftercare', 'complaint', 'contact', 'refund', 'package'].includes(initial.scenario)) await exerciseTraveler(initial);
+  else if (initial.scenario === 'traveler-verify') await exerciseTravelerVerify(initial);
+  else if (['aftercare', 'complaint', 'contact', 'refund', 'package', 'traveler-conversation'].includes(initial.scenario)) await exerciseTraveler(initial);
   else await exerciseWorkbench({ proposal: initial, readbacks: await receive() });
 } finally {
   lines.close();

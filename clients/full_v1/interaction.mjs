@@ -1,4 +1,7 @@
-import { canHandleComplaint, canMarkNotification, canReopen, check, complaintAction, currentQuote, groups, object, scheduleCommands, text, validate } from './forms.mjs';
+import {
+  canHandleComplaint, canMarkNotification, canReopen, check, complaintAction, currentQuote,
+  groups, object, scheduleCommands, text, travelerMessageAction, validate,
+} from './forms.mjs';
 
 const copy = structuredClone;
 export const isWorkLease = action => ['take-over', 'return-to-ai'].includes(action);
@@ -201,7 +204,8 @@ export class Interaction {
 
   get state() {
     const view = copy({ ...this.#state, context: this.#session?.context, token: this.#serial });
-    if (view.pending?.action === 'reopen' || complaintAction(view.pending?.action)) delete view.pending.body;
+    if (view.pending?.action === 'reopen' || view.pending?.action === 'verify' ||
+        complaintAction(view.pending?.action)) delete view.pending.body;
     return view;
   }
 
@@ -222,7 +226,7 @@ export class Interaction {
     for (const [key, draft] of this.#drafts) {
       if (!applies(draft.resource)) continue;
       if (phase !== 'EXPIRED' || draft.submitted ||
-          ['input', 'attach', 'consent', 'accept', 'choose', 'submit'].includes(draft.action)) this.#drafts.delete(key);
+          ['input', 'attach', 'consent', 'accept', 'choose', 'submit', 'verify'].includes(draft.action)) this.#drafts.delete(key);
     }
     for (const [key, attempt] of this.#lastAttempt) {
       if (applies(attempt.resource)) this.#lastAttempt.delete(key);
@@ -234,7 +238,7 @@ export class Interaction {
       const fields = { transfer: ['session_id'], claim: ['expected_epoch'], release: ['expected_epoch'],
         schedule: ['task_id', 'command', 'expected_sequence', 'if_match_version'],
         'mark-read': ['notification_id', 'if_match_version'], snooze: ['notification_id', 'if_match_version'],
-        human: ['expected_epoch'], reopen: ['complaint_id', 'expected_revision'],
+        human: ['expected_epoch'], verify: ['challenge_id'], reopen: ['complaint_id', 'expected_revision'],
         'follow-up': ['complaint_id', 'expected_revision'], resolve: ['complaint_id', 'expected_revision'],
         accept: ['quote'] };
       const retained = Object.fromEntries((fields[action] ?? []).filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
@@ -475,7 +479,9 @@ export class Interaction {
     const notification = route?.group === 'notifications' && pending &&
       canMarkNotification(data, pending.action, pending.body);
     const traveler = route?.group === 'travelerWork' && ((pending?.action === 'human' &&
-      version === pending.body.expected_epoch) || (pending?.action === 'reopen' && canReopen(data?.complaint, pending.body)));
+      version === pending.body.expected_epoch) || (pending?.action === 'reopen' && canReopen(data?.complaint, pending.body)) ||
+      (travelerMessageAction(pending?.action) && data?.contact?.available_actions?.includes(pending.action) &&
+        object(pending.body) && Object.keys(pending.body).length > 0));
     const complaint = route?.group === 'work' && canHandleComplaint(data, pending?.action, pending.body);
     const takeover = route?.group === 'work' && pending?.action === 'take-over' &&
       text(pending.body.reason) && pending.body.expected_lease?.thread_id && data?.work_id === route.id &&
@@ -570,6 +576,14 @@ export class Interaction {
             return;
           }
           this.#state.canRetry = view.version === pending.body.expected_epoch && view.actions.includes('human');
+        }
+        if (route.group === 'travelerWork' && travelerMessageAction(pending.action)) {
+          if (view.data?.contact?.events?.some(e => e.event_id === pending.key)) {
+            this.#pending.delete(resource);
+            return;
+          }
+          this.#state.canRetry = Boolean(view.actions.includes(pending.action) &&
+            object(pending.body) && Object.keys(pending.body).length > 0);
         }
         if ((route.group === 'travelerWork' && pending.action === 'reopen') ||
             (route.group === 'work' && complaintAction(pending.action))) {
@@ -681,7 +695,8 @@ export class Interaction {
     validate(route.group, action, body);
     if (complaintAction(action)) check(canHandleComplaint(data, action, body), 'STALE_FORM');
     if (route.group === 'travelerWork') check(action === 'reopen' ? canReopen(data.complaint, body) :
-      version === body.expected_epoch, 'STALE_FORM');
+      travelerMessageAction(action) ? Boolean(data?.contact?.available_actions?.includes(action)) :
+        version === body.expected_epoch, 'STALE_FORM');
     if (route.group === 'notifications') check(canMarkNotification(data, action, body), 'STALE_FORM');
     if (action === 'schedule') {
       const task = data.publication_tasks?.find(t => t.task_id === body.task_id);

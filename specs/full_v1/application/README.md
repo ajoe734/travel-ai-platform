@@ -123,8 +123,20 @@
     `lines` 列各項容量種類、金額、期限、狀態、保留期限、銜接和取消影響。
     `changed` 的分項附公開前版 `previous`，`totals_minor` 與 `delta_minor` 依幣別列最小單位字串，
     只有單一幣別才回總額。供應狀態取自核實的分段觀察，不能由同意或收款推算。
-  - `contact` 與 `POST /v1/traveler/works/{id}/human`：另需 `traveler:contact:read`、`traveler:contact:human`
-    與目前有效的文字渠道會話。要求人工只將租約轉為 `HUMAN_REQUESTED`，真正由人員認領接通才顯示已接手。
+  - `contact`、`POST /v1/traveler/works/{id}/human`、`POST /v1/traveler/works/{id}/{ask,correct,attach,resume}` 與
+    `GET`/`HEAD /v1/traveler/works/{id}/events/{event_id}/text`：
+    要求真人另需 `traveler:contact:read`、`traveler:contact:human` 與目前有效的文字渠道會話，
+    僅將租約轉為 `HUMAN_REQUESTED`，真正由人員認領接通才顯示已接手。
+    旅客提問、更正、用途明確補件、文字／語音接續另需 `traveler:contact:message` 及綁定同案同會話的獨立 Binding 1.1；
+    每次重驗據點、案件、本人、用途、期限與外部關單（`active_channel_session`），拒絕語音會話直接送文字。
+    所有寫入均走既有 `services.conversations.inbound.receive_inbound_message`、`conversation_repository.project_inbound_event`
+    與 `content_access.retain_content`，保留標準 UUID `Idempotency-Key` 去重與衝突隔離（`409 IDEMPOTENCY_CONFLICT`）；
+    `events` 投影經 `project_workbench_timeline(viewer_kind="CUSTOMER", allowed_visibilities={"traveler_visible"})`
+    與 `readable_text_events(..., purpose="TRAVELER_SELF_REVIEW")` 過濾，正文按需讀取並使用 `private, no-store`，
+    與商家 `CASE_REVIEW` 授權相互隔離。
+  - `POST /v1/traveler/verify`：未連結旅客於取得 `traveler:contact:verify` 能力時可送出 `{challenge_id, code}`，
+    經 `services.conversations.identity_link.identity_challenge_state` 重驗挑戰主體、時限與結果；
+    失敗／過期／不符一律不回傳 `work_id` 或訂單資料，未組裝 verifier 時回 `422 CAPABILITY_UNAVAILABLE`。
   - `complaint`、`POST /v1/journeys/{work}/complain`（旅客 `operation=REOPEN` 及商家 `FOLLOW_UP`／`RESOLVE`）：
     客訴查詢須具 `traveler:complaint:read` 與綁定原客訴的獨立 Binding 1.1；旅客重開另需 `traveler:complaint:reopen`
     並核對 `expected_revision`、`expected_due_at`、`reason`、`evidence`、`unresolved_items`。
@@ -160,7 +172,10 @@
 | `POST /v1/bookings/{work}/payment-handoff` | `traveler:booking:confirm`（`TRAVELER`） | 空物件；回傳原付款交接連結與金額（詳見 v1.2「旅客付款交接與返回查核」）。 |
 | `POST /v1/bookings/{work}/payment-return` | `traveler:booking:confirm`（`TRAVELER`） | 空物件；依原鍵向原收款端查核付款狀態，不接受前端結果。 |
 | `GET /v1/traveler/works/{id}` | `traveler:work:read` | 旅客安全投影（依授權額外輸出 `order`、`booking`、`contact`、`refund_preview`、`complaint`）。 |
+| `POST /v1/traveler/verify` | `traveler:contact:verify`（`TRAVELER`） | 未連結旅客驗身挑戰核對（`{challenge_id, code}`）；經 `identity_challenge_state` 重驗，未過驗不回傳訂單或 `work_id`。 |
 | `POST /v1/traveler/works/{id}/human` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:human` | 旅客要求真人接續，僅轉 `HUMAN_REQUESTED`。 |
+| `POST /v1/traveler/works/{id}/{ask,correct,attach,resume}` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:message` | 旅客沿原 `ConversationThread` 與 `receive_inbound_message` 送出提問、更正、用途明確補件或文字／語音接續；UUID `Idempotency-Key` 去重與衝突隔離。 |
+| `GET`/`HEAD /v1/traveler/works/{id}/events/{event_id}/text` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:message` | 旅客按需讀取本人 `traveler_visible` 事件正文（`TRAVELER_SELF_REVIEW`）；與商家 `CASE_REVIEW` 隔離。 |
 | `POST /v1/journeys/{work}/complain` | 旅客 `traveler:complaint:reopen` 或商家 `workbench:write` | 旅客依版號重開客訴（`REOPEN`），商家跟催或結案（`FOLLOW_UP`／`RESOLVE`）。 |
 | `POST /v1/partner/workbench/query` | `partner:workbench:read` | 合作渠道唯讀查詢，走相同 read boundary。 |
 | `POST /v1/onboarding/commands` | `workbench:write` | 注入 FV1-ONBOARD 的命令 adapter；context 不由 payload 指定。 |

@@ -1,4 +1,7 @@
-import { check, complaintAction, currentQuote, identifier, instant, object, scheduleCommands, text, validate } from './forms.mjs';
+import {
+  TRAVELER_MESSAGE_ACTIONS, check, complaintAction, currentQuote, identifier, instant,
+  object, scheduleCommands, text, travelerMessageAction, validate,
+} from './forms.mjs';
 
 const segment = value => {
   check(text(value) && !['.', '..'].includes(value) && !/[/?#\\]/.test(value), 'id');
@@ -298,10 +301,32 @@ function travelerWork(context, id, value) {
       ['AI_ACTIVE', 'HUMAN_REQUESTED', 'HUMAN_QUEUED', 'HUMAN_ACTIVE', 'AI_RESUME_PENDING'].includes(c.status)) {
     work.contact = fields(c, ['channel', 'status', 'owner_epoch']);
     if (text(c.brand)) work.contact.brand = c.brand;
+    const allowed = [];
     if (context.capabilities.includes('traveler:contact:human') && c.channel !== 'VOICE' &&
         c.status === 'AI_ACTIVE' && Array.isArray(c.available_actions) && c.available_actions.includes('human')) {
-      work.contact.available_actions = ['human'];
+      allowed.push('human');
     }
+    if (context.capabilities.includes('traveler:contact:message')) {
+      if (Array.isArray(c.sessions) && c.sessions.every(s =>
+          ['WEB', 'LINE', 'EMAIL', 'VOICE'].includes(s?.channel) &&
+          ['CONNECTING', 'ACTIVE', 'TRANSFERRING', 'DISCONNECTED', 'CLOSED'].includes(s?.status))) {
+        work.contact.sessions = c.sessions.map(s => fields(s, ['channel', 'status']));
+      }
+      if (Array.isArray(c.events) && c.events.every(e =>
+          identifier(e?.event_id) && Number.isSafeInteger(e.sequence) && e.sequence >= 1 &&
+          ['INBOUND_MESSAGE', 'AI_RESPONSE', 'HUMAN_RESPONSE'].includes(e.event_type) &&
+          ['WEB', 'LINE', 'EMAIL', 'VOICE'].includes(e.channel_type) &&
+          instant(e.occurred_at) && typeof e.content_available === 'boolean')) {
+        work.contact.events = c.events.map(e =>
+          fields(e, ['event_id', 'sequence', 'event_type', 'channel_type', 'occurred_at', 'content_available']));
+      }
+      if (c.channel !== 'VOICE' && Array.isArray(c.available_actions)) {
+        for (const action of TRAVELER_MESSAGE_ACTIONS) {
+          if (c.available_actions.includes(action)) allowed.push(action);
+        }
+      }
+    }
+    if (allowed.length) work.contact.available_actions = allowed;
   }
   return work;
 }
@@ -351,7 +376,7 @@ function verifiedStore(context) {
 // fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
 export function application(fetchSession, domains = {}) {
   // 旅客動作只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
-  const domainFor = group => ['traveler', 'travelerWork'].includes(group) ? undefined : domains[group];
+  const domainFor = group => ['traveler', 'travelerWork', 'travelerContent'].includes(group) ? undefined : domains[group];
   async function send(path, body, headers = {}, { signal, verify, audio } = {}) {
     const activeSignal = signal || AbortSignal.timeout(15_000);
     const response = await fetchSession('/v1/' + path, body === undefined ?
@@ -386,13 +411,28 @@ export function application(fetchSession, domains = {}) {
     async read(context, route, { signal, verify = false } = {}) {
       const request = scoped(context);
       const { group, id, query = {} } = route;
-      if (group === 'workspace') return { data: context, actions: [] };
-      if (['traveler', 'travelerWork'].includes(group)) {
+      if (group === 'workspace') {
+        const canVerify = context.subject_kind === 'TRAVELER' &&
+          context.capabilities.includes('traveler:contact:verify');
+        return { data: context, actions: canVerify ? ['verify'] : [] };
+      }
+      if (['traveler', 'travelerWork', 'travelerContent'].includes(group)) {
         requireAccess(context, 'TRAVELER', 'traveler:work:read');
       } else if (group === 'partner') {
         requireAccess(context, 'PARTNER', 'partner:workbench:read');
         requireAccess(context, 'PARTNER', 'workbench:read');
       } else requireAccess(context, 'MERCHANT_USER', 'workbench:read');
+
+      if (group === 'travelerContent') {
+        requireAccess(context, 'TRAVELER', 'traveler:contact:read');
+        requireAccess(context, 'TRAVELER', 'traveler:contact:message');
+        const { event, kind } = query;
+        check(Object.keys(query).length === 2 && kind === 'text' && identifier(event), 'UNSUPPORTED_FILTER');
+        const path = 'traveler/works/' + segment(id) + '/events/' + segment(event) + '/text';
+        const data = await request(path, undefined, {}, { signal, verify });
+        if (!verify) check(data.event_id === event && text(data.text), 'INVALID_RESPONSE');
+        return { data, actions: [] };
+      }
 
       // 媒體只存放在當次檢視元件，不能進入 Interaction 的路由歷史或草稿。
       if (group === 'threadContent') {
@@ -615,12 +655,27 @@ export function application(fetchSession, domains = {}) {
       const request = scoped(context);
       const { action, body, key } = command;
       const domain = domainFor(route.group);
-      if (!['traveler', 'travelerWork'].includes(route.group)) requireAccess(context, 'MERCHANT_USER', 'workbench:write');
-      if (domain) return domain.command(route, command);
+      const travelerRoute = ['traveler', 'travelerWork'].includes(route.group) ||
+        (route.group === 'workspace' && action === 'verify');
+      if (!travelerRoute) requireAccess(context, 'MERCHANT_USER', 'workbench:write');
+      if (domain && !(route.group === 'workspace' && action === 'verify')) return domain.command(route, command);
       // 唯讀核對動作（lease-evidence／transfer-evidence／takeover-evidence）不經過 Interaction.submit()，沒有
       // Idempotency-Key 可帶（本身不是會寫入或觸發操作的命令，不需要去重）；key 為 falsy 時
       // 不送出這個標頭，不送出字面 "undefined"。
       const headers = key ? { 'Idempotency-Key': key } : {};
+      if (route.group === 'workspace' && action === 'verify') {
+        requireAccess(context, 'TRAVELER', 'traveler:contact:verify');
+        validate(route.group, action, body);
+        check(text(key), 'MISSING_KEY');
+        const result = await request('traveler/verify', body, headers);
+        check(result.challenge_id === body.challenge_id &&
+          ['VERIFIED', 'FAILED', 'EXPIRED', 'MISMATCH'].includes(result.status), 'INVALID_RESPONSE');
+        if (result.status !== 'VERIFIED') return fields(result, ['status', 'challenge_id']);
+        check(instant(result.verified_at), 'INVALID_RESPONSE');
+        const out = fields(result, ['status', 'challenge_id', 'verified_at']);
+        if (identifier(result.work_id)) out.work_id = result.work_id;
+        return out;
+      }
       if (route.group === 'notifications') {
         requireAccess(context, 'MERCHANT_USER', 'workbench:read');
         validate(route.group, action, body);
@@ -652,6 +707,18 @@ export function application(fetchSession, domains = {}) {
         check(result.complaint_id === body.complaint_id && result.revision === body.expected_revision + 1 &&
           result.status === status, 'INVALID_RESPONSE');
         return fields(result, ['complaint_id', 'revision', 'status']);
+      }
+      if (route.group === 'travelerWork' && travelerMessageAction(action)) {
+        for (const right of ['traveler:work:read', 'traveler:contact:read', 'traveler:contact:message']) {
+          requireAccess(context, 'TRAVELER', right);
+        }
+        validate(route.group, action, body);
+        check(text(key) && !Object.keys(route.query ?? {}).length, 'STALE_FORM');
+        const result = await request('traveler/works/' + segment(route.id) + '/' + action, body, headers);
+        check(result.work_id === route.id && result.event_id === key && result.action === action &&
+          ['CREATED', 'DUPLICATE'].includes(result.outcome) &&
+          ['WEB', 'LINE', 'EMAIL'].includes(result.channel), 'INVALID_RESPONSE');
+        return fields(result, ['work_id', 'event_id', 'action', 'outcome', 'channel']);
       }
       if (route.group === 'travelerWork') {
         for (const right of ['traveler:work:read', 'traveler:contact:read', 'traveler:contact:human']) {

@@ -20,7 +20,11 @@
 // 前兩項由本頁查核，Work 由 Interaction.checkWorkLease() 查核。唯讀查核不另建待查鍵，
 // 核實原事件後以 Interaction.forget() 解除該鍵。
 import { application, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
-import { canMarkNotification, canReopen, complaintAction, currentQuote, identifier, reportReference, scheduleCommands, text, validate } from './forms.mjs';
+import {
+  ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS,
+  canMarkNotification, canReopen, complaintAction, currentQuote, identifier,
+  reportReference, scheduleCommands, text, travelerMessageAction, validate,
+} from './forms.mjs';
 import { Interaction, isWorkLease } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1186,6 +1190,17 @@ function renderComplaint(c, actions, merchant = false) {
   </section>`;
 }
 
+const TRAVELER_EVENT_LABEL = {
+  INBOUND_MESSAGE: '旅客訊息', AI_RESPONSE: 'AI 助理回覆', HUMAN_RESPONSE: '真人客服回覆',
+};
+const SESSION_STATUS_LABEL = {
+  CONNECTING: '連線中', ACTIVE: '進行中', TRANSFERRING: '轉接中', DISCONNECTED: '已斷線', CLOSED: '已結束',
+};
+const ATTACHMENT_PURPOSE_LABEL = {
+  INQUIRY_ATTACHMENT: '詢價補充', BOOKING_DOCUMENT: '訂位文件', COMPLAINT_EVIDENCE: '客訴證據',
+};
+const ATTACHMENT_KIND_LABEL = { IMAGE: '圖片', DOCUMENT: '文件', AUDIO: '音訊', VIDEO: '影片' };
+
 function renderTravelerContact(contact) {
   if (!contact) return '<p class="muted">此處僅提供行程查核。如需協助，請回到原服務渠道。</p>';
   const status = {
@@ -1195,24 +1210,89 @@ function renderTravelerContact(contact) {
     HUMAN_ACTIVE: '真人已接手，請回到原對話接續。',
     AI_RESUME_PENDING: '真人已交還對話，等待 AI 助理接續。',
   };
+  const showSessions = contact.sessions?.length &&
+    (contact.sessions.some(s => s.channel === 'VOICE') || contact.sessions.length > 1);
   return `<section class="card">
     <h3>${esc(contact.brand ?? '原服務渠道')}</h3>
     <p>目前媒介　${CHANNEL_NAME[contact.channel]}</p>
     <p role="status">${status[contact.status]}</p>
+    ${showSessions ? `<p class="muted">渠道接續　${contact.sessions.map(s =>
+      `${esc(CHANNEL_NAME[s.channel] ?? s.channel)}（${esc(SESSION_STATUS_LABEL[s.status] ?? s.status)}）`).join(' → ')}</p>` : ''}
     ${contact.channel === 'VOICE' ? '<p>請沿原通話繼續。此頁不會啟用麥克風。</p>' : ''}
-    ${contact.status === 'AI_ACTIVE' && contact.channel !== 'VOICE' && !contact.available_actions?.length ?
+    ${contact.status === 'AI_ACTIVE' && contact.channel !== 'VOICE' && !contact.available_actions?.includes('human') ?
       '<p>目前無法從這裡要求真人，請使用原渠道的聯絡方式。</p>' : ''}
+    ${contact.events?.length ? `<h4>對話紀錄</h4><ul id="traveler-events-list">${contact.events.map(e => `
+      <li data-traveler-event-id="${esc(e.event_id)}">
+        <span>${esc(TRAVELER_EVENT_LABEL[e.event_type] ?? e.event_type)}　${esc(CHANNEL_NAME[e.channel_type] ?? e.channel_type)}　${deadline(e.occurred_at)}</span>
+        ${e.content_available ?
+          `<button data-act="traveler-event-text" data-item="${esc(e.event_id)}" id="traveler-open-text-${esc(e.event_id)}" aria-expanded="false">查看正文</button>` :
+          '<span class="muted">無可讀正文</span>'}
+        <div id="traveler-event-content-${esc(e.event_id)}" class="content-preview"></div>
+      </li>`).join('')}</ul>` : ''}
   </section>`;
 }
 
-function renderTraveler(state, payment) {
+function renderTravelerConversationForms(actions, pending, canRetry) {
+  const retryButtons = TRAVELER_MESSAGE_ACTIONS
+    .filter(a => canRetry && pending?.action === a)
+    .map(a => `<button data-act="resend-${a}" id="resend-${a}-btn">已查核，重試同一${
+      { ask: '提問', correct: '更正', attach: '補件', resume: '接續' }[a]}</button>`).join('');
+  const hasAny = TRAVELER_MESSAGE_ACTIONS.some(a => actions.includes(a));
+  if (!hasAny && !retryButtons) return '';
+  return `<section class="card" id="traveler-conversation-forms">
+    <h3>對話互動</h3>
+    ${retryButtons}
+    ${actions.includes('ask') ? `<div class="subform">
+      <label for="traveler-ask-message">提出問題</label>
+      <textarea id="traveler-ask-message" maxlength="4000"></textarea>
+      <button data-act="ask" id="traveler-ask-btn">送出詢問</button>
+    </div>` : ''}
+    ${actions.includes('correct') ? `<div class="subform">
+      <label for="traveler-correct-text">更正需求</label>
+      <textarea id="traveler-correct-text" maxlength="4000"></textarea>
+      <button data-act="correct" id="traveler-correct-btn">送出更正</button>
+    </div>` : ''}
+    ${actions.includes('attach') ? `<div class="subform">
+      <label for="traveler-attach-purpose">補件用途</label>
+      <select id="traveler-attach-purpose">${ATTACHMENT_PURPOSES.map(p =>
+        `<option value="${esc(p)}">${esc(ATTACHMENT_PURPOSE_LABEL[p] ?? p)}</option>`).join('')}</select>
+      <label for="traveler-attach-kind">媒體類型</label>
+      <select id="traveler-attach-kind">${ATTACHMENT_MEDIA_KINDS.map(k =>
+        `<option value="${esc(k)}">${esc(ATTACHMENT_KIND_LABEL[k] ?? k)}</option>`).join('')}</select>
+      <label for="traveler-attach-ref">補件參考編號（請勿填寫網址）</label>
+      <input id="traveler-attach-ref" maxlength="128" autocomplete="off">
+      <label for="traveler-attach-note">補件說明</label>
+      <textarea id="traveler-attach-note" maxlength="1000"></textarea>
+      <button data-act="attach" id="traveler-attach-btn">送出補件</button>
+    </div>` : ''}
+    ${actions.includes('resume') ? `<div class="subform">
+      <label for="traveler-resume-ref">前次文字／語音參考</label>
+      <input id="traveler-resume-ref" maxlength="200" autocomplete="off">
+      <label for="traveler-resume-message">接續內容</label>
+      <textarea id="traveler-resume-message" maxlength="4000"></textarea>
+      <button data-act="resume" id="traveler-resume-btn">送出接續</button>
+    </div>` : ''}
+  </section>`;
+}
+
+function renderTraveler(state, payment, verifyNotice) {
   const { route, context, data, actions, pending } = state;
   const footer = '<button data-act="logout" id="logout-btn">登出</button>';
   if (route.group === 'workspace') return `
     <h2 id="home-heading" tabindex="-1">我的行程</h2>
+    ${context.capabilities.includes('traveler:contact:verify') ? `<section class="card" id="traveler-verify-card">
+      <h3>身分驗證</h3>
+      <p class="muted">未完成驗證並連結案件前，無法讀取私人訂單內容。</p>
+      <label for="verify-challenge-id">驗證挑戰編號</label>
+      <input id="verify-challenge-id" autocomplete="off">
+      <label for="verify-code">驗證碼</label>
+      <input id="verify-code" type="password" autocomplete="one-time-code" maxlength="128">
+      <p id="traveler-verify-status" role="status">${esc(verifyNotice?.text ?? '')}</p>
+      <button data-act="verify-traveler" id="verify-traveler-btn">送出驗證</button>
+    </section>` : ''}
     ${context.capabilities.includes('traveler:work:read') ? `<section class="card">
       <label for="traveler-work-id">通知上的工作編號</label>
-      <input id="traveler-work-id" autocomplete="off">
+      <input id="traveler-work-id" autocomplete="off" value="${esc(verifyNotice?.workId ?? '')}">
       <p id="traveler-error" tabindex="-1" role="alert"></p>
       <button data-act="open-traveler-work" id="open-traveler-work-btn">查看我的行程</button>
     </section>` : '<p role="alert">目前身分無法查看行程。</p>'}
@@ -1231,6 +1311,7 @@ function renderTraveler(state, payment) {
     ${refund ? renderRefundPreview(refund) : ''}
     ${data?.booking ? renderBooking(data.booking) : ''}
     </div>
+    ${editing ? '' : renderTravelerConversationForms(actions, pending, state.canRetry)}
     ${editing ? '' : renderComplaint(data?.complaint, actions)}
     ${pending ? `<p class="notice" role="alert">${state.canRetry ? '已查核原工作，要求結果仍未知。' :
       '上次操作結果未知，請先查核原工作，不要重新送出。'}</p>` : ''}
@@ -1339,7 +1420,7 @@ function renderError(state) {
 }
 
 const WORK_WRITES = ['propose', 'follow-up', 'resolve', 'input', 'request-decision', 'submit', 'stop', 'schedule'];
-const TRAVELER_WRITES = ['accept', 'payment-handoff', 'payment-return', 'human', 'reopen'];
+const TRAVELER_WRITES = ['accept', 'payment-handoff', 'payment-return', 'human', 'reopen', ...TRAVELER_MESSAGE_ACTIONS];
 const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', ...WORK_WRITES, ...TRAVELER_WRITES, ...Object.keys(NOTICE_WRITES)];
 const HEADINGS = ['home-heading', 'decisions-heading', 'decision-heading', 'proposal-heading', 'works-heading', 'work-heading',
   'traveler-heading', 'notifications-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
@@ -1387,6 +1468,7 @@ export function mount(doc, fetchSession) {
   let leaseConflictToken;
   let paymentReceipt;
   let travelerDownload;
+  let verifyNotice;
 
   // render() 會換掉整個畫面，原本有焦點的元件隨之消失，瀏覽器會把焦點丟回 body。依序還原：
   // 返回時的觸發元件、開啟畫面時指定的入口、重繪前的同一個元件，都不在就落到畫面標題。
@@ -1561,7 +1643,7 @@ export function mount(doc, fetchSession) {
     }
     else if (state.phase === 'ERROR') root.innerHTML = renderError(state);
     else if (state.context?.subject_kind === 'TRAVELER') {
-      root.innerHTML = renderTraveler(state, paymentReceipt);
+      root.innerHTML = renderTraveler(state, paymentReceipt, verifyNotice);
       const consent = field('consent-confirmed');
       if (consent) consent.checked = false;
     }
@@ -2056,6 +2138,47 @@ export function mount(doc, fetchSession) {
     });
   }
 
+  async function viewTravelerContent(id) {
+    const state = ui.state;
+    const startGen = sessionGeneration;
+    if (state.route?.group !== 'travelerWork' || !state.context || doc.hidden) return;
+    const event = state.data?.contact?.events?.find(row => row.event_id === id);
+    if (!event?.content_available) return;
+    const active = opened.get('travelerText');
+    closeContent('travelerText');
+    if (active?.id === id) return;
+    const button = field(`traveler-open-text-${id}`), note = field(`traveler-event-content-${id}`);
+    if (!button || !note) return;
+    const current = { id, note, player: null, button, label: button.textContent, controller: new AbortController() };
+    opened.set('travelerText', current);
+    const route = { group: 'travelerContent', id: state.route.id, query: { event: id, kind: 'text' } };
+    const owns = () => opened.get('travelerText') === current && sessionGeneration === startGen;
+    const unavailable = '目前無法讀取這段文字。';
+    button.textContent = '收起文字';
+    button.setAttribute('aria-expanded', 'true');
+    note.textContent = '正在查核存取權…';
+
+    async function read(verify) {
+      current.timer = setTimeout(() => { if (owns()) closeContent('travelerText', unavailable); }, 5000);
+      try {
+        const { data } = await api.read(state.context, route, { signal: current.controller.signal, verify });
+        if (!owns()) return;
+        if (doc.hidden || ui.state.token !== state.token ||
+            ui.state.context?.tenant_id !== state.context.tenant_id) {
+          return closeContent('travelerText');
+        }
+        clearTimeout(current.timer);
+        if (!verify) note.textContent = data.text;
+        current.timer = setTimeout(() => read(true), 2000);
+      } catch (error) {
+        if (!owns()) return;
+        closeContent('travelerText', unavailable);
+        if (error.status === 401 && ui.invalidateOn(error)) render();
+      }
+    }
+    await read(false);
+  }
+
   async function submitTraveler(action) {
     const { token, route, data, actions, canRetry, pending } = ui.state;
     const warn = message => {
@@ -2065,6 +2188,43 @@ export function mount(doc, fetchSession) {
     };
     const retry = action.startsWith('resend-');
     const command = retry ? action.slice(7) : action;
+    if (travelerMessageAction(command)) {
+      if (route?.group !== 'travelerWork' || (retry ? !canRetry || pending?.action !== command : !actions.includes(command))) return;
+      let body;
+      if (!retry) {
+        if (command === 'ask') {
+          const message = field('traveler-ask-message')?.value.trim();
+          if (!message) return warn('請輸入想詢問的內容。');
+          body = { message };
+        } else if (command === 'correct') {
+          const correction = field('traveler-correct-text')?.value.trim();
+          if (!correction) return warn('請輸入欲更正的內容。');
+          body = { correction };
+        } else if (command === 'attach') {
+          const purpose = field('traveler-attach-purpose')?.value;
+          const media_kind = field('traveler-attach-kind')?.value;
+          const reference = field('traveler-attach-ref')?.value.trim();
+          const note = field('traveler-attach-note')?.value.trim();
+          if (!ATTACHMENT_PURPOSES.includes(purpose) || !ATTACHMENT_MEDIA_KINDS.includes(media_kind) ||
+              !reportReference(reference) || !note) {
+            return warn('請選擇補件用途與類型，並填寫非網址參考編號與說明。');
+          }
+          body = { purpose, media_kind, reference, note };
+        } else {
+          const reference = field('traveler-resume-ref')?.value.trim();
+          const message = field('traveler-resume-message')?.value.trim();
+          if (!reference || !message) return warn('請填寫前次參考與接續內容。');
+          body = { reference, message };
+        }
+      }
+      return guarded(async () => {
+        if (retry) await ui.resend(token);
+        else await ui.submit(token, command, body);
+        const current = ui.state;
+        if (current.route?.group === route.group && current.route.id === route.id &&
+            ['RECEIVED', 'CHECK_ORIGINAL'].includes(current.phase)) await ui.refresh();
+      });
+    }
     if (command === 'human' || command === 'reopen') {
       if (route?.group !== 'travelerWork' || (retry ? !canRetry || pending?.action !== command : !actions.includes(command))) return;
       let body;
@@ -2117,6 +2277,7 @@ export function mount(doc, fetchSession) {
 
   async function handle(act, item) {
     if (act === 'event-text' || act === 'event-audio') return viewContent(act.slice(6), item);
+    if (act === 'traveler-event-text') return viewTravelerContent(item);
     // 送出或讀取期間畫面仍是舊的，按鈕還按得到。此時的寫入不成立，直接忽略：若照常往下走，
     // claim／release 會先覆寫還在進行的續辦記憶，續辦結果不明時就再也查核不回來。
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
@@ -2126,7 +2287,39 @@ export function mount(doc, fetchSession) {
     clearContent();
     if (act === 'login' || act === 'logout') {
       ++sessionGeneration;
+      verifyNotice = undefined;
       return guarded(() => act === 'login' ? ui.connect(api, field('login-owner').value) : ui.logout());
+    }
+    if (act === 'verify-traveler') {
+      const { route, context, token } = ui.state;
+      if (route?.group !== 'workspace' || context?.subject_kind !== 'TRAVELER' ||
+          !context.capabilities.includes('traveler:contact:verify')) return;
+      const challenge_id = field('verify-challenge-id')?.value.trim();
+      const code = field('verify-code')?.value.trim();
+      if (!identifier(challenge_id) || !code || code.length > 128) {
+        verifyNotice = { text: '請輸入有效的驗證挑戰編號與驗證碼。' };
+        return render();
+      }
+      if (field('verify-code')) field('verify-code').value = '';
+      return guarded(async () => {
+        await ui.submit(token, 'verify', { challenge_id, code });
+        const result = ui.state;
+        if (result.phase === 'RECEIVED') {
+          const r = result.receipt;
+          if (r.status === 'VERIFIED') {
+            verifyNotice = { text: '身分驗證完成，已可繼續查詢本人案件。', workId: r.work_id };
+            await ui.connect(api, context.actor_id);
+          } else {
+            const labels = { FAILED: '驗證碼不符，未連結任何訂單。',
+              EXPIRED: '驗證挑戰已過期，請重新取得。', MISMATCH: '驗證資料不符，未連結任何訂單。' };
+            verifyNotice = { text: labels[r.status] ?? '驗證未完成。' };
+            await ui.refresh();
+          }
+        } else if (result.phase === 'CHECK_ORIGINAL') {
+          verifyNotice = { text: '驗證結果尚未確認，請重新查核。' };
+          await ui.refresh();
+        }
+      });
     }
     if (act === 'open-traveler-work') {
       const { route, context } = ui.state;
@@ -2164,7 +2357,8 @@ export function mount(doc, fetchSession) {
       link.download = '我的行程.txt';
       return link.click();
     }
-    if (TRAVELER_WRITES.includes(act) || ['resend-human', 'resend-reopen'].includes(act)) return submitTraveler(act);
+    if (TRAVELER_WRITES.includes(act) || ['resend-human', 'resend-reopen',
+      ...TRAVELER_MESSAGE_ACTIONS.map(a => 'resend-' + a)].includes(act)) return submitTraveler(act);
     if (act === 'recheck' && ui.state.context?.subject_kind === 'TRAVELER') return guarded(() => ui.refresh());
     if (act === 'switch-store') {
       const { context, route } = ui.state;

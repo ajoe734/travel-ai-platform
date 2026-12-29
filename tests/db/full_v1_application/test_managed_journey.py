@@ -84,8 +84,10 @@ def dispatch_after_lost_response(rebuild, merchant, connector, task_id, monkeypa
     return calls
 
 
-def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None):
+def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None,
+                    retain_until=None, traveler_verifier=None):
     """PG 與瀏覽器共用原案件、登入、報價、受管工廠與供應商帳本。"""
+    from services.application.traveler import CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ
     tenant, amount = north["store"], 8402
     source = OriginalCollector(actor, conn)
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=actor):
@@ -104,9 +106,12 @@ def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None)
                                     frozenset({"workbench:read", "workbench:write"}), session_id=uid())
     guest = replace(guest, capabilities=guest.capabilities | {"traveler:work:read", "traveler:refund:confirm"}
                     | GUEST_COMPLAINT)
-    contacts = {"traveler:contact:read", "traveler:contact:human"}
+    contacts = {CONTACT_READ, CONTACT_HUMAN}
     if claims:
         guest = replace(guest, capabilities=guest.capabilities | contacts)
+        if retain_until is not None:
+            contacts.add(CONTACT_MESSAGE)
+            guest = replace(guest, capabilities=guest.capabilities | {CONTACT_MESSAGE})
     sessions = StaticSessionResolver({
         "merchant": merchant, "foreign": replace(merchant, tenant_id=south["store"]), "traveler": guest,
         "other": replace(guest, actor=dict(guest.actor, actor_id=uid())), "wrong-session": replace(guest, session_id=uid())})
@@ -130,6 +135,16 @@ def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None)
         if ctx in (merchant, guest) and work == journey.work and complaint and complaint == journey.complaint:
             return datetime(2098, 1, 15, 10, tzinfo=timezone.utc)
 
+    def live_binding(tx, ctx, wid, *, purpose):
+        record = bindings.get((wid, purpose))
+        if record and purpose in contacts | GUEST_COMPLAINT | STAFF_COMPLAINT:
+            rev, = tx.execute(
+                "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+                (tenant, thread),
+            ).fetchone()
+            return dict(record, thread_revision=rev)
+        return record
+
     class Directory:
         def __call__(self, tx, store, wid, pid):
             if (store, pid) == (tenant, product) and wid and wid in (intake, journey.work):
@@ -140,13 +155,14 @@ def prepare_journey(conn, actor, north, south, app_database_url, *, claims=None)
 
     def rebuild():
         repo = PostgresWorkbenchRepository(connect, actor_id=actor)
-        threads = ThreadRuntime(connect, authorize, "MOCK", claims=claims)
+        threads = ThreadRuntime(connect, authorize, "MOCK", claims=claims, retain_until=retain_until)
         return create_application(
             sessions=sessions, repository=repo, threads=threads, environment="MOCK", connector=OtaDelayedPublicationMock(),
             booking_source=Directory(),
             refund_source=lambda _, store, wid, oid, pid: refunds.get((store, wid, oid, pid)),
-            traveler_binding=lambda _, ctx, wid, *, purpose: bindings.get((wid, purpose)),
-            traveler_brands={tenant: "溪谷旅行"}, complaint_deadline=deadline)
+            traveler_binding=live_binding,
+            traveler_brands={tenant: "溪谷旅行"}, complaint_deadline=deadline,
+            traveler_verifier=traveler_verifier)
 
     def grant(wid, purpose):
         resource = wid if purpose in contacts else journey.order_id
