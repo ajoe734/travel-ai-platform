@@ -445,3 +445,65 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
 - **母卡接回位置**：合併後由 `FV1-UI-MERCHANT` 沿預設 `application(fetchSession)` 接回三組前端讀寫。
   題庫前置與自動判證維持由 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 負責，六組預設前端旅程與
   瀏覽器整體驗收維持由 `FV1-UI-MERCHANT` 負責。
+
+## FV1-UI-OPERATIONS-DEV-8 受管支援與復原（基線 2a252b73，驗收 3、5）
+
+母卡 `FV1-UI-OPERATIONS` 從 `application(fetchSession)` 的支援清單接回以下契約。
+保留 `FV1-UI-MERCHANT` 前置。畫面、鍵盤、瀏覽器和商家外部驗收由母卡接續。
+本次沿用 #539 手機隔離、#544 需求版本、#572 單一工廠及 #639 選店、設定和連線。
+
+### 入口與授權
+
+| 入口 | 最小請求 | 受管行為 |
+| --- | --- | --- |
+| `GET /v1/support` | 無參數 | 依當前店別讀取 `recovery_backlog`，逐筆檢查 `work.trace`。僅回傳有權追蹤的 `items`。 |
+| `GET /v1/support?task_id=<UUID>` | 只接受一個原任務 ID | 從 `assemble_trace` 投影 `task_id`、`work_id`、`operation`、`status`、`revision`、`attempts`、`source`、`fees`、`available_actions`。失聯時仍可查原來源帳號與環境，不能改選替代來源。 |
+| `POST /v1/support/inspect` | `{"approval_id":"<UUID>"}` | 限獨立的 `SUPPORT` 登入，唯一能力為 `support.inspect`。原票核對據點、支援人員、資料庫登入、核准工作與來源、核准人資格、時限和撤回。沿用 `inspect_connection`，逐次提交 `ENTER`、`INSPECT`、`EXIT`。一次性讀取只回 `channel`、`checked_at`，不能借票讀商家工作或執行命令。 |
+| `POST /v1/support/reconcile` | `{"task_id":"<UUID>","expected_revision":4}` | 只沿原操作查核。已送出與已排定但尚未送出分開處理。通知只重播簽收證據，即使等待期間收到失敗回執也不派送。 |
+| `POST /v1/support/resend` | 同上 | 限原通知任務與簽收重播均為 `FAILED` 且動作為 `RESEND_NOTIFICATION`。保留原業務鍵、渠道和快照，只增加一次派送嘗試。`ACCEPTED` 仍待送達證據。 |
+
+商家查閱限已登入且有 `workbench:read` 的當店主管或操作員。查核與補送另限有
+`workbench:write` 的主管，必須送 `Idempotency-Key` 和正整數版本。切店目錄沿用
+`X-Store-Snapshot`，單店目錄也固定受理時的選店版本。收據綁定據點、員工、命令、
+請求鍵、登入與選店版本、原任務及請求內容。同鍵異內容回 400，登入失效回 401，
+越權回 403，查無當店任務回 404，版本或在途條件衝突回 409，缺受管來源可回 422。
+`RECOVERY_REQUESTED` 和收據只代表受理。重播重驗權限並讀取目前結果。若受理後失去權限，
+原鍵不再派送，恢復授權後應重讀動作及版本。外部 I/O 後即使請求人已失去查閱權，仍由原服務留存結果。
+
+- 訂位及原路退款須有本入口的原操作、派送嘗試及相符的來源。查核只走
+  `reconcile_booking` 或 `Aftercare.reconcile`。不把報價、未送件試算或新批准當成既有交易。
+  未知退款保留原付款責任，收款方審核中的 `WAITING` 與 `UNKNOWN` 分列。
+- 一般刊登以原發布單或已綁定的 `GROUP` 批准分項及派送事件為據。
+  `RecoveryWorker.reconcile_task` 沿用 `_Storage.record_attempt` 的配額與政策檢查，等鎖後重驗。
+  有 `publication_id` 的排程由原 `publication.worker.tick` 查核，只准 `publication.read`。
+  `Application.run_worker` 依耐久 `ACTION` 選一般工作台或排程 `run_due`，混用或被拒絕就停止。
+- 通知沿用 `delivery.review` 及 `FulfillmentService.send_notification`。外部呼叫前在原交易
+  核對登入、選店、角色、工作、帳號及渠道授權。原嘗試尚無觀察時保留空觀察，不能推論失敗。
+  `fees` 只讀原工作及其通知的結果費用，保留幣別、尺度及十進位字串 `amount_minor_units`。
+  不回傳業務鍵、外部參照、訂單明細或旅客資料。
+
+### 修復與驗證紀錄
+
+僅取草稿 `be109db4`、`99eaa3f2` 的支援與查核增量及有效反例，原作者見提交紀錄。
+移除草稿對主線不存在的 `reserve_publication`、`scheduled_publication` 和
+`tick(reserve=…, reconcile_revision=…)`、`run_due(register_missing=…)` 的依賴。
+不帶入報表、改善提案、題庫、其他工作樹或替代發布流程。
+
+| 驗收與觸發情境 | 修正位置 | 修前與修後 | 檢查與限制 |
+| --- | --- | --- | --- |
+| 3 診斷、失聯來源 | `http.py`、`store.py`、`Recovery.view` | `2a252b73` 受管 WSGI 清單 200、指定任務 400、三個 POST 均 404。`6702fb39` 先重現兩項失敗。`cdf1a136` 接回限定投影，跨權限拒絕。 | `test_managed_support_http_contract`、`test_support_login_cannot_borrow_merchant_authority`。票據撤回、逾時及逐筆稽核待實庫。 |
+| 3 訂位、退款、刊登 | `booking.py`、`refunds.py`、`recovery.py` | 基線缺查核命令。從 `c45dc5d9`、`1f8fe7e9` 到 `0975d293`，僅查原鍵，拒絕新單、替代來源、缺原派送及混合分流。 | `test_original_only_and_request_replay`、`test_workbench_dispatch_recovery_uses_original_group_evidence`、`test_managed_worker_commits_to_one_publication_route`。退款保留及兩類刊登待實庫。 |
+| 3 失敗通知及費用 | `Recovery.request`、`_Resend`、`_GuardedFulfillment` | 基線缺補送。從 `45282a80` 到 `95718689`，等待後撤權、重新選店及渠道替換均拒絕，未知零派送，確認失敗只補一次。 | `test_unknown_notification_never_turns_a_read_into_a_send`、`test_resend_replay_rechecks_sender_and_bound_notice_channel`。並行、等鎖與費用待實庫。 |
+| 5 受管組裝及移除引用 | `threads.create_application`、`Application.run_worker` | 草稿依賴無法從主線匯入。現役工廠可載入，既有商家與隔離入口沿用原組裝。 | 同版候選、快速檢查及實際檢出 SHA 見本卡 PR 與交審紀錄。異家獨審後由派工器觸發同版完整 CI。 |
+
+本機在 `0975d293` 執行以下兩組檢查，均退出 0。第一組 1,912 項通過。
+第二組僅 61 項不需實庫的檢查通過，847 項跳過，其中
+`tests/db/full_v1_application/test_managed_operations.py` 的 11 項全數跳過。
+`95718689` 再執行第一組中的 `application/test_recovery_operations.py`，74 項通過，退出 0。
+本 VM 未配置隔離 PostgreSQL，須以 hosted `db-repository-tests` 驗證 RLS 和交易。
+測試使用合成登入與供應商替身，未啟動產品、瀏覽器或第三方服務，未上線。
+
+```bash
+python3 -m pytest -q --disable-warnings --tb=short tests/full_v1/{application,ops,publication,delivery,booking,aftercare,execution,organization,workbench}
+python3 -m pytest -q --disable-warnings --tb=short tests/db/{full_v1_application,full_v1_recovery,full_v1_publication,full_v1_booking,full_v1_aftercare,full_v1_delivery,full_v1_organization,test_ops_repository.py}
+```
