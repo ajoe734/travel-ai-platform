@@ -501,3 +501,18 @@ def test_independent_parts_of_question_keep_only_confirmed_sources(second, kept)
     assert [json.loads(body["input"]) for body in sent[2:]] == [
         dict(version="1.0", question=query, passage=p) for p in passages]
     assert all("獨立回答其中一項" in body["instructions"] for body in sent[2:])
+
+
+def test_independent_parts_distinguish_unmet_threshold_from_other_offer():
+    passages = ("攀岩體驗限身高滿一百五十公分者參加。", "攀樹體驗限身高滿一百二十公分者參加。")
+    third = {text: dict(asked="攀岩體驗", about=text[:4], same=same)
+             for text, same in zip(passages, ("YES", "NO"))}
+    client, sent = judge_client(steps(
+        verdict("FOUND", 1, 2), judge_reviews([(passages[0], "不行"), (passages[1], "可以")], "FOUND", [1, 2]), third))
+    evidence = dict(citations=[dict(chunk=p) for p in passages])
+    result = complete(EvidenceJudge(client, "synthetic", 5.0), "身高一百四十公分可以參加攀岩體驗嗎？", evidence)
+    assert result == EvidenceVerdict("FOUND", (1,), (passages[0],))
+    assert len(sent) == 4
+    for body in sent[2:]:
+        assert "未達門檻" in body["instructions"]
+        assert "其他對象" in body["instructions"]

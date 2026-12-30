@@ -337,7 +337,8 @@ class EvidenceJudge:
         instructions = _SUBJECT_CHECK
         if len(supports) > 1:
             instructions += ("若 question 有多項子問，這一筆能獨立回答其中一項即可，不必回答全部。"
-                             "仍須符合該項的對象與條件，不可借用其他片段補足。")
+                             "同一對象的規定足以判定旅客未達門檻時，答案是不行，填 YES。"
+                             "僅規定其他對象或不適用的條件時填 NO，不可借用其他片段補足。")
         checked = {}
         for n in answers:
             checked[n] = yield from self._same_subject(query, chunks[n - 1], limit, instructions)
