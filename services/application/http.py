@@ -5,7 +5,7 @@ import base64
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Any, Callable, Mapping, Protocol
@@ -41,6 +41,12 @@ class AuthenticatedContext:
     capabilities: frozenset[str]
     expires_at: str | None = None
     session_id: str | None = None
+    store_revision: int | None = None
+
+    @property
+    def view_session(self):
+        """只有登入服務持有的選店版本能跨請求比對。一般登入沿用原有版本格式。"""
+        return self.session_id if self.store_revision is None else (self.session_id, self.store_revision)
 
     def __post_init__(self) -> None:
         if ((self.tenant_id is not None and not self.tenant_id.strip())
@@ -117,11 +123,24 @@ def _require_work_id(work_id: str) -> None:
         raise InvalidApplicationRequest("工作識別無效") from exc
 
 
+def store_session_time(conn, context):
+    """用當次交易的資料庫時間核對商家登入。等候外部查核或鎖之後需再取時。"""
+    from specs.full_v1.shared.thread_scope import _time
+
+    now = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    if context.expires_at is not None:
+        try:
+            if _time(context.expires_at) <= now:
+                raise PermissionError
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise PermissionError from exc
+    return now
+
+
 def require_store_session(conn, context, repository, environment, *, write=True, manager=False, development=False,
                           allow_viewer=False):
     """在本次據點交易內核對已驗證的商家登入、權限及仍生效的角色。"""
     from db.repository import conversation_repository
-    from specs.full_v1.shared.thread_scope import _time
 
     tenant, actor = context.tenant_id, context.actor
     if (context.subject_kind != "MERCHANT_USER" or actor["actor_kind"] != "EMPLOYEE"
@@ -142,11 +161,7 @@ def require_store_session(conn, context, repository, environment, *, write=True,
         AND to_jsonb(m)->>'store_role'=ANY(%s)""", (tenant, actor["actor_id"], list(roles))).fetchone():
         raise PermissionError
     if context.expires_at is not None:
-        try:
-            if _time(context.expires_at) <= conn.execute("SELECT clock_timestamp()").fetchone()[0]:
-                raise PermissionError
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise PermissionError from exc
+        store_session_time(conn, context)
 
 
 def check_traveler_binding(conn, context, binding, environment, *, work, case, principal, resource, purposes):
@@ -233,7 +248,6 @@ class Application:
                  booking: Callable | None = None,
                  refunds: Any | None = None,
                  store: Any | None = None,
-                 store_view: Callable | None = None,
                  journey: Callable | None = None,
                  threads: Any | None = None,
                  workspace: Any | None = None) -> None:
@@ -249,7 +263,6 @@ class Application:
             if not (callable(self._choices) and callable(self._select)
                     and callable(getattr(store, "selected_store", None))):
                 raise ValueError("選店須由同一登入服務提供目錄、切換和原始選店範圍")
-        self._store_view = store_view if store_view is not None else (store.view if store is not None else None)
         self._journey = journey
         self._threads = threads
         self._workspace = workspace
@@ -562,7 +575,9 @@ class Application:
         try:
             if method in ("GET", "POST") and parts == ("v1", "context"):
                 return self._workspace_context(environ, context, method, query)
-            self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
+            selected = self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
+            if selected is not None and parts[:2] in {("v1", "settings"), ("v1", "rules"), ("v1", "connection")}:
+                context = replace(context, store_revision=selected.revision)
         except (TimeoutError, ConnectionError, OperationalError) as exc:
             raise _HttpError(503, "STORE_UNAVAILABLE", "暫時無法核對選店範圍") from exc
         if _thread_content(parts) or (len(parts) == 4 and parts[:2] == ("v1", "threads")):
@@ -621,13 +636,33 @@ class Application:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝訂位服務")
             return 200, self._booking(context, parts[2], parts[3], self._body(environ),
                                       environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
-        if method == "GET" and parts in {("v1", "metrics"), ("v1", "support")}:
+        if method == "GET" and parts in {
+            ("v1", "metrics"), ("v1", "support"), ("v1", "settings"), ("v1", "connection"), ("v1", "rules"),
+        }:
             self._require(context, "workbench:read", subject=_MERCHANT)
-            if query:
+            if query or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
                 raise InvalidApplicationRequest("目前僅提供據點預設範圍")
-            if self._store_view is None:
+            if self._store is None:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝據點服務")
-            return 200, self._store_view(context, parts[1])
+            return 200, self._store.view(context, parts[1])
+        if method == "POST" and parts in {
+            ("v1", "settings", "permissions"), ("v1", "settings", "recover"),
+            ("v1", "settings", "export"), ("v1", "settings", "notifications"),
+            ("v1", "connection", "pause"), ("v1", "connection", "renew"),
+            ("v1", "rules", "preview"), ("v1", "rules", "save"),
+            ("v1", "rules", "pause"), ("v1", "rules", "resume"), ("v1", "rules", "withdraw"),
+        }:
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            self._require(context, "workbench:write", subject=_MERCHANT)
+            if query:
+                raise InvalidApplicationRequest("據點命令不接受額外範圍")
+            if self._store is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝據點服務")
+            return 200, self._store.command(
+                context, parts[1], parts[2], self._body(environ),
+                environ.get("HTTP_IDEMPOTENCY_KEY", ""),
+                nonce=environ.get("HTTP_X_APPROVAL_NONCE"),
+            )
         if len(parts) == 4 and parts[:2] == ("v1", "journeys") and (method, parts[3]) in {
             ("GET", "trace"), ("POST", "inquire"), ("POST", "book"),
             ("POST", "text"), ("POST", "call"), ("POST", "end"), ("POST", "complain"), ("POST", "refund"),
