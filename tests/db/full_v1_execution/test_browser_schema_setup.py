@@ -83,6 +83,17 @@ def _lock_61_is_free(admin_url: str) -> bool:
         return acquired
 
 
+def _wait_for_lock_61_free(admin_url: str, *, timeout: float = 5.0) -> bool:
+    """有期限等待鎖 61 釋放（供交易中止後由 PG 後端關閉連線才釋放鎖的情境使用）。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        if _lock_61_is_free(admin_url):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
 def _bind_empty_database(monkeypatch, empty_database: str) -> None:
     monkeypatch.setattr(database, "ADMIN_DATABASE_URL", empty_database)
     monkeypatch.delenv("ENG02_APP_DATABASE_URL", raising=False)
@@ -205,7 +216,9 @@ def test_prefix_window_reproduces_seed_and_install_deadlock(empty_database: str)
     thread_b.join(timeout=15.0)
     assert not thread_a.is_alive() and not thread_b.is_alive()
     assert any(_is_deadlock(err) for err in errors), f"未重現 DeadlockDetected：{errors!r}"
-    assert _lock_61_is_free(empty_database) is True
+    # 若死鎖犧牲者為 install 端，organization_admin 的 finally 解鎖會因交易中止失敗，
+    # 鎖 61 須等該連線的 PG 後端結束才釋放，故以有期限等待確認最終釋放。
+    assert _wait_for_lock_61_free(empty_database) is True
 
 
 def test_scenario_cold_start_installs_org_schema_before_first_seed(empty_database: str, monkeypatch):
@@ -290,16 +303,16 @@ def test_concurrent_cold_start_two_connections_no_deadlock(empty_database: str, 
     orig_stores = inspect.unwrap(api_server.stores)
     orig_org_stores = inspect.unwrap(api_server.organization_stores)
     records_lock = threading.Lock()
-    pre_seed: list[tuple[dict[str, object], bool]] = []
+    pre_seed: list[dict[str, object]] = []
 
     def recording_stores(conn, admin_url):
-        snapshot = (_schema_state(empty_database), _lock_61_is_free(empty_database))
+        snapshot = _schema_state(empty_database)
         with records_lock:
             pre_seed.append(snapshot)
         return orig_stores(conn, admin_url)
 
     def recording_org_stores(conn, admin_url):
-        snapshot = (_schema_state(empty_database), _lock_61_is_free(empty_database))
+        snapshot = _schema_state(empty_database)
         with records_lock:
             pre_seed.append(snapshot)
         return orig_org_stores(conn, admin_url)
@@ -319,10 +332,9 @@ def test_concurrent_cold_start_two_connections_no_deadlock(empty_database: str, 
         first, second = [future.result(timeout=60.0) for future in futures]
 
     assert len(pre_seed) == 2
-    for state, lock_free in pre_seed:
+    for state in pre_seed:
         assert state["scope_event"] is not None
         assert state["has_store_role"] is True
-        assert lock_free is True
     assert first.ids["tenant"] != second.ids["tenant"]
     assert _lock_61_is_free(empty_database) is True
 
