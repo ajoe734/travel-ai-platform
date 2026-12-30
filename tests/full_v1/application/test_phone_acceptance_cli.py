@@ -5,9 +5,13 @@ WSGI／PostgreSQL 整合與 Playwright 瀏覽器實跑由 hosted CI 執行。
 """
 from __future__ import annotations
 
+from http.client import IncompleteRead
+import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
+from unittest.mock import ANY, Mock, call
 
 import pytest
 
@@ -183,12 +187,11 @@ finally:
     subprocess.run([sys.executable, "-c", probe], cwd=ROOT, check=True, timeout=5)
 
 
-def test_phone_acceptance_stop_drop_db_requires_admin_password_and_preserves_state_file(tmp_path: Path, monkeypatch):
-    import json
+def _phone_state(tmp_path, **overrides):
     from scripts import run_full_v1 as rf
 
     state_file = tmp_path / "state.json"
-    state_data = {
+    rf._write_state_file(state_file, {
         "pid": 4242,
         "pid_start_ticks": "12345",
         "pid_cmdline": [sys.executable, str(SCRIPT), "phone-acceptance", "_serve", "--port", "18999"],
@@ -198,8 +201,73 @@ def test_phone_acceptance_stop_drop_db_requires_admin_password_and_preserves_sta
         "pg_port": "5432",
         "created_db": True,
         "control_token": "tok",
-    }
-    state_file.write_text(json.dumps(state_data), encoding="utf-8")
+        **overrides,
+    })
+    return state_file
+
+
+@pytest.mark.parametrize("created_db", [False, True], ids=["existing", "created"])
+@pytest.mark.parametrize("drop_db", [False, True], ids=["pause", "drop"])
+@pytest.mark.parametrize("has_admin", [False, True], ids=["no-admin", "admin"])
+@pytest.mark.parametrize("exited", [False, True], ids=["alive", "exited"])
+@pytest.mark.parametrize("port_busy", [False, True], ids=["free", "busy"])
+def test_phone_stop_cli_cleanup_conditions(
+    tmp_path, monkeypatch, capsys, created_db, drop_db, has_admin, exited, port_busy
+):
+    from scripts import run_full_v1 as rf
+
+    state = _phone_state(tmp_path, created_db=created_db)
+    original = state.read_bytes()
+    recorded = json.loads(original)
+    env = {"FV1_DEV_ADMIN_PASSWORD": "admin-fixture"} if has_admin else {}
+    io = Mock()
+    io.shutdown.return_value = (200, {"status": "stopping"})
+    io.identity.return_value = {"start_ticks": recorded["pid_start_ticks"], "cmdline": recorded["pid_cmdline"]}
+    io.wait.return_value = exited
+    io.port.return_value = port_busy
+    monkeypatch.setattr(rf, "_loopback_request", io.shutdown)
+    monkeypatch.setattr(rf, "_read_process_identity", io.identity)
+    monkeypatch.setattr(rf, "_wait_for_exit", io.wait)
+    monkeypatch.setattr(rf.os, "kill", io.kill)
+    monkeypatch.setattr(rf, "_port_open", io.port)
+    monkeypatch.setattr(rf, "_drop_disposable_db", io.drop)
+    # 在 pytest 程序內走正式解析和回傳路徑，避免安裝不可移除的全域稽核鉤子。
+    monkeypatch.setattr(rf.sys, "addaudithook", Mock())
+    monkeypatch.setattr(rf.sys, "path", sys.path.copy())
+    monkeypatch.setattr(rf.os, "environ", env)
+    args = ["phone-acceptance", "stop", "--port", "18999", "--state-file", str(state)]
+    code = rf.main(args + (["--drop-db"] if drop_db else []))
+    output = capsys.readouterr()
+
+    missing_admin = drop_db and not has_admin
+    stopped = not missing_admin and exited and not port_busy
+    assert io.drop.call_count == int(stopped and drop_db)
+    if stopped:
+        assert code == 0 and not output.err
+        assert json.loads(output.out) == {
+            "status": "stopped", "host": "127.0.0.1", "port": 18999,
+            "db_name": BASE_ENV["FV1_DEV_DB"], "dropped_db": drop_db,
+        }
+        assert not state.exists()
+        if drop_db:
+            assert io.mock_calls[-2:] == [call.port(18999), call.drop(ANY, BASE_ENV["FV1_DEV_DB"])]
+    else:
+        assert code == 1 and not output.out
+        assert state.read_bytes() == original
+        reason = "FV1_DEV_ADMIN_PASSWORD" if missing_admin else "尚未退出" if not exited else "尚未釋放"
+        assert reason in output.err and "admin-fixture" not in output.err
+    if missing_admin:
+        assert io.mock_calls == []
+    else:
+        io.shutdown.assert_called_once_with(18999, "POST", "/_phone_acceptance/shutdown", control_token="tok", timeout=5)
+        assert io.wait.call_count == (1 if exited else 3)
+        assert io.kill.call_args_list == ([] if exited else [call(4242, signal.SIGTERM), call(4242, signal.SIGKILL)])
+
+
+def test_phone_acceptance_stop_drop_db_requires_admin_password_and_preserves_state_file(tmp_path: Path, monkeypatch):
+    from scripts import run_full_v1 as rf
+
+    state_file = _phone_state(tmp_path)
 
     # 子程序 CLI 驗證
     cli_result = _run_cli("stop", "--drop-db", "--port", "18999", "--state-file", str(state_file), env={})
@@ -220,9 +288,8 @@ def test_phone_acceptance_stop_drop_db_requires_admin_password_and_preserves_sta
 
 
 @pytest.mark.parametrize("port_busy", [False, True])
-def test_phone_stop_verifies_exit_and_port_after_truncated_response(tmp_path, monkeypatch, port_busy):
-    from http.client import IncompleteRead
-    from unittest.mock import ANY, Mock
+@pytest.mark.parametrize("exited", [False, True])
+def test_phone_stop_verifies_exit_and_port_after_truncated_response(tmp_path, monkeypatch, port_busy, exited):
     from scripts import run_full_v1 as rf
 
     env = {"FV1_DEV_ADMIN_PASSWORD": "fixture"}
@@ -231,7 +298,8 @@ def test_phone_stop_verifies_exit_and_port_after_truncated_response(tmp_path, mo
                                      db_name=BASE_ENV["FV1_DEV_DB"], pg_port=5432, created_db=True))
     shutdown = Mock(side_effect=IncompleteRead(b'{"st', 18))
     identity = Mock(return_value=True)
-    wait = Mock(return_value=True)
+    wait = Mock(return_value=exited)
+    kill = Mock()
     port = Mock(return_value=port_busy)
     drop = Mock()
     monkeypatch.setattr(rf, "_loopback_request", shutdown)
@@ -239,10 +307,10 @@ def test_phone_stop_verifies_exit_and_port_after_truncated_response(tmp_path, mo
     monkeypatch.setattr(rf, "_wait_for_exit", wait)
     monkeypatch.setattr(rf, "_port_open", port)
     monkeypatch.setattr(rf, "_drop_disposable_db", drop)
-    monkeypatch.setattr(rf.os, "kill", lambda *_: pytest.fail("已退出的程序不應收到訊號"))
+    monkeypatch.setattr(rf.os, "kill", kill)
 
-    if port_busy:
-        with pytest.raises(rf.StartupError, match="尚未釋放"):
+    if not exited or port_busy:
+        with pytest.raises(rf.StartupError, match="尚未釋放" if exited else "尚未退出"):
             rf._stop_phone_acceptance(state, drop_db=True, env=env)
         drop.assert_not_called()
         assert state.exists()
@@ -253,9 +321,14 @@ def test_phone_stop_verifies_exit_and_port_after_truncated_response(tmp_path, mo
         assert drop.call_args.args[1] == BASE_ENV["FV1_DEV_DB"]
         assert not state.exists()
     shutdown.assert_called_once_with(18999, "POST", "/_phone_acceptance/shutdown", control_token="fixture", timeout=5)
-    identity.assert_called_once_with(42, ANY)
-    wait.assert_called_once_with(42, timeout=10.0, is_same_process=ANY)
-    port.assert_called_once_with(18999)
+    if exited:
+        identity.assert_called_once_with(42, ANY)
+        wait.assert_called_once_with(42, timeout=10.0, is_same_process=ANY)
+        kill.assert_not_called()
+        port.assert_called_once_with(18999)
+    else:
+        assert [c.kwargs["timeout"] for c in wait.call_args_list] == [10.0, 3.0, 2.0]
+        assert kill.call_args_list == [call(42, signal.SIGTERM), call(42, signal.SIGKILL)]
 
 
 def test_phone_acceptance_stop_without_drop_db_allows_pause_without_admin_password(tmp_path: Path, monkeypatch):
