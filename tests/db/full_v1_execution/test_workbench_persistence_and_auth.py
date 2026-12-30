@@ -173,7 +173,7 @@ def test_workbench_restart_persistence_fv1_auth_and_io_outside_tx(
         assert task["tenant_id"] == tenant_a
         assert task["work_id"] == {"tenant_id": tenant_a, "id": work["id"]}
         assert task["business_key"] == f"publication.update:{work['id']}:{channel_name.lower()}"
-    with pytest.raises(KeyError):
+    with pytest.raises(PermissionError, match="tenant mismatch"):
         connector.advance_review(tenant_b, persisted_tasks["WEB"]["business_key"], "LIVE_VERIFIED")
     connector.advance_review(tenant_a, persisted_tasks["WEB"]["business_key"], "LIVE_VERIFIED")
     connector.advance_review(tenant_a, persisted_tasks["PARTNER"]["business_key"], "LIVE_VERIFIED")
