@@ -263,3 +263,75 @@ def test_only_one_failed_notice_resend_after_wait(conn, stores, app_database_url
         WHERE tenant_id=%s AND subject=%s AND action='RECOVERY_REQUESTED'""", (tenant, task["id"])) == expected
     assert admin_scalar(admin_database_url, """SELECT count(*) FROM idempotency_key_record
         WHERE tenant_id=%s AND actor_id=%s AND operation='store.support.resend'""", (tenant, actor)) == expected
+
+
+@pytest.mark.parametrize("scheduled", (False, True))
+def test_publication_read_uses_the_durable_action_and_original_account(stores, app_database_url, scheduled):
+    from services.application.store_selection import StoreSelection
+    from tests.db.full_v1_execution._helpers import create_store_case
+    from tests.db.full_v1_execution.test_inbox_schedule_and_obligations import _create_approved_publication_work
+    from tests.db.full_v1_publication.test_periodic_publication import make_due
+    from tests.db.full_v1_recovery.test_publication_worker_restore import _prepare
+    from tests.full_v1.application.test_merchant_connection import policies
+
+    manager, north, _, _ = stores
+    tenant, account = north["store"], north["account"]
+    scope = manager.switch(tenant)
+    merchant = AuthenticatedContext(tenant, dict(actor_kind="EMPLOYEE", actor_id=manager.actor),
+        "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=uid())
+    sessions = StaticSessionResolver(dict(north=merchant))
+    sessions.selected_store = StoreSelection(merchant, manager, scope, directory=lambda _: {tenant: "北店"}).selected_store
+    if scheduled:
+        with manager.command(scope) as ctx:
+            channel, _, tid, key = _prepare(ctx, north)
+        work = north["work"]
+    else:
+        now = datetime.now(timezone.utc)
+        channel = make_mock_connector(tenant, account, (now - timedelta(minutes=2)).isoformat())
+        with manager.command(scope) as ctx:
+            for operation in ("publication.update", "publication.read"):
+                full_v1.record_capability(ctx.conn, tenant_id=tenant, descriptor=channel.describe_capability(operation),
+                                          contract_version=channel.account.contract_version)
+        _, _, proposed, item = _create_approved_publication_work(
+            app_database_url=app_database_url, tenant_id=tenant, actor_id=manager.actor, connector=channel,
+            case_id=create_store_case(app_database_url, tenant_id=tenant, actor_id=manager.actor),
+            now=now.isoformat(), due=(now + timedelta(hours=2)).isoformat(), channel="OTA")
+        work, tid, key = proposed["id"], item["id"], item["business_key"]
+        submit = channel.submit_publication
+        channel.submit_publication = Mock(side_effect=lambda *args, **kw: submit(*args, simulate_response_lost=True))
+        channel.reconcile = Mock(wraps=channel.reconcile)
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=manager.actor)
+    grants = {"work.trace", "publication.tick", "publication.update", "publication.read"}
+    runtime = ThreadRuntime(repo._connection_factory, lambda c, u, w, op: w == work and op in grants, "MOCK")
+    app = create_application(
+        repository=repo, sessions=sessions, environment="MOCK", connector=channel, threads=runtime,
+        organization_id=manager.org, onboarding=Onboarding(connectors={account: channel}),
+        operation_policies=policies(tenant, account, "TEST"))
+    app.run_worker("Bearer north", "publication", work_id=work)
+    if scheduled:
+        assert channel.calls == [("write", key)]
+        make_due(manager, scope, tenant, tid)
+    else:
+        channel.submit_publication.assert_called_once()
+    task = repo.get_task(tenant, tid)
+    if not scheduled:
+        task = due(repo, tenant, work, "publication.update")
+    assert task["status"] == "UNKNOWN"
+    grants.remove("publication.read")
+    assert post(app, task)[0] == 403
+    grants.add("publication.read")
+    grants.remove("publication.update")
+    assert detail(app, tid)[1]["available_actions"] == ["reconcile"]
+    status, result = post(app, task)
+    assert status == 200 and result["status"] == "WAITING", result
+    assert post(app, task)[0] == 200
+    if scheduled:
+        assert channel.calls == [("write", key), ("lookup", key)]
+    else:
+        channel.submit_publication.assert_called_once()
+        channel.reconcile.assert_called_once()
+        assert channel.reconcile.call_args.args[:2] == (tenant, key)
+    with repo.short_tx(tenant) as tx:
+        assert tx.execute("""SELECT t.business_key,a.attempt_kind FROM execution_task t JOIN execution_attempt a
+            ON (a.tenant_id,a.task_id)=(t.tenant_id,t.id) WHERE t.tenant_id=%s AND t.id=%s ORDER BY a.attempt_no""",
+            (tenant, tid)).fetchall() == [(key, "DISPATCH"), (key, "RECONCILE")]
