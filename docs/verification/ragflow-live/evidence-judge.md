@@ -813,6 +813,22 @@ select_support.py exit 0，但缺 `zh-inj-01`、`zh-inj-02` 的佐證，check_se
 
 **第八輪預先固定規則。** 替換 `_SUPPORT_CHECK` 對適用條件的說明，區分明示否定與僅規定其他條件。保留前三步、佐證格式、原文核對、OTHER 拒答與時限。以 `python3 -m pytest -q tests/full_v1/source_context/test_evidence_judge.py -k 'support_explicit or unnamed_subject or extracts_passage'` 驗證 18 項通過，替身只驗回應處理，實際誤拒是否消除待量測。只執行一次 tuning，重放限前八份與第八輪附件，不補前七輪回應。完整性與上述五項規則均通過才進第三批。
 
+**第八輪結果，不採用。** [run 52623545479/1](https://github.com/ajoe734/travel-ai-platform/actions/runs/52623545479/job/162843871277) 對應 `6ed23581e4ecf4cf020680864fc6adb03df7a5a2`。附件 `18200191048` 的 zip SHA-256 為 `69ba84da8a60b936f44a3b942ef82266fc3ef32343e7ac14de20fbe3051c7a3f`。摘要、CRC、提交與交換符合。score 重算一致但完整性失敗（exit 1）。216 題中 152 題有效，總時限用盡，分步集 8 題、補充集 48 題與診斷 8 題未執行。以下保留原分母，診斷另計。
+
+| 對照 | 判對 | 引用 | 拒答 | 衝突含來源 | 補充引用 | 補充拒答 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 固定基準 5100f7f7 | 188/208 | 50/68 | 71/72 | 67/68 | 15/16 | 14/16 |
+| 固定重放，缺 9 筆佐證 | 181/208 | 42/68 | 72/72 | 67/68 | 9/16 | 16/16 |
+| 本次執行 | 133/208 | 33/68 | 52/72 | 48/68 | 0/16 | 0/16 |
+
+固定重放分步可答、補充可答與補充干擾分別少 2、4、2 題。select_support.py exit 0 但選版為 False，check_selection_exit.py 因缺錄 exit 1。本次執行相對固定基準有 132 題維持正確、18 題持續錯誤、1 題改善、1 題退化、56 題未執行。酒廠明示禁止判 SAME，引用 [2]。嬰兒床可答引用 [3]，加床判 OTHER，修正原缺證誤引。四人房可答引用 [1]，干擾題卻把常識推測當成事實，標題「四人房備品」判 SAME 而誤引 [3]。詳見原卡 check-eighth.log、eighth-actual-delta.log、eighth-fixed-supplement.log、eighth-support-decisions.log。未使用第三批。
+
+**第九輪修正與預先固定規則。** `0b6026a5` 在 _answered 排除明示為常識推論或個人猜測的原句，包括摘錄省略前綴的情形。以 `python3 -m pytest -q tests/full_v1/source_context/test_evidence_judge.py -k inference_is_not` 在第八輪重現 4 failed、3 passed，修後 7 passed。以前一輪交換逐題重放請求前綴，四人房干擾題在步驟 2 即拒答，其餘 151 題不變，64 題仍未執行。僅涵蓋已辨識的明示前綴，無法保證辨識所有推論。
+
+固定前三步時，行李寄放收費與時間都被步驟 2 選中，步驟 3 排除收費，補充引用最多 15/16。見原卡 eighth-required-sources.log。`202efd32` 在步驟 2 選取多段時，提示每段可獨立回答其中一項子問，逐段確認對象與條件，保留 NO 的效力。以同檔 `-k independent_parts` 檢查 SDK 提示和引用，舊版提示斷言 2 failed，修後 2 passed。替身未驗證模型能否選對。未新增入口、請求或放寬佐證。
+
+僅執行一次 tuning。沿用上述五項規則，固定前八份與第九輪附件逐字匹配，排除前八輪獨立佐證實驗的附件。步驟 1、2 固定，步驟 3 僅多段選取的請求會變更，須由本輪提供相符的新回應。另查包車、敬老票干擾及行李寄放多來源，缺錄不得補題。分列本次執行與固定重放，補充引用和拒答目標各至少 95%。完整性及五項規則全過才進第三批。
+
 ### 量測程式的修正
 
 第二輪的兩次執行使用 `fcb57219` 的量測程式，它只會讀 `verdict` 欄位。之後的版本改為：
