@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,6 +19,8 @@ from connectors.messaging import (
     compute_webhook_signature,
     default_text_capabilities,
 )
+from db.repository import conversation_repository, outbox_inbox_repository
+from services.conversations import text
 from services.conversations.handoff import AiOutput, HandoffState
 from services.conversations.identity_resolution import (
     CaseView,
@@ -42,6 +46,7 @@ from services.conversations.text import (
 )
 from specs.full_v1.shared.validation import validate
 from tests.full_v1.contracts.test_thread_scope import BASE, BINDING, LINK, PROPOSAL, ref
+from tests.full_v1.conversations.test_inbound import STORED_ID, inbox_replay_cases
 from tests.full_v1.conversations.test_text_mapping import (
     ACTOR_AI,
     ACTOR_CUSTOMER,
@@ -355,7 +360,7 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
     assert step3.thread == before
 
 
-def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> None:
+def _desk_close():
     adapter = TextChannelAdapter(
         tenant_id=TENANT,
         account_id=uid(202),
@@ -404,6 +409,77 @@ def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> Non
         ),
         now=LATER,
     )
+    return adapter, binding, recipients, inbound, close_env
+
+
+@inbox_replay_cases
+def test_external_close_inbox_replay(monkeypatch, outcome, row, expected, error):
+    adapter, binding, _, inbound, envelope = _desk_close()
+    conn = Mock()
+    conn.execute.return_value = [(uid(9001),)]
+    monkeypatch.setattr(conversation_repository, "lock_thread", Mock(return_value=(TENANT, "MOCK")))
+    monkeypatch.setattr(text, "load_text_thread_state", Mock(return_value=inbound.thread))
+    project = Mock(wraps=text.apply_external_conversation_close)
+    record, outbox, mark = Mock(), Mock(), Mock()
+    monkeypatch.setattr(text, "apply_external_conversation_close", project)
+    monkeypatch.setattr(outbox_inbox_repository, "record_inbound_event", record)
+    monkeypatch.setattr(outbox_inbox_repository, "append_next_outbox_event", outbox)
+    monkeypatch.setattr(outbox_inbox_repository, "mark_inbox_processed", mark)
+
+    def submit(kind, stored, attempt):
+        record.return_value = outbox_inbox_repository.InboxOutcome(kind, stored)
+        return persist_external_conversation_close(
+            conn, adapter=adapter, envelope=envelope, thread_id=THREAD_ID,
+            session_id=binding.session_id, inbox_event_id=uid(attempt), outbox_event_id=uid(attempt + 1),
+            correlation_id=CORRELATION_ID, processed_at=LATER,
+        )
+
+    if error:
+        with pytest.raises(RuntimeError, match=error.format("close event")):
+            submit(outcome, row, 851)
+    else:
+        result = submit(outcome, row, 851)
+        assert result.inbox_event_id == STORED_ID
+        if expected == "APPLY":
+            assert result.outcome == "CLOSED" and result.close.open_work_ids == (uid(9001),)
+            assert result.close.thread["cases"] == inbound.thread["cases"]
+            assert result.close.works_closed == () and not result.close.case_closed
+            replay = submit("duplicate", dict(row, processing_status="PROCESSED"), 853)
+            assert replay.outcome == "DUPLICATE" and replay.inbox_event_id == STORED_ID
+            assert replay.close is None
+            project.assert_called_once()
+            outbox.assert_called_once()
+            assert outbox.call_args.kwargs["tenant_id"] == TENANT
+            assert outbox.call_args.kwargs["event_id"] == uid(852)
+            assert outbox.call_args.kwargs["payload"]["inbox_event_id"] == STORED_ID
+            mark.assert_called_once_with(conn, tenant_id=TENANT, event_id=STORED_ID, processed_at=LATER)
+            return
+        assert result.outcome == expected and result.close is None
+    record.assert_called_once()
+    project.assert_not_called()
+    outbox.assert_not_called()
+    mark.assert_not_called()
+
+
+def test_external_close_rejects_wrong_session_before_inbox(monkeypatch):
+    adapter, binding, _, inbound, envelope = _desk_close()
+    monkeypatch.setattr(conversation_repository, "lock_thread", Mock(return_value=(TENANT, "MOCK")))
+    monkeypatch.setattr(text, "load_text_thread_state", Mock(return_value=inbound.thread))
+    record = Mock()
+    monkeypatch.setattr(outbox_inbox_repository, "record_inbound_event", record)
+    conn = Mock()
+    conn.execute.return_value = []
+    with pytest.raises(ScopeMismatchError, match="provider_session_ref"):
+        persist_external_conversation_close(
+            conn, adapter=adapter, envelope=replace(envelope, provider_session_ref="other"),
+            thread_id=THREAD_ID, session_id=binding.session_id, inbox_event_id=uid(851),
+            outbox_event_id=uid(852), correlation_id=CORRELATION_ID, processed_at=LATER,
+        )
+    record.assert_not_called()
+
+
+def test_external_helpdesk_close_does_not_close_unfinished_work_or_case() -> None:
+    adapter, binding, recipients, inbound, close_env = _desk_close()
     result = apply_external_conversation_close(
         adapter=adapter,
         thread=inbound.thread,
