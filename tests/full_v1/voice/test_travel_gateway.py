@@ -269,9 +269,12 @@ def test_retry_projection_without_dispatching_again(native, monkeypatch):
     gw, store, route = native
     original = store.record
     attempts = []
+    grant = replace(gw.boundary.get_recording_state(**route.gateway()), transcript_retention_allowed=True)
+    reads = Mock(return_value=grant)
+    monkeypatch.setattr(gw.boundary, "get_recording_state", reads)
 
     def transient(route, media, result, *, retain):
-        attempts.append(media.source_event_id)
+        attempts.append((media.source_event_id, retain))
         if len(attempts) == 1:
             raise ConnectionError("projection unavailable")
         original(route, media, result, retain=retain)
@@ -285,31 +288,49 @@ def test_retry_projection_without_dispatching_again(native, monkeypatch):
             gw.ingest(changed)
     assert gw.ingest(media)["status"] == "ok"
     assert gw.ingest(media)["code"] == "duplicate_event_ignored"
-    assert attempts == ["source-1", "source-1"]
+    assert attempts == [("source-1", True), ("source-1", True)]
+    assert reads.call_count == 2
     assert len(store.events) == 1
 
 
-@pytest.mark.parametrize(("unavailable", "retentions"), [
-    ("initial", [False, False]), ("replay", [True, False]), ("revoked", [True, False, False]),
+@pytest.mark.parametrize(("consents", "retentions"), [
+    pytest.param((None, True, True), [False, False], id="initial"),
+    pytest.param((True, None, True), [True, False], id="replay"),
+    pytest.param((True, False, True), [True, False, False], id="revoked"),
 ])
-def test_pending_media_never_regains_transcript_rights(native, monkeypatch, unavailable, retentions):
+def test_pending_media_never_regains_transcript_rights(native, monkeypatch, consents, retentions):
     """補記若遇撤回或查不到同意，後續授權不能追溯到這個回合。"""
     gw, store, route = native
     media = event(route, 1, "input_transcript", text="合成語音")
-    grant = replace(gw.boundary.get_recording_state(**route.gateway()), transcript_retention_allowed=True)
-    states = [grant, replace(grant, transcript_retention_allowed=False), grant]
-    if unavailable != "revoked":
-        states[0 if unavailable == "initial" else 1] = ConnectionError("consent unavailable")
-    reads = Mock(side_effect=states)
+    key = media.tenant_id, media.voice_session_id
+    state = gw.boundary.get_recording_state(**route.gateway())
+    reads = Mock(side_effect=[
+        ConnectionError("consent unavailable") if allowed is None
+        else replace(state, transcript_retention_allowed=allowed) for allowed in consents
+    ])
     ingest = Mock(wraps=gw.boundary.ingest_media_event)
+    record = Mock(wraps=store.record, side_effect=ConnectionError("store unavailable"))
     monkeypatch.setattr(gw.boundary, "get_recording_state", reads)
     monkeypatch.setattr(gw.boundary, "ingest_media_event", ingest)
-    record = Mock(side_effect=[ConnectionError("store unavailable")] * (len(retentions) - 1) + [None])
     monkeypatch.setattr(store, "record", record)
-    for _ in range(2):
-        with pytest.raises(ConnectionError):
-            gw.ingest(media)
-    assert gw.ingest(media)["status"] == "ok"
+    for attempt, allowed in enumerate(consents[:2], 1):
+        with pytest.raises(ConnectionError, match="consent unavailable" if allowed is None else "store unavailable"):
+            gw.ingest(replace(media))
+        envelope, result, retain = gw._pending[key]
+        assert envelope == replace(media, payload={}) and result["status"] == "ok"
+        assert retain is all(consents[:attempt])
+        for changed in (event(route, 2, "input_transcript", text="合成語音"),
+                        event(route, 1, "input_transcript", text="不同內容")):
+            with pytest.raises(PermissionError, match="exact replay"):
+                gw.ingest(changed)
+        assert gw._pending[key] == (envelope, result, retain)
+        assert reads.call_count == attempt
+        ingest.assert_called_once_with(media)
+
+    record.side_effect = None
+    assert gw.ingest(replace(media)) is result
+    assert key not in gw._pending and store.events == [(media.kind, result)]
+    assert reads.call_count == 3
     assert [call.kwargs["retain"] for call in record.call_args_list] == retentions
     ingest.assert_called_once_with(media)
 
