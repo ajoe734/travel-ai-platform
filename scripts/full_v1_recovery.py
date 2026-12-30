@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 import multiprocessing
@@ -342,86 +343,92 @@ def _make_recording_ota_mock(recorder: ProviderCallRecorder):
     return RecordingOtaMock()
 
 
-class SyntheticRefundCollectorMock:
-    """合成原收款管道退款模擬，供演練送出與唯讀查核（非真實金流）。"""
+class _SyntheticReceiptChannel:
+    """各通道實例分開保存收據，所有嘗試依呼叫順序記入共同的演練紀錄。"""
+
+    _domain: str
+    _write_action: str
+    _duplicate_error: str
 
     def __init__(self, recorder: ProviderCallRecorder) -> None:
         self._recorder = recorder
         self._records: dict[tuple[str, str], dict[str, Any]] = {}
-        self.write_count = 0
+
+    @property
+    def write_count(self) -> int:
+        return len(self._records)
+
+    def _record_attempt(self, tenant_id: str, business_key: str, *, kind: str, action: str) -> tuple[str, str]:
+        self._recorder.record(
+            domain=self._domain, kind=kind, capability=f"{self._domain}.{action}",
+            tenant_id=tenant_id, business_key=business_key,
+        )
+        return tenant_id, business_key
+
+    def _write(
+        self, tenant_id: str, business_key: str, build_receipt: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        key = self._record_attempt(tenant_id, business_key, kind="WRITE", action=self._write_action)
+        if key in self._records:
+            raise AssertionError(f"{self._duplicate_error}: {business_key}")
+        receipt = build_receipt()
+        self._records[key] = receipt
+        return dict(receipt)
+
+    def _lookup(self, tenant_id: str, business_key: str) -> dict[str, Any]:
+        key = self._record_attempt(tenant_id, business_key, kind="READ", action="lookup")
+        if key not in self._records:
+            raise KeyError(business_key)
+        return dict(self._records[key])
+
+
+class SyntheticRefundCollectorMock(_SyntheticReceiptChannel):
+    """合成原收款管道退款模擬，供演練送出與唯讀查核（非真實金流）。"""
+
+    _domain = "refund"
+    _write_action = "submit"
+    _duplicate_error = "重複送出退款至合成管道"
 
     def submit_refund(
         self, tenant_id: str, business_key: str, *, amount_minor_units: int, currency: str,
         final_state: str, provider_refund_id: str | None, source_revision: str | None, now: str,
     ) -> dict[str, Any]:
-        self._recorder.record(
-            domain="refund", kind="WRITE", capability="refund.submit",
-            tenant_id=tenant_id, business_key=business_key,
-        )
-        key = (tenant_id, business_key)
-        if key in self._records:
-            raise AssertionError(f"重複送出退款至合成管道: {business_key}")
-        self.write_count += 1
-        record = {
+        return self._write(tenant_id, business_key, lambda: {
             "status": final_state,
             "amount_minor_units": amount_minor_units,
             "currency": currency,
             "provider_refund_id": provider_refund_id,
             "source_revision": source_revision,
             "observed_at": now,
-        }
-        self._records[key] = record
-        return dict(record)
+        })
 
     def lookup_refund(self, tenant_id: str, business_key: str) -> dict[str, Any]:
-        self._recorder.record(
-            domain="refund", kind="READ", capability="refund.lookup",
-            tenant_id=tenant_id, business_key=business_key,
-        )
-        key = (tenant_id, business_key)
-        if key not in self._records:
-            raise KeyError(business_key)
-        return dict(self._records[key])
+        return self._lookup(tenant_id, business_key)
 
 
-class SyntheticNotificationMock:
+class SyntheticNotificationMock(_SyntheticReceiptChannel):
     """合成通知通道模擬，供演練送出與唯讀查核（非真實簡訊／訊息通道）。"""
 
-    def __init__(self, recorder: ProviderCallRecorder) -> None:
-        self._recorder = recorder
-        self._records: dict[tuple[str, str], dict[str, Any]] = {}
-        self.write_count = 0
+    _domain = "notification"
+    _write_action = "send"
+    _duplicate_error = "重複送出通知至合成通道"
 
     def send(self, tenant_id: str, business_key: str, *, order_id: str, channel: str, now: str) -> dict[str, Any]:
-        self._recorder.record(
-            domain="notification", kind="WRITE", capability="notification.send",
-            tenant_id=tenant_id, business_key=business_key,
-        )
-        key = (tenant_id, business_key)
-        if key in self._records:
-            raise AssertionError(f"重複送出通知至合成通道: {business_key}")
-        self.write_count += 1
-        ext_ref = f"mock-notif-{hashlib.sha256(f'{tenant_id}:{business_key}'.encode()).hexdigest()[:16]}"
-        record = {
-            "status": "DELIVERED",
-            "order_id": order_id,
-            "channel": channel,
-            "external_ref": ext_ref,
-            "evidence_ref": f"mock-sms:delivery:{ext_ref}",
-            "observed_at": now,
-        }
-        self._records[key] = record
-        return dict(record)
+        def build_receipt() -> dict[str, Any]:
+            ext_ref = f"mock-notif-{hashlib.sha256(f'{tenant_id}:{business_key}'.encode()).hexdigest()[:16]}"
+            return {
+                "status": "DELIVERED",
+                "order_id": order_id,
+                "channel": channel,
+                "external_ref": ext_ref,
+                "evidence_ref": f"mock-sms:delivery:{ext_ref}",
+                "observed_at": now,
+            }
+
+        return self._write(tenant_id, business_key, build_receipt)
 
     def lookup_delivery(self, tenant_id: str, business_key: str) -> dict[str, Any]:
-        self._recorder.record(
-            domain="notification", kind="READ", capability="notification.lookup",
-            tenant_id=tenant_id, business_key=business_key,
-        )
-        key = (tenant_id, business_key)
-        if key not in self._records:
-            raise KeyError(business_key)
-        return dict(self._records[key])
+        return self._lookup(tenant_id, business_key)
 
 
 @dataclass
