@@ -2313,7 +2313,8 @@ class PollWorkersAllowLaunchTests(EvidenceOutputIsolation, unittest.TestCase):
         self.assertEqual(worker["status"], "retry_backoff")
         self.assertEqual(worker["deferred_delivery_mode"], "file_inbox")
 
-        # 2. Rotation deferred by re-queueing its event for process_queue.
+        # 2. Rotation deferred by re-queueing its event for process_queue,
+        # which later redispatches once and records rotation_redispatch_run_id.
         rot_worker = {
             "run_id": "run-rot",
             "task_id": "T-ROT",
@@ -2322,8 +2323,22 @@ class PollWorkersAllowLaunchTests(EvidenceOutputIsolation, unittest.TestCase):
             "status": "running",
             "queue_event_id": "evt-rot",
             "pid": 3333,
+            "attempt_count": 1,
             "last_event_at": "2027-01-01T00:00:00Z",
             "metadata": {"rotation_slot": "primary"},
+        }
+        rot_event = {
+            "event_id": "evt-rot",
+            "task_id": "T-ROT",
+            "target_agent": "gemini",
+            "target_display_name": "Gemini",
+            "provider": "gemini",
+            "reason": "owned_in_progress_dispatch",
+            "message": "continue after rotation",
+            "metadata": {
+                "mode": "execution",
+                "task": {"id": "T-ROT", "status": "in_progress", "owner": "Gemini"},
+            },
         }
         rot_state = {
             "queue": {"events": {"evt-rot": {"status": "started", "processed_at": "2027-01-01T00:00:00Z"}}},
@@ -2344,3 +2359,33 @@ class PollWorkersAllowLaunchTests(EvidenceOutputIsolation, unittest.TestCase):
         self.assertTrue(handled)
         self.assertEqual(rot_worker["status"], "rotated")
         self.assertEqual(rot_state["queue"]["events"]["evt-rot"]["status"], "queued")
+
+        def fake_start(_cfg, st, _report, _req, **_kwargs):
+            st["workers"]["run-rot-2"] = {
+                "run_id": "run-rot-2",
+                "task_id": "T-ROT",
+                "provider": "gemini",
+                "agent_id": "gemini",
+                "status": "running",
+                "queue_event_id": "evt-rot",
+                "parent_run_id": _kwargs.get("parent_run_id"),
+                "attempt_count": _kwargs.get("attempt_count"),
+                "last_event_at": "2027-01-01T00:01:00Z",
+            }
+            return True, "run-rot-2", {}
+
+        with (
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": [{"id": "T-ROT", "status": "in_progress", "owner": "Gemini"}]}),
+            mock.patch.object(supervisor, "load_event_queue", return_value=[rot_event]),
+            mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value=None),
+            mock.patch.object(supervisor, "disk_guard_dispatch_blocked", return_value=False),
+            mock.patch.object(supervisor, "build_request", return_value=mock.Mock(task_id="T-ROT", agent_id="gemini")),
+            mock.patch.object(supervisor, "start_worker_for_request", side_effect=fake_start) as start_mock,
+        ):
+            supervisor.process_queue(config, rot_state, {})
+            supervisor.process_queue(config, rot_state, {})
+        start_mock.assert_called_once()
+        self.assertEqual(start_mock.call_args.kwargs.get("parent_run_id"), "run-rot")
+        self.assertEqual(start_mock.call_args.kwargs.get("activity_type"), "antigravity_rotation_redispatch")
+        self.assertEqual(rot_worker.get("rotation_redispatch_run_id"), "run-rot-2")
+        self.assertEqual(rot_state["queue"]["events"]["evt-rot"]["status"], "started")

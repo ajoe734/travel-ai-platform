@@ -3133,12 +3133,13 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             next_retry = parse_runtime_timestamp(record.get("next_retry_at"))
             if next_retry is not None and next_retry > datetime.now(timezone.utc):
                 continue
+        related_workers = [
+            worker
+            for worker in state.get("workers", {}).values()
+            if worker.get("queue_event_id") == event_id
+        ]
         active_worker = next(
-            (
-                worker
-                for worker in state.get("workers", {}).values()
-                if worker.get("queue_event_id") == event_id and worker.get("status") in active_statuses
-            ),
+            (worker for worker in related_workers if worker.get("status") in active_statuses),
             None,
         )
         if active_worker:
@@ -3149,10 +3150,11 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 record["processed_at"] = record.get("processed_at") or utc_now()
                 changed = True
             continue
+        deferred_rotation = is_deferred_rotation_queue_event(record, related_workers)
         skip_message = stale_dispatch_skip_message(config, event, task_map)
-        if not skip_message and repair_delivered(state, (event.get("metadata") or {}).get("task") or {}):
+        if not skip_message and not deferred_rotation and repair_delivered(state, (event.get("metadata") or {}).get("task") or {}):
             skip_message = "Owner already received this candidate repair."
-        if not skip_message and verification_delivered(state, event.get("task_id"), event.get("event_key")):
+        if not skip_message and not deferred_rotation and verification_delivered(state, event.get("task_id"), event.get("event_key")):
             skip_message = "Owner already received this candidate verification."
         if skip_message:
             record["status"] = "completed"
@@ -3198,15 +3200,66 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             changed = True
             continue
         request = build_request(config, event)
-        next_attempt = int(record.get("attempt_count", 0)) + 1
+        rotation_parent = None
+        if deferred_rotation:
+            pending_rotated = [
+                worker
+                for worker in related_workers
+                if str(worker.get("status") or "") == "rotated"
+                and not worker.get("rotation_redispatch_run_id")
+            ]
+            if pending_rotated:
+                rotation_parent = max(
+                    pending_rotated,
+                    key=lambda item: str(item.get("last_event_at") or ""),
+                )
+        next_attempt = max(
+            int(record.get("attempt_count", 0)),
+            int(rotation_parent.get("attempt_count", 0) or 0) if rotation_parent else 0,
+        ) + 1
+        start_kwargs: dict[str, Any] = {
+            "queue_event_id": event_id,
+            "attempt_count": next_attempt,
+            "event_id_for_log": event_id,
+        }
+        if rotation_parent is not None:
+            parent_meta = (
+                rotation_parent.get("metadata")
+                if isinstance(rotation_parent.get("metadata"), dict)
+                else {}
+            )
+            slot = str(parent_meta.get("rotation_slot") or "").strip().lower()
+            if slot not in {ROTATION_PRIMARY_SLOT, ROTATION_FALLBACK_SLOT}:
+                slot = ROTATION_PRIMARY_SLOT
+            other = (
+                ROTATION_FALLBACK_SLOT
+                if slot == ROTATION_PRIMARY_SLOT
+                else ROTATION_PRIMARY_SLOT
+            )
+            parent_agent_id = str(
+                rotation_parent.get("agent_id")
+                or rotation_parent.get("provider")
+                or request.agent_id
+            )
+            failure_summary = str(
+                rotation_parent.get("last_error_summary")
+                or rotation_parent.get("last_error")
+                or "model rotation deferred"
+            )
+            start_kwargs.update(
+                parent_run_id=rotation_parent.get("run_id"),
+                activity_type="antigravity_rotation_redispatch",
+                activity_message=(
+                    f"Antigravity {parent_agent_id} exhausted its {slot} model ({failure_summary}); "
+                    f"re-dispatched on the same lane to switch to {other}."
+                ),
+            )
         ok, outcome, _ = start_worker_for_request(
             config,
             state,
             provider_report,
             request,
-            queue_event_id=event_id,
-            attempt_count=next_attempt,
-            event_id_for_log=event_id,
+            **start_kwargs,
         )
         if not ok:
             outcome_text = str(outcome or "")
@@ -3247,7 +3300,8 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             receipt = receipts.get(event["task_id"], {})
             if receipt.get("generation") != generation:
                 receipt = receipts[event["task_id"]] = {"generation": generation, "keys": []}
-            receipt["keys"].append(event["event_key"])
+            if event["event_key"] not in receipt["keys"]:
+                receipt["keys"].append(event["event_key"])
         now = utc_now()
         for prev_worker in state.get("workers", {}).values():
             if (

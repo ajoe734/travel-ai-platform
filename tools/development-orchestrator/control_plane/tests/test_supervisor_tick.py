@@ -1879,5 +1879,539 @@ class RealEntrypointBlockedSyncTests(unittest.TestCase):
         )
 
 
+class DeferredRotationDispatchRegressionTests(unittest.TestCase):
+    """Deferred Antigravity rotation must still redeliver candidate repair and
+    owner verification events without bypassing duplicate-replay or staleness guards."""
+
+    def setUp(self) -> None:
+        from adapters.base import DeliveryResult
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.orch = self.root / ".orchestrator"
+        self.orch.mkdir(parents=True, exist_ok=True)
+        self.repo = "ajoe734/travel-ai-platform"
+        self.candidate_sha = "1" * 40
+        self.head_sha = "2" * 40
+        self.branch = "antigravity/t-rot"
+        self.pr_url = f"https://github.com/{self.repo}/pull/628"
+        self.ci_run_url = f"https://github.com/{self.repo}/actions/runs/123456"
+        self.config, _ = write_config(self.root)
+        self.config["paths"].update(
+            {
+                "state_file": str(self.orch / "state.json"),
+                "status_file": str(self.root / "ai-status.json"),
+                "event_queue": str(self.orch / "event-queue.jsonl"),
+                "activity_log": str(self.root / "ai-activity-log.jsonl"),
+                "approval_state": str(self.orch / "approval-state.json"),
+                "github_bus_state": str(self.orch / "github-bus-state.json"),
+                "provider_capabilities": str(self.orch / "provider-capabilities.json"),
+                "chair_review_dir": str(self.orch / "chair-reviews"),
+                "pid_file": str(self.orch / "supervisor.pid"),
+                "antigravity_rotation": str(self.orch / "antigravity-rotation.json"),
+                "evidence_dir": str(self.orch / "evidence"),
+            }
+        )
+        self.config["agents"]["antigravity"] = {
+            "id": "antigravity",
+            "display_name": "Antigravity",
+            "provider": "antigravity",
+            "adapter": "antigravity",
+            "max_concurrent": 1,
+        }
+        self.config["providers"]["antigravity"] = {
+            "antigravity": {
+                "model_rotation": {
+                    "enabled": True,
+                    "primary": "",
+                    "fallback": "claude-sonnet-4-6",
+                    "cooldown_seconds": 60,
+                }
+            }
+        }
+        self.config["github_bus"].update(
+            {
+                "enabled": True,
+                "repo": self.repo,
+                "default_branch": "dev",
+                "candidate_reconcile_enabled": True,
+                "poll_interval_seconds": 0,
+            }
+        )
+        self.config["supervisor"]["disk_guard"] = {"enabled": True, "min_free_gb": 5.0}
+        self.config["supervisor"]["resource_guard"] = {
+            "enabled": True,
+            "worker_memory_hard_bytes": 2 * 1024 ** 3,
+        }
+        self.config["supervisor"]["dispatch_defer_retry_seconds"] = 15
+        self.config["ready_dispatcher"]["enabled"] = True
+        self.config["ready_dispatcher"]["max_concurrent_workers"] = 2
+        self.config["ready_dispatcher"]["active_worker_statuses"] = [
+            "running",
+            "started",
+            "waiting_approval",
+            "suspended_approval",
+            "manual_pending",
+            "retry_backoff",
+            "stalled",
+            "fallback",
+        ]
+        Path(self.config["paths"]["event_queue"]).write_text("", encoding="utf-8")
+        Path(self.config["paths"]["activity_log"]).write_text("", encoding="utf-8")
+        Path(self.config["paths"]["approval_state"]).write_text(
+            json.dumps({"pending": [], "history": []}), encoding="utf-8"
+        )
+        Path(self.config["paths"]["provider_capabilities"]).write_text(
+            json.dumps({"providers": {}}), encoding="utf-8"
+        )
+        Path(self.config["paths"]["github_bus_state"]).write_text(
+            json.dumps({"repo": self.repo, "tasks": {}}), encoding="utf-8"
+        )
+        save_runtime_state(self.config, {"workers": {}, "queue": {"events": {}}})
+
+        self.workspace = self.root / "isolated-worktree"
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.log_paths: dict[str, Path] = {}
+        self.pids: dict[str, int] = {}
+        self.alive_pids: set[int] = set()
+        self.deliver_calls: list[Any] = []
+        self.next_pid = 910001
+        self._delivery_result_cls = DeliveryResult
+
+        self.enterContext(mock.patch.object(supervisor, "ensure_task_brief"))
+        self.enterContext(
+            mock.patch.object(
+                supervisor,
+                "ensure_execution_workspace",
+                return_value=(self.workspace, self.branch, "dev", "existing_worktree"),
+            )
+        )
+        self.enterContext(mock.patch.object(supervisor, "load_provider_report", return_value={"providers": {}}))
+        self.enterContext(mock.patch.object(supervisor, "sync_github_bus_result", return_value=None))
+        self.enterContext(mock.patch.object(supervisor, "terminate_worker_pid", return_value=True))
+        self.enterContext(
+            mock.patch.object(
+                supervisor,
+                "pid_is_alive",
+                side_effect=lambda pid: pid in self.alive_pids,
+            )
+        )
+        self.adapter = mock.Mock()
+        self.adapter.deliver.side_effect = self._fake_deliver
+        self.enterContext(mock.patch.object(supervisor, "build_adapter", return_value=self.adapter))
+
+    def _fake_deliver(self, request: Any) -> Any:
+        self.deliver_calls.append(request)
+        idx = len(self.deliver_calls)
+        run_id = f"antigravity-run-{idx}"
+        pid = self.next_pid
+        self.next_pid += 1
+        log_path = self.orch / f"{run_id}.log"
+        log_path.write_text("", encoding="utf-8")
+        self.log_paths[run_id] = log_path
+        self.pids[run_id] = pid
+        self.alive_pids.add(pid)
+        slot = "gemini" if idx == 1 else "claude"
+        return self._delivery_result_cls(
+            ok=True,
+            adapter="test_sink",
+            mode="antigravity",
+            target=request.agent_id,
+            auto_delivered=True,
+            manual_confirmation_required=False,
+            run_id=run_id,
+            pid=pid,
+            log_path=str(log_path),
+            metadata={"rotation_slot": slot},
+        )
+
+    def _activity_events(self) -> list[dict[str, Any]]:
+        path = Path(self.config["paths"]["activity_log"])
+        return [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def _write_board(self, task: dict[str, Any]) -> None:
+        Path(self.config["paths"]["status_file"]).write_text(
+            json.dumps(
+                {
+                    "execution_mode": "supervisor_managed_execution",
+                    "tasks": [task],
+                    "handoffs": [],
+                    "blockers": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _repair_task(self) -> dict[str, Any]:
+        task_id = "T-REPAIR-ROT"
+        fp = "a" * 64
+        base = {
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            "candidate_sha": self.candidate_sha,
+            "candidate_branch": self.branch,
+            "candidate_generation": "gen-r1",
+            "pr_url": self.pr_url,
+            "ci_run_url": self.ci_run_url,
+            "reviewed_sha": self.candidate_sha,
+            "ci_sha": self.candidate_sha,
+            "ci_status": "failure",
+        }
+        return {
+            "id": task_id,
+            "title": "Repair candidate CI failure",
+            "status": "in_progress",
+            "execution_branch": self.branch,
+            "depends_on": [],
+            **base,
+            "candidate_ci_repair": {
+                **base,
+                "task_id": task_id,
+                "failed_job": "validate",
+                "blocker_fingerprint": fp,
+                "depends_on": [],
+            },
+        }
+
+    def _verification_task(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        task_id = "T-VERIFY-ROT"
+        identity = {
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            "candidate_sha": self.candidate_sha,
+            "candidate_branch": self.branch,
+            "candidate_generation": "gen-v1",
+            "task_id": task_id,
+            "pr": 628,
+            "head_sha": self.head_sha,
+            "repo": self.repo,
+        }
+        task = {
+            "id": task_id,
+            "title": "Verify drifted candidate",
+            "status": "integrating",
+            "owner": "Antigravity",
+            "reviewer": "Claude",
+            "candidate_sha": self.candidate_sha,
+            "candidate_branch": self.branch,
+            "candidate_generation": "gen-v1",
+            "reviewed_sha": self.candidate_sha,
+            "ci_sha": self.candidate_sha,
+            "ci_status": "success",
+            "pr_url": self.pr_url,
+            "mutates_canonical": True,
+            "depends_on": [],
+            "candidate_review_handoff": {
+                "owner": "Antigravity",
+                "reviewer": "Claude",
+                "candidate_sha": self.candidate_sha,
+                "candidate_branch": self.branch,
+                "candidate_generation": "gen-v1",
+            },
+        }
+        bus = {
+            "repo": self.repo,
+            "tasks": {
+                task_id: {
+                    "owner_verification": {
+                        "identity": identity,
+                        "foreign_tasks": ["OTHER-1"],
+                    }
+                }
+            },
+        }
+        return task, bus
+
+    def _run_once(self) -> bool:
+        ok_usage = mock.Mock(total=60 * 1024 ** 3, used=10 * 1024 ** 3, free=50 * 1024 ** 3)
+        with (
+            mock.patch("shutil.disk_usage", return_value=ok_usage),
+            mock.patch.object(supervisor, "maintain_resource_guard", return_value=False),
+            mock.patch.object(supervisor, "maintain_scratch_cleanup", return_value=False),
+            mock.patch.object(supervisor, "cleanup_inactive_worker_worktrees", return_value=False),
+        ):
+            return supervisor.run_once(self.config, watch=False, quiet=True)
+
+    def test_candidate_ci_repair_deferred_rotation_delivers_second_time_then_stops(self) -> None:
+        task = self._repair_task()
+        self._write_board(task)
+        state = load_runtime_state(self.config)
+        supervisor.dispatch_ready_tasks(self.config, state, provider_report={"providers": {}})
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        save_runtime_state(self.config, state)
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+        self.assertEqual(
+            state["ready_dispatcher"]["candidate_repairs"].get(task["id"]),
+            task["candidate_generation"],
+        )
+
+        # Simulate primary model quota exhaustion and worker exit.
+        self.log_paths["antigravity-run-1"].write_text(
+            "RESOURCE_EXHAUSTED: quota exceeded, Resets in 2h\n", encoding="utf-8"
+        )
+        self.alive_pids.discard(self.pids["antigravity-run-1"])
+
+        self._run_once()
+        state = load_runtime_state(self.config)
+        events = self._activity_events()
+        self.assertEqual(self.adapter.deliver.call_count, 2)
+        self.assertEqual(state["workers"]["antigravity-run-1"]["status"], "rotated")
+        self.assertEqual(
+            state["workers"]["antigravity-run-1"].get("rotation_redispatch_run_id"),
+            "antigravity-run-2",
+        )
+        self.assertEqual(
+            state["workers"]["antigravity-run-2"].get("parent_run_id"),
+            "antigravity-run-1",
+        )
+        self.assertTrue(
+            any(e.get("type") == "antigravity_rotation_redispatch" for e in events),
+            events,
+        )
+        self.assertFalse(
+            any(
+                e.get("type") == "wake_skipped"
+                and "Owner already received this candidate repair." in str(e.get("message") or "")
+                for e in events
+            ),
+            events,
+        )
+
+        # After the rotated worker finishes, neither repeated ticks nor a replay event redelivers.
+        self.alive_pids.discard(self.pids["antigravity-run-2"])
+        self._run_once()
+        self._run_once()
+        orig_event = supervisor.load_event_queue(self.config)
+        replay_source = orig_event[0] if orig_event else None
+        if replay_source is None:
+            state = load_runtime_state(self.config)
+            replay_source = {
+                "event_id": "replay",
+                "task_id": task["id"],
+                "target_agent": "antigravity",
+                "target_display_name": "Antigravity",
+                "provider": "antigravity",
+                "reason": "owned_in_progress_dispatch",
+                "message": "replay repair",
+                "metadata": {"mode": "execution", "task": task},
+            }
+        else:
+            replay_source = {**replay_source, "event_id": "replay"}
+        enqueue_event(self.config, replay_source)
+        state = load_runtime_state(self.config)
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 2)
+
+    def test_owner_verification_deferred_rotation_delivers_second_time_then_stops(self) -> None:
+        task, bus = self._verification_task()
+        self._write_board(task)
+        Path(self.config["paths"]["github_bus_state"]).write_text(json.dumps(bus), encoding="utf-8")
+        state = load_runtime_state(self.config)
+        supervisor.dispatch_ready_tasks(self.config, state, provider_report={"providers": {}})
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        save_runtime_state(self.config, state)
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+        first_event = supervisor.load_event_queue(self.config)[0]
+        event_key = first_event["event_key"]
+        self.assertEqual(
+            state["ready_dispatcher"]["owner_verifications"][task["id"]]["keys"],
+            [event_key],
+        )
+
+        # Simulate primary model quota exhaustion and worker exit.
+        self.log_paths["antigravity-run-1"].write_text(
+            "RESOURCE_EXHAUSTED: quota exceeded, Resets in 2h\n", encoding="utf-8"
+        )
+        self.alive_pids.discard(self.pids["antigravity-run-1"])
+
+        self._run_once()
+        state = load_runtime_state(self.config)
+        events = self._activity_events()
+        self.assertEqual(self.adapter.deliver.call_count, 2)
+        self.assertEqual(state["workers"]["antigravity-run-1"]["status"], "rotated")
+        self.assertEqual(
+            state["workers"]["antigravity-run-1"].get("rotation_redispatch_run_id"),
+            "antigravity-run-2",
+        )
+        self.assertEqual(
+            state["workers"]["antigravity-run-2"].get("parent_run_id"),
+            "antigravity-run-1",
+        )
+        self.assertTrue(
+            any(e.get("type") == "antigravity_rotation_redispatch" for e in events),
+            events,
+        )
+        self.assertFalse(
+            any(
+                e.get("type") == "wake_skipped"
+                and "Owner already received this candidate verification." in str(e.get("message") or "")
+                for e in events
+            ),
+            events,
+        )
+        self.assertEqual(
+            state["ready_dispatcher"]["owner_verifications"][task["id"]]["keys"],
+            [event_key],
+        )
+
+        # After the rotated worker finishes, neither repeated ticks nor a replay event redelivers.
+        self.alive_pids.discard(self.pids["antigravity-run-2"])
+        self._run_once()
+        self._run_once()
+        enqueue_event(self.config, {**first_event, "event_id": "replay"})
+        state = load_runtime_state(self.config)
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 2)
+
+    def test_deferred_rotation_waiting_capacity_and_pause_resume_and_stale_guard(self) -> None:
+        from control_plane.infra.runtime_repo import _rebuild_queue_records
+
+        # Case A: candidate_ci_repair rotation deferred into waiting_capacity by memory cap,
+        # survives reconcile/prune/rebuild, then redelivers once capacity clears.
+        repair = self._repair_task()
+        self._write_board(repair)
+        state = load_runtime_state(self.config)
+        supervisor.dispatch_ready_tasks(self.config, state, provider_report={"providers": {}})
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+        repair_event = supervisor.load_event_queue(self.config)[0]
+        event_id = repair_event["event_id"]
+
+        state["resource_guard"] = {"worker_memory_current_bytes": 3 * 1024 ** 3}
+        self.alive_pids.discard(self.pids["antigravity-run-1"])
+        handled = supervisor.maybe_rotate_antigravity_lane(
+            self.config,
+            state,
+            {"providers": {}},
+            state["workers"]["antigravity-run-1"],
+            {"kind": "quota_terminal"},
+            "RESOURCE_EXHAUSTED: quota exceeded",
+            authorized=True,
+            allow_launch=True,
+        )
+        self.assertTrue(handled)
+        self.assertEqual(state["queue"]["events"][event_id]["status"], "waiting_capacity")
+        supervisor.reconcile_queue_records(self.config, state)
+        supervisor.prune_event_queue(self.config, state)
+        _rebuild_queue_records(state, supervisor.load_event_queue(self.config))
+        self.assertEqual(state["queue"]["events"][event_id]["status"], "waiting_capacity")
+
+        state["resource_guard"]["worker_memory_current_bytes"] = 512 * 1024 ** 2
+        state["queue"]["events"][event_id]["next_retry_at"] = "2026-01-01T00:00:00Z"
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 2)
+        self.assertEqual(
+            state["workers"]["antigravity-run-1"].get("rotation_redispatch_run_id"),
+            "antigravity-run-2",
+        )
+        self.alive_pids.discard(self.pids["antigravity-run-2"])
+        supervisor.reconcile_queue_records(self.config, state)
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 2)
+
+        # Case B: owner_verification rotation deferred to queued, held by provider_pauses
+        # into waiting_capacity, then redelivers once pause clears and stops.
+        Path(self.config["paths"]["event_queue"]).write_text("", encoding="utf-8")
+        Path(self.config["paths"]["antigravity_rotation"]).write_text("{}", encoding="utf-8")
+        save_runtime_state(self.config, {"workers": {}, "queue": {"events": {}}})
+        self.deliver_calls.clear()
+        self.adapter.deliver.reset_mock()
+        verify, bus = self._verification_task()
+        self._write_board(verify)
+        Path(self.config["paths"]["github_bus_state"]).write_text(json.dumps(bus), encoding="utf-8")
+        state = load_runtime_state(self.config)
+        supervisor.dispatch_ready_tasks(self.config, state, provider_report={"providers": {}})
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+        verify_event = supervisor.load_event_queue(self.config)[0]
+        v_event_id = verify_event["event_id"]
+
+        self.alive_pids.discard(self.pids["antigravity-run-1"])
+        handled = supervisor.maybe_rotate_antigravity_lane(
+            self.config,
+            state,
+            {"providers": {}},
+            state["workers"]["antigravity-run-1"],
+            {"kind": "quota_terminal"},
+            "RESOURCE_EXHAUSTED: quota exceeded",
+            authorized=True,
+            allow_launch=False,
+        )
+        self.assertTrue(handled)
+        self.assertEqual(state["queue"]["events"][v_event_id]["status"], "queued")
+
+        supervisor.pause_provider(state, "antigravity", "maintenance", kind="capacity", reset_seconds=600)
+        save_runtime_state(self.config, state)
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+        self.assertEqual(state["queue"]["events"][v_event_id]["status"], "waiting_capacity")
+
+        supervisor.clear_provider_pause(state, "antigravity")
+        state["queue"]["events"][v_event_id]["next_retry_at"] = "2026-01-01T00:00:00Z"
+        save_runtime_state(self.config, state)
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 2)
+        self.assertEqual(
+            state["workers"]["antigravity-run-1"].get("rotation_redispatch_run_id"),
+            "antigravity-run-2",
+        )
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 2)
+
+        # Case C: stale task change still skips a waiting_capacity rotation event,
+        # and an active sibling lease still holds it without delivering.
+        Path(self.config["paths"]["event_queue"]).write_text("", encoding="utf-8")
+        Path(self.config["paths"]["antigravity_rotation"]).write_text("{}", encoding="utf-8")
+        save_runtime_state(self.config, {"workers": {}, "queue": {"events": {}}})
+        self.deliver_calls.clear()
+        self.adapter.deliver.reset_mock()
+        stale_repair = self._repair_task()
+        self._write_board(stale_repair)
+        state = load_runtime_state(self.config)
+        supervisor.dispatch_ready_tasks(self.config, state, provider_report={"providers": {}})
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+        s_event_id = supervisor.load_event_queue(self.config)[0]["event_id"]
+        self.alive_pids.discard(self.pids["antigravity-run-1"])
+        supervisor.maybe_rotate_antigravity_lane(
+            self.config,
+            state,
+            {"providers": {}},
+            state["workers"]["antigravity-run-1"],
+            {"kind": "quota_terminal"},
+            "RESOURCE_EXHAUSTED: quota exceeded",
+            authorized=True,
+            allow_launch=False,
+        )
+        state["queue"]["events"][s_event_id]["status"] = "waiting_capacity"
+        state["queue"]["events"][s_event_id]["next_retry_at"] = "2026-01-01T00:00:00Z"
+        state["workers"]["active-lease"] = {
+            "run_id": "active-lease",
+            "task_id": stale_repair["id"],
+            "agent_id": "codex",
+            "provider": "codex",
+            "status": "running",
+        }
+        save_runtime_state(self.config, state)
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+        self.assertEqual(state["queue"]["events"][s_event_id]["status"], "waiting_capacity")
+
+        state["workers"].pop("active-lease", None)
+        state["queue"]["events"][s_event_id]["next_retry_at"] = "2026-01-01T00:00:00Z"
+        drifted = {**stale_repair, "candidate_sha": "f" * 40}
+        self._write_board(drifted)
+        save_runtime_state(self.config, state)
+        supervisor.process_queue(self.config, state, {"providers": {}})
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+        self.assertEqual(state["queue"]["events"][s_event_id]["status"], "completed")
+        self.assertEqual(state["queue"]["events"][s_event_id].get("skip_reason"), "stale_dispatch_event")
+
+
 if __name__ == "__main__":
     unittest.main()
