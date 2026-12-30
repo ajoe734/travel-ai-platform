@@ -289,6 +289,31 @@ def test_retry_projection_without_dispatching_again(native, monkeypatch):
     assert len(store.events) == 1
 
 
+@pytest.mark.parametrize(("unavailable", "retentions"), [
+    ("initial", [False, False]), ("replay", [True, False]), ("revoked", [True, False, False]),
+])
+def test_pending_media_never_regains_transcript_rights(native, monkeypatch, unavailable, retentions):
+    """補記若遇撤回或查不到同意，後續授權不能追溯到這個回合。"""
+    gw, store, route = native
+    media = event(route, 1, "input_transcript", text="合成語音")
+    grant = replace(gw.boundary.get_recording_state(**route.gateway()), transcript_retention_allowed=True)
+    states = [grant, replace(grant, transcript_retention_allowed=False), grant]
+    if unavailable != "revoked":
+        states[0 if unavailable == "initial" else 1] = ConnectionError("consent unavailable")
+    reads = Mock(side_effect=states)
+    ingest = Mock(wraps=gw.boundary.ingest_media_event)
+    monkeypatch.setattr(gw.boundary, "get_recording_state", reads)
+    monkeypatch.setattr(gw.boundary, "ingest_media_event", ingest)
+    record = Mock(side_effect=[ConnectionError("store unavailable")] * (len(retentions) - 1) + [None])
+    monkeypatch.setattr(store, "record", record)
+    for _ in range(2):
+        with pytest.raises(ConnectionError):
+            gw.ingest(media)
+    assert gw.ingest(media)["status"] == "ok"
+    assert [call.kwargs["retain"] for call in record.call_args_list] == retentions
+    ingest.assert_called_once_with(media)
+
+
 def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     gw, store, route = native
     args = route.binding.tenant_id, route.binding.provider_ref
