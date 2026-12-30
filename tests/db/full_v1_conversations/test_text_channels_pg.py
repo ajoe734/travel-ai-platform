@@ -43,7 +43,7 @@ from db.repository import (
 from db.repository.full_v1 import thread_scope
 from db.seeds import full_v1 as seed
 from services.conversations.case_intake import ingest_complaint_attachment
-from services.conversations.delivery import DeliveryReceipt, _payload_hash, submit_customer_reply
+from services.conversations.delivery import DeliveryReceipt, submit_customer_reply
 from services.conversations.durable import (
     IdentityIds,
     PersistentIdentityResolver,
@@ -76,6 +76,8 @@ NOW = "2026-12-21T10:00:00Z"
 LATER = "2026-12-21T10:05:00Z"
 END = "2099-01-01T00:00:00Z"
 SYNTHETIC_SECRET = "pg-fixture-hmac-key-not-real-01"
+# 4c1123bc 的 {"text": "合成文字回覆"}，建立歷史資料時不經現行序列化器。
+TEXT_REPLY_HASH = "2b680e2e111e8a23f99ea57484789fa357e8f0c243e4449074be289bd82d159b"
 
 
 def uid() -> str:
@@ -1887,6 +1889,7 @@ def test_text_delivery_recovers_lost_response_by_original_key_only_pg(conn, app_
     ]
     assert all(body["attempt_id"] == request["attempt_id"] for _, body in rows)
     assert rows[1][1]["retry_key"] == key and rows[1][1]["received_at"] == pending.received_at
+    assert rows[1][1]["payload_hash"] == TEXT_REPLY_HASH
     assert rows[0][1]["provider_message_id"] == receipt.provider_message_id
 
 
@@ -1904,7 +1907,7 @@ def test_text_delivery_replays_immutable_history_without_provider_io_pg(conn, te
     request, _ = text_attempt
     binding, reply, attempt = request["binding"], request["reply_event_id"], request["attempt_id"]
     claim = {key: request[key] for key in ("reply_event_id", "attempt_id", "retry_key", "correlation_id")}
-    claim.update(payload_hash=_payload_hash(request["payload"]), occurred_at=NOW, received_at=LATER)
+    claim.update(payload_hash=TEXT_REPLY_HASH, occurred_at=NOW, received_at=LATER)
     tenant = binding["tenant_id"]
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=binding["owner"]["id"]):
         # 使用正式 writer 建立歷史事實，不更新或刪除既有 outbox。

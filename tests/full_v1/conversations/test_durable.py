@@ -15,6 +15,10 @@ from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent, 
 from services.conversations.identity_resolution import Message, Subject
 
 
+# 4c1123bc 修前投遞與收件對 {"text": "合成客服回覆"} 的共同摘要。
+REPLY_HASH = "8c6a9d85d7354303aa99c4edb8b5e311cf40f9403d3dcf7882a212041c7d21a9"
+
+
 class _Result:
     def __init__(self, one=None, many=()): self.one, self.many = one, many
     def fetchone(self): return self.one
@@ -244,7 +248,7 @@ def _reply_history(monkeypatch, stage, *, orphan=False):
     request = {"reply_event_id": ref(20)["id"], "attempt_id": ref(21)["id"],
                "correlation_id": ref(22)["id"], "retry_key": "reply-1"}
     payload = {"text": "合成客服回覆"}
-    started = dict(request, payload_hash=delivery._payload_hash(payload), occurred_at=NOW, received_at=NOW)
+    started = dict(request, payload_hash=REPLY_HASH, occurred_at=NOW, received_at=NOW)
     receipt = delivery.DeliveryReceipt("DELIVERED", "mock-1", "v1", NOW, NOW)
     recorded = dict(started, status="UNKNOWN")
     if stage == "Recorded":
@@ -467,7 +471,7 @@ def delivery_history(monkeypatch):
     def mismatched_start(**change):
         # 只用正式 writer 建立不可變的歷史紀錄，模擬舊資料各階段綁定不一致。
         claim = dict(reply_event_id=reply, attempt_id=first, correlation_id=correlation, retry_key="reply-1",
-                     occurred_at=NOW, received_at=NOW, payload_hash=delivery._payload_hash({"text": "合成客服回覆"}))
+                     occurred_at=NOW, received_at=NOW, payload_hash=REPLY_HASH)
         for kind, event_id, aggregate, key, body in (
             ("Started", ref(164)["id"], "CustomerReplyDispatch", first, claim | change),
             ("Recorded", first, "CustomerReplyDelivery", reply, dict(claim, status="FAILED")),

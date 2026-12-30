@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
-import hashlib
 import json
 from typing import Any
 from uuid import UUID, uuid4
@@ -18,6 +17,7 @@ from db.repository import outbox_inbox_repository
 from db.repository.full_v1 import store_transaction
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
 from services.conversations.identity_link import submit_or_deliver
+from services.conversations.inbound import receipt_payload_hash
 from services.conversations.ownership import check_ai_reply, database_now, locked_lease
 
 
@@ -30,11 +30,6 @@ class DeliveryReceipt:
     provider_version: str | None
     occurred_at: str
     received_at: str
-
-
-def _payload_hash(payload: Mapping[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
 def _require_reply_lease(conn: Any, binding: Mapping[str, Any]) -> None:
@@ -79,7 +74,7 @@ def _authorize_delivery(conn: Any, binding: Mapping[str, Any], tenant_id: str) -
 
 
 def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event_id: str,
-                      retry_key: str, correlation_id: str, payload: Mapping[str, Any]) -> DeliveryReceipt | None:
+                      retry_key: str, correlation_id: str, payload_hash: str) -> DeliveryReceipt | None:
     """Read an immutable prior attempt before any provider call.
 
     Reusing an attempt id is replay, not permission to call a provider again.
@@ -111,7 +106,7 @@ def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event
         prior = json.loads(prior)
     expected = {"reply_event_id": reply_event_id, "attempt_id": attempt_id,
                 "retry_key": retry_key, "correlation_id": correlation_id,
-                "payload_hash": _payload_hash(payload)}
+                "payload_hash": payload_hash}
     if (not isinstance(prior, dict)
             or any(prior.get(key) != value for key, value in expected.items())):
         raise ValueError("delivery attempt replay conflict")
@@ -225,7 +220,7 @@ def submit_customer_reply(
                        reply_event_id=reply_event_id, correlation_id=correlation_id)
     body = {"reply_event_id": reply_event_id, "attempt_id": attempt_id,
             "retry_key": retry_key, "correlation_id": correlation_id,
-            "payload_hash": _payload_hash(payload)}
+            "payload_hash": receipt_payload_hash(payload)}
 
     def lock(key: str) -> None:
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
@@ -234,7 +229,7 @@ def submit_customer_reply(
     # different reply. Commit the claim and release all locks before I/O.
     with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
         lock(attempt_key)
-        recorded = _recorded_attempt(conn, **identifiers, retry_key=retry_key, payload=payload)
+        recorded = _recorded_attempt(conn, tenant_id=tenant_id, **body)
         resolved = _reconciled_attempt(conn, **identifiers)
         if resolved is not None:
             if recorded is None:
@@ -276,7 +271,7 @@ def submit_customer_reply(
         resolved = _reconciled_attempt(conn, **identifiers)
         if resolved is not None:
             return resolved
-        current = _recorded_attempt(conn, **identifiers, retry_key=retry_key, payload=payload)
+        current = _recorded_attempt(conn, tenant_id=tenant_id, **body)
         if current is not None and current.status != "UNKNOWN":
             return current
         _append_reconciliation(conn, **identifiers, receipt=reconciled)
