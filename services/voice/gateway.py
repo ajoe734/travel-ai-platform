@@ -128,26 +128,29 @@ class TravelGateway:
         # Keep only the envelope metadata and outcome until the same event commits.
         key = event.tenant_id, event.voice_session_id
         envelope = replace(event, payload={})
-        if key in self._pending:
-            expected, result, retain = self._pending[key]
+        pending = self._pending.get(key)
+        if pending is not None:
+            expected, result, retain = pending
             if expected != envelope or media_event_payload_hash(event.payload) != event.payload_hash:
                 raise PermissionError("pending media projection requires exact replay")
-            consent = self.boundary.get_recording_state(**route.gateway())
-            self.store.record(route, event, result, retain=retain and consent.transcript_retention_allowed)
-            del self._pending[key]
-            return result
-        if event.kind == "tool_proposal":
-            if (not event.call_id or not event.response_id or not event.item_id
-                    or record.state is not SessionState.ACTIVE or record.control_owner is not ControlOwner.AI):
-                raise PermissionError("unbound tool call")
-            self.store.turn(route, event.item_id, event.connection_generation,
-                            event.payload.get("business_operation_key"), event.payload.get("tool_name"))
-        result = self.boundary.ingest_media_event(event)
-        if result["status"] in ("ok", "reused", "in_flight", "error_recorded"):
-            consent = self.boundary.get_recording_state(**route.gateway())
-            self._pending[key] = envelope, result, consent.transcript_retention_allowed
-            self.store.record(route, event, result, retain=consent.transcript_retention_allowed)
-            del self._pending[key]
+        else:
+            if event.kind == "tool_proposal":
+                if (not event.call_id or not event.response_id or not event.item_id
+                        or record.state is not SessionState.ACTIVE or record.control_owner is not ControlOwner.AI):
+                    raise PermissionError("unbound tool call")
+                self.store.turn(route, event.item_id, event.connection_generation,
+                                event.payload.get("business_operation_key"), event.payload.get("tool_name"))
+            result = self.boundary.ingest_media_event(event)
+            if result["status"] not in ("ok", "reused", "in_flight", "error_recorded"):
+                return result
+            retain = True
+        # 閘道已消耗事件鍵。查不到同意也保留原結果待補記，逐字稿保存權只可縮減。
+        self._pending[key] = envelope, result, False
+        consent = self.boundary.get_recording_state(**route.gateway())
+        retain = retain and consent.transcript_retention_allowed is True
+        self._pending[key] = envelope, result, retain
+        self.store.record(route, event, result, retain=retain)
+        del self._pending[key]
         return result
 
     def _execute(self, request):
