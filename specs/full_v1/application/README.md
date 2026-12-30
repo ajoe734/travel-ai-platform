@@ -470,6 +470,10 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
 `RECOVERY_REQUESTED` 和收據只代表受理。重播重驗權限並讀取目前結果。若受理後失去權限，
 原鍵不再派送，恢復授權後應重讀動作及版本。外部 I/O 後即使請求人已失去查閱權，仍由原服務留存結果。
 
+隔離旅程的 `create_dev_application` 未配置 `ThreadRuntime`，只開放合成商家的無參數清單。
+此路徑限定 `MOCK` 與 `journeys:offline`，讀取前後均核對據點、員工及角色，回傳前重驗登入。
+指定任務、查核和補送仍須具備受管工作授權。
+
 - 訂位及原路退款須有本入口的原操作、派送嘗試及相符的來源。查核只走
   `reconcile_booking` 或 `Aftercare.reconcile`。不把報價、未送件試算或新批准當成既有交易。
   未知退款保留原付款責任，收款方審核中的 `WAITING` 與 `UNKNOWN` 分列。
@@ -507,3 +511,33 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
 python3 -m pytest -q --disable-warnings --tb=short tests/full_v1/{application,ops,publication,delivery,booking,aftercare,execution,organization,workbench}
 python3 -m pytest -q --disable-warnings --tb=short tests/db/{full_v1_application,full_v1_recovery,full_v1_publication,full_v1_booking,full_v1_aftercare,full_v1_delivery,full_v1_organization,test_ops_repository.py}
 ```
+
+### PR #642 完整檢查退修
+
+前輪候選 `747dad923e2b14e13cf1c50ed08f5a565ca8841e` 經 Antigravity2 審查後，
+[完整檢查的 PostgreSQL 16 工作](https://github.com/ajoe734/travel-ai-platform/actions/runs/52830327662/job/163538126853)
+檢出合併版本 `370373cec9a0145f5e5577a48da329860e7dfa2b`，1,846 項通過、3 項失敗，退出 1。
+本卡 11 項中有 9 項在該版通過，涵蓋支援票、訂位、費用、通知重播及競爭、等鎖後撤權和排程刊登。
+另外兩項與既有隔離旅程的失敗分列如下。前輪結果僅供定位。
+
+| 觸發情境與前輪失敗 | 依據與修正 | 本機結果與待驗範圍 |
+| --- | --- | --- |
+| 驗收 5，`test_application_journey` 讀取預設頁面收到 403 | `Recovery.view` 要求受管工作授權，誤拒絕隔離旅程的據點清單。`9b61c979` 沿用 `require_store_session(development=True)` 限縮放行。`faa411f0` 補讀取途中撤權。 | 在獨立 Python 行程載入 `git show 747dad92:services/application/recovery.py`，以相同正式 WSGI 案例重現 `SCOPE_DENIED`，1 失敗、1 通過，退出 1。修後 2 通過，撤銷登入回 401 且無清單。整條旅程待實庫。 |
+| 驗收 3，`test_refund_keeps_original_payment_reserved_and_rechecks_source` 初次派送被 `check_traveler_binding` 拒絕 | 測試先前一律回傳空綁定。`a58be08f` 在 `test_managed_operations.py` 沿用 `_setup_two_refund_cases` 依原工作及 `REFUND` 取得綁定。等原派送結果未知後才撤去綁定。 | 退款相關 69 項通過。實庫仍須核對原鍵僅一次 `DISPATCH` 及一次 `RECONCILE`、來源暫停拒絕、`WAITING` 與原付款保留 1,800。 |
+| 驗收 3，`test_publication_read_uses_the_durable_action_and_original_account[False]` 提案被 `WorkbenchService` 拒絕 | 服務改版僅接受 `WEB` 或 `PARTNER`。`a58be08f` 為同一據點來源建立獨立 `WEB` 帳號、渠道授權及讀寫證據，核對回傳的原帳號。排程沿用 `OTA`。`faa411f0` 同步一般刊登的模擬資料。 | 刊登相關 31 項通過。記憶庫以 `_create_approved_publication_work` 及模擬連接器核對，`OTA` 觸發欄位錯誤，`WEB` 失聯後查回 `PENDING`，任務為 `WAITING`。實庫仍須核對兩種刊登各自的原帳號、批准分項及嘗試紀錄。 |
+
+下列四個本機命令在 `faa411f0` 均退出 0，依序通過 2、69、31、75 項，範圍有重疊。
+測試以合成登入、連線及外部供應商替身驗證應用行為。
+
+```bash
+python3 -m pytest -q --disable-warnings --tb=short tests/full_v1/application/test_recovery_operations.py -k 'offline_merchant or managed_support_http'
+python3 -m pytest -q --disable-warnings --tb=short tests/full_v1/application/{test_managed_refunds,test_refund_consume_isolation}.py tests/full_v1/application/test_recovery_operations.py -k 'refund or order_lookup'
+python3 -m pytest -q --disable-warnings --tb=short tests/full_v1/application/test_recovery_operations.py -k 'publication or workbench or schedule'
+python3 -m pytest -q --disable-warnings --tb=short tests/full_v1/application/test_recovery_operations.py
+```
+
+`a58be08f` 重跑前節第一組 1,914 項通過。第二組另加入
+`tests/db/full_v1_integration/test_application_journey.py`，61 項通過、848 項跳過，含本卡全部 11 項及隔離旅程。
+兩組均退出 0。本機未配置隔離庫。交審版本的兩組回歸、快速檢查及實際檢出版本見
+[PR #642](https://github.com/ajoe734/travel-ai-platform/pull/642) 與交審紀錄。
+原驗收 3、5 仍須經新候選獨審與同版完整檢查，母卡接回位置及外部驗收分工不變。
