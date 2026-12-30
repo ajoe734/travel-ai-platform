@@ -29,12 +29,11 @@ from scripts.full_v1_recovery import (
     SESSION_ID,
     SOURCE_MARKER,
     StepRecorder,
-    StartupError,
     TARGET_MARKER,
     configuration,
     find_pg_tool,
-    offline,
 )
+from scripts.run_full_v1 import StartupError
 from services.authorization import canonical_json
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -72,6 +71,20 @@ def _launch(env: dict[str, str], expected: int = 0) -> dict | str:
     return result.stderr
 
 
+def test_recovery_configuration_keeps_local_databases_and_roles_separate():
+    cfg = configuration({**BASE_ENV, "FV1_RECOVERY_PORT": "65535"})
+    for side in ("source", "target"):
+        admin, app = cfg[f"{side}_admin"], cfg[f"{side}_app"]
+        for account in (admin, app):
+            assert account["dbname"] == BASE_ENV[f"FV1_RECOVERY_{side.upper()}_DB"]
+            assert account["host"] == account["hostaddr"] == "127.0.0.1"
+            assert account["port"] == "65535"
+        assert admin["user"] == "postgres"
+        assert app["user"] == BASE_ENV["FV1_RECOVERY_SOURCE_DB"] + "_app"
+        assert admin["password"] == BASE_ENV["FV1_RECOVERY_ADMIN_PASSWORD"]
+        assert app["password"] == BASE_ENV["FV1_RECOVERY_APP_PASSWORD"]
+
+
 @pytest.mark.parametrize(
     "overrides,expected_reason",
     [
@@ -79,8 +92,10 @@ def _launch(env: dict[str, str], expected: int = 0) -> dict | str:
         ({"FV1_RECOVERY_ISOLATED_CONFIRMED": "no"}, "未確認隔離"),
         ({"FV1_RECOVERY_SOURCE_DB": ""}, "FV1_RECOVERY_SOURCE_DB"),
         ({"FV1_RECOVERY_SOURCE_DB": "postgres"}, "FV1_RECOVERY_SOURCE_DB"),
+        ({"FV1_RECOVERY_SOURCE_DB": "fv1_rec_dst_0123456789abcdef"}, "FV1_RECOVERY_SOURCE_DB"),
         ({"FV1_RECOVERY_TARGET_DB": ""}, "FV1_RECOVERY_TARGET_DB"),
         ({"FV1_RECOVERY_TARGET_DB": "postgres"}, "FV1_RECOVERY_TARGET_DB"),
+        ({"FV1_RECOVERY_TARGET_DB": "fv1_rec_src_fedcba9876543210"}, "FV1_RECOVERY_TARGET_DB"),
         (
             {
                 "FV1_RECOVERY_SOURCE_DB": "fv1_rec_src_0123456789abcdef",
@@ -94,6 +109,7 @@ def _launch(env: dict[str, str], expected: int = 0) -> dict | str:
         ),
         ({"FV1_RECOVERY_PORT": "5432 host=example.invalid"}, "FV1_RECOVERY_PORT"),
         ({"FV1_RECOVERY_PORT": "0"}, "FV1_RECOVERY_PORT"),
+        ({"FV1_RECOVERY_PORT": "65536"}, "FV1_RECOVERY_PORT"),
         ({"FV1_RECOVERY_APP_PASSWORD": ""}, "測試密碼"),
         ({"FV1_RECOVERY_ADMIN_PASSWORD": ""}, "測試密碼"),
         ({"FV1_RECOVERY_APP_PASSWORD": "admin-fixture-secret"}, "測試密碼"),
@@ -145,22 +161,27 @@ def test_cli_rejects_extra_args_and_unsafe_env():
 
 
 def test_offline_audit_hook_blocks_network():
+    # 由正式 main 安裝守衛。在資料庫邊界模擬稽核事件，不發送封包。
     probe = """
-import socket, sys
-from scripts.full_v1_recovery import offline, StartupError
-sys.addaudithook(offline)
-for call in (
-    lambda: socket.getaddrinfo("supplier.invalid", 443),
-    lambda: socket.socket().connect(("192.0.2.1", 443)),
-    lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("192.0.2.1", 443)),
-):
-    try:
-        call()
-    except StartupError:
-        continue
-    raise AssertionError("network allowed")
+import sys
+from scripts import full_v1_recovery as recovery
+from scripts.run_full_v1 import StartupError
+
+def check_guard(config):
+    for event in ("socket.getaddrinfo", "socket.connect", "socket.sendto"):
+        try:
+            sys.audit(event, None, ("127.0.0.1", 5432))
+        except StartupError:
+            continue
+        raise AssertionError(event)
+    return {"blocked": True}
+
+recovery.run_rehearsal = check_guard
+sys.exit(recovery.main())
 """
-    subprocess.run([sys.executable, "-c", probe], cwd=ROOT, check=True, timeout=10)
+    result = subprocess.run([sys.executable, "-S", "-c", probe], cwd=ROOT, env=BASE_ENV,
+                            capture_output=True, text=True, timeout=10, check=True)
+    assert not result.stderr and json.loads(result.stdout) == {"blocked": True}
 
 
 def test_failed_step_reports_remaining_skips_without_exception_payload(capsys):

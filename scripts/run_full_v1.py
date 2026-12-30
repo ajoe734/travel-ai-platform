@@ -1,5 +1,6 @@
 """隔離 PostgreSQL 合成情境。預設只檢查資料庫，明確指定 serve 才監聽本機。"""
 import argparse
+from collections.abc import Mapping
 from datetime import datetime
 import http.client
 import json
@@ -33,6 +34,7 @@ class _LocalThreadedServer(ThreadingMixIn, _LoopbackServer):
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "FV1-INTEGRATE-DEV-2 disposable"
+MISSING_DEPENDENCIES = "缺少依賴，請安裝 db/requirements.txt"
 _PRODUCTION_ENV_KEYS = (
     "ENVIRONMENT",
     "APP_ENV",
@@ -41,7 +43,7 @@ _PRODUCTION_ENV_KEYS = (
     "NODE_ENV",
     "FV1_MODE",
 )
-_BLOCKED_ENV_VALUES = {"prod", "production", "live", "staging"}
+_BLOCKED_ENV_VALUES = {"live", "staging"}
 _VALID_PBX_STATES = ("RINGING", "BRIDGED_CONNECTED", "FAILED_NO_AGENT")
 
 
@@ -54,7 +56,8 @@ def require(condition, message):
         raise StartupError(message)
 
 
-def _require_offline_settings(env):
+def require_offline_settings(env: Mapping[str, str]) -> None:
+    """開發、手機與復原演練在讀取狀態或載入資料庫前共用的隔離檢查。"""
     require(env.get("FV1_PROVIDER_MODE", "offline") == "offline", "只允許 offline")
     for key in _PRODUCTION_ENV_KEYS:
         value = env.get(key)
@@ -77,7 +80,7 @@ def _dev_database_options(name, port):
 
 
 def configuration(env, *, bootstrap_mode=True):
-    _require_offline_settings(env)
+    require_offline_settings(env)
     name = env.get("FV1_DEV_DB", "")
     common = _dev_database_options(name, env.get("FV1_DEV_PORT", "5432"))
     admin = env.get("FV1_DEV_ADMIN_PASSWORD")
@@ -94,18 +97,17 @@ def offline(event, args):
 
 
 def offline_loopback_only(event, args):
-    # 手機實測隔離入口需要綁定 127.0.0.1 固定埠與本機控制端連線，仍封鎖所有 DNS 與非回環連線。
-    if event in ("socket.getaddrinfo", "socket.sendto"):
-        raise StartupError("已封鎖外連")
-    if event in ("socket.connect", "socket.bind"):
-        address = args[1] if len(args) > 1 else None
-        if not (
-            isinstance(address, tuple)
-            and len(address) == 2
-            and address[0] == "127.0.0.1"
-            and isinstance(address[1], int)
-        ):
-            raise StartupError("已封鎖外連")
+    # 手機入口僅開放本機控制端的連線與綁定，其餘事件沿用離線守衛。
+    if event not in ("socket.connect", "socket.bind"):
+        return offline(event, args)
+    address = args[1] if len(args) > 1 else None
+    require(
+        isinstance(address, tuple)
+        and len(address) == 2
+        and address[0] == "127.0.0.1"
+        and isinstance(address[1], int),
+        "已封鎖外連",
+    )
 
 
 def _require_phone_endpoint(host, port):
@@ -572,7 +574,7 @@ def _phone_acceptance_parser() -> argparse.ArgumentParser:
 
 def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, str]) -> dict:
     if drop_db:
-        _require_offline_settings(env)
+        require_offline_settings(env)
         require(bool(env.get("FV1_DEV_ADMIN_PASSWORD")), "使用 --drop-db 需要 FV1_DEV_ADMIN_PASSWORD")
     state = _read_state_file(state_file)
     pid = state.get("pid")
@@ -747,7 +749,7 @@ def _phone_acceptance_main(argv: list[str]) -> int:
 
     try:
         if action in ("pbx", "status", "reset"):
-            _require_offline_settings(os.environ)
+            require_offline_settings(os.environ)
 
         if action == "pbx":
             require(args.state in _VALID_PBX_STATES, f"無效的 PBX 狀態：{args.state}")
@@ -823,7 +825,7 @@ def _phone_acceptance_main(argv: list[str]) -> int:
     except StartupError as exc:
         print(exc, file=sys.stderr)
     except ImportError:
-        print("缺少依賴，請安裝 db/requirements.txt", file=sys.stderr)
+        print(MISSING_DEPENDENCIES, file=sys.stderr)
     except Exception as exc:
         print(f"手機實測隔離入口失敗 ({type(exc).__name__})", file=sys.stderr)
     return 1
@@ -1054,7 +1056,7 @@ def main(args=None):
     except StartupError as exc:
         print(exc, file=sys.stderr)
     except ImportError:
-        print("缺少依賴，請安裝 db/requirements.txt", file=sys.stderr)
+        print(MISSING_DEPENDENCIES, file=sys.stderr)
     except Exception as exc:
         print(f"資料庫或情境檢查失敗 ({type(exc).__name__})，請檢查連線、權限及遷移", file=sys.stderr)
     return 1

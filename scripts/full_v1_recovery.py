@@ -25,6 +25,11 @@ from typing import Any
 from uuid import NAMESPACE_DNS, uuid4, uuid5
 
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.run_full_v1 import MISSING_DEPENDENCIES, StartupError, offline, require, require_offline_settings
+
 SOURCE_MARKER = "FV1-RECOVERY-DEV-2 disposable source"
 TARGET_MARKER = "FV1-RECOVERY-DEV-2 disposable target"
 SOURCE_DB_RE = re.compile(r"fv1_rec_src_[0-9a-f]{16}")
@@ -90,28 +95,14 @@ TENANT_SCOPED_TABLES = (
 )
 
 
-class StartupError(Exception):
-    pass
-
-
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise StartupError(message)
-
-
 def configuration(env: dict[str, str]) -> dict[str, dict[str, str]]:
-    require(env.get("FV1_PROVIDER_MODE", "offline") == "offline", "只允許 offline")
+    require_offline_settings(env)
     require(env.get("FV1_RECOVERY_ISOLATED_CONFIRMED") == "yes", "未確認隔離演練環境（需 FV1_RECOVERY_ISOLATED_CONFIRMED=yes）")
-    require(
-        not any(k.startswith("PG") or k.endswith("DATABASE_URL") for k in env),
-        "請移除 PG* 和共用 *DATABASE_URL 設定",
-    )
     source_db = env.get("FV1_RECOVERY_SOURCE_DB", "")
     target_db = env.get("FV1_RECOVERY_TARGET_DB", "")
     require(not (source_db and source_db == target_db), "備份來源與還原目標資料庫不可相同")
     require(bool(SOURCE_DB_RE.fullmatch(source_db)), "缺少或無效的 FV1_RECOVERY_SOURCE_DB")
     require(bool(TARGET_DB_RE.fullmatch(target_db)), "缺少或無效的 FV1_RECOVERY_TARGET_DB")
-    require(source_db != target_db, "備份來源與還原目標資料庫不可相同")
 
     port = env.get("FV1_RECOVERY_PORT", "5432")
     require(bool(PORT_RE.fullmatch(port)) and 0 < int(port) <= 65535, "FV1_RECOVERY_PORT 無效")
@@ -136,12 +127,6 @@ def configuration(env: dict[str, str]) -> dict[str, dict[str, str]]:
         "target_admin": dict(common, dbname=target_db, user="postgres", password=admin_pw),
         "target_app": dict(app, dbname=target_db),
     }
-
-
-def offline(event: str, args: Any) -> None:
-    # libpq 使用固定的 127.0.0.1 連線參數，Python 端不允許任何 DNS 或 socket 外連。
-    if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto"):
-        raise StartupError("已封鎖外連")
 
 
 def find_pg_tool(name: str) -> str:
@@ -2579,7 +2564,6 @@ def main() -> int:
     if len(sys.argv) != 1:
         print("不接受命令列參數，請參閱 docs/operations/full-v1-recovery.md", file=sys.stderr)
         return 2
-    sys.path.insert(0, str(ROOT))
     sys.addaudithook(offline)
     try:
         report = run_rehearsal(configuration(os.environ))
@@ -2588,7 +2572,7 @@ def main() -> int:
     except StartupError as exc:
         print(exc, file=sys.stderr)
     except ImportError:
-        print("缺少依賴，請安裝 db/requirements.txt", file=sys.stderr)
+        print(MISSING_DEPENDENCIES, file=sys.stderr)
     except Exception as exc:
         sqlstate = getattr(exc, "sqlstate", None)
         suffix = f" [SQLSTATE {sqlstate}]" if sqlstate else ""
