@@ -8,6 +8,7 @@ import pytest
 from services.conversations.identity_resolution import IdentityResolver, Message, Subject
 from services.conversations.ingress import ChannelAccount, NormalizedInbound, receive_verified_inbound
 from services.conversations.inbound import InboundReceipt, _canonical_hash, receive_inbound_message
+from tests.full_v1.delivery.test_verified_ingress import ObservableConnection, SharedAdapter, resolver
 
 
 def uid(value: int) -> str:
@@ -17,8 +18,11 @@ def uid(value: int) -> str:
 class _Adapter:
     """One synthetic TEXT/VOICE adapter; only the receiver decides ACK order."""
 
-    def __init__(self, *, channel: str, tenant_id: str, actor_id: str):
-        self.channel, self.tenant_id, self.actor_id = channel, tenant_id, actor_id
+    def __init__(self, *, channel: str, tenant_id: str, actor_id: str, connector_account_id=None,
+                 occurred_at="2026-12-21T09:00:00Z", received_at="2026-12-21T09:01:00Z"):
+        self.channel, self.tenant_id = channel, tenant_id
+        self.account = ChannelAccount(tenant_id, connector_account_id, "MOCK", f"ingress-{channel}", actor_id)
+        self.occurred_at, self.received_at = occurred_at, received_at
         self.acks: list[str] = []
 
     def verify_signature(self, raw_event):
@@ -33,11 +37,10 @@ class _Adapter:
                    "receipt": {"tenant_id": self.tenant_id, "channel": self.channel,
                                "subject_id": "subject", "source_event_id": "provider-event",
                                "conversation_id": uid(30), "case_id": None}}
-        return NormalizedInbound(message, payload, _canonical_hash(payload),
-                                 "2026-12-21T09:00:00Z", "2026-12-21T09:01:00Z")
+        return NormalizedInbound(message, payload, _canonical_hash(payload), self.occurred_at, self.received_at)
 
     def resolve_channel_account(self, _normalized):
-        return ChannelAccount(self.tenant_id, None, "MOCK", f"ingress-{self.channel}", self.actor_id)
+        return self.account
 
     def persist_inbound(self, conn, *, normalized, account, resolver, inbox_event_id):
         return receive_inbound_message(
@@ -60,13 +63,63 @@ def test_shared_receiver_rejects_untrusted_transport_before_adapter_persistence(
     assert adapter.acks == []
 
 
+@pytest.mark.parametrize(("changes", "error"), [
+    ({"tenant_id": "bad-id"}, "account tenant_id must be a UUID"),
+    ({"connector_account_id": "bad-id"}, "connector_account_id must be a UUID"),
+    ({"connector_account_id": " "}, "connector_account_id must be a UUID"),
+    ({"actor_id": "bad-id"}, "account actor_id must be a UUID"),
+    ({"inbox_event_id": "bad-id"}, "inbox_event_id must be a UUID"),
+    ({"inbox_event_id": " "}, "inbox_event_id must be a UUID"),
+    ({"occurred_at": None}, "occurred_at must be an RFC3339 timestamp"),
+    ({"occurred_at": " "}, "occurred_at must be an RFC3339 timestamp"),
+    ({"occurred_at": "bad-date"}, "occurred_at must be an RFC3339 timestamp"),
+    ({"occurred_at": "2026-12-21T09:00:00"}, "occurred_at must include a timezone"),
+    ({"received_at": ""}, "received_at must be an RFC3339 timestamp"),
+    ({"received_at": "2026-12-21T09:00:00"}, "received_at must include a timezone"),
+    ({"occurred_at": "2026-12-21T09:00:00.001Z", "received_at": "2026-12-21T17:00:00+08:00"},
+     "occurred_at cannot be after received_at"),
+])
+def test_invalid_inbound_rejected_before_persistence_or_ack(changes, error):
+    conn = ObservableConnection()
+    fields = dict(channel="TEXT", tenant_id=uid(1), actor_id=uid(2)) | changes
+    inbox_event_id = fields.pop("inbox_event_id", uid(3))
+    adapter = _Adapter(**fields)
+    with pytest.raises(ValueError) as raised:
+        receive_verified_inbound(conn, adapter=adapter, raw_event={"provider": "verified"},
+                                 resolver=resolver(), inbox_event_id=inbox_event_id)
+    assert str(raised.value) == error
+    assert not conn.calls and not conn.inbox and not adapter.acks
+
+
+@pytest.mark.parametrize("channel", ["TEXT", "VOICE"])
+def test_inbound_equivalent_instants_and_uuid_replay_ack_after_each_commit(channel):
+    conn = ObservableConnection()
+
+    class Adapter(_Adapter):
+        def acknowledge_provider(self, receipt):
+            assert conn.calls[-1] == "COMMIT"
+            super().acknowledge_provider(receipt)
+
+    adapter = Adapter(channel=channel, tenant_id=uid(1), actor_id=uid(2), connector_account_id=uid(15).upper(),
+                      occurred_at="2026-12-21T17:00:00+08:00", received_at="2026-12-21T09:00:00Z")
+
+    def receive(event_id):
+        return receive_verified_inbound(conn, adapter=adapter, raw_event={"provider": "verified"},
+                                        resolver=resolver(), inbox_event_id=event_id)
+
+    first = receive(uid(161).upper())
+    assert first.outcome == "CREATED"
+    assert receive(uid(161)) == InboundReceipt("DUPLICATE", first.inbox_event_id)
+    assert adapter.acks == ["CREATED", "DUPLICATE"]
+    assert len(conn.inbox) == 1 and conn.calls.count("UPDATE") == 1
+
+
 @pytest.mark.parametrize("change", [
     {}, {"content_ref": " "}, {"purpose": ""}, {"content_hash": "not-a-hash"},
     {"content_hash": "A" * 64}, {"retention": "BOGUS"},
 ])
 def test_shared_receiver_checks_media_even_when_capture_and_hash_agree(change):
     from dataclasses import replace
-    from tests.full_v1.delivery.test_verified_ingress import ObservableConnection, resolver, SharedAdapter
 
     class AudioAdapter(SharedAdapter):
         def normalize_event(self, verified):
