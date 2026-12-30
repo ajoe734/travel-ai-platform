@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 from services.conversations import delivery
+from services.conversations.inbound import receipt_payload_hash
 
 
 class _Result:
@@ -26,14 +27,17 @@ class _AttemptReader:
         return _Result(self.row)
 
 
-def _payload():
-    return {"text": "合成訊息"}
+def _claim(reply_event_id):
+    return {
+        "reply_event_id": reply_event_id, "attempt_id": "attempt", "retry_key": "retry-key",
+        "correlation_id": "correlation", "payload_hash": receipt_payload_hash({"text": "合成訊息"}),
+    }
 
 
 def _receipt_payload(*, reply_event_id="reply"):
     return {
         "reply_event_id": reply_event_id, "attempt_id": "attempt", "retry_key": "retry-key",
-        "correlation_id": "correlation", "payload_hash": delivery._payload_hash(_payload()),
+        "correlation_id": "correlation", "payload_hash": "631991e7989abc0770fa2360ebf2fae5f20d3b247d79aba802b9838de187f150",
         "status": "DELIVERED", "occurred_at": "2026-12-21T10:00:01Z",
         "received_at": "2026-12-21T10:00:02Z",
     }
@@ -41,11 +45,10 @@ def _receipt_payload(*, reply_event_id="reply"):
 
 def test_attempt_id_replay_conflict_is_decided_before_delivery_boundary():
     row = ("CustomerReplyDelivery", "other-reply", "Conversation.DeliveryAttemptRecorded",
-           _receipt_payload(reply_event_id="other-reply"))
+           _receipt_payload(reply_event_id="other-reply"), "other-reply", "correlation")
     with pytest.raises(ValueError, match="delivery attempt replay conflict"):
         delivery._recorded_attempt(
-            _AttemptReader(row), tenant_id="tenant", attempt_id="attempt", reply_event_id="reply",
-            retry_key="retry-key", correlation_id="correlation", payload=_payload(),
+            _AttemptReader(row), tenant_id="tenant", claim=_claim("reply"),
         )
 
 
@@ -69,9 +72,25 @@ def test_psycopg_uuid_aggregate_matches_json_reply_id():
 
     reply = uuid4()
     row = ("CustomerReplyDelivery", reply, "Conversation.DeliveryAttemptRecorded",
-           _receipt_payload(reply_event_id=str(reply)))
+           _receipt_payload(reply_event_id=str(reply)), reply, "correlation")
     receipt = delivery._recorded_attempt(
-        _AttemptReader(row), tenant_id="tenant", attempt_id="attempt", reply_event_id=str(reply),
-        retry_key="retry-key", correlation_id="correlation", payload=_payload(),
+        _AttemptReader(row), tenant_id="tenant", claim=_claim(str(reply)),
     )
     assert receipt.status == "DELIVERED"
+
+
+@pytest.mark.parametrize(("bad", "error"), [
+    (float("nan"), ValueError), (float("-inf"), ValueError), ({"unsupported"}, TypeError), (object(), TypeError),
+])
+def test_invalid_delivery_payload_preserves_json_exception_before_transaction(monkeypatch, bad, error):
+    from tests.full_v1.authorization.test_identity_link import NOW, binding, ref
+
+    monkeypatch.setattr(delivery, "store_transaction", lambda *_a, **_kw: pytest.fail("opened transaction"))
+    with pytest.raises(error) as raised:
+        delivery.submit_customer_reply(
+            object(), binding=binding(), reply_event_id=ref(20)["id"], attempt_id=ref(21)["id"],
+            correlation_id=ref(22)["id"], retry_key="original", occurred_at=NOW,
+            payload={"nested": [bad]}, submit=lambda: pytest.fail("dispatched"),
+            reconcile_unknown=lambda: pytest.fail("looked up"),
+        )
+    assert "raw_payload" not in str(raised.value)

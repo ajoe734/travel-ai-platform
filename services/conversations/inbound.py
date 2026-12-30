@@ -7,7 +7,7 @@ does not turn message text into identity proof, ownership, or tool authority.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
@@ -36,16 +36,20 @@ _ENVIRONMENTS = frozenset({"PRODUCTION", "SANDBOX", "MOCK"})
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def receipt_payload_hash(payload: Mapping[str, Any]) -> str:
+    """收件與投遞沿用歷史 UTF-8 JSON 位元組，無批准摘要前綴。"""
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _canonical_hash(payload: dict[str, Any]) -> str:
-    """Hash the precise durable capture, rather than a parsed message field."""
+    """維持收件入口及現有 adapter 的錯誤契約。"""
     try:
-        encoded = json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
+        return receipt_payload_hash(payload)
     except (TypeError, ValueError) as exc:
         raise ValueError("raw_payload must be canonical JSON data") from exc
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _validate_receipt(

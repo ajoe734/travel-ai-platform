@@ -10,7 +10,7 @@ import pytest
 
 from db.repository import outbox_inbox_repository
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Message, Subject, VerifiedLink
-from services.conversations.inbound import _canonical_hash, receive_inbound_message
+from services.conversations.inbound import _canonical_hash, receipt_payload_hash, receive_inbound_message
 
 
 SUBJECT = Subject("tenant", "web-account", "web-user")
@@ -95,3 +95,51 @@ def test_quarantined_replay_is_conflict_not_duplicate(monkeypatch):
     quarantined = outbox_inbox_repository.InboxOutcome("duplicate", {"id": "inbox-1", "processing_status": "QUARANTINED"})
     result = _receive(monkeypatch, result=quarantined)
     assert result.outcome == "CONFLICT" and result.continuation is None
+
+
+@pytest.mark.parametrize("digest", [_canonical_hash, receipt_payload_hash])
+def test_receipt_bytes_are_compatible_with_pre_unification_hashes(digest):
+    # 4c1123bc 的兩份原始計算均產生下列固定值。排序僅適用於物件鍵。
+    text = "中文\n換行\t\x01"
+    original = "2904d345eb497b3920ebc43caa1afba7ea9db19fad32d861c112a75b8223a7bb"
+    assert digest({"text": text, "nested": {"b": [1, 2], "a": True}}) == original
+    assert digest({"nested": {"a": True, "b": [1, 2]}, "text": text}) == original
+    assert digest({"nested": {"a": True, "b": [2, 1]}, "text": text}) == (
+        "8b6d17e9bc6145bd013c1d89c453bf01896faefe09d663f21620e03a95c7cf65"
+    )
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), {"unsupported"}, object()])
+def test_invalid_capture_rejected_before_inbox_write(bad):
+    with pytest.raises(ValueError, match="raw_payload must be canonical JSON data"):
+        receive_inbound_message(
+            object(), resolver=_resolver(), message=MESSAGE, inbox_event_id="inbox-1",
+            connector_account_id=None, environment="MOCK", producer="web", raw_hash="0" * 64,
+            raw_payload=_payload(source={"nested": [bad]}), processed_at="2026-12-20T00:00:00Z",
+        )
+
+
+@pytest.mark.parametrize(("channel", "historical_hash"), [
+    ("TEXT", "4ac53e95f8f452e0bca80ce8a760ac0f4ea15e5bafe08876ea328e309e4fa623"),
+    ("VOICE", "59f7cfe9df148888d06e761316a32fcca7c8a8ad8e6d06fc70df92a04f9072e3"),
+])
+def test_verified_ingress_replays_fixed_capture_and_quarantines_changed_array(channel, historical_hash):
+    from services.conversations.ingress import receive_verified_inbound
+    from tests.full_v1.delivery.test_verified_ingress import ObservableConnection, SharedAdapter, resolver, uid
+
+    conn = ObservableConnection()
+
+    def receive(index, body):
+        adapter = SharedAdapter(channel=channel, source_body=body)
+        result = receive_verified_inbound(conn, adapter=adapter, raw_event={"untrusted": True},
+                                          resolver=resolver(), inbox_event_id=uid(index))
+        assert adapter.calls[-1] == ("persist" if result.outcome == "CONFLICT" else f"ack:{result.outcome}")
+        return result
+
+    text = "中文\n換行\t\x01"
+    assert receive(61, {"text": text, "nested": {"b": [1, 2], "a": True}}).outcome == "CREATED"
+    assert next(iter(conn.inbox.values()))[6] == historical_hash
+    duplicate = receive(62, {"nested": {"a": True, "b": [1, 2]}, "text": text})
+    assert duplicate.outcome == "DUPLICATE" and duplicate.inbox_event_id == uid(61)
+    assert receive(63, {"nested": {"a": True, "b": [2, 1]}, "text": text}).outcome == "CONFLICT"
+    assert len(conn.inbox) == 1 and conn.calls.count("QUARANTINE") == 1
