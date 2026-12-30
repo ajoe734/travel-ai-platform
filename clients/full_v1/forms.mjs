@@ -137,11 +137,21 @@ export const ONBOARDING_ACTIONS = [
   'POLICY', 'WITHDRAW', 'ENABLE', 'PAUSE', 'CONFIRM_VERTICAL', 'SYNC_VERTICAL',
 ];
 
+export const ONBOARDING_NON_TEXT_FIELDS = new Set([
+  'seller', 'fulfiller', 'collector', 'issuer', 'notifier',
+  'breakfast', 'transfer', 'meeting', 'description',
+  'faq', 'collection', 'fulfillment', 'notification',
+  'booking', 'payment', 'refund', 'quote', 'room_availability',
+  'issuance', 'redemption', 'dispatch', 'supplier_confirmation',
+  'price', 'availability', 'inventory', 'order_status', 'table_availability',
+]);
+
 export const storeChange = group => ['settings', 'connection', 'rules'].includes(group);
 
 export function storeChangeAllowed(group, data, action, body) {
   if (group === 'onboarding') {
-    return action === 'onboard' && data.revision === body.expected_revision &&
+    return action === 'onboard' && Number.isSafeInteger(data?.revision) &&
+      data.revision === body.expected_revision &&
       (data.channel === undefined || data.channel === body.channel);
   }
   if (group === 'rules') {
@@ -266,5 +276,8 @@ export function validate(group, action, body) {
     check(Object.keys(body).every(k => ['action', 'channel', 'expected_revision', 'args'].includes(k)), 'INVALID_REQUEST');
     check(body.channel !== '*', 'channel');
     check(ONBOARDING_ACTIONS.includes(body.action), 'action');
+    if (body.action === 'CONFIRM') {
+      check(text(body.args?.field) && !ONBOARDING_NON_TEXT_FIELDS.has(body.args.field), 'INVALID_REQUEST');
+    }
   }
 }

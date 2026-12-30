@@ -615,6 +615,16 @@ def test_merchant_onboarding(merchant, monkeypatch, mode):
         st, err, _ = call(target, "POST", "/v1/onboarding/commands", token="merchant",
                           body=dict(action="ADVANCE", channel="DIRECT", expected_revision=0, args={}))
         assert (st, err["code"]) == (400, "INVALID_REQUEST")
+        # 驗證純自訂業態省略 work 時，後端併入草案欄位與補問；未組裝題庫前單獨測試。
+        st, created, _ = call(target, "POST", "/v1/onboarding/commands", token="merchant",
+                              body=dict(action="START", channel="WEB", expected_revision=0,
+                                        args=dict(services=["dive"], description="潛水裝備與桌位")))
+        assert st == 200 and created["revision"] == 1
+        st, web_view, _ = call(target, "GET", "/v1/onboarding?channel=WEB", token="merchant")
+        assert st == 200
+        assert {"equipment", "table_availability"} <= set(web_view["work"])
+        q_fields = {q["field"] for q in web_view["questions_to_ask"]}
+        assert {"equipment", "table_availability"} <= q_fields
     elif mode == "sync":
         assert changes == ["START", "START", "CONFIRM_VERTICAL", "SYNC_VERTICAL"]
         assert [row[4] for row in db.revisions] == changes

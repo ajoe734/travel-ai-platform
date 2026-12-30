@@ -1553,6 +1553,10 @@ test('導入入口拒絕假注入，已移除的舊動作、萬用渠道與無�
     { action: 'REFRESH_QUESTIONS', channel: 'DIRECT', expected_revision: 1, args: {} },
     { action: 'CONFIRM_VERTICAL', channel: '*', expected_revision: 1, args: {} },
     { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 1, args: {}, extra: 1 },
+    ...['seller', 'fulfiller', 'collector', 'issuer', 'notifier', 'collection', 'fulfillment',
+      'breakfast', 'transfer', 'meeting', 'description', 'table_availability'].map(field => ({
+      action: 'CONFIRM', channel: 'DIRECT', expected_revision: 1, args: { field, answer_ref: '任意文字' },
+    })),
   ]) {
     assert.throws(() => validate('onboarding', 'onboard', bad));
   }

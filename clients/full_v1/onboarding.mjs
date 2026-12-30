@@ -1,17 +1,52 @@
 // 原工作台的導入內容。畫面依目前據點、渠道和版本組裝命令，資料與批准仍由服務端核對。
-import { check, instant, object, reviewable, text } from './forms.mjs';
+import { ONBOARDING_NON_TEXT_FIELDS, check, instant, object, reviewable, text } from './forms.mjs';
 
 const CHANNEL = { DIRECT: '直營', LINE: 'LINE', WEB: '網站', EMAIL: '電子郵件', VOICE: '語音', OTA: '訂房平台' };
 const STEP = { SCOPE: '工作範圍', SOURCES: '來源', DIFFERENCES: '理解差異', POLICY: '授權', REHEARSAL: '演練' };
 const SERVICE = { lodging: '住宿', agency: '旅行社', transport: '交通', experience: '活動體驗', ticket: '票券' };
 const WORK = { faq: '一般詢問', policy: '服務規範', booking: '訂位', payment: '付款', refund: '退款',
   notification: '通知', data_use: '資料用途', escalation: '轉人工', quiet_hours: '靜默時段' };
+const BUILTIN_WORK = {
+  lodging: ['room_availability', 'check_in', 'housekeeping', 'ota_sync', 'transfer'],
+  agency: ['quote', 'collection', 'fulfillment', 'supplier_confirmation', 'deadline', 'partial_confirmation'],
+  transport: ['dispatch', 'pickup', 'flight_change', 'supplier_confirmation'],
+  experience: ['session', 'meeting', 'equipment', 'minimum_group', 'reschedule', 'weather'],
+  ticket: ['issuance', 'redemption', 'collection', 'cancellation', 'resend', 'validity'],
+};
 const MODEL = { ROOM_NIGHT: '房晚', MULTI_ROOM_NIGHT: '多房晚', TIMESLOT: '活動場次', TIMESLOT_SHARED: '共用場次',
   DEPARTURE_SEAT_OR_VEHICLE: '班次座位或車輛', TICKET_RESERVATION: '票券預留', SUPPLIER_CONFIRMATION: '供應商確認' };
 const ROLE = { seller: '銷售', fulfiller: '履約', collector: '收款', issuer: '出票', notifier: '通知' };
 const SUBJECT = { ...ROLE, breakfast: '早餐', transfer: '接駁', meeting: '集合', description: '服務說明' };
-const FIELD = { ...WORK, ...SUBJECT, collection: '收款', fulfillment: '履約', equipment: '裝備', certification: '證照',
-  instructor: '教練', check_in: '入住', room_availability: '可售房晚', table_availability: '桌位', safety_briefing: '安全須知' };
+const FIELD = {
+  ...WORK, ...SUBJECT,
+  analytics: '營運分析', channel: '文字渠道', phone: '電話語音',
+  room_availability: '可售房晚', check_in: '入住', housekeeping: '房務', ota_sync: '訂房平台同步',
+  quote: '報價', collection: '收款', fulfillment: '履約', supplier_confirmation: '供應商確認',
+  deadline: '截止期限', partial_confirmation: '部分確認',
+  dispatch: '派車調度', pickup: '接送地點', flight_change: '航班異動',
+  session: '場次', equipment: '裝備', minimum_group: '成團人數', reschedule: '改期', weather: '天候規則',
+  issuance: '出票', redemption: '核銷', cancellation: '取消規則', resend: '補發憑證', validity: '有效期限',
+  certification: '證照', instructor: '教練', allergens: '過敏原', private_room: '包廂規則',
+  deposit: '押金', safety_briefing: '安全須知', table_availability: '桌位', business_hours: '營業時間',
+};
+const DESCRIPTION_CUES = [
+  [['裝備', '器材', 'equipment', 'gear'], 'equipment'],
+  [['教練', '講師', '導覽', 'instructor', 'guide'], 'instructor'],
+  [['證照', '執照', '資格', 'certification', 'license'], 'certification'],
+  [['過敏原', '過敏', '飲食禁忌', 'allergen'], 'allergens'],
+  [['包廂', 'private room', 'private_room'], 'private_room'],
+  [['場次', '預約時段', 'session', 'timeslot'], 'session'],
+  [['押金', '保證金', 'deposit'], 'deposit'],
+  [['安全須知', '安全說明', 'safety'], 'safety_briefing'],
+  [['桌位', '候位', 'table'], 'table_availability'],
+  [['營業時間', '開放時間', 'business hours', 'hours'], 'business_hours'],
+];
+const descriptionCues = text => {
+  const lowered = String(text ?? '').toLowerCase();
+  return lowered.trim()
+    ? DESCRIPTION_CUES.filter(([kws]) => kws.some(kw => lowered.includes(kw))).map(([, key]) => key)
+    : [];
+};
 const READ = { READ: '已讀取', READING: '讀取中', READ_FAILED: '讀取失敗', PARTIAL: '部分已讀取',
   MISSING_AUTHORIZATION: '缺少授權' };
 const OPERATION = { READY: '演練就緒', BLOCKED: '尚有缺項', ACTIVE_SIMULATION: '模擬已啟用', PAUSED: '暫停演練' };
@@ -28,6 +63,10 @@ const NEXT = {
 const valueOf = (labels, key) => Object.hasOwn(labels, key) ? labels[key] : key;
 const rows = source => Object.entries(source ?? {});
 const distinct = list => Array.isArray(list) && list.every(text) && new Set(list).size === list.length;
+const VERTICAL_WORK_SERVICES = {};
+for (const [svc, keys] of rows(BUILTIN_WORK)) {
+  for (const key of keys) (VERTICAL_WORK_SERVICES[key] ??= []).push(svc);
+}
 
 export function onboardingView(context, data, channel, writable) {
   const { revision, scope } = data;
@@ -74,12 +113,16 @@ const select = (id, label, options) => `<label for="${id}">${label}</label><sele
 
 function startForm() {
   const boxes = (name, labels) => rows(labels).map(([key, label]) => tick(name + key, label)).join('');
+  const verticalBoxes = rows(VERTICAL_WORK_SERVICES).map(([key, svcs]) =>
+    tick('work-' + key, `${valueOf(FIELD, key)}（${svcs.map(s => SERVICE[s]).join('／')}）`)).join('');
   return `<section class="card"><h3>開始導入</h3>
     <fieldset><legend>提供哪些服務？可複選</legend>${boxes('service-', SERVICE)}
       <label for="custom-service">其他業態名稱</label><input id="custom-service" maxlength="80">
       <label for="service-description">其他業態的服務說明</label><textarea id="service-description" maxlength="2000"></textarea>
       <p>其他業態會先建立待核對的草稿。請勿填寫個人資料或帳號密碼。</p></fieldset>
     <fieldset><legend>需要哪些協助？可複選</legend>${boxes('work-', WORK)}</fieldset>
+    <fieldset><legend>各業態專屬工作（依上方已選服務勾選）</legend>${verticalBoxes}
+      <p class="muted">填寫其他業態說明時，說明提及的專屬項目會一併納入工作與補問；未勾選工作時由系統依共通項目與草案建立。</p></fieldset>
     ${submit('START', '儲存工作範圍')}</section>`;
 }
 
@@ -118,15 +161,10 @@ function sourceCards(data, edit, { esc, deadline }) {
     <p>正式價格、即時可售、訂單、付款及退款均須查核指定系統，文字說明與導入演練不得取代正式授權或交易權威。</p></section>`;
 }
 
-const NEVER_TEXT_SETTING = new Set([
-  'faq', 'collection', 'fulfillment', 'notification', 'transfer', 'meeting',
-  'booking', 'payment', 'refund', 'quote', 'room_availability',
-  'issuance', 'redemption', 'dispatch', 'supplier_confirmation',
-  'price', 'availability', 'inventory', 'order_status',
-]);
-
 function settings(data) {
-  return data.work.filter(key => !NEVER_TEXT_SETTING.has(key)
+  const liveInVerticals = new Set(Object.values(data.verticals ?? {}).flatMap(v => v.live_fields ?? []));
+  return data.work.filter(key => !ONBOARDING_NON_TEXT_FIELDS.has(key)
+    && !liveInVerticals.has(key)
     && !Object.values(data.operations).some(o => o.field === key)
     && !data.work_basis?.[key]?.some(b => b.category === 'live'));
 }
@@ -245,17 +283,38 @@ export function onboardingChange(state, item, field) {
   const invalid = { error: '條件或版本已變更，請重新查核。' };
   const args = {};
   if (action === 'START' && data.state === 'EMPTY') {
-    args.services = Object.keys(SERVICE).filter(k => yes('service-' + k));
-    args.work = Object.keys(WORK).filter(k => yes('work-' + k));
+    const builtins = Object.keys(SERVICE).filter(k => yes('service-' + k));
+    args.services = [...builtins];
+    const commonSelected = Object.keys(WORK).filter(k => yes('work-' + k));
+    const verticalSelected = Object.keys(VERTICAL_WORK_SERVICES).filter(k => yes('work-' + k));
     const custom = value('custom-service');
-    if (custom || value('service-description')) {
-      args.description = value('service-description');
+    const description = value('service-description');
+    let drafted = [];
+    if (custom || description) {
+      args.description = description;
       if (!custom || !args.description || custom === '*' || Object.hasOwn(SERVICE, custom)) {
         return { error: '請填寫其他業態的名稱及說明，或選擇既有服務。' };
       }
       args.services.push(custom);
+      drafted = descriptionCues(args.description);
     }
-    if (!args.services.length || !args.work.length) return { error: '請至少選擇一種服務和一項工作。' };
+    if (!args.services.length) return { error: '請至少選擇一種服務和一項工作。' };
+    const allowedVertical = new Set([
+      ...builtins.flatMap(svc => BUILTIN_WORK[svc] ?? []),
+      ...drafted,
+    ]);
+    const disallowed = verticalSelected.filter(k => !allowedVertical.has(k));
+    if (disallowed.length) {
+      return { error: `以下工作不適用於目前勾選的服務：${disallowed.map(k => valueOf(FIELD, k)).join('、')}。` };
+    }
+    const chosen = [...new Set([...commonSelected, ...verticalSelected, ...drafted])];
+    if (chosen.length) {
+      if (!custom || commonSelected.length || verticalSelected.length) {
+        args.work = chosen;
+      }
+    } else if (!custom) {
+      return { error: '請至少選擇一種服務和一項工作。' };
+    }
   } else if (!data.revision) return invalid;
   else if (action === 'CONFIRM_VERTICAL' || action === 'SYNC_VERTICAL') {
     const row = rows(data.verticals)[index]?.[1];
@@ -284,7 +343,7 @@ export function onboardingChange(state, item, field) {
     if (!text(args.account) || !row[1].includes(args.account)) return { error: '請先選擇負責系統。' };
   } else if (action === 'CONFIRM') {
     args.field = settings(data)[index];
-    if (!args.field) return invalid;
+    if (!args.field || ONBOARDING_NON_TEXT_FIELDS.has(args.field)) return invalid;
     args.answer_ref = value('setting-' + index);
     if (!args.answer_ref) return { error: '請填寫店內設定的依據編號。' };
   } else if (action === 'REHEARSE' && data.milestone === 'REHEARSAL') {

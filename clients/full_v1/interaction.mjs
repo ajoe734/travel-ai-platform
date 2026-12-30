@@ -640,13 +640,24 @@ export class Interaction {
           this.#state.canRetry = view.actions.includes(pending.action) && canMarkNotification(view.data, pending.action, pending.body);
         }
         if (storeChange(route.group, pending.action) || (route.group === 'onboarding' && pending.action === 'onboard')) {
-          if ((route.group === 'rules' && ['preview', 'save'].includes(pending.action)) ||
-              !storeChangeAllowed(route.group, view.data, pending.action, pending.body)) {
-            this.#pending.delete(resource);
-            this.#state.previousChange = true;
-            return;
+          if (route.group === 'onboarding') {
+            if (view.phase !== 'UNAVAILABLE' && Number.isSafeInteger(view.data?.revision) &&
+                !storeChangeAllowed(route.group, view.data, pending.action, pending.body)) {
+              this.#pending.delete(resource);
+              this.#state.previousChange = true;
+              return;
+            }
+            this.#state.canRetry = view.phase !== 'UNAVAILABLE' && view.actions.includes(pending.action) &&
+              storeChangeAllowed(route.group, view.data, pending.action, pending.body);
+          } else {
+            if ((route.group === 'rules' && ['preview', 'save'].includes(pending.action)) ||
+                !storeChangeAllowed(route.group, view.data, pending.action, pending.body)) {
+              this.#pending.delete(resource);
+              this.#state.previousChange = true;
+              return;
+            }
+            this.#state.canRetry = view.actions.includes(pending.action);
           }
-          this.#state.canRetry = view.actions.includes(pending.action);
         }
         // 補件已齊或同一工作已有決定時，下一步是由商家主動核對，不能重送原補件或建立第二份決定。
         if (route.group === 'work' && view.data?.work_type === 'SERVICE_REVISION' &&

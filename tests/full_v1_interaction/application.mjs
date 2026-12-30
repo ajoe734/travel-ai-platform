@@ -1041,14 +1041,34 @@ async function exerciseOnboarding({ mode }) {
     return;
   }
   check('service-lodging');
+  check('service-agency');
   x.input('custom-service', 'dive');
-  x.input('service-description', '潛水安全與裝備、證照');
+  x.input('service-description', '潛水安全須知與裝備、證照、桌位');
   check('work-faq');
   check('work-booking');
   check('work-policy');
+  check('work-room_availability');
+  check('work-quote');
+  check('work-collection');
+  check('work-fulfillment');
   await change('START', 'DIRECT', 1);
-  assert.ok(html().includes('業態草稿') && html().includes('裝備') && html().includes('證照'));
+  for (const key of ['room_availability', 'quote', 'collection', 'fulfillment',
+    'equipment', 'certification', 'safety_briefing', 'table_availability']) {
+    assert.ok(ui.state.data.work.includes(key), `work missing ${key}`);
+  }
+  const qByField = new Map(ui.state.data.questions_to_ask.map(q => [q.field, q.reason]));
+  assert.equal(qByField.get('room_availability'), 'MISSING_LIVE_SOURCE');
+  assert.equal(qByField.get('quote'), 'MISSING_LIVE_SOURCE');
+  assert.equal(qByField.get('equipment'), 'MISSING');
+  assert.equal(qByField.get('certification'), 'MISSING');
+  assert.equal(qByField.get('table_availability'), 'MISSING_LIVE_SOURCE');
+  assert.ok(html().includes('業態草稿') && html().includes('可售房晚') && html().includes('報價') &&
+    html().includes('裝備') && html().includes('證照') && html().includes('桌位'));
   assert.match(html(), /尚未組裝受管來源與題庫/);
+  assert.match(html(), /<summary>服務規範 ·/);
+  for (const label of ['可售房晚 ·', '報價 ·', '收款 ·', '履約 ·', '桌位 ·', '訂位 ·']) {
+    assert.ok(!html().includes(`<summary>${label}`), `unexpected text setting: ${label}`);
+  }
   x.input('capacity-0', 'TIMESLOT');
   check('vertical-ok-0');
   await change('CONFIRM_VERTICAL-0', 'DIRECT', 2);

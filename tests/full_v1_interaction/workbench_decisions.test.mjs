@@ -4274,3 +4274,133 @@ test('模擬政策、啟用與暫停只操作就緒的隔離帳號，正式環�
   await d.m.handle('onboard', 'ENABLE-0');
   assert.equal(onboardingPosts(d).length, 4);
 });
+
+test('導入表單提供五種內建業態專屬項並併入自訂說明欄位，拒絕不適用工作', async () => {
+  const empty = { revision: 0, milestone: 'SCOPE', state: 'EMPTY' };
+  const d = await openOnboarding(empty);
+  const html = d.html();
+  for (const id of [
+    'work-room_availability', 'work-check_in', 'work-housekeeping', 'work-ota_sync', 'work-transfer',
+    'work-quote', 'work-collection', 'work-fulfillment', 'work-supplier_confirmation',
+    'work-deadline', 'work-partial_confirmation',
+    'work-dispatch', 'work-pickup', 'work-flight_change',
+    'work-session', 'work-meeting', 'work-equipment', 'work-minimum_group', 'work-reschedule', 'work-weather',
+    'work-issuance', 'work-redemption', 'work-cancellation', 'work-resend', 'work-validity',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), id);
+  }
+  assert.equal(html.match(/id="work-collection"/g).length, 1);
+  assert.equal(html.match(/id="work-supplier_confirmation"/g).length, 1);
+  // 勾選住宿卻勾旅行社專屬報價 → 本地阻擋且不送 POST。
+  d.e('service-lodging').checked = true;
+  d.e('work-quote').checked = true;
+  await d.click('onboard', 'START');
+  assert.equal(onboardingPosts(d).length, 0);
+  assert.match(d.e('store-error').textContent, /不適用於目前勾選的服務.*報價/);
+  // 住宿＋旅行社＋自訂潛水（說明含裝備、證照、安全須知、桌位）→ args.work 同時含內建專屬項與草案欄位。
+  d.e('service-agency').checked = true;
+  d.e('work-faq').checked = true;
+  d.e('work-booking').checked = true;
+  d.e('work-policy').checked = true;
+  d.e('work-room_availability').checked = true;
+  d.e('work-collection').checked = true;
+  d.e('work-fulfillment').checked = true;
+  d.input('custom-service', 'dive');
+  d.input('service-description', '潛水安全須知與裝備、證照、桌位');
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { ...onboardingFixture(), revision: 1 }));
+  await d.click('onboard', 'START');
+  assert.equal(onboardingPosts(d).length, 1);
+  const startBody = JSON.parse(onboardingPosts(d)[0].body);
+  assert.deepEqual(startBody.args.services, ['lodging', 'agency', 'dive']);
+  for (const key of ['faq', 'booking', 'policy', 'room_availability', 'quote', 'collection',
+    'fulfillment', 'equipment', 'certification', 'safety_briefing', 'table_availability']) {
+    assert.ok(startBody.args.work.includes(key), key);
+  }
+  // 純自訂業態未勾任何工作時，省略 args.work 交由後端以共通項與草案合併。
+  const customOnly = await openOnboarding(empty);
+  customOnly.input('custom-service', 'dive');
+  customOnly.input('service-description', '潛水裝備與證照');
+  customOnly.srv.addRoute(onboardingPath, () => saveOnboarding(customOnly, { ...onboardingFixture(), revision: 1 }));
+  await customOnly.click('onboard', 'START');
+  const omitted = JSON.parse(onboardingPosts(customOnly)[0].body);
+  assert.deepEqual(omitted.args.services, ['dive']);
+  assert.equal('work' in omitted.args, false);
+});
+
+test('責任與對客條件欄位不得以文字依據確認，畫面與表單皆拒收', async () => {
+  const nonText = ['seller', 'fulfiller', 'collector', 'issuer', 'notifier',
+    'breakfast', 'transfer', 'meeting', 'description',
+    'collection', 'fulfillment', 'table_availability', 'room_availability'];
+  const mixed = await openOnboarding({ ...onboardingFixture(), work: ['faq', ...nonText, 'policy'] });
+  assert.equal(mixed.html().match(/data-item="CONFIRM-\d+"/g)?.length, 1);
+  assert.match(mixed.html(), /<summary>服務規範 ·/);
+  for (const forbidden of ['銷售 ·', '履約 ·', '收款 ·', '出票 ·', '通知 ·', '早餐 ·', '接駁 ·', '集合 ·', '服務說明 ·', '桌位 ·', '可售房晚 ·']) {
+    assert.ok(!mixed.html().includes(forbidden), forbidden);
+  }
+  // 只有責任欄位時完全不畫 CONFIRM，且直接呼叫 onboardingChange／handle 也拒收。
+  const onlyRoles = await openOnboarding({ ...onboardingFixture(), work: ['faq', 'seller', 'fulfiller', 'collector', 'issuer', 'notifier'] });
+  assert.doesNotMatch(onlyRoles.html(), /data-item="CONFIRM-|id="setting-/);
+  await onlyRoles.m.handle('onboard', 'CONFIRM-0');
+  assert.equal(onboardingPosts(onlyRoles).length, 0);
+});
+
+test('結果未明的導入操作遇重讀 422 保留原鍵，恢復同版後可用原鍵重試；換版才解除', async () => {
+  const d = await openOnboarding(onboardingFixture());
+  d.srv.addRoute(onboardingPath, () => { throw new Error('逾時'); });
+  d.srv.addRoute('/v1/onboarding?channel=DIRECT', () => json({ code: 'CAPABILITY_UNAVAILABLE', detail: '暫時不可用' }, 422));
+  await d.click('onboard', 'ADVANCE');
+  const firstKey = onboardingPosts(d)[0].headers['Idempotency-Key'];
+  assert.equal(d.m.ui.state.phase, 'UNAVAILABLE');
+  assert.ok(d.m.ui.state.pending?.unknown);
+  assert.equal(d.m.ui.state.pending.key, firstKey);
+  assert.equal(d.m.ui.state.previousChange, undefined);
+  assert.match(d.html(), /暫時不可用/);
+  assert.match(d.html(), /上次操作結果未知/);
+  assert.doesNotMatch(d.html(), /設定或權限已變更|resend-store-btn/);
+  await assert.rejects(d.m.ui.resend(d.m.ui.state.token), { code: 'STALE_FORM' });
+  // 恢復同版 3 → 保留原鍵並開放重試。
+  d.srv.addRoute('/v1/onboarding?channel=DIRECT', () => json(d.data));
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'READY');
+  assert.equal(d.m.ui.state.pending?.key, firstKey);
+  assert.match(d.html(), /上次操作結果未知/);
+  assert.match(d.html(), /resend-store-btn/);
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { milestone: 'SOURCES' }));
+  await d.click('resend-store');
+  assert.equal(onboardingPosts(d)[1].headers['Idempotency-Key'], firstKey);
+  assert.equal(onboardingPosts(d)[1].body, onboardingPosts(d)[0].body);
+  assert.match(d.html(), /已儲存至來源/);
+  // 反例：遇 422 後恢復時已是新版 4 → 解除待查並提示設定或權限已變更。
+  const d2 = await openOnboarding(onboardingFixture());
+  d2.srv.addRoute(onboardingPath, () => { throw new Error('逾時'); });
+  d2.srv.addRoute('/v1/onboarding?channel=DIRECT', () => json({ code: 'CAPABILITY_UNAVAILABLE', detail: '暫時不可用' }, 422));
+  await d2.click('onboard', 'ADVANCE');
+  assert.ok(d2.m.ui.state.pending?.unknown);
+  d2.data.revision = 4;
+  d2.srv.addRoute('/v1/onboarding?channel=DIRECT', () => json(d2.data));
+  await d2.click('recheck');
+  assert.equal(d2.m.ui.state.pending, undefined);
+  assert.equal(d2.m.ui.state.previousChange, true);
+  assert.match(d2.html(), /設定或權限已變更/);
+  assert.doesNotMatch(d2.html(), /resend-store-btn/);
+});
+
+test('導入命令 422 CAPABILITY_UNAVAILABLE 顯示經跳脫的限制原因', async () => {
+  const d = await openOnboarding(onboardingFixture());
+  d.srv.addRoute(onboardingPath, () => json({
+    code: 'CAPABILITY_UNAVAILABLE',
+    detail: '此渠道已有來源版本，須先組裝受管題庫',
+  }, 422));
+  await d.click('onboard', 'ADVANCE');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.match(d.html(), /此渠道已有來源版本，須先組裝受管題庫/);
+  // 確認 detail 經 HTML 跳脫，無原始 script 標籤。
+  const d2 = await openOnboarding(onboardingFixture());
+  d2.srv.addRoute(onboardingPath, () => json({
+    code: 'CAPABILITY_UNAVAILABLE',
+    detail: '<script>x</script>限制說明',
+  }, 422));
+  await d2.click('onboard', 'ADVANCE');
+  assert.ok(d2.html().includes('&lt;script&gt;x&lt;/script&gt;限制說明'));
+  assert.ok(!d2.html().includes('<script>x</script>'));
+});

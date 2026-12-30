@@ -1186,16 +1186,35 @@ async function merchantControls({ open, signIn }, touch) {
   await assertNarrow(page);
   await expect(app(page)).toContainText('第 0 版');
   await check(page, 'service-lodging');
+  await check(page, 'service-agency');
   await input(page, 'custom-service', 'dive');
-  await input(page, 'service-description', '潛水安全與裝備、證照');
+  await input(page, 'service-description', '潛水安全須知與裝備、證照、桌位');
   await check(page, 'work-faq');
   await check(page, 'work-booking');
   await check(page, 'work-policy');
+  await check(page, 'work-room_availability');
+  await check(page, 'work-quote');
+  await check(page, 'work-collection');
+  await check(page, 'work-fulfillment');
   await press(merchant, 'onboard-START');
   await expect(app(page)).toContainText('第 1 版');
+  await assertNarrow(page);
+  const started = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(started.channel).toBe('DIRECT');
+  for (const field of ['room_availability', 'quote', 'collection', 'fulfillment',
+    'equipment', 'certification', 'table_availability']) {
+    expect(started.work).toContain(field);
+  }
+  const startedQuestions = started.questions_to_ask.map(q => q.field);
+  for (const field of ['room_availability', 'equipment', 'certification', 'table_availability']) {
+    expect(startedQuestions).toContain(field);
+  }
   await expect(app(page)).toContainText('業態草稿');
+  await expect(app(page)).toContainText('可售房晚');
+  await expect(app(page)).toContainText('報價');
   await expect(app(page)).toContainText('裝備');
   await expect(app(page)).toContainText('證照');
+  await expect(app(page)).toContainText('桌位');
   await expect(app(page)).toContainText('尚未組裝受管來源與題庫');
   await expect(app(page)).toContainText('銷售　海風旅行社');
   await expect(app(page)).toContainText('履約　珊瑚潛水社');
@@ -1217,6 +1236,7 @@ async function merchantControls({ open, signIn }, touch) {
   await press(merchant, 'onboard-CONFIRM_VERTICAL-0');
   await expect(app(page)).toContainText('已確認業態');
   await expect(app(page)).toContainText('活動場次');
+  await assertNarrow(page);
   await page.locator('#onboard-channel').fill('');
   await input(page, 'onboard-channel', 'DIRECT');
   await press(merchant, 'load-channel-btn');
@@ -1225,7 +1245,15 @@ async function merchantControls({ open, signIn }, touch) {
   await press(merchant, 'onboard-SYNC_VERTICAL-0');
   await expect(app(page)).toContainText('已確認業態');
   await expect(app(page)).toContainText('活動場次');
-  // 查核項目與店內設定確認（即時交易欄位 booking 不畫文字確認）。
+  await assertNarrow(page);
+  const synced = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(synced.channel).toBe('DIRECT');
+  expect(synced.work).toContain('seller');
+  // 責任、對客條件與即時交易欄位均不得出現文字確認表單。
+  await expect(page.locator('details:has(input[id^="setting-"]) > summary', {
+    hasText: /訂位|可售房晚|報價|桌位|銷售|履約|收款|出票|通知/,
+  })).toHaveCount(0);
+  // 查核項目與店內設定確認。
   await input(page, 'understand-service', '外海潛水');
   await page.selectOption('#understand-subject', 'issuer');
   await press(merchant, 'onboard-UNDERSTAND');
@@ -1234,13 +1262,20 @@ async function merchantControls({ open, signIn }, touch) {
   await input(page, 'setting-0', '店內規範第一版');
   await press(merchant, 'onboard-CONFIRM-0');
   await expect(app(page)).toContainText('店內規範第一版');
-  await expect(page.locator('details:has(input[id^="setting-"]) > summary', { hasText: '訂位' })).toHaveCount(0);
+  // F6 反例：由畫面送出舊版命令，須顯示「導入版本已變更」並可重新查核續辦。
+  expect((await apiCall(page, 'POST', '/v1/onboarding/commands', snap1,
+    { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 4, args: {} }, randomUUID())).status).toBe(200);
+  await press(merchant, 'onboard-ADVANCE');
+  await expect(app(page)).toContainText('導入版本已變更');
+  await press(merchant, 'recheck-btn');
+  await expect(app(page)).toContainText('第 5 版');
+  await expect(app(page)).toContainText('已儲存至來源');
   // 反例：舊版號回 400、未配置受管來源與對帳回 422。
   expect((await apiCall(page, 'POST', '/v1/onboarding/commands', snap1,
     { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 0, args: {} }, randomUUID())).status).toBe(400);
   for (const action of ['SOURCE', 'RECONCILE_SOURCE']) {
     expect((await apiCall(page, 'POST', '/v1/onboarding/commands', snap1,
-      { action, channel: 'DIRECT', expected_revision: 4, args: {} }, randomUUID())).status, action).toBe(422);
+      { action, channel: 'DIRECT', expected_revision: 5, args: {} }, randomUUID())).status, action).toBe(422);
   }
   // 回應中斷但伺服器已進版：重讀後不得顯示重試按鈕。
   await host.send('cut', { action: 'commands' });
@@ -1275,7 +1310,7 @@ async function merchantControls({ open, signIn }, touch) {
   expect(snapA2).not.toBe(snapB);
   await press(merchant, 'open-onboarding-btn');
   await expect(app(page)).toContainText('外海潛水');
-  await expect(app(page)).toContainText('第 5 版');
+  await expect(app(page)).toContainText('第 6 版');
   await press(merchant, 'back-btn');
 
   // -- 核對真實 PG 資料表並登出清理 --
@@ -1297,6 +1332,7 @@ async function merchantControls({ open, signIn }, touch) {
     ['DIRECT', 3, 'UNDERSTAND'],
     ['DIRECT', 4, 'CONFIRM'],
     ['DIRECT', 5, 'ADVANCE'],
+    ['DIRECT', 6, 'ADVANCE'],
     ['LINE', 1, 'START'],
     ['LINE', 2, 'CONFIRM_VERTICAL'],
   ]);
