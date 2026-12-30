@@ -394,7 +394,7 @@ def test_hook_replay_recovers_judge_failure_without_resending_done_items(merchan
 
 
 @pytest.mark.parametrize("port", ["label", "observe"])
-@pytest.mark.parametrize("stop", [1, 2, 3])
+@pytest.mark.parametrize("stop", [1, 2, 3, 4])
 def test_bank_withdrawal_stops_formal_judge(merchants, port, stop):
     from services.source_context.evidence_judge import EvidenceJudge
     from tests.full_v1.acceptance.test_cross_channel_knowledge import consistent, judge_client

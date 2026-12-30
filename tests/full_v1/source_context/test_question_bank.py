@@ -1203,13 +1203,13 @@ def test_hook_replay_recovers_formal_evidence_judge_timeout(store):
     assert len(r_change["measurement"]["measured"]) == 4
     assert r_change["measurement"]["incomplete"] == []
     assert r_change["measurement"]["errors"] == []
-    # 逾時的 4 題各送出一次。重播時一題有答案，送出三個步驟，其餘三題各兩個步驟。
-    assert create.call_count == 4 + 3 + 3 * 2
+    # 逾時的 4 題各送出一次。重播時一題有答案，送出四次請求，其餘三題各兩個步驟。
+    assert create.call_count == 4 + 4 + 3 * 2
     assert [r["question"] for r in store.view()["can_answer"]] == ["早餐幾點開始？"]
 
     noop = store.index(source, on_index_change=hook)
     assert noop["index_change"]["status"] == "UNCHANGED"
-    assert create.call_count == 4 + 3 + 3 * 2
+    assert create.call_count == 4 + 4 + 3 * 2
 
 
 class _DirtyAfterCommandSession:
@@ -1289,7 +1289,7 @@ def test_index_change_notification_rejects_non_idle_session_connection(store):
 
 
 @pytest.mark.parametrize("port", ["label", "observe"])
-@pytest.mark.parametrize("stop", [1, 2, 3])
+@pytest.mark.parametrize("stop", [1, 2, 3, 4])
 @pytest.mark.parametrize("change", ["withdraw", "revision", "consent", "expired", "role", "tenant"])
 def test_bank_stops_after_access_change(store, port, stop, change):
     source = store.add(BREAKFAST, BREAKFAST_FACT)
@@ -1373,4 +1373,4 @@ def test_formal_multistep_label_and_observation_preserve_replay(store):
     assert len(store.measure(observe)["measured"]) == 4
     assert [row["question"] for row in store.view()["can_answer"]] == ["早餐幾點開始？"]
     assert store.refresh(label=label)["status"] == store.measure(observe)["status"] == "UNCHANGED"
-    assert len(labels) == len(observations) == 3 + 3 * 2
+    assert len(labels) == len(observations) == 4 + 3 * 2
