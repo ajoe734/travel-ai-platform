@@ -28,9 +28,11 @@ export const groups = {
   knowledge: { correct: 'value applies_to', supplement: 'message', withdraw: 'reason' },
   source: { reread: '', withdraw: 'reason', replace: 'reference' },
   relationships: { compare: 'item', report: 'reason', correct: 'item evidence' },
-  connection: { connect: 'channel', renew: 'channel', inspect: 'operation', pause: 'operation', reconcile: 'operation' },
-  rules: { preview: 'rule', save: 'rule', pause: 'rule', withdraw: 'rule' },
-  settings: { permissions: 'member change', export: 'purpose range', correct: 'request', erase: 'reason', notify: 'preference', dispute: 'charge reason' },
+  connection: { renew: 'account_id operation expected_version', pause: 'account_id operation expected_version' },
+  rules: { preview: 'rule expected_version', save: 'rule expected_version', pause: 'rule expected_version',
+    resume: 'rule expected_version', withdraw: 'rule expected_version' },
+  settings: { permissions: 'member change expected_version', recover: 'expected_version', notifications: 'change expected_version',
+    export: 'range purpose expected_version' },
   support: { verify: 'operation', resume: 'step', redeliver: 'delivery', open: 'purpose expires_at' },
   search: {}, // UI-23
   notifications: { 'mark-read': 'notification_id if_match_version', snooze: 'notification_id if_match_version' },
@@ -52,6 +54,7 @@ export const groups = {
 
 export const text = v => typeof v === 'string' && v.trim().length > 0;
 export const object = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+export const fields = (value, keys) => Object.fromEntries(keys.filter(k => Object.hasOwn(value, k)).map(k => [k, value[k]]));
 export function check(ok, code = 'INVALID_REQUEST') {
   if (!ok) throw Object.assign(new Error(code), { code });
 }
@@ -114,8 +117,58 @@ export function canMarkNotification(data, action, body) {
     (action !== 'snooze' || Date.parse(row.due_at) > Date.now());
 }
 
+export function canExportSource(row) {
+  return row.can_export === true && Date.parse(row.retain_until) > Date.now() &&
+    (row.allowed_until === null || Date.parse(row.allowed_until) > Date.now());
+}
+
+export const activeMember = row => row.active && (row.expires_at === null || fresh(row.expires_at));
+
+// 商家覆核的原始條件不得混入異店資料或憑證，也不能只省略該欄位後沿用原批准。
+export function reviewable(value, tenant) {
+  if (Array.isArray(value)) return value.every(item => reviewable(item, tenant));
+  if (!object(value)) return true;
+  return Object.entries(value).every(([key, item]) => (key !== 'tenant_id' || item === tenant) &&
+    !/(?:^|_)(?:secret|token|nonce|password|credentials?|api_key)(?:_|$)/i.test(key) && reviewable(item, tenant));
+}
+
+export const storeChange = group => ['settings', 'connection', 'rules'].includes(group);
+
+export function storeChangeAllowed(group, data, action, body) {
+  if (group === 'rules') {
+    const row = data.rules.find(r => r.rule === body.rule && r.version === body.expected_version);
+    if (!row || !fresh(row.effective_expires_at ?? row.conditions.expires_at) ||
+      (row.scheduled_revocation_at && !fresh(row.scheduled_revocation_at))) return false;
+    if (action === 'save') return data.preview === body.rule && row.status === 'PENDING';
+    return !data.preview && row.actions.includes(action);
+  }
+  if (group === 'settings') {
+    if (action === 'notifications') return data.notification_preferences.some(row =>
+      row.version === body.expected_version && row.change === body.change && Date.parse(row.expires_at) > Date.now());
+    if (action === 'export') return data.sources.some(row => canExportSource(row) && row.source_id === body.range &&
+      row.purpose === body.purpose && row.version === body.expected_version);
+    if (body.expected_version !== data.version) return false;
+    if (action === 'recover') return data.can_recover;
+    return action === 'permissions' && data.members.some(row =>
+      row.member === body.member && activeMember(row) && row.changes.includes(body.change));
+  }
+  return group === 'connection' && data.accounts.some(account =>
+    account.account_id === body.account_id && account.version === body.expected_version &&
+    account.operations.some(op => op.operation === body.operation && op.actions.includes(action)));
+}
+
 export function validate(group, action, body) {
   check(Object.hasOwn(groups, group) && Object.hasOwn(groups[group], action) && object(body));
+  if (group === 'settings' && action === 'notifications') {
+    check(['GRANTED', 'WITHDRAWN'].includes(body.change) && /^[0-9a-f]{64}$/.test(body.expected_version), 'INVALID_NOTIFICATION');
+  }
+  if (group === 'settings' && action === 'permissions') {
+    check(['MANAGER', 'OPERATOR', 'VIEWER', 'REVOKE'].includes(body.change), 'INVALID_MEMBER');
+  }
+  if (group === 'connection') check(body.operation === 'publication.update', 'INVALID_OPERATION');
+  if (storeChange(group, action)) {
+    check(Object.keys(body).length === groups[group][action].split(' ').length, 'INVALID_STORE_CHANGE');
+  }
   if (group === 'traveler' && ['payment-handoff', 'payment-return'].includes(action)) {
     check(!Object.keys(body).length, 'INVALID_PAYMENT_REQUEST');
   }
