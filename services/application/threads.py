@@ -801,7 +801,9 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                               environment=environment, source_dispatcher=onboarding_dispatcher,
                               selected_store=getattr(sessions, "selected_store", None),
                               threads=threads, member_login=member_login,
-                              operation_policies=operation_policies)
+                              operation_policies=operation_policies,
+                              booking=booking if booking_source is not None else None,
+                              refunds=refunds if refund_source is not None else None)
 
     class BoundSessions:
         def __init__(self):

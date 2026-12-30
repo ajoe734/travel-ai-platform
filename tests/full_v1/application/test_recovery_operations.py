@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from services.application.http import AuthenticatedContext
+from services.application.http import AuthenticatedContext, _HttpError
 from services.application.threads import create_application
 from tests.full_v1.application.test_http_entrypoint import ACTOR, TENANT, call, managed_store as managed_store
 from tests.full_v1.application.test_merchant_settings import merchant as merchant
@@ -48,7 +48,7 @@ def test_support_login_cannot_borrow_merchant_authority(merchant, monkeypatch):
     for method, path in (("GET", "/v1/support"), ("GET", "/v1/settings"), ("POST", "/v1/support/resend"),
                          ("POST", "/v1/support/reconcile"), ("POST", "/v1/settings/permissions")):
         assert call(app, method, path, token="agent")[0] == 403
-    with pytest.raises(Exception) as denied:
+    with pytest.raises(_HttpError) as denied:
         app.run_worker("Bearer agent", "booking")
     assert denied.value.status == 403
 

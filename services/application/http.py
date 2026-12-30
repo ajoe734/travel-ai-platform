@@ -50,7 +50,10 @@ class AuthenticatedContext:
 
     def __post_init__(self) -> None:
         if ((self.tenant_id is not None and not self.tenant_id.strip())
-                or self.subject_kind not in {_MERCHANT, "TRAVELER", "PARTNER"}
+                or self.subject_kind not in {_MERCHANT, "TRAVELER", "PARTNER", "SUPPORT"}
+                or (self.subject_kind == "SUPPORT" and (
+                    self.actor.get("actor_kind") != "EMPLOYEE" or self.capabilities != {"support.inspect"}
+                    or not isinstance(self.session_id, str) or not self.session_id.strip()))
                 or not isinstance(self.actor.get("actor_kind"), str)
                 or not isinstance(self.actor.get("actor_id"), str)):
             raise ValueError("invalid authenticated context")
@@ -568,6 +571,8 @@ class Application:
             return 200, {"status": "ok"}
         context = self._context(environ)
         scope["tenant_id"] = context.tenant_id
+        if context.subject_kind == "SUPPORT" and (method, parts) != ("POST", ("v1", "support", "inspect")):
+            raise PermissionError
         query = self._query(environ, unique=parts[:2] in {
             ("v1", "metrics"), ("v1", "support"), ("v1", "search"), ("v1", "works"),
             ("v1", "links"), ("v1", "workbench"),
@@ -576,7 +581,9 @@ class Application:
             if method in ("GET", "POST") and parts == ("v1", "context"):
                 return self._workspace_context(environ, context, method, query)
             selected = self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
-            if selected is not None and parts[:2] in {("v1", "settings"), ("v1", "rules"), ("v1", "connection")}:
+            if selected is not None and parts[:2] in {
+                ("v1", "settings"), ("v1", "rules"), ("v1", "connection"), ("v1", "support"),
+            }:
                 context = replace(context, store_revision=selected.revision)
         except (TimeoutError, ConnectionError, OperationalError) as exc:
             raise _HttpError(503, "STORE_UNAVAILABLE", "暫時無法核對選店範圍") from exc
@@ -636,8 +643,37 @@ class Application:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝訂位服務")
             return 200, self._booking(context, parts[2], parts[3], self._body(environ),
                                       environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+        if parts[:2] == ("v1", "support"):
+            # 查核可能等候交易鎖或來源。原登入已撤銷或切換時，不能沿用先前的身分。
+            def refresh():
+                current = self._context(environ)
+                if selected is not None:
+                    current = replace(current, store_revision=selected.revision)
+                if current != context:
+                    raise PermissionError
+
+            if method == "POST" and parts == ("v1", "support", "inspect"):
+                self._require(context, "support.inspect", subject="SUPPORT")
+                if query:
+                    raise InvalidApplicationRequest("支援票不接受額外參數")
+                if self._store is None:
+                    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝據點服務")
+                return 200, self._store.inspect(context, self._body(environ), refresh)
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            if self._store is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝據點服務")
+            if method == "GET" and len(parts) == 2:
+                if query.keys() - {"task_id"} or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                    raise InvalidApplicationRequest("支援查詢只能指定原操作")
+                return 200, self._store.view(context, "support", query=query, refresh=refresh)
+            if method == "POST" and len(parts) == 3 and parts[2] in {"reconcile", "resend"}:
+                self._require(context, "workbench:write", subject=_MERCHANT)
+                if query:
+                    raise InvalidApplicationRequest("復原命令不接受額外參數")
+                return 200, self._store.command(context, "support", parts[2], self._body(environ),
+                    require_request_key(environ.get("HTTP_IDEMPOTENCY_KEY")), refresh=refresh)
         if method == "GET" and parts in {
-            ("v1", "metrics"), ("v1", "support"), ("v1", "settings"), ("v1", "connection"), ("v1", "rules"),
+            ("v1", "metrics"), ("v1", "settings"), ("v1", "connection"), ("v1", "rules"),
         }:
             self._require(context, "workbench:read", subject=_MERCHANT)
             if query or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
