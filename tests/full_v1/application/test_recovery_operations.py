@@ -8,10 +8,11 @@ from uuid import uuid4
 
 import pytest
 
-from services.application.http import AuthenticatedContext, _HttpError
+from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from db.repository import execution_repository
 from services.aftercare.service import Aftercare, operation_key
 from services.application import recovery
+from services.application.http import AuthenticatedContext, StaticSessionResolver, _HttpError
 from services.application.offers import BookingRoute
 from services.application.refunds import RefundRoute
 from services.application.threads import create_application
@@ -56,6 +57,34 @@ def test_managed_support_http_contract(merchant):
     assert call(app, "POST", "/v1/support/inspect", body={"approval_id": db.case})[0] == 403
     users["Bearer merchant"] = replace(users["Bearer merchant"], session_id=None)
     assert call(app, "GET", "/v1/support")[0] == 403
+
+
+def test_offline_merchant_can_only_read_the_store_backlog(merchant):
+    config, db, users = merchant
+    # 比照 create_dev_application(store_label="north")，合成登入沒有受管會話或 ThreadRuntime。
+    user = replace(users["Bearer merchant"], session_id=None)
+    offline = replace(user, capabilities=user.capabilities | {"journeys:offline"})
+    sessions = StaticSessionResolver({"merchant": offline, "plain": user})
+    db.environment = "MOCK"
+    work, task = str(uuid4()), str(uuid4())
+    db.open_tasks = [(TENANT, work, task, "aftercare.refund", "UNKNOWN",
+                      None, None, None, None, None, "UNKNOWN", None, "UNKNOWN")]
+    app = create_application(**dict(config, environment="MOCK", sessions=sessions, threads=None,
+                                    connector=OtaDelayedPublicationMock()))
+    status, result, _ = call(app, "GET", "/v1/support")
+    assert status == 200, result
+    item, = result["items"]
+    assert (item["work_id"], item["task_id"], item["refund"]) == (work, task, "UNKNOWN")
+    assert inspect(app, task)[0] == 403
+    for action in ("reconcile", "resend"):
+        assert submit(app, task, action)[0] == 403
+    assert call(app, "GET", "/v1/support", token="plain")[0] == 403
+    db.role = "VIEWER"
+    assert call(app, "GET", "/v1/support")[0] == 403
+    db.role, db.environment = "MANAGER", "PRODUCTION"
+    assert call(app, "GET", "/v1/support")[0] == 403
+    sessions.revoke("merchant")
+    assert call(app, "GET", "/v1/support")[0] == 401
 
 
 def test_support_login_cannot_borrow_merchant_authority(merchant, monkeypatch):

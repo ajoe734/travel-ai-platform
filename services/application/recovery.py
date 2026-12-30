@@ -88,6 +88,15 @@ class Recovery:
         with self.store.session(self.context) as (session, scope), session.command(scope) as command:
             command.require("MANAGER", "OPERATOR")
             conn, tenant = command.conn, command.tenant
+            if not query and self.store.threads is None and self.refresh:
+                # 隔離旅程只保留原據點清單。指定操作與復原命令仍須有受管工作授權。
+                check = partial(require_store_session, conn, self.context, self.store.repository,
+                                self.store.environment, write=False, development=True)
+                check()
+                items = recovery_backlog(conn, tenant_id=tenant)
+                self.refresh()
+                check()
+                return {"items": items}
             self.require(conn)
             if not query:
                 items = []
