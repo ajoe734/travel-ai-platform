@@ -501,16 +501,26 @@ def test_inference_is_not_a_stated_fact(passage, fact, expected):
 @pytest.mark.parametrize("second,kept", [("YES", (1, 2)), ("NO", (1,))])
 def test_independent_parts_of_question_keep_only_confirmed_sources(second, kept):
     passages = ("自行車租借至下午五點。", "自行車租借免押金。")
-    third = {text: dict(SUBJECT, asked="自行車", same=same) for text, same in zip(passages, ("YES", second))}
-    client, sent = judge_client(steps(
-        verdict("FOUND", 1, 2), judge_reviews([(passages[0], "五點"), (passages[1], "免押金")], "FOUND", [1, 2]), third))
-    query = "自行車可以借到幾點？要押金嗎？"
+    parts = ["自行車可以借到幾點？", "要押金嗎？"]
+    query = "".join(parts)
+    normal = steps(verdict("FOUND", 1, 2), judge_reviews(
+        [(passages[0], "五點"), (passages[1], "免押金")], "FOUND", [1, 2]))
+
+    def reply(name, body):
+        if name == "evidence_parts_1_0":
+            return dict(matches={"1": "YES", "2": "NO"} if body["passage"] == passages[0] else {"1": "NO", "2": second})
+        return normal(name, body)
+
+    client, sent = judge_client(reply)
     evidence = dict(citations=[dict(chunk=p) for p in passages])
     assert complete(EvidenceJudge(client, "synthetic", 5.0), query, evidence) == EvidenceVerdict(
         "FOUND", kept, tuple(passages[n - 1] for n in kept))
-    assert [json.loads(body["input"]) for body in sent[2:]] == [
-        dict(version="1.0", question=query, passage=p, parts=["自行車可以借到幾點？", "要押金嗎？"])
-        for p in passages for _ in range(1 + (third[p]["same"] == "YES"))]
+    expected = []
+    for i, passage in enumerate(passages, 1):
+        expected.append(dict(version="1.0", question=query, passage=passage, parts=parts))
+        if i in kept:
+            expected.append(dict(version="1.0", question=query, passage=passage, parts=[parts[i - 1]]))
+    assert [json.loads(body["input"]) for body in sent[2:]] == expected
     assert all("獨立回答其中一項" in body["instructions"] for body in sent[2::2])
     for body in sent[2::2]:
         assert "逐一比對所有子問" in body["instructions"]

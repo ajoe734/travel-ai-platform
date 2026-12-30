@@ -97,6 +97,8 @@ def consistent(status, supports):
 
 def subject(name, sent):
     """模擬對象與規定均相符。"""
+    if name == "evidence_parts_1_0":
+        return dict(matches={str(i): "YES" for i in range(1, len(sent["parts"]) + 1)})
     if name == "evidence_support_1_1":
         return dict(target=sent["question"], mention=sent.get("fact", sent["passage"]), relation="SAME", coverage="EXPLICIT")
     return dict(asked=sent["passage"], about="", same="YES")
@@ -625,15 +627,16 @@ def test_both_channels_keep_shared_conditions_across_parts(monkeypatch, coverage
         if name == STEPS[1]:
             return judge_reviews([(hours, "4 pm"), (deposit, "No")], "FOUND", [1, 2])
         passage = body["passage"]
-        assert body == dict(version="1.0", question=query, parts=parts, passage=passage)
-        if name == STEPS[2]:
-            return dict(asked=parts[1] if passage == deposit else parts[0], about="獨木舟", same="YES")
+        if name == "evidence_parts_1_0":
+            assert body == dict(version="1.0", question=query, parts=parts, passage=passage)
+            return dict(matches={"1": "YES", "2": "NO"} if passage == hours else {"1": "NO", "2": "YES"})
+        assert body == dict(version="1.0", question=query, parts=[parts[passage == deposit]], passage=passage)
         return dict(target="kayak", mention="獨木舟", relation="SAME",
                     coverage=coverage if passage == deposit else "EXPLICIT")
 
     seen = _both_channels(monkeypatch, [hours, deposit], reply, query)
     cited = [hours, deposit] if coverage == "EXPLICIT" else [hours]
-    assert seen == ("FOUND", cited, 1, STEPS + STEPS[2:])
+    assert seen == ("FOUND", cited, 1, STEPS[:2] + ["evidence_parts_1_0", STEPS[3]] * 2)
 
 
 @pytest.mark.parametrize("title,fact,mention,status", [
@@ -673,3 +676,49 @@ def test_support_checks_the_quoted_rule_for_an_overnight_interval(monkeypatch, c
     seen = _both_channels(monkeypatch, [passage], reply, query)
     assert seen == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"), STEPS)
     assert checks == [dict(version="1.0", question=query, passage=passage, fact=rule)] * 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("supported", [True, False])
+def test_each_question_is_checked_even_with_one_source(monkeypatch, reverse, supported):
+    """只有收費規定時，不能只問能否回答時間，也不能把時間送去佐證。"""
+    parts = ["週末租借雨具到幾點？", "需要費用嗎？"]
+    if reverse:
+        parts.reverse()
+    query = "".join(parts)
+    fact = "週末租借雨具免費。" if supported else "週末可在大廳歸還雨具。"
+    observed = []
+
+    def reply(name, body):
+        if name == STEPS[0]:
+            return judge_output("FOUND", [1])
+        if name == STEPS[1]:
+            return judge_reviews([(fact, "免費")], "FOUND", [1])
+        observed.append((name, body))
+        if name == "evidence_parts_1_0":
+            return dict(matches={str(i): "YES" if supported and part == "需要費用嗎？" else "NO"
+                                 for i, part in enumerate(parts, 1)})
+        return dict(target="雨具", mention="雨具", relation="SAME", coverage="EXPLICIT")
+
+    seen = _both_channels(monkeypatch, [fact], reply, query)
+    steps = [*STEPS[:2], "evidence_parts_1_0"]
+    requests = [(steps[-1], dict(version="1.0", question=query, parts=parts, passage=fact))]
+    if supported:
+        steps.append(STEPS[3])
+        requests.append((STEPS[3], dict(version="1.0", question=query, parts=["需要費用嗎？"], passage=fact)))
+    assert seen == ("FOUND" if supported else "NO_ANSWER", [fact] if supported else [], int(supported), steps)
+    assert observed == requests * 2
+
+
+@pytest.mark.parametrize("reply", [
+    {"asked": "時間", "about": "時間", "same": "YES"},
+    {"matches": {"1": "YES"}},
+    {"matches": {"1": "YES", "2": "NO", "3": "YES"}},
+    {"matches": {"1": "YES", "2": "UNKNOWN"}},
+])
+def test_incomplete_part_checks_fail_closed(monkeypatch, reply):
+    passage = "週末租借雨具免費。"
+    outputs = [judge_output("FOUND", [1]), judge_reviews([(passage, "免費")], "FOUND", [1]), reply]
+    replies = iter(outputs * 2)
+    assert _both_channels(monkeypatch, [passage], lambda *_: next(replies), "週末借雨具到幾點？要付費嗎？") == (
+        "UNKNOWN", [], 0, [*STEPS[:2], "evidence_parts_1_0"])
