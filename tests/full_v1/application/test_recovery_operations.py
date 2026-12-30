@@ -410,10 +410,13 @@ def test_notification_rechecks_scope_before_sync_or_resend(merchant, monkeypatch
     monkeypatch.setattr(db, "execute", change_after_acceptance)
     assert submit(app, task, action)[0] == expected
     assert not db.synced and not db.effects and len(db.keys) == len(db.audit) == 1
-    scope = session.switch(TENANT)
     users["Bearer merchant"] = replace(users["Bearer merchant"], expires_at=None)
     db.provider, db.operation["lease_until"] = True, None
-    assert submit(app, task, action) == inspect(app, task)
+    if change != "selection":
+        assert submit(app, task, action) == inspect(app, task)
+    scope = session.switch(TENANT)
+    assert inspect(app, task)[0] == 200
+    assert submit(app, task, action)[0] == 400
     assert not db.synced and not db.effects and len(db.audit) == 1
 
 
@@ -620,3 +623,38 @@ def test_schedule_without_current_selection_cannot_use_generic_recovery(connecti
     assert inspect(app, task)[1]["available_actions"] == []
     assert submit(app, task)[0] == 403
     assert not db.effects and not db.audit
+
+
+def test_revoke_while_reserving_notice_rolls_back_before_send(merchant, monkeypatch):
+    app, db, task, _ = recovery_trace(merchant, monkeypatch, "notification.send")
+    reserve = delivery.review
+
+    def revoked(conn, **kwargs):
+        result = reserve(conn, **kwargs)
+        if "attempt_id" in result:
+            db.role = "OPERATOR"
+        return result
+
+    monkeypatch.setattr(delivery, "review", revoked)
+    assert submit(app, task, "resend")[0] == 403
+    assert not db.effects and len(db.audit) == 1
+
+
+@pytest.mark.parametrize("operation,action", [
+    ("booking.create", "reconcile"), ("aftercare.refund", "reconcile"),
+    ("publication.update", "reconcile"), ("notification.send", "resend"),
+])
+def test_external_fact_survives_revocation_without_disclosing_it(connection, monkeypatch, operation, action):
+    app, db, task, _ = recovery_trace(connection[:3], monkeypatch, operation)
+
+    class WithdrawAfterCall(list):
+        def append(self, result):
+            super().append(result)
+            db.allowed = False
+
+    db.effects = WithdrawAfterCall()
+    assert submit(app, task, action)[0] == 403
+    assert submit(app, task, action)[0] == 403
+    db.allowed = True
+    assert submit(app, task, action) == inspect(app, task)
+    assert len(db.effects) == len(db.audit) == 1 and db.operation["revision"] == 5

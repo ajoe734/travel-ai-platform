@@ -344,6 +344,20 @@ class Application:
             raise PermissionError
         return scope
 
+    def _recovery_context(self, context, selected, authorization):
+        # 有些部署綁定單一據點，目錄提供 selected_store 但不提供切店選單。
+        # 即使沒有前端快照，也要綁定受理當下的選店版本，等待後不得改用新範圍。
+        if (selected is None and context.subject_kind == _MERCHANT
+                and self._store is not None and self._store.selected_store):
+            with self._store.session(context) as (_, selected):
+                pass
+
+        def refresh():
+            if self._context({"HTTP_AUTHORIZATION": authorization}) != context:
+                raise PermissionError
+
+        return (replace(context, store_revision=selected.revision) if selected else context), refresh
+
     def _workspace_context(self, environ, context, method, query):
         from .store_selection import StoreMenu, current_scope
 
@@ -582,7 +596,7 @@ class Application:
                 return self._workspace_context(environ, context, method, query)
             selected = self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
             if selected is not None and parts[:2] in {
-                ("v1", "settings"), ("v1", "rules"), ("v1", "connection"), ("v1", "support"),
+                ("v1", "settings"), ("v1", "rules"), ("v1", "connection"),
             }:
                 context = replace(context, store_revision=selected.revision)
         except (TimeoutError, ConnectionError, OperationalError) as exc:
@@ -644,14 +658,7 @@ class Application:
             return 200, self._booking(context, parts[2], parts[3], self._body(environ),
                                       environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if parts[:2] == ("v1", "support"):
-            # 查核可能等候交易鎖或來源。原登入已撤銷或切換時，不能沿用先前的身分。
-            def refresh():
-                current = self._context(environ)
-                if selected is not None:
-                    current = replace(current, store_revision=selected.revision)
-                if current != context:
-                    raise PermissionError
-
+            context, refresh = self._recovery_context(context, selected, environ.get("HTTP_AUTHORIZATION"))
             if method == "POST" and parts == ("v1", "support", "inspect"):
                 self._require(context, "support.inspect", subject="SUPPORT")
                 if query:
@@ -973,16 +980,12 @@ class Application:
                     or "journeys:offline" in context.capabilities):
                 raise PermissionError
             if operation == "publication" and self._store is not None and self._threads is not None:
+                context, refresh = self._recovery_context(context, selected, authorization)
                 with self._store.repository.short_tx(tenant) as conn:
                     require_store_session(conn, context, self._store.repository, self._store.environment, write=True)
                     if self._threads.authorize(conn, context, work_id, "publication.tick") is not True:
                         raise PermissionError
-                def refresh():
-                    if self._context({"HTTP_AUTHORIZATION": authorization}) != context:
-                        raise PermissionError
-
-                current = replace(context, store_revision=selected.revision) if selected else context
-                return self._workbench.run_worker_tick(tenant, work_id, self._clock(), context=current, refresh=refresh)
+                return self._workbench.run_worker_tick(tenant, work_id, self._clock(), context=context, refresh=refresh)
             if operation == "refund" and self._refunds is not None and self._refunds.store is None:
                 return self._refunds.consume(tenant, context=context)
             if operation in ("booking", "payment-lookup") and self._booking is not None and self._booking.store is None:

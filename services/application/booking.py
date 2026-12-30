@@ -355,20 +355,20 @@ class _Development:
     currency: str
 
 
-class _OriginalBooking(FulfillmentService):
-    """沿用原查核的兩段交易。只在領取原租約的交易提交前重驗，查回的事實仍須落帳。"""
+class _GuardedFulfillment(FulfillmentService):
+    """只在領取原租約或保留補送嘗試的交易提交前重驗，查回的事實仍須落帳。"""
 
-    def __init__(self, *args, before_lookup, **kwargs):
+    def __init__(self, *args, before_commit, **kwargs):
         super().__init__(*args, **kwargs)
-        self.before_lookup = before_lookup
+        self.before_commit = before_commit
 
     @contextmanager
     def _worker_transaction(self, tenant_id):
         with super()._worker_transaction(tenant_id) as conn:
             yield conn
-            if self.before_lookup:
-                self.before_lookup(conn)
-                self.before_lookup = None
+            if self.before_commit:
+                self.before_commit(conn)
+                self.before_commit = None
 
 
 class Booking:
@@ -793,14 +793,17 @@ class Booking:
                     raise PermissionError
                 guard(tx)
 
-            service = _OriginalBooking(route.connector, delivery=route.delivery, before_lookup=recheck,
-                                       worker_connection_factory=self.repository._connection_factory,
-                                       worker_actor_id=self.repository._actor_id)
+            service = self.guarded_service(route, recheck)
         else:
             service = self._service(context, target, None, route, "lookup")
         now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
         return partial(service.reconcile_booking, None, tenant_id=context.tenant_id,
                        task_id=task, holder="booking", now=now)
+
+    def guarded_service(self, route, before_commit):
+        return _GuardedFulfillment(route.connector, delivery=route.delivery, before_commit=before_commit,
+                                   worker_connection_factory=self.repository._connection_factory,
+                                   worker_actor_id=self.repository._actor_id)
 
     def dispatch(self, tenant, *, context=None):
         """只處理本入口已落帳的訂位。已送出的工作即使停止接新單仍按原鍵查核。"""
