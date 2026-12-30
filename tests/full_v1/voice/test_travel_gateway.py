@@ -15,7 +15,8 @@ from connectors.voice_gateway import VoiceGatewayBoundary
 from connectors.voice_gateway.boundary import CatalogIsolationError
 from connectors.voice_gateway.errors import HandoffIsolationError
 from connectors.voice_gateway.types import (
-    MediaEventEnvelope, TransportKind, VerificationTier, media_event_payload_hash, SessionState,
+    ControlOwner, MediaEventEnvelope, TransferState, TransportKind, VerificationTier,
+    media_event_payload_hash, SessionState,
 )
 from services.conversations import agent
 from services.conversations.context import ScopedReceipt
@@ -268,9 +269,12 @@ def test_retry_projection_without_dispatching_again(native, monkeypatch):
     gw, store, route = native
     original = store.record
     attempts = []
+    grant = replace(gw.boundary.get_recording_state(**route.gateway()), transcript_retention_allowed=True)
+    reads = Mock(return_value=grant)
+    monkeypatch.setattr(gw.boundary, "get_recording_state", reads)
 
     def transient(route, media, result, *, retain):
-        attempts.append(media.source_event_id)
+        attempts.append((media.source_event_id, retain))
         if len(attempts) == 1:
             raise ConnectionError("projection unavailable")
         original(route, media, result, retain=retain)
@@ -284,13 +288,54 @@ def test_retry_projection_without_dispatching_again(native, monkeypatch):
             gw.ingest(changed)
     assert gw.ingest(media)["status"] == "ok"
     assert gw.ingest(media)["code"] == "duplicate_event_ignored"
-    assert attempts == ["source-1", "source-1"]
+    assert attempts == [("source-1", True), ("source-1", True)]
+    assert reads.call_count == 2
     assert len(store.events) == 1
 
 
-def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
-    from connectors.voice_gateway.types import TransferState
+@pytest.mark.parametrize(("consents", "retentions"), [
+    pytest.param((None, True, True), [False, False], id="initial"),
+    pytest.param((True, None, True), [True, False], id="replay"),
+    pytest.param((True, False, True), [True, False, False], id="revoked"),
+])
+def test_pending_media_never_regains_transcript_rights(native, monkeypatch, consents, retentions):
+    """補記若遇撤回或查不到同意，後續授權不能追溯到這個回合。"""
+    gw, store, route = native
+    media = event(route, 1, "input_transcript", text="合成語音")
+    key = media.tenant_id, media.voice_session_id
+    state = gw.boundary.get_recording_state(**route.gateway())
+    reads = Mock(side_effect=[
+        ConnectionError("consent unavailable") if allowed is None
+        else replace(state, transcript_retention_allowed=allowed) for allowed in consents
+    ])
+    ingest = Mock(wraps=gw.boundary.ingest_media_event)
+    record = Mock(wraps=store.record, side_effect=ConnectionError("store unavailable"))
+    monkeypatch.setattr(gw.boundary, "get_recording_state", reads)
+    monkeypatch.setattr(gw.boundary, "ingest_media_event", ingest)
+    monkeypatch.setattr(store, "record", record)
+    for attempt, allowed in enumerate(consents[:2], 1):
+        with pytest.raises(ConnectionError, match="consent unavailable" if allowed is None else "store unavailable"):
+            gw.ingest(replace(media))
+        envelope, result, retain = gw._pending[key]
+        assert envelope == replace(media, payload={}) and result["status"] == "ok"
+        assert retain is all(consents[:attempt])
+        for changed in (event(route, 2, "input_transcript", text="合成語音"),
+                        event(route, 1, "input_transcript", text="不同內容")):
+            with pytest.raises(PermissionError, match="exact replay"):
+                gw.ingest(changed)
+        assert gw._pending[key] == (envelope, result, retain)
+        assert reads.call_count == attempt
+        ingest.assert_called_once_with(media)
 
+    record.side_effect = None
+    assert gw.ingest(replace(media)) is result
+    assert key not in gw._pending and store.events == [(media.kind, result)]
+    assert reads.call_count == 3
+    assert [call.kwargs["retain"] for call in record.call_args_list] == retentions
+    ingest.assert_called_once_with(media)
+
+
+def test_pending_turn_precedes_correction_and_owner_change(native, monkeypatch):
     gw, store, route = native
     args = route.binding.tenant_id, route.binding.provider_ref
     media = event(route, 1, "input_transcript")
@@ -338,20 +383,25 @@ class Transfers:
     def __init__(self, store, monkeypatch):
         self.operation = self.linked = None
         self.open, self.commits, self.failure, self.failed = False, 0, {}, []
-        for name in ("control", "prepare_transfer", "unlinked_transfer", "link_transfer"):
+        self.result, self.lost_ack = None, set()
+        for name in ("control", "prepare_transfer", "unlinked_transfer", "link_transfer", "transfer_id"):
             monkeypatch.setattr(store, name, getattr(self, name), raising=False)
 
     @contextmanager
     def control(self, route):
-        self.open, saved = True, (self.operation, self.linked)
+        self.open, saved = True, (self.operation, self.linked, self.result)
         try:
             yield None, self
             self.commits += 1
             if self.commits in self.failure:
-                self.operation, self.linked = saved
                 raise self.failure[self.commits]
+        except Exception:
+            self.operation, self.linked, self.result = saved
+            raise
         finally:
             self.open = False
+        if self.commits in self.lost_ack:
+            raise ConnectionError("commit response lost")
 
     def prepare_transfer(self, conn, route, destination, attempt_id):
         if self.operation:
@@ -365,8 +415,265 @@ class Transfers:
     def link_transfer(self, conn, route, operation, remote):
         self.linked = operation["local"], remote.transfer_id
 
+    def transfer_id(self, conn, route, remote):
+        if not self.linked or self.linked[1] != remote:
+            raise PermissionError("unknown transfer")
+        return self.linked[0]
+
     def apply_transfer_result(self, conn, **result):
-        self.failed.append(result)
+        if self.result and self.result["status"] == "CONNECTED" and self.result != result:
+            raise VoiceStateConflict("conflicting transfer connection receipt")
+        self.result = result
+        if result["status"] == "FAILED":
+            self.failed.append(result)
+
+
+def _refuse_transfer_call(**_):
+    raise AssertionError("不得重送轉接或向不符的會話查詢收據")
+
+
+@pytest.fixture
+def ringing(native, monkeypatch):
+    gw, store, route = native
+    args = route.binding.tenant_id, route.binding.provider_ref
+    pg = Transfers(store, monkeypatch)
+    remote = gw.request_transfer(*args, "desk", attempt_id=uid())
+    gw.transfer_result(*args, remote.transfer_id, TransferState.RINGING)
+    monkeypatch.setattr(gw.boundary, "request_transfer", _refuse_transfer_call)
+    return gw, store, route, pg, (*args, remote.transfer_id)
+
+
+def test_bridge_replay_after_handback_preserves_new_owner_and_thread_epochs(ringing, monkeypatch):
+    gw, store, route, pg, transfer = ringing
+    bridge = gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
+    store.route = replace(route, owner_epoch=2)
+    monkeypatch.setattr(store, "handback", lambda *_: ("employee", "fresh-evidence", 5), raising=False)
+    assert gw.release(*transfer).owner_epoch == 3
+    store.route = replace(route, owner_epoch=3, thread_epoch=5)
+    callbacks = gw.boundary.list_callbacks(**route.gateway())
+    assert gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge") == bridge
+    assert gw.boundary.list_callbacks(**route.gateway()) == callbacks
+    assert gw.ingest(replace(event(store.route, 1, "input_speech_started"), owner_epoch=3))["status"] == "ok"
+    assert pg.result["status"] == "CONNECTED" and gw._current(*transfer[:2])[0] == store.route
+
+
+@pytest.mark.parametrize("proof", [None, "", "  ", True])
+def test_bridge_requires_nonblank_evidence_before_advancing_local_transfer(ringing, monkeypatch, proof):
+    gw, _, _, pg, transfer = ringing
+    monkeypatch.setattr(gw.boundary, "apply_transfer_result", _refuse_transfer_call)
+    with pytest.raises(ValueError, match="connected evidence mismatch"):
+        gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref=proof)
+    assert pg.result["status"] == "RINGING"
+
+
+@pytest.mark.parametrize("proof", ["", "bridge"])
+def test_non_connected_transfer_rejects_connected_evidence(ringing, monkeypatch, proof):
+    gw, _, _, pg, transfer = ringing
+    monkeypatch.setattr(gw.boundary, "apply_transfer_result", _refuse_transfer_call)
+    with pytest.raises(ValueError, match="connected evidence mismatch"):
+        gw.transfer_result(*transfer, TransferState.RINGING, connected_ref=proof)
+    assert pg.result["status"] == "RINGING"
+
+
+@pytest.mark.parametrize("lost_ack,updated_directory", [(False, False), (True, False), (True, True)])
+def test_bridge_replay_checks_original_receipt_after_commit_failure(ringing, monkeypatch, lost_ack, updated_directory):
+    gw, store, route, pg, transfer = ringing
+    # 第一次交易查已受理的鍵，第二次交易記錄接通。分別模擬回滾與已提交但連線中斷。
+    if lost_ack:
+        pg.lost_ack.add(pg.commits + 2)
+    else:
+        pg.failure[pg.commits + 2] = ConnectionError("commit failed")
+    with pytest.raises(ConnectionError):
+        gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
+    assert pg.result["status"] == ("CONNECTED" if lost_ack else "RINGING")
+    assert gw.boundary.get_session(**route.gateway()).state is SessionState.HUMAN_CONTROLLED
+    if updated_directory:
+        store.route = replace(route, owner_epoch=2)
+    callbacks = gw.boundary.list_callbacks(**route.gateway())
+    original_lookup = gw.boundary.get_transfer_by_operation
+    lookups = []
+
+    def lookup(**scope):
+        assert not pg.open and scope == dict(route.gateway(), operation_key=pg.operation["local"])
+        lookups.append(scope)
+        return original_lookup(**scope)
+
+    monkeypatch.setattr(gw.boundary, "get_transfer_by_operation", lookup)
+    monkeypatch.setattr(gw.boundary, "apply_transfer_result", _refuse_transfer_call)
+    with pytest.raises(PermissionError):
+        gw.ingest(event(route, 1, "input_speech_started"))
+    with pytest.raises(PermissionError):
+        gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="other-bridge")
+    with pytest.raises(PermissionError):
+        gw.transfer_result(*transfer, TransferState.FAILED_NO_AGENT)
+    assert pg.result["status"] == ("CONNECTED" if lost_ack else "RINGING")
+    lookups.clear()
+    record = gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
+    assert len(lookups) == 1 and record.owner_epoch_after == 2
+    assert pg.result == dict(tenant_id=transfer[0], transfer_id=pg.operation["local"],
+                             status="CONNECTED", provider_result_ref="bridge")
+    assert gw.boundary.list_callbacks(**route.gateway()) == callbacks
+    store.route = replace(route, owner_epoch=2)
+    assert gw._current(*transfer[:2])[0] == store.route
+
+
+@pytest.fixture
+def interrupted_bridge(ringing, monkeypatch):
+    gw, _, _, pg, transfer = ringing
+    original = gw.boundary.apply_transfer_result
+
+    def lose_response(**payload):
+        original(**payload)
+        raise ConnectionError("gateway response lost")
+
+    monkeypatch.setattr(gw.boundary, "apply_transfer_result", lose_response)
+    with pytest.raises(ConnectionError, match="gateway response lost"):
+        gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
+    monkeypatch.setattr(gw.boundary, "apply_transfer_result", _refuse_transfer_call)
+    assert pg.result["status"] == "RINGING"
+    return ringing
+
+
+@pytest.mark.parametrize("change", [
+    dict(verification_tier=VerificationTier.LOOPBACK_SIMULATION), dict(transport=TransportKind.WEBRTC),
+    dict(tenant_id=uid()), dict(catalog_id="other"), dict(voice_session_id=uid()), dict(case_id=uid()),
+    dict(conversation_thread_id=uid()), dict(admission_epoch=2), dict(owner_epoch=3), dict(control_owner=ControlOwner.AI),
+])
+def test_bridge_replay_requires_original_session_and_human_owner(interrupted_bridge, monkeypatch, change):
+    gw, _, route, pg, transfer = interrupted_bridge
+    session = replace(gw.boundary.get_session(**route.gateway()), **change)
+    monkeypatch.setattr(gw.boundary, "get_session", lambda **_: session)
+    monkeypatch.setattr(gw.boundary, "get_transfer_by_operation", _refuse_transfer_call)
+    with pytest.raises(PermissionError):
+        gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
+    assert pg.result["status"] == "RINGING"
+
+
+@pytest.mark.parametrize("change", [
+    None, dict(tenant_id=uid()), dict(catalog_id="other"), dict(voice_session_id=uid()), dict(transfer_id=uid()),
+    dict(state=TransferState.RINGING), dict(connected_evidence_ref="other"), dict(owner_epoch_before=2),
+    dict(owner_epoch_after=3),
+])
+def test_bridge_replay_keeps_pending_when_receipt_is_missing_or_conflicting(interrupted_bridge, monkeypatch, change):
+    gw, _, route, pg, transfer = interrupted_bridge
+    original = gw.boundary.get_transfer_by_operation(**route.gateway(), operation_key=pg.operation["local"])
+    with monkeypatch.context() as patch:
+        receipt = replace(original, **change) if change else None
+        patch.setattr(gw.boundary, "get_transfer_by_operation", lambda **_: receipt)
+        with pytest.raises(PermissionError):
+            gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
+    assert pg.result["status"] == "RINGING"
+    assert gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge") == original
+
+
+def test_bridge_replay_rechecks_admission_after_receipt_lookup(interrupted_bridge, monkeypatch):
+    gw, store, route, pg, transfer = interrupted_bridge
+    lookup = gw.boundary.get_transfer_by_operation
+
+    def switch(**scope):
+        store.route = replace(route, identity_grant_id=uid())
+        return lookup(**scope)
+
+    monkeypatch.setattr(gw.boundary, "get_transfer_by_operation", switch)
+    with pytest.raises(PermissionError):
+        gw.transfer_result(*transfer, TransferState.BRIDGED_CONNECTED, connected_ref="bridge")
+    assert pg.result["status"] == "RINGING"
+
+
+@pytest.mark.parametrize(("tier", "gateway_tier"), [
+    (VerificationTier.CONTRACT_UNIT, VerificationTier.CONTRACT_UNIT),
+    (VerificationTier.LOOPBACK_SIMULATION, VerificationTier.LOOPBACK_SIMULATION),
+    (VerificationTier.REAL_MEDIA_CARRIER, VerificationTier.CONTRACT_UNIT),
+    (VerificationTier.REAL_MEDIA_CARRIER, VerificationTier.REAL_MEDIA_CARRIER),
+])
+def test_production_transfer_lookup_after_hangup_and_restart_requires_real_tier(native, monkeypatch, tier, gateway_tier):
+    """合成環境模擬正式租戶的查核，只讓可信路由與閘道都確認真實媒體層級的原鍵補記。"""
+    from services.application import threads
+    from services.conversations import transfer_evidence
+    from services.voice import gateway_store
+
+    gw, projection, route = native
+    b, key = route.binding, uid()
+    remote = gw.boundary.request_transfer(**route.gateway(), target_queue="travel:desk", operation_key=key)
+    gw.ingest(event(route, 1, "ended"))
+    closed = gw.boundary.get_session(**route.gateway())
+    assert closed.state is SessionState.CLOSED
+    gw._routes.clear()
+    projection.route = replace(route, tier=tier)
+    conn = SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: (1,), fetchall=lambda: []))
+    original_lookup = gw.boundary.get_transfer_by_operation
+    transactions, queries, linked = [], [], []
+
+    @contextmanager
+    def transaction(*_):
+        transactions.append(conn)
+        try:
+            yield conn
+        finally:
+            transactions.pop()
+
+    def session(**scope):
+        assert not transactions and scope == route.gateway()
+        queries.append("session")
+        return replace(closed, verification_tier=gateway_tier)
+
+    def lookup(**scope):
+        assert not transactions and scope == dict(route.gateway(), operation_key=key)
+        queries.append(key)
+        return original_lookup(**scope)
+
+    def append(tx, **event_data):
+        assert transactions == [conn] and tx is conn
+        assert event_data["event_type"] == "VoiceGateway.TransferRequested"
+        assert event_data["aggregate_id"] == route.session_id
+        linked.append(event_data["payload"])
+
+    monkeypatch.setattr(gw.boundary, "request_transfer", _refuse_transfer_call)
+    monkeypatch.setattr(gw.boundary, "get_session", session)
+    monkeypatch.setattr(gw.boundary, "get_transfer_by_operation", lookup)
+    gw.store = GatewayStore(voice=None, transaction=transaction, agent_options=None, segment=None)
+    monkeypatch.setattr(gateway_store.conversation_repository, "lock_thread", lambda *_: (b.tenant_id, "PRODUCTION"))
+    monkeypatch.setattr(gateway_store, "_existing_session", lambda *_: dict(id=route.session_id,
+                                                                           transport=route.transport.value))
+    monkeypatch.setattr(gateway_store.voice_repository, "lock_session_and_case", lambda *_, **kw: (None, None))
+    operation = dict(local=key, target_queue="travel:desk")
+    monkeypatch.setattr(gw.store, "unlinked_transfer", lambda *_: operation)
+    monkeypatch.setattr(gateway_store.outbox_inbox_repository, "append_next_outbox_event", append)
+    monkeypatch.setattr(threads.ThreadRuntime, "transaction", transaction)
+    monkeypatch.setattr(threads.ownership, "locked_lease", lambda *_, **kw: None)
+    monkeypatch.setattr(threads.text, "load_text_thread_state", lambda *_, **kw: dict(sessions=[dict(
+        session=dict(id=route.session_id), case=dict(id=b.case_id), provider_session_ref=b.provider_ref)]))
+    monkeypatch.setattr(transfer_evidence, "read_unlinked_dispatch", lambda *_, **kw: operation)
+    monkeypatch.setattr(transfer_evidence, "read_transfer_attempt_evidence", lambda *_, **kw:
+                        SimpleNamespace(status="REQUESTED", connection=None) if linked else None)
+    runtime = threads.ThreadRuntime(lambda: conn, lambda *_: True, "PRODUCTION",
+                                    voice=lambda *_: (gw, "desk"), provider_allowed=lambda *_: True)
+    result = runtime.transfer_evidence(SimpleNamespace(tenant_id=b.tenant_id), b.thread_id,
+                                       case_id=b.case_id, session_id=route.session_id, attempt_id=key)
+    real_route = tier is VerificationTier.REAL_MEDIA_CARRIER
+    verified = real_route and gateway_tier is tier
+    assert result == dict(status="REQUESTED" if verified else None, connected=False, connected_at=None)
+    assert queries == (["session"] if real_route else []) + ([key] if verified else [])
+    assert linked == ([dict(local=key, transfer_id=remote.transfer_id)] if verified else [])
+
+
+@pytest.mark.parametrize("change", [
+    dict(verification_tier=VerificationTier.LOOPBACK_SIMULATION), dict(transport=TransportKind.WEBRTC),
+    dict(tenant_id=uid()), dict(catalog_id="other"), dict(voice_session_id=uid()),
+    dict(conversation_thread_id=uid()), dict(case_id=uid()), dict(admission_epoch=2), dict(owner_epoch=2),
+])
+def test_transfer_lookup_rejects_mismatched_gateway_session_before_reading_receipt(native, monkeypatch, change):
+    gw, store, route = native
+    pg = Transfers(store, monkeypatch)
+    key = uid()
+    pg.operation = dict(local=key, target_queue="travel:desk")
+    record = replace(gw.boundary.get_session(**route.gateway()), **change)
+    monkeypatch.setattr(gw.boundary, "get_session", lambda **_: record)
+    monkeypatch.setattr(gw.boundary, "get_transfer_by_operation", _refuse_transfer_call)
+    monkeypatch.setattr(gw.boundary, "request_transfer", _refuse_transfer_call)
+    with pytest.raises(PermissionError):
+        gw.reconcile_transfer(route.binding.tenant_id, route.binding.provider_ref, key)
+    assert pg.linked is None and pg.failed == []
 
 
 def test_transfer_is_requested_once_between_two_commits(native, monkeypatch):

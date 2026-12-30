@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import json
 import os
 import re
@@ -8,10 +10,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from common import parse_iso_utc as _parse_iso
-from typing import Any
+from typing import Any, Callable
 
 from common import (
     ROOT,
@@ -31,7 +34,7 @@ from common import (
     write_json,
 )
 from github_command_parser import GitHubCommand, parse_command
-from control_plane.domain.chair_policy import CANCELLED_CI_RETRY, candidate_ci_recovery_identity
+from control_plane.domain.chair_policy import CANCELLED_CI_RETRY, HANDOFF_KEYS, candidate_ci_recovery_identity
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.usecases.task_board_commands import run_task_board_command
 from watch_events import render_wakeup_message
@@ -44,16 +47,18 @@ DEFAULT_WORKBENCH_BROWSER_PATHS = (
     ".github/workflows/workbench-browser.yml",
     "services/**",
     "scripts/run_full_v1.py",
+    "scripts/full_v1_recovery.py",
+    "scripts/ragflow_holdout.py",
     "db/**",
+    "docs/architecture/oss-inventory/environment.lock",
     "connectors/**",
+    "specs/domain/**/*.schema.json",
+    "specs/domain/error-codes.json",
     "specs/full_v1/shared/**",
-    "tests/db/conftest.py",
-    "tests/db/full_v1_acceptance/test_transfer_attempt_http.py",
-    "tests/db/full_v1_application/test_thread_http.py",
-    "tests/db/full_v1_conversations/test_text_channels_pg.py",
-    "tests/db/full_v1_execution/test_thread_lease.py",
-    "tests/db/full_v1_schema/test_thread.py",
-    "tests/db/full_v1_voice/test_travel_gateway_pg.py",
+    "specs/full_v1/voice/gateway/*.schema.json",
+    "specs/workbench/service-revision.schema.json",
+    "tests/db/**",
+    "tests/full_v1/**",
 )
 DEFAULT_FULL_CI_GATE: dict[str, Any] = {
     "enabled": True,
@@ -464,6 +469,19 @@ def run_gh_process(args: list[str], *, timeout_seconds: float) -> subprocess.Com
         return subprocess.CompletedProcess(["gh", *args], process.returncode or 0, stdout, stderr)
 
 
+_SYNC_FAILURES: contextvars.ContextVar[list[tuple[str, str]] | None] = contextvars.ContextVar(
+    "github_bus_sync_failures", default=None
+)
+
+
+def _record_sync_failure(exc: BaseException, *, kind: str | None = None) -> None:
+    failures = _SYNC_FAILURES.get()
+    if failures is None:
+        return
+    failure_kind = kind or ("offline" if isinstance(exc, GitHubBusOffline) else "error")
+    failures.append((failure_kind, trim_text(str(exc), 600)))
+
+
 def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
     if not command_exists("gh"):
         raise GitHubBusError("GitHub CLI `gh` is not installed.")
@@ -478,7 +496,9 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
     except subprocess.TimeoutExpired as exc:
         message = f"GitHub CLI timed out after {int(timeout_seconds)}s while running: gh {' '.join(args)}"
         if allow_offline:
-            raise GitHubBusOffline(message) from exc
+            offline = GitHubBusOffline(message)
+            _record_sync_failure(offline, kind="offline")
+            raise offline from exc
         raise GitHubBusError(message) from exc
     if proc.returncode == 0:
         return proc
@@ -490,7 +510,9 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
         or "dial tcp" in lowered
         or "no such host" in lowered
     ):
-        raise GitHubBusOffline(trim_text(combined, 600))
+        offline = GitHubBusOffline(trim_text(combined, 600))
+        _record_sync_failure(offline, kind="offline")
+        raise offline
     raise GitHubBusError(trim_text(combined, 600))
 
 
@@ -857,7 +879,8 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
         # Never fall back to an owner/current branch or another PR when the
         # locked identity is absent or the live observation cannot confirm it.
         if (
-            not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)
+            task_pr["url"] != f"https://github.com/{repo}/pull/{task_pr['number']}"
+            or not re.fullmatch(r"[0-9a-f]{40}", candidate_sha)
             or not candidate_branch
             or candidate_branch == "not_applicable"
             or task.get("mutates_canonical") is False
@@ -999,8 +1022,12 @@ def upsert_review_pr(config: dict[str, Any], bus_state: dict[str, Any], status: 
     # A PR only becomes ready once `handoff` locked the candidate SHA. Previous
     # owner checkpoints are never candidates, so they cannot start full CI.
     if pr.get("number"):
-        sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         observation = candidate_pr_observation(repo, int(pr["number"]))
+        # 完整檢查之後才加的標籤會產生較新的略過執行，GitHub 可能因此不認先前的必要檢查。
+        # 分類標籤只供瀏覽，同版已有完整檢查或無法確認時不再補加。
+        if labels and _full_run_present_or_unknown(repo, observation):
+            labels = []
+        sync_optional_pr_metadata(config, repo, task, int(pr["number"]), labels)
         if observation.get("isDraft"):
             run_gh(["pr", "ready", str(pr["number"]), "--repo", repo])
 
@@ -1057,7 +1084,7 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             "--repo",
             repo,
             "--json",
-            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,statusCheckRollup,changedFiles",
+            "url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeStateStatus,reviewDecision,autoMergeRequest,mergeCommit,statusCheckRollup,changedFiles",
         ]
     )
     if not isinstance(data, dict):
@@ -1079,8 +1106,9 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             if not pages or any(not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) for page in pages):
                 raise GitHubBusError("GitHub did not return workflow run metadata")
             data["workflowRuns"] = [run for page in pages for run in page["workflow_runs"]]
-        except GitHubBusError:
+        except GitHubBusError as exc:
             # Missing provenance cannot prove either supersession or a pass.
+            _record_sync_failure(exc)
             data["workflowRunLookupFailed"] = True
     return data
 
@@ -1113,6 +1141,27 @@ def _non_full_run(run: dict[str, Any]) -> str:
             kind = _pr_run_kind(run, run.get("display_title") if name == spec["workflow"] else name)
             return kind if kind != "pr-full" else ""
     return ""
+
+
+def _full_run_present_or_unknown(repo: str, observation: dict[str, Any]) -> bool:
+    """同版是否已有完整檢查。查不到執行紀錄時也回 True。"""
+    if observation.get("workflowRunLookupFailed"):
+        return True
+    head = str(observation.get("headRefOid") or "")
+    runs = observation.get("workflowRuns")
+    if runs is None:
+        # rollup 沒有 Actions 網址時，觀測不會查執行紀錄。剛啟動的完整檢查就可能如此。
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            return True
+        try:
+            runs = fetch_head_workflow_runs(repo, head)
+        except (GitHubBusError, ValueError):
+            return True
+    return any(
+        isinstance(run, dict) and run.get("head_sha") == head
+        and "pr-full" in {_pr_run_kind(run, run.get("name")), _pr_run_kind(run, run.get("display_title"))}
+        for run in runs
+    )
 
 
 def _run_context(run: dict[str, Any], prs: list[dict[str, Any]]) -> tuple[Any, ...]:
@@ -1256,6 +1305,8 @@ def candidate_pr_for_task(
     candidate_sha = str(task.get("candidate_sha") or "").strip()
     task_pr = bound_task_pr(task, branch, candidate_sha)
     if task_pr:
+        if task_pr["url"] != f"https://github.com/{repo}/pull/{task_pr['number']}":
+            return None
         entry["review_pr"] = task_pr
         return int(task_pr["number"])
 
@@ -1554,6 +1605,7 @@ def evaluate_full_ci_gate(
         try:
             raw_runs = fetch_head_workflow_runs(repo, candidate_sha)
         except GitHubBusError as exc:
+            _record_sync_failure(exc)
             return {
                 **base,
                 "lookup_failed": True,
@@ -1612,6 +1664,7 @@ def evaluate_full_ci_gate(
                     repo, number, expected_count=expected_count
                 )
             except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 return {
                     **base,
                     "lookup_failed": True,
@@ -1631,6 +1684,7 @@ def evaluate_full_ci_gate(
                     repo, number, expected_count=raw_files
                 )
             except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 return {
                     **base,
                     "lookup_failed": True,
@@ -2178,13 +2232,17 @@ def _record_full_ci_observed_workflows(
         candidate_sha=candidate_sha,
         operation_key=operation_key,
     )
-    if not same_obs or (existing_obs or {}).get("workflows") != merged_observed:
+    created = dict(existing_obs.get("created_at") or {}) if same_obs else {}
+    created.update({item["workflow"]: item["created_at"] for item in required_items if item.get("created_at")})
+    if (not same_obs or existing_obs.get("workflows") != merged_observed
+            or existing_obs.get("created_at") != created):
         entry["full_ci_observed"] = {
             "repo": repo,
             "pr": number,
             "candidate_sha": candidate_sha,
             "operation_key": operation_key,
             "workflows": merged_observed,
+            "created_at": created,
             "updated_at": _iso_now_dt().isoformat().replace("+00:00", "Z"),
         }
         changed = True
@@ -2293,6 +2351,208 @@ def _record_full_ci_trigger_retry(
     _persist_bus_state_if_configured(config, bus_state)
 
 
+def _candidate_full_ci_gate(
+    config: dict[str, Any], entry: dict[str, Any], repo: str, number: int, task: dict[str, Any],
+    observation: dict[str, Any],
+) -> dict[str, Any]:
+    """同步各入口共用同一排序，已觀測的新執行暫時漏列時不能退回較舊結果。"""
+    sha = task["candidate_sha"]
+    gate = evaluate_full_ci_gate(config, repo, number, sha, observation,
+                                 candidate_branch=str(task.get("candidate_branch") or ""))
+    prior = entry.get("full_ci_observed")
+    if not _same_full_ci_operation(prior, repo=repo, number=number, candidate_sha=sha,
+                                   operation_key=_full_ci_operation_key(config, repo, number, sha)):
+        return gate
+    for item in gate["workflows"]:
+        name = item["workflow"]
+        known = (prior.get("workflows") or {}).get(name)
+        created = _parse_iso((prior.get("created_at") or {}).get(name))
+        if not created or not isinstance(known, int) or not item.get("created_at"):
+            continue
+        if (_parse_iso(item["created_at"]), item["run_id"]) < (created, known):
+            gate.update(satisfied=False, failed=False, lookup_failed=True, workflow_runs_verified=False,
+                        reason="newer_workflow_not_visible",
+                        detail=f"Missing previously observed '{name}' run {known}. Waiting for current evidence.")
+            break
+    return gate
+
+
+def _current_approval(task: dict[str, Any], repo: str, number: int) -> bool:
+    """看板已核准的原交接，包含可被 start 撤銷的世代。"""
+    identity = {key: task.get(key) for key in HANDOFF_KEYS}
+    return (
+        all(isinstance(value, str) and value.strip() for value in identity.values())
+        and task.get("candidate_review_handoff") == identity
+        and identity["owner"].casefold() != identity["reviewer"].casefold()
+        and task.get("status") == "integrating" and task.get("mutates_canonical") is not False
+        and not task.get("merge_sha") and not task.get("candidate_ci_repair")
+        and task.get("pr_url") == f"https://github.com/{repo}/pull/{number}"
+        and task.get("ci_sha") == task.get("reviewed_sha") == identity["candidate_sha"]
+    )
+
+
+def _verified_pr_run(
+    repo: str, number: int, observation: dict[str, Any], item: dict[str, Any], run: dict[str, Any], kind: str,
+) -> bool:
+    """將 Actions run 與同庫 PR、工作流和完整動態名稱一起核對。"""
+    title = f"{kind} {observation['headRefOid']}"
+    prs = run.get("pull_requests")
+    if not isinstance(prs, list):
+        return False
+    matching = [pr for pr in prs if isinstance(pr, dict) and pr.get("number") == number]
+    if len(matching) != 1:
+        return False
+    pr = matching[0]
+    head = pr.get("head", {})
+    if (not isinstance(head, dict) or head.get("sha", run.get("head_sha")) != observation.get("headRefOid")
+            or head.get("ref", run.get("head_branch")) != observation.get("headRefName")):
+        return False
+    return (
+        type(run.get("workflow_id")) is int and run["workflow_id"] > 0
+        and run.get("path") == item["path"] and run.get("event") == "pull_request"
+        and run.get("head_branch") == observation.get("headRefName") and run.get("head_sha") == observation["headRefOid"]
+        and run.get("name") in (item["workflow"], title) and run.get("display_title") == title
+        and run.get("html_url") == f"https://github.com/{repo}/actions/runs/{run['id']}"
+        and all(key not in run or isinstance(run[key], dict) and run[key].get("full_name") == repo
+                for key in ("repository", "head_repository"))
+        and isinstance(pr.get("base"), dict) and pr["base"].get("ref") == observation["baseRefName"]
+    )
+
+
+def _verified_full_jobs(
+    repo: str, number: int, observation: dict[str, Any], item: dict[str, Any], run: dict[str, Any],
+) -> datetime | None:
+    """完整閘門已判定成功，再核對每項實際來源與最後完成時間。"""
+    if not _verified_pr_run(repo, number, observation, item, run, "pr-full"):
+        return None
+    checks = _latest_checks_by_run_job(observation["statusCheckRollup"])
+    created = completed = _parse_iso(run["created_at"])
+    for name in item["required_jobs"]:
+        check = checks[(run["id"], name)]
+        started, finished = _parse_iso(check.get("startedAt")), _parse_iso(check.get("completedAt"))
+        if (check.get("__typename") != "CheckRun" or check.get("workflowName") != item["workflow"]
+                or not check["detailsUrl"].startswith(run["html_url"] + "/job/")
+                or not started or not finished or not created <= started <= finished):
+            return None
+        completed = max(completed, finished)
+    return completed
+
+
+def _shadow_recovery_proof(
+    config: dict[str, Any], repo: str, number: int, task: dict[str, Any],
+    observation: dict[str, Any], gate: dict[str, Any],
+) -> dict[str, Any] | None:
+    """只在本輪完整成功、保護仍受阻且唯一缺口為較晚的略過標籤時允許一次恢復。"""
+    if (not gate["satisfied"] or not verified_candidate_source(config, task, observation)
+            or observation.get("mergeStateStatus") != "BLOCKED" or observation.get("autoMergeRequest", True) is not None
+            or not _current_approval(task, repo, number)):
+        return None
+    gaps = evaluate_merge_readiness(repo, number, observation).get("shadowed_checks")
+    if not gaps:
+        return None
+    runs = {run["id"]: run for run in observation["workflowRuns"]}
+    required = {item["run_id"]: item for item in gate["workflows"] if item["required"]}
+    shadows = []
+    for gap in gaps:
+        item = required.get(gap["source_run_id"])
+        newer = runs[gap["newer_run_id"]]
+        if (not item or gap["context"] not in item["required_jobs"]
+                or newer["workflow_id"] != runs[item["run_id"]]["workflow_id"]
+                or not _verified_pr_run(repo, number, observation, item, newer, "pr-label-only")
+                or newer.get("status") != "completed" or newer.get("conclusion") != "skipped"):
+            return None
+        skipped = [check for check in observation["statusCheckRollup"]
+                   if isinstance(check, dict) and action_run_id(check) == newer["id"]]
+        if not skipped or not all(
+            check.get("__typename") == "CheckRun" and check.get("workflowName") == item["workflow"]
+            and check.get("name") and check["name"] != gap["context"]
+            and check.get("status") == "COMPLETED" and check.get("conclusion") == "SKIPPED"
+            and check["detailsUrl"].startswith(newer["html_url"] + "/job/") for check in skipped
+        ):
+            return None
+        shadows.append(_parse_iso(newer["created_at"]))
+    first_shadow = min(shadows)
+    baseline = {}
+    for run_id, item in required.items():
+        run = runs[run_id]
+        completed = _verified_full_jobs(repo, number, observation, item, run)
+        if not completed or completed >= first_shadow:
+            return None
+        baseline[item["workflow"]] = {"path": item["path"], "workflow_id": run["workflow_id"], "run_id": run_id}
+    # 不能讓較晚的略過掩蓋另一個尚未產生 CheckRun 的在途或失敗執行。
+    for run in runs.values():
+        created = _parse_iso(run.get("created_at"))
+        if (not created or run.get("status") != "completed"
+                or (created >= first_shadow and run.get("conclusion") not in {"success", "skipped"})):
+            return None
+    # 查詢 GitHub 期間 owner 可能已撤銷或重交同一 SHA。每次寫入前均重讀看板。
+    latest = next((row for row in load_status(config).get("tasks", []) if row.get("id") == task["id"]), {})
+    if (not _current_approval(latest, repo, number)
+            or latest["candidate_review_handoff"] != task["candidate_review_handoff"]):
+        return None
+    return {"handoff": task["candidate_review_handoff"], "checks": gaps, "baseline": baseline,
+            "after": max(shadows).isoformat()}
+
+
+def _shadow_trigger(entry: dict[str, Any], repo: str, number: int, sha: str) -> dict[str, Any] | None:
+    trigger = entry.get("full_ci_trigger") or {}
+    if (trigger.get("recovery") and trigger.get("repo") == repo and trigger.get("pr") == number
+            and trigger.get("candidate_sha") == sha):
+        return trigger
+    return None
+
+
+def _require_replacement_runs(
+    config: dict[str, Any], entry: dict[str, Any], repo: str, number: int, task: dict[str, Any],
+    observation: dict[str, Any], gate: dict[str, Any],
+) -> None:
+    """恢復後舊綠燈不得證明新執行。收據可用於去重，合併仍須本輪逐項查得。"""
+    trigger = _shadow_trigger(entry, repo, number, task["candidate_sha"])
+    if not trigger or gate["lookup_failed"]:
+        return
+    recovery = trigger["recovery"]
+    baseline = recovery["baseline"]
+    runs = {run["id"]: run for run in observation.get("workflowRuns") or [] if isinstance(run, dict) and "id" in run}
+    observed = trigger.setdefault("observed_workflows", {})
+    current = {}
+    for item in gate["workflows"]:
+        name = item["workflow"]
+        run = runs.get(item.get("run_id"))
+        old = baseline.get(name)
+        if (not item["required"] or not run or not old or item["path"] != old["path"]
+                or run.get("workflow_id") != old["workflow_id"] or run["id"] == old["run_id"]
+                or _parse_iso(item["created_at"]) <= _parse_iso(recovery["after"])
+                or not _verified_pr_run(repo, number, observation, item, run, "pr-full")
+                or (gate["satisfied"] and not _verified_full_jobs(repo, number, observation, item, run))):
+            continue
+        current[name] = run["id"]
+    observed.update(current)
+    missing = sorted(baseline.keys() - current.keys())
+    trigger["missing_workflows"] = missing
+    deadline = _parse_iso(trigger.get("run_wait_deadline"))
+    if missing and trigger["state"] == "triggered" and deadline and _iso_now_dt() >= deadline:
+        trigger.update(state="unobserved_timeout", timed_out_at=utc_now(),
+                       last_error=f"Missing replacement workflows: {missing}. Reconcile only, no label retry.")
+        write_activity_log(config, {
+            "type": "candidate_full_ci_trigger_unobserved", "task_id": task["id"], "github_pr": number,
+            "candidate_sha": task["candidate_sha"], "operation_key": trigger["operation_key"],
+            "missing_workflows": missing, "message": trigger["last_error"],
+        })
+    if not missing and trigger["state"] != "run_observed":
+        trigger.update(state="run_observed", run_observed_at=utc_now(), reconciled_from=trigger["state"], last_error=None)
+        write_activity_log(config, {
+            "type": "candidate_full_ci_run_observed", "task_id": task["id"], "github_pr": number,
+            "candidate_sha": task["candidate_sha"], "operation_key": trigger["operation_key"],
+            "observed_workflows": current,
+        })
+    if gate["satisfied"] and (
+        missing or not (_current_approval(task, repo, number) or _cancelled_full_ci_retry(task, entry))
+        or not verified_candidate_source(config, task, observation)
+    ):
+        gate.update(satisfied=False, reason="required_check_recovery_pending",
+                    detail=f"Waiting for full CI after {recovery['after']} on the approved PR. Missing: {missing}.")
+
+
 def trigger_candidate_full_ci(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -2336,8 +2596,47 @@ def trigger_candidate_full_ci(
         )
         same_sha = same_operation
         existing_state = str(existing.get("state") or "") if same_operation else ""
-        if existing_state in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES:
+        recovery_fields = {}
+        previous = _shadow_trigger(entry, repo, number, candidate_sha)
+        if previous and previous["state"] != "removing_stale_label":
+            # 此操作只送一次。即使逾時後標籤已不在，也不能假設先前的 add 沒有生效。
+            if previous["state"] in {"dispatching", "unknown"}:
+                try:
+                    present = previous["label"] in fetch_pr_labels(repo, number)
+                except GitHubBusError as exc:
+                    _record_sync_failure(exc)
+                    continue
+                if present:
+                    started = _parse_iso(previous["dispatched_at"])
+                    previous.update(state="triggered", reconciled_from=previous["state"], last_error=None,
+                                    triggered_at=previous["dispatched_at"],
+                                    run_wait_deadline=(started + timedelta(seconds=run_appearance_timeout)).isoformat())
+                    write_activity_log(config, {
+                        "type": "candidate_full_ci_trigger_reconciled", "task_id": task_id, "github_pr": number,
+                        "candidate_sha": candidate_sha, "operation_key": previous["operation_key"],
+                        "reconciled_from": previous["reconciled_from"],
+                    })
+                    _persist_bus_state_if_configured(config, bus_state)
+                    changed = True
             continue
+        # 合併判讀在觸發之後。上輪診斷只提示重查，不能當成送出依據。
+        recheck = previous is not None or existing_state in _FULL_CI_GATE_TERMINAL_TRIGGER_STATES
+        if recheck:
+            if (not (entry.get("merge_readiness") or {}).get("shadowed_checks")
+                    or not (config.get("github_bus", {}).get("auto_merge") or {}).get("enabled")
+                    or not (config.get("paths") or {}).get("github_bus_state")
+                    or not (config.get("paths") or {}).get("status_file")
+                    or method != "label" or label != "ci-full" or not _current_approval(task, repo, number)
+                    or (not previous and task.get("ci_status") != "success")):
+                continue
+            try:
+                recovery_labels = fetch_pr_labels(repo, number)
+            except GitHubBusError as exc:
+                _record_sync_failure(exc)
+                continue
+            if previous and label in recovery_labels:
+                # 移除回執不明，仍見原標籤時不得再移除一次。
+                continue
         if existing_state in {"retry_pending", "unknown", "removing_stale_label"}:
             next_retry_at = _parse_iso(existing.get("next_retry_at"))
             if next_retry_at and _iso_now_dt() < next_retry_at:
@@ -2346,6 +2645,9 @@ def trigger_candidate_full_ci(
         try:
             observation = candidate_pr_observation(repo, number)
         except GitHubBusError as exc:
+            _record_sync_failure(exc)
+            if recheck:
+                continue
             if existing_state in {"triggered", "dispatching"}:
                 continue
             if existing_state in {"unknown", "removing_stale_label"}:
@@ -2369,10 +2671,7 @@ def trigger_candidate_full_ci(
         if str(observation.get("headRefOid") or "") != candidate_sha:
             continue
 
-        gate = evaluate_full_ci_gate(
-            config, repo, number, candidate_sha, observation,
-            candidate_branch=str(task.get("candidate_branch") or ""),
-        )
+        gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
         entry["full_ci_gate"] = gate
         _log_full_ci_gate_evaluation(config, entry, task_id, number, gate)
 
@@ -2385,6 +2684,8 @@ def trigger_candidate_full_ci(
             continue
 
         if gate["lookup_failed"] and not gate.get("workflow_runs_verified"):
+            if recheck:
+                continue
             if existing_state in {"triggered", "dispatching"}:
                 continue
             if existing_state in {"unknown", "removing_stale_label"}:
@@ -2438,7 +2739,17 @@ def trigger_candidate_full_ci(
         ]
         all_required_observed = not missing_workflows
 
-        if gate["satisfied"] or all_required_observed or gate["failed"]:
+        if recheck:
+            proof = _shadow_recovery_proof(config, repo, number, task, observation, gate)
+            if not proof or (previous and previous["recovery"] != proof):
+                continue
+            recovery_fields = {"repo": repo, "recovery": proof}
+            operation_key += ":shadow:" + _digest(proof)
+            existing_state = "removing_stale_label" if previous else ""
+            same_sha = False
+            merged_observed_workflows = {}
+            missing_workflows = required_workflow_names
+        elif gate["satisfied"] or all_required_observed or gate["failed"]:
             if gate["satisfied"] and existing_state not in {
                 "triggered",
                 "dispatching",
@@ -2663,7 +2974,8 @@ def trigger_candidate_full_ci(
                     continue
                 try:
                     current_labels = fetch_pr_labels(repo, number)
-                except GitHubBusError:
+                except GitHubBusError as exc:
+                    _record_sync_failure(exc)
                     continue
                 label_present = label in current_labels
                 unobserved_retries = int(existing.get("unobserved_recovery_attempts") or 0)
@@ -2777,8 +3089,8 @@ def trigger_candidate_full_ci(
             changed = True
             continue
 
-        labels_fetched = False
-        current_labels: list[str] = []
+        labels_fetched = recheck
+        current_labels: list[str] = recovery_labels if recheck else []
         had_stale_label = False
         unobserved_retries = int(existing.get("unobserved_recovery_attempts") or 0) if same_sha else 0
         next_attempts = (int(existing.get("attempts") or 0) + 1) if same_sha else 1
@@ -2794,7 +3106,8 @@ def trigger_candidate_full_ci(
                 continue
             try:
                 current_labels = fetch_pr_labels(repo, number)
-            except GitHubBusError:
+            except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 continue
             labels_fetched = True
             label_present = label in current_labels
@@ -2870,6 +3183,7 @@ def trigger_candidate_full_ci(
             try:
                 current_labels = fetch_pr_labels(repo, number)
             except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 _record_full_ci_trigger_retry(
                     config, bus_state, entry, task_id, number, candidate_sha,
                     method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
@@ -2937,6 +3251,7 @@ def trigger_candidate_full_ci(
                 try:
                     current_labels = fetch_pr_labels(repo, number)
                 except GitHubBusError as exc:
+                    _record_sync_failure(exc)
                     if existing_state == "removing_stale_label":
                         _record_full_ci_trigger_retry(
                             config, bus_state, entry, task_id, number, candidate_sha,
@@ -2959,6 +3274,7 @@ def trigger_candidate_full_ci(
                 had_stale_label = True
                 now_iso = _iso_now_dt().isoformat().replace("+00:00", "Z")
                 entry["full_ci_trigger"] = {
+                    **recovery_fields,
                     "operation_key": operation_key,
                     "candidate_sha": candidate_sha,
                     "pr": number,
@@ -2976,11 +3292,13 @@ def trigger_candidate_full_ci(
                 try:
                     run_gh(["pr", "edit", str(number), "--repo", repo, "--remove-label", label])
                 except GitHubBusError as exc:
+                    _record_sync_failure(exc, kind="error")
                     _record_full_ci_trigger_retry(
                         config, bus_state, entry, task_id, number, candidate_sha,
                         method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
                         state="removing_stale_label", outcome="unknown", operation_key=operation_key,
                         extra_fields={
+                            **recovery_fields,
                             "had_stale_label": True,
                             "unobserved_recovery_attempts": unobserved_retries,
                         },
@@ -2988,12 +3306,23 @@ def trigger_candidate_full_ci(
                     )
                     changed = True
                     continue
+                if recheck:
+                    # 兩次外部寫入之間可能有人推送新 head 或先啟動完整執行。
+                    try:
+                        fresh = candidate_pr_observation(repo, number)
+                        fresh_gate = _candidate_full_ci_gate(config, entry, repo, number, task, fresh)
+                    except GitHubBusError as exc:
+                        _record_sync_failure(exc)
+                        continue
+                    if _shadow_recovery_proof(config, repo, number, task, fresh, fresh_gate) != proof:
+                        continue
             elif existing_state == "removing_stale_label":
                 had_stale_label = bool(existing.get("had_stale_label", True))
 
         now_dt = _iso_now_dt()
         now_iso = now_dt.isoformat().replace("+00:00", "Z")
         entry["full_ci_trigger"] = {
+            **recovery_fields,
             "operation_key": operation_key,
             "candidate_sha": candidate_sha,
             "pr": number,
@@ -3012,11 +3341,13 @@ def trigger_candidate_full_ci(
         try:
             _add_full_ci_label(repo, number, label)
         except GitHubBusError as exc:
+            _record_sync_failure(exc, kind="error")
             _record_full_ci_trigger_retry(
                 config, bus_state, entry, task_id, number, candidate_sha,
                 method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
                 state="unknown", outcome="unknown", operation_key=operation_key,
                 extra_fields={
+                    **recovery_fields,
                     "had_stale_label": had_stale_label,
                     "dispatched_at": now_iso,
                     "unobserved_recovery_attempts": unobserved_retries,
@@ -3029,6 +3360,7 @@ def trigger_candidate_full_ci(
         done_dt = _iso_now_dt()
         done_iso = done_dt.isoformat().replace("+00:00", "Z")
         entry["full_ci_trigger"] = {
+            **recovery_fields,
             "operation_key": operation_key,
             "candidate_sha": candidate_sha,
             "pr": number,
@@ -3052,6 +3384,7 @@ def trigger_candidate_full_ci(
             config,
             {
                 "type": "candidate_full_ci_triggered",
+                **recovery_fields,
                 "task_id": task_id,
                 "candidate_sha": candidate_sha,
                 "github_pr": number,
@@ -3234,6 +3567,9 @@ def reconcile_candidate_lifecycle(
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
         observation = candidate_pr_observation(repo, number)
+        if task.get("pr_url") and observation.get("url") and task["pr_url"] != observation["url"]:
+            # 交審已綁定的 PR 不可經 reconcile-candidate 換成另一份觀測的來源。
+            continue
         head_sha = str(observation.get("headRefOid") or "").strip()
         if head_sha != candidate_sha:
             # A PR branch remains mutable after handoff.  Its next ordinary
@@ -3281,14 +3617,8 @@ def reconcile_candidate_lifecycle(
             and not terminal
             and str(observation.get("state") or "").upper() == "OPEN"
         ):
-            gate = evaluate_full_ci_gate(
-                config,
-                repo,
-                number,
-                candidate_sha,
-                observation,
-                candidate_branch=str(task.get("candidate_branch") or ""),
-            )
+            gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
+            _require_replacement_runs(config, entry, repo, number, task, observation, gate)
             # gate.failed 也包含取消。部分重跑或缺資料時保留原證據，真正失敗才覆蓋並停止重查。
             if retrying_cancelled_full_ci:
                 if gate["satisfied"]:
@@ -3420,6 +3750,418 @@ def reconcile_candidate_lifecycle(
     return changed
 
 
+# gh 只在這些狀態直接合併。其他狀態會改為申請自動合併，儲存庫未開放時必遭拒絕。
+_DIRECT_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS", "UNSTABLE"})
+# 回執不明時，重新觀測仍未合併才可再送。相同條件最多送出這個次數。
+_MAX_UNKNOWN_MERGE_RECEIPTS = 3
+_MERGE_FACTS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    autoMergeAllowed squashMergeAllowed
+    pullRequest(number: $number) {
+      headRefOid baseRefName mergeStateStatus reviewDecision
+      baseRef {
+        branchProtectionRule {
+          requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution
+          requiredStatusChecks { context app { slug } }
+          requiresCommitSignatures requiresDeployments lockBranch requiresStrictStatusChecks
+          requiresApprovingReviews requiredApprovingReviewCount requiresCodeOwnerReviews
+          requiresLinearHistory restrictsPushes
+        }
+        rules(first: 100) {
+          pageInfo { hasNextPage }
+          nodes { type repositoryRuleset { updatedAt } parameters {
+            ... on RequiredStatusChecksParameters {
+              strictRequiredStatusChecksPolicy requiredStatusChecks { context integrationId }
+            }
+          } }
+        }
+      }
+    }
+  }
+}
+"""
+_MERGE_REFUSALS = tuple(
+    (reason, re.compile(pattern, re.IGNORECASE))
+    for reason, pattern in (
+        ("auto_merge_unsupported", r"auto[- ]merge is not allowed"),
+        ("required_check_unsatisfied", r"required status check"),
+        ("review_required", r"approving review|review is required|changes requested"),
+        ("merge_conflict", r"merge conflict|cannot be cleanly created"),
+        ("candidate_or_base_changed", r"(head|base) branch was modified|head sha|expected head"),
+        ("draft", r"still a draft|in draft"),
+        ("branch_protection", r"base branch policy prohibits|protected branch|repository rule"),
+    )
+)
+
+
+def _merge_refusal_reason(text: str) -> str:
+    """GitHub 明確拒絕才有原因。逾時、連線錯誤和未知訊息都回空字串。"""
+    return next((reason for reason, pattern in _MERGE_REFUSALS if pattern.search(text)), "")
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+_PROTECTION_FLAGS = (
+    "requiresStatusChecks", "requiresConversationResolution", "requiresCommitSignatures", "requiresDeployments",
+    "lockBranch", "requiresStrictStatusChecks", "requiresApprovingReviews", "requiresCodeOwnerReviews",
+    "requiresLinearHistory", "restrictsPushes",
+)
+
+
+def _normal_protection(rule: Any) -> dict[str, Any] | None:
+    """分支保護的可比對內容。None 代表回應殘缺，空字典代表確實沒有保護規則。"""
+    if rule is None:
+        return {}
+    if not isinstance(rule, dict) or not all(isinstance(rule.get(flag), bool) for flag in _PROTECTION_FLAGS):
+        return None
+    known = {flag: rule[flag] for flag in _PROTECTION_FLAGS}
+    # 次數與清單只有在對應規則啟用時才必須有值。
+    if rule["requiresApprovingReviews"]:
+        if not isinstance(rule.get("requiredApprovingReviewCount"), int):
+            return None
+        known["requiredApprovingReviewCount"] = rule["requiredApprovingReviewCount"]
+    if rule["requiresStatusChecks"]:
+        contexts = rule.get("requiredStatusCheckContexts")
+        if not isinstance(contexts, list) or not all(isinstance(context, str) for context in contexts):
+            return None
+        known["requiredStatusCheckContexts"] = sorted(set(contexts))
+    return known
+
+
+def _normal_rule(rule: Any) -> dict[str, Any] | None:
+    """ruleset 單一規則的可比對內容。None 代表回應殘缺。"""
+    if not isinstance(rule, dict) or not isinstance(rule.get("type"), str):
+        return None
+    contexts: list[str] = []
+    if rule["type"] == "REQUIRED_STATUS_CHECKS":
+        checks = (rule.get("parameters") or {}).get("requiredStatusChecks")
+        if not isinstance(checks, list) or not all(
+            isinstance(check, dict) and isinstance(check.get("context"), str) for check in checks
+        ):
+            return None
+        contexts = sorted({check["context"] for check in checks})
+    return {
+        "type": rule["type"], "contexts": contexts,
+        "updated_at": (rule.get("repositoryRuleset") or {}).get("updatedAt"),
+    }
+
+
+def _only_check_requirements(base_ref: dict[str, Any], protection: dict[str, Any]) -> bool:
+    """恢復需要完整的規則與來源。其餘限制可能另有阻礙，保留原本的唯讀診斷。"""
+    rules = base_ref["rules"]
+    if (rules.get("pageInfo") or {}).get("hasNextPage") is not False:
+        return False
+    if any(protection.get(flag) for flag in _PROTECTION_FLAGS if flag != "requiresStatusChecks"):
+        return False
+    if protection.get("requiresStatusChecks"):
+        checks = base_ref["branchProtectionRule"].get("requiredStatusChecks")
+        if not isinstance(checks, list) or not checks or not all(
+            isinstance(check, dict) and isinstance(check.get("context"), str) and "app" in check
+            and (check["app"] is None or isinstance(check["app"], dict) and check["app"].get("slug") == "github-actions")
+            for check in checks
+        ):
+            return False
+        if {check["context"] for check in checks} != set(protection["requiredStatusCheckContexts"]):
+            return False
+    for rule in rules["nodes"]:
+        if rule["type"] != "REQUIRED_STATUS_CHECKS":
+            return False
+        params = rule["parameters"]
+        # 規則集若限定 integration，僅靠動態工作流名稱不能證明該 App 身分。
+        if (params.get("strictRequiredStatusChecksPolicy") is not False or not params["requiredStatusChecks"]
+                or any(check.get("integrationId", "unknown") is not None for check in params["requiredStatusChecks"])):
+            return False
+    return True
+
+
+def _merge_facts(repo: str, number: int) -> dict[str, Any]:
+    owner, _, name = repo.partition("/")
+    try:
+        payload = gh_json([
+            "api", "graphql", "-f", f"query={_MERGE_FACTS_QUERY}",
+            "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
+        ])
+    except ValueError as exc:
+        raise GitHubBusError(f"GitHub returned invalid merge requirements for PR #{number}") from exc
+    data = payload.get("data") if isinstance(payload, dict) else None
+    repository = data.get("repository") if isinstance(data, dict) else None
+    pull = repository.get("pullRequest") if isinstance(repository, dict) else None
+    if not isinstance(pull, dict) or not all(
+        isinstance(repository.get(key), bool) for key in ("autoMergeAllowed", "squashMergeAllowed")
+    ):
+        raise GitHubBusError(f"GitHub did not return merge requirements for PR #{number}")
+    base_ref = pull.get("baseRef")
+    nodes = (base_ref.get("rules") or {}).get("nodes") if isinstance(base_ref, dict) else None
+    ruleset = [_normal_rule(rule) for rule in nodes] if isinstance(nodes, list) else [None]
+    # 沒有保護規則時 GitHub 明確回 null 與空清單。缺欄或殘缺的回應不能當成規則已移除。
+    protection = (
+        _normal_protection(base_ref["branchProtectionRule"])
+        if isinstance(base_ref, dict) and "branchProtectionRule" in base_ref else None
+    )
+    if protection is None or None in ruleset:
+        raise GitHubBusError(f"GitHub returned incomplete branch rules for PR #{number}")
+    contexts = list(protection.get("requiredStatusCheckContexts") or [])
+    rules = [
+        label for field, label in (
+            ("requiresConversationResolution", "conversation resolution"),
+            ("requiresCommitSignatures", "signed commits"),
+            ("requiresDeployments", "required deployments"),
+            ("lockBranch", "locked branch"),
+        ) if protection.get(field)
+    ]
+    for rule in ruleset:
+        if rule["type"] == "REQUIRED_STATUS_CHECKS":
+            contexts.extend(rule["contexts"])
+        else:
+            rules.append(f"ruleset {rule['type']}")
+    return {
+        "auto_merge_allowed": repository["autoMergeAllowed"],
+        "head": pull.get("headRefOid"),
+        "base": pull.get("baseRefName"),
+        "merge_state": str(pull.get("mergeStateStatus") or "").upper(),
+        "review_decision": str(pull.get("reviewDecision") or "").upper(),
+        "contexts": sorted(set(contexts)),
+        "rules": rules,
+        "only_checks": (repository["squashMergeAllowed"] and "reviewDecision" in pull
+                        and not payload.get("errors") and _only_check_requirements(base_ref, protection)),
+        # 送出是否會被接受所依據的儲存庫設定與分支規則，用來判斷遭拒後條件是否改變。
+        "eligibility": {
+            "auto_merge_allowed": repository["autoMergeAllowed"],
+            "squash_merge_allowed": repository["squashMergeAllowed"],
+            "protection": _digest(protection),
+            # 看不到規則集版本時無法確認內容是否改變。
+            "ruleset": _digest(sorted(json.dumps(rule, sort_keys=True) for rule in ruleset))
+            if all(rule["updated_at"] for rule in ruleset) else None,
+        },
+    }
+
+
+def _required_check_gap(context: str, observation: dict[str, Any]) -> dict[str, Any] | None:
+    """分支保護要求的檢查為何不算通過。None 代表看不出缺口。"""
+    checks = [
+        check for check in observation.get("statusCheckRollup") or []
+        if isinstance(check, dict) and context in (check.get("name"), check.get("context"))
+    ]
+    if not checks:
+        return {"reason": "required_check_missing", "detail": f"Required check '{context}' has no result for this head."}
+    latest = max(checks, key=lambda check: str(check.get("startedAt") or ""))
+    # commit status 只有 state，check run 分成 status 與 conclusion。
+    outcome = str(latest.get("conclusion") or latest.get("state") or "").upper()
+    if outcome in {"", "PENDING", "EXPECTED"}:
+        return {"reason": "required_check_pending", "detail": f"Required check '{context}' has not completed."}
+    if outcome not in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
+        return {"reason": "required_check_failed", "detail": f"Required check '{context}' concluded {outcome}."}
+    runs = {
+        run["id"]: run for run in observation.get("workflowRuns") or []
+        if isinstance(run, dict) and isinstance(run.get("id"), int) and _parse_iso(run.get("created_at"))
+    }
+    source = runs.get(action_run_id(latest))
+    if not source:
+        return None
+    order = lambda run: (_parse_iso(run["created_at"]), run["id"])  # noqa: E731
+    newest = max(
+        (run for run in runs.values()
+         if all(run.get(key) == source.get(key) for key in ("workflow_id", "event", "head_sha"))),
+        key=order,
+    )
+    if newest is source:
+        return None
+    if str(newest.get("status") or "").upper() != "COMPLETED":
+        return {"reason": "required_check_pending",
+                "detail": f"Newer run {newest['id']} may still report required check '{context}'."}
+    # GitHub 不公開判定細節。這是由執行順序和 BLOCKED 推得的原因。
+    return {
+        "reason": "required_check_superseded",
+        "context": context, "source_run_id": source["id"], "newer_run_id": newest["id"],
+        "detail": (
+            f"Required check '{context}' succeeded in run {source['id']}, but newer run {newest['id']} "
+            f"({newest.get('display_title') or newest.get('name')}, {newest.get('conclusion')}) of the same workflow "
+            "reported no such check, which likely hides the earlier success from branch protection. "
+            "A fresh full-CI run on this head is needed."
+        ),
+    }
+
+
+def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]) -> dict[str, Any]:
+    """判斷現在送出原生合併是否會被接受，並指出第一個未滿足的條件。只讀取，不送出。"""
+    state = str(observation.get("mergeStateStatus") or "").upper()
+
+    facts: dict[str, Any] = {}
+
+    def result(reason: str, detail: str, *, ready: bool = False) -> dict[str, Any]:
+        return {"ready": ready, "reason": reason, "detail": trim_text(detail, 600), "merge_state": state,
+                "auto_merge_allowed": facts.get("auto_merge_allowed"), "eligibility": facts.get("eligibility")}
+
+    if observation.get("isDraft"):
+        return result("draft", f"PR #{number} is still a draft.")
+    if state == "DIRTY":
+        return result("merge_conflict", f"PR #{number} has merge conflicts.")
+    if state in _DIRECT_MERGE_STATES:
+        return result("mergeable", f"PR #{number} is {state}.", ready=True)
+    if state not in {"BLOCKED", "BEHIND"}:
+        return result("mergeability_unknown", f"GitHub reports merge state {state or 'missing'} for PR #{number}.")
+    try:
+        facts = _merge_facts(repo, number)
+    except GitHubBusError as exc:
+        _record_sync_failure(exc)
+        return result("merge_requirements_lookup_failed", f"Cannot read merge requirements: {exc}")
+    if facts["base"] != observation.get("baseRefName"):
+        # 規則屬於另一個目標分支，不能當成這次觀測的資格。
+        facts = {}
+    if (facts.get("head"), facts.get("merge_state")) != (observation.get("headRefOid"), state):
+        return result("observation_changed", f"PR #{number} changed while its merge requirements were read.")
+
+    gaps = [gap for name in facts["contexts"] if (gap := _required_check_gap(name, observation))]
+    if gaps:
+        reason, detail = gaps[0]["reason"], gaps[0]["detail"]
+    elif facts["review_decision"] in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}:
+        reason, detail = "review_required", f"GitHub review decision is {facts['review_decision']}."
+    elif state == "BEHIND":
+        reason, detail = "branch_behind", f"PR #{number} must be up to date with its base branch."
+    elif facts["rules"]:
+        reason, detail = "branch_protection", f"Unmet rule is not reported. Enabled: {', '.join(facts['rules'])}."
+    else:
+        reason, detail = "blocked_unknown", f"PR #{number} is BLOCKED but no unmet requirement was found."
+    allowed = facts["auto_merge_allowed"]
+    if not allowed:
+        detail += " Repository does not allow auto-merge, so nothing is submitted until this clears."
+    superseded = [gap for gap in gaps if gap["reason"] == "required_check_superseded"]
+    readiness = result(reason, detail, ready=allowed and not gaps)
+    if (superseded and len(superseded) == len(gaps) and state == "BLOCKED" and facts["only_checks"]
+            and facts["review_decision"] in {"", "APPROVED"}
+            and "reviewDecision" in observation
+            and facts["review_decision"] == str(observation["reviewDecision"] or "").upper()):
+        readiness["shadowed_checks"] = [
+            {key: gap[key] for key in ("context", "source_run_id", "newer_run_id")} for gap in superseded
+        ]
+    return readiness
+
+
+def _integration_tip(config: dict[str, Any], integration_ref: str = "origin/dev") -> str:
+    """合併前檢查所用的目標版本，查不到有效 commit 時為空字串。PR 的 baseRefOid 不隨目標分支前進，不能代替。"""
+    try:
+        found = _git(
+            config_path(config, "status_file").parent,
+            "rev-parse", "--verify", "--quiet", "--end-of-options", f"{integration_ref}^{{commit}}",
+        )
+    except (KeyError, OSError, subprocess.SubprocessError):
+        return ""
+    # 解析失敗時 stdout 可能仍有內容，須以退出碼為準。
+    return found.stdout.strip() if found.returncode == 0 else ""
+
+
+_CHECK_IDENTITY = ("workflowName", "name", "context", "startedAt", "detailsUrl")
+_CHECK_RESULT = ("status", "conclusion", "state", "completedAt")
+
+
+def _known_checks(rollup: Any) -> list[dict[str, Any]] | None:
+    """各項檢查已查得的欄位。清單空白代表這輪沒有檢查證據，與查不到相同。"""
+    checks = [
+        # gh 以西元 1 年表示沒有時間。
+        {key: check[key] for key in (*_CHECK_IDENTITY, *_CHECK_RESULT)
+         if check.get(key) and not str(check[key]).startswith("0001-")}
+        for check in (rollup if isinstance(rollup, list) else []) if isinstance(check, dict)
+    ]
+    return [check for check in checks if check] or None
+
+
+def _checks_changed(recorded: list[dict[str, Any]], current: list[dict[str, Any]], attempted_at: Any) -> bool:
+    """檢查結果是否在送出後改變。只少了項目或欄位是證據不全，之後補齊也不算改變，直接併入紀錄。"""
+    def agrees(check: dict[str, Any], known: dict[str, Any], keys: tuple[str, ...]) -> bool:
+        return all(check[key] == known[key] for key in keys if key in check and key in known)
+
+    sent = _parse_iso(attempted_at)
+    for check in current:
+        same_run = [known for known in recorded if agrees(check, known, _CHECK_IDENTITY)]
+        if same_run:
+            known = next((known for known in same_run if agrees(check, known, _CHECK_RESULT)), None)
+            if known is None:
+                return True
+            known.update(check)
+            continue
+        # 送出前就有結果的檢查，GitHub 拒絕時已納入，只是當時的觀測沒有列出。
+        at = _parse_iso(check.get("completedAt") or check.get("startedAt"))
+        if at and sent and at > sent:
+            return True
+        if at:
+            recorded.append(check)
+    return False
+
+
+def _merge_conditions(
+    number: int, base_sha: str, observation: dict[str, Any], eligibility: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """影響合併結果的條件。None 代表這輪沒有查得，不算改變。"""
+    merge_state = str(observation.get("mergeStateStatus") or "").upper()
+    return {
+        "pr": number,
+        "head": observation.get("headRefOid") or None,
+        "base": observation.get("baseRefName") or None,
+        "base_sha": base_sha or None,
+        "state": observation.get("state") or None,
+        "merge_state": merge_state if merge_state not in {"", "UNKNOWN"} else None,
+        "draft": observation.get("isDraft"),
+        "review_decision": observation.get("reviewDecision"),
+        "checks": _known_checks(observation.get("statusCheckRollup")),
+        **(eligibility or {}),
+    }
+
+
+def _comparable_attempt(entry: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """取回條件仍相同的上次送出紀錄。任一條件確認改變就清除，暫時查不到則保留。"""
+    attempt = entry.get("auto_merge_attempt")
+    if not attempt:
+        return {}
+    recorded = attempt["conditions"]
+    for key, value in current.items():
+        if value is None:
+            continue
+        if recorded.get(key) is None:
+            # 送出時沒查到的條件，以首次查得的值為準。
+            recorded[key] = value
+        elif (
+            _checks_changed(recorded[key], value, attempt["attempted_at"]) if key == "checks" else recorded[key] != value
+        ):
+            entry.pop("auto_merge_attempt")
+            return {}
+    return attempt
+
+
+def _merge_eligibility(repo: str, number: int, base: Any) -> dict[str, Any] | None:
+    try:
+        facts = _merge_facts(repo, number)
+    except GitHubBusError as exc:
+        _record_sync_failure(exc)
+        return None
+    return facts["eligibility"] if facts["base"] == base else None
+
+
+def _defer_auto_merge(
+    config: dict[str, Any], entry: dict[str, Any], task: dict[str, Any], number: int,
+    reason: str, detail: str, *, message: str = "", **extra: Any,
+) -> None:
+    """同一候選的相同原因只記一次。"""
+    key = [str(task.get("candidate_sha") or ""), reason, detail]
+    if entry.get("auto_merge_deferred_key") == key:
+        return
+    entry["auto_merge_deferred_key"] = key
+    write_activity_log(
+        config,
+        {
+            "type": "candidate_auto_merge_deferred",
+            "task_id": task.get("id"),
+            "candidate_sha": key[0],
+            "reason": reason,
+            "message": trim_text(message or detail, 600),
+            "github_pr": number,
+            **extra,
+        },
+    )
+
+
 def request_candidate_auto_merge(
     config: dict[str, Any],
     bus_state: dict[str, Any],
@@ -3442,50 +4184,36 @@ def request_candidate_auto_merge(
         if not number:
             continue
         entry = task_bus_entry(bus_state, str(task["id"]))
-        if entry.get("auto_merge_candidate_sha") == candidate_sha:
-            continue
         try:
             observation = candidate_pr_observation(repo, number)
         except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": trim_text(f"Cannot verify PR head: {exc}", 600),
-                    "github_pr": number,
-                },
-            )
+            _record_sync_failure(exc)
+            _defer_auto_merge(config, entry, task, number, "pr_lookup_failed", f"Cannot verify PR head: {exc}")
             continue
+        base_sha = _integration_tip(config)
+        if str(observation.get("state") or "").upper() != "MERGED":
+            # 先於各項門檻比對。被門檻擋下的這輪若已看到條件改變，恢復後仍要重新查核。
+            _comparable_attempt(entry, _merge_conditions(number, base_sha, observation))
         if str(observation.get("headRefOid") or "") != candidate_sha:
             changed = observe_candidate_drift(config, entry, task, repo, number, observation) or changed
             if entry.get("candidate_head_mismatch") == {
                 "candidate_sha": candidate_sha, "head_sha": observation.get("headRefOid"), "pr": number
             }:
                 continue
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": (
-                        f"PR #{number} head no longer matches reviewed candidate "
-                        f"{candidate_sha[:12]}; awaiting a fresh handoff."
-                    ),
-                    "github_pr": number,
-                },
+            _defer_auto_merge(
+                config, entry, task, number, "head_sha_mismatch",
+                f"PR #{number} head no longer matches reviewed candidate "
+                f"{candidate_sha[:12]}; awaiting a fresh handoff.",
             )
             continue
         changed = entry.pop("owner_verification", None) is not None or changed
-        if full_ci_gate_settings(config)["enabled"]:
-            gate = evaluate_full_ci_gate(
-                config,
-                repo,
-                number,
-                candidate_sha,
-                observation,
-                candidate_branch=str(task.get("candidate_branch") or ""),
-            )
+        if str(observation.get("state") or "").upper() == "MERGED":
+            # 合併結果由下一輪 reconcile_candidate_lifecycle 查回並寫入看板。
+            continue
+        recovery = _shadow_trigger(entry, repo, number, candidate_sha)
+        if full_ci_gate_settings(config)["enabled"] or recovery:
+            gate = _candidate_full_ci_gate(config, entry, repo, number, task, observation)
+            _require_replacement_runs(config, entry, repo, number, task, observation, gate)
             entry["full_ci_gate"] = gate
             _log_full_ci_gate_evaluation(config, entry, str(task.get("id") or ""), number, gate)
             _record_full_ci_observed_workflows(
@@ -3499,46 +4227,52 @@ def request_candidate_auto_merge(
                 sync_trigger=True,
             )
             if not gate["satisfied"]:
-                defer_key = (candidate_sha, gate["reason"], gate["detail"])
-                if entry.get("auto_merge_deferred_key") != list(defer_key):
-                    entry["auto_merge_deferred_key"] = list(defer_key)
-                    write_activity_log(
-                        config,
-                        {
-                            "type": "candidate_auto_merge_deferred",
-                            "task_id": task.get("id"),
-                            "candidate_sha": candidate_sha,
-                            "reason": gate["reason"],
-                            "message": trim_text(f"Full-CI gate blocked auto-merge: {gate['detail']}", 600),
-                            "github_pr": number,
-                            "full_ci_gate": gate,
-                        },
-                    )
+                _defer_auto_merge(
+                    config, entry, task, number, gate["reason"], gate["detail"],
+                    message=f"Full-CI gate blocked auto-merge: {gate['detail']}", full_ci_gate=gate,
+                )
                 continue
-            entry.pop("auto_merge_deferred_key", None)
         else:
             expected_base = str(default_branch(config) or "").strip()
             base_ref = str(observation.get("baseRefName") or "").strip()
             if not expected_base or base_ref != expected_base:
-                defer_key = (candidate_sha, "base_branch_mismatch", base_ref)
-                if entry.get("auto_merge_deferred_key") != list(defer_key):
-                    entry["auto_merge_deferred_key"] = list(defer_key)
-                    write_activity_log(
-                        config,
-                        {
-                            "type": "candidate_auto_merge_deferred",
-                            "task_id": task.get("id"),
-                            "candidate_sha": candidate_sha,
-                            "reason": "base_branch_mismatch",
-                            "message": (
-                                f"PR #{number} base branch '{base_ref or '-'}' does not match "
-                                f"required base '{expected_base or '-'}'."
-                            ),
-                            "github_pr": number,
-                        },
-                    )
+                _defer_auto_merge(
+                    config, entry, task, number, "base_branch_mismatch",
+                    f"PR #{number} base branch '{base_ref or '-'}' does not match "
+                    f"required base '{expected_base or '-'}'.",
+                )
                 continue
-            entry.pop("auto_merge_deferred_key", None)
+        if observation.get("autoMergeRequest"):
+            _defer_auto_merge(
+                config, entry, task, number, "auto_merge_queued",
+                f"GitHub holds the auto-merge request for PR #{number}; waiting for its merge result.",
+            )
+            continue
+        readiness = evaluate_merge_readiness(repo, number, observation)
+        if recovery and readiness["merge_state"] not in _DIRECT_MERGE_STATES:
+            readiness["ready"] = False
+        entry["merge_readiness"] = readiness
+        eligibility = readiness["eligibility"]
+        if eligibility is None and readiness["ready"] and (
+            (entry.get("auto_merge_attempt") or {}).get("outcome") in {"refused", "unknown"}
+        ):
+            # 可直接合併的狀態平時不查規則。先前送出未成功時才查，規則改變後即可重送。
+            eligibility = _merge_eligibility(repo, number, observation.get("baseRefName"))
+        conditions = _merge_conditions(number, base_sha, observation, eligibility)
+        previous = _comparable_attempt(entry, conditions)
+        if not readiness["ready"]:
+            _defer_auto_merge(config, entry, task, number, readiness["reason"], readiness["detail"])
+            continue
+        if previous and previous["outcome"] == "accepted":
+            _defer_auto_merge(
+                config, entry, task, number, "merge_unconfirmed",
+                f"GitHub accepted the merge request for PR #{number} but the PR is still open.",
+            )
+            continue
+        if previous and (
+            previous["outcome"] == "refused" or previous["attempts"] >= _MAX_UNKNOWN_MERGE_RECEIPTS
+        ):
+            continue
         # Everything above establishes that the candidate was green on its own
         # head. This asks the question those gates cannot: is it still green on
         # top of the dev it is about to land on?
@@ -3557,19 +4291,35 @@ def request_candidate_auto_merge(
                 )
             continue
         entry.pop("premerge_blocked_sha", None)
+        entry.pop("auto_merge_candidate_sha", None)
+        entry.pop("auto_merge_deferred_key", None)
+        attempt = {
+            "candidate_sha": candidate_sha,
+            # 重試時沿用已確認相同的條件，不以這輪可能不全的觀測覆寫。
+            "conditions": previous["conditions"] if previous else conditions,
+            "attempts": previous["attempts"] + 1 if previous else 1,
+            "attempted_at": utc_now(),
+        }
         try:
             run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash", "--match-head-commit", candidate_sha])
         except GitHubBusError as exc:
-            write_activity_log(
-                config,
-                {
-                    "type": "candidate_auto_merge_deferred",
-                    "task_id": task.get("id"),
-                    "message": trim_text(str(exc), 600),
-                    "github_pr": number,
-                },
+            reason = _merge_refusal_reason(str(exc))
+            if isinstance(exc, GitHubBusOffline) or not reason:
+                _record_sync_failure(exc)
+            entry["auto_merge_attempt"] = {
+                **attempt,
+                "outcome": "refused" if reason else "unknown",
+                "reason": reason or "merge_receipt_unknown",
+                "detail": trim_text(str(exc), 600),
+            }
+            if "protection" not in attempt["conditions"]:
+                attempt["conditions"].update(_merge_eligibility(repo, number, observation.get("baseRefName")) or {})
+            _defer_auto_merge(
+                config, entry, task, number, reason or "merge_receipt_unknown", str(exc),
+                attempts=attempt["attempts"],
             )
             continue
+        entry["auto_merge_attempt"] = {**attempt, "outcome": "accepted"}
         entry["auto_merge_candidate_sha"] = candidate_sha
         merge_log: dict[str, Any] = {
             "type": "candidate_auto_merge_requested",
@@ -3987,6 +4737,9 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
                     "github_repo": repo,
                 },
             )
+            _record_sync_failure(exc)
+            if isinstance(exc, GitHubBusOffline) and _SYNC_FAILURES.get() is not None:
+                raise
 
     for task_id, task in blocked_tasks.items():
         blocker = blocker_by_task.get(task_id)
@@ -4004,6 +4757,9 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
                     "github_repo": repo,
                 },
             )
+            _record_sync_failure(exc)
+            if isinstance(exc, GitHubBusOffline) and _SYNC_FAILURES.get() is not None:
+                raise
 
     if (config.get("github_bus", {}) or {}).get("close_resolved_issues", True):
         for task_id, entry in bus_state.get("tasks", {}).items():
@@ -4017,11 +4773,17 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
     return changed
 
 
-def should_skip_for_offline_backoff(config: dict[str, Any], bus_state: dict[str, Any]) -> bool:
+def should_skip_for_offline_backoff(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> bool:
     offline_until = _parse_iso(bus_state.get("offline_until"))
     if not offline_until:
         return False
-    return _iso_now_dt() < offline_until
+    current = now if now is not None else _iso_now_dt()
+    return current < offline_until
 
 
 def mark_offline(config: dict[str, Any], bus_state: dict[str, Any], error: str) -> None:
@@ -4112,31 +4874,74 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bool:
+@dataclass(frozen=True)
+class GitHubSyncResult:
+    changed: bool
+    status: str  # "succeeded" | "skipped" | "offline" | "failed" | "disabled"
+    reason: str | None = None
+    error: str | None = None
+
+
+def github_sync_skip_reason(config: dict[str, Any]) -> str | None:
+    """Return why sync_github_bus_result will return without calling GitHub."""
     bus_cfg = config.get("github_bus", {}) or {}
     if not bus_cfg.get("enabled", False):
-        return False
-
-    bus_state = load_bus_state(config)
+        return "disabled"
+    try:
+        bus_state = load_bus_state(config)
+    except KeyError:
+        return None
     if should_skip_for_offline_backoff(config, bus_state):
-        return False
-
+        return "offline_backoff"
     last_sync = _parse_iso(bus_state.get("last_sync_at"))
     interval = int(bus_cfg.get("poll_interval_seconds", 30))
     if last_sync and (_iso_now_dt() - last_sync).total_seconds() < interval:
-        return False
+        return "poll_interval"
+    return None
+
+
+def sync_github_bus_result(
+    config: dict[str, Any],
+    runtime_state: dict[str, Any],
+    *,
+    before_sync: Callable[[], None] | None = None,
+) -> GitHubSyncResult:
+    bus_cfg = config.get("github_bus", {}) or {}
+    if not bus_cfg.get("enabled", False):
+        return GitHubSyncResult(False, "disabled", reason="disabled")
+
+    bus_state = load_bus_state(config)
+    now = _iso_now_dt()
+    if should_skip_for_offline_backoff(config, bus_state, now=now):
+        return GitHubSyncResult(
+            False,
+            "skipped",
+            reason="offline_backoff",
+            error=bus_state.get("last_error"),
+        )
+
+    last_sync = _parse_iso(bus_state.get("last_sync_at"))
+    interval = int(bus_cfg.get("poll_interval_seconds", 30))
+    if last_sync and (now - last_sync).total_seconds() < interval:
+        return GitHubSyncResult(False, "skipped", reason="poll_interval")
+
+    if before_sync is not None:
+        before_sync()
 
     repo = infer_repo_slug(config, bus_state)
     if not repo:
-        mark_offline(config, bus_state, "Could not infer GitHub repo slug from config or git remote.")
+        error = "Could not infer GitHub repo slug from config or git remote."
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(False, "offline", reason="missing_repo", error=error)
 
     status = load_status(config)
     bus_state["repo"] = repo
 
+    failures: list[tuple[str, str]] = []
+    token = _SYNC_FAILURES.set(failures)
+    changed = False
     try:
-        changed = False
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
@@ -4151,18 +4956,37 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
         status = load_status(config)
+        offline_msgs = [msg for kind, msg in failures if kind == "offline"]
+        error_msgs = [msg for kind, msg in failures if kind != "offline"]
+        if offline_msgs:
+            mark_offline(config, bus_state, offline_msgs[0])
+            save_bus_state(config, bus_state)
+            return GitHubSyncResult(changed, "offline", reason="offline", error=offline_msgs[0])
+        if error_msgs:
+            bus_state["offline_until"] = None
+            bus_state["last_error"] = None
+            save_bus_state(config, bus_state)
+            return GitHubSyncResult(changed, "failed", reason="error", error=error_msgs[0])
         bus_state["offline_until"] = None
         bus_state["last_error"] = None
         save_bus_state(config, bus_state)
-        return changed
+        return GitHubSyncResult(changed, "succeeded")
     except GitHubBusOffline as exc:
-        mark_offline(config, bus_state, str(exc))
+        error = str(exc)
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(changed, "offline", reason="offline", error=error)
     except Exception as exc:  # pragma: no cover - defensive bus isolation
-        mark_offline(config, bus_state, f"GitHub bus error: {trim_text(str(exc), 600)}")
+        error = f"GitHub bus error: {trim_text(str(exc), 600)}"
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(changed, "offline", reason="error", error=error)
+    finally:
+        _SYNC_FAILURES.reset(token)
+
+
+def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bool:
+    return sync_github_bus_result(config, runtime_state).changed
 
 
 if __name__ == "__main__":

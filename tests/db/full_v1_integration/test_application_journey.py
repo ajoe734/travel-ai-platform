@@ -79,13 +79,19 @@ def test_application_journey(sandbox):
         bookings.append(wid)
         status, traveler = _call(application, "/v1/traveler/works/" + wid, "dev-traveler")
         assert status == 200 and traveler["order_ref"] == receipt["order_id"]
-        assert set(traveler) == {"order_ref", "status", "next_step"}
+        assert set(traveler) == {"work_id", "order_ref", "status", "next_step", "order", "booking"}
+        assert traveler["work_id"] == wid and traveler["booking"]["consent_status"] == "PENDING"
+        assert traveler["booking"]["quote"]["kind"] == kind
+        assert set(traveler["booking"]["quote"]["sources"]) == {"price", "inventory"}
+        assert traveler["order"] == dict(status="PENDING", supplier_booking_status="NOT_REQUESTED",
+                                         payment_status="NOT_REQUESTED", refunds=[])
         base = "/v1/bookings/" + wid + "/"
         for token, step, option in (("dev-traveler", "confirm", "accept"), ("dev-merchant", "approve", "approve")):
             status, d = _call(application, base + "challenge", token, method="POST", body={})
             assert status == 200, d
             if step == "confirm":
                 assert "inventory_source" not in d["quote"] and "account_id" not in json.dumps(d["quote"])
+                assert d["quote"] == traveler["booking"]["quote"]
             args = dict(id=d["id"], revision=d["revision"], payload_hash=d["payload_hash"], option=option)
             headers = {"HTTP_IDEMPOTENCY_KEY": wid, "HTTP_X_APPROVAL_NONCE": d["nonce"]}
             assert _call(application, base + step, "dev-partner", method="POST", body=args, headers=headers)[0] == 403
@@ -122,11 +128,18 @@ def test_application_journey(sandbox):
     assert call("trace", wid=package_id)["decisions"][0]["status"] == "PENDING"
     status, accepted = _call(application, base + "confirm", "dev-traveler", method="POST", headers=headers, body=args)
     assert status == 200 and accepted["status"] == "WAITING_SUPPLY", accepted
+    status, shown = _call(application, base + "challenge", "dev-traveler", method="POST", body={})
+    assert status == 200 and shown["consent_status"] == "ACCEPTED" and "nonce" not in shown
     for count in range(1, 6):
         runtime(app, "tick", "north")
         progress = call("trace", wid=package_id)
         assert sum(r["status"] == "CONFIRMED" for r in progress["segments"]) == count
         assert progress["completed"] == (count == 5)
+        status, traveler = _call(application, "/v1/traveler/works/" + package_id, "dev-traveler")
+        assert status == 200 and traveler["order_ref"] is None and "order" not in traveler
+        quote = traveler["booking"]["quote"]
+        assert sum(line["status"] == "CONFIRMED" for line in quote["lines"].values()) == count
+        assert quote["supply_label"] == ("全部確認" if count == 5 else "部分確認")
         assert len(progress["fees"]) == int(count == 5)
     assert not call("trace")["completed"]
     payment = view["payments"][0]

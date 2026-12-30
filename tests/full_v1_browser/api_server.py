@@ -31,8 +31,10 @@ from connectors.messaging import (  # noqa: E402
     ChannelOptIn, SignedTextWebhookVerifier, TextChannelAdapter, WebhookAccountConfig, default_text_capabilities,
 )
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock  # noqa: E402
-from connectors.voice_gateway.types import TransferState, TransportKind, VerificationTier  # noqa: E402
-from db.repository import db, full_v1  # noqa: E402
+from connectors.voice_gateway.types import (  # noqa: E402
+    MediaEventEnvelope, TransferState, TransportKind, VerificationTier, media_event_payload_hash,
+)
+from db.repository import case_repository, db, full_v1, work_repository  # noqa: E402
 from db.repository.outbox_inbox_repository import append_next_outbox_event  # noqa: E402
 from services.application.__main__ import workbench_assets  # noqa: E402
 from services.application.http import StaticSessionResolver  # noqa: E402
@@ -51,7 +53,16 @@ from tests.db.full_v1_acceptance.test_transfer_attempt_http import (  # noqa: E4
     contradict, lose_commit, provider_requests, tenant_tables,
 )
 from tests.db.full_v1_application.decision_shop import LIMIT, DecisionShop, second_version  # noqa: E402
+from tests.db.full_v1_application.test_managed_journey import (  # noqa: E402
+    capture_and_reconcile, deliver_refund, dispatch_after_lost_response, dispatch_refund, enable_refund,
+    grant_booking, open_dispute, prepare_journey, reconcile_refund,
+)
 from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
+from tests.db.full_v1_application.test_thread_content_pg import (  # noqa: E402
+    CapturedContent, _authorize_event, _revoke_consent, recording_evidence,
+)
+from tests.db.full_v1_execution._helpers import grant_proposal_operator, organization_admin  # noqa: E402
+from tests.db.full_v1_organization.test_lifecycle import stores as organization_stores  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
 from tests.db.full_v1_integration.test_dev_bootstrap import launch, mark, sandbox  # noqa: E402
@@ -66,23 +77,44 @@ VIEW = {"threads:internal", "threads:restricted", "threads:pii"}
 class Scenario:
     """一個 Thread、一個 LINE 會話與一個語音會話，租約已排入真人佇列（epoch 3）。"""
 
-    def __init__(self, *, voice_case="second"):
+    def __init__(self, *, voice_case="second", media=False, same_case_content=False):
         self.admin = database.ADMIN_DATABASE_URL
         if urlsplit(self.admin or "").hostname not in ("localhost", "127.0.0.1"):
             raise SystemExit("只能使用本機的拋棄式 PostgreSQL")
         # 多個 worker 同時啟動時，遷移與測試登入角色只由一方建立。
         with psycopg.connect(self.admin, autocommit=True) as gate:
             gate.execute("SELECT pg_advisory_lock(61)")
-            next(inspect.unwrap(database._migrated_schema)(self.admin))
+            try:
+                next(inspect.unwrap(database._migrated_schema)(self.admin))
+            finally:
+                gate.execute("SELECT pg_advisory_unlock(61)")
+        # 基礎遷移與測試登入角色備妥並釋放前一把連線後，沿用既有 organization_admin 完成唯一組織擴充，
+        # 避免跨連線巢狀取鎖，並確保所有共用測試庫情境在首筆 seed 前已有 store_role 與 scope_event。
+        with organization_admin(self.admin):
+            pass
         self.app_url = inspect.unwrap(database.app_database_url)(self.admin)
         self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
+        self.content = None
+        self.event_consents = {}
+        self.same_case_content = bool(same_case_content)
         with self.connect() as conn:
-            self.build(conn, voice_case)
+            self.build(conn, voice_case, media=media, same_case_content=self.same_case_content)
 
     def connect(self):
         return db.connect(self.app_url)
 
-    def build(self, conn, voice_case):
+    def build(self, conn, voice_case, *, media=False, same_case_content=False):
+        from datetime import datetime, timezone
+        from hashlib import sha256
+        from services.conversations import agent
+        from services.conversations.content_access import RetainedRecording
+        from services.conversations.delivery import DeliveryReceipt
+        from services.voice.media import MediaPolicy
+        from tests.db.full_v1_acceptance.test_transcript_audio_access import _voice_room
+        from tests.db.full_v1_schema.test_thread import inbound
+        from tests.full_v1.application.test_thread_capture import recording_consent, with_recording
+        from tests.full_v1.application.test_thread_content import sample_audio
+
         actor, x, other = inspect.unwrap(stores)(conn, self.admin)
         self.x, self.staff, self.colleague, tenant = x, actor, uid(), x["store"]
         self.tenants = [tenant, other["store"]]
@@ -92,7 +124,13 @@ class Scenario:
             admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
                           (tenant, self.colleague, role))
         store = dict(tenant_id=tenant, actor_id=actor)
+        grant_proposal_operator(self.admin, **store)
         with full_v1.store_transaction(conn, **store):
+            # 此營運案件尚無工作或 Thread 租約，供商家從總覽交代服務改版。
+            case_repository.create_case(
+                conn, tenant_id=tenant, case_id=uid(), case_type="OPERATIONS", demand_revision=1,
+                current_owner=dict(actor_kind="EMPLOYEE", actor_id=actor), next_step={"summary": "服務改版需求"},
+            )
             lease, request = start(conn, x)
             thread = lease["thread"]["id"]
             line, account, conversation = room(conn, x, "LINE", thread, [x["case"]])
@@ -103,17 +141,36 @@ class Scenario:
                 case = database._make_case(conn, tenant)
                 order = database._make_payment_chain(conn, tenant, case, captured_amount=1800)["order_id"]
                 called = dict(x, case=case, order=order)
-            binding = TrustedVoiceBinding(tenant, thread, uid(), uid(), uid(), called["case"], uid())
-            conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,'VOICE')", (tenant, binding.account_id, uid()))
-            voice = VoiceService(transfer_destinations={"desk"})
-            session = voice.create_thread_bound_session(
-                conn, binding=binding, transport="WEBRTC", provider_session_ref=binding.provider_ref,
-                recording_policy={"recording": False}, recording_notice_given=False)
-            subject = uid()
-            voice_grant = grant(conn, called, session["id"], binding.conversation_id, subject)["identity_grant"]["id"]
-            route = VoiceRoute(binding, session["id"], subject, voice_grant, 1, 1, TransportKind.WEBRTC,
-                               VerificationTier.CONTRACT_UNIT)
-            voice.start_session(conn, **route.local())
+            voice = VoiceService(
+                transfer_destinations={"desk"},
+                media_policy_lookup=(
+                    (lambda t, c: MediaPolicy(live=True, audio_message=True) if (t, c) == (tenant, called["case"]) else None)
+                    if same_case_content else None
+                ),
+            )
+            if same_case_content:
+                session_tuple = _voice_room(conn, called, thread)
+                voice_sid, voice_account, voice_conv = session_tuple
+                binding = TrustedVoiceBinding(tenant, thread, voice_conv, voice_account, voice_conv,
+                                              called["case"], voice_sid)
+                voice_link = grant(conn, called, voice_sid, voice_conv, uid())
+                voice_grant = voice_link["identity_grant"]["id"]
+                route = VoiceRoute(binding, voice_sid, voice_link["identity"]["subject"]["id"], voice_grant,
+                                   1, 1, TransportKind.WEBRTC, VerificationTier.CONTRACT_UNIT)
+                session = {"id": voice_sid}
+            else:
+                binding = TrustedVoiceBinding(tenant, thread, uid(), uid(), uid(), called["case"], uid())
+                conn.execute("INSERT INTO source_account VALUES (%s,%s,%s,'VOICE')",
+                             (tenant, binding.account_id, uid()))
+                session = voice.create_thread_bound_session(
+                    conn, binding=binding, transport="WEBRTC", provider_session_ref=binding.provider_ref,
+                    recording_policy={"recording": False}, recording_notice_given=False)
+                subject = uid()
+                voice_link = grant(conn, called, session["id"], binding.conversation_id, subject)
+                voice_grant = voice_link["identity_grant"]["id"]
+                route = VoiceRoute(binding, session["id"], subject, voice_grant, 1, 1, TransportKind.WEBRTC,
+                                   VerificationTier.CONTRACT_UNIT)
+                voice.start_session(conn, **route.local())
 
         @contextmanager
         def transaction(_):
@@ -121,6 +178,8 @@ class Scenario:
                 yield fresh
 
         self.binding = binding
+        self.route = route
+        self.media_seq = 0
         self.gateway = connected(GatewayStore(voice=voice, transaction=transaction, agent_options=None,
                                               segment=None), route)
         self.accepted = provider_requests(self.gateway)
@@ -161,22 +220,114 @@ class Scenario:
                          expected_epoch=3, accepted=accepted, connected=bridged, outcome="CLAIMED")
             return "INBOX", accepted, bridged, lambda source, key: proof
 
+        self.same_voice_event_id = None
+        self.same_audio_id = uid()
+        self.same_notice_id = uid()
+
         def evidence(c, context, history):
-            work, = c.execute("SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s AND status='RUNNING'",
-                              (context.tenant_id, x["case"])).fetchone()
+            if self.content and history["thread"]["id"] == self.content.key.thread_id:
+                return self.content.evidence(c)
+            work, = c.execute(
+                "SELECT id::text FROM work WHERE tenant_id=%s AND case_id=%s AND status='RUNNING' "
+                "AND work_type<>'VOICE_TRANSFER_FOLLOWUP'",
+                (context.tenant_id, x["case"]),
+            ).fetchone()
             case = ref(x, x["case"])
-            return dict(identity_link=link, active_case=case, active_work=ref(x, work), active_work_case=case)
+            base = dict(identity_link=link, active_case=case, active_work=ref(x, work), active_work_case=case)
+            if self.same_voice_event_id and history["thread"]["id"] == thread:
+                base.update(recording_evidence(c, SimpleNamespace(
+                    tenant_id=tenant, session_id=session["id"], event_id=self.same_voice_event_id,
+                ), self.same_notice_id, self.same_audio_id))
+            return base
+
+        # same_case_content 另設 VOICE 逐字稿與 AI 回覆（delivery 路徑）。
+        same_ai_text = "目前週四尚有雙人房，總價 1800 元。"
+        same_voice_text = "我改口成週五出發，保留 <原單>。"
+        same_line_text = "想訂週四雙人房" if same_case_content else "想改期"
+        ai_event_id, ai_ref_id, voice_ref_id = uid(), uid(), uid()
+        ai_corr_id, ai_attempt_id = uid(), uid()
+        turn_id = uid()
+        voice_provider = None
+        recording_src = None
+        turns_fn = None
+        if same_case_content:
+            from db.repository import conversation_repository, voice_repository
+            from tests.db.full_v1_application.test_thread_http import Provider
+
+            with full_v1.store_transaction(conn, **store):
+                voice_repository.append_turn(conn, tenant_id=tenant, turn_id=turn_id, session_id=session["id"],
+                                             demand_revision=1, status="FINAL", transcript_ref=voice_ref_id)
+                # 以獨立服務帳號授權 AI_RESPONSE 的 submit_customer_reply 交易。
+                with psycopg.connect(self.admin) as admin:
+                    admin.execute("INSERT INTO store_membership (tenant_id,actor_id,login_role) VALUES (%s,%s,%s)",
+                                  (tenant, lease["owner"]["id"], role))
+            grant_record = recording_consent(tenant, session["id"], thread=thread, case=called["case"],
+                                             session=session["id"])
+            voice_ev = dict(
+                inbound(called, session["id"], 1), event_type="TRANSCRIPT", visibility="restricted",
+                content_ref=ref(called, voice_ref_id), content_hash=sha256(same_voice_text.encode()).hexdigest(),
+                identity_grant=voice_link["identity_grant"],
+                segment=dict(schema_version="1.0", tenant_id=tenant, turn=ref(called, turn_id),
+                             sequence=1, start_ms=0, end_ms=1000, confidence=0.92, language="zh-TW"),
+            )
+            self.same_voice_event_id = voice_ev["event_id"]
+
+            class TranscriptProvider(Provider):
+                def normalize_event(self, source):
+                    normalized = with_recording(super().normalize_event(source), grant_record, sample_audio())
+                    return replace(normalized, message=replace(normalized.message, text=same_voice_text))
+
+            voice_provider = TranscriptProvider(called, actor, "VOICE", session_tuple, voice_ev)
+            recording_src = lambda tx, key, tid, manifest: RetainedRecording(
+                key=key, turn_id=tid, consent=grant_record, retain_until=datetime.fromisoformat(END),
+                tier=VerificationTier.CONTRACT_UNIT, wav=sample_audio(),
+            )
+
+            def deliver_ai(c, result):
+                ev = dict(
+                    inbound(x, line, 2), event_id=ai_event_id, event_type="AI_RESPONSE",
+                    visibility="traveler_visible", owner_epoch=1, correlation_id=ai_corr_id,
+                    identity_grant=link["identity_grant"], content_ref=ref(x, ai_ref_id),
+                    content_hash=sha256(same_ai_text.encode()).hexdigest(),
+                    actor=dict(actor_kind="AI_AGENT", actor_id=lease["owner"]["id"]),
+                )
+                ev.pop("source_event_id", None)
+                ev.pop("producer", None)
+                assert conversation_repository.append_event(c, thread_id=thread, account_id=account,
+                                                            expected_revision=1, event=ev) == "CREATED"
+                return dict(reply_event_id=ai_event_id, attempt_id=ai_attempt_id, retry_key=ai_event_id,
+                            correlation_id=ai_corr_id, payload={"text": same_ai_text}, occurred_at=VERIFIED,
+                            rendered_text=same_ai_text,
+                            submit=lambda: DeliveryReceipt("DELIVERED", "line-msg", "v1", VERIFIED, VERIFIED))
+
+            def turns_fn(_c, _ctx, _tid, _sid):
+                b = dict(schema_version="1.1", tenant_id=tenant, environment="MOCK", thread=lease["thread"],
+                         thread_revision=1, session=ref(x, line), conversation=ref(x, conversation),
+                         subject=link["identity"]["subject"], case=link["case"],
+                         identity_grant=link["identity_grant"],
+                         channel_identity=link["identity"]["channel_identity"], link_revision=1,
+                         owner=lease["owner"], owner_epoch=1, owner_revision=0, work=ref(x, x["work"]),
+                         work_revision=1, case_revision=1, resource=link["resource"], purpose="BOOK",
+                         demand_revision=1)
+                return dict(read=lambda _c: agent.View(b, [], [], []), model=lambda _: dict(response=same_ai_text),
+                            holder="worker", delivery=deliver_ai)
 
         merchant = login(x, actor)
-        merchant = replace(merchant, capabilities=merchant.capabilities | VIEW)
+        want_audio = media or same_case_content
+        merchant = replace(merchant, capabilities=merchant.capabilities | VIEW | ({"threads:audio"} if want_audio else set()))
         self.sessions = StaticSessionResolver({
             "staff": merchant,
             "colleague": replace(merchant, actor=dict(merchant.actor, actor_id=self.colleague)),
             "reader": replace(merchant, capabilities=merchant.capabilities - {"workbench:write"}),
             "south": replace(login(other, actor), capabilities=merchant.capabilities),
         })
-        runtime = ThreadRuntime(self.connect, lambda *_: True, "MOCK", channels=lambda *_: channel, claims=claims,
-                                evidence=evidence, replies=replies, voice=lambda *_: (self.gateway, "desk"))
+        runtime = ThreadRuntime(
+            self.connect, lambda *_: True, "MOCK",
+            channels=lambda _c, _ctx, _t, provider: voice_provider if (same_case_content and provider == "voice") else channel,
+            claims=claims, evidence=evidence, replies=replies, voice=lambda *_: (self.gateway, "desk"),
+            retain_until=(lambda *_: datetime.fromisoformat(END)) if same_case_content else None,
+            recording_source=recording_src, turns=turns_fn,
+        )
         self.ai = lease["owner"]["id"]
         # PostgresWorkbenchRepository 綁定單一登入者，與正式組裝相同，每位員工各有一份 Application。
         self.apps = {employee: create_application(
@@ -186,22 +337,55 @@ class Scenario:
             source_reader=lambda *_: {"price": 1800}, ai_owner=dict(actor_kind="AI_AGENT", actor_id=self.ai))
             for employee in (self.staff, self.colleague)}
 
+        line_ref_id = uid()
         payload = json.dumps(dict(
             source_event_id="line-1", external_conversation_ref=conversation, provider_session_ref=line,
-            external_actor_ref="guest", external_inbox_ref="inbox-line", occurred_at=START, text="想改期",
-            content_ref_id=uid()))
+            external_actor_ref="guest", external_inbox_ref="inbox-line", occurred_at=START, text=same_line_text,
+            content_ref_id=line_ref_id))
         status, result, _ = call(self.apps[actor], "POST", f"/v1/threads/{thread}/inbound", token="staff", body=dict(
             provider="line", payload=payload, signature=_signed_headers("LINE", payload.encode())["X-Line-Signature"]))
         if (status, result.get("outcome")) != (202, "CREATED"):
             raise RuntimeError(f"旅客訊息未入庫：{status} {result}")
+        if same_case_content:
+            st, ai_res, _ = call(self.apps[actor], "POST", f"/v1/threads/{thread}/turn", token="staff",
+                                 body=dict(session_id=line))
+            if (st, ai_res.get("event_id")) != (200, ai_event_id):
+                raise RuntimeError(f"AI 回覆未入庫：{st} {ai_res}")
+            st, v_res, _ = call(self.apps[actor], "POST", f"/v1/threads/{thread}/inbound", token="staff",
+                                body=dict(provider="voice", signature="verified", payload="changed to friday"))
+            if (st, v_res.get("outcome")) != (202, "CREATED"):
+                raise RuntimeError(f"語音逐字稿未入庫：{st} {v_res}")
+            audio_msg_event = uid()
+            with full_v1.store_transaction(conn, **store):
+                assert voice.receive_asynchronous_media(
+                    conn, tenant_id=tenant, case_id=x["case"], producer_ref="line",
+                    source_event_id=audio_msg_event, media_kind="AUDIO_MESSAGE",
+                    asset_ref="quarantine://" + audio_msg_event,
+                )
         with full_v1.store_transaction(conn, **store):
             apply_thread_event(conn, request)
             queued = apply_thread_event(conn, replace(request, kind="QUEUE", expected_epoch=2, event_id=uid()))
-            inbound, = conn.execute("SELECT id::text FROM conversation_event WHERE thread_id=%s", (thread,)).fetchone()
+            inbound_id, = conn.execute(
+                "SELECT id::text FROM conversation_event WHERE thread_id=%s AND event_type='INBOUND_MESSAGE' ORDER BY sequence LIMIT 1",
+                (thread,),
+            ).fetchone()
         assert (queued["state"], queued["owner_epoch"]) == ("HUMAN_QUEUED", 3)
         self.ids = dict(tenant=tenant, thread=thread, case=x["case"], work=x["work"], attempt=request.attempt["id"],
-                        inbound=inbound, line=line, voice=session["id"], voice_case=called["case"], staff=actor,
+                        inbound=inbound_id, line=line, voice=session["id"], voice_case=called["case"], staff=actor,
                         colleague=self.colleague, ai=self.ai, south=other["store"])
+        if same_case_content:
+            self.authorize_event(inbound_id, "TEXT", same_line_text)
+            self.authorize_event(ai_event_id, "TEXT", same_ai_text)
+            self.authorize_event(self.same_voice_event_id, "TEXT", same_voice_text)
+            self.authorize_event(self.same_voice_event_id, "AUDIO")
+            self.ids.update(
+                ai_reply=ai_event_id, transcript=self.same_voice_event_id,
+                line_text=same_line_text, ai_text=same_ai_text, voice_text=same_voice_text,
+                audio_message=audio_msg_event,
+            )
+        if media:
+            self.content = CapturedContent(conn, self.admin, self.x, self.staff)
+            self.ids.update(media_thread=self.content.key.thread_id, media_event=self.content.key.event_id)
 
     # -- 瀏覽器請求 ---------------------------------------------------------
     def __call__(self, environ, start_response):
@@ -234,6 +418,21 @@ class Scenario:
     def cut(self, action):
         self.faults.add(action)
 
+    def switch_running_work(self):
+        """原工作進入查核，同案另一項工作開始執行。由原有 evidence 讀回活動工作。"""
+        tenant, work = self.ids["tenant"], self.ids["work"]
+        with self.connect() as conn, full_v1.store_transaction(conn, tenant_id=tenant, actor_id=self.staff):
+            original = work_repository.get_work(conn, tenant_id=tenant, work_id=work)
+            assert original["status"] == "RUNNING"
+            work_repository.update_work_status(conn, tenant_id=tenant, work_id=work,
+                                               expected_revision=original["revision"], new_status="VERIFYING")
+            return work_repository.create_work(
+                conn, tenant_id=tenant, work_id=uid(), case_id=original["case_id"], work_type="BOOKING",
+                objective="核對另一段行程", completion_contract_version="v1",
+                completion_conditions=[dict(condition_id="confirmed", description="已查回來源確認")],
+                principal=dict(actor_kind="EMPLOYEE", actor_id=self.staff),
+            )["id"]
+
     def together(self, action, count):
         """同一動作湊滿 count 個請求才一起交給 Application。"""
         self.barriers[action] = Barrier(count)
@@ -243,6 +442,36 @@ class Scenario:
         self.gateway.transfer_result(
             self.binding.tenant_id, self.binding.provider_ref, self.accepted[-1], state,
             connected_ref=uid() if state is TransferState.BRIDGED_CONNECTED else None)
+
+    def disconnect_voice(self):
+        record = self.gateway.boundary.get_session(**self.route.gateway())
+        self.media_seq += 1
+        index = self.media_seq
+        payload = {}
+        self.gateway.ingest(MediaEventEnvelope(
+            event_version="1.0", event_id=f"evt-disc-{index}", source_event_id=f"src-disc-{index}",
+            sequence=index, **self.route.gateway(), transport=self.route.transport,
+            verification_tier=self.route.tier, connection_generation=record.connection_generation,
+            owner_epoch=self.route.owner_epoch, playback_generation=1, playback_sequence=0,
+            response_id="response", item_id="item", call_id=f"call-disc-{index}",
+            kind="disconnected", occurred_at="2026-12-21T00:00:00Z",
+            payload_hash=media_event_payload_hash(payload), payload=payload,
+        ))
+        updated = self.gateway.boundary.get_session(**self.route.gateway())
+        with self.connect() as conn, full_v1.store_transaction(conn, tenant_id=self.ids["tenant"], actor_id=self.staff):
+            status, = conn.execute("SELECT status FROM voice_session WHERE tenant_id=%s AND id=%s",
+                                   (self.ids["tenant"], self.ids["voice"])).fetchone()
+        return dict(state=updated.state.value, status=status, connection_generation=updated.connection_generation)
+
+    def reconnect_voice(self):
+        with self.gateway.store.control(self.route) as (conn, voice):
+            challenge = voice.issue_resume_challenge(conn, **self.route.local(), proof="verified", expires_at="infinity")
+        record, resumed = self.gateway.reconnect(
+            self.binding.tenant_id, self.binding.provider_ref, challenge_id=challenge, proof="verified",
+        )
+        return dict(state=record.state.value, status=resumed["status"],
+                    connection_generation=record.connection_generation,
+                    session_id=resumed["id"], case_id=resumed["continuation"]["case_id"])
 
     def lose_commit(self, stage):
         """INTENT 是呼叫供應商之前的提交失敗，RESULT 是供應商受理後的提交失敗。"""
@@ -259,6 +488,40 @@ class Scenario:
 
     def revoke_session(self, token):
         self.sessions.revoke(token)
+
+    def revoke_content(self, kind):
+        self.content.revoke(kind)
+
+    def authorize_event(self, event_id, kind, text=None):
+        from hashlib import sha256
+        from tests.full_v1.application.test_thread_content import sample_audio
+
+        payload = sample_audio() if kind == "AUDIO" else text.encode()
+        with psycopg.connect(self.admin) as admin:
+            row = admin.execute(
+                """SELECT case_id::text, session_id::text, sequence,
+                          envelope#>>'{content_ref,id}', envelope->>'content_hash'
+                   FROM conversation_event WHERE tenant_id=%s AND id=%s""",
+                (self.ids["tenant"] if hasattr(self, "ids") else self.x["store"], event_id),
+            ).fetchone()
+        case_id, session_id, seq, cref, chash = row
+        tenant = self.ids["tenant"] if hasattr(self, "ids") else self.x["store"]
+        thread = self.ids["thread"] if hasattr(self, "ids") else ""
+        consent = _authorize_event(
+            self.admin, tenant, thread, case_id, session_id, event_id, cref, chash,
+            self.staff, kind, payload, purpose="CASE_REVIEW", sequence=seq,
+        )
+        self.event_consents[(event_id, kind)] = consent
+        return consent
+
+    def revoke_event_content(self, event_id, kind):
+        consent = self.event_consents[(event_id, kind)]
+        _revoke_consent(self.admin, self.ids["tenant"], consent)
+
+    def try_stale_ai_turn(self):
+        status, _, _ = call(self.apps[self.staff], "POST", f"/v1/threads/{self.ids['thread']}/turn",
+                            token="staff", body=dict(session_id=self.ids["line"]))
+        return status
 
     def revoke_membership(self):
         with psycopg.connect(self.admin) as admin:
@@ -311,7 +574,14 @@ class Scenario:
                                   ON (s.tenant_id,s.id)=(t.tenant_id,t.session_id) WHERE t.tenant_id=%s
                                   ORDER BY t.created_at""", tenant),
                 links=rows("""SELECT payload->>'local' FROM outbox_event WHERE tenant_id=%s
-                              AND event_type='VoiceGateway.TransferRequested' ORDER BY sequence""", tenant))
+                              AND event_type='VoiceGateway.TransferRequested' ORDER BY sequence""", tenant),
+                voice_sessions=rows("""SELECT id::text,case_id::text,status FROM voice_session
+                                       WHERE tenant_id=%s ORDER BY created_at""", tenant),
+                followup_works=rows("""SELECT id::text,case_id::text,work_type,status FROM work
+                                       WHERE tenant_id=%s AND work_type='VOICE_TRANSFER_FOLLOWUP'
+                                       ORDER BY created_at""", tenant),
+                async_media=rows("""SELECT media_kind, status FROM asynchronous_media_intake
+                                    WHERE tenant_id=%s ORDER BY created_at""", tenant))
         return dict(result, fingerprint=tenant_tables(self.admin, self.tenants))
 
 
@@ -330,10 +600,13 @@ class DecisionScenario(Scenario):
         # 角色由整個叢集共用，與另一種情境共用同一把鎖。
         with psycopg.connect(cluster, autocommit=True) as gate:
             gate.execute("SELECT pg_advisory_lock(61)")
-            env, admin, application = inspect.unwrap(sandbox)()
-            with psycopg.connect(**admin) as conn:
-                mark(conn, admin["dbname"])
-            launch(env)
+            try:
+                env, admin, application = inspect.unwrap(sandbox)()
+                with psycopg.connect(**admin) as conn:
+                    mark(conn, admin["dbname"])
+                launch(env)
+            finally:
+                gate.execute("SELECT pg_advisory_unlock(61)")
         self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
         self.shop = shop = DecisionShop(admin, application)
         self.app_url, self.sessions = shop.url, shop.application._sessions
@@ -387,6 +660,297 @@ class DecisionScenario(Scenario):
         return self.shop.facts()
 
 
+class JourneyScenario(Scenario):
+    """同案、同一受管應用。旅客與店長分開登入，供應商及原收款帳本留在測試主機。"""
+
+    def build(self, conn, voice_case, *, media=False, same_case_content=False):
+        from datetime import datetime
+        from hashlib import sha256
+        from connectors.messaging.text import VerifiedTextAttachment
+        from db.repository import voice_repository
+        from services.application.http import AuthenticatedContext
+        from services.application.traveler import (
+            AFTERCARE_READ, CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY,
+            ManagedTravelerAttachment, establish_verified_link,
+        )
+        from services.application import complaints as complaints_mod
+        from tests.db.full_v1_acceptance.test_transcript_audio_access import _voice_room
+
+        manager, north, south, _ = inspect.unwrap(organization_stores)(conn, self.admin)
+        self.staff, tenant = manager.actor, north["store"]
+        challenge_id = uid()
+        att_booking = uid()
+        att_inquiry = uid()
+        attachment_holder = {"items": []}
+
+        class AttachmentStore:
+            def list_available(self, tx, ctx, *, work_id, case_id):
+                return list(attachment_holder["items"])
+
+            def resolve(self, tx, ctx, *, work_id, case_id, attachment_id):
+                return next((i for i in attachment_holder["items"] if i.attachment.attachment_id == attachment_id), None)
+
+        def verifier(tx, ctx, *, challenge_id: str, code: str, key: str):
+            if code != "654321":
+                return dict(status="FAILED")
+            now_iso = tx.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+            j = self.journey
+            b = j.route.binding
+            challenge = dict(
+                schema_version="1.1",
+                tenant_id=tenant,
+                challenge=ref(north, challenge_id),
+                conversation=b["conversation"],
+                channel_identity=b["channel_identity"],
+                subject=b["subject"],
+                method="OTP",
+                issued_at=now_iso,
+                verified_at=now_iso,
+                expires_at=END,
+                evidence_ref=ref(north, uid()),
+            )
+            expected = dict(
+                conversation=b["conversation"],
+                channel_identity=b["channel_identity"],
+                subject=b["subject"],
+            )
+            primary_link, issued = establish_verified_link(
+                tx, tenant_id=tenant, environment="MOCK", case_id=j.case, work_id=j.work,
+                thread_id=b["thread"]["id"], session_id=b["session"]["id"],
+                conversation_id=b["conversation"]["id"],
+                channel_identity_id=b["channel_identity"]["id"],
+                subject_id=b["subject"]["id"],
+                link_id=uid(),
+                challenge=challenge,
+                grants={
+                    "traveler:work:read": j.order_id,
+                    "BOOK": j.order_id,
+                    CONTACT_READ: j.work,
+                    CONTACT_HUMAN: j.work,
+                    CONTACT_MESSAGE: j.work,
+                },
+                expires_at=END,
+            )
+            j.link = primary_link
+            j.bindings.clear()
+            for purpose, bound in issued.items():
+                j.bindings[j.work, purpose] = bound
+            full_caps = frozenset({
+                "traveler:work:read", "traveler:booking:confirm", "traveler:refund:confirm",
+                CONTACT_READ, CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_VERIFY,
+                complaints_mod.READ, complaints_mod.REOPEN,
+            })
+            j.guest = AuthenticatedContext(
+                tenant, dict(j.guest.actor), "TRAVELER", full_caps, session_id=b["session"]["id"],
+            )
+            j.sessions._sessions["traveler"] = j.guest
+            return dict(status="VERIFIED", challenge=primary_link["challenge"], expected=expected, work_id=j.work)
+
+        j = self.journey = prepare_journey(
+            conn, self.staff, north, south, self.app_url, claims=self.claims,
+            retain_until=lambda *_: datetime.fromisoformat(END.replace("Z", "+00:00")),
+            traveler_verifier=verifier,
+            traveler_attachments=AttachmentStore(),
+        )
+        # FV1-UI-MERCHANT 的詢價／下訂按鈕不在本卡範圍，先由正式 WSGI 端點建立本案訂位工作。
+        for action in ("inquire", "book"):
+            status, _, _ = call(j.app, "POST", f"/v1/journeys/{j.intake}/{action}", token="merchant",
+                                body=j.request, headers={"HTTP_IDEMPOTENCY_KEY": uid()})
+            assert status == 200
+        grant_booking(j)
+        thread = j.route.binding["thread"]["id"]
+        # 在同一案件與 Thread 加入已斷線語音會話，供旅客端呈現文字／語音接續。
+        with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=self.staff):
+            voice_sid, _, _ = _voice_room(conn, north, thread, case_id=j.case)
+            voice_repository.apply_session_command(conn, tenant_id=tenant, session_id=voice_sid, command="disconnect")
+            # 撤銷初始設定 identity_link，清空 bindings；單一 traveler 登入從未驗身狀態開始。
+            full_v1.append_identity(
+                conn, dict(j.link["identity"], status="REVOKED", revision=2, revocation=ref(north, uid())),
+                case_id=j.case,
+            )
+        j.bindings.clear()
+        j.guest = AuthenticatedContext(
+            tenant, dict(j.guest.actor), "TRAVELER", frozenset({CONTACT_VERIFY}),
+            session_id=j.route.binding["session"]["id"],
+        )
+        j.sessions._sessions["traveler"] = j.guest
+
+        def make_att(aid, *, subject_id, purpose, visibility, media_kind="DOCUMENT", label="附件"):
+            return ManagedTravelerAttachment(
+                tenant_id=tenant, case_id=j.case, work_id=j.work, subject_id=subject_id, label=label,
+                attachment=VerifiedTextAttachment(
+                    attachment_id=aid, source_id=uid(), scope_id=tenant, evidence_ref_id=uid(),
+                    external_ref=f"upload:{aid[:8]}", source_revision="v1", observed_at="2026-12-20T11:00:00Z",
+                    purpose=purpose, visibility=visibility, retention="RETAINED",
+                    payload_hash=sha256(aid.encode("utf-8")).hexdigest(),
+                    media_kind=media_kind, content_ref_id=uid(), usage="ACTIVE",
+                ),
+            )
+
+        attachment_holder["items"] = [
+            make_att(att_booking, subject_id=j.guest.actor["actor_id"],
+                     purpose="BOOKING_DOCUMENT", visibility="internal", label="護照資料頁"),
+            make_att(att_inquiry, subject_id=j.guest.actor["actor_id"],
+                     purpose="INQUIRY_ATTACHMENT", visibility="traveler_visible", label="行程備註單"),
+            make_att(uid(), subject_id=uid(),
+                     purpose="INQUIRY_ATTACHMENT", visibility="traveler_visible", label="他人附件"),
+        ]
+        self.sessions = j.sessions
+        self.apps = {self.staff: j.app, j.guest.actor["actor_id"]: j.app}
+        self.traveler_consents = {}
+        self.ids = dict(tenant=tenant, staff=self.staff, intake=j.intake, booking=j.work,
+                        order=j.order_id, thread=thread, challenge=challenge_id,
+                        attachment_booking=att_booking, attachment_inquiry=att_inquiry)
+
+    def revoke_traveler_identity(self):
+        j = self.journey
+        with psycopg.connect(self.admin) as admin:
+            rev = admin.execute(
+                "SELECT max(revision) FROM identity_link WHERE tenant_id=%s AND id=%s",
+                (j.tenant, j.link["identity"]["link"]["id"]),
+            ).fetchone()[0]
+        with j.app._booking.repository.short_tx(j.tenant) as tx:
+            full_v1.append_identity(
+                tx, dict(j.link["identity"], status="REVOKED", revision=int(rev) + 1,
+                         revocation=dict(tenant_id=j.tenant, id=uid())),
+                case_id=j.case,
+            )
+
+    def authorize_traveler_event(self, event_id, text):
+        j = self.journey
+        with psycopg.connect(self.admin) as admin:
+            case_id, session_id, seq, cref, chash = admin.execute(
+                """SELECT case_id::text, session_id::text, sequence,
+                          envelope#>>'{content_ref,id}', envelope->>'content_hash'
+                   FROM conversation_event WHERE tenant_id=%s AND id=%s""",
+                (j.tenant, event_id),
+            ).fetchone()
+        consent = _authorize_event(
+            self.admin, j.tenant, self.ids["thread"], case_id, session_id, event_id, cref, chash,
+            self.staff, "TEXT", text.encode(), purpose="TRAVELER_SELF_REVIEW", sequence=seq,
+        )
+        self.traveler_consents[event_id] = consent
+        return consent
+
+    def revoke_traveler_event(self, event_id):
+        _revoke_consent(self.admin, self.journey.tenant, self.traveler_consents[event_id])
+
+    def claims(self, conn, context, event):
+        # 合成收件匣只對該筆真人要求提供認領與接通證據。
+        from services.conversations.ownership import locked_lease
+        lease = locked_lease(conn, self.ids["thread"])
+        if context != self.journey.merchant or lease["state"] != "HUMAN_REQUESTED":
+            return None
+        accepted, connected = (dict(tenant_id=context.tenant_id, id=uid()) for _ in range(2))
+        record = dict(thread=lease["thread"], attempt=lease["handoff_attempt"], actor=dict(tenant_id=context.tenant_id,
+            id=self.staff), expected_epoch=lease["owner_epoch"], accepted=accepted, connected=connected, outcome="CLAIMED")
+        return "INBOX", accepted, connected, lambda *_: record
+
+    def dispatch_booking(self):
+        from pytest import MonkeyPatch
+        j = self.journey
+        with j.app._booking.repository.short_tx(j.tenant) as conn:
+            (task,), = conn.execute("""SELECT id::text FROM execution_task WHERE tenant_id=%s AND work_id=%s
+                AND operation='booking.create' AND parent_task_id IS NULL""", (j.tenant, j.work)).fetchall()
+        with MonkeyPatch.context() as patch:
+            calls = dispatch_after_lost_response(j.rebuild, j.merchant, j.route.connector, task, patch)
+        j.grant(j.work, "BOOK")
+        j.grant(j.work, "traveler:work:read")
+        self.resume()
+        return calls
+
+    def settle_payment(self):
+        j = self.journey
+        self.payment = capture_and_reconcile(j)
+        j.grant(j.work, "traveler:work:read")
+        open_dispute(j)
+        self.refund_request = enable_refund(j, self.payment)
+        self.resume()
+
+    def refund_trial(self):
+        """由正式 WSGI 端點建立退款試算後，再於原收款方目錄核對應保留的決策權範圍。"""
+        j = self.journey
+        status, _, _ = call(j.app, "POST", f"/v1/journeys/{j.intake}/refund", token="merchant",
+                            body=self.refund_request, headers={"HTTP_IDEMPOTENCY_KEY": uid()})
+        assert status == 200
+        with j.app._refunds.repository.short_tx(j.tenant) as conn:
+            (pid,), = conn.execute("""SELECT p.id::text FROM remedy_preview p
+                JOIN decision_request d ON (d.tenant_id,d.id)=(p.tenant_id,p.id)
+                WHERE p.tenant_id=%s AND p.case_id=%s AND p.work_id=%s AND p.order_id=%s AND p.payment_id=%s
+                    AND d.decision_type='AFTERCARE_EXCEPTION' AND d.status='PENDING'""",
+                (j.tenant, j.case, j.intake, j.order_id, self.payment)).fetchall()
+        # 只配置模擬權限目錄，批准仍須查有同案同版的真實紀錄。
+        j.source.merchant = (j.merchant.actor, ("session:" + j.merchant.session_id, pid, j.source.item))
+        return pid
+
+    def dispatch_refund(self):
+        self.refund = dispatch_refund(self.journey, self.payment)
+        self.resume()
+        return self.journey.source.calls
+
+    def finish_refund(self):
+        reconcile_refund(self.journey)
+        self.resume()
+        return self.journey.source.calls
+
+    def deliver_refund(self):
+        deliver_refund(self.journey, self.payment, self.refund)
+
+    def resume(self):
+        j = self.journey
+        j.app = j.rebuild()
+        self.apps = {self.staff: j.app, j.guest.actor["actor_id"]: j.app}
+
+    def facts(self):
+        j = self.journey
+        with psycopg.connect(self.admin) as conn:
+            def rows(query, *params):
+                return conn.execute(query, (j.tenant, *params)).fetchall()
+
+            works = [j.work, j.intake]
+            return dict(
+                decisions=rows("""SELECT id::text,decision_type,status,selected_option_id FROM decision_request
+                    WHERE tenant_id=%s AND work_id=ANY(%s::uuid[]) AND decision_type IN
+                    ('BOOKING_APPROVAL','AFTERCARE_EXCEPTION') ORDER BY revision""", works),
+                approvals=[r[0] for r in rows("""SELECT a.decision_id::text FROM approval_record a
+                    JOIN decision_request d ON (d.tenant_id,d.id,d.revision)=(a.tenant_id,a.decision_id,a.reviewed_revision)
+                    WHERE d.tenant_id=%s AND d.work_id=ANY(%s::uuid[]) AND d.decision_type IN
+                    ('BOOKING_APPROVAL','AFTERCARE_EXCEPTION')""", works)],
+                consents=rows("""SELECT i.response_snapshot->>'target_id', i.response_snapshot->>'target_hash'
+                    FROM idempotency_key_record i JOIN remedy_preview p
+                      ON p.tenant_id=i.tenant_id AND p.id::text=i.idempotency_key
+                    WHERE p.tenant_id=%s AND p.order_id=%s AND i.operation=%s
+                    AND i.actor_id::text=p.preview_payload#>>'{source,subject,actor_id}'""",
+                    j.order_id, "authorization." + j.app._refunds.consent),
+                tasks=len(rows("""SELECT id FROM execution_task WHERE tenant_id=%s AND work_id=%s
+                    AND operation='booking.create' AND parent_task_id IS NULL""", j.work)),
+                leases=rows("""SELECT owner_epoch,state FROM reply_lease
+                    WHERE tenant_id=%s AND thread_id=%s ORDER BY owner_epoch""", self.ids["thread"]),
+                order=rows("""SELECT supplier_booking_status,payment_status FROM order_record
+                    WHERE tenant_id=%s AND id=%s""", j.order_id)[0] if j.order_id else None,
+                complaints=rows("""SELECT id::text,status,revision FROM complaint
+                    WHERE tenant_id=%s AND case_id=%s AND order_id=%s""", j.case, j.order_id),
+                complaint_events=rows("""SELECT sequence,event_type FROM outbox_event
+                    WHERE tenant_id=%s AND aggregate_type='Complaint' AND aggregate_id=%s
+                    ORDER BY sequence""", j.complaint),
+                payments=rows("""SELECT captured_amount_minor_units::text,currency,refunded_amount_minor_units::text
+                    FROM payment WHERE tenant_id=%s AND order_id=%s""", j.order_id),
+                checks=rows("""SELECT event_type,payload->>'status' FROM work_event WHERE tenant_id=%s AND work_id=%s
+                    AND event_type IN ('payment.handoff','payment.checked') ORDER BY sequence""", j.work),
+                refunds=[r[0] for r in rows("""SELECT r.state FROM refund r JOIN payment p
+                    ON (p.tenant_id,p.id)=(r.tenant_id,r.payment_id) WHERE p.tenant_id=%s AND p.order_id=%s""", j.order_id)],
+                inbound_messages=rows("""SELECT count(*) FROM conversation_event
+                    WHERE tenant_id=%s AND thread_id=%s AND event_type='INBOUND_MESSAGE'""", self.ids["thread"])[0][0],
+                inbox_processed=rows("""SELECT count(*) FROM inbox_event
+                    WHERE tenant_id=%s AND processing_status='PROCESSED'""", )[0][0],
+                retained_texts=rows("""SELECT count(*) FROM conversation_content
+                    WHERE tenant_id=%s AND kind='TEXT'""", )[0][0],
+                attachment_evidence=rows("""SELECT visibility, jsonb_array_length(envelope->'evidence_links'),
+                    envelope->'evidence_links'->0->'source'->>'purpose'
+                    FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
+                    AND envelope ? 'evidence_links'""", self.ids["thread"]))
+
+
 class Server(ThreadingMixIn, WSGIServer):
     daemon_threads = True
 
@@ -399,9 +963,13 @@ class Handler(WSGIRequestHandler):
         pass
 
 
-COMMANDS = ("cut", "together", "pbx", "lose_commit", "contradict", "provider", "revoke_session",
+COMMANDS = ("cut", "switch_running_work", "together", "pbx", "disconnect_voice", "reconnect_voice",
+            "lose_commit", "contradict", "provider", "revoke_session",
             "revoke_membership", "calls", "database", "facts", "expire", "revise", "renew", "swap",
-            "move", "strip", "requote", "settle", "finish_refund")
+            "move", "strip", "requote", "settle", "finish_refund", "revoke_content",
+            "authorize_event", "revoke_event_content", "try_stale_ai_turn",
+            "authorize_traveler_event", "revoke_traveler_event", "revoke_traveler_identity",
+            "dispatch_booking", "settle_payment", "refund_trial", "dispatch_refund", "deliver_refund")
 
 
 def main():
@@ -414,7 +982,7 @@ def main():
             command = json.loads(line)
             name = command.pop("op")
             if name == "open":
-                kind = dict(thread=Scenario, decisions=DecisionScenario)[command.pop("kind", "thread")]
+                kind = dict(thread=Scenario, decisions=DecisionScenario, journey=JourneyScenario)[command.pop("kind", "thread")]
                 scenario = kind(**command)
                 server = Server(("127.0.0.1", 0), Handler)
                 server.set_app(scenario)

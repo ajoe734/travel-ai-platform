@@ -2,7 +2,8 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import timezone
+from datetime import datetime, timezone
+import json
 from uuid import UUID, uuid4
 
 from jsonschema import ValidationError
@@ -12,7 +13,12 @@ from connectors.errors import CapabilityUnavailableError
 from connectors.messaging.text import EnvelopeValidationError, ScopeMismatchError
 from services.fulfillment.quote_availability import Unavailable
 from db.repository import conversation_repository as repository, full_v1
+from db.repository.conversation_content_repository import resolve_content_key
 from services.conversations import agent, ownership, text
+from services.conversations.content_access import (
+    CASE_REVIEW, RecordingSource, RetentionPolicy, play_audio, playable_wav, read_text,
+    readable_audio_events, readable_text_events, retain_content,
+)
 from services.conversations.timeline_projection import ViewerAccess, project_workbench_timeline
 from services.ops.canary import CanaryRegistry, canary_open
 from services.ops.operation_metrics import observe_operation_receipt
@@ -63,7 +69,7 @@ def unavailable():
 
 def span_fields(thread, action):
     """路徑由請求控制，只把已知動作與標準 UUID 放進遙測。"""
-    fields = dict(operation=action) if action in _READS | _COMMANDS.keys() else {}
+    fields = dict(operation=action) if action in _READS | _COMMANDS.keys() | {"content"} else {}
     try:
         return fields | (dict(thread_id=thread) if str(UUID(thread)) == thread else {})
     except ValueError:
@@ -72,6 +78,8 @@ def span_fields(thread, action):
 
 def dispatch(runtime, context, method, thread, action, body, key):
     if not ((method == "GET" and action in _READS) or
+            (method in ("GET", "HEAD") and action == "content" and set(body) == {"event_id", "kind"}
+             and body["kind"] in ("text", "audio")) or
             (method == "POST" and action in _COMMANDS)):
         raise _HttpError(404, "RESOURCE_NOT_FOUND", "未知對話操作")
     if context.actor["actor_kind"] != "EMPLOYEE":
@@ -132,6 +140,40 @@ def dispatch(runtime, context, method, thread, action, body, key):
         raise _HttpError(503, "CHANNEL_UNAVAILABLE", "渠道暫時不可用，請先查核收據") from exc
 
 
+def _event_content(conn, tenant, thread, timeline, history, *, event_id, kind):
+    # 先以本次檢視者的時間軸過濾可見範圍，再由 DB 重驗事件、用途、媒體及同意。
+    event = next((row for row in timeline["events"] if row["event_id"] == event_id), None)
+    if not event or not event.get("case"):
+        raise PermissionError
+    if kind == "audio":
+        if event["event_type"] != "TRANSCRIPT" or (event.get("audio") or {}).get("playable") is not True:
+            raise PermissionError
+        # 逐字稿過期時投影隱去文字引用。僅在本次交易內用同一事件的原始引用定位錄音。
+        source = next((row for row in history["events"] if row["event_id"] == event_id), None)
+    elif kind == "text" and event.get("content_available") is True:
+        source = event
+    else:
+        raise PermissionError
+    if not source or not source.get("content_ref") or source.get("retention") != "RETAINED":
+        raise PermissionError
+    key = resolve_content_key(conn, tenant_id=tenant, thread_id=thread, event_id=event_id,
+                              case_id=event["case"]["id"], session_id=event["session"]["id"],
+                              content_ref=source["content_ref"]["id"], content_hash=event["content_hash"])
+    if key is None:
+        raise PermissionError
+    if kind == "text":
+        body = read_text(conn, key, purpose=CASE_REVIEW)
+        if not body:
+            raise PermissionError
+        return {"event_id": event_id, "text": body}
+    audio = play_audio(conn, key, purpose=CASE_REVIEW)
+    if not audio:
+        raise PermissionError
+    if not playable_wav(audio):
+        raise _HttpError(422, "AUDIO_UNAVAILABLE", "此錄音無法播放")
+    return audio
+
+
 @dataclass(frozen=True)
 class ThreadRuntime:
     connect: Callable
@@ -146,6 +188,8 @@ class ThreadRuntime:
     provider_allowed: Callable | None = None
     # 每次判定都重讀目前的 CanaryRegistry。MOCK 測試組裝以外未設定即關閉。
     canary: Callable[[], CanaryRegistry] | None = None
+    retain_until: RetentionPolicy | None = None
+    recording_source: RecordingSource | None = None
 
     def canary_open(self, conn, context, thread, **scope):
         return canary_open(conn, self.canary, tenant_id=context.tenant_id, environment=self.environment,
@@ -198,10 +242,15 @@ class ThreadRuntime:
         if action == "transfer-evidence":
             return self.transfer_evidence(context, thread, **body)
         with self.transaction(context, thread, action) as conn:
+            if action == "content" and self.authorize(conn, context, thread, "timeline") is not True:
+                raise PermissionError
             lease = ownership.locked_lease(conn, thread, required=action in _LEASED)
             history = text.load_text_thread_state(conn, thread_id=thread)
             if not history["sessions"]:
                 raise PermissionError
+            if action == "content":
+                timeline = self.project(conn, context, history, lease, "timeline")
+                return _event_content(conn, context.tenant_id, thread, timeline, history, **body)
             if action in _READS:
                 return self.project(conn, context, history, lease, action)
             if action in _LEASE_EVENTS:
@@ -322,7 +371,7 @@ class ThreadRuntime:
         viewer = ViewerAccess(tenant_id=context.tenant_id, viewer_id=context.actor["actor_id"],
             allowed_visibilities=frozenset(visible), can_view_internal_notes=internal,
             can_view_pii="threads:pii" in caps, can_view_transcript="threads:transcript" in caps,
-            can_play_audio=audio, audio_access_purpose="CASE_REVIEW" if audio else None,
+            can_play_audio=audio, audio_access_purpose=CASE_REVIEW if audio else None,
             expires_at=context.expires_at)
         if self.environment == "PRODUCTION" and not self.evidence:
             unavailable()
@@ -339,6 +388,34 @@ class ThreadRuntime:
         timeline = project_workbench_timeline(history, viewer=viewer, environment=self.environment,
             now=ownership.database_now(conn), lease=lease, **evidence)
         if action == "timeline":
+            managed = {"INBOUND_MESSAGE", "AI_RESPONSE", "HUMAN_RESPONSE", "TRANSCRIPT"}
+            candidates = [
+                e["event_id"] for e in timeline["events"]
+                if e.get("content_available") is True and e.get("event_type") in managed
+            ]
+            if candidates:
+                readable = readable_text_events(
+                    conn, tenant_id=context.tenant_id, thread_id=history["thread"]["id"],
+                    event_ids=candidates, purpose=CASE_REVIEW,
+                )
+                for event in timeline["events"]:
+                    if event.get("content_available") is True and event.get("event_type") in managed:
+                        if event["event_id"] not in readable:
+                            event["content_available"] = False
+            audio_candidates = [
+                e["event_id"] for e in timeline["events"]
+                if e.get("event_type") == "TRANSCRIPT" and (e.get("audio") or {}).get("playable") is True
+            ]
+            if audio_candidates:
+                readable_audio = readable_audio_events(
+                    conn, tenant_id=context.tenant_id, thread_id=history["thread"]["id"],
+                    event_ids=audio_candidates, purpose=CASE_REVIEW,
+                )
+                for event in timeline["events"]:
+                    if (event.get("event_type") == "TRANSCRIPT"
+                            and (event.get("audio") or {}).get("playable") is True
+                            and event["event_id"] not in readable_audio):
+                        event["audio"] = {"playable": False, "audio_ref": None, "access_status": "DENIED"}
             return timeline
         if action == "audio":
             return {"sessions": [{"session_id": s["session_id"], "audio": s["audio"]}
@@ -393,6 +470,8 @@ class ThreadRuntime:
         if outcome != "CREATED":
             raise ValueError("reply conflict")
         # 保存內容與排隊均在本地交易內，不能把事件寫入當作已送達。
+        retain_content(conn, policy=self.retain_until, tenant_id=context.tenant_id,
+                       thread_id=history["thread"]["id"], event=result.event, text=result.rendered_text)
         route.enqueue(conn, result)
         return dict(event_id=key, status="QUEUED")
 
@@ -416,7 +495,8 @@ class ThreadRuntime:
             resolver = PersistentIdentityResolver(conn, route.identity_ids)
             if isinstance(route, SignedTextRoute):
                 receipt = route.receive(conn, thread=thread, provider=provider, payload=payload,
-                    signature=signature, timestamp=timestamp, now=now, resolver=resolver, inbox_id=str(uuid4()))
+                    signature=signature, timestamp=timestamp, now=now, resolver=resolver, inbox_id=str(uuid4()),
+                    retain_until=self.retain_until)
             else:
                 if timestamp is not None:
                     raise InvalidApplicationRequest("此渠道不接受額外時間戳記")
@@ -515,10 +595,18 @@ class ThreadRuntime:
                         or self.authorize(ctx.conn, context, thread, "turn") is not True):
                     raise PermissionError
                 require_open(ctx.conn)
-                event = retrieval.response(ctx, result)
+                response = retrieval.response(ctx, result)
+                if isinstance(response, text.TextReplyResult):
+                    event, rendered_text = response.event, response.rendered_text
+                elif isinstance(response, dict):
+                    event, rendered_text = response, None
+                else:
+                    raise TypeError("knowledge response must be a conversation event or TextReplyResult")
                 if knowledge.append_response(ctx, read=read, retrieval=retrieval.connector,
                         predicate=retrieval.predicate, turn=result, event=event) != "CREATED":
                     raise ValueError("knowledge response conflict")
+                retain_content(ctx.conn, policy=self.retain_until, tenant_id=context.tenant_id,
+                               thread_id=thread, event=event, text=rendered_text)
             return dict(status=status, event_id=event["event_id"])
         if delivery is None:
             if result.get("tool") == "quote.lookup":
@@ -531,14 +619,19 @@ class ThreadRuntime:
             if current.binding != result["binding"]:
                 raise PermissionError
             require_open(conn)
-            request = delivery(conn, result)
-            if not conn.execute("""SELECT 1 FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
+            request = dict(delivery(conn, result))
+            rendered_text = request.pop("rendered_text", None)
+            row = conn.execute("""SELECT envelope FROM conversation_event WHERE tenant_id=%s AND thread_id=%s
                 AND session_id=%s AND id=%s AND event_type='AI_RESPONSE'
                 AND envelope->>'correlation_id'=%s AND envelope->'identity_grant'->>'id'=%s
                 AND envelope->>'owner_epoch'=%s""", (context.tenant_id, thread, session_id,
                 request["reply_event_id"], request["correlation_id"], current.binding["identity_grant"]["id"],
-                str(current.binding["owner_epoch"]))).fetchone():
+                str(current.binding["owner_epoch"]))).fetchone()
+            if not row:
                 raise PermissionError
+            event = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+            retain_content(conn, policy=self.retain_until, tenant_id=context.tenant_id,
+                           thread_id=thread, event=event, text=rendered_text)
         with self.connect() as conn:
             receipt = submit_customer_reply(conn, binding=current.binding, **request)
         return dict(status=receipt.status, event_id=request["reply_event_id"])
@@ -580,8 +673,16 @@ class _Ingress:
             raise PermissionError
 
         def project(receipt):
-            repository.project_inbound_event(conn, thread_id=self.thread, account_id=account.connector_account_id,
-                inbox_event_id=receipt.inbox_event_id, raw_hash=normalized.raw_hash, event=event)
+            outcome = repository.project_inbound_event(conn, thread_id=self.thread,
+                account_id=account.connector_account_id, inbox_event_id=receipt.inbox_event_id,
+                raw_hash=normalized.raw_hash, event=event)
+            if outcome != "CREATED":
+                raise RuntimeError("canonical inbound projection already exists")
+            if normalized.retention == "RETAINED" and event["event_type"] == "TRANSCRIPT":
+                retain_content(conn, policy=self.runtime.retain_until, tenant_id=account.tenant_id,
+                               thread_id=self.thread, event=event, text=message.text,
+                               recording=self.runtime.recording_source, media=normalized.media_references,
+                               environment=account.environment)
 
         return receive_inbound_message(conn, resolver=resolver, message=message, inbox_event_id=inbox_event_id,
             connector_account_id=account.connector_account_id, environment=account.environment,
@@ -600,19 +701,24 @@ def _production_account(connector):
 def create_application(*, sessions, repository, connector, threads, source_reader=None, ai_owner=None,
                        organization_id=None, onboarding=None, onboarding_dispatcher=None,
                        environment="PRODUCTION",
-                       traveler_binding=None, mock_traveler_authorization=None,
+                       traveler_binding=None, traveler_brands=None, mock_traveler_authorization=None,
                        booking_source=None, refund_source=None, reporting=None,
+                       complaint_deadline=None, traveler_verifier=None, traveler_attachments=None,
                        booking=None, refunds=None, journey=None, inbound_event=None):
     """沿用同一應用入口。預設要求受管登入，只有明確的隔離環境才能載入合成依賴。"""
     from collections.abc import Mapping
-    from datetime import datetime
     from functools import partial
     from services.workbench.service import WorkbenchService
     from services.workbench.repository import PostgresWorkbenchRepository
+    from . import complaints
     from .booking import Booking
     from .refunds import Refunds
-    from .store import StoreServices, read_notifications
-    from .traveler import TravelerWork, project_work
+    from .store import StoreServices
+    from .traveler import (
+        AFTERCARE_READ, CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY,
+        TravelerWork, project_work,
+    )
+    from .workspace import Workspace
 
     if (not isinstance(repository, PostgresWorkbenchRepository) or not repository._actor_id
             or not connector or not callable(getattr(sessions, "resolve", None))):
@@ -634,6 +740,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
           or any(dep is not None for dep in (journey, booking, refunds, inbound_event, mock_traveler_authorization))):
         raise ValueError("需要正式登入與對話授權")
 
+    refund_review = None
     if booking_source is not None or refund_source is not None:
         if (not callable(traveler_binding) or not threads or not callable(threads.authorize)
                 or any(dep is not None for dep in (journey, booking, refunds, mock_traveler_authorization))):
@@ -642,6 +749,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
             booking = Booking(repository, threads, booking_source, partial(traveler_binding, purpose="BOOK"))
         if refund_source is not None:
             refunds = Refunds(repository, threads, refund_source, partial(traveler_binding, purpose="REFUND"))
+            refund_review = refunds.for_order
     traveler_capabilities = {"traveler:work:read"}
     if booking is not None:
         traveler_capabilities.add("traveler:booking:confirm")
@@ -649,10 +757,31 @@ def create_application(*, sessions, repository, connector, threads, source_reade
         traveler_capabilities.add("traveler:refund:confirm")
 
     traveler_work = None
+    if complaint_deadline is not None and (not callable(complaint_deadline) or not traveler_binding or not threads):
+        raise ValueError("客訴跟催須有受管身分、渠道及時限來源")
+    if traveler_verifier is not None and (not callable(traveler_verifier) or not traveler_binding or not threads):
+        raise ValueError("旅客驗身須有受管身分目錄及對話授權")
+    if traveler_attachments is not None and (
+        not traveler_binding or not threads
+        or not callable(getattr(traveler_attachments, "list_available", None))
+        or not callable(getattr(traveler_attachments, "resolve", None))
+    ):
+        raise ValueError("旅客補件須有受管附件來源、身分目錄及對話授權")
+    if traveler_brands is not None and (not traveler_binding or not threads or not isinstance(traveler_brands, Mapping)
+            or any(not isinstance(label, str) or not label.strip() or len(label) > 120
+                   for label in traveler_brands.values())):
+        raise ValueError("公開品牌須依據點配置，並具備受管旅客目錄和對話授權")
     if traveler_binding is not None:
         if not callable(traveler_binding) or mock_traveler_authorization is not None:
             raise ValueError("旅客工作需要單一授權目錄")
-        traveler_work = TravelerWork(repository, partial(traveler_binding, purpose="traveler:work:read"), environment)
+        if threads is not None:
+            traveler_capabilities.update({CONTACT_READ, CONTACT_HUMAN, CONTACT_MESSAGE,
+                                          AFTERCARE_READ, complaints.READ, complaints.REOPEN})
+            if traveler_verifier is not None:
+                traveler_capabilities.add(CONTACT_VERIFY)
+        traveler_work = TravelerWork(repository, traveler_binding, environment, threads, traveler_brands or {},
+                                     refund_review=refund_review, complaint_deadline=complaint_deadline,
+                                     verifier=traveler_verifier, attachment_source=traveler_attachments)
     elif mock_traveler_authorization is not None:
         if not callable(mock_traveler_authorization):
             raise ValueError("隔離旅客授權必須可查核")
@@ -663,9 +792,15 @@ def create_application(*, sessions, repository, connector, threads, source_reade
         if not organization_id:
             raise ValueError("導入需要組織與導入服務")
         store = StoreServices(repository, organization_id, onboarding, reporting,
-                              environment=environment, source_dispatcher=onboarding_dispatcher)
+                              environment=environment, source_dispatcher=onboarding_dispatcher,
+                              selected_store=getattr(sessions, "selected_store", None),
+                              threads=threads)
 
     class BoundSessions:
+        def __init__(self):
+            self.store_choices = getattr(sessions, "store_choices", None)
+            self.select_store = getattr(sessions, "select_store", None)
+
         def resolve(self, authorization):
             context = sessions.resolve(authorization)
             if context is None:
@@ -685,10 +820,12 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                 raise PermissionError
             return context
 
+    workspace = Workspace(repository, threads, environment)
     return Application(sessions=BoundSessions() if environment == "PRODUCTION" else sessions,
-                       workbench=WorkbenchService(repository, connector), threads=threads,
+                       workbench=WorkbenchService(repository, connector, store=store, threads=threads),
+                       threads=threads,
                        source_reader=source_reader, ai_owner=ai_owner,
                        onboarding_command=store.onboard if store else None,
                        traveler_work=traveler_work, booking=booking, refunds=refunds, journey=journey,
                        store=store, store_view=store.view if store else None,
-                       inbound_event=inbound_event, notification_center=partial(read_notifications, repository))
+                       workspace=workspace, inbound_event=inbound_event)

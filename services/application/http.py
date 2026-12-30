@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import parse_qs
+
+from psycopg import OperationalError
 
 from services.authorization.errors import AuthorizationError, unverified_approval_rejected
 from services.ops.cross_tenant_metrics import observe_scope_rejection
@@ -18,6 +21,15 @@ from services.fulfillment.errors import FulfillmentError
 
 _MAX_BODY_BYTES = 1_048_576
 _MERCHANT = "MERCHANT_USER"
+
+
+def _thread_content(parts):
+    return len(parts) == 6 and parts[:2] == ("v1", "threads") and parts[3] == "content"
+
+
+def _traveler_content(parts):
+    return (len(parts) == 7 and parts[:3] == ("v1", "traveler", "works")
+            and parts[4] == "events" and parts[6] == "text")
 
 
 @dataclass(frozen=True)
@@ -166,6 +178,32 @@ def check_traveler_binding(conn, context, binding, environment, *, work, case, p
         raise PermissionError("旅客或案件授權不符") from exc
 
 
+TEXT_CHANNELS = frozenset({"WEB", "LINE", "EMAIL"})
+
+
+def active_channel_session(conn, thread, session, conversation, *, allow_voice=False):
+    """channel_session 不可變，連同外部關單與語音狀態重讀目前會話並回傳渠道類型。"""
+    from jsonschema import ValidationError
+    from services.conversations import text
+
+    try:
+        history = text.load_text_thread_state(conn, thread_id=thread)
+    except (ValueError, ValidationError) as exc:
+        raise PermissionError from exc
+    allowed = TEXT_CHANNELS | ({"VOICE"} if allow_voice else set())
+    channel = next(
+        (room["channel_type"] for room in history["conversations"]
+         if room["conversation"] == conversation and room["channel_type"] in allowed),
+        None,
+    )
+    if not channel or not any(
+        s["session"]["id"] == session and s["status"] == "ACTIVE" and s["conversation"] == conversation
+        for s in history["sessions"]
+    ):
+        raise PermissionError
+    return channel
+
+
 def _cursor_encode(value: str) -> str:
     return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
 
@@ -198,33 +236,51 @@ class Application:
                  store_view: Callable | None = None,
                  journey: Callable | None = None,
                  threads: Any | None = None,
-                 notification_center: Callable[[str, str], list[Mapping[str, Any]]] | None = None) -> None:
+                 workspace: Any | None = None) -> None:
         self._sessions, self._workbench, self._clock = sessions, workbench, clock
         self._traveler_work, self._source_reader, self._ai_owner = traveler_work, source_reader, ai_owner
         self._onboarding_command, self._inbound_event = onboarding_command, inbound_event
         self._booking = booking
         self._refunds = refunds
         self._store = store
+        self._choices = getattr(sessions, "store_choices", None)
+        self._select = getattr(sessions, "select_store", None)
+        if self._choices is not None or self._select is not None:
+            if not (callable(self._choices) and callable(self._select)
+                    and callable(getattr(store, "selected_store", None))):
+                raise ValueError("選店須由同一登入服務提供目錄、切換和原始選店範圍")
         self._store_view = store_view if store_view is not None else (store.view if store is not None else None)
         self._journey = journey
         self._threads = threads
-        self._notification_center = notification_center
+        self._workspace = workspace
 
     def __call__(self, environ: Mapping[str, Any], start_response: Callable[..., Any]):
         trace_id = str(uuid.uuid4())
         parts = _segments(environ.get("PATH_INFO", ""))
-        if len(parts) != 4 or parts[:2] != ("v1", "threads"):
+        content = _thread_content(parts)
+        if not content and (len(parts) != 4 or parts[:2] != ("v1", "threads")):
             status, payload = self._respond(environ, trace_id, {})
         else:
             with request_span("http.threads", trace_id=trace_id) as span:
                 status, payload = self._respond(environ, trace_id, span)
                 span.update(outcome=payload.get("code", "CONFLICT") if status >= 400 else "OK",
                             status="ERROR" if status >= 500 else "OK")
-        body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        start_response(f"{status} {HTTPStatus(status).phrase}", [("Content-Type", "application/problem+json" if status >= 400 else "application/json"), ("Content-Length", str(len(body))), ("X-Trace-Id", trace_id)])
-        return [body]
+        if content and isinstance(payload, bytes):
+            body, mime = payload, "audio/wav"
+        else:
+            body = json.dumps(payload, default=_wire, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            mime = "application/problem+json" if status >= 400 else "application/json"
+        headers = [
+            ("Content-Type", mime),
+            ("Content-Length", str(len(body))),
+            ("X-Trace-Id", trace_id),
+            ("Cache-Control", "private, no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ]
+        start_response(f"{status} {HTTPStatus(status).phrase}", headers)
+        return [] if (content or _traveler_content(parts)) and environ.get("REQUEST_METHOD") == "HEAD" else [body]
 
-    def _respond(self, environ: Mapping[str, Any], trace_id: str, scope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _respond(self, environ: Mapping[str, Any], trace_id: str, scope: dict[str, Any]) -> tuple[int, dict[str, Any] | bytes]:
         """scope 收登入租戶及已驗證的關聯欄位，供拒絕觀測與 span 使用。"""
         try:
             status, payload = self._dispatch(environ, scope)
@@ -249,12 +305,74 @@ class Application:
         return {"type": f"https://travel.example.invalid/problems/{code}", "title": code, "status": status, "detail": detail, "code": code, "trace_id": trace_id, "retryable": retryable}
 
     def _context(self, environ: Mapping[str, Any]) -> AuthenticatedContext:
-        context = self._sessions.resolve(environ.get("HTTP_AUTHORIZATION"))
+        try:
+            context = self._sessions.resolve(environ.get("HTTP_AUTHORIZATION"))
+        except (TimeoutError, ConnectionError, OperationalError) as exc:
+            raise _HttpError(503, "STORE_UNAVAILABLE", "暫時無法核對登入範圍") from exc
         if context is None:
             raise _HttpError(401, "SESSION_INVALID", "登入已失效或憑證無效")
         if context.tenant_id is None:
             raise _HttpError(403, "SCOPE_DENIED", "登入成功但目前沒有可用工作範圍")
         return context
+
+    def _check_snapshot(self, context, supplied):
+        from .store_selection import current_scope, snapshot
+        if self._choices is None or context.subject_kind != _MERCHANT:
+            if supplied is not None:
+                raise PermissionError
+            return None
+        if not isinstance(supplied, str) or not re.fullmatch("[0-9a-f]{64}", supplied):
+            raise PermissionError
+        scope = current_scope(self._store, context)
+        if supplied != snapshot(scope):
+            raise PermissionError
+        return scope
+
+    def _workspace_context(self, environ, context, method, query):
+        from .store_selection import StoreMenu, current_scope
+
+        def menu_for(user):
+            if self._choices is None:
+                raise PermissionError
+            menu = self._choices(user)
+            if not isinstance(menu, StoreMenu) or current_scope(self._store, user) != menu.scope:
+                raise PermissionError
+            return menu
+
+        if query or (method == "GET" and environ.get("CONTENT_LENGTH") not in (None, "", "0")):
+            raise InvalidApplicationRequest("不接受額外登入參數")
+        menu = None
+        if method == "POST":
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            body = self._body(environ)
+            key = body.get("selection_id")
+            if set(body) != {"selection_id"} or not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key):
+                raise InvalidApplicationRequest("僅接受有效的選店識別")
+            if self._select is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "請由原登入系統選店")
+            original = self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
+            before = menu_for(context)
+            if before.scope != original:
+                raise PermissionError
+            target = before.target(key)
+            selected = self._select(context, key)
+            updated = self._context(environ)
+            if (updated.subject_kind != _MERCHANT or updated.actor != context.actor
+                    or updated.session_id != context.session_id or updated.tenant_id != target
+                    or updated.tenant_id == context.tenant_id or "workbench:read" not in updated.capabilities):
+                raise PermissionError
+            menu = menu_for(updated)
+            if (menu.scope != selected or menu.scope.revision == before.scope.revision
+                    or menu.login_ref != before.login_ref):
+                raise PermissionError
+            context = updated
+        elif self._choices is not None and context.subject_kind == _MERCHANT:
+            menu = menu_for(context)
+        available = self._store.available_views(context) if (self._store and hasattr(self._store, "available_views")) else []
+        return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind,
+                     "capabilities": sorted(context.capabilities), "actor_id": context.actor["actor_id"],
+                     "available_views": available,
+                     **(menu.public() if menu else {})}
 
     @staticmethod
     def _require(context: AuthenticatedContext, capability: str, *, subject: str | None = None) -> None:
@@ -303,8 +421,11 @@ class Application:
         return value
 
     @staticmethod
-    def _query(environ: Mapping[str, Any]) -> dict[str, str]:
-        result = {key: values[-1] for key, values in parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True).items() if values}
+    def _query(environ: Mapping[str, Any], *, unique: bool = False) -> dict[str, str]:
+        fields = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True)
+        if unique and any(len(values) != 1 for values in fields.values()):
+            raise InvalidApplicationRequest("查詢欄位不可重複")
+        result = {key: values[-1] for key, values in fields.items() if values}
         forbidden = Application._untrusted(result)
         if forbidden:
             raise _HttpError(400, "UNTRUSTED_CONTEXT_CLAIM", f"不得由請求指定 {forbidden}")
@@ -326,26 +447,57 @@ class Application:
         page = rows[:limit]
         return {"items": page, "next_cursor": _cursor_encode(page[-1]["work_id"]) if len(rows) > limit else None, "view_state": "EMPTY" if not page else "READY"}
 
-    def _rows(self, context: AuthenticatedContext, query: Mapping[str, str]) -> dict[str, Any]:
-        self._require(context, "workbench:read")
-        if self._journey:
-            rows = self._journey.overview(context)
+    def _rows(self, context: AuthenticatedContext, query: Mapping[str, str], *, search: bool = False) -> dict[str, Any]:
+        from .workspace import search_rows, search_terms
+        if context.subject_kind != "PARTNER":
+            self._require(context, "workbench:read")
+        terms = search_terms(query) if search else {}
+        if self._workspace is None and terms.keys() & {"date", "channel", "order_ref"}:
+            raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝據點工作來源")
+        home = self._workbench.get_home_view
+        if context.subject_kind == "PARTNER":
+            rows = [{key: row[key] for key in ("work_id", "status", "objective") if key in row}
+                    for row in home(context.tenant_id)]
+        elif self._workspace:
+            rows = self._workspace.visible(context, home, terms)
         else:
-            rows = list(self._workbench.get_home_view(context.tenant_id))
+            rows = list(home(context.tenant_id))
+        if search:
+            return self._page(search_rows(context.tenant_id, rows, terms), query)
         term = query.get("q", "").strip().casefold()
         if term:
             rows = [row for row in rows if term in str(row.get("objective", "")).casefold()]
         return self._page(rows, query)
+
+    def _work_trace(self, context: AuthenticatedContext, work_id: str, *, detail: bool = False) -> dict[str, Any]:
+        from . import complaints
+        from .traveler import TravelerWork
+        if self._threads is None:
+            raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝工作追蹤")
+        view = self._threads.work_trace(context, work_id)
+        if view.get("complaints") and isinstance(self._traveler_work, TravelerWork):
+            view["complaints"] = complaints.merchant_view(
+                self._traveler_work, context, work_id, view, detail=detail)
+        elif view.get("complaints"):
+            view["complaints"] = []
+        return view
 
     def _work(self, context: AuthenticatedContext, work_id: str) -> dict[str, Any]:
         self._require(context, "workbench:read")
         if self._journey or self._threads:
             _require_work_id(work_id)
         if self._journey:
+            # 隔離旅程先查核歸屬，跨店查無工作時不得透過第二個讀取洩露識別。
             view = self._journey(context, work_id, "trace", {}, "")
-            if view["work_type"] != "SERVICE_REVISION":
-                return dict(view, status=view["work_status"])
-        return self._workbench.get_work_status(context.tenant_id, work_id)
+            def read_trace(_context, _work):
+                return view
+        elif self._threads:
+            def read_trace(ctx, wid):
+                return self._work_trace(ctx, wid, detail=True)
+        else:
+            return self._workbench.get_work_status(context.tenant_id, work_id, context=context)
+        detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context, read_trace=read_trace)
+        return detail
 
     @staticmethod
     def _required(body: Mapping[str, Any], *fields: str) -> tuple[Any, ...]:
@@ -397,27 +549,41 @@ class Application:
             raise _HttpError(400, "INVALID_REQUEST", f"{field} 必須是 ISO-8601 時間") from exc
         return value
 
-    def _dispatch(self, environ: Mapping[str, Any], scope: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _dispatch(self, environ: Mapping[str, Any], scope: dict[str, Any]) -> tuple[int, dict[str, Any] | bytes]:
         method, parts = environ.get("REQUEST_METHOD", "GET"), _segments(environ.get("PATH_INFO", ""))
         if method == "GET" and parts == ("healthz",):
             return 200, {"status": "ok"}
         context = self._context(environ)
         scope["tenant_id"] = context.tenant_id
-        query = self._query(environ)
-        if len(parts) == 4 and parts[:2] == ("v1", "threads"):
+        query = self._query(environ, unique=parts[:2] in {
+            ("v1", "metrics"), ("v1", "support"), ("v1", "search"), ("v1", "works"),
+            ("v1", "links"), ("v1", "workbench"),
+        })
+        try:
+            if method in ("GET", "POST") and parts == ("v1", "context"):
+                return self._workspace_context(environ, context, method, query)
+            self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
+        except (TimeoutError, ConnectionError, OperationalError) as exc:
+            raise _HttpError(503, "STORE_UNAVAILABLE", "暫時無法核對選店範圍") from exc
+        if _thread_content(parts) or (len(parts) == 4 and parts[:2] == ("v1", "threads")):
             from .threads import dispatch, span_fields
             scope.update(span_fields(parts[2], parts[3]))
             self._require(context, "workbench:read", subject=_MERCHANT)
-            if method == "POST":
-                self._require(context, "workbench:write", subject=_MERCHANT)
             if query:
                 raise InvalidApplicationRequest("對話不接受額外範圍")
-            return dispatch(self._threads, context, method, parts[2], parts[3],
-                            self._body(environ) if method == "POST" else {},
+            if _thread_content(parts):
+                if method not in ("GET", "HEAD") or parts[5] not in ("text", "audio"):
+                    raise _HttpError(404, "RESOURCE_NOT_FOUND", "未知內容操作")
+                if environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                    raise InvalidApplicationRequest("對話內容只接受事件定位")
+                body = {"event_id": parts[4], "kind": parts[5]}
+            elif method == "POST":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+                body = self._body(environ)
+            else:
+                body = {}
+            return dispatch(self._threads, context, method, parts[2], parts[3], body,
                             environ.get("HTTP_IDEMPOTENCY_KEY"))
-        if method == "GET" and parts == ("v1", "context"):
-            return 200, {"tenant_id": context.tenant_id, "subject_kind": context.subject_kind,
-                         "capabilities": sorted(context.capabilities), "actor_id": context.actor["actor_id"]}
         if method == "GET" and parts == ("v1", "decisions"):
             self._require(context, "workbench:read", subject=_MERCHANT)
             if query or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
@@ -466,11 +632,25 @@ class Application:
             ("GET", "trace"), ("POST", "inquire"), ("POST", "book"),
             ("POST", "text"), ("POST", "call"), ("POST", "end"), ("POST", "complain"), ("POST", "refund"),
         }:
-            self._require(context, "workbench:read", subject=_MERCHANT)
-            if method == "POST":
-                self._require(context, "workbench:write", subject=_MERCHANT)
+            traveler_claim = parts[3] == "complain" and context.subject_kind == "TRAVELER"
+            if not traveler_claim:
+                self._require(context, "workbench:read", subject=_MERCHANT)
+                if method == "POST":
+                    self._require(context, "workbench:write", subject=_MERCHANT)
             if query:
                 raise InvalidApplicationRequest("不接受額外案件參數")
+            if parts[3] == "complain" and (traveler_claim or not self._journey):
+                from . import complaints
+                from .traveler import TravelerWork
+                if traveler_claim:
+                    for capability in ("traveler:work:read", complaints.READ, complaints.REOPEN):
+                        self._require(context, capability, subject="TRAVELER")
+                if not isinstance(self._traveler_work, TravelerWork):
+                    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝客訴服務")
+                body, key = self._body(environ), environ.get("HTTP_IDEMPOTENCY_KEY", "")
+                if traveler_claim:
+                    return 200, self._traveler_work.reopen(context, parts[2], body, key)
+                return 200, complaints.merchant_change(self._traveler_work, context, parts[2], body, key)
             if parts[3] == "refund":
                 if self._refunds is None:
                     raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝原路退款服務")
@@ -482,20 +662,63 @@ class Application:
                 return 200, self._booking.intake(context, parts[2], parts[3], self._body(environ),
                                                  environ.get("HTTP_IDEMPOTENCY_KEY", ""))
             if self._journey is None:
-                if self._threads and parts[3] == "trace":
-                    return 200, self._threads.work_trace(context, parts[2])
+                if parts[3] == "trace":
+                    return 200, self._work_trace(context, parts[2])
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
             body = self._body(environ) if method == "POST" else {}
             return 200, self._journey(context, parts[2], parts[3], body, environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if method == "GET" and parts in {("v1", "workbench", "home"), ("v1", "works")}:
             self._require(context, "workbench:read", subject=_MERCHANT)
-            return 200, self._rows(context, query)
+            if set(query) - {"limit", "cursor"}:
+                raise InvalidApplicationRequest("工作清單只接受分頁參數，篩選請使用搜尋")
+            page = self._rows(context, query)
+            if parts == ("v1", "workbench", "home") and "workbench:write" in context.capabilities:
+                page["available_cases"] = self._workbench.get_available_cases(context.tenant_id, context.actor)
+            return 200, page
         if method == "GET" and parts == ("v1", "search"):
             self._require(context, "workbench:read", subject=_MERCHANT)
-            term = query.get("q", "").strip().casefold()
-            if not term:
-                raise _HttpError(400, "INVALID_REQUEST", "搜尋文字不可空白")
-            return 200, self._rows(context, query)
+            if environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                raise InvalidApplicationRequest("搜尋只接受查詢條件")
+            return 200, self._rows(context, query, search=True)
+        if method == "POST" and parts == ("v1", "traveler", "verify"):
+            from .traveler import CONTACT_VERIFY, TravelerWork
+            self._require(context, CONTACT_VERIFY, subject="TRAVELER")
+            if query:
+                raise InvalidApplicationRequest("不接受額外範圍")
+            if not isinstance(self._traveler_work, TravelerWork):
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "旅客驗身服務目前不可用")
+            return 200, self._traveler_work.verify_identity(
+                context, self._body(environ), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+        if method in ("GET", "HEAD") and _traveler_content(parts):
+            from .traveler import CONTACT_MESSAGE, CONTACT_READ, TravelerWork
+            for capability in ("traveler:work:read", CONTACT_READ, CONTACT_MESSAGE):
+                self._require(context, capability, subject="TRAVELER")
+            if query or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                raise InvalidApplicationRequest("旅客正文查詢只接受路徑中的工作與事件識別")
+            if not isinstance(self._traveler_work, TravelerWork):
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "旅客對話服務目前不可用")
+            return 200, self._traveler_work.read_event_text(context, parts[3], parts[5])
+        if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "traveler", "works"):
+            from .traveler import CONTACT_HUMAN, CONTACT_MESSAGE, CONTACT_READ, MESSAGE_ACTIONS, TravelerWork
+            if parts[4] == "human":
+                for capability in ("traveler:work:read", CONTACT_READ, CONTACT_HUMAN):
+                    self._require(context, capability, subject="TRAVELER")
+                if query:
+                    raise InvalidApplicationRequest("不接受額外範圍")
+                if not isinstance(self._traveler_work, TravelerWork):
+                    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "旅客聯絡服務目前不可用")
+                return 200, self._traveler_work.request_human(context, parts[3], self._body(environ),
+                                                              environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+            if parts[4] in MESSAGE_ACTIONS:
+                for capability in ("traveler:work:read", CONTACT_READ, CONTACT_MESSAGE):
+                    self._require(context, capability, subject="TRAVELER")
+                if query:
+                    raise InvalidApplicationRequest("不接受額外範圍")
+                if not isinstance(self._traveler_work, TravelerWork):
+                    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "旅客對話服務目前不可用")
+                return 200, self._traveler_work.post_message(
+                    context, parts[3], parts[4], self._body(environ),
+                    environ.get("HTTP_IDEMPOTENCY_KEY", ""))
         if method == "GET" and len(parts) == 4 and parts[:3] == ("v1", "traveler", "works"):
             self._require(context, "traveler:work:read", subject="TRAVELER")
             if query or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
@@ -503,18 +726,36 @@ class Application:
             if self._traveler_work is None:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "旅客工作查詢目前不可用")
             projection = self._traveler_work(context, parts[3])
-            return 200, {key: value for key, value in projection.items() if key in {"status", "customer_message", "order_ref", "next_step", "updated_at"}}
+            fields = {"work_id", "status", "customer_message", "order_ref", "next_step", "updated_at", "order", "booking"}
+            if "traveler:contact:read" in context.capabilities:
+                fields.add("contact")
+            if "traveler:refund:confirm" in context.capabilities:
+                fields.add("refund_preview")
+            if "traveler:complaint:read" in context.capabilities:
+                fields.add("complaint")
+            if "traveler:aftercare:read" in context.capabilities:
+                fields.add("aftercare")
+            return 200, {key: value for key, value in projection.items() if key in fields}
         if method == "GET" and len(parts) == 4 and parts[:3] == ("v1", "links", "work"):
             self._require(context, "workbench:read", subject=_MERCHANT)
+            if set(query) - {"source", "expires_at"} or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                raise InvalidApplicationRequest("工作連結只接受來源與期限")
             if "expires_at" in query and _parse_timestamp(self._timestamp(query["expires_at"], "expires_at")) <= _parse_timestamp(self._clock()):
                 raise _HttpError(401, "SESSION_INVALID", "深連結已過期")
             return 200, {"work": self._work(context, parts[3]), "source": query.get("source", "direct")}
-        if method == "GET" and len(parts) == 4 and parts[:2] == ("v1", "works") and parts[3] == "notifications":
+        if method in ("GET", "POST") and len(parts) == 4 and parts[:2] == ("v1", "works") and parts[3] == "notifications":
             self._require(context, "workbench:read", subject=_MERCHANT)
-            self._work(context, parts[2])  # Verify the same tenant work before reading notification state.
-            if self._notification_center is None:
-                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝通知讀取服務")
-            return 200, {"work_id": parts[2], "items": self._notification_center(context.tenant_id, parts[2])}
+            if method == "POST":
+                self._require(context, "workbench:write", subject=_MERCHANT)
+            if query or (method == "GET" and environ.get("CONTENT_LENGTH") not in (None, "", "0")):
+                raise InvalidApplicationRequest("通知查詢只接受路徑中的工作識別")
+            work = self._work(context, parts[2])
+            if self._workspace is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝通知服務")
+            if method == "POST":
+                return 200, self._workspace.mark_notification(
+                    context, work, self._body(environ), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+            return 200, {"work_id": parts[2], "items": self._workspace.notifications(context, work)}
         if method == "GET" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "works") and parts[4] == "status":
             self._require(context, "workbench:read", subject=_MERCHANT)
             return 200, self._work(context, parts[3])
@@ -524,6 +765,11 @@ class Application:
             case_id, due_at, merchant_text, fields = self._required(body, "case_id", "due_at", "merchant_text", "fields")
             if not isinstance(case_id, str) or not isinstance(merchant_text, str) or not isinstance(fields, dict):
                 raise _HttpError(400, "INVALID_REQUEST", "case_id、merchant_text 與 fields 必須分別為字串、字串及物件")
+            try:
+                if str(uuid.UUID(case_id)) != case_id:
+                    raise ValueError
+            except ValueError as exc:
+                raise _HttpError(400, "INVALID_REQUEST", "case_id 必須是有效的案件 UUID") from exc
             return 201, self._workbench.propose_service_revision(context.tenant_id, {"tenant_id": context.tenant_id, "id": case_id}, dict(context.actor), self._clock(), self._timestamp(due_at, "due_at"), merchant_text, fields)
         if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "works"):
             self._require(context, "workbench:write", subject=_MERCHANT)
@@ -531,12 +777,51 @@ class Application:
             if action == "input":
                 return 200, self._workbench.submit_missing_input(context.tenant_id, work_id, self._clock(), asset_ref=body.get("asset_ref"), asset_waived=body.get("asset_waived", False), rights_confirmed=body.get("rights_confirmed", False))
             if action == "request-decision":
+                self._require(context, "workbench:read", subject=_MERCHANT)
                 (expires_at,) = self._required(body, "expires_at")
-                work, decision, nonce = self._workbench.request_decision_with_nonce(context.tenant_id, work_id, self._clock(), self._timestamp(expires_at, "expires_at"))
+                binding = None
+                if body.keys() != {"expires_at"}:
+                    keys = {"decision_id", "if_match_revision", "if_match_payload_hash"}
+                    if body.keys() != keys | {"expires_at"}:
+                        raise InvalidApplicationRequest("重新確認須提供原決定、版本、內容摘要與期限")
+                    binding = {key: body[key] for key in keys}
+                work, decision, nonce = self._workbench.request_decision_with_nonce(
+                    context.tenant_id, work_id, self._clock(), self._timestamp(expires_at, "expires_at"),
+                    actor=dict(context.actor), binding=binding)
                 return 200, {"work": work, "decision": decision, "approval_nonce_id": nonce}
-            if action == "stop":
-                (reason,) = self._required(body, "reason")
-                return 200, self._workbench.stop_work(context.tenant_id, work_id, reason=reason, now=self._clock())
+            if action in ("stop", "schedule"):
+                self._require(context, "workbench:read", subject=_MERCHANT)
+                try:
+                    if str(uuid.UUID(work_id)) != work_id:
+                        raise ValueError
+                except ValueError as exc:
+                    raise InvalidApplicationRequest("工作識別碼無效") from exc
+                if action == "stop":
+                    (reason,) = self._required(body, "reason")
+                    if body.keys() != {"reason"} or not isinstance(reason, str) or not reason.strip():
+                        raise InvalidApplicationRequest("請提供停止工作的原因")
+                    return 200, self._workbench.stop_work(
+                        context.tenant_id, work_id, reason=reason, now=self._clock(), actor=dict(context.actor))
+                fields = ("task_id", "command", "expected_control", "expected_sequence")
+                task_id, command, previous, sequence = self._required(body, *fields)
+                controls = ("ACTIVE", "PAUSED", "STOPPED")
+                try:
+                    if not isinstance(task_id, str) or str(uuid.UUID(task_id)) != task_id:
+                        raise ValueError
+                except ValueError as exc:
+                    raise InvalidApplicationRequest("排程分項識別碼無效") from exc
+                if command == "REPORT_MANUAL":
+                    fields += ("evidence_ref", "if_match_version")
+                    ref, version = self._required(body, "evidence_ref", "if_match_version")
+                    if (query or not isinstance(ref, str) or not re.fullmatch(r"\w[\w.:/-]{0,127}", ref)
+                            or "://" in ref or not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version)):
+                        raise InvalidApplicationRequest("請提供原系統證據識別與目前核准內容版本")
+                if (body.keys() != set(fields) or command not in (*controls, "REPORT_MANUAL")
+                        or previous not in controls or type(sequence) is not int or sequence < 1):
+                    raise InvalidApplicationRequest("請提供排程指令、原狀態及事件序號")
+                return 200, self._workbench.control_schedule(
+                    context, work_id, task_id, command, previous, sequence,
+                    evidence_ref=body.get("evidence_ref"), if_match_version=body.get("if_match_version"))
             if action == "take-over":
                 case_id, reason = self._required(body, "case_id", "reason")
                 expected_thread, expected_attempt, expected_epoch = self._expected_lease(body, context.tenant_id)
@@ -548,6 +833,7 @@ class Application:
                 expected_thread, expected_attempt, expected_epoch = self._expected_lease(body, context.tenant_id)
                 return 200, self._workbench.return_to_ai(context.tenant_id, case_id=case_id, work_id=work_id, ai_owner=dict(self._ai_owner), source_reader=lambda: dict(self._source_reader(context, work_id)), ai_proposal=ai_proposal, now=self._clock(), expected_thread=expected_thread, expected_attempt=expected_attempt, expected_epoch=expected_epoch)
         if method == "POST" and len(parts) == 5 and parts[:3] == ("v1", "workbench", "decisions") and parts[4] == "submit":
+            self._require(context, "workbench:read", subject=_MERCHANT)
             self._require(context, "workbench:write", subject=_MERCHANT)
             body, nonce = self._body(environ), environ.get("HTTP_X_APPROVAL_NONCE")
             selected, revision, payload_hash = self._required(body, "selected_option_id", "if_match_revision", "if_match_payload_hash")
@@ -589,10 +875,11 @@ class Application:
             return 202, dict(self._inbound_event(context.tenant_id, self._body(environ)))
         raise _HttpError(404, "RESOURCE_NOT_FOUND", "找不到資源或目前無權存取")
 
-    def run_worker(self, authorization: str, operation: str, *,
+    def run_worker(self, authorization: str, operation: str, *, store_snapshot: str | None = None,
                    thread_id: str | None = None, session_id: str | None = None, work_id: str | None = None):
         """受管背景工作只接當次登入與原範圍，持久化狀態及操作鍵由原領域重讀。"""
         context = self._context({"HTTP_AUTHORIZATION": authorization})
+        self._check_snapshot(context, store_snapshot)
         self._require(context, "workbench:read", subject=_MERCHANT)
         self._require(context, "workbench:write", subject=_MERCHANT)
         if operation not in ("turn", "publication", "booking", "payment-lookup", "refund"):

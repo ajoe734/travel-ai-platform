@@ -46,6 +46,7 @@
 - 退款決策必須仍屬於這份試算：類型、工作、目標版本、內容、雜湊、送審角色與選項相同，期限不晚於試算。
   選項的識別、說明與順序都要和建立時一致，畫面上的說明才等於實際送出的決定。同一識別的新版決策
   只要有一項不同就是 `CHANGED`，兩個選項都不受理，也不給確認。前五項與售後服務執行前的核對相同，旅客確認前與 worker 送出前也會再核對。
+- 退款例外須核對**當前決策版本**的有效批准，且批准範圍涵蓋該試算的補救項目與政策版本。項目錯置或政策不符時拒絕確認及首次派送，保留已受理的原收據與 `UNKNOWN` 原鍵查核路徑。
 - 訂位決策必須仍屬於旅客同意的那份報價：類型、工作、目標版本、內容與執行範圍、雜湊、送審角色、選項識別與說明相同，
   期限不晚於報價。旅客同意的報價版本須是目前版本，同意紀錄須通過執行授權簽發時的同一個核對。不符時是 `CHANGED`。
 - 旅客同意的版本以當時的確認紀錄為準。報價之後換版時，商家看到的金額與內容仍是旅客同意的那一版，狀態為 `CHANGED`。
@@ -71,9 +72,11 @@
 - 隔離環境以 `FV1_DEV_REFUND_LIMIT` 設定自動退款上限（最小單位），只能調低。未設定時全額自動核准，與先前相同。serve 與 tick
   須用同一個值。
 
-無視覺控制器以初始工作開啟 quote、conversation、voice、aftercare 群組。以新工作開啟
-traveler 或 decision，退款改用 preview_id 及 `query.purpose=refund`。待決定清單用 decisions。
-package、plan、outcomes 可查案件與結果。RECEIVED 僅代表 API 受理，重新讀取工作取得查核狀態。
+同一工作台以 `travelerWork` 開啟旅客的原行程、組合報價、售後進度及客訴，
+以 `traveler` 核對訂位、付款或退款。商家在 `thread` 查看文字和語音對話，
+從 `work` 核對工作及結果，由 `decisions` 進入 `decision` 處理待決定項目。
+旅客確認和商家決定退款時都用 `preview_id` 及 `query.purpose=refund`。
+`RECEIVED` 僅代表 API 受理，重新讀取工作取得查核狀態。
 合成單項確認通知是額外通知，必要通知仍依 completion contract 判定。旅行社組合詢價完成僅代表
 逐段供應已核實，不代表已付款、已出團或整案結案。
 
@@ -85,9 +88,74 @@ package、plan、outcomes 可查案件與結果。RECEIVED 僅代表 API 受理�
   `400 UNTRUSTED_CONTEXT_CLAIM` 拒絕；URL、query、模型工具參數也不會改變 context。
 - 合作模型走 `/v1/partner/workbench/query`，仍須是 `subject_kind=PARTNER` 且有
   `partner:workbench:read` 及 `workbench:read`；它不取得較高角色或跨店能力。
-- 旅客查詢工作走 `/v1/traveler/works/{id}` 的呼叫端已驗證投影。入口白名單只輸出
-  `status`、`customer_message`、`order_ref`、`next_step`、`updated_at`，因此商家內部
-  證據、成本、備註與執行嘗試不會因投影實作者疏忽而送出。
+- 旅客查詢工作走 `GET /v1/traveler/works/{id}`（不接受 query 或 body）。
+  同一據點交易內比對 `work.principal` 與登入的 CUSTOMER，並從 `work_context` 查回同租戶、
+  同案的 `order_record`。沒有關聯時 `order_ref` 為 null，關聯失效或指向多筆訂單則拒絕。
+  入口只輸出 `work_id`、`status`、`order_ref`、`next_step` 和有依據的 `order`、`booking`、`refund_preview`、`contact`、`complaint`。
+  既有 `customer_message`、`updated_at` 可選。讀取不核發 nonce、不排程、不查詢外部來源。
+  商家內部證據、成本、備註與執行嘗試不會送出。
+  - `refund_preview` 限另有本人 `REFUND` 授權、同案同原單、已核准或免裁量且尚未執行的唯一試算。
+    提供 `id`、`order_id`、`revision`、`payload_hash`、`amount`、`fee`、`currency`、
+    `currency_scale_ref`、`route=original`、`expires_at`、`consent_status=PENDING|ACCEPTED`。
+    金額和費用以最小單位表示。同意只表示本人授權，實際金流和通知以 `order.refunds` 為準。
+    查閱、確認重播與首次派送共用原單同意收據，核對據點、案件、本人、試算識別和完整內容、
+    訂單版本、用途、期限、確認方式、明確接受及證據。重播還要對上原確認碼與原請求。
+    收據缺漏或錯置時隱藏該試算、拒絕確認及首次派送，原單仍依獨立權限顯示。
+    已送出的 `SUBMITTED`、`PENDING`、`UNKNOWN` 仍以原鍵與原收款方查核，不重送。
+  - `order.status`、`supplier_booking_status`、`payment_status` 取自原單，分別顯示。
+    `order.refunds[]` 從同據點、同案原單的實收交易比對帳號、環境、交易、金額、幣別與量尺，
+    只列 `state`、`amount_minor_units`、`currency`、`currency_scale_ref`、`notification`。
+    結果待查 `UNKNOWN` 和已受理待確認 `PENDING` 保持區分。退款成功不代表通知送達。
+  - `order.aftercare[]` 僅限原訂位工作。另驗 `traveler:aftercare:read` 能力與同用途的
+    Binding 1.1，資源為原單，當次登入、旅客、工作、渠道均須符合。
+    原訂位已完成或通話已掛斷時，可持有效授權查回，不接管會話。
+    售後工作可與訂位工作不同，須同據點、同案、同一位旅客。核對原單、試算與執行任務，
+    針對每個動作重驗 `AFTERCARE_STATUS`，由 `Aftercare.progress` 取得
+    `operation`、`state`、`delivery`、`next_run_at`。無權或無紀錄時省略該欄位。
+    只列 `RESCHEDULE`、`CANCEL`、`RESEND`、`REMINDER`、`IN_TRIP`。
+    取消、退款、結果送達各自查核，補送限原憑證交付。與客訴相連的補救只在客訴權限下顯示。
+    本次查詢不提供可使用的憑證、供應商識別或內部證據，也不發起改退或通知。
+  - `booking` 列出 `quote_id`、`quote`、`expires_at`、`consent_status`。單案須核對工作和案件、
+    原單、不可變報價快照及旅客看到的完整內容。價格與庫存的 `quote.sources.price`、`inventory`
+    各列 `observed_at`、`expires_at`。只列公開服務條款，排除成本、原始庫存、帳號、金流連結和內部證據。
+  - 既有旅行社組合直接從 `AgencyQuoteIssued` 與後續觀察重播，尚無原單時以該工作核對授權。
+    `quote.revision` 是整份組合版本，與決策的 `revision` 分開。
+    `lines` 列各項容量種類、金額、期限、狀態、保留期限、銜接和取消影響。
+    `changed` 的分項附公開前版 `previous`，`totals_minor` 與 `delta_minor` 依幣別列最小單位字串，
+    只有單一幣別才回總額。供應狀態取自核實的分段觀察，不能由同意或收款推算。
+  - `contact`、`POST /v1/traveler/works/{id}/human`、`POST /v1/traveler/works/{id}/{ask,correct,attach,resume}` 與
+    `GET`/`HEAD /v1/traveler/works/{id}/events/{event_id}/text`：
+    要求真人另需 `traveler:contact:read`、`traveler:contact:human` 與目前有效的文字渠道會話，
+    僅將租約轉為 `HUMAN_REQUESTED`，真正由人員認領接通才顯示已接手。
+    旅客提問、更正、受管補件、文字／語音接續另需 `traveler:contact:message` 及綁定同案同會話的獨立 Binding 1.1；
+    每次重驗據點、案件、本人、用途、期限與外部關單（`active_channel_session`），拒絕語音會話直接送文字與含 NUL（`\x00`）控制字元之請求（回 `400`）。
+    受管補件（`POST /v1/traveler/works/{id}/attach`）僅接受 `{attachment_id, purpose, note}`，由受管附件來源（`traveler_attachments`）解析為本人同案且 `usage="ACTIVE"` 之 `VerifiedTextAttachment`，
+    伺服器端決定 `payload_hash`、`media_kind` 與可見性並遵守 `connectors/messaging/text.py::ALLOWED_ATTACHMENT_VISIBILITIES`（`BOOKING_DOCUMENT`、`COMPLAINT_EVIDENCE` 僅限 `internal`／`restricted`），寫入合法 `EvidenceLink` 1.1；
+    未組裝附件來源或無可用附件時不開放 `attach` 且直接呼叫回 `422 CAPABILITY_UNAVAILABLE`，查無、他人、他案、他工作、歷史項目或用途不符一律回 `403`。
+    所有寫入均走既有 `services.conversations.inbound.receive_inbound_message`、`conversation_repository.project_inbound_event`
+    與 `content_access.retain_content`，保留標準 UUID `Idempotency-Key` 去重與衝突隔離（`409 IDEMPOTENCY_CONFLICT`）；
+    `events` 投影經 `project_workbench_timeline(viewer_kind="CUSTOMER", allowed_visibilities={"traveler_visible"}, can_view_transcript=False)`
+    與 `readable_text_events(..., purpose="TRAVELER_SELF_REVIEW")` 過濾，正文按需讀取並使用 `private, no-store`，
+    與商家 `CASE_REVIEW` 授權相互隔離。非公開補件事件不出現於 `contact.events`，另於 `contact.receipts` 僅輸出 `{event_id, occurred_at}` 供中斷查核。
+    限制：目前旅客端 `can_view_transcript=False`，不呈現語音逐字稿原文；`resume.reference` 仍為自由文字（僅限長度與非空白／無 NUL 檢查），尚未核對實際語音／文字會話識別。
+  - `POST /v1/traveler/verify`：未連結旅客於取得 `traveler:contact:verify` 能力時可送出 `{challenge_id, code}`（不含 NUL 字元），
+    經 `services.conversations.identity_link.identity_challenge_state` 重驗挑戰主體、時限與結果；
+    OTP 驗證成功時須在同一交易內以既有 `append_verified_identity`／`thread_scope.issue_grant`（或受管目錄）建立連結與授權，
+    並於回應前由 `verified_binding` 與 `PostgresIdentityLinkReader` 無條件讀回確認目前有效、未撤銷且屬本人同案同挑戰，否則先回滾整個交易（不提交任何 `identity_link`／`session_grant`）再回 `FAILED`／`MISMATCH`／`EXPIRED` 且不回傳 `work_id`。
+    若 `verifier` 自行回覆 `FAILED`／`EXPIRED`／`MISMATCH`（如錯碼），則正常提交以保留錯碼次數／鎖定狀態（`verifier` 不得於非 `VERIFIED` 狀態寫入連結或授權）。
+    同一 `challenge_id` 重送時，`establish_verified_link` 以交易級 advisory lock 查核既有 `session_grant`：同會話／同主體／同案件且仍有效未撤銷時重用既有列而不建立第二份連結亦不觸發 `500`；已撤銷／已過期／主體或資源不符則分別回 `FAILED`／`EXPIRED`／`MISMATCH`；底層仍遇 `UniqueViolation` 時轉為 `409 CHALLENGE_ALREADY_USED`。
+    因 `session_grant` 具 `UNIQUE(tenant_id, challenge_id)`，`traveler:work:read` 主授權保留原 `challenge_id`，同次驗身的附屬用途以可重算的 `uuid5(UUID(challenge_id), f"session_grant:{tenant_id}:{purpose}")` 寫入並共用同一 `link_id`、`revision` 與 `proof_id` 以供稽核對應。
+    前端須依重新取得之 `/v1/context` 是否具備 `traveler:work:read` 才宣告驗證完成；回應中斷或結果不明時須重讀 `/v1/context` 並提供查核按鈕，已具讀取權限即解除待查並放行。未組裝 verifier 時回 `422 CAPABILITY_UNAVAILABLE`。
+  - `complaint`、`POST /v1/journeys/{work}/complain`（旅客 `operation=REOPEN` 及商家 `FOLLOW_UP`／`RESOLVE`）：
+    客訴查詢須具 `traveler:complaint:read` 與綁定原客訴的獨立 Binding 1.1；旅客重開另需 `traveler:complaint:reopen`
+    並核對 `expected_revision`、`expected_due_at`、`reason`、`evidence`、`unresolved_items`。
+    商家於 `GET /v1/workbench/works/{id}/status` 取得 `complaints`，結案前交易內重讀未決補救、原路退款及未送達結果通知，
+    補償完成或通知送達不自動代表客訴結案。
+- 旅客的 `POST /v1/bookings/{work}/challenge` 使用 `BOOK` 授權及本人有效的文字會話，傳空物件。
+  先取得案件鎖再以資料庫時鐘核對決策、確認標的與報價三者最早的期限；等鎖期間到期亦回 `EXPIRED` 且不核發 nonce。
+  只有 `PENDING` 提供 nonce。已同意 `ACCEPTED`、逾期 `EXPIRED` 或不可用 `UNAVAILABLE` 僅供查回。
+  以 `confirm` 同意完整版本。斷線用同一業務鍵、原 nonce 和內容查回原回執，仍須驗證目前授權。
+  只回工作、受理狀態及本人同意狀態。組合改版須重新同意，舊回執不能同意新版，也不授予派送權。
 
 ## 讀寫端點
 
@@ -97,20 +165,27 @@ package、plan、outcomes 可查案件與結果。RECEIVED 僅代表 API 受理�
 | `GET /v1/context` | 已登入 | 回傳已驗證 context 的 tenant 與可用 capabilities。 |
 | `GET /v1/works?limit=1..100&cursor=` | `workbench:read` | 工作總覽；cursor 是上一筆 work ID 的 opaque encoding。 |
 | `GET /v1/workbench/home` | `workbench:read` | 與 `/v1/works` 共用同一 Workbench 投影。 |
-| `GET /v1/search?q=` | `workbench:read` | 在同一 tenant 的總覽投影搜尋。 |
+| `GET /v1/search` | `workbench:read` | 在員工有權讀取的工作中交集篩選，至少提供下方工作台契約的一項條件。 |
 | `GET /v1/links/work/{id}` | `workbench:read` | 通知／搜尋／客服深連結讀取同一工作；跨店與不存在皆不揭露。 |
 | `GET /v1/works/{id}/notifications` | `workbench:read` | 先驗證同一 Work，再讀取 FV1-DELIVERY 的通知中心。 |
+| `POST /v1/works/{id}/notifications` | `workbench:read`、`workbench:write` | 以通知版本和原操作鍵註記本人已讀或暫緩。 |
 | `GET /v1/workbench/works/{id}/status` | `workbench:read` | 讀取單一工作權威狀態。 |
 | `POST /v1/workbench/works` | `workbench:write` | 交代服務改版工作，委派 `propose_service_revision`。 |
 | `POST /v1/workbench/works/{id}/input` | `workbench:write` | 補齊素材／權利資料。 |
 | `POST /v1/workbench/works/{id}/request-decision` | `workbench:write` | 建立綁定當前內容版本的決策。 |
-| `POST /v1/workbench/works/{id}/stop` | `workbench:write` | 取消未完成工作並保留查核責任。 |
+| `POST /v1/workbench/works/{id}/schedule` | `workbench:read`、`workbench:write` | 檢查分項、角色、控制狀態及序號後調整排程或回報人工證據。 |
+| `POST /v1/workbench/works/{id}/stop` | `workbench:read`、`workbench:write` | 停止未送出部分，已送出部分保留原鍵與查核責任。 |
 | `POST /v1/workbench/works/{id}/take-over` | `workbench:write` | 將案件與工作控制權交給目前已驗證的人員。 |
 | `POST /v1/workbench/works/{id}/return-to-ai` | `workbench:write` | 重讀伺服器權威來源後交還 AI，不採信 payload 身分。 |
 | `POST /v1/workbench/decisions/{id}/submit` | `workbench:write` | 使用 revision/hash 提交決策，絕不由 HTTP 層執行外部操作。 |
 | `POST /v1/bookings/{work}/payment-handoff` | `traveler:booking:confirm`（`TRAVELER`） | 空物件；回傳原付款交接連結與金額（詳見 v1.2「旅客付款交接與返回查核」）。 |
 | `POST /v1/bookings/{work}/payment-return` | `traveler:booking:confirm`（`TRAVELER`） | 空物件；依原鍵向原收款端查核付款狀態，不接受前端結果。 |
-| `GET /v1/traveler/works/{id}` | `traveler:work:read` | 旅客安全投影。 |
+| `GET /v1/traveler/works/{id}` | `traveler:work:read` | 旅客安全投影（依授權額外輸出 `order`、`booking`、`contact`、`refund_preview`、`complaint`）。 |
+| `POST /v1/traveler/verify` | `traveler:contact:verify`（`TRAVELER`） | 未連結旅客驗身挑戰核對（`{challenge_id, code}`）；經 `identity_challenge_state` 重驗並讀回有效 `identity_link`／`session_grant` 才回傳 `VERIFIED` 與本人 `work_id`。 |
+| `POST /v1/traveler/works/{id}/human` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:human` | 旅客要求真人接續，僅轉 `HUMAN_REQUESTED`。 |
+| `POST /v1/traveler/works/{id}/{ask,correct,attach,resume}` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:message` | 旅客沿原 `ConversationThread` 與 `receive_inbound_message` 送出提問、更正、用途明確補件或文字／語音接續；UUID `Idempotency-Key` 去重與衝突隔離。 |
+| `GET`/`HEAD /v1/traveler/works/{id}/events/{event_id}/text` | `traveler:work:read`、`traveler:contact:read`、`traveler:contact:message` | 旅客按需讀取本人 `traveler_visible` 事件正文（`TRAVELER_SELF_REVIEW`）；與商家 `CASE_REVIEW` 隔離。 |
+| `POST /v1/journeys/{work}/complain` | 旅客 `traveler:complaint:reopen` 或商家 `workbench:write` | 旅客依版號重開客訴（`REOPEN`），商家跟催或結案（`FOLLOW_UP`／`RESOLVE`）。 |
 | `POST /v1/partner/workbench/query` | `partner:workbench:read` | 合作渠道唯讀查詢，走相同 read boundary。 |
 | `POST /v1/onboarding/commands` | `workbench:write` | 注入 FV1-ONBOARD 的命令 adapter；context 不由 payload 指定。 |
 | `POST /v1/conversations/inbound` | `workbench:write` | 注入已驗證的執行結果 webhook；欄位經白名單驗證後委派 `WorkbenchService.process_inbound_event`，回覆 202 不等於外部結果完成。FV1-CHANNELS 的旅客訊息收件由其受驗證渠道 adapter 直接呼叫 `services.conversations.inbound.receive_inbound_message`，不讓商家 HTTP payload 偽造渠道身分。 |
@@ -149,6 +224,7 @@ POST 另需 workbench:write。逐次核對據點、環境與資源授權。禁�
 | 方法及 action | 輸入 | 回傳與限制 |
 | --- | --- | --- |
 | GET timeline | 無 | 依事件序號重建 header、sessions、events。內部、受限、PII、逐字稿各需 threads:internal、threads:restricted、threads:pii、threads:transcript 的對應授權 |
+| GET 或 HEAD content/{event_id}/{kind} | 無 | [事件正文、逐字稿和錄音](timeline.md#事件內容讀取-v11)。kind 僅接受 text 或 audio，逐次核對目前事件與用途。HEAD 回報當次可讀性，不含內容。 |
 | GET audio | 無 | 只回語音 session 的 audio 狀態。threads:restricted 與 threads:audio 仍須搭配 CASE_REVIEW、有效同意、保存及音檔證據 |
 | GET citations | 無 | 已過濾事件的 event_id、links。引用不授權交易 |
 | GET receipts | 無 | 可見的 TOOL_RECEIPT、DELIVERY 及對應投遞嘗試與補查，不回傳供應商原始內容 |
@@ -187,7 +263,7 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
 - **受管能力組裝**：`create_application` 依注入參數組裝 `Booking`（`booking_source`）、
   `Refunds`（`refund_source`）、`TravelerWork`（`traveler_binding`）與 `StoreServices`
   （`organization_id`、`onboarding`、`onboarding_dispatcher`、`reporting`）及
-  `read_notifications`。未組裝之受管路由（導入、詢價、訂退確認、決定清單、報表、支援）一律回傳
+  `Workspace`（清單、搜尋與個人通知）。未組裝之受管路由（導入、詢價、訂退確認、決定清單、報表、支援）一律回傳
   `422 CAPABILITY_UNAVAILABLE`，不退回 `404` 亦不以固定 `200` 替代。
 - **隔離邊界**：`environment="PRODUCTION"` 拒絕 `StaticSessionResolver`、離線連接器、
   `journeys:offline`、`journey`、`booking`、`refunds`、`inbound_event` 與
@@ -240,3 +316,96 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
     `PAYMENT_CAPTURE` 完成證據（供應已 `CONFIRMED` 則進入驗證完成，供應已 `FAILED` 則走已付款無供應處置，
     重呼直接回傳不重扣）；`PENDING`／`UNKNOWN` 保留升級追蹤，由
     `Application.run_worker(..., "payment-lookup")`（`Booking.reconcile_payments`）按原鍵續查。
+
+## FV1-UI-WORKSPACE 單一工作台接線契約 v1.1
+
+2026-12-29 以 `FV1-APP-SINGLE-ENTRY` v1.2 和 #592 的排程後端為基線，修訂工作權限、查核順序及畫面狀態。
+
+沿用既有 `clients/full_v1/thread-workbench.html/.mjs`、`application.mjs`、`interaction.mjs`、`forms.mjs`
+與預設同源 HTTP client，不新增平行入口，也不引入未合併鄰近任務的視圖（`merchant`、`operations`、
+`onboarding`）。
+
+### 1. 受管選店與請求快照（`GET`/`POST /v1/context`）
+
+- `services/application/store_selection.py` 以 `StoreSelection`、`StoreMenu`、`StoreChoice` 管理選店。登入後回傳
+  `tenant_id`、`subject_kind`、`actor_id`、`capabilities`、`available_views`（目前只含既有視圖
+  `support`、`onboarding`、`metrics` 或空陣列），並於啟用受管選店目錄時額外回傳 `store_label`、
+  `login_ref`、`store_snapshot`（64 字元 hex）與 `store_choices[{label, tenant_id, selection_id}]`。
+- `POST /v1/context` 僅接受 `{selection_id}` 且須攜帶 `X-Store-Snapshot`；切店成功後重綁同一登入的
+  `actor_id` 與 `login_ref`，更新 `store_snapshot` 與新授權，並回到新店總覽清空舊店資料與導覽歷史。
+- `clients/full_v1/application.mjs` 對後續所有讀寫均附加發起當下的 `X-Store-Snapshot`，並設 `15s`
+  逾時。選店 `POST` 回應遺失僅做一次 `GET /v1/context` 查核，不自動重送。切店中若換人、換登入、
+  目標快照未變、登入失效或權限不足，一律中止恢復舊頁。
+- `Interaction.resourceKey` 以 `owner`、`tenant_id`、`subject_kind`、`actor_id`、群組及資源識別原操作。
+  `login_ref`、`store_snapshot` 用於核對當次登入與請求。舊請求不得重繪新畫面、覆寫輸入或解除待查核狀態。
+  未確定的操作跨登入只留原鍵及查核必要識別，同店同身分重驗後查回原資源，不能換鍵再送。
+- `take-over`、`return-to-ai` 送出後，待查鍵歸屬原 Work。同一分頁中登出、登入失效或撤權，
+  除動作及原鍵外只留資源中的 `work_id`、`case_id` 及 `expected_lease` 的 `thread_id`、
+  `attempt_id`、`owner_epoch`。不保留原因、摘要與未完事項。重驗後可從工作清單、搜尋或通知
+  [查核原租約](timeline.md)。查無結果可返回，不自動重送。
+  同一工作仍有接手待查時，須核實當時的接手事件和目前租約相符，才能從 Thread 交還。
+- 依[互動契約](../../../docs/sd/full-v1-interaction-contract.md)，`401` 進入 `EXPIRED`，立即清空畫面、
+  導覽與批准。分頁記憶體中的未送草稿須等原身分重驗，且資源、權限、草稿編號及版本仍相符才能讀回。
+  重驗或選店成功但已失去該店工作台寫權時，清除該店該身分的草稿、重送原文、轉接收據與待續辦摘要。
+  其他店不受影響。保留原操作鍵及查核必要識別，恢復寫權後不得自動送出撤權前的交還內容。
+  素材、同意、決定選項及已送出待查內容不隨草稿恢復。登出或撤權（`403`／`DENIED`）清除全部草稿。
+
+### 2. 工作搜尋、清單與服務改版交代
+
+- `GET /v1/workbench/home` 對具 `workbench:write` 的商家員工額外回傳 `available_cases`（僅限本店、
+  開放中且授權該員工作業的案件）。
+- `GET /v1/works` 和 `GET /v1/workbench/home` 僅接受 `limit`、`cursor`。受管案件逐筆通過
+  `work.trace` 才讀取關聯任務或證據，服務改版沿用據點權限。讀取中、空清單、無符合結果、
+  部分結果、失聯與來源不可用分開呈現。統計限於本頁，尚未取得的結果不計為零。
+- `GET /v1/search` 支援 `q`、`status`、`work_type`、`date`（UTC 日期）、`channel`、`order_ref`（完整
+  相符），拒絕未知或重複 query 鍵。`PARTNER` 維持唯讀精簡摘要投影，不能使用商家搜尋條件。
+  訂單須由同店同案 `work_context` 明確連結。搜尋結果只含工作摘要、符合條件欄位名及可用的日期與渠道，
+  不回傳原單號或私人草稿。工作連結僅接受 `source` 與 `expires_at`，開啟時重新授權。
+- `POST /v1/workbench/works` 透過 `WorkbenchService.propose_service_revision` 在鎖定授權、`proposal_fence`
+  與開放 `case_record` 後重驗員工身分、時區與資料庫時間 `due_at > clock_timestamp()`。
+- 前端表單區分選填「交代原文」（`#proposal-intent`，只留該分頁記憶體草稿，絕不送出、寫入工作或
+  用作發布內容）與正式「發布原文」（`#proposal-merchant`）；換案、案件失效、撤權、登出或建立成功
+  立即清除草稿。建立回覆中斷時僅停留在查核狀態，重讀清單確認，不得自動重送。
+
+### 3. 補件、改版決定、渠道排程與停止工作
+
+- 補件缺口（`rights_confirmed` / `asset_ref` / `asset_waived`）由既有 `WorkbenchService`（PR #561
+  基線已併入 `origin/dev`）逐資產驗證，拒絕字串 `"false"` 或空白素材進入 `WAITING_DECISION`。
+- `request-decision`、`stop`、`schedule`、`submit` 均要求 `workbench:read` 和 `workbench:write`。服務改版決定採
+  `request_decision_with_nonce(..., actor=..., binding=...)` 重新核對，核准／拒絕強制綁定發放者與
+  單次 nonce。
+- 排程控制（`ACTIVE`／`PAUSED`／`STOPPED`／`REPORT_MANUAL`）與停止工作（`stop_work(..., actor=...)`）
+  皆投影自既有 `services/publication/schedule.py`，不更動 `services/publication/*`（週期與發布端
+  後端由 `FV1-UI-WORKSPACE-DEV-2` PR #592 負責）。`CHANNEL_PUBLICATION_MANUAL_REPORT` 不計入
+  `completion_evidence`。
+- 工作詳情對 `schedule.rule`（核准週期、來源版本、店家時區、下次動作、最近結果）與 `schedule.manual`
+  （人工處理回報，仍待獨立查回）唯讀／受控呈現；`REPORT_MANUAL` 須填寫非網址證據識別與
+  `if_match_version`。
+
+### 4. 個人工作通知註記（`GET`/`POST /v1/works/{id}/notifications`）
+
+- `services/application/workspace.py` 為每則通知投影目前員工獨立的 `attention`（`version`、`state`:
+  `UNREAD`／`READ`／`SNOOZED`、`until`、`available_actions`）。
+- 僅具寫入權限的員工可透過 `mark-read` 或 `snooze`（僅限非必要、尚未派送且具未來 `due_at` 的排程
+  通知）註記本人狀態；`if_match_version` 不符回傳 `409 VERSION_CONFLICT`。
+- 個人已讀／暫緩與收件人回執、派送狀態及工作完成條件完全分離。從通知深連結回到原工作一律重驗
+  來源、時效與目前權限。
+- 註記失聯後，缺少寫權或暫時讀不到通知不能視為註記成功。重讀同一通知的版本、狀態及暫緩期限，
+  仍適用且重新具備該動作權限時，只允許本人按原鍵重試。
+
+### 5. 語音轉接失敗跟催（`VOICE_TRANSFER_FOLLOWUP`）
+
+- `services/application/journey.py` 透過既有 `voice_repository.get_transfer_followup` 投影
+  `transfer_followup`（`_responsible_kind`、`_followup_action`、`_transfer_followup`）。
+- 前端僅在轉接的本地操作鍵（`localAttempt`）與 `receipt.attempt_id` 相符且該通話確實未接通時，
+  提供唯讀入口進入原案工作詳情；跨店、換通話、換案、過期或無效 `next_action` 一律拒顯並要求
+  重核，不提供外呼或代發按鈕。
+
+### 6. 後續功能接入點（單一工作台）
+
+- 後續店家能力在 `create_application` 組裝，逐請求驗證契約與權限。據點視圖由
+  `StoreServices.available_views` 公布可讀範圍，清單不構成寫入批准。
+- 在 `forms.mjs` 登記可用動作，於 `application.mjs` 的 `read`／`command` 綁定正式 HTTP，
+  由 `thread-workbench.mjs` 的 `render`／`handle` 接到既有畫面及 `Interaction` 返回堆疊。
+  `mount(document, fetchSession)` 只接受同源請求介面。需要決定時沿用 `decisionPanel` 與
+  `submitDecision`，配合各端點既有的選項欄位、版本、內容雜湊及單次批准。

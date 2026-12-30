@@ -26,6 +26,9 @@ from services.application.http import AuthenticatedContext
 from services.application.refunds import RefundRoute, Refunds, _Review
 from services.application.runtime import ACTOR, CUSTOMER, TRAVELER
 from services.authorization.canonical_json import payload_hash
+from services.authorization.policy import target_hash
+from services.fulfillment.quote_availability import Source, source_ref
+from services.fulfillment.service import _booking_snapshot
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 
 TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -76,24 +79,20 @@ def _quote_content(expires_at):
         "currency_scale_ref": "iso4217-TWD",
         "expires_at": expires_at,
         "terms": {"refund": "standard"},
-        "inventory_source": {
-            "source": {"id": SOURCE_ID},
-            "account": {"id": ACCOUNT_ID},
-            "external_ref": "inv-1",
-            "observed_at": "2026-12-27T00:00:00+00:00",
-        },
-        "price_source": {
-            "source": {"id": SOURCE_ID},
-            "account": {"id": ACCOUNT_ID},
-            "external_ref": "price-1",
-            "observed_at": "2026-12-27T00:00:00+00:00",
-        },
+        "inventory_source": source_ref(
+            TENANT, Source(SOURCE_ID, ACCOUNT_ID, "inv-1"), "INVENTORY", "2026-12-27T00:00:00+00:00", "1"
+        ),
+        "inventory_expires_at": expires_at,
+        "price_source": source_ref(
+            TENANT, Source(SOURCE_ID, ACCOUNT_ID, "price-1"), "PRICE", "2026-12-27T00:00:00+00:00", "1"
+        ),
+        "price_expires_at": expires_at,
     }
 
 
 def _booking_display(subject, expires_at):
     quote = _quote_content(expires_at)
-    return {
+    display = {
         "tenant_id": TENANT,
         "work_id": WORK,
         "case_id": CASE,
@@ -103,7 +102,7 @@ def _booking_display(subject, expires_at):
         "purpose": "BOOK",
         "target_type": "QuoteSnapshot",
         "target_revision": 1,
-        "work_revision": 2,
+        "work_revision": 3,
         "demand_revision": 1,
         "owner_revision": 1,
         "subject": subject,
@@ -111,8 +110,11 @@ def _booking_display(subject, expires_at):
         "total_amount_minor_units": "1000",
         "currency": "TWD",
         "expires_at": expires_at,
+        "required_consent_refs": [],
         "quote": quote,
     }
+    display["confirmation_target_hash"] = target_hash(_booking_snapshot(display, DECISION))
+    return display
 
 
 class _FakeCursor:
@@ -186,6 +188,9 @@ def _make_booking_authority(context, subject, *, store=None, expires_at=None):
         "tenant_id": TENANT,
         "revision": 1,
         "status": "PENDING",
+        "decision_type": "BOOKING_QUOTE_APPROVAL",
+        "requested_role": "CUSTOMER",
+        "target_revision": display["target_revision"],
         "expires_at": exp,
         "display_payload": display,
         "payload_hash": payload_hash(display),
@@ -222,19 +227,22 @@ def test_booking_authority_queries_revision_one_and_hides_other_traveler():
 
 
 def test_booking_authority_traveler_challenge_issues_nonce_without_unchanged_and_checks_expiry():
+    # FV1-UI-TRAVELER (622d7919): traveler challenge now acquires case lock via unchanged() before checking expiry.
     future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     auth, _, _ = _make_booking_authority(_traveler_ctx(TRAVELER), TRAVELER, expires_at=future)
-    with patch.object(auth, "unchanged", side_effect=AssertionError("unchanged must not be called")), \
+    with patch.object(auth, "unchanged", return_value=True) as unchanged_mock, \
          patch.object(decisions_mod, "expired", return_value=False):
         card = auth.challenge(True)
+    unchanged_mock.assert_called_once()
     assert card["consent_status"] == "PENDING"
     assert isinstance(card["nonce"], str) and card["nonce"]
 
     past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     expired_auth, _, _ = _make_booking_authority(_traveler_ctx(TRAVELER), TRAVELER, expires_at=past)
-    with patch.object(expired_auth, "unchanged", side_effect=AssertionError("unchanged must not be called")), \
+    with patch.object(expired_auth, "unchanged", return_value=True) as unchanged_mock, \
          patch.object(decisions_mod, "expired", return_value=True):
         expired_card = expired_auth.challenge(True)
+    unchanged_mock.assert_called_once()
     assert expired_card["consent_status"] == "EXPIRED"
     assert "nonce" not in expired_card
 
@@ -306,11 +314,13 @@ def _make_refund_review(context, *, link_hash=None, exp=None, repo=None):
             "work_id": WORK,
             "revision": 1,
             "currency": "TWD",
+            "scale": "iso4217-TWD",
             "payment": {"id": PAYMENT},
         },
         "source": {
             "subject": TRAVELER,
             "amount": 1800,
+            "fee": 0,
             "policy_version": "test-v1",
             "item": "item-1",
             "expires_at": exp,

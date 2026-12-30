@@ -11,7 +11,7 @@ from db.repository import db
 from services.application.http import Application, AuthenticatedContext, StaticSessionResolver
 from services.workbench.repository import PostgresWorkbenchRepository
 from services.workbench.service import WorkbenchService
-from tests.db.full_v1_execution._helpers import setup_store
+from tests.db.full_v1_execution._helpers import create_store_case, setup_store
 
 
 def _call(app, path, token, *, method="GET", body=None, headers=None):
@@ -69,6 +69,43 @@ def test_application_postgres_context_and_rls_work_read(admin_database_url, app_
     # The foreign UUID is a real seeded work reference, but its tenant is not visible to north.
     status, error = _call(app, f"/v1/links/work/{ctx['south']['work']}", "north")
     assert status == 404 and error["code"] == "WORK_NOT_FOUND"
+
+
+def test_proposal_rechecks_store_role_case_and_database_time(admin_database_url, app_database_url):
+    ctx = setup_store(admin_database_url, app_database_url, proposal_operator=True)
+    tenant, actor = ctx["tenant_id"], ctx["actor"]
+    owner = {"actor_kind": "EMPLOYEE", "actor_id": actor}
+    caps = frozenset({"workbench:read", "workbench:write"})
+    sessions = StaticSessionResolver({
+        "writer": AuthenticatedContext(tenant, owner, "MERCHANT_USER", caps),
+        "reader": AuthenticatedContext(tenant, owner, "MERCHANT_USER", frozenset({"workbench:read"})),
+        "other": AuthenticatedContext(tenant, dict(owner, actor_id=str(uuid.uuid4())), "MERCHANT_USER", caps),
+    })
+    repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=actor)
+    # 固定應用時鐘落後資料庫。已經過期的期限即使通過應用時計，仍不得落庫。
+    app = Application(sessions=sessions, workbench=WorkbenchService(repo), clock=lambda: "2020-01-01T00:00:00Z")
+    case = create_store_case(app_database_url, tenant_id=tenant, actor_id=actor)
+    home, works = "/v1/workbench/home", "/v1/workbench/works"
+    status, page = _call(app, home, "writer")
+    assert status == 200 and {row["case_id"] for row in page["available_cases"]} == {case, ctx["case_id"]}
+    assert {"case_id": case, "label": "test fixture"} in page["available_cases"]
+    assert _call(app, home, "other")[0] == 403
+    assert _call(app, works, "other", method="POST", body=_proposal(case))[0] == 403
+    assert _call(app, works, "writer", method="POST", body=_proposal(ctx["south"]["case"]))[0] == 403
+    expired = dict(_proposal(case), due_at="2020-01-02T00:00:00Z")
+    assert _call(app, works, "writer", method="POST", body=expired)[0] == 422
+    with repo.short_tx(tenant) as conn:
+        conn.execute("UPDATE case_record SET status='ARCHIVED' WHERE tenant_id=%s AND id=%s", (tenant, case))
+    assert _call(app, works, "writer", method="POST", body=_proposal(case))[0] == 403
+    assert [item["case_id"] for item in _call(app, home, "writer")[1]["available_cases"]] == [ctx["case_id"]]
+    with psycopg.connect(admin_database_url) as admin:
+        admin.execute("UPDATE store_membership SET store_role='VIEWER' WHERE tenant_id=%s AND actor_id=%s",
+                      (tenant, actor))
+    assert _call(app, home, "writer")[0] == 403
+    assert _call(app, works, "writer", method="POST", body=_proposal(ctx["case_id"]))[0] == 403
+    status, page = _call(app, home, "reader")
+    assert status == 200 and "available_cases" not in page
+    assert [row["work_id"] for row in page["items"]] == [ctx["work_id"]]
 
 
 @pytest.fixture

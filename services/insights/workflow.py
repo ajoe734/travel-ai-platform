@@ -60,6 +60,18 @@ def _validate_manifest_items(
     return deepcopy(manifest_items)
 
 
+def _build_completion_conditions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build schema-compliant per-item completion conditions in deterministic manifest order."""
+    return [
+        {
+            "condition_id": f"item:{item['item_id']}",
+            "description": f"分項 {item['item_id']} 具有已驗證的執行證據",
+            "satisfied": False,
+        }
+        for item in items
+    ]
+
+
 def _validate_decision_options(options: list[dict[str, str]] | None) -> list[dict[str, str]]:
     if options is None:
         return [
@@ -189,6 +201,7 @@ def launch_improvement_work(
     now: str,
     customer_impact: str,
     commercial_commitment_change: bool = False,
+    publication_batch: bool = False,
     authorization_service: Any = None,
     authority: Any = None,
     decision_options: list[dict[str, str]] | None = None,
@@ -215,6 +228,8 @@ def launch_improvement_work(
     _require_text(target_type, "IMPROVEMENT_TARGET_REQUIRED")
     _require_text(service_or_policy_version, "IMPROVEMENT_POLICY_VERSION_REQUIRED")
     _require_text(customer_impact, "IMPROVEMENT_CUSTOMER_IMPACT_REQUIRED")
+    if type(publication_batch) is not bool or (publication_batch and operation != "publication.update"):
+        raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH")
     if type(commercial_commitment_change) is not bool:
         raise _err("COMMERCIAL_COMMITMENT_FLAG_INVALID")
     if type(target_revision) is not int or target_revision < 1:
@@ -248,6 +263,25 @@ def launch_improvement_work(
         expires_at=expires_at,
         manifest_items=manifest_items,
     )
+    if publication_batch:
+        from services.workbench.repository import parse_managed_publication_item_id
+
+        seen_targets: set[tuple[str, str]] = set()
+        for item in items:
+            channel = item.get("channel")
+            account = item.get("account")
+            if (
+                not isinstance(channel, str) or not channel.strip()
+                or not isinstance(account, str) or not account.strip()
+            ):
+                raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH")
+            try:
+                parse_managed_publication_item_id(item["item_id"], channel=channel, account=account)
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH") from exc
+            if (channel, account) in seen_targets or len(f"{business_key}:{item['item_id']}") > 200:
+                raise _err("IMPROVEMENT_MANIFEST_SCOPE_MISMATCH")
+            seen_targets.add((channel, account))
     options = _validate_decision_options(decision_options)
     approval_option_id = options[0]["option_id"]
     consent_refs = list(required_consent_refs or [])
@@ -287,6 +321,7 @@ def launch_improvement_work(
         "expires_at": expires_at,
         "customer_impact": customer_impact,
         "commercial_commitment_change": commercial_commitment_change,
+        **({"publication_batch": True} if publication_batch else {}),
         "decision_type": decision_type,
         "decision_options": options,
         "observation_window": normalized_window,
@@ -324,10 +359,7 @@ def launch_improvement_work(
             work_type="IMPROVEMENT",
             objective=objective,
             completion_contract_version="improvement-v1",
-            completion_conditions=[
-                {"condition_id": "execution_verified", "required": True, "satisfied": False},
-                {"condition_id": "observation_recorded", "required": False, "satisfied": False},
-            ],
+            completion_conditions=_build_completion_conditions(items),
             principal=principal,
             status="RUNNING",
         )
@@ -428,15 +460,15 @@ def launch_improvement_work(
         if subject is not None:
             display_payload["subject"] = subject
 
-        if authority is not None and callable(getattr(authority, "register_payload", None)):
-            authority.register_payload(tenant_id, work_id, business_key, display_payload)
-
+        register_payload = getattr(authority, "register_payload", None)
         auth = None
         if (
             not commercial_commitment_change
             and not missing_material
             and authorization_service is not None
         ):
+            if callable(register_payload):
+                register_payload(tenant_id, work_id, business_key, display_payload)
             auth = authorization_service.try_issue_policy_covered_authorization(
                 tenant_id=tenant_id,
                 work_id={"tenant_id": tenant_id, "id": work_id},
@@ -458,7 +490,7 @@ def launch_improvement_work(
         if auth is not None:
             mode = "POLICY_AUTHORIZED"
             root_hash = canonical_json.payload_hash(display_payload)
-            if len(items) == 1:
+            if len(items) == 1 and not publication_batch:
                 root_task = execution_repository.create_execution_task(
                     conn,
                     tenant_id=tenant_id,
@@ -476,6 +508,8 @@ def launch_improvement_work(
                 )
                 tasks_created.append(root_task)
             else:
+                # 工作台的派送閘道逐項驗證渠道與帳號，即使單一渠道也須持有 GROUP 的授權。
+                version = "service-revision-publication-v1" if publication_batch else "improvement-v1"
                 root_task = execution_repository.create_execution_task(
                     conn,
                     tenant_id=tenant_id,
@@ -486,13 +520,20 @@ def launch_improvement_work(
                     business_key=business_key,
                     request_hash=root_hash,
                     request_snapshot=display_payload,
-                    postcondition_version="improvement-v1",
+                    postcondition_version=version,
                     postcondition={"proposal_id": proposal["id"], "item_count": len(items)},
                     deadline=expires_at,
                     owner_revision=owner_revision,
+                    status="EXECUTING" if publication_batch else "NEW",
                 )
                 tasks_created.append(root_task)
                 for item in items:
+                    child_postcondition: dict[str, Any] = {"proposal_id": proposal["id"], "item_id": item["item_id"]}
+                    if publication_batch:
+                        child_postcondition["channel_live_with_evidence"] = True
+                        child_postcondition["channel"] = item["channel"]
+                        if item.get("listing_id") is not None:
+                            child_postcondition["listing_id"] = item["listing_id"]
                     child = execution_repository.create_execution_task(
                         conn,
                         tenant_id=tenant_id,
@@ -504,8 +545,8 @@ def launch_improvement_work(
                         business_key=f"{business_key}:{item['item_id']}",
                         request_hash=canonical_json.payload_hash(item),
                         request_snapshot=item,
-                        postcondition_version="improvement-v1",
-                        postcondition={"proposal_id": proposal["id"], "item_id": item["item_id"]},
+                        postcondition_version=version,
+                        postcondition=child_postcondition,
                         deadline=expires_at,
                         owner_revision=owner_revision,
                     )
@@ -527,6 +568,18 @@ def launch_improvement_work(
             tasks_created = execution_repository.list_tasks_for_work(
                 conn, tenant_id=tenant_id, work_id=work_id
             )
+            if publication_batch:
+                # 尚未提交的新工作。就地綁定已消耗的授權，不得再進行一次狀態轉換而變更批准版本。
+                bound = conn.execute(
+                    """UPDATE work SET authority_context=jsonb_build_object(
+                         'execution_authorization_id',jsonb_build_object('tenant_id',tenant_id,'id',%s::uuid))
+                       WHERE tenant_id=%s AND id=%s AND revision=%s AND status='RUNNING'
+                         AND authority_context IS NULL RETURNING authority_context""",
+                    (auth["id"], tenant_id, work_id, work["revision"]),
+                ).fetchone()
+                if not bound:
+                    raise _err("IMPROVEMENT_STATE_MISSING")
+                work["authority_context"] = bound[0]
             # Append event without bumping work.revision so subsequent prechecks match work_revision.
             work_repository.append_work_event(
                 conn,
@@ -545,6 +598,13 @@ def launch_improvement_work(
             )
         else:
             mode = "REQUIRES_DECISION"
+            expected_waiting_revision = work["revision"] + 1
+            expected_execution_revision = work["revision"] + 2
+            # 進入 WAITING_DECISION 及核准後回到 RUNNING 各增加一次版本。
+            # 同一批准與執行授權必須核對核准後的版本，不能沿用首次查政策的版本。
+            display_payload = dict(display_payload, work_revision=expected_execution_revision)
+            if callable(register_payload):
+                register_payload(tenant_id, work_id, business_key, display_payload)
             if commercial_commitment_change:
                 decision_reason = "COMMERCIAL_COMMITMENT_CHANGE"
             elif missing_material:
@@ -586,27 +646,18 @@ def launch_improvement_work(
                     conn, tenant_id=tenant_id, decision_id=decision_id, revision=1,
                 )
 
+            if decision is None:
+                raise _err("IMPROVEMENT_STATE_MISSING")
             work = work_repository.update_work_status(
                 conn,
                 tenant_id=tenant_id,
                 work_id=work_id,
                 expected_revision=work["revision"],
                 new_status="WAITING_DECISION",
-                waiting_decision={
-                    "decision_id": decision["id"],
-                    "decision_revision": decision["revision"],
-                    "reason": decision_reason,
-                    "requested_role": "EMPLOYEE",
-                    "expires_at": expires_at,
-                    "prepared_summary": {
-                        "proposal_id": proposal["id"],
-                        "proposal_revision": proposal["revision"],
-                        "missing_material_count": len(missing_material),
-                        "cost_impact": cost_impact,
-                        "shared_resource_impact": shared_resource_impact,
-                    },
-                },
+                waiting_decision={"decision_ref": {"tenant_id": tenant_id, "id": decision["id"]}},
             )
+            if work["revision"] != expected_waiting_revision:
+                raise _err("IMPROVEMENT_WORK_REVISION_MISMATCH")
             work_repository.append_work_event(
                 conn,
                 tenant_id=tenant_id,
@@ -617,6 +668,13 @@ def launch_improvement_work(
                     "proposal_id": proposal["id"],
                     "decision_id": decision["id"],
                     "reason": decision_reason,
+                    "decision_revision": decision["revision"],
+                    "requested_role": "EMPLOYEE",
+                    "expires_at": expires_at,
+                    "proposal_revision": proposal["revision"],
+                    "missing_material_count": len(missing_material),
+                    "cost_impact": cost_impact,
+                    "shared_resource_impact": shared_resource_impact,
                 },
                 occurred_at=now,
             )
@@ -643,6 +701,8 @@ def launch_improvement_work(
             "missing_material": missing_material,
             "observation_plan": obs_plan,
         }
+        if publication_batch:
+            snapshot["publication_batch"] = True
         repo.record_launch_idempotency(
             conn,
             tenant_id=tenant_id,
@@ -788,6 +848,7 @@ def review_improvement_effect(
         tasks=state["tasks"],
         evidence=state["evidence"],
         publications=state["publications"],
+        publication_binding=state.get("publication_binding") if revision == current_rev else None,
         decisions=state["decisions"],
         authorizations=state["authorizations"],
         observation_view=observation_view,

@@ -9,6 +9,7 @@ from psycopg.pq import TransactionStatus
 from db.repository import credit_repository as credit, execution_repository as tasks
 from db.repository import refund_repository as refunds, remedy_repository as remedies
 from db.repository import db, approval_repository as approvals
+from services.authorization.policy import Authority as AuthorizationAuthority
 from services.authorization.repository import PostgresAuthorizationRepository
 from db.repository.outbox_inbox_repository import append_outbox_event
 from services.authorization.canonical_json import payload_hash
@@ -26,18 +27,12 @@ class Authority(Protocol):
     def confirmation(self, tenant, evidence_ref) -> dict | None: ...
 
 
-class _ConsentAuthority:
-    """共用授權儲存層只能查回本次旅客同意，其他權限明確拒絕。"""
+class _ConsentAuthority(AuthorizationAuthority):
+    """共用授權儲存層只能查回本次旅客同意，其他權限沿用預設拒絕。"""
 
     def __init__(self, source: Authority, tenant: str, evidence_ref: str):
         self._read = source.confirmation
         self._scope = tenant, evidence_ref
-
-    def permits(self, tenant, actor, action, verified_ref, resource_id) -> bool:
-        return False
-
-    def current(self, tenant, work_id, root_business_key) -> dict | None:
-        return None
 
     def confirmation(self, tenant, evidence_ref) -> dict | None:
         if not isinstance(evidence_ref, str) or not evidence_ref.strip():
@@ -53,6 +48,32 @@ def uid():
 
 def clock(conn):
     return conn.execute("SELECT clock_timestamp()").fetchone()[0]
+
+
+def exception_approval(conn, authority, store, preview, revision, plan, digest, now):
+    """旅客確認與售後派送共用。只接受現版試算、政策與補救項目相符的有效商家批准。"""
+    source = plan["source"]
+    row = conn.execute(
+        """SELECT id::text,approved_at,expires_at,approved_by,verified_actor_ref,scope_manifest
+           FROM approval_record
+           WHERE tenant_id=%s AND decision_id=%s AND payload_hash=%s AND policy_version=%s
+             AND reviewed_revision=%s AND approved_payload=%s""",
+        (store, preview, digest, source["policy_version"], revision, Jsonb(plan)),
+    ).fetchone()
+    if not row:
+        return None
+    approval_id, issued_at, expires_at, actor, verified_ref, scope = row
+    if not (isinstance(actor, dict) and actor.get("actor_kind") == "EMPLOYEE"
+            and isinstance(actor.get("actor_id"), str) and actor["actor_id"].strip()
+            and isinstance(verified_ref, str) and verified_ref.strip()
+            and isinstance(scope, list)
+            and any(isinstance(entry, dict) and entry.get("item_id") == source["item"] for entry in scope)
+            and authority.permits(conn, actor, "retain_approval",
+                                  (verified_ref, str(UUID(preview)), source["item"])) is True
+            and approvals.approval_is_effective(conn, tenant_id=store, approval_id=approval_id, now=now)):
+        return None
+    return dict(kind="MERCHANT", hash=digest, ref=approval_id, issued_at=issued_at.isoformat(),
+                expires_at=expires_at.isoformat() if expires_at else source["expires_at"], accepted=True, revoked=False)
 
 
 def event(conn, action, seq, state, payload):
@@ -197,21 +218,9 @@ class Aftercare:
                     or decision["payload_hash"] != digest or decision["display_payload"] != plan
                     or decision["selected_option_id"] != "APPROVE_EXCEPTION"):
                 raise ValueError("例外決策不符或尚未批准")
-            row = conn.execute("""SELECT id::text,approved_at,expires_at,approved_by,verified_actor_ref,
-                       scope_manifest FROM approval_record
-                WHERE tenant_id=%s AND decision_id=%s AND payload_hash=%s AND policy_version=%s
-                AND reviewed_revision=%s AND approved_payload=%s""",
-                (store, preview, digest, source["policy_version"], decision["revision"], Jsonb(plan))).fetchone()
-            check(row and isinstance(row[3], dict) and row[3].get("actor_kind") == "EMPLOYEE"
-                  and isinstance(row[3].get("actor_id"), str) and row[3]["actor_id"].strip()
-                  and isinstance(row[4], str) and row[4].strip() and isinstance(row[5], list)
-                  and any(isinstance(item, dict) and item.get("item_id") == source["item"] for item in row[5])
-                  and self.authority.permits(conn, row[3], "retain_approval",
-                                             (row[4], str(UUID(preview)), source["item"])) is True
-                  and approvals.approval_is_effective(conn, tenant_id=store, approval_id=row[0], now=now),
-                  "例外尚未批准或已撤回")
-            exception = dict(kind="MERCHANT", hash=digest, ref=row[0], issued_at=row[1].isoformat(),
-                expires_at=row[2].isoformat() if row[2] else source["expires_at"], accepted=True, revoked=False)
+            exception = exception_approval(conn, self.authority, store, preview, decision["revision"],
+                                           plan, digest, now)
+            check(exception is not None, "例外尚未批准或已撤回")
         if plan["operation"] not in MESSAGES:
             ref = self.authority.consent_ref(conn, actor, digest)
             repository = PostgresAuthorizationRepository(conn, tenant_id=store,

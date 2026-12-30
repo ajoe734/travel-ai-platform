@@ -185,6 +185,59 @@ def store_content(conn, key: ContentKey, *, content: str | bytes, retain_until: 
         """, (key.tenant_id, key.event_id, kind, payload, retain_until)).rowcount == 1
 
 
+def _readable_event_ids(
+    conn,
+    *,
+    tenant_id: str,
+    thread_id: str,
+    event_ids: tuple[str, ...],
+    kind: str,
+    purpose: str,
+) -> frozenset[str]:
+    """回傳目前交易內通過 PG 0017 RLS ``live_content`` 核對之可讀事件 ID。
+
+    只選取事件 ID，絕不讀取 ``conversation_content.payload``。用於時間線決定
+    是否呈現「查看正文／查看逐字稿」或「載入錄音」按鈕，避免對未保存或無授權
+    事件輸出必然失敗的入口；實際讀取時仍須重驗並呼叫 ``_read_authorized``。
+    """
+    if not event_ids:
+        return frozenset()
+    if (kind not in ("TEXT", "AUDIO")
+            or not _is_uuid(tenant_id) or not _is_uuid(thread_id)
+            or any(not _is_uuid(event_id) for event_id in event_ids)
+            or type(purpose) is not str or not purpose.strip() or "\x00" in purpose):
+        return frozenset()
+    iso = conn.execute("SHOW transaction_isolation").fetchone()
+    if not iso or iso[0] != "read committed":
+        return frozenset()
+    conn.execute("SELECT set_config('app.content_purpose', %s, true)", (purpose,))
+    try:
+        rows = conn.execute("""
+            SELECT e.id::text
+            FROM conversation_event e
+            JOIN conversation_content c
+              ON (e.tenant_id, e.id) = (c.tenant_id, c.event_id)
+            WHERE current_user = 'app_role'
+              AND c.kind = %(kind)s
+              AND (%(kind)s = 'TEXT' OR e.event_type = 'TRANSCRIPT')
+              AND e.tenant_id = %(tenant_id)s::uuid
+              AND e.thread_id = %(thread_id)s::uuid
+              AND e.id = ANY(%(event_ids)s::uuid[])
+              AND """ + _RETAINED_MANAGED_EVENT + """
+              AND NOT EXISTS (
+                  SELECT 1 FROM conversation_event other
+                  WHERE other.tenant_id = e.tenant_id
+                    AND other.id <> e.id
+                    AND other.envelope#>>'{content_ref,id}' = e.envelope#>>'{content_ref,id}'
+              )
+            """,
+            dict(tenant_id=tenant_id, thread_id=thread_id, event_ids=list(event_ids), kind=kind),
+        ).fetchall()
+    finally:
+        conn.execute("SELECT set_config('app.content_purpose', '', true)")
+    return frozenset(row[0] for row in rows)
+
+
 def _read_authorized(conn, key: ContentKey, kind: str, purpose: str) -> bytes | None:
     # 每次取得新快照。不可用較早的長交易快照讀回已撤銷的資料。
     if conn.execute("SHOW transaction_isolation").fetchone()[0] != "read committed":

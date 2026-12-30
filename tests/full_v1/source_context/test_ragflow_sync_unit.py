@@ -5836,6 +5836,72 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self.assertEqual((s2_c2["status"], s2_c2["reason"], s2_c2["parse_state"]), ("UNKNOWN", "PARSE_STOPPING", "UNKNOWN"))
         self.assertEqual(_seq(tr_c2_after), [("GET", "documents")])
 
+    def test_reconcile_requires_index_change_before_transaction_or_io(self) -> None:
+        session = SimpleNamespace(command=lambda scope: self.fail("缺少通知設定不得進入對帳交易"))
+        transport = _SyncFakeTransport([])
+        with self.assertRaisesRegex(ValueError, "on_index_change"):
+            ragflow_sync.reconcile_document_index(
+                session, self.scope_a, source_id=self.source_id, revision=1,
+                ingestion_connector=self._connector(transport), require_index_change=True,
+            )
+        self.assertEqual(transport.requests, [])
+
+    def test_withdraw_requires_index_change_before_transaction_or_io(self) -> None:
+        session = SimpleNamespace(command=lambda scope: self.fail("缺少通知設定不得進入撤回交易"))
+        transport = _SyncFakeTransport([])
+        with self.assertRaisesRegex(ValueError, "on_index_change"):
+            ragflow_sync.withdraw_source_document(
+                session, self.scope_a, source_id=self.source_id, revision=1, purpose="guest_terms",
+                reason="停止適用", ingestion_connector=self._connector(transport), require_index_change=True,
+            )
+        self.assertEqual(transport.requests, [])
+
+    def test_notification_failure_preserves_committed_state_without_repeating_io(self) -> None:
+        self._register_default_dataset()
+        self._sync(self._seed_approval(), _SyncFakeTransport(
+            [_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})]))
+        engine = _FakeEngine([self._remote_doc()])
+        notified = []
+
+        def unavailable(result: dict) -> None:
+            notified.append((result["index_state"], self._row()["index_state"], self.db.info.transaction_status.name))
+            raise RuntimeError("private detail")
+
+        indexed = ragflow_sync.reconcile_document_index(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1, now=BASE_TIME,
+            ingestion_connector=self._connector(engine), on_index_change=unavailable, require_index_change=True,
+        )
+        self.assertEqual(engine.calls, ["GET"])
+        withdrawn = ragflow_sync.withdraw_source_document(
+            self.session_a, self.scope_a, source_id=self.source_id, revision=1, purpose="guest_terms",
+            reason="停止適用", ingestion_connector=self._connector(engine), withdraw_governance=False,
+            on_index_change=unavailable, require_index_change=True,
+        )
+        self.assertEqual(engine.calls.count("DELETE"), 1)
+        self.assertEqual(notified, [("INDEXED", "INDEXED", "IDLE"), ("DELETED", "DELETED", "IDLE")])
+        for result in (indexed, withdrawn):
+            self.assertIsNone(result["index_change"])
+            self.assertEqual(result["index_change_error"], "RuntimeError")
+            self.assertNotIn("private detail", str(result))
+
+    def test_managed_notification_cannot_be_disabled_or_replaced(self) -> None:
+        with self.assertRaisesRegex(ValueError, "index_change_coordinator"):
+            ragflow_sync.SourceIngestionDispatcher(None)
+        dispatcher = ragflow_sync.SourceIngestionDispatcher(lambda *_: None)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            dispatcher.index_change_coordinator = None
+        session = SimpleNamespace(command=lambda _: self.fail("不得進入交易"))
+        target = dict(source_id=self.source_id, revision=1)
+        for override in (dict(on_index_change=None), dict(require_index_change=False)):
+            with self.assertRaises(TypeError):
+                dispatcher.reconcile_document_index(session, self.scope_a, **target, ingestion_connector=None, **override)
+        with self.assertRaisesRegex(ValueError, "on_index_change"):
+            ragflow_sync.replay_document_index_change(session, self.scope_a, **target)
+        with self.assertRaisesRegex(ValueError, "布林"):
+            ragflow_sync.reconcile_document_index(
+                session, self.scope_a, **target, ingestion_connector=None, require_index_change=0,
+            )
+
     # --- 還原舊備份後對帳已撤回文件 ---
 
     def _deleted_document(self) -> dict:

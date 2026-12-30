@@ -130,10 +130,23 @@ def _append_work_outbox(conn, *, tenant_id: str, work_id: str, event_type: str, 
     )
 
 
+def _task_item_id(task: Mapping[str, Any]) -> str | None:
+    """Resolve a task's manifest item_id, failing closed on snapshot/postcondition mismatch."""
+    raw_pc = (task.get("postcondition") or {}).get("item_id")
+    raw_snap = (task.get("request_snapshot") or {}).get("item_id")
+    pc_item = raw_pc.strip() if isinstance(raw_pc, str) and raw_pc.strip() else None
+    snap_item = raw_snap.strip() if isinstance(raw_snap, str) and raw_snap.strip() else None
+    if pc_item is not None and snap_item is not None and pc_item != snap_item:
+        return None
+    return pc_item if pc_item is not None else snap_item
+
+
 def _sync_completion_conditions(
     work: dict[str, Any],
     tasks: list[dict[str, Any]],
     valid_evidence: list[dict[str, Any]],
+    *,
+    target_work_status: str | None = None,
 ) -> list[dict[str, Any]] | None:
     conditions = work.get("completion_conditions")
     if not isinstance(conditions, list) or not conditions:
@@ -141,26 +154,71 @@ def _sync_completion_conditions(
     evidence_by_task = {
         str(e["task_id"]): str(e["id"]) for e in valid_evidence if e.get("task_id") is not None
     }
-    channel_to_evidence: dict[str, str] = {}
-    for task in tasks:
-        tid = str(task["id"])
-        if tid in evidence_by_task:
-            ch = (task.get("request_snapshot") or {}).get("channel")
-            if ch:
-                channel_to_evidence[f"channel_{str(ch).lower()}_live"] = evidence_by_task[tid]
+    required_actions = [
+        task
+        for task in tasks
+        if task.get("kind") == "ACTION" and (task.get("postcondition") or {}).get("required", True)
+    ]
+
+    def _is_verified_done(task: Mapping[str, Any]) -> bool:
+        return task.get("status") == "DONE" and str(task["id"]) in evidence_by_task
+
+    tasks_by_item: dict[str, list[dict[str, Any]]] = {}
+    tasks_by_channel_cond: dict[str, list[dict[str, Any]]] = {}
+    for task in required_actions:
+        item_id = _task_item_id(task)
+        if item_id is not None:
+            tasks_by_item.setdefault(item_id, []).append(task)
+        ch = (task.get("request_snapshot") or {}).get("channel")
+        if isinstance(ch, str) and ch.strip():
+            tasks_by_channel_cond.setdefault(f"channel_{ch.strip().lower()}_live", []).append(task)
+
+    all_required_verified = (
+        target_work_status == "COMPLETED"
+        and bool(required_actions)
+        and all(_is_verified_done(t) for t in required_actions)
+    )
+    single_condition = len(conditions) == 1
     updated = []
     changed = False
     for cond in conditions:
         c = dict(cond)
         cid = c.get("condition_id")
-        if cid in channel_to_evidence and (not c.get("satisfied") or c.get("evidence_ref") != channel_to_evidence[cid]):
-            c["satisfied"] = True
-            c["evidence_ref"] = channel_to_evidence[cid]
-            changed = True
-        elif len(evidence_by_task) == 1 and len(conditions) == 1 and not c.get("satisfied"):
-            c["satisfied"] = True
-            c["evidence_ref"] = next(iter(evidence_by_task.values()))
-            changed = True
+        condition_satisfied = False
+        evidence_ref: str | None = None
+        if isinstance(cid, str) and cid.startswith("item:"):
+            item_key = cid[len("item:"):]
+            matched_tasks = tasks_by_item.get(item_key, [])
+            if matched_tasks:
+                item_verified = all(_is_verified_done(t) for t in matched_tasks)
+                if single_condition and len(required_actions) > len(matched_tasks):
+                    condition_satisfied = item_verified and all_required_verified
+                else:
+                    condition_satisfied = item_verified
+                    if condition_satisfied and len(matched_tasks) == 1:
+                        evidence_ref = evidence_by_task[str(matched_tasks[0]["id"])]
+            elif single_condition and all_required_verified:
+                condition_satisfied = True
+                if len(required_actions) == 1:
+                    evidence_ref = evidence_by_task[str(required_actions[0]["id"])]
+        elif isinstance(cid, str) and cid in tasks_by_channel_cond:
+            matched_tasks = tasks_by_channel_cond[cid]
+            if all(_is_verified_done(t) for t in matched_tasks):
+                condition_satisfied = True
+                if len(matched_tasks) == 1:
+                    evidence_ref = evidence_by_task[str(matched_tasks[0]["id"])]
+        elif single_condition and all_required_verified:
+            condition_satisfied = True
+            if len(required_actions) == 1:
+                evidence_ref = evidence_by_task[str(required_actions[0]["id"])]
+
+        if condition_satisfied:
+            if not c.get("satisfied"):
+                c["satisfied"] = True
+                changed = True
+            if evidence_ref is not None and c.get("evidence_ref") != evidence_ref:
+                c["evidence_ref"] = evidence_ref
+                changed = True
         updated.append(c)
     return updated if changed else None
 
@@ -386,9 +444,14 @@ def aggregate_work(
             new_status=target_group_status,
         )
 
-    synced_conditions = _sync_completion_conditions(work, tasks, valid_evidence)
+    if target_work_status == work["status"] and target_work_status == "RUNNING":
+        return work
 
-    if target_work_status == work["status"] and target_work_status in {"RUNNING", "VERIFYING"} and synced_conditions is None:
+    synced_conditions = _sync_completion_conditions(
+        work, tasks, valid_evidence, target_work_status=target_work_status,
+    )
+
+    if target_work_status == work["status"] and target_work_status == "VERIFYING" and synced_conditions is None:
         return work
 
     payload: dict[str, Any] = {}

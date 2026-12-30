@@ -121,8 +121,11 @@ const test = base.extend({
       const sent = [];
       page.on('pageerror', error => problems.push(`pageerror: ${error.message}`));
       page.on('request', request => {
-        if (!request.url().startsWith(host.url + '/')) problems.push(`外部請求: ${request.url()}`);
-        const path = new URL(request.url()).pathname;
+        const url = request.url();
+        if (!url.startsWith(host.url + '/') && !url.startsWith(`blob:${host.url}/`)) {
+          problems.push(`外部請求: ${url}`);
+        }
+        const path = new URL(url).pathname;
         if (path.startsWith('/v1/')) {
           sent.push({ request, method: request.method(), path, action: path.split('/').at(-1),
             key: request.headers()['idempotency-key'], body: request.postDataJSON() });
@@ -286,8 +289,356 @@ async function approveSecondVersion({ page, posts }, host, press) {
 const kinds = facts => facts.lease_events.map(([kind]) => kind);
 const only = list => { expect(list).toHaveLength(1); return list[0]; };
 
+// 沿用同一位員工的正式工作台與既有營運案件。草稿階段只有讀取，不應送出任何文字。
+async function reviewProposalDraft({ page, sent, posts }, touch, host) {
+  const start = sent.length;
+  const press = id => touch ? tap(page, id) : page.locator('#' + id).press('Enter');
+  const intent = '只調整集合說明，原價格與接送條件待查。';
+  await press('open-works-btn');
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-heading')).toBeFocused();
+  if (touch) await type(page, 'proposal-intent', intent);
+  else {
+    await page.keyboard.press('Tab');
+    await expect(page.locator('#proposal-intent')).toBeFocused();
+    await page.keyboard.insertText(intent);
+  }
+  await expect(page.locator('#proposal-next')).toContainText(/案件.*發布內容.*金額/);
+  await press('back-btn');
+  await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-intent')).toHaveValue(intent);
+  await expect(page.locator('#proposal-merchant')).toHaveValue('');
+  await expect(page.locator('#proposal-amount')).toHaveValue('');
+  expect(sent.slice(start).every(call => call.method === 'GET' && !decodeURIComponent(call.request.url()).includes(intent))).toBe(true);
+  expect(await page.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
+  if (touch) {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await press('back-btn');
+    await press('open-work-' + host.work);
+    await expect(page.locator('#work-heading')).toBeFocused();
+    expect(sent.at(-1).path).toBe(`/v1/workbench/works/${host.work}/status`);
+    await press('open-thread-' + host.thread);
+    await expect(page.locator('#thread-heading')).toContainText(host.thread);
+    expect(sent.at(-1).path).toBe(`/v1/threads/${host.thread}/timeline`);
+    await press('back-btn');
+    await expect(page.locator('#open-thread-' + host.thread)).toBeFocused();
+    await press('open-notifications-btn');
+    await expect(page.locator('#notifications-heading')).toBeFocused();
+    expect(sent.at(-1).path).toBe(`/v1/works/${host.work}/notifications`);
+    expect(sent.at(-1).status).toBe(200);
+    await expect(app(page)).toContainText('此工作目前沒有通知');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await press('back-btn');
+    await expect(page.locator('#open-notifications-btn')).toBeFocused();
+    await press('back-btn');
+    await expect(page.locator('#open-work-' + host.work)).toBeFocused();
+    expect(sent.slice(start).every(call => call.method === 'GET')).toBe(true);
+    return;
+  }
+  const content = '午後茶席請提早十分鐘到正門集合。';
+  const id = await page.locator('#proposal-case option').filter({ hasText: '服務改版需求' }).getAttribute('value');
+  await page.selectOption('#proposal-case', id);
+  for (const [key, value] of Object.entries({
+    due: '2099-01-01T12:00', name: '午後茶席', merchant: content, amount: '68000', currency: 'TWD', scale: 'twd-v1',
+    duration: '60', capacity: '4', times: '平日 14:00', note: '中文導覽',
+  })) await page.fill('#proposal-' + key, value);
+  await page.locator('#proposal-WEB').press('Space');
+  await expect(page.locator('#proposal-scope')).toContainText(/服務改版需求.*午後茶席.*WEB/);
+  await expect(page.locator('#proposal-next')).toContainText(/建立工作.*素材.*核准/);
+  await press('propose-btn');
+  await expect(page.locator('#work-heading')).toBeFocused();
+  await expect(app(page)).toContainText('補齊發布素材');
+  const request = only(posts('works'));
+  expect(request.status).toBe(201);
+  expect(request.body).toMatchObject({ case_id: id, merchant_text: content, fields: { content, channels: ['WEB'] } });
+  expect(JSON.stringify(request.body)).not.toContain(intent);
+  const work = await request.response.json();
+  expect(work.status).toBe('WAITING_INPUT');
+  expect(sent.at(-1).path).toBe(`/v1/workbench/works/${work.id}/status`);
+  await press('back-btn');
+  await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await page.fill('#work-query', '午後茶席');
+  await page.selectOption('#work-status', 'WAITING_INPUT');
+  await page.selectOption('#work-type', 'SERVICE_REVISION');
+  await press('search-works-btn');
+  await expect(page.locator('#works-heading')).toBeFocused();
+  const search = sent.at(-1);
+  expect([search.method, search.path, search.status]).toEqual(['GET', '/v1/search', 200]);
+  expect(Object.fromEntries(new URL(search.request.url()).searchParams)).toEqual({
+    q: '午後茶席', status: 'WAITING_INPUT', work_type: 'SERVICE_REVISION',
+  });
+  expect((await search.response.json()).items.map(item => item.work_id)).toEqual([work.id]);
+  await press('open-work-' + work.id);
+  await expect(page.locator('#work-heading')).toBeFocused();
+  expect(sent.at(-1).path).toBe(`/v1/workbench/works/${work.id}/status`);
+  await press('open-notifications-btn');
+  await expect(page.locator('#notifications-heading')).toBeFocused();
+  expect(sent.at(-1).path).toBe(`/v1/works/${work.id}/notifications`);
+  expect(await sent.at(-1).response.json()).toEqual({ work_id: work.id, items: [] });
+  await press('back-btn');
+  await expect(page.locator('#open-notifications-btn')).toBeFocused();
+  await press('back-btn');
+  await expect(page.locator('#open-work-' + work.id)).toBeFocused();
+  await expect(page.locator('#work-query')).toHaveValue('午後茶席');
+  await expect(page.locator('#work-status')).toHaveValue('WAITING_INPUT');
+  await expect(page.locator('#work-type')).toHaveValue('SERVICE_REVISION');
+  expect(posts('works')).toHaveLength(1);
+  await press('open-proposal-btn');
+  await expect(page.locator('#proposal-intent')).toHaveValue('');
+}
+
+// 兩個登入共用一個受管應用，供應與收款由原 worker 在測試主機重建後查核。
+async function travelerBooking({ open, signIn }, touch) {
+  const host = await open({ kind: 'journey' });
+  const guest = await signIn(host, 'traveler');
+  const manager = await signIn(host, 'merchant');
+  const { page, posts } = guest;
+  const input = (p, id, value) => touch ? type(p, id, value) : p.fill('#' + id, value);
+  const press = (user, id, action) => touch ?
+    (action ? tapRapidly(user, id, action) : tap(user.page, id)) : user.page.locator('#' + id).press('Enter');
+  const check = async (p, id) => {
+    if (touch) await p.tap('#' + id);
+    else await p.locator('#' + id).press('Space');
+    await expect(p.locator('#' + id)).toBeChecked();
+  };
+  const returnManagerHome = async () => {
+    for (let i = 0; i < 3; i++) {
+      if (await manager.page.locator('#open-decisions-btn').isVisible()) return;
+      await press(manager, 'back-btn');
+    }
+    await expect(manager.page.locator('#open-decisions-btn')).toBeVisible();
+  };
+  // 單一旅客身分：驗身前不可讀單 -> 錯碼仍 403 -> 正碼於交易內建立連結並讀回後，同一旅客不換人直接進入行程。
+  if (touch) await watchTouch(page);
+  await input(page, 'login-owner', 'guest');
+  await press(guest, 'login-btn');
+  await expect(page.locator('#traveler-verify-card')).toBeVisible();
+  await expect(page.locator('#traveler-work-id')).toHaveCount(0);
+  expect(await page.evaluate(async w => (await fetch(`/v1/traveler/works/${w}`)).status, host.booking)).toBe(403);
+  await input(page, 'verify-challenge-id', host.challenge);
+  await input(page, 'verify-code', '987654');
+  await press(guest, 'verify-traveler-btn', 'verify');
+  await expect(app(page)).toContainText('驗證碼不符');
+  expect(await page.evaluate(async w => (await fetch(`/v1/traveler/works/${w}`)).status, host.booking)).toBe(403);
+  await input(page, 'verify-challenge-id', host.challenge);
+  await input(page, 'verify-code', '654321');
+  await press(guest, 'verify-traveler-btn', 'verify');
+  await expect(app(page)).toContainText('身分驗證完成');
+  await expect(page.locator('#traveler-work-id')).toHaveValue(host.booking);
+
+  if (touch) await watchTouch(manager.page);
+  await input(manager.page, 'login-owner', 'staff');
+  await press(manager, 'login-btn');
+  await press(guest, 'open-traveler-work-btn');
+  await expect(app(page)).toContainText('溪谷旅行');
+  await expect(app(page)).toContainText('8402 EUR');
+  await expect(app(page)).toContainText(host.order);
+  await expect(app(page)).toContainText('語音（已斷線） → 網站文字（進行中）');
+  await expect(page.locator('#open-decisions-btn, #claim-btn, #payment-handoff-btn')).toHaveCount(0);
+  if (touch) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  // 旅客對話互動：詢問（中斷後自動查核不重送）、更正、受管補件（BOOKING_DOCUMENT internal + EvidenceLink）、文字語音接續與本人正文授權查閱。
+  await input(page, 'traveler-ask-message', '請問可加購機場接送嗎？');
+  await host.send('cut', { action: 'ask' });
+  await press(guest, 'traveler-ask-btn', 'ask');
+  await expect.poll(() => posts('ask').length).toBe(1);
+  const asked = only(posts('ask'));
+  expect(asked.key).toMatch(UUID);
+  await expect(page.locator(`[data-traveler-event-id="${asked.key}"]`)).toBeVisible();
+  await input(page, 'traveler-correct-text', '改成 3 人入住');
+  await press(guest, 'traveler-correct-btn', 'correct');
+  await expect.poll(() => posts('correct').length).toBe(1);
+  const corrected = only(posts('correct'));
+  expect(corrected.key).toMatch(UUID);
+  await expect(page.locator(`[data-traveler-event-id="${corrected.key}"]`)).toBeVisible();
+  await page.selectOption('#traveler-attach-id', host.attachment_booking);
+  await input(page, 'traveler-attach-note', '補充說明');
+  await press(guest, 'traveler-attach-btn', 'attach');
+  await expect.poll(() => posts('attach').length).toBe(1);
+  const attached = only(posts('attach'));
+  expect(attached.body).toEqual({
+    attachment_id: host.attachment_booking, purpose: 'BOOKING_DOCUMENT', note: '補充說明',
+  });
+  await expect(page.locator(`[data-traveler-event-id="${attached.key}"]`)).toHaveCount(0);
+  await expect(page.locator(`[data-traveler-receipt-id="${attached.key}"]`)).toBeVisible();
+  await input(page, 'traveler-resume-ref', 'voice-prev');
+  await input(page, 'traveler-resume-message', '接續通話確認日期');
+  await press(guest, 'traveler-resume-btn', 'resume');
+  await expect.poll(() => posts('resume').length).toBe(1);
+  const resumed = only(posts('resume'));
+  expect(resumed.key).toMatch(UUID);
+  await expect(page.locator(`[data-traveler-event-id="${resumed.key}"]`)).toBeVisible();
+  expect(await host.facts()).toMatchObject({
+    inbound_messages: 5, retained_texts: 4,
+    attachment_evidence: [['internal', 1, 'BOOKING_DOCUMENT']],
+  });
+  await host.send('authorize_traveler_event', { event_id: asked.key, text: '請問可加購機場接送嗎？' });
+  await redraw(page, () => press(guest, 'recheck-btn'));
+  await press(guest, `traveler-open-text-${asked.key}`);
+  await expect(page.locator(`#traveler-event-content-${asked.key}`)).toContainText('請問可加購機場接送嗎？');
+  await host.send('revoke_traveler_event', { event_id: asked.key });
+  await expect(page.locator(`#traveler-event-content-${asked.key}`)).not.toContainText('請問可加購機場接送嗎？', { timeout: 10000 });
+
+  await press(guest, 'human-btn', 'human');
+  await expect(app(page)).toContainText('已要求真人，等待接手');
+  await expect(app(page)).not.toContainText('真人已接手');
+  expect(only(posts('human')).body).toEqual({ expected_epoch: 1 });
+  expect(await host.facts()).toMatchObject({ leases: [[1, 'AI_ACTIVE'], [2, 'HUMAN_REQUESTED']],
+    decisions: [], tasks: 0, payments: [] });
+
+  await press(guest, 'review-booking-btn');
+  await check(page, 'consent-confirmed');
+  await press(guest, 'accept-btn', 'confirm');
+  await expect(app(page)).toContainText('已記錄本人同意');
+  const confirmed = only(posts('confirm'));
+  expect(confirmed.path).toBe(`/v1/bookings/${host.booking}/confirm`);
+  expect(confirmed.body.option).toBe('accept');
+  expect(confirmed.key).toMatch(UUID);
+  expect(await decisionFacts(host, 'booking')).toEqual(undecided);
+  await press(manager, 'open-decisions-btn');
+  await press(manager, 'open-decision-' + host.booking);
+  await check(manager.page, 'decision-option-0');
+  await press(manager, 'choose-btn', 'approve');
+  await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+  await submitted(manager, host, 'booking');
+  expect(await host.facts()).toMatchObject({ tasks: 1, payments: [] });
+
+  const attempts = await host.send('dispatch_booking');
+  expect(attempts).toEqual([['submit', expect.any(String)], ['lookup', attempts[0][1]]]);
+  await redraw(page, () => press(guest, 'recheck-btn'));
+  await press(guest, 'review-booking-btn');
+  await press(guest, 'payment-handoff-btn', 'payment-handoff');
+  await expect(app(page)).toContainText('已交接付款，尚待查核');
+  await press(guest, 'payment-return-btn', 'payment-return');
+  await expect(app(page)).toContainText('結果未知');
+  await expect(app(page)).not.toContainText('已確認收款');
+  expect(only(posts('payment-handoff')).body).toEqual({});
+  expect(only(posts('payment-return')).body).toEqual({});
+  const checks = [['payment.handoff', null], ['payment.checked', 'UNKNOWN']];
+  expect(await host.facts()).toMatchObject({ order: ['CONFIRMED', 'UNKNOWN'], checks });
+  await host.send('settle_payment');
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('已確認收款');
+  await expect(app(page)).toContainText(host.order);
+  await expect(app(page)).toContainText('金額有出入');
+  await expect(app(page)).toContainText('客訴進度　查核中');
+  const checking = only((await host.facts()).complaints);
+  expect(checking).toEqual([expect.stringMatching(UUID), 'CHECKING', 2]);
+  await expect(page.locator('#human-btn, #payment-handoff-btn')).toHaveCount(0);
+  expect(await host.facts()).toMatchObject({ tasks: 1, order: ['CONFIRMED', 'CAPTURED'],
+    payments: [['8402', 'EUR', '0']], checks: [...checks, ['payment.checked', 'CAPTURED']] });
+
+  // 退款試算由正式 WSGI 端點建立（FV1-UI-MERCHANT 詢價／退款按鈕不在本卡範圍）。
+  host.refund = await host.send('refund_trial');
+  await returnManagerHome();
+  await redraw(page, () => press(guest, 'recheck-btn'));
+  await expect(page.locator('#review-refund-btn')).toHaveCount(0);
+  await press(manager, 'open-decisions-btn');
+  await press(manager, 'open-decision-' + host.refund);
+  await check(manager.page, 'decision-option-0');
+  await press(manager, 'choose-btn', 'decide');
+  await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+  await submitted(manager, host, 'refund');
+  expect(await host.facts()).toMatchObject({ consents: [], refunds: [] });
+
+  await press(guest, 'recheck-btn');
+  await press(guest, 'review-refund-btn');
+  await expect(page.locator('#accept-btn')).toBeVisible();
+  await expect(app(page)).toContainText('原付款途徑全額退款');
+  await expect(app(page)).toContainText(host.order);
+  await expect(app(page)).toContainText('8402 EUR');
+  const trial = await only(posts('challenge').filter(c => c.path === `/v1/refunds/${host.refund}/challenge`)).response.json();
+  expect(trial).toMatchObject({ id: host.refund, order_id: host.order, amount: 8402, route: 'original', fee: 0,
+    currency: 'EUR', currency_scale_ref: 'iso4217-EUR', consent_status: 'PENDING' });
+  await check(page, 'consent-confirmed');
+  // 伺服器已記錄同意，刻意截斷回應。頁面須從本人原行程查回，不能再簽一次。
+  await host.send('cut', { action: 'confirm' });
+  await press(guest, 'accept-btn', 'confirm');
+  await expect(app(page)).toContainText('已同意退款');
+  await expect(app(page)).not.toContainText('已確認原路退回');
+  await expect(page.locator('#review-refund-btn, #accept-btn')).toHaveCount(0);
+  const choice = only(posts('confirm').filter(c => c.path === `/v1/refunds/${host.refund}/confirm`));
+  expect(choice.key).toMatch(UUID);
+  expect(choice.body).toEqual({ id: trial.id, revision: trial.revision, payload_hash: trial.payload_hash, option: 'accept' });
+  expect(await host.facts()).toMatchObject({ consents: [[host.refund, trial.payload_hash]], refunds: [] });
+
+  const sent = only(await host.send('dispatch_refund'));
+  expect(sent).toEqual(['submit', expect.any(String)]);
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('結果未知，請先查核');
+  expect(await host.facts()).toMatchObject({ refunds: ['UNKNOWN'] });
+  expect(await host.send('finish_refund')).toEqual([sent, ['lookup', sent[1]]]);
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('已確認原路退回');
+  await expect(app(page)).toContainText('退款通知　尚未派送');
+  await host.send('deliver_refund');
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('退款通知　已送達');
+  await expect(app(page)).toContainText('客訴進度　查核中');
+  expect(await host.facts()).toMatchObject({ consents: [[host.refund, trial.payload_hash]], refunds: ['SUCCEEDED'],
+    payments: [['8402', 'EUR', '8402']], complaints: [checking] });
+
+  // 即使原路退款已送達，仍須從原工作處理爭議。只有店長能對核對完的項目結案。
+  await returnManagerHome();
+  await press(manager, 'open-works-btn');
+  await press(manager, 'open-work-' + host.booking);
+  await expect(app(manager.page)).toContainText('金額有出入');
+  await input(manager.page, 'follow-items', '核對匯差');
+  await check(manager.page, 'wait-for-customer');
+  await press(manager, 'follow-up-btn', 'complain');
+  await expect(app(manager.page)).toContainText('客訴進度　等待旅客回覆');
+  await check(manager.page, 'cleared-0');
+  await input(manager.page, 'resolution-reason', '已逐筆說明匯差');
+  await check(manager.page, 'resolve-confirm');
+  await press(manager, 'resolve-btn', 'complain');
+  await expect(app(manager.page)).toContainText('客訴進度　已解決');
+  const complaint = { complaint_id: checking[0], order_id: host.order };
+  const updates = manager.posts('complain');
+  expect(updates.map(c => c.body)).toMatchObject([
+    { ...complaint, operation: 'FOLLOW_UP', expected_revision: 2, unresolved_items: ['核對匯差'], waiting_for_customer: true },
+    { ...complaint, operation: 'RESOLVE', expected_revision: 3, resolution_reason: '已逐筆說明匯差', cleared_items: ['核對匯差'] },
+  ]);
+
+  await press(guest, 'recheck-btn');
+  await expect(app(page)).toContainText('已逐筆說明匯差');
+  await input(page, 'reopen-reason', '另有扣款');
+  await input(page, 'reopen-evidence', '第二筆明細');
+  await input(page, 'reopen-pending', '重複請款');
+  await host.send('cut', { action: 'complain' });
+  await press(guest, 'reopen-btn', 'complain');
+  await expect(app(page)).toContainText('客訴進度　已重開');
+  await expect(app(page)).toContainText('前次結案理由');
+  await expect(app(page)).not.toContainText(/第二筆明細|private-proof/);
+  const reopened = only(posts('complain'));
+  expect(reopened.body).toMatchObject({ operation: 'REOPEN', complaint_id: checking[0], expected_revision: 4,
+    reason: '另有扣款', evidence: '第二筆明細', unresolved_items: ['重複請款'] });
+  for (const c of [...updates, reopened]) {
+    expect(c.path).toBe(`/v1/journeys/${host.booking}/complain`);
+    expect(c.key).toMatch(UUID);
+  }
+  expect(new Set([...updates, reopened].map(c => c.key)).size).toBe(3);
+  expect(await host.facts()).toMatchObject({ complaints: [[checking[0], 'REOPENED', 5]], refunds: ['SUCCEEDED'],
+    complaint_events: [[1, 'Complaint.OPEN'], [2, 'Complaint.CHECKING'], [3, 'Complaint.WAITING_CUSTOMER'],
+      [4, 'Complaint.RESOLVED'], [5, 'Complaint.REOPENED']] });
+  expect(posts('confirm')).toHaveLength(2); // 一次訂位，一次原路退款
+  const download = page.waitForEvent('download');
+  await press(guest, 'save-traveler-btn');
+  const stream = await (await download).createReadStream();
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  const copy = Buffer.concat(chunks).toString('utf8');
+  for (const line of [host.order, '8402 EUR', '已確認收款', '已確認原路退回', '已送達']) expect(copy).toContain(line);
+  expect(copy).not.toMatch(/payment-link|approved\/checkout|nonce|payload_hash|金額有出入|第二筆明細|另有扣款|重複請款|護照資料頁|補充說明/);
+  // 撤銷身分連結後，同一旅客重新查核即遭 403 拒絕並清除畫面私密資料。
+  await host.send('revoke_traveler_identity');
+  await press(guest, 'recheck-btn');
+  await expect(page.locator('#login-owner')).toBeVisible();
+  await cleared(page, host, ['溪谷旅行']);
+}
+
 test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', async ({ browser, open, signIn }, testInfo) => {
-  const host = await open();
+  const host = await open({ media: true });
   const { page, sent } = await signIn(host);
   expect(host.address).toBe('127.0.0.1');
   expect(await host.send('database')).toEqual({ login: 'eng02_test_app_user', role: 'app_role', member: true,
@@ -306,6 +657,33 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   const context = only(sent);
   expect([context.status, context.headers['content-type']]).toEqual([401, 'application/problem+json']);
   expect((await context.request.allHeaders()).authorization).toBeUndefined();
+
+  // 同一工作台與資料庫，登入後逐次核對可見事件及原始內容。播放時撤銷聲音不影響文字。
+  const staff = await signIn(host, 'staff');
+  const desk = staff.page;
+  await openThread(desk, { thread: host.media_thread });
+  const event = desk.locator(`li[data-event-id="${host.media_event}"]`);
+  const text = '我改成星期五出發，保留 <原單>。';
+  await expect(event).toBeVisible();
+  await expect(event).not.toContainText(text);
+  await event.getByRole('button', { name: '查看逐字稿' }).press('Enter');
+  await expect(event).toContainText(text);
+  await event.getByRole('button', { name: '載入錄音' }).press('Enter');
+  const player = event.locator('audio');
+  await expect(player).toBeVisible();
+  await player.evaluate(element => { element.muted = true; element.loop = true; return element.play(); });
+  await expect.poll(() => player.evaluate(element => element.currentTime)).toBeGreaterThan(0);
+  expect(await player.evaluate(element => element.duration)).toBeCloseTo(1, 1);
+  await host.send('revoke_content', { kind: 'AUDIO' });
+  await expect(player).toBeHidden({ timeout: 10000 });
+  expect(await player.evaluate(element => element.paused && !element.getAttribute('src'))).toBe(true);
+  await expect(event).toContainText(text);
+  await host.send('revoke_content', { kind: 'TEXT' });
+  await expect(event).not.toContainText(text, { timeout: 10000 });
+  expect(staff.sent.filter(c => c.path.includes('/content/') && c.method === 'GET').map(c => c.status))
+    .toEqual([200, 200]);
+  await desk.click('#logout-btn');
+  await cleared(desk, host, [text]);
 });
 
 test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決定，逐步核對資料庫', async ({ open, signIn }) => {
@@ -319,6 +697,12 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
   expect(facts).toMatchObject({ leases: waiting, case: ['AI_AGENT', host.ai, 0], ownership: [], work_events: [],
     replies: [], reply_outbox: [], queued: [], transfers: [] });
 
+  await page.fill('#take-over-reason', '   ');
+  await page.locator('#claim-btn').press('Enter');
+  await expect(page.locator('#claim-error')).toContainText('請填寫接手原因');
+  await expect(page.locator('#take-over-reason')).toBeFocused();
+  expect(posts()).toHaveLength(0);
+  await unchanged(host, facts, '接手原因空白');
   await page.fill('#take-over-reason', '旅客要求改期');
   await page.click('#claim-btn');
   await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
@@ -395,6 +779,7 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
   await page.click('#back-btn');
   await expect(page.locator('#thread-id-input')).toBeVisible();
 
+  await test.step('鍵盤續填交代草稿，只有正式發布內容進入工作', () => reviewProposalDraft(user, false));
   await test.step('退款與訂位決定', async () => {
     const { host: shop, user: manager } = await decisions({ open, signIn });
     const before = await shop.facts();
@@ -413,6 +798,180 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     expect(await shop.facts()).toMatchObject({ tasks: before.tasks + 1, refunds: [] });
     expect(await shop.send('finish_refund')).toBe(200);
     expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+  });
+
+  await test.step('同一案件接手前後實讀文字、AI 回覆與語音改口逐字稿及錄音、斷線接回、轉接未接、停舊 AI、交還與撤權', async () => {
+    const same = await open({ voice_case: 'same', same_case_content: true });
+    const reviewer = await signIn(same, 'staff');
+    const desk = reviewer.page;
+    const activeId = () => desk.evaluate(() => (document.activeElement === document.body ? 'body' : document.activeElement.id));
+    await openThread(desk, same);
+    await expect(app(desk)).toContainText('HUMAN_QUEUED　epoch 3');
+    await expect(desk.locator('#thread-heading')).toBeFocused();
+
+    // 鍵盤順序：事件清單內已授權按鈕（含 AI 回覆與逐字稿錄音）排在三個子頁按鈕之前。
+    const expectedTabs = [
+      `open-text-${same.inbound}`,
+      `open-text-${same.ai_reply}`,
+      `open-text-${same.transcript}`,
+      `open-audio-${same.transcript}`,
+      'view-citations-btn',
+      'view-receipts-btn',
+    ];
+    for (const target of expectedTabs) {
+      await desk.keyboard.press('Tab');
+      expect(await activeId()).toBe(target);
+    }
+
+    // 接手前實讀 LINE、AI 回覆與語音改口逐字稿，並播放在線錄音 WAV。
+    for (const [eid, expectedText] of [
+      [same.inbound, same.line_text],
+      [same.ai_reply, same.ai_text],
+      [same.transcript, same.voice_text],
+    ]) {
+      const btn = desk.locator(`#open-text-${eid}`);
+      const row = desk.locator(`li[data-event-id="${eid}"]`);
+      await expect(row).not.toContainText(expectedText);
+      await btn.press('Enter');
+      await expect(row).toContainText(expectedText);
+      await expect(btn).toHaveText('收起文字');
+      await btn.press('Enter');
+      await expect(row).not.toContainText(expectedText);
+      await expect(btn).toHaveText(/查看(正文|逐字稿)/);
+    }
+    const trRow = desk.locator(`li[data-event-id="${same.transcript}"]`);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    const player = trRow.locator('audio');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+    expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
+
+    // 同案斷線與認證接回：確認畫面連線狀態文字與授權正文、錄音仍可讀，無新增通話。
+    const voiceRow = desk.locator(`li[data-session-id="${same.voice}"]`);
+    await expect(voiceRow).toContainText('未接通');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    expect(await same.send('disconnect_voice')).toEqual({
+      state: 'DISCONNECTED', status: 'DISCONNECTED', connection_generation: 1,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('已斷線');
+    await expect(desk.locator('#transfer-submit')).toHaveCount(0);
+    await expect(app(desk)).toContainText('目前沒有可轉接的語音 session。');
+    expect(await same.facts()).toMatchObject({
+      voice_sessions: [[same.voice, same.case, 'DISCONNECTED']],
+      case: ['AI_AGENT', same.ai, 0],
+    });
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+    expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
+
+    expect(await same.send('reconnect_voice')).toEqual({
+      state: 'ACTIVE', status: 'ACTIVE', connection_generation: 2, session_id: same.voice, case_id: same.case,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('未接通');
+    await expect(voiceRow).not.toContainText('已斷線');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    expect((await same.facts()).voice_sessions).toEqual([[same.voice, same.case, 'ACTIVE']]);
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+
+    // 同案轉接未接（FAILED_NO_AGENT）：案件未轉給真人、跟催留在原案，重整後正文與錄音仍可讀。
+    await desk.click('#transfer-submit');
+    await expect(app(desk)).toContainText('已送出轉接請求');
+    await expect(voiceRow).toContainText('轉接中（尚未接通）');
+    await expect(desk.locator('#transfer-submit')).toHaveCount(0);
+    const missedTransfer = only(reviewer.posts('transfer'));
+    expect(missedTransfer.key).toMatch(UUID);
+    expect(missedTransfer.body).toEqual({ session_id: same.voice });
+    await same.send('pbx', { state: 'FAILED_NO_AGENT' });
+    await desk.click('#check-transfer-btn');
+    await expect(app(desk)).toContainText('上次轉接結果：已查核未接通（失敗');
+    await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
+    expect(only(reviewer.posts('transfer-evidence')).body).toEqual({
+      case_id: same.case, session_id: same.voice, attempt_id: missedTransfer.key,
+    });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(voiceRow).toContainText('未接通');
+    await expect(voiceRow).not.toContainText('轉接中');
+    await expect(desk.locator('#transfer-submit')).toBeVisible();
+    await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
+    expect(await same.facts()).toMatchObject({
+      transfers: [[missedTransfer.key, 'FAILED', 'ACTIVE']],
+      case: ['AI_AGENT', same.ai, 0],
+      voice_sessions: [[same.voice, same.case, 'ACTIVE']],
+      followup_works: [[missedTransfer.key, same.case, 'VOICE_TRANSFER_FOLLOWUP', 'RUNNING']],
+    });
+    expect(await same.send('provider')).toBe(1);
+    const lineRow = desk.locator(`li[data-event-id="${same.inbound}"]`);
+    await desk.locator(`#open-text-${same.inbound}`).press('Enter');
+    await expect(lineRow).toContainText(same.line_text);
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+
+    // 真人接手後停舊 AI，並於接手後實讀舊 AI 回覆與改口逐字稿。
+    await desk.fill('#take-over-reason', '改口週五改期接手');
+    await desk.click('#claim-btn');
+    await expect(app(desk)).toContainText('HUMAN_ACTIVE　epoch 4');
+    expect([403, 409]).toContain(await same.send('try_stale_ai_turn'));
+    const aiRow = desk.locator(`li[data-event-id="${same.ai_reply}"]`);
+    await expect(aiRow).toContainText('舊回合（換手前）');
+    await desk.locator(`#open-text-${same.ai_reply}`).press('Enter');
+    await expect(aiRow).toContainText(same.ai_text);
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+
+    // 真人回覆在未核發授權前不得出現必然失敗按鈕，核發並重新整理後可實讀。
+    const replyText = '已依週五需求為您保留';
+    await desk.fill('#reply-text', replyText);
+    await desk.click('#reply-submit');
+    const replyCall = only(reviewer.posts('reply'));
+    const replyRow = desk.locator(`li[data-event-id="${replyCall.key}"]`);
+    await expect(replyRow).toContainText('無可讀文字');
+    await expect(desk.locator(`#open-text-${replyCall.key}`)).toHaveCount(0);
+    await same.send('authorize_event', { event_id: replyCall.key, kind: 'TEXT', text: replyText });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await desk.locator(`#open-text-${replyCall.key}`).press('Enter');
+    await expect(replyRow).toContainText(replyText);
+
+    // 交還並獨立撤銷音訊與文字；確認音訊留言 AUDIO_MESSAGE 與即時語音通話分開紀錄。
+    await desk.fill('#return-summary', '已完成改口核對並交還');
+    await desk.fill('#return-unresolved', '等待系統確認');
+    await desk.click('#release-btn');
+    await expect(app(desk)).toContainText('AI_ACTIVE　epoch 6');
+    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+    await expect(trRow).toContainText(same.voice_text);
+    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+    await expect(player).toBeVisible();
+    await same.send('revoke_event_content', { event_id: same.transcript, kind: 'AUDIO' });
+    await expect(player).toBeHidden({ timeout: 10000 });
+    await expect(trRow).toContainText(same.voice_text);
+    await same.send('revoke_event_content', { event_id: same.transcript, kind: 'TEXT' });
+    await expect(trRow).not.toContainText(same.voice_text, { timeout: 10000 });
+    await redraw(desk, () => desk.click('#thread-refresh-btn'));
+    await expect(desk.locator(`#open-audio-${same.transcript}`)).toHaveCount(0);
+    await expect(desk.locator(`#open-text-${same.transcript}`)).toHaveCount(0);
+    await expect(trRow).toContainText('目前身分或範圍沒有播放這段錄音的權限');
+    await expect(trRow).toContainText('無可讀文字');
+    expect((await same.facts()).async_media).toEqual([['AUDIO_MESSAGE', 'RECEIVED']]);
+    await desk.click('#logout-btn');
+    await cleared(desk, same, [same.line_text, same.ai_text, same.voice_text, replyText, missedTransfer.key]);
+  });
+  await test.step('旅客本人與店長核對同一張訂單', async () => {
+    await travelerBooking({ open, signIn }, false);
   });
 });
 
@@ -541,6 +1100,8 @@ test('LOST-TAKEOVER 併入 Work 沒有送達，顯示尚未查到並由真人決
   await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
   const [first, second] = posts('take-over');
   expect(posts('take-over')).toHaveLength(2);
+  expect(first.key).toMatch(UUID);
+  expect(second.key).toBe(first.key);
   expect(second.body).toEqual(first.body);
   const done = await host.facts();
   expect(done).toMatchObject({ case: ['EMPLOYEE', host.staff, 1], work_events: [['work.taken_over', 1]] });
@@ -587,6 +1148,97 @@ test('CUT-RETURN 恢復 AI 提交後中斷，重讀原 Thread 確認', async ({ 
   await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
   expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
   await unchanged(host, after, '查核');
+
+  await test.step('接手與交還各中斷一次，重登後用鍵盤從清單查回原工作', async () => {
+    const shop = await open();
+    const user = await signIn(shop, 'staff');
+    const { page, sent, posts } = user;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await queued(user, shop);
+    for (const action of ['take-over', 'return-to-ai']) {
+      const claim = action === 'take-over';
+      const input = claim ? '重登前的接手原因' : '重登前的交還摘要';
+      await page.fill(claim ? '#take-over-reason' : '#return-summary', input);
+      if (!claim) await page.fill('#return-unresolved', '重登前的未完事項');
+      await shop.send('cut', { action });
+      await press(claim ? 'claim-btn' : 'release-btn');
+      await expect(app(page)).toContainText('Work 操作查核中');
+      const applied = await shop.facts();
+      expect(applied.leases.at(-1)).toEqual(claim ? [4, 'HUMAN_ACTIVE', shop.staff] : [6, 'AI_ACTIVE', shop.ai]);
+      expect(applied.work_events.at(-1)).toEqual(claim ? ['work.taken_over', 1] : ['work.returned_to_ai', 2]);
+      await press('logout-btn');
+      await expect(page.locator('#login-owner')).toBeVisible();
+      await cleared(page, shop, [input, '重登前的未完事項']);
+      await login(page);
+      await press('open-works-btn');
+      await press('open-work-' + shop.work);
+      await expect(page.locator('#work-heading')).toBeFocused();
+      await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
+      await expect(app(page)).not.toContainText(/重登前的/);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+      const start = sent.length;
+      await press('recheck-btn');
+      await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+      const status = '/v1/workbench/works/' + shop.work + '/status';
+      expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+        ['GET', status, 200],
+        ['GET', '/v1/threads/' + shop.thread + '/timeline', 200],
+        ...(claim ? [['POST', '/v1/threads/' + shop.thread + '/takeover-evidence', 200]] : []),
+        ['GET', status, 200],
+      ]);
+      if (claim) expect(only(posts('takeover-evidence')).body).toEqual({
+        case_id: shop.case, work_id: shop.work, attempt_id: shop.attempt, owner_epoch: 4,
+      });
+      expect(posts(action)).toHaveLength(1);
+      await unchanged(shop, applied, '重登後查核');
+      await press('back-btn');
+      await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
+      if (claim) {
+        await press('open-work-' + shop.work);
+        await press('open-thread-' + shop.thread);
+        await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+      }
+    }
+    expect(posts().map(c => c.action)).toEqual(['claim', 'take-over', 'takeover-evidence', 'release', 'return-to-ai']);
+  });
+
+  await test.step('交還失聯後同案換工作，從清單查核原工作不能冒認成功', async () => {
+    const shop = await open();
+    const clerk = await signIn(shop, 'staff');
+    const { page, sent, posts } = clerk;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await claim(clerk, shop);
+    await shop.send('cut', { action: 'return-to-ai' });
+    await press('release-btn');
+    await expect(app(page)).toContainText('Work 操作查核中');
+    const next = await shop.send('switch_running_work');
+    const before = await shop.facts();
+    expect(before.leases.at(-1)).toEqual([6, 'AI_ACTIVE', shop.ai]);
+    expect(before.work_events.at(-1)).toEqual(['work.returned_to_ai', 2]);
+    await press('back-btn');
+    await expect(app(page)).toContainText('活動 Work：' + next);
+    await press('back-btn');
+    await press('open-works-btn');
+    await press('open-work-' + shop.work);
+    await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
+    const start = sent.length;
+    await press('recheck-btn');
+    await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+    await expect(page.locator('#work-error')).toContainText(/原租約.*無法確認/);
+    await expect(app(page)).not.toContainText(/已交還|交還成功|查核暫時失敗/);
+    const status = '/v1/workbench/works/' + shop.work + '/status';
+    expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+      ['GET', status, 200], ['GET', '/v1/threads/' + shop.thread + '/timeline', 200], ['GET', status, 200],
+    ]);
+    expect((await sent[start + 1].response.json()).header.active_work.id).toBe(next);
+    expect(await sent.at(-1).response.json()).toMatchObject({ work_id: shop.work, status: 'VERIFYING' });
+    expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
+    await press('back-btn');
+    await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
+    await unchanged(shop, before, '換工作後查核交還');
+  });
 });
 
 // 送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。
@@ -992,6 +1644,53 @@ test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出',
   await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
   expect(posts('take-over')).toHaveLength(1);
   await unchanged(host, facts, '衝突後重新讀取');
+
+  for (const changed of [false, true]) await test.step(
+    `第一次未送達，另一分頁交還後${changed ? '換工作' : '保留原工作'}，409 後先讀租約再查本人事件`, async () => {
+    const shop = await open();
+    const clerk = await signIn(shop, 'staff'), second = await signIn(shop, 'staff');
+    const { page, posts, sent } = clerk;
+    const press = id => page.locator('#' + id).press('Enter');
+    await page.setViewportSize({ width: 320, height: 800 });
+    await queued(clerk, shop);
+    await page.route('**/take-over', route => route.abort(), { times: 1 });
+    await press('claim-btn');
+    await expect(app(page)).toContainText('Work 操作查核中');
+    await press('recheck-btn');
+    await expect(page.locator('#resend-take-over-btn')).toBeVisible();
+    const thread = `/v1/threads/${shop.thread}`, work = `/v1/workbench/works/${shop.work}`;
+    expect(await post(second.page, thread + '/release', { expected_epoch: 4 }, randomUUID()))
+      .toMatchObject({ status: 200, owner_epoch: 5 });
+    const active = changed ? await shop.send('switch_running_work') : shop.work;
+    const previous = await shop.facts();
+    expect(previous.work_events).toEqual([]);
+    const start = sent.length;
+    await press('resend-take-over-btn');
+    await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
+    await expect(app(page)).toContainText(/原租約.*無法確認/);
+    await expect(app(page)).toContainText('活動 Work：' + active);
+    await expect(page.locator('#thread-heading')).toBeFocused();
+    expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+      ['POST', work + '/take-over', 409], ['GET', work + '/status', 200],
+      ['GET', thread + '/timeline', 200], ['POST', thread + '/takeover-evidence', 200],
+      ['GET', thread + '/timeline', 200],
+    ]);
+    const [initial, retry] = posts('take-over');
+    expect(posts('take-over')).toHaveLength(2);
+    expect(initial.key).toMatch(UUID);
+    expect([retry.key, retry.body]).toEqual([initial.key, initial.body]);
+    expect((await sent[start + 2].response.json()).header.active_work.id).toBe(active);
+    expect(posts('takeover-evidence').at(-1).body).toEqual({
+      case_id: shop.case, work_id: shop.work, attempt_id: shop.attempt, owner_epoch: 4,
+    });
+    expect(await posts('takeover-evidence').at(-1).response.json()).toEqual({ verified: false });
+    await press('back-btn');
+    await press('open-works-btn');
+    await press('open-work-' + shop.work);
+    await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+    await expect(page.locator('#work-heading')).toBeFocused();
+    await unchanged(shop, previous, '租約失效後查核及重開工作');
+  });
 });
 
 test('MOVED-RETURN 恢復 AI 前租約已變動，顯示衝突且不登出', async ({ open, signIn }) => {
@@ -1464,6 +2163,8 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
   for (const position of [{ x: 3, y: h / 2 }, { x: w - 3, y: h / 2 }, { x: w / 2, y: 3 }, { x: w / 2, y: h - 3 }]) {
     await redraw(page, () => tap(page, 'thread-refresh-btn', { position }));
   }
+  await tap(page, 'back-btn');
+  await test.step('窄螢幕續填交代，從原工作開啟對話與通知再返回', () => reviewProposalDraft(user, true, host));
 });
 
 test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決定，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {
@@ -1540,6 +2241,9 @@ test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決
     expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
     await test.info().attach('TOUCH-FLOW-booking-v2-320.png',
       { body: await phone.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png' });
+  });
+  await test.step('旅客本人與店長核對同一張訂單', async () => {
+    await travelerBooking({ open, signIn }, true);
   });
 });
 
@@ -1762,6 +2466,13 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
   const tabTimes = async (page, count, key = 'Tab') => {
     for (let i = 0; i < count; i++) await page.keyboard.press(key);
   };
+  // 離線 phone-acceptance 無外部授權核發端，未授權事件不渲染必然 403 的正文按鈕。
+  const expectNoBrokenEventText = async (page, types) => {
+    const events = page.locator('#events-list > li.event');
+    await expect(events.locator('em')).toHaveText(types);
+    expect(await page.locator('[data-act="event-text"]').count()).toBe(0);
+    await expect(events.first()).toContainText('無可讀文字');
+  };
 
   let created = false;
   let context;
@@ -1846,6 +2557,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 3');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await expectNoBrokenEventText(page, ['INBOUND_MESSAGE']);
     for (const [btn, heading] of [
       ['view-citations-btn', 'citations-heading'],
       ['view-receipts-btn', 'receipts-heading'],
@@ -1891,6 +2603,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('已送出轉接請求');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await expectNoBrokenEventText(page, ['INBOUND_MESSAGE', 'HUMAN_RESPONSE']);
     await tabTimes(page, 12);
     expect(await activeId(page)).toBe('check-transfer-btn');
     await page.keyboard.press('Enter');
@@ -1915,6 +2628,7 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await expect(app(page)).toContainText('已查核接通');
     expect(await activeId(page)).toBe('thread-heading');
 
+    await expectNoBrokenEventText(page, ['INBOUND_MESSAGE', 'HUMAN_RESPONSE']);
     await tabTimes(page, 7);
     expect(await activeId(page)).toBe('return-summary');
     await page.keyboard.insertText('已協助回覆並完成轉接查核');
@@ -1941,7 +2655,9 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await page.keyboard.press('Enter');
     await expect(page.locator('#thread-heading')).toContainText(info.thread_keyboard_id);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    await expect(app(page)).toContainText('目前也沒有可呈現的文字替代內容');
+    await expect(app(page)).toContainText('目前無法判定錄音存取狀態。');
+    await expect(app(page)).not.toContainText('目前也沒有可呈現的文字替代內容');
+    expect(await page.locator('audio,video').count()).toBe(0);
 
     // 重置資料後應拿到全新的 Thread 與涵蓋整段實測的租約期限。
     const reset = await phoneCli(['reset', '--port', String(port), '--state-file', stateFile], baseEnv);

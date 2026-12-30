@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import copy
 import hashlib
 import json
 import math
@@ -132,6 +133,7 @@ from control_plane.infra.runtime_repo import (
     is_deferred_rotation_queue_event,
     load_runtime_state,
     queue_event_record,
+    runtime_state_lock,
     save_runtime_state,
     upsert_dispatch_pause,
 )
@@ -169,6 +171,9 @@ from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
     SupervisorTickPorts,
     SupervisorTickRunner,
+    peek_unsaved_tick_state,
+    pop_unsaved_tick_state,
+    refresh_active_tick_state,
 )
 from control_plane.usecases.task_board_commands import run_task_board_command
 from control_plane.usecases.dispatch_runtime import (
@@ -238,10 +243,15 @@ from github_bus import (
     infer_repo_slug,
     latest_check_runs,
     latest_workflow_checks,
+    github_sync_skip_reason,
     sync_github_bus,
+    sync_github_bus_result,
 )
 from provider_permissions import provider_capabilities as build_provider_capabilities, write_provider_capabilities
 from watch_events import queue_delivery_event, run_scan, trim_seen_events
+
+_real_run_scan = run_scan
+_real_sync_github_bus = sync_github_bus
 
 
 SESSION_ID_PATTERNS = [
@@ -2059,84 +2069,123 @@ def mark_supervisor_stopped(
 ) -> bool:
     stopped_at = utc_now()
     message = f"Supervisor stopped before worker completed: {reason}"
-    changed = False
+    unsaved = peek_unsaved_tick_state(config)
     try:
-        state = load_runtime_state(config)
+        initial_state = load_runtime_state(config)
     except Exception as exc:
-        console_log(f"unable to load runtime state during supervisor shutdown: {exc}", quiet=SUPERVISOR_LOG_QUIET)
-        return False
-
-    supervisor_state = state.setdefault("supervisor", {})
-    previous_pid = supervisor_state.get("pid")
-    supervisor_state["last_pid"] = previous_pid
-    supervisor_state["pid"] = None
-    supervisor_state["lifecycle"] = "stopped"
-    supervisor_state["mode_status"] = "stopped"
-    supervisor_state["stopped_at"] = stopped_at
-    supervisor_state["stop_reason"] = reason
-    if signum is not None:
-        supervisor_state["stop_signal"] = signum
-    changed = True
+        if unsaved is None:
+            console_log(f"unable to load runtime state during supervisor shutdown: {exc}", quiet=SUPERVISOR_LOG_QUIET)
+            return False
+        initial_state = copy.deepcopy(unsaved.data)
 
     active_statuses = set(ACTIVE_RUNTIME_STATUSES)
-    doomed_pids: list[int] = []
-    for worker in state.setdefault("workers", {}).values():
-        status = str(worker.get("status") or "")
-        if status not in active_statuses:
-            continue
-        worker["previous_status"] = status
-        worker["status"] = "interrupted"
-        worker["last_event_at"] = stopped_at
-        worker["last_error"] = message
-        worker["interrupted_by"] = "supervisor_shutdown"
-        worker["supervisor_stopped_at"] = stopped_at
-        if worker.get("pid"):
-            worker["stopped_pid"] = worker.get("pid")
-            doomed_pids.append(int(worker["pid"]))
-        worker["pid"] = None
-        queue_event_id = worker.get("queue_event_id")
-        if queue_event_id:
-            record = queue_status(state, str(queue_event_id))
-            if str(record.get("status") or "") not in {"completed", "failed", "done"}:
-                record["status"] = "failed"
-                record["processed_at"] = stopped_at
-                record["error"] = message
-        changed = True
+
+    def _worker_pid(worker: dict[str, Any]) -> int | None:
+        raw_pid = worker.get("pid")
+        return int(raw_pid) if raw_pid else None
+
+    doomed_workers: dict[str, int | None] = {}
+    for run_id, worker in (initial_state.get("workers") or {}).items():
+        if isinstance(worker, dict) and str(worker.get("status") or "") in active_statuses:
+            doomed_workers[str(run_id)] = _worker_pid(worker)
+    if unsaved is not None:
+        for run_id, worker in (unsaved.data.get("workers") or {}).items():
+            if not isinstance(worker, dict):
+                continue
+            key = str(run_id)
+            if str(worker.get("status") or "") in active_statuses:
+                doomed_workers[key] = _worker_pid(worker)
+            else:
+                doomed_workers.pop(key, None)
+
+    doomed_pids = list(dict.fromkeys(pid for pid in doomed_workers.values() if pid))
 
     # One overlapped sweep instead of a serial grace period per worker, so a
-    # full fleet costs ~1s of the stop budget rather than ~12s.
+    # full fleet costs ~1s of the stop budget rather than ~12s. Keep it outside
+    # the state lock so concurrent writers are not blocked while workers exit.
     if terminate_workers and doomed_pids:
         terminate_worker_pids(doomed_pids)
 
-    chair = state.setdefault("chair_review", {})
-    active_review = chair.get("active_review")
-    if active_review:
-        queue_event_id = active_review.get("queue_event_id")
-        if queue_event_id:
-            record = queue_status(state, str(queue_event_id))
-            if str(record.get("status") or "") not in {"completed", "failed", "done"}:
-                record["status"] = "failed"
-                record["processed_at"] = stopped_at
-                record["error"] = f"Supervisor stopped before chair review completed: {reason}"
-        chair["interrupted_review"] = {
-            **dict(active_review),
-            "interrupted_at": stopped_at,
-            "interruption_reason": reason,
-        }
-        chair["active_review"] = None
-        changed = True
-
-    update_supervisor_mode_metadata(
-        state,
-        focus_mode=str(supervisor_state.get("focus_mode") or "execution"),
-        heartbeat_at=stopped_at,
-    )
-    supervisor_state["lifecycle"] = "stopped"
-    supervisor_state["mode_status"] = "stopped"
-    supervisor_state["pid"] = None
-
+    previous_pid = None
+    changed = False
     try:
-        save_runtime_state(config, state)
+        with runtime_state_lock(config):
+            fresh = load_runtime_state(config)
+            if unsaved is not None:
+                merged = copy.deepcopy(unsaved)
+                merged.absorb(fresh)
+                state = merged.data
+            else:
+                state = fresh
+            supervisor_state = state.setdefault("supervisor", {})
+            previous_pid = supervisor_state.get("pid")
+            supervisor_state["last_pid"] = previous_pid
+            supervisor_state["pid"] = None
+            supervisor_state["lifecycle"] = "stopped"
+            supervisor_state["mode_status"] = "stopped"
+            supervisor_state["stopped_at"] = stopped_at
+            supervisor_state["stop_reason"] = reason
+            if signum is not None:
+                supervisor_state["stop_signal"] = signum
+            changed = True
+
+            for run_id, worker in state.setdefault("workers", {}).items():
+                if not isinstance(worker, dict):
+                    continue
+                status = str(worker.get("status") or "")
+                if status not in active_statuses:
+                    continue
+                key = str(run_id)
+                if key not in doomed_workers or _worker_pid(worker) != doomed_workers[key]:
+                    continue
+                worker["previous_status"] = status
+                worker["status"] = "interrupted"
+                worker["last_event_at"] = stopped_at
+                worker["last_error"] = message
+                worker["interrupted_by"] = "supervisor_shutdown"
+                worker["supervisor_stopped_at"] = stopped_at
+                if worker.get("pid"):
+                    worker["stopped_pid"] = worker.get("pid")
+                worker["pid"] = None
+                queue_event_id = worker.get("queue_event_id")
+                if queue_event_id:
+                    record = queue_status(state, str(queue_event_id))
+                    if str(record.get("status") or "") not in {"completed", "failed", "done"}:
+                        record["status"] = "failed"
+                        record["processed_at"] = stopped_at
+                        record["error"] = message
+                changed = True
+
+            chair = state.setdefault("chair_review", {})
+            active_review = chair.get("active_review")
+            if active_review:
+                queue_event_id = active_review.get("queue_event_id")
+                if queue_event_id:
+                    record = queue_status(state, str(queue_event_id))
+                    if str(record.get("status") or "") not in {"completed", "failed", "done"}:
+                        record["status"] = "failed"
+                        record["processed_at"] = stopped_at
+                        record["error"] = f"Supervisor stopped before chair review completed: {reason}"
+                chair["interrupted_review"] = {
+                    **dict(active_review),
+                    "interrupted_at": stopped_at,
+                    "interruption_reason": reason,
+                }
+                chair["active_review"] = None
+                changed = True
+
+            update_supervisor_mode_metadata(
+                state,
+                focus_mode=str(supervisor_state.get("focus_mode") or "execution"),
+                heartbeat_at=stopped_at,
+            )
+            supervisor_state["lifecycle"] = "stopped"
+            supervisor_state["mode_status"] = "stopped"
+            supervisor_state["pid"] = None
+
+            save_runtime_state(config, state)
+        if unsaved is not None:
+            pop_unsaved_tick_state(config)
         write_activity_log(
             config,
             {
@@ -2569,6 +2618,134 @@ def _task_dispatch_obsolete_reason(
     return None
 
 
+def _refresh_dispatch_state(config: dict[str, Any], state: dict[str, Any]) -> None:
+    """Merge external pauses and newly added leases right before delivery."""
+    if refresh_active_tick_state(config, state):
+        return
+    state_file = str((config.get("paths") or {}).get("state_file") or "")
+    if not state_file or not Path(state_file).exists():
+        return
+    try:
+        with runtime_state_lock(config):
+            fresh = load_runtime_state(config)
+    except (OSError, ValueError, KeyError):
+        return
+    fresh_pauses = fresh.get("provider_pauses")
+    if isinstance(fresh_pauses, dict):
+        local_pauses = state.setdefault("provider_pauses", {})
+        for key, entry in fresh_pauses.items():
+            if key not in local_pauses:
+                local_pauses[key] = copy.deepcopy(entry)
+    fresh_dispatch = fresh.get("dispatch_pauses")
+    if isinstance(fresh_dispatch, list):
+        local_dispatch = state.setdefault("dispatch_pauses", [])
+        seen = {
+            tuple(str((item or {}).get(name) or "") for name in ("task_id", "worker_run_id", "provider"))
+            for item in local_dispatch
+            if isinstance(item, dict)
+        }
+        for item in fresh_dispatch:
+            if not isinstance(item, dict):
+                continue
+            ident = tuple(str(item.get(name) or "") for name in ("task_id", "worker_run_id", "provider"))
+            if ident not in seen:
+                local_dispatch.append(copy.deepcopy(item))
+                seen.add(ident)
+    fresh_workers = fresh.get("workers")
+    if isinstance(fresh_workers, dict):
+        local_workers = state.setdefault("workers", {})
+        for run_id, worker in fresh_workers.items():
+            if run_id not in local_workers and isinstance(worker, dict) and is_active_worker(worker):
+                local_workers[run_id] = copy.deepcopy(worker)
+
+
+def _active_lease_conflict(
+    state: dict[str, Any],
+    *,
+    task_id: str | None,
+    queue_event_id: str | None,
+    is_chair: bool,
+    exclude_run_id: str | None = None,
+) -> str | None:
+    for rid, worker in (state.get("workers") or {}).items():
+        if not isinstance(worker, dict) or not is_active_worker(worker):
+            continue
+        if exclude_run_id and (rid == exclude_run_id or worker.get("run_id") == exclude_run_id):
+            continue
+        if queue_event_id and worker.get("queue_event_id") == queue_event_id:
+            return "resource_admission:active_lease_exists"
+        if task_id and not is_chair and worker.get("task_id") == task_id:
+            worker_role = str(worker.get("role") or (worker.get("metadata") or {}).get("control_role") or "").lower()
+            if worker_role != "chair":
+                return "resource_admission:task_active_lease_exists"
+    return None
+
+
+def _pre_delivery_gate_error(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any],
+    request: DeliveryRequest,
+    agent: dict[str, Any],
+    *,
+    queue_event_id: str | None,
+    event_id_for_log: str | None,
+    parent_run_id: str | None,
+    delivery_mode_override: str | None,
+) -> str | None:
+    """Re-read runtime state outside slow I/O and verify pause, lease, capacity, disk."""
+    _refresh_dispatch_state(config, state)
+    request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
+    if delivery_mode_override != "file_inbox" and is_agent_dispatch_paused(
+        config, state, agent["id"], provider_report=provider_report
+    ):
+        return "resource_admission:provider_paused"
+    if _final_disk_guard_blocks_launch(config, state, source="worker_start"):
+        return "disk_guard:blocked"
+    is_chair = str(request_metadata.get("control_role") or "").lower() == "chair"
+    lease_conflict = _active_lease_conflict(
+        state,
+        task_id=request.task_id,
+        queue_event_id=queue_event_id,
+        is_chair=is_chair,
+        exclude_run_id=parent_run_id,
+    )
+    if lease_conflict is not None:
+        return lease_conflict
+    admission_state = state
+    if parent_run_id:
+        workers_map = state.get("workers")
+        if isinstance(workers_map, dict) and parent_run_id in workers_map:
+            admission_state = {
+                **state,
+                "workers": {
+                    rid: w for rid, w in workers_map.items() if rid != parent_run_id
+                },
+            }
+    admission = resource_admission_decision(config, admission_state, request_metadata, agent_id=agent["id"])
+    if not admission.allowed:
+        reason = f"resource_admission:{admission.reason}"
+        queue_record = queue_status(state, event_id_for_log) if event_id_for_log else {}
+        if queue_record.get("blocked_reason") != reason:
+            write_activity_log(
+                config,
+                {
+                    "type": "worker_dispatch_deferred",
+                    "task_id": request.task_id,
+                    "provider": request.provider,
+                    "target_agent": display_name_for(config, agent["id"]),
+                    "queue_event_id": event_id_for_log,
+                    "message": reason,
+                    "execution_count": admission.execution_count,
+                    "control_count": admission.control_count,
+                    "heavy_count": admission.heavy_count,
+                    "total_count": admission.total_count,
+                },
+            )
+        return reason
+    return None
+
+
 def start_worker_for_request(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -2643,41 +2820,19 @@ def start_worker_for_request(
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
                                      "dispatch_candidate_generation": task.get("candidate_generation") or ""})
-    if _final_disk_guard_blocks_launch(
-        config, state, source="worker_start"
-    ):
-        return False, "disk_guard:blocked", None
-    admission_state = state
-    if parent_run_id:
-        workers_map = state.get("workers")
-        if isinstance(workers_map, dict) and parent_run_id in workers_map:
-            admission_state = {
-                **state,
-                "workers": {
-                    rid: w for rid, w in workers_map.items() if rid != parent_run_id
-                },
-            }
-    admission = resource_admission_decision(config, admission_state, request_metadata, agent_id=agent["id"])
-    if not admission.allowed:
-        reason = f"resource_admission:{admission.reason}"
-        queue_record = queue_status(state, event_id_for_log) if event_id_for_log else {}
-        if queue_record.get("blocked_reason") != reason:
-            write_activity_log(
-                config,
-                {
-                    "type": "worker_dispatch_deferred",
-                    "task_id": request.task_id,
-                    "provider": request.provider,
-                    "target_agent": display_name_for(config, agent["id"]),
-                    "queue_event_id": event_id_for_log,
-                    "message": reason,
-                    "execution_count": admission.execution_count,
-                    "control_count": admission.control_count,
-                    "heavy_count": admission.heavy_count,
-                    "total_count": admission.total_count,
-                },
-            )
-        return False, reason, None
+    gate_error = _pre_delivery_gate_error(
+        config,
+        state,
+        provider_report,
+        request,
+        agent,
+        queue_event_id=queue_event_id,
+        event_id_for_log=event_id_for_log,
+        parent_run_id=parent_run_id,
+        delivery_mode_override=delivery_mode_override,
+    )
+    if gate_error is not None:
+        return False, gate_error, None
     if request.task_id:
         ensure_task_brief(config, task=(request.metadata or {}).get("task"), task_id=request.task_id)
     # OPS-GIT-WORKFLOW-006: refuse dispatch when a fragile-surface diff is
@@ -2857,10 +3012,19 @@ def start_worker_for_request(
             if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
                 return False, "dispatch_acceptance_review_changed", None
 
-    if _final_disk_guard_blocks_launch(
-        config, state, source="worker_start"
-    ):
-        return False, "disk_guard:blocked", None
+    gate_error = _pre_delivery_gate_error(
+        config,
+        state,
+        provider_report,
+        request,
+        agent,
+        queue_event_id=queue_event_id,
+        event_id_for_log=event_id_for_log,
+        parent_run_id=parent_run_id,
+        delivery_mode_override=delivery_mode_override,
+    )
+    if gate_error is not None:
+        return False, gate_error, None
 
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
@@ -2969,12 +3133,13 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             next_retry = parse_runtime_timestamp(record.get("next_retry_at"))
             if next_retry is not None and next_retry > datetime.now(timezone.utc):
                 continue
+        related_workers = [
+            worker
+            for worker in state.get("workers", {}).values()
+            if worker.get("queue_event_id") == event_id
+        ]
         active_worker = next(
-            (
-                worker
-                for worker in state.get("workers", {}).values()
-                if worker.get("queue_event_id") == event_id and worker.get("status") in active_statuses
-            ),
+            (worker for worker in related_workers if worker.get("status") in active_statuses),
             None,
         )
         if active_worker:
@@ -2985,10 +3150,11 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 record["processed_at"] = record.get("processed_at") or utc_now()
                 changed = True
             continue
+        deferred_rotation = is_deferred_rotation_queue_event(record, related_workers)
         skip_message = stale_dispatch_skip_message(config, event, task_map)
-        if not skip_message and repair_delivered(state, (event.get("metadata") or {}).get("task") or {}):
+        if not skip_message and not deferred_rotation and repair_delivered(state, (event.get("metadata") or {}).get("task") or {}):
             skip_message = "Owner already received this candidate repair."
-        if not skip_message and verification_delivered(state, event.get("task_id"), event.get("event_key")):
+        if not skip_message and not deferred_rotation and verification_delivered(state, event.get("task_id"), event.get("event_key")):
             skip_message = "Owner already received this candidate verification."
         if skip_message:
             record["status"] = "completed"
@@ -3034,15 +3200,66 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             changed = True
             continue
         request = build_request(config, event)
-        next_attempt = int(record.get("attempt_count", 0)) + 1
+        rotation_parent = None
+        if deferred_rotation:
+            pending_rotated = [
+                worker
+                for worker in related_workers
+                if str(worker.get("status") or "") == "rotated"
+                and not worker.get("rotation_redispatch_run_id")
+            ]
+            if pending_rotated:
+                rotation_parent = max(
+                    pending_rotated,
+                    key=lambda item: str(item.get("last_event_at") or ""),
+                )
+        next_attempt = max(
+            int(record.get("attempt_count", 0)),
+            int(rotation_parent.get("attempt_count", 0) or 0) if rotation_parent else 0,
+        ) + 1
+        start_kwargs: dict[str, Any] = {
+            "queue_event_id": event_id,
+            "attempt_count": next_attempt,
+            "event_id_for_log": event_id,
+        }
+        if rotation_parent is not None:
+            parent_meta = (
+                rotation_parent.get("metadata")
+                if isinstance(rotation_parent.get("metadata"), dict)
+                else {}
+            )
+            slot = str(parent_meta.get("rotation_slot") or "").strip().lower()
+            if slot not in {ROTATION_PRIMARY_SLOT, ROTATION_FALLBACK_SLOT}:
+                slot = ROTATION_PRIMARY_SLOT
+            other = (
+                ROTATION_FALLBACK_SLOT
+                if slot == ROTATION_PRIMARY_SLOT
+                else ROTATION_PRIMARY_SLOT
+            )
+            parent_agent_id = str(
+                rotation_parent.get("agent_id")
+                or rotation_parent.get("provider")
+                or request.agent_id
+            )
+            failure_summary = str(
+                rotation_parent.get("last_error_summary")
+                or rotation_parent.get("last_error")
+                or "model rotation deferred"
+            )
+            start_kwargs.update(
+                parent_run_id=rotation_parent.get("run_id"),
+                activity_type="antigravity_rotation_redispatch",
+                activity_message=(
+                    f"Antigravity {parent_agent_id} exhausted its {slot} model ({failure_summary}); "
+                    f"re-dispatched on the same lane to switch to {other}."
+                ),
+            )
         ok, outcome, _ = start_worker_for_request(
             config,
             state,
             provider_report,
             request,
-            queue_event_id=event_id,
-            attempt_count=next_attempt,
-            event_id_for_log=event_id,
+            **start_kwargs,
         )
         if not ok:
             outcome_text = str(outcome or "")
@@ -3083,7 +3300,8 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             receipt = receipts.get(event["task_id"], {})
             if receipt.get("generation") != generation:
                 receipt = receipts[event["task_id"]] = {"generation": generation, "keys": []}
-            receipt["keys"].append(event["event_key"])
+            if event["event_key"] not in receipt["keys"]:
+                receipt["keys"].append(event["event_key"])
         now = utc_now()
         for prev_worker in state.get("workers", {}).values():
             if (
@@ -3552,6 +3770,7 @@ def maybe_rotate_antigravity_lane(
     reason: str,
     *,
     authorized: bool,
+    allow_launch: bool = True,
 ) -> bool:
     """Handle a quota/capacity failure on a rotation-enabled Antigravity lane by
     cooling the model the worker just used and re-dispatching on the SAME lane so
@@ -3633,7 +3852,14 @@ def maybe_rotate_antigravity_lane(
             quiet=SUPERVISOR_LOG_QUIET,
         )
         # Finalization classifies the original message and adds its own label.
-        finalize_terminal_worker_outcome(config, state, worker, reason)
+        finalize_terminal_worker_outcome(
+            config,
+            state,
+            worker,
+            reason,
+            provider_report=provider_report,
+            allow_reassign=allow_launch,
+        )
         return True
 
     # The other pool is warm: retire this worker cleanly (no lane pause, no
@@ -3646,6 +3872,20 @@ def maybe_rotate_antigravity_lane(
     worker["last_evidence_ref"] = evidence_ref
     worker["status"] = "rotated"
     worker["last_event_at"] = utc_now()
+    if not allow_launch:
+        queue_event_id = worker.get("queue_event_id")
+        queue_events = (state.get("queue") or {}).get("events")
+        if queue_event_id and isinstance(queue_events, dict) and queue_event_id in queue_events:
+            record = queue_events[queue_event_id]
+            record["status"] = "queued"
+            record.pop("processed_at", None)
+            record.pop("error", None)
+            record.pop("blocked_reason", None)
+            record.pop("next_retry_at", None)
+        else:
+            worker["status"] = "retry_backoff"
+            worker["next_retry_at"] = utc_now()
+        return True
     ok, outcome, _ = start_worker_for_request(
         config,
         state,
@@ -3688,6 +3928,28 @@ def maybe_rotate_antigravity_lane(
             record["blocked_reason"] = outcome_text
         console_log(
             f"antigravity rotation: {agent_id} {slot}->{other} deferred by disk guard",
+            quiet=SUPERVISOR_LOG_QUIET,
+        )
+        return True
+    if outcome_text.startswith(("resource_admission:", "reviewer_workspace_unavailable:")):
+        queue_event_id = worker.get("queue_event_id")
+        delay = max(1, int((config.get("supervisor") or {}).get("dispatch_defer_retry_seconds", 15)))
+        next_retry_at = (
+            datetime.now(timezone.utc) + timedelta(seconds=delay)
+        ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        if queue_event_id:
+            record = queue_status(state, queue_event_id)
+            record.pop("processed_at", None)
+            record["status"] = "waiting_capacity"
+            record["error"] = outcome_text
+            record["blocked_reason"] = outcome_text
+            record["next_retry_at"] = next_retry_at
+        else:
+            worker["status"] = "retry_backoff"
+            worker["next_retry_at"] = next_retry_at
+            worker["last_error"] = outcome_text
+        console_log(
+            f"antigravity rotation: {agent_id} {slot}->{other} deferred ({outcome_text})",
             quiet=SUPERVISOR_LOG_QUIET,
         )
         return True
@@ -5058,6 +5320,7 @@ def maybe_trigger_retry_or_fallback(
     reason: str,
     *,
     allow_provider_pause: bool = True,
+    allow_launch: bool = True,
 ) -> tuple[bool, bool]:
     retry = worker_retry_settings(config, worker.get("provider"))
     failure = classify_worker_failure(config, worker, reason)
@@ -5072,14 +5335,19 @@ def maybe_trigger_retry_or_fallback(
     request = request_for_worker(config, worker)
     if request is None:
         return False, False
-    reassigned_to = maybe_reassign_task_after_worker_failure(config, worker, reason, state=state)
-    if reassigned_to:
-        worker["status"] = "reassigned"
-        worker["reassigned_to"] = reassigned_to
-        worker["last_error"] = reason
-        worker["last_event_at"] = utc_now()
-        finalize_queue_event_record(config, state, worker, "completed")
-        return True, True
+    if allow_launch:
+        reassigned_to = maybe_reassign_task_after_worker_failure(
+            config, worker, reason, state=state, provider_report=provider_report
+        )
+        if reassigned_to:
+            worker["status"] = "reassigned"
+            worker["reassigned_to"] = reassigned_to
+            worker["last_error"] = reason
+            worker["last_event_at"] = utc_now()
+            finalize_queue_event_record(config, state, worker, "completed")
+            return True, True
+    elif _should_defer_worker_reassignment(config, worker, terminal=False):
+        worker["deferred_reassignment"] = {"reason": reason, "terminal": False}
     if retry_count < max_attempts:
         schedule_worker_retry(config, worker, failure_summary)
         if failure.get("kind") == "capacity":
@@ -5145,6 +5413,16 @@ def maybe_trigger_retry_or_fallback(
             worker["last_event_at"] = utc_now()
             return True, True
         if not worker.get("fallback_run_id"):
+            if not allow_launch:
+                worker["status"] = "retry_backoff"
+                worker["deferred_delivery_mode"] = "file_inbox"
+                worker["deferred_failure_kind"] = failure_kind
+                worker["deferred_failure_summary"] = failure_summary
+                worker["deferred_evidence_ref"] = evidence_ref
+                worker["deferred_fallback_reason"] = reason
+                worker["next_retry_at"] = utc_now()
+                worker["last_event_at"] = utc_now()
+                return True, True
             ok, outcome, _ = start_worker_for_request(
                 config,
                 state,
@@ -5229,6 +5507,85 @@ def undelivered_declared_outputs(worker: dict[str, Any]) -> list[str]:
     return missing_declared_outputs((worker.get("request_snapshot") or {}).get("target_files"))
 
 
+def _should_defer_worker_reassignment(
+    config: dict[str, Any],
+    worker: dict[str, Any],
+    *,
+    terminal: bool,
+) -> bool:
+    settings = worker_reassignment_settings(config)
+    if not settings.get("enabled", True):
+        return False
+    if chair_review_settings(config).get("enabled", True):
+        return False
+    attempt_number = int(worker.get("retry_count", 0)) + 1
+    if not terminal and attempt_number < int(settings.get("after_attempts", 2)):
+        return False
+    if terminal and not settings.get("reassign_on_terminal_failure", True):
+        return False
+    return bool(str(worker.get("task_id") or "").strip())
+
+
+def process_deferred_reassignments(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    provider_report: dict[str, Any] | None = None,
+) -> bool:
+    """Resolve reassignments deferred before the first commit using fresh provider health."""
+    workers = state.get("workers") or {}
+    pending_workers = [
+        worker for worker in list(workers.values())
+        if isinstance(worker, dict) and isinstance(worker.get("deferred_reassignment"), dict)
+    ]
+    if not pending_workers:
+        return False
+    report = load_provider_report(config) if provider_report is None else provider_report
+    changed = False
+    for worker in pending_workers:
+        pending = worker.pop("deferred_reassignment", None)
+        if not isinstance(pending, dict):
+            continue
+        reason = str(pending.get("reason") or worker.get("last_error") or "")
+        terminal = bool(pending.get("terminal"))
+        reassigned_to = maybe_reassign_task_after_worker_failure(
+            config,
+            worker,
+            reason,
+            terminal=terminal,
+            state=state,
+            provider_report=report,
+        )
+        if reassigned_to:
+            worker["status"] = "reassigned"
+            worker["reassigned_to"] = reassigned_to
+            worker["last_error"] = reason
+            worker["last_event_at"] = utc_now()
+            _clear_deferred_worker_fields(worker)
+            finalize_queue_event_record(config, state, worker, "completed")
+            changed = True
+        elif terminal and pending.get("defer_terminal_log"):
+            failure_summary = str(worker.get("last_error_summary") or worker.get("last_error") or reason)
+            evidence_ref = str(worker.get("last_evidence_ref") or "")
+            message = f"{failure_summary} (raw_ref: {evidence_ref})" if evidence_ref else failure_summary
+            write_activity_log(
+                config,
+                {
+                    "type": "worker_failed",
+                    "provider": worker.get("provider"),
+                    "task_id": worker.get("task_id"),
+                    "message": message,
+                    "worker_run_id": worker["run_id"],
+                    "pr_url": worker.get("pr_url"),
+                    "session_url": worker.get("session_url"),
+                },
+            )
+            finalize_queue_event_record(config, state, worker, "failed", message)
+            changed = True
+        else:
+            changed = True
+    return changed
+
+
 def finalize_terminal_worker_outcome(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -5236,6 +5593,8 @@ def finalize_terminal_worker_outcome(
     reason: str,
     *,
     allow_provider_pause: bool = False,
+    provider_report: dict[str, Any] | None = None,
+    allow_reassign: bool = True,
 ) -> bool:
     reason = resolve_terminal_worker_reason(worker, reason)
     if allow_provider_pause:
@@ -5252,17 +5611,39 @@ def finalize_terminal_worker_outcome(
     worker["last_error_kind"] = failure_kind
     worker["last_error_summary"] = failure_summary
     worker["last_evidence_ref"] = evidence_ref
-    reassigned_to = maybe_reassign_task_after_worker_failure(
-        config,
-        worker,
-        reason,
-        terminal=True,
-        state=state,
-    )
-    if reassigned_to:
-        worker["status"] = "reassigned"
-        worker["reassigned_to"] = reassigned_to
+    if allow_reassign:
+        reassign_kwargs: dict[str, Any] = {"terminal": True, "state": state}
+        if provider_report:
+            reassign_kwargs["provider_report"] = provider_report
+        reassigned_to = maybe_reassign_task_after_worker_failure(
+            config,
+            worker,
+            reason,
+            **reassign_kwargs,
+        )
+        if reassigned_to:
+            worker["status"] = "reassigned"
+            worker["reassigned_to"] = reassigned_to
+            worker["last_event_at"] = utc_now()
+            upsert_worker_dispatch_pause(
+                state,
+                worker,
+                failure_kind=failure_kind,
+                summary=failure_summary,
+                raw_ref=evidence_ref,
+            )
+            finalize_queue_event_record(config, state, worker, "completed")
+            return True
+    elif chair_review_settings(config).get("enabled", True):
+        register_worker_failure_streak(config, state, worker, reason, terminal=True)
+    elif _should_defer_worker_reassignment(config, worker, terminal=True):
+        worker["status"] = "failed"
         worker["last_event_at"] = utc_now()
+        worker["deferred_reassignment"] = {
+            "reason": reason,
+            "terminal": True,
+            "defer_terminal_log": True,
+        }
         upsert_worker_dispatch_pause(
             state,
             worker,
@@ -5270,8 +5651,7 @@ def finalize_terminal_worker_outcome(
             summary=failure_summary,
             raw_ref=evidence_ref,
         )
-        finalize_queue_event_record(config, state, worker, "completed")
-        return True
+        return False
 
     worker["status"] = "failed"
     worker["last_event_at"] = utc_now()
@@ -5837,6 +6217,7 @@ def handle_worker_failure_signal(
     *,
     current_mode: str,
     live: bool,
+    allow_launch: bool = True,
 ) -> tuple[bool, bool]:
     """Apply a detected provider failure and report (handled, changed)."""
     failure_reason = failure_signal.reason
@@ -5859,6 +6240,7 @@ def handle_worker_failure_signal(
         failure,
         failure_reason,
         authorized=failure_signal.provider_pause_authorized,
+        allow_launch=allow_launch,
     ):
         return True, True
 
@@ -5899,7 +6281,14 @@ def handle_worker_failure_signal(
                 kind="capacity",
                 reset_seconds=reset_seconds,
             )
-        finalize_terminal_worker_outcome(config, state, worker, failure_reason)
+        finalize_terminal_worker_outcome(
+            config,
+            state,
+            worker,
+            failure_reason,
+            provider_report=provider_report,
+            allow_reassign=allow_launch,
+        )
         return True, True
 
     if is_transient_worker_failure(config, worker, failure_reason):
@@ -5910,6 +6299,7 @@ def handle_worker_failure_signal(
             worker,
             failure_reason,
             allow_provider_pause=authorized,
+            allow_launch=allow_launch,
         )
         if handled:
             return True, changed
@@ -5921,23 +6311,31 @@ def handle_worker_failure_signal(
         if reset_seconds > 0:
             pause_provider(state, agent_id, failure_reason, kind="capacity", reset_seconds=reset_seconds)
 
-    reassigned_to = maybe_reassign_task_after_worker_failure(
+    if allow_launch and provider_report is not None:
+        reassigned_to = maybe_reassign_task_after_worker_failure(
+            config,
+            worker,
+            failure_reason,
+            terminal=True,
+            state=state,
+            provider_report=provider_report,
+        )
+        if reassigned_to:
+            worker["status"] = "reassigned"
+            worker["reassigned_to"] = reassigned_to
+            worker["last_error"] = failure_reason
+            worker["last_event_at"] = utc_now()
+            finalize_queue_event_record(config, state, worker, "completed")
+            return True, True
+
+    finalize_terminal_worker_outcome(
         config,
+        state,
         worker,
         failure_reason,
-        terminal=True,
-        state=state,
         provider_report=provider_report,
+        allow_reassign=allow_launch and provider_report is not None,
     )
-    if reassigned_to:
-        worker["status"] = "reassigned"
-        worker["reassigned_to"] = reassigned_to
-        worker["last_error"] = failure_reason
-        worker["last_event_at"] = utc_now()
-        finalize_queue_event_record(config, state, worker, "completed")
-        return True, True
-
-    finalize_terminal_worker_outcome(config, state, worker, failure_reason)
     return True, True
 
 
@@ -5950,6 +6348,8 @@ def finalize_exited_worker(
     task_status: str,
     expected_completion_statuses: set[str],
     now: datetime,
+    provider_report: dict[str, Any] | None = None,
+    allow_reassign: bool = True,
 ) -> bool:
     """Consume the outcome of a dead worker that has no provider failure."""
     if is_terminal_worker(worker) or worker.get("status") == "manual_pending":
@@ -5984,6 +6384,8 @@ def finalize_exited_worker(
                 worker,
                 "Worker exited without producing its declared output: "
                 + ", ".join(undelivered[:3]),
+                provider_report=provider_report,
+                allow_reassign=allow_reassign,
             )
             return True
         worker["status"] = "completed"
@@ -6083,6 +6485,8 @@ def finalize_exited_worker(
                 worker,
                 PREMATURE_EXIT_REASON,
                 allow_provider_pause=True,
+                provider_report=provider_report,
+                allow_reassign=allow_reassign,
             )
 
     if worker.get("status") == "completed":
@@ -6099,6 +6503,7 @@ def handle_worker_approval_state(
     pending: list[dict[str, Any]],
     resolved: list[dict[str, Any]],
     alive: bool,
+    allow_launch: bool = True,
 ) -> tuple[bool, bool]:
     """Advance approval state and report (stop_processing, changed)."""
     if pending:
@@ -6166,6 +6571,10 @@ def handle_worker_approval_state(
         latest = resolved[-1]
         if latest.get("approval_id") != worker.get("last_approval_id"):
             if latest.get("decision") == "allow" and not alive and worker_supports_approval_resume(worker):
+                if not allow_launch:
+                    changed = worker.get("status") != "suspended_approval"
+                    worker["status"] = "suspended_approval"
+                    return True, changed
                 # Re-validate approval and task state before consuming the approval
                 # or spawning a replacement process.
                 if latest.get("revoked"):
@@ -6187,14 +6596,24 @@ def handle_worker_approval_state(
                 # occupy it, so do not consume this approval until a resumed
                 # process can be admitted. Its exact approval/task binding stays
                 # intact while it waits; this does not authorize another action.
+                _refresh_dispatch_state(config, state)
                 admission_state = {
                     **state,
                     "workers": {run_id: item for run_id, item in state.get("workers", {}).items()
                                 if run_id != worker.get("run_id")},
                 }
                 snapshot = worker.get("request_snapshot") or {}
+                metadata = snapshot.get("metadata") or worker.get("metadata")
+                is_chair = str((metadata or {}).get("control_role") or "").lower() == "chair"
+                lease_conflict = _active_lease_conflict(
+                    state,
+                    task_id=worker.get("task_id"),
+                    queue_event_id=worker.get("queue_event_id"),
+                    is_chair=is_chair,
+                    exclude_run_id=worker.get("run_id"),
+                )
                 admission = resource_admission_decision(
-                    config, admission_state, snapshot.get("metadata") or worker.get("metadata"),
+                    config, admission_state, metadata,
                     agent_id=worker.get("agent_id") or worker.get("provider"),
                 )
                 lane_paused = is_agent_dispatch_paused(
@@ -6202,7 +6621,7 @@ def handle_worker_approval_state(
                     provider_report=provider_report or {"providers": {}},
                 )
                 disk_blocked = _final_disk_guard_blocks_launch(config, state, source="approval_resume")
-                if not admission.allowed or lane_paused or disk_blocked:
+                if lease_conflict is not None or not admission.allowed or lane_paused or disk_blocked:
                     changed = worker.get("status") != "suspended_approval" or disk_blocked
                     worker["status"] = "suspended_approval"
                     return True, changed
@@ -6343,6 +6762,8 @@ def poll_workers(
     config: dict[str, Any],
     state: dict[str, Any],
     provider_report: dict[str, Any] | None = None,
+    *,
+    allow_launch: bool = True,
 ) -> bool:
     changed = False
     approval_state = load_approval_state(config)
@@ -6363,8 +6784,11 @@ def poll_workers(
 
     stall_after = float(config.get("supervisor", {}).get("stall_after_seconds", 300))
     now = datetime.now(timezone.utc)
-    provider_report = load_provider_report(config) if provider_report is None else provider_report
-    changed = retry_due_workers(config, state, provider_report, now) or changed
+    if provider_report is None and allow_launch:
+        provider_report = load_provider_report(config)
+    if allow_launch:
+        changed = process_deferred_reassignments(config, state, provider_report) or changed
+        changed = retry_due_workers(config, state, provider_report, now) or changed
     workers = state.setdefault("workers", {})
     worker_cpu_ticks = worker_process_tree_cpu_ticks(
         [int(worker["pid"]) for worker in workers.values() if str(worker.get("pid") or "").isdigit()]
@@ -6515,7 +6939,8 @@ def poll_workers(
         )
         _fallback_reap_seen = int(_fallback_reap_counts.get(_fallback_reap_key, 0)) if _fallback_reap_key else 0
         _fallback_reap_eligible = (
-            not alive
+            allow_launch
+            and not alive
             and worker.get("queue_event_id")
             and worker.get("status") == "manual_pending"
             and worker.get("mode") == "file_inbox"
@@ -6577,6 +7002,7 @@ def poll_workers(
             pending=pending,
             resolved=resolved,
             alive=alive,
+            allow_launch=allow_launch,
         )
         changed = approval_changed or changed
         if stop_processing:
@@ -6593,6 +7019,7 @@ def poll_workers(
                     live_failure_signal,
                     current_mode=current_mode,
                     live=True,
+                    allow_launch=allow_launch,
                 )
                 changed = failure_changed or changed
                 if handled:
@@ -6623,7 +7050,14 @@ def poll_workers(
                 if worker.get("status") == "stalled" and stalled_for_seconds >= stall_after * 2:
                     terminate_worker_pid(worker.get("pid"))
                     reason = f"Worker remained stalled for {int(stalled_for_seconds)} seconds and was terminated for redispatch."
-                    finalize_terminal_worker_outcome(config, state, worker, reason)
+                    finalize_terminal_worker_outcome(
+                        config,
+                        state,
+                        worker,
+                        reason,
+                        provider_report=provider_report,
+                        allow_reassign=allow_launch,
+                    )
                     console_log(
                         f"worker terminated after extended stall: task={worker.get('task_id')} provider={worker.get('provider')} run={worker.get('run_id')}",
                         quiet=SUPERVISOR_LOG_QUIET,
@@ -6658,6 +7092,7 @@ def poll_workers(
                 failure_signal,
                 current_mode=current_mode,
                 live=False,
+                allow_launch=allow_launch,
             )
             changed = failure_changed or changed
             if handled:
@@ -6671,6 +7106,8 @@ def poll_workers(
             task_status=task_status,
             expected_completion_statuses=expected_completion_statuses,
             now=now,
+            provider_report=provider_report,
+            allow_reassign=allow_launch,
         ) or changed
     return changed
 
@@ -10650,6 +11087,39 @@ def break_full_deadlock(
         "paused": paused,
     })
     return True
+def _run_scan_without_save(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    replay: bool = False,
+) -> bool:
+    if run_scan is _real_run_scan:
+        return _real_run_scan(config, state, replay=replay, persist=False)
+    return run_scan(config, state, replay=replay)
+
+
+def _sync_github_bus_for_tick(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    before_sync: Callable[[], None] | None = None,
+) -> Any:
+    if sync_github_bus is _real_sync_github_bus:
+        return sync_github_bus_result(config, state, before_sync=before_sync)
+    if before_sync is not None:
+        before_sync()
+    return sync_github_bus(config, state)
+
+
+_sync_github_bus_for_tick._accepts_before_sync = True  # type: ignore[attr-defined]
+
+
+def _github_sync_skip_reason_for_tick(config: dict[str, Any]) -> str | None:
+    if sync_github_bus is not _real_sync_github_bus:
+        return None
+    return github_sync_skip_reason(config)
+
+
 def supervisor_tick_ports() -> SupervisorTickPorts:
     return SupervisorTickPorts(
         utc_now=utc_now,
@@ -10671,7 +11141,7 @@ def supervisor_tick_ports() -> SupervisorTickPorts:
         maintain_disk_guard=maintain_disk_guard,
         expire_provider_pauses=expire_provider_pauses,
         prune_stale_approvals=prune_stale_approvals,
-        run_scan=run_scan,
+        run_scan=_run_scan_without_save,
         poll_workers=poll_workers,
         cleanup_inactive_worker_worktrees=cleanup_inactive_worker_worktrees,
         reconcile_queue_records=reconcile_queue_records,
@@ -10685,10 +11155,13 @@ def supervisor_tick_ports() -> SupervisorTickPorts:
         break_full_deadlock=break_full_deadlock,
         dispatch_ready_tasks=dispatch_ready_tasks,
         process_queue=process_queue,
-        sync_github_bus=sync_github_bus,
+        sync_github_bus=_sync_github_bus_for_tick,
         trim_worker_history=trim_worker_history,
         trim_seen_events=trim_seen_events,
         log_runtime_summary=log_runtime_summary,
+        runtime_state_lock=runtime_state_lock,
+        github_sync_skip_reason=_github_sync_skip_reason_for_tick,
+        process_deferred_reassignments=process_deferred_reassignments,
     )
 
 

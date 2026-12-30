@@ -7,7 +7,7 @@ from connectors import fixtures
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.types import Succeeded, Unknown
 from services.authorization.errors import AuthorizationError
-from services.authorization.repository import InMemoryAuthorizationRepository
+from tests.full_v1.authorization.memory import InMemoryAuthorizationRepository
 from services.authorization.service import AuthorizationService
 
 

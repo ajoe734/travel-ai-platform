@@ -2,10 +2,13 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import textwrap
 
 import pytest
+
+from scripts import ci_select_tests as ci
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,8 +37,6 @@ def test_repository_validation_keeps_fast_and_full_paths_distinct():
     assert "'pr-fast'" in validation and "'validate-fast'" in validation
     assert "git diff --check HEAD^1 HEAD" in validation
     assert "python3 -m py_compile --" in validation
-    assert "python3 scripts/ci_select_tests.py --base HEAD^1 --parallel-selected --run -v" in validation
-    assert "python3 -m pytest tests --ignore=tests/db -v" in validation
     assert "db-migration-lifecycle:\n    if: *full" in validation
     assert "db-repository-tests:\n    if: *full" in validation
     assert "workbench-browser:\n    if: &full" in browser
@@ -45,6 +46,52 @@ def test_repository_validation_keeps_fast_and_full_paths_distinct():
         assert "if: &full github.event_name == 'push' || (github.event.action == 'labeled' && github.event.label.name == 'ci-full')" in source
         assert "github.event.label.name == 'ci-full' && 'pr-full' || 'pr-label-only'" in source
         assert "format('run-{0}', github.run_id)" in source
+
+
+def test_inventory_gate_then_exactly_one_regression_path():
+    validate = workflow(VALIDATION).split("  validate:\n")[1].split("\n  db-migration-lifecycle:")[0]
+    gate = "python3 scripts/full_v1_inventory.py"
+    fast = "python3 scripts/ci_select_tests.py --base HEAD^1 --parallel-selected --run -v"
+    node = "node tests/workbench_frontend_test.cjs"
+    commands = [line.strip().removeprefix("run: ") for line in validate.splitlines()
+                if not line.lstrip().startswith("#")]
+    assert [cmd for cmd in commands if cmd in (gate, fast, node, "make test")] == [gate, fast, node, "make test"]
+    assert not any("tests/full_v1/inventory" in cmd or "-m pytest" in cmd for cmd in commands)
+    assert f"      - name: Full V1 OSS inventory gate\n        run: {gate}\n" in validate
+    assert validate.split("      - name: Select affected tests from the PR merge base\n")[1].strip() == (
+        "if: github.event_name == 'pull_request' && github.event.action != 'labeled'\n"
+        f"        run: |\n          {fast}\n          {node}\n"
+        "      - name: Full unit regression\n"
+        "        if: &full github.event_name == 'push' || (github.event.action == 'labeled' && github.event.label.name == 'ci-full')\n"
+        "        run: make test")
+    plan = subprocess.check_output(["make", "--no-print-directory", "--dry-run", "test"], cwd=ROOT, text=True)
+    assert [shlex.split(line) for line in plan.splitlines()] == [
+        ["python3", "-m", "pytest", *ci.FULL_ARGS, "-v", "-p", "scripts.ci_select_tests"],
+        shlex.split(node),
+    ]
+
+
+def test_browser_paths_cover_api_fixture_and_locked_install():
+    browser = workflow(BROWSER)
+    push, pr = browser.split("  pull_request:\n", 1)
+    paths = [line.removeprefix("      - ") for line in push.split("    paths: &paths\n")[1].splitlines()
+             if line.startswith("      - ")]
+    assert pr.startswith("    types: [labeled]\n    paths: *paths\n")
+    # 整個目錄涵蓋新輔助模組，不再另外維護逐檔清單。
+    for directory in ("tests/db/", "tests/full_v1/"):
+        assert [path for path in paths if path.startswith(directory)] == [directory + "**"]
+    assert {"scripts/full_v1_recovery.py", "scripts/ragflow_holdout.py"} <= set(paths)
+    lock = "docs/architecture/oss-inventory/environment.lock"
+    assert lock in paths
+
+    api = browser.split("  workbench-api-browser:\n")[1]
+    assert "working-directory: tests/full_v1_browser" in api
+    step = api.split("      - name: Install database dependencies\n")[1].split("      - name:")[0]
+    commands = [line.strip() for line in step.splitlines()]
+    pip = '"$RUNNER_TEMP/venv/bin/pip"'
+    install = commands.index(f"{pip} install -r ../../db/requirements.txt -c ../../{lock}")
+    check = commands.index(f"{pip} check")
+    assert install < check < commands.index('echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"')
 
 
 def test_labeled_full_rerun_never_cancels_the_same_head():

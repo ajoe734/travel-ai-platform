@@ -3,9 +3,10 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg.types.json import Jsonb
 
 from connectors.idempotency import request_hash
-from db.repository import db, execution_repository
+from db.repository import db, execution_repository, work_repository
 from services.fulfillment.errors import TaskLeaseContendedError, WorkPhaseMismatchError
 from tests.db.test_fulfillment_workflow import _accept_and_approve, connector, fulfillment
 
@@ -230,3 +231,46 @@ def test_uncertain_dispatch_is_not_retried(fulfillment, conn, tenant_a, booked, 
             (tenant_a, task["id"]),
         ).fetchall() == [("OPEN",)]
     notifier.assert_called_once_with()
+
+
+def test_missing_task_keeps_history_for_reconciliation(fulfillment, conn, tenant_a, booked, monkeypatch):
+    work, order = booked
+    notifier = Mock(return_value=True)
+
+    def send():
+        with db.tenant_transaction(conn, tenant_a):
+            return fulfillment.send_notification(
+                conn, tenant_id=tenant_a, work_id=work, order_id=order, channel="SMS", now=NOW, notifier=notifier)
+
+    sent = send()
+    with monkeypatch.context() as patch:
+        patch.setattr(execution_repository, "get_execution_task", Mock(return_value=None))
+        with pytest.raises(TaskLeaseContendedError, match="requires reconciliation"):
+            send()
+    with db.tenant_transaction(conn, tenant_a):
+        assert counts(conn, tenant_a) == (1, 1)
+    assert send()["id"] == sent["id"]
+    notifier.assert_called_once_with()
+
+
+@pytest.mark.parametrize("conditions", [
+    [], [{"condition_id": "other", "satisfied": True}],
+    [{"condition_id": "booking_confirmed", "satisfied": False}, {"condition_id": "other", "satisfied": True}],
+])
+def test_supplier_success_without_proved_conditions_stays_verifying(
+        fulfillment, connector, conn, tenant_a, case_factory, conditions):
+    accepted, approved = _accept_and_approve(fulfillment, conn, tenant_a, case_factory(tenant_a))
+    scope = dict(tenant_id=tenant_a, work_id=accepted["work"]["id"])
+    args = dict(tenant_id=tenant_a, task_id=approved["task"]["id"], holder="worker", now="2026-12-01T00:10:00+00:00")
+    with db.tenant_transaction(conn, tenant_a):
+        conn.execute("UPDATE work SET completion_conditions=%s WHERE tenant_id=%s AND id=%s",
+                     (Jsonb(conditions), tenant_a, scope["work_id"]))
+    result = fulfillment.dispatch_booking(conn, **args)
+    assert result["outcome"] == "SUCCEEDED" and result["task"]["status"] == "DONE"
+    assert fulfillment.reconcile_booking(conn, **args)["outcome"] == "ALREADY_TERMINAL_NO_OP"
+    with db.tenant_transaction(conn, tenant_a):
+        work = work_repository.get_work(conn, **scope)
+        assert work["status"] == "VERIFYING" and work["completion_record"] is None
+        assert len(work_repository.list_completion_evidence(conn, **scope)) == 1
+        assert conn.execute("SELECT supplier_booking_status FROM order_record WHERE tenant_id=%s AND id=%s",
+                            (tenant_a, accepted["order"]["id"])).fetchone() == ("CONFIRMED",)

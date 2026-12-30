@@ -136,6 +136,7 @@ function makeDecisionEnvelope({
       work_id: workId,
       status: workStatus,
       work_type: 'SERVICE_REVISION',
+      waiting_decision: { decision_ref: { tenant_id: tenantId, id: decisionId } },
       revision: workRevision,
     },
     decision: {
@@ -147,10 +148,13 @@ function makeDecisionEnvelope({
       status: 'PENDING',
       options: clone(options),
       display_payload: {
+        work_id: { tenant_id: tenantId, id: workId },
         customer_impact: customerImpact,
         content,
         channels: ['WEB', 'PARTNER'],
-        currency: 'TWD',
+        price: { amount_minor_units: '18600', currency: 'TWD', currency_scale_ref: 'twd-v1' },
+        asset_waived: true,
+        rights_confirmed: false,
       },
       payload_hash: payloadHash,
       canonicalization_version: 'canonical-json-v1',
@@ -204,6 +208,7 @@ function createTransport({
         id: workId,
         status: currentWorkStatus,
         work_type: 'SERVICE_REVISION',
+        waiting_input: currentWorkStatus === 'WAITING_INPUT' ? { missing_fields: [] } : null,
         revision: currentWorkRevision,
         completion_record: null,
       });
@@ -478,12 +483,12 @@ test('無效選項、選項描述冒充識別碼、以及不完整或跨租戶�
       envelope: makeDecisionEnvelope({ content: '' }),
     },
     {
-      label: '跨租戶 decision.tenant_id（應觸發 INVALID_DECISION）',
-      envelope: makeDecisionEnvelope({ tenantId: TENANT_B }),
+      label: '跨租戶 decision.tenant_id', error: 'INVALID_DECISION',
+      envelope: { ...makeDecisionEnvelope(), decision: makeDecisionEnvelope({ tenantId: TENANT_B }).decision },
     },
     {
-      label: '不匹配的 decision.work_id.id（應觸發 INVALID_DECISION）',
-      envelope: makeDecisionEnvelope({ workId: 'work-other-999' }),
+      label: '不匹配的 decision.work_id.id', error: 'INVALID_DECISION',
+      envelope: { ...makeDecisionEnvelope(), decision: makeDecisionEnvelope({ workId: 'work-other-999' }).decision },
     },
   ];
 
@@ -494,13 +499,9 @@ test('無效選項、選項描述冒充識別碼、以及不完整或跨租戶�
     });
     const badUi = new Interaction();
     await openWorkAndRequestDecision(badUi, badTransport);
-    // 觀察到的共用層既有行為（未改動寫入範圍外的 clients/full_v1/interaction.mjs）：
-    // interaction.mjs 第 233 行在 check(..., 'INVALID_DECISION') 與 decisionInfo(...) 驗證前就執行
-    // ++this.#serial，導致驗證拋錯時 catch 第 253 行因 current !== this.#serial 提早 return，
-    // 未呼叫 #fail(error)，使畫面停留在 phase='SUBMITTING'、error=undefined 且 pending.unknown=true。
-    // 目前仍為 fail-closed（actions=[]，嘗試送出拋 STALE_FORM，零 HTTP 提交），已列入獨審與後續追蹤。
-    assert.equal(badUi.state.phase, 'SUBMITTING', `${item.label} 目前停在 fail-closed 的 SUBMITTING`);
-    assert.equal(badUi.state.error, undefined, `${item.label} 受第 233/253 行提早 return 影響未填入 error`);
+    // FV1-UI-WORKSPACE 在驗完決定後才遞增版本。異常回應應保留原因、可查核且不能提交。
+    assert.equal(badUi.state.phase, 'CHECK_ORIGINAL', item.label);
+    assert.equal(badUi.state.error.code, item.error ?? 'INCOMPLETE_DECISION', item.label);
     assert.deepEqual(badUi.state.actions, [], `${item.label} 不得開放 submit`);
     await assert.rejects(
       badUi.submit(badUi.state.token, 'submit', { selected_option_id: ORDER_A[0].option_id }),
@@ -589,12 +590,17 @@ test('已過期決策反例：預先過期、時間推進後過期、以及伺�
     onRequestDecision: () => makeDecisionEnvelope({ expiresAt: '2020-01-01T00:00:00Z' }),
   });
   const uiA = new Interaction();
-  const { decisionToken: tokenA } = await openWorkAndRequestDecision(uiA, expiredTransport, {
+  await assert.rejects(openWorkAndRequestDecision(uiA, expiredTransport, {
     expiresAt: '2020-01-01T00:00:00Z',
-  });
+  }), { code: 'EXPIRED_DECISION' });
+  assert.equal(expiredTransport.requestDecisionRequests.length, 0);
+  // 即使請求的期限有效，若回來的決定已過期且與請求不符，也不得交付給商家操作。
+  const { decisionToken: tokenA } = await openWorkAndRequestDecision(uiA, expiredTransport);
+  assert.equal(uiA.state.phase, 'CHECK_ORIGINAL');
+  assert.equal(uiA.state.error.code, 'INVALID_DECISION');
   await assert.rejects(
     uiA.submit(tokenA, 'submit', { selected_option_id: ORDER_A[2].option_id }),
-    { code: 'EXPIRED_DECISION' },
+    { code: 'STALE_FORM' },
   );
   assert.equal(expiredTransport.submitRequests.length, 0);
   assert.equal(expiredTransport.validSubmissions, 0);

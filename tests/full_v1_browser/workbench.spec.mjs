@@ -56,7 +56,7 @@ async function redraw(page, action) {
 }
 
 // 只按 Tab 或 Shift+Tab 走到指定元件。途中每一站都要有可見的焦點樣式設定。
-async function tabTo(page, id) {
+async function tabTo(page, id, lens) {
   await expect(page.locator(`#${id}`)).toBeVisible();
   const back = await page.evaluate(target => {
     const from = document.activeElement;
@@ -64,6 +64,16 @@ async function tabTo(page, id) {
   }, id);
   for (let i = 0; i < 40 && await active(page) !== id; i++) {
     await page.keyboard.press(back ? 'Shift+Tab' : 'Tab');
+    // 原生日期欄的各分段位於瀏覽器內部。每次 Tab 都量實際畫出的焦點框與對比。
+    if (lens && await active(page) === 'work-date') {
+      const date = page.locator('#work-date');
+      await expect(date).toBeFocused();
+      await expect(date).toHaveCSS('outline-style', 'solid');
+      await expect(date).toHaveCSS('outline-width', '3px');
+      await expect(date).toHaveCSS('outline-offset', '2px');
+      await focusPainted(page, lens, '更新日期');
+      continue;
+    }
     const ring = await page.evaluate(() => {
       const el = document.activeElement;
       const style = getComputedStyle(el);
@@ -454,10 +464,110 @@ async function claimThenConfirm(page, scenario, beforeConfirm) {
   expect(scenario.writes().map(c => c.action)).toEqual(['claim', 'take-over']);
 }
 
+// 同一套 RWD 工作台在各寬度以既有合成 API 進行選店，核對瀏覽器實際送出的內容與焦點。
+async function switchStoreReflowed(page, scenario, testInfo, lens) {
+  const option = { label: '山海旅宿', tenant_id: 'B', selection_id: 'b'.repeat(32) };
+  const first = { tenant_id: 'A', actor_id: ID.staff, subject_kind: 'MERCHANT_USER', login_ref: 'c'.repeat(32),
+    capabilities: ['workbench:read', 'workbench:write'], available_views: [],
+    store_snapshot: 'a'.repeat(64), store_label: '海行旅行社', store_choices: [option] };
+  const second = { ...first, tenant_id: option.tenant_id, store_label: option.label,
+    capabilities: ['workbench:read'], available_views: [], store_snapshot: 'b'.repeat(64), store_choices: [] };
+  await page.reload();
+  scenario.fault('context', { response: { status: 200, json: first } });
+  await login(page);
+  await press(page, 'switch-store-btn');
+  await focusIs(page, 'store-choice', '尚未選店');
+  await page.selectOption('#store-choice', option.selection_id);
+  await reflows(page, testInfo, '選店');
+  scenario.fault('context', { response: { status: 200, json: second } });
+  scenario.fault('home', { response: { status: 200, json: { items: [] } } });
+  const switching = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/v1/context'));
+  const reading = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/v1/workbench/home'));
+  await press(page, 'switch-store-btn');
+  await expect(app(page)).toContainText('店家 山海旅宿');
+  await focusIs(page, 'home-heading', '切換店家');
+  const post = await switching;
+  expect(post.postDataJSON()).toEqual({ selection_id: option.selection_id });
+  expect(post.headers()['x-store-snapshot']).toBe(first.store_snapshot);
+  expect((await reading).headers()['x-store-snapshot']).toBe(second.store_snapshot);
+  await expect(page.locator('#switch-store-btn, #open-proposal-btn')).toHaveCount(0);
+  await reflows(page, testInfo, '切換後工作台');
+  // 查詢尚在途時登出、重登另一店。即使舊店資料成功回來也不能重繪新畫面的輸入。
+  const late = gate();
+  scenario.fault('search', { gate: late.wait, response: { status: 200, json: { items: [{
+    tenant_id: 'B', work_id: ID.work, objective: '山海限定工作', work_type: 'BOOKING', status: 'RUNNING', matched_by: ['q'],
+  }] } } });
+  await page.fill('#work-query', '山海');
+  await tabTo(page, 'work-date', lens);
+  await tabTo(page, 'search-works-btn', lens);
+  const searching = page.waitForRequest(req => new URL(req.url()).pathname === '/v1/search');
+  await page.keyboard.press('Enter');
+  const query = await searching;
+  expect(query.headers()['x-store-snapshot']).toBe(second.store_snapshot);
+  await expect(app(page)).toContainText('讀取中');
+  await press(page, 'logout-btn');
+  const returned = { ...first, login_ref: 'f'.repeat(32), store_snapshot: 'f'.repeat(64) };
+  scenario.fault('context', { response: { status: 200, json: returned } });
+  await login(page);
+  await page.fill('#thread-id-input', ID.thread);
+  const input = await page.locator('#thread-id-input').elementHandle();
+  late.open();
+  await (await query.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect(await input.evaluate(el => el.isConnected && el.value)).toBe(ID.thread);
+  await expect(app(page)).not.toContainText('山海限定工作');
+  await expect(app(page)).toContainText('海行旅行社');
+  // 同一分頁的未送交代只在原身分、原案件重驗成功後恢復。每次登入換發快照。
+  const start = scenario.calls.length;
+  const intent = '不對外的集合說明';
+  const works = { response: { status: 200, json: { items: [] } } };
+  async function openDraft(context) {
+    scenario.fault('works', works);
+    await press(page, 'open-works-btn');
+    scenario.fault('home', { response: { status: 200, json: { items: [],
+      available_cases: [{ case_id: ID.case, label: '集合說明' }] } } });
+    const home = page.waitForRequest(req => req.method() === 'GET' && req.url().endsWith('/v1/workbench/home'));
+    await press(page, 'open-proposal-btn');
+    await expect(page.locator('#proposal-heading')).toBeFocused();
+    expect((await home).headers()['x-store-snapshot']).toBe(context.store_snapshot);
+  }
+  await openDraft(returned);
+  await page.selectOption('#proposal-case', ID.case);
+  await page.fill('#proposal-intent', intent);
+  scenario.fault('works', { response: { status: 401, json: { code: 'SESSION_INVALID' } } });
+  await page.locator('#back-btn').press('Enter');
+  await expect(app(page)).toContainText('登入逾時');
+  await expect(page.locator('#proposal-intent')).toHaveCount(0);
+  const renewed = { ...first, login_ref: 'd'.repeat(32), store_snapshot: 'd'.repeat(64) };
+  scenario.fault('context', { response: { status: 200, json: renewed } });
+  await login(page);
+  await openDraft(renewed);
+  await expect(page.locator('#proposal-case')).toHaveValue(ID.case);
+  await expect(page.locator('#proposal-intent')).toHaveValue(intent);
+  scenario.fault('works', works);
+  await page.locator('#back-btn').press('Enter');
+  await expect(page.locator('#open-proposal-btn')).toBeFocused();
+  await page.locator('#back-btn').press('Enter');
+  await expect(page.locator('#open-works-btn')).toBeFocused();
+  scenario.revoked = true;
+  await press(page, 'open-works-btn');
+  await expect(page.locator('#login-btn')).toBeVisible();
+  await expect(app(page)).not.toContainText('海行旅行社');
+  await expect(page.locator('#open-decisions-btn, #switch-store-btn')).toHaveCount(0);
+  scenario.revoked = false;
+  const restored = { ...first, login_ref: 'e'.repeat(32), store_snapshot: 'e'.repeat(64) };
+  scenario.fault('context', { response: { status: 200, json: restored } });
+  await login(page);
+  await openDraft(restored);
+  await expect(page.locator('#proposal-case')).toHaveValue('');
+  await expect(page.locator('#proposal-intent')).toHaveValue('');
+  expect(scenario.calls.slice(start).every(call => call.method === 'GET')).toBe(true);
+}
+
 const LONG_CASE = { long: true, voiceAudio: ['CONSENT_REQUIRED', 'DENIED'], transcriptAudio: ['REDACTED'] };
 
 for (const width of [320, 390, 1280]) {
-  test(`RWD-${width} 寬 ${width} CSS px 沒有水平捲動、裁切或遮擋，含長識別碼與長 business_key，並完成兩筆決定`, async ({ page, open }, testInfo) => {
+  test(`RWD-${width} 寬 ${width} CSS px 沒有水平捲動、裁切或遮擋，含長識別碼與長 business_key，並完成兩筆決定`, async ({ page, open, lens }, testInfo) => {
     await page.setViewportSize({ width, height: 800 });
     const scenario = await open(LONG_CASE);
     await reflows(page, testInfo, '登入');
@@ -485,6 +595,7 @@ for (const width of [320, 390, 1280]) {
     await reflows(page, testInfo, '讀取失敗');
     await page.click('#back-btn');
     await decidesReflowed(page, scenario, testInfo);
+    await switchStoreReflowed(page, scenario, testInfo, lens);
   });
 }
 
@@ -766,6 +877,14 @@ test('NEG-06 併入 Work 結果不明：查核失敗與尚未查到都保留原�
   await expect(app(page)).toContainText('沒有送達的原因');
   await expect(page.locator('#resend-take-over-btn')).toHaveCount(0);
   await focusIs(page, 'recheck-btn', '查核暫時失敗');
+  const timeline = scenario.timeline();
+  Object.assign(timeline.header, { active_work: null, active_work_status: 'UNKNOWN' });
+  scenario.fault('timeline', { response: { status: 200, json: timeline } });
+  await redraw(page, () => press(page, 'recheck-btn'));
+  await expect(app(page)).toContainText('結果尚未確認');
+  await expect(app(page)).not.toContainText(/查核暫時失敗|原租約已失效/);
+  await expect(page.locator('#resend-take-over-btn')).toHaveCount(0);
+  await focusIs(page, 'recheck-btn', '租約未變但無活動工作');
   await redraw(page, () => press(page, 'recheck-btn'));
   await expect(app(page)).toContainText('尚未查到');
   await expect(app(page)).toContainText('沒有送達的原因');
@@ -775,7 +894,32 @@ test('NEG-06 併入 Work 結果不明：查核失敗與尚未查到都保留原�
   await expect(app(page)).toContainText('HUMAN_ACTIVE');
   await focusIs(page, 'thread-heading', '再次送出');
   expect(scenario.posts('take-over').map(c => c.body.reason)).toEqual(['沒有送達的原因', '沒有送達的原因']);
+  const [first, second] = scenario.posts('take-over');
+  expect(first.key).toBeTruthy();
+  expect([second.key, second.body]).toEqual([first.key, first.body]);
   expect(scenario.takeovers).toHaveLength(1);
+
+  await test.step('交還已成立但回應中斷，旅客再次排隊後依新租約接手', async () => {
+    scenario.fault('return-to-ai', { apply: true, cut: true });
+    await press(page, 'release-btn');
+    await expect(app(page)).toContainText('Work 操作查核中');
+    expect(scenario.ownership.state).toBe('AI_ACTIVE');
+    const attempt = '7c9e6679-7425-40de-944b-000000000904';
+    scenario.claimEpoch = 7;
+    Object.assign(scenario.ownership, { state: 'HUMAN_QUEUED', owner_epoch: 7,
+      handoff_attempt: { tenant_id: ID.tenant, id: attempt } });
+    await press(page, 'recheck-btn');
+    await expect(app(page)).toContainText('HUMAN_QUEUED　epoch 7');
+    await expect(app(page)).toContainText(/原租約.*無法確認/);
+    await typeInto(page, 'take-over-reason', '第二次請求真人');
+    await press(page, 'claim-btn');
+    await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 8');
+    expect(scenario.posts('return-to-ai')).toHaveLength(1);
+    expect(scenario.posts('claim').map(c => c.body.expected_epoch)).toEqual([2, 7]);
+    expect(scenario.posts('take-over').at(-1).body).toEqual({ case_id: ID.case, reason: '第二次請求真人',
+      expected_lease: { thread_id: ID.thread, attempt_id: attempt, owner_epoch: 8 } });
+    expect(scenario.takeovers.map(row => row.owner_epoch)).toEqual([3, 8]);
+  });
 });
 
 test('NEG-07 轉接沒有送達：查核失敗與尚未查到都不重送，真人再送後沿用同一鍵', async ({ page, open }, testInfo) => {

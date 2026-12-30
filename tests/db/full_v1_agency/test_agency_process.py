@@ -9,7 +9,7 @@ import pytest
 from connectors.idempotency import request_hash
 from db.repository import approval_repository, case_repository, full_v1, work_repository
 from db.seeds import full_v1 as seed
-from services.agency.service import StaleDemandError, process
+from services.agency.service import StaleDemandError, process, read_itinerary
 from services.authorization.canonical_json import payload_hash
 from tests.full_v1.agency.test_package import inputs, LEAD
 
@@ -75,6 +75,13 @@ def test_approval_revocation_and_isolation(conn, itinerary):
         with pytest.raises(PermissionError):
             process(conn, **(key | {field: str(uuid4())}))
     with pytest.raises(ValueError, match="版本"):
+        process(conn, **key, issue=dict(issue, expected_revision=0))
+
+
+def test_missing_work_after_lock_is_rejected(conn, itinerary, monkeypatch):
+    key, issue, _, _ = itinerary
+    monkeypatch.setattr(work_repository, "get_work", lambda *args, **kwargs: None)
+    with pytest.raises(PermissionError, match="無此案件工作"):
         process(conn, **key, issue=dict(issue, expected_revision=0))
 
 
@@ -167,6 +174,16 @@ def test_reprice_and_promise_gates(conn, itinerary):
         assert conn.execute("""SELECT quote_id::text,quote_revision FROM supply_item
                                WHERE tenant_id=%s AND id=%s AND status='CONFIRMED'""",
                             (tenant, ride["id"])).fetchone() == (ride["snapshot"], 2)
+    # 已確認的分項仍對應首次快照，改價後的交通查核則屬第二版。
+    with full_v1.store_transaction(conn, **access):
+        conn.execute("SET TRANSACTION READ ONLY")
+        scope = dict(tenant_id=tenant, work_id=key["work_id"])
+        replay = read_itinerary(conn, **scope)
+        assert replay == tuple(view[k] for k in ("package", "previous", "decision_id", "results", "history"))
+        assert {k: row["quote_revision"] for k, row in replay[3].items()} == {
+            "room": 1, "pass": 1, "tour": 1, "ride": 2}
+        for field in scope:
+            assert read_itinerary(conn, **(scope | {field: str(uuid4())})) == (None, None, None, {}, {})
     promise = record(conn, itinerary, view, "ride", "PROMISED")
     with pytest.raises(ValueError, match="旅客同意"):
         process(conn, **key, event=promise)

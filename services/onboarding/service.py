@@ -5,7 +5,9 @@ from datetime import datetime
 
 from psycopg.types.json import Jsonb
 
+from connectors.ragflow import SUPPORTED_CHANNELS
 from connectors.types import SupportLevel
+from services.authorization.errors import AuthorizationError
 from services.authorization.repository import PostgresAuthorizationRepository
 from services.organization.effective_scope import ResourceKind
 from services.source_context.model import Question, STATIC
@@ -182,6 +184,12 @@ def _load_registered_sources(ctx, channel, connectors, source_resolver, now):
                 _account(ctx, channel, src.ref)
             registry[src.ref] = src
     return registry
+
+
+def _start_sequence(value, name):
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{name}格式錯誤")
+    return tuple(value)
 
 
 def _resolve_source_input(ctx, channel, raw, *, registry, connectors, allowed_services=None):
@@ -937,12 +945,119 @@ def _view(ctx, progress, data, connectors, authority):
                 milestones={k.value: dict(completed=done, missing=gaps) for k, (done, gaps) in steps.items()})
 
 
+_REFRESH_ACTIONS = frozenset({"START", "SOURCE", "CONFIRM_VERTICAL", "SYNC_VERTICAL"})
+_REPLAY_ACTIONS = frozenset({"SOURCE_REPLAY", "REPLAY_SOURCE"})
+_WITHDRAW_ACTIONS = frozenset({"SOURCE_WITHDRAW", "WITHDRAW_SOURCE"})
+_DOCUMENT_ACTIONS = _REPLAY_ACTIONS | _WITHDRAW_ACTIONS | {"RECONCILE_SOURCE"}
+
+
+def _refresh_targets(ctx, channel):
+    if channel not in SUPPORTED_CHANNELS:
+        return []
+    # 同一題庫可能有多份文件。讀取一個代表版本即可重算整個檢索範圍。
+    return ctx.conn.execute(
+        """SELECT DISTINCT ON (service_id, language, purpose, visibility) source_id, revision
+           FROM ragflow_document_sync
+           WHERE tenant_id = %s AND channel = %s
+             AND (index_state IN ('INDEXED', 'WITHDRAW_PENDING', 'DELETED') OR revoked_at IS NOT NULL)
+           ORDER BY service_id, language, purpose, visibility,
+                    (index_state = 'INDEXED') DESC, revision DESC, source_id""",
+        (ctx.tenant, channel),
+    ).fetchall()
+
+
 class Onboarding:
-    def __init__(self, connectors, authority=None, *, vertical_drafter=None, source_resolver=None):
+    def __init__(self, connectors, authority=None, *, vertical_drafter=None, source_resolver=None,
+                 question_bank=None, ingestion_connector_for=None):
+        from services.source_context.ragflow_sync import SourceIngestionDispatcher
+        from .question_bank import OnboardingQuestionBank
+
+        if question_bank is not None and not isinstance(question_bank, OnboardingQuestionBank):
+            raise ValueError("受管導入必須配置 OnboardingQuestionBank")
+        if ingestion_connector_for is not None and (not callable(ingestion_connector_for) or question_bank is None):
+            raise ValueError("來源連接器工廠必須綁定受管題庫")
+        self.question_bank = question_bank
+        self.source_dispatcher = SourceIngestionDispatcher(question_bank) if question_bank is not None else None
+        self.ingestion_connector_for = ingestion_connector_for
         self.connectors = connectors
         self.authority = authority
         self.vertical_drafter = vertical_drafter
         self.source_resolver = source_resolver
+
+    def change_with_question_bank(self, session, scope, channel, expected_revision, action, *,
+                                  vertical_key=None, run_id=None, **args):
+        """StoreServices 的受管入口。導入命令與來源通知分開提交，重播不新增導入版本。"""
+        from services.source_context import ragflow_sync as sync
+
+        dispatcher = self.source_dispatcher
+        if dispatcher is None or dispatcher.index_change_coordinator is not self.question_bank:
+            raise ValueError("尚未組裝受管來源與題庫")
+        sync._require_session_command(session)
+        sync._assert_session_connection_idle(session)
+        if action in _DOCUMENT_ACTIONS:
+            if vertical_key is not None or run_id is not None:
+                raise ValueError("來源操作依登記的題庫範圍派送")
+            return self._dispatch_document(session, scope, channel, expected_revision, action, args, dispatcher)
+
+        with session.command(scope) as ctx:
+            result = self._change(ctx, channel, expected_revision, action, args, vertical_key, run_id)
+            if action not in _REFRESH_ACTIONS:
+                return result
+            targets = _refresh_targets(ctx, channel)
+        sync._assert_session_connection_idle(session)
+        refreshes = [
+            dispatcher.replay_document_index_change(
+                session, scope, source_id=str(source), revision=revision, vertical_key=vertical_key, run_id=run_id,
+            )
+            for source, revision in targets
+        ]
+        return dict(result, question_bank_refresh=refreshes)
+
+    def _dispatch_document(self, session, scope, channel, expected_revision, action, args, dispatcher):
+        """由據點、渠道和來源版本解析已授權連接器。外部輸入不得指定依賴或取消治理。"""
+        from services.source_context import ragflow_sync as sync
+
+        withdraw = action in _WITHDRAW_ACTIONS
+        if set(args) != ({"source_id", "revision", "reason"} if withdraw else {"source_id", "revision"}):
+            raise ValueError("來源操作欄位不符")
+        source_id = sync._require_uuid(args["source_id"], "source_id")
+        revision = args["revision"]
+        if type(revision) is not int or revision < 1:
+            raise ValueError("來源版本必須是正整數")
+        if withdraw:
+            _text(args["reason"])
+        with session.command(scope) as ctx:
+            current, progress, _ = _load(ctx, channel)
+            if progress is None or type(expected_revision) is not int or current != expected_revision:
+                raise ValueError("導入版本已變更，請重新載入")
+            tenant = ctx.tenant
+            row = ctx.conn.execute(
+                """SELECT source_context_purpose, revoked_at FROM ragflow_document_sync
+                   WHERE tenant_id = %s AND source_id = %s AND revision = %s AND channel = %s""",
+                (tenant, source_id, revision, channel),
+            ).fetchone()
+            if not row:
+                raise PermissionError("來源不屬於目前據點與渠道")
+            purpose, revoked_at = row
+        sync._assert_session_connection_idle(session)
+        target = dict(source_id=source_id, revision=revision)
+        if action in _REPLAY_ACTIONS or (withdraw and revoked_at is not None):
+            outcome = dispatcher.replay_document_index_change(session, scope, **target)
+        else:
+            if self.ingestion_connector_for is None:
+                raise AuthorizationError("CAPABILITY_UNAVAILABLE", "未配置受管來源連接器")
+            connector = self.ingestion_connector_for(tenant, source_id, revision)
+            if connector is None:
+                raise AuthorizationError("CAPABILITY_UNAVAILABLE", "未配置此來源的受管連接器")
+            if withdraw:
+                outcome = dispatcher.withdraw_source_document(
+                    session, scope, **target, purpose=purpose, reason=args["reason"], ingestion_connector=connector,
+                )
+            else:
+                outcome = dispatcher.reconcile_document_index(session, scope, **target, ingestion_connector=connector)
+        # 不將外部連接器回執、內部位置或憑證引用送回商家。
+        visible = ("source_id", "revision", "index_state", "status", "retryable", "index_change", "index_change_error")
+        return dict(revision=current, source={k: outcome[k] for k in visible if k in outcome})
 
     def export_platform_promotion_proposal(self, ctx, channel, vertical_key):
         revision, progress, _ = _load(ctx, channel)
@@ -965,61 +1080,92 @@ class Onboarding:
                     **_view(ctx, progress, data, self.connectors, self.authority))
 
     def change(self, ctx, channel, expected_revision, action, **args):
+        if action in _DOCUMENT_ACTIONS:
+            raise AuthorizationError("CAPABILITY_UNAVAILABLE", "來源操作需要受管來源與題庫派送")
+        if (self.question_bank is not None and action in _REFRESH_ACTIONS) or {"vertical_key", "run_id"} & args.keys():
+            raise ValueError("此操作必須透過受管來源與題庫派送")
+        return self._change(ctx, channel, expected_revision, action, args)
+
+    def _start_sources(self, ctx, channel, services, raw_sources):
+        # 明列空清單代表不帶入任何來源，省略時才自動選取適用的登記來源。
+        if raw_sources is not None:
+            raw_sources = _start_sequence(raw_sources, "來源")
+            if not raw_sources:
+                return ()
+        now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        registry = _load_registered_sources(ctx, channel, self.connectors, self.source_resolver, now)
+        if raw_sources is None:
+            return tuple(src for src in registry.values() if src.vertical is None or src.vertical in services)
+        return tuple(
+            _resolve_source_input(
+                ctx, channel, raw, registry=registry, connectors=self.connectors, allowed_services=services,
+            )
+            for raw in raw_sources
+        )
+
+    def _change(self, ctx, channel, expected_revision, action, args, bank_vertical=None, run_id=None):
         revision, p, data = _load(ctx, channel)
         if type(expected_revision) is not int or expected_revision != revision:
             raise ValueError("導入版本已變更，請重新載入")
-        detail = {}
-        if action == "START" and not revision:
-            services = tuple(args["services"])
+        starting = action == "START" and not revision
+        if starting:
+            services = _start_sequence(args.get("services"), "服務")
+            if not services:
+                raise ValueError("請指定導入服務")
             _names(services)
+        elif not p:
+            raise ValueError("尚未選擇工作")
+        else:
+            services = p.services
+        if bank_vertical is not None or run_id is not None:
+            from .question_bank import validate_options
+
+            validate_options(services, bank_vertical, run_id)
+        # 即使請求未明列 sources，既有的同渠道索引或撤回仍須通知。
+        if action in _REFRESH_ACTIONS and self.question_bank is None and _refresh_targets(ctx, channel):
+            raise AuthorizationError("CAPABILITY_UNAVAILABLE", "此渠道已有來源版本，須先組裝受管題庫")
+        detail = {}
+        if starting:
             unknown = [s for s in services if s not in BUILTIN_VERTICALS]
-            if not unknown:
-                p = Progress(Scope(ctx.tenant, ctx.tenant), services, tuple(args["work"]), channel)
-            else:
-                scope = Scope(ctx.tenant, ctx.tenant)
-                description = args.get("description", "")
-                if not isinstance(description, str):
-                    raise ValueError("商家說明必須為文字")
-                supplied_raw = args.get("vertical_configs", ())
-                now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
-                registry = _load_registered_sources(ctx, channel, self.connectors, self.source_resolver, now)
-                if "sources" in args and args["sources"] is not None:
-                    raw_sources = args["sources"]
-                    if not isinstance(raw_sources, Sequence) or isinstance(raw_sources, (str, bytes, Mapping)):
-                        raise ValueError("來源格式錯誤")
-                    initial_sources = tuple(
-                        _resolve_source_input(
-                            ctx, channel, raw, registry=registry,
-                            connectors=self.connectors, allowed_services=services,
-                        )
-                        for raw in raw_sources
-                    )
-                else:
-                    initial_sources = tuple(
-                        src for src in registry.values()
-                        if src.vertical is None or src.vertical in services
-                    )
-                supplied_map = {}
-                for raw_cfg in supplied_raw:
-                    cfg = _parse_supplied_vertical_config(raw_cfg, scope)
-                    if cfg.name in supplied_map:
-                        raise ValueError("重複的業態設定")
-                    if cfg.name not in unknown:
-                        raise ValueError("業態設定未包含於服務範圍")
-                    supplied_map[cfg.name] = cfg
-                requested_work = tuple(args["work"]) if "work" in args and args["work"] is not None else None
+            if not unknown and not args.get("work"):
+                raise ValueError("請指定導入工作")
+            work = args.get("work")
+            if work is not None:
+                work = _start_sequence(work, "工作")
+                _names(work)
+            scope = Scope(ctx.tenant, ctx.tenant)
+            description = args.get("description", "")
+            if not isinstance(description, str):
+                raise ValueError("商家說明必須為文字")
+            supplied_map = {}
+            for raw_cfg in _start_sequence(args.get("vertical_configs", ()), "業態設定"):
+                cfg = _parse_supplied_vertical_config(raw_cfg, scope)
+                if cfg.name in supplied_map:
+                    raise ValueError("重複的業態設定")
+                if cfg.name not in unknown:
+                    raise ValueError("業態設定未包含於服務範圍")
+                supplied_map[cfg.name] = cfg
+            initial_sources = self._start_sources(ctx, channel, services, args.get("sources"))
+            # 同一參照只用最終觀察建立草案。保留原順序供 add_source 逐筆檢查是否過期。
+            draft_sources = {}
+            for src in initial_sources:
+                previous = draft_sources.get(src.ref)
+                if previous is not None and previous.vertical != src.vertical:
+                    raise ValueError("同一來源的業態指定不一致")
+                draft_sources[src.ref] = src
+            pending_saves = []
+            custom_configs = []
+            if unknown:
                 common_work = (
-                    tuple(dict.fromkeys(f for f in requested_work if f in COMMON_FIELDS))
-                    if requested_work is not None
+                    tuple(f for f in work if f in COMMON_FIELDS)
+                    if work is not None
                     else ("faq", "policy", "booking", "payment", "refund")
                 )
-                pending_saves = []
-                custom_configs = []
                 drafted_work = []
                 for svc in unknown:
                     latest_ver, existing = _load_tenant_vertical(ctx, svc)
                     svc_sources = tuple(
-                        src for src in initial_sources
+                        src for src in draft_sources.values()
                         if src.vertical is None or src.vertical == svc
                     )
                     if svc in supplied_map:
@@ -1072,17 +1218,8 @@ class Onboarding:
                         pending_saves.append((1, draft.config))
                         custom_configs.append(draft.config)
                         drafted_work.extend(draft.merged_work)
-                if requested_work is not None:
-                    work = requested_work
-                else:
-                    work = tuple(dict.fromkeys(("faq", "policy", "booking", "payment", "refund", *drafted_work)))
-                p = Progress(scope, services, work, channel, vertical_configs=tuple(custom_configs))
-                for src in initial_sources:
-                    if src.operations and not set(src.operations) <= (OPERATIONS.keys() | p.custom_live_fields):
-                        raise ValueError("未知操作責任")
-                    p = p.add_source(src)
-                for version_no, cfg in pending_saves:
-                    _save_tenant_vertical(ctx, version_no, cfg)
+                if work is None:
+                    work = tuple(dict.fromkeys((*common_work, *drafted_work)))
                 detail = {
                     "vertical_drafts": {
                         vc.name: {
@@ -1094,9 +1231,14 @@ class Onboarding:
                         for vc in custom_configs
                     }
                 }
+            p = Progress(scope, services, work, channel, vertical_configs=tuple(custom_configs))
+            for src in initial_sources:
+                if src.operations and not set(src.operations) <= (OPERATIONS.keys() | p.custom_live_fields):
+                    raise ValueError("未知操作責任")
+                p = p.add_source(src)
+            for version_no, cfg in pending_saves:
+                _save_tenant_vertical(ctx, version_no, cfg)
             data = dict(questions=[], policies={}, activations={}, visited=[])
-        elif not p:
-            raise ValueError("尚未選擇工作")
         elif action == "CONFIRM_VERTICAL":
             vertical_key = args["vertical"]
             current = next((vc for vc in p.vertical_configs if vc.name == vertical_key), None)
@@ -1156,10 +1298,17 @@ class Onboarding:
         elif action == "SOURCE":
             now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
             registry = _load_registered_sources(ctx, channel, self.connectors, self.source_resolver, now)
+            raw = args["source"]
             source = _resolve_source_input(
-                ctx, channel, args["source"], registry=registry,
+                ctx, channel, raw, registry=registry,
                 connectors=self.connectors, allowed_services=p.services,
             )
+            old = next((s for s in p.sources if s.ref == source.ref), None)
+            # 僅按參照重讀文件時沿用本渠道的業態，明示改綁、共用或登記的新歸屬優先。
+            by_ref = isinstance(raw, str) or (isinstance(raw, Mapping) and "vertical" not in raw)
+            if (by_ref and old is not None and old.vertical is not None and source.vertical is None
+                    and not old.operations and not source.operations):
+                source = replace(source, vertical=old.vertical)
             authoritative_drafts = []
             for vc in p.vertical_configs:
                 latest_ver, latest_cfg = _load_tenant_vertical(ctx, vc.name)
@@ -1171,7 +1320,6 @@ class Onboarding:
                 target_drafts = authoritative_drafts
             if source.operations:
                 _account(ctx, channel, source.ref)
-            old = next((s for s in p.sources if s.ref == source.ref), None)
             if old and source.state != ReadState.READ and old.operations:
                 # 重試失敗不能移除既有責任，否則可能錯切至同步帳號。
                 source = replace(source, operations=old.operations)

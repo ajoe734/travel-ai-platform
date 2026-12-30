@@ -14,7 +14,8 @@ class SignedTextRoute:
     identity_ids: Callable
     acknowledge_provider: Callable
 
-    def receive(self, conn, *, thread, provider, payload, signature, timestamp, now, resolver, inbox_id):
+    def receive(self, conn, *, thread, provider, payload, signature, timestamp, now, resolver, inbox_id,
+                retain_until=None):
         prefix = {"LINE": "Line", "EMAIL": "Email", "WEB": "Webhook"}[self.channel]
         headers = {f"X-{prefix}-Signature": signature}
         if timestamp:
@@ -35,6 +36,7 @@ class SignedTextRoute:
         return receive_verified_text_inbound(
             conn, verifier=BoundVerifier(), raw_event=request, resolver=resolver,
             inbox_event_id=inbox_id, processed_at=now, acknowledge=self.acknowledge_provider,
+            retain_until=retain_until,
         ).receipt
 
 

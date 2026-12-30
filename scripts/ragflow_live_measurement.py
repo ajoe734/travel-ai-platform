@@ -7,7 +7,8 @@
 因此集中在 ``bootstrap_engine`` 一處，不用於匯入、索引或查詢。演練專用 dataset 的刪除與模型供應商的登記
 同樣沒有正式連接器，只由 ``Travel.engine_call`` 直接呼叫引擎。
 
-語料、問句與相關性標註都是合成資料，執行前即提交。引擎的 chunk id 含隨機文件識別碼，無法事先標註，
+語料、問句與相關性標註都是合成資料，執行前即提交。索引及撤回僅供隔離量測，不派送商家自動題庫。
+引擎的 chunk id 含隨機文件識別碼，無法事先標註，
 故相關性以文件為單位（``fragment_ref`` 固定為 ``document``），同一文件的後續片段計為重複並佔用名次。
 """
 from __future__ import annotations
@@ -1737,7 +1738,7 @@ class Travel:
         while True:
             state = ragflow_sync.reconcile_document_index(
                 self.session, scope, source_id=source_uuid(document["key"]), revision=revision,
-                ingestion_connector=connector,
+                ingestion_connector=connector, require_index_change=False,
             )
             elapsed = time.monotonic() - started
             if state["index_state"] in ("INDEXED", "FAILED") or elapsed > timeout:
@@ -1793,6 +1794,7 @@ class Travel:
         result = ragflow_sync.withdraw_source_document(
             self.session, scope, source_id=source_uuid(document_key), revision=revision, purpose="guest_terms",
             reason="合成撤回演練", ingestion_connector=connector, withdraw_governance=withdraw_governance,
+            require_index_change=False,
         )
         return {**{key: result[key] for key in ("index_state", "revoked", "deleted", "retryable")},
                 "reason": engine_message(result["reason"], self.state.secret_values())}
@@ -1831,6 +1833,7 @@ class Travel:
         scope = self.session.switch(self.stores[tenant]["store"])
         result = ragflow_sync.reconcile_document_index(
             self.session, scope, source_id=source_uuid(document_key), revision=revision, ingestion_connector=connector,
+            require_index_change=False,
         )
         return {**{key: result.get(key) for key in ("status", "index_state", "parse_state", "parse_attempt", "retryable")},
                 "reason": engine_message(result["reason"], self.state.secret_values())}

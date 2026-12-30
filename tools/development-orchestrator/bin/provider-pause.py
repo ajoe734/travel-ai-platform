@@ -29,7 +29,11 @@ if str(_TOOL_ROOT) not in sys.path:
     sys.path.insert(0, str(_TOOL_ROOT))
 
 from common import config_path, write_activity_log  # noqa: E402
-from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state  # noqa: E402
+from control_plane.infra.runtime_repo import (  # noqa: E402
+    load_runtime_state,
+    runtime_state_lock,
+    save_runtime_state,
+)
 from control_plane.runtime.supervisor_runtime import (  # noqa: E402
     _lane_probe_healthy,
     clear_provider_pause,
@@ -86,27 +90,39 @@ def command_clear(
     *,
     include_shared: bool = False,
 ) -> int:
-    pauses = provider_pause_registry(state)
     skipped_shared: list[str] = []
     skipped_future: list[str] = []
     now = datetime.now(timezone.utc).timestamp()
     doomed: list[str] = []
-    for key, entry in pauses.items():
-        if not isinstance(entry, dict) or not pause_covers_lane(config, report, entry, lane):
-            continue
-        # A quota-pool pause can cover several lanes. Clearing it while its
-        # reset horizon is still in the future just sends work into a known
-        # quota failure. The ordinary repair command leaves shared quota
-        # state alone; an operator may opt in after verifying recovery.
-        if str(entry.get("scope") or "lane") == "quota_pool":
-            if not include_shared:
-                skipped_shared.append(key)
+    freed: set[str] = set()
+    recovery: dict = {}
+    with runtime_state_lock(config):
+        if (config.get("paths") or {}).get("state_file"):
+            fresh = load_runtime_state(config)
+            state.clear()
+            state.update(fresh)
+        pauses = provider_pause_registry(state)
+        for key, entry in pauses.items():
+            if not isinstance(entry, dict) or not pause_covers_lane(config, report, entry, lane):
                 continue
-            resume_at = entry.get("resume_at")
-            if resume_at is not None and float(resume_at) > now:
-                skipped_future.append(key)
-                continue
-        doomed.append(key)
+            # A quota-pool pause can cover several lanes. Clearing it while its
+            # reset horizon is still in the future just sends work into a known
+            # quota failure. The ordinary repair command leaves shared quota
+            # state alone; an operator may opt in after verifying recovery.
+            if str(entry.get("scope") or "lane") == "quota_pool":
+                if not include_shared:
+                    skipped_shared.append(key)
+                    continue
+                resume_at = entry.get("resume_at")
+                if resume_at is not None and float(resume_at) > now:
+                    skipped_future.append(key)
+                    continue
+            doomed.append(key)
+        if doomed:
+            freed = {lane_id for key in doomed
+                     for lane_id in lanes_covered_by_pause(config, report, pauses[key])}
+            recovery = clear_provider_pause(state, lane, pause_keys=doomed, affected_lanes=freed)
+            save_runtime_state(config, state)
     if not doomed:
         if skipped_shared:
             print(
@@ -124,14 +140,10 @@ def command_clear(
         print(f"no pause covers {lane}; nothing to clear.", file=sys.stderr)
         return 1
 
-    freed = {lane_id for key in doomed
-             for lane_id in lanes_covered_by_pause(config, report, pauses[key])}
-    recovery = clear_provider_pause(state, lane, pause_keys=doomed, affected_lanes=freed)
     write_activity_log(config, {
         "type": "provider_pause_cleared", "provider": lane, **recovery,
         "message": f"Explicit provider-pause clear for {lane}; retired matching quota/auth failures.",
     })
-    save_runtime_state(config, state)
 
     for lane_id in sorted(freed):
         healthy = _lane_probe_healthy(config, report, lane_id)

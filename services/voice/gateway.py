@@ -5,9 +5,9 @@ from typing import Callable
 
 from connectors.voice_gateway.errors import HandoffIsolationError
 from connectors.voice_gateway.types import (
-    CatalogRegistration, ControlOwner, SessionState, ToolExecutionResult, ToolOutcome,
-    TransportKind, VerificationTier, TransferState, RecordingDecision, RecordingProofKind,
-    media_event_payload_hash,
+    CallbackRecord, CatalogRegistration, ControlOwner, SessionState, ToolExecutionResult, ToolOutcome,
+    TransportKind, VerificationTier, TransferRecord, TransferState, RecordingDecision, RecordingProofKind,
+    VoiceSessionRecord, media_event_payload_hash,
 )
 from services.conversations.agent import run_turn
 from services.execution.travel_tools import gateway_tools
@@ -102,12 +102,21 @@ class TravelGateway:
         route = self._resolve(tenant_id, provider_ref)
         if self._routes.get((tenant_id, provider_ref)) != route:
             raise PermissionError("admission identity changed")
-        record = self.boundary.get_session(**route.gateway())
-        if (record.conversation_thread_id != route.binding.thread_id or record.case_id != route.binding.case_id
+        return route, self._verified_session(route)
+
+    def _verified_session(self, route: VoiceRoute) -> VoiceSessionRecord:
+        return self._check_session(route, self.boundary.get_session(**route.gateway()))
+
+    @staticmethod
+    def _check_session(route: VoiceRoute, record) -> VoiceSessionRecord:
+        scope = route.gateway()
+        if (not isinstance(record, VoiceSessionRecord)
+                or any(getattr(record, key) != value for key, value in scope.items())
+                or record.conversation_thread_id != route.binding.thread_id or record.case_id != route.binding.case_id
                 or record.transport is not route.transport or record.verification_tier is not route.tier
                 or record.owner_epoch != route.owner_epoch or record.admission_epoch != route.admission_epoch):
             raise PermissionError("stale gateway binding")
-        return route, record
+        return record
 
     def ingest(self, event):
         route, record = self._current(event.tenant_id, event.voice_session_id)
@@ -119,26 +128,29 @@ class TravelGateway:
         # Keep only the envelope metadata and outcome until the same event commits.
         key = event.tenant_id, event.voice_session_id
         envelope = replace(event, payload={})
-        if key in self._pending:
-            expected, result, retain = self._pending[key]
+        pending = self._pending.get(key)
+        if pending is not None:
+            expected, result, retain = pending
             if expected != envelope or media_event_payload_hash(event.payload) != event.payload_hash:
                 raise PermissionError("pending media projection requires exact replay")
-            consent = self.boundary.get_recording_state(**route.gateway())
-            self.store.record(route, event, result, retain=retain and consent.transcript_retention_allowed)
-            del self._pending[key]
-            return result
-        if event.kind == "tool_proposal":
-            if (not event.call_id or not event.response_id or not event.item_id
-                    or record.state is not SessionState.ACTIVE or record.control_owner is not ControlOwner.AI):
-                raise PermissionError("unbound tool call")
-            self.store.turn(route, event.item_id, event.connection_generation,
-                            event.payload.get("business_operation_key"), event.payload.get("tool_name"))
-        result = self.boundary.ingest_media_event(event)
-        if result["status"] in ("ok", "reused", "in_flight", "error_recorded"):
-            consent = self.boundary.get_recording_state(**route.gateway())
-            self._pending[key] = envelope, result, consent.transcript_retention_allowed
-            self.store.record(route, event, result, retain=consent.transcript_retention_allowed)
-            del self._pending[key]
+        else:
+            if event.kind == "tool_proposal":
+                if (not event.call_id or not event.response_id or not event.item_id
+                        or record.state is not SessionState.ACTIVE or record.control_owner is not ControlOwner.AI):
+                    raise PermissionError("unbound tool call")
+                self.store.turn(route, event.item_id, event.connection_generation,
+                                event.payload.get("business_operation_key"), event.payload.get("tool_name"))
+            result = self.boundary.ingest_media_event(event)
+            if result["status"] not in ("ok", "reused", "in_flight", "error_recorded"):
+                return result
+            retain = True
+        # 閘道已消耗事件鍵。查不到同意也保留原結果待補記，逐字稿保存權只可縮減。
+        self._pending[key] = envelope, result, False
+        consent = self.boundary.get_recording_state(**route.gateway())
+        retain = retain and consent.transcript_retention_allowed is True
+        self._pending[key] = envelope, result, retain
+        self.store.record(route, event, result, retain=retain)
+        del self._pending[key]
         return result
 
     def _execute(self, request):
@@ -279,6 +291,8 @@ class TravelGateway:
             operation = self.store.unlinked_transfer(conn, route, attempt_id)
         if operation is None:
             return False
+        # 掛斷或程序重啟後仍可查原鍵。核對閘道保留的會話，不依賴本機路由快取或通話狀態。
+        self._verified_session(route)
         remote = self.boundary.get_transfer_by_operation(**route.gateway(), operation_key=operation["local"])
         if remote is None:
             return False
@@ -286,29 +300,120 @@ class TravelGateway:
             self.store.link_transfer(conn, route, operation, remote)
         return True
 
+    def _handoff_session(self, admitted: VoiceRoute, route: VoiceRoute, owner: ControlOwner):
+        """只有接通及交還收據查核可比對向前一代的閘道狀態，仍需逐筆核對原操作。"""
+        advanced = replace(admitted, owner_epoch=admitted.owner_epoch + 1)
+        if owner is ControlOwner.AI:
+            # 交還另會推進 Thread 租約。交易內以 RETURN、RESUME 原紀錄核對確切的版本。
+            advanced = replace(advanced, thread_epoch=route.thread_epoch)
+        if route not in (admitted, advanced):
+            raise PermissionError("admission identity changed")
+        session = self.boundary.get_session(**route.gateway())
+        if route == admitted and isinstance(session, VoiceSessionRecord) and session.owner_epoch == route.owner_epoch:
+            return self._check_session(route, session), None
+        self._check_session(advanced, session)
+        if session.control_owner is not owner:
+            raise PermissionError("unverified handoff owner")
+        return session, advanced
+
+    def _bridge_receipt(self, admitted: VoiceRoute, route: VoiceRoute, transfer_id: str, connected_ref: str):
+        """僅處理閘道已移交、接通交易可能未提交的重播。不得讓其他操作沿用此狀態。"""
+        session, advanced = self._handoff_session(admitted, route, ControlOwner.HUMAN)
+        if advanced is None:
+            return None, None
+        # 閘道回覆發生於已查明受理之後。必須能由原會話及遠端轉接識別查回同一筆本地操作。
+        with self.store.control(route) as (conn, _):
+            local = self.store.transfer_id(conn, route, transfer_id)
+        receipt = self.boundary.get_transfer_by_operation(**route.gateway(), operation_key=local)
+        if (not isinstance(receipt, TransferRecord)
+                or any(getattr(receipt, k) != v for k, v in route.gateway().items())
+                or receipt.transfer_id != transfer_id or receipt.state is not TransferState.BRIDGED_CONNECTED
+                or receipt.connected_evidence_ref != connected_ref
+                or receipt.owner_epoch_before != admitted.owner_epoch
+                or receipt.owner_epoch_after != advanced.owner_epoch):
+            raise PermissionError("unverified transfer receipt")
+        if (self._resolve(route.binding.tenant_id, route.binding.provider_ref) != route
+                or self._verified_session(advanced) != session):
+            raise PermissionError("transfer binding changed")
+        return local, receipt
+
     def transfer_result(self, tenant_id, provider_ref, transfer_id, state, *, connected_ref=None):
-        route, _ = self._current(tenant_id, provider_ref)
-        self._require_projected(tenant_id, provider_ref)
+        key = tenant_id, provider_ref
+        admitted = self._routes.get(key)
+        if admitted is None:
+            raise PermissionError("admission identity changed")
+        self._require_projected(*key)
         status = {TransferState.RINGING: "RINGING", TransferState.BRIDGED_CONNECTED: "CONNECTED",
                   TransferState.FAILED_NO_AGENT: "FAILED", TransferState.CANCELLED: "FAILED"}[state]
-        if (state is TransferState.BRIDGED_CONNECTED) != bool(connected_ref):
-            raise ValueError("connected evidence mismatch")
-        # 供應商的回報可能早於受理結果落帳。
-        self.reconcile_transfer(tenant_id, provider_ref)
+        expected_local = record = None
+        if state is TransferState.BRIDGED_CONNECTED:
+            if not isinstance(connected_ref, str) or not connected_ref.strip():
+                raise ValueError("connected evidence mismatch")
+            route = self._resolve(*key)
+            expected_local, record = self._bridge_receipt(admitted, route, transfer_id, connected_ref)
+        else:
+            if connected_ref is not None:
+                raise ValueError("connected evidence mismatch")
+            route, _ = self._current(*key)
+        if record is None:
+            # 供應商的回報可能早於受理結果落帳。
+            self.reconcile_transfer(*key)
         with self.store.control(route) as (conn, voice):
             local = self.store.transfer_id(conn, route, transfer_id)
+            if record is not None and (local != expected_local or self._routes.get(key) != admitted):
+                raise PermissionError("transfer binding changed")
             voice.apply_transfer_result(conn, tenant_id=tenant_id, transfer_id=local, status=status,
                                         provider_result_ref=connected_ref or transfer_id)
-            record = self.boundary.apply_transfer_result(
-                **route.gateway(), transfer_id=transfer_id, state=state, connected_evidence_ref=connected_ref)
-        self._routes[tenant_id, provider_ref] = replace(route, owner_epoch=record.owner_epoch_after)
+            if record is None:
+                record = self.boundary.apply_transfer_result(
+                    **route.gateway(), transfer_id=transfer_id, state=state, connected_evidence_ref=connected_ref)
+        # 交還後仍可能收到舊轉接的相同終態。回原收據，但不可覆蓋已更新的通話及 Thread 權屬。
+        if record.owner_epoch_after == admitted.owner_epoch + 1 and self._routes.get(key) == admitted:
+            self._routes[key] = replace(admitted, owner_epoch=record.owner_epoch_after)
         return record
+
+    def _handback_receipt(self, route, session, advanced):
+        scope = route.gateway()
+        correlation = f"session:{route.binding.provider_ref}:epoch:{advanced.owner_epoch}"
+        matches = [cb for cb in self.boundary.list_callbacks(**scope)
+                   if isinstance(cb, CallbackRecord) and cb.event_type == "human_owner_released"
+                   and cb.correlation_ref == correlation]
+        if len(matches) != 1 or any(getattr(matches[0], k) != v for k, v in scope.items()):
+            raise PermissionError("unverified handback receipt")
+        payload = matches[0].payload
+        actor = payload.get("human_actor_ref") if isinstance(payload, dict) else None
+        refreshed = payload.get("refreshed_state_ref") if isinstance(payload, dict) else None
+        if (not isinstance(payload, dict)
+                or type(payload.get("owner_epoch")) is not int
+                or payload.get("owner_epoch") != advanced.owner_epoch
+                or not isinstance(actor, str) or not actor.strip()
+                or not isinstance(refreshed, str) or not refreshed.strip()
+                or self._resolve(route.binding.tenant_id, route.binding.provider_ref) != route
+                or self._verified_session(advanced) != session):
+            raise PermissionError("unverified handback receipt")
+        return actor, refreshed
 
     def release(self, tenant_id, provider_ref, transfer_id):
         """Thread RETURN authenticates the merchant. RESUME re-reads all five evidence groups."""
-        route, current = self._current(tenant_id, provider_ref)
-        self._require_projected(tenant_id, provider_ref)
-        if current.state is not SessionState.HUMAN_CONTROLLED:
+        key = tenant_id, provider_ref
+        admitted = self._routes.get(key)
+        if admitted is None:
+            raise PermissionError("admission identity changed")
+        self._require_projected(*key)
+        route = self._resolve(*key)
+        current, advanced = self._handoff_session(admitted, route, ControlOwner.AI)
+        if advanced is not None:
+            if current.state is not SessionState.ACTIVE:
+                raise PermissionError("inactive handback session")
+            replay = self._handback_receipt(route, current, advanced)
+            with self.store.control(route) as (conn, _):
+                _, _, epoch = self.store.handback(conn, admitted, transfer_id, replay=replay)
+                confirmed = replace(advanced, thread_epoch=epoch)
+                if route not in (admitted, confirmed) or self._routes.get(key) != admitted:
+                    raise PermissionError("handback binding changed")
+            self._routes[key] = confirmed
+            return current
+        if current.state is not SessionState.HUMAN_CONTROLLED or current.control_owner is not ControlOwner.HUMAN:
             raise PermissionError("not a connected human transfer")
         with self.store.control(route) as (conn, _):
             actor, evidence, epoch = self.store.handback(conn, route, transfer_id)

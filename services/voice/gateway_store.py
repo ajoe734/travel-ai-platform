@@ -3,10 +3,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid5
 
+from connectors.voice_gateway.types import VerificationTier
 from db.repository import case_repository, conversation_repository, outbox_inbox_repository, voice_repository
-from services.conversations import ownership
+from services.conversations import lease_operation_evidence, ownership
 from services.conversations.transfer_evidence import read_transfer_attempt_evidence, read_unlinked_dispatch
 from services.ops.canary import CanaryClosed, canary_open
 from services.voice.booking import booking_confirmation
@@ -44,8 +45,11 @@ class GatewayStore:
 
     def _lock(self, conn, route):
         b = route.binding
-        if conversation_repository.lock_thread(conn, b.thread_id)[0] != b.tenant_id:
+        tenant, environment = conversation_repository.lock_thread(conn, b.thread_id)
+        if tenant != b.tenant_id:
             raise PermissionError("foreign thread")
+        if environment == "PRODUCTION" and route.tier is not VerificationTier.REAL_MEDIA_CARRIER:
+            raise PermissionError("production voice requires a real media carrier")
         session = _existing_session(conn, b, b.provider_ref)
         if not session or session["id"] != route.session_id or session["transport"] != route.transport.value:
             raise PermissionError("foreign channel session")
@@ -166,39 +170,103 @@ class GatewayStore:
         取得驗證結果，維持既有字串契約供 gateway.py 與 handback 共用。"""
         return self.attempt_evidence(conn, route, transfer_id).transfer_id
 
-    def handback(self, conn, route, transfer_id):
-        local = self.transfer_id(conn, route, transfer_id)
+    def handback(self, conn, route, transfer_id, *, replay=None):
+        # 統一經由 attempt_evidence 核對原轉接與可信接通證據，移除重複的 voice_transfer 查詢。
+        transfer = self.attempt_evidence(conn, route, transfer_id)
+        if transfer.status != "CONNECTED" or not transfer.connection or not transfer.connection.verified:
+            raise PermissionError("unverified transfer connection")
+        local = transfer.transfer_id
         b = route.binding
         current = ownership.locked_lease(conn, b.thread_id)
-        session, case = voice_repository.lock_session_and_case(conn, **route.local())
-        if (current["state"] != "HUMAN_ACTIVE" or current["handoff_attempt"]["id"] != local
-                or session["status"] != "CLOSED" or not self.resume_reader
+        locked = voice_repository.lock_session_and_case(conn, **route.local())
+        if locked is None:
+            raise PermissionError("missing transfer session")
+        session, case = locked
+        committed = replay is not None and current["state"] == "AI_ACTIVE"
+        if not self.resume_reader:
+            raise PermissionError("unverified transfer handback")
+        if not committed and (current["state"] != "HUMAN_ACTIVE"
+                or current["handoff_attempt"] != dict(tenant_id=b.tenant_id, id=local)
+                or session["status"] != "CLOSED"
                 or case["current_owner"] != dict(actor_kind="HUMAN_MERCHANT", actor_id="transfer:" + local)
-                or not conn.execute("""SELECT 1 FROM voice_transfer WHERE tenant_id=%s AND id=%s
-                                       AND session_id=%s AND status='CONNECTED' AND provider_result_ref=%s""",
-                                    (b.tenant_id, local, route.session_id,
-                                     current["connected_evidence"]["id"])).fetchone()):
+                or not current["connected_evidence"]
+                or transfer.connection.provider_result_ref != current["connected_evidence"]["id"]):
             raise PermissionError("unverified transfer handback")
         prior = conn.execute("""SELECT owner_id::text FROM reply_lease WHERE tenant_id=%s AND thread_id=%s
                                 AND owner_epoch=%s AND state='AI_ACTIVE'""",
                              (b.tenant_id, b.thread_id, route.thread_epoch or route.owner_epoch - 1)).fetchone()
         if not prior:
             raise PermissionError("missing prior assistant")
+        # 同一轉接只交還一次。即使交易回滾，閘道保存的 RESUME 識別也能比對原本的交還。
+        human_epoch = current["owner_epoch"] - 2 if committed else current["owner_epoch"]
+        if human_epoch < 1:
+            raise PermissionError("unverified transfer handback")
+        evidence = str(uuid5(UUID(local), f"resume:{route.session_id}:{route.admission_epoch}:"
+                                          f"{route.owner_epoch}:{human_epoch}"))
+        return_id = str(uuid5(UUID(evidence), "return"))
+        if committed:
+            attempt = dict(tenant_id=b.tenant_id, id=local)
+            returned = lease_operation_evidence.read_lease_operation_evidence(
+                conn, tenant_id=b.tenant_id, thread_id=b.thread_id, event_id=return_id,
+                kind="RETURN", attempt=attempt, expected_epoch=human_epoch)
+            if (not returned.verified or not returned.actor or returned.resulting_epoch != human_epoch + 1
+                    or replay != (returned.actor["id"], evidence)
+                    or session["status"] != "ACTIVE" or session["case_owner_revision"] != case["owner_revision"]
+                    or case["current_owner"] != dict(actor_kind="AI_AGENT", actor_id=prior[0])):
+                raise PermissionError("unverified transfer handback")
+            event = ownership.LeaseEvent(
+                thread=current["thread"], attempt=attempt, event_id=evidence, kind="RESUME",
+                actor=dict(tenant_id=b.tenant_id, id=prior[0]), expected_epoch=human_epoch + 1)
+            self._verify_resume(conn, current, event)
+            return returned.actor["id"], evidence, current["owner_epoch"]
+        if replay is not None and replay != (current["owner"]["id"], evidence):
+            raise PermissionError("unverified transfer handback")
         common = dict(thread=current["thread"], attempt=current["handoff_attempt"])
         pending = ownership.apply_thread_event(conn, ownership.LeaseEvent(
-            **common, event_id=str(uuid4()), kind="RETURN", actor=current["owner"],
+            **common, event_id=return_id, kind="RETURN", actor=current["owner"],
             expected_epoch=current["owner_epoch"]))
-        evidence = str(uuid4())
         resumed = ownership.apply_thread_event(conn, ownership.LeaseEvent(
             **common, event_id=evidence, kind="RESUME", actor=dict(tenant_id=b.tenant_id, id=prior[0]),
             expected_epoch=pending["owner_epoch"]), resume_reader=self.resume_reader)
         revision = case_repository.take_over_ownership(
             conn, tenant_id=b.tenant_id, case_id=b.case_id, expected_owner_revision=case["owner_revision"],
             new_owner=dict(actor_kind="AI_AGENT", actor_id=prior[0]))
-        conn.execute("""UPDATE voice_session SET status='ACTIVE',case_owner_revision=%s
-                        WHERE tenant_id=%s AND id=%s AND status='CLOSED'""",
-                     (revision, b.tenant_id, route.session_id))
+        updated = conn.execute("""UPDATE voice_session SET status='ACTIVE',case_owner_revision=%s
+                                  WHERE tenant_id=%s AND id=%s AND status='CLOSED'""",
+                               (revision, b.tenant_id, route.session_id))
+        if updated.rowcount != 1:
+            raise PermissionError("unverified transfer handback")
         return current["owner"]["id"], evidence, resumed["owner_epoch"]
+
+    def _verify_resume(self, conn, current, event):
+        """已提交的交還僅核對歷史及當次授權，不重建租約或增加案件版本。"""
+        tenant = event.thread["tenant_id"]
+        rows = conn.execute(
+            """SELECT payload FROM outbox_event WHERE tenant_id=%s AND aggregate_type='Thread'
+               AND aggregate_id=%s AND event_type='Thread.LeaseEvent' AND schema_version='1.1'
+               AND (payload->>'event_id'=%s OR (payload->>'kind' NOT IN ('BUSY', 'NO_ANSWER', 'DISCONNECT')
+                    AND payload->'owner_epoch'=to_jsonb(%s::numeric))) LIMIT 2""",
+            (tenant, event.thread["id"], event.event_id, event.expected_epoch + 1)).fetchall()
+        payload = rows[0][0] if len(rows) == 1 else None
+        if (not isinstance(payload, dict) or payload.get("event_id") != event.event_id or payload.get("kind") != event.kind
+                or payload.get("actor") != event.actor or payload.get("attempt") != event.attempt
+                or payload.get("accepted") is not None or payload.get("connected") is not None
+                or payload.get("state") != "AI_ACTIVE" or type(payload.get("owner_epoch")) is not int
+                or payload["owner_epoch"] != event.expected_epoch + 1
+                or not isinstance(payload.get("reads"), dict)
+                or set(payload["reads"]) != {"updates", "sources", "authorization", "work", "receipts"}):
+            raise PermissionError("unverified transfer resume")
+        # 舊參照只證明當時讀過。五項現在仍須用當次可信讀取器分別查證。
+        def historical(name, *_):
+            ref = payload["reads"].get(name)
+            if not isinstance(ref, dict):
+                raise PermissionError("missing handback evidence")
+            return ref
+
+        ownership.read_resume_evidence(event, historical)
+        ownership.read_resume_evidence(event, self.resume_reader)
+        ownership.check_ai_reply(current, tenant_id=tenant, now=ownership.database_now(conn),
+                                 thread=event.thread, owner=event.actor, expected_epoch=event.expected_epoch + 1)
 
     def record(self, route, event, result, *, retain):
         key = str(uuid5(UUID(route.session_id), f"{event.connection_generation}:{event.source_event_id}"))

@@ -7,7 +7,7 @@ binding. Transport identifiers alone never establish a carrier connection.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Callable
 
 from db.repository import case_repository, fulfillment_repository, outbox_inbox_repository, voice_repository
@@ -20,7 +20,7 @@ from .errors import (PaymentHandoffOwnershipRejected, ResumeChallengeRejected,
                      VoiceSessionNotFound, VoiceStateConflict)
 from .media import TEXT, MediaPolicy, PolicyLookup, policy_for
 from .query_progress import apply_progress
-from .transfer_followup import GrantLookup, retain_followup
+from .transfer_followup import GrantLookup, retain_followup, utc_now
 from .validation import confirmed_fields_are_valid, payment_link_is_safe
 from .thread_binding import TrustedVoiceBinding, bind_voice_session
 from .gateway_receipt import (OperationReceiptReader, TrustedGatewayReceiptBinding,
@@ -40,7 +40,7 @@ class VoiceService:
                  consent_verifier: Verifier | None = None, minimum_confidence: float = 1.0) -> None:
         if type(minimum_confidence) not in (int, float) or not 0 < minimum_confidence <= 1:
             raise ValueError("invalid confidence threshold")
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._clock = clock if clock is not None else utc_now
         self._media_policy = media_policy_lookup
         self._on_duty = on_duty
         self._contact_grant_lookup = contact_grant_lookup
@@ -201,7 +201,7 @@ class VoiceService:
         proof = self._verifier(tenant_id, turn["transcript_ref"])
         quote = fulfillment_repository.get_quote_snapshot(conn, tenant_id=tenant_id, quote_id=quote_id)
         return consent_evidence(proof=proof, quote=quote, session=session, case=case, turn=turn,
-                                now=datetime.now(timezone.utc), minimum_confidence=self._minimum_confidence)
+                                now=self._clock(), minimum_confidence=self._minimum_confidence)
 
     def verify_consent(self, conn: Any, *, tenant_id: str, case_id: str, session_id: str,
                        turn_id: str, current_quote_id: str) -> dict[str, Any] | None:
@@ -225,6 +225,8 @@ class VoiceService:
         turn = voice_repository.latest_turn(conn, tenant_id=tenant_id, session_id=session_id, shared=True)
         if not turn or turn["id"] != turn_id or not isinstance(turn["confirmed_fields"], dict):
             return None
+        # 查核只使用本次的副本，保留儲存的同意及原逐字稿欄位供原鍵重讀。
+        turn = dict(turn, confirmed_fields=turn["confirmed_fields"].copy())
         stored = turn["confirmed_fields"].pop("consent", None)
         if not isinstance(stored, dict) or stored.get("quote_id") != current_quote_id:
             return None
@@ -255,12 +257,16 @@ class VoiceService:
             raise VoiceStateConflict("stale demand revision")
         if voice_repository.resume_count(conn, tenant_id=tenant_id, session_id=session_id) != expected_resume_count:
             raise VoiceStateConflict("stale resume count")
-        prior, next_revision = case_repository.revise_demand_with_prior(conn, tenant_id=tenant_id, case_id=case["id"])
-        voice_repository.interrupt_for_new_demand(
-            conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,
-        )
-        continuation(conn, session, "CORRECTED", None)
-        return next_revision
+        # 呼叫端即使在租戶交易內接住續接錯誤，也不能只提交需求改版或中斷播放。
+        with conn.transaction():
+            prior, next_revision = case_repository.revise_demand_with_prior(
+                conn, tenant_id=tenant_id, case_id=case["id"],
+            )
+            voice_repository.interrupt_for_new_demand(
+                conn, tenant_id=tenant_id, case_id=case["id"], prior_demand_revision=prior,
+            )
+            continuation(conn, session, "CORRECTED", None, clock=self._clock)
+            return next_revision
 
     def issue_resume_challenge(self, conn: Any, *, tenant_id: str, session_id: str, proof: str, expires_at: str) -> str:
         locked = voice_repository.lock_session_and_case(conn, tenant_id=tenant_id, session_id=session_id)
@@ -290,7 +296,9 @@ class VoiceService:
                 )
                 if not session:
                     return None
-                return dict(session, continuation=continuation(conn, session, "RESUMED", self._contact_grant_lookup))
+                return dict(session, continuation=continuation(
+                    conn, session, "RESUMED", self._contact_grant_lookup, clock=self._clock,
+                ))
         except LookupError as exc:
             raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc:
@@ -303,7 +311,7 @@ class VoiceService:
                     conn, tenant_id=tenant_id, session_id=session_id, command="disconnect",
                 )
                 return dict(session, continuation=continuation(
-                    conn, session, "DISCONNECTED", self._contact_grant_lookup,
+                    conn, session, "DISCONNECTED", self._contact_grant_lookup, clock=self._clock,
                 ))
         except LookupError as exc: raise VoiceSessionNotFound(str(exc)) from exc
         except RuntimeError as exc: raise VoiceStateConflict(str(exc)) from exc
@@ -352,7 +360,7 @@ class VoiceService:
             retain_followup(
                 conn, tenant_id=tenant_id, case_id=outcome["case_id"], session_id=outcome["session_id"],
                 transfer_id=transfer_id, reason=reason, provider_result_ref=outcome["provider_result_ref"],
-                lookup=self._contact_grant_lookup,
+                lookup=self._contact_grant_lookup, clock=self._clock,
             )
         elif status == "CONNECTED":
             # 保留鎖內判定，後續人工接手不能改寫這次接通的權屬證據。

@@ -32,6 +32,55 @@ thread/session ingress 或新渠道的實作範本。預設值仍為 app-role �
 5. transaction commit 後才 ACK provider。ACK 遺失時，重送取得 durable duplicate 並重新
    ACK；結果未知時先讀 inbox/receipt，不能改 key 重送。
 
+## FV1-UI-THREAD-CONTENT 受管正文保存
+
+基線 `origin/dev`（`b7c88a38`），整合 Codex（ajoe734）草案 `89fcdccb`、`63dd545e`、`4762f189`、`41fa670a`。
+部署端於 [ThreadRuntime](../../../services/application/threads.py) 提供可選的
+`retain_until(conn, key, event_type)`。它只依當前據點交易與唯一受管事件，
+回傳含時區的保存截止時間或 `None`。不得在交易中呼叫外部網路，亦不核發同意或讀取權限。
+未配置、無同案事件、共用引用不明、僅附件、METADATA_ONLY 或期限已屆時，
+不在 `conversation_content` 保存正文。此設定不改變前述原始 inbox 證據與去重契約。
+
+- [簽章文字收件](../../../services/conversations/ingress.py) 先完成原事件與 outbox 投影，
+  再依新事件解析 ContentKey，連同已驗簽的附件中繼資料重算正文雜湊。HTTP、渠道和模型都不能
+  指定政策或延長期限。首次寫入在同一個交易標記 PROCESSED 前完成，失敗一併回滾且不 ACK。
+  重送不重新決策或補存舊內容。真人回覆使用相同政策，與既有回覆事件及排隊同交易。
+- AI 回覆（`AI_RESPONSE`）沿用同一 `retain_until` 政策於原建立交易內留存：`ThreadRuntime.run_turn`
+  的 `knowledge.append_response` 路徑接受 `TextReplyResult`（將 `event` 與 `rendered_text` 一併交由
+  `retain_content` 留存，傳入純 `dict` 時不寫入）；`delivery` 路徑讀取 `delivery(conn, result)` 的
+  `rendered_text`（移出後再交 `submit_customer_reply`）並以該事件 `envelope` 在原交易留存。
+  雜湊不符或政策期限無效時回滾原交易，不外呼派送。
+- 共用渠道僅在已驗證的 TRANSCRIPT 封套與事件均允許保存，且同案同會話的最終語音回合
+  仍有對應 `transcript_ref` 時，才可保存符合事件雜湊的文字。錄音與逐字稿分別判定。
+  既有閘道只有錄音參照，此入口不接受音訊上傳、不讀取外部網址、不推定錄音同意。
+- 保存與讀取分開。工作台 `GET` 與 `HEAD` 仍須核對目前成員、可見事件、內容雜湊、
+  `CASE_REVIEW` 同意及授權。管理端核發與撤回仍在本應用外（`0018` 已由 #567 併入）。
+  [模擬驗收](../../../tests/full_v1/application/test_thread_capture.py) 覆蓋簽章、附件、
+  去重、回滾與逐字稿。[PG 驗收](../../../tests/db/full_v1_application/test_thread_content_pg.py)
+  以管理連線模擬外部授權，透過相同 HTTP 入口收件、讀取及重驗撤回。
+
+### 同一逐字稿事件的受管錄音
+
+合成音訊只在測試端提供。部署端可在既有 ThreadRuntime 注入
+`recording_source(conn, key, turn_id, manifest_ref)`。它依受信任的本地目錄重讀當前同意及已備妥的片段，
+回傳 [`RetainedRecording`](../../../services/conversations/content_access.py) 或 `None`。
+交易中不連外，不接收 HTTP 上傳。未提供目錄就不保存錄音。
+
+- 只在新建的 `TRANSCRIPT` 內沿用同一個 ContentKey，鎖定同案的最終回合與通話。
+  會話須符合[錄音政策](../voice/recording_policy.md)且正在錄音。驗簽收件的
+  `media_references` 須有唯一的 `CASE_REVIEW` 項，保存狀態為 `RETAINED`，引用與授權清單相符。
+- 補充回合與事件的文字引用不同時的處理：`voice_turn.transcript_ref` 缺少或不同於事件的
+  `content_ref.id` 時，略過文字保存。錄音仍依當前事件的 ContentKey、回合、授權清單與片段雜湊
+  逐一查核。其他事件或回合的片段不可代用，即使兩者來自同一通話。
+- 核對租戶、通話、事件、回合、告知播放證據（`notice_ref` 須以 `{catalog_id}:` 開頭）、
+  按鍵或口頭同意及當前的錄音狀態。正式環境另要求 `REAL_MEDIA_CARRIER`。
+  錄音的保留截止時間、SHA-256 與 PCM WAV 均須有效。缺件、撤回或不相符即略過錄音，
+  逐字稿仍依原有政策判定。
+- 收件只留引用及雜湊，位元組透過原 `store_content` 在同一交易保存。失敗不 ACK，
+  成功後重播不補寫。錄音授權不授予播放權，仍由管理端逐事件、用途及位元組核發同意。
+  [應用測試](../../../tests/db/full_v1_application/test_thread_content_pg.py) 使用既有
+  `GET` 和 `HEAD` 驗證跨店拒絕、播放與單獨撤銷。
+
 ## 順序、投影與交付
 
 - canonical thread sequence 和 session channel sequence 應由同一 durable source event 的
@@ -66,6 +115,71 @@ thread/session ingress 或新渠道的實作範本。預設值仍為 app-role �
 正式收據仍以 attempt 為事件 ID、reply 為 aggregate。寫入收據和查核結果時按
 reply 序列化，查核後重播讀取既有結果。只有 Recorded 的舊資料仍可重播。
 回復時應先停止投遞並核對尚無結果的 Started，舊版無法辨識這些進行中的嘗試。
+
+## FV1-RETIRE-DUPLICATES-DEV-7 文字回覆與投遞收據
+
+2026-12-30，基線為 `origin/dev@88d036d31ddf37421ce3c6acd5365c7d1120c4eb`。
+只接回 Codex 草稿 `8424cf5d859979c73f89d26ac339383bd99bb99b` 的文字投影、
+投遞驗證和相關測例，另補 PostgreSQL 回歸。保留原事件、公開函式簽名、schema 版本與外部契約，
+無 migration。依 SA FR-03、SA-AT-046、[ADR 0002](../../../docs/adr/0002-external-results-and-evidence.md)
+及 [ADR 0007](../../../docs/adr/0007-canonical-inbound-conversation-projection.md) 執行。
+
+### 歷史事件的判定
+
+[submit_customer_reply](../../../services/conversations/delivery.py) 在同租戶內核對原 reply、attempt、
+retry key、correlation 和 payload hash。寫入與讀回共用 `_validate_receipt`，兩個時間均須含時區。
+缺件、型別錯誤或識別衝突時保留原始紀錄，停止處理，派送與查核回呼都不執行。
+
+| 事件 | 可接受的證據與重播結果 |
+| --- | --- |
+| `DeliveryAttemptStarted` | 只保存啟動資料。沒有 Recorded 時依啟動時間回傳 `UNKNOWN`，不接受夾帶的狀態或供應商欄位。 |
+| `DeliveryAttemptRecorded` | 允許 `QUEUED`、`ACCEPTED`、`DELIVERED`、`FAILED`、`UNKNOWN`。舊資料可無 Started。供應商訊息識別與版本可缺省、為 null 或字串。只有 `UNKNOWN` 可用原鍵查核。 |
+| `DeliveryAttemptReconciled` | 沿用 Recorded 的時間與供應商欄位規則，排除 `UNKNOWN`。以 causation 與 payload 的 attempt 識別找回並核對 correlation，須有對應的啟動或投遞紀錄。已查回就回傳同一收據。 |
+
+查核未得結果時保留原狀。中斷後若只見 Started，查回可直接追加 Reconciled，
+不補造 Recorded。三階段都不推定 `READ`，已讀仍有獨立的來源與能力檢查。
+
+### 正式入口與刪改清單
+
+- [文字編排](../../../services/conversations/text.py) 的 `prepare_text_ai_reply_event` 和
+  `record_text_human_reply_event` 移除各自的事件字典與主線重建，改用 `_reply_event` 核對
+  actor、租約、服務時鐘、owner epoch、Case、因果與序號。`_append_reply` 對最終文字計算
+  SHA-256，`_append_text_event` 沿用驗證後的獨立副本與前版歷史，事件和回傳主線互不共用可變資料。
+  AI 固定對客，真人可寫內部備註。對客回覆依目標 session 的實際收件人與用途查同意，內部備註不得投遞。
+- 刪除 `_event_source_key`、`_next_channel_sequence` 和重複的 `RETENTIONS` 檢查。
+  入站與回執以 `_find_source_event` 查原五元鍵，和回覆共用 `_channel_sequence`。
+  [共用驗證](../shared/validation.py) 已深複製主線，移除衍生的 `operations` 後才追加。
+  投遞移除未經驗證的直接重建和查核寫入的逐欄複製。
+- `git diff 8424cf5d^ 88d036d3 -- services/conversations/text.py` 顯示三處差異。
+  只有提供 `previous_thread` 才有前版投影，重播仍回原主線副本且不續接。提案四份快照須同時齊備，
+  只要有 proposal 就核對當前提案與實際回覆綁定，不能因缺 `agent_context` 跳過。
+  [repository](../../../db/repository/outbox_inbox_repository.py) 實際回傳 `InboxOutcome`，
+  關單以 `require_row()` 取已正規化的原 ID，保留重複、隔離及可恢復狀態的分流。
+- 反查 `git grep -nE 'prepare_text_ai_reply_event|record_text_human_reply_event|submit_customer_reply' -- '*.py'`。
+  [ThreadRuntime.reply](../../../services/application/threads.py) 直接呼叫真人入口並透過
+  [append_event](../../../db/repository/conversation_repository.py) 寫入。`run_turn` 接受注入的
+  `TextReplyResult` 或事件，投遞路徑核對既有 AI 事件後呼叫 `submit_customer_reply`。
+  庫內未找到直接呼叫 AI 文字建構函式的非測試程式，故以該公開入口與 PG repository 分別驗證。
+  `ThreadRuntime.project`、`_verify_reply_delivery_usage`、`measure_unresolved` 仍讀原 outbox。
+  `git grep -nE '\b(_event_source_key|_next_channel_sequence)\b' -- '*.py'` 無殘留（退出 1）。
+
+### 修復與驗收紀錄
+
+本機 Python 3.12.3，依 `db/requirements.txt` 安裝相依。以下 pytest 路徑從儲存庫根目錄執行，
+除指定修前版本外，程式與測試為 `d38013fdee766449cc698e929560164cde68ae63`。
+只用合成資料及供應商回呼，模擬 outbox 的測試不作為 PostgreSQL 驗收。
+
+| 觸發情境／驗收項 | 修改與修前結果 | 命令與修後結果 | 待驗範圍 |
+| --- | --- | --- | --- |
+| 1．舊 Recorded 接受 READ、無時區時間、數字訊息識別 | 在基線只加指定三例，`b967838a` 三例均未拋 ValueError，退出 1。`ab14a380` 改走 `_stored_receipt` | `python3 -m pytest -q tests/full_v1/conversations/test_durable.py::test_reply_replay_checks_recorded_evidence_without_dispatch` 同三例通過，退出 0。後續擴至兩種收據，逐次確認零外呼 | 不含真實渠道 |
+| 2．三階段與中斷復原 | `550f7768` 模擬錯置結果及不符的查核識別，3 失敗、43 通過，退出 1。`f947f62b` 拒絕破損及孤立查核 | `python3 -m pytest -q tests/full_v1/conversations/test_durable.py` 47 通過，退出 0。涵蓋合法舊資料、原鍵查無結果、查回後不再外呼 | 實際 SQL 另見下列 PG 案例 |
+| 2、3．app_role、RLS、重連防重 | [文字 PG](../../../tests/db/full_v1_conversations/test_text_channels_pg.py) 以正式 writer 建立歷史，模擬外部已收後斷線，用另一連線查回，重驗跨店、原鍵與雙角色事件唯一性。[投遞 PG](../../../tests/db/full_v1_delivery/test_customer_reply_delivery_pg.py) 涵蓋並行與重啟 | 分別執行 `python3 -m pytest -q -rs tests/db/full_v1_conversations/test_text_channels_pg.py` 和 `python3 -m pytest -q -rs tests/db/full_v1_delivery/test_customer_reply_delivery_pg.py`，12 與 11 項全略過，退出均為 0 | VM 未設 `ENG02_ADMIN_DATABASE_URL` 或 `DATABASE_URL`，待同候選 hosted PostgreSQL 16 |
+| 3．雙角色投影 | `ab14a380` 加草稿斷言與 `382bf144` 整併後均跑過租約、提案、READ、關單四檔 21 項。新增角色錯置、重複 ID、渠道序號與缺少提案上下文回歸 | `python3 -m pytest -q tests/full_v1/conversations/test_text_lease_clock.py` 8 通過。分跑 `tests/full_v1/conversations` 528 通過、`tests/full_v1/delivery` 94 通過，退出均為 0。單檔已含於目錄 | 無實際對客訊息 |
+| 4．呼叫端與相容 | 上述反查及 `git diff --check 88d036d3`。重查 DEV 至 DEV-6 已合併的 #545、#569、#574、#602、#616、#624，未套整支草稿 | `python3 -m pytest -q tests/full_v1/application/test_{threads,thread_capture,thread_content}.py tests/full_v1/billing/test_thread_usage_cost.py tests/full_v1/ops/test_canary_flags_and_telemetry.py` 167 通過。`python3 scripts/validate_repository.py`、Python 語法與差異檢查均退出 0 | 最終 head、PR 實際檢出版本與快速檢查見本卡交審紀錄。Claude2 獨審及核准後同版完整 CI 由候選流程記錄 |
+
+母卡 `FV1-RETIRE-DUPLICATES` 從[統一對話退役手冊](../../../docs/operations/unified-conversation.md)第 5 節接回。
+保留 `FV1-UI-MERCHANT`、`FV1-UI-OPERATIONS` 與母卡全部驗收。逐租戶渠道停寫、授權環境
+零流量、零在途、PENDING／UNKNOWN 清零及回復演練仍待外部證據。本卡未退役渠道或部署服務。
 
 ## PR #319 退修證據
 
