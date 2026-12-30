@@ -1,5 +1,57 @@
 # Full V1 互動元件與證據對照
 
+## FV1-UI-MERCHANT-DEV-6 商家工作台設定、渠道連線與持續授權接線
+
+基線：`origin/dev` `2a252b73`（含 `#639` 據點三組受管 HTTP 與交易契約、`#638` 移除模擬審核入口、`#630` 瀏覽器鎖順序修復、`#612` 旅客單一入口、`#603` 工作台內容、`#598` 單一工作台、`#539` 同源隔離登入、`#523` 重繪與原鍵查核）。
+母卡與接回位置：母卡 `FV1-UI-MERCHANT` 保留導入、來源、銷售履約收款關聯與舊訂單整體驗收；本卡只承接預設商家工作台的三組（`settings`、`connection`、`rules`）正式讀寫接線、拒絕與瀏覽器／隔離 PostgreSQL 驗證腳本，接回位置為 `clients/full_v1/{merchant,forms,application,interaction,thread-workbench}.mjs`、`tests/full_v1_interaction/*` 與 `tests/full_v1_browser/{api_server.py,api.spec.mjs}`。
+原作者歸屬：自 `codex/fv1-ui-merchant-622-integration-draft`（`99eaa3f2866125b5847c86596a2451d9739a9b25`）與 `.artifacts/project-audit-20261227/changes.json` 的 `merchant_622` 僅移植三組尚缺增量，保留原作者 `Codex <codex@localhost>` 與先前貢獻者 `ajoe734 <169176954+ajoe734@users.noreply.github.com>` 之 `Co-authored-by`／`Original-Commits`／`Original-LLM-Agent` 資訊。
+
+### 排除範圍與歷史回歸核對
+
+- **未引入／由其他卡處理**：未新增或匯入 `onboarding.mjs`、`operations.mjs`、題庫流程、`metrics`/`support`/`onboarding` 據點視圖、`AgencyScenario` 或詢價／訂位／退款按鈕；未修改 `services/*`、`tests/full_v1_interaction/workbench_decisions.test.mjs`、`tests/full_v1_browser/server.mjs` 與 `tests/full_v1_browser/workbench.spec.mjs`。
+- **歷史回歸保留確認**：
+  - `#523`：重繪後欄位重設（`#member-role-*`、`#notice-*`、`#rule-confirmed`）與原鍵查核保留。
+  - `#539`：同源隔離登入與 `X-Store-Snapshot` 檢查保留。
+  - `#598`：單一工作台入口與 `thread_workbench_dom` **89/89**（對齊固定基線 `867d35bb`）保留。
+  - `#603`、`#612`：內容檢視與旅客單一入口、`workbench_decisions` **208/208** 保留。
+  - `#630`：`tests/full_v1_browser/api_server.py` `Scenario.__init__` 先釋放 `pg_advisory_lock(61)` 再進入 `organization_admin` 的順序完整保留。
+  - `#638`：`tests/full_v1_interaction/test_client.py` `_work_readbacks` 續用 `channel.advance_review(...)`，全倉掃描無 `simulate_channel_review_result`。
+  - `#639`：三組 HTTP 契約、F1 改綁後綁定證據查核與 F2 `overlapping_rules` 敏感欄位過濾對齊完成。
+
+### UI／旅程、正式 HTTP 路徑與鍵盤／窄屏操作
+
+- **UI／旅程**：`UI-19`～`UI-21`、`J-16`（沿用預設 `application(fetchSession)`、`Interaction`、`forms.mjs` 與 `thread-workbench.mjs`，不允許透過注入 `domains` 代替正式請求）。
+- **正式 HTTP 路徑**（均經 `X-Store-Snapshot` 核對選店快照；寫入帶 `Idempotency-Key`；`rules.save` 另帶 `X-Approval-Nonce`）：
+  - 設定、成員、交接、用途匯出、通知與計費稽核：`GET /v1/settings`、`POST /v1/settings/{permissions,recover,export,notifications}`。
+  - 渠道連線、逐操作可用性與改綁查核：`GET /v1/connection`、`POST /v1/connection/{pause,renew}`。
+  - 持續授權規則與跨版本重疊段：`GET /v1/rules`、`POST /v1/rules/{preview,save,pause,resume,withdraw}`。
+- **桌面鍵盤與窄屏觸控操作**：
+  - 桌面鍵盤（`FLOW-01` `test.step`）：以 `Enter`／`Space` 操作三組入口、`permissions`、`export`、通知偏好勾選（`#notice-*`）與儲存（`#notifications-*`）、連線暫停／重查／恢復、規則預覽／確認（`#rule-confirmed`）／核准／暫停／恢復／撤回、切店（`#store-choice` → `#switch-store-btn`）與登出清理。
+  - 窄屏觸控（`TOUCH-FLOW` `test.step`，320px）：掛載 `watchTouch` 確認單指受信任事件落在對應按鈕 `id`，每頁核對 `document.documentElement.scrollWidth <= window.innerWidth`。
+
+### 刪改清單
+
+- **新增** `clients/full_v1/merchant.mjs`（398 行）：移植 `memberSettings`、`channelConnections`、`rulesView`、`MEMBER_ROLE`、`STORE_CONFIRM`、`renderMembers`、`renderConnections`、`renderRules`；新增 `overlappingRules(rows)` 嚴格白名單驗證 `#639` F2 `overlapping_rules`（拒收 `root_business_key`/`approval_id`/`authorization_id`/未知鍵與重複 `(rule, revision, policy_version)`），並於 `renderRules` 預覽區顯示 `#rule-overlapping`；為通知偏好按鈕補上固定 `id="notifications-${row.version}"` 供觸控與無障礙事件核對。
+- **修改** `clients/full_v1/forms.mjs`：更新 `groups.{settings,connection,rules}` 為現行 `#639` 動作集合，移除已淘汰動作 `connection.{connect,inspect,reconcile}`、`settings.{correct,erase,notify,dispute}`；匯出 `fields`、`canExportSource`、`activeMember`、`reviewable`、`storeChange`、`storeChangeAllowed`，並補齊 `settings.notifications`、`settings.permissions` 與 `connection` 參數驗證。
+- **修改** `clients/full_v1/application.mjs`：匯出 `availableView(context, group)`；在 `domainFor` 阻擋注入覆寫 `settings`/`connection`/`rules`；`read()` 與 `command()` 接回三組正式 HTTP、權限、快照、`X-Approval-Nonce` 與 `overlappingRules` 回應核對。
+- **修改** `clients/full_v1/interaction.mjs`：`resend()`、`#load()`、`submit()` 支援 `storeChange`、`rules.preview` 收據核對（設定 `#approval` 與 `overlapping_rules`）及 `UNKNOWN` 結果查回／失效版本阻擋重送。
+- **修改** `clients/full_v1/thread-workbench.mjs`：新增 `STORE_VIEWS`、`STORE_WRITES`、`renderStore`、`refreshStore`、`submitStore` 與 `storeReceipt` 生命週期（切店、換 token、`SIGNED_OUT`/`DENIED`/`EXPIRED` 立即清除），並於 `render()` 重繪後重設 `#member-role-*`、`#notice-*`、`#rule-confirmed`。
+- **測試與門檻相容**：
+  - `tests/full_v1_interaction/interaction.test.mjs`：**55 → 87 案**（`J-16` 移出注入路徑並新增 32 案涵蓋注入免疫、淘汰動作拒收、`available_views`／唯讀／角色門檻、成員到期交接與遺失回應、連線逐操作可用性／改綁阻擋、規則重疊段／敏感欄位／重複鍵／短期限／排程撤回、來源匯出／費用明細、通知偏好與 A→B→A `X-Store-Snapshot`）。
+  - `tests/full_v1_interaction/node_tap.py`：`CASES["interaction"]` 由 `55` 更新為 `87`（`thread_timeline: 31`、`thread_workbench_dom: 89`、`workbench_decisions: 208` 維持不變）。
+  - `tests/full_v1_interaction/application.mjs` 與 `tests/full_v1_interaction/test_client.py`：新增 7 個測試函式（16 筆參數化案例）經 Python→Node 正式 WSGI 驗證三組控制、改綁、重疊規則、切店與等待期間撤權。
+  - `tests/full_v1_browser/api_server.py`：新增 `MerchantControlsScenario(Scenario)`（保留 `#630` 鎖順序，為 3 個登入 token 各開獨立連線並於 `close()` 關閉），註冊 `merchant` 情境及 `rebind_connection`/`restore_connection_binding` 指令。
+  - `tests/full_v1_browser/api.spec.mjs`：頂層 `test(` 維持 **32 筆**；`open` fixture 處理 `facts.merchant_controls`、`SRC-01` 加入 `merchant.mjs` SHA-256 核對、新增 `merchantControls` 並以 `test.step` 掛入 `FLOW-01`（鍵盤）與 `TOUCH-FLOW`（320px 觸控）。
+
+### §0.7 缺陷重現與驗證對照表
+
+| 項目／驗收 | 檔案位置 | 舊版重現 → 修正版結果 | 本機驗證命令與結果 | 未驗項／限制 |
+| --- | --- | --- | --- | --- |
+| 預設工作台三組入口零請求（驗收 1） | `clients/full_v1/{application,forms,merchant,interaction,thread-workbench}.mjs` | 基線 `2a252b73` 以具 `workbench:read`＋`workbench:write` 之 `MERCHANT_USER` 呼叫預設 `application(fetchSession).read`：`rules`/`settings`/`connection` 全數拋 `CAPABILITY_UNAVAILABLE` 且請求數 **0** → 修正後：假 `domains` 被忽略、無 `available_views` 仍拋 `CAPABILITY_UNAVAILABLE` 且 **0 請求**、具 `available_views` 則發出正式 `GET /v1/{rules,settings,connection}` | Default-entry Node probe：**退出碼 0**（`default-entry probe OK`）；`node --check` 8 檔：**退出碼 0** | 外部真實部署與正式供應商未驗 |
+| 設定、連線與持續授權契約＋重疊段／改綁／撤權（驗收 2～4） | `clients/full_v1/merchant.mjs`、`tests/full_v1_interaction/{interaction.test.mjs,application.mjs,test_client.py,node_tap.py}` | 補齊 `overlappingRules()` 敏感欄位與重複鍵拒收、改綁未補證據禁恢復、A→B→A 切店快照隔離與撤權重查清空 | `/tmp/venv/bin/python -m pytest -q tests/full_v1_interaction/test_node_tap.py tests/full_v1_interaction/test_client.py tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`：**103 passed, 59 warnings**（退出碼 0；含 `interaction` 87/87、`thread_timeline` 31/31、`thread_workbench_dom` 89/89、`workbench_decisions` 208/208）；商家與選店應用單元測試 4 檔：**144 passed, 17 warnings**（退出碼 0） | 模擬 SQL／記憶體 WSGI，非真實 PG 實跑 |
+| 瀏覽器與隔離 PG 情境腳本（驗收 4～5） | `tests/full_v1_browser/{api_server.py,api.spec.mjs}`、`clients/full_v1/merchant.mjs` | 新增 `MerchantControlsScenario` 與 `FLOW-01`/`TOUCH-FLOW` 商家三組 `test.step`、`SRC-01` 加入 `merchant.mjs`、`notifications-*` 補固定 `id` | `py_compile`、`symtable`、`importlib` 載入、14 項 `inspect.signature` 核對、`workbench_assets` 驗證 `/merchant.mjs`（30882 bytes）、`#630` 鎖順序檢查、`node --check api.spec.mjs`、`grep -c "^test("` = **32**：全數**退出碼 0** | **VM 禁止 PG／Playwright／Docker**：真實 PG（`db-repository-tests`）與三瀏覽器 Playwright（`workbench-api-browser`／`workbench-browser`）**本機 NOT RUN**，待異家獨審核准後由 hosted `ci-full` 實跑 |
+| 淘汰舊路徑、範圍與機密檢查（驗收 6） | 全異動範圍（12 檔，均在 `write_scopes` 內） | 確認三組舊動作、`simulate_channel_review_result`、`onboarding.mjs`、`operations.mjs` 均無殘留（`forms.mjs` 僅保留 `travelerWork.correct`） | `python3 scripts/validate_repository.py`（12 原檔、1737 連結、5 JS）、`python3 scripts/check_secret_hygiene.py`、`git diff --check origin/dev`：全數**退出碼 0** | 完整 `ci-full` 待核准後觸發；實體手機／桌面裝置與真實外部交易未驗 |
+
 ## FV1-UI-TRAVELER 旅客單一入口與雙角色接續
 
 基線：`origin/dev` `a1fc3386`（含 `#564` `80612611`、`#598` `FV1-UI-WORKSPACE`、`#603` `FV1-UI-THREAD-CONTENT`、`#604` `6454fb71`）。

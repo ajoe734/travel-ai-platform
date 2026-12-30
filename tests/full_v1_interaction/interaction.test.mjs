@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { application } from '../../clients/full_v1/application.mjs';
 import { Interaction } from '../../clients/full_v1/interaction.mjs';
+import { mount } from '../../clients/full_v1/thread-workbench.mjs';
+import { environment } from './workbench_dom.mjs';
 
 const merchant = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
@@ -54,8 +56,6 @@ const journeys = [
     { newUse: false, history: '成交證據' }, { newUse: false, pending: '舊操作待查' }, 'reread'],
   ['J-15', 'work', 'take-over', { case_id: 'case', reason: '人工核對' }, { owner: 'AI' },
     { owner: '我', aiReply: false }, { owner: '其他人', aiReply: false }, 'verify'],
-  ['J-16', 'connection', 'renew', { channel: 'OTA' }, { authorization: '失效' },
-    { checked: '已生效', charges: 1 }, { checked: '未知', charges: 1 }, 'reconcile'],
 ];
 
 for (const [journey, group, action, body, before, normal, exception, follow] of journeys) {
@@ -269,8 +269,8 @@ test('同行程提交晚到不覆蓋切店後資料，返回期間不可重送',
 test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文字添加操作', async () => {
   for (const [group, action, body] of [
     ['outcomes', 'recalculate', { period: '本月' }], ['knowledge', 'correct', { value: '含早餐', applies_to: '官網' }],
-    ['relationships', 'report', { reason: '供應方不同' }], ['rules', 'preview', { rule: '僅本店' }],
-    ['settings', 'dispute', { charge: 'c', reason: '金額' }], ['support', 'open', { purpose: '通知失敗', expires_at: '2099-12-24T00:00:00Z' }],
+    ['relationships', 'report', { reason: '供應方不同' }],
+    ['support', 'open', { purpose: '通知失敗', expires_at: '2099-12-24T00:00:00Z' }],
   ]) {
     const ui = new Interaction();
     let actual;
@@ -625,4 +625,806 @@ test('受管選店回應晚於登出及再次登入，不能載入舊目的店',
   await switching;
   assert.deepEqual(ui.state, current);
   assert.deepEqual(paths, [['/v1/context', 'GET'], ['/v1/context', 'POST']]);
+});
+
+const storeAt = '2026-12-20T00:00:00Z';
+const storeEnd = '2099-03-01T12:00:00Z';
+const storeMerchant = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER',
+  capabilities: ['workbench:read', 'workbench:write'] };
+const storeJson = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+
+function storeServer(initial) {
+  const routes = new Map();
+  const srv = {
+    context: initial.context,
+    addRoute(path, fn) { routes.set(path, fn); },
+    async fetchSession(path, options = {}) {
+      if (path === '/v1/context' && (!options.method || options.method === 'GET')) {
+        return storeJson(srv.context);
+      }
+      const handler = routes.get(path);
+      if (!handler) throw new Error('unexpected route: ' + path);
+      return handler(options);
+    },
+  };
+  return srv;
+}
+
+async function openStore(group, data, context = {}) {
+  const current = { ...storeMerchant, available_views: [group], ...context };
+  const srv = storeServer({ context: current });
+  const d = { ...environment(), calls: [], srv, data };
+  srv.addRoute('/v1/' + group, () => storeJson(d.data));
+  d.m = mount(d.doc, (path, options) => {
+    d.calls.push({ path, ...options });
+    return srv.fetchSession(path, options);
+  });
+  d.html = () => d.e('threadApp').innerHTML;
+  d.input('login-owner', 'staff');
+  await d.click('login');
+  d.home = d.html();
+  if (d.home.includes('id="open-' + group + '-btn"')) await d.click('open-store-view', group);
+  return d;
+}
+
+function roster() {
+  return { version: 'team-1', can_recover: true, audit: [], members: [
+    { member: 'staff-1', role: 'MANAGER', active: true, expires_at: null, changes: [] },
+    { member: 'staff-2', role: 'OPERATOR', active: true, expires_at: storeEnd,
+      changes: ['VIEWER', 'REVOKE'], login: 'hidden-login' },
+  ] };
+}
+
+function channels(overrides = {}) {
+  const proof = { support: 'SUPPORTED', authorization_state: 'ACTIVE', merchant_consent: 'GRANTED',
+    operational_availability: 'AVAILABLE', checked_at: storeAt, gaps: [] };
+  return { accounts: [{ account_id: 'ota-1', channel: 'OTA', environment: 'TEST', version: 'account-1',
+    operations: [{ ...proof, operation: 'publication.read', side_effect: 'READ', actions: [] },
+      { ...proof, operation: 'publication.update', side_effect: 'WRITE', actions: ['pause'],
+        publication_enabled: true, pending: {}, credentials: 'hidden-credentials', ...overrides }],
+    affected_works: [{ work_id: 'work-1', task_id: 'task-2', operation: 'publication.update',
+      task_status: 'UNKNOWN', source_status: 'PENDING', business_key: 'hidden-business-key' }] }] };
+}
+
+function standingRule() {
+  const scope = id => ({ tenant_id: 'A', id });
+  const item = { item_id: 'rooms', operation: 'availability.read', purpose: 'AVAILABILITY', channel: 'OTA',
+    resource_revision: 2, account: 'ota-1', resource_ref: scope('order-1'), expires_at: storeEnd,
+    amount: { amount_minor_units: '150', currency: 'TWD', currency_scale_ref: 'twd-v1' } };
+  return { rule: 'rule-1', version: 'version-1', revision: 3, status: 'PENDING', approval_id: null,
+    approved_by: null, approved_at: null, remaining: null, control_sequence: 0, referenced_cases: [],
+    payload_hash: 'a'.repeat(64), actions: ['preview', 'withdraw'],
+    conditions: { schema_version: '1.0', canonicalization_version: 'travel-canonical-json-v1', tenant_id: 'A',
+      work_id: scope('work-1'), work_revision: 1, owner_revision: 0, target_type: 'ORDER', target_id: scope('order-1'),
+      target_revision: 2, service_or_policy_version: 'availability-v1',
+      operation: item.operation, purpose: item.purpose, expires_at: storeEnd, data_purpose: '查房',
+      customer_impact: '核對房量 <未下單>', required_consent_refs: [], approval_option_id: 'approve',
+      manifest_items: [item], max_uses: 2, principal_kind: 'AI_AGENT', resource_scope: 'TENANT_TARGET_TYPE' } };
+}
+
+function pausedRule() {
+  return { ...standingRule(), status: 'PAUSED', approval_id: 'a1', approved_by: { actor_id: 'staff-1' },
+    approved_at: storeAt, effective_expires_at: storeEnd, remaining: 1, control_sequence: 1, actions: ['resume', 'withdraw'] };
+}
+
+function retainedSource() {
+  return { source_id: 'source-1', revision: 2, source_revision: 'source-r2', purpose: 'BOOKING', version: 'export-v2',
+    allowed_until: storeEnd, retain_until: storeEnd, retention_basis: '依原用途保存', can_export: true };
+}
+
+const notificationPath = '/v1/settings/notifications';
+const preference = (changes = {}) => ({ tenant_id: 'A', actor_id: 'staff-1', channel: 'LINE', purpose: 'MARKETING',
+  revision: 3, version: 'a'.repeat(64), state: 'GRANTED', expires_at: storeEnd, change: 'WITHDRAWN', ...changes });
+
+for (const partial of [false, true]) {
+  test('J-16 ' + (partial ? '例外' : '正常'), async () => {
+    const ui = new Interaction();
+    const sent = [];
+    const data = channels({ publication_enabled: false, actions: ['renew'] });
+    data.accounts[0].affected_works = [];
+    const client = application(async (path, options = {}) => {
+      if (path === '/v1/context') return storeJson({ ...storeMerchant, available_views: ['connection'] });
+      sent.push({ path, method: options.method ?? 'GET', body: options.body && JSON.parse(options.body),
+        key: options.headers?.['Idempotency-Key'] });
+      if (path === '/v1/connection/renew') {
+        if (partial) return storeJson({ code: 'VERSION_CONFLICT' }, 409);
+        return storeJson({ status: 'RESUMED', revision: 2 });
+      }
+      if (path === '/v1/connection') {
+        if (!partial && sent.some(r => r.path === '/v1/connection/renew')) {
+          const next = channels({ publication_enabled: true, actions: ['pause'] });
+          next.accounts[0].version = 'account-2';
+          next.accounts[0].affected_works = [];
+          return storeJson(next);
+        }
+        return storeJson(data);
+      }
+      throw new Error('unexpected ' + path);
+    });
+    await ui.connect(client, 'staff');
+    await ui.open({ group: 'connection' });
+    const body = { account_id: 'ota-1', operation: 'publication.update', expected_version: 'account-1' };
+    await ui.submit(ui.state.token, 'renew', body);
+    if (partial) {
+      assert.equal(ui.state.phase, 'ERROR');
+      assert.equal(ui.state.error.code, 'VERSION_CONFLICT');
+    } else {
+      assert.equal(ui.state.phase, 'RECEIVED');
+      assert.deepEqual(ui.state.receipt, { status: 'RESUMED', revision: 2 });
+      await ui.refresh();
+      assert.equal(ui.state.data.accounts[0].operations[1].publication_enabled, true);
+    }
+    const post = sent.find(r => r.method === 'POST');
+    assert.deepEqual([post.path, post.body], ['/v1/connection/renew', body]);
+    assert.ok(post.key);
+  });
+}
+
+test('三組受管功能無視注入 domains，未授權零請求並拒絕舊失效動作', async () => {
+  const fake = { read: async () => assert.fail('不可呼叫注入 read'), command: async () => assert.fail('不可呼叫注入 command') };
+  const calls = [];
+  const client = application(async (path, options = {}) => {
+    calls.push({ path, method: options.method ?? 'GET' });
+    if (path === '/v1/context') return storeJson({ ...storeMerchant, available_views: ['rules', 'settings', 'connection'] });
+    if (path === '/v1/rules') return storeJson({ rules: [] });
+    if (path === '/v1/settings') return storeJson({ version: 'v1', members: [], audit: [], can_recover: false });
+    if (path === '/v1/connection') return storeJson({ accounts: [] });
+    throw new Error('unexpected ' + path);
+  }, { rules: fake, settings: fake, connection: fake });
+  for (const group of ['rules', 'settings', 'connection']) {
+    await assert.rejects(() => client.read(storeMerchant, { group }), { code: 'CAPABILITY_UNAVAILABLE' });
+  }
+  assert.equal(calls.length, 0);
+  const ui = new Interaction();
+  await ui.connect(client, 'staff');
+  for (const group of ['rules', 'settings', 'connection']) {
+    await ui.open({ group });
+    assert.equal(ui.state.phase, group === 'settings' ? 'READY' : 'EMPTY');
+  }
+  assert.deepEqual(calls.map(c => c.path), ['/v1/context', '/v1/rules', '/v1/settings', '/v1/connection']);
+  for (const [group, action] of [
+    ['connection', 'connect'], ['connection', 'inspect'], ['connection', 'reconcile'],
+    ['settings', 'correct'], ['settings', 'erase'], ['settings', 'notify'], ['settings', 'dispute'],
+  ]) {
+    await assert.rejects(() => client.command({ ...storeMerchant, available_views: [group] },
+      { group }, { action, body: {}, key: 'k1' }));
+  }
+});
+
+test('據點功能只依當次登入授予的頁面顯示，不能用工作台寫入權推論角色', async () => {
+  for (const group of ['settings', 'connection', 'rules']) {
+    for (const context of [{ available_views: [] }, { actor_id: undefined }, { capabilities: ['workbench:write'] }]) {
+      const d = await openStore(group, {}, context);
+      assert.doesNotMatch(d.home, /open-settings-btn|open-connection-btn|open-rules-btn/);
+      await d.m.handle('open-store-view', group);
+      await d.m.ui.open({ group });
+      assert.deepEqual(d.m.ui.state.actions, []);
+      assert.deepEqual(d.calls.map(row => row.path), ['/v1/context']);
+    }
+    const payload = group === 'settings' ? roster() : group === 'connection' ? channels() : { rules: [standingRule()] };
+    const r = await openStore(group, payload, { capabilities: ['workbench:read'] });
+    assert.equal(r.m.ui.state.phase, 'READY');
+    assert.deepEqual(r.m.ui.state.actions, []);
+    assert.doesNotMatch(r.html(), /member-role-|recover-btn|data-act="pause"|data-act="renew"|data-act="preview"/);
+    await r.m.ui.open({ group, query: { tenant_id: 'other' } });
+    assert.equal(r.m.ui.state.error.code, 'UNSUPPORTED_FILTER');
+    assert.equal(r.calls.length, 2);
+  }
+});
+
+test('成員到期後保留交接，停止提交過期角色異動及顯示已失效的通知同意', async t => {
+  let now = Date.parse('2030-03-01T11:59:59Z');
+  t.mock.method(Date, 'now', () => now);
+  const team = roster();
+  const end = '2030-03-01T12:00:00Z';
+  team.members[1].expires_at = end;
+  const d = await openStore('settings', { ...team, notification_preferences: [preference({ expires_at: end })] });
+  d.input('member-role-staff-2', 'VIEWER');
+  now = Date.parse(end);
+  await d.click('permissions', 'staff-2');
+  assert.equal(d.calls.length, 2);
+  assert.match(d.e('store-error').textContent, /期限已不適用/);
+  await d.click('recheck');
+  assert.match(d.html(), /營運人員　權限已失效/);
+  assert.match(d.html(), /第 3 版 · 已失效/);
+  assert.doesNotMatch(d.html(), /member-role-staff-2|已同意|data-act="notifications"/);
+  assert.deepEqual(d.m.ui.state.actions, ['recover']);
+});
+
+test('變更成員前核對當前版本、對象與角色，不傳登入識別，不可自行賦權', async () => {
+  const team = roster();
+  team.members[0].changes = ['REVOKE'];
+  team.members.push({ member: 'staff-3', role: 'VIEWER', active: false, expires_at: storeAt, changes: ['MANAGER'] });
+  const d = await openStore('settings', team);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden-login|member-role-staff-1|member-role-staff-3/);
+  assert.match(d.html(), /權限已失效/);
+  const { token } = d.m.ui.state;
+  const body = { member: 'staff-2', change: 'VIEWER', expected_version: team.version };
+  for (const change of [{ member: 'staff-1' }, { member: 'staff-3' }, { member: 'unknown' }, { change: 'MANAGER' },
+    { change: 'OPERATOR' }, { expected_version: 'older' }, { login: 'other' }]) {
+    await assert.rejects(d.m.ui.submit(token, 'permissions', { ...body, ...change }));
+  }
+  await d.click('permissions', body.member);
+  assert.match(d.e('store-error').textContent, /請先選擇/);
+  assert.equal(d.calls.length, 2);
+  d.srv.addRoute('/v1/settings/permissions', () => {
+    team.version = 'team-2';
+    Object.assign(team.members[1], { role: 'VIEWER', changes: ['REVOKE'] });
+    return storeJson({ status: 'APPLIED', reassigned_work_ids: ['handoff-1'] });
+  });
+  d.input('member-role-staff-2', 'VIEWER');
+  await Promise.all([d.click('permissions', body.member), d.click('permissions', body.member)]);
+  assert.deepEqual(JSON.parse(d.calls.at(-2).body), body);
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+  assert.match(d.html(), /已交接 1 件工作。 handoff-1/);
+  assert.equal(d.e('member-role-staff-2').value, '');
+  await assert.rejects(d.m.ui.submit(token, 'permissions', body));
+  await d.click('recheck');
+  assert.doesNotMatch(d.html(), /handoff-1/);
+});
+
+test('成員變更回執與重讀的權限不同時，區分交接紀錄與目前有效的角色', async () => {
+  for (const change of ['VIEWER', 'REVOKE']) {
+    const d = await openStore('settings', roster());
+    d.srv.addRoute('/v1/settings/permissions', () => {
+      d.data.version = 'team-3';
+      return storeJson({ status: 'APPLIED', reassigned_work_ids: ['handoff-2'] });
+    });
+    d.input('member-role-staff-2', change);
+    await d.click('permissions', 'staff-2');
+    assert.match(d.html(), /收到交接紀錄，但目前成員權限與這次變更不符/);
+    assert.match(d.html(), /handoff-2/);
+    assert.match(d.html(), /營運人員　權限有效/);
+    assert.doesNotMatch(d.html(), /已套用變更|resend-store/);
+    assert.deepEqual(d.calls.slice(-2).map(r => r.method), ['POST', 'GET']);
+    await d.click('recheck');
+    assert.doesNotMatch(d.html(), /handoff-2/);
+  }
+});
+
+test('名冊異動回覆遺失時先查核，仍是相同版本才能由本人使用原鍵重試', async () => {
+  const d = await openStore('settings', roster());
+  d.srv.addRoute('/v1/settings/permissions', () => { throw new Error('回覆中斷'); });
+  d.input('member-role-staff-2', 'REVOKE');
+  await d.click('permissions', 'staff-2');
+  assert.match(d.html(), /結果未知/);
+  assert.doesNotMatch(d.html(), /data-act="permissions"|recover-btn/);
+  assert.equal(d.calls.at(-1).path, '/v1/settings');
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+  d.srv.addRoute('/v1/settings/permissions', () => {
+    d.data.version = 'team-2';
+    Object.assign(d.data.members[1], { active: false, changes: [] });
+    return storeJson({ status: 'APPLIED', reassigned_work_ids: [] });
+  });
+  await d.click('resend-store');
+  const [first, second] = d.calls.filter(row => row.method === 'POST');
+  assert.ok(first.headers['Idempotency-Key']);
+  assert.deepEqual(first, second);
+  assert.match(d.html(), /權限已失效/);
+  assert.doesNotMatch(d.html(), /resend-store|結果未知/);
+});
+
+test('重新查到新版時不重送失權工作交接，也不把版本變更當自己的成功回執', async () => {
+  const d = await openStore('settings', roster());
+  d.srv.addRoute('/v1/settings/recover', () => {
+    d.data.version = 'newer';
+    return storeJson({}, 503);
+  });
+  await d.click('recover');
+  assert.deepEqual(JSON.parse(d.calls.at(-2).body), { expected_version: 'team-1' });
+  assert.match(d.html(), /無法從最新狀態判定/);
+  assert.doesNotMatch(d.html(), /resend-store|已套用變更/);
+  await d.m.handle('resend-store');
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+});
+
+test('渠道逐項顯示能力、商家同意、授權、可用性與受影響工作，不能操作其他帳號', async () => {
+  const data = channels();
+  const other = structuredClone(data.accounts[0]);
+  other.account_id = 'ota-2';
+  other.operations[1].actions = [];
+  data.accounts.push(other);
+  const d = await openStore('connection', data);
+  for (const part of ['技術能力', '商家同意', '帳號授權', '營運狀態', '連線帳號', 'work-1', 'task-2', 'UNKNOWN', storeAt]) {
+    assert.ok(d.html().includes(part), part);
+  }
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden-|pause-ota-2/);
+  await d.m.handle('pause', 'ota-2');
+  await d.m.handle('pause', 'unlisted');
+  assert.equal(d.calls.length, 2);
+  d.srv.addRoute('/v1/connection/pause', () => {
+    data.accounts[0].version = 'account-2';
+    Object.assign(data.accounts[0].operations[1], { publication_enabled: false, actions: [], pending: { UNKNOWN: 2 } });
+    return storeJson({ status: 'PAUSED', revision: 2 });
+  });
+  await d.click('pause', 'ota-1');
+  assert.match(d.html(), /結果未知 2/);
+  assert.match(d.html(), /後續發布已暫停/);
+  assert.doesNotMatch(d.html(), /data-act="renew"/);
+});
+
+test('發布設定已開啟也須核對讀寫能力，連線失效時仍能暫停', async () => {
+  for (const gap of ['read', 'write', 'missing', null]) {
+    const data = channels();
+    const ops = data.accounts[0].operations;
+    if (gap === 'read') ops[0].gaps = ['UNVERIFIED'];
+    if (gap === 'write') Object.assign(ops[1], { authorization_state: 'EXPIRED', gaps: ['AUTHORIZATION_EXPIRED'] });
+    if (gap === 'missing') ops.shift();
+    const d = await openStore('connection', data);
+    assert.equal(d.html().includes('已允許後續發布'), gap === null);
+    if (gap) assert.match(d.html(), /發布設定已開啟，讀取或寫入條件尚未核實/);
+    assert.match(d.html(), /data-act="pause"/);
+    assert.doesNotMatch(d.html(), /data-act="renew"/);
+  }
+});
+
+test('帳號證據不足、商家不同意、讀取服務降級或可能仍在派送時不能恢復發布', async () => {
+  for (const block of ['read', 'grant', 'consent', 'task', 'DISPATCHING', 'PENDING', 'UNKNOWN']) {
+    const data = channels();
+    const account = data.accounts[0];
+    const [read, write] = account.operations;
+    Object.assign(write, { actions: ['renew'], publication_enabled: false });
+    if (block !== 'task') account.affected_works = [];
+    if (block === 'read') read.gaps = ['DEGRADED'];
+    if (block === 'grant') write.authorization_state = 'EXPIRED';
+    if (block === 'consent') write.merchant_consent = 'WITHDRAWN';
+    if (['DISPATCHING', 'PENDING', 'UNKNOWN'].includes(block)) write.pending = { [block]: 1 };
+    const d = await openStore('connection', data);
+    assert.equal(d.m.ui.state.phase, 'READY');
+    assert.match(d.html(), /連線帳號　ota-1/);
+    assert.doesNotMatch(d.html(), /data-act="renew"/);
+    await d.m.handle('renew', 'ota-1');
+    assert.ok(!d.calls.some(request => request.method === 'POST'));
+  }
+});
+
+test('服務衝突後只能查回原連線，撤權時清空畫面，不重送或曝光錯誤內文', async () => {
+  const d = await openStore('connection', channels());
+  d.srv.addRoute('/v1/connection/pause', () => storeJson({ code: 'VERSION_CONFLICT', detail: 'hidden' }, 409));
+  await d.click('pause', 'ota-1');
+  assert.match(d.html(), /據點資料已變更/);
+  assert.doesNotMatch(d.html(), /hidden|ota-1/);
+  await d.click('recheck');
+  assert.equal(d.calls.at(-1).path, '/v1/connection');
+  d.srv.addRoute('/v1/connection', () => storeJson({ code: 'SCOPE_DENIED' }, 403));
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'DENIED');
+  assert.doesNotMatch(d.html(), /ota-1|work-1|task-2/);
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+});
+
+test('名冊與連線沒有資料、帳號重複、跨店或回應不完整時沒有可誤按的操作', async () => {
+  for (const group of ['settings', 'connection']) {
+    const empty = group === 'settings' ? { version: 'v1', members: [], audit: [], can_recover: false } : { accounts: [] };
+    const d = await openStore(group, empty);
+    assert.match(d.html(), /目前.*(沒有|尚無)/);
+    assert.deepEqual(d.m.ui.state.actions, []);
+    const valid = group === 'settings' ? roster() : channels();
+    const rows = valid.members ?? valid.accounts;
+    for (const invalid of [{ ...valid, tenant_id: 'other' }, {},
+      { ...valid, [valid.members ? 'members' : 'accounts']: [...rows, rows[0]] }]) {
+      d.data = invalid;
+      await d.click('recheck');
+      assert.equal(d.m.ui.state.phase, 'ERROR');
+      assert.doesNotMatch(d.html(), /ota-1|staff-2|recover-btn/);
+    }
+  }
+});
+
+test('規則先核對授權分項、金額、期限與顧客影響，僅明確勾選後能批准相同版本', async () => {
+  const row = standingRule();
+  const d = await openStore('rules', { rules: [row] });
+  const body = { rule: row.rule, expected_version: row.version };
+  for (const field of ['查房', 'ota-1', '核對房量 &lt;未下單&gt;', '150', 'twd-v1', '次數上限 2']) {
+    assert.ok(d.html().includes(field), field);
+  }
+  await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'save', body));
+  d.srv.addRoute('/v1/rules/preview', () => storeJson({ ...row, coverage: 'SINGLE_EFFECTIVE_RULE', nonce: 'private-preview' }));
+  await d.click('preview', row.rule);
+  assert.deepEqual(d.m.ui.state.actions, ['save']);
+  assert.match(d.html(), /按目前條件核准後，只有這條規則適用/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-preview|internal-key/);
+  await d.click('save', row.rule);
+  assert.match(d.e('store-error').textContent, /勾選確認/);
+  const token = d.m.ui.state.token;
+  for (const patch of [{ rule: 'other' }, { expected_version: 'stale' }, { conditions: {} }, { max_uses: 20 }]) {
+    await assert.rejects(d.m.ui.submit(token, 'save', { ...body, ...patch }));
+  }
+  d.srv.addRoute('/v1/rules/save', () => {
+    Object.assign(row, { status: 'ACTIVE', approval_id: 'a1', approved_at: storeAt, effective_expires_at: storeEnd,
+      approved_by: { actor_id: 'staff-1' }, remaining: 2, actions: ['pause', 'withdraw'] });
+    return storeJson({ status: 'APPROVED', rule: row.rule, approval_id: 'a1', revision: row.revision });
+  });
+  d.e('rule-confirmed').checked = true;
+  await Promise.all([d.click('save', row.rule), d.click('save', row.rule)]);
+  const sent = d.calls.filter(call => call.method === 'POST');
+  assert.deepEqual(sent.map(call => call.path), ['/v1/rules/preview', '/v1/rules/save']);
+  assert.deepEqual(JSON.parse(sent[0].body), body);
+  assert.deepEqual(JSON.parse(sent[1].body), { ...body, revision: row.revision, payload_hash: row.payload_hash });
+  assert.equal(sent[1].headers['X-Approval-Nonce'], 'private-preview');
+  assert.equal(d.calls.at(-1).path, '/v1/rules');
+  assert.match(d.html(), /已記錄核准/);
+  assert.match(d.html(), /授權中/);
+  await assert.rejects(d.m.ui.submit(token, 'save', body));
+});
+
+test('規則預覽保留跨版本重疊段並拒收內部敏感欄位或重複鍵', async () => {
+  const row = standingRule();
+  const segment = { rule: 'old-rule', revision: 1, policy_version: 'availability-v0', status: 'ACTIVE',
+    effective: true, operation: 'availability.read', purpose: 'AVAILABILITY', channel: 'OTA', account: 'ota-1',
+    resource_scope: 'TENANT_TARGET_TYPE', remaining: 1, effective_expires_at: storeEnd,
+    scheduled_revocation_at: storeEnd, referenced_cases: [{ case_id: 'c1', work_id: 'w1', issued_at: storeAt, dispatched: false }] };
+  const d = await openStore('rules', { rules: [row] });
+  d.srv.addRoute('/v1/rules/preview', () => storeJson({ ...row, coverage: 'SINGLE_EFFECTIVE_RULE',
+    nonce: 'private-preview', overlapping_rules: [segment] }));
+  await d.click('preview', row.rule);
+  assert.match(d.html(), /id="rule-overlapping"/);
+  assert.match(d.html(), /old-rule[\s\S]*availability-v0[\s\S]*授權中（生效中）[\s\S]*剩餘 1[\s\S]*排定撤回[\s\S]*引用案件 1 筆/);
+  assert.doesNotMatch(d.html(), /只有這條規則適用|private-preview/);
+  for (const bad of [[{ ...segment, root_business_key: 'secret' }], [{ ...segment, approval_id: 'a0' }],
+    [{ ...segment, authorization_id: 'auth-0' }], [segment, segment]]) {
+    const r = await openStore('rules', { rules: [standingRule()] });
+    r.srv.addRoute('/v1/rules/preview', () => storeJson({ ...standingRule(), coverage: 'SINGLE_EFFECTIVE_RULE',
+      nonce: 'private', overlapping_rules: bad }));
+    await r.click('preview', row.rule);
+    assert.ok(!r.m.ui.state.actions.includes('save'));
+    assert.equal(r.m.ui.state.previousChange, true);
+    assert.doesNotMatch(r.html() + JSON.stringify(r.m.ui.state), /rule-overlapping|secret|auth-0|private|核准此版本/);
+  }
+});
+
+test('規則資料有額外敏感欄位、跨店參照或不完整的分項時，不提供核准或顯示條件', async () => {
+  const link = { case_id: 'hidden', work_id: 'work', issued_at: storeAt, dispatched: false };
+  for (const change of [r => r.nonce = 'hidden', r => r.conditions.manifest_items[0].secret = 'hidden',
+    r => delete r.referenced_cases, r => r.referenced_cases.push({ ...link, dispatched: 'false' }),
+    r => r.referenced_cases.push({ ...link, authorization_id: 'hidden' }),
+    r => r.conditions.subject = { tenant_id: 'B', id: 'hidden' }, r => r.conditions.work_id.tenant_id = 'B',
+    r => r.conditions.target_id.id = '', r => r.conditions.manifest_items[0].resource_ref.tenant_id = 'B',
+    r => r.conditions.manifest_items[0].expires_at = storeAt, r => r.conditions.customer_impact = '']) {
+    const row = standingRule();
+    change(row);
+    const d = await openStore('rules', { rules: [row] });
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden|核對房量|核准此版本/);
+    await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'preview', { rule: row.rule, expected_version: row.version }));
+    assert.equal(d.calls.length, 2);
+  }
+});
+
+test('拒絕錯誤版次、雜湊、用量、顧客影響或缺失的預覽識別，重整後也不能沿用舊版', async () => {
+  for (const change of [r => r.version = 'older', r => r.revision++, r => r.payload_hash = 'b'.repeat(64),
+    r => r.conditions.max_uses++, r => r.conditions.customer_impact = '改變承諾', r => delete r.nonce,
+    r => delete r.coverage, r => r.coverage = 'BLOCKED_BY_AMBIGUITY', r => r.coverage = 'SINGLE_RULE_EXHAUSTED',
+    r => r.coverage = 'NO_ACTIVE_RULE']) {
+    const row = standingRule();
+    const d = await openStore('rules', { rules: [row] });
+    const preview = { ...structuredClone(row), coverage: 'SINGLE_EFFECTIVE_RULE', nonce: 'private' };
+    change(preview);
+    d.srv.addRoute('/v1/rules/preview', () => storeJson(preview));
+    await d.click('preview', row.rule);
+    assert.ok(!d.m.ui.state.actions.includes('save'));
+    assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private|核准此版本|只有這條規則適用/);
+    await d.click('recheck');
+    d.srv.addRoute('/v1/rules/preview', () => storeJson({ ...row, coverage: 'SINGLE_EFFECTIVE_RULE', nonce: 'private' }));
+    await d.click('preview', row.rule);
+    assert.ok(d.m.ui.state.actions.includes('save'));
+    const { token } = d.m.ui.state;
+    await d.click('recheck');
+    await assert.rejects(d.m.ui.submit(token, 'save', { rule: row.rule, expected_version: row.version }));
+  }
+});
+
+test('批准回覆中斷後重查原規則，不以舊識別重試、不自行重建批准', async () => {
+  const row = standingRule();
+  const d = await openStore('rules', { rules: [row] });
+  d.srv.addRoute('/v1/rules/preview', () => storeJson({ ...row, coverage: 'SINGLE_EFFECTIVE_RULE', nonce: 'private' }));
+  d.srv.addRoute('/v1/rules/save', () => { throw new Error('中斷'); });
+  await d.click('preview', row.rule);
+  d.e('rule-confirmed').checked = true;
+  await d.click('save', row.rule);
+  assert.equal(d.calls.at(-1).path, '/v1/rules');
+  assert.ok(!d.m.ui.state.actions.includes('save'));
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /resend-store|private|已記錄核准/);
+  await assert.rejects(d.m.ui.resend(d.m.ui.state.token));
+  assert.equal(d.calls.filter(call => call.path === '/v1/rules/save').length, 1);
+});
+
+test('原批准比決策提前到期，開啟期間屆期也不能沿用恢復或撤回', async t => {
+  const row = pausedRule();
+  row.effective_expires_at = '2030-03-01T12:00:00Z';
+  let now = Date.parse(row.effective_expires_at) - 1000;
+  t.mock.method(Date, 'now', () => now);
+  const d = await openStore('rules', { rules: [row] });
+  assert.deepEqual(d.m.ui.state.actions, ['resume', 'withdraw']);
+  assert.match(d.html(), /批准有效至/);
+  now += 1000;
+  for (const action of ['resume', 'withdraw']) {
+    await assert.rejects(d.m.ui.submit(d.m.ui.state.token, action, { rule: row.rule, expected_version: row.version }));
+  }
+  assert.equal(d.calls.length, 2);
+  await d.click('recheck');
+  assert.match(d.html(), /已逾期/);
+  assert.doesNotMatch(d.html(), /data-act="resume"|data-act="withdraw"/);
+});
+
+test('排定撤回在原表單開啟期間生效後，停止送出恢復命令', async t => {
+  const row = { ...pausedRule(), scheduled_revocation_at: '2030-03-01T12:00:00Z', actions: ['resume'] };
+  let now = Date.parse(row.scheduled_revocation_at) - 1000;
+  t.mock.method(Date, 'now', () => now);
+  const d = await openStore('rules', { rules: [row] });
+  assert.deepEqual(d.m.ui.state.actions, ['resume']);
+  now += 1000;
+  await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'resume', { rule: row.rule, expected_version: row.version }));
+  assert.equal(d.calls.length, 2);
+  await d.click('recheck');
+  assert.match(d.html(), /請重新查核目前狀態/);
+  assert.doesNotMatch(d.html(), /data-act="resume"/);
+});
+
+test('已批准規則缺少可信期限或超過決策期限時隱藏操作', async () => {
+  for (const end of [undefined, 'bad', '2100-01-01T00:00:00Z']) {
+    const row = { ...pausedRule(), effective_expires_at: end };
+    const d = await openStore('rules', { rules: [row] });
+    assert.doesNotMatch(d.html(), /data-act="resume"|data-act="withdraw"/);
+    assert.equal(d.calls.length, 2);
+  }
+});
+
+test('暫停規則僅能恢復原批准的目前版本，回覆中斷後查到新版本即禁止重送', async () => {
+  const row = pausedRule();
+  const d = await openStore('rules', { rules: [row] });
+  const body = { rule: row.rule, expected_version: row.version };
+  assert.deepEqual(d.m.ui.state.actions, ['resume', 'withdraw']);
+  assert.match(d.html(), /已暫停/);
+  const { token } = d.m.ui.state;
+  for (const patch of [{ rule: 'other' }, { expected_version: 'stale' }, { approval_id: 'a2' }, { remaining: 2 }]) {
+    await assert.rejects(d.m.ui.submit(token, 'resume', { ...body, ...patch }));
+  }
+  assert.equal(d.calls.length, 2);
+  d.srv.addRoute('/v1/rules/resume', () => {
+    Object.assign(row, { status: 'ACTIVE', version: 'version-2', control_sequence: 2, actions: ['pause', 'withdraw'] });
+    throw new Error('中斷');
+  });
+  await Promise.all([d.click('resume', row.rule), d.click('resume', row.rule)]);
+  const [request] = d.calls.filter(r => r.method === 'POST');
+  assert.equal(request.path, '/v1/rules/resume');
+  assert.deepEqual(JSON.parse(request.body), body);
+  assert.ok(request.headers['Idempotency-Key']);
+  assert.equal(d.calls.at(-1).path, '/v1/rules');
+  assert.deepEqual(d.m.ui.state.actions, ['pause', 'withdraw']);
+  assert.equal(d.m.ui.state.data.rules[0].approval_id, 'a1');
+  assert.match(d.html(), /剩餘 1/);
+  assert.doesNotMatch(d.html(), /已恢復原授權|resend-store/);
+  await assert.rejects(d.m.ui.submit(token, 'resume', body));
+  await assert.rejects(d.m.ui.resend(d.m.ui.state.token));
+  assert.equal(d.calls.filter(r => r.method === 'POST').length, 1);
+});
+
+test('已過期、已用罄、缺原批准、無寫權或控制序號無效時不能恢復規則', async () => {
+  for (const update of [r => r.approval_id = null, r => r.remaining = 0, r => r.status = 'WITHDRAWN',
+    r => r.conditions.expires_at = r.conditions.manifest_items[0].expires_at = storeAt,
+    r => r.control_sequence = -1, r => r.control_sequence = '1', r => r.control_sequence = 0,
+    r => delete r.control_sequence, r => r.control_sequence = Number.MAX_SAFE_INTEGER + 1, null]) {
+    const row = pausedRule();
+    update?.(row);
+    const d = await openStore('rules', { rules: [row] }, update ? {} : { capabilities: ['workbench:read'] });
+    assert.doesNotMatch(d.html(), /data-act="resume"/);
+    await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'resume', { rule: row.rule, expected_version: row.version }));
+    assert.equal(d.calls.length, 2);
+  }
+});
+
+test('同名規則寫後重讀，批准識別、決策版本或控制序號變動不可把收據套給新規則', async () => {
+  for (const [action, patch] of [['save', { revision: 4 }], ['save', { approval_id: 'a2' }],
+    ['pause', { control_sequence: 3 }], ['resume', { approval_id: 'a2' }], ['resume', { control_sequence: 4 }]]) {
+    const row = action === 'save' ? standingRule() : pausedRule();
+    if (action === 'pause') Object.assign(row, { status: 'ACTIVE', actions: ['pause'], control_sequence: 0 });
+    const d = await openStore('rules', { rules: [row] });
+    if (action === 'save') {
+      d.srv.addRoute('/v1/rules/preview', () => storeJson({ ...row, coverage: 'SINGLE_EFFECTIVE_RULE', nonce: 'private' }));
+      await d.click('preview', row.rule);
+      d.e('rule-confirmed').checked = true;
+    }
+    d.srv.addRoute('/v1/rules/' + action, () => {
+      const status = action === 'pause' ? 'PAUSED' : 'ACTIVE';
+      const sequence = action === 'pause' ? 1 : 2;
+      const receipt = action === 'save' ? { status: 'APPROVED', revision: row.revision } : { status, control_sequence: sequence };
+      Object.assign(row, { status, approval_id: 'a1', approved_by: { actor_id: 'staff-1' }, approved_at: storeAt,
+        effective_expires_at: storeEnd, control_sequence: action === 'save' ? 0 : sequence, remaining: 1, actions: [], ...patch });
+      return storeJson({ ...receipt, rule: row.rule, approval_id: 'a1', affected: ['internal-id'] });
+    });
+    await d.click(action, row.rule);
+    assert.equal(d.calls.at(-1).path, '/v1/rules');
+    assert.match(d.html(), /規則狀態與收據不符/);
+    assert.doesNotMatch(d.html(), /已記錄核准|已暫停原授權|已恢復原授權|internal-id/);
+  }
+});
+
+test('匯出核對來源用途與版本，重讀後撤回或改版即不呈現舊參照', async () => {
+  for (const changed of ['revoke', 'revision', 'current']) {
+    const row = retainedSource();
+    const d = await openStore('settings', { ...roster(), sources: [row] });
+    const body = { range: row.source_id, purpose: row.purpose, expected_version: row.version };
+    for (const patch of [{ range: 'other' }, { purpose: 'MARKETING' }, { expected_version: d.data.version }, { raw: true }]) {
+      await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'export', { ...body, ...patch }));
+    }
+    d.srv.addRoute('/v1/settings/export', () => {
+      const receipt = { status: 'EXPORTED_REFERENCE', id: row.source_id, revision: row.revision,
+        purpose: row.purpose, source_revision: row.source_revision, fragment_ref: 'reference-2', raw_content: 'hidden' };
+      if (changed === 'revoke') row.can_export = false;
+      if (changed === 'revision') Object.assign(row, { revision: 3, version: 'v3', source_revision: 'r3' });
+      return storeJson(receipt);
+    });
+    await d.click('export', row.version);
+    assert.deepEqual(JSON.parse(d.calls.at(-2).body), body);
+    assert.equal(d.calls.at(-1).path, '/v1/settings');
+    assert.equal(d.html().includes('reference-2'), changed === 'current');
+    assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden/);
+    await d.click('recheck');
+    assert.doesNotMatch(d.html(), /reference-2/);
+  }
+});
+
+test('保存期限與用途授權分開，逾期不可匯出，其他收件人只計數，沖回仍顯示原幣別、量尺與原交易', async () => {
+  const row = { ...retainedSource(), allowed_until: storeAt };
+  const settlement = { id: 'reversal', amount_minor_units: '-80', currency: 'TWD', currency_scale_ref: 'scale-v2',
+    entry_kind: 'REVERSAL', reversal_of: 'original', refund_id: 'refund', occurred_at: storeAt, beneficiary: 'private' };
+  const d = await openStore('settings', { ...roster(), sources: [row], notifications: [{ status: 'DELIVERED',
+    count: 4, channel: 'private' }], billing: { before: storeEnd, fees: [], usage: [], settlements: [settlement], missing_count: 1 } });
+  for (const value of ['依原用途保存', '無法匯出', '4 筆', '-80', 'TWD', 'scale-v2', '沖回原紀錄 original', '退款 refund']) {
+    assert.ok(d.html().includes(value), value);
+  }
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private|data-act="export"/);
+  await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'export',
+    { range: row.source_id, purpose: row.purpose, expected_version: row.version }));
+  assert.equal(d.calls.length, 2);
+  d.data.billing = null;
+  await d.click('recheck');
+  assert.match(d.html(), /費用明細待查核/);
+  assert.ok(d.m.ui.state.actions.includes('permissions'));
+});
+
+test('費用依核對結果列出合約期間、包含量和超額費率，未核實的費率不得當成零元', async () => {
+  const fee = { id: 'fee-1', contract_version_id: 'contract-1', version: 'v3', usage_kind: '通知',
+    usage_quantity: '1', unit: '則', included: '30', position: '31', occurred_at: storeAt,
+    effective_at: '2026-01-01T00:00:00Z', expires_at: '2027-01-01T00:00:00Z',
+    rate_minor_units: '12', amount_minor_units: '12', currency: 'TWD', currency_scale_ref: 'twd-v1',
+    issues: [], source_id: 'private-source' };
+  const billing = { before: storeEnd, usage: [], settlements: [], missing_count: 0,
+    fees: [fee, { ...fee, id: 'fee-2', issues: ['UNVERIFIABLE'], rate_minor_units: '7777' }] };
+  const d = await openStore('settings', { ...roster(), billing });
+  for (const value of ['contract-1', 'v3', fee.effective_at, fee.expires_at, '包含 30 則', '第 31 則',
+    '超額單價 12 TWD', '費率待核對']) assert.ok(d.html().includes(value), value);
+  assert.doesNotMatch(d.html(), /7777|超額單價 0/);
+  assert.doesNotMatch(JSON.stringify(d.m.ui.state), /private-source/);
+});
+
+test('通知偏好只允許已核實的本人用途，沒有權源、唯讀或逾時不會提供寫入動作', async () => {
+  for (const [row, context] of [[null, {}], [preference({ expires_at: storeAt }), {}],
+    [preference(), { capabilities: ['workbench:read'] }],
+    [preference({ state: 'WITHDRAWN', expires_at: null, change: null }), {}]]) {
+    const x = await openStore('settings', { ...roster(), notification_preferences: row ? [row] : [] }, context);
+    assert.match(x.html(), /目前只能查閱|尚無可核對的本人渠道及用途/);
+    assert.doesNotMatch(x.html(), /data-act="notifications"/);
+    await x.m.handle('notifications', row?.version);
+    assert.equal(x.calls.length, 2);
+  }
+});
+
+test('通知設定拒絕異店、代簽、用途不實、渠道不明、混淆必要性的投影', async () => {
+  for (const patch of [{ tenant_id: 'B' }, { actor_id: 'staff-2' }, { channel: 'private:contact' },
+    { purpose: 'OTHER' }, { revision: 0 }, { state: 'WITHDRAWN' }, { change: 'GRANTED' },
+    { expires_at: null }, { state: 'EXPIRED', change: 'GRANTED' }]) {
+    const x = await openStore('settings', { ...roster(), notification_preferences: [preference(patch)] });
+    assert.equal(x.m.ui.state.phase, 'ERROR');
+    assert.doesNotMatch(x.html(), /private:contact|data-act="notifications"/);
+  }
+  const invalid = await openStore('settings', { ...roster(),
+    notification_purposes: [{ purpose: 'MARKETING', required: true, count: 6 }] });
+  assert.equal(invalid.m.ui.state.phase, 'ERROR');
+  const dup = await openStore('settings', { ...roster(),
+    notification_preferences: [preference(), preference({ version: 'c'.repeat(64) })] });
+  assert.equal(dup.m.ui.state.phase, 'ERROR');
+});
+
+test('本人通知保存前明示確認，請求不含渠道身分、用途、到期或他人識別', async () => {
+  const row = preference({ channel_id: 'private:contact', connector_account_id: 'protected-account' });
+  const x = await openStore('settings', { ...roster(), notification_preferences: [row] });
+  assert.doesNotMatch(x.html() + JSON.stringify(x.m.ui.state), /private:contact|protected-account/);
+  await x.click('notifications', row.version);
+  assert.match(x.e('store-error').textContent, /請核對本人的渠道/);
+  const body = { change: 'WITHDRAWN', expected_version: row.version };
+  for (const change of [{ change: 'GRANTED' }, { expected_version: x.data.version }, { actor_id: 'staff-2' },
+    { channel_id: 'other' }, { purpose: 'SERVICE' }, { expires_at: storeEnd }]) {
+    await assert.rejects(x.m.ui.submit(x.m.ui.state.token, 'notifications', { ...body, ...change }));
+  }
+  assert.equal(x.calls.length, 2);
+  x.e('notice-' + row.version).checked = true;
+  x.srv.addRoute(notificationPath, () => {
+    const next = preference({ version: 'c'.repeat(64), revision: 4, change: 'GRANTED', state: 'WITHDRAWN' });
+    x.data.notification_preferences = [next];
+    return storeJson({ status: next.state, version: next.version, revision: next.revision });
+  });
+  await x.click('notifications', row.version);
+  assert.equal(x.calls.at(-2).path, notificationPath);
+  assert.deepEqual(JSON.parse(x.calls.at(-2).body), body);
+  assert.equal(x.calls.at(-1).path, '/v1/settings');
+  assert.match(x.html(), /已核對LINE · 行銷訊息，目前已撤回/);
+  assert.match(x.html(), /重新同意以LINE接收行銷訊息，期限至/);
+});
+
+test('重讀後用途、渠道或版本不一致不能當作本次偏好已保存', async () => {
+  for (const patch of [{ purpose: 'SERVICE' }, { channel: 'WEB' }, { revision: 5 }]) {
+    const row = preference();
+    const x = await openStore('settings', { ...roster(), notification_preferences: [row] });
+    x.e('notice-' + row.version).checked = true;
+    x.srv.addRoute(notificationPath, () => {
+      const next = preference({ version: 'b'.repeat(64), revision: 4, change: 'GRANTED', state: 'WITHDRAWN', ...patch });
+      x.data.notification_preferences = [next];
+      return storeJson({ status: next.state, version: next.version, revision: next.revision });
+    });
+    await x.click('notifications', row.version);
+    assert.match(x.html(), /沒有查到同一渠道及用途/);
+    assert.doesNotMatch(x.html(), /已核對LINE|已核對網站/);
+  }
+});
+
+test('通知同意的回覆中斷只查核目前版本，同版人工重試沿用原鍵，過版後沒有重試', async () => {
+  const row = preference();
+  const x = await openStore('settings', { ...roster(), notification_preferences: [row] });
+  x.e('notice-' + row.version).checked = true;
+  x.srv.addRoute(notificationPath, () => { throw new Error('回應中斷'); });
+  await x.click('notifications', row.version);
+  assert.equal(x.calls.at(-1).path, '/v1/settings');
+  assert.match(x.html(), /待查核的選擇　撤回同意　LINE · 行銷訊息/);
+  const first = x.calls.at(-2);
+  x.data.notification_preferences = [];
+  await x.click('resend-store');
+  assert.deepEqual(x.calls.at(-2), first);
+  assert.match(x.html(), /無法從最新狀態判定/);
+  assert.doesNotMatch(x.html(), /已核對LINE|resend-store/);
+});
+
+test('受管選店 A→B→A 切店時三組讀寫均附 X-Store-Snapshot 且舊店版本失效', async () => {
+  const views = ['settings', 'connection', 'rules'];
+  const ctxA1 = { ...managedA, actor_id: 'staff-1', available_views: views, store_snapshot: '1'.repeat(64),
+    store_choices: [{ tenant_id: 'B', label: '山海', selection_id: '2'.repeat(32) }] };
+  const ctxB = { ...managedB, actor_id: 'staff-1', available_views: ['connection'], store_snapshot: '3'.repeat(64),
+    store_choices: [{ tenant_id: 'A', label: '海行', selection_id: '4'.repeat(32) }] };
+  const ctxA2 = { ...managedA, actor_id: 'staff-1', available_views: views, store_snapshot: '5'.repeat(64),
+    store_choices: [{ tenant_id: 'B', label: '山海', selection_id: '6'.repeat(32) }] };
+  const contexts = [ctxA1, ctxB, ctxA2];
+  let idx = 0;
+  const snapshots = [];
+  const managed = application(async (path, options = {}) => {
+    if (path === '/v1/context') {
+      if (options.method === 'POST') idx++;
+      return storeJson(contexts[idx]);
+    }
+    snapshots.push([path, options.method ?? 'GET', options.headers?.['X-Store-Snapshot']]);
+    if (path === '/v1/settings') return storeJson(roster());
+    if (path === '/v1/connection') return storeJson(channels());
+    if (path === '/v1/rules') return storeJson({ rules: [standingRule()] });
+    if (path === '/v1/connection/pause') return storeJson({ status: 'PAUSED', revision: 2 });
+    throw new Error('unexpected ' + path);
+  });
+  const ui = new Interaction();
+  await ui.connect(managed, 'staff');
+  for (const group of views) {
+    await ui.open({ group });
+    assert.equal(snapshots.at(-1)[2], ctxA1.store_snapshot);
+  }
+  await ui.switchStore(managed, ctxA1.store_choices[0].selection_id);
+  await assert.rejects(() => ui.open({ group: 'settings' }).then(() => {
+    assert.equal(ui.state.error?.code, 'CAPABILITY_UNAVAILABLE');
+    throw ui.state.error;
+  }), { code: 'CAPABILITY_UNAVAILABLE' });
+  await ui.open({ group: 'connection' });
+  assert.equal(snapshots.at(-1)[2], ctxB.store_snapshot);
+  await ui.switchStore(managed, ctxB.store_choices[0].selection_id);
+  await ui.open({ group: 'connection' });
+  assert.equal(snapshots.at(-1)[2], ctxA2.store_snapshot);
+  const { token } = ui.state;
+  await ui.submit(token, 'pause', { account_id: 'ota-1', operation: 'publication.update', expected_version: 'account-1' });
+  assert.deepEqual(snapshots.at(-1), ['/v1/connection/pause', 'POST', ctxA2.store_snapshot]);
 });

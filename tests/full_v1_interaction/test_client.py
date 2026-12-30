@@ -1,18 +1,28 @@
 """直接傳遞 fetch 內容至 FV1-APP WSGI 函式，沿用記憶體 repository，無網路服務。"""
 from contextlib import nullcontext
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
+from connectors.providers.controlled import (
+    ControlledProviderAdapter, ProviderAccount, ProviderAdapterConfig, ProviderTransport,
+)
+from services.application.connection import provider_binding_evidence_ref
+from services.application.threads import create_application
 from services.organization.context import ExecutionContext
 from services.publication import schedule
 from tests.full_v1.application.test_http_entrypoint import ACTOR, NOW, TENANT, app, call, managed_store, proposal
 from tests.full_v1.application.test_managed_refunds import refundable
+from tests.full_v1.application.test_merchant_connection import ACCOUNT as CONN_ACCOUNT, connection
+from tests.full_v1.application.test_merchant_rules import propose, rules, schedule_withdrawal
+from tests.full_v1.application.test_merchant_settings import configured_exports, login, merchant, verified_preferences
 from tests.full_v1.application.test_store_selection import OTHER, stores
 from tests.full_v1.application import test_traveler_complaint as complaint
 from tests.full_v1.application.test_traveler_complaint import aftercare, dispute, handling
@@ -22,8 +32,8 @@ from tests.full_v1.workbench import test_timeline_projection as projected
 from tests.full_v1_application_views.test_external_result_consistency import CountingChannel, approve
 from tests.full_v1_interaction.node_tap import CASES, run_suite
 
-__all__ = ("aftercare", "dispute", "followup", "guest", "handling", "managed_store",
-           "refundable", "reminders", "stores", "workspace")
+__all__ = ("aftercare", "connection", "dispute", "followup", "guest", "handling", "managed_store",
+           "merchant", "refundable", "reminders", "rules", "stores", "workspace")
 
 HERE = Path(__file__).parent
 BROWSER_SERVER = HERE.parent / "full_v1_browser/server.mjs"
@@ -526,6 +536,207 @@ def test_traveler_verify_interrupted_response_recovers_via_context(traveler_chat
         dispatch,
     )
     assert dropped is True
+
+
+@pytest.mark.parametrize(("role", "writable"), [
+    ("MANAGER", True), ("MANAGER", False), ("OPERATOR", True), ("VIEWER", True),
+])
+def test_merchant_authorized_views(connection, role, writable):
+    config, db, users, _ = connection
+    db.role = role
+    if not writable:
+        users["Bearer merchant"] = replace(users["Bearer merchant"], capabilities=frozenset({"workbench:read"}))
+    target = create_application(**config, member_login=login)
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        if method == "POST":
+            assert role == "MANAGER" and writable and options["headers"]["HTTP_IDEMPOTENCY_KEY"]
+        result = call(target, method, path, token=token, **options)
+        if path == "/v1/connection/pause" and result[0] == 200:
+            db.pending = [("UNKNOWN", 1)]
+        elif path == "/v1/connection" and db.pending:
+            db.pending = []
+        return result
+
+    _run_client(dict(scenario="merchant", role=role, writable=writable, now=db.today.isoformat()), dispatch)
+    if role == "MANAGER" and writable:
+        assert [event[2] for event in db.events] == ["MEMBER", "MEMBER"]
+        assert db.audit == ["PAUSE_PUBLICATION", "RESUME_PUBLICATION"]
+    else:
+        assert db.events == [] and db.audit == []
+
+
+def test_merchant_connection_rebind_and_lost_response_round_trip(connection):
+    config, db, _, base_connector = connection
+    checked = db.today - timedelta(minutes=3)
+    ts = checked.isoformat()
+    transport = Mock(spec=ProviderTransport)
+
+    def make_adapter(provider, doc):
+        acct = ProviderAccount(TENANT, TENANT, CONN_ACCOUNT, "production", "v1", "api-1", ts)
+        ref = provider_binding_evidence_ref(provider, doc, proof_ref="plain")
+        caps = {op: replace(base_connector.describe_capability(op),
+                            verification=replace(base_connector.describe_capability(op).verification,
+                                                 checked_at=ts, sandbox_evidence=ref))
+                for op in ("publication.update", "publication.read")}
+        cfg = ProviderAdapterConfig(provider, acct, selected=True, official_api_document_ref=doc)
+        return ControlledProviderAdapter(cfg, caps, transport=transport)
+
+    config["onboarding"].connectors[CONN_ACCOUNT] = make_adapter("provider-a", "doc-a")
+    db.evidence = {op: (checked, provider_binding_evidence_ref("provider-a", "doc-a", proof_ref="plain"))
+                   for op in ("publication.read", "publication.update")}
+    target = create_application(**config, member_login=login)
+    pauses = []
+    lost = False
+
+    def dispatch(token, method, path, **options):
+        nonlocal lost
+        assert token == "merchant"
+        if path == "/v1/connection/pause":
+            pauses.append(options["headers"]["HTTP_IDEMPOTENCY_KEY"])
+            if not lost:
+                lost = True
+                return 504, {}, {}
+        if path == "/v1/connection/renew":
+            config["onboarding"].connectors[CONN_ACCOUNT] = make_adapter("provider-a", "doc-b")
+        return call(target, method, path, token=token, **options)
+
+    _run_client(dict(scenario="connection-rebind", now=db.today.isoformat()), dispatch)
+    assert lost and len(pauses) == 2 and pauses[0] == pauses[1]
+    assert db.audit == ["PAUSE_PUBLICATION"]
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_merchant_reviews_current_grant_and_remaining_allowance(rules, scheduled):
+    target, db, _, authority = rules
+
+    def dispatch(token, method, path, **options):
+        result = call(target, method, path, token=token, **options)
+        if path == "/v1/rules/preview":
+            assert result[0] == 200 and result[1]["coverage"] == "SINGLE_EFFECTIVE_RULE"
+        if path == "/v1/rules/save" and result[0] == 200:
+            db.consumed = 1
+            if scheduled:
+                schedule_withdrawal(db, authority, next(iter(db.approvals)))
+        return result
+
+    _run_client(dict(scenario="rules", now=db.today.isoformat(), scheduled=scheduled), dispatch)
+    assert len(db.approvals) == len(db.revoked) == len(db.decisions) == 1
+    [approval_id] = db.approvals
+    assert set(db.controls) == set(db.revoked) == {approval_id}
+    expected = [(1, "PAUSE")] if scheduled else [(1, "PAUSE"), (2, "RESUME")]
+    assert [(c["sequence"], c["action"]) for c in db.controls[approval_id]] == expected
+
+
+def test_merchant_rules_overlapping_preview_and_stale_save(rules):
+    target, db, _, authority = rules
+    _, listing, _ = call(target, "GET", "/v1/rules")
+    v1_draft, = listing["rules"]
+    _, v1_preview, _ = call(target, "POST", "/v1/rules/preview", body=dict(
+        rule=v1_draft["rule"], expected_version=v1_draft["version"]), headers={"HTTP_IDEMPOTENCY_KEY": "p1"})
+    status, saved, _ = call(target, "POST", "/v1/rules/save", body=dict(
+        rule=v1_preview["rule"], expected_version=v1_preview["version"],
+        revision=v1_preview["revision"], payload_hash=v1_preview["payload_hash"]),
+        headers={"HTTP_IDEMPOTENCY_KEY": "s1", "HTTP_X_APPROVAL_NONCE": v1_preview["nonce"]})
+    assert status == 200
+    v2_expiry = (db.today + timedelta(hours=4)).isoformat()
+    v2_payload = dict(
+        v1_draft["conditions"],
+        root_business_key="policy:" + str(uuid4()),
+        service_or_policy_version="availability-v2",
+        expires_at=v2_expiry,
+        manifest_items=[dict(v1_draft["conditions"]["manifest_items"][0], expires_at=v2_expiry)],
+    )
+    propose(db, authority, v2_payload, db.today)
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        if path == "/v1/rules/save":
+            schedule_withdrawal(db, authority, saved["approval_id"])
+        return call(target, method, path, token=token, **options)
+
+    _run_client(dict(scenario="rules-overlap", now=db.today.isoformat()), dispatch)
+    assert len(db.approvals) == 1
+
+
+def test_merchant_export_checks_source_and_displays_only_current_reference(merchant):
+    target, db = configured_exports(merchant)
+
+    def dispatch(token, method, path, **options):
+        result = call(target, method, path, token=token, **options)
+        if path == "/v1/settings" and db.events:
+            db.consent[0] = (*db.consent[0][:-1], False)
+            db.billing[1][1]["amount_minor_units"] = -400
+        return result
+
+    _run_client(dict(scenario="settings", now=db.today.isoformat()), dispatch)
+    assert [item[2] for item in db.events] == ["EXPORT"]
+
+
+@pytest.mark.parametrize("mode", ["own", "stale", "unverified"])
+def test_merchant_notification_preference(merchant, monkeypatch, mode):
+    target, db, _ = verified_preferences(merchant, monkeypatch)
+    if mode == "unverified":
+        db.contacts.clear()
+    posts = []
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        if method == "POST":
+            assert mode != "unverified" and path == "/v1/settings/notifications"
+            assert options["headers"]["HTTP_IDEMPOTENCY_KEY"]
+            assert set(options["body"]) == {"expected_version", "change"}
+            posts.append(options["body"]["change"])
+            if mode == "stale":
+                db.contacts.clear()
+        result = call(target, method, path, token=token, **options)
+        if mode == "stale" and method == "POST":
+            assert result[0] == 409
+        return result
+
+    _run_client(dict(scenario="settings", preference=mode, now=db.today.isoformat()), dispatch)
+    if mode == "own":
+        assert posts == ["WITHDRAWN", "GRANTED"]
+        assert [row[2] for row in db.events] == ["NOTIFICATION_GRANTED", "NOTIFICATION_WITHDRAWN"]
+    else:
+        assert posts == (["WITHDRAWN"] if mode == "stale" else []) and db.events == []
+
+
+def test_merchant_three_groups_store_switch_and_revocation_round_trip(stores, monkeypatch):
+    from db.repository.full_v1 import store_transaction
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+
+    repo = stores.config["repository"]
+    monkeypatch.setattr(repo, "short_tx", lambda tenant: store_transaction(stores.db, tenant_id=tenant,
+                        actor_id=ACTOR["actor_id"]))
+    monkeypatch.setattr(repo, "list_proposal_cases", lambda tenant, actor: [])
+    monkeypatch.setattr(repo, "list_works", lambda tenant: [])
+    db = stores.db
+    execute = db.execute
+
+    def query(sql, params=()):
+        if "FROM source_account a" in sql:
+            return _FakeResult(rows=[])
+        return execute(sql, params)
+
+    monkeypatch.setattr(db, "execute", query)
+    conn_reads = 0
+
+    def dispatch(token, method, path, **options):
+        nonlocal conn_reads
+        assert token == "merchant"
+        if not (path == "/v1/context" and method == "GET"):
+            assert len(options["headers"]["HTTP_X_STORE_SNAPSHOT"]) == 64
+        if path == "/v1/connection" and method == "GET":
+            conn_reads += 1
+            if conn_reads == 4:
+                del stores.roles[TENANT]
+        return call(stores.target, method, path, token=token, **options)
+
+    _run_client(dict(scenario="merchant-switch-revoke", now=NOW), dispatch)
+    assert conn_reads == 4
+    assert [scope.principal.tenant_id for scope in stores.selected] == [OTHER, TENANT]
 
 
 @pytest.mark.parametrize("suite", CASES)
