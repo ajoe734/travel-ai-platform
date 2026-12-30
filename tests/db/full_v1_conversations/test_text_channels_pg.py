@@ -25,8 +25,6 @@ from connectors.messaging import (
     SignatureVerificationError,
     SignedTextWebhookVerifier,
     TextChannelAdapter,
-    VerifiedDeliveryReceiptEnvelope,
-    VerifiedExternalConversationCloseEnvelope,
     WebhookAccountConfig,
     compute_webhook_signature,
     default_text_capabilities,
@@ -50,7 +48,6 @@ from services.conversations.durable import (
     IdentityIds,
     PersistentIdentityResolver,
     apply_handoff,
-    append_verified_identity,
     queue_customer_reply,
     resume_after_return,
     revoke_identity,
@@ -65,7 +62,6 @@ from services.conversations.text import (
     PostgresSessionRecipientResolver,
     ReplyAuthorizationError,
     TextThreadBinding,
-    ingest_text_inbound,
     load_text_thread_state,
     persist_external_conversation_close,
     prepare_text_ai_reply_event,
@@ -1104,6 +1100,9 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
         ),
     )
     assert submit_customer_reply(conn, **delivery_kwargs).status == "UNKNOWN"
+    with pytest.raises(ValueError, match="delivery attempt replay conflict"):
+        submit_customer_reply(conn, **(delivery_kwargs | {"attempt_id": uid()}))
+    assert submit_calls == ["submit"]
     with pytest.raises(ValueError, match="unsupported delivery receipt status"):
         submit_customer_reply(
             conn,
@@ -1116,6 +1115,9 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
         reconcile_unknown=lambda: DeliveryReceipt("DELIVERED", "web-msg-final", "mock-v1", LATER, LATER),
     )
     assert reconciled.status == "DELIVERED" and submit_calls == ["submit"]
+    with pytest.raises(ValueError, match="delivery attempt replay conflict"):
+        submit_customer_reply(conn, **(delivery_kwargs | {"attempt_id": uid(), "retry_key": "other"}))
+    assert submit_calls == ["submit"]
 
     # Record AI_RESPONSE + DELIVERY on thread; Work remains RUNNING and order count unchanged.
     with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ai_actor_id):
@@ -1193,6 +1195,12 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
         assert conn.execute(
             "SELECT count(*) FROM order_record WHERE tenant_id=%s AND case_id=%s", (tenant, north["case"])
         ).fetchone() == (2,)  # seeded order + confirmed order created above
+
+    # 正式 ThreadRuntime 以 AI_RESPONSE 本身作為 reply。即使這筆回覆沒有 outbox 也不得重發。
+    with pytest.raises(ValueError, match="delivery attempt replay conflict"):
+        submit_customer_reply(conn, **dict(delivery_kwargs, reply_event_id=ai_thread_event_id,
+                                           attempt_id=uid(), correlation_id=ai_event["correlation_id"]))
+    assert submit_calls == ["submit"]
 
 
 def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_database_url):
@@ -1888,6 +1896,7 @@ def test_text_delivery_recovers_lost_response_by_original_key_only_pg(conn, app_
     ("Recorded", {"received_at": "2026-12-21T10:00:00"}),
     ("Recorded", {"provider_message_id": 7}),
     ("Started", {"occurred_at": None}),
+    ("Both", {"retry_key": "different"}),
     ("Reconciled", {"status": "UNKNOWN"}),
     ("Reconciled", {"attempt_id": "wrong-attempt"}),
 ])
@@ -1909,7 +1918,10 @@ def test_text_delivery_replays_immutable_history_without_provider_io_pg(conn, te
                 causation_id=attempt if kind == "Reconciled" else reply, correlation_id=request["correlation_id"],
             )
 
-        if stage == "Reconciled":
+        if stage == "Both":
+            append("Started", claim | change)
+            append("Recorded", dict(claim, status="FAILED"))
+        elif stage == "Reconciled":
             append("Recorded", dict(claim, status="UNKNOWN"))
             append(stage, dict(attempt_id=attempt, status="DELIVERED", occurred_at=NOW, received_at=LATER) | change)
         elif stage == "Recorded":
@@ -1922,6 +1934,67 @@ def test_text_delivery_replays_immutable_history_without_provider_io_pg(conn, te
     if change:
         with pytest.raises(ValueError, match="receipt|provider_message_id|replay conflict"):
             submit_customer_reply(conn, **request)
+        if stage == "Both":
+            with pytest.raises(ValueError, match="replay conflict"):
+                submit_customer_reply(conn, **dict(request, attempt_id=uid()))
     else:
         assert submit_customer_reply(conn, **request) == DeliveryReceipt("DELIVERED", None, None, NOW, LATER)
     assert calls == []
+
+
+@pytest.mark.parametrize("orphan", [True, False])
+def test_prior_reconciliation_blocks_fresh_attempt_pg(conn, text_attempt, orphan):
+    from services.conversations.delivery import _append_reconciliation
+
+    request, _ = text_attempt
+    binding = request["binding"]
+    calls = []
+
+    def send():
+        calls.append("send")
+        return DeliveryReceipt("UNKNOWN", None, None, NOW, LATER)
+
+    if not orphan:
+        assert submit_customer_reply(conn, **request, submit=send).status == "UNKNOWN"
+    with full_v1.store_transaction(conn, tenant_id=binding["tenant_id"], actor_id=binding["owner"]["id"]):
+        for status in (["DELIVERED"] if orphan else ["FAILED", "DELIVERED"]):
+            _append_reconciliation(
+                conn, tenant_id=binding["tenant_id"], reply_event_id=request["reply_event_id"],
+                attempt_id=request["attempt_id"], correlation_id=request["correlation_id"],
+                receipt=DeliveryReceipt(status, "msg", "v1", NOW, LATER),
+            )
+    if not orphan:
+        assert submit_customer_reply(conn, **request, submit=send).status == "DELIVERED"
+    with pytest.raises(ValueError, match="no matching attempt|replay conflict"):
+        submit_customer_reply(conn, **dict(request, attempt_id=uid()), submit=send)
+    assert calls == ([] if orphan else ["send"])
+
+
+def test_provider_io_is_serialized_without_holding_a_transaction_pg(conn, app_database_url, text_attempt):
+    from psycopg.pq import TransactionStatus
+
+    request, _ = text_attempt
+    calls = []
+
+    def failed():
+        calls.append("send")
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+        with db.connect(app_database_url) as other:
+            for worker in (conn, other):
+                pending = submit_customer_reply(
+                    worker, **request, submit=lambda: pytest.fail("duplicate submit"),
+                    reconcile_unknown=lambda: pytest.fail("lookup during active submission"),
+                )
+                assert pending.status == "UNKNOWN"
+                with pytest.raises(ValueError, match="replay conflict"):
+                    submit_customer_reply(worker, **dict(request, attempt_id=uid()),
+                                          submit=lambda: pytest.fail("new attempt during submission"))
+        return DeliveryReceipt("FAILED", None, None, NOW, LATER)
+
+    request["attempt_id"] = request["attempt_id"].upper()
+    assert submit_customer_reply(conn, **request, submit=failed).status == "FAILED"
+    with db.connect(app_database_url) as other:
+        sent = DeliveryReceipt("DELIVERED", "web-msg", "v1", NOW, LATER)
+        receipt = submit_customer_reply(other, **dict(request, attempt_id=uid()),
+                                        submit=lambda: calls.append("retry") or sent)
+        assert receipt == sent and calls == ["send", "retry"]

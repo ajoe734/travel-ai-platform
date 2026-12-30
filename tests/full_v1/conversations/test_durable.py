@@ -22,6 +22,9 @@ class _Result:
 
 
 class _Conn:
+    closed = False
+    transaction = staticmethod(nullcontext)
+
     def __init__(self): self.calls = []
     def execute(self, sql, args=()):
         self.calls.append((sql, args))
@@ -29,9 +32,12 @@ class _Conn:
             return _Result(("VERIFIED", "proof"))
         if "identity_link" in sql and "ORDER BY revision" in sql:
             return _Result((1,))
-        if "FROM case_record" in sql: return _Result(("t", "c", 1, "BOOKING", "OPEN", 1, 0, {"actor_kind": "AI_AGENT"}, {}, None, None))
-        if "case_conversation" in sql and "SELECT" in sql: return _Result((1,))
-        if "order_record" in sql or "FROM work" in sql: return _Result(many=())
+        if "FROM case_record" in sql:
+            return _Result(("t", "c", 1, "BOOKING", "OPEN", 1, 0, {"actor_kind": "AI_AGENT"}, {}, None, None))
+        if "case_conversation" in sql and "SELECT" in sql:
+            return _Result((1,))
+        if "order_record" in sql or "FROM work" in sql:
+            return _Result(many=())
         return _Result((0,))
 
 
@@ -249,16 +255,19 @@ def _reply_history(monkeypatch, stage, *, orphan=False):
     calls = []
 
     def execute(sql, args):
+        if "pg_try_advisory_lock" in sql or "pg_advisory_unlock" in sql:
+            return _Result((True,))
         if "pg_advisory_xact_lock" in sql:
             return _Result()
         assert args[0] == TENANT
         if "Conversation.DeliveryAttemptReconciled" in sql:
             if resolved is None:
                 return _Result()
-            return _Result((json.dumps(resolved), request["attempt_id"], request["correlation_id"]))
+            row = (json.dumps(resolved), request["attempt_id"], request["correlation_id"])
+            return _Result(row, many=[row])
         if "Conversation.DeliveryAttemptStarted" in sql:
             assert args == (TENANT, request["attempt_id"])
-            return _Result((started,)) if stage == "Started" else _Result()
+            return _Result((started,), many=[(started, request["reply_event_id"], request["correlation_id"])]) if stage == "Started" else _Result()
         assert "WHERE tenant_id=%s AND id=%s" in sql and args == (TENANT, request["attempt_id"])
         if stage == "Started" or orphan:
             return _Result()
@@ -377,3 +386,251 @@ def test_reconciliation_without_original_attempt_cannot_authorize_a_new_dispatch
     with pytest.raises(ValueError, match="no matching attempt"):
         replay()
     assert calls == []
+
+
+@pytest.fixture
+def delivery_history(monkeypatch):
+    """以 SQLite 記憶體執行正式 outbox 讀寫語句，僅驗證回放決策，不驗 PG 鎖、RLS 或交易。"""
+    import sqlite3
+    from pathlib import Path
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from tests.full_v1.authorization.test_identity_link import NOW, TENANT, binding, ref
+
+    migration = Path(__file__).resolve().parents[3] / "db/migrations/0005_idempotency_outbox_inbox.up.sql"
+    ddl = migration.read_text().split("CREATE TABLE outbox_event", 1)[1].split(";", 1)[0]
+    database = sqlite3.connect(":memory:")
+    database.execute("CREATE TABLE response_delivery(tenant_id, id, session_id, cause, attempt, status)")
+    database.execute("CREATE TABLE conversation_event(tenant_id, id, sequence)")
+    database.execute("CREATE TABLE outbox_event" + ddl.replace("now()", "CURRENT_TIMESTAMP"))
+
+    def parameter(value):
+        # 模擬 PG 的 uuid 欄位以標準字串傳回。payload 內的原始 UUID 拼法保持不變。
+        if isinstance(value, UUID) or (isinstance(value, str) and len(value) == 36 and value.count("-") == 4):
+            return str(UUID(str(value)))
+        return value
+
+    occupied = set()
+    locks = []
+
+    def execute(sql, args=()):
+        if "pg_try_advisory_lock" in sql:
+            if args[0] in occupied:
+                return _Result((False,))
+            occupied.add(args[0])
+            return _Result((True,))
+        if "pg_advisory_unlock" in sql:
+            occupied.remove(args[0])
+            return _Result((True,))
+        if "pg_advisory_xact_lock" in sql:
+            locks.append(args[0])
+            return _Result()
+        if "UNION" in sql:
+            assert args == (TENANT, reply, TENANT, reply)
+            assert f"delivery-reply:{TENANT}:{reply}" in locks
+        statement = sql.replace("%s", "?").replace("::text", "").replace("::uuid", "")
+        return database.execute(statement, tuple(map(parameter, args)))
+
+    conn = SimpleNamespace(execute=execute, transaction=nullcontext, closed=False)
+    monkeypatch.setattr(delivery, "store_transaction", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(delivery, "_authorize_delivery", lambda *_: None)
+    monkeypatch.setattr(delivery, "database_now", lambda _: NOW)
+    reply, first, retry, correlation = (ref(i)["id"] for i in range(160, 164))
+    sent = []
+
+    def receipt(status):
+        return delivery.DeliveryReceipt(status, "mock-1", "v1", NOW, NOW)
+
+    def reconcile(status):
+        delivery._append_reconciliation(
+            conn, tenant_id=TENANT, attempt_id=first, reply_event_id=reply,
+            correlation_id=correlation, receipt=receipt(status),
+        )
+
+    def submit(attempt, result="DELIVERED", lookup=None, **changes):
+        def provider():
+            sent.append(attempt)
+            return result() if callable(result) else receipt(result)
+
+        request = dict(binding=binding(), reply_event_id=reply, attempt_id=attempt,
+                       retry_key="reply-1", correlation_id=correlation, payload={"text": "合成客服回覆"},
+                       occurred_at=NOW, submit=provider, reconcile_unknown=lookup)
+        return delivery.submit_customer_reply(conn, **(request | changes))
+
+    def channel_receipt(status, number=1):
+        index = database.execute("SELECT COUNT(*) FROM conversation_event").fetchone()[0] + 1
+        database.execute("INSERT INTO conversation_event VALUES (?,?,?)", (TENANT, index, index))
+        database.execute("INSERT INTO response_delivery VALUES (?,?,?,?,?,?)",
+                         (TENANT, index, "web", reply, number, status))
+
+    def mismatched_start(**change):
+        # 只用正式 writer 建立不可變的歷史紀錄，模擬舊資料各階段綁定不一致。
+        claim = dict(reply_event_id=reply, attempt_id=first, correlation_id=correlation, retry_key="reply-1",
+                     occurred_at=NOW, received_at=NOW, payload_hash=delivery._payload_hash({"text": "合成客服回覆"}))
+        for kind, event_id, aggregate, key, body in (
+            ("Started", ref(164)["id"], "CustomerReplyDispatch", first, claim | change),
+            ("Recorded", first, "CustomerReplyDelivery", reply, dict(claim, status="FAILED")),
+        ):
+            delivery.outbox_inbox_repository.append_next_outbox_event(
+                conn, tenant_id=TENANT, event_id=event_id, aggregate_type=aggregate, aggregate_id=key,
+                event_type="Conversation.DeliveryAttempt" + kind, schema_version="1.0", payload=body,
+                occurred_at=NOW, causation_id=reply, correlation_id=correlation,
+            )
+
+    def events():
+        return [r[0] for r in database.execute("SELECT event_type FROM outbox_event ORDER BY rowid")]
+
+    try:
+        yield SimpleNamespace(channel_receipt=channel_receipt, submit=submit, reconcile=reconcile, receipt=receipt,
+                              sent=sent, first=first, retry=retry, locks=locks, events=events,
+                              mismatched_start=mismatched_start)
+        assert not occupied
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize(("status", "reconciled", "change"), [
+    ("STARTED", None, {}), ("UNKNOWN", None, {}), ("QUEUED", None, {}),
+    ("ACCEPTED", None, {}), ("DELIVERED", None, {}), ("UNKNOWN", "DELIVERED", {}),
+    ("DELIVERED", "FAILED", {}),
+    ("FAILED", None, {"retry_key": "other"}), ("FAILED", None, {"payload": {"text": "改寫"}}),
+    ("FAILED", None, {}), ("STARTED", "FAILED", {}), ("UNKNOWN", "FAILED", {}),
+])
+def test_new_attempt_for_same_reply_requires_confirmed_failure(delivery_history, status, reconciled, change):
+    h = delivery_history
+    if status == "STARTED":
+        def lost():
+            raise TimeoutError
+
+        with pytest.raises(TimeoutError):
+            h.submit(h.first, lost)
+        status = "UNKNOWN"
+    else:
+        assert h.submit(h.first, status).status == status
+    if reconciled:
+        h.reconcile(reconciled)
+    before = h.events()
+    known = h.submit(h.first)
+    assert known.status == (reconciled if status == "UNKNOWN" and reconciled else status)
+    assert h.events() == before and h.sent == [h.first]
+    h.locks.clear()
+    if known.status == "FAILED" and not change:
+        assert h.submit(h.retry).status == "DELIVERED"
+        assert h.sent == [h.first, h.retry]
+        assert h.events() == before + ["Conversation.DeliveryAttemptStarted", "Conversation.DeliveryAttemptRecorded"]
+    else:
+        with pytest.raises(ValueError, match="delivery attempt replay conflict"):
+            h.submit(h.retry, **change)
+        assert h.events() == before and h.sent == [h.first]
+
+
+@pytest.mark.parametrize("orphan", [True, False])
+def test_new_attempt_must_not_miss_delivered_reconciliation(delivery_history, orphan):
+    history = delivery_history
+    if not orphan:
+        assert history.submit(history.first, "UNKNOWN").status == "UNKNOWN"
+        history.reconcile("FAILED")
+    history.reconcile("DELIVERED")
+    with pytest.raises(ValueError):
+        history.submit(history.retry)
+    assert history.sent == ([] if orphan else [history.first])
+
+
+@pytest.mark.parametrize("status", ["QUEUED", "ACCEPTED"])
+def test_late_provider_acceptance_blocks_retry_after_early_failed_lookup(delivery_history, status):
+    history = delivery_history
+
+    def provider():
+        history.reconcile("FAILED")
+        return history.receipt(status)
+
+    assert history.submit(history.first, provider).status != "FAILED"
+    with pytest.raises(ValueError):
+        history.submit(history.retry)
+    assert history.sent == [history.first]
+
+
+def test_late_delivered_lookup_cannot_be_lost_when_failure_commits_first(delivery_history):
+    history = delivery_history
+    assert history.submit(history.first, "UNKNOWN").status == "UNKNOWN"
+
+    def lookup():
+        # 查核在交易外執行。第二次查核先寫入 FAILED，第一次才取得送達證據。
+        history.reconcile("FAILED")
+        return history.receipt("DELIVERED")
+
+    assert history.submit(history.first, lookup=lookup).status == "DELIVERED"
+    assert history.submit(history.first).status == "DELIVERED"
+    with pytest.raises(ValueError):
+        history.submit(history.retry)
+    assert history.sent == [history.first]
+
+
+def test_new_attempt_accepts_confirmed_failure_with_normalized_uuid(delivery_history):
+    history = delivery_history
+    original = history.first.upper()
+    assert original != history.first
+    assert history.submit(original, "FAILED").status == "FAILED"
+    assert history.submit(history.retry).status == "DELIVERED"
+    assert history.sent == [original, history.retry]
+
+
+@pytest.mark.parametrize("status", ["ACCEPTED", "QUEUED", "UNKNOWN", "DELIVERED"])
+def test_channel_receipt_fences_redispatch_even_when_outbox_says_failed(delivery_history, status):
+    h = delivery_history
+    h.submit(h.first, "FAILED")
+    h.channel_receipt(status)
+    h.channel_receipt("FAILED", number=2)
+    with pytest.raises(ValueError, match="replay conflict"):
+        h.submit(h.retry)
+    assert h.sent == [h.first]
+
+
+def test_later_failed_channel_receipt_can_release_that_same_attempt(delivery_history):
+    h = delivery_history
+    h.submit(h.first, "FAILED")
+    h.channel_receipt("QUEUED")
+    h.channel_receipt("FAILED")
+    assert h.submit(h.retry).status == "DELIVERED"
+    assert h.sent == [h.first, h.retry]
+
+
+def test_unfinished_submit_cannot_trigger_lookup_or_second_submit(delivery_history):
+    h = delivery_history
+    lookups = []
+
+    def send():
+        assert h.submit(h.first, lookup=lambda: lookups.append("lookup") or h.receipt("FAILED")).status == "UNKNOWN"
+        with pytest.raises(ValueError, match="replay conflict"):
+            h.submit(h.retry)
+        return h.receipt("DELIVERED")
+
+    assert h.submit(h.first, send).status == "DELIVERED"
+    assert h.sent == [h.first] and not lookups
+
+
+def test_provider_error_releases_dispatch_but_does_not_clear_started(delivery_history):
+    h = delivery_history
+
+    def lost():
+        raise TimeoutError("response lost")
+
+    with pytest.raises(TimeoutError):
+        h.submit(h.first, lost)
+    with pytest.raises(ValueError, match="replay conflict"):
+        h.submit(h.retry)
+    assert h.submit(h.first, lookup=lambda: h.receipt("FAILED")).status == "FAILED"
+    assert h.submit(h.retry).status == "DELIVERED"
+    assert h.sent == [h.first, h.retry]
+
+@pytest.mark.parametrize("change", [
+    {"retry_key": "other"}, {"received_at": None}, {"status": "DELIVERED"}, {"payload_hash": "different"},
+])
+def test_recorded_failure_does_not_mask_a_conflicting_start(delivery_history, change):
+    h = delivery_history
+    h.mismatched_start(**change)
+    for attempt in (h.first, h.retry):
+        with pytest.raises(ValueError, match="replay conflict|receipt"):
+            h.submit(attempt)
+    assert not h.sent and len(h.events()) == 2
