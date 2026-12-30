@@ -712,3 +712,18 @@ def test_unsubmitted_publication_cannot_acquire_a_read_attempt(connection, monke
     assert inspect(app, task)[1]["available_actions"] == []
     assert submit(app, task)[0] == 403
     assert not db.keys and not db.audit and not db.effects
+
+
+def test_resend_replay_rechecks_sender_and_bound_notice_channel(merchant, monkeypatch):
+    app, db, task, _ = recovery_trace(merchant, monkeypatch, "notification.send")
+    db.sender.source = dict(connector_account_id=str(uuid4()), environment="PRODUCTION", producer="notice")
+    assert submit(app, task, "resend")[0] == 403
+    assert not db.keys and not db.effects
+    db.sender.source["connector_account_id"] = ACCOUNT
+    assert submit(app, task, "resend")[0] == 200
+    db.authorized = False
+    assert submit(app, task, "resend")[0] == 403
+    db.authorized = True
+    db.sender.source["producer"] = "changed"
+    assert submit(app, task, "resend")[0] == 403
+    assert len(db.effects) == len(db.audit) == 1

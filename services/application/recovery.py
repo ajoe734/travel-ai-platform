@@ -1,5 +1,5 @@
 """受管據點復原。收據只代表受理，結果一律從原 Work 與不可變嘗試重讀。"""
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING
@@ -82,7 +82,7 @@ class Recovery:
             raise VersionConflictError("原操作已變更")
         return task
 
-    def view(self, query, *, receipt=None):
+    def view(self, query, *, receipt=None, requested=None):
         if query and query.keys() != {"task_id"}:
             raise InvalidApplicationRequest("只能指定原操作")
         with self.store.session(self.context) as (session, scope), session.command(scope) as command:
@@ -108,7 +108,7 @@ class Recovery:
                 # 來源 I/O 結果由原 worker 獨立落帳。若等待中撤權，不能向舊請求揭露結果。
                 if _identity(task) != receipt:
                     raise VersionConflictError("原操作與受理紀錄不符")
-                self.check_source(command, task)
+                self.check_source(command, task, requested)
             trace = assemble_trace(conn, tenant_id=tenant, task_id=task["id"])
             if not trace or (trace["task_id"], trace["work_id"], trace["operation"], trace["business_key"],
                              trace["task_status"]) != (task["id"], work, task["operation"], task["business_key"],
@@ -177,7 +177,7 @@ class Recovery:
                     run()
             except (ValueError, VersionConflict) as exc:
                 raise VersionConflictError("原操作已變更，請重新查核") from exc
-        return self.view({"task_id": task_id}, receipt=receipt)
+        return self.view({"task_id": task_id}, receipt=receipt, requested=action)
 
     def check(self, command, task, action):
         try:
@@ -224,14 +224,14 @@ class Recovery:
         self.require(conn, task["work_id"], manager=True)
         return action, run
 
-    def check_source(self, command, task):
+    def check_source(self, command, task, requested):
         """重播也重驗讀取權及原來源，已結束的任務不再要求可派送或待查。"""
         conn, work, snapshot = command.conn, task["work_id"], task["request_snapshot"]
         if task["operation"] == NOTIFICATION_OPERATION:
             command.bind(ResourceKind.NOTIFICATION, identifier(snapshot["notification_id"]))
             command.bind(ResourceKind.TOOL_ACCOUNT, identifier(snapshot["connector_account_id"]))
             route = self.delivery_route(conn, task)
-            if task["status"] == "FAILED":
+            if requested == "resend":
                 self.authorize_delivery(conn, task, route)
         elif task["operation"] == "publication.update":
             Publication(self, work, task).account(command, task, "publication.read", replay=True)
@@ -265,6 +265,10 @@ class Recovery:
         route = booking.route(conn, self.context, work, "lookup", target["quote"]["product_id"],
                               target["party_size"], target=target)
         if not callable(getattr(route.delivery, "authorize", None)) or not callable(getattr(route.delivery, "send", None)):
+            raise PermissionError
+        source = getattr(route.delivery, "source", None)
+        if isinstance(source, Mapping) and any(source.get(key) != task["request_snapshot"].get(key)
+                                               for key in ("connector_account_id", "environment", "producer")):
             raise PermissionError
         return route
 
@@ -306,7 +310,7 @@ class _Resend:
     recovery: Recovery
     original: dict
     delivery: object
-    send: Callable = field(init=False)
+    permitted: bool = field(default=False, init=False)
 
     def authorize(self, conn, *, tenant_id, work, task, now):
         recovery = self.recovery
@@ -327,12 +331,12 @@ class _Resend:
             raise VersionConflictError("原通知已不適用補送")
         recovery.task(conn, task["id"], original=task)
         recovery.require(conn, task["work_id"], manager=True)
-        self.send = self.delivery.send
+        self.permitted = True
         return True
 
     def before_commit(self, conn):
         # delivery.review 可能在等鎖後改判為不得派送。沒有經過本次 authorize 就沒有新嘗試。
-        if not hasattr(self, "send"):
+        if not self.permitted:
             raise VersionConflictError("通知目前不適用補送")
         recovery = self.recovery
         route = recovery.delivery_route(conn, self.original)
@@ -340,6 +344,14 @@ class _Resend:
             raise PermissionError
         recovery.store.threads.require_provider(conn, recovery.context, NOTIFICATION_OPERATION, self.delivery)
         recovery.require(conn, self.original["work_id"], manager=True)
+
+    def send(self, *, tenant_id, business_key, snapshot, attempt_id):
+        if (not self.permitted or tenant_id != self.recovery.context.tenant_id
+                or business_key != self.original["business_key"] or snapshot != self.original["request_snapshot"]):
+            raise PermissionError
+        self.permitted = False
+        return self.delivery.send(tenant_id=tenant_id, business_key=business_key, snapshot=snapshot,
+                                  attempt_id=attempt_id)
 
 
 def _source(task, environment):
