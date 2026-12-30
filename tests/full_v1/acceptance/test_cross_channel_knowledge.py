@@ -98,7 +98,7 @@ def consistent(status, supports):
 def subject(name, sent):
     """模擬對象與規定均相符。"""
     if name == "evidence_support_1_1":
-        return dict(target=sent["passage"], mention=sent["passage"], relation="SAME", coverage="EXPLICIT")
+        return dict(target=sent["question"], mention=sent.get("fact", sent["passage"]), relation="SAME", coverage="EXPLICIT")
     return dict(asked=sent["passage"], about="", same="YES")
 
 
@@ -634,3 +634,42 @@ def test_both_channels_keep_shared_conditions_across_parts(monkeypatch, coverage
     seen = _both_channels(monkeypatch, [hours, deposit], reply, query)
     cited = [hours, deposit] if coverage == "EXPLICIT" else [hours]
     assert seen == ("FOUND", cited, 1, STEPS + STEPS[2:])
+
+
+@pytest.mark.parametrize("title,fact,mention,status", [
+    ("租借規定", "週日提供嬰兒車。", "輪椅", "NO_ANSWER"),
+    ("租借規定", "週日提供輪椅。", "輪椅", "FOUND"),
+    ("輪椅租借規定", "週日停止出借。", "輪椅租借規定", "FOUND"),
+    ("週一提供輪椅。", "週日提供嬰兒車。", "輪椅", "NO_ANSWER"),
+])
+def test_support_cannot_borrow_a_subject_from_another_rule(monkeypatch, title, fact, mention, status):
+    passage = title + "\n週一提供輪椅。" + fact
+    outputs = dict(zip(STEPS, (
+        judge_output("FOUND", [1]), judge_reviews([(fact, "有規定")], "FOUND", [1]),
+        dict(asked="輪椅", about="輪椅", same="YES"),
+        dict(target="輪椅", mention=mention, relation="SAME", coverage="EXPLICIT"),
+    ), strict=True))
+    seen = _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], "週日可借輪椅嗎？")
+    assert seen == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"), STEPS)
+
+
+@pytest.mark.parametrize("coverage,status", [("EXPLICIT", "FOUND"), ("UNSPECIFIED", "NO_ANSWER")])
+def test_support_checks_the_quoted_rule_for_an_overnight_interval(monkeypatch, coverage, status):
+    rule = "The night shuttle runs from 10 pm to 4 am." if coverage == "EXPLICIT" else "The shuttle runs from 9 am to noon."
+    passage = "Shuttle hours\n" + rule
+    query = "凌晨一點還有接駁車嗎？"
+    checks = []
+
+    def reply(name, body):
+        if name == STEPS[0]:
+            return judge_output("FOUND", [1])
+        if name == STEPS[1]:
+            return judge_reviews([(rule, "有車")], "FOUND", [1])
+        if name == STEPS[2]:
+            return dict(asked="接駁車", about="shuttle", same="YES")
+        checks.append(body)
+        return dict(target="接駁車", mention="Shuttle hours", relation="SAME", coverage=coverage)
+
+    seen = _both_channels(monkeypatch, [passage], reply, query)
+    assert seen == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"), STEPS)
+    assert checks == [dict(version="1.0", question=query, passage=passage, fact=rule)] * 2

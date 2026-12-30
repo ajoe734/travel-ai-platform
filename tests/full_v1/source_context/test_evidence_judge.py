@@ -31,7 +31,7 @@ def steps(first, second=None, third=SUBJECT, fourth=None):
             output = output if "same" in output else output[sent["passage"]]
             return output if fourth or output["asked"] else dict(output, asked=sent["passage"])
         if name == STEPS[3] and fourth is None:
-            return dict(SUPPORT, mention=sent["passage"])
+            return dict(SUPPORT, mention=sent.get("fact", sent["passage"]))
         return output
     return reply
 
