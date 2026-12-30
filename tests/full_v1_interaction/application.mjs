@@ -679,6 +679,7 @@ async function exerciseMerchant({ role, writable, now }) {
   x.input('login-owner', 'staff');
   await x.click('login');
   assert.equal(html().includes('open-settings-btn'), role === 'MANAGER');
+  assert.equal(html().includes('open-onboarding-btn'), role === 'MANAGER');
   assert.equal(html().includes('open-connection-btn'), role !== 'VIEWER');
   if (role === 'VIEWER') return;
   if (role === 'MANAGER') {
@@ -978,9 +979,160 @@ async function exerciseStoreControls({ scenario, now, preference, scheduled }) {
   assert.equal(new Set(keys).size, posts.length);
 }
 
+async function exerciseOnboarding({ mode }) {
+  const x = environment();
+  const { ui } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  const check = id => {
+    const box = x.doc.getElementById(id);
+    assert.ok(box, id);
+    box.checked = true;
+  };
+  const load = async channel => {
+    x.input('onboard-channel', channel);
+    await x.click('load-channel');
+    assert.equal(sent.at(-1).path, '/v1/onboarding?channel=' + channel);
+  };
+  const change = async (item, channel, revision) => {
+    const prior = ui.state.version;
+    await x.click('onboard', item);
+    const request = sent.at(-2);
+    assert.equal(request.path, '/v1/onboarding/commands', JSON.stringify(ui.state));
+    assert.ok(request.headers['Idempotency-Key']);
+    assert.equal(JSON.parse(request.body).expected_revision, Number(prior));
+    assert.equal(sent.at(-1).path, '/v1/onboarding?channel=' + channel);
+    assert.equal(ui.state.version, String(revision), JSON.stringify(ui.state));
+  };
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  if (mode === 'denied') {
+    assert.doesNotMatch(html(), /open-onboarding-btn/);
+    return;
+  }
+  await x.click('open-store-view', 'onboarding');
+  assert.equal(ui.state.phase, 'EMPTY');
+  if (mode === 'readonly') {
+    assert.doesNotMatch(html(), /data-act="onboard"/);
+    return;
+  }
+  if (mode === 'sync') {
+    check('service-lodging');
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水安全與裝備、證照');
+    check('work-faq');
+    check('work-booking');
+    await change('START', 'DIRECT', 1);
+    assert.match(html(), /業態草稿/);
+    await load('LINE');
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水活動');
+    check('work-faq');
+    await change('START', 'LINE', 1);
+    x.input('capacity-0', 'TIMESLOT');
+    check('vertical-ok-0');
+    await change('CONFIRM_VERTICAL-0', 'LINE', 2);
+    assert.match(html(), /已確認業態/);
+    await load('DIRECT');
+    assert.match(html(), /其他渠道已修改業態/);
+    assert.doesNotMatch(html(), /data-item="CONFIRM_VERTICAL-0"/);
+    await change('SYNC_VERTICAL-0', 'DIRECT', 2);
+    assert.match(html(), /已確認業態/);
+    assert.match(html(), /活動場次/);
+    return;
+  }
+  check('service-lodging');
+  x.input('custom-service', 'dive');
+  x.input('service-description', '潛水安全與裝備、證照');
+  check('work-faq');
+  check('work-booking');
+  check('work-policy');
+  await change('START', 'DIRECT', 1);
+  assert.ok(html().includes('業態草稿') && html().includes('裝備') && html().includes('證照'));
+  assert.match(html(), /尚未組裝受管來源與題庫/);
+  x.input('capacity-0', 'TIMESLOT');
+  check('vertical-ok-0');
+  await change('CONFIRM_VERTICAL-0', 'DIRECT', 2);
+  assert.match(html(), /已確認業態/);
+  assert.match(html(), /活動場次/);
+  x.input('understand-service', '外海潛水');
+  x.input('understand-subject', 'seller');
+  await change('UNDERSTAND', 'DIRECT', 3);
+  assert.match(html(), /外海潛水/);
+  assert.match(html(), /銷售　待確認/);
+  x.input('setting-0', '店內規範第六版');
+  await change('CONFIRM-0', 'DIRECT', 4);
+  assert.match(html(), /店內規範第六版/);
+  await x.click('back');
+  await x.click('open-store-view', 'onboarding');
+  assert.equal(ui.state.version, '4');
+  for (let revision = 5; revision <= 8; revision++) await change('ADVANCE', 'DIRECT', revision);
+  x.input('scenario', '0');
+  x.input('scenario-ref', '演練缺少主系統');
+  await change('REHEARSE', 'DIRECT', 9);
+  assert.match(html(), /演練缺少主系統/);
+  assert.match(html(), /NO_SOURCE/);
+  assert.doesNotMatch(html(), /data-item="ENABLE-|data-item="POLICY-|data-item="ADVANCE"/);
+}
+
+async function exerciseOnboardingSwitchRevoke({ now }) {
+  Date.now = () => Date.parse(now);
+  const x = environment();
+  const { ui, render } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  const firstCtx = ui.state.context;
+  assert.ok(firstCtx.store_snapshot && firstCtx.available_views.includes('onboarding'));
+  await x.click('open-store-view', 'onboarding');
+  assert.equal(sent.at(-1).headers['X-Store-Snapshot'], firstCtx.store_snapshot);
+  assert.equal(ui.state.phase, 'EMPTY');
+  x.e('service-lodging').checked = true;
+  x.e('work-faq').checked = true;
+  // 首次送出遺失回應，切到 WEB 不混用 DIRECT 待查，切回 DIRECT 以原鍵重試。
+  await x.click('onboard', 'START');
+  assert.match(html(), /上次操作結果未知/);
+  assert.match(html(), /resend-store-btn/);
+  const firstKey = sent.find(r => r.path === '/v1/onboarding/commands').headers['Idempotency-Key'];
+  x.input('onboard-channel', 'WEB');
+  await x.click('load-channel');
+  assert.doesNotMatch(html(), /resend-store-btn/);
+  x.input('onboard-channel', 'DIRECT');
+  await x.click('load-channel');
+  assert.match(html(), /resend-store-btn/);
+  await x.click('resend-store');
+  const retryReq = sent.filter(r => r.path === '/v1/onboarding/commands').at(-1);
+  assert.equal(retryReq.headers['Idempotency-Key'], firstKey);
+  assert.equal(ui.state.version, '1');
+  await x.click('back');
+  // 切至 B 店無 onboarding 權限，直接開啟應零請求拒收。
+  const toB = ui.state.context.store_choices[0].selection_id;
+  x.input('store-choice', toB);
+  await x.click('switch-store');
+  const ctxB = ui.state.context;
+  assert.ok(!ctxB.available_views.includes('onboarding'));
+  const beforeCount = sent.length;
+  await ui.open({ group: 'onboarding' });
+  assert.equal(ui.state.error.code, 'CAPABILITY_UNAVAILABLE');
+  assert.equal(sent.length, beforeCount);
+  await ui.back();
+  render();
+  // 切回 A 店並遭遇撤權 (403) 清空畫面。
+  const toA = ui.state.context.store_choices[0].selection_id;
+  x.input('store-choice', toA);
+  await x.click('switch-store');
+  assert.notEqual(ui.state.context.store_snapshot, firstCtx.store_snapshot);
+  await x.click('open-store-view', 'onboarding');
+  assert.equal(sent.at(-1).headers['X-Store-Snapshot'], ui.state.context.store_snapshot);
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'DENIED');
+  assert.doesNotMatch(html(), /lodging|住宿|DIRECT/);
+}
+
 try {
   const initial = await receive();
   if (initial.scenario === 'store-switch') await exerciseStoreSwitch(initial);
+  else if (initial.scenario === 'onboarding') await exerciseOnboarding(initial);
+  else if (initial.scenario === 'onboarding-switch-revoke') await exerciseOnboardingSwitchRevoke(initial);
   else if (initial.scenario === 'search') await exerciseSearch(initial);
   else if (initial.scenario === 'attention') await exerciseAttention(initial);
   else if (initial.scenario === 'complaint-merchant') await exerciseComplaint(initial);

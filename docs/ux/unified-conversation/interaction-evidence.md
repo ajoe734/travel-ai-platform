@@ -1,5 +1,53 @@
 # Full V1 互動元件與證據對照
 
+## FV1-UI-MERCHANT-DEV-7 商家工作台導入、業態確認與服務責任關係接線
+
+基線：`origin/dev` `5baf3f09dcb721d52a57f81ebe2eff9efe5b99d1`（已含 `#639` `2a252b73` 據點三組受管 HTTP 與交易契約、`#640` `5baf3f09` 預設工作台商家三組讀寫接線）。
+母卡與接回位置：母卡 `FV1-UI-MERCHANT` 保留六組讀寫最終串接、題庫成果核對與外部驗收；本卡承接預設商家工作台的導入入口、內建／自訂／多業態確認與同步、服務責任關係（銷售、履約、收款、出票、通知）與必要補問、授權／撤權／版本衝突／跨店隔離與瀏覽器回歸接線。接回位置為 `clients/full_v1/{onboarding,forms,application,interaction,thread-workbench}.mjs`、`tests/full_v1_interaction/*` 與 `tests/full_v1_browser/{api_server.py,api.spec.mjs,workbench.spec.mjs}`。
+原作者歸屬：自本機 `codex/fv1-ui-merchant-622-integration-draft` 之 `c46ab762722e11d3d9887ca807c492708667e855`、`adffb96590c5d9734879137ea44a2f04cf2b215a`、`99eaa3f2866125b5847c86596a2451d9739a9b25` 僅取現行契約適用的導入介面與配對測試，保留原作者 `Codex <codex@localhost>` 與 `ajoe734 <169176954+ajoe734@users.noreply.github.com>` 之 `Co-authored-by`／`Original-Commits`／`Original-LLM-Agent` 資訊。
+
+### 排除範圍與歷史回歸核對
+
+- **未引入／由其他卡處理**：未修改 `#642`（`origin/codex/fv1-ui-operations-dev-8`）持有的後端 `services/application/*`／`specs/*`／`test_*operations*`，未觸碰 DEV-17 旅客檔、`clients/full_v1/merchant.mjs`、`tests/full_v1_interaction/thread_workbench_dom.test.mjs` 或 RAG 共用測試。現行 `origin/dev` 尚無 `documents`、`question_banks`、`source_candidates`、`supplements`、`TERM_ACTIONS`、`REFRESH_QUESTIONS`、`can_change`，故未移植假分支／假題庫資料，並在畫面上明示受管來源與題庫尚未組裝的限制；來源核准、撤回、重新索引與自動題庫增量量測保留母卡 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`。
+- **歷史回歸保留確認**：
+  - `#523`、`#539`、`#598`、`#603`、`#612`、`#630`、`#638`、`#639`、`#640` 全數保留：`thread_timeline` **31/31**、`thread_workbench_dom` **89/89**、三組商家設定（`settings`/`connection`/`rules`）回歸通過、`Scenario.__init__` 先釋放 `pg_advisory_lock(61)` 再進入 `organization_admin` 的順序完整保留。
+
+### UI／旅程、正式 HTTP 路徑與鍵盤／窄屏操作
+
+- **UI／旅程**：`UI-02`、`UI-16`～`UI-18`、`J-01`（沿用預設 `application(fetchSession)`、`Interaction`、`forms.mjs`、`onboarding.mjs` 與 `thread-workbench.mjs`，阻擋注入 `domains.onboarding`）。
+- **正式 HTTP 路徑**（均帶 `X-Store-Snapshot` 核對選店快照；寫入帶 `Idempotency-Key`）：
+  - 導入讀取與渠道切換：`GET /v1/onboarding?channel=<CHANNEL>`。
+  - 導入命令：`POST /v1/onboarding/commands`（`START`、`ADVANCE`、`SOURCE`、`UNDERSTAND`、`SELECT`、`CONFIRM`、`REHEARSE`、`POLICY`、`WITHDRAW`、`ENABLE`、`PAUSE`、`CONFIRM_VERTICAL`、`SYNC_VERTICAL`）。
+- **桌面鍵盤與窄屏觸控操作**：
+  - 桌面鍵盤（`FLOW-01` `test.step`）：以 `Enter`／`Space` 操作 `#open-onboarding-btn`、`#onboard-START`、`#load-channel-btn`、`#onboard-CONFIRM_VERTICAL-0`、`#onboard-SYNC_VERTICAL-0`、`#onboard-UNDERSTAND`、`#onboard-CONFIRM-0`、`#onboard-ADVANCE`、切店（`#store-choice` → `#switch-store-btn`）與登出清理。
+  - 窄屏觸控（`TOUCH-FLOW` `test.step`，320px）：掛載 `watchTouch` 確認單指受信任事件落在固定按鈕 `id`，每頁核對 `document.documentElement.scrollWidth <= window.innerWidth`。
+
+### 刪改清單
+
+- **新增** `clients/full_v1/onboarding.mjs`：移植現行契約適用的 `onboardingView`、`renderOnboarding`、`onboardingChange`；固定按鈕 `id`（`#onboard-*`、`#load-channel-btn`）；`tick` 使用 `.choice` 觸控樣式；`labels` 支援 `milestones.DIFFERENCES.missing` 二元組 `[service, predicate]`；`NEVER_TEXT_SETTING` 防護避免任何即時／交易欄位（含 `booking`、`payment`、`refund`、`quote`、`room_availability`、`issuance`、`redemption`、`dispatch`、`supplier_confirmation`、`price`、`availability`、`inventory`、`order_status`）出現在文字 `CONFIRM` 表單；明示未組裝受管來源與題庫限制，並註明文字說明與導入演練不得取代正式授權或交易權威。
+- **修改** `clients/full_v1/forms.mjs`：移除 `groups.onboarding` 之假 `importSource`、`retry`，改為 `{ onboard: 'action channel' }`；新增並匯出 `ONBOARDING_ACTIONS`（補齊 `CONFIRM_VERTICAL`、`SYNC_VERTICAL`）；`storeChangeAllowed` 新增 `onboarding` 分支驗版本與渠道；`validate` 拒收 `*` 萬用渠道與多餘欄位。
+- **修改** `clients/full_v1/application.mjs`：`domainFor` 加入 `'onboarding'` 阻擋假注入覆寫；`read()` 接 `onboardingView` 並驗 `channel !== '*'`、`id === undefined`、`availableView(context, 'onboarding')`；`command()` 驗權限、`availableView`、`validate`、版本、渠道、收據 `revision === expected_revision + 1` 與 `reviewable(result.detail, context.tenant_id)`。
+- **修改** `clients/full_v1/interaction.mjs`：`resourceKey` 對 `onboarding` 納入渠道隔離；`resend()`、`#load()`、`submit()` 支援導入同版同渠道重試與換版 `previousChange` 防誤判。
+- **修改** `clients/full_v1/thread-workbench.mjs`：`STORE_VIEWS` 補入 `onboarding: '商家導入'`、`STORE_CONFIRM` 補入 `onboard`（納入 `STORE_WRITES`／`WRITES`／`SUBMITTING` 連點鎖）、`renderStore` 與 `submitStore` 接線 `renderOnboarding`／`onboardingChange`、`renderError` 透出導入 `INVALID_REQUEST` 具體訊息、`render()` 重設 `#onboard-channel` 與 `vertical-ok-*`／`resolve-*` 核取狀態、`handle()` 新增 `load-channel`。
+- **測試與資產清冊**：
+  - `tests/full_v1_interaction/workbench_dom.mjs`：新增匯出 `onboardingFixture()`。
+  - `tests/full_v1_interaction/interaction.test.mjs`：**88 → 91 案**（移除假 `J-01` `importSource`／`retry`，更新既有 4 案並新增 5 案：受管 `J-01` 正常／例外、注入免疫與舊動作拒收、權限／`available_views` 門檻、收據版本／跨租戶／敏感鍵拒收）。
+  - `tests/full_v1_interaction/workbench_decisions.test.mjs`：**208 → 215 案**（新增 7 案：無效負載與唯讀、責任關係與 `CLARIFY` 衝突並列且拒收即時欄位、受管來源未配置限制與責任衝突指定、業態草稿衝突確認與跨渠道同步且重繪不沿用勾選、中斷重試與切渠道隔離、遺失回覆或版本不符不誤判成功、隔離演練與正式環境禁開）。
+  - `tests/full_v1_interaction/application.mjs` 與 `tests/full_v1_interaction/test_client.py`：`exerciseMerchant` 補驗 `#open-onboarding-btn` 顯示條件；新增 `exerciseOnboarding`（`setup`/`sync`/`readonly`/`denied`）、`exerciseOnboardingSwitchRevoke`、`test_merchant_onboarding` 與 `test_merchant_onboarding_store_switch_revocation_and_lost_response`（含 `SOURCE`/`RECONCILE_SOURCE` `422` 與舊版 `400` 反例、`X-Store-Snapshot`、中斷原鍵重試、B 店拒收與撤權清空）。
+  - `tests/full_v1_interaction/node_tap.py`：`CASES` 更新為 `{"interaction": 91, "thread_timeline": 31, "thread_workbench_dom": 89, "workbench_decisions": 215}`。
+  - `tests/full_v1_browser/api_server.py`：`Scenario.__init__` 在既有 `organization_admin` 鎖內冪等安裝 `source_context/install.sql` 與 `onboarding/install.sql`；`MerchantControlsScenario` 種子 3 筆 `guest_terms`（`外海潛水` 銷售／履約／收款、`機場接送` 雙 `WEB` 收款衝突）、新增 `operator` token 與 app、於 `facts()` 補查 `onboarding_revisions` 與 `onboarding_verticals`（JSON 可序列化）。
+  - `tests/full_v1_browser/api.spec.mjs`（頂層 `test(` 維持 **32 筆**）與 `tests/full_v1_browser/workbench.spec.mjs`：兩處 `SRC-01` 模組清單同步補入 `'onboarding.mjs'`；`merchantControls` 修正 `sourceVer` 改以 `find(s => s.source_id === host.source && s.purpose === 'QUOTE')`，補齊 `viewer`／`operator`／`reader` 反例、多業態建立、責任關係與衝突、跨 `LINE`→`DIRECT` 業態確認與同步、查核與店內設定、舊版 `400` 與未配置 `422` 反例、`cut('commands')` 中斷重讀、南店切店隔離與 `facts()`／登出清理核對。
+
+### §0.7 缺陷重現與驗證對照表
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 預設工作台有 `onboarding` 權限卻無入口（驗收 1） | `services/application/store.py:143`、`clients/full_v1/{thread-workbench,application,onboarding}.mjs` | 基線 `5baf3f09` 探針 1（正式 WSGI `create_application` → `mount()`）：`wsgi_available_views: ['support', 'onboarding', 'metrics']`，`has_onboarding_btn: false` → 修後同探針：`has_onboarding_btn: true` | 本機修前／修後 Python→Node Probe 1：各退出碼 0 | 隔離 PG 16 與三瀏覽器 Playwright（`FLOW-01`/`TOUCH-FLOW`）本機 **NOT RUN**（VM 限制），待核准後 `ci-full` |
+| 業態命令白名單、假動作移除與注入免疫（驗收 2、5） | `clients/full_v1/{forms,application}.mjs`、`tests/full_v1_interaction/interaction.test.mjs` | 基線 `5baf3f09` 探針 2：`CONFIRM_VERTICAL: REJECTED:action`、`SYNC_VERTICAL: REJECTED:action`、`fake_importSource: ACCEPTED`、`fake_retry: ACCEPTED`、`groups_onboarding: ["onboard","importSource","retry"]`、`injected_override: { injectedCalled: true, fetchCount: 0 }` → 修後同探針：兩業態命令 `ACCEPTED`、兩假動作 `REJECTED:INVALID_REQUEST`、`groups_onboarding: ["onboard"]`、`injected_override: { injectedCalled: false, fetchCount: 1, phase: "EMPTY" }` | 本機修前／修後 Node Probe 2：各退出碼 0；`git grep -n 'importSource' clients/full_v1/ tests/full_v1_interaction/` 僅命中負向拒收測試 1 處 | — |
+| 責任關係、缺漏、衝突、即時欄位禁文字確認（驗收 3） | `clients/full_v1/onboarding.mjs`（`understanding`、`settings`、`NEVER_TEXT_SETTING`）、`tests/full_v1_interaction/workbench_decisions.test.mjs` | 首跑 `workbench_decisions` 時 `not ok 210` 抓出 `onboardingFixture` 在 `operations: {}` 下 `booking` 誤出現在 `CONFIRM` → 新增 `NEVER_TEXT_SETTING` 涵蓋全部 `TRANSACTION_FIELDS` 與 `NEVER_DOCUMENT_FIELDS` 後通過 | `/tmp/venv/bin/python -m pytest -q tests/full_v1_interaction/test_node_tap.py tests/full_v1_interaction/test_client.py --tb=short`：**105 passed, 59 warnings**（退出碼 0；`interaction` 91/91、`thread_timeline` 31/31、`thread_workbench_dom` 89/89、`workbench_decisions` 215/215） | 來源核准、撤回、重新索引與自動題庫增量量測保留 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` |
+| 授權、撤權、跨店、渠道不符、舊版本、重送、受管來源未配置拒絕（驗收 4） | `clients/full_v1/{application,interaction,thread-workbench,onboarding}.mjs`、`tests/full_v1_interaction/{application.mjs,test_client.py}` | `test_merchant_onboarding[setup/sync/readonly/denied]` 與 `test_merchant_onboarding_store_switch_revocation_and_lost_response`（正式 WSGI）驗證 `400` 舊版、`422` 未配置 `SOURCE`/`RECONCILE_SOURCE`、中斷原鍵重送、切渠道不混用、A→B→A `X-Store-Snapshot` 與撤權轉 `DENIED` | 併入上述 **105 passed** 與全套回歸 **270 passed**（`tests/full_v1/onboarding`、`test_merchant_{settings,connection,rules}`、`test_store_selection`、`test_onboarding_question_bank_wiring`、`test_travel_voice_candidate_regressions`）：合計 **375 passed, 0 failed**（退出碼 0） | 真實 PG 16 與供應商實跑待 `ci-full` |
+| 資產清冊、瀏覽器案例與儲存庫完整性（驗收 5、6） | `tests/full_v1_browser/{api_server.py,api.spec.mjs,workbench.spec.mjs}` | 兩處 `SRC-01` 模組清單同步含 `'onboarding.mjs'`（與 `clients/full_v1/` 實際 7 檔一致）；`api.spec.mjs` 頂層 `test(` 維持 **32 筆** | `node --check` 12 檔、`py_compile` 3 檔、`validate_repository.py`（12 原檔、1737 連結、5 JS）、`check_secret_hygiene.py`、`git diff --check origin/dev`：全數退出碼 0 | PR `validate-fast` 待推送後核對；完整 `ci-full`（含 PG 16 與三瀏覽器 Playwright）待 Claude 獨審核准後觸發；實體手機與具名設計審查尚缺外部收據 |
+
 ## FV1-UI-MERCHANT-DEV-6 商家工作台設定、渠道連線與持續授權接線
 
 基線：`origin/dev` `2a252b73`（含 `#639` 據點三組受管 HTTP 與交易契約、`#638` 移除模擬審核入口、`#630` 瀏覽器鎖順序修復、`#612` 旅客單一入口、`#603` 工作台內容、`#598` 單一工作台、`#539` 同源隔離登入、`#523` 重繪與原鍵查核）。

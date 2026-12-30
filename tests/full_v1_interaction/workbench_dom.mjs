@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 
 // 以畫面實際欄位填入同一份商家資料，供 Node 與 WSGI 案例共用。
+export function onboardingFixture() {
+  return {
+    revision: 3, scope: { tenant_id: 'A', merchant_id: 'A' }, channel: 'DIRECT', milestone: 'SCOPE',
+    services: ['agency'], work: ['faq', 'booking'], answers: [], sources: [], questions_to_ask: [],
+    operations: {}, verticals: {}, stale_verticals: {}, confirmations: {}, conflicts: {},
+    responsibilities: {}, rehearsal_history: [],
+    milestones: { SCOPE: { completed: ['faq', 'booking'], missing: [] } },
+  };
+}
+
 export function fillProposal(x, proposal, localDue) {
   const { case_id, merchant_text, fields: f } = proposal;
   for (const [key, value] of Object.entries({

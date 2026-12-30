@@ -4,7 +4,7 @@ import { resolveObjectURL } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { environment, fillProposal } from './workbench_dom.mjs';
+import { environment, fillProposal, onboardingFixture } from './workbench_dom.mjs';
 
 const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 async function flush() { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); }
@@ -4042,4 +4042,235 @@ test('小項回歸：contact 或 events 缺漏時不提供確認未送達按鈕'
   await d.click('recheck');
   assert.equal(d.m.ui.state.canDismissPending, true);
   assert.ok(d.html().includes('id="dismiss-traveler-pending-btn"'));
+});
+
+const onboardingPath = '/v1/onboarding/commands';
+const observedAt = '2026-12-20T00:00:00Z';
+
+async function openOnboarding(data, context = {}) {
+  const current = { ...TENANT_A, available_views: ['onboarding'], ...context };
+  const calls = [];
+  let state = structuredClone(data);
+  const srv = {
+    routes: {
+      '/v1/context': () => json(current),
+      '/v1/workbench/home': () => json({ items: [] }),
+    },
+    addRoute(path, handler) { this.routes[path] = handler; },
+    async fetchSession(path, options = {}) {
+      calls.push({ path, method: options.method ?? 'GET', body: options.body, headers: options.headers });
+      if (this.routes[path]) return this.routes[path](options);
+      if (path.startsWith('/v1/onboarding?channel=')) return json(state);
+      return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+    },
+  };
+  const x = environment();
+  const m = mount(x.doc, (path, options) => srv.fetchSession(path, options));
+  x.e('login-owner').value = 'staff';
+  await x.click('login');
+  if (x.e('threadApp').innerHTML.includes('id="open-onboarding-btn"')) {
+    await x.click('open-store-view', 'onboarding');
+  }
+  return {
+    srv, x, m, calls,
+    get data() { return state; },
+    set data(next) { state = next; },
+    html: () => x.e('threadApp').innerHTML,
+    e: id => x.e(id),
+    input: (id, value) => x.input(id, value),
+    click: async (act, item) => { await x.click(act, item); await flush(); },
+  };
+}
+
+const onboardingPosts = d => d.calls.filter(c => c.path === onboardingPath && c.method === 'POST');
+const saveOnboarding = (d, patch = {}) => {
+  d.data = { ...d.data, revision: d.data.revision + 1, ...patch };
+  return json({ revision: d.data.revision, detail: {} });
+};
+
+test('導入畫面在無效負載時進入錯誤不洩漏未核實資料，唯讀不顯示寫入操作', async () => {
+  const ro = await openOnboarding(onboardingFixture(), { capabilities: ['workbench:read'] });
+  assert.equal(ro.m.ui.state.phase, 'READY');
+  assert.match(ro.html(), /目前只能查閱導入紀錄/);
+  assert.doesNotMatch(ro.html(), /data-act="onboard"/);
+  for (const patch of [
+    { scope: { tenant_id: 'B', merchant_id: 'A' } },
+    { channel: 'WEB' },
+    { sources: [{ ref: 's1', version: 'v1', observed_at: observedAt, applies_to: 'DIRECT',
+      scope: { tenant_id: 'B', merchant_id: 'A' }, state: 'READ', fields: [], operations: [] }] },
+    { answers: [{ state: 'CONFIRMED', predicate: 'seller', service: '接送', value: '不可洩漏', sources: [] }] },
+  ]) {
+    const bad = await openOnboarding({ ...onboardingFixture(), ...patch });
+    assert.equal(bad.m.ui.state.phase, 'ERROR');
+    await bad.m.handle('onboard', 'ADVANCE');
+    assert.equal(onboardingPosts(bad).length, 0);
+    assert.doesNotMatch(bad.html(), /不可洩漏/);
+  }
+});
+
+test('導入按服務列出銷售履約與缺口，衝突證據並列，不合併同名供應或採信文件交易資料', async () => {
+  const source = { ref: '條款甲', version: 1, purpose: 'guest_terms', observed_at: observedAt };
+  const d = await openOnboarding({ ...onboardingFixture(), answers: [
+    { field: 'faq', service: '接送甲', predicate: 'seller', state: 'CONFIRMED', value: '同名旅行社', sources: [source] },
+    { field: 'faq', service: '接送甲', predicate: 'fulfiller', state: 'CONFIRMED', value: '<包車行>', sources: [source] },
+    { field: 'faq', service: '接送乙', predicate: 'seller', state: 'CONFIRMED', value: '同名旅行社', sources: [source] },
+    { field: 'faq', service: '接送乙', predicate: 'collector', state: 'CLARIFY', value: '無法採用',
+      sources: [source, { ...source, ref: '條款乙' }] },
+  ], questions_to_ask: [
+    { field: 'booking', reason: 'MISSING_LIVE_SOURCE', detail: '尚未登記即時來源', evidence_refs: [] },
+    { field: 'policy', reason: 'MISSING', detail: '缺漏規範', verticals: ['lodging'], evidence_refs: ['條款甲'] },
+  ], milestones: {
+    SCOPE: { completed: ['faq', 'booking'], missing: [] },
+    DIFFERENCES: { completed: [], missing: [['接送乙', 'collector']] },
+  } });
+  const html = d.html();
+  assert.equal(html.match(/同名旅行社/g).length, 2);
+  for (const part of ['接送甲', '接送乙', '銷售　同名旅行社', '履約　&lt;包車行&gt;',
+    '收款　來源衝突，待核對', '出票　待確認', '通知　待確認', '條款甲', '條款乙',
+    '接送乙 · 收款', '尚未登記即時來源', '適用業態：住宿', '原訂單仍以成交時的條件為準']) {
+    assert.ok(html.includes(part), part);
+  }
+  assert.doesNotMatch(html, /<包車行>|無法採用/);
+  // 即時交易欄位不可透過文字確認或 UNDERSTAND 加入。
+  assert.doesNotMatch(html, /data-item="CONFIRM-/);
+  d.input('understand-service', '接送甲');
+  for (const key of ['price', 'availability', 'payment', 'refund']) {
+    d.input('understand-subject', key);
+    await d.click('onboard', 'UNDERSTAND');
+  }
+  assert.equal(onboardingPosts(d).length, 0);
+});
+
+test('讀取失敗與缺少授權分開，顯示受管來源未配置限制，責任衝突須主動指定來源', async () => {
+  const base = { version: 'v1', observed_at: observedAt, applies_to: 'DIRECT',
+    scope: onboardingFixture().scope, fields: [], operations: ['booking'] };
+  const d = await openOnboarding({ ...onboardingFixture(),
+    sources: [
+      { ...base, ref: '原訂位系統', state: 'READ_FAILED', next_step: 'RETRY' },
+      { ...base, ref: '尚未允許', state: 'MISSING_AUTHORIZATION', next_step: 'AUTHORIZE' },
+      { ...base, ref: '資料不全', state: 'PARTIAL', next_step: 'RETRY_MISSING' },
+    ],
+    responsibilities: { booking: null, payment: 'pms-pay' },
+    conflicts: { booking: ['原訂位系統', '第二套系統'] },
+  });
+  const html = d.html();
+  for (const part of ['尚未組裝受管來源與題庫', '讀取失敗', '缺少授權', '部分已讀取',
+    '訂位 的負責系統　\n      尚未確認', 'pms-pay', '禁止']) {
+    if (part === '禁止') continue;
+    assert.ok(html.includes(part), part);
+  }
+  assert.match(html, /不得取代正式授權或交易權威/);
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { conflicts: {}, responsibilities: { booking: '第二套系統' } }));
+  await d.click('onboard', 'SELECT-0');
+  assert.equal(onboardingPosts(d).length, 0);
+  d.input('account-0', '1');
+  await d.click('onboard', 'SELECT-0');
+  assert.deepEqual(JSON.parse(onboardingPosts(d)[0].body), {
+    action: 'SELECT', channel: 'DIRECT', expected_revision: 3,
+    args: { field: 'booking', account: '第二套系統' },
+  });
+});
+
+test('業態草稿各項衝突需先確認，跨渠道新版只允許同步後核對，且重繪不沿用勾選', async () => {
+  const v = { name: 'dive', version: 'v4', status: 'DRAFT', owner_scope: onboardingFixture().scope,
+    capacity_model: null, basis: [{ field: 'equipment', category: 'document', rationale: '依說明', evidence_ref: 'desc:1' }],
+    conflicts: [{ field: 'session', detail: '場次長度不同', evidence_refs: ['甲', '乙'] }] };
+  const d = await openOnboarding({ ...onboardingFixture(), services: ['dive'], verticals: { dive: v } });
+  d.input('capacity-0', 'TIMESLOT');
+  d.e('vertical-ok-0').checked = true;
+  await d.click('onboard', 'CONFIRM_VERTICAL-0');
+  assert.equal(onboardingPosts(d).length, 0);
+  d.e('resolve-0-0').checked = true;
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, {
+    verticals: { dive: { ...v, version: 'v5', status: 'CONFIRMED', capacity_model: 'TIMESLOT', conflicts: [] } },
+  }));
+  await d.click('onboard', 'CONFIRM_VERTICAL-0');
+  assert.deepEqual(JSON.parse(onboardingPosts(d)[0].body).args, {
+    vertical: 'dive', expected_vertical_version: 'v4', capacity_model: 'TIMESLOT', resolved_conflicts: ['session'],
+  });
+  assert.match(d.html(), /已確認業態/);
+  // 跨渠道新版過期時只允許同步；確認畫面重繪後既有勾選不會沿用至下一版草稿。
+  d.data = { ...d.data, revision: 5, verticals: { dive: { ...v, version: 'v4', status: 'DRAFT' } },
+    stale_verticals: { dive: { channel_version: 'v4', latest_version: 'v6', latest_status: 'CONFIRMED', next_step: 'SYNC_VERTICAL' } } };
+  await d.click('recheck');
+  assert.match(d.html(), /其他渠道已修改業態/);
+  assert.doesNotMatch(d.html(), /data-item="CONFIRM_VERTICAL-0"|id="vertical-ok-0"|id="resolve-0-0"/);
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, {
+    stale_verticals: {}, verticals: { dive: { ...v, version: 'v6', status: 'DRAFT', capacity_model: 'TIMESLOT' } },
+  }));
+  await d.click('onboard', 'SYNC_VERTICAL-0');
+  assert.deepEqual(JSON.parse(onboardingPosts(d)[1].body), {
+    action: 'SYNC_VERTICAL', channel: 'DIRECT', expected_revision: 5, args: { vertical: 'dive' },
+  });
+  assert.doesNotMatch(d.html(), /其他渠道已修改業態/);
+  assert.equal(d.e('vertical-ok-0').checked, false);
+  assert.equal(d.e('resolve-0-0').checked, false);
+});
+
+test('渠道草稿結果未明時只允許重讀同版再由人重試，切換渠道不混用待查核的內容', async () => {
+  const d = await openOnboarding(onboardingFixture());
+  d.srv.addRoute(onboardingPath, () => { throw new Error('逾時'); });
+  await d.click('onboard', 'ADVANCE');
+  assert.match(d.html(), /上次操作結果未知/);
+  assert.match(d.html(), /resend-store-btn/);
+  const firstKey = onboardingPosts(d)[0].headers['Idempotency-Key'];
+  d.srv.addRoute('/v1/onboarding?channel=WEB', () => json({ ...onboardingFixture(), channel: 'WEB' }));
+  d.input('onboard-channel', 'WEB');
+  await d.click('load-channel');
+  assert.doesNotMatch(d.html(), /resend-store-btn|上次操作結果未知/);
+  await d.m.handle('resend-store');
+  d.input('onboard-channel', 'DIRECT');
+  await d.click('load-channel');
+  assert.match(d.html(), /resend-store-btn/);
+  assert.equal(onboardingPosts(d).length, 1);
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { milestone: 'SOURCES' }));
+  await d.click('resend-store');
+  assert.equal(onboardingPosts(d)[1].headers['Idempotency-Key'], firstKey);
+  assert.equal(onboardingPosts(d)[1].body, onboardingPosts(d)[0].body);
+  assert.match(d.html(), /已儲存至來源/);
+  assert.doesNotMatch(d.html(), /上次操作結果未知/);
+});
+
+test('導入送出後遺失回覆或收據版本錯誤，查回新版不可把進度當作本次操作已成功', async () => {
+  for (const bad of ['lost', 'mismatch']) {
+    const d = await openOnboarding(onboardingFixture());
+    d.srv.addRoute(onboardingPath, () => {
+      d.data.revision = 4;
+      if (bad === 'lost') throw new Error('回覆遺失');
+      return json({ revision: 7, detail: {} });
+    });
+    await d.click('onboard', 'ADVANCE');
+    assert.match(d.html(), /無法從最新狀態判定上次操作是否生效/);
+    assert.equal(d.m.ui.state.version, '4');
+    assert.doesNotMatch(d.html(), /resend-store-btn/);
+    assert.equal(onboardingPosts(d).length, 1);
+  }
+});
+
+test('模擬政策、啟用與暫停只操作就緒的隔離帳號，正式環境不可開啟', async () => {
+  const row = { operation: 'booking.create', field: 'booking', mode: 'SIMULATION', environment: 'sandbox',
+    scope: { tenant_id: 'A', store_id: 'A' }, account: '測試來源', state: 'BLOCKED',
+    gaps: ['MISSING_POLICY'], next_step: 'SET_POLICY', policy: null };
+  const operations = { 'booking.create': row };
+  const d = await openOnboarding({ ...onboardingFixture(), operations });
+  d.srv.addRoute(onboardingPath, ({ body }) => {
+    const { action, args } = JSON.parse(body);
+    if (action === 'POLICY') Object.assign(row, { policy: args, state: 'READY', gaps: [], next_step: 'ENABLE' });
+    if (action === 'ENABLE') Object.assign(row, { state: 'ACTIVE_SIMULATION', next_step: 'PAUSE' });
+    if (action === 'PAUSE') Object.assign(row, { state: 'PAUSED', next_step: 'RESUME' });
+    return saveOnboarding(d, { operations });
+  });
+  d.input('expiry-0', '2000-01-01T00:00');
+  await d.click('onboard', 'POLICY-0');
+  assert.equal(onboardingPosts(d).length, 0);
+  d.input('expiry-0', '2099-01-01T00:00');
+  for (const action of ['POLICY', 'ENABLE', 'PAUSE']) await d.click('onboard', action + '-0');
+  assert.match(d.html(), /恢復此演練/);
+  await d.click('onboard', 'WITHDRAW-0');
+  assert.deepEqual(onboardingPosts(d).map(p => JSON.parse(p.body).action), ['POLICY', 'ENABLE', 'PAUSE', 'WITHDRAW']);
+  row.environment = 'PRODUCTION';
+  await d.click('recheck');
+  assert.doesNotMatch(d.html(), /data-item="(ENABLE|PAUSE|WITHDRAW|POLICY)-0"/);
+  await d.m.handle('onboard', 'ENABLE-0');
+  assert.equal(onboardingPosts(d).length, 4);
 });

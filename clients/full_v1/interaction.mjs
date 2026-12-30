@@ -506,7 +506,7 @@ export class Interaction {
     check(token === this.#serial && data && pending?.unknown &&
       this.#pending.get(this.resourceKey()) === pending &&
       (pending.action === 'transfer' || (canRetry && (takeover || notification || traveler || complaint ||
-        (storeChange(route.group, pending.action) &&
+        ((storeChange(route.group, pending.action) || (route.group === 'onboarding' && pending.action === 'onboard')) &&
           storeChangeAllowed(route.group, data, pending.action, pending.body))))), 'STALE_FORM');
     const { api, context } = this.#session;
     const { action, key, body } = pending;
@@ -639,7 +639,7 @@ export class Interaction {
           }
           this.#state.canRetry = view.actions.includes(pending.action) && canMarkNotification(view.data, pending.action, pending.body);
         }
-        if (storeChange(route.group, pending.action)) {
+        if (storeChange(route.group, pending.action) || (route.group === 'onboarding' && pending.action === 'onboard')) {
           if ((route.group === 'rules' && ['preview', 'save'].includes(pending.action)) ||
               !storeChangeAllowed(route.group, view.data, pending.action, pending.body)) {
             this.#pending.delete(resource);
@@ -697,6 +697,7 @@ export class Interaction {
     if (!this.#session || !route) return undefined;
     const scope = [this.#session.identity, route.group, route.id];
     if (route.group === 'traveler') scope.push(route.query?.purpose ?? 'booking');
+    if (route.group === 'onboarding') scope.push(route.query?.channel ?? 'DIRECT');
     return JSON.stringify(scope);
   }
 
@@ -745,7 +746,8 @@ export class Interaction {
           task.schedule.manual.version === body.if_match_version), 'STALE_SCHEDULE');
     }
     if (action === 'onboard') {
-      check(String(body.expected_revision) === version && body.channel === (route.query?.channel ?? 'DIRECT'), 'STALE_FORM');
+      check(String(body.expected_revision) === version && body.channel === (route.query?.channel ?? 'DIRECT') &&
+        storeChangeAllowed(route.group, data, action, body), 'STALE_FORM');
     }
     if (action === 'propose') {
       check(data.available_cases?.some(c => c.case_id === body.case_id), 'case_id');

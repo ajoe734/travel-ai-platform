@@ -1,0 +1,308 @@
+// 原工作台的導入內容。畫面依目前據點、渠道和版本組裝命令，資料與批准仍由服務端核對。
+import { check, instant, object, reviewable, text } from './forms.mjs';
+
+const CHANNEL = { DIRECT: '直營', LINE: 'LINE', WEB: '網站', EMAIL: '電子郵件', VOICE: '語音', OTA: '訂房平台' };
+const STEP = { SCOPE: '工作範圍', SOURCES: '來源', DIFFERENCES: '理解差異', POLICY: '授權', REHEARSAL: '演練' };
+const SERVICE = { lodging: '住宿', agency: '旅行社', transport: '交通', experience: '活動體驗', ticket: '票券' };
+const WORK = { faq: '一般詢問', policy: '服務規範', booking: '訂位', payment: '付款', refund: '退款',
+  notification: '通知', data_use: '資料用途', escalation: '轉人工', quiet_hours: '靜默時段' };
+const MODEL = { ROOM_NIGHT: '房晚', MULTI_ROOM_NIGHT: '多房晚', TIMESLOT: '活動場次', TIMESLOT_SHARED: '共用場次',
+  DEPARTURE_SEAT_OR_VEHICLE: '班次座位或車輛', TICKET_RESERVATION: '票券預留', SUPPLIER_CONFIRMATION: '供應商確認' };
+const ROLE = { seller: '銷售', fulfiller: '履約', collector: '收款', issuer: '出票', notifier: '通知' };
+const SUBJECT = { ...ROLE, breakfast: '早餐', transfer: '接駁', meeting: '集合', description: '服務說明' };
+const FIELD = { ...WORK, ...SUBJECT, collection: '收款', fulfillment: '履約', equipment: '裝備', certification: '證照',
+  instructor: '教練', check_in: '入住', room_availability: '可售房晚', table_availability: '桌位', safety_briefing: '安全須知' };
+const READ = { READ: '已讀取', READING: '讀取中', READ_FAILED: '讀取失敗', PARTIAL: '部分已讀取',
+  MISSING_AUTHORIZATION: '缺少授權' };
+const OPERATION = { READY: '演練就緒', BLOCKED: '尚有缺項', ACTIVE_SIMULATION: '模擬已啟用', PAUSED: '暫停演練' };
+const NEXT = {
+  CONNECT: '連接負責系統', SELECT_SOURCE: '指定負責系統', AUTHORIZE: '請主管檢查授權',
+  VERIFY_ACCOUNT: '核對帳號', VERIFY_STORE: '核對據點', VERIFY: '查核連線',
+  MAP_CAPACITY_MODEL: '確認容量模型', RESOLVE_VERTICAL_CONFLICTS: '核對業態衝突',
+  CONFIRM_VERTICAL_CONFIG: '確認業態設定', BIND_VERTICAL_SERVICE: '指定來源適用業態',
+  CONFIRM_VERTICAL: '確認業態', SYNC_VERTICAL: '同步業態版本',
+  SELECT_PROVIDER: '選用供應商配接器', INJECT_OFFICIAL_ADAPTER: '注入正式供應商配接器',
+  USE_DESIGNATED_SOURCE: '改查指定系統', MAP_OPERATION_CONTRACT: '補齊正式操作契約',
+  SET_POLICY: '設定演練政策期限', ENABLE: '可啟用演練', RESUME: '可恢復演練', PAUSE: '可暫停演練',
+};
+const valueOf = (labels, key) => Object.hasOwn(labels, key) ? labels[key] : key;
+const rows = source => Object.entries(source ?? {});
+const distinct = list => Array.isArray(list) && list.every(text) && new Set(list).size === list.length;
+
+export function onboardingView(context, data, channel, writable) {
+  const { revision, scope } = data;
+  const empty = data.state === 'EMPTY';
+  check(Number.isSafeInteger(revision) && revision >= 0 && (revision === 0) === empty &&
+    (empty ? data.milestone === 'SCOPE' : Object.hasOwn(STEP, data.milestone)) &&
+    (data.channel === undefined || data.channel === channel) &&
+    reviewable(data, context.tenant_id), 'INVALID_RESPONSE');
+  if (!empty) {
+    check(scope?.tenant_id === context.tenant_id && scope.merchant_id === context.tenant_id && data.channel === channel &&
+      distinct(data.services) && distinct(data.work) && Array.isArray(data.answers) && Array.isArray(data.sources) &&
+      Array.isArray(data.questions_to_ask) && object(data.operations) && object(data.verticals), 'INVALID_SCOPE');
+    for (const [name, v] of rows(data.verticals)) {
+      check(v.name === name && data.services.includes(name) && v.owner_scope?.merchant_id === context.tenant_id &&
+        v.owner_scope.tenant_id === context.tenant_id && text(v.version) && ['DRAFT', 'CONFIRMED'].includes(v.status) &&
+        Array.isArray(v.conflicts) && Array.isArray(v.basis), 'INVALID_VERTICAL');
+    }
+    for (const row of data.answers) {
+      check(text(row.service) && Object.hasOwn(SUBJECT, row.predicate) && Array.isArray(row.sources) &&
+        ['CONFIRMED', 'MISSING', 'CLARIFY'].includes(row.state) &&
+        (row.state !== 'CONFIRMED' || (text(row.value) && row.sources.length > 0)) &&
+        row.sources.every(s => text(s.ref) && s.purpose === 'guest_terms' && instant(s.observed_at) &&
+          Number.isSafeInteger(s.version) && s.version > 0), 'INVALID_ANSWER');
+    }
+    for (const [key, row] of rows(data.operations)) {
+      check(row.operation === key && row.mode === 'SIMULATION' && row.scope?.tenant_id === context.tenant_id &&
+        row.scope.store_id === context.tenant_id && Array.isArray(row.gaps), 'INVALID_OPERATION');
+    }
+    check(distinct(data.sources.map(s => s.ref)) && data.sources.every(s =>
+      s.applies_to === channel && s.scope?.tenant_id === context.tenant_id &&
+      s.scope.merchant_id === context.tenant_id && text(s.version) && instant(s.observed_at) &&
+      Object.hasOwn(READ, s.state) && distinct(s.fields) && distinct(s.operations)), 'INVALID_SOURCE');
+  }
+  return { data, version: String(revision), view_state: empty ? 'EMPTY' : 'READY',
+    actions: writable ? ['onboard'] : [] };
+}
+
+const tick = (id, label) => `<label class="choice"><input type="checkbox" id="${id}">${label}</label>`;
+const choices = (labels, selected) => rows(labels).map(([key, name]) =>
+  `<option value="${key}"${key === selected ? ' selected' : ''}>${name}</option>`).join('');
+const submit = (key, label) => `<button data-act="onboard" data-item="${key}" id="onboard-${key}">${label}</button>`;
+const select = (id, label, options) => `<label for="${id}">${label}</label><select id="${id}">
+  <option value="">請選擇</option>${options}</select>`;
+
+function startForm() {
+  const boxes = (name, labels) => rows(labels).map(([key, label]) => tick(name + key, label)).join('');
+  return `<section class="card"><h3>開始導入</h3>
+    <fieldset><legend>提供哪些服務？可複選</legend>${boxes('service-', SERVICE)}
+      <label for="custom-service">其他業態名稱</label><input id="custom-service" maxlength="80">
+      <label for="service-description">其他業態的服務說明</label><textarea id="service-description" maxlength="2000"></textarea>
+      <p>其他業態會先建立待核對的草稿。請勿填寫個人資料或帳號密碼。</p></fieldset>
+    <fieldset><legend>需要哪些協助？可複選</legend>${boxes('work-', WORK)}</fieldset>
+    ${submit('START', '儲存工作範圍')}</section>`;
+}
+
+function verticalCards(data, edit, { esc }) {
+  return rows(data.verticals).map(([name, v], i) => {
+    const stale = data.stale_verticals?.[name];
+    return `<article class="card"><h3>${esc(name)} · ${esc(v.version)} · ${v.status === 'DRAFT' ? '業態草稿' : '已確認業態'}</h3>
+      <p>容量模型　${esc(valueOf(MODEL, v.capacity_model) ?? '未設定')}</p>
+      ${v.basis.map(b => `<p>${esc(valueOf(FIELD, b.field))} · ${b.category === 'live' ? '需查即時來源' : '可參考文件'}
+        · ${esc(b.rationale)}（${esc(b.evidence_ref)}）</p>`).join('')}
+      ${v.conflicts.map((c, n) => `<p>衝突　${esc(c.detail)}　${c.evidence_refs.map(esc).join('、')}</p>
+        ${edit && !stale && v.status === 'DRAFT' ? tick(`resolve-${i}-${n}`, '已核對並解決此項衝突') : ''}`).join('')}
+      ${stale ? `<p role="alert">其他渠道已修改業態。請同步後再核對。</p>
+        ${edit ? submit('SYNC_VERTICAL-' + i, '同步目前版本') : ''}` :
+        edit && v.status === 'DRAFT' ? `${select('capacity-' + i, '此服務的容量模型', choices(MODEL, v.capacity_model))}
+        ${tick('vertical-ok-' + i, '已核對業態、欄位與容量模型，此設定會影響同業態的其他渠道')}
+        ${submit('CONFIRM_VERTICAL-' + i, '確認業態並建立新版')}` : ''}</article>`;
+  }).join('');
+}
+
+function sourceCards(data, edit, { esc, deadline }) {
+  const list = keys => keys.map(k => esc(valueOf(FIELD, k))).join('、') || '無';
+  const summarize = s => `<p>${esc(s.ref)} · ${esc(s.version)} · ${esc(READ[s.state])} · ${deadline(s.observed_at)}</p>
+    <p>適用業態　${esc(s.vertical ?? '共用／目前服務')}　已讀欄位　${list(s.fields)}　操作責任　${list(s.operations)}</p>
+    ${s.reason ? `<p>${esc(s.reason)}</p>` : ''}
+    ${s.next_step ? `<p class="muted">建議處理　${esc(valueOf(NEXT, s.next_step))}</p>` : ''}`;
+  return `<section class="card"><h3>已登記來源與負責系統</h3>
+    <p class="notice">尚未組裝受管來源與題庫整合，來源索引、撤回與自動題庫由受管來源模組處理；目前可查核已讀取來源、負責系統與衝突指定。</p>
+    ${data.sources.length ? data.sources.map(s => `<article>${summarize(s)}</article>`).join('') :
+      '<p>此渠道目前尚無已讀取的來源紀錄。</p>'}
+    ${rows(data.responsibilities).map(([field, account]) => `<p>${esc(valueOf(FIELD, field))} 的負責系統　
+      ${esc(account ?? '尚未確認')}</p>`).join('')}
+    ${rows(data.conflicts).map(([field, refs], i) => `<p>${esc(valueOf(FIELD, field))} 的負責系統有衝突　${refs.map(esc).join('、')}</p>
+      ${edit ? `${select('account-' + i, '指定負責系統', refs.map((ref, n) =>
+        `<option value="${n}">${esc(ref)}</option>`).join(''))}${submit('SELECT-' + i, '確認負責系統')}` : ''}`).join('')}
+    <p>正式價格、即時可售、訂單、付款及退款均須查核指定系統，文字說明與導入演練不得取代正式授權或交易權威。</p></section>`;
+}
+
+const NEVER_TEXT_SETTING = new Set([
+  'faq', 'collection', 'fulfillment', 'notification', 'transfer', 'meeting',
+  'booking', 'payment', 'refund', 'quote', 'room_availability',
+  'issuance', 'redemption', 'dispatch', 'supplier_confirmation',
+  'price', 'availability', 'inventory', 'order_status',
+]);
+
+function settings(data) {
+  return data.work.filter(key => !NEVER_TEXT_SETTING.has(key)
+    && !Object.values(data.operations).some(o => o.field === key)
+    && !data.work_basis?.[key]?.some(b => b.category === 'live'));
+}
+
+function understanding(data, edit, { esc, deadline }) {
+  const services = [...new Set(data.answers.map(a => a.service))];
+  const answers = (row, label) => `<p>${esc(label)}　${row?.state === 'CONFIRMED' ? esc(row.value) :
+    row?.state === 'CLARIFY' ? '來源衝突，待核對' : '待確認'}</p>
+    ${(row?.sources ?? []).map(s => `<p class="muted">依據 ${esc(s.ref)} · 第 ${s.version} 版 · ${deadline(s.observed_at)}
+      · ${esc(s.purpose)}</p>`).join('')}`;
+  return `<section class="card"><h3>已理解的服務與責任關係</h3>
+    <p>依本渠道的條件逐項核對。相似名稱不會合併，原訂單仍以成交時的條件為準。</p>
+    ${services.map(name => {
+      const items = data.answers.filter(a => a.service === name);
+      return `<details open><summary>${esc(name)}</summary>
+        ${rows(ROLE).map(([role, label]) => answers(items.find(a => a.predicate === role), label)).join('')}
+        ${items.filter(a => !Object.hasOwn(ROLE, a.predicate)).map(a => answers(a, SUBJECT[a.predicate])).join('')}</details>`;
+    }).join('') || '<p>尚無已核對的服務、銷售、履約、收款、出票或通知關係。請先核對來源。</p>'}
+    ${edit && data.work.includes('faq') ? `<label for="understand-service">希望查核的服務名稱</label>
+      <input id="understand-service" maxlength="200">
+      ${select('understand-subject', '查核項目', choices(SUBJECT))}
+      ${submit('UNDERSTAND', '加入此渠道的查核項目')}` : ''}
+    <h3>需要補充或釐清</h3>
+    ${data.questions_to_ask.map(q => `<p>${esc(valueOf(FIELD, q.field))} · ${q.reason === 'CONFLICT' ? '衝突' :
+      q.reason === 'MISSING_LIVE_SOURCE' ? '缺少即時來源' : '缺漏'}　${esc(q.detail)}
+      ${Array.isArray(q.verticals) && q.verticals.length ? `（適用業態：${q.verticals.map(v => esc(valueOf(SERVICE, v))).join('、')}）` : ''}
+      ${(q.evidence_refs ?? []).map(esc).join('、')}</p>`).join('') || '<p>目前沒有待補項目。</p>'}
+    ${settings(data).map((key, i) => `<details><summary>${esc(valueOf(FIELD, key))} ·
+      ${esc(data.confirmations?.[key] ?? '尚無內部設定依據')}</summary>
+      <p>只補充此渠道的店內設定，不會更改對客條件或指定交易結果。</p>
+      ${edit ? `<label for="setting-${i}">新設定的依據編號</label><input id="setting-${i}" maxlength="200">
+        ${submit('CONFIRM-' + i, '儲存設定依據')}` : ''}</details>`).join('')}</section>`;
+}
+
+const simulated = row => ['test', 'sandbox'].includes(row.environment) && text(row.account) && row.mode === 'SIMULATION';
+const canSetPolicy = row => simulated(row) && row.next_step === 'SET_POLICY' && !row.policy;
+const canEnable = row => simulated(row) && ['READY', 'PAUSED'].includes(row.state) &&
+  !row.gaps.length && Date.parse(row.policy?.expires_at) > Date.now();
+const rehearsals = data => [...Object.keys(data.operations).map(operation => ({ operation })),
+  ...data.answers.filter(row => row.field === 'faq').map(({ service, predicate }) => ({ operation: 'faq', service, predicate }))];
+
+function operations(data, edit, { esc, deadline }) {
+  const history = data.rehearsal_history ?? [];
+  const cases = rehearsals(data);
+  const bindingLabel = row => row.vertical
+    ? `${esc(valueOf(SERVICE, row.vertical))} · ${esc(row.vertical_version ?? '')}`
+    : object(row.vertical_scope)
+      ? `共用（${rows(row.vertical_scope).map(([k, v]) => `${esc(valueOf(SERVICE, k))}:${esc(v)}`).join('、')}）`
+      : '未綁定';
+  return `<section class="card"><h3>能力與演練</h3>
+    <p>本頁的政策、啟用與演練只在隔離環境生效。正式訂位、付款、退款和通知都不會送出。</p>
+    ${rows(data.operations).map(([key, row], i) => {
+      const c = row.capability;
+      return `<details><summary>${esc(key)} · ${esc(valueOf(OPERATION, row.state))} · ${esc(valueOf(NEXT, row.next_step))}</summary>
+        <p>帳號　${esc(row.account ?? '未指定')} · 環境　${esc(row.environment ?? '未核對')} · 業態綁定　${bindingLabel(row)}</p>
+        ${c ? `<p>技術支援　${esc(c.support)} · 帳號授權　${esc(c.authorization_state)} · 商家同意　${esc(c.merchant_consent)}
+          · 營運可用性　${esc(c.operational_availability)}</p>` : '<p>尚無可核對的技術支援、帳號授權、商家同意與營運狀態。</p>'}
+        ${row.gaps.length ? `<p>待處理　${row.gaps.map(esc).join('、')}</p>` : ''}
+        ${row.policy?.expires_at ? `<p>演練政策有效至 ${deadline(row.policy.expires_at)}</p>` : ''}
+        ${edit && canSetPolicy(row) ? `<label for="expiry-${i}">演練政策期限（裝置當地時間）</label>
+          <input type="datetime-local" id="expiry-${i}">${submit('POLICY-' + i, '設定演練期限')}` : ''}
+        ${edit && simulated(row) && row.policy && !row.policy.grant ? submit('WITHDRAW-' + i, '撤回此演練政策') : ''}
+        ${edit && canEnable(row) ? submit('ENABLE-' + i, row.state === 'PAUSED' ? '恢復此演練' : '啟用此演練') : ''}
+        ${edit && simulated(row) && row.state === 'ACTIVE_SIMULATION' ? submit('PAUSE-' + i, '暫停此演練') : ''}
+        </details>`;
+    }).join('')}
+    ${edit && data.milestone === 'REHEARSAL' && cases.length ? `${select('scenario', '演練項目', cases.map((row, i) =>
+      `<option value="${i}">${esc(row.operation === 'faq' ? row.service + ' · ' + SUBJECT[row.predicate] : row.operation)}</option>`).join(''))}
+      <label for="scenario-ref">模擬情境編號</label><input id="scenario-ref" maxlength="200">
+      ${submit('REHEARSE', '記錄演練結果')}` : ''}
+    ${history.map(row => `<p>第 ${esc(row.revision)} 版 · ${deadline(row.recorded_at)} · ${esc(row.operation)}
+      · ${esc(row.input_ref)} · 預期 ${esc(valueOf(NEXT, row.expected))}　${(row.gaps ?? []).map(esc).join('、')}</p>`).join('')}
+    </section>`;
+}
+
+export function renderOnboarding({ data, actions, phase, route }, helpers, receipt) {
+  const { esc } = helpers;
+  if (phase === 'UNAVAILABLE') return `<p role="alert">${esc(data.detail)}</p>`;
+  const channel = route.query?.channel ?? 'DIRECT';
+  const edit = actions.includes('onboard');
+  const receiptNote = receipt?.revision === undefined ? '' :
+    receipt.revision === data.revision
+      ? `<p role="status">已儲存第 ${esc(receipt.revision)} 版導入紀錄，請核對下方最新狀態。</p>`
+      : '<p role="alert">最新導入版本與收據不符，請重新查核。</p>';
+  const header = `<p>目前渠道　${esc(valueOf(CHANNEL, channel))} · 第 ${data.revision} 版</p>
+    <label for="onboard-channel">選取或輸入渠道識別</label>
+    <input id="onboard-channel" list="onboard-channels" value="${esc(channel)}" maxlength="100">
+    <datalist id="onboard-channels">${choices(CHANNEL)}</datalist>
+    <button data-act="load-channel" id="load-channel-btn">讀取此渠道進度</button>
+    ${!edit ? '<p>目前只能查閱導入紀錄。</p>' : ''}
+    ${receiptNote}`;
+  if (phase === 'EMPTY') return header + (edit ? startForm() : '<p>此渠道尚未開始導入。</p>');
+  const formatItem = k => Array.isArray(k)
+    ? `${esc(k[0])} · ${esc(valueOf(SUBJECT, k[1]))}`
+    : esc(valueOf(FIELD, k));
+  const labels = list => list.map(formatItem).join('、');
+  const next = Object.keys(STEP)[Object.keys(STEP).indexOf(data.milestone) + 1];
+  return `${header}<section class="card"><h3>已儲存至${STEP[data.milestone]}</h3>
+    <p>服務　${data.services.map(k => esc(valueOf(SERVICE, k))).join('、')}</p>
+    <p>工作　${labels(data.work)}</p>
+    ${rows(data.milestones).map(([key, step]) => `<details><summary>${esc(valueOf(STEP, key))} · 待補 ${step.missing.length} 項</summary>
+      <p>已確認　${labels(step.completed) || '尚無'}</p><p>待補　${labels(step.missing) || '無'}</p></details>`).join('')}
+    ${edit && next ? `<p>可略過缺項並稍後補充。前往下一階段不會授權或啟用服務。</p>
+      ${submit('ADVANCE', '儲存並前往' + STEP[next])}` : ''}</section>
+    ${verticalCards(data, edit, helpers)}${sourceCards(data, edit, helpers)}
+    ${understanding(data, edit, helpers)}${operations(data, edit, helpers)}`;
+}
+
+// 只接受目前卡片所示的對象。商家確認的資料不含身分、渠道憑證、來源內容或授權宣告。
+export function onboardingChange(state, item, field) {
+  const { data, route } = state;
+  const channel = route.query?.channel ?? 'DIRECT';
+  const [action, index] = String(item).split('-');
+  const value = id => field(id)?.value?.trim();
+  const yes = id => field(id)?.checked === true;
+  const invalid = { error: '條件或版本已變更，請重新查核。' };
+  const args = {};
+  if (action === 'START' && data.state === 'EMPTY') {
+    args.services = Object.keys(SERVICE).filter(k => yes('service-' + k));
+    args.work = Object.keys(WORK).filter(k => yes('work-' + k));
+    const custom = value('custom-service');
+    if (custom || value('service-description')) {
+      args.description = value('service-description');
+      if (!custom || !args.description || custom === '*' || Object.hasOwn(SERVICE, custom)) {
+        return { error: '請填寫其他業態的名稱及說明，或選擇既有服務。' };
+      }
+      args.services.push(custom);
+    }
+    if (!args.services.length || !args.work.length) return { error: '請至少選擇一種服務和一項工作。' };
+  } else if (!data.revision) return invalid;
+  else if (action === 'CONFIRM_VERTICAL' || action === 'SYNC_VERTICAL') {
+    const row = rows(data.verticals)[index]?.[1];
+    if (!row || Boolean(data.stale_verticals?.[row.name]) !== (action === 'SYNC_VERTICAL')) return invalid;
+    args.vertical = row.name;
+    if (action === 'CONFIRM_VERTICAL') {
+      if (row.status !== 'DRAFT') return invalid;
+      const model = value('capacity-' + index);
+      if (!Object.hasOwn(MODEL, model) || !yes('vertical-ok-' + index) ||
+          !row.conflicts.every((_, n) => yes(`resolve-${index}-${n}`))) {
+        return { error: '請先核對所有衝突，選擇容量模型並確認此版草稿。' };
+      }
+      args.expected_vertical_version = row.version;
+      args.capacity_model = model;
+      if (row.conflicts.length) args.resolved_conflicts = row.conflicts.map(c => c.field);
+    }
+  } else if (action === 'UNDERSTAND' && data.work.includes('faq')) {
+    const service = value('understand-service'), predicate = value('understand-subject');
+    if (!service || service === '*' || !Object.hasOwn(SUBJECT, predicate)) return { error: '請指定單一服務與查核項目。' };
+    args.questions = [['faq', service, predicate]];
+  } else if (action === 'SELECT') {
+    const row = rows(data.conflicts)[index];
+    if (!row) return invalid;
+    args.field = row[0];
+    args.account = row[1][value('account-' + index)];
+    if (!text(args.account) || !row[1].includes(args.account)) return { error: '請先選擇負責系統。' };
+  } else if (action === 'CONFIRM') {
+    args.field = settings(data)[index];
+    if (!args.field) return invalid;
+    args.answer_ref = value('setting-' + index);
+    if (!args.answer_ref) return { error: '請填寫店內設定的依據編號。' };
+  } else if (action === 'REHEARSE' && data.milestone === 'REHEARSAL') {
+    const scenario = rehearsals(data)[value('scenario')];
+    args.input_ref = value('scenario-ref');
+    if (!object(scenario) || !args.input_ref) return { error: '請選擇演練項目並填寫模擬情境編號。' };
+    Object.assign(args, scenario);
+  } else if (['POLICY', 'WITHDRAW', 'ENABLE', 'PAUSE'].includes(action)) {
+    const row = rows(data.operations)[index]?.[1];
+    if (!row || !simulated(row) || (action === 'WITHDRAW' && (!row.policy || row.policy.grant)) ||
+        (action === 'ENABLE' && !canEnable(row)) || (action === 'PAUSE' && row.state !== 'ACTIVE_SIMULATION')) return invalid;
+    args.operation = row.operation;
+    if (action === 'POLICY') {
+      if (!canSetPolicy(row)) return invalid;
+      const expiry = Date.parse(value('expiry-' + index));
+      if (!(expiry > Date.now())) return { error: '演練政策必須設定未來期限。' };
+      args.expires_at = new Date(expiry).toISOString();
+    }
+  } else if (action !== 'ADVANCE' || data.milestone === 'REHEARSAL') return invalid;
+  return { body: { action, channel, expected_revision: data.revision, args } };
+}

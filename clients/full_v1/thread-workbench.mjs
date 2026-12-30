@@ -26,6 +26,7 @@ import {
   reportReference, scheduleCommands, storeChangeAllowed, text, travelerMessageAction, validate,
 } from './forms.mjs';
 import { MEMBER_ROLE, STORE_CONFIRM as MERCHANT_CONFIRM, renderMembers, renderConnections, renderRules } from './merchant.mjs';
+import { onboardingChange, renderOnboarding } from './onboarding.mjs';
 import { Interaction, isWorkLease } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1353,10 +1354,10 @@ function renderTraveler(state, payment, verifyNotice) {
     ${footer}`;
 }
 
-const STORE_VIEWS = { settings: '成員與交接', connection: '渠道連線', rules: '持續授權規則' };
+const STORE_VIEWS = { onboarding: '商家導入', settings: '成員與交接', connection: '渠道連線', rules: '持續授權規則' };
 function renderStore(state, receipt) {
   const { pending, route } = state;
-  const body = { settings: renderMembers, connection: renderConnections, rules: renderRules }[route.group];
+  const body = { onboarding: renderOnboarding, settings: renderMembers, connection: renderConnections, rules: renderRules }[route.group];
   const assigned = receipt?.reassigned_work_ids;
   const mismatch = receipt?.permissionChanged;
   return `<h2 id="store-heading" tabindex="-1">${STORE_VIEWS[route.group]}</h2>
@@ -1366,8 +1367,8 @@ function renderStore(state, receipt) {
     ${route.group === 'connection' && receipt?.revision ? `<p role="status">已記錄第 ${receipt.revision} 版發布設定，請核對下方最新狀態。</p>` : ''}
     ${state.previousChange ? '<p role="alert">設定或權限已變更，無法從最新狀態判定上次操作是否生效。請核對目前資料。</p>' : ''}
     ${pending ? `<p class="notice" role="alert">上次操作結果未知。已重新查核原設定，請先核對下方內容。</p>
-      ${state.canRetry ? `<p>${route.group === 'rules' && pending.action === 'pause' ? '暫停此規則' : MERCHANT_CONFIRM[pending.action]}
-        ${esc(pending.body.member ?? pending.body.account_id ?? pending.body.rule ?? pending.body.range)}
+      ${state.canRetry ? `<p>${route.group === 'rules' && pending.action === 'pause' ? '暫停此規則' : STORE_CONFIRM[pending.action]}
+        ${esc(pending.body.member ?? pending.body.account_id ?? pending.body.rule ?? pending.body.range ?? pending.body.action)}
         ${MEMBER_ROLE[pending.body.change] ?? ''}</p>
         <button data-act="resend-store" id="resend-store-btn">以原識別碼重試同一變更</button>` : ''}` : ''}
     <p id="store-error" tabindex="-1" role="alert"></p>
@@ -1441,7 +1442,8 @@ function renderError(state) {
     state.route?.group === 'travelerWork' ? '對話已更新，請重新查核接手進度。' :
     '報價或訂單已更新，請返回原行程重新核對。' : '目前無法讀取這筆行程，請核對工作編號與可用權限。') :
     store ? (state.error?.code === 'VERSION_CONFLICT' ? '據點資料已變更，請重新查核目前設定。' :
-      '目前無法使用此據點功能，請返回工作台或重新查核。') :
+      state.route?.group === 'onboarding' && state.error?.code === 'INVALID_REQUEST' && state.error?.detail ?
+        esc(state.error.detail) : '目前無法使用此據點功能，請返回工作台或重新查核。') :
     state.route?.group === 'link' ? '此工作連結無法使用，請返回原畫面重新查核。' :
     state.route?.group === 'notifications' ? (state.error?.code === 'VERSION_CONFLICT' ?
       '通知內容已變更，請重新查核再註記。' : '通知讀取失敗，請重新查核。') :
@@ -1453,7 +1455,8 @@ function renderError(state) {
   `;
 }
 
-const STORE_WRITES = Object.keys(MERCHANT_CONFIRM);
+const STORE_CONFIRM = { ...MERCHANT_CONFIRM, onboard: '儲存原渠道的同版導入變更' };
+const STORE_WRITES = Object.keys(STORE_CONFIRM);
 const WORK_WRITES = ['propose', 'follow-up', 'resolve', 'input', 'request-decision', 'submit', 'stop', 'schedule'];
 const TRAVELER_WRITES = ['accept', 'payment-handoff', 'payment-return', 'human', 'reopen', ...TRAVELER_MESSAGE_ACTIONS];
 const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', ...STORE_WRITES, ...WORK_WRITES, ...TRAVELER_WRITES, ...Object.keys(NOTICE_WRITES)];
@@ -1693,6 +1696,15 @@ export function mount(doc, fetchSession) {
     else if (state.route?.group === 'notifications') root.innerHTML = renderNotifications(state);
     else if (Object.hasOwn(STORE_VIEWS, state.route?.group)) {
       root.innerHTML = renderStore(state, storeReceipt);
+      if (field('onboard-channel')) field('onboard-channel').value = state.route.query?.channel ?? 'DIRECT';
+      if (state.route.group === 'onboarding') {
+        Object.values(state.data?.verticals ?? {}).forEach((v, i) => {
+          if (field('vertical-ok-' + i)) field('vertical-ok-' + i).checked = false;
+          (v.conflicts ?? []).forEach((_, n) => {
+            if (field(`resolve-${i}-${n}`)) field(`resolve-${i}-${n}`).checked = false;
+          });
+        });
+      }
       for (const row of state.data?.members ?? []) {
         const role = field('member-role-' + row.member);
         if (role) role.value = '';
@@ -2370,7 +2382,15 @@ export function mount(doc, fetchSession) {
     if (retry && !canRetry) return;
     let body;
     if (!retry) {
-      if (route.group === 'rules') {
+      if (route.group === 'onboarding') {
+        if (action !== 'onboard') return;
+        const change = onboardingChange(ui.state, item, field);
+        if (change.error) {
+          field('store-error').textContent = change.error;
+          return field('store-error').focus();
+        }
+        body = change.body;
+      } else if (route.group === 'rules') {
         const row = data.rules.find(rule => rule.rule === item);
         if (!row) return;
         if (action === 'save' && !field('rule-confirmed')?.checked) {
@@ -2447,6 +2467,14 @@ export function mount(doc, fetchSession) {
           !Object.hasOwn(STORE_VIEWS, item) || !availableView(context, item)) return;
       return guarded(() => ui.open({ group: item },
         { entry: 'store-heading', trigger: 'open-' + item + '-btn', fallback: 'home-heading' }));
+    }
+    if (act === 'load-channel' && ui.state.route?.group === 'onboarding') {
+      const channel = field('onboard-channel')?.value?.trim();
+      if (!channel || channel === '*' || [...channel].length > 100) {
+        field('store-error').textContent = '請指定單一渠道以查核或續辦。';
+        return field('store-error').focus();
+      }
+      return guarded(() => ui.open({ group: 'onboarding', query: { channel } }, undefined, { replace: true }));
     }
     if (Object.hasOwn(STORE_VIEWS, ui.state.route?.group) &&
         (STORE_WRITES.includes(act) || act === 'resend-store')) return submitStore(act, item);

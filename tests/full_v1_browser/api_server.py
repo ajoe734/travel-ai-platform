@@ -89,9 +89,13 @@ class Scenario:
             finally:
                 gate.execute("SELECT pg_advisory_unlock(61)")
         # 基礎遷移與測試登入角色備妥並釋放前一把連線後，沿用既有 organization_admin 完成唯一組織擴充，
-        # 避免跨連線巢狀取鎖，並確保所有共用測試庫情境在首筆 seed 前已有 store_role 與 scope_event。
-        with organization_admin(self.admin):
-            pass
+        # 避免跨連線巢狀取鎖，並確保所有共用測試庫情境在首筆 seed 前已有 store_role、scope_event、
+        # source_context 與 onboarding 資料表（避免平行 worker 中途執行 DDL 干擾 tenant_tables()）。
+        with organization_admin(self.admin) as admin:
+            if admin.execute("SELECT to_regclass('public.context_fact')").fetchone()[0] is None:
+                admin.execute((ROOT / "services/source_context/install.sql").read_text(encoding="utf-8"))
+            if admin.execute("SELECT to_regclass('public.onboarding_vertical_config')").fetchone()[0] is None:
+                admin.execute((ROOT / "services/onboarding/install.sql").read_text(encoding="utf-8"))
         self.app_url = inspect.unwrap(database.app_database_url)(self.admin)
         self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
         self.content = None
@@ -990,12 +994,50 @@ class MerchantControlsScenario(Scenario):
                 ctx.conn, tenant_id=tenant, case_id=north["case"], work_id=north["work"],
                 owner=dict(actor_kind="EMPLOYEE", actor_id=self.operator),
             )
+            from uuid import UUID, uuid5
+            from services.source_context import service as source_context_service
+            from services.source_context.model import Fact
+
             now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
             governance.consent(
                 ctx, north["version"], "QUOTE", revision=1, evidence_ref="private:proof",
                 allowed_until=now + timedelta(hours=2), retain_until=now + timedelta(days=7),
                 retention_basis="BUSINESS", allow_export=True,
             )
+            direct_account = str(uuid5(UUID(tenant), "DIRECT"))
+            valid_from, valid_to = now - timedelta(days=1), now + timedelta(days=7)
+            for idx, (kind, facts) in enumerate((
+                ("MERCHANT", (
+                    Fact("外海潛水", "DIRECT", "seller", "海風旅行社", "外海潛水由海風旅行社銷售", valid_from, valid_to),
+                    Fact("外海潛水", "DIRECT", "fulfiller", "珊瑚潛水社", "外海潛水由珊瑚潛水社履約", valid_from, valid_to),
+                    Fact("外海潛水", "DIRECT", "collector", "海風旅行社", "外海潛水由海風旅行社收款", valid_from, valid_to),
+                )),
+                ("WEB", (
+                    Fact("機場接送", "DIRECT", "collector", "甲車行", "機場接送由甲車行收款", valid_from, valid_to),
+                )),
+                ("WEB", (
+                    Fact("機場接送", "DIRECT", "collector", "乙車行", "機場接送由乙車行收款", valid_from, valid_to),
+                )),
+            ), start=1):
+                sid = uid()
+                src_doc = dict(
+                    schema_version="1.0", tenant_id=tenant,
+                    account=dict(tenant_id=tenant, id=direct_account),
+                    source=dict(tenant_id=tenant, id=north["source"]),
+                    scope=dict(tenant_id=tenant, id=tenant),
+                    external_ref=f"onboarding-{idx}", purpose="guest_terms", usage="ACTIVE",
+                    observed_at=(now - timedelta(minutes=11 - idx)).isoformat(),
+                    source_revision=f"rev-{idx}",
+                )
+                source_context_service.record(
+                    ctx, src_doc, source_id=sid, expected_revision=0,
+                    fragment_ref=f"line:{idx}", confirmed=True, kind=kind, facts=facts,
+                )
+                governance.consent(
+                    ctx, sid, "guest_terms", revision=1, evidence_ref=f"private:onboarding:{idx}",
+                    allowed_until=now + timedelta(hours=2), retain_until=now + timedelta(days=7),
+                    retention_basis="BUSINESS", allow_export=False,
+                )
             line_contact, line_account = uid(), uid()
             ctx.conn.execute(
                 "INSERT INTO source_account (tenant_id,id,source_id,channel) VALUES (%s,%s,%s,'LINE')",
@@ -1060,6 +1102,8 @@ class MerchantControlsScenario(Scenario):
         token_specs = (
             ("merchant", self.staff, frozenset({"workbench:read", "workbench:write"}),
              {north["store"]: "北店", south["store"]: "南店"}),
+            ("operator", self.operator, frozenset({"workbench:read", "workbench:write"}),
+             {north["store"]: "北店"}),
             ("reader", self.staff, frozenset({"workbench:read"}),
              {north["store"]: "北店", south["store"]: "南店"}),
             ("viewer", self.viewer, frozenset({"workbench:read"}),
@@ -1118,7 +1162,7 @@ class MerchantControlsScenario(Scenario):
                 member_login=member_login,
                 operation_policies=policies,
             )
-            for employee in (self.staff, self.viewer)
+            for employee in (self.staff, self.operator, self.viewer)
         }
         self.ids = dict(
             tenant=tenant, staff=self.staff, operator=self.operator, viewer=self.viewer,
@@ -1223,6 +1267,16 @@ class MerchantControlsScenario(Scenario):
                    WHERE d.tenant_id=%s AND d.id=%s""",
                 tenant, rule_id,
             )
+            onboarding_revisions = rows(
+                """SELECT channel, revision::int, action
+                   FROM onboarding_revision WHERE tenant_id=%s ORDER BY channel, revision""",
+                tenant,
+            )
+            onboarding_verticals = rows(
+                """SELECT vertical_key, version::int, status
+                   FROM onboarding_vertical_config WHERE tenant_id=%s ORDER BY vertical_key, version""",
+                tenant,
+            )
         return dict(
             merchant_controls=True,
             members=members,
@@ -1233,6 +1287,8 @@ class MerchantControlsScenario(Scenario):
             approvals=approvals,
             rule_controls=rule_controls,
             rule_decisions=rule_decisions,
+            onboarding_revisions=onboarding_revisions,
+            onboarding_verticals=onboarding_verticals,
             transport_calls=len(self.transport.mock_calls),
             fingerprint=tenant_tables(self.admin, [tenant, self.south["store"]]),
         )

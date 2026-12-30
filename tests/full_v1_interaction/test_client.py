@@ -567,6 +567,106 @@ def test_merchant_authorized_views(connection, role, writable):
         assert db.events == [] and db.audit == []
 
 
+@pytest.mark.parametrize("mode", ["setup", "sync", "readonly", "denied"])
+def test_merchant_onboarding(merchant, monkeypatch, mode):
+    config, db, users = merchant
+    if mode == "readonly":
+        users["Bearer merchant"] = replace(users["Bearer merchant"], capabilities=frozenset({"workbench:read"}))
+    elif mode == "denied":
+        db.role = "OPERATOR"
+    execute = db.execute
+
+    def query(sql, params=()):
+        if "FROM ragflow_document_sync" in sql:
+            from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+            return _FakeResult(rows=[])
+        if "AND action='REHEARSE'" in sql:
+            from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult, _unwrap
+            tenant, channel = params
+            rows = [(r[2], db.today, _unwrap(r[5])) for r in db.revisions
+                    if r[0] == tenant and r[1] == channel and r[4] == "REHEARSE"]
+            return _FakeResult(rows=sorted(rows, key=lambda row: row[0]))
+        return execute(sql, params)
+
+    monkeypatch.setattr(db, "execute", query)
+    target = create_application(**config)
+    changes = []
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        if path != "/v1/context":
+            assert mode != "denied" and path.startswith("/v1/onboarding")
+        if method == "POST":
+            body = options["body"]
+            assert path == "/v1/onboarding/commands" and set(body) == {"action", "channel", "expected_revision", "args"}
+            assert options["headers"]["HTTP_IDEMPOTENCY_KEY"]
+            changes.append(body["action"])
+        return call(target, method, path, token=token, **options)
+
+    _run_client(dict(scenario="onboarding", mode=mode), dispatch)
+    if mode == "setup":
+        assert changes == ["START", "CONFIRM_VERTICAL", "UNDERSTAND", "CONFIRM", *(["ADVANCE"] * 4), "REHEARSE"]
+        assert [row[4] for row in db.revisions] == changes
+        # 直呼未配置受管來源與舊版號須拒絕。
+        for action in ("SOURCE", "RECONCILE_SOURCE"):
+            st, err, _ = call(target, "POST", "/v1/onboarding/commands", token="merchant",
+                              body=dict(action=action, channel="DIRECT", expected_revision=9, args={}))
+            assert (st, err["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+        st, err, _ = call(target, "POST", "/v1/onboarding/commands", token="merchant",
+                          body=dict(action="ADVANCE", channel="DIRECT", expected_revision=0, args={}))
+        assert (st, err["code"]) == (400, "INVALID_REQUEST")
+    elif mode == "sync":
+        assert changes == ["START", "START", "CONFIRM_VERTICAL", "SYNC_VERTICAL"]
+        assert [row[4] for row in db.revisions] == changes
+    else:
+        assert db.revisions == changes == []
+
+
+def test_merchant_onboarding_store_switch_revocation_and_lost_response(stores, monkeypatch):
+    from db.repository.full_v1 import store_transaction
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+
+    repo = stores.config["repository"]
+    monkeypatch.setattr(repo, "short_tx", lambda tenant: store_transaction(stores.db, tenant_id=tenant,
+                        actor_id=ACTOR["actor_id"]))
+    monkeypatch.setattr(repo, "list_proposal_cases", lambda tenant, actor: [])
+    monkeypatch.setattr(repo, "list_works", lambda tenant: [])
+    db = stores.db
+    execute = db.execute
+
+    def query(sql, params=()):
+        if "FROM ragflow_document_sync" in sql:
+            return _FakeResult(rows=[])
+        if "AND action='REHEARSE'" in sql:
+            return _FakeResult(rows=[])
+        return execute(sql, params)
+
+    monkeypatch.setattr(db, "execute", query)
+    lost = False
+    posts = []
+    onboard_reads = 0
+
+    def dispatch(token, method, path, **options):
+        nonlocal lost, onboard_reads
+        assert token == "merchant"
+        if not (path == "/v1/context" and method == "GET"):
+            assert len(options["headers"]["HTTP_X_STORE_SNAPSHOT"]) == 64
+        if path == "/v1/onboarding/commands" and method == "POST":
+            posts.append((options["headers"]["HTTP_IDEMPOTENCY_KEY"], options["body"]))
+            if not lost:
+                lost = True
+                return 504, {}, {}
+        if path == "/v1/onboarding?channel=DIRECT" and method == "GET":
+            onboard_reads += 1
+            if onboard_reads == 6:
+                del stores.roles[TENANT]
+        return call(stores.target, method, path, token=token, **options)
+
+    _run_client(dict(scenario="onboarding-switch-revoke", now=NOW), dispatch)
+    assert lost and len(posts) == 2 and posts[0] == posts[1]
+    assert [scope.principal.tenant_id for scope in stores.selected] == [OTHER, TENANT]
+
+
 def test_merchant_connection_rebind_and_lost_response_round_trip(connection):
     config, db, _, base_connector = connection
     checked = db.today - timedelta(minutes=3)

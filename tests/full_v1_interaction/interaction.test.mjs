@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { application } from '../../clients/full_v1/application.mjs';
+import { validate, groups } from '../../clients/full_v1/forms.mjs';
 import { Interaction } from '../../clients/full_v1/interaction.mjs';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { environment } from './workbench_dom.mjs';
+import { environment, onboardingFixture } from './workbench_dom.mjs';
 
 const merchant = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
@@ -26,8 +27,6 @@ const voice = { status_text: '查詢中', requirement_text: '週日', result_tex
 
 // 外部回覆分開提供，控制器不得從送出操作自行推定任何一個分支。
 const journeys = [
-  ['J-01', 'onboarding', 'importSource', { source: '官網' }, { source: '待讀取' },
-    { faq: '可用', live: '未驗證' }, { source: '讀取失敗', retained: '官網' }, 'retry'],
   ['J-02', 'conversation', 'unlink', { reason: '同名不同人' }, { channel: 'OTA A', pickup: false },
     { linked: false, order: '需重新核身' }, { linked: true, conflict: '已被接手' }, 'note'],
   ['J-03', 'voice', 'interrupt', { correction: '改週日' }, { ...voice, requirement_text: '週六' },
@@ -324,11 +323,13 @@ test('失敗可重讀原草稿，無識別的不同案件不得共享草稿', as
   assert.throws(() => ui.open({ group: 'conversation' }));
 });
 
+const onboardingManager = { ...merchant, available_views: ['onboarding'] };
+
 test('工作與通知分開，接手、交回、停止及導入送往各自端點', async () => {
   const ui = new Interaction();
   const sent = [];
   const client = application(async (path, options) => {
-    if (path === '/v1/context') return response(merchant);
+    if (path === '/v1/context') return response(onboardingManager);
     if (path === '/v1/works/w/notifications') return response({ work_id: 'w', items: [{ notification_id: 'n1',
       slot: 'VOUCHER', status: 'FAILED', next_action: 'REVIEW_ALTERNATIVE', read: false, required: true,
       attempts: { n1: 'FAILED' }, receipts: { r: ['n1', 'FAILED'] } }] });
@@ -339,6 +340,7 @@ test('工作與通知分開，接手、交回、停止及導入送往各自端�
         available_actions: stopped ? [] : ['stop'], stop_requested: stopped });
     }
     sent.push([path, JSON.parse(options.body)]);
+    if (path === '/v1/onboarding/commands') return response({ revision: 1, detail: {} });
     if (path.endsWith('/stop')) return response({ work: { id: 'w', tenant_id: 'A' }, cancelled: [], reconcile: [] });
     return response({ accepted: true });
   });
@@ -360,7 +362,7 @@ test('工作與通知分開，接手、交回、停止及導入送往各自端�
   assert.ok(!ui.state.actions.includes('stop'));
   await ui.open({ group: 'onboarding', query: { channel: 'OTA' } });
   assert.equal(ui.state.phase, 'EMPTY');
-  const body = { action: 'START', channel: 'OTA', expected_revision: 0, args: { services: ['hotel'], work: ['faq'] } };
+  const body = { action: 'START', channel: 'OTA', expected_revision: 0, args: { services: ['lodging'], work: ['faq'] } };
   await ui.submit(ui.state.token, 'onboard', body);
   assert.deepEqual(sent.at(-1), ['/v1/onboarding/commands', body]);
 });
@@ -370,9 +372,10 @@ test('受管與離線登入從相同導入路徑讀取現行渠道版本，過�
     const ui = new Interaction();
     const calls = [];
     const client = application(async (path, options) => {
-      if (path === '/v1/context') return response({ ...merchant, capabilities });
+      if (path === '/v1/context') return response({ ...onboardingManager, capabilities });
       calls.push({ path, method: options.method, body: options.body && JSON.parse(options.body) });
-      return response({ revision: calls.length === 1 ? 3 : 4, channel: 'DIRECT', milestone: 'SCOPE' });
+      if (options.method === 'POST') return response({ revision: 4, detail: {} });
+      return response({ ...onboardingFixture(), revision: calls.length === 1 ? 3 : 4 });
     });
     await ui.connect(client, 'staff');
     await ui.open({ group: 'onboarding' });
@@ -397,7 +400,7 @@ test('導入服務未組裝時顯示原因且不開放寫入，登入失效、�
     const calls = [];
     const ui = new Interaction();
     await ui.connect(application(async (path, options) => {
-      if (path === '/v1/context') return response(merchant);
+      if (path === '/v1/context') return response(onboardingManager);
       calls.push([path, options.method]);
       return { ok: false, status, json: async () => ({ code: 'CAPABILITY_UNAVAILABLE', detail: '尚未組裝導入服務' }) };
     }), 'staff');
@@ -412,11 +415,11 @@ test('導入服務未組裝時顯示原因且不開放寫入，登入失效、�
 
 test('導入使用現有商家範圍，唯讀無命令，未授權不讀資料，缺版本或渠道不符不得寫入', async () => {
   for (const [context, data, phase] of [
-    [{ ...merchant, capabilities: ['workbench:read'] }, { revision: 0, state: 'EMPTY' }, 'EMPTY'],
-    [{ ...merchant, capabilities: ['workbench:write'] }, {}, 'DENIED'],
-    [{ ...merchant, subject_kind: 'PARTNER' }, {}, 'DENIED'],
-    [merchant, {}, 'ERROR'], [merchant, { revision: -1 }, 'ERROR'],
-    [merchant, { revision: 1, channel: 'OTA' }, 'ERROR'],
+    [{ ...onboardingManager, capabilities: ['workbench:read'] }, { revision: 0, state: 'EMPTY', milestone: 'SCOPE' }, 'EMPTY'],
+    [{ ...onboardingManager, capabilities: ['workbench:write'] }, {}, 'DENIED'],
+    [{ ...onboardingManager, subject_kind: 'PARTNER' }, {}, 'DENIED'],
+    [onboardingManager, {}, 'ERROR'], [onboardingManager, { revision: -1 }, 'ERROR'],
+    [onboardingManager, { revision: 1, channel: 'OTA', milestone: 'SCOPE' }, 'ERROR'],
   ]) {
     const ui = new Interaction();
     const calls = [];
@@ -1472,4 +1475,156 @@ test('受管選店 A→B→A 切店時三組讀寫均附 X-Store-Snapshot 且舊
   const { token } = ui.state;
   await ui.submit(token, 'pause', { account_id: 'ota-1', operation: 'publication.update', expected_version: 'account-1' });
   assert.deepEqual(snapshots.at(-1), ['/v1/connection/pause', 'POST', ctxA2.store_snapshot]);
+});
+
+test('J-01 正常（受管導入、多業態確認與同步）', async () => {
+  const ui = new Interaction();
+  const sent = [];
+  let rev = 0;
+  let state = { revision: 0, milestone: 'SCOPE', state: 'EMPTY' };
+  const client = application(async (path, options = {}) => {
+    if (path === '/v1/context') return response(onboardingManager);
+    sent.push([path, options.method ?? 'GET', options.body && JSON.parse(options.body), options.headers]);
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      rev += 1;
+      if (body.action === 'START') {
+        state = { ...onboardingFixture(), revision: rev, services: body.args.services, work: body.args.work,
+          verticals: { dive: { name: 'dive', version: 'v1', status: 'DRAFT', owner_scope: { tenant_id: 'A', merchant_id: 'A' },
+            capacity_model: null, basis: [], conflicts: [] } } };
+      } else if (body.action === 'CONFIRM_VERTICAL') {
+        state = { ...state, revision: rev, verticals: { dive: { ...state.verticals.dive, version: 'v2',
+          status: 'CONFIRMED', capacity_model: body.args.capacity_model } } };
+      }
+      return response({ revision: rev, detail: {} });
+    }
+    return response(state);
+  });
+  await ui.connect(client, 'staff');
+  await ui.open({ group: 'onboarding' });
+  assert.equal(ui.state.phase, 'EMPTY');
+  const start = { action: 'START', channel: 'DIRECT', expected_revision: 0, args: { services: ['lodging', 'dive'], work: ['faq', 'booking'] } };
+  await ui.submit(ui.state.token, 'onboard', start);
+  assert.ok(sent.at(-1)[3]['Idempotency-Key']);
+  await ui.refresh();
+  assert.equal(ui.state.version, '1');
+  const confirm = { action: 'CONFIRM_VERTICAL', channel: 'DIRECT', expected_revision: 1,
+    args: { vertical: 'dive', expected_vertical_version: 'v1', capacity_model: 'TIMESLOT' } };
+  await ui.submit(ui.state.token, 'onboard', confirm);
+  await ui.refresh();
+  assert.equal(ui.state.version, '2');
+  assert.equal(ui.state.data.verticals.dive.status, 'CONFIRMED');
+});
+
+test('J-01 例外（跨渠道版本過期與缺項衝突，須同步並寫後重讀）', async () => {
+  const ui = new Interaction();
+  let state = { ...onboardingFixture(), revision: 2, services: ['dive'],
+    verticals: { dive: { name: 'dive', version: 'v1', status: 'DRAFT', owner_scope: { tenant_id: 'A', merchant_id: 'A' },
+      capacity_model: null, basis: [], conflicts: [] } },
+    stale_verticals: { dive: { channel_version: 'v1', latest_version: 'v2', latest_status: 'CONFIRMED', next_step: 'SYNC_VERTICAL' } },
+    questions_to_ask: [{ field: 'booking', reason: 'MISSING_LIVE_SOURCE', detail: '缺少即時來源', evidence_refs: [] }] };
+  const client = application(async (path, options = {}) => {
+    if (path === '/v1/context') return response(onboardingManager);
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      assert.equal(body.action, 'SYNC_VERTICAL');
+      state = { ...state, revision: 3, stale_verticals: {}, verticals: {
+        dive: { ...state.verticals.dive, version: 'v2', status: 'CONFIRMED', capacity_model: 'TIMESLOT' } } };
+      return response({ revision: 3, detail: { synced: { dive: { from_version: 'v1', to_version: 'v2', status: 'CONFIRMED' } } } });
+    }
+    return response(state);
+  });
+  await ui.connect(client, 'staff');
+  await ui.open({ group: 'onboarding' });
+  await ui.submit(ui.state.token, 'onboard', { action: 'SYNC_VERTICAL', channel: 'DIRECT', expected_revision: 2, args: { vertical: 'dive' } });
+  await ui.refresh();
+  assert.equal(ui.state.version, '3');
+  assert.deepEqual(ui.state.data.stale_verticals, {});
+  assert.equal(ui.state.data.verticals.dive.status, 'CONFIRMED');
+  assert.equal(ui.state.data.questions_to_ask[0].reason, 'MISSING_LIVE_SOURCE');
+});
+
+test('導入入口拒絕假注入，已移除的舊動作、萬用渠道與無效命令遭拒收', async () => {
+  assert.deepEqual(Object.keys(groups.onboarding), ['onboard']);
+  for (const fakeAct of ['importSource', 'retry']) {
+    assert.throws(() => validate('onboarding', fakeAct, { source: '官網' }), { code: 'INVALID_REQUEST' });
+  }
+  for (const bad of [
+    { action: 'REFRESH_QUESTIONS', channel: 'DIRECT', expected_revision: 1, args: {} },
+    { action: 'CONFIRM_VERTICAL', channel: '*', expected_revision: 1, args: {} },
+    { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 1, args: {}, extra: 1 },
+  ]) {
+    assert.throws(() => validate('onboarding', 'onboard', bad));
+  }
+  let injectedCalled = false;
+  let fetched = false;
+  const client = application(async path => {
+    if (path === '/v1/context') return response(onboardingManager);
+    fetched = true;
+    assert.equal(path, '/v1/onboarding?channel=DIRECT');
+    return response(onboardingFixture());
+  }, {
+    onboarding: {
+      read: async () => { injectedCalled = true; return { data: { fake: true }, version: '1', actions: [] }; },
+      command: async () => { injectedCalled = true; return { fake: true }; },
+    },
+  });
+  const ui = new Interaction();
+  await ui.connect(client, 'staff');
+  await ui.open({ group: 'onboarding' });
+  assert.equal(injectedCalled, false);
+  assert.equal(fetched, true);
+  assert.equal(ui.state.version, '3');
+  await assert.rejects(client.read(onboardingManager, { group: 'onboarding', query: { channel: '*' } }), { code: 'UNSUPPORTED_FILTER' });
+  await assert.rejects(client.read(onboardingManager, { group: 'onboarding', id: 'x' }), { code: 'UNSUPPORTED_FILTER' });
+});
+
+test('導入權限門檻：無 available_views、無 actor_id、非主管角色零請求拒收，唯讀主管無寫入', async () => {
+  for (const context of [
+    { ...merchant, available_views: [] },
+    { ...onboardingManager, actor_id: undefined },
+    { ...onboardingManager, capabilities: ['workbench:write'] },
+    { ...merchant, subject_kind: 'PARTNER', available_views: ['onboarding'] },
+  ]) {
+    let calls = 0;
+    const client = application(async path => {
+      if (path === '/v1/context') return response(context);
+      calls += 1;
+      return response(onboardingFixture());
+    });
+    const ui = new Interaction();
+    await ui.connect(client, 'staff');
+    await ui.open({ group: 'onboarding' });
+    assert.equal(calls, 0);
+    assert.deepEqual(ui.state.actions, []);
+  }
+  const client = application(async path => response(path === '/v1/context'
+    ? { ...onboardingManager, capabilities: ['workbench:read'] }
+    : onboardingFixture()));
+  const ui = new Interaction();
+  await ui.connect(client, 'staff');
+  await ui.open({ group: 'onboarding' });
+  assert.equal(ui.state.phase, 'READY');
+  assert.deepEqual(ui.state.actions, []);
+});
+
+test('導入收據版本不符、跨租戶欄位與敏感鍵回應遭拒收', async () => {
+  for (const badReceipt of [
+    { revision: 9, detail: {} },
+    { revision: 4, detail: { tenant_id: 'B' } },
+    { revision: 4, detail: { api_key: 'leak' } },
+  ]) {
+    const client = application(async (path, options = {}) => {
+      if (path === '/v1/context') return response(onboardingManager);
+      if (options.method === 'POST') return response(badReceipt);
+      return response(onboardingFixture());
+    });
+    await assert.rejects(
+      client.command(onboardingManager, { group: 'onboarding' }, {
+        action: 'onboard', version: '3', key: 'k-1',
+        body: { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 3, args: {} },
+      }),
+      { code: 'INVALID_RESPONSE' },
+    );
+  }
 });
