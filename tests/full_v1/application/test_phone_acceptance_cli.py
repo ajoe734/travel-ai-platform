@@ -11,7 +11,8 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-from unittest.mock import ANY, Mock, call
+from types import SimpleNamespace
+from unittest.mock import ANY, MagicMock, Mock, call
 
 import pytest
 
@@ -492,6 +493,30 @@ def test_phone_acceptance_stop_signals_verified_matching_process_when_control_un
     assert kill.call_args_list == [call(4242, signal.SIGTERM), call(4242, signal.SIGKILL)]
 
 
+def test_phone_server_leaves_state_until_stop_has_verified_exit(tmp_path, monkeypatch):
+    from scripts import run_full_v1 as rf
+
+    state = tmp_path / "phone.json"
+    cfg = rf.phone_acceptance_configuration(BASE_ENV, state_file=state)
+    harness = Mock()
+    harness.snapshot.return_value = dict(url="local", base_url="local", thread_mobile_id="one",
+                                         thread_keyboard_id="two", expires_at="later")
+    server = MagicMock()
+    monkeypatch.setitem(sys.modules, "psycopg.conninfo", SimpleNamespace(make_conninfo=Mock(return_value="offline")))
+    monkeypatch.setitem(sys.modules, "services.application.__main__",
+                        SimpleNamespace(PhoneAcceptanceHarness=Mock(return_value=harness)))
+    monkeypatch.setitem(sys.modules, "services.application.runtime", SimpleNamespace(prepare=Mock()))
+    monkeypatch.setattr(rf, "_verify_runtime_db", Mock())
+    monkeypatch.setattr(rf, "_LocalThreadedServer", server)
+    monkeypatch.setattr(rf, "_read_process_identity", Mock(return_value=None))
+    monkeypatch.setattr(rf.os, "environ", BASE_ENV.copy())
+    monkeypatch.setattr(rf.signal, "signal", Mock())
+
+    assert rf._serve_phone_acceptance(cfg, allow_synthetic_login=True, created_db=True) == 0
+    server.return_value.__enter__.return_value.serve_forever.assert_called_once_with()
+    assert rf._read_state_file(state)["db_name"] == BASE_ENV["FV1_DEV_DB"]
+
+
 def _make_start_args(port: int, *, create_db: bool, state_file: Path):
     import argparse
 
@@ -530,28 +555,78 @@ class _FakeChild:
         return 0
 
 
-def test_phone_acceptance_start_create_db_bootstrap_failure_drops_only_newly_created_db(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("created_db", [False, True])
+@pytest.mark.parametrize("created_role", [False, True])
+def test_phone_acceptance_start_bootstrap_failure_only_reverts_new_resources(
+    tmp_path, monkeypatch, created_db, created_role
+):
     from scripts import run_full_v1 as rf
 
     state_file = tmp_path / "state.json"
-    drops: list[tuple] = []
+    resources = {"created_db": created_db, "created_role": created_role}
+    drop_db, drop_role = Mock(), Mock()
     monkeypatch.setattr(rf, "_port_open", lambda _port: False)
-    monkeypatch.setattr(rf, "_create_disposable_db", lambda _admin, _app: {"created_db": True, "created_role": True})
-    monkeypatch.setattr(rf, "bootstrap", lambda _admin, _app: (_ for _ in ()).throw(rf.StartupError("bootstrap boom")))
-    monkeypatch.setattr(rf, "_drop_disposable_db", lambda admin, db_name, drop_role=True: drops.append((db_name, drop_role)))
+    monkeypatch.setattr(rf, "_create_disposable_db", Mock(return_value=resources))
+    monkeypatch.setattr(rf, "bootstrap", Mock(side_effect=rf.StartupError("bootstrap boom")))
+    monkeypatch.setattr(rf, "_drop_disposable_db", drop_db)
+    monkeypatch.setattr(rf, "_drop_disposable_role", drop_role)
 
-    env = {"FV1_DEV_PORT": "5432", "FV1_DEV_ADMIN_PASSWORD": "secret-admin-fixture", "FV1_PROVIDER_MODE": "offline"}
+    env = {**BASE_ENV, "FV1_DEV_ADMIN_PASSWORD": "admin-fixture"}
     with pytest.raises(rf.StartupError, match="bootstrap boom"):
         rf._start_phone_acceptance(_make_start_args(18997, create_db=True, state_file=state_file), state_file=state_file, env=env)
-    assert len(drops) == 1
-    assert drops[0][0].startswith("fv1_dev_")
-    assert drops[0][1] is True
+    if created_db:
+        drop_db.assert_called_once_with(ANY, BASE_ENV["FV1_DEV_DB"], drop_role=created_role)
+    else:
+        drop_db.assert_not_called()
+    if created_role and not created_db:
+        drop_role.assert_called_once_with(ANY, BASE_ENV["FV1_DEV_DB"] + "_app")
+    else:
+        drop_role.assert_not_called()
+    assert not state_file.exists()
+
+
+@pytest.mark.parametrize("exited,port_busy,reason", [
+    (False, False, "尚未退出"),
+    (True, True, "尚未釋放"),
+])
+@pytest.mark.parametrize("created_db", [True, False])
+def test_failed_start_retains_state_and_resources_until_child_and_port_are_clear(
+    tmp_path, monkeypatch, exited, port_busy, reason, created_db
+):
+    from scripts import run_full_v1 as rf
+
+    state = tmp_path / "state.json"
+    child = _FakeChild(7777, '{"port":18996}\n')
+    if not exited:
+        child.wait = Mock(side_effect=subprocess.TimeoutExpired("phone", 2))
+    resources = {"created_db": created_db, "created_role": True}
+    drop_db, drop_role = Mock(), Mock()
+
+    def fake_popen(*args, **kwargs):
+        rf._write_state_file(state, {"pid": child.pid})
+        return child
+
+    monkeypatch.setattr(rf, "_port_open", Mock(side_effect=[False, port_busy]))
+    monkeypatch.setattr(rf, "_create_disposable_db", Mock(return_value=resources))
+    monkeypatch.setattr(rf, "bootstrap", Mock())
+    monkeypatch.setattr(rf.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(rf, "_loopback_request", Mock(return_value=(500, {})))
+    monkeypatch.setattr(rf, "_drop_disposable_db", drop_db)
+    monkeypatch.setattr(rf, "_drop_disposable_role", drop_role)
+    with pytest.raises(rf.StartupError, match="健康檢查失敗") as error:
+        rf._start_phone_acceptance(_make_start_args(18996, create_db=True, state_file=state),
+                                   state_file=state, env={**BASE_ENV, "FV1_DEV_ADMIN_PASSWORD": "admin-fixture"})
+    drop_db.assert_not_called()
+    drop_role.assert_not_called()
+    assert rf._read_state_file(state) == {"pid": child.pid}
+    assert reason in str(error.value) and BASE_ENV["FV1_DEV_DB"] in str(error.value)
+    assert child.terminated and child.killed is not exited
+    assert child.stdout.closed and child.stderr.closed
 
 
 def test_phone_acceptance_start_create_db_healthcheck_failure_terminates_child_and_drops_created_db(
     tmp_path: Path, monkeypatch
 ):
-    import json
     from scripts import run_full_v1 as rf
 
     state_file = tmp_path / "state.json"

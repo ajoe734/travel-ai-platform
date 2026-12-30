@@ -361,20 +361,18 @@ def _wait_for_exit(pid: int, timeout: float = 10.0, *, is_same_process=None) -> 
     return False
 
 
-def _terminate_child_process(proc) -> None:
-    if proc is None:
-        return
+def _terminate_child_process(proc) -> bool:
     try:
-        if proc.poll() is None:
-            proc.terminate()
+        if proc.poll() is not None:
+            return True
+        for stop, timeout in ((proc.terminate, 5), (proc.kill, 2)):
+            stop()
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=timeout)
+                return True
             except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
+                continue
+        return False
     finally:
         for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
             if stream is not None:
@@ -385,7 +383,35 @@ def _terminate_child_process(proc) -> None:
 
 
 def _cleanup_failed_start(cfg: dict, proc, created_resources: dict) -> str | None:
-    _terminate_child_process(proc)
+    db_name = cfg["app"]["dbname"]
+    if proc is not None:
+        if not _terminate_child_process(proc):
+            return f"程序 {proc.pid} 尚未退出，保留隔離狀態與 {db_name} 供查核"
+        if _port_open(cfg["port"]):
+            return f"埠 {cfg['port']} 尚未釋放，保留隔離狀態與 {db_name} 供查核"
+
+    # 啟動失敗只回復本次建立的資源，與已啟動後的 stop --drop-db 分開。
+    if created_resources.get("created_db"):
+        try:
+            _drop_disposable_db(
+                cfg["admin"],
+                db_name,
+                drop_role=bool(created_resources.get("created_role")),
+            )
+        except Exception as cleanup_exc:
+            role_note = f" 與對應角色 {cfg['app']['user']}" if created_resources.get("created_role") else ""
+            return (
+                f"新建資料庫 {db_name} 自動清理失敗 ({type(cleanup_exc).__name__})，"
+                f"請手動刪除資料庫 {db_name}{role_note}"
+            )
+    elif created_resources.get("created_role"):
+        try:
+            _drop_disposable_role(cfg["admin"], cfg["app"]["user"])
+        except Exception as cleanup_exc:
+            return (
+                f"新建角色 {cfg['app']['user']} 自動清理失敗 ({type(cleanup_exc).__name__})，"
+                f"請手動刪除角色 {cfg['app']['user']}"
+            )
     state_file: Path = cfg["state_file"]
     if proc is not None and state_file.is_file():
         try:
@@ -394,29 +420,6 @@ def _cleanup_failed_start(cfg: dict, proc, created_resources: dict) -> str | Non
                 state_file.unlink()
         except (OSError, json.JSONDecodeError):
             pass
-    db_name = cfg["app"]["dbname"]
-    if created_resources.get("created_db"):
-        try:
-            _drop_disposable_db(
-                cfg["admin"],
-                db_name,
-                drop_role=bool(created_resources.get("created_role")),
-            )
-            return None
-        except Exception as cleanup_exc:
-            return (
-                f"新建資料庫 {db_name} 自動清理失敗 ({type(cleanup_exc).__name__})，"
-                f"請手動刪除資料庫 {db_name} 與對應角色 {cfg['app']['user']}"
-            )
-    if created_resources.get("created_role"):
-        try:
-            _drop_disposable_role(cfg["admin"], cfg["app"]["user"])
-            return None
-        except Exception as cleanup_exc:
-            return (
-                f"新建角色 {cfg['app']['user']} 自動清理失敗 ({type(cleanup_exc).__name__})，"
-                f"請手動刪除角色 {cfg['app']['user']}"
-            )
     return None
 
 
@@ -503,14 +506,8 @@ def _serve_phone_acceptance(
                 os.dup2(devnull_fd, 2)
             finally:
                 os.close(devnull_fd)
-        try:
-            server.serve_forever()
-        finally:
-            try:
-                if state_file.is_file():
-                    state_file.unlink()
-            except OSError:
-                pass
+        # 服務迴圈結束時程序仍在執行。由 stop 或啟動失敗復原確認退出後再移除狀態。
+        server.serve_forever()
     return 0
 
 
