@@ -1,6 +1,6 @@
 import {
   canHandleComplaint, canMarkNotification, canReopen, check, complaintAction, currentQuote,
-  groups, object, scheduleCommands, text, travelerMessageAction, validate,
+  groups, object, scheduleCommands, storeChange, storeChangeAllowed, text, travelerMessageAction, validate,
 } from './forms.mjs';
 
 const copy = structuredClone;
@@ -505,7 +505,9 @@ export class Interaction {
       this.#session.context.capabilities.includes('workbench:write');
     check(token === this.#serial && data && pending?.unknown &&
       this.#pending.get(this.resourceKey()) === pending &&
-      (pending.action === 'transfer' || (canRetry && (takeover || notification || traveler || complaint))), 'STALE_FORM');
+      (pending.action === 'transfer' || (canRetry && (takeover || notification || traveler || complaint ||
+        (storeChange(route.group, pending.action) &&
+          storeChangeAllowed(route.group, data, pending.action, pending.body))))), 'STALE_FORM');
     const { api, context } = this.#session;
     const { action, key, body } = pending;
     const resource = this.resourceKey();
@@ -637,6 +639,15 @@ export class Interaction {
           }
           this.#state.canRetry = view.actions.includes(pending.action) && canMarkNotification(view.data, pending.action, pending.body);
         }
+        if (storeChange(route.group, pending.action)) {
+          if ((route.group === 'rules' && ['preview', 'save'].includes(pending.action)) ||
+              !storeChangeAllowed(route.group, view.data, pending.action, pending.body)) {
+            this.#pending.delete(resource);
+            this.#state.previousChange = true;
+            return;
+          }
+          this.#state.canRetry = view.actions.includes(pending.action);
+        }
         // 補件已齊或同一工作已有決定時，下一步是由商家主動核對，不能重送原補件或建立第二份決定。
         if (route.group === 'work' && view.data?.work_type === 'SERVICE_REVISION' &&
             view.actions.includes('request-decision') && (pending.action === 'input' ||
@@ -724,6 +735,9 @@ export class Interaction {
       travelerMessageAction(action) ? Boolean(data?.contact?.available_actions?.includes(action)) :
         version === body.expected_epoch, 'STALE_FORM');
     if (route.group === 'notifications') check(canMarkNotification(data, action, body), 'STALE_FORM');
+    if (storeChange(route.group, action)) {
+      check(storeChangeAllowed(route.group, data, action, body), 'STALE_FORM');
+    }
     if (action === 'schedule') {
       const task = data.publication_tasks?.find(t => t.task_id === body.task_id);
       check(scheduleCommands(task).includes(body.command) && task.schedule.control === body.expected_control &&
@@ -792,7 +806,17 @@ export class Interaction {
       // 宣告處的說明），下一次送出同樣內容是全新的意圖。
       this.#lastAttempt.delete(attemptKey);
       if (current !== this.#serial) return;
-      if (action === 'request-decision') {
+      if (route.group === 'rules' && action === 'preview') {
+        const row = receipt.row;
+        const shown = data.rules.find(item => item.rule === body.rule);
+        check(row?.status === 'PENDING' && row.actions.includes('preview') &&
+          JSON.stringify(row) === JSON.stringify(shown) && Date.parse(row.conditions.expires_at) > Date.now(),
+        'STALE_RULE');
+        this.#approval = { nonce: receipt.nonce, rule: row.rule, version: row.version,
+          revision: row.revision, payload_hash: row.payload_hash };
+        this.#state = { route, data: { ...data, preview: row.rule,
+          overlapping_rules: receipt.overlapping_rules ?? [] }, phase: 'READY', actions: ['save'] };
+      } else if (action === 'request-decision') {
         const { decision: d, work, approval_nonce_id: nonce } = receipt;
         const sameWork = ref => ref?.id === route.id && ref.tenant_id === context.tenant_id;
         const ref = work?.waiting_decision?.decision_ref;

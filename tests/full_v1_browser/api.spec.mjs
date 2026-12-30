@@ -93,6 +93,15 @@ const test = base.extend({
     for (const host of hosts) {
       // 每個案例結束時的資料庫紀錄留在結果檔，摘要由工作流程列出。
       const { fingerprint, ...facts } = await host.facts();
+      if (facts.merchant_controls) {
+        testInfo.annotations.push({ type: 'database', description: `成員 ${facts.members.length}、` +
+          `發布 ${JSON.stringify(facts.channel_access)}、核准 ${facts.approvals.length}、` +
+          `規則控制 ${facts.rule_controls.length}、通知同意事件 ${facts.notification_events.length}` });
+        await testInfo.attach('merchant-controls.json', { body: JSON.stringify(facts, null, 1), contentType: 'application/json' });
+        const log = await host.close();
+        if (log.trim()) await testInfo.attach('api_server.log', { body: log, contentType: 'text/plain' });
+        continue;
+      }
       if (facts.decisions) {
         testInfo.annotations.push({ type: 'database', description: `決定 ${facts.decisions.map(d => d.slice(1).join(' ')).join('、')}，` +
           `批准 ${facts.approvals.length}、訂位任務 ${facts.tasks}、退款 ${facts.refunds.join('、') || '零筆'}` });
@@ -643,7 +652,7 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   expect(host.address).toBe('127.0.0.1');
   expect(await host.send('database')).toEqual({ login: 'eng02_test_app_user', role: 'app_role', member: true,
     privileged: false, version: 16 });
-  for (const name of ['application.mjs', 'forms.mjs', 'interaction.mjs', 'thread-workbench.html', 'thread-workbench.mjs']) {
+  for (const name of ['application.mjs', 'forms.mjs', 'interaction.mjs', 'merchant.mjs', 'thread-workbench.html', 'thread-workbench.mjs']) {
     const served = await page.evaluate(async path => (await fetch(path)).text(), `/${name}`);
     const sha256 = data => createHash('sha256').update(data).digest('hex');
     expect(sha256(served), name).toBe(sha256(clientFile(name)));
@@ -973,7 +982,223 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
   await test.step('旅客本人與店長核對同一張訂單', async () => {
     await travelerBooking({ open, signIn }, false);
   });
+  await test.step('商家工作台設定、渠道連線與持續授權規則', async () => {
+    await merchantControls({ open, signIn }, false);
+  });
 });
+
+// 商家三組（settings、connection、rules）由預設工作台走正式 WSGI 與隔離 PostgreSQL。
+async function merchantControls({ open, signIn }, touch) {
+  const host = await open({ kind: 'merchant' });
+  const press = async (user, id) => {
+    if (touch) return tap(user.page, id);
+    await user.page.locator(`#${id}`).press('Enter');
+  };
+  const input = async (page, id, value) => {
+    if (touch) return type(page, id, value);
+    await page.fill(`#${id}`, value);
+  };
+  const check = async (page, id) => {
+    if (touch) await page.tap(`#${id}`);
+    else await page.locator(`#${id}`).press('Space');
+    await expect(page.locator(`#${id}`)).toBeChecked();
+  };
+  const assertNarrow = async page => {
+    if (touch) expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  };
+  const latestJson = async (sent, method, path) => {
+    const entry = sent.filter(c => c.method === method && c.path === path && c.status === 200).at(-1);
+    expect(entry, `${method} ${path} 應有 200 回應`).toBeTruthy();
+    return entry.response.json();
+  };
+  const latestSnapshot = async sent => {
+    const entry = sent.filter(c => c.path === '/v1/context' && c.status === 200).at(-1);
+    expect(entry, '/v1/context 應有 200 回應').toBeTruthy();
+    return (await entry.response.json()).store_snapshot;
+  };
+  const apiCall = (page, method, path, snapshot, body, key) => page.evaluate(
+    async ([m, url, snap, payload, idempotency]) => {
+      const headers = { 'X-Store-Snapshot': snap };
+      if (m === 'POST') {
+        headers['Content-Type'] = 'application/json';
+        headers['Idempotency-Key'] = idempotency;
+      }
+      const res = await fetch(url, { method: m, headers, ...(m === 'POST' ? { body: JSON.stringify(payload) } : {}) });
+      return { status: res.status, json: await res.json() };
+    },
+    [method, path, snapshot, body, key],
+  );
+
+  // 1) 無權成員（VIEWER）：不顯示三組入口，直呼三組 GET 皆回 403。
+  const viewer = await signIn(host, 'viewer');
+  if (touch) await watchTouch(viewer.page);
+  await input(viewer.page, 'login-owner', 'viewer');
+  await press(viewer, 'login-btn');
+  await expect(viewer.page.locator('#home-heading')).toHaveText('工作台');
+  await expect(viewer.page.locator('#open-settings-btn, #open-connection-btn, #open-rules-btn')).toHaveCount(0);
+  const viewerSnap = await latestSnapshot(viewer.sent);
+  for (const path of ['/v1/settings', '/v1/connection', '/v1/rules']) {
+    expect((await apiCall(viewer.page, 'GET', path, viewerSnap)).status, path).toBe(403);
+  }
+
+  // 2) 唯讀管理者（MANAGER，無 workbench:write）：可檢視但零寫入按鈕，直呼 POST 皆回 403。
+  const reader = await signIn(host, 'reader');
+  if (touch) await watchTouch(reader.page);
+  await input(reader.page, 'login-owner', 'reader');
+  await press(reader, 'login-btn');
+  await expect(reader.page.locator('#open-settings-btn')).toBeVisible();
+  await expect(reader.page.locator('#open-connection-btn')).toBeVisible();
+  await expect(reader.page.locator('#open-rules-btn')).toBeVisible();
+  for (const group of ['settings', 'connection', 'rules']) {
+    await press(reader, `open-${group}-btn`);
+    await expect(reader.page.locator('#store-heading')).toBeVisible();
+    await expect(reader.page.locator(
+      `#permissions-${host.operator}, #recover-btn, [data-act="export"], [data-act="notifications"], #pause-${host.account}, #renew-${host.account}, #preview-${host.rule}`,
+    )).toHaveCount(0);
+    await press(reader, 'back-btn');
+    await expect(reader.page.locator('#home-heading')).toHaveText('工作台');
+  }
+  const readerSnap = await latestSnapshot(reader.sent);
+  for (const [path, body] of [
+    ['/v1/settings/permissions', { member: host.operator, change: 'VIEWER', expected_version: 'v0' }],
+    ['/v1/connection/pause', { account_id: host.account, operation: 'publication.update', expected_version: 'v0' }],
+    ['/v1/rules/preview', { rule: host.rule, expected_version: 'v0' }],
+  ]) {
+    expect((await apiCall(reader.page, 'POST', path, readerSnap, body, randomUUID())).status, path).toBe(403);
+  }
+
+  // 3) 完整權限店長：settings、connection、rules 讀寫重讀與 A→B→A 切店。
+  const merchant = await signIn(host, 'merchant');
+  const { page, sent } = merchant;
+  if (touch) await watchTouch(page);
+  await input(page, 'login-owner', 'staff');
+  await press(merchant, 'login-btn');
+  await expect(page.locator('#home-heading')).toHaveText('工作台');
+  await assertNarrow(page);
+  const snap1 = await latestSnapshot(sent);
+
+  // -- settings：降權交接、來源參照匯出、本人 LINE 行銷通知撤回與重新同意 --
+  await press(merchant, 'open-settings-btn');
+  await expect(page.locator('#store-heading')).toHaveText('成員與交接');
+  await assertNarrow(page);
+  await expect(app(page)).toContainText('用量與費用');
+  await expect(app(page)).not.toContainText('private:proof');
+  await expect(app(page)).not.toContainText('fixture:terms');
+  const settingsBefore = await latestJson(sent, 'GET', '/v1/settings');
+  const sourceVer = settingsBefore.sources[0].version;
+  await page.selectOption(`#member-role-${host.operator}`, 'VIEWER');
+  await press(merchant, `permissions-${host.operator}`);
+  await expect(app(page)).toContainText('已套用變更，已交接 1 件工作');
+  await expect(app(page)).toContainText(host.work);
+  await press(merchant, `export-${sourceVer}`);
+  await expect(app(page)).toContainText('已取得來源參照　fixture:terms');
+  for (const [expectedLabel, expectedText] of [
+    ['WITHDRAWN', '已核對LINE · 行銷訊息，目前已撤回'],
+    ['GRANTED', '已核對LINE · 行銷訊息，目前已同意'],
+  ]) {
+    const current = await latestJson(sent, 'GET', '/v1/settings');
+    const marketing = current.notification_preferences.find(p => p.channel === 'LINE' && p.purpose === 'MARKETING');
+    expect(marketing.change).toBe(expectedLabel);
+    await check(page, `notice-${marketing.version}`);
+    await press(merchant, `notifications-${marketing.version}`);
+    await expect(app(page)).toContainText(expectedText);
+  }
+  await press(merchant, 'back-btn');
+  await expect(page.locator('#home-heading')).toHaveText('工作台');
+
+  // -- connection：暫停、改綁阻擋 409、補齊綁定證據後恢復 --
+  await press(merchant, 'open-connection-btn');
+  await expect(page.locator('#store-heading')).toHaveText('渠道連線');
+  await assertNarrow(page);
+  await expect(app(page)).toContainText('publication.update');
+  await expect(app(page)).toContainText('publication.read');
+  await expect(app(page)).toContainText('已允許後續發布');
+  await press(merchant, `pause-${host.account}`);
+  await expect(app(page)).toContainText('後續發布已暫停');
+  await expect(page.locator(`#renew-${host.account}`)).toBeVisible();
+  await host.send('rebind_connection');
+  await press(merchant, 'recheck-btn');
+  await expect(app(page)).toContainText('需要處理　未核實');
+  await expect(page.locator(`#renew-${host.account}`)).toHaveCount(0);
+  await expect(app(page)).not.toContainText('provider-b');
+  await expect(app(page)).not.toContainText('doc-b');
+  const blockedConn = await latestJson(sent, 'GET', '/v1/connection');
+  const blockedVer = blockedConn.accounts.find(a => a.account_id === host.account).version;
+  expect((await apiCall(page, 'POST', '/v1/connection/renew', snap1,
+    { account_id: host.account, operation: 'publication.update', expected_version: blockedVer }, randomUUID())).status).toBe(409);
+  await host.send('restore_connection_binding');
+  await press(merchant, 'recheck-btn');
+  await expect(page.locator(`#renew-${host.account}`)).toBeVisible();
+  await press(merchant, `renew-${host.account}`);
+  await expect(app(page)).toContainText('已允許後續發布');
+  await expect(app(page)).toContainText('已記錄第 3 版發布設定');
+  await press(merchant, 'back-btn');
+  await expect(page.locator('#home-heading')).toHaveText('工作台');
+
+  // -- rules：預覽、勾選核准、暫停、恢復、撤回 --
+  await press(merchant, 'open-rules-btn');
+  await expect(page.locator('#store-heading')).toHaveText('持續授權規則');
+  await assertNarrow(page);
+  await expect(app(page)).toContainText('availability.read');
+  await expect(app(page)).toContainText('待核准');
+  await press(merchant, `preview-${host.rule}`);
+  await expect(page.locator('#rule-confirmed')).toBeVisible();
+  await expect(page.locator(`#save-${host.rule}`)).toBeVisible();
+  await expect(app(page)).not.toContainText('root_business_key');
+  await expect(app(page)).not.toContainText('nonce');
+  await check(page, 'rule-confirmed');
+  await press(merchant, `save-${host.rule}`);
+  await expect(app(page)).toContainText('已記錄核准');
+  await expect(app(page)).toContainText('授權中');
+  await expect(app(page)).toContainText('剩餘 2');
+  await press(merchant, `pause-${host.rule}`);
+  await expect(app(page)).toContainText('已暫停');
+  await expect(page.locator(`#resume-${host.rule}`)).toBeVisible();
+  await press(merchant, `resume-${host.rule}`);
+  await expect(app(page)).toContainText('授權中');
+  await expect(page.locator(`#withdraw-${host.rule}`)).toBeVisible();
+  await press(merchant, `withdraw-${host.rule}`);
+  await expect(app(page)).toContainText('已撤回');
+  await expect(page.locator(
+    `#pause-${host.rule}, #resume-${host.rule}, #withdraw-${host.rule}, #preview-${host.rule}, #save-${host.rule}`,
+  )).toHaveCount(0);
+  await press(merchant, 'back-btn');
+  await expect(page.locator('#home-heading')).toHaveText('工作台');
+
+  // -- A→B→A 切店：B 店查無 A 店規則且攜帶新快照，切回 A 店產生第三個快照 --
+  await page.selectOption('#store-choice', { label: '南店' });
+  await press(merchant, 'switch-store-btn');
+  await expect(app(page)).toContainText('南店');
+  const snapB = await latestSnapshot(sent);
+  expect(snapB).not.toBe(snap1);
+  await press(merchant, 'open-rules-btn');
+  await expect(app(page)).toContainText('目前沒有可查看的持續授權規則');
+  const southRulesReq = sent.filter(c => c.method === 'GET' && c.path === '/v1/rules').at(-1);
+  expect(southRulesReq.request.headers()['x-store-snapshot']).toBe(snapB);
+  await press(merchant, 'back-btn');
+  await page.selectOption('#store-choice', { label: '北店' });
+  await press(merchant, 'switch-store-btn');
+  await expect(app(page)).toContainText('北店');
+  const snapA2 = await latestSnapshot(sent);
+  expect(snapA2).not.toBe(snap1);
+  expect(snapA2).not.toBe(snapB);
+
+  // -- 核對真實 PG 資料表並登出清理 --
+  const facts = await host.facts();
+  expect(facts.merchant_controls).toBe(true);
+  expect(facts.transport_calls).toBe(0);
+  expect(facts.members.find(([id]) => id === host.operator)).toEqual([host.operator, 'VIEWER', false]);
+  expect(facts.ownership).toEqual([['EXECUTION', host.staff], ['REPLY', host.staff]]);
+  expect(facts.channel_access).toEqual([[true, null, 3]]);
+  expect(facts.notification_events).toEqual([
+    ['MARKETING', 1, 'GRANTED'], ['MARKETING', 2, 'WITHDRAWN'], ['MARKETING', 3, 'GRANTED'], ['SERVICE', 1, 'GRANTED'],
+  ]);
+  expect(facts.approvals).toHaveLength(1);
+  expect(facts.rule_controls).toEqual([[1, 'PAUSE'], [2, 'RESUME']]);
+  expect(facts.rule_decisions).toEqual([[host.rule, 'APPROVED', true]]);
+  await press(merchant, 'logout-btn');
+  await cleared(page, host, ['fixture:terms', 'provider-a', 'provider-b', 'doc-a', 'doc-b']);
+}
 
 test('CUT-REPLY 回覆或決定提交後中斷，只查核原操作', async ({ open, signIn }) => {
   const host = await open();
@@ -2244,6 +2469,9 @@ test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決
   });
   await test.step('旅客本人與店長核對同一張訂單', async () => {
     await travelerBooking({ open, signIn }, true);
+  });
+  await test.step('商家工作台設定、渠道連線與持續授權規則', async () => {
+    await merchantControls({ open, signIn }, true);
   });
 });
 

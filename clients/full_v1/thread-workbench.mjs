@@ -19,12 +19,13 @@
 // services.conversations.work_takeover_evidence.read_work_takeover_evidence。
 // 前兩項由本頁查核，Work 由 Interaction.checkWorkLease() 查核。唯讀查核不另建待查鍵，
 // 核實原事件後以 Interaction.forget() 解除該鍵。
-import { application, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
+import { application, availableView, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
 import {
   TRAVELER_MESSAGE_ACTIONS,
-  canMarkNotification, canReopen, complaintAction, currentQuote, identifier,
-  reportReference, scheduleCommands, text, travelerMessageAction, validate,
+  activeMember, canMarkNotification, canReopen, complaintAction, currentQuote, identifier,
+  reportReference, scheduleCommands, storeChangeAllowed, text, travelerMessageAction, validate,
 } from './forms.mjs';
+import { MEMBER_ROLE, STORE_CONFIRM as MERCHANT_CONFIRM, renderMembers, renderConnections, renderRules } from './merchant.mjs';
 import { Interaction, isWorkLease } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1352,6 +1353,30 @@ function renderTraveler(state, payment, verifyNotice) {
     ${footer}`;
 }
 
+const STORE_VIEWS = { settings: '成員與交接', connection: '渠道連線', rules: '持續授權規則' };
+function renderStore(state, receipt) {
+  const { pending, route } = state;
+  const body = { settings: renderMembers, connection: renderConnections, rules: renderRules }[route.group];
+  const assigned = receipt?.reassigned_work_ids;
+  const mismatch = receipt?.permissionChanged;
+  return `<h2 id="store-heading" tabindex="-1">${STORE_VIEWS[route.group]}</h2>
+    <p class="muted">店家 ${esc(state.context.tenant_id)}</p>
+    ${assigned ? `<p role="${mismatch ? 'alert' : 'status'}">${mismatch ?
+      '收到交接紀錄，但目前成員權限與這次變更不符。請核對下方名冊。' : '已套用變更，'}已交接 ${assigned.length} 件工作。 ${assigned.map(esc).join('、')}</p>` : ''}
+    ${route.group === 'connection' && receipt?.revision ? `<p role="status">已記錄第 ${receipt.revision} 版發布設定，請核對下方最新狀態。</p>` : ''}
+    ${state.previousChange ? '<p role="alert">設定或權限已變更，無法從最新狀態判定上次操作是否生效。請核對目前資料。</p>' : ''}
+    ${pending ? `<p class="notice" role="alert">上次操作結果未知。已重新查核原設定，請先核對下方內容。</p>
+      ${state.canRetry ? `<p>${route.group === 'rules' && pending.action === 'pause' ? '暫停此規則' : MERCHANT_CONFIRM[pending.action]}
+        ${esc(pending.body.member ?? pending.body.account_id ?? pending.body.rule ?? pending.body.range)}
+        ${MEMBER_ROLE[pending.body.change] ?? ''}</p>
+        <button data-act="resend-store" id="resend-store-btn">以原識別碼重試同一變更</button>` : ''}` : ''}
+    <p id="store-error" tabindex="-1" role="alert"></p>
+    ${body(state, { esc, deadline, amountOf, workStatus, notifications: NOTIFICATION_STATUS, refunds: REFUND_STATUS }, receipt)}
+    <button data-act="recheck" id="recheck-btn">重新查核</button>
+    <button data-act="back" id="back-btn">返回工作台</button>
+    <button data-act="logout" id="logout-btn">登出</button>`;
+}
+
 function renderStoreSwitch(context) {
   if (!context.actor_id) return '';
   const choices = context.store_choices;
@@ -1369,6 +1394,7 @@ function renderStoreSwitch(context) {
 
 function renderHome(state) {
   const canRead = state.context?.subject_kind === 'MERCHANT_USER' && state.context.capabilities.includes('workbench:read');
+  const views = Object.keys(STORE_VIEWS).filter(group => availableView(state.context, group));
   return `
   <h2 id="home-heading" tabindex="-1">工作台</h2>
   <p class="muted">店家 ${esc(state.context?.store_label ?? state.context?.tenant_id)}
@@ -1386,6 +1412,8 @@ function renderHome(state) {
     <button data-act="open-decisions" id="open-decisions-btn">查看必要處理事項</button>
   </section>
   ${state.route.group === 'home' && state.data?.items ? renderWorks(state) : '<button data-act="open-works" id="open-works-btn">查看工作清單</button>'}
+  ${views.length ? `<section class="card"><h3>據點管理</h3>${views.map(group =>
+    `<button data-act="open-store-view" data-item="${group}" id="open-${group}-btn">${STORE_VIEWS[group]}</button>`).join('')}</section>` : ''}
   ${renderStoreSwitch(state.context)}` : '<p>目前身分無法使用商家工作台。</p>'}
   <button data-act="logout" id="logout-btn">登出</button>
   `;
@@ -1403,6 +1431,7 @@ function renderLogin(message) {
 
 function renderError(state) {
   const work = state.route?.group === 'work';
+  const store = Object.hasOwn(STORE_VIEWS, state.route?.group);
   const traveler = state.context?.subject_kind === 'TRAVELER';
   const detail = state.error?.detail || (work && state.error?.code === 'VERSION_CONFLICT' ?
     '工作或排程已更新，請重新查核目前狀態。' : '');
@@ -1411,21 +1440,24 @@ function renderError(state) {
   <p class="notice" role="alert">${traveler ? (['STALE_QUOTE', 'VERSION_CONFLICT'].includes(state.error?.code) ?
     state.route?.group === 'travelerWork' ? '對話已更新，請重新查核接手進度。' :
     '報價或訂單已更新，請返回原行程重新核對。' : '目前無法讀取這筆行程，請核對工作編號與可用權限。') :
+    store ? (state.error?.code === 'VERSION_CONFLICT' ? '據點資料已變更，請重新查核目前設定。' :
+      '目前無法使用此據點功能，請返回工作台或重新查核。') :
     state.route?.group === 'link' ? '此工作連結無法使用，請返回原畫面重新查核。' :
     state.route?.group === 'notifications' ? (state.error?.code === 'VERSION_CONFLICT' ?
       '通知內容已變更，請重新查核再註記。' : '通知讀取失敗，請重新查核。') :
     ['NETWORK', 'TIMEOUT'].includes(state.error?.code) ? '目前無法連線，請檢查網路後重試。' :
     esc(state.error?.code) + '：' + esc(detail)}</p>
-  <button data-act="recheck" id="recheck-btn">${work || traveler ? '重新查核' : '重試'}</button>
+  <button data-act="recheck" id="recheck-btn">${work || traveler || store ? '重新查核' : '重試'}</button>
   <button data-act="back" id="back-btn">返回</button>
   <button data-act="logout" id="logout-btn">登出</button>
   `;
 }
 
+const STORE_WRITES = Object.keys(MERCHANT_CONFIRM);
 const WORK_WRITES = ['propose', 'follow-up', 'resolve', 'input', 'request-decision', 'submit', 'stop', 'schedule'];
 const TRAVELER_WRITES = ['accept', 'payment-handoff', 'payment-return', 'human', 'reopen', ...TRAVELER_MESSAGE_ACTIONS];
-const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', ...WORK_WRITES, ...TRAVELER_WRITES, ...Object.keys(NOTICE_WRITES)];
-const HEADINGS = ['home-heading', 'decisions-heading', 'decision-heading', 'proposal-heading', 'works-heading', 'work-heading',
+const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', ...STORE_WRITES, ...WORK_WRITES, ...TRAVELER_WRITES, ...Object.keys(NOTICE_WRITES)];
+const HEADINGS = ['home-heading', 'store-heading', 'decisions-heading', 'decision-heading', 'proposal-heading', 'works-heading', 'work-heading',
   'traveler-heading', 'notifications-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
 const THREAD_INPUTS = ['take-over-reason', 'return-summary', 'return-unresolved', 'reply-causation', 'reply-text', 'transfer-session'];
 const THREAD_SUBVIEWS = { threadCitations: renderCitations, threadReceipts: renderReceipts, threadAudio: renderAudio };
@@ -1470,6 +1502,7 @@ export function mount(doc, fetchSession) {
   let decisionNotice;
   let leaseConflictToken;
   let paymentReceipt;
+  let storeReceipt;
   let travelerDownload;
   let verifyNotice;
 
@@ -1605,6 +1638,7 @@ export function mount(doc, fetchSession) {
     clearContent();
     const state = ui.state;
     if (paymentReceipt?.token !== state.token) paymentReceipt = undefined;
+    if (storeReceipt?.token !== state.token) storeReceipt = undefined;
     const threadId = state.route?.id;
     // 身分真正終止時（登出、撤權、逾時重新登入）清掉所有按身分隔離的畫面記憶，不留殘跡給
     // 下一個登入或不同租戶的畫面。
@@ -1612,6 +1646,7 @@ export function mount(doc, fetchSession) {
       returnTrigger = undefined;
       transferReceipts.clear(); transferCheck = undefined; decisionNotice = undefined;
       paymentReceipt = undefined;
+      storeReceipt = undefined;
       leases.clear();
     } else if (state.context && !state.context.capabilities.includes('workbench:write')) {
       // 切回時可能只剩讀權。保留查核原事件的識別，不能在日後恢復寫權時自動送出舊摘要。
@@ -1656,6 +1691,18 @@ export function mount(doc, fetchSession) {
     }
     else if (['works', 'search'].includes(state.route?.group)) root.innerHTML = renderWorks(state);
     else if (state.route?.group === 'notifications') root.innerHTML = renderNotifications(state);
+    else if (Object.hasOwn(STORE_VIEWS, state.route?.group)) {
+      root.innerHTML = renderStore(state, storeReceipt);
+      for (const row of state.data?.members ?? []) {
+        const role = field('member-role-' + row.member);
+        if (role) role.value = '';
+      }
+      for (const row of state.data?.notification_preferences ?? []) {
+        const box = field('notice-' + row.version);
+        if (box) box.checked = false;
+      }
+      if (field('rule-confirmed')) field('rule-confirmed').checked = false;
+    }
     else if (state.route?.group === 'work') root.innerHTML = renderWork(state, leaseNotice);
     else if (state.route?.group === 'decisions') root.innerHTML = renderDecisions(state);
     else if (state.route?.group === 'decision') {
@@ -2291,6 +2338,92 @@ export function mount(doc, fetchSession) {
     }
   }
 
+  async function refreshStore(receipt, { preference, permission } = {}) {
+    const { route, token } = ui.state;
+    if (!receipt) return ui.refresh();
+    await ui.refresh();
+    const current = ui.state;
+    if (current.token !== token + 1 || current.route?.group !== route.group) return;
+    if (current.data) {
+      if (preference && !current.data.notification_preferences.some(row =>
+        row.version === receipt.version && row.revision === preference.revision + 1 &&
+        row.revision === receipt.revision && row.channel === preference.channel &&
+        row.purpose === preference.purpose && row.state === preference.change)) {
+        storeReceipt = { token: current.token, preferenceChanged: true };
+        return;
+      }
+      storeReceipt = { ...receipt, token: current.token };
+      if (permission) {
+        const row = current.data.members.find(member => member.member === permission.member);
+        storeReceipt.permissionChanged = current.data.version === permission.expected_version || !row ||
+          (permission.change === 'REVOKE' ? row.active : !activeMember(row) || row.role !== permission.change);
+      }
+    }
+  }
+
+  async function submitStore(action, item) {
+    const { route, data, token, canRetry } = ui.state;
+    const generation = sessionGeneration;
+    const resource = ui.resourceKey();
+    if (!data || !Object.hasOwn(STORE_VIEWS, route?.group)) return;
+    const retry = action === 'resend-store';
+    if (retry && !canRetry) return;
+    let body;
+    if (!retry) {
+      if (route.group === 'rules') {
+        const row = data.rules.find(rule => rule.rule === item);
+        if (!row) return;
+        if (action === 'save' && !field('rule-confirmed')?.checked) {
+          field('store-error').textContent = '請核對本版本的授權範圍並勾選確認。';
+          return field('store-error').focus();
+        }
+        body = { rule: item, expected_version: row.version };
+      } else if (route.group === 'settings' && action === 'notifications') {
+        const row = data.notification_preferences.find(p => p.version === item);
+        if (!row?.change) return;
+        if (!field('notice-' + item)?.checked) {
+          field('store-error').textContent = '請核對本人的渠道、通知用途與期限，並勾選確認。';
+          return field('store-error').focus();
+        }
+        body = { expected_version: row.version, change: row.change };
+      } else if (route.group === 'settings' && action === 'export') {
+        const source = data.sources.find(row => row.version === item);
+        if (!source) return;
+        body = { range: source.source_id, purpose: source.purpose, expected_version: source.version };
+      } else if (route.group === 'settings') {
+        body = { expected_version: data.version };
+        if (action === 'permissions') {
+          body.member = item;
+          body.change = field('member-role-' + item)?.value;
+          if (!body.change) {
+            field('store-error').textContent = '請先選擇要變更的角色或撤回權限。';
+            return field('store-error').focus();
+          }
+        }
+      } else {
+        const account = data.accounts.find(row => row.account_id === item);
+        if (!account) return;
+        body = { account_id: item, operation: 'publication.update', expected_version: account.version };
+      }
+      if (!storeChangeAllowed(route.group, data, action, body)) {
+        field('store-error').textContent = '目前條件或期限已不適用，請重新查核。';
+        return field('store-error').focus();
+      }
+    }
+    const sent = retry ? ui.state.pending : { action, body };
+    const preference = sent.action === 'notifications' &&
+      data.notification_preferences.find(row => row.version === sent.body.expected_version);
+    return guarded(async () => {
+      if (retry) await ui.resend(token);
+      else await ui.submit(token, action, body);
+      const result = ui.state;
+      if (generation !== sessionGeneration || ui.resourceKey() !== resource) return;
+      if (result.phase === 'CHECK_ORIGINAL') return ui.refresh();
+      if (result.phase !== 'RECEIVED') return;
+      return refreshStore(result.receipt, { preference, permission: sent.action === 'permissions' && sent.body });
+    });
+  }
+
   async function handle(act, item) {
     if (act === 'event-text' || act === 'event-audio') return viewContent(act.slice(6), item);
     if (act === 'traveler-event-text') return viewTravelerContent(item);
@@ -2299,6 +2432,7 @@ export function mount(doc, fetchSession) {
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
     if (ui.state.phase === 'SUBMITTING' && (WORK_WRITES.includes(ui.state.pending?.action) ||
         TRAVELER_WRITES.includes(ui.state.pending?.action) ||
+        STORE_WRITES.includes(ui.state.pending?.action) ||
         ui.state.pending?.action === 'verify' ||
         Object.hasOwn(NOTICE_WRITES, ui.state.pending?.action)) && act !== 'logout') return;
     clearContent();
@@ -2307,6 +2441,15 @@ export function mount(doc, fetchSession) {
       verifyNotice = undefined;
       return guarded(() => act === 'login' ? ui.connect(api, field('login-owner').value) : ui.logout());
     }
+    if (act === 'open-store-view') {
+      const { route, context } = ui.state;
+      if (!['workspace', 'home'].includes(route?.group) || route.draftId ||
+          !Object.hasOwn(STORE_VIEWS, item) || !availableView(context, item)) return;
+      return guarded(() => ui.open({ group: item },
+        { entry: 'store-heading', trigger: 'open-' + item + '-btn', fallback: 'home-heading' }));
+    }
+    if (Object.hasOwn(STORE_VIEWS, ui.state.route?.group) &&
+        (STORE_WRITES.includes(act) || act === 'resend-store')) return submitStore(act, item);
     if (act === 'verify-traveler') {
       const { route, context, token, actions } = ui.state;
       if (route?.group !== 'workspace' || context?.subject_kind !== 'TRAVELER' ||
@@ -2490,7 +2633,8 @@ export function mount(doc, fetchSession) {
       return guarded(() => ui.open({ group: 'link', id: route.id, query: { source: 'notification' } },
         { entry: 'work-heading', trigger: `open-notified-work-${item}`, fallback: 'notifications-heading' }));
     }
-    if (act === 'recheck' && ['notifications', 'link', 'home', 'works', 'search'].includes(ui.state.route?.group)) {
+    if (act === 'recheck' && (['notifications', 'link', 'home', 'works', 'search'].includes(ui.state.route?.group) ||
+        Object.hasOwn(STORE_VIEWS, ui.state.route?.group))) {
       return guarded(() => ui.refresh());
     }
     if (act === 'choose' || act === 'submit') return submitDecision(act);

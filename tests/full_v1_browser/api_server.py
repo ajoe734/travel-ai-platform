@@ -951,6 +951,293 @@ class JourneyScenario(Scenario):
                     AND envelope ? 'evidence_links'""", self.ids["thread"]))
 
 
+class MerchantControlsScenario(Scenario):
+    """商家工作台設定、渠道連線與持續授權三組的隔離 PostgreSQL 情境。
+
+    沿用 Scenario.__init__（保留 #630 的鎖釋放順序），不經外部供應商，
+    只有登入與 provider transport 為替身；據點、交易、發布閘與授權紀錄全由 PG 16 承載。
+    """
+
+    def build(self, conn, voice_case, *, media=False, same_case_content=False):
+        from datetime import timedelta
+        from time import monotonic
+        from unittest.mock import Mock
+        from connectors.providers.controlled import ProviderTransport
+        from db.repository import publication_repository
+        from services.application.http import AuthenticatedContext
+        from services.application.store_selection import StoreSelection
+        from services.data_governance import access as governance
+        from services.delivery.policy_events import append_policy_event
+        from services.onboarding.service import Onboarding
+        from services.ops.recovery import OperationPolicy
+        from services.organization.context import StoreSession, change_member
+        from tests.db.full_v1_application.test_merchant_connection import _make_bound_adapter
+        from tests.db.full_v1_application.test_merchant_rules import _SimpleAuthority
+        from tests.full_v1.application.test_merchant_rules import proposal, propose
+
+        manager, north, south, login = inspect.unwrap(organization_stores)(conn, self.admin)
+        self.org, self.staff, self.north, self.south = manager.org, manager.actor, north, south
+        self.operator, self.viewer = uid(), uid()
+        tenant, account = north["store"], north["account"]
+        write_op, read_op = "publication.update", "publication.read"
+        self.transport = Mock(spec=ProviderTransport)
+        self.authority = _SimpleAuthority(tenant, self.staff)
+
+        with manager.command(manager.switch(tenant)) as ctx:
+            change_member(ctx, self.operator, role="OPERATOR", login=login)
+            change_member(ctx, self.viewer, role="VIEWER", login=login)
+            full_v1.take_over(
+                ctx.conn, tenant_id=tenant, case_id=north["case"], work_id=north["work"],
+                owner=dict(actor_kind="EMPLOYEE", actor_id=self.operator),
+            )
+            now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+            governance.consent(
+                ctx, north["version"], "QUOTE", revision=1, evidence_ref="private:proof",
+                allowed_until=now + timedelta(hours=2), retain_until=now + timedelta(days=7),
+                retention_basis="BUSINESS", allow_export=True,
+            )
+            line_contact, line_account = uid(), uid()
+            ctx.conn.execute(
+                "INSERT INTO source_account (tenant_id,id,source_id,channel) VALUES (%s,%s,%s,'LINE')",
+                (tenant, line_account, north["source"]),
+            )
+            until = (now + timedelta(days=7)).isoformat()
+            for kind, purpose in (("ACTIVE", None), ("GRANTED", "SERVICE"), ("GRANTED", "MARKETING")):
+                append_policy_event(
+                    ctx.conn, tenant_id=tenant, subject_id=self.staff, channel_id=line_contact,
+                    connector_account_id=line_account, producer="verified:channel", environment="MOCK",
+                    event_type=kind, purpose=purpose, resource_revision=1, expires_at=until,
+                )
+            t0 = now - timedelta(minutes=5)
+            initial = _make_bound_adapter(tenant, account, "provider-a", "doc-a", t0, transport=self.transport)
+            for op in (write_op, read_op):
+                full_v1.record_capability(
+                    ctx.conn, tenant_id=tenant, descriptor=initial.describe_capability(op),
+                    contract_version=initial.account.contract_version,
+                )
+            publication_repository.set_channel_access(
+                ctx.conn, tenant_id=tenant, channel="OTA", connector_account_id=account,
+                environment="MOCK", publication_enabled=True, reason=None,
+            )
+            # 規則提案綁定獨立案件與工作（AI_AGENT、owner_revision=0），不受 north["case"] 的接手與降權交接影響。
+            rule_case, rule_work, rule_quote, rule_order = uid(), uid(), uid(), uid()
+            case_repository.create_case(
+                ctx.conn, tenant_id=tenant, case_id=rule_case, case_type="BOOKING", demand_revision=1,
+                current_owner=dict(actor_kind="AI_AGENT", actor_id=self.org),
+                next_step={"summary": "持續授權規則案件"},
+            )
+            ctx.conn.execute(
+                """INSERT INTO work (tenant_id,id,case_id,work_type,objective,
+                   completion_contract_version,completion_conditions,principal,status)
+                   VALUES (%s,%s,%s,'BOOKING','持續授權規則工作','v1','{}'::jsonb,'{}'::jsonb,'RUNNING')""",
+                (tenant, rule_work, rule_case),
+            )
+            ctx.conn.execute(
+                """INSERT INTO quote_snapshot (tenant_id,id,case_id,content,content_hash,
+                   total_amount_minor_units,total_currency,total_currency_scale_ref)
+                   VALUES (%s,%s,%s,'{"promise":"規則標的"}'::jsonb,repeat('a',64),'1800','TWD','iso4217-TWD')""",
+                (tenant, rule_quote, rule_case),
+            )
+            ctx.conn.execute(
+                """INSERT INTO order_record (tenant_id,id,case_id,quote_id,status,
+                   total_amount_minor_units,total_currency,total_currency_scale_ref,
+                   supplier_booking_status,payment_status)
+                   VALUES (%s,%s,%s,%s,'CONFIRMED','1800','TWD','iso4217-TWD','CONFIRMED','CAPTURED')""",
+                (tenant, rule_order, rule_case, rule_quote),
+            )
+            rule_payload = proposal(tenant, rule_work, rule_order, account, (now + timedelta(hours=2)).isoformat())
+            created = propose(ctx.conn, self.authority, rule_payload, now)
+            rule_id = created["id"]
+
+        self.t0 = t0
+        self.connectors = {account: initial}
+        self.line_contact = line_contact
+        self.line_account = line_account
+        self.store_conns = []
+
+        # 為每個登入 session 開立獨立連線，避免 Scenario.__init__ 結束後 build() 的 conn 已關閉。
+        by_session = {}
+        token_specs = (
+            ("merchant", self.staff, frozenset({"workbench:read", "workbench:write"}),
+             {north["store"]: "北店", south["store"]: "南店"}),
+            ("reader", self.staff, frozenset({"workbench:read"}),
+             {north["store"]: "北店", south["store"]: "南店"}),
+            ("viewer", self.viewer, frozenset({"workbench:read"}),
+             {north["store"]: "北店"}),
+        )
+        session_map = {}
+        for token, actor_id, caps, names in token_specs:
+            ctx = AuthenticatedContext(
+                tenant, {"actor_kind": "EMPLOYEE", "actor_id": actor_id}, "MERCHANT_USER", caps, session_id=uid(),
+            )
+            store_conn = self.connect()
+            self.store_conns.append(store_conn)
+            store_session = StoreSession(store_conn, organization_id=self.org, actor_id=actor_id)
+            directory = StoreSelection(ctx, store_session, store_session.switch(tenant),
+                                       directory=lambda _ctx, n=names: n, clock=monotonic)
+            session_map[token] = ctx
+            by_session[ctx.session_id] = (token, directory)
+
+        sessions = StaticSessionResolver(session_map)
+
+        def entry(context):
+            found = by_session.get(context.session_id)
+            if found is None:
+                raise PermissionError
+            return found
+
+        def select_store(context, selection_id):
+            token, directory = entry(context)
+            scope = directory.select_store(context, selection_id)
+            sessions._sessions[token] = replace(context, tenant_id=scope.principal.tenant_id)
+            return scope
+
+        sessions.selected_store = lambda context: entry(context)[1].selected_store(context)
+        sessions.store_choices = lambda context: entry(context)[1].store_choices(context)
+        sessions.select_store = select_store
+        self.sessions = sessions
+
+        policies = {
+            (tenant, account, "TEST", write_op, kind): OperationPolicy(
+                op, timedelta(hours=1), 3, timedelta(minutes=1),
+            )
+            for kind, op in (("DISPATCH", write_op), ("RECONCILE", read_op))
+        }
+        allowed_members = {(tenant, self.operator), (tenant, self.viewer)}
+        member_login = lambda _conn, t, a: login if (t, a) in allowed_members else None
+        onboarding = Onboarding(connectors=self.connectors, authority=self.authority)
+        self.apps = {
+            employee: create_application(
+                sessions=self.sessions,
+                repository=PostgresWorkbenchRepository(self.connect, actor_id=employee),
+                threads=None,
+                environment="MOCK",
+                connector=OtaDelayedPublicationMock(),
+                organization_id=self.org,
+                onboarding=onboarding,
+                member_login=member_login,
+                operation_policies=policies,
+            )
+            for employee in (self.staff, self.viewer)
+        }
+        self.ids = dict(
+            tenant=tenant, staff=self.staff, operator=self.operator, viewer=self.viewer,
+            work=north["work"], source=north["version"], account=account, rule=rule_id, south=south["store"],
+        )
+
+    def close(self):
+        for store_conn in getattr(self, "store_conns", ()):
+            try:
+                store_conn.close()
+            except Exception:
+                pass
+        self.store_conns = []
+
+    def rebind_connection(self):
+        from tests.db.full_v1_application.test_merchant_connection import _make_bound_adapter
+
+        tenant, account = self.ids["tenant"], self.ids["account"]
+        self.connectors[account] = _make_bound_adapter(
+            tenant, account, "provider-b", "doc-b", self.t0, transport=self.transport,
+        )
+        assert not self.transport.mock_calls
+        return dict(bound="provider-b")
+
+    def restore_connection_binding(self):
+        from datetime import timedelta
+        from services.organization.context import StoreSession
+        from tests.db.full_v1_application.test_merchant_connection import _make_bound_adapter
+
+        tenant, account = self.ids["tenant"], self.ids["account"]
+        with self.connect() as conn:
+            session = StoreSession(conn, organization_id=self.org, actor_id=self.staff)
+            with session.command(session.switch(tenant)) as ctx:
+                now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0] - timedelta(seconds=1)
+                verified = _make_bound_adapter(tenant, account, "provider-b", "doc-b", now, transport=self.transport)
+                for op in ("publication.update", "publication.read"):
+                    full_v1.record_capability(
+                        ctx.conn, tenant_id=tenant, descriptor=verified.describe_capability(op),
+                        contract_version=verified.account.contract_version,
+                    )
+        self.connectors[account] = verified
+        assert not self.transport.mock_calls
+        return dict(verified=True)
+
+    def facts(self):
+        tenant, account, rule_id = self.ids["tenant"], self.ids["account"], self.ids["rule"]
+        with psycopg.connect(self.admin) as conn:
+            def rows(query, *args):
+                return [list(row) for row in conn.execute(query, args).fetchall()]
+
+            members = rows(
+                """SELECT DISTINCT ON (actor_id) actor_id::text, store_role, revoked_at IS NOT NULL
+                   FROM store_membership WHERE tenant_id=%s
+                   ORDER BY actor_id, granted_at DESC""",
+                tenant,
+            )
+            ownership = rows(
+                """SELECT DISTINCT ON (scope) scope, actor_id::text
+                   FROM ownership WHERE tenant_id=%s AND case_id=%s
+                   ORDER BY scope, owner_revision DESC""",
+                tenant, self.north["case"],
+            )
+            channel_access = rows(
+                """SELECT publication_enabled, reason, revision
+                   FROM channel_publication_access
+                   WHERE tenant_id=%s AND channel='OTA' AND connector_account_id=%s AND environment='MOCK'""",
+                tenant, account,
+            )
+            scope_events = rows(
+                """SELECT action, subject::text FROM scope_event
+                   WHERE tenant_id=%s ORDER BY seq""",
+                tenant,
+            )
+            notification_events = rows(
+                """SELECT payload->>'purpose', resource_revision, event_type
+                   FROM outbox_event
+                   WHERE tenant_id=%s AND aggregate_type='notification.consent'
+                     AND payload->>'subject_id'=%s AND payload->>'channel_id'=%s
+                     AND payload->>'connector_account_id'=%s
+                   ORDER BY 1, 2""",
+                tenant, self.staff, self.line_contact, self.line_account,
+            )
+            approvals = rows(
+                """SELECT id::text, decision_id::text FROM approval_record WHERE tenant_id=%s""",
+                tenant,
+            )
+            approval_ids = [row[0] for row in approvals]
+            rule_controls = rows(
+                """SELECT (response_snapshot->>'sequence')::int, response_snapshot->>'action'
+                   FROM idempotency_key_record
+                   WHERE tenant_id=%s AND actor_id = ANY(%s::uuid[])
+                     AND operation='authorization.standing_rule_control'
+                   ORDER BY 1""",
+                tenant, approval_ids,
+            ) if approval_ids else []
+            rule_decisions = rows(
+                """SELECT d.id::text, d.status,
+                          EXISTS(SELECT 1 FROM approval_revocation r
+                                 JOIN approval_record a ON (a.tenant_id, a.id)=(r.tenant_id, r.approval_id)
+                                 WHERE a.tenant_id=d.tenant_id AND a.decision_id=d.id)
+                   FROM decision_request d
+                   WHERE d.tenant_id=%s AND d.id=%s""",
+                tenant, rule_id,
+            )
+        return dict(
+            merchant_controls=True,
+            members=members,
+            ownership=ownership,
+            channel_access=channel_access,
+            scope_events=scope_events,
+            notification_events=notification_events,
+            approvals=approvals,
+            rule_controls=rule_controls,
+            rule_decisions=rule_decisions,
+            transport_calls=len(self.transport.mock_calls),
+            fingerprint=tenant_tables(self.admin, [tenant, self.south["store"]]),
+        )
+
+
 class Server(ThreadingMixIn, WSGIServer):
     daemon_threads = True
 
@@ -969,7 +1256,8 @@ COMMANDS = ("cut", "switch_running_work", "together", "pbx", "disconnect_voice",
             "move", "strip", "requote", "settle", "finish_refund", "revoke_content",
             "authorize_event", "revoke_event_content", "try_stale_ai_turn",
             "authorize_traveler_event", "revoke_traveler_event", "revoke_traveler_identity",
-            "dispatch_booking", "settle_payment", "refund_trial", "dispatch_refund", "deliver_refund")
+            "dispatch_booking", "settle_payment", "refund_trial", "dispatch_refund", "deliver_refund",
+            "rebind_connection", "restore_connection_binding")
 
 
 def main():
@@ -977,27 +1265,32 @@ def main():
     replies = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
     os.dup2(2, 1)
     scenario = None
-    for line in sys.stdin:
-        try:
-            command = json.loads(line)
-            name = command.pop("op")
-            if name == "open":
-                kind = dict(thread=Scenario, decisions=DecisionScenario, journey=JourneyScenario)[command.pop("kind", "thread")]
-                scenario = kind(**command)
-                server = Server(("127.0.0.1", 0), Handler)
-                server.set_app(scenario)
-                Thread(target=server.serve_forever, daemon=True).start()
-                address, port = server.server_address
-                result = dict(scenario.ids, address=address, url=f"http://{address}:{port}")
-            elif name in COMMANDS:
-                result = getattr(scenario, name)(**command)
-            else:
-                raise ValueError(name)
-            print(json.dumps(dict(result=result)), file=replies)
-        except Exception as exc:
-            import traceback
-            traceback.print_exc()
-            print(json.dumps(dict(error=f"{type(exc).__name__}: {exc}")), file=replies)
+    try:
+        for line in sys.stdin:
+            try:
+                command = json.loads(line)
+                name = command.pop("op")
+                if name == "open":
+                    kind = dict(thread=Scenario, decisions=DecisionScenario, journey=JourneyScenario,
+                                merchant=MerchantControlsScenario)[command.pop("kind", "thread")]
+                    scenario = kind(**command)
+                    server = Server(("127.0.0.1", 0), Handler)
+                    server.set_app(scenario)
+                    Thread(target=server.serve_forever, daemon=True).start()
+                    address, port = server.server_address
+                    result = dict(scenario.ids, address=address, url=f"http://{address}:{port}")
+                elif name in COMMANDS:
+                    result = getattr(scenario, name)(**command)
+                else:
+                    raise ValueError(name)
+                print(json.dumps(dict(result=result)), file=replies)
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                print(json.dumps(dict(error=f"{type(exc).__name__}: {exc}")), file=replies)
+    finally:
+        if scenario is not None and hasattr(scenario, "close"):
+            scenario.close()
 
 
 if __name__ == "__main__":
