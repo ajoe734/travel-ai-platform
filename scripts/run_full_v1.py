@@ -1,5 +1,6 @@
 """隔離 PostgreSQL 合成情境。預設只檢查資料庫，明確指定 serve 才監聽本機。"""
 import argparse
+from collections.abc import Mapping
 from datetime import datetime
 import http.client
 import json
@@ -33,6 +34,7 @@ class _LocalThreadedServer(ThreadingMixIn, _LoopbackServer):
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = "FV1-INTEGRATE-DEV-2 disposable"
+MISSING_DEPENDENCIES = "缺少依賴，請安裝 db/requirements.txt"
 _PRODUCTION_ENV_KEYS = (
     "ENVIRONMENT",
     "APP_ENV",
@@ -41,7 +43,7 @@ _PRODUCTION_ENV_KEYS = (
     "NODE_ENV",
     "FV1_MODE",
 )
-_BLOCKED_ENV_VALUES = {"prod", "production", "live", "staging"}
+_BLOCKED_ENV_VALUES = {"live", "staging"}
 _VALID_PBX_STATES = ("RINGING", "BRIDGED_CONNECTED", "FAILED_NO_AGENT")
 
 
@@ -54,16 +56,33 @@ def require(condition, message):
         raise StartupError(message)
 
 
-def configuration(env, *, bootstrap_mode=True):
+def require_offline_settings(env: Mapping[str, str]) -> None:
+    """開發、手機與復原演練在讀取狀態或載入資料庫前共用的隔離檢查。"""
     require(env.get("FV1_PROVIDER_MODE", "offline") == "offline", "只允許 offline")
+    for key in _PRODUCTION_ENV_KEYS:
+        value = env.get(key)
+        if not isinstance(value, str):
+            continue
+        normalized = value.strip().lower()
+        require(
+            normalized not in _BLOCKED_ENV_VALUES and not normalized.startswith("prod"),
+            f"正式模式禁止啟用隔離工作台 ({key})",
+        )
     require(not any(k.startswith("PG") or k.endswith("DATABASE_URL") for k in env),
             "請移除 PG* 和共用 DATABASE_URL 設定")
-    name = env.get("FV1_DEV_DB", "")
-    require(re.fullmatch(r"fv1_dev_[0-9a-f]{16}", name), "缺少或無效的 FV1_DEV_DB")
-    port = env.get("FV1_DEV_PORT", "5432")
+
+
+def _dev_database_options(name, port):
+    require(isinstance(name, str) and re.fullmatch(r"fv1_dev_[0-9a-f]{16}", name), "缺少或無效的 FV1_DEV_DB")
     require(re.fullmatch("[0-9]{1,5}", port) and 0 < int(port) <= 65535, "FV1_DEV_PORT 無效")
-    common = dict(host="127.0.0.1", hostaddr="127.0.0.1", port=port, dbname=name,
-                  connect_timeout=5, sslmode="disable", gssencmode="disable")
+    return dict(host="127.0.0.1", hostaddr="127.0.0.1", port=port, dbname=name,
+                connect_timeout=5, sslmode="disable", gssencmode="disable")
+
+
+def configuration(env, *, bootstrap_mode=True):
+    require_offline_settings(env)
+    name = env.get("FV1_DEV_DB", "")
+    common = _dev_database_options(name, env.get("FV1_DEV_PORT", "5432"))
     admin = env.get("FV1_DEV_ADMIN_PASSWORD")
     app = env.get("FV1_DEV_APP_PASSWORD")
     require((admin or not bootstrap_mode) and app and admin != app, "需要不同的管理與應用測試密碼")
@@ -78,31 +97,22 @@ def offline(event, args):
 
 
 def offline_loopback_only(event, args):
-    # 手機實測隔離入口需要綁定 127.0.0.1 固定埠與本機控制端連線，仍封鎖所有 DNS 與非回環連線。
-    if event in ("socket.getaddrinfo", "socket.sendto"):
-        raise StartupError("已封鎖外連")
-    if event in ("socket.connect", "socket.bind"):
-        address = args[1] if len(args) > 1 else None
-        if not (
-            isinstance(address, tuple)
-            and len(address) == 2
-            and address[0] == "127.0.0.1"
-            and isinstance(address[1], int)
-        ):
-            raise StartupError("已封鎖外連")
+    # 手機入口僅開放本機控制端的連線與綁定，其餘事件沿用離線守衛。
+    if event not in ("socket.connect", "socket.bind"):
+        return offline(event, args)
+    address = args[1] if len(args) > 1 else None
+    require(
+        isinstance(address, tuple)
+        and len(address) == 2
+        and address[0] == "127.0.0.1"
+        and isinstance(address[1], int),
+        "已封鎖外連",
+    )
 
 
-def _reject_production_env(env):
-    require(env.get("FV1_PROVIDER_MODE", "offline").strip().lower() == "offline", "只允許 offline")
-    for key in _PRODUCTION_ENV_KEYS:
-        value = env.get(key)
-        if not isinstance(value, str):
-            continue
-        normalized = value.strip().lower()
-        require(
-            normalized not in _BLOCKED_ENV_VALUES and not normalized.startswith("prod"),
-            f"正式模式禁止啟用合成登入與手機實測隔離入口 ({key})",
-        )
+def _require_phone_endpoint(host, port):
+    require(host == "127.0.0.1", "只允許綁定 127.0.0.1")
+    require(type(port) is int and 1 <= port <= 65535, "port 無效")
 
 
 def phone_acceptance_configuration(
@@ -115,31 +125,18 @@ def phone_acceptance_configuration(
     create_db=False,
     state_file=None,
 ):
-    require(host == "127.0.0.1", "只允許綁定 127.0.0.1")
-    require(type(port) is int and 1 <= port <= 65535, "port 無效")
+    _require_phone_endpoint(host, port)
     require(type(lease_hours) is int and 1 <= lease_hours <= 24, "lease_hours 必須介於 1 與 24")
     require(store in ("north", "south"), "FV1_DEV_STORE 無效")
-    _reject_production_env(env)
-    require(not any(k.startswith("PG") or k.endswith("DATABASE_URL") for k in env),
-            "請移除 PG* 和共用 DATABASE_URL 設定")
-    pg_port = env.get("FV1_DEV_PORT", "5432")
-    require(re.fullmatch("[0-9]{1,5}", pg_port) and 0 < int(pg_port) <= 65535, "FV1_DEV_PORT 無效")
-
     if create_db:
-        admin_pw = env.get("FV1_DEV_ADMIN_PASSWORD")
-        require(bool(admin_pw), "使用 --create-db 需要 FV1_DEV_ADMIN_PASSWORD")
-        name = env.get("FV1_DEV_DB") or ("fv1_dev_" + secrets.token_hex(8))
-        require(re.fullmatch(r"fv1_dev_[0-9a-f]{16}", name), "缺少或無效的 FV1_DEV_DB")
-        app_pw = env.get("FV1_DEV_APP_PASSWORD") or secrets.token_hex(24)
-        require(app_pw != admin_pw, "需要不同的管理與應用測試密碼")
-        common = dict(host="127.0.0.1", hostaddr="127.0.0.1", port=pg_port, dbname=name,
-                      connect_timeout=5, sslmode="disable", gssencmode="disable")
-        admin = dict(common, user="postgres", password=admin_pw)
-        app = dict(common, user=name + "_app", password=app_pw)
-    else:
-        admin_pw = env.get("FV1_DEV_ADMIN_PASSWORD")
-        raw_admin, app = configuration(env, bootstrap_mode=False)
-        admin = raw_admin if admin_pw else None
+        require(bool(env.get("FV1_DEV_ADMIN_PASSWORD")), "使用 --create-db 需要 FV1_DEV_ADMIN_PASSWORD")
+        env = {
+            **env,
+            "FV1_DEV_DB": env.get("FV1_DEV_DB") or ("fv1_dev_" + secrets.token_hex(8)),
+            "FV1_DEV_APP_PASSWORD": env.get("FV1_DEV_APP_PASSWORD") or secrets.token_hex(24),
+        }
+    raw_admin, app = configuration(env, bootstrap_mode=create_db)
+    admin = raw_admin if env.get("FV1_DEV_ADMIN_PASSWORD") else None
 
     resolved_state = Path(state_file) if state_file else (
         Path(tempfile.gettempdir()) / f"fv1-phone-acceptance-{port}.json"
@@ -309,10 +306,16 @@ def _port_open(port: int) -> bool:
     try:
         sock.connect(("127.0.0.1", port))
         return True
-    except OSError:
+    except ConnectionRefusedError:
         return False
+    except OSError as exc:
+        raise StartupError(f"無法查核埠 {port} 是否釋放") from exc
     finally:
         sock.close()
+
+
+def _require_port_released(port: int) -> None:
+    require(not _port_open(port), f"埠 {port} 尚未釋放")
 
 
 def _read_process_identity(pid: int) -> dict | None:
@@ -324,8 +327,10 @@ def _read_process_identity(pid: int) -> dict | None:
         stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
         fields = stat_text.rsplit(")", 1)[1].split()
         start_ticks = fields[19]
-    except (OSError, IndexError, ValueError):
+    except (FileNotFoundError, ProcessLookupError):
         return None
+    except (OSError, IndexError, ValueError) as exc:
+        raise StartupError(f"無法查核程序 {pid} 的身分") from exc
     cmdline = [part.decode("utf-8", errors="replace") for part in raw_cmdline.split(b"\x00") if part]
     if not cmdline or not start_ticks:
         return None
@@ -370,20 +375,18 @@ def _wait_for_exit(pid: int, timeout: float = 10.0, *, is_same_process=None) -> 
     return False
 
 
-def _terminate_child_process(proc) -> None:
-    if proc is None:
-        return
+def _terminate_child_process(proc) -> bool:
     try:
-        if proc.poll() is None:
-            proc.terminate()
+        if proc.poll() is not None:
+            return True
+        for stop, timeout in ((proc.terminate, 5), (proc.kill, 2)):
+            stop()
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=timeout)
+                return True
             except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
+                continue
+        return False
     finally:
         for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
             if stream is not None:
@@ -394,7 +397,37 @@ def _terminate_child_process(proc) -> None:
 
 
 def _cleanup_failed_start(cfg: dict, proc, created_resources: dict) -> str | None:
-    _terminate_child_process(proc)
+    db_name = cfg["app"]["dbname"]
+    if proc is not None:
+        if not _terminate_child_process(proc):
+            return f"程序 {proc.pid} 尚未退出，保留隔離狀態與 {db_name} 供查核"
+        try:
+            _require_port_released(cfg["port"])
+        except StartupError as exc:
+            return f"{exc}，保留隔離狀態與 {db_name} 供查核"
+
+    # 啟動失敗只回復本次建立的資源，與已啟動後的 stop --drop-db 分開。
+    if created_resources.get("created_db"):
+        try:
+            _drop_disposable_db(
+                cfg["admin"],
+                db_name,
+                drop_role=bool(created_resources.get("created_role")),
+            )
+        except Exception as cleanup_exc:
+            role_note = f" 與對應角色 {cfg['app']['user']}" if created_resources.get("created_role") else ""
+            return (
+                f"新建資料庫 {db_name} 自動清理失敗 ({type(cleanup_exc).__name__})，"
+                f"請手動刪除資料庫 {db_name}{role_note}"
+            )
+    elif created_resources.get("created_role"):
+        try:
+            _drop_disposable_role(cfg["admin"], cfg["app"]["user"])
+        except Exception as cleanup_exc:
+            return (
+                f"新建角色 {cfg['app']['user']} 自動清理失敗 ({type(cleanup_exc).__name__})，"
+                f"請手動刪除角色 {cfg['app']['user']}"
+            )
     state_file: Path = cfg["state_file"]
     if proc is not None and state_file.is_file():
         try:
@@ -403,29 +436,6 @@ def _cleanup_failed_start(cfg: dict, proc, created_resources: dict) -> str | Non
                 state_file.unlink()
         except (OSError, json.JSONDecodeError):
             pass
-    db_name = cfg["app"]["dbname"]
-    if created_resources.get("created_db"):
-        try:
-            _drop_disposable_db(
-                cfg["admin"],
-                db_name,
-                drop_role=bool(created_resources.get("created_role")),
-            )
-            return None
-        except Exception as cleanup_exc:
-            return (
-                f"新建資料庫 {db_name} 自動清理失敗 ({type(cleanup_exc).__name__})，"
-                f"請手動刪除資料庫 {db_name} 與對應角色 {cfg['app']['user']}"
-            )
-    if created_resources.get("created_role"):
-        try:
-            _drop_disposable_role(cfg["admin"], cfg["app"]["user"])
-            return None
-        except Exception as cleanup_exc:
-            return (
-                f"新建角色 {cfg['app']['user']} 自動清理失敗 ({type(cleanup_exc).__name__})，"
-                f"請手動刪除角色 {cfg['app']['user']}"
-            )
     return None
 
 
@@ -512,14 +522,8 @@ def _serve_phone_acceptance(
                 os.dup2(devnull_fd, 2)
             finally:
                 os.close(devnull_fd)
-        try:
-            server.serve_forever()
-        finally:
-            try:
-                if state_file.is_file():
-                    state_file.unlink()
-            except OSError:
-                pass
+        # 服務迴圈結束時程序仍在執行。由 stop 或啟動失敗復原確認退出後再移除狀態。
+        server.serve_forever()
     return 0
 
 
@@ -562,19 +566,26 @@ def _phone_acceptance_parser() -> argparse.ArgumentParser:
     pbx_cmd.add_argument("--thread", required=True)
     pbx_cmd.add_argument("--state", required=True)
 
-    stop_cmd = sub.add_parser("stop", help="完整關閉隔離測試環境並可視需要刪除拋棄式資料庫")
+    stop_cmd = sub.add_parser("stop", allow_abbrev=False, help="關閉隔離測試環境，預設保留資料庫")
     add_common(stop_cmd)
-    stop_cmd.add_argument("--drop-db", action="store_true")
+    stop_cmd.add_argument("--drop-db", action="store_true", help="確認程序退出與埠釋放後刪除拋棄式資料庫")
     return parser
 
 
 def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, str]) -> dict:
-    state = _read_state_file(state_file)
-    admin_pw = env.get("FV1_DEV_ADMIN_PASSWORD")
     if drop_db:
-        require(bool(admin_pw), "使用 --drop-db 需要 FV1_DEV_ADMIN_PASSWORD")
-
+        require_offline_settings(env)
+        require(bool(env.get("FV1_DEV_ADMIN_PASSWORD")), "使用 --drop-db 需要 FV1_DEV_ADMIN_PASSWORD")
+    state = _read_state_file(state_file)
     pid = state.get("pid")
+    if drop_db:
+        _require_phone_endpoint(state.get("host"), state.get("port"))
+        start_ticks = state.get("pid_start_ticks")
+        require(type(pid) is int and pid > 0 and isinstance(start_ticks, str) and start_ticks,
+                "缺少有效的程序識別，保留狀態與資料庫")
+        common = _dev_database_options(state.get("db_name"), str(state.get("pg_port")))
+        admin = dict(common, dbname="postgres", user="postgres", password=env["FV1_DEV_ADMIN_PASSWORD"])
+
     exit_timeout = 10.0
     try:
         _loopback_request(
@@ -590,44 +601,32 @@ def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, st
     except OSError:
         exit_timeout = 0.5
 
-    is_same = lambda: _is_expected_phone_acceptance_process(pid, state)
-    if isinstance(pid, int) and is_same():
-        exited = _wait_for_exit(pid, timeout=exit_timeout, is_same_process=is_same)
-        if not exited and is_same():
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            if not _wait_for_exit(pid, timeout=3.0, is_same_process=is_same) and is_same():
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                _wait_for_exit(pid, timeout=2.0, is_same_process=is_same)
-    require(not _port_open(state["port"]), f"埠 {state['port']} 尚未釋放")
+    def is_same():
+        return _is_expected_phone_acceptance_process(pid, state)
 
-    dropped_db = False
-    if (state.get("created_db") or drop_db) and admin_pw:
-        admin = dict(
-            host="127.0.0.1",
-            hostaddr="127.0.0.1",
-            port=str(state["pg_port"]),
-            dbname="postgres",
-            user="postgres",
-            password=admin_pw,
-            connect_timeout=5,
-            sslmode="disable",
-            gssencmode="disable",
-        )
+    if isinstance(pid, int) and is_same():
+        for sig, timeout in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
+            if _wait_for_exit(pid, timeout=exit_timeout, is_same_process=is_same) or not is_same():
+                break
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                break
+            exit_timeout = timeout
+        else:
+            require(_wait_for_exit(pid, timeout=exit_timeout, is_same_process=is_same),
+                    "隔離工作台程序尚未退出，保留狀態與資料庫")
+    _require_port_released(state["port"])
+
+    if drop_db:
         _drop_disposable_db(admin, state["db_name"])
-        dropped_db = True
     state_file.unlink(missing_ok=True)
     return {
         "status": "stopped",
         "host": state["host"],
         "port": state["port"],
         "db_name": state["db_name"],
-        "dropped_db": dropped_db,
+        "dropped_db": drop_db,
     }
 
 
@@ -749,6 +748,9 @@ def _phone_acceptance_main(argv: list[str]) -> int:
     sys.addaudithook(offline_loopback_only)
 
     try:
+        if action in ("pbx", "status", "reset"):
+            require_offline_settings(os.environ)
+
         if action == "pbx":
             require(args.state in _VALID_PBX_STATES, f"無效的 PBX 狀態：{args.state}")
             state = _read_state_file(state_file)
@@ -823,7 +825,7 @@ def _phone_acceptance_main(argv: list[str]) -> int:
     except StartupError as exc:
         print(exc, file=sys.stderr)
     except ImportError:
-        print("缺少依賴，請安裝 db/requirements.txt", file=sys.stderr)
+        print(MISSING_DEPENDENCIES, file=sys.stderr)
     except Exception as exc:
         print(f"手機實測隔離入口失敗 ({type(exc).__name__})", file=sys.stderr)
     return 1
@@ -1054,7 +1056,7 @@ def main(args=None):
     except StartupError as exc:
         print(exc, file=sys.stderr)
     except ImportError:
-        print("缺少依賴，請安裝 db/requirements.txt", file=sys.stderr)
+        print(MISSING_DEPENDENCIES, file=sys.stderr)
     except Exception as exc:
         print(f"資料庫或情境檢查失敗 ({type(exc).__name__})，請檢查連線、權限及遷移", file=sys.stderr)
     return 1

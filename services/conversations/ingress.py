@@ -14,10 +14,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import datetime
 import re
 from typing import Any, Protocol
-from uuid import UUID
 
 from psycopg.pq import TransactionStatus
 
@@ -32,6 +30,7 @@ from db.repository import conversation_repository
 from db.repository import db
 from db.repository.full_v1 import store_transaction
 from services.conversations.content_access import RetentionPolicy, retain_content
+from services.conversations.event_validation import parse_required_timestamp, validate_uuid
 from services.conversations.identity_resolution import CaseView, IdentityResolver
 from services.conversations.inbound import InboundReceipt, receive_inbound_message
 from services.conversations.text import TextInboundResult, TextThreadBinding, ingest_text_inbound
@@ -188,7 +187,7 @@ def receive_verified_inbound(
         raise TypeError("channel adapter must return ChannelAccount")
     _validate_normalized_inbound(normalized)
     _validate_channel_account(account)
-    _uuid(inbox_event_id, "inbox_event_id")
+    validate_uuid(inbox_event_id, "inbox_event_id")
     if normalized.message.subject.tenant_id != account.tenant_id:
         raise ScopeMismatchError("normalized inbound tenant does not match trusted account")
     if conn.info.transaction_status != TransactionStatus.IDLE:
@@ -207,30 +206,11 @@ def receive_verified_inbound(
     return receipt
 
 
-def _parse_timestamp(value: object, name: str) -> datetime:
-    if type(value) is not str or not value.strip():
-        raise ValueError(f"{name} must be an RFC3339 timestamp")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an RFC3339 timestamp") from exc
-    if parsed.tzinfo is None:
-        raise ValueError(f"{name} must include a timezone")
-    return parsed
-
-
-def _uuid(value: object, name: str) -> None:
-    try:
-        UUID(str(value))
-    except (TypeError, ValueError, AttributeError) as exc:
-        raise ValueError(f"{name} must be a UUID") from exc
-
-
 def _validate_channel_account(account: ChannelAccount) -> None:
-    _uuid(account.tenant_id, "account tenant_id")
+    validate_uuid(account.tenant_id, "account tenant_id")
     if account.connector_account_id is not None:
-        _uuid(account.connector_account_id, "connector_account_id")
-    _uuid(account.actor_id, "account actor_id")
+        validate_uuid(account.connector_account_id, "connector_account_id")
+    validate_uuid(account.actor_id, "account actor_id")
     if account.environment not in {"PRODUCTION", "SANDBOX", "MOCK"}:
         raise ValueError("unsupported channel environment")
     if type(account.producer) is not str or not account.producer.strip():
@@ -250,8 +230,8 @@ def _validate_normalized_inbound(normalized: NormalizedInbound) -> None:
     from services.conversations.inbound import _canonical_hash
     if normalized.raw_hash != _canonical_hash(normalized.raw_payload):
         raise ValueError("normalized raw_hash does not match raw_payload")
-    occurred, received = (_parse_timestamp(normalized.occurred_at, "occurred_at"),
-                          _parse_timestamp(normalized.received_at, "received_at"))
+    occurred = parse_required_timestamp(normalized.occurred_at, "occurred_at", source="ingress")
+    received = parse_required_timestamp(normalized.received_at, "received_at", source="ingress")
     if occurred > received:
         raise ValueError("occurred_at cannot be after received_at")
     if normalized.retention not in {"RETAINED", "METADATA_ONLY"}:
