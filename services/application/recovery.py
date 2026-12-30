@@ -423,6 +423,7 @@ class Publication:
         store, context = self.recovery.store, self.recovery.context
         if (task["work_id"] != self.work or task["tenant_id"] != context.tenant_id or task["kind"] != "ACTION"
                 or self.original and operation != "publication.read"
+                or not self.original and store.threads.authorize(conn, context, self.work, "publication.tick") is not True
                 or store.threads.authorize(conn, context, self.work, operation) is not True):
             raise PermissionError
         store.threads.require_provider(conn, context, operation, connector)
@@ -450,6 +451,10 @@ class Publication:
 
     def prepare(self, command):
         task = self.original
+        if not command.conn.execute("""SELECT 1 FROM execution_attempt
+            WHERE tenant_id=%s AND task_id=%s AND attempt_kind='DISPATCH' AND request_hash=%s""",
+            (command.tenant, task["id"], task["request_hash"])).fetchone():
+            raise PermissionError
         if _scheduled(task):
             if not self.recovery.store.selected_store:
                 raise PermissionError
@@ -499,6 +504,8 @@ class Publication:
         plan = task["request_snapshot"]
         if self.resolved.get((plan["channel"], plan["account"])) is not connector:
             raise PermissionError
+        if task["lease_holder"] and task["lease_until"] <= store_session_time(command.conn, self.recovery.context):
+            raise VersionConflictError("等候來源期間排程租約已過期")
         return True
 
     def tick(self, connector):
@@ -506,7 +513,10 @@ class Publication:
         plan = task["request_snapshot"]
         self.resolved[plan["channel"], plan["account"]] = connector
         with self.recovery.store.session(self.recovery.context) as (session, scope):
-            return publications.tick(session, scope, task["id"], connector, authorize=self.authorize)
+            result = publications.tick(session, scope, task["id"], connector, authorize=self.authorize)
+            if result["last"].get("guard_rejected") or (
+                    result["last"].get("reason") and not result["last"].get("attempt")):
+                raise VersionConflictError("排程查核條件已變更")
 
     def resolve(self, tenant, channel, account, environment):
         store = self.recovery.store
@@ -540,20 +550,26 @@ class ManagedWorkbench(WorkbenchService):
             raise PermissionError
         with self._store.session(context) as (session, scope):
             with session.command(scope) as command:
+                recovery.require(command.conn, work_id, write=True)
                 tasks = list_tasks_for_work(command.conn, tenant_id=tenant_id, work_id=work_id)
                 actions = [task for task in tasks if task["kind"] == "ACTION"]
-                if not actions or any(t["operation"] not in ("publication.update", "publication.read") for t in actions):
+                if not actions or any(t["work_id"] != work_id or t["tenant_id"] != tenant_id or
+                                      t["operation"] not in ("publication.update", "publication.read") for t in actions):
                     raise VersionConflictError("找不到原發布分項")
                 routes = {_scheduled(t) for t in actions}
                 if len(routes) != 1:
                     raise VersionConflictError("同一工作不可混用兩種發布途徑")
-                recovery.require(command.conn, work_id, write=True)
                 if self._threads.authorize(command.conn, context, work_id, "publication.tick") is not True:
                     raise PermissionError
+                recovery.require(command.conn, work_id, write=True)
             if True in routes:
                 if not self._store.selected_store:
                     raise PermissionError
                 publication = Publication(recovery, work_id)
                 publications.run_due(session, scope, work_id, publication.resolve, authorize=publication.authorize)
-                return self._repo.get_work(tenant_id, work_id)
-            return super().run_worker_tick(tenant_id, work_id, now)
+                result = self._repo.get_work(tenant_id, work_id)
+            else:
+                result = super().run_worker_tick(tenant_id, work_id, now)
+            with session.command(scope) as command:
+                recovery.require(command.conn, work_id, write=True)
+            return result

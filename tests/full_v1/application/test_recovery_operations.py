@@ -162,6 +162,9 @@ def recovery_trace(merchant, monkeypatch, operation="booking.create", *, workben
         if "FROM execution_task" in query and "lease_fence_token" in query:
             record = tuple(row.get(name) for name in execution_repository._LEASE_COLUMNS)
             return _FakeResult(record if params == (TENANT, task) else None)
+        if "SELECT 1 FROM execution_attempt" in query:
+            assert params == (TENANT, task, row["request_hash"])
+            return _FakeResult((1,) if db.receipt else None)
         if "FROM execution_attempt a" in query and "JOIN LATERAL" not in query:
             if operation == "notification.send" and row["status"] == "UNKNOWN":
                 # 已落帳的派送在通道回覆前，LEFT JOIN 仍有 attempt，但沒有觀察。
@@ -658,3 +661,54 @@ def test_external_fact_survives_revocation_without_disclosing_it(connection, mon
     db.allowed = True
     assert submit(app, task, action) == inspect(app, task)
     assert len(db.effects) == len(db.audit) == 1 and db.operation["revision"] == 5
+
+
+@pytest.mark.parametrize("route", ["ordinary", "scheduled", "mixed", "refused", "no_selection", "no_actions"])
+def test_managed_worker_commits_to_one_publication_route(connection, monkeypatch, route):
+    config, db, users, _ = connection
+    if route != "no_selection":
+        session = StoreSession(db, organization_id=config["organization_id"], actor_id=ACTOR["actor_id"])
+        scope = session.switch(TENANT)
+        config["sessions"].selected_store = lambda _: nullcontext((session, scope))
+    app, db, task, work = recovery_trace((config, db, users), monkeypatch, "publication.update")
+    db.publication_grants.add("publication.tick")
+    group = dict(db.operation, kind="GROUP", id=str(uuid4()))
+    scheduled = dict(db.operation, id=str(uuid4()), request_snapshot={"publication_id": str(uuid4())})
+    rows = [group]
+    if route in ("ordinary", "mixed"):
+        rows.append(db.operation)
+    if route not in ("ordinary", "no_actions"):
+        rows.append(scheduled)
+    monkeypatch.setattr(recovery, "list_tasks_for_work", lambda *_a, **_kw: rows)
+    monkeypatch.setattr(config["repository"], "short_tx", lambda _t: nullcontext(db))
+    monkeypatch.setattr(config["repository"], "get_work", lambda t, w: {"id": w})
+    ordinary, periodic = Mock(return_value={"id": work}), Mock()
+    monkeypatch.setattr(recovery.WorkbenchService, "run_worker_tick", ordinary)
+    monkeypatch.setattr(recovery.publications, "run_due", periodic)
+    if route == "refused":
+        periodic.side_effect = PermissionError
+
+    def tick():
+        return app.run_worker("Bearer merchant", "publication", work_id=work)
+
+    if route in ("ordinary", "scheduled"):
+        assert tick() == {"id": work}
+    elif route in ("mixed", "no_actions"):
+        with pytest.raises(recovery.VersionConflictError):
+            tick()
+    else:
+        with pytest.raises(PermissionError):
+            tick()
+    assert ordinary.call_count == int(route == "ordinary")
+    assert periodic.call_count == int(route in ("scheduled", "refused"))
+    with pytest.raises(PermissionError):
+        app._workbench._connector_resolver(TENANT, scheduled)
+    assert not db.effects
+
+
+def test_unsubmitted_publication_cannot_acquire_a_read_attempt(connection, monkeypatch):
+    app, db, task, _ = recovery_trace(connection[:3], monkeypatch, "publication.update")
+    db.receipt = False
+    assert inspect(app, task)[1]["available_actions"] == []
+    assert submit(app, task)[0] == 403
+    assert not db.keys and not db.audit and not db.effects

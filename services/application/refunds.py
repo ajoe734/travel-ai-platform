@@ -531,9 +531,12 @@ class Refunds:
                     AND a.action_type='REFUND' AND a.work_id::text=p.preview_payload#>>'{order,work_id}'
                     AND EXISTS (SELECT FROM refund r JOIN execution_attempt e
                         ON (e.tenant_id,e.task_id)=(r.tenant_id,r.id)
+                        JOIN execution_task t ON (t.tenant_id,t.id,t.work_id,t.business_key)=
+                            (a.tenant_id,a.root_task_id,a.work_id,a.business_key)
                         WHERE (r.tenant_id,r.id,r.remedy_action_id,r.business_key)=(a.tenant_id,a.id,a.id,a.business_key)
-                          AND r.payment_id::text=p.preview_payload#>>'{order,payment,id}'
-                          AND e.attempt_kind='DISPATCH' AND e.request_hash=a.authorization_ref->>'hash')))
+                          AND r.operation='refund' AND r.payment_id::text=p.preview_payload#>>'{order,payment,id}'
+                          AND t.operation='aftercare.refund' AND t.request_hash=a.authorization_ref->>'hash'
+                          AND e.attempt_kind='DISPATCH' AND e.request_hash=t.request_hash)))
                 AND ((a.id IS NULL AND p.expires_at>clock_timestamp())
                   OR a.state IN ('SUBMITTED','PENDING','UNKNOWN')) ORDER BY a.id IS NULL,p.id""",
                 (tenant, "authorization." + self.consent, lookup_task, lookup_task)).fetchall()
