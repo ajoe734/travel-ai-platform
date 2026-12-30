@@ -630,7 +630,7 @@ def test_both_channels_keep_shared_conditions_across_parts(monkeypatch, coverage
         if name == "evidence_parts_1_0":
             assert body == dict(version="1.0", question=query, parts=parts, passage=passage)
             return dict(matches={"1": "YES", "2": "NO"} if passage == hours else {"1": "NO", "2": "YES"})
-        assert body == dict(version="1.0", question=query, parts=[parts[passage == deposit]], passage=passage)
+        assert body == dict(version="1.0", question=query, parts=[parts[1] if passage == deposit else parts[0]], passage=passage)
         return dict(target="kayak", mention="獨木舟", relation="SAME",
                     coverage=coverage if passage == deposit else "EXPLICIT")
 
@@ -644,6 +644,8 @@ def test_both_channels_keep_shared_conditions_across_parts(monkeypatch, coverage
     ("租借規定", "週日提供輪椅。", "輪椅", "FOUND"),
     ("輪椅租借規定", "週日停止出借。", "輪椅租借規定", "FOUND"),
     ("週一提供輪椅。", "週日提供嬰兒車。", "輪椅", "NO_ANSWER"),
+    ("輪椅租借規定\n週六免費。\n嬰兒車", "週日停止出借。", "輪椅租借規定", "NO_ANSWER"),
+    ("We provide wheelchairs.", "週日提供嬰兒車。", "wheelchairs", "NO_ANSWER"),
 ])
 def test_support_cannot_borrow_a_subject_from_another_rule(monkeypatch, title, fact, mention, status):
     passage = title + "\n週一提供輪椅。" + fact
