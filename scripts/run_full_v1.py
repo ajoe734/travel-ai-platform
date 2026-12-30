@@ -54,16 +54,32 @@ def require(condition, message):
         raise StartupError(message)
 
 
-def configuration(env, *, bootstrap_mode=True):
+def _require_offline_settings(env):
     require(env.get("FV1_PROVIDER_MODE", "offline") == "offline", "只允許 offline")
+    for key in _PRODUCTION_ENV_KEYS:
+        value = env.get(key)
+        if not isinstance(value, str):
+            continue
+        normalized = value.strip().lower()
+        require(
+            normalized not in _BLOCKED_ENV_VALUES and not normalized.startswith("prod"),
+            f"正式模式禁止啟用隔離工作台 ({key})",
+        )
     require(not any(k.startswith("PG") or k.endswith("DATABASE_URL") for k in env),
             "請移除 PG* 和共用 DATABASE_URL 設定")
-    name = env.get("FV1_DEV_DB", "")
-    require(re.fullmatch(r"fv1_dev_[0-9a-f]{16}", name), "缺少或無效的 FV1_DEV_DB")
-    port = env.get("FV1_DEV_PORT", "5432")
+
+
+def _dev_database_options(name, port):
+    require(isinstance(name, str) and re.fullmatch(r"fv1_dev_[0-9a-f]{16}", name), "缺少或無效的 FV1_DEV_DB")
     require(re.fullmatch("[0-9]{1,5}", port) and 0 < int(port) <= 65535, "FV1_DEV_PORT 無效")
-    common = dict(host="127.0.0.1", hostaddr="127.0.0.1", port=port, dbname=name,
-                  connect_timeout=5, sslmode="disable", gssencmode="disable")
+    return dict(host="127.0.0.1", hostaddr="127.0.0.1", port=port, dbname=name,
+                connect_timeout=5, sslmode="disable", gssencmode="disable")
+
+
+def configuration(env, *, bootstrap_mode=True):
+    _require_offline_settings(env)
+    name = env.get("FV1_DEV_DB", "")
+    common = _dev_database_options(name, env.get("FV1_DEV_PORT", "5432"))
     admin = env.get("FV1_DEV_ADMIN_PASSWORD")
     app = env.get("FV1_DEV_APP_PASSWORD")
     require((admin or not bootstrap_mode) and app and admin != app, "需要不同的管理與應用測試密碼")
@@ -92,19 +108,6 @@ def offline_loopback_only(event, args):
             raise StartupError("已封鎖外連")
 
 
-def _reject_production_env(env):
-    require(env.get("FV1_PROVIDER_MODE", "offline").strip().lower() == "offline", "只允許 offline")
-    for key in _PRODUCTION_ENV_KEYS:
-        value = env.get(key)
-        if not isinstance(value, str):
-            continue
-        normalized = value.strip().lower()
-        require(
-            normalized not in _BLOCKED_ENV_VALUES and not normalized.startswith("prod"),
-            f"正式模式禁止啟用合成登入與手機實測隔離入口 ({key})",
-        )
-
-
 def phone_acceptance_configuration(
     env,
     *,
@@ -119,27 +122,15 @@ def phone_acceptance_configuration(
     require(type(port) is int and 1 <= port <= 65535, "port 無效")
     require(type(lease_hours) is int and 1 <= lease_hours <= 24, "lease_hours 必須介於 1 與 24")
     require(store in ("north", "south"), "FV1_DEV_STORE 無效")
-    _reject_production_env(env)
-    require(not any(k.startswith("PG") or k.endswith("DATABASE_URL") for k in env),
-            "請移除 PG* 和共用 DATABASE_URL 設定")
-    pg_port = env.get("FV1_DEV_PORT", "5432")
-    require(re.fullmatch("[0-9]{1,5}", pg_port) and 0 < int(pg_port) <= 65535, "FV1_DEV_PORT 無效")
-
     if create_db:
-        admin_pw = env.get("FV1_DEV_ADMIN_PASSWORD")
-        require(bool(admin_pw), "使用 --create-db 需要 FV1_DEV_ADMIN_PASSWORD")
-        name = env.get("FV1_DEV_DB") or ("fv1_dev_" + secrets.token_hex(8))
-        require(re.fullmatch(r"fv1_dev_[0-9a-f]{16}", name), "缺少或無效的 FV1_DEV_DB")
-        app_pw = env.get("FV1_DEV_APP_PASSWORD") or secrets.token_hex(24)
-        require(app_pw != admin_pw, "需要不同的管理與應用測試密碼")
-        common = dict(host="127.0.0.1", hostaddr="127.0.0.1", port=pg_port, dbname=name,
-                      connect_timeout=5, sslmode="disable", gssencmode="disable")
-        admin = dict(common, user="postgres", password=admin_pw)
-        app = dict(common, user=name + "_app", password=app_pw)
-    else:
-        admin_pw = env.get("FV1_DEV_ADMIN_PASSWORD")
-        raw_admin, app = configuration(env, bootstrap_mode=False)
-        admin = raw_admin if admin_pw else None
+        require(bool(env.get("FV1_DEV_ADMIN_PASSWORD")), "使用 --create-db 需要 FV1_DEV_ADMIN_PASSWORD")
+        env = {
+            **env,
+            "FV1_DEV_DB": env.get("FV1_DEV_DB") or ("fv1_dev_" + secrets.token_hex(8)),
+            "FV1_DEV_APP_PASSWORD": env.get("FV1_DEV_APP_PASSWORD") or secrets.token_hex(24),
+        }
+    raw_admin, app = configuration(env, bootstrap_mode=create_db)
+    admin = raw_admin if env.get("FV1_DEV_ADMIN_PASSWORD") else None
 
     resolved_state = Path(state_file) if state_file else (
         Path(tempfile.gettempdir()) / f"fv1-phone-acceptance-{port}.json"
@@ -569,10 +560,14 @@ def _phone_acceptance_parser() -> argparse.ArgumentParser:
 
 
 def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, str]) -> dict:
-    state = _read_state_file(state_file)
-    admin_pw = env.get("FV1_DEV_ADMIN_PASSWORD")
     if drop_db:
-        require(bool(admin_pw), "使用 --drop-db 需要 FV1_DEV_ADMIN_PASSWORD")
+        _require_offline_settings(env)
+        require(bool(env.get("FV1_DEV_ADMIN_PASSWORD")), "使用 --drop-db 需要 FV1_DEV_ADMIN_PASSWORD")
+    state = _read_state_file(state_file)
+    if drop_db:
+        require(state.get("host") == "127.0.0.1", "只允許清除 127.0.0.1 隔離工作台的資料庫")
+        common = _dev_database_options(state.get("db_name"), str(state.get("pg_port")))
+        admin = dict(common, dbname="postgres", user="postgres", password=env["FV1_DEV_ADMIN_PASSWORD"])
 
     pid = state.get("pid")
     exit_timeout = 10.0
@@ -590,44 +585,32 @@ def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, st
     except OSError:
         exit_timeout = 0.5
 
-    is_same = lambda: _is_expected_phone_acceptance_process(pid, state)
+    def is_same():
+        return _is_expected_phone_acceptance_process(pid, state)
+
     if isinstance(pid, int) and is_same():
-        exited = _wait_for_exit(pid, timeout=exit_timeout, is_same_process=is_same)
-        if not exited and is_same():
+        for sig, timeout in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
+            if _wait_for_exit(pid, timeout=exit_timeout, is_same_process=is_same) or not is_same():
+                break
             try:
-                os.kill(pid, signal.SIGTERM)
+                os.kill(pid, sig)
             except ProcessLookupError:
-                pass
-            if not _wait_for_exit(pid, timeout=3.0, is_same_process=is_same) and is_same():
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                _wait_for_exit(pid, timeout=2.0, is_same_process=is_same)
+                break
+            exit_timeout = timeout
+        else:
+            require(_wait_for_exit(pid, timeout=exit_timeout, is_same_process=is_same),
+                    "隔離工作台程序尚未退出，保留狀態與資料庫")
     require(not _port_open(state["port"]), f"埠 {state['port']} 尚未釋放")
 
-    dropped_db = False
-    if (state.get("created_db") or drop_db) and admin_pw:
-        admin = dict(
-            host="127.0.0.1",
-            hostaddr="127.0.0.1",
-            port=str(state["pg_port"]),
-            dbname="postgres",
-            user="postgres",
-            password=admin_pw,
-            connect_timeout=5,
-            sslmode="disable",
-            gssencmode="disable",
-        )
+    if drop_db:
         _drop_disposable_db(admin, state["db_name"])
-        dropped_db = True
     state_file.unlink(missing_ok=True)
     return {
         "status": "stopped",
         "host": state["host"],
         "port": state["port"],
         "db_name": state["db_name"],
-        "dropped_db": dropped_db,
+        "dropped_db": drop_db,
     }
 
 
@@ -749,6 +732,9 @@ def _phone_acceptance_main(argv: list[str]) -> int:
     sys.addaudithook(offline_loopback_only)
 
     try:
+        if action in ("pbx", "status", "reset"):
+            _require_offline_settings(os.environ)
+
         if action == "pbx":
             require(args.state in _VALID_PBX_STATES, f"無效的 PBX 狀態：{args.state}")
             state = _read_state_file(state_file)
