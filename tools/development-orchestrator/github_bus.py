@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -9,10 +10,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from common import parse_iso_utc as _parse_iso
-from typing import Any
+from typing import Any, Callable
 
 from common import (
     ROOT,
@@ -467,6 +469,19 @@ def run_gh_process(args: list[str], *, timeout_seconds: float) -> subprocess.Com
         return subprocess.CompletedProcess(["gh", *args], process.returncode or 0, stdout, stderr)
 
 
+_SYNC_FAILURES: contextvars.ContextVar[list[tuple[str, str]] | None] = contextvars.ContextVar(
+    "github_bus_sync_failures", default=None
+)
+
+
+def _record_sync_failure(exc: BaseException, *, kind: str | None = None) -> None:
+    failures = _SYNC_FAILURES.get()
+    if failures is None:
+        return
+    failure_kind = kind or ("offline" if isinstance(exc, GitHubBusOffline) else "error")
+    failures.append((failure_kind, trim_text(str(exc), 600)))
+
+
 def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.CompletedProcess[str]:
     if not command_exists("gh"):
         raise GitHubBusError("GitHub CLI `gh` is not installed.")
@@ -481,7 +496,9 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
     except subprocess.TimeoutExpired as exc:
         message = f"GitHub CLI timed out after {int(timeout_seconds)}s while running: gh {' '.join(args)}"
         if allow_offline:
-            raise GitHubBusOffline(message) from exc
+            offline = GitHubBusOffline(message)
+            _record_sync_failure(offline, kind="offline")
+            raise offline from exc
         raise GitHubBusError(message) from exc
     if proc.returncode == 0:
         return proc
@@ -493,7 +510,9 @@ def run_gh(args: list[str], *, allow_offline: bool = True) -> subprocess.Complet
         or "dial tcp" in lowered
         or "no such host" in lowered
     ):
-        raise GitHubBusOffline(trim_text(combined, 600))
+        offline = GitHubBusOffline(trim_text(combined, 600))
+        _record_sync_failure(offline, kind="offline")
+        raise offline
     raise GitHubBusError(trim_text(combined, 600))
 
 
@@ -1087,8 +1106,9 @@ def candidate_pr_observation(repo: str, number: int) -> dict[str, Any]:
             if not pages or any(not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) for page in pages):
                 raise GitHubBusError("GitHub did not return workflow run metadata")
             data["workflowRuns"] = [run for page in pages for run in page["workflow_runs"]]
-        except GitHubBusError:
+        except GitHubBusError as exc:
             # Missing provenance cannot prove either supersession or a pass.
+            _record_sync_failure(exc)
             data["workflowRunLookupFailed"] = True
     return data
 
@@ -1585,6 +1605,7 @@ def evaluate_full_ci_gate(
         try:
             raw_runs = fetch_head_workflow_runs(repo, candidate_sha)
         except GitHubBusError as exc:
+            _record_sync_failure(exc)
             return {
                 **base,
                 "lookup_failed": True,
@@ -1643,6 +1664,7 @@ def evaluate_full_ci_gate(
                     repo, number, expected_count=expected_count
                 )
             except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 return {
                     **base,
                     "lookup_failed": True,
@@ -1662,6 +1684,7 @@ def evaluate_full_ci_gate(
                     repo, number, expected_count=raw_files
                 )
             except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 return {
                     **base,
                     "lookup_failed": True,
@@ -2580,7 +2603,8 @@ def trigger_candidate_full_ci(
             if previous["state"] in {"dispatching", "unknown"}:
                 try:
                     present = previous["label"] in fetch_pr_labels(repo, number)
-                except GitHubBusError:
+                except GitHubBusError as exc:
+                    _record_sync_failure(exc)
                     continue
                 if present:
                     started = _parse_iso(previous["dispatched_at"])
@@ -2607,7 +2631,8 @@ def trigger_candidate_full_ci(
                 continue
             try:
                 recovery_labels = fetch_pr_labels(repo, number)
-            except GitHubBusError:
+            except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 continue
             if previous and label in recovery_labels:
                 # 移除回執不明，仍見原標籤時不得再移除一次。
@@ -2620,6 +2645,7 @@ def trigger_candidate_full_ci(
         try:
             observation = candidate_pr_observation(repo, number)
         except GitHubBusError as exc:
+            _record_sync_failure(exc)
             if recheck:
                 continue
             if existing_state in {"triggered", "dispatching"}:
@@ -2948,7 +2974,8 @@ def trigger_candidate_full_ci(
                     continue
                 try:
                     current_labels = fetch_pr_labels(repo, number)
-                except GitHubBusError:
+                except GitHubBusError as exc:
+                    _record_sync_failure(exc)
                     continue
                 label_present = label in current_labels
                 unobserved_retries = int(existing.get("unobserved_recovery_attempts") or 0)
@@ -3079,7 +3106,8 @@ def trigger_candidate_full_ci(
                 continue
             try:
                 current_labels = fetch_pr_labels(repo, number)
-            except GitHubBusError:
+            except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 continue
             labels_fetched = True
             label_present = label in current_labels
@@ -3155,6 +3183,7 @@ def trigger_candidate_full_ci(
             try:
                 current_labels = fetch_pr_labels(repo, number)
             except GitHubBusError as exc:
+                _record_sync_failure(exc)
                 _record_full_ci_trigger_retry(
                     config, bus_state, entry, task_id, number, candidate_sha,
                     method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
@@ -3222,6 +3251,7 @@ def trigger_candidate_full_ci(
                 try:
                     current_labels = fetch_pr_labels(repo, number)
                 except GitHubBusError as exc:
+                    _record_sync_failure(exc)
                     if existing_state == "removing_stale_label":
                         _record_full_ci_trigger_retry(
                             config, bus_state, entry, task_id, number, candidate_sha,
@@ -3262,6 +3292,7 @@ def trigger_candidate_full_ci(
                 try:
                     run_gh(["pr", "edit", str(number), "--repo", repo, "--remove-label", label])
                 except GitHubBusError as exc:
+                    _record_sync_failure(exc, kind="error")
                     _record_full_ci_trigger_retry(
                         config, bus_state, entry, task_id, number, candidate_sha,
                         method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
@@ -3280,7 +3311,8 @@ def trigger_candidate_full_ci(
                     try:
                         fresh = candidate_pr_observation(repo, number)
                         fresh_gate = _candidate_full_ci_gate(config, entry, repo, number, task, fresh)
-                    except GitHubBusError:
+                    except GitHubBusError as exc:
+                        _record_sync_failure(exc)
                         continue
                     if _shadow_recovery_proof(config, repo, number, task, fresh, fresh_gate) != proof:
                         continue
@@ -3309,6 +3341,7 @@ def trigger_candidate_full_ci(
         try:
             _add_full_ci_label(repo, number, label)
         except GitHubBusError as exc:
+            _record_sync_failure(exc, kind="error")
             _record_full_ci_trigger_retry(
                 config, bus_state, entry, task_id, number, candidate_sha,
                 method=method, label=label, error=str(exc), backoff_schedule=backoff_schedule,
@@ -3973,6 +4006,7 @@ def evaluate_merge_readiness(repo: str, number: int, observation: dict[str, Any]
     try:
         facts = _merge_facts(repo, number)
     except GitHubBusError as exc:
+        _record_sync_failure(exc)
         return result("merge_requirements_lookup_failed", f"Cannot read merge requirements: {exc}")
     if facts["base"] != observation.get("baseRefName"):
         # 規則屬於另一個目標分支，不能當成這次觀測的資格。
@@ -4099,7 +4133,8 @@ def _comparable_attempt(entry: dict[str, Any], current: dict[str, Any]) -> dict[
 def _merge_eligibility(repo: str, number: int, base: Any) -> dict[str, Any] | None:
     try:
         facts = _merge_facts(repo, number)
-    except GitHubBusError:
+    except GitHubBusError as exc:
+        _record_sync_failure(exc)
         return None
     return facts["eligibility"] if facts["base"] == base else None
 
@@ -4152,6 +4187,7 @@ def request_candidate_auto_merge(
         try:
             observation = candidate_pr_observation(repo, number)
         except GitHubBusError as exc:
+            _record_sync_failure(exc)
             _defer_auto_merge(config, entry, task, number, "pr_lookup_failed", f"Cannot verify PR head: {exc}")
             continue
         base_sha = _integration_tip(config)
@@ -4268,6 +4304,8 @@ def request_candidate_auto_merge(
             run_gh(["pr", "merge", str(number), "--repo", repo, "--auto", "--squash", "--match-head-commit", candidate_sha])
         except GitHubBusError as exc:
             reason = _merge_refusal_reason(str(exc))
+            if isinstance(exc, GitHubBusOffline) or not reason:
+                _record_sync_failure(exc)
             entry["auto_merge_attempt"] = {
                 **attempt,
                 "outcome": "refused" if reason else "unknown",
@@ -4699,6 +4737,9 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
                     "github_repo": repo,
                 },
             )
+            _record_sync_failure(exc)
+            if isinstance(exc, GitHubBusOffline) and _SYNC_FAILURES.get() is not None:
+                raise
 
     for task_id, task in blocked_tasks.items():
         blocker = blocker_by_task.get(task_id)
@@ -4716,6 +4757,9 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
                     "github_repo": repo,
                 },
             )
+            _record_sync_failure(exc)
+            if isinstance(exc, GitHubBusOffline) and _SYNC_FAILURES.get() is not None:
+                raise
 
     if (config.get("github_bus", {}) or {}).get("close_resolved_issues", True):
         for task_id, entry in bus_state.get("tasks", {}).items():
@@ -4729,11 +4773,17 @@ def sync_outbound(config: dict[str, Any], bus_state: dict[str, Any], status: dic
     return changed
 
 
-def should_skip_for_offline_backoff(config: dict[str, Any], bus_state: dict[str, Any]) -> bool:
+def should_skip_for_offline_backoff(
+    config: dict[str, Any],
+    bus_state: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> bool:
     offline_until = _parse_iso(bus_state.get("offline_until"))
     if not offline_until:
         return False
-    return _iso_now_dt() < offline_until
+    current = now if now is not None else _iso_now_dt()
+    return current < offline_until
 
 
 def mark_offline(config: dict[str, Any], bus_state: dict[str, Any], error: str) -> None:
@@ -4824,31 +4874,74 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bool:
+@dataclass(frozen=True)
+class GitHubSyncResult:
+    changed: bool
+    status: str  # "succeeded" | "skipped" | "offline" | "failed" | "disabled"
+    reason: str | None = None
+    error: str | None = None
+
+
+def github_sync_skip_reason(config: dict[str, Any]) -> str | None:
+    """Return why sync_github_bus_result will return without calling GitHub."""
     bus_cfg = config.get("github_bus", {}) or {}
     if not bus_cfg.get("enabled", False):
-        return False
-
-    bus_state = load_bus_state(config)
+        return "disabled"
+    try:
+        bus_state = load_bus_state(config)
+    except KeyError:
+        return None
     if should_skip_for_offline_backoff(config, bus_state):
-        return False
-
+        return "offline_backoff"
     last_sync = _parse_iso(bus_state.get("last_sync_at"))
     interval = int(bus_cfg.get("poll_interval_seconds", 30))
     if last_sync and (_iso_now_dt() - last_sync).total_seconds() < interval:
-        return False
+        return "poll_interval"
+    return None
+
+
+def sync_github_bus_result(
+    config: dict[str, Any],
+    runtime_state: dict[str, Any],
+    *,
+    before_sync: Callable[[], None] | None = None,
+) -> GitHubSyncResult:
+    bus_cfg = config.get("github_bus", {}) or {}
+    if not bus_cfg.get("enabled", False):
+        return GitHubSyncResult(False, "disabled", reason="disabled")
+
+    bus_state = load_bus_state(config)
+    now = _iso_now_dt()
+    if should_skip_for_offline_backoff(config, bus_state, now=now):
+        return GitHubSyncResult(
+            False,
+            "skipped",
+            reason="offline_backoff",
+            error=bus_state.get("last_error"),
+        )
+
+    last_sync = _parse_iso(bus_state.get("last_sync_at"))
+    interval = int(bus_cfg.get("poll_interval_seconds", 30))
+    if last_sync and (now - last_sync).total_seconds() < interval:
+        return GitHubSyncResult(False, "skipped", reason="poll_interval")
+
+    if before_sync is not None:
+        before_sync()
 
     repo = infer_repo_slug(config, bus_state)
     if not repo:
-        mark_offline(config, bus_state, "Could not infer GitHub repo slug from config or git remote.")
+        error = "Could not infer GitHub repo slug from config or git remote."
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(False, "offline", reason="missing_repo", error=error)
 
     status = load_status(config)
     bus_state["repo"] = repo
 
+    failures: list[tuple[str, str]] = []
+    token = _SYNC_FAILURES.set(failures)
+    changed = False
     try:
-        changed = False
         changed = sync_outbound(config, bus_state, status, runtime_state, repo) or changed
         status = load_status(config)
         changed = reconcile_candidate_lifecycle(config, bus_state, status, repo) or changed
@@ -4863,18 +4956,37 @@ def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bo
         status = load_status(config)
         changed = poll_issue_comments(config, bus_state, status, repo) or changed
         status = load_status(config)
+        offline_msgs = [msg for kind, msg in failures if kind == "offline"]
+        error_msgs = [msg for kind, msg in failures if kind != "offline"]
+        if offline_msgs:
+            mark_offline(config, bus_state, offline_msgs[0])
+            save_bus_state(config, bus_state)
+            return GitHubSyncResult(changed, "offline", reason="offline", error=offline_msgs[0])
+        if error_msgs:
+            bus_state["offline_until"] = None
+            bus_state["last_error"] = None
+            save_bus_state(config, bus_state)
+            return GitHubSyncResult(changed, "failed", reason="error", error=error_msgs[0])
         bus_state["offline_until"] = None
         bus_state["last_error"] = None
         save_bus_state(config, bus_state)
-        return changed
+        return GitHubSyncResult(changed, "succeeded")
     except GitHubBusOffline as exc:
-        mark_offline(config, bus_state, str(exc))
+        error = str(exc)
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(changed, "offline", reason="offline", error=error)
     except Exception as exc:  # pragma: no cover - defensive bus isolation
-        mark_offline(config, bus_state, f"GitHub bus error: {trim_text(str(exc), 600)}")
+        error = f"GitHub bus error: {trim_text(str(exc), 600)}"
+        mark_offline(config, bus_state, error)
         save_bus_state(config, bus_state)
-        return False
+        return GitHubSyncResult(changed, "offline", reason="error", error=error)
+    finally:
+        _SYNC_FAILURES.reset(token)
+
+
+def sync_github_bus(config: dict[str, Any], runtime_state: dict[str, Any]) -> bool:
+    return sync_github_bus_result(config, runtime_state).changed
 
 
 if __name__ == "__main__":

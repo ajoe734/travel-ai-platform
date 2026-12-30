@@ -216,6 +216,46 @@ class ProviderPauseCliTests(unittest.TestCase):
             written = json.loads((root / ".orchestrator" / "state.json").read_text())
             self.assertIn(f"identity:claude2:{FINGERPRINT}", written["provider_pauses"])
 
+    def test_clear_waits_for_state_lock_and_preserves_concurrent_changes(self) -> None:
+        from control_plane.infra.runtime_repo import (
+            load_runtime_state,
+            runtime_state_lock,
+            save_runtime_state,
+        )
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root, config_file = self._root(
+                tmpdir,
+                pauses={
+                    "claude": {"schema": 3, "scope": "lane", "lane_id": "claude", "kind": "auth"},
+                },
+                report=self._report(),
+            )
+            config = json.loads(config_file.read_text(encoding="utf-8"))
+            with runtime_state_lock(config):
+                proc = subprocess.Popen(
+                    [sys.executable, str(SCRIPT), "--config", str(config_file), "clear", "claude"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                time.sleep(0.15)
+                self.assertIsNone(proc.poll(), "provider-pause.py did not wait for runtime_state_lock")
+                concurrent = load_runtime_state(config)
+                concurrent.setdefault("provider_pauses", {})["gemini"] = {
+                    "schema": 3, "scope": "lane", "lane_id": "gemini", "kind": "auth",
+                }
+                concurrent.setdefault("workers", {})["concurrent-run"] = {
+                    "run_id": "concurrent-run", "task_id": "T-1", "status": "running", "pid": 999999,
+                }
+                save_runtime_state(config, concurrent)
+            stdout, stderr = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, stderr or stdout)
+            written = json.loads((root / ".orchestrator" / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(written["provider_pauses"]), {"gemini"})
+            self.assertIn("concurrent-run", written["workers"])
+
 
 if __name__ == "__main__":
     unittest.main()

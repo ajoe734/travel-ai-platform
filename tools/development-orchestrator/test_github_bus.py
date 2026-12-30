@@ -6457,3 +6457,142 @@ class IntegrationTipTests(unittest.TestCase):
             tree = git("rev-parse", "HEAD^{tree}")
             git("update-ref", "refs/remotes/origin/dev", tree)
             self.assertEqual(github_bus._integration_tip(config), "")
+
+
+class GitHubSyncResultTests(unittest.TestCase):
+    def _config(self, root: Path, *, enabled: bool = True) -> dict:
+        status_path = root / "ai-status.json"
+        status_path.write_text('{"tasks": []}\n', encoding="utf-8")
+        return {
+            "github_bus": {
+                "enabled": enabled,
+                "repo": "example/repo",
+                "poll_interval_seconds": 30,
+                "offline_backoff_seconds": 300,
+            },
+            "paths": {
+                "status_file": str(status_path),
+                "github_bus_state": str(root / "github-bus-state.json"),
+                "activity_log": str(root / "activity.jsonl"),
+            },
+        }
+
+    def test_distinguishes_disabled_offline_skipped_and_succeeded(self) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            disabled_cfg = self._config(root, enabled=False)
+            self.assertEqual(github_bus.github_sync_skip_reason(disabled_cfg), "disabled")
+            disabled = github_bus.sync_github_bus_result(disabled_cfg, {})
+            self.assertEqual(disabled.status, "disabled")
+            self.assertFalse(disabled.changed)
+
+            cfg = self._config(root, enabled=True)
+            Path(cfg["paths"]["status_file"]).write_text(
+                json.dumps({"tasks": [{"id": "T-1", "status": "in_progress"}]}),
+                encoding="utf-8",
+            )
+            Path(cfg["paths"]["github_bus_state"]).write_text(
+                json.dumps(
+                    {
+                        **github_bus.default_bus_state(),
+                        "repo": "example/repo",
+                        "tasks": {"T-1": {"ops_issue": {"number": 42}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(github_bus.github_sync_skip_reason(cfg))
+
+            def timeout_gh(args: list[str], **_kwargs) -> subprocess.CompletedProcess:
+                raise subprocess.TimeoutExpired(["gh", *args], 30)
+
+            with (
+                mock.patch.object(github_bus, "run_gh_process", side_effect=timeout_gh),
+                mock.patch.object(github_bus, "sync_outbound", return_value=False),
+                mock.patch.object(github_bus, "reconcile_candidate_lifecycle", return_value=False),
+                mock.patch.object(github_bus, "poll_pr_reviews", return_value=False),
+                mock.patch.object(github_bus, "trigger_candidate_full_ci", return_value=False),
+                mock.patch.object(github_bus, "request_candidate_auto_merge", return_value=False),
+                mock.patch.object(github_bus, "utc_now", return_value="2027-01-01T00:00:00Z"),
+                mock.patch.object(github_bus, "_iso_now_dt", return_value=now),
+            ):
+                offline = github_bus.sync_github_bus_result(cfg, {})
+            self.assertEqual(offline.status, "offline")
+            self.assertFalse(offline.changed)
+
+            with mock.patch.object(github_bus, "_iso_now_dt", return_value=now):
+                self.assertEqual(github_bus.github_sync_skip_reason(cfg), "offline_backoff")
+                skipped_offline = github_bus.sync_github_bus_result(cfg, {})
+            self.assertEqual(skipped_offline.status, "skipped")
+            self.assertEqual(skipped_offline.reason, "offline_backoff")
+
+            later = datetime(2027, 1, 1, 0, 10, 0, tzinfo=timezone.utc)
+            with (
+                mock.patch.object(github_bus, "sync_outbound", return_value=True),
+                mock.patch.object(github_bus, "reconcile_candidate_lifecycle", return_value=False),
+                mock.patch.object(github_bus, "poll_pr_reviews", return_value=False),
+                mock.patch.object(github_bus, "trigger_candidate_full_ci", return_value=False),
+                mock.patch.object(github_bus, "request_candidate_auto_merge", return_value=False),
+                mock.patch.object(github_bus, "poll_issue_comments", return_value=False),
+                mock.patch.object(github_bus, "utc_now", return_value="2027-01-01T00:10:00Z"),
+                mock.patch.object(github_bus, "_iso_now_dt", return_value=later),
+            ):
+                succeeded = github_bus.sync_github_bus_result(cfg, {})
+            self.assertEqual(succeeded.status, "succeeded")
+            self.assertTrue(succeeded.changed)
+
+            with mock.patch.object(github_bus, "_iso_now_dt", return_value=later):
+                self.assertEqual(github_bus.github_sync_skip_reason(cfg), "poll_interval")
+                skipped_interval = github_bus.sync_github_bus_result(cfg, {})
+                self.assertFalse(github_bus.sync_github_bus(cfg, {}))
+            self.assertEqual(skipped_interval.status, "skipped")
+            self.assertEqual(skipped_interval.reason, "poll_interval")
+
+    def test_sync_github_bus_result_aggregates_inner_outbound_offline_and_error(self) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        for mode, expected_status in (("timeout", "offline"), ("error", "failed")):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    cfg = self._config(Path(tmpdir), enabled=True)
+                    cfg["github_bus"]["templates"] = {
+                        "ops_issue": "tools/development-orchestrator/templates/github_ops_issue.md"
+                    }
+                    Path(cfg["paths"]["status_file"]).write_text(
+                        json.dumps({"tasks": [{"id": "T-BLK", "status": "blocked"}]}),
+                        encoding="utf-8",
+                    )
+                    Path(cfg["paths"]["github_bus_state"]).write_text(
+                        json.dumps({**github_bus.default_bus_state(), "repo": "example/repo"}),
+                        encoding="utf-8",
+                    )
+
+                    def fake_gh(args: list[str], **_kwargs) -> subprocess.CompletedProcess:
+                        if "issue" in args and "list" in args:
+                            if mode == "timeout":
+                                raise subprocess.TimeoutExpired(["gh", *args], 30)
+                            return subprocess.CompletedProcess(["gh", *args], 1, "", "HTTP 500")
+                        return subprocess.CompletedProcess(["gh", *args], 0, "[]", "")
+
+                    with (
+                        mock.patch.object(github_bus, "run_gh_process", side_effect=fake_gh),
+                        mock.patch.object(github_bus, "utc_now", return_value="2027-01-01T00:00:00Z"),
+                        mock.patch.object(github_bus, "_iso_now_dt", return_value=now),
+                    ):
+                        result = github_bus.sync_github_bus_result(cfg, {})
+
+                    self.assertEqual(result.status, expected_status)
+                    activity = Path(cfg["paths"]["activity_log"]).read_text(encoding="utf-8")
+                    self.assertIn("github_ops_issue_failed", activity)
+                    bus_state = json.loads(
+                        Path(cfg["paths"]["github_bus_state"]).read_text(encoding="utf-8")
+                    )
+                    if expected_status == "offline":
+                        self.assertIsNotNone(bus_state.get("offline_until"))
+                    else:
+                        self.assertIsNone(bus_state.get("offline_until"))
+                        self.assertIn("HTTP 500", result.error or "")

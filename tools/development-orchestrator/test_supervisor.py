@@ -2137,15 +2137,24 @@ class RunOnceSupervisorStateTests(unittest.TestCase):
                 "last_heartbeat_at": "2026-04-06T04:17:26Z",
             },
         }
+        import copy
+        import itertools
+
         saved_state: dict[str, object] = {}
 
         def capture_save(_config: dict[str, object], state: dict[str, object]) -> None:
             saved_state.clear()
-            saved_state.update(state)
+            saved_state.update(copy.deepcopy(state))
+
+        def load_snapshot(_config: dict[str, object]) -> dict[str, object]:
+            return copy.deepcopy(saved_state if saved_state else initial_state)
+
+        clock = itertools.chain(["2026-04-06T05:00:00Z"], itertools.repeat("2026-04-06T05:00:01Z"))
 
         with (
             mock.patch.object(supervisor, "write_supervisor_pid"),
-            mock.patch.object(supervisor, "load_runtime_state", side_effect=[dict(initial_state), dict(initial_state)]),
+            mock.patch.object(supervisor, "utc_now", side_effect=lambda: next(clock)),
+            mock.patch.object(supervisor, "load_runtime_state", side_effect=load_snapshot),
             mock.patch.object(supervisor, "load_status", return_value={"tasks": [], "execution_mode": "supervisor_managed_execution"}),
             mock.patch.object(supervisor, "prune_stale_approvals", return_value=False),
             mock.patch.object(supervisor, "load_provider_report", return_value={}),
@@ -2163,8 +2172,10 @@ class RunOnceSupervisorStateTests(unittest.TestCase):
             supervisor.run_once(config, watch=True, replay=False)
 
         self.assertEqual(saved_state["supervisor"]["pid"], os.getpid())
-        self.assertIsNotNone(saved_state["supervisor"]["last_heartbeat_at"])
-        self.assertEqual(saved_state["supervisor"]["started_at"], saved_state["supervisor"]["last_heartbeat_at"])
+        self.assertEqual(saved_state["supervisor"]["started_at"], "2026-04-06T05:00:00Z")
+        self.assertEqual(saved_state["supervisor"]["last_heartbeat_at"], "2026-04-06T05:00:01Z")
+        self.assertEqual(saved_state["supervisor"]["tick"]["started_at"], "2026-04-06T05:00:00Z")
+        self.assertEqual(saved_state["supervisor"]["tick"]["completed_at"], "2026-04-06T05:00:01Z")
 
     def test_run_once_can_skip_pid_file_management(self) -> None:
         config = {

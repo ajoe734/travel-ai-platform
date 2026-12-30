@@ -2144,3 +2144,248 @@ class AgyStreamProductiveEventCountTests(unittest.TestCase):
         """
         line = json.dumps({"event": "result", "result": {"message": "Task complete"}})
         self.assertIsNone(supervisor._agy_stream_productive_event_count(line))
+
+
+class TrimWorkerHistoryTests(unittest.TestCase):
+    def test_preserves_older_active_lease_over_newer_completed_history(self) -> None:
+        from control_plane.domain.worker_lifecycle import trim_worker_history
+
+        now = datetime(2027, 1, 1, 0, 1, 0, tzinfo=timezone.utc)
+        state = {
+            "queue": {"events": {}},
+            "workers": {
+                "alive": {"run_id": "alive", "status": "running", "last_event_at": "2027-01-01T00:00:00Z"},
+                "done": {"run_id": "done", "status": "completed", "last_event_at": "2027-01-01T00:01:00Z"},
+            },
+        }
+        trim_worker_history(state, 1, now=now)
+        self.assertEqual(set(state["workers"]), {"alive"})
+
+    def test_preserves_unexpired_cooldowns_and_active_lease_under_default_cap(self) -> None:
+        from control_plane.domain.worker_lifecycle import trim_worker_history
+
+        now = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        future = "2027-01-01T00:10:00Z"
+        past = "2026-12-31T23:50:00Z"
+        workers: dict[str, dict] = {
+            "alive": {"run_id": "alive", "status": "running", "last_event_at": "2026-12-31T23:00:00Z"},
+        }
+        for i in range(199):
+            workers[f"cool-{i}"] = {
+                "run_id": f"cool-{i}",
+                "status": "completed",
+                "terminal_outcome": "progress",
+                "redispatch_after": future,
+                "last_event_at": "2026-12-31T23:59:00Z",
+            }
+        for i in range(5):
+            workers[f"old-{i}"] = {
+                "run_id": f"old-{i}",
+                "status": "completed",
+                "redispatch_after": past,
+                "last_event_at": "2027-01-01T00:00:00Z",
+            }
+        state = {"queue": {"events": {}}, "workers": workers}
+        trim_worker_history(state, 200, now=now)
+        self.assertIn("alive", state["workers"])
+        for i in range(199):
+            self.assertIn(f"cool-{i}", state["workers"])
+        for i in range(5):
+            self.assertNotIn(f"old-{i}", state["workers"])
+        self.assertEqual(len(state["workers"]), 200)
+
+    def test_preserves_rotated_worker_for_open_queue_event_and_zero_cap(self) -> None:
+        from control_plane.domain.worker_lifecycle import trim_worker_history
+
+        now = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        state = {
+            "queue": {"events": {"evt-open": {"status": "queued"}, "evt-done": {"status": "completed"}}},
+            "workers": {
+                "rotated-open": {
+                    "run_id": "rotated-open",
+                    "status": "rotated",
+                    "queue_event_id": "evt-open",
+                    "last_event_at": "2026-12-31T00:00:00Z",
+                },
+                "done-old": {
+                    "run_id": "done-old",
+                    "status": "completed",
+                    "queue_event_id": "evt-done",
+                    "last_event_at": "2027-01-01T00:00:00Z",
+                },
+                "unknown-status": {
+                    "run_id": "unknown-status",
+                    "status": "custom_pending",
+                    "last_event_at": "2026-12-30T00:00:00Z",
+                },
+            },
+        }
+        trim_worker_history(state, 0, now=now)
+        self.assertEqual(set(state["workers"]), {"rotated-open", "unknown-status"})
+
+
+class PollWorkersAllowLaunchTests(EvidenceOutputIsolation, unittest.TestCase):
+    def _config(self) -> dict:
+        return {
+            "schema": {
+                "tasks_path": "tasks",
+                "task_id_field": "id",
+                "assignee_field": "owner",
+                "reviewer_field": "reviewer",
+            },
+            "supervisor": {"stall_after_seconds": 300},
+            "ready_dispatcher": {
+                "active_worker_statuses": ["running", "started", "waiting_approval", "suspended_approval", "manual_pending", "retry_backoff"],
+                "dependency_done_statuses": ["done"],
+            },
+            "providers": {
+                "claude": {"delivery_mode": "claude_cli", "retry": {"max_attempts": 0, "fallback_mode": "file_inbox"}},
+                "gemini": {"delivery_mode": "antigravity"},
+            },
+            "agents": {
+                "claude": {"id": "claude", "display_name": "Claude", "provider": "claude"},
+                "gemini": {"id": "gemini", "display_name": "Gemini", "provider": "gemini"},
+            },
+        }
+
+    def test_reap_only_pass_skips_provider_probe_retry_and_approval_resume(self) -> None:
+        config = self._config()
+        state = {
+            "queue": {"events": {"evt-apr": {"status": "manual_pending"}}},
+            "workers": {
+                "apr-run": {
+                    "run_id": "apr-run",
+                    "task_id": "T-1",
+                    "provider": "claude",
+                    "agent_id": "claude",
+                    "status": "suspended_approval",
+                    "queue_event_id": "evt-apr",
+                    "pid": 1111,
+                    "session_id": "sess-1",
+                    "last_event_at": "2027-01-01T00:00:00Z",
+                    "request_snapshot": {"reason": "owned_in_progress_dispatch", "metadata": {"mode": "execution"}},
+                }
+            },
+        }
+        approval = {"pending": [], "history": [{"approval_id": "apr-1", "worker_run_id": "apr-run", "decision": "allow"}]}
+        status = {"tasks": [{"id": "T-1", "status": "in_progress", "owner": "Claude", "reviewer": "Codex"}]}
+        with (
+            mock.patch.object(supervisor, "load_approval_state", return_value=approval),
+            mock.patch.object(supervisor, "load_status", return_value=status),
+            mock.patch.object(supervisor, "load_provider_report", side_effect=AssertionError("must not probe")),
+            mock.patch.object(supervisor, "retry_due_workers", side_effect=AssertionError("must not retry")),
+            mock.patch.object(supervisor, "resume_claude_worker", side_effect=AssertionError("must not resume")),
+            mock.patch.object(supervisor, "pid_is_alive", return_value=False),
+        ):
+            supervisor.poll_workers(config, state, None, allow_launch=False)
+        self.assertEqual(state["workers"]["apr-run"]["status"], "suspended_approval")
+        self.assertNotIn("last_approval_id", state["workers"]["apr-run"])
+
+    def test_reap_only_pass_defers_fallback_and_rotation_without_spawning(self) -> None:
+        config = self._config()
+        # 1. File inbox fallback deferred via retry_backoff + deferred_delivery_mode.
+        worker = {
+            "run_id": "run-fb",
+            "task_id": "T-FB",
+            "provider": "claude",
+            "agent_id": "claude",
+            "status": "running",
+            "queue_event_id": "evt-fb",
+            "pid": 2222,
+            "retry_count": 0,
+            "last_event_at": "2027-01-01T00:00:00Z",
+            "request_snapshot": {"reason": "owned_in_progress_dispatch", "metadata": {"mode": "execution"}},
+        }
+        state = {"queue": {"events": {"evt-fb": {"status": "started"}}}, "workers": {"run-fb": worker}}
+        fake_req = mock.Mock(task_id="T-FB", agent_id="claude")
+        with (
+            mock.patch.object(supervisor, "request_for_worker", return_value=fake_req),
+            mock.patch.object(supervisor, "worker_retry_settings", return_value={"max_attempts": 0, "fallback_mode": "file_inbox"}),
+            mock.patch.object(supervisor, "maybe_reassign_task_after_worker_failure", return_value=None),
+            mock.patch.object(supervisor, "record_worker_evidence", return_value="ev-1"),
+            mock.patch.object(supervisor, "start_worker_for_request", side_effect=AssertionError("must not spawn")),
+        ):
+            handled, changed = supervisor.maybe_trigger_retry_or_fallback(
+                config, state, {}, worker, "transient timeout", allow_launch=False
+            )
+        self.assertTrue(handled)
+        self.assertTrue(changed)
+        self.assertEqual(worker["status"], "retry_backoff")
+        self.assertEqual(worker["deferred_delivery_mode"], "file_inbox")
+
+        # 2. Rotation deferred by re-queueing its event for process_queue,
+        # which later redispatches once and records rotation_redispatch_run_id.
+        rot_worker = {
+            "run_id": "run-rot",
+            "task_id": "T-ROT",
+            "provider": "gemini",
+            "agent_id": "gemini",
+            "status": "running",
+            "queue_event_id": "evt-rot",
+            "pid": 3333,
+            "attempt_count": 1,
+            "last_event_at": "2027-01-01T00:00:00Z",
+            "metadata": {"rotation_slot": "primary"},
+        }
+        rot_event = {
+            "event_id": "evt-rot",
+            "task_id": "T-ROT",
+            "target_agent": "gemini",
+            "target_display_name": "Gemini",
+            "provider": "gemini",
+            "reason": "owned_in_progress_dispatch",
+            "message": "continue after rotation",
+            "metadata": {
+                "mode": "execution",
+                "task": {"id": "T-ROT", "status": "in_progress", "owner": "Gemini"},
+            },
+        }
+        rot_state = {
+            "queue": {"events": {"evt-rot": {"status": "started", "processed_at": "2027-01-01T00:00:00Z"}}},
+            "workers": {"run-rot": rot_worker},
+        }
+        with (
+            mock.patch.object(supervisor, "_antigravity_rotation_for_worker", return_value={"enabled": True, "cooldown_seconds": 60}),
+            mock.patch.object(supervisor, "request_for_worker", return_value=mock.Mock(task_id="T-ROT", agent_id="gemini")),
+            mock.patch.object(supervisor, "record_rotation_cooldown", return_value={"fallback_until": 0}),
+            mock.patch.object(supervisor, "terminate_worker_pid"),
+            mock.patch.object(supervisor, "record_worker_evidence", return_value="ev-2"),
+            mock.patch.object(supervisor, "start_worker_for_request", side_effect=AssertionError("must not spawn")),
+        ):
+            handled = supervisor.maybe_rotate_antigravity_lane(
+                config, rot_state, {}, rot_worker, {"kind": "quota_terminal"}, "quota hit",
+                authorized=True, allow_launch=False,
+            )
+        self.assertTrue(handled)
+        self.assertEqual(rot_worker["status"], "rotated")
+        self.assertEqual(rot_state["queue"]["events"]["evt-rot"]["status"], "queued")
+
+        def fake_start(_cfg, st, _report, _req, **_kwargs):
+            st["workers"]["run-rot-2"] = {
+                "run_id": "run-rot-2",
+                "task_id": "T-ROT",
+                "provider": "gemini",
+                "agent_id": "gemini",
+                "status": "running",
+                "queue_event_id": "evt-rot",
+                "parent_run_id": _kwargs.get("parent_run_id"),
+                "attempt_count": _kwargs.get("attempt_count"),
+                "last_event_at": "2027-01-01T00:01:00Z",
+            }
+            return True, "run-rot-2", {}
+
+        with (
+            mock.patch.object(supervisor, "load_status", return_value={"tasks": [{"id": "T-ROT", "status": "in_progress", "owner": "Gemini"}]}),
+            mock.patch.object(supervisor, "load_event_queue", return_value=[rot_event]),
+            mock.patch.object(supervisor, "stale_dispatch_skip_message", return_value=None),
+            mock.patch.object(supervisor, "disk_guard_dispatch_blocked", return_value=False),
+            mock.patch.object(supervisor, "build_request", return_value=mock.Mock(task_id="T-ROT", agent_id="gemini")),
+            mock.patch.object(supervisor, "start_worker_for_request", side_effect=fake_start) as start_mock,
+        ):
+            supervisor.process_queue(config, rot_state, {})
+            supervisor.process_queue(config, rot_state, {})
+        start_mock.assert_called_once()
+        self.assertEqual(start_mock.call_args.kwargs.get("parent_run_id"), "run-rot")
+        self.assertEqual(start_mock.call_args.kwargs.get("activity_type"), "antigravity_rotation_redispatch")
+        self.assertEqual(rot_worker.get("rotation_redispatch_run_id"), "run-rot-2")
+        self.assertEqual(rot_state["queue"]["events"]["evt-rot"]["status"], "started")
