@@ -269,6 +269,7 @@ def test_support_explicit_denial_and_uncovered_condition(fact, relation, expecte
     evidence = dict(citations=[dict(chunk=passage)])
     assert complete(EvidenceJudge(client, "synthetic", 5.0), "假日可以借腳踏車嗎？", evidence) == expected
     assert json.loads(sent[3]["input"])["passage"] == passage
+    assert "涵蓋所問時段" in sent[3]["instructions"]
 
 
 def test_support_reply_must_follow_its_schema():
@@ -501,6 +502,9 @@ def test_independent_parts_of_question_keep_only_confirmed_sources(second, kept)
     assert [json.loads(body["input"]) for body in sent[2:]] == [
         dict(version="1.0", question=query, passage=p) for p in passages]
     assert all("獨立回答其中一項" in body["instructions"] for body in sent[2:])
+    for body in sent[2:]:
+        assert "逐一比對所有子問" in body["instructions"]
+        assert "只看這一筆 passage 能否得知 question 的答案" not in body["instructions"]
 
 
 def test_independent_parts_distinguish_unmet_threshold_from_other_offer():
@@ -515,4 +519,5 @@ def test_independent_parts_distinguish_unmet_threshold_from_other_offer():
     assert len(sent) == 4
     for body in sent[2:]:
         assert "未達門檻" in body["instructions"]
+        assert "判斷的是能否作答" in body["instructions"]
         assert "其他對象" in body["instructions"]
