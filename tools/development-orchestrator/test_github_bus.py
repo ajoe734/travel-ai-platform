@@ -6550,3 +6550,49 @@ class GitHubSyncResultTests(unittest.TestCase):
                 self.assertFalse(github_bus.sync_github_bus(cfg, {}))
             self.assertEqual(skipped_interval.status, "skipped")
             self.assertEqual(skipped_interval.reason, "poll_interval")
+
+    def test_sync_github_bus_result_aggregates_inner_outbound_offline_and_error(self) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime(2027, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        for mode, expected_status in (("timeout", "offline"), ("error", "failed")):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    cfg = self._config(Path(tmpdir), enabled=True)
+                    cfg["github_bus"]["templates"] = {
+                        "ops_issue": "tools/development-orchestrator/templates/github_ops_issue.md"
+                    }
+                    Path(cfg["paths"]["status_file"]).write_text(
+                        json.dumps({"tasks": [{"id": "T-BLK", "status": "blocked"}]}),
+                        encoding="utf-8",
+                    )
+                    Path(cfg["paths"]["github_bus_state"]).write_text(
+                        json.dumps({**github_bus.default_bus_state(), "repo": "example/repo"}),
+                        encoding="utf-8",
+                    )
+
+                    def fake_gh(args: list[str], **_kwargs) -> subprocess.CompletedProcess:
+                        if "issue" in args and "list" in args:
+                            if mode == "timeout":
+                                raise subprocess.TimeoutExpired(["gh", *args], 30)
+                            return subprocess.CompletedProcess(["gh", *args], 1, "", "HTTP 500")
+                        return subprocess.CompletedProcess(["gh", *args], 0, "[]", "")
+
+                    with (
+                        mock.patch.object(github_bus, "run_gh_process", side_effect=fake_gh),
+                        mock.patch.object(github_bus, "utc_now", return_value="2027-01-01T00:00:00Z"),
+                        mock.patch.object(github_bus, "_iso_now_dt", return_value=now),
+                    ):
+                        result = github_bus.sync_github_bus_result(cfg, {})
+
+                    self.assertEqual(result.status, expected_status)
+                    activity = Path(cfg["paths"]["activity_log"]).read_text(encoding="utf-8")
+                    self.assertIn("github_ops_issue_failed", activity)
+                    bus_state = json.loads(
+                        Path(cfg["paths"]["github_bus_state"]).read_text(encoding="utf-8")
+                    )
+                    if expected_status == "offline":
+                        self.assertIsNotNone(bus_state.get("offline_until"))
+                    else:
+                        self.assertIsNone(bus_state.get("offline_until"))
+                        self.assertIn("HTTP 500", result.error or "")

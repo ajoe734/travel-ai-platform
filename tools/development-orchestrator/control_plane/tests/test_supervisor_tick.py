@@ -16,7 +16,11 @@ from typing import Any
 from unittest import mock
 
 from control_plane.infra.queue_repo import enqueue_event
-from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
+from control_plane.infra.runtime_repo import (
+    load_runtime_state,
+    save_runtime_state,
+    update_runtime_state,
+)
 from control_plane.runtime import supervisor_runtime as supervisor
 from control_plane.usecases import supervisor_tick
 from control_plane.usecases.supervisor_tick import (
@@ -505,27 +509,38 @@ class PersistedTickProgressTests(unittest.TestCase):
         )
 
     def test_lease_added_by_another_process_survives_without_reviving_reaped_ones(self) -> None:
-        for port in ("cleanup_inactive_worker_worktrees", "sync_github_bus"):
-            for name, ending in self.endings():
-                with self.subTest(during=port, ending=name):
-                    self.setUp()
-                    stale = load_runtime_state(self.config)
+        for watch in (True, False):
+            for port in ("cleanup_inactive_worker_worktrees", "sync_github_bus"):
+                for name, ending in self.endings():
+                    with self.subTest(watch=watch, during=port, ending=name):
+                        self.setUp()
+                        stale = load_runtime_state(self.config)
 
-                    def slow(*_args: Any) -> bool:
-                        # Loaded before this tick reaped "exited".
-                        stale["workers"]["other"] = worker_record(
-                            "other", "T-HELD", self.alive.pid
-                        )
-                        save_runtime_state(self.config, stale)
-                        if ending is not None:
-                            raise ending
-                        return False
+                        def slow(*_args: Any) -> bool:
+                            # Loaded before this tick reaped "exited" (and before watch init).
+                            stale["workers"]["other"] = worker_record(
+                                "other", "T-HELD", self.alive.pid
+                            )
+                            stale["provider_pauses"]["codex"] = {
+                                "kind": "auth",
+                                "scope": "lane",
+                                "lane_id": "codex",
+                                "reason": "maintenance",
+                            }
+                            save_runtime_state(self.config, stale)
+                            if ending is not None:
+                                raise ending
+                            return False
 
-                    self.run_to(ending, watch=False, **{port: slow})
-                    workers = self.on_disk()["workers"]
-                    self.assertEqual(workers["other"]["status"], "running")
-                    self.assertEqual(workers["alive"]["status"], "running")
-                    self.assertEqual(workers["exited"]["status"], "completed")
+                        self.run_to(ending, watch=watch, **{port: slow})
+                        state = self.on_disk()
+                        workers = state["workers"]
+                        self.assertEqual(workers["other"]["status"], "running")
+                        self.assertEqual(workers["alive"]["status"], "running")
+                        self.assertEqual(workers["exited"]["status"], "completed")
+                        self.assertIn("codex", state["provider_pauses"])
+                        if watch:
+                            self.assertTrue(state.get("initialized_at"))
 
     def test_new_lease_is_visible_during_sync_and_after_interrupted_launch(self) -> None:
         def launch(_config: Any, state: dict[str, Any], _report: Any) -> bool:
@@ -990,6 +1005,780 @@ class PersistedTickProgressTests(unittest.TestCase):
                 self.on_disk()["supervisor"]["tick"]["github_sync"]["reason"],
                 "poll_interval",
             )
+
+    def test_premature_exit_commits_before_stale_provider_probe(self) -> None:
+        import provider_permissions
+
+        for watch in (True, False):
+            with self.subTest(watch=watch):
+                self.setUp()
+                self.config["supervisor"]["provider_capabilities_refresh_interval_seconds"] = 60
+                self.config["chair_review"]["enabled"] = False
+                self.config["worker_reassignment"]["enabled"] = True
+                Path(self.config["paths"]["provider_capabilities"]).write_text(
+                    json.dumps({"generated_at": "2020-01-01T00:00:00Z", "providers": {}}),
+                    encoding="utf-8",
+                )
+                state = load_runtime_state(self.config)
+                state["workers"]["exited"].update(
+                    {"task_id": "T-HELD", "agent_id": "claude2", "provider": "claude2"}
+                )
+                save_runtime_state(self.config, state)
+                started_at = self.advance(60)
+                seen: list[dict[str, Any]] = []
+
+                def blocked_probe(*_args: Any, **_kwargs: Any) -> Any:
+                    seen.append(self.on_disk())
+                    return subprocess.CompletedProcess([], 1, "", "unavailable")
+
+                real_load_report = supervisor.load_provider_report
+                with mock.patch.object(
+                    provider_permissions, "run_command", side_effect=blocked_probe
+                ):
+                    self.run_once(watch=watch, load_provider_report=real_load_report)
+
+                self.assertTrue(seen, "stale provider report did not trigger probe")
+                self.assertEqual(seen[0]["supervisor"]["last_heartbeat_at"], started_at)
+                self.assertEqual(seen[0]["supervisor"]["pid"], os.getpid())
+                self.assertEqual(seen[0]["workers"]["exited"]["status"], "failed")
+                self.assertEqual(seen[0]["supervisor"]["tick"]["completed_stage"], "reconcile")
+                self.assertEqual(seen[0]["supervisor"]["tick"]["active_stage"], "dispatch")
+
+    def test_failure_signal_reassignment_waits_for_provider_report(self) -> None:
+        self.config["chair_review"]["enabled"] = False
+        self.config["worker_reassignment"]["enabled"] = True
+        self.config["worker_reassignment"]["owner_fallbacks"] = {
+            "Claude2": ["Claude", "Gemini"]
+        }
+        self.config["supervisor"]["provider_capabilities_refresh_interval_seconds"] = 3600
+        Path(self.config["paths"]["provider_capabilities"]).write_text(
+            json.dumps(
+                {
+                    "generated_at": "2027-01-01T00:00:00Z",
+                    "providers": {
+                        "claude": {"auth_ready": False, "installed": True},
+                        "gemini": {"auth_ready": True, "installed": True},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        log_path = Path(self.config["paths"]["state_file"]).parent / "exited-401.log"
+        log_path.write_text("API Error: 401 Unauthorized\n", encoding="utf-8")
+        state = load_runtime_state(self.config)
+        state["workers"]["exited"].update(
+            {
+                "task_id": "T-HELD",
+                "agent_id": "claude2",
+                "provider": "claude2",
+                "log_path": str(log_path),
+            }
+        )
+        save_runtime_state(self.config, state)
+        picked: list[tuple[str, str, str]] = []
+
+        def fake_reassign(
+            _cfg: dict[str, Any],
+            *,
+            task_id: str,
+            new_owner: str,
+            new_reviewer: str,
+            **_kwargs: Any,
+        ) -> bool:
+            picked.append((task_id, new_owner, new_reviewer))
+            return True
+
+        with mock.patch.object(
+            supervisor, "persist_task_reassignment", side_effect=fake_reassign
+        ):
+            self.run_once(watch=False)
+
+        self.assertEqual(picked, [("T-HELD", "Gemini", "Codex")])
+        self.assertEqual(self.on_disk()["workers"]["exited"]["status"], "reassigned")
+
+    def test_normal_completion_and_disabled_reassignment_do_not_reassign(self) -> None:
+        import provider_permissions
+
+        for case in ("normal_completion", "reassignment_disabled"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.config["supervisor"]["provider_capabilities_refresh_interval_seconds"] = 60
+                self.config["chair_review"]["enabled"] = False
+                if case == "reassignment_disabled":
+                    self.config["worker_reassignment"]["enabled"] = False
+                    self.config["worker_reassignment"]["reassign_on_terminal_failure"] = False
+                    state = load_runtime_state(self.config)
+                    state["workers"]["exited"].update(
+                        {"task_id": "T-HELD", "agent_id": "claude2", "provider": "claude2"}
+                    )
+                    save_runtime_state(self.config, state)
+                    expected_status = "failed"
+                else:
+                    expected_status = "completed"
+                Path(self.config["paths"]["provider_capabilities"]).write_text(
+                    json.dumps({"generated_at": "2020-01-01T00:00:00Z", "providers": {}}),
+                    encoding="utf-8",
+                )
+                seen: list[dict[str, Any]] = []
+
+                def blocked_probe(*_args: Any, **_kwargs: Any) -> Any:
+                    seen.append(self.on_disk())
+                    return subprocess.CompletedProcess([], 1, "", "unavailable")
+
+                with (
+                    mock.patch.object(
+                        provider_permissions, "run_command", side_effect=blocked_probe
+                    ),
+                    mock.patch.object(
+                        supervisor,
+                        "persist_task_reassignment",
+                        side_effect=AssertionError("must not reassign"),
+                    ),
+                ):
+                    self.run_once(watch=False, load_provider_report=supervisor.load_provider_report)
+
+                self.assertTrue(seen)
+                self.assertEqual(seen[0]["workers"]["exited"]["status"], expected_status)
+                self.assertEqual(self.on_disk()["workers"]["exited"]["status"], expected_status)
+
+    def test_pause_and_concurrent_lease_revalidate_before_delivery(self) -> None:
+        class FakeResult:
+            ok = True
+            mode = "test"
+            adapter = "test"
+            run_id = "new"
+            session_id = None
+            resume_token = None
+            pr_url = None
+            session_url = None
+            command = None
+            log_path = None
+            payload_path = None
+            notes = ""
+            metadata: dict[str, Any] = {}
+            manual_confirmation_required = False
+            auto_delivered = True
+            error = None
+
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+
+            def as_dict(self) -> dict[str, Any]:
+                return {}
+
+        for kind in ("queue", "retry"):
+            for hook in ("none", "cleanup", "workspace", "concurrent_lease"):
+                if kind == "retry" and hook == "concurrent_lease":
+                    continue
+                with self.subTest(kind=kind, hook=hook):
+                    self.setUp()
+                    event = held_event()
+                    enqueue_event(self.config, event)
+                    if kind == "retry":
+                        state = load_runtime_state(self.config)
+                        due = worker_record("due-retry", "T-HELD", self.alive.pid)
+                        due.update(
+                            {
+                                "agent_id": "claude2",
+                                "provider": "claude2",
+                                "status": "retry_backoff",
+                                "queue_event_id": event["event_id"],
+                                "next_retry_at": "2020-01-01T00:00:00Z",
+                                "request_snapshot": {},
+                            }
+                        )
+                        state["workers"]["due-retry"] = due
+                        save_runtime_state(self.config, state)
+                    delivered: list[str] = []
+
+                    def inject(*_args: Any, **_kwargs: Any) -> bool:
+                        if hook in ("cleanup", "workspace"):
+                            update_runtime_state(
+                                self.config,
+                                lambda s: supervisor.pause_provider(
+                                    s,
+                                    "claude2",
+                                    "maintenance",
+                                    kind="capacity",
+                                    reset_seconds=600,
+                                ),
+                            )
+                        elif hook == "concurrent_lease":
+                            other = worker_record("other-live", "T-HELD", self.alive.pid)
+                            other.update(
+                                {
+                                    "agent_id": "claude2",
+                                    "provider": "claude2",
+                                    "queue_event_id": event["event_id"],
+                                }
+                            )
+                            update_runtime_state(
+                                self.config,
+                                lambda s: s["workers"].__setitem__("other-live", other),
+                            )
+                        return False
+
+                    class FakeAdapter:
+                        def deliver(self_adapter: Any, req: Any) -> Any:
+                            delivered.append(req.task_id)
+                            return FakeResult(self.alive.pid)
+
+                    def fake_workspace(*_args: Any, **_kwargs: Any) -> Any:
+                        if hook in ("workspace", "concurrent_lease"):
+                            inject()
+                        return (
+                            Path(self.config["paths"]["state_file"]).parent,
+                            "b",
+                            "dev",
+                            "existing_worktree",
+                        )
+
+                    with (
+                        mock.patch.object(
+                            supervisor, "ensure_execution_workspace", side_effect=fake_workspace
+                        ),
+                        mock.patch.object(
+                            supervisor, "build_adapter", return_value=FakeAdapter()
+                        ),
+                    ):
+                        self.run_once(
+                            watch=False,
+                            **(
+                                {"cleanup_inactive_worker_worktrees": inject}
+                                if hook == "cleanup"
+                                else {}
+                            ),
+                        )
+
+                    disk = self.on_disk()
+                    if hook == "none":
+                        self.assertEqual(delivered, ["T-HELD"])
+                        self.assertEqual(disk["workers"]["new"]["status"], "running")
+                    else:
+                        self.assertEqual(delivered, [])
+                        self.assertNotIn("new", disk["workers"])
+                        if hook == "concurrent_lease":
+                            running_held = [
+                                w
+                                for w in disk["workers"].values()
+                                if w.get("task_id") == "T-HELD" and w.get("status") == "running"
+                            ]
+                            self.assertEqual(len(running_held), 1)
+                        elif kind == "queue":
+                            self.assertEqual(
+                                disk["queue"]["events"][event["event_id"]]["status"],
+                                "waiting_capacity",
+                            )
+                        else:
+                            self.assertEqual(
+                                disk["workers"]["due-retry"]["status"], "retry_backoff"
+                            )
+
+    def test_rotation_and_approval_resume_defer_on_pause_or_concurrent_lease(self) -> None:
+        # 1. Rotation defers cleanly to waiting_capacity instead of pausing/failing lane.
+        self.config["providers"]["gemini"] = {
+            "adapter": "antigravity",
+            "antigravity": {
+                "model_rotation": {
+                    "enabled": True,
+                    "primary": "m1",
+                    "fallback": "m2",
+                    "cooldown_seconds": 900,
+                }
+            },
+        }
+        self.config["agents"]["gemini"] = {
+            "id": "gemini",
+            "display_name": "Gemini",
+            "provider": "gemini",
+            "adapter": "antigravity",
+        }
+        event = held_event()
+        event.update(
+            {
+                "event_id": "evt-rot",
+                "target_agent": "gemini",
+                "target_display_name": "Gemini",
+                "provider": "gemini",
+            }
+        )
+        enqueue_event(self.config, event)
+        state = load_runtime_state(self.config)
+        rot_worker = worker_record("rot-1", "T-HELD", self.alive.pid)
+        rot_worker.update(
+            {
+                "agent_id": "gemini",
+                "provider": "gemini",
+                "queue_event_id": "evt-rot",
+                "metadata": {"rotation_slot": "primary"},
+            }
+        )
+        state["workers"]["rot-1"] = rot_worker
+        save_runtime_state(self.config, state)
+        with (
+            mock.patch.object(supervisor, "terminate_worker_pid", return_value=True),
+            mock.patch.object(supervisor, "record_rotation_cooldown", return_value={}),
+            mock.patch.object(
+                supervisor,
+                "start_worker_for_request",
+                return_value=(False, "resource_admission:provider_paused", None),
+            ),
+        ):
+            handled = supervisor.maybe_rotate_antigravity_lane(
+                self.config,
+                state,
+                {"providers": {}},
+                rot_worker,
+                {"kind": "capacity", "label": "capacity"},
+                "429",
+                authorized=True,
+                allow_launch=True,
+            )
+        self.assertTrue(handled)
+        self.assertEqual(rot_worker["status"], "rotated")
+        self.assertEqual(state["queue"]["events"]["evt-rot"]["status"], "waiting_capacity")
+        self.assertNotIn("gemini", state["provider_pauses"])
+
+        # 2. Approval resume re-reads disk and keeps suspended_approval on pause.
+        state = load_runtime_state(self.config)
+        app_worker = worker_record("app-1", "T-HELD", 999999)
+        app_worker.update(
+            {
+                "agent_id": "claude2",
+                "provider": "claude2",
+                "status": "suspended_approval",
+                "mode": "claude_cli",
+                "session_id": "sess-1",
+                "queue_event_id": "evt-app",
+                "request_snapshot": {"metadata": {"task": {"id": "T-HELD"}}},
+            }
+        )
+        state["workers"]["app-1"] = app_worker
+        save_runtime_state(self.config, state)
+        # Another process pauses claude2 after state was loaded.
+        update_runtime_state(
+            self.config,
+            lambda s: supervisor.pause_provider(
+                s, "claude2", "maintenance", kind="capacity", reset_seconds=600
+            ),
+        )
+        with (
+            mock.patch.object(supervisor, "worker_supports_approval_resume", return_value=True),
+            mock.patch.object(
+                supervisor,
+                "resume_claude_worker",
+                side_effect=AssertionError("must not resume while paused"),
+            ),
+        ):
+            stop, _changed = supervisor.handle_worker_approval_state(
+                self.config,
+                state,
+                {"providers": {}},
+                app_worker,
+                pending=[],
+                resolved=[{"approval_id": "apr-1", "decision": "allow"}],
+                alive=False,
+                allow_launch=True,
+            )
+        self.assertTrue(stop)
+        self.assertEqual(app_worker["status"], "suspended_approval")
+        self.assertIsNone(app_worker.get("last_approval_id"))
+
+    def test_real_provider_pause_cli_clear_wins_over_reason_hint_hydration(self) -> None:
+        config_path = Path(self.config["paths"]["state_file"]).parent / "cli-config-hint.json"
+        config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        Path(self.config["paths"]["provider_capabilities"]).write_text(
+            json.dumps(
+                {
+                    "generated_at": "2027-01-01T00:00:00Z",
+                    "providers": {
+                        "gemini": {
+                            "auth_ready": True,
+                            "installed": True,
+                            "identity": {"fingerprint": "fp-g"},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        state = load_runtime_state(self.config)
+        state["provider_pauses"]["gemini"] = {
+            "schema": 3,
+            "scope": "lane",
+            "lane_id": "gemini",
+            "kind": "quota",
+            "resume_at": None,
+            "reason": "retry time of Jan 1, 2099 12:58 AM.",
+        }
+        save_runtime_state(self.config, state)
+        cli_script = TOOL_DIR / "bin" / "provider-pause.py"
+
+        def clear_via_cli(*_args: Any) -> bool:
+            result = subprocess.run(
+                [sys.executable, str(cli_script), "--config", str(config_path), "clear", "gemini"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            self.assertNotIn("gemini", self.on_disk()["provider_pauses"])
+            return False
+
+        self.run_once(watch=False, cleanup_inactive_worker_worktrees=clear_via_cli)
+        self.assertNotIn("gemini", self.on_disk()["provider_pauses"])
+
+        # Paired control: a genuinely new fault recorded after external clear survives.
+        state = load_runtime_state(self.config)
+        state["provider_pauses"]["gemini"] = {
+            "schema": 3,
+            "scope": "lane",
+            "lane_id": "gemini",
+            "kind": "quota",
+            "resume_at": None,
+            "reason": "retry time of Jan 1, 2099 12:58 AM.",
+        }
+        save_runtime_state(self.config, state)
+
+        def clear_then_new_fault(_cfg: Any, cur_state: dict[str, Any], *_args: Any) -> bool:
+            clear_via_cli()
+            supervisor.pause_provider(
+                cur_state, "gemini", "new 429 fault", kind="capacity", reset_seconds=600
+            )
+            return False
+
+        self.run_once(watch=False, cleanup_inactive_worker_worktrees=clear_then_new_fault)
+        self.assertEqual(
+            self.on_disk()["provider_pauses"]["gemini"]["reason"], "new 429 fault"
+        )
+
+    def test_github_sync_boundary_crossing_uses_single_skip_decision(self) -> None:
+        import github_bus
+
+        for case in ("poll_interval", "offline_until"):
+            for first_offset in (0, 1):
+                with self.subTest(case=case, first_offset=first_offset):
+                    self.setUp()
+                    self.config["github_bus"].update(
+                        {
+                            "enabled": True,
+                            "repo": "example/repo",
+                            "poll_interval_seconds": 30,
+                        }
+                    )
+                    bus = {
+                        "version": 1,
+                        "repo": "example/repo",
+                        "last_sync_at": None,
+                        "offline_until": None,
+                        "last_error": None,
+                        "processed_review_ids": [],
+                        "processed_comment_ids": [],
+                        "processed_webhook_deliveries": [],
+                        "tasks": {},
+                    }
+                    if case == "poll_interval":
+                        bus["last_sync_at"] = (
+                            (self.now - timedelta(seconds=29))
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                        )
+                    else:
+                        bus["offline_until"] = (
+                            (self.now + timedelta(seconds=1))
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                        )
+                    Path(self.config["paths"]["github_bus_state"]).write_text(
+                        json.dumps(bus), encoding="utf-8"
+                    )
+                    times = iter(
+                        [
+                            self.now + timedelta(seconds=first_offset),
+                            self.now + timedelta(seconds=1),
+                        ]
+                    )
+                    seen: list[tuple[bool, str | None, str | None]] = []
+
+                    def fake_outbound(*_args: Any) -> bool:
+                        disk = self.on_disk()
+                        seen.append(
+                            (
+                                "new" in disk["workers"],
+                                disk["supervisor"]["tick"].get("active_stage"),
+                                disk["supervisor"]["tick"].get("completed_stage"),
+                            )
+                        )
+                        raise supervisor.SupervisorShutdown(signal.SIGTERM)
+
+                    def launch(_cfg: Any, st: dict[str, Any], _report: Any) -> bool:
+                        st["workers"]["new"] = worker_record(
+                            "new", "T-ALIVE", self.alive.pid
+                        )
+                        return True
+
+                    state_path = self.state_path.resolve()
+                    real_replace = Path.replace
+                    replaces: list[str] = []
+
+                    def counting_replace(self_path: Path, target: Any) -> Path:
+                        if Path(target).resolve() == state_path:
+                            replaces.append(str(target))
+                        return real_replace(self_path, target)
+
+                    with (
+                        mock.patch.object(Path, "replace", new=counting_replace),
+                        mock.patch.object(
+                            github_bus,
+                            "_iso_now_dt",
+                            side_effect=lambda: next(
+                                times, self.now + timedelta(seconds=1)
+                            ),
+                        ),
+                        mock.patch.object(
+                            github_bus, "sync_outbound", side_effect=fake_outbound
+                        ),
+                    ):
+                        if first_offset == 0:
+                            self.run_once(
+                                watch=False,
+                                process_queue=launch,
+                                sync_github_bus=supervisor._sync_github_bus_for_tick,
+                                github_sync_skip_reason=supervisor._github_sync_skip_reason_for_tick,
+                            )
+                        else:
+                            with self.assertRaises(supervisor.SupervisorShutdown):
+                                self.run_once(
+                                    watch=False,
+                                    process_queue=launch,
+                                    sync_github_bus=supervisor._sync_github_bus_for_tick,
+                                    github_sync_skip_reason=supervisor._github_sync_skip_reason_for_tick,
+                                )
+
+                    tick = self.on_disk()["supervisor"]["tick"]
+                    if first_offset == 0:
+                        self.assertEqual(seen, [])
+                        self.assertEqual(len(replaces), 2)
+                        expected_reason = (
+                            "poll_interval" if case == "poll_interval" else "offline_backoff"
+                        )
+                        self.assertEqual(tick["github_sync"]["reason"], expected_reason)
+                    else:
+                        self.assertEqual(seen, [(True, "github_sync", "dispatch")])
+                        self.assertEqual(tick["last_failure"]["stage"], "github_sync")
+
+    def test_mark_supervisor_stopped_includes_unsaved_state_and_failure(self) -> None:
+        self.addCleanup(supervisor_tick._UNSAVED.clear)
+        new_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"]
+        )
+        self.addCleanup(new_proc.wait)
+        self.addCleanup(new_proc.kill)
+        real_save = supervisor.supervisor_tick_ports().save_runtime_state
+        saves = 0
+
+        def full(*args: Any) -> None:
+            nonlocal saves
+            saves += 1
+            if saves > 1:
+                raise OSError(28, "No space left on device")
+            real_save(*args)
+
+        def launch(_cfg: Any, st: dict[str, Any], _report: Any) -> bool:
+            st["workers"]["new"] = worker_record("new", "T-HELD", new_proc.pid)
+            return True
+
+        self.run_once(save_runtime_state=full, process_queue=launch)
+        termed: list[int] = []
+        with mock.patch.object(
+            supervisor,
+            "terminate_worker_pids",
+            side_effect=lambda pids: termed.extend(pids) or {p: True for p in pids},
+        ):
+            supervisor.mark_supervisor_stopped(
+                self.config,
+                reason="signal:SIGTERM",
+                signum=signal.SIGTERM,
+                terminate_workers=True,
+            )
+
+        self.assertIn(new_proc.pid, termed)
+        disk = self.on_disk()
+        self.assertEqual(disk["workers"]["new"]["status"], "interrupted")
+        self.assertIsNone(disk["workers"]["new"]["pid"])
+        self.assertEqual(disk["workers"]["new"]["stopped_pid"], new_proc.pid)
+        self.assertEqual(disk["supervisor"]["tick"]["last_failure"]["stage"], "dispatch")
+        self.assertEqual(supervisor_tick._UNSAVED, {})
+
+    def test_mark_supervisor_stopped_preserves_concurrent_lease_added_during_termination(
+        self,
+    ) -> None:
+        other_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)"]
+        )
+        self.addCleanup(other_proc.wait)
+        self.addCleanup(other_proc.kill)
+        termed: list[int] = []
+
+        def terminate_with_concurrent_launch(pids: list[int]) -> dict[int, bool]:
+            termed.extend(pids)
+            update_runtime_state(
+                self.config,
+                lambda s: s["workers"].__setitem__(
+                    "other", worker_record("other", "T-HELD", other_proc.pid)
+                ),
+            )
+            return {p: True for p in pids}
+
+        with mock.patch.object(
+            supervisor,
+            "terminate_worker_pids",
+            side_effect=terminate_with_concurrent_launch,
+        ):
+            supervisor.mark_supervisor_stopped(
+                self.config,
+                reason="signal:SIGTERM",
+                signum=signal.SIGTERM,
+                terminate_workers=True,
+            )
+
+        self.assertNotIn(other_proc.pid, termed)
+        disk = self.on_disk()
+        self.assertEqual(disk["workers"]["alive"]["status"], "interrupted")
+        self.assertIsNone(disk["workers"]["alive"]["pid"])
+        self.assertEqual(disk["workers"]["other"]["status"], "running")
+        self.assertEqual(disk["workers"]["other"]["pid"], other_proc.pid)
+
+    def test_github_sync_blocked_task_issue_list_timeout_backoff_and_recovery(self) -> None:
+        import github_bus
+
+        self.config["github_bus"].update(
+            {
+                "enabled": True,
+                "repo": "example/repo",
+                "poll_interval_seconds": 30,
+                "offline_backoff_seconds": 300,
+            }
+        )
+        Path(self.config["paths"]["status_file"]).write_text(
+            json.dumps(
+                {
+                    "execution_mode": "supervisor_managed_execution",
+                    "tasks": [
+                        {
+                            "id": "T-BLK",
+                            "title": "blocked",
+                            "status": "blocked",
+                            "owner": "Claude",
+                            "reviewer": "Codex",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        Path(self.config["paths"]["github_bus_state"]).write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "repo": "example/repo",
+                    "last_sync_at": None,
+                    "offline_until": None,
+                    "last_error": None,
+                    "processed_review_ids": [],
+                    "processed_comment_ids": [],
+                    "processed_webhook_deliveries": [],
+                    "tasks": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        should_timeout = {"value": True}
+
+        def fake_gh(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess:
+            if should_timeout["value"] and "issue" in args and "list" in args:
+                raise subprocess.TimeoutExpired(["gh", *args], 30)
+            if "issue" in args and "create" in args:
+                return subprocess.CompletedProcess(
+                    ["gh", *args], 0, "https://github.com/example/repo/issues/7\n", ""
+                )
+            return subprocess.CompletedProcess(["gh", *args], 0, "[]", "")
+
+        def run_with_real_bus() -> dict[str, Any]:
+            with (
+                mock.patch.object(github_bus, "run_gh_process", side_effect=fake_gh),
+                mock.patch.object(github_bus, "utc_now", side_effect=self.clock),
+                mock.patch.object(github_bus, "_iso_now_dt", side_effect=lambda: self.now),
+            ):
+                self.run_once(
+                    watch=False,
+                    sync_github_bus=supervisor._sync_github_bus_for_tick,
+                    github_sync_skip_reason=supervisor._github_sync_skip_reason_for_tick,
+                )
+            return self.on_disk()["supervisor"]["tick"]
+
+        tick1 = run_with_real_bus()
+        self.assertEqual(tick1["github_sync"]["status"], "offline")
+        self.assertNotIn("last_github_sync_at", tick1)
+        activity = Path(self.config["paths"]["activity_log"]).read_text(encoding="utf-8")
+        self.assertIn("github_ops_issue_failed", activity)
+
+        self.advance(10)
+        tick2 = run_with_real_bus()
+        self.assertEqual(tick2["github_sync"]["status"], "skipped")
+        self.assertEqual(tick2["github_sync"]["reason"], "offline_backoff")
+        self.assertNotIn("last_github_sync_at", tick2)
+
+        should_timeout["value"] = False
+        self.advance(360)
+        recovered_at = self.clock()
+        tick3 = run_with_real_bus()
+        self.assertEqual(tick3["github_sync"]["status"], "succeeded")
+        self.assertEqual(tick3["last_github_sync_at"], recovered_at)
+
+    def test_occupancy_and_retry_timestamps_recomputed_after_absorb(self) -> None:
+        # 1. Worker added during sync updates final mode_occupancy.execution.running.
+        def add_second_worker(*_args: Any) -> bool:
+            update_runtime_state(
+                self.config,
+                lambda s: s["workers"].__setitem__(
+                    "w2", worker_record("w2", "T-HELD", self.alive.pid)
+                ),
+            )
+            return False
+
+        self.run_once(watch=False, sync_github_bus=add_second_worker)
+        disk = self.on_disk()
+        running = sum(
+            1 for w in disk["workers"].values() if w.get("status") == "running"
+        )
+        self.assertEqual(running, 2)
+        self.assertEqual(disk["supervisor"]["mode_occupancy"]["execution"]["running"], 2)
+
+        # 2. Retry after disk reclaim refreshes completed_at/completed_stage_at/last_heartbeat_at.
+        self.setUp()
+        real_save = supervisor.supervisor_tick_ports().save_runtime_state
+        saves = 0
+
+        def flaky(*args: Any) -> None:
+            nonlocal saves
+            saves += 1
+            if saves == 3:
+                raise OSError(28, "temp full")
+            real_save(*args)
+
+        def reclaim(*_args: Any) -> bool:
+            self.advance(90)
+            return True
+
+        self.run_once(
+            watch=False, save_runtime_state=flaky, maintain_disk_guard=reclaim
+        )
+        expected_at = self.clock()
+        sup = self.on_disk()["supervisor"]
+        self.assertEqual(sup["last_heartbeat_at"], expected_at)
+        self.assertEqual(sup["tick"]["completed_at"], expected_at)
+        self.assertEqual(sup["tick"]["completed_stage_at"], expected_at)
 
 
 def stop_process_group(pid: int) -> None:

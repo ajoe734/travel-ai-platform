@@ -256,6 +256,9 @@ def prune_worker_records(state: dict[str, Any]) -> None:
         if is_active_worker(worker):
             keep[run_id] = worker
             continue
+        if worker.get("deferred_reassignment"):
+            keep[run_id] = worker
+            continue
         if status == "completed" and str(worker.get("redispatch_after") or "").strip():
             resume_at = parse_iso_utc(worker.get("redispatch_after"))
             if resume_at is not None and resume_at > datetime.now(timezone.utc):
