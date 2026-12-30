@@ -334,9 +334,13 @@ class EvidenceJudge:
         elif chosen.status != "FOUND":
             return chosen
 
+        instructions = _SUBJECT_CHECK
+        if len(supports) > 1:
+            instructions += ("若 question 有多項子問，這一筆能獨立回答其中一項即可，不必回答全部。"
+                             "仍須符合該項的對象與條件，不可借用其他片段補足。")
         checked = {}
         for n in answers:
-            checked[n] = yield from self._same_subject(query, chunks[n - 1], limit)
+            checked[n] = yield from self._same_subject(query, chunks[n - 1], limit, instructions)
         answers = {n: item for n, item in answers.items() if checked[n]}
         kept = tuple(n for n in supports if n in answers)
         if not kept:
@@ -349,15 +353,15 @@ class EvidenceJudge:
         # 模型可能漏看矛盾。沒有寫出答案的片段須先確認所寫的是同一事物。
         pairs = _contradicting(query, chunks, kept, answers)
         for k in sorted({k for _, k in pairs} - set(checked)):
-            checked[k] = yield from self._same_subject(query, chunks[k - 1], limit)
+            checked[k] = yield from self._same_subject(query, chunks[k - 1], limit, instructions)
         pairs = {pair for pair in pairs if checked[pair[1]]}
         if pairs:
             return EvidenceVerdict("CONFLICT", tuple(sorted({n for pair in pairs for n in pair})))
         return EvidenceVerdict("FOUND", kept, tuple(answers[n][0] for n in kept))
 
-    def _same_subject(self, query, text, limit):
+    def _same_subject(self, query, text, limit, instructions):
         """只送這一筆片段，其他片段內的指令因此影響不到結果。"""
-        reply = yield from self._ask(_SUBJECT_CHECK, "evidence_subject_1_0", _SUBJECT, query, dict(passage=text), limit)
+        reply = yield from self._ask(instructions, "evidence_subject_1_0", _SUBJECT, query, dict(passage=text), limit)
         if reply["same"] != "YES":
             return False
         passage = _normalize_name(text)

@@ -486,3 +486,18 @@ def test_inference_is_not_a_stated_fact(passage, fact, expected):
     seen, names = judge(reply, (passage,))
     assert seen == (EvidenceVerdict("FOUND", (1,), (fact,)) if expected == "FOUND" else EvidenceVerdict("NO_ANSWER"))
     assert names == list(STEPS[:3 if expected == "FOUND" else 2])
+
+
+@pytest.mark.parametrize("second,kept", [("YES", (1, 2)), ("NO", (1,))])
+def test_independent_parts_of_question_keep_only_confirmed_sources(second, kept):
+    passages = ("自行車租借至下午五點。", "自行車租借免押金。")
+    third = {text: dict(SUBJECT, asked="自行車", same=same) for text, same in zip(passages, ("YES", second))}
+    client, sent = judge_client(steps(
+        verdict("FOUND", 1, 2), judge_reviews([(passages[0], "五點"), (passages[1], "免押金")], "FOUND", [1, 2]), third))
+    query = "自行車可以借到幾點？要押金嗎？"
+    evidence = dict(citations=[dict(chunk=p) for p in passages])
+    assert complete(EvidenceJudge(client, "synthetic", 5.0), query, evidence) == EvidenceVerdict(
+        "FOUND", kept, tuple(passages[n - 1] for n in kept))
+    assert [json.loads(body["input"]) for body in sent[2:]] == [
+        dict(version="1.0", question=query, passage=p) for p in passages]
+    assert all("獨立回答其中一項" in body["instructions"] for body in sent[2:])
