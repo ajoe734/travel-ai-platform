@@ -49,6 +49,7 @@ from connectors.messaging.text import (
 from connectors.types import SideEffect
 from services.conversations.handoff import AiOutput
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject
+from services.conversations.inbound import _inbox_replay
 from services.conversations.outbound import OrderTerms, ReplyAccess, ScaleLookup, prepare_reply
 from specs.full_v1.shared.thread_scope import check_lease, check_proposal
 from specs.full_v1.shared.validation import validate
@@ -1344,6 +1345,21 @@ class ExternalCloseResult:
     work_mutation_authorized: bool = False
 
 
+def _external_close_session(
+    thread: dict[str, Any], adapter: TextChannelAdapter,
+    envelope: VerifiedExternalConversationCloseEnvelope, session_id: str,
+) -> dict[str, Any]:
+    session, conversation = _resolve_session_and_conversation(thread, adapter, session_id)
+    if (
+        conversation["external_ref"] != envelope.external_conversation_ref
+        or session["provider_session_ref"] != envelope.provider_session_ref
+    ):
+        raise ScopeMismatchError(
+            "external close envelope does not match session conversation or provider_session_ref"
+        )
+    return session
+
+
 def apply_external_conversation_close(
     *,
     adapter: TextChannelAdapter,
@@ -1365,16 +1381,7 @@ def apply_external_conversation_close(
         raise EnvelopeValidationError("open_work_ids must be a tuple of non-blank strings")
 
     prior_projection = _validate_thread(thread, adapter)
-    session, conversation = _resolve_session_and_conversation(
-        prior_projection, adapter, session_id
-    )
-    if (
-        conversation["external_ref"] != envelope.external_conversation_ref
-        or session["provider_session_ref"] != envelope.provider_session_ref
-    ):
-        raise ScopeMismatchError(
-            "external close envelope does not match session conversation or provider_session_ref"
-        )
+    session = _external_close_session(prior_projection, adapter, envelope, session_id)
 
     previous_status = session["status"]
     session["status"] = "CLOSED"
@@ -1474,29 +1481,9 @@ def persist_external_conversation_close(
     if tenant != adapter.tenant_id or environment != adapter.environment:
         raise ScopeMismatchError("adapter scope does not match database store scope")
 
+    # 收件前仍須核對來源綁定。只有可套用的收據才建立關單投影。
     current_thread = load_text_thread_state(conn, thread_id=thread_id)
-    case_ids = [item["id"] for item in current_thread["cases"]]
-    if case_ids:
-        open_work_ids = tuple(
-            str(row[0])
-            for row in conn.execute(
-                """SELECT id::text FROM work
-                   WHERE tenant_id=%s AND case_id = ANY(%s::uuid[])
-                     AND status NOT IN ('COMPLETED', 'CANCELLED', 'FAILED')
-                   ORDER BY id""",
-                (tenant, case_ids),
-            )
-        )
-    else:
-        open_work_ids = ()
-
-    close_result = apply_external_conversation_close(
-        adapter=adapter,
-        thread=current_thread,
-        envelope=envelope,
-        session_id=session_id,
-        open_work_ids=open_work_ids,
-    )
+    _external_close_session(current_thread, adapter, envelope, session_id)
     close_binding: dict[str, Any] = {
         "tenant_id": tenant,
         "account_id": adapter.account_id,
@@ -1528,21 +1515,32 @@ def persist_external_conversation_close(
         raw_hash=raw_hash,
         raw_payload=raw_payload,
     )
-    inbox_row = inbox_res.require_row()
-    stored_inbox_id = inbox_row["id"]
-    if inbox_res.outcome == outbox_inbox_repository.InboxOutcome.CONFLICT:
-        return DurableExternalCloseResult("CONFLICT", stored_inbox_id, None)
-    if inbox_res.outcome == outbox_inbox_repository.InboxOutcome.DUPLICATE:
-        status = inbox_row.get("processing_status")
-        if status == "QUARANTINED":
-            return DurableExternalCloseResult("CONFLICT", stored_inbox_id, None)
-        if status == "PROCESSED":
-            return DurableExternalCloseResult("DUPLICATE", stored_inbox_id, None)
-        if status != "RECEIVED":
-            raise RuntimeError("inbox close event is not eligible for recovery")
-    elif inbox_res.outcome != outbox_inbox_repository.InboxOutcome.CREATED:
-        raise RuntimeError("unknown inbox outcome")
+    stored_inbox_id, replay = _inbox_replay(inbox_res, event_name="close event")
+    if replay is not None:
+        return DurableExternalCloseResult(replay, stored_inbox_id)
 
+    case_ids = [item["id"] for item in current_thread["cases"]]
+    if case_ids:
+        open_work_ids = tuple(
+            str(row[0])
+            for row in conn.execute(
+                """SELECT id::text FROM work
+                   WHERE tenant_id=%s AND case_id = ANY(%s::uuid[])
+                     AND status NOT IN ('COMPLETED', 'CANCELLED', 'FAILED')
+                   ORDER BY id""",
+                (tenant, case_ids),
+            )
+        )
+    else:
+        open_work_ids = ()
+
+    close_result = apply_external_conversation_close(
+        adapter=adapter,
+        thread=current_thread,
+        envelope=envelope,
+        session_id=session_id,
+        open_work_ids=open_work_ids,
+    )
     outbox_payload: dict[str, Any] = {
         "thread_id": thread_id,
         "session_id": session_id,
