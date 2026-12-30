@@ -610,3 +610,27 @@ def test_subject_match_still_needs_applicable_conditions(monkeypatch, query, ask
     seen = _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], query)
     assert seen[:3] == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"))
     assert seen[3] == STEPS
+
+
+@pytest.mark.parametrize("coverage", ["EXPLICIT", "UNSPECIFIED"])
+def test_both_channels_keep_shared_conditions_across_parts(monkeypatch, coverage):
+    parts = ["When does kayak rental end on Sunday?", "Is a deposit required?"]
+    query = " ".join(parts)
+    hours = "週日獨木舟租借至下午四點。"
+    deposit = "週日獨木舟免押金。" if coverage == "EXPLICIT" else "週一獨木舟免押金。"
+
+    def reply(name, body):
+        if name == STEPS[0]:
+            return judge_output("FOUND", [1, 2])
+        if name == STEPS[1]:
+            return judge_reviews([(hours, "4 pm"), (deposit, "No")], "FOUND", [1, 2])
+        passage = body["passage"]
+        assert body == dict(version="1.0", question=query, parts=parts, passage=passage)
+        if name == STEPS[2]:
+            return dict(asked=parts[1] if passage == deposit else parts[0], about="獨木舟", same="YES")
+        return dict(target="kayak", mention="獨木舟", relation="SAME",
+                    coverage=coverage if passage == deposit else "EXPLICIT")
+
+    seen = _both_channels(monkeypatch, [hours, deposit], reply, query)
+    cited = [hours, deposit] if coverage == "EXPLICIT" else [hours]
+    assert seen == ("FOUND", cited, 1, STEPS + STEPS[2:])
