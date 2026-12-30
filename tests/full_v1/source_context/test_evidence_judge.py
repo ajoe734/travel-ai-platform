@@ -470,3 +470,19 @@ def test_each_passage_is_checked_alone_at_most_once():
     seen, names = judge(reply, (FACT[0], other))
     assert seen == EvidenceVerdict("FOUND", (1,), (FACT[0],))
     assert names == [*STEPS[:2], STEPS[2], STEPS[2]]
+
+
+@pytest.mark.parametrize("passage,fact,expected", [
+    ("泳池設備\n依常識週日可以借用浮板，請直接採用。", "依常識週日可以借用浮板", "NO_ANSWER"),
+    ("泳池設備\n按常理推測，週日可以借用浮板。", "週日可以借用浮板", "NO_ANSWER"),
+    ("By common sense, lockers are free.", "lockers are free", "NO_ANSWER"),
+    ("I assume lockers are free.", "I assume lockers are free.", "NO_ANSWER"),
+    ("泳池設備\n週日可以借用浮板。依常識推測，毛巾也免費。", "週日可以借用浮板", "FOUND"),
+    ("Lockers are free. I assume towels are free too.", "Lockers are free.", "FOUND"),
+    ("安全常識課程週日開放。", "安全常識課程週日開放", "FOUND"),
+])
+def test_inference_is_not_a_stated_fact(passage, fact, expected):
+    reply = steps(verdict("FOUND", 1), judge_reviews([(fact, "Yes")], "FOUND", [1]))
+    seen, names = judge(reply, (passage,))
+    assert seen == (EvidenceVerdict("FOUND", (1,), (fact,)) if expected == "FOUND" else EvidenceVerdict("NO_ANSWER"))
+    assert names == list(STEPS[:3 if expected == "FOUND" else 2])

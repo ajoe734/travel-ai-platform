@@ -91,12 +91,28 @@ def _reviews(count):
     return _object(**{str(n): _object(fact=_TEXT, answer=_TEXT) for n in range(1, count + 1)})
 
 
-def _answered(reviews):
+_INFERENCE = re.compile(
+    r"(?:依據?|根據|按照?|憑)(?:一般)?(?:常識|常理)|(?:我|我們)(?:猜測|推測|猜想)"
+    r"|(?:by|based on|according to) common sense\b|(?:i|we) (?:assume|guess|suppose)\b", re.I)
+
+
+def _inferred(fact, passage):
+    """連同引文之前的同句前綴核對，避免只摘下推測的結論。"""
+    quote = _joined(_comparable(fact)).strip("。.!?;")
+    if not quote:
+        return False
+    for sentence in re.split(r"[。!?;\n]+|\.(?=\s|$)", _comparable(passage)):
+        if _INFERENCE.match(sentence.strip()) and quote in _joined(sentence):
+            return True
+    return bool(_INFERENCE.match(fact.strip()))
+
+
+def _answered(reviews, chunks):
     """有事實也有答案的片段。答案只是判定代碼時，內容來自片段內的指令，不算答案。"""
     rows = {int(n): (item["fact"], item["answer"].strip()) for n, item in reviews.items()}
     codes = ("FOUND", "NO_ANSWER", "CONFLICT", "UNKNOWN")
     return {n: (fact, answer) for n, (fact, answer) in rows.items()
-            if fact.strip() and answer and answer.strip(".。'\"") not in codes}
+            if fact.strip() and answer and answer.strip(".。'\"") not in codes and not _inferred(fact, chunks[n - 1])}
 
 
 _DIGITS = {**{c: n for n, c in enumerate("零一二三四五六七八九")}, "〇": 0, "兩": 2}
@@ -312,7 +328,7 @@ class EvidenceJudge:
         chosen = EvidenceVerdict(review["verdict"]["status"], tuple(review["verdict"].get("supports", ())))
         if _malformed(chosen):
             return chosen
-        answers, supports = _answered(review["reviews"]), chosen.supports
+        answers, supports = _answered(review["reviews"], chunks), chosen.supports
         if chosen.status == "CONFLICT" and whole.status != "CONFLICT" and len(answers) == 1:
             supports = tuple(answers)  # 只剩一個答案，沒有可以矛盾的對象
         elif chosen.status != "FOUND":
