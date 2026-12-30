@@ -7,7 +7,9 @@ from uuid import uuid4
 import pytest
 
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
-from db.repository import billing_repository, db, execution_repository as tasks, full_v1, work_repository
+from db.repository import (
+    billing_repository, db, execution_repository as tasks, full_v1, publication_repository, work_repository,
+)
 from db.repository.approval_repository import revoke_approval
 from services.application.http import AuthenticatedContext, StaticSessionResolver
 from services.application.threads import ThreadRuntime, create_application
@@ -99,12 +101,14 @@ def test_refund_keeps_original_payment_reserved_and_rechecks_source(conn, stores
     app = create_application(
         repository=repo, sessions=old._sessions, threads=old._threads, environment="MOCK",
         connector=OtaDelayedPublicationMock(), organization_id=manager.org, onboarding=Onboarding(connectors={}),
-        refund_source=old._refunds.source, traveler_binding=lambda *_, purpose: None)
+        refund_source=old._refunds.source, traveler_binding=old._traveler_work.binding)
     source.replies = ["TIMEOUT", "PENDING", "SUCCEEDED"]
     other["source"].replies = ["SUCCEEDED"]
     assert app.run_worker("Bearer merchant", "refund") == 2
     task = due(repo, tenant, work, "aftercare.refund")
     assert task["status"] == "UNKNOWN"
+    # 兩案派送時各自重驗原旅客。失聯後只查原付款，不再借用旅客同意發起新退款。
+    item["link"], source.merchant = None, None
     assert detail(app, task["id"], "foreign")[0] == post(app, task, token="foreign")[0] == 404
     revoked.add(work)
     assert detail(app, task["id"], "merchant")[0] == post(app, task, token="merchant")[0] == 403
@@ -118,6 +122,7 @@ def test_refund_keeps_original_payment_reserved_and_rechecks_source(conn, stores
     assert source.calls == [("submit", task["business_key"])]
     status, result = post(app, task, token="merchant")
     assert status == 200 and result["status"] == "WAITING" and not result["available_actions"], result
+    assert [row["attempt_kind"] for row in result["attempts"]] == ["DISPATCH", "RECONCILE"]
     assert post(app, task, token="merchant") == (status, result)
     assert post(app, task, token="merchant", key="stale")[0] == 409
     paused.add(work)
@@ -286,16 +291,23 @@ def test_publication_read_uses_the_durable_action_and_original_account(stores, a
             channel, _, tid, key = _prepare(ctx, north)
         work = north["work"]
     else:
+        # 服務改版只接受 WEB / PARTNER。沿用據點來源，另登記 WEB 帳號，保留排程的 OTA 綁定。
+        account = uid()
         now = datetime.now(timezone.utc)
         channel = make_mock_connector(tenant, account, (now - timedelta(minutes=2)).isoformat())
         with manager.command(scope) as ctx:
+            ctx.conn.execute("INSERT INTO source_account (tenant_id,id,source_id,channel) VALUES (%s,%s,%s,'WEB')",
+                             (tenant, account, north["source"]))
+            publication_repository.set_channel_access(
+                ctx.conn, tenant_id=tenant, channel="WEB", connector_account_id=account,
+                environment="MOCK", publication_enabled=True, reason=None)
             for operation in ("publication.update", "publication.read"):
                 full_v1.record_capability(ctx.conn, tenant_id=tenant, descriptor=channel.describe_capability(operation),
                                           contract_version=channel.account.contract_version)
         _, _, proposed, item = _create_approved_publication_work(
             app_database_url=app_database_url, tenant_id=tenant, actor_id=manager.actor, connector=channel,
             case_id=create_store_case(app_database_url, tenant_id=tenant, actor_id=manager.actor),
-            now=now.isoformat(), due=(now + timedelta(hours=2)).isoformat(), channel="OTA")
+            now=now.isoformat(), due=(now + timedelta(hours=2)).isoformat(), channel="WEB")
         work, tid, key = proposed["id"], item["id"], item["business_key"]
         submit = channel.submit_publication
         channel.submit_publication = Mock(side_effect=lambda *args, **kw: submit(*args, simulate_response_lost=True))
@@ -321,7 +333,9 @@ def test_publication_read_uses_the_durable_action_and_original_account(stores, a
     assert post(app, task)[0] == 403
     grants.add("publication.read")
     grants.remove("publication.update")
-    assert detail(app, tid)[1]["available_actions"] == ["reconcile"]
+    status, original = detail(app, tid)
+    assert status == 200 and original["source"]["account_id"] == account, original
+    assert original["available_actions"] == ["reconcile"], original
     status, result = post(app, task)
     assert status == 200 and result["status"] == "WAITING", result
     assert post(app, task)[0] == 200
