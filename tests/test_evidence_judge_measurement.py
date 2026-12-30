@@ -53,9 +53,9 @@ class FakeModel:
         """同一題的各步驟給相同結論。單獨核對片段時一律認為相符，所問的事物就寫在片段中。"""
         sent = json.loads(body["input"])
         self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
-        if body["text"]["format"]["name"] == "evidence_support_1_0":
+        if body["text"]["format"]["name"] == "evidence_support_1_1":
             status, text = "completed", json.dumps(dict(target=sent["passage"], mention=sent["passage"],
-                                                       relation="SAME", coverage="STATED"))
+                                                       relation="SAME", coverage="EXPLICIT"))
         elif "passage" in sent:
             status, text = "completed", json.dumps({"asked": sent["passage"], "about": "", "same": "YES"})
         else:
@@ -443,7 +443,7 @@ def _change_response(row):
 def _change_coverage(row):
     content, = row["exchanges"][-1]["response"]["output"][0]["content"]
     reply = json.loads(content["text"])
-    assert reply["coverage"] == "STATED"
+    assert reply["coverage"] == "EXPLICIT"
     content["text"] = json.dumps(dict(reply, coverage="UNSPECIFIED"))
 
 

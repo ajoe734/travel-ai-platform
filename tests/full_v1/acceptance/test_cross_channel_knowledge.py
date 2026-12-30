@@ -97,8 +97,8 @@ def consistent(status, supports):
 
 def subject(name, sent):
     """模擬對象與規定均相符。"""
-    if name == "evidence_support_1_0":
-        return dict(target=sent["passage"], mention=sent["passage"], relation="SAME", coverage="STATED")
+    if name == "evidence_support_1_1":
+        return dict(target=sent["passage"], mention=sent["passage"], relation="SAME", coverage="EXPLICIT")
     return dict(asked=sent["passage"], about="", same="YES")
 
 
@@ -464,7 +464,7 @@ def _both_channels(monkeypatch, texts, reply, query=REQUEST["query"], change=lam
     return status, [text for text, *_ in citations], written, [body["text"]["format"]["name"] for body in sent["LINE"]]
 
 
-STEPS = ["evidence_verdict_1_1", "evidence_reviews_1_0", "evidence_subject_1_0", "evidence_support_1_0"]
+STEPS = ["evidence_verdict_1_1", "evidence_reviews_1_0", "evidence_subject_1_0", "evidence_support_1_1"]
 CHECK_IN, HOLIDAY = "入住時間為下午三點。", "假日入住時間為16:00。"
 TRAIL = "步道全長為6公里。"
 
@@ -520,7 +520,7 @@ def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withd
 
 @pytest.mark.parametrize("query,passage,asked,about,support,status", [
     ("Can I visit on Sunday?", "參觀時段\n週日休館。", "visit", "參觀",
-     dict(mention="參觀時段", relation="SAME", coverage="DENIED"), "FOUND"),
+     dict(mention="參觀時段", relation="SAME", coverage="EXPLICIT"), "FOUND"),
     ("Can I visit on Sunday?", "參觀時段\n週一開放。", "visit", "參觀",
      dict(mention="參觀時段", relation="SAME", coverage="UNSPECIFIED"), "NO_ANSWER"),
     # 前三步為 run 52131259880 對 st-en-crib-none 的回應。片段只寫加床，沒有寫嬰兒床。
@@ -538,7 +538,7 @@ def test_unsupported_subject_reaches_neither_channel(monkeypatch, query, passage
     """步驟 3 認為相符，但片段沒有寫出所問的名稱。佐證由替身回答，這裡不驗模型品質。"""
     texts = ["Slippers\nSlippers are provided in every room.", passage]
     outputs = dict(zip(STEPS, (judge_output("FOUND", [2]), judge_reviews([("", ""), (passage.split("\n")[1], "Yes")], "FOUND", [2]),
-                               dict(asked=asked, about=about, same="YES"), dict(target=asked, coverage="STATED") | support)))
+                               dict(asked=asked, about=about, same="YES"), dict(target=asked, coverage="EXPLICIT") | support)))
     assert _both_channels(monkeypatch, texts, lambda name, _: outputs[name], query) == (
         status, [passage] * (status == "FOUND"), int(status == "FOUND"), STEPS)
 
@@ -597,8 +597,8 @@ def test_same_service_without_condition_check_is_not_evidence(monkeypatch):
 @pytest.mark.parametrize("query,asked", [("週日可以參觀嗎？", "參觀"), ("Can I visit on Sunday?", "visit")])
 @pytest.mark.parametrize("fact,answer,coverage,status", [
     ("週一開放。", "Yes", "UNSPECIFIED", "NO_ANSWER"),
-    ("週日開放。", "Yes", "STATED", "FOUND"),
-    ("週日關閉。", "No", "DENIED", "FOUND"),
+    ("週日開放。", "Yes", "EXPLICIT", "FOUND"),
+    ("週日關閉。", "No", "EXPLICIT", "FOUND"),
 ])
 def test_subject_match_still_needs_applicable_conditions(monkeypatch, query, asked, fact, answer, coverage, status):
     passage = "參觀時段\n" + fact
