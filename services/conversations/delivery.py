@@ -7,6 +7,7 @@ each submit/retry; a draft or an earlier successful check is never authority.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
@@ -61,6 +62,18 @@ def _uuid(value: object, name: str) -> None:
         raise ValueError(f"{name} must be a UUID") from exc
 
 
+def _same_id(value: object, expected: str) -> bool:
+    """PostgreSQL 的 uuid 會正規化，既有 JSON 仍保留原字串。"""
+    if not isinstance(value, (str, UUID)):
+        return False
+    if str(value) == expected:
+        return True
+    try:
+        return UUID(str(value)) == UUID(expected)
+    except ValueError:
+        return False
+
+
 def _authorize_delivery(conn: Any, binding: Mapping[str, Any], tenant_id: str) -> None:
     """Short durable preflight; caller must leave this transaction before I/O."""
     # Keep the current-link check at the standard effect gate.  ``perform``
@@ -73,75 +86,98 @@ def _authorize_delivery(conn: Any, binding: Mapping[str, Any], tenant_id: str) -
     )
 
 
+def _attempt_payload(prior: Any, *, attempt_id: str, reply_event_id: str, retry_key: str,
+                     correlation_id: str, payload_hash: str) -> dict[str, Any]:
+    if isinstance(prior, str):
+        prior = json.loads(prior)
+    if (not isinstance(prior, dict)
+            or not _same_id(prior.get("reply_event_id"), reply_event_id)
+            or not _same_id(prior.get("attempt_id"), attempt_id)
+            or not _same_id(prior.get("correlation_id"), correlation_id)
+            or prior.get("retry_key") != retry_key or prior.get("payload_hash") != payload_hash):
+        raise ValueError("delivery attempt replay conflict")
+    return prior
+
+
 def _recorded_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event_id: str,
                       retry_key: str, correlation_id: str, payload_hash: str) -> DeliveryReceipt | None:
-    """Read an immutable prior attempt before any provider call.
-
-    Reusing an attempt id is replay, not permission to call a provider again.
-    A different binding or body is an auditable conflict and fails closed.
-    """
+    """只讀取以 attempt 為事件 ID 的供應商收據，保留無 Started 的舊資料。"""
     row = conn.execute(
         """SELECT aggregate_type,aggregate_id,event_type,payload FROM outbox_event
              WHERE tenant_id=%s AND id=%s""",
         (tenant_id, attempt_id),
     ).fetchone()
     if row is None:
-        # The first sender may still be in I/O or may have crashed before
-        # recording the provider result. Only receipt lookup is safe now.
-        started = conn.execute(
-            """SELECT payload FROM outbox_event
-               WHERE tenant_id=%s AND aggregate_type='CustomerReplyDispatch'
-                 AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptStarted'""",
-            (tenant_id, attempt_id),
-        ).fetchone()
-        if started is None:
-            return None
-        prior = started[0]
-    else:
-        aggregate_type, aggregate_id, event_type, prior = row
-        if (aggregate_type != "CustomerReplyDelivery" or str(aggregate_id) != reply_event_id
-                or event_type != "Conversation.DeliveryAttemptRecorded"):
-            raise ValueError("delivery attempt replay conflict")
-    if isinstance(prior, str):
-        prior = json.loads(prior)
-    expected = {"reply_event_id": reply_event_id, "attempt_id": attempt_id,
-                "retry_key": retry_key, "correlation_id": correlation_id,
-                "payload_hash": payload_hash}
-    if (not isinstance(prior, dict)
-            or any(prior.get(key) != value for key, value in expected.items())):
+        return None
+    aggregate_type, aggregate_id, event_type, prior = row
+    if (aggregate_type != "CustomerReplyDelivery" or not _same_id(aggregate_id, reply_event_id)
+            or event_type != "Conversation.DeliveryAttemptRecorded"):
         raise ValueError("delivery attempt replay conflict")
-    if row is None:
-        # Started 只保存派送意圖與時間，不能夾帶供應商結果。
-        if {"status", "provider_message_id", "provider_version"} & prior.keys():
+    return _stored_receipt(_attempt_payload(
+        prior, attempt_id=attempt_id, reply_event_id=reply_event_id,
+        retry_key=retry_key, correlation_id=correlation_id, payload_hash=payload_hash,
+    ))
+
+
+def _read_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event_id: str,
+                  retry_key: str, correlation_id: str, payload_hash: str) -> DeliveryReceipt | None:
+    """重播、新嘗試與查核寫回均需核對原始派送、投遞及查核三種事實。"""
+    identifiers = dict(tenant_id=tenant_id, attempt_id=attempt_id,
+                       reply_event_id=reply_event_id, correlation_id=correlation_id)
+    recorded = _recorded_attempt(conn, **identifiers, retry_key=retry_key, payload_hash=payload_hash)
+    starts = conn.execute(
+        """SELECT payload,causation_id,correlation_id FROM outbox_event
+           WHERE tenant_id=%s AND aggregate_type='CustomerReplyDispatch'
+             AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptStarted'""",
+        (tenant_id, attempt_id),
+    ).fetchall()
+    for prior, cause, correlation in starts:
+        if len(starts) != 1 or not _same_id(cause, reply_event_id) or not _same_id(correlation, correlation_id):
+            raise ValueError("delivery attempt replay conflict")
+        start = _attempt_payload(prior, attempt_id=attempt_id, reply_event_id=reply_event_id,
+                                 retry_key=retry_key, correlation_id=correlation_id, payload_hash=payload_hash)
+        if {"status", "provider_message_id", "provider_version"} & start.keys():
             raise ValueError("unexpected receipt fields in delivery start")
-        return _validate_receipt(DeliveryReceipt(
-            "UNKNOWN", None, None, prior.get("occurred_at"), prior.get("received_at")))
-    return _stored_receipt(prior)
+        pending = _stored_receipt(dict(start, status="UNKNOWN"))
+        if recorded is None:
+            recorded = pending
+    return _reconciled_attempt(conn, recorded, **identifiers)
 
 
-def _reconciled_attempt(conn: Any, *, tenant_id: str, attempt_id: str, reply_event_id: str,
-                        correlation_id: str) -> DeliveryReceipt | None:
-    """Return the immutable reconciliation, if an UNKNOWN attempt has one."""
+def _reconciled_attempt(conn: Any, recorded: DeliveryReceipt | None, *, tenant_id: str, attempt_id: str,
+                        reply_event_id: str, correlation_id: str) -> DeliveryReceipt | None:
+    """外呼與查核可能交錯。任一方已證實送達就不可再降為失敗。"""
     # 以兩處 attempt 識別找回紀錄，再核對兩者與 correlation。若只用
     # payload 篩選，損壞的查核結果會被當作缺件，觸發另一次供應商查詢。
-    row = conn.execute(
+    rows = conn.execute(
         """SELECT payload,causation_id,correlation_id FROM outbox_event
              WHERE tenant_id=%s AND aggregate_type='CustomerReplyDelivery'
                AND aggregate_id=%s AND event_type='Conversation.DeliveryAttemptReconciled'
-               AND (causation_id=%s OR payload->>'attempt_id'=%s)""",
-        (tenant_id, reply_event_id, attempt_id, attempt_id),
-    ).fetchone()
-    if row is None:
-        return None
-    prior, cause, correlation = row
-    if isinstance(prior, str):
-        prior = json.loads(prior)
-    if not isinstance(prior, dict):
-        raise ValueError("delivery reconciliation receipt is malformed")
-    if (prior.get("attempt_id") != attempt_id or str(cause) != str(UUID(attempt_id))
-            or str(correlation) != str(UUID(correlation_id))):
-        raise ValueError("delivery reconciliation replay conflict")
-    return _stored_receipt(prior, reconciliation=True)
+               AND (causation_id=%s OR lower(payload->>'attempt_id')=%s)
+             ORDER BY sequence""",
+        (tenant_id, reply_event_id, attempt_id, str(UUID(attempt_id))),
+    ).fetchall()
+    for prior, cause, correlation in rows:
+        if recorded is None:
+            raise ValueError("delivery reconciliation has no matching attempt")
+        if isinstance(prior, str):
+            prior = json.loads(prior)
+        if not isinstance(prior, dict):
+            raise ValueError("delivery reconciliation receipt is malformed")
+        if (not _same_id(prior.get("attempt_id"), attempt_id) or not _same_id(cause, attempt_id)
+                or not _same_id(correlation, correlation_id)):
+            raise ValueError("delivery reconciliation replay conflict")
+        recorded = _combine_receipts(recorded, _stored_receipt(prior, reconciliation=True))
+    return recorded
+
+
+def _combine_receipts(known: DeliveryReceipt, incoming: DeliveryReceipt) -> DeliveryReceipt:
+    """相互矛盾時保留送達與在途證據，不能僅憑失敗就再送一遍。"""
+    if known.status == "DELIVERED":
+        return known
+    if incoming.status == "DELIVERED" or known.status in {"UNKNOWN", "FAILED"}:
+        return incoming
+    return known
 
 
 def _stored_receipt(prior: dict[str, Any], *, reconciliation: bool = False) -> DeliveryReceipt:
@@ -178,6 +214,72 @@ def _append_reconciliation(conn: Any, *, tenant_id: str, reply_event_id: str, at
         schema_version="1.0", payload={"attempt_id": attempt_id, **asdict(receipt)},
         occurred_at=receipt.received_at, causation_id=attempt_id, correlation_id=correlation_id,
     )
+
+
+def _check_previous_dispatches(conn: Any, *, tenant_id: str, reply_event_id: str,
+                               retry_key: str, correlation_id: str, payload_hash: str) -> None:
+    # 啟動、首次收據及查核結果分開寫入。只有查核結果也必須阻擋新派送。
+    attempts = conn.execute(
+        """SELECT aggregate_id::text FROM outbox_event
+           WHERE tenant_id=%s AND aggregate_type='CustomerReplyDispatch'
+             AND causation_id=%s AND event_type='Conversation.DeliveryAttemptStarted'
+           UNION
+           SELECT CASE event_type WHEN 'Conversation.DeliveryAttemptRecorded' THEN id::text
+                                  ELSE causation_id::text END
+           FROM outbox_event WHERE tenant_id=%s AND aggregate_type='CustomerReplyDelivery'
+             AND aggregate_id=%s AND event_type IN ('Conversation.DeliveryAttemptRecorded',
+                                                   'Conversation.DeliveryAttemptReconciled')""",
+        (tenant_id, reply_event_id, tenant_id, reply_event_id),
+    ).fetchall()
+    for (previous_id,) in attempts:
+        if previous_id is None:
+            raise ValueError("delivery reconciliation has no matching attempt")
+        previous = dict(tenant_id=tenant_id, reply_event_id=reply_event_id,
+                        correlation_id=correlation_id, attempt_id=previous_id)
+        verified = _read_attempt(conn, **previous, retry_key=retry_key, payload_hash=payload_hash)
+        if verified is None or verified.status != "FAILED":
+            raise ValueError("delivery attempt replay conflict")
+    # 主線回執可能比派送收據更早抵達。每個渠道嘗試只看最後狀態，另保留所有送達證據。
+    rows = conn.execute(
+        """SELECT d.session_id, d.attempt, d.status FROM response_delivery d
+           JOIN conversation_event e ON e.tenant_id=d.tenant_id AND e.id=d.id
+           WHERE d.tenant_id=%s AND d.cause=%s ORDER BY e.sequence DESC""",
+        (tenant_id, reply_event_id),
+    ).fetchall()
+    seen = set()
+    for session, number, status in rows:
+        if (not attempts or status == "DELIVERED"
+                or ((session, number) not in seen and status != "FAILED")):
+            raise ValueError("delivery attempt replay conflict")
+        seen.add((session, number))
+
+
+def _reserve_io(conn: Any, reply_key: str, cleanup: ExitStack) -> bool:
+    """同一回覆只允許一次外呼或查核。會話鎖不留交易，程序中斷由連線釋放。"""
+    # PostgreSQL 會話鎖可重入，需一併拒絕同連線的巢狀回呼。
+    acquired = conn.execute(
+        """SELECT CASE WHEN EXISTS (
+               SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'
+                 AND objsubid=2 AND classid=hashtext('CustomerReplyDelivery')::oid
+                 AND objid=hashtext(%s)::oid
+           ) THEN false ELSE pg_try_advisory_lock(hashtext('CustomerReplyDelivery'),hashtext(%s)) END""",
+        (reply_key, reply_key),
+    ).fetchone()
+    if acquired is None or acquired[0] is not True:
+        return False
+
+    @cleanup.callback
+    def release() -> None:
+        if conn.closed:
+            return
+        with conn.transaction():
+            unlocked = conn.execute(
+                "SELECT pg_advisory_unlock(hashtext('CustomerReplyDelivery'),hashtext(%s))", (reply_key,)
+            ).fetchone()
+            if not unlocked or unlocked[0] is not True:
+                raise RuntimeError("delivery session lock lost")
+
+    return True
 
 
 def submit_customer_reply(
@@ -225,54 +327,59 @@ def submit_customer_reply(
     def lock(key: str) -> None:
         conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
 
-    # Serialize the first decision even if the same attempt races with a
-    # different reply. Commit the claim and release all locks before I/O.
-    with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
-        lock(attempt_key)
-        recorded = _recorded_attempt(conn, tenant_id=tenant_id, **body)
-        resolved = _reconciled_attempt(conn, **identifiers)
-        if resolved is not None:
-            if recorded is None:
-                raise ValueError("delivery reconciliation has no matching attempt")
-            return resolved
-        if recorded is None:
-            _authorize_delivery(conn, binding, tenant_id)
-            started_at = database_now(conn)
-            outbox_inbox_repository.append_next_outbox_event(
-                conn, tenant_id=tenant_id, event_id=str(uuid4()), aggregate_type="CustomerReplyDispatch",
-                aggregate_id=attempt_id, event_type="Conversation.DeliveryAttemptStarted",
-                schema_version="1.0", payload={**body, "occurred_at": occurred_at, "received_at": started_at},
-                occurred_at=started_at, causation_id=reply_event_id, correlation_id=correlation_id,
-            )
-
-    if recorded is None:
-        recorded = _validate_receipt(submit())
+    # 交易鎖只用於操作帳本。外部呼叫與查核互斥，在帳本交易提交後執行。
+    with ExitStack() as cleanup:
         with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
-            # append_next_outbox_event allocates sequence per reply.
+            lock(attempt_key)
             lock(reply_key)
-            outbox_inbox_repository.append_next_outbox_event(
-                conn, tenant_id=tenant_id, event_id=attempt_id, aggregate_type="CustomerReplyDelivery",
-                aggregate_id=reply_event_id, event_type="Conversation.DeliveryAttemptRecorded",
-                schema_version="1.0", payload={**body, **asdict(recorded)}, occurred_at=recorded.received_at,
-                causation_id=reply_event_id, correlation_id=correlation_id,
-            )
-            resolved = _reconciled_attempt(conn, **identifiers)
-            if resolved is not None:
-                return resolved
+            recorded = _read_attempt(conn, tenant_id=tenant_id, **body)
+            if recorded is not None and (recorded.status != "UNKNOWN" or reconcile_unknown is None):
+                return recorded
+            if not _reserve_io(conn, reply_key, cleanup):
+                if recorded is not None:
+                    return recorded
+                raise ValueError("delivery attempt replay conflict")
+            if recorded is None:
+                # 與 append_event 共用 Thread 鎖，在鎖內讀取最新渠道回執。
+                _authorize_delivery(conn, binding, tenant_id)
+                _check_previous_dispatches(conn, tenant_id=tenant_id, reply_event_id=reply_event_id,
+                                           retry_key=retry_key, correlation_id=correlation_id,
+                                           payload_hash=body["payload_hash"])
+                started_at = database_now(conn)
+                outbox_inbox_repository.append_next_outbox_event(
+                    conn, tenant_id=tenant_id, event_id=str(uuid4()), aggregate_type="CustomerReplyDispatch",
+                    aggregate_id=attempt_id, event_type="Conversation.DeliveryAttemptStarted",
+                    schema_version="1.0", payload={**body, "occurred_at": occurred_at, "received_at": started_at},
+                    occurred_at=started_at, causation_id=reply_event_id, correlation_id=correlation_id,
+                )
 
-    if recorded.status != "UNKNOWN" or reconcile_unknown is None:
-        return recorded
-    result = reconcile_unknown()
-    if result is None:
-        return recorded
-    reconciled = _validate_receipt(result, reconciliation=True)
-    with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
-        lock(reply_key)
-        resolved = _reconciled_attempt(conn, **identifiers)
-        if resolved is not None:
-            return resolved
-        current = _recorded_attempt(conn, tenant_id=tenant_id, **body)
-        if current is not None and current.status != "UNKNOWN":
-            return current
-        _append_reconciliation(conn, **identifiers, receipt=reconciled)
-    return reconciled
+        if recorded is None:
+            recorded = _validate_receipt(submit())
+            with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+                # append_next_outbox_event allocates sequence per reply.
+                lock(reply_key)
+                outbox_inbox_repository.append_next_outbox_event(
+                    conn, tenant_id=tenant_id, event_id=attempt_id, aggregate_type="CustomerReplyDelivery",
+                    aggregate_id=reply_event_id, event_type="Conversation.DeliveryAttemptRecorded",
+                    schema_version="1.0", payload={**body, **asdict(recorded)}, occurred_at=recorded.received_at,
+                    causation_id=reply_event_id, correlation_id=correlation_id,
+                )
+                recorded = _reconciled_attempt(conn, recorded, **identifiers)
+
+        if recorded is None:
+            raise ValueError("delivery attempt replay conflict")
+        if recorded.status != "UNKNOWN" or reconcile_unknown is None:
+            return recorded
+        result = reconcile_unknown()
+        if result is None:
+            return recorded
+        reconciled = _validate_receipt(result, reconciliation=True)
+        with store_transaction(conn, tenant_id=tenant_id, actor_id=actor_id):
+            lock(reply_key)
+            current = _read_attempt(conn, tenant_id=tenant_id, **body)
+            if current is None:
+                raise ValueError("delivery attempt replay conflict")
+            if _combine_receipts(current, reconciled) == current:
+                return current
+            _append_reconciliation(conn, **identifiers, receipt=reconciled)
+        return reconciled
