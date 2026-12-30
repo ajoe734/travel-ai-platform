@@ -15,7 +15,7 @@ from tests.db.full_v1_source_context.test_ragflow_isolation import (
     EFF_FROM, EFF_UNTIL, _FakeRetrievalTransport, _FakeSyncTransport, _bound_cfg, _boundary,
     _remote_doc, _ret_ok, _seed_source, _seed_sync_approval, _sync_ok, install, stores,
 )
-from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all
+from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all, found
 
 REQUEST = dict(tool="knowledge.search", query="幾點入住？")
 
@@ -91,7 +91,7 @@ def test_work_verdict_runs_outside_transactions_and_rechecks_source(stores):
         def judge(query, evidence):
             states.append(session.conn.info.transaction_status.name)
             during(evidence)
-            return verdict
+            return verdict(evidence, 1) if verdict is found else verdict
 
         result = search_work(REQUEST, case_id=x["case"], session=session, selected=selected, work_id=x["work"],
                              authorize=internal_policy(x, retrieval), connector=retrieval, judge_evidence=judge)
@@ -108,8 +108,8 @@ def test_work_verdict_runs_outside_transactions_and_rechecks_source(stores):
 
     assert ask(EvidenceVerdict("NO_ANSWER")) == ("NO_ANSWER", 0)
     assert ask(EvidenceVerdict("CONFLICT", (1,))) == ("CONFLICT", 0)
-    assert ask(EvidenceVerdict("FOUND", (1,))) == ("FOUND", 1)
-    assert ask(EvidenceVerdict("FOUND", (1,)), withdraw) == ("UNKNOWN", 0)
+    assert ask(found) == ("FOUND", 1)
+    assert ask(found, withdraw) == ("UNKNOWN", 0)
     assert len(withdrawn) == 1 and states == ["IDLE"] * 4
 
 
