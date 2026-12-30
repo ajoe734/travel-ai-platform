@@ -661,3 +661,34 @@ def test_recorded_failure_does_not_mask_a_conflicting_start(delivery_history, ch
         with pytest.raises(ValueError, match="replay conflict|receipt"):
             h.submit(attempt)
     assert not h.sent and len(h.events()) == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"session": None}, {"reply_session": None}, {"number": 2}, {"source": "QUARANTINED"},
+    {"source": None}, {"reference": None}, {"reference": "another-message"},
+])
+def test_unbound_channel_failure_cannot_release_accepted_reply(delivery_history, change):
+    h = delivery_history
+    h.submit(h.first, "ACCEPTED")
+    h.channel_receipt("FAILED", **change)
+    before = h.events()
+    with pytest.raises(ValueError, match="replay conflict"):
+        h.submit(h.retry)
+    assert h.sent == [h.first] and h.events() == before and not h.policies
+
+
+@pytest.mark.parametrize("decision", [None, False, 1, "true"])
+def test_resend_requires_explicit_current_policy_approval(delivery_history, decision):
+    h = delivery_history
+    h.submit(h.first, "ACCEPTED")
+    h.channel_receipt("ACCEPTED")
+    h.channel_receipt("FAILED", reference=None)
+    before = h.events()
+    policy = None if decision is None else lambda _conn, _claim: decision
+    with pytest.raises(PermissionError, match="resend policy"):
+        h.submit(h.retry, check_resend_policy=policy)
+    assert h.sent == [h.first] and h.events() == before
+    assert h.submit(h.retry).status == "DELIVERED"
+    assert h.policies[0]["failed_attempt_ids"] == (h.first,)
+    assert h.policies[0]["attempt_id"] == h.retry
+    assert h.policies[0]["payload_hash"] == REPLY_HASH

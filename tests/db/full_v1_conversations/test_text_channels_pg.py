@@ -693,8 +693,9 @@ def test_cross_channel_same_thread_date_change_revocation_and_external_close_pre
             )
 
 
+@pytest.mark.parametrize("channel_status", ["DELIVERED", "FAILED"])
 def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg(
-    conn, admin_database_url,
+    conn, admin_database_url, channel_status,
 ):
     """[text_handoff] V1-AT-014/049, UCV-AT-005: INBOX claim, late AI fence, return reread & delivery-only retry."""
     ai_actor_id = uid()
@@ -1153,6 +1154,15 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
         assert conversation_repository.append_event(
             conn, thread_id=thread_id, account_id=web_room["account_id"], expected_revision=2, event=ai_event
         ) == "CREATED"
+
+    dispatch = dict(delivery_kwargs, reply_event_id=ai_thread_event_id, attempt_id=uid(),
+                    correlation_id=ai_event["correlation_id"])
+    if channel_status == "FAILED":
+        dispatch["submit"] = lambda: submit_calls.append("accepted") or DeliveryReceipt(
+            "ACCEPTED", "web-msg-final", "mock-v1", LATER, LATER)
+        assert submit_customer_reply(conn, **dispatch).status == "ACCEPTED"
+
+    with full_v1.store_transaction(conn, tenant_id=tenant, actor_id=ai_actor_id):
         delivery_event = {
             "schema_version": "1.1",
             "tenant_id": tenant,
@@ -1178,7 +1188,7 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
                 "schema_version": "1.0",
                 "tenant_id": tenant,
                 "attempt": 1,
-                "status": "DELIVERED",
+                "status": channel_status,
                 "external_ref": "web-msg-final",
             },
         }
@@ -1188,7 +1198,7 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
         assert conn.execute(
             "SELECT status, external_ref FROM response_delivery WHERE tenant_id=%s AND cause=%s",
             (tenant, ai_thread_event_id),
-        ).fetchall() == [("DELIVERED", "web-msg-final")]
+        ).fetchall() == [(channel_status, "web-msg-final")]
         work_row = work_repository.get_work(conn, tenant_id=tenant, work_id=north["work"])
         assert work_row is not None and work_row["status"] == "RUNNING"
         assert conn.execute(
@@ -1198,11 +1208,23 @@ def test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_
             "SELECT count(*) FROM order_record WHERE tenant_id=%s AND case_id=%s", (tenant, north["case"])
         ).fetchone() == (2,)  # seeded order + confirmed order created above
 
-    # 正式 ThreadRuntime 以 AI_RESPONSE 本身作為 reply。即使這筆回覆沒有 outbox 也不得重發。
-    with pytest.raises(ValueError, match="delivery attempt replay conflict"):
-        submit_customer_reply(conn, **dict(delivery_kwargs, reply_event_id=ai_thread_event_id,
-                                           attempt_id=uid(), correlation_id=ai_event["correlation_id"]))
-    assert submit_calls == ["submit"]
+    # ThreadRuntime 以 AI_RESPONSE 本身作為 reply。已有送達證據即使缺 outbox 也不能重發。
+    retry = dict(dispatch, attempt_id=uid())
+    if channel_status == "DELIVERED":
+        with pytest.raises(ValueError, match="delivery attempt replay conflict"):
+            submit_customer_reply(conn, **retry)
+        assert submit_calls == ["submit"]
+    else:
+        with pytest.raises(PermissionError, match="resend policy"):
+            submit_customer_reply(conn, **retry)
+        retry["check_resend_policy"] = lambda connection, claim: (
+            connection is conn and claim["failed_attempt_ids"] == (dispatch["attempt_id"],)
+        )
+        retry["submit"] = lambda: submit_calls.append("retry") or DeliveryReceipt(
+            "DELIVERED", "web-msg-retry", "mock-v1", LATER, LATER)
+        assert submit_customer_reply(conn, **retry).status == "DELIVERED"
+        assert submit_customer_reply(conn, **retry).status == "DELIVERED"
+        assert submit_calls == ["submit", "accepted", "retry"]
 
 
 def test_text_channel_opt_in_and_original_source_traceability_pg(conn, admin_database_url):
