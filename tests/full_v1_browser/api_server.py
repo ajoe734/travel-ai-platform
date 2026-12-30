@@ -61,7 +61,7 @@ from tests.db.full_v1_application.test_thread_http import login  # noqa: E402
 from tests.db.full_v1_application.test_thread_content_pg import (  # noqa: E402
     CapturedContent, _authorize_event, _revoke_consent, recording_evidence,
 )
-from tests.db.full_v1_execution._helpers import grant_proposal_operator  # noqa: E402
+from tests.db.full_v1_execution._helpers import grant_proposal_operator, organization_admin  # noqa: E402
 from tests.db.full_v1_organization.test_lifecycle import stores as organization_stores  # noqa: E402
 from tests.db.full_v1_conversations.test_text_channels_pg import SYNTHETIC_SECRET, _signed_headers  # noqa: E402
 from tests.db.full_v1_execution.test_thread_lease import start  # noqa: E402
@@ -84,7 +84,14 @@ class Scenario:
         # 多個 worker 同時啟動時，遷移與測試登入角色只由一方建立。
         with psycopg.connect(self.admin, autocommit=True) as gate:
             gate.execute("SELECT pg_advisory_lock(61)")
-            next(inspect.unwrap(database._migrated_schema)(self.admin))
+            try:
+                next(inspect.unwrap(database._migrated_schema)(self.admin))
+            finally:
+                gate.execute("SELECT pg_advisory_unlock(61)")
+        # 基礎遷移與測試登入角色備妥並釋放前一把連線後，沿用既有 organization_admin 完成唯一組織擴充，
+        # 避免跨連線巢狀取鎖，並確保所有共用測試庫情境在首筆 seed 前已有 store_role 與 scope_event。
+        with organization_admin(self.admin):
+            pass
         self.app_url = inspect.unwrap(database.app_database_url)(self.admin)
         self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
         self.content = None
@@ -593,10 +600,13 @@ class DecisionScenario(Scenario):
         # 角色由整個叢集共用，與另一種情境共用同一把鎖。
         with psycopg.connect(cluster, autocommit=True) as gate:
             gate.execute("SELECT pg_advisory_lock(61)")
-            env, admin, application = inspect.unwrap(sandbox)()
-            with psycopg.connect(**admin) as conn:
-                mark(conn, admin["dbname"])
-            launch(env)
+            try:
+                env, admin, application = inspect.unwrap(sandbox)()
+                with psycopg.connect(**admin) as conn:
+                    mark(conn, admin["dbname"])
+                launch(env)
+            finally:
+                gate.execute("SELECT pg_advisory_unlock(61)")
         self.actions, self.faults, self.barriers, self.lock = [], set(), {}, Lock()
         self.shop = shop = DecisionShop(admin, application)
         self.app_url, self.sessions = shop.url, shop.application._sessions
@@ -650,16 +660,6 @@ class DecisionScenario(Scenario):
         return self.shop.facts()
 
 
-@contextmanager
-def _organization_admin(admin_database_url: str):
-    with psycopg.connect(admin_database_url, autocommit=True) as gate:
-        gate.execute("SELECT pg_advisory_lock(61)")
-        try:
-            yield
-        finally:
-            gate.execute("SELECT pg_advisory_unlock(61)")
-
-
 class JourneyScenario(Scenario):
     """同案、同一受管應用。旅客與店長分開登入，供應商及原收款帳本留在測試主機。"""
 
@@ -676,8 +676,7 @@ class JourneyScenario(Scenario):
         from services.application import complaints as complaints_mod
         from tests.db.full_v1_acceptance.test_transcript_audio_access import _voice_room
 
-        with _organization_admin(self.admin):
-            manager, north, south, _ = inspect.unwrap(organization_stores)(conn, self.admin)
+        manager, north, south, _ = inspect.unwrap(organization_stores)(conn, self.admin)
         self.staff, tenant = manager.actor, north["store"]
         challenge_id = uid()
         att_booking = uid()
