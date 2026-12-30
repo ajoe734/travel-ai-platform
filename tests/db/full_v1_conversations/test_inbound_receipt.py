@@ -1,13 +1,15 @@
 """PostgreSQL acceptance for the durable multi-channel conversation inbox."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import uuid
 
 import psycopg
 import pytest
 
 from db.repository import case_repository, execution_repository, fulfillment_repository, insight_repository, work_repository
-from db.repository import full_v1
+from db.repository import conversation_repository, db, full_v1, outbox_inbox_repository
 from services.conversations.case_intake import ingest_complaint_attachment, open_unverified_complaint
 from services.conversations.durable import (
     IdentityIds, PersistentIdentityResolver, append_verified_identity, apply_handoff,
@@ -17,6 +19,7 @@ from services.conversations.handoff import AiOutput, ContextItem, HandoffEvent
 from services.conversations.identity_resolution import CaseView, Message, Subject
 from services.conversations.inbound import _canonical_hash, receive_inbound_message
 from services.conversations.ingress import ChannelAccount, NormalizedInbound, receive_verified_inbound
+from tests.db.full_v1_schema.test_thread import inbound, room, stores, uid
 
 
 def _grant_store(admin_database_url, tenant_id):
@@ -90,7 +93,82 @@ def test_shared_ingress_pg_replay_commits_before_ack(conn, admin_database_url, t
         inbox_event_id=str(uuid.uuid4()),
     )
     assert replay.outcome == "DUPLICATE" and replay.continuation is None
+    assert replay.inbox_event_id == first.inbox_event_id
     assert acknowledgements == ["CREATED", "DUPLICATE"]
+
+
+def test_interrupted_message_rollback_and_concurrent_recovery(conn, stores, app_database_url):
+    """已提交的 RECEIVED 經交易回滾仍可復原，兩條新連線重送只提交一份投影。"""
+    actor, north, south = stores
+    tenant, thread, original = north["store"], uid(), uid()
+    store = dict(tenant_id=tenant, actor_id=actor)
+    with full_v1.store_transaction(conn, **store):
+        session, account, conversation = room(conn, north, "WEB", thread, [north["case"]])
+        event = inbound(north, session, 1)
+        message = Message(Subject(tenant, "WEB", "guest"), event["source_event_id"],
+                          conversation, "", "hello", north["case"])
+        payload = {
+            "source": {"text": message.text},
+            "receipt": dict(tenant_id=tenant, channel="WEB", subject_id="guest",
+                            source_event_id=message.source_event_id, conversation_id=conversation,
+                            case_id=message.case_id),
+        }
+        capture = dict(connector_account_id=account, environment="MOCK", producer=event["producer"],
+                       raw_payload=payload, raw_hash=_canonical_hash(payload))
+        saved = outbox_inbox_repository.record_inbound_event(
+            conn, tenant_id=tenant, event_id=original, source_event_id=message.source_event_id, **capture,
+        )
+        assert saved.require_row()["id"] == original
+
+    def receive(connection):
+        def project(receipt):
+            assert conversation_repository.project_inbound_event(
+                connection, thread_id=thread, account_id=account, inbox_event_id=receipt.inbox_event_id,
+                raw_hash=capture["raw_hash"], event=event,
+            ) == "CREATED"
+
+        return receive_inbound_message(
+            connection, resolver=PersistentIdentityResolver(connection, lambda _: None), message=message,
+            inbox_event_id=uid(), processed_at=event["received_at"], before_processed=project, **capture,
+        )
+
+    with full_v1.store_transaction(conn, tenant_id=south["store"], actor_id=actor):
+        assert outbox_inbox_repository.list_inbox_events(conn, tenant_id=tenant) == []
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            receive(conn)
+
+    with full_v1.store_transaction(conn, **store):
+        with conn.transaction(force_rollback=True):
+            tentative = receive(conn)
+            assert (tentative.outcome, tentative.inbox_event_id) == ("CREATED", original)
+        row, = outbox_inbox_repository.list_inbox_events(conn, tenant_id=tenant)
+        assert (row["id"], row["processing_status"], row["processed_at"]) == (original, "RECEIVED", None)
+        assert conn.execute("SELECT count(*) FROM conversation_event").fetchone() == (0,)
+        assert outbox_inbox_repository.list_outbox_events(conn, tenant_id=tenant) == []
+
+    ready = Barrier(2)
+
+    def retry():
+        with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, **store):
+            ready.wait(timeout=10)
+            return receive(fresh)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(retry) for _ in range(2)]
+        results = [attempt.result() for attempt in attempts]
+    assert sorted((r.outcome, r.inbox_event_id) for r in results) == [
+        ("CREATED", original), ("DUPLICATE", original),
+    ]
+    with full_v1.store_transaction(conn, **store):
+        row, = outbox_inbox_repository.list_inbox_events(conn, tenant_id=tenant)
+        assert (row["id"], row["processing_status"]) == (original, "PROCESSED")
+        assert row["processed_at"] is not None and row["raw_hash"] == capture["raw_hash"]
+        assert conn.execute(
+            "SELECT id::text, inbox_id::text, case_id::text, sequence FROM conversation_event WHERE thread_id=%s",
+            (thread,),
+        ).fetchall() == [(event["event_id"], original, north["case"], 1)]
+        emitted, = outbox_inbox_repository.list_outbox_events(conn, tenant_id=tenant)
+        assert (emitted["id"], emitted["aggregate_id"], emitted["sequence"]) == (event["event_id"], thread, 1)
 
 
 def test_identity_link_revision_is_durable_across_resolvers(conn, admin_database_url, tenant_a):
@@ -167,6 +245,7 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, admin
 
     replay = receive(web_message, producer="web", source={"event": "web-1"})
     assert replay.outcome == "DUPLICATE" and replay.continuation is None
+    assert replay.inbox_event_id == web_first.inbox_event_id
     with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
         rows = conn.execute(
             "SELECT producer, processing_status FROM inbox_event WHERE tenant_id=%s ORDER BY producer",
@@ -176,6 +255,8 @@ def test_cross_channel_receipt_is_durable_deduped_and_rechecks_split(conn, admin
 
     conflict = receive(web_message, producer="web", source={"event": "changed"})
     assert conflict.outcome == "CONFLICT" and conflict.continuation is None
+    quarantined = receive(web_message, producer="web", source={"event": "web-1"})
+    assert quarantined == conflict and conflict.inbox_event_id == web_first.inbox_event_id
     with full_v1.store_transaction(conn, tenant_id=tenant_a, actor_id=actor_id):
         assert conn.execute(
             "SELECT processing_status FROM inbox_event WHERE tenant_id=%s AND producer='web'",
@@ -362,7 +443,7 @@ def test_return_resume_and_customer_replies_use_real_work_order_and_outbox(conn,
 def test_shared_projection_orders_late_voice_and_quarantines_changed_capture(conn, admin_database_url):
     from db.repository import conversation_repository as repo, voice_repository
     from db.seeds import full_v1 as seed
-    from tests.db.full_v1_schema.test_thread import inbound, ref, room, uid
+    from tests.db.full_v1_schema.test_thread import ref
 
     namespace, actor, thread, turn = uuid.uuid4(), uid(), uid(), uid()
     with conn.transaction():
