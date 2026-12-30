@@ -1203,6 +1203,7 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).toContainText('機場接送');
   await expect(app(page)).toContainText('收款　來源衝突，待核對');
   // 切至 LINE 渠道建立並確認自訂業態，再切回 DIRECT 同步最新業態。
+  await page.locator('#onboard-channel').fill('');
   await input(page, 'onboard-channel', 'LINE');
   await press(merchant, 'load-channel-btn');
   await expect(app(page)).toContainText('LINE · 第 0 版');
@@ -1216,6 +1217,7 @@ async function merchantControls({ open, signIn }, touch) {
   await press(merchant, 'onboard-CONFIRM_VERTICAL-0');
   await expect(app(page)).toContainText('已確認業態');
   await expect(app(page)).toContainText('活動場次');
+  await page.locator('#onboard-channel').fill('');
   await input(page, 'onboard-channel', 'DIRECT');
   await press(merchant, 'load-channel-btn');
   await expect(app(page)).toContainText('其他渠道已修改業態');
@@ -1232,7 +1234,7 @@ async function merchantControls({ open, signIn }, touch) {
   await input(page, 'setting-0', '店內規範第一版');
   await press(merchant, 'onboard-CONFIRM-0');
   await expect(app(page)).toContainText('店內規範第一版');
-  await expect(page.locator('#setting-1')).toHaveCount(0);
+  await expect(page.locator('details:has(input[id^="setting-"]) > summary', { hasText: '訂位' })).toHaveCount(0);
   // 反例：舊版號回 400、未配置受管來源與對帳回 422。
   expect((await apiCall(page, 'POST', '/v1/onboarding/commands', snap1,
     { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 0, args: {} }, randomUUID())).status).toBe(400);

@@ -154,7 +154,7 @@ function understanding(data, edit, { esc, deadline }) {
       q.reason === 'MISSING_LIVE_SOURCE' ? '缺少即時來源' : '缺漏'}　${esc(q.detail)}
       ${Array.isArray(q.verticals) && q.verticals.length ? `（適用業態：${q.verticals.map(v => esc(valueOf(SERVICE, v))).join('、')}）` : ''}
       ${(q.evidence_refs ?? []).map(esc).join('、')}</p>`).join('') || '<p>目前沒有待補項目。</p>'}
-    ${settings(data).map((key, i) => `<details><summary>${esc(valueOf(FIELD, key))} ·
+    ${settings(data).map((key, i) => `<details${edit ? ' open' : ''}><summary>${esc(valueOf(FIELD, key))} ·
       ${esc(data.confirmations?.[key] ?? '尚無內部設定依據')}</summary>
       <p>只補充此渠道的店內設定，不會更改對客條件或指定交易結果。</p>
       ${edit ? `<label for="setting-${i}">新設定的依據編號</label><input id="setting-${i}" maxlength="200">

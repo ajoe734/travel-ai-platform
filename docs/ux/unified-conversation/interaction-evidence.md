@@ -37,6 +37,7 @@
   - `tests/full_v1_interaction/node_tap.py`：`CASES` 更新為 `{"interaction": 91, "thread_timeline": 31, "thread_workbench_dom": 89, "workbench_decisions": 215}`。
   - `tests/full_v1_browser/api_server.py`：`Scenario.__init__` 在既有 `organization_admin` 鎖內冪等安裝 `source_context/install.sql` 與 `onboarding/install.sql`；`MerchantControlsScenario` 種子 3 筆 `guest_terms`（`外海潛水` 銷售／履約／收款、`機場接送` 雙 `WEB` 收款衝突）、新增 `operator` token 與 app、於 `facts()` 補查 `onboarding_revisions` 與 `onboarding_verticals`（JSON 可序列化）。
   - `tests/full_v1_browser/api.spec.mjs`（頂層 `test(` 維持 **32 筆**）與 `tests/full_v1_browser/workbench.spec.mjs`：兩處 `SRC-01` 模組清單同步補入 `'onboarding.mjs'`；`merchantControls` 修正 `sourceVer` 改以 `find(s => s.source_id === host.source && s.purpose === 'QUOTE')`，補齊 `viewer`／`operator`／`reader` 反例、多業態建立、責任關係與衝突、跨 `LINE`→`DIRECT` 業態確認與同步、查核與店內設定、舊版 `400` 與未配置 `422` 反例、`cut('commands')` 中斷重讀、南店切店隔離與 `facts()`／登出清理核對。
+- **Plan review 瀏覽器互動修訂**：`clients/full_v1/onboarding.mjs` 之 `understanding()` 可編輯店內設定改為 `<details open>` 確保鍵盤與觸控可直接操作 `#setting-0` 與 `#onboard-CONFIRM-0`；`tests/full_v1_browser/api.spec.mjs` 兩處切換 `#onboard-channel` 前補 `fill('')` 避免觸控 `type()` 疊字，並將 `SYNC_VERTICAL` 後的禁文字確認斷言由 `#setting-1` 改為 `details:has(input[id^="setting-"]) > summary` 不含 `'訂位'`。
 
 ### §0.7 缺陷重現與驗證對照表
 
