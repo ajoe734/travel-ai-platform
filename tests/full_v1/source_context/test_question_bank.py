@@ -1374,3 +1374,22 @@ def test_formal_multistep_label_and_observation_preserve_replay(store):
     assert [row["question"] for row in store.view()["can_answer"]] == ["早餐幾點開始？"]
     assert store.refresh(label=label)["status"] == store.measure(observe)["status"] == "UNCHANGED"
     assert len(labels) == len(observations) == 4 + 3 * 2
+
+
+def test_last_withdrawal_measures_abstention_without_judging_empty_index(store):
+    judge = Mock(side_effect=store.label)
+    hook = store.hook(retrieval=_build_formal_retrieval(store, SCOPE), judge=judge)
+    source = store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=hook)
+    assert judge.called and store.view()["can_answer"]
+    judge.reset_mock()
+
+    change = store.withdraw(source, on_index_change=hook)["index_change"]
+    assert change["status"] == "MEASURED"
+    withdrawn, = store.items("WITHDRAWN")
+    key = withdrawn["item_id"]
+    assert key in change["measurement"]["measured"]
+    result = store.bank().results[key]
+    assert result["retrieval"]["hits"] == []
+    assert result["answer"] == dict(abstained=True, conflict_detected=False, citations=[], conflict_citations=[])
+    assert not store.view()["can_answer"]
+    judge.assert_not_called()

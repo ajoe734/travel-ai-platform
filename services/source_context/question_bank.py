@@ -767,8 +767,8 @@ def retrieval_observer(session, selected, retrieval, bank_scope, judge):
             target = bank_scope.retrieval(ctx)
             mappings = deepcopy(retrieval.active_mappings(ctx, target))
         sync._assert_session_connection_idle(session)
-        if not mappings:
-            raise _StaleBank
+        # 最後一份來源已撤回時，空快照仍可由 connector 在本機判為 NO_ANSWER。
+        # 量測途中變成空集合則由 confirm 的快照比對攔下。
         return _ApprovedScope(**vars(target), mappings=mappings)
 
     def observe(request):
