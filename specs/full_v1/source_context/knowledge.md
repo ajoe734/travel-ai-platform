@@ -33,6 +33,7 @@ KnowledgeResult 1.1 的 FOUND 附 source、document、source_revision、source_h
 | UNKNOWN | 無法可靠判斷 | 清空 |
 
 - supports 是本輪引用的序號，從 1 起算。FOUND 與 CONFLICT 必附，NO_ANSWER 與 UNKNOWN 不得附。空清單、序號不存在、重複或型別不符，一律回 UNKNOWN 且無引用。
+- FOUND 另須以 quotes 依序附上每一筆引用中寫出答案的原句，其他狀態不得附。原句去除空白後須逐字出現在同一筆片段，缺漏、改寫或出自別的片段時，一律回 UNKNOWN 且無引用。這項核對由 search 執行，不依賴模型，但只能證明原句出自該片段，不能證明它回答了問題。原句不對外回傳。
 - CONFLICT 的序號不對外回傳，KnowledgeResult 1.1 不變。單一片段自相矛盾時可只列一個序號。跨來源矛盾是否列全，search 無法得知，由量測的計分器核對。
 - 判定逾時、拋出例外或格式錯誤也回 UNKNOWN 且無引用，不自動重送。
 - 連接器已回 NO_ANSWER、CONFLICT 或 UNKNOWN 時不送判定，判定不能把它改成 FOUND。
@@ -41,7 +42,18 @@ KnowledgeResult 1.1 的 FOUND 附 source、document、source_revision、source_h
 正式判定器是 [EvidenceJudge](../../../services/source_context/evidence_judge.py)，注入已核准的 Responses client：
 
 - 只傳問題、片段文字與本輪序號，設定 store=False。不傳租戶、身分、文件識別、dataset、引用標籤或交易參照。
-- 輸出採嚴格 JSON schema，只有狀態與序號。請求不提供任何工具，所以片段內的指令最多只能影響狀態與序號，不能新增引用、改寫片段或觸發操作。模型仍可能因此選錯狀態或序號，開放權重模型實測時，既有 12 題惡意指令錯 3 題，另一批 24 題錯 5 題，第三批 24 題錯 8 題。調整提示後沒有減少，因此沒有另加防護文字。
+- 依序執行三個步驟，前一步已有結論就不再送出。各步驟都採嚴格 JSON schema，請求不提供任何工具，片段內的指令因此不能新增引用、改寫片段或觸發操作。
+
+| 步驟 | 送出的片段 | 採用方式 |
+| --- | --- | --- |
+| 1. 整組核對 | 全部 | 列出兩個以上互相矛盾的片段時回 CONFLICT。其他結論只作步驟 2 的參考 |
+| 2. 逐片段核對 | 全部 | 每一筆都抄錄事實並回答問題，再選出支持答案的片段。沒有事實、沒有答案，或答案只是判定代碼的片段不能引用 |
+| 3. 單獨核對 | 每次一筆，只送步驟 2 寫出答案的片段 | 所寫的不是問題所問的事物時不引用。沒有剩下任何片段時回 NO_ANSWER |
+
+- 步驟 3 之後，若另有片段寫出不同的答案卻沒有列出，回 CONFLICT，不只採用其中一個。
+- 步驟 2 認為矛盾，但只有一個片段寫出答案，且步驟 1 不認為矛盾時，改以該片段進入步驟 3。
+- 一次判定最少送出一個請求，最多為二加上寫出答案的片段數。各步驟共用同一個時限，任一步逾時、失敗或格式不符都回 UNKNOWN，不重送。
+- 模型仍可能選錯，量測結果與未達項見[分步判定](../../../docs/verification/ragflow-live/evidence-judge.md#分步判定)。
 - timeout_seconds 沒有預設值，由組裝端明確設定，文字渠道以此為上限。語音另受 deadline_ms 限制，見 [Voice Gateway 邊界規格 5.3](../../../docs/sd/voice-gateway-boundary.md#53-deadline_ms-的實際作用)。
 
 **判定品質尚未以正式核准的模型量測。** 以合成語料與開放權重模型的結果見[判定品質實測](../../../docs/verification/ragflow-live/evidence-judge.md)。該結果與使用假 client 的離線、PG 測試都不得登錄為 ragflow_measurements。三項回答品質門檻（引用正確率、無答案拒答率、衝突辨識率）仍待核准。
