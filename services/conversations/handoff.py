@@ -4,18 +4,13 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Literal
 
-from services.conversations.identity_resolution import CaseView
-
-
-def _required(*values: str) -> None:
-    if any(not isinstance(value, str) or not value.strip() for value in values):
-        raise ValueError("識別不可空白")
+from services.conversations.identity_resolution import CaseView, require_nonblank_ids
 
 
 def _require_identifiers(values: frozenset[str], label: str) -> None:
     if type(values) is not frozenset:
         raise ValueError(f"{label}必須為 frozenset")
-    _required(*values)
+    require_nonblank_ids(*values)
 
 
 def _require_version(value: int) -> None:
@@ -36,7 +31,7 @@ class HandoffState:
     applied_event_ids: frozenset[str] = frozenset()
 
     def __post_init__(self):
-        _required(self.tenant_id, self.case_id)
+        require_nonblank_ids(self.tenant_id, self.case_id)
         _require_version(self.version)
         _require_identifiers(self.applied_event_ids, "已套用事件識別")
         if self.mode not in ("AI", "HUMAN"):
@@ -53,7 +48,7 @@ class HandoffEvent:
     base_version: int
 
     def __post_init__(self):
-        _required(self.tenant_id, self.case_id, self.event_id)
+        require_nonblank_ids(self.tenant_id, self.case_id, self.event_id)
         if self.kind not in ("TAKEOVER", "RETURN"):
             raise ValueError("事件種類不合法")
         _require_version(self.base_version)
@@ -95,11 +90,11 @@ class AiOutput:
     operation_key: str | None = None
 
     def __post_init__(self):
-        _required(self.tenant_id, self.case_id, self.turn_id)
+        require_nonblank_ids(self.tenant_id, self.case_id, self.turn_id)
         if self.kind not in ("REPLY", "ACTION"):
             raise ValueError("輸出種類不合法")
         if self.kind == "ACTION":
-            _required(self.operation_key or "")
+            require_nonblank_ids(self.operation_key or "")
         _require_version(self.state_version)
 
     @property
@@ -152,7 +147,7 @@ class ContextItem:
     confirmed: bool
 
     def __post_init__(self):
-        _required(self.ref)
+        require_nonblank_ids(self.ref)
         if self.kind not in ("ORDER", "WORK", "NOTE"):
             raise ValueError("上下文種類不合法")
         if type(self.confirmed) is not bool:

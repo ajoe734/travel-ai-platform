@@ -6,7 +6,7 @@ from threading import Lock
 from typing import Literal
 
 
-def _required(*values: str) -> None:
+def require_nonblank_ids(*values: str) -> None:
     if any(not isinstance(value, str) or not value.strip() for value in values):
         raise ValueError("識別不可空白")
 
@@ -18,7 +18,7 @@ class Subject:
     subject_id: str
 
     def __post_init__(self):
-        _required(self.tenant_id, self.channel, self.subject_id)
+        require_nonblank_ids(self.tenant_id, self.channel, self.subject_id)
 
 
 @dataclass(frozen=True)
@@ -31,9 +31,9 @@ class Message:
     case_id: str | None = None
 
     def __post_init__(self):
-        _required(self.source_event_id, self.conversation_id)
+        require_nonblank_ids(self.source_event_id, self.conversation_id)
         if self.case_id is not None:
-            _required(self.case_id)
+            require_nonblank_ids(self.case_id)
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,7 @@ class VerifiedLink:
     evidence_ref: str
 
     def __post_init__(self):
-        _required(self.traveler_id, self.evidence_ref)
+        require_nonblank_ids(self.traveler_id, self.evidence_ref)
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,7 @@ class CaseView:
     work_ids: tuple[str, ...]
 
     def __post_init__(self):
-        _required(self.tenant_id, self.case_id, self.traveler_id)
+        require_nonblank_ids(self.tenant_id, self.case_id, self.traveler_id)
         for ids in (self.order_ids, self.work_ids):
             if type(ids) is not tuple or any(type(ref) is not str or not ref.strip() for ref in ids):
                 raise ValueError("訂單與工作識別集合必須是非空白字串組成的 tuple")
@@ -139,7 +139,7 @@ class IdentityResolver:
 
     def current_view(self, subject: Subject, case_id: str) -> CaseView | None:
         """鎖內核對主體、租戶、案件與旅客。回傳值是快照，外部查詢後須重查。"""
-        _required(case_id)
+        require_nonblank_ids(case_id)
         with self._lock:
             return self._resolve(subject, case_id)
 
@@ -147,7 +147,7 @@ class IdentityResolver:
         self, subject: Subject, case_id: str, confirm: Callable[[], bool],
     ) -> CaseView | None:
         """讀取可見範圍後在鎖外確認接手版本。中途有可見性寫入即放棄。"""
-        _required(case_id)
+        require_nonblank_ids(case_id)
         with self._lock:
             version = self._visibility_version
             view = self._resolve(subject, case_id)
