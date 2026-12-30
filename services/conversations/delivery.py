@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
-from datetime import datetime
 import json
 from typing import Any
 from uuid import UUID, uuid4
@@ -17,6 +16,7 @@ from uuid import UUID, uuid4
 from db.repository import outbox_inbox_repository
 from db.repository.full_v1 import store_transaction
 from services.authorization.identity_link_reader import PostgresIdentityLinkReader
+from services.conversations.event_validation import parse_required_timestamp, validate_uuid
 from services.conversations.identity_link import submit_or_deliver
 from services.conversations.inbound import receipt_payload_hash
 from services.conversations.ownership import check_ai_reply, database_now, locked_lease
@@ -42,24 +42,6 @@ def _require_reply_lease(conn: Any, binding: Mapping[str, Any]) -> None:
                        expected_epoch=binding["owner_epoch"])
     except ValueError as exc:
         raise PermissionError("reply lease is no longer active for this delivery") from exc
-
-
-def _timestamp(value: object, name: str) -> None:
-    if type(value) is not str:
-        raise ValueError(f"{name} must be an RFC3339 timestamp")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an RFC3339 timestamp") from exc
-    if parsed.tzinfo is None:
-        raise ValueError(f"{name} must include timezone")
-
-
-def _uuid(value: object, name: str) -> None:
-    try:
-        UUID(str(value))
-    except (TypeError, ValueError, AttributeError) as exc:
-        raise ValueError(f"{name} must be a UUID") from exc
 
 
 def _same_id(value: object, expected: str) -> bool:
@@ -198,8 +180,8 @@ def _validate_receipt(receipt: object, *, reconciliation: bool = False) -> Deliv
         raise ValueError("provider_message_id must be a string or null")
     if receipt.provider_version is not None and type(receipt.provider_version) is not str:
         raise ValueError("provider_version must be a string or null")
-    _timestamp(receipt.occurred_at, "receipt occurred_at")
-    _timestamp(receipt.received_at, "receipt received_at")
+    parse_required_timestamp(receipt.occurred_at, "receipt occurred_at", source="delivery")
+    parse_required_timestamp(receipt.received_at, "receipt received_at", source="delivery")
     return receipt
 
 
@@ -348,8 +330,8 @@ def submit_customer_reply(
                         (binding.get("owner", {}).get("id"), "owner id"),
                         (binding.get("thread", {}).get("id"), "thread id"),
                         (binding.get("session", {}).get("id"), "session id")):
-        _uuid(value, name)
-    _timestamp(occurred_at, "occurred_at")
+        validate_uuid(value, name)
+    parse_required_timestamp(occurred_at, "occurred_at", source="delivery")
     if not callable(submit):
         raise TypeError("submit must be callable")
     tenant_id = binding.get("tenant_id")
