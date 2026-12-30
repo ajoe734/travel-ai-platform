@@ -6,9 +6,13 @@ the rollback-safe resolver boundary cannot be left unexecuted locally.
 """
 from __future__ import annotations
 
+from unittest.mock import Mock
+from uuid import UUID
+
 import pytest
 
 from db.repository import outbox_inbox_repository
+from db.repository.rows import normalize
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Message, Subject, VerifiedLink
 from services.conversations.inbound import _canonical_hash, receipt_payload_hash, receive_inbound_message
 
@@ -39,17 +43,81 @@ def _resolver():
     return IdentityResolver(lambda subject: link if subject == SUBJECT else None, lambda *scope: VIEW if scope == ("tenant", "case-1", "traveler-1") else None)
 
 
-def _receive(monkeypatch, *, result, mark=None, message=MESSAGE, payload=None, environment="MOCK", producer="web"):
+def _receive(monkeypatch, *, result, mark=None, message=MESSAGE, payload=None, environment="MOCK",
+             producer="web", resolver=None, before_processed=None):
     monkeypatch.setattr(outbox_inbox_repository, "record_inbound_event", lambda *args, **kwargs: result)
     if mark is not None:
         monkeypatch.setattr(outbox_inbox_repository, "mark_inbox_processed", mark)
     payload = _payload(message) if payload is None else payload
     return receive_inbound_message(
-        object(), resolver=_resolver(), message=message, inbox_event_id="inbox-1",
+        object(), resolver=_resolver() if resolver is None else resolver, message=message, inbox_event_id="inbox-1",
         connector_account_id=None, environment=environment, producer=producer,
         raw_hash=_canonical_hash(payload), raw_payload=payload,
-        processed_at="2026-12-20T00:00:00+00:00",
+        processed_at="2026-12-20T00:00:00+00:00", before_processed=before_processed,
     )
+
+
+# 兩個正式入口共用。只在 repository 回傳邊界注入異常列，正常 UUID 由 driver 邊界轉字串。
+STORED_ID = str(UUID(int=850))
+_RECEIVED = normalize({"id": UUID(int=850), "processing_status": "RECEIVED"})
+_NO_ID = "inbox receipt has no event id"
+_INELIGIBLE = "inbox {} is not eligible for recovery"
+inbox_replay_cases = pytest.mark.parametrize(("outcome", "row", "expected", "error"), [
+    pytest.param("duplicate", None, None, _NO_ID, id="missing-row"),
+    pytest.param("duplicate", {"processing_status": "RECEIVED"}, None, _NO_ID, id="missing-id"),
+    pytest.param("duplicate", dict(_RECEIVED, id=None), None, _NO_ID, id="null-id"),
+    pytest.param("duplicate", dict(_RECEIVED, id="  \t"), None, _NO_ID, id="blank-id"),
+    pytest.param("duplicate", dict(_RECEIVED, id=UUID(int=850)), None, _NO_ID, id="raw-uuid"),
+    pytest.param("created", dict(_RECEIVED, id=""), None, _NO_ID, id="created-empty-id"),
+    pytest.param("conflict", None, None, _NO_ID, id="conflict-missing-row"),
+    pytest.param("duplicate", {"id": None, "processing_status": "PROCESSED"}, None, _NO_ID, id="processed-null-id"),
+    pytest.param("duplicate", {"id": " ", "processing_status": "QUARANTINED"}, None, _NO_ID, id="quarantined-blank-id"),
+    pytest.param("duplicate", {"id": STORED_ID}, None, _INELIGIBLE, id="missing-status"),
+    pytest.param("duplicate", dict(_RECEIVED, processing_status="DEAD_LETTER"), None, _INELIGIBLE, id="dead-letter"),
+    pytest.param("duplicate", dict(_RECEIVED, processing_status="OTHER"), None, _INELIGIBLE, id="unknown-status"),
+    pytest.param("created", dict(_RECEIVED, processing_status="OTHER"), None, _INELIGIBLE, id="invalid-created"),
+    pytest.param("other", _RECEIVED, None, "unknown inbox outcome", id="unknown-outcome"),
+    pytest.param("conflict", _RECEIVED, "CONFLICT", None, id="changed-capture"),
+    pytest.param("duplicate", dict(_RECEIVED, processing_status="QUARANTINED"), "CONFLICT", None, id="quarantined"),
+    pytest.param("duplicate", dict(_RECEIVED, processing_status="PROCESSED"), "DUPLICATE", None, id="processed"),
+    pytest.param("duplicate", _RECEIVED, "APPLY", None, id="interrupted"),
+    pytest.param("created", _RECEIVED, "APPLY", None, id="first"),
+])
+
+
+@inbox_replay_cases
+def test_message_inbox_replay(monkeypatch, outcome, row, expected, error):
+    resolver = Mock(wraps=_resolver())
+    project, mark = Mock(), Mock()
+
+    def submit(kind, stored):
+        return _receive(
+            monkeypatch, result=outbox_inbox_repository.InboxOutcome(kind, stored),
+            resolver=resolver, before_processed=project, mark=mark,
+        )
+
+    if error:
+        with pytest.raises(RuntimeError, match=error.format("event")):
+            submit(outcome, row)
+    else:
+        result = submit(outcome, row)
+        assert result.inbox_event_id == STORED_ID
+        if expected == "APPLY":
+            assert result.outcome == "CREATED" and result.continuation == VIEW
+            replay = submit("duplicate", dict(row, processing_status="PROCESSED"))
+            assert replay.outcome == "DUPLICATE" and replay.inbox_event_id == STORED_ID
+            assert replay.continuation is None
+            resolver.resolve.assert_called_once_with(MESSAGE)
+            project.assert_called_once_with(result)
+            mark.assert_called_once()
+            assert mark.call_args.kwargs == dict(
+                tenant_id=SUBJECT.tenant_id, event_id=STORED_ID, processed_at="2026-12-20T00:00:00+00:00",
+            )
+            return
+        assert result.outcome == expected and result.continuation is None
+    resolver.resolve.assert_not_called()
+    project.assert_not_called()
+    mark.assert_not_called()
 
 
 def test_receipt_validates_schema_environment_hash_and_subject_binding(monkeypatch):

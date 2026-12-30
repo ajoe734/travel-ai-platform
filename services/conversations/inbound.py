@@ -15,6 +15,7 @@ import re
 from typing import Any, Literal
 
 from db.repository import outbox_inbox_repository
+from db.repository.outbox_inbox_repository import InboxOutcome
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Message
 
 
@@ -88,6 +89,28 @@ def _validate_receipt(
         raise ValueError("raw_hash does not match raw_payload")
 
 
+def _inbox_replay(
+    result: InboxOutcome, *, event_name: Literal["event", "close event"] = "event",
+) -> tuple[str, Literal["DUPLICATE", "CONFLICT"] | None]:
+    """訊息與外部關單都只套用新收件或中斷的 RECEIVED，已隔離者不可重播。"""
+    # 先以 repository 契約取得原識別，連衝突與已處理的收據也不能拿重送 ID 代替。
+    row = InboxOutcome.require_row(result)
+    recorded_id = row["id"]
+    if result.outcome == InboxOutcome.CONFLICT:
+        return recorded_id, "CONFLICT"
+    status = row.get("processing_status")
+    if result.outcome == InboxOutcome.DUPLICATE:
+        if status == "QUARANTINED":
+            return recorded_id, "CONFLICT"
+        if status == "PROCESSED":
+            return recorded_id, "DUPLICATE"
+    elif result.outcome != InboxOutcome.CREATED:
+        raise RuntimeError("unknown inbox outcome")
+    if status != "RECEIVED":
+        raise RuntimeError(f"inbox {event_name} is not eligible for recovery")
+    return recorded_id, None
+
+
 def receive_inbound_message(
     conn: Any,
     *,
@@ -130,31 +153,21 @@ def receive_inbound_message(
         raw_hash=raw_hash,
         raw_payload=raw_payload,
     )
-    if result.outcome == outbox_inbox_repository.InboxOutcome.DUPLICATE:
-        # A replay of quarantined content is still a conflict; a RECEIVED row
-        # is an interrupted application and is safely recovered below.
-        if result.row["processing_status"] == "QUARANTINED":
-            return InboundReceipt("CONFLICT", str(result.row["id"]))
-        if result.row["processing_status"] == "PROCESSED":
-            return InboundReceipt("DUPLICATE", str(result.row["id"]))
-        if result.row["processing_status"] != "RECEIVED":
-            raise RuntimeError("inbox event is not eligible for recovery")
-    elif result.outcome == outbox_inbox_repository.InboxOutcome.CONFLICT:
-        return InboundReceipt("CONFLICT", str(result.row["id"]))
-    elif result.outcome != outbox_inbox_repository.InboxOutcome.CREATED:
-        raise RuntimeError("unknown inbox outcome")
+    recorded_id, replay = _inbox_replay(result)
+    if replay is not None:
+        return InboundReceipt(replay, recorded_id)
 
     continuation = resolver.resolve(message)
     # Keep an optional canonical projection inside the same durable receipt
     # transaction.  It must reuse this inbox capture; it must not create a
     # second source-event record from parsed message content.
-    receipt = InboundReceipt("CREATED", str(result.row["id"]), continuation)
+    receipt = InboundReceipt("CREATED", recorded_id, continuation)
     if before_processed is not None:
         before_processed(receipt)
     outbox_inbox_repository.mark_inbox_processed(
         conn,
         tenant_id=message.subject.tenant_id,
-        event_id=str(result.row["id"]),
+        event_id=recorded_id,
         processed_at=processed_at,
     )
     return receipt

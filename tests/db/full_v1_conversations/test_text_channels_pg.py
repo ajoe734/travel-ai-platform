@@ -413,7 +413,7 @@ def test_cross_channel_same_thread_date_change_revocation_and_external_close_pre
     conn, admin_database_url, app_database_url,
 ):
     """[same_thread] V1-AT-010..013/035, UCV-AT-001..004: shared thread, demand revision, revoke & external close."""
-    actor, north, _south = _setup_stores(conn, admin_database_url)
+    actor, north, south = _setup_stores(conn, admin_database_url)
     tenant = north["store"]
     thread_id = uid()
     shared_subject = uid()
@@ -573,59 +573,87 @@ def test_cross_channel_same_thread_date_change_revocation_and_external_close_pre
             RawWebhookRequest("WEB", "web", _signed_headers("WEB", close_body, timestamp=LATER), close_body, LATER),
             now=LATER,
         )
-        closed_res = persist_external_conversation_close(
-            fresh,
-            adapter=web_adapter,
-            envelope=close_env,
-            thread_id=thread_id,
-            session_id=web_room["session_id"],
-            inbox_event_id=uid(),
-            outbox_event_id=uid(),
-            correlation_id=uid(),
-            processed_at=LATER,
+
+        def close(connection, envelope=close_env):
+            return persist_external_conversation_close(
+                connection, adapter=web_adapter, envelope=envelope, thread_id=thread_id,
+                session_id=web_room["session_id"], inbox_event_id=uid(), outbox_event_id=uid(),
+                correlation_id=uid(), processed_at=LATER,
+            )
+
+        def close_events(connection):
+            return outbox_inbox_repository.list_outbox_events(
+                connection, tenant_id=tenant, aggregate_type="ChannelSession", aggregate_id=web_room["session_id"],
+            )
+
+        # 取正式入口產生的原始收據，回滾整次關單，僅以 repository 保存中斷時的 RECEIVED。
+        with fresh.transaction(force_rollback=True):
+            first = close(fresh)
+            capture, = outbox_inbox_repository.list_inbox_events(fresh, tenant_id=tenant, producer=web_adapter.producer)
+            assert first.outcome == "CLOSED" and first.inbox_event_id == capture["id"]
+            assert capture["processing_status"] == "PROCESSED" and len(close_events(fresh)) == 1
+        assert close_events(fresh) == []
+        assert outbox_inbox_repository.list_inbox_events(fresh, tenant_id=tenant, producer=web_adapter.producer) == []
+        saved = outbox_inbox_repository.record_inbound_event(
+            fresh, tenant_id=tenant, event_id=first.inbox_event_id, connector_account_id=web_adapter.account_id,
+            environment=web_adapter.environment, producer=web_adapter.producer, source_event_id=close_env.source_event_id,
+            raw_hash=capture["raw_hash"], raw_payload=capture["raw_payload"],
         )
-        assert closed_res.outcome == "CLOSED"
+        assert saved.require_row()["processing_status"] == "RECEIVED"
+
+    with full_v1.store_transaction(conn, tenant_id=south["store"], actor_id=actor):
+        with pytest.raises(ScopeMismatchError, match="database store scope"):
+            close(conn)
+        assert conn.execute("SELECT count(*) FROM inbox_event").fetchone() == (0,)
+        assert close_events(conn) == []
+
+    with db.connect(app_database_url) as fresh, full_v1.store_transaction(fresh, tenant_id=tenant, actor_id=actor):
+        with fresh.transaction(force_rollback=True):
+            tentative = close(fresh)
+            assert tentative.outcome == "CLOSED" and tentative.inbox_event_id == first.inbox_event_id
+        pending, = outbox_inbox_repository.list_inbox_events(fresh, tenant_id=tenant, producer=web_adapter.producer)
+        assert (pending["id"], pending["processing_status"], pending["processed_at"]) == (
+            first.inbox_event_id, "RECEIVED", None,
+        )
+        assert close_events(fresh) == []
+        closed_res = close(fresh)
+        assert closed_res.outcome == "CLOSED" and closed_res.inbox_event_id == first.inbox_event_id
         assert closed_res.close is not None
+        assert closed_res.close.previous_session_status == "ACTIVE"
         assert closed_res.close.open_work_ids == (north["work"],)
         assert closed_res.close.works_closed == ()
         assert closed_res.close.case_closed is False
         assert closed_res.close.work_mutation_authorized is False
 
         # Replaying the exact close webhook is DUPLICATE; changed status is CONFLICT.
-        dup_close = persist_external_conversation_close(
-            fresh,
-            adapter=web_adapter,
-            envelope=close_env,
-            thread_id=thread_id,
-            session_id=web_room["session_id"],
-            inbox_event_id=uid(),
-            outbox_event_id=uid(),
-            correlation_id=uid(),
-            processed_at=LATER,
-        )
-        assert dup_close.outcome == "DUPLICATE"
+        dup_close = close(fresh)
+        assert dup_close.outcome == "DUPLICATE" and dup_close.close is None
+        assert dup_close.inbox_event_id == first.inbox_event_id
         tampered_close_body = json.dumps(dict(close_payload, external_status="CLOSED"), separators=(",", ":")).encode("utf-8")
         _, tampered_close_env = verifier.verify_external_close_envelope(
             RawWebhookRequest("WEB", "web", _signed_headers("WEB", tampered_close_body, timestamp=LATER), tampered_close_body, LATER),
             now=LATER,
         )
-        conflict_close = persist_external_conversation_close(
-            fresh,
-            adapter=web_adapter,
-            envelope=tampered_close_env,
-            thread_id=thread_id,
-            session_id=web_room["session_id"],
-            inbox_event_id=uid(),
-            outbox_event_id=uid(),
-            correlation_id=uid(),
-            processed_at=LATER,
-        )
-        assert conflict_close.outcome == "CONFLICT"
+        conflict_close = close(fresh, tampered_close_env)
+        assert conflict_close.outcome == "CONFLICT" and conflict_close.close is None
+        assert conflict_close.inbox_event_id == first.inbox_event_id
+        assert close(fresh) == conflict_close
 
     # Reload from a brand-new connection: only WEB session is CLOSED; LINE, lease, Work & Case stay open.
     with db.connect(app_database_url) as verify_conn, full_v1.store_transaction(
         verify_conn, tenant_id=tenant, actor_id=actor
     ):
+        emitted, = close_events(verify_conn)
+        assert (emitted["event_type"], emitted["sequence"]) == ("EXTERNAL_CONVERSATION_CLOSED", 1)
+        assert emitted["payload"]["inbox_event_id"] == first.inbox_event_id
+        assert emitted["payload"]["open_work_ids"] == [north["work"]]
+        assert verify_conn.execute(
+            "SELECT id::text, processing_status FROM inbox_event WHERE tenant_id=%s AND producer=%s",
+            (tenant, web_adapter.producer),
+        ).fetchall() == [(first.inbox_event_id, "QUARANTINED")]
+        assert verify_conn.execute(
+            "SELECT inbox_event_id::text FROM inbox_event_conflict WHERE tenant_id=%s", (tenant,),
+        ).fetchall() == [(first.inbox_event_id,)]
         reloaded = load_text_thread_state(verify_conn, thread_id=thread_id)
         session_statuses = {row["session"]["id"]: row["status"] for row in reloaded["sessions"]}
         assert session_statuses == {
