@@ -54,15 +54,25 @@ def test_two_channel_rejection(monkeypatch, web_result, web_state, terminal_stat
     repo = InMemoryWorkbenchRepository()
     service = WorkbenchService(repository=repo, connector=connector)
     work_id = approve(service, ["WEB", "PARTNER"])
+    tasks = {
+        task["request_snapshot"]["channel"]: task
+        for task in repo.list_tasks_for_work(TENANT, work_id)
+        if task["kind"] == "ACTION" and task["operation"] == "publication.update"
+    }
+    assert set(tasks) == {"WEB", "PARTNER"}
+    for channel_name, task in tasks.items():
+        assert task["tenant_id"] == TENANT
+        assert task["work_id"] == {"tenant_id": TENANT, "id": work_id}
+        assert task["business_key"] == f"publication.update:{work_id}:{channel_name.lower()}"
     pending = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:04:00Z")
     check_views(service, pending, "WAITING_EXTERNAL", {"WEB": "pending", "PARTNER": "pending"})
     check_evidence(pending, [])
     assert sorted(call.args[:3] for call in submit.call_args_list) == [
-        (TENANT, f"publication.update:{work_id}:partner", "PARTNER"),
-        (TENANT, f"publication.update:{work_id}:web", "WEB"),
+        (TENANT, tasks["PARTNER"]["business_key"], "PARTNER"),
+        (TENANT, tasks["WEB"]["business_key"], "WEB"),
     ]
 
-    connector.advance_review(TENANT, f"publication.update:{work_id}:web", web_result)
+    connector.advance_review(TENANT, tasks["WEB"]["business_key"], web_result)
     waiting = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
     check_views(service, waiting, "WAITING_EXTERNAL", {"WEB": web_state, "PARTNER": "pending"})
     evidence = []
@@ -87,7 +97,7 @@ def test_two_channel_rejection(monkeypatch, web_result, web_state, terminal_stat
         evidence.append(item)
     check_evidence(waiting, evidence)
 
-    connector.advance_review(TENANT, f"publication.update:{work_id}:partner", "REJECTED")
+    connector.advance_review(TENANT, tasks["PARTNER"]["business_key"], "REJECTED")
     now = "2026-12-18T01:06:00Z"
     now_iso = "2026-12-18T01:06:00+00:00"
     terminal = service.run_worker_tick(TENANT, work_id, now)

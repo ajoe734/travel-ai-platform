@@ -114,22 +114,36 @@ def test_external_wait_reason(channel, reason):
 
 def test_mixed_channels_require_verified_readback_for_both():
     connector = CountingChannel()
-    service = WorkbenchService(repository=InMemoryWorkbenchRepository(), connector=connector)
+    repo = InMemoryWorkbenchRepository()
+    service = WorkbenchService(repository=repo, connector=connector)
     work_id = approve(service, ["WEB", "PARTNER"])
-    web = (TENANT, f"publication.update:{work_id}:web")
-    partner = (TENANT, f"publication.update:{work_id}:partner")
+    tasks = {
+        task["request_snapshot"]["channel"]: task
+        for task in repo.list_tasks_for_work(TENANT, work_id)
+        if task["kind"] == "ACTION" and task["operation"] == "publication.update"
+    }
+    assert set(tasks) == {"WEB", "PARTNER"}
+    for channel_name, task in tasks.items():
+        assert task["tenant_id"] == TENANT
+        assert task["work_id"] == {"tenant_id": TENANT, "id": work_id}
+        assert task["business_key"] == f"publication.update:{work_id}:{channel_name.lower()}"
+    web = (TENANT, tasks["WEB"]["business_key"])
+    partner = (TENANT, tasks["PARTNER"]["business_key"])
     service.run_worker_tick(TENANT, work_id, "2026-12-18T01:04:00Z")
     assert connector.submissions == {web: 1, partner: 1}
     assert not connector.lookups
     check_views(service, connector, work_id, {"WEB": "pending", "PARTNER": "pending"}, "RESULT_UNKNOWN")
 
-    connector.advance_review(TENANT, f"publication.update:{work_id}:web", "LIVE_VERIFIED")
+    with pytest.raises(KeyError):
+        connector.advance_review(OTHER, tasks["WEB"]["business_key"], "LIVE_VERIFIED")
+
+    connector.advance_review(TENANT, tasks["WEB"]["business_key"], "LIVE_VERIFIED")
     waiting = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
     assert connector.lookups == {web: 1, partner: 1}
     check_views(service, connector, work_id, {"WEB": "live", "PARTNER": "pending"}, "RESULT_UNKNOWN")
     (web_evidence,) = waiting["completion_evidence"]
 
-    connector.advance_review(TENANT, f"publication.update:{work_id}:partner", "LIVE_VERIFIED")
+    connector.advance_review(TENANT, tasks["PARTNER"]["business_key"], "LIVE_VERIFIED")
     completed = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:06:00Z")
     assert connector.submissions == {web: 1, partner: 1}
     assert connector.lookups == {web: 1, partner: 2}

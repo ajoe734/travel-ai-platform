@@ -97,17 +97,31 @@ def _work_readbacks():
     channel = CountingChannel()
     service._connector = channel
     work = approve(service, ["WEB", "PARTNER"])
+    tasks = {
+        task["request_snapshot"]["channel"]: task
+        for task in service._repo.list_tasks_for_work(TENANT, work)
+        if task["kind"] == "ACTION" and task["operation"] == "publication.update"
+    }
+    assert set(tasks) == {"WEB", "PARTNER"}
+    for channel_name, task in tasks.items():
+        assert task["tenant_id"] == TENANT
+        assert task["work_id"] == {"tenant_id": TENANT, "id": work}
+        assert task["business_key"] == f"publication.update:{work}:{channel_name.lower()}"
     steps = []
     for minute, name in (("04", None), ("05", "WEB"), ("06", "PARTNER")):
         if name:
-            channel.advance_review(TENANT, f"publication.update:{work}:{name.lower()}", "LIVE_VERIFIED")
+            channel.advance_review(TENANT, tasks[name]["business_key"], "LIVE_VERIFIED")
         service.run_worker_tick(TENANT, work, f"2026-12-18T01:{minute}:00Z")
+        submissions = channel.submissions.copy()
+        lookups = channel.lookups.copy()
         paths = ("/v1/context", "/v1/works", f"/v1/workbench/works/{work}/status")
         step = {}
         for path in paths:
             status, data, _ = call(target, "GET", path)
             assert status == 200
             step[path] = data
+        assert channel.submissions == submissions
+        assert channel.lookups == lookups
         steps.append(step)
     assert sum(channel.submissions.values()) == 2
     return steps
